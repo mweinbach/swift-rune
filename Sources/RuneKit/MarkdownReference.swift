@@ -57,6 +57,28 @@ struct MarkdownReference {
     }
 
     /// The same folded key is used for a definition and an inline reference to it.
+    /// Inline links and reference definitions share the same destination
+    /// grammar. The inline spelling also permits an empty destination.
+    static func inlineDestination(
+        _ bytes: [UInt8], at start: Int, lineBreaks: Set<Int>
+    ) -> (url: String, title: String, end: Int)? {
+        var cursor = Cursor(bytes: bytes, offset: start)
+        guard cursor.take(0x28) else { return nil }
+        cursor.skipInlineSpace()
+        if cursor.take(0x29) { return ("", "", cursor.offset) }
+        let destinationStart = cursor.offset
+        guard let url = cursor.destination() else { return nil }
+        if bytes[destinationStart] == 0x3C,
+           (destinationStart..<cursor.offset).contains(where: lineBreaks.contains) { return nil }
+        let destinationEnd = cursor.offset
+        cursor.skipInlineSpace()
+        if cursor.take(0x29) { return (url, "", cursor.offset) }
+        guard cursor.offset > destinationEnd, let title = cursor.title({ _ in nil }) else { return nil }
+        cursor.skipInlineSpace()
+        guard cursor.take(0x29) else { return nil }
+        return (url, title, cursor.offset)
+    }
+
     static func key(_ label: String) -> String? { normalized(Array(label.utf8)) }
 
     private static func normalized(_ bytes: [UInt8]) -> String? {
@@ -126,6 +148,10 @@ struct MarkdownReference {
             return true
         }
 
+        mutating func skipInlineSpace() {
+            while let byte, isSpace(byte) || byte == 0x0A || byte == 0x0D { offset += 1 }
+        }
+
         mutating func skipSpace() {
             while let byte, isSpace(byte) { offset += 1 }
         }
@@ -145,7 +171,7 @@ struct MarkdownReference {
             while let byte {
                 if escapedPunctuation { offset += 2; continue }
                 if pointy {
-                    if byte == 0x3C { return nil }
+                    if byte == 0x3C || byte == 0x0A || byte == 0x0D { return nil }
                     if byte == 0x3E {
                         let url = String(decoding: bytes[start..<offset], as: UTF8.self)
                         offset += 1

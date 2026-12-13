@@ -243,7 +243,14 @@ struct Sync2921RuntimeA11yCoreTests {
 
         let bx = (boxInfo?.rect[0] ?? 0) + 10
         let by = (boxInfo?.rect[1] ?? 0) + 10
+        // A turned element reports its bounding box. The top corner is above
+        // the viewport and must not trigger a handler. Its center is inside.
+        #expect(by < 0)
         rt.pointerMove(to: Vec2(bx, by), at: 0.2)
+        #expect(!capture.pointerMoved)
+        if let box = boxInfo?.rect {
+            rt.pointerMove(to: Vec2(box[0] + box[2] / 2, box[1] + box[3] / 2), at: 0.21)
+        }
         #expect(capture.pointerMoved)
         #expect(capture.boundPaths.first?.contains("@box") == true)
 
@@ -254,7 +261,8 @@ struct Sync2921RuntimeA11yCoreTests {
         // Label ElementInfo typography & flags
         let lblInfo = rt.elements().first(where: { $0.key == "lbl" })
         #expect(lblInfo?.textStyle != nil)
-        #expect(lblInfo?.wrap == true)
+        // One-line truncation overrides an earlier wrap request.
+        #expect(lblInfo?.wrap == false)
         #expect(lblInfo?.truncate == true)
         #expect(lblInfo?.textSize != nil)
 
@@ -410,7 +418,8 @@ struct Sync2921RuntimeA11yCoreTests {
         #expect(rt.state.openedFileCount == 2)
 
         nonisolated(unsafe) var restHookFired = false
-        RuntimeRestHooks.register { restHookFired = true }
+        let hookID = RuntimeRestHooks.register { restHookFired = true }
+        defer { RuntimeRestHooks.unregister(hookID) }
         rt.rest(at: 1.0)
         #expect(restHookFired)
     }

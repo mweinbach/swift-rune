@@ -134,7 +134,7 @@ public struct ModifierKeysState: Sendable {
     ) -> (UInt16, UInt16) {
         guard enabled else { return (0, 0) }
         switch event {
-        case .key(let code, _, let pressed, let isRepeat):
+        case .key(let code, _, let pressed, let isRepeat, _, _):
             guard let m = Self.modifier(for: code, logical: logicalModifier),
                   !isRepeat,
                   ((heldMask & Self.bit(m)) != 0) != pressed else {
@@ -182,7 +182,7 @@ public struct ModifierKeysState: Sendable {
         let (pressed, released) = changes(for: event, logicalModifier: logicalModifier, altGrClearsFlags: altGrClearsFlags, defer: deferMask)
         let baseMods: Mods
         switch event {
-        case .key(_, let mods, _, _):
+        case .key(_, let mods, _, _, _, _):
             baseMods = mods
         case .modifiers(let now):
             lastMods = now
@@ -238,36 +238,93 @@ extension Runtime {
         inputMachines.modifierKeys.enabled
     }
 
-    /// Queues a synthetic focus-lost physical input (e.g. window hidden or deactivated) (`Runtime::keys_lost`).
+    private var hasUnfocusedKeysToClear: Bool {
+        let extended = inputMachines.keyModifierState
+        return inputMachines.currentMods != .none || extended.altGraph || extended.hyper ||
+            extended.xkbMeta || inputMachines.hasHeldPhysicalKeys || !heldModifierKeys.isEmpty ||
+            pendingSentKeys.count > inputMachines.pendingKeysLostPrefix
+    }
+
+    /// Queue the end of any live composition, then release the keyboard.
+    /// A hidden or unfocused window can still receive marked text or held
+    /// keys. Repeated notifications must clean those up without duplicating
+    /// the window's focus callbacks.
     @discardableResult
     public func keysLost(at now: Double? = nil) -> Bool {
-        inputMachines.pendingKeysLost = true
-        inputMachines.pendingKeysLostTime = now
-        let queued = (inputMachines.modifierKeys.enabled && inputMachines.modifierKeys.heldMask != 0)
-            || (focusedPath != nil)
-        inputMachines.modifierKeys.hasQueuedEvents = queued
-        return queued
+        cancelPendingKeySequence()
+        cancelPendingPastes()
+        if hasActiveOrQueuedImeComposition() {
+            imeReset = true
+            inputMachines.pendingKeysLostComposition = true
+        }
+        if !inputMachines.keysLostLatched || hasUnfocusedKeysToClear {
+            inputMachines.keysLostLatched = true
+            inputMachines.pendingKeysLost = true
+            inputMachines.pendingKeysLostPrefix = pendingSentKeys.count
+        }
+        if inputMachines.hasPendingKeyLoss && inputMachines.pendingKeysLostTime == nil {
+            inputMachines.pendingKeysLostTime = now
+        }
+        return inputMachines.hasPendingKeyLoss
     }
 
-    internal func flushPendingKeysLost(at now: Double) {
-        // The frame's batch is over: deferred `Modifiers` releases whose key-up never came are
-        // inferred releases (`e410b2f23`), delivered before the queued focus loss.
+    @discardableResult
+    internal func flushPendingKeysLost(at now: Double) -> Bool {
+        // The frame's batch is over. Deferred modifier releases whose
+        // physical up never came arrive before the focus loss.
         flushDeferredModifierReleases(at: now)
-        guard inputMachines.pendingKeysLost else { return }
-        inputMachines.pendingKeysLost = false
+        guard inputMachines.hasPendingKeyLoss else { return false }
         let t = inputMachines.pendingKeysLostTime ?? now
+        let release = inputMachines.pendingKeysLost
+        let finish = inputMachines.pendingKeysLostComposition
+        let prefix = inputMachines.pendingKeysLostPrefix
+        inputMachines.pendingKeysLost = false
+        inputMachines.pendingKeysLostComposition = false
         inputMachines.pendingKeysLostTime = nil
-        _ = physicalWithFallback(.focusLost, fallbackKey: nil, at: t)
+        inputMachines.pendingKeysLostPrefix = 0
+
+        if prefix > 0 { flushPendingSentKeys(at: t, prefix: prefix) }
+        var handled = false
+        if finish {
+            inputMachines.hostIme.emptyPreedit = false
+            handled = finishComposition(at: t)
+        }
+        if release {
+            handled = physicalWithFallback(.focusLost, fallbackKey: nil, at: t) || handled
+            if !panicRecovery.caughtInFrame {
+                handled = observeWindowKeysLost(at: t) || handled
+            }
+        }
+        return handled
     }
 
-    /// Whether modifier/key events are queued for delivery (`Runtime::keys_queued`).
+    internal func repeatWindowBlur(at now: Double) {
+        keysLost(at: now)
+        flushPendingKeysLost(at: now)
+        selectionState.clearClicks()
+        wheelLost()
+    }
+
+    /// Includes a pending IME close even when a prior loss already released
+    /// the keyboard. Hidden hosts must still drain that work.
     public var keysQueued: Bool {
-        inputMachines.modifierKeys.hasQueuedEvents
+        inputMachines.hasPendingKeyLoss || inputMachines.modifierKeys.hasQueuedEvents ||
+            !pendingSentKeys.isEmpty || !kitHooks.pendingWindowFocusTransitions.isEmpty || hasShareAnswers
     }
 
-    /// Action run only when no physical, focused, or global key handler consumes a key (`Unhandled::Menu`, `physical.rs:639`).
+    /// Action run only when no physical, focused, or global key handler consumes a key.
     public enum UnhandledKeyAction {
+        case close, minimize, windowMenu
         case menu(() -> Void)
+
+        var kind: KeyFallback {
+            switch self {
+            case .close: .close
+            case .minimize: .minimize
+            case .menu: .menu
+            case .windowMenu: .windowMenu
+            }
+        }
     }
 
     /// Dispatches physical input with optional fallback key and `UnhandledKeyAction` menu fallback (`Runtime::physical_then`).
@@ -278,16 +335,42 @@ extension Runtime {
     public func physicalThen(
         _ event: PhysicalInput,
         fallbackKey: KeyEvent? = nil,
+        base: Character? = nil,
         unhandled: UnhandledKeyAction? = nil,
         logicalModifier: ModifierKey? = nil,
+        commands: KeyCommands = KeyCommands(),
         at now: Double = 0
     ) -> Bool {
-        let took = physicalWithFallback(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, at: now)
-        if !took, case .menu(let run)? = unhandled {
-            run()
+        if event == .focusLost { cancelPendingPastes() }
+        else if checksPasteOrdering, deferForPaste(.physical(event, fallback: fallbackKey, platform: keyPlatform),
+                                                    at: now, { rt, time in
+            _ = rt.physicalThen(event, fallbackKey: fallbackKey, base: base, unhandled: unhandled,
+                                logicalModifier: logicalModifier, commands: commands, at: time)
+        }) {
+            inputMachines.recordBufferedPhysical(event)
             return true
         }
-        return took
+        let action: UnhandledKeyAction?
+        if case .key(_, _, true, let repeating, _, _) = event, fallbackKey != nil,
+           unhandled?.kind.fires(onRepeat: repeating) == true {
+            action = unhandled
+        } else {
+            action = nil
+        }
+        let handled = withKeyFallback(action?.kind) {
+            deliverPhysicalInput(event, fallbackKey: fallbackKey, baseChar: base, logicalModifier: logicalModifier,
+                                 commands: commands, at: now)
+        }
+        guard !handled, let action else { return handled }
+        var tx = makeTx(at: now)
+        switch action {
+        case .close: tx.requestUserClose()
+        case .minimize: tx.minimize()
+        case .windowMenu: kitHooks.titlebar.windowMenu = .keyboard
+        case .menu(let run): run()
+        }
+        applyTx(tx, at: now)
+        return true
     }
 
     /// Dispatches physical input, standalone modifier events, and optional logical key fallback (`Runtime::physical_with_fallback`).
@@ -308,13 +391,32 @@ extension Runtime {
         _ event: PhysicalInput,
         fallbackKey: KeyEvent?,
         logicalModifier: ModifierKey?,
+        commands: KeyCommands = KeyCommands(),
         at now: Double = 0
     ) -> Bool {
+        if event == .focusLost { cancelPendingPastes() }
+        else if checksPasteOrdering {
+            let base = currentKeyBase
+            if deferForPaste(.physical(event, fallback: fallbackKey, platform: keyPlatform), at: now, { rt, time in
+                _ = rt.deliverPhysicalInput(event, fallbackKey: fallbackKey, baseChar: base,
+                                            logicalModifier: logicalModifier, commands: commands, at: time)
+            }) {
+                inputMachines.recordBufferedPhysical(event)
+                return true
+            }
+        }
+        let event = event.pairingText(from: fallbackKey)
         dispatchPendingPaintHover(at: now)
         currentTime = now
-        if case .key(_, _, true, _) = event, slice2State.autoscroll.key() { return true }
-        if case .focusLost = event { slice2State.autoscroll.cancel() }
+        if case .key(_, _, true, _, _, _) = event, slice2State.autoscroll.key() { return true }
+        if case .focusLost = event {
+            slice2State.autoscroll.cancel()
+            cancelPendingKeySequence()
+            inputMachines.keyReleases.lost()
+            inputMachines.physicalLogicalKeys.removeAll()
+        }
         if case .focusLost = event, flatNodes.isEmpty {
+            _ = physicalAccessKeys(event, logical: logicalModifier, consumed: true, at: now)
             inputMachines.currentMods = .none
             inputMachines.keyModifierState = inputMachines.keyModifierState.clearingHeld()
             inputMachines.focusMachine.suppressedRepeatPhysicalKeys.removeAll()
@@ -326,17 +428,17 @@ extension Runtime {
         }
         // One physical action owns both its focused handler and the logical fallback. Only this
         // press drops previously owed focus, before a routed commit can make a new request owed.
-        if case .key(_, _, true, _) = event { dropOwedFocus() }
+        if case .key(_, _, true, _, _, _) = event { dropOwedFocus() }
         if event == .focusLost && InputTime.arrival() == nil {
             commitPolledChangeApart(at: now, routed: true)
             defer { focusOwedFromSplit = false }
             return asInputObserver {
-                routePhysicalInput(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, at: now, why: CommitWhy.dirty)
+                routePhysicalInput(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, commands: commands, at: now, why: CommitWhy.dirty)
             }
         }
         let inputMark = noteInput(at: now, routed: true)
         defer { endInputDispatch(inputMark, queuedAction: true) }
-        return routePhysicalInput(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, at: now, why: CommitWhy.input)
+        return routePhysicalInput(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, commands: commands, at: now, why: CommitWhy.input)
     }
 
     /// Releases still-held deferred modifier keys in `mask` as inferred releases (`e410b2f23`).
@@ -354,13 +456,15 @@ extension Runtime {
     /// Delivers every deferred modifier release now, as an input action of its own: at the next
     /// frame and on window blur, which upstream's lookahead treats as the end of the batch.
     internal func flushDeferredModifierReleases(at now: Double) {
+        clearDeferredAccessKeys()
         guard inputMachines.modifierKeys.deferredReleases != 0 else { return }
         let inputMark = noteInput(at: now, routed: true)
         releaseDeferredModifiers(UInt16.max, at: now, why: CommitWhy.input)
         endInputDispatch(inputMark, queuedAction: true)
     }
 
-    private func routePhysicalInput(_ event: PhysicalInput, fallbackKey: KeyEvent?, logicalModifier: ModifierKey? = nil, at now: Double, why: UInt16) -> Bool {
+    private func routePhysicalInput(_ event: PhysicalInput, fallbackKey: KeyEvent?, logicalModifier: ModifierKey? = nil,
+                                    commands: KeyCommands, at now: Double, why: UInt16) -> Bool {
         flushPendingCommitIfNeeded(at: now)
         // Emulate upstream's same-frame lookahead (`upcoming_physical_releases`): a release a
         // `Modifiers` deferred waits for its own key-up; that key-up first releases the other
@@ -369,7 +473,7 @@ extension Runtime {
         var deferredFlushTook = false
         if inputMachines.modifierKeys.deferredReleases != 0 {
             switch event {
-            case .key(let code, _, let pressed, false):
+            case .key(let code, _, let pressed, false, _, _):
                 if let m = ModifierKeysState.modifier(for: code, logical: logicalModifier),
                    (inputMachines.modifierKeys.deferredReleases & ModifierKeysState.bit(m)) != 0 {
                     let b = ModifierKeysState.bit(m)
@@ -390,8 +494,10 @@ extension Runtime {
         var isNewKeyPressCode: PhysicalKeyCode? = nil
         switch event {
         case .modifiers(let mods):
-            inputMachines.currentMods = mods
-        case .key(let code, let mods, let pressed, let isRepeat):
+            // Hosts may already have forwarded these flags before sending
+            // their physical counterpart. Deliver a direct change exactly once.
+            if inputMachines.currentMods != mods { dispatchModifiers(mods, at: now) }
+        case .key(let code, let mods, let pressed, let isRepeat, _, _):
             inputMachines.currentMods = mods
             if !pressed {
                 inputMachines.focusMachine.suppressedRepeatPhysicalKeys.remove(code)
@@ -417,6 +523,7 @@ extension Runtime {
             inputMachines.focusMachine.pendingPhysicalFocusCheck = nil
         }
         let handledByPhysical = dispatchPhysicalInputOnly(event, at: now, why: why)
+        let menuHandled = physicalAccessKeys(event, logical: logicalModifier, consumed: handledByPhysical, at: now)
         // A `Modifiers` that turns off a held key's flag defers that release to the key's own
         // key-up when one follows (see `deferredReleases`); a consumed one ends them silently.
         var deferMask: UInt16 = 0
@@ -429,13 +536,13 @@ extension Runtime {
         // `modifier_dispatch`: releases a `Modifiers` change or focus loss synthesizes are inferred
         // (`Tx.keyInferred()`) and carry no physical key; a physical key's own events carry it.
         let modCode: PhysicalKeyCode?
-        if case .key(let code, _, _, _) = event { modCode = code } else { modCode = nil }
+        if case .key(let code, _, _, _, _, _) = event { modCode = code } else { modCode = nil }
         let modInferred: Bool
         switch event {
         case .modifiers, .focusLost: modInferred = true
         case .key: modInferred = false
         }
-        var modHandled = deferredFlushTook
+        var modHandled = deferredFlushTook || menuHandled
         for ev in modEvents {
             if routeModifierKey(ev, at: now, why: why, physicalKey: modCode, inferred: modInferred) {
                 modHandled = true
@@ -459,10 +566,12 @@ extension Runtime {
         }
 
         if handledByPhysical {
-            if case .key(let code, _, let pressed, _) = event,
+            if case .key(let code, _, let pressed, _, _, _) = event,
                !pressed,
                ModifierKeysState.modifier(for: code, logical: logicalModifier) == nil {
-                // Even if consumed or ignored above, clear stale mapping on release.
+                let logical = fallbackKey?.key ?? inputMachines.physicalLogicalKeys[code]
+                let composing = isAnyImeComposing
+                inputMachines.keyReleases.releaseUnrouted(composing: composing, physical: code, logical: logical)
                 inputMachines.physicalLogicalKeys.removeValue(forKey: code)
             }
             recordFocusShiftSuppression()
@@ -470,7 +579,7 @@ extension Runtime {
         }
 
         // Physical direction chord (Ctrl+LeftShift / Ctrl+RightShift)
-        if case .key(let physCode, let mods, let pressed, let isRepeat) = event, !isRepeat {
+        if case .key(let physCode, let mods, let pressed, let isRepeat, _, _) = event, !isRepeat {
             if let modKey = ModifierKeysState.modifier(for: physCode, logical: logicalModifier) {
                 let (nextChord, flow) = stepDirChord(
                     dirChord,
@@ -483,10 +592,10 @@ extension Runtime {
                 if let flow,
                    let fPath = focusedPath,
                    let fIdx = nodeByPath[fPath],
-                   let editLens = flatNodes[fIdx].el.handlers.editLens {
+                   let editLens = flatNodes[fIdx].el.handlers.activeEditLens(in: state) {
                     var edit = editLens.get(state)
                     edit.forceDir(flow)
-                    editLens.set(&state, edit)
+                    writeEdit(edit, through: editLens, source: fIdx)
                     dirtyCommit(at: now, why: CommitWhy.input)
                     recordFocusShiftSuppression()
                     return true
@@ -497,7 +606,7 @@ extension Runtime {
         }
 
         // Handle physical key release routing via KeyReleases (`gesture.rs:313`).
-        if case .key(let code, _, let pressed, let isRepeat) = event {
+        if case .key(let code, _, let pressed, let isRepeat, _, _) = event {
             if pressed {
                 if let fallbackKey, !isRepeat {
                     inputMachines.physicalLogicalKeys[code] = fallbackKey.key
@@ -506,22 +615,30 @@ extension Runtime {
                     let prevPhys = inputMachines.activePhysicalKey
                     inputMachines.activePhysicalKey = code
                     defer { inputMachines.activePhysicalKey = prevPhys }
-                    let took = routeKeyDown(fallbackKey, isRepeat: isRepeat, at: now)
+                    let took = routeKeyDown(fallbackKey, isRepeat: isRepeat, at: now, commands: commands)
                     recordFocusShiftSuppression()
                     return took
+                }
+                if ModifierKeysState.modifier(for: code, logical: logicalModifier) == nil {
+                    noteKeyDown(physical: code, logical: nil, repeating: isRepeat, composing: isAnyImeComposing)
+                    if !commands.cmds.isEmpty && routeEditCommands(commands, at: now) {
+                        recordFocusShiftSuppression()
+                        return true
+                    }
                 }
                 recordFocusShiftSuppression()
                 return modHandled || modPending
             } else {
-                inputMachines.physicalLogicalKeys.removeValue(forKey: code)
+                let held = inputMachines.physicalLogicalKeys.removeValue(forKey: code)
                 if let logical = fallbackKey {
-                    if inputMachines.keyReleases.eat(composing: isAnyImeComposing) {
-                        return false
-                    }
                     let prevPhys = inputMachines.activePhysicalKey
                     inputMachines.activePhysicalKey = code
                     defer { inputMachines.activePhysicalKey = prevPhys }
                     return keyUp(logical, fromPhysicalRelease: true, at: now)
+                }
+                if ModifierKeysState.modifier(for: code, logical: logicalModifier) == nil {
+                    let composing = isAnyImeComposing
+                    inputMachines.keyReleases.releaseUnrouted(composing: composing, physical: code, logical: held)
                 }
                 return modHandled || modPending
             }
@@ -551,8 +668,8 @@ extension Runtime {
         }
         let appFirst = (focusedPath == nil)
         if appFirst, activeModalPath == nil, let hook = globalOnKey {
-            var tx = makeTx(at: now, physicalKey: physicalKey)
-            if Tx.took(hook(&state, ev, &tx), &tx) {
+            var tx = makeKeyTx(at: now, physicalKey: physicalKey)
+            if Tx.took(invokeInputHandler(&tx, onFailure: true) { state, tx in hook(&state, ev, &tx) }, &tx) {
                 applyTx(tx, at: now, why: why)
                 return true
             }
@@ -562,8 +679,8 @@ extension Runtime {
             while let curIdx = walkIdx {
                 if flatNodes[curIdx].effectiveInert { break }
                 if let elOnKey = flatNodes[curIdx].el.handlers.onKey {
-                    var tx = makeTx(at: now, physicalKey: physicalKey)
-                    if elOnKey(&state, ev, &tx) {
+                    var tx = makeKeyTx(at: now, physicalKey: physicalKey, source: curIdx)
+                    if invokeInputHandler(&tx, onFailure: true, { state, tx in elOnKey(&state, ev, &tx) }) {
                         applyTx(tx, at: now, why: why)
                         return true
                     }
@@ -571,17 +688,17 @@ extension Runtime {
                 if flatNodes[curIdx].el.isModal { break }
                 walkIdx = flatNodes[curIdx].parentIndex
             }
-            if let onInputKey = flatNodes[fIdx].el.handlers.onInputKey {
-                var tx = makeTx(at: now, physicalKey: physicalKey)
-                if Tx.took(onInputKey(&state, ev, &tx), &tx) {
+            if let onInputKey = flatNodes[fIdx].el.handlers.onInputKey, !focusedInputDisabled() {
+                var tx = makeKeyTx(at: now, physicalKey: physicalKey, source: fIdx)
+                if runFieldKey(onInputKey, event: ev, node: flatNodes[fIdx], tx: &tx) {
                     applyTx(tx, at: now, why: why)
                     return true
                 }
             }
         }
         if !appFirst, activeModalPath == nil, let hook = globalOnKey {
-            var tx = makeTx(at: now, physicalKey: physicalKey)
-            if Tx.took(hook(&state, ev, &tx), &tx) {
+            var tx = makeKeyTx(at: now, physicalKey: physicalKey)
+            if Tx.took(invokeInputHandler(&tx, onFailure: true) { state, tx in hook(&state, ev, &tx) }, &tx) {
                 applyTx(tx, at: now, why: why)
                 return true
             }

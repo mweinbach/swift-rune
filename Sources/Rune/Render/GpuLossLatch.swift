@@ -438,7 +438,7 @@ public final class TerminalLoss: @unchecked Sendable {
     /// Records a failure on the latch and marks `tracker` lost only for real device loss/removal.
     public func record(tracker: GpuDeviceTracker?, kind: GpuFailureKind, reason: String) {
         if (kind == .deviceLost || kind == .deviceRemoved), let tracker {
-            tracker.markLost(reason: reason)
+            tracker.markLost(reason: reason, removed: kind == .deviceRemoved)
         }
         _ = latch?.recordFailure(kind: kind, message: reason)
     }

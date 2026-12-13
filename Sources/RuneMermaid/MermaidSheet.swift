@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -223,26 +224,29 @@ func parsePx(_ v: String) -> Float? {
 
 func parseColorSpec(_ s: String) -> Color? {
     let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-    if let c = Color.hex(trimmed) {
-        return c
-    }
-    let lower = trimmed.lowercased()
-    if (lower.hasPrefix("rgb(") || lower.hasPrefix("rgba(")) && lower.hasSuffix(")") {
-        let inner: String
-        if lower.hasPrefix("rgba(") {
-            inner = String(lower.dropFirst(5).dropLast())
-        } else {
-            inner = String(lower.dropFirst(4).dropLast())
+    if trimmed.utf8.count <= 9, let color = Color.hex(trimmed) { return color }
+    if trimmed.last == ")" {
+        let prefix: Int
+        if mermaidPrefix(trimmed.utf8, "rgb(") { prefix = 4 }
+        else if mermaidPrefix(trimmed.utf8, "rgba(") { prefix = 5 }
+        else { return nil }
+        var tail = trimmed.dropFirst(prefix).dropLast()
+        func channel() -> Float? {
+            while !tail.isEmpty {
+                let end = tail.firstIndex(of: ",") ?? tail.endIndex
+                let raw = tail[..<end]
+                tail = tail[end...].dropFirst()
+                if let number = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)) { return number }
+            }
+            return nil
         }
-        let nums = inner.split(separator: ",").compactMap { Float($0.trimmingCharacters(in: .whitespaces)) }
-        if nums.count >= 3 {
-            let r = RefShader.srgbToLinear(min(max(nums[0] / 255.0, 0.0), 1.0))
-            let g = RefShader.srgbToLinear(min(max(nums[1] / 255.0, 0.0), 1.0))
-            let b = RefShader.srgbToLinear(min(max(nums[2] / 255.0, 0.0), 1.0))
-            let a = nums.count >= 4 ? min(max(nums[3], 0.0), 1.0) : 1.0
-            return Color(r: r, g: g, b: b, a: a)
+        func decode(_ value: Float) -> Float {
+            RefShader.srgbToLinear(min(max(value / 255, 0), 1))
         }
+        guard let r = channel(), let g = channel(), let b = channel() else { return nil }
+        return Color(r: decode(r), g: decode(g), b: decode(b), a: min(max(channel() ?? 1, 0), 1))
     }
+    guard let lower = mermaidLowerASCII(trimmed, limit: 16) else { return nil }
     let hex: String? = switch lower {
     case "red", "crimson", "salmon", "lightcoral", "pink": "#ef4444"
     case "green", "lightgreen", "palegreen", "emerald", "lime": "#22c55e"
@@ -255,3 +259,4 @@ func parseColorSpec(_ s: String) -> Color? {
     }
     return hex.flatMap { Color.hex($0) }
 }
+#endif

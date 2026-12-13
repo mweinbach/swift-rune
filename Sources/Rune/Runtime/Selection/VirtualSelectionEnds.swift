@@ -100,18 +100,8 @@ internal extension Runtime {
         return false
     }
 
-    /// Whether active modal `idx` is a menu modal (`role == .menu` on itself or a direct child),
-    /// excluding dialogs and select listboxes (`secondary.rs::is_menu_modal`, `dbfc78698`).
     func isMenuModal(_ idx: Int) -> Bool {
-        guard idx < flatNodes.count else { return false }
-        if flatNodes[idx].el.role == .menu { return true }
-        var j = idx + 1
-        while j < flatNodes.count {
-            guard let p = flatNodes[j].parentIndex, p >= idx else { break }
-            if p == idx && flatNodes[j].el.role == .menu { return true }
-            j += 1
-        }
-        return false
+        Self.isMenuModalNode(flatNodes, idx)
     }
 
     /// Whether `path` is inside an open menu modal and is not a text field (`focus/set.rs::menu_item`).
@@ -119,7 +109,9 @@ internal extension Runtime {
         guard let i = nodeByPath[path], i < flatNodes.count, !selectionSubtreeExiting(i) else { return false }
         guard flatNodes[i].el.handlers.editLens == nil, virtualInputs[path] == nil else { return false }
         var cur: Int? = i
-        while let j = cur, j < flatNodes.count {
+        var remaining = flatNodes.count
+        while let j = cur, flatNodes.indices.contains(j), remaining > 0 {
+            remaining -= 1
             if flatNodes[j].el.isModal && isMenuModal(j) { return true }
             cur = flatNodes[j].parentIndex
         }
@@ -129,21 +121,13 @@ internal extension Runtime {
     /// Node `idx` takes part in the text selection: normally allowed, or only behind an open
     /// menu modal (leaving selections behind dialogs excluded, `dbfc78698` + `2247462cc`).
     func selectionAllowed(_ idx: Int) -> Bool {
-        guard idx < flatNodes.count else { return false }
+        guard flatNodes.indices.contains(idx) else { return false }
         let n = flatNodes[idx]
+        if n.isHidden || ((n.el.isSelectable || n.el.isSelectionGroup) && isTextHidden(idx)) { return false }
         if !n.effectiveInert && (activeModalPath == nil || modalMemberPaths.contains(n.path)) {
             return true
         }
-        guard !n.authoredInert,
-              let mPath = activeModalPath,
-              let mIdx = nodeByPath[mPath],
-              isMenuModal(mIdx) else {
-            return false
-        }
-        if !outerNonMenuModalMemberPaths.isEmpty {
-            return outerNonMenuModalMemberPaths.contains(n.path)
-        }
-        return true
+        return !n.authoredInert && blockedOnlyByMenuModal(idx)
     }
 
     /// The node at `path` that's not leaving and is allowed (`Runtime::selection_live`).
@@ -206,6 +190,7 @@ internal extension Runtime {
         var out: [OffscreenSelectable] = []
         var order = 0
         func walk(_ el: El<State>, path: String, rel: String, group parentGroup: String?, inert parentInert: Bool) {
+            if el.layout.displayNone { return }
             let inert = parentInert || el.isInert
             let group = el.isSelectionGroup ? path : parentGroup
             let isRow = el.layout.displayMode == .flex && !el.layout.displayNone
@@ -239,9 +224,12 @@ internal extension Runtime {
                 }
             }
         }
+        let path = "\(listPath)/\(seg)"
+        let displayed = frozenSelectionTexts.isEmpty ? rowEl :
+            applyingFrozenSelection(to: rowEl, path: path, parent: listIdx)
         walk(
-            rowEl,
-            path: "\(listPath)/\(seg)",
+            displayed,
+            path: path,
             rel: "",
             group: selectionGroupPath(atOrAbove: listIdx),
             inert: flatNodes[listIdx].effectiveInert
@@ -317,6 +305,9 @@ internal extension Runtime {
     /// The text holding the selection's anchor while it still reads what the selection
     /// selected (`Runtime::selection_holder_end`).
     func selectionHolderEnd() -> SelectionEndRef? {
+        if let s = selectionState.coordinator.phase.selection, s.hostOwned {
+            return liveNode(s.path).flatMap(mountedSelectionEnd)
+        }
         guard let sel = selectionState.coordinator.phase.selection,
               let h = resolveSelectionEnd(path: sel.path, end: sel.anchorEnd) else { return nil }
         let upto: Int
@@ -336,6 +327,7 @@ internal extension Runtime {
     func focusHolderEnd(_ holder: SelectionEndRef) -> SelectionEndRef? {
         guard let sel = selectionState.coordinator.phase.selection else { return nil }
         guard let far = sel.far else { return holder }
+        if sel.hostOwned { return liveNode(far.path).flatMap(mountedSelectionEnd) }
         guard let f = resolveSelectionEnd(path: far.path, end: far.end) else { return nil }
         let upto = selectionTreeOrder(of: f) > selectionTreeOrder(of: holder) ? sel.focus : far.content.utf8.count
         let sameGroup = holder.groupPath != nil && f.groupPath == holder.groupPath
@@ -355,11 +347,24 @@ internal extension Runtime {
     /// focus's when that's another, as `sync_selection_pins` hands them to the list
     /// (`PinsEvent::Select { anchor, focus }` -> `Pins::rows`). Nothing selected, nothing pinned.
     func virtualSelectionPinnedRows(_ listPath: String) -> [String] {
+        if selectionState.coordinator.phase.selection?.hostOwned == true { return [] }
         guard let sel = selectionState.coordinator.phase.selection else { return [] }
         var rows: [String] = []
         if let a = sel.anchorEnd, a.listPath == listPath { rows.append(a.rowKey) }
         if let f = sel.far?.end, f.listPath == listPath, !rows.contains(f.rowKey) { rows.append(f.rowKey) }
         return rows
+    }
+
+    private func releaseUnpinnedRowReads() {
+        for (path, source) in virtualSelectionSources where !source.pinnedRows.rows.isEmpty {
+            let pins = virtualSelectionPinnedRows(path).compactMap { source.places.index(of: $0) }
+            let stillPinned = pins.map { "\($0)/\(source.keys[$0])" }
+            source.pinnedRows.rows = source.pinnedRows.rows.filter { stillPinned.contains($0.key) }
+            let header = virtualLists[path]?.pinnedHeader
+            source.source?.deferredReads?.retain {
+                source.mounted.contains($0) || header == $0 || pins.contains($0)
+            }
+        }
     }
 
     /// Writes `sel` back into the phase, keeping it placed or dragging.
@@ -374,6 +379,8 @@ internal extension Runtime {
     /// Updates the selection's `anchorEnd` and far `end` (`Runtime::sync_selection_pins`). With
     /// nothing selected nothing lies between its ends.
     func syncSelectionPins() {
+        defer { releaseUnpinnedRowReads() }
+        if selectionState.coordinator.phase.selection?.hostOwned == true { return }
         guard var sel = selectionState.coordinator.phase.selection else {
             selectionState.mountedBetween.removeAll(keepingCapacity: true)
             return
@@ -470,6 +477,11 @@ internal extension Runtime {
             }
             if let src = virtualSelectionSources[listPath], r1 < src.keys.count {
                 for key in src.keys[r0...r1] { Self.mix(&hash, key) }
+                if let list = liveNode(listPath), let owner = documentProvider(at: list),
+                   virtualEnd(forPath: first.path, offset: 0)?.listPath == listPath,
+                   virtualEnd(forPath: last.path, offset: 0)?.listPath == listPath {
+                    Self.mix(&hash, "revision:" + String(owner.provider.revision))
+                }
             }
             return hash
         }
@@ -566,6 +578,10 @@ internal extension Runtime {
     /// The selection touches a virtual row that isn't mounted: an end in one, or ends around a
     /// list whose first or last rows aren't mounted (`Runtime::selection_spans_unmounted`).
     func selectionSpansUnmounted() -> Bool {
+        if let s = selectionState.coordinator.phase.selection, s.hostOwned, let a = s.anchorEnd,
+           let src = virtualSelectionSources[a.listPath] {
+            return !src.mounted.contains(a.rowIndex) || !src.mounted.contains(s.far?.end?.rowIndex ?? a.rowIndex)
+        }
         guard let h = selectionHolderEnd(), let f = focusHolderEnd(h) else { return false }
         guard let i0 = h.mountedIdx, let i1 = f.mountedIdx else { return true }
         if i0 == i1 { return false }
@@ -602,6 +618,8 @@ internal extension Runtime {
 
     /// Clears the selection (`Runtime::clear_text_selection`, its `SyncPins` effect included).
     func clearTextSelectionPhase() {
+        selectionState.armedForDrift = nil
+        selectionState.resetCaretMovement()
         selectionState.coordinator.phase.clear()
         selectionState.isDraggingSelection = false
         syncSelectionPins()
@@ -612,6 +630,7 @@ internal extension Runtime {
     /// unkeyed ancestors moved (`Runtime::prune_text_selection`).
     func pruneTextSelection() {
         guard let sel0 = selectionState.coordinator.phase.selection else { return }
+        if sel0.hostOwned { refreshHostSelection(); return }
         var rebind = false
         if selectionHolderEnd() == nil, sel0.anchorEnd == nil {
             let upto = max(sel0.anchor, sel0.focus, sel0.originEnd)

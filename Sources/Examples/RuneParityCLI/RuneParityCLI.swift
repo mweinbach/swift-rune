@@ -206,12 +206,30 @@ public struct RuneParityCLI {
             throw ParityError.invalidArguments("record-sync requires --upstream <path>")
         }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let swiftRoot = parsed.values["--swift-root"].map { URL(fileURLWithPath: $0) } ?? cwd
         let syncURL = parsed.values["--sync"].map { URL(fileURLWithPath: $0) }
-            ?? cwd.appendingPathComponent(defaultSyncRelativePath)
+            ?? swiftRoot.appendingPathComponent(defaultSyncRelativePath)
 
+        func count(_ flag: String) throws -> Int? {
+            guard let raw = parsed.values[flag] else { return nil }
+            guard let n = Int(raw), n >= 0 else {
+                throw ParityError.invalidArguments("\(flag) must be a nonnegative integer")
+            }
+            return n
+        }
+        var targets = try count("--swift-targets")
+        var executables = try count("--swift-executables")
+        if (targets == nil || executables == nil),
+           FileManager.default.fileExists(atPath: swiftRoot.appendingPathComponent("Package.swift").path) {
+            let products = try SyncRecorder.packageProducts(at: swiftRoot)
+            targets = targets ?? products.libraries
+            executables = executables ?? products.executables
+        }
         let state = try SyncRecorder.recordSync(
             upstreamRoot: URL(fileURLWithPath: upstream),
-            syncURL: syncURL
+            syncURL: syncURL,
+            swiftTargets: targets,
+            swiftExecutables: executables
         )
 
         if parsed.flags.contains("--json") {
@@ -373,7 +391,8 @@ public struct RuneParityCLI {
             """)
         case "record-sync":
             print("""
-            USAGE: rune-parity record-sync --upstream <path> [--sync <path>] [--json]
+            USAGE: rune-parity record-sync --upstream <path> [--swift-root <path>] [--sync <path>] [--swift-targets <n>] [--swift-executables <n>] [--json]
+            Counts library and executable products with swift package dump-package when a manifest is present.
             """)
         default:
             printTopLevelHelp()

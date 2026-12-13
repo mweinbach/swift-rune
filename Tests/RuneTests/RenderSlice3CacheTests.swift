@@ -442,13 +442,15 @@ struct RenderSlice3CacheTests {
     }
 
     // 9. #28 (`layer_cache_tests.rs:605`)
-    @Test("over_budget_cache_falls_back_to_a_viewport_sized_target")
+    @Test("over_budget_cache_falls_back_to_a_viewport_sized_target", arguments: [LayerPrecision.highPrecision, .matchSurface])
     @MainActor
-    func overBudgetCacheFallsBackToAViewportSizedTarget() throws {
+    func overBudgetCacheFallsBackToAViewportSizedTarget(precision: LayerPrecision) throws {
+        let bucket = 64 * 64 * (precision == .matchSurface ? 4 : 8)
         struct S {}
         var want: [UInt8]? = nil
-        for budget in [Int(DEFAULT_LAYER_CACHE_BUDGET), 64 * 64 * 8, 0] {
+        for budget in [Int(DEFAULT_LAYER_CACHE_BUDGET), bucket, 0] {
             let renderer = try OffscreenGPURenderer()
+            try renderer.setLayerPrecision(precision)
             try renderer.setLayerCacheBudget(budget)
             let rt = Runtime<S>(state: S(), viewport: Vec2(32, 32), pixelScale: 1.0) { _, _ in
                 el().size(32, 32).child(
@@ -477,7 +479,7 @@ struct RenderSlice3CacheTests {
                 }
             }
             if let expected = want {
-                #expect(renderer.layerStats().bytes <= 64 * 64 * 8, "over-budget fallback stays viewport-sized: \(renderer.layerStats())")
+                #expect(renderer.layerStats().bytes <= bucket, "over-budget fallback stays viewport-sized: \(renderer.layerStats())")
                 let ok = zip(out, expected).allSatisfy { abs(Int($0) - Int($1)) <= 1 }
                 #expect(ok, "fallback draws like the cache")
             } else {
@@ -676,6 +678,39 @@ struct RenderSlice3CacheTests {
 
     #if canImport(Metal) || canImport(CRuneOffscreenGL)
     // 13. #33 (`layer_cache_tests.rs:829`)
+    @Test("Field selection stays behind a pill's icon")
+    @MainActor
+    func selectionUnderPillIcon() throws {
+        struct Model { var edit = TextEdit("").rich(true) }
+        var state = Model()
+        state.edit.insertPill(id: "chip", label: "Link")
+        state.edit.insert(" and text")
+        let icon = SVGIcon(viewBox: 8, body: #"<rect width="8" height="8"/>"#)
+        let blue = Color.rgba8(0, 0, 255)
+        let red = Color.rgba8(255, 0, 0)
+        let rt = Runtime(state: state, viewport: Vec2(240, 44), pixelScale: 2) { _, _ in
+            textInput(key: "field", \Model.edit)
+                .size(240, 44).font(TextStyle(size: 16))
+                .selectionStyle(SelectionStyle(highlight: blue))
+                .pillStyle { _ in PillStyle().icon(icon).fg(red) }
+        }
+        rt.srgbBlend = false
+        _ = rt.renderFrame(at: 0)
+        rt.update { model, tx in
+            model.edit.selectAll()
+            tx.focus("field")
+        }
+        let frame = rt.renderFrame(at: 0.05)
+        let pixels = try drawRaw(renderer: OffscreenGPURenderer(), frame: frame)
+        var selected = 0, iconPixels = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            if pixels[i + 2] >= 253 && pixels[i] <= 2 { selected += 1 }
+            if pixels[i] >= 253 && pixels[i + 2] <= 2 { iconPixels += 1 }
+        }
+        #expect(selected > 100)
+        #expect(iconPixels > 400)
+    }
+
     @Test("pill_styles_follow_captured_state_through_a_cached_subtree")
     @MainActor
     func pillStylesFollowCapturedStateThroughACachedSubtree() throws {
@@ -966,11 +1001,18 @@ struct RenderSlice3CacheTests {
     }
 
     // 17. #17 (`layer_cache_tests.rs:256`)
-    @Test("cache_lru_eviction_under_small_budget_evicts_oldest_and_recaches_cleanly")
+    @Test("cache_lru_eviction_under_small_budget_evicts_oldest_and_recaches_cleanly", arguments: [LayerPrecision.highPrecision, .matchSurface])
     @MainActor
-    func cacheLruEvictionUnderSmallBudgetEvictsOldestAndRecachesCleanly() throws {
+    func cacheLruEvictionUnderSmallBudgetEvictsOldestAndRecachesCleanly(precision: LayerPrecision) throws {
+        #if canImport(Metal)
+        let side = 64
+        #else
+        let side = 24 + 2 // GL cache tiles include a guard texel on each side.
+        #endif
+        let bucket = side * side * (precision == .matchSurface ? 4 : 8)
         let offset = Live<Vec2>(.zero)
         let renderer = try OffscreenGPURenderer()
+        try renderer.setLayerPrecision(precision)
         func card(_ key: String, y: Float, _ color: Color) -> El<Live<Vec2>> {
             el().key(key).size(24, 24).absolute(x: 4, y: y).cache().bg(color)
                 .child(el().size(10, 10).bg(.white))
@@ -992,10 +1034,10 @@ struct RenderSlice3CacheTests {
         var out = try drawRaw(renderer: renderer, frame: rf)
         #expect(renderer.layerStats().extraPasses == 1)
         let oneBucket = try #require(Int(exactly: renderer.layerStats().bytes))
-        try #require(oneBucket > 0)
+        try #require(oneBucket == bucket)
         try renderer.setLayerCacheBudget(oneBucket * 2)
         #if canImport(Metal)
-        #expect(oneBucket == 64 * 64 * 8)
+        #expect(oneBucket == bucket)
         #expect(renderer.metal.layersPool.cacheBudgetBytes == oneBucket * 2)
         #endif
         near(out[pOff..<(pOff + 4)], [255, 0, 0, 255], label: "card-a")

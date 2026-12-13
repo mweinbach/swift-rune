@@ -8,6 +8,28 @@ Every `RuneApp` includes built-in headless rendering, deterministic virtual-cloc
 
 Any executable launched with `RuneApp.run(...)` automatically parses headless CLI flags before creating a native window:
 
+### Stepping an app from Swift
+
+Create a stepper on the thread that will render and read frames. The first step renders frame zero. To replay from an earlier time, start a new session.
+
+```swift
+let session = try app.headlessStepper(.init(scale: 2, fps: 30))
+session.setRecordHistory(true)
+let (pixels, timings) = try session.stepAndReadRGBA()
+try session.seekToFrame(15)
+let halfSecond = try session.readRGBABuffer()
+let report = session.exportTimingsJSON(pretty: true)
+try session.finish()
+```
+
+For a linear, half-precision frame, select `pixelFormat: .linearRGBA16F` and use `readLinearRGBABuffer()`. Metal and portable OpenGL both support this format. A GPU sink can specify its own texture format, so check the returned buffer’s `format` when using a sink.
+
+Register `app.frameSink(_:)` for CPU pixels or `app.gpuFrameSink(_:)` for GPU textures before creating the stepper. Each successful step or seek waits for all attached sinks to accept a single output frame. A seek skips intermediate deliveries and an active shutter averages its samples. Call `finish()` to report finalization errors. A sink callback failure stops further stepping and skips finalization.
+
+A GPU sink requires a GPU renderer. Direct texture delivery skips CPU readback, so `readRGBABuffer()` and `readLinearRGBABuffer()` throw for that output. Attach a companion CPU sink to keep pixels available. HDR encoding and active shutter sampling also retain readable pixels.
+
+GPU timestamps are enabled by default. `timings.gpuMs` measures the UI or custom compositor draw on devices with timestamp queries. Metal can fall back to timing the full command buffer, including copies and conversions. Software rendering, unsupported devices and invalid measurements leave `gpuMs` empty. Pass `gpuTimestamps: false` to disable sampling.
+
 ### Snapshots & Layout Trees
 
 ```bash
@@ -28,7 +50,15 @@ swift run MyApp --tree layout.json
 
 # Force the portable CPU reference renderer (ideal for CI without a GPU)
 swift run MyApp --snap ref.png --cpu
+
+# Stop after 0.2 seconds of idle time, with a two-second cap
+swift run rune-hello --cpu --scene on --fps 10 --until-idle 0.2 --max-duration 2 \
+    --clip-out clip.json --snap settled.png
 ```
+
+A headless trace addresses unkeyed children by position, starting at `#0`. An unkeyed root with a child named `switch` gives `#0/switch`. Scripts and `--crop` also accept `switch` and the Swift path `/0/@switch`. An exact Swift selector takes precedence when a key looks like a trace path.
+
+Use `childPath("#0", "controls/x")` to build `#0/#!controls%2Fx` from an authored key. `pathSegment(_:)` escapes just one key. Portals keep the path of their logical owner followed by `#p` or a numbered portal slot. The `accessibility` tree starts at the window and includes control roles, names and states.
 
 ### Complete Flag Reference
 
@@ -43,6 +73,11 @@ swift run MyApp --snap ref.png --cpu
 | `--strip <path>` | Composite captured frames into a single horizontal filmstrip PNG |
 | `--video <path>` | Encode captured frames to `.mp4`, `.mov`, or `.webm` (requires `ffmpeg` on `PATH`) |
 | `--fps <n>` | Frame rate for `--frames`, `--strip`, or `--video` |
+| `--video-fps <n>` | Set the encoded playback rate independently of the simulation rate |
+| `--seekable` | Use keyframes for frame-by-frame seeking in MP4 or WebM output |
+| `--until-idle <sec>` | Stop once the script has finished and the app has stayed idle for this long |
+| `--max-duration <sec>` | Limit the simulated time of a capture |
+| `--clip-out <path>` | Write JSON with the frame count, time marks, idle frame, and CPU timings |
 | `--at <sec>` | Single timestamp (or mark expression like `afterClick+0.15`) for `--snap` |
 | `--start <sec>` / `--duration <sec>` | Capture time window |
 | `--time-scale <n>` | Slow down or speed up animations |
@@ -178,7 +213,7 @@ Each JSONL entry records CPU submission time (`t`), display-link target (`target
   ```sh
   sudo apt install pkg-config libsdl2-dev libegl-dev libgles-dev libgl1-mesa-dri \
     libpango1.0-dev libgtk-3-dev libgtk-layer-shell0 libxi-dev libatk-bridge2.0-dev \
-    libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxkbcommon-dev \
+    libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shm0-dev libxext-dev libxkbcommon-dev \
     libwayland-dev libwebp-dev liblcms2-dev libgstreamer-plugins-base1.0-dev
   ```
 - For UI-only builds without GStreamer, set `traits: []` on your `swift-rune` dependency in `Package.swift`.
@@ -187,7 +222,8 @@ Each JSONL entry records CPU submission time (`t`), display-link target (`target
 ### Android (API 24+)
 - Uses **NativeActivity + EGL / OpenGL ES 3 + Choreographer + Android AccessibilityNodeProvider**.
 - Export `ANativeActivity_onCreate` from a dynamic library target and call `AndroidApp.attach(to:spec:)` (see `Sources/Examples/RuneHelloAndroid/Activity.swift` and [`examples/android/README.md`](../examples/android/README.md)).
-- Package `.so`, Swift Android runtime libraries, Java host classes, shaders, and fonts with `scripts/package-android-hello.py`.
+- Follow the [Android setup guide](../examples/android/README.md) to configure the Android SDK, NDK and Swift SDK. Run `swift run rune android build --dry-run` to inspect the inputs and `swift run rune android build` to build and sign the APK. The Hello manifest requests API 24. The CLI defaults to API 26 if the manifest omits the minimum.
+- The standalone `scripts/package-android-hello.py` packager also remains available for existing builds.
 
 ### WebAssembly (`wasm32-unknown-wasip1`)
 - Uses a **WASI Preview 1 reactor + WebGPU / WebGL 2 / CPU canvas + DOM/ARIA bridge**.

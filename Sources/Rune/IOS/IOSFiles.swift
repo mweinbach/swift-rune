@@ -90,6 +90,14 @@ public final class IOSSecurityScopedFileHandleProvider: FileHandleProvider, @unc
         self.scopeGuard = scopeGuard
     }
 
+    #if !os(WASI)
+    public func readRange(offset: UInt64, length: Int) throws -> Data {
+        let handle = try Foundation.FileHandle(forReadingFrom: URL(fileURLWithPath: scopeGuard.path))
+        defer { try? handle.close() }
+        return try RuneFileHandle.readFileRange(handle, offset: offset, length: length)
+    }
+    #endif
+
     public func readData() throws -> Data {
         try Data(contentsOf: URL(fileURLWithPath: scopeGuard.path))
     }

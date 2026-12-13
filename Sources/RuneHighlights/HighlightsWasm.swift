@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 // Generated from @pierre/highlights vendor/highlights.wasm.
 import Foundation
 
@@ -90190,3 +90191,4 @@ private func callIndirect1(_ m: WasmHighlightsModule, _ at: Int32) throws {
     default: try trap()
     }
 }
+#endif

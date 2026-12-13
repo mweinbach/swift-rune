@@ -243,7 +243,7 @@ struct ElInc2ParityTests {
                 .autofocus()
                 .cycle(Cycle(period: 1.0, stops: [(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)]))
                 .onPhysicalInput { s, ev, _ in
-                    if case .key(let code, _, let pressed, _) = ev, pressed, code == .keyA {
+                    if case .key(let code, _, let pressed, _, _, _) = ev, pressed, code == .keyA {
                         s.physCount += 1
                         return true
                     }

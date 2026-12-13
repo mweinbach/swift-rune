@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -271,8 +272,8 @@ enum SequenceDrawer {
 
         let boxBorder = groupBorder(paint)
         for (bIdx, b) in s.boxes.enumerated() {
-            let members = (0..<n).filter { s.participants[$0].group == bIdx }
-            guard let first = members.first, let last = members.last else { continue }
+            guard let first = s.participants.firstIndex(where: { $0.group == bIdx }),
+                  let last = s.participants.lastIndex(where: { $0.group == bIdx }) else { continue }
             var x0 = cx[first] - boxes[first].x * 0.5 - 10.0
             var x1 = cx[last] + boxes[last].x * 0.5 + 10.0
             let title = boxTitles[bIdx]
@@ -287,8 +288,9 @@ enum SequenceDrawer {
             groupsBg.label(title, center: Vec2((x0 + x1) * 0.5, 7.0 + title.size.y * 0.5), font: bold, color: paint.muted, align: .center)
         }
 
-        let created: [Bool] = (0..<n).map { i in
-            s.events.contains { if case let .create(a) = $0 { return a == i } else { return false } }
+        var created = [Bool](repeating: false, count: n)
+        for case let .create(i) in s.events where created.indices.contains(i) {
+            created[i] = true
         }
         for (i, p) in s.participants.enumerated() {
             let sz = boxes[i]
@@ -410,3 +412,4 @@ enum SequenceDrawer {
         c.stroke([Vec2(x - 8.0, y + 36.0), Vec2(x, y + 26.0), Vec2(x + 8.0, y + 36.0)], closed: false, width: 1.25, color: paint.line)
     }
 }
+#endif

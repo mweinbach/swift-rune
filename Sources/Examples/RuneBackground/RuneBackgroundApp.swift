@@ -45,10 +45,11 @@ private func bgButton(
 
 public func backgroundView(_ s: BackgroundState, _ cx: inout Cx<BackgroundState>) -> El<BackgroundState> {
     let t = Tok.theme(dark: cx.systemDark)
+    let availability = s.hudAvailability.rawValue.capitalized
     let hudAvailText: String = if let reason = s.hudFailure {
-        "HUD overlay: \(s.hudAvailability.rawValue) (\(reason))"
+        "HUD overlay: \(availability) (\(reason))"
     } else {
-        "HUD overlay: \(s.hudAvailability.rawValue)"
+        "HUD overlay: \(availability)"
     }
 
     return col()
@@ -237,7 +238,7 @@ public enum RuneBackgroundApp {
         let hudBox = OverlayBox()
         let capsuleBox = OverlayBox()
         let trayBox = TrayBox()
-        let isHeadless = ToolingArgs.parse(arguments).isHeadlessRequested
+        let isHeadless = ToolingArgs.parse(arguments).isHeadlessRequested || arguments.contains("--headless")
         let ignoredFlags: Set<String> = [
             "--open", "--accessory", "--release-gpu", "--hud-large",
             "--maximized", "--full-screen", "--tray",
@@ -259,8 +260,24 @@ public enum RuneBackgroundApp {
             return true
         }
         .onWindow { window in
-            let display = window.display().map(\.name) ?? "default"
-            RuneStandardIO.error("background: native window \(window.title) (number: \(String(describing: window.windowNumber))) on \(display)\n")
+            let native = try? window.withRawHandle { handle in
+                switch handle {
+                case .appKit: "AppKit"
+                case .win32: "Win32"
+                case .xlib: "Xlib"
+                case .wayland: "Wayland"
+                }
+            }
+            let display = try? window.withRawDisplayHandle { handle in
+                switch handle {
+                case .appKit: "AppKit"
+                case .windows: "Windows"
+                case .xlib: "Xlib"
+                case .wayland: "Wayland"
+                }
+            }
+            let fallback = "\(window.title) (number: \(String(describing: window.windowNumber)))"
+            RuneStandardIO.error("background: native window \(native ?? fallback) on \(display ?? window.display()?.name ?? "default")\n")
         }
         .onDisplayClose {
             RuneStandardIO.error("background: display closing\n")
@@ -345,6 +362,7 @@ public enum RuneBackgroundApp {
             )
             let tray = SystemTray(spec: spec) { event in
                 switch event {
+                case .hostChanged, .menuOpened, .filesDropped: break
                 case .activate(let token):
                     trayBox.lock.lock()
                     let currentTray = trayBox.tray
@@ -403,10 +421,10 @@ public enum RuneBackgroundApp {
         }
 
         if !isHeadless {
-            let ticker = app.handle()
-            Thread.detachNewThread {
-                while true {
+            Thread.detachNewThread { [weak ticker = appHandle] in
+                while !Thread.current.isCancelled {
                     Thread.sleep(forTimeInterval: 1.0)
+                    guard let ticker else { break }
                     ticker.update { state, _ in
                         state.ticks += 1
                     }
@@ -419,9 +437,8 @@ public enum RuneBackgroundApp {
                 }
             }
 
-            let commands = app.handle()
-            Thread.detachNewThread {
-                while let line = readLine() {
+            Thread.detachNewThread { [weak commands = appHandle] in
+                while let line = readLine(), let commands {
                     let words = line.split(whereSeparator: \.isWhitespace).map(String.init)
                     guard let cmd = words.first else { continue }
                     let arg1 = words.count > 1 ? words[1] : nil

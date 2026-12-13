@@ -56,7 +56,7 @@ import Testing
         let u2 = step(&state, .update(scale: 1.25, rotationCwDeg: -4))
         #expect(u2 == [.pinch(delta: 0, phase: .changed), .rotate(degrees: 4, phase: .changed)])
         let end = step(&state, .end(cancelled: true))
-        #expect(end == [.pinch(delta: 0, phase: .ended), .rotate(degrees: 0, phase: .ended)])
+        #expect(end == [.pinch(delta: 0, phase: .cancelled), .rotate(degrees: 0, phase: .cancelled)])
         #expect(state == .idle)
     }
 
@@ -70,13 +70,13 @@ import Testing
         _ = step(&state, .begin)
         _ = step(&state, .update(scale: 1.5, rotationCwDeg: 2))
         let reset = step(&state, .reset)
-        #expect(reset == [.pinch(delta: 0, phase: .ended), .rotate(degrees: 0, phase: .ended)])
+        #expect(reset == [.pinch(delta: 0, phase: .cancelled), .rotate(degrees: 0, phase: .cancelled)])
         #expect(state == .idle)
 
         // A second Begin without an intervening End closes the previous gesture first.
         _ = step(&state, .begin)
         let overlap = step(&state, .begin)
-        #expect(overlap == [.pinch(delta: 0, phase: .ended), .pinch(delta: 0, phase: .began)])
+        #expect(overlap == [.pinch(delta: 0, phase: .cancelled), .pinch(delta: 0, phase: .began)])
     }
 
     struct PinchState {
@@ -125,6 +125,16 @@ import Testing
         #expect(rt.state.rotates.count == 2)
         #expect(rt.state.rotates.map(\.phase) == [.began, .ended])
         #expect(abs(rt.state.angle - (-12.0)) < 1e-5, "CCW rotation: \(rt.state.angle)")
+
+        #expect(rt.state.magnifies.last?.cancelled == false)
+        #expect(rt.state.rotates.last?.cancelled == false)
+        for event in [LayerShellPinch.Event.begin, .update(scale: 1.25, rotationCwDeg: 2),
+                      LayerShellPinch.gdkEvent(phase: 3, scale: 1.25, angleDeltaDegrees: 0)] {
+            let effects = LayerShellPinch.step(state: &state, event: event)
+            #expect(LayerShellPinch.dispatch(effects, to: rt, at: rt.pointerPosition, now: 0.02))
+        }
+        #expect(rt.state.magnifies.last?.phase == .ended && rt.state.magnifies.last?.cancelled == true)
+        #expect(rt.state.rotates.last?.phase == .ended && rt.state.rotates.last?.cancelled == true)
     }
 
     // MARK: - pointer_tests.rs (0e519728c)

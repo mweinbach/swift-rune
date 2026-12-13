@@ -41,6 +41,13 @@ public struct GpuErrorScopeToken: Sendable, Equatable, Hashable {
     internal let threadId: ObjectIdentifier
 }
 
+/// All errors captured during one synchronous GPU operation.
+public struct GpuScopeErrors: Sendable, Equatable {
+    public let memory: GpuCapturedError?
+    public let `internal`: GpuCapturedError?
+    public let validation: GpuCapturedError?
+}
+
 /// Thread-scoped LIFO GPU error scope stack (`metal::device::ErrorScopes`).
 ///
 /// Background pipeline compilation threads push and pop their own scopes without colliding
@@ -56,8 +63,20 @@ public final class GpuErrorScopeStack: @unchecked Sendable {
     private let lock = NSLock()
     private var nextId: UInt32 = 1
     private var stack: [Entry] = []
+    private var uncaptured: (@Sendable (GpuCapturedError) -> Void)?
 
     public init() {}
+
+    /// Replace the device's callback without invoking or releasing application
+    /// closures under the scope lock. Scopes are local to the calling thread.
+    public func setUncapturedErrorHandler(_ handler: (@Sendable (GpuCapturedError) -> Void)?) {
+        let old = lock.withLock {
+            let old = uncaptured
+            uncaptured = handler
+            return old
+        }
+        withExtendedLifetime(old) {}
+    }
 
     public var depth: Int {
         lock.withLock { stack.count }
@@ -117,17 +136,78 @@ public final class GpuErrorScopeStack: @unchecked Sendable {
         }
     }
 
-    /// Runs `body` inside validation, internal, and out-of-memory scopes and returns the first
-    /// captured error (in validation -> internal -> out-of-memory order), matching `health::with_error_scopes`.
-    public func withAllScopes<R>(_ body: () -> R) -> (result: R, error: GpuCapturedError?) {
-        let oom = push(.outOfMemory)
-        let internalScope = push(.internal)
+    /// Deliver a backend error to the closest matching scope first.
+    /// An unhandled failure remains a thrown Swift error at its call site.
+    @discardableResult
+    public func report(_ filter: GpuErrorFilter, message: String) -> Bool {
+        if capture(filter, message: message) { return true }
+        guard let callback = lock.withLock({ uncaptured }) else { return false }
+        switch filter {
+        case .validation: callback(.validation(message))
+        case .outOfMemory: callback(.outOfMemory(message))
+        case .internal: callback(.internal(message))
+        }
+        return true
+    }
+
+    /// Omit an invalid operation after its failure was observed. A nil value
+    /// cannot be mistaken for a valid allocated resource or submitted draw.
+    public func checked<Value>(_ label: String, _ operation: () throws -> Value) throws -> Value? {
+        do {
+            return try operation()
+        } catch {
+            let filter: GpuErrorFilter
+            let detail: String
+            switch error {
+            case let failure as GpuCapturedError:
+                filter = failure.filter
+                switch failure {
+                case let .validation(message), let .internal(message), let .outOfMemory(message): detail = message
+                }
+            case let failure as GpuValidationError:
+                filter = .validation
+                detail = failure.message
+            case let failure as MetalShaderError:
+                if failure.kind == .compiler, capture(.internal, message: "\(label): \(failure.message)") { return nil }
+                filter = .validation
+                detail = failure.message
+            case is MetalWriteCheck.WriteError:
+                filter = .validation
+                detail = String(describing: error)
+            default: throw error
+            }
+            let message = label.isEmpty || detail.hasPrefix(label + ":") ? detail : "\(label): \(detail)"
+            if report(filter, message: message) { return nil }
+            throw error
+        }
+    }
+
+    /// Push validation, allocation, then internal scopes. Every scope is
+    /// popped in reverse order, even if an inner scope returned an error
+    /// or the operation threw a Swift error.
+    public func withErrorScopes<R>(_ body: () throws -> R) rethrows -> (result: R, errors: GpuScopeErrors) {
         let validation = push(.validation)
-        let result = body()
-        let vErr = pop(validation)
-        let iErr = pop(internalScope)
-        let oErr = pop(oom)
-        return (result, vErr ?? iErr ?? oErr)
+        let memory = push(.outOfMemory)
+        let internalScope = push(.internal)
+        func finish() -> GpuScopeErrors {
+            let internalError = pop(internalScope)
+            let memoryError = pop(memory)
+            let validationError = pop(validation)
+            return GpuScopeErrors(memory: memoryError, internal: internalError, validation: validationError)
+        }
+        do {
+            let result = try body()
+            return (result, finish())
+        } catch {
+            _ = finish()
+            throw error
+        }
+    }
+
+    /// Preserves the Swift API's first-error preference for existing callers.
+    public func withAllScopes<R>(_ body: () -> R) -> (result: R, error: GpuCapturedError?) {
+        let (result, errors) = withErrorScopes(body)
+        return (result, errors.validation ?? errors.internal ?? errors.memory)
     }
 }
 
@@ -163,13 +243,16 @@ public final class MetalDeviceLostState: @unchecked Sendable {
 
     /// Registers a callback to fire when the device is lost; fires immediately if already lost.
     public func setCallback(_ cb: @escaping @Sendable (GpuDeviceLostReason, String) -> Void) {
+        var retired: (@Sendable (GpuDeviceLostReason, String) -> Void)?
         let immediate: (GpuDeviceLostReason, String)? = lock.withLock {
             if let message {
                 return (reason, message)
             }
+            retired = callback
             callback = cb
             return nil
         }
+        withExtendedLifetime(retired) {}
         if let immediate {
             cb(immediate.0, immediate.1)
         }
@@ -224,99 +307,7 @@ public struct GpuTextureUsage: OptionSet, Sendable, Equatable, Hashable {
     public static let textureBinding = GpuTextureUsage(rawValue: 1 << 2)
     public static let storageBinding = GpuTextureUsage(rawValue: 1 << 3)
     public static let renderAttachment = GpuTextureUsage(rawValue: 1 << 4)
-}
-
-/// Portable texture format metadata for `MetalWriteCheck`.
-public enum GpuTextureFormat: String, Sendable, Equatable, Hashable, Codable {
-    case r8Unorm
-    case rg8Unorm
-    case rgba8Unorm
-    case rgba8UnormSrgb
-    case bgra8Unorm
-    case bgra8UnormSrgb
-    case rgba16Float
-    case rgba32Float
-    case depth24Plus
-    case depth24PlusStencil8
-    case depth32Float
-    case depth32FloatStencil8
-    case stencil8
-    case bc1RgbaUnorm
-    case bc1RgbaUnormSrgb
-    case bc7RgbaUnorm
-    case bc7RgbaUnormSrgb
-
-    public var blockDimensions: (width: UInt32, height: UInt32) {
-        switch self {
-        case .bc1RgbaUnorm, .bc1RgbaUnormSrgb, .bc7RgbaUnorm, .bc7RgbaUnormSrgb:
-            return (4, 4)
-        default:
-            return (1, 1)
-        }
-    }
-
-    public var hasDepthAspect: Bool {
-        switch self {
-        case .depth24Plus, .depth24PlusStencil8, .depth32Float, .depth32FloatStencil8:
-            return true
-        default:
-            return false
-        }
-    }
-
-    public var hasStencilAspect: Bool {
-        switch self {
-        case .depth24PlusStencil8, .depth32FloatStencil8, .stencil8:
-            return true
-        default:
-            return false
-        }
-    }
-
-    public var isDepthStencil: Bool { hasDepthAspect || hasStencilAspect }
-
-    public func removingSrgbSuffix() -> GpuTextureFormat {
-        switch self {
-        case .rgba8UnormSrgb: return .rgba8Unorm
-        case .bgra8UnormSrgb: return .bgra8Unorm
-        case .bc1RgbaUnormSrgb: return .bc1RgbaUnorm
-        case .bc7RgbaUnormSrgb: return .bc7RgbaUnorm
-        default: return self
-        }
-    }
-
-    public func hasAspect(_ aspect: GpuTextureAspect) -> Bool {
-        switch aspect {
-        case .all: return true
-        case .depthOnly: return hasDepthAspect
-        case .stencilOnly: return hasStencilAspect
-        }
-    }
-
-    public func blockCopySize(aspect: GpuTextureAspect) -> UInt32? {
-        switch (self, aspect) {
-        case (.r8Unorm, .all), (.stencil8, .all), (.stencil8, .stencilOnly):
-            return 1
-        case (.rg8Unorm, .all):
-            return 2
-        case (.rgba8Unorm, .all), (.rgba8UnormSrgb, .all), (.bgra8Unorm, .all), (.bgra8UnormSrgb, .all):
-            return 4
-        case (.rgba16Float, .all):
-            return 8
-        case (.rgba32Float, .all):
-            return 16
-        case (.depth32Float, .all), (.depth32Float, .depthOnly), (.depth32FloatStencil8, .depthOnly):
-            return 4
-        case (.depth24PlusStencil8, .stencilOnly), (.depth32FloatStencil8, .stencilOnly):
-            return 1
-        case (.bc1RgbaUnorm, .all), (.bc1RgbaUnormSrgb, .all):
-            return 8
-        case (.bc7RgbaUnorm, .all), (.bc7RgbaUnormSrgb, .all):
-            return 16
-        default:
-            return nil
-        }
-    }
+    public static let transientAttachment = GpuTextureUsage(rawValue: 1 << 5)
 }
 
 public enum GpuTextureDimension: Sendable, Equatable, Hashable {
@@ -329,6 +320,9 @@ public enum GpuTextureAspect: Sendable, Equatable, Hashable {
     case all
     case depthOnly
     case stencilOnly
+    case plane0
+    case plane1
+    case plane2
 }
 
 public struct GpuOrigin3D: Sendable, Equatable, Hashable {
@@ -372,14 +366,24 @@ public enum MetalWriteCheck {
         public var size: GpuExtent3D
         public var mips: UInt32
         public var samples: UInt32
+        /// Physical storage may be BGR10_XR while the shader sees RGBA16Float.
+        public var compactXr: Bool
+
+        public func blockCopySize(aspect: GpuTextureAspect = .all) -> UInt32? {
+            guard compactXr else { return format.blockCopySize(aspect: aspect) }
+            guard format == .rgba16Float, aspect == .all, dimension == .d2, samples == 1 else { return nil }
+            return 4
+        }
 
         public init(
             format: GpuTextureFormat,
             dimension: GpuTextureDimension = .d2,
             size: GpuExtent3D,
             mips: UInt32 = 1,
-            samples: UInt32 = 1
+            samples: UInt32 = 1,
+            compactXr: Bool = false
         ) {
+            self.compactXr = compactXr
             self.format = format
             self.dimension = dimension
             self.size = size
@@ -431,6 +435,10 @@ public enum MetalWriteCheck {
         public let row: Int
         public let image: Int
 
+        public static func packed(len: Int, row: Int, image: Int) -> Span {
+            Span(offset: 0, end: len, row: row, image: image)
+        }
+
         public var bytes: Range<Int> { offset..<end }
         public var rebased: Span { Span(offset: 0, end: end - offset, row: row, image: image) }
     }
@@ -467,7 +475,7 @@ public enum MetalWriteCheck {
     public static func isFullMip(target: Target, mip: UInt32, origin: GpuOrigin3D, size: GpuExtent3D) -> Bool {
         let w = mip < 32 ? max(target.size.width >> mip, 1) : 1
         let h = mip < 32 ? max(target.size.height >> mip, 1) : 1
-        return origin.x == 0 && origin.y == 0 && size.width == w && size.height == h
+        return origin.x == 0 && origin.y == 0 && size.width >= w && size.height >= h
     }
 
     public static func checkWrite(
@@ -485,7 +493,7 @@ public enum MetalWriteCheck {
         guard target.format.hasAspect(aspect) else { return .failure(.aspect) }
         guard depthStencilCopyable(target.format, aspect: aspect, direction: .bufferToTexture) else { return .failure(.depthStencil) }
         guard target.samples <= 1 else { return .failure(.multisampled) }
-        guard let block = target.format.blockCopySize(aspect: aspect) else { return .failure(.format) }
+        guard let block = target.blockCopySize(aspect: aspect) else { return .failure(.format) }
         switch linear(format: target.format, block: block, layout: layout, size: size, length: UInt64(max(0, dataLength))) {
         case let .success(span):
             return .success(isEmpty(size) ? nil : span)
@@ -513,7 +521,7 @@ public enum MetalWriteCheck {
         guard place.usage.contains(texUsage), buffer.usage.contains(bufUsage) else { return .failure(.usage) }
         guard depthStencilCopyable(format, aspect: aspect, direction: direction) else { return .failure(.depthStencil) }
         guard place.target.samples == 1 else { return .failure(.multisampled) }
-        guard let block = format.blockCopySize(aspect: aspect) else { return .failure(.format) }
+        guard let block = place.target.blockCopySize(aspect: aspect) else { return .failure(.format) }
         let offsetAlignment: UInt64 = format.isDepthStencil ? 4 : UInt64(block)
         guard layout.offset % offsetAlignment == 0 else { return .failure(.unalignedOffset) }
         if let row = layout.bytesPerRow, row % copyBytesPerRowAlignment != 0 {
@@ -533,7 +541,8 @@ public enum MetalWriteCheck {
         same: Bool,
         size: GpuExtent3D
     ) -> Result<Bool, WriteError> {
-        guard src.target.format.removingSrgbSuffix() == dst.target.format.removingSrgbSuffix() else {
+        guard src.target.compactXr == dst.target.compactXr,
+              src.target.format.removingSrgbSuffix() == dst.target.format.removingSrgbSuffix() else {
             return .failure(.formats)
         }
         if case let .failure(err) = checkRegion(target: src.target, mip: src.mip, at: src.origin, size: size, whole: wholeOnly(src.target)) {
@@ -584,6 +593,17 @@ public enum MetalWriteCheck {
         return .success(resolvedSize)
     }
 
+    public static func checkWriteBuffer(
+        buffer: BufferSide, offset: UInt64, len: UInt64
+    ) -> Result<Void, WriteError> {
+        guard buffer.usage.contains(.copyDst) else { return .failure(.usage) }
+        guard offset.isMultiple(of: copyBufferAlignment), len.isMultiple(of: copyBufferAlignment) else {
+            return .failure(.unalignedBuffer)
+        }
+        guard offset <= buffer.size, len <= buffer.size - offset else { return .failure(.outOfBounds) }
+        return .success(())
+    }
+
     public static func checkClearBuffer(
         buffer: BufferSide,
         offset: UInt64,
@@ -627,6 +647,7 @@ public enum MetalWriteCheck {
         case .all: return true
         case .depthOnly: return !format.hasStencilAspect
         case .stencilOnly: return !format.hasDepthAspect
+        case .plane0, .plane1, .plane2: return false
         }
     }
 
@@ -827,34 +848,15 @@ public enum MetalDeviceCapabilities {
         height: UInt32,
         data: [UInt8]
     ) -> Bool {
-        guard let block = format.blockCopySize(aspect: .all),
-              width > 0, height > 0,
-              let rowBytes = Int(exactly: UInt64(width) * UInt64(block))
-        else {
-            return false
-        }
-        let (need, needOv) = rowBytes.multipliedReportingOverflow(by: Int(height))
-        guard !needOv, data.count >= need else { return false }
-        let (xEnd, xOv) = Int(x).addingReportingOverflow(Int(width))
-        let (yEnd, yOv) = Int(y).addingReportingOverflow(Int(height))
-        guard !xOv, !yOv, xEnd <= texture.width, yEnd <= texture.height else { return false }
-        let region = MTLRegion(
-            origin: MTLOrigin(x: Int(x), y: Int(y), z: 0),
-            size: MTLSize(width: Int(width), height: Int(height), depth: 1)
-        )
-        let bpr = height > 1 ? rowBytes : 0
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            texture.replace(
-                region: region,
-                mipmapLevel: 0,
-                slice: 0,
-                withBytes: base,
-                bytesPerRow: bpr,
-                bytesPerImage: 0
-            )
-        }
-        return true
+        guard width > 0, height > 0, let block = format.blockCopySize() else { return false }
+        let (bw, _) = format.blockDimensions
+        guard let rowBytes = UInt32(exactly: UInt64((width - 1) / bw + 1) * UInt64(block)) else { return false }
+        do {
+            try writeTexture(texture, format: format, usage: .copyDst, origin: .init(x: x, y: y),
+                             size: .init(width: width, height: height),
+                             layout: .init(bytesPerRow: rowBytes), data: data)
+            return true
+        } catch { return false }
     }
 
     /// Encodes a clear-only render pass to zero an uninitialized Private render-target subresource

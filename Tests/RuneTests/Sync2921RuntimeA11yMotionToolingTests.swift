@@ -460,12 +460,14 @@ struct Sync2921ToolingWave1BTests {
         #expect(names.contains("--whole-window"))
         #expect(toolingFlagsFor(devTooling: false).isEmpty)
 
-        #expect(RELAUNCH_DROPS == ["--window-script"])
+        #expect(RELAUNCH_DROPS == ["--window-script", "--inspect-socket"])
         let stripped = withoutRelaunchDrops([
             "--theme", "dark",
             "--window-script", "run.json",
             "--size", "800x600",
             "--window-script=other.json",
+            "--inspect-socket", "/tmp/rune-session",
+            "--inspect-background", "--inspect-socket=-",
             "--settle",
         ])
         #expect(stripped == ["--theme", "dark", "--size", "800x600", "--settle"])

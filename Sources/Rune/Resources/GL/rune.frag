@@ -3,6 +3,7 @@ precision highp sampler2D;
 #endif
 
 uniform vec2 uViewport;
+uniform int uImageEncoded;
 uniform sampler2D uGlyphAtlas;
 uniform sampler2D uImageAtlas;
 
@@ -39,27 +40,94 @@ float filteredGlyph(vec2 atlasUV) {
     return mix(mix(topLeft, topRight, f.x), mix(bottomLeft, bottomRight, f.x), f.y);
 }
 
-vec4 sampleImage(vec2 coords) {
+vec3 image_linear_srgb(vec3 c, uint flags) {
+    if ((flags & 40u) == 8u) {
+        return vec3(1.2249402 * c.r - 0.22494018 * c.g,
+            -0.042056955 * c.r + 1.042057 * c.g,
+            -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b);
+    }
+    if ((flags & 32u) != 0u) {
+        return vec3(1.660491 * c.r - 0.5876411 * c.g - 0.07284986 * c.b,
+            -0.12455048 * c.r + 1.1328999 * c.g - 0.008349422 * c.b,
+            -0.018150764 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
+    }
+    return c;
+}
+
+vec4 imageColor(vec4 c) {
+    uint flags = uint(max(0.0, params.z) + 0.5);
+    if ((flags & 57u) != 0u) {
+        if (c.a <= 0.0) return vec4(0.0);
+        vec3 linear = c.rgb;
+        if (uImageEncoded != 0 && (flags & 16u) == 0u) {
+            linear = mix(pow((linear + 0.055) / 1.055, vec3(2.4)), linear / 12.92, lessThanEqual(linear, vec3(0.04045)));
+        } else if (uImageEncoded == 0 && (flags & 16u) != 0u) {
+            // The reference atlas may contain mixed encodings. Undo the
+            // texture's automatic sRGB decode on scene-linear bytes.
+            linear = mix(1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055, 12.92 * linear, lessThanEqual(linear, vec3(0.0031308)));
+        }
+        if ((flags & 1u) != 0u) linear /= c.a;
+        c.rgb = image_linear_srgb(linear, flags);
+        if (uImageEncoded != 0) {
+            vec3 x = clamp(c.rgb, 0.0, 1.0);
+            c.rgb = mix(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, 12.92 * x, lessThanEqual(x, vec3(0.0031308)));
+        }
+    }
+    return premultiplied(c, 1.0);
+}
+
+int wrappedIndex(int x, int n, int wrap) {
+    if (wrap == 2) return clamp(x, 0, n - 1);
+    int period = wrap == 4 ? 2 * n : n;
+    int m = x % period;
+    if (m < 0) m += period;
+    return m >= n ? period - 1 - m : m;
+}
+
+vec4 sampleImage(vec2 coords, vec2 point) {
     vec2 size = vec2(textureSize(uImageAtlas, 0));
     vec2 start = clamp(uv.xy, 0.0, 1.0) * size;
     vec2 end = clamp(uv.zw, 0.0, 1.0) * size;
     vec2 lower = min(start, end);
     vec2 upper = max(start, end);
-    if (all(greaterThan(border.zw, border.xy))) {
+    int wrap = int(max(params.w, 0.0) + 0.5);
+    bool nearest = (uint(max(0.0, params.z) + 0.5) & 4u) != 0u;
+    if (wrap <= 1 && all(greaterThan(border.zw, border.xy))) {
         lower = clamp(border.xy, vec2(0.0), size);
         upper = clamp(border.zw, vec2(0.0), size);
     }
     // Normalizing an integer texel edge can round it just outside its atlas slot.
     vec2 lo = min(floor(lower + lower * 1.1920929e-7), size - 1.0);
     vec2 hi = clamp(ceil(upper - upper * 1.1920929e-7) - 1.0, lo, size - 1.0);
-    vec2 pixel = clamp(mix(start, end, coords) - 0.5, lo, hi);
-    ivec2 first = ivec2(floor(pixel));
-    ivec2 last = min(first + ivec2(1), ivec2(hi));
+    vec2 pixel;
+    ivec2 first, last;
+    if (wrap <= 1) {
+        vec2 uvPos = mix(start, end, coords);
+        if (nearest) return imageColor(texelFetch(uImageAtlas, ivec2(clamp(floor(uvPos), lo, hi)), 0));
+        pixel = clamp(uvPos - 0.5, lo, hi);
+        first = ivec2(floor(pixel));
+        last = min(first + ivec2(1), ivec2(hi));
+    } else {
+        if (any(lessThanEqual(border.zw, vec2(0.0)))) return vec4(0.0);
+        ivec2 dim = ivec2(hi - lo) + ivec2(1);
+        vec2 uvPos = (point - border.xy) / border.zw * vec2(dim);
+        if (wrap == 2) {
+            uvPos = clamp(uvPos, vec2(-1.0), vec2(dim) + 1.0);
+        } else {
+            vec2 period = vec2(dim) * (wrap == 4 ? 2.0 : 1.0);
+            uvPos = mix(uvPos, mod(uvPos, period), greaterThan(abs(uvPos), vec2(1048576.0)));
+        }
+        pixel = uvPos - (nearest ? 0.0 : 0.5);
+        ivec2 b = ivec2(floor(pixel));
+        first = ivec2(lo) + ivec2(wrappedIndex(b.x, dim.x, wrap), wrappedIndex(b.y, dim.y, wrap));
+        if (nearest) return imageColor(texelFetch(uImageAtlas, first, 0));
+        last = ivec2(lo) + ivec2(wrappedIndex(b.x + 1, dim.x, wrap), wrappedIndex(b.y + 1, dim.y, wrap));
+    }
     vec2 f = fract(pixel);
-    vec4 topLeft = premultiplied(texelFetch(uImageAtlas, first, 0), 1.0);
-    vec4 topRight = premultiplied(texelFetch(uImageAtlas, ivec2(last.x, first.y), 0), 1.0);
-    vec4 bottomLeft = premultiplied(texelFetch(uImageAtlas, ivec2(first.x, last.y), 0), 1.0);
-    vec4 bottomRight = premultiplied(texelFetch(uImageAtlas, last, 0), 1.0);
+    vec4 topLeft = imageColor(texelFetch(uImageAtlas, first, 0));
+    vec4 topRight = imageColor(texelFetch(uImageAtlas, ivec2(last.x, first.y), 0));
+    vec4 bottomLeft = imageColor(texelFetch(uImageAtlas, ivec2(first.x, last.y), 0));
+    vec4 bottomRight = imageColor(texelFetch(uImageAtlas, last, 0));
     return mix(mix(topLeft, topRight, f.x), mix(bottomLeft, bottomRight, f.x), f.y);
 }
 
@@ -81,10 +149,22 @@ float boxDistance(vec2 p, vec2 halfSize, vec4 corners) {
     return mix(sd, squircle, 0.35 * saturate(min(u.x, u.y) * 2.0));
 }
 
+float sd_slanted(vec2 p, vec2 halfSize, vec4 corners, float tangent) {
+    if (halfSize.y <= 0.0 || tangent == 0.0 || isnan(tangent) || isinf(tangent)) {
+        return boxDistance(p, halfSize, corners);
+    }
+    float limit = halfSize.x / halfSize.y;
+    float t = clamp(tangent, -limit, limit);
+    float inv = inversesqrt(1.0 + t*t);
+    float x = max(0.0, halfSize.x - abs(t)*halfSize.y);
+    return boxDistance(vec2((p.x + t*p.y)*inv, p.y), vec2(x*inv, halfSize.y), corners);
+}
+
 float coverage(float sd) { return saturate(0.5 - sd); }
 
 vec4 roundedRect(vec2 p, vec2 halfSize) {
-    float outer = boxDistance(p, halfSize, radii);
+    bool slanted = params.x >= 0.0 && uv.z == 0.0 && uv.w < 0.0;
+    float outer = sd_slanted(p, halfSize, radii, slanted ? uv.x : 0.0);
     float outerCoverage = coverage(outer);
     if (border.a <= 0.0001 || outerCoverage <= 0.0) return premultiplied(fillColor, outerCoverage);
     float inner = outer - 10.0;
@@ -95,7 +175,7 @@ vec4 roundedRect(vec2 p, vec2 halfSize) {
         vec2 inset = vec2(edges.w + edges.y, edges.x + edges.z) * 0.5;
         vec4 insetRadius = (edges.xxzz + edges.wyyw) * 0.5;
         vec4 innerRadii = sign(radii) * max(abs(radii) - insetRadius, 0.0);
-        inner = boxDistance(p - shift, max(halfSize - inset, 0.0), innerRadii);
+        inner = slanted ? outer + params.x : boxDistance(p - shift, max(halfSize - inset, 0.0), innerRadii);
     }
     float fillCoverage = border.a >= 0.999 ? coverage((outer + inner) * 0.5) : outerCoverage;
     vec4 stroke = premultiplied(border, max(outerCoverage - coverage(inner), 0.0));
@@ -215,6 +295,86 @@ float ringArc(vec2 p, vec2 halfSize, float radius) {
     return 2.0 * top + 3.0 * arc + 2.0 * side + angle * r;
 }
 
+// Analytic coverage for a dotted, dashed or wavy text line.
+float deco_line_cov(vec2 local, vec2 size, float thickness, vec4 pattern) {
+    if (thickness <= 0.0 || size.x <= 0.0 || size.y <= 0.0) {
+        return 0.0;
+    }
+    float hx = clamp(min(size.x, local.x + 0.5) - max(0.0, local.x - 0.5), 0.0, 1.0);
+    if (hx <= 0.0) {
+        return 0.0;
+    }
+    float period = max(pattern.x, 1.0);
+    float y_mid = local.y - size.y * 0.5;
+    float hw = thickness * 0.5;
+    float r = max(hw, 0.5);
+    float weight = min(thickness, 1.0);
+    if (pattern.w < 1.5) {
+        float u = local.x + pattern.z;
+        float dx = u - (floor(u / period) + 0.5) * period;
+        float d = length(vec2(dx, y_mid)) - r;
+        return clamp(0.5 - d, 0.0, 1.0) * weight * hx;
+    }
+    if (pattern.w < 2.5) {
+        float dash = clamp(pattern.y, 0.0, period);
+        float hy = clamp(min(hw, y_mid + 0.5) - max(-hw, y_mid - 0.5), 0.0, 1.0);
+        if (dash >= period) {
+            return hx * hy;
+        }
+        float a = local.x + pattern.z - dash * 0.5;
+        float m = a - period * floor(a / period + 0.5);
+        float dh = dash * 0.5;
+        float cx = clamp(min(dh, m + 0.5) - max(-dh, m - 0.5), 0.0, 1.0);
+        return cx * hx * hy;
+    }
+    float amp = max(pattern.y, 0.0);
+    float half_p = period * 0.5;
+    float quarter_p = period * 0.25;
+    float k = 6.2831853 / period;
+    float x = local.x + pattern.z;
+    float u = x - period * floor(x / period);
+    float y = y_mid;
+    if (u >= half_p) {
+        u = u - half_p;
+        y = -y;
+    }
+    if (u > quarter_p) {
+        u = half_p - u;
+    }
+    float hm = quarter_p * 0.5;
+    float t = 0.0;
+    float best = u * u + y * y;
+    float dy1 = amp * 0.70710678 - y;
+    float d1 = (hm - u) * (hm - u) + dy1 * dy1;
+    if (d1 < best) {
+        best = d1;
+        t = hm;
+    }
+    float dy2 = amp - y;
+    float d2 = (quarter_p - u) * (quarter_p - u) + dy2 * dy2;
+    if (d2 < best) {
+        best = d2;
+        t = quarter_p;
+    }
+    float dy3 = -amp * 0.70710678 - y;
+    float d3 = (-hm - u) * (-hm - u) + dy3 * dy3;
+    if (d3 < best) {
+        t = -hm;
+    }
+    float s0 = sin(k * t);
+    float c0 = cos(k * t);
+    float f0 = amp * s0 - y;
+    float fp0 = amp * k * c0;
+    t = clamp(t - ((t - u) + f0 * fp0) / (1.0 + fp0 * fp0), -quarter_p, quarter_p);
+    float s1 = sin(k * t);
+    float c1 = cos(k * t);
+    float f1 = amp * s1 - y;
+    float fp1 = amp * k * c1;
+    t = clamp(t - ((t - u) + f1 * fp1) / (1.0 + fp1 * fp1), -quarter_p, quarter_p);
+    float dist = length(vec2(t - u, amp * sin(k * t) - y));
+    return clamp(0.5 - (dist - r), 0.0, 1.0) * weight * hx;
+}
+
 float dashedRing(vec2 p, vec2 halfSize, float outerCoverage) {
     float width = max(0.5, params.x);
     float mask = ringCoverage(p, halfSize, width, outerCoverage);
@@ -261,7 +421,11 @@ vec4 shade(vec2 pixel) {
     if (kind == 5) return premultiplied(fillColor, segment(pixel));
     if (kind == 6) return premultiplied(fillColor, triangle(pixel));
 
-    float outerCoverage = coverage(boxDistance(p, halfSize, radii));
+    if (kind == 10 && uv.w > 0.5) {
+        return premultiplied(fillColor, deco_line_cov(p + halfSize, rect.zw, params.x, uv));
+    }
+    float tangent = (kind == 4 || (kind == 11 && uv.z == 0.0)) ? uv.w : 0.0;
+    float outerCoverage = coverage(sd_slanted(p, halfSize, radii, tangent));
     if (outerCoverage <= 0.0) return vec4(0.0);
     if (kind == 3) {
         vec4 r4 = max(vec4(0.0), abs(radii) - vec4(params.z));
@@ -271,11 +435,43 @@ vec4 shade(vec2 pixel) {
     if (kind == 4) return linearGradient(p, halfSize, outerCoverage);
     if (kind == 7) {
         vec2 coords = clamp((p + halfSize) / max(rect.zw, 0.0001), 0.0, 1.0);
-        return sampleImage(coords) * vec4(fillColor.rgb, 1.0) * (fillColor.a * outerCoverage);
+        vec4 tex = sampleImage(coords, p + halfSize + rect.xy);
+        uint flags = uint(max(0.0, params.z) + 0.5);
+        if ((flags & 2u) != 0u) tex = vec4(tex.a);
+        else if ((flags & 64u) != 0u) {
+            if (uImageEncoded != 0) {
+                tex.rgb = max(vec3(tex.a) - tex.rgb, vec3(0.0));
+            } else if (tex.a > 0.0) {
+                vec3 x = clamp(tex.rgb / tex.a, 0.0, 1.0);
+                vec3 inv = 1.0 - mix(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, 12.92 * x, lessThanEqual(x, vec3(0.0031308)));
+                tex.rgb = mix(pow((inv + 0.055) / 1.055, vec3(2.4)), inv / 12.92, lessThanEqual(inv, vec3(0.04045))) * tex.a;
+            }
+        }
+        return tex * vec4(fillColor.rgb, 1.0) * (fillColor.a * outerCoverage);
     }
     if (kind == 10) return premultiplied(fillColor, dashedRing(p, halfSize, outerCoverage));
+    if (kind == 11 && params.z < 0.0) {
+        vec2 local = p + halfSize - uv.xy;
+        float t;
+        if (uv.z > 0.0) {
+            t = length(local / max(uv.zw, vec2(1e-6)));
+        } else if (uv.z < 0.0) {
+            float horizontal = local.x < 0.0 ? -1.57079633 : 1.57079633;
+            float angle = local.y == 0.0 ? (local.x == 0.0 ? 0.0 : horizontal) : atan(local.x, -local.y);
+            float turn = (angle - uv.w) * 0.159154943;
+            t = turn - floor(turn);
+        } else {
+            t = 0.5 + dot(p, uv.xy);
+        }
+        bool clipStart = params.x >= 1.5, clipEnd = params.w >= 1.5;
+        float lo = clipStart ? params.x - 2.0 : params.x;
+        float hi = clipEnd ? params.w - 2.0 : params.w;
+        if ((clipStart && t < lo) || (clipEnd && t >= hi)) return vec4(0.0);
+        float u = hi <= lo + 1e-6 ? (t >= lo ? 1.0 : 0.0) : clamp((t - lo) / (hi - lo), 0.0, 1.0);
+        return mix(fillColor, border, u) * outerCoverage;
+    }
     if (kind == 11) {
-        float t = saturate(length((pixel - uv.xy) / max(uv.zw, 0.001)));
+        float t = uv.z == 0.0 ? saturate(0.5 + dot(p, uv.xy)) : saturate(length((pixel - uv.xy) / max(uv.zw, 0.001)));
         return premultiplied(mix(fillColor, border, t), outerCoverage);
     }
     return vec4(0.0);

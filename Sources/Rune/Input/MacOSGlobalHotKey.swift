@@ -155,7 +155,7 @@ public enum MacOSCarbonKeyMap {
         case .arrowUp: return "up"
         case .arrowDown: return "down"
         case .function(let n): return "f\(n)"
-        case .contextMenu, .printScreen, .capsLock, .numLock, .scrollLock, .modeChange, .groupNext, .pause: return nil
+        case .contextMenu, .printScreen, .capsLock, .numLock, .scrollLock, .modeChange, .groupNext, .media, .browserBack, .browserForward, .pause: return nil
         }
     }
 

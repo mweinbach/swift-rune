@@ -253,8 +253,8 @@ public enum Cursor: Sendable, Hashable {
     }
 
     private static func loadBundledPNG(named name: String, hot: SIMD2<Float>, crisp: Bool) -> CursorImage? {
-        guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "Cursors")
-            ?? Bundle.module.url(forResource: name, withExtension: "png"),
+        guard let url = Bundle.runeModule.url(forResource: name, withExtension: "png", subdirectory: "Cursors")
+            ?? Bundle.runeModule.url(forResource: name, withExtension: "png"),
               let data = try? Data(contentsOf: url), !data.isEmpty else {
             return nil
         }
@@ -267,9 +267,11 @@ public enum Cursor: Sendable, Hashable {
 @MainActor
 public final class MacOSCursorCache {
     public static let shared = MacOSCursorCache()
-    private static let maxEntries = 32
-    private var cache: [CursorImage: NSCursor] = [:]
-    private var order: [CursorImage] = []
+    private let cache = CursorImageCache<NSCursor>()
+    private lazy var moveCursor = systemImage(named: "move") ?? NSCursor.openHand
+    private lazy var cellCursor = systemImage(named: "cell") ?? Cursor.bundledImage(for: .cell)
+        .flatMap { self.customCursor(for: $0) } ?? NSCursor.crosshair
+    private lazy var hiddenCursor = transparentCursor()
 
     private init() {}
 
@@ -288,19 +290,19 @@ public final class MacOSCursorCache {
         case .notAllowed:
             return .operationNotAllowed
         case .move, .allScroll:
-            return .openHand
+            return moveCursor
         case .resizeColumn:
-            return .resizeLeftRight
+            return namedCursor(["columnResizeCursor"]) ?? .resizeLeftRight
         case .resizeRow:
-            return .resizeUpDown
+            return namedCursor(["rowResizeCursor"]) ?? .resizeUpDown
         case .resizeEw:
-            return namedCursor(["resizeLeftRightCursor"]) ?? .resizeLeftRight
+            return frameResize(.left) ?? .resizeLeftRight
         case .resizeNs:
-            return namedCursor(["resizeUpDownCursor"]) ?? .resizeUpDown
+            return frameResize(.top) ?? .resizeUpDown
         case .resizeNwse:
-            return namedCursor(["_windowResizeNorthWestSouthEastCursor"]) ?? .crosshair
+            return frameResize(.topLeft) ?? namedCursor(["_windowResizeNorthWestSouthEastCursor"]) ?? .crosshair
         case .resizeNesw:
-            return namedCursor(["_windowResizeNorthEastSouthWestCursor"]) ?? .crosshair
+            return frameResize(.topRight) ?? namedCursor(["_windowResizeNorthEastSouthWestCursor"]) ?? .crosshair
         case .resizeN:
             return .resizeUp
         case .resizeE:
@@ -312,10 +314,7 @@ public final class MacOSCursorCache {
         case .crosshair:
             return .crosshair
         case .cell:
-            if let img = Cursor.bundledImage(for: .cell), let cur = customCursor(for: img) {
-                return cur
-            }
-            return .crosshair
+            return cellCursor
         case .alias:
             return .dragLink
         case .copy:
@@ -329,10 +328,31 @@ public final class MacOSCursorCache {
         case .zoomOut:
             return namedCursor(["zoomOutCursor", "_zoomOutCursor"]) ?? .arrow
         case .hidden:
-            return transparentCursor()
+            return hiddenCursor
         case .image(let img):
             return customCursor(for: img) ?? .arrow
         }
+    }
+
+    // NSCursorFrameResizePosition is an NSUInteger bit mask in AppKit.
+    // Resolve the macOS 15 selectors lazily so older SDKs still build.
+    private enum ResizePosition: UInt {
+        case top = 1, left = 2, topLeft = 3, topRight = 9
+    }
+
+    private func frameResize(_ position: ResizePosition) -> NSCursor? {
+        let selector = NSSelectorFromString("frameResizeCursorFromPosition:inDirections:")
+        guard let method = class_getClassMethod(NSCursor.self, selector) else { return nil }
+        typealias Get = @convention(c) (AnyObject, Selector, UInt, UInt) -> Unmanaged<NSCursor>?
+        let get = unsafeBitCast(method_getImplementation(method), to: Get.self)
+        return get(NSCursor.self as AnyObject, selector, position.rawValue, 3)?.takeUnretainedValue()
+    }
+
+    private func systemImage(named name: String) -> NSCursor? {
+        let root = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/"
+            + "HIServices.framework/Versions/A/Resources/cursors/"
+        guard let image = NSImage(contentsOfFile: root + name + "/cursor.pdf"), image.isValid else { return nil }
+        return NSCursor(image: image, hotSpot: NSPoint(x: image.size.width * 0.5, y: image.size.height * 0.5))
     }
 
     private func namedCursor(_ selectors: [String]) -> NSCursor? {
@@ -347,8 +367,25 @@ public final class MacOSCursorCache {
     }
 
     public func apply(_ spec: Cursor) {
+        #if RUNE_MACOS_BACKGROUND_CURSOR
+        _ = Self.backgroundCursor
+        #endif
         cursor(for: spec).set()
     }
+
+    #if RUNE_MACOS_BACKGROUND_CURSOR
+    // Like Rust's optional macos-background-cursor feature, opt in only when
+    // a nonactivating panel must own the pointer in an inactive application.
+    private static let backgroundCursor: Void = {
+        let symbols = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let main = dlsym(symbols, "_CGSDefaultConnection"),
+              let set = dlsym(symbols, "CGSSetConnectionProperty") else { return }
+        typealias Get = @convention(c) () -> Int32
+        typealias Set = @convention(c) (Int32, Int32, CFString, CFBoolean) -> Int32
+        let id = unsafeBitCast(main, to: Get.self)()
+        _ = unsafeBitCast(set, to: Set.self)(id, id, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }()
+    #endif
 
     private func transparentCursor() -> NSCursor {
         let rep = NSBitmapImageRep(
@@ -371,30 +408,62 @@ public final class MacOSCursorCache {
         return NSCursor(image: img, hotSpot: .zero)
     }
 
-    private func customCursor(for spec: CursorImage) -> NSCursor? {
-        if let cached = cache[spec] {
-            return cached
+    func customCursor(for spec: CursorImage) -> NSCursor? {
+        cache.get(spec, scale: 2) { raster in
+            let width = raster.width, height = raster.height
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bitmapFormat: [], bytesPerRow: width * 4,
+                bitsPerPixel: 32
+            ), let data = rep.bitmapData, rep.bytesPerRow >= width * 4 else { return nil }
+            for y in 0..<height {
+                for x in 0..<width {
+                    let src = (y * width + x) * 4
+                    let dst = y * rep.bytesPerRow + x * 4
+                    let alpha = Int(raster.rgba[src + 3])
+                    for channel in 0..<3 {
+                        data[dst + channel] = UInt8((Int(raster.rgba[src + channel]) * alpha + 127) / 255)
+                    }
+                    data[dst + 3] = UInt8(alpha)
+                }
+            }
+            let scale = CGFloat(raster.scale)
+            let image = NSImage(size: NSSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale))
+            let retag = NSSelectorFromString("bitmapImageRepByRetaggingWithColorSpace:")
+            if rep.responds(to: retag), let srgb = rep.perform(retag, with: NSColorSpace.sRGB)?
+                .takeUnretainedValue() as? NSBitmapImageRep {
+                image.addRepresentation(srgb)
+            } else {
+                image.addRepresentation(rep)
+            }
+            return NSCursor(image: image, hotSpot: NSPoint(
+                x: CGFloat(raster.hot.x) / scale, y: CGFloat(raster.hot.y) / scale))
         }
-        guard let (w, h) = spec.pngSize(), w > 0, h > 0, w <= 256, h <= 256 else {
-            return nil
-        }
-        let data = Data(spec.bytes)
-        guard let nsImage = NSImage(data: data) else {
-            return nil
-        }
-        let ptW = max(1.0, CGFloat(w) / 2.0)
-        let ptH = max(1.0, CGFloat(h) / 2.0)
-        nsImage.size = NSSize(width: ptW, height: ptH)
-        let hx = CGFloat(CursorImage.clampedHotFloat(spec.hot.x, limit: Float(ptW - 1.0)))
-        let hy = CGFloat(CursorImage.clampedHotFloat(spec.hot.y, limit: Float(ptH - 1.0)))
-        let cur = NSCursor(image: nsImage, hotSpot: NSPoint(x: hx, y: hy))
-        if cache.count >= Self.maxEntries, let oldest = order.first {
-            order.removeFirst()
-            cache.removeValue(forKey: oldest)
-        }
-        cache[spec] = cur
-        order.append(spec)
-        return cur
     }
 }
 #endif
+
+extension CursorImage {
+    /// Both the browser object URL and native cursor paths cache rejected
+    /// images. Report each failure once while the cache entry is resident.
+    @discardableResult
+    func reportRejection(_ error: Error?) -> String {
+        let problem: String
+        switch error as? CursorImageError {
+        case .notPNG:
+            problem = "not a valid PNG"
+        case .invalidDimensions(let w, let h, let maxSide):
+            let qualifier = w == 0 || h == 0 ? "empty or over" : "over"
+            problem = "\(w)×\(h) px is \(qualifier) the \(maxSide) px limit"
+        case nil:
+            problem = error.map { String(describing: $0) } ?? "the system rejected the cursor"
+        }
+        let message = "cursor image (\(bytes.count) bytes) shows the arrow instead: \(problem)"
+        #if !os(WASI)
+        FileHandle.standardError.write(Data("rune: \(message)\n".utf8))
+        #endif
+        Diagnostic.emit(.image, .degraded, .imageCursorRejected, message: message)
+        return message
+    }
+}

@@ -10,7 +10,7 @@ import AppKit
 
 @Suite("RuneKit Syntax & Mermaid Integration Tests")
 struct SyntaxAndMermaidTests {
-    @Test("Syntax.known and Syntax.builtin highlight supported languages and leave unknown/plain empty")
+    @Test("Dedicated and automatic lexers color code and respect plain tags")
     func builtinLanguagesAndPlainFallback() {
         let samples: [(String, String)] = [
             ("rust", "fn main() { let x = 1; }"),
@@ -32,7 +32,11 @@ struct SyntaxAndMermaidTests {
             #expect(!Syntax.builtin(language: lang, code: code).isEmpty, "Expected highlights for \(lang)")
         }
 
-        for unknown in [nil, "", "plain", "text", "brainfuck"] as [String?] {
+        for code in ["brainfuck", "blood", "mojo", "odin", "lean", "prisma", "cue", "nu", "auto"] {
+            #expect(Syntax.known(code))
+            #expect(!Syntax.builtin(language: code, code: "let x = 1").isEmpty)
+        }
+        for unknown in [nil, "", "plain", "text", "csv", "console", "terminal", "log"] as [String?] {
             if let u = unknown {
                 #expect(!Syntax.known(u))
             }
@@ -59,8 +63,8 @@ struct SyntaxAndMermaidTests {
         #expect(Syntax.langForPath("Sources/App/Main.swift") == "swift")
         #expect(Syntax.langForPath("crates/core/lib.rs") == "rust")
         #expect(Syntax.langForPath("README.md") == "markdown")
-        #expect(Syntax.langForPath("notes.unknownext") == nil)
-        #expect(Syntax.langForPath("file.m") == nil)
+        #expect(Syntax.langForPath("notes.unknownext") == "auto")
+        #expect(Syntax.langForPath("file.m") == "auto")
     }
 
     @Test("SyntaxHighlighter caches by key/language/code and tidies invalid custom ranges")

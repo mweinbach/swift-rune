@@ -1,5 +1,8 @@
 import Foundation
 import RuneRef
+#if os(Windows) && canImport(CRuneDev)
+import CRuneDev
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -8,6 +11,10 @@ import Glibc
 import Musl
 #elseif canImport(Android)
 import Android
+#elseif canImport(WinSDK)
+import WinSDK
+#elseif canImport(WASILibc)
+import WASILibc
 #endif
 #if canImport(Dispatch)
 import Dispatch
@@ -132,27 +139,28 @@ public enum DevState {
         guard Array(bytes[0..<8]) == desktopSnapshotMagic else { return nil }
         guard let declared = readLE(bytes, at: 8) else { return nil }
         let body = Array(bytes[desktopHeaderLen...])
-        guard Int(declared) == body.count, body.count <= desktopMaxBodyBytes else { return nil }
+        guard declared == UInt32(body.count), body.count <= desktopMaxBodyBytes else { return nil }
         guard Blake3.hash(body) == Array(bytes[12..<44]) else { return nil }
         guard body.count >= 4, let countRaw = readLE(body, at: 0) else { return nil }
+        guard countRaw > 0, countRaw <= desktopMaxEntries else { return nil }
         let count = Int(countRaw)
-        guard count > 0, count <= desktopMaxEntries else { return nil }
         var cursor = 4
         var rawTotal = 0
         var out: [(key: String, payload: [UInt8])] = []
         out.reserveCapacity(count)
         for _ in 0..<count {
-            guard let keyLenRaw = readLE(body, at: cursor) else { return nil }
+            guard let keyLenRaw = readLE(body, at: cursor),
+                  keyLenRaw > 0, keyLenRaw <= desktopMaxKeyBytes else { return nil }
             cursor += 4
             let keyLen = Int(keyLenRaw)
-            guard keyLen > 0, keyLen <= desktopMaxKeyBytes, cursor + keyLen <= body.count else { return nil }
+            guard keyLen <= body.count - cursor else { return nil }
             guard let key = String(bytes: body[cursor..<(cursor + keyLen)], encoding: .utf8) else { return nil }
             cursor += keyLen
-            guard let valLenRaw = readLE(body, at: cursor) else { return nil }
+            guard let valLenRaw = readLE(body, at: cursor), valLenRaw <= maxRawBytes else { return nil }
             cursor += 4
             let valLen = Int(valLenRaw)
             rawTotal += valLen
-            guard rawTotal <= maxRawBytes, cursor + valLen <= body.count else { return nil }
+            guard rawTotal <= maxRawBytes, valLen <= body.count - cursor else { return nil }
             out.append((key, Array(body[cursor..<(cursor + valLen)])))
             cursor += valLen
         }
@@ -210,56 +218,67 @@ public enum DevState {
     /// Reads, removes, and decodes the snapshot file once (`take_snapshot_file`). Missing,
     /// oversized, or corrupt files yield an empty map.
     public static func takeSnapshotFile(at url: URL) -> [String: [UInt8]] {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return [:] }
-        let data = (try? handle.read(upToCount: desktopMaxFileBytes + 1)) ?? nil
-        try? handle.close()
-        try? FileManager.default.removeItem(at: url)
-        guard let data, data.count <= desktopMaxFileBytes,
-              let entries = decodeDesktopBundle([UInt8](data))
-        else { return [:] }
         var out: [String: [UInt8]] = [:]
-        for entry in entries { out[entry.key] = entry.payload }
+        for entry in takeSnapshotEntries(at: url) { out[entry.key] = entry.payload }
         return out
+    }
+
+    /// Desktop window IDs compare their original UTF-8 bytes. Read the
+    /// entries before projecting them into a Swift String dictionary.
+    static func takeSnapshotEntries(at url: URL) -> [(key: String, payload: [UInt8])] {
+        guard url.isFileURL,
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+              let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        let data = try? handle.read(upToCount: desktopMaxFileBytes + 1)
+        try? handle.close()
+        removeSnapshotFile(at: url)
+        guard let data, data.count <= desktopMaxFileBytes else { return [] }
+        return decodeDesktopBundle([UInt8](data)) ?? []
+    }
+
+    /// Like remove_file in the desktop host, never recursively delete
+    /// a directory if an invalid handoff path names one.
+    private static func removeSnapshotFile(at url: URL) {
+        guard url.isFileURL else { return }
+        #if canImport(WinSDK)
+        _ = url.path.withCString(encodedAs: UTF16.self) { DeleteFileW($0) }
+        #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Android) || canImport(WASILibc)
+        _ = url.path.withCString { unlink($0) }
+        #else
+        if (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+            try? FileManager.default.removeItem(at: url)
+        }
+        #endif
     }
 
     /// Atomically writes `entries` (`write_snapshot_file`); an unencodable bundle removes the file.
     @discardableResult
     public static func writeSnapshotFile(at url: URL, entries: [(key: String, payload: [UInt8])]) -> Bool {
+        guard url.isFileURL, !url.hasDirectoryPath else { return false }
         guard let encoded = encodeDesktopBundle(entries) else {
-            try? FileManager.default.removeItem(at: url)
+            removeSnapshotFile(at: url)
             return false
         }
         let parent = url.deletingLastPathComponent()
-        let name = url.lastPathComponent.isEmpty ? "dev-state" : url.lastPathComponent
-        let seq = tempSequence.next()
-        let temp = parent.appendingPathComponent(".\(name).\(ProcessInfo.processInfo.processIdentifier).\(seq).tmp")
         do {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            try Data(encoded).write(to: temp)
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
-            } else {
-                try FileManager.default.moveItem(at: temp, to: url)
+            #if os(WASI)
+            // WASI only grants access to preopened directories. Publish from
+            // the same directory so replacement remains a single rename.
+            let staged = parent.appendingPathComponent(".rune-state-" + UUID().uuidString)
+            try Data(encoded).write(to: staged, options: .withoutOverwriting)
+            guard rename(staged.path, url.path) == 0 else {
+                removeSnapshotFile(at: staged)
+                return false
             }
+            #else
+            try Data(encoded).write(to: url, options: .atomic)
+            #endif
             return true
         } catch {
-            try? FileManager.default.removeItem(at: temp)
             return false
         }
     }
-
-    private final class Sequence: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: UInt64 = 0
-        func next() -> UInt64 {
-            lock.withLock {
-                defer { value &+= 1 }
-                return value
-            }
-        }
-    }
-
-    private static let tempSequence = Sequence()
 
     private static func appendLE(_ value: UInt32, to out: inout [UInt8]) {
         out.append(UInt8(truncatingIfNeeded: value))
@@ -376,6 +395,15 @@ public final class DevStateDesktopBridge: @unchecked Sendable {
     /// Drains pending writes and stops accepting new ones (`shutdown`).
     public func shutdown() {
         let queue: DispatchQueue? = lock.withLock {
+            #if canImport(Darwin) || canImport(Glibc)
+            if let source = sigtermSource {
+                sigtermSource = nil
+                if !source.isCancelled {
+                    source.cancel()
+                    signal(SIGTERM, SIG_DFL)
+                }
+            }
+            #endif
             defer { writer = nil }
             return writer
         }
@@ -398,8 +426,28 @@ public final class DevStateDesktopBridge: @unchecked Sendable {
 /// Loopback control client (`spawn_control_client`): reads `SAVE` lines, asks the UI thread to
 /// save, and answers `OK` / `ERR`.
 enum DevStateControlClient {
+    private static func request(_ wake: @Sendable (DevStateSaveTrigger) -> Bool) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        let box = ResultBox()
+        let woke = wake(.save(ack: { ok in
+            box.set(ok)
+            done.signal()
+        }))
+        return woke && done.wait(timeout: .now() + DevState.saveTimeout) == .success && box.value
+    }
+
     static func spawn(host: String, port: UInt16, wake: @escaping @Sendable (DevStateSaveTrigger) -> Bool) {
-        #if canImport(Darwin) || canImport(Glibc)
+        #if os(Windows) && canImport(CRuneDev)
+        let thread = Thread {
+            guard let peer = rune_dev_peer_connect(host, port) else { return }
+            defer { rune_dev_peer_close(peer) }
+            while rune_dev_peer_wait_for_save(peer) != 0 {
+                guard rune_dev_peer_reply(peer, request(wake) ? 1 : 0) != 0 else { return }
+            }
+        }
+        thread.name = "rune-dev-state-ctl"
+        thread.start()
+        #elseif canImport(Darwin) || canImport(Glibc)
         let thread = Thread {
             guard let fd = connect(host: host, port: port) else { return }
             defer { close(fd) }
@@ -409,19 +457,18 @@ enum DevStateControlClient {
                 let n = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, 256) }
                 if n <= 0 { break }
                 buffer.append(contentsOf: chunk[0..<n])
+                if buffer.count > 4_096 { break }
                 while let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
                     let line = String(decoding: buffer[..<newline], as: UTF8.self)
                     buffer.removeSubrange(...newline)
                     guard line.trimmingCharacters(in: .whitespaces) == "SAVE" else { continue }
-                    let done = DispatchSemaphore(value: 0)
-                    let box = ResultBox()
-                    let woke = wake(.save(ack: { ok in
-                        box.set(ok)
-                        done.signal()
-                    }))
-                    let ok = woke && done.wait(timeout: .now() + DevState.saveTimeout) == .success && box.value
+                    let ok = request(wake)
                     let reply = Array((ok ? "OK\n" : "ERR\n").utf8)
+                    #if canImport(Glibc)
+                    let written = reply.withUnsafeBytes { send(fd, $0.baseAddress, reply.count, Int32(MSG_NOSIGNAL)) }
+                    #else
                     let written = reply.withUnsafeBytes { write(fd, $0.baseAddress, reply.count) }
+                    #endif
                     if written != reply.count { return }
                 }
             }
@@ -492,9 +539,9 @@ public enum DevStateDesktopHandoff {
         guard let hooks, let path = DevState.parseSnapshotPath(environment[DevState.stateFileEnv]) else {
             return nil
         }
-        var pending = DevState.takeSnapshotFile(at: path)
-        if let bytes = pending.removeValue(forKey: windowKey) {
-            hooks.restore(&state, bytes)
+        let entries = DevState.takeSnapshotEntries(at: path)
+        if let entry = entries.last(where: { TextUTF8Key.equalBytes($0.key, windowKey) }) {
+            hooks.restore(&state, entry.payload)
         }
         return path
         #else

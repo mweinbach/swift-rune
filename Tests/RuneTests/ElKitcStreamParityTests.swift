@@ -1,4 +1,5 @@
 import Testing
+import RuneMotion
 @testable import Rune
 
 @Suite("Kitc Stream Overflow & Pace Parity")
@@ -52,6 +53,34 @@ struct ElKitcStreamParityTests {
         let over = runMasks(edge: overflowFeather)
         #expect(over.reply.allSatisfy { $0 < 0.0 }, "overflowing edge leaves streaming reply unclipped: \(over.reply)")
         #expect(over.fold.contains { $0 >= 0.0 }, "overflowing edge still clips non-streaming fold: \(over.fold)")
+    }
+
+    @Test func overflowingEdgeLeavesAClosingFoldsExactMaskAlone() {
+        func masks(_ edge: StreamEdge) -> (reply: [Float], fold: [Float]) {
+            let rt = Runtime(state: false, viewport: Vec2(400, 1400), pixelScale: 2) { changed, _ in
+                let reply: El<Bool> = el().key("reply").h(changed ? 400 : 40).wFull().streaming(true)
+                let fold: El<Bool> = el().key("fold").h(changed ? 40 : 600).wFull()
+                    .foldGlide(Spring(duration: 0.18, bounce: 0)).foldFeather(16)
+                return col().key("root").child(col().key("stack").growth(GrowthSpec(edge: edge)).children([fold, reply]))
+            }
+            _ = rt.frame(at: 0)
+            rt.update { state, _ in state = true }
+            var reply: [Float] = [], fold: [Float] = []
+            for i in 1...60 {
+                _ = rt.frame(at: Double(i) / 120)
+                reply.append(rt.growthRowMask(forKey: "reply"))
+                fold.append(rt.growthRowMask(forKey: "fold"))
+            }
+            return (reply, fold)
+        }
+        let clipped = masks(.feather)
+        var edge = StreamEdge.feather
+        edge.overflow = true
+        let over = masks(edge)
+        #expect(clipped.reply.contains(where: { $0 >= 0 }))
+        #expect(over.reply.allSatisfy { $0 < 0 })
+        #expect(clipped.fold == over.fold)
+        #expect(over.fold.contains(where: { $0 >= 0 }))
     }
 
     @Test("stream_pace (#265): a stream climbs steadily at any pace")

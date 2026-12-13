@@ -1177,10 +1177,30 @@ struct Sync2921WebAndroidAndroidTests {
         #expect(logged.count == 1 && logged[0].0 == .error && logged[0].1 == "Rune" && logged[0].2 == "boom x")
 
         // Bridge contract table covers all RuneView & RuneClipboard native methods and callbacks.
-        #expect(AndroidBridgeContracts.runeViewNativeMethods.count == 40)
+        #expect(AndroidBridgeContracts.runeViewNativeMethods.count == 74)
         #expect(AndroidBridgeContracts.runeClipboardNativeMethods.count == 1)
-        #expect(AndroidBridgeContracts.runeViewCallbacks.count == 13)
-        #expect(AndroidBridgeContracts.runeClipboardCallbacks.count == 6)
+        #expect(AndroidBridgeContracts.runeViewCallbacks.count == 22)
+        #expect(AndroidBridgeContracts.runeClipboardCallbacks.count == 7)
+
+        #expect(AndroidBridgeContracts.runeViewNativeMethods.contains {
+            $0.methodName == "nativeUserPresenceResult" && $0.signature == "(JILjava/lang/String;)V"
+        })
+        #expect(AndroidBridgeContracts.runeViewCallbacks.contains {
+            $0.methodName == "startUserPresence" && $0.signature == "(JLjava/lang/String;Ljava/lang/String;Z)V"
+        })
+        let methods = Dictionary(uniqueKeysWithValues: AndroidBridgeContracts.runeViewNativeMethods.map { ($0.methodName, $0.signature) })
+        let callbacks = Dictionary(uniqueKeysWithValues: AndroidBridgeContracts.runeViewCallbacks.map { ($0.methodName, $0.signature) })
+        #expect(methods["nativeInit"] == "(Ljava/lang/String;)V")
+        #expect(methods["nativeCommitContent"] == "(Ljava/lang/String;[BLjava/lang/String;)Z")
+        #expect(methods["nativeReattach"] == "(J)Z")
+        #expect(methods["nativeSaveState"] == "()[B")
+        #expect(methods["nativeBackProgressed"] == "(FFI)V")
+        #expect(methods["nativeA11yNodeSemantics"] == "(IILjava/lang/String;IIIIZLjava/lang/String;Ljava/lang/String;IZZ)Ljava/lang/String;")
+        #expect(callbacks["setImeState"] == "(ZZIILjava/lang/String;ZIIIIZ)V")
+        #expect(callbacks["updateSelectionUi"] == "(ZFFFZFFFZFFFZFFI[Ljava/lang/String;Ljava/lang/String;FFFF)V")
+        #expect(callbacks["setExcludeFromCapture"] == "(Z)V")
+        #expect(callbacks["getCredentials"] == "()Ldev/rune/RuneCredentials;")
+        #expect(AndroidBridgeContracts.runeClipboardNativeMethods.first?.methodName == "nativeOnRevisionChanged")
 
         // HostCoordinator drives surface + page stack + Back end-to-end.
         struct S {}

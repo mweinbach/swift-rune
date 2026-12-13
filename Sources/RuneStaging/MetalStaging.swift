@@ -101,6 +101,7 @@ public final class MetalStagingTextureHandle: StagingTextureHandle, @unchecked S
     /// (Apple Silicon `supportsFamily(.apple1)`, `.shared` storage, single-sampled, non-render-target,
     /// non-storage-write).
     public let isDirectReplaceable: Bool
+    public let supportsCopySource: Bool
     public var width: Int { texture.width }
     public var height: Int { texture.height }
     public var hasSingleBlockCopySize: Bool {
@@ -125,8 +126,10 @@ public final class MetalStagingTextureHandle: StagingTextureHandle, @unchecked S
     private let lock = NSLock()
     private var activeUses: Int = 0
 
-    public init(_ texture: MTLTexture, bytesPerPixel: Int = 4, isDirectReplaceable: Bool? = nil) {
+    public init(_ texture: MTLTexture, bytesPerPixel: Int = 4, isDirectReplaceable: Bool? = nil,
+                supportsCopySource: Bool = true) {
         self.texture = texture
+        self.supportsCopySource = supportsCopySource
         self.bytesPerPixel = bytesPerPixel
         self.isDirectReplaceable = isDirectReplaceable ?? Self.canUseDirectReplace(texture)
     }
@@ -180,6 +183,22 @@ public final class MetalStagingTextureHandle: StagingTextureHandle, @unchecked S
         commandBuffer.addCompletedHandler { _ in
             release.complete()
         }
+    }
+
+    /// Lock both handle lifetimes in a stable order, so a competing GPU use
+    /// cannot start between the idle check and the CPU copy.
+    func copyRowsInPlace(to destination: MetalStagingTextureHandle, rows: Int) -> Bool {
+        guard bytesPerPixel == destination.bytesPerPixel,
+              let copy = SharedTextureRows(source: texture, destination: destination.texture,
+                                           bytesPerPixel: bytesPerPixel, rows: rows) else { return false }
+        let first = UInt(bitPattern: ObjectIdentifier(self)) < UInt(bitPattern: ObjectIdentifier(destination))
+        let (a, b) = first ? (self, destination) : (destination, self)
+        a.lock.lock()
+        b.lock.lock()
+        defer { b.lock.unlock(); a.lock.unlock() }
+        guard activeUses == 0 && destination.activeUses == 0 else { return false }
+        copy.transfer(from: texture, to: destination.texture, initialized: true)
+        return true
     }
 
     /// Writes tightly packed full-width rows starting at `y` via `MTLTexture.replace(region:...)`
@@ -312,7 +331,7 @@ public final class MetalStagingCommandEncoder: StagingCommandEncoder, @unchecked
     ) {
         guard let srcChunk = src as? MetalStagingChunkBuffer,
               let dstBuf = dst as? MetalStagingBufferHandle,
-              let blit = commandBuffer.makeBlitCommandEncoder() else {
+              let blit = commandBuffer.makeRuneBlitCommandEncoder() else {
             return
         }
         dstBuf.trackUse(in: commandBuffer)
@@ -360,7 +379,7 @@ public final class MetalStagingCommandEncoder: StagingCommandEncoder, @unchecked
               let dstTex = dst as? MetalStagingTextureHandle,
               width > 0,
               height > 0,
-              let blit = commandBuffer.makeBlitCommandEncoder() else {
+              let blit = commandBuffer.makeRuneBlitCommandEncoder() else {
             return
         }
         dstTex.trackUse(in: commandBuffer)
@@ -376,6 +395,20 @@ public final class MetalStagingCommandEncoder: StagingCommandEncoder, @unchecked
             destinationOrigin: MTLOrigin(x: x, y: y, z: 0)
         )
         blit.endEncoding()
+    }
+
+    public func copyTexture(from src: any StagingTextureHandle, to dst: any StagingTextureHandle,
+                            width: Int, height: Int) -> Bool {
+        guard let src = src as? MetalStagingTextureHandle, let dst = dst as? MetalStagingTextureHandle,
+              width > 0, height > 0, let blit = commandBuffer.makeRuneBlitCommandEncoder() else { return false }
+        src.trackUse(in: commandBuffer)
+        dst.trackUse(in: commandBuffer)
+        let origin = MTLOrigin(x: 0, y: 0, z: 0)
+        blit.copy(from: src.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: origin,
+                  sourceSize: MTLSize(width: width, height: height, depth: 1),
+                  to: dst.texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: origin)
+        blit.endEncoding()
+        return true
     }
 
     public func onSubmittedWorkDone(_ completion: @escaping @Sendable (Bool) -> Void) {
@@ -480,12 +513,19 @@ public final class MetalStagingBackend: StagingBackend, @unchecked Sendable {
         return metalTex.replaceRectInPlace(x: x, y: y, width: width, height: height, data: data)
     }
 
-    /// Registers Metal's in-place `Direct`, `DirectTexture`, and `DirectTextureRect` writers
+    public static let directTextureRowCopy: StagingDirectCopyTextureRows = { source, destination, rows in
+        guard let source = source as? MetalStagingTextureHandle,
+              let destination = destination as? MetalStagingTextureHandle else { return false }
+        return source.copyRowsInPlace(to: destination, rows: rows)
+    }
+
+    /// Registers Metal's direct buffer, texture and texture migration hooks
     /// globally with `Staging` (matching `crates/rune-gpu/src/metal/mod.rs::instance`).
     public static func registerDirectWriters() {
         Staging.setDirect(directBufferWriter)
         Staging.setDirectTexture(directTextureWriter)
         Staging.setDirectTextureRect(directTextureRectWriter)
+        Staging.setDirectCopyTextureRows(directTextureRowCopy)
     }
 
     public func createStagingChunk(size: Int) -> any StagingChunkBuffer {

@@ -5,7 +5,15 @@ extension LinuxApplicationMenu {
     static var barHeight: Float { 28 }
     static var barKey: String { "__rune_linux_menu_bar" }
     static func sectionKey(_ index: Int) -> String { "__rune_linux_menu_section_\(index)" }
-    static func listKey(_ index: Int) -> String { "__rune_linux_menu_list_\(index)" }
+    static func listKey(_ index: Int, path: [Int] = []) -> String {
+        "__rune_linux_menu_list_\(index)" + path.map { "_\($0)" }.joined()
+    }
+
+    static func rowKey(_ item: DesktopMenuEntry, path: [Int], index: Int) -> String {
+        guard item.submenu != nil else { return itemKey(item.id) }
+        return "__rune_linux_submenu_" + (path + [index]).map(String.init).joined(separator: "_")
+    }
+
     static func itemKey(_ id: String) -> String {
         let escaped = id.replacingOccurrences(of: "%", with: "%25")
             .replacingOccurrences(of: "/", with: "%2F")
@@ -45,41 +53,60 @@ extension LinuxApplicationMenu {
             .pin(top: Self.barHeight, right: 0, bottom: 0, left: 0)
             .z(Int.max - 1).focusable(false).a11yHidden()
             .onClick { [weak self] _ in self?.dismiss() }
-        let menu = panel(section, colors: colors, highlight: highlight, viewportWidth: cx.viewport.x)
-            .z(Int.max)
-        return window.child(dismissArea).child(menu)
+        var result = window.child(dismissArea)
+        var path: [Int] = []
+        var title = sections[section].title
+        var entries = sections[section].items
+        var anchor = Self.sectionKey(section)
+        while true {
+            let menu = panel(section, path: path, anchor: anchor, title: title, entries: entries,
+                             colors: colors, highlight: highlight, viewportWidth: cx.viewport.x)
+            result = result.child(menu.z(Int.max))
+            guard path.count < activePath.count else { break }
+            let index = activePath[path.count]
+            guard entries.indices.contains(index), let children = entries[index].submenu else { break }
+            anchor = Self.rowKey(entries[index], path: path, index: index)
+            title = entries[index].title
+            entries = children
+            path.append(index)
+        }
+        return result
     }
 
-    private func panel(_ section: Int, colors: ThemeTokens, highlight: Color, viewportWidth: Float) -> El<State> {
-        let group = sections[section]
+    private func panel(_ section: Int, path: [Int], anchor: String, title: String, entries: [DesktopMenuEntry],
+                       colors: ThemeTokens, highlight: Color, viewportWidth: Float) -> El<State> {
+        let selected = activePath.count > path.count ? activePath[path.count] : activeItem
         let version = revision
-        let rows: [El<State>] = group.items.enumerated().map { index, entry in
+        let rows: [El<State>] = entries.enumerated().map { index, entry in
             if entry.isSeparator {
                 return el().role(.separator).h(1).my(3).shrink(0).bg(colors.separator)
             }
             let appearance = LinuxMenuRow(title: entry.title, enabled: entry.enabled, checked: entry.checked,
-                                          shortcut: entry.accelerator?.menuKeycaps(on: .linux).joined(separator: "+"))
-            var item: El<State> = appearance.element(key: Self.itemKey(entry.id), highlighted: activeItem == index,
+                                          shortcut: entry.accelerator?.menuKeycaps(on: .linux).joined(separator: "+"),
+                                          expanded: entry.submenu == nil ? nil : (activePath.count > path.count && selected == index))
+            let key = Self.rowKey(entry, path: path, index: index)
+            var item: El<State> = appearance.element(key: key, highlighted: selected == index,
                                                      colors: colors, highlight: highlight)
             if entry.enabled {
                 item = item.onClick { [weak self] _ in
-                    self?.activate(section: section, item: index, revision: version)
+                    self?.activate(section: section, item: index, revision: version, path: path)
                 }.onPointerMove { [weak self] _, _, tx in
-                    self?.hover(item: index)
+                    self?.hover(item: index, path: path, revision: version)
                     tx.liveOnly()
                 }
             }
             return item
         }
-        let list: El<State> = col().key(Self.listKey(section)).minH(0).shrink(1).scrollY()
+        let list: El<State> = col().key(Self.listKey(section, path: path)).minH(0).shrink(1).scrollY()
             .child(col().itemsStretch().p(4).children(rows))
         let width = max(0, viewportWidth - 16)
-        return col().role(.menu).label(group.title)
+        let side: Side = path.isEmpty ? .bottom : (RuneLabels.shared.isRTL ? .left : .right)
+        return col().role(.menu).label(title)
             .minW(min(width, 160)).maxW(width).itemsStretch()
             .bg(colors.card).border(1, colors.cardBorder).rounded(Tok.Radius.sm)
             .shadow(Shadow(y: 3, blur: 8, color: colors.shadow))
             .onPointerDown { _, _, _ in }
-            .child(list).anchoredFit(Self.sectionKey(section), side: .bottom, align: .start, gap: 0)
+            .child(list).anchoredFit(anchor, side: side, align: .start, gap: 0)
             .instantChanges()
     }
 }

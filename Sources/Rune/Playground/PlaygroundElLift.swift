@@ -28,9 +28,53 @@ private final class LiftedVirtualItems<State, Parent>: VirtualItems {
 }
 
 private struct HandlerLifter<State, Parent> {
+    let visualOnly: Bool
     let isValid: () -> Bool
     let get: () -> State?
     let set: (State) -> Void
+
+    func liftDragExtras(_ extras: inout [String: Any]) {
+        let sourceKey = AppDragSourceSpec<State>.extraKey
+        let targetKey = AppDropSpec<State>.extraKey
+        let isValid = self.isValid, get = self.get, set = self.set
+        if let source = extras[sourceKey] as? AppDragSourceSpec<State> {
+            var lifted = AppDragSourceSpec<Parent>()
+            lifted.preview = source.preview
+            if let payload = source.payload {
+                lifted.payload = { _ in
+                    guard isValid(), let child = get() else { return nil }
+                    return payload(child)
+                }
+            }
+            if let preview = source.previewBuilder {
+                lifted.previewBuilder = { _ in
+                    guard isValid(), let child = get() else { return El<Parent>() }
+                    return preview(child).liftHandlers(isValid: isValid, get: get, set: set)
+                }
+            }
+            var has = false
+            lifted.onStart = wrap1(source.onStart, &has)
+            lifted.onEnd = wrap1(source.onEnd, &has)
+            extras[sourceKey] = lifted
+        }
+        if let target = extras[targetKey] as? AppDropSpec<State> {
+            var lifted = AppDropSpec<Parent>()
+            lifted.accepts = { _, payload in
+                guard isValid(), let child = get() else { return false }
+                return target.accepts?(child, payload) ?? true
+            }
+            var has = false
+            lifted.onHover = wrap1(target.onHover, &has)
+            lifted.drops = target.drops.mapHandlers { handler in
+                PayloadDropHandler { (_: inout Parent, payload, point, tx) in
+                    guard isValid(), var child = get() else { return }
+                    handler.call(&child, payload, point, &tx)
+                    set(child)
+                }
+            }
+            extras[targetKey] = lifted
+        }
+    }
 
     func wrap(
         _ fn: ((inout State, inout Tx) -> Void)?,
@@ -108,6 +152,7 @@ private struct HandlerLifter<State, Parent> {
 private struct LiftFrame<State, Parent> {
     var out: El<Parent>
     let sourceChildren: [El<State>]
+    let rebuildLayoutMemo: Bool
     var nextChild: Int
     let hasInlineBoxes: Bool
     let sourceInlineBoxes: [(offset: Int, slot: InlineBox, child: El<State>)]
@@ -135,9 +180,10 @@ extension El {
     internal func liftHandlers<Parent>(
         isValid: @escaping () -> Bool,
         get: @escaping () -> State?,
-        set: @escaping (State) -> Void
+        set: @escaping (State) -> Void,
+        visualOnly: Bool = false
     ) -> El<Parent> {
-        let lifter = HandlerLifter<State, Parent>(isValid: isValid, get: get, set: set)
+        let lifter = HandlerLifter<State, Parent>(visualOnly: visualOnly, isValid: isValid, get: get, set: set)
         var stack: [LiftFrame<State, Parent>] = [makeLiftFrame(lifter: lifter)]
         while true {
             let topIdx = stack.count - 1
@@ -157,6 +203,11 @@ extension El {
             var finished = stack.removeLast()
             if finished.hasInlineBoxes {
                 finished.out.ensureCold().inlineBoxes = finished.liftedInlineBoxes
+            }
+            if finished.rebuildLayoutMemo {
+                // Memo validity depends on the exact child storage. A mapped
+                // subtree owns different children and different callbacks.
+                finished.out.memoLayoutChildren = MemoLayoutChildren(finished.out.children)
             }
             guard !stack.isEmpty else {
                 return finished.out
@@ -195,6 +246,7 @@ extension El {
         return LiftFrame(
             out: out,
             sourceChildren: children,
+            rebuildLayoutMemo: memoLayoutChildren?.matches(children) == true,
             nextChild: 0,
             hasInlineBoxes: rawBoxes != nil,
             sourceInlineBoxes: boxes,
@@ -209,6 +261,10 @@ extension El {
     ) -> El<Parent> {
         var out = El<Parent>(direction: layout.direction)
         copyHotProperties(to: &out)
+        if !lifter.visualOnly {
+            out.memoRegionReused = memoRegionReused
+            out.memoRegionEnvHash = memoRegionEnvHash
+        }
 
         if let src = _cold {
             let dst = out.ensureCold()
@@ -218,7 +274,52 @@ extension El {
             Self.copyColdWave1VisualAndScroll(from: src, to: dst, lifter: lifter)
             Self.copyColdWave1MotionInputAndA11y(from: src, to: dst, lifter: lifter)
 
-            if let srcBox = src.handlersBox {
+            if lifter.visualOnly {
+                // A detached visual tree borrows no application callbacks or host services.
+                // Freeze field contents before discarding their lenses.
+                var frozenWidgetText: String?
+                if let value = lifter.get(), let lens = src.handlersBox?.value.activeEditLens(in: value) {
+                    var field = lens.get(value)
+                    field.isSecure = field.isSecure || isSecure
+                    field.isRevealed = revealedOverride ?? field.isRevealed
+                    // Custom drag previews solve a new layout. Freeze only the
+                    // displayed bytes and offsets, never the original editor or
+                    // its history. A source snapshot already positions each
+                    // child absolutely and lifts this node without children.
+                    if !children.isEmpty, !field.isSecure, hasLineWidgets {
+                        let display = field.displayWithRichPreedit().text
+                        dst.runtimeExtras[LineWidgetExtrasKey.runs] = displayLineWidgetRuns(edit: field, displayText: display)
+                        frozenWidgetText = display
+                        out.plainText = display
+                    } else {
+                        out.plainText = field.displayString
+                    }
+                    out.isSecure = false
+                    out.revealedOverride = nil
+                } else if let live = dst.liveText {
+                    out.plainText = live.get()
+                }
+                dst.liveText = nil
+                dst.nativeView = nil
+                dst.retainedLayerSpec = nil
+                dst.virtualRowsSource = nil
+                dst.virtualItemsSource = nil
+                dst.liveBindings = nil
+                dst.liveRotationBinding = nil
+                dst.liveRangeValueBinding = nil
+                dst.anchor = nil
+                dst.loopingSpec = nil
+                dst.growthSpec = nil
+                dst.kitFilterKeys = nil
+                dst.drawMark = nil
+                dst.selectionEnabled = false
+                if let frozenWidgetText {
+                    // Reuse the input layout path for the detached, inert
+                    // preview. This read-only lens has no link to the app.
+                    let frozen = TextEdit(frozenWidgetText)
+                    out.handlers.editLens = (get: { _ in frozen }, set: { _, _ in })
+                }
+            } else if let srcBox = src.handlersBox {
                 Self.liftHandlersBox(
                     from: srcBox,
                     into: &out,
@@ -228,27 +329,34 @@ extension El {
             }
         }
 
+        if lifter.visualOnly {
+            out.isInert = true
+            out.isHit = false
+            out.isModal = false
+            out.focusable = false
+            out.autofocus = false
+            out.layout.sticky = nil
+            if !out.layout.scrollAxes.isEmpty {
+                out.layout.scrollAxes = []
+                out.layout.clipOverflow = true
+            }
+        }
         return out
     }
 
     @inline(never)
     private func copyHotProperties<Parent>(to out: inout El<Parent>) {
-        out.storageKeyId = storageKeyId
-        if let authoredByteExactKey { out.authoredByteExactKey = authoredByteExactKey }
+        out.copyKeyIdentity(from: self)
         out.role = role
         out.layout = layout
 
         // Hot properties
-        out.plainText = plainText
-        out.textStyle = textStyle
+        out.textContent = textContent
+        out.textStyleRef = textStyleRef
         out.textColor = textColor
         out.shapes = shapes
-        out.background = background
-        out.borderColor = borderColor
-        out.borderWidth = borderWidth
-        out.corners = corners
+        out.visual = visual
         out.shadows = shadows
-        out.opacity = opacity
         out.scale = scale
         out.rotate = rotate
         out.origin = origin
@@ -257,7 +365,7 @@ extension El {
         out.backdropBlur = backdropBlur
         out.zIndex = zIndex
         out.isolatedLayer = isolatedLayer
-        out.focusable = focusable
+        out.copyFocusSource(from: self)
         out.focusOptOut = focusOptOut
         out.autofocus = autofocus
         out.focusGroup = focusGroup
@@ -276,9 +384,21 @@ extension El {
     ) {
         dst.fixedUnifiedLineKind = src.fixedUnifiedLineKind
         dst.pixelSnapEnabled = src.pixelSnapEnabled
+        dst.pixelSnapOffsetEnabled = src.pixelSnapOffsetEnabled
         dst.clipRadius = src.clipRadius
         dst.clipCorners = src.clipCorners
+        dst.spanYOfKey = src.spanYOfKey
+        #if DEBUG
+        dst.scrollRegistration = src.scrollRegistration
+        #endif
+        dst.clipInScrollEnabled = src.clipInScrollEnabled
+        dst.followsHandScrollForSelection = src.followsHandScrollForSelection
         dst.clipFade = src.clipFade
+        dst.clipFadeOnlyWhileMoving = src.clipFadeOnlyWhileMoving
+        dst.scrollXWheelEnabled = src.scrollXWheelEnabled
+        dst.overscrollX = src.overscrollX
+        dst.overscrollY = src.overscrollY
+        dst.keyboardDismissMode = src.keyboardDismissMode
         dst.scrollEdgeFadeWidth = src.scrollEdgeFadeWidth
         dst.scrollFadeStyle = src.scrollFadeStyle
         dst.scrollMarginPts = src.scrollMarginPts
@@ -293,27 +413,59 @@ extension El {
         dst.textReveal = src.textReveal
         dst.foldGlideSpec = src.foldGlideSpec
         dst.virtualEstimate = src.virtualEstimate
+        if !lifter.visualOnly, let region = src.retainedRegion, let owner = region.owner {
+            let isValid = lifter.isValid, get = lifter.get, set = lifter.set
+            dst.retainedRegion = withProvided(region.provided) {
+                RetainedSpec<Parent>(owner) { _, cx in
+                    guard isValid(), let child = get() else { return El<Parent>() }
+                    var nested: Cx<State> = cx.retype()
+                    let element = region.build(child, &nested)
+                    cx.absorb(nested)
+                    return element.liftHandlers(isValid: isValid, get: get, set: set)
+                }
+            }
+            dst.retainedPathBinding = src.retainedPathBinding
+            dst.retainedChildIndex = src.retainedChildIndex
+        }
+        if !lifter.visualOnly, let portal = src.portalData {
+            let isValid = lifter.isValid, get = lifter.get, set = lifter.set
+            var lifted = ElementPortal<Parent>()
+            lifted.overlayTarget = portal.overlayTarget
+            lifted.escapeBand = portal.escapeBand
+            lifted.meta = portal.meta
+            lifted.ownsPortal = portal.ownsPortal
+            lifted.entries = portal.entries.map { entry in
+                (entry.target, entry.content.liftHandlers(isValid: isValid, get: get, set: set))
+            }
+            if !lifted.entries.isEmpty { MemoScope.current?.sawPortal = true }
+            dst.portalData = lifted
+        }
         if let rows = src.virtualRowsSource {
             let isValid = lifter.isValid, get = lifter.get, set = lifter.set
             dst.virtualRowsSource = VirtualRowSource<Parent>(
                 count: rows.count,
-                key: { _, index in
-                    guard isValid(), let child = get() else { return "vrow-\(index)" }
-                    return rows.key(child, index)
-                },
-                build: { _, index in
-                    guard isValid(), let child = get() else { return El<Parent>() }
-                    return rows.build(child, index).liftHandlers(isValid: isValid, get: get, set: set)
+                byteExactKeys: rows.byteExactKeys,
+                deferredReads: rows.deferredReads,
+                keySource: rows.keySource.lifted { isValid() ? get() : nil },
+                buildContent: { _, index in
+                    guard isValid(), let child = get() else { return VirtualRowContent(El<Parent>()) }
+                    let row: El<Parent> = rows.build(child, index).liftHandlers(isValid: isValid, get: get, set: set)
+                    return VirtualRowContent(row)
                 }
             )
         }
         dst.authoredByteExactKey = src.authoredByteExactKey
+        dst.traceIdentity = src.traceIdentity
+        dst.implicitFieldClip = src.implicitFieldClip
+        dst.memoInspection = src.memoInspection
+        dst.memoLabelKey = src.memoLabelKey
+        dst.nativeView = src.nativeView
+        dst.retainedLayerSpec = src.retainedLayerSpec
+        dst.dotCycleSpec = src.dotCycleSpec
         dst.virtualRowsVersion = src.virtualRowsVersion
         dst.focusSelected = src.focusSelected
         dst.revealSelected = src.revealSelected
 
-        dst.hoverBg = src.hoverBg
-        dst.pressBg = src.pressBg
         dst.pressColor = src.pressColor
         dst.pressScaleFactor = src.pressScaleFactor
         dst.isHoverGroup = src.isHoverGroup
@@ -323,8 +475,17 @@ extension El {
         dst.hoverWithin = src.hoverWithin
         dst.groupOpacity = src.groupOpacity
         dst.groupColor = src.groupColor
+        dst.groupFill = src.groupFill
+        dst.groupBorder = src.groupBorder
+        dst.groupRadius = src.groupRadius
+        dst.groupScale = src.groupScale
+        dst.hoverRadius = src.hoverRadius
+        dst.hoverScale = src.hoverScale
         dst.isDissolve = src.isDissolve
         dst.drawnRectLive = src.drawnRectLive
+        dst.tabAlways = src.tabAlways
+        dst.focusRingAlways = src.focusRingAlways
+        dst.focusRingExclusions = src.focusRingExclusions
         dst.focusRingColor = src.focusRingColor
         dst.focusRingWidth = src.focusRingWidth
         dst.focusRingOffset = src.focusRingOffset
@@ -346,6 +507,19 @@ extension El {
         from src: ElColdData<State>,
         to dst: ElColdData<Parent>
     ) {
+        dst.textDecorations = src.textDecorations
+        dst.clipAxes = src.clipAxes
+        dst.imePurpose = src.imePurpose
+        dst.caretBlinkEnabled = src.caretBlinkEnabled
+        dst.helpAnchorKey = src.helpAnchorKey
+        dst.fieldMenuDisabled = src.fieldMenuDisabled
+        dst.fieldInputBudget = src.fieldInputBudget
+        dst.fieldSubstitutions = src.fieldSubstitutions
+        dst.fieldReturnInsertsNewline = src.fieldReturnInsertsNewline
+        dst.trailingSpaceOnDoubleClick = src.trailingSpaceOnDoubleClick
+        dst.caretStyle = src.caretStyle
+        dst.textGeometryLines = src.textGeometryLines
+        dst.trailingLastLine = src.trailingLastLine
         dst.a11yLabelStorage = src.a11yLabelStorage
         dst.a11yHelp = src.a11yHelp
         dst.helpWhenTruncated = src.helpWhenTruncated
@@ -357,6 +531,7 @@ extension El {
         dst.itemSelected = src.itemSelected
         dst.a11yDescriptionStorage = src.a11yDescriptionStorage
         dst.a11yValue = src.a11yValue
+        dst.largeContent = src.largeContent
         dst.a11yRange = src.a11yRange
         dst.a11yChecked = src.a11yChecked
         dst.a11yDisabled = src.a11yDisabled
@@ -377,6 +552,8 @@ extension El {
         dst.textHighlights = src.textHighlights
         dst.textLinks = src.textLinks
         dst.liveText = src.liveText
+        dst.liveTextLayout = src.liveTextLayout
+        dst.freezeWhileSelected = src.freezeWhileSelected
         dst.placeholder = src.placeholder
         dst.placeholderColor = src.placeholderColor
         dst.placeholderFontBox = src.placeholderFontBox
@@ -401,6 +578,27 @@ extension El {
         from src: ElColdData<State>,
         to dst: ElColdData<Parent>
     ) {
+        dst.mask = src.mask
+        dst.motionBlur = src.motionBlur
+        dst.blendMode = src.blendMode
+        dst.backdropColorMatrix = src.backdropColorMatrix
+        dst.colorMatrix = src.colorMatrix
+        dst.ignoresInvertColors = src.ignoresInvertColors
+        dst.shadowOutside = src.shadowOutside
+        dst.screenUnits = src.screenUnits
+        dst.childExitOpacityMotionAnim = src.childExitOpacityMotionAnim
+        dst.childExitMotionAnim = src.childExitMotionAnim
+        dst.transitionOpacityMotionAnims = src.transitionOpacityMotionAnims
+        dst.exitDelay = src.exitDelay
+        dst.hasInstantEntrances = src.hasInstantEntrances
+        dst.slant = src.slant
+        dst.perspective = src.perspective
+        dst.rotateYMotionAnim = src.rotateYMotionAnim
+        dst.rotateXMotionAnim = src.rotateXMotionAnim
+        dst.rotateY = src.rotateY
+        dst.rotateX = src.rotateX
+        dst.transform3D = src.transform3D
+        dst.affine = src.affine
         dst.anchor = src.anchor
         dst.layoutAnim = src.layoutAnim
         dst.styleSpring = src.styleSpring
@@ -421,8 +619,8 @@ extension El {
         dst.pressFocusesBelow = src.pressFocusesBelow
         dst.noWindowDrag = src.noWindowDrag
         dst.isImeCursor = src.isImeCursor
-        dst.optionAsAlt = src.optionAsAlt
         dst.spellcheck = src.spellcheck
+        dst.spellcheckSkippedRanges = src.spellcheckSkippedRanges
         dst.richStyle = src.richStyle
         dst.pillColors = src.pillColors
         dst.pillIconLookup = src.pillIconLookup
@@ -466,7 +664,6 @@ extension El {
         dst.effectAppliesOpacity = src.effectAppliesOpacity
         dst.lineFills = src.lineFills
         dst.spanBoxes = src.spanBoxes
-        dst.overlines = src.overlines
         dst.textIndent = src.textIndent
         dst.textAlignY = src.textAlignY
         dst.linkCursor = src.linkCursor
@@ -482,12 +679,19 @@ extension El {
         dst.hoverBorder = src.hoverBorder
         dst.pressBorder = src.pressBorder
         dst.hoverTracksBounds = src.hoverTracksBounds
+        dst.hoverTargetOnly = src.hoverTargetOnly
         dst.hoverGroupPointer = src.hoverGroupPointer
         dst.noScrollAnchor = src.noScrollAnchor
         dst.virtualOverscan = src.virtualOverscan
+        dst.virtualVisibleInset = src.virtualVisibleInset
         dst.virtualRowsAppendOnly = src.virtualRowsAppendOnly
         dst.virtualSelectedRow = src.virtualSelectedRow
-        if let items = src.virtualItemsSource {
+        if let window = src.virtualItemsSource?.window {
+            let valid = lifter.isValid, read = lifter.get, write = lifter.set
+            dst.virtualItemsSource = AnyVirtualItems(window: window.map {
+                $0.liftHandlers(isValid: valid, get: read, set: write)
+            })
+        } else if let items = src.virtualItemsSource {
             dst.virtualItemsSource = AnyVirtualItems(
                 LiftedVirtualItems<State, Parent>(
                     source: items,
@@ -528,6 +732,7 @@ extension El {
         dst.hoverMotionIsDefault = src.hoverMotionIsDefault
         dst.enterInInstant = src.enterInInstant
         dst.matchedInPlace = src.matchedInPlace
+        dst.interpolateMatchedClip = src.interpolateMatchedClip
 
         // Wave 1A/1B cold properties: input / focus / touch / tooltip / modal
         dst.directionalFocus = src.directionalFocus
@@ -541,6 +746,7 @@ extension El {
         dst.touchDragHorizontal = src.touchDragHorizontal
         dst.claimsDragAxis = src.claimsDragAxis
         dst.caretBrowsing = src.caretBrowsing
+        dst.caretRowStops = src.caretRowStops
         dst.modalWheelOutside = src.modalWheelOutside
         dst.modalSecondaryRepost = src.modalSecondaryRepost
         dst.modalTrap = src.modalTrap
@@ -549,10 +755,12 @@ extension El {
         dst.revealCaretOnFocus = src.revealCaretOnFocus
         dst.lineHomeEnd = src.lineHomeEnd
         dst.inputMode = src.inputMode
+        dst.enterKeyHint = src.enterKeyHint
         dst.autofill = src.autofill
         dst.pillImageLookup = src.pillImageLookup
         dst.pillInlineImageLookup = src.pillInlineImageLookup
         dst.pillCopyTextLookup = src.pillCopyTextLookup
+        dst.dragSelectionEnabled = src.dragSelectionEnabled
 
         // Wave 1A/1B cold properties: ARIA / A11y
         dst.a11yRoleDescriptionStorage = src.a11yRoleDescriptionStorage
@@ -574,8 +782,38 @@ extension El {
         dst.a11yUnselectable = src.a11yUnselectable
 
         // Runtime extras (including selection-change handler and a11y delegate boxes)
-        if !src.runtimeExtras.isEmpty {
+        if lifter.visualOnly, let colors = src.compactSpans {
+            dst.runtimeExtras["compactColorSpans"] = colors
+        }
+        if !lifter.visualOnly && !src.runtimeExtras.isEmpty {
             var extras = src.runtimeExtras
+            lifter.liftDragExtras(&extras)
+            if let label = extras["virtualRowLabels"] as? (State, Int) -> String {
+                let lifted: (Parent, Int) -> String = { [isValid = lifter.isValid, get = lifter.get] _, index in
+                    guard isValid(), let child = get() else { return "" }
+                    return label(child, index)
+                }
+                extras["virtualRowLabels"] = lifted
+            }
+            if let report = extras["scroll.snapReport"] as? (inout State, String?) -> Bool {
+                let mapped: (inout Parent, String?) -> Bool = {
+                    [isValid = lifter.isValid, get = lifter.get, set = lifter.set] _, key in
+                    guard isValid(), var child = get() else { return false }
+                    let changed = report(&child, key)
+                    set(child)
+                    return changed
+                }
+                extras["scroll.snapReport"] = mapped
+            }
+            for key in ["virtualRowHeights", "virtualRowEstimates"] {
+                if let height = extras[key] as? (State, Int) -> Float? {
+                    let read: (Parent, Int) -> Float? = { [isValid = lifter.isValid, get = lifter.get] _, index in
+                        guard isValid(), let child = get() else { return nil }
+                        return height(child, index)
+                    }
+                    extras[key] = read
+                }
+            }
             if let mapped = El<State>.liftSelectionChangeBox(
                 to: Parent.self,
                 from: extras[El<State>.onSelectionChangeExtraKey],
@@ -608,6 +846,7 @@ extension El {
         let dstBox = ElHandlersBox<Parent>(ElementHandlers<Parent>())
         var hasHandler = false
 
+        dstBox.value.onAnimComplete = lifter.wrap2(srcBox.value.onAnimComplete, &hasHandler)
         liftPointerAndDropHandlers(from: srcBox, into: dstBox, hasHandler: &hasHandler, lifter: lifter)
         liftInputAndScrollHandlers(from: srcBox, into: dstBox, hasHandler: &hasHandler, lifter: lifter)
         liftWave1Handlers(from: srcBox, into: dstBox, hasHandler: &hasHandler, lifter: lifter)
@@ -644,6 +883,7 @@ extension El {
             acceptsDrag: liftedAcceptsDrag,
             dropFeedback: liftedFeedback,
             onDropFiles: lifter.wrap1(drop.onDropFiles, &ignored),
+            onDropText: lifter.wrap1(drop.onDropText, &ignored),
             onDropHover: lifter.wrap1(drop.onDropHover, &ignored),
             onDropHoverWithin: lifter.wrap1(drop.onDropHoverWithin, &ignored),
             onDropMove: lifter.wrap1(drop.onDropMove, &ignored),
@@ -662,20 +902,46 @@ extension El {
     ) {
         let isValid = lifter.isValid, get = lifter.get
         dstBox.value.onClick = lifter.wrap(srcBox.value.onClick, &hasHandler)
+        dstBox.value.onPressingChange = lifter.wrap1(srcBox.value.onPressingChange, &hasHandler)
+        for entry in srcBox.value.modifiedPresses {
+            if let action = lifter.wrap(entry.handler.action(), &hasHandler) {
+                dstBox.value.modifiedPresses.append(ModifiedPress(mods: entry.mods, handler: TxHandler(action)))
+            }
+        }
         dstBox.value.onClickPress = lifter.wrap1(srcBox.value.onClickPress, &hasHandler)
         dstBox.value.onDoubleClick = lifter.wrap(srcBox.value.onDoubleClick, &hasHandler)
         dstBox.value.onSecondaryClick = lifter.wrap1(srcBox.value.onSecondaryClick, &hasHandler)
+        if let menu = srcBox.value.systemContextMenu {
+            let call: (inout State, String, inout Tx) -> Void = menu.onAction.call
+            if let action = lifter.wrap1(call, &hasHandler) {
+                dstBox.value.systemContextMenu = SystemContextMenuSpec(build: .new { (_: Parent) in
+                    guard isValid(), let child = get() else { return PopupMenu() }
+                    return menu.build.call(child)
+                }, onAction: .new(action))
+            }
+        }
         dstBox.value.onMiddlePress = lifter.wrap(srcBox.value.onMiddlePress, &hasHandler)
         dstBox.value.onPointerDown = lifter.wrap1(srcBox.value.onPointerDown, &hasHandler)
         dstBox.value.onPointerUp = lifter.wrap1(srcBox.value.onPointerUp, &hasHandler)
         dstBox.value.onPointerMove = lifter.wrap1(srcBox.value.onPointerMove, &hasHandler)
         dstBox.value.onHover = lifter.wrap1(srcBox.value.onHover, &hasHandler)
         dstBox.value.onHoverChange = lifter.wrap1(srcBox.value.onHoverChange, &hasHandler)
+        #if DEBUG
+        dstBox.value.registrationSites = srcBox.value.registrationSites
+        #endif
         if srcBox.value.hoverDelay != (0, 0) {
             hasHandler = true
             dstBox.value.hoverDelay = srcBox.value.hoverDelay
         }
         dstBox.value.onDrag = lifter.wrap1(srcBox.value.onDrag, &hasHandler)
+        if let fn = srcBox.value.mutableDrag {
+            let isValid = lifter.isValid, get = lifter.get, set = lifter.set
+            dstBox.value.mutableDrag = { _, drag, tx in
+                guard isValid(), var child = get() else { return }
+                fn(&child, &drag, &tx)
+                set(child)
+            }
+        }
         dstBox.value.onDragEnd = lifter.wrap1(srcBox.value.onDragEnd, &hasHandler)
         if let drop = srcBox.value.drop {
             hasHandler = true
@@ -706,6 +972,10 @@ extension El {
             hasHandler = true
             dstBox.value.touchAtOnce = true
         }
+        if srcBox.value.controlClickPresses {
+            hasHandler = true
+            dstBox.value.controlClickPresses = true
+        }
         if srcBox.value.pressOnDown {
             hasHandler = true
             dstBox.value.pressOnDown = true
@@ -713,10 +983,40 @@ extension El {
         dstBox.value.onDragStart = lifter.wrap(srcBox.value.onDragStart, &hasHandler)
         dstBox.value.onDragOutEnd = lifter.wrap1(srcBox.value.onDragOutEnd, &hasHandler)
         dstBox.value.onKey = lifter.wrapBool1(srcBox.value.onKey, &hasHandler)
+        if let spec = srcBox.value.keymap {
+            hasHandler = true
+            var lifted = ElementKeymap()
+            lifted.context = spec.context
+            for (id, action) in spec.actions {
+                lifted.set(id, .any { tx in
+                    guard isValid(), var child = get() else { return false }
+                    let handled = action.call(&child, &tx)
+                    lifter.set(child)
+                    return handled
+                })
+            }
+            dstBox.value.keymap = lifted
+        }
         dstBox.value.onKeyUp = lifter.wrapBool1(srcBox.value.onKeyUp, &hasHandler)
         dstBox.value.onPhysicalInput = lifter.wrapBool1(srcBox.value.onPhysicalInput, &hasHandler)
+        dstBox.value.onLongPress = lifter.wrap1(srcBox.value.onLongPress, &hasHandler)
+        dstBox.value.longPressDelay = srcBox.value.longPressDelay
+        dstBox.value.clickSlop = srcBox.value.clickSlop
+        if let fn = srcBox.value.onLongPressDrag {
+            hasHandler = true
+            let isValid = lifter.isValid, get = lifter.get, set = lifter.set
+            dstBox.value.onLongPressDrag = { _, drag, tx in
+                guard isValid(), var child = get() else { return }
+                fn(&child, &drag, &tx)
+                set(child)
+            }
+        }
+        dstBox.value.gestureArenaSetup = srcBox.value.gestureArenaSetup
+        dstBox.value.onGestureArena = lifter.wrap1(srcBox.value.onGestureArena, &hasHandler)
+        dstBox.value.onTouch = lifter.wrapBool1(srcBox.value.onTouch, &hasHandler)
         dstBox.value.onWheel = lifter.wrapBool1(srcBox.value.onWheel, &hasHandler)
         dstBox.value.onMagnify = lifter.wrapBool1(srcBox.value.onMagnify, &hasHandler)
+        dstBox.value.onButton = lifter.wrapBool1(srcBox.value.onButton, &hasHandler)
         dstBox.value.onRotate = lifter.wrapBool1(srcBox.value.onRotate, &hasHandler)
         dstBox.value.onSmartMagnify = lifter.wrapBool2(srcBox.value.onSmartMagnify, &hasHandler)
         if let buttons = srcBox.value.pointerButtons {
@@ -733,7 +1033,7 @@ extension El {
         lifter: HandlerLifter<State, Parent>
     ) {
         let isValid = lifter.isValid, get = lifter.get, set = lifter.set
-        if let lens = srcBox.value.editLens {
+        if let lens = srcBox.value.modelEditLens {
             hasHandler = true
             dstBox.value.editLens = (
                 get: { _ in
@@ -747,6 +1047,17 @@ extension El {
                 }
             )
         }
+        dstBox.value.fieldInputBudget = srcBox.value.fieldInputBudget
+        dstBox.value.fieldSubstitutionSource = srcBox.value.fieldSubstitutionSource
+        dstBox.value.fieldReturnInsertsNewline = srcBox.value.fieldReturnInsertsNewline
+        if let available = srcBox.value.editIsAvailable {
+            hasHandler = true
+            dstBox.value.editIsAvailable = { _ in
+                guard isValid(), let child = get() else { return false }
+                return available(child)
+            }
+        }
+        dstBox.value.onInputPress = lifter.wrapBool1(srcBox.value.onInputPress, &hasHandler)
         dstBox.value.onInputKey = lifter.wrapBool1(srcBox.value.onInputKey, &hasHandler)
         dstBox.value.onInputChange = lifter.wrapBool1(srcBox.value.onInputChange, &hasHandler)
         dstBox.value.onTextChange = lifter.wrap1(srcBox.value.onTextChange, &hasHandler)
@@ -755,8 +1066,28 @@ extension El {
         dstBox.value.onLinkSecondary = lifter.wrap2(srcBox.value.onLinkSecondary, &hasHandler)
         dstBox.value.onPillSecondary = lifter.wrapBool2(srcBox.value.onPillSecondary, &hasHandler)
         dstBox.value.modalDismiss = lifter.wrap(srcBox.value.modalDismiss, &hasHandler)
+        dstBox.value.onEscape = lifter.wrap(srcBox.value.onEscape, &hasHandler)
+        dstBox.value.onBackGesture = lifter.wrapBool1(srcBox.value.onBackGesture, &hasHandler)
+        if let handler = srcBox.value.onMagicTap {
+            hasHandler = true
+            dstBox.value.onMagicTap = { _, tx in
+                guard isValid(), var child = get() else { return false }
+                let result = handler(&child, &tx)
+                set(child)
+                return result
+            }
+        }
         dstBox.value.onStep = lifter.wrap1(srcBox.value.onStep, &hasHandler)
         dstBox.value.onStepLimit = lifter.wrap1(srcBox.value.onStepLimit, &hasHandler)
+        if let near = srcBox.value.nearTopReport {
+            hasHandler = true
+            dstBox.value.nearTopReport = (threshold: near.threshold, handler: { _, value in
+                guard isValid(), var child = get() else { return false }
+                let changed = near.handler(&child, value)
+                set(child)
+                return changed
+            })
+        }
         if let report = srcBox.value.atBottomReport {
             hasHandler = true
             dstBox.value.atBottomReport = { _, at in
@@ -781,6 +1112,10 @@ extension El {
             dstBox.value.onScrollOffsetToken = srcBox.value.onScrollOffsetToken
         }
         dstBox.value.onScroll = lifter.wrap1(srcBox.value.onScroll, &hasHandler)
+        if let chrome = srcBox.value.scrollChrome {
+            hasHandler = true
+            dstBox.value.scrollChrome = chrome
+        }
         if let onVisibleRows = srcBox.value.onVisibleRows {
             hasHandler = true
             dstBox.value.onVisibleRows = { _, range in
@@ -790,16 +1125,40 @@ extension El {
                 return dirty
             }
         }
+        if let onFullyVisibleRows = srcBox.value.onFullyVisibleRows {
+            hasHandler = true
+            dstBox.value.onFullyVisibleRows = { _, range in
+                guard isValid(), var child = get() else { return false }
+                let dirty = onFullyVisibleRows(&child, range)
+                set(child)
+                return dirty
+            }
+        }
+        if let onVisibleRowsDetail = srcBox.value.onVisibleRowsDetail {
+            hasHandler = true
+            dstBox.value.onVisibleRowsDetail = { _, range in
+                guard isValid(), var child = get() else { return false }
+                let dirty = onVisibleRowsDetail(&child, range)
+                set(child)
+                return dirty
+            }
+        }
         dstBox.value.onDrawnLayout = lifter.wrap1(srcBox.value.onDrawnLayout, &hasHandler)
         dstBox.value.onVisible = lifter.wrap1(srcBox.value.onVisible, &hasHandler)
+        if let observer = srcBox.value.onIntersection,
+           let handler = lifter.wrap1(observer.handler, &hasHandler) {
+            dstBox.value.onIntersection = IntersectionObserver(observer.spec, handler)
+        }
         dstBox.value.onPaste = lifter.wrap1(srcBox.value.onPaste, &hasHandler)
         dstBox.value.onPasteContent = lifter.wrap1(srcBox.value.onPasteContent, &hasHandler)
         dstBox.value.onInputPaste = lifter.wrapBool1(srcBox.value.onInputPaste, &hasHandler)
         dstBox.value.onLayout = lifter.wrap1(srcBox.value.onLayout, &hasHandler)
+        dstBox.value.onLayoutExact = srcBox.value.onLayoutExact
         dstBox.value.onScreenLayout = lifter.wrap1(srcBox.value.onScreenLayout, &hasHandler)
         if let drawnRectUpdate = srcBox.value.drawnRectUpdate {
             hasHandler = true
             dstBox.value.drawnRectUpdate = drawnRectUpdate
+            dstBox.value.drawnRectSink = srcBox.value.drawnRectSink
         }
         dstBox.value.onBackgroundPress = lifter.wrap1(srcBox.value.onBackgroundPress, &hasHandler)
         if let enabled = srcBox.value.onSpellcheckEnabled {
@@ -825,6 +1184,11 @@ extension El {
         dstBox.value.onKeyPreview = lifter.wrapBool1(srcBox.value.onKeyPreview, &hasHandler)
         dstBox.value.keyLayer = lifter.wrapBool1(srcBox.value.keyLayer, &hasHandler)
         dstBox.value.keyLayerUp = lifter.wrapBool1(srcBox.value.keyLayerUp, &hasHandler)
+        if !srcBox.value.menuKeys.isEmpty {
+            dstBox.value.menuBarKey = lifter.wrapBool1(srcBox.value.menuBarKey, &hasHandler)
+            dstBox.value.menuShortcut = lifter.wrapBool1(srcBox.value.menuShortcut, &hasHandler)
+            dstBox.value.menuShortcutFallback = lifter.wrapBool1(srcBox.value.menuShortcutFallback, &hasHandler)
+        }
         dstBox.value.onAnyPress = lifter.wrap2(srcBox.value.onAnyPress, &hasHandler)
         if !srcBox.value.edgeDrags.isEmpty {
             hasHandler = true
@@ -854,6 +1218,7 @@ extension El {
         dstBox.value.onInputSelection = lifter.wrap(srcBox.value.onInputSelection, &hasHandler)
         dstBox.value.onPillPress = lifter.wrapBool2(srcBox.value.onPillPress, &hasHandler)
         dstBox.value.onLinkHover = lifter.wrap2(srcBox.value.onLinkHover, &hasHandler)
+        dstBox.value.onLinkFocus = lifter.wrap2(srcBox.value.onLinkFocus, &hasHandler)
         if let fieldMenu = srcBox.value.onFieldMenu {
             hasHandler = true
             dstBox.value.onFieldMenu = (
@@ -891,11 +1256,15 @@ extension El {
             dstBox.value.onPathBind = { path, parentBind in
                 var childBind = PathBind<State>()
                 onPathBind(path, &childBind)
+                if let chrome = childBind.scrollChrome { parentBind.scrollChrome = chrome }
                 if let move = childBind.onPointerMove {
                     parentBind.onPointerMoveAny(move)
                 }
                 if let hover = childBind.onHoverChange {
                     parentBind.onHoverChangeAny(hover)
+                    #if DEBUG
+                    parentBind.hoverSite = childBind.hoverSite
+                    #endif
                 }
                 if let scroll = childBind.onScrollOffset {
                     parentBind.onScrollOffset(scroll)

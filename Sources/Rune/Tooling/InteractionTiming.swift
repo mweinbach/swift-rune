@@ -1,4 +1,5 @@
 import Foundation
+import RunePerf
 
 #if canImport(Darwin)
 import Darwin
@@ -121,32 +122,22 @@ public final class InteractionNames {
     }
 
     public static func fxHash(_ s: String) -> UInt64 {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for b in s.utf8 {
-            hash ^= UInt64(b)
-            hash &*= 0x0100_0000_01b3
-        }
-        return hash
+        InteractionHash.of(s)
     }
 
     /// Decodes one keyed path segment (`runtime/commit/path.rs::decode_key_segment`).
-    /// Returns `nil` for empty segments, multi-segment strings, or unkeyed `#<digits>` segments.
+    /// Synthetic unkeyed and inline portal nodes have no public identity.
     public static func decodeKeySegment(_ seg: Substring) -> String? {
-        guard !seg.isEmpty, !seg.contains("/") else { return nil }
-        if seg.first == "#" {
-            let tail = seg.dropFirst()
-            if !tail.isEmpty && tail.allSatisfy({ $0.isASCII && $0.isNumber }) {
-                return nil
-            }
+        guard !seg.isEmpty, !seg.utf8.contains(47) else { return nil }
+        if seg.utf8.first == 35 {
+            let tail = seg.utf8.dropFirst()
+            if !tail.isEmpty, tail.allSatisfy({ (48...57).contains($0) }) { return nil }
+            if tail.first == 112, tail.dropFirst().allSatisfy({ (48...57).contains($0) }) { return nil }
         }
-        guard seg.hasPrefix("#!") else {
-            return String(seg)
-        }
-        let body = seg.dropFirst(2)
-        guard body.contains("%") else {
-            return String(body)
-        }
-        let bytes = Array(body.utf8)
+        guard seg.utf8.starts(with: "#!".utf8) else { return String(seg) }
+        let body = seg.utf8.dropFirst(2)
+        guard body.contains(37) else { return String(decoding: body, as: UTF8.self) }
+        let bytes = Array(body)
         var out: [UInt8] = []
         out.reserveCapacity(bytes.count)
         var i = 0
@@ -173,43 +164,46 @@ public final class InteractionNames {
 
     /// Writes `path`'s last `keep` keyed segments, normalized, joined by `/`.
     public static func normalize(path: String, keep: Int) -> String {
-        let keyed = path.split(separator: "/").compactMap(decodeKeySegment)
-        let dropCount = max(0, keyed.count - keep)
-        var parts: [String] = []
-        for seg in keyed.dropFirst(dropCount) {
-            parts.append(normalizeSegment(seg))
-        }
-        return parts.joined(separator: "/")
+        guard keep > 0 else { return "" }
+        let keyed = path.unicodeScalars.split(separator: "/")
+            .compactMap { decodeKeySegment(Substring($0)) }
+        return keyed.suffix(keep).map(normalizeSegment).joined(separator: "/")
     }
 
     private static func normalizeSegment(_ seg: String) -> String {
-        if seg.contains(where: \.isWhitespace) { return "~" }
+        let scalars = seg.unicodeScalars
+        if scalars.contains(where: { $0.properties.isWhitespace }) { return "~" }
         var out = ""
-        var i = seg.startIndex
-        while i < seg.endIndex {
-            let ch = seg[i]
-            if ch.isASCII && (ch.isLetter || ch.isNumber) {
-                var end = seg.index(after: i)
-                while end < seg.endIndex, seg[end].isASCII && (seg[end].isLetter || seg[end].isNumber) {
-                    end = seg.index(after: end)
+        func isDigit(_ c: Unicode.Scalar) -> Bool { (48...57).contains(c.value) }
+        func isWord(_ c: Unicode.Scalar) -> Bool {
+            isDigit(c) || (65...90).contains(c.value) || (97...122).contains(c.value)
+        }
+        var i = scalars.startIndex
+        while i < scalars.endIndex {
+            let ch = scalars[i]
+            if isWord(ch) {
+                var end = scalars.index(after: i)
+                while end < scalars.endIndex, isWord(scalars[end]) {
+                    end = scalars.index(after: end)
                 }
-                let word = seg[i..<end]
-                let hasDigit = word.contains { $0.isASCII && $0.isNumber }
+                let word = scalars[i..<end]
+                let hasDigit = word.contains(where: isDigit)
                 if hasDigit && word.count >= 8 {
                     if !out.hasSuffix("*") { out.append("*") }
                 } else {
                     for c in word {
-                        if c.isASCII && c.isNumber {
+                        if isDigit(c) {
                             if !out.hasSuffix("*") { out.append("*") }
                         } else {
-                            out.append(c)
+                            out.unicodeScalars.append(c)
                         }
+                        if out.utf8.count == segmentChars { return out }
                     }
                 }
                 i = end
             } else {
-                out.append(["-", "_", ".", ":"].contains(ch) ? ch : "_")
-                i = seg.index(after: i)
+                out.unicodeScalars.append(["-", "_", ".", ":"].contains(ch) ? ch : "_")
+                i = scalars.index(after: i)
             }
             if out.count >= segmentChars {
                 return String(out.prefix(segmentChars))
@@ -536,138 +530,40 @@ public final class InteractionThreadSamplerTarget: @unchecked Sendable {
     public static let maxCapturedFrames: Int = 48
 
     #if os(macOS) && arch(arm64)
-    private let machThread: thread_t
-    private let stackLow: UInt
-    private let stackHigh: UInt
-    #endif
-
-    #if os(macOS) && arch(arm64)
-    private init(machThread: thread_t, stackLow: UInt, stackHigh: UInt) {
-        self.machThread = machThread
-        self.stackLow = stackLow
-        self.stackHigh = stackHigh
-    }
+    private let thread: LocalInteractionThread
+    private init(_ thread: LocalInteractionThread) { self.thread = thread }
+    private static var generation: UInt64 { LocalInteractionThread.generation }
     #else
     private init() {}
+    private static var generation: UInt64 { 0 }
     #endif
 
-    /// Captures the calling thread so the watchdog can suspend and walk its stack from another thread.
+    /// A handle to this calling thread only.
     public static func current() -> InteractionThreadSamplerTarget? {
         #if os(macOS) && arch(arm64)
-        let selfPthread = pthread_self()
-        let machThread = pthread_mach_thread_np(selfPthread)
-        guard machThread != MACH_PORT_NULL else {
-            return nil
-        }
-        let stackTopPtr = pthread_get_stackaddr_np(selfPthread)
-        let stackSize = UInt(pthread_get_stacksize_np(selfPthread))
-        let stackHigh = UInt(bitPattern: stackTopPtr)
-        let stackLow = stackHigh >= stackSize ? stackHigh - stackSize : 0
-        return InteractionThreadSamplerTarget(machThread: machThread, stackLow: stackLow, stackHigh: stackHigh)
+        return LocalInteractionThread().map(InteractionThreadSamplerTarget.init)
         #else
         return nil
         #endif
     }
 
-    /// Samples this target thread's call stack and CPU usage from a background watchdog thread.
-    /// Returns `nil` if called on the target thread itself or if `still()` returns `false`.
     public func sample(still: () -> Bool) -> InteractionRawStack? {
-        sampleImpl(still: still, onStopped: nil)
-    }
-
-    public func sample(still: () -> Bool, onStopped: (InteractionRawStack) -> Void) -> InteractionRawStack? {
-        withoutActuallyEscaping(onStopped) { escapingStopped in
-            sampleImpl(still: still, onStopped: escapingStopped)
-        }
-    }
-
-    private func sampleImpl(still: () -> Bool, onStopped: ((InteractionRawStack) -> Void)?) -> InteractionRawStack? {
         #if os(macOS) && arch(arm64)
-        let callerMach = pthread_mach_thread_np(pthread_self())
-        guard callerMach != machThread else { return nil }
-
-        // Read thread CPU time & run state via THREAD_BASIC_INFO BEFORE suspending the thread
-        // (`stack.rs:168-214`) so we observe real wait state and perform zero Mach/heap calls while suspended.
-        var basic = thread_basic_info()
-        var basicCount = mach_msg_type_number_t(MemoryLayout<thread_basic_info_data_t>.stride / MemoryLayout<integer_t>.stride)
-        let basicKr = withUnsafeMutablePointer(to: &basic) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(basicCount)) { intPtr in
-                thread_info(machThread, thread_flavor_t(THREAD_BASIC_INFO), intPtr, &basicCount)
-            }
-        }
-        let cpuUs: UInt64
-        let waiting: Bool
-        if basicKr == KERN_SUCCESS {
-            cpuUs = UInt64(basic.user_time.seconds) * 1_000_000 + UInt64(basic.user_time.microseconds)
-                + UInt64(basic.system_time.seconds) * 1_000_000 + UInt64(basic.system_time.microseconds)
-            waiting = (basic.run_state == TH_STATE_WAITING || basic.run_state == TH_STATE_UNINTERRUPTIBLE)
-        } else {
-            cpuUs = 0
-            waiting = false
-        }
-
-        // Pre-allocate fixed PC buffer before suspending the target thread so zero heap
-        // allocations or locks occur between `thread_suspend` and `thread_resume`.
-        let maxFrames = Self.maxCapturedFrames
-        let rawPCs = UnsafeMutablePointer<UInt>.allocate(capacity: maxFrames)
-        defer { rawPCs.deallocate() }
-        var pcCount = 0
-        var pcs: [UInt] = []
-        pcs.reserveCapacity(maxFrames)
-
-        guard thread_suspend(machThread) == KERN_SUCCESS else { return nil }
-        var state = arm_thread_state64_t()
-        var stateCount = mach_msg_type_number_t(MemoryLayout<arm_thread_state64_t>.stride / MemoryLayout<natural_t>.stride)
-        let stateKr: kern_return_t
-        if still() {
-            stateKr = withUnsafeMutablePointer(to: &state) { ptr in
-                ptr.withMemoryRebound(to: natural_t.self, capacity: Int(stateCount)) { natPtr in
-                    thread_get_state(machThread, ARM_THREAD_STATE64, natPtr, &stateCount)
-                }
-            }
-            if stateKr == KERN_SUCCESS {
-                let pc0 = UInt(state.__pc) & 0x0000_7fff_ffff_ffff
-                if pc0 != 0 && pcCount < maxFrames {
-                    rawPCs[pcCount] = pc0
-                    pcCount += 1
-                }
-                var fp = UInt(state.__fp)
-                var prevFp: UInt = 0
-                while pcCount < maxFrames,
-                      fp > prevFp,
-                      (fp & 0x7) == 0,
-                      fp >= stackLow,
-                      fp + UInt(MemoryLayout<UInt>.stride * 2) <= stackHigh,
-                      let fpPtr = UnsafePointer<UInt>(bitPattern: fp) {
-                    let nextFp = fpPtr[0]
-                    let lr = fpPtr[1] & 0x0000_7fff_ffff_ffff
-                    if lr != 0 {
-                        rawPCs[pcCount] = lr
-                        pcCount += 1
-                    }
-                    if nextFp == 0 { break }
-                    prevFp = fp
-                    fp = nextFp
-                }
-            }
-        } else {
-            stateKr = KERN_ABORTED
-        }
-        var capturedRaw: InteractionRawStack? = nil
-        if stateKr == KERN_SUCCESS {
-            for i in 0..<pcCount {
-                pcs.append(rawPCs[i])
-            }
-            let raw = InteractionRawStack(pcs: pcs, waiting: waiting, cpuUs: cpuUs, imagesGeneration: 0)
-            onStopped?(raw)
-            capturedRaw = raw
-        }
-        _ = thread_resume(machThread)
-
-        return capturedRaw
+        guard still(), let sample = thread.sample(maxFrames: Self.maxCapturedFrames),
+              still() else { return nil }
+        return InteractionRawStack(pcs: sample.pcs, waiting: sample.waiting, cpuUs: sample.cpuUs,
+                                   imagesGeneration: sample.generation)
         #else
         return nil
         #endif
+    }
+
+    /// Copy the stopped thread's state first, then resume it before running any
+    /// Swift closures. The watchdog holds the frame lock across publication.
+    public func sample(still: () -> Bool, onStopped: (InteractionRawStack) -> Void) -> InteractionRawStack? {
+        guard let raw = sample(still: still) else { return nil }
+        onStopped(raw)
+        return raw
     }
 
     /// Resolves a raw stack using `dladdr` + `InteractionDemangle` and caches resolved frames.
@@ -675,7 +571,7 @@ public final class InteractionThreadSamplerTarget: @unchecked Sendable {
         for raw: InteractionRawStack,
         cache: InteractionSymbolCache
     ) -> [InteractionStackFrame] {
-        cache.frames(for: raw, generation: { 0 }) { addr in
+        cache.frames(for: raw, generation: { Self.generation }) { addr in
             #if canImport(Darwin)
             var info = Dl_info()
             if let ptr = UnsafeRawPointer(bitPattern: addr),
@@ -1113,26 +1009,16 @@ public enum InteractionGate {
 
     /// Parses `"http://host:port[/path]"` or `"host:port"` when pointing at loopback (`127.0.0.1`, `localhost`, `[::1]`).
     public static func loopback(_ setting: String) -> (host: String, port: UInt16)? {
+        guard let target = destination(setting) else { return nil }
+        return (target.host, target.port)
+    }
+
+    private static func destination(_ setting: String) -> LocalTraceTarget? {
         var rest = setting.trimmingCharacters(in: .whitespacesAndNewlines)
         if rest.hasPrefix("http://") {
             rest = String(rest.dropFirst("http://".count))
         }
-        guard let hostPort = rest.split(separator: "/").first.map(String.init), !hostPort.isEmpty else {
-            return nil
-        }
-        let normalized = hostPort.replacingOccurrences(of: "localhost", with: "127.0.0.1")
-        if normalized.hasPrefix("[::1]:") {
-            let portStr = String(normalized.dropFirst("[::1]:".count))
-            guard let port = UInt16(portStr) else { return nil }
-            return ("::1", port)
-        }
-        let parts = normalized.split(separator: ":")
-        guard parts.count == 2, let port = UInt16(parts[1]) else { return nil }
-        let host = String(parts[0])
-        if host == "127.0.0.1" || host.hasPrefix("127.") {
-            return (host, port)
-        }
-        return nil
+        return LocalTraceTarget(authority: rest.prefix { $0 != "/" })
     }
 
     public static func endpoint(otelEnv: String?) -> (host: String, port: UInt16) {
@@ -1140,13 +1026,37 @@ public enum InteractionGate {
     }
 
     nonisolated(unsafe) public static var forceOnForTesting: Bool? = nil
-    private static let enabledForProcess = isEnabled()
+    private static let perf = setting("RUNE_PERF")?.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static let otel = setting("OTEL_EXPORTER_OTLP_ENDPOINT")
+    private static let enabledForProcess = wanted(
+        perfEnv: perf, otelEnv: toolingDevEnabled() ? otel : nil,
+        headless: false, ambientOtel: toolingDevEnabled()
+    )
+
+    // The test switch drives the timing state machine in isolation. A real
+    // exporter or sampler is only created by an opted-in application.
+    internal static var collector: LocalTraceTarget? {
+        guard forceOnForTesting == nil, isOn else { return nil }
+        return otel.flatMap(destination) ?? destination(defaultEndpoint)
+    }
+
+    internal static var samplesCurrentThread: Bool {
+        forceOnForTesting == nil && perf == "1" && isOn
+    }
+
+    static let slowMilliseconds: Double = {
+        guard let value = setting("RUNE_PERF_SLOW_MS"),
+              let ms = Double(value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ms.isFinite, ms > 0 else { return InteractionTracker.defaultSlowMs }
+        return ms
+    }()
 
     public static var isOn: Bool {
         #if os(WASI)
         return false
         #else
         if let forced = forceOnForTesting { return forced }
+        if StartupScope.current?.headless == true { return perf == "1" }
         return enabledForProcess
         #endif
     }
@@ -1224,6 +1134,22 @@ public struct SlowFrameReport: Sendable {
 }
 
 public enum InteractionExporter {
+    // Every report records process-monotonic timestamps. Pin the conversion
+    // once so a wall-clock adjustment never changes the duration of a span.
+    private static let anchor: (at: UInt64, unix: UInt64) = (
+        RuneExecutionContext.uptimeNanoseconds,
+        UInt64(exactly: (Date().timeIntervalSince1970 * 1_000_000_000).rounded()) ?? 0
+    )
+
+    internal static func unixNanoseconds(_ stamp: UInt64) -> UInt64 {
+        if stamp < anchor.at {
+            let delta = anchor.at - stamp
+            return anchor.unix >= delta ? anchor.unix - delta : 0
+        }
+        let (time, overflow) = anchor.unix.addingReportingOverflow(stamp - anchor.at)
+        return overflow ? .max : time
+    }
+
     public static func kv(_ key: String, string value: String) -> [String: Any] {
         ["key": key, "value": ["stringValue": value]]
     }
@@ -1238,6 +1164,18 @@ public enum InteractionExporter {
 
     private static func roundMs(_ ms: Double) -> Double {
         (ms * 1000.0).rounded() / 1000.0
+    }
+
+    internal static func commitWhy(_ bits: UInt16) -> String? {
+        let mask = bits & (UInt16.max >> max(0, UInt16.bitWidth - CommitWhy.namesList.count))
+        guard mask != 0 else { return nil }
+        var result = ""
+        result.reserveCapacity(64)
+        for (index, name) in CommitWhy.namesList.enumerated() where mask & (1 << index) != 0 {
+            if !result.isEmpty { result.append(",") }
+            result.append(name)
+        }
+        return result
     }
 
     private static func nextID() -> UInt64 {
@@ -1258,8 +1196,8 @@ public enum InteractionExporter {
             "spanId": String(format: "%016llx", spanId),
             "name": name,
             "kind": 1,
-            "startTimeUnixNano": String(startUnixNs),
-            "endTimeUnixNano": String(max(startUnixNs, endUnixNs)),
+            "startTimeUnixNano": String(unixNanoseconds(startUnixNs)),
+            "endTimeUnixNano": String(unixNanoseconds(max(startUnixNs, endUnixNs))),
             "attributes": attrs,
         ]
         if let parentSpanId {
@@ -1274,7 +1212,9 @@ public enum InteractionExporter {
         let totalMs = roundMs(Double(max(s.arrivedNs, s.presentNs) - s.arrivedNs) / 1_000_000.0)
         let workMs = roundMs(Double(max(s.frameStartNs, s.submittedNs) - s.frameStartNs) / 1_000_000.0)
 
-        var attrs: [[String: Any]] = [
+        var attrs: [[String: Any]] = []
+        attrs.reserveCapacity(12 + min(3, s.rebuilt.count) + (s.cpuMs == nil ? 0 : 1) + (s.stacks == nil ? 0 : 6))
+        attrs.append(contentsOf: [
             kv("rune.route", string: s.route),
             kv("rune.control", string: s.control),
             kv("rune.action", string: s.action),
@@ -1285,10 +1225,9 @@ public enum InteractionExporter {
             kv("rune.reused_nodes", int: Int64(s.reused)),
             kv("rune.commits", int: Int64(s.commits)),
             kv("rune.shaped", int: Int64(s.shaped)),
-        ]
-        let why = CommitWhy.names(s.why)
-        if !why.isEmpty {
-            attrs.append(kv("rune.commit_why", string: why.joined(separator: ",")))
+        ])
+        if let why = commitWhy(s.why) {
+            attrs.append(kv("rune.commit_why", string: why))
         }
         let rebuiltKeys = ["rune.rebuilt.0", "rune.rebuilt.1", "rune.rebuilt.2"]
         for (i, pair) in s.rebuilt.prefix(3).enumerated() {
@@ -1302,7 +1241,9 @@ public enum InteractionExporter {
             appendStackAttrs(stacks, to: &attrs, resolver: resolver)
         }
 
-        var out = [spanDict(
+        var out: [[String: Any]] = []
+        out.reserveCapacity(5)
+        out.append(spanDict(
             traceId: traceId,
             spanId: rootId,
             parentSpanId: nil,
@@ -1310,9 +1251,11 @@ public enum InteractionExporter {
             startUnixNs: s.arrivedNs,
             endUnixNs: s.presentNs,
             attrs: attrs
-        )]
+        ))
 
-        var updateAttrs = [kv("rune.handler_ms", double: roundMs(s.handlerMs))]
+        var updateAttrs: [[String: Any]] = []
+        updateAttrs.reserveCapacity(InteractionPhase.attributeNames.count + 1)
+        updateAttrs.append(kv("rune.handler_ms", double: roundMs(s.handlerMs)))
         for (i, attrName) in InteractionPhase.attributeNames.enumerated() where i < s.phases.count && s.phases[i] > 0 {
             updateAttrs.append(kv(attrName, double: roundMs(s.phases[i])))
         }
@@ -1340,14 +1283,13 @@ public enum InteractionExporter {
     public static func frameSpan(_ f: SlowFrameReport, resolver: (InteractionRawStack) -> [InteractionStackFrame] = { _ in [] }) -> [String: Any] {
         let traceId = String(format: "%016llx%016llx", nextID(), nextID())
         let workMs = roundMs(Double(max(f.startNs, f.builtNs) - f.startNs) / 1_000_000.0)
-        var attrs: [[String: Any]] = [
-            kv("rune.work_ms", double: workMs),
-            kv("rune.nodes", int: Int64(f.nodes)),
-            kv("rune.cause", string: f.cause.rawValue),
-        ]
-        let why = CommitWhy.names(f.why)
-        if !why.isEmpty {
-            attrs.append(kv("rune.commit_why", string: why.joined(separator: ",")))
+        var attrs: [[String: Any]] = []
+        attrs.reserveCapacity(10)
+        attrs.append(kv("rune.work_ms", double: workMs))
+        attrs.append(kv("rune.nodes", int: Int64(f.nodes)))
+        attrs.append(kv("rune.cause", string: f.cause.rawValue))
+        if let why = commitWhy(f.why) {
+            attrs.append(kv("rune.commit_why", string: why))
         }
         appendStackAttrs(f.stacks, to: &attrs, resolver: resolver)
         return spanDict(
@@ -1386,12 +1328,11 @@ public enum InteractionExporter {
     }
 
     public static func encodeOTLPBody(serviceName: String = "rune-app", spans: [[String: Any]]) throws -> String {
-        let service = kv("service.name", string: serviceName)
-        #if os(WASI)
-        let attributes = [service]
-        #else
-        let attributes = [service, kv("process.pid", int: Int64(ProcessInfo.processInfo.processIdentifier))]
+        var attributes = [kv("service.name", string: serviceName)]
+        #if !os(WASI)
+        attributes.append(kv("process.pid", int: Int64(ProcessInfo.processInfo.processIdentifier)))
         #endif
+        attributes.append(kv("rune.version", string: RuneInspectionProtocol.runeVersion))
         let payload: [String: Any] = [
             "resourceSpans": [[
                 "resource": ["attributes": attributes],
@@ -1446,6 +1387,8 @@ public final class InteractionTracker {
 
     public let names = InteractionNames()
     public let rollup = InteractionRollup()
+    internal var reused: [Range<Int>] = []
+    internal var measureSystemLoad = false
     private var rolledSinceNs: UInt64?
     private var frameState: InteractionFrameState = .idle
     private var breachedSignatures: Set<UInt64> = []
@@ -1523,6 +1466,20 @@ public final class InteractionTracker {
     }
 
     public init() {}
+
+    deinit {
+        // A window closing must not stall other windows on network I/O.
+        guard rolledSinceNs != nil, InteractionGate.forceOnForTesting == nil,
+              let roll = takeRollupIfDue(nowNs: RuneExecutionContext.uptimeNanoseconds, force: true)
+        else { return }
+        InteractionOutbox.send(.rollup(roll.rolls, from: roll.fromNs, to: roll.toNs))
+    }
+
+    internal func publishRollup(at nowNs: UInt64, force: Bool = false) {
+        guard let roll = takeRollupIfDue(nowNs: nowNs, force: force) else { return }
+        Self.rollupReports.append(roll)
+        InteractionOutbox.send(.rollup(roll.rolls, from: roll.fromNs, to: roll.toNs))
+    }
 
     public var currentFrameState: InteractionFrameState { frameState }
     public var isPhaseCollectionActive: Bool { activePhases }
@@ -1662,7 +1619,7 @@ public final class InteractionTracker {
                         slowMs: slowMs,
                         cpuMs: nil,
                         stacks: stacks,
-                        overloaded: overloaded
+                        overloaded: overloaded || (measureSystemLoad && PerfRunQ.overloaded())
                     )
                     return SlowFrameReport(
                         startNs: startNs,
@@ -1712,7 +1669,7 @@ public final class InteractionTracker {
                 slowMs: slowMs,
                 cpuMs: built.cpuMs,
                 stacks: built.stacks,
-                overloaded: overloaded
+                overloaded: overloaded || (measureSystemLoad && PerfRunQ.overloaded())
             )
             : nil
         let contended = (cause == .schedulerWait)

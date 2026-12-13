@@ -16,7 +16,7 @@ test('WebGPU atlas pages keep resident textures across patch, resize failure, an
         driver.device = {
             createTexture(descriptor) {
                 if (descriptor.size[0] === failureWidth) throw Error('Allocation failed');
-                const texture = { descriptor, destroyed: false, createView: () => ({}),
+                const texture = { descriptor, destroyed: false, createView: ({format = descriptor.format} = {}) => ({format}),
                     destroy() { this.destroyed = true; } };
                 allocated.push(texture);
                 return texture;
@@ -56,6 +56,10 @@ test('WebGPU atlas pages keep resident textures across patch, resize failure, an
         sync([page(2)], null, [page(3, full(3, 1))]);
         const mask = driver.glyphPages[1].texture;
         assert.equal(mask.descriptor.format, 'r8unorm');
+        assert.deepEqual(mask.descriptor.viewFormats, []);
+        assert.deepEqual(image0.descriptor.viewFormats, ['rgba8unorm']);
+        assert.equal(driver.imagePages[0].plainView.format, 'rgba8unorm');
+        assert.equal(driver.imagePages[0].view.format, 'rgba8unorm-srgb');
         const glyphPatch = { x: 2, y: 0, width: 1, height: 1, full: false, data: new Uint8Array([128]) };
         const count = writes.length;
         assert.throws(() => sync([page(6, full(6))], null, [page(3, glyphPatch)]), /Allocation failed/);
@@ -68,5 +72,50 @@ test('WebGPU atlas pages keep resident textures across patch, resize failure, an
     } finally {
         if (previous === undefined) delete globalThis.GPUTextureUsage;
         else globalThis.GPUTextureUsage = previous;
+    }
+});
+
+test('compact glyphs share asynchronously prepared layouts across canvases', async () => {
+    const previous = globalThis.GPUShaderStage;
+    globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2 };
+    try {
+        const driver = Object.create(RuneWebGPU.prototype);
+        const device = {
+            limits: { minUniformBufferOffsetAlignment: 512, maxUniformBufferBindingSize: 16384 },
+            createShaderModule: descriptor => descriptor,
+            createBindGroupLayout: descriptor => descriptor,
+            createPipelineLayout: descriptor => descriptor,
+            createRenderPipeline() { assert.fail('synchronous pipeline creation'); },
+            createRenderPipelineAsync: async descriptor => descriptor
+        };
+        Object.assign(driver, {device, format: 'bgra8unorm', srgbFormat: 'bgra8unorm-srgb', layerFormat: 'rgba16float'});
+        const prepared = await driver.compileFramePrograms('', false);
+        assert.equal(prepared.pipelines.size, 12);
+        assert.deepEqual(prepared.layout.entries.map(x => x.binding), [0, 1, 2, 3, 4, 6]);
+        assert.equal(prepared.layout.entries[1].texture.sampleType, 'unfilterable-float');
+        assert.equal(prepared.layout.entries.find(x => x.binding === 4).sampler.type, 'filtering');
+        assert.ok(prepared.layout.entries.find(x => x.binding === 6).texture);
+        assert.equal(prepared.styleLayout.entries[0].buffer.hasDynamicOffset, true);
+        for (const format of [driver.format, driver.srgbFormat, driver.layerFormat]) {
+            for (const additive of [false, true]) {
+                const pipeline = RuneWebGPU.prototype.compactPipeline.call(prepared, format, additive);
+                assert.equal(pipeline.vertex.entryPoint, 'vs_glyph_compact');
+                assert.equal(pipeline.layout.bindGroupLayouts[0], prepared.layout);
+                assert.equal(pipeline.layout.bindGroupLayouts[1], prepared.styleLayout);
+            }
+        }
+        const outline = await driver.compileFramePrograms('', true);
+        assert.equal(outline.styleLayout, null);
+        assert.deepEqual(outline.layout.entries.map(x => x.binding), [0, 1, 2, 3, 4, 5, 6]);
+        assert.equal(outline.layout.entries[5].texture.sampleType, 'uint');
+        assert.equal(outline.pipelines.size, 6);
+
+        device.limits.minUniformBufferOffsetAlignment = 8192;
+        const unsupported = await driver.compileFramePrograms('', false);
+        assert.equal(unsupported.styleLayout, null);
+        assert.equal(unsupported.pipelines.size, 6);
+    } finally {
+        if (previous === undefined) delete globalThis.GPUShaderStage;
+        else globalThis.GPUShaderStage = previous;
     }
 });

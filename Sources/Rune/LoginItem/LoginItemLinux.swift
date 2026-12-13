@@ -1,4 +1,7 @@
 import Foundation
+#if os(Linux) && canImport(CRuneDesktopServices)
+import CRuneDesktopServices
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -114,7 +117,9 @@ internal enum LoginItemLinux {
     ///    `$`, and `\` inside double quotes.
     /// 3. Applies general Desktop Entry string-value escaping (`\` -> `\\`, etc.).
     static func formatExecArg(_ arg: String) -> String {
-        let pctEscaped = arg.replacingOccurrences(of: "%", with: "%%")
+        let pctEscaped = arg.utf8.contains(UInt8(ascii: "%"))
+            ? arg.replacingOccurrences(of: "%", with: "%%", options: .literal)
+            : arg
         let token: String
         if pctEscaped.isEmpty || pctEscaped.unicodeScalars.contains(where: isExecReserved) {
             var quoted = "\""
@@ -314,10 +319,36 @@ internal enum LoginItemLinux {
             return disableInDir(dir, appId: id)
         }
 
-        /// Upstream's `dbus`-feature path calls `org.freedesktop.portal.Background.RequestBackground`;
-        /// swift-rune has no zbus equivalent, matching upstream's non-`dbus` build.
+        /// Let the portal launch the Flatpak's default command unless the
+        /// caller supplied arguments. Custom commands use only the executable
+        /// name, since the host and the sandbox have different mount points.
+        static func portalCommand(enabled: Bool, args: [String], executable: () -> Result<String, Error>) -> [String] {
+            guard enabled, !args.isEmpty, case .success(let path) = executable(),
+                  let name = path.split(separator: "/").last else { return [] }
+            return [String(name)] + args
+        }
+
         private static func flatpakRequest(enabled: Bool, args: [String]) -> Result<LoginItemStatus, LoginItemError> {
-            .failure(.unsupported("Flatpak login items require the XDG Background portal, which swift-rune does not bind"))
+            #if canImport(CRuneDesktopServices)
+            let argv = portalCommand(enabled: enabled, args: args, executable: currentExe)
+            let storage = argv.map { strdup($0) }
+            defer { for pointer in storage { free(pointer) } }
+            guard storage.allSatisfy({ $0 != nil }) else { return .failure(.failed("background portal command")) }
+            let pointers: [UnsafePointer<CChar>?] = storage.map { UnsafePointer($0) } + [nil]
+            var diagnostic: UnsafeMutablePointer<CChar>?
+            let code = rune_linux_login_item(RuneAppIdentity.appId, enabled ? 1 : 0, pointers, &diagnostic)
+            defer { rune_login_item_free(diagnostic) }
+            let message = diagnostic.map { String(cString: $0) } ?? "background portal"
+            switch code {
+            case 1: return .success(.enabled)
+            case 0: return .success(.disabled)
+            case -2: return .failure(.unsupported(message))
+            case -3: return .failure(.denied(message))
+            default: return .failure(.failed(message))
+            }
+            #else
+            return .failure(.unsupported("XDG Background portal is unavailable"))
+            #endif
         }
     }
     #endif

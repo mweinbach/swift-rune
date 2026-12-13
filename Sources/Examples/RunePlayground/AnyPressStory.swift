@@ -36,6 +36,7 @@ private func pointerButtonName(_ button: PointerButton) -> String {
     case .middle: return "Middle"
     case .back: return "Back"
     case .forward: return "Forward"
+    case .other(let number): return "Button \(number)"
     }
 }
 

@@ -246,3 +246,32 @@ struct PrepareTextTests {
         #expect(warm.textSystem.shapedCount == preparedShapes)
     }
 }
+
+extension PrepareTextTests {
+    @Test func erasedRequestReadsOwningStateWithoutMounting() {
+        let size = Vec2(160, 120)
+        let rt = Runtime(state: "sample", viewport: size) { _, _ in el().key("mounted") }
+        let foreign = Runtime(state: 42, viewport: size) { _, _ in el().key("other") }
+        _ = rt.frame(at: 0)
+        _ = foreign.frame(at: 0)
+        let mounted = rt.elements()
+        var seen: [String] = []
+        rt.update { _, tx in
+            tx.prepareText { (_: String, _: inout Cx<String>) in text("discarded") }
+            tx.prepareTextErased({ state, _ in
+                let value = state.downcast(String.self)
+                seen.append(value)
+                return text(value).key("preview").wrap(.wrap)
+            }, size: size)
+        }
+        #expect(rt.textIdleOwed)
+        #expect(!foreign.textIdleOwed)
+        #expect(!foreign.textIdleTurn())
+        #expect(seen.isEmpty)
+        #expect(!rt.textIdleTurn())
+        #expect(seen == ["sample"])
+        #expect(rt.elements() == mounted)
+        #expect(rt.textSystem.glyphAtlas.rasterized == 0)
+        #expect(!rt.textIdleOwed)
+    }
+}

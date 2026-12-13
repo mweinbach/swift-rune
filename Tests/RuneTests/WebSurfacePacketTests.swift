@@ -3,6 +3,43 @@ import Testing
 @testable import Rune
 
 @Suite struct WebSurfacePacketTests {
+    @Test func packsOnlyChangedRowsWhenTheBrowserHasThePredecessor() throws {
+        let surface = NativeSurface()
+        let luma = Data((0..<128).map(UInt8.init))
+        let uv = Data((128..<192).map(UInt8.init))
+        let bytes = try ByteFrame(width: 8, height: 8, format: .p010Full, color: .bt709, planes: [luma, uv])
+        let draw = SurfaceDraw(surface: surface, fit: .stretch, rect: [0, 0, 8, 8])
+        let viewport = SIMD2<UInt32>(8, 8)
+        try surface.pushBytes(bytes, frameId: 20)
+        let full = try WebSurfacePacket([draw], srgbBlend: false, size: viewport)
+        #expect(full.bytes.count == 248 + 192)
+        let previous = surface.revision
+        try surface.pushDirtyBytes(bytes.withDirtyRects([[3, 4, 3, 1], [7, 1, .max, 1]])
+            .withPredecessorFrameId(20), frameId: 21)
+        let patch = try WebSurfacePacket([draw, draw], srgbBlend: false, size: viewport, previous: full.next)
+        #expect(patch.bytes.count == 248 + 12 + 32 + 24 + 12 + 248)
+        patch.bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            func word(_ i: Int) -> UInt32 { raw.loadUnaligned(fromByteOffset: 4 * i, as: UInt32.self) }
+            #expect(word(7) == 0x1000_0006)
+            #expect(word(8) == 24 && word(9) == 12)
+            #expect(UInt64(word(62)) | (UInt64(word(63)) << 32) == previous)
+            #expect(word(64) == 2)
+            #expect((65...72).map(word) == [2, 4, 4, 2, 6, 0, 2, 2])
+        }
+        let yRows = luma[68..<76] + luma[84..<92] + luma[12..<16] + luma[28..<32]
+        let uvRows = uv[36..<44] + uv[12..<16]
+        #expect(patch.bytes[292..<316] == yRows)
+        #expect(patch.bytes[316..<328] == uvRows)
+        try surface.pushDirtyBytes(bytes.withDirtyRects([]).withPredecessorFrameId(21), frameId: 22)
+        let empty = try WebSurfacePacket([draw], srgbBlend: false, size: viewport, previous: patch.next)
+        #expect(empty.bytes.count == 260)
+        let missed = try WebSurfacePacket([draw], srgbBlend: false, size: viewport, previous: full.next)
+        #expect(missed.bytes.count == full.bytes.count)
+        try surface.pushDirtyBytes(bytes.withDirtyRects([[0, 0, 8, 6]]).withPredecessorFrameId(22), frameId: 23)
+        let costly = try WebSurfacePacket([draw], srgbBlend: false, size: viewport, previous: empty.next)
+        #expect(costly.bytes.count == full.bytes.count)
+    }
+
     @Test func placementsShareOneUploadAcrossFramesAndLoseItWhenRemoved() throws {
         let surface = NativeSurface()
         let placed = surface.placed(SurfacePlace(anchor: (.end, .start), unscaled: true))

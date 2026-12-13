@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -89,8 +90,8 @@ enum QuadrantParser {
         }
 
         q.points = pending.map { name, at, look, cls in
-            let base = cls.flatMap { classes[$0] } ?? QuadrantLook()
-            return QuadrantPoint(name: name, at: at, look: look.merged(over: base))
+            let resolved = cls.flatMap { classes[$0] }.map { look.merged(over: $0) } ?? look
+            return QuadrantPoint(name: name, at: at, look: resolved)
         }
         if !(any || !q.points.isEmpty) {
             return .failure(skipped.intoNoItems())
@@ -216,3 +217,4 @@ enum QuadrantParser {
         return c.finishFitMutating(paint: paint)
     }
 }
+#endif

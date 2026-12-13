@@ -1,16 +1,17 @@
 import Foundation
+#if os(Linux)
+import Glibc
+#if canImport(CRuneDesktopServices)
+import CRuneDesktopServices
+#endif
+#elseif os(macOS)
+import Darwin
+#endif
 
 // MARK: - Linux printing (`crates/rune/src/print/linux.rs`)
-//
-// Ported from upstream 26e7915b1. Upstream prints through the XDG Desktop Portal
-// (`org.freedesktop.portal.Print`: `PreparePrint` + `Print` passing a PDF file descriptor over
-// `zbus`) only when its optional `dbus` cargo feature is enabled, with a clean `lp` / `lpr` CLI
-// fallback. Swift has no D-Bus transport, so the live backend mirrors upstream's non-`dbus` build
-// (`lp`, then `lpr`); the portal settings/page-setup builders and response classifier are still
-// ported as pure helpers so a future transport can reuse them.
-//
-// Pure display checks, portal builders, response classifiers, and `lp` / `lpr` argument builders
-// live outside `#if os(Linux)` so they compile and run in unit tests on every platform.
+
+// Interactive jobs use the XDG Print portal and pass the prepared PDF by
+// descriptor. Silent jobs and unavailable portals use the system spooler.
 
 extension RunePrint {
     enum Linux {
@@ -145,51 +146,58 @@ extension RunePrint {
 #if os(macOS) || os(Linux)
 extension RunePrint.Linux {
     enum CLI {
-        /// Resolves `name` against `PATH` to an executable regular file.
-        static func programInPath(
-            _ name: String,
-            environment: [String: String] = ProcessInfo.processInfo.environment
-        ) -> String? {
-            guard let path = environment["PATH"] else { return nil }
-            let fm = FileManager.default
-            for dir in path.split(separator: ":", omittingEmptySubsequences: false) {
-                let base = dir.isEmpty ? "." : String(dir)
-                let candidate = (base as NSString).appendingPathComponent(name)
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: candidate, isDirectory: &isDir), !isDir.boolValue,
-                   fm.isExecutableFile(atPath: candidate) {
+        private static let pathDirectories = directories(in: ProcessInfo.processInfo.environment)
+
+        private static func directories(in environment: [String: String]) -> [String] {
+            guard let path = environment["PATH"] else { return [] }
+            return path.split(separator: ":", omittingEmptySubsequences: false)
+                .map { $0.isEmpty ? "." : String($0) }
+        }
+
+        /// Keep the path search list but check availability on each request.
+        static func programInPath(_ name: String, environment: [String: String]? = nil) -> String? {
+            let paths = environment.map(directories(in:)) ?? pathDirectories
+            for directory in paths {
+                let candidate = (directory as NSString).appendingPathComponent(name)
+                var info = stat()
+                if stat(candidate, &info) == 0,
+                   (info.st_mode & S_IFMT) == S_IFREG, info.st_mode & 0o111 != 0 {
                     return candidate
                 }
             }
             return nil
         }
 
-        private final class TempSequence: @unchecked Sendable {
-            private let lock = NSLock()
-            private var next: UInt64 = 1
-            func take() -> UInt64 {
-                lock.lock()
-                defer { lock.unlock() }
-                let value = next
-                next &+= 1
-                return value
-            }
-        }
-        private static let sequence = TempSequence()
+        /// A single owned descriptor is kept open through both portal calls.
+        /// Only unlink a file this process successfully created.
+        final class SpoolFile {
+            let url: URL
+            let file: FileHandle
 
-        /// Writes `bytes` to a fresh `rune-print-<pid>-<seq>.pdf` in the temp dir (exclusive create).
-        static func createTempPDF(_ bytes: [UInt8]) -> Result<URL, PrintError> {
-            let pid = ProcessInfo.processInfo.processIdentifier
-            let seq = sequence.take()
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("rune-print-\(pid)-\(seq).pdf")
-            do {
-                try Data(bytes).write(to: url, options: [.withoutOverwriting])
-            } catch {
-                try? FileManager.default.removeItem(at: url)
-                return .failure(.failed("failed to create temporary print PDF: \(error)"))
+            init(_ bytes: [UInt8], at url: URL) throws {
+                let fd = open(url.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, mode_t(0o600))
+                guard fd >= 0 else {
+                    throw PrintError.failed("failed to create temporary print PDF: \(String(cString: strerror(errno)))")
+                }
+                self.url = url
+                file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                do {
+                    try file.write(contentsOf: Data(bytes))
+                    try file.seek(toOffset: 0)
+                } catch {
+                    throw PrintError.failed("failed to write temporary print PDF: \(error)")
+                }
             }
-            return .success(url)
+
+            deinit { try? FileManager.default.removeItem(at: url) }
+        }
+
+        static func createTempPDF(_ bytes: [UInt8]) -> Result<SpoolFile, PrintError> {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rune-print-\(UUID().uuidString).pdf")
+            do { return .success(try SpoolFile(bytes, at: url)) }
+            catch let error as PrintError { return .failure(error) }
+            catch { return .failure(.failed(String(describing: error))) }
         }
 
         enum RunOutcome {
@@ -255,14 +263,40 @@ extension RunePrint.Linux {
 #if os(Linux)
 extension RunePrint.Linux {
     enum Live {
-        static func hasDisplay() -> Bool {
+        private static let displayAvailable: Bool = {
             let env = ProcessInfo.processInfo.environment
             return RunePrint.Linux.hasDisplayEnv(env["DISPLAY"], env["WAYLAND_DISPLAY"])
-        }
+        }()
+
+        static func hasDisplay() -> Bool { displayAvailable }
 
         static func isSupported() -> Bool {
-            CLI.programInPath("lp") != nil || CLI.programInPath("lpr") != nil
+            #if canImport(CRuneDesktopServices)
+            if hasDisplay() { return true }
+            #endif
+            return CLI.programInPath("lp") != nil || CLI.programInPath("lpr") != nil
         }
+
+        #if canImport(CRuneDesktopServices)
+        /// Only an unavailable portal permits a silent fallback to the CLI.
+        static func portalPrint(file: FileHandle, options: PrintOptions) -> PrintResult? {
+            let page = PortalPageSetup.fromOptions(options)
+            let size = RunePortalPageSize(width_mm: page.widthMM, height_mm: page.heightMM,
+                margin_top_mm: page.marginTopMM, margin_bottom_mm: page.marginBottomMM,
+                margin_left_mm: page.marginLeftMM, margin_right_mm: page.marginRightMM)
+            var status: UInt32 = 0
+            var diagnostic: UnsafeMutablePointer<CChar>?
+            defer { rune_print_free(diagnostic) }
+            switch rune_linux_print_pdf(RuneAppIdentity.appId, file.fileDescriptor, options.jobNameStr,
+                                        page.ppdName, page.orientation, options.copyCount, size,
+                                        &status, &diagnostic) {
+            case 1: return classifyPortalResponse(status)
+            case 0: return nil
+            default:
+                return .failure(.failed(diagnostic.map { String(cString: $0) } ?? "XDG Print portal failed"))
+            }
+        }
+        #endif
 
         static func print(_ source: PreparedPrintSource, options: PrintOptions) -> PrintResult {
             let pdfBytes: [UInt8]
@@ -278,13 +312,20 @@ extension RunePrint.Linux {
                 return .success(.unsupported)
             }
 
-            let url: URL
+            let spool: CLI.SpoolFile
             switch CLI.createTempPDF(pdfBytes) {
-            case let .success(value): url = value
+            case let .success(value): spool = value
             case let .failure(error): return .failure(error)
             }
-            defer { try? FileManager.default.removeItem(at: url) }
-            return CLI.printWithCLI(pdfPath: url.path, options: options)
+            return withExtendedLifetime(spool) {
+                #if canImport(CRuneDesktopServices)
+                if options.showsDialog, hasDisplay(),
+                   let result = portalPrint(file: spool.file, options: options) {
+                    return result
+                }
+                #endif
+                return CLI.printWithCLI(pdfPath: spool.url.path, options: options)
+            }
         }
     }
 }

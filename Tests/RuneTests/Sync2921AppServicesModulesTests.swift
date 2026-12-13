@@ -107,6 +107,21 @@ struct Sync2921AppServicesModulesTests {
         #expect(!sys.isPersistent)
     }
 
+    @Test func exactKeychainOperationsNeverMatchSiblingAccounts() throws {
+        let ops = MockAppleKeychainOps(usesMatchLimitAllOnDelete: true)
+        try AppleKeychainCredentials.writeWith(ops, service: "s", account: "a", secret: [3], exact: true)
+        #expect(ops.lastUpdateQuery?[.attrAccount] == .string("a"))
+        #expect(ops.lastUpdateChanges == [.valueData: .data([3])])
+        #expect(ops.lastAddAttributes?[.attrAccount] == .string("a"))
+        #expect(try AppleKeychainCredentials.readWith(ops, service: "s", account: "a") == nil)
+        #expect(ops.lastCopyQuery?[.attrAccount] == .string("a"))
+        #expect(try AppleKeychainCredentials.deleteWith(ops, service: "s", account: "a"))
+        #expect(ops.lastDeleteQuery?[.attrAccount] == .string("a"))
+        #expect(ops.lastDeleteQuery?[.matchLimit] == nil)
+        ops.deleteResult = AppleKeychainStatus.itemNotFound
+        #expect(try !AppleKeychainCredentials.deleteWith(ops, service: "s", account: "a"))
+    }
+
     @Test("AppleKeychainCredentials updates before add, maps errSecDuplicateItem/denied, and gates matchLimitAll")
     func appleKeychainOpsBehavior() throws {
         // First write: update -> itemNotFound, then add -> success.
@@ -201,9 +216,12 @@ struct Sync2921AppServicesModulesTests {
         #expect(queue.count == HapticConstants.maxPending)
         let drained = queue.take()
         #expect(drained.count == 32)
-        // Oldest 8 (0..7) dropped -> index 8 is even (.soft == .light), index 39 is odd (.rigid == .heavy).
-        #expect(drained.first == .impact(.light))
-        #expect(drained.last == .impact(.heavy))
+        // The platform maps intensities at playback. The queue must keep
+        // each requested strength unchanged, including soft and rigid.
+        let expected: [Haptic] = (8..<40).map { i in
+            .impact(i.isMultiple(of: 2) ? .soft : .rigid)
+        }
+        #expect(drained == expected)
 
         // Flush suppresses when headless/not-playing.
         _ = queue.push(.levelChange, at: 100.0)

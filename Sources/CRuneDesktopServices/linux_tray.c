@@ -49,6 +49,10 @@ struct RuneLinuxTray {
     GAsyncQueue *updates;
     GDBusNodeInfo *info;
     guint item_object, menu_object, watch, revision;
+    char *watcher_owner;
+    gint host_state;
+    guint host_subscription, pending, host_epoch;
+    GCancellable *host_queries;
     char *token;
     RuneLinuxTraySpec *spec;
     RuneLinuxTrayEvent event;
@@ -56,6 +60,18 @@ struct RuneLinuxTray {
     void *observer;
     gatomicrefcount references;  /* external owner and worker */
 };
+
+static gboolean item_is_menu(const RuneLinuxTraySpec *spec) {
+    return spec->menu_on_primary && spec->roots->len > 0;
+}
+
+/* The callback can replace the menu before we return to a querying shell.
+   Context-owned updates drain synchronously, preserving other threads' FIFO. */
+static gboolean about_to_show(RuneLinuxTray *tray) {
+    guint before = tray->revision;
+    if (tray->spec->status && !g_atomic_int_get(&tray->closing)) tray->spec->status(tray->observer, 2);
+    return before != tray->revision;
+}
 
 static GVariant *property(GDBusConnection *bus, const gchar *sender, const gchar *path, const gchar *interface,
                           const gchar *name, GError **error, gpointer data) {
@@ -70,7 +86,7 @@ static GVariant *property(GDBusConnection *bus, const gchar *sender, const gchar
         if (g_str_equal(name, "WindowId")) return g_variant_new_int32(0);
         if (g_str_equal(name, "IconName")) return g_variant_new_string(spec->icon_name);
         if (g_str_equal(name, "IconPixmap")) return g_variant_ref(spec->pixmaps);
-        if (g_str_equal(name, "ItemIsMenu")) return g_variant_new_boolean(FALSE);
+        if (g_str_equal(name, "ItemIsMenu")) return g_variant_new_boolean(item_is_menu(spec));
         if (g_str_equal(name, "Menu")) return g_variant_new_object_path(MENU_PATH);
         if (g_str_equal(name, "ToolTip"))
             return g_variant_new("(s@a(iiay)ss)", "", g_variant_new_array(G_VARIANT_TYPE("(iiay)"), NULL, 0), spec->tooltip, "");
@@ -89,9 +105,9 @@ static void menu_event(RuneLinuxTray *tray, GVariant *args) {
     const gchar *kind;
     g_variant_get_child(args, 0, "i", &id);
     g_variant_get_child(args, 1, "&s", &kind);
-    if (!g_str_equal(kind, "clicked") || id < 1 || (guint)id > tray->spec->items->len || g_atomic_int_get(&tray->closing)) return;
-    RuneTrayEntry *item = g_ptr_array_index(tray->spec->items, id-1);
-    if (item->id && item->enabled) {
+    if (!g_str_equal(kind, "clicked") || id < 1 || g_atomic_int_get(&tray->closing)) return;
+    RuneTrayEntry *item = g_hash_table_lookup(tray->spec->by_id, GINT_TO_POINTER(id));
+    if (item && item->id && item->enabled) {
         /* A callback may update the menu or remove its own tray. */
         g_autofree gchar *picked = g_strdup(item->id);
         tray->event(tray->observer, picked, NULL);
@@ -105,7 +121,7 @@ static GVariant *group_properties(RuneLinuxTraySpec *spec, GVariant *args) {
     GVariantBuilder rows;
     g_variant_builder_init(&rows, G_VARIANT_TYPE("a(ia{sv})"));
     for (gsize k = 0; k < (count ? count : spec->items->len); k++) {
-        gint id = count ? requested[k] : (gint)k+1;
+        gint id = count ? requested[k] : ((RuneTrayEntry *)g_ptr_array_index(spec->items, k))->serial;
         g_variant_builder_add(&rows, "(i@a{sv})", id, rune_tray_menu_properties(spec, id));
     }
     return g_variant_new("(@a(ia{sv}))", g_variant_builder_end(&rows));
@@ -125,9 +141,10 @@ static void method(GDBusConnection *bus, const gchar *sender, const gchar *path,
             tray->event(tray->observer, NULL, token);
         }
     } else if (g_str_equal(name, "GetLayout")) {
-        gint id;
+        gint id, depth;
         g_variant_get_child(args, 0, "i", &id);
-        reply = g_variant_new("(u@(ia{sv}av))", tray->revision, rune_tray_menu_layout(tray->spec, id));
+        g_variant_get_child(args, 1, "i", &depth);
+        reply = g_variant_new("(u@(ia{sv}av))", tray->revision, rune_tray_menu_layout(tray->spec, id, depth));
     } else if (g_str_equal(name, "GetGroupProperties")) {
         reply = group_properties(tray->spec, args);
     } else if (g_str_equal(name, "GetProperty")) {
@@ -154,9 +171,22 @@ static void method(GDBusConnection *bus, const gchar *sender, const gchar *path,
         }
         reply = g_variant_new("(@ai)", g_variant_new_array(G_VARIANT_TYPE_INT32, NULL, 0));
     } else if (g_str_equal(name, "AboutToShow")) {
-        reply = g_variant_new("(b)", FALSE);
+        gint id;
+        g_variant_get(args, "(i)", &id);
+        reply = g_variant_new("(b)", id == 0 && about_to_show(tray));
     } else if (g_str_equal(name, "AboutToShowGroup")) {
-        reply = g_variant_new("(@ai@ai)", g_variant_new_array(G_VARIANT_TYPE_INT32, NULL, 0),
+        g_autoptr(GVariant) ids = g_variant_get_child_value(args, 0);
+        gsize count;
+        const gint32 *requested = g_variant_get_fixed_array(ids, &count, sizeof(gint32));
+        GVariantBuilder changed;
+        g_variant_builder_init(&changed, G_VARIANT_TYPE("ai"));
+        for (gsize i = 0; i < count; i++) {
+            if (!requested[i]) {
+                if (about_to_show(tray)) g_variant_builder_add(&changed, "i", 0);
+                break;
+            }
+        }
+        reply = g_variant_new("(@ai@ai)", g_variant_builder_end(&changed),
                               g_variant_new_array(G_VARIANT_TYPE_INT32, NULL, 0));
     }
     g_dbus_method_invocation_return_value(call, reply);
@@ -164,11 +194,64 @@ static void method(GDBusConnection *bus, const gchar *sender, const gchar *path,
 
 static const GDBusInterfaceVTable vtable = {.method_call = method, .get_property = property};
 
+/* A watcher can outlive its panel. Ignore replies from a previous watcher
+   or requests superseded by a more recent explicit host signal. */
+typedef struct { RuneLinuxTray *tray; guint epoch; } HostQuery;
+
+static void host_changed(RuneLinuxTray *tray, gboolean shown) {
+    if (tray->host_state == shown || g_atomic_int_get(&tray->closing)) return;
+    tray->host_state = shown;
+    if (tray->spec->status) tray->spec->status(tray->observer, shown);
+}
+
+static void queried(GObject *object, GAsyncResult *result, gpointer context) {
+    HostQuery *query = context;
+    RuneLinuxTray *tray = query->tray;
+    g_autoptr(GVariant) response = g_dbus_connection_call_finish(G_DBUS_CONNECTION(object), result, NULL);
+    if (query->epoch == tray->host_epoch) {
+        g_autoptr(GVariant) value = NULL;
+        if (response) g_variant_get(response, "(v)", &value);
+        host_changed(tray, value && g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean(value));
+    }
+    tray->pending--;
+    g_free(query);
+}
+
+static void host_signal(GDBusConnection *bus, const gchar *sender, const gchar *path, const gchar *interface,
+                        const gchar *name, GVariant *args, gpointer data) {
+    (void)bus; (void)path; (void)interface; (void)args;
+    RuneLinuxTray *tray = data;
+    if (g_strcmp0(tray->watcher_owner, sender)) return;
+    gboolean shown = g_str_equal(name, "StatusNotifierHostRegistered");
+    if (!shown && !g_str_equal(name, "StatusNotifierHostUnregistered")) return;
+    tray->host_epoch++;
+    host_changed(tray, shown);
+}
+
 static void watcher_appeared(GDBusConnection *bus, const gchar *name, const gchar *owner, gpointer data) {
-    (void)name; (void)data;
+    (void)name;
+    RuneLinuxTray *tray = data;
+    if (g_atomic_int_get(&tray->closing)) return;
+    g_free(tray->watcher_owner);
+    tray->watcher_owner = g_strdup(owner);
     g_dbus_connection_call(bus, owner, WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem",
         g_variant_new("(s)", g_dbus_connection_get_unique_name(bus)), G_VARIANT_TYPE_UNIT,
         G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000, NULL, NULL, NULL);
+    HostQuery *query = g_new(HostQuery, 1);
+    query->tray = tray;
+    query->epoch = ++tray->host_epoch;
+    tray->pending++;
+    g_dbus_connection_call(bus, owner, WATCHER_PATH, "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", WATCHER, "IsStatusNotifierHostRegistered"), G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000, tray->host_queries, queried, query);
+}
+
+static void watcher_vanished(GDBusConnection *bus, const gchar *name, gpointer data) {
+    (void)bus; (void)name;
+    RuneLinuxTray *tray = data;
+    g_clear_pointer(&tray->watcher_owner, g_free);
+    tray->host_epoch++;
+    host_changed(tray, FALSE);
 }
 
 static void ready(RuneLinuxTray *tray, GError *error) {
@@ -197,8 +280,12 @@ static void connected(GObject *object, GAsyncResult *result, gpointer data) {
             tray->info->interfaces[0], &vtable, tray, NULL, &error);
         if (tray->item_object) tray->menu_object = g_dbus_connection_register_object(tray->bus, MENU_PATH,
             tray->info->interfaces[1], &vtable, tray, NULL, &error);
-        if (tray->menu_object) tray->watch = g_bus_watch_name_on_connection(tray->bus, WATCHER,
-            G_BUS_NAME_WATCHER_FLAGS_NONE, watcher_appeared, NULL, tray, NULL);
+        if (tray->menu_object) {
+            tray->host_subscription = g_dbus_connection_signal_subscribe(tray->bus, WATCHER, WATCHER, NULL,
+                WATCHER_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, host_signal, tray, NULL);
+            tray->watch = g_bus_watch_name_on_connection(tray->bus, WATCHER,
+                G_BUS_NAME_WATCHER_FLAGS_NONE, watcher_appeared, watcher_vanished, tray, NULL);
+        }
     }
     ready(tray, error);
 }
@@ -217,6 +304,8 @@ static void tray_unref(RuneLinuxTray *tray) {
     g_main_loop_unref(tray->loop);
     g_main_context_unref(tray->context);
     g_free(tray->token);
+    g_free(tray->watcher_owner);
+    g_object_unref(tray->host_queries);
     rune_tray_spec_free(tray->spec);
     tray->release(tray->observer);
     g_free(tray);
@@ -241,6 +330,9 @@ static gpointer worker(gpointer data) {
     }
 
     if (tray->watch) g_bus_unwatch_name(tray->watch);
+    if (tray->host_subscription) g_dbus_connection_signal_unsubscribe(tray->bus, tray->host_subscription);
+    g_cancellable_cancel(tray->host_queries);
+    while (tray->pending) g_main_context_iteration(tray->context, TRUE);
     if (tray->bus) {
         if (tray->menu_object) g_dbus_connection_unregister_object(tray->bus, tray->menu_object);
         if (tray->item_object) g_dbus_connection_unregister_object(tray->bus, tray->item_object);
@@ -267,6 +359,8 @@ RuneLinuxTray *rune_linux_tray_open(RuneLinuxTraySpec *spec, void *observer, Run
     tray->updates = g_async_queue_new_full(free_update);
     tray->loop = g_main_loop_new(tray->context, FALSE);
     tray->revision = 1;
+    tray->host_state = -1;
+    tray->host_queries = g_cancellable_new();
     tray->spec = spec;
     tray->observer = observer;
     tray->event = event;
@@ -317,9 +411,18 @@ static void apply_update(Update *cmd) {
     }
     tray->spec = next;
     cmd->spec = old;
-    if (!rune_tray_menu_equal(old, next))
+    if (!rune_tray_menu_equal(old, next)) {
+        if (++tray->revision == 0) tray->revision = 1;
         g_dbus_connection_emit_signal(tray->bus, NULL, MENU_PATH, MENU, "LayoutUpdated",
-                                     g_variant_new("(ui)", ++tray->revision, 0), NULL);
+                                     g_variant_new("(ui)", tray->revision, 0), NULL);
+    }
+    if (item_is_menu(old) != item_is_menu(next)) {
+        GVariantBuilder changed;
+        g_variant_builder_init(&changed, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&changed, "{sv}", "ItemIsMenu", g_variant_new_boolean(item_is_menu(next)));
+        g_dbus_connection_emit_signal(tray->bus, NULL, ITEM_PATH, "org.freedesktop.DBus.Properties",
+            "PropertiesChanged", g_variant_new("(sa{sv}@as)", ITEM, &changed, g_variant_new_strv(NULL, 0)), NULL);
+    }
     if (g_strcmp0(old->tooltip, next->tooltip)) signal_item(tray, "NewToolTip");
     if (g_strcmp0(old->title, next->title)) signal_item(tray, "NewTitle");
     if (g_strcmp0(old->icon_name, next->icon_name) ||

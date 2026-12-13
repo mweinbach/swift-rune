@@ -267,7 +267,8 @@ public func shellExampleView(_ s: ShellExampleState, _ cx: inout Cx<ShellExample
             .child(col().grow(1.0).hFull().child(settingsPage(dark: true, inset: 74.0)))
     }
     if s.page {
-        return settingsPage(dark: cx.systemDark, inset: cx.chromeInsets().top)
+        let insets = cx.chromeInsets()
+        return settingsPage(dark: cx.systemDark, inset: max(insets.height, insets.top))
     }
 
     let k = Kit.neutral(dark: cx.systemDark)

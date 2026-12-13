@@ -1,6 +1,6 @@
 /*
  * Run in a Visual Studio developer prompt from the package root.
- * cl /std:c11 /I Sources/CRuneDesktopServices/include Tests/Support/WindowsClipboard/Smoke.c Sources/CRuneDesktopServices/storage.c Sources/CRuneDesktopServices/windows.c /Fe:clipboard-smoke.exe /link user32.lib gdi32.lib shell32.lib ole32.lib uuid.lib
+ * cl /std:c11 /I Sources/CRuneDesktopServices/include Tests/Support/WindowsClipboard/Smoke.c Sources/CRuneDesktopServices/storage.c Sources/CRuneDesktopServices/dib.c Sources/CRuneDesktopServices/windows.c /Fe:clipboard-smoke.exe /link user32.lib gdi32.lib shell32.lib ole32.lib uuid.lib
  * The probe creates a new window station and verifies the switch before it
  * opens the clipboard. A window station has its own clipboard on Windows.
  */
@@ -77,6 +77,27 @@ int main(void) {
     revision = rune_clipboard_write(list, 0);
     CHECK(revision >= 0 && rune_clipboard_clear(revision));
     CHECK(!IsClipboardFormatAvailable(CF_UNICODETEXT));
+    rune_mime_free(list);
+    // Native link publication carries two registered URL formats as well as
+    // the literal URI list. Wide names and terminators survive exact-length
+    // tracking, including an embedded UTF-16 surrogate pair.
+    const wchar_t wide_url[] = L"https://example.org/\xd83e\xdd8a";
+    const char link[] = "https://example.org/docs";
+    const char uris[] = "https://example.org/docs\r\n";
+    list = rune_mime_create();
+    CHECK(rune_mime_add(list, "UniformResourceLocatorW", (const uint8_t *)wide_url, sizeof(wide_url)));
+    CHECK(rune_mime_add(list, "UniformResourceLocator", (const uint8_t *)link, sizeof(link)));
+    CHECK(rune_mime_add(list, "text/uri-list", (const uint8_t *)uris, sizeof(uris) - 1));
+    revision = rune_clipboard_write(list, 0);
+    CHECK(revision >= 0);
+    CHECK(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"UniformResourceLocatorW")));
+    CHECK(IsClipboardFormatAvailable(RegisterClipboardFormatW(L"UniformResourceLocator")));
+    read = rune_clipboard_read();
+    CHECK(contains(read, "UniformResourceLocatorW", wide_url, sizeof(wide_url)));
+    CHECK(contains(read, "UniformResourceLocator", link, sizeof(link)));
+    CHECK(contains(read, "text/uri-list", uris, sizeof(uris) - 1));
+    CHECK(rune_clipboard_clear(revision));
+    rune_mime_free(read);
     rune_mime_free(list);
     DestroyWindow(other);
     puts("Private Windows clipboard tests passed.");

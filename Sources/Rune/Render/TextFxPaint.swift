@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 import RuneRef
 
 // MARK: - Text gradient + glyph effect paint (upstream 3d3438bcd, 49a215ed3)
@@ -23,7 +26,7 @@ internal struct TextFxDraw {
     var imageSize: SIMD2<Float> = .zero
 }
 
-/// A glyph coverage mask copied out of the alpha atlas (`Atlas::copy_glyph_mask`).
+/// Snapshot of an alpha mask, including outlines recovered from GPU-only pages.
 internal struct TextFxGlyphMask {
     var bytes: [UInt8]
     var width: Int
@@ -81,20 +84,21 @@ internal struct TextGradientSampler {
 
     /// Straight sRGB RGBA for a glyph coverage mask whose top-left sits at `(relX, relY)` inside
     /// the gradient box (`shade_glyph_rgba`).
-    func shadeGlyphRGBA(_ mask: [UInt8], width w: Int, height h: Int, relX: Float, relY: Float, gamma: Float) -> [UInt8] {
+    func shadeGlyphRGBA(_ mask: [UInt8], width w: Int, height h: Int, relX: Float, relY: Float,
+                        gamma: Float, pixelStep: SIMD2<Float> = SIMD2(repeating: 1)) -> [UInt8] {
         var lut = [Float](repeating: 0, count: 256)
         let linear = abs(gamma - 1) < 1e-5
         for v in 0..<256 { lut[v] = linear ? Float(v) / 255 : pow(Float(v) / 255, gamma) }
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
         for ly in 0..<h {
-            let py = relY + Float(ly) + 0.5
+            let py = relY + (Float(ly) + 0.5) * pixelStep.y
             let tY = 0.5 + (py - cy) * gy
             let row = ly * w
             for lx in 0..<w {
                 let m = mask[row + lx]
                 if m == 0 { continue }
                 let cov = lut[Int(m)]
-                let px = relX + Float(lx) + 0.5
+                let px = relX + (Float(lx) + 0.5) * pixelStep.x
                 let pm = sampleT(tY + (px - cx) * gx)
                 let pa = pm.w
                 let a = min(max(pa * cov, 0), 1)
@@ -125,7 +129,8 @@ internal final class GradientGlyphCache: @unchecked Sendable {
         var atlasClock: UInt64
         var page: UInt16
         var ux: Int32, uy: Int32
-        var w: UInt16, h: UInt16
+        var widthBits: UInt32, heightBits: UInt32
+        var lcd: Bool
         var srgb: Bool
         var relXQ: Int32, relYQ: Int32
         var boxWQ: UInt32, boxHQ: UInt32
@@ -140,6 +145,8 @@ internal final class GradientGlyphCache: @unchecked Sendable {
     }
 
     private var entries: [Key: Entry] = [:]
+    private var maskScratch: [UInt8] = []
+    var scratchCapacity: Int { maskScratch.capacity }
     private(set) var bytes: Int = 0
     private var frame: UInt64 = 0
     private var lastAtlasClock: UInt64 = 0
@@ -154,23 +161,27 @@ internal final class GradientGlyphCache: @unchecked Sendable {
     func clear() {
         entries = [:]
         bytes = 0
+        maskScratch = []
     }
 
     /// Prunes entries idle for more than 64 frames (`rest`).
     func rest() {
-        guard !entries.isEmpty else { return }
+        maskScratch.removeAll(keepingCapacity: maskScratch.capacity <= 1024)
         let cutoff = frame > textFxIdlePruneFrames ? frame - textFxIdlePruneFrames : 0
         for (key, e) in entries where e.lastFrame < cutoff {
             bytes -= e.bytes
             entries.removeValue(forKey: key)
         }
         bytes = max(0, bytes)
+        if entries.capacity > max(32, 2 * entries.count) {
+            entries = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value) })
+        }
     }
 
     /// Test hook: shrinks the limits and evicts to fit (`set_limits`).
     func setLimits(_ entries: Int, _ bytes: Int) {
-        maxEntries = entries
-        maxBytes = bytes
+        maxEntries = min(maxGradientGlyphEntries, max(0, entries))
+        maxBytes = min(maxGradientGlyphBytes, max(0, bytes))
         evictToFit(0)
     }
 
@@ -182,7 +193,7 @@ internal final class GradientGlyphCache: @unchecked Sendable {
         }
     }
 
-    func getOrShade(_ key: Key, shade: () -> RGBA8Atlas?) -> RGBA8Atlas? {
+    func getOrShade(_ key: Key, shade: (inout [UInt8]) -> RGBA8Atlas?) -> RGBA8Atlas? {
         if lastAtlasClock != key.atlasClock {
             entries.removeAll()
             bytes = 0
@@ -193,7 +204,7 @@ internal final class GradientGlyphCache: @unchecked Sendable {
             entries[key] = hit
             return hit.pixels
         }
-        guard let pixels = shade() else { return nil }
+        guard let pixels = shade(&maskScratch) else { return nil }
         let size = pixels.texels.count
         if maxEntries > 0, size <= maxBytes {
             evictToFit(size)
@@ -219,81 +230,88 @@ internal final class TextFxPaintState: @unchecked Sendable {
     }
 
     let gradientGlyphs = GradientGlyphCache()
-    private var effects: [EffectKey: (entry: GlyphAtlas.Entry, pad: SIMD2<Int>)?] = [:]
+    struct PlacedEffect {
+        var entry: GlyphAtlas.Entry
+        var pad: SIMD2<Int>
+        var source: SIMD2<Int>
+    }
+    private var effects: [EffectKey: PlacedEffect?] = [:]
+    private var maskScratch: [UInt8] = []
     private var effectResets: UInt64 = 0
     /// Effect masks rasterized so far (`Atlas::rasterized` for effect entries).
     private(set) var effectsRasterized: Int = 0
     private var frames: UInt64 = 0
-    /// Atlas page bytes copied during this frame (`page_data` scratch).
-    private var pageScratch: [UInt16: [UInt8]] = [:]
 
     func beginFrame() {
         frames &+= 1
         gradientGlyphs.beginFrame()
-        pageScratch.removeAll(keepingCapacity: true)
-        if frames % textFxIdlePruneFrames == 0 { gradientGlyphs.rest() }
+        if frames % textFxIdlePruneFrames == 0 { rest() }
     }
 
-    /// Copies `glyph`'s grayscale coverage mask out of its alpha atlas page (`copy_glyph_mask`).
+    func rest() {
+        gradientGlyphs.rest()
+        maskScratch.removeAll(keepingCapacity: maskScratch.capacity <= 1024)
+        if effects.capacity > max(32, 2 * effects.count) {
+            effects = Dictionary(uniqueKeysWithValues: effects.map { ($0.key, $0.value) })
+        }
+    }
+
+    func clear() {
+        effects = [:]
+        maskScratch = []
+        gradientGlyphs.clear()
+        effectResets = 0
+    }
+
     func glyphMask(_ glyph: PositionedGlyph, atlas: GlyphAtlas) -> TextFxGlyphMask? {
-        if glyph.colorGlyphIndex != nil { return nil }
-        let pageW = Int(atlas.pagePixelSize.x), pageH = Int(atlas.pagePixelSize.y)
-        guard pageW > 0, pageH > 0 else { return nil }
-        let ux = Int((glyph.uv.x * Float(pageW)).rounded()), uy = Int((glyph.uv.y * Float(pageH)).rounded())
-        let w = Int(((glyph.uv.z - glyph.uv.x) * Float(pageW)).rounded())
-        let h = Int(((glyph.uv.w - glyph.uv.y) * Float(pageH)).rounded())
-        guard ux >= 0, uy >= 0, w > 0, h > 0, ux + w <= pageW else { return nil }
-        let data: [UInt8]
-        if let cached = pageScratch[glyph.atlasPage] {
-            data = cached
-        } else {
-            guard let page = atlas.pageData(Int(glyph.atlasPage)) else { return nil }
-            pageScratch[glyph.atlasPage] = page
-            data = page
-        }
-        guard (uy + h) * pageW <= data.count else { return nil }
-        var out = [UInt8](repeating: 0, count: w * h)
-        var any = false
-        data.withUnsafeBufferPointer { src in
-            out.withUnsafeMutableBufferPointer { dst in
-                for row in 0..<h {
-                    let s = (uy + row) * pageW + ux, d = row * w
-                    for x in 0..<w {
-                        let v = src[s + x]
-                        dst[d + x] = v
-                        if v != 0 { any = true }
-                    }
-                }
-            }
-        }
-        return any ? TextFxGlyphMask(bytes: out, width: w, height: h, page: glyph.atlasPage, origin: SIMD2(ux, uy)) : nil
+        let sheet = atlas.pagePixelSize
+        guard let x = Int(exactly: (glyph.uv.x * Float(sheet.x)).rounded()),
+              let y = Int(exactly: (glyph.uv.y * Float(sheet.y)).rounded()),
+              let readback = atlas.readback(glyph, recover: true),
+              let size = readback.copy(into: &maskScratch, lcd: false, verticalLCD: false) else { return nil }
+        return TextFxGlyphMask(bytes: maskScratch, width: size.x, height: size.y,
+                               page: glyph.atlasPage, origin: SIMD2(x, y))
     }
 
-    /// The placed stroke or shadow mask for `mask` (`push_effect_glyph`), rasterized once per
-    /// atlas generation.
-    func effectMask(_ effect: GlyphEffect, for mask: TextFxGlyphMask, atlas: GlyphAtlas) -> (entry: GlyphAtlas.Entry, pad: SIMD2<Int>)? {
-        let resets = UInt64(atlas.resets)
+    /// Look up the source slot before requesting a bitmap. Replaying an
+    /// existing effect must not recover or repack an evicted outline.
+    func effectMask(_ effect: GlyphEffect, for glyph: PositionedGlyph, atlas: GlyphAtlas) -> PlacedEffect? {
+        guard glyph.colorGlyphIndex == nil, glyph.uv != .zero else { return nil }
+        let sheet = atlas.pagePixelSize
+        let uv = glyph.uv * SIMD4(Float(sheet.x), Float(sheet.y), Float(sheet.x), Float(sheet.y))
+        guard let x = Int32(exactly: uv.x.rounded()), let y = Int32(exactly: uv.y.rounded()),
+              let width = UInt16(exactly: (uv.z.rounded() - uv.x.rounded())),
+              let height = UInt16(exactly: (uv.w.rounded() - uv.y.rounded())),
+              x >= 0, y >= 0, width > 0, height > 0 else { return nil }
+        let resets = atlas.resets
         if resets != effectResets {
-            effects.removeAll()
+            effects.removeAll(keepingCapacity: false)
             effectResets = resets
         }
         let (tag, bits) = effect.keyBits
-        let key = EffectKey(page: mask.page, x: Int32(mask.origin.x), y: Int32(mask.origin.y),
-                            w: UInt16(clamping: mask.width), h: UInt16(clamping: mask.height),
-                            pageGen: atlas.pageGen(mask.page), tag: tag, bits: bits)
+        let key = EffectKey(page: glyph.atlasPage, x: x, y: y, w: width, h: height,
+                            pageGen: atlas.pageGen(glyph.atlasPage), tag: tag, bits: bits)
         if let cached = effects[key] {
-            if let placed = cached { atlas.touch(page: placed.entry.page, texels: UInt32(placed.entry.pixelSize.x * placed.entry.pixelSize.y)) }
+            if let placed = cached {
+                atlas.touchMask(placed.entry)
+            }
             return cached
         }
-        guard let raster = GlyphEffects.mask(effect, source: mask.bytes, width: mask.width, height: mask.height),
-              let entry = atlas.placeMask(width: raster.width, height: raster.height, bitmap: raster.data) else {
+        guard let mask = glyphMask(glyph, atlas: atlas) else { return nil }
+        let source = SIMD2(mask.width, mask.height)
+        guard mask.bytes.contains(where: { $0 != 0 }),
+              let raster = GlyphEffects.mask(effect, source: mask.bytes, width: mask.width, height: mask.height) else {
             effects[key] = .some(nil)
             return nil
         }
+        // A failed placement can recover on a later frame once page pins
+        // are released, so it does not enter the negative cache.
+        guard let entry = atlas.placeMask(width: raster.width, height: raster.height, bitmap: raster.data) else {
+            return nil
+        }
         effectsRasterized += 1
-        let placed = (entry: entry, pad: SIMD2(raster.padLeft, raster.padTop))
-        // Placing may evict pages; key by the source page's generation after placement too.
-        effects[key] = placed
+        let placed = PlacedEffect(entry: entry, pad: SIMD2(raster.padLeft, raster.padTop), source: source)
+        if resets == atlas.resets { effects[key] = placed }
         return placed
     }
 
@@ -303,9 +321,8 @@ internal final class TextFxPaintState: @unchecked Sendable {
                     offset: SIMD2<Float>, color: SIMD4<Float>, clip: SIMD4<Float>, fade: SIMD4<UInt32>,
                     atlas: GlyphAtlas, into draws: inout [TextFxDraw]) {
         for g in glyphs {
-            guard g.alpha > 0, let mask = glyphMask(g.glyph, atlas: atlas),
-                  let placed = effectMask(effect, for: mask, atlas: atlas) else { continue }
-            let sx = g.rect.z / Float(mask.width), sy = g.rect.w / Float(mask.height)
+            guard g.alpha > 0, let placed = effectMask(effect, for: g.glyph, atlas: atlas) else { continue }
+            let sx = g.rect.z / Float(placed.source.x), sy = g.rect.w / Float(placed.source.y)
             let rect = SIMD4<Float>(g.rect.x - Float(placed.pad.x) * sx + offset.x,
                                     g.rect.y - Float(placed.pad.y) * sy + offset.y,
                                     Float(placed.entry.pixelSize.x) * sx,
@@ -325,32 +342,40 @@ extension Runtime {
     internal func textGradientGlyph(_ glyph: PositionedGlyph, rect: SIMD4<Float>, sampler: TextGradientSampler,
                                     alpha: Float, gamma: (SIMD4<Float>) -> Float,
                                     clip: SIMD4<Float>, fade: SIMD4<UInt32>) -> TextFxDraw? {
-        guard alpha > 0, rect.z > 0, rect.w > 0 else { return nil }
+        guard alpha > 0, rect.z.isFinite, rect.w.isFinite, rect.z > 0, rect.w > 0,
+              glyph.colorGlyphIndex == nil, glyph.uv != .zero else { return nil }
         let atlas = textSystem.glyphAtlas
         let relX = rect.x - sampler.boxX, relY = rect.y - sampler.boxY
         let centerFill = sampler.sampleRel(relX + rect.z * 0.5, relY + rect.w * 0.5)
         let g = gamma(centerFill)
-        let pageW = Float(atlas.pagePixelSize.x), pageH = Float(atlas.pagePixelSize.y)
-        @inline(__always) func quant(_ v: Float) -> Int32 { Int32(clamping: Int((v * 16).rounded())) }
+        let size = atlas.pagePixelSize
+        // Inputs outside the packed key's range cannot be represented
+        // uniquely. Fall back to the normal mask instead of aliasing them.
+        guard let x = Int32(exactly: (glyph.uv.x * Float(size.x)).rounded()),
+              let y = Int32(exactly: (glyph.uv.y * Float(size.y)).rounded()),
+              let qx = Int32(exactly: (relX * 16).rounded()), let qy = Int32(exactly: (relY * 16).rounded()),
+              let bw = UInt32(exactly: max(1, (sampler.boxW * 16).rounded())),
+              let bh = UInt32(exactly: max(1, (sampler.boxH * 16).rounded())),
+              x >= 0, y >= 0, g.isFinite else { return nil }
         let key = GradientGlyphCache.Key(
-            atlasClock: UInt64(atlas.resets) &* 0x1_0000 &+ atlas.pageGen(glyph.atlasPage),
-            page: glyph.atlasPage,
-            ux: Int32((glyph.uv.x * pageW).rounded()), uy: Int32((glyph.uv.y * pageH).rounded()),
-            w: UInt16(clamping: Int(rect.z.rounded())), h: UInt16(clamping: Int(rect.w.rounded())),
-            srgb: sampler.srgb, relXQ: quant(relX), relYQ: quant(relY),
-            boxWQ: UInt32(max((sampler.boxW * 16).rounded(), 1)), boxHQ: UInt32(max((sampler.boxH * 16).rounded(), 1)),
+            atlasClock: atlas.placementClock, page: glyph.atlasPage, ux: x, uy: y,
+            widthBits: rect.z.bitPattern, heightBits: rect.w.bitPattern,
+            lcd: glyph.hasLCDMask, srgb: sampler.srgb, relXQ: qx, relYQ: qy, boxWQ: bw, boxHQ: bh,
             gradHash: sampler.gradHash, gammaBits: g.bitPattern)
-        let fx = textFx
-        guard let pixels = fx.gradientGlyphs.getOrShade(key, shade: {
-            guard let mask = fx.glyphMask(glyph, atlas: atlas) else { return nil }
-            // Shade in device space: one mask texel spans `rect.z / mask.width` device pixels.
-            let rgba = sampler.shadeGlyphRGBA(mask.bytes, width: mask.width, height: mask.height,
-                                              relX: relX, relY: relY, gamma: g)
-            return RGBA8Atlas(width: mask.width, height: mask.height, texels: rgba)
+        guard let pixels = textFx.gradientGlyphs.getOrShade(key, shade: { scratch in
+            guard let readback = atlas.readback(glyph, recover: true),
+                  let mask = readback.copy(into: &scratch, lcd: false, verticalLCD: false),
+                  mask.x > 0, mask.y > 0 else { return nil }
+            // A moving label may paint a still-size mask into a larger
+            // screen rect. Sample each source texel at its displayed center.
+            let step = SIMD2(rect.z / Float(mask.x), rect.w / Float(mask.y))
+            let rgba = sampler.shadeGlyphRGBA(scratch, width: mask.x, height: mask.y,
+                                              relX: relX, relY: relY, gamma: g, pixelStep: step)
+            return RGBA8Atlas(width: mask.x, height: mask.y, texels: rgba)
         }) else { return nil }
         let region = imagePacker.insert(pixels)
         return TextFxDraw(
-            instance: RenderInstance(rect: rect, radii: .zero, fill: SIMD4(repeating: alpha), border: .zero,
+            instance: RenderInstance(rect: rect, radii: .zero, fill: SIMD4(0, 0, 0, alpha), border: .zero,
                                      params: SIMD4(Float(region.page), KIND_IMAGE, 0, 1), uv: region.edges, clip: clip, fade: fade),
             imageEdges: region.edges, imageSize: SIMD2(Float(pixels.width), Float(pixels.height)))
     }
@@ -378,5 +403,36 @@ extension Runtime {
                               clip: clip, fade: fade, atlas: atlas, into: &draws)
         }
         return draws
+    }
+
+    /// Reference scenes use straight RGBA, normalized glyph coordinates and
+    /// clip extents. Reuse the native mask passes and adapt only those fields.
+    @inline(never)
+    func insertReferenceTextEffects(
+        stroke: TextStroke?, shadows: [TextShadow],
+        glyphs: [(glyph: PositionedGlyph, rect: SIMD4<Float>, alpha: Float)],
+        pxPerPt: Float, clip: SIMD4<Float>, turn: Float, forceScaled: Bool,
+        at firstFill: Int, firstPage: Int, primitives: inout [Primitive],
+        glyphPageEntries: inout [(index: Int, page: UInt16)], usedGlyphMask: inout UInt32,
+        fade: (Primitive) -> Primitive
+    ) {
+        let passes = textEffectDraws(stroke: stroke, shadows: shadows, glyphs: glyphs,
+                                     pxPerPt: pxPerPt, srgb: srgbBlend,
+                                     clip: SIMD4(clip.x, clip.y, clip.x + clip.z, clip.y + clip.w), fade: .zero)
+        guard !passes.isEmpty else { return }
+        for i in firstPage..<glyphPageEntries.count { glyphPageEntries[i].index += passes.count }
+        let size = textSystem.glyphAtlas.pagePixelSize
+        let effects = passes.map { draw -> Primitive in
+            let page = draw.glyphPage ?? 0
+            usedGlyphMask |= UInt32(1) << min(31, UInt32(page))
+            let uv = draw.instance.uv, rect = draw.instance.rect
+            let fill = draw.instance.fill
+            let ink = fill.w > 0 ? SIMD4(fill.x / fill.w, fill.y / fill.w, fill.z / fill.w, fill.w) : .zero
+            let native = !forceScaled && abs((uv.z - uv.x) * Float(size.x) - rect.z) <= 0.5
+                && abs((uv.w - uv.y) * Float(size.y) - rect.w) <= 0.5
+            return fade(.glyph(rect: rect, uv: uv, color: ink, gamma: 1, clip: clip,
+                               turn: turn, nativeSize: native, page: Int(page)))
+        }
+        primitives.insert(contentsOf: effects, at: firstFill)
     }
 }

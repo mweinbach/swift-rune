@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune image work between frames</title>
+<canvas style="width:2px;height:2px"></canvas>
+<pre id="result">Waiting for image work</pre>
+<script type="module">
+import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { wakeRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web-wake.mjs';
+
+const canvas = document.querySelector('canvas'), result = document.querySelector('#result');
+const memory = new WebAssembly.Memory({initial:1});
+const buffer = 32;
+const url = new TextEncoder().encode('/Tests/Browser/ImageApp/remote.webp');
+let draws = 0, image = 0, request = 0, lottiePolls = 0, app;
+const frames = [], finished = [];
+function poll() {
+    image = request;
+    request = 0;
+    return Infinity;
+}
+const api = {
+    memory, rune_web_enable() {}, __main_void: () => 0, rune_web_event: () => 0,
+    rune_web_buffer: () => buffer, rune_web_field: () => 0,
+    rune_web_next_wake: () => Infinity, rune_web_poll_visible: poll, rune_web_poll_hidden: poll,
+    rune_web_occluded: () => 0,
+    rune_web_frame() {
+        ++draws;
+        new Uint32Array(memory.buffer, buffer, 6).set([2,2,0xffffffff,0xffffffff,0xffffffff,0xffffffff]);
+        return 24;
+    },
+    rune_web_image_enable() {},
+    rune_web_image_next() {
+        if (!image) return 0;
+        new Uint32Array(memory.buffer, buffer, 3).set([image, 0, 1]);
+        new Uint8Array(memory.buffer, buffer + 12, url.length).set(url);
+        image = 0;
+        return 12 + url.length;
+    },
+    rune_web_image_frame(id, width, height) {
+        if (width === 5 && height === 3) frames.push(id);
+        return 1;
+    },
+    rune_web_image_finish(id, plays, error) { finished.push(error ? -id : id); },
+    rune_web_lottie_enable() {},
+    rune_web_lottie_next() { ++lottiePolls; return 0; }
+};
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function decode(id) {
+    const before = draws, checks = lottiePolls;
+    request = id;
+    wakeRuneBrowser(memory);
+    const deadline = performance.now() + 5000;
+    while (finished.length < id && performance.now() < deadline) await wait(10);
+    if (frames[id-1] !== id || finished[id-1] !== id || lottiePolls <= checks || draws !== before) {
+        throw Error(JSON.stringify({id, before, draws, frames, finished, lottiePolls, checks}));
+    }
+}
+try {
+    app = mountRuneBrowser(canvas, {exports:api}, {backend:'cpu', resizeTo:null});
+    await app.ready;
+    await wait(50);
+    await decode(1);
+    Object.defineProperty(document, 'hidden', {value:true, configurable:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(50);
+    await decode(2);
+    result.textContent = 'PASS visible and covered polls drain decoders without painting';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { app?.dispose(); delete document.hidden; }
+</script>

@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune WebGPU recovery exhaustion</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { watchGPUReset } from './gpu-reset.mjs';
+import { glyphs, images, scene } from './atlas-scene.mjs';
+
+const result = document.querySelector('#result');
+const check = (condition, message) => { if (!condition) throw Error(message); };
+
+async function lose(mode) {
+    const box = document.createElement('section');
+    const canvas = document.createElement('canvas');
+    canvas.id = 'borrowed';
+    canvas.style.cssText = 'width:175px;height:80px;touch-action:manipulation';
+    box.append(canvas);
+    document.body.append(box);
+    const memory = new WebAssembly.Memory({initial: 1});
+    const encoder = new TextEncoder(), decoder = new TextDecoder();
+    const record = [], reset = watchGPUReset();
+    let attempts = 0, errors = 0, stopped = false, app, eventDetail, appEvent;
+    box.addEventListener('runegpufallback', event => {
+        record.push('dom');
+        if (event.target === canvas && event.cancelable && canvas.hasAttribute('data-rune-canvas')
+            && canvas.style.width === '175px' && canvas.style.touchAction === 'manipulation') {
+            eventDetail = event.detail;
+        }
+        // An app can take over the element before Rune tears down the renderer.
+        canvas.style.width = '99px';
+        if (mode === 'cancel') event.preventDefault();
+        if (mode === 'hide') canvas.hidden = true;
+    });
+    const failed = new Promise(resolve => canvas.addEventListener('runerenderererror', e => {
+        ++errors;
+        resolve(e.detail);
+    }));
+    function write(bytes) {
+        new Uint8Array(memory.buffer).set(bytes);
+        return bytes.length;
+    }
+    try {
+        app = mountRuneBrowser(canvas, { exports: {
+            memory, rune_web_enable() {}, __main_void() { return 0; }, rune_web_buffer() { return 0; },
+            rune_web_config() { return write(encoder.encode(JSON.stringify({canvasId: canvas.id, cpuFirst: 'off'}))); },
+            rune_web_full_window() { return 0; },
+            rune_web_wants_close() { return Number(mode === 'quit' && stopped); },
+            rune_web_event(size) {
+                const e = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, 0, size)));
+                if (e.kind === 'gpuFallback') {
+                    record.push('app');
+                    appEvent = e;
+                    stopped = true;
+                }
+                return 0;
+            },
+            rune_web_field() { return 0; }, rune_web_accessibility() { return 0; },
+            rune_web_scene(_time, force) {
+                return force ? write(scene(0, 1, {data: glyphs}, {data: images})) : 0;
+            },
+            rune_web_dispose() { record.push('dispose'); },
+        } }, {backend: 'webgpu', resizeTo: null});
+        await app.ready;
+        check(app.renderer?.api === 'WebGPU', 'Missing WebGPU device');
+        navigator.gpu.requestAdapter = async () => { ++attempts; return null; };
+        reset.reset();
+        const error = await failed;
+        check(error && attempts === 2 && errors === 1, 'Unexpected recovery attempts ' + attempts);
+        check(record.join() === 'dom,app,dispose', 'Fallback delivery order ' + record);
+        check(eventDetail?.stage === 'device_lost' && eventDetail.reason &&
+              appEvent?.code === eventDetail.stage && appEvent.error === eventDetail.reason, 'Missing device loss reason');
+        check(!canvas.hasAttribute('data-rune-canvas') && canvas.style.width === '99px', 'Host styles lost at shutdown');
+        const label = document.querySelector('pre[data-rune-error]');
+        if (mode === 'default') {
+            check(label?.nextElementSibling === canvas && label.textContent === appEvent.text &&
+                  label.textContent.includes(eventDetail.reason), 'Missing inline GPU error');
+        } else check(!label, 'Unexpected error overlay after ' + mode);
+    } finally {
+        reset.restore();
+        app?.dispose();
+        box.remove();
+    }
+}
+
+try {
+    for (const mode of ['default', 'cancel', 'hide', 'quit']) await lose(mode);
+    result.textContent = 'PASS WebGPU retry budget, app notification, error UI, cancellation, hidden canvases and quit';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+}
+</script>

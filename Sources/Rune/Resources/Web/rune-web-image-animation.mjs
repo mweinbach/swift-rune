@@ -31,11 +31,11 @@ function exifOrientation(bytes) {
     return 1;
 }
 
-function gifAnimation(bytes) {
+function gifAnimation(bytes, maxSide) {
     const n = bytes.length;
     ensure(n >= 13 && ['GIF87a', 'GIF89a'].includes(ascii(bytes, 0, 6)), 'GIF header');
     const width = u16(bytes, 6), height = u16(bytes, 8);
-    ensure(width > 0 && height > 0 && width <= 8192 && height <= 8192, 'GIF canvas');
+    ensure(width > 0 && height > 0 && width <= maxSide && height <= maxSide, 'GIF canvas');
     const tableSize = packed => packed & 128 ? 3 << ((packed & 7) + 1) : 0;
     const globalSize = tableSize(bytes[10]), start = 13 + globalSize;
     ensure(start <= n, 'GIF global palette');
@@ -116,7 +116,7 @@ function gifAnimation(bytes) {
     return frameCount > 1 ? { width, height, plays, frameCount, background: transparent, frames: () => read(true) } : null;
 }
 
-function webpAnimation(bytes) {
+function webpAnimation(bytes, maxSide) {
     ensure(bytes.length >= 12 && ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP', 'WebP RIFF header');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const limit = 8 + view.getUint32(4, true);
@@ -138,7 +138,7 @@ function webpAnimation(bytes) {
             if (!(bytes[p] & (2 | 8))) return null; // Ordinary static image without an orientation tag.
             width = u24(bytes, p + 4) + 1;
             height = u24(bytes, p + 7) + 1;
-            ensure(width <= 8192 && height <= 8192, 'WebP animation canvas');
+            ensure(width <= maxSide && height <= maxSide, 'WebP animation canvas');
         } else if (chunk.name === 'ICCP') {
             icc = bytes.subarray(chunk.start, chunk.next);
         } else if (chunk.name === 'EXIF') {
@@ -223,8 +223,8 @@ function webpAnimation(bytes) {
     return { width, height, frameCount, plays, orientation, background: transparent, frames };
 }
 
-export function browserImageAnimation(bytes, type) {
-    if (type === 'image/gif') return gifAnimation(bytes);
-    if (type === 'image/webp') return webpAnimation(bytes);
+export function browserImageAnimation(bytes, type, maxSide = 8192) {
+    if (type === 'image/gif') return gifAnimation(bytes, maxSide);
+    if (type === 'image/webp') return webpAnimation(bytes, maxSide);
     return null;
 }

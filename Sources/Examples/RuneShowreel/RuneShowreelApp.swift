@@ -1,6 +1,7 @@
 import Foundation
+import OpenCodeTheme
 import Rune
-import RuneFX
+import RuneDemoRendering
 import RuneMotion
 
 enum ShowreelScene: String, CaseIterable, Sendable {
@@ -64,7 +65,9 @@ enum RuneShowreelApp {
             state: ShowreelState(),
             view: showreelView
         )
+        .font(OpenCodeTheme.monoMediumFont)
         .families(["Inter", "IBM Plex Mono"])
+        .compositor(ShowreelCompositor())
         .poll { s, t, _ in
             let changed = s.t != t
             s.t = t
@@ -80,6 +83,6 @@ enum RuneShowreelApp {
     }
 
     static func main() throws {
-        try makeApp().run()
+        try makeApp().runDemo()
     }
 }

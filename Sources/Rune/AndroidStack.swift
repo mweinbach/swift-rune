@@ -8,6 +8,17 @@ public struct AndroidStackEnv: Equatable, Sendable {
     public var viewport: Vec2
     public var scale: Float
     public var dark: Bool
+    public var displayFeatures: [DisplayFeature]
+    public var touchControls: Bool
+    public var accent: SystemAccent?
+    public var networkStatus: NetworkStatus?
+    public var hourCycle: HourCycle?
+    public var reducedTransparency: Bool
+    public var reducedMotion: Bool
+    public var increasedContrast: Bool
+    public var textScale: Float
+    public var hostVisible: Bool
+    public var hostFocused: Bool
     /// Hardware system bars and display cutout insets `[top, right, bottom, left]` in logical dp.
     public var safeArea: SIMD4<Float>
     /// Software keyboard bottom overlap in logical dp.
@@ -19,6 +30,15 @@ public struct AndroidStackEnv: Equatable, Sendable {
         viewport: Vec2 = Vec2(360, 800),
         scale: Float = 1.0,
         dark: Bool = true,
+        displayFeatures: [DisplayFeature] = [],
+        touchControls: Bool = true,
+        accent: SystemAccent? = nil,
+        reducedTransparency: Bool = false,
+        reducedMotion: Bool = false,
+        increasedContrast: Bool = false,
+        textScale: Float = AndroidMachine.defaultTextScale,
+        hostVisible: Bool = false,
+        hostFocused: Bool = false,
         safeArea: SIMD4<Float> = .zero,
         keyboardInset: Float = 0,
         touchLongPress: Double? = nil
@@ -26,6 +46,15 @@ public struct AndroidStackEnv: Equatable, Sendable {
         self.viewport = viewport
         self.scale = scale
         self.dark = dark
+        self.displayFeatures = displayFeatures.map { $0.sanitized() }
+        self.touchControls = touchControls
+        self.accent = accent
+        self.reducedTransparency = reducedTransparency
+        self.reducedMotion = reducedMotion
+        self.increasedContrast = increasedContrast
+        self.textScale = AndroidMachine.sanitizeTextScale(textScale)
+        self.hostVisible = hostVisible
+        self.hostFocused = hostFocused
         self.safeArea = safeArea
         self.keyboardInset = keyboardInset
         self.touchLongPress = touchLongPress
@@ -95,8 +124,16 @@ public protocol AndroidPage: AnyObject {
     var runtimeKeyboardInset: Float? { get }
     var runtimeTransparent: Bool? { get }
     var runtimeClearColor: Color? { get }
+    var excludeFromCapture: Bool { get }
+    func setExcludeFromCapture(_ exclude: Bool) -> Bool
+
+    func setSystemChrome(_ chrome: SystemChrome) -> Bool
 
     func setEffectiveTransparent(_ transparent: Bool)
+    func receiveFrameCaptures() -> Bool
+    func cancelFrameCaptures(_ error: CaptureError)
+    func notifyClockChange(_ kind: ClockChangeKind)
+    func trimMemory(_ action: AndroidTrimMemoryAction) -> Bool
 
     func connectShared(wake: Waker)
     func ensureRuntime(env: AndroidStackEnv, wake: Waker)
@@ -104,14 +141,34 @@ public protocol AndroidPage: AnyObject {
     func setColorScheme(_ scheme: ColorScheme, systemDark: Bool)
     func announceCreated()
     func setActive(_ active: Bool, env: AndroidStackEnv, wake: Waker)
+    func setHostVisible(_ visible: Bool)
+    func listenForURLs(_ links: AndroidLinks?)
+    func setHostFocused(_ focused: Bool)
     func markClosed()
     func drainShared(env: AndroidStackEnv, wake: Waker) -> AndroidPageSharedBatch
     func takeShellAction() -> AndroidPageShellAction
     func dispatchEscape(env: AndroidStackEnv, wake: Waker) -> Bool
+    func hasBackGestureHandler() -> Bool
+    func dispatchBackGesture(_ event: BackGestureEvent, env: AndroidStackEnv, wake: Waker) -> Bool
     func runOnCloseRequest(env: AndroidStackEnv, wake: Waker) -> CloseResponse?
+    func runOnQuit(env: AndroidStackEnv, wake: Waker)
     func runOnClose(env: AndroidStackEnv, wake: Waker)
     func touch(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSeconds: Double, env: AndroidStackEnv, wake: Waker)
+    func pointer(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSeconds: Double, kind: PointerKind,
+                 metrics: PointerMetrics?, env: AndroidStackEnv, wake: Waker)
+    func hover(id: UInt64, at point: Vec2, kind: PointerKind, metrics: PointerMetrics?, env: AndroidStackEnv, wake: Waker)
+    func leave()
+    func mouseMove(id: UInt64, to point: Vec2, at time: Double)
+    func mouseButton(id: UInt64, position: Vec2, button: PointerButton, pressed: Bool, at time: Double)
+    func cancelMouse(at time: Double)
+    func wheel(_ event: AndroidWheel, at time: Double)
+    var currentCursor: Cursor { get }
+    func takeDocumentPick() -> AndroidPickStep
+    func deliverDocumentPick(_ id: UInt64, _ answer: AndroidPickAnswer) -> Bool
     func cancelFileDialogs()
+    func takeUserPresence() -> (id: UInt64, options: UserPresenceOptions)?
+    func deliverUserPresence(_ id: UInt64, _ result: UserPresenceResult) -> Bool
+    func cancelUserPresence()
     func textInput(_ action: AndroidTextInputAction, env: AndroidStackEnv, wake: Waker) -> Bool
     func imeEdit(_ edit: AndroidImeEdit, env: AndroidStackEnv, wake: Waker) -> Bool
     func keyUp(_ event: KeyEvent, env: AndroidStackEnv, wake: Waker) -> Bool
@@ -129,12 +186,41 @@ public protocol AndroidPage: AnyObject {
 }
 
 public extension AndroidPage {
+    func runOnQuit(env: AndroidStackEnv, wake: Waker) {}
+    func hasBackGestureHandler() -> Bool { false }
+    func dispatchBackGesture(_ event: BackGestureEvent, env: AndroidStackEnv, wake: Waker) -> Bool { false }
+    func setHostVisible(_ visible: Bool) {}
+    func listenForURLs(_ links: AndroidLinks?) {}
+    func setHostFocused(_ focused: Bool) {}
+    func takeDocumentPick() -> AndroidPickStep { .none }
+    func deliverDocumentPick(_ id: UInt64, _ answer: AndroidPickAnswer) -> Bool { false }
+    func takeUserPresence() -> (id: UInt64, options: UserPresenceOptions)? { nil }
+    func deliverUserPresence(_ id: UInt64, _ result: UserPresenceResult) -> Bool { false }
+    func cancelUserPresence() {}
+    func pointer(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSeconds: Double, kind: PointerKind,
+                 metrics: PointerMetrics?, env: AndroidStackEnv, wake: Waker) {
+        touch(id: id, phase: phase, x: x, y: y, timeSeconds: timeSeconds, env: env, wake: wake)
+    }
+    func hover(id: UInt64, at point: Vec2, kind: PointerKind, metrics: PointerMetrics?, env: AndroidStackEnv, wake: Waker) {}
+    func leave() {}
+    func mouseMove(id: UInt64, to point: Vec2, at time: Double) {}
+    func mouseButton(id: UInt64, position: Vec2, button: PointerButton, pressed: Bool, at time: Double) {}
+    func cancelMouse(at time: Double) {}
+    func wheel(_ event: AndroidWheel, at time: Double) {}
+    var currentCursor: Cursor { .default }
     var hasPendingSharedWindows: Bool { false }
     func takePendingSharedWindows() -> [AnyWindowSpec] { [] }
     var transparent: Bool { false }
     var runtimeTransparent: Bool? { nil }
     var runtimeClearColor: Color? { nil }
+    var excludeFromCapture: Bool { false }
+    func setExcludeFromCapture(_ exclude: Bool) -> Bool { false }
+    func setSystemChrome(_ chrome: SystemChrome) -> Bool { false }
     func setEffectiveTransparent(_ transparent: Bool) {}
+    func receiveFrameCaptures() -> Bool { false }
+    func cancelFrameCaptures(_ error: CaptureError) {}
+    func notifyClockChange(_ kind: ClockChangeKind) {}
+    func trimMemory(_ action: AndroidTrimMemoryAction) -> Bool { false }
 }
 
 /// Type-erased wrapper for an `AndroidPage` created from an `AppWindowSpec` or `AnyWindowSpec`.
@@ -167,8 +253,27 @@ extension TypedHostedWindowEntry: AndroidPageConvertible {
     }
 }
 
+/// Root close and quit requests belong to the Activity. Closing an
+/// additional page should only remove it from this stack.
+internal final class AndroidActivityExit {
+    var close = false
+    var quit = false
+    var rootQuitDelivered = false
+    var rootCloseDelivered = false
+    func take() -> (close: Bool, quit: Bool) {
+        defer { close = false; quit = false }
+        return (close, quit)
+    }
+}
+
+private protocol AndroidActivityPage: AnyObject {
+    var activityExit: AndroidActivityExit? { get set }
+    func setFrameTime(_ time: Double)
+    func finishActivityPage()
+}
+
 /// Concrete typed-state Android page backed by a lazily created `Runtime<State>`.
-public final class AndroidTypedPage<State>: AndroidPage {
+public final class AndroidTypedPage<State>: AndroidPage, AndroidActivityPage {
     public let key: String
     public let keepRunning: Bool
     public let startVisible: Bool
@@ -176,20 +281,68 @@ public final class AndroidTypedPage<State>: AndroidPage {
     public let handle: WindowHandle
 
     private let spec: AppWindowSpec<State>
+    private var savedHooks: SavedStateHooks<State>
+    private var savedStateDelivered = false
+    private var pendingState: State?
     private var colorScheme: ColorScheme
     private let shared: AppShared<State>
     private var runtime: Runtime<State>?
+    private let documents = AndroidDocumentHost()
+    private var incomingShares: IncomingShareInbox.Listening?
+    private var incomingURLs: IncomingURLInbox.Listening?
+    /// Override for tests or an embedder that supplies a custom provider.
+    public var documentProvider: ((String) -> any FileHandleProvider)? = AndroidPicker.platformProvider
     private var effectiveTransparent: Bool
     private var onCreatedOnce: ((WindowHandle) -> Void)?
     private var onWindowHook: ((WindowHandle) -> Void)?
     private var onWindowReleasedHook: ((WindowHandle) -> Void)?
     private var readyNotified: Bool = false
+    private var inspectionPresents: UInt64 = 0
     private var announced: Bool = false
     private var clockTime: Double = 0
+    private var pageFocused = false
+    internal var activityExit: AndroidActivityExit?
+
+    internal func setFrameTime(_ time: Double) { clockTime = time }
+
+    internal func finishActivityPage() {
+        shared.closeHost()
+        handle.markClosed()
+    }
+
+    internal func attachRoot(_ prepared: Runtime<State>) {
+        precondition(runtime == nil)
+        prepared.setWindowKey(spec.key)
+        prepared.linkPrimarySharedState(owner: shared, waker: prepared.waker)
+        prepared.setOsDrag(false)
+        prepared.setPointerLockPolicy(.unsupported)
+        runtime = prepared
+        // The single Activity root ran App.makeRuntime before mounting.
+        savedStateDelivered = savedHooks.initial != nil && savedHooks.restore != nil
+    }
+
+    internal var pageCompositor: AnyCompositor<State>? { spec.compositor }
+    internal var pageShared: AppShared<State> { shared }
+    internal var pageFonts: [Data] { spec.appSpec.fonts }
+    private var appliedTouchControls: Bool?
+    public private(set) var excludeFromCapture: Bool
+
+    public func setSystemChrome(_ chrome: SystemChrome) -> Bool {
+        runtime?.setSystemChrome(chrome) ?? false
+    }
+
+    @discardableResult
+    public func setExcludeFromCapture(_ exclude: Bool) -> Bool {
+        guard exclude != excludeFromCapture else { return false }
+        excludeFromCapture = exclude
+        return true
+    }
     public private(set) var imeWindow: AndroidImeWindow = AndroidImeWindow()
 
     public init(spec: AppWindowSpec<State>, handle: WindowHandle, secondary: Bool = false) {
         self.spec = spec
+        self.savedHooks = spec.savedStateHooks
+        self.excludeFromCapture = spec.excludeFromCaptureValue ?? false
         self.key = spec.key
         self.handle = handle
         self.keepRunning = spec.keepRunning || secondary
@@ -242,37 +395,101 @@ public final class AndroidTypedPage<State>: AndroidPage {
         shared.connect(wake)
     }
 
+    public func listenForURLs(_ links: AndroidLinks?) {
+        incomingURLs?.cancel()
+        incomingURLs = links?.listen(shared: shared, hook: spec.onOpenUrl)
+        incomingShares?.cancel()
+        incomingShares = links?.shares.listen(shared: shared, hook: spec.onShareHook)
+    }
+
     public func ensureRuntime(env: AndroidStackEnv, wake: Waker) {
         if runtime != nil { return }
         let dark = androidEffectiveDark(scheme: colorScheme, systemDark: env.dark)
         let rt = Runtime<State>(
-            state: spec.appSpec.makeState(),
+            state: pendingState ?? spec.appSpec.makeState(),
             viewport: env.viewport,
             pixelScale: max(1.0, env.scale),
             systemDark: spec.appSpec.dark ?? dark,
-            reducedMotion: false,
+            reducedMotion: env.reducedMotion,
             waker: wake,
             onKey: spec.appSpec.onKey,
             view: spec.appSpec.view
         )
+        pendingState = nil
+        rt.windowFocused = false
+        rt.setMediaKeys(spec.mediaKeys)
+        if let strictKeys = spec.appSpec.strictKeys { rt.setStrictKeys(strictKeys) }
+        rt.setWindowKey(spec.key)
+        rt.setOsDrag(false)
+        rt.setPointerLockPolicy(.unsupported)
+        rt.seedWindowAppearance(colorScheme)
+        rt.onShare = spec.onShareHook
+        rt.onOpenUrl = spec.onOpenUrl
+        rt.onBackGesture = spec.desktopBuilder?.onBackGestureHook
+        rt.onMagicTap = spec.desktopBuilder?.onMagicTapHook
+        rt.onNetworkChange = spec.desktopBuilder?.onNetworkChangeHook
+        rt.setOnClockChange(spec.desktopBuilder?.onClockChangeHook ?? spec.appSpec.onClockChange)
         rt.windowTitle = spec.appSpec.title
         rt.recordEvents = false
         rt.srgbBlend = spec.appSpec.srgbBlend
+        rt.configureFamilyFeatures(spec.appSpec.familyFeatureDefaults)
+        rt.setMaxNativeMaterials(spec.maxNativeMaterials)
+        rt.gpuLossPolicy = spec.gpuLossPolicy
+        rt.textDisplayPolicy = spec.textDisplayPolicy
         rt.clearColor = effectiveTransparent ? Color(r: 0, g: 0, b: 0, a: 0) : Color(r: 0, g: 0, b: 0, a: 1)
         rt.poll = spec.appSpec.poll
+        rt.motionNeedsCause = true
+        rt.turnHooks = spec.appSpec.turnHooks
         rt.onAppFileDrop = spec.appSpec.onFileDrop
         rt.onFileDrop = spec.appSpec.onFileDropPhase
         rt.fitHeight = spec.fitContentHeight
         spec.configureRuntime?(rt)
+        rt.runInitialSetup(spec.appSpec.setupState, then: spec.appSpec.setup, waker: wake)
+        rt.sharedWindowSettings = SharedWindowSettings(spec)
+        rt.seedSystemChrome(spec.systemChrome)
+        rt.attachSystemChromeHandle(handle)
+        if let close = spec.onClose { rt.onClose = close }
+        rt.onQuit = spec.onQuit
+        rt.onActiveTrim = spec.onActiveTrim
+        rt.onRest = spec.onRest
+        rt.trimHeapAtRest = spec.trimHeapAtRest
+        rt.trimCHeapAtRest = spec.trimCHeapAtRest
+        rt.onClipboardChange = spec.onClipboardChange
+        rt.onFrameLanded = spec.onFrameLanded
+        rt.edrHasCompositor = spec.compositor != nil
+        rt.edrWideColor = spec.wideColor
+        rt.onWindowEvent = spec.onWindowEvent
+        rt.installPointerMap(spec.pointerMap)
+        rt.installPopupMenus(from: spec)
+        if let keymap = spec.initialKeymap { rt.setKeymap(keymap) }
+        rt.onEdrHeadroom = spec.onEdrHeadroom
         // b7c08e2ae: a primary app with `App.sharedWindow` pages shares its state with them
         // (shared secondaries link in `configureRuntime`).
-        rt.linkPrimarySharedState(owner: spec.appShared, waker: wake)
+        rt.linkPrimarySharedState(owner: shared, waker: wake)
         // Re-apply Android environment overrides after configureRuntime.
         rt.setViewport(env.viewport, pixelScale: max(1.0, env.scale))
         rt.setSystemDark(spec.appSpec.dark ?? dark)
         _ = rt.setSafeAreaInsets(env.safeArea)
         rt.setKeyboardInset(env.keyboardInset)
+        syncPreferences(rt, env)
+        rt.textMenus = true
+        if let timeout = env.touchLongPress { rt.setTouchLongPress(timeout) }
         self.runtime = rt
+    }
+
+    private func syncPreferences(_ rt: Runtime<State>, _ env: AndroidStackEnv) {
+        rt.setDisplayFeatures(env.displayFeatures)
+        if appliedTouchControls != env.touchControls {
+            appliedTouchControls = env.touchControls
+            rt.setPrimaryPointer(env.touchControls ? .touch : .hover)
+        }
+        if let accent = env.accent { rt.setSystemAccent(accent) }
+        rt.setSystemReducedTransparency(env.reducedTransparency)
+        rt.setSystemReducedMotion(env.reducedMotion)
+        rt.setSystemIncreasedContrast(env.increasedContrast)
+        rt.setSystemTextScale(env.textScale)
+        if let status = env.networkStatus { rt.setNetworkStatus(status) }
+        if let cycle = env.hourCycle { rt.syncOSHourCycleEvent(cycle) }
     }
 
     public func syncEnv(_ env: AndroidStackEnv) {
@@ -282,13 +499,17 @@ public final class AndroidTypedPage<State>: AndroidPage {
             rt.setSystemDark(spec.appSpec.dark ?? dark)
             _ = rt.setSafeAreaInsets(env.safeArea)
             rt.setKeyboardInset(env.keyboardInset)
+            rt.setTouchLongPress(env.touchLongPress ?? 0)
+            syncPreferences(rt, env)
         }
+        handle.setSurfaceScale(Double(env.scale))
     }
 
     public func setColorScheme(_ scheme: ColorScheme, systemDark: Bool) {
         colorScheme = scheme
         let dark = androidEffectiveDark(scheme: scheme, systemDark: systemDark)
         if let rt = runtime {
+            rt.setColorScheme(scheme)
             rt.setSystemDark(dark)
         }
     }
@@ -309,41 +530,87 @@ public final class AndroidTypedPage<State>: AndroidPage {
         onWindowReleasedHook?(handle)
     }
 
-    private func notifyReadyAfterDraw() {
+    internal func notifyReadyAfterDraw() {
+        inspectionPresents &+= 1
         guard !readyNotified else { return }
         readyNotified = true
         handle.setReady(true)
         spec.onReady?(handle)
     }
 
+    public func receiveFrameCaptures() -> Bool {
+        guard let runtime, runtime.hasCaptureAnswers else { return false }
+        runtime.deliverCaptureAnswers(at: clockTime)
+        return true
+    }
+
+    public func cancelFrameCaptures(_ error: CaptureError) {
+        runtime?.cancelFrameCaptures(error)
+    }
+
+    public func notifyClockChange(_ kind: ClockChangeKind) {
+        runtime?.notifyClockChange(kind)
+    }
+
+    public func trimMemory(_ action: AndroidTrimMemoryAction) -> Bool {
+        guard let runtime else { return false }
+        return runtime.androidTrimMemory(action, at: clockTime, warning: spec.onMemoryWarning)
+    }
+
+    private func releaseHiddenDamage() {
+        // A retained copy belongs to the surface that just left the foreground.
+        // Discard it before this page can render into the shared surface again.
+        runtime?.companions.gpu.releaseDamage = true
+    }
+
     public func setActive(_ active: Bool, env: AndroidStackEnv, wake: Waker) {
-        shared.setVisible(active)
+        let visible = active && env.hostVisible
+        if !visible { releaseHiddenDamage() }
+        shared.setVisible(visible)
+        handle.updateVisibility(visible)
         if active {
             ensureRuntime(env: env, wake: wake)
             syncEnv(env)
             if let rt = runtime {
-                rt.setLiveVisible(true, at: clockTime)
-                rt.windowFocus(true, at: clockTime)
+                rt.setLiveVisible(env.hostVisible, at: clockTime)
+                setHostFocused(env.hostFocused)
                 rt.imeReset = true
                 rt.markNeedsCommit()
             }
         } else {
+            handle.setSurfaceScale(nil)
             if let rt = runtime {
                 rt.finishComposition(at: clockTime)
-                rt.windowFocus(false, at: clockTime)
+                setHostFocused(false)
                 rt.setLiveVisible(false, at: clockTime)
             }
             imeWindow.clear()
         }
     }
 
+    public func setHostVisible(_ visible: Bool) {
+        if !visible { releaseHiddenDamage() }
+        shared.setVisible(visible)
+        handle.updateVisibility(visible)
+        runtime?.setLiveVisible(visible, at: clockTime)
+    }
+
+    public func setHostFocused(_ focused: Bool) {
+        guard focused != pageFocused, let runtime else { return }
+        pageFocused = focused
+        runtime.windowFocus(focused, at: clockTime)
+    }
+
     public func markClosed() {
+        releaseHiddenDamage()
         notifyReleased()
+        handle.setSurfaceScale(nil)
+        handle.updateVisibility(false)
         readyNotified = false
         handle.setReady(false)
         shared.setVisible(false)
         if let rt = runtime {
-            rt.windowFocus(false, at: clockTime)
+            setHostFocused(false)
             rt.setLiveVisible(false, at: clockTime)
         }
         imeWindow.clear()
@@ -352,16 +619,19 @@ public final class AndroidTypedPage<State>: AndroidPage {
     public func drainShared(env: AndroidStackEnv, wake: Waker) -> AndroidPageSharedBatch {
         if runtime == nil {
             let drained = shared.take()
+            if drained.quit || drained.relaunch { activityExit?.quit = true }
             if drained.isEmpty {
                 return AndroidPageSharedBatch()
             }
             // If updates exist, instantiate runtime so updates apply immediately.
-            if !drained.updates.isEmpty || !drained.updateIfs.isEmpty || !drained.orderedUpdates.isEmpty {
+            if !drained.updates.isEmpty || !drained.updateIfs.isEmpty || !drained.orderedUpdates.isEmpty ||
+                !drained.shares.isEmpty {
                 ensureRuntime(env: env, wake: wake)
                 if let rt = runtime {
                     for fn in drained.orderedUpdates {
                         _ = rt.updateIfOrdered(at: clockTime, fn)
                     }
+                    for content in drained.shares { rt.dispatchShare(content, at: clockTime) }
                 }
             }
             return AndroidPageSharedBatch(
@@ -375,8 +645,10 @@ public final class AndroidTypedPage<State>: AndroidPage {
             return AndroidPageSharedBatch()
         }
         let drained = shared.applyStateUpdates(to: rt, at: clockTime)
+        if drained.quit || drained.relaunch { activityExit?.quit = true }
+        let updated = rt.syncSharedStateRevision()
         return AndroidPageSharedBatch(
-            woken: !drained.isEmpty,
+            woken: updated || drained.changedByUpdates || !drained.isEmpty,
             window: drained.window,
             activation: drained.activation,
             colorScheme: drained.colorScheme
@@ -385,11 +657,26 @@ public final class AndroidTypedPage<State>: AndroidPage {
 
     public func takeShellAction() -> AndroidPageShellAction {
         guard let rt = runtime else { return .none }
+        if let activityExit, rt.quitRequested || rt.relaunchRequested {
+            activityExit.quit = true
+            rt.quitRequested = false
+            rt.clearShellRequests()
+        }
+        let userClose = rt.takeUserCloseRequest()
         if rt.closeWindowRequested {
             rt.clearShellRequests()
             return .close
         }
-        return .none
+        return userClose ? .userCloseRequest : .none
+    }
+
+    public func hasBackGestureHandler() -> Bool {
+        runtime?.hasBackGestureHandler() ?? (spec.desktopBuilder?.onBackGestureHook != nil)
+    }
+
+    public func dispatchBackGesture(_ event: BackGestureEvent, env: AndroidStackEnv, wake: Waker) -> Bool {
+        ensureRuntime(env: env, wake: wake)
+        return runtime?.handleBackGesture(event) == true
     }
 
     public func dispatchEscape(env: AndroidStackEnv, wake: Waker) -> Bool {
@@ -407,6 +694,15 @@ public final class AndroidTypedPage<State>: AndroidPage {
             response = hook(&s, &tx)
         }
         return response
+    }
+
+    private var quitDelivered = false
+
+    public func runOnQuit(env: AndroidStackEnv, wake: Waker) {
+        guard !quitDelivered, spec.onQuit != nil || runtime?.onQuit != nil else { return }
+        quitDelivered = true
+        ensureRuntime(env: env, wake: wake)
+        runtime?.dispatchQuit(at: clockTime)
     }
 
     public func runOnClose(env: AndroidStackEnv, wake: Waker) {
@@ -437,8 +733,50 @@ public final class AndroidTypedPage<State>: AndroidPage {
         )
     }
 
+    public func pointer(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSeconds: Double, kind: PointerKind,
+                        metrics: PointerMetrics?, env: AndroidStackEnv, wake: Waker) {
+        ensureRuntime(env: env, wake: wake)
+        guard let runtime else { return }
+        let point = runtime.inputPoint(fromWindow: Vec2(x, y))
+        AndroidTouch.dispatch(to: runtime, id: id, phase: phase, x: point.x, y: point.y, timeSeconds: timeSeconds,
+                              longPressSeconds: env.touchLongPress, kind: kind,
+                              metrics: metrics?.dividingContactSize(by: runtime.zoom()))
+    }
+
+    public func hover(id: UInt64, at point: Vec2, kind: PointerKind, metrics: PointerMetrics?, env: AndroidStackEnv, wake: Waker) {
+        ensureRuntime(env: env, wake: wake)
+        guard let runtime else { return }
+        let sample = PointerTelemetry(kind: kind, id: id, metrics: metrics?.dividingContactSize(by: runtime.zoom()))
+        runtime.dispatchMappedHover(at: runtime.mapWindowPoint(point), time: clockTime, telemetry: sample)
+    }
+
+    public func leave() { runtime?.pointerLeave(at: clockTime) }
+
+    public func takeUserPresence() -> (id: UInt64, options: UserPresenceOptions)? {
+        runtime?.takeUserPresence()
+    }
+
+    public func deliverUserPresence(_ id: UInt64, _ result: UserPresenceResult) -> Bool {
+        runtime?.answerUserPresence(id, result) ?? false
+    }
+
+    public func cancelUserPresence() {
+        runtime?.cancelUserPresence()
+    }
+
+    public func takeDocumentPick() -> AndroidPickStep {
+        guard let runtime else { return .none }
+        return documents.take(runtime, at: clockTime)
+    }
+
+    public func deliverDocumentPick(_ id: UInt64, _ answer: AndroidPickAnswer) -> Bool {
+        guard let runtime else { return false }
+        return documents.deliver(to: runtime, id: id, answer: answer, at: clockTime, makeProvider: documentProvider)
+    }
+
     public func cancelFileDialogs() {
         runtime?.cancelFileDialogs(at: clockTime)
+        runtime?.cancelShares(at: clockTime)
     }
 
     public func textInput(_ action: AndroidTextInputAction, env: AndroidStackEnv, wake: Waker) -> Bool {
@@ -469,23 +807,7 @@ public final class AndroidTypedPage<State>: AndroidPage {
             return (AndroidEditorSnapshot(), .none)
         }
         let editor = AndroidEditor.sample(from: rt, fieldTapped: fieldTapped)
-        let imeAllowed = editor.config != nil
-        let imeText = imeAllowed ? rt.focusedImeSnapshot() : nil
-        let preedit: (text: String, cursor: Range<Int>?)?
-        if imeAllowed, let raw = rt.focusedPreedit() {
-            let range = raw.cursor.flatMap { arr -> Range<Int>? in
-                arr.count >= 2 ? min(arr[0], arr[1])..<max(arr[0], arr[1]) : nil
-            }
-            preedit = (text: raw.text, cursor: range)
-        } else {
-            preedit = nil
-        }
-        let sync = imeWindow.syncAfterFrame(
-            imeAllowed: imeAllowed,
-            imeText: imeText,
-            preedit: preedit,
-            hostRestarted: editor.reset
-        )
+        let sync = imeWindow.syncAfterFrame(from: rt, editor: editor)
         return (editor, sync)
     }
 
@@ -493,10 +815,14 @@ public final class AndroidTypedPage<State>: AndroidPage {
         imeWindow.clear()
     }
 
-    public var hasPendingSharedWindows: Bool { runtime?.hasPendingSharedWindows ?? false }
+    public var hasPendingSharedWindows: Bool {
+        guard let runtime else { return false }
+        // AppHandle may create the shared state slot after the first frame.
+        return runtime.hasPendingSharedWindows || SharedStateRegistry.existingSlot(for: shared)?.hasPendingOpens == true
+    }
 
     public func takePendingSharedWindows() -> [AnyWindowSpec] {
-        runtime?.takePendingSharedWindows() ?? []
+        runtime?.takeNativeSharedWindows() ?? []
     }
 
     public func takeHaptics() -> [Haptic] {
@@ -543,15 +869,21 @@ public final class AndroidTypedPage<State>: AndroidPage {
 /// Thread-safe queue bridging `WindowHandle.bind` callbacks into `AndroidPageStack.pump()`.
 private final class AndroidHandleEventQueue: @unchecked Sendable {
     private let lock = NSLock()
-    private var events: [(slot: Int, request: WindowHandleRequest)] = []
+    enum Request {
+        case window(WindowHandleRequest)
+        case excludeFromCapture(Bool)
+        case systemChrome(SystemChrome)
+    }
 
-    func push(slot: Int, request: WindowHandleRequest) {
+    private var events: [(slot: Int, request: Request)] = []
+
+    func push(slot: Int, request: Request) {
         lock.lock()
         events.append((slot, request))
         lock.unlock()
     }
 
-    func drain() -> [(slot: Int, request: WindowHandleRequest)] {
+    func drain() -> [(slot: Int, request: Request)] {
         lock.lock()
         let out = events
         events.removeAll(keepingCapacity: true)
@@ -580,16 +912,60 @@ public final class AndroidPageStack {
     private var slots: [(any AndroidPage)?] = []
     /// Bottom-to-top order of currently presented pages. Slot `0` (root) is always at index `0`.
     private var visibleStack: [Int] = []
+    private var pendingSavedPages: [[UInt8]: [UInt8]] = [:]
+    private var restoringOrder = false
+    private var shuttingDown = false
+    private var activityExit: AndroidActivityExit?
+
+    /// The main runtime is already set up by App.makeRuntime and may include a
+    /// scene or launch hooks. Reuse it instead of initializing a second state.
+    internal func mountActivity<State>(_ app: App<State>, root: Runtime<State>, exit: AndroidActivityExit) {
+        shutdown()
+        activityExit = exit
+        let page = AndroidTypedPage(spec: .fromApp("main", app), handle: WindowHandle(key: "main"))
+        page.attachRoot(root)
+        links.prepare()
+        defer { links.settle() }
+        beginRestoration(SavedStateScope.staged, root: page.key)
+        addEntry(AndroidPageEntry(page), forceRoot: true)
+        for spec in RuneMultiWindow.flatten(app.childWindows) {
+            addSpec(spec, forceRoot: false)
+        }
+        finishRestoration(SavedStateScope.staged)
+    }
+
+    internal func setFrameTime(_ time: Double) {
+        for case let p as any AndroidActivityPage in slots.compactMap({ $0 }) { p.setFrameTime(time) }
+    }
+
+    internal func containsPage(_ page: any AndroidPage) -> Bool {
+        slots.contains { $0 === page }
+    }
+    // Prompt IDs are local to a Runtime. A separate bridge ID prevents a late
+    // reply for a popped page from unlocking the next page with the same local ID.
+    private var nextDocumentID: UInt64 = 0
+    private var pendingDocument: (bridgeID: UInt64, localID: UInt64, slot: Int)?
+    private var nextPresenceID: UInt64 = 0
+    private var pendingPresence: (bridgeID: UInt64, localID: UInt64, slot: Int)?
     private let handleEvents = AndroidHandleEventQueue()
     private let waker: Waker
     public private(set) var env: AndroidStackEnv
 
-    public init(waker: Waker = Waker(), env: AndroidStackEnv = AndroidStackEnv()) {
+    public let links: AndroidLinks
+
+    public init(waker: Waker = Waker(), env: AndroidStackEnv = AndroidStackEnv(), links: AndroidLinks = AndroidLinks()) {
         self.waker = waker
         self.env = env
+        self.links = links
     }
 
     public var depth: Int { visibleStack.count }
+
+    /// A covered page still belongs to the window. A transparent sheet must
+    /// never make the contents of the window underneath it capturable.
+    public var excludeFromCapture: Bool {
+        visibleStack.contains { slots[$0]?.excludeFromCapture == true }
+    }
 
     public var topKey: String? {
         guard let slot = visibleStack.last, slot < slots.count else { return nil }
@@ -604,7 +980,7 @@ public final class AndroidPageStack {
     }
 
     public func hasLiveKey(_ key: String) -> Bool {
-        slots.contains { $0?.key == key }
+        slots.contains { $0?.key.utf8.elementsEqual(key.utf8) == true }
     }
 
     public var topHasFocus: Bool {
@@ -636,16 +1012,30 @@ public final class AndroidPageStack {
     /// (slot `0`); any additional windows from `App.window` are registered behind or above it
     /// according to visibility.
     public func setInitial(_ specs: [AnyWindowSpec]) {
+        installInitial(specs, bundle: SavedStateScope.staged)
+    }
+
+    public func setInitial(_ specs: [AnyWindowSpec], savedState: [UInt8]?) {
+        installInitial(specs, bundle: savedState.flatMap(SavedStateBundle.decode))
+    }
+
+    private func installInitial(_ specs: [AnyWindowSpec], bundle: SavedStateBundle?) {
         shutdown()
+        links.prepare()
+        defer { links.settle() }
         let flat = RuneMultiWindow.flatten(specs)
+        beginRestoration(bundle, root: flat.first?.key ?? "main")
         for (index, spec) in flat.enumerated() {
             _ = addSpec(spec, forceRoot: index == 0)
         }
+        finishRestoration(bundle)
     }
 
     /// Convenience helper to seed the stack with pre-built `AndroidPageEntry` entries.
     public func setInitialEntries(_ entries: [AndroidPageEntry]) {
         shutdown()
+        links.prepare()
+        defer { links.settle() }
         for (index, entry) in entries.enumerated() {
             _ = addEntry(entry, forceRoot: index == 0)
         }
@@ -681,14 +1071,86 @@ public final class AndroidPageStack {
         topPage?.syncEnv(env)
     }
 
+    public func setDisplayFeatures(_ features: [DisplayFeature]) {
+        env.displayFeatures = features.map { $0.sanitized() }
+        topPage?.syncEnv(env)
+    }
+
+    @discardableResult
+    public func setNetworkStatus(_ status: NetworkStatus) -> Bool {
+        let clean = status.sanitized()
+        guard clean != env.networkStatus else { return false }
+        env.networkStatus = clean
+        topPage?.syncEnv(env)
+        return true
+    }
+
+    @discardableResult
+    public func setHourCycle(_ cycle: HourCycle) -> Bool {
+        guard env.hourCycle != cycle else { return false }
+        env.hourCycle = cycle
+        topPage?.syncEnv(env)
+        return true
+    }
+
+    public func setAccent(_ accent: SystemAccent) {
+        env.accent = accent
+        topPage?.syncEnv(env)
+    }
+
+    public func setReducedTransparency(_ reduced: Bool) {
+        env.reducedTransparency = reduced
+        topPage?.syncEnv(env)
+    }
+
+    public func setReducedMotion(_ reduced: Bool) {
+        env.reducedMotion = reduced
+        topPage?.syncEnv(env)
+    }
+
+    public func setIncreasedContrast(_ increased: Bool) {
+        env.increasedContrast = increased
+        topPage?.syncEnv(env)
+    }
+
+    public func setTextScale(_ raw: Float) {
+        env.textScale = AndroidMachine.sanitizeTextScale(raw)
+        topPage?.syncEnv(env)
+    }
+
+    public func setTouchControls(_ touch: Bool) {
+        env.touchControls = touch
+        topPage?.syncEnv(env)
+    }
+
+    public func setHostVisible(_ visible: Bool) {
+        guard env.hostVisible != visible else { return }
+        env.hostVisible = visible
+        topPage?.setHostVisible(visible)
+    }
+
+    public func setHostFocused(_ focused: Bool) {
+        guard env.hostFocused != focused else { return }
+        env.hostFocused = focused
+        topPage?.setHostFocused(focused)
+    }
+
     public func setTouchLongPress(_ seconds: Double?) {
         env.touchLongPress = seconds
         topPage?.syncEnv(env)
     }
 
-    public func touch(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSeconds: Double) {
-        topPage?.touch(id: id, phase: phase, x: x, y: y, timeSeconds: timeSeconds, env: env, wake: waker)
+    public func touch(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSeconds: Double,
+                      kind: PointerKind = .touch, metrics: PointerMetrics? = nil) {
+        topPage?.pointer(id: id, phase: phase, x: x, y: y, timeSeconds: timeSeconds, kind: kind,
+                         metrics: metrics, env: env, wake: waker)
     }
+
+    public func hover(id: UInt64, at point: Vec2, kind: PointerKind, metrics: PointerMetrics? = nil) {
+        topPage?.hover(id: id, at: point, kind: kind, metrics: metrics, env: env, wake: waker)
+    }
+
+    public func leave() { topPage?.leave() }
 
     @discardableResult
     public func textInput(_ action: AndroidTextInputAction) -> Bool {
@@ -720,7 +1182,7 @@ public final class AndroidPageStack {
     }
 
     private func keyIsOpen(_ key: String) -> Bool {
-        slots.contains { $0?.key == key }
+        hasLiveKey(key)
     }
 
     @discardableResult
@@ -733,24 +1195,42 @@ public final class AndroidPageStack {
 
     @discardableResult
     private func addEntry(_ entry: AndroidPageEntry, forceRoot: Bool) -> Bool {
+        guard !shuttingDown else { return false }
         let page = entry.page
         if keyIsOpen(page.key) {
             return false
         }
+        (page as? any AndroidActivityPage)?.activityExit = activityExit
         let slot = slots.count
-        let startVisible = forceRoot || page.startVisible
+        let startVisible = forceRoot || (!restoringOrder && page.startVisible)
         let queue = handleEvents
         let wake = waker
         page.handle.bind(slot: slot) { boundSlot, request in
-            queue.push(slot: boundSlot, request: request)
+            queue.push(slot: boundSlot, request: .window(request))
+            wake.wake()
+        }
+        page.handle.bindExtended { request in
+            switch request {
+            case .setExcludeFromCapture(let exclude):
+                queue.push(slot: slot, request: .excludeFromCapture(exclude))
+            case .setSystemChrome(let chrome):
+                queue.push(slot: slot, request: .systemChrome(chrome))
+            default: return
+            }
             wake.wake()
         }
         page.connectShared(wake: waker)
+        page.listenForURLs(links)
         slots.append(page)
+        let pending = pendingSavedPages.removeValue(forKey: Array(page.key.utf8))
+        (page as? any AndroidStatePage)?.restoreInitial(pending)
         if startVisible {
             pushVisible(slot)
             return true
         }
+        // WindowHandle defaults to visible. A hidden keep-running page
+        // has no initial push or pop to correct it.
+        page.setActive(false, env: env, wake: waker)
         return false
     }
 
@@ -802,7 +1282,8 @@ public final class AndroidPageStack {
 
     @discardableResult
     private func closeSlot(_ slot: Int) -> Bool {
-        guard slot != 0, slot < slots.count, let page = slots[slot] else { return false }
+        if slot == 0 { activityExit?.close = true; return false }
+        guard slot < slots.count, let page = slots[slot] else { return false }
         let visiblePos = visibleStack.firstIndex(of: slot)
         let keep = page.keepRunning
         // Closing an already-hidden keepRunning page is a no-op (does not double-run onClose).
@@ -813,12 +1294,19 @@ public final class AndroidPageStack {
         if let pos = visiblePos {
             visibleStack.remove(at: pos)
         }
+        page.cancelFrameCaptures(.windowClosed)
         if visiblePos != nil {
             page.runOnClose(env: env, wake: waker)
         }
         page.cancelFileDialogs()
+        page.cancelUserPresence()
+        if pendingDocument?.slot == slot { pendingDocument = nil }
+        if pendingPresence?.slot == slot { pendingPresence = nil }
         page.markClosed()
         if !keep {
+            page.handle.unbindExtended()
+            if activityExit != nil { (page as? any AndroidActivityPage)?.finishActivityPage() }
+            page.listenForURLs(nil)
             slots[slot] = nil
         }
         if wasTop, let next = visibleStack.last, next < slots.count, let nextPage = slots[next] {
@@ -871,7 +1359,18 @@ public final class AndroidPageStack {
         let events = handleEvents.drain()
         guard !events.isEmpty else { return false }
         var changed = false
-        for (slot, request) in events {
+        for (slot, event) in events {
+            guard slots.indices.contains(slot), let page = slots[slot] else { continue }
+            let request: WindowHandleRequest
+            switch event {
+            case .systemChrome(let chrome):
+                if page.setSystemChrome(chrome), visibleStack.contains(slot) { changed = true }
+                continue
+            case .excludeFromCapture(let exclude):
+                if page.setExcludeFromCapture(exclude), visibleStack.contains(slot) { changed = true }
+                continue
+            case .window(let window): request = window
+            }
             switch request {
             case .open, .show:
                 changed = showSlot(slot) || changed
@@ -923,7 +1422,8 @@ public final class AndroidPageStack {
 
     private func drainShellRequests() -> Bool {
         var changed = false
-        var slot = 0
+        // MobileWindowLifecycle handles the main page's user veto and quit barrier.
+        var slot = activityExit == nil ? 0 : 1
         while slot < slots.count {
             guard let page = slots[slot] else {
                 slot += 1
@@ -947,6 +1447,7 @@ public final class AndroidPageStack {
     /// Returns whether the visible stack or top page changed and needs a redraw.
     @discardableResult
     public func pump() -> Bool {
+        guard !shuttingDown else { return false }
         var any = false
         for _ in 0..<Self.maxPumpRounds {
             var round = false
@@ -960,22 +1461,71 @@ public final class AndroidPageStack {
         return any
     }
 
+    /// A page may move off the top after the GPU readback. Dispatch each
+    /// completed answer against the runtime that submitted it.
+    @discardableResult
+    public func receiveFrameCaptures() -> Bool {
+        var received = false
+        for page in slots where page?.receiveFrameCaptures() == true { received = true }
+        return received
+    }
+
+    /// Notify initialized pages, including covered pages with local wall
+    /// timers. A handler may open another page or close its current one.
+    public func notifyClockChange(_ kind: ClockChangeKind) {
+        for page in slots { page?.notifyClockChange(kind) }
+        pump()
+        waker.wake()
+    }
+
+    /// Trim initialized pages, including covered ones, without waking the
+    /// Activity for a covered page's local state change alone.
+    @discardableResult
+    public func trimMemory(_ action: AndroidTrimMemoryAction) -> Bool {
+        let top = visibleStack.last
+        var stale = false
+        for (slot, page) in slots.enumerated() {
+            if page?.trimMemory(action) == true, top == slot { stale = true }
+        }
+        return pump() || stale
+    }
+
     /// Handles Android system Back on the top page (`PageStack::handle_back`):
-    /// 1. Deliver `Key.escape` to the top page and step its input.
+    /// 1. Offer a commit to the predictive navigation handler, then fall through to `Key.escape`.
     /// 2. Stay if `Key.escape` was consumed (or if its handler closed the page).
     /// 3. Otherwise, on a stacked page (`depth > 1`), consult `onCloseRequest`: stay on
     ///    `CloseResponse.defer`, or pop and run `onClose` on `CloseResponse.close` / `nil`.
     /// 4. On the root window (`depth == 1`), return `.unhandled` so the activity goes back.
     @discardableResult
-    public func handleBack() -> AndroidBackOutcome {
+    public func handleBack() -> AndroidBackOutcome { handleBackGesture(.committed) }
+
+    /// Let Android animate back to Home when the root has nothing to intercept.
+    public func hasBackGestureHandler() -> Bool {
+        visibleStack.count > 1 || topPage?.hasBackGestureHandler() == true
+    }
+
+    @discardableResult
+    public func handleBackGesture(_ sample: BackGestureEvent) -> AndroidBackOutcome {
+        guard let event = sample.sanitized() else { return .unhandled }
         _ = pump()
         guard let topSlot = visibleStack.last,
               topSlot < slots.count,
               let top = slots[topSlot] else {
             return .unhandled
         }
+        let handled = top.dispatchBackGesture(event, env: env, wake: waker)
+        let action: AndroidPageShellAction = topSlot == 0 && activityExit != nil ? .none : top.takeShellAction()
+        if !event.isCommit || handled {
+            switch action {
+            case .close where topSlot != 0: _ = closeSlot(topSlot)
+            case .userCloseRequest where topSlot != 0: _ = requestCloseSlot(topSlot)
+            default: break
+            }
+            _ = pump()
+            return handled ? .consumed : .unhandled
+        }
         let escapeConsumed = top.dispatchEscape(env: env, wake: waker)
-        let shellAction = top.takeShellAction()
+        let shellAction: AndroidPageShellAction = topSlot == 0 && activityExit != nil ? .none : top.takeShellAction()
 
         let outcome: AndroidBackOutcome
         switch shellAction {
@@ -1004,20 +1554,88 @@ public final class AndroidPageStack {
         return outcome
     }
 
-    /// Runs `onClose` on all visible pages (top-to-bottom), cancels file dialogs, clears `isReady`,
-    /// and drops every page.
+    /// Activity destruction, abandoned retained hosts and replacement run
+    /// synchronous quit hooks in registration order. Only visible pages close,
+    /// from the top down. Never start a cleanup barrier on the Android UI thread.
     public func shutdown() {
-        let visible = visibleStack
-        visibleStack.removeAll()
-        for slot in visible.reversed() {
-            if slot < slots.count, let page = slots[slot] {
+        guard !shuttingDown else { return }
+        shuttingDown = true
+        defer { shuttingDown = false }
+        QuitLifecycle.withScopedQuit(.quitting(.unknown)) {
+            for (slot, page) in slots.enumerated() {
+                if slot == 0 && activityExit?.rootQuitDelivered == true { continue }
+                page?.runOnQuit(env: env, wake: waker)
+            }
+
+            let visible = visibleStack
+            visibleStack.removeAll()
+            let closing = Set(visible)
+            func finish(_ page: any AndroidPage, close: Bool) {
+                page.cancelFrameCaptures(.windowClosed)
                 page.cancelFileDialogs()
-                page.runOnClose(env: env, wake: waker)
+                page.cancelUserPresence()
+                if close { page.runOnClose(env: env, wake: waker) }
                 page.markClosed()
             }
+            for slot in visible.reversed() {
+                if slots.indices.contains(slot), let page = slots[slot] {
+                    finish(page, close: slot != 0 || activityExit?.rootCloseDelivered != true)
+                }
+            }
+            for (slot, page) in slots.enumerated() where !closing.contains(slot) {
+                if let page { finish(page, close: false) }
+            }
+            pendingPresence = nil
+            pendingDocument = nil
+            for case let page? in slots {
+                page.listenForURLs(nil)
+                page.handle.unbindExtended()
+                if activityExit != nil { (page as? any AndroidActivityPage)?.finishActivityPage() }
+            }
+            activityExit = nil
+            slots.removeAll()
+            pendingSavedPages.removeAll()
+            restoringOrder = false
+            handleEvents.clear()
         }
-        slots.removeAll()
-        handleEvents.clear()
+    }
+
+    /// Start at most one system prompt. Retain its originating page even
+    /// when a new page becomes visible before authentication completes.
+    public func takeDocumentPick() -> AndroidPickStep {
+        guard pendingDocument == nil, let slot = visibleStack.last, let topPage else { return .none }
+        let step = topPage.takeDocumentPick()
+        guard case .start(var request) = step else { return step }
+        nextDocumentID &+= 1
+        if nextDocumentID == 0 { nextDocumentID = 1 }
+        pendingDocument = (nextDocumentID, request.id, slot)
+        request.id = nextDocumentID
+        return .start(request)
+    }
+
+    @discardableResult
+    public func deliverDocumentPick(_ id: UInt64, _ answer: AndroidPickAnswer) -> Bool {
+        guard let owner = pendingDocument, owner.bridgeID == id else { return false }
+        pendingDocument = nil
+        guard owner.slot < slots.count, let page = slots[owner.slot] else { return false }
+        return page.deliverDocumentPick(owner.localID, answer)
+    }
+
+    public func takeUserPresence() -> AndroidPresenceRequest? {
+        guard pendingPresence == nil, let slot = visibleStack.last,
+              let request = topPage?.takeUserPresence() else { return nil }
+        nextPresenceID &+= 1
+        if nextPresenceID == 0 { nextPresenceID = 1 }
+        pendingPresence = (nextPresenceID, request.id, slot)
+        return AndroidPresenceRequest(id: nextPresenceID, options: request.options)
+    }
+
+    @discardableResult
+    public func deliverUserPresence(_ id: UInt64, _ result: UserPresenceResult) -> Bool {
+        guard let owner = pendingPresence, owner.bridgeID == id else { return false }
+        pendingPresence = nil
+        guard owner.slot < slots.count, let page = slots[owner.slot] else { return false }
+        return page.deliverUserPresence(owner.localID, result)
     }
 
     /// Steps one headless frame on the top visible page and pumps any resulting window/close requests.
@@ -1049,3 +1667,147 @@ public final class AndroidPageStack {
         _ = pump()
     }
 }
+
+
+// MARK: - Android saved-state lifecycle
+
+private protocol AndroidStatePage: AnyObject {
+    func restoreInitial(_ bytes: [UInt8]?)
+    func acceptSavedState(_ bytes: [UInt8]) -> Bool
+    func savePage() -> SavedStateResult
+}
+
+extension AndroidTypedPage: AndroidStatePage {
+    fileprivate func restoreInitial(_ bytes: [UInt8]?) {
+        if let initial = bytes ?? savedHooks.initial { _ = acceptSavedState(initial) }
+    }
+
+    fileprivate func acceptSavedState(_ bytes: [UInt8]) -> Bool {
+        guard !savedStateDelivered, SavedStateHooks<State>.valid(bytes), let restore = savedHooks.restore else {
+            return false
+        }
+        savedStateDelivered = true
+        savedHooks.setInitial([])
+        if let runtime {
+            runtime.update { state, _ in restore(&state, bytes) }
+        } else {
+            // Even an initially hidden page must restore before setup, focus
+            // and its first view. Keep the restored model until it is mounted.
+            var state = pendingState ?? spec.appSpec.makeState()
+            restore(&state, bytes)
+            pendingState = .some(state)
+        }
+        return true
+    }
+
+    fileprivate func savePage() -> SavedStateResult {
+        guard savedHooks.save != nil else { return .empty }
+        if let runtime { return runtime.withTurnRead { savedHooks.snapshot($0) } }
+        let state = pendingState ?? spec.appSpec.makeState()
+        pendingState = .some(state)
+        return savedHooks.snapshot(state)
+    }
+}
+
+extension AndroidPageStack {
+    public func saveState() -> [UInt8]? {
+        let keys = visibleKeys
+        guard keys.count <= SavedStateBundle.maxKeys else { return nil }
+        var size = SavedStateBundle.headerLength + 8
+        for key in keys {
+            guard SavedStateBundle.validKey(key) else { return nil }
+            size += key.utf8.count + 4
+        }
+        var bundle = SavedStateBundle(visibleStack: keys)
+        for case let page? in slots {
+            guard let source = page as? any AndroidStatePage else { continue }
+            switch source.savePage() {
+            case .empty: continue
+            case .oversized: return nil
+            case let .bytes(bytes):
+                guard bundle.entries.count < SavedStateBundle.maxKeys, SavedStateBundle.validKey(page.key) else {
+                    return nil
+                }
+                size += 8 + page.key.utf8.count + bytes.count
+                // Stop invoking application callbacks as soon as the entire
+                // Activity bundle can no longer fit the transaction budget.
+                guard size <= maxSavedStateBytes else { return nil }
+                bundle.entries.append((page.key, bytes))
+            }
+        }
+        return try? bundle.encode()
+    }
+
+    private func beginRestoration(_ bundle: SavedStateBundle?, root: String) {
+        guard let bundle else { return }
+        restoringOrder = !bundle.visibleStack.isEmpty
+        for (name, bytes) in bundle.entries {
+            let key = bundle.rawRoot ? root : name
+            pendingSavedPages[Array(key.utf8)] = bytes
+        }
+    }
+
+    private func finishRestoration(_ bundle: SavedStateBundle?) {
+        restoringOrder = false
+        guard let bundle else { return }
+        _ = restoreVisibility(bundle)
+        _ = pump()
+    }
+
+    private func restoreVisibility(_ bundle: SavedStateBundle) -> Bool {
+        guard !bundle.visibleStack.isEmpty else { return false }
+        var changed = drainOpened()
+        for key in bundle.visibleStack {
+            if let i = slots.firstIndex(where: { $0?.key.utf8.elementsEqual(key.utf8) == true }),
+               i != 0, visibleStack.last != i {
+                pushVisible(i)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    @discardableResult public func restoreSavedState(_ bytes: [UInt8]) -> Bool {
+        guard var bundle = SavedStateBundle.decode(bytes) else { return false }
+        var changed = false
+        for (i, page) in slots.enumerated() {
+            guard let page, let receiver = page as? any AndroidStatePage,
+                  let bytes = bundle.take(page.key, root: i == 0) else { continue }
+            changed = receiver.acceptSavedState(bytes) || changed
+        }
+        for (key, payload) in bundle.entries { pendingSavedPages[Array(key.utf8)] = payload }
+        changed = restoreVisibility(bundle) || changed
+        return pump() || changed
+    }
+}
+
+#if !os(WASI)
+private protocol AndroidInspectionSource {
+    func inspectionPage(shown: Bool, systemDark: Bool) -> MobileInspectionPage
+}
+
+extension AndroidTypedPage: AndroidInspectionSource {
+    fileprivate func inspectionPage(shown: Bool, systemDark: Bool) -> MobileInspectionPage {
+        MobileInspectionPage(key: key, target: runtime, visible: shown,
+                             inputDenied: spec.options.inspectDenyInput,
+                             frame: inspectionPresents) { [weak self] scheme in
+            self?.setColorScheme(scheme, systemDark: systemDark)
+        }
+    }
+}
+
+extension AndroidPageStack {
+    /// A covered page can still be queried. Only the top page can submit a display frame.
+    func inspectionPages() -> [MobileInspectionPage] {
+        let visible = visibleStack.last
+        var pages: [MobileInspectionPage] = []
+        for (slot, entry) in slots.enumerated() {
+            guard let source = entry as? any AndroidInspectionSource else { continue }
+            let page = source.inspectionPage(shown: slot == visible, systemDark: env.dark)
+            if slot == visible { pages.insert(page, at: 0) }
+            else { pages.append(page) }
+        }
+        return pages
+    }
+}
+#endif

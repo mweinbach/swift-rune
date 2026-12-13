@@ -10,51 +10,29 @@
 #include <string>
 #include <vector>
 #include "RuneWinShellItems.h"
+#include "TrayState.hpp"
+#include "WinIcon.h"
+
+using namespace rune_tray;
 
 namespace {
-constexpr UINT trayEvent = WM_APP + 1, trayUpdate = WM_APP + 2, trayClose = WM_APP + 3;
+constexpr UINT trayEvent = WM_APP + 1, trayUpdate = WM_APP + 2, trayClose = WM_APP + 3, trayReopen = WM_APP + 4;
 constexpr UINT iconID = 1;
 const wchar_t trayClass[] = L"RuneSwift.Tray";
 std::mutex liveLock;
 std::vector<HWND> liveWindows;
-struct Item { bool action, enabled; UINT flags; std::wstring id, label; };
+struct Item {
+    bool action, enabled;
+    UINT flags;
+    std::wstring id, label;
+    UINT depth = 0;
+    bool heading = false;
+};
 const wchar_t *wide(const uint16_t *s) { return reinterpret_cast<const wchar_t *>(s); }
 
 HICON makeIcon(const uint8_t *rgba, uint32_t w, uint32_t h) {
     if (!rgba) return CopyIcon(LoadIconW(nullptr, MAKEINTRESOURCEW(32512)));
-    if (!w || !h || w > 4096 || h > 4096) return nullptr;
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = static_cast<LONG>(w);
-    info.bmiHeader.biHeight = -static_cast<LONG>(h);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void *bits = nullptr;
-    HBITMAP color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!color) return nullptr;
-    size_t stride = ((w + 15) / 16) * 2;
-    std::vector<uint8_t> andMask(stride * h, 0);
-    auto *dst = static_cast<uint8_t *>(bits);
-    for (uint32_t y = 0; y < h; ++y) {
-        for (uint32_t x = 0; x < w; ++x, dst += 4, rgba += 4) {
-            const uint32_t a = rgba[3];
-            dst[0] = uint8_t((rgba[2] * a + 127) / 255);
-            dst[1] = uint8_t((rgba[1] * a + 127) / 255);
-            dst[2] = uint8_t((rgba[0] * a + 127) / 255);
-            dst[3] = uint8_t(a);
-            if (!a) andMask[y * stride + x / 8] |= uint8_t(0x80 >> (x % 8));
-        }
-    }
-    HBITMAP mask = CreateBitmap(w, h, 1, 1, andMask.data());
-    ICONINFO ii = {};
-    ii.fIcon = TRUE;
-    ii.hbmMask = mask;
-    ii.hbmColor = color;
-    HICON icon = mask ? CreateIconIndirect(&ii) : nullptr;
-    DeleteObject(color);
-    if (mask) DeleteObject(mask);
-    return icon;
+    return rune_win_icon_rgba(rgba, w, h);
 }
 
 NOTIFYICONDATAW iconData(HWND hwnd) {
@@ -76,11 +54,14 @@ struct RuneWinTraySpec {
     std::wstring tooltip;
     std::vector<Item> menu;
     std::shared_ptr<TrayImage> icon;
+    bool menuOnPrimary = false;
+    RuneWinTrayStatus status = nullptr;
 };
 
 struct RuneWinTray {
     std::atomic<int> refs{2};  // Application handle and worker; close is allowed in an event callback.
-    std::atomic<bool> closing{false};
+    std::atomic<bool> closing{false}, registered{false};
+    MenuPhase phase;
     std::mutex lock;
     std::shared_ptr<RuneWinTraySpec> model;
     HWND window = nullptr;
@@ -113,26 +94,75 @@ struct RuneWinTray {
         return Shell_NotifyIconW(command, &data);
     }
 
-    void pick(HWND hwnd) {
-        auto current = snapshot();  // IDs belong to the menu that was actually opened.
+    void setRegistered(bool shown) {
+        if (registered.exchange(shown) == shown || closing) return;
+        auto current = snapshot();
+        if (current->status) current->status(context, shown);
+    }
+
+    static HMENU build(const std::vector<Item> &items, size_t &cursor, UINT depth) {
         HMENU menu = CreatePopupMenu();
-        if (!menu) return;
-        for (size_t i = 0; i < current->menu.size(); ++i) {
-            const auto &item = current->menu[i];
-            if (item.action)
-                AppendMenuW(menu, item.flags, i + 1, item.label.c_str());
-            else AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (!menu) return nullptr;
+        while (cursor < items.size() && items[cursor].depth == depth) {
+            const auto &item = items[cursor++];
+            BOOL appended;
+            if (item.heading) {
+                HMENU branch = depth < 16 ? build(items, cursor, depth + 1) : CreatePopupMenu();
+                appended = branch && AppendMenuW(menu, MF_POPUP | item.flags,
+                    reinterpret_cast<UINT_PTR>(branch), item.label.c_str());
+                if (!appended && branch) DestroyMenu(branch);
+            } else if (item.action) {
+                appended = AppendMenuW(menu, item.flags, cursor, item.label.c_str());
+            } else {
+                appended = AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
+            if (!appended) { DestroyMenu(menu); return nullptr; }
         }
-        POINT cursor = {};
-        GetCursorPos(&cursor);
+        return menu;
+    }
+
+    static void cancel(HWND hwnd) {
+        if (!EndMenu()) SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
+    }
+
+    void pick(HWND hwnd, Anchor anchor) {
+        switch (phase.request(anchor)) {
+        case Open::CancelActive: cancel(hwnd); return;
+        case Open::Coalesced: return;
+        case Open::Start: break;
+        }
+        auto before = snapshot();
+        if (before->status) before->status(context, 2);
+        auto current = snapshot();  // IDs belong to the menu that was actually opened.
+        if (closing || current->menu.empty()) { phase.abortPrepare(); return; }
+        size_t cursor = 0;
+        HMENU menu = build(current->menu, cursor, 0);
+        if (!menu) { phase.abortPrepare(); return; }
+        if (!phase.beginTracking()) { DestroyMenu(menu); return; }
+        POINT point = {};
+        if (phase.anchor == Anchor::IconOrCursor || !GetCursorPos(&point)) {
+            int32_t rect[4];
+            if (rune_win_tray_rect(this, rect)) {
+                point = {rect[0] + rect[2] / 2, rect[1] + rect[3] / 2};
+            } else {
+                GetCursorPos(&point);
+            }
+        }
         DWORD layout = 0;
         GetProcessDefaultLayout(&layout);
         SetForegroundWindow(hwnd);
         UINT flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
         if (layout & LAYOUT_RTL) flags |= TPM_LAYOUTRTL | TPM_RIGHTALIGN;
-        UINT picked = TrackPopupMenu(menu, flags, cursor.x, cursor.y, 0, hwnd, nullptr);
+        UINT picked = TrackPopupMenu(menu, flags, point.x, point.y, 0, hwnd, nullptr);
         DestroyMenu(menu);
         PostMessageW(hwnd, WM_NULL, 0, 0);
+        switch (phase.finish()) {
+        case Finish::Discard: return;
+        case Finish::DiscardAndPostReopen:
+            if (!PostMessageW(hwnd, trayReopen, 0, 0)) phase.takeReopen();
+            return;
+        case Finish::AcceptCommand: break;
+        }
         if (picked && picked <= current->menu.size() && !closing) {
             const Item &item = current->menu[picked - 1];
             if (item.action && item.enabled) event(context, reinterpret_cast<const uint16_t *>(item.id.c_str()));
@@ -148,17 +178,38 @@ LRESULT CALLBACK trayProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     }
     auto *tray = reinterpret_cast<RuneWinTray *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!tray) return DefWindowProcW(hwnd, message, w, l);
-    if (message == trayEvent && w == iconID && !tray->closing) {
-        if (l == WM_LBUTTONUP) tray->event(tray->context, nullptr);
-        if (l == WM_RBUTTONUP) tray->pick(hwnd);
+    if (message == trayEvent && !tray->closing) {
+        auto action = classify(w, iconID, l);
+        if (action.kind == Callback::Primary) {
+            auto current = tray->snapshot();
+            if (current->menuOnPrimary && !current->menu.empty()) tray->pick(hwnd, action.anchor);
+            else tray->event(tray->context, nullptr);
+        } else if (action.kind == Callback::Context) {
+            tray->pick(hwnd, action.anchor);
+        }
         return 0;
     }
-    if (message == trayUpdate || (tray->taskbarCreated && message == tray->taskbarCreated)) {
-        if (!tray->closing) tray->notify(hwnd, message == trayUpdate ? NIM_MODIFY : NIM_ADD);
+    if (message == trayReopen) {
+        if (!tray->closing && tray->phase.takeReopen()) tray->pick(hwnd, tray->phase.anchor);
+        return 0;
+    }
+    if (message == trayUpdate) {
+        if (!tray->closing) {
+            if (tray->registered) tray->notify(hwnd, NIM_MODIFY);
+            else tray->setRegistered(tray->notify(hwnd, NIM_ADD) != 0);
+        }
+        return 0;
+    }
+    if (tray->taskbarCreated && message == tray->taskbarCreated && !tray->closing) {
+        // Explorer also broadcasts this on a primary-DPI change, without dropping the old ID.
+        auto old = iconData(hwnd);
+        Shell_NotifyIconW(NIM_DELETE, &old);
+        tray->setRegistered(tray->notify(hwnd, NIM_ADD) != 0);
         return 0;
     }
     if (message == trayClose) {
-        EndMenu();  // Can arrive in the popup's nested message loop.
+        tray->phase.phase = Phase::Closing;
+        tray->cancel(hwnd);  // Can arrive in the popup's nested message loop.
         DestroyWindow(hwnd);
         return 0;
     }
@@ -197,7 +248,8 @@ DWORD WINAPI trayThread(void *arg) {
         hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, trayClass, nullptr, WS_POPUP,
                                0, 0, 0, 0, nullptr, nullptr, instance, tray);
         if (!hwnd) tray->error = GetLastError();
-        else if (!tray->notify(hwnd, NIM_ADD)) {
+        else if (tray->notify(hwnd, NIM_ADD)) tray->registered = true;
+        else if (!tray->taskbarCreated) {
             tray->error = GetLastError();
             if (!tray->error) tray->error = ERROR_NOT_READY;
             DestroyWindow(hwnd);
@@ -243,6 +295,42 @@ void rune_win_tray_item_with_flags(RuneWinTraySpec *spec, const uint16_t *id, co
                                    int enabled, uint32_t flags) {
     spec->menu.push_back({id != nullptr, enabled != 0, static_cast<UINT>(flags), id ? wide(id) : L"",
                           label ? wide(label) : L""});
+}
+
+void rune_win_tray_options(RuneWinTraySpec *spec, int menu_on_primary, RuneWinTrayStatus status) {
+    spec->menuOnPrimary = menu_on_primary != 0;
+    spec->status = status;
+}
+
+void rune_win_tray_target_size(uint32_t *width, uint32_t *height) {
+    *width = static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CXSMICON)));
+    *height = static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CYSMICON)));
+}
+
+void rune_win_tray_node(RuneWinTraySpec *spec, uint32_t depth, const uint16_t *id, const uint16_t *label,
+                        int enabled, uint32_t flags) {
+    if (depth > 16) return;
+    spec->menu.push_back({id != nullptr, enabled != 0, static_cast<UINT>(flags), id ? wide(id) : L"",
+                          label ? wide(label) : L"", depth, !id && label});
+}
+
+int rune_win_tray_host_shown(RuneWinTray *tray) { return tray->registered; }
+
+int rune_win_tray_rect(RuneWinTray *tray, int32_t *xywh) {
+    NOTIFYICONIDENTIFIER icon{};
+    icon.cbSize = sizeof(icon);
+    icon.uID = iconID;
+    {
+        std::lock_guard<std::mutex> guard(tray->lock);
+        icon.hWnd = tray->window;
+    }
+    RECT r{};
+    if (!icon.hWnd || FAILED(Shell_NotifyIconGetRect(&icon, &r))) return 0;
+    int64_t w = static_cast<int64_t>(r.right) - r.left, h = static_cast<int64_t>(r.bottom) - r.top;
+    if (w <= 0 || h <= 0 || w > INT32_MAX || h > INT32_MAX) return 0;
+    xywh[0] = r.left; xywh[1] = r.top;
+    xywh[2] = static_cast<int32_t>(w); xywh[3] = static_cast<int32_t>(h);
+    return 1;
 }
 
 RuneWinTray *rune_win_tray_open(RuneWinTraySpec *spec, void *context, RuneWinTrayEvent event,

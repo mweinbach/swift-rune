@@ -3,6 +3,17 @@ import RuneMotion
 /// A document exposes each line of adjacent code tokens and each wrapped word paragraph as a
 /// single native text run. Link children keep the paths that dispatch to their original owners.
 enum WebDocumentInlineFlow {
+    static func separator(_ first: MotionRect, style a: TextStyle, before next: MotionRect,
+                          style b: TextStyle, right: Float) -> Bool? {
+        guard a.family == b.family, a.size == b.size,
+              a.weight == b.weight, a.letterSpacing == b.letterSpacing else { return nil }
+        let height = min(first.height, next.height)
+        let overlap = min(first.bottom, next.bottom) - max(first.top, next.top)
+        let gap = next.left - right
+        guard height > 0, overlap >= height * 0.5, gap >= -0.5, gap <= b.size * 0.6 else { return nil }
+        return gap > b.size * 0.15
+    }
+
     private struct Token {
         let text: String
         let parent: Int?
@@ -35,14 +46,9 @@ enum WebDocumentInlineFlow {
                 guard flow == next.flow else { return nil }
                 return next.text.unicodeScalars.first.map { !")].,;:".unicodeScalars.contains($0) } ?? false
             }
-            let a = first.style, b = next.style
-            guard next.flow == nil, first.parent == next.parent, a.family == b.family, a.size == b.size,
-                  a.weight == b.weight, a.letterSpacing == b.letterSpacing else { return nil }
-            let height = min(first.target.height, next.target.height)
-            let overlap = min(first.target.bottom, next.target.bottom) - max(first.target.top, next.target.top)
-            let gap = next.target.left - right
-            guard height > 0, overlap >= height * 0.5, gap >= -0.5, gap <= b.size * 0.6 else { return nil }
-            return gap > b.size * 0.15
+            guard next.flow == nil, first.parent == next.parent else { return nil }
+            return WebDocumentInlineFlow.separator(first.target, style: first.style,
+                                                   before: next.target, style: next.style, right: right)
         }
 
         mutating func append(_ next: AccessibilityNode, token: Token, space: Bool) {

@@ -196,6 +196,76 @@ final class Sync3355DesktopWaylandSessionLockTests: XCTestCase {
         XCTAssertNil(ctrl.active)
     }
 
+    func testFallbackLostConnectionDistinguishesUnsupportedFromDestroyedDisplay() {
+        let hub = SessionLockHub()
+        let ctrl = SessionLockController(hub: hub)
+        let sink = SessionLockEventSink()
+        ctrl.resumed(wake: {}, wire: nil, displayFailed: true)
+        _ = hub.pushLock(sink.callback)
+        ctrl.poll()
+        XCTAssertEqual(sink.events, [.connectionLost])
+        XCTAssertFalse(hub.isSupported)
+    }
+
+    func testDisplayLostWhileSecondCallerArrivesEndsBothRequests() {
+        let hub = SessionLockHub()
+        let fake = FakeSessionLockTransport()
+        let ctrl = SessionLockController(hub: hub)
+        ctrl.resumed(wake: {}, wire: SessionLockWire(transport: fake))
+        let firstSink = SessionLockEventSink(), secondSink = SessionLockEventSink()
+        let first = hub.pushLock(firstSink.callback)
+        ctrl.poll()
+        fake.queued.append(.locked(lockId: 1))
+        ctrl.poll()
+        XCTAssertTrue(first.isLocked)
+        fake.fatal = true
+        ctrl.handleCommand(.lock(onEvent: secondSink.callback, handle: SessionLockHandleState()))
+        XCTAssertEqual(firstSink.events, [.locked, .connectionLost])
+        XCTAssertEqual(secondSink.events, [.connectionLost])
+        XCTAssertFalse(first.isLocked)
+        XCTAssertNil(ctrl.active)
+        XCTAssertFalse(hub.isSupported)
+    }
+
+    func testCommandsQueuedInCallbacksWaitForTheNextOverlaySnapshot() {
+        let hub = SessionLockHub()
+        let fake = FakeSessionLockTransport(autoReplySync: false)
+        let ctrl = SessionLockController(hub: hub)
+        ctrl.resumed(wake: {}, wire: SessionLockWire(transport: fake))
+        let handle = hub.pushLock { event in
+            if event == .locked { hub.pushUnlock(nil) }
+        }
+        ctrl.poll()
+        fake.queued.append(.locked(lockId: 1))
+        let sent = fake.requests.count
+        ctrl.poll()
+        XCTAssertTrue(handle.isLocked)
+        XCTAssertEqual(fake.since(sent), [])
+        ctrl.poll()
+        XCTAssertEqual(fake.since(sent), [.lockUnlockAndDestroy(lockId: 1), .syncRequested(lockId: 1)])
+    }
+
+    func testOnlyLiveDisplaysReleasePendingNativeCallbacks() {
+        for displayClosed in [false, true] {
+            let hub = SessionLockHub()
+            let fake = FakeSessionLockTransport(autoReplySync: false)
+            let ctrl = SessionLockController(hub: hub)
+            ctrl.resumed(wake: {}, wire: SessionLockWire(transport: fake))
+            let handle = hub.pushLock { _ in }
+            ctrl.poll()
+            fake.queued.append(.locked(lockId: 1))
+            ctrl.poll()
+            handle.unlock()
+            ctrl.poll()
+            XCTAssertTrue(ctrl.needsWaylandWake)
+            let sent = fake.requests.count
+            if displayClosed { ctrl.forgetWayland() } else { ctrl.releaseWayland() }
+            XCTAssertNil(ctrl.wire)
+            XCTAssertEqual(fake.since(sent), [])
+            XCTAssertEqual(fake.locallyDestroyedCallbacks, displayClosed ? [] : [1])
+        }
+    }
+
     func testExitingDrainsLastUnlockAndWaitsForSyncThenDisconnects() {
         let hub = SessionLockHub()
         let fake = FakeSessionLockTransport(autoReplySync: false)

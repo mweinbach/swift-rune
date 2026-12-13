@@ -146,8 +146,16 @@ public final class ProcwatchWatcher: @unchecked Sendable {
             return history[start...]
         }
 
-        let footprint = s.usage.footprintBytes ?? 0
-        let footprintPeak = s.usage.footprintPeakBytes ?? 0
+        // Preserve Swift's resident-memory warning on platforms with no
+        // footprint counter. Leave unavailable values absent in the snapshot.
+        let usingResident = s.usage.footprintBytes == nil
+        let metric = usingResident ? "resident" : "footprint"
+        func reading(_ usage: ProcessUsage) -> UInt64? {
+            if usingResident { return usage.residentBytes > 0 ? usage.residentBytes : nil }
+            return usage.footprintBytes
+        }
+        let footprint = reading(s.usage) ?? 0
+        let footprintPeak = (usingResident ? s.usage.residentPeakBytes : s.usage.footprintPeakBytes) ?? 0
 
         let doubledThreshold = warnedFootprint > (UInt64.max / 2) ? UInt64.max : warnedFootprint * 2
         if footprint >= config.warnFootprint && footprint >= doubledThreshold {
@@ -155,7 +163,7 @@ public final class ProcwatchWatcher: @unchecked Sendable {
             out.append(
                 ProcwatchEvent(
                     kind: .footprint,
-                    line: "\(config.name): warning: footprint \(Procwatch.mb(footprint)) (peak \(Procwatch.mb(footprintPeak)))\(Self.memoryNote(s))"
+                    line: "\(config.name): warning: \(metric) \(Procwatch.mb(footprint)) (peak \(Procwatch.mb(footprintPeak)))\(Self.memoryNote(s))"
                 )
             )
         }
@@ -163,17 +171,21 @@ public final class ProcwatchWatcher: @unchecked Sendable {
         let growthSlice = slice(window: config.growthWindow)
         if let first = growthSlice.first, (now - first.at) >= config.growthWindow * 0.9 {
             let rising = zip(growthSlice, growthSlice.dropFirst()).allSatisfy {
-                ($0.1.snapshot.usage.footprintBytes ?? 0) >= ($0.0.snapshot.usage.footprintBytes ?? 0)
+                guard let a = reading($0.0.snapshot.usage), let b = reading($0.1.snapshot.usage) else {
+                    return false
+                }
+                return b >= a
             }
-            let firstFootprint = first.snapshot.usage.footprintBytes ?? 0
+            let firstFootprint = reading(first.snapshot.usage) ?? 0
             let grew = footprint >= firstFootprint ? footprint - firstFootprint : 0
             if rising && grew >= config.warnGrowth && growthGate.pass(now: now, window: config.growthWindow) {
                 out.append(
                     ProcwatchEvent(
                         kind: .growth,
                         line: String(
-                            format: "%@: warning: footprint grew %@ in %.0fs to %@%@",
+                            format: "%@: warning: %@ grew %@ in %.0fs to %@%@",
                             config.name,
+                            metric,
                             Procwatch.mb(grew),
                             config.growthWindow,
                             Procwatch.mb(footprint),
@@ -204,8 +216,9 @@ public final class ProcwatchWatcher: @unchecked Sendable {
                 ProcwatchEvent(
                     kind: .report,
                     line: String(
-                        format: "%@: footprint %@ (peak %@), resident %@, CPU %.1fs (%.1fs in exited threads), %d threads, %u fds%@",
+                        format: "%@: %@ %@ (peak %@), resident %@, CPU %.1fs (%.1fs in exited threads), %d threads, %u fds%@",
                         config.name,
+                        metric,
                         Procwatch.mb(footprint),
                         Procwatch.mb(footprintPeak),
                         Procwatch.mb(s.usage.residentBytes),
@@ -255,9 +268,12 @@ public final class ProcwatchWatcher: @unchecked Sendable {
                 note += "; heap \(Procwatch.mb(live)) live (peak \(Procwatch.mb(peak)))"
             }
         }
-        let top = s.sortedGauges.filter { $0.bytes > 0 }.prefix(3).map { "\($0.name) \(Procwatch.mb(UInt64($0.bytes)))" }
-        if !top.isEmpty {
-            note += "; " + top.joined(separator: ", ")
+        var gaugesShown = 0
+        for (name, bytes) in s.sortedGauges where bytes > 0 {
+            note += gaugesShown == 0 ? "; " : ", "
+            note += "\(name) \(Procwatch.mb(UInt64(bytes)))"
+            gaugesShown += 1
+            if gaugesShown == 3 { break }
         }
         if let bytes = s.unaccountedBytes {
             note += "; unaccounted \(Procwatch.mb(UInt64(max(0, bytes))))"
@@ -289,6 +305,25 @@ public enum Procwatch {
     /// The current host process, if this platform exposes one.
     public static func snapshot() -> ProcessSnapshot? {
         ProcessSampler.snapshot()
+    }
+
+    /// A raw libproc sample on macOS. Heap and gauge counters are local to
+    /// the instrumented process and only included in `snapshot()`.
+    public static func snapshot(of pid: Int32) -> ProcessSnapshot? {
+        ProcessSampler.snapshot(of: pid)
+    }
+
+    /// Swift Rune also keeps memory accounting enabled in release builds.
+    public static func gaugesEnabled() -> Bool { true }
+
+    /// Ranked live readings. Independent registrations may have the same name.
+    public static func gauges() -> [(name: String, bytes: Int64)] {
+        GaugeRegistry.shared.gauges()
+    }
+
+    /// Off-allocator readings only, suitable for summing alongside heap usage.
+    public static func externalGauges() -> [(name: String, bytes: Int64)] {
+        GaugeRegistry.shared.externalGauges()
     }
 
     /// Starts a background `procwatch` thread sampling every `config.every` and logging to stderr.

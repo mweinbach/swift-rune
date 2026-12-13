@@ -76,53 +76,54 @@ public enum AndroidDocumentPickOutcome: Sendable {
 
 /// Storage Access Framework document handle provider (`platform/android/document.rs`).
 ///
-/// On Android, opens fresh detached file descriptors through `RuneView.openDocumentFd(uri, mode)`
+/// On Android, opens fresh detached file descriptors through the application ContentResolver
 /// (`"r"` for reads, `"wt"` for truncating writes) so callers can read and rewrite the granted
 /// `content://` URI without ever holding a filesystem path. Off-Android, accepts injectable
 /// read/write closures for deterministic unit tests.
 public final class AndroidDocumentProvider: FileHandleProvider, @unchecked Sendable {
     public let uri: String
     private let readImpl: @Sendable (String) throws -> Data
+    private let rangeImpl: @Sendable (String, UInt64, Int) throws -> Data
     private let writeImpl: @Sendable (String, Data) throws -> Void
 
     public init(
         uri: String,
         read: @escaping @Sendable (String) throws -> Data,
-        write: @escaping @Sendable (String, Data) throws -> Void
+        write: @escaping @Sendable (String, Data) throws -> Void,
+        readRange: (@Sendable (String, UInt64, Int) throws -> Data)? = nil
     ) {
         self.uri = uri
         self.readImpl = read
         self.writeImpl = write
+        self.rangeImpl = readRange ?? { uri, offset, length in
+            guard let start = Int(exactly: offset), length > 0 else { return Data() }
+            let bytes = try read(uri)
+            guard start < bytes.count else { return Data() }
+            return Data(bytes.dropFirst(start).prefix(length))
+        }
     }
 
     #if os(Android)
-    /// Creates a provider backed by `ContentResolver.openFileDescriptor(uri, mode)` via JNI.
+    private static func openDocument(_ uri: String, mode: String) throws -> FileHandle {
+        let fd = uri.withCString { name in
+            mode.withCString { rune_android_open_document_fd(name, $0) }
+        }
+        guard fd >= 0 else {
+            throw FileDialogError("failed to open Android document for \(mode == "r" ? "reading" : "writing"): \(uri)")
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    /// Creates a provider backed by ContentResolver. Each operation owns a
+    /// fresh descriptor so a range read cannot disturb concurrent readers.
     public convenience init(uri: String) {
         self.init(
             uri: uri,
-            read: { docUri in
-                let fd = docUri.withCString { uPtr in
-                    "r".withCString { mPtr in
-                        rune_android_open_document_fd(uPtr, mPtr)
-                    }
-                }
-                guard fd >= 0 else {
-                    throw FileDialogError("failed to open Android document for reading: \(docUri)")
-                }
-                let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                return try fh.readToEnd() ?? Data()
-            },
-            write: { docUri, data in
-                let fd = docUri.withCString { uPtr in
-                    "wt".withCString { mPtr in
-                        rune_android_open_document_fd(uPtr, mPtr)
-                    }
-                }
-                guard fd >= 0 else {
-                    throw FileDialogError("failed to open Android document for writing: \(docUri)")
-                }
-                let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                try fh.write(contentsOf: data)
+            read: { try Self.openDocument($0, mode: "r").readToEnd() ?? Data() },
+            write: { try Self.openDocument($0, mode: "wt").write(contentsOf: $1) },
+            readRange: { uri, offset, length in
+                let file = try Self.openDocument(uri, mode: "r")
+                return try RuneFileHandle.readFileRange(file, offset: offset, length: length)
             }
         )
     }
@@ -130,6 +131,11 @@ public final class AndroidDocumentProvider: FileHandleProvider, @unchecked Senda
 
     public func readData() throws -> Data {
         try readImpl(uri)
+    }
+
+    public func readRange(offset: UInt64, length: Int) throws -> Data {
+        guard length > 0 else { return Data() }
+        return try rangeImpl(uri, offset, length)
     }
 
     public func writeData(_ data: Data) throws {

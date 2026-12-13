@@ -113,7 +113,8 @@ void main() {
         if (magnitude > 1e-4) {
             gradient /= magnitude;
             float lift = clamp(above / max(shape2.z * 0.4, 8.0), 0.15, 1.0);
-            v += dt * fire.w * lift * h * vec2(gradient.y, -gradient.x) * field(uTex1, c).r;
+            float curl = field(uTex1, c).r;
+            v += dt * fire.w * lift * h * vec2(gradient.y * curl, -gradient.x * curl);
         }
     }
     float t = origin.z;
@@ -162,5 +163,15 @@ void main() {
     vec2 mid = p - 0.5 * dt * field(uTex0, c).xy;
     vec4 advected = sampleCubic(p - dt * sampleCubic(mid).xy);
     result = vec4(advected.xy, max(advected.zw, vec2(0.0)));
+#endif
+#if FS_PASS == 1 || FS_PASS == 4 || FS_PASS == 5
+    // Some GL drivers truncate fragment writes to RGBA16F. Round to
+    // nearest-even explicitly, matching the compute solver's storage
+    // writes. Otherwise the truncation compounds over 72 pre-roll steps.
+    uvec4 bits = floatBitsToUint(result);
+    bits += uvec4(0xfffu) + ((bits >> 13) & uvec4(1u));
+    vec4 normal = uintBitsToFloat(bits & uvec4(0xffffe000u));
+    vec4 subnormal = roundEven(result * 16777216.0) * (1.0 / 16777216.0);
+    result = mix(normal, subnormal, lessThan(abs(result), vec4(1.0 / 16384.0)));
 #endif
 }

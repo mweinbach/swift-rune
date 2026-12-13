@@ -15,7 +15,37 @@ import tempfile
 import time
 
 
-def receive(action, mime, reject):
+def direct_save(context, destination):
+    """Act as a file manager. Replace the advertised name with a local URI."""
+    import ctypes as c
+    import gi
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import GdkX11
+    xid = GdkX11.X11Window.get_xid(context.get_source_window())
+    x = c.CDLL("libX11.so.6")
+    x.XOpenDisplay.restype = c.c_void_p
+    display = c.c_void_p(x.XOpenDisplay(None))
+    try:
+        target = x.XInternAtom(display, b"XdndDirectSave0", 0)
+        plain = x.XInternAtom(display, b"text/plain", 0)
+        kind, fmt, size, remaining = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
+        data = c.c_void_p()
+        x.XGetWindowProperty(display, xid, target, 0, 256, 0, plain, c.byref(kind), c.byref(fmt),
+                             c.byref(size), c.byref(remaining), c.byref(data))
+        try:
+            if not data or fmt.value != 8 or c.string_at(data, size.value) != b"offered.txt":
+                raise RuntimeError("XDS filename was not advertised on the source")
+        finally:
+            if data:
+                x.XFree(data)
+        uri = destination.as_uri().encode()
+        x.XChangeProperty(display, xid, target, plain, 8, 0, uri, len(uri))
+        x.XSync(display, 0)
+    finally:
+        x.XCloseDisplay(display)
+
+
+def receive(action, mime, reject, destination):
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk, Gdk
@@ -34,6 +64,8 @@ def receive(action, mime, reject):
         return accept
 
     def drop(widget, context, x, y, stamp):
+        if mime == "XdndDirectSave0":
+            direct_save(context, destination)
         widget.drag_get_data(context, target, stamp)
         return True
 
@@ -114,6 +146,7 @@ def run(with_preview):
                         str(bridge / "x11_drag.c"), "-I", str(gl / "include"), str(gl / "window_snapshot.c"),
                         "-o", str(source), *flags], check=True)
         payloads = {
+            "status": b"S",
             "text": "Rune é — こんにちは 🦦".encode(),
             "uris": b"file:///tmp/Rune%20one.txt\r\nfile:///tmp/Rune%20two.txt\r\n",
             "png": base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z9DxDwAGDwKGS553kQAAAABJRU5ErkJggg=="),
@@ -124,15 +157,16 @@ def run(with_preview):
             ("copy", 1, "COPY", "text/plain;charset=utf-8", "text"),
             ("move", 2, "MOVE", "text/uri-list", "uris"),
             ("link", 4, "LINK", "image/png", "png"),
-            ("cancel", 0, "COPY", "text/plain;charset=utf-8", "text"),
-            ("reject", 0, "COPY", "text/plain;charset=utf-8", "text"),
+            ("direct", 1, "COPY", "XdndDirectSave0", "status"),
+            ("cancel", 0x200, "COPY", "text/plain;charset=utf-8", "text"),
+            ("reject", 0x100, "COPY", "text/plain;charset=utf-8", "text"),
         ):
             sender_log, receiver_log = tmp / "sender.log", tmp / "receiver.log"
             with receiver_log.open("w") as rx, sender_log.open("w") as tx:
-                receiver = subprocess.Popen([sys.executable, str(script), "--receive", gdk_action, mime, operation],
+                receiver = subprocess.Popen([sys.executable, str(script), "--receive", gdk_action, mime, operation, str(tmp / "receiver.txt")],
                                             stdout=rx, stderr=subprocess.STDOUT)
                 preview = ["--preview"] if with_preview and operation == "copy" else []
-                sender = subprocess.Popen([str(source), str(result or 1), str(tmp), *preview],
+                sender = subprocess.Popen([str(source), str(result if result in (1, 2, 4) else 1), str(tmp), *preview],
                                           stdout=tx, stderr=subprocess.STDOUT)
                 try:
                     wait_for(receiver, receiver_log, "ready")
@@ -163,6 +197,11 @@ def run(with_preview):
                     sender.wait(timeout=5)
                     if sender.returncode != 0:
                         raise RuntimeError(sender_log.read_text())
+                    report = sender_log.read_text().splitlines()
+                    if report.count("released") != 2 or report.count("requested") != int(name == "uris"):
+                        raise RuntimeError(f"{operation}: unexpected promise lifetime {report}")
+                    if operation == "direct" and (tmp / "receiver.txt").read_bytes() != b"saved directly":
+                        raise RuntimeError("XDS did not deliver to the requested location")
                     print(f"{operation} passed ({mime})", flush=True)
                 finally:
                     for child in (sender, receiver):
@@ -179,7 +218,7 @@ if __name__ == "__main__":
         import gi
         gi.require_version("Gdk", "3.0")
         from gi.repository import Gdk
-        receive(getattr(Gdk.DragAction, sys.argv[2]), sys.argv[3], sys.argv[4] == "reject")
+        receive(getattr(Gdk.DragAction, sys.argv[2]), sys.argv[3], sys.argv[4] == "reject", Path(sys.argv[5]))
     elif sys.argv[1:2] == ["--inside-xvfb"]:
         run("--preview" in sys.argv[2:])
     else:

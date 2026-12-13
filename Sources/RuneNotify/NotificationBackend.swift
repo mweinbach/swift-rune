@@ -71,14 +71,22 @@ internal final class BoundedCategoryStore<Element>: @unchecked Sendable {
     }
 }
 
+public typealias NotificationPermissionHandler = @Sendable (NotificationPermission) -> Void
+
 /// Abstraction over a platform notification delivery backend.
 public protocol NotificationBackend: Sendable {
     var isAvailable: Bool { get }
     var isAppFocused: Bool { get }
+    func prepare()
+    func setPermissionChangeHandler(_ handler: NotificationPermissionHandler?)
+    func setBadge(_ count: UInt32) -> Bool
+    func setClickRetention(_ limit: Int) -> Int
     func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void)
     func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void)
     func post(_ notification: Notification) -> Bool
     func remove(ids: [String])
+    func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void)
+    func removeGroup(_ group: String)
     func setClickHandler(_ handler: (@Sendable (NotificationClick) -> Void)?)
     func bringToFront()
     func register(_ identity: NotificationIdentity) -> Result<Void, NotificationError>
@@ -89,6 +97,13 @@ public protocol NotificationBackend: Sendable {
 }
 
 public extension NotificationBackend {
+    func prepare() {}
+    func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) { completion([]) }
+    func removeGroup(_ group: String) {}
+    func setPermissionChangeHandler(_ handler: NotificationPermissionHandler?) {}
+    func setBadge(_ count: UInt32) -> Bool { false }
+    func setClickRetention(_ limit: Int) -> Int { 0 }
+
     func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
         completion(.unavailable)
     }
@@ -124,6 +139,10 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
         var available: Bool = true
         var appFocused: Bool = false
         var permissionOverride: NotificationPermission?
+        var permissionHandler: NotificationPermissionHandler?
+        var permission: NotificationPermission {
+            available ? permissionOverride ?? .allowed : .unavailable
+        }
         var requestPermissionResult: NotificationPermission?
         var requestPermissionCount: Int = 0
         var registeredIdentity: NotificationIdentity?
@@ -153,8 +172,28 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
         lock.withLock { $0.appFocused }
     }
 
+    public func setPermissionChangeHandler(_ handler: NotificationPermissionHandler?) {
+        let old = lock.withLock { state in
+            let old = state.permissionHandler
+            state.permissionHandler = handler
+            return old
+        }
+        withExtendedLifetime(old) {}
+    }
+
+    @discardableResult
+    private func updatePermission(_ update: (inout State) -> Void) -> NotificationPermission {
+        let (status, handler) = lock.withLock { state -> (NotificationPermission, NotificationPermissionHandler?) in
+            let old = state.permission
+            update(&state)
+            return (state.permission, old == state.permission ? nil : state.permissionHandler)
+        }
+        handler?(status)
+        return status
+    }
+
     public func setAvailable(_ available: Bool) {
-        lock.withLock { $0.available = available }
+        updatePermission { $0.available = available }
     }
 
     public func setAppFocused(_ focused: Bool) {
@@ -162,7 +201,7 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
     }
 
     public func setPermission(_ permission: NotificationPermission?) {
-        lock.withLock { $0.permissionOverride = permission }
+        updatePermission { $0.permissionOverride = permission }
     }
 
     public func setRequestPermissionResult(_ result: NotificationPermission?) {
@@ -174,22 +213,13 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
     }
 
     public func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
-        let status = lock.withLock { state -> NotificationPermission in
-            guard state.available else { return .unavailable }
-            return state.permissionOverride ?? .allowed
-        }
-        completion(status)
+        completion(lock.withLock { $0.permission })
     }
 
     public func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
-        let status = lock.withLock { state -> NotificationPermission in
+        let status = updatePermission { state in
             state.requestPermissionCount += 1
-            guard state.available else { return .unavailable }
-            if let result = state.requestPermissionResult {
-                state.permissionOverride = result
-                return result
-            }
-            return state.permissionOverride ?? .allowed
+            if state.available, let result = state.requestPermissionResult { state.permissionOverride = result }
         }
         completion(status)
     }
@@ -256,6 +286,25 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
         }
         handler?(click)
         return click
+    }
+
+    public func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) {
+        let snapshot = lock.withLock { state in
+            state.available ? state.activeNotifications.map(DeliveredNotification.init) : []
+        }
+        completion(snapshot)
+    }
+
+    public func removeGroup(_ group: String) {
+        guard !group.isEmpty else { return }
+        lock.withLock { state in
+            guard state.available else { return }
+            let ids = state.activeNotifications.compactMap { notification in
+                notification.group?.utf8.elementsEqual(group.utf8) == true ? notification.id : nil
+            }
+            state.removedIds.append(contentsOf: ids)
+            state.activeNotifications.removeAll { $0.group?.utf8.elementsEqual(group.utf8) == true }
+        }
     }
 
     public var activeNotifications: [Notification] {
@@ -327,6 +376,10 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
 /// Deterministic FNV-1a 64-bit category identifier for a list of actions.
 public enum NotificationCategoryHasher {
     public static func identifier(for actions: [NotificationAction]) -> String {
+        identifier(for: actions, buttonTag: "button", replyTag: "reply")
+    }
+
+    static func identifier(for actions: some Sequence<NotificationAction>, buttonTag: String, replyTag: String) -> String {
         var hash: UInt64 = 0xcbf29ce484222325
         let prime: UInt64 = 0x100000001b3
         func mix(_ string: String) {
@@ -340,11 +393,11 @@ public enum NotificationCategoryHasher {
         for action in actions {
             switch action {
             case .button(let id, let label):
-                mix("button")
+                mix(buttonTag)
                 mix(id)
                 mix(label)
             case .reply(let id, let placeholder, let label):
-                mix("reply")
+                mix(replyTag)
                 mix(id)
                 mix(placeholder)
                 mix(label)

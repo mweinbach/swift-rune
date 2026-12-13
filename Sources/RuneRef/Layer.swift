@@ -63,6 +63,7 @@ public enum OracleLayer: Sendable {
         var depth = 1
         var close = start + 1
         while close < end && depth > 0 {
+            guard primitives[close].params.count > 1 else { close += 1; continue }
             if primitives[close].params[1] == 8.0 {
                 depth += 1
             } else if primitives[close].params[1] == 9.0 {
@@ -104,6 +105,12 @@ public enum OracleLayer: Sendable {
 
     private static func unionBounds(_ a: inout [Float], _ b: [Float]) {
         if b[2] <= b[0] || b[3] <= b[1] {
+            return
+        }
+        // A marker with no declared extent contributes no pixels. Seeding a
+        // union with its origin would make distant layers cover the origin.
+        if a[2] <= a[0] || a[3] <= a[1] {
+            a = b
             return
         }
         a[0] = min(a[0], b[0])
@@ -197,7 +204,9 @@ public enum OracleLayer: Sendable {
         let turn: (Float, (Float, Float))? = p.turn.flatMap { t in
             t[0] != 0.0 ? (t[0], (t[1], t[2])) : nil
         }
-        let free = turn != nil || parent.free
+        let transform = p.layerTransform
+        let inverse = transform?.inverse
+        let free = transform != nil || turn != nil || parent.free
         let frame: [Float]
         if free {
             let outer: [Float] = if parent.free {
@@ -211,7 +220,9 @@ public enum OracleLayer: Sendable {
                 min(outer[2], p.clip[2]),
                 min(outer[3], p.clip[3]),
             ]
-            if let (angle, pivot) = turn, shown[2] > shown[0] && shown[3] > shown[1] {
+            if transform != nil {
+                frame = inverse?.bounds(shown) ?? [0, 0, 0, 0]
+            } else if let (angle, pivot) = turn, shown[2] > shown[0] && shown[3] > shown[1] {
                 frame = turnedBounds(shown, angle: -angle, pivot: pivot)
             } else {
                 frame = shown
@@ -295,7 +306,10 @@ public enum OracleLayer: Sendable {
         }
 
         let outer: [Float]
-        if let (angle, pivot) = turn, targetEdges[2] > targetEdges[0] && targetEdges[3] > targetEdges[1] {
+        if let transform {
+            outer = transform.bounds(targetEdges) ?? [0, 0, 0, 0]
+            if inverse == nil || outer[2] <= outer[0] || outer[3] <= outer[1] { visible = false }
+        } else if let (angle, pivot) = turn, targetEdges[2] > targetEdges[0] && targetEdges[3] > targetEdges[1] {
             outer = turnedBounds(targetEdges, angle: angle, pivot: pivot)
         } else {
             outer = targetEdges

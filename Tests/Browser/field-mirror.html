@@ -6,7 +6,7 @@
 <button id="outside">Outside Rune</button>
 <pre id="result">Running…</pre>
 <script type="module">
-import { mountRuneBrowser, mountRuneFields } from "../../Sources/Rune/Resources/Web/rune-web.mjs";
+import { mountRuneBrowser, mountRuneFields, isMac } from "../../Sources/Rune/Resources/Web/rune-web.mjs";
 
 const canvas = document.querySelector("#canvas");
 const outside = document.querySelector("#outside");
@@ -92,7 +92,58 @@ try {
     expect(insert.key === secure.key && insert.text === "private", "Secure insert did not reach its field");
     expect(password.value === "" && !events.some(event => event.kind === "edit"), "Secure content entered the ordinary mirror");
 
+    fields.sync({ ...secure, inputMode: "search", enterKeyHint: "done" });
+    expect(password.getAttribute("enterkeyhint") === "done", "Secure Return label was ignored");
+    fields.sync({ ...secure, inputMode: "search" });
+    expect(!password.hasAttribute("enterkeyhint"), "Secure search inherited a plain Return label");
+
+    const search = { ...mirror, base: 0, text: "a", anchor: 1, focus: 1, singleLine: true, inputMode: "search" };
+    fields.sync(search, true);
+    const input = document.activeElement;
+    expect(input.getAttribute("enterkeyhint") === "search", "Missing default search hint");
+    fields.sync({ ...search, enterKeyHint: "next" });
+    expect(input.getAttribute("enterkeyhint") === "next", "Search overrode explicit next hint");
+    events.length = 0;
+    const dictate = (field, value, type) => {
+        field.value = value;
+        field.setSelectionRange(value.length, value.length);
+        field.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: type}));
+    };
+    dictate(input, "ab", "insertReplacementText");
+    dictate(input, "ab🦦", "insertText");
+    const burst = events.filter(e => e.kind === "edit");
+    expect(burst.length === 2 && burst[0].expected === "a" && burst[0].text === "b"
+        && burst[1].expected === "ab" && burst[1].start === 2 && burst[1].text === "🦦"
+        && input.value === "ab🦦", "A burst diffed against a stale mirror");
+    for (const type of ["historyUndo", "historyRedo", "insertParagraph"]) {
+        const event = new InputEvent("beforeinput", {inputType: type, cancelable: true});
+        input.dispatchEvent(event);
+        const chord = lastEvent("key");
+        expect(event.defaultPrevented && chord.field && (type === "insertParagraph"
+            ? chord.key === "Enter" : chord.code === "KeyZ" && chord.cmd === isMac()
+                && chord.ctrl === !isMac() && chord.shift === (type === "historyRedo")), "Bad " + type);
+    }
+    fields.sync({ ...mirror, text: "a\r\nb", anchor: 4, focus: 4, enterKeyHint: "send" }, true);
+    expect(editor.getAttribute("enterkeyhint") === "send" && !input.hasAttribute("enterkeyhint"),
+        "The Return hint leaked to an inactive field");
+    events.length = 0;
+    dictate(editor, "a\nbc", "insertText");
+    dictate(editor, "a\nbcd", "insertText");
+    const crlf = lastEvent("edit");
+    expect(crlf.expected === "a\r\nbc" && crlf.start === 5 && crlf.end === 5 && crlf.focus === 6,
+        "Optimistic dictation lost CRLF offsets");
+    events.length = 0;
+    editor.dispatchEvent(new CompositionEvent("compositionstart", {data: ""}));
+    editor.dispatchEvent(new CompositionEvent("compositionupdate", {data: "か"}));
+    dictate(editor, "a\nbcdか", "insertCompositionText");
+    await tick();
+    expect(events.filter(e => e.kind === "preedit").length === 1, "Duplicate preedit after compositionupdate and input");
+    editor.dispatchEvent(new CompositionEvent("compositionend", {data: "か"}));
+    dictate(editor, "a\nbcdか", "insertFromComposition");
+    expect(events.filter(e => e.kind === "edit").length === 1, "Final Safari composition committed twice");
+
     fields.sync(null);
+    expect(!editor.hasAttribute("enterkeyhint"), "Clearing the field kept the Return label");
     expect(document.activeElement === canvas, "Clearing the active Rune field did not return focus to the canvas");
     fields.dispose();
     expect(!editor.isConnected && !password.isConnected, "Rune left native field nodes mounted after disposal");

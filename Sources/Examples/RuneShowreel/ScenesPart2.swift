@@ -1,6 +1,5 @@
 import Foundation
 import Rune
-import RuneFX
 import RuneMotion
 
 enum ShowreelScenesPart2 {
@@ -85,34 +84,17 @@ enum ShowreelScenesPart2 {
                 feats: ["Unlimited projects", "SSO and audit log", "Analytics", "Priority support"],
                 cta: "Contact us", pro: false, press: 0
             ).absolute(x: x0 + 2.0 * (268.0 + 22.0), y: y0))
-            .child(ShowreelGfx.fxLayerEl(
-                key: "pro-glow",
-                x: px, y: proY, w: 268, h: 318, radius: 20, bleed: 60,
-                fx: ShowreelGfx.glow(style: .neon, colorIndex: 13, intensity: 0.35 + 0.5 * hover + 0.8 * hit, radius: 22),
-                t: Float(t)
-            ))
+            .child(showreelEffect(.glow, [1, 13, 0.35 + 0.5 * hover + 0.8 * hit, 22]).key("pro-glow").traceByPosition()
+                .absolute(x: px, y: proY).size(268, 318).rounded(20))
             .child(pricingPlan(
                 name: "Pro", price: "$20", blurb: "For apps people use every day.",
                 feats: ["Unlimited projects", "Custom domains", "Team analytics", "Priority builds"],
                 cta: "Upgrade", pro: true, press: press
             ).absolute(x: px, y: proY))
-            .child(ShowreelGfx.fxLayerEl(
-                key: "pro-electric",
-                x: px, y: proY, w: 268, h: 318, radius: 20, bleed: 40,
-                fx: ShowreelGfx.electric(
-                    intensity: 0.5 + 0.7 * hover + 0.4 * hit,
-                    amplitude: t >= tap ? 6.0 : 0.0,
-                    charged: t < tap,
-                    colorIndex: 13
-                ),
-                t: Float(t)
-            ))
-            .child(ShowreelGfx.fxLayerEl(
-                key: "pro-sparkles",
-                x: px + 24, y: proY + 254, w: 220, h: 40, radius: 11, bleed: 60,
-                fx: ShowreelGfx.sparkles(burst: Float(tap + 0.05), count: 14, size: 10, colorIndex: 13),
-                t: Float(t)
-            ))
+            .child(showreelEffect(.electric, [0.5 + 0.7 * hover + 0.4 * hit, t >= tap ? 6 : 0, t >= tap ? 0 : 1, 13]).key("pro-electric").traceByPosition()
+                .absolute(x: px, y: proY).size(268, 318).rounded(20).effectBleed(40))
+            .child(showreelEffect(.sparkles, [Float(tap) + 0.05, 14, 10, 13]).key("pro-sparkles").traceByPosition()
+                .absolute(x: px + 24, y: proY + 254).size(220, 40).rounded(11).effectBleed(60))
             .child(ShowreelKit.pointerAt(
                 t,
                 start: (960, 560),
@@ -140,7 +122,7 @@ enum ShowreelScenesPart2 {
         let n = min(prompt.count, Int(max(0.0, (t - typeFrom) * typeRate)))
         let sent = t >= sendT
         let press = ShowreelKit.pressed(t, sendT)
-        let flare: Float = sent ? 1.6 * Float(exp(-(t - sendT) * 2.2)) : 0.0
+        let flare: Float = sent ? 1.6 * exp(-Float(t - sendT) * 2.2) : 0.0
         let drop = ShowreelKit.track(t, 0.0, [(sendT + 0.08, 1.0, ShowreelKit.sp(0.6, 0.12))])
         let cw: Float = 640.0
         let ch: Float = 128.0
@@ -186,12 +168,8 @@ enum ShowreelScenesPart2 {
                     .child(askChip("Liquid metal button", greet))
                     .child(askChip("Glass sidebar", greet))
             )
-            .child(ShowreelGfx.fxLayerEl(
-                key: "aura",
-                x: cx0, y: cy0, w: cw, h: ch, radius: 24, bleed: 70,
-                fx: ShowreelGfx.glow(style: .aura, colorIndex: 3, intensity: 1.0 + flare, radius: 22),
-                t: Float(t)
-            ))
+            .child(showreelEffect(.glow, [2, 3, 1.0 + flare, 22]).key("aura")
+                .absolute(x: cx0, y: cy0).size(cw, ch).rounded(24))
             .child(composer)
 
         if sent {
@@ -205,18 +183,14 @@ enum ShowreelScenesPart2 {
             )
 
             let r = ShowreelKit.ease(t, sendT + 0.4, 0.3)
-            let pulseSize = max(1, 10.0 * r)
+            let pulseSize = 10 * r
             var reply: El<ShowreelState> = col().key("reply").absolute(x: 160, y: 132).w(640).gap(12)
                 .child(
                     row().gap(10).itemsCenter()
                         .child(
                             el().size(pulseSize, pulseSize)
-                                .child(ShowreelGfx.fxLayerEl(
-                                    key: "think-pulse",
-                                    x: 0, y: 0, w: 10, h: 10, radius: 5, bleed: 16,
-                                    fx: ShowreelGfx.pulse(style: .breathe, colorIndex: 13, period: 1.2, reach: 10),
-                                    t: Float(t)
-                                ))
+                                .child(showreelEffect(.pulse, [1, 13, 1.2, 10]).key("think-pulse").traceByPosition()
+                                    .absolute(x: 0, y: 0).size(10, 10).rounded(5).effectBleed(16))
                                 .child(ShowreelKit.dot(0x54b3fd, 10).absolute(x: 0, y: 0))
                         )
                         .child(ShowreelKit.ta("Thinking", 14, 500, ShowreelKit.MUTED, r))
@@ -224,15 +198,11 @@ enum ShowreelScenesPart2 {
 
             for (i, w) in [Float(600), 540, 580, 360].enumerated() {
                 let k2 = ShowreelKit.ease(t, sendT + 0.55 + Double(i) * 0.12, 0.25)
-                let bw = max(1, w * (0.6 + 0.4 * k2))
+                let bw = w * (0.6 + 0.4 * k2)
                 reply = reply.child(
                     el().w(bw).h(12).rounded(6).bg(ShowreelKit.ca(0xffffff, 0.07 * k2))
-                        .child(ShowreelGfx.fxLayerEl(
-                            key: "reply-shimmer-\(i)",
-                            x: 0, y: 0, w: bw, h: 12, radius: 6, bleed: 0,
-                            fx: ShowreelGfx.shimmer(intensity: 0.35 * k2, period: 1.3, band: 60),
-                            t: Float(t)
-                        ))
+                        .child(showreelEffect(.shimmer, [0.35 * k2, 1.3, 60, 0]).key("reply-shimmer-\(i)").traceByPosition()
+                            .absolute(x: 0, y: 0).size(bw, 12).rounded(6))
                 )
             }
             root = root.child(reply)
@@ -277,41 +247,31 @@ enum ShowreelScenesPart2 {
             .child(spacer())
             .child(segRow)
 
-        var tileLayers: [FxLayer] = []
+        var root: El<ShowreelState> = el().w(ShowreelKit.W).h(ShowreelKit.H)
+            .bg(ShowreelKit.c(0x08080a)).child(header)
         for r in 0..<rows {
             for cc in 0..<cols {
                 let i = r * cols + cc
                 let press = shockTaps.filter { $0.1 == cc && $0.2 == r }.map { ShowreelKit.pressed(t, $0.0) }.max() ?? 0.0
-                let sc = 1.0 - 0.06 * press
-                let w = tw * sc
-                let h = th * sc
-                let x = gx + Float(cc) * (tw + gap) + (tw - w) * 0.5
-                let y = gy + Float(r) * (th + gap) + (th - h) * 0.5
-                let shape = FxShape.rounded(x: x, y: y, w: w, h: h, radius: 12)
-                tileLayers.append(ShowreelGfx.mesh(palette: i % 8, speed: 0.5, drift: 0.25).on(shape).at(Float(t)).seed(UInt32(i + 1)))
+                let x = gx + Float(cc) * (tw + gap)
+                let y = gy + Float(r) * (th + gap)
+                root = root.child(
+                    showreelEffect(.mesh, [Float(i % 8), 0.5, Float(i), 0.25])
+                        .key("tile-\(i)").absolute(x: x, y: y).size(tw, th)
+                        .rounded(12).scale(1 - 0.06 * press)
+                )
             }
         }
 
-        var root: El<ShowreelState> = el().w(ShowreelKit.W).h(ShowreelKit.H).bg(ShowreelKit.c(0x08080a))
-            .child(ShowreelGfx.fxCanvas(key: "shock-tiles", layers: tileLayers))
-            .child(header)
-
-        // Subtle ripple rings at tap points during shockwave expansion
-        for (tp, cc, r) in shockTaps where t >= tp {
-            let elapsed = Float(t - tp)
-            if elapsed < 1.1 {
-                let p = elapsed / 1.1
-                let cx = gx + Float(cc) * (tw + gap) + tw / 2.0
-                let cy = gy + Float(r) * (th + gap) + th / 2.0
-                let rad = 20.0 + p * 520.0
-                root = root.child(
-                    el().key("ring-\(cc)-\(r)")
-                        .absolute(x: cx - rad, y: cy - rad)
-                        .size(rad * 2, rad * 2)
-                        .rounded(rad)
-                        .border(2.0 * (1.0 - p), ShowreelKit.ca(0xffffff, 0.35 * (1.0 - p)))
-                )
-            }
+        // Keep the backdrops outside any entry fade, including while idle.
+        for (tp, cc, r) in shockTaps {
+            let x = gx + Float(cc) * (tw + gap) + tw / 2
+            let y = gy + Float(r) * (th + gap) + th / 2
+            root = root.child(
+                showreelEffect(.shock, [x, y, Float(tp) + 0.03, 22])
+                    .key("shock-\(cc)-\(r)").effectBackdrop(true)
+                    .absolute(x: 0, y: 0).size(ShowreelKit.W, ShowreelKit.H)
+            )
         }
 
         let path = shockTaps.map { tp, cc, r in

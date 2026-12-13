@@ -99,7 +99,7 @@ private func switchControl(
         .justifyBetween()
         .rounded(Tok.Radius.MD)
         .bg(t.card)
-        .border(1, t.cardBorder)
+        .outline(width: 1, offset: 0, color: t.cardBorder)
         .role(.switchControl)
         .label(label)
         .onClick(flip)
@@ -121,7 +121,7 @@ private func devicesListView(_ s: PlaygroundPrefsState, _ cx: inout Cx<Playgroun
         .wFull()
         .rounded(Tok.Radius.MD)
         .bg(t.card)
-        .border(1, t.cardBorder)
+        .outline(width: 1, offset: 0, color: t.cardBorder)
     for (i, name) in s.devices.enumerated() {
         var entry: El<PlaygroundPrefsState> = col().key("device-\(i)").wFull()
         if i > 0 {
@@ -247,7 +247,7 @@ private func uploadView(_ u: PlaygroundPrefsState, _ cx: inout Cx<PlaygroundPref
                 .hover(t.hover)
                 .role(.button)
                 .label(label)
-                .onClick { state, tx in
+                .onPress { state, tx in
                     if state.uploadProgress == 100 { state.uploadProgress = 0 }
                     state.uploadRunning.toggle()
                     tx.wakeAfter(0.0)
@@ -275,6 +275,21 @@ private func toastView(_ s: PlaygroundPrefsState, _ cx: inout Cx<PlaygroundPrefs
                 .child(el().square(8).rounded(4).bg(Tok.accent(s.toastFailed ? 3 : 4, dark: cx.systemDark)))
                 .child(text(s.toastMessage).font(Tok.Typography.body).color(t.text))
         )
+}
+
+private func syncToastStory() -> Story<PlaygroundPrefsState> {
+    let overlay = OverlaySpec(
+        name: "Sync toast", size: Vec2(320, 64), margin: 12,
+        makeState: { PlaygroundPrefsState() }, view: toastView
+    )
+    func fail(_ state: inout PlaygroundPrefsState) {
+        state.toastMessage = "Sync failed, retrying"
+        state.toastFailed = true
+    }
+    return Story.overlay("Toasts/Sync toast", overlay)
+        .trigger("e", "Fail") { state, _ in fail(&state) }
+        .variant("Synced") { _ in }
+        .variant("Failed", fail)
 }
 
 private func deviceCountSide(_ s: PlaygroundPrefsState, _ cx: inout Cx<PlaygroundPrefsState>) -> El<PlaygroundPrefsState> {
@@ -552,7 +567,7 @@ public func runtimeFontView(_ s: RuntimeFontDemo, _ cx: inout Cx<RuntimeFontDemo
                         .role(.button)
                         .label("Register font bytes")
                         .focusable(true)
-                        .onClick { state, tx in
+                        .onPress { state, tx in
                             let data = bundledIBMPlexMonoData()
                             let registered = tx.addFont(data)
                             if !registered.isEmpty {
@@ -1019,7 +1034,7 @@ public func inspectorView(_ s: ElementInspector, _ cx: inout Cx<ElementInspector
                                 .description("Reads presented ElementInfo list")
                                 .focusable(true)
                                 .child(text("Inspect frame").font(Tok.Typography.label).color(t.text))
-                                .onClick { _, tx in
+                                .onPress { _, tx in
                                     tx.readElements { (state: inout ElementInspector, elements: [ElementInfo], _) in
                                         state.capture(elements)
                                     }
@@ -1165,7 +1180,7 @@ public func focusCardView(_ s: FocusCard, _ cx: inout Cx<FocusCard>) -> El<Focus
                         .role(.button)
                         .label("Blur")
                         .focusable(true)
-                        .onClick { _, tx in tx.blur() }
+                        .onPress { _, tx in tx.blur() }
                         .child(text("Blur").font(Tok.Typography.label).color(t.text))
                 )
                 .child(text(status).key("focus-status").font(Tok.Typography.label).color(t.textSecondary))
@@ -1259,6 +1274,7 @@ public enum RunePlaygroundApp {
             )
             .story(scrollAnchorStory())
             .story(virtualItemsStory())
+            .story(liveTailStory())
             .story(scaleReadoutStory())
             .story(
                 PlaygroundStory(
@@ -1288,22 +1304,7 @@ public enum RunePlaygroundApp {
             }
             .variant("Progress/Upload", name: "From the start") { _ in }
             .variant("Progress/Upload", name: "Half done") { $0.uploadProgress = 48 }
-            .story(
-                PlaygroundStory(
-                    path: "Toasts/Sync toast",
-                    makeState: { PlaygroundPrefsState() },
-                    view: { s, _, cx in toastView(s, &cx) }
-                )
-            )
-            .trigger("Toasts/Sync toast", key: "e", label: "Fail") { s, _ in
-                s.toastMessage = "Sync failed, retrying"
-                s.toastFailed = true
-            }
-            .variant("Toasts/Sync toast", name: "Synced") { _ in }
-            .variant("Toasts/Sync toast", name: "Failed") { s in
-                s.toastMessage = "Sync failed, retrying"
-                s.toastFailed = true
-            }
+            .story(syncToastStory())
             .story(hoverPressStory())
             .story(anyPressStory())
             .story(pointerLockStory())

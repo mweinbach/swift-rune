@@ -1,10 +1,29 @@
 import Foundation
+import RunePerf
 
 // MARK: - Shaper-Verified Tabular-Digit Template Fast Path (crates/rune-text/src/layout/tabular.rs + tables.rs)
 
 /// OpenType / AAT table inspection verifying fail-closed that a font has no digit kerning,
 /// contextual digit substitution, or mixed-digit ligatures (`tabular/tables.rs`).
 public enum TabularTableVerifier: Sendable {
+    /// OpenType defaults for a single LTR Latin/Common run. Apply the family
+    /// settings first and the same final code-ligature exclusions as shaping.
+    static func activeFeatureTags(style: TextStyle, defaults: [FontFeature]) -> Set<String> {
+        var tags: Set<String> = [
+            "abvm", "blwm", "calt", "ccmp", "clig", "curs", "dist", "kern", "liga", "locl",
+            "ltra", "ltrm", "mark", "mkmk", "rand", "rclt", "rlig", "rvrn"
+        ]
+        func apply(_ list: [FontFeature]) {
+            for item in list where item.isValid {
+                if item.value == 0 { tags.remove(item.tag) }
+                else { tags.insert(item.tag) }
+            }
+        }
+        apply(defaults)
+        apply(SpanStyle.parseCSSFeatures(style.shapingFeatures(monospace: style.family.isMonospace)))
+        return tags
+    }
+
     private static func readU16BE(_ data: [UInt8], at offset: Int) -> UInt16? {
         guard offset >= 0, offset + 2 <= data.count else { return nil }
         return (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
@@ -103,7 +122,7 @@ public enum TabularTableVerifier: Sendable {
     }
 }
 
-/// Exact collision-free cache key for `TabularCache`: digit mask + every `TextStyle` field + scale.
+/// A tabular template is specific to its digit mask, style, scale and chosen family features.
 public struct TabularKey: Sendable, Hashable {
     public let mask: [UInt8]
     public let sizeBits: UInt32
@@ -117,10 +136,18 @@ public struct TabularKey: Sendable, Hashable {
     public let opticalSize: OpticalSize
     public let fontSmoothing: FontSmoothing
     public let scaleBits: UInt32
+    // Include direction, spacing, line policy and other shaping controls
+    // even when two styles share the same face and size.
+    private let style: TextStyle
+    private let familyFeaturesHash: UInt64
 
     /// Builds a `TabularKey` when `text` is printable ASCII (`0x20...0x7E`), non-empty,
     /// `<= TabularCache.maxTabularLen`, contains at least one ASCII digit, and `scale > 0`.
     public static func from(text: String, style: TextStyle, scale: Float) -> TabularKey? {
+        from(text: text, style: style, scale: scale, familyFeaturesHash: 0)
+    }
+
+    static func from(text: String, style: TextStyle, scale: Float, familyFeaturesHash: UInt64) -> TabularKey? {
         let bytes = Array(text.utf8)
         guard !bytes.isEmpty, bytes.count <= TabularCache.maxTabularLen,
               scale.isFinite, scale > 0 else {
@@ -151,7 +178,8 @@ public struct TabularKey: Sendable, Hashable {
             variations: style.variations,
             opticalSize: style.opticalSize,
             fontSmoothing: style.fontSmoothing,
-            scaleBits: scale.bitPattern
+            scaleBits: scale.bitPattern,
+            style: style, familyFeaturesHash: familyFeaturesHash
         )
     }
 }
@@ -221,16 +249,24 @@ public struct TabularGlyphs: @unchecked Sendable {
     @discardableResult
     public mutating func updateIfSameTemplate(_ candidate: TabularTemplate, text: String) -> Bool {
         guard template === candidate else { return false }
-        let bytes = Array(text.utf8)
-        guard bytes.count == template.mask.count else { return false }
-        var nextDigits: [UInt8] = []
-        nextDigits.reserveCapacity(template.digitPositions.count)
-        for pos in template.digitPositions {
-            let idx = Int(pos)
-            guard idx < bytes.count, bytes[idx] >= 0x30, bytes[idx] <= 0x39 else { return false }
-            nextDigits.append(bytes[idx] &- 0x30)
+        guard text.utf8.count == template.mask.count,
+              digits.count == template.digitPositions.count else { return false }
+        // Validate before mutating. A rejected value must leave the old
+        // slot and its replay identity intact.
+        for (literal, byte) in zip(template.mask, text.utf8) {
+            if literal == 0x30 {
+                guard (0x30...0x39).contains(byte) else { return false }
+            } else if byte != literal { return false }
         }
-        digits = nextDigits
+        var bytes = text
+        let valid = bytes.withUTF8 { raw in
+            guard template.digitPositions.allSatisfy({ raw.indices.contains(Int($0)) }) else { return false }
+            for (offset, pos) in template.digitPositions.enumerated() {
+                digits[offset] = raw[Int(pos)] &- 0x30
+            }
+            return true
+        }
+        guard valid else { return false }
         valueID = Self.allocateValueID()
         return true
     }
@@ -247,8 +283,8 @@ public struct TabularGlyphs: @unchecked Sendable {
 /// Bounded cache of shaper-verified tabular-digit templates (`rune_text::layout::tabular::TabularCache`).
 public final class TabularCache: @unchecked Sendable {
     public static let maxTabularLen = 64
-    public static let maxTabularTemplates = 256
-    public static let maxTabularBytes = 2 * 1024 * 1024
+    public static let maxTabularTemplates = 128
+    public static let maxTabularBytes = 1 << 20
 
     /// 102-byte order-2 De Bruijn sequence over ASCII `'0'...'9'` covering all 100 ordered digit pairs.
     public static let deBruijnDigits =
@@ -276,16 +312,30 @@ public final class TabularCache: @unchecked Sendable {
     private var entries: [TabularKey: CacheEntry] = [:]
     private var totalBytes: Int = 0
     private var tick: UInt64 = 0
+    private let lease = MemoryLease.empty(gauge: TextMemory.caches)
 
     public init() {}
 
     public var count: Int { lock.withLock { entries.count } }
     public var bytes: Int { lock.withLock { totalBytes } }
 
+    internal var gaugeBytes: Int { Int(lease.bytes) }
+    internal var capacity: Int { lock.withLock { entries.capacity } }
+
     public func clear() {
         lock.withLock {
-            entries.removeAll()
+            entries.removeAll(keepingCapacity: true)
             totalBytes = 0
+            lease.set(0)
+        }
+    }
+
+    /// A hidden window releases even the map's reserved storage.
+    public func release() {
+        lock.withLock {
+            entries = [:]
+            totalBytes = 0
+            lease.set(0)
         }
     }
 
@@ -298,8 +348,17 @@ public final class TabularCache: @unchecked Sendable {
         scale: Float,
         textSystem: TextSystem
     ) -> TabularGlyphs? {
+        var slot: TabularGlyphs?
+        textSystem.syncGlobalFamiliesIfNeeded()
+        return lookupOrVerify(text: text, style: style, scale: scale, textSystem: textSystem, slot: &slot)
+    }
+
+    fileprivate func lookupOrVerify(
+        text: String, style: TextStyle, scale: Float, textSystem: TextSystem, slot: inout TabularGlyphs?
+    ) -> TabularGlyphs? {
         guard style.isTabularNums || style.family.isMonospace else { return nil }
-        guard let key = TabularKey.from(text: text, style: style, scale: scale) else { return nil }
+        guard let key = TabularKey.from(text: text, style: style, scale: scale,
+                                        familyFeaturesHash: textSystem.familyFeaturesHash) else { return nil }
         let bytes = Array(text.utf8)
 
         enum Action {
@@ -331,6 +390,7 @@ public final class TabularCache: @unchecked Sendable {
 
         switch action {
         case .hit(let tpl):
+            if slot?.updateIfSameTemplate(tpl, text: text) == true { return slot }
             return tpl.instantiate(for: text)
         case .skip:
             return nil
@@ -340,7 +400,7 @@ public final class TabularCache: @unchecked Sendable {
             return nil
         case .verify(let firstWidthBits):
             let shaped = textSystem.shape(text: text, style: style, maxWidth: nil, pixelScale: scale, emitGlyphs: false)
-            if abs(Float(bitPattern: firstWidthBits) - shaped.size.x) > 0.001 {
+            if firstWidthBits != shaped.size.x.bitPattern {
                 insert(key: key, state: .ineligible)
                 return nil
             }
@@ -367,6 +427,7 @@ public final class TabularCache: @unchecked Sendable {
                     totalBytes = max(0, totalBytes - removed.state.byteCost)
                 }
             }
+            lease.set(Int64(totalBytes))
         }
     }
 
@@ -378,6 +439,14 @@ public final class TabularCache: @unchecked Sendable {
         scale: Float,
         textSystem: TextSystem
     ) -> TabularTemplate? {
+        // Uniform fills and the pair probe below cannot certify substitutions
+        // spanning an arbitrary numerator/denominator or discretionary ligature.
+        // Keep those runs on the native shaper, including family opt-ins.
+        let map = textSystem.familyFeaturesMap
+        let defaults = !map.isEmpty ? textSystem.resolvedFamily(for: style.family).map { map.defaults(for: $0) } ?? [] : []
+        let active = TabularTableVerifier.activeFeatureTags(style: style, defaults: defaults)
+        guard !active.contains("dlig"), (!active.contains("frac") && !active.contains("afrc")) ||
+              !key.mask.contains(0x2F) else { return nil }
         var digitPositions: [UInt8] = []
         var hasAdjacentDigits = false
         for (i, b) in key.mask.enumerated() where b == 0x30 {
@@ -404,8 +473,8 @@ public final class TabularCache: @unchecked Sendable {
         for d in 1..<10 {
             let f = fills[d]
             guard f.lineCount == 1,
-                  abs(f.size.x - base.size.x) <= 0.001,
-                  abs(f.size.y - base.size.y) <= 0.001,
+                  f.size == base.size,
+                  f.lineBaselinesPx == base.lineBaselinesPx,
                   f.glyphs.count == base.glyphs.count else {
                 return nil
             }
@@ -429,7 +498,7 @@ public final class TabularCache: @unchecked Sendable {
                 emitGlyphs: false
             )
             guard dbShaped.lineCount == 1,
-                  abs(dbShaped.size.x - zeroShaped.size.x) <= 0.01 else {
+                  dbShaped.size == zeroShaped.size else {
                 return nil
             }
         }
@@ -459,5 +528,31 @@ public final class TabularCache: @unchecked Sendable {
             digitPositions: digitPositions,
             digitGlyphs: digitGlyphs
         )
+    }
+}
+
+extension TextSystem {
+    public var tabularTemplateCount: Int { tabularCache.count }
+    public var tabularTemplateBytes: Int { tabularCache.bytes }
+
+    /// A verified digit mask shares layout geometry. The associated slot
+    /// carries the displayed digits independently of the template text.
+    public func layoutLiveTabular(
+        _ text: String, style: TextStyle, scale: Float
+    ) -> (layout: ShapedText, glyphs: TabularGlyphs?) {
+        var slot: TabularGlyphs?
+        let layout = layoutLiveTabularInto(text, style: style, scale: scale, slot: &slot)
+        return (layout, slot)
+    }
+
+    public func layoutLiveTabularInto(
+        _ text: String, style: TextStyle, scale: Float, slot: inout TabularGlyphs?
+    ) -> ShapedText {
+        syncGlobalFamiliesIfNeeded()
+        let current = tabularCache.lookupOrVerify(text: text, style: style, scale: scale,
+                                                  textSystem: self, slot: &slot)
+        slot = current
+        if let current { return current.template.layout }
+        return shape(text: text, style: style, maxWidth: nil, pixelScale: scale, emitGlyphs: false)
     }
 }

@@ -379,7 +379,6 @@ public enum RuneTreeSwapApp {
 
             _ = takeFramePhases()
             rt.state.counter.built = 0
-            let entriesBefore = rt.textSystem.glyphAtlas.cachedEntryCount
             let alloc0 = ProcessCountingAllocator.shared.threadAllocations()
             let cpu0 = threadCpuMs()
             let t0 = ContinuousClock.now
@@ -390,14 +389,14 @@ public enum RuneTreeSwapApp {
             let frameMs = ms(t0.duration(to: .now))
             let allocations = Double(ProcessCountingAllocator.shared.threadAllocations() &- alloc0)
             let phases = takeFramePhases()
+            // drawSubmit drives a second render pass. Capture the swap frame before it.
+            let frame = rt.stats
 
             let enc0 = ContinuousClock.now
             let sub = drawSubmit(rt, at: now)
             let encodeMs = ms(enc0.duration(to: .now))
             sub.wait()
 
-            let shaped = Double(max(0, rt.textSystem.glyphAtlas.cachedEntryCount - entriesBefore))
-            let layoutNodes = Double(rt.elements().count)
             let built = Double(rt.state.counter.built)
             let mountedNow = Double(mountedCount(rt))
             let (tailCpu, tailFrames) = settle(rt, now: &now)
@@ -411,7 +410,7 @@ public enum RuneTreeSwapApp {
             return [
                 cpu, frameMs, encodeMs,
                 phase(.view), phase(.commit), phase(.layout), phase(.text), phase(.paint), phase(.apply),
-                shaped, layoutNodes, allocations, tailCpu, Double(tailFrames),
+                Double(frame.shaped), Double(frame.layoutNodes), allocations, tailCpu, Double(tailFrames),
                 built, mountedNow, settledCount,
             ]
         }

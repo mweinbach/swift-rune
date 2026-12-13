@@ -22,12 +22,18 @@ static inline int rune_gpu_prefix(const char *s, const char *prefix) {
 
 static inline int rune_gpu_by_name(const struct RuneGPUAdapter *a, int count, const char *wanted) {
     if (!wanted) return -1;
+    int first = -1;
     for (int i = 0; i < count; i++) {
         if (!a[i].usable || !a[i].name) continue;
         const char *p = a[i].name;
-        do { if (rune_gpu_prefix(p, wanted)) return i; } while (*p++);
+        do {
+            if (!rune_gpu_prefix(p, wanted)) continue;
+            if (a[i].vulkan) return i;
+            if (first < 0) first = i;
+            break;
+        } while (*p++);
     }
-    return -1;
+    return first;
 }
 
 static inline int rune_gpu_shows(const char *compositor, const char *adapter) {
@@ -52,10 +58,12 @@ static inline int rune_gpu_by_display(const struct RuneGPUAdapter *a, int count,
 }
 
 static inline int rune_gpu_by_power(const struct RuneGPUAdapter *a, int count, int high) {
-    int best = -1, bestRank = 5;
+    int best = -1, bestRank = 32;
     for (int i = 0; i < count; i++) {
         int rank = a[i].power;
         if (high && rank <= RuneGPUDiscrete) rank = 1 - rank;
+        /* Prefer hardware, then the native backend, then the requested power class. */
+        rank += 16 * (a[i].power == RuneGPUCPU) + 8 * !a[i].vulkan;
         if (a[i].usable && rank < bestRank) { best = i; bestRank = rank; }
     }
     return best;

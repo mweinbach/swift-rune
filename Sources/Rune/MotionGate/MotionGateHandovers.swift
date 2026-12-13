@@ -1,4 +1,8 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
+import RuneMotion
 
 // MARK: - Handover & Scroll Sample Types (`motion_gate/check/handovers.rs`, `check/scroll.rs`)
 
@@ -52,6 +56,16 @@ internal enum MotionGateHandovers {
         var births: Set<FrameTrack> = []
     }
 
+    @inline(never)
+    private static func mismatch(
+        _ h: MotionGateHandover, _ detail: String, out: inout [MotionGateFinding]
+    ) {
+        out.append(MotionGateFinding(
+            kind: "bad-handover", element: motionGateShort(h.from), frame: h.frame,
+            detail: "matched handover to \(motionGateShort(h.to)): \(detail)"
+        ))
+    }
+
     static func check(_ rec: MotionGateRecording, out: inout [MotionGateFinding]) -> Paired {
         var paired = Paired()
         let rectTol = motionGateRule("bad-handover")
@@ -60,66 +74,39 @@ internal enum MotionGateHandovers {
             if k <= rec.start || k == 0 {
                 continue
             }
-            let fromName = motionGateShort(h.from)
-            let toName = motionGateShort(h.to)
-
             guard let fi = rec.index[h.from], let src = rec.tracks[fi].at(k - 1) else {
-                out.append(MotionGateFinding(
-                    kind: "bad-handover",
-                    element: fromName,
-                    frame: k,
-                    detail: "matched handover to \(toName): source was not mounted on frame \(k - 1)"
-                ))
+                mismatch(h, "source was not mounted on frame \(k - 1)", out: &out)
                 continue
             }
             if rec.tracks[fi].at(k) != nil {
-                out.append(MotionGateFinding(
-                    kind: "bad-handover",
-                    element: fromName,
-                    frame: k,
-                    detail: "matched handover to \(toName): source did not unmount on frame \(k)"
-                ))
+                mismatch(h, "source did not unmount on frame \(k)", out: &out)
                 continue
             }
-
             guard let ti = rec.index[h.to] else {
-                out.append(MotionGateFinding(
-                    kind: "bad-handover",
-                    element: fromName,
-                    frame: k,
-                    detail: "matched handover to \(toName): target never mounted"
-                ))
+                mismatch(h, "target never mounted", out: &out)
                 continue
             }
             if rec.tracks[ti].at(k - 1) != nil {
-                out.append(MotionGateFinding(
-                    kind: "bad-handover",
-                    element: fromName,
-                    frame: k,
-                    detail: "matched handover to \(toName): target was already mounted before frame \(k)"
-                ))
+                mismatch(h, "target was already mounted before frame \(k)", out: &out)
                 continue
             }
             guard let dst = rec.tracks[ti].at(k) else {
-                let late = rec.tracks[ti].frames.first(where: { $0.0 > k })?.0
-                let detail: String
-                if let born = late {
-                    detail = "matched handover to \(toName): target arrived \(born - k) frame(s) late (frame \(born) instead of \(k))"
+                if let born = rec.tracks[ti].frames.first(where: { $0.0 > k })?.0 {
+                    mismatch(h, "target arrived \(born - k) frame(s) late (frame \(born) instead of \(k))", out: &out)
                 } else {
-                    detail = "matched handover to \(toName): target did not mount on frame \(k)"
+                    mismatch(h, "target did not mount on frame \(k)", out: &out)
                 }
-                out.append(MotionGateFinding(kind: "bad-handover", element: fromName, frame: k, detail: detail))
                 continue
             }
 
-            var vel: [Float] = [0, 0, 0, 0]
+            var vel = SIMD4<Float>.zero
             if k >= 2, let prev = rec.tracks[fi].at(k - 2) {
-                let candidate: [Float] = (0..<4).map { src.rect[$0] - prev.rect[$0] }
-                if candidate.contains(where: { abs($0) > 0.5 }) {
-                    vel = candidate
-                }
+                var candidate = SIMD4<Float>.zero
+                for i in 0..<4 { candidate[i] = src.rect[i] - prev.rect[i] }
+                if (0..<4).contains(where: { abs(candidate[$0]) > 0.5 }) { vel = candidate }
             }
-            let expected: [Float] = (0..<4).map { src.rect[$0] + vel[$0] }
+            var expected = vel
+            for i in 0..<4 { expected[i] += src.rect[i] }
             let next = rec.tracks[ti].at(k + 1)
             var worst: Float = 0.0
             for a in 0..<4 {
@@ -136,27 +123,15 @@ internal enum MotionGateHandovers {
                 }
             }
             if worst > 0.0 {
-                out.append(MotionGateFinding(
-                    kind: "bad-handover",
-                    element: fromName,
-                    frame: k,
-                    detail: String(
-                        format: "matched handover to %@: target jumped %.1f pt from (%.0f,%.0f %.0f×%.0f) to (%.0f,%.0f %.0f×%.0f)",
-                        toName, worst,
-                        expected[0], expected[1], expected[2], expected[3],
-                        dst.rect[0], dst.rect[1], dst.rect[2], dst.rect[3]
-                    )
-                ))
+                mismatch(h, String(
+                    format: "target jumped %.1f pt from (%.0f,%.0f %.0f×%.0f) to (%.0f,%.0f %.0f×%.0f)", worst,
+                    expected[0], expected[1], expected[2], expected[3],
+                    dst.rect[0], dst.rect[1], dst.rect[2], dst.rect[3]
+                ), out: &out)
                 continue
             }
-
             if abs(dst.op - src.op) > opacityTol {
-                out.append(MotionGateFinding(
-                    kind: "bad-handover",
-                    element: fromName,
-                    frame: k,
-                    detail: String(format: "matched handover to %@: opacity jumped %.2f → %.2f", toName, src.op, dst.op)
-                ))
+                mismatch(h, String(format: "opacity jumped %.2f → %.2f", src.op, dst.op), out: &out)
                 continue
             }
 
@@ -171,6 +146,46 @@ internal enum MotionGateHandovers {
 
 internal enum MotionGateExcursion {
     static let windowSeconds: Double = 2.0
+
+    private static func centerY(_ s: MotionGateSnap) -> Float { s.rect[1] + s.rect[3] * 0.5 }
+
+    // When a centered icon rotates, both sides of its bounding box can grow
+    // and shrink without an actual reversal in either direction.
+    static func centeredRotation(_ segment: [(Int, MotionGateSnap)]) -> Bool {
+        guard let first = segment.first?.1, let last = segment.last?.1 else { return false }
+        let (w0, h0) = (first.rect[2], first.rect[3])
+        let (w1, h1) = (last.rect[2], last.rect[3])
+        guard w0 > 0, h0 > 0, w1 > 0, h1 > 0 else { return false }
+        let diagonal = min(hypot(w0, h0), hypot(w1, h1))
+        var (minScale, maxScale) = (first.scale, first.scale)
+        var (minW, maxW) = (w0, w0)
+        var (minH, maxH) = (h0, h0)
+        func center(_ s: MotionGateSnap) -> Vec2 {
+            Vec2(s.rect[0] + s.rect[2] * 0.5 + (s.scrolled.first ?? 0),
+                 centerY(s) + (s.scrolled.count > 1 ? s.scrolled[1] : 0))
+        }
+        let start = center(first)
+        var prev = start
+        var travel = Vec2.zero
+        for (_, s) in segment.dropFirst() {
+            minScale = min(minScale, s.scale)
+            maxScale = max(maxScale, s.scale)
+            minW = min(minW, s.rect[2])
+            maxW = max(maxW, s.rect[2])
+            minH = min(minH, s.rect[3])
+            maxH = max(maxH, s.rect[3])
+            let next = center(s)
+            travel.x += abs(next.x - prev.x)
+            travel.y += abs(next.y - prev.y)
+            prev = next
+        }
+        guard maxScale - minScale <= 0.01,
+              travel.x - abs(prev.x - start.x) <= 0.5,
+              travel.y - abs(prev.y - start.y) <= 0.5 else { return false }
+        return minW >= min(w0, w1) - 0.25 && minH >= min(h0, h1) - 0.25
+            && maxW > max(w0, w1) + 0.5 && maxH > max(h0, h1) + 0.5
+            && maxW <= diagonal + 0.5 && maxH <= diagonal + 0.5
+    }
 
     static func maxTrackExcursion(_ rec: MotionGateRecording, _ t: MotionGateTrack) -> (Float, Int, Int)? {
         let fs = t.frames
@@ -213,8 +228,8 @@ internal enum MotionGateExcursion {
                     let s1 = fs[segStart + idx].1
                     let sc0 = s0.scrolled.count > 1 ? s0.scrolled[1] : 0
                     let sc1 = s1.scrolled.count > 1 ? s1.scrolled[1] : 0
-                    tvScr[idx] = tvScr[idx - 1] + abs(s1.rect[1] - s0.rect[1])
-                    tvOwn[idx] = tvOwn[idx - 1] + abs((s1.rect[1] + sc1) - (s0.rect[1] + sc0))
+                    tvScr[idx] = tvScr[idx - 1] + abs(centerY(s1) - centerY(s0))
+                    tvOwn[idx] = tvOwn[idx - 1] + abs((centerY(s1) + sc1) - (centerY(s0) + sc0))
                     tvSc[idx] = tvSc[idx - 1] + abs(sc1 - sc0)
                 }
                 var a = 0
@@ -229,8 +244,8 @@ internal enum MotionGateExcursion {
                         let sb = fs[segStart + b].1
                         let sca = sa.scrolled.count > 1 ? sa.scrolled[1] : 0
                         let scb = sb.scrolled.count > 1 ? sb.scrolled[1] : 0
-                        let excScr = max(0.0, (tvScr[b] - tvScr[a]) - abs(sb.rect[1] - sa.rect[1]))
-                        let excOwn = max(0.0, (tvOwn[b] - tvOwn[a]) - abs((sb.rect[1] + scb) - (sa.rect[1] + sca)))
+                        let excScr = max(0.0, (tvScr[b] - tvScr[a]) - abs(centerY(sb) - centerY(sa)))
+                        let excOwn = max(0.0, (tvOwn[b] - tvOwn[a]) - abs((centerY(sb) + scb) - (centerY(sa) + sca)))
                         let excSc = max(0.0, (tvSc[b] - tvSc[a]) - abs(scb - sca))
                         let exc = (excOwn > 0.05 || excSc > 0.05) ? excScr : 0.0
                         if best == nil || exc > best!.0 {
@@ -524,6 +539,7 @@ internal enum MotionGateScroll {
             var prevRun: (dir: Float, travel: Float, end: Int)? = nil
             var curDir: Float = 0
             var curTravel: Float = 0
+            var lastMotionFrame = 0
 
             for idx in 1..<samples.count {
                 let (k0, prev) = samples[idx - 1]
@@ -537,6 +553,7 @@ internal enum MotionGateScroll {
                     prevRun = nil
                     curDir = 0
                     curTravel = 0
+                    lastMotionFrame = 0
                     continue
                 }
                 let dMax = cur.maxY - prev.maxY
@@ -568,11 +585,14 @@ internal enum MotionGateScroll {
                         curTravel += abs(dOff)
                     } else {
                         if curTravel >= flipPt {
-                            prevRun = (curDir, curTravel, k0)
+                            prevRun = (curDir, curTravel, lastMotionFrame)
                         }
                         curDir = sgn
                         curTravel = abs(dOff)
                     }
+                    // Count idle time between runs. Only a short reversal
+                    // constitutes a fight with the pinned scroll controller.
+                    lastMotionFrame = k1
                     if curTravel >= flipPt,
                        let pr = prevRun,
                        pr.dir != curDir,
@@ -671,8 +691,8 @@ internal enum MotionGateTransientDwell {
                             frame: k0,
                             detail: String(
                                 format: "\"%@\" changed to \"%@\" after %.0f ms (< 120 ms)",
-                                String(old.prefix(32)),
-                                String(new.prefix(32)),
+                                motionGateHead(old, 32),
+                                motionGateHead(new, 32),
                                 Double(k1 - k0) / hz * 1000.0
                             )
                         ))

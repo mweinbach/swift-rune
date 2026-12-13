@@ -781,6 +781,44 @@ struct InteractionPerfParityWaveETests {
         #endif
     }
 
+    @Test("Modified activations outrank press-state observations in one frame")
+    func pressingAndModifiedPressReports() async {
+        #if os(macOS) || os(Linux) || os(Windows)
+        await #expect(processExitsWith: .success) { Self.checkPressingAndModifiedPressReports() }
+        #else
+        Self.checkPressingAndModifiedPressReports()
+        #endif
+    }
+
+    private static func checkPressingAndModifiedPressReports() {
+        Self.resetAll()
+        defer { Self.resetAll() }
+        InteractionGate.forceOnForTesting = true
+        let rt = Runtime(state: [String](), viewport: Vec2(200, 100), pixelScale: 1) { _, _ in
+            el().key("open").size(80, 40)
+                .onPress { $0.append("plain") }
+                .onPressWith(.alt) { $0.append("modified") }
+                .onPressingChange { state, down, _ in state.append(down ? "down" : "up") }
+        }
+        func rollup(at time: Double) -> String? {
+            _ = rt.frame(at: time)
+            rt.interactionPresented(slowMs: 5000, overloaded: false)
+            return rt.interactionTracker.takeRollupIfDue(
+                nowNs: DispatchTime.now().uptimeNanoseconds, force: true
+            )?.rolls.first?.action
+        }
+        _ = rt.frame(at: 0)
+        rt.pointerDown(at: Vec2(20, 20), at: 0.01)
+        #expect(rollup(at: 0.02) == "on_pressing_change")
+        #expect(rt.state == ["down"])
+        rt.pointerUp(at: Vec2(20, 20), at: 0.03)
+        #expect(rollup(at: 0.04) == "on_press")
+        rt.pointerDown(at: Vec2(20, 20), mods: .alt, at: 1.0)
+        rt.pointerUp(at: Vec2(20, 20), mods: .alt, at: 1.01)
+        #expect(rollup(at: 1.02) == "on_press_with")
+        #expect(rt.state.last == "modified")
+    }
+
     private static func checkFastClickRecordsRollupOnly() {
         Self.resetAll()
         defer { Self.resetAll() }

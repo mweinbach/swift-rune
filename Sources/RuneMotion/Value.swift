@@ -495,12 +495,14 @@ public struct MotionColor: Animatable, Hashable {
 
     @inlinable
     public static func linearToOKLab(r: Float, g: Float, b: Float) -> (L: Float, a: Float, b: Float) {
-        let rr = max(0, r)
-        let gg = max(0, g)
-        let bb = max(0, b)
-        let l = 0.4122214708 * rr + 0.5363325363 * gg + 0.0514459929 * bb
-        let m = 0.2119034982 * rr + 0.6806995451 * gg + 0.1073969566 * bb
-        let s = 0.0883024619 * rr + 0.2817188376 * gg + 0.6299787005 * bb
+        // Wide-gamut primaries can be negative in linear sRGB. Clipping at
+        // this point would irreversibly move the hue before gamut mapping.
+        // The forward matrix also packs neutral palette samples for RuneFX.
+        // Its f32 results are part of that ABI. Only the inverse has the
+        // exact achromatic shortcut.
+        let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+        let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+        let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
         let l_ = cbrtf(l)
         let m_ = cbrtf(m)
         let s_ = cbrtf(s)
@@ -513,6 +515,11 @@ public struct MotionColor: Animatable, Hashable {
 
     @inlinable
     public static func oklabToLinear(L: Float, a: Float, b: Float) -> (r: Float, g: Float, b: Float) {
+        if a == 0, b == 0 {
+            let y = L * L * L
+            let neutral: Float = y == 0 ? 0 : y
+            return (neutral, neutral, neutral)
+        }
         let l_ = L + 0.3963377774 * a + 0.2158037573 * b
         let m_ = L - 0.1055613458 * a - 0.0638541728 * b
         let s_ = L - 0.0894841775 * a - 1.2914855480 * b
@@ -542,19 +549,26 @@ public struct MotionColor: Animatable, Hashable {
         )
     }
 
+    public static func premulOKLabLanes(_ lab: (L: Float, a: Float, b: Float), alpha: Float) -> MotionLanes {
+        MotionLanes(lab.L * alpha, lab.a * alpha, lab.b * alpha, alpha)
+    }
+
+    public static func unpremulOKLabLanes(_ lanes: MotionLanes) -> (L: Float, a: Float, b: Float, alpha: Float)? {
+        let raw = lanes.l3
+        guard raw.isFinite, raw > 1e-6 else { return nil }
+        // Use the actual animated alpha for division even during overshoot.
+        return (lanes.l0 / raw, lanes.l1 / raw, lanes.l2 / raw, min(1, raw))
+    }
+
     public func toLanes() -> MotionLanes {
-        let alpha = a.clamped(to: 0...1)
-        let lab = toOKLab()
-        return MotionLanes(lab.L * alpha, lab.a * alpha, lab.b * alpha, alpha)
+        Self.premulOKLabLanes(toOKLab(), alpha: a)
     }
 
     public static func fromLanes(_ lanes: MotionLanes) -> MotionColor {
-        let alpha = lanes.l3.clamped(to: 0...1)
-        if lanes.l3 <= 1e-6 {
+        guard let lab = unpremulOKLabLanes(lanes) else {
             return MotionColor(r: 0, g: 0, b: 0, a: 0)
         }
-        let invA = 1.0 / lanes.l3
-        return fromOKLab(L: lanes.l0 * invA, a: lanes.l1 * invA, b: lanes.l2 * invA, alpha: alpha)
+        return fromOKLab(L: lab.L, a: lab.a, b: lab.b, alpha: lab.alpha)
     }
 }
 

@@ -53,7 +53,7 @@ internal func stepDirection<State>(parent: Flow, el: El<State>, state: State?) -
     // Byte-order text/fields stay strictly LTR regardless of ancestors or Ctrl+Shift (17b7cc5ac).
     if el.locksByteOrderLTR(state: state) { return (.ltr, false) }
     let direction: Direction?
-    if el.hasEditLens, let state, let forced = el.handlers.editLens?.get(state).forcedDir {
+    if el.hasEditLens, let state, let forced = el.handlers.activeEditLens(in: state)?.get(state).forcedDir {
         direction = forced == .rtl ? .rtl : .ltr
     } else {
         direction = el.explicitDir
@@ -125,7 +125,7 @@ private func plaintextDirection(_ edit: TextEdit) -> Direction? {
 }
 
 internal func firstStrongDirection<State>(in el: El<State>, state: State?) -> Direction? {
-    if el.textDirByParagraph, let state, let edit = el.handlers.editLens?.get(state) {
+    if el.textDirByParagraph, let state, let edit = el.handlers.activeEditLens(in: state)?.get(state) {
         guard !el.isSecure, !edit.isSecure else { return nil }
         return plaintextDirection(edit)
     }
@@ -143,7 +143,7 @@ internal func firstStrongDirection<State>(in el: El<State>, state: State?) -> Di
             return d
         }
     }
-    if let state, let edit = el.handlers.editLens?.get(state), !edit.isSecure {
+    if let state, let edit = el.handlers.activeEditLens(in: state)?.get(state), !edit.isSecure {
         let source = edit.text.isEmpty ? (el.placeholder ?? "") : edit.text
         if let d = Direction.of(source) {
             return d
@@ -199,12 +199,35 @@ internal func mirrorElVisual<State>(_ el: inout El<State>) {
         el.corners = Corners(c.topRight, c.topLeft, c.bottomLeft, c.bottomRight)
     }
     if el.mirrorInRtl {
+        switch el.attachedCursor {
+        case .resizeNesw: el.runtimeExtras["cursor"] = Cursor.resizeNwse
+        case .resizeNwse: el.runtimeExtras["cursor"] = Cursor.resizeNesw
+        default: break
+        }
         if el.rotate != 0 {
             el.rotate = -el.rotate
         }
         if el.iconRotation != 0 {
             el.iconRotation = -el.iconRotation
         }
+    }
+    if !el.isUnmirrored {
+        for i in el.shadows.indices where el.shadows[i].x != 0 {
+            el.shadows[i].x.negate()
+        }
+        if var sticky = el.stickyConfig, !sticky.shadows.isEmpty {
+            for i in sticky.shadows.indices where sticky.shadows[i].x != 0 {
+                sticky.shadows[i].x.negate()
+            }
+            el.stickyConfig = sticky
+        }
+    }
+    if let mask = el.mask, mask.angle != 0 {
+        el.setMaskLinear(-mask.angle, mask.stops)
+    }
+    if var ramp = el.runtimeExtra(RenderExtrasKey.linearGradient) as? RenderLinearGradientSpec {
+        ramp.angleRadians = -ramp.angleRadians
+        el.runtimeExtras[RenderExtrasKey.linearGradient] = ramp
     }
     if let grad = el.gradient, case let .linear(top, bottom, angle) = grad {
         // Flip horizontal gradient axis while keeping vertical orientation (`pi/2 -> pi/2`, `0 -> pi`).

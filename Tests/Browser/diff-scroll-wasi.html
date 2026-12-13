@@ -11,7 +11,6 @@ import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
 const canvas = document.querySelector('canvas'), result = document.querySelector('#result');
 const animationFrame = window.requestAnimationFrame.bind(window);
 const nextFrame = () => new Promise(animationFrame);
-const settle = () => new Promise(resolve => setTimeout(resolve, 370));
 const options = new URLSearchParams(location.search);
 const wheels = Number(options.get('steps') ?? 600), warmup = 10;
 const delta = Number(options.get('delta') ?? 400);
@@ -19,10 +18,30 @@ const expectedScale = Number(options.get('scale') ?? 2);
 const firstExpandedLine = 4;
 const pointer = { x: 600, y: 450 };
 
-function visibleRows(step) {
+function mirror() {
     const body = document.querySelector('[data-rune-target="/0/@dv/@dv-body"]');
     const list = body?.querySelector('[data-rune-target$="/@dv-rows"]');
-    const scrollY = list && body.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    // The virtual list's origin follows its first mounted row. Recover the
+    // document offset from that row's stable model key and actual screen Y.
+    const first = list?.querySelector('[role=listitem][data-rune-target]');
+    const key = first?.dataset.runeTarget.match(/@dv-df0\.([con])(\d+)\//);
+    if (!key) return {list};
+    const line = Number(key[2]);
+    // Header (44) + gap (32), then two rows for every seventh line.
+    const preceding = line - firstExpandedLine + Math.floor((line - 1) / 7) + (key[1] === 'n' ? 1 : 0);
+    const scrollY = 76 + preceding * 20 + body.getBoundingClientRect().top - first.getBoundingClientRect().top;
+    return {list, scrollY};
+}
+
+async function visibleRows(step) {
+    // The scroll settle timer is followed by an idle callback. Wait for the
+    // actual mirror update outside the timed intervals, including on a busy GPU.
+    let {list, scrollY} = mirror();
+    const until = performance.now() + 2_000;
+    while (scrollY !== step * delta && performance.now() < until) {
+        await new Promise(resolve => setTimeout(resolve, 16));
+        ({list, scrollY} = mirror());
+    }
     if (scrollY !== step * delta) throw Error('Expected scroll offset ' + step * delta + ', observed ' + scrollY);
     // The inline header scrolls with its row until that row leaves the viewport.
     // The sticky copy then covers the first 44 pixels of the visible rows.
@@ -137,12 +156,11 @@ try {
     window.runeMove = pointer;
     result.textContent = 'Move pointer to start the diff';
     await trustedMove;
-    await settle();
-    checkpoints.push(visibleRows(0));
+    checkpoints.push(await visibleRows(0));
     const initialPngSHA256 = await screenshot(0);
-    result.textContent = 'Scrolling';
     const targets = [1, 24, 60, 300].filter(step => step < wheels);
     for (const target of [...targets, wheels]) {
+        result.textContent = 'Scrolling from ' + step + ' to ' + target + ' of ' + wheels;
         const first = step + 1;
         for (let n = first; n <= target; n++) {
             await nextFrame();
@@ -158,8 +176,7 @@ try {
         if (submitted !== target) throw Error('Missing final GPU submission for step ' + target);
         // Omit checkpoint pauses and the first ten wheels from the scored inter-submission intervals.
         for (let n = Math.max(warmup + 2, first + 1); n <= target; n++) intervals.push(returns[n] - returns[n - 1]);
-        await settle();
-        checkpoints.push(visibleRows(target));
+        checkpoints.push(await visibleRows(target));
     }
     const finalPngSHA256 = await screenshot(wheels);
     if (initialPngSHA256 === finalPngSHA256) throw Error('The initial and scrolled screenshots are identical');

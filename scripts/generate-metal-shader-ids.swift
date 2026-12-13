@@ -1,0 +1,107 @@
+// Run from the package root after changing a bundled WGSL or GL program.
+// swiftc -parse-as-library Sources/RuneRef/Blake3.swift scripts/generate-metal-shader-ids.swift -o /tmp/rune-shader-ids
+// /tmp/rune-shader-ids [--check]
+import Foundation
+
+@main
+enum ShaderIDs {
+    private struct ErrorMessage: Error, CustomStringConvertible {
+        let description: String
+        init(_ message: String) { description = message }
+    }
+
+    static func main() throws {
+        let check = CommandLine.arguments.dropFirst().elementsEqual(["--check"])
+        guard check || CommandLine.arguments.count == 1 else {
+            throw ErrorMessage("Expected no arguments or --check")
+        }
+        let web = URL(fileURLWithPath: "Sources/Rune/Resources/Web", isDirectory: true)
+        func text(_ file: URL) throws -> String {
+            try String(contentsOf: file, encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
+        }
+        let files = try FileManager.default.contentsOfDirectory(at: web, includingPropertiesForKeys: nil)
+        var sources: [String: String] = [:]
+        for file in files where file.pathExtension == "wgsl" && file.lastPathComponent.hasPrefix("rune-") {
+            sources[String(file.deletingPathExtension().lastPathComponent.dropFirst(5))] = try text(file)
+        }
+        let marker = "/* RUNE_OUTLINE_BRANCH */"
+        let driver = try text(web.appendingPathComponent("rune-webgpu.mjs"))
+        guard let start = driver.range(of: "const branch = '")?.upperBound,
+              let end = driver[start...].firstIndex(of: "'"),
+              let clip = sources.removeValue(forKey: "clip"),
+              let frame = sources["frame"], frame.contains(marker),
+              let outline = sources["outline"] else {
+            throw ErrorMessage("Could not identify the WebGPU frame and outline sources")
+        }
+        let branch = String(driver[start..<end])
+        sources["frame"] = clip + "\n" + frame
+        sources["outline"] = clip + "\n" + outline + "\n" + frame.replacingOccurrences(of: marker, with: branch)
+        for name in ["webgpu-composite", "webgpu-blur-atlas-composite", "webgpu-shadow", "webgpu-surface"] {
+            guard let pass = sources[name] else { throw ErrorMessage("Missing " + name) }
+            sources[name] = clip + "\n" + pass
+        }
+        let rows = sources.keys.sorted().compactMap { name -> String? in
+            guard let source = sources[name] else { return nil }
+            let hash = Blake3.hashHex(Array(source.utf8)).prefix(32)
+            return "        \"\(hash)\": \"\(name)\",\n"
+        }.joined()
+        let path = URL(fileURLWithPath: "Sources/Rune/GPU/MetalShaderSource.swift")
+        let before = try text(path)
+        guard let a = before.range(of: "    static let builtins: [String: String] = [\n")?.upperBound,
+              let b = before[a...].range(of: "    ]\n")?.lowerBound else {
+            throw ErrorMessage("Missing source identity table in " + path.path)
+        }
+        let after = before.replacingCharacters(in: a..<b, with: rows)
+        if after != before {
+            if check { throw ErrorMessage("Stale Metal shader IDs. Rerun without --check.") }
+            try after.write(to: path, atomically: true, encoding: .utf8)
+        }
+        // GL programs store a driver binary using a per-source key. Rotate
+        // the enclosing cache as well when *any* bundled shader changes.
+        func digest(_ entries: [String: String]) -> String {
+            var chunks: [[UInt8]] = []
+            for name in entries.keys.sorted() {
+                let source = entries[name]!
+                chunks.append(Array(name.utf8) + [0])
+                chunks.append(Array(source.utf8) + [0])
+            }
+            return Blake3.hashHex(chunks: chunks)
+        }
+        let gl = URL(fileURLWithPath: "Sources/Rune/Resources/GL", isDirectory: true)
+        var glSources: [String: String] = [:]
+        for file in try FileManager.default.contentsOfDirectory(at: gl, includingPropertiesForKeys: nil)
+            where ["vert", "frag"].contains(file.pathExtension) {
+            glSources[file.lastPathComponent] = try text(file)
+        }
+        let pin = "const PINNED_KIND: f32 = -1.0;"
+        guard !glSources.isEmpty, let classic = sources["frame"], let windfoil = sources["outline"],
+              windfoil.components(separatedBy: pin).count == 2,
+              frame.components(separatedBy: marker).count == 2 else {
+            throw ErrorMessage("Expected a unique shader specialization marker and bundled GL sources")
+        }
+        let variants = [0, 1, 2, 6].map { kind in
+            let source = windfoil.replacingOccurrences(of: pin, with: "const PINNED_KIND: f32 = \(kind).0;")
+            return "        \(kind): \"\(Blake3.hashHex(Array(source.utf8)))\","
+        }.joined(separator: "\n")
+        let identities = """
+        // Generated by scripts/generate-metal-shader-ids.swift. Run with --check to validate.
+        enum RenderShaderIDs {
+            static let gl = "\(digest(glSources))"
+            static let wgsl = "\(digest(sources))"
+            static let classic = "\(Blake3.hashHex(Array(classic.utf8)))"
+            static let windfoil = "\(Blake3.hashHex(Array(windfoil.utf8)))"
+            static let glyphBranch = \(branch.debugDescription)
+            static let pinned: [UInt32: String] = [
+        \(variants)
+            ]
+        }
+
+        """
+        let identityPath = URL(fileURLWithPath: "Sources/Rune/Render/RenderShaderIDs.swift")
+        if (try? text(identityPath)) != identities {
+            if check { throw ErrorMessage("Stale shader identities. Rerun without --check.") }
+            try identities.write(to: identityPath, atomically: true, encoding: .utf8)
+        }
+        print("Validated \(sources.count) WGSL programs and \(glSources.count) GL source files.")
+    }
+}

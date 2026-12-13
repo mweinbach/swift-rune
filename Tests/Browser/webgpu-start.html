@@ -11,10 +11,17 @@ function fixture() {
     const words = new Uint32Array(memory.buffer), floats = new Float32Array(memory.buffer);
     const bytes = new Uint8Array(memory.buffer);
     let dirty = true, drawn = false;
-    const state = {cpu:0, gpu:0, force:0, color:44, resets:0};
+    const state = {cpu:0, gpu:0, force:0, color:44, resets:0, ready:[]};
     const reader = new OffscreenCanvas(6,4).getContext('2d', {willReadFrequently:true});
     return {state, exports:{
         memory, rune_web_enable() {}, __main_void: () => 0, rune_web_buffer: () => 0, rune_web_field: () => 0,
+        rune_web_gpu_ready(gl, length) {
+            const info = JSON.parse(new TextDecoder().decode(bytes.subarray(0, length)));
+            check(info.api === 'WebGPU' && typeof info.renderer === 'string' && typeof info.software === 'boolean',
+                'Missing WebGPU adapter information');
+            state.ready.push(gl);
+        },
+        rune_web_gpu_lost() { state.lostAfter = [...state.lostAfter ?? [], state.ready.length]; },
         rune_web_next_wake: () => dirty ? 0 : Infinity,
         rune_web_full_window: () => 1, rune_web_reset_renderer() { dirty = true; ++state.resets; },
         rune_web_event(n) {
@@ -47,6 +54,7 @@ function fixture() {
                 drawn = false;
                 reader.drawImage(canvas,0,0);
                 state.pixel = [...reader.getImageData(1,1,1,1).data];
+                state.presented?.();
             }
             return 0;
         }
@@ -61,13 +69,42 @@ try {
     const reactor = fixture();
     let release;
     const gate = new Promise(resolve => {release = resolve;});
-    let requests = 0;
+    let requests = 0, hold = null;
+    globalThis.__runeDrift = [];
     Object.defineProperty(navigator, 'gpu', {configurable:true,value:{
-        async requestAdapter() { ++requests; await gate; return native.requestAdapter(); },
+        async requestAdapter() {
+            ++requests;
+            await gate;
+            // Exercise the hardware handoff on an actual WebGPU device, including
+            // SwiftShader CI. CpuFirst::Auto rejects fallback adapter metadata.
+            const adapter = await native.requestAdapter();
+            check(adapter, 'No WebGPU device for CPU-first handoff');
+            const hardware = {vendor:'Rune fixture', architecture:'GPU', isFallbackAdapter:false};
+            Object.defineProperties(adapter, {
+                info:{value:hardware}, isFallbackAdapter:{value:false}
+            });
+            const request = adapter.requestDevice.bind(adapter);
+            adapter.requestDevice = async descriptor => {
+                const device = await request(descriptor);
+                Object.defineProperty(device, 'adapterInfo', {value:hardware});
+                if (hold) {
+                    const pending = hold;
+                    const done = device.queue.onSubmittedWorkDone.bind(device.queue);
+                    device.queue.onSubmittedWorkDone = async () => {
+                        await done();
+                        pending.enter();
+                        await pending.gate;
+                    };
+                }
+                return device;
+            };
+            return adapter;
+        },
         getPreferredCanvasFormat: () => native.getPreferredCanvasFormat()
     }});
     app = mountRuneBrowser(canvas, reactor, {resizeTo:null});
     await waitFor(() => reactor.state.cpu && requests);
+    check(reactor.state.ready.length === 0, 'CPU-only pixels claimed GPU readiness');
     const under = canvas.previousSibling, context = under.getContext('2d');
     check(app.renderer.api === 'Canvas 2D' && context.getImageData(0,0,1,1).data[0] === 44, 'First present waited for adapter');
     canvas.dispatchEvent(new KeyboardEvent('keydown', {code:'KeyP',key:'p',bubbles:true}));
@@ -75,30 +112,86 @@ try {
     check(context.getImageData(0,0,1,1).data[0] === 132, 'CPU page missed input while compiling');
     release();
     await app.ready;
+    check(reactor.state.ready.join(',') === '0', 'Missing WebGPU readiness at handoff');
     check(app.renderer.api === 'WebGPU' && reactor.state.force === 1 && reactor.state.pixel.join(',') === '132,25,35,255',
         'First submitted GPU frame lost CPU input or the full-scene repaint');
+    await waitFor(() => globalThis.__runeDrift.length === 1);
+    const drift = globalThis.__runeDrift[0];
+    check(drift.length === 15 && drift[0] === 0 && drift[1] === 24 && drift[2] === 0, 'Unexpected handover drift ' + drift);
+    delete globalThis.__runeDrift;
     check(!under.isConnected && under.width === 0 && canvas.style.opacity === '0.8', 'Underlay lifetime or page opacity');
     app.dispose();
     globalThis.RUNE_CPU_FIRST = 'only';
     const cpu = fixture();
     app = mountRuneBrowser(canvas, cpu, {resizeTo:null});
     await app.ready;
+    check(cpu.state.ready.length === 0, 'CPU-only policy published GPU readiness');
     check(app.renderer.api === 'Canvas 2D' && cpu.state.cpu === 1 && requests === 1, 'CPU-only policy acquired GPU');
     app.dispose();
     check(canvas.style.opacity === '0.8', 'CPU-only disposal did not restore page');
     delete globalThis.RUNE_CPU_FIRST;
+    // A slow first GPU submission must keep drawing CPU input. The final
+    // visible GPU frame includes the changes made while the fence was held.
+    const slow = fixture();
+    let unlock;
+    hold = { gate: new Promise(resolve => {unlock = resolve;}) };
+    const submitted = new Promise(resolve => { hold.enter = resolve; });
+    globalThis.RUNE_LOSE_GPU_AFTER = 0;
+    app = mountRuneBrowser(canvas, slow, {resizeTo:null});
+    await submitted;
+    const visibleCPU = canvas.previousSibling;
+    check(visibleCPU.getContext('2d').getImageData(0,0,1,1).data[0] === 44, 'CPU concealed too soon');
+    canvas.dispatchEvent(new KeyboardEvent('keydown', {code:'KeyP',key:'p',bubbles:true}));
+    await waitFor(() => slow.state.cpu === 2);
+    check(visibleCPU.getContext('2d').getImageData(0,0,1,1).data[0] === 132, 'CPU missed input during fence');
+    unlock();
+    await app.ready;
+    check(!visibleCPU.isConnected && slow.state.gpu === 2 && slow.state.pixel.join(',') === '132,25,35,255',
+        'GPU flip frame was stale after live CPU input');
+    delete globalThis.RUNE_LOSE_GPU_AFTER;
+    hold = null;
+    // A new device compiles its pipelines asynchronously. Wait for the
+    // recovered pixels with the browser harness deadline, as in webgpu-lifecycle.
+    const signal = new AbortController();
+    const recovered = new Promise((resolve, reject) => {
+        slow.state.presented = resolve;
+        canvas.addEventListener('runerenderererror', e => reject(e.detail), {signal:signal.signal});
+    });
+    await waitFor(() => slow.state.cpu > 2);
+    check(slow.state.resets === 2 && slow.state.color === 132, 'Injected loss did not return to live CPU input');
+    await recovered;
+    signal.abort();
+    check(slow.state.lostAfter?.join() === '1', 'Missing or repeated loss notification before recovery');
+    check(slow.state.ready.length === 2 && slow.state.gpu === 3, 'Loss did not force one frame on the second GPU');
+    check(slow.state.pixel.join(',') === '132,25,35,255', 'WebGPU recovery dropped input state');
+    app.dispose();
     const failed = fixture();
-    failed.exports.rune_web_scene = () => { throw Error('First GPU frame rejected'); };
+    let attempted = 0;
+    failed.exports.rune_web_scene = () => { ++attempted; throw Error('First GPU frame rejected'); };
     app = mountRuneBrowser(canvas,failed,{resizeTo:null});
     await app.ready;
-    check(app.renderer.api === 'Canvas 2D', 'failed first GPU frame removed CPU renderer');
+    check(attempted === 1 && app.renderer.api === 'Canvas 2D', 'failed first GPU frame removed CPU renderer');
     const beforeFailureKey = failed.state.cpu;
     canvas.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyP',key:'p',bubbles:true}));
     await waitFor(() => failed.state.cpu > beforeFailureKey);
     check(canvas.previousSibling.getContext('2d').getImageData(0,0,1,1).data[0] === 132,
         'CPU fallback did not present input after first GPU frame failed');
     app.dispose();
-    result.textContent = 'PASS immediate CPU pixels, live input under delayed adapter, queue-fenced GPU handoff, CPU-only override, and recovery from first GPU draw failure';
+    // An automatic handoff must reject software before attempting requestDevice.
+    // The existing canvas is already locked to WebGPU, so WebGL cannot take over.
+    const rejected = fixture();
+    let devices = 0, fallback;
+    navigator.gpu.requestAdapter = async () => ({
+        info: {isFallbackAdapter:true}, requestDevice() { ++devices; throw Error('software adapter'); }
+    });
+    canvas.addEventListener('runegpufallback', e => {fallback = e.detail;}, {once:true});
+    app = mountRuneBrowser(canvas, rejected, {resizeTo:null});
+    await app.ready;
+    check(rejected.state.ready.length === 0, 'Rejected adapter published GPU readiness');
+    check(!devices && fallback?.stage === 'init' && app.renderer.api === 'Canvas 2D' &&
+        rejected.state.cpu === 1 && !rejected.state.gpu, 'software adapter policy');
+    app.dispose();
+    result.textContent = 'PASS immediate CPU pixels, live input under delayed adapter, hand-over drift readback, live queue-fenced GPU handoff, injected loss and recovery, CPU-only override, automatic software rejection, and recovery from first GPU draw failure';
 } catch (error) { result.textContent = 'FAIL ' + error.stack; }
-finally { app?.dispose(); delete navigator.gpu; delete globalThis.RUNE_CPU_FIRST; }
+finally { app?.dispose(); delete navigator.gpu; delete globalThis.RUNE_LOSE_GPU_AFTER; delete globalThis.RUNE_CPU_FIRST; delete globalThis.__runeDrift; }
 </script>

@@ -1,13 +1,7 @@
-// Port of `crates/rune-core/src/task/pool.rs` and the `Tidy` changes in `task.rs`
-// (upstream a063e1d42, #3307: `App::task_pool_keep_threads` + tidy retiring workers).
-//
-// Native task threads, shared: a task runs on a thread that's waiting for one, and a new thread
-// starts only when none is. Up to `keep` threads (default `RuneTaskPool.defaultKeep`, configurable
-// through `RuneTask.setKeepThreads(_:)` / `App.taskPoolKeepThreads`) wait indefinitely; any other
-// thread ends `RuneTaskPool.linger` after its last task, running `RuneTask.onIdle`'s hook on its way
-// out when it ran work since its last tidy. So a burst of tasks reuses threads instead of making and
-// ending one each, while an app that wants idle threads and their allocator heaps gone between
-// bursts can set `keep` to zero. Ignored on the web (WASI has no threads).
+// Native task workers. Two threads stay warm after a burst by default.
+// Idle workers retire after a minute unless the application explicitly
+// sets a floor. Extra workers finish ten seconds after their last job.
+// Timer waits use a separate lazy thread without a worker stack.
 
 import Foundation
 
@@ -77,10 +71,12 @@ public struct RuneWorkerTidy: Sendable, Equatable {
 
 /// The shared native task pool (`task/pool.rs`).
 public final class RuneTaskPool: @unchecked Sendable {
-    /// Default number of threads that wait for tasks for as long as the process lives (`DEFAULT_KEEP`).
+    /// Default number of threads kept warm between bursts (`DEFAULT_KEEP`).
     public static let defaultKeep = 2
     /// How long any other thread waits after its last task before it ends (`LINGER`).
     public static let linger: Double = 10.0
+    /// The default floor may retire after a minute of uninterrupted idleness.
+    public static let keepIdleExit: Double = 60.0
     /// Each thread's stack reservation (`STACK`): image decoding runs here.
     public static let stackSize = 8 * 1024 * 1024
 
@@ -111,31 +107,35 @@ public final class RuneTaskPool: @unchecked Sendable {
         linger: linger,
         tidyIdle: RuneTask.idleTimeout,
         tidyMinGap: RuneTask.idleMinGap,
-        tidy: .global
+        tidy: .global,
+        hibernateAfter: keepIdleExit
     )
 
     private let cond = NSCondition()
-    private var jobs: [(name: String, work: @Sendable () -> Void)] = []
-    private var head = 0
+    private var jobs = QueueDeque<(name: String, work: @Sendable () -> Void)>()
+    private var hibernateAfter: Double?
+    let timers = RuneTaskTimers()
     /// Threads waiting for a task now.
     private var idle = 0
     private var threadCount = 0
     /// Idle threads kept alive indefinitely.
     private var keepCount: Int
-    private let lingerSeconds: Double
+    let lingerSeconds: Double
     private let tidyIdle: Double
     private let tidyMinGap: Double
     private let tidy: TidyHook
 
-    public init(keep: Int, linger: Double, tidyIdle: Double, tidyMinGap: Double, tidy: TidyHook) {
+    public init(keep: Int, linger: Double, tidyIdle: Double, tidyMinGap: Double,
+                tidy: TidyHook, hibernateAfter: Double? = nil) {
+        self.hibernateAfter = hibernateAfter.map { max(0, $0) }
         self.keepCount = max(0, keep)
-        self.lingerSeconds = linger
+        self.lingerSeconds = max(0, linger)
         self.tidyIdle = tidyIdle
         self.tidyMinGap = tidyMinGap
         self.tidy = tidy
     }
 
-    private static var now: Double {
+    static var now: Double {
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
     }
 
@@ -144,7 +144,8 @@ public final class RuneTaskPool: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         let keep = max(0, keep)
-        guard keepCount != keep else { return }
+        guard keepCount != keep || hibernateAfter != nil else { return }
+        hibernateAfter = nil
         keepCount = keep
         if idle > 0 { cond.broadcast() }
     }
@@ -170,26 +171,13 @@ public final class RuneTaskPool: @unchecked Sendable {
         cond.unlock()
     }
 
-    private var pending: Int { jobs.count - head }
-
-    private func popJob() -> (name: String, work: @Sendable () -> Void)? {
-        guard head < jobs.count else { return nil }
-        let job = jobs[head]
-        head += 1
-        if head > 64 && head * 2 > jobs.count {
-            jobs.removeFirst(head)
-            head = 0
-        }
-        return job
-    }
-
     /// `PoolHandle::run`: queues `work`, and starts a thread for it when every thread is busy.
     public func run(name: String, work: @escaping @Sendable () -> Void) throws {
         cond.lock()
         defer { cond.unlock() }
-        jobs.append((name, work))
+        jobs.pushBack((name, work))
         cond.signal()
-        if idle >= pending { return }
+        if idle >= jobs.count { return }
         let thread = Thread { [self] in worker() }
         thread.name = "rune-task"
         thread.stackSize = Self.stackSize
@@ -205,9 +193,14 @@ public final class RuneTaskPool: @unchecked Sendable {
         var lastActive = Self.now
         cond.lock()
         while true {
-            if let job = popJob() {
+            if !jobs.isEmpty {
+                var job = jobs.popFront()
                 cond.unlock()
-                job.work()
+                Thread.current.name = job?.name
+                job?.work()
+                // Captures can enqueue more work from deinit. Release the job
+                // before locking and remove it from the queue on first use.
+                job = nil
                 let now = Self.now
                 lastActive = now
                 tidyState = tidyState.onWork(now: now, idle: tidyIdle, minGap: tidyMinGap)
@@ -216,42 +209,44 @@ public final class RuneTaskPool: @unchecked Sendable {
             }
 
             let now = Self.now
-            let lingerDue = lastActive + lingerSeconds
+            let retireAfter = threadCount > keepCount ? lingerSeconds : hibernateAfter
             let hasTidy = tidy.isSet
-
-            if threadCount > keepCount && now >= lingerDue {
+            let action = Self.nextWorkerAction(
+                now: now,
+                exitDue: retireAfter.map { lastActive + $0 },
+                tidyWait: tidyState.wait(now: now, hasHook: hasTidy)
+            )
+            switch action {
+            case .exit:
                 threadCount -= 1
                 let runTidy = tidyState.takeOnExit(hasHook: hasTidy)
                 cond.unlock()
                 if runTidy { tidy.run() }
                 return
-            }
-
-            if tidyState.takeDue(now: now, hasHook: hasTidy) {
+            case .tidy:
+                _ = tidyState.takeDue(now: now, hasHook: hasTidy)
                 cond.unlock()
                 tidy.run()
                 cond.lock()
-                continue
+            case .wait(let timeout):
+                idle += 1
+                if let timeout {
+                    _ = cond.wait(until: Date(timeIntervalSinceNow: min(timeout, 86_400)))
+                } else {
+                    cond.wait()
+                }
+                idle -= 1
             }
-
-            let lingerWait: Double? = threadCount > keepCount ? max(0.0, lingerDue - now) : nil
-            let tidyWait = tidyState.wait(now: now, hasHook: hasTidy)
-            let wait: Double?
-            switch (lingerWait, tidyWait) {
-            case let (a?, b?): wait = min(a, b)
-            case let (a?, nil): wait = a
-            case let (nil, b?): wait = b
-            case (nil, nil): wait = nil
-            }
-
-            idle += 1
-            if let wait {
-                _ = cond.wait(until: Date(timeIntervalSinceNow: wait))
-            } else {
-                cond.wait()
-            }
-            idle -= 1
         }
+    }
+
+    enum WorkerAction: Equatable { case exit, tidy, wait(Double?) }
+
+    static func nextWorkerAction(now: Double, exitDue: Double?, tidyWait: Double?) -> WorkerAction {
+        if let exitDue, exitDue <= now { return .exit }
+        if let tidyWait, tidyWait <= 0 { return .tidy }
+        guard let exitDue else { return .wait(tidyWait) }
+        return .wait(min(exitDue - now, tidyWait ?? .infinity))
     }
 }
 
@@ -289,7 +284,18 @@ extension RuneTask {
     /// current event, like `RuneTask.spawn`.
     public static func spawnPooled(name: String, work: @escaping @Sendable () -> Void) throws {
         #if os(WASI)
-        spawn(name: name, work: work)
+        WebTaskPool.shared.submit(.foreground) { work() }
+        #else
+        try RuneTaskPool.shared.run(name: name, work: work)
+        #endif
+    }
+
+    /// Schedule non-interactive work. Native builds share the normal worker
+    /// pool. In the browser the last four runners remain available to input,
+    /// foreground work and served channels while background work is waiting.
+    public static func spawnBackground(name: String, work: @escaping @Sendable () -> Void) throws {
+        #if os(WASI)
+        WebTaskPool.shared.submit(.background) { work() }
         #else
         try RuneTaskPool.shared.run(name: name, work: work)
         #endif
@@ -298,7 +304,7 @@ extension RuneTask {
 
 extension App {
     /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
-    /// (default `2`) (`App::task_pool_keep_threads`, upstream a063e1d42).
+    /// (default `2`, allowed to hibernate until explicitly configured) (`App::task_pool_keep_threads`, upstream a063e1d42).
     ///
     /// Applies process-wide from here on, including to idle workers already waiting in the pool.
     /// Passing `0` lets every worker retire ten seconds after its last task (running the

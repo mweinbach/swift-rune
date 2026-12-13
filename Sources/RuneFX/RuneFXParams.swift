@@ -57,6 +57,9 @@ public struct GlowParams: Sendable, Equatable {
     public var rimWidth: Float
     public var reach: Float
 
+    /// Maximum distance outside the shape covered by the packed glow quad.
+    package var paintOutset: Float { radius * reach * (1 + 0.22 * breathe) }
+
     public init(
         style: GlowStyle = .soft,
         color: Rgb = rgb(0x7c5cff),
@@ -1047,6 +1050,13 @@ public enum FxPackConstants {
 // MARK: - Packing
 
 extension FxLayer {
+    /// Minimum symmetric bleed needed to scissor the packed draw to an effect slot.
+    package var paintOutset: Float {
+        guard let b = pack()?.bounds else { return 0 }
+        let r = shape.rect
+        return max(0, r.x - b.x, r.y - b.y, b.x + b.w - (r.x + r.w), b.y + b.h - (r.y + r.h))
+    }
+
     internal func pack() -> (kind: FxEffectKind, inst: FxInstRaw, bounds: FxRect)? {
         if isSilent { return nil }
         let s = shape
@@ -1077,7 +1087,7 @@ extension FxLayer {
             i.p1 = SIMD4<Float>(p.breathe, p.breathePeriod, min(max(p.heat, 0.0), 1.0), p.hot)
             i.p2 = SIMD4<Float>(p.auraSpeed, p.rimWidth, p.reach, 0.0)
             kind = .glow
-            bounds = r.inflate(p.radius * p.reach * (1.0 + 0.22 * p.breathe))
+            bounds = r.inflate(p.paintOutset)
 
         case .pulse(let p):
             i.c0 = p.color.v4
@@ -1110,8 +1120,9 @@ extension FxLayer {
                 }
                 i.aux = SIMD4<Float>(at.x, at.y, 0.0, 0.0)
                 if p.reach <= 0.0 {
-                    let far = r.corners.map { hypotf($0.x - at.x, $0.y - at.y) }.max() ?? 0.0
-                    i.p0.z = far
+                    let dx = max(abs(r.x - at.x), abs(r.x + r.w - at.x))
+                    let dy = max(abs(r.y - at.y), abs(r.y + r.h - at.y))
+                    i.p0.z = sqrtf(dx * dx + dy * dy)
                 }
                 (v, b) = (4.0, r.inflate(1.0))
             }
@@ -1139,7 +1150,8 @@ extension FxLayer {
             case .arc(let a, let b):
                 i.t.z = 0.0
                 i.aux = SIMD4<Float>(a.x, a.y, b.x, b.y)
-                let len = max(hypotf(b.x - a.x, b.y - a.y), 1.0)
+                let d = b - a
+                let len = max(1, sqrtf(d.x * d.x + d.y * d.y))
                 bounds = FxRect.fromPoints(a, b).inflate(p.glow * 5.0 + p.coreWidth * 3.0 + RuneFXCPU.arcReach(p, len: len))
             case .border:
                 i.t.z = 1.0

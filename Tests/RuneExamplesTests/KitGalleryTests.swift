@@ -14,11 +14,11 @@ struct KitGalleryTests {
             .map(\.path)
     }
 
-    @Test("every_story_builds: all 190 stories render across OpenCode, Neutral, and Palette in light & dark")
+    @Test("every_story_builds: all 191 stories render across OpenCode, Neutral, and Palette in light & dark")
     func everyStoryBuilds() {
-        #expect(galleryStories.count == 190)
+        #expect(galleryStories.count == 191)
         let ids = galleryStories.map(\.id)
-        #expect(Set(ids).count == 190)
+        #expect(Set(ids).count == 191)
 
         let kits: [(neutral: Bool, palette: Bool)] = [
             (false, false),
@@ -164,10 +164,10 @@ struct KitGalleryTests {
         #expect(rt.element(byKey: "motion-dialog") == nil)
     }
 
-    @Test("Markdown & Mermaid stories (25 total) render cleanly and stream incrementally")
+    @Test("Markdown & Mermaid stories (26 total) render cleanly and stream incrementally")
     func markdownAndMermaidRealFixturesAndStreaming() throws {
         let markdownIDs = galleryStories.map(\.id).filter { $0.hasPrefix("rune-markdown--") }
-        #expect(markdownIDs.count == 25)
+        #expect(markdownIDs.count == 26)
         for id in markdownIDs {
             var state = GalleryState()
             applyStorySetup(&state, storyId: id)
@@ -225,7 +225,7 @@ struct KitGalleryTests {
         #expect(pos1 > 0)
     }
 
-    @Test("Index virtualizes 190 stories and mounts open overlays without duplicate sibling keys")
+    @Test("Index virtualizes 191 stories and mounts open overlays without duplicate sibling keys")
     func indexVirtualizesAndAvoidsDuplicateKeys() {
         let rt = Runtime(
             state: GalleryState(),

@@ -76,27 +76,84 @@ final class NativeWindowsNotifications: NotificationBackend, @unchecked Sendable
         case .passive: 1
         case .timeSensitive, .critical: 2
         }
+        func fileURI(_ image: NotificationImage?) -> String? {
+            guard let path = image?.localFile()?.path else { return nil }
+            return NotificationImageFormat.fileURI(path)
+        }
+        let avatar = fileURI(notification.avatar)
+        let image = fileURI(notification.image)
+        let groupName = WindowsToastContent.group(for: notification.group)
+        let ttl = NotificationExpiry.expirationFileTime(now: 0, duration: notification.expiresAfter) ?? 0
+        guard let idLength = UInt32(exactly: notification.id.utf16.count) else { return false }
         return identity.id.withCString(encodedAs: UTF16.self) { app in
             let xml = WindowsToastContent.xml(notification, scheme: identity.activationScheme,
-                                              background: rune_notify_win_has_activator(app) != 0)
+                                              background: rune_notify_win_has_activator(app) != 0,
+                                              avatarURI: avatar, imageURI: image)
             return xml.withCString(encodedAs: UTF16.self) { content in
                 WindowsToastContent.tag(for: notification.id).withCString(encodedAs: UTF16.self) { tag in
-                    rune_notify_windows_show(app, content, tag, presentation,
-                                             Self.activation, nil) >= 0
+                    groupName.withCString(encodedAs: UTF16.self) { group in
+                        notification.id.withCString(encodedAs: UTF16.self) { id in
+                            rune_notify_windows_show_options(app, content, tag, group, id, idLength, presentation,
+                                                             ttl, Self.activation, nil) >= 0
+                        }
+                    }
                 }
             }
         }
     }
 
     func remove(ids: [String]) {
-        guard let identity = lock.withLock({ $0.identity }) else { return }
-        identity.id.withCString(encodedAs: UTF16.self) { app in
-            for id in ids {
-                _ = WindowsToastContent.tag(for: id).withCString(encodedAs: UTF16.self) {
-                    rune_notify_windows_remove(app, $0)
+        guard !ids.isEmpty, let app = lock.withLock({ $0.identity?.id }) else { return }
+        // Cancellation takes effect immediately. The WinRT worker detaches
+        // callbacks and reconciles the app's notification history asynchronously.
+        var names = [UInt16]()
+        var offsets = [Int]()
+        for id in ids {
+            offsets.append(names.count)
+            names.append(contentsOf: WindowsToastContent.tag(for: id).utf16)
+            names.append(0)
+        }
+        app.withCString(encodedAs: UTF16.self) { identity in
+            names.withUnsafeBufferPointer { source in
+                let pointers = offsets.map { source.baseAddress?.advanced(by: $0) }
+                pointers.withUnsafeBufferPointer {
+                    _ = rune_notify_windows_remove_tags(identity, $0.baseAddress, $0.count)
                 }
             }
         }
+    }
+
+    func removeGroup(_ group: String) {
+        guard !group.isEmpty, let app = lock.withLock({ $0.identity?.id }) else { return }
+        app.withCString(encodedAs: UTF16.self) { identity in
+            WindowsToastContent.group(for: group).withCString(encodedAs: UTF16.self) {
+                _ = rune_notify_windows_remove_group(identity, $0)
+            }
+        }
+    }
+
+    func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) {
+        guard let app = lock.withLock({ $0.identity?.id }) else { completion([]); return }
+        var entries = [DeliveredNotification]()
+        app.withCString(encodedAs: UTF16.self) { identity in
+            withUnsafeMutablePointer(to: &entries) { output in
+                _ = rune_notify_windows_delivered(identity, { context, id, length, group, title in
+                    guard let context else { return }
+                    let identifier = id.map {
+                        String(decoding: UnsafeBufferPointer(start: $0, count: Int(length)), as: UTF16.self)
+                    } ?? ""
+                    let key = group.map { String(decodingCString: $0, as: UTF16.self) } ?? ""
+                    let text = title.map { String(decodingCString: $0, as: UTF16.self) } ?? ""
+                    context.assumingMemoryBound(to: [DeliveredNotification].self).pointee.append(
+                        DeliveredNotification(id: identifier, group: WindowsToastContent.groupFromToast(key), title: text))
+                }, output)
+            }
+        }
+        completion(entries)
+    }
+
+    func setClickRetention(_ limit: Int) -> Int {
+        Int(rune_notify_windows_set_click_retention(UInt32(clamping: limit)))
     }
 
     func bringToFront() { rune_notify_win_front() }

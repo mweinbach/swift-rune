@@ -23,6 +23,15 @@ public final class LightGLRenderer {
     }
 
     public let adapterName: String
+    public private(set) var outputResolve: OutputResolve = .sdrOpaque
+    /// Destination used by the most recent render call.
+    public private(set) var outputFormat: LightOutputFormat = .rgba8Unorm
+    public var effectiveOutputResolve: OutputResolve { outputResolve.effective(for: outputFormat) }
+
+    public func setOutputResolve(_ value: OutputResolve) {
+        outputResolve = value.sanitized()
+    }
+
     public private(set) var passCount = 0
     /// Preserve each cascade and render its unmerged interval for inspection.
     public var inspectCascades = false
@@ -91,7 +100,9 @@ public final class LightGLRenderer {
         }
     }
 
-    private var primTexture: UInt32 = 0
+    private var primData = GLRecordTexture(words: 6)
+    private var primTexture: UInt32 { primData.texture }
+    var fieldTarget: RuneGLPassTarget? { targets[.field] }
     private var cachedPrims: [Prim]?
     private var targetSize = SIMD2<Int32>.zero
     private var geometryReady = false
@@ -153,7 +164,7 @@ public final class LightGLRenderer {
     }
 
     static func shader(_ name: String) throws -> String {
-        guard let url = Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "GL") else {
+        guard let url = RuneLightShaders.resourceBundle.url(forResource: name, withExtension: nil, subdirectory: "GL") else {
             throw RenderError("Missing RuneLight shader \(name)")
         }
         return try String(contentsOf: url, encoding: .utf8)
@@ -190,13 +201,12 @@ public final class LightGLRenderer {
         inspection = nil
         if let current {
             clearTargets(current)
-            rune_gl_pass_delete_texture(current, primTexture)
+            primData.release(current)
             rune_gl_pass_close(current)
         } else {
             targets.removeAll()
             rune_gl_pass_abandon(device)
         }
-        primTexture = 0
         cachedPrims = nil
         self.device = nil
         #if os(Linux) || os(Windows) || os(macOS)
@@ -223,25 +233,12 @@ public final class LightGLRenderer {
     }
 
     private func uploadPrimitives(_ prims: [Prim]) throws {
-        guard cachedPrims != prims else { return }
-        guard let height = Int32(exactly: max(1, prims.count)) else { throw RenderError("Too many lighting primitives") }
-        var error = [CChar](repeating: 0, count: 512)
-        let capacity = error.count
-        let sameSize = primTexture != 0 && cachedPrims?.count == prims.count
-        try prims.withUnsafeBytes { raw in
-            if sameSize {
-                guard rune_gl_pass_update_texture(device, primTexture, RuneGLPassRGBA32F, 6, height,
-                                                  raw.baseAddress, &error, capacity) != 0 else { throw Self.error(error) }
-            } else {
-                let tex = rune_gl_pass_texture(device, RuneGLPassRGBA32F, 6, height,
-                                              prims.isEmpty ? nil : raw.baseAddress, 0, &error, capacity)
-                guard tex != 0 else { throw Self.error(error) }
-                rune_gl_pass_delete_texture(device, primTexture)
-                primTexture = tex
-            }
-        }
-        cachedPrims = prims
+        guard cachedPrims != prims, let device else { return }
+        cachedPrims = nil
         geometryReady = false
+        try primData.reserve(max(1, prims.count), dimension: Int(rune_gl_pass_max_texture_size(device)), device: device)
+        try primData.upload(prims, device: device)
+        cachedPrims = prims
     }
 
     private func emission(for scene: LightScene, override: UInt32?) -> UInt32 {
@@ -261,11 +258,15 @@ public final class LightGLRenderer {
     /// Inputs are full-size linear-color GL textures in normal framebuffer orientation. Text is premultiplied.
     /// Supply a zero GL texture for an empty text layer. Inputs must be distinct from the destination.
     /// A lighting-free scene returns false and leaves the destination untouched, matching Metal.
+    /// Set outputFormat for a floating-point or hardware-encoded destination.
+    /// If omitted, encodeSRGB selects shader encoding as in earlier GL releases.
     @discardableResult
     public func render(
         scene: LightScene, width: Int, height: Int, baseTexture: UInt32, textTexture: UInt32,
-        framebuffer: UInt32? = nil, emissionTexture: UInt32? = nil, encodeSRGB: Bool = true
+        framebuffer: UInt32? = nil, emissionTexture: UInt32? = nil, encodeSRGB: Bool = true,
+        outputFormat: LightOutputFormat? = nil
     ) throws -> Bool {
+        self.outputFormat = outputFormat ?? (encodeSRGB ? .rgba8Unorm : .rgba8UnormSRGB)
         passCount = 0
         fluenceTexture = nil
         visibilityTexture = nil
@@ -290,7 +291,9 @@ public final class LightGLRenderer {
 
         var frame = LightFrameUniforms.make(
             scene: scene, width: UInt32(w), height: UInt32(h), fieldSize: (UInt32(fw), UInt32(fh)),
-            giSize: (UInt32(gw), UInt32(gh)), encode: encodeSRGB, extraEmission: emissionInput != 0)
+            giSize: (UInt32(gw), UInt32(gh)),
+            resolve: packFrameResolve(format: self.outputFormat, resolve: outputResolve),
+            extraEmission: emissionInput != 0)
         let groupCount = max(1, (Int32(frame.counts.y) + 3) / 4)
         let shaftBands: Int32 = frame.counts.w & 2 == 0 ? 1 : 2
         let field = try target(.field, fw, fh)
@@ -319,9 +322,10 @@ public final class LightGLRenderer {
             withUnsafeBytes(of: stage) { block.replaceSubrange(144..<160, with: $0) }
             var error = [CChar](repeating: 0, count: 1024)
             let capacity = error.count
+            let mode = pass == .composite && self.outputFormat.isSRGB ? RuneGLPassReplaceSRGB : RuneGLPassReplace
             let ok = block.withUnsafeBytes { uniforms in
                 rune_gl_pass_draw_instances(device, programs[pass], dst.framebuffer, dst.width, dst.height, textures,
-                                            textures.count, uniforms.baseAddress, uniforms.count, RuneGLPassReplace,
+                                            textures.count, uniforms.baseAddress, uniforms.count, mode,
                                             instances, &error, capacity)
             }
             guard ok != 0 else { throw RenderError("\(pass.rawValue) lighting pass: \(Self.error(error))") }

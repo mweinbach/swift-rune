@@ -1,10 +1,80 @@
 import Foundation
+#if os(WASI) && RUNE_BROWSER_TEXT
+import CRuneDesktopText
+#endif
 
 #if os(macOS)
 import AppKit
 #endif
 
-// MARK: - LocalTime (`crates/rune/src/time/local.rs`)
+// MARK: - LocalTime (`crates/rune-core/src/time/local.rs`)
+
+#if canImport(Darwin) || os(Linux) || os(Android)
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Android)
+import Android
+#endif
+
+/// Identify either the process override or the current localtime file. Follow
+/// symlinks so replacing the zone database target is observable as well.
+struct LocalTimeZoneSource: Equatable {
+    private struct FileStamp: Equatable {
+        var device, inode, size, modified, modifiedNs, changed, changedNs: UInt64
+    }
+    private var timeZone: Data?
+    private var directory: Data?
+    private var file: FileStamp?
+
+    init(path: String = "/etc/localtime", readEnvironment: Bool = true) {
+        if readEnvironment, let tz = getenv("TZ") {
+            timeZone = Data(bytes: tz, count: strlen(tz))
+            directory = getenv("TZDIR").map { Data(bytes: $0, count: strlen($0)) }
+        } else {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return }
+            #if canImport(Darwin)
+            let m = info.st_mtimespec
+            let c = info.st_ctimespec
+            #else
+            let m = info.st_mtim
+            let c = info.st_ctim
+            #endif
+            file = FileStamp(device: UInt64(truncatingIfNeeded: info.st_dev),
+                             inode: UInt64(truncatingIfNeeded: info.st_ino),
+                             size: UInt64(truncatingIfNeeded: info.st_size),
+                             modified: UInt64(truncatingIfNeeded: m.tv_sec),
+                             modifiedNs: UInt64(truncatingIfNeeded: m.tv_nsec),
+                             changed: UInt64(truncatingIfNeeded: c.tv_sec),
+                             changedNs: UInt64(truncatingIfNeeded: c.tv_nsec))
+        }
+    }
+}
+
+/// POSIX does not require localtime_r to refresh the active time zone.
+/// Hold the same lock across source detection, refresh and conversion.
+private final class LocalTimeZoneState: @unchecked Sendable {
+    static let shared = LocalTimeZoneState()
+    private let lock = NSLock()
+    private var source: LocalTimeZoneSource?
+
+    func offset(at seconds: Int64) -> Int32? {
+        guard var instant = time_t(exactly: seconds) else { return nil }
+        return lock.withLock {
+            let current = LocalTimeZoneSource()
+            if source != current {
+                tzset()
+                source = current
+            }
+            var local = tm()
+            guard localtime_r(&instant, &local) != nil else { return nil }
+            return Int32(exactly: local.tm_gmtoff)
+        }
+    }
+}
+#endif
 
 /// Wall-clock date and time components for an epoch millisecond timestamp (`rune::time::LocalTime`).
 public struct LocalTime: Sendable, Equatable, Hashable {
@@ -83,14 +153,19 @@ public struct LocalTime: Sendable, Equatable, Hashable {
     }
 
     private static func osOffsetSeconds(atUnixSeconds secs: Int64) -> Int32? {
-        #if os(macOS) || os(iOS) || os(Linux)
-        var t = time_t(clamping: secs)
-        if Int64(t) != secs { return nil }
-        var localTm = tm()
-        guard localtime_r(&t, &localTm) != nil else { return nil }
-        return Int32(localTm.tm_gmtoff)
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        let offset = rune_browser_timezone_offset(Double(secs) * 1_000)
+        return offset.isFinite ? Int32(exactly: offset) : nil
+        #elseif os(WASI)
+        return nil
+        #elseif canImport(Darwin) || os(Linux) || os(Android)
+        return LocalTimeZoneState.shared.offset(at: secs)
         #else
-        return Int32(TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: TimeInterval(secs))))
+        #if os(Windows)
+        // Match the native FILETIME range (1601 through 30827).
+        guard (-11_644_473_600...910_670_515_199).contains(secs) else { return nil }
+        #endif
+        return Int32(exactly: TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: TimeInterval(secs))))
         #endif
     }
 }

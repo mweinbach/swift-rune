@@ -47,7 +47,7 @@ struct LiveOnlyFullParityTests {
                     .child(
                         el().key("recorder").size(40, 40).focusable(true)
                             .onPhysicalInput { st, ev, tx in
-                                guard case .key(_, _, let pressed, _) = ev, !pressed else {
+                                guard case .key(_, _, let pressed, _, _, _) = ev, !pressed else {
                                     return false
                                 }
                                 st.physical += 1
@@ -441,8 +441,15 @@ struct LiveOnlyFullParityTests {
 
 @Suite("Growth Walk Parity Tests (growth/walk.rs)")
 struct GrowthWalkParityTests {
+    // The upstream walk still rounds every spring position to Float.
+    // Track the residual introduced in growth.rs independently here so the
+    // original bit-for-bit checks also cover subpixel motion on large rows.
     private struct Dev {
-        var h: Float = 0
+        var height: Double = 0
+        var h: Float {
+            get { Float(height) }
+            set { height = Double(newValue) }
+        }
         var v: Float = 0
         var target: Float = 0
         var age: Float = 0
@@ -466,10 +473,10 @@ struct GrowthWalkParityTests {
         var shut: Bool = false
 
         static func settled(_ h: Float) -> Dev {
-            Dev(h: h, v: 0, target: h)
+            Dev(height: Double(h), v: 0, target: h)
         }
 
-        var moving: Bool { !atRest(target - h) || mask > 0.01 }
+        var moving: Bool { !atRest(Float(Double(target) - height)) || mask > 0.01 }
 
         func atRest(_ remaining: Float) -> Bool {
             let (dist, speed): (Float, Float) = (duration > 0.0 || target == 0.0)
@@ -518,7 +525,7 @@ struct GrowthWalkParityTests {
         mutating func hideAbove(_ above: Float) -> Float {
             let pinned = lift() + h
             let cut = max(0, min(above, h - target))
-            h -= cut
+            height -= Double(cut)
             span = abs(target - h)
             slide = (pinned, -1.0)
             riding = true
@@ -582,35 +589,44 @@ struct GrowthWalkParityTests {
             let dt: Float = 1.0 / 240.0
             let sp = spring.withDuration(max(spring.duration, duration) * max(edge.duration, 0.05))
             let aim = stage ?? target
-            let rem = aim - h
-            if stage != nil && abs(rem) < 1.0 {
+            let rem = Float(Double(aim) - height)
+            let stageThreshold: Float = abs(target - aim) <= 1e-4 ? 1.0 / 16.0 : 1
+            // Sample the displacement about the fixed endpoint rather than
+            // rounding the absolute row height before the next sample.
+            func position(_ spring: Spring, _ goal: Float) -> (Double, Float) {
+                let (offset, nextV) = spring.sample(from: Float(height - Double(goal)),
+                                                    velocity: v, target: 0, at: dt)
+                return (Double(goal) + Double(offset), nextV)
+            }
+            if stage != nil && abs(rem) < stageThreshold {
                 restore += lift()
                 slide = nil
                 riding = false
                 h = target
                 v = 0
                 stage = nil
-            } else if atRest(rem) {
+            } else if stage == nil && atRest(rem) {
                 h = target
                 v = 0
                 if paced { age += dt }
             } else if paced && rem > 0 {
                 climb(rem, carryingTail: carryingTail)
             } else if !streaming, let own = glide {
-                let (x, nv) = own.sample(from: h, velocity: v, target: aim, at: dt)
-                let landed = (rem >= 0 && x >= aim) || (rem <= 0 && x <= aim)
-                h = landed ? aim : x
+                let (x, nv) = position(own, aim)
+                let landed = (rem >= 0 && x >= Double(aim)) || (rem <= 0 && x <= Double(aim))
+                height = landed ? Double(aim) : x
                 v = landed ? 0 : nv
                 age += dt
             } else if whole {
                 let scaled = sp.withDuration(sp.duration * Float.maximum(sqrtf(span / 300.0), 1.0))
-                let (x, nv) = scaled.sample(from: h, velocity: v, target: target, at: dt)
-                let landed = (rem >= 0 && x >= target) || (rem <= 0 && x <= target)
-                h = landed ? target : x
+                let (x, nv) = position(scaled, target)
+                let landed = (height <= Double(target) && x >= Double(target))
+                    || (height >= Double(target) && x <= Double(target))
+                height = landed ? Double(target) : x
                 v = landed ? 0 : nv
                 age += dt
             } else {
-                let (x, _) = sp.sample(from: h, velocity: v, target: target, at: dt)
+                let (x, _) = position(sp, target)
                 var cap: Float = abs(rem) > 240.0 ? 16.0 * 60.0 : 11.5 * 60.0
                 if carryingTail { cap = min(cap, 7.5 * 60.0) }
                 cap = min(cap, 1.875 * 60.0 * expf(28.2 * age))
@@ -620,13 +636,12 @@ struct GrowthWalkParityTests {
                 let braking = sqrtf(2.0 * 1800.0 * abs(rem))
                 cap = max(cap, min(abs(v) - 1800.0 * dt, braking))
                 cap = min(cap, 14.0 * abs(rem) + 3.0)
-                var d = x - h
-                let lim = cap * dt
-                d = min(lim, max(-lim, d))
-                let landed = (rem >= 0 && d >= rem) || (rem <= 0 && d <= rem)
-                if landed { d = rem }
-                h += d
-                v = landed ? 0 : d / dt
+                let distance = Double(target) - height
+                let lim = Double(cap * dt)
+                let d = min(lim, max(-lim, x - height))
+                let landed = (distance >= 0 && d >= distance) || (distance <= 0 && d <= distance)
+                height = landed ? Double(target) : height + d
+                v = landed ? 0 : Float(d / Double(dt))
                 age += dt
             }
             let left = max(0, target - h)
@@ -678,6 +693,7 @@ struct GrowthWalkParityTests {
 
     private func mismatch(_ t: GrowTrack, _ d: Dev) -> String? {
         if t.h.bitPattern != d.h.bitPattern { return "h \(t.h) vs \(d.h)" }
+        if t.exactH.bitPattern != d.height.bitPattern { return "precise height" }
         if t.v.bitPattern != d.v.bitPattern { return "v \(t.v) vs \(d.v)" }
         if t.target.bitPattern != d.target.bitPattern { return "target \(t.target) vs \(d.target)" }
         if t.age.bitPattern != d.age.bitPattern { return "age \(t.age) vs \(d.age)" }
@@ -700,7 +716,7 @@ struct GrowthWalkParityTests {
         return nil
     }
 
-    @Test("growth/walk.rs:386 - sequence walk matches literal Dev reference")
+    @Test("growth/walk.rs - sequence walk matches the residual-preserving reference")
     func everySequenceOfEventsMatchesDev() {
         let foldSpring = Spring(duration: 0.18, bounce: 0.0)
         let alphabet: [Ev] = [

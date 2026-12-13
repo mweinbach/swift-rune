@@ -10,6 +10,10 @@ RuneLinuxDrag *rune_linux_drag_open(uint32_t window_id) {
     return NULL;
 }
 
+int rune_linux_drag_supports_direct_save(const RuneLinuxDrag *drag) {
+    return drag && drag->direct_save;
+}
+
 int rune_linux_drag_begin(RuneLinuxDrag *drag, RuneMimeData *payload, unsigned operations, int within_app) {
     return rune_linux_drag_begin_with_preview(drag, payload, operations, within_app, NULL);
 }

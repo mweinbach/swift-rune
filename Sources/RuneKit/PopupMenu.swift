@@ -3,59 +3,6 @@ import Rune
 
 // MARK: - In-window `PopupMenuRequest` Fallback (`overlays/popup_menu.rs`, `#2347`, `#2722`)
 
-/// Thread-safe store tracking open submenu index paths per `Menu.fromPopupMenu` key across frames.
-private final class PopupMenuSubmenuStore: @unchecked Sendable {
-    static let shared = PopupMenuSubmenuStore()
-
-    private struct Record {
-        var menu: PopupMenu
-        var openPath: [Int]
-    }
-
-    private let lock = NSLock()
-    private var records: [String: Record] = [:]
-
-    func currentPath(for key: String, menu: PopupMenu) -> [Int] {
-        lock.lock()
-        defer { lock.unlock() }
-        if let rec = records[key], rec.menu == menu {
-            return rec.openPath
-        }
-        records[key] = Record(menu: menu, openPath: [])
-        return []
-    }
-
-    func setOpen(_ open: Bool, path: [Int], for key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard var rec = records[key] else { return }
-        if open {
-            rec.openPath = path
-        } else if rec.openPath.starts(with: path) {
-            rec.openPath = Array(path.dropLast())
-        }
-        records[key] = rec
-    }
-
-    func toggle(path: [Int], for key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard var rec = records[key] else { return }
-        if rec.openPath.starts(with: path) {
-            rec.openPath = Array(path.dropLast())
-        } else {
-            rec.openPath = path
-        }
-        records[key] = rec
-    }
-
-    func clear(for key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        records.removeValue(forKey: key)
-    }
-}
-
 private func popupMenuPathSlug(_ path: [Int]) -> String {
     path.map(String.init).joined(separator: "-")
 }
@@ -77,6 +24,7 @@ private func formatPopupMenuShortcut(_ raw: String) -> String {
 }
 
 private func mapPopupEntries<State>(
+    request: PopupMenuRequest,
     menuKey: String,
     entries: [PopupMenuEntry],
     prefix: [Int],
@@ -93,6 +41,7 @@ private func mapPopupEntries<State>(
             var row = MenuItem<State>(item.title)
                 .key("\(menuKey)-item-\(id)")
                 .disabled(!item.enabled)
+            if let key = item.accessKeyChar { row = row.accessKey(key) }
             if item.checked {
                 row = row.checked(true)
             }
@@ -100,7 +49,7 @@ private func mapPopupEntries<State>(
                 row = row.shortcut(formatPopupMenuShortcut(keyEquiv))
             }
             row = row.onSelectTx { s, tx in
-                PopupMenuSubmenuStore.shared.clear(for: menuKey)
+                request.submenuOpenPath = []
                 onResolve(&s, id, &tx)
             }
             return .item(row)
@@ -109,6 +58,7 @@ private func mapPopupEntries<State>(
             let path = prefix + [idx]
             let isOpen = enabled && currentOpen.starts(with: path)
             let subEntries = mapPopupEntries(
+                request: request,
                 menuKey: menuKey,
                 entries: submenu.entries,
                 prefix: path,
@@ -116,15 +66,16 @@ private func mapPopupEntries<State>(
                 onResolve: onResolve
             )
             let subKey = "\(menuKey)-sub-\(popupMenuPathSlug(path))"
-            let row = MenuItem<State>(title)
+            var row = MenuItem<State>(title)
                 .key(subKey)
                 .disabled(!enabled)
-                .submenu(subEntries, open: isOpen)
+            if let key = submenu.accessKeyChar { row = row.accessKey(key) }
+            row = row.submenu(subEntries, open: isOpen)
                 .onSubmenu { _, open in
-                    PopupMenuSubmenuStore.shared.setOpen(open, path: path, for: menuKey)
+                    request.updateSubmenu(open, at: path)
                 }
                 .onSelect { _ in
-                    PopupMenuSubmenuStore.shared.toggle(path: path, for: menuKey)
+                    request.updateSubmenu(nil, at: path)
                 }
             return .item(row)
         }
@@ -145,8 +96,9 @@ extension Menu {
         request: PopupMenuRequest,
         onResolve: @escaping (inout State, String?, inout Tx) -> Void
     ) -> Menu<State> {
-        let currentOpen = PopupMenuSubmenuStore.shared.currentPath(for: key, menu: request.menu)
+        let currentOpen = request.submenuOpenPath
         let entries = mapPopupEntries(
+            request: request,
             menuKey: key,
             entries: request.menu.entries,
             prefix: [],
@@ -159,7 +111,7 @@ extension Menu {
             .minWidth(max(request.minWidth, 160.0))
             .open(true)
             .onCloseTx { s, tx in
-                PopupMenuSubmenuStore.shared.clear(for: key)
+                request.submenuOpenPath = []
                 onResolve(&s, nil, &tx)
             }
 
@@ -178,7 +130,7 @@ extension Menu {
                     .gutter(4.0)
             }
             if case .key(let anchorKey) = request.anchor {
-                menu = menu.withFocusReturn(anchorKey)
+                menu = menu.focusReturn(anchorKey)
             }
         } else {
             let p = request.point.window
@@ -190,6 +142,7 @@ extension Menu {
             case .item(let i): menu = menu.item(i)
             case .separator: menu = menu.separator()
             case .label(let l): menu = menu.groupLabel(l)
+            case .custom(let row): menu = menu.custom(row)
             }
         }
         return menu

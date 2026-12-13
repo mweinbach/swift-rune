@@ -7,6 +7,7 @@
 // A standalone WASI command has only Preview 1 imports and uses Rune's bitmap font.
 #ifdef RUNE_BROWSER_TEXT
 #define IMPORT(name) __attribute__((import_module("rune_text"), import_name(name)))
+IMPORT("color_icon_rgba") extern int32_t browser_color_icon_rgba(const uint8_t *, int32_t, int32_t, uint8_t *);
 IMPORT("spell_request") extern int32_t browser_spell_request(int32_t, const uint8_t *, int32_t);
 IMPORT("spell_read") extern void browser_spell_read(uint8_t *, int32_t);
 int32_t rune_browser_spell_request(int32_t op, const uint8_t *input, int32_t length) {
@@ -20,7 +21,7 @@ IMPORT("word_range") extern void browser_word_range(const uint8_t *, int32_t, in
 IMPORT("dictionary_lines") extern void browser_dictionary_lines(const uint8_t *, int32_t, uint8_t *);
 IMPORT("dictionary_words") extern void browser_dictionary_words(const uint8_t *, int32_t, uint8_t *);
 IMPORT("create") extern uint32_t browser_create(const char *, int32_t, const char *, int32_t,
-    float, int32_t, int32_t, int32_t, int32_t, RuneDesktopLineMetrics *, uint32_t, int32_t);
+    float, int32_t, int32_t, int32_t, int32_t, RuneDesktopLineMetrics *, uint32_t, int32_t, int32_t);
 IMPORT("release") extern void browser_release(uint32_t);
 IMPORT("extract_ink") extern uint32_t browser_extract_ink(uint32_t, int32_t, int32_t,
     RuneDesktopLineMetrics *, uint32_t);
@@ -32,7 +33,25 @@ IMPORT("mask") extern int32_t browser_mask(uint32_t, int32_t, int32_t, int32_t, 
 IMPORT("has_color") extern int32_t browser_has_color(uint32_t, int32_t);
 IMPORT("color") extern int32_t browser_color(uint32_t, int32_t, int32_t, int32_t, int32_t, uint8_t *);
 IMPORT("font") extern int32_t browser_register_font(const uint8_t *, uint32_t);
+IMPORT("font_weight") extern void browser_font_weight(const char *, int32_t, float, float, float);
 IMPORT("font_url") extern void browser_font_url(const char *, int32_t, int32_t);
+IMPORT("panic") extern void browser_note_panic(const char *, size_t, const char *, size_t, const char *, size_t);
+void rune_browser_note_panic(const char *message, size_t message_len, const char *location, size_t location_len,
+                             const char *phase, size_t phase_len) {
+    browser_note_panic(message, message_len, location, location_len, phase, phase_len);
+}
+IMPORT("native_view") extern uint32_t browser_native_view(uint32_t, uint64_t, const char *, size_t);
+uint32_t rune_browser_native_view(uint32_t operation, uint64_t id, const char *element, size_t length) {
+    return browser_native_view(operation, id, element, length);
+}
+IMPORT("document_color_scheme") extern void browser_document_color_scheme(int32_t);
+void rune_browser_document_color_scheme(int32_t dark) {
+    browser_document_color_scheme(dark);
+}
+IMPORT("history") extern int32_t browser_history(int32_t, const char *, size_t, uint8_t *, size_t);
+int32_t rune_browser_history(int32_t op, const char *url, size_t length, uint8_t *output, size_t capacity) {
+    return browser_history(op, url, length, output, capacity);
+}
 IMPORT("configure") extern void browser_configure(uint32_t, const char *, int32_t, const char *,
     int32_t, const char *, int32_t, RuneDesktopLineMetrics *, uint32_t);
 #elif defined(__clang__)
@@ -41,6 +60,16 @@ IMPORT("configure") extern void browser_configure(uint32_t, const char *, int32_
 #endif
 
 #ifdef RUNE_BROWSER_TEXT
+int32_t rune_browser_color_icon_rgba(const uint8_t *plan, int32_t length, int32_t px, uint8_t *output) {
+    if (plan && length > 0 && length <= 4 * 1024 * 1024 && px > 0 && px <= 4096 && output)
+        return browser_color_icon_rgba(plan, length, px, output);
+    return 0;
+}
+
+void rune_browser_font_weight(const char *family, float weight, float low, float high) {
+    browser_font_weight(family, family ? (int32_t)strlen(family) : 0, weight, low, high);
+}
+
 void rune_browser_font_url(const char *url, int32_t late) {
     if (url) browser_font_url(url, (int32_t)strlen(url), late);
 }
@@ -80,13 +109,20 @@ RuneDesktopLine *rune_desktop_line_create(const char *text, int32_t length, cons
 RuneDesktopLine *rune_browser_line_create_configured(const char *text, int32_t length, const char *family,
     float size, int32_t weight, int32_t italic, int32_t mono, int32_t direction,
     const char *language, const char *features, const char *variations) {
+    return rune_browser_line_create_for_stack(text, length, family, size, weight, italic, mono,
+        direction, language, features, variations, -1);
+}
+
+RuneDesktopLine *rune_browser_line_create_for_stack(const char *text, int32_t length, const char *family,
+    float size, int32_t weight, int32_t italic, int32_t mono, int32_t direction,
+    const char *language, const char *features, const char *variations, int32_t explicit_inter) {
 #ifdef RUNE_BROWSER_TEXT
     if (!text || length < 0 || !isfinite(size) || size <= 0 || size > 4096) return NULL;
     RuneDesktopLine *line = calloc(1, sizeof *line);
     if (!line) return NULL;
     const int configured = (language && *language) || (features && *features) || (variations && *variations);
     line->handle = browser_create(text, length, family, family ? (int32_t)strlen(family) : 0,
-        size, weight, italic, mono, direction, &line->metrics, sizeof(line->metrics), configured);
+        size, weight, italic, mono, direction, &line->metrics, sizeof(line->metrics), configured, explicit_inter);
     if (line->handle) {
         if (configured) rune_desktop_line_configure(line, language, features, variations);
         return line;

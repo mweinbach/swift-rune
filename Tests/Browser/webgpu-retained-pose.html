@@ -1,0 +1,73 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Retained scroll projections and chrome</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import {RuneWebGL, loadRuneShaders} from '../../Sources/Rune/Resources/Web/rune-webgl.mjs';
+import {RuneWebGPU} from '../../Sources/Rune/Resources/Web/rune-webgpu.mjs';
+import {poseScene, ordinaryScene} from './retained-pose-scene.mjs';
+
+const width = 96, height = 64;
+async function check(api) {
+    const canvas = document.createElement('canvas');
+    const driver = api === 'WebGL' ? new RuneWebGL(canvas, await loadRuneShaders()) : await RuneWebGPU.create(canvas);
+    const reader = new OffscreenCanvas(width, height).getContext('2d', {willReadFrequently:true});
+    const patches = [];
+    let projections = 0;
+    if (driver.gl) {
+        const gl = driver.gl;
+        const write = gl.bufferSubData.bind(gl), uniform = gl.uniform4fv.bind(gl);
+        gl.bufferSubData = (...args) => {
+            if (gl.getParameter(gl.ARRAY_BUFFER_BINDING) === driver.instances)
+                patches.push([args[1], (args[4] ?? args[2].length) * args[2].BYTES_PER_ELEMENT]);
+            return write(...args);
+        };
+        gl.uniform4fv = (where, data, ...rest) => {
+            if (where === driver.primitive.uniforms.uPoseProjection && data.byteLength === 16) projections++;
+            return uniform(where, data, ...rest);
+        };
+    } else {
+        const queue = driver.device.queue, write = queue.writeBuffer.bind(queue);
+        queue.writeBuffer = (...args) => {
+            if (args[0] === driver.instances)
+                patches.push([args[1], (args[4] ?? args[2].length) * args[2].BYTES_PER_ELEMENT]);
+            if (args[0] === driver.poseProjection && args[2].byteLength === 16) projections++;
+            return write(...args);
+        };
+    }
+    function read(bytes) {
+        driver.draw(bytes, 0, bytes.byteLength);
+        reader.drawImage(canvas, 0, 0);
+        return reader.getImageData(0, 0, width, height).data;
+    }
+    const turns = [{dy:0}, {dy:7}, {dy:14, top:22}, {dy:24}, {dy:10, top:18}, {dy:0, top:12}];
+    try {
+        let top = 12;
+        const expected = turns.map(step => read(ordinaryScene(step.dy, top = step.top ?? top)));
+        if (expected[0].every((v,i) => v === expected[3][i])) throw Error(api + ' ordinary paint is blank');
+        for (const [i, step] of turns.entries()) {
+            const before = projections;
+            patches.length = 0;
+            const pixels = read(poseScene({...step, arm:i === 0}));
+            const at = pixels.findIndex((v,j) => v !== expected[i][j]);
+            if (at >= 0) throw Error(api + ' pixel mismatch on turn ' + i + ' at byte ' + at +
+                ' actual ' + pixels[at] + ' expected ' + expected[i][at]);
+            if (projections !== before + 1) throw Error(api + ' expected a single projection write');
+            if (i > 0) {
+                const want = step.top === undefined ? [] : [[640,128]];
+                if (JSON.stringify(patches) !== JSON.stringify(want))
+                    throw Error(api + ' unexpected instance uploads ' + JSON.stringify(patches));
+            }
+        }
+        const ordinary = read(ordinaryScene());
+        if (ordinary.some((v,i) => v !== expected[0][i])) throw Error(api + ' stale scroll on disarm');
+        return {projections, pixels: turns.length * width * height};
+    } finally { driver.dispose(); }
+}
+try {
+    const gl = await check('WebGL'), gpu = await check('WebGPU');
+    document.getElementById('result').textContent = 'PASS ' + JSON.stringify({gl, gpu});
+} catch (error) {
+    document.getElementById('result').textContent = 'FAIL ' + error.stack;
+}
+</script>

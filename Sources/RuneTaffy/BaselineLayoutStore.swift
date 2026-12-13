@@ -18,6 +18,7 @@ public struct BaselineLayoutStore: Sendable {
     private var slotForNode: [UInt32] = []
     private var free: [UInt32] = []
     private var scratch: [NodeId] = []
+    private var flattening = false
 
     public init(capacity: Int = 32) {
         tree = TaffyTree(capacity: capacity)
@@ -31,6 +32,7 @@ public struct BaselineLayoutStore: Sendable {
     public var liveCount: Int { byKey.count }
 
     public mutating func beginCommit() {
+        flattening = true
         scratch.removeAll(keepingCapacity: true)
         for index in entries.indices { entries[index]?.used = false }
     }
@@ -115,6 +117,7 @@ public struct BaselineLayoutStore: Sendable {
     }
 
     public mutating func finishFlatten() {
+        flattening = false
         for (key, raw) in byKey where entries[Int(raw)]?.used != true {
             remove(raw)
             byKey.removeValue(forKey: key)
@@ -137,9 +140,52 @@ public struct BaselineLayoutStore: Sendable {
         return SlotChildIter(children.map { slotForNode[$0.index] }[...])
     }
 
+    public func mountedStyle(key: UInt64, slot: SlotId) -> TaffyStyle? {
+        guard byKey[key] == slot.rawValue, entries[Int(slot.rawValue)]?.used == true else { return nil }
+        return style(slot)
+    }
+
+    public func hasCachedLayout(_ slot: SlotId) -> Bool {
+        let index = Int(slot.rawValue)
+        guard entries.indices.contains(index), let item = entries[index] else { return false }
+        return (try? tree.dirty(item.id)) == false
+    }
+
+    public mutating func trimInPlace(idleRest: Bool) {
+        guard !flattening else { return }
+        scratch.removeAll(keepingCapacity: !idleRest)
+        if idleRest && byKey.isEmpty { self = Self(capacity: 0); return }
+        while !entries.isEmpty && entries.last! == nil { entries.removeLast() }
+        let limit = UInt32(entries.count)
+        free.removeAll { $0 >= limit }
+    }
+
+    public mutating func trim(idleRest: Bool, root: inout SlotId, remap: (UInt32, SlotId) -> Void) {
+        trimInPlace(idleRest: idleRest)
+    }
+
+    public mutating func trim(idleRest: Bool, remap: (UInt32, SlotId) -> Void) {
+        trimInPlace(idleRest: idleRest)
+    }
+
     public func style(_ slot: SlotId) -> TaffyStyle { try! tree.style(id(slot)) }
     public func boxLayout(_ slot: SlotId) -> BoxLayout { BoxLayout.from(try! tree.unroundedLayout(id(slot))) }
     public func layout(_ slot: SlotId) -> Layout { try! tree.layout(id(slot)) }
+
+    public func detailedGridInfo(_ slot: SlotId) -> DetailedGridInfo? {
+        let i = Int(slot.rawValue)
+        guard entries.indices.contains(i), let entry = entries[i] else { return nil }
+        return tree.detailedGridInfo(entry.id)
+    }
+
+    /// The reference tree has no mutable container-baseline cache.
+    public mutating func setFirstBaseline(_ slot: SlotId, _ value: Float?) {}
+
+    public func firstBaseline(_ slot: SlotId) -> Float? {
+        let i = Int(slot.rawValue)
+        guard entries.indices.contains(i), let entry = entries[i] else { return nil }
+        return tree.firstBaseline(entry.id)
+    }
 
     public func mountedNodeIndex(key: UInt64) -> Int? {
         guard let raw = byKey[key], let entry = entries[Int(raw)], entry.used else { return nil }
@@ -157,6 +203,10 @@ public struct BaselineLayoutStore: Sendable {
         entries[Int(slot.rawValue)]!.mutated = true
     }
 
+    public mutating func restoreStyleAfterSubtree(_ slot: SlotId, style: TaffyStyle) {
+        setStyleAndMarkAncestors(slot, style: style, ancestors: [])
+    }
+
     public mutating func markDirtyAndAncestors(_ slot: SlotId, ancestors: [SlotId]) {
         let node = id(slot)
         try! tree.markDirty(node)
@@ -164,6 +214,17 @@ public struct BaselineLayoutStore: Sendable {
 
     public mutating func markAllDirty() {
         for case let entry? in entries where entry.measure != nil { try! tree.markDirty(entry.id) }
+    }
+
+    /// The baseline adapter computes a root layout without restoring its old
+    /// parent-relative origin. Callers can choose a full solve by checking this.
+    public var supportsSubtreeLayout: Bool { false }
+
+    public mutating func computeSubtreeLayout(
+        subroot: SlotId, availableSpace: Size<AvailableSpace>, rounding: Bool = false,
+        measureLeaf: @escaping @Sendable (LayoutInput, Int?, TaffyStyle) -> LayoutOutput
+    ) {
+        computeLayout(root: subroot, availableSpace: availableSpace, rounding: rounding, measureLeaf: measureLeaf)
     }
 
     public mutating func computeLayout(

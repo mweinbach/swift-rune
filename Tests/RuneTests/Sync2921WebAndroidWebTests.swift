@@ -338,6 +338,32 @@ struct Sync2921WebAndroidWebTests {
         #expect(startup == .done)
     }
 
+    @Test func replacementFailuresConsumeTheSameBudgetAsDeviceLoss() {
+        let recent = WebGpuLossWindow(losses: 2, lastLossAt: 1)
+        #expect(recent.effectiveLosses(at: 300.99) == 2)
+        #expect(recent.effectiveLosses(at: 301) == 1)
+        #expect(recent.effectiveLosses(at: 601) == 0)
+        var recovery = WebGpuRecovery.idle(losses: recent)
+        var seq = Seq()
+        let retry = recovery.step(seq: &seq, event: .deviceLost(now: 301, reason: "reset")).array
+        guard case .scheduleRetry(let token, let delay) = retry.first else {
+            Issue.record("Expected a retry after five quiet minutes")
+            return
+        }
+        #expect(delay == 0.2)
+        let effects = recovery.step(seq: &seq, event: .retryDue(attempt: token)).array
+        guard case .acquire(let attempt) = effects.first else {
+            Issue.record("Expected a new adapter request")
+            return
+        }
+        #expect(recovery.step(seq: &seq, event: .acquireSucceeded(attempt: token)).isEmpty)
+        #expect(recovery.isAcquiring(attempt))
+        let failed = recovery.step(seq: &seq, event: .acquireFailed(attempt: attempt, now: 302, reason: "unavailable"))
+        #expect(failed.array == [.giveUp(reason: "unavailable")])
+        #expect(recovery.isExhausted)
+        #expect(recovery.step(seq: &seq, event: .deviceLost(now: 1200, reason: "late")).isEmpty)
+    }
+
     @Test("WebDrawMode, WebGpuRecovery, WebTerminal, WebHandoverState, and WebGlSyncPoll")
     func drawRecoveryAndHandoverMachines() {
         var mode = WebDrawMode.startCpu(.cpuFirst)
@@ -360,13 +386,15 @@ struct Sync2921WebAndroidWebTests {
 
         var seq = Seq()
         var recovery = WebGpuRecovery.idle(losses: WebGpuLossWindow())
-        for t in [1.0, 2.0, 3.0, 4.0] {
+        for t in [1.0, 2.0, 3.0] {
             let eff = recovery.step(seq: &seq, event: .deviceLost(now: t, reason: "device lost")).array
-            if t < 4.0 {
-                guard case .scheduleRetry(let tok, _) = eff.first else {
+            if t < 3.0 {
+                guard case .scheduleRetry(let tok, let delay) = eff.first else {
                     Issue.record("Expected scheduleRetry")
                     return
                 }
+                #expect(delay == t * 0.1)
+                #expect(recovery.step(seq: &seq, event: .deviceLost(now: t, reason: "duplicate")).isEmpty)
                 let acq = recovery.step(seq: &seq, event: .retryDue(attempt: tok)).array
                 guard case .acquire(let acqTok) = acq.first else {
                     Issue.record("Expected acquire")
@@ -634,7 +662,11 @@ struct Sync2921WebAndroidWebTests {
         #expect(WebKeyMap.translateMediaKey("Enter") == nil)
         #expect(WebKeyMap.keyBase(key: "a", mods: .none) == "a")
         #expect(WebKeyMap.keyBase(key: "A", mods: Mods(shift: true)) == "a")
-        #expect(WebKeyMap.keyBase(key: "a", mods: Mods(ctrl: true)) == nil)
+        #expect(WebKeyMap.keyBase(key: "a", mods: Mods(ctrl: true)) == "a")
+        #expect(WebKeyMap.keyBase(key: "Ö", mods: Mods(shift: true, cmd: true)) == "ö")
+        #expect(WebKeyMap.keyBase(key: "a", mods: Mods(alt: true)) == nil)
+        #expect(WebKeyMap.keyBase(key: "+", mods: Mods(shift: true, ctrl: true)) == nil)
+        #expect(WebKeyMap.keyBase(key: " ", mods: Mods(alt: true)) == " ")
 
         struct State {
             var lastDelta = Vec2(0, 0)
@@ -664,7 +696,9 @@ struct Sync2921WebAndroidWebTests {
         ), at: 0)
         #expect(initOut.action == .commitFrame)
         #expect(host.runtime.systemDark == true)
-        #expect(host.runtime.reducedMotion == true)
+        // The browser preference is visible immediately. The view can
+        // override it when the requested commit applies the effective value.
+        #expect(host.runtime.systemReducedMotion())
         #expect(host.runtime.systemReducedTransparency() == true)
         #expect(host.visualViewport?.bottom == 180)
 
@@ -678,6 +712,7 @@ struct Sync2921WebAndroidWebTests {
         #expect(host.runtime.state.lastDelta == Vec2(5, -3))
 
         _ = try host.renderGPUFrame(at: 0.4)
+        #expect(host.runtime.reducedMotion)
         #expect(frameDrawnCount == 1)
     }
 
@@ -734,7 +769,8 @@ struct Sync2921WebAndroidWebTests {
             event: .idleDue(attempt: idleTok, now: 1.85, scrolling: true)
         ).array
         #expect(e3 == [.flushNow])
-        #expect(state == .clean)
+        #expect(state == .cooldown(flushedAt: 1.85))
+        #expect(state.isClean)
 
         _ = WebA11yScheduler.step(
             seq: &seq, state: &state,

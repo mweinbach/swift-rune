@@ -1,27 +1,111 @@
+import RuneMotion
+
 /// A mask draw keeps its page-local UVs until every glyph page in this frame is known.
 internal typealias GlyphUVFixup = (
     index: Int, normUV: SIMD4<Float>, texW: Float, texH: Float, page: UInt16, forceScaled: Bool
 )
 
-/// Rasterized, fully visible label runs can move by whole device pixels without changing mask placement.
+/// Fully captured label runs can move by whole device pixels without changing mask placement.
 /// Shaping and hit geometry still run before this point. Retain the source buffers so changing
 /// the glyphs or their exact resting pens invalidates a replay through copy-on-write.
 internal struct RetainedLabelDraws {
+    /// The clip and fade travel with the current frame. Keep only the
+    /// mask draw's immutable fields and its page-local coordinates.
+    /// Paired lanes avoid the trailing alignment padding of SIMD4.
     struct Draw {
-        var instance: RenderInstance
-        var page: UInt16
+        private var xy: SIMD2<Float>
+        private let size: SIMD2<Float>
+        private let uvStart: SIMD2<Float>
+        private let uvEnd: SIMD2<Float>
+        private let rg: SIMD2<Float>
+        private let ba: SIMD2<Float>
+        let gamma: Float
+        let page: UInt16
+        private let lcd: UInt16
+
+        @inline(__always)
+        init(instance: RenderInstance, page: UInt16) {
+            self.init(rect: instance.rect, uv: instance.uv, fill: instance.fill, gamma: instance.params.w,
+                      page: page, lcd: UInt16(exactly: instance.radii.x) ?? 0)
+        }
+
+        @inline(__always)
+        init(rect: SIMD4<Float>, uv: SIMD4<Float>, fill: SIMD4<Float>, gamma: Float, page: UInt16, lcd: UInt16 = 0) {
+            xy = SIMD2(rect.x, rect.y)
+            size = SIMD2(rect.z, rect.w)
+            uvStart = SIMD2(uv.x, uv.y)
+            uvEnd = SIMD2(uv.z, uv.w)
+            rg = SIMD2(fill.x, fill.y)
+            ba = SIMD2(fill.z, fill.w)
+            self.gamma = gamma
+            self.page = page
+            self.lcd = lcd
+        }
+
+        var rect: SIMD4<Float> { SIMD4(xy.x, xy.y, size.x, size.y) }
+
+        mutating func setLocalOrigin(_ origin: SIMD2<Float>) { xy = origin }
+
+        /// Texture page selection is resolved in the frame's UV fixup
+        /// pass after all glyph and image draws have been assembled.
+        @inline(__always)
+        func materialize(rect: SIMD4<Float>, clip: SIMD4<Float>, fade: SIMD4<UInt32>) -> RenderInstance {
+            RenderInstance(rect: rect, radii: SIMD4(Float(lcd), 0, 0, 0),
+                           fill: SIMD4(rg.x, rg.y, ba.x, ba.y), border: .zero,
+                           params: SIMD4(0, KIND_GLYPH, 0, gamma),
+                           uv: SIMD4(uvStart.x, uvStart.y, uvEnd.x, uvEnd.y), clip: clip, fade: fade)
+        }
+    }
+
+    /// Charge table entries and capacities because replacing a long label
+    /// with a short one can leave unused storage in the reused buffer.
+    static let slotBytes = MemoryLayout<(NodeId, RetainedLabelDraws)>.stride
+    var bufferBytes: Int {
+        Self.slotBytes + PaintKeep.bytes(draws) + pages.capacity * MemoryLayout<UInt16>.stride
+    }
+
+    struct Budget {
+        private(set) var count = 0
+        private(set) var bytes = 0
+        private let maxCount: Int
+        private let maxBytes: Int
+
+        init(idle: Bool = false) {
+            maxCount = idle ? ParagraphDraws.idleEntries : ParagraphDraws.maxEntries
+            maxBytes = idle ? ParagraphDraws.idleBytes : ParagraphDraws.maxBytes
+        }
+
+        func admits(_ glyphs: Int) -> Bool {
+            count < maxCount && glyphs <= (maxBytes - bytes) / MemoryLayout<Draw>.stride
+        }
+
+        mutating func keep(_ item: RetainedLabelDraws?, for node: NodeId, in kept: inout [NodeId: RetainedLabelDraws]) {
+            guard let item, count < maxCount, item.bufferBytes <= maxBytes - bytes else { return }
+            if let old = kept.updateValue(item, forKey: node) {
+                bytes -= old.bufferBytes
+            } else {
+                count += 1
+            }
+            bytes += item.bufferBytes
+        }
     }
 
     struct Source {
         private let glyphs: [PositionedGlyph]
+        private let lineRanges: [Range<Int>]
+        private let baselines: [Float]
         private let inkSpans: GlyphPaintSpans
+        private let textEpoch: UInt64
         #if canImport(CoreText) && canImport(CoreGraphics)
         private let pens: [GlyphPen]
         private let placements: TextBoxGeometry.GlyphPlacements?
         #endif
 
-        init(_ shape: ShapedText, spans: [TextSpan]?) {
+        init(_ shape: ShapedText, spans: [TextSpan]?, textEpoch: UInt64 = 0) {
+            self.textEpoch = textEpoch
             glyphs = shape.glyphs
+            lineRanges = shape.lineGlyphRanges
+            baselines = shape.lineBaselinesPx
             inkSpans = GlyphPaintSpans(spans)
             #if canImport(CoreText) && canImport(CoreGraphics)
             pens = shape.glyphPens
@@ -29,11 +113,21 @@ internal struct RetainedLabelDraws {
             #endif
         }
 
-        func matches(_ shape: ShapedText, spans: [TextSpan]?) -> Bool {
+        func matches(_ shape: ShapedText, spans: [TextSpan]?, textEpoch: UInt64 = 0) -> Bool {
+            // Wrapping can change a later line's pen or baseline while
+            // leaving the first baseline and the glyph storage intact.
+            guard self.textEpoch == textEpoch, lineRanges == shape.lineGlyphRanges,
+                  baselines == shape.lineBaselinesPx else { return false }
             #if canImport(CoreText) && canImport(CoreGraphics)
             guard placements === shape.glyphPlacements, sameStorage(pens, shape.glyphPens) else { return false }
             #endif
-            return sameStorage(glyphs, shape.glyphs) && inkSpans == GlyphPaintSpans(spans)
+            guard inkSpans == GlyphPaintSpans(spans) else { return false }
+            if sameStorage(glyphs, shape.glyphs) { return true }
+            // Clamping and truncation can rebuild a byte-identical run.
+            // Compare only ordinary atlas masks. Native paint dependencies
+            // that aren't part of PositionedGlyph equality need identity.
+            return glyphs == shape.glyphs && glyphs.allSatisfy(\.canPackForReplay)
+                && shape.glyphs.allSatisfy(\.canPackForReplay)
         }
 
         private func sameStorage<T>(_ a: [T], _ b: [T]) -> Bool {
@@ -63,6 +157,10 @@ internal struct RetainedLabelDraws {
     var pages: Set<UInt16>
     var resets: UInt64
     var draws: [Draw]
+    /// The last clip that omitted glyphs. Reclip a full run against each
+    /// new viewport. A partial band must wait for fresh glyphs when it moves.
+    var clippedTo: SIMD4<Float>? = nil
+    var containsAllGlyphs = false
 
     /// Maximum coordinate magnitude eligible for exact whole-pixel translation reuse (`quads.rs::MAX_COORD`).
     private static let maxCoord: Float = 16_384.0
@@ -89,6 +187,20 @@ internal struct RetainedLabelDraws {
                 continue
             }
             #endif
+            #if os(Linux) || os(Windows) || os(Android)
+            if let line = shaped.desktopRestingText?.qualityLine(at: li) {
+                // The visible ink may extend left of a non-negative pen.
+                // Only crossing the pen's zero changes its tie rounding.
+                if let offset = line.sourceByteOffset, let cell = line.native.cells[offset] {
+                    minX = min(minX, line.native.runOriginPx(for: cell, originX: line.originX))
+                } else {
+                    for cell in line.native.cells.values {
+                        minX = min(minX, line.native.runOriginPx(for: cell, originX: line.originX))
+                    }
+                }
+                continue
+            }
+            #endif
             for gi in range where gi < shaped.glyphs.count {
                 let g = shaped.glyphs[gi]
                 minX = min(minX, g.rect.x * scale)
@@ -101,12 +213,13 @@ internal struct RetainedLabelDraws {
     func replay(
         shaped: ShapedText, spans: [TextSpan]?, at origin: SIMD2<Float>, clip: SIMD4<Float>, fade: SIMD4<UInt32>,
         visible: SIMD4<Float>, ink: SIMD4<Float>, opacity: Float, baseline: Float?, scale: Float, smoothing: FontSmoothing, srgb: Bool,
-        atlas: GlyphAtlas, tk: Float = 1.0, raster: Float = 1.0,
+        atlas: GlyphAtlas, textEpoch: UInt64 = 0, tk: Float = 1.0, raster: Float = 1.0,
         into instances: inout [RenderInstance], marks: inout [UInt32], fixups: inout [GlyphUVFixup]
     ) -> Bool {
         guard complete,
               self.ink == ink, self.opacity == opacity, self.baseline == baseline, self.scale == scale, self.smoothing == smoothing, self.srgb == srgb,
-              source.matches(shaped, spans: spans) else { return false }
+              source.matches(shaped, spans: spans, textEpoch: textEpoch) else { return false }
+        if !containsAllGlyphs, let clippedTo, clippedTo != visible || self.origin != origin { return false }
         guard let delta = Self.translationDelta(
             from: self.origin,
             to: origin,
@@ -119,18 +232,17 @@ internal struct RetainedLabelDraws {
             tk: tk,
             raster: raster
         ),
-              atlas.retainPages(pages, since: resets) else { return false }
+              atlas.retainPages(pages, since: resets, glyphs: shaped.glyphs) else { return false }
         let dx = delta.x
         let dy = delta.y
         let allIn = bounds.x + dx >= visible.x && bounds.y + dy >= visible.y
             && bounds.z + dx <= visible.z && bounds.w + dy <= visible.w
         if allIn {
             for draw in draws {
-                var glyph = draw.instance
-                if dx != 0 { glyph.rect.x += dx }
-                if dy != 0 { glyph.rect.y += dy }
-                glyph.clip = clip
-                glyph.fade = fade
+                var rect = draw.rect
+                if dx != 0 { rect.x += dx }
+                if dy != 0 { rect.y += dy }
+                let glyph = draw.materialize(rect: rect, clip: clip, fade: fade)
                 fixups.append((instances.count, glyph.uv, glyph.rect.z, glyph.rect.w, draw.page, false))
                 instances.append(glyph)
                 marks.append(0)
@@ -138,18 +250,17 @@ internal struct RetainedLabelDraws {
             return true
         }
         for draw in draws {
-            let x0 = draw.instance.rect.x + dx
-            let y0 = draw.instance.rect.y + dy
-            let x1 = x0 + draw.instance.rect.z
-            let y1 = y0 + draw.instance.rect.w
+            let x0 = draw.rect.x + dx
+            let y0 = draw.rect.y + dy
+            let x1 = x0 + draw.rect.z
+            let y1 = y0 + draw.rect.w
             if y1 < visible.y || y0 > visible.w || x1 < visible.x || x0 > visible.z {
                 continue
             }
-            var glyph = draw.instance
-            if dx != 0 { glyph.rect.x = x0 }
-            if dy != 0 { glyph.rect.y = y0 }
-            glyph.clip = clip
-            glyph.fade = fade
+            var rect = draw.rect
+            if dx != 0 { rect.x = x0 }
+            if dy != 0 { rect.y = y0 }
+            let glyph = draw.materialize(rect: rect, clip: clip, fade: fade)
             fixups.append((instances.count, glyph.uv, glyph.rect.z, glyph.rect.w, draw.page, false))
             instances.append(glyph)
             marks.append(0)
@@ -216,8 +327,8 @@ internal struct RetainedLabelDraws {
                 || (bounds.w < -m && bounds.w + d < -m)
             if !safeFast {
                 let crossedVisible = draws.contains { draw in
-                    let y0 = draw.instance.rect.y
-                    let y1 = y0 + draw.instance.rect.w
+                    let y0 = draw.rect.y
+                    let y1 = y0 + draw.rect.w
                     return min(y0, y0 + d) <= m && max(y1, y1 + d) >= -m
                         && y1 + d + 1 >= visible.y && y0 + d - 1 <= visible.w
                 }

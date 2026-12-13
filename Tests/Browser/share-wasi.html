@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI browser share requests</title>
+<style>*{margin:0} #host{width:120px;height:80px} canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const share = Object.getOwnPropertyDescriptor(navigator, 'share');
+const reader = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently:true});
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello','--proof','share'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'), {wasi_snapshot_preview1: wasi.wasiImport});
+    wasi.initialize(instance);
+    if (typeof instance.exports.rune_web_share !== 'function') throw Error('Missing share export');
+    const calls = [];
+    Object.defineProperty(navigator,'share',{configurable:true, value(data) {
+        calls.push(data);
+        if (calls.length === 1) return Promise.resolve();
+        if (calls.length === 2) return Promise.reject(new DOMException('Dismissed','AbortError'));
+        throw new DOMException('User gesture required','NotAllowedError');
+    }});
+    app = mountRuneBrowser(canvas, instance, {backend:'cpu'});
+    await app.ready;
+    const seen = [];
+    async function expectColor(expected) {
+        const deadline = performance.now() + 10000;
+        while (true) {
+            reader.drawImage(canvas, Math.floor(canvas.width * .5), Math.floor(canvas.height * .5), 1,1,0,0,1,1);
+            const actual = Array.from(reader.getImageData(0,0,1,1).data,
+                value => value > 235 ? 'f' : value < 20 ? '0' : '?').join('');
+            if (actual === expected) { seen.push(actual); return; }
+            if (performance.now() > deadline) throw Error('Expected ' + expected + ' saw ' + actual + ' after ' + calls.length + ' calls');
+            await frame();
+        }
+    }
+    function click(x) {
+        for (const type of ['pointerdown','pointerup']) {
+            canvas.dispatchEvent(new PointerEvent(type,{isPrimary:true,pointerType:'mouse',pointerId:7,clientX:x,
+                clientY:35,button:0,buttons:type === 'pointerdown'?1:0,bubbles:true,cancelable:true}));
+        }
+    }
+    await expectColor('000f');
+    click(30);
+    await expectColor('0f0f');
+    click(30);
+    await expectColor('00ff');
+    click(30);
+    await expectColor('f00f');
+    click(90);
+    await expectColor('f0ff');
+    if (calls.length !== 3 || calls.some(data => data.title !== 'Notes' || data.text !== 'Read this' ||
+        data.url !== 'https://example.com/notes/42' || 'files' in data)) throw Error('Unexpected payloads ' + JSON.stringify(calls));
+    result.textContent = 'PASS ' + JSON.stringify({seen, browserCalls:calls.length});
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally {
+    app?.dispose();
+    if (share) Object.defineProperty(navigator,'share',share); else delete navigator.share;
+}
+</script>

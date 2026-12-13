@@ -1,5 +1,6 @@
 import Foundation
 import RuneMotion
+import RuneRef
 
 // MARK: - `El::brightness` / `hover_brightness` / `press_brightness` / `brightness_motion`,
 // `El::shadow_sequence`, and their paint (upstream 84d1f5837: `el/visual.rs`,
@@ -175,23 +176,44 @@ private func brightnessSrgbDecode(_ c: Float) -> Float {
 /// Layer scopes, effect slots, backdrop blurs, colour glyphs and untinted raster images are
 /// left untouched (`blend::apply_instances_brightness`).
 internal func applyInstancesBrightness(_ instances: inout [RenderInstance], from start: Int, brightness: Float, srgb: Bool) {
-    guard start < instances.count else { return }
+    mapInstanceColors(&instances, from: start) { scalePremulBrightness(&$0, brightness, srgb: srgb) }
+}
+
+internal func applyInstancesColorMatrix(_ instances: inout [RenderInstance], from start: Int, matrix: ColorMatrix, srgb: Bool) {
+    mapInstanceColors(&instances, from: start) { color in
+        // Empty color slots include unused borders and gradient stops. An alpha
+        // bias in the matrix must not turn these into visible geometry.
+        if color.w > 1e-6 { color = matrix.applyPremul(color, srgb: srgb) }
+    }
+}
+
+private func mapInstanceColors(
+    _ instances: inout [RenderInstance], from start: Int, _ apply: (inout SIMD4<Float>) -> Void
+) {
+    // Publicly supplied frames may contain non-finite flags. Rust's saturating
+    // conversion maps NaN to zero and positive overflow to UInt32.max.
+    func tinted(_ flags: Float) -> Bool {
+        guard flags > 0 else { return false }
+        if flags >= Float(UInt32.max) { return true }
+        return UInt32(flags + 0.5) & IMAGE_FLAG_TINT != 0
+    }
+    guard start >= 0, start < instances.count else { return }
     for i in start..<instances.count {
         guard let kind = RenderPrimitiveKind.fromFloat(instances[i].params.y) else { continue }
         switch kind {
         case .rect, .dashed, .radial:
-            scalePremulBrightness(&instances[i].fill, brightness, srgb: srgb)
-            scalePremulBrightness(&instances[i].border, brightness, srgb: srgb)
+            apply(&instances[i].fill)
+            apply(&instances[i].border)
         case .gradient:
-            scalePremulBrightness(&instances[i].fill, brightness, srgb: srgb)
-            scalePremulBrightness(&instances[i].border, brightness, srgb: srgb)
-            scalePremulBrightness(&instances[i].uv, brightness, srgb: srgb)
+            apply(&instances[i].fill)
+            apply(&instances[i].border)
+            apply(&instances[i].uv)
         case .shadow, .inset, .segment, .triangle:
-            scalePremulBrightness(&instances[i].fill, brightness, srgb: srgb)
+            apply(&instances[i].fill)
         case .glyph where instances[i].params.w >= 0:
-            scalePremulBrightness(&instances[i].fill, brightness, srgb: srgb)
-        case .image where (Int(max(instances[i].params.z, 0) + 0.5) & 2) != 0:
-            scalePremulBrightness(&instances[i].fill, brightness, srgb: srgb)
+            apply(&instances[i].fill)
+        case .image where tinted(instances[i].params.z):
+            apply(&instances[i].fill)
         case .glyph, .image, .layer, .layerEnd, .effect, .backdropBlur:
             break
         }
@@ -271,25 +293,21 @@ extension Runtime {
         return (1 + (beat.alpha - 1) * w).clamped(to: 0...1)
     }
 
-    /// Presented shadows of node `id`: springs, `ShadowSequence` pose and loop alpha
-    /// (`elements.rs::presented_shadows_at`'s authored half).
+    /// Presented springs, first-shadow loop and the frozen geometry of retiring shadows.
     internal func presentedLoopShadows(for id: NodeId, authored: [Shadow]) -> [Shadow] {
-        let resolved = resolvedShadows(for: id, authored: authored)
-        guard !resolved.isEmpty, shadowLoopPose(id, 0) != nil else { return resolved }
-        var out = resolved
-        out[0] = loopPosedShadow(id, 0, resolved[0])
-        let la = shadowLoopAlpha(id, 0)
-        if la != 1 { out[0].color.a *= la }
-        return out
+        var out = resolvedShadows(for: id, authored: authored)
+        if !out.isEmpty, shadowLoopPose(id, 0) != nil {
+            out[0] = loopPosedShadow(id, 0, out[0])
+            out[0].color.a *= shadowLoopAlpha(id, 0)
+        }
+        return appendingRetreatingShadows(id, to: out)
     }
 
-    /// The bleed of node `id`'s outer shadows (points, before scale), as `build.rs`'s
-    /// `shadow_margin` widens `filter_margin` for loop visibility and culling.
+    /// Outer shadow bleed in points before scale, including fading shadows.
     internal func paintShadowMargin(_ id: NodeId, _ shadows: [Shadow]) -> Float {
         var margin: Float = 0
-        for (k, sh) in shadows.enumerated() where !sh.inset {
-            let at = k == 0 ? loopPosedShadow(id, 0, sh) : sh
-            margin = max(margin, abs(at.x) + abs(at.y) + max(at.spread, 0) + at.blur * 1.5)
+        for sh in presentedLoopShadows(for: id, authored: shadows) where !sh.inset {
+            margin = max(margin, abs(sh.x) + abs(sh.y) + max(sh.spread, 0) + sh.blur * 1.5)
         }
         return margin
     }

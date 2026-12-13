@@ -133,7 +133,7 @@ public struct RovingFocus: Sendable, Hashable {
 
     /// Last enabled index in `0..<len`.
     public static func lastEnabled(_ len: Int, isDisabled: (Int) -> Bool) -> Int? {
-        (0..<max(len, 0)).reversed().first { !isDisabled($0) }
+        (0..<max(len, 0)).last { !isDisabled($0) }
     }
 
     /// Resolves `step` from the current active index across `len` items, skipping disabled items,
@@ -162,18 +162,9 @@ public struct RovingFocus: Sendable, Hashable {
             return nil
         }
         let prefix = typeAheadBuffer.step(text, now: now)
-        guard let first = prefix.first else { return nil }
-        let cycle = prefix.allSatisfy { $0 == first }
-        let needle: Substring = cycle ? prefix[..<prefix.index(after: prefix.startIndex)] : prefix[...]
-        let start: Int = switch activeIndex {
-        case .some(let r) where cycle: (r + 1) % len
-        case .some(let r): r % len
-        case .none: 0
-        }
-        let found = (0..<len).lazy.map { (start + $0) % len }.first { r in
-            if isDisabled(r) { return false }
-            return KitListNav.labelHasPrefix(labelAt(r), needle)
-        }
+        let found = KitListNav.matchingIndex(
+            prefix: prefix, at: activeIndex, len: len, labelAt: labelAt, isDisabled: isDisabled
+        )
         if let idx = found {
             activeIndex = idx
         }
@@ -267,7 +258,7 @@ private func rovingResolveStep(
 ) -> Int? {
     guard len > 0 else { return nil }
     func firstIn(_ r: Range<Int>) -> Int? { r.first { !isDisabled($0) } }
-    func lastIn(_ r: Range<Int>) -> Int? { r.reversed().first { !isDisabled($0) } }
+    func lastIn(_ r: Range<Int>) -> Int? { r.last { !isDisabled($0) } }
     let validAt = at.flatMap { $0 >= 0 && $0 < len ? $0 : nil }
     switch step {
     case .home:

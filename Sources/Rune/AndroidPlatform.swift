@@ -28,7 +28,7 @@ public enum AndroidMotionAction: Int32, Sendable, Equatable {
 public struct AndroidMotionEvent: Sendable, Equatable {
     public var action: AndroidMotionAction
     public var pointerId: Int32
-    /// True for AMOTION_EVENT_TOOL_TYPE_MOUSE. Finger and stylus taps activate on release.
+    /// True for AMOTION_EVENT_TOOL_TYPE_MOUSE and pointer-class scroll samples.
     public var isMouse: Bool
     public var xPx: Float
     public var yPx: Float
@@ -36,6 +36,14 @@ public struct AndroidMotionEvent: Sendable, Equatable {
     public var mods: Mods
     public var hScroll: Float
     public var vScroll: Float
+    public var hFactorPx, vFactorPx: Float
+    /// Only raw MotionEvent input has two overlapping button streams.
+    internal var rawButtons: Int32?
+    internal var singleButton = false
+    public var flags: Int32
+    public var telemetry: AndroidTouchTelemetry
+    public var eventTimeMs: Int64?
+    public var pointerKind: PointerKind { isMouse ? .mouse : telemetry.kind }
 
     public init(
         action: AndroidMotionAction,
@@ -46,7 +54,11 @@ public struct AndroidMotionEvent: Sendable, Equatable {
         button: PointerButton = .primary,
         mods: Mods = .none,
         hScroll: Float = 0,
-        vScroll: Float = 0
+        vScroll: Float = 0,
+        hFactorPx: Float = 0, vFactorPx: Float = 0,
+        flags: Int32 = 0,
+        telemetry: AndroidTouchTelemetry = .init(),
+        eventTimeMs: Int64? = nil
     ) {
         self.action = action
         self.pointerId = pointerId
@@ -57,11 +69,58 @@ public struct AndroidMotionEvent: Sendable, Equatable {
         self.mods = mods
         self.hScroll = hScroll
         self.vScroll = vScroll
+        self.hFactorPx = hFactorPx
+        self.vFactorPx = vFactorPx
+        self.flags = flags
+        self.telemetry = telemetry
+        self.eventTimeMs = eventTimeMs
     }
+
+    #if os(Android)
+    init?(_ motion: RuneAndroidMotion) {
+        let rawAction = motion.action
+        let normalized: Int32 = rawAction == 11 ? 0 : rawAction == 12 ? 1 : rawAction
+        guard let action = AndroidMotionAction(rawValue: normalized) else { return nil }
+        let telemetry = AndroidTouchTelemetry(
+            toolType: motion.tool_type, buttonState: motion.buttons, pressure: motion.pressure,
+            tiltRadians: motion.tilt, orientationRadians: motion.orientation,
+            touchMajorPx: motion.major, touchMinorPx: motion.minor
+        )
+        self.init(action: action, pointerId: motion.id, isMouse: motion.mouse != 0,
+                  xPx: motion.x, yPx: motion.y, button: AndroidMotionTranslator.button(from: motion.buttons),
+                  mods: AndroidKeyTranslator.modifiers(from: motion.meta),
+                  hScroll: motion.hscroll, vScroll: motion.vscroll,
+                  hFactorPx: motion.hfactor, vFactorPx: motion.vfactor,
+                  flags: motion.flags, telemetry: telemetry, eventTimeMs: motion.time_ms)
+        if motion.mouse != 0 {
+            rawButtons = motion.buttons
+            singleButton = rawAction == 11 || rawAction == 12
+        }
+    }
+    #endif
 }
 
 /// Translates Android `AMotionEvent` into `Runtime<State>` pointer calls in logical DP.
 public enum AndroidMotionTranslator {
+    /// Convert the overlapping button snapshot and single-button streams
+    /// to edge events before entering application callbacks.
+    static func edges(_ event: AndroidMotionEvent, held: inout Int32) -> [AndroidMotionEvent]? {
+        if event.pointerKind == .mouse,
+           event.action == .cancel || (event.action == .up && event.flags & AndroidTouch.flagCanceled != 0) {
+            held = 0
+            return nil
+        }
+        guard let bits = event.rawButtons, event.action == .down || event.action == .up else { return nil }
+        guard event.xPx.isFinite && event.yPx.isFinite else { return [] }
+        return AndroidMouseButtons.update(&held, pressed: event.action == .down, value: bits,
+                                          single: event.singleButton).map {
+            var edge = event
+            edge.rawButtons = nil
+            edge.button = $0
+            return edge
+        }
+    }
+
     @MainActor
     public static func dispatch<State>(
         _ event: AndroidMotionEvent,
@@ -70,45 +129,81 @@ public enum AndroidMotionTranslator {
         at now: Double
     ) {
         let touching = runtime.touching()
+        let isTouch = event.pointerKind == .touch
+        let action: AndroidMotionAction = event.action == .up && event.flags & AndroidTouch.flagCanceled != 0
+            ? .cancel : event.action
         if touching {
-            switch event.action {
+            switch action {
             case .hoverMove, .hoverEnter, .hoverExit, .outside: return
             case .down, .move, .up, .cancel:
-                if event.isMouse { return }
+                if !isTouch { return }
             case .scroll: break
             }
         }
-        let scale = max(0.5, density)
-        let pt = Vec2(event.xPx / scale, event.yPx / scale)
-        let id = UInt64(UInt32(bitPattern: event.pointerId))
-        runtime.hostInput(.pointer) {
-            switch event.action {
-            case .down:
-                if event.isMouse {
-                    runtime.pointerMove(to: pt, mods: event.mods, at: now)
-                    runtime.buttonDown(at: pt, button: event.button, mods: event.mods, at: now)
-                } else {
-                    runtime.touch(id: id, phase: .started, at: pt, time: now, holdClock: now)
+        let scale = density.isFinite ? max(0.5, density) : 1
+        // NativeActivity supplies the combined display and view scale.
+        // Recover unzoomed window coordinates only for a custom projection.
+        let local = AndroidTouch.pxToDpPoint(xPx: event.xPx, yPx: event.yPx, scale: scale)
+        let mapped = local.flatMap { runtime.mapHostViewPoint($0) }
+        let id = AndroidTouch.pointerIdToUInt64(event.pointerId)
+        let sample = event.isMouse ? PointerTelemetry(id: id) : event.telemetry.sample(id: id, scale: scale)
+        let previous = runtime.replacePointerTelemetry(sample)
+        defer { runtime.replacePointerTelemetry(previous) }
+        runtime.hostInput(.pointer, eventTimestamp: event.eventTimeMs.map(AndroidTouch.eventTimeMsToSeconds)) {
+            guard let pt = mapped else {
+                switch action {
+                case .up where isTouch, .cancel where isTouch:
+                    runtime.dispatchMappedTouch(id: id, phase: .cancelled, at: nil, time: now)
+                case .up:
+                    runtime.releaseOffPlane(event.button, mods: event.mods, at: now)
+                case .cancel:
+                    runtime.cancelPointer(at: now)
+                default:
+                    if !isTouch { _ = runtime.observePointerLeave(at: now) }
                 }
-            case .move where !event.isMouse:
-                runtime.touch(id: id, phase: .moved, at: pt, time: now)
-            case .move, .hoverMove, .hoverEnter:
-                runtime.pointerMove(to: pt, mods: event.mods, at: now)
-            case .up:
-                if event.isMouse {
-                    runtime.buttonUp(at: pt, button: event.button, mods: event.mods, at: now)
+                return
+            }
+            switch action {
+            case .down:
+                (isTouch ? InputTime.PersonInput.touch : .press).arrived()
+                runtime.setPrimaryPointer(isTouch ? .touch : .hover)
+                if isTouch {
+                    runtime.touch(id: id, phase: .started, at: pt, time: now, holdClock: now)
                 } else {
-                    runtime.touch(id: id, phase: .ended, at: pt, time: now)
+                    if sample.kind == .mouse && runtime.pointer() != pt {
+                        runtime.pointerMove(to: pt, mods: event.mods, at: now)
+                    }
+                    runtime.buttonDown(at: pt, button: event.button, mods: event.mods, at: now)
+                }
+            case .move where isTouch:
+                runtime.touch(id: id, phase: .moved, at: pt, time: now)
+            case .move:
+                runtime.setPrimaryPointer(.hover)
+                runtime.pointerMove(to: pt, mods: event.mods, at: now)
+            case .hoverMove, .hoverEnter:
+                if !isTouch {
+                    runtime.setPrimaryPointer(.hover)
+                    _ = runtime.observePointer(at: pt, mods: event.mods, at: now)
+                }
+            case .up:
+                if isTouch { runtime.touch(id: id, phase: .ended, at: pt, time: now) }
+                else {
+                    if sample.kind == .mouse && runtime.pointer() != pt {
+                        runtime.pointerMove(to: pt, mods: event.mods, at: now)
+                    }
+                    runtime.buttonUp(at: pt, button: event.button, mods: event.mods, at: now)
                 }
             case .cancel:
-                if event.isMouse { runtime.cancelPointer(at: now) }
-                else { runtime.touch(id: id, phase: .cancelled, at: pt, time: now) }
+                if isTouch { runtime.touch(id: id, phase: .cancelled, at: pt, time: now) }
+                else { runtime.cancelPointer(at: now) }
             case .outside, .hoverExit:
-                runtime.pointerExit(at: now)
+                if !isTouch { runtime.pointerLeave(at: now) }
             case .scroll:
-                if !touching { runtime.pointerMove(to: pt, mods: event.mods, at: now) }
-                runtime.wheel(.line(x: event.hScroll, y: event.vScroll), at: touching ? (runtime.pointer() ?? pt) : pt,
-                              shift: event.mods.shift, now: now)
+                let raw = RawAndroidScroll(xPx: event.xPx, yPx: event.yPx,
+                                           hScroll: event.hScroll, vScroll: event.vScroll,
+                                           hFactorPx: event.hFactorPx, vFactorPx: event.vFactorPx)
+                let nativeScale = scale / AndroidMachine.sanitizeScale(runtime.zoom())
+                AndroidWheel.decode(raw, scale: nativeScale, mods: event.mods)?.apply(to: runtime, at: now, mapped: pt)
             }
         }
     }
@@ -116,6 +211,8 @@ public enum AndroidMotionTranslator {
     public static func button(from buttonState: Int32) -> PointerButton {
         if buttonState & 2 != 0 { return .secondary }
         if buttonState & 4 != 0 { return .middle }
+        if buttonState & 8 != 0 { return .back }
+        if buttonState & 16 != 0 { return .forward }
         return .primary
     }
 }
@@ -134,6 +231,14 @@ public enum AndroidKeyTranslator {
 
     public static func translate(keyCode: Int32, unicodeChar: UInt32 = 0, pressed: Bool = true) -> Key? {
         switch keyCode {
+        case AndroidKeyCode.mediaPlayPause: return .media(.playPause)
+        case AndroidKeyCode.mediaPlay: return .media(.play)
+        case AndroidKeyCode.mediaPause: return .media(.pause)
+        case AndroidKeyCode.mediaStop: return .media(.stop)
+        case AndroidKeyCode.mediaNext: return .media(.next)
+        case AndroidKeyCode.mediaPrevious: return .media(.previous)
+        case AndroidKeyCode.mediaRewind: return .media(.rewind)
+        case AndroidKeyCode.mediaFastForward: return .media(.fastForward)
         case 19: return .arrowUp     // AKEYCODE_DPAD_UP
         case 20: return .arrowDown   // AKEYCODE_DPAD_DOWN
         case 21: return .arrowLeft   // AKEYCODE_DPAD_LEFT
@@ -144,7 +249,7 @@ public enum AndroidKeyTranslator {
         case 60: return .modifier(.shiftRight, pressed: pressed)
         case 61: return .tab         // AKEYCODE_TAB
         case 62: return .space       // AKEYCODE_SPACE
-        case 66, 160: return .enter  // AKEYCODE_ENTER, AKEYCODE_NUMPAD_ENTER
+        case 23, 66, 160: return .enter  // AKEYCODE_ENTER, AKEYCODE_NUMPAD_ENTER
         case 67: return .backspace   // AKEYCODE_DEL
         case 82: return .contextMenu
         case 111: return .escape     // AKEYCODE_ESCAPE
@@ -184,8 +289,36 @@ struct AndroidHardwareKeyboard {
 
     private var accent: UnicodeScalar?
     private var presses: [Int32: Stroke] = [:]
+    private var bases: [Int32: Character] = [:]
+
+    struct Delivery {
+        let event: AndroidMappedKeyEvent?
+        let consumed: Bool
+
+        func send<State>(_ input: AndroidKeyEvent, to runtime: Runtime<State>, at time: Double) -> Bool {
+            guard let event else { return consumed }
+            return runtime.hostInput(input.action == .down ? .keyPress : .keyRelease) {
+                if input.action == .down { InputTime.PersonInput.key.arrived() }
+                return event.deliver(to: runtime, pressed: input.action == .down,
+                                     isRepeat: input.repeatCount > 0, at: time)
+            }
+        }
+    }
+
+    mutating func map(_ event: AndroidKeyEvent, compose: (UInt32, UInt32) -> UInt32) -> Delivery {
+        let stroke = translate(action: event.action.rawValue, code: event.keyCode, character: event.unicodeChar,
+                               metaState: event.metaState, unmodified: event.unmodifiedChar, compose: compose)
+        guard case .key(let key) = stroke else { return Delivery(event: nil, consumed: stroke == .consumed) }
+        var mapped = AndroidMappedKeyEvent(runeKey: key, mods: event.mods)
+        mapped.physical = AndroidInput.physicalKeyCode(event.keyCode)
+        mapped.base = bases[event.keyCode] ?? AndroidInput.keyBase(event.keyCode,
+                                                                  unmodified: Int32(bitPattern: event.unmodifiedChar))
+        bases[event.keyCode] = event.action == .down ? mapped.base : nil
+        return Delivery(event: mapped, consumed: false)
+    }
 
     mutating func translate(action: Int32, code: Int32, character: UInt32,
+                            metaState: Int32 = 0, unmodified: UInt32 = 0,
                             compose: (UInt32, UInt32) -> UInt32) -> Stroke {
         if action == 1 {
             if let pressed = presses.removeValue(forKey: code) { return pressed }
@@ -207,8 +340,13 @@ struct AndroidHardwareKeyboard {
             presses[code] = stroke
             return stroke
         }
-        guard let key = AndroidKeyTranslator.translate(keyCode: code, unicodeChar: character) else { return .ignored }
+        let mapped = AndroidInput.mapKeyEvent(keyCode: code, metaState: metaState,
+                                             unicodeChar: Int32(bitPattern: character),
+                                             unmodifiedChar: Int32(bitPattern: unmodified))
+        guard let key = mapped?.logical ?? AndroidKeyTranslator.translate(keyCode: code, unicodeChar: character)
+            else { return .ignored }
         if case .modifier = key { return .key(key) }
+        if case .media = key { return .key(key) }
         let stroke: Stroke
         if let accent, let scalar = UnicodeScalar(character), character >= 0x20, character != 0x7f {
             self.accent = nil
@@ -261,23 +399,26 @@ public struct AndroidKeyEvent: Sendable, Equatable {
     public var metaState: Int32
     public var repeatCount: Int32
     public var unicodeChar: UInt32
+    public var unmodifiedChar: UInt32
 
     public init(
         action: Action,
         keyCode: Int32,
         metaState: Int32 = 0,
         repeatCount: Int32 = 0,
-        unicodeChar: UInt32 = 0
+        unicodeChar: UInt32 = 0,
+        unmodifiedChar: UInt32 = 0
     ) {
         self.action = action
         self.keyCode = keyCode
         self.metaState = metaState
         self.repeatCount = repeatCount
         self.unicodeChar = unicodeChar
+        self.unmodifiedChar = unmodifiedChar
     }
 
     public var mods: Mods {
-        AndroidKeyTranslator.modifiers(from: metaState)
+        AndroidInput.mapMods(metaState)
     }
 }
 
@@ -383,10 +524,32 @@ public final class AndroidSurfaceHost<State> {
     public var onReleaseGPU: ((Bool) -> Void)?
 
     private let appShared: AppShared<State>
+    private var savedHooks: SavedStateHooks<State>
+    private var restoredActivityState = false
+
+    /// The embedding Activity owns persistence of these bytes.
+    public func saveState() -> [UInt8]? {
+        guard case let .bytes(bytes) = runtime.withTurnRead({ savedHooks.snapshot($0) }) else { return nil }
+        return try? SavedStateBundle(visibleStack: ["main"], entries: [("main", bytes)]).encode()
+    }
+
+    @discardableResult public func restoreSavedState(_ bytes: [UInt8]) -> Bool {
+        guard !restoredActivityState, let payload = SavedStateBundle.decode(bytes)?.bytes(for: "main") else {
+            return false
+        }
+        restoredActivityState = savedHooks.apply(payload, to: runtime)
+        return restoredActivityState
+    }
+
+    private let lifecycle = MobileWindowLifecycle<State>()
     private let compositor: AnyCompositor<State>?
     private let appearanceOverride: Bool?
     private let clock: () -> Double
+    #if os(Android)
+    private var androidFrameClock = AndroidFrameTargetClock()
+    #endif
     private var activeFinger: Int32?
+    private var heldMouseButtons: Int32 = 0
     private var lastMods: Mods = .none
     private var keyboard = AndroidHardwareKeyboard()
     private var hasSeenVisibility = false
@@ -406,13 +569,24 @@ public final class AndroidSurfaceHost<State> {
             state: spec.makeState(),
             view: spec.view
         )
-        app.scenes = spec.scenes
+        app.sceneRegistry = spec.sceneRegistry
+        app.inspectSocketEndpoint = spec.inspectSocketEndpoint
+        app.windowOptionsValue.inspectDenyInput = spec.inspectInputDenied
         app.fontData = spec.fonts
         app.fontFamilies = spec.families
+        app.familyFeatureDefaults = spec.familyFeatureDefaults
         app.setupHook = spec.setup
+        app.setupStateHook = spec.setupState
         app.pollHook = spec.poll
+        app.onClockChangeHook = spec.onClockChange
+        app.turnHooks = spec.turnHooks
         app.onKeyHook = spec.onKey
         app.srgbBlendEnabled = spec.srgbBlend
+        app.wideColorEnabled = spec.wideColor
+        app.wideColorBlendValue = spec.wideColorBlend
+        app.wideColorDepthValue = spec.wideColorDepth
+        app.systemChromeValue = spec.systemChrome
+        app.maxNativeMaterialsValue = spec.maxNativeMaterials
         self.init(app: app, config: config, clock: clock) {
             $0.onAppFileDrop = spec.onFileDrop
             $0.onFileDrop = spec.onFileDropPhase
@@ -447,6 +621,9 @@ public final class AndroidSurfaceHost<State> {
             waker: waker,
             sceneName: config.sceneName
         )
+        runtime.enableAsyncSystemFallbacks()
+        runtime.setWindowKey("main")
+        lifecycle.configure(app)
         runtime.recordEvents = false
         if app.windowOptionsValue.transparent || config.transparentBackground {
             runtime.clearColor = Color(r: 0, g: 0, b: 0, a: 0)
@@ -457,6 +634,8 @@ public final class AndroidSurfaceHost<State> {
             _ = runtime.setSafeAreaInsets(config.configuration.safeAreaInsets)
         }
         self.runtime = runtime
+        self.savedHooks = app.savedStateHooks
+        restoredActivityState = savedHooks.initial != nil && savedHooks.restore != nil
 
         if let clock {
             self.clock = clock
@@ -475,6 +654,13 @@ public final class AndroidSurfaceHost<State> {
 
     private func now() -> Double {
         clock()
+    }
+
+    fileprivate func trimMemory(_ action: AndroidTrimMemoryAction,
+                                warning: ((inout State, inout Tx) -> Bool)?) {
+        if runtime.androidTrimMemory(action, at: now(), warning: warning) {
+            runtime.waker.wake()
+        }
     }
 
     private func refreshLifecycleState() {
@@ -561,6 +747,8 @@ public final class AndroidSurfaceHost<State> {
         hasBeenActive = true
         suspendInput()
         onReleaseGPU?(contextCurrent)
+        runtime.setRenderTier(nil)
+        runtime.resetShaderStatuses()
         refreshLifecycleState()
     }
 
@@ -643,7 +831,7 @@ public final class AndroidSurfaceHost<State> {
     /// Dispatches a touch, pointer, hover, or mouse-wheel scroll event from `RuneSurfaceView`.
     public func dispatchMotion(_ event: AndroidMotionEvent) {
         guard !isDisposed else { return }
-        if !event.isMouse {
+        if event.pointerKind == .touch {
             if event.action == .down && activeFinger == nil {
                 activeFinger = event.pointerId
             }
@@ -651,7 +839,12 @@ public final class AndroidSurfaceHost<State> {
                 activeFinger = nil
             }
         }
-        AndroidMotionTranslator.dispatch(event, to: runtime, density: runtime.pixelScale, at: now())
+        let at = now()
+        if let edges = AndroidMotionTranslator.edges(event, held: &heldMouseButtons) {
+            for edge in edges { AndroidMotionTranslator.dispatch(edge, to: runtime, density: runtime.pixelScale, at: at) }
+        } else {
+            AndroidMotionTranslator.dispatch(event, to: runtime, density: runtime.pixelScale, at: at)
+        }
     }
 
     /// Dispatches a hardware or editor-synthesized key event from `RuneSurfaceView`.
@@ -667,28 +860,13 @@ public final class AndroidSurfaceHost<State> {
             lastMods = mods
             runtime.dispatchModifiers(mods, at: time)
         }
-        let stroke = keyboard.translate(
-            action: event.action.rawValue,
-            code: event.keyCode,
-            character: event.unicodeChar,
-            compose: composeDeadKey
-        )
-        guard case .key(let key) = stroke else {
-            return stroke == .consumed
-        }
-        let keyEvent = KeyEvent(key: key, mods: mods)
-        return runtime.hostInput(.keyPress) {
-            switch event.action {
-            case .down:
-                return runtime.keyDown(keyEvent, isRepeat: event.repeatCount > 0, at: now())
-            case .up:
-                return runtime.keyUp(keyEvent, at: now())
-            }
-        }
+        let delivery = keyboard.map(event, compose: composeDeadKey)
+        return delivery.send(event, to: runtime, at: time)
     }
 
     /// Cancels active fingers, pointer capture, held modifiers, and pending dead-key state.
     public func suspendInput() {
+        heldMouseButtons = 0
         keyboard = AndroidHardwareKeyboard()
         lastMods = .none
         if let id = activeFinger {
@@ -723,6 +901,16 @@ public final class AndroidSurfaceHost<State> {
         isDark: Bool,
         draw: ((Runtime<State>, Double) throws -> Void)? = nil
     ) throws -> AndroidFrameDisposition {
+        try stepFrame(width: width, height: height, density: density, isDark: isDark,
+                      awaitingSwap: false, draw: draw)
+    }
+
+    // A caller-supplied successful draw owns presentation. The native host's
+    // draw only fills the back buffer and must wait for EGL's confirmation.
+    func stepFrame(
+        width: Int32, height: Int32, density: Float, isDark: Bool, awaitingSwap: Bool,
+        draw: ((Runtime<State>, Double) throws -> Void)?
+    ) throws -> AndroidFrameDisposition {
         guard !isDisposed, isSurfaceReady, isVisible, width > 0, height > 0 else {
             return .skipped
         }
@@ -730,29 +918,37 @@ public final class AndroidSurfaceHost<State> {
         pixelHeight = height
         updateConfiguration(density: density, isNightMode: isDark)
 
+        #if os(Android)
+        let time = androidFrameClock.advance(now: now(), scale: config.timeScale, lagNanos: rune_android_frame_lag_nanos())
+        #else
         let time = now()
+        #endif
         _ = MainQueueDispatcher.shared.drain()
         let requests = appShared.applyStateUpdates(to: runtime, at: time)
 
-        if let draw {
-            try draw(runtime, time)
-        } else {
-            _ = runtime.frame(at: time)
+        if !lifecycle.hiddenForCleanup {
+            if let draw {
+                try draw(runtime, time)
+            } else {
+                _ = runtime.frame(at: time)
+            }
+            presentedFrameCount &+= 1
+            if !awaitingSwap { runtime.finishEmbeddedColdTrim() }
         }
-        presentedFrameCount &+= 1
 
-        let closeRequested = requests.window == .close && runtime.dispatchClose(at: time)
-        if closeRequested || requests.quit || requests.relaunch || runtime.quitRequested || runtime.relaunchRequested {
+        if lifecycle.step(runtime, close: requests.window == .close,
+                          quit: requests.quit || requests.relaunch, at: time) {
             onCloseRequested?()
             return .closeRequested
         }
-        if runtime.isAnimating || compositor?.isAnimating == true || runtime.hasPendingCommit || runtime.poll != nil {
+        if !lifecycle.hiddenForCleanup,
+           runtime.isAnimating || compositor?.isAnimating == true || runtime.hasPendingCommit || runtime.poll != nil {
             return .continueAnimating
         }
-        guard config.timeScale > 0, let next = runtime.nextWakeDeadline(after: time) else {
-            return .idle
-        }
-        return .wakeAfter(max(0, (next - time) / config.timeScale))
+        let next = config.timeScale > 0
+            ? runtime.nextWakeDeadline(after: time).map { max(0, ($0 - time) / config.timeScale) } : nil
+        guard let delay = lifecycle.delay(until: next) else { return .idle }
+        return .wakeAfter(delay)
     }
 
     /// Permanently tears down the embedded Rune runtime, GPU hook, and semantics hook. Idempotent.
@@ -760,16 +956,19 @@ public final class AndroidSurfaceHost<State> {
         guard !isDisposed else { return }
         isDisposed = true
         lifecycleState = .disposed
+        runtime.closeFrameCaptureHost()
         isSurfaceReady = false
         isAttachedToWindow = false
         isVisible = false
         hasWindowFocus = false
         suspendInput()
         onReleaseGPU?(contextCurrent)
+        runtime.setRenderTier(nil)
+        runtime.resetShaderStatuses()
         onRequestFrame = nil
         onDisposeHook?()
         onDisposeHook = nil
-        runtime.dispatchQuit(at: now())
+        lifecycle.terminateAndroid(runtime, at: now())
         runtime.cancelPreparedText()
         onCloseRequested = nil
         onReleaseGPU = nil
@@ -817,7 +1016,7 @@ public final class AndroidSurfaceFactoryRegistry {
 }
 
 #if os(Android)
-private enum AndroidHostError: Error, CustomStringConvertible {
+enum AndroidHostError: Error, CustomStringConvertible {
     case missingActivity, attachFailed, surfaceAttachFailed, missingShader(String)
     var description: String {
         switch self {
@@ -835,152 +1034,125 @@ private final class AndroidWake: Sendable {
     deinit { rune_android_close_wake(fd) }
 }
 
+func androidOpenLinks<State>(_ runtime: Runtime<State>, activity: UnsafeMutableRawPointer?) {
+    runtime.refuseShare("this platform has no share sheet Rune can show")
+    runtime.flushHostedLinks { link, reply in
+        let outcome = AndroidUrlOpener.open(link.url) { normalized in
+            Array(normalized.utf16).withUnsafeBufferPointer { utf16 in
+                rune_android_open_external_link(activity, utf16.baseAddress, Int32(utf16.count)) != 0
+            }
+        }
+        reply(outcome.map { _ in () })
+    }
+}
+
+/// Both NativeActivity and SurfaceView run on Android's UI thread. Re-read
+/// the accessibility preference on focus so a change made in Settings takes
+/// effect without recreating the Activity.
+func androidSystemLongPress(_ activity: UnsafeMutableRawPointer?) -> Double {
+    AndroidTouch.longPressMsToSeconds(rune_android_long_press_timeout(activity)) ?? 0
+}
+
+/// Read before launching an app or instantiating a SurfaceView factory.
+/// A missing platform callback leaves the POSIX fallback intact.
+private func androidHostLanguages(_ context: UnsafeMutableRawPointer?) -> [String]? {
+    guard let context else { return nil }
+    var result: [String]?
+    withUnsafeMutablePointer(to: &result) { pointer in
+        rune_android_read_languages(context, pointer) { output, primary, fallback in
+            guard let output, let primary, let fallback else { return }
+            output.assumingMemoryBound(to: Optional<[String]>.self).pointee =
+                PlatformLanguages.mergeBCP47TagLists(String(cString: primary), String(cString: fallback))
+        }
+    }
+    return result
+}
+
+private func androidHostHourCycle(_ context: UnsafeMutableRawPointer?) -> HourCycle? {
+    switch rune_android_read_hour_cycle(context) {
+    case 12: HourCycle.setAndroidHourCycle(.h12)
+    case 24: HourCycle.setAndroidHourCycle(.h24)
+    default: nil
+    }
+}
+
+private func installAndroidContext(_ context: UnsafeMutableRawPointer?) {
+    AndroidApp.captureDirectories(from: context)
+    _ = androidHostHourCycle(context)
+    if let languages = androidHostLanguages(context) { PlatformLanguages.publish(languages) }
+}
+
 /// The NDK invokes all activity, input queue, and display callbacks on Android's UI thread.
 @MainActor
 private final class AndroidSession {
     let waker = Waker()
     private let drawFrame: (Int32, Int32, Float, Bool) throws -> Double
-    let textIdle: (Bool) -> Bool
-    let pollGPU: (Bool) -> Bool
-    let motion: (AndroidMotionEvent) -> Void
-    let key: (Int32, Int32, Int32, Int32, UInt32) -> Bool
-    let suspendInput: () -> Void
-    let focus: (Bool) -> Void
-    let visible: (Bool) -> Void
-    let releaseGPU: (Bool) -> Void
     let shutdown: () -> Void
-    let activity: UnsafeMutableRawPointer
+    var activity: UnsafeMutableRawPointer { frames.activity }
+    let frames: AndroidActivityFrames
+    let refreshLanguages: (UnsafeMutableRawPointer) -> Void
 
     init<State>(activity: UnsafeMutableRawPointer, app: App<State>, parsed: ToolingArgs,
                 configure: (Runtime<State>) -> Void) {
-        self.activity = activity
+        rune_android_clipboard_prepare(activity)
+        let prewarm = AndroidRendererPrewarm(activity: activity, app: app)
         HeadlessRunner.registerFonts(app.fontData)
         let appearanceOverride = parsed.darkOverride ?? app.dark
         let runtime = app.makeRuntime(viewport: app.size, pixelScale: 1, systemDark: appearanceOverride,
                                       reducedMotion: parsed.reducedMotion, waker: waker, sceneName: parsed.sceneName)
+        let lifecycle = MobileWindowLifecycle<State>()
+        lifecycle.configure(app)
+        runtime.enableAsyncSystemFallbacks()
         runtime.recordEvents = false
         if app.windowOptionsValue.transparent {
             runtime.clearColor = Color(r: 0, g: 0, b: 0, a: 0)
         }
+        runtime.urlOpener.headless = false
         configure(runtime)
-        textIdle = { run in
-            guard !runtime.hasPendingCommit else { return false }
-            return run ? runtime.textIdleTurn() : runtime.textIdleOwed
-        }
+        if runtime.boundClipboard == nil { runtime.useClipboard(.shared) }
+        runtime.watchClipboardChanges(shared: app.sharedHandle.shared)
         runtime.readSystemContrastSettings()
-        let semantics = AndroidSemanticBridge(activity: activity, runtime: runtime)
+        runtime.syncOSHourCycle()
+        refreshLanguages = { activity in
+            if let cycle = androidHostHourCycle(activity) { runtime.syncOSHourCycleEvent(cycle) }
+            if let languages = androidHostLanguages(activity) { runtime.receivePlatformLanguages(languages) }
+        }
+        runtime.setSystemTextScale(AndroidMachine.sanitizeTextScale(rune_android_read_font_scale(activity)))
+        runtime.setPrimaryPointer(.touch)
+        runtime.windowFocused = false
         let start = ProcessInfo.processInfo.systemUptime
         runtime.wallStart = parsed.timeScale == 1 ? start : nil
         let now = { (ProcessInfo.processInfo.systemUptime - start) * parsed.timeScale }
-        var renderer: PortableGLRenderer?
-        pollGPU = { run in
-            guard let renderer, renderer.needsSurfaceCompletionPoll else { return false }
-            return run ? renderer.pollSurfaceCompletions() : true
-        }
-        var nativeKeyboardVisible = false
-        var activeFinger: Int32?
-        var lastMods: Mods = .none
-        var keyboard = AndroidHardwareKeyboard()
+        let frames = AndroidActivityFrames(activity: activity, app: app, runtime: runtime,
+                                           prewarm: prewarm, parsed: parsed, now: now)
+        self.frames = frames
         drawFrame = { width, height, scale, dark in
-            runtime.pixelScale = scale
-            runtime.viewport = Vec2(Float(width) / scale, Float(height) / scale)
-            runtime.systemDark = appearanceOverride ?? dark
-            if renderer == nil {
-                renderer = try PortableGLRenderer(resolve: rune_android_resolve, isGLES: true, bundledShaderAssets: true) { name in
-                    guard let bytes = rune_android_read_shader(activity, name) else { throw AndroidHostError.missingShader(name) }
-                    defer { rune_android_free_string(bytes) }
-                    return String(cString: bytes)
-                }
-            }
-            guard let renderer else { throw PortableGLRenderer.RenderError("Rune GLES renderer is unavailable") }
-            let time = now()
-            _ = MainQueueDispatcher.shared.drain()
-            let requests = app.sharedHandle.shared.applyStateUpdates(to: runtime, at: time)
-            let updateStart = ProcessInfo.processInfo.systemUptime
-            let frame = renderer.frame(runtime, at: time)
-            let updateMS = (ProcessInfo.processInfo.systemUptime - updateStart) * 1000
-            try renderer.draw(frame, compositor: app.compositorValue, runtime: runtime, at: time, updateMilliseconds: updateMS)
-            AndroidHaptics.flushDrawn(runtime.takeHaptics())
-            semantics.refresh()
-            if !semantics.isAttached {
-                let wantsKeyboard = runtime.hasImeTarget || runtime.hasSecureFocus
-                if wantsKeyboard != nativeKeyboardVisible {
-                    rune_android_keyboard(activity, wantsKeyboard ? 1 : 0)
-                    nativeKeyboardVisible = wantsKeyboard
-                }
-            }
-            let closeRequested = requests.window == .close && runtime.dispatchClose(at: time)
-            if closeRequested || requests.quit || requests.relaunch || runtime.quitRequested || runtime.relaunchRequested {
-                rune_android_finish(activity)
+            let time = frames.beginFrame(width: width, height: height, scale: scale, dark: dark)
+            let delay = lifecycle.hiddenForCleanup ? -1 : try frames.render(at: time)
+            let exit = frames.exit.take()
+            if lifecycle.step(runtime, close: exit.close, quit: exit.quit, at: time) {
+                rune_android_finish(frames.activity)
                 return -1
             }
-            if runtime.isAnimating || app.compositorValue?.isAnimating == true || runtime.hasPendingCommit || runtime.poll != nil { return 0 }
-            guard parsed.timeScale > 0, let next = runtime.nextWakeDeadline(after: time) else { return -1 }
-            return max(0, (next - time) / parsed.timeScale)
-        }
-        focus = { runtime.windowFocus($0, at: now()) }
-        visible = {
-            runtime.setLiveVisible($0, at: now())
-            app.sharedHandle.shared.setVisible($0)
-        }
-        releaseGPU = { contextCurrent in
-            if contextCurrent { renderer?.close() } else { renderer?.abandon() }
-            renderer = nil
+            return lifecycle.delay(until: delay < 0 ? nil : delay) ?? -1
         }
         shutdown = {
-            semantics.close()
-            runtime.dispatchQuit(at: now())
+            frames.exit.rootQuitDelivered = lifecycle.handOffAndroidQuit()
+            frames.exit.rootCloseDelivered = lifecycle.didDeliverClose
+            frames.shutdown()
             runtime.cancelPreparedText()
             ReadySignal.clear()
-        }
-        motion = { event in
-            if !event.isMouse {
-                if event.action == .down && activeFinger == nil { activeFinger = event.pointerId }
-                if event.action == .up || event.action == .cancel, event.pointerId == activeFinger { activeFinger = nil }
-            }
-            AndroidMotionTranslator.dispatch(event, to: runtime, density: runtime.pixelScale, at: now())
-        }
-        key = { action, code, meta, repeats, character in
-            let mods = androidModifiers(meta)
-            let time = now()
-            if mods != lastMods {
-                lastMods = mods
-                runtime.dispatchModifiers(mods, at: time)
-            }
-            let stroke = keyboard.translate(action: action, code: code, character: character) {
-                rune_android_compose_key(activity, $0, $1)
-            }
-            guard case .key(let key) = stroke else { return stroke == .consumed }
-            let event = KeyEvent(key: key, mods: mods)
-            return runtime.hostInput(.keyPress) {
-                if action == 0 { return runtime.keyDown(event, isRepeat: repeats > 0, at: now()) }
-                if action == 1 { return runtime.keyUp(event, at: now()) }
-                return false
-            }
-        }
-        suspendInput = {
-            keyboard = AndroidHardwareKeyboard()
-            lastMods = .none
-            if let id = activeFinger {
-                runtime.touch(id: UInt64(UInt32(bitPattern: id)), phase: .cancelled, at: .zero, time: now())
-                activeFinger = nil
-            }
-            runtime.cancelPointer(at: now())
         }
     }
 
     func draw(width: Int32, height: Int32, scale: Float, dark: Bool) -> Double {
         do { return try drawFrame(width, height, scale, dark) }
         catch {
-            rune_android_log(String(describing: error))
-            rune_android_finish(activity)
+            AndroidLogcat.write(priority: .error, text: String(describing: error))
+            rune_android_finish(frames.activity)
             return -.infinity
         }
     }
-}
-
-private func androidModifiers(_ meta: Int32) -> Mods {
-    AndroidKeyTranslator.modifiers(from: meta)
 }
 
 private func session(_ state: UnsafeMutableRawPointer?) -> AndroidSession {
@@ -991,8 +1163,10 @@ private func session(_ state: UnsafeMutableRawPointer?) -> AndroidSession {
 @MainActor
 private final class AndroidSurfaceSession {
     let drawFrame: (Int32, Int32, Float, Bool) -> Double
+    let frameSwapped: () -> Void
     let textIdle: (Bool) -> Bool
     let pollGPU: (Bool) -> Bool
+    let takePreparedContext: (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
     let releaseGPU: (Bool) -> Void
     let surfaceChanged: (Int32, Int32) -> Void
     let surfaceDestroyed: () -> Void
@@ -1006,17 +1180,57 @@ private final class AndroidSurfaceSession {
     let shutdown: () -> Void
 
     init<State>(surface: UnsafeMutableRawPointer, host: AndroidSurfaceHost<State>, app: App<State>) {
+        let refreshLongPress = {
+            host.runtime.setTouchLongPress(androidSystemLongPress(rune_android_surface_context_shim(surface)))
+        }
+        refreshLongPress()
+        let context = rune_android_surface_context_shim(surface)
+        host.runtime.setSystemTextScale(AndroidMachine.sanitizeTextScale(rune_android_read_font_scale(context)))
+        host.runtime.setPrimaryPointer(.touch)
+        let prewarm = AndroidRendererPrewarm(activity: context, app: app)
+        host.runtime.urlOpener.headless = false
+        if host.runtime.boundClipboard == nil { host.runtime.useClipboard(.shared) }
+        host.runtime.watchClipboardChanges(shared: app.sharedHandle.shared)
         let semanticsHandle = rune_android_surface_semantics_shim(surface)
         let semantics: AndroidSemanticBridge<State>? = semanticsHandle.map {
-            AndroidSemanticBridge(activity: $0, runtime: host.runtime)
+            AndroidSemanticBridge(activity: $0, runtime: host.runtime, shared: app.sharedHandle.shared,
+                                  excludeFromCapture: app.excludeFromCaptureValue ?? false)
         }
+        semantics?.bindSavedState(save: { [weak host] in host?.saveState() }, restore: { [weak host] in
+            host?.restoreSavedState($0) == true
+        })
         var renderer: PortableGLRenderer?
+        var pendingTrim: AndroidTrimMemoryAction?
+        var trimAfterSwap = false
+        frameSwapped = {
+            guard trimAfterSwap else { return }
+            trimAfterSwap = false
+            host.runtime.finishEmbeddedColdTrim {
+                if let renderer { host.runtime.trimEmbeddedSpareLayers(renderer) }
+            }
+        }
+        semantics?.bindMemoryWarning { [weak host, warning = app.onMemoryWarningHook] action in
+            guard let host else { return false }
+            host.trimMemory(action, warning: warning)
+            if renderer != nil {
+                pendingTrim = max(action, pendingTrim ?? .soft)
+                rune_android_surface_request_gpu_poll(surface)
+            }
+            return true
+        }
+        takePreparedContext = { display, config in
+            let context = prewarm.take(display: display, config: config, renderer: &renderer)
+            if context != nil, let renderer { host.runtime.installGpuTier(renderer.adapter) }
+            return context
+        }
         var nativeKeyboardVisible = false
 
         host.onCloseRequested = {
             rune_android_surface_request_close(surface)
         }
         host.onReleaseGPU = { contextCurrent in
+            pendingTrim = nil
+            semantics?.suspendWork()
             if contextCurrent { renderer?.close() } else { renderer?.abandon() }
             renderer = nil
         }
@@ -1026,25 +1240,43 @@ private final class AndroidSurfaceSession {
 
         textIdle = { run in host.textIdleTurn(run: run) }
         pollGPU = { run in
+            if let action = pendingTrim {
+                guard run else { return true }
+                pendingTrim = nil
+                renderer?.trimAndroidMemory(action)
+            }
             guard let renderer, renderer.needsSurfaceCompletionPoll else { return false }
             return run ? renderer.pollSurfaceCompletions() : true
         }
         releaseGPU = { contextCurrent in
+            trimAfterSwap = false
+            semantics?.suspendWork()
             host.onReleaseGPU?(contextCurrent)
+            host.runtime.setRenderTier(nil)
+            host.runtime.resetShaderStatuses()
         }
         surfaceChanged = { width, height in
+            if let renderer { host.runtime.installGpuTier(renderer.adapter) }
             host.surfaceChanged(width: width, height: height)
         }
         surfaceDestroyed = {
+            semantics?.setSelectionExposure(attached: false)
             host.surfaceDestroyed(contextCurrent: false)
         }
         configChanged = { dpi, density, dark in
+            refreshLongPress()
+            if let cycle = androidHostHourCycle(context) { host.runtime.syncOSHourCycleEvent(cycle) }
+            if let languages = androidHostLanguages(context) { host.runtime.receivePlatformLanguages(languages) }
+            if semantics?.isAttached != true {
+                host.runtime.setSystemTextScale(AndroidMachine.sanitizeTextScale(rune_android_read_font_scale(context)))
+            }
             host.updateConfiguration(densityDPI: dpi, density: density, isNightMode: dark)
         }
         safeArea = { top, right, bottom, left in
             host.setSafeAreaInsets(SIMD4(top, right, bottom, left))
         }
         motion = { event in
+            if event.action == .down { semantics?.startWork(at: ProcessInfo.processInfo.systemUptime) }
             host.dispatchMotion(event)
         }
         key = { event in
@@ -1052,21 +1284,39 @@ private final class AndroidSurfaceSession {
                 rune_android_surface_compose_key(surface, accent, char)
             }
         }
-        suspendInput = { host.suspendInput() }
-        focus = { host.setWindowFocus($0) }
-        visible = { host.setVisible($0) }
-        shutdown = { host.dispose(contextCurrent: false) }
+        suspendInput = {
+            semantics?.suspendWork()
+            host.suspendInput()
+        }
+        focus = { active in
+            semantics?.setSelectionExposure(focused: active)
+            if active { refreshLongPress() }
+            host.setWindowFocus(active)
+        }
+        let media = AndroidMediaHost()
+        visible = {
+            media.visible($0)
+            if !$0 { semantics?.suspendWork() }
+            semantics?.setSelectionExposure(visible: $0)
+            host.setVisible($0)
+        }
+        shutdown = {
+            host.dispose(contextCurrent: false)
+            media.shutdown()
+        }
 
         drawFrame = { width, height, scale, dark in
+            trimAfterSwap = false
             do {
                 let disposition = try host.stepFrame(
                     width: width,
                     height: height,
                     density: scale,
-                    isDark: dark
+                    isDark: dark,
+                    awaitingSwap: true
                 ) { runtime, time in
                     if renderer == nil {
-                        renderer = try PortableGLRenderer(
+                        renderer = try PortableGLRenderer.forSurface(
                             resolve: rune_android_resolve,
                             isGLES: true,
                             bundledShaderAssets: true
@@ -1081,29 +1331,48 @@ private final class AndroidSurfaceSession {
                     guard let renderer else {
                         throw PortableGLRenderer.RenderError("Rune GLES renderer is unavailable")
                     }
+                    if runtime.renderTier() == nil { runtime.installGpuTier(renderer.adapter) }
                     let updateStart = ProcessInfo.processInfo.systemUptime
+                    semantics?.startWork(at: updateStart)
+                    runtime.setCaptureHosted(true)
+                    renderer.setFrameWake(runtime.waker)
                     let frame = renderer.frame(runtime, at: time)
                     let updateMS = (ProcessInfo.processInfo.systemUptime - updateStart) * 1000
+                    let activity = frame.compositorActivity(app.compositorValue)
                     try renderer.draw(
                         frame,
                         compositor: app.compositorValue,
                         runtime: runtime,
                         at: time,
-                        updateMilliseconds: updateMS
+                        updateMilliseconds: updateMS,
+                        activity: activity
                     )
-                    AndroidHaptics.flushDrawn(runtime.takeHaptics())
+                    runtime.capturePresentedGL(frame, resolve: renderer.resolver)
+                    semantics?.reportWork(since: updateStart)
+                    runtime.recordPresentedDamage(activity.presentedDamage(renderer.presentedDamageRects()))
+                    trimAfterSwap = runtime.companions.coldTrim
+                    let haptics = runtime.takeHaptics()
+                    if let semantics { semantics.playHaptics(haptics) }
+                    else { AndroidHaptics.flushDrawn(haptics) }
+                    androidOpenLinks(runtime, activity: rune_android_surface_context_shim(surface))
+                    semantics?.setSelectionExposure(attached: true)
                     semantics?.refresh()
+                    if semantics == nil {
+                        runtime.refuseUserPresence()
+                        AndroidDocumentHost().launch(from: runtime, peer: nil)
+                    }
                     if semantics?.isAttached != true {
-                        let wantsKeyboard = runtime.hasImeTarget || runtime.hasSecureFocus
+                        let wantsKeyboard = AndroidEditor.activeConfig(for: runtime) != nil
                         if wantsKeyboard != nativeKeyboardVisible {
                             rune_android_surface_keyboard(surface, wantsKeyboard ? 1 : 0)
                             nativeKeyboardVisible = wantsKeyboard
                         }
                     }
                 }
-                return disposition.nativeDelaySeconds
+                let delay = disposition.nativeDelaySeconds
+                return semantics?.delayWithSelection(delay) ?? delay
             } catch {
-                rune_android_log(String(describing: error))
+                AndroidLogcat.write(priority: .error, text: String(describing: error))
                 rune_android_surface_request_close(surface)
                 return -.infinity
             }
@@ -1116,8 +1385,9 @@ private func surfaceSession(_ state: UnsafeMutableRawPointer?) -> AndroidSurface
 }
 
 /// Hosts a Rune app in android.app.NativeActivity or an embeddable dev.rune.RuneSurfaceView.
-public enum AndroidApp {
+extension AndroidApp {
     @MainActor private static var attachingActivity: UnsafeMutableRawPointer?
+    @MainActor private static let parked = AndroidRetainedHosts<AndroidSession>()
     @MainActor private static var installedSurfaceFactoryResolver = false
 
     @MainActor
@@ -1129,6 +1399,7 @@ public enum AndroidApp {
             let name = String(cString: rawName)
             return MainActor.assumeIsolated {
                 do {
+                    installAndroidContext(rune_android_surface_context_shim(surface))
                     return try AndroidSurfaceFactoryRegistry.shared.instantiate(named: name, surface: surface) ? 1 : 0
                 } catch {
                     rune_android_log("RuneSurfaceView factory '\(name)' failed: \(error)")
@@ -1180,6 +1451,7 @@ public enum AndroidApp {
         spec: AppSpec<State>,
         config: AndroidSurfaceConfig = AndroidSurfaceConfig()
     ) throws -> AndroidSurfaceHost<State> {
+        installAndroidContext(rune_android_surface_context_shim(surfaceHost))
         var app = App(
             title: spec.title,
             size: spec.size,
@@ -1188,13 +1460,20 @@ public enum AndroidApp {
             state: spec.makeState(),
             view: spec.view
         )
-        app.scenes = spec.scenes
+        app.sceneRegistry = spec.sceneRegistry
+        app.inspectSocketEndpoint = spec.inspectSocketEndpoint
+        app.windowOptionsValue.inspectDenyInput = spec.inspectInputDenied
         app.fontData = spec.fonts
         app.fontFamilies = spec.families
+        app.familyFeatureDefaults = spec.familyFeatureDefaults
         app.setupHook = spec.setup
+        app.setupStateHook = spec.setupState
         app.pollHook = spec.poll
+        app.onClockChangeHook = spec.onClockChange
+        app.turnHooks = spec.turnHooks
         app.onKeyHook = spec.onKey
         app.srgbBlendEnabled = spec.srgbBlend
+        app.maxNativeMaterialsValue = spec.maxNativeMaterials
         return try attachView(to: surfaceHost, surface: surface, app: app, config: config) {
             $0.onAppFileDrop = spec.onFileDrop
             $0.onFileDrop = spec.onFileDropPhase
@@ -1275,9 +1554,13 @@ public enum AndroidApp {
         configure: (Runtime<State>) -> Void
     ) throws -> AndroidSurfaceHost<State> {
         if let contextShim = rune_android_surface_context_shim(surfaceHost) {
+            installAndroidContext(contextShim)
             rune_image_android_attach(contextShim)
+            installAndroidMedia(contextShim)
             rune_android_text_attach(contextShim)
         }
+        let restored = androidTakeSavedState(rune_android_surface_semantics_shim(surfaceHost))
+        let app = SavedStateScope.withBytes(restored) { app.restoringAndroidRoot() }
         let host = AndroidSurfaceHost(app: app, config: config, configure: configure)
         let bridge = AndroidSurfaceSession(surface: surfaceHost, host: host, app: app)
         let retained = Unmanaged.passRetained(bridge)
@@ -1287,7 +1570,7 @@ public enum AndroidApp {
             let bridge = surfaceSession(ptr)
             return MainActor.assumeIsolated { bridge.drawFrame(w, h, scale, dark != 0) }
         }
-        callbacks.presented = { _ in }
+        callbacks.presented = { _ in GpuEvents.presented() }
         callbacks.text_idle = { ptr, run in
             let bridge = surfaceSession(ptr)
             return MainActor.assumeIsolated { bridge.textIdle(run != 0) ? 1 : 0 }
@@ -1333,19 +1616,8 @@ public enum AndroidApp {
             MainActor.assumeIsolated { bridge.shutdown() }
         }
         callbacks.motion = { ptr, m in
-            guard let action = AndroidMotionAction(rawValue: m.action) else { return }
+            guard let event = AndroidMotionEvent(m) else { return }
             let bridge = surfaceSession(ptr)
-            let event = AndroidMotionEvent(
-                action: action,
-                pointerId: m.id,
-                isMouse: m.mouse != 0,
-                xPx: m.x,
-                yPx: m.y,
-                button: AndroidMotionTranslator.button(from: m.buttons),
-                mods: AndroidKeyTranslator.modifiers(from: m.meta),
-                hScroll: m.hscroll,
-                vScroll: m.vscroll
-            )
             MainActor.assumeIsolated { bridge.motion(event) }
         }
         callbacks.key = { ptr, action, code, meta, repeatCount, character in
@@ -1356,12 +1628,21 @@ public enum AndroidApp {
                 keyCode: code,
                 metaState: meta,
                 repeatCount: repeatCount,
-                unicodeChar: character
+                unicodeChar: character,
+                unmodifiedChar: rune_android_key_base()
             )
             return MainActor.assumeIsolated { bridge.key(event) ? 1 : 0 }
         }
 
-        let fd = rune_android_surface_attach(surfaceHost, nativeWindow, retained.toOpaque(), callbacks)
+        rune_android_surface_prewarmer(surfaceHost) { ptr, display, config in
+            let bridge = surfaceSession(ptr)
+            let address = MainActor.assumeIsolated { UInt(bitPattern: bridge.takePreparedContext(display, config)) }
+            return UnsafeMutableRawPointer(bitPattern: address)
+        }
+        let fd = rune_android_surface_attach_with_swap(surfaceHost, nativeWindow, retained.toOpaque(), callbacks) { ptr in
+            let bridge = surfaceSession(ptr)
+            MainActor.assumeIsolated { bridge.frameSwapped() }
+        }
         guard fd >= 0 else {
             host.dispose(contextCurrent: false)
             retained.release()
@@ -1369,40 +1650,71 @@ public enum AndroidApp {
         }
         let wake = AndroidWake(fd)
         host.onRequestFrame = { rune_android_wake(wake.fd) }
+        if config.transparentBackground || app.windowOptionsValue.transparent {
+            rune_android_surface_request_translucent(surfaceHost)
+        }
         return host
     }
 
     /// Call once from the app library's ANativeActivity_onCreate entry point on the main thread.
+    /// An inline spec or app factory runs after the host directories and languages are available.
     @MainActor
-    public static func attach<State>(to activity: UnsafeMutableRawPointer, spec: AppSpec<State>) {
-        attach(to: activity) { try RuneApp.run(spec, arguments: []) }
+    public static func attach<State>(to activity: UnsafeMutableRawPointer, spec: @autoclosure () -> AppSpec<State>) {
+        attach(to: activity) { try RuneApp.run(spec(), arguments: []) }
     }
 
     @MainActor
-    public static func attach<State>(to activity: UnsafeMutableRawPointer, app: App<State>) {
-        attach(to: activity) { try RuneApp.run(app, arguments: app.runOptions.arguments ?? []) }
+    public static func attach<State>(to activity: UnsafeMutableRawPointer, app makeApp: @autoclosure () -> App<State>) {
+        attach(to: activity) {
+            let app = makeApp()
+            try RuneApp.run(app, arguments: app.runOptions.arguments ?? [])
+        }
     }
 
     @MainActor
     private static func attach(to activity: UnsafeMutableRawPointer, launch: () throws -> Void) {
+        AndroidLogcat.install()
+        installAndroidContext(activity)
+        rune_android_prepare_services(activity)
         rune_image_android_attach(activity)
+        installAndroidMedia(activity)
         attachingActivity = activity
         defer { attachingActivity = nil }
-        do { try launch() }
-        catch { rune_android_log(String(describing: error)); rune_android_finish(activity) }
+        do {
+            let token = rune_android_activity_token(activity, 1)
+            if let host = parked.take(token) {
+                rune_android_unwatch_parked(token)
+                rune_android_text_attach(activity)
+                rune_android_clipboard_prepare(activity)
+                host.frames.reattachActivity(activity)
+                try bind(activity: activity, host: host)
+                rune_android_activity_claimed(activity, token)
+                host.waker.wake()
+            } else {
+                try SavedStateScope.withBytes(androidTakeSavedState(activity)) { try launch() }
+            }
+        }
+        catch { AndroidLogcat.write(priority: .error, text: String(describing: error)); rune_android_finish(activity) }
     }
 
     @MainActor
     public static func run<State>(_ spec: AppSpec<State>, parsed: ToolingArgs) throws {
         var app = App(title: spec.title, size: spec.size, minSize: spec.minSize, dark: spec.dark,
                       state: spec.makeState(), view: spec.view)
-        app.scenes = spec.scenes
+        app.sceneRegistry = spec.sceneRegistry
+        app.inspectSocketEndpoint = spec.inspectSocketEndpoint
+        app.windowOptionsValue.inspectDenyInput = spec.inspectInputDenied
         app.fontData = spec.fonts
         app.fontFamilies = spec.families
+        app.familyFeatureDefaults = spec.familyFeatureDefaults
         app.setupHook = spec.setup
+        app.setupStateHook = spec.setupState
         app.pollHook = spec.poll
+        app.onClockChangeHook = spec.onClockChange
+        app.turnHooks = spec.turnHooks
         app.onKeyHook = spec.onKey
         app.srgbBlendEnabled = spec.srgbBlend
+        app.maxNativeMaterialsValue = spec.maxNativeMaterials
         try run(app, parsed: parsed) {
             $0.onAppFileDrop = spec.onFileDrop
             $0.onFileDrop = spec.onFileDropPhase
@@ -1419,62 +1731,92 @@ public enum AndroidApp {
                                    configure: (Runtime<State>) -> Void) throws {
         guard let activity = attachingActivity else { throw AndroidHostError.missingActivity }
         rune_android_text_attach(activity)
-        let host = AndroidSession(activity: activity, app: app, parsed: parsed, configure: configure)
+        let host = AndroidSession(activity: activity, app: app.restoringAndroidRoot(), parsed: parsed, configure: configure)
+        try bind(activity: activity, host: host)
+    }
+
+    @MainActor
+    private static func retire(_ host: AndroidSession) {
+        host.waker.setCallback {}
+        let token = rune_android_activity_token(host.activity, 0)
+        guard parked.park(host, token: token) else {
+            host.shutdown()
+            return
+        }
+        host.frames.detachForConfigChange()
+        if rune_android_watch_parked(token, { expired in
+            MainActor.assumeIsolated { AndroidApp.parked.take(expired)?.shutdown() }
+        }) == 0 {
+            parked.take(token)?.shutdown()
+        }
+    }
+
+    @MainActor
+    private static func bind(activity: UnsafeMutableRawPointer, host: AndroidSession) throws {
         let retained = Unmanaged.passRetained(host)
         var callbacks = RuneAndroidCallbacks()
+        callbacks.languages_changed = { ptr in
+            let host = session(ptr)
+            MainActor.assumeIsolated { host.refreshLanguages(host.activity) }
+        }
         callbacks.frame = { ptr, w, h, scale, dark in
             let host = session(ptr)
             return MainActor.assumeIsolated { host.draw(width: w, height: h, scale: scale, dark: dark != 0) }
         }
-        callbacks.presented = { _ in ReadySignal.ready() }
+        callbacks.presented = { _ in
+            GpuEvents.presented()
+            ReadySignal.ready()
+        }
         callbacks.text_idle = { ptr, run in
             let host = session(ptr)
-            return MainActor.assumeIsolated { host.textIdle(run != 0) ? 1 : 0 }
+            return MainActor.assumeIsolated { host.frames.textIdle(run != 0) ? 1 : 0 }
         }
         callbacks.release_gpu = { ptr, current in
             let host = session(ptr)
-            MainActor.assumeIsolated { host.releaseGPU(current != 0) }
+            MainActor.assumeIsolated { host.frames.releaseGPU(current != 0) }
         }
         callbacks.poll_gpu = { ptr, run in
             let host = session(ptr)
-            return MainActor.assumeIsolated { host.pollGPU(run != 0) ? 1 : 0 }
+            return MainActor.assumeIsolated { host.frames.pollGPU(run != 0) ? 1 : 0 }
         }
         callbacks.suspend_input = { ptr in
             let host = session(ptr)
-            MainActor.assumeIsolated { host.suspendInput() }
+            MainActor.assumeIsolated { host.frames.suspendInput() }
         }
         callbacks.focus = { ptr, active in
             let host = session(ptr)
-            MainActor.assumeIsolated { host.focus(active != 0) }
+            MainActor.assumeIsolated { host.frames.focus(active != 0) }
         }
         callbacks.visible = { ptr, active in
             let host = session(ptr)
-            MainActor.assumeIsolated { host.visible(active != 0) }
+            MainActor.assumeIsolated { host.frames.visible(active != 0) }
         }
         callbacks.destroy = { ptr in
             let host = Unmanaged<AndroidSession>.fromOpaque(ptr!).takeRetainedValue()
-            MainActor.assumeIsolated {
-                host.waker.setCallback {}
-                host.shutdown()
-            }
+            MainActor.assumeIsolated { AndroidApp.retire(host) }
         }
         callbacks.motion = { ptr, m in
-            guard let action = AndroidMotionAction(rawValue: m.action) else { return }
+            guard let event = AndroidMotionEvent(m) else { return }
             let host = session(ptr)
-            let button: PointerButton = m.buttons & 2 != 0 ? .secondary : (m.buttons & 4 != 0 ? .middle : .primary)
-            let event = AndroidMotionEvent(action: action, pointerId: m.id, isMouse: m.mouse != 0, xPx: m.x, yPx: m.y,
-                                           button: button, mods: androidModifiers(m.meta), hScroll: m.hscroll, vScroll: m.vscroll)
-            MainActor.assumeIsolated { host.motion(event) }
+            MainActor.assumeIsolated { host.frames.motion(event) }
         }
         callbacks.key = { ptr, action, code, meta, repeatCount, character in
             let host = session(ptr)
-            return MainActor.assumeIsolated { host.key(action, code, meta, repeatCount, character) ? 1 : 0 }
+            return MainActor.assumeIsolated { host.frames.key(action, code, meta, repeatCount, character) ? 1 : 0 }
         }
-        let fd = rune_android_attach(activity, retained.toOpaque(), callbacks)
+        let fd = rune_android_attach_with_swap(activity, retained.toOpaque(), callbacks) { ptr in
+            let host = session(ptr)
+            MainActor.assumeIsolated { host.frames.frameSwapped() }
+        }
         guard fd >= 0 else {
             host.shutdown()
             retained.release()
             throw AndroidHostError.attachFailed
+        }
+        rune_android_activity_prewarmer(activity) { ptr, display, config in
+            let bridge = session(ptr)
+            let address = MainActor.assumeIsolated { UInt(bitPattern: bridge.frames.takePreparedContext(display, config)) }
+            return UnsafeMutableRawPointer(bitPattern: address)
         }
         let wake = AndroidWake(fd)
         host.waker.setCallback { rune_android_wake(wake.fd) }

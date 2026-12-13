@@ -10,6 +10,15 @@ public struct FamilyAliases: Sendable, Equatable {
     private var canonicalByLower: [String: String] = [:]
     private var byLower: [String: String] = [:]
 
+    var heapBytes: Int {
+        func table(_ names: [String: String]) -> Int {
+            names.reduce(TextLayoutLease.mapBytes(names)) { bytes, pair in
+                bytes + TextMemory.stringBytes(pair.key) + TextMemory.stringBytes(pair.value)
+            }
+        }
+        return table(canonicalByLower) + table(byLower)
+    }
+
     public init() {}
 
     public var isEmpty: Bool {
@@ -26,6 +35,7 @@ public struct FamilyAliases: Sendable, Equatable {
     /// Returns the list of canonical family names discovered across the blob's faces.
     @discardableResult
     public mutating func recordFontData(_ data: Data) -> [String] {
+        guard let data = decodeIfWOFF2(data) else { return [] }
         let faces = Self.extractFaces(from: data)
         var canonicals: [String] = []
         canonicals.reserveCapacity(faces.count)
@@ -51,7 +61,8 @@ public struct FamilyAliases: Sendable, Equatable {
         if canonicalByLower[canonicalLower] == nil {
             canonicalByLower[canonicalLower] = trimmedCanonical
         }
-        guard let face = Self.extractFace(from: data, index: faceIndex) else { return }
+        guard let data = decodeIfWOFF2(data),
+              let face = Self.extractFace(from: data, index: faceIndex) else { return }
         recordExtractedFace(face, canonical: trimmedCanonical, canonicalLower: canonicalLower)
     }
 
@@ -174,14 +185,14 @@ public struct FamilyAliases: Sendable, Equatable {
             let tag = readUInt32BE(bytes, at: 0)
             if tag == 0x74746366 /* 'ttcf' */ {
                 guard bytes.count >= 16 else { return [] }
-                let count = Int(readUInt32BE(bytes, at: 8))
+                let count = Int(clamping: readUInt32BE(bytes, at: 8))
                 guard count > 0, count <= 1024 else { return [] }
                 let (headerEnd, of) = 12.addingReportingOverflow(count * 4)
                 guard !of, headerEnd <= bytes.count else { return [] }
                 var faces: [ExtractedFaceNames] = []
                 faces.reserveCapacity(count)
                 for i in 0..<count {
-                    let faceOffset = Int(readUInt32BE(bytes, at: 12 + i * 4))
+                    let faceOffset = Int(clamping: readUInt32BE(bytes, at: 12 + i * 4))
                     if let parsed = parseFace(bytes, faceOffset: faceOffset) {
                         faces.append(parsed)
                     }
@@ -196,6 +207,10 @@ public struct FamilyAliases: Sendable, Equatable {
         }
     }
 
+    static func canonicalFamily(in data: Data, index: Int) -> String? {
+        extractFace(from: data, index: index)?.canonical
+    }
+
     private static func extractFace(from data: Data, index: Int) -> ExtractedFaceNames? {
         guard index >= 0 else { return nil }
         return data.withUnsafeBytes { raw in
@@ -204,11 +219,11 @@ public struct FamilyAliases: Sendable, Equatable {
             let tag = readUInt32BE(bytes, at: 0)
             if tag == 0x74746366 /* 'ttcf' */ {
                 guard bytes.count >= 16 else { return nil }
-                let count = Int(readUInt32BE(bytes, at: 8))
-                guard index < count else { return nil }
+                let count = Int(clamping: readUInt32BE(bytes, at: 8))
+                guard count <= 1024, index < count else { return nil }
                 let (recEnd, of) = 12.addingReportingOverflow((index + 1) * 4)
                 guard !of, recEnd <= bytes.count else { return nil }
-                let faceOffset = Int(readUInt32BE(bytes, at: 12 + index * 4))
+                let faceOffset = Int(clamping: readUInt32BE(bytes, at: 12 + index * 4))
                 return parseFace(bytes, faceOffset: faceOffset)
             } else {
                 guard index == 0 else { return nil }
@@ -237,8 +252,8 @@ public struct FamilyAliases: Sendable, Equatable {
         for i in 0..<numTables {
             let rec = faceOffset + 12 + i * 16
             if readUInt32BE(bytes, at: rec) == 0x6E61_6D65 /* 'name' */ {
-                nameOffset = Int(readUInt32BE(bytes, at: rec + 8))
-                nameLength = Int(readUInt32BE(bytes, at: rec + 12))
+                nameOffset = Int(clamping: readUInt32BE(bytes, at: rec + 8))
+                nameLength = Int(clamping: readUInt32BE(bytes, at: rec + 12))
                 foundName = true
                 break
             }
@@ -401,7 +416,10 @@ public struct FamilyAliases: Sendable, Equatable {
 public enum FamilyAliasesRegistry: Sendable {
     private final class Storage: @unchecked Sendable {
         let lock = NSLock()
-        var aliases = FamilyAliases()
+        private let lease = TextMemory.fonts.track(0)
+        var aliases = FamilyAliases() {
+            didSet { lease.set(Int64(aliases.heapBytes)) }
+        }
     }
 
     private static let storage = Storage()

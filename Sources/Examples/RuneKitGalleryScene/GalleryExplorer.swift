@@ -1,3 +1,4 @@
+import Foundation
 import OpenCodeTheme
 import Rune
 import RuneKit
@@ -7,8 +8,8 @@ import RuneKit
 ///
 /// Active on native when launched with `--explorer` (upstream also enables it by default on
 /// `wasm32`). Plain native runs and `--scene` / `--snap` renders bypass this shell so headless
-/// golden diffs stay untouched. The browser-only parts (URL hash / query sync, `color-scheme`)
-/// are no-ops here.
+/// golden diffs stay untouched. On web, the initial URL supplies optional theme, kit and
+/// story choices, and subsequent navigation replaces only the fragment.
 public enum GalleryExplorer {
     /// Appearance override for the interactive explorer toolbar (`explorer::Appearance`).
     public enum Appearance: Sendable, Equatable, Hashable {
@@ -90,6 +91,46 @@ public enum GalleryExplorer {
         }
     }
 
+    /// Apply the browser's initial choices without rewriting its history.
+    static func applyBrowserURL(_ url: String, to state: inout GalleryState) {
+        guard let location = URLComponents(string: url) else { return }
+        let items = location.queryItems ?? []
+        func query(_ name: String) -> String? {
+            items.first { $0.name == name }?.value?.lowercased()
+        }
+        switch query("theme") {
+        case "system": state.appearance = .system
+        case "light": state.appearance = .light
+        case "dark": state.appearance = .dark
+        default: break
+        }
+        switch query("kit") {
+        case "opencode": ThemeChoice.openCode.apply(&state)
+        case "neutral": ThemeChoice.neutral.apply(&state)
+        case "palette": ThemeChoice.palette.apply(&state)
+        default: break
+        }
+        guard let id = location.fragment?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        if id == "index" || id == "all" {
+            state.story = "index"
+        } else if galleryStories.contains(where: { $0.id == id }) {
+            applyStorySetup(&state, storyId: id)
+        }
+    }
+
+    static func browserURL(_ url: String, selecting id: String) -> String? {
+        guard var location = URLComponents(string: url) else { return nil }
+        location.fragment = id == "index" ? nil : id
+        return location.string
+    }
+
+    private static func syncFragment(_ id: String) {
+        #if os(WASI)
+        guard let current = WebApp.currentURL(), let next = browserURL(current, selecting: id) else { return }
+        try? WebApp.replaceURL(next)
+        #endif
+    }
+
     /// Switches the active story, running its scene initializer when isolating one story
     /// (`explorer::select_story`).
     public static func selectStory(_ s: inout GalleryState, _ id: String) {
@@ -103,11 +144,12 @@ public enum GalleryExplorer {
             s.popupMenu = nil
             s.treeMenu = nil
             s.tableMenu = nil
+        } else if galleryStories.contains(where: { $0.id == id }) {
+            applyStorySetup(&s, storyId: id)
+        } else {
             return
         }
-        if galleryStories.contains(where: { $0.id == id }) {
-            applyStorySetup(&s, storyId: id)
-        }
+        syncFragment(id)
     }
 
     /// Steps to the previous or next story in `galleryStories` (`explorer::step_story`).
@@ -155,6 +197,9 @@ public enum GalleryExplorer {
         overlays: inout [El<GalleryState>]
     ) -> El<GalleryState> {
         _ = dark // Browser `color-scheme` sync is wasm-only.
+        #if os(WASI)
+        WebApp.setDocumentColorScheme(dark: dark)
+        #endif
         let insets = cx.safeArea()
         let top = insets.count > 0 ? insets[0] : 0
         let right = insets.count > 1 ? insets[1] : 0

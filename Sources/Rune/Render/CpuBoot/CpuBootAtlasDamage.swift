@@ -1,5 +1,16 @@
 import Foundation
 
+/// The amount of source image data inspected while deciding CPU damage.
+/// Cached entries are scoped to the painter, independently of GPU upload receipts.
+public struct ImageStampStats: Equatable, Sendable {
+    public internal(set) var bytesHashed: UInt64 = 0
+    public internal(set) var cacheHits: UInt64 = 0
+    public internal(set) var cacheMisses: UInt64 = 0
+    public internal(set) var cachedEntries: Int = 0
+
+    public init() {}
+}
+
 /// Fingerprints of the actual mask and image texels read by retained tiles. Keeping each
 /// backing array alive lets the common unchanged-page check use Swift's copy-on-write identity.
 struct CpuBootAtlasDamage {
@@ -53,9 +64,96 @@ struct CpuBootAtlasDamage {
     private var glyphs: [Page] = []
     private var images: [Page] = []
 
+    private struct Crop: Hashable {
+        var page: Int
+        var bounds: SIMD4<Int>
+    }
+
+    private struct Digest {
+        var value: UInt64
+        var stamp: UInt64
+    }
+
+    static let maxCachedCrops = 512
+    private var frame: UInt64 = 0
+    private var crops: [Crop: Digest] = [:]
+    private var counts = ImageStampStats()
+
+    var imageStats: ImageStampStats {
+        var result = counts
+        result.cachedEntries = crops.count
+        return result
+    }
+
+    mutating func resetImageStats() { counts = ImageStampStats() }
+
+    mutating func trimImageStamps(grace: UInt64 = 4) {
+        crops = crops.filter { frame &- $0.value.stamp <= grace }
+        if crops.isEmpty { crops = [:] }
+    }
+
+    mutating func clearImageStamps() {
+        images = []
+        crops = [:]
+    }
+
+    private mutating func hashImage(page index: Int, bounds: SIMD4<Int>) -> UInt64 {
+        let crop = Crop(page: index, bounds: bounds)
+        if var cached = crops[crop] {
+            counts.cacheHits &+= 1
+            if cached.stamp != frame {
+                cached.stamp = frame
+                crops[crop] = cached
+            }
+            return cached.value
+        }
+        counts.cacheMisses &+= 1
+        let page = images[index]
+        var hash = Hasher()
+        hash.combine(bounds)
+        hash.combine(page.size)
+        page.pixels.withUnsafeBytes { data in
+            let rowBytes = page.size.x.multipliedReportingOverflow(by: 4)
+            guard !rowBytes.overflow, rowBytes.partialValue > 0 else { return }
+            let stride = rowBytes.partialValue
+            for y in bounds.y..<bounds.w {
+                guard y <= data.count / stride else { break }
+                let base = y * stride
+                guard bounds.x <= (data.count - base) / 4 else { break }
+                let start = base + bounds.x * 4
+                let end = base + min(data.count - base, bounds.z * 4)
+                guard start < end else { break }
+                hash.combine(bytes: UnsafeRawBufferPointer(rebasing: data[start..<end]))
+                counts.bytesHashed &+= UInt64(end - start)
+            }
+        }
+        let value = UInt64(truncatingIfNeeded: hash.finalize())
+        if crops.count >= Self.maxCachedCrops, let old = crops.min(by: { $0.value.stamp < $1.value.stamp })?.key {
+            crops.removeValue(forKey: old)
+        }
+        crops[crop] = Digest(value: value, stamp: frame)
+        return value
+    }
+
+
     /// Returns true if a previously sampled texture could have changed, even for hand-built
     /// snapshots that have no upload receipt or that reuse the default revision.
+    /// Stable instance bytes alone cannot prove every glyph remains drawable.
+    /// Check again if a page shrank, changed its declared extent or disappeared.
+    func glyphBackingMayBeMissing(_ scene: CpuBootScene) -> Bool {
+        if glyphs.count > scene.glyphPages.count { return true }
+        for i in glyphs.indices {
+            if glyphs[i].size != scene.glyphSize(at: i) ||
+                glyphs[i].pixels.count > scene.glyphPages[i].count { return true }
+        }
+        return false
+    }
+
     mutating func update(_ scene: CpuBootScene) -> Bool {
+        frame &+= 1
+        if images.count > scene.images.count {
+            crops = crops.filter { $0.key.page < scene.images.count }
+        }
         var changed = glyphs.count != scene.glyphPages.count || images.count != scene.images.count
         let limit = max(16, scene.instances.count * 2)
         glyphs.resizePages(to: scene.glyphPages.count, empty: Page())
@@ -71,9 +169,22 @@ struct CpuBootAtlasDamage {
         for (i, page) in scene.images.enumerated() {
             let revision = scene.imageRevisions.indices.contains(i) ? scene.imageRevisions[i] : nil
             let patch = scene.imagePatches.indices.contains(i) ? scene.imagePatches[i] : nil
-            if images[i].update(size: SIMD2(page.width, page.height), pixels: page.data,
+            let size = SIMD2(page.width, page.height)
+            let matchingPatch = images[i].size == size && images[i].generation != revision &&
+                images[i].generation == patch?.fromRevision
+            if images[i].update(size: size, pixels: page.data,
                                 generation: revision, patch: patch, limit: limit) {
                 changed = true
+                // A patch is a proof for the untouched crops only when its
+                // source revision is exactly the one this painter observed.
+                if !crops.isEmpty {
+                    crops = crops.filter { key, _ in
+                        if key.page != i { return true }
+                        guard matchingPatch, let area = patch?.edges else { return false }
+                        let b = key.bounds
+                        return b.z <= area.x || b.x >= area.z || b.w <= area.y || b.y >= area.w
+                    }
+                }
             }
         }
         return changed
@@ -97,7 +208,7 @@ struct CpuBootAtlasDamage {
             let maxY = explicit ? instance.border.w : hi.y
             let x = Self.imageSpan(minX, maxX, lo.x, hi.x, count: size.x)
             let y = Self.imageSpan(minY, maxY, lo.y, hi.y, count: size.y)
-            return images[i].hash(bounds: SIMD4(x.lowerBound, y.lowerBound, x.upperBound, y.upperBound), channels: 4)
+            return hashImage(page: i, bounds: SIMD4(x.lowerBound, y.lowerBound, x.upperBound, y.upperBound))
         }
         if instance.params.y == KIND_GLYPH, instance.radii.w <= 0 {
             guard let i = Int(exactly: instance.params.z.rounded(.towardZero)), glyphs.indices.contains(i) else { return 0 }
@@ -117,7 +228,9 @@ struct CpuBootAtlasDamage {
     }
 
     private static func edge(_ value: Float, count: Int, up: Bool) -> Int {
-        Int(max(0, min(Float(count), value.rounded(up ? .up : .down))))
+        guard value > 0 else { return 0 }
+        guard value < Float(count) else { return count }
+        return Int(value.rounded(up ? .up : .down))
     }
 
     private static func imageSpan(_ minBound: Float, _ maxBound: Float, _ start: Float, _ end: Float,

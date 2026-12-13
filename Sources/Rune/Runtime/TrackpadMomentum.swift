@@ -62,66 +62,115 @@ public enum TrackpadMomentum {
     }
 
     /// Fixed-capacity rolling history of `(time, cumulative_travel)` samples for a trackpad pan.
-    /// Resets its anchor when travel reverses direction so a quick back-and-forth flings in the
-    /// final direction (`trackpad.rs::VelocityTrack`).
+    /// Sixteen fixed slots are sufficient for the 60ms velocity window at
+    /// 240Hz. Retain the peak across sub-six-point reversals so a noisy
+    /// lift cannot accidentally launch momentum in the opposite direction.
     public struct VelocityTrack: Sendable, Equatable {
-        var buf: [Sample]
-        var dir: Int8
+        private var times = SIMD16<Double>.zero
+        private var positions = SIMD16<Float>.zero
+        private var peak: Float = 0
+        private var head: UInt8 = 0
+        private var count: UInt8 = 0
+        private var peakAge: UInt8 = 0
+        private var direction: Int8 = 0
 
-        /// Starts a velocity history anchored at `(at, pos)`.
-        init(at: Double, pos: Float) {
-            buf = [Sample(at: at, pos: pos)]
-            buf.reserveCapacity(TrackpadMomentum.samples)
-            dir = 0
+        init(at: Double, pos: Float, direction: Int8 = 0) {
+            guard at.isFinite, pos.isFinite else { return }
+            push(at: at, pos: pos)
+            peak = pos
+            peakAge = direction == 0 ? 0 : 1
+            self.direction = direction
         }
 
         static func sign(_ delta: Float) -> Int8 { delta > 0 ? 1 : (delta < 0 ? -1 : 0) }
 
-        /// Records a movement of `delta` arriving at `at` reaching cumulative `pos`.
-        mutating func record(at: Double, delta: Float, pos: Float) {
-            let sign = Self.sign(delta)
-            if sign != 0, dir != 0, sign != dir, let anchor = buf.last {
-                buf.removeAll(keepingCapacity: true)
-                buf.append(anchor)
-            }
-            if sign != 0 { dir = sign }
-            if let last = buf.last, abs(at - last.at) <= 1e-9 {
-                buf[buf.count - 1].pos = pos
-                return
-            }
-            if buf.count >= TrackpadMomentum.samples { buf.removeFirst() }
-            buf.append(Sample(at: at, pos: pos))
+        @inline(__always)
+        private func back(_ k: Int) -> Int { (Int(head) - 1 - k) & 15 }
+
+        private mutating func push(at: Double, pos: Float) {
+            times[Int(head)] = at
+            positions[Int(head)] = pos
+            head = (head + 1) & 15
+            count = min(count + 1, UInt8(TrackpadMomentum.samples))
         }
 
-        /// Release speed (points per second) when fingers lift at `now`, or `0` when fingers
-        /// rested for at least `flingHold`, moved slower than `minCoastVelocity`, or had no
-        /// measurable time span.
-        public func releaseVelocity(now: Double) -> Float {
-            let n = buf.count
-            if n < 2 { return 0 }
-            let newest = buf[n - 1]
-            if now - newest.at >= TrackpadMomentum.flingHold { return 0 }
-            let cutoff = newest.at - TrackpadMomentum.velocityWindow
-            var oldestIdx = n - 1
-            while oldestIdx > 0 && buf[oldestIdx - 1].at >= cutoff { oldestIdx -= 1 }
-            if oldestIdx == n - 1 {
-                // Single slow interval between `velocityWindow` and `flingHold`.
-                if newest.at - buf[n - 2].at < TrackpadMomentum.flingHold {
-                    oldestIdx = n - 2
+        mutating func record(at: Double, delta: Float, pos: Float) {
+            guard at.isFinite, delta.isFinite, pos.isFinite else { return }
+            let last = back(0)
+            guard count == 0 || at >= times[last] - 1e-9 else { return }
+            if count == 0 || at - times[last] >= TrackpadMomentum.flingHold {
+                self = Self(at: at, pos: pos, direction: Self.sign(delta))
+                return
+            }
+            var pullback = false
+            if direction == 0 {
+                direction = Self.sign(delta)
+                if direction != 0 {
+                    peak = pos
+                    peakAge = 1
+                }
+            } else {
+                let shift = (Double(pos) - Double(peak)) * Double(direction)
+                if shift >= 0 {
+                    peak = pos
+                    peakAge = 1
+                } else if shift <= -6 {
+                    count = min(count, max(peakAge, 1))
+                    direction = -direction
+                    peak = pos
+                    peakAge = 1
                 } else {
-                    return 0
+                    pullback = true
                 }
             }
-            let oldest = buf[oldestIdx]
-            let dt = newest.at - oldest.at
-            if dt <= 1e-6 { return 0 }
-            let v = (newest.pos - oldest.pos) / Float(dt)
-            if !v.isFinite || abs(v) < TrackpadMomentum.minCoastVelocity { return 0 }
-            return Swift.min(Swift.max(v, -TrackpadMomentum.maxCoastVelocity), TrackpadMomentum.maxCoastVelocity)
+            if at - times[last] <= 1e-9 {
+                positions[last] = pos
+            } else {
+                push(at: at, pos: pos)
+                if pullback { peakAge = min(count, peakAge + 1) }
+            }
+        }
+
+        /// Center the fit relative to the newest sample before computing
+        /// covariance. This preserves tiny deltas in large host-clock epochs.
+        public func releaseVelocity(now: Double) -> Float {
+            guard now.isFinite, count >= 2 else { return 0 }
+            let t = times[back(0)]
+            guard now - t < TrackpadMomentum.flingHold else { return 0 }
+            var n = 1
+            while n < Int(count) && t - times[back(n)] <= TrackpadMomentum.velocityWindow { n += 1 }
+            if n == 1 {
+                guard t - times[back(1)] < TrackpadMomentum.flingHold else { return 0 }
+                n = 2
+            }
+            let span = t - times[back(n - 1)]
+            guard span.isFinite, span > 1e-6 else { return 0 }
+            let x = Double(positions[back(0)])
+            var sumT = 0.0, sumX = 0.0
+            for k in 0..<n {
+                let i = back(k)
+                sumT += times[i] - t
+                sumX += Double(positions[i]) - x
+            }
+            let invN = 1.0 / Double(n)
+            let meanT = sumT * invN, meanX = sumX * invN
+            var variance = 0.0, covariance = 0.0
+            for k in 0..<n {
+                let i = back(k)
+                let dt = (times[i] - t) - meanT
+                let dx = (Double(positions[i]) - x) - meanX
+                variance += dt * dt
+                covariance += dt * dx
+            }
+            guard variance.isFinite, variance > 1e-13 else { return 0 }
+            let slope = covariance / variance
+            guard slope.isFinite, abs(slope) >= Double(TrackpadMomentum.minCoastVelocity) else { return 0 }
+            let cap = Double(TrackpadMomentum.maxCoastVelocity)
+            return Float(min(max(slope, -cap), cap))
         }
     }
 
-    /// Phase of a synthesized-momentum trackpad pan gesture (`trackpad.rs::State`).
+    /// Phase of a synthesized-momentum trackpad pan gesture.
     public enum State: Sendable, Equatable {
         /// No trackpad pan is active.
         case idle
@@ -180,18 +229,16 @@ public enum TrackpadMomentum {
             state = .armed(at: now)
             return .two(.end(id: id, horizontal: horizontal, velocity: 0), .catch)
         case (.idle, .delta(let id, let horizontal, let delta, let now)):
-            var vel = VelocityTrack(at: now, pos: delta)
-            vel.dir = VelocityTrack.sign(delta)
+            let vel = VelocityTrack(at: now, pos: delta, direction: VelocityTrack.sign(delta))
             state = .panning(id: id, horizontal: horizontal, travel: delta, vel: vel)
             return .two(.startPan(id: id, horizontal: horizontal), .pan(id: id, horizontal: horizontal, travel: delta))
         case (.armed(let at), .delta(let id, let horizontal, let delta, let now)):
             var vel: VelocityTrack
-            if abs(now - at) > 1e-9 {
+            if now - at > 1e-9 {
                 vel = VelocityTrack(at: at, pos: 0)
                 vel.record(at: now, delta: delta, pos: delta)
             } else {
-                vel = VelocityTrack(at: now, pos: delta)
-                vel.dir = VelocityTrack.sign(delta)
+                vel = VelocityTrack(at: now, pos: delta, direction: VelocityTrack.sign(delta))
             }
             state = .panning(id: id, horizontal: horizontal, travel: delta, vel: vel)
             return .two(.startPan(id: id, horizontal: horizontal), .pan(id: id, horizontal: horizontal, travel: delta))
@@ -202,8 +249,7 @@ public enum TrackpadMomentum {
                 state = .panning(id: cur, horizontal: curH, travel: travel, vel: vel)
                 return .one(.pan(id: cur, horizontal: curH, travel: travel))
             }
-            var next = VelocityTrack(at: now, pos: delta)
-            next.dir = VelocityTrack.sign(delta)
+            let next = VelocityTrack(at: now, pos: delta, direction: VelocityTrack.sign(delta))
             state = .panning(id: id, horizontal: horizontal, travel: delta, vel: next)
             var effects = Effects<Effect>.none
             effects.push(.end(id: cur, horizontal: curH, velocity: 0))

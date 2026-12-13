@@ -471,7 +471,12 @@ public final class PatternCompositor: Compositor, @unchecked Sendable {
     public var hasPrewarmedEngine: Bool { prewarmed.isPopulated }
     public var savedBinaryArchive: Bool { engine?.binaryArchiveSaved ?? false }
     #else
+    #if canImport(CRuneGL)
+    private var gl: PatternGL?
+    public var hasEngine: Bool { gl != nil }
+    #else
     public var hasEngine: Bool { false }
+    #endif
     public var hasPendingWorkerEngine: Bool { false }
     public var hasPrewarmedEngine: Bool { false }
     public var savedBinaryArchive: Bool { false }
@@ -649,11 +654,31 @@ public final class PatternCompositor: Compositor, @unchecked Sendable {
             frame.drawUI()
         }
         #else
-        if key != frame.deviceKey {
-            key = frame.deviceKey
-        }
         time += frame.dt
+        #if canImport(CRuneGL)
+        guard let target = frame.openGL else { frame.drawUI(); return }
+        do {
+            if key != frame.deviceKey {
+                gl?.abandon()
+                gl = nil
+                key = frame.deviceKey
+            }
+            let engine = try gl ?? PatternGL(target)
+            gl = engine
+            try engine.encode(time)
+            if engine.usesCompute { dispatchCount += 1 }
+            lastObservedCounts = engine.indirectCounts
+            try frame.drawUI { [weak self] pass in
+                guard pass.site.mark == GpuComputeGfx.slot else { return }
+                try engine.paint(pass)
+                self?.paintCount += 1
+            }
+        } catch {
+            frame.drawUI()
+        }
+        #else
         frame.drawUI()
+        #endif
         #endif
     }
 
@@ -662,6 +687,9 @@ public final class PatternCompositor: Compositor, @unchecked Sendable {
         engine = nil
         built = LockedEngineSlot()
         prewarmed = LockedEngineSlot()
+        #elseif canImport(CRuneGL)
+        gl = nil
+        lastObservedCounts = nil
         #endif
         key = nil
     }

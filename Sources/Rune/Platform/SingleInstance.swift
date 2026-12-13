@@ -272,6 +272,16 @@ public final class IncomingFilesInbox: @unchecked Sendable {
     public init() {}
     public static let shared = IncomingFilesInbox()
 
+    func beginWindowGroup() {
+        lock.withLock {
+            switch funnel {
+            case .closed: funnel = .unprepared(kept: [])
+            case .listening(let listeners) where listeners.isEmpty: funnel = .unprepared(kept: [])
+            default: break
+            }
+        }
+    }
+
     public func prepare(glue: IncomingURLGlue) {
         lock.withLock {
             if case .unprepared(let kept) = funnel, !glue.handledElsewhere(), glue.install() {
@@ -366,17 +376,7 @@ public final class IncomingFilesInbox: @unchecked Sendable {
 
     /// Parses an RFC 8089 `file://` URI into a local file URL (`open_url/instance/file_uri.rs`).
     public static func fileURL(fromURI uri: String) -> URL? {
-        guard uri.lowercased().hasPrefix("file://"),
-              let url = URL(string: uri),
-              url.isFileURL else {
-            return nil
-        }
-        if let host = url.host, !host.isEmpty && host.lowercased() != "localhost" {
-            return nil
-        }
-        let path = url.path
-        guard !path.isEmpty, !path.utf8.contains(0) else { return nil }
-        return URL(fileURLWithPath: path)
+        ClipboardURIList.fileURL(from: uri)
     }
 }
 
@@ -416,6 +416,10 @@ public enum SingleInstance {
 
     /// Returns true if `arg` looks like a `scheme://...` link matching `schemes` (or any valid scheme when `nil`).
     public static func isLink(_ arg: String, schemes: Set<String>? = nil) -> Bool {
+        opens(arg, schemes: schemes ?? urlSchemes)
+    }
+
+    private static func opens(_ arg: String, schemes: Set<String>?) -> Bool {
         guard let range = arg.range(of: "://") else { return false }
         let scheme = String(arg[..<range.lowerBound])
         guard scheme.count >= 2, let first = scheme.first, first.isASCII, first.isLetter else {
@@ -426,17 +430,18 @@ public enum SingleInstance {
         }) else {
             return false
         }
-        let activeSchemes = schemes ?? lock.withLock { configuredUrlSchemes }
-        if let allowed = activeSchemes {
-            return allowed.contains(scheme.lowercased())
+        guard let schemes else { return true }
+        let lower = scheme.lowercased()
+        if schemes.contains(lower) { return true }
+        return schemes.contains { candidate in
+            candidate.utf8.allSatisfy { $0 < 128 } && candidate.lowercased() == lower
         }
-        return true
     }
 
     /// Whether the current macOS process is running inside an `.app` bundle (`#2678`).
     public static var isRunningFromMacOSAppBundle: Bool {
         #if os(macOS)
-        return Bundle.main.bundlePath.hasSuffix(".app") && Bundle.main.bundleIdentifier != nil
+        return RelaunchController.isBundled
         #else
         return false
         #endif
@@ -444,8 +449,44 @@ public enum SingleInstance {
 
     /// Links among `arguments` (defaults to `CommandLine.arguments.dropFirst()`), filtered by `urlSchemes` when set (`#2182`).
     public static func launchLinks(from arguments: [String]? = nil, schemes: Set<String>? = nil) -> [String] {
-        let args = arguments ?? Array(CommandLine.arguments.dropFirst())
-        return args.filter { isLink($0, schemes: schemes) }
+        let args = arguments ?? InstanceFrame.currentArguments().compactMap(\.string)
+        return LaunchRoutes(args, schemes: schemes).links
+    }
+
+    /// Link and document hooks get separate, ordered deliveries. Keep only
+    /// accepted URIs, in their original spelling, for a D-Bus quit handoff.
+    struct LaunchRoutes {
+        var links: [String] = []
+        var files: [URL] = []
+        var accepted: [String] = []
+
+        init(_ arguments: [String], schemes: Set<String>? = nil) {
+            let schemes = schemes ?? SingleInstance.urlSchemes
+            for value in arguments {
+                #if os(Linux)
+                if value.utf8.prefix(5).elementsEqual("file:".utf8, by: { byte, lower in
+                    (65...90).contains(byte) ? byte + 32 == lower : byte == lower
+                }) {
+                    // Even malformed or remote file URIs must never escape
+                    // through the ordinary link hook.
+                    guard let file = IncomingFilesInbox.fileURL(fromURI: value) else { continue }
+                    files.append(file)
+                    accepted.append(value)
+                    continue
+                }
+                #endif
+                guard SingleInstance.opens(value, schemes: schemes) else { continue }
+                links.append(value)
+                accepted.append(value)
+            }
+        }
+
+        var reopens: Bool { links.isEmpty && files.isEmpty }
+
+        func deliver(urls: IncomingURLInbox = .shared, documents: IncomingFilesInbox = .shared) {
+            for link in links { urls.receive(link) }
+            if !files.isEmpty { documents.receive(files) }
+        }
     }
 
     /// Encodes the upstream frame. An oversized argument list cannot be handed off.
@@ -471,17 +512,8 @@ public enum SingleInstance {
         guard packet.count >= headerLen, Array(packet.prefix(magicPrefix.count)) == magicPrefix else {
             return nil
         }
-        let b = packet[magicPrefix.count..<(magicPrefix.count + 4)]
-        let i0 = magicPrefix.count
-        let bodyLen = Int(
-            UInt32(b[i0])
-                | (UInt32(b[i0 + 1]) << 8)
-                | (UInt32(b[i0 + 2]) << 16)
-                | (UInt32(b[i0 + 3]) << 24)
-        )
-        guard bodyLen <= maxMessageBytes, packet.count >= headerLen + bodyLen else {
-            return nil
-        }
+        guard let bodyLen = Int(exactly: InstanceFrame.readLE(packet, at: magicPrefix.count)),
+              bodyLen <= maxMessageBytes, bodyLen <= packet.count - headerLen else { return nil }
         let body = Array(packet[headerLen..<(headerLen + bodyLen)])
         return decodeHandoffArguments(body)
     }
@@ -527,19 +559,45 @@ public enum SingleInstance {
     /// `handoff::deliver`: raw `LaunchArgs` to `App.onOpenArgs`, links to `App.onOpenUrl`, or,
     /// with neither handled, a reopen.
     private static func deliverForwarded(_ launch: InstanceHandoff) -> Bool {
-        let links = launch.utf8Arguments.filter { isLink($0) }
+        let routes = LaunchRoutes(launch.utf8Arguments)
         let argsInbox = IncomingArgsInbox.shared
         let handledByArgs = launch.deliverArgs && argsInbox.hasBeenPrepared
             && argsInbox.receive(LaunchArgs(args: launch.args, cwd: launch.cwd))
-        if links.isEmpty && !handledByArgs {
+        if routes.reopens && !handledByArgs {
             let fn = lock.withLock { relaunchHandler }
             return fn?() ?? false
         }
-        for link in links {
-            IncomingURLInbox.shared.receive(link)
-        }
+        routes.deliver()
         return true
     }
+
+    #if os(Linux)
+    /// The D-Bus application may be activated before any window exists.
+    /// At that point the startup window itself serves a plain activation.
+    static func receiveActivation(uris: [String], token: String?) {
+        let routes = LaunchRoutes(uris)
+        let installed = lock.withLock { relaunchHandler != nil }
+        if !installed && !InstanceLaunches.shared.loopExited {
+            InstanceLaunches.shared.keepToken(token)
+            routes.deliver()
+            return
+        }
+        let handoff = InstanceHandoff(args: routes.accepted.map { OSString($0) },
+                                      token: token, deliverArgs: false)
+        InstanceLaunches.shared.receive(handoff) { _ in
+            if routes.reopens {
+                let reopen = lock.withLock { relaunchHandler }
+                return reopen?() ?? false
+            }
+            routes.deliver()
+            return true
+        }
+    }
+
+    static func prepareRelaunch() {
+        lock.withLock { relaunchHandler = nil }
+    }
+    #endif
 
     /// The ids of the last launches acted on, oldest first (`ACTED`).
     nonisolated(unsafe) private static var actedIDs: [String] = []
@@ -592,7 +650,9 @@ public enum SingleInstance {
         baseDirectory: String? = nil,
         forceUnixSocket: Bool = false
     ) -> Bool {
-        #if os(Windows) || os(Linux) || os(macOS)
+        #if os(Windows)
+        RelaunchController.waitForPreviousRelease()
+        #elseif os(Linux) || os(macOS)
         RelaunchController.waitForPrevious()
         #endif
         #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
@@ -621,15 +681,9 @@ public enum SingleInstance {
             packet.withUnsafeBufferPointer { bytes in
                 rune_win_instance_claim(
                     name.baseAddress, name.count, bytes.baseAddress, UInt32(bytes.count),
-                    RelaunchController.handedFrom ?? 0,
-                    { QuitLifecycle.isQuitting || InstanceLaunches.shared.loopExited ? 1 : 0 },
-                    { body, count, version in
-                        let data = Array(UnsafeBufferPointer(start: body, count: Int(count)))
-                        // v3 is byte-safe TLV; v2 and v1 are NUL-separated UTF-8.
-                        let message = version == 3 ? InstanceFrame.decodeV3(data) : InstanceFrame.decodeV2(data)
-                        guard let message else { return }
-                        SingleInstance.handleForwarded(message: message)
-                    }
+                    RelaunchController.handedFrom ?? 0, RelaunchController.relaunchedAfter == nil ? 0 : 1,
+                    { pipe in if let pipe { InstancePipeSession.serve(pipe) } },
+                    { name in if let name { LaunchMarks.mark(String(cString: name)) } }
                 ) != 0
             }
         }

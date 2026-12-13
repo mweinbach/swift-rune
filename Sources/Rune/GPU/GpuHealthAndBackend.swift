@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import RunePerf
+#endif
 
 // MARK: - GPU Device Error Log (`crates/rune/src/gpu/health.rs`)
 
@@ -18,15 +21,17 @@ public enum GpuErrorNote: Sendable, Equatable {
 public struct GpuErrorLog: Sendable, Equatable {
     public static let differentLimit: Int = 4
 
-    private var seen: [String] = []
+    private var seen: [Data] = []
 
     public init() {}
 
     public mutating func note(_ message: String) -> GpuErrorNote {
-        if seen.count > Self.differentLimit || seen.contains(message) {
+        // Rust compares the driver's exact message bytes. Swift String
+        // equality merges distinct canonical Unicode spellings.
+        if seen.count > Self.differentLimit || seen.contains(where: { $0.elementsEqual(message.utf8) }) {
             return .quiet
         }
-        seen.append(message)
+        seen.append(Data(message.utf8))
         if seen.count == 1 {
             return .first
         }
@@ -43,20 +48,32 @@ public struct GpuErrorLog: Sendable, Equatable {
 public enum GpuPickReason: Sendable, Equatable {
     case envName
     case envPower
+    case appPower(GpuPowerPreference)
     case compositor
     case display
     /// Offscreen or test work, on the GPU driving the primary display.
     case windowGpu
     case lowPower
+    case softwareFallback
+
+    public var isFromEnv: Bool { self == .envName || self == .envPower }
+
+    public var policy: GpuFallbackPolicy {
+        self == .envName || self == .softwareFallback ? .pinned : .automatic
+    }
 
     public var descriptionText: String {
         switch self {
         case .envName: return "WGPU_ADAPTER_NAME"
         case .envPower: return "WGPU_POWER_PREF"
+        case .appPower(.lowPower): return "app power preference (LowPower)"
+        case .appPower(.highPerformance): return "app power preference (HighPerformance)"
+        case .appPower(.none): return "app power preference"
         case .compositor: return "the compositor's GPU"
         case .display: return "the GPU driving the primary display"
         case .windowGpu: return "the GPU a window would get (it drives the primary display)"
         case .lowPower: return "lowest power"
+        case .softwareFallback: return "software fallback after repeated device loss"
         }
     }
 }
@@ -84,7 +101,10 @@ public struct GpuAdapterCandidate: Sendable, Equatable {
         isPrimaryDisplay: Bool = false,
         isCompositor: Bool = false,
         isSoftware: Bool = false,
-        supportsSurface: Bool = true
+        supportsSurface: Bool = true,
+        driver: String = "",
+        vendor: UInt32 = 0,
+        device: UInt32 = 0
     ) {
         self.name = name
         self.backend = backend
@@ -94,7 +114,11 @@ public struct GpuAdapterCandidate: Sendable, Equatable {
         self.isHeadless = isHeadless
         self.isPrimaryDisplay = isPrimaryDisplay
         self.isCompositor = isCompositor
-        self.isSoftware = isSoftware
+        self.isSoftware = isSoftware || GpuAdapterPicker.isSoftwareInfo(
+            GpuFallbackCandidate(index: 0, name: name, backend: backend,
+                                 deviceType: deviceType.lowercased() == "cpu" ? .cpu : .other,
+                                 vendor: vendor, device: device), driver: driver
+        )
         self.supportsSurface = supportsSurface
     }
 }
@@ -105,6 +129,18 @@ public struct GpuPickOutcome: Sendable, Equatable {
     public var reason: GpuPickReason
     public var hardwareCount: Int
     public var compositor: String?
+
+    public var fromEnv: Bool { reason.isFromEnv }
+    public var policy: GpuFallbackPolicy { reason.policy }
+
+    public func onCompositorDevice(_ info: GpuAdapterCandidate) -> Bool {
+        guard let compositor else { return false }
+        return GpuFallbackChain.samePci(compositor, info.pciBusId)
+    }
+
+    public func shows(_ info: GpuAdapterCandidate) -> Bool {
+        compositor == nil || onCompositorDevice(info)
+    }
 
     public init(index: Int, reason: GpuPickReason, hardwareCount: Int, compositor: String? = nil) {
         self.index = index
@@ -127,6 +163,21 @@ public enum GpuPickError: Error, Sendable, Equatable, CustomStringConvertible {
 }
 
 /// Wayland/Linux compositor GPU identity (`pick::CompositorDevice`, `#1840`).
+/// A missing driver and an available software device require different
+/// recovery actions during a hardware-only idle prewarm.
+public enum GpuPickRequirementError: Error, Sendable, Equatable, CustomStringConvertible {
+    case noHardwareAdapter(String)
+    case unavailable(String)
+
+    public var description: String {
+        switch self {
+        case let .noHardwareAdapter(message), let .unavailable(message): message
+        }
+    }
+
+    public func intoMessage() -> String { description }
+}
+
 public struct GpuCompositorDevice: Sendable, Equatable, Hashable {
     /// PCI bus ID (`0000:01:00.0`), if the compositor is on a PCI GPU.
     public var pci: String?
@@ -185,81 +236,174 @@ public enum GpuAdapterPicker {
         "rune: no GPU: \(error)"
     }
 
-    /// Picks a GPU adapter following upstream `#1286`:
-    /// 1. `WGPU_ADAPTER_NAME` (case-insensitive substring, including software adapters) — FINAL:
-    ///    fails with an error rather than falling through to another GPU when no usable adapter matches.
-    /// 2. `WGPU_POWER_PREF` (`high`, `low`, `none`).
-    /// 3. Compositor GPU (`isCompositor`).
-    /// 4. Primary display GPU (`isPrimaryDisplay`), for BOTH presented windows/overlays (`.display`)
-    ///    and offscreen/test work (`.windowGpu`).
-    /// 5. Lowest-power usable hardware GPU (`.lowPower`).
-    public static func pick(
-        candidates: [GpuAdapterCandidate],
-        presented: Bool,
-        compositor: String? = nil,
-        env: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Result<GpuPickOutcome, GpuPickError> {
-        let hardwareCount = candidates.filter { !$0.isSoftware }.count
-        let isUsable: (GpuAdapterCandidate) -> Bool = { !presented || ($0.supportsSurface && !$0.isHeadless) }
+    /// Direct power requests avoid display and adapter enumeration. A PCI
+    /// miss and the subsequent display probe share one adapter enumeration.
+    static func pickWith(
+        env: [String: String], appPower: GpuPowerPreference?, compositor: String?,
+        presented: Bool, hasSurface: Bool,
+        enumerate: () -> [GpuAdapterCandidate],
+        displays: () -> ((GpuAdapterCandidate) -> Bool)?,
+        request: (GpuPowerPreference) -> Result<Int, GpuPickError>
+    ) -> Result<(index: Int, reason: GpuPickReason, enumerated: Int?), GpuPickError> {
+        pickWithRequirement(env: env, appPower: appPower, compositor: compositor,
+                            presented: presented, hasSurface: hasSurface, hardwareOnly: false,
+                            enumerate: enumerate, displays: displays, request: request,
+                            softwareLabel: { _ in nil }).mapError { .noMatch($0.description) }
+    }
 
+    static func pickWithRequirement(
+        env: [String: String], appPower: GpuPowerPreference?, compositor: String?,
+        presented: Bool, hasSurface: Bool, hardwareOnly: Bool,
+        enumerate: () -> [GpuAdapterCandidate],
+        displays: () -> ((GpuAdapterCandidate) -> Bool)?,
+        request: (GpuPowerPreference) -> Result<Int, GpuPickError>,
+        softwareLabel: (Int) -> String?
+    ) -> Result<(index: Int, reason: GpuPickReason, enumerated: Int?), GpuPickRequirementError> {
+        var cached: [GpuAdapterCandidate]?
+        var count: Int?
+        func adapters() -> [GpuAdapterCandidate] {
+            if let cached { return cached }
+            let candidates = enumerate()
+            count = candidates.lazy.filter { !$0.isSoftware }.count
+            cached = candidates
+            return candidates
+        }
+        func usable(_ info: GpuAdapterCandidate) -> Bool {
+            !hasSurface || (info.supportsSurface && !info.isHeadless)
+        }
         if let rawName = env["WGPU_ADAPTER_NAME"] {
             let needle = rawName.lowercased()
-            let matching = candidates.enumerated().filter { _, c in
-                needle.isEmpty || c.name.lowercased().contains(needle)
+            let candidates = adapters()
+            let matches = candidates.indices.filter {
+                needle.isEmpty || candidates[$0].name.lowercased().contains(needle)
             }
-            if let (idx, _) = matching.first(where: { isUsable($0.element) }) {
-                return .success(GpuPickOutcome(
-                    index: idx,
-                    reason: .envName,
-                    hardwareCount: candidates.count,
-                    compositor: compositor
-                ))
+            let available = matches.filter { usable(candidates[$0]) }
+            if let index = available.min(by: { candidates[$0].backendRank < candidates[$1].backendRank }) {
+                return .success((index, .envName, candidates.count))
             }
-            if matching.isEmpty {
-                return .failure(.noMatch("no GPU adapter matches WGPU_ADAPTER_NAME=\"\(rawName)\""))
+            if matches.isEmpty {
+                return .failure(.unavailable("no GPU adapter matches WGPU_ADAPTER_NAME=\"\(rawName)\""))
             }
-            let tried = matching.map { "\"\($0.element.name)\" (can't present to this window)" }.joined(separator: ", ")
-            return .failure(.noMatch("WGPU_ADAPTER_NAME=\"\(rawName)\" matched \(tried), none usable"))
+            let tried = matches.map { "\"\(candidates[$0].name)\" (can't present to this window)" }.joined(separator: ", ")
+            return .failure(.unavailable("WGPU_ADAPTER_NAME=\"\(rawName)\" matched \(tried), none usable"))
         }
-
-        if let pref = env["WGPU_POWER_PREF"]?.lowercased(), ["high", "low", "none"].contains(pref) {
-            let picked: Int?
-            switch pref {
-            case "high":
-                picked = candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware && !candidates[$0].isLowPower })
-                    ?? candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware })
-                    ?? candidates.indices.first(where: { isUsable(candidates[$0]) })
-            case "low":
-                picked = candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware && candidates[$0].isLowPower })
-                    ?? candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware })
-                    ?? candidates.indices.first(where: { isUsable(candidates[$0]) })
-            default:
-                picked = candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware })
-                    ?? candidates.indices.first(where: { isUsable(candidates[$0]) })
+        func checkedRequest(_ power: GpuPowerPreference, _ reason: GpuPickReason)
+            -> Result<(index: Int, reason: GpuPickReason, enumerated: Int?), GpuPickRequirementError> {
+            switch request(power) {
+            case .failure(let error): return .failure(.unavailable(error.description))
+            case .success(let index):
+                if hardwareOnly, let label = softwareLabel(index) {
+                    return .failure(.noHardwareAdapter("only software GPU adapter available (\(label))"))
+                }
+                return .success((index, reason, count))
             }
-            if let picked {
-                return .success(GpuPickOutcome(index: picked, reason: .envPower, hardwareCount: hardwareCount, compositor: compositor))
+        }
+        if let (power, reason) = explicitPower(
+            environment: GpuPowerPreference.environment(env["WGPU_POWER_PREF"]), app: appPower
+        ) {
+            return checkedRequest(power, reason)
+        }
+        if let compositor {
+            let candidates = adapters()
+            let matches = candidates.indices.filter {
+                usable(candidates[$0]) && GpuFallbackChain.samePci(compositor, candidates[$0].pciBusId)
             }
-            return .failure(.noMatch("no GPU adapter available for WGPU_POWER_PREF=\"\(pref)\""))
+            if let index = matches.first(where: { candidates[$0].backend.lowercased() == "vulkan" }) ?? matches.first,
+               !hardwareOnly || !candidates[index].isSoftware {
+                return .success((index, .compositor, count))
+            }
         }
-
-        if let compIdx = candidates.indices.first(where: { isUsable(candidates[$0]) && candidates[$0].isCompositor }) {
-            return .success(GpuPickOutcome(index: compIdx, reason: .compositor, hardwareCount: hardwareCount, compositor: compositor))
+        if let drivesDisplay = displays() {
+            let candidates = adapters()
+            if let index = candidates.indices.first(where: {
+                usable(candidates[$0]) && !candidates[$0].isSoftware && drivesDisplay(candidates[$0])
+            }) {
+                return .success((index, hasSurface || presented ? .display : .windowGpu, count))
+            }
         }
+        return checkedRequest(.lowPower, .lowPower)
+    }
 
-        // Every device takes the GPU a window would get; `presented` only names the reason (`#1286`).
-        if let dispIdx = candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware && candidates[$0].isPrimaryDisplay }) {
-            let reason: GpuPickReason = presented ? .display : .windowGpu
-            return .success(GpuPickOutcome(index: dispIdx, reason: reason, hardwareCount: hardwareCount, compositor: compositor))
+    /// Pick without invoking user diagnostics. Callers holding a platform
+    /// lock report a failure through GpuPickLogger after releasing the lock.
+    public static func pickQuiet(
+        candidates: [GpuAdapterCandidate], presented: Bool,
+        compositor: String? = nil,
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        appPower: GpuPowerPreference? = GpuPower.preferred()
+    ) -> Result<GpuPickOutcome, GpuPickError> {
+        pickQuietWithRequirement(candidates: candidates, presented: presented,
+                                 hardwareOnly: false, compositor: compositor, env: env,
+                                 appPower: appPower).mapError { .noMatch($0.description) }
+    }
+
+    /// Pick without invoking user diagnostics. Callers holding a platform
+    /// lock report a failure through GpuPickLogger after releasing the lock.
+    public static func pickQuietWithRequirement(
+        candidates: [GpuAdapterCandidate], presented: Bool, hardwareOnly: Bool,
+        compositor: String? = nil,
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        appPower: GpuPowerPreference? = GpuPower.preferred()
+    ) -> Result<GpuPickOutcome, GpuPickRequirementError> {
+        let count = candidates.lazy.filter { !$0.isSoftware }.count
+        // Native hosts can identify a compositor by its device object even
+        // when the OS has no corresponding PCI bus ID.
+        if compositor == nil, env["WGPU_ADAPTER_NAME"] == nil,
+           explicitPower(environment: GpuPowerPreference.environment(env["WGPU_POWER_PREF"]), app: appPower) == nil,
+           let index = candidates.firstIndex(where: {
+               $0.isCompositor && (!hardwareOnly || !$0.isSoftware) && (!presented || ($0.supportsSurface && !$0.isHeadless))
+           }) {
+            return .success(.init(index: index, reason: .compositor, hardwareCount: count))
         }
-
-        if let lowIdx = candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware && candidates[$0].isLowPower })
-            ?? candidates.indices.first(where: { isUsable(candidates[$0]) && !candidates[$0].isSoftware })
-            ?? candidates.indices.first(where: { isUsable(candidates[$0]) }) {
-            return .success(GpuPickOutcome(index: lowIdx, reason: .lowPower, hardwareCount: hardwareCount, compositor: compositor))
+        let outcome = pickWithRequirement(
+            env: env, appPower: appPower, compositor: compositor, presented: presented, hasSurface: presented,
+            hardwareOnly: hardwareOnly, enumerate: { candidates }, displays: { { $0.isPrimaryDisplay } }
+        ) { power in
+            guard let index = bestAdapter(in: candidates, presented: presented, power: power) else {
+                if let value = env["WGPU_POWER_PREF"], GpuPowerPreference.environment(value) != nil {
+                    return .failure(.noMatch("no GPU adapter available for WGPU_POWER_PREF=\"\(value.lowercased())\""))
+                }
+                return .failure(.noMatch("no usable GPU adapter found"))
+            }
+            return .success(index)
+        } softwareLabel: { index in
+            let adapter = candidates[index]
+            guard adapter.isSoftware else { return nil }
+            return adapter.name.isEmpty ? adapter.deviceType : adapter.name
         }
+        return outcome.map { .init(index: $0.index, reason: $0.reason, hardwareCount: $0.enumerated ?? count, compositor: compositor) }
+    }
 
-        return .failure(.noMatch("no usable GPU adapter found"))
+    public static func pick(
+        candidates: [GpuAdapterCandidate], presented: Bool,
+        compositor: String? = nil,
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        appPower: GpuPowerPreference? = GpuPower.preferred()
+    ) -> Result<GpuPickOutcome, GpuPickError> {
+        let result = pickQuiet(candidates: candidates, presented: presented,
+                               compositor: compositor, env: env, appPower: appPower)
+        if case .failure(let error) = result { GpuPickLogger.shared.logFailure(error.description) }
+        return result
+    }
+
+    public static func pickSoftwareQuiet(
+        candidates: [GpuAdapterCandidate], presented: Bool
+    ) -> Result<GpuPickOutcome, GpuPickError> {
+        if let index = candidates.firstIndex(where: {
+            ($0.isSoftware || $0.deviceType.lowercased() == "cpu") &&
+                (!presented || ($0.supportsSurface && !$0.isHeadless))
+        }) {
+            return .success(.init(index: index, reason: .softwareFallback, hardwareCount: 0))
+        }
+        return .failure(.noMatch("no software GPU adapter is available"))
+    }
+
+    public static func pickSoftware(
+        candidates: [GpuAdapterCandidate], presented: Bool
+    ) -> Result<GpuPickOutcome, GpuPickError> {
+        let result = pickSoftwareQuiet(candidates: candidates, presented: presented)
+        if case .failure(let error) = result { GpuPickLogger.shared.logFailure(error.description) }
+        return result
     }
 }
 
@@ -326,6 +470,7 @@ public final class GpuPickLogger: @unchecked Sendable {
     @discardableResult
     public func logFailure(_ error: String, sink: ((String) -> Void)? = nil) -> String {
         let line = GpuAdapterPicker.formatFailure(error)
+        Diagnostic.emit(.gpu, .error, .gpuNoAdapter, message: "no GPU: \(error)")
         if let sink {
             sink(line)
         } else {
@@ -366,9 +511,7 @@ public enum GpuBackendPolicy {
             unavailableLatch.reason = reason
             return true
         }
-        if latched {
-            FileHandle.standardError.write(Data("rune: Rune's Metal backend could not initialize (\(reason)); drawing with wgpu\n".utf8))
-        }
+        if latched { reportMetalUnavailable(reason) }
         return latched
     }
 
@@ -404,7 +547,7 @@ public enum GpuBackendPolicy {
     /// Current host OS major version on Apple platforms, or `nil` elsewhere.
     public static func hostOSMajorVersion() -> UInt32? {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-        return UInt32(max(0, ProcessInfo.processInfo.operatingSystemVersion.majorVersion))
+        return RunePerf.osVersion()?.major
         #else
         return nil
         #endif
@@ -427,6 +570,9 @@ public enum GpuBackendPolicy {
             #endif
         }()
     ) -> String {
+        if !native, wgpuBackendsOverride(for: env) != nil {
+            return nonAppleReason(glesEnabled: defaultBackend == .gl, env: env)
+        }
         let requested: GpuBackend
         switch env {
         case "metal": requested = .metal
@@ -467,6 +613,7 @@ public enum GpuBackendPolicy {
 
     private static func environmentBackend(_ value: String?) -> GpuBackend? {
         guard let value else { return nil }
+        if wgpuBackendsOverride(for: value) != nil { return .gl }
         return value == "wgpu" ? .webGpu : GpuBackend(rawValue: value)
     }
 
@@ -488,12 +635,19 @@ public enum GpuBackendPolicy {
         if selected == .software { return }
         #endif
         guard selected == defaultBackend else {
-            throw UnavailableBackend(requested: selected, available: defaultBackend)
+            let error = UnavailableBackend(requested: selected, available: defaultBackend)
+            Diagnostic.emit(.gpu, .error, .gpuBackendUnavailable, message: error.description)
+            throw error
         }
     }
 
     /// Human-readable GPU backend description matching `gpu::backend::describe`.
     public static func describe(deviceName: String, native: Bool, env: String? = nil, chosen: GpuBackend? = nil) -> String {
+        if !native, defaultBackend == .gl {
+            let reason = nonAppleReason(glesEnabled: true, env: env)
+            return "OpenGL on \(deviceName)" + (reason.isEmpty ? "" : " (\(reason))")
+        }
+        if !native, defaultBackend == .software { return "Software on \(deviceName)" }
         let backendName = native ? "Rune's Metal backend" : "wgpu Metal"
         let why: String
         if native {

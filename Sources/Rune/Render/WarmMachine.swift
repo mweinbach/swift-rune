@@ -261,3 +261,50 @@ public enum WarmMachine {
         return fx
     }
 }
+
+extension WarmMachine {
+    /// A build's linger period starts when the driver finishes, regardless
+    /// of the duration of device creation or an offscreen pass. The public
+    /// deadline-based transition API remains available to existing hosts.
+    struct Lifetime {
+        private(set) var state = State.initial
+        private(set) var discarded = false
+        private(set) var linger: Double = 0
+
+        mutating func start(linger requested: Double, now: Double) -> [Effect] {
+            let interval = max(0, requested)
+            switch state {
+            case .notStarted:
+                discarded = false
+                linger = interval
+            case .running:
+                guard !discarded else { return [] }
+                linger = max(linger, interval)
+            default: break
+            }
+            return WarmMachine.step(state: &state, event: .start(until: now + interval))
+        }
+
+        mutating func beginWarmFrame(linger requested: Double, now: Double) -> [Effect] {
+            guard case .parked(let until, _) = state else { return [] }
+            linger = max(0, requested, until - now)
+            discarded = false
+            return WarmMachine.step(state: &state, event: .beginWarmFrame)
+        }
+
+        mutating func step(_ event: Event) -> [Effect] {
+            switch event {
+            case .buildFinished(_, let now), .finishWarmFrame(_, let now):
+                if case .running(_, let workers) = state {
+                    let until = discarded ? now : max(now.nextUp, now + linger)
+                    state = .running(until: until, workers: workers)
+                    discarded = false
+                }
+            case .discard:
+                if case .running = state { discarded = true }
+            default: break
+            }
+            return WarmMachine.step(state: &state, event: event)
+        }
+    }
+}

@@ -81,16 +81,16 @@ public func dragOutTile(
         .role(.button)
         .cursor(.grab)
         .size(150, 92)
-        .p(12)
-        .gap(4)
+        .p(Tok.Space.S3)
+        .gap(Tok.Space.S1)
         .rounded(Tok.Radius.lg)
         .bg(t.card)
         .border(1, t.cardBorder)
         .hover(t.hover)
         .press(t.press)
         .opacity(isDragging ? 0.28 : 1.0)
-        .child(text(title).size(15).semibold().color(t.text))
-        .child(text(detail).size(12).medium().color(t.textSecondary))
+        .child(text(title).font(Tok.Typography.title).color(t.text))
+        .child(text(detail).font(Tok.Typography.label).color(t.textSecondary))
         .dragOut { state in
             makeItem(state).opaque(t.bg)
         }
@@ -116,7 +116,7 @@ public func dragOutView(_ s: DragOutState, _ cx: inout Cx<DragOutState>) -> El<D
 
     let tiles: El<DragOutState> = if s.customScene {
         row()
-            .gap(12)
+            .gap(Tok.Space.S3)
             .child(dragOutTile(s, key: "custom", title: "Custom MIME", detail: "Copy/Move + hotspot", makeItem: customMimeDragItem))
             .child(dragOutTile(s, key: "file", title: "A file", detail: s.file.lastPathComponent) {
                 DragItem().file($0.file).allowMove()
@@ -126,7 +126,7 @@ public func dragOutView(_ s: DragOutState, _ cx: inout Cx<DragOutState>) -> El<D
             })
     } else {
         row()
-            .gap(12)
+            .gap(Tok.Space.S3)
             .child(dragOutTile(s, key: "file", title: "A file", detail: s.file.lastPathComponent) {
                 DragItem().file($0.file)
             })
@@ -141,10 +141,10 @@ public func dragOutView(_ s: DragOutState, _ cx: inout Cx<DragOutState>) -> El<D
     return col()
         .sizeFull()
         .center()
-        .gap(24)
+        .gap(Tok.Space.S6)
         .bg(t.bg)
         .child(tiles)
-        .child(text(status).key("status").size(13).color(t.textSecondary))
+        .child(text(status).key("status").font(Tok.Typography.body).color(t.textSecondary))
 }
 
 @main

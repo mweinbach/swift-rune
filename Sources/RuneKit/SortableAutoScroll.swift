@@ -1,24 +1,17 @@
 import Foundation
 import Rune
 
-// Edge auto-scroll math and viewport scroll tracking for `SortableList`
-// (`rune_kit::sortable::auto_scroll`, upstream 4f64f825d).
-//
-// When a pointer drag approaches (or passes) the top or bottom edge of the enclosing scroll
-// viewport, `computeAutoScroll` returns the next clamped scroll offset and velocity, scaling
-// smoothly with edge proximity and stopping immediately once the pointer leaves the edge band or
-// the viewport reaches either scroll limit.
-
 /// Configuration for edge auto-scroll during a pointer drag (`rune_kit::sortable::AutoScrollConfig`).
-public struct AutoScrollConfig: Sendable, Equatable {
+public struct AutoScrollConfig: Sendable, Equatable, Codable {
     /// Default distance from a viewport's top or bottom edge where auto-scroll engages, in points.
     public static let defaultEdgeZone: Float = 48.0
     /// Default maximum auto-scroll speed at or past the viewport edge, in points per second.
     public static let defaultMaxSpeed: Float = 600.0
     /// Default minimum auto-scroll speed right inside the edge zone, in points per second.
     public static let defaultMinSpeed: Float = 60.0
-    /// Default tick interval between auto-scroll drag repeats (60 Hz).
-    public static let defaultInterval: Duration = .microseconds(16_667)
+    /// A zero interval requests one drag repeat on the next presentation frame.
+    public static let defaultInterval: Duration = .zero
+    public static let maxAutoScrollDT: Float = 0.05
 
     /// Distance from the top and bottom viewport edges (in points) where auto-scroll engages.
     /// Automatically capped at 40% of the viewport height so the centre stays stationary.
@@ -76,17 +69,75 @@ public struct AutoScrollConfig: Sendable, Equatable {
         return c
     }
 
-    /// Sets the tick interval between auto-scroll drag repeats (clamped to at least 1 ms).
+    /// Sets the tick interval between drag repeats. Use zero for frame pacing.
     public func interval(_ interval: Duration) -> AutoScrollConfig {
         var c = self
-        c.interval = max(interval, .milliseconds(1))
+        c.interval = max(interval, .zero)
         return c
+    }
+
+    public func framePaced() -> Self { interval(.zero) }
+
+    public var isEnabled: Bool {
+        edgeZone.isFinite && maxSpeed.isFinite && edgeZone > 0 && maxSpeed > 0
+    }
+
+    public func velocity(
+        _ pointer: Float, viewportStart: Float, viewportExtent: Float,
+        scrollOffset: Float, maxScroll: Float
+    ) -> Float? {
+        guard isEnabled, pointer.isFinite, viewportStart.isFinite,
+              viewportExtent.isFinite, viewportExtent > 0, scrollOffset.isFinite,
+              maxScroll.isFinite, maxScroll > 0 else { return nil }
+        let speed = DragAutoScroll(edgeZone: edgeZone, maxSpeed: maxSpeed)
+            .minSpeed(minSpeed).maxZoneFraction(0.4)
+            .speed(pointer, edgeStart: viewportStart, edgeEnd: viewportStart + viewportExtent)
+        if speed < 0 && scrollOffset > 0 || speed > 0 && scrollOffset < maxScroll {
+            return speed
+        }
+        return nil
+    }
+
+    public func canScrollAxis(
+        _ pointer: Float, viewportStart: Float, viewportExtent: Float,
+        scrollOffset: Float, maxScroll: Float
+    ) -> Bool {
+        velocity(pointer, viewportStart: viewportStart, viewportExtent: viewportExtent,
+                 scrollOffset: scrollOffset, maxScroll: maxScroll) != nil
+    }
+
+    public func canScroll(
+        _ pointerY: Float, viewportRect: SIMD4<Float>, scrollOffset: Float, maxScroll: Float
+    ) -> Bool {
+        canScrollAxis(pointerY, viewportStart: viewportRect.y, viewportExtent: viewportRect.w,
+                      scrollOffset: scrollOffset, maxScroll: maxScroll)
+    }
+
+    public func stepAxis(
+        _ pointer: Float, viewportStart: Float, viewportExtent: Float,
+        scrollOffset: Float, maxScroll: Float, dtSecs: Float
+    ) -> AutoScrollStep? {
+        guard dtSecs.isFinite, dtSecs > 0,
+              let speed = velocity(pointer, viewportStart: viewportStart, viewportExtent: viewportExtent,
+                                   scrollOffset: scrollOffset, maxScroll: maxScroll) else { return nil }
+        let current = min(max(0, scrollOffset), maxScroll)
+        let next = min(max(0, current + speed * dtSecs), maxScroll)
+        guard abs(next - current) > Float.ulpOfOne else { return nil }
+        return AutoScrollStep(nextOffset: next, velocity: speed, repeatAfter: interval)
+    }
+
+    public func stepVertical(
+        _ pointerY: Float, viewportRect: SIMD4<Float>, scrollOffset: Float,
+        maxScroll: Float, dtSecs: Float
+    ) -> AutoScrollStep? {
+        stepAxis(pointerY, viewportStart: viewportRect.y, viewportExtent: viewportRect.w,
+                 scrollOffset: scrollOffset, maxScroll: maxScroll, dtSecs: dtSecs)
     }
 }
 
-/// One computed auto-scroll step along the vertical axis (`rune_kit::sortable::AutoScrollStep`).
+/// One computed auto-scroll step along the requested axis.
 public struct AutoScrollStep: Sendable, Equatable {
-    /// Clamped destination vertical scroll offset in points.
+    /// Clamped destination scroll offset in points.
     public var nextOffset: Float
     /// Signed scroll velocity in points per second (negative = up, positive = down).
     public var velocity: Float
@@ -114,49 +165,59 @@ public func computeAutoScroll(
     maxScroll: Float,
     dtSecs: Float
 ) -> AutoScrollStep? {
-    let vy = viewportRect[1]
-    let vh = viewportRect[3]
-    if !pointerY.isFinite
-        || !vy.isFinite
-        || !vh.isFinite
-        || !scrollOffset.isFinite
-        || !maxScroll.isFinite
-        || !dtSecs.isFinite
-        || vh <= 0.0
-        || maxScroll <= 0.0
-        || dtSecs <= 0.0
-        || config.maxSpeed <= 0.0
-    {
-        return nil
-    }
+    config.stepVertical(pointerY, viewportRect: viewportRect,
+                        scrollOffset: scrollOffset, maxScroll: maxScroll, dtSecs: dtSecs)
+}
 
-    let zone = max(min(config.edgeZone, vh * 0.4), 0.0)
-    if zone <= 0.0 {
-        return nil
-    }
+public func autoScrollVelocity(
+    _ config: AutoScrollConfig, pointer: Float, viewportStart: Float,
+    viewportExtent: Float, scrollOffset: Float, maxScroll: Float
+) -> Float? {
+    config.velocity(pointer, viewportStart: viewportStart, viewportExtent: viewportExtent,
+                    scrollOffset: scrollOffset, maxScroll: maxScroll)
+}
 
-    let minSpeed = min(max(config.minSpeed, 0.0), config.maxSpeed)
-    let maxSpeed = config.maxSpeed
-    let distTop = pointerY - vy
-    let distBottom = (vy + vh) - pointerY
+public func canAutoScrollAxis(
+    _ config: AutoScrollConfig, pointer: Float, viewportStart: Float,
+    viewportExtent: Float, scrollOffset: Float, maxScroll: Float
+) -> Bool {
+    config.canScrollAxis(pointer, viewportStart: viewportStart, viewportExtent: viewportExtent,
+                         scrollOffset: scrollOffset, maxScroll: maxScroll)
+}
 
-    let velocity: Float
-    if distTop < zone && scrollOffset > 0.0 {
-        let t = min(max((zone - distTop) / zone, 0.0), 1.0)
-        velocity = -(minSpeed + (maxSpeed - minSpeed) * t * t)
-    } else if distBottom < zone && scrollOffset < maxScroll {
-        let t = min(max((zone - distBottom) / zone, 0.0), 1.0)
-        velocity = minSpeed + (maxSpeed - minSpeed) * t * t
-    } else {
-        return nil
-    }
+public func canAutoScroll(
+    _ config: AutoScrollConfig, pointerY: Float, viewportRect: SIMD4<Float>,
+    scrollOffset: Float, maxScroll: Float
+) -> Bool {
+    config.canScroll(pointerY, viewportRect: viewportRect,
+                     scrollOffset: scrollOffset, maxScroll: maxScroll)
+}
 
-    let nextOffset = min(max(scrollOffset + velocity * dtSecs, 0.0), maxScroll)
-    if abs(nextOffset - scrollOffset) <= Float.ulpOfOne {
-        return nil
-    }
+public func computeAutoScrollAxis(
+    _ config: AutoScrollConfig, pointer: Float, viewportStart: Float,
+    viewportExtent: Float, scrollOffset: Float, maxScroll: Float, dtSecs: Float
+) -> AutoScrollStep? {
+    config.stepAxis(pointer, viewportStart: viewportStart, viewportExtent: viewportExtent,
+                    scrollOffset: scrollOffset, maxScroll: maxScroll, dtSecs: dtSecs)
+}
 
-    return AutoScrollStep(nextOffset: nextOffset, velocity: velocity, repeatAfter: config.interval)
+/// Headless clocks can be irregular. Bound one tick after a long stall.
+public func computeAutoScrollAxis(
+    _ pointer: Float, viewportStart: Float, viewportExtent: Float, scrollOffset: Float,
+    maxScroll: Float, dt: Float, config: AutoScrollConfig = AutoScrollConfig()
+) -> AutoScrollStep? {
+    guard dt.isFinite, dt > 0 else { return nil }
+    return config.stepAxis(pointer, viewportStart: viewportStart, viewportExtent: viewportExtent,
+                           scrollOffset: scrollOffset, maxScroll: maxScroll,
+                           dtSecs: min(dt, AutoScrollConfig.maxAutoScrollDT))
+}
+
+public func computeAutoScroll(
+    _ pointerY: Float, viewportTop: Float, viewportHeight: Float, scrollOffset: Float,
+    maxScroll: Float, dt: Float, config: AutoScrollConfig = AutoScrollConfig()
+) -> AutoScrollStep? {
+    computeAutoScrollAxis(pointerY, viewportStart: viewportTop, viewportExtent: viewportHeight,
+                          scrollOffset: scrollOffset, maxScroll: maxScroll, dt: dt, config: config)
 }
 
 extension Duration {

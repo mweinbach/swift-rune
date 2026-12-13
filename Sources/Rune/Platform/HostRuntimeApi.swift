@@ -14,6 +14,7 @@ extension Runtime {
     /// `Cx::set_titlebar` / `titlebar_height`); a change re-runs the view
     /// (`Runtime::set_chrome_insets`).
     public func setChromeInsets(_ insets: ChromeInsets) {
+        let insets = insets.withTop(insets.top)
         let changed = insets != windowChromeInsets()
         cxSettings.hostChromeInsets = insets
         if changed {
@@ -32,7 +33,9 @@ extension Runtime {
         let rawH = base?.height ?? 0.0
         let rawLeading = cxSettings.titlebarInset > 0 ? cxSettings.titlebarInset : (base?.insetLeading ?? 0.0)
         let rawTrailing = base?.insetTrailing ?? 0.0
-        return ChromeInsets(leading: rawLeading, trailing: rawTrailing, top: rawH)
+        let hidden = base?.hasControls == false
+        return ChromeInsets(leading: hidden ? 0 : rawLeading, trailing: hidden ? 0 : rawTrailing,
+                            height: rawH, top: cxSettings.fullScreenTopInset)
     }
 
     /// Whether a commit since the last call set a different `Cx::set_titlebar` /

@@ -63,3 +63,22 @@ extension RenderFrame {
         return result
     }
 }
+
+extension RenderFrame {
+    /// Publish sparse mask coverage, current atlas revisions and the matching
+    /// CPU and GPU patch histories as a single snapshot.
+    mutating func publishGlyphReceipts(_ pages: GlyphAtlas.PageSnapshot, atlas: GlyphAtlas) {
+        glyphPageFills = pages.fills
+        if pages.bases.count == 1 { maskFills = pages.fills.first ?? nil }
+        baseGlyphUsedRows = pages.baseUsedRows
+        glyphPageRows = pages.pageRows
+        glyphPageRevisions = pages.revisions
+        glyphPageEpochs = pages.pageEpochs
+        glyphGlobalClock = pages.globalClock
+        glyphOverwriteEpochs = pages.overwriteEpochs
+        glyphRasterized = atlas.rasterized
+        rawGlyphPageRevisions = pages.rawRevisions
+        glyphPagePatches = pages.patches
+        rawGlyphPagePatches = pages.rawPatches
+    }
+}

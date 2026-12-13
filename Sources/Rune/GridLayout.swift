@@ -20,6 +20,8 @@ public indirect enum GridTrack: Sendable, Hashable, Codable {
     case percent(Float)
     case minContent
     case maxContent
+    /// Intrinsic size clamped to a point limit, preserving the content's minimum size.
+    case fitContent(Float)
     case minmax(GridTrack, GridTrack)
 
     /// At least `min` points, and `share` of the width (`minmax(min, share fr)`), or exactly
@@ -87,6 +89,8 @@ public enum GridAutoColumnsMode: Sendable, Hashable, Codable {
     case autoFill(Float)
 }
 
+public typealias GridAutoRowsMode = GridAutoColumnsMode
+
 /// Grid container properties stored on `LayoutStyle.grid`.
 public struct GridContainerStyle: Sendable, Hashable {
     public var templateColumns: [GridTrack] = []
@@ -99,6 +103,7 @@ public struct GridContainerStyle: Sendable, Hashable {
     public var justifyContent: JustifyContent = .start
     public var alignContent: JustifyContent = .start
     public var autoColumnsMode: GridAutoColumnsMode? = nil
+    public var autoRowsMode: GridAutoRowsMode? = nil
 
     public init(
         templateColumns: [GridTrack] = [],
@@ -110,7 +115,8 @@ public struct GridContainerStyle: Sendable, Hashable {
         justifyItems: AlignItems = .stretch,
         justifyContent: JustifyContent = .start,
         alignContent: JustifyContent = .start,
-        autoColumnsMode: GridAutoColumnsMode? = nil
+        autoColumnsMode: GridAutoColumnsMode? = nil,
+        autoRowsMode: GridAutoRowsMode? = nil
     ) {
         self.templateColumns = templateColumns
         self.templateRows = templateRows
@@ -122,6 +128,7 @@ public struct GridContainerStyle: Sendable, Hashable {
         self.justifyContent = justifyContent
         self.alignContent = alignContent
         self.autoColumnsMode = autoColumnsMode
+        self.autoRowsMode = autoRowsMode
     }
 }
 
@@ -179,6 +186,48 @@ enum GridAndBlockSolver {
     }
 
     // MARK: - CSS Grid Layout
+
+    /// Repeat a minimum-size track against a definite inner axis. CSS auto-fit
+    /// keeps every candidate for placement, then collapses the empty tracks.
+    private static func responsiveTracks(
+        _ mode: GridAutoColumnsMode?, template: [GridTrack], available: Float?, gap: Float
+    ) -> [GridTrack] {
+        guard let mode else { return template }
+        let minimum: Float
+        switch mode { case .autoFill(let m), .autoFit(let m): minimum = m }
+        guard minimum.isFinite, minimum > 0 else { return [.fr(1)] }
+        let track = GridTrack.new(minimum, 1)
+        guard let available, available.isFinite, available > 0 else { return [track] }
+        let spacing = gap.isFinite ? max(0, gap) : 0
+        let ratio = (Double(available) + Double(spacing)) / (Double(minimum) + Double(spacing))
+        let count = Int(max(1, min(Double(Int16.max), ratio.rounded(.down))))
+        return Array(repeating: track, count: count)
+    }
+
+    /// Every index inside a spanning item is occupied. Compress the coordinates
+    /// after placement so empty tracks and their gutters collapse together.
+    private static func collapseUnused(
+        _ mode: GridAutoColumnsMode?, template: inout [GridTrack], placed: inout [PlacedItem],
+        start: WritableKeyPath<PlacedItem, Int>, span: KeyPath<PlacedItem, Int>
+    ) {
+        guard case .autoFit = mode, !template.isEmpty else { return }
+        var occupied = [Bool](repeating: false, count: template.count)
+        for item in placed {
+            let a = max(0, item[keyPath: start])
+            let b = min(template.count, a + item[keyPath: span])
+            if a < b { for i in a..<b { occupied[i] = true } }
+        }
+        var removed = [Int](repeating: 0, count: template.count + 1)
+        for i in template.indices {
+            removed[i + 1] = removed[i] + (occupied[i] ? 0 : 1)
+        }
+        guard let count = removed.last, count > 0 else { return }
+        for i in placed.indices {
+            let pos = placed[i][keyPath: start]
+            placed[i][keyPath: start] = pos - removed[min(template.count, max(0, pos))]
+        }
+        template.removeLast(count)
+    }
 
     static func layoutGrid(
         _ node: LayoutInputNode,
@@ -244,11 +293,13 @@ enum GridAndBlockSolver {
         let areaRowCount = gs.templateAreas.count
         let areaColCount = gs.templateAreas.map(\.count).max() ?? 0
 
-        let explicitCols = max(gs.templateColumns.count, areaColCount)
-        let explicitRows = max(gs.templateRows.count, areaRowCount)
+        var columns = responsiveTracks(gs.autoColumnsMode, template: gs.templateColumns, available: innerAvailW, gap: s.columnGap)
+        var rows = responsiveTracks(gs.autoRowsMode, template: gs.templateRows, available: innerAvailH, gap: s.rowGap)
+        let explicitCols = max(columns.count, areaColCount)
+        let explicitRows = max(rows.count, areaRowCount)
 
         // 2. Place grid items (explicit + sparse/dense auto-placement)
-        let placed = placeItems(
+        var placed = placeItems(
             children: node.children,
             flowIndices: flowIndices,
             explicitCols: max(1, explicitCols),
@@ -257,25 +308,27 @@ enum GridAndBlockSolver {
             areaMap: areaMap
         )
 
-        let totalCols = max(explicitCols, placed.map { $0.colStart + $0.colSpan }.max() ?? 0, 1)
-        let totalRows = max(explicitRows, placed.map { $0.rowStart + $0.rowSpan }.max() ?? 0, 1)
+        collapseUnused(gs.autoColumnsMode, template: &columns, placed: &placed, start: \.colStart, span: \.colSpan)
+        collapseUnused(gs.autoRowsMode, template: &rows, placed: &placed, start: \.rowStart, span: \.rowSpan)
+        let totalCols = max(columns.count, areaColCount, placed.map { $0.colStart + $0.colSpan }.max() ?? 0, 1)
+        let totalRows = max(rows.count, areaRowCount, placed.map { $0.rowStart + $0.rowSpan }.max() ?? 0, 1)
 
         var colTracks = (0..<totalCols).map { idx -> ResolvedTrack in
             let spec: GridTrack
-            if idx < gs.templateColumns.count {
-                spec = gs.templateColumns[idx]
+            if idx < columns.count {
+                spec = columns[idx]
             } else {
-                spec = gs.autoColumns[idx % gs.autoColumns.count]
+                spec = gs.autoColumns.isEmpty ? .auto : gs.autoColumns[(idx - columns.count) % gs.autoColumns.count]
             }
             return ResolvedTrack(spec: spec)
         }
 
         var rowTracks = (0..<totalRows).map { idx -> ResolvedTrack in
             let spec: GridTrack
-            if idx < gs.templateRows.count {
-                spec = gs.templateRows[idx]
+            if idx < rows.count {
+                spec = rows[idx]
             } else {
-                spec = gs.autoRows[idx % gs.autoRows.count]
+                spec = gs.autoRows.isEmpty ? .auto : gs.autoRows[(idx - rows.count) % gs.autoRows.count]
             }
             return ResolvedTrack(spec: spec)
         }
@@ -344,7 +397,7 @@ enum GridAndBlockSolver {
             let forcedChildW: Float?
             if let explicitW = cs.width.resolve(against: availChildW) {
                 forcedChildW = explicitW
-            } else if jSelf == .stretch && cs.width == .auto {
+            } else if (jSelf == .stretch || jSelf == .normal) && cs.width == .auto {
                 forcedChildW = availChildW
             } else {
                 forcedChildW = nil
@@ -403,9 +456,9 @@ enum GridAndBlockSolver {
             let aSelf = cs.alignSelf ?? s.alignItems
 
             let forcedChildW: Float? = cs.width.resolve(against: availChildW)
-                ?? (jSelf == .stretch ? availChildW : nil)
+                ?? ((jSelf == .stretch || jSelf == .normal) ? availChildW : nil)
             let forcedChildH: Float? = cs.height.resolve(against: availChildH)
-                ?? (aSelf == .stretch ? availChildH : nil)
+                ?? ((aSelf == .stretch || aSelf == .normal) ? availChildH : nil)
 
             var solved: LayoutEngine.ResultNode
             if let existing = solvedChildren[item.childIndex],
@@ -421,17 +474,17 @@ enum GridAndBlockSolver {
             let freeX = areaW - (cw + mL + mR)
             let offsetX: Float
             switch jSelf {
-            case .start, .stretch: offsetX = mL
+            case .start, .normal, .flexStart, .selfStart, .baseline, .stretch: offsetX = mL
             case .center: offsetX = mL + freeX * 0.5
-            case .end: offsetX = mL + freeX
+            case .end, .flexEnd, .selfEnd: offsetX = mL + freeX
             }
 
             let freeY = areaH - (ch + mT + mB)
             let offsetY: Float
             switch aSelf {
-            case .start, .stretch: offsetY = mT
+            case .start, .normal, .flexStart, .selfStart, .baseline, .stretch: offsetY = mT
             case .center: offsetY = mT + freeY * 0.5
-            case .end: offsetY = mT + freeY
+            case .end, .flexEnd, .selfEnd: offsetY = mT + freeY
             }
 
             let x = areaX + offsetX
@@ -869,7 +922,7 @@ enum GridAndBlockSolver {
                 return (0, .infinity, 0)
             case .fr(let f):
                 return (0, .infinity, max(0, f))
-            case .auto, .minContent, .maxContent:
+            case .auto, .minContent, .maxContent, .fitContent:
                 return (0, .infinity, 0)
             case .minmax(let minT, let maxT):
                 let (minB, _, _) = initBounds(minT)
@@ -900,7 +953,7 @@ enum GridAndBlockSolver {
 
             func needsIntrinsicBase(_ spec: GridTrack) -> Bool {
                 switch spec {
-                case .auto, .minContent, .maxContent, .fr: return true
+                case .auto, .minContent, .maxContent, .fitContent, .fr: return true
                 case .minmax(let minT, _): return needsIntrinsicBase(minT)
                 case .px, .percent: return false
                 }
@@ -910,6 +963,7 @@ enum GridAndBlockSolver {
                 switch spec {
                 case .minContent: return minNeed
                 case .maxContent, .auto: return maxNeed
+                case .fitContent(let limit): return max(minNeed, min(maxNeed, limit.isFinite ? max(0, limit) : 0))
                 case .fr: return minNeed
                 case .minmax(_, let maxT):
                     if case .maxContent = maxT { return maxNeed }
@@ -975,11 +1029,11 @@ enum GridAndBlockSolver {
         var startOffset: Float = 0
         var extraBetween: Float = 0
         switch justify {
-        case .start:
+        case .start, .normal, .stretch, .flexStart:
             break
         case .center:
             startOffset = leftover * 0.5
-        case .end:
+        case .end, .flexEnd:
             startOffset = leftover
         case .spaceBetween:
             if tracks.count > 1 {
@@ -1030,13 +1084,13 @@ enum GridAndBlockSolver {
             let child = node.children[idx]
             let cs = child.style
             let pinnedW: Float?
-            if let l = cs.pinLeft, let r = cs.pinRight, cs.width == .auto {
+            if let l = cs.insetLeft.maybeResolve(finalOuterW), let r = cs.insetRight.maybeResolve(finalOuterW), cs.width == .auto {
                 pinnedW = max(0, finalOuterW - l - r - cs.margin.left - cs.margin.right)
             } else {
                 pinnedW = cs.width.resolve(against: finalOuterW)
             }
             let pinnedH: Float?
-            if let t = cs.pinTop, let b = cs.pinBottom, cs.height == .auto {
+            if let t = cs.insetTop.maybeResolve(finalOuterH), let b = cs.insetBottom.maybeResolve(finalOuterH), cs.height == .auto {
                 pinnedH = max(0, finalOuterH - t - b - cs.margin.top - cs.margin.bottom)
             } else {
                 pinnedH = cs.height.resolve(against: finalOuterH)
@@ -1047,18 +1101,18 @@ enum GridAndBlockSolver {
             let ch = solved.layout.localRect.height
 
             let x: Float
-            if let l = cs.pinLeft {
+            if let l = cs.insetLeft.maybeResolve(finalOuterW) {
                 x = l + cs.margin.left
-            } else if let r = cs.pinRight {
+            } else if let r = cs.insetRight.maybeResolve(finalOuterW) {
                 x = finalOuterW - r - cs.margin.right - cw
             } else {
                 x = s.padding.left + cs.margin.left
             }
 
             let y: Float
-            if let t = cs.pinTop {
+            if let t = cs.insetTop.maybeResolve(finalOuterH) {
                 y = t + cs.margin.top
-            } else if let b = cs.pinBottom {
+            } else if let b = cs.insetBottom.maybeResolve(finalOuterH) {
                 y = finalOuterH - b - cs.margin.bottom - ch
             } else {
                 y = s.padding.top + cs.margin.top
@@ -1102,6 +1156,10 @@ public struct TerminalGridCell: Sendable, Hashable {
     }
 }
 
+protocol TerminalGridDrawnStorage: AnyObject {
+    var retainedBytes: Int { get }
+}
+
 /// Thread-safe per-row shaping & instance cache attached to `TerminalGridRow` (`DrawnRow` / `LaidRow`).
 internal final class TerminalGridRowCacheBox: @unchecked Sendable {
     struct LaidRow {
@@ -1116,10 +1174,21 @@ internal final class TerminalGridRowCacheBox: @unchecked Sendable {
     private var laid: LaidRow? = nil
     var drawnStorage: AnyObject? = nil
 
+    var retainedBytes: Int {
+        lock.withLock {
+            var size = VisualFootprint()
+            size.add(VisualFootprint.objectHeader + MemoryLayout<(NSLock, LaidRow?, AnyObject?)>.stride)
+            if let laid { size.buffer(laid.cells) }
+            if let drawn = drawnStorage as? any TerminalGridDrawnStorage { size.add(drawn.retainedBytes) }
+            return size.bytes
+        }
+    }
+
     func laidRow(
         pixelScale: Float,
         widthPt: Float,
         contentHash: UInt64 = 0,
+        canStore: @autoclosure () -> Bool = true,
         compute: () -> (ShapedText, [ShapedText])
     ) -> (line: ShapedText, cells: [ShapedText]) {
         let sBits = pixelScale.bitPattern
@@ -1135,6 +1204,7 @@ internal final class TerminalGridRowCacheBox: @unchecked Sendable {
         }
         lock.unlock()
         let (line, cells) = compute()
+        guard canStore() else { return (line, cells) }
         lock.lock()
         laid = LaidRow(scaleBits: sBits, widthBits: wBits, contentHash: contentHash, line: line, cells: cells)
         lock.unlock()
@@ -1159,9 +1229,21 @@ public struct TerminalGridRow: Sendable {
         self.style = style
     }
 
+    /// Bypass bidirectional reordering of the line and every pinned cell
+    /// so their logical columns stay in byte order.
+    public func byteOrder(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.style = copy.style.byteOrder(enabled)
+        var cells = copy.cells
+        for i in cells.indices { cells[i].style = cells[i].style.byteOrder(enabled) }
+        copy.cells = cells
+        return copy
+    }
+
     public func cell(column: Int, width: Int = 1, text: String, style: TextStyle, color: Color) -> Self {
         var copy = self
-        copy.cells.append(TerminalGridCell(column: column, width: width, text: text, style: style, color: color))
+        let ink = self.style.isByteOrder ? style.byteOrder() : style
+        copy.cells.append(TerminalGridCell(column: column, width: width, text: text, style: ink, color: color))
         return copy
     }
 
@@ -1174,7 +1256,7 @@ public struct TerminalGridRow: Sendable {
 
     public func shape(_ shape: Shape) -> Self {
         var copy = self
-        copy.overlayShape = shape.path.commands.isEmpty ? nil : shape
+        copy.overlayShape = shape.ops.isEmpty && shape.path.commands.isEmpty ? nil : shape
         return copy
     }
 
@@ -1204,9 +1286,32 @@ public struct TerminalGridRow: Sendable {
             hasher.combine(over.viewBox?.y.bitPattern)
             hasher.combine(over.trimStart.bitPattern)
             hasher.combine(over.trimEnd.bitPattern)
+            hasher.combine(over.fixedArity)
             hasher.combine(over.ops.count)
             for op in over.ops {
                 switch op {
+                case .hidden:
+                    hasher.combine(UInt8(15))
+                case let .segment(a, b, width, cap, color):
+                    hasher.combine(UInt8(16))
+                    hasher.combine(a.x.bitPattern)
+                    hasher.combine(a.y.bitPattern)
+                    hasher.combine(b.x.bitPattern)
+                    hasher.combine(b.y.bitPattern)
+                    hasher.combine(width.bitPattern)
+                    hasher.combine(cap)
+                    hasher.combine(color)
+                case let .strokeStyled(points, closed, width, style, color):
+                    hasher.combine(UInt8(10))
+                    hasher.combine(closed)
+                    hasher.combine(width.bitPattern)
+                    hasher.combine(style)
+                    hasher.combine(color)
+                    hasher.combine(points.count)
+                    for point in points {
+                        hasher.combine(point.x.bitPattern)
+                        hasher.combine(point.y.bitPattern)
+                    }
                 case let .stroke(points, closed, width, cap, color):
                     hasher.combine(UInt8(0))
                     hasher.combine(closed)
@@ -1238,9 +1343,20 @@ public struct TerminalGridRow: Sendable {
                             hasher.combine(p.y.bitPattern)
                         }
                     }
+                case let .fillDiagram(spec, offset, color, budget):
+                    hasher.combine(UInt8(10))
+                    hasher.combine(spec.key())
+                    hasher.combine(spec.stroked)
+                    hasher.combine(spec.paintKind)
+                    hasher.combine(spec.hasClipOrMask)
+                    hasher.combine(spec.antiAlias)
+                    hasher.combine(offset)
+                    hasher.combine(color)
+                    hasher.combine(budget)
                 case let .fillArea(area, color):
                     hasher.combine(UInt8(3))
                     hasher.combine(area.rule)
+                    hasher.combine(area.antiAliased)
                     hasher.combine(color)
                     hasher.combine(area.contours.count)
                     for c in area.contours {
@@ -1304,23 +1420,27 @@ public struct TerminalGridRow: Sendable {
 
     /// Accessibility reading of the row: pinned cells spliced into their columns, trailing whitespace trimmed.
     public func readingText() -> (text: String, columnPlaces: [(column: Int, width: Int)]) {
-        var cols: [(String, Int)] = text.map { (String($0), 1) }
-        for c in cells {
-            if cols.count < c.column + c.width {
-                cols.append(contentsOf: Array(repeating: (" ", 1), count: c.column + c.width - cols.count))
+        var cols: [(String, Int)] = text.unicodeScalars.map { (String($0), 1) }
+        for cell in cells {
+            // The native grid wire format has 16-bit cell indices. Saturate
+            // mutable Swift values before allocating the padding.
+            let column = Int(UInt16(clamping: cell.column))
+            let width = max(1, Int(UInt16(clamping: cell.width)))
+            let end = column + width
+            if cols.count < end {
+                cols.append(contentsOf: repeatElement((" ", 1), count: end - cols.count))
             }
-            cols[c.column] = (c.text, c.width)
-            for k in (c.column + 1)..<(c.column + c.width) {
-                cols[k] = ("", 0)
-            }
+            cols[column] = (cell.text, width)
+            for k in (column + 1)..<end { cols[k] = ("", 0) }
         }
-        let end = cols.lastIndex(where: { !$0.0.trimmingCharacters(in: .whitespaces).isEmpty }).map { $0 + 1 } ?? 0
+        let end = cols.lastIndex(where: { $0.0.unicodeScalars.contains { !$0.properties.isWhitespace } })
+            .map { $0 + 1 } ?? 0
         var out = ""
         var places: [(Int, Int)] = []
         for col in 0..<end {
             let (s, w) = cols[col]
-            for (k, ch) in s.enumerated() {
-                out.append(ch)
+            for (k, ch) in s.unicodeScalars.enumerated() {
+                out.unicodeScalars.append(ch)
                 places.append((col, k == 0 ? w : 0))
             }
         }
@@ -1328,11 +1448,33 @@ public struct TerminalGridRow: Sendable {
     }
 }
 
+/// Swift's terminal row is also available under Rune's shorter name.
+public typealias GridRow = TerminalGridRow
+
 /// Monospace terminal grid payload (`rune::el::grid`).
 public struct TerminalGrid: Sendable {
     public var columns: Int
     public var cellSize: Vec2
     public var rows: [TerminalGridRow]
+
+    var retainedBytes: Int {
+        var size = VisualFootprint()
+        size.buffer(rows)
+        // Copying an unchanged row shares both its arrays and cache box.
+        // Editing content replaces that box, giving the row a new identity.
+        var seen: Set<ObjectIdentifier> = []
+        for row in rows where seen.insert(ObjectIdentifier(row.cache)).inserted {
+            size.add(row.text.utf8.count)
+            size.buffer(row.spans)
+            for span in row.spans { size.add(span.text.utf8.count) }
+            size.buffer(row.cells)
+            for cell in row.cells { size.add(cell.text.utf8.count) }
+            size.buffer(row.fills)
+            if let overlay = row.overlayShape { size.add(overlay.retainedBytes) }
+            size.add(row.cache.retainedBytes)
+        }
+        return size.bytes
+    }
     /// Cursor cell `(column, row)` published as the grid's accessibility caret (`El::grid_caret`).
     public var caret: (column: Int, row: Int)?
 

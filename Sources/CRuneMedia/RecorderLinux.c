@@ -85,8 +85,8 @@ int rune_mic_permission(void) {
     return 0;
 }
 
-RuneMic *rune_mic_open(uint32_t sample_rate, uint16_t channels, int synthetic,
-                       char *error, size_t capacity) {
+static RuneMic *open_microphone(uint32_t sample_rate, uint16_t channels, int synthetic,
+                                const char *device, int alsa, char *error, size_t capacity) {
     if (sample_rate < 8000 || sample_rate > 192000 || channels < 1 || channels > 2) {
         set_error(error, capacity, "Unsupported microphone sample rate or channel count");
         return NULL;
@@ -97,7 +97,13 @@ RuneMic *rune_mic_open(uint32_t sample_rate, uint16_t channels, int synthetic,
         g_clear_error(&cause);
         return NULL;
     }
-    GstElement *source = synthetic ? gst_element_factory_make("audiotestsrc", NULL) : microphone_source();
+    GstElement *source;
+    if (device && *device) {
+        source = gst_element_factory_make(alsa ? "alsasrc" : "pulsesrc", NULL);
+        if (source) g_object_set(source, "device", device, NULL);
+    } else {
+        source = synthetic ? gst_element_factory_make("audiotestsrc", NULL) : microphone_source();
+    }
     if (!source) {
         set_error(error, capacity, synthetic ? "GStreamer audiotestsrc is unavailable"
                                             : "No accessible audio capture device was found");
@@ -145,6 +151,15 @@ RuneMic *rune_mic_open(uint32_t sample_rate, uint16_t channels, int synthetic,
         return NULL;
     }
     return mic;
+}
+
+RuneMic *rune_mic_open(uint32_t rate, uint16_t channels, int synthetic, char *error, size_t capacity) {
+    return open_microphone(rate, channels, synthetic, NULL, 0, error, capacity);
+}
+
+RuneMic *rune_mic_open_device(uint32_t rate, uint16_t channels, const char *device,
+                              int alsa, char *error, size_t capacity) {
+    return open_microphone(rate, channels, 0, device, alsa, error, capacity);
 }
 
 int rune_mic_read(RuneMic *mic, float *interleaved, uint32_t frame_capacity, uint32_t timeout_ms,

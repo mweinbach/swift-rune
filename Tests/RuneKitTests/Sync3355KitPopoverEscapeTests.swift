@@ -5,9 +5,6 @@ import Testing
 
 /// Ports the two window-`on_key` cases added to `crates/rune-kit/tests/integration/popover_escape.rs`
 /// by upstream d0e8fceed (`El::on_escape` runs before an unfocused `App::on_key`).
-///
-/// The ordering itself is a Rune runtime change owned by the runtime slice; until it lands these
-/// cases are tolerated as intermittent known issues so the kit slice builds green on its own.
 @Suite("Sync3355 Kit Popover Escape vs window onKey")
 struct Sync3355KitPopoverEscapeTests {
     struct WindowKeys {
@@ -67,13 +64,11 @@ struct Sync3355KitPopoverEscapeTests {
         #expect(rt.state.open, "modified Escape does not dismiss onEscape")
         #expect(rt.state.windowEscapes == 1)
 
-        withKnownIssue("needs runtime d0e8fceed: El.onEscape before unfocused App onKey", isIntermittent: true) {
-            Self.press(rt, .escape, at: 0.03)
-            #expect(!rt.state.open, "unmodified Escape closes the popover with nothing focused")
-            #expect(rt.state.windowEscapes == 1, "window onKey does not see the Escape that closed the popover")
-            Self.press(rt, .escape, at: 0.04)
-            #expect(rt.state.windowEscapes == 2)
-        }
+        Self.press(rt, .escape, at: 0.03)
+        #expect(!rt.state.open, "unmodified Escape closes the popover with nothing focused")
+        #expect(rt.state.windowEscapes == 1, "window onKey does not see the Escape that closed the popover")
+        Self.press(rt, .escape, at: 0.04)
+        #expect(rt.state.windowEscapes == 2)
     }
 
     @Test("default kit still sends unfocused Escape to window onKey")

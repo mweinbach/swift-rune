@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 
 protocol LenientParser {
@@ -39,3 +40,4 @@ struct LenientReader {
         skipped.intoNoItems()
     }
 }
+#endif

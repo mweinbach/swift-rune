@@ -5,6 +5,15 @@ import Foundation
 public enum RenderShaders {
     /// Upstream `clip.wgsl` WGSL source string (for compositors inspecting `CLIP_WGSL`).
     public static let clipWGSL: String = #"""
+// Shared clip maths: the uber shader and compositor shaders (`rune::render::CLIP_WGSL`) use these.
+// `clip_alpha(p, clip, fade)` takes a window device-pixel position, an instance's `clip` and its
+// `fade` words (`vec4<u32>`), and returns the coverage of its rectangular, soft-edged and rounded
+// (circular or continuous) clip.
+
+// Apple's continuous corner of radius r: its curve leaves each edge K·r from the corner, and
+// from the point (K·r, K·r) inside the corner it lies K·r·g(u) away, u running -1..1 across
+// the quarter turn (0 on the diagonal; within 0.32% of r). Each quadrant takes its own
+// corner's whole curve, as Core Animation does when K·r passes half the shorter side.
 const CONTINUOUS_K: f32 = 1.52866483;
 fn sd_continuous(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     let e = CONTINUOUS_K * r;
@@ -15,26 +24,62 @@ fn sd_continuous(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     let u2 = u * u;
     return length(v) - e * (1.14602295 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2)));
 }
+
 fn sd_rounded(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>) -> f32 {
+    // radii: top-left, top-right, bottom-right, bottom-left (y down). Negative is continuous.
     var r = radii.x;
-    if (p.x > 0.0) { r = select(radii.y, radii.z, p.y > 0.0); }
-    else { r = select(radii.x, radii.w, p.y > 0.0); }
+    if (p.x > 0.0) {
+        r = select(radii.y, radii.z, p.y > 0.0);
+    } else {
+        r = select(radii.x, radii.w, p.y > 0.0);
+    }
     if (r < 0.0) { return sd_continuous(p, half, min(-r, min(half.x, half.y))); }
     r = min(r, min(half.x, half.y));
     let q = abs(p) - half + vec2<f32>(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
+
+// Signed distance to a slanted rounded box inscribed inside `[-half, half]`: `slant` is
+// `tan(radians)` (positive leans the top edge right), clamped to `half.x / half.y` so narrow
+// boxes stay inside their rect. Scaling `x` by `cos(theta) = inverseSqrt(1 + t * t)` gives true
+// Euclidean distance on all four edges (uniform border width and 1 px anti-aliasing).
+fn sd_slanted(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, slant: f32) -> f32 {
+    if (slant == 0.0 || half.y <= 0.0) {
+        return sd_rounded(p, half, radii);
+    }
+    let max_t = half.x / half.y;
+    let t = clamp(slant, -max_t, max_t);
+    let hx = max(half.x - abs(t) * half.y, 0.0);
+    let c = inverseSqrt(1.0 + t * t);
+    return sd_rounded(vec2<f32>((p.x + t * p.y) * c, p.y), vec2<f32>(hx * c, half.y), radii);
+}
+
+// A soft edge's coverage `d` in from it: smoothstep over `fade`, linear over `-fade` when it's
+// negative (`El::clip_fade_linear`), and a hard, anti-aliased edge at zero.
 fn ramp(d: f32, fade: f32) -> f32 {
-    if (fade == 0.0) { return clamp(d + 0.5, 0.0, 1.0); }
+    if (fade == 0.0) {
+        return clamp(d + 0.5, 0.0, 1.0);
+    }
     let x = clamp(d / abs(fade), 0.0, 1.0);
-    if (fade < 0.0) { return x; }
+    if (fade < 0.0) {
+        return x;
+    }
     return x * x * (3.0 - 2.0 * x);
 }
+
+// Piecewise-linear soft edge through up to three interior `(t, alpha)` stops already unpacked
+// into `ts` and `ys`, anchored at `(0, 0)` and `(1, 1)` (`ScrollFade::stops`).
 fn ramp_stops(d: f32, fade: f32, ts: vec4<f32>, ys: vec4<f32>) -> f32 {
-    if (fade == 0.0) { return clamp(d + 0.5, 0.0, 1.0); }
+    if (fade == 0.0) {
+        return clamp(d + 0.5, 0.0, 1.0);
+    }
     let w = abs(fade);
-    if (d >= w) { return 1.0; }
-    if (d <= 0.0) { return 0.0; }
+    if (d >= w) {
+        return 1.0;
+    }
+    if (d <= 0.0) {
+        return 0.0;
+    }
     let x = d / w;
     var px = 0.0;
     var py = 0.0;
@@ -53,13 +98,26 @@ fn ramp_stops(d: f32, fade: f32, ts: vec4<f32>, ys: vec4<f32>) -> f32 {
     }
     return 1.0;
 }
+
 fn unpack_clip_radii(w: u32) -> vec4<f32> {
     if (w == 0u) { return vec4<f32>(0.0); }
-    if ((w & 0x60000000u) != 0x60000000u) { return vec4<f32>(bitcast<f32>(w)); }
+    if ((w & 0x60000000u) != 0x60000000u) {
+        return vec4<f32>(bitcast<f32>(w));
+    }
     let step = select(0.5, 2.0, (w & 0x10000000u) != 0u);
     let sgn = select(1.0, -1.0, (w & 0x80000000u) != 0u);
-    return vec4<f32>(f32(w & 0x7fu), f32((w >> 7u) & 0x7fu), f32((w >> 14u) & 0x7fu), f32((w >> 21u) & 0x7fu)) * (step * sgn);
+    return vec4<f32>(
+        f32(w & 0x7fu),
+        f32((w >> 7u) & 0x7fu),
+        f32((w >> 14u) & 0x7fu),
+        f32((w >> 21u) & 0x7fu),
+    ) * (step * sgn);
 }
+
+// Unpacks two IEEE-754 binary16 half floats (low in bits 0..16, high in 16..32) using only
+// core u32/f32 ops, so shaders validate without Naga's `SHADER_FLOAT16_IN_FLOAT32` capability.
+// Each half is decoded with scalar selects: a vector select of integers becomes GLSL's
+// `mix(uvec2, uvec2, bvec2)`, which GLSL ES 3.00 (WebGL2) doesn't have.
 fn unpack_f16(h: u32) -> f32 {
     let sign = (h & 0x8000u) << 16u;
     let exp = (h >> 10u) & 0x1Fu;
@@ -72,13 +130,19 @@ fn unpack_f16(h: u32) -> f32 {
 fn unpack_f16x2(packed: u32) -> vec2<f32> {
     return vec2<f32>(unpack_f16(packed & 0xFFFFu), unpack_f16(packed >> 16u));
 }
+
 fn clip_alpha_stops(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>, stops: vec2<f32>) -> f32 {
+    if (!(c.z > c.x && c.w > c.y)) {
+        return 0.0;
+    }
     var f = vec4<f32>(0.0);
     if ((packed.x | packed.y) != 0u) {
         f = vec4<f32>(unpack_f16x2(packed.x), unpack_f16x2(packed.y));
     }
     let hard = vec4<f32>(p - c.xy, c.zw - p);
     var alpha = 1.0;
+    // `packed.z` is `@interpolate(flat)`, so these branches are uniform across every pixel of an
+    // instance: instances without stop-tagged edges never unpack `stops` or run `ramp_stops`.
     if (packed.z == 0u) {
         alpha = ramp(hard.x, f.x) * ramp(hard.y, f.y) * ramp(hard.z, f.z) * ramp(hard.w, f.w);
     } else if ((packed.z & 0x80808080u) == 0u) {
@@ -96,6 +160,7 @@ fn clip_alpha_stops(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>, stops: vec2<f
             alpha *= a;
         }
     } else {
+        // Unpack the three interior `(t, alpha)` stops once outside the edge loop (`1/200` quantization).
         let lo = u32(stops.x + 0.5);
         let hi = u32(stops.y + 0.5);
         let ts = vec4<f32>(
@@ -114,6 +179,7 @@ fn clip_alpha_stops(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>, stops: vec2<f
             let raw_off = (packed.z >> (edge * 8u)) & 0xFFu;
             let is_stops = (raw_off & 0x80u) != 0u;
             let off_u = raw_off & 0x7Fu;
+            // Keep the original sub-pixel ramp exactly when its origin is the hard edge.
             var a: f32;
             if (off_u >= 127u) {
                 a = ramp(hard[edge], 0.0);
@@ -140,10 +206,74 @@ fn clip_alpha_stops(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>, stops: vec2<f
     }
     return alpha;
 }
+
 fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     return clip_alpha_stops(p, c, packed, vec2<f32>(0.0));
 }
+
+fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
+    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
+}
+
+// CSS Color 4 linear Display P3 / Rec. 2020 -> extended linear sRGB (D65).
+fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(1.2249402 * c.r - 0.22494018 * c.g, -0.042056955 * c.r + 1.042057 * c.g, -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b);
+}
+fn bt2020_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(1.660491 * c.r - 0.5876411 * c.g - 0.07284986 * c.b, -0.12455048 * c.r + 1.1328999 * c.g - 0.008349422 * c.b, -0.018150764 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
+}
+
+// Wraps integer texel index `k` into `[0, n)` (`n >= 1`) so wrapped images never bleed into
+// neighbouring atlas slots: 3 = Repeat, 4 = Mirror (period 2n), otherwise Extend (2, clamp).
+fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
+    if (mode == 3u) {
+        var m = k % n;
+        if (m < 0) {
+            m = m + n;
+        }
+        return m;
+    }
+    if (mode == 4u) {
+        let p = 2 * n;
+        var m = k % p;
+        if (m < 0) {
+            m = m + p;
+        }
+        if (m >= n) {
+            return p - 1 - m;
+        }
+        return m;
+    }
+    return clamp(k, 0, n - 1);
+}
+
+// A layer composite's round hole (`El::cutout_circle`): centre `h.xy`, clear within `h.z`, whole
+// from `h.w`, linear between and at least a pixel wide; none when `h.w` is zero.
+fn hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {
+    if (h.w <= 0.0) { return 1.0; }
+    return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
+}
+
 """#
+
+    private static let vertexClipMSL = """
+    // Restrict rasterization to the visible part of axis-aligned quads.
+    // A single pixel on each side preserves antialiasing and partial clips.
+    static inline void clip_quad(thread float2 &lo, thread float2 &hi, float4 clip) {
+        bool clipFinite = all((as_type<uint4>(clip) & uint4(0x7F800000u)) < uint4(0x71000000u));
+        bool quadFinite = all((as_type<uint4>(float4(lo, hi)) & uint4(0x7F800000u)) < uint4(0x7F800000u));
+        if (clipFinite && quadFinite) {
+            if (any(clip.zw <= clip.xy)) {
+                hi = lo;
+            } else {
+                lo = max(lo, clip.xy - 1.0);
+                hi = min(hi, clip.zw + 1.0);
+                if (any(hi <= lo)) hi = lo;
+            }
+        }
+    }
+    """
 
     /// Shared MSL clip math (`clip.wgsl`), prepended to Rune shaders and usable by custom Metal compositors.
     public static let clipMSL: String = """
@@ -310,11 +440,197 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     """
 
     /// Faithful MSL translation of `clip.wgsl` + `shader.wgsl` + `gpu/springs.wgsl`.
-    public static let shaderMSL: String = """
+    public static let shaderMSL = frameShader(extended: false)
+    static let extendedPaintMSL = frameShader(extended: true)
+    static let inlineCutoutMSL = frameShader(extended: true, cutout: true)
+
+    /// Slanted SDF masks and wide-gamut images use an extended variant.
+    /// The ordinary shader omits these helpers and their extra branches.
+    static let extendedColorMSL = """
+
+    static inline float3 image_linear_srgb(float3 c, uint flags) {
+        if ((flags & 40u) == 8u) {
+            return float3(1.2249402 * c.r - 0.22494018 * c.g,
+                -0.042056955 * c.r + 1.042057 * c.g,
+                -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b);
+        }
+        if ((flags & 32u) != 0u) {
+            return float3(1.660491 * c.r - 0.5876411 * c.g - 0.07284986 * c.b,
+                -0.12455048 * c.r + 1.1328999 * c.g - 0.008349422 * c.b,
+                -0.018150764 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
+        }
+        return c;
+    }
+    """
+
+    static func slantedMSL(distance: String) -> String {
+        """
+
+        static inline float sd_slanted(float2 p, float2 h, float4 radii, float tangent) {
+            if (h.y <= 0.0 || tangent == 0.0 || !isfinite(tangent)) return \(distance)(p, h, radii);
+            float t = clamp(tangent, -h.x/h.y, h.x/h.y);
+            float inv = rsqrt(1.0 + t*t);
+            float x = max(0.0, h.x - abs(t)*h.y);
+            return \(distance)(float2((p.x + t*p.y)*inv, p.y), float2(x*inv, h.y), radii);
+        }
+        """
+    }
+
+    static let decorationLineMSL = """
+
+    // Analytic coverage for a dotted, dashed or wavy text line.
+    static inline float deco_line_cov(float2 local, float2 size, float thickness, float4 pattern) {
+        if (thickness <= 0.0 || size.x <= 0.0 || size.y <= 0.0) {
+            return 0.0;
+        }
+        float hx = clamp(min(size.x, local.x + 0.5) - max(0.0, local.x - 0.5), 0.0, 1.0);
+        if (hx <= 0.0) {
+            return 0.0;
+        }
+        float period = max(pattern.x, 1.0);
+        float y_mid = local.y - size.y * 0.5;
+        float hw = thickness * 0.5;
+        float r = max(hw, 0.5);
+        float weight = min(thickness, 1.0);
+        if (pattern.w < 1.5) {
+            float u = local.x + pattern.z;
+            float dx = u - (floor(u / period) + 0.5) * period;
+            float d = length(float2(dx, y_mid)) - r;
+            return clamp(0.5 - d, 0.0, 1.0) * weight * hx;
+        }
+        if (pattern.w < 2.5) {
+            float dash = clamp(pattern.y, 0.0, period);
+            float hy = clamp(min(hw, y_mid + 0.5) - max(-hw, y_mid - 0.5), 0.0, 1.0);
+            if (dash >= period) {
+                return hx * hy;
+            }
+            float a = local.x + pattern.z - dash * 0.5;
+            float m = a - period * floor(a / period + 0.5);
+            float dh = dash * 0.5;
+            float cx = clamp(min(dh, m + 0.5) - max(-dh, m - 0.5), 0.0, 1.0);
+            return cx * hx * hy;
+        }
+        float amp = max(pattern.y, 0.0);
+        float half_p = period * 0.5;
+        float quarter_p = period * 0.25;
+        float k = 6.2831853 / period;
+        float x = local.x + pattern.z;
+        float u = x - period * floor(x / period);
+        float y = y_mid;
+        if (u >= half_p) {
+            u = u - half_p;
+            y = -y;
+        }
+        if (u > quarter_p) {
+            u = half_p - u;
+        }
+        float hm = quarter_p * 0.5;
+        float t = 0.0;
+        float best = u * u + y * y;
+        float dy1 = amp * 0.70710678 - y;
+        float d1 = (hm - u) * (hm - u) + dy1 * dy1;
+        if (d1 < best) {
+            best = d1;
+            t = hm;
+        }
+        float dy2 = amp - y;
+        float d2 = (quarter_p - u) * (quarter_p - u) + dy2 * dy2;
+        if (d2 < best) {
+            best = d2;
+            t = quarter_p;
+        }
+        float dy3 = -amp * 0.70710678 - y;
+        float d3 = (-hm - u) * (-hm - u) + dy3 * dy3;
+        if (d3 < best) {
+            t = -hm;
+        }
+        float s0 = sin(k * t);
+        float c0 = cos(k * t);
+        float f0 = amp * s0 - y;
+        float fp0 = amp * k * c0;
+        t = clamp(t - ((t - u) + f0 * fp0) / (1.0 + fp0 * fp0), -quarter_p, quarter_p);
+        float s1 = sin(k * t);
+        float c1 = cos(k * t);
+        float f1 = amp * s1 - y;
+        float fp1 = amp * k * c1;
+        t = clamp(t - ((t - u) + f1 * fp1) / (1.0 + fp1 * fp1), -quarter_p, quarter_p);
+        float dist = length(float2(t - u, amp * sin(k * t) - y));
+        return clamp(0.5 - (dist - r), 0.0, 1.0) * weight * hx;
+    }
+    """
+
+    private static func frameShader(extended: Bool, cutout: Bool = false) -> String {
+        let scopeType = cutout
+            ? "struct InlineCutout { float4 clip; uint4 fade; uint4 meta; float4 holes[4]; };\n" : ""
+        let scopeArg = cutout ? ", constant InlineCutout &scope [[buffer(4)]]" : ""
+        let scopeClip = cutout ? """
+
+            clip *= clip_alpha_stops(screen, scope.clip, scope.fade, g.flags.zw);
+            clip *= hole_alpha(screen, scope.holes[0]) * hole_alpha(screen, scope.holes[1])
+                  * hole_alpha(screen, scope.holes[2]) * hole_alpha(screen, scope.holes[3]);
+        """ : ""
+        let leafKind = cutout ? "i.params.y == 7.0 ? 7.0 : 0.0" : "i.params.y"
+        let functions = extended ? extendedColorMSL + slantedMSL(distance: "sd_rounded") + decorationLineMSL : ""
+        let imageFlags = extended ? ", uint flags, uint automaticSRGB" : ""
+        let transferArg = extended ? ", constant uint &automaticSRGB [[buffer(3)]]" : ""
+        // Flag 128 already routes opaque images through extended paint. Keep
+        // the precompiled ordinary and LCD libraries byte-for-byte unchanged.
+        let rawLinear = extended ? """
+
+                if (automaticSRGB == 2u && (flags & 16u) == 0u) {
+                    if (g.flags.x > 0.5 && (flags & 40u) == 0u) {
+                        if (!premultiplied) { return float4(c.rgb * c.a, c.a); }
+                        if (c.a <= 0.0) { return float4(0.0); }
+                        if (c.a >= 1.0) { return c; }
+                    }
+                    c.rgb = select(pow((c.rgb + 0.055) / 1.055, float3(2.4)), c.rgb / 12.92, c.rgb <= float3(0.04045));
+                } else if ((flags & 16u) != 0u && automaticSRGB == 1u) {
+                    c.rgb = srgb_encode(float4(c.rgb, 1.0)).rgb;
+                }
+        """ : ""
+        let imagePosition = extended
+            ? "i.uv.xy + (screen - i.rect.xy) * i.uv.zw / i.rect.zw"
+            : "i.uv.xy + coords * i.uv.zw"
+        let opaqueTap = extended ? """
+
+                                bool opaque = (flags & 128u) != 0u;
+                                bool tapped = false;
+                                if (automaticSRGB == 2u && g.flags.x > 0.5 && (flags & 56u) == 0u && (opaque || !premultiplied)) {
+                                    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+                                    c = images.sample(linearSampler, (pixel + 0.5) / size, level(0.0));
+                                    tapped = opaque || c.a >= 1.0;
+                                }
+                                if (!tapped) {
+        """ : ""
+        let endOpaqueTap = extended ? "\n                        }" : ""
+        let sampleFlags = extended ? ", flags, automaticSRGB" : ""
+        let convertImage = extended ? "\n        lin = image_linear_srgb(lin, flags);" : ""
+        let linearImage = extended ? """
+
+                        if (g.flags.x <= 0.5) c.rgb = image_linear_srgb(c.rgb, flags);
+                        if ((flags & 64u) != 0u) {
+                            if (g.flags.x > 0.5) {
+                                c.rgb = max(float3(c.a) - c.rgb, float3(0.0));
+                            } else if (c.a > 0.0) {
+                                float3 x = saturate(c.rgb / c.a);
+                                float3 inv = 1.0 - select(1.055 * pow(x, float3(1.0 / 2.4)) - 0.055, 12.92 * x, x <= float3(0.0031308));
+                                c.rgb = select(pow((inv + 0.055) / 1.055, float3(2.4)), inv / 12.92, inv <= float3(0.04045)) * c.a;
+                            }
+                        }
+        """ : ""
+        let leanBox = extended ? "\n        bool slanted = i.uv.z == 0.0 && i.uv.w < 0.0;\n        if (slanted) d = sd_slanted(screen - center, halfSize, i.radii, i.uv.x);" : ""
+        let styledLine = extended ? """
+         else if (kind > 9.5 && i.uv.w > 0.5) {
+                    col = i.fill * deco_line_cov(screen - i.rect.xy, i.rect.zw, i.params.x, i.uv);
+                }
+        """ : ""
+        let leanGradient = extended ? "\n            if (i.uv.z == 0.0) d = sd_slanted(screen - center, halfSize, i.radii, i.uv.w);" : ""
+        return """
     #include <metal_stdlib>
     using namespace metal;
 
-    \(clipMSL)
+    \(vertexClipMSL)
+    \(clipMSL)\(functions)
 
     struct RenderGlobals {
         float2 viewport;
@@ -367,6 +683,9 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             lo = max(lo, i.rect.xy + i.uv.xy);
             hi = max(min(hi, i.rect.xy + float2(-i.uv.z, i.uv.w)), lo);
         }
+        bool rotated = (kind > 1.5 && kind < 2.5 && i.params.x != 0.0) ||
+                       (kind > 7.5 && kind < 8.5 && i.border.y != 0.0);
+        if (!rotated) clip_quad(lo, hi, i.clip);
         float2 p = select(lo, hi, corner > float2(0.5));
         float2 screen = p;
         if (kind > 1.5 && kind < 2.5 && i.params.x != 0.0) {
@@ -630,11 +949,11 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         return float4(enc * c.a, c.a);
     }
 
-    static inline float4 image_texel(int2 t, bool premultiplied, texture2d<float> images, constant RenderGlobals &g) {
-        float4 c = images.read(uint2(t));
+    static inline float4 image_texel(int2 t, bool premultiplied, texture2d<float> images, constant RenderGlobals &g\(imageFlags)) {
+        float4 c = images.read(uint2(t));\(rawLinear)
         if (g.flags.x > 0.5) {
             if (c.a <= 0.0) { return float4(0.0); }
-            float3 lin = select(c.rgb, c.rgb / c.a, premultiplied);
+            float3 lin = select(c.rgb, c.rgb / c.a, premultiplied);\(convertImage)
             return float4(srgb_encode(float4(lin, 1.0)).rgb * c.a, c.a);
         }
         if (premultiplied) { return c; }
@@ -754,11 +1073,11 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         constant SubpixelGeomUniforms &subpixelGeom,
         texture2d<float> atlas, texture2d<float> images, texture2d<uint> outlines, thread float4 &lcd_cov) {
     #else
-    fragment float4 fs(
+    \(scopeType)fragment float4 fs(
         RenderOut i [[stage_in]],
         constant RenderGlobals &g [[buffer(1)]],
         texture2d<float> atlas [[texture(0)]],
-        texture2d<float> images [[texture(1)]]
+        texture2d<float> images [[texture(1)]]\(transferArg)\(scopeArg)
     ) {
     #endif
         if (i.params.y > 7.5 && i.params.y < 8.5) {
@@ -803,7 +1122,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                 * hole_alpha(screen, i.radii);
         }
 
-        float kind = i.params.y;
+        float kind = \(leafKind);
         if (kind > 11.5) { discard_fragment(); }
         // Fragment position is the rasterizer's exact pixel centre; interpolated `i.p` drifts by
         // subpixel ULPs on D3D12, turning exact 1.0 edge coverage into 1.0 - eps (which drops to
@@ -814,12 +1133,12 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         float4 col = float4(0.0);
 
         if (kind < 0.5) {
-            float d = sd_rounded(screen - center, halfSize, i.radii);
+            float d = sd_rounded(screen - center, halfSize, i.radii);\(leanBox)
             float soft = max(i.params.z, 0.5);
             float bw = i.params.x;
             if (bw > 0.0) {
                 float4 w = i.uv;
-                bool sides = w.z >= 0.0 && any(w != float4(0.0));
+                bool sides = \(extended ? "!slanted && " : "")w.z >= 0.0 && any(w != float4(0.0));
                 float inner_d = d + bw;
                 if (sides) {
                     float2 ih = max(halfSize - float2(w.y + w.w, w.x + w.z) * 0.5, float2(0.0));
@@ -827,7 +1146,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                     float4 cut = float4(max(w.x, w.w), max(w.x, w.y), max(w.z, w.y), max(w.z, w.w));
                     inner_d = sd_rounded(screen - ic, ih, sign(i.radii) * max(abs(i.radii) - cut, float4(0.0)));
                 }
-                col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && any(i.radii != float4(0.0)));
+                col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && \(extended ? "(slanted || any(i.radii != float4(0.0)))" : "any(i.radii != float4(0.0))"));
             } else {
                 col = i.fill * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
             }
@@ -841,7 +1160,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             }
         } else if (kind > 6.5) {
             float d = sd_rounded(screen - center, halfSize, i.radii);
-            if (kind > 10.5) {
+            if (kind > 10.5) {\(leanGradient)
                 float soft = max(i.params.z, 0.5);
                 float cov = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
                 float t0_raw = i.params.x;
@@ -870,7 +1189,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                     float u = select(clamp((t - t0) / (t1 - t0), 0.0, 1.0), select(0.0, 1.0, t >= t0), t1 <= t0 + 1e-6);
                     col = mix(i.fill, i.border, u) * cov;
                 }
-            } else if (kind > 9.5) {
+            }\(styledLine) else if (kind > 9.5) {
                 float soft = max(i.params.z, 0.5);
                 float bw = i.params.x;
                 float ring = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0) - clamp(0.5 - (d + bw) / (soft * 2.0), 0.0, 1.0);
@@ -897,18 +1216,18 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                     float2 hi_f = clamp(ceil(upper - upper * 1.1920929e-7) - 1.0, lo_f, size - 1.0);
                     float2 coords = (screen - i.rect.xy) / i.rect.zw;
                     if (nearest) {
-                        int2 t = clamp(int2(floor(i.uv.xy + coords * i.uv.zw)), int2(lo_f), int2(hi_f));
-                        c = image_texel(t, premultiplied, images, g);
+                        int2 t = clamp(int2(floor(\(imagePosition))), int2(lo_f), int2(hi_f));
+                        c = image_texel(t, premultiplied, images, g\(sampleFlags));
                     } else {
-                        float2 pixel = clamp(i.uv.xy + coords * i.uv.zw - 0.5, lo_f, hi_f);
+                        float2 pixel = clamp(\(imagePosition) - 0.5, lo_f, hi_f);\(opaqueTap)
                         int2 t0 = int2(floor(pixel));
                         int2 t1 = min(t0 + int2(1), int2(hi_f));
                         float2 f = fract(pixel);
                         c = mix(
-                            mix(image_texel(t0, premultiplied, images, g), image_texel(int2(t1.x, t0.y), premultiplied, images, g), f.x),
-                            mix(image_texel(int2(t0.x, t1.y), premultiplied, images, g), image_texel(t1, premultiplied, images, g), f.x),
+                            mix(image_texel(t0, premultiplied, images, g\(sampleFlags)), image_texel(int2(t1.x, t0.y), premultiplied, images, g\(sampleFlags)), f.x),
+                            mix(image_texel(int2(t0.x, t1.y), premultiplied, images, g\(sampleFlags)), image_texel(t1, premultiplied, images, g\(sampleFlags)), f.x),
                             f.y
-                        );
+                        );\(endOpaqueTap)
                     }
                 } else if (i.border.z > 0.0 && i.border.w > 0.0) {
                     int2 lo = clamp(int2(i.uv.xy), int2(0), atlasMax);
@@ -929,7 +1248,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                     if (nearest) {
                         int2 b = int2(floor(uv_pos));
                         int2 t = lo + int2(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                        c = image_texel(t, premultiplied, images, g);
+                        c = image_texel(t, premultiplied, images, g\(sampleFlags));
                     } else {
                         float2 local = uv_pos - float2(0.5);
                         float2 base = floor(local);
@@ -940,8 +1259,8 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                         int tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                         int ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
                         c = mix(
-                            mix(image_texel(int2(tx0, ty0), premultiplied, images, g), image_texel(int2(tx1, ty0), premultiplied, images, g), f.x),
-                            mix(image_texel(int2(tx0, ty1), premultiplied, images, g), image_texel(int2(tx1, ty1), premultiplied, images, g), f.x),
+                            mix(image_texel(int2(tx0, ty0), premultiplied, images, g\(sampleFlags)), image_texel(int2(tx1, ty0), premultiplied, images, g\(sampleFlags)), f.x),
+                            mix(image_texel(int2(tx0, ty1), premultiplied, images, g\(sampleFlags)), image_texel(int2(tx1, ty1), premultiplied, images, g\(sampleFlags)), f.x),
                             f.y
                         );
                     }
@@ -951,7 +1270,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                 float cov = clamp(0.5 - d, 0.0, 1.0);
                 if (tinted) {
                     col = i.fill * (c.a * cov);
-                } else {
+                } else {\(linearImage)
                     col = c * (i.fill.a * cov);
                 }
             }
@@ -1017,7 +1336,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                 col = i.fill * pow(cov, i.params.w);
             }
         }
-        float clip = clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw);
+        float clip = clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw);\(scopeClip)
         float4 source = col * clip;
         #ifdef RUNE_WINDFOIL
         if (lcd_cov.w > 0.0) {
@@ -1063,6 +1382,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     }
     #endif
     """
+    }
 
     internal static func windfoilMSL(dualSource: Bool) -> String {
         let defines = dualSource ? "#define RUNE_WINDFOIL 1\n#define RUNE_DUAL_SOURCE 1\n" : "#define RUNE_WINDFOIL 1\n"
@@ -1155,6 +1475,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     #include <metal_stdlib>
     using namespace metal;
 
+    \(vertexClipMSL)
     \(clipMSL)
 
     struct RenderGlobals {
@@ -1200,7 +1521,10 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     ) {
         RenderInstanceIn i = instances[iid];
         float2 corner = float2(float(vi & 1u), float(vi >> 1u));
-        float2 p = i.rect.xy - float2(1.0) + corner * (i.rect.zw + float2(2.0));
+        float2 lo = i.rect.xy - float2(1.0);
+        float2 hi = lo + (i.rect.zw + float2(2.0));
+        clip_quad(lo, hi, i.clip);
+        float2 p = select(lo, hi, corner > float2(0.5));
         float2 size_px = select(g.viewport, g.projection.zw, g.projection.z > 0.0);
         float2 local = p - g.projection.xy;
         BCompOut o;
@@ -1571,6 +1895,134 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         return outline_fir5(c_m2, c_m1, c_0, c_p1, c_p2, firMode);
     }
 
+    // The three horizontal samples have the same Y extrema and roots. Traverse
+    // the band once and solve the horizontal intersections only for cut lanes.
+    static inline float2 outline_roots2(float a2, float a1, float start, float end, float2 edge, bool rising) {
+        float direction = rising ? 1.0 : -1.0;
+        float2 c = float2(start) - edge;
+        float2 sq = sqrt(max(float2(a1 * a1) - 4.0 * a2 * c, float2(0.0)));
+        float2 q = -0.5 * (float2(a1) + (a1 >= 0.0 ? sq : -sq));
+        bool useFirst = (a1 < 0.0) == rising;
+        float2 num = useFirst ? q : c;
+        float2 den = useFirst ? float2(a2) : q;
+        bool2 valid = den != float2(0.0);
+        float2 root = clamp(select(float2(0.0), num / select(float2(1.0), den, valid), valid), float2(0.0), float2(1.0));
+        bool2 sat0 = c * direction >= float2(0.0);
+        bool2 sat1 = (float2(end) - edge) * direction <= float2(0.0);
+        return select(select(root, float2(1.0), sat1), float2(0.0), sat0);
+    }
+
+    static inline float outline_integrate_x(float x0, float x1, float x2, float a2y, float a1y, float2 ty, float hw) {
+        float2 a2 = float2(x0 - 2.0 * x1 + x2, a2y);
+        float2 a1 = float2(2.0 * (x1 - x0), a1y);
+        bool rising = x2 >= x0;
+        float2 tx = outline_roots2(a2.x, a1.x, x0, x2, float2(-hw, hw), rising);
+        float2 tc = clamp(tx, ty.xx, ty.yy);
+        float t1 = rising ? tc.x : tc.y;
+        float t2 = max(rising ? tc.y : tc.x, t1);
+        float acc = outline_inside(a2, a1, x0, t1, t2, hw);
+        float2 ab = rising ? float2(t2, ty.y) : float2(ty.x, t1);
+        float lengthInside = max(ab.y - ab.x, 0.0);
+        float tm = 0.5 * (ab.x + ab.y);
+        return acc + lengthInside * (2.0 * a2.y * tm + a1.y) * (2.0 * hw);
+    }
+
+    static inline float3 outline_horizontal_rgb(uint rec, uint hint, float2 local, float scale, float r, float hw, texture2d<uint> outlines) {
+        float third = 2.0 * hw / 3.0;
+        float3 xs = float3(local.x - third, local.x, local.x + third);
+        uint4 head = outline_texel(rec, outlines);
+        uint count = head.y;
+        float y0 = as_type<float>(head.z);
+        float inv_h = as_type<float>(head.w);
+        bool hinted = hint != 0u;
+        float4 ha = float4(0.0), hb = float4(0.0), hc = float4(0.0);
+        if (hinted) {
+            ha = as_type<float4>(outline_texel(hint, outlines));
+            hb = as_type<float4>(outline_texel(hint + 1u, outlines));
+            hc = as_type<float4>(outline_texel(hint + 2u, outlines));
+        }
+        float reach = select(0.0, OUTLINE_HINT_REACH, hinted);
+        uint b0 = 0u, b1 = 0u;
+        if (count > 1u) {
+            float last = float(count - 1u);
+            b0 = uint(clamp(floor(((local.y - hw - 2.0 * r - reach) / scale - y0) * inv_h), 0.0, last));
+            b1 = uint(clamp(floor(((local.y + hw + reach) / scale - y0) * inv_h), 0.0, last));
+        }
+        float3 acc = float3(0.0);
+        for (uint band = b0; band <= b1; band = band + 1u) {
+            float e0 = -3.0e38;
+            float e1 = 3.0e38;
+            if (count > 1u) {
+                e0 = (y0 + float(band) / inv_h) * scale;
+                e1 = (y0 + float(band + 1u) / inv_h) * scale;
+            }
+            uint4 entry = outline_texel(head.x + band, outlines);
+            bool sorted = entry.y > 4u;
+            for (uint k = 0u; k < entry.y; k = k + 1u) {
+                uint4 t0 = outline_texel(entry.x + 2u * k, outlines);
+                uint4 t1 = outline_texel(entry.x + 2u * k + 1u, outlines);
+                if (as_type<float>(t1.w) * scale + r - xs.x <= -hw) {
+                    if (sorted) { break; }
+                    continue;
+                }
+                uint code = t1.z;
+                float2 oa = outline_move(code & 15u) * r;
+                float2 ob = outline_move((code >> 4u) & 15u) * r;
+                float2 p0 = as_type<float2>(t0.xy) * scale + oa;
+                float2 p1 = as_type<float2>(t0.zw) * scale + oa;
+                float2 p2 = as_type<float2>(t1.xy) * scale + ob;
+                float wlo = -hw;
+                float whi = hw;
+                float be0 = e0 + oa.y;
+                float be1 = e1 + oa.y;
+                if (hinted) {
+                    p0.y = outline_hint(p0.y, ha, hb, hc);
+                    p1.y = outline_hint(p1.y, ha, hb, hc);
+                    p2.y = outline_hint(p2.y, ha, hb, hc);
+                    be0 = outline_hint(be0, ha, hb, hc);
+                    be1 = outline_hint(be1, ha, hb, hc);
+                }
+                if ((code & 256u) != 0u) {
+                    p1 = (p0 + p2) * 0.5;
+                } else {
+                    wlo = max(wlo, be0 - local.y);
+                    whi = min(whi, be1 - local.y);
+                }
+                float yStart = p0.y - local.y, yEnd = p2.y - local.y;
+                float lo = max(wlo, min(yStart, yEnd));
+                float hi = min(whi, max(yStart, yEnd));
+                if (hi <= lo) { continue; }
+                float3 xStart = float3(p0.x) - xs, xEnd = float3(p2.x) - xs;
+                float3 left = min(xStart, xEnd), right = max(xStart, xEnd);
+                if (right.x <= -hw) { continue; }
+                float full = 2.0 * hw * (clamp(yEnd, wlo, whi) - clamp(yStart, wlo, whi));
+                if (left.z >= hw) {
+                    acc += float3(full);
+                    continue;
+                }
+                if (left.x >= hw) { acc.x += full; }
+                if (left.y >= hw) { acc.y += full; }
+                bool cut0 = left.x < hw && right.x > -hw;
+                bool cut1 = left.y < hw && right.y > -hw;
+                bool cut2 = right.z > -hw;
+                if (cut0 || cut1 || cut2) {
+                    float midY = p1.y - local.y;
+                    float a2y = yStart - 2.0 * midY + yEnd;
+                    float a1y = 2.0 * (midY - yStart);
+                    bool rising = yEnd >= yStart;
+                    float2 ty = outline_roots2(a2y, a1y, yStart, yEnd, rising ? float2(lo, hi) : float2(hi, lo), rising);
+                    if (ty.y > ty.x) {
+                        float3 midX = float3(p1.x) - xs;
+                        if (cut0) { acc.x += outline_integrate_x(xStart.x, midX.x, xEnd.x, a2y, a1y, ty, hw); }
+                        if (cut1) { acc.y += outline_integrate_x(xStart.y, midX.y, xEnd.y, a2y, a1y, ty, hw); }
+                        if (cut2) { acc.z += outline_integrate_x(xStart.z, midX.z, xEnd.z, a2y, a1y, ty, hw); }
+                    }
+                }
+            }
+        }
+        return min(abs(acc) / (4.0 * hw * hw), float3(1.0));
+    }
+
     static inline float outline_rgb(uint rec, uint hint, float2 local, float scale, float r, float hw,
                                     uint subpixelLayout, uint firMode, texture2d<uint> outlines, thread float4 &lcd_cov) {
         bool vertical = subpixelLayout == 3u || subpixelLayout == 4u;
@@ -1594,6 +2046,8 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                 outline_fir5(s1, s2, s3, s4, s5, firMode),
                 outline_fir5(s2, s3, s4, s5, s6, firMode)
             );
+        } else if (!vertical) {
+            spatial = outline_horizontal_rgb(rec, hint, local, scale, r, hw, outlines);
         } else {
             spatial = float3(
                 outline_coverage(rec, hint, local - axis, scale, r, hw, hw, outlines),
@@ -1699,7 +2153,8 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         uint hint = uint(border.y);
         float hw = 0.5 / z;
         uint mode = uint(border.w + 0.5);
-        if (mode == 4u) { return outline_tile(rec, screen - radii.xy, geom, outlines); }
+        // Atlas jobs use a negative exponent for grouped tiles. Direct tag 4 is BGR.
+        if (mode == 4u && params.w < 0.0) { return outline_tile(rec, screen - radii.xy, geom, outlines); }
         if (mode == 10u || mode == 11u || mode == 12u) {
             float dstOriginX = (params.w < 0.0) ? (rect.x + 1.0) : rect.x;
             int tileCol = int(floor(screen.x - dstOriginX));
@@ -1718,8 +2173,8 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         float down = select(1.0, 3.0, vert3);
         float2 local = float2((screen.x - radii.x) / across, (radii.y - screen.y) / down) / z;
         if (mode == 1u) { return outline_slug(rec, hint, local, radii.z, border.z, hw, outlines); }
-        if (mode == 2u) {
-            uint subpixelLayout = uint(max(floor(uv.x + 0.5), 0.0));
+        if (mode == 2u || mode == 4u) {
+            uint subpixelLayout = mode == 4u ? 2u : uint(max(floor(uv.x + 0.5), 0.0));
             uint firMode = uint(max(floor(uv.y + 0.5), 0.0));
             if (subpixelLayout == 5u) {
                 return outline_2d_rgb(rec, hint, local, radii.z, border.z, hw, screen, firMode, geom, outlines, lcd_cov);

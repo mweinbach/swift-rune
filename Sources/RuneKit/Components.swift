@@ -49,6 +49,22 @@ public struct Keybind: Sendable, Equatable {
         return copy
     }
 
+    public func size(_ k: Kit) -> Vec2 {
+        guard !keys.isEmpty else { return .zero }
+        let (metrics, gap) = k.keycapMetrics(variantValue)
+        var width: Float = 0
+        for (index, key) in keys.enumerated() {
+            if index != 0 { width += gap }
+            let cap = keepsCase ? key : Kit.keycapLabel(key)
+            let measured = TextMeasure.measure(cap, style: metrics.label).x
+            let advance = measured.isFinite ? max(0, measured) : 0
+            width += max(advance + 2 * metrics.paddingX, metrics.height)
+        }
+        return Vec2(width, metrics.height)
+    }
+
+    public func measureWidth(_ k: Kit) -> Float { size(k).x }
+
     public func build<State>(_ k: Kit) -> El<State> {
         k.keybind(keys, variant: variantValue, keepCase: keepsCase)
     }
@@ -120,14 +136,14 @@ extension Kit {
     ) -> El<State> {
         var textCol: El<State> = col().grow(1).minW(0).gap(2)
             .child(
-                text(title)
+                Rune.text(title)
                     .font(selected ? ty.uiMedium : ty.ui)
                     .color(selected ? c.textAccent : c.textBase)
                     .ellipsis()
             )
         if let subtitle, !subtitle.isEmpty {
             textCol = textCol.child(
-                text(subtitle)
+                Rune.text(subtitle)
                     .font(ty.small)
                     .color(c.textMuted)
                     .ellipsis()
@@ -208,15 +224,29 @@ extension Kit {
             .gap(8)
             .itemsCenter()
             .child(spinner(key: "\(key)-spin", size: size))
-            .child(text(label).font(ty.ui).color(c.textMuted))
+            .child(Rune.text(label).font(ty.ui).color(c.textMuted))
     }
 
     // MARK: - Keybind (`rune_kit::keybind`)
 
     /// Formats a keycap label: uppercases single ASCII/round-tripping letters (`"k"` -> `"K"`), leaving named keys intact.
     public static func keycapLabel(_ key: String) -> String {
+        guard key.unicodeScalars.count == 1 else { return key }
         let upper = key.uppercased()
-        return (key.count == 1 && upper.lowercased() == key) ? upper : key
+        return upper.unicodeScalars.count == 1 && upper.lowercased().utf8.elementsEqual(key.utf8) ? upper : key
+    }
+
+    fileprivate func keycapMetrics(_ variant: KeybindVariant) -> (KeybindMetrics, Float) {
+        switch variant {
+        case .neutral, .ghost: return (keybindMetrics(), 2)
+        case .subtle, .outline:
+            let metrics = KeybindMetrics(
+                height: textSize(18), paddingX: 5, radius: radius.xs,
+                borderWidth: 1, borderColor: variant == .subtle ? c.borderMuted : c.borderBase,
+                label: ty.smallMedium.lh(textSize(11))
+            )
+            return (metrics, 3)
+        }
     }
 
     /// Keyboard shortcut keycap sequence (`Kit::keybind`).
@@ -225,59 +255,15 @@ extension Kit {
         variant: KeybindVariant = .subtle,
         keepCase: Bool = false
     ) -> El<State> {
-        let m = keybindMetrics()
+        let (m, capGap) = keycapMetrics(variant)
         let bgCol: Color
-        let borderWidth: Float
-        let borderCol: Color
-        let inkCol: Color
-        let capHeight: Float
-        let capPx: Float
-        let capRadius: Float
-        let capGap: Float
-        let font: TextStyle
-
         switch variant {
-        case .subtle:
-            bgCol = c.layer02
-            borderWidth = 1.0
-            borderCol = c.borderMuted
-            inkCol = c.textMuted
-            capHeight = 18
-            capPx = 5
-            capRadius = radius.xs
-            capGap = 3
-            font = TextStyle(size: ty.smallMedium.size, weight: ty.smallMedium.weight, lineHeight: 11.0, letterSpacing: ty.smallMedium.letterSpacing, family: ty.smallMedium.family)
-        case .outline:
-            bgCol = .transparent
-            borderWidth = 1.0
-            borderCol = c.borderBase
-            inkCol = c.textMuted
-            capHeight = 18
-            capPx = 5
-            capRadius = radius.xs
-            capGap = 3
-            font = TextStyle(size: ty.smallMedium.size, weight: ty.smallMedium.weight, lineHeight: 11.0, letterSpacing: ty.smallMedium.letterSpacing, family: ty.smallMedium.family)
-        case .neutral:
-            bgCol = c.layer03
-            borderWidth = (m.borderWidth > 0.0 && m.borderColor.a > 0.0) ? m.borderWidth : 0.0
-            borderCol = borderWidth > 0.0 ? m.borderColor : .transparent
-            inkCol = c.textMuted
-            capHeight = m.height
-            capPx = m.paddingX
-            capRadius = m.radius
-            capGap = 2.0
-            font = m.label
-        case .ghost:
-            bgCol = .transparent
-            borderWidth = 0.0
-            borderCol = .transparent
-            inkCol = c.textFaint
-            capHeight = m.height
-            capPx = m.paddingX
-            capRadius = m.radius
-            capGap = 2.0
-            font = m.label
+        case .subtle: bgCol = c.layer02
+        case .outline, .ghost: bgCol = .transparent
+        case .neutral: bgCol = m.fill ?? c.layer03
         }
+        let inkCol = variant == .neutral ? (m.textColor ?? c.textMuted) : (variant == .ghost ? c.textFaint : c.textMuted)
+        let hasBorder = variant != .ghost && m.borderWidth > 0 && m.borderColor.a > 0
 
         return row()
             .role(.group)
@@ -289,17 +275,17 @@ extension Kit {
                 let label = keepCase ? cap : Kit.keycapLabel(cap)
                 var box: El<State> = row()
                     .key("key\(idx)")
-                    .h(capHeight)
-                    .minW(capHeight)
-                    .px(capPx)
+                    .h(m.height)
+                    .minW(m.height)
+                    .px(m.paddingX)
                     .center()
-                    .rounded(capRadius)
+                    .rounded(m.radius)
                     .bg(bgCol)
-                if borderWidth > 0.0 && borderCol.a > 0.0 {
-                    box = box.border(borderWidth, borderCol)
+                if hasBorder {
+                    box = box.border(m.borderWidth, m.borderColor)
                 }
                 return box
-                    .child(text(label).font(font).color(inkCol).noWrap())
+                    .child(Rune.text(label).font(m.label).color(inkCol).noWrap())
                     .a11yHidden()
             })
     }
@@ -335,7 +321,7 @@ extension Kit {
             .px(4)
             .font(ty.ui)
             .color(c.textBase)
-            .placeholder(placeholderText, color: c.textFaint)
+            .placeholder(placeholderText, color: fieldPlaceholderColor())
             .caret(c.bgAccent, selection: selection())
             .focusRing(c.borderFocus, offset: 1.0)
 
@@ -404,7 +390,7 @@ extension Kit {
                 .focusRing(c.borderFocus)
                 .onClick { s, _ in onSelect(&s, tab.id) }
                 .child(
-                    text(tab.title)
+                    Rune.text(tab.title)
                         .font(isSel ? ty.uiMedium : ty.ui)
                         .color(isSel ? c.textBase : c.textMuted)
                         .noWrap()

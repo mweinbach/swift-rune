@@ -6,7 +6,7 @@ import RuneMotion
 extension Runtime {
     /// Read-only scan to avoid mutating memoized `El` subtrees when no `VirtualItems` exist.
     internal func treeContainsVirtualItems(_ element: El<State>) -> Bool {
-        if element._cold?.virtualItemsSource != nil { return true }
+        if let source = element._cold?.virtualItemsSource { return source.window == nil }
         for child in element.children {
             if treeContainsVirtualItems(child) { return true }
         }
@@ -19,11 +19,12 @@ extension Runtime {
         _ element: inout El<State>,
         path: String,
         enclosingScrollPath: String?,
-        viewportHeight: Float
+        viewportHeight: Float, remount: Bool, context: inout VirtualExpansionContext
     ) {
         let nextScrollPath = element.layout.scrollAxes.contains(.vertical) ? path : enclosingScrollPath
 
-        if let source = element._cold?.virtualItemsSource {
+        if let source = element._cold?.virtualItemsSource, source.window == nil {
+            context.hasLegacyItemWindows = true
             let count = max(0, source.count)
             let scrollPath = nextScrollPath ?? path
             let scrollY = max(0, scrollOffsets[scrollPath]?.y ?? 0)
@@ -104,6 +105,21 @@ extension Runtime {
                     if child.keyId == nil {
                         child = child.key(itemKey)
                     }
+                    if expandRetainedRow(&child, preflight: remount) {
+                        if remount {
+                            noteRemountBlocked(list: path, row: child)
+                            context.remountHitNestedVirtual = true
+                            return
+                        }
+                        retainedRegions.hasRowRegions = true
+                    }
+                    if Self.authoredTraits(child).bindings {
+                        bindAuthoredPaths(&child, path: path + "/@" + (child.storageKeyId ?? itemKey))
+                    }
+                    if Self.authoredTraits(child).portals {
+                        context.hasPortals = true
+                        portals.virtualRows = true
+                    }
                     builtChildren.append(child)
                 }
 
@@ -140,8 +156,9 @@ extension Runtime {
                 &element.children[i],
                 path: childPath,
                 enclosingScrollPath: nextScrollPath,
-                viewportHeight: viewportHeight
+                viewportHeight: viewportHeight, remount: remount, context: &context
             )
+            if context.remountHitNestedVirtual { return }
         }
     }
 
@@ -166,36 +183,12 @@ extension Runtime {
         }
     }
 
-    /// Computes range-centered, device-pixel-snapped scroll offset for `Tx.scrollKeyCenterAt` (`7286a3c5f`).
-    internal func resolveScrollKeyCenterAt(key: String, centerY: Float, at now: Double) -> Bool {
-        if let anchor = mountedScrollAnchor(key: key) {
-            var walk: Int? = flatNodes[anchor.index].parentIndex
-            var viewportIdx: Int? = nil
-            while let p = walk, flatNodes.indices.contains(p) {
-                if flatNodes[p].el.layout.scrollAxes.contains(.vertical) {
-                    viewportIdx = p
-                    break
-                }
-                walk = flatNodes[p].parentIndex
-            }
-            guard let vpIdx = viewportIdx else { return false }
-            let vp = flatNodes[vpIdx]
-            let targetNode = flatNodes[anchor.index]
-            let currentOffset = scrollOffsets[vp.path] ?? .zero
-            let itemCenterInContent = (targetNode.unscrolledRect.top - vp.unscrolledRect.top) + targetNode.unscrolledRect.height * 0.5
-            let rawY = itemCenterInContent - centerY
-            let scale = max(1.0, pixelScale)
-            let snappedY = (rawY * scale).rounded() / scale
-            let maxExt = scrollMaxExtents[vp.path] ?? .zero
-            let clampedY = snappedY.clamped(to: 0...max(0, maxExt.y))
-            setScrollOffset(path: vp.path, next: Vec2(currentOffset.x, clampedY), glide: nil, cut: true, animNow: now)
-            sync2921.scrollSources[vp.path] = .programmatic
-            return true
-        }
-
+    /// The original Swift VirtualItems source can estimate an unmounted
+    /// item independently of the virtual row machinery.
+    internal func centerUnmountedVirtualItem(key: String, centerY: Float, at now: Double) -> Bool {
         // Unmounted item inside a `VirtualItems` container: estimate prefix height to center target row.
         for node in flatNodes {
-            guard let source = node.el._cold?.virtualItemsSource else { continue }
+            guard let source = node.el._cold?.virtualItemsSource, source.window == nil else { continue }
             let count = max(0, source.count)
             guard count > 0 else { continue }
             let st = sync2921.virtualItemsState[node.path] ?? VirtualItemsWindowState()

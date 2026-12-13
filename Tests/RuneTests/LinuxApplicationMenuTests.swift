@@ -49,6 +49,65 @@ struct LinuxApplicationMenuTests {
         }
     }
 
+    @Test func nestedMenusPreserveDisabledAncestorsAndUseExplicitMnemonics() throws {
+        let app = Window(items: [
+            .submenu(title: "Export", location: .named("File"), items: [
+                Item(id: "blocked", title: "Blocked", enabled: false) { state, _ in state.append("blocked") }.accessKey("p"),
+                Item(id: "pdf", title: "Save PDF") { state, _ in state.append("PDF") }.accessKey("p"),
+            ]).menuAccessKey("g").accessKey("x"),
+            Item(id: "open", title: "Open", location: .named("File")) { state, _ in state.append("open") },
+        ])
+        #expect(app.menu.navigate(KeyEvent(key: .text("g"), mods: Mods(alt: true))))
+        app.turn(at: 0.01)
+        #expect(app.menu.navigate(KeyEvent(key: .text("x"))))
+        app.turn(at: 0.02)
+        app.turn(at: 0.03)
+        #expect(app.menu.activePath == [0])
+        let child = try app.node(role: .menu, label: "Export")
+        // The menu owns a scroll container. Check its complete accessible item list.
+        func rows(_ node: AccessibilityNode) -> [AccessibilityNode] {
+            if node.role == .menuItem { return [node] }
+            return node.children.flatMap(rows)
+        }
+        let entries = rows(child)
+        #expect(entries.compactMap(\.label) == ["Blocked", "Save PDF"])
+        #expect(entries.map(\.isDisabled) == [true, false])
+        #expect(app.runtime.focusedKey == Menu.itemKey("pdf"))
+        #expect(app.menu.navigate(KeyEvent(key: .escape)))
+        app.turn(at: 0.04)
+        #expect(app.menu.activePath.isEmpty)
+        #expect(app.menu.activeSection != nil)
+        #expect(app.menu.navigate(KeyEvent(key: .enter)))
+        app.turn(at: 0.05)
+        #expect(app.menu.navigate(KeyEvent(key: .text("P"))))
+        app.turn(at: 0.06)
+        #expect(app.runtime.state == ["PDF"])
+        #expect(app.menu.activeSection == nil)
+    }
+
+    @Test func replacingExpandedBranchesCannotInvokeAnOldSubmenuHandler() throws {
+        let old: Item = .submenu(title: "More", items: [
+            Item(id: "child", title: "Original") { state, _ in state.append("stale") },
+        ])
+        let app = Window(items: [old])
+        #expect(app.menu.navigate(KeyEvent(key: .f(10))))
+        #expect(app.menu.navigate(KeyEvent(key: .enter)))
+        app.turn(at: 0.01)
+        let version = app.menu.revision
+        #expect(app.menu.activePath == [0])
+        try AppMenuBridge.setMenu([
+            Item(id: "new", title: "New") { state, _ in state.append("new") },
+        ], for: app.shared)
+        app.turn(at: 0.02)
+        app.menu.activate(section: 0, item: 0, revision: version, path: [0])
+        app.turn(at: 0.03)
+        #expect(app.runtime.state.isEmpty)
+        #expect(app.menu.activePath.isEmpty)
+        #expect(app.menu.navigate(KeyEvent(key: .enter)))
+        app.turn(at: 0.04)
+        #expect(app.runtime.state == ["new"])
+    }
+
     @Test func keyboardMovesAcrossEnabledRowsAndReturnsFocusToTheDocument() throws {
         let app = Window(items: [
             Item(id: "open", title: "Open") { state, _ in state.append("open") },

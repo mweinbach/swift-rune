@@ -43,7 +43,7 @@ enum MetalAdapterPicker {
         }
 
         if !allDevices.isEmpty {
-            switch GpuAdapterPicker.pick(candidates: candidates, presented: isPresented, env: env) {
+            switch GpuAdapterPicker.pickQuiet(candidates: candidates, presented: isPresented, env: env) {
             case let .success(outcome):
                 let dev = allDevices[outcome.index]
                 let candidate = candidates[outcome.index]
@@ -107,7 +107,11 @@ enum MetalAdapterPicker {
                 logger.logFailure(error.description, sink: sink)
                 return .failure(error)
             }
-            let reason: GpuPickReason = env["WGPU_ADAPTER_NAME"] != nil ? .envName : (isPresented ? .display : .windowGpu)
+        let explicit = GpuAdapterPicker.explicitPower(
+            environment: GpuPowerPreference.environment(env["WGPU_POWER_PREF"]), app: GpuPower.preferred()
+        )
+        let reason: GpuPickReason = env["WGPU_ADAPTER_NAME"] != nil
+            ? .envName : (explicit?.reason ?? (isPresented ? .display : .windowGpu))
             logger.logPick(
                 name: system.name,
                 backendLabel: "Rune's Metal backend",

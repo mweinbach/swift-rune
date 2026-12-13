@@ -12,16 +12,33 @@ import simd
 public enum TextLineMetrics {
     /// Whole-line layout height in device pixels, at least one line (`line_metrics::layout_height`).
     public static func layoutHeight(layoutHeightPx: Float, style: TextStyle, scale: Float) -> Float {
-        max(layoutHeightPx, style.resolvedLineHeight * scale).rounded(.up)
+        layoutHeight(layoutHeightPx: layoutHeightPx, style: style, scale: scale, mode: .relative, hasContent: true)
+    }
+
+    /// A layout has content when it contains text bytes or inline boxes.
+    /// Keep one line of the authored height for an empty field.
+    public static func layoutHeight(
+        layoutHeightPx: Float, style: TextStyle, scale: Float, mode: LineHeightMode, hasContent: Bool
+    ) -> Float {
+        specHeight(layoutHeightPx: layoutHeightPx, style: style, scale: scale,
+                   exact: false, mode: mode, hasContent: hasContent)
     }
 
     /// Spec layout height in device pixels: snapped to 1/64 px when `exact` is true, else whole pixels (`spec_height`).
     public static func specHeight(layoutHeightPx: Float, style: TextStyle, scale: Float, exact: Bool) -> Float {
-        if !exact {
-            return layoutHeight(layoutHeightPx: layoutHeightPx, style: style, scale: scale)
-        }
-        let h = max(layoutHeightPx, style.resolvedLineHeight * scale)
-        return (h * 64.0).rounded() / 64.0
+        specHeight(layoutHeightPx: layoutHeightPx, style: style, scale: scale,
+                   exact: exact, mode: .relative, hasContent: true)
+    }
+
+    /// Use measured font metrics for a nonempty layout with positive height
+    /// when the paragraph requests `.fontMetrics` (`spec_height_with_mode`).
+    public static func specHeight(
+        layoutHeightPx: Float, style: TextStyle, scale: Float, exact: Bool,
+        mode: LineHeightMode, hasContent: Bool
+    ) -> Float {
+        let height = mode == .fontMetrics && hasContent && layoutHeightPx > 0
+            ? layoutHeightPx : max(layoutHeightPx, style.resolvedLineHeight * scale)
+        return exact ? (height * 64).rounded() / 64 : height.rounded(.up)
     }
 
     /// Fraction `[0, 1]` of the final line occupied by non-hanging ink advance (`last_line_fill`).
@@ -477,6 +494,30 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
     var scale: Float
     var srgbBlend: Bool
     var opaqueTarget: Bool
+    /// Upstream horizontal LCD order. Swift's explicit layout, rotated stripes,
+    /// patterned panels and surface safety checks take precedence.
+    var horizontalOrder: SubpixelOrder? = nil
+
+    var usesBGRMask: Bool {
+        horizontalOrder == .bgr && !subpixelDenied && !explicitStripeRequest
+            && !profile.effectiveSubpixel.isVertical && !profile.effectiveSubpixel.is2DNonStripe
+    }
+
+    // The top two bits are reserved by ResolvedTextDisplayProfile.packCacheKeyBits.
+    // Keep channel-ordered tiles separate from spatial RGB tiles for Swift shaders.
+    var maskProfileBits: UInt16 { profile.cacheKeyBits | (usesBGRMask ? 1 << 14 : 0) }
+
+    /// Upstream BGR tiles have already swapped the outer channels in the atlas.
+    /// Policy-selected Swift stripes are spatial samples reordered at draw time.
+    func maskLayoutCode(_ layout: DisplaySubpixelLayout) -> Float {
+        layout.is2DNonStripe || (layout == .bgr && usesBGRMask) ? 1 : layout.abiCode
+    }
+
+    /// Native BGR orders use grayscale box coverage on moving outline quads.
+    /// Explicit Swift layouts retain their geometry-aware outline shaders.
+    func directOutlineLayout(_ layout: DisplaySubpixelLayout) -> DisplaySubpixelLayout {
+        layout == .bgr && usesBGRMask ? .none : layout
+    }
 
     /// Active rotated 2D subpixel geometry from `profile`, or `nil` for grayscale / 1D stripes.
     var subpixelGeometry: SubpixelGeometryDescriptor? { profile.subpixelGeometry }
@@ -498,6 +539,15 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
     func effectiveSubpixel(for mode: FontSmoothing, dualSourceSupported: Bool) -> DisplaySubpixelLayout {
         guard dualSourceSupported, opaqueTarget else { return .none }
         let resolved = (mode == .systemDefault) ? FontSmoothing.platformDefault : mode
+        if resolved.isLCD, !explicitStripeRequest, !subpixelDenied,
+           !profile.effectiveSubpixel.isVertical, !profile.effectiveSubpixel.is2DNonStripe,
+           let horizontalOrder {
+            switch horizontalOrder {
+            case .flat: return .none
+            case .rgb: return .rgb
+            case .bgr: return .bgr
+            }
+        }
         if !hasDisplayOrPolicy {
             if resolved.isLCD && !subpixelDenied {
                 return .rgb
@@ -555,7 +605,7 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
 
     func desktopMaskKeyDiscriminator(for smoothing: FontSmoothing) -> DesktopMaskKeyDiscriminator {
         DesktopMaskKeyDiscriminator(
-            profileBits: profile.cacheKeyBits,
+            profileBits: maskProfileBits,
             subpixelMode: effectiveSubpixel(for: smoothing, dualSourceSupported: true).rawValue,
             lcdFilterMode: effectiveLcdFilter.rawValue,
             geometryHash: profile.geometryHash
@@ -565,6 +615,7 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
     /// Whether a change from `other` alters cached glyph rasterization/shaping.
     func rasterizationDiffers(from other: ResolvedTextContext) -> Bool {
         profile != other.profile
+            || horizontalOrder != other.horizontalOrder
             || hasDisplayOrPolicy != other.hasDisplayOrPolicy
             || explicitStripeRequest != other.explicitStripeRequest
             || liveWindowsClearTypeLCD != other.liveWindowsClearTypeLCD
@@ -589,6 +640,8 @@ public enum TextCoreTextMatch {
 
     /// Quantised pixel origin and sixtieth-pixel phase (`0..<60`) (`coretext_match::glyph_x`).
     public static func glyphX(_ x: Float, ppem: Float) -> (pixel: Float, phase: UInt8) {
+        guard x.isFinite else { return (0, 0) }
+        if abs(x) >= 8_388_608 { return (x, 0) }
         let steps = quantisationSteps(ppem: ppem)
         let quantized = floorf(((x * 256.0).rounded() / 256.0) * steps) / steps
         let fx = floorf(quantized)
@@ -887,11 +940,18 @@ public struct RichLayoutOptions: Equatable, Sendable {
     public var align: TextAlign
     public var wrapAnywhere: Bool
     public var direction: TextBaseDirection
+    public var lineHeightMode: LineHeightMode
+    public var monoTabColumns: Int {
+        didSet { monoTabColumns = min(255, max(1, monoTabColumns)) }
+    }
 
-    public init(align: TextAlign = .leading, wrapAnywhere: Bool = false, direction: TextBaseDirection = .auto) {
+    public init(align: TextAlign = .leading, wrapAnywhere: Bool = false, direction: TextBaseDirection = .auto,
+                monoTabColumns: Int = defaultMonoTabColumns, lineHeightMode: LineHeightMode = .relative) {
         self.align = align
         self.wrapAnywhere = wrapAnywhere
         self.direction = direction
+        self.monoTabColumns = min(255, max(1, monoTabColumns))
+        self.lineHeightMode = lineHeightMode
     }
 
     public func aligned(_ align: TextAlign) -> RichLayoutOptions {
@@ -927,30 +987,56 @@ internal final class ThreadTextMeasurer {
         return current
     }
 
-    private var fallbackStorage: TextSystem?
-    private var fallback: TextSystem {
-        if let existing = fallbackStorage { return existing }
-        let created = TextSystem(forMeasurement: ())
-        fallbackStorage = created
-        return created
-    }
+    private(set) var fallbackStorage: TextSystem?
+    private(set) var fallbackCalls: UInt32 = 0
+    private var measuringFallback = false
     var lent: TextSystem?
     var inkCache = TextInkCache()
 
     func withSystem<T>(_ body: (TextSystem) throws -> T) rethrows -> T {
+        try borrow(countingMeasurement: true, body)
+    }
+
+    func readContext<T>(_ body: (TextSystem) -> T) -> T {
+        borrow(countingMeasurement: false, body)
+    }
+
+    private func borrow<T>(countingMeasurement: Bool, _ body: (TextSystem) throws -> T) rethrows -> T {
         if let window = lent, FontFamiliesRegistry.threadOverride == nil {
             lent = nil
             defer { lent = window }
             return try body(window)
         }
-        let sys = fallback
-        sys.followMeasurementFontFamilies()
-        return try body(sys)
+        let families = FontFamiliesRegistry.snapshot()
+        // Reentrant host layout may request another measurement. Never
+        // let it replace the active system's fonts or mutable shaper.
+        if measuringFallback { return try body(TextSystem(measuring: families)) }
+        measuringFallback = true
+        defer { measuringFallback = false }
+        let system: TextSystem
+        if let existing = fallbackStorage, existing.followMeasurementFontFamilies(families) {
+            system = existing
+        } else {
+            system = TextSystem(measuring: families)
+            fallbackStorage = system
+            fallbackCalls = 0
+        }
+        // Worker threads have no window commit or idle clock. Age their
+        // caches in 64-call windows and sweep before each 256th measure.
+        if countingMeasurement {
+            fallbackCalls &+= 1
+            if fallbackCalls.isMultiple(of: 64) { system.endCommit() }
+            if fallbackCalls.isMultiple(of: 256) { system.trimUnusedLocal() }
+        }
+        return try body(system)
     }
 
-    /// Trims this thread's fallback measurement `TextSystem` (when one was created) at rest (`measure::rest`).
+    /// Release the whole fallback shaper at rest, keeping shared fonts
+    /// and any borrowed window system. A busy fallback stays in use.
     func restFallback() {
-        fallbackStorage?.rest()
+        guard !measuringFallback else { return }
+        fallbackStorage = nil
+        fallbackCalls = 0
         inkCache = TextInkCache()
     }
 }
@@ -958,7 +1044,7 @@ internal final class ThreadTextMeasurer {
 /// Shared measurement entry points mirroring `rune::text::{measure, measure_with, content_widths, advance}`.
 public enum TextMeasure {
     /// Free measures made while building the view use the same system as the window's layout.
-    internal static func withLentSystem<T>(_ system: TextSystem, _ body: () throws -> T) rethrows -> T {
+    public static func withLentSystem<T>(_ system: TextSystem, _ body: () throws -> T) rethrows -> T {
         let measurer = ThreadTextMeasurer.current
         let previous = measurer.lent
         measurer.lent = system
@@ -973,7 +1059,7 @@ public enum TextMeasure {
 
     /// The metrics a cache in a view will use, including a lent window's own family slots.
     package static var currentFontEpoch: UInt64 {
-        ThreadTextMeasurer.current.withSystem { $0.currentFontEpoch }
+        ThreadTextMeasurer.current.readContext { $0.currentFontEpoch }
     }
 
     public static func measure(
@@ -992,16 +1078,7 @@ public enum TextMeasure {
         maxWidth: Float? = nil,
         options: RichLayoutOptions
     ) -> Vec2 {
-        var effectiveStyle = style
-        effectiveStyle.align = options.align
-        if maxWidth != nil && effectiveStyle.wrap == .noWrap { effectiveStyle.wrap = .wrap }
-        if options.wrapAnywhere { effectiveStyle.wrapAnywhere = true }
-        switch options.direction {
-        case .ltr: effectiveStyle.direction = .ltr
-        case .rtl: effectiveStyle.direction = .rtl
-        case .auto: break
-        }
-        if options.byteOrder { effectiveStyle = effectiveStyle.byteOrder(true) }
+        let effectiveStyle = options.applying(to: style, wrapping: maxWidth != nil)
         return ThreadTextMeasurer.current.withSystem { system in
             let shaped = system.shape(
                 text: text,
@@ -1017,13 +1094,7 @@ public enum TextMeasure {
     }
 
     public static func contentWidths(_ text: String, spans: [TextSpan] = [], style: TextStyle) -> (min: Float, max: Float) {
-        var wrapping = style
-        if wrapping.wrap == .noWrap { wrapping.wrap = .wrap }
-        return ThreadTextMeasurer.current.withSystem { system in
-            let minS = system.shape(text: text, spans: spans.isEmpty ? nil : spans, style: wrapping, maxWidth: 0, pixelScale: 1, emitGlyphs: false)
-            let maxS = system.shape(text: text, spans: spans.isEmpty ? nil : spans, style: style, maxWidth: nil, pixelScale: 1, emitGlyphs: false)
-            return (minS.size.x, maxS.size.x)
-        }
+        contentWidthsWith(text, spans: spans, style: style, options: RichLayoutOptions())
     }
 
     public static func advance(_ text: String, style: TextStyle) -> Float {
@@ -1049,6 +1120,9 @@ public enum IconSwapRegistry {
 
     private static let state = State()
 
+    /// Invalidate a resident raster when the app changes its SVG substitution policy.
+    internal static var swapGeneration: UInt64 { state.lock.withLock { state.generation } }
+
     public static func setIconSwap(_ handler: SwapHandler?) {
         state.lock.lock()
         state.swap = handler
@@ -1064,6 +1138,7 @@ public enum IconSwapRegistry {
     }
 
     public static func resolvedIcon(for icon: SVGIcon) -> (icon: SVGIcon, wasSwapped: Bool) {
+        guard icon.owned == nil else { return (icon, false) }
         state.lock.lock()
         let swap = state.swap
         state.lock.unlock()
@@ -1074,6 +1149,7 @@ public enum IconSwapRegistry {
     }
 
     public static func resolvedSize(for icon: SVGIcon, requestedSize: Float) -> Float {
+        guard icon.owned == nil else { return requestedSize }
         state.lock.lock()
         let swap = state.swap
         let sizeFn = state.swapSize

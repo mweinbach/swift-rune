@@ -113,14 +113,37 @@ struct HitGeometry: Sendable {
     /// the inherited paint clip, or under a turn the outer clip cut to the turned local clip's
     /// bounding box; `nil` is `NO_CLIP`.
     var parentScreenClip: MotionRect? = nil
+    var slant: Float = 0
+    var textOutset: Vec2 = .zero
+
+    /// Invert the presentation through the paint clips, even for ink
+    /// (e.g. an inline icon) overflowing the label's own layout rectangle.
+    @inline(__always)
+    func clippedLocalPoint(for windowPoint: Vec2) -> Vec2? {
+        guard halfOpenContains(outerClip, windowPoint) else { return nil }
+        let localPt: Vec2
+        if let turn {
+            guard let p = turn.unturnPoint(windowPoint) else { return nil }
+            localPt = p
+        } else {
+            localPt = windowPoint
+        }
+        return halfOpenContains(clipRect, localPt) ? localPt : nil
+    }
 
     /// Half-open containment `[left, right) x [top, bottom)` matching `pointer_hit.rs:77`.
     @inline(__always)
     func unturnedLocalPoint(for windowPoint: Vec2) -> Vec2? {
-        guard halfOpenContains(outerClip, windowPoint) else { return nil }
-        let localPt = turn?.unturn(windowPoint) ?? windowPoint
-        let shown = intersectHitRects(clipRect, rect)
-        guard halfOpenContains(shown, localPt) else { return nil }
+        guard let localPt = clippedLocalPoint(for: windowPoint),
+              halfOpenContains(rect.expandedHorizontally(textOutset), localPt) else { return nil }
+        if slant != 0 {
+            let hx = rect.width * 0.5, hy = rect.height * 0.5
+            guard hx > 0, hy > 0 else { return nil }
+            let t = max(-hx / hy, min(hx / hy, slant))
+            let dx = localPt.x - (rect.left + hx)
+            let dy = localPt.y - (rect.top + hy)
+            guard abs(dx + t * dy) <= max(0, hx - abs(t) * hy) else { return nil }
+        }
         return localPt
     }
 
@@ -130,70 +153,165 @@ struct HitGeometry: Sendable {
     }
 }
 
-/// Repeated inspection of a large painted frame can share a vertical shortlist.
+/// One publication owns both the native slot order and the path fallback.
+/// Geometry and order changes retire all query answers before the next read.
 struct RepeatedPickCandidates {
+    struct HitGridBasis: Equatable {
+        let tree: UInt64
+        let scaleBits: UInt32
+    }
+
+    private final class Storage {
+        let hits = SpatialHitGrid()
+        var basis: HitGridBasis?
+        var hitsDirty = true
+        let help = SpatialHitGrid()
+        let interactive = SpatialHitGrid()
+        var modal: [ModalHitKey: ModalOverflow] = [:]
+        var modalBuilds = 0
+
+        func invalidate() {
+            // The next query can carry a matching hit grid across paint
+            // publications. Last-input answers and auxiliary grids expire.
+            hitsDirty = true
+            help.invalidate()
+            interactive.invalidate()
+            if !modal.isEmpty { modal.removeAll(keepingCapacity: true) }
+        }
+    }
+
     private var picks = 0
     private var height: Float = 0
-    private var bands: [[String]] = []
+    private var storage: Storage?
     private var publishedHitSlots = false
     private var lastInput: (point: Vec2, paths: [String])?
 
-    /// A native paint emits one slot and one order entry for each ordinary hit target.
-    /// Synthetic reports or exits can break the correspondence and keep the path-based walk.
-    mutating func didPublishNativeOrder(_ geometry: FrameGeometry<HitGeometry>, count: Int) {
-        publishedHitSlots = count >= 128 && geometry.hasIndexedPaintOrder(count)
+    var interactionBytes: Int {
+        var bytes = retainedBytes
+        if let lastInput { bytes += PaintKeep.bytes(lastInput.paths) }
+        if let storage { bytes += InteractionHeap.table(storage.modal) }
+        return bytes
+    }
+
+    var modalRebuilds: Int { storage?.modalBuilds ?? 0 }
+
+    func modalOverflow(_ key: ModalHitKey) -> ModalOverflow? { storage?.modal[key] }
+
+    mutating func installModalOverflow(_ overflow: ModalOverflow, for key: ModalHitKey) {
+        if storage == nil { storage = Storage() }
+        storage?.modal[key] = overflow
+        storage?.modalBuilds += 1
+    }
+
+    var rebuilds: Int { storage?.hits.rebuilds ?? 0 }
+    var retainedBytes: Int {
+        guard let storage else { return 0 }
+        let modal = storage.modal.values.reduce(0) { $0 + $1.indices.capacity * MemoryLayout<Int>.stride }
+        return storage.hits.retainedBytes + storage.help.retainedBytes + storage.interactive.retainedBytes + modal
+    }
+
+    mutating func invalidate() {
+        storage?.invalidate()
+        picks = 0
+        height = 0
+        publishedHitSlots = false
         lastInput = nil
     }
 
+    mutating func trim() {
+        storage = nil
+        lastInput = nil
+    }
+
+    mutating func didPublishNativeOrder(_ geometry: FrameGeometry<HitGeometry>, count: Int) {
+        invalidate()
+        publishedHitSlots = count >= SpatialHitGrid.threshold && geometry.hasIndexedPaintOrder(count)
+    }
+
+    /// Direct slot users without a viewport can still query the contiguous
+    /// frame, preserving the existing native contiguous-storage optimization.
     mutating func inputPaths(at point: Vec2, order: [String], geometry: FrameGeometry<HitGeometry>) -> [String] {
-        inputPaths(at: point, geometry: geometry, pathAt: { order[$0] }, fallback: { order })
+        guard publishedHitSlots else { return order }
+        return geometry.intersectingPaths(at: point, pathAt: { order[$0] }) ?? order
     }
 
     mutating func inputPaths(
-        at point: Vec2,
-        geometry: FrameGeometry<HitGeometry>,
-        pathAt: (Int) -> String,
-        fallback: () -> [String]
+        at point: Vec2, viewport: Vec2, count: Int, geometry: FrameGeometry<HitGeometry>,
+        pathAt: (Int) -> String, fallback: () -> [String],
+        basis: HitGridBasis? = nil, movesIndependently: (String) -> Bool = { _ in false }
     ) -> [String] {
-        guard publishedHitSlots else { return fallback() }
-        if let lastInput, lastInput.point == point { return lastInput.paths }
-        guard let paths = geometry.intersectingPaths(at: point, pathAt: pathAt) else {
-            let all = fallback()
-            lastInput = (point, all)
-            return all
+        guard SpatialHitGrid.canIndex(count: count, viewport: viewport, point: point) else { return fallback() }
+        if let lastInput, lastInput.point == point, storage?.basis == basis { return lastInput.paths }
+        if storage == nil { storage = Storage() }
+        guard let storage else { return fallback() }
+        func bounds(_ i: Int) -> MotionRect? {
+            let path = pathAt(i)
+            // A moving, pass-through highlight must remain discoverable by
+            // general picking. Keep it in the overflow bucket every frame.
+            if movesIndependently(path) { return nil }
+            return geometry[path]?.indexedBounds()
+        }
+        if storage.hitsDirty || storage.basis != basis {
+            if basis == nil || storage.basis != basis
+                || !storage.hits.matches(count: count, viewport: viewport, bounds: bounds) {
+                storage.hits.invalidate()
+            }
+            storage.hitsDirty = false
+            storage.basis = basis
+        }
+        guard let order = storage.hits.query(count: count, viewport: viewport, point: point, bounds: bounds)
+            else { return fallback() }
+        var paths: [String] = []
+        for index in order {
+            let path = pathAt(index)
+            if let hit = geometry[path], hit.isExiting || !hit.contains(point) { continue }
+            // Dense stacks can carry thousands of targets. The original
+            // order permits the frontmost blocker to stop that walk early.
+            if paths.count == 32 { return fallback() }
+            paths.append(path)
         }
         lastInput = (point, paths)
         return paths
     }
 
-    private func band(_ y: Float) -> Int {
-        min(bands.count - 1, Int(y / height * Float(bands.count)))
+    mutating func helpCursor(
+        at point: Vec2, viewport: Vec2, count: Int, interactive: Bool,
+        geometry: FrameGeometry<HitGeometry>, record: (Int) -> (String, SIMD4<Float>)
+    ) -> SpatialHitGrid.Cursor? {
+        guard SpatialHitGrid.canIndex(count: count, viewport: viewport, point: point) else { return nil }
+        if storage == nil { storage = Storage() }
+        let grid = interactive ? storage?.interactive : storage?.help
+        return grid?.query(count: count, viewport: viewport, point: point, descending: true) { i in
+            let (path, box) = record(i)
+            let rect = MotionRect(left: box.x, top: box.y, right: box.z, bottom: box.w)
+            return geometry[path]?.indexedBounds(rect) ?? rect
+        }
     }
 
+    /// An isolated inspection without a native publication keeps the Swift
+    /// warm-up rule. Ordinary frame input starts indexing on its first query.
     mutating func paths(at point: Vec2, viewport: Vec2, order: [String], geometry: FrameGeometry<HitGeometry>) -> [String] {
-        guard order.count >= 128, point.y >= 0, point.y < viewport.y, viewport.y.isFinite else { return order }
-        if bands.isEmpty {
-            // Ordinary input and single inspection requests use the existing paint order.
-            picks += 1
-            guard picks >= 8 else { return order }
-            height = viewport.y
-            let count = Int(min(24, max(1, (height / 96).rounded(.up))))
-            bands = Array(repeating: [], count: count)
-            for path in order {
-                guard let hit = geometry[path], !hit.isExiting else { continue }
-                var top = max(0, hit.outerClip.top)
-                var bottom = min(height, hit.outerClip.bottom)
-                // A turn can bring distant local ink into the pointer's window band.
-                if hit.turn == nil {
-                    top = max(top, hit.rect.top, hit.clipRect.top)
-                    bottom = min(bottom, hit.rect.bottom, hit.clipRect.bottom)
-                }
-                if top < bottom {
-                    for i in band(top)...band(bottom) { bands[i].append(path) }
-                }
-            }
-        }
-        return point.y < height ? bands[band(point.y)] : order
+        guard SpatialHitGrid.canIndex(count: order.count, viewport: viewport, point: point) else { return order }
+        if height != 0 && height != viewport.y { invalidate() }
+        height = viewport.y
+        if picks < 8 { picks += 1 }
+        guard picks >= 8 else { return order }
+        return inputPaths(at: point, viewport: viewport, count: order.count, geometry: geometry,
+                          pathAt: { order[$0] }, fallback: { order })
+    }
+}
+
+extension Runtime {
+    func paintCandidates(at point: Vec2) -> [String] {
+        pickCandidates.inputPaths(at: point, viewport: viewport, count: paintOrderCount,
+                                  geometry: hitGeometryByPath, pathAt: { paintOrderPath(at: $0) },
+                                  fallback: { paintOrderPaths },
+                                  basis: .init(tree: layoutCommitGen, scaleBits: pixelScale.bitPattern),
+                                  movesIndependently: { path in
+            guard let i = nodeByPath[path], flatNodes.indices.contains(i),
+                  flatNodes[i].el._cold?.hoverPassesBelow == true else { return false }
+            return flatNodes[i].el.liveBindings.contains { $0.target == .rect }
+        })
     }
 }
 
@@ -225,6 +343,9 @@ struct FrameGeometry<Value> {
     private var populated = 0
     private var byPath: [String: Value]
 
+    // pathSlots aliases the mounted node index.
+    var interactionBytes: Int { PaintKeep.bytes(boxes) + InteractionHeap.table(byPath) }
+
     init(minimumCapacity: Int = 0) {
         layoutGeneration = nil
         pathSlots = [:]
@@ -253,6 +374,15 @@ struct FrameGeometry<Value> {
     }
 
     var isEmpty: Bool { populated == 0 && byPath.isEmpty }
+
+    /// Repainting a mounted layout reuses its path-to-slot assignment.
+    /// Exits and the reference painter use the path dictionary instead.
+    func samePresentation(as previous: Self) -> Bool where Value: Equatable {
+        guard layoutGeneration == previous.layoutGeneration, populated == previous.populated,
+              boxes.count == previous.boxes.count, byPath.count == previous.byPath.count else { return false }
+        if layoutGeneration == nil && pathSlots != previous.pathSlots { return false }
+        return boxes == previous.boxes && byPath == previous.byPath
+    }
 
     mutating func record(_ geometry: Value, at slot: Int, path: String) {
         if boxes.isEmpty {

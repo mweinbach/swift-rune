@@ -5,8 +5,10 @@ precision highp sampler2D;
 uniform sampler2D uSource;
 uniform sampler2D uFine;
 uniform int uMode;
+uniform int uBytePyramid;
 uniform int uAdditive;
 uniform int uCount;
+uniform int uTapBase;
 uniform vec4 uDomain; // Source origin and logical size in top-left texture pixels.
 uniform vec4 uDest;   // Reserved origin and physical render-target size.
 uniform vec4 uMap;    // Destination to source scale and offset.
@@ -47,8 +49,24 @@ vec4 sampleZero(vec2 pixel) {
     return texture(uSource, textureUV(uv)) * (cover.x * cover.y);
 }
 
+// Some UNORM samplers round each axis independently. A half-texel
+// tie then biases every level of a long down/up chain toward white.
+// Interpolate the four bytes in float and round once at attachment write.
+vec4 pyramidSample(sampler2D source, vec2 uv) {
+    vec2 pos = textureUV(clamp(uv, uRegion.xy, uRegion.zw));
+    if (uBytePyramid == 0) return texture(source, pos);
+    ivec2 size = textureSize(source, 0);
+    vec2 pixel = pos * vec2(size) - 0.5;
+    ivec2 i = ivec2(floor(pixel));
+    ivec2 a = clamp(i, ivec2(0), size - 1);
+    ivec2 b = clamp(i + 1, ivec2(0), size - 1);
+    vec2 f = fract(pixel);
+    return mix(mix(texelFetch(source, a, 0), texelFetch(source, ivec2(b.x, a.y), 0), f.x),
+               mix(texelFetch(source, ivec2(a.x, b.y), 0), texelFetch(source, b, 0), f.x), f.y);
+}
+
 vec4 regionSample(vec2 uv) {
-    return texture(uSource, textureUV(clamp(uv, uRegion.xy, uRegion.zw)));
+    return pyramidSample(uSource, uv);
 }
 
 void main() {
@@ -66,10 +84,10 @@ void main() {
         }
         outColor = sum / (uMap.x * uMap.y);
     } else if (uMode == 1) {
-        vec4 color = sampleZero(pixel) * uTaps[0].y;
+        vec4 color = sampleZero(pixel) * uTaps[uTapBase].y;
         for (int i = 1; i < uCount; ++i) {
-            vec2 delta = uAxis * uTaps[i].x;
-            color += (sampleZero(pixel + delta) + sampleZero(pixel - delta)) * uTaps[i].y;
+            vec2 delta = uAxis * uTaps[uTapBase+i].x;
+            color += (sampleZero(pixel + delta) + sampleZero(pixel - delta)) * uTaps[uTapBase+i].y;
         }
         outColor = color;
     } else if (uMode == 2) {
@@ -96,7 +114,7 @@ void main() {
                         + regionSample(uv + vec2(0.0,t.y)) + regionSample(uv - vec2(0.0,t.y)));
             sum += regionSample(uv + t) + regionSample(uv - t)
                  + regionSample(uv + vec2(-t.x,t.y)) + regionSample(uv + vec2(t.x,-t.y));
-            vec4 fine = texture(uFine, textureUV(clamp(uv, uRegion.xy, uRegion.zw)));
+            vec4 fine = pyramidSample(uFine, uv);
             outColor = mix(fine, sum / 16.0, uBlend);
         }
     }

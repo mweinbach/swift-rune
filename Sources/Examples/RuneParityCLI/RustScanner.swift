@@ -31,6 +31,7 @@ public struct UpstreamScanResult: Codable, Sendable, Equatable {
     public var rustFiles: [String]
     public var wgslFiles: [String]
     public var symbols: [RustSymbol]
+    public var supportingFiles: [String]?
 
     public init(
         crates: [String],
@@ -38,7 +39,8 @@ public struct UpstreamScanResult: Codable, Sendable, Equatable {
         examples: [String],
         rustFiles: [String],
         wgslFiles: [String],
-        symbols: [RustSymbol]
+        symbols: [RustSymbol],
+        supportingFiles: [String]? = nil
     ) {
         self.crates = crates
         self.themes = themes
@@ -46,11 +48,23 @@ public struct UpstreamScanResult: Codable, Sendable, Equatable {
         self.rustFiles = rustFiles
         self.wgslFiles = wgslFiles
         self.symbols = symbols
+        self.supportingFiles = supportingFiles
     }
 }
 
-/// Scans an upstream `rune` checkout for crates, themes, examples, `.rs`/`.wgsl` files, and `pub` symbols.
+/// Scans crate and example sources, platform bindings, shipped shader and
+/// WebAssembly binaries, and Rust `pub` symbols.
 public enum RustScanner {
+    static func isSourceFile(_ path: String) -> Bool {
+        let suffix = path.split(separator: ".").last?.lowercased()
+        switch suffix {
+        // Keep the offline delta audit in sync with these supporting files.
+        case "rs", "wgsl", "js", "mjs", "ts", "tsx", "wasm", "metallib", "dxbc",
+             "kt", "java", "swift", "h", "hpp", "c", "cpp", "m", "mm", "py", "sh", "ps1": return true
+        default: return false
+        }
+    }
+
     /// Scans `upstreamRoot` and returns sorted relative paths and extracted `pub` symbols.
     public static func scanUpstream(at upstreamRoot: URL) throws -> UpstreamScanResult {
         let fm = FileManager.default
@@ -64,10 +78,11 @@ public enum RustScanner {
 
         var rustFiles: [String] = []
         var wgslFiles: [String] = []
+        var supportingFiles: [String] = []
         var symbols: [RustSymbol] = []
 
         let rootPath = upstreamRoot.standardizedFileURL.path
-        for section in ["crates", "themes", "examples"] {
+        for section in ["crates", "themes", "examples", "tools"] {
             let sectionURL = upstreamRoot.appendingPathComponent(section)
             guard fm.fileExists(atPath: sectionURL.path) else { continue }
             guard let enumerator = fm.enumerator(
@@ -94,6 +109,8 @@ public enum RustScanner {
                     }
                 } else if ext == "wgsl" {
                     wgslFiles.append(relPath)
+                } else if isSourceFile(name) {
+                    supportingFiles.append(relPath)
                 }
             }
         }
@@ -104,7 +121,8 @@ public enum RustScanner {
             examples: examples.sorted(),
             rustFiles: rustFiles.sorted(),
             wgslFiles: wgslFiles.sorted(),
-            symbols: symbols
+            symbols: symbols,
+            supportingFiles: supportingFiles.sorted()
         )
     }
 
@@ -215,7 +233,7 @@ public enum RustScanner {
             let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { return nil }
             let name = entry.lastPathComponent
-            if name == "target" || name == ".git" { return nil }
+            if name == "target" || name == ".git" || name == "node_modules" { return nil }
             return "\(prefix)/\(name)"
         }
     }

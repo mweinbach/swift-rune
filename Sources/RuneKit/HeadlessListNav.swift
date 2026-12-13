@@ -1,11 +1,6 @@
 import Foundation
 import Rune
 
-// Public port of `crates/rune-kit/src/list_nav.rs` as exposed by upstream `1dcbb2c30`
-// (`pub mod list_nav`, re-exported as `rune_kit::headless::list_nav`): shared vertical keyboard
-// navigation and type-ahead helpers for list-like widgets (`Combobox`, `Table`, `Tree`) and the
-// headless roving-focus primitives.
-
 /// Shared list navigation helpers (`rune_kit::list_nav`).
 public enum KitListNav {
     /// Seconds of pause after which typing starts a new type-ahead prefix (AppKit's type select,
@@ -17,8 +12,8 @@ public enum KitListNav {
     /// (`list_nav::page_size`).
     public static func pageSize(viewport: Float, rowHeight: Float) -> Int {
         let rows = (viewport / max(rowHeight, 1.0)).rounded(.down)
-        let whole = rows.isFinite && rows > 0 ? Int(rows) : 0
-        return max(whole - 1, 1)
+        guard rows > 1 else { return 1 }
+        return rows >= Float(Int.max) ? Int.max - 1 : Int(rows) - 1
     }
 
     /// Returns true when modifiers do not carry Alt, non-command Ctrl, or non-command Logo
@@ -34,22 +29,52 @@ public enum KitListNav {
         kitTypeSelect(prefix: prefix, at: at, len: len, labelAt: labelAt)
     }
 
-    /// Whether `label` starts with `needle` (already lowercased), folding ASCII byte for byte and
-    /// lowercasing only non-ASCII pairs (`list_nav::type_select` matcher).
+    internal static func lowercase(_ text: String) -> String {
+        text.unicodeScalars.contains("Σ")
+            ? TextCaseMapping(source: text, textCase: .lowercase).displayed
+            : text.lowercased()
+    }
+
+    /// Compare lowercase Unicode scalars without allocating a folded copy of
+    /// each label. The Greek capital sigma is context-sensitive at word ends.
     internal static func labelHasPrefix(_ label: String, _ needle: Substring) -> Bool {
-        let needleASCII = needle.utf8.allSatisfy { $0 < 0x80 }
-        if needleASCII && label.utf8.allSatisfy({ $0 < 0x80 }) {
-            let l = Array(label.utf8)
-            let n = Array(needle.utf8)
-            guard l.count >= n.count else { return false }
-            for i in 0..<n.count {
-                let a = (l[i] >= 65 && l[i] <= 90) ? l[i] &+ 32 : l[i]
-                let b = (n[i] >= 65 && n[i] <= 90) ? n[i] &+ 32 : n[i]
-                if a != b { return false }
-            }
-            return true
+        if label.unicodeScalars.contains("Σ") {
+            return TextCaseMapping(source: label, textCase: .lowercase).displayed.utf8.starts(with: needle.utf8)
         }
-        return label.lowercased().hasPrefix(needle)
+        var target = needle.unicodeScalars.makeIterator()
+        var next = target.next()
+        for scalar in label.unicodeScalars {
+            guard let expected = next else { return true }
+            if scalar.isASCII {
+                let value = scalar.value
+                let lower = (65...90).contains(value) ? value + 32 : value
+                guard lower == expected.value else { return false }
+                next = target.next()
+            } else {
+                for lower in scalar.properties.lowercaseMapping.unicodeScalars {
+                    guard let expected = next else { return true }
+                    guard lower == expected else { return false }
+                    next = target.next()
+                }
+            }
+        }
+        return next == nil
+    }
+
+    internal static func matchingIndex(
+        prefix: String, at: Int?, len: Int,
+        labelAt: (Int) -> String, isDisabled: (Int) -> Bool
+    ) -> Int? {
+        guard len > 0, let first = prefix.unicodeScalars.first else { return nil }
+        let cycle = prefix.unicodeScalars.allSatisfy { $0 == first }
+        let needle = cycle ? prefix[..<prefix.unicodeScalars.index(after: prefix.startIndex)] : prefix[...]
+        var row = at.map { max(0, $0) % len } ?? 0
+        if cycle && at != nil { row = row == len - 1 ? 0 : row + 1 }
+        for _ in 0..<len {
+            if !isDisabled(row), labelHasPrefix(labelAt(row), needle) { return row }
+            row = row == len - 1 ? 0 : row + 1
+        }
+        return nil
     }
 }
 
@@ -69,22 +94,25 @@ public enum NavStep: Sendable, Hashable {
         guard len > 0 else { return nil }
         switch self {
         case .up where wrap:
-            let r = (at ?? 0) - 1
-            return ((r % len) + len) % len
+            let row = max(0, at ?? 0) % len
+            return row == 0 ? len - 1 : row - 1
         case .down where wrap:
-            return ((at ?? 0) + 1) % len
+            let row = max(0, at ?? 0) % len
+            return row == len - 1 ? 0 : row + 1
         case .up:
-            return at.map { max($0 - 1, 0) } ?? (len - 1)
+            return at.map { max(0, max(0, $0) - 1) } ?? (len - 1)
         case .down:
-            return at.map { min($0 + 1, len - 1) } ?? 0
+            return at.map { $0 >= len - 1 ? len - 1 : max(0, $0) + 1 } ?? 0
         case .home:
             return 0
         case .end:
             return len - 1
         case .pageUp(let page):
-            return at.map { max($0 - page, 0) } ?? 0
+            return at.map { max(0, max(0, $0) - max(0, page)) } ?? 0
         case .pageDown(let page):
-            return at.map { min($0 &+ page, len - 1) } ?? 0
+            guard let at else { return 0 }
+            let row = min(max(0, at), len - 1)
+            return row + min(max(0, page), len - 1 - row)
         }
     }
 }
@@ -193,13 +221,20 @@ public enum TypeAhead: Sendable, Hashable {
     /// the last starts a new name. Returns the lowercased prefix to jump to (`TypeAhead::step`).
     public mutating func step(_ text: String, now: Double) -> String {
         var prefix: String
-        switch self {
-        case .typing(let prev, let at) where now - at <= KitListNav.typePause:
-            prefix = prev
-        default:
+        // Relinquish the old enum’s reference before appending so an unshared
+        // prefix can reuse its allocation, including after the typing pause.
+        switch consume self {
+        case .typing(let previous, let at):
+            prefix = previous
+            if now - at > KitListNav.typePause { prefix.removeAll(keepingCapacity: true) }
+        case .idle:
             prefix = ""
         }
-        prefix.append(text.lowercased())
+        if text.utf8.allSatisfy({ $0 < 128 && !(65...90).contains($0) }) {
+            prefix.append(text)
+        } else {
+            prefix.append(KitListNav.lowercase(text))
+        }
         self = .typing(prefix: prefix, at: now)
         return prefix
     }

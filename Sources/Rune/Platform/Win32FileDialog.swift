@@ -33,12 +33,24 @@ public enum Win32FileDialog {
     /// empty extension lists are skipped, bare extensions become `*.ext`, wildcards become `*.*`,
     /// and an empty label falls back to the spec.
     public static func formatFilters(_ options: FileDialogOptions) -> [(label: String, spec: String)] {
-        options.filters.compactMap { filter in
-            let patterns = filter.extensions.filter { !$0.contains("\0") }.map(formatExtensionPattern)
+        formatFiltersIndexed(options).map { ($0.label, $0.spec) }
+    }
+
+    internal static func formatFiltersIndexed(
+        _ options: FileDialogOptions
+    ) -> [(index: Int, label: String, spec: String)] {
+        options.filters.enumerated().compactMap { index, filter in
+            let patterns = filter.patterns.compactMap { pattern -> String? in
+                switch pattern {
+                case .wildcard: "*.*"
+                case .fileExtension(let ext): "*.\(ext)"
+                case .mime: nil
+                }
+            }
             guard !patterns.isEmpty else { return nil }
             let spec = patterns.joined(separator: ";")
             let label = filter.name.isEmpty || filter.name.contains("\0") ? spec : filter.name
-            return (label, spec)
+            return (index, label, spec)
         }
     }
 
@@ -51,10 +63,9 @@ public enum Win32FileDialog {
     /// The first concrete (non-wildcard) extension for `IFileDialog::SetDefaultExtension` on Save
     /// dialogs (`windows::default_save_extension`).
     public static func defaultSaveExtension(_ options: FileDialogOptions) -> String? {
-        for ext in options.filters.flatMap(\.extensions) where !ext.contains("\0") {
-            let candidate = trimmed(ext)
-            if !candidate.isEmpty, candidate != "*", !candidate.contains("*"), !candidate.contains("?") {
-                return candidate
+        for pattern in options.filters.flatMap(\.patterns) {
+            if case .fileExtension(let ext) = pattern, !ext.contains("*"), !ext.contains("?") {
+                return ext
             }
         }
         return nil
@@ -70,5 +81,49 @@ public enum Win32FileDialog {
     /// Strips leading `*` then leading `.` characters (Rust `trim_start_matches('*').trim_start_matches('.')`).
     private static func trimmed(_ pattern: String) -> String {
         String(pattern.drop { $0 == "*" }.drop { $0 == "." })
+    }
+}
+
+extension Win32FileDialog {
+    /// One cancellable STA per chooser. Keep the worker registered until the
+    /// synchronous EnumThreadWindows walk returns so a recycled thread ID cannot
+    /// receive the close intended for a previous operation.
+    final class Slot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var worker: UInt32?
+        private var cancelled = false
+        private var finished = false
+        private var posted = false
+
+        func begin(on id: UInt32) -> Bool {
+            lock.withLock {
+                guard id != 0, !cancelled, !finished, worker == nil else { return false }
+                worker = id
+                return true
+            }
+        }
+
+        func finish() {
+            lock.withLock { worker = nil; finished = true }
+        }
+
+        /// True requests a bounded retry while the dialog is becoming visible.
+        func cancel(_ close: (UInt32) -> Bool) -> Bool {
+            lock.withLock {
+                guard !cancelled else { return false }
+                cancelled = true
+                return tryPost(close)
+            }
+        }
+
+        func retry(_ close: (UInt32) -> Bool) -> Bool {
+            lock.withLock { tryPost(close) }
+        }
+
+        private func tryPost(_ close: (UInt32) -> Bool) -> Bool {
+            guard cancelled, let worker, !posted, !finished else { return false }
+            posted = close(worker)
+            return !posted
+        }
     }
 }

@@ -20,6 +20,7 @@ struct FxGLFireSimulationTests {
         defer { context.close() }
         let renderer = try FxGLRenderer(resolve: OffscreenGLContext.resolve)
         defer { renderer.close() }
+        renderer.setFireSimSyncWarmup(true)
         renderer.setFireSim(true)
         let initial = try renderer.renderOffscreen(viewport: viewport, layers: [flame.at(0.05)])
         let continued = try renderer.renderOffscreen(viewport: viewport, layers: [flame.at(0.10)])
@@ -31,11 +32,33 @@ struct FxGLFireSimulationTests {
         #expect(continued.rgba != initial.rgba)
         #expect(frozen == continued)
 
-        // A grid pruned after two empty frames must be re-created and warmed from zero.
-        _ = try renderer.renderOffscreen(viewport: viewport, layers: [])
-        _ = try renderer.renderOffscreen(viewport: viewport, layers: [])
+        // A grid pruned after the occlusion grace period must warm from zero.
+        for _ in 0...FireSim.gridGraceFrames {
+            _ = try renderer.renderOffscreen(viewport: viewport, layers: [])
+        }
         let fresh = try renderer.renderOffscreen(viewport: viewport, layers: [flame.at(0.05)])
         #expect(fresh == initial)
+    }
+
+    @Test func stagedAndSynchronousWarmupMatchExactlyAtConstantTime() throws {
+        let context = try OffscreenGLContext()
+        defer { context.close() }
+        let renderer = try FxGLRenderer(resolve: OffscreenGLContext.resolve)
+        defer { renderer.close() }
+        renderer.setFireSim(true)
+        let layer = flame.at(0.05)
+        var phased = try renderer.renderOffscreen(viewport: viewport, layers: [layer])
+        for _ in 1..<12 {
+            #expect(renderer.fireSimWarmingUp)
+            phased = try renderer.renderOffscreen(viewport: viewport, layers: [layer])
+        }
+        #expect(!renderer.fireSimWarmingUp)
+        renderer.setFireSim(false)
+        renderer.setFireSimSyncWarmup(true)
+        renderer.setFireSim(true)
+        let synchronous = try renderer.renderOffscreen(viewport: viewport, layers: [layer])
+        #expect(!renderer.fireSimWarmingUp)
+        #expect(phased == synchronous)
     }
 
     @Test func staleGraphCannotSampleAnotherFlame() throws {
@@ -59,9 +82,11 @@ struct FxGLFireSimulationTests {
         defer { context.close() }
         let gl = try FxGLRenderer(resolve: OffscreenGLContext.resolve)
         defer { gl.close() }
+        gl.setFireSimSyncWarmup(true)
         gl.setFireSim(true)
         let device = try #require(MTLCreateSystemDefaultDevice())
         let metal = try FxRenderer(device: device, pixelFormat: .rgba8Unorm_srgb)
+        metal.setFireSimSyncWarmup(true)
         metal.setFireSim(true)
         let queue = try #require(device.makeCommandQueue())
         let width = Int(viewport.x), height = Int(viewport.y)

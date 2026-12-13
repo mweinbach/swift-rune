@@ -240,15 +240,29 @@ public struct CheckboxColors: Sendable, Equatable, Hashable {
     public var border: Color
     public var mark: Color
 
-    public init(fill: Color, border: Color, mark: Color) {
+    public var uncheckedFill: Color?
+    public var uncheckedBorder: Color?
+    public var size: Float
+    public var radius: Float
+    public var borderWidth: Float
+
+    public init(
+        fill: Color, border: Color, mark: Color, uncheckedFill: Color? = nil, uncheckedBorder: Color? = nil,
+        size: Float = 16, radius: Float = 4, borderWidth: Float = 1
+    ) {
         self.fill = fill
         self.border = border
         self.mark = mark
+        self.uncheckedFill = uncheckedFill
+        self.uncheckedBorder = uncheckedBorder
+        self.size = size
+        self.radius = radius
+        self.borderWidth = borderWidth
     }
 
     /// Built-in colours: `c.surfaceWeak` fill, `c.stdBorder` border, `c.stdIcon` mark.
     public static func kit(_ k: Kit) -> CheckboxColors {
-        CheckboxColors(fill: k.c.surfaceWeak, border: k.c.stdBorder, mark: k.c.stdIcon)
+        CheckboxColors(fill: k.c.surfaceWeak, border: k.c.stdBorder, mark: k.c.stdIcon, radius: k.radius.sm)
     }
 }
 
@@ -285,9 +299,12 @@ public struct ProgressMetrics: Sendable, Equatable, Hashable {
     /// Corner radius of the filled bar (`999.0` for a pill end; `0.0` for square end).
     public var fillRadius: Float
 
-    public init(height: Float, borderWidth: Float, fillRadius: Float = 999.0) {
+    public var trackRadius: Float
+
+    public init(height: Float, borderWidth: Float, trackRadius: Float = 999, fillRadius: Float = 999.0) {
         self.height = height
         self.borderWidth = borderWidth
+        self.trackRadius = trackRadius
         self.fillRadius = fillRadius
     }
 
@@ -310,6 +327,8 @@ public struct KeybindMetrics: Sendable, Equatable, Hashable {
     public var borderColor: Color
     /// Label text style.
     public var label: TextStyle
+    public var fill: Color?
+    public var textColor: Color?
 
     public init(
         height: Float,
@@ -317,7 +336,9 @@ public struct KeybindMetrics: Sendable, Equatable, Hashable {
         radius: Float,
         borderWidth: Float = 0.0,
         borderColor: Color = .transparent,
-        label: TextStyle
+        label: TextStyle,
+        fill: Color? = nil,
+        textColor: Color? = nil
     ) {
         self.height = height
         self.paddingX = paddingX
@@ -325,6 +346,8 @@ public struct KeybindMetrics: Sendable, Equatable, Hashable {
         self.borderWidth = borderWidth
         self.borderColor = borderColor
         self.label = label
+        self.fill = fill
+        self.textColor = textColor
     }
 
     /// Built-in keycap: 14 pt tall, 4 pt side padding, `k.radius.xs` corners, no border, `k.ty.smallMedium.lh(11)`.
@@ -370,10 +393,22 @@ public struct DialogMetrics: Sendable, Equatable, Hashable {
     /// Override for the title text style (`nil` keeps built-in styles).
     public var title: TextStyle?
 
-    public init(radius: Float, padding: Float, title: TextStyle? = nil) {
+    public var fill: Color?
+    public var borderWidth: Float
+    public var borderColor: Color?
+    public var closeButtonSize: ControlSize?
+
+    public init(
+        radius: Float, padding: Float, title: TextStyle? = nil, fill: Color? = nil,
+        borderWidth: Float = 0, borderColor: Color? = nil, closeButtonSize: ControlSize? = nil
+    ) {
         self.radius = radius
         self.padding = padding
         self.title = title
+        self.fill = fill
+        self.borderWidth = borderWidth
+        self.borderColor = borderColor
+        self.closeButtonSize = closeButtonSize
     }
 
     /// Built-in dialog: `k.radius.md` corners, 16 pt header padding, built-in title styles.
@@ -386,8 +421,10 @@ public struct DialogMetrics: Sendable, Equatable, Hashable {
 public struct PopupRowMetrics: Sendable, Equatable, Hashable {
     public var height: Float
     public var radius: Float
+    public var selectedFill: Color?
 
-    public init(height: Float, radius: Float) {
+    public init(height: Float, radius: Float, selectedFill: Color? = nil) {
+        self.selectedFill = selectedFill
         self.height = height
         self.radius = radius
     }
@@ -419,15 +456,28 @@ public struct PopoverMetrics: Sendable, Equatable, Hashable {
     public var minWidth: Float
     public var maxWidth: Float
 
-    public init(minWidth: Float, maxWidth: Float) {
+    public var borderWidth: Float
+    public var borderColor: Color?
+
+    public init(minWidth: Float, maxWidth: Float, borderWidth: Float = 1, borderColor: Color? = nil) {
         self.minWidth = minWidth
         self.maxWidth = maxWidth
+        self.borderWidth = borderWidth
+        self.borderColor = borderColor
     }
 
     /// Built-in width clamp: 200 to 320 points.
     public static func kit(_ k: Kit) -> PopoverMetrics {
         PopoverMetrics(minWidth: 200.0, maxWidth: 320.0)
     }
+}
+
+/// Which side of a menu item holds its check mark.
+public enum MenuCheckPlacement: Sendable, Hashable {
+    case trailing
+    case leading
+
+    public init() { self = .trailing }
 }
 
 /// Theme-wide defaults for `Menu` padding, separator spacing, and standard inner border (`rune_kit::MenuMetrics`).
@@ -439,6 +489,12 @@ public struct MenuMetrics: Sendable, Equatable, Hashable {
     public var standardSeparatorAbove: Float
     public var standardSeparatorBelow: Float
     public var standardInnerBorder: Float
+    public var borderWidth: Float
+    public var borderColor: Color?
+    public var fill: Color?
+    public var checkPlacement: MenuCheckPlacement
+    public var checkColor: Color?
+    public var selectedFill: Color?
 
     public init(
         padding: Float,
@@ -447,8 +503,17 @@ public struct MenuMetrics: Sendable, Equatable, Hashable {
         separatorBelow: Float,
         standardSeparatorAbove: Float,
         standardSeparatorBelow: Float,
-        standardInnerBorder: Float
+        standardInnerBorder: Float,
+        borderWidth: Float = 0,
+        borderColor: Color? = nil,
+        fill: Color? = nil,
+        checkPlacement: MenuCheckPlacement = .trailing,
+        checkColor: Color? = nil,
+        selectedFill: Color? = nil
     ) {
+        self.checkPlacement = checkPlacement
+        self.checkColor = checkColor
+        self.selectedFill = selectedFill
         self.padding = padding
         self.standardPadding = standardPadding
         self.separatorAbove = separatorAbove
@@ -456,6 +521,9 @@ public struct MenuMetrics: Sendable, Equatable, Hashable {
         self.standardSeparatorAbove = standardSeparatorAbove
         self.standardSeparatorBelow = standardSeparatorBelow
         self.standardInnerBorder = standardInnerBorder
+        self.borderWidth = borderWidth
+        self.borderColor = borderColor
+        self.fill = fill
     }
 
     /// Built-in menu spacing: 2 pt compact, 4 pt standard, 1 pt standard inner border.
@@ -510,11 +578,18 @@ public struct PopupBackdrop: Sendable, Equatable, Hashable {
 public struct Metrics: Sendable, Equatable, Hashable {
     public var button: BySize<ButtonMetrics>? = nil
     public var iconButton: BySize<IconButtonMetrics>? = nil
+    public var iconButtonLook: IconButtonLook?
+    var hourCycle: HourCycle?
     public var `switch`: BySize<SwitchMetrics>? = nil
     public var switchLook: SwitchLook? = nil
     public var field: FieldMetrics? = nil
     public var textArea: TextAreaMetrics? = nil
     public var checkbox: CheckboxColors? = nil
+    public var focusRing: FocusRingMetrics? = nil
+    public var radioLook: RadioLook? = nil
+    public var badge: BadgeMetrics? = nil
+    public var callout: CalloutMetrics? = nil
+    public var imageZoom: ImageZoomMetrics? = nil
 
     // Controls and containers (#2362)
     public var segmented: SegmentedMetrics? = nil
@@ -532,15 +607,23 @@ public struct Metrics: Sendable, Equatable, Hashable {
     public var popover: PopoverMetrics? = nil
     public var menu: MenuMetrics? = nil
     public var popupBackdrop: PopupBackdrop? = nil
+    public var increasedContrast: Bool = false
+    public var textScale: Float? = nil
 
     public init(
         button: BySize<ButtonMetrics>? = nil,
         iconButton: BySize<IconButtonMetrics>? = nil,
+        iconButtonLook: IconButtonLook? = nil,
         switch switchMetrics: BySize<SwitchMetrics>? = nil,
         switchLook: SwitchLook? = nil,
         field: FieldMetrics? = nil,
         textArea: TextAreaMetrics? = nil,
         checkbox: CheckboxColors? = nil,
+        focusRing: FocusRingMetrics? = nil,
+        radioLook: RadioLook? = nil,
+        badge: BadgeMetrics? = nil,
+        callout: CalloutMetrics? = nil,
+        imageZoom: ImageZoomMetrics? = nil,
         segmented: SegmentedMetrics? = nil,
         disclosureHeaderHeight: Float? = nil,
         progress: ProgressMetrics? = nil,
@@ -553,15 +636,23 @@ public struct Metrics: Sendable, Equatable, Hashable {
         select: SelectMetrics? = nil,
         popover: PopoverMetrics? = nil,
         menu: MenuMetrics? = nil,
-        popupBackdrop: PopupBackdrop? = nil
+        popupBackdrop: PopupBackdrop? = nil,
+        increasedContrast: Bool = false,
+        textScale: Float? = nil
     ) {
         self.button = button
         self.iconButton = iconButton
+        self.iconButtonLook = iconButtonLook
         self.`switch` = switchMetrics
         self.switchLook = switchLook
         self.field = field
         self.textArea = textArea
         self.checkbox = checkbox
+        self.focusRing = focusRing
+        self.radioLook = radioLook
+        self.badge = badge
+        self.callout = callout
+        self.imageZoom = imageZoom
         self.segmented = segmented
         self.disclosureHeaderHeight = disclosureHeaderHeight
         self.progress = progress
@@ -575,6 +666,8 @@ public struct Metrics: Sendable, Equatable, Hashable {
         self.popover = popover
         self.menu = menu
         self.popupBackdrop = popupBackdrop
+        self.increasedContrast = increasedContrast
+        self.textScale = textScale
     }
 }
 
@@ -586,6 +679,8 @@ extension Kit {
     public func buttonMetrics(_ size: ControlSize) -> ButtonMetrics {
         (metrics.button ?? ButtonMetrics.kit(self)).get(size)
     }
+
+    public func iconButtonLook() -> IconButtonLook { metrics.iconButtonLook ?? .kit(self) }
 
     public func iconButtonMetrics(_ size: ControlSize) -> IconButtonMetrics {
         let m = (metrics.iconButton ?? IconButtonMetrics.kit(self)).get(size)
@@ -611,7 +706,11 @@ extension Kit {
     }
 
     public func checkboxColors() -> CheckboxColors {
-        metrics.checkbox ?? CheckboxColors.kit(self)
+        var m = metrics.checkbox ?? CheckboxColors.kit(self)
+        m.size = kitNonNeg(m.size)
+        m.radius = kitNonNeg(m.radius)
+        m.borderWidth = kitNonNeg(m.borderWidth)
+        return m
     }
 
     public func segmentedMetrics() -> SegmentedMetrics {
@@ -635,6 +734,7 @@ extension Kit {
         return ProgressMetrics(
             height: kitNonNeg(m.height),
             borderWidth: kitNonNeg(m.borderWidth),
+            trackRadius: kitNonNeg(m.trackRadius),
             fillRadius: kitNonNeg(m.fillRadius)
         )
     }
@@ -651,7 +751,9 @@ extension Kit {
             radius: kitNonNeg(m.radius),
             borderWidth: kitNonNeg(m.borderWidth),
             borderColor: m.borderColor,
-            label: m.label
+            label: m.label,
+            fill: m.fill,
+            textColor: m.textColor
         )
     }
 
@@ -679,12 +781,15 @@ extension Kit {
 
     public func dialogMetrics() -> DialogMetrics {
         let m = metrics.dialog ?? DialogMetrics.kit(self)
-        return DialogMetrics(radius: kitNonNeg(m.radius), padding: kitNonNeg(m.padding), title: m.title)
+        return DialogMetrics(
+            radius: kitNonNeg(m.radius), padding: kitNonNeg(m.padding), title: m.title, fill: m.fill,
+            borderWidth: kitNonNeg(m.borderWidth), borderColor: m.borderColor, closeButtonSize: m.closeButtonSize
+        )
     }
 
     public func popupRowMetrics() -> PopupRowMetrics {
         let m = metrics.popupRow ?? PopupRowMetrics.kit(self)
-        return PopupRowMetrics(height: kitNonNeg(m.height), radius: kitNonNeg(m.radius))
+        return PopupRowMetrics(height: kitNonNeg(m.height), radius: kitNonNeg(m.radius), selectedFill: m.selectedFill)
     }
 
     public func selectMetrics() -> SelectMetrics {
@@ -696,7 +801,7 @@ extension Kit {
         let m = metrics.popover ?? PopoverMetrics.kit(self)
         let minW = kitNonNeg(m.minWidth)
         let maxW = max(kitNonNeg(m.maxWidth), minW)
-        return PopoverMetrics(minWidth: minW, maxWidth: maxW)
+        return PopoverMetrics(minWidth: minW, maxWidth: maxW, borderWidth: kitNonNeg(m.borderWidth), borderColor: m.borderColor)
     }
 
     public func menuMetrics() -> MenuMetrics {
@@ -708,7 +813,13 @@ extension Kit {
             separatorBelow: kitNonNeg(m.separatorBelow),
             standardSeparatorAbove: kitNonNeg(m.standardSeparatorAbove),
             standardSeparatorBelow: kitNonNeg(m.standardSeparatorBelow),
-            standardInnerBorder: kitNonNeg(m.standardInnerBorder)
+            standardInnerBorder: kitNonNeg(m.standardInnerBorder),
+            borderWidth: kitNonNeg(m.borderWidth),
+            borderColor: m.borderColor,
+            fill: m.fill,
+            checkPlacement: m.checkPlacement,
+            checkColor: m.checkColor,
+            selectedFill: m.selectedFill
         )
     }
 
@@ -731,13 +842,18 @@ extension Kit {
     ) -> El<State> {
         let b = popupBackdrop()
         let sigma = overrideSigma.map(kitNonNeg) ?? b.sigma
-        let fill: Color = overrideFill ?? b.fill ?? (
-            b.fillAlpha >= 1.0 ? baseFill : alpha(baseFill, baseFill.a * b.fillAlpha)
-        )
+        let fill = resolvePopupFill(baseFill: baseFill, override: overrideFill)
         var out = element
         if sigma > 0.0 {
             out = out.backdropBlur(sigma)
         }
         return out.bg(fill)
+    }
+
+    internal func resolvePopupFill(baseFill: Color, override: Color?) -> Color {
+        let b = popupBackdrop()
+        return override ?? b.fill ?? (
+            b.fillAlpha >= 1 ? baseFill : alpha(baseFill, baseFill.a * b.fillAlpha)
+        )
     }
 }

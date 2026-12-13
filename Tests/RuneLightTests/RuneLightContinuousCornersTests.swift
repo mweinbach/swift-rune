@@ -424,3 +424,77 @@ struct RuneLightContinuousCornersTests {
     }
     #endif
 }
+
+#if canImport(Metal)
+extension RuneLightContinuousCornersTests {
+    /// Exercise all three extended kernels on the device, including an
+    /// incomplete 16x16 workgroup and pyramid transitions from odd extents.
+    @Test func metalExtendedLightingReadback() throws {
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
+        func texture(_ color: MTLClearColor) throws -> MTLTexture {
+            try solidTexture(device: device, queue: queue, format: .rgba16Float, color: color)
+        }
+        let base = try texture(MTLClearColor(red: 2, green: 1, blue: 0.5, alpha: 1))
+        let clear = try texture(MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
+        let output = try texture(MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
+        let light = try LightRenderer(device: device, width: UInt32(Self.width), height: UInt32(Self.height),
+                                      outputFormat: .rgba16Float)
+        var prims = [Prim](repeating: .rect(2, 2, 4, 4).floating(bottom: 1, top: 5), count: 520)
+        prims.append(.rect(80, 64, 16, 16).floating(bottom: 12, top: 28))
+        prims.append(.rect(80, 64, 16, 16).floating(bottom: 6, top: 18))
+        prims.append(.rect(24, 48, 10, 10).giHint())
+        prims.append(.rect(0, 0, Float(Self.width), Float(Self.height)).unlit())
+        let scene = LightScene(prims: prims, lights: [.point(32, 32, 50).intensity(0)],
+                               settings: LightSettings(exposure: 1.5))
+        for mode: OutputResolve in [.headroom(2.5), .linearPremultiplied] {
+            let cmd = try #require(queue.makeCommandBuffer())
+            light.setOutputResolve(mode)
+            let rendered = light.render(scene: scene, commandBuffer: cmd, baseTexture: base, textTexture: clear,
+                                        targetTexture: output)
+            try #require(rendered, "Extended pipeline failed \(String(describing: light.lastRenderError))")
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            try #require(cmd.status == .completed)
+            let field = try readPrivateRGBA16F(device: device, queue: queue, tex: light.inspect().field)
+            let at = field[35 * 48 + 43]
+            #expect(SIMD3(at.x, at.y, at.z) == SIMD3(-7, 12, 28))
+            #expect(field[26 * 48 + 14].w == -5)
+            let px = try readPrivateRGBA16F(device: device, queue: queue, tex: output)[40 * Self.width + 48]
+            for (index, radiance) in [Float(3), 1.5, 0.75].enumerated() {
+                #expect(abs(px[index] - RuneLightCPU.resolveChannel(radiance, mode: mode.mode)) < 0.01)
+            }
+            #expect(px.w == 1)
+        }
+
+        let glass = try GlassRenderer(device: device, pixelFormat: .rgba16Float)
+        let slab = Glass.rounded(8, 8, 80, 64, radius: 0)
+            .thickness(10).bevel(1).gap(0).dome(0).ior(1.5).dispersion(0).frost(0.5).tint(.zero).rimGlow(0)
+        var slabs = [Glass](repeating: slab.presence(0), count: 11)
+        slabs.append(slab)
+        let lamp = GlassLight(pos: SIMD4(48.5, 40.5, 20, 5), color: SIMD4(6, 0, 0, 0))
+        var lights = [GlassLight](repeating: lamp, count: 40)
+        lights[32].color.y = 250
+        lights[39].color.z = 250
+        let settings = GlassSettings(env: 0, shadow: 0, shadowOffset: .zero, shadowBlur: 1, caustic: 0)
+        func draw(_ lamps: [GlassLight]) throws -> SIMD4<Float> {
+            let cmd = try #require(queue.makeCommandBuffer())
+            try glass.render(commandBuffer: cmd, glass: slabs, lights: lamps, settings: settings,
+                             backdrop: clear, fluence: clear, target: output)
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            try #require(cmd.status == .completed)
+            return try readPrivateRGBA16F(device: device, queue: queue, tex: output)[40 * Self.width + 48]
+        }
+        let all = try draw(lights) * 255
+        #expect(glass.glassCapacity == 16 && glass.lightCapacity == 64)
+        #expect((144...160).contains(all.x))
+        #expect((150...166).contains(all.y) && (150...166).contains(all.z))
+        let retained = glass.resourceIdentities
+        let none = try draw([])
+        #expect(none.x == 0 && none.y == 0 && none.z == 0)
+        #expect(retained.glass == glass.resourceIdentities.glass)
+        #expect(retained.lights == glass.resourceIdentities.lights)
+        #expect(retained.pyramid == glass.resourceIdentities.pyramid)
+    }
+}
+#endif

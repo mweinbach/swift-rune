@@ -58,16 +58,20 @@ public enum HostKeyModifierState {
         public static let capsLock: UInt32 = 32
         public static let numLock: UInt32 = 64
         public static let scrollLock: UInt32 = 128
+        public static let hyper: UInt32 = 256
+        public static let xkbMeta: UInt32 = 512
     }
 
     /// `RuneLinuxEvent.modifiers` → `KeyModifierState` (`xkb/state.rs` lock / LevelThree flags).
-    /// SDL2 exposes no XKB virtual modifiers, so Hyper and XKB Meta stay `false` on this host.
+    /// Native XKB events carry the virtual modifier bits when the layout provides them.
     public static func linux(_ bits: UInt32) -> KeyModifierState {
         KeyModifierState()
             .withCapsLock(bits & LinuxBits.capsLock != 0)
             .withNumLock(bits & LinuxBits.numLock != 0)
             .withScrollLock(bits & LinuxBits.scrollLock != 0)
             .withAltGraph(bits & LinuxBits.altGr != 0)
+            .withHyper(bits & LinuxBits.hyper != 0)
+            .withXkbMeta(bits & LinuxBits.xkbMeta != 0)
     }
 
     // MARK: XKB (Wayland / layer-shell keymaps)

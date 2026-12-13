@@ -34,8 +34,9 @@ struct FlightsAndOneSnapProofParityTests {
                 .child(text("hello").key("src-text").absolute(x: 240, y: 220).size(44, 16))
             if s.showNowhere {
                 root = root.child(
-                    row().child(text("hello"))
-                        .key("nowhere")
+                    // Only a stale launch could animate this insertion.
+                    row().child(text("hello").transition(.none))
+                        .key("nowhere").transition(.none)
                         .bg(targetColor)
                         .absolute(x: 20, y: 40)
                         .size(120, 36)
@@ -112,6 +113,7 @@ struct FlightsAndOneSnapProofParityTests {
         let airScene = rt.frame(at: 0.12)
         #expect(rt.isAnimating)
         #expect(rt.launchedFlightIds.count == 1, "one flight in the air at dst-launch")
+        #expect(rt.flightLaunches?.holdsPlaceholder == false, "A label owns no placeholder fade")
 
         let mid = rt.element(byKey: "dst-launch")
         #expect(mid != nil)

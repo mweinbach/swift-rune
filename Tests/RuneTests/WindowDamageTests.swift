@@ -89,6 +89,19 @@ struct WindowDamageTests {
             #expect(a.rgba == b.rgba)
             #expect(rune_gl_last_frame_damage(partial.handle) == (wholeForced ? -1 : damage))
             #expect(rune_gl_last_frame_damage(full.handle) == -1)
+            #expect(full.presentedDamageRects() == nil)
+            if wholeForced || damage < 0 {
+                #expect(partial.presentedDamageRects() == nil)
+            } else {
+                let shown = try #require(partial.presentedDamageRects())
+                #expect(shown.count == Int(damage))
+                let bounds = try #require(rune_gl_last_damage_rects(partial.handle))
+                for (index, rect) in shown.enumerated() {
+                    let box = bounds.advanced(by: 4 * index)
+                    #expect(rect.x == UInt32(box[0]) && rect.y == UInt32(box[1]))
+                    #expect(rect.x + rect.z == UInt32(box[2]) && rect.y + rect.w == UInt32(box[3]))
+                }
+            }
         }
         let instances: [RenderInstance] = (0..<300).map { i in
             let x = Float(4 + (i % 12) * 15)

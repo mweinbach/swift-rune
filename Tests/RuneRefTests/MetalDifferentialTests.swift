@@ -490,12 +490,14 @@ struct MetalDifferentialTests {
                 atlasWidth: atlasWidth
             )
             let first = UInt32(scene.primitives.count + 1)
+            scene.primitives.reserveCapacity(scene.primitives.count + shaped.glyphs.count)
+            let sourcePrefix = "text/\(seed)/byte-"
             for (n, q) in shaped.glyphs.enumerated() {
                 let u0 = q.uv.x * Float(atlas.width)
                 let v0 = q.uv.y * Float(atlas.height)
                 scene.primitives.append(OraclePrimitive(
                     node: first + UInt32(n),
-                    source: "text/\(seed)/glyph-\(n)",
+                    source: sourcePrefix + String(q.utf8Offset),
                     rect: [q.rect.x + 2.0, q.rect.y + 2.0, q.rect.z, q.rect.w],
                     radii: [0, 0, 0, 0],
                     fill: [0.7, 0.6, 0.5, 0.8],

@@ -73,6 +73,14 @@ public struct TreeRow: Sendable, Equatable {
         return copy
     }
 
+    public func multi(_ on: Bool) -> TreeRow {
+        var copy = self
+        copy.multi = on
+        return copy
+    }
+
+    public var isMulti: Bool { multi }
+
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id.utf8.elementsEqual(rhs.id.utf8) && lhs.depth == rhs.depth &&
             lhs.expanded == rhs.expanded && lhs.selected == rhs.selected && lhs.cursor == rhs.cursor &&
@@ -109,6 +117,7 @@ public struct TreeModel<T: Sendable>: Sendable {
         let version = UUID()
         var rows: [Int] = []
         var rowOf: [Int] = []
+        var siblingPositions: [(position: Int, count: Int)] = []
     }
 
     private final class CacheBox: @unchecked Sendable {
@@ -131,38 +140,16 @@ public struct TreeModel<T: Sendable>: Sendable {
         }
     }
 
-    private enum TypeAhead: Sendable {
-        case idle
-        case typing(prefix: String, at: Double)
-
-        mutating func step(_ text: String, now: Double) -> String {
-            let paused: Bool = switch self {
-            case .typing(_, let at): now - at > TreeModel.typePause
-            case .idle: true
-            }
-            var prefix: String = switch self {
-            case .typing(let prev, _) where !paused: prev
-            default: ""
-            }
-            prefix.append(text.lowercased())
-            self = .typing(prefix: prefix, at: now)
-            return prefix
-        }
-    }
-
-    /// Seconds of pause after which typing starts a new type-select prefix (AppKit default).
-    private static var typePause: Double { 1.0 }
-
     private var nodes: [Node] = []
     private var index: [KitSourceKey: Int] = [:]
     private var roots: [Int] = []
-    private var cursorIndex: Int?
+    public private(set) var cursorIndex: Int?
     private var anchorIndex: Int?
     private var selectedIndices: Set<Int> = []
     private var multi: Bool = false
     private var activeFilter: Filter?
     private var cache = CacheBox()
-    private var typeAhead: TypeAhead = .idle
+    public var typeAhead: TypeAhead = .idle
     public var key: String = "tree"
     public var viewport: Float = 0.0
     public var rowHeight: Float = 24.0
@@ -255,6 +242,27 @@ public struct TreeModel<T: Sendable>: Sendable {
 
     public var count: Int { nodes.count }
     public var isEmpty: Bool { nodes.isEmpty }
+
+    public var isMulti: Bool { multi }
+    public mutating func setMulti(_ enabled: Bool) { multi = enabled }
+    public mutating func setKey(_ value: String) { key = value }
+    public mutating func updateViewport(height: Float, rowHeight: Float, tx: inout Tx) {
+        if viewport == height && self.rowHeight == rowHeight { tx.liveOnly() }
+        viewport = height
+        self.rowHeight = rowHeight
+    }
+
+    public func index(of id: String) -> Int? { index[KitSourceKey(id)] }
+    public func id(of index: Int) -> String? { nodes.indices.contains(index) ? nodes[index].id : nil }
+    public func open(_ index: Int) -> Bool { nodes.indices.contains(index) && isOpen(index) }
+
+    /// Strict ancestry ignores filtering and expansion, including when
+    /// validating a drop on a descendant of a collapsed node.
+    public func isDescendant(_ ancestorID: String, _ candidateID: String) -> Bool {
+        guard let ancestor = index[KitSourceKey(ancestorID)],
+              let candidate = index[KitSourceKey(candidateID)] else { return false }
+        return isUnder(candidate, ancestor: ancestor)
+    }
 
     public func contains(_ id: String) -> Bool {
         index[KitSourceKey(id)] != nil
@@ -518,7 +526,9 @@ public struct TreeModel<T: Sendable>: Sendable {
             selectRange(to: id)
             return false
         }
-        if multi && mods.primaryCommand {
+        // Scripted and remote events can set Rune's logical Command without
+        // the platform's physical modifier. A system Logo key stays distinct.
+        if multi && (mods.primaryCommand || (mods.cmd && !mods.logo)) {
             if !selectedIndices.insert(i).inserted { selectedIndices.remove(i) }
             cursorIndex = i
             anchorIndex = i
@@ -530,7 +540,7 @@ public struct TreeModel<T: Sendable>: Sendable {
 
     /// Clicks `id` and, when it is a plain click on an openable row, toggles it and returns its
     /// new expanded state (`TreeMeta::click_row`).
-    internal mutating func clickRow(_ id: String, openable: Bool, mods: Mods) -> Bool? {
+    public mutating func clickRow(_ id: String, openable: Bool, mods: Mods) -> Bool? {
         let plain = click(id, mods: mods)
         if openable && plain {
             toggle(id)
@@ -597,14 +607,24 @@ public struct TreeModel<T: Sendable>: Sendable {
     private func visibleRows() -> Visible {
         cache.getOrBuild {
             var v = Visible(rows: [], rowOf: [Int](repeating: Int.max, count: nodes.count))
-            var stack: [Int] = Array(roots.reversed())
-            while let i = stack.popLast() {
-                if !isShown(i) { continue }
+            // Cache positions alongside the preorder. Re-scanning the siblings
+            // for every mounted cell makes a wide flat tree quadratic.
+            var stack: [(node: Int, position: Int, count: Int)] = []
+            func push(_ siblings: [Int]) {
+                let count = activeFilter == nil ? siblings.count : siblings.reduce(0) { $0 + (isShown($1) ? 1 : 0) }
+                var position = count
+                for index in siblings.reversed() where isShown(index) {
+                    stack.append((index, position, count))
+                    position -= 1
+                }
+            }
+            push(roots)
+            while let next = stack.popLast() {
+                let i = next.node
                 v.rowOf[i] = v.rows.count
                 v.rows.append(i)
-                if isOpen(i) {
-                    stack.append(contentsOf: nodes[i].children.reversed())
-                }
+                v.siblingPositions.append((next.position, next.count))
+                if isOpen(i) { push(nodes[i].children) }
             }
             return v
         }
@@ -646,6 +666,11 @@ public struct TreeModel<T: Sendable>: Sendable {
         return r == Int.max ? nil : r
     }
 
+    public func siblingPosition(at row: Int) -> (position: Int, count: Int)? {
+        let positions = visibleRows().siblingPositions
+        return positions.indices.contains(row) ? positions[row] : nil
+    }
+
     public func row(at row: Int) -> (data: T, row: TreeRow)? {
         let rows = visibleRows().rows
         guard row >= 0 && row < rows.count else { return nil }
@@ -681,95 +706,53 @@ public struct TreeModel<T: Sendable>: Sendable {
         clock: Double? = nil,
         keyRepeat: Bool = false
     ) -> TreeKey {
-        let m = ev.mods
-        let selectAll = multi && m.primaryAlone && (ev.key == .command("a") || (m.primaryCommand && ev.isCommand("a")))
-        if !selectAll && (m.cmd || m.ctrl || m.alt || m.logo) {
-            return .ignored
-        }
+        handleKey(ev, label: label, tx: &tx, clock: clock, keyRepeat: keyRepeat,
+                  revealScope: key, revealKey: { $0 })
+    }
+
+    // Headless rows have scoped item keys. Resolve those here, before the
+    // reveal action is queued, so a large jump can mount the target row.
+    internal mutating func handleKey(
+        _ ev: KeyEvent,
+        label: (T) -> String,
+        tx: inout Tx,
+        clock: Double? = nil,
+        keyRepeat: Bool = false,
+        revealScope: String,
+        revealKey: (String) -> String
+    ) -> TreeKey {
         let vis = visibleRows()
-        let len = vis.rows.count
-        if len == 0 {
-            return .ignored
+        let at = cursorIndex.map { vis.rowOf[$0] }.flatMap { $0 == Int.max ? nil : $0 }
+        let page = KitListNav.pageSize(viewport: viewport, rowHeight: rowHeight)
+        let action = decodeTreeKey(ev, len: vis.rows.count, cursor: at, page: page, multi: multi, rtl: rtl) { r in
+            let i = vis.rows[r]
+            let parent = nodes[i].parent.map { vis.rowOf[$0] }.flatMap { $0 == Int.max ? nil : $0 }
+            return TreeNodeState(isBranch: isOpenable(i), expanded: isOpen(i),
+                                 hasVisibleChildren: hasShownChild(i), parentRow: parent)
         }
-        if selectAll {
+        switch action {
+        case .ignored: return .ignored
+        case .consume: return .handled
+        case .selectAll:
             selectedIndices.formUnion(vis.rows)
             return .handled
-        }
-        let at: Int? = cursorIndex.flatMap { c in
-            let r = vis.rowOf[c]
-            return r == Int.max ? nil : r
-        }
-        let rh = max(1.0, rowHeight)
-        let page = max(1, Int((viewport / rh).rounded(.down)) - 1)
-
-        let logicalKey: Key = switch (ev.key, rtl) {
-        case (.arrowLeft, true): .arrowRight
-        case (.arrowRight, true): .arrowLeft
-        default: ev.key
-        }
-
-        let target: Int?
-        switch logicalKey {
-        case .arrowUp:
-            target = at.map { max(0, $0 - 1) } ?? (len - 1)
-        case .arrowDown:
-            target = at.map { min(len - 1, $0 + 1) } ?? 0
-        case .home:
-            target = 0
-        case .end:
-            target = len - 1
-        case .pageUp:
-            target = at.map { max(0, $0 - page) } ?? 0
-        case .pageDown:
-            target = at.map { min(len - 1, $0 + page) } ?? 0
-        case .arrowRight where m.shift, .arrowLeft where m.shift:
-            target = nil
-        case .arrowRight:
-            guard let r = at else { return go(row: 0, extend: false, tx: &tx) }
-            let i = vis.rows[r]
-            if !isOpenable(i) {
-                return .handled
-            }
-            if !isOpen(i) {
-                setOpen(i, true)
-                return .handled
-            }
-            if !hasShownChild(i) {
-                return .handled
-            }
-            target = min(len - 1, r + 1)
-        case .arrowLeft:
-            guard let r = at else { return go(row: 0, extend: false, tx: &tx) }
-            let i = vis.rows[r]
-            if isOpenable(i) && isOpen(i) {
-                setOpen(i, false)
-                return .handled
-            }
-            if let p = nodes[i].parent {
-                let pr = vis.rowOf[p]
-                target = pr == Int.max ? nil : pr
-                if target == nil { return .handled }
-            } else {
-                return .handled
-            }
-        case .enter, .space:
-            return activate(at: at, keyRepeat: keyRepeat || tx.keyRepeat())
-        case .text(let t) where t == " ":
-            return activate(at: at, keyRepeat: keyRepeat || tx.keyRepeat())
-        case .text(let t) where !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-            let prefix = typeAhead.step(t, now: clock ?? tx.clock)
+        case .activate(let row):
+            return activate(at: row, keyRepeat: keyRepeat || tx.keyRepeat())
+        case .move(let row, let extend):
+            return go(row: row, extend: extend, tx: &tx, scope: revealScope, itemKey: revealKey)
+        case .expand(let row):
+            setOpen(vis.rows[row], true)
+            return .handled
+        case .collapse(let row):
+            setOpen(vis.rows[row], false)
+            return .handled
+        case .typeAhead(let text):
+            let prefix = typeAhead.step(text, now: clock ?? tx.clock)
             if let r = typeSelect(prefix: prefix, label: label) {
-                return go(row: r, extend: false, tx: &tx)
+                return go(row: r, extend: false, tx: &tx, scope: revealScope, itemKey: revealKey)
             }
             return .handled
-        default:
-            target = nil
         }
-
-        if let target {
-            return go(row: target, extend: m.shift, tx: &tx)
-        }
-        return .ignored
     }
 
     private mutating func activate(at: Int?, keyRepeat: Bool) -> TreeKey {
@@ -785,11 +768,13 @@ public struct TreeModel<T: Sendable>: Sendable {
         return .open(nodes[i].id)
     }
 
-    private mutating func go(row: Int, extend: Bool, tx: inout Tx) -> TreeKey {
+    private mutating func go(
+        row: Int, extend: Bool, tx: inout Tx, scope: String, itemKey: (String) -> String
+    ) -> TreeKey {
         let vis = visibleRows()
         let i = vis.rows[row]
         moveTo(i, extend: extend)
-        tx.scrollIntoViewIn(key, nodes[i].id)
+        tx.scrollIntoViewIn(scope, itemKey(nodes[i].id))
         return .handled
     }
 
@@ -821,55 +806,7 @@ internal func kitTypeSelect(
     len: Int,
     labelAt: (Int) -> String
 ) -> Int? {
-    guard len > 0, let first = prefix.unicodeScalars.first else { return nil }
-    let cycle = prefix.unicodeScalars.allSatisfy { $0 == first }
-    let needle: Substring = if cycle {
-        prefix[..<prefix.unicodeScalars.index(after: prefix.unicodeScalars.startIndex)]
-    } else {
-        prefix[...]
-    }
-    let start: Int = switch at {
-    case .some(let r) where cycle: r + 1
-    case .some(let r): r
-    case .none: 0
-    }
-    let needleIsASCII = needle.utf8.allSatisfy { $0 < 0x80 }
-    var needleLower: String? = nil
-    @inline(__always)
-    func foldASCII(_ b: UInt8) -> UInt8 {
-        (b >= 65 && b <= 90) ? (b &+ 32) : b
-    }
-    // ASCII folds byte for byte, so a scan never lowercases a label; only a non-ASCII pair does.
-    for k in 0..<len {
-        let r = (start + k) % len
-        let l = labelAt(r)
-        if needleIsASCII && l.utf8.allSatisfy({ $0 < 0x80 }) {
-            let lUTF8 = l.utf8
-            let nUTF8 = needle.utf8
-            if lUTF8.count >= nUTF8.count {
-                var li = lUTF8.startIndex
-                var ni = nUTF8.startIndex
-                var matched = true
-                while ni < nUTF8.endIndex {
-                    if foldASCII(lUTF8[li]) != foldASCII(nUTF8[ni]) {
-                        matched = false
-                        break
-                    }
-                    lUTF8.formIndex(after: &li)
-                    nUTF8.formIndex(after: &ni)
-                }
-                if matched { return r }
-            }
-        } else {
-            let target = needleLower ?? {
-                let lowered = needle.lowercased()
-                needleLower = lowered
-                return lowered
-            }()
-            if l.lowercased().utf8.starts(with: target.utf8) {
-                return r
-            }
-        }
-    }
-    return nil
+    KitListNav.matchingIndex(
+        prefix: KitListNav.lowercase(prefix), at: at, len: len, labelAt: labelAt, isDisabled: { _ in false }
+    )
 }

@@ -347,8 +347,10 @@ extension PlaygroundHost {
     ) -> [PlaygroundMatrixTile] {
         let targetStories: [PlaygroundStory<State>]
         if let storyPaths {
-            let filterSet = Set(storyPaths)
-            targetStories = stories.filter { filterSet.contains($0.path) || filterSet.contains($0.slug) }
+            let filterSet = Set(storyPaths.map { TextUTF8Key($0) })
+            targetStories = stories.filter {
+                filterSet.contains(TextUTF8Key($0.path)) || filterSet.contains(TextUTF8Key($0.slug))
+            }
         } else {
             targetStories = stories
         }
@@ -375,6 +377,7 @@ extension PlaygroundHost {
                                         return dir == .ltr ? built : built.dir(dir)
                                     }
                                 )
+                                rt.motionNeedsCause = true
                                 rt.applyCapturePresets()
                                 rt.reducedMotion = rm
                                 if abs(scale - 1.0) > 0.001 {
@@ -444,12 +447,15 @@ extension PlaygroundHost {
     public func replaceStories(prefix: String, with updated: [PlaygroundStory<State>]) -> Self {
         let normalizedPrefix = prefix.hasSuffix("/") ? prefix : (prefix.isEmpty ? "" : prefix + "/")
         if !normalizedPrefix.isEmpty {
-            stories.removeAll { $0.path.hasPrefix(normalizedPrefix) || $0.path == prefix }
-            liveSpec.orderedPages.removeAll { $0.path.hasPrefix(normalizedPrefix) || $0.path == prefix }
+            func matches(_ path: String) -> Bool {
+                path.utf8.starts(with: normalizedPrefix.utf8) || TextUTF8Key.equalBytes(path, prefix)
+            }
+            stories.removeAll { matches($0.path) }
+            liveSpec.orderedPages.removeAll { matches($0.path) }
         }
         for s in updated {
-            stories.removeAll { $0.path == s.path }
-            liveSpec.orderedPages.removeAll { $0.path == s.path }
+            stories.removeAll { TextUTF8Key.equalBytes($0.path, s.path) }
+            liveSpec.orderedPages.removeAll { TextUTF8Key.equalBytes($0.path, s.path) }
             _ = story(s)
         }
         return self

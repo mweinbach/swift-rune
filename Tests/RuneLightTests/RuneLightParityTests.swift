@@ -395,6 +395,26 @@ struct RuneLightParityTests {
         #expect(inside.x > 0.01 && inside.y > 0.01)
     }
 
+    @Test("Resizing preserves live pipelines and uniforms and only reallocates size-dependent targets")
+    func resizeKeepsDeviceResources() throws {
+        guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
+        let renderer = try LightRenderer(device: device, width: 64, height: 64, outputFormat: .rgba16Float)
+        let pipeline = renderer.compositePipeline
+        let initial = renderer.resourceIdentities
+        try renderer.resize(width: 64, height: 64)
+        #expect(initial.gb0 == renderer.resourceIdentities.gb0)
+        try renderer.resize(width: 257, height: 125)
+        let resized = renderer.resourceIdentities
+        #expect(renderer.compositePipeline === pipeline)
+        #expect(initial.gb0 != resized.gb0)
+        #expect(initial.vis != resized.vis)
+        #expect(initial.frame == resized.frame)
+        #expect(initial.light == resized.light)
+        #expect(initial.prim == resized.prim)
+        #expect(renderer.fieldSize.0 == 129 && renderer.fieldSize.1 == 63)
+        #expect(renderer.giSize.0 == 48 && renderer.giSize.1 == 16)
+    }
+
     @Test("Steady frames reuse render targets, uniform buffers, and glass pyramid without allocation")
     func steadyFrameReusesTargetsAndBuffers() throws {
         guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }

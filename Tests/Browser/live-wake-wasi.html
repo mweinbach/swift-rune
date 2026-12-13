@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI live publications and delayed poll</title>
+<style>*{margin:0} #host{width:160px;height:40px} canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const reader = new OffscreenCanvas(160,40).getContext('2d', {willReadFrequently:true});
+reader.imageSmoothingEnabled = false;
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'live-wake'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory: null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    if (!api.rune_web_live_pending) throw Error('Missing live wake export');
+    const probes = [], samples = [], times = [];
+    let observedPoll = false;
+    const observed = {...api,
+        rune_web_live_pending() {
+            const pending = api.rune_web_live_pending();
+            if (observedPoll) probes.push(pending);
+            return pending;
+        },
+        rune_web_scene(now, force) {
+            if (observedPoll) times.push(now);
+            return api.rune_web_scene(now,force);
+        },
+        rune_web_scene_result(success) {
+            if (success) {
+                reader.drawImage(canvas, 0,0,160,40);
+                const row = reader.getImageData(0,3,160,1).data;
+                const i = row.findIndex((value,index) => index % 4 === 0 && value > 128);
+                samples.push(i === -1 ? -1 : i/4);
+            }
+            api.rune_web_scene_result(success);
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports:observed}, {backend:'webgl2'});
+    await app.ready;
+    const deadline = performance.now() + 45000;
+    while (!samples.length && performance.now() < deadline) await frame();
+    if (samples.at(-1) !== 0) throw Error('Initial sprite '+JSON.stringify(samples));
+    samples.length = 0;
+    observedPoll = true;
+    const box = canvas.getBoundingClientRect();
+    for (const type of ['pointerdown', 'pointerup']) canvas.dispatchEvent(new PointerEvent(type, {
+        pointerId:1, isPrimary:true, pointerType:'mouse', button:0, buttons:type === 'pointerdown' ? 1 : 0,
+        bubbles:true, cancelable:true, clientX:box.left+box.width*0.75, clientY:box.top+box.height/2
+    }));
+    while (samples.at(-1) !== 40 && performance.now() < deadline) await frame();
+    const settled = times.length;
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const stats = {samples,times,probes};
+    if (samples.join() !== '8,16,24,32,40' || probes.join() !== '0,0,0,0,0' ||
+        times.length !== settled || times.length !== 5)
+        throw Error('A publication was lost, repeated, or triggered a redundant wake '+JSON.stringify(stats));
+    result.textContent = 'PASS '+JSON.stringify(stats);
+} catch (error) { result.textContent = 'FAIL '+error.stack; }
+finally { app?.dispose(); }
+</script>

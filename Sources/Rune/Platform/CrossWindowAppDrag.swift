@@ -26,7 +26,7 @@ public struct CrossWindowAppDragDelivery: Sendable, Equatable {
     /// `runtime` and reports whether it took the drag and needs a redraw.
     internal static func deliver<State>(to runtime: Runtime<State>, screenX: Int32, screenY: Int32,
                                         release: Bool, at now: Double) -> CrossWindowAppDragDelivery {
-        let hadHover = runtime.hasAppDragHover
+        let hadHover = runtime.hasAppDragHover || runtime.appDragPreviewRect() != nil
         let took = runtime.deliverCrossWindowAppDrag(screenX: screenX, screenY: screenY, release: release, at: now)
         return CrossWindowAppDragDelivery(took: took, needsRedraw: took || hadHover)
     }

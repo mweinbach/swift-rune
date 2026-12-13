@@ -55,7 +55,11 @@ public struct FireSimPipelines: @unchecked Sendable {
     public let project: MTLComputePipelineState
     public let advect: MTLComputePipelineState
 
-    public init(device: MTLDevice, library: MTLLibrary? = nil) throws {
+    private static let names = ["curl", "forces", "divergence", "jacobi", "project", "advect"]
+    public static var count: Int { names.count }
+
+    public init(device: MTLDevice, library: MTLLibrary? = nil,
+                pipelineCache: MetalPipelineCache? = nil) throws {
         let lib: MTLLibrary
         if let library {
             lib = library
@@ -64,14 +68,19 @@ public struct FireSimPipelines: @unchecked Sendable {
                 named: "fx_firesim",
                 source: RuneFXShaders.fireSimShader,
                 requiredFunction: "fx_firesim_step_kernel",
-                bundle: .module,
+                bundle: RuneFXShaders.resourceBundle,
                 on: device
             )
         }
-        let names = ["curl", "forces", "divergence", "jacobi", "project", "advect"]
-        let states = try FxMetalCompiler.compile(names) { name in
+        let states = try FxMetalCompiler.compile(Self.names) { name in
             guard let fn = lib.makeFunction(name: name) else {
                 throw FxRendererError.shaderCompileFailed("Missing firesim kernel '\(name)'")
+            }
+            if let pipelineCache {
+                let descriptor = MTLComputePipelineDescriptor()
+                descriptor.computeFunction = fn
+                descriptor.label = name
+                return try pipelineCache.makeComputePipelineState(descriptor: descriptor)
             }
             return try device.makeComputePipelineState(function: fn)
         }
@@ -96,7 +105,7 @@ public struct FireSimKey: Sendable, Equatable, Hashable {
     }
 }
 
-/// Which fire a grid serves: matched by `(seed, style, size)` and claimed once per frame.
+/// Which fire a grid serves: the key also records the allocated dimensions.
 public struct FireSimClaim: Sendable, Equatable {
     public var key: FireSimKey
     public var origin: SIMD2<Float>
@@ -108,9 +117,9 @@ public struct FireSimClaim: Sendable, Equatable {
         self.usedFrame = usedFrame
     }
 
-    /// A grid whose fire wasn't drawn last frame is expired.
+    /// Brief occlusion keeps the grid warm for eight missed frames.
     public func isAlive(at frame: UInt64) -> Bool {
-        usedFrame + 1 >= frame
+        frame <= usedFrame || frame - usedFrame <= 1 + FireSim.gridGraceFrames
     }
 }
 
@@ -133,8 +142,18 @@ public enum FireSimStart: Sendable, Equatable {
 
 /// Planned simulation steps for one grid in the current frame.
 public struct FireSimPlan: Sendable, Equatable {
-    public let steps: Int
-    public let start: FireSimStart
+    let batch: FireSimClock.Batch
+    let frozen: Bool
+    public var steps: Int { batch.steps }
+    public var start: FireSimStart { batch.start }
+    public var warmupRemaining: Int { batch.next.remaining }
+
+    /// The simulation time supplied to the shader for a zero-based step.
+    public func time(atStep k: Int) -> Float {
+        precondition((0..<steps).contains(k))
+        return batch.stepTime(k)
+    }
+
     public let kernelParams: FireSimKernelParams
     public let uniform: FireSimUniform
     public let gridSize: SIMD2<UInt32>
@@ -157,7 +176,26 @@ private final class FireSimGrid: @unchecked Sendable {
     let scalars: [MTLTexture]
     #endif
     var currentIndex: Int = 0
-    var simTime: Float? = nil
+    var clock = FireSimClock()
+    var refine: FireSimGrid?
+    var desired: SIMD2<UInt32> = .zero
+    var settledFrames = 0
+    var isWarming: Bool {
+        if case .planned(let p) = phase, p.start.isReset || p.warmupRemaining > 0 { return true }
+        return clock.remaining > 0
+    }
+    var isPlanned: Bool {
+        if case .planned = phase { return true }
+        return false
+    }
+    var finalGrid: FireSimGrid {
+        if let refine, case .planned(let p) = refine.phase, p.warmupRemaining == 0 { return refine }
+        return self
+    }
+    var finalIndex: Int {
+        if case .planned(let p) = phase { return currentIndex ^ (p.steps & 1) }
+        return currentIndex
+    }
     var phase: FireSimPhase = .idle
 
     #if canImport(Metal)
@@ -191,6 +229,13 @@ public final class FireSim: @unchecked Sendable {
     public static let jacobiIterations: Int = 14
     public static let maxSteps: Int = 4
     public static let warmupSeconds: Float = 1.2
+    public static let warmupSteps = 72
+    public static let warmupStepsPerFrame = 6
+    public static let gridGraceFrames: UInt64 = 8
+    public static let refineStableFrames = 12
+    public private(set) var syncWarmup = false
+    private var warmupBudget: Int { syncWarmup ? Self.warmupSteps : Self.warmupStepsPerFrame }
+    public func setSyncWarmup(_ enabled: Bool) { syncWarmup = enabled }
     public static let maxSlots: Int = 80
     public static let slotStride: Int = 256
 
@@ -214,36 +259,30 @@ public final class FireSim: @unchecked Sendable {
     }
 
     public var pending: Bool {
-        grids.contains {
-            if case .planned = $0.phase { return true }
+        grids.contains { $0.isPlanned || $0.refine?.isPlanned == true }
+    }
+
+    /// Only visible layers keep an event-driven renderer awake.
+    public var warmingUp: Bool {
+        grids.contains { $0.claim.usedFrame == frame && ($0.isWarming || $0.refine?.isWarming == true) }
+    }
+
+    public func beginFrame() {
+        frame &+= 1
+        let f = frame
+        grids.removeAll { grid in
+            guard grid.claim.isAlive(at: f) else { return true }
+            grid.phase = .idle
+            grid.refine?.phase = .idle
             return false
         }
     }
 
-    /// Advance to a new frame, dropping grids not claimed in the previous frame.
-    public func beginFrame() {
-        frame += 1
-        let f = frame
-        grids.removeAll { !$0.claim.isAlive(at: f) }
-        for g in grids {
-            g.phase = .idle
-        }
-    }
-
-    /// Compute `(steps, start)` for a grid last stepped to `prev` (`nil` if never) to reach `target`.
+    /// The stateless convenience API returns the full synchronous schedule. The
+    /// frame planner carries its clock between calls and budgets six warmup steps.
     public static func schedule(prev: Float?, target: Float, frozen: Bool) -> (steps: Int, start: FireSimStart) {
-        if let t = prev {
-            if frozen {
-                return (0, .continue(t0: t))
-            }
-            if target >= t - 1e-4 {
-                let due = Int(floor((target - t) / dt + 1e-3))
-                let steps = min(max(due, 0), maxSteps)
-                return (steps, .continue(t0: target - Float(steps) * dt))
-            }
-        }
-        let steps = min(Int((warmupSeconds / dt).rounded()), maxSlots)
-        return (steps, .reset(t0: target - Float(steps) * dt))
+        let batch = FireSimClock(time: prev, target: prev).schedule(target, frozen: frozen, budget: warmupSteps)
+        return (batch.steps, batch.start)
     }
 
     /// Pick the nearest unclaimed grid matching `key` to `origin`.
@@ -275,136 +314,209 @@ public final class FireSim: @unchecked Sendable {
         domain: FxRect,
         frozen: Bool = false
     ) -> (gridIndex: Int, extent: SIMD2<Float>) {
-        let area = max(domain.w * domain.h, 1.0)
-        let cell = min(max(sqrt(area / 16_000.0), 1.0), 3.0)
-        let nx = max(UInt32(ceil(domain.w / cell)), 8)
-        let ny = max(UInt32(ceil(domain.h / cell)), 8)
-        let size = SIMD2<UInt32>(nx, ny)
-        let styleCode: UInt32 = {
-            switch params.style {
-            case .top: return 0
-            case .border: return 1
-            case .heat: return 2
-            case .embers: return 3
-            }
-        }()
-        let key = FireSimKey(seed: layer.seed, style: styleCode, width: nx, height: ny)
-        let origin = SIMD2<Float>(domain.x, domain.y)
+        let placed = place(layer: layer, params: params, domain: domain, frozen: frozen)
+        return (placed.index, placed.extent)
+    }
+
+    private func makeGrid(key: FireSimKey, origin: SIMD2<Float>) -> FireSimGrid {
+        let size = SIMD2(key.width, key.height)
         let claim = FireSimClaim(key: key, origin: origin, usedFrame: frame)
+        #if canImport(Metal)
+        let (textures, scalars) = allocateResources(size: size)
+        let grid = FireSimGrid(claim: claim, size: size, textures: textures, scalars: scalars)
+        #else
+        let grid = FireSimGrid(claim: claim, size: size)
+        #endif
+        nextGridID &+= 1
+        grid.id = nextGridID
+        return grid
+    }
 
-        let idx: Int
-        if let found = Self.pickGrid(claims: grids.map(\.claim), key: key, origin: origin, frame: frame) {
-            idx = found
-            grids[idx].claim = claim
-        } else {
-            #if canImport(Metal)
-            let (textures, scalars) = allocateResources(size: size)
-            grids.append(FireSimGrid(
-                claim: claim,
-                size: size,
-                textures: textures,
-                scalars: scalars
-            ))
-            #else
-            grids.append(FireSimGrid(claim: claim, size: size))
-            #endif
-            idx = grids.count - 1
-            nextGridID &+= 1
-            grids[idx].id = nextGridID
+    private func pick(key: FireSimKey, origin: SIMD2<Float>, domain: FxRect,
+                      desired: FireGridLayout, frozen: Bool) -> (Int, FireGridLayout)? {
+        var best: (index: Int, layout: FireGridLayout)?
+        var distance = Float.infinity
+        for (index, grid) in grids.enumerated() {
+            let c = grid.claim
+            guard c.key.seed == key.seed, c.key.style == key.style, c.usedFrame != frame,
+                  !frozen || grid.size == desired.size,
+                  let layout = desired.reusing(grid.size, for: domain) else { continue }
+            let d = origin - c.origin
+            let squared = d.x * d.x + d.y * d.y
+            if let other = best {
+                if squared > distance { continue }
+                if squared == distance {
+                    let exact = grid.size == desired.size
+                    let previousExact = other.layout.size == desired.size
+                    if exact != previousExact ? !exact : c.usedFrame <= grids[other.index].claim.usedFrame { continue }
+                }
+            }
+            best = (index, layout)
+            distance = squared
         }
+        return best
+    }
 
-        let g = grids[idx]
-        let (steps, start) = Self.schedule(prev: g.simTime, target: layer.time, frozen: frozen)
+    func place(layer: FxLayer, params: FireParams, domain: FxRect, frozen: Bool) -> FireGridPlacement {
+        let desired = FireGridLayout.ideal(for: domain)
+        let style: UInt32
+        switch params.style {
+        case .top: style = 0
+        case .border: style = 1
+        case .heat: style = 2
+        case .embers: style = 3
+        }
+        let key = FireSimKey(seed: layer.seed, style: style, width: desired.size.x, height: desired.size.y)
+        let origin = SIMD2(domain.x + domain.w * 0.5, domain.y + domain.h)
+        let index: Int
+        var layout: FireGridLayout
+        if let found = pick(key: key, origin: origin, domain: domain, desired: desired, frozen: frozen) {
+            (index, layout) = found
+        } else {
+            index = grids.count
+            layout = desired
+            grids.append(makeGrid(key: key, origin: origin))
+        }
+        let batch = grids[index].clock.schedule(layer.time, frozen: frozen, budget: warmupBudget)
+        if layout.size != desired.size && batch.reset {
+            grids[index] = makeGrid(key: key, origin: origin)
+            layout = desired
+        }
+        let grid = grids[index]
+        grid.claim.origin = origin
+        grid.claim.usedFrame = frame
+        if !frozen && batch.next.remaining == 0 && layout.needsRefinement(to: desired) {
+            if grid.desired != desired.size {
+                grid.desired = desired.size
+                grid.settledFrames = 0
+                grid.refine = nil
+            }
+            grid.settledFrames = min(grid.settledFrames + 1, Self.refineStableFrames)
+            if grid.settledFrames == Self.refineStableFrames && grid.refine == nil {
+                grid.refine = makeGrid(key: key, origin: origin)
+            }
+        } else {
+            grid.settledFrames = 0
+            grid.refine = nil
+        }
+        // Use only leftover steps for the replacement until it can finish in
+        // one batch. In that frame, point the draw at the replacement directly.
+        if let next = grid.refine {
+            next.claim.origin = origin
+            next.claim.usedFrame = frame
+            let all = next.clock.schedule(layer.time, frozen: false, budget: warmupBudget)
+            let topLeft = SIMD2(domain.x, domain.y)
+            if all.next.remaining == 0 {
+                grid.phase = .idle
+                next.phase = Self.phase(all, layer, params, desired, topLeft, false)
+                return FireGridPlacement(index: index, origin: topLeft, extent: desired.extent, fadeWidth: domain.w)
+            }
+            let spare = warmupBudget - batch.steps
+            if spare > 0 {
+                let partial = next.clock.schedule(layer.time, frozen: false, budget: spare)
+                next.phase = Self.phase(partial, layer, params, desired, topLeft, false)
+            }
+        }
+        let (world, fade) = layout.placement(in: domain, desired: desired)
+        grid.phase = Self.phase(batch, layer, params, layout, world, frozen)
+        return FireGridPlacement(index: index, origin: world, extent: layout.extent, fadeWidth: fade)
+    }
+
+    private static func phase(_ batch: FireSimClock.Batch, _ layer: FxLayer, _ params: FireParams,
+                              _ grid: FireGridLayout, _ origin: SIMD2<Float>, _ frozen: Bool) -> FireSimPhase {
+        guard batch.steps > 0 else { return .idle }
         let r = layer.shape.rect
         let speed = max(params.speed / 1.5, 0.05)
         let rise = min(max(params.height * 2.2, 20.0), 140.0) * sqrt(speed)
         let cooling = 1.15 * rise / max(params.height, 4.0)
-
-        if steps == 0 {
-            g.phase = .idle
-        } else {
-            let kp = FireSimKernelParams(
-                dt: Self.dt,
-                buoyancy: rise,
-                cooling: cooling,
-                smoke: max(params.smoke, 0.0) * 0.6
-            )
-            let uniform = FireSimUniform(
-                dims: SIMD4<Float>(Float(nx), Float(ny), cell, Self.dt),
-                origin: SIMD4<Float>(domain.x, domain.y, 0.0, 0.0),
-                shape: SIMD4<Float>(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, r.h * 0.5),
-                shape2: SIMD4<Float>(layer.shape.radius, Float(layer.seed % 65_536), rise, max(params.scale, 2.0)),
-                fire: SIMD4<Float>(rise * 3.0, cooling, max(params.smoke, 0.0) * 0.6, 0.25 + 0.6 * params.warp),
-                fire2: SIMD4<Float>(rise * (0.3 + 1.5 * params.swirl), speed, 1.4, 2.0)
-            )
-            g.phase = .planned(FireSimPlan(
-                steps: steps,
-                start: start,
-                kernelParams: kp,
-                uniform: uniform,
-                gridSize: size,
-                cellSize: cell
-            ))
-        }
-
-        return (idx, SIMD2<Float>(Float(nx) * cell, Float(ny) * cell))
+        let kp = FireSimKernelParams(dt: Self.dt, buoyancy: rise, cooling: cooling, smoke: max(params.smoke, 0.0) * 0.6)
+        let uniform = FireSimUniform(
+            dims: SIMD4(Float(grid.size.x), Float(grid.size.y), grid.cell, Self.dt),
+            origin: SIMD4(origin.x, origin.y, 0, 0),
+            shape: SIMD4(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, r.h * 0.5),
+            shape2: SIMD4(layer.shape.radius, Float(layer.seed % 65_536), rise, max(params.scale, 2.0)),
+            fire: SIMD4(rise * 3.0, cooling, kp.smoke, 0.25 + 0.6 * params.warp),
+            fire2: SIMD4(rise * (0.3 + 1.5 * params.swirl), speed, 1.4, 2.0)
+        )
+        return .planned(FireSimPlan(batch: batch, frozen: frozen, kernelParams: kp, uniform: uniform,
+                                    gridSize: grid.size, cellSize: grid.cell))
     }
 
     public func plannedSteps(at index: Int) -> Int {
         guard index >= 0 && index < grids.count else { return 0 }
-        if case .planned(let p) = grids[index].phase { return p.steps }
-        return 0
+        let grid = grids[index]
+        var count = 0
+        if case .planned(let p) = grid.phase { count += p.steps }
+        if case .planned(let p) = grid.refine?.phase { count += p.steps }
+        return count
     }
 
     public func simTime(at index: Int) -> Float? {
-        guard index >= 0 && index < grids.count else { return nil }
-        return grids[index].simTime
+        guard grids.indices.contains(index) else { return nil }
+        return grids[index].clock.time
     }
 
-    /// Stable across the index shifts caused by pruning at the start of a frame.
-    func gridID(at index: Int) -> UInt64 { grids[index].id }
+    /// IDs survive pruning and replacement. OpenGL keys its texture sets by these IDs.
+    package func gridID(at index: Int) -> UInt64 { grids[index].finalGrid.id }
 
-    func complete(_ plan: FireSimPlan, at index: Int) {
-        let grid = grids[index]
-        grid.currentIndex ^= plan.steps & 1
-        grid.simTime = plan.start.t0 + Float(plan.steps) * Self.dt
-        grid.phase = .stepped
+    package var activeGridIDs: Set<UInt64> {
+        var ids: Set<UInt64> = []
+        for g in grids {
+            ids.insert(g.id)
+            if let r = g.refine { ids.insert(r.id) }
+        }
+        return ids
     }
 
-    /// A driver error can leave a partially written field. Recreate the whole warmup when retried.
-    func restart(_ plan: FireSimPlan, at index: Int) {
-        let target = plan.start.t0 + Float(plan.steps) * Self.dt
-        let reset = Self.schedule(prev: nil, target: target, frozen: false)
-        let grid = grids[index]
-        grid.simTime = nil
-        grid.currentIndex = 0
-        grid.phase = .planned(FireSimPlan(steps: reset.steps, start: reset.start,
-                                          kernelParams: plan.kernelParams, uniform: plan.uniform,
-                                          gridSize: plan.gridSize, cellSize: plan.cellSize))
+    /// Complete exactly those plans that reached the backend successfully. A
+    /// partial write invalidates that grid and forces a reset before retrying.
+    private func recordPlanned(_ encode: (FireSimGrid, FireSimPlan) throws -> Void) rethrows {
+        func recordOne(_ grid: FireSimGrid) throws {
+            guard case .planned(let plan) = grid.phase else { return }
+            do {
+                try encode(grid, plan)
+                grid.currentIndex ^= plan.steps & 1
+                grid.clock = plan.batch.next
+                grid.phase = .stepped
+            } catch {
+                grid.clock = FireSimClock()
+                grid.currentIndex = 0
+                let reset = grid.clock.schedule(plan.batch.anchor, frozen: plan.frozen, budget: warmupBudget)
+                grid.phase = .planned(FireSimPlan(batch: reset, frozen: plan.frozen, kernelParams: plan.kernelParams,
+                                                  uniform: plan.uniform, gridSize: plan.gridSize, cellSize: plan.cellSize))
+                throw error
+            }
+        }
+        for i in grids.indices {
+            let grid = grids[i]
+            try recordOne(grid)
+            if let refine = grid.refine {
+                try recordOne(refine)
+                if refine.clock.time != nil && refine.clock.remaining == 0 { grids[i] = refine }
+            }
+        }
+    }
+
+    package func recordPlans(_ encode: (UInt64, FireSimPlan) throws -> Void) rethrows {
+        try recordPlanned { try encode($0.id, $1) }
     }
 
     public func phase(at index: Int) -> FireSimPhase? {
-        guard index >= 0 && index < grids.count else { return nil }
-        return grids[index].phase
+        guard grids.indices.contains(index) else { return nil }
+        return grids[index].finalGrid.phase
     }
 
     /// The ping-pong texture index (`0` or `1`) that will hold the final state for this frame.
     public func finalPingPongIndex(at index: Int) -> Int {
-        guard index >= 0 && index < grids.count else { return 0 }
-        let g = grids[index]
-        let steps: Int
-        switch g.phase {
-        case .planned(let p): steps = p.steps
-        case .idle, .stepped: steps = 0
-        }
-        return g.currentIndex ^ (steps & 1)
+        guard grids.indices.contains(index) else { return 0 }
+        return grids[index].finalGrid.finalIndex
     }
 
     #if canImport(Metal)
     /// The state texture a fire layer should sample this frame (after its planned steps).
     public func finalTexture(at index: Int) -> MTLTexture? {
         guard index >= 0 && index < grids.count else { return nil }
-        let g = grids[index]
+        let g = grids[index].finalGrid
         guard !g.textures.isEmpty else { return nil }
         return g.textures[finalPingPongIndex(at: index)]
     }
@@ -414,10 +526,7 @@ public final class FireSim: @unchecked Sendable {
     @discardableResult
     public func stepCPU() -> Bool {
         guard pending else { return false }
-        for index in grids.indices {
-            guard case .planned(let plan) = grids[index].phase else { continue }
-            complete(plan, at: index)
-        }
+        recordPlanned { _, _ in }
         return true
     }
 
@@ -438,8 +547,7 @@ public final class FireSim: @unchecked Sendable {
         encoder.label = "fx firesim"
         let tpg = MTLSize(width: 8, height: 8, depth: 1)
 
-        for g in grids {
-            guard case .planned(let plan) = g.phase else { continue }
+        recordPlanned { g, plan in
             if g.textures.count == 2 && g.scalars.count == 4 {
                 let curlTex = g.scalars[0]
                 let divTex = g.scalars[1]
@@ -452,11 +560,11 @@ public final class FireSim: @unchecked Sendable {
                 )
                 let count = min(plan.steps, Self.maxSlots)
                 for k in 0..<count {
-                    let x = g.textures[g.currentIndex]
-                    let y = g.textures[g.currentIndex ^ 1]
+                    let x = g.textures[g.currentIndex ^ (k & 1)]
+                    let y = g.textures[g.currentIndex ^ (k & 1) ^ 1]
 
                     var uniform = plan.uniform
-                    uniform.origin.z = plan.start.t0 + Float(k + 1) * Self.dt
+                    uniform.origin.z = plan.time(atStep: k)
                     uniform.origin.w = plan.start.isReset && k == 0 ? 1 : 0
                     encoder.setBytes(&uniform, length: MemoryLayout<FireSimUniform>.stride, index: 0)
 
@@ -501,13 +609,8 @@ public final class FireSim: @unchecked Sendable {
                     encoder.setTexture(y, index: 1)
                     encoder.dispatchThreadgroups(wg, threadsPerThreadgroup: tpg)
 
-                    g.currentIndex ^= 1
                 }
-            } else {
-                g.currentIndex ^= (plan.steps & 1)
             }
-            g.simTime = plan.start.t0 + Float(plan.steps) * Self.dt
-            g.phase = .stepped
         }
 
         encoder.endEncoding()
@@ -526,25 +629,19 @@ public final class FireSim: @unchecked Sendable {
         let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / w)
         let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
 
-        for g in grids {
-            guard case .planned(let plan) = g.phase else { continue }
+        recordPlanned { g, plan in
             if g.textures.count == 2 {
                 var kp = plan.kernelParams
                 let gridThreads = MTLSize(width: Int(g.size.x), height: Int(g.size.y), depth: 1)
-                for _ in 0..<plan.steps {
-                    let src = g.textures[g.currentIndex]
-                    let dst = g.textures[g.currentIndex ^ 1]
+                for k in 0..<plan.steps {
+                    let src = g.textures[g.currentIndex ^ (k & 1)]
+                    let dst = g.textures[g.currentIndex ^ (k & 1) ^ 1]
                     encoder.setTexture(src, index: 0)
                     encoder.setTexture(dst, index: 1)
                     encoder.setBytes(&kp, length: MemoryLayout<FireSimKernelParams>.stride, index: 0)
                     encoder.dispatchThreads(gridThreads, threadsPerThreadgroup: threadsPerGroup)
-                    g.currentIndex ^= 1
                 }
-            } else {
-                g.currentIndex ^= (plan.steps & 1)
             }
-            g.simTime = plan.start.t0 + Float(plan.steps) * Self.dt
-            g.phase = .stepped
         }
 
         encoder.endEncoding()

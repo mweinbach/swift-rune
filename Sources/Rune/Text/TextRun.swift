@@ -4,7 +4,7 @@ import CoreText
 import CoreGraphics
 #endif
 
-private final class RunCellLayoutCache: @unchecked Sendable {
+internal final class RunCellLayoutCache: @unchecked Sendable {
     struct Key: Hashable {
         var runHash: UInt64
         var fontEpoch: UInt64
@@ -15,9 +15,77 @@ private final class RunCellLayoutCache: @unchecked Sendable {
         var portable: Bool
     }
 
-    static let shared = RunCellLayoutCache()
+    private struct Entry {
+        var layout: TextRunCellLayout
+        var used: UInt64
+        var cost: Int
+    }
+
     private let lock = NSLock()
-    private var entries: [Key: TextRunCellLayout] = [:]
+    private var entries: [Key: Entry] = [:]
+    private var generation: UInt64 = 0
+    private var totalBytes: UInt64 = 0
+    let lease = TextLayoutLease()
+
+    var count: Int { lock.withLock { entries.count } }
+    var bytes: UInt64 { lock.withLock { totalBytes } }
+
+    func endCommit() {
+        lock.withLock {
+            let budget = ParagraphState.staleRunBytes
+            if totalBytes > UInt64(budget) {
+                let expired = ParagraphState.staleKeys(in: entries, at: generation,
+                    budget: budget, used: { $0.used }, cost: { $0.cost })
+                for key in expired { remove(key) }
+            }
+            generation &+= 1
+        }
+    }
+
+    func trim(keepHeld: Bool, keepWarm: Bool = true, coldTrim: Bool = false) {
+        lock.withLock {
+            guard generation > 0 else { return }
+            let latest = generation &- 1
+            if keepHeld && keepWarm && ParagraphState.keepsWarmLayouts {
+                let expired = ParagraphState.activeTrimKeys(in: &entries, at: latest,
+                    budget: coldTrim ? ParagraphState.coldTrimRunBytes : ParagraphState.staleRunBytes,
+                    used: { $0.used }, cost: { $0.cost },
+                    held: { !isKnownUniquelyReferenced(&$0.layout) })
+                for key in expired { remove(key) }
+            } else {
+                for key in Array(entries.keys) {
+                    guard let index = entries.index(forKey: key),
+                          entries.values[index].used < latest else { continue }
+                    if keepHeld, !isKnownUniquelyReferenced(&entries.values[index].layout) { continue }
+                    remove(key)
+                }
+            }
+            ParagraphState.shrink(&entries, floor: 32)
+            lease.sync(entries, payload: totalBytes)
+        }
+    }
+
+    private func remove(_ key: Key) {
+        if let item = entries.removeValue(forKey: key) {
+            totalBytes -= UInt64(item.cost)
+            lease.sync(entries, payload: totalBytes)
+        }
+    }
+
+    func redact(_ sources: Set<TextUTF8Key>) {
+        lock.withLock {
+            let matched = entries.keys.filter { sources.contains(TextUTF8Key($0.text)) }
+            for key in matched { remove(key) }
+        }
+    }
+
+    func release() {
+        lock.withLock {
+            entries = [:]
+            totalBytes = 0
+            lease.sync(entries, payload: 0)
+        }
+    }
 
     func getOrCreate(
         run: TextRun,
@@ -32,6 +100,9 @@ private final class RunCellLayoutCache: @unchecked Sendable {
             singleStyle.fontSmoothing = textSystem.smoothing
         }
         let scale = max(1.0, pixelScale)
+        // Resolve the current defaults before looking up prepared cells.
+        // A measurement caller can change the chosen map between two runs.
+        textSystem.followFamilyFeatures()
         if let cells = textSystem.preparedRunCells(run, style: singleStyle, scale: scale) { return cells }
         let isPortable: Bool = {
             #if canImport(CoreText) && canImport(CoreGraphics)
@@ -41,7 +112,7 @@ private final class RunCellLayoutCache: @unchecked Sendable {
             #endif
         }()
         let key = Key(
-            runHash: run.hash,
+            runHash: mixFamilyFeaturesHash(run.hash, textSystem.familyFeaturesHash),
             fontEpoch: textSystem.currentFontEpoch, language: textSystem.language,
             text: run.text,
             style: singleStyle,
@@ -49,18 +120,27 @@ private final class RunCellLayoutCache: @unchecked Sendable {
             portable: isPortable
         )
         lock.lock()
-        if let hit = entries[key] {
+        if let index = entries.index(forKey: key) {
+            entries.values[index].used = generation
+            let layout = entries.values[index].layout
             lock.unlock()
-            return hit
+            return layout
         }
         lock.unlock()
 
         let built = TextRunCellLayout(text: run.text, textSystem: textSystem, style: singleStyle, pixelScale: scale)
         lock.lock()
-        if entries.count > 256 {
-            entries.removeAll(keepingCapacity: true)
+        // Font lookup can race another caller's completed build.
+        if let index = entries.index(forKey: key) {
+            entries.values[index].used = generation
+            let layout = entries.values[index].layout
+            lock.unlock()
+            return layout
         }
-        entries[key] = built
+        let cost = ParagraphState.layoutCost(textBytes: run.text.utf8.count)
+        entries[key] = Entry(layout: built, used: generation, cost: cost)
+        totalBytes += UInt64(cost)
+        lease.sync(entries, payload: totalBytes)
         lock.unlock()
         return built
     }
@@ -101,6 +181,7 @@ internal final class TextRunCellLayout: @unchecked Sendable {
     #endif
 
     init(text: String, textSystem: TextSystem, style: TextStyle, pixelScale: Float) {
+        if textSystem.asyncFallbacksEnabled { textSystem.prepareSystemFonts(text, style: style, spans: nil) }
         self.text = text
         let scale = max(1.0, pixelScale)
         self.pixelScale = scale
@@ -147,7 +228,14 @@ internal final class TextRunCellLayout: @unchecked Sendable {
             attrs[kCTParagraphStyleAttributeName] = TextSystem.paragraphStyle(rtl: rtl)
         }
         let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary)!
-        let ctLine = CTLineCreateWithAttributedString(attrStr)
+        let ctLine: CTLine
+        if text.utf8.contains(where: { $0 >= 0x80 }), style.family.isMonospace || SymbolSpacing.needed(text) {
+            let attributed = CFAttributedStringCreateMutableCopy(kCFAllocatorDefault, 0, attrStr)!
+            CoreTextCellLayout.apply(attributed, text: text, spans: nil, style: style, scale: scale, system: textSystem)
+            ctLine = CTLineCreateWithAttributedString(attributed)
+        } else {
+            ctLine = CTLineCreateWithAttributedString(attrStr)
+        }
         let fullWPx = Float(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
         let ascPx = Float(CTFontGetAscent(baseFont))
         let descPx = Float(CTFontGetDescent(baseFont))
@@ -173,6 +261,7 @@ internal final class TextRunCellLayout: @unchecked Sendable {
         }
 
         var captured: [CapturedGlyph] = []
+        captured.reserveCapacity(chars.count)
         let runs = CTLineGetGlyphRuns(ctLine) as? [CTRun] ?? []
         for run in runs {
             let gCount = CTRunGetGlyphCount(run)
@@ -187,6 +276,8 @@ internal final class TextRunCellLayout: @unchecked Sendable {
             CTRunGetGlyphs(run, CFRangeMake(0, gCount), &glyphs)
             CTRunGetPositions(run, CFRangeMake(0, gCount), &positions)
             CTRunGetStringIndices(run, CFRangeMake(0, gCount), &indices)
+            let shift = CoreTextCellLayout.shiftPx(run)
+            let marks = CoreTextCellLayout.markCorrections(run, font: runFont)
             for j in 0..<gCount {
                 let gi = Self.graphemeIndex(forU16: Int(indices[j]), in: u16Starts)
                 captured.append(CapturedGlyph(
@@ -195,18 +286,21 @@ internal final class TextRunCellLayout: @unchecked Sendable {
                     fontSizePx: runFontSizePx,
                     isColor: isColor,
                     glyph: glyphs[j],
-                    runPosXPx: Float(positions[j].x),
-                    runPosYPx: Float(positions[j].y)
+                    runPosXPx: Float(positions[j].x) + shift,
+                    runPosYPx: Float(positions[j].y) + (marks?[j] ?? 0)
                 ))
             }
         }
+        // Swift's stable sort keeps glyphs in shaping order within each cluster.
         captured.sort { $0.graphemeIndex < $1.graphemeIndex }
         self.capturedGlyphs = captured
         self.portableChars = []
         #else
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         desktop = DesktopTextLine(text: text, start: 0, style: style,
-            families: textSystem.families(), language: textSystem.language, scale: scale)
+            families: textSystem.families(), language: textSystem.language, scale: scale,
+            selection: textSystem.localFontSelection, scriptFamilies: textSystem.shapingScriptFamilies(style, text: text),
+            systemSmoothing: textSystem.smoothing)
         #endif
         var xs: [Float] = []
         var pChars: [PortableCapturedChar] = []
@@ -281,6 +375,19 @@ internal final class TextRunCellLayout: @unchecked Sendable {
         #endif
     }
 
+    /// Baseline used by the same run when painting a cell. Measuring a
+    /// rolling label must not allocate glyphs or reshape individual digits.
+    var baselinePx: Float {
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        return baselineYPx
+        #else
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        if let desktop { return desktop.baseline * pixelScale }
+        #endif
+        return style.resolvedLineHeight * 0.78 * pixelScale
+        #endif
+    }
+
     func shapeCell(
         atByte byteOffset: Int,
         using textSystem: TextSystem,
@@ -315,7 +422,7 @@ internal final class TextRunCellLayout: @unchecked Sendable {
         #endif
         #endif
         let offsets = Array(repeating: rtl ? wPt : 0, count: cellStr.utf8.count) + [rtl ? 0 : wPt]
-        let shaped = ShapedText(
+        var shaped = ShapedText(
             size: Vec2(wPt, hPt),
             lineCount: 1,
             lineHeight: lhPt,
@@ -327,16 +434,14 @@ internal final class TextRunCellLayout: @unchecked Sendable {
             lineIsRTL: [rtl],
             primaryIsRTL: rtl
         )
+        shaped.lineBaselinesPx = [baselinePx]
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         if emitGlyphs, let desktop, let cell = desktop.cells[byteOffset] {
             let resting = DesktopRestingText(glide: .zero, cache: true)
             resting.add(.init(native: desktop, originX: -cell.left, baselineY: desktop.baseline,
                               colors: [:], sourceByteOffset: byteOffset), at: 0)
-            var slice = shaped
-            slice.lineGlyphRanges = [0..<glyphsOut.count]
-            slice.lineBaselinesPx = [desktop.baseline * s]
-            slice.desktopRestingText = resting
-            return slice
+            shaped.lineGlyphRanges = [0..<glyphsOut.count]
+            shaped.desktopRestingText = resting
         }
         #endif
         return shaped
@@ -506,10 +611,16 @@ extension TextSystem {
         style: TextStyle,
         pixelScale: Float
     ) -> Vec2? {
-        let rl = RunCellLayoutCache.shared.getOrCreate(run: run, textSystem: self, style: style, pixelScale: pixelScale)
+        runSliceMetrics(run, at: byteOffset, style: style, pixelScale: pixelScale)?.size
+    }
+
+    internal func runSliceMetrics(
+        _ run: TextRun, at byteOffset: Int, style: TextStyle, pixelScale: Float
+    ) -> (size: Vec2, baselinePx: Float)? {
+        let rl = runCellLayouts.getOrCreate(run: run, textSystem: self, style: style, pixelScale: pixelScale)
         guard let adv = rl.advance(atByte: byteOffset, scale: pixelScale) else { return nil }
         let h = Self.specLineHeight(lineCount: 1, lineHeightPt: style.resolvedLineHeight, scale: pixelScale, exact: style.exactLines)
-        return Vec2(adv, h)
+        return (Vec2(adv, h), rl.baselinePx)
     }
 
     /// Shapes one grapheme cell in `run` at UTF-8 byte `byteOffset`, shifted so the grapheme starts at `x = 0`.
@@ -520,7 +631,7 @@ extension TextSystem {
         pixelScale: Float,
         emitGlyphs: Bool = true
     ) -> ShapedText? {
-        let rl = RunCellLayoutCache.shared.getOrCreate(run: run, textSystem: self, style: style, pixelScale: pixelScale)
+        let rl = runCellLayouts.getOrCreate(run: run, textSystem: self, style: style, pixelScale: pixelScale)
         return rl.shapeCell(atByte: byteOffset, using: self, emitGlyphs: emitGlyphs)
     }
 
@@ -529,6 +640,6 @@ extension TextSystem {
         style: TextStyle,
         pixelScale: Float
     ) -> TextRunCellLayout {
-        RunCellLayoutCache.shared.getOrCreate(run: run, textSystem: self, style: style, pixelScale: pixelScale)
+        runCellLayouts.getOrCreate(run: run, textSystem: self, style: style, pixelScale: pixelScale)
     }
 }

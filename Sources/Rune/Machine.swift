@@ -149,6 +149,9 @@ public struct Effects<E>: Sequence {
         case .two(let a, let b):
             storage = .many([a, b, effect])
         case .many(var arr):
+            // Drop the enum's ownership before append so a uniquely held
+            // buffer grows in place instead of copying after every push.
+            storage = .zero
             arr.append(effect)
             storage = .many(arr)
         }
@@ -179,6 +182,17 @@ public struct Effects<E>: Sequence {
         case .one(let a): return [a]
         case .two(let a, let b): return [a, b]
         case .many(let arr): return arr
+        }
+    }
+
+    /// Clear the list, optionally retaining a spilled buffer for the next transition.
+    public mutating func removeAll(keepingCapacity: Bool = false) {
+        if keepingCapacity, case .many(var items) = storage {
+            storage = .zero
+            items.removeAll(keepingCapacity: true)
+            storage = .many(items)
+        } else {
+            storage = .zero
         }
     }
 
@@ -251,9 +265,14 @@ public final class Waker: @unchecked Sendable {
     }
 
     public func setCallback(_ cb: @escaping @Sendable () -> Void) {
-        lock.lock()
-        callback = cb
-        lock.unlock()
+        // The old closure may release an object whose deinitializer
+        // wakes this same handle. Drop its captures outside the lock.
+        let previous = lock.withLock {
+            let previous = callback
+            callback = cb
+            return previous
+        }
+        withExtendedLifetime(previous) {}
     }
 
     public func wake() {

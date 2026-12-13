@@ -40,7 +40,7 @@ public final class MimeTaggedFileHandleProvider: FileHandleProvider, @unchecked 
 
     public func writeData(_ data: Data) throws {
         if let base { try base.writeData(data); return }
-        if let path { try data.write(to: URL(fileURLWithPath: path), options: .atomic); return }
+        if let path { try data.write(to: URL(fileURLWithPath: path), options: .runeFileWrite); return }
         throw NSError(domain: "RuneFileHandle", code: 3, userInfo: [NSLocalizedDescriptionKey: "no writable backing"])
     }
 

@@ -35,7 +35,7 @@ enum RuneHotCLI {
         case "-h", "--help", "help":
             printUsage()
         default:
-            fputs("Unknown subcommand '\(cmd)'\n", stderr)
+            FileHandle.standardError.write(Data("Unknown subcommand '\(cmd)'\n".utf8))
             printUsage()
             exit(2)
         }
@@ -107,7 +107,7 @@ enum RuneHotCLI {
             try proc.run()
             proc.waitUntilExit()
         } catch {
-            fputs("[rune-hot] Failed to run swift build: \(error)\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot] Failed to run swift build: \(error)\n".utf8))
             exit(1)
         }
         guard proc.terminationStatus == 0 else { exit(proc.terminationStatus) }
@@ -123,7 +123,7 @@ enum RuneHotCLI {
         let root = URL(fileURLWithPath: value(for: "--package-root", in: args) ?? FileManager.default.currentDirectoryPath)
         let sources = collectSwiftFiles(values(for: "--sources", in: args))
         guard !sources.isEmpty else {
-            fputs("[rune-hot] --sources requires at least one .swift file or directory\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot] --sources requires at least one .swift file or directory\n".utf8))
             exit(2)
         }
         let binPath = resolveBinPath(explicit: value(for: "--bin-path", in: args), packageRoot: root)
@@ -147,7 +147,7 @@ enum RuneHotCLI {
             }
         case .failure(let failure):
             for e in failure.errors {
-                fputs("\(e.description)\n", stderr)
+                FileHandle.standardError.write(Data("\(e.description)\n".utf8))
             }
             exit(1)
         }
@@ -193,7 +193,7 @@ enum RuneHotCLI {
                 }
             case .failure(let failure):
                 for e in failure.errors {
-                    fputs("[rune-hot] ✗ \(e.description)\n", stderr)
+                    FileHandle.standardError.write(Data("[rune-hot] ✗ \(e.description)\n".utf8))
                 }
             }
         }
@@ -214,7 +214,7 @@ enum RuneHotCLI {
             print("[rune-hot] Press Ctrl+C to stop watching.")
             dispatchMain()
         } catch {
-            fputs("[rune-hot] Watcher failed: \(error)\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot] Watcher failed: \(error)\n".utf8))
             exit(1)
         }
     }
@@ -274,7 +274,7 @@ enum RuneHotCLI {
             print("[rune-hot test] Watching for changes. Press Ctrl+C to exit.")
             dispatchMain()
         } catch {
-            fputs("[rune-hot test] Watcher failed: \(error)\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot test] Watcher failed: \(error)\n".utf8))
             exit(1)
         }
     }
@@ -282,7 +282,7 @@ enum RuneHotCLI {
     private static func runVisualDiff(_ args: [String]) {
         guard let expectedPath = value(for: "--expected", in: args),
               let actualPath = value(for: "--actual", in: args) else {
-            fputs("[rune-hot diff] --expected and --actual are required\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot diff] --expected and --actual are required\n".utf8))
             exit(2)
         }
         let outDiff = value(for: "--out-diff", in: args)
@@ -342,7 +342,7 @@ enum RuneHotCLI {
             }
             return r.passed ? 0 : 1
         } catch {
-            fputs("[rune-hot diff] Failed: \(error)\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot diff] Failed: \(error)\n".utf8))
             return 2
         }
     }
@@ -350,7 +350,7 @@ enum RuneHotCLI {
     /// Zero-dependency POSIX HTTP/1.1 + Server-Sent Events (`/__rune_hot`) dev server for Web/WASI live reload.
     private static func runWebDevServer(_ args: [String]) {
         #if os(WASI) || os(Windows)
-        fputs("[rune-hot web] POSIX socket dev server requires macOS or Linux\n", stderr)
+        FileHandle.standardError.write(Data("[rune-hot web] POSIX socket dev server requires macOS or Linux\n".utf8))
         exit(1)
         #else
         let distDir = URL(fileURLWithPath: value(for: "--dir", in: args) ?? FileManager.default.currentDirectoryPath).standardizedFileURL
@@ -409,7 +409,7 @@ enum RuneHotCLI {
         let sock = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
         #endif
         guard sock >= 0 else {
-            fputs("[rune-hot web] Failed to open socket\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot web] Failed to open socket\n".utf8))
             exit(1)
         }
         var yes: Int32 = 1
@@ -426,7 +426,7 @@ enum RuneHotCLI {
             }
         }
         guard bindRes == 0, listen(sock, 32) == 0 else {
-            fputs("[rune-hot web] Failed to bind/listen on 127.0.0.1:\(port)\n", stderr)
+            FileHandle.standardError.write(Data("[rune-hot web] Failed to bind/listen on 127.0.0.1:\(port)\n".utf8))
             close(sock)
             exit(1)
         }

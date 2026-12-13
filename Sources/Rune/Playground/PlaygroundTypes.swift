@@ -26,6 +26,19 @@ public enum PlaygroundConst {
     public static let sideWidthPrefKey: String = "playground_side_w"
 }
 
+/// Trigger dispatch folds ASCII letters only. Non-ASCII key labels remain distinct.
+internal func playgroundLetter(_ key: Character) -> Character {
+    guard let byte = key.asciiValue, (65...90).contains(byte) else { return key }
+    return Character(Unicode.Scalar(byte + 32))
+}
+
+internal func playgroundTriggerKey(_ key: Character, label: String) -> Character {
+    let letter = playgroundLetter(key)
+    precondition(letter != "j" && letter != "k",
+                 "J and K move between stories. Give the \(label.debugDescription) trigger another key.")
+    return letter
+}
+
 // MARK: - Stage Layout & Story Choreography (`crates/rune/src/playground/stage.rs`)
 
 /// How a playground story's stage sits in its column (`playground::Stage`).
@@ -56,6 +69,9 @@ public struct Play<X> {
     public var tx: Tx
     internal var clockNow: Double
     internal var scheduled: [(delay: Double, action: PlaygroundScheduledAction<X>)] = []
+    // Input from this step is delivered after it finishes. Clearing future steps must
+    // not recall a key that the step has already pressed.
+    internal var pressed: [KeyEvent] = []
     internal var cleared: Bool = false
 
     public init(tx: Tx = Tx(), now: Double = 0.0) {
@@ -86,7 +102,7 @@ public struct Play<X> {
 
     /// Schedules a key press to be delivered to the stage `delay` seconds from now (`Play::press`).
     public mutating func press(after delay: Double = 0.0, _ key: Key, mods: Mods = .none) {
-        scheduled.append((max(0.0, delay), .press(KeyEvent(key: key, mods: mods))))
+        press(KeyEvent(key: key, mods: mods), after: delay)
     }
 
     /// Schedules an unmodified key press right now (alias matching Rust `p.press(...)`).
@@ -102,7 +118,11 @@ public struct Play<X> {
 
     /// Schedules an explicit `KeyEvent` press on the stage (`Play::press(ev)`).
     public mutating func press(_ event: KeyEvent, after delay: Double = 0.0) {
-        scheduled.append((max(0.0, delay), .press(event)))
+        if delay > 0 {
+            scheduled.append((delay, .press(event)))
+        } else {
+            pressed.append(event)
+        }
     }
 
     // Convenience Tx forwarders
@@ -111,6 +131,11 @@ public struct Play<X> {
     public mutating func focus(_ key: String) { tx.focus(key) }
     public mutating func blur() { tx.blur() }
     public mutating func wakeAfter(_ seconds: Double) { tx.wakeAfter(seconds) }
+    public mutating func growVisibleTail(_ stack: String) { tx.growVisibleTail(stack) }
+    public mutating func growVisibleTailWithInk(_ stack: String) { tx.growVisibleTailWithInk(stack) }
+    public mutating func growVisibleTailFrom(_ stack: String, row: String, panel: String) {
+        tx.growVisibleTailFrom(stack, row: row, panel: panel)
+    }
 }
 
 internal protocol AnyPlaygroundStaged: AnyObject {
@@ -118,26 +143,28 @@ internal protocol AnyPlaygroundStaged: AnyObject {
     func nextDue(after current: Double) -> Double?
 }
 
-internal protocol AnyPlaygroundResettableStaged: AnyObject {
-    func setNow(_ now: Double)
-}
-
 /// Manages scheduled future steps and keys for an active `Story<X>` (`playground::stage::Staged`).
-internal final class PlaygroundStaged<X>: AnyPlaygroundStaged, AnyPlaygroundResettableStaged {
+internal final class PlaygroundStaged<X>: AnyPlaygroundStaged {
     var now: Double = 0.0
     var needsImmediatePoll: Bool = false
     private var entries: [PlaygroundScheduledEntry<X>] = []
     private var nextSeq: UInt64 = 0
 
-    func setNow(_ now: Double) {
-        self.now = now
+    /// A trigger runs on the next poll, alongside earlier scheduled steps.
+    /// A replay, switch or close before then cancels it with the old script.
+    func queueTrigger(at time: Double, _ action: @escaping (inout X, inout Play<X>) -> Void) {
+        let i = entries.firstIndex { $0.dueAt > time } ?? entries.endIndex
+        entries.insert(PlaygroundScheduledEntry(dueAt: time, seq: nextSeq, action: .step(action)), at: i)
+        nextSeq &+= 1
     }
 
-    func absorb(from play: Play<X>, baseNow: Double? = nil) {
+    func absorb(from play: Play<X>, pressed: inout [KeyEvent]) {
+        pressed.append(contentsOf: play.pressed)
         if play.cleared {
             entries.removeAll()
         }
-        let anchor = baseNow ?? now
+        guard !play.scheduled.isEmpty else { return }
+        let anchor = play.now()
         for item in play.scheduled {
             let seq = nextSeq
             nextSeq &+= 1
@@ -173,6 +200,57 @@ internal final class PlaygroundStaged<X>: AnyPlaygroundStaged, AnyPlaygroundRese
         entries.removeFirst()
         return (first.dueAt, first.action)
     }
+
+    /// Run scheduled work in deadline order. A late frame never shifts the base time of a
+    /// nested step. Limit even chains of zero-delay steps to one frame's work.
+    @discardableResult
+    private func drain(
+        state: inout X,
+        tx: inout Tx,
+        pressed: inout [KeyEvent],
+        limit: Int = PlaygroundConst.maxStepsPerFrame
+    ) -> Int {
+        var count = 0
+        while count < limit, let due = popNextDue(at: now) {
+            count += 1
+            tx.askedMotion = true
+            switch due.action {
+            case .step(let body):
+                var play = Play<X>(tx: tx, now: due.dueAt)
+                body(&state, &play)
+                tx = play.tx
+                absorb(from: play, pressed: &pressed)
+            case .press(let event):
+                pressed.append(event)
+            }
+        }
+        return count
+    }
+
+    /// The story poll sees the result of every due step. A Swift poll can also queue work
+    /// through Play, which consumes whatever remains of this frame's step budget.
+    func poll(
+        at clock: Double,
+        state: inout X,
+        hook: ((inout X, Double, inout Play<X>) -> Bool)?,
+        tx: inout Tx,
+        pressed: inout [KeyEvent]
+    ) -> (changed: Bool, wakeAfter: Double?) {
+        now = clock
+        needsImmediatePoll = false
+        let ran = drain(state: &state, tx: &tx, pressed: &pressed)
+        var changed = ran != 0
+        if let hook {
+            var play = Play<X>(tx: tx, now: now)
+            let result = hook(&state, now, &play)
+            tx = play.tx
+            absorb(from: play, pressed: &pressed)
+            let added = drain(state: &state, tx: &tx, pressed: &pressed, limit: PlaygroundConst.maxStepsPerFrame - ran)
+            changed = changed || result || tx.isForceCommitRequested || added != 0 || !play.pressed.isEmpty
+        }
+        let wake = nextDue(after: now).map { max(0, $0 - (now + PlaygroundConst.dueSlack)) }
+        return (changed, wake)
+    }
 }
 
 // MARK: - Story Builder & Type Erasure (`crates/rune/src/playground/story.rs`)
@@ -191,6 +269,7 @@ public struct Story<P> {
     internal var realDeriveBox: ((Any) -> P?)? = nil
     public var stageLayout: PlaygroundStageLayout? = nil
     public var stageFrame: Vec2? = nil
+    internal var usesOverlaySpec = false
     public var overlayBackdrop: ((P, inout Cx<P>) -> El<P>)? = nil
     public var pollHook: ((inout P, Double, inout Play<P>) -> Bool)? = nil
     public var triggers: [(key: Character, label: String, action: (inout P, inout Play<P>) -> Void)] = []
@@ -229,6 +308,17 @@ public struct Story<P> {
         realStateType == nil || realStateType == appStateType
     }
 
+    /// Preview the overlay view in the same frame it uses in its own window.
+    public static func overlay(
+        _ path: String,
+        _ spec: OverlaySpec<P>,
+        _ makeState: (() -> P)? = nil
+    ) -> Story<P> {
+        var story = Story(path: path, makeState ?? spec.makeState, spec.view).stage(.center, spec.size)
+        story.usesOverlaySpec = true
+        return story
+    }
+
     /// Marks the story as an overlay drawn over a backdrop (`Story::overlay`).
     public func overlay(_ backdrop: @escaping (P, inout Cx<P>) -> El<P>) -> Story<P> {
         var copy = self
@@ -250,6 +340,18 @@ public struct Story<P> {
         return copy
     }
 
+    /// Use a transaction-based poll directly. Unannotated closures retain the Swift
+    /// choreography overload so they can use Play.after and Play.press.
+    @_disfavoredOverload
+    public func poll(_ body: @escaping (inout P, Double, inout Tx) -> Bool) -> Story<P> {
+        pollTx(body)
+    }
+
+    /// Register a transaction-only poll without exposing the choreography queue.
+    public func pollTx(_ body: @escaping (inout P, Double, inout Tx) -> Bool) -> Story<P> {
+        poll { state, clock, play in body(&state, clock, &play.tx) }
+    }
+
     /// Adds a key trigger executed inside the story's `Play` choreography (`Story::trigger`).
     public func trigger(
         _ key: Character,
@@ -257,7 +359,7 @@ public struct Story<P> {
         _ action: @escaping (inout P, inout Play<P>) -> Void
     ) -> Story<P> {
         var copy = self
-        copy.triggers.append((Character(key.lowercased()), label, action))
+        copy.triggers.append((playgroundTriggerKey(key, label: label), label, action))
         return copy
     }
 
@@ -276,6 +378,7 @@ public struct Story<P> {
     public func side(_ view: @escaping (P, inout Cx<P>) -> El<P>) -> Story<P> {
         var copy = self
         copy.sideView = view
+        copy.sideKeysHook = nil
         return copy
     }
 
@@ -285,16 +388,33 @@ public struct Story<P> {
         _ view: @escaping (P, Bool, inout Cx<P>) -> El<P>
     ) -> Story<P> {
         var copy = self
+        copy.sideView = nil
         copy.sideKeysHook = (view, onKey)
         return copy
     }
 
+    public func sideKeys(
+        view: @escaping (P, Bool, inout Cx<P>) -> El<P>,
+        key: @escaping (inout P, KeyEvent, inout Tx) -> Bool
+    ) -> Story<P> {
+        sideKeys(key, view)
+    }
+
+    /// Change layout without resetting a frame inherited from an overlay.
+    public func stage(_ layout: PlaygroundStageLayout) -> Story<P> {
+        stage(layout, stageFrame)
+    }
+
     /// Configures the stage layout and optional fixed frame size (`Story::stage`).
-    public func stage(_ layout: PlaygroundStageLayout, _ frame: Vec2? = nil) -> Story<P> {
+    public func stage(_ layout: PlaygroundStageLayout, _ frame: Vec2?) -> Story<P> {
         var copy = self
         copy.stageLayout = layout
         copy.stageFrame = frame
         return copy
+    }
+
+    public func variant(_ name: String, _ apply: @escaping (inout P) -> Void) -> Story<P> {
+        variant(name) { state, _ in apply(&state) }
     }
 
     /// Registers a named variant mutating the story's initial state (`Story::variant`).
@@ -330,7 +450,7 @@ internal protocol AnyPlaygroundOwnStory<AppState>: AnyObject {
         cx: inout Cx<AppState>
     ) -> El<AppState>?
     func dispatchSideKey(_ event: KeyEvent, box: AnyObject, tx: inout Tx) -> Bool
-    func runTrigger(key: Character, box: AnyObject, staged: AnyObject?, tx: inout Tx) -> (handled: Bool, pressedKeys: [KeyEvent])
+    func queueTrigger(key: Character, staged: AnyObject?, at time: Double)
     func runPollAndDueSteps(
         box: AnyObject,
         staged: AnyObject?,
@@ -352,7 +472,7 @@ internal final class TypedPlaygroundOwnStory<P, AppState>: AnyPlaygroundOwnStory
     var path: String { story.path }
     var stageLayout: PlaygroundStageLayout? { story.stageLayout }
     var stageFrame: Vec2? { story.stageFrame }
-    var isOverlay: Bool { story.overlayBackdrop != nil }
+    var isOverlay: Bool { story.usesOverlaySpec || story.overlayBackdrop != nil }
     var hasPollHook: Bool { story.pollHook != nil }
     var hasSideKeys: Bool { story.sideKeysHook != nil }
     var triggerDescriptors: [(key: Character, label: String)] {
@@ -454,27 +574,10 @@ internal final class TypedPlaygroundOwnStory<P, AppState>: AnyPlaygroundOwnStory
         return sideKeys.onKey(&typed.value, event, &tx)
     }
 
-    func runTrigger(
-        key: Character,
-        box: AnyObject,
-        staged: AnyObject?,
-        tx: inout Tx
-    ) -> (handled: Bool, pressedKeys: [KeyEvent]) {
-        guard let typed = box as? PlaygroundStateBox<P> else { return (false, []) }
-        let lower = Character(key.lowercased())
-        guard let match = story.triggers.first(where: { Character($0.key.lowercased()) == lower }) else {
-            return (false, [])
-        }
-        let sched = staged as? PlaygroundStaged<P>
-        let baseNow = sched?.now ?? 0.0
-        var play = Play<P>(tx: tx, now: baseNow)
-        match.action(&typed.value, &play)
-        tx = play.tx
-        if let sched {
-            sched.absorb(from: play, baseNow: baseNow)
-        }
-        let immediate = runImmediateZeroSteps(box: typed, staged: sched, tx: &tx)
-        return (true, immediate)
+    func queueTrigger(key: Character, staged: AnyObject?, at time: Double) {
+        guard let stage = staged as? PlaygroundStaged<P>,
+              let match = story.triggers.first(where: { playgroundLetter($0.key) == key }) else { return }
+        stage.queueTrigger(at: time, match.action)
     }
 
     func runPollAndDueSteps(
@@ -486,69 +589,10 @@ internal final class TypedPlaygroundOwnStory<P, AppState>: AnyPlaygroundOwnStory
         guard let typed = box as? PlaygroundStateBox<P> else {
             return (false, [], nil)
         }
-        var changed = false
+        let sched = (staged as? PlaygroundStaged<P>) ?? PlaygroundStaged<P>()
         var pressed: [KeyEvent] = []
-        let sched = staged as? PlaygroundStaged<P>
-        sched?.now = now
-        sched?.needsImmediatePoll = false
-
-        if let pollFn = story.pollHook {
-            var play = Play<P>(tx: tx, now: now)
-            let res = pollFn(&typed.value, now, &play)
-            tx = play.tx
-            if res || tx.isForceCommitRequested { changed = true }
-            sched?.absorb(from: play, baseNow: now)
-        }
-
-        if let sched {
-            var stepsRun = 0
-            while stepsRun < PlaygroundConst.maxStepsPerFrame,
-                  let due = sched.popNextDue(at: now) {
-                stepsRun += 1
-                changed = true
-                switch due.action {
-                case .step(let fn):
-                    // `Play::after` steps ask for motion (upstream 0fe180b4b `stage.rs`).
-                    tx.askedMotion = true
-                    var play = Play<P>(tx: tx, now: due.dueAt)
-                    fn(&typed.value, &play)
-                    tx = play.tx
-                    sched.absorb(from: play, baseNow: due.dueAt)
-                case .press(let ev):
-                    pressed.append(ev)
-                }
-            }
-            if let next = sched.nextDue(after: now) {
-                return (changed, pressed, max(0.0, next - now))
-            }
-        }
-        return (changed, pressed, nil)
-    }
-
-    private func runImmediateZeroSteps(
-        box typed: PlaygroundStateBox<P>,
-        staged: PlaygroundStaged<P>?,
-        tx: inout Tx
-    ) -> [KeyEvent] {
-        guard let sched = staged else { return [] }
-        var pressed: [KeyEvent] = []
-        var count = 0
-        while count < PlaygroundConst.maxStepsPerFrame,
-              let due = sched.popNextDue(at: sched.now) {
-            count += 1
-            switch due.action {
-            case .step(let fn):
-                // `Play::after` steps ask for motion (upstream 0fe180b4b `stage.rs`).
-                tx.askedMotion = true
-                var play = Play<P>(tx: tx, now: due.dueAt)
-                fn(&typed.value, &play)
-                tx = play.tx
-                sched.absorb(from: play, baseNow: due.dueAt)
-            case .press(let ev):
-                pressed.append(ev)
-            }
-        }
-        return pressed
+        let result = sched.poll(at: now, state: &typed.value, hook: story.pollHook, tx: &tx, pressed: &pressed)
+        return (result.changed, pressed, result.wakeAfter)
     }
 
     func withErasedState(box: AnyObject, tx: inout Tx, _ body: (inout Any, inout Tx) -> Void) -> Bool {
@@ -595,7 +639,7 @@ internal enum PlaygroundMoved {
     case closed
 }
 
-internal struct PlaygroundKeyboard {
+internal struct PlaygroundKeyboard: Hashable {
     var region: PlaygroundRegion = .list
     var slotFocused: Bool = false
     var seen: String? = nil
@@ -648,6 +692,10 @@ public enum PlaygroundRequest: Equatable {
     case dark(Bool)
     case size(Int)
     case reduceMotion(Bool)
+    case timeScale(Int)
+    case paused(Bool)
+    case stepFrame
+    case resetTime
     case header(String)
     case fold(String, Bool?)
 
@@ -655,7 +703,7 @@ public enum PlaygroundRequest: Equatable {
         switch self {
         case .open, .openAt, .close, .toggle, .select, .replay, .variant:
             return true
-        case .keep, .trigger, .dark, .size, .reduceMotion, .header, .fold:
+        case .keep, .trigger, .dark, .size, .reduceMotion, .header, .fold, .timeScale, .paused, .stepFrame, .resetTime:
             return false
         }
     }
@@ -666,13 +714,53 @@ internal final class PlaygroundChromeActionBox {
     init(_ apply: @escaping () -> Void) { self.apply = apply }
 }
 
+/// Compare only ASCII case before trying the path's stable Unicode slug.
+internal func playgroundMatchesASCII(_ lhs: String, _ rhs: String) -> Bool {
+    func folded(_ code: UInt8) -> UInt8 { (65...90).contains(code) ? code + 32 : code }
+    return lhs.utf8.elementsEqual(rhs.utf8) { folded($0) == folded($1) }
+}
+
+/// Preserve Swift's Unicode case-insensitive shortcut while keeping names
+/// with different canonical spellings distinct.
+internal func playgroundMatchesCase(_ lhs: String, _ rhs: String) -> Bool {
+    lhs.compare(rhs, options: [.caseInsensitive, .literal]) == .orderedSame
+}
+
+/// Match in list order, including a story's unqualified name. Keep the Swift host’s
+/// convenience forms as fallbacks after the canonical upstream path, name and slug.
+internal func playgroundMatch<Indices: Collection>(
+    _ name: String,
+    among indices: Indices,
+    path: (Int) -> String,
+    title: (Int) -> String
+) -> Int? where Indices.Element == Int {
+    if let exact = indices.first(where: {
+        TextUTF8Key.equalBytes(path($0), name) || TextUTF8Key.equalBytes(title($0), name)
+    }) {
+        return exact
+    }
+    if let loose = indices.first(where: { playgroundMatchesASCII(path($0), name) || playgroundMatchesASCII(title($0), name) }) {
+        return loose
+    }
+    if let slug = indices.first(where: { TextUTF8Key.equalBytes(PlaygroundSlug.slug(for: path($0)), name) }) {
+        return slug
+    }
+    if let legacy = indices.first(where: {
+        playgroundMatchesCase(path($0), name) || playgroundMatchesCase(title($0), name)
+    }) { return legacy }
+    let canonical = PlaygroundSlug.slug(for: name)
+    if canonical.isEmpty { return nil }
+    return indices.first(where: { TextUTF8Key.equalBytes(PlaygroundSlug.slug(for: path($0)), canonical) })
+}
+
 public enum PlaygroundSlug {
     /// Lowercase ASCII/Unicode slug collapsing non-alphanumeric runs to single `-` (`playground/open.rs`).
     public static func slug(for raw: String) -> String {
         var out = ""
+        out.reserveCapacity(raw.utf8.count)
         var inDash = false
         for scalar in raw.unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) {
+            if scalar.properties.isAlphabetic || scalar.properties.numericType != nil {
                 for lc in String(scalar).lowercased() {
                     out.append(lc)
                 }

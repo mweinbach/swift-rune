@@ -130,31 +130,49 @@ public struct LocaleInfo: Sendable, Hashable, Codable, CustomStringConvertible {
 /// Returns the index in `supported` of the best matching locale for `preferred` (BCP-47 tags, most wanted first)
 /// using CLDR likely-subtag script expansion and Norwegian (`no`/`nb`/`nn`) equivalence, or `nil` when none match.
 public func negotiate(_ preferred: [String], supported: [String]) -> Int? {
-    func maximize(_ raw: String) -> (language: String, script: String)? {
+    struct Match {
+        let language: String
+        let script: String
+        let region: String?
+        let rawLanguage: String
+        let rawRegion: String?
+    }
+    func maximize(_ raw: String) -> Match? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let parts = trimmed.replacingOccurrences(of: "_", with: "-").split(separator: "-")
-        guard let first = parts.first, (2...3).contains(first.count), first.allSatisfy(\.isLetter) else {
-            return nil
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        if let expanded = WebIntl.call(.maximize, trimmed) {
+            let parts = expanded.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 5 else { return nil }
+            return Match(language: parts[2], script: parts[3], region: parts[4].isEmpty ? nil : parts[4],
+                         rawLanguage: parts[0], rawRegion: parts[1].isEmpty ? nil : parts[1])
         }
-        let info = LocaleInfo(trimmed)
-        let script = info.script ?? likelyScript(for: info)
-        return (info.language, script)
+        #endif
+        guard let canonical = LocaleFormats.validatedBCP47Tag(trimmed) else { return nil }
+        let info = LocaleInfo(canonical)
+        let maximal = LocaleInfo(Locale.Language(identifier: info.tag).maximalIdentifier)
+        return Match(language: maximal.language,
+                     script: info.script ?? likelyScript(for: info, maximal: maximal),
+                     region: info.region ?? maximal.region,
+                     rawLanguage: info.language, rawRegion: info.region)
     }
 
     let targets = supported.map(maximize)
     for pref in preferred {
         guard let source = maximize(pref) else { continue }
-        let norwegian = isNorwegian(source.language)
-        if let idx = targets.firstIndex(where: { target in
-            guard let target else { return false }
-            if norwegian {
-                return isNorwegian(target.language)
-            }
-            return target.language == source.language && target.script == source.script
-        }) {
-            return idx
+        var best: (index: Int, rank: Int)?
+        for (index, candidate) in targets.enumerated() {
+            guard let candidate, candidate.script == source.script else { continue }
+            let rank: Int
+            if candidate.language == source.language {
+                if candidate.region != source.region { rank = 2 }
+                else if candidate.rawLanguage != source.rawLanguage || candidate.rawRegion != source.rawRegion { rank = 1 }
+                else { return index }
+            } else if isNorwegian(source.language) && isNorwegian(candidate.language) {
+                rank = 3
+            } else { continue }
+            if rank < (best?.rank ?? Int.max) { best = (index, rank) }
         }
+        if let best { return best.index }
     }
     return nil
 }
@@ -175,7 +193,7 @@ private func isNorwegian(_ lang: String) -> Bool {
     lang == "no" || lang == "nb" || lang == "nn"
 }
 
-private func likelyScript(for locale: LocaleInfo) -> String {
+private func likelyScript(for locale: LocaleInfo, maximal: LocaleInfo) -> String {
     switch locale.language {
     case "zh":
         switch locale.region {
@@ -244,7 +262,7 @@ private func likelyScript(for locale: LocaleInfo) -> String {
     case "am", "ti": return "Ethi"
     case "dv": return "Thaa"
     default:
-        return "Latn"
+        return maximal.script ?? "Latn"
     }
 }
 
@@ -255,8 +273,13 @@ private func likelyScript(for locale: LocaleInfo) -> String {
 public func systemLanguages() -> [String] {
     #if os(Windows) && canImport(WinSDK)
     return windowsProfileLanguages() ?? windowsUILanguages()
-    #elseif os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+    #elseif os(macOS) || os(iOS) || os(tvOS) || os(visionOS) || os(watchOS)
     return normalizeTags(Locale.preferredLanguages)
+    #elseif os(Android)
+    return PreferredLanguages.androidLanguages { posixLanguages { ProcessInfo.processInfo.environment[$0] } }
+    #elseif os(WASI)
+    if let languages = PreferredLanguages.currentHostLanguages { return languages }
+    return posixLanguages { ProcessInfo.processInfo.environment[$0] }
     #else
     return posixLanguages { ProcessInfo.processInfo.environment[$0] }
     #endif
@@ -265,52 +288,15 @@ public func systemLanguages() -> [String] {
 /// Parses POSIX locale environment variables (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`)
 /// into deduplicated BCP-47 tags, stripping `.encoding` and `@variant` and ignoring `C` / `POSIX`.
 public func posixLanguages(_ env: (String) -> String?) -> [String] {
-    var out: [String] = []
-    var rawValues: [String] = []
-    if let languageList = env("LANGUAGE") {
-        rawValues.append(contentsOf: languageList.split(separator: ":", omittingEmptySubsequences: false).map(String.init))
-    }
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let val = env(key) {
-            rawValues.append(val)
-        }
-    }
-    for value in rawValues {
-        let base = value.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "." || $0 == "@" }).first.map(String.init) ?? ""
-        let tag = base.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "_", with: "-")
-        if tag.isEmpty || tag == "C" || tag == "POSIX" || out.contains(tag) {
-            continue
-        }
-        out.append(tag)
-    }
-    return out
+    PreferredLanguages.posixLanguages(env)
 }
 
-/// Trims whitespace, skips empty entries, and removes duplicates while keeping preference order.
 internal func normalizeTags<S: Sequence>(_ tags: S) -> [String] where S.Element: StringProtocol {
-    var out: [String] = []
-    for raw in tags {
-        let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if tag.isEmpty || out.contains(tag) {
-            continue
-        }
-        out.append(tag)
-    }
-    return out
+    PreferredLanguages.normalize(tags)
 }
 
-/// Parses a Windows double-NUL-terminated (`ZZ` / `MULTI_SZ`) UTF-16 language list, stopping at
-/// the first empty segment (the double-NUL sentinel), trimming whitespace, and deduplicating while
-/// preserving preference order.
 internal func parseWideMultiSZ(_ units: [UInt16]) -> [String] {
-    guard !units.isEmpty else { return [] }
-    let segments = units.split(separator: 0, omittingEmptySubsequences: false)
-    var entries: [String] = []
-    for segment in segments {
-        if segment.isEmpty { break }
-        entries.append(String(decoding: segment, as: UTF16.self))
-    }
-    return normalizeTags(entries)
+    PreferredLanguages.parseWideMultiSZ(units)
 }
 
 #if os(Windows) && canImport(WinSDK)
@@ -390,119 +376,19 @@ public enum PluralCategory: String, Sendable, Hashable, Codable, CaseIterable {
 
     /// Evaluates CLDR cardinal plural category for unsigned integer `count` in `locale`.
     public static func select(count: UInt64, locale: LocaleInfo) -> PluralCategory {
-        let n = count
-        let mod10 = n % 10
-        let mod100 = n % 100
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        WebIntl.category(locale.tag, WebIntl.pluralOperand(count))
+        #else
+        CardinalOperands(count).category(locale)
+        #endif
+    }
 
-        switch locale.language {
-        case "und", "ja", "zh", "yue", "ko", "vi", "th", "id", "ms", "lo", "km", "my", "bo", "dz", "jv", "su", "wo", "yo", "ig":
-            return .other
-
-        case "pt":
-            if locale.region == "PT" {
-                return n == 1 ? .one : .other
-            }
-            return (n == 0 || n == 1) ? .one : .other
-
-        case "fr", "hi", "fa", "bn", "gu", "kn", "mr", "pa", "as", "or", "am", "ti", "zu", "si", "hy", "ff", "kab":
-            return (n == 0 || n == 1) ? .one : .other
-
-        case "ru", "uk", "be":
-            if mod10 == 1 && mod100 != 11 { return .one }
-            if (2...4).contains(mod10) && !(12...14).contains(mod100) { return .few }
-            return .many
-
-        case "pl":
-            if n == 1 { return .one }
-            if (2...4).contains(mod10) && !(12...14).contains(mod100) { return .few }
-            return .many
-
-        case "cs", "sk":
-            if n == 1 { return .one }
-            if (2...4).contains(n) { return .few }
-            return .other
-
-        case "lt":
-            if mod10 == 1 && !(11...19).contains(mod100) { return .one }
-            if (2...9).contains(mod10) && !(11...19).contains(mod100) { return .few }
-            return .other
-
-        case "lv", "prg":
-            if mod10 == 0 || (11...19).contains(mod100) { return .zero }
-            if mod10 == 1 && mod100 != 11 { return .one }
-            return .other
-
-        case "ro", "mo":
-            if n == 1 { return .one }
-            if n == 0 || (1...19).contains(mod100) { return .few }
-            return .other
-
-        case "sl":
-            if mod100 == 1 { return .one }
-            if mod100 == 2 { return .two }
-            if mod100 == 3 || mod100 == 4 { return .few }
-            return .other
-
-        case "hr", "sr", "bs":
-            if mod10 == 1 && mod100 != 11 { return .one }
-            if (2...4).contains(mod10) && !(12...14).contains(mod100) { return .few }
-            return .other
-
-        case "ga":
-            if n == 1 { return .one }
-            if n == 2 { return .two }
-            if (3...6).contains(n) { return .few }
-            if (7...10).contains(n) { return .many }
-            return .other
-
-        case "cy":
-            switch n {
-            case 0: return .zero
-            case 1: return .one
-            case 2: return .two
-            case 3: return .few
-            case 6: return .many
-            default: return .other
-            }
-
-        case "mt":
-            if n == 1 { return .one }
-            if n == 2 { return .two }
-            if n == 0 || (3...10).contains(mod100) { return .few }
-            if (11...19).contains(mod100) { return .many }
-            return .other
-
-        case "is", "mk":
-            return (mod10 == 1 && mod100 != 11) ? .one : .other
-
-        case "gd":
-            if n == 1 || n == 11 { return .one }
-            if n == 2 || n == 12 { return .two }
-            if (3...10).contains(n) || (13...19).contains(n) { return .few }
-            return .other
-
-        case "fil", "tl":
-            if mod10 == 4 || mod10 == 6 || mod10 == 9 { return .other }
-            return .one
-
-        case "ar":
-            if n == 0 { return .zero }
-            if n == 1 { return .one }
-            if n == 2 { return .two }
-            if (3...10).contains(mod100) { return .few }
-            if (11...99).contains(mod100) { return .many }
-            return .other
-
-        case "he", "iw":
-            if n == 1 { return .one }
-            if n == 2 { return .two }
-            if n > 10 && n % 10 == 0 { return .many }
-            return .other
-
-        default:
-            // Germanic / Romance (es, it, ...) / Turkic (tr, az, ...) / Finno-Ugric / Georgian
-            return n == 1 ? .one : .other
-        }
+    public static func select(count: FixedDecimal, locale: LocaleInfo) -> PluralCategory {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        WebIntl.category(locale.tag, count)
+        #else
+        CardinalOperands(count).category(locale)
+        #endif
     }
 }
 
@@ -517,11 +403,19 @@ public struct LocaleFormats: Sendable, Equatable, CustomDebugStringConvertible {
     /// The canonical BCP-47 tag used by these formatters (`"und"` when initialized with an empty or invalid tag).
     public let tag: String
     private let localeInfo: LocaleInfo
+    private let formatter = LocaleDecimalFormatter()
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.tag == rhs.tag }
 
     /// Formatters for the BCP-47 locale tag `tag`, falling back to the root locale (`und`) if
     /// `tag` is empty or invalid.
     public init(_ tag: String) {
-        if let normalized = Self.validatedBCP47Tag(tag) {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        let canonical = WebIntl.call(.canonical, tag) ?? Self.validatedBCP47Tag(tag)
+        #else
+        let canonical = Self.validatedBCP47Tag(tag)
+        #endif
+        if let normalized = canonical {
             self.tag = normalized
             self.localeInfo = normalized == "und" ? .root : LocaleInfo(normalized)
         } else {
@@ -549,45 +443,66 @@ public struct LocaleFormats: Sendable, Equatable, CustomDebugStringConvertible {
         PluralCategory.select(count: count, locale: localeInfo)
     }
 
-    /// `n` with this locale's digits and grouping (`1,234`, `1.234`, `१,२३४`).
-    public func integer(_ n: Int64) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: tag)
-        formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = 0
-        return formatter.string(from: NSNumber(value: n)) ?? String(n)
+    public func pluralI64(_ count: Int64) -> PluralCategory {
+        plural(count.magnitude)
     }
 
-    /// `n` rounded half away from zero to at most `maxFraction` fraction digits in this locale,
-    /// with trailing fractional zeros dropped (`1.5`, `1,5`).
+    public func pluralDecimal(_ count: FixedDecimal) -> PluralCategory {
+        PluralCategory.select(count: count, locale: localeInfo)
+    }
+
+    /// Localized digits, grouping and all written fraction digits.
+    public func formatDecimal(_ value: FixedDecimal) -> String {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        WebIntl.call(.exact, tag, value.description, digits: value.fractionDigits) ?? WebIntl.root(value)
+        #else
+        formatter.render(value, tag: tag)
+        #endif
+    }
+
+    public func integer(_ n: Int64) -> String {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        WebIntl.call(.integer, tag, String(n)) ?? WebIntl.root(FixedDecimal(n))
+        #else
+        formatDecimal(FixedDecimal(n))
+        #endif
+    }
+
+    /// Rounds the shortest round-trip value half away from zero. Trailing
+    /// fractional zeros are dropped only for this floating point API.
     public func decimal(_ n: Double, maxFraction: Int = 2) -> String {
         if n.isNaN { return "NaN" }
         guard n.isFinite else { return n.sign == .minus ? "-inf" : "inf" }
-        let digits = max(0, maxFraction)
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        let digits = min(100, max(0, maxFraction))
+        if let result = WebIntl.call(.decimal, tag, String(n), digits: digits) { return result }
+        guard let value = FixedDecimal(String(n)) else { return String(n) }
+        return WebIntl.root(value.rounded(maxFraction: max(0, maxFraction)))
+        #else
         let raw = n == 0 ? "0" : String(n)
-        guard var dec = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")) else {
-            return raw
-        }
-        var rounded = Decimal()
-        NSDecimalRound(&rounded, &dec, digits, .plain)
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: tag)
-        formatter.numberStyle = .decimal
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = digits
-        return formatter.string(from: NSDecimalNumber(decimal: rounded)) ?? raw
+        guard let value = FixedDecimal(raw) else { return raw }
+        return formatDecimal(value.rounded(maxFraction: maxFraction))
+        #endif
     }
 
     /// `items` joined as this locale's long conjunction list (`a, b, and c`, `a, b und c`).
     public func list(_ items: [String]) -> String {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        WebIntl.list(.list, tag, items)
+        #else
         if items.isEmpty { return "" }
         return items.formatted(.list(type: .and).locale(Locale(identifier: tag)))
+        #endif
     }
 
     /// `items` joined as this locale's long disjunction list (`a, b, or c`, `a, b oder c`).
     public func listOr(_ items: [String]) -> String {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        WebIntl.list(.listOr, tag, items)
+        #else
         if items.isEmpty { return "" }
         return items.formatted(.list(type: .or).locale(Locale(identifier: tag)))
+        #endif
     }
 
     private static func isASCIIAlpha(_ b: UInt8) -> Bool {
@@ -602,7 +517,7 @@ public struct LocaleFormats: Sendable, Equatable, CustomDebugStringConvertible {
         isASCIIAlpha(b) || isASCIIDigit(b)
     }
 
-    private static func validatedBCP47Tag(_ raw: String) -> String? {
+    fileprivate static func validatedBCP47Tag(_ raw: String) -> String? {
         guard !raw.isEmpty else { return nil }
         let subtags = raw.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "-" || $0 == "_" })
         guard let first = subtags.first, !first.isEmpty else { return nil }
@@ -685,6 +600,9 @@ public struct Template: Sendable, Equatable {
     }
 
     private let segments: [Segment]
+    public let source: String
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.segments == rhs.segments }
 
     /// The template's literal runs and placeholder argument names in order.
     public var parts: [TemplatePart] {
@@ -702,6 +620,7 @@ public struct Template: Sendable, Equatable {
     }
 
     public init(_ source: String) {
+        self.source = source
         var out: [Segment] = []
         var pos = source.startIndex
 
@@ -741,7 +660,13 @@ public struct Template: Sendable, Equatable {
     }
 
     public func render(_ args: [String: String] = [:]) -> String {
+        render(args, fallback: nil)
+    }
+
+    /// Supply an implicit argument without copying or extending the caller's dictionary.
+    func render(_ args: [String: String], fallback: (name: String, value: String)?) -> String {
         var result = ""
+        result.reserveCapacity(source.utf8.count)
         for seg in segments {
             switch seg {
             case .literal(let s):
@@ -749,6 +674,8 @@ public struct Template: Sendable, Equatable {
             case .variable(let name):
                 if let val = args[name] {
                     result += val
+                } else if let fallback, fallback.name == name {
+                    result += fallback.value
                 }
             }
         }
@@ -836,11 +763,15 @@ public final class Messages: @unchecked Sendable, Equatable {
         return String(decoding: utf8[s..<e], as: UTF8.self)
     }
 
-    internal func setIfAbsent(text: String, spans: [UInt8]) {
+    /// Only the winner allocates the final UTF-8 buffer. A losing closure
+    /// and its captures are released after unlocking, before returning.
+    @discardableResult
+    internal func publishOnce(_ initializer: () -> (text: String, spans: [UInt8])) -> Bool {
         lock.withLock {
-            if case .later = storage {
-                storage = .loaded(utf8: Array(text.utf8), spans: spans)
-            }
+            guard case .later = storage else { return false }
+            let blob = initializer()
+            storage = .loaded(utf8: Array(blob.text.utf8), spans: blob.spans)
+            return true
         }
     }
 
@@ -869,6 +800,12 @@ public struct Catalog: Sendable, Equatable {
     public let pluralForms: [[UInt32]]
     public let locales: [LocaleInfo]
     public let messages: [Messages]
+    private let fallbackChains: [[Int]]
+
+    internal func fallbackChain(_ index: Int) -> [Int] {
+        guard fallbackChains.indices.contains(index) else { return fallbackChains.first ?? [] }
+        return fallbackChains[index]
+    }
 
     public init(locale: LocaleInfo, entries: [String: CatalogEntry] = [:]) {
         self.locale = locale
@@ -878,6 +815,7 @@ public struct Catalog: Sendable, Equatable {
         self.pluralForms = []
         self.locales = [locale]
         self.messages = []
+        self.fallbackChains = [[0]]
     }
 
     /// Creates a multi-locale blob catalog matching upstream `rune_i18n::Catalog::new`.
@@ -895,6 +833,7 @@ public struct Catalog: Sendable, Equatable {
         self.pluralForms = pluralForms
         self.locales = locales
         self.messages = messages
+        self.fallbackChains = LocaleFallback.chains(locales.map(\.tag))
     }
 
     /// Returns whether `locale`'s messages are embedded or already loaded at runtime.
@@ -904,7 +843,7 @@ public struct Catalog: Sendable, Equatable {
     }
 
     /// Fills a deferred runtime locale (`Messages.later()`) from a flat JSON object of `key -> message`.
-    /// Unknown keys are ignored, missing keys fall back to locale 0, and missing RTL messages get LRI..PDI isolation.
+    /// Unknown keys are ignored, missing keys walk parent locales and then locale 0, and missing RTL messages get LRI..PDI isolation.
     public func loadJSON(locale: Int, json: String) throws {
         guard locale >= 0 && locale < messages.count else {
             throw I18nError.unknownLocale(locale)
@@ -916,20 +855,19 @@ public struct Catalog: Sendable, Equatable {
               let dict = raw as? [String: Any] else {
             throw I18nError.invalidJSON("not a JSON object")
         }
-        let isTargetRTL = locales.indices.contains(locale) && locales[locale].rtl
-        let isSourceRTL = locales.first?.rtl ?? false
-        let isolate: ((String) -> String?)? = (isTargetRTL && !isSourceRTL)
-            ? { key in
-                guard let k = Catalog.find(keys, name: key) else { return nil }
-                return messages.first?.get(k)
-            }
-            : nil
         let (text, spans) = Catalog.blob(
             keys: keys,
             message: { dict[$0] as? String },
-            isolate: isolate
+            isolate: { key in
+                LocaleFallback.isolatedFallback(key, plurals: plurals, chain: fallbackChain(locale),
+                    isRTL: { locales.indices.contains($0) && locales[$0].rtl }, message: { index, name in
+                        if index == locale { return dict[name] as? String }
+                        guard messages.indices.contains(index), let k = Catalog.find(keys, name: name) else { return nil }
+                        return messages[index].get(k)
+                    })
+            }
         )
-        target.setIfAbsent(text: text, spans: spans)
+        target.publishOnce { (text, spans) }
     }
 
     /// Fills a locale the build left for run time (`Messages.later()`) from the blob the build
@@ -947,7 +885,7 @@ public struct Catalog: Sendable, Equatable {
         if overflow || spans.count != expectedBytes {
             throw I18nError.invalidSpanTable(bytes: spans.count, keys: keys.count)
         }
-        target.setIfAbsent(text: text, spans: spans)
+        target.publishOnce { (text, spans) }
     }
 
     /// Binary search for `name` in UTF-8-byte-sorted `keys`.
@@ -1016,7 +954,11 @@ public struct Catalog: Sendable, Equatable {
         guard idx >= 0 && idx < pluralForms.count else {
             return Array(repeating: nil, count: 6)
         }
-        return pluralForms[idx].map { $0 == UInt32.max ? nil : Int($0) }
+        let row = pluralForms[idx]
+        return (0..<6).map { column in
+            guard row.indices.contains(column), row[column] != .max else { return nil }
+            return Int(exactly: row[column])
+        }
     }
 
     internal func pluralName(for key: I18nPluralKey) -> String {
@@ -1065,19 +1007,25 @@ public struct Catalog: Sendable, Equatable {
 
 /// Multi-locale localization bundle with fallback resolution, plural selection, and `{{var}}` formatting.
 public struct I18n: Sendable {
-    public private(set) var currentLocale: LocaleInfo
+    /// Ordinary setter calls preserve Swift value semantics. localeController
+    /// explicitly shares the active locale with an app or a worker thread.
+    var localeCell: LocaleCell
+    public var currentLocale: LocaleInfo { localeCell.read().locale }
     public var fallbackLocale: LocaleInfo
     public let catalog: Catalog?
     private var catalogs: [String: Catalog]
     private var localeOrder: [String]
-    private var currentIndex: Int
+    private var catalogTags: [String: String] = [:]
+    private var currentIndex: Int { localeCell.read().index }
+    /// Changes once per successful locale change, including changes by tag.
+    public var localeRevision: UInt64 { localeCell.snapshot().revision }
 
     public init(
         locale: String = "en",
         fallback: String = "en",
         catalogs: [Catalog] = []
     ) {
-        self.currentLocale = LocaleInfo(locale)
+        let current = LocaleInfo(locale)
         self.fallbackLocale = LocaleInfo(fallback)
         self.catalog = nil
         var map: [String: Catalog] = [:]
@@ -1090,8 +1038,11 @@ public struct I18n: Sendable {
             map[tag] = cat
         }
         self.catalogs = map
+        for tag in order {
+            if let key = LocaleFallback.tags(tag).first, catalogTags[key] == nil { catalogTags[key] = tag }
+        }
         self.localeOrder = order
-        self.currentIndex = order.firstIndex(of: self.currentLocale.tag) ?? 0
+        self.localeCell = LocaleCell(order.firstIndex(of: current.tag) ?? 0, current)
     }
 
     /// Initializes a translator over a multi-locale blob `Catalog`, starting at locale index 0
@@ -1099,11 +1050,10 @@ public struct I18n: Sendable {
     public init(catalog: Catalog) {
         self.catalog = catalog
         let first = catalog.locales.first ?? .root
-        self.currentLocale = first
+        self.localeCell = LocaleCell(0, first)
         self.fallbackLocale = first
         self.catalogs = [:]
         self.localeOrder = catalog.locales.map(\.tag)
-        self.currentIndex = 0
     }
 
     /// Supported locales in catalog order.
@@ -1119,17 +1069,16 @@ public struct I18n: Sendable {
 
     /// Returns `LocaleInfo` for the current locale, falling back to the first locale or root (`und`).
     public func info() -> LocaleInfo {
+        let current = localeCell.read()
         let all = locales
-        if currentIndex >= 0 && currentIndex < all.count {
-            return all[currentIndex]
-        }
+        if all.indices.contains(current.index) { return all[current.index] }
         if let first = all.first {
             return first
         }
         if catalog != nil {
             return .root
         }
-        return currentLocale
+        return current.locale
     }
 
     /// Returns the index in `locales` whose `id` matches `id`, or `nil`.
@@ -1138,40 +1087,58 @@ public struct I18n: Sendable {
     }
 
     public mutating func insert(_ catalog: Catalog) {
+        if !isKnownUniquelyReferenced(&localeCell) { self = detached() }
         let tag = catalog.locale.tag
         if catalogs[tag] == nil {
             localeOrder.append(tag)
         }
         catalogs[tag] = catalog
+        if let key = LocaleFallback.tags(tag).first, catalogTags[key] == nil { catalogTags[key] = tag }
     }
 
-    public mutating func setLocale(_ tag: String) {
+    private mutating func detachIfShared() {
+        if !isKnownUniquelyReferenced(&localeCell) { self = detached() }
+    }
+
+    /// Signal new runtime messages without switching locales.
+    public mutating func invalidate() {
+        detachIfShared()
+        localeCell.invalidate()
+    }
+
+    func target(_ tag: String) -> (Int, LocaleInfo)? {
         if let catalog {
             let idx = negotiate(requested: [tag])
-            if let matched = catalog.locales.indices.contains(idx) ? idx : catalog.locales.firstIndex(where: { $0.tag == tag }) {
-                _ = setLocale(matched)
-            }
-            return
+            guard catalog.locales.indices.contains(idx) else { return nil }
+            return (idx, catalog.locales[idx])
         }
         let best = negotiateLocale(
             requested: [tag],
-            available: Array(catalogs.keys),
+            available: localeOrder,
             default: fallbackLocale.tag
         )
-        currentLocale = LocaleInfo(best)
-        currentIndex = localeOrder.firstIndex(of: best) ?? 0
+        return (localeOrder.firstIndex(of: best) ?? 0, catalogs[best]?.locale ?? LocaleInfo(best))
     }
 
-    /// Selects locale by index into `locales`, returning whether the active locale changed.
-    /// Out-of-bounds indices are ignored and return `false`.
+    @discardableResult
+    private mutating func setLocale(_ index: Int, _ locale: LocaleInfo) -> Bool {
+        let value = localeCell.snapshot()
+        guard value.index != index || value.locale.tag != locale.tag else { return false }
+        detachIfShared()
+        return localeCell.set(index, locale)
+    }
+
+    public mutating func setLocale(_ tag: String) {
+        guard let (index, locale) = target(tag) else { return }
+        setLocale(index, locale)
+    }
+
+    /// Selects a locale by index. Invalid and unchanged indices are no-ops.
     @discardableResult
     public mutating func setLocale(_ index: Int) -> Bool {
         let all = locales
-        guard index >= 0 && index < all.count else { return false }
-        let changed = currentIndex != index
-        currentIndex = index
-        currentLocale = all[index]
-        return changed
+        guard all.indices.contains(index) else { return false }
+        return setLocale(index, all[index])
     }
 
     public var isRTL: Bool { currentLocale.isRTL }
@@ -1208,20 +1175,11 @@ public struct I18n: Sendable {
             let tags = catalog.locales.map(\.tag)
             return negotiateLocale(requested: preferred, available: tags, default: fallbackLocale.tag)
         }
-        return negotiateLocale(requested: preferred, available: Array(catalogs.keys), default: fallbackLocale.tag)
+        return negotiateLocale(requested: preferred, available: localeOrder, default: fallbackLocale.tag)
     }
 
     private func activeFormats() -> LocaleFormats {
-        if let catalog {
-            if currentIndex >= 0 && currentIndex < catalog.locales.count {
-                return LocaleFormats(catalog.locales[currentIndex].tag)
-            }
-            if let first = catalog.locales.first {
-                return LocaleFormats(first.tag)
-            }
-            return .root
-        }
-        return LocaleFormats(currentLocale.tag)
+        localeCell.formatter(for: currentLocale)
     }
 
     /// Formats `n` with the current locale's digits and grouping (`1,234`, `1.234`).
@@ -1299,12 +1257,11 @@ public struct I18n: Sendable {
             return key.rawValue
         }
         let all = locales
-        guard locale >= 0 && locale < all.count else { return t(key.rawValue) }
-        let loc = all[locale]
-        if let cat = catalogs[loc.tag], case .single(let tmpl)? = cat.entries[key.rawValue] {
-            return tmpl.render([:])
+        let requested = all.indices.contains(locale) ? all[locale] : all.first ?? fallbackLocale
+        for cat in dictionaryChain(from: requested) {
+            if case .single(let tmpl)? = cat.entries[key.rawValue] { return tmpl.render([:]) }
         }
-        return t(key.rawValue)
+        return key.rawValue
     }
 
     /// Strongly-typed template formatting using a generated `I18nKey`.
@@ -1317,12 +1274,46 @@ public struct I18n: Sendable {
 
     /// Returns the raw template string of plural base `key` for `count`'s CLDR category in the current locale.
     public func pluralRaw(_ key: I18nPluralKey, count: Int) -> String {
-        pluralForm(key, category: pluralCategory(for: count))
+        let current = localeCell.read()
+        return pluralForm(key, category: PluralCategory.select(count: count, locale: current.locale), current: current)
     }
 
-    /// Returns the template string of plural base `key` for an explicit `category`, trying
-    /// `current[category] ?? source[category]` before `current[.other] ?? source[.other]`.
+    public func pluralI64(_ key: I18nPluralKey, count: Int64) -> String {
+        let current = localeCell.read()
+        return pluralForm(key, category: CardinalOperands(count.magnitude).category(current.locale), current: current)
+    }
+
+    public func pluralDecimal(_ key: I18nPluralKey, count: FixedDecimal) -> String {
+        let current = localeCell.read()
+        return pluralForm(key, category: CardinalOperands(count).category(current.locale), current: current)
+    }
+
+    public func pluralCategoryI64(_ count: Int64) -> PluralCategory {
+        activeFormats().pluralI64(count)
+    }
+
+    public func pluralCategoryDecimal(_ count: FixedDecimal) -> PluralCategory {
+        activeFormats().pluralDecimal(count)
+    }
+
+    public func pluralCategory(for count: FixedDecimal) -> PluralCategory {
+        pluralCategoryDecimal(count)
+    }
+
+    public func formatDecimal(_ value: FixedDecimal) -> String {
+        activeFormats().formatDecimal(value)
+    }
+
+    /// Try the requested form and then "other" before moving to the next locale.
     public func pluralForm(_ key: I18nPluralKey, category: PluralCategory) -> String {
+        pluralForm(key, category: category, current: localeCell.read())
+    }
+
+    /// Category and template always use the same snapshot, including while
+    /// a controller switches a shared catalog on another thread.
+    private func pluralForm(
+        _ key: I18nPluralKey, category: PluralCategory, current: LocaleSnapshot
+    ) -> String {
         if let catalog {
             let forms = catalog.pluralForms(for: key)
             let catIndex: (PluralCategory) -> Int = { cat in
@@ -1335,25 +1326,52 @@ public struct I18n: Sendable {
                 case .other: return 5
                 }
             }
-            func pick(_ cat: PluralCategory) -> String? {
-                guard let keyIdx = forms[catIndex(cat)] else { return nil }
-                return blobGet(catalog: catalog, locale: currentIndex, keyIndex: keyIdx)
+            let requested = forms[catIndex(category)]
+            let other = forms[catIndex(.other)]
+            for i in catalog.fallbackChain(current.index) where catalog.messages.indices.contains(i) {
+                let messages = catalog.messages[i]
+                if let requested, let value = messages.get(requested) { return value }
+                if let other, let value = messages.get(other) { return value }
             }
-            return pick(category) ?? pick(.other) ?? catalog.pluralName(for: key)
+            return catalog.pluralName(for: key)
         }
-        return pickPluralTemplate(key.rawValue, category: category)?.render([:]) ?? key.rawValue
+        return pickPluralTemplate(key.rawValue, category: category, in: current.locale)?.source ?? key.rawValue
     }
 
-    /// Strongly-typed plural formatting using a generated `I18nPluralKey`.
     public func pluralFormat(_ key: I18nPluralKey, count: Int, args: [String: String] = [:]) -> String {
+        pluralFormatI64(key, count: Int64(count), args: args)
+    }
+
+    public func pluralFormatI64(_ key: I18nPluralKey, count: Int64, args: [String: String] = [:]) -> String {
+        renderPlural(key, operands: CardinalOperands(count.magnitude), count: String(count), args: args)
+    }
+
+    public func pluralFormatDecimal(
+        _ key: I18nPluralKey, count: FixedDecimal, args: [String: String] = [:]
+    ) -> String {
+        renderPlural(key, operands: CardinalOperands(count), count: count.description, args: args)
+    }
+
+    private func renderPlural(
+        _ key: I18nPluralKey, operands: CardinalOperands, count: String, args: [String: String]
+    ) -> String {
+        let current = localeCell.read()
+        let category = operands.category(current.locale)
+        let fallback = ("count", count)
         if catalog != nil {
-            var merged = args
-            if merged["count"] == nil {
-                merged["count"] = String(count)
-            }
-            return Template(pluralRaw(key, count: count)).render(merged)
+            return Template(pluralForm(key, category: category, current: current)).render(args, fallback: fallback)
         }
-        return plural(key.rawValue, count: count, args: args)
+        if let template = pickPluralTemplate(key.rawValue, category: category, in: current.locale) {
+            return template.render(args, fallback: fallback)
+        }
+        for cat in dictionaryChain(from: current.locale) {
+            if case .single(let template)? = cat.entries[key.rawValue] { return template.render(args, fallback: fallback) }
+        }
+        return key.rawValue
+    }
+
+    public func plural(_ key: I18nPluralKey, count: FixedDecimal, args: [String: String] = [:]) -> String {
+        pluralFormatDecimal(key, count: count, args: args)
     }
 
     /// Strongly-typed plural formatting using a generated `I18nPluralKey`.
@@ -1384,66 +1402,36 @@ public struct I18n: Sendable {
 
     /// Looks up and formats a pluralized message for `count`, automatically injecting `{{count}}`.
     public func plural(_ key: String, count: Int, args: [String: String] = [:]) -> String {
-        var merged = args
-        if merged["count"] == nil {
-            merged["count"] = String(count)
-        }
-        if catalog != nil {
-            return pluralFormat(I18nPluralKey(key), count: count, args: merged)
-        }
-        let cat = PluralCategory.select(count: count, locale: currentLocale)
-        if let tmpl = pickPluralTemplate(key, category: cat) {
-            return tmpl.render(merged)
-        }
-        if let single = lookupSingle(key) {
-            return single.render(merged)
-        }
-        return key
+        pluralFormat(I18nPluralKey(key), count: count, args: args)
+    }
+
+    public func plural(_ key: String, count: FixedDecimal, args: [String: String] = [:]) -> String {
+        pluralFormatDecimal(I18nPluralKey(key), count: count, args: args)
     }
 
     private func blobGet(catalog: Catalog, locale: Int, keyIndex: Int) -> String? {
-        if locale >= 0 && locale < catalog.messages.count,
-           let local = catalog.messages[locale].get(keyIndex) {
-            return local
-        }
-        return catalog.messages.first?.get(keyIndex)
-    }
-
-    private func pickPluralTemplate(_ key: String, category: PluralCategory) -> Template? {
-        let currentForms = lookupCurrentPluralForms(key)
-        let fallbackForms = lookupFallbackPluralForms(key)
-        if let tmpl = currentForms?[category] ?? fallbackForms?[category] {
-            return tmpl
-        }
-        if let tmpl = currentForms?[.other] ?? fallbackForms?[.other] {
-            return tmpl
-        }
-        return currentForms?.values.first ?? fallbackForms?.values.first
-    }
-
-    private func lookupCurrentPluralForms(_ key: String) -> [PluralCategory: Template]? {
-        if let cat = catalogs[currentLocale.tag], case .plural(let forms)? = cat.entries[key] {
-            return forms
-        }
-        if let cat = catalogs[currentLocale.language], case .plural(let forms)? = cat.entries[key] {
-            return forms
+        for index in catalog.fallbackChain(locale) where catalog.messages.indices.contains(index) {
+            if let value = catalog.messages[index].get(keyIndex) { return value }
         }
         return nil
     }
 
-    private func lookupFallbackPluralForms(_ key: String) -> [PluralCategory: Template]? {
-        if let cat = catalogs[fallbackLocale.tag], case .plural(let forms)? = cat.entries[key] {
-            return forms
+    private func dictionaryChain(from locale: LocaleInfo) -> [Catalog] {
+        let candidates = LocaleFallback.tags(locale.tag) + LocaleFallback.tags(fallbackLocale.tag)
+        var result: [Catalog] = []
+        for tag in candidates {
+            if let match = catalogTags[tag],
+               let cat = catalogs[match], !result.contains(where: { $0.locale.tag == match }) {
+                result.append(cat)
+            }
         }
-        if let cat = catalogs[fallbackLocale.language], case .plural(let forms)? = cat.entries[key] {
-            return forms
-        }
-        return nil
+        return result
     }
 
-    private func lookupSingle(_ key: String) -> Template? {
-        if let entry = lookup(key), case .single(let tmpl) = entry {
-            return tmpl
+    private func pickPluralTemplate(_ key: String, category: PluralCategory, in locale: LocaleInfo) -> Template? {
+        for cat in dictionaryChain(from: locale) {
+            guard case .plural(let forms)? = cat.entries[key] else { continue }
+            if let template = forms[category] ?? forms[.other] { return template }
         }
         return nil
     }
@@ -1453,17 +1441,8 @@ public struct I18n: Sendable {
     }
 
     private func lookupWithLocale(_ key: String) -> (LocaleInfo, CatalogEntry)? {
-        if let cat = catalogs[currentLocale.tag], let e = cat.entries[key] {
-            return (cat.locale, e)
-        }
-        if let cat = catalogs[currentLocale.language], let e = cat.entries[key] {
-            return (cat.locale, e)
-        }
-        if let cat = catalogs[fallbackLocale.tag], let e = cat.entries[key] {
-            return (cat.locale, e)
-        }
-        if let cat = catalogs[fallbackLocale.language], let e = cat.entries[key] {
-            return (cat.locale, e)
+        for cat in dictionaryChain(from: currentLocale) {
+            if let entry = cat.entries[key] { return (cat.locale, entry) }
         }
         return nil
     }

@@ -1,195 +1,242 @@
 import Foundation
-#if canImport(Darwin)
+#if os(Linux) && canImport(CRuneGL)
+import CRuneGL
+#elseif canImport(Darwin)
 import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#elseif canImport(Musl)
-import Musl
 #endif
 
-/// Single memory plane of a Linux DMA-BUF frame (`rune::native_surface::linux::DmabufPlane`, `#862`).
-public struct DmabufPlane: Sendable, Equatable {
-    /// File descriptor referring to the DMA-BUF backing object (non-negative).
-    public var fd: Int32
-    /// Byte offset of this plane within the DMA-BUF.
-    public var offset: UInt32
-    /// Row stride in bytes (must be at least `width * 4` for linear ARGB8888).
-    public var stride: UInt32
-
-    public init(fd: Int32, offset: UInt32 = 0, stride: UInt32) {
-        self.fd = fd
-        self.offset = offset
-        self.stride = stride
-    }
-}
-
-/// Cross-process Linux DMA-BUF frame descriptor (`rune::native_surface::linux::Dmabuf`, `#862`).
-///
-/// Supports linear ARGB8888 (`DRM_FORMAT_ARGB8888`, `0x34325241`) and XRGB8888 (`0x34325258`)
-/// single-plane buffers. Fires `onRelease` exactly once when the frame is dropped or rejected
-/// so the producer never hangs waiting for a frame completion.
-public final class Dmabuf: @unchecked Sendable {
-    /// `DRM_FORMAT_ARGB8888` (`'A','R','2','4'`).
-    public static let formatARGB8888: UInt32 = 0x3432_5241
-    /// `DRM_FORMAT_XRGB8888` (`'X','R','2','4'`).
-    public static let formatXRGB8888: UInt32 = 0x3432_5258
-    /// `DRM_FORMAT_MOD_LINEAR`.
+/// A producer submission over an allocation that may be reused after the
+/// reader completes. Placement variants share the same read and release.
+public final class Dmabuf: Sendable {
+    public static let formatARGB8888 = DmabufFormat.argb8888.rawValue
+    public static let formatXRGB8888 = DmabufFormat.xrgb8888.rawValue
+    public static let formatABGR8888 = DmabufFormat.abgr8888.rawValue
+    public static let formatXBGR8888 = DmabufFormat.xbgr8888.rawValue
+    public static let formatABGR2101010 = DmabufFormat.abgr2101010.rawValue
+    public static let formatXBGR2101010 = DmabufFormat.xbgr2101010.rawValue
+    public static let formatARGB2101010 = DmabufFormat.argb2101010.rawValue
+    public static let formatXRGB2101010 = DmabufFormat.xrgb2101010.rawValue
+    public static let formatABGR16161616F = DmabufFormat.abgr16161616F.rawValue
+    public static let formatXBGR16161616F = DmabufFormat.xbgr16161616F.rawValue
+    public static let formatNV12 = DmabufFormat.nv12.rawValue
+    public static let formatP010 = DmabufFormat.p010.rawValue
     public static let modifierLinear: UInt64 = 0
+    public static let modifierInvalid: UInt64 = 0x00ff_ffff_ffff_ffff
 
-    public let width: UInt32
-    public let height: UInt32
-    public let drmFormat: UInt32
-    public let modifier: UInt64
-    public let plane: DmabufPlane
-    private let ownsFd: Bool
-    private let lock = NSLock()
-    private var released = false
-    private var onRelease: (@Sendable () throws -> Void)?
+    public let buffer: DmabufBuffer
+    public let color: SurfaceColorInfo
+    public let fullRange: Bool
+    public let hdrPeakNits: Float?
+    public let producerFence: ProducerFence?
+    public var hasProducerFence: Bool { producerFence != nil }
+    public var width: UInt32 { buffer.size.0 }
+    public var height: UInt32 { buffer.size.1 }
+    public var size: (UInt32, UInt32) { buffer.size }
+    public var drmFormat: UInt32 { buffer.fourcc }
+    public var modifier: UInt64 { buffer.modifier }
+    public var plane: DmabufPlane { buffer.planes[0] }
+    public var format: SurfacePixelFormat { buffer.layout.surfaceFormat(fullRange: fullRange) }
 
-    public init(
-        width: UInt32,
-        height: UInt32,
-        drmFormat: UInt32 = Dmabuf.formatARGB8888,
-        modifier: UInt64 = Dmabuf.modifierLinear,
-        plane: DmabufPlane,
-        ownsFd: Bool = false,
-        onRelease: (@Sendable () -> Void)? = nil
-    ) throws {
-        guard width >= 1 && height >= 1 && width <= 16_384 && height <= 16_384 else {
-            onRelease?()
-            throw NativeSurfaceError.dimensionsOutOfRange(width: width, height: height)
-        }
-        guard drmFormat == Self.formatARGB8888 || drmFormat == Self.formatXRGB8888 else {
-            onRelease?()
-            throw NativeSurfaceError.importFailed("dmabuf supports linear ARGB8888/XRGB8888 only")
-        }
-        guard modifier == Self.modifierLinear else {
-            onRelease?()
-            throw NativeSurfaceError.importFailed("dmabuf modifier must be linear (0)")
-        }
-        guard plane.fd >= 0 else {
-            onRelease?()
-            throw NativeSurfaceError.importFailed("dmabuf plane fd must be non-negative")
-        }
-        let minStride = UInt64(width) * 4
-        guard UInt64(plane.stride) >= minStride else {
-            onRelease?()
-            throw NativeSurfaceError.importFailed("dmabuf stride \(plane.stride) is smaller than row bytes \(minStride)")
-        }
-        let total = UInt64(plane.offset) + UInt64(plane.stride) * UInt64(height)
-        guard total <= UInt64(Int.max) else {
-            onRelease?()
-            throw NativeSurfaceError.importFailed("dmabuf plane byte range overflows")
-        }
-        self.width = width
-        self.height = height
-        self.drmFormat = drmFormat
-        self.modifier = modifier
-        self.plane = plane
-        self.ownsFd = ownsFd
-        self.onRelease = onRelease.map { fn in { @Sendable in fn() } }
-    }
+    private typealias Callback = @Sendable (Result<Void, NativeSurfaceError>) throws -> Void
 
-    public var size: (UInt32, UInt32) { (width, height) }
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var result: Result<[Data], NativeSurfaceError>?
+        var callback: Callback?
+        var callbackOnSkip = false
+        var released = false
+        var directSampled = false
 
-    /// Replaces the release callback, dropping any previous callback outside the lock (`1a3eb449f`).
-    @discardableResult
-    public func setOnRelease(_ callback: @escaping @Sendable () -> Void) -> Self {
-        let old: (@Sendable () throws -> Void)? = lock.withLock {
-            let prev = onRelease
-            onRelease = { callback() }
-            return prev
+        func replace(_ callback: @escaping Callback, onSkip: Bool) {
+            let previous = lock.withLock {
+                let previous = self.callback
+                self.callback = callback
+                self.callbackOnSkip = onSkip
+                return previous
+            }
+            withExtendedLifetime(previous) {}
         }
-        withExtendedLifetime(old) {}
-        return self
-    }
 
-    /// Test seam installing a throwing release callback dropped outside the lock (`1a3eb449f`).
-    @discardableResult
-    internal func setThrowingOnRelease(_ callback: @escaping @Sendable () throws -> Void) -> Self {
-        let old: (@Sendable () throws -> Void)? = lock.withLock {
-            let prev = onRelease
-            onRelease = callback
-            return prev
-        }
-        withExtendedLifetime(old) {}
-        return self
-    }
-
-    /// Notifies the producer once that Rune is finished reading (or rejected) this dmabuf.
-    public func notifyReleased() {
-        let cb: (@Sendable () throws -> Void)? = lock.withLock {
+        func take() -> Callback? {
             guard !released else { return nil }
             released = true
-            let fn = onRelease
-            onRelease = nil
-            return fn
+            defer { callback = nil }
+            return callback
         }
-        if let cb {
-            try? cb()
+
+        deinit {
+            if callbackOnSkip || directSampled { try? callback?(.success(())) }
         }
     }
 
-    /// Reads tightly packed BGRA8 bytes from a linear CPU-mappable dmabuf fd (fallback / reference).
-    public func readLinearBGRA() throws -> Data {
-        #if os(Linux) || os(macOS)
-        let rowBytes = Int(width) * 4
-        let strideBytes = Int(plane.stride)
-        let totalSize = Int(plane.offset) + strideBytes * Int(height)
-        guard totalSize > 0 else {
-            throw NativeSurfaceError.importFailed("dmabuf size is empty")
-        }
-        let ptr = mmap(nil, totalSize, PROT_READ, MAP_SHARED, plane.fd, 0)
-        guard ptr != MAP_FAILED, let base = ptr else {
-            throw NativeSurfaceError.importFailed("dmabuf mmap failed (errno \(errno))")
-        }
-        defer { munmap(base, totalSize) }
-        var out = Data(count: rowBytes * Int(height))
-        let srcStart = base.advanced(by: Int(plane.offset))
-        out.withUnsafeMutableBytes { dstRaw in
-            guard let dst = dstRaw.baseAddress else { return }
-            for y in 0..<Int(height) {
-                memcpy(dst.advanced(by: y * rowBytes), srcStart.advanced(by: y * strideBytes), rowBytes)
-                if drmFormat == Self.formatXRGB8888 {
-                    let row = dst.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt8.self)
-                    for x in 0..<Int(width) {
-                        row[x * 4 + 3] = 255
-                    }
-                }
+    private let state: State
+
+    private init(buffer: DmabufBuffer, state: State, color: SurfaceColorInfo,
+                 fullRange: Bool, peak: Float?, fence: ProducerFence? = nil) {
+        self.buffer = buffer
+        self.state = state
+        self.color = color
+        self.fullRange = fullRange
+        hdrPeakNits = peak
+        producerFence = fence
+    }
+
+    public convenience init(buffer: DmabufBuffer) {
+        let color = SurfaceColorInfo(transfer: buffer.layout.defaultTransfer)
+        self.init(buffer: buffer, state: State(), color: color, fullRange: false, peak: nil)
+    }
+
+    /// Original linear, single-plane convenience API. It accepts borrowed
+    /// descriptors whose availability is checked at read time. Multi-plane
+    /// submissions and explicit tiled layouts use DmabufBuffer.
+    public convenience init(
+        width: UInt32, height: UInt32, drmFormat: UInt32 = Dmabuf.formatARGB8888,
+        modifier: UInt64 = Dmabuf.modifierLinear, plane: DmabufPlane,
+        ownsFd: Bool = false, onRelease: (@Sendable () -> Void)? = nil
+    ) throws {
+        do {
+            guard modifier == Self.modifierLinear, plane.modifier == Self.modifierLinear else {
+                throw NativeSurfaceError.importFailed("single-plane dmabuf convenience requires a linear modifier")
             }
+            let buffer = try DmabufBuffer(planes: [plane], size: (width, height), fourcc: drmFormat,
+                                          ownsFds: ownsFd, inspectDescriptors: false)
+            self.init(buffer: buffer)
+            if let onRelease { setOnRelease(onRelease) }
+        } catch {
+            onRelease?()
+            throw error
         }
-        return out
-        #else
-        throw NativeSurfaceError.importFailed("dmabuf readback requires POSIX mmap")
-        #endif
     }
 
-    deinit {
-        notifyReleased()
-        #if os(Linux) || os(macOS)
-        if ownsFd && plane.fd >= 0 {
-            _ = close(plane.fd)
+    public func withColor(_ color: SurfaceColorInfo) -> Dmabuf {
+        Dmabuf(buffer: buffer, state: state, color: color, fullRange: fullRange, peak: hdrPeakNits, fence: producerFence)
+    }
+
+    public func withFullRange(_ value: Bool) -> Dmabuf {
+        Dmabuf(buffer: buffer, state: state, color: color, fullRange: value, peak: hdrPeakNits, fence: producerFence)
+    }
+
+    public func withHDRPeakNits(_ value: Float) -> Dmabuf {
+        Dmabuf(buffer: buffer, state: state, color: color, fullRange: fullRange, peak: SurfaceHDR.sanitizePeakNits(value), fence: producerFence)
+    }
+
+    public func withProducerFence(_ fence: ProducerFence) -> Dmabuf {
+        Dmabuf(buffer: buffer, state: state, color: color, fullRange: fullRange, peak: hdrPeakNits, fence: fence)
+    }
+
+    #if os(Linux)
+    /// Transfer ownership of a sync_file descriptor to the frame.
+    public func acquireFence(_ fd: Int32) -> Dmabuf { withProducerFence(.fromSyncFile(fd)) }
+    #endif
+
+    /// Reports read or import errors exactly once. Unused submissions do not
+    /// call this hook. Use GPUFrame.onRelease to recycle even skipped frames.
+    @discardableResult
+    public func onRead(_ callback: @escaping @Sendable (Result<Void, NativeSurfaceError>) -> Void) -> Self {
+        state.replace(callback, onSkip: false)
+        return self
+    }
+
+    @discardableResult
+    public func setOnRelease(_ callback: @escaping @Sendable () -> Void) -> Self {
+        setThrowingOnRelease(callback)
+    }
+
+    @discardableResult
+    internal func setThrowingOnRelease(_ callback: @escaping @Sendable () throws -> Void) -> Self {
+        state.replace({ _ in try callback() }, onSkip: true)
+        return self
+    }
+
+    public func notifyReleased() {
+        let callback = state.lock.withLock { state.take() }
+        try? callback?(.success(()))
+    }
+
+    internal func failRead(_ error: NativeSurfaceError) {
+        let callback = state.lock.withLock { state.take() }
+        try? callback?(.failure(error))
+    }
+
+    /// A direct import borrows the original allocation until all sampling
+    /// submissions and all views of this frame have finished. Serialize the
+    /// first import with the software copy and its producer notification.
+    internal func importDirect(_ importTextures: () -> Bool) -> Bool {
+        state.lock.withLock {
+            guard !state.released, state.result == nil, importTextures() else { return false }
+            state.directSampled = true
+            return true
         }
-        #endif
+    }
+
+    public func readLinearBGRA() throws -> Data {
+        guard format == .bgra else { throw NativeSurfaceError.importFailed("expected a packed BGRA surface") }
+        return try readLinearPlanes()[0]
+    }
+
+    /// Cache a private immutable copy before releasing the producer. A second
+    /// view can then read this submission even after the fd has been recycled.
+    public func readLinearPlanes() throws -> [Data] {
+        try producerFence?.requireReadyForCPU()
+        let (result, callback) = state.lock.withLock { () -> (Result<[Data], NativeSurfaceError>, Callback?) in
+            if let result = state.result { return (result, nil) }
+            let result: Result<[Data], NativeSurfaceError>
+            do throws(NativeSurfaceError) { result = .success(try copyPlanes()) }
+            catch { result = .failure(error) }
+            state.result = result
+            return (result, state.directSampled ? nil : state.take())
+        }
+        try? callback?(result.map { _ in () })
+        return try result.get()
+    }
+
+    private func copyPlanes() throws(NativeSurfaceError) -> [Data] {
+        guard modifier == Self.modifierLinear else {
+            throw .importFailed("tiled dmabuf needs an external image importer")
+        }
+        guard !state.released else { throw .importFailed("dmabuf producer has already been released") }
+        var result: [Data] = []
+        let row = width * UInt32(format.rowBytesPerPixel)
+        for (index, plane) in buffer.planes.enumerated() {
+            let rows = height >> index
+            let count = Int(row) * Int(rows)
+            var raw = Data(count: count)
+            let copied = raw.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) -> Bool in
+                guard let base = bytes.baseAddress else { return false }
+                #if os(Linux) && canImport(CRuneGL)
+                return rune_dmabuf_copy_plane(plane.fd, plane.offset, plane.stride, row, rows,
+                                               base.assumingMemoryBound(to: UInt8.self), count) != 0
+                #elseif canImport(Darwin)
+                for y in 0..<Int(rows) {
+                    let at = off_t(plane.offset) + off_t(y) * off_t(plane.stride)
+                    guard pread(plane.fd, base.advanced(by: Int(row) * y), Int(row), at) == Int(row) else { return false }
+                }
+                return true
+                #else
+                return false
+                #endif
+            }
+            guard copied else { throw .importFailed("unable to read dmabuf plane \(index)") }
+            if index == 0 { buffer.layout.normalize(&raw) }
+            result.append(raw)
+        }
+        return result
     }
 }
 
 public extension NativeSurface {
-    /// Pushes a cross-process Linux DMA-BUF frame (`NativeSurface::push_dmabuf`, `#862`).
     func pushDmabuf(_ frame: Dmabuf, frameId: UInt64) throws {
-        let size = frame.size
-        guard size.0 >= 1 && size.1 >= 1 && size.0 <= 16_384 && size.1 <= 16_384 else {
+        try pushDmabufOriented(frame, orient: .up, frameId: frameId)
+    }
+
+    func pushDmabufOriented(_ frame: Dmabuf, orient: Orient, frameId: UInt64) throws {
+        guard orient.isValid else {
             frame.notifyReleased()
-            throw NativeSurfaceError.dimensionsOutOfRange(width: size.0, height: size.1)
+            throw FrameError.invalidOrient
         }
-        let videoFrame = NativeSurfaceVideoFrame(
-            id: frameId,
-            size: size,
-            format: .bgra,
-            color: .srgb,
-            orient: .up,
-            source: .dmabuf(frame)
-        )
-        replaceFrame(videoFrame)
+        replaceFrame(NativeSurfaceVideoFrame(
+            id: frameId, size: frame.size, format: frame.format, color: frame.color, orient: orient,
+            source: .dmabuf(frame), hdrPeakNits: frame.color.transfer.isHDR ? frame.hdrPeakNits : nil
+        ))
     }
 }

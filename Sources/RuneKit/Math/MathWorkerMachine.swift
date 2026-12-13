@@ -81,6 +81,44 @@ internal enum MathWorkerMachine: Sendable {
             queue.count >= MathWorkerMachine.maxQueued
         }
 
+        /// The browser pulls a command after a frame or the previous
+        /// answer's rasterization has completed. Start the worker's time
+        /// allowance when the host actually posts the command.
+        mutating func sent(_ token: AttemptToken, now: Double) -> Double? {
+            switch state {
+            case let .starting(worker, _) where worker == token:
+                let due = now + MathWorkerMachine.initMs
+                state = .starting(worker: worker, due: due)
+                return due
+            case let .busy(worker, job, attempt, _) where attempt == token:
+                let due = now + MathWorkerMachine.deadlineMs
+                state = .busy(worker: worker, job: job, attempt: attempt, due: due)
+                return due
+            default:
+                return nil
+            }
+        }
+
+        /// Stop a worker when switching asset bundles. Preserve the attempt
+        /// sequence so a late answer cannot complete a newly issued request.
+        mutating func reset() -> (worker: AttemptToken?, jobs: [J]) {
+            let worker: AttemptToken?
+            var jobs: [J] = []
+            switch state {
+            case .idle, .backoff:
+                worker = nil
+            case .starting(let token, _), .ready(let token):
+                worker = token
+            case let .busy(token, job, _, _):
+                worker = token
+                jobs.append(job)
+            }
+            jobs.append(contentsOf: queue.drainAll())
+            failures = 0
+            state = .idle
+            return (worker, jobs)
+        }
+
         internal mutating func step(_ event: Event<J>) -> Effects<Effect<J>> {
             var fx = Effects<Effect<J>>.none
             let prev = state

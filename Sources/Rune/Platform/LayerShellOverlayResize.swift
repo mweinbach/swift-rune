@@ -37,6 +37,11 @@ public struct WaylandConfiguredSize: Sendable, Equatable {
 }
 
 extension OverlaySizing {
+    /// Both initial creation and resize use the device's per-axis texture bound.
+    public static func overlaySurfaceSize(_ size: (Float, Float), scale: Float, maxDim: UInt32) -> (UInt32, UInt32) {
+        overlayRescaleSize(size, scale: scale, maxDim: maxDim)
+    }
+
     /// Physical drawable size for an overlay rescale, clamped to `1...maxDim`
     /// (`overlay/surface.rs::overlay_rescale_size`).
     public static func overlayRescaleSize(_ size: (Float, Float), scale: Float, maxDim: UInt32) -> (UInt32, UInt32) {

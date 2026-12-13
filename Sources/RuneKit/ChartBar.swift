@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitChart
 import Foundation
 import Rune
 
@@ -116,7 +117,7 @@ public struct BarChart<State> {
             marks = marks.fill([[x - half, zero], [x + half, zero], [x + half, y], [x - half, y]], color: tint(i))
         }
         if hoverFn != nil || hovered != nil {
-            var head: El<State> = row().key("readout").h(16.0).gap(6.0).centerY()
+            var head: El<State> = row().key("readout").h(k.textSize(16)).gap(6.0).centerY()
             if let i = hovered {
                 let (name, v) = barList[i]
                 head = head
@@ -182,3 +183,4 @@ public struct BarChart<State> {
         return body
     }
 }
+#endif

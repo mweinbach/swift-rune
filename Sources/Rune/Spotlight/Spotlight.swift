@@ -235,6 +235,48 @@ public enum Spotlight {
         #endif
     }
 
+    /// Replaces one domain in FIFO order. Empty input deletes the domain.
+    /// Each item without its own domain inherits the replacement domain.
+    @discardableResult
+    public static func replaceDomain(_ domain: String, items: [SpotlightItem]) -> Result<Void, SpotlightError> {
+        replaceDomainThen(domain, items: items, onDone: SpotlightSerialQueue.log("replaceDomain"))
+    }
+
+    /// Synchronous failure returns an error without calling `onDone`. An
+    /// accepted request completes exactly once, after deletion and any index.
+    /// Headless requests validate and complete synchronously.
+    @discardableResult
+    public static func replaceDomainThen(
+        _ domain: String, items: [SpotlightItem],
+        onDone: @escaping @Sendable (Result<Void, SpotlightError>) -> Void
+    ) -> Result<Void, SpotlightError> {
+        replaceDomain(domain, items: items, headless: headless(), onDone: onDone)
+    }
+
+    internal static func replaceDomain(
+        _ domain: String, items: [SpotlightItem], headless: Bool,
+        onDone: @escaping SpotlightSerialQueue.Completion
+    ) -> Result<Void, SpotlightError> {
+        let normalized: String
+        switch validateDomain(domain) {
+        case .failure(let error): return .failure(error)
+        case .success(let name): normalized = name
+        }
+        for item in items {
+            if case .failure(let error) = item.validate() { return .failure(error) }
+        }
+        if headless {
+            onDone(.success(()))
+            return .success(())
+        }
+        #if os(macOS) && canImport(CoreSpotlight)
+        return SpotlightMacOS.replaceDomain(normalized, items: items, onDone: onDone)
+        #else
+        _ = normalized
+        return .failure(.unsupported)
+        #endif
+    }
+
     // MARK: Helpers
 
     /// Test override for `crate::is_headless()` (nil = detect).

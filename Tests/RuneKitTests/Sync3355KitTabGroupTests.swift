@@ -455,7 +455,7 @@ struct Sync3355KitTabGroupTests {
         rig.frame()
         rig.up(Vec2(t.x + 400, t.y))
         rig.settle()
-        #expect(rig.state.tabReorders == [TabReorder(from: 0, to: 1)])
+        #expect(rig.state.tabReorders == [TabReorder(id: "t0", from: 0, to: 1)])
         #expect(rig.state.tabs == ["t1", "t0", "t2", "t3", "t4"])
 
         // 4. Ungrouped t2 cannot drag into alpha or beta.

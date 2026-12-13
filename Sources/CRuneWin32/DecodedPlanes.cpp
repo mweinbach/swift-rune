@@ -11,6 +11,7 @@
 #include <utility>
 #include "D3DTextureBlit.h"
 #include "D3DVideoPlanes.h"
+#include "SystemLibrary.hpp"
 #include "include/RuneDecodedPlanes.h"
 
 using Microsoft::WRL::ComPtr;
@@ -33,7 +34,7 @@ HRESULT readRows(const NV12Image &image, ComPtr<ID3D11Texture2D> &staging, Reade
     D3D11_MAPPED_SUBRESOURCE map{};
     HRESULT hr = image.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map);
     if (FAILED(hr)) return hr;
-    if (map.RowPitch < image.width) hr = E_UNEXPECTED;
+    if (!map.pData || map.RowPitch < image.width * (image.desc.Format == DXGI_FORMAT_P010 ? 2u : 1u)) hr = E_UNEXPECTED;
     else {
         auto *y = static_cast<const uint8_t *>(map.pData);
         // NV12 chroma begins after every coded luma row, including padded rows the view crops.
@@ -44,9 +45,9 @@ HRESULT readRows(const NV12Image &image, ComPtr<ID3D11Texture2D> &staging, Reade
     return hr;
 }
 
-HRESULT splitShader(ID3D11Device *device, ID3D11ComputeShader **result) {
+HRESULT splitShader(ID3D11Device *device, bool p010, ID3D11ComputeShader **result) {
     static const auto compile = [] {
-        HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        HMODULE compiler = RuneSystemLibrary::load(L"d3dcompiler_47.dll");
         return compiler ? reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
     }();
     if (!compile) return E_NOINTERFACE;
@@ -55,19 +56,40 @@ HRESULT splitShader(ID3D11Device *device, ID3D11ComputeShader **result) {
     static constexpr char code[] = R"(
 Texture2D<float> y : register(t0);
 Texture2D<float2> uv : register(t1);
+#ifdef P010
+RWTexture2D<unorm float2> outY : register(u0);
+RWTexture2D<unorm float4> outUV : register(u1);
+float2 bytes(float value) {
+    uint word = (uint)round(saturate(value) * 65535.0);
+    return float2(word & 255u, word >> 8u) / 255.0;
+}
+#else
 RWTexture2D<unorm float> outY : register(u0);
 RWTexture2D<unorm float2> outUV : register(u1);
+#endif
 [numthreads(8,8,1)] void split(uint3 pos : SV_DispatchThreadID) {
     uint w, h; outY.GetDimensions(w, h);
+#ifdef P010
+    if (pos.x < w && pos.y < h) outY[pos.xy] = bytes(y.Load(int3(pos.xy, 0)));
+    if (pos.x < w/2 && pos.y < h/2) {
+        float2 value = uv.Load(int3(pos.xy, 0));
+        outUV[pos.xy] = float4(bytes(value.x), bytes(value.y));
+    }
+#else
     if (pos.x < w && pos.y < h) outY[pos.xy] = y.Load(int3(pos.xy, 0));
     if (pos.x < w/2 && pos.y < h/2) outUV[pos.xy] = uv.Load(int3(pos.xy, 0));
+#endif
 })";
-    static const ComPtr<ID3DBlob> bytecode = [] {
+    auto makeShader = [](bool tenBit) {
+        const D3D_SHADER_MACRO defines[] = {{"P010", "1"}, {nullptr, nullptr}};
         ComPtr<ID3DBlob> shader;
-        compile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "split", "cs_5_0",
+        compile(code, sizeof(code) - 1, nullptr, tenBit ? defines : nullptr, nullptr, "split", "cs_5_0",
                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, nullptr);
         return shader;
-    }();
+    };
+    static const ComPtr<ID3DBlob> nv12Shader = makeShader(false);
+    static const ComPtr<ID3DBlob> p010Shader = makeShader(true);
+    const auto &bytecode = p010 ? p010Shader : nv12Shader;
     return bytecode ? device->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, result) : E_FAIL;
 }
 
@@ -89,10 +111,13 @@ HRESULT rune_video::SplitPlanes::viewsFor(ID3D11Device *device, ID3D11Texture2D 
     D3D11_SHADER_RESOURCE_VIEW_DESC view{};
     view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     view.Texture2D.MipLevels = 1;
-    view.Format = DXGI_FORMAT_R8_UNORM;
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    const bool tenBit = desc.Format == DXGI_FORMAT_P010;
+    view.Format = tenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     HRESULT hr = device->CreateShaderResourceView(source, &view, &slot.y);
     if (FAILED(hr)) return hr;
-    view.Format = DXGI_FORMAT_R8G8_UNORM;
+    view.Format = tenBit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
     hr = device->CreateShaderResourceView(source, &view, &slot.uv);
     if (FAILED(hr)) return hr;
     out[0] = slot.y.Get();
@@ -103,9 +128,11 @@ HRESULT rune_video::SplitPlanes::viewsFor(ID3D11Device *device, ID3D11Texture2D 
 }
 
 HRESULT rune_video::SplitPlanes::run(const NV12Image &image) {
-    const DXGI_FORMAT formats[2] = { DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM };
+    const bool tenBit = image.desc.Format == DXGI_FORMAT_P010;
+    const DXGI_FORMAT formats[2] = { tenBit ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM,
+                                     tenBit ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8_UNORM };
     HRESULT hr;
-    if (!shader && FAILED(hr = splitShader(image.device.Get(), &shader))) return hr;
+    if (!shader && FAILED(hr = splitShader(image.device.Get(), tenBit, &shader))) return hr;
     if (!commands && FAILED(hr = image.device->CreateDeferredContext(0, &commands))) return hr;
     ID3D11Texture2D *source = image.texture;
     if (!(image.desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
@@ -148,6 +175,7 @@ HRESULT rune_video::SplitPlanes::run(const NV12Image &image) {
 struct RuneWinPlaneUploader {
     ComPtr<ID3D11Device> device;
     UINT storageW = 0, storageH = 0, width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     bool tryInterop = true;
     SplitPlanes split;
     ComPtr<ID3D11Texture2D> staging;
@@ -161,14 +189,15 @@ int rune_win_plane_copy_gl(void *opaque, uint32_t yTexture, uint32_t uvTexture) 
     if (!copy || !copy->uploader || !yTexture || !uvTexture) return 0;
     copy->transferred_on_gpu = 0;
     NV12Image image{static_cast<ID3D11Texture2D *>(copy->texture), copy->width, copy->height};
-    if (!image.open()) return 0;
+    if (!image.open(true)) return 0;
     auto &saved = *copy->uploader;
     if (saved.device.Get() != image.device.Get() || saved.storageW != image.desc.Width || saved.storageH != image.desc.Height
-        || saved.width != image.width || saved.height != image.height) {
+        || saved.width != image.width || saved.height != image.height || saved.format != image.desc.Format) {
         saved = {};
         saved.device = image.device;
         saved.storageW = image.desc.Width;
         saved.storageH = image.desc.Height;
+        saved.format = image.desc.Format;
         saved.width = image.width;
         saved.height = image.height;
     }
@@ -191,13 +220,15 @@ int rune_win_plane_copy_gl(void *opaque, uint32_t yTexture, uint32_t uvTexture) 
     // Drivers without interop upload both encoded planes directly from a single mapped staging texture.
     return SUCCEEDED(readRows(image, saved.staging, [&](const uint8_t *y, const uint8_t *uv, UINT stride) {
         constexpr GLenum red = 0x1903, rg = 0x8227, rowLength = 0x0cf2;
-        if (stride % 2) return E_UNEXPECTED;
-        rune_lazy_glPixelStorei(rowLength, (GLint)stride);
+        const bool p010 = image.desc.Format == DXGI_FORMAT_P010;
+        const UINT bpc = p010 ? 2 : 1;
+        if (stride % (2 * bpc)) return E_UNEXPECTED;
+        rune_lazy_glPixelStorei(rowLength, (GLint)(stride / bpc));
         rune_lazy_glBindTexture(GL_TEXTURE_2D, yTexture);
-        rune_lazy_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width, image.height, red, GL_UNSIGNED_BYTE, y);
-        rune_lazy_glPixelStorei(rowLength, (GLint)(stride / 2));
+        rune_lazy_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width, image.height, p010 ? rg : red, GL_UNSIGNED_BYTE, y);
+        rune_lazy_glPixelStorei(rowLength, (GLint)(stride / (2 * bpc)));
         rune_lazy_glBindTexture(GL_TEXTURE_2D, uvTexture);
-        rune_lazy_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width / 2, image.height / 2, rg, GL_UNSIGNED_BYTE, uv);
+        rune_lazy_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width / 2, image.height / 2, p010 ? GL_RGBA : rg, GL_UNSIGNED_BYTE, uv);
         rune_lazy_glPixelStorei(rowLength, 0);
         return rune_lazy_glGetError() == GL_NO_ERROR ? S_OK : E_FAIL;
     }));

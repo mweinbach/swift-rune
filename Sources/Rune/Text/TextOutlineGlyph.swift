@@ -1,4 +1,5 @@
 import Foundation
+import RuneRef
 #if canImport(CoreText) && canImport(CoreGraphics)
 import CoreText
 import CoreGraphics
@@ -153,8 +154,8 @@ final class TextOutlineStorage {
               smoothing != .hinted && smoothing != .hintedGpu,
               !face.cjk || ppem > 24 else { return nil }
         let key = OutlineStore.Key(font: face.id, glyph: UInt32(glyph))
-        guard case .outline(let record) = store.glyph(key, build: {
-            OutlineBuilder.build(commands: OutlineBuilder.commands(font: font, glyph: glyph), upem: face.upem)
+        guard case .outline(let record) = store.nativeGlyph(key, source: { commands in
+            NativeOutlinePath.fromApple(font: font, glyph: glyph, upem: face.upem, commands: &commands)
         }) else { return nil }
 
         let usesOLEDDilation = profile.oledMode && profile.stemDarkeningEnabled
@@ -237,6 +238,12 @@ extension GlyphAtlas {
         return body()
     }
 
+    #if os(Linux)
+    /// A truncation can synthesize a differently colored ellipsis between two runs. Retain
+    /// independent cluster masks up front so color-only redraws preserve the neutral geometry.
+    @TaskLocal static var ownsElidedInk = false
+    #endif
+
     @inline(__always)
     static func withElidedSpanInks<Result>(_ cut: TextElision, emitGlyphs: Bool, _ body: () -> Result) -> Result {
         #if canImport(CoreText) && canImport(CoreGraphics)
@@ -244,6 +251,8 @@ extension GlyphAtlas {
             let drawn = initialSpanInks.drawn(in: cut)
             return $initialSpanInks.withValue(drawn.isEmpty ? nil : drawn, operation: body)
         }
+        #elseif os(Linux)
+        if emitGlyphs { return $ownsElidedInk.withValue(true, operation: body) }
         #endif
         return body()
     }
@@ -338,10 +347,9 @@ extension TextOutlineGroup {
                         subpixelLayout: lcd ? .rgb : .none, lcdFilter: .box3, clip: clip, fade: fade)
     }
 
-    /// Appends direct outline instances using the shared GPU / CPU Boot subpixel ABI:
-    /// when `subpixelLayout.isSubpixel` (1D stripe `1...4` or 2D non-stripe `5`) and the glyph
-    /// is not Slug (`coverage != 1`), emits `border.w = 2`, `uv.x = subpixelLayout.abiCode`,
-    /// `uv.y = lcdFilter.abiCode`.
+    /// Moving horizontal BGR outlines use the dedicated direct-draw coverage tag.
+    /// The atlas uses a separate tile code space. UV retains the exact display
+    /// layout and LCD filter, including vertical stripes and custom panels.
     func appendInstances(into instances: inout [RenderInstance], marks: inout [UInt32], rect: SIMD4<Float>,
                          ink: SIMD4<Float>, gamma: Float, subpixelLayout: DisplaySubpixelLayout,
                          lcdFilter: LcdFilterMode, clip: SIMD4<Float>, fade: SIMD4<UInt32>) -> Bool {
@@ -356,10 +364,12 @@ extension TextOutlineGroup {
             let coverage: UInt32
             let uv: SIMD4<Float>
             if useSubpixel && o.coverage != 1 {
-                coverage = 2
+                coverage = subpixelLayout == .bgr
+                    ? ShaderConstants.OUTLINE_MODE_BGR : ShaderConstants.OUTLINE_MODE_RGB
                 uv = SIMD4(subpixelLayout.abiCode, lcdFilter.abiCode, 0, 0)
             } else {
-                coverage = o.coverage == 2 ? 0 : o.coverage
+                coverage = o.coverage == ShaderConstants.OUTLINE_MODE_RGB
+                    || o.coverage == ShaderConstants.OUTLINE_MODE_BGR ? 0 : o.coverage
                 uv = .zero
             }
             instances.append(RenderInstance(rect: placed,

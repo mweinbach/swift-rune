@@ -52,9 +52,9 @@ public enum WaylandKeymapKeys {
     }
 
     /// Disjoint real-modifier bitmasks for `xkb_state_serialize_mods(EFFECTIVE)`: the input
-    /// layer's `XkbResolvedModMasks` (`input/xkb_mods.rs::ResolvedModMasks`, `bcd0aec10`), so a host
+    /// layer's `XkbResolvedModMasks` (`input/xkb_mods.rs::ResolvedModMasks`), so a host
     /// passes `XkbModMasks.resolve(_:)`'s result straight through. `.fallback` is
-    /// `ResolvedModMasks::fallback()` (`Alt = Mod1`, `Super = Mod4`) before a keymap arrives.
+    /// `ResolvedModMasks::fallback()` (Alt, Super and AltGraph) before a keymap arrives.
     public typealias ModMasks = XkbResolvedModMasks
 
     /// `key_mods(state, masks)`: Shift and Control come from their named modifiers; Alt and Super
@@ -132,14 +132,16 @@ public enum WaylandKeymapKeys {
         }
     }
 
-    /// `key_modifier_state(state, masks)`: lock state, AltGraph (`LevelThree` when the keymap
-    /// declares it, else `ISO_Level3_Shift`), and Hyper / XKB Meta from the resolved masks.
+    /// Resolve the serialized real bits. Older callers may supply only the
+    /// named active flags, without an effective modifier mask.
     public static func keyModifierState(_ probe: XkbModifierProbe, masks: ModMasks) -> ModifierState {
-        ModifierState(
+        let namedAltGraph = probe.levelThreeDeclared ? probe.levelThreeActive : probe.isoLevel3Active
+        return ModifierState(
             capsLock: probe.capsActive,
             numLock: probe.numActive,
-            scrollLock: probe.scrollLockActive || probe.scrollLedActive,
-            altGraph: probe.levelThreeDeclared ? probe.levelThreeActive : probe.isoLevel3Active,
+            scrollLock: probe.scrollLedActive || masks.scrollLockActive(probe.effective)
+                || (probe.effective == 0 && probe.scrollLockActive),
+            altGraph: masks.altGraphActive(probe.effective) || (probe.effective == 0 && namedAltGraph),
             hyper: masks.hyperActive(probe.effective),
             xkbMeta: masks.metaActive(probe.effective)
         )

@@ -67,34 +67,48 @@ public struct TraceChannels: Sendable {
 
     /// Appends optional `cm`, `c`, and `cg` fields to an open JSON object line.
     public mutating func writeJSON(into line: inout String) {
-        var metas: [String] = []
-        var values: [String] = []
-        var gone: [String] = []
-
+        guard !channels.isEmpty else { return }
+        var metas = "", values = "", gone = ""
         for i in channels.indices {
             let id = i + 1
             if let value = channels[i].value {
                 if !channels[i].described {
-                    var meta = "{\"id\":\(id),\"name\":\(jsonEscape(channels[i].name)),\"kind\":\(jsonEscape(channels[i].kind.rawValue))"
+                    if !metas.isEmpty { metas += "," }
+                    metas += "{\"id\":\(id),\"name\":"
+                    appendJSONString(channels[i].name, to: &metas)
+                    metas += ",\"kind\":"
+                    appendJSONString(channels[i].kind.rawValue, to: &metas)
                     if let (owner, unit) = channels[i].owner {
-                        meta += ",\"owner\":\(owner),\"unit\":\(jsonEscape(unit))"
+                        metas += ",\"owner\":\(owner),\"unit\":"
+                        appendJSONString(unit, to: &metas)
                     }
-                    meta += "}"
-                    metas.append(meta)
+                    metas += "}"
                     channels[i].described = true
                 }
                 if channels[i].previous != value {
-                    values.append("[\(id),\(value)]")
+                    if values.isEmpty { values.reserveCapacity((channels.count - i) * 16) }
+                    else { values += "," }
+                    values += "[\(id),\(value)]"
                 }
             } else if channels[i].previous != nil {
-                gone.append("\(id)")
+                if !gone.isEmpty { gone += "," }
+                gone += "\(id)"
             }
             channels[i].previous = channels[i].value
         }
 
-        if !metas.isEmpty { line += ",\"cm\":[\(metas.joined(separator: ","))]" }
-        if !values.isEmpty { line += ",\"c\":[\(values.joined(separator: ","))]" }
-        if !gone.isEmpty { line += ",\"cg\":[\(gone.joined(separator: ","))]" }
+        func appendList(_ key: String, _ values: String) {
+            guard !values.isEmpty else { return }
+            line.reserveCapacity(line.utf8.count + key.utf8.count + values.utf8.count + 6)
+            line.append(",\"")
+            line.append(key)
+            line.append("\":[")
+            line.append(values)
+            line.append("]")
+        }
+        appendList("cm", metas)
+        appendList("c", values)
+        appendList("cg", gone)
     }
 }
 
@@ -107,6 +121,8 @@ public enum TraceFlags {
     public static let filtered: UInt32 = 16
     public static let looping: UInt32 = 32
     public static let blank: UInt32 = 64
+    /// The painted position is carried by a matched flight or a launch.
+    public static let flying: UInt32 = 128
 }
 
 /// motion-lint intent classes (`trace.rs::Intent`).
@@ -124,7 +140,7 @@ public enum TraceIntent {
         switch prop {
         case Props.RECT.id, Props.TRAVEL.id:
             return position | size
-        case Props.OFFSET.id, Props.ROTATE.id, Props.SCROLL.id:
+        case Props.OFFSET.id, Props.ROTATE.id, Props.ROTATE_Y.id, Props.ROTATE_X.id, Props.SCROLL.id:
             return position
         case Props.OPACITY.id:
             return opacity
@@ -138,7 +154,7 @@ public enum TraceIntent {
             return shape
         case Props.FILL.id, Props.BORDER.id, Props.BORDER_BOTTOM.id, Props.TEXT_COLOR.id:
             return contents
-        case Props.PRESENCE.id:
+        case Props.PRESENCE.id, Props.PRESENCE_OPACITY.id:
             return transition | opacity
         default:
             return contents
@@ -197,7 +213,7 @@ public final class MotionTrace: @unchecked Sendable {
     private var traceClass: String = "rune"
     private var traceHost: String = "scene"
     private var channels = TraceChannels()
-    private var customEvents: [String] = []
+    private var customEvents = ""
 
     public init(header: TraceHeader, fileHandle: FileHandle? = nil, sharedBuffer: SharedBuffer? = nil) {
         self.hz = Double(max(header.hz, 1.0))
@@ -227,8 +243,8 @@ public final class MotionTrace: @unchecked Sendable {
         guard let path = ProcessInfo.processInfo.environment["RUNE_MOTION_TRACE"], !path.isEmpty else {
             return nil
         }
-        FileManager.default.createFile(atPath: path, contents: nil)
-        guard let handle = FileHandle(forWritingAtPath: path) else { return nil }
+        guard FileManager.default.createFile(atPath: path, contents: nil),
+              let handle = FileHandle(forWritingAtPath: path) else { return nil }
         return MotionTrace(header: header, fileHandle: handle)
     }
 
@@ -283,7 +299,14 @@ public final class MotionTrace: @unchecked Sendable {
     }
 
     public func event(_ event: String) {
-        lock.withLock { customEvents.append(event) }
+        lock.withLock {
+            if !customEvents.isEmpty { customEvents += "," }
+            appendJSONString(event, to: &customEvents)
+        }
+    }
+
+    public func event(_ value: some CustomStringConvertible) {
+        event(value.description)
     }
 
     public func contents() -> String {
@@ -334,26 +357,26 @@ public final class MotionTrace: @unchecked Sendable {
             var line = "{\"t\":\(r3(tMs)),\"n\":\(n),\"sc\":\(timeScale)"
 
             if !events.isEmpty || !customEvents.isEmpty {
-                var evList: [String] = []
-                for e in events {
-                    switch e {
+                line += ",\"ev\":["
+                for (index, event) in events.enumerated() {
+                    if index != 0 { line += "," }
+                    switch event {
                     case let .settled(_, node, prop):
-                        evList.append(jsonEscape("settled \(node.rawValue):\(prop.rawValue)"))
+                        line += "\"settled \(node.rawValue):\(prop.rawValue)\""
                     case let .completed(token, _, _, finished):
-                        evList.append(jsonEscape("completed #\(token)\(finished ? "" : " (replaced)")"))
+                        line += "\"completed #\(token)\(finished ? "" : " (replaced)")\""
                     }
                 }
-                for ce in customEvents {
-                    evList.append(jsonEscape(ce))
+                if !customEvents.isEmpty {
+                    if !events.isEmpty { line += "," }
+                    line += customEvents
+                    customEvents.removeAll(keepingCapacity: true)
                 }
-                customEvents.removeAll(keepingCapacity: true)
-                line += ",\"ev\":[\(evList.joined(separator: ","))]"
+                line += "]"
             }
 
-            var metas: [String] = []
-            var elems: [String] = []
-
-            for p in presented {
+            var metas = "", elems = ""
+            for (index, p) in presented.enumerated() {
                 let id = idFor(p.id)
                 let nodeName = names[p.id.rawValue]
                 let ns = namespaces[p.id.rawValue]
@@ -364,12 +387,15 @@ public final class MotionTrace: @unchecked Sendable {
                     let displayName = nodeName ?? String(p.id.rawValue)
                     let cls = ns?.0 ?? traceClass
                     let host = ns?.1 ?? traceHost
-                    var meta = "{\"id\":\(id),\"cls\":\(jsonEscape(cls)),\"nm\":\(jsonEscape(displayName)),\"host\":\(jsonEscape(host))"
-                    if let parent = p.parent {
-                        meta += ",\"pv\":\(idFor(parent))"
-                    }
-                    meta += "}"
-                    metas.append(meta)
+                    if !metas.isEmpty { metas += "," }
+                    metas += "{\"id\":\(id),\"cls\":"
+                    appendJSONString(cls, to: &metas)
+                    metas += ",\"nm\":"
+                    appendJSONString(displayName, to: &metas)
+                    metas += ",\"host\":"
+                    appendJSONString(host, to: &metas)
+                    if let parent = p.parent { metas += ",\"pv\":\(idFor(parent))" }
+                    metas += "}"
                 }
 
                 let r = p.rect
@@ -398,42 +424,42 @@ public final class MotionTrace: @unchecked Sendable {
                 }
                 states[id] = rounded
 
-                var elem = "[\(id),\(r2(r.x)),\(r2(r.y)),\(r2(r.width)),\(r2(r.height)),\(r3(Double(p.opacity))),\(r2(p.corners.topLeft)),\(flags)"
+                if elems.isEmpty { elems.reserveCapacity((presented.count - index) * 48) }
+                else { elems += "," }
+                elems += "[\(id),\(r2(r.x)),\(r2(r.y)),\(r2(r.width)),\(r2(r.height)),\(r3(Double(p.opacity))),\(r2(p.corners.topLeft)),\(flags)"
                 if !s[7].isNaN {
-                    elem += ",\(r2(s[7])),\(r2(s[8])),\(r2(s[9])),\(r2(s[10]))"
+                    elems += ",\(r2(s[7])),\(r2(s[8])),\(r2(s[9])),\(r2(s[10]))"
                 }
-                elem += "]"
-                elems.append(elem)
+                elems += "]"
             }
 
             if !intents.isEmpty {
-                var ai: [String] = []
-                for (node, bits, secs) in intents {
+                line += ",\"ai\":["
+                for (index, intent) in intents.enumerated() {
+                    let (node, bits, secs) = intent
                     let id = idFor(node)
                     let rect = presented.first(where: { $0.id == node })?.rect ?? .zero
-                    ai.append("[\(id),\(r2(rect.x)),\(r2(rect.y)),\(r2(rect.width)),\(r2(rect.height)),\(bits),\((secs * 1000.0).rounded())]")
+                    if index != 0 { line += "," }
+                    line += "[\(id),\(r2(rect.x)),\(r2(rect.y)),\(r2(rect.width)),\(r2(rect.height)),\(bits),\((secs * 1000.0).rounded())]"
                 }
-                line += ",\"ai\":[\(ai.joined(separator: ","))]"
+                line += "]"
             }
 
-            if !metas.isEmpty { line += ",\"m\":[\(metas.joined(separator: ","))]" }
-            if !elems.isEmpty { line += ",\"e\":[\(elems.joined(separator: ","))]" }
+            if !metas.isEmpty { line += ",\"m\":[\(metas)]" }
+            if !elems.isEmpty { line += ",\"e\":[\(elems)]" }
 
-            if !gone.isEmpty {
-                var removed: [String] = []
-                removed.reserveCapacity(gone.count)
-                for node in gone {
-                    described.removeValue(forKey: node.rawValue)
-                    names.removeValue(forKey: node.rawValue)
-                    namespaces.removeValue(forKey: node.rawValue)
-                    guard let id = ids.removeValue(forKey: node.rawValue) else { continue }
-                    states.removeValue(forKey: id)
-                    removed.append("\(id)")
-                }
-                if !removed.isEmpty {
-                    line += ",\"g\":[\(removed.joined(separator: ","))]"
-                }
+            var hasRemoved = false
+            for node in gone {
+                described.removeValue(forKey: node.rawValue)
+                names.removeValue(forKey: node.rawValue)
+                namespaces.removeValue(forKey: node.rawValue)
+                guard let id = ids.removeValue(forKey: node.rawValue) else { continue }
+                states.removeValue(forKey: id)
+                line += hasRemoved ? "," : ",\"g\":["
+                line += "\(id)"
+                hasRemoved = true
             }
+            if hasRemoved { line += "]" }
 
             channels.writeJSON(into: &line)
             line += "}\n"
@@ -572,7 +598,13 @@ private func r3(_ v: Double) -> Double {
 }
 
 private func jsonEscape(_ s: String) -> String {
-    var out = "\""
+    var out = ""
+    appendJSONString(s, to: &out)
+    return out
+}
+
+private func appendJSONString(_ s: String, to out: inout String) {
+    out += "\""
     for scalar in s.unicodeScalars {
         switch scalar.value {
         case 0x22: out += "\\\""
@@ -588,5 +620,4 @@ private func jsonEscape(_ s: String) -> String {
         }
     }
     out += "\""
-    return out
 }

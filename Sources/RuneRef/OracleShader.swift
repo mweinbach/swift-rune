@@ -18,6 +18,16 @@ public enum OracleShader {
         return s
     }
 
+    static func sdSlanted(_ p: (Float, Float), _ h: (Float, Float), _ radii: [Float], _ slant: Float) -> Float {
+        guard slant != 0, slant.isFinite, h.1 > 0 else { return sd(p, h, radii) }
+        let limit = h.0 / h.1
+        let t = min(limit, max(-limit, slant))
+        let hx = max(0, h.0 - abs(t) * h.1)
+        let c = 1 / sqrtf(1 + t * t)
+        return sd(((p.0 + t * p.1) * c, p.1), (hx * c, h.1), radii)
+    }
+
+    @inline(__always)
     static func sd(_ p: (Float, Float), _ h: (Float, Float), _ radii: [Float]) -> Float {
         let index: Int
         if p.0 > 0.0 {
@@ -48,7 +58,7 @@ public enum OracleShader {
         if v0 <= 0.0 || v1 <= 0.0 {
             return max(-q0, -q1)
         }
-        let u = atan2f(v1, v0) * (4.0 / Float.pi) - 1.0
+        let u = OracleMath.cornerAngle(v1, v0) * (4.0 / OracleMath.pi) - 1.0
         let u2 = u * u
         let g = 1.146_022_9 + u2 * (-0.375_731_6 + u2 * (0.307_966_1 - 0.077_243_54 * u2))
         return sqrtf(v0 * v0 + v1 * v1) - e * g
@@ -98,7 +108,7 @@ public enum OracleShader {
             let scale = sqrtf(0.5) / sigma
             let left = 0.5 + 0.5 * erf((p.0 - rightReach) * scale)
             let right = 0.5 + 0.5 * erf((p.0 + leftReach) * scale)
-            let gaussian = expf(-(y * y) / (2.0 * sigma * sigma)) / (sqrtf(2.0 * Float.pi) * sigma)
+            let gaussian = OracleMath.falloff(-(y * y) / (2.0 * sigma * sigma)) / (sqrtf(2.0 * OracleMath.pi) * sigma)
             v += (right - left) * gaussian * step
             y += step
         }
@@ -213,7 +223,7 @@ public enum OracleShader {
                 let v0 = p.0 - (size.0 - e[2])
                 let v1 = p.1 - (size.1 - e[2])
                 if v0 > 0.0 && v1 > 0.0 {
-                    s = sBr + atan2f(v1, v0) * rc[2]
+                    s = sBr + OracleMath.cornerAngle(v1, v0) * rc[2]
                 } else if size.0 - p.0 < size.1 - p.1 {
                     s = right
                 } else {
@@ -223,7 +233,7 @@ public enum OracleShader {
                 let v0 = p.0 - (size.0 - e[1])
                 let v1 = p.1 - e[1]
                 if v0 > 0.0 && v1 < 0.0 {
-                    s = sTr + atan2f(v0, -v1) * rc[1]
+                    s = sTr + OracleMath.cornerAngle(v0, -v1) * rc[1]
                 } else if size.0 - p.0 < p.1 {
                     s = right
                 } else {
@@ -234,7 +244,7 @@ public enum OracleShader {
             let v0 = p.0 - e[3]
             let v1 = p.1 - (size.1 - e[3])
             if v0 < 0.0 && v1 > 0.0 {
-                s = sBl + atan2f(-v0, v1) * rc[3]
+                s = sBl + OracleMath.cornerAngle(-v0, v1) * rc[3]
             } else if p.0 < size.1 - p.1 {
                 s = left
             } else {
@@ -244,7 +254,7 @@ public enum OracleShader {
             let v0 = p.0 - e[0]
             let v1 = p.1 - e[0]
             if v0 < 0.0 && v1 < 0.0 {
-                s = sTl + atan2f(-v1, -v0) * rc[0]
+                s = sTl + OracleMath.cornerAngle(-v1, -v0) * rc[0]
             } else if p.0 < p.1 {
                 s = left
             } else {
@@ -305,6 +315,11 @@ public enum OracleShader {
         return clamp(0.5 - sd(p, h, radii))
     }
 
+    private static func texelCoordinate(_ value: Float) -> Int32 {
+        guard value.isFinite, value >= Float(Int32.min), value < Float(Int32.max) else { return .min }
+        return Int32(value)
+    }
+
     public static func fragment(_ i: OraclePrimitive, atlas: OracleAtlas, screen: (Float, Float)) -> (Float, Float, Float, Float) {
         let kind = UInt32(i.params[1])
         // Kind 12 = effect slot no-op
@@ -314,8 +329,7 @@ public enum OracleShader {
         let rotated = kind == 2 && i.params[0] != 0.0
         let p: (Float, Float)
         if rotated {
-            let s = sinf(i.params[0])
-            let c = cosf(i.params[0])
+            let (s, c) = OracleMath.sinCos(i.params[0])
             let cx = i.rect[0] + i.rect[2] * 0.5
             let cy = i.rect[1] + i.rect[3] * 0.5
             let dx = screen.0 - cx
@@ -348,12 +362,13 @@ public enum OracleShader {
 
         switch kind {
         case 0:
-            let d = sd(q, h, i.radii)
+            let slanted = i.uv[2] == 0 && i.uv[3] < 0
+            let d = slanted ? sdSlanted(q, h, i.radii, i.uv[0]) : sd(q, h, i.radii)
             let soft = max(i.params[2], 0.5)
             let bw = i.params[0]
             if bw > 0.0 {
                 let w = i.uv
-                let sides = w[2] >= 0.0 && w != [0, 0, 0, 0]
+                let sides = !slanted && w[2] >= 0.0 && w != [0, 0, 0, 0]
                 let innerD: Float
                 if sides {
                     let ih = (max(h.0 - (w[1] + w[3]) * 0.5, 0.0), max(h.1 - (w[0] + w[2]) * 0.5, 0.0))
@@ -366,7 +381,7 @@ public enum OracleShader {
                 } else {
                     innerD = d + bw
                 }
-                col = borderOver(i.fill, i.border, d, innerD, soft, bw, i.params[3], !sides && i.radii != [0, 0, 0, 0])
+                col = borderOver(i.fill, i.border, d, innerD, soft, bw, i.params[3], !sides && (slanted || i.radii != [0, 0, 0, 0]))
             } else {
                 let cov = clamp(0.5 - d / (soft * 2.0))
                 col = (i.fill[0] * cov, i.fill[1] * cov, i.fill[2] * cov, i.fill[3] * cov)
@@ -389,8 +404,8 @@ public enum OracleShader {
                 let span = i.uv[2] > 0.0 ? (i.uv[2], i.uv[3]) : (i.rect[2], i.rect[3])
                 let px = (p.0 - i.rect[0]) * span.0 / i.rect[2] - 0.5
                 let py = (p.1 - i.rect[1]) * span.1 / i.rect[3] - 0.5
-                let x = Int32(i.uv[0] + floorf(px))
-                let y = Int32(i.uv[1] + floorf(py))
+                let x = texelCoordinate(i.uv[0] + floorf(px))
+                let y = texelCoordinate(i.uv[1] + floorf(py))
                 let fx = px - floorf(px)
                 let fy = py - floorf(py)
                 cov = mix(
@@ -400,11 +415,11 @@ public enum OracleShader {
                 )
             } else {
                 cov = atlas.load(
-                    Int32(i.uv[0] + floorf(p.0 - i.rect[0])),
-                    Int32(i.uv[1] + floorf(p.1 - i.rect[1]))
+                    texelCoordinate(i.uv[0] + floorf(p.0 - i.rect[0])),
+                    texelCoordinate(i.uv[1] + floorf(p.1 - i.rect[1]))
                 )
             }
-            let pcov = powf(cov, i.params[3])
+            let pcov = OracleMath.unitPower(cov, i.params[3])
             col = (i.fill[0] * pcov, i.fill[1] * pcov, i.fill[2] * pcov, i.fill[3] * pcov)
 
         case 3:
@@ -462,11 +477,19 @@ public enum OracleShader {
                 (i.radii[0], i.radii[1]),
                 (i.radii[2], i.radii[3]),
                 (i.uv[0], i.uv[1]),
-                UInt32(i.params[0] + 0.5)
+                UInt32(exactly: (i.params[0] + 0.5).rounded(.towardZero)) ?? (i.params[0] > 0 ? .max : 0)
             )
             col = (i.fill[0] * cov, i.fill[1] * cov, i.fill[2] * cov, i.fill[3] * cov)
 
         case 10:
+            if i.uv[3] > 0.5 {
+                let cov = decorationLineCoverage(
+                    local: [p.0 - i.rect[0], p.1 - i.rect[1]], size: [i.rect[2], i.rect[3]],
+                    thickness: i.params[0], pattern: [i.uv[0], i.uv[1], i.uv[2], i.uv[3]]
+                )
+                col = (i.fill[0] * cov, i.fill[1] * cov, i.fill[2] * cov, i.fill[3] * cov)
+                break
+            }
             let d = sd(q, h, i.radii)
             let soft = max(i.params[2], 0.5)
             let ring = clamp(0.5 - d / (soft * 2.0)) - clamp(0.5 - (d + i.params[0]) / (soft * 2.0))
@@ -482,7 +505,7 @@ public enum OracleShader {
             )
 
         case 11:
-            let d = sd(q, h, i.radii)
+            let d = i.uv[2] == 0 ? sdSlanted(q, h, i.radii, i.uv[3]) : sd(q, h, i.radii)
             let soft = max(i.params[2], 0.5)
             let cov = clamp(0.5 - d / (soft * 2.0))
             let t0Raw = i.params[0]
@@ -496,6 +519,10 @@ public enum OracleShader {
                 let dx = (p.0 - i.rect[0] - i.uv[0]) / i.uv[2]
                 let dy = (p.1 - i.rect[1] - i.uv[1]) / i.uv[3]
                 t = sqrtf(dx * dx + dy * dy)
+            } else if i.uv[2] < 0 {
+                t = RefShader.conicGradientPosition(
+                    x: p.0 - i.rect[0] - i.uv[0], y: p.1 - i.rect[1] - i.uv[1], from: i.uv[3]
+                )
             } else {
                 t = 0.5 + (q.0 * i.uv[0] + q.1 * i.uv[1])
             }
@@ -523,7 +550,7 @@ public enum OracleShader {
     }
 
     public static func layerClipCoverage(_ i: OraclePrimitive, screen: (Float, Float)) -> Float {
-        clipCoverage(i, screen: screen) * (i.params[3] == 0.0 ? holeAlpha(screen, i.radii) : 1.0)
+        clipCoverage(i, screen: screen) * (i.params[3] != 1.0 ? holeAlpha(screen, i.radii) : 1.0)
     }
 
     private static func holeAlpha(_ p: (Float, Float), _ h: [Float]) -> Float {
@@ -544,6 +571,7 @@ public enum OracleShader {
     }
 
     public static func clipCoverage(_ i: OraclePrimitive, screen: (Float, Float)) -> Float {
+        guard i.clip[2] > i.clip[0], i.clip[3] > i.clip[1] else { return 0 }
         let origin = i.fadeOrigin ?? i.clip
         let hard = [
             screen.0 - i.clip[0],
@@ -571,7 +599,7 @@ public enum OracleShader {
             }
             alpha *= edgeCov
         }
-        let radii = i.params[1] == 8.0 ? (i.clipRadii ?? i.border) : (i.clipRadii ?? [0, 0, 0, 0])
+        let radii = i.params[1] == 8.0 && i.params[3] != 3 && i.params[3] != 5 ? (i.clipRadii ?? i.border) : (i.clipRadii ?? [0, 0, 0, 0])
         let packed = packClipRadii(i.clip, radii)
         if packed != 0 {
             let half = ((i.clip[2] - i.clip[0]) * 0.5, (i.clip[3] - i.clip[1]) * 0.5)

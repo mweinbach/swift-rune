@@ -188,18 +188,41 @@ final class Sync3355DesktopWaylandSessionLockMachineTests: XCTestCase {
         XCTAssertTrue(step(&state, .surfaceConfigured(surfaceId: 10, serial: 9, width: 1920, height: 1080)).isEmpty)
     }
 
-    func testConnectionFailureStopsPresentingAndEmitsFinishedWithoutWireRequests() {
+    func testConnectionFailureStopsPresentingAndReportsLostOwnershipWithoutWireRequests() {
         for enterLocked in [false, true] {
             var state = M.State.default
             _ = step(&state, .requestLock(lockId: 7, supported: true))
             if enterLocked {
                 _ = step(&state, .compositorLocked(lockId: 7))
             }
-            XCTAssertEqual(step(&state, .connectionFailed), [.stopPresenting(lockId: 7), .emitFinished])
-            guard case .finished(lockId: 7, _) = state else {
-                return XCTFail("expected finished(7), got \(state)")
-            }
+            XCTAssertEqual(step(&state, .connectionFailed), [.stopPresenting(lockId: 7), .emitConnectionLost])
+            XCTAssertEqual(state, .connectionLost)
+            XCTAssertFalse(state.isActive)
+            XCTAssertFalse(state.isLocked)
+            XCTAssertNil(state.lockId)
+            XCTAssertEqual(state.surfaces, [])
+            XCTAssertEqual(step(&state, .requestLock(lockId: 8, supported: true)), [.emitConnectionLost])
+            XCTAssertEqual(step(&state, .attachSurface(outputId: 10, surfaceId: 45)),
+                           [.rejectSurface(surfaceId: 45, reason: .noActiveLock)])
         }
+    }
+
+    func testIdleFinishedAndAlreadyLostRememberFailureWithoutExtraDelivery() {
+        for initial in [M.State.idle, .finished(lockId: 7, refused: true), .connectionLost] {
+            var state = initial
+            XCTAssertEqual(step(&state, .connectionFailed), [])
+            XCTAssertEqual(state, .connectionLost)
+            XCTAssertEqual(step(&state, .requestUnlock), [])
+            XCTAssertEqual(step(&state, .requestLock(lockId: 7, supported: false)), [.emitConnectionLost])
+            XCTAssertEqual(state, .connectionLost)
+        }
+    }
+
+    func testLostUnlockCannotBeResurrectedByLateSync() {
+        var state = M.State.unlocking(lockId: 8)
+        XCTAssertEqual(step(&state, .connectionFailed), [.stopPresenting(lockId: 8), .emitConnectionLost])
+        XCTAssertEqual(step(&state, .unlockSyncDone(lockId: 8)), [])
+        XCTAssertEqual(state, .connectionLost)
     }
 
     func testUnsupportedRequestStaysIdleAndEmitsUnsupported() {

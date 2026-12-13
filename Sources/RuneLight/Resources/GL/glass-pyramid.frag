@@ -3,7 +3,8 @@ layout(std140) uniform RunePass { vec4 size; };
 out vec4 result;
 void main() {
     vec2 sz = vec2(textureSize(uTex0, 0));
-    vec2 uv = vec2(gl_FragCoord.x * 2.0 / sz.x, 1.0 - (size.y - gl_FragCoord.y) * 2.0 / sz.y);
+    // Normalize against this mip's destination, including odd scales and 1px axes.
+    vec2 uv = gl_FragCoord.xy / size.xy;
     vec2 t = 1.0 / sz;
     vec3 a = texture(uTex0, uv + t * vec2(-2.0, -2.0)).rgb;
     vec3 b = texture(uTex0, uv + t * vec2(0.0, -2.0)).rgb;

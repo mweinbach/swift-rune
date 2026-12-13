@@ -1,5 +1,6 @@
 import Foundation
 import RuneMotion
+import RunePerf
 #if !canImport(Darwin) && canImport(Dispatch)
 import Synchronization
 #endif
@@ -11,6 +12,7 @@ extension RecordFormat {
         switch self {
         case .aac: return "m4a"
         case .wav: return "wav"
+        case .opusWebM: return "webm"
         }
     }
 }
@@ -310,6 +312,9 @@ public struct RewindClip: Sendable, Equatable, Codable {
     private let starts: [Int]
     private let checkpoints: [[Entry]]
     private let nodeIDs: [UInt64?]
+    private let staticNames: [Bool]
+    public let omittedDynamicNames: UInt64
+    public var evictedFrames: UInt64 { UInt64(clamping: marks.first?.index ?? 0) }
     // Caller-provided frames can contain unquantized coordinates and arbitrary element order.
     private let authored: (frames: [RewindFrame], ids: [[UInt32]])?
     public let viewportWidth: Float
@@ -339,7 +344,7 @@ public struct RewindClip: Sendable, Equatable, Codable {
 
     private enum LegacyIdentity: Hashable {
         case node(UInt64)
-        case label(String, Int)
+        case label(TextUTF8Key, Int)
     }
 
     public init(frames: [RewindFrame], viewport: Vec2 = Vec2(800, 600)) {
@@ -347,9 +352,11 @@ public struct RewindClip: Sendable, Equatable, Codable {
         var indices: [LegacyIdentity: UInt32] = [:]
         var nodeIDs: [UInt64?] = []
         var frameIDs: [[UInt32]] = []
-        for frame in frames {
-            tape.begin(at: frame.timeSeconds, viewport: viewport)
-            var occurrences: [String: Int] = [:]
+        // Caller-constructed clips may use arbitrary times, including decreasing
+        // times. Pack in ordinal order and restore their exact timestamps below.
+        for (k, frame) in frames.enumerated() {
+            tape.begin(at: Double(k), viewport: viewport)
+            var occurrences: [TextUTF8Key: Int] = [:]
             var ids: [UInt32] = []
             ids.reserveCapacity(frame.elements.count)
             for shot in frame.elements {
@@ -357,9 +364,10 @@ public struct RewindClip: Sendable, Equatable, Codable {
                 if let node = shot.nodeID {
                     identity = .node(node)
                 } else {
-                    let ordinal = occurrences[shot.key, default: 0]
-                    occurrences[shot.key] = ordinal + 1
-                    identity = .label(shot.key, ordinal)
+                    let key = TextUTF8Key(shot.key)
+                    let ordinal = occurrences[key, default: 0]
+                    occurrences[key] = ordinal + 1
+                    identity = .label(key, ordinal)
                 }
                 let id = indices[identity] ?? UInt32(nodeIDs.count)
                 if Int(id) == nodeIDs.count {
@@ -376,7 +384,7 @@ public struct RewindClip: Sendable, Equatable, Codable {
             tape.end()
             frameIDs.append(ids)
         }
-        let frozen = tape.frozen()
+        let frozen = tape.frozen(authored: frames)
         self.init(frozen, viewport: viewport, nodeIDs: nodeIDs, authored: (frames, frameIDs))
     }
 
@@ -388,6 +396,8 @@ public struct RewindClip: Sendable, Equatable, Codable {
                  authored: (frames: [RewindFrame], ids: [[UInt32]])?) {
         self.names = frozen.names
         self.nodeIDs = nodeIDs
+        staticNames = frozen.staticNames
+        omittedDynamicNames = frozen.omittedDynamicNames
         self.viewportWidth = viewport.x
         self.viewportHeight = viewport.y
         self.authored = authored
@@ -551,7 +561,20 @@ public struct RewindClip: Sendable, Equatable, Codable {
         guard let index = Int(exactly: id), names.indices.contains(index) else { return "" }
         return names[index]
     }
-    public func id(forKey key: String) -> UInt32? { names.firstIndex(of: key).map(UInt32.init) }
+    public func id(forKey key: String) -> UInt32? { names.firstIndex { $0.utf8.elementsEqual(key.utf8) }.map(UInt32.init) }
+
+    internal func nodeID(_ id: Int) -> UInt64? { nodeIDs.indices.contains(id) ? nodeIDs[id] : nil }
+
+    internal func isStaticName(_ id: Int) -> Bool {
+        staticNames.indices.contains(id) && staticNames[id]
+    }
+
+    internal var initialQuantized: [(id: UInt32, value: RewindTape.Quantized)] { checkpoints.first ?? [] }
+
+    internal func frameWords(_ index: Int) -> ArraySlice<UInt32> {
+        guard index >= 0 && index < len else { return [] }
+        return words[starts[index]..<starts[index + 1]]
+    }
 
     public func frame(_ index: Int) -> [(id: UInt32, snapshot: RewindElementSnapshot)] {
         guard index >= 0, index < len else { return [] }
@@ -746,7 +769,34 @@ public struct RewindTape: Sendable {
 
     public var window: Double
     public var maxBytes: Int
-    public var paused: Bool = false
+    private enum Phase: Sendable, Equatable {
+        case needsSync, paused
+        case synced(writerID: UInt64, widthBits: UInt32, heightBits: UInt32)
+        static func synced(_ writerID: UInt64, _ viewport: Vec2) -> Self {
+            .synced(writerID: writerID, widthBits: viewport.x.bitPattern, heightBits: viewport.y.bitPattern)
+        }
+    }
+    private var phase: Phase = .needsSync
+    public var paused: Bool {
+        get { phase == .paused }
+        set {
+            if newValue { phase = .paused }
+            else if paused { phase = .needsSync }
+        }
+    }
+
+    public var privacySafe: Bool = false {
+        didSet {
+            guard privacySafe && !oldValue else { return }
+            for (key, id) in legacyIDs { opaqueLegacyIDs[key.hashValue] = id }
+            legacyIDs.removeAll()
+            for i in storedNames.indices where !staticNames[i] { scrubName(i) }
+            syncGauge()
+        }
+    }
+    public private(set) var omittedDynamicNames: UInt64 = 0
+    private static let gauge = MemoryGauge.heap("rune.runtime.rewind")
+    private var lease = MemoryLease.empty(gauge: Self.gauge)
     public var viewport: Vec2 = Vec2(800, 600)
 
     /// Copy-on-write views of kept deltas. Indexing runs after the recorder releases its lock.
@@ -757,14 +807,51 @@ public struct RewindTape: Sendable {
         let words: ArraySlice<UInt32>
         let base: [Quantized?]
         let viewport: Vec2
+        // Legacy JSON has no trusted source for author-supplied trace names.
+        var staticNames: [Bool] = []
+        var omittedDynamicNames: UInt64 = 0
     }
 
     private var sceneIDs: [UInt64: UInt32] = [:]
-    private var legacyIDs: [String: UInt32] = [:]
+    private var legacyIDs: [TextUTF8Key: UInt32] = [:]
     private var nodeIDs: [UInt64?] = []
-    public private(set) var names: [String] = []
+    // Own our UTF-8 storage so a secure transition can wipe it, including
+    // when no geometry changed or the node moved off screen. No borrowed
+    // dynamic strings survive in the runtime identity table.
+    /// A static label can share its immutable storage. Dynamic labels use
+    /// an exact-sized UTF-8 allocation wiped on final release, including
+    /// when privacy-safe mode scrubs an already recorded name.
+    private enum TapeName: Sendable {
+        case borrowed(String)
+        case owned(SecureTextBytes)
+
+        var string: String {
+            switch self {
+            case .borrowed(let text): text
+            case .owned(let bytes): bytes.string
+            }
+        }
+
+        var count: Int {
+            switch self {
+            case .borrowed(let text): text.utf8.count
+            case .owned(let bytes): bytes.count
+            }
+        }
+
+        var heapBytes: Int {
+            if case .owned(let bytes) = self { return bytes.count }
+            return 0
+        }
+    }
+
+    private var storedNames: [TapeName] = []
+    private var staticNames: [Bool] = []
+    private var opaqueLegacyIDs: [Int: UInt32] = [:]
+    public var names: [String] { storedNames.map(\.string) }
     private var nameBytes: Int = 0
-    private var compactAt = 4096
+    private(set) var nameHeapBytes: Int = 0
+    private(set) var compactAt = 2048
     private var last: [Quantized] = []
     private var seen: [UInt32] = []
     private var present: [UInt32] = []
@@ -772,26 +859,71 @@ public struct RewindTape: Sendable {
     private var serial: UInt32 = 0
     private var nextFrameIndex: Int = 0
     private var openFrame: (t: Double, start: Int)? = nil
-    private var markBuffer: [Mark] = []
-    private var wordBuffer: [UInt32] = []
-    private var firstMark = 0
-    private var firstWord = 0
-    public var frames: [Mark] { firstMark == 0 ? markBuffer : Array(markBuffer[firstMark...]) }
-    public var words: [UInt32] { firstWord == 0 ? wordBuffer : Array(wordBuffer[firstWord...]) }
-    public private(set) var base: [Quantized?] = []
-    internal var frameCount: Int { markBuffer.count - firstMark }
+    private var marks = RewindDeque<RewindPackedMark>()
+    private var ring = RewindDeltaRing()
+    private var clock = RewindFrameClock()
+    private var liveBaseCount = 0
+    private var evictedNonemptyFrames: UInt64 = 0
+    private var lastTrimScan: (Int, UInt64) = (0, 0)
 
-    internal func frozen() -> Frozen {
-        Frozen(names: names, nodeIDs: nodeIDs, marks: markBuffer[firstMark...],
-               words: wordBuffer[firstWord...], base: base, viewport: viewport)
+    public private(set) var base: [Quantized?] = []
+    internal var frameCount: Int { marks.count }
+    internal var ringBytes: Int { ring.count }
+    internal var anchorCount: Int { clock.anchorCount }
+    internal var deadSlotsUpperBound: Int { storedNames.count - max(liveBaseCount, present.count) }
+
+    /// Compatibility views of the uncompressed clip format. Recording only
+    /// updates the byte ring. The absolute-word stream is materialized on read.
+    public var frames: [Mark] { projection(includeWords: false).marks }
+    public var words: [UInt32] { projection(includeWords: true).words }
+
+    private func projection(includeWords: Bool, authored: [RewindFrame]? = nil) -> (marks: [Mark], words: [UInt32]) {
+        var cursor = ring.cursor()
+        var state = base
+        var words: [UInt32] = []
+        var result: [Mark] = []
+        result.reserveCapacity(marks.count)
+        if includeWords { words.reserveCapacity(ring.count / 2) }
+        clock.forEachTime(in: marks) { k, t in
+            var len: UInt32 = 0
+            cursor.decode(length: Int(marks[k].byteCount)) { id, mask, deltas in
+                len += 1 + UInt32(mask.nonzeroBitCount)
+                guard includeWords else { return }
+                words.append((id << Self.maskBits) | mask)
+                let i = Int(id)
+                if mask == 0 {
+                    state[i] = nil
+                } else {
+                    let q = Self.applied(deltas, mask: mask, to: state[i])
+                    state[i] = q
+                    for f in 0..<Self.fields where mask & (1 << f) != 0 {
+                        words.append(UInt32(bitPattern: Self.field(q, at: f)))
+                    }
+                }
+            }
+            result.append(Mark(index: nextFrameIndex - frameCount + k,
+                               t: authored?[k].timeSeconds ?? t, len: len))
+        }
+        return (result, words)
     }
 
-    public init(window: Double = 60.0, maxBytes: Int = 24 << 20) {
+    internal func frozen(authored: [RewindFrame]? = nil) -> Frozen {
+        let clip = projection(includeWords: true, authored: authored)
+        return Frozen(names: names, nodeIDs: nodeIDs, marks: clip.marks[...],
+                      words: clip.words[...], base: base, viewport: viewport,
+                      staticNames: staticNames, omittedDynamicNames: omittedDynamicNames)
+    }
+
+    public init(window: Double = 60.0, maxBytes: Int = RewindRecorder.defaultMaxBytes) {
         self.window = max(0.0, window)
         self.maxBytes = max(0, maxBytes)
     }
 
     public static func quantize(rect: MotionRect, opacity: Float) -> Quantized {
+        quantize(xywh: SIMD4(rect.left, rect.top, rect.width, rect.height), opacity: opacity)
+    }
+
+    public static func quantize(xywh: SIMD4<Float>, opacity: Float) -> Quantized {
         func q(_ v: Float, _ k: Float) -> Int32 {
             let scaled = (v * k).rounded()
             if scaled.isNaN { return 0 }
@@ -800,10 +932,10 @@ public struct RewindTape: Sendable {
             return Int32(scaled)
         }
         return (
-            q(rect.left, 100.0),
-            q(rect.top, 100.0),
-            q(rect.width, 100.0),
-            q(rect.height, 100.0),
+            q(xywh.x, 100.0),
+            q(xywh.y, 100.0),
+            q(xywh.z, 100.0),
+            q(xywh.w, 100.0),
             q(opacity, 1000.0)
         )
     }
@@ -818,7 +950,7 @@ public struct RewindTape: Sendable {
         return (r, Float(q.4) / 1000.0)
     }
 
-    private static func field(_ q: Quantized, at i: Int) -> Int32 {
+    static func field(_ q: Quantized, at i: Int) -> Int32 {
         switch i {
         case 0: return q.0
         case 1: return q.1
@@ -828,7 +960,7 @@ public struct RewindTape: Sendable {
         }
     }
 
-    private static func setField(_ q: inout Quantized, at i: Int, value: Int32) {
+    static func setField(_ q: inout Quantized, at i: Int, value: Int32) {
         switch i {
         case 0: q.0 = value
         case 1: q.1 = value
@@ -839,50 +971,107 @@ public struct RewindTape: Sendable {
     }
 
     public mutating func begin(at t: Double, viewport: Vec2) {
-        serial = max(1, serial &+ 1)
+        if serial == .max {
+            for i in seen.indices { seen[i] = 0 }
+            for id in present { seen[Int(id)] = 1 }
+            serial = 2
+        } else {
+            serial += 1
+        }
         self.viewport = viewport
-        openFrame = (t, wordBuffer.count)
+        openFrame = (t, ring.count)
         nextPresent.removeAll(keepingCapacity: true)
     }
 
     public mutating func sample(key: String, q: Quantized) {
-        if nextPresent.count < present.count {
-            let previous = present[nextPresent.count]
-            let i = Int(previous)
-            if nodeIDs[i] == nil && names[i] == key {
-                sample(id: previous, q: q)
-                return
-            }
-        }
         let id: UInt32
-        if let existing = legacyIDs[key] { id = existing }
+        let identity = TextUTF8Key(key)
+        if privacySafe {
+            let hash = identity.hashValue
+            if let existing = opaqueLegacyIDs[hash] { id = existing }
+            else {
+                noteOmitted()
+                id = addIdentity(name: "", nodeID: nil)
+                opaqueLegacyIDs[hash] = id
+            }
+        } else if let existing = legacyIDs[identity] { id = existing }
         else {
             id = addIdentity(name: key, nodeID: nil)
-            legacyIDs[key] = id
+            legacyIDs[identity] = id
         }
         sample(id: id, q: q)
     }
 
     public mutating func sample(nodeID: UInt64, name: String, q: Quantized) {
-        if nextPresent.count < present.count {
-            let previous = present[nextPresent.count]
-            if nodeIDs[Int(previous)] == nodeID {
-                sample(id: previous, q: q)
-                return
-            }
-        }
+        sampleTagged(nodeID: nodeID, q: q, secure: false, staticName: nil) { name }
+    }
+
+    /// A secure element is always anonymous. A static trace name can be
+    /// recorded without evaluating a potentially sensitive dynamic key.
+    public mutating func sampleTagged(
+        nodeID: UInt64, q: Quantized, secure: Bool, staticName: String?, dynamicName: () -> String
+    ) {
+        sampleTaggedString(nodeID: nodeID, q: q, secure: secure, staticName: staticName, dynamicName: dynamicName)
+    }
+
+    /// Copy the dynamic UTF-8 payload only on a miss. Swift String values
+    /// retain their storage, so a dynamic name needs no intermediate buffer.
+    internal mutating func sampleTaggedString(
+        nodeID: UInt64, q: Quantized, secure: Bool, staticName: String?, dynamicName: () -> String
+    ) {
+        let prior = nextPresent.count < present.count ? present[nextPresent.count] : nil
+        let same = prior.flatMap { nodeIDs[Int($0)] == nodeID ? $0 : nil }
         let id: UInt32
-        if let existing = sceneIDs[nodeID] { id = existing }
-        else {
-            id = addIdentity(name: name, nodeID: nodeID)
+        if let existing = same ?? sceneIDs[nodeID] {
+            if secure { scrubName(Int(existing)) }
+            id = existing
+        } else {
+            if secure || (staticName == nil && privacySafe) {
+                noteOmitted()
+                id = addIdentity(name: "", nodeID: nodeID)
+            } else if let staticName {
+                id = addIdentity(name: staticName, nodeID: nodeID, isStatic: true)
+            } else {
+                id = addIdentity(name: dynamicName(), nodeID: nodeID)
+            }
             sceneIDs[nodeID] = id
         }
         sample(id: id, q: q)
     }
 
-    private mutating func addIdentity(name: String, nodeID: UInt64?) -> UInt32 {
-        let id = UInt32(names.count)
-        names.append(name)
+    public mutating func scrubNodeName(_ nodeID: UInt64) {
+        if let id = sceneIDs[nodeID], scrubName(Int(id)) {
+            syncGauge()
+        }
+    }
+
+    private mutating func noteOmitted() {
+        if omittedDynamicNames < UInt64.max { omittedDynamicNames += 1 }
+    }
+
+    @discardableResult
+    private mutating func scrubName(_ index: Int) -> Bool {
+        if staticNames[index] { staticNames[index] = false }
+        guard storedNames[index].count > 0 else { return false }
+        nameBytes -= storedNames[index].count
+        nameHeapBytes -= storedNames[index].heapBytes
+        storedNames[index] = .borrowed("")
+        noteOmitted()
+        return true
+    }
+
+    private mutating func addIdentity(name: String, nodeID: UInt64?, isStatic: Bool = false) -> UInt32 {
+        // Frozen word headers reserve the low five bits for the field mask.
+        precondition(storedNames.count <= Int(UInt32.max >> Self.maskBits),
+                     "Rewind tape exceeded the 27-bit identity limit")
+        let id = UInt32(storedNames.count)
+        if !isStatic, let bytes = SecureTextBytes.copy(name) {
+            storedNames.append(.owned(bytes))
+            nameHeapBytes += bytes.count
+        } else {
+            storedNames.append(.borrowed(name))
+        }
+        staticNames.append(isStatic)
         nameBytes += name.utf8.count
         nodeIDs.append(nodeID)
         last.append((0, 0, 0, 0, 0))
@@ -897,114 +1086,254 @@ public struct RewindTape: Sendable {
         let was = seen[i] != 0 && seen[i] == (serial &- 1)
         seen[i] = serial
         nextPresent.append(id)
-        let old = last[i]
-        if was && old == q { return }
-        var mask: UInt32 = 0
-        for f in 0..<Self.fields {
-            if !was || Self.field(old, at: f) != Self.field(q, at: f) {
-                mask |= (1 << f)
-            }
+        if ring.append(id: id, previous: was ? last[i] : nil, next: q) {
+            last[i] = q
         }
-        wordBuffer.append((id << Self.maskBits) | mask)
-        for f in 0..<Self.fields where (mask & (1 << f)) != 0 {
-            wordBuffer.append(UInt32(bitPattern: Self.field(q, at: f)))
-        }
-        last[i] = q
     }
 
-    public mutating func end() {
+    public mutating func end(writerID: UInt64 = 0) {
         guard let open = openFrame else { return }
         openFrame = nil
         for id in present where seen[Int(id)] != serial {
-            wordBuffer.append(id << Self.maskBits)
+            ring.append(id: id, mask: 0, deltas: RewindDeltaRing.empty)
         }
+        guard let len = finishLength(from: open.start) else { return }
         swap(&present, &nextPresent)
-        let len = UInt32(wordBuffer.count - open.start)
-        markBuffer.append(Mark(index: nextFrameIndex, t: open.t, len: len))
+        nextPresent.removeAll(keepingCapacity: true)
+        pushFrame(open.t, byteCount: len)
+        if !paused { phase = .synced(writerID, viewport) }
+    }
+
+    private mutating func finishLength(from start: Int) -> UInt32? {
+        if let len = UInt32(exactly: ring.count - start) { return len }
+        ring.truncate(to: start)
+        nextPresent.removeAll(keepingCapacity: true)
+        markNeedsResync()
+        syncGauge()
+        return nil
+    }
+
+    public mutating func markNeedsResync() {
+        if !paused { phase = .needsSync }
+    }
+
+    public func canRecordUnchanged(writerID: UInt64, viewport: Vec2) -> Bool {
+        paused || (phase == .synced(writerID, viewport) && frameCount > 0 && openFrame == nil)
+    }
+
+    /// Preserve the last full sample serial and presence set. The next
+    /// changed frame can still encode a sparse mask against the same state.
+    @discardableResult
+    public mutating func recordUnchanged(writerID: UInt64, at time: Double, viewport: Vec2) -> Bool {
+        if paused { return true }
+        guard canRecordUnchanged(writerID: writerID, viewport: viewport) else { return false }
+        self.viewport = viewport
+        pushFrame(time, byteCount: 0)
+        return true
+    }
+
+    /// A retained paint may update a small set of already-present slots.
+    /// Verify every identity before changing even the first one so callers
+    /// can safely fall back to a full scene walk on a missed lookup.
+    mutating func recordSlotDeltas(
+        writerID: UInt64, at time: Double, viewport: Vec2, deltas: [(UInt64, Quantized, Bool)], absent: [UInt64] = []
+    ) -> Bool {
+        if paused { return true }
+        guard canRecordUnchanged(writerID: writerID, viewport: viewport) else { return false }
+        for node in absent {
+            if let id = sceneIDs[node], seen[Int(id)] == serial { return false }
+        }
+        for (node, _, _) in deltas {
+            guard let id = sceneIDs[node], seen[Int(id)] == serial else { return false }
+        }
+        self.viewport = viewport
+        let start = ring.count
+        for (node, q, secure) in deltas {
+            guard let id = sceneIDs[node] else { preconditionFailure("slot lost after preflight") }
+            let i = Int(id)
+            if secure { scrubName(i) }
+            if ring.append(id: id, previous: last[i], next: q) { last[i] = q }
+        }
+        guard let len = finishLength(from: start) else { return false }
+        pushFrame(time, byteCount: len)
+        return true
+    }
+
+    private static func applied(_ deltas: Quantized, mask: UInt32, to previous: Quantized?) -> Quantized {
+        var q = previous ?? RewindDeltaRing.empty
+        for f in 0..<fields where mask & (1 << f) != 0 {
+            let value = field(q, at: f) &+ field(deltas, at: f)
+            setField(&q, at: f, value: value)
+        }
+        return q
+    }
+
+    private mutating func evictFront() {
+        let n = Int(marks[0].byteCount)
+        marks.popFirst(replacingWith: RewindPackedMark(deltaUS: 0, byteCount: 0))
+        if n > 0 {
+            if evictedNonemptyFrames < .max { evictedNonemptyFrames += 1 }
+            ring.drain(length: n) { id, mask, deltas in
+                let i = Int(id)
+                if mask == 0 {
+                    if base[i] != nil { liveBaseCount -= 1 }
+                    base[i] = nil
+                } else {
+                    if base[i] == nil { liveBaseCount += 1 }
+                    base[i] = Self.applied(deltas, mask: mask, to: base[i])
+                }
+            }
+        }
+        if marks.isEmpty { clock = RewindFrameClock() }
+        else { clock.popFront(next: &marks[0]) }
+    }
+
+    private mutating func pushFrame(_ time: Double, byteCount: UInt32) {
+        let t = clock.sanitized(time, empty: marks.isEmpty)
+        if !marks.isEmpty, t + 0.00001 < clock.lastTime {
+            // A recording clock may restart. Fold the old sequence into the
+            // base before installing the first mark in the new time domain.
+            while !marks.isEmpty { evictFront() }
+        }
+        let dt = clock.push(t, empty: marks.isEmpty)
+        marks.append(RewindPackedMark(deltaUS: dt, byteCount: byteCount))
         nextFrameIndex += 1
-        evict(now: open.t)
-        if names.count >= compactAt { rest() }
+        while marks.count > 1 {
+            let first = clock.baseTime
+            let expired = t.isFinite && (!first.isFinite || first > t + 0.00001 || t - first > window)
+            if !expired && bytes <= maxBytes { break }
+            evictFront()
+        }
+        if storedNames.count >= compactAt {
+            compact(minimumDead: 1)
+            updateCompactThreshold()
+            shrink(exact: false)
+        }
+        syncGauge()
+    }
+
+    private mutating func updateCompactThreshold() {
+        compactAt = max(2048, storedNames.count + storedNames.count / 2)
+    }
+
+    @discardableResult
+    private mutating func compact(minimumDead: Int) -> Bool {
+        guard deadSlotsUpperBound >= minimumDead else { return false }
+        var kept = base.map { $0 != nil }
+        for id in present { kept[Int(id)] = true }
+        do {
+            var cursor = ring.cursor()
+            for k in 0..<marks.count {
+                cursor.decode(length: Int(marks[k].byteCount)) { id, _, _ in kept[Int(id)] = true }
+            }
+        }
+        let indices = kept.indices.filter { kept[$0] }
+        guard storedNames.count - indices.count >= minimumDead else { return false }
+        var newID = [UInt32](repeating: 0, count: storedNames.count)
+        for (new, old) in indices.enumerated() { newID[old] = UInt32(new) }
+        storedNames = indices.map { storedNames[$0] }
+        staticNames = indices.map { staticNames[$0] }
+        nodeIDs = indices.map { nodeIDs[$0] }
+        seen = indices.map { seen[$0] }
+        last = indices.map { last[$0] }
+        base = indices.map { base[$0] }
+        nameBytes = storedNames.reduce(0) { $0 + $1.count }
+        nameHeapBytes = storedNames.reduce(0) { $0 + $1.heapBytes }
+        sceneIDs = sceneIDs.compactMapValues { old in kept[Int(old)] ? newID[Int(old)] : nil }
+        legacyIDs = legacyIDs.compactMapValues { old in kept[Int(old)] ? newID[Int(old)] : nil }
+        opaqueLegacyIDs = opaqueLegacyIDs.compactMapValues { old in kept[Int(old)] ? newID[Int(old)] : nil }
+        present = present.map { newID[Int($0)] }
+        ring.remap(newID, frames: &marks)
+        return true
     }
 
     mutating func rest() {
         guard !paused, openFrame == nil else { return }
-        var kept = base.map { $0 != nil }
-        for id in present { kept[Int(id)] = true }
-        Self.decode(wordBuffer[firstWord...]) { id, _, _ in kept[Int(id)] = true }
-        let indices = kept.indices.filter { kept[$0] }
-        if indices.count < names.count {
-            var newID = [UInt32](repeating: 0, count: names.count)
-            for (new, old) in indices.enumerated() { newID[old] = UInt32(new) }
-            names = indices.map { names[$0] }
-            nodeIDs = indices.map { nodeIDs[$0] }
-            seen = indices.map { seen[$0] }
-            last = indices.map { last[$0] }
-            base = indices.map { base[$0] }
-            nameBytes = names.reduce(0) { $0 + $1.utf8.count }
-            sceneIDs = sceneIDs.compactMapValues { old in kept[Int(old)] ? newID[Int(old)] : nil }
-            legacyIDs = legacyIDs.compactMapValues { old in kept[Int(old)] ? newID[Int(old)] : nil }
-            present = present.map { newID[Int($0)] }
-            var cursor = firstWord
-            while cursor < wordBuffer.count {
-                let header = wordBuffer[cursor]
-                let mask = header & ((1 << Self.maskBits) - 1)
-                wordBuffer[cursor] = (newID[Int(header >> Self.maskBits)] << Self.maskBits) | mask
-                cursor += 1 + mask.nonzeroBitCount
-            }
-        }
-        compactAt = max(4096, names.count * 2)
-        nextPresent = []
-        if firstMark > 0 || markBuffer.capacity > frameCount * 2 {
-            markBuffer = Array(markBuffer[firstMark...])
-            firstMark = 0
-        }
-        if firstWord > 0 || wordBuffer.capacity > (wordBuffer.count - firstWord) * 2 {
-            wordBuffer = Array(wordBuffer[firstWord...])
-            firstWord = 0
-        }
+        compact(minimumDead: 1)
+        updateCompactThreshold()
+        lastTrimScan = (0, 0)
+        shrink(exact: true)
+        syncGauge()
     }
 
-    private mutating func evict(now: Double) {
-        let cutoff = now - window
-        while frameCount > 1, markBuffer[firstMark].t < cutoff || bytes > maxBytes {
-            let end = firstWord + Int(markBuffer[firstMark].len)
-            firstMark += 1
-            var k = firstWord
-            while k < end {
-                let head = wordBuffer[k]
-                let id = Int(head >> Self.maskBits)
-                let mask = head & ((1 << Self.maskBits) - 1)
-                k += 1
-                if mask == 0 {
-                    if id < base.count { base[id] = nil }
-                    continue
-                }
-                var q: Quantized = (id < base.count ? base[id] : nil) ?? (0, 0, 0, 0, 0)
-                for f in 0..<Self.fields where (mask & (1 << f)) != 0 {
-                    Self.setField(&q, at: f, value: Int32(bitPattern: wordBuffer[k]))
-                    k += 1
-                }
-                if id < base.count { base[id] = q }
+    public mutating func trimUnused() {
+        guard !paused, openFrame == nil else { return }
+        let total = storedNames.count
+        let minDead = min(512, total >= 1024 ? (total + 3) / 4 : Int.max)
+        if deadSlotsUpperBound >= minDead && lastTrimScan != (total, evictedNonemptyFrames) {
+            if compact(minimumDead: minDead) {
+                updateCompactThreshold()
+                lastTrimScan = (0, 0)
+            } else {
+                // An unchanged mark cannot free any identity. Defer another
+                // scan until an identity is added or a real delta is evicted.
+                lastTrimScan = (total, evictedNonemptyFrames)
             }
-            firstWord = end
         }
-        // Amortize prefix reclamation across the many frames that evicted them.
-        if firstMark >= 64 && firstMark >= frameCount {
-            markBuffer.removeFirst(firstMark)
-            firstMark = 0
-        }
-        if firstWord >= 256 && firstWord >= wordBuffer.count - firstWord {
-            wordBuffer.removeFirst(firstWord)
-            firstWord = 0
-        }
+        shrink(exact: false)
+        syncGauge()
     }
 
-    /// Approximate memory footprint matching `Tape::bytes` (`crates/rune/src/rewind/tape.rs:138`).
+    private mutating func shrink(exact: Bool) {
+        func shrinkBuffer<T>(_ buffer: inout [T]) {
+            let count = buffer.count
+            guard buffer.capacity > (exact ? count : max(32, count + count / 2)) else { return }
+            var smaller: [T] = []
+            smaller.reserveCapacity(exact ? count : max(32, count + count / 4))
+            smaller.append(contentsOf: buffer)
+            buffer = smaller
+        }
+        func shrinkTable<Key>(_ table: inout [Key: UInt32]) {
+            let count = table.count
+            guard table.capacity > (exact ? count : max(32, count + count / 2)) else { return }
+            let capacity = exact ? count : max(32, count + count / 4)
+            var smaller = [Key: UInt32](minimumCapacity: capacity)
+            // Swift's native hash table rounds to a power of two.
+            guard smaller.capacity < table.capacity else { return }
+            for (key, id) in table { smaller[key] = id }
+            table = smaller
+        }
+        marks.trim(minimum: 64, exact: exact)
+        ring.trim(exact: exact)
+        clock.trim(exact: exact)
+        shrinkTable(&sceneIDs)
+        shrinkTable(&legacyIDs)
+        shrinkTable(&opaqueLegacyIDs)
+        shrinkBuffer(&present)
+        shrinkBuffer(&nextPresent)
+        shrinkBuffer(&nodeIDs)
+        shrinkBuffer(&storedNames)
+        shrinkBuffer(&staticNames)
+        shrinkBuffer(&last)
+        shrinkBuffer(&seen)
+        shrinkBuffer(&base)
+    }
+
+    /// The cross-platform budget charges label lengths (including borrowed
+    /// labels), eight bytes per mark and the live bytes in the delta stream.
     public var bytes: Int {
-        (wordBuffer.count - firstWord) * 4
-            + frameCount * 16  // Rust Mark contains an f64 time and u32 word count.
-            + nameBytes
-            + names.count * (24 + 2 * 20 + 16)
+        ring.count + frameCount * MemoryLayout<RewindPackedMark>.stride
+            + clock.bytes + nameBytes + storedNames.count * (24 + 2 * 20 + 16 + 8 + 1)
+    }
+
+    public var heapBytes: Int {
+        func storage<T>(_ buffer: [T]) -> Int { buffer.capacity * MemoryLayout<T>.stride }
+        func storage<Key>(_ table: [Key: UInt32]) -> Int {
+            let stride = MemoryLayout<Key>.stride + MemoryLayout<UInt32>.stride
+            return (table.capacity * 4 / 3) * (stride + 1)
+        }
+        var total = nameHeapBytes + storage(storedNames) + storage(staticNames) + storage(nodeIDs)
+        total += storage(sceneIDs) + storage(legacyIDs) + storage(opaqueLegacyIDs)
+        total += ring.heapBytes + marks.heapBytes + clock.heapBytes + storage(base) + storage(seen)
+        total += storage(last) + storage(present) + storage(nextPresent)
+        return total
+    }
+
+    internal var gaugeBytes: Int64 { lease.bytes }
+
+    private mutating func syncGauge() {
+        if !isKnownUniquelyReferenced(&lease) { lease = .empty(gauge: Self.gauge) }
+        lease.set(Int64(clamping: heapBytes))
     }
 
     public static func decode(_ slice: ArraySlice<UInt32>, _ body: (UInt32, UInt32, Quantized) -> Void) {
@@ -1045,9 +1374,45 @@ public final class RewindRecorder: @unchecked Sendable {
     public var viewport: Vec2 { lock.withLock { tape.viewport } }
     public var isPaused: Bool { lock.withLock { tape.paused } }
 
-    public init(windowSeconds: Double = 60.0, maxBytes: Int = 24 * 1024 * 1024) {
+    public static let defaultMaxBytes = 8 << 20
+
+    public init(windowSeconds: Double = 60.0, maxBytes: Int = RewindRecorder.defaultMaxBytes) {
         self.tape = RewindTape(window: windowSeconds, maxBytes: maxBytes)
     }
+
+    public static func newPrivacySafe() -> RewindRecorder { RewindRecorder().privacySafe(true) }
+
+    public var isPrivacySafe: Bool { lock.withLock { tape.privacySafe } }
+
+    @discardableResult
+    public func privacySafe(_ enabled: Bool) -> Self {
+        lock.withLock { tape.privacySafe = enabled }
+        return self
+    }
+
+    public func snapshotClip() -> RewindClip {
+        let snapshot = lock.withLock { tape }
+        return RewindClip(snapshot.frozen())
+    }
+
+    public func markNeedsResync() { lock.withLock { tape.markNeedsResync() } }
+
+    public func canRecordUnchanged(writerID: UInt64, viewport: Vec2) -> Bool {
+        lock.withLock { tape.canRecordUnchanged(writerID: writerID, viewport: viewport) }
+    }
+
+    @discardableResult
+    public func recordUnchanged(writerID: UInt64, at time: Double, viewport: Vec2) -> Bool {
+        lock.withLock { tape.recordUnchanged(writerID: writerID, at: time, viewport: viewport) }
+    }
+
+    internal func recordSlotDeltas(
+        writerID: UInt64, at time: Double, viewport: Vec2, deltas: [(UInt64, RewindTape.Quantized, Bool)], absent: [UInt64] = []
+    ) -> Bool {
+        lock.withLock { tape.recordSlotDeltas(writerID: writerID, at: time, viewport: viewport, deltas: deltas, absent: absent) }
+    }
+    public var heapBytes: Int { lock.withLock { tape.heapBytes } }
+    public func trimUnused() { lock.withLock { tape.trimUnused() } }
 
     /// Builder-style window duration (`Rewind::seconds`).
     @discardableResult
@@ -1073,12 +1438,13 @@ public final class RewindRecorder: @unchecked Sendable {
     public var estimatedBytes: Int { lock.withLock { tape.bytes } }
 
     /// Records the presented elements directly into the tape. Frozen recordings skip the inspection.
-    internal func recordFrame(at timeSeconds: Double, viewport: Vec2, sample: (inout RewindTape) -> Void) {
+    internal func recordFrame(at timeSeconds: Double, viewport: Vec2, writerID: UInt64 = 0,
+                              sample: (inout RewindTape) -> Void) {
         lock.withLock {
             guard !tape.paused else { return }
             tape.begin(at: timeSeconds, viewport: viewport)
             sample(&tape)
-            tape.end()
+            tape.end(writerID: writerID)
         }
     }
 
@@ -1098,9 +1464,9 @@ public final class RewindRecorder: @unchecked Sendable {
     public func freeze() -> RewindClip {
         let snapshot = lock.withLock {
             tape.paused = true
-            return tape.frozen()
+            return tape
         }
-        return RewindClip(snapshot)
+        return RewindClip(snapshot.frozen())
     }
 
     func rest() {
@@ -1279,21 +1645,86 @@ public struct ColdBox<T: Sendable>: Sendable {
         self.defaultValue = defaultValue
     }
 
+    public init(_ value: T, defaultValue: @escaping @Sendable () -> T) {
+        self.storage = Storage(value)
+        self.defaultValue = defaultValue
+    }
+
+    public static func fromOwned(_ value: T, defaultValue: @escaping @Sendable () -> T) -> Self {
+        Self(value, defaultValue: defaultValue)
+    }
+
     public var isEmpty: Bool { storage == nil }
+    public func get() -> T? { storage?.value }
+    public consuming func intoOwned() -> T { value }
+    public static func ptrEq(_ lhs: Self, _ rhs: Self) -> Bool { lhs.storage === rhs.storage }
+
+    /// Diagnostic only. Optimizer and call-site temporaries may retain a box
+    /// during a read. Mutation uses isKnownUniquelyReferenced independently.
+    public var strongCount: Int {
+        guard storage != nil else { return 0 }
+        return max(1, Int(_getRetainCount(storage!)) - 1)
+    }
 
     public var value: T {
-        storage?.value ?? defaultValue()
+        get { storage?.value ?? defaultValue() }
+        _modify {
+            ensureUnique()
+            yield &storage!.value
+        }
+    }
+
+    @discardableResult
+    public mutating func mutateIfPresent(_ body: (inout T) -> Void) -> Bool {
+        guard storage != nil else { return false }
+        mutate(body)
+        return true
     }
 
     public mutating func mutate(_ body: (inout T) -> Void) {
+        ensureUnique()
+        body(&storage!.value)
+    }
+
+    private mutating func ensureUnique() {
         if storage == nil {
             storage = Storage(defaultValue())
         } else if !isKnownUniquelyReferenced(&storage) {
             storage = Storage(storage!.value)
         }
-        body(&storage!.value)
     }
 }
+
+public typealias Cold<Value: Sendable> = ColdBox<Value>
+
+/// A single-pointer box whose value is copied lazily on the first write
+/// to a shared copy. Useful in memoized views where most fields are read.
+public struct SharedBox<Value> {
+    private final class Storage {
+        var value: Value
+        init(_ value: Value) { self.value = value }
+    }
+    private var storage: Storage
+
+    public init(_ value: Value) { storage = Storage(value) }
+
+    public static func ptrEq(_ lhs: Self, _ rhs: Self) -> Bool { lhs.storage === rhs.storage }
+
+    /// Diagnostic only. Temporary Swift references can affect this count.
+    public var strongCount: Int { max(1, Int(_getRetainCount(storage)) - 1) }
+
+    public consuming func intoInner() -> Value { storage.value }
+
+    public var value: Value {
+        get { storage.value }
+        _modify {
+            if !isKnownUniquelyReferenced(&storage) { storage = Storage(storage.value) }
+            yield &storage.value
+        }
+    }
+}
+
+extension SharedBox: @unchecked Sendable where Value: Sendable {}
 
 private extension NSLock {
     func withLock<T>(_ body: () -> T) -> T {

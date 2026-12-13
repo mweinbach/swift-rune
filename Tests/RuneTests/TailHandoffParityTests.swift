@@ -9,7 +9,8 @@ struct TailHandoffParityTests {
         var resizedRoom: Float?
     }
 
-    private func runtime(shareRoom: Bool = true, shrinkKeptRow: Bool = false) -> Runtime<Feed> {
+    private func runtime(shareRoom: Bool = true, shrinkKeptRow: Bool = false,
+                         requestGrowth: Bool = true) -> Runtime<Feed> {
         let runtime = Runtime<Feed>(state: Feed(), viewport: Vec2(300, 180), pixelScale: 1) { feed, _ in
             var rows: El<Feed> = col().key("rows").wFull().growth(.default).virtualize(48)
                 .child(el().key("earlier").wFull().h(320))
@@ -26,6 +27,7 @@ struct TailHandoffParityTests {
         runtime.poll = { feed, t, tx in
             guard !feed.delivered, t >= 0.5 else { return false }
             feed.delivered = true
+            if !requestGrowth { return true }
             if shareRoom {
                 tx.growVisibleTailFrom("rows", row: "arrival", panel: "room")
             } else {
@@ -99,9 +101,22 @@ struct TailHandoffParityTests {
         #expect(room[1] == 152)
     }
 
-    @Test("A changed viewport without a panel handoff lands the incoming row")
-    func changedViewportLandsWithoutRoom() throws {
+    @Test("A requested live tail keeps growing when the viewport expands independently")
+    func changedViewportKeepsRequestedGrowth() throws {
         let rt = runtime(shareRoom: false)
+        for i in 0...60 { _ = rt.frame(at: Double(i) / 120) }
+        let row = try #require(rt.flatNodes.first { $0.key == "arrival" })
+        let first = try #require(rt.growthRows["growth:\(row.path)"]?.track.h)
+        #expect(first > 0 && first < 64)
+        #expect(try #require(rt.element(byKey: "room")).rect[3] == 0)
+        for i in 61...180 { _ = rt.frame(at: Double(i) / 120) }
+        #expect(rt.growthRows["growth:\(row.path)"]?.track.h == 64)
+        #expect(rt.scrollAtBottom(forKey: "viewport") == true)
+    }
+
+    @Test("A changed viewport without a request for growth lands the incoming row")
+    func changedViewportLandsWithoutRequest() throws {
+        let rt = runtime(shareRoom: false, requestGrowth: false)
         for i in 0...60 { _ = rt.frame(at: Double(i) / 120) }
         let row = try #require(rt.flatNodes.first { $0.key == "arrival" })
         #expect(rt.growthRows["growth:\(row.path)"]?.track.h == 64)

@@ -38,35 +38,54 @@ struct ParagraphsFindParityTests {
 
     struct State {
         var field = TextEdit("abc\néx", multiline: true)
+        var secureField = TextEdit("abc\néx", multiline: true)
     }
 
     @Test("a secure match in an earlier viewport leaves reveal ownership with the field that has boxes")
     func firstVisibleMatchOwnsReveal() throws {
         let mark = TextHighlight(0..<1, bg: .white, key: "match")
-        let rt = Runtime<State>(state: State(), viewport: Vec2(240, 160), pixelScale: 2) { _, _ in
-            col().children([
-                col().key("private-pane").size(240, 80).scrollY().child(
-                    textInput(key: "private", \State.field).secure().textHighlight(mark)
-                ),
-                col().key("public-pane").size(240, 80).scrollY().child(
-                    textInput(key: "public", \State.field).textHighlight(mark)
-                )
-            ])
-        }
+        let rt = matchRuntime(mark, privateBinding: \State.secureField)
         _ = rt.frame(at: 0)
+        #expect(rt.state.secureField.isSecure && !rt.state.field.isSecure)
         let hit = try #require(rt.highlightTargetWithNode(selector: "match"))
         let onlyPublic = try #require(rt.highlightTargetWithNode(selector: "public/match"))
         #expect(hit.nodeIndex == onlyPublic.nodeIndex)
         #expect(hit.rect == onlyPublic.rect)
     }
 
+    private func matchRuntime(_ mark: TextHighlight, privateBinding: WritableKeyPath<State, TextEdit>) -> Runtime<State> {
+        Runtime<State>(state: State(), viewport: Vec2(240, 160), pixelScale: 2) { _, _ in
+            col().children([
+                col().key("private-pane").size(240, 80).scrollY().child(
+                    textInput(key: "private", privateBinding).secure().textHighlight(mark)
+                ),
+                col().key("public-pane").size(240, 80).scrollY().child(
+                    textInput(key: "public", \State.field).textHighlight(mark)
+                )
+            ])
+        }
+    }
+
+    @Test func secureOverrideProtectsEveryViewOfTheSameModel() {
+        let rt = matchRuntime(TextHighlight(0..<1, bg: .white, key: "match"), privateBinding: \State.field)
+        _ = rt.frame(at: 0)
+        #expect(rt.state.field.isSecure)
+        #expect(rt.highlightTargetWithNode(selector: "match") == nil)
+        #expect(rt.highlightTargetWithNode(selector: "public/match") == nil)
+    }
+
     @Test("both paint paths and layout reads place the match at the authored bytes in the second paragraph")
     func fieldMatchPaintAndRead() throws {
+        try verifyFieldMatch(verticalPadding: 0)
+        try verifyFieldMatch(verticalPadding: 1)
+    }
+
+    private func verifyFieldMatch(verticalPadding: Float) throws {
         let ink = Color.srgb(1, 0, 0, 1)
         let background = Color.srgb(0, 1, 0, 1)
         let rt = Runtime<State>(state: State(), viewport: Vec2(240, 120), pixelScale: 2) { _, _ in
             textInput(key: "field", \State.field).size(240, 120)
-                .textHighlight(TextHighlight(6..<7, bg: background, fg: ink).key("match"))
+                .textHighlight(TextHighlight(6..<7, bg: background, fg: ink).vpad(verticalPadding).key("match"))
         }
         let ref = rt.frame(at: 0)
         let hit = try #require(rt.highlightTargetWithNode(selector: "field/match"))
@@ -75,7 +94,12 @@ struct ParagraphsFindParityTests {
         let green = background.simd4(srgb: rt.srgbBlend)
         let mark = try #require(ref.primitives.first { $0.fill == green })
         #expect(abs(mark.rect.x / 2 - hit.rect.x) < 0.01)
-        #expect(abs(mark.rect.y / 2 - hit.rect.y) < 0.01)
+        // The target is the text range. Only its painted background includes padding.
+        if verticalPadding == 0 {
+            #expect(abs(mark.rect.y / 2 - hit.rect.y) < 0.01)
+        } else {
+            #expect(abs(mark.rect.y / 2 + verticalPadding - hit.rect.y) < 0.01)
+        }
         #expect(ref.primitives.filter { $0.kind == .glyph && $0.fill == red }.count == 1)
         let metal = rt.renderFrame(at: 0.01)
         #expect(metal.instances.contains { $0.fill == green })

@@ -1,9 +1,33 @@
 import Foundation
 
+/// Stable registration identifier. The numeric representation preserves Swift's existing handles.
+public typealias ShortcutId = UInt32
+
+/// Validated physical shortcut independent of the active keyboard layout.
+public typealias Shortcut = ParsedShortcut
+
 // Hold-to-talk and modifier double-press public API (`shortcuts/mod.rs` `App`/`AppHandle`
 // methods added by b95c7652a).
 
 extension App {
+    /// Registers a stable desktop id and consent-dialog description. Whitespace
+    /// alone selects the canonical shortcut name or its default description.
+    public func globalShortcutNamed(
+        _ accelerator: String, id: String, description: String,
+        handler: @escaping @Sendable (inout State, inout Tx) -> Void
+    ) -> Self {
+        var copy = self
+        let details = ShortcutDetails.named(id, description)
+        let parsed = Result { try ParsedShortcut.parseOn(accelerator) }
+            .map(ShortcutTrigger.chord)
+            .mapError { ($0 as? ShortcutError) ?? .invalidAccelerator(accelerator) }
+        copy.sharedHandle.shared.shortcuts.enqueuePending(parsed, details: details, handler: .press(handler))
+        copy.globalShortcuts.append(AppGlobalShortcutEntry(
+            id: details.id ?? "", accelerator: accelerator, label: details.description ?? "", handler: handler
+        ))
+        return copy
+    }
+
     /// Registers a startup global shortcut that reports both press and release phases (for
     /// hold-to-talk). Unregistering while held synthesizes a clean `.released`
     /// (`App::global_shortcut_hold`).
@@ -73,6 +97,15 @@ extension App {
 }
 
 extension AppHandle {
+    /// Registers a named global shortcut while the host is running.
+    @discardableResult
+    public func registerShortcutNamed(
+        _ shortcut: Shortcut, id: String, description: String,
+        _ handler: @escaping @Sendable (inout State, inout Tx) -> Void
+    ) -> Result<ShortcutId, ShortcutError> {
+        shared.shortcuts.register(trigger: .chord(shortcut), details: .named(id, description), handler: .press(handler))
+    }
+
     /// Registers a global shortcut that delivers both `.pressed` on key-down and `.released` on
     /// key-up (for hold-to-talk). Unregistering while held synthesizes a clean `.released`
     /// (`AppHandle::register_hold_shortcut`).

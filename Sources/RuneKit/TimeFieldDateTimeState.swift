@@ -2,7 +2,7 @@ import Foundation
 import Rune
 
 // State container and segment-editing operations for `DateTimeField`
-// (`crates/rune-kit/src/controls/time_field/dt_state.rs`, upstream 0e48b55fc + 0f417b4a3).
+// (`crates/rune-headless/src/date_time/dt_state.rs`).
 
 /// Default reference year used when stepping an empty year segment with `Up`/`Down`.
 internal let dateTimeDefaultStepYear: Int32 = 2026
@@ -11,14 +11,14 @@ internal let dateTimeDefaultStepYear: Int32 = 2026
 /// empty or incomplete), date segment drafts, an embedded `TimeFieldState`, and the active
 /// segment / digit-entry state machine (`rune_kit::DateTimeFieldState`).
 public struct DateTimeFieldState: Sendable, Hashable {
-    internal let id: UInt64
+    public let id: UInt64
     /// The last accepted valid `DateTimeValue` (`nil` when empty or incomplete).
     public private(set) var value: DateTimeValue?
     internal var year: Int32?
     internal var month: UInt8?
     internal var day: UInt8?
     internal var timeField: TimeFieldState
-    internal var phase: EditPhase<DateTimeSegment>
+    public internal(set) var phase: SegmentEditPhase<DateTimeSegment>
     internal var popover: DatePopoverPhase
     private var outOfRange: Bool
 
@@ -326,44 +326,16 @@ public struct DateTimeFieldState: Sendable, Hashable {
         return (changed, value)
     }
 
-    internal func formatSegment(_ seg: DateTimeSegment, _ spec: DateTimeSpec) -> FormattedSegment {
+    internal func formatSegment(
+        _ seg: DateTimeSegment, _ spec: DateTimeSpec, labels: DateLabels? = nil
+    ) -> FormattedSegment {
         let typing = phase.typingFor(seg)
         switch seg {
-        case .date(.year):
-            let lo = Double(dateValueMinYear)
-            let hi = Double(dateValueMaxYear)
-            if let (buf, _) = typing {
-                let disp = timeFieldPad4(buf)
-                return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(buf), lo, hi, 1.0), a11yValue: disp)
-            }
-            guard let y = year else {
-                return FormattedSegment(display: "----", placeholder: true, range: SegmentRange(Double(dateTimeDefaultStepYear), lo, hi, 1.0), a11yValue: "empty")
-            }
-            let disp = timeFieldPad4(y)
-            return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(y), lo, hi, 1.0), a11yValue: disp)
-        case .date(.month):
-            if let (buf, _) = typing {
-                let disp = timeFieldPad2(buf)
-                return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(buf), 1.0, 12.0, 1.0), a11yValue: disp)
-            }
-            guard let m = month else {
-                return FormattedSegment(display: "--", placeholder: true, range: SegmentRange(1.0, 1.0, 12.0, 1.0), a11yValue: "empty")
-            }
-            let disp = timeFieldPad2(m)
-            return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(m), 1.0, 12.0, 1.0), a11yValue: disp)
-        case .date(.day):
-            let maxD = Double(maxDayForCurrent())
-            if let (buf, _) = typing {
-                let disp = timeFieldPad2(buf)
-                return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(buf), 1.0, maxD, 1.0), a11yValue: disp)
-            }
-            guard let d = day else {
-                return FormattedSegment(display: "--", placeholder: true, range: SegmentRange(1.0, 1.0, maxD, 1.0), a11yValue: "empty")
-            }
-            let disp = timeFieldPad2(d)
-            return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(d), 1.0, maxD, 1.0), a11yValue: disp)
-        case .time(let tseg):
-            return timeField.formatSegment(tseg, spec.time.cycle, typing: typing)
+        case .date(let segment):
+            return .date(segment, year: year, month: month, day: day, maxDay: maxDayForCurrent(),
+                         typing: typing, labels: labels)
+        case .time(let segment):
+            return timeField.formatSegment(segment, spec.time.cycle, typing: typing, labels: labels)
         }
     }
 }

@@ -44,11 +44,22 @@ struct ElAndLiveHooksParityTests {
         #expect(viewport.layout.minHeight == .points(0))
         #expect(viewport.layout.flexGrow == 1.0)
         #expect(viewport.layout.flexShrink == 1.0)
+        #expect(viewport.layout.flexBasis == .points(0))
         #expect(viewport.layout.padding.left == 8)
         #expect(viewport.layout.scrollAxes.contains(.vertical))
         #expect(viewport.layout.aspectFit == nil)
         #expect(viewport.anchor == nil)
         #expect(viewport.transition == nil)
+    }
+
+    @Test func scrollAreaBasisRespectsIntrinsicHeight() {
+        let column: El<DummyState> = col()
+        let vertical = column.grow().scrollY().wrapScrollArea()
+        #expect(vertical.outer.layout.flexBasis == .points(0))
+        #expect(vertical.viewport.layout.flexBasis == .points(0))
+        #expect(column.grow().scrollX().wrapScrollArea().viewport.layout.flexBasis == .auto)
+        #expect(column.maxH(250).scrollY().wrapScrollArea().viewport.layout.flexBasis == .auto)
+        #expect(column.hFull().scrollX().wrapScrollArea().viewport.layout.flexBasis == .points(0))
     }
 
     @Test("preserveFocusOnPress sets runtime extra on El")
@@ -125,8 +136,8 @@ struct ElAndLiveHooksParityTests {
         #expect(!rt.livePending)
     }
 
-    @Test("A publication during frame poll leaves a wake for the following frame")
-    func publicationDuringPollSurvivesLatch() {
+    @Test("Poll publications are latched once and the next independent publication still wakes")
+    func publicationDuringPollIsConsumedByTheSameFrame() {
         let live = Live<Float>(1)
         let rt = Runtime(state: false, viewport: Vec2(32, 32)) { _, _ in
             el().key("card").size(32, 32).liveOpacity(live.binding)
@@ -140,10 +151,13 @@ struct ElAndLiveHooksParityTests {
             return false
         }
         _ = rt.frame(at: 0.1)
-        #expect(rt.livePending)
+        #expect(!rt.livePending)
         #expect(rt.element(byKey: "card")?.opacity == 0.25)
+        live.set(0.75)
+        #expect(rt.livePending)
         _ = rt.frame(at: 0.2)
         #expect(!rt.livePending)
+        #expect(rt.element(byKey: "card")?.opacity == 0.75)
     }
 
     @Test("A different source at the same element and property samples its initial color")

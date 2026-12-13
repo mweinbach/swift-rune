@@ -407,6 +407,16 @@ private struct CacheMetadata: Sendable {
 
     mutating func touch(_ slot: Int) { bits |= 1 << (10 + slot) }
 
+    mutating func invalidateMeasures() {
+        bits &= ~(UInt32(0x1FF) | (0x1FF << 10) | (15 << 19))
+    }
+
+    mutating func stripOverflowMeasures() {
+        let overflow: UInt32 = 0x1FE
+        bits &= ~(overflow | (overflow << 10) | (15 << 19))
+        if bits & 1 != 0 { bits |= 1 << 19 }
+    }
+
     mutating func claimMeasure() -> Int {
         var slot = next
         while bits & (1 << (10 + slot)) != 0 {
@@ -427,6 +437,37 @@ private struct CompactFinalEntry: Sendable {
     var contentSize = Size<Float>.zero
     var firstBaselineY = Float.nan
     var metadata = CacheMetadata()
+
+    @inline(__always)
+    mutating func set(_ key: CacheKey, _ output: LayoutOutput) {
+        metadata.markFinal(key.kdDef)
+        kdAvailableSpace = key.kdAvailableSpace
+        parentSize = key.parentSize
+        size = output.size
+        contentSize = output.contentSize
+        firstBaselineY = output.firstBaselines.y ?? .nan
+    }
+
+    @inline(__always)
+    func matches(_ key: CacheKey) -> Bool {
+        metadata.hasFinal && kdAvailableSpace == key.kdAvailableSpace &&
+            parentSize == key.parentSize && metadata.definiteness(at: 30) == key.kdDef
+    }
+
+    @inline(__always)
+    func output(_ cold: ColdFinalOutput?) -> LayoutOutput {
+        let y = firstBaselineY.isNaN ? cold?.nanBaselineY : firstBaselineY
+        return LayoutOutput(
+            size: size,
+            contentSize: contentSize,
+            firstBaselines: Point(x: cold?.firstBaselineX, y: y),
+            lastBaselines: cold?.lastBaselines ?? Point(x: nil, y: nil),
+            scrollOverflowOrigin: cold?.scrollOverflowOrigin ?? .zero,
+            topMargin: cold?.topMargin ?? .zero,
+            bottomMargin: cold?.bottomMargin ?? .zero,
+            marginsCanCollapseThrough: cold?.marginsCanCollapseThrough ?? false
+        )
+    }
 }
 
 private struct ColdFinalOutput: Sendable {
@@ -479,6 +520,26 @@ public struct Cache: Sendable {
 
     public init() {}
     public var isEmpty: Bool { final.metadata.isEmpty }
+    public var hasCachedLayout: Bool { final.metadata.hasFinal }
+
+    /// A bounded solve can change the first child without invalidating the
+    /// container's size, constraints, measure entries or other baseline data.
+    mutating func setFinalFirstBaseline(_ value: Float?) {
+        guard hasCachedLayout else { return }
+        if value?.isNaN == true || overflow.first?.final?.nanBaselineY != nil {
+            var old = final.output(overflow.first?.final)
+            old.firstBaselines.y = value
+            ensureOverflow()
+            overflow[0].final = ColdFinalOutput(old)
+        }
+        final.firstBaselineY = value ?? .nan
+    }
+
+    /// First vertical baseline from the last full layout, excluding measure-only cache entries.
+    public var finalFirstBaseline: Float? {
+        guard final.metadata.hasFinal else { return nil }
+        return final.firstBaselineY.isNaN ? overflow.first?.final?.nanBaselineY : final.firstBaselineY
+    }
 
     public func heapBytes() -> Int {
         guard !overflow.isEmpty else { return 0 }
@@ -525,24 +586,8 @@ public struct Cache: Sendable {
         let key = CacheKey.fromInput(input)
         switch input.runMode {
         case .performLayout:
-            guard final.metadata.hasFinal, final.kdAvailableSpace == key.kdAvailableSpace,
-                  final.parentSize == key.parentSize, final.metadata.definiteness(at: 30) == key.kdDef else { return nil }
-            if overflow.isEmpty {
-                return LayoutOutput(size: final.size, contentSize: final.contentSize,
-                                    firstBaselines: Point(x: nil, y: final.firstBaselineY.isNaN ? nil : final.firstBaselineY))
-            }
-            let cold = overflow[0].final
-            let y = final.firstBaselineY.isNaN ? cold?.nanBaselineY : final.firstBaselineY
-            return LayoutOutput(
-                size: final.size,
-                contentSize: final.contentSize,
-                firstBaselines: Point(x: cold?.firstBaselineX, y: y),
-                lastBaselines: cold?.lastBaselines ?? Point(x: nil, y: nil),
-                scrollOverflowOrigin: cold?.scrollOverflowOrigin ?? .zero,
-                topMargin: cold?.topMargin ?? .zero,
-                bottomMargin: cold?.bottomMargin ?? .zero,
-                marginsCanCollapseThrough: cold?.marginsCanCollapseThrough ?? false
-            )
+            guard final.matches(key) else { return nil }
+            return final.output(overflow.first?.final)
         case .computeSize:
             let valid = final.metadata.measureMask
             if valid & 1 != 0, measure0.matchesSize(key), final.metadata.definiteness(at: 26) == key.kdDef {
@@ -576,12 +621,7 @@ public struct Cache: Sendable {
         let key = CacheKey.fromInput(input)
         switch input.runMode {
         case .performLayout:
-            final.metadata.markFinal(key.kdDef)
-            final.kdAvailableSpace = key.kdAvailableSpace
-            final.parentSize = key.parentSize
-            final.size = output.size
-            final.contentSize = output.contentSize
-            final.firstBaselineY = output.firstBaselines.y ?? .nan
+            final.set(key, output)
             if let cold = ColdFinalOutput(output) {
                 ensureOverflow()
                 overflow[0].final = cold
@@ -626,4 +666,264 @@ public struct Cache: Sendable {
     }
 }
 
+/// The independently copyable Swift cache keeps its previous two inline
+/// measurements. LayoutStore uses a single inline measurement plus a pool.
 public typealias CompactCache = Cache
+
+/// A handle with no reserved storage in the layout cache pool.
+public let NO_OVERFLOW = UInt32.max
+
+/// One slab entry holds all eight additional measurements. A fixed set of
+/// fields avoids both a per-node array and a dependency on newer OS runtimes.
+private struct PooledOverflow: Sendable {
+    private var m1 = CompactMeasureEntry()
+    private var m2 = CompactMeasureEntry()
+    private var m3 = CompactMeasureEntry()
+    private var m4 = CompactMeasureEntry()
+    private var m5 = CompactMeasureEntry()
+    private var m6 = CompactMeasureEntry()
+    private var m7 = CompactMeasureEntry()
+    private var m8 = CompactMeasureEntry()
+    var defs: UInt16 = 0
+    var final: ColdFinalOutput?
+
+    subscript(_ slot: Int) -> CompactMeasureEntry {
+        get {
+            switch slot {
+            case 1: m1
+            case 2: m2
+            case 3: m3
+            case 4: m4
+            case 5: m5
+            case 6: m6
+            case 7: m7
+            case 8: m8
+            default: preconditionFailure("Invalid overflow measure slot")
+            }
+        }
+        set {
+            switch slot {
+            case 1: m1 = newValue
+            case 2: m2 = newValue
+            case 3: m3 = newValue
+            case 4: m4 = newValue
+            case 5: m5 = newValue
+            case 6: m6 = newValue
+            case 7: m7 = newValue
+            case 8: m8 = newValue
+            default: preconditionFailure("Invalid overflow measure slot")
+            }
+        }
+    }
+
+    func definiteness(_ slot: Int) -> UInt8 {
+        UInt8((defs >> ((slot - 1) * 2)) & 3)
+    }
+
+    mutating func set(_ slot: Int, _ key: CacheKey, _ entry: CompactMeasureEntry) {
+        self[slot] = entry
+        let shift = (slot - 1) * 2
+        defs = (defs & ~(3 << shift)) | (UInt16(key.kdDef) << shift)
+    }
+}
+
+/// Recycled storage for additional measurements and uncommon layout outputs.
+/// The entire pool follows LayoutStore's value semantics when the store is copied.
+public struct CacheOverflowPool: Sendable {
+    fileprivate var entries: [PooledOverflow] = []
+    private var free: [UInt32] = []
+
+    public init() {}
+    public var liveCount: Int { entries.count - free.count }
+    public var capacity: Int { entries.capacity }
+
+    public func heapBytes() -> Int {
+        entries.capacity * MemoryLayout<PooledOverflow>.stride + free.capacity * MemoryLayout<UInt32>.stride
+    }
+
+    fileprivate mutating func reserve(_ handle: inout UInt32) {
+        guard handle == NO_OVERFLOW else { return }
+        if let h = free.popLast() { handle = h; return }
+        handle = UInt32(entries.count)
+        entries.append(PooledOverflow())
+    }
+
+    mutating func release(_ handle: inout UInt32) {
+        if handle != NO_OVERFLOW {
+            entries[Int(handle)] = PooledOverflow()
+            free.append(handle)
+            handle = NO_OVERFLOW
+        }
+    }
+
+    mutating func compactHandles<Slot>(
+        _ slots: inout [Slot], key: WritableKeyPath<Slot, UInt32>, idleRest: Bool
+    ) {
+        let live = liveCount
+        if live == 0 {
+            entries = []
+            free = []
+            return
+        }
+        if idleRest {
+            if free.isEmpty && entries.capacity == live { free = []; return }
+        } else if entries.capacity <= max(live * 2, 16) {
+            if free.capacity > max(free.count * 2, 16) {
+                var small: [UInt32] = []
+                small.reserveCapacity(max(free.count * 2, 16))
+                small.append(contentsOf: free)
+                free = small
+            }
+            return
+        }
+        var next: [PooledOverflow] = []
+        next.reserveCapacity(idleRest ? live : max(8, live + live / 2))
+        for i in slots.indices {
+            let handle = slots[i][keyPath: key]
+            if handle == NO_OVERFLOW { continue }
+            slots[i][keyPath: key] = UInt32(next.count)
+            next.append(entries[Int(handle)])
+        }
+        assert(next.count == live)
+        entries = next
+        free = []
+    }
+}
+
+/// A 64-byte retained cache. Every cache has an associated UInt32 handle and
+/// belongs to a single pool. Copy the pool with its caches to fork a tree.
+public struct RetainedCache: Sendable {
+    private var final = CompactFinalEntry()
+    private var first = CompactMeasureEntry()
+
+    public init() {}
+    public var isEmpty: Bool { final.metadata.isEmpty }
+    public var hasCachedLayout: Bool { final.metadata.hasFinal }
+
+    mutating func setFinalFirstBaseline(
+        _ value: Float?, overflow: inout UInt32, pool: inout CacheOverflowPool
+    ) {
+        guard hasCachedLayout else { return }
+        // Preserve the distinction between absent and explicitly NaN values
+        // in the optional overflow storage used for uncommon layout outputs.
+        if value?.isNaN == true || (overflow != NO_OVERFLOW && pool.entries[Int(overflow)].final?.nanBaselineY != nil) {
+            pool.reserve(&overflow)
+            var old = final.output(pool.entries[Int(overflow)].final)
+            old.firstBaselines.y = value
+            pool.entries[Int(overflow)].final = ColdFinalOutput(old)
+        }
+        final.firstBaselineY = value ?? .nan
+    }
+
+    public func firstBaseline(overflow: UInt32, pool: borrowing CacheOverflowPool) -> Float? {
+        guard hasCachedLayout else { return nil }
+        if !final.firstBaselineY.isNaN { return final.firstBaselineY }
+        return overflow == NO_OVERFLOW ? nil : pool.entries[Int(overflow)].final?.nanBaselineY
+    }
+
+    public mutating func get(
+        _ input: LayoutInput, overflow: UInt32, pool: borrowing CacheOverflowPool
+    ) -> LayoutOutput? {
+        guard !isEmpty, final.metadata.mode == cacheMode(input) else { return nil }
+        let key = CacheKey.fromInput(input)
+        switch input.runMode {
+        case .performLayout:
+            guard final.matches(key) else { return nil }
+            return final.output(overflow == NO_OVERFLOW ? nil : pool.entries[Int(overflow)].final)
+        case .computeSize:
+            let valid = final.metadata.measureMask
+            if valid & 1 != 0, first.matchesSize(key), final.metadata.definiteness(at: 26) == key.kdDef {
+                final.metadata.touch(0)
+                return .fromOuterSize(first.size)
+            }
+            var mask = valid & ~1
+            while mask != 0 {
+                let slot = mask.trailingZeroBitCount
+                let entry = pool.entries[Int(overflow)][slot]
+                if entry.matchesSize(key), pool.entries[Int(overflow)].definiteness(slot) == key.kdDef {
+                    final.metadata.touch(slot)
+                    return .fromOuterSize(entry.size)
+                }
+                mask &= mask - 1
+            }
+            return nil
+        case .performHiddenLayout:
+            return nil
+        }
+    }
+
+    public mutating func store(
+        _ input: LayoutInput, output: LayoutOutput, overflow: inout UInt32, pool: inout CacheOverflowPool
+    ) {
+        guard input.runMode != .performHiddenLayout else { return }
+        let mode = cacheMode(input)
+        if final.metadata.mode != mode {
+            final.metadata.clear(keepingMode: mode)
+            pool.release(&overflow)
+        }
+        let key = CacheKey.fromInput(input)
+        switch input.runMode {
+        case .performLayout:
+            final.set(key, output)
+            if let cold = ColdFinalOutput(output) {
+                pool.reserve(&overflow)
+                pool.entries[Int(overflow)].final = cold
+            } else if overflow != NO_OVERFLOW {
+                if final.metadata.measureMask & ~1 == 0 { pool.release(&overflow) }
+                else { pool.entries[Int(overflow)].final = nil }
+            }
+        case .computeSize:
+            guard !output.marginsCanCollapseThrough, output.topMargin == .zero, output.bottomMargin == .zero else { return }
+            var mask = final.metadata.measureMask
+            while mask != 0 {
+                let slot = mask.trailingZeroBitCount
+                let entry = slot == 0 ? first : pool.entries[Int(overflow)][slot]
+                if entry.kdAvailableSpace == key.kdAvailableSpace, entry.parentSize == key.parentSize {
+                    let defs = slot == 0 ? final.metadata.definiteness(at: 26) : pool.entries[Int(overflow)].definiteness(slot)
+                    if defs == key.kdDef {
+                        if slot == 0 { first.size = output.size }
+                        else { pool.entries[Int(overflow)][slot].size = output.size }
+                        final.metadata.touch(slot)
+                        return
+                    }
+                }
+                mask &= mask - 1
+            }
+            let slot = final.metadata.claimMeasure()
+            let entry = CompactMeasureEntry(kdAvailableSpace: key.kdAvailableSpace, parentSize: key.parentSize, size: output.size)
+            if slot == 0 {
+                first = entry
+                final.metadata.setDefiniteness(at: 26, key.kdDef)
+            } else {
+                pool.reserve(&overflow)
+                pool.entries[Int(overflow)].set(slot, key, entry)
+            }
+        case .performHiddenLayout:
+            break
+        }
+    }
+
+    @discardableResult
+    public mutating func clear(overflow: inout UInt32, pool: inout CacheOverflowPool) -> ClearState {
+        pool.release(&overflow)
+        if isEmpty { return .alreadyEmpty }
+        final.metadata.clear(keepingMode: final.metadata.mode)
+        return .cleared
+    }
+
+    /// Keep the resolved baseline and the final-valid marker so a later
+    /// ancestor invalidation cannot stop early here. A zero parent-size key
+    /// never matches a query because every requested axis sets a sign bit.
+    mutating func invalidateForStyleRestore(overflow: inout UInt32, pool: inout CacheOverflowPool) {
+        stripOverflowMeasures(overflow: &overflow, pool: &pool)
+        final.metadata.invalidateMeasures()
+        final.parentSize = 0
+    }
+
+    mutating func stripOverflowMeasures(overflow: inout UInt32, pool: inout CacheOverflowPool) {
+        guard overflow != NO_OVERFLOW else { return }
+        final.metadata.stripOverflowMeasures()
+        if pool.entries[Int(overflow)].final == nil { pool.release(&overflow) }
+        else { pool.entries[Int(overflow)].defs = 0 }
+    }
+}

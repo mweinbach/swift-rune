@@ -5,13 +5,13 @@ import Foundation
 enum LinuxDragPreview {
     /// Called with the Rune window's GL context current, between encoding and presentation.
     static func begin(driver: OpaquePointer, payload: OpaquePointer, operations: UInt32,
-                      withinApp: Bool, start: DragOutStart, scale: Float, pixelWidth: Int, pixelHeight: Int) -> Bool {
+                      withinApp: Bool, start: DragOutStart, scale: Float, pixelWidth: Int, pixelHeight: Int,
+                      overlay: Bool = false) -> Bool {
         func begin(_ preview: UnsafePointer<RuneLinuxDragPreview>?) -> Bool {
             rune_linux_drag_begin_with_preview(driver, payload, operations, withinApp ? 1 : 0, preview) != 0
         }
-        let picture = DesktopDragPreview.picture(start: start, scale: scale, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
-        // `DragItem.onImage` sees the item's own picture, else the snapshot, on Linux too (`99f808675`).
-        start.item.notifyImageShown(picture)
+        let picture = DesktopDragPreview.picture(start: start, scale: scale, pixelWidth: pixelWidth,
+                                                 pixelHeight: pixelHeight, overlay: overlay)
         guard let image = picture,
               let width = Int32(exactly: image.width), let height = Int32(exactly: image.height) else { return begin(nil) }
         let rect = image.frame(bounds: start.bounds, press: start.press,

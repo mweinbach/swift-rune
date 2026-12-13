@@ -32,6 +32,9 @@ public let MOTION_GATE_RULES: [MotionGateRule] = [
     MotionGateRule(kind: "stop-start", threshold: 3.0, means: "a travelling edge rests (under 0.5 s) and sets off again the same way this many times in 2 s, with no input but data arriving: it moves in kicks, not one glide"),
     MotionGateRule(kind: "reversal", threshold: 1.0, means: "a travelling edge heads this many pt the wrong way and turns back, with no input mid-flight (one monotonic path)"),
     MotionGateRule(kind: "overshoot", threshold: 1.0, means: "passes where it comes to rest by this many pt (bounce 0)"),
+    MotionGateRule(kind: "pixel-jitter", threshold: 0.25, means: "a stationary painted box or glyph shifts, or its exact edges jump and return, by this many device pixels."),
+    MotionGateRule(kind: "pinned-tail-jitter", threshold: 0.75, means: "a visible fixed-height row under a pinned scroll viewport or a sticky header moves out and back by this many device pixels during scrolling"),
+    MotionGateRule(kind: "fold-header-overlap", threshold: 0.5, means: "lifted text extends above a held sticky header or shows through it by this many device pixels"),
     MotionGateRule(kind: "jiggle", threshold: 1.0, means: "an edge reverses twice or more within one motion, over at least this many pt"),
     MotionGateRule(kind: "text-swap", threshold: 0.5, means: "a text element's words change in one frame at or above this opacity, with no roll or crossfade (streaming text excepted)"),
     MotionGateRule(kind: "fade-snap", threshold: 0.5, means: "a mounted element's opacity steps by at least this in one frame: it blinks on or off instead of fading"),
@@ -56,11 +59,84 @@ public func motionGateRule(_ kind: String) -> Float {
 }
 
 public func motionGateShort(_ path: String) -> String {
-    let segs = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-    let keyed = segs.indices.filter { !segs[$0].hasPrefix("#") }
-    let from = max(0, keyed.count - 2)
-    let start = from < keyed.count ? keyed[from] : 0
-    return segs[start...].joined(separator: "/")
+    let bytes = path.utf8
+    var end = bytes.endIndex, start = bytes.startIndex, found = 0
+    for separator in bytes.indices.reversed() where bytes[separator] == 47 {
+        let first = bytes.index(after: separator)
+        if first == end || bytes[first] != 35 {
+            start = first
+            found += 1
+            if found == 2 { break }
+        }
+        end = separator
+    }
+    if found < 2 && (end == bytes.startIndex || bytes.first != 35) { return path }
+    return String(decoding: bytes[start...], as: UTF8.self)
+}
+
+/// Rust text limits count Unicode scalars, including marks joined in a single
+/// Swift Character. Every content diagnostic uses the same boundary.
+func motionGateHead(_ text: String, _ count: Int) -> String {
+    if text.utf8.count <= count { return text }
+    return String(text.unicodeScalars.prefix(count))
+}
+
+/// Compare component streams directly. Identity is exact UTF-8, so two paths
+/// with canonically equivalent but differently encoded keys can still remount.
+func motionGateRekeyed(_ a: String, _ b: String) -> Bool {
+    func trimmed(_ s: String) -> Substring.UTF8View {
+        let suffix = " (leaving)"
+        return (s.hasSuffix(suffix) ? s.dropLast(suffix.count) : s[...]).utf8
+    }
+    var x = trimmed(a), y = trimmed(b)
+    var different = false
+    while true {
+        let ax = x.firstIndex(of: 47) ?? x.endIndex
+        let by = y.firstIndex(of: 47) ?? y.endIndex
+        if !x[..<ax].elementsEqual(y[..<by]) {
+            if different { return false }
+            different = true
+        }
+        if ax == x.endIndex || by == y.endIndex {
+            return ax == x.endIndex && by == y.endIndex && different
+        }
+        x = x[x.index(after: ax)...]
+        y = y[y.index(after: by)...]
+    }
+}
+
+/// Only the middle phase step is needed. Group equal steps during each
+/// partition so a recording at constant speed finishes in one pass.
+func motionGateMedianStep(_ values: inout [Float]) -> Float {
+    let mid = values.count / 2
+    var lo = 0, hi = values.count
+    var budget = 2 * (Int.bitWidth - hi.leadingZeroBitCount)
+    while hi - lo > 1 {
+        if budget == 0 {
+            values[lo..<hi].sort()
+            break
+        }
+        budget -= 1
+        let first = values[lo], last = values[hi - 1]
+        let pivot = max(min(first, last), min(max(first, last), values[lo + (hi - lo) / 2]))
+        var lower = lo, upper = hi, scan = lo
+        while scan < upper {
+            if values[scan] < pivot {
+                values.swapAt(lower, scan)
+                lower += 1
+                scan += 1
+            } else if values[scan] > pivot {
+                upper -= 1
+                values.swapAt(upper, scan)
+            } else {
+                scan += 1
+            }
+        }
+        if mid < lower { hi = lower }
+        else if mid >= upper { lo = upper }
+        else { return pivot }
+    }
+    return values[mid]
 }
 
 public enum MotionGateSnapFlags {
@@ -113,6 +189,8 @@ public struct MotionGateSnap: Sendable {
     public var flags: UInt8
     public var phase: Float
     public var scrolled: [Float] // [x, y]
+    /// Sticky displacement in layout points, captured with the presented box.
+    public var stuck: Float
 
     public init(
         rect: [Float],
@@ -122,7 +200,8 @@ public struct MotionGateSnap: Sendable {
         scale: Float,
         flags: UInt8,
         phase: Float = .nan,
-        scrolled: [Float] = [0, 0]
+        scrolled: [Float] = [0, 0],
+        stuck: Float = 0
     ) {
         self.rect = rect
         self.vis = vis
@@ -132,6 +211,7 @@ public struct MotionGateSnap: Sendable {
         self.flags = flags
         self.phase = phase
         self.scrolled = scrolled
+        self.stuck = stuck
     }
 }
 
@@ -201,6 +281,7 @@ public final class MotionGateRecording: @unchecked Sendable {
     public var tracks: [MotionGateTrack] = []
     internal var index: [String: Int] = [:]
     public var inputs: [(Int, String)] = []
+    fileprivate var invariants: [(frame: Int, element: String, detail: String, later: Int)] = []
     public var frames: Int = 0
     public var start: Int = 0
     public var loads: [Int] = []
@@ -279,6 +360,20 @@ public final class MotionGateRecording: @unchecked Sendable {
         inputs.append((frames, what))
     }
 
+    /// Check an app-specific condition on the most recently sampled frame.
+    /// Repeated failures for one element and detail produce a single finding
+    /// at the first failure. Passing checks leave the recording untouched.
+    public func assertInvariant(_ element: String, ok: Bool, detail: String) {
+        guard !ok else { return }
+        if let index = invariants.firstIndex(where: {
+            $0.element.utf8.elementsEqual(element.utf8) && $0.detail.utf8.elementsEqual(detail.utf8)
+        }) {
+            invariants[index].later += 1
+        } else {
+            invariants.append((frames > 0 ? frames - 1 : 0, element, detail, 0))
+        }
+    }
+
     public func sample(_ els: [ElementInfo]) {
         sampleWith(els, meta: nil, paints: nil)
     }
@@ -325,8 +420,9 @@ public final class MotionGateRecording: @unchecked Sendable {
             }
             if e.liveIntent != 0 || m.liveIntent != 0 { flags |= MotionGateSnapFlags.live }
             if e.virtualExtent || m.virtualExtent { flags |= MotionGateSnapFlags.virtual }
-            if e.role == .text { flags |= MotionGateSnapFlags.text }
-            if e.role == .button { flags |= MotionGateSnapFlags.button }
+            let role = e.roleName
+            if role == "text" { flags |= MotionGateSnapFlags.text }
+            if role == "button" { flags |= MotionGateSnapFlags.button }
             if ink[i] { flags |= MotionGateSnapFlags.ink }
 
             let tr = tracks[t]
@@ -334,14 +430,14 @@ public final class MotionGateRecording: @unchecked Sendable {
                 continue
             }
             tr.parent = parent ?? tr.parent
-            tr.role = e.role.rawValue
+            tr.role = role
             if tr.text == nil, let txt = e.text, !txt.isEmpty {
                 tr.text = txt
             }
-            if let words = e.text, !words.isEmpty, (!e.focusable || e.role.rawValue == "link"), tr.words.last?.1 != words {
+            if let words = e.text, !words.isEmpty, (!e.focusable || role == "link"), tr.words.last?.1 != words {
                 tr.words.append((k, words))
             }
-            if e.focusable && e.role.rawValue != "link" {
+            if e.focusable && role != "link" {
                 let words = e.text ?? ""
                 if let last = tr.edits.last {
                     if last.1 != words { tr.edits.append((k, words)) }
@@ -371,7 +467,8 @@ public final class MotionGateRecording: @unchecked Sendable {
                     scale: e.scale,
                     flags: flags,
                     phase: (e.loopPhase ?? m.loopPhase).map(Float.init) ?? .nan,
-                    scrolled: m.carriedScrolled ?? e.carriedScrolled
+                    scrolled: m.carriedScrolled ?? e.carriedScrolled,
+                    stuck: e.stuck
                 )
             ))
             if let paints {
@@ -778,9 +875,30 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
                 }
             }
 
-            // Motion segments against scroll: overshoot, jiggle, reversal
+            // A capped fold can transfer its offscreen remainder to the
+            // scroll offset at landing. Split the coordinate origin only
+            // for an isolated offset jump with a continuous screen edge.
+            func scrollStep(_ j: Int) -> Float {
+                guard axis < 2, j > 0, j < fs.count, fs[j].0 == fs[j - 1].0 + 1 else { return 0 }
+                let a = fs[j].1.scrolled
+                let b = fs[j - 1].1.scrolled
+                return (axis < a.count ? a[axis] : 0) - (axis < b.count ? b[axis] : 0)
+            }
             let dOwn: [Float?] = (1..<fs.count).map { j in
-                fs[j].0 == fs[j - 1].0 + 1 ? (MotionGateCheckHelpers.ownEdge(fs[j].1, axis) - MotionGateCheckHelpers.ownEdge(fs[j - 1].1, axis)) : nil
+                guard fs[j].0 == fs[j - 1].0 + 1 else { return nil }
+                if axis < 2 {
+                    let delta = scrollStep(j)
+                    let previous = MotionGateCheckHelpers.edge(fs[j - 1].1, axis)
+                    let step = MotionGateCheckHelpers.edge(fs[j].1, axis) - previous
+                    let before = j >= 2 && fs[j - 1].0 == fs[j - 2].0 + 1
+                        ? previous - MotionGateCheckHelpers.edge(fs[j - 2].1, axis) : 0
+                    if abs(delta - scrollStep(j - 1)) >= motionGateRule("offset-jump"),
+                       abs(delta - scrollStep(j + 1)) >= motionGateRule("offset-jump"),
+                       abs(step - before) < motionGateRule("jump") {
+                        return nil
+                    }
+                }
+                return MotionGateCheckHelpers.ownEdge(fs[j].1, axis) - MotionGateCheckHelpers.ownEdge(fs[j - 1].1, axis)
             }
             func moving(_ j: Int) -> Bool {
                 guard let x = dOwn[j - 1] else { return false }
@@ -805,7 +923,7 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
                     seg.contains(where: { ($0.1.flags & (MotionGateSnapFlags.live | MotionGateSnapFlags.virtual)) != 0 }) {
                     continue
                 }
-                if inputBetween(k0 + 1, k1) { continue }
+                if inputBetween(k0 + 1, k1) || MotionGateExcursion.centeredRotation(seg) { continue }
                 let vals = seg.map { MotionGateCheckHelpers.ownEdge($0.1, axis) }
                 let startVal = vals[0]
                 let restVal = vals[vals.count - 1]
@@ -946,10 +1064,11 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
     }
 
     MotionGateExcursion.check(rec, loops: loops, out: &geo)
+    MotionGateScroll.pinnedTailJitter(rec, loops: loops, out: &geo)
 
     // Deduplicate child riding parent
     struct RepKey: Hashable { let i: Int; let kind: String; let frame: Int }
-    let parentDupKinds: Set<String> = ["reversal", "overshoot", "jiggle", "excursion", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"]
+    let parentDupKinds: Set<String> = ["reversal", "overshoot", "jiggle", "excursion", "pinned-tail-jitter", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"]
     let reported = Set(geo.map { RepKey(i: $0.0, kind: $0.1.kind, frame: $0.1.frame) })
     for (i, f) in geo {
         var p = tr[i].parent
@@ -1033,6 +1152,7 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
     MotionGateCommits.scrollCommits(rec, out: &out)
     MotionGateScroll.check(rec, out: &out)
     MotionGateScroll.unpinned(rec, out: &out)
+    MotionGateScroll.foldHeaderOverlap(rec, out: &out)
     MotionGateOverlap.check(rec, out: &out)
     MotionGateTransientDwell.transientDwell(rec, loops: loops, parents: parents, out: &out)
     MotionGateKicks.kicks(rec, loops: loops, out: &out)
@@ -1050,15 +1170,7 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
         return false
     }
     func wordsAt(_ t: MotionGateTrack, _ k: Int) -> String? {
-        t.words.reversed().first(where: { $0.0 <= k })?.1 ?? t.text
-    }
-    func rekeyed(_ a: String, _ b: String) -> Bool {
-        func trimLeaving(_ s: String) -> String {
-            s.hasSuffix(" (leaving)") ? String(s.dropLast(" (leaving)".count)) : s
-        }
-        let sa = trimLeaving(a).split(separator: "/", omittingEmptySubsequences: false)
-        let sb = trimLeaving(b).split(separator: "/", omittingEmptySubsequences: false)
-        return sa.count == sb.count && zip(sa, sb).filter { $0 != $1 }.count == 1
+        t.words.last(where: { $0.0 <= k })?.1 ?? t.text
     }
     for (i, t) in tr.enumerated() where t.frames.count >= 2 {
         var kLeave: Int? = nil
@@ -1072,16 +1184,16 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
         }
         guard let k = kLeave,
               let words = wordsAt(t, k),
-              words.trimmingCharacters(in: .whitespacesAndNewlines).count >= 8 else { continue }
+              words.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count >= 8 else { continue }
         if let copy = tr.enumerated().first(where: { (j, o) in
-            guard j != i, rekeyed(t.path, o.path), let b = born(o) else { return false }
+            guard j != i, motionGateRekeyed(t.path, o.path), let b = born(o) else { return false }
             return b > rec.start && b + remountWindow >= k && b <= k + remountWindow && !leaving(j, b) && wordsAt(o, b) == words
         })?.element {
             out.append(MotionGateFinding(
                 kind: "remount",
                 element: motionGateShort(t.path),
                 frame: k,
-                detail: "\"\(String(words.prefix(40)))\" leaves as a copy mounts at \(motionGateShort(copy.path))"
+                detail: "\"\(motionGateHead(words, 40))\" leaves as a copy mounts at \(motionGateShort(copy.path))"
             ))
         }
     }
@@ -1143,8 +1255,14 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
         loadKinds.contains(f.kind) && rec.loads.contains(where: { f.frame >= $0 && f.frame <= $0 + 2 })
     }
 
+    MotionGatePixelJitter.check(rec, loops: loops, out: &out)
     MotionGatePainted.filterIntended(rec, out: &out)
     out.append(contentsOf: MotionGateRegions.checkRegions(rec, loops: loops, found: out))
+    for failure in rec.invariants {
+        let detail = failure.later == 0 ? failure.detail : "\(failure.detail) (and \(failure.later) later frames)"
+        out.append(MotionGateFinding(kind: "invariant", element: motionGateShort(failure.element),
+                                     frame: failure.frame, detail: detail))
+    }
     out.sort { ($0.frame, $0.kind) < ($1.frame, $1.kind) }
     return out
 }
@@ -1249,9 +1367,9 @@ internal enum MotionGateLoops {
             let moving = (1..<steps.count).compactMap { idx -> (Int, Int, Float)? in
                 (steps[idx - 1].2 > 0.0 && steps[idx].2 > 0.0) ? steps[idx] : nil
             }
-            let sorted = moving.filter { $0.1 == 1 }.map(\.2).sorted()
-            if sorted.count < 4 { continue }
-            let usual = sorted[sorted.count / 2]
+            var oneFrame = moving.compactMap { $0.1 == 1 ? $0.2 : nil }
+            if oneFrame.count < 4 { continue }
+            let usual = motionGateMedianStep(&oneFrame)
             func off(_ s: (Int, Int, Float)) -> Float {
                 var x = (s.2 - Float(s.1) * usual).truncatingRemainder(dividingBy: 1.0)
                 if x < 0 { x += 1.0 }
@@ -1378,7 +1496,15 @@ private enum MotionGateKicks {
             return up
         }
         var kept: [(Int, Int)] = []
-        hits.sort { (family($0.0).count, $0.1.frame) < (family($1.0).count, $1.1.frame) }
+        func depth(_ i: Int) -> Int {
+            var level = 1, parent = tr[i].parent
+            while let p = parent, tr.indices.contains(p), level <= tr.count {
+                level += 1
+                parent = tr[p].parent
+            }
+            return level
+        }
+        hits.sort { (depth($0.0), $0.1.frame) < (depth($1.0), $1.1.frame) }
         for (i, f) in hits {
             let up = family(i)
             let near = kept.contains { (j, k) in
@@ -1391,13 +1517,13 @@ private enum MotionGateKicks {
     }
 }
 
-private enum MotionGatePainted {
+enum MotionGatePainted {
     static func intentFor(_ kind: String) -> MotionIntent {
         switch kind {
         case "overshoot": return .overshoot
         case "excursion": return .bounce
         case "reversal": return [.recoil, .jiggle]
-        case "jiggle": return .jiggle
+        case "jiggle", "pixel-jitter", "pinned-tail-jitter": return .jiggle
         case "jerk", "stop-start": return .impulse
         case "step-snap": return [.step, .impulse]
         case "jump", "appear-then-jump", "offset-jump", "changes-twice": return .step

@@ -4,6 +4,15 @@ import RuneMotion
 // MARK: - keep_on_screen against a pinned stick_bottom end (a1c125853, 7f30e7619)
 
 extension Runtime {
+    /// Consume the final descent even if the growth track cleared its
+    /// give-way share before this frame's follow pass.
+    func lowerFoldHold(headerPath: String, delta: Float, finished: Bool) {
+        for i in scrollRequestsState.keeps.indices where scrollRequestsState.keeps[i].hold?.path == headerPath {
+            scrollRequestsState.keeps[i].was += delta
+            if finished { scrollRequestsState.keeps[i].hold?.justFinishedGive = true }
+        }
+    }
+
     /// A pending `Tx.keepOnScreen` (or fold anchor) owns vertical viewport `path`
     /// (`scroll_requests.keeps().any(|k| k.viewport == path)`): measurement leaves its offset to
     /// the keep rather than following a pinned `stickBottom` end (`commit/measure/virtuals.rs`).
@@ -34,17 +43,33 @@ extension Runtime {
         }
     }
 
-    /// `ScrollState::keep_land` after a keep moved (or tried to move) viewport `path` by `delta`
-    /// to `toY` (`sticky.rs`, 7f30e7619): a `stickBottom` viewport follows its end again only when
-    /// the keep landed it there moving down while nothing grows in it, or when the keep wanted past
-    /// the end (`end_clamped`), which re-pins it so it follows rows appended later.
-    internal func keepLanded(path: String, stick: Bool, delta: Float, want: Float, toY: Float, max limit: Float) {
+    /// A reader overtaken by a shrinking end stays detached. A subsequent
+    /// hand movement to the end, scrollToBottom, or giving fold can re-arm it.
+    internal func detachAtShrinkingEnd(_ path: String) {
+        scrollCommands.released.insert(path)
+        wasPinnedToBottom.remove(path)
+        updateScrollMode(forPath: path, event: .rest)
+    }
+
+    internal func armAtScrollEnd(_ path: String) {
+        scrollCommands.released.remove(path)
+        wasPinnedToBottom.insert(path)
+        updateScrollMode(forPath: path, event: .pin)
+    }
+
+    /// A sticky fold can exhaust all space below a kept header. An explicit
+    /// keep then follows the end even when it landed at offset zero moving up.
+    /// A wheel ease owns the viewport until it has settled.
+    internal func keepLanded(path: String, stick: Bool, delta: Float, want: Double, toY: Double,
+                             max limit: Double, explicitGive: Bool = false) {
+        guard wheelCurvesY[path] == nil else { return }
         let endClamped = stick && want > limit + 0.5
-        let growing = viewportGrowing(path)
-        if stick && delta >= 0 && (!growing || endClamped) && limit > 0.5 && abs(toY - limit) <= 1.0 {
-            wasPinnedToBottom.insert(path)
-        } else if toY < limit - 1.0 {
+        if stick && (delta >= 0 || explicitGive) && (!viewportGrowing(path) || endClamped)
+            && toY >= limit - 0.5 {
+            armAtScrollEnd(path)
+        } else if toY < limit - 0.5 {
             wasPinnedToBottom.remove(path)
+            updateScrollMode(forPath: path, event: .unpin)
         }
     }
 

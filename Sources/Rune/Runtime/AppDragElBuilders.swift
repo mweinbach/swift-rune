@@ -21,7 +21,7 @@ extension El {
         return copy
     }
 
-    private func withAppDropTarget(_ edit: (inout AppDropSpec<State>) -> Void) -> Self {
+    internal func withAppDropTarget(_ edit: (inout AppDropSpec<State>) -> Void) -> Self {
         var copy = self
         var spec = copy.appDropTarget ?? AppDropSpec<State>()
         edit(&spec)
@@ -56,6 +56,18 @@ extension El {
     public func dragPayload<T: Sendable>(_ value: T) -> Self {
         let payload = DragPayload(value)
         return withAppDragSource { $0.payload = { _ in payload } }
+    }
+
+    /// Draws a raised visual copy at the grab point, rebuilt when the source view commits.
+    /// The returned element is inert. Its percent dimensions resolve against the source.
+    public func dragPreview(_ build: @escaping (State) -> El<State>) -> Self {
+        withAppDragSource { $0.previewBuilder = build }
+    }
+
+    /// Controls the entire preview layer. Zero hides it without cancelling the session.
+    public func dragPreviewOpacity(_ alpha: Float) -> Self {
+        guard alpha.isFinite else { return self }
+        return withAppDragSource { $0.preview = $0.preview.opacity(alpha) }
     }
 
     /// Sets an optional preview label on this in-app drag source, exposed through
@@ -106,23 +118,22 @@ extension El {
     /// Drop targets take no ordinary pointer hits, so placing one around or over interactive
     /// elements leaves clicks, hover, and context menus untouched.
     public func onPayloadDrop(_ handler: @escaping (inout State, DragPayload, PointerEvent, inout Tx) -> Void) -> Self {
-        withAppDropTarget { $0.onDrop = handler }
+        onPayloadDropHandler(PayloadDropHandler(handler))
     }
 
-    /// Typed convenience over `onPayloadDrop` that only accepts payloads of concrete type `T`
-    /// (combined with any `acceptsPayload` predicate) and delivers the typed value directly
-    /// (`El::on_payload_drop_as`).
+    /// Register a handler for one concrete payload type. Different types compose.
+    /// Registering the same type again replaces that callback. The shared
+    /// acceptsPayload predicate runs only for a registered type.
     public func onPayloadDropAs<T>(
         _ type: T.Type,
         _ handler: @escaping (inout State, T, PointerEvent, inout Tx) -> Void
     ) -> Self {
         withAppDropTarget { spec in
-            spec.requiredType = ObjectIdentifier(T.self)
-            spec.onDrop = { state, payload, point, tx in
+            spec.drops.insert(ObjectIdentifier(T.self), PayloadDropHandler { (state: inout State, payload, point, tx) in
                 if let typed = payload.downcastRef(T.self) {
                     handler(&state, typed, point, &tx)
                 }
-            }
+            })
         }
     }
 }

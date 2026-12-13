@@ -385,7 +385,7 @@ public enum X11XdndOps {
         for offer in offers {
             guard let atom = intern(offer.mime) else { return nil }
             if atom != 0 && !out.contains(where: { $0.atom == atom }) {
-                out.append(X11XdndMachine.Offer(atom: atom, bytes: offer.bytes))
+                out.append(X11XdndMachine.Offer(atom: atom, bytes: offer.bytes, lazyPayload: offer.lazyPayload))
             }
         }
         return out.isEmpty ? nil : out

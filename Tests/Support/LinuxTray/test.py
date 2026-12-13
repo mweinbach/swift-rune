@@ -32,6 +32,9 @@ MENU_PATH = "/MenuBar"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 WATCHER_INFO = Gio.DBusNodeInfo.new_for_xml(f"""<node><interface name="{WATCHER}">
     <method name="RegisterStatusNotifierItem"><arg name="service" type="s" direction="in"/></method>
+    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+    <signal name="StatusNotifierHostRegistered"/>
+    <signal name="StatusNotifierHostUnregistered"/>
     </interface></node>""")
 
 
@@ -50,7 +53,8 @@ class Watcher:
     def __init__(self):
         self.bus = connect()
         self.registrations = queue.Queue()
-        self.object = self.bus.register_object(WATCHER_PATH, WATCHER_INFO.interfaces[0], self.method, None, None)
+        self.object = self.bus.register_object(WATCHER_PATH, WATCHER_INFO.interfaces[0], self.method,
+                                               lambda *_: GLib.Variant("b", True), None)
         assert call(self.bus, DBUS, "/org/freedesktop/DBus", DBUS,
                     "RequestName", "(su)", (WATCHER, 4), "(u)") == (1,)
 
@@ -142,9 +146,16 @@ def exercise(executable, late):
             watcher = Watcher()
         dest = watcher.registered()
         check_item(client, dest)
+        app.command("host-yes", "HOST true")
         watcher.close()
+        app.command("host-no", "HOST false")
         watcher = Watcher()
         assert watcher.registered() == dest
+        app.command("host-yes", "HOST true")
+        for shown in [False, False, True, True]:
+            signal = "StatusNotifierHostRegistered" if shown else "StatusNotifierHostUnregistered"
+            watcher.bus.emit_signal(None, WATCHER_PATH, WATCHER, signal, None)
+            app.command("host-yes" if shown else "host-no", "HOST " + str(shown).lower())
 
         def menu(method, sig=None, args=(), out=None):
             return call(client, dest, MENU_PATH, MENU, method, sig, args, out)
@@ -157,8 +168,11 @@ def exercise(executable, late):
                         "NameHasOwner", "(s)", (dest,), "(b)") == (True,)
 
         revision, root = menu("GetLayout", "(iias)", (0, -1, []), "(u(ia{sv}av))")
-        children = [(1, {"label": "Open"}, []), (2, {"type": "separator"}, []),
-                    (3, {"label": "Disabled", "enabled": False}, [])]
+        def standard(label, enabled=True, **props):
+            return {"type": "standard", "enabled": enabled, "label": label, **props}
+
+        children = [(1, standard("Open"), []), (2, {"type": "separator"}, []),
+                    (3, standard("Disabled", False), [])]
         assert revision == 1 and root == (0, {"children-display": "submenu"}, children), (revision, root)
         assert menu("GetLayout", "(iias)", (3, 0, [])) == (revision, children[2])
         assert menu("GetGroupProperties", "(aias)", ([], [])) == ([(key, props) for key, props, _ in children],)
@@ -210,8 +224,8 @@ def exercise(executable, late):
         app.command("menu", "MENU UPDATED")
         assert signals.get(timeout=5) == ("LayoutUpdated", (revision + 1, 0))
         updated_layout = (revision + 1, (0, {"children-display": "submenu"},
-                          [(1, {"label": "Hide from callback"}, []), (2, {"label": "Next"}, []),
-                           (3, {"label": "Order"}, [])]))
+                          [(4, standard("Hide from callback"), []), (5, standard("Next"), []),
+                           (6, standard("Order"), [])]))
         assert menu("GetLayout", "(iias)", (0, -1, [])) == updated_layout
         assert read_item("IconPixmap") == original_pixels
 
@@ -226,7 +240,7 @@ def exercise(executable, late):
         # Hold the tray worker in a callback while a separate app thread submits an update.
         # When the callback submits its own, the application's last write must win on D-Bus.
         with ThreadPoolExecutor(max_workers=1) as executor:
-            event = executor.submit(menu, "Event", "(isvu)", (3, "clicked", zero, 3))
+            event = executor.submit(menu, "Event", "(isvu)", (6, "clicked", zero, 3))
             app.expect("MENU order")
             app.command("queue-tooltip", "QUEUED")
             app.expect("CALLBACK UPDATED")
@@ -234,11 +248,40 @@ def exercise(executable, late):
         assert signals.get(timeout=5) == ("NewToolTip", ())
         assert signals.get(timeout=5) == ("NewToolTip", ())
         assert read_item("ToolTip") == ("", [], "Callback last", "")
-        menu("Event", "(isvu)", (2, "clicked", zero, 3))
+        # IDs from removed actions may never be dispatched against their replacements.
+        menu("Event", "(isvu)", (1, "clicked", zero, 3))
+        menu("Event", "(isvu)", (5, "clicked", zero, 3))
         app.expect("MENU next")
+        app.command("variants", "ICON UPDATED")
+        assert signals.get(timeout=5) == ("NewIcon", ())
+        assert read_item("IconPixmap") == [(1, 1, [4, 1, 2, 3]), (2, 1, [4, 1, 2, 3, 8, 5, 6, 7])]
+        subscriptions.append(client.signal_subscribe(dest, PROPERTIES, "PropertiesChanged", ITEM_PATH, None,
+                                                      Gio.DBusSignalFlags.NONE, receive))
+        call(client, DBUS, "/org/freedesktop/DBus", DBUS, "GetId", out="(s)")
+        app.command("primary", "PRIMARY")
+        assert signals.get(timeout=5) == ("PropertiesChanged", (ITEM, {"ItemIsMenu": True}, []))
+        assert read_item("ItemIsMenu") is True
+        assert menu("AboutToShow", "(i)", (4,)) == (False,)
+        assert menu("AboutToShowGroup", "(ai)", ([4, 0, 0],)) == ([0], [])
+        app.expect("OPENED")
+        assert signals.get(timeout=5) == ("LayoutUpdated", (revision + 2, 0))
+        assert menu("AboutToShow", "(i)", (0,)) == (False,)
+        app.expect("OPENED")
+        submenu = standard("Nested__menu", **{"children-display": "submenu"})
+        offline = standard("Offline", False, **{"children-display": "submenu"})
+        save = standard("Save", **{"toggle-type": "checkmark", "toggle-state": 1,
+                                    "shortcut": [["Control", "Shift", "s"]]})
+        subtree = (7, submenu, [(8, save, []), (9, offline, [(10, standard("Blocked", False), [])])])
+        assert menu("GetLayout", "(iias)", (7, -1, [])) == (revision + 2, subtree)
+        assert menu("GetLayout", "(iias)", (0, 1, [])) == (revision + 2, (0, root[1], [
+            (4, standard("Hide"), []), (7, submenu, [])]))
+        assert menu("GetLayout", "(iias)", (0, 0, [])) == (revision + 2, (0, root[1], []))
+        for serial in [7, 9, 10, 8]:
+            menu("Event", "(isvu)", (serial, "clicked", zero, 4))
+        app.expect("MENU save")
         # The handler can close the connection before the method reply reaches this peer.
         try:
-            menu("Event", "(isvu)", (1, "clicked", zero, 4))
+            menu("Event", "(isvu)", (4, "clicked", zero, 4))
         except GLib.Error as error:
             assert Gio.DBusError.get_remote_error(error) == "org.freedesktop.DBus.Error.NoReply", error
         app.expect("MENU hide")
@@ -255,7 +298,7 @@ def exercise(executable, late):
         until(lambda: not alive(), "releasing a visible SystemTray did not release its connection")
         app.command("ping", "PONG")
         print(f"{os.environ['XDG_SESSION_TYPE']}: passed SNI registration, watcher replacement, "
-              "retained, replaced and cleared ARGB pixmaps, isolated menu/tooltip signals, FIFO callback updates, "
+              "host transitions, retained ARGB strikes, nested accelerators, isolated menu/tooltip signals, FIFO callback updates, "
               "dbusmenu actions, one-shot activation token and teardown", flush=True)
     finally:
         if watcher:
@@ -314,7 +357,8 @@ def run(app, scratch):
         subprocess.run(["xvfb-run", "-a", *bus], env=dict(env, XDG_SESSION_TYPE="x11"), check=True, timeout=45)
         env.pop("DISPLAY", None)
         socket_name = "rune-private-tray"
-        weston = subprocess.Popen(["weston", "--backend=headless", "--renderer=pixman", "--no-config",
+        weston = subprocess.Popen(["weston", "--backend=headless-backend.so", "--shell=kiosk-shell.so",
+                                   "--renderer=pixman", "--no-config",
                                    "--socket=" + socket_name, "--idle-time=0", "--log=" + str(directory / "weston.log")],
                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         try:

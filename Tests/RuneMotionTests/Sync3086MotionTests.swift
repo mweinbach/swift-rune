@@ -58,13 +58,13 @@ struct Sync3086MotionTests {
         #expect(dtTrack.isActive(at: 1.5))
         #expect(dtTrack.frameInterval() == 1.0 / 24.0)
 
-        // Opacity cycles also accept `.fps(...)`; other loop kinds keep theirs unchanged.
+        // Opacity cycles and slides accept `.fps(...)`. A simple opacity pulse stays unpaced.
         let c = Cycle(period: 1.0, phase: 0.0, stops: [(0.0, 0.2), (1.0, 1.0)], still: 0.5, fps: Cycle.DISPLAY_RATE)
         let pacedCycle = LoopSpec.cycle(c).fps(24.0)
-        #expect(LoopTrack(spec: pacedCycle, now: 0.0).frameInterval() == Double(Float(1.0) / Float(24.0)))
+        #expect(LoopTrack(spec: pacedCycle, now: 0.0).frameInterval() == 1.0 / 24.0)
         #expect(LoopTrack(spec: pacedCycle.fps(Cycle.DISPLAY_RATE), now: 0.0).frameInterval() == nil)
         let slide = LoopSpec.slide(period: 1.0, from: Vec2(-1.0, 0.0), to: Vec2(2.0, 0.0))
-        #expect(slide.fps(24.0) == slide)
+        #expect(LoopTrack(spec: slide.fps(24.0), now: 0.0).frameInterval() == 1.0 / 24.0)
         let fade = LoopSpec.opacity(period: 1.0, delay: 0.0, low: 0.2, high: 1.0)
         #expect(fade.fps(24.0) == fade)
     }

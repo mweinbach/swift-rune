@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -57,7 +58,9 @@ enum SankeyParser {
     }
 
     private static func parseFields(_ l: String) -> [String] {
+        guard l.contains("\"") else { return l.split(separator: ",", omittingEmptySubsequences: false).map(String.init) }
         var out: [String] = []
+        out.reserveCapacity(3)
         var cur = ""
         var quoted = false
         var idx = l.startIndex
@@ -97,11 +100,9 @@ enum SankeyParser {
             if !moved { break }
         }
         let last = depth.max() ?? 0
-        for i in 0..<n {
-            if !s.links.contains(where: { $0.0 == i }) {
-                depth[i] = last
-            }
-        }
+        var outgoing = [Bool](repeating: false, count: n)
+        for (source, _, _) in s.links { outgoing[source] = true }
+        for i in 0..<n where !outgoing[i] { depth[i] = last }
         return depth
     }
 
@@ -117,7 +118,8 @@ enum SankeyParser {
             ins[b] += v
         }
         let value = (0..<n).map { max(ins[$0], outs[$0]) }
-        let members = (0..<cols).map { c in (0..<n).filter { col[$0] == c } }
+        var members = [[Int]](repeating: [], count: cols)
+        for i in col.indices { members[col[i]].append(i) }
         var ky = Float.greatestFiniteMagnitude
         for m in members {
             let sumV = max(m.reduce(Float(0.0)) { $0 + value[$1] }, 1e-6)
@@ -210,3 +212,4 @@ enum SankeyParser {
         return c.finishFitMutating(paint: paint)
     }
 }
+#endif

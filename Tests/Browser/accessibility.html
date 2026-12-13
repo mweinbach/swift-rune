@@ -57,6 +57,41 @@ try {
     packet.root.children = [a];
     host.sync(packet);
     expect(!control.isConnected, 'Removed controls must leave the DOM');
+    const semantic = (role, name, children = []) => ({
+        role, key: role, path: role, name, children, bounds: [0, 0, 100, 30]
+    });
+    packet.root.children = [semantic('document', 'Guide', [
+        semantic('paragraph', '東京 🌎'), { ...semantic('meter', 'Load'), range: [4, 0, 5] },
+        semantic('timer', '3 seconds'), semantic('canvas', 'Plot'), semantic('tabpanel', 'Preview')
+    ])];
+    host.sync(packet);
+    const guide = document.querySelector('[role=document][aria-label=Guide]');
+    expect(guide.querySelector('p[role=paragraph]').textContent === '東京 🌎', 'Paragraph remains readable');
+    expect(guide.querySelector('[role=meter]').getAttribute('aria-valuenow') === '4', 'Meter exposes range');
+    expect(guide.querySelector('[role=img]').getAttribute('aria-label') === 'Plot', 'Canvas has image semantics');
+    expect(guide.querySelector('[role=timer]') && guide.querySelector('[role=tabpanel]'), 'Timer and panel remain distinct');
+    const order = { ...semantic('list', 'Steps', [
+        { ...semantic('listitem', 'Pick'), position: 4, setSize: 7 }
+    ]), ordered: true, listStart: 4 };
+    const grid = { ...semantic('grid', 'Records', [
+        { ...semantic('gridcell', 'Amount'), rowIndex: 2, columnIndex: 3, rowSpan: 2, columnSpan: 4 }
+    ]), rowCount: 8, columnCount: 10 };
+    const secure = { ...field, orientation: 'vertical', multiline: true, controls: ['grid'], owns: ['grid'] };
+    const opener = { ...semantic('button', 'Open'), controls: ['list', 'grid', 'grid'] };
+    packet.root.children = [order, grid, secure, opener];
+    host.sync(packet);
+    const steps = host.root.querySelector('ol[aria-label=Steps]');
+    expect(steps?.start === 4 && steps.querySelector('[aria-posinset="4"][aria-setsize="7"]'), 'Ordered list start and position');
+    const records = host.root.querySelector('[role=grid]');
+    expect(records.getAttribute('aria-colcount') === '10' && records.getAttribute('aria-rowcount') === '8', 'Grid dimensions');
+    expect(records.querySelector('[aria-rowindex="2"][aria-colindex="3"][aria-rowspan="2"][aria-colspan="4"]'), 'Cell placement');
+    const secret = host.root.querySelector('input[type=password]');
+    expect(secret && !secret.matches('[aria-controls],[aria-owns],[aria-orientation],[aria-multiline]'), 'Secure fields omit popup and layout hints');
+    const open = host.root.querySelector('[aria-label=Open]');
+    expect(open.getAttribute('aria-controls') === steps.id + ' ' + records.id && !open.hasAttribute('aria-owns'), 'Portal controls preserve document ownership');
+    packet.root.children = [{ ...order, listStart: undefined }, { ...opener, controls: ['list'] }];
+    host.sync(packet);
+    expect(steps.start === 1 && open.getAttribute('aria-controls') === steps.id, 'Updates remove stale start and portal IDs');
     result.textContent = 'PASS roles, actions, repeated keys, field focus, bounds and teardown';
 } catch (error) { result.textContent = 'FAIL ' + error.stack; }
 finally { fields.dispose(); host.dispose(); }

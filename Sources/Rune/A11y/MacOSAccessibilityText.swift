@@ -11,6 +11,7 @@ internal final class RuneAXTextField: RuneNSAccessibilityElement {
         let layout: A11yFieldLayout?
         let viewToScreen: CGAffineTransform
         let target: String
+        let spelling: [Int32]
         let select: (@Sendable (String, Range<Int>) -> Void)?
 
         var selectedRange: NSRange {
@@ -78,7 +79,10 @@ internal final class RuneAXTextField: RuneNSAccessibilityElement {
     // Each query holds one version of its text, layout, coordinate transform, and callbacks.
     private let lock = NSLock()
     private var state: Snapshot
-    var snapshot: Snapshot { lock.withLock { state } }
+    var snapshot: Snapshot {
+        noteAccessibilityRead()
+        return lock.withLock { state }
+    }
 
     func replaceSnapshot(_ next: Snapshot) {
         lock.withLock { state = next }
@@ -132,7 +136,24 @@ internal final class RuneAXTextField: RuneNSAccessibilityElement {
     override func accessibilityString(for range: NSRange) -> String? { snapshot.string(for: range) }
 
     override func accessibilityAttributedString(for range: NSRange) -> NSAttributedString? {
-        snapshot.string(for: range).map { NSAttributedString(string: $0) }
+        let field = snapshot
+        guard let text = field.string(for: range) else { return nil }
+        let result = NSMutableAttributedString(string: text)
+        guard !field.spelling.isEmpty else { return result }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .init("AXMarkedMisspelled"): true, .init("AXMisspelled"): true
+        ]
+        let requested = NSRange(location: range.location, length: result.length)
+        for i in stride(from: 0, to: field.spelling.count - 1, by: 2) {
+            let start = Int(field.spelling[i])
+            let span = NSRange(location: start, length: Int(field.spelling[i + 1]) - start)
+            let match = NSIntersectionRange(requested, span)
+            if match.length > 0 {
+                result.addAttributes(attributes, range: NSRange(
+                    location: match.location - requested.location, length: match.length))
+            }
+        }
+        return result
     }
 
     override func accessibilityInsertionPointLineNumber() -> Int {

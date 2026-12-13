@@ -11,6 +11,12 @@
 #define RUNE_GL_CALL
 #endif
 
+static inline void rune_gl_add_resource(RuneGLAllocation *slot, uint64_t bytes) {
+    if (!bytes) return;
+    slot->bytes = bytes > UINT64_MAX - slot->bytes ? UINT64_MAX : slot->bytes + bytes;
+    if (slot->count < UINT32_MAX) slot->count++;
+}
+
 /* The renderer loads its entry points from the current platform context.
  * OpenGL 3.3 and GLES 3.0 use the same ABI for these functions. */
 typedef unsigned int GLenum;
@@ -40,6 +46,9 @@ typedef char GLchar;
 #define GL_MINOR_VERSION 0x821C
 #define GL_MAX_TEXTURE_SIZE 0x0D33
 #define GL_ARRAY_BUFFER 0x8892
+#define GL_UNIFORM_BUFFER 0x8A11
+#define GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT 0x8A34
+#define GL_UNSIGNED_SHORT 0x1403
 #define GL_STREAM_DRAW 0x88E0
 #define GL_FLOAT 0x1406
 #define GL_UNSIGNED_BYTE 0x1401
@@ -84,6 +93,12 @@ typedef char GLchar;
 #define GL_FRAMEBUFFER_SRGB 0x8DB9
 #define GL_ONE_MINUS_SRC_ALPHA 0x0303
 #define GL_FUNC_ADD 0x8006
+#define GL_MIN 0x8007
+#define GL_MAX 0x8008
+#define GL_ONE_MINUS_SRC_COLOR 0x0301
+#define GL_DST_ALPHA 0x0304
+#define GL_ONE_MINUS_DST_ALPHA 0x0305
+#define GL_DST_COLOR 0x0306
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_DRAW_FRAMEBUFFER 0x8CA9
 #define GL_READ_FRAMEBUFFER 0x8CA8
@@ -101,7 +116,26 @@ typedef struct {
 #define RUNE_GL_FN(result, name, params) result (RUNE_GL_CALL *name) params;
 #include "gl_functions.inc"
 #undef RUNE_GL_FN
+#ifdef _WIN32
+    // WGL extension addresses may differ by pixel format or display driver.
+    void (RUNE_GL_CALL *ProgramBinary)(GLuint, GLenum, const void *, GLsizei);
+    void (RUNE_GL_CALL *GetProgramBinary)(GLuint, GLsizei, GLsizei *, GLenum *, void *);
+    void (RUNE_GL_CALL *ProgramParameteri)(GLuint, GLenum, GLint);
+#endif
+    RuneGLFrameDrawStats *frame_stats;
 } RuneGLAPI;
+
+static inline void rune_gl_note_render_pass(const RuneGLAPI *gl) {
+    RuneGLFrameDrawStats *stats = gl->frame_stats;
+    if (stats && stats->render_passes < UINT8_MAX) ++stats->render_passes;
+}
+
+static inline void rune_gl_note_draw(const RuneGLAPI *gl) {
+    RuneGLFrameDrawStats *stats = gl->frame_stats;
+    if (!stats) return;
+    if (!stats->render_passes) stats->render_passes = 1;
+    if (stats->draw_calls < UINT16_MAX) ++stats->draw_calls;
+}
 
 int rune_gl_load_api(RuneGLAPI *gl, RuneGLResolve resolve, char *error, size_t size);
 

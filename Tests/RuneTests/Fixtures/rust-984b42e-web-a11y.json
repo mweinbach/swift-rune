@@ -1,0 +1,35 @@
+{
+  "hierarchy": [
+    {"g": "div", "i": "tools", "k": "group", "o": "toolbar", "p": "#0/tools", "r": [0.0, 0.0, 400.0, 72.0], "t": "Tools"},
+    {"a": 0, "k": "button", "ks": "Meta+Enter", "p": "#0/tools/go", "pr": "true", "r": [0.0, 0.0, 70.0, 24.0], "t": "Save", "ti": "save-button"},
+    {"a": 0, "c": "false", "dis": true, "k": "button", "o": "checkbox", "p": "#0/tools/locked", "r": [0.0, 24.0, 100.0, 24.0], "t": "Locked"},
+    {"a": 0, "c": "true", "k": "button", "o": "switch", "p": "#0/tools/switch", "r": [0.0, 48.0, 100.0, 24.0], "t": "Airplane"},
+    {"b": true, "g": "div", "i": "tree", "k": "group", "o": "tree", "p": "#0/tree", "r": [0.0, 72.0, 400.0, 72.0]},
+    {"a": 4, "k": "button", "l": 1, "o": "treeitem", "p": "#0/tree/src", "r": [0.0, 72.0, 300.0, 24.0], "se": false, "t": "Sources", "x": true},
+    {"a": 4, "k": "button", "l": 2, "o": "treeitem", "p": "#0/tree/main", "r": [0.0, 96.0, 300.0, 24.0], "se": true, "t": "main.rs"},
+    {"a": 4, "k": "button", "p": "#0/tree/main/preview", "r": [90.0, 96.0, 100.0, 24.0], "t": "Preview"},
+    {"b": true, "k": "button", "o": "slider", "p": "#0/vol", "r": [0.0, 144.0, 120.0, 24.0], "rg": [0.0, 100.0, 25.0], "t": "Volume", "vt": "25%"},
+    {"k": "progressbar", "o": "progressbar", "p": "#0/progress", "r": [0.0, 168.0, 120.0, 24.0], "rg": [0.0, 1.0, 0.25], "t": "Waiting"},
+    {"g": "div", "i": "custom", "k": "group", "o": "group", "p": "#0/custom", "r": [0.0, 192.0, 120.0, 24.0], "t": "Item"},
+    {"a": 10, "ca": "remove", "k": "button", "p": "#0/custom", "r": [0.0, 192.0, 1.0, 1.0], "t": "Remove"},
+    {"h": "/docs", "i": "help", "k": "link", "p": "#0/help", "r": [0.0, 216.0, 120.0, 24.0], "t": "Docs"},
+    {"cc": 5, "g": "div", "i": "table", "k": "group", "o": "table", "p": "#0/table", "r": [0.0, 240.0, 240.0, 36.0], "rc": 4},
+    {"a": 13, "g": "div", "i": "r1", "k": "group", "o": "row", "p": "#0/table/r1", "r": [0.0, 240.0, 180.0, 24.0], "ri": 1},
+    {"a": 14, "ci": 1, "cs": 2, "g": "div", "i": "cell", "k": "group", "o": "cell", "p": "#0/table/r1/cell", "r": [0.0, 240.0, 96.0, 24.0]},
+    {"a": 15, "f": ["sans", 400.0, 16.299999237060547, 0.0, false, "start"], "k": "text", "p": "#0/table/r1/cell/value", "r": [0.0, 240.0, 80.0, 20.0], "s": 13.0, "t": "Value"}
+  ],
+  "inputs": [
+    {"k": "textbox", "o": "searchbox", "p": "#0/query", "r": [0.0, 0.0, 240.0, 32.0], "t": "Find", "ti": "search", "v": "intro"},
+    {"k": "textbox", "o": "textbox", "p": "#0/secret", "r": [0.0, 32.0, 240.0, 32.0], "t": "Password"},
+    {"k": "textbox", "ml": true, "o": "textbox", "p": "#0/bio", "r": [0.0, 128.0, 240.0, 64.0], "ro": true, "t": "Bio", "v": "intro"}
+  ],
+  "words": [
+    {"f": ["sans", 400.0, 16.299999237060547, 0.0, false, "start"], "i": "title", "k": "heading", "l": 1, "p": "#0/title", "r": [0.0, 0.0, 200.0, 28.0], "s": 13.0, "t": "Title"},
+    {"f": ["sans", 400.0, 16.299999237060547, 0.0, false, "start"], "k": "text", "lv": "polite", "o": "status", "p": "#0/status", "r": [0.0, 28.0, 200.0, 28.0], "s": 13.0, "t": "Ready"},
+    {"g": "div", "k": "group", "p": "#0/wrap", "r": [0.0, 56.0, 200.0, 28.0], "ti": "wrapper"},
+    {"a": 2, "f": ["sans", 400.0, 16.299999237060547, 0.0, false, "start"], "k": "text", "p": "#0/wrap/name", "r": [0.0, 56.0, 120.0, 24.0], "s": 13.0, "t": "Hello"},
+    {"f": ["sans", 400.0, 16.299999237060547, 0.0, false, "start"], "k": "text", "p": "#0/row/left", "r": [0.0, 84.0, 63.0, 26.0], "s": 13.0, "t": "let name"},
+    {"f": ["sans", 400.0, 16.299999237060547, 0.0, false, "start", "uppercase"], "k": "text", "p": "#0/german", "r": [0.0, 110.0, 200.0, 28.0], "s": 13.0, "t": "straße"},
+    {"d": "Rune", "k": "image", "p": "#0/badge", "r": [0.0, 138.0, 24.0, 24.0], "t": "Logo"}
+  ]
+}

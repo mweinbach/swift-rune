@@ -50,6 +50,24 @@ public enum Win32AspectRatio {
         return b >= 0 ? Int32.min : Int32.max
     }
 
+    /// Consume the WndProc's private rectangle copy. Zero maximums mean
+    /// there is no tracking bound on that axis.
+    static func adjustNativeSizingRect(
+        _ rect: UnsafeMutablePointer<Int32>?, _ code: UInt32,
+        _ dx: Int32, _ dy: Int32, _ width: Float, _ height: Float,
+        _ minWidth: Int32, _ minHeight: Int32, _ maxWidth: Int32, _ maxHeight: Int32
+    ) {
+        guard let rect, let edge = SizingEdge.fromWmsz(code) else { return }
+        let maxContent: (Int32, Int32)? = maxWidth > 0 || maxHeight > 0
+            ? (maxWidth > 0 ? maxWidth : .max, maxHeight > 0 ? maxHeight : .max)
+            : nil
+        let input = Array(UnsafeBufferPointer(start: rect, count: 4))
+        let adjusted = adjustSizingRect(rect: input, edge: edge, chrome: (dx, dy),
+                                        ratio: (width, height), minContent: (minWidth, minHeight),
+                                        maxContent: maxContent)
+        for index in 0..<4 { rect[index] = adjusted[index] }
+    }
+
     /// Adjusts a proposed Win32 `WM_SIZING` outer rectangle `[left, top, right, bottom]` so the
     /// client area holds `ratio = (w, h)` while keeping the opposite edge/corner anchored.
     public static func adjustSizingRect(
@@ -93,16 +111,19 @@ public enum Win32AspectRatio {
             rawH = h
         }
 
+        func contentDimension(_ proposed: Double) -> Int32 {
+            Int32(min(max(proposed.rounded(), 1), Double(Int32.max)))
+        }
         var cw: Int32
         var ch: Int32
         if wLo <= wHi {
             let clampedW = min(max(rawW, wLo), wHi)
             let clampedH = clampedW / r
-            cw = Int32(max(clampedW.rounded(), 1.0))
-            ch = Int32(max(clampedH.rounded(), 1.0))
+            cw = contentDimension(clampedW)
+            ch = contentDimension(clampedH)
         } else {
-            cw = Int32(max(rawW.rounded(), 1.0))
-            ch = Int32(max(rawH.rounded(), 1.0))
+            cw = contentDimension(rawW)
+            ch = contentDimension(rawH)
         }
 
         cw = max(cw, minW)
@@ -141,6 +162,12 @@ public enum Win32AspectRatio {
 public protocol Win32BackdropSeam {
     mutating func setSystemBackdrop(hwnd: Int, value: Int32) -> Int32
     mutating func setImmersiveDarkMode(hwnd: Int, dark: Bool) -> Int32
+    mutating func setNCRenderingPolicy(hwnd: Int, policy: Int32) -> Int32
+}
+
+public extension Win32BackdropSeam {
+    /// Older app-provided seams may not control the non-client area.
+    mutating func setNCRenderingPolicy(hwnd: Int, policy: Int32) -> Int32 { -1 }
 }
 
 public enum Win32SystemBackdrop {
@@ -212,21 +239,21 @@ public enum Win32SystemBackdrop {
         }
     }
 
+    /// The host can switch an opaque composition surface to premultiplied
+    /// alpha. Advertise support before that switch, and activate only afterwards.
+    public static func hostSupportsDwm(_ inputs: Inputs) -> Bool {
+        guard let build = inputs.build, build >= minBackdropBuild,
+              inputs.swapchain == .dxgiFromVisual, !inputs.cpuPainter,
+              let device = inputs.deviceType, device != .cpu else { return false }
+        return inputs.transparent ? inputs.alphaMode == .preMultiplied : inputs.alphaMode != nil
+    }
+
     public static func surfaceSupportsDwm(_ inputs: Inputs) -> Bool {
-        guard let build = inputs.build,
-              build >= minBackdropBuild,
-              inputs.transparent,
-              inputs.swapchain == .dxgiFromVisual,
-              inputs.alphaMode == .preMultiplied,
-              !inputs.cpuPainter,
-              let dev = inputs.deviceType,
-              dev != .cpu
-        else { return false }
-        return true
+        inputs.transparent && hostSupportsDwm(inputs)
     }
 
     public static func windowsSupportedMask(_ inputs: Inputs) -> UInt8 {
-        surfaceSupportsDwm(inputs) ? windowsAllSupportMask : 0
+        hostSupportsDwm(inputs) ? windowsAllSupportMask : 0
     }
 
     public static func eligibleBackdrop(_ inputs: Inputs) -> WindowBackdrop? {
@@ -256,7 +283,51 @@ public enum Win32SystemBackdrop {
         !isOverlay && transparent && requested != .none && active == .none
     }
 
+    public enum NCRenderingPolicy: Int32, Sendable {
+        case useWindowStyle = 0
+        case disabled = 1
+    }
+
+    public struct WindowFrameFlags: Equatable, Sendable {
+        public var isOverlay: Bool
+        public var borderless: Bool
+        public var ownFrame: Bool
+        public var undecoratedShadow: Bool
+
+        public init(isOverlay: Bool = false, borderless: Bool = false, ownFrame: Bool = false,
+                    undecoratedShadow: Bool = false) {
+            self.isOverlay = isOverlay
+            self.borderless = borderless
+            self.ownFrame = ownFrame
+            self.undecoratedShadow = undecoratedShadow
+        }
+
+        /// Only an unframed, transparent GPU window without a material or shadow
+        /// may disable non-client rendering. All other windows keep DWM's policy.
+        public func policy(_ inputs: Inputs, active: WindowBackdrop) -> NCRenderingPolicy {
+            inputs.transparent && borderless && !ownFrame && !undecoratedShadow
+                && !inputs.requested.isActive && !active.isActive && !inputs.cpuPainter
+                ? .disabled : .useWindowStyle
+        }
+    }
+
+    public struct NCRenderingTracker: Equatable, Sendable {
+        public private(set) var applied: NCRenderingPolicy?
+
+        public init() {}
+
+        public mutating func sync<S: Win32BackdropSeam>(
+            hwnd: Int, target: NCRenderingPolicy, forceReapply: Bool, seam: inout S
+        ) {
+            let needsCall = target == .disabled ? forceReapply || applied != .disabled : applied == .disabled
+            if needsCall && seam.setNCRenderingPolicy(hwnd: hwnd, policy: target.rawValue) >= 0 {
+                applied = target
+            }
+        }
+    }
+
     public struct BackdropTracker: Sendable, Equatable {
+        public private(set) var nonClient = NCRenderingTracker()
         public private(set) var applied: AppliedBackdrop = .untouched
         public private(set) var appliedDark: Bool? = nil
 
@@ -270,6 +341,20 @@ public enum Win32SystemBackdrop {
             dark: Bool?,
             seam: inout S
         ) -> BackdropSync {
+            sync(hwnd: hwnd, inputs: inputs, frame: WindowFrameFlags(isOverlay: isOverlay),
+                 forceReapply: forceReapply, dark: dark, seam: &seam)
+        }
+
+        public mutating func sync<S: Win32BackdropSeam>(
+            hwnd: Int, inputs: Inputs, frame: WindowFrameFlags, forceReapply: Bool,
+            dark: Bool?, seam: inout S
+        ) -> BackdropSync {
+            let previous: WindowBackdrop
+            if case .active(let value) = applied { previous = value } else { previous = .none }
+            let before = frame.policy(inputs, active: previous)
+            if before == .useWindowStyle {
+                nonClient.sync(hwnd: hwnd, target: before, forceReapply: forceReapply, seam: &seam)
+            }
             let target = Win32SystemBackdrop.eligibleBackdrop(inputs)
             let active: WindowBackdrop
             if let backdrop = target {
@@ -302,8 +387,12 @@ public enum Win32SystemBackdrop {
                 }
                 active = .none
             }
+            let after = frame.policy(inputs, active: active)
+            if after == .disabled || before != .useWindowStyle {
+                nonClient.sync(hwnd: hwnd, target: after, forceReapply: forceReapply, seam: &seam)
+            }
             let opaqueFallback = Win32SystemBackdrop.needsOpaqueFallback(
-                isOverlay: isOverlay,
+                isOverlay: frame.isOverlay,
                 transparent: inputs.transparent,
                 requested: inputs.requested,
                 active: active
@@ -407,6 +496,12 @@ public enum Win32Cloak {
         public var deadline: Double? { state.deadline }
 
         public mutating func applyWith<S: Win32CloakSeam>(_ event: CloakEvent, seam: inout S) {
+            applyWithConcealed(event, concealed: false, seam: &seam)
+        }
+
+        public mutating func applyWithConcealed<S: Win32CloakSeam>(
+            _ event: CloakEvent, concealed: Bool, seam: inout S
+        ) {
             let (next, effect) = state.step(event)
             switch effect {
             case .none:
@@ -418,19 +513,19 @@ public enum Win32Cloak {
                 } else {
                     state = .lifted
                     if suppress { seam.setTransitionsDisabled(false) }
-                    if case .held(_, activate: true, _) = next { seam.activate() }
+                    if !concealed, case .held(_, activate: true, _) = next { seam.activate() }
                 }
             case .suppressTransitions:
                 state = next
                 seam.setTransitionsDisabled(true)
             case .uncloak(let activate, let restore):
                 state = next
-                _ = seam.setCloaked(false)
+                if !concealed { _ = seam.setCloaked(false) }
                 if restore {
                     seam.dwmFlush()
                     seam.setTransitionsDisabled(false)
                 }
-                if activate { seam.activate() }
+                if activate && !concealed { seam.activate() }
             }
         }
     }
@@ -630,12 +725,12 @@ public enum Win32WindowOptionsSupport {
         return next
     }
 
-    /// Resolves `WindowsWindowOptions.excludeFromCapture` over portable `excludeFromCapture`.
+    /// A portable app or window setting overrides the initial platform preference.
     public static func effectiveExcludeFromCapture(
         options: WindowsWindowOptions,
         portable: Bool?
     ) -> Bool? {
-        options.excludeFromCapture ?? portable
+        portable ?? options.excludeFromCapture
     }
 }
 
@@ -994,8 +1089,13 @@ public enum Win32LayeredOverlay {
 
     public static func boundedLayeredSize(logical: (Float, Float), scale: Float) -> (UInt32, UInt32) {
         let s = (scale.isFinite && scale > 0) ? scale : 1.0
-        var w = UInt32(min(max((logical.0 * s).rounded(), 1.0), Float(maxLayeredDim)))
-        var h = UInt32(min(max((logical.1 * s).rounded(), 1.0), Float(maxLayeredDim)))
+        func dimension(_ value: Float) -> UInt32 {
+            let pixels = (value * s).rounded()
+            if pixels.isNaN || pixels <= 1 { return 1 }
+            return UInt32(min(pixels, Float(maxLayeredDim)))
+        }
+        var w = dimension(logical.0)
+        var h = dimension(logical.1)
         let bytes = Int(w) * Int(h) * 4
         if bytes > maxLayeredBytes {
             let ratio = sqrt(Double(maxLayeredBytes) / Double(bytes))
@@ -1011,9 +1111,10 @@ public enum Win32LayeredOverlay {
     }
 
     public static func shouldShrinkSurface(allocated: (UInt32, UInt32), wanted: (UInt32, UInt32)) -> Bool {
-        let allocBytes = Int(allocated.0) * Int(allocated.1) * 4
-        let wantedBytes = Int(wanted.0) * Int(wanted.1) * 4
-        return allocBytes > shrinkThresholdBytes && allocBytes > wantedBytes * 4
+        let pixels = UInt64(allocated.0) * UInt64(allocated.1)
+        let desired = UInt64(wanted.0) * UInt64(wanted.1)
+        guard pixels > UInt64(shrinkThresholdBytes / 4) else { return false }
+        return (pixels - 1) / 4 >= desired
     }
 
     public static func dirtyBounds(_ rects: [[UInt32]], size: (UInt32, UInt32)) -> [Int32]? {
@@ -1089,28 +1190,37 @@ public enum Win32Placement {
         let rawH = size.1.isFinite ? (Double(size.1) * s).rounded() : 1.0
         let cw = Int32(min(max(rawW, 1.0), Double(Int32.max)))
         let ch = Int32(min(max(rawH, 1.0), Double(Int32.max)))
-        return (max(cw.addingReportingOverflow(borders.left + borders.right).partialValue, 1),
-                max(ch.addingReportingOverflow(borders.top + borders.bottom).partialValue, 1))
-    }
-
-    private static func pinsRight(_ anchor: ResizeAnchor) -> Bool {
-        anchor == .topRight || anchor == .right || anchor == .bottomRight
-    }
-
-    private static func centersX(_ anchor: ResizeAnchor) -> Bool {
-        anchor == .top || anchor == .center || anchor == .bottom
-    }
-
-    private static func pinsBottom(_ anchor: ResizeAnchor) -> Bool {
-        anchor == .bottomLeft || anchor == .bottom || anchor == .bottomRight
-    }
-
-    private static func centersY(_ anchor: ResizeAnchor) -> Bool {
-        anchor == .left || anchor == .center || anchor == .right
+        return (max(1, Int32(clamping: Int64(cw) + Int64(borders.left) + Int64(borders.right))),
+                max(1, Int32(clamping: Int64(ch) + Int64(borders.top) + Int64(borders.bottom))))
     }
 
     public static func planWindowPos(
         current: [Int32],
+        outer: (Int32, Int32)?,
+        minOuter: (Int32, Int32),
+        center: Bool,
+        visible: [Int32],
+        anchor: ResizeAnchor,
+        aspect: WindowAspectConstraint? = nil
+    ) -> WindowPosPlan {
+        planWindowPosWithOrigin(current: current, origin: nil, outer: outer, minOuter: minOuter,
+                                center: center, visible: visible, anchor: anchor, aspect: aspect)
+    }
+
+    /// Snap the leading edges for explicit positions. An anchored resize
+    /// instead preserves the pinned edges as the width or height changes.
+    static func snappedTarget(current: [Float], origin: (Float, Float)?, outer: (Float, Float)?,
+                              minOuter: (Float, Float), center: Bool, visible: [Float],
+                              anchor: ResizeAnchor, aspect: WindowAspectConstraint?) -> [Float] {
+        let raw = WindowFrame.target(current: current, origin: origin, outer: outer, minOuter: minOuter,
+                                     center: center, visible: visible, anchor: anchor, aspect: aspect)
+        if origin != nil && !center { return WindowFrame.snapEdges(raw, scale: 1) }
+        return WindowFrame.snapAnchored(raw, scale: 1, anchor: anchor)
+    }
+
+    public static func planWindowPosWithOrigin(
+        current: [Int32],
+        origin: (Int32, Int32)?,
         outer: (Int32, Int32)?,
         minOuter: (Int32, Int32),
         center: Bool,
@@ -1130,70 +1240,33 @@ public enum Win32Placement {
                 contentSize: nil
             )
         }
-        let cur = current.map(Float.init)
-        let vis = visible.map(Float.init)
-        let minO = (Float(max(minOuter.0, 0)), Float(max(minOuter.1, 0)))
-
-        let vx = vis[0], vy = vis[1], vw = vis[2], vh = vis[3]
-        let w: Float
-        let h: Float
-        if let o = outer {
-            // Aspect-preserving clamp when the content ratio is active (`2a85fdc73`
-            // `plan_window_pos(..., aspect)`; chrome = window border sums).
-            let ow = Float(max(o.0, 1))
-            let oh = Float(max(o.1, 1))
-            (w, h) = WindowFrame.clampOuterToVisible(
-                outer: (ow, oh), minOuter: minO, visibleSize: (vw, vh), aspect: aspect
-            )
-        } else {
-            w = cur[2]
-            h = cur[3]
+        let rect = snappedTarget(
+            current: current.map(Float.init), origin: origin.map { (Float($0.0), Float($0.1)) },
+            outer: outer.map { (Float(max($0.0, 1)), Float(max($0.1, 1))) },
+            minOuter: (Float(max(minOuter.0, 0)), Float(max(minOuter.1, 0))),
+            center: center, visible: visible.map(Float.init), anchor: anchor, aspect: aspect
+        )
+        func pixel(_ value: Float) -> Int32 {
+            Int32(max(Double(Int32.min), min(Double(Int32.max), Double(value).rounded())))
         }
+        return positionFlags(current, pixel(rect[0]), pixel(rect[1]),
+                             max(1, pixel(rect[2])), max(1, pixel(rect[3])), resize: outer != nil)
+    }
 
-        var fx: Float
-        var fy: Float
-        if center {
-            fx = vx + floor((vw - w) / 2.0)
-            fy = vy + floor((vh - h) / 4.0)
-        } else {
-            if pinsRight(anchor) { fx = cur[0] + cur[2] - w }
-            else if centersX(anchor) { fx = cur[0] + (cur[2] - w) / 2.0 }
-            else { fx = cur[0] }
-
-            if pinsBottom(anchor) { fy = cur[1] + cur[3] - h }
-            else if centersY(anchor) { fy = cur[1] + (cur[3] - h) / 2.0 }
-            else { fy = cur[1] }
+    public static func planOuterFrame(current: [Int32], position: (Double, Double),
+                                      size: (Float, Float), scale: Double) -> WindowPosPlan {
+        let rect = WindowFrame.physicalOuterFrame(position: position, size: size, scale: scale)
+        guard current.count == 4 else {
+            return planWindowPos(current: current, outer: nil, minOuter: (1, 1),
+                                 center: false, visible: [], anchor: .topLeft)
         }
+        return positionFlags(current, rect.x, rect.y, rect.width, rect.height, resize: true)
+    }
 
-        let left = center ? vx : min(cur[0], vx)
-        let top = center ? vy : min(cur[1], vy)
-        let right = center ? (vx + vw) : max(cur[0] + cur[2], vx + vw)
-        let bottom = center ? (vy + vh) : max(cur[1] + cur[3], vy + vh)
-
-        if !center && pinsRight(anchor) {
-            fx = min(max(fx, left), right - w)
-        } else {
-            fx = max(min(fx, right - w), left)
-        }
-        if !center && pinsBottom(anchor) {
-            fy = min(max(fy, top), bottom - h)
-        } else {
-            fy = max(min(fy, bottom - h), top)
-        }
-
-        // Snap anchored at scale 1.0
-        let sw = w.rounded()
-        let sh = h.rounded()
-        let sx = pinsRight(anchor) ? ((fx + w).rounded() - sw) : fx.rounded()
-        let sy = pinsBottom(anchor) ? ((fy + h).rounded() - sh) : fy.rounded()
-
-        let x = Int32(sx.rounded())
-        let y = Int32(sy.rounded())
-        let cx = Int32(max(sw.rounded(), 1.0))
-        let cy = Int32(max(sh.rounded(), 1.0))
-
+    private static func positionFlags(_ current: [Int32], _ x: Int32, _ y: Int32,
+                                      _ cx: Int32, _ cy: Int32, resize: Bool) -> WindowPosPlan {
         let moved = (x != current[0]) || (y != current[1])
-        let resized = (outer != nil) && ((cx != current[2]) || (cy != current[3]))
+        let resized = resize && ((cx != current[2]) || (cy != current[3]))
         var flags = swpNoZOrder | swpNoActivate | swpNoOwnerZOrder
         if !moved { flags |= swpNoMove }
         if !resized { flags |= swpNoSize }
@@ -1255,6 +1328,34 @@ public enum Win32PointerHook {
                     && a1 == a2
             default: return false
             }
+        }
+    }
+
+    /// A watch lives across hook callbacks and window-thread hit tests. Publish
+    /// a move before waking the owner, and never hold the tracker lock across
+    /// a system cursor read or a wake callback.
+    internal final class Samples: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tracker = HookTracker()
+        let observer: PointerObserver
+
+        init(observer: PointerObserver) { self.observer = observer }
+
+        func record(_ point: (Int32, Int32), cursorBefore: (Int32, Int32)?, at time: Double) {
+            lock.withLock { tracker.record(point: point, cursorBefore: cursorBefore, at: time) }
+            observer.observe(point)
+        }
+
+        func resolve(at time: Double, read: () -> (Int32, Int32)?) -> (Int32, Int32)? {
+            let generation = lock.withLock { tracker.generation }
+            let cursor = read()
+            return lock.withLock { tracker.finishResolve(snapGen: generation, cursor: cursor, now: time) }
+        }
+
+        // Called after the callback has been detached and joined.
+        func reset() {
+            lock.withLock { tracker.reset() }
+            observer.resetSamples()
         }
     }
 

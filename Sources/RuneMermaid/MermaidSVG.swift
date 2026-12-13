@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -107,7 +108,7 @@ enum MermaidSVG {
             out.append("\"")
             pushPaintAttr(&out, attr: "fill", color)
             out.append("/>\n")
-        case let .stroke(points, closed, width, roundCap, color):
+        case let .stroke(points, closed, width, cap, color):
             if points.count < 2 || !width.isFinite || width <= 0.0 || color.a <= 1e-4 { return }
             out.append(#"    <path d=""#)
             pushPoints(&out, points, closed: closed, ox: ox, oy: oy)
@@ -116,7 +117,11 @@ enum MermaidSVG {
             out.append(#" stroke-width=""#)
             fmtNum(&out, width)
             out.append(#"" stroke-linecap=""#)
-            out.append(roundCap ? "round" : "butt")
+            switch cap {
+            case .round: out.append("round")
+            case .butt: out.append("butt")
+            case .square: out.append("square")
+            }
             out.append(#"" stroke-linejoin="round"/>"#)
             out.append("\n")
         }
@@ -283,29 +288,28 @@ enum MermaidSVG {
         case .monospace, .systemMono:
             return "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
         case let .custom(list):
-            var names: [String] = []
+            var result = ""
+            var cleaned = ""
             for raw in list.split(separator: ",") {
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-                let clean = String(trimmed.unicodeScalars.filter { scalar in
-                    if scalar.properties.generalCategory == .control { return false }
+                cleaned.removeAll(keepingCapacity: true)
+                for scalar in raw.unicodeScalars where scalar.properties.generalCategory != .control {
                     switch scalar {
-                    case "\"", "'", ";", "(", ")", "<", ">": return false
-                    default: return true
+                    case "\"", "'", ";", "(", ")", "<", ">": continue
+                    default: cleaned.unicodeScalars.append(scalar)
                     }
-                }).trimmingCharacters(in: .whitespacesAndNewlines)
-                if clean.isEmpty || clean.lowercased().contains("url") { continue }
-                if clean.contains(where: \.isWhitespace) {
-                    names.append("'\(clean)'")
-                } else {
-                    names.append(clean)
                 }
+                let name = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                if name.isEmpty || name.range(of: "url", options: .caseInsensitive) != nil { continue }
+                if result.isEmpty { result.reserveCapacity(list.utf8.count + 16) }
+                else { result.append(", ") }
+                let quoted = name.contains(where: \.isWhitespace)
+                if quoted { result.append("'") }
+                result.append(name)
+                if quoted { result.append("'") }
             }
-            if names.isEmpty {
-                return "system-ui, sans-serif"
-            }
-            names.append("sans-serif")
-            return names.joined(separator: ", ")
+            if result.isEmpty { return "system-ui, sans-serif" }
+            result.append(", sans-serif")
+            return result
         }
     }
 
@@ -415,3 +419,4 @@ enum MermaidSVG {
         }
     }
 }
+#endif

@@ -15,8 +15,12 @@ public struct OutsideArea: Sendable, Hashable {
     /// rectangle grows outward to whole points; non-finite or non-positive ones are ignored.
     public var holes: [[Float]]
 
-    public init(holes: [[Float]] = []) {
+    /// Click-through edge strips in top, right, bottom, left order.
+    public var bands: SIMD4<Float>
+
+    public init(holes: [[Float]] = [], bands: SIMD4<Float> = .zero) {
         self.holes = holes
+        self.bands = bands
     }
 }
 
@@ -30,16 +34,21 @@ public enum LayerShellOutside {
     /// Grows a display-local hole outward to whole points and clips it to `[0, 0, bounds]`;
     /// `nil` for non-finite, non-positive or out-of-bounds holes (`grow_hole`).
     public static func growHole(_ hole: [Float], bounds: (UInt32, UInt32)) -> IRect? {
-        guard hole.count >= 4, bounds.0 != 0, bounds.1 != 0 else { return nil }
+        growHoleAt(hole, origin: .zero, bounds: bounds)
+    }
+
+    public static func growHoleAt(_ hole: [Float], origin: SIMD2<Double>, bounds: (UInt32, UInt32)) -> IRect? {
+        guard hole.count >= 4, bounds.0 != 0, bounds.1 != 0,
+              origin.x.isFinite, origin.y.isFinite else { return nil }
         let (x, y, w, h) = (hole[0], hole[1], hole[2], hole[3])
         guard x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 else { return nil }
         let maxW = Double(min(bounds.0, UInt32(Int32.max)))
         let maxH = Double(min(bounds.1, UInt32(Int32.max)))
         func clamp(_ v: Double, _ hi: Double) -> Double { min(max(v, 0), hi) }
-        let x0 = Int64(clamp(Double(x).rounded(.down), maxW))
-        let y0 = Int64(clamp(Double(y).rounded(.down), maxH))
-        let x1 = Int64(clamp((Double(x) + Double(w)).rounded(.up), maxW))
-        let y1 = Int64(clamp((Double(y) + Double(h)).rounded(.up), maxH))
+        let x0 = Int64(clamp((origin.x + Double(x)).rounded(.down), maxW))
+        let y0 = Int64(clamp((origin.y + Double(y)).rounded(.down), maxH))
+        let x1 = Int64(clamp((origin.x + Double(x) + Double(w)).rounded(.up), maxW))
+        let y1 = Int64(clamp((origin.y + Double(y) + Double(h)).rounded(.up), maxH))
         guard x1 > x0, y1 > y0 else { return nil }
         return [Int32(x0), Int32(y0), Int32(x1 - x0), Int32(y1 - y0)]
     }
@@ -52,11 +61,15 @@ public enum LayerShellOutside {
     /// Disjoint positive-area rectangles covering `[0, 0, bounds]` minus every normalized hole
     /// (`subtract_holes`).
     public static func subtractHoles(bounds: (UInt32, UInt32), holes: [[Float]]) -> [IRect] {
+        subtractArea(bounds: bounds, area: AreaRef(holes: holes))
+    }
+
+    public static func subtractArea(bounds: (UInt32, UInt32), area: AreaRef) -> [IRect] {
         guard bounds.0 != 0, bounds.1 != 0 else { return [] }
         let maxW = Int32(min(bounds.0, UInt32(Int32.max)))
         let maxH = Int32(min(bounds.1, UInt32(Int32.max)))
         var pieces: [[Int32]] = [[0, 0, maxW, maxH]] // [x0, y0, x1, y1]
-        for hole in normalizeHoles(bounds: bounds, holes: holes) {
+        for hole in normalizeArea(bounds: bounds, area: area) {
             let hx0 = hole[0], hy0 = hole[1]
             let hx1 = hole[0].addingReportingOverflow(hole[2]).overflow ? Int32.max : hole[0] + hole[2]
             let hy1 = hole[1].addingReportingOverflow(hole[3]).overflow ? Int32.max : hole[1] + hole[3]
@@ -145,6 +158,13 @@ public enum LayerShellOutside {
             return nil
         }
 
+        public var output: UInt32? {
+            switch self {
+            case .configuring(let output), .mapped(let output, _, _, _): output
+            case .inactive, .ended: nil
+            }
+        }
+
         public var isEnded: Bool { self == .ended }
     }
 
@@ -152,6 +172,8 @@ public enum LayerShellOutside {
     public enum LifecycleEvent: Sendable, Equatable {
         case sync(overlayReady: Bool, output: UInt32?, holes: [[Float]]?, protocolsAvailable: Bool)
         case configure(width: UInt32, height: UInt32, holes: [[Float]])
+        case syncArea(overlayReady: Bool, output: UInt32?, area: AreaRef?, protocolsAvailable: Bool)
+        case configureArea(width: UInt32, height: UInt32, area: AreaRef)
         case catcherClosed
         case end
     }
@@ -181,14 +203,16 @@ public enum LayerShellOutside {
                 return .none
             }
         case let .configure(width, height, holes):
+            return stepLifecycle(&state, .configureArea(width: width, height: height, area: AreaRef(holes: holes)))
+        case let .configureArea(width, height, area):
             guard width != 0, height != 0 else { return .none }
             switch state {
             case let .configuring(output):
-                let rects = subtractHoles(bounds: (width, height), holes: holes)
+                let rects = subtractArea(bounds: (width, height), area: area)
                 state = .mapped(output: output, width: width, height: height, committedRects: rects)
                 return .one(.map(width: width, height: height, inputRects: rects))
             case let .mapped(output, w, h, committed):
-                let rects = subtractHoles(bounds: (width, height), holes: holes)
+                let rects = subtractArea(bounds: (width, height), area: area)
                 if w == width && h == height && committed == rects { return .none }
                 state = .mapped(output: output, width: width, height: height, committedRects: rects)
                 return .one(.resize(width: width, height: height, inputRects: rects))
@@ -196,9 +220,12 @@ public enum LayerShellOutside {
                 return .none
             }
         case let .sync(overlayReady, output, holes, protocolsAvailable):
+            return stepLifecycle(&state, .syncArea(overlayReady: overlayReady, output: output,
+                area: holes.map { AreaRef(holes: $0) }, protocolsAvailable: protocolsAvailable))
+        case let .syncArea(overlayReady, output, area, protocolsAvailable):
             if state == .ended { return .none }
-            let want: (UInt32, [[Float]])?
-            if overlayReady, let output, let holes { want = (output, holes) } else { want = nil }
+            let want: (UInt32, AreaRef)?
+            if overlayReady, let output, let area { want = (output, area) } else { want = nil }
             switch state {
             case .inactive:
                 if let out = want?.0, protocolsAvailable {
@@ -223,7 +250,7 @@ public enum LayerShellOutside {
                     state = .inactive
                     return .one(.destroy)
                 }
-                let (out, holes) = wanted
+                let (out, area) = wanted
                 if cur != out {
                     if protocolsAvailable {
                         state = .configuring(output: out)
@@ -232,7 +259,7 @@ public enum LayerShellOutside {
                     state = .inactive
                     return .one(.destroy)
                 }
-                let rects = subtractHoles(bounds: (w, h), holes: holes)
+                let rects = subtractArea(bounds: (w, h), area: area)
                 if committed == rects { return .none }
                 state = .mapped(output: cur, width: w, height: h, committedRects: rects)
                 return .one(.updateRegion(inputRects: rects))
@@ -282,7 +309,7 @@ public enum LayerShellOutside {
         case touchMotion(id: Int32, x: Float, y: Float)
         case touchUp(id: Int32)
         case touchCancel
-        /// `setOutside` updated the area or the catcher resized: cancel any in-flight press.
+        /// Re-evaluate an in-flight press against the new input region.
         case invalidate
         /// Catcher destroyed, overlay hid or seat lost: clear hover and all contacts.
         case reset
@@ -406,10 +433,10 @@ public enum LayerShellOutside {
             return .none
         case .invalidate:
             switch state.contact {
-            case let .pointerArmed(button, _, _):
-                state.contact = .cancelled(buttons: [button], touches: [])
-            case let .touchArmed(id, _, _):
-                state.contact = .cancelled(buttons: [], touches: [id])
+            case let .pointerArmed(button, x, y):
+                if !outside(x, y) { state.contact = .cancelled(buttons: [button], touches: []) }
+            case let .touchArmed(id, x, y):
+                if !outside(x, y) { state.contact = .cancelled(buttons: [], touches: [id]) }
             case .idle, .cancelled:
                 break
             }
@@ -442,6 +469,20 @@ public protocol LayerShellOutsideWire {
 public struct LayerShellOutsideCatcher: Sendable, Equatable {
     public var namespace: String?
     public private(set) var desired: OutsideArea?
+    public var holeContext: CatcherHoleContext?
+
+    private func area(output: UInt32?, size: (UInt32, UInt32)) -> LayerShellOutside.AreaRef? {
+        guard let desired, namespace != nil else { return nil }
+        guard let output, let holeContext else {
+            return LayerShellOutside.AreaRef(holes: desired.holes, bands: desired.bands)
+        }
+        return LayerShellOutside.areaForCatcher(desired, context: holeContext, targetOutput: output, catcherSize: size)
+    }
+
+    private func normalized(_ size: (UInt32, UInt32)) -> [LayerShellOutside.IRect] {
+        guard let area = area(output: lifecycle.output, size: size) else { return [] }
+        return LayerShellOutside.normalizeArea(bounds: size, area: area)
+    }
     public private(set) var lifecycle: LayerShellOutside.LifecycleState = .inactive
     public private(set) var gesture = LayerShellOutside.GestureState()
     public private(set) var grownHoles: [LayerShellOutside.IRect] = []
@@ -451,10 +492,10 @@ public struct LayerShellOutsideCatcher: Sendable, Equatable {
         self.desired = area
     }
 
-    /// Sets or clears the desired area and cancels any in-flight press (`LayerSurface::set_outside`).
+    /// A press survives a region update when its contact remains outside.
     public mutating func setOutside(_ area: OutsideArea?) {
         desired = area
-        _ = stepGesture(.invalidate)
+        if area == nil { _ = stepGesture(.reset) }
     }
 
     /// Feeds a pointer/touch event on the catcher; returns caught outside presses
@@ -480,10 +521,10 @@ public struct LayerShellOutsideCatcher: Sendable, Equatable {
         wire: inout W
     ) -> Bool {
         if closing { return end(wire: &wire) }
-        let holes = namespace != nil ? desired?.holes : nil
+        let input = area(output: output, size: lifecycle.mappedSize ?? (0, 0))
         let effects = LayerShellOutside.stepLifecycle(
             &lifecycle,
-            .sync(overlayReady: overlayReady, output: output, holes: holes, protocolsAvailable: protocolsAvailable)
+            .syncArea(overlayReady: overlayReady, output: output, area: input, protocolsAvailable: protocolsAvailable)
         )
         return apply(effects, wire: &wire)
     }
@@ -491,7 +532,8 @@ public struct LayerShellOutsideCatcher: Sendable, Equatable {
     /// The catcher's own configure arrived with logical `(width, height)`.
     @discardableResult
     public mutating func configured<W: LayerShellOutsideWire>(width: UInt32, height: UInt32, wire: inout W) -> Bool {
-        let effects = LayerShellOutside.stepLifecycle(&lifecycle, .configure(width: width, height: height, holes: desired?.holes ?? []))
+        let input = area(output: lifecycle.output, size: (width, height)) ?? .init()
+        let effects = LayerShellOutside.stepLifecycle(&lifecycle, .configureArea(width: width, height: height, area: input))
         return apply(effects, wire: &wire)
     }
 
@@ -527,7 +569,7 @@ public struct LayerShellOutsideCatcher: Sendable, Equatable {
                 }
             case let .map(width, height, rects):
                 if wire.mapCatcher(width: width, height: height, inputRects: rects) {
-                    grownHoles = LayerShellOutside.normalizeHoles(bounds: (width, height), holes: desired?.holes ?? [])
+                    grownHoles = normalized((width, height))
                 } else {
                     _ = LayerShellOutside.stepLifecycle(&lifecycle, .catcherClosed)
                     destroyObjects(wire: &wire)
@@ -535,13 +577,14 @@ public struct LayerShellOutsideCatcher: Sendable, Equatable {
                 sent = true
             case let .resize(width, height, rects):
                 _ = wire.mapCatcher(width: width, height: height, inputRects: rects)
-                grownHoles = LayerShellOutside.normalizeHoles(bounds: (width, height), holes: desired?.holes ?? [])
+                grownHoles = normalized((width, height))
                 _ = stepGesture(.invalidate)
                 sent = true
             case let .updateRegion(rects):
                 wire.updateCatcherRegion(rects)
                 if let size = lifecycle.mappedSize {
-                    grownHoles = LayerShellOutside.normalizeHoles(bounds: size, holes: desired?.holes ?? [])
+                    grownHoles = normalized(size)
+                    _ = stepGesture(.invalidate)
                 }
                 sent = true
             case .destroy:
@@ -573,9 +616,9 @@ extension OverlayHandle {
     /// Retained across hide/show until the next call; the latest call in one turn wins
     /// (`OverlayHandle::set_outside`).
     public func setOutside(_ area: OutsideArea?) {
-        updateLayerShellOptions { $0.outsideArea = area }
+        updateLayerShellOptions(outside: true) { $0.outsideArea = area }
     }
 
     /// Latest requested outside-press area.
-    public var outsideArea: OutsideArea? { options.outsideArea }
+    public var outsideArea: OutsideArea? { layerShellOptions.outsideArea }
 }

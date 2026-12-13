@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf-8"><style>*{margin:0}pre{position:fixed;inset:0 auto auto 0}</style>
 <style data-rune-static>[data-rune-static] {display:block}</style>
-<article data-rune-static style="height:3500px;padding-top:450px"><h2 id="chapter">Static chapter</h2></article>
+<article data-rune-static data-rune-scroll-y="240" style="height:3500px;padding-top:450px"><h2 id="chapter">Static chapter</h2></article>
 <canvas></canvas><pre id="result">Running</pre>
 <script type="module">
 import {selectRuneCanvas} from '../../Sources/Rune/Resources/Web/rune-web-page.mjs';
@@ -24,6 +24,39 @@ try {
     if(Math.abs(live.getBoundingClientRect().top-before)>2)throw Error('static-to-live handoff moved the reader');
     mount.dispose();mount=null;
     if(root.inert || root.querySelector('h2').id!=='chapter') throw Error('static export not restored on detach');
-    pre.textContent='PASS preserves pre-rendered article, touch momentum and section reading position through live handoff';
+    if(root.getAttribute('data-rune-scroll-y') !== '240') throw Error('lost saved scroll on disposal');
+    scrollTo(0,0);
+    root.id = 'preview';
+    const original = root.querySelector('h2');
+    original.tabIndex = 0;
+    original.focus({preventScroll:true});
+    mount=selectRuneCanvas(canvas,{webDocument:true});
+    mount.page.sync(3600,0,0);
+    const mirror = document.createElement('section');
+    const target = document.createElement('button');
+    target.id='chapter';
+    target.style.cssText='position:absolute;top:450px';
+    mirror.append(target);
+    mount.page.container.append(mirror);
+    mount.presented(mirror);
+    for(let i=0;i<50 && !root.inert;++i) await wait(20);
+    if(Math.abs(scrollY - 240)>1 || document.activeElement !== target) throw Error('stored position or focus lost on resume '+scrollY);
+    if(root.id || root.hasAttribute('data-rune-scroll-y') || !root.hasAttribute('data-rune-static-hidden')) throw Error('stale static markers');
+    mount.dispose();mount=null;
+    if(root.id!=='preview' || original.id!=='chapter') throw Error('preview identifiers not restored');
+    scrollTo(0,0);
+    canvas.tabIndex=0;
+    for(const focused of [true, false]) {
+        original.focus({preventScroll:true});
+        mount=selectRuneCanvas(canvas,{fullViewport:true});
+        if(focused) canvas.after(mirror);
+        mount.presented(focused ? mirror : undefined);
+        for(let i=0;i<50 && !root.inert;++i) await wait(20);
+        if(!root.inert || scrollY!==0 || document.activeElement !== (focused ? target : canvas))
+            throw Error('bad full-window focus or scroll');
+        mount.dispose();mount=null;
+        mirror.remove();
+    }
+    pre.textContent='PASS preserves reading position and transfers focus for article and full-window static handoffs';
 } catch(error){pre.textContent='FAIL '+error.stack;} finally{mount?.dispose();}
 </script>

@@ -188,6 +188,7 @@ private func sketchContextMenu(at: PointerPress, _ t: ThemeTokens) -> El<SketchS
 private func buildPaper(_ s: SketchState, _ t: ThemeTokens) -> El<SketchState> {
     var paper: El<SketchState> = el()
         .key("paper")
+        .role(.image)
         .wFull()
         .grow(1)
         .rounded(Tok.Radius.lg)

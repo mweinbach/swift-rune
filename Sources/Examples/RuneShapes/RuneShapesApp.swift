@@ -176,7 +176,7 @@ public func shapesSvgPaths() -> Shape {
 /// Ticket card with two edge notches and a strip with four punched holes (`El.cutoutCircles`).
 private func cutoutCardsEl() -> El<ShapesState> {
     let ticket: El<ShapesState> = col()
-        .key("ticket")
+        .key("ticket").traceByPosition()
         .size(220.0, 88.0)
         .rounded(12.0)
         .clipRounded(12.0)
@@ -188,7 +188,7 @@ private func cutoutCardsEl() -> El<ShapesState> {
         ])
         .child(text("Ticket notches (2 holes)").color(ink))
     let punched: El<ShapesState> = col()
-        .key("punched")
+        .key("punched").traceByPosition()
         .size(220.0, 88.0)
         .rounded(12.0)
         .clipRounded(12.0)
@@ -304,7 +304,7 @@ private func pixelSamplingAndTintEl(sprite: Pixels, symbolic: Pixels) -> El<Shap
             .child(text(title).color(ink))
     }
     return row()
-        .key("sampling-and-tint")
+        .key("sampling-and-tint").traceByPosition()
         .gap(20.0)
         .child(tile(
             "Linear (default)",
@@ -341,7 +341,7 @@ private func pixelWrapAndTileEl(motif: Pixels, symbolic: Pixels) -> El<ShapesSta
     }
     let placed: [Float] = [36.0, 14.0, 40.0, 40.0]
     return row()
-        .key("wrap-and-tile")
+        .key("wrap-and-tile").traceByPosition()
         .gap(16.0)
         .child(swatch(
             "pixels_tile (24x24)",
@@ -388,66 +388,32 @@ private func pixelWrapAndTileEl(motif: Pixels, symbolic: Pixels) -> El<ShapesSta
 }
 
 public func shapesView(_ s: ShapesState, _ cx: inout Cx<ShapesState>) -> El<ShapesState> {
-    col()
-        .key("root")
-        .sizeFull()
-        .p(24)
-        .gap(16)
-        .bg(bg)
+    func section(_ title: String, _ content: El<ShapesState>) -> El<ShapesState> {
+        col().gap(8).child(text(title).color(ink)).child(content)
+    }
+
+    let meters: El<ShapesState> = row().gap(24)
+        .child(section("Meters", metersEl(s.t)))
+        .child(section("Paths, a concave fill, line widths", memo("curves", 0) { curvesEl().key("curves") }))
+    let compound: El<ShapesState> = memo("compound", 0) {
+        canvas(shapesCompoundFills()).key("compound").size(680.0, 104.0)
+    }
+    let paths: El<ShapesState> = memo("svg_paths", 0) {
+        canvas(shapesSvgPaths()).key("svg_paths").size(680.0, 88.0)
+    }
+    let cutouts: El<ShapesState> = memo("cutouts", 0) { cutoutCardsEl() }
+
+    return col().key("root").sizeFull().p(24).gap(16).bg(bg)
         .child(text("Waveform: filled envelope, polyline, hairline").color(ink))
-        .child(
-            waveformEl(s.t, w: 260, h: 96)
-                .key("wave")
-                .size(520, 96)
-                .bg(cardBg)
-                .rounded(8)
-        )
-        .child(
-            row()
-                .gap(24)
-                .child(
-                    col()
-                        .gap(8)
-                        .child(text("Meters").color(ink))
-                        .child(metersEl(s.t))
-                )
-                .child(
-                    col()
-                        .gap(8)
-                        .child(text("Paths, a concave fill, line widths").color(ink))
-                        .child(memo("curves", 0) { curvesEl().key("curves") })
-                )
-        )
-        .child(
-            col()
-                .gap(8)
-                .child(text("Compound fills: ring with hole, same-winding NonZero vs EvenOdd, crossing star NonZero vs EvenOdd").color(ink))
-                .child(memo("compound", 0) { canvas(shapesCompoundFills()).key("compound").size(680.0, 104.0) })
-        )
-        .child(
-            col()
-                .gap(8)
-                .child(text("SVG 2 path data: fill_svg, fill_svg_with (EvenOdd arc ring), stroke_svg, Path::from_svg").color(ink))
-                .child(memo("svg_paths", 0) { canvas(shapesSvgPaths()).key("svg_paths").size(680.0, 88.0) })
-        )
-        .child(
-            col()
-                .gap(8)
-                .child(text("Circular cutouts (El::cutout_circles): ticket notches and four punched holes").color(ink))
-                .child(memo("cutouts", 0) { cutoutCardsEl() })
-        )
-        .child(
-            col()
-                .gap(8)
-                .child(text("Image sampling & alpha tint: ImageFilter::Linear vs Nearest (4x4 sprite) and El::pixels_tint on a #2e3436 symbolic mask").color(ink))
-                .child(pixelSamplingAndTintEl(sprite: s.sprite, symbolic: s.symbolic))
-        )
-        .child(
-            col()
-                .gap(8)
-                .child(text("Image tiling & wrapping (El::pixels_tile, El::pixels_wrap): Repeat, Mirror, Extend, and tinted tiled motif").color(ink))
-                .child(pixelWrapAndTileEl(motif: s.motif, symbolic: s.symbolic))
-        )
+        .child(waveformEl(s.t, w: 260, h: 96).key("wave").size(520, 96).bg(cardBg).rounded(8))
+        .child(meters)
+        .child(section("Compound fills: ring with hole, same-winding NonZero vs EvenOdd, crossing star NonZero vs EvenOdd", compound))
+        .child(section("SVG 2 path data: fill_svg, fill_svg_with (EvenOdd arc ring), stroke_svg, Path::from_svg", paths))
+        .child(section("Circular cutouts (El::cutout_circles): ticket notches and four punched holes", cutouts))
+        .child(section("Image sampling & alpha tint: ImageFilter::Linear vs Nearest (4x4 sprite) and El::pixels_tint on a #2e3436 symbolic mask",
+                       pixelSamplingAndTintEl(sprite: s.sprite, symbolic: s.symbolic)))
+        .child(section("Image tiling & wrapping (El::pixels_tile, El::pixels_wrap): Repeat, Mirror, Extend, and tinted tiled motif",
+                       pixelWrapAndTileEl(motif: s.motif, symbolic: s.symbolic)))
 }
 
 @main

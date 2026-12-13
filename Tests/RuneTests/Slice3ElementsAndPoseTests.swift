@@ -44,7 +44,7 @@ struct Slice3ElementsAndPoseTests {
         let rt = Runtime(state: false, viewport: Vec2(100, 100)) { _, _ -> El<Bool> in el() }
         var infos = ["child", "a", "b"].map(ElementInfo.stub)
         func pose(_ name: String, anchor: String) -> RawPoseNodeData {
-            RawPoseNodeData(nodeId: NodeId.hash(name), anchorKey: anchor, rotation: 0, scale: 1, shadows: [],
+            RawPoseNodeData(nodeId: NodeId.hash(name), anchorKey: anchor, rotation: 0, tilt: .zero, scale: 1, shadows: [],
                            ownMoving: name == "a", ownScrolling: name == "b", ownGrowingRow: name == "a",
                            ownLiveIntent: name == "b" ? 32 : 0, ownMotionLive: name == "b",
                            instantHoverGroupRule: false, loopPhase: nil, virtualExtent: false, revealing: false)
@@ -423,8 +423,8 @@ struct Slice3ElementsAndPoseTests {
         #expect(rt.presentedPose("loop")!.moving)
     }
 
-    @Test("shrunk_or_removed_shadow_prunes_tracks_and_inset_flip_snaps")
-    func shadowPruneAndInsetFlipSnap() {
+    @Test("A removed shadow fades at its current shape and an inset flip snaps", arguments: [false, true])
+    func shadowPruneAndInsetFlipSnap(native: Bool) throws {
         enum ShadowMode {
             case smallDrop
             case largeDrop
@@ -457,34 +457,44 @@ struct Slice3ElementsAndPoseTests {
         }
 
         var t = 0.0
-        _ = rt.frame(at: t)
-        // Start animating shadow y 2 -> 20
+        func step() {
+            t += 1.0 / 60
+            paint(rt, native: native, at: t)
+        }
+        paint(rt, native: native, at: t)
         rt.update(at: t) { mode, _ in mode = .largeDrop }
-        t += 1.0 / 60.0
-        _ = rt.frame(at: t)
+        step()
         #expect(rt.isAnimating)
-        #expect(rt.presentedPose("box")!.shadows[0].y < 20)
+        let moving = try #require(rt.presentedPose("box")?.shadows.first)
+        #expect(moving.y < 20)
 
-        // Removing the shadow prunes liveStore props and clears animation immediately
+        // An in-flight removal freezes the current geometry while its ink fades.
         rt.update(at: t) { mode, _ in mode = .none }
-        t += 1.0 / 60.0
-        _ = rt.frame(at: t)
+        step()
+        step()
+        #expect(rt.isAnimating)
+        let fading = try #require(rt.presentedPose("box")?.shadows.first)
+        #expect(abs(fading.y - moving.y) < 0.001)
+        #expect(fading.color.a > 0 && fading.color.a < moving.color.a)
+        for _ in 0..<150 where rt.isAnimating { step() }
         #expect(!rt.isAnimating)
-        #expect(rt.presentedPose("box")!.shadows.isEmpty)
+        #expect(rt.retreatingShadows.isEmpty)
+        #expect(rt.presentedPose("box")?.shadows.isEmpty == true)
 
-        // Re-adding a shadow snaps fresh to 20 (does not animate from stale 2..20 value)
+        // A new slot starts at the authored geometry with a fresh colour fade.
         rt.update(at: t) { mode, _ in mode = .largeDrop }
-        t += 1.0 / 60.0
-        _ = rt.frame(at: t)
-        #expect(rt.presentedPose("box")!.shadows[0].y == 20)
-        #expect(!rt.isAnimating)
+        step()
+        step()
+        let added = try #require(rt.presentedPose("box")?.shadows.first)
+        #expect(added.y == 20)
+        #expect(added.color.a > 0 && added.color.a < moving.color.a)
+        #expect(rt.isAnimating)
 
-        // Flipping Shadow.inset from drop shadow to inset snaps immediately instead of morphing 20 -> 24
         rt.update(at: t) { mode, _ in mode = .insetLarge }
-        t += 1.0 / 60.0
-        _ = rt.frame(at: t)
-        #expect(rt.presentedPose("box")!.shadows[0].inset == true)
-        #expect(rt.presentedPose("box")!.shadows[0].y == 24)
+        step()
+        let replacement = try #require(rt.presentedPose("box")?.shadows.first)
+        #expect(replacement.inset && replacement.y == 24)
+        #expect(abs(replacement.color.a - 0.3) < 0.001)
         #expect(!rt.isAnimating)
     }
 

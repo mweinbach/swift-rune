@@ -84,7 +84,8 @@ int32_t rune_notify_win_identity(const wchar_t *id, const wchar_t *name, const w
         swprintf_s(app_key, 192, L"%ls%ls", app_key_prefix, id);
         const wchar_t *display_name = name && *name ? name : id;
         HRESULT status = write_value(HKEY_CURRENT_USER, app_key, L"DisplayName", display_name);
-        if (SUCCEEDED(status)) status = write_value(HKEY_CURRENT_USER, app_key, L"IconUri", icon && *icon ? icon : NULL);
+        /* An installer may already have supplied an icon for this AUMID. */
+        if (SUCCEEDED(status) && icon && *icon) status = write_value(HKEY_CURRENT_USER, app_key, L"IconUri", icon);
         if (SUCCEEDED(status) && scheme && *scheme) status = register_scheme(scheme, display_name);
         if (FAILED(status)) return status;
     }

@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune WebGPU grading and external video</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import {RuneWebGrade} from '../../Sources/Rune/Resources/Web/rune-web-grade.mjs';
+
+const result = document.querySelector('#result');
+let device;
+try {
+    const adapter = await navigator.gpu.requestAdapter();
+    device = await adapter.requestDevice();
+    device.pushErrorScope('validation');
+    const runner = await RuneWebGrade.create(device);
+    const size = [8, 8], format = 'rgba8unorm';
+    const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
+    const texture = device.createTexture({size, format, usage});
+    const output = texture.createView();
+    const input = value => {
+        const t = device.createTexture({size, format, usage});
+        const bytes = new Uint8Array(256).fill(value);
+        for (let i = 3; i < bytes.length; i += 4) bytes[i] = 255;
+        device.queue.writeTexture({texture: t}, bytes, {bytesPerRow: 32}, size);
+        return {view: t.createView()};
+    };
+    async function expectColor(reference, tolerance) {
+        const buffer = device.createBuffer({size: 8 * 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+        const commands = device.createCommandEncoder();
+        commands.copyTextureToBuffer({texture}, {buffer, bytesPerRow: 256}, size);
+        device.queue.submit([commands.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const bytes = new Uint8Array(buffer.getMappedRange());
+        try {
+            for (let y = 0; y < 8; ++y) for (let x = 0; x < 8; ++x) for (let c = 0; c < 4; ++c) {
+                const index = y * 256 + x * 4 + c;
+                if (Math.abs(bytes[index] - reference[c]) > tolerance) {
+                    throw Error('Unexpected grade component at ' + index + ', got ' + bytes[index] + ', expected ' + reference[c]);
+                }
+            }
+        } finally { buffer.unmap(); buffer.destroy(); }
+    }
+    // Swift WebGradePacket fixture. Exposure doubles 64/255, CDL adds
+    // 0.1 red, the wipe blends 50% gray, two identity LUTs preserve the
+    // result, then a custom pass halves it and adds 0.1 red.
+    const packet = await (await fetch('./grade-packet.json')).json();
+    const resources = {primary: input(64), secondary: input(128), output, outputFormat: format};
+    const first = runner.run(packet, resources);
+    await expectColor([96, 64, 64, 255], 1);
+    packet.luts = {};
+    const second = runner.run(packet, resources);
+    await expectColor([96, 64, 64, 255], 1);
+    if (first.passesExecuted !== 8 || second.pipelineStats.compiles !== first.pipelineStats.compiles ||
+        second.poolStats.cacheHits !== 2 || runner.cachedLUTCount !== 1) throw Error('Unexpected grading cache behavior');
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 8;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ff0000';
+    ctx.fillRect(0, 0, 8, 8);
+    const frame = new VideoFrame(canvas, {timestamp: 0});
+    try {
+        const identity = {version: 1, width: 8, height: 8, bypassed: true, usesSecondary: false,
+            passes: [{entry: 'fs_external', uniforms: Array(20).fill(0)}]};
+        runner.runExternalSingleTurn(identity, {primary: frame, output, outputFormat: format});
+        await expectColor([255, 0, 0, 255], 3);
+    } finally { frame.close(); }
+    const validation = await device.popErrorScope();
+    if (validation) throw Error(validation.message);
+    result.textContent = 'PASS ' + JSON.stringify(second);
+} catch (error) {
+    const validation = await device?.popErrorScope().catch(() => null);
+    result.textContent = 'FAIL ' + (error.stack ?? error.message) + (validation ? '\n' + validation.message : '');
+} finally { device?.destroy(); }
+</script>

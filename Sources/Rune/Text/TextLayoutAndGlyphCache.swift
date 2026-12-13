@@ -68,6 +68,9 @@ public struct TextRasterWindow: Hashable, Sendable {
 
     /// Search the measured line boxes; glyph masks are requested only for candidate lines.
     internal func lines(in layout: ShapedText) -> Range<Int> {
+        // Y coordinates restart in each column, so this one-dimensional
+        // search can only cull single-column layouts.
+        if layout.columns != nil { return 0..<layout.lineCount }
         let start = Self.firstLineInBand(in: layout, bandStart: lowerY)
         var lo = start
         var hi = layout.lineCount
@@ -192,12 +195,15 @@ extension TextSpan {
 
 /// Foreground spans are ordered in logical UTF-8 coordinates. The glyph order can be visual (RTL).
 /// Backed by `SpanMap<Color>` for O(N log N) flattening of overlapping ranges and O(log N) / O(1) cursor lookup.
-struct TextSpanInkMap: Sendable {
-    private var map: SpanMap<Color>
+enum TextSpanInkMap: Sendable {
+    case full(SpanMap<Color>)
+    /// A proven, disjoint array can be read directly from the producer's
+    /// buffer. Avoid creating a table of layout spans for a paint-only edit.
+    case compact([ColorSpan])
 
     init(_ spans: [TextSpan]?) {
         guard let spans else {
-            self.map = SpanMap()
+            self = .full(SpanMap())
             return
         }
         var items: [(Range<Int>, Color)] = []
@@ -207,21 +213,68 @@ struct TextSpanInkMap: Sendable {
             if let color = span.color, end > byte { items.append((byte..<end, color)) }
             byte = end
         }
-        self.map = SpanMap(items)
+        self = .full(SpanMap(items))
     }
 
     /// Initializes directly from arbitrary (possibly overlapping) UTF-8 byte ranges; later spans win (`04ec41897`).
     init(ranges: [(Range<Int>, Color)]) {
-        self.map = SpanMap(ranges)
+        self = .full(SpanMap(ranges))
     }
 
-    var isEmpty: Bool { map.isEmpty }
+    var isEmpty: Bool {
+        switch self {
+        case .full(let map): map.isEmpty
+        case .compact(let colors): colors.isEmpty
+        }
+    }
+
+    /// Fingerprint only ink that paints this paragraph. An adjacent recolor or
+    /// appended text must leave settled lines eligible for replay.
+    func colors(in bytes: Range<Int>) -> [SpanMap<Color>.Entry] {
+        guard !isEmpty, !bytes.isEmpty else { return [] }
+        var result: [SpanMap<Color>.Entry] = []
+        let entries: [SpanMap<Color>.Entry]
+        switch self {
+        case .full(let map):
+            entries = map.entries
+        case .compact(let colors):
+            for run in colors[colors.colorIndex(at: bytes.lowerBound)...] {
+                guard run.start < bytes.upperBound else { break }
+                result.append(.init(start: max(run.start, bytes.lowerBound), end: min(run.end, bytes.upperBound),
+                                    value: run.color))
+            }
+            return result
+        }
+        var index = partitionPoint(entries) { $0.end <= bytes.lowerBound }
+        while index < entries.count, entries[index].start < bytes.upperBound {
+            let run = entries[index]
+            result.append(.init(start: max(run.start, bytes.lowerBound), end: min(run.end, bytes.upperBound),
+                                value: run.value))
+            index += 1
+        }
+        return result
+    }
 
     #if os(Linux)
     /// Native coverage can stay in its measured tiles when the entire row has one foreground.
     func varies(in bytes: Range<Int>) -> Bool {
         guard !bytes.isEmpty else { return false }
-        let entries = map.entries
+        let entries: [SpanMap<Color>.Entry]
+        switch self {
+        case .full(let map):
+            entries = map.entries
+        case .compact(let colors):
+            var i = colors.colorIndex(at: bytes.lowerBound)
+            guard i < colors.count else { return false }
+            if colors[i].start > bytes.lowerBound { return colors[i].start < bytes.upperBound }
+            while colors[i].end < bytes.upperBound {
+                let next = i + 1
+                guard next < colors.count, colors[next].start == colors[i].end,
+                      colors[next].color == colors[i].color else { return true }
+                i = next
+            }
+            return false
+        }
         var lo = 0, hi = entries.count
         while lo < hi {
             let mid = lo + (hi - lo) / 2
@@ -244,9 +297,17 @@ struct TextSpanInkMap: Sendable {
 
     func drawn(in cut: TextElision) -> Self {
         var clipped: [(Range<Int>, Color)] = []
-        for entry in map.entries {
-            let bytes = cut.mark(entry.range.lowerBound, entry.range.upperBound, isLink: false)
-            if !bytes.isEmpty { clipped.append((bytes, entry.value)) }
+        switch self {
+        case .full(let map):
+            for entry in map.entries {
+                let bytes = cut.mark(entry.start, entry.end, isLink: false)
+                if !bytes.isEmpty { clipped.append((bytes, entry.value)) }
+            }
+        case .compact(let colors):
+            for entry in colors {
+                let bytes = cut.mark(entry.start, entry.end, isLink: false)
+                if !bytes.isEmpty { clipped.append((bytes, entry.color)) }
+            }
         }
         return Self(ranges: clipped)
     }
@@ -257,31 +318,26 @@ extension TextElision {
     /// (`crates/rune/src/runtime/commit/text_layout.rs::Elision::inline_boxes_into`, commit `eeb2a18f3`).
     ///
     /// When `head == tail < contentLength` (empty cut before end of content, e.g. head/middle elision),
-    /// boxes at or past `tail` shift past the 3-byte ellipsis (`afterEllipsis`), while an end-of-text
+    /// boxes at or past `tail` shift past the marker (`afterEllipsis`), while an end-of-text
     /// box at `head == tail == contentLength` stays at `contentLength` before the ellipsis.
     public func inlineBoxesInto(_ boxes: [InlineBoxRun], contentLength: Int, into out: inout [InlineBoxRun]) {
         out.removeAll(keepingCapacity: true)
         guard !boxes.isEmpty else { return }
         out.reserveCapacity(boxes.count)
-        let after = afterEllipsis
         for b in boxes {
-            let at = b.offset
-            let mapped: Int?
-            if at < head {
-                mapped = at
-            } else if at > tail {
-                mapped = after + (at - tail)
-            } else if at == tail && tail < contentLength {
-                mapped = after
-            } else if head == tail && at == contentLength {
-                mapped = at
-            } else {
-                mapped = nil
-            }
-            if let mapped {
+            if let mapped = inlineOffset(b.offset, contentLength: contentLength) {
                 out.append(InlineBoxRun(offset: mapped, box: b.box))
             }
         }
+    }
+
+    /// Project one ordinal without losing the identity of its sibling boxes.
+    internal func inlineOffset(_ at: Int, contentLength: Int) -> Int? {
+        if at < head { return at }
+        if at > tail { return afterEllipsis + (at - tail) }
+        if at == tail && tail < contentLength { return afterEllipsis }
+        if head == tail && at == contentLength { return at }
+        return nil
     }
 
     /// Convenience returning remapped inline boxes (`Elision::inline_boxes`).
@@ -381,6 +437,9 @@ extension TextElision {
         let utf8 = content.utf8
         let lo = min(max(0, start), utf8.count)
         let hi = min(max(lo, end), utf8.count)
+        #if DEBUG
+        BoundedElision.probes?.recordCut(hi - lo)
+        #endif
         let sIdx = utf8.index(utf8.startIndex, offsetBy: lo)
         let eIdx = utf8.index(utf8.startIndex, offsetBy: hi)
         let raw = graphemeByteBounds(in: content[sIdx..<eIdx], baseOffset: lo)
@@ -434,11 +493,28 @@ extension TextElision {
 extension TextSpanInkMap {
 
     func color(at byte: Int) -> Color? {
-        map.value(at: byte)
+        switch self {
+        case .full(let map): return map.value(at: byte)
+        case .compact(let colors):
+            let i = colors.colorIndex(at: byte)
+            return i < colors.count && colors[i].start <= byte ? colors[i].color : nil
+        }
     }
 
     func color(at byte: Int, cursor: inout Int) -> Color? {
-        map.value(at: byte, cursor: &cursor)
+        switch self {
+        case .full(let map): return map.value(at: byte, cursor: &cursor)
+        case .compact(let colors):
+            if cursor < 0 || cursor > colors.count || (cursor > 0 && colors[cursor - 1].end > byte) {
+                cursor = colors.colorIndex(at: byte)
+            } else if cursor < colors.count && colors[cursor].end <= byte {
+                cursor += 1
+                if cursor < colors.count && colors[cursor].end <= byte {
+                    cursor = colors.colorIndex(at: byte)
+                }
+            }
+            return cursor < colors.count && colors[cursor].start <= byte ? colors[cursor].color : nil
+        }
     }
 }
 
@@ -462,7 +538,7 @@ extension ShapedText {
     func foregroundMasksAreResident(in atlas: GlyphAtlas) -> Bool {
         #if os(Linux)
         guard let owned = desktopRestingText?.ownedPages else { return true }
-        return atlas.retainPages(owned.pages, since: owned.resets)
+        return atlas.retainPages(owned.pages, since: owned.resets, glyphs: glyphs)
         #else
         return scopedInkBucket == nil || glyphPlacementsAreResident(in: atlas)
         #endif
@@ -528,9 +604,30 @@ extension ShapedText {
     }
 }
 
+/// Preserve the exact constraint for hashing while retaining Swift's public
+/// half-point accessors and their unbounded (-1) and invalid (.min) sentinels.
+private struct TextConstraint: Hashable, Sendable {
+    var bits: UInt32?
+
+    init(_ width: Float?) { bits = width?.bitPattern }
+
+    var halfPoints: Int {
+        get {
+            guard let bits else { return -1 }
+            let width = Float(bitPattern: bits)
+            guard width >= 0 else { return .min }
+            return Int(exactly: (width * 2).rounded()) ?? .min
+        }
+        set {
+            bits = newValue == -1 ? nil : (Float(newValue) / 2).bitPattern
+        }
+    }
+}
+
 /// Key identifying the font/shaping attributes of a text run independent of wrap width (`text::ShapeKey`).
 public struct TextShapeKey: Hashable, Sendable {
     private var textKey: TextUTF8Key
+    internal var utf8Source: TextUTF8Key { textKey }
     public var authText: String {
         get { textKey.source }
         set { textKey = TextUTF8Key(newValue) }
@@ -574,7 +671,7 @@ public struct TextShapeKey: Hashable, Sendable {
 
     private var attributes: Attributes
     public var spans: [TextSpan]? {
-        _read { yield attributes.spans }
+        get { attributes.spans }
         set { attributes = Attributes(newValue, pills, style) }
     }
     var layoutSpans: [TextSpan]? { attributes.layoutSpans }
@@ -596,23 +693,30 @@ public struct TextShapeKey: Hashable, Sendable {
     }
 
     public var pills: [PillChip] {
-        _read { yield attributes.pills }
+        get { attributes.pills }
         set { attributes = Attributes(spans, newValue, style) }
     }
     public var style: TextStyle {
-        _read { yield attributes.style }
+        get { attributes.style }
         set { attributes = Attributes(spans, pills, newValue) }
     }
-    private let inheritedSmoothing: FontSmoothing
+    private var inheritedSmoothing: FontSmoothing
     private var scaleBits: UInt32
     public var scale100: Int {
-        get { Int((Float(bitPattern: scaleBits) * 100).rounded()) }
+        get { Int(exactly: (Float(bitPattern: scaleBits) * 100).rounded()) ?? 100 }
         set { scaleBits = (Float(newValue) / 100).bitPattern }
     }
     public var fontEpoch: UInt64
     public var languageTag: String?
-    public var ellipsisMaxWKey: Int
-    /// An idle measurement can keep a second line break without replacing a mounted width.
+    private var ellipsisConstraint: TextConstraint
+    public var ellipsisMaxWKey: Int {
+        // The public shape accessor has always treated invalid widths as
+        // unbounded. The replay key separately rejects them via Int.min.
+        get { max(-1, ellipsisConstraint.halfPoints) }
+        set { ellipsisConstraint.halfPoints = newValue }
+    }
+    /// An idle measurement or repeat max-content probe can keep another
+    /// line break without replacing the mounted width.
     private var preparedWidth: UInt32?
     internal func prepared(at width: Float?) -> Self {
         var key = self
@@ -665,17 +769,52 @@ public struct TextShapeKey: Hashable, Sendable {
         self.scaleBits = max(1.0, pixelScale).bitPattern
         self.fontEpoch = fontEpoch
         self.languageTag = languageTag
-        self.ellipsisMaxWKey = (style.wrap == .ellipsis)
-            ? (maxWidth.map { Int(($0 * 2.0).rounded()) } ?? -1)
-            : -1
+        self.ellipsisConstraint = TextConstraint(style.wrap == .ellipsis ? maxWidth : nil)
         self.pretty = Self.layoutPretty(pretty, style: style)
     }
 
+    /// Reuse an immutable label's UTF-8 and attribute fingerprints after a
+    /// memo moves to another window, DPI or language. Never trust a caller's
+    /// post-build edits or a different inherited text direction.
+    internal func rebound(
+        text: String, style: TextStyle, spans: [TextSpan]?, pills: [PillChip],
+        scale: Float, epoch: UInt64, language: String?, pretty: Bool, smoothing: FontSmoothing
+    ) -> Self? {
+        guard TextUTF8Key.equalBytes(text, authText), style == self.style,
+              spans == self.spans, pills == self.pills else { return nil }
+        var key = self
+        key.scaleBits = max(1, scale).bitPattern
+        key.fontEpoch = epoch
+        key.languageTag = language
+        key.pretty = Self.layoutPretty(pretty, style: style)
+        key.inheritedSmoothing = style.fontSmoothing == .systemDefault ? smoothing : .systemDefault
+        return key
+    }
+
     /// Keep the authored style on the layout while including its actual mask rasterizer in the cache key.
+    /// Horizontal offsets and per-line wrapping affect line breaking only.
+    /// Share the prepared run across those variants, while preserving distinct
+    /// keys for measured, painted and accessibility layouts.
+    var preparationKey: Self {
+        guard !style.lineLayouts.isEmpty || style.textIndent != 0 else { return self }
+        var copy = self
+        var base = style
+        base.lineLayouts = []
+        base.textIndent = 0
+        copy.style = base
+        return copy
+    }
+
     var rasterStyle: TextStyle {
         var result = style
         if result.fontSmoothing == .systemDefault { result.fontSmoothing = inheritedSmoothing }
         return result
+    }
+
+    /// A mounted key is width independent, but its runs and advances are
+    /// shaped at one exact scale. Rounded atlas bins cannot establish reuse.
+    func usesScale(_ scale: Float) -> Bool {
+        scaleBits == max(1, scale).bitPattern
     }
 
     func usesSmoothing(_ mode: FontSmoothing) -> Bool {
@@ -688,7 +827,7 @@ public struct TextShapeKey: Hashable, Sendable {
     /// retained layout keeps its pretty setting across `text_rebreak` width changes; a `nil`
     /// width never wraps, so `pretty` is inert there.
     public static func layoutPretty(_ pretty: Bool, style: TextStyle) -> Bool {
-        pretty
+        (style.pretty ?? pretty)
             && style.wrap == .wrap
             && style.align != .justified
             && style.maxLines == 0
@@ -811,9 +950,6 @@ internal final class TextPreparedShape: @unchecked Sendable {
     #endif
 }
 
-/// Identifies the ordinary layout slots owned by a single text cache between clears.
-internal final class TextLayoutCacheIdentity: Sendable {}
-
 /// Reference-counted laid-out text box that supports CoW re-breaking when uniquely owned
 /// (`Rc<TextLayoutBox>` + `Rc::make_mut` parity for `text_rebreak`).
 public final class TextLayoutBox: @unchecked Sendable {
@@ -824,8 +960,11 @@ public final class TextLayoutBox: @unchecked Sendable {
     public let style: TextStyle
     public let pixelScale: Float
     public var maxWidth: Float?
+    /// A run cache may outlive a paint or scroll, but never a re-shape.
+    internal private(set) var shapeRevision: UInt64 = 0
     public var shaped: ShapedText {
         didSet {
+            shapeRevision &+= 1
             recentPaint = nil
             #if os(WASI) && RUNE_BROWSER_TEXT
             browserPaint = nil
@@ -914,6 +1053,37 @@ public final class TextLayoutBox: @unchecked Sendable {
     }
 
     /// Keeps the original native layout alive while a mounted label presents its own syntax colors.
+    /// Eligibility for rune-text's fast path from max-content to a definite
+    /// line. The margin is a 26.6 pixel unit, so barely-fitting text rebreaks.
+    internal func fitsOnOneLine(_ width: Float) -> Bool {
+        guard style.wrap == .wrap, style.maxLines == 0, style.align == .leading,
+              !shapeKey.pretty, !style.hasBlockInsets, style.hangingIndent.isNone,
+              style.inlineBoxSpacers.isEmpty, style.spanBoxSpacers.isEmpty, style.noWrapRanges.isEmpty,
+              pills.isEmpty, !shaped.primaryIsRTL, shaped.lineCount == 1,
+              shaped.lineOriginXPt(at: 0) == 0,
+              shaped.lineUTF8Range(at: 0) == 0..<authText.utf8.count,
+              !authText.utf8.contains(10), !authText.utf8.contains(13),
+              !TotalFit.eligible(authText, style: style) else { return false }
+        let advance = max(shaped.size.x * pixelScale, shaped.lineAdvancesPx.first?.widthPx ?? 0)
+        return advance.isFinite && advance >= 0 && width * pixelScale >= advance + 1 / 64
+    }
+
+    /// Adopt the new geometry of an exclusively owned cache entry. The
+    /// shape key, style and source stay identical across line breaks.
+    internal func replacePortableBreak(with replacement: TextLayoutBox) {
+        maxWidth = replacement.maxWidth
+        shaped = replacement.shaped
+        hasGlyphs = replacement.hasGlyphs
+        desktopAtlasResets = replacement.desktopAtlasResets
+        desktopPages = replacement.desktopPages
+        preparedRunCells = nil
+        windowPaint = nil
+        rasterWindow = replacement.rasterWindow
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        desktopRasterLayout = replacement.desktopRasterLayout
+        #endif
+    }
+
     private var spanInkGeometry: TextLayoutBox?
     private(set) var spanInks = TextSpanInkMap(nil)
     /// Keep the most recent glyph colors when its caller releases the box between frames.
@@ -1048,7 +1218,11 @@ public struct GlyphReplayKey: Hashable, Sendable {
     }
     private var inkSpans: GlyphPaintSpans
     private var scopedInkBucket: UInt8?
-    public var maxWidthHalfPt: Int
+    private var widthConstraint: TextConstraint
+    public var maxWidthHalfPt: Int {
+        get { widthConstraint.halfPoints }
+        set { widthConstraint.halfPoints = newValue }
+    }
     public var glideBinX: UInt8
     public var glideBinY: UInt8
 
@@ -1070,202 +1244,16 @@ public struct GlyphReplayKey: Hashable, Sendable {
         self.scopedInkBucket = scopedInkBucket
         self.shapeKey = shapeKey
         self.inkSpans = GlyphPaintSpans(spans)
-        self.maxWidthHalfPt = maxWidth.map { Int(($0 * 2.0).rounded()) } ?? -1
-        if glidePx == .zero {
-            self.glideBinX = 0
-            self.glideBinY = 0
-        } else {
-            let qx = Int((glidePx.x * 4.0).rounded())
-            let qy = Int((glidePx.y * 4.0).rounded())
-            self.glideBinX = UInt8(truncatingIfNeeded: ((qx % 4) + 4) % 4)
-            self.glideBinY = UInt8(truncatingIfNeeded: ((qy % 4) + 4) % 4)
+        // Invalid or unrepresentable positions can still be drawn uncached.
+        // Never alias them to an unbounded width or a valid pen phase.
+        self.widthConstraint = TextConstraint(maxWidth)
+        func phase(_ value: Float) -> UInt8 {
+            guard let q = Int(exactly: (value * 4).rounded()) else { return .max }
+            return UInt8(truncatingIfNeeded: q) & 3
         }
-    }
-}
-
-/// Bounded flattened glyph cache supporting O(1) viewport-band line slicing (`glyph_cache.rs`).
-public final class GlyphReplayCache: @unchecked Sendable {
-    public static let maxBytes: Int = 8 << 20
-    public static let maxEntries: Int = 4096
-    public static let entryBytes: Int = 2 << 20
-
-    private struct Entry {
-        var glyphs: [PositionedGlyph]
-        var lineGlyphRanges: [Range<Int>]
-        var lineHeight: Float
-        var estimatedBytes: Int
-        var lastUsedFrame: UInt64
+        self.glideBinX = glidePx.x == 0 ? 0 : phase(glidePx.x)
+        self.glideBinY = glidePx.y == 0 ? 0 : phase(glidePx.y)
     }
 
-    private let lock = NSLock()
-    private var entries: [GlyphReplayKey: Entry] = [:]
-    private var frameSeq: UInt64 = 0
-    private var atlasResets: UInt64 = 0
-    private var _flattened: Int = 0
-    private var _totalBytes: Int = 0
-
-    public init() {}
-
-    /// Total number of glyph flattening passes cached since creation (`GlyphCache::flattened`).
-    public var flattened: Int {
-        lock.withLock { _flattened }
-    }
-
-    /// Number of currently cached layout glyph entries (`GlyphCache::len`).
-    public var len: Int {
-        lock.withLock { entries.count }
-    }
-
-    public var totalBytes: Int {
-        lock.withLock { _totalBytes }
-    }
-
-    public func beginFrame() {
-        lock.lock()
-        frameSeq &+= 1
-        lock.unlock()
-    }
-
-    public func forget(_ key: GlyphReplayKey) {
-        lock.lock()
-        if let removed = entries.removeValue(forKey: key) {
-            _totalBytes = max(0, _totalBytes - removed.estimatedBytes)
-        }
-        lock.unlock()
-    }
-
-    public func forget(shapeKey: TextShapeKey) {
-        lock.lock()
-        let doomed = entries.keys.filter { $0.shapeKey == shapeKey }
-        for k in doomed {
-            if let removed = entries.removeValue(forKey: k) {
-                _totalBytes = max(0, _totalBytes - removed.estimatedBytes)
-            }
-        }
-        lock.unlock()
-    }
-
-    public func clear() {
-        lock.lock()
-        entries.removeAll(keepingCapacity: true)
-        _totalBytes = 0
-        lock.unlock()
-    }
-
-    /// Returns positioned glyphs whose lines overlap `[bandTopPt, bandBottomPt]` in local points.
-    /// Builds and caches the flattened glyph stream once when `keep == .cached` and size <= `entryBytes`.
-    /// `.owned` (a gliding layout whose glyphs carry this frame's sub-pixel glide) and `.secret` are never cached.
-    public func glyphsInBandCached(
-        key: GlyphReplayKey,
-        keep: TextKeep,
-        bandTopPt: Float,
-        bandBottomPt: Float,
-        build: () -> (glyphs: [PositionedGlyph], lineGlyphRanges: [Range<Int>], lineHeight: Float)
-    ) -> ArraySlice<PositionedGlyph> {
-        glyphsInBandCached(key: key, keep: keep, bandTopPt: bandTopPt, bandBottomPt: bandBottomPt,
-                           sinceAtlasResets: nil, build: build)
-    }
-
-    internal func glyphsInBandCached(
-        key: GlyphReplayKey,
-        keep: TextKeep,
-        bandTopPt: Float,
-        bandBottomPt: Float,
-        sinceAtlasResets resets: UInt64?,
-        build: () -> (glyphs: [PositionedGlyph], lineGlyphRanges: [Range<Int>], lineHeight: Float)
-    ) -> ArraySlice<PositionedGlyph> {
-        guard keep == .cached else {
-            let built = build()
-            return Self.sliceInBand(
-                glyphs: built.glyphs,
-                lineGlyphRanges: built.lineGlyphRanges,
-                lineHeight: built.lineHeight,
-                bandTopPt: bandTopPt,
-                bandBottomPt: bandBottomPt
-            )
-        }
-
-        lock.lock()
-        let generation = resets ?? atlasResets
-        if generation > atlasResets {
-            // The atlas can recycle a page between two draws of the same shape.
-            entries.removeAll(keepingCapacity: true)
-            _totalBytes = 0
-            atlasResets = generation
-        }
-        if generation == atlasResets, var hit = entries[key] {
-            hit.lastUsedFrame = frameSeq
-            entries[key] = hit
-            lock.unlock()
-            return Self.sliceInBand(
-                glyphs: hit.glyphs,
-                lineGlyphRanges: hit.lineGlyphRanges,
-                lineHeight: hit.lineHeight,
-                bandTopPt: bandTopPt,
-                bandBottomPt: bandBottomPt
-            )
-        }
-        lock.unlock()
-
-        let built = build()
-        let bytes = built.glyphs.count * MemoryLayout<PositionedGlyph>.stride
-            + built.lineGlyphRanges.count * MemoryLayout<Range<Int>>.stride
-
-        if bytes <= Self.entryBytes {
-            lock.lock()
-            if generation == atlasResets, entries[key] == nil {
-                while (entries.count >= Self.maxEntries || _totalBytes + bytes > Self.maxBytes),
-                      let oldest = entries.min(by: { $0.value.lastUsedFrame < $1.value.lastUsedFrame })?.key {
-                    if let removed = entries.removeValue(forKey: oldest) {
-                        _totalBytes = max(0, _totalBytes - removed.estimatedBytes)
-                    }
-                }
-                entries[key] = Entry(
-                    glyphs: built.glyphs,
-                    lineGlyphRanges: built.lineGlyphRanges,
-                    lineHeight: built.lineHeight,
-                    estimatedBytes: bytes,
-                    lastUsedFrame: frameSeq
-                )
-                _totalBytes += bytes
-                _flattened += 1
-            }
-            lock.unlock()
-        }
-
-        return Self.sliceInBand(
-            glyphs: built.glyphs,
-            lineGlyphRanges: built.lineGlyphRanges,
-            lineHeight: built.lineHeight,
-            bandTopPt: bandTopPt,
-            bandBottomPt: bandBottomPt
-        )
-    }
-
-    private static func sliceInBand(
-        glyphs: [PositionedGlyph],
-        lineGlyphRanges: [Range<Int>],
-        lineHeight: Float,
-        bandTopPt: Float,
-        bandBottomPt: Float
-    ) -> ArraySlice<PositionedGlyph> {
-        guard !glyphs.isEmpty else { return [] }
-        let nLines = lineGlyphRanges.count
-        guard nLines > 0, lineHeight > 0 else {
-            return glyphs[...]
-        }
-        if bandBottomPt <= 0 {
-            return []
-        }
-        let totalH = Float(nLines) * lineHeight
-        if bandTopPt >= totalH {
-            return []
-        }
-        let lo = max(0, min(nLines, Int(floorf(max(0, bandTopPt) / lineHeight))))
-        let hi = max(lo, min(nLines, Int(ceilf(min(totalH, bandBottomPt) / lineHeight))))
-        guard lo < hi else { return [] }
-        let startIdx = max(0, min(glyphs.count, lineGlyphRanges[lo].lowerBound))
-        let endIdx = max(startIdx, min(glyphs.count, lineGlyphRanges[hi - 1].upperBound))
-        return glyphs[startIdx..<endIdx]
-    }
+    internal var supportsReplay: Bool { maxWidthHalfPt >= -1 && glideBinX < 4 && glideBinY < 4 }
 }

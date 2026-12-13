@@ -5,6 +5,7 @@
 <canvas></canvas><pre id="result">Loading the Swift spelling fixture…</pre>
 <script type="module">
 import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { decodeWireFrame } from '../../Sources/Rune/Resources/Web/rune-web-wasm-worker.mjs';
 import { verifyAppMenu } from './popup-actions.mjs';
 import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
 
@@ -15,6 +16,8 @@ const reader = sample.getContext('2d', { willReadFrequently: true });
 const reports = [], requests = [], warnings = [];
 let presentedField;
 const originalFetch = globalThis.fetch, originalWarn = console.warn;
+const post = Worker.prototype.postMessage;
+const transferred = new Set();
 const nextFrame = () => new Promise(requestAnimationFrame);
 const check = (condition, message) => { if (!condition) throw Error(message); };
 async function until(test, description) {
@@ -72,6 +75,17 @@ async function chooseFromMenu(band, id, title) {
 }
 let release, app;
 try {
+    // Exercise the real worker. The synchronous fallback can produce the same
+    // spelling results even if the browser never starts a worker.
+    Worker.prototype.postMessage = function (message, ...args) {
+        let op;
+        if (message?.kind === 'req' && message.frame instanceof ArrayBuffer) {
+            const request = decodeWireFrame(new Uint8Array(message.frame));
+            if (request.ok) op = request.payload[0];
+        }
+        post.call(this, message, ...args);
+        if (op && message.frame.byteLength === 0) transferred.add(op);
+    };
     const gate = new Promise(resolve => { release = resolve; });
     globalThis.fetch = async (input, ...args) => {
         const url = new URL(input.url ?? input, location.href);
@@ -120,8 +134,17 @@ try {
     check(equal([...requests].sort(), ['de.aff', 'de.dic', 'en-US.aff', 'en-US.dic', 'fr.aff', 'fr.dic']),
         'A dictionary was fetched repeatedly: ' + requests);
     check(warnings.some(w => w.includes('fr')), 'Unavailable French dictionary was not reported');
+    const loadDictionary = 1, checkWords = 3, addWord = 5;
+    await until(() => [loadDictionary, checkWords, addWord].every(op => transferred.has(op)),
+        'Expected dictionary loading, checking and learning on the spelling worker');
     await verifyAppMenu(canvas, result, reports, until);
-    result.textContent = 'PASS ' + JSON.stringify({ renderer: app.renderer, requests, ranges: expectedRanges, suggestion: 'the', learned: 'züber', bands });
+    result.textContent = 'PASS ' + JSON.stringify({ renderer: app.renderer, workerOps: [...transferred], requests, ranges: expectedRanges, suggestion: 'the', learned: 'züber', bands });
 } catch (error) { result.textContent = 'FAIL ' + error.stack; }
-finally { release?.(); app?.dispose(); globalThis.fetch = originalFetch; console.warn = originalWarn; }
+finally {
+    Worker.prototype.postMessage = post;
+    release?.();
+    app?.dispose();
+    globalThis.fetch = originalFetch;
+    console.warn = originalWarn;
+}
 </script>

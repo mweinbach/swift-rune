@@ -18373,9 +18373,11 @@ ABAAAAQZBBkAAgQdBB0AAwQjBCMABAQlBDEABQAAAAEAAAAAAAAAKAAAAAJkbG5nAAAAKAAAAApzbG5n
 eXJsTGF0biwgQ3lybAAAAAEAAAAA
 """
 
+    static let monoMediumFont = Data(base64Encoded: ibmPlexMonoMediumBase64, options: .ignoreUnknownCharacters)!
+
     static let fonts: [Data] = [
         Data(base64Encoded: interVariableBase64, options: .ignoreUnknownCharacters)!,
         Data(base64Encoded: ibmPlexMonoRegularBase64, options: .ignoreUnknownCharacters)!,
-        Data(base64Encoded: ibmPlexMonoMediumBase64, options: .ignoreUnknownCharacters)!,
+        monoMediumFont,
     ]
 }

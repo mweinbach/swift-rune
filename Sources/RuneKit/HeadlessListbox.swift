@@ -1,11 +1,10 @@
 import Foundation
 import Rune
 
-// Port of `crates/rune-kit/src/headless/listbox.rs` (upstream `1dcbb2c30`): composable headless
-// `Listbox` and `Menu` primitives with full ARIA roles, disabled-aware roving keyboard navigation,
-// type-ahead, and render-prop / slot-based custom visuals.
-
 extension Headless {
+    public typealias StrHandler = EventHandler<String, Void>
+    public typealias ItemHandler = PairEventHandler<Int, String, Void>
+
     /// State passed to a `Listbox.renderItem` or `Menu.renderItem` render callback
     /// (`headless::ListboxItemState`).
     public struct ListboxItemState: Sendable, Hashable {
@@ -37,6 +36,12 @@ extension Headless {
         fileprivate var idValue: String
         fileprivate var labelValue: String
         fileprivate var descriptionText: String?
+        fileprivate var check: (role: ElementRole, value: Bool)?
+        private var popup: HasPopup?
+        private var expanded: Bool?
+        private var shortcut: String?
+        private var help: String?
+        private var controls: String?
         fileprivate var selectedValue: Bool = false
         fileprivate var disabledValue: Bool = false
         fileprivate var visualEl: El<State>?
@@ -71,6 +76,53 @@ extension Headless {
 
         /// Returns this item's accessible label.
         public var label: String { labelValue }
+
+        public func checked(_ checked: Bool) -> Self { with { $0.check = (.menuItemCheckbox, checked) } }
+        public func radio(_ checked: Bool) -> Self { with { $0.check = (.menuItemRadio, checked) } }
+        public func expanded(_ expanded: Bool) -> Self { with { $0.expanded = expanded } }
+        public func hasPopup(_ popup: HasPopup) -> Self { with { $0.popup = popup } }
+        public func shortcut(_ shortcut: String) -> Self { with { $0.shortcut = kitNonblank(shortcut) } }
+        public func help(_ help: String) -> Self { with { $0.help = kitNonblank(help) } }
+        public func controls(_ key: String) -> Self { with { $0.controls = kitNonblank(key) } }
+
+        fileprivate func wire(
+            _ visual: El<State>, role: String, key: String? = nil, index: Int? = nil, count: Int = 0,
+            focusable: Bool = true, active: Bool, emitSelection: Bool = false, preserveBlank: Bool = false
+        ) -> El<State> {
+            var node = check.map { visual.role($0.role) } ?? visual.role(role)
+            if let key { node = node.key(key) }
+            if !preserveBlank || kitNonblank(label) != nil { node = node.label(label) }
+            if let index { node = node.positionInSet(index + 1, size: count) }
+            if focusable { node = node.focusable(!disabledValue) }
+            node = node.disabled(disabledValue).focusSelected(active)
+            if let check { node = node.checked(check.value) }
+            else if emitSelection && (role == "option" || selectedValue) { node = node.checked(selectedValue) }
+            if let shortcut { node = node.shortcutHint(shortcut) }
+            if let help { node = node.help(help) }
+            if let descriptionText { node = node.description(descriptionText) }
+            if let expanded { node = node.expanded(expanded) }
+            if let popup { node = node.hasPopup(popup) }
+            if let controls { node = node.controls(controls) }
+            return node
+        }
+
+        public func buildVirtualOption(_ index: Int, count: Int, active: Bool) -> El<State> {
+            wire(visualEl ?? el(), role: "option", index: index, count: count, focusable: false, active: active)
+        }
+
+        /// Exposes the option’s selected state independently of keyboard focus.
+        public func buildVirtualOptionSelected(_ index: Int, count: Int, active: Bool) -> El<State> {
+            wire(visualEl ?? el(), role: "option", index: index, count: count, focusable: false,
+                 active: active, emitSelection: true)
+        }
+
+        public func buildMenuItem(_ key: String, active: Bool) -> El<State> {
+            wire(visualEl ?? el(), role: "menuitem", key: key, active: active)
+        }
+
+        public func buildMenuItemUnkeyed(active: Bool) -> El<State> {
+            wire(visualEl ?? el(), role: "menuitem", active: active, preserveBlank: true)
+        }
     }
 
     /// Alias for `ListboxItem` when authoring a headless `Menu` (`headless::MenuItem`).
@@ -88,6 +140,11 @@ extension Headless {
         private var wrapValue: Bool = true
         private var spaceActivatesValue: Bool = true
         private var activeIndex: Int?
+        private var activeID: String?
+        private var indexedKeys = false
+        private var groupsFocus = true
+        private var emitsOrientation = true
+        private var activeIDHandler: StrHandler?
         private var itemsValue: [ListboxItem<State>] = []
         private var containerEl: El<State>?
         private var renderItemFn: ((ListboxItemState) -> El<State>)?
@@ -130,7 +187,35 @@ extension Headless {
         public func spaceActivates(_ enabled: Bool) -> Self { with { $0.spaceActivatesValue = enabled } }
 
         /// Sets the currently active (highlighted / focused) item index.
-        public func active(_ index: Int?) -> Self { with { $0.activeIndex = index } }
+        public func active(_ index: Int?) -> Self { with { $0.activeIndex = index; $0.activeID = nil } }
+        public func activeID(_ id: String?) -> Self { with { $0.activeIndex = nil; $0.activeID = id } }
+
+        /// Keep the earlier Swift numeric paths when an integration relies on them.
+        /// The default uses stable item IDs so focus survives insertion and reorder.
+        public func keyItemsByIndex(_ enabled: Bool = true) -> Self { with { $0.indexedKeys = enabled } }
+        public func focusGroup(_ enabled: Bool = true) -> Self { with { $0.groupsFocus = enabled } }
+        public func emitOrientation(_ enabled: Bool) -> Self { with { $0.emitsOrientation = enabled } }
+        public func asMenubar() -> Self {
+            asMenu().with { $0.containerRole = "menubar"; $0.orientationValue = .horizontal }
+        }
+
+        public static func clampActive(
+            _ index: Int?, count: Int, isDisabled: (Int) -> Bool
+        ) -> Int? {
+            guard let index, index >= 0, index < count, !isDisabled(index) else { return nil }
+            return index
+        }
+
+        public func onActiveHandler(_ handler: Notify<Int>) -> Self { onActiveTx(handler.call) }
+        public func onActiveID(_ action: @escaping (inout State, String) -> Void) -> Self {
+            onActiveIDTx { s, id, _ in action(&s, id) }
+        }
+        public func onActiveIDTx(_ action: @escaping (inout State, String, inout Tx) -> Void) -> Self {
+            onActiveIDHandler(StrHandler(action))
+        }
+        public func onActiveIDHandler(_ handler: StrHandler) -> Self { with { $0.activeIDHandler = handler } }
+        public func onChooseHandler(_ handler: ItemHandler) -> Self { onChooseTx(handler.call) }
+        public func onEscapeHandler(_ handler: TxHandler) -> Self { onEscape(handler.call) }
 
         /// Appends one `ListboxItem`.
         public func item(_ item: ListboxItem<State>) -> Self { with { $0.itemsValue.append(item) } }
@@ -176,39 +261,35 @@ extension Headless {
         public func build() -> El<State> {
             let items = itemsValue
             let count = items.count
-            let activeIdx: Int? = activeIndex.flatMap { $0 >= 0 && $0 < count && !items[$0].disabledValue ? $0 : nil }
-                ?? items.firstIndex { $0.selectedValue && !$0.disabledValue }
+            let requested = activeIndex ?? activeID.flatMap { id in items.firstIndex { $0.id == id } }
+            let controlledActive = Self.clampActive(requested, count: count) { items[$0].disabledValue }
+            let activeIdx = controlledActive
+                ?? items.firstIndex { ($0.selectedValue || $0.check?.value == true) && !$0.disabledValue }
                 ?? items.firstIndex { !$0.disabledValue }
-
+            let navMeta = items.enumerated().map { index, item in
+                (id: item.id, label: item.label, disabled: item.disabledValue,
+                 key: "\(key)-item-\(indexedKeys ? String(index) : item.id)")
+            }
             var root: El<State> = containerEl ?? (orientationValue == .horizontal ? row() : col())
-            root = root
-                .key(key)
-                .role(Headless.elementRole(containerRole))
-                .orientation(orientationValue)
-                .focusGroup()
+            root = root.key(key).role(containerRole)
+            if emitsOrientation { root = root.orientation(orientationValue) }
+            if groupsFocus { root = root.focusGroup() }
             if multiselectableValue { root = root.multiselectable(true) }
             if let labelText { root = root.label(labelText) }
-            if let idx = activeIdx { root = root.activeDescendant("\(key)-item-\(idx)") }
+            if let idx = activeIdx { root = root.activeDescendant(navMeta[idx].key) }
 
-            let navMeta: [(id: String, label: String, disabled: Bool)] = items.map {
-                ($0.idValue, $0.labelValue, $0.disabledValue)
-            }
-
-            // Upstream binds the key handler once any state-typed callback is registered.
-            if onActiveFn != nil || onChooseFn != nil || onEscapeFn != nil {
-                let keyPrefix = key
+            if onActiveFn != nil || activeIDHandler != nil || onChooseFn != nil || onEscapeFn != nil
+                || (!items.isEmpty && !key.isEmpty) {
                 let axis: RovingAxis = orientationValue == .horizontal ? .horizontal : .vertical
                 let wrap = wrapValue
                 let spaceActivates = spaceActivatesValue
-                let controlledActive = activeIndex
                 let onActive = onActiveFn
+                let onActiveID = activeIDHandler
                 let onChoose = onChooseFn
                 let onEscape = onEscapeFn
                 root = root.onKey { s, ev, tx in
-                    let prefix = "\(keyPrefix)-item-"
-                    let current = controlledActive ?? tx.focused().flatMap { k -> Int? in
-                        guard k.hasPrefix(prefix) else { return nil }
-                        return Int(k.dropFirst(prefix.count))
+                    let current = controlledActive ?? tx.focused().flatMap { focused in
+                        navMeta.firstIndex { $0.key == focused }
                     }
                     var roving = RovingFocus()
                         .axis(axis)
@@ -224,10 +305,11 @@ extension Headless {
                         isDisabled: { navMeta[$0].disabled }
                     ) {
                     case .moved(let idx):
-                        let itemKey = "\(keyPrefix)-item-\(idx)"
+                        let itemKey = navMeta[idx].key
                         tx.focus(itemKey, focusVisible: true)
                         tx.scrollIntoView(itemKey)
                         onActive?(&s, idx, &tx)
+                        onActiveID?.call(&s, navMeta[idx].id, &tx)
                         return true
                     case .activate(let idx):
                         guard let onChoose else { return false }
@@ -243,8 +325,6 @@ extension Headless {
                 }
             }
 
-            let isOption = itemRole == "option"
-            let itemElementRole = Headless.elementRole(itemRole)
             for (i, item) in items.enumerated() {
                 let isActive = activeIdx == i
                 let visual: El<State> = renderItemFn.map {
@@ -258,24 +338,12 @@ extension Headless {
                     ))
                 } ?? item.visualEl ?? el()
 
-                var rowEl = visual
-                    .key("\(key)-item-\(i)")
-                    .role(itemElementRole)
-                    .label(item.labelValue)
-                    .positionInSet(i + 1, size: count)
-                    .focusable(!item.disabledValue)
-                    .disabled(item.disabledValue)
-                    .focusSelected(isActive)
-                if isOption || item.selectedValue {
-                    rowEl = rowEl.checked(item.selectedValue)
-                }
-                if let desc = item.descriptionText {
-                    rowEl = rowEl.description(desc)
-                }
+                var rowEl = item.wire(visual, role: itemRole, key: navMeta[i].key,
+                                      index: i, count: count, active: isActive, emitSelection: true)
                 if !item.disabledValue, let onChoose = onChooseFn {
                     let id = item.idValue
                     let press: (inout State, inout Tx) -> Void = { s, tx in onChoose(&s, i, id, &tx) }
-                    rowEl = rowEl.onClick(press)
+                    rowEl = rowEl.chainOnPress(press)
                 }
                 root = root.child(rowEl)
             }
@@ -314,6 +382,39 @@ extension Headless {
 
         /// Sets the active menu item index.
         public func active(_ index: Int?) -> Self { with { $0.listbox = $0.listbox.active(index) } }
+        public func activeID(_ id: String?) -> Self { with { $0.listbox = $0.listbox.activeID(id) } }
+        public func emitOrientation(_ enabled: Bool) -> Self { with { $0.listbox = $0.listbox.emitOrientation(enabled) } }
+        public func keyItemsByIndex(_ enabled: Bool = true) -> Self {
+            with { $0.listbox = $0.listbox.keyItemsByIndex(enabled) }
+        }
+
+        public func onActiveTx(_ f: @escaping (inout State, Int, inout Tx) -> Void) -> Self {
+            with { $0.listbox = $0.listbox.onActiveTx(f) }
+        }
+        public func onActiveHandler(_ handler: Notify<Int>) -> Self {
+            with { $0.listbox = $0.listbox.onActiveHandler(handler) }
+        }
+        public func onActiveID(_ f: @escaping (inout State, String) -> Void) -> Self {
+            with { $0.listbox = $0.listbox.onActiveID(f) }
+        }
+        public func onActiveIDTx(_ f: @escaping (inout State, String, inout Tx) -> Void) -> Self {
+            with { $0.listbox = $0.listbox.onActiveIDTx(f) }
+        }
+        public func onActiveIDHandler(_ handler: StrHandler) -> Self {
+            with { $0.listbox = $0.listbox.onActiveIDHandler(handler) }
+        }
+        public func onChooseHandler(_ handler: ItemHandler) -> Self {
+            with { $0.listbox = $0.listbox.onChooseHandler(handler) }
+        }
+        public func onEscapeHandler(_ handler: TxHandler) -> Self {
+            with { $0.listbox = $0.listbox.onEscapeHandler(handler) }
+        }
+        public func onCloseHandler(_ handler: TxHandler) -> Self {
+            with { $0.close = { $0.onCloseHandler(handler) } }
+        }
+        public func wireTrigger(_ trigger: El<State>) -> El<State> {
+            trigger.expanded(openValue).hasPopup(.menu).controls(listbox.key)
+        }
 
         /// Appends one `MenuItem`.
         public func item(_ item: MenuItem<State>) -> Self { with { $0.listbox = $0.listbox.item(item) } }
@@ -337,8 +438,11 @@ extension Headless {
 
         /// Placement for `buildAnchored`.
         public func placement(_ placement: Placement) -> Self {
-            with { $0.floatingValue = FloatingPlacement(placement).gap($0.floatingValue.gapPoints()) }
+            with { $0.floatingValue = $0.floatingValue.preferring(placement) }
         }
+
+        /// Keep the floating surface in the named pane. An empty or missing key uses the window.
+        public func boundary(_ key: String) -> Self { with { $0.floatingValue = $0.floatingValue.boundary(key) } }
 
         /// Full `FloatingPlacement` configuration for `buildAnchored`.
         public func floating(_ floating: FloatingPlacement) -> Self { with { $0.floatingValue = floating } }

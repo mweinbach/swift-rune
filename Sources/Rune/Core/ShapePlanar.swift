@@ -49,10 +49,7 @@ internal enum ShapePlanar {
 
     @inline(__always)
     static func totalCmp(_ a: Double, _ b: Double) -> Bool {
-        if a == b { return false }
-        if a.isNaN { return false }
-        if b.isNaN { return true }
-        return a < b
+        a.bitPattern != b.bitPattern && a.isTotallyOrdered(belowOrEqualTo: b)
     }
 
     static func signedArea2(_ pts: [Point2D]) -> Double {
@@ -293,49 +290,71 @@ internal enum ShapePlanar {
         return dx * dx + dy * dy
     }
 
+    // Each cell points into a single array of links, one link per vertex.
+    // Newest first also fixes how an equal-distance snap is resolved.
     private struct VertexPool {
         var verts: [Point2D] = []
-        var grid: [GridCell: [Int]] = [:]
+        private var next: [Int] = []
+        private var grid: [GridCell: Int] = [:]
         let cell: Double
         let eps2: Double
 
-        init(eps: Double) {
-            self.cell = max(eps * 2.0, 1e-12)
-            self.eps2 = eps * eps
+        init(eps: Double, capacity: Int) {
+            cell = max(eps * 2.0, 1e-12)
+            eps2 = eps * eps
+            verts.reserveCapacity(capacity)
+            next.reserveCapacity(capacity)
+            grid.reserveCapacity(capacity)
+        }
+
+        private func coordinate(_ value: Double) -> Int64 {
+            let index = floor(value / cell)
+            if index >= Double(Int64.max) { return .max }
+            if index <= Double(Int64.min) { return .min }
+            return index.isNaN ? 0 : Int64(index)
         }
 
         mutating func intern(_ p: Point2D) -> Int {
-            let gx = Int64(floor(p.x / cell))
-            let gy = Int64(floor(p.y / cell))
-            var bestIdx: Int? = nil
+            let gx = coordinate(p.x)
+            let gy = coordinate(p.y)
+            var bestIdx: Int?
             var bestDist = Double.greatestFiniteMagnitude
             for dx in Int64(-1)...Int64(1) {
                 for dy in Int64(-1)...Int64(1) {
-                    if let bucket = grid[GridCell(gx: gx + dx, gy: gy + dy)] {
-                        for idx in bucket {
-                            let q = verts[idx]
-                            let d2 = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
-                            if d2 <= eps2 && (bestIdx == nil || d2 < bestDist) {
-                                bestIdx = idx
-                                bestDist = d2
-                            }
+                    var index = grid[GridCell(gx: gx &+ dx, gy: gy &+ dy)] ?? -1
+                    while index >= 0 {
+                        let q = verts[index]
+                        let rx = p.x - q.x, ry = p.y - q.y
+                        let distance = rx * rx + ry * ry
+                        if distance <= eps2 && (bestIdx == nil || distance < bestDist) {
+                            bestIdx = index
+                            bestDist = distance
                         }
+                        index = next[index]
                     }
                 }
             }
-            if let bestIdx {
-                return bestIdx
-            }
-            let idx = verts.count
+            if let bestIdx { return bestIdx }
+            let index = verts.count
             verts.append(p)
-            grid[GridCell(gx: gx, gy: gy), default: []].append(idx)
-            return idx
+            next.append(grid.updateValue(index, forKey: GridCell(gx: gx, gy: gy)) ?? -1)
+            return index
         }
+    }
+
+    private struct SweepEdge {
+        let index: Int
+        let minY: Double
+        let maxY: Double
+        let maxX: Double
+        let a: Point2D
+        let b: Point2D
+        let weight: Int32
     }
 
     static func extractBoundaryLoops(_ contours: [[Point2D]], rule: FillRule, eps: Double) -> Loops {
         let segs = buildSegs(contours)
-        var splits: [[Double]] = Array(repeating: [], count: segs.count)
+        var splits: [(segment: Int, t: Double)] = []
 
         var order = Array(0..<segs.count)
         order.sort { totalCmp(segs[$0].minX, segs[$1].minX) }
@@ -370,10 +389,10 @@ internal enum ShapePlanar {
                     let t2 = (diffX * d1y - diffY * d1x) / denom
                     if t1 >= -dt1 && t1 <= 1.0 + dt1 && t2 >= -dt2 && t2 <= 1.0 + dt2 {
                         if t1 > dt1 && t1 < 1.0 - dt1 {
-                            splits[i].append(t1)
+                            splits.append((i, t1))
                         }
                         if t2 > dt2 && t2 < 1.0 - dt2 {
-                            splits[j].append(t2)
+                            splits.append((j, t2))
                         }
                     }
                 } else {
@@ -381,7 +400,7 @@ internal enum ShapePlanar {
                         if pointSegDist2(p, si.a, si.b) <= eps2 {
                             let t = ((p.x - si.a.x) * d1x + (p.y - si.a.y) * d1y) / (l1 * l1)
                             if t > dt1 && t < 1.0 - dt1 {
-                                splits[i].append(t)
+                                splits.append((i, t))
                             }
                         }
                     }
@@ -389,7 +408,7 @@ internal enum ShapePlanar {
                         if pointSegDist2(p, sj.a, sj.b) <= eps2 {
                             let t = ((p.x - sj.a.x) * d2x + (p.y - sj.a.y) * d2y) / (l2 * l2)
                             if t > dt2 && t < 1.0 - dt2 {
-                                splits[j].append(t)
+                                splits.append((j, t))
                             }
                         }
                     }
@@ -397,19 +416,25 @@ internal enum ShapePlanar {
             }
         }
 
-        var pool = VertexPool(eps: eps)
+        // Group all cuts in one sorted stream. Most edges need no storage.
+        splits.sort { a, b in
+            a.segment == b.segment ? totalCmp(a.t, b.t) : a.segment < b.segment
+        }
+        var pool = VertexPool(eps: eps, capacity: segs.count + splits.count / 2)
         var edgeMult: [EdgeKey: Int32] = [:]
+        edgeMult.reserveCapacity(segs.count + splits.count)
+        var cursor = 0
 
         for (i, seg) in segs.enumerated() {
+            let start = cursor
+            while cursor < splits.count && splits[cursor].segment == i { cursor += 1 }
             let len = hypot(seg.b.x - seg.a.x, seg.b.y - seg.a.y)
             if len <= eps { continue }
-            var ts = splits[i]
-            ts.sort(by: totalCmp)
             let dt = min(eps / len, 0.49)
 
             var prevT = 0.0
             var prevV = pool.intern(seg.a)
-            for t in ts {
+            for (_, t) in splits[start..<cursor] {
                 if t <= prevT + dt || t >= 1.0 - dt { continue }
                 let p = Point2D(
                     seg.a.x + (seg.b.x - seg.a.x) * t,
@@ -440,28 +465,43 @@ internal enum ShapePlanar {
             return Loops(vertices: verts, outers: [], holes: [])
         }
 
-        var dirEdges: [(Int, Int)] = []
-        for (idx, edge) in edges.enumerated() {
-            let a = verts[edge.u]
-            let b = verts[edge.v]
-            let m = Point2D((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+        // Each midpoint only sees non-horizontal crossings in its half-open
+        // Y band. Exclude the edge itself when computing its two windings.
+        var queries: [(y: Double, index: Int)] = []
+        var sweep: [SweepEdge] = []
+        queries.reserveCapacity(edges.count)
+        sweep.reserveCapacity(edges.count)
+        for (index, edge) in edges.enumerated() {
+            let a = verts[edge.u], b = verts[edge.v]
+            queries.append(((a.y + b.y) * 0.5, index))
+            if a.y != b.y {
+                sweep.append(SweepEdge(index: index, minY: min(a.y, b.y), maxY: max(a.y, b.y),
+                                       maxX: max(a.x, b.x), a: a, b: b, weight: edge.k))
+            }
+        }
+        sweep.sort { totalCmp($0.minY, $1.minY) }
+        queries.sort { totalCmp($0.y, $1.y) }
 
+        var active: [SweepEdge] = []
+        var next = 0
+        var dirEdges: [(Int, Int)] = []
+        dirEdges.reserveCapacity(edges.count)
+        for (y, index) in queries {
+            active.removeAll { $0.maxY <= y }
+            while next < sweep.count && sweep[next].minY <= y {
+                if sweep[next].maxY > y { active.append(sweep[next]) }
+                next += 1
+            }
+
+            let edge = edges[index]
+            let a = verts[edge.u], b = verts[edge.v]
+            let m = Point2D((a.x + b.x) * 0.5, y)
             var wOther: Int32 = 0
-            for (j, other) in edges.enumerated() where j != idx {
-                let ea = verts[other.u]
-                let eb = verts[other.v]
-                if (ea.y > m.y && eb.y > m.y) || (ea.y <= m.y && eb.y <= m.y) {
-                    continue
-                }
-                if max(ea.x, eb.x) < m.x {
-                    continue
-                }
-                if ea.y <= m.y && eb.y > m.y {
-                    if cross2(ea, eb, m) > 0.0 {
-                        wOther &+= other.k
-                    }
-                } else if eb.y <= m.y && ea.y > m.y && cross2(ea, eb, m) < 0.0 {
-                    wOther &-= other.k
+            for other in active where other.index != index && other.maxX >= m.x {
+                if other.a.y <= y {
+                    if cross2(other.a, other.b, m) > 0.0 { wOther &+= other.weight }
+                } else if cross2(other.a, other.b, m) < 0.0 {
+                    wOther &-= other.weight
                 }
             }
 
@@ -521,42 +561,54 @@ internal enum ShapePlanar {
 
     private static func traceCycles(_ verts: [Point2D], _ dirEdges: [(Int, Int)]) -> [[Int]] {
         let eCount = dirEdges.count
-        var incident: [Int: [(isOut: Bool, edgeIdx: Int, angle: Double)]] = [:]
+        // Store both incident rays contiguously per vertex. The usual
+        // degree-two case pairs them directly without sorting.
+        var offsets = Array(repeating: 0, count: verts.count + 1)
+        for (u, v) in dirEdges {
+            offsets[u + 1] += 1
+            offsets[v + 1] += 1
+        }
+        for i in verts.indices { offsets[i + 1] += offsets[i] }
+        var cursor = offsets
+        typealias Ray = (isOut: Bool, edgeIdx: Int, angle: Double)
+        var rays = [Ray](repeating: (false, 0, 0), count: 2 * eCount)
         for (ei, (u, v)) in dirEdges.enumerated() {
-            let pu = verts[u]
-            let pv = verts[v]
-            let angIn = atan2(pu.y - pv.y, pu.x - pv.x)
-            incident[v, default: []].append((false, ei, angIn))
-            let angOut = atan2(pv.y - pu.y, pv.x - pu.x)
-            incident[u, default: []].append((true, ei, angOut))
+            let pu = verts[u], pv = verts[v]
+            rays[cursor[v]] = (false, ei, atan2(pu.y - pv.y, pu.x - pv.x))
+            rays[cursor[u]] = (true, ei, atan2(pv.y - pu.y, pv.x - pu.x))
+            cursor[v] += 1
+            cursor[u] += 1
         }
 
         var nextEdge: [Int?] = Array(repeating: nil, count: eCount)
-        for (_, rawList) in incident {
-            var list = rawList
-            if list.count == 2 {
-                if !list[0].isOut && list[1].isOut {
-                    nextEdge[list[0].edgeIdx] = list[1].edgeIdx
-                } else if list[0].isOut && !list[1].isOut {
-                    nextEdge[list[1].edgeIdx] = list[0].edgeIdx
+        var taken: [Bool] = []
+        for v in verts.indices {
+            let start = offsets[v], end = offsets[v + 1]
+            let count = end - start
+            guard count > 1 else { continue }
+            if count == 2 {
+                let a = rays[start], b = rays[start + 1]
+                if a.isOut != b.isOut {
+                    nextEdge[a.isOut ? b.edgeIdx : a.edgeIdx] = a.isOut ? a.edgeIdx : b.edgeIdx
                 }
                 continue
             }
-            list.sort { a, b in
-                if a.angle != b.angle {
-                    return totalCmp(b.angle, a.angle)
-                }
-                return !a.isOut && b.isOut
+            // The next outgoing ray clockwise from each incoming ray
+            // bounds its filled wedge. Break angular ties deterministically.
+            rays[start..<end].sort { a, b in
+                if a.angle.bitPattern != b.angle.bitPattern { return totalCmp(b.angle, a.angle) }
+                if a.isOut != b.isOut { return !a.isOut }
+                return a.edgeIdx < b.edgeIdx
             }
-            let m = list.count
-            var takenOut = Set<Int>()
-            for idx in 0..<m {
-                if list[idx].isOut { continue }
-                let inE = list[idx].edgeIdx
-                for step in 1..<m {
-                    let cand = list[(idx + step) % m]
-                    if cand.isOut && takenOut.insert(cand.edgeIdx).inserted {
-                        nextEdge[inE] = cand.edgeIdx
+            taken.removeAll(keepingCapacity: true)
+            taken.append(contentsOf: repeatElement(false, count: count))
+            for i in 0..<count where !rays[start + i].isOut {
+                for step in 1..<count {
+                    let pos = (i + step) % count
+                    let candidate = rays[start + pos]
+                    if candidate.isOut && !taken[pos] {
+                        taken[pos] = true
+                        nextEdge[rays[start + i].edgeIdx] = candidate.edgeIdx
                         break
                     }
                 }

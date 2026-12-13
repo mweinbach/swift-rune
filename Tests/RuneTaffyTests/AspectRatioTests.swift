@@ -10,6 +10,25 @@ struct AspectRatioTests {
         var children: [NodeSpec] = []
     }
 
+    @Test func explicitNormalStretchesWrappedLines() {
+        var container = Self.runeStyle(.row)
+        container.size = Size(width: length(100), height: length(100))
+        container.flexWrap = .wrap
+        var item = Self.runeStyle(.row)
+        item.size = Size(width: length(40), height: length(20))
+        let children = (UInt64(2)...4).map { NodeSpec(key: $0, style: item) }
+        func secondLine(_ value: AlignContent) -> Float {
+            container.alignContent = value
+            let row = NodeSpec(key: 1, style: container, children: children)
+            let (store, slots, _) = Self.runLayout(row, room: (100, 100))
+            return Self.boxOf(store, slots, key: 4).y
+        }
+        #expect(secondLine(.normal) == 50)
+        #expect(secondLine(.stretch) == 50)
+        #expect(secondLine(.flexStart) == 20)
+        #expect(secondLine(.end) == 80)
+    }
+
     private static func runeStyle(_ dir: FlexDirection) -> TaffyStyle {
         TaffyStyle(
             display: .flex,

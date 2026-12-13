@@ -68,15 +68,10 @@ struct RevealPhaseParityTests {
         }
     }
 
-    private struct DevReveal: Equatable {
-        var len: Int
-        var words: [(UInt32, Double)]
-        var fade: Float
-
-        static func == (lhs: DevReveal, rhs: DevReveal) -> Bool {
-            lhs.len == rhs.len && lhs.fade == rhs.fade && lhs.words.count == rhs.words.count &&
-                zip(lhs.words, rhs.words).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
-        }
+    private struct DevReveal {
+        var prefix: [UInt8]
+        var len: Int { prefix.count }
+        var words: [FadingUnit] = []
     }
 
     private struct Dev {
@@ -87,32 +82,18 @@ struct RevealPhaseParityTests {
             if !facts.reveal { return }
             let fade = facts.fade
             let mountedLate = !wasPresent && !instant
-            var st = state ?? DevReveal(
-                len: mountedLate ? 0 : content.utf8.count,
-                words: [],
-                fade: fade
-            )
-            // Finished words leave the list (under the longer of the two fades, which is opaque
-            // under both); their alpha was 1 either way (upstream 0fe180b4b).
-            let wasFade = st.fade
-            pruneWords(&st.words, now: now, fade: max(wasFade, fade))
-            st.fade = fade
+            var st = state ?? DevReveal(prefix: mountedLate ? [] : Array(content.utf8))
+            pruneWords(&st.words, now: now)
             let utf8Count = content.utf8.count
-            let isBoundary: Bool = {
-                guard st.len <= utf8Count else { return false }
-                let idx = content.utf8.index(content.utf8.startIndex, offsetBy: st.len)
-                return idx.samePosition(in: content) != nil
-            }()
-            if instant || utf8Count < st.len || !isBoundary {
-                st.len = utf8Count
+            if instant || !content.utf8.starts(with: st.prefix) {
                 st.words.removeAll()
             } else if utf8Count > st.len && fade > 0.0 {
                 let starts = wordStarts(in: content, from: st.len)
-                let own = st.words.last.map { max($0.1, now) } ?? now
+                let own = st.words.last.map { max($0.startTime, now) } ?? now
                 let chained = !facts.timeScaled && (chain - now) <= Double(fade)
                 let chainAt = chained ? max(chain, now) : now
                 let queued = Int(max(0.0, chainAt - now) / 0.0055)
-                let pending = st.words.filter { $0.1 > now }.count + starts.count + queued
+                let pending = st.words.filter { $0.startTime > now }.count + starts.count + queued
                 let stagger: Double = {
                     if facts.reducedMotion { return 0.0 }
                     let k = min(max(Float(pending) / 24.0, 0.0), 1.0)
@@ -120,30 +101,28 @@ struct RevealPhaseParityTests {
                 }()
                 var tn = chainAt > own ? chainAt + stagger : own
                 for b in starts {
-                    st.words.append((b, tn))
+                    st.words.append(FadingUnit(b, tn, fade))
                     tn += stagger
                 }
                 if !facts.timeScaled, let last = st.words.last {
-                    chain = max(chain, last.1)
+                    chain = max(chain, last.startTime)
                 }
-                st.len = utf8Count
-            } else {
-                st.len = utf8Count
             }
+            st.prefix = Array(content.utf8)
             state = st
         }
 
         /// `reveals_active`'s step, as it was, plus the finished prefix leaving.
         mutating func tick(now: Double) {
             guard var st = state else { return }
-            pruneWords(&st.words, now: now, fade: st.fade)
+            pruneWords(&st.words, now: now)
             state = st
         }
 
         mutating func shift(_ delta: Double) {
             guard var st = state else { return }
             for i in st.words.indices {
-                st.words[i].1 += delta
+                st.words[i].startTime += delta
             }
             state = st
         }
@@ -158,18 +137,19 @@ struct RevealPhaseParityTests {
             var hi = st.words.count
             while lo < hi {
                 let mid = (lo + hi) >> 1
-                if st.words[mid].0 <= byte {
+                if st.words[mid].startByte <= byte {
                     lo = mid + 1
                 } else {
                     hi = mid
                 }
             }
             guard lo > 0 else { return 1.0 }
-            let t0 = st.words[lo - 1].1
-            if st.fade <= 0.0 {
+            let word = st.words[lo - 1]
+            let t0 = word.startTime
+            if word.fade <= 0.0 {
                 return now >= t0 ? 1.0 : 0.0
             }
-            let x = Float((now - t0) / Double(st.fade))
+            let x = Float((now - t0) / Double(word.fade))
             let clamped = min(max(x, 0.0), 1.0)
             let inv = 1.0 - clamped
             return 1.0 - inv * inv * inv
@@ -177,16 +157,11 @@ struct RevealPhaseParityTests {
     }
 
     /// Drops the words fully shown at `now`.
-    private static func pruneWords(_ words: inout [(UInt32, Double)], now: Double, fade: Float) {
-        let done: Int
-        if fade <= 0.0 {
-            done = words.firstIndex { !(now >= $0.1) } ?? words.count
-        } else {
-            done = words.firstIndex { !(now - $0.1 >= Double(fade)) } ?? words.count
-        }
-        if done > 0 {
-            words.removeFirst(done)
-        }
+    private static func pruneWords(_ words: inout [FadingUnit], now: Double) {
+        let done = words.prefix { word in
+            word.fade <= 0 ? now >= word.startTime : now - word.startTime >= Double(word.fade)
+        }.count
+        words.removeFirst(done)
     }
 
     /// `word_starts`, as it was, but for the byte before `from` carrying the word across a split.
@@ -352,13 +327,8 @@ struct RevealPhaseParityTests {
                     return "shown \(phase.shownBytes), dev \(st.len)"
                 }
                 let words = phase.fade?.words ?? []
-                let wordsEqual = words.count == st.words.count &&
-                    zip(words, st.words).allSatisfy { $0.startByte == $1.0 && $0.startTime == $1.1 }
-                if !wordsEqual {
+                if words != st.words {
                     return "words \(words), dev \(st.words)"
-                }
-                if case let .fading(_, _, fade) = phase, fade != st.fade {
-                    return "fade \(fade), dev \(st.fade)"
                 }
             default:
                 return "reveal \(String(describing: ours)), dev \(String(describing: theirs))"
@@ -398,7 +368,7 @@ struct RevealPhaseParityTests {
         func facts() -> Facts {
             Facts(
                 reveal: reveal >= 0.0,
-                fade: reduced ? 0.15 : reveal,
+                fade: reduced ? min(reveal, 0.15) : reveal,
                 reducedMotion: reduced,
                 timeScaled: paused
             )
@@ -489,16 +459,11 @@ struct RevealPhaseParityTests {
                     return "shown \(phase.shownBytes), dev \(st.len)"
                 }
                 let words = phase.fade?.words ?? []
-                let wordsEqual = words.count == st.words.count &&
-                    zip(words, st.words).allSatisfy { $0.startByte == $1.0 && $0.startTime == $1.1 }
-                if !wordsEqual {
+                if words != st.words {
                     return "words \(words), dev \(st.words)"
                 }
                 if phase.isFading != !st.words.isEmpty {
                     return "fading \(phase.isFading), dev words \(st.words)"
-                }
-                if case let .fading(_, _, fade) = phase, fade != st.fade {
-                    return "fade \(fade), dev \(st.fade)"
                 }
             default:
                 return "reveal \(String(describing: ours)), dev \(String(describing: theirs))"
@@ -601,7 +566,7 @@ struct RevealPhaseParityTests {
         #expect(walk.play(.chunk) == nil)
         let id = try #require(walk.rt.flatNodes.first { $0.key == walk.doc.key() }?.nodeId)
         let phase = try #require(walk.rt.wordRevealStore.phases[id])
-        guard case let .fading(_, words, _) = phase else {
+        guard case let .fading(_, words) = phase else {
             Issue.record("a chunk's words fade, got \(phase)")
             return
         }
@@ -619,7 +584,7 @@ struct RevealPhaseParityTests {
         #expect(walk.play(.remount) == nil)
         let id = try #require(walk.rt.flatNodes.first { $0.key == walk.doc.key() }?.nodeId)
         let phase = try #require(walk.rt.wordRevealStore.phases[id])
-        guard case let .fading(_, words, _) = phase else {
+        guard case let .fading(_, words) = phase else {
             Issue.record("a remount fades its words in, got \(phase)")
             return
         }

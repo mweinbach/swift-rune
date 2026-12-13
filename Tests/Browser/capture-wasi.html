@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Presented browser captures in Swift WASI</title>
+<style>*{margin:0} #host{width:120px;height:80px} canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const reader = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently:true});
+const backend = new URL(location.href).searchParams.get('backend') ?? 'webgl2';
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'capture'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'), {wasi_snapshot_preview1:wasi.wasiImport});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    let sample, subtrees = 0, answers = 0, errors = 0;
+    const returned = new Set();
+    function color() {
+        reader.drawImage(canvas, Math.floor(canvas.width * .67), Math.floor(canvas.height * .6), 1,1,0,0,1,1);
+        return Array.from(reader.getImageData(0,0,1,1).data).join(',');
+    }
+    if (!api.rune_web_capture_requests || !api.rune_web_capture_result) throw Error('No capture exports');
+    const observed = {...api,
+        rune_web_capture_packet(token) {
+            ++subtrees;
+            return api.rune_web_capture_packet(token);
+        },
+        rune_web_capture_result(token, format, length) {
+            if (returned.has(token) || format < 0 || !length) ++errors;
+            returned.add(token);
+            ++answers;
+            return api.rune_web_capture_result(token, format, length);
+        },
+        rune_web_scene_result(success) {
+            if (success) sample = color();
+            api.rune_web_scene_result(success);
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports:observed}, {backend});
+    await app.ready;
+    await frame();
+    const bounds = canvas.getBoundingClientRect();
+    for (const type of ['pointerdown','pointerup']) {
+        canvas.dispatchEvent(new PointerEvent(type, {
+            isPrimary:true, pointerType:'mouse', pointerId:1,
+            clientX:bounds.left + bounds.width * .67, clientY:bounds.top + bounds.height * .6,
+            button:0, buttons:type === 'pointerdown' ? 1 : 0, bubbles:true, cancelable:true
+        }));
+    }
+    const deadline = performance.now() + 30000;
+    while (performance.now() < deadline) {
+        if (backend === 'cpu') sample = color();
+        if (sample === '0,255,0,255' || sample === '255,0,0,255') break;
+        await frame();
+    }
+    if (sample !== '0,255,0,255' || errors || (backend !== 'cpu' && (subtrees !== 1 || answers !== 3)))
+        throw Error(JSON.stringify({backend, sample, subtrees, answers, errors}));
+    result.textContent = 'PASS ' + backend + ' visible crop, linear pixels, isolated subtree, bad region, missing key';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { app?.dispose(); }
+</script>

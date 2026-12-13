@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -331,3 +332,4 @@ enum C4Parser {
         return LayeredDrawer.drawLayered(dir: .down, nodes: nodes, edges: d.edges, clusters: clusters, spacing: spacing, paint: paint, hover: hover)
     }
 }
+#endif

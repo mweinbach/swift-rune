@@ -112,7 +112,7 @@ public func pickView(_ s: PointerPick, _ cx: inout Cx<PointerPick>) -> El<Pointe
                 .label("Pick mode: \(item.label)")
                 .focusable(true)
                 .child(text(item.label).font(Tok.Typography.label).color(on ? .white : t.text))
-                .onClick { state, tx in
+                .onPress { state, tx in
                     state.mode = chosenMode
                     if let c = state.cursor, c.count >= 2 {
                         tx.elementAtInWith("pick-targets", x: c[0], y: c[1], pick: chosenMode.pick()) { (st: inout PointerPick, picked: Picked?, _) in

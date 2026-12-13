@@ -42,14 +42,12 @@ public struct CaretFingerprint: Sendable, Equatable, Hashable {
         let hi = min(utf8Count, focus + 8)
         var around: UInt64 = 14695981039346656037
         if lo < hi {
-            var idx = 0
-            for byte in edit.text.utf8 {
-                if idx >= hi { break }
-                if idx >= lo {
-                    around ^= UInt64(byte)
-                    around &*= 1099511628211
-                }
-                idx += 1
+            let bytes = edit.text.utf8
+            let start = bytes.index(bytes.startIndex, offsetBy: lo)
+            let end = bytes.index(start, offsetBy: hi - lo)
+            for byte in bytes[start..<end] {
+                around ^= UInt64(byte)
+                around &*= 1099511628211
             }
         }
         var extra: UInt64 = 0
@@ -100,6 +98,7 @@ public enum CaretBlinkPhase: Sendable, Equatable {
     case hidden(target: CaretFingerprint, started: Double, attempt: UInt64, due: Double)
     /// Caret was idle for `CaretBlinkMachine.idleTimeoutSeconds` and rests solid with zero wakes
     /// until `target` changes or explicit activity arrives.
+    case pulsing(target: CaretFingerprint, started: Double, period: Double, alpha: Float)
     case resting(target: CaretFingerprint)
 }
 
@@ -111,6 +110,7 @@ public enum CaretBlinkEvent: Sendable, Equatable {
     case deactivate
     /// A blinking-eligible caret is being painted at `now` with `target` and `timing`.
     case observe(target: CaretFingerprint, timing: CaretBlinkTiming, now: Double)
+    case pulse(target: CaretFingerprint, period: Double, now: Double)
     /// Frame clock reached `now` for the armed timer `attempt`.
     case tick(attempt: UInt64, now: Double, timing: CaretBlinkTiming)
 }
@@ -125,10 +125,30 @@ public enum CaretBlinkEffect: Sendable, Equatable {
 public struct CaretBlinkMachine: Sendable, Equatable {
     /// Seconds of caret inactivity after which blinking rests solid so a forgotten window stops waking.
     public static let idleTimeoutSeconds: Double = 60.0
+    public static let pulseMinAlpha: Float = 0.15
+
+    public static func pulseAlpha(elapsed: Double, period: Double) -> Float {
+        guard elapsed.isFinite, period.isFinite, period > 0 else { return 1 }
+        let phase = max(elapsed, 0).truncatingRemainder(dividingBy: period) / period
+        let wave = 0.5 * (1 + cos(phase * (2 * .pi)))
+        return pulseMinAlpha + (1 - pulseMinAlpha) * Float(wave)
+    }
     private static let eps: Double = 1e-9
 
     private var seq: UInt64 = 0
     public private(set) var phase: CaretBlinkPhase = .inactive
+
+    /// Preview a recorded pulse without advancing the machine. When any of
+    /// these inputs have changed a full paint must observe the new phase.
+    func peekPulseAlpha(target: CaretFingerprint, started: Double, period: Double, now: Double) -> Float? {
+        guard now.isFinite, period.isFinite, period > 0,
+              case .pulsing(let current, let start, let prior, _) = phase,
+              target == current, abs(start - started) <= Self.eps,
+              abs(period - prior) <= Self.eps, now + Self.eps >= start else { return nil }
+        let elapsed = max(0, now - start)
+        guard elapsed + Self.eps < Self.idleTimeoutSeconds else { return nil }
+        return Self.pulseAlpha(elapsed: elapsed, period: period)
+    }
 
     public init() {}
 
@@ -167,6 +187,27 @@ public struct CaretBlinkMachine: Sendable, Equatable {
         switch event {
         case .activity, .deactivate:
             phase = .inactive
+            return []
+        case let .pulse(target, period, now):
+            guard now.isFinite, period.isFinite, period > 0 else {
+                phase = .inactive
+                return []
+            }
+            switch phase {
+            case .resting(let previous) where previous == target:
+                return []
+            case let .pulsing(previous, started, was, _)
+                where previous == target && abs(was - period) <= Self.eps && now + Self.eps >= started:
+                let elapsed = max(0, now - started)
+                if elapsed + Self.eps >= Self.idleTimeoutSeconds {
+                    phase = .resting(target: target)
+                } else {
+                    phase = .pulsing(target: target, started: started, period: period,
+                                     alpha: Self.pulseAlpha(elapsed: elapsed, period: period))
+                }
+            default:
+                phase = .pulsing(target: target, started: now, period: period, alpha: 1)
+            }
             return []
         case let .observe(target, timing, now):
             guard now.isFinite, timing.on.isFinite, timing.off.isFinite, timing.on > 0.0, timing.off > 0.0 else {
@@ -240,6 +281,17 @@ public struct CaretBlinkMachine: Sendable, Equatable {
     /// Whether the caret should be painted in the current state (`true` when solid, `.visible`,
     /// or `.resting`; `false` only during the `.hidden` blink phase).
     @inline(__always)
+    public var alpha: Float {
+        if case .pulsing(_, _, _, let amount) = phase { return amount }
+        return isVisible ? 1 : 0
+    }
+
+    public var isPulsing: Bool {
+        if case .pulsing = phase { return true }
+        return false
+    }
+
+    @inline(__always)
     public var isVisible: Bool {
         if case .hidden = phase { return false }
         return true
@@ -249,7 +301,7 @@ public struct CaretBlinkMachine: Sendable, Equatable {
     @inline(__always)
     public func isTargetNode(_ node: NodeId) -> Bool {
         switch phase {
-        case .visible(let target, _, _, _), .hidden(let target, _, _, _), .resting(let target):
+        case .visible(let target, _, _, _), .hidden(let target, _, _, _), .pulsing(let target, _, _, _), .resting(let target):
             return target.node == node
         case .inactive:
             return false
@@ -262,7 +314,7 @@ public struct CaretBlinkMachine: Sendable, Equatable {
         switch phase {
         case let .visible(_, _, attempt, due), let .hidden(_, _, attempt, due):
             return (attempt, due)
-        case .inactive, .resting:
+        case .inactive, .pulsing, .resting:
             return nil
         }
     }
@@ -337,7 +389,7 @@ extension Runtime {
 
     internal func caretBrowsingFocusedHostPath() -> String? {
         guard let fp = focusedPath, let idx = nodeByPath[fp], idx < flatNodes.count,
-              isCaretBrowsingEnabled(at: idx) else { return nil }
+              flatNodes[idx].el.isCaretBrowsingHost, canFocusIndex(idx), isSelectionEnabledInSubtree(at: idx) else { return nil }
         return fp
     }
 
@@ -368,19 +420,26 @@ extension Runtime {
     /// Headless runtimes with no explicit `dispatchFocus(true)` stay solid with zero wakes so
     /// deterministic captures never depend on blink timing.
     internal func caretBlinkVisible(target: CaretFingerprint, allowBlink: Bool) -> Bool {
-        let eligible = allowBlink && caretBlinkEligible
-        guard eligible, let timing = systemCaretBlinkTiming else {
-            return true
-        }
+        caretBlinkAlpha(target: target, allowBlink: allowBlink, pulse: nil) > 0
+    }
+
+    internal func caretBlinkAlpha(target: CaretFingerprint, allowBlink: Bool, pulse: Double?) -> Float {
+        guard allowBlink, caretBlinkEligible, let timing = systemCaretBlinkTiming else { return 1 }
         caretBlinkSeenThisPaint = true
-        let effects = caretBlinkMachine.step(.observe(target: target, timing: timing, now: currentTime))
+        let event: CaretBlinkEvent
+        if let pulse, pulse > 0 {
+            event = .pulse(target: target, period: pulse, now: currentTime)
+        } else {
+            event = .observe(target: target, timing: timing, now: currentTime)
+        }
+        let effects = caretBlinkMachine.step(event)
         for effect in effects {
             switch effect {
             case .wakeAt(let due):
                 caretBlinkNextWake = caretBlinkNextWake.map { min($0, due) } ?? due
             }
         }
-        return caretBlinkMachine.isVisible
+        return caretBlinkMachine.alpha
     }
 
     /// Next armed blink transition deadline, for wake scheduling.

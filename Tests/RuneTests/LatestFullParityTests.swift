@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import Rune
 
-/// Full 1:1 port of upstream `crates/rune/src/latest/tests.rs` (all 21 `#[test]`s).
-@Suite("Latest Full Parity Tests (21/21)", .serialized)
+/// Request lifecycle and worker parity with `crates/rune-core/src/latest/tests.rs`.
+@Suite("Latest request lifecycle", .serialized)
 struct LatestFullParityTests {
 
     private final class AtomicCounter: @unchecked Sendable {
@@ -112,6 +112,121 @@ struct LatestFullParityTests {
 
     private func start(_ slot: inout LatestSlot<UInt32>) -> LatestAttempt {
         slot.start()!.attempt
+    }
+
+    // MARK: - Readiness predicates
+
+    @Test func statePredicatesDistinguishIdlePendingReadyAndTaken() {
+        let (search, wakes): (Latest<Int>, AtomicCounter) = makeLatest()
+        #expect(!search.isPending && !search.hasReady && !search.isBusy)
+        let gate = Gate(), wait = gate.makeWork()
+        search.debounce(0.02).request(42) { value in
+            wait()
+            return value
+        }
+        #expect(search.isPending && !search.hasReady && search.isBusy)
+        gate.waitStarted()
+        #expect(search.isPending && !search.hasReady && search.isBusy)
+        gate.open()
+        eventually("answer lands") { wakes.value == 1 }
+        #expect(!search.isPending && search.hasReady && search.isBusy)
+        #expect(search.hasReady && search.isBusy)
+        #expect(search.take() == 42)
+        #expect(!search.isPending && !search.hasReady && !search.isBusy)
+        #expect(search.take() == nil)
+    }
+
+    @Test func supersedingCancellingAndMissingAnswers() {
+        let (search, wakes): (Latest<Int>, AtomicCounter) = makeLatest()
+        search.request(1) { $0 }
+        eventually("first answer lands") { wakes.value == 1 }
+        #expect(!search.isPending && search.hasReady && search.isBusy)
+        let gate = Gate(), wait = gate.makeWork()
+        search.request(2) { value in
+            wait()
+            return value
+        }
+        gate.waitStarted()
+        #expect(search.isPending && !search.hasReady && search.isBusy)
+        #expect(search.take() == nil)
+        search.cancel()
+        #expect(!search.isPending && !search.hasReady && !search.isBusy)
+        gate.open()
+
+        search.request(3) { $0 }
+        eventually("third answer lands") { wakes.value == 2 }
+        #expect(search.hasReady && search.isBusy)
+        search.cancel()
+        #expect(!search.isPending && !search.hasReady && !search.isBusy)
+        #expect(search.take() == nil)
+
+        search.requestIfChanged(key: 4) { $0 }
+        eventually("keyed answer lands") { wakes.value == 3 }
+        search.requestIfChanged(key: 4) { $0 + 100 }
+        #expect(!search.isPending && search.hasReady && search.isBusy)
+        #expect(search.take() == 4)
+        #expect(!search.isBusy)
+
+        search.requestOpt(()) { _ in nil }
+        eventually("missing answer settles") { !search.isPending }
+        #expect(!search.hasReady && !search.isBusy)
+        search.requestThrows(()) { _ in throw DummyError() }
+        eventually("throwing request settles") { !search.isPending }
+        #expect(!search.hasReady && !search.isBusy)
+
+        search.debounce(60).request(5) { $0 }
+        #expect(search.isPending && !search.hasReady && search.isBusy)
+        search.cancel()
+        #expect(!search.isPending && !search.hasReady && !search.isBusy)
+        #expect(wakes.value == 3)
+    }
+
+    @Test func optionalNilPayloadIsAnUntakenAnswer() {
+        let (search, wakes): (Latest<Int?>, AtomicCounter) = makeLatest()
+        search.request(()) { _ in nil }
+        eventually("optional payload lands") { wakes.value == 1 }
+        #expect(!search.isPending && search.hasReady && search.isBusy)
+        guard case .some(.none) = search.take() else {
+            Issue.record("Lost a completed nil payload")
+            return
+        }
+        #expect(!search.hasReady && !search.isBusy)
+    }
+
+    @Test func busyStaysTrueAcrossLandingAndSupersede() {
+        let (search, wakes): (Latest<Int>, AtomicCounter) = makeLatest()
+        for i in 1...16 {
+            let gate = Gate(), wait = gate.makeWork()
+            search.request(2 * i - 1) { value in
+                wait()
+                return value
+            }
+            gate.waitStarted()
+            let observedIdle = AtomicCounter(), done = AtomicCounter()
+            let started = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                defer { finished.signal() }
+                started.signal()
+                while done.value == 0 {
+                    if !search.isBusy { observedIdle.increment() }
+                }
+            }
+            do {
+                defer { done.store(1) }
+                #expect(started.wait(timeout: .now() + 5) == .success)
+                gate.open()
+                eventually("first result lands") { wakes.value == 2 * i - 1 }
+                #expect(search.hasReady)
+                search.request(2 * i) { $0 }
+                eventually("replacement result lands") { wakes.value == 2 * i }
+                #expect(search.hasReady)
+            }
+            #expect(finished.wait(timeout: .now() + 5) == .success)
+            #expect(observedIdle.value == 0)
+            #expect(!search.isPending && search.hasReady && search.isBusy)
+            #expect(search.take() == 2 * i)
+            #expect(!search.isPending && !search.hasReady && !search.isBusy)
+        }
     }
 
     // MARK: - Slot Unit Tests (4)

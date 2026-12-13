@@ -258,6 +258,14 @@ struct ContentExamplesParityTests {
         #expect(perf.output.contains("case=zoom"))
     }
 
+    private func benchmarkField(_ key: String, in record: String?) -> Double? {
+        let prefix = key + "="
+        guard let token = record?.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else {
+            return nil
+        }
+        return Double(token.dropFirst(prefix.count))
+    }
+
     @Test("rune-tree-swap benchmarks list <-> grid replacement across first, quick, recent, and stale")
     func treeSwapSmoke() throws {
         let report = try RuneTreeSwapApp.runReport(samples: 1, cells: 10)
@@ -267,7 +275,9 @@ struct ContentExamplesParityTests {
         for m in RuneTreeSwapApp.metrics {
             #expect(report.output.contains("metric=\(m)"), "Missing tree_swap metric \(m)")
         }
+        #expect(report.results.contains { $0.testCase == "first" && $0.shaped > 0 })
         for r in report.results {
+            #expect(r.layoutNodes > 0)
             #expect(r.rowsBuilt > 0)
             #expect(r.rowsMounted > 0)
             #expect(r.rowsSettled > 0)
@@ -285,6 +295,7 @@ struct ContentExamplesParityTests {
         #expect(report.scrollFrames > 1)
         #expect(report.caretHiddenCount >= 0)
         #expect(report.output.contains("MEMORY size=4k"))
+        #expect(report.cases.contains { $0.metric == "shaped" && $0.max > 0 })
         for caseName in [
             "type_start", "type_mid", "type_end",
             "enter_mid", "backspace_mid", "paste_2k", "undo",
@@ -322,7 +333,7 @@ struct ContentExamplesParityTests {
         let parity = RuneKitLayoutTextCostApp.runParity(
             repeatCount: 1,
             kb: 2,
-            cases: ["stack", "md-resize", "tree", "vlist-resize-live", "memo-chat"],
+            cases: ["stack", "md-open", "md-resize", "tree", "vlist-resize-live", "memo-chat"],
             iterations: 2
         )
         #expect(parity.output.contains("WORDS note_tokens="))
@@ -331,6 +342,11 @@ struct ContentExamplesParityTests {
             #expect(parity.output.contains("METRIC case=\(c) metric=cpu_ms"))
         }
         #expect(parity.output.contains("METRIC case=md-resize:commit metric=cpu_ms"))
+        let lines = parity.output.components(separatedBy: "\n")
+        let cold = lines.first { $0.contains("case=md-open metric=shaped ") }
+        let resized = lines.first { $0.contains("case=md-resize metric=rebroken ") }
+        #expect((benchmarkField("mean", in: cold) ?? 0) > 0)
+        #expect((benchmarkField("mean", in: resized) ?? 0) > 0)
         #expect(!parity.probeRecords.isEmpty)
     }
 
@@ -341,6 +357,7 @@ struct ContentExamplesParityTests {
         #expect(report.metrics.allSatisfy { $0.glyphs > 0 && $0.instances > 0 })
         #expect(report.output.contains("case=open"))
 
+        let originalFonts = FontFamiliesRegistry.currentFamilies()
         let parityLines = RuneKitMarkdownResizeApp.runParity(
             sizes: [4],
             step: 150,
@@ -348,8 +365,24 @@ struct ContentExamplesParityTests {
             useMemo: true
         )
         let parityOutput = parityLines.joined(separator: "\n")
-        #expect(parityOutput.contains("NOTE size=4k"))
-        #expect(parityOutput.contains("MARKS requested="))
+        let restoredFonts = FontFamiliesRegistry.currentFamilies()
+        #expect(restoredFonts.sans == originalFonts.sans)
+        #expect(restoredFonts.mono == originalFonts.mono)
+        // The 4 KiB workload ends after a complete section. The byte ranges
+        // include ordinary words but skip URLs and leading Markdown syntax.
+        #expect(parityOutput.contains("NOTE size=4k bytes=5555 lines=69"))
+        let marks = parityLines.first { $0.hasPrefix("MARKS ") }
+        #expect(benchmarkField("requested", in: marks) == 595)
+        #expect((benchmarkField("reported", in: marks) ?? 0) > 0)
+        let nodes = benchmarkField("nodes", in: marks) ?? 0
+        #expect(nodes > 0)
+        #expect((benchmarkField("elements", in: marks) ?? 0) > nodes)
+        let measuredNodes = parityLines.first { $0.contains("case=marks metric=nodes ") }
+        #expect(benchmarkField("median", in: measuredNodes) == nodes)
+        for metric in ["open metric=shaped", "resize metric=rebroken", "fonts metric=shaped"] {
+            let record = parityLines.first { $0.contains("case=\(metric) ") }
+            #expect((benchmarkField("max", in: record) ?? 0) > 0)
+        }
         for c in ["open", "resize", "scroll", "marks", "fonts"] {
             #expect(parityOutput.contains("case=\(c) metric=cpu_ms"))
             #expect(parityOutput.contains("case=\(c) metric=glyphs"))
@@ -385,6 +418,8 @@ struct ContentExamplesParityTests {
         ).joined(separator: "\n")
         #expect(growthLines.contains("METRIC instances_p50="))
         #expect(growthLines.contains("METRIC view_rebuilds_p50="))
+        let growthShape = growthLines.components(separatedBy: "\n").first { $0.hasPrefix("METRIC shaped_mean=") }
+        #expect((benchmarkField("shaped_mean", in: growthShape) ?? 0) > 0)
     }
 
     @Test("rune-embed-cost exercises LayerHost frame pacing and memory reporting")
@@ -424,8 +459,10 @@ struct ContentExamplesParityTests {
         let report = RunePacingApp.runPacingReport()
         #expect(report.frames >= 3)
         #expect(report.animatingMidMotion)
+        #expect(report.startX == 100)
         #expect(report.midX > report.startX)
-        #expect(report.endX >= report.midX)
+        #expect(report.midX < report.endX)
+        #expect(abs(report.endX - 400) < 1)
     }
 
     @Test("rune-pacing-overlay renders looping overlay pill and fades in/out")

@@ -70,8 +70,8 @@ public struct TreeStyle: Sendable, Equatable {
 
     public static func fromKit(_ k: Kit) -> TreeStyle {
         TreeStyle(
-            rowHeight: 24.0,
-            indent: 14.0,
+            rowHeight: k.textSize(24),
+            indent: k.textSize(14),
             padding: 6.0,
             guides: true,
             guide: k.c.borderMuted,
@@ -249,7 +249,7 @@ public struct TreeRowItem<State> {
 
     /// Builds the row element without interaction handlers (reusable by `SidebarRow` etc.).
     public func build(kit k: Kit, row r: TreeRow, style: TreeStyle) -> El<State> {
-        let chevronW: Float = 16
+        let chevronW = k.textSize(16)
         var element = baseRow(kit: k, row: r, style: style)
         appendGuides(to: &element, row: r, style: style, chevronW: chevronW)
         appendIcons(to: &element, kit: k, row: r, style: style, chevronW: chevronW)
@@ -260,11 +260,7 @@ public struct TreeRowItem<State> {
     }
 
     private func baseRow(kit k: Kit, row r: TreeRow, style: TreeStyle) -> El<State> {
-        var e: El<State> = row()
-            .role(.treeItem)
-            .label(labelText)
-            .itemSelected(r.selected)
-            .focusSelected(r.selected)
+        var e: El<State> = TreeItemAria.fromRow(r).label(labelText).apply(row())
             .wFull()
             .h(style.rowHeight)
             .shrink(0.0)
@@ -274,11 +270,6 @@ public struct TreeRowItem<State> {
             .itemsCenter()
             .rounded(style.radius)
             .animate(k.motion.control)
-
-        e.a11yLevel = Int(r.depth) + 1
-        if let open = r.expanded {
-            e = e.expanded(open)
-        }
 
         var said: [String] = []
         if let (add, del) = changesPair {
@@ -291,7 +282,7 @@ public struct TreeRowItem<State> {
         e = e.description(said.joined(separator: ", "))
 
         e = r.selected ? e.bg(style.selected) : k.applyHoverMotion(e.hover(style.hover))
-        if r.cursor && r.multi {
+        if r.cursor && r.isMulti {
             e = e.outline(width: 1.0, offset: -1.0, color: k.c.borderFocus)
         }
 
@@ -322,7 +313,7 @@ public struct TreeRowItem<State> {
         let chevronBox: El<State> = el().key("chevron").size(chevronW, chevronW).itemsCenter().justifyCenter().a11yHidden()
         if let open = r.expanded {
             let chevronColor = r.selected ? style.chevronSelected : style.chevronRest
-            let chevronGlyph: El<State> = Rune.icon(style.chevron ?? k.glyph.chevronDown, size: 16.0)
+            let chevronGlyph: El<State> = Rune.icon(style.chevron ?? k.glyph.chevronDown, size: chevronW)
                 .key("glyph")
                 .color(chevronColor)
                 .iconRotation(open ? 0.0 : -.pi * 0.5)
@@ -339,7 +330,7 @@ public struct TreeRowItem<State> {
 
         if let svg = iconSVG, !(style.chevronOnly && isFolder) {
             e.children.append(
-                Rune.icon(svg, size: 16.0)
+                Rune.icon(svg, size: k.textSize(16))
                     .key("icon")
                     .color(iconColorValue ?? k.c.iconMuted)
                     .a11yHidden()
@@ -420,7 +411,7 @@ public struct TreeRowItem<State> {
             .key("leading")
             .role(.presentation)
             .itemsCenter()
-            .onPressTxAny { tx in tx.liveOnly() }
+            .onPress(TxHandler.any { $0.liveOnly() })
             .focusable(false)
             .preserveFocusOnPress(true)
             .child(leading)
@@ -723,11 +714,11 @@ public struct Tree<State, T: Sendable> {
                     }
                 }
                 element = element
-                    .onClickPress { state, press, tx in
+                    .onPress { state, tx in
                         tx.focus(treeKey)
                         var toggled: Bool? = nil
                         upd(&state) { model in
-                            toggled = model.clickRow(id, openable: isFolder, mods: press.mods)
+                            toggled = model.clickRow(id, openable: isFolder, mods: tx.mods)
                         }
                         selectRow?(&state, id, &tx)
                         if let toggled {
@@ -736,10 +727,10 @@ public struct Tree<State, T: Sendable> {
                     }
                     .focusable(false)
                 if !isFolder, let openRow {
-                    element = element.onDoubleClick { state, tx in openRow(&state, id, &tx) }
+                    element = element.onDoublePress { state, tx in openRow(&state, id, &tx) }
                 }
                 if let menuRow {
-                    element = element.onSecondaryClick { state, press, tx in
+                    element = element.onSecondaryPress { state, press, tx in
                         menuRow(&state, id, press, &tx)
                     }
                     if let menuAnchor {
@@ -749,6 +740,10 @@ public struct Tree<State, T: Sendable> {
                 return element
             })
             .virtualRowsVersion(model.visibleOrderVersion)
+            // Fixed-height tree rows can wait for one screen of headroom
+            // before refilling. Keep two screens mounted on a jump, and
+            // avoid a new commit on each sub-row wheel step in short trees.
+            .virtualOverscan(2, 1)
 
         let baseViewport: El<State> = col()
             .key("\(treeKey)-viewport", byteExact: true)
@@ -777,10 +772,10 @@ public struct Tree<State, T: Sendable> {
 
         let isRtl = rtl
 
-        var root: El<State> = col()
-            .key(treeKey, byteExact: true)
-            .role(.tree)
-            .focusable(true)
+        var root: El<State> = ariaTree(
+            col().key(treeKey, byteExact: true), label: a11yName,
+            multiselectable: false, activeDescendant: model.cursorID
+        )
             .wFull()
             .child(viewport)
             .onKey { s, ev, tx in
@@ -830,31 +825,24 @@ public struct Tree<State, T: Sendable> {
                         return true
                     }
                 }
-                var before: String?
-                var beforeOpen: Bool?
-                var after: String?
+                var moved: String?
                 var toggled: (String, Bool)?
                 var outcome: TreeKey = .ignored
                 upd(&s) { m in
                     m.setRightToLeft(isRtl)
-                    before = m.cursorID
-                    beforeOpen = before.map { m.isExpanded($0) }
+                    let before = m.cursorIndex
+                    let beforeOpen = before.map(m.open)
                     outcome = m.handleKey(ev, label: rowLabel, tx: &tx)
-                    after = m.cursorID
-                    if let before {
-                        let nowOpen = m.isExpanded(before)
-                        if beforeOpen != nowOpen {
-                            toggled = (before, nowOpen)
-                        }
+                    if before != m.cursorIndex { moved = m.cursorID }
+                    if let before, beforeOpen != m.open(before), let id = m.id(of: before) {
+                        toggled = (id, m.open(before))
                     }
                 }
                 switch outcome {
                 case .ignored:
                     return false
                 case .handled:
-                    if let after, before?.utf8.elementsEqual(after.utf8) != true {
-                        selectRow?(&s, after, &tx)
-                    }
+                    if let moved { selectRow?(&s, moved, &tx) }
                     if let (id, open) = toggled {
                         toggleRow?(&s, id, open, &tx)
                     }
@@ -865,8 +853,6 @@ public struct Tree<State, T: Sendable> {
                 }
             }
 
-        if let a11yName { root = root.label(a11yName) }
-        if let cursor = model.cursorID { root = root.activeDescendant(cursor) }
         if style.guidesHover != nil { root = k.applyHoverMotion(root.hoverGroup()) }
         if let menuAnchor { root = root.drawnRectInto(menuAnchor.rootRect) }
         return root

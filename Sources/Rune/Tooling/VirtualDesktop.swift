@@ -5,11 +5,6 @@ import Android
 import RuneMotion
 import RuneRef
 
-#if canImport(ImageIO) && canImport(CoreGraphics)
-import CoreGraphics
-import ImageIO
-#endif
-
 // MARK: - VirtualDisplay & VirtualDesktop (tooling/virtual_desktop/displays.rs)
 
 public struct VirtualDisplay: Sendable, Equatable {
@@ -93,27 +88,32 @@ public struct VirtualDesktop: Sendable, Equatable {
             parsedDisplays.reserveCapacity(list.count)
             for (i, d) in list.enumerated() {
                 guard let rawFrame = d["frame"] as? [Any], rawFrame.count == 4,
-                      let x = (rawFrame[0] as? NSNumber)?.doubleValue,
-                      let y = (rawFrame[1] as? NSNumber)?.doubleValue,
-                      let w = (rawFrame[2] as? NSNumber)?.doubleValue,
-                      let h = (rawFrame[3] as? NSNumber)?.doubleValue,
-                      w > 0, h > 0 else {
+                      let x = HeadlessRunner.scriptDouble(rawFrame[0]), x.isFinite,
+                      let y = HeadlessRunner.scriptDouble(rawFrame[1]), y.isFinite,
+                      let w = HeadlessRunner.scriptDouble(rawFrame[2]), w.isFinite, w > 0,
+                      let h = HeadlessRunner.scriptDouble(rawFrame[3]), h.isFinite, h > 0 else {
                     throw VirtualDesktopError.invalidScript("script: display \(i) needs \"frame\": [x, y, width, height]")
                 }
                 let dScale: Double
                 if let rawScale = d["scale"] {
                     if rawScale is NSNull {
                         dScale = scale
-                    } else if let n = rawScale as? NSNumber, n.doubleValue.isFinite, n.doubleValue > 0 {
-                        dScale = n.doubleValue
+                    } else if let n = HeadlessRunner.scriptDouble(rawScale), n.isFinite, n > 0 {
+                        dScale = n
                     } else {
                         throw VirtualDesktopError.invalidScript("script: display \(i) \"scale\" must be a number above 0")
                     }
                 } else {
                     dScale = scale
                 }
-                let id = (d["id"] as? NSNumber)?.uint32Value ?? UInt32(i + 1)
-                let primary = (d["primary"] as? Bool) ?? false
+                let id: UInt32
+                if let n = d["id"] as? NSNumber, !HeadlessRunner.isJSONBool(n),
+                   let raw = UInt64(n.stringValue) {
+                    id = UInt32(truncatingIfNeeded: raw)
+                } else {
+                    id = UInt32(i + 1)
+                }
+                let primary = HeadlessRunner.scriptBool(d["primary"]) ?? false
                 parsedDisplays.append(VirtualDisplay(id: id, frame: [x, y, w, h], scale: dScale, primary: primary))
             }
             desktop.displays = parsedDisplays
@@ -121,8 +121,8 @@ public struct VirtualDesktop: Sendable, Equatable {
 
         if let rawPointer = dict["pointer"] {
             guard let arr = rawPointer as? [Any], arr.count == 2,
-                  let px = (arr[0] as? NSNumber)?.doubleValue,
-                  let py = (arr[1] as? NSNumber)?.doubleValue else {
+                  let px = HeadlessRunner.scriptDouble(arr[0]), px.isFinite,
+                  let py = HeadlessRunner.scriptDouble(arr[1]), py.isFinite else {
                 throw VirtualDesktopError.invalidScript("script: \"pointer\" must be [x, y]")
             }
             desktop.pointer = (px, py)
@@ -179,12 +179,22 @@ public struct VirtualDesktop: Sendable, Equatable {
 
     /// Snapshot as `DisplayInfo` matching native display descriptors.
     public func displayInfos() -> [DisplayInfo] {
-        displays.map { d in
+        // Match Rust's saturating casts even for a very large global
+        // workspace. A finite JSON number may exceed a native coordinate.
+        func origin(_ x: Double) -> Int32 {
+            if x.isNaN { return 0 }
+            return Int32(exactly: x.rounded()) ?? (x < 0 ? .min : .max)
+        }
+        func extent(_ x: Double) -> UInt32 {
+            guard x > 0 else { return 0 }
+            return UInt32(exactly: x.rounded()) ?? .max
+        }
+        return displays.map { d in
             DisplayInfo(
-                id: nil,
+                id: .fromRaw(UInt64(d.id)),
                 name: "headless",
-                position: (Int32((d.frame[0] * d.scale).rounded()), Int32((d.frame[1] * d.scale).rounded())),
-                size: (UInt32(max(0, (d.frame[2] * d.scale).rounded())), UInt32(max(0, (d.frame[3] * d.scale).rounded()))),
+                position: (origin(d.frame[0] * d.scale), origin(d.frame[1] * d.scale)),
+                size: (extent(d.frame[2] * d.scale), extent(d.frame[3] * d.scale)),
                 scale: d.scale,
                 primary: d.primary
             )
@@ -217,29 +227,26 @@ public struct VirtualDesktop: Sendable, Equatable {
     ) -> (displayId: UInt32, frame: [Float]) {
         let targetIndex = resolveDisplayIndex(target: requested)
         let d = displays[targetIndex]
-        let local = OverlayGeometry.localRect(
+        let localPointer: (Float, Float)? = pointer.flatMap { (point) in
+            let px = point.0 - d.frame[0], py = point.1 - d.frame[1]
+            guard px >= 0, px < d.frame[2], py >= 0, py < d.frame[3] else { return nil }
+            return (Float(px), Float(py))
+        }
+        let local = OverlayGeometry.localRectWithPointer(
             at: OverlayGeometry.Placement(size: Vec2(size.0, size.1)),
             placement: placement,
-            area: Vec2(Float(d.frame[2]), Float(d.frame[3]))
+            area: Vec2(Float(d.frame[2]), Float(d.frame[3])), pointer: localPointer
         )
         return (d.id, [Float(d.frame[0]) + local[0], Float(d.frame[1]) + local[1], local[2], local[3]])
     }
 
-    private func resolveDisplayIndex(target: DisplayTarget) -> Int {
-        let requestedID: Int64?
+    internal func resolveDisplayIndex(target: DisplayTarget) -> Int {
+        let requestedID: UInt64?
         switch target {
         case .id(let rid):
-            switch rid.native {
-            case .macOS(let n): requestedID = Int64(n)
-            case .other(let n): requestedID = Int64(n)
-            case .wayland, nil: requestedID = nil
-            }
+            requestedID = rid.virtualId.flatMap(UInt64.init(exactly:))
         case .native(let nid):
-            switch nid {
-            case .macOS(let n): requestedID = Int64(n)
-            case .other(let n): requestedID = Int64(n)
-            case .wayland: requestedID = nil
-            }
+            requestedID = nid.virtualId.flatMap(UInt64.init(exactly:))
         case .index(let idx):
             return displays.indices.contains(idx) ? idx : 0
         case .primary, .underPointer, .named:
@@ -248,7 +255,7 @@ public struct VirtualDesktop: Sendable, Equatable {
 
         let bounds = displays.map { [$0.frame[0], $0.frame[1], $0.frame[0] + $0.frame[2], $0.frame[1] + $0.frame[3]] }
         let primaryIdx = displays.firstIndex(where: \.primary)
-        let requestedIdx = requestedID.flatMap { rid in displays.firstIndex(where: { Int64($0.id) == rid }) }
+        let requestedIdx = requestedID.flatMap { rid in displays.firstIndex(where: { UInt64($0.id) == rid }) }
         let pointerPt: (Double, Double)? = (target == .underPointer) ? pointer : nil
         return OverlayGeometry.chooseDisplay(
             bounds: bounds,
@@ -272,226 +279,50 @@ public enum DesktopComposite {
         func side(_ v: Float) -> Int? {
             let px = (v * scale).rounded()
             guard px.isFinite, px >= 1.0, px <= Float(maxSide) else { return nil }
-            return Int(px)
+            return Int(exactly: px)
         }
         guard let w = side(size.0), let h = side(size.1) else { return nil }
         return (w, h)
     }
 
-    /// Reads, aspect-crops, scales, and premultiplies a backdrop image file over opaque black.
-    public static func fitBackdrop(imagePath: String, targetSize: (Int, Int)) throws -> [UInt8] {
-        let url = URL(fileURLWithPath: imagePath)
-        let (w, h) = targetSize
-        guard w > 0, h > 0, max(w, h) <= maxBackdropSide else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): invalid target size \(w)x\(h)")
-        }
+    public typealias WindowLayer = (
+        rgba: [UInt8], width: Int, height: Int, originPx: (Float, Float),
+        cornerRadiusPx: Float, hasShadow: Bool, isKey: Bool
+    )
 
-        #if canImport(ImageIO) && canImport(CoreGraphics)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): cannot open image")
-        }
-        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let iw = props[kCGImagePropertyPixelWidth] as? Int,
-           let ih = props[kCGImagePropertyPixelHeight] as? Int {
-            if max(iw, ih) > maxBackdropSide {
-                throw VirtualDesktopError.invalidBackdrop(
-                    "\(imagePath): \(iw)x\(ih) pixels; a backdrop is at most \(maxBackdropSide) pixels a side"
-                )
-            }
-        }
-        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): failed to decode image")
-        }
-        let iw = cgImage.width
-        let ih = cgImage.height
-        if max(iw, ih) > maxBackdropSide {
-            throw VirtualDesktopError.invalidBackdrop(
-                "\(imagePath): \(iw)x\(ih) pixels; a backdrop is at most \(maxBackdropSide) pixels a side"
-            )
-        }
-
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        var srcRGBA = [UInt8](repeating: 0, count: iw * ih * 4)
-        let srcCtx = srcRGBA.withUnsafeMutableBytes { raw -> CGContext? in
-            CGContext(
-                data: raw.baseAddress,
-                width: iw,
-                height: ih,
-                bitsPerComponent: 8,
-                bytesPerRow: iw * 4,
-                space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            )
-        }
-        guard let srcCtx else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): failed to allocate image buffer")
-        }
-        srcCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: iw, height: ih))
-        return fitBackdrop(rgba: srcRGBA, width: iw, height: ih, targetSize: targetSize, alreadyPremultiplied: true)
-        #else
-        let image = try readBackdropPNG(url)
-        return fitBackdrop(rgba: image.rgba, width: image.width, height: image.height, targetSize: targetSize)
-        #endif
-    }
-
-    /// Loads a `--desktop` backdrop PNG at its native pixel dimensions and creates a matching 1-display `VirtualDesktop`.
-    public static func loadBackdrop(
-        imagePath: String,
-        scale: Float
-    ) throws -> (pixelWidth: Int, pixelHeight: Int, rgba: [UInt8], desktop: VirtualDesktop) {
-        let validScale = max(0.5, scale)
-        #if canImport(ImageIO) && canImport(CoreGraphics)
-        let url = URL(fileURLWithPath: imagePath)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): cannot open image")
-        }
-        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): failed to decode image")
-        }
-        let iw = cgImage.width
-        let ih = cgImage.height
-        guard iw > 0, ih > 0, max(iw, ih) <= maxBackdropSide else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): invalid backdrop size \(iw)x\(ih)")
-        }
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        var srcRGBA = [UInt8](repeating: 0, count: iw * ih * 4)
-        let srcCtx = srcRGBA.withUnsafeMutableBytes { raw -> CGContext? in
-            CGContext(
-                data: raw.baseAddress,
-                width: iw,
-                height: ih,
-                bitsPerComponent: 8,
-                bytesPerRow: iw * 4,
-                space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            )
-        }
-        guard let srcCtx else {
-            throw VirtualDesktopError.invalidBackdrop("\(imagePath): failed to allocate image buffer")
-        }
-        srcCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: iw, height: ih))
-        let rgba = fitBackdrop(rgba: srcRGBA, width: iw, height: ih, targetSize: (iw, ih), alreadyPremultiplied: true)
-        #else
-        let image = try readBackdropPNG(URL(fileURLWithPath: imagePath))
-        let iw = image.width
-        let ih = image.height
-        let rgba = fitBackdrop(rgba: image.rgba, width: iw, height: ih, targetSize: (iw, ih))
-        #endif
-        let display = VirtualDisplay(
-            id: 1,
-            frame: [0.0, 0.0, Double(iw) / Double(validScale), Double(ih) / Double(validScale)],
-            scale: Double(validScale),
-            primary: true
-        )
-        return (iw, ih, rgba, VirtualDesktop(displays: [display]))
-    }
-
-    #if !canImport(ImageIO) || !canImport(CoreGraphics)
-    private static func readBackdropPNG(_ url: URL) throws -> PortablePNG.DecodedImage {
-        do {
-            return try PortablePNG.decode(Data(contentsOf: url), maxDimension: maxBackdropSide)
-        } catch {
-            throw VirtualDesktopError.invalidBackdrop("\(url.path): \(error)")
-        }
-    }
-    #endif
-    /// Crops `rgba` (`width x height`) to `targetSize`'s aspect ratio, scales, and returns opaque RGBA8.
-    public static func fitBackdrop(
-        rgba: [UInt8],
-        width iw: Int,
-        height ih: Int,
-        targetSize: (Int, Int),
-        alreadyPremultiplied: Bool = false
-    ) -> [UInt8] {
-        let (tw, th) = targetSize
-        guard iw > 0, ih > 0, tw > 0, th > 0, rgba.count >= iw * ih * 4 else { return [] }
-
-        let cw: Int
-        let ch: Int
-        if Int64(iw) * Int64(th) > Int64(ih) * Int64(tw) {
-            cw = max(1, min(iw, Int((Double(ih) * Double(tw) / Double(th)).rounded())))
-            ch = ih
-        } else {
-            cw = iw
-            ch = max(1, min(ih, Int((Double(iw) * Double(th) / Double(tw)).rounded())))
-        }
-        let cropX = (iw - cw) / 2
-        let cropY = (ih - ch) / 2
-
-        var out = [UInt8](repeating: 255, count: tw * th * 4)
-        for dy in 0..<th {
-            let syFloat = (cw == tw && ch == th) ? Double(cropY + dy) : (Double(cropY) + (Double(dy) + 0.5) * Double(ch) / Double(th) - 0.5)
-            let sy0 = max(0, min(ih - 1, Int(floor(syFloat))))
-            let sy1 = max(0, min(ih - 1, sy0 + 1))
-            let fy = max(0.0, min(1.0, syFloat - Double(sy0)))
-
-            for dx in 0..<tw {
-                let sxFloat = (cw == tw && ch == th) ? Double(cropX + dx) : (Double(cropX) + (Double(dx) + 0.5) * Double(cw) / Double(tw) - 0.5)
-                let sx0 = max(0, min(iw - 1, Int(floor(sxFloat))))
-                let sx1 = max(0, min(iw - 1, sx0 + 1))
-                let fx = max(0.0, min(1.0, sxFloat - Double(sx0)))
-
-                func sample(_ x: Int, _ y: Int, _ chIdx: Int) -> Double {
-                    let base = (y * iw + x) * 4
-                    let cByte = rgba[base + chIdx]
-                    if alreadyPremultiplied { return Double(cByte) }
-                    let aByte = rgba[base + 3]
-                    if aByte == 255 { return Double(cByte) }
-                    if aByte == 0 { return 0.0 }
-                    // Premultiply over black in linear light (`virtual_desktop/composite.rs::fit_backdrop`, #1212).
-                    let alpha = Float(aByte) / 255.0
-                    let lin = DragImage.srgbDecode(Float(cByte) / 255.0) * alpha
-                    return Double(DragImage.srgbEncode(min(1.0, max(0.0, lin))) * 255.0)
-                }
-
-                let dst = (dy * tw + dx) * 4
-                for cIdx in 0..<3 {
-                    let c00 = sample(sx0, sy0, cIdx)
-                    let c10 = sample(sx1, sy0, cIdx)
-                    let c01 = sample(sx0, sy1, cIdx)
-                    let c11 = sample(sx1, sy1, cIdx)
-                    let top = c00 + (c10 - c00) * fx
-                    let bot = c01 + (c11 - c01) * fx
-                    let val = top + (bot - top) * fy
-                    out[dst + cIdx] = UInt8(max(0, min(255, Int(val.rounded()))))
-                }
-                out[dst + 3] = 255
-            }
-        }
-        return out
-    }
-
-    /// Software-composites visible rounded windows (and soft drop shadows) over `backdropRGBA`
-    /// matching `virtual_desktop/composite.rs` (`DOWN = 4` separable mask blur in linear light).
+    /// The original Swift API treats every source as linear-light.
     public static func compositeFrame(
         backdropRGBA: [UInt8],
         width: Int,
         height: Int,
         scale: Float,
-        windows: [(rgba: [UInt8], width: Int, height: Int, originPx: (Float, Float), cornerRadiusPx: Float, hasShadow: Bool, isKey: Bool)]
+        windows: [WindowLayer],
+        opacities: [Float] = []
     ) -> Frame {
-        @inline(__always)
-        func srgbByteToLinear(_ u: UInt8) -> Float {
-            let c = Float(u) / 255.0
-            return c <= 0.04045 ? (c / 12.92) : powf((c + 0.055) / 1.055, 2.4)
-        }
-        @inline(__always)
-        func linearToSrgbByte(_ l: Float) -> UInt8 {
-            let c = max(0.0, min(1.0, l))
-            let s = c <= 0.0031308 ? (c * 12.92) : (1.055 * powf(c, 1.0 / 2.4) - 0.055)
-            return UInt8(max(0, min(255, Int((s * 255.0).rounded()))))
-        }
+        compositeFrame(backdropRGBA: backdropRGBA, width: width, height: height, scale: scale,
+                       windows: windows, opacities: opacities, srgbBlend: [])
+    }
 
-        let srgbToLin: [Float] = (0..<256).map { srgbByteToLinear(UInt8($0)) }
-
-        var outLin = [Float](repeating: 0, count: width * height * 4)
-        let copyCount = min(backdropRGBA.count, width * height * 4)
-        for i in stride(from: 0, to: copyCount - 3, by: 4) {
-            outLin[i + 0] = srgbToLin[Int(backdropRGBA[i + 0])]
-            outLin[i + 1] = srgbToLin[Int(backdropRGBA[i + 1])]
-            outLin[i + 2] = srgbToLin[Int(backdropRGBA[i + 2])]
-            outLin[i + 3] = Float(backdropRGBA[i + 3]) / 255.0
+    /// The same sRGB-encoded RGBA8 target is read through each window's
+    /// working color space. Backdrops and shadow masks always use linear light.
+    public static func compositeFrame(
+        backdropRGBA: [UInt8],
+        width: Int,
+        height: Int,
+        scale: Float,
+        windows: [WindowLayer],
+        opacities: [Float] = [],
+        srgbBlend: [Bool]
+    ) -> Frame {
+        guard width > 0, height > 0, width <= Int.max / 4 / height else {
+            return Frame(width: 0, height: 0, rgba: [])
         }
+        let count = width * height * 4
+        let srgbToLin = CapturePixels.srgbDecodeTable
+        var out = backdropRGBA
+        if out.count > count { out.removeLast(out.count - count) }
+        if out.count < count { out.append(contentsOf: repeatElement(0, count: count - out.count)) }
+        for pixel in stride(from: 3, to: count, by: 4) { out[pixel] = 255 }
 
         func roundedSDF(_ px: Float, _ py: Float, _ w: Float, _ h: Float, _ radius: Float) -> Float {
             let hx = w * 0.5
@@ -507,15 +338,24 @@ public enum DesktopComposite {
         let down = 4
         let downF = Float(down)
 
-        for win in windows {
+        for (index, win) in windows.enumerated() {
+            let windowOpacity = opacities.indices.contains(index) ? WindowOpacity.clamp(opacities[index]) : 1
+            guard windowOpacity > 0, win.width > 0, win.height > 0,
+                  win.width <= win.rgba.count / 4 / win.height else { continue }
+            let srgb = srgbBlend.indices.contains(index) && srgbBlend[index]
             let ww = Float(win.width)
             let wh = Float(win.height)
             let ox = win.originPx.0
             let oy = win.originPx.1
+            let padding = ceil((keyShadow.sigma * scale * 3) / downF) * downF
+            let hasShadow = win.hasShadow && scale > 0 && padding <= Float(maxBackdropSide)
+            let margin = hasShadow ? padding + keyShadow.offset * scale : 0
+            guard ox < Float(width) + margin, ox + ww > -margin,
+                  oy < Float(height) + margin, oy + wh > -margin else { continue }
 
-            if win.hasShadow {
+            if hasShadow {
                 let (sigmaPt, offsetPt, opacity) = win.isKey ? keyShadow : normalShadow
-                let pad = Int(ceil((keyShadow.sigma * scale * 3.0) / downF)) * down
+                let pad = Int(padding)
                 let maskW = max(1, (win.width + 2 * pad + down - 1) / down)
                 let maskH = max(1, (win.height + 2 * pad + down - 1) / down)
                 var mask0 = [Float](repeating: 0, count: maskW * maskH)
@@ -536,7 +376,8 @@ public enum DesktopComposite {
                                 sum += srcA * cov
                             }
                         }
-                        mask0[my * maskW + mx] = sum / 16.0
+                        // Each of the three GPU mask targets is R16Float.
+                        mask0[my * maskW + mx] = BackdropPyramid.half(sum / 16.0, nearestEven: true)
                     }
                 }
 
@@ -561,7 +402,7 @@ public enum DesktopComposite {
                                 sum += weights[k + rad] * mask0[row + qx]
                             }
                         }
-                        mask1[row + x] = sum / weightTotal
+                        mask1[row + x] = BackdropPyramid.half(sum / weightTotal, nearestEven: true)
                     }
                 }
                 for y in 0..<maskH {
@@ -574,7 +415,7 @@ public enum DesktopComposite {
                                 sum += weights[k + rad] * mask1[qy * maskW + x]
                             }
                         }
-                        mask0[row + x] = sum / weightTotal
+                        mask0[row + x] = BackdropPyramid.half(sum / weightTotal, nearestEven: true)
                     }
                 }
 
@@ -602,13 +443,14 @@ public enum DesktopComposite {
                             let m01 = sampleMask(x0, y0 + 1)
                             let m11 = sampleMask(x0 + 1, y0 + 1)
                             let mVal = (m00 * (1 - fx) + m10 * fx) * (1 - fy) + (m01 * (1 - fx) + m11 * fx) * fy
-                            let sa = max(0.0, min(1.0, mVal * opacity))
+                            let sa = max(0.0, min(1.0, mVal * opacity * windowOpacity))
                             if sa > 0.0 {
                                 let dst = (y * width + x) * 4
                                 let inv = 1.0 - sa
-                                outLin[dst + 0] *= inv
-                                outLin[dst + 1] *= inv
-                                outLin[dst + 2] *= inv
+                                for channel in dst..<(dst + 3) {
+                                    let value = srgbToLin[Int(out[channel])] * inv
+                                    out[channel] = CapturePixels.byte(Color.extendedSrgbEncode(value))
+                                }
                             }
                         }
                     }
@@ -622,38 +464,40 @@ public enum DesktopComposite {
             guard minX <= maxX && minY <= maxY else { continue }
 
             for y in minY...maxY {
-                let wy = Int((Float(y) - oy).rounded(.towardZero))
-                guard wy >= 0 && wy < win.height else { continue }
                 let ly = Float(y) + 0.5 - oy
+                let wy = Int(floor(ly))
+                guard wy >= 0 && wy < win.height else { continue }
                 for x in minX...maxX {
-                    let wx = Int((Float(x) - ox).rounded(.towardZero))
-                    guard wx >= 0 && wx < win.width else { continue }
                     let lx = Float(x) + 0.5 - ox
-                    let cov = max(0, min(1, 0.5 - roundedSDF(lx, ly, ww, wh, win.cornerRadiusPx)))
+                    let wx = Int(floor(lx))
+                    guard wx >= 0 && wx < win.width else { continue }
+                    let cov = max(0, min(1, 0.5 - roundedSDF(lx, ly, ww, wh, win.cornerRadiusPx))) * windowOpacity
                     if cov <= 0.0 { continue }
 
                     let srcIdx = (wy * win.width + wx) * 4
-                    let sr = srgbToLin[Int(win.rgba[srcIdx + 0])] * cov
-                    let sg = srgbToLin[Int(win.rgba[srcIdx + 1])] * cov
-                    let sb = srgbToLin[Int(win.rgba[srcIdx + 2])] * cov
+                    // Both reference and GPU window captures supply straight
+                    // RGBA. Associate it once, in the window's blend space.
                     let sa = (Float(win.rgba[srcIdx + 3]) / 255.0) * cov
+                    if sa <= 0 { continue }
                     let dstIdx = (y * width + x) * 4
                     let inv = 1.0 - sa
-                    outLin[dstIdx + 0] = sr + outLin[dstIdx + 0] * inv
-                    outLin[dstIdx + 1] = sg + outLin[dstIdx + 1] * inv
-                    outLin[dstIdx + 2] = sb + outLin[dstIdx + 2] * inv
-                    outLin[dstIdx + 3] = 1.0
+                    for channel in 0..<3 {
+                        let source = win.rgba[srcIdx + channel]
+                        let base = out[dstIdx + channel]
+                        if sa == 1 {
+                            out[dstIdx + channel] = source
+                        } else if srgb {
+                            let value = Float(source) * sa + Float(base) * inv
+                            out[dstIdx + channel] = UInt8(clamping: Int(value.rounded()))
+                        } else {
+                            let value = srgbToLin[Int(source)] * sa + srgbToLin[Int(base)] * inv
+                            out[dstIdx + channel] = CapturePixels.byte(Color.extendedSrgbEncode(value))
+                        }
+                    }
                 }
             }
         }
 
-        var out = [UInt8](repeating: 255, count: width * height * 4)
-        for i in stride(from: 0, to: width * height * 4, by: 4) {
-            out[i + 0] = linearToSrgbByte(outLin[i + 0])
-            out[i + 1] = linearToSrgbByte(outLin[i + 1])
-            out[i + 2] = linearToSrgbByte(outLin[i + 2])
-            out[i + 3] = 255
-        }
         return Frame(width: width, height: height, rgba: out)
     }
 }
@@ -689,7 +533,7 @@ public enum DesktopReopen {
     /// Monotonically increasing hide timestamp (`platform::reopen::stamp`).
     public static func stamp() -> UInt64 {
         lock.lock()
-        counter += 1
+        counter &+= 1
         let value = counter
         lock.unlock()
         return value
@@ -708,7 +552,7 @@ public enum DesktopReopen {
         if let lastHidden = ok.compactMap({ item -> (stamp: UInt64, index: Int)? in
             guard let h = item.element.hiddenAt else { return nil }
             return (h, item.offset)
-        }).max(by: { $0.stamp < $1.stamp }) {
+        }).max(by: { ($0.stamp, $0.index) < ($1.stamp, $1.index) }) {
             return lastHidden.index
         }
         return ok.first(where: { $0.element.main })?.offset
@@ -808,10 +652,12 @@ public enum DesktopFilesState: Equatable, Sendable {
 public struct DesktopChanges: Equatable, Sendable {
     public var front: Bool
     public var keys: Bool
+    public var releaseKeys: Bool
 
-    public init(front: Bool = false, keys: Bool = false) {
+    public init(front: Bool = false, keys: Bool = false, releaseKeys: Bool = false) {
         self.front = front
         self.keys = keys
+        self.releaseKeys = releaseKeys
     }
 }
 
@@ -864,7 +710,11 @@ public protocol DesktopMember: AnyObject {
     var frame: [Float] { get }
     var visible: Bool { get }
     var clickThrough: Bool { get }
+    var opacity: Float { get }
     var onTop: Bool { get }
+    var zRank: Int { get }
+    var canKey: Bool { get }
+    func hitLocal(_ point: Vec2) -> Bool
     var cornerRadius: Float { get }
     var hasShadow: Bool { get }
 
@@ -883,9 +733,14 @@ public protocol DesktopMember: AnyObject {
     func runReopenHook(hasVisibleWindows: Bool) -> Bool
     func reopen() -> DesktopChanges
     func runPowerHook(_ event: PowerEvent)
+    func runClipboardChangeHook()
+    func runServiceHook(_ message: String, input: ServiceInput)
+    func applyPreferences(_ patch: HeadlessPreferences, textScale: Float?)
     func closeRequested()
     func quitRequested() -> QuitResponse?
     func quitRequested(reason: QuitReason) -> QuitResponse?
+    func isUserPresenceOpen() -> Bool
+    func resolveUserPresence(_ answer: UserPresenceEvent) throws
     func isFileDialogOpen() -> Bool
     func resolveFileDialog(_ url: URL?) throws
     func resolveFileDialogFiles(_ urls: [URL]?) throws
@@ -899,45 +754,93 @@ public protocol DesktopMember: AnyObject {
     /// Windows this member's `Tx` / `AppHandle` opened over its shared state (`b7c08e2ae`).
     var hasPendingSharedWindows: Bool { get }
     func takePendingSharedWindows() -> [AnyWindowSpec]
+    /// Working blend space of the most recently rendered window.
+    var srgbBlend: Bool { get }
 }
 
 public extension DesktopMember {
+    var zRank: Int { onTop ? 1 : 0 }
+    var canKey: Bool { visible && !clickThrough }
+    func hitLocal(_ point: Vec2) -> Bool { !clickThrough }
+    var opacity: Float { 1 }
+    var srgbBlend: Bool { false }
     var isFinished: Bool { false }
     func runOnReady() {}
     var hasPendingSharedWindows: Bool { false }
     func takePendingSharedWindows() -> [AnyWindowSpec] { [] }
     func resizeBy(dw: Float, dh: Float) {}
     func runPowerHook(_ event: PowerEvent) {}
+    func runClipboardChangeHook() {}
+    func runServiceHook(_ message: String, input: ServiceInput) {}
+    func applyPreferences(_ patch: HeadlessPreferences, textScale: Float?) {}
     func closeRequested() {}
     func quitRequested() -> QuitResponse? { nil }
     func quitRequested(reason: QuitReason) -> QuitResponse? { quitRequested() }
     func isFileDialogOpen() -> Bool { false }
+    func isUserPresenceOpen() -> Bool { false }
+    func resolveUserPresence(_ answer: UserPresenceEvent) throws {
+        throw UserPresenceError.failed("no user-presence request is open")
+    }
     func resolveFileDialog(_ url: URL?) throws {}
     func resolveFileDialogFiles(_ urls: [URL]?) throws {}
 }
 
 private protocol DesktopCaptureWindow: AnyObject {
+    #if canImport(Metal)
+    var initialGpu: ExternalGpu? { get }
+    #endif
+    func collectPendingInteractions()
+    var frameSink: (any FrameSink)? { get }
     var captureRenderer: OffscreenGPURenderer? { get set }
+    func prepareForInput()
+    func checkFrame() throws
+    func trace(_ trace: ToolingTraceWriter, time: Double, cpuMs: Double)
     func capture(scale: Float, gpu: OffscreenGPURenderer?) throws -> Frame
 }
 
 /// A desktop window whose `WindowHandle` requests drain headless (`d4cf8549d`).
 private protocol DesktopHandleHost: AnyObject {
-    func attachHostHandle(_ handle: WindowHandle)
+    var hostHandle: WindowHandle? { get }
 }
 
-extension DesktopWindow: DesktopHandleHost {
-    fileprivate func attachHostHandle(_ handle: WindowHandle) { hostHandle = handle }
-}
+extension DesktopWindow: DesktopHandleHost {}
 
 /// A desktop window `--script` `focus_key` can focus (`Kind::FocusKey`, `da870c76f`).
 private protocol DesktopFocusKeyTarget: AnyObject {
     func scriptFocusKey(_ key: String, ring: Bool)
+    func scriptAction(_ step: ScriptStep)
+    func fireMenu(_ selector: String) throws
+    func fireShortcut(_ chord: Chord) -> Bool
+    var popupOpen: Bool { get }
+    func resolvePopup(_ picked: String?) throws
 }
 
 extension DesktopWindow: DesktopFocusKeyTarget {
     fileprivate func scriptFocusKey(_ key: String, ring: Bool) {
         runtime.scriptFocusKey(key, ring: ring)
+    }
+
+    fileprivate func scriptAction(_ step: ScriptStep) {
+        var pointer = ScriptPointer(resizeFrom: runtime.viewport)
+        pointer.input(in: runtime, step, at: runtime.pointer() ?? .zero, scale: runtime.pixelScale)
+    }
+
+    fileprivate func fireMenu(_ selector: String) throws {
+        guard let appShared else { throw MenuError.notRunning }
+        try AppMenuBridge.fire(selector, for: appShared)
+    }
+
+    fileprivate func fireShortcut(_ chord: Chord) -> Bool {
+        guard runtime.activeModalPath == nil, let registry = runtime.shortcutRegistry,
+              registry.dispatch(.init(key: chord.key, mods: chord.mods)) != .unhandled else { return false }
+        runtime.dirtyCommit(at: runtime.currentTime, why: CommitWhy.input)
+        return true
+    }
+
+    fileprivate var popupOpen: Bool { runtime.popupJSON() != nil }
+
+    fileprivate func resolvePopup(_ picked: String?) throws {
+        try runtime.resolvePopup(picked)
     }
 }
 
@@ -960,28 +863,45 @@ private final class DesktopWakeFlag: @unchecked Sendable {
 }
 
 /// Real `Runtime<State>` window member for `VirtualDesk` (`tooling::virtual_desktop::Window`).
-public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
+private protocol DesktopToolingSession: AnyObject {
+    func applyLaunchOptions(_ args: ToolingArgs, selected: Bool, applyScene: Bool) throws
+}
+
+public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow, DesktopToolingSession {
+    fileprivate func collectPendingInteractions() { runtime.interactionFlush(wait: false) }
     public let key: String
     public let runtime: Runtime<State>
     public private(set) var frame: [Float]
     public private(set) var life: DesktopWindowLife
-    public let clickThrough: Bool
+    private var windowClickThrough: Bool
+    private let overlayHost: HeadlessOverlay<State>?
+    public var clickThrough: Bool { overlayHost?.clickThrough ?? windowClickThrough }
+    public var zRank: Int { overlayHost?.zRank ?? (onTop ? 1 : 0) }
+    public var canKey: Bool { overlayHost?.canKey ?? (visible && !clickThrough) }
+    public func hitLocal(_ point: Vec2) -> Bool { overlayHost?.hitLocal(point) ?? !clickThrough }
+    public var opacity: Float { overlayHost?.opacity ?? runtime.windowEffects.opacity.current }
+    public var srgbBlend: Bool { runtime.srgbBlend }
     public private(set) var onTop: Bool
     public let cornerRadius: Float
     public let hasShadow: Bool
     public let keepRunning: Bool
+    public let releasesGpuWhenClosed: Bool
     public let isPanel: Bool
     public let isMain: Bool
     public let position: (Int32, Int32)?
+    private let physicalSize: (UInt32, UInt32)?
+    private let startsCentered: Bool
 
     private var currentTime: Double = 0
     private var lastScene: RefScene?
     private var capturedSurfaces: Result<[RefSurfaceDraw], any Error> = .success([])
+    fileprivate let frameSink: (any FrameSink)?
+    #if canImport(Metal)
+    fileprivate let initialGpu: ExternalGpu?
+    #endif
     fileprivate weak var captureRenderer: OffscreenGPURenderer?
     private var lastProductionFrame: Result<RenderFrame, any Error>?
-    private let compositor: AnyCompositor<State>?
-    private var lastCompositedTime: Double?
-    private var pendingClose = false
+    private let paint: HeadlessWindowPaint<State>
     private let appShared: AppShared<State>?
     private var shortcutGuard: ShortcutGuard?
     private let onCloseHook: ((inout State, inout Tx) -> Bool)?
@@ -994,11 +914,15 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     internal var hostHandle: WindowHandle?
     private let waker: Waker
     private let sharedWakeFlag: DesktopWakeFlag
+    private var launchSpec: AppWindowSpec<State>?
     public var resizeAnchor: ResizeAnchor
     public var sizeLimits: ((Float, Float), (Float, Float)?)
     /// `Tx.setWindowAspectRatio` / `App.aspectRatio`, latched per turn (`2a85fdc73`).
     public private(set) var aspectRatio: (Float, Float)?
     private var visibleWorkArea: [Float] = [0, 0, 1920, 1080]
+    private var frameMotion = HeadlessWindowFrameMotion()
+
+    public var frameIsMoving: Bool { frameMotion.moving }
 
     public init(
         key: String = "main",
@@ -1011,13 +935,9 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         tabVisitsControls: Bool = false
     ) {
         self.key = key
-        #if os(macOS)
-        self.compositor = spec.compositor
-        #elseif os(Linux) || os(Windows)
-        self.compositor = spec.desktopBuilder?.compositorValue
-        #else
-        self.compositor = nil
-        #endif
+        self.paint = HeadlessWindowPaint(spec: spec, key: key)
+        self.overlayHost = spec.headlessOverlay
+        self.launchSpec = spec
         let wakeFlag = DesktopWakeFlag()
         self.sharedWakeFlag = wakeFlag
         let w = Waker { wakeFlag.set(true) }
@@ -1032,27 +952,54 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         } else {
             logicalSize = spec.appSpec.size
         }
-        let rt = Runtime<State>(
-            state: spec.appSpec.makeState(),
-            viewport: logicalSize,
-            pixelScale: validScale,
-            systemDark: spec.appSpec.dark ?? dark,
-            waker: w,
-            onKey: spec.appSpec.onKey,
-            view: spec.appSpec.view
-        )
+        Credentials.noteHeadlessRuntime()
+        let (rt, sceneSetup, sceneWindows) = withSceneSetupWindows {
+            withSceneClock(SceneClock(now: 0, dt: 0)) {
+                spec.headlessOverlay?.runtime ?? Runtime<State>(
+                    state: spec.appSpec.makeState(),
+                    viewport: logicalSize,
+                    pixelScale: validScale,
+                    systemDark: spec.appSpec.dark ?? dark,
+                    waker: w,
+                    onKey: spec.appSpec.onKey,
+                    view: spec.appSpec.view
+                )
+            }
+        }
+        rt.headlessPoolOwnsOverlays = true
+        rt.windowFocused = false
+        rt.kitHooks.windowFocused = false
+        rt.seedWindowAppearance(spec.colorScheme)
         rt.windowTitle = spec.appSpec.title
         rt.srgbBlend = spec.appSpec.srgbBlend
+        rt.configureFamilyFeatures(spec.appSpec.familyFeatureDefaults)
+        rt.setMaxNativeMaterials(spec.maxNativeMaterials)
+        rt.gpuLossPolicy = spec.gpuLossPolicy
+        if let strictKeys = spec.appSpec.strictKeys { rt.setStrictKeys(strictKeys) }
         rt.poll = spec.appSpec.poll
+        rt.setOnClockChange(spec.appSpec.onClockChange)
+        rt.prepareForHeadlessFrames()
+        rt.turnHooks = spec.appSpec.turnHooks
+        rt.setWindowKey(key)
         rt.onAppFileDrop = spec.appSpec.onFileDrop
         rt.onFileDrop = spec.appSpec.onFileDropPhase
         rt.fitHeight = spec.fitContentHeight
+        rt.fitWindowState.anchor = spec.options.resizeAnchor
         rt.tabVisitsControls = tabVisitsControls
         // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`) as `tooling::runtime_for` applies them (#981).
         rt.applyCapturePresets()
         spec.configureRuntime?(rt)
+        rt.sharedWindowSettings = SharedWindowSettings(spec)
+        rt.seedSystemChrome(spec.systemChrome)
+        rt.onWindowEvent = spec.onWindowEvent
+        rt.installPointerMap(spec.pointerMap)
+        rt.installPopupMenus(from: spec)
+        if let keymap = spec.initialKeymap { rt.setKeymap(keymap) }
+        rt.onEdrHeadroom = spec.onEdrHeadroom
         // `b7c08e2ae`: a primary app with `App.sharedWindow` windows shares its state with them.
         rt.linkPrimarySharedState(owner: spec.appShared, waker: w)
+        rt.mergeSceneSetup(sceneSetup)
+        rt.mergeSceneWindows(sceneWindows)
         spec.appShared?.setWaker(w)
         if spec.appSpec.dark != nil {
             rt.setSystemDark(spec.appSpec.dark!)
@@ -1060,22 +1007,18 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             rt.setSystemDark(dark)
         }
         rt.setViewport(logicalSize, pixelScale: validScale)
-        #if os(Windows)
-        rt.setHeadlessWindowsTitlebar(spec.titlebar, borderless: spec.options.borderless || spec.chrome.borderless)
-        #else
-        let resolvedChrome = spec.titlebar?.macChrome(spec.chrome) ?? spec.chrome
-        if resolvedChrome.fullSizeContent && !(spec.options.borderless || spec.chrome.borderless) {
-            rt.cxSettings.titlebarInset = resolvedChrome.titlebarInset()
-        } else {
-            rt.cxSettings.titlebarInset = 0.0
-        }
-        #endif
+        rt.setHeadlessChrome(spec.chrome, titlebar: spec.titlebar,
+                             borderless: spec.options.borderless || spec.chrome.borderless)
         if let onClose { rt.onClose = onClose }
         if let specReopen = spec.onReopen { rt.onReopen = specReopen }
+        if let hook = spec.onClipboardChange { rt.onClipboardChange = hook }
+        if let hook = spec.onFrameLanded { rt.onFrameLanded = hook }
+        rt.serviceHandlers = spec.serviceHandlers
         if let onFocus { rt.onFocus = onFocus }
         self.runtime = rt
         self.appShared = spec.appShared
         if let appShared = spec.appShared {
+            AppMenuBridge.attach(spec.menuItems, to: appShared, headless: true)
             self.shortcutGuard = ShortcutGuard.attach(shared: appShared, wake: w, headless: true)
         }
         self.onCloseHook = rt.onClose
@@ -1084,18 +1027,28 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         self.onPowerHook = spec.onPower
         self.onReopenHook = rt.onReopen
         self.onReadyHook = spec.onReady
+        self.frameSink = spec.appSpec.frameSink
+        #if canImport(Metal)
+        self.initialGpu = spec.externalGpu
+        #endif
+        rt.windowEffects.transparent = spec.options.transparent
         self.resizeAnchor = spec.options.resizeAnchor
-        self.sizeLimits = spec.options.sizeLimits(appMin: spec.appSpec.minSize.map { ($0.x, $0.y) })
+        // Headless windows have no native minimum. Only application-specified
+        // constraints participate in the virtual frame and content-fit math.
+        self.sizeLimits = spec.options.sizeLimits(appMin: spec.appSpec.minSize.map { ($0.x, $0.y) } ?? (0, 0))
         self.aspectRatio = spec.options.aspectRatio
         self.keepRunning = spec.keepRunning
+        self.releasesGpuWhenClosed = spec.releasesGpuWhenClosed && !spec.macosWindow.launcher
         self.isPanel = spec.macosWindow.nonactivatingPanel || spec.macosWindow.launcher
         self.isMain = isMain
-        self.clickThrough = spec.options.clickThrough
+        self.windowClickThrough = spec.options.clickThrough
         self.onTop = spec.options.alwaysOnTop
         self.hasShadow = spec.macosWindow.shadow ?? spec.options.hasShadow
         let decorated = !spec.options.borderless && !spec.options.transparent
         self.cornerRadius = spec.macosWindow.cornerRadius ?? (decorated ? 10.0 : 0.0)
         self.position = spec.options.position
+        self.physicalSize = spec.options.physicalSize
+        self.startsCentered = spec.isCentered
         self.frame = [0, 0, logicalSize.x, logicalSize.y]
         let vis = spec.options.visible
         self.life = vis ? .shown : .unopened
@@ -1120,22 +1073,31 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         )
     }
 
-    public var visible: Bool { life.isShown }
+    public var visible: Bool { overlayHost?.drawing ?? life.isShown }
 
-    public var isFinished: Bool { life.isFinished }
+    public var isFinished: Bool { overlayHost?.finished ?? life.isFinished }
 
-    public var hasPendingSharedWindows: Bool { !life.isFinished && runtime.hasPendingSharedWindows }
+    public var hasPendingSharedWindows: Bool {
+        !isFinished && (runtime.hasPendingSharedWindows || appShared?.deferredOverlays.hasPending == true)
+    }
 
-    public func takePendingSharedWindows() -> [AnyWindowSpec] { runtime.takePendingSharedWindows() }
+    public func takePendingSharedWindows() -> [AnyWindowSpec] {
+        let overlays = appShared?.deferredOverlays.takeHeadless(OverlayDefaults(from: runtime)) ?? []
+        return runtime.takePendingSharedWindows() + overlays
+    }
 
     public func runOnReady() {
         guard let ready = onReadyHook else { return }
         onReadyHook = nil
+        guard hostHandle?.isClosed != true else { return }
         ready(hostHandle ?? WindowHandle(key: key))
     }
 
     public var hasPending: Bool {
-        runtime.closeWindowRequested
+        if let overlayHost { return overlayHost.pending }
+        return runtime.closeWindowRequested
+            || runtime.userCloseRequested || runtime.quitRequested || runtime.relaunchRequested
+            || hasPendingSharedWindows
             || runtime.hasPendingCommit
             || runtime.hasPendingActions
             || sharedWakeFlag.get()
@@ -1146,22 +1108,70 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         runtime.hasPendingCommit || runtime.hasPendingActions
     }
 
+    fileprivate func applyLaunchOptions(_ args: ToolingArgs, selected: Bool, applyScene: Bool) throws {
+        guard let spec = launchSpec else { return }
+        if selected && args.treePath != nil { runtime.enableKeyWarnings() }
+        if args.tracePath != nil && runtime.traceChannels == nil { runtime.traceChannels = [:] }
+        launchSpec = nil
+        let own = try spec.tryResolveArgs {
+            var inherited = inheritedHeadlessArgs(args, selected: applyScene, applyScene: applyScene)
+            // --size belongs to the entire desktop output. A window may still supply its own size.
+            inherited.viewportOverride = nil
+            return inherited
+        }
+        if !args.realtime { onReadyHook = nil }
+        try runtime.startToolingWindow(spec, args: own, windowed: false)
+        if let overlayHost {
+            overlayHost.prepare(selected: applyScene && args.windowName != nil && args.sceneName != nil,
+                                area: nil, wake: waker)
+        }
+        frame[2] = runtime.viewport.x
+        frame[3] = runtime.viewport.y
+    }
+
     public func start(desktop: VirtualDesktop) {
+        if let overlayHost {
+            if launchSpec != nil { overlayHost.prepare(selected: false, area: nil, wake: waker) }
+            overlayHost.resolve(desktop, at: 0, scale: runtime.windowScale())
+            frame = overlayHost.frame
+            return
+        }
         let display = desktop.displayAt(position)
         visibleWorkArea = display.frame.map(Float.init)
-        var targetH = frame[3]
+        // A physical size is relative to its destination display, which
+        // need not use the output image's raster scale.
+        let size = physicalSize.map { pixels in
+            Vec2(max(1, Float(Double(pixels.0) / display.scale)),
+                 max(1, Float(Double(pixels.1) / display.scale)))
+        } ?? Vec2(frame[2], frame[3])
+        var targetH = size.y
         if runtime.fitHeight {
-            let clamped = WindowFrame.clampSize((frame[2], runtime.contentHeight() * runtime.zoom()), min: sizeLimits.0, max: sizeLimits.1)
+            runtime.setWindowViewport(size, pixelScale: runtime.windowScale())
+            let clamped = WindowFrame.clampSize((size.x, runtime.contentHeight()), min: sizeLimits.0, max: sizeLimits.1)
             targetH = clamped.1
         }
-        let f = desktop.openAt(position: position, size: (frame[2], targetH))
+        let f = startsCentered && position == nil
+            ? WindowFrame.target(current: [visibleWorkArea[0], visibleWorkArea[1], size.x, targetH],
+                                 outer: nil, minOuter: sizeLimits.0, center: true,
+                                 visible: visibleWorkArea, anchor: resizeAnchor)
+            : desktop.openAt(position: position, size: (size.x, targetH))
         frame = f
-        runtime.viewport = Vec2(f[2], f[3])
+        runtime.setWindowViewport(Vec2(f[2], f[3]), pixelScale: runtime.windowScale())
         _ = runtime.setWindowOrigin(Vec2(f[0], f[1]))
     }
 
     public func drain(desktop: VirtualDesktop, t: Double) -> DesktopChanges {
+        defer { runtime.publishHeadlessSystemChrome(to: hostHandle) }
         currentTime = t
+        if let overlayHost {
+            let requests = overlayHost.drain(desktop, at: t, scale: runtime.windowScale())
+            frame = overlayHost.frame
+            if !overlayHost.drawing {
+                runtime.cancelPopups()
+                runtime.refuseFileDialog(OverlayFileDialogs.hiddenReason, at: t)
+            }
+            return DesktopChanges(front: requests.front, keys: requests.keys, releaseKeys: requests.releaseKeys)
+        }
         var changes = DesktopChanges()
         if let appShared {
             sharedWakeFlag.set(false)
@@ -1185,6 +1195,11 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             } else if let pos = drained.position {
                 frame = [pos.x, pos.y, frame[2], frame[3]]
                 _ = runtime.setWindowOrigin(pos)
+            }
+            if let (x, y) = drained.logicalPosition {
+                frame[0] = Float(x)
+                frame[1] = Float(y)
+                _ = runtime.setWindowOrigin(Vec2(frame[0], frame[1]))
             }
             switch drained.window {
             case .open:
@@ -1213,12 +1228,31 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
                 break
             }
         }
-        if runtime.closeWindowRequested && !pendingClose {
-            pendingClose = true
-            close()
-            pendingClose = false
-        }
         // `WakeEvent::Window` / `Focus` / `Position` / `Level` queued on the handle (`d4cf8549d`).
+        for request in hostHandle?.takeExtendedHeadless() ?? [] {
+            switch request {
+            case .setLogicalPosition(let x, let y):
+                frame[0] = Float(x)
+                frame[1] = Float(y)
+                _ = runtime.setWindowOrigin(Vec2(frame[0], frame[1]))
+            case .setResizeAnchor(let anchor):
+                runtime.setFitResizeAnchor(anchor)
+                resizeAnchor = anchor
+            case .setSizeLimits(let limits): sizeLimits = limits.asTuple
+            case .setAspectRatio(let width, let height): aspectRatio = (width, height)
+            case .clearAspectRatio: aspectRatio = nil
+            case .setSystemChrome(let chrome): runtime.setSystemChrome(chrome)
+            case .setColorScheme(let scheme):
+                runtime.setColorScheme(scheme)
+            case .setWindowBackdrop(let backdrop): runtime.setWindowBackdrop(backdrop)
+            case .placeDisplay(let target, let placement):
+                let result = desktop.placeOverlay(requested: target, placement: placement, size: (frame[2], frame[3]))
+                frame = result.frame
+                runtime.setWindowViewport(Vec2(frame[2], frame[3]), pixelScale: runtime.windowScale())
+                _ = runtime.setWindowOrigin(Vec2(frame[0], frame[1]))
+            default: break
+            }
+        }
         for queued in hostHandle?.takeHeadless() ?? [] {
             switch queued.request {
             case .open:
@@ -1236,13 +1270,58 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
                 changes.front = true
                 changes.keys = true
             case let .setPosition(x, y):
-                frame = [Float(x), Float(y), frame[2], frame[3]]
-                _ = runtime.setWindowOrigin(Vec2(Float(x), Float(y)))
+                let (ox, oy) = desktop.toPoints((x, y))
+                frame = [ox, oy, frame[2], frame[3]]
+                _ = runtime.setWindowOrigin(Vec2(ox, oy))
+            case let .setOuterFrame(x, y, width, height):
+                frameMotion.replace(runtime)
+                let size = WindowFrame.clampSize((width, height), min: sizeLimits.0, max: sizeLimits.1)
+                frame = [Float(x), Float(y), size.0, size.1]
+                runtime.setWindowViewport(Vec2(size.0, size.1), pixelScale: runtime.windowScale())
+                _ = runtime.setWindowOrigin(Vec2(frame[0], frame[1]))
             case .setAlwaysOnTop(let on):
                 onTop = on
+            case .setClickThrough(let on):
+                windowClickThrough = on
+            case .opacity(let request):
+                runtime.windowEffects.pendingOpacity = request
+            case .bindOpacity(let value):
+                runtime.windowEffects.bind(value, at: t, reducedMotion: runtime.reducedMotion, painting: visible)
+                hostHandle?.setOpacityState(opacity)
+            case .setTransparent(let on):
+                runtime.windowEffects.pendingTransparent = on
+            case .setFrame(let request):
+                runtime.queueWindowHandleFrame(request)
+            case .center:
+                runtime.queueWindowHandleFrame(WindowFrameRequest(center: true))
+            case let .resize(width, height, animate):
+                runtime.queueWindowHandleFrame(WindowFrameRequest(size: (width, height), animate: animate))
             default:
                 break
             }
+        }
+        // A hook may answer a close with another request, or open a
+        // dialog after the same turn has just hidden its owner.
+        for _ in 0..<VirtualDesk.maxDrainPasses {
+            let userClose = runtime.takeUserCloseRequest()
+            let closeWindow = runtime.closeWindowRequested
+            switch runtime.takeHeadlessShell() {
+            case .close: close()
+            case .quit, .relaunch: break
+            case nil:
+                if closeWindow { close() }
+                else if userClose { closeRequested() }
+            }
+            if visible {
+                runtime.openPopupHeadless()
+            } else {
+                runtime.cancelPopups()
+                runtime.refuseFileDialog("cannot open a file dialog while the window is hidden", at: currentTime)
+                runtime.refuseShare("cannot open a share sheet while the window is hidden")
+                runtime.refuseUserPresence()
+            }
+            if !runtime.closeWindowRequested && !runtime.userCloseRequested
+                && !runtime.quitRequested && !runtime.relaunchRequested { break }
         }
         return changes
     }
@@ -1250,8 +1329,8 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     public func close() {
         guard life.closes(keepRunning: keepRunning, headless: true) else { return }
         if let hook = onCloseHook {
-            var tx = Tx()
-            let allow = hook(&runtime.state, &tx)
+            var tx = runtime.makeTx(at: currentTime)
+            let allow = hook(&runtime.turnState, &tx)
             runtime.applyHookTx(tx, at: currentTime)
             guard allow else {
                 runtime.clearShellRequests()
@@ -1261,8 +1340,18 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         hide()
         if !keepRunning {
             life.finish()
+            hostHandle?.markClosed()
+            appShared?.closeHost()
+            onReadyHook = nil
             shortcutGuard?.close()
             shortcutGuard = nil
+            runtime.cancelPopups()
+            runtime.cancelFileDialogs(at: currentTime)
+            runtime.cancelShares(at: currentTime)
+            runtime.cancelUserPresence()
+            runtime.closeFrameCaptureHost()
+            runtime.cancelAfterPresented()
+            paint.close()
             runtime.unlinkSharedState()
         }
         runtime.clearShellRequests()
@@ -1272,8 +1361,21 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         guard life.isShown else { return }
         life.hide()
         _ = runtime.keysLost(at: currentTime)
+        runtime.cancelPopups()
+        runtime.cancelFileDialogs(at: currentTime)
+        runtime.cancelShares(at: currentTime)
+        runtime.cancelUserPresence()
         runtime.cancelPointer(at: currentTime)
         runtime.pointerExit(at: currentTime)
+        if releasesGpuWhenClosed {
+            lastScene = nil
+            lastProductionFrame = nil
+            capturedSurfaces = .success([])
+            paint.releaseHidden()
+            runtime.releaseHidden()
+        } else {
+            runtime.dropImages()
+        }
     }
 
     @discardableResult
@@ -1283,16 +1385,54 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         return true
     }
 
-    public func advance(dt: Double) {
+    public func advance(dt: Double) { advance(dt: dt, presenting: true) }
+
+    /// Initial layout, queued updates and newly opened windows need a tree
+    /// for hit testing before the desktop presents the step.
+    fileprivate func prepareForInput() { advance(dt: 0, presenting: false) }
+
+    fileprivate func checkFrame() throws {
+        if case let .failure(error)? = lastProductionFrame { throw error }
+        if case let .failure(error)? = paint.pixels { throw error }
+        if case let .failure(error) = capturedSurfaces { throw error }
+    }
+
+    fileprivate func trace(_ trace: ToolingTraceWriter, time: Double, cpuMs: Double) {
+        trace.recordFrame(runtime: runtime, tMs: time * 1000, cpuMs: cpuMs)
+    }
+
+    private func advance(dt: Double, presenting: Bool) {
+        guard !isFinished else { return }
+        defer { runtime.publishHeadlessSystemChrome(to: hostHandle) }
         currentTime += dt
-        if let captureRenderer {
-            lastProductionFrame = Result { try captureRenderer.frame(runtime, at: currentTime) }
-            lastScene = nil
-        } else {
-            captureReferenceScene()
-            lastProductionFrame = nil
+        overlayHost?.tick(at: currentTime)
+        let elapsed = max(dt, currentTime - runtime.currentTime)
+        takeDesktopFrame(at: currentTime)
+        if let next = frameMotion.step(runtime, at: currentTime, scale: runtime.windowScale(), anchor: resizeAnchor) {
+            frame = next
         }
-        applyFitOrResize()
+        let effects = runtime.windowEffects
+        effects.step(at: currentTime, handle: hostHandle, reducedMotion: runtime.reducedMotion, painting: visible)
+        runtime.windowResting = !frameMotion.moving && !runtime.hasPendingWindowFrame && !effects.moving && !effects.motionPending
+        runtime.applyOffscreenAppearance()
+        let attempt = paint.begin(runtime, presenting: presenting && visible)
+        defer { attempt?.end() }
+        FrameStageEmitter.withStage(.runtime) {
+            if let captureRenderer {
+                lastProductionFrame = Result { try captureRenderer.frame(runtime, at: currentTime) }
+                lastScene = nil
+            } else {
+                captureReferenceScene()
+                lastProductionFrame = nil
+            }
+        }
+        let shown = runtime.hasPendingWindowFrame && runtime.takeFitWindowHeld() ? 0.0 : elapsed
+        takeDesktopFrame(at: currentTime - shown)
+        guard presenting, visible else { return }
+        paint.finish(attempt, runtime: runtime, key: key, at: currentTime,
+                     renderer: captureRenderer, rendered: try? lastProductionFrame?.get(), scene: lastScene) {
+            try self.capture(scale: self.runtime.pixelScale, gpu: self.captureRenderer)
+        }
     }
 
     public static func anchoredFrame(
@@ -1342,39 +1482,26 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         return [snappedX, snappedY, snappedW, snappedH]
     }
 
-    private func applyFitOrResize() {
-        let scale = runtime.windowScale()
-        if let ratio = runtime.takeWindowAspectRatio() { aspectRatio = ratio }
-        if let req = runtime.takeWindowFrameRequest(), let reqSize = req.size {
-            let next: [Float]
-            if let ratio = aspectRatio {
-                // 2a85fdc73: shrink an oversized request at the window's aspect ratio inside the
-                // display rather than clamping each axis (virtual_desktop/window.rs take_desktop_frame).
-                let clamped = WindowFrame.clampSizeWithAspect(reqSize, min: sizeLimits.0, max: sizeLimits.1, aspectRatio: ratio)
-                let aspect = WindowAspectConstraint(ratio: ratio, chrome: (0, 0))
-                next = WindowFrame.snapAnchored(
-                    WindowFrame.target(current: frame, outer: clamped, minOuter: sizeLimits.0, center: req.center,
-                                       visible: visibleWorkArea, anchor: resizeAnchor, aspect: aspect),
-                    scale: scale, anchor: resizeAnchor)
-            } else {
-                let clamped = WindowFrame.clampSize(reqSize, min: sizeLimits.0, max: sizeLimits.1)
-                next = Self.anchoredFrame(from: frame, toSize: clamped, anchor: resizeAnchor, scale: scale)
-            }
-            frame = next
-            runtime.setWindowViewport(Vec2(next[2], next[3]), pixelScale: scale)
-            _ = runtime.setWindowOrigin(Vec2(next[0], next[1]))
-        } else if runtime.fitHeight {
-            let clamped = WindowFrame.clampSize((frame[2], runtime.contentHeight() * runtime.zoom()), min: sizeLimits.0, max: sizeLimits.1)
-            if abs(clamped.1 - frame[3]) > 0.5 {
-                let next = Self.anchoredFrame(from: frame, toSize: clamped, anchor: resizeAnchor, scale: scale)
-                frame = next
-                runtime.setWindowViewport(Vec2(next[2], next[3]), pixelScale: scale)
-                _ = runtime.setWindowOrigin(Vec2(next[0], next[1]))
-            }
+    private func takeDesktopFrame(at start: Double) {
+        let effects = runtime.windowEffects
+        if effects.pendingOpacity != nil {
+            effects.latch(at: start, reducedMotion: runtime.reducedMotion, painting: visible)
+            hostHandle?.setOpacityState(opacity)
         }
+        if let anchor = runtime.takeResizeAnchor() { resizeAnchor = anchor }
+        if let ratio = runtime.takeWindowAspectRatio() { aspectRatio = ratio }
+        let desktop = HeadlessWindowFrameMotion.Desktop(
+            frame: frame, visible: visibleWorkArea, anchor: resizeAnchor, aspectRatio: aspectRatio
+        )
+        frameMotion.take(runtime, at: start, limits: &sizeLimits, scale: runtime.windowScale(), desktop: desktop)
     }
 
     public func resizeBy(dw: Float, dh: Float) {
+        if let overlayHost {
+            overlayHost.handle.resize(Vec2(max(1, frame[2] + dw), max(1, frame[3] + dh)))
+            return
+        }
+        frameMotion.replace(runtime)
         let nextW = max(1, frame[2] + dw)
         let nextH = max(1, frame[3] + dh)
         frame[2] = nextW
@@ -1389,15 +1516,20 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     }
 
     public func setFocused(_ focused: Bool) {
-        runtime.windowFocused = focused
-        if let onFocus = runtime.onFocus {
-            var tx = Tx()
-            onFocus(&runtime.state, focused, &tx)
-            runtime.applyHookTx(tx, at: currentTime)
+        paint.reports?.host?.reportFocus(focused)
+        if !focused { paint.reports?.clearInput() }
+        if let overlayHost {
+            overlayHost.handle.deliverNativeFocus(focused, at: currentTime)
+        } else {
+            runtime.windowFocus(focused, at: currentTime)
         }
     }
 
     public func input(_ kind: DesktopInputKind, at localPt: (Float, Float)) {
+        InputTime.withVirtualInput(true) { dispatch(kind, at: localPt) }
+    }
+
+    private func dispatch(_ kind: DesktopInputKind, at localPt: (Float, Float)) {
         let zoom = max(0.1, runtime.zoom())
         let p = Vec2(localPt.0 / zoom, localPt.1 / zoom)
         switch kind {
@@ -1416,6 +1548,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         case .wheelEvent(var event):
             event.dx /= zoom
             event.dy /= zoom
+            event.unroutedDy = event.unroutedDy.map { $0 / zoom }
             runtime.wheel(event, at: p, now: currentTime)
         case .magnify(let event):
             runtime.magnify(event, at: p, now: currentTime)
@@ -1430,20 +1563,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         case .fileDrop(let phase):
             runtime.fileDrop(phase, at: currentTime)
         case let .pointerMotion(dx, dy):
-            let targetIdx: Int? = {
-                if let p = runtime.pressedPath, let i = runtime.nodeByPath[p], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
-                    return i
-                }
-                if let f = runtime.focusedPath, let i = runtime.nodeByPath[f], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
-                    return i
-                }
-                return runtime.flatNodes.firstIndex(where: { $0.el.handlers.pointerLockHandler != nil })
-            }()
-            if let targetIdx, let handler = runtime.flatNodes[targetIdx].el.handlers.pointerLockHandler {
-                runtime.update(at: currentTime) { state, tx in
-                    handler(&state, Vec2(dx, dy), &tx)
-                }
-            }
+            runtime.scriptPointerMotion(dx: dx, dy: dy, at: currentTime)
         }
     }
 
@@ -1464,7 +1584,11 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     }
 
     public func reopenCandidate() -> DesktopReopenCandidate {
-        DesktopReopenCandidate(
+        if overlayHost != nil {
+            return DesktopReopenCandidate(reopenable: false, visible: false, minimized: false,
+                                          hiddenAt: nil, main: false)
+        }
+        return DesktopReopenCandidate(
             reopenable: !life.isFinished && !isPanel,
             visible: life.isShown,
             minimized: false,
@@ -1475,13 +1599,14 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
 
     public func runReopenHook(hasVisibleWindows: Bool) -> Bool {
         guard !life.isFinished, let hook = onReopenHook else { return false }
-        var tx = Tx()
-        let handled = hook(&runtime.state, hasVisibleWindows, &tx)
+        var tx = runtime.makeTx(at: currentTime)
+        let handled = hook(&runtime.turnState, hasVisibleWindows, &tx)
         runtime.applyHookTx(tx, at: currentTime)
         return handled
     }
 
     public func reopen() -> DesktopChanges {
+        if overlayHost != nil { return DesktopChanges() }
         show()
         return DesktopChanges(front: true, keys: true)
     }
@@ -1491,7 +1616,23 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         runtime.update(at: currentTime) { state, tx in hook(&state, event, &tx) }
     }
 
+    public func runClipboardChangeHook() {
+        guard !life.isFinished else { return }
+        _ = runtime.dispatchClipboardChange(at: currentTime)
+    }
+
+    public func runServiceHook(_ message: String, input: ServiceInput) {
+        guard !life.isFinished else { return }
+        runtime.dispatchService(message, input: input, at: currentTime)
+    }
+
+    public func applyPreferences(_ patch: HeadlessPreferences, textScale: Float?) {
+        guard !life.isFinished else { return }
+        HeadlessLivePreferences(prefer: patch, textScale: textScale).apply(to: runtime)
+    }
+
     public func closeRequested() {
+        if overlayHost != nil { return }
         guard life.closes(keepRunning: keepRunning, headless: true) else { return }
         if let hook = onCloseRequestHook {
             var decision: CloseResponse = .close
@@ -1512,6 +1653,11 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             runtime.update(at: currentTime) { state, tx in decision = hook(&state, reason, &tx) }
         }
         return decision
+    }
+
+    public func isUserPresenceOpen() -> Bool { runtime.userPresence != nil }
+    public func resolveUserPresence(_ answer: UserPresenceEvent) throws {
+        try runtime.resolveUserPresence(answer.result)
     }
 
     public func isFileDialogOpen() -> Bool {
@@ -1535,7 +1681,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     }
 
     public func treeJSON(at t: Double) -> [String: Any] {
-        runtime.enrichedTreeJSON(realTime: t, applyHook: false)
+        runtime.makeEnrichedTree(realTime: t, placed: overlayHost?.placed, settle: nil, applyHook: false, headless: true)
     }
 
     public func renderFrame(scale: Float) -> Frame? {
@@ -1544,7 +1690,19 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
 
     fileprivate func capture(scale: Float, gpu: OffscreenGPURenderer?) throws -> Frame {
         let scaleChanged = runtime.pixelScale != scale
-        if scaleChanged { runtime.setViewport(runtime.viewport, pixelScale: scale) }
+        if !scaleChanged, let pixels = paint.pixels { return try pixels.get() }
+        // Apply presence opacity when blending, including cached and custom
+        // compositor frames. A standalone capture handles its own alpha.
+        return try captureUnfaded(scale: scale, gpu: gpu, scaleChanged: scaleChanged)
+    }
+
+    private func captureUnfaded(scale: Float, gpu: OffscreenGPURenderer?, scaleChanged: Bool) throws -> Frame {
+        if scaleChanged {
+            paint.invalidate()
+            lastProductionFrame = nil
+            lastScene = nil
+            runtime.setViewport(runtime.viewport, pixelScale: scale)
+        }
         if let gpu {
             let frame: RenderFrame
             if !scaleChanged, captureRenderer === gpu, let lastProductionFrame {
@@ -1552,17 +1710,11 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             } else {
                 frame = try gpu.frame(runtime, at: currentTime)
             }
-            if let compositor {
-                let dt = Float(max(0, currentTime - (lastCompositedTime ?? currentTime)))
-                let (pixels, _) = try gpu.renderOffscreen(frame, compositor: compositor, runtime: runtime, at: currentTime, dt: dt)
-                lastCompositedTime = currentTime
-                return pixels
-            }
-            return try gpu.renderOffscreen(frame)
+            return try paint.render(frame, using: gpu, runtime: runtime)
         }
         if lastScene == nil || scaleChanged { captureReferenceScene() }
         guard let scene = lastScene else { throw OffscreenRenderError.capture("Missing virtual window scene") }
-        return try RuneRef.render(scene, surfaces: capturedSurfaces.get())
+        return try paint.render(scene, surfaces: capturedSurfaces.get(), runtime: runtime)
     }
 }
 
@@ -1579,6 +1731,18 @@ public final class VirtualDesk {
     public var scale: Float
     /// Hosts `RuneMultiWindow.openWindow` windows when set (`Desk::drain_opened`, `d4cf8549d`).
     internal var openedArgs: ToolingArgs? = nil
+    private var openedError: (any Error)?
+    /// Take this queue at frame start so a hook that opens a child cannot
+    /// make that child ready until it has also presented a frame.
+    private var readyAfterFrame: [Int] = []
+    private var livePreferences = HeadlessLivePreferences()
+
+    func applyPreferences(_ patch: HeadlessLivePreferences) {
+        livePreferences.merge(patch)
+        for member in members where !member.isFinished {
+            member.applyPreferences(patch.prefer, textScale: patch.textScale)
+        }
+    }
     internal var opened = HeadlessOpenedQueue()
     /// The window `--window KEY` describes; `nil` while it waits to be opened.
     internal var selectedIndex: Int? = nil
@@ -1586,11 +1750,15 @@ public final class VirtualDesk {
     internal var dark: Bool = true
     internal var standardError: FileHandle = .standardError
 
-    public init(
+    public convenience init(
         members: [any DesktopMember],
         origin: (Float, Float) = (0, 0),
         scale: Float = 1.0
     ) {
+        self.init(members: members, origin: origin, scale: scale, initialKey: nil)
+    }
+
+    init(members: [any DesktopMember], origin: (Float, Float), scale: Float, initialKey: Int?) {
         self.members = members
         self.zOrder = Array(members.indices)
         self.focus = DesktopFocus(keyIndex: nil, active: true)
@@ -1598,9 +1766,13 @@ public final class VirtualDesk {
         self.files = .none
         self.origin = origin
         self.scale = max(0.5, scale)
-        self.zOrder.sort { !members[$0].onTop && members[$1].onTop }
-        let initial = topmostVisible()
-        setFocus(initial, active: true)
+        self.zOrder.sort { members[$0].zRank < members[$1].zRank }
+        if let initialKey, members.indices.contains(initialKey), canKey(initialKey) {
+            bringToFront(initialKey)
+            setFocus(initialKey, active: true)
+        } else {
+            setFocus(topmostVisible(), active: true)
+        }
     }
 
     public func setFocus(_ keyIndex: Int?, active: Bool) {
@@ -1621,7 +1793,7 @@ public final class VirtualDesk {
     public func bringToFront(_ index: Int) {
         zOrder.removeAll { $0 == index }
         zOrder.append(index)
-        zOrder.sort { !members[$0].onTop && members[$1].onTop }
+        zOrder.sort { members[$0].zRank < members[$1].zRank }
     }
 
     public func topmostVisible() -> Int? {
@@ -1629,12 +1801,13 @@ public final class VirtualDesk {
     }
 
     public func canKey(_ index: Int) -> Bool {
-        members[index].visible && !members[index].clickThrough
+        members[index].canKey
     }
 
     public func apply(index: Int, changes: DesktopChanges) {
         if changes.front && members[index].visible { bringToFront(index) }
         if changes.keys && canKey(index) { setFocus(index, active: true) }
+        if changes.releaseKeys && focus.keyIndex == index { setFocus(nil, active: focus.active) }
     }
 
     public func settleKey() {
@@ -1672,49 +1845,64 @@ public final class VirtualDesk {
     /// keys as windowed mode does; updates `selectedIndex` when one matches `--window KEY`
     /// (`Desk::drain_opened`, `d4cf8549d`).
     internal func drainOpened(desktop: VirtualDesktop, startup: Bool) {
-        guard let args = openedArgs else { return }
+        guard openedError == nil, let args = openedArgs else { return }
         while hasPendingOpens() {
             var specs = opened.take()
             for m in members where !m.isFinished && m.hasPendingSharedWindows {
-                specs.append(contentsOf: RuneMultiWindow.flatten(m.takePendingSharedWindows()))
+                specs.append(contentsOf: RuneMultiWindow.flattenWithOverlays(m.takePendingSharedWindows()))
             }
             if specs.isEmpty { break }
             for spec in specs {
-                if spec.key.isEmpty {
-                    standardError.write(Data("rune: empty window key\n".utf8))
-                    continue
-                }
-                if members.contains(where: { !$0.isFinished && $0.key == spec.key }) {
-                    standardError.write(Data("rune: a window keyed \"\(spec.key)\" is already open\n".utf8))
+                let taken = members.contains { !$0.isFinished && TextUTF8Key.equalBytes($0.key, spec.key) }
+                guard spec.admitOpen(keyTaken: taken) else {
+                    if let reason = spec.handle.failure() { standardError.write(Data("rune: \(reason)\n".utf8)) }
                     continue
                 }
                 guard spec.nativeHostEntry != nil else {
                     standardError.write(Data("rune: window \"\(spec.key)\" has no AppWindowSpec to host\n".utf8))
                     continue
                 }
-                let isTarget = args.windowName == spec.key
-                let member = spec.makeHostEntry().makeDesktopMember(scale: scale, dark: dark, isMain: false)
+                let isTarget = args.windowName.map { TextUTF8Key.equalBytes($0, spec.key) } == true
+                let member: any DesktopMember
+                do {
+                    try spec.validateQueuedHeadlessArguments()
+                    member = spec.makeHostEntry().makeDesktopMember(scale: scale, dark: dark, isMain: false)
+                    member.applyPreferences(args.prefer, textScale: args.textScale)
+                    try (member as? any DesktopToolingSession)?.applyLaunchOptions(
+                        args, selected: isTarget, applyScene: false)
+                } catch {
+                    spec.reject(error.localizedDescription)
+                    if openedError == nil { openedError = error }
+                    return
+                }
                 if let window = member as? any DesktopCaptureWindow {
                     window.captureRenderer = openedRenderer
                 }
-                if let handled = member as? any DesktopHandleHost {
-                    handled.attachHostHandle(spec.handle)
-                }
+                member.applyPreferences(livePreferences.prefer, textScale: livePreferences.textScale)
                 member.start(desktop: desktop)
                 let idx = members.count
                 let visible = member.visible
                 members.append(member)
+                if args.realtime { readyAfterFrame.append(idx) }
                 zOrder.append(idx)
-                zOrder.sort { !members[$0].onTop && members[$1].onTop }
+                zOrder.sort { members[$0].zRank < members[$1].zRank }
                 if isTarget { selectedIndex = idx }
                 if visible {
                     bringToFront(idx)
                     if canKey(idx) { setFocus(idx, active: true) }
                 }
                 if !startup {
-                    members[idx].advance(dt: 0.0)
+                    prepareForInput(members[idx])
                 }
             }
+        }
+    }
+
+    private func prepareForInput(_ member: any DesktopMember) {
+        if let window = member as? any DesktopCaptureWindow {
+            window.prepareForInput()
+        } else {
+            member.advance(dt: 0)
         }
     }
 
@@ -1722,7 +1910,7 @@ public final class VirtualDesk {
         for _ in 0..<Self.maxDrainPasses {
             var stepped = false
             for m in members where m.visible && m.isStale {
-                m.advance(dt: 0.0)
+                prepareForInput(m)
                 stepped = true
             }
             if !stepped { return }
@@ -1748,9 +1936,10 @@ public final class VirtualDesk {
             let m = members[i]
             let (ox, oy) = originPt(for: i)
             let f = m.frame
-            return m.visible && !m.clickThrough
+            return m.visible && m.opacity > 0
                 && point.0 >= ox && point.1 >= oy
                 && point.0 < ox + f[2] && point.1 < oy + f[3]
+                && m.hitLocal(Vec2(point.0 - ox, point.1 - oy))
         }
     }
 
@@ -1794,7 +1983,7 @@ public final class VirtualDesk {
             pointer = target.map { .pressed($0) } ?? .out
             if let i = target {
                 bringToFront(i)
-                setFocus(i, active: true)
+                if canKey(i) { setFocus(i, active: true) }
             } else {
                 setActive(false)
             }
@@ -1874,10 +2063,14 @@ public final class VirtualDesk {
     private func renderCompositeFrame(backdropRGBA: [UInt8], width: Int, height: Int,
                                       capture: (any DesktopMember) throws -> Frame?) rethrows -> Frame {
         let keyIndex = focus.focusedIndex
-        var layers: [(rgba: [UInt8], width: Int, height: Int, originPx: (Float, Float), cornerRadiusPx: Float, hasShadow: Bool, isKey: Bool)] = []
+        var opacities: [Float] = []
+        var srgbBlend: [Bool] = []
+        var layers: [DesktopComposite.WindowLayer] = []
         for i in zOrder {
             let m = members[i]
-            guard m.visible, let frame = try capture(m) else { continue }
+            guard m.visible, m.opacity > 0, let frame = try capture(m) else { continue }
+            opacities.append(m.opacity)
+            srgbBlend.append(m.srgbBlend)
             layers.append((
                 rgba: frame.rgba,
                 width: frame.width,
@@ -1893,7 +2086,7 @@ public final class VirtualDesk {
             width: width,
             height: height,
             scale: scale,
-            windows: layers
+            windows: layers, opacities: opacities, srgbBlend: srgbBlend
         )
     }
 
@@ -1908,98 +2101,148 @@ public final class VirtualDesk {
         width: Int,
         height: Int
     ) throws -> HeadlessRunner.Output {
+        try runHeadlessDesktop(args: args, options: options, desktop: desktop,
+                               backdropRGBA: backdropRGBA, width: width, height: height) { members }
+    }
+
+    /// Publish the resolved simulation before constructing a window. A factory
+    /// can inspect its own range, scale and placement and enqueue child windows.
+    static func runHeadlessDesktop(
+        args: ToolingArgs,
+        options: RunOptions,
+        desktop: VirtualDesktop,
+        backdropRGBA: [UInt8],
+        width: Int,
+        height: Int,
+        makeMembers: () -> [any DesktopMember]
+    ) throws -> HeadlessRunner.Output {
+        try InputTime.withVirtualInput(true) {
+            try runDesktopFrames(args: args, options: options, desktop: desktop,
+                                 backdropRGBA: backdropRGBA, width: width, height: height, makeMembers: makeMembers)
+        }
+    }
+
+    private static func runDesktopFrames(
+        args: ToolingArgs,
+        options: RunOptions,
+        desktop: VirtualDesktop,
+        backdropRGBA: [UInt8],
+        width: Int,
+        height: Int,
+        makeMembers: () -> [any DesktopMember]
+    ) throws -> HeadlessRunner.Output {
         let openedGuard = HeadlessOpenedGuard()
         defer { withExtendedLifetime(openedGuard) {} }
+        let validScale = max(0.5, args.pixelScale)
+        _ = try HeadlessRunner.cropsPx(args.cropRects, scale: validScale, frameWidth: width, frameHeight: height)
+        let sortedSteps = try HeadlessWindows.scriptSteps(args).sorted { $0.t < $1.t }
+        let timeline = try HeadlessTimeline.forRunner(args, steps: sortedSteps)
+        var firstPixels = HeadlessFirstPixels()
+        try args.validateVideoOutput()
+        let viewport = args.viewportOverride ?? Vec2(Float(width) / validScale, Float(height) / validScale)
+        let run = timeline.report(args, steps: sortedSteps, scale: validScale, size: viewport)
+        HeadlessRun.publish(run)
+        let members = makeMembers()
         // `selected` is `nil` while `--window KEY` waits for `RuneMultiWindow.openWindow` (`d4cf8549d`).
         let initialSelected: Int?
         if let key = args.windowName {
-            initialSelected = members.firstIndex(where: { $0.key == key })
+            initialSelected = members.firstIndex(where: { TextUTF8Key.equalBytes($0.key, key) })
         } else if !members.isEmpty {
             initialSelected = 0
         } else {
             throw ToolingError.invalidArgument("the app created no windows")
         }
         let missingWindow = MultiWindowError.unknownWindow(key: args.windowName ?? "", available: members.map(\.key))
-        let validScale = max(0.5, args.pixelScale)
-        let fps = max(1.0, args.fps)
-        for m in members {
+        let sceneIndex = initialSelected.flatMap { index -> Int? in
+            if let handle = (members[index] as? any DesktopHandleHost)?.hostHandle,
+               SharedStateRegistry.isShared(handle) { return 0 }
+            return index
+        } ?? 0
+        for (index, m) in members.enumerated() {
+            // Apply the launch defaults first. The window may override individual
+            // fields, and only subsequent script changes should override those.
+            m.applyPreferences(args.prefer, textScale: args.textScale)
+            // A dynamic target can be opened by a scene on the primary.
+            // Apply that scene once, before draining the newly opened specs.
+            try (m as? any DesktopToolingSession)?.applyLaunchOptions(
+                args, selected: initialSelected == index, applyScene: sceneIndex == index)
             m.start(desktop: desktop)
         }
-        let captureWindows = members.compactMap { $0 as? any DesktopCaptureWindow }
-        let gpu = try OffscreenGPURenderer.selected(for: args)
-        for member in captureWindows { member.captureRenderer = gpu }
+        firstPixels.stateReady()
         let originPt = (Float(desktop.primaryDisplay.frame[0]), Float(desktop.primaryDisplay.frame[1]))
-        let desk = VirtualDesk(members: members, origin: originPt, scale: validScale)
+        let desk = VirtualDesk(members: members, origin: originPt, scale: validScale,
+                               initialKey: args.windowName == nil ? nil : initialSelected)
         defer {
             for member in desk.members {
-                (member as? any DesktopCaptureWindow)?.captureRenderer = nil
+                guard let window = member as? any DesktopCaptureWindow else { continue }
+                window.collectPendingInteractions()
+                window.captureRenderer = nil
             }
+            InteractionOutbox.flush()
         }
         desk.selectedIndex = initialSelected
         desk.openedArgs = args
-        desk.openedRenderer = gpu
+        if args.realtime { desk.readyAfterFrame = Array(desk.members.indices) }
         desk.dark = args.darkOverride ?? true
         desk.drainOpened(desktop: desktop, startup: true)
+        if let error = desk.openedError { throw error }
+        // A scene may have opened the target. Resolve its device and frame
+        // sink after startup members have joined the desktop.
+        let captureWindows = desk.members.compactMap { $0 as? any DesktopCaptureWindow }
+        firstPixels.preparingGPU()
+        #if canImport(Metal)
+        let initialGpu = desk.selectedIndex.flatMap { (desk.members[$0] as? any DesktopCaptureWindow)?.initialGpu }
+            ?? captureWindows.lazy.compactMap(\.initialGpu).first
+        let gpu = try HeadlessExternalGpu.$current.withValue(initialGpu ?? HeadlessExternalGpu.current) {
+            try OffscreenGPURenderer.selected(for: args)
+        }
+        #else
+        let gpu = try OffscreenGPURenderer.selected(for: args)
+        #endif
+        firstPixels.gpuReady()
+        desk.openedRenderer = gpu
+        for member in captureWindows { member.captureRenderer = gpu }
+        if args.windowName != nil, let index = desk.selectedIndex, desk.canKey(index) {
+            desk.bringToFront(index)
+            desk.setFocus(index, active: true)
+        }
 
-        let steps: [ScriptStep]
-        if let scriptArg = args.scriptArg {
-            let trimmed = scriptArg.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("[") || trimmed.hasPrefix("{") {
-                steps = try HeadlessRunner.parseScript(jsonData: Data(trimmed.utf8))
-            } else {
-                let raw = try Data(contentsOf: URL(fileURLWithPath: scriptArg))
-                steps = try HeadlessRunner.parseScript(jsonData: raw)
+        let treeFrames = timeline.treeFrames
+        let sink = desk.selectedIndex.flatMap { (desk.members[$0] as? any DesktopCaptureWindow)?.frameSink }
+            ?? captureWindows.lazy.compactMap(\.frameSink).first
+        var outputArgs = args
+        outputArgs.pixelScale = validScale
+        let outputs = try HeadlessOutputs(args: outputArgs, viewport: nil, sink: sink)
+        var clip = HeadlessClip()
+        let overlay = HeadlessInputOverlay()
+        firstPixels.runtimeReady()
+        let startFrame = timeline.startFrame
+        let dumpDir = args.outDir ?? args.framesDir
+        let frames = timeline.frames
+        if let dumpDir { try FileManager.default.createDirectory(atPath: dumpDir, withIntermediateDirectories: true) }
+        let snapFrame = timeline.snapFrame
+        let stepCount = timeline.lastFrame
+        let endTime = Double(stepCount) * timeline.dt
+
+        // Only an actionable event at t = 0 requires layout before the
+        // first step. Marking time and selecting a window do not draw it.
+        let firstAction = sortedSteps.first { step in
+            switch step.action {
+            case .mark, .selectWindow: false
+            default: true
             }
-        } else {
-            steps = []
         }
-        let sortedSteps = steps.sorted { $0.t < $1.t }
-        let headlessEvents = HeadlessRunner.headlessEvents(from: sortedSteps)
-        var markTimes: [String: Double] = [:]
-        for step in sortedSteps {
-            if case .mark(let name) = step.action, markTimes[name] == nil {
-                markTimes[name] = step.t
-            }
+        if let firstAction, firstAction.t <= 1e-9 {
+            desk.drain(desktop: desktop, t: 0.0)
+            for m in desk.members { desk.prepareForInput(m) }
+            desk.drain(desktop: desktop, t: 0.0)
+            if let error = desk.openedError { throw error }
         }
-
-        let treeFrames: [(frame: Int, index: Int)] = try args.treeAt.enumerated().map { idx, specTime in
-            let t: Double
-            switch specTime {
-            case .seconds(let sec):
-                t = sec
-            case .mark(let expr):
-                t = try ToolingArgs.resolveMarkTime(expr, marks: markTimes)
-            }
-            return (frame: max(0, Int((t * fps).rounded())), index: idx)
-        }
-
-        let snapTime: Double
-        if let expr = args.atMarkExpr {
-            snapTime = try ToolingArgs.resolveMarkTime(expr, marks: markTimes)
-        } else if let atMark = args.atMark {
-            snapTime = max(0.0, (markTimes[atMark.name] ?? 0.0) + atMark.offset)
-        } else if let at = args.atTime {
-            snapTime = max(0.0, at)
-        } else {
-            snapTime = max(0.0, sortedSteps.last?.t ?? 0.0)
-        }
-        let snapFrame = snapTime > 0 ? max(1, Int(ceil(snapTime * fps - 1e-9))) : 0
-        let maxTreeFrame = treeFrames.map(\.frame).max() ?? 0
-        let stepCount = max(snapFrame, maxTreeFrame)
-        let endTime = max(snapTime, Double(stepCount) / fps)
-
-        // Initial t = 0.0 drain & render before any t > 0 script events.
-        desk.drain(desktop: desktop, t: 0.0)
-        desk.catchUp(desktop: desktop, t: 0.0)
-        for m in desk.members where m.visible {
-            m.advance(dt: 0.0)
-        }
-        desk.drain(desktop: desktop, t: 0.0)
-        desk.catchUp(desktop: desktop, t: 0.0)
 
         var stepIdx = 0
         var lastDown: (Float, Float) = (0, 0)
         var dragTarget: (Float, Float)? = nil
+        var resizeOrigins: [Int: Vec2] = [:]
         func resolvePoint(_ step: ScriptStep) throws -> (Float, Float) {
             switch step.position {
             case .xy(let x, let y):
@@ -2032,7 +2275,7 @@ public final class VirtualDesk {
             desk.drain(desktop: desktop, t: t)
             let selectedIndex = desk.selectedIndex ?? 0
             if case .selectWindow(let key) = step.action {
-                guard let idx = desk.members.lastIndex(where: { !$0.isFinished && $0.key == key }) else {
+                guard let idx = desk.members.lastIndex(where: { !$0.isFinished && TextUTF8Key.equalBytes($0.key, key) }) else {
                     throw ToolingError.invalidArgument("script: no open window with key \"\(key)\"")
                 }
                 if desk.members[idx].visible { desk.bringToFront(idx) }
@@ -2042,9 +2285,18 @@ public final class VirtualDesk {
             }
             if case .down = step.action { dragTarget = nil }
             let pt = try resolvePoint(step)
+            overlay.note(step, point: Vec2(pt.0, pt.1), time: t)
+            func targets() -> [any DesktopFocusKeyTarget] {
+                let key = desk.focus.keyIndex
+                let order = [key].compactMap { $0 } + desk.zOrder.reversed().filter { $0 != key }
+                return order.compactMap { desk.members[$0] as? any DesktopFocusKeyTarget }
+            }
             switch step.action {
             case .move:
                 desk.pointerInput(kind: .move, at: pt)
+            case .pointerLeave:
+                if let index = desk.pointer.windowIndex { desk.members[index].leave() }
+                if case .over = desk.pointer { desk.pointer = .out }
             case .down(let button, let mods):
                 lastDown = pt
                 desk.pointerInput(kind: .down(button, mods), at: pt)
@@ -2067,7 +2319,7 @@ public final class VirtualDesk {
                 desk.pointerInput(kind: .smartMagnify, at: pt)
             case let .fling(vx, vy):
                 desk.pointerInput(kind: .fling(vx: vx, vy: vy), at: pt)
-            case .keyDown(let ev), .keyRepeat(let ev):
+            case .keyDown(let ev):
                 if let k = desk.focus.focusedIndex {
                     desk.members[k].input(.keyDown(ev), at: (0, 0))
                 }
@@ -2076,13 +2328,53 @@ public final class VirtualDesk {
                 if let k = desk.focus.focusedIndex, let target = desk.members[k] as? any DesktopFocusKeyTarget {
                     target.scriptFocusKey(key, ring: ring)
                 }
-            case .keyUp, .physical, .physicalKey, .shortcut, .paste, .ime,
-                 .resize, .resizeDelta, .mark, .openUrl, .popupPick, .awaitKey, .selectWindow:
+            case .keyRepeat, .keyUp, .physical, .physicalKey, .paste, .ime:
+                if let k = desk.focus.focusedIndex, let target = desk.members[k] as? any DesktopFocusKeyTarget {
+                    target.scriptAction(step)
+                }
+            case .menu(let item):
+                try fireScriptMenu(item, through: targets().map { $0.fireMenu })
+            case .shortcut(let chord):
+                if !targets().contains(where: { $0.fireShortcut(chord) }) {
+                    throw ToolingError.invalidArgument("script shortcut: shortcut not found")
+                }
+            case .popupPick(let picked):
+                let windows = targets()
+                guard let owner = windows.first(where: { $0.popupOpen }) ?? windows.first else {
+                    throw ToolingError.invalidArgument("script popup: no open popup in any window")
+                }
+                try owner.resolvePopup(picked)
+            case .resize, .resizeDelta:
+                let i = desk.focus.keyIndex ?? selectedIndex
+                guard desk.members.indices.contains(i) else { break }
+                let member = desk.members[i]
+                let now = Vec2(member.frame[2], member.frame[3])
+                let size: Vec2
+                if case .resize(let absolute) = step.action {
+                    size = absolute
+                    resizeOrigins[i] = size
+                } else if case let .resizeDelta(dw, dh) = step.action {
+                    if dw == 0 && dh == 0 { resizeOrigins[i] = now }
+                    let origin = resizeOrigins[i] ?? now
+                    size = Vec2(origin.x + dw, origin.y + dh)
+                } else { break }
+                member.resizeBy(dw: size.x - now.x, dh: size.y - now.y)
+            case .openUrl:
+                throw ToolingError.invalidArgument("script open_url: a link opens in a single window's run (`--script` without a desktop)")
+            case .mark, .awaitKey, .selectWindow:
                 break
             case .windowFocus(let focused):
                 desk.setActive(focused)
             case .reopen:
                 desk.reopen(accessory: options.accessory, desktop: desktop, t: t)
+            case .clipboardChange:
+                for member in desk.members { member.runClipboardChangeHook() }
+            case .service:
+                throw ToolingError.invalidArgument("script service: service events run in a single window's run (`--script` without a desktop)")
+            case .prefer(let patch):
+                desk.applyPreferences(.init(prefer: patch))
+            case .textScale(let scale):
+                desk.applyPreferences(.init(textScale: scale))
             case .power(let ev):
                 for m in desk.members {
                     m.runPowerHook(ev)
@@ -2106,6 +2398,8 @@ public final class VirtualDesk {
                         }
                     }
                 }
+            case .share:
+                throw ToolingError.invalidArgument("script share: share events run in a single window's run (`--script` without a desktop)")
             case .openFiles:
                 throw ToolingError.invalidArgument("script open_files: files open in a single window's run (`--script` without a desktop)")
             case .fileDialogAnswer(let url):
@@ -2122,6 +2416,14 @@ public final class VirtualDesk {
                 if desk.members.indices.contains(idx) {
                     try desk.members[idx].resolveFileDialogFiles(urls)
                 }
+            case .userPresence(let answer):
+                let open = ([desk.focus.keyIndex].compactMap { $0 } + desk.zOrder.reversed())
+                    .first { desk.members[$0].isUserPresenceOpen() }
+                let idx = open ?? desk.focus.keyIndex ?? selectedIndex
+                guard desk.members.indices.contains(idx) else {
+                    throw UserPresenceError.failed("no user-presence request is open")
+                }
+                try desk.members[idx].resolveUserPresence(answer)
             case .dragFiles(let urls):
                 desk.fileInput(phase: .entered(urls.map { DroppedFile(url: $0) }, at: Vec2(pt.0, pt.1)), at: pt)
             case .dropFiles(let urls):
@@ -2159,39 +2461,98 @@ public final class VirtualDesk {
             try data.write(to: treeURL, options: .runeOutput)
         }
 
-        var windowFrames: [HeadlessWindowFrame] = []
+        func composite() throws -> Frame {
+            try desk.renderCompositeFrame(
+                backdropRGBA: backdropRGBA,
+                width: width,
+                height: height
+            ) { member in
+                if let window = member as? any DesktopCaptureWindow {
+                    return try window.capture(scale: validScale, gpu: gpu)
+                }
+                return member.renderFrame(scale: validScale)
+            }
+        }
+
+        var snapComposite: Frame?
         var capturedSnapTreeData: Data? = nil
         var writtenTreeAtPaths: [String] = []
+        var recorded: [HeadlessWindowFrame] = []
+        func recordChanges(at time: Double) {
+            for i in desk.members.indices {
+                let next = desk.snapshot(for: i, t: time)
+                if recorded.indices.contains(i) {
+                    let old = recorded[i]
+                    if next.frame == old.frame && next.visible == old.visible && next.focused == old.focused { continue }
+                    recorded[i] = next
+                } else {
+                    recorded.append(next)
+                }
+                run.appendWindowFrame(next)
+            }
+        }
         for k in 0...stepCount {
-            let rawT = Double(k) / fps
-            let t = (k == snapFrame) ? snapTime : min(endTime, rawT)
+            let frameStart = RuneExecutionContext.hostUptime
+            let t = Double(k) * timeline.dt
+            let ready = k == 0 ? [] : desk.readyAfterFrame
+            if k != 0 { desk.readyAfterFrame.removeAll() }
             if k == 0 {
                 // Record initial t = 0 state before firing any t = 0 script steps.
                 if sortedSteps.contains(where: { $0.t <= 1e-9 }) {
-                    for i in desk.members.indices {
-                        windowFrames.append(desk.snapshot(for: i, t: 0.0))
-                    }
+                    recordChanges(at: 0)
                 }
             }
             desk.drain(desktop: desktop, t: t)
+            if let error = desk.openedError { throw error }
             while stepIdx < sortedSteps.count && sortedSteps[stepIdx].t <= t + 1e-9 {
                 try applyStep(sortedSteps[stepIdx], at: t)
                 stepIdx += 1
                 desk.drainOpened(desktop: desktop, startup: false)
+                if let error = desk.openedError { throw error }
             }
-            if k == 1 && args.realtime {
-                for m in desk.members { m.runOnReady() }
-                desk.drainOpened(desktop: desktop, startup: false)
+            if !ready.isEmpty {
+                for i in ready where !desk.members[i].isFinished { desk.members[i].runOnReady() }
+                desk.drain(desktop: desktop, t: t)
+                if let error = desk.openedError { throw error }
             }
-            for m in desk.members where m.visible {
+            for m in desk.members where !m.isFinished {
                 m.advance(dt: 0.0)
+                if m.visible { try (m as? any DesktopCaptureWindow)?.checkFrame() }
             }
             desk.drain(desktop: desktop, t: t)
             desk.catchUp(desktop: desktop, t: t)
-            for i in desk.members.indices {
-                windowFrames.append(desk.snapshot(for: i, t: t))
-            }
+            if let error = desk.openedError { throw error }
+            recordChanges(at: t)
+            let dark = desk.focus.focusedIndex.flatMap { desk.members[$0].backdropDark() } ?? desk.dark
+            overlay.advance(viewport: viewport, args: outputArgs, at: t, dark: dark, srgbBlend: false)
             let atSnap = (k == snapFrame)
+            let index = k - startFrame
+            let inRange = index >= 0 && index < frames
+            if let selected = desk.selectedIndex, let window = desk.members[selected] as? any DesktopCaptureWindow {
+                if outputs.frameWriter == nil { outputs.frameWriter = window.frameSink.map(HeadlessFrameWriter.init) }
+                let bounds = desk.members[selected].frame
+                try outputs.bindTrace(Vec2(bounds[2], bounds[3]))
+                if let trace = outputs.trace {
+                    window.trace(trace, time: t, cpuMs: (RuneExecutionContext.hostUptime - frameStart) * 1000)
+                }
+            }
+            let sample = index.isMultiple(of: max(1, args.stripEvery ?? 1))
+            let deliver = inRange && (outputs.frameWriter != nil || args.videoPath != nil ||
+                (sample && (dumpDir != nil || args.stripPath != nil)))
+            let first = k == 0 && args.firstPixels
+            if atSnap || deliver || first {
+                let before = RuneExecutionContext.hostUptime
+                let compositeFrame = try composite()
+                if first {
+                    firstPixels.report(bytes: compositeFrame.rgba.count, frameCpuMs: (before - frameStart) * 1000,
+                                       readbackStarted: before)
+                }
+                let frame = try overlay.paint(compositeFrame)
+                if atSnap { snapComposite = frame }
+                if deliver {
+                    try outputs.deliver(frame, clip: &clip, index: index, time: t, sample: sample)
+                }
+            }
             let extraIndices = treeFrames.filter { $0.frame == k }.map(\.index)
             if atSnap || !extraIndices.isEmpty {
                 let data = try makeDesktopTreeData(at: t)
@@ -2214,16 +2575,8 @@ public final class VirtualDesk {
         if args.windowName != nil && desk.selectedIndex == nil {
             throw missingWindow
         }
-        let finalComposite = try desk.renderCompositeFrame(
-            backdropRGBA: backdropRGBA,
-            width: width,
-            height: height
-        ) { member in
-            if let window = member as? any DesktopCaptureWindow {
-                return try window.capture(scale: validScale, gpu: gpu)
-            }
-            return member.renderFrame(scale: validScale)
-        }
+        try outputs.finish()
+        let finalComposite = try snapComposite ?? composite()
         if let snapPath = args.snapPath {
             let snapURL = URL(fileURLWithPath: snapPath)
             try FileManager.default.createDirectory(at: snapURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -2240,26 +2593,14 @@ public final class VirtualDesk {
             }
         }
 
-        let run = HeadlessRun(
-            scriptPath: args.scriptArg,
-            events: headlessEvents,
-            scale: validScale,
-            fps: Float(fps),
-            size: Vec2(Float(width) / validScale, Float(height) / validScale),
-            start: 0.0,
-            frames: stepCount + 1,
-            end: endTime,
-            desktopPath: args.desktopPath,
-            windows: windowFrames
-        )
-        HeadlessRun.publish(run)
-
         return HeadlessRunner.Output(
             finalFrame: finalComposite,
             treeJSON: treeData,
             frameCount: stepCount + 1,
-            marks: markTimes,
+            marks: timeline.marks,
             windowKeys: desk.members.map(\.key),
+            tracePath: args.tracePath,
+            videoPath: args.videoPath,
             treeAtPaths: writtenTreeAtPaths
         )
     }

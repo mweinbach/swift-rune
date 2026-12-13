@@ -35,6 +35,22 @@ public struct SceneSetup: Sendable, Equatable {
 internal enum SceneSetupBuffer {
     private static let key = "rune.sceneSetup.current"
 
+    // Each capture owns a fresh reference. Detach the reference before
+    // releasing its views so even a reentrant deinit sees no active scope.
+    private static let windowsKey = "rune.sceneSetup.windows"
+
+    final class Windows: NSObject {
+        var specs: [Any] = []
+    }
+
+    static var windows: Windows? {
+        get { Thread.current.threadDictionary[windowsKey] as? Windows }
+        set {
+            if let newValue { Thread.current.threadDictionary[windowsKey] = newValue }
+            else { Thread.current.threadDictionary.removeObject(forKey: windowsKey) }
+        }
+    }
+
     static var current: SceneSetup {
         get { (Thread.current.threadDictionary[key] as? SceneSetupBox)?.setup ?? SceneSetup() }
         set { Thread.current.threadDictionary[key] = SceneSetupBox(newValue) }
@@ -71,18 +87,66 @@ public func sceneFocus(_ key: String, ring: Bool) {
     SceneSetupBuffer.current = setup
 }
 
+/// Register a secondary window sharing the host's model before the first
+/// frame. A scene, app initializer, or setup hook can make this window
+/// selectable with `--scene <name> --window <key>`. Playground stories, browser
+/// hosts, and calls outside those scopes discard the request.
+public func sceneWindow<State>(_ spec: SharedWindowSpec<State>) {
+    #if !os(WASI)
+    SceneSetupBuffer.windows?.specs.append(spec)
+    #endif
+}
+
+internal func downcastSceneWindows<State>(_ raw: [Any], as: State.Type) -> [SharedWindowSpec<State>] {
+    raw.compactMap { value in
+        if let spec = value as? SharedWindowSpec<State> { return spec }
+        #if DEBUG && !os(WASI)
+        FileHandle.standardError.write(Data("rune: scene_window state type mismatch (expected \(State.self))\n".utf8))
+        #endif
+        return nil
+    }
+}
+
+internal func withSceneSetupWindows<T>(
+    retainingWindows: Bool = true, _ body: () throws -> T
+) rethrows -> (T, SceneSetup, [Any]) {
+    let previous = SceneSetupBuffer.current
+    let outer = SceneSetupBuffer.windows
+    let scope = SceneSetupBuffer.Windows()
+    SceneSetupBuffer.current = SceneSetup()
+    SceneSetupBuffer.windows = scope
+    defer {
+        SceneSetupBuffer.windows = nil
+        scope.specs.removeAll()
+        SceneSetupBuffer.current = previous
+        SceneSetupBuffer.windows = outer
+    }
+    let out = try body()
+    return (out, SceneSetupBuffer.current, retainingWindows ? scope.specs : [])
+}
+
 /// Runs `body` (a scene function, initial state, `setup`, or Playground story) with a fresh scene
 /// setup buffer and returns its result alongside any `sceneHover` / `sceneFocus` calls it recorded;
 /// the caller's buffer is restored afterwards, even when `body` throws (`with_scene_setup`).
 public func withSceneSetup<T>(_ body: () throws -> T) rethrows -> (T, SceneSetup) {
-    let previous = SceneSetupBuffer.current
-    SceneSetupBuffer.current = SceneSetup()
-    defer { SceneSetupBuffer.current = previous }
-    let out = try body()
-    return (out, SceneSetupBuffer.current)
+    let (out, setup, _) = try withSceneSetupWindows(retainingWindows: false, body)
+    return (out, setup)
 }
 
 extension Runtime {
+    /// Use the same ordered request queue as AppHandle. The host applies
+    /// its key checks after static windows have claimed their names.
+    internal func mergeSceneWindows(_ raw: [Any], owner: AppShared<State>? = nil) {
+        let specs = downcastSceneWindows(raw, as: State.self)
+        guard !specs.isEmpty else { return }
+        if sharedState == nil, let owner {
+            linkPrimarySharedState(owner: owner, waker: waker)
+        }
+        let shared = promoteToSharedState()
+        for spec in specs { shared.queueOpen(spec, handle: WindowHandle(key: spec.key)) }
+        waker.wake()
+    }
+
     /// Queues `setup` to apply once the next frame has laid out (`FrameState::merge_scene_setup`).
     public func mergeSceneSetup(_ setup: SceneSetup) {
         guard !setup.isEmpty else { return }

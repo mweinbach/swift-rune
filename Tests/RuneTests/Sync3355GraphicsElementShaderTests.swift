@@ -104,7 +104,7 @@ struct Sync3355GraphicsElementShaderTests {
         #expect(tail.count == 1 && tail.resolve().params[0].x == Float(bitPattern: 0x0080_0000))
     }
 
-    @Test("uniform block ABI matches RuneShaderUniforms (304 bytes, std140 offsets)")
+    @Test("uniform block ABI matches RuneShaderUniforms (496 bytes, std140 offsets)")
     func uniformBlockLayout() {
         let draw = ElementShaderDraw(
             layerInstance: 3, spec: ShaderSpec(Self.invertWGSL), logicalSize: SIMD2(20, 10),
@@ -113,7 +113,7 @@ struct Sync3355GraphicsElementShaderTests {
         )
         let words = draw.uniformBlock(layerRect: SIMD4(8, 18, 44, 24), srgbBlend: true)
         #expect(words.count * 4 == ElementShaderDraw.uniformBlockSize)
-        #expect(ElementShaderDraw.uniformBlockSize == 304)
+        #expect(ElementShaderDraw.uniformBlockSize == 496)
         func f(_ i: Int) -> Float { Float(bitPattern: words[i]) }
         #expect(f(0) == 20 && f(1) == 10)              // size @0
         #expect(f(2) == 40 && f(3) == 20)              // pixel_size @8
@@ -203,6 +203,26 @@ struct Sync3355GraphicsElementShaderTests {
         #expect(rtHidden.elementShaders.isEmpty)
     }
 
+    @Test("clocked shaders stop under ancestor opacity or past clip, including mounted children")
+    func shaderClockRespectsTransformedAndInheritedVisibility() {
+        func ticks(x: Float, opacity: Float = 1, angle: Float = 0, blur: Float = 0) -> Bool {
+            let runtime = Runtime<Int>(state: 0, viewport: Vec2(64, 64), pixelScale: 2) { _, _ in
+                el().size(32, 32).clip().opacity(opacity).child(
+                    el().size(24, 24).offset(x, 0).rotate(angle).blur(blur)
+                        .shader(ElementShader(Self.clockRedWGSL).withClock())
+                        .child(el().size(24, 24).bg(.white)))
+            }
+            _ = runtime.renderFrame(at: 0.25)
+            return runtime.animSources & AnimSource.shaderClock != 0
+        }
+        #expect(ticks(x: 8))
+        #expect(ticks(x: 8, angle: 0.25))
+        #expect(!ticks(x: 80, angle: 0.25))
+        #expect(!ticks(x: 40))
+        #expect(ticks(x: 34, blur: 3))
+        #expect(!ticks(x: 4, opacity: 0))
+    }
+
     @Test("shader layers always isolate and are never mistaken for El.cache layers")
     func shaderLayersPlanAsIsolated() {
         let rt = Runtime<Int>(state: 0, viewport: Vec2(64, 64), pixelScale: 1.0) { _, _ in
@@ -255,7 +275,7 @@ struct Sync3355GraphicsElementShaderTests {
         #expect(x0 <= 10 && y0 <= 10 && x1 >= 30 && y1 >= 30, "damage covers the 20x20 element at (10, 10): \(draw)")
     }
 
-    @Test("cpu_painter_falls_back_to_unshaded_element")
+    @Test("CPU painter requests GPU handover and paints the unshaded element in degraded mode")
     func cpuPainterFallsBackToUnshadedElement() throws {
         let rt = Runtime<Int>(state: 0, viewport: Vec2(64, 64), pixelScale: 1.0) { _, _ in
             el().size(64, 64).p(8).child(el().size(32, 32).bg(Self.srgbColor(1, 0, 0)).shader(ElementShader(Self.invertWGSL)))
@@ -263,11 +283,29 @@ struct Sync3355GraphicsElementShaderTests {
         rt.clearColor = Color(r: 0, g: 0, b: 0, a: 1)
         let frame = rt.renderFrame(at: 0)
         var target = CpuBootTarget(width: frame.width, height: frame.height)
-        _ = try CpuPainter(threads: 1).paint(CpuBootScene(frame: frame), into: &target)
+        let painter = CpuPainter(threads: 1)
+        let scene = CpuBootScene(frame: frame)
+        #expect(NeedsGpu.elementShader.isDegradable)
+        #expect(scene.needsGpu() == .elementShader)
+        #expect(throws: NeedsGpu.elementShader) { _ = try painter.paint(scene, into: &target) }
+        _ = try painter.paint(scene.degraded(true), into: &target)
         let rgba = target.toRGBA8Tight()
         func px(_ x: Int, _ y: Int) -> [UInt8] { let at = (y * 64 + x) * 4; return Array(rgba[at..<(at + 4)]) }
         #expect(px(20, 20) == [255, 0, 0, 255], "CpuPainter must render shaded element unshaded")
         #expect(px(2, 2) == [0, 0, 0, 255], "background outside element must stay clear black")
+        #expect(throws: NeedsGpu.elementShader) { _ = try painter.paint(scene, into: &target) }
+
+        func requirement(visible: Bool) -> NeedsGpu? {
+            let rotated = Runtime<Int>(state: 0, viewport: Vec2(64, 64), pixelScale: 1) { _, _ in
+                el().size(64, 64).p(16).child(
+                    el().size(32, 32).bg(Self.srgbColor(1, 0, 0)).rotate(.pi / 2)
+                        .opacity(visible ? 1 : 0).shader(ElementShader(Self.invertWGSL))
+                )
+            }
+            return CpuBootScene(frame: rotated.renderFrame(at: 0)).needsGpu()
+        }
+        #expect(requirement(visible: true) == .elementShader)
+        #expect(requirement(visible: false) == nil)
     }
 
     // MARK: - WGSL → MSL
@@ -298,6 +336,11 @@ struct Sync3355GraphicsElementShaderTests {
             return select(acc, texel, dims.x < 1.0 || pos.x < 0.0);
         }
         """
+        let glsl = try ElementShaderGLSL.source(for: .withEntryPoint(rich, "main_fs"))
+        #expect(glsl.contains("wg_main_fs(rune_in.pos, rune_in.uv)"))
+        #expect(glsl.contains("textureLod(t_src, rune_gl_uv("))
+        #expect(glsl.contains("floatBitsToUint(wg_texel.a)"))
+        #expect(!glsl.contains("auto "))
         let out = try WGSLToMSL.translate(rich, entryPoint: "main_fs")
         #expect(out.entryArguments == ["in.pos", "in.uv"])
         #expect(out.source.contains("struct Wave {"))
@@ -323,10 +366,47 @@ struct Sync3355GraphicsElementShaderTests {
         ]
         for src in bad {
             #expect(throws: ElementShaderSourceError.self) { try ElementShaderMSL.source(for: ShaderSpec(src)) }
+            #expect(throws: ElementShaderSourceError.self) { try ElementShaderGLSL.source(for: ShaderSpec(src)) }
         }
     }
 
     #if canImport(Metal)
+    @Test("one frame keeps its unshaded siblings coherent after an asynchronous completion")
+    func metalFramePinsTheFirstCheckingResult() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(), let command = queue.makeCommandBuffer() else { return }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
+                                                                  width: 8, height: 8, mipmapped: false)
+        descriptor.usage = [.shaderRead, .renderTarget]
+        let texture = try #require(device.makeTexture(descriptor: descriptor))
+        let pool = LayersPool()
+        pool.elementShaderWake = Waker {}
+        let shader = ShaderSpec(Self.invertWGSL + "\n// one-frame shader pin")
+        var frame = RenderFrame(width: 8, height: 8)
+        frame.elementShaders = [0, 2].map {
+            ElementShaderDraw(layerInstance: $0, spec: shader, logicalSize: SIMD2(8, 8),
+                              elementRect: SIMD4(0, 0, 8, 8), scale: 1, time: 0, params: [], paramCount: 0)
+        }
+        func check(_ shaders: inout MetalFrameElementShaders, _ index: UInt32) -> (MTLTexture?, Bool) {
+            shaders.encode(frame: frame, beginIndex: index, source: texture, layerOrigin: .zero,
+                           contentSize: SIMD2(8, 8), device: device, commandBuffer: command, pool: pool)
+        }
+        var shaders = MetalFrameElementShaders(frame)
+        let first = check(&shaders, 0)
+        #expect(first.0 == nil && first.1)
+        let cache = try #require(pool.elementShaderCache)
+        cache.compiler.waitElementShaders()
+        #expect(!cache.compiler.checking)
+        let second = check(&shaders, 2)
+        #expect(second.0 == nil && second.1)
+        var next = MetalFrameElementShaders(frame)
+        let ready = check(&next, 2)
+        #expect(ready.0 != nil && !ready.1)
+        command.commit()
+        command.waitUntilCompleted()
+        #expect(command.status == .completed)
+    }
+
     @Test("translated and native MSL element shaders compile with Metal; bad shaders cache as broken")
     func metalCompilesAndCachesPipelines() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let cache = MetalElementShaderCache(device: device) else { return }
@@ -357,6 +437,9 @@ struct Sync3355GraphicsElementShaderTests {
         #expect(bounded.count == maxShaderPipelines, "pipeline cache stays bounded")
     }
 
+    #endif
+
+    #if canImport(Metal) || canImport(CRuneOffscreenGL)
     private func renderGPU<S>(_ rt: Runtime<S>, at t: Double, _ renderer: OffscreenGPURenderer) throws -> (frame: RenderFrame, px: (Int, Int) -> [UInt8]) {
         let frame = rt.renderFrame(at: t)
         let img = try renderer.renderOffscreen(frame)

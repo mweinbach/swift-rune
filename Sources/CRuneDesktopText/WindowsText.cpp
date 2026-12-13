@@ -5,6 +5,7 @@
 #include <d2d1.h>
 #include <wrl/client.h>
 #include "RuneDesktopText.h"
+#include "MarkOffsets.h"
 
 #include <algorithm>
 #include <array>
@@ -107,9 +108,44 @@ WCHAR *nextFamily(WCHAR *&cursor) {
     return name;
 }
 
-// Keep the process-private collection separate from the system collection.
-// Existing layouts retain the immutable collection they were created with.
+// A DirectWrite in-memory file borrows its bytes until its IUnknown is
+// released. Copy a Swift buffer once. The registration and all referencing
+// files (including previously shaped lines) then share that same allocation.
+class FontBytes final : public IUnknown {
+    std::atomic<ULONG> refs{1};
+    std::unique_ptr<uint8_t[]> data;
+public:
+    const uint32_t size;
+    explicit FontBytes(uint32_t length) : data(new (std::nothrow) uint8_t[length]), size(length) {}
+    uint8_t *bytes() const { return data.get(); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG remaining = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (!remaining) delete this;
+        return remaining;
+    }
+};
+
+constexpr size_t softFaceLimit = 64;
+
+// Keep Swift's process-private registrations separate from the temporary
+// DirectWrite loader and collections. Existing lines retain their immutable
+// layouts. A trim releases derived resources without forgetting registrations.
 class AppFonts {
+    struct Source {
+        ComPtr<IDWriteFontFile> file;
+        ComPtr<FontBytes> memory;
+    };
+    std::vector<Source> registrations;
     std::mutex lock;
     ComPtr<IDWriteFactory5> factory;
     ComPtr<IDWriteInMemoryFontFileLoader> loader;
@@ -117,18 +153,58 @@ class AppFonts {
     ComPtr<IDWriteFontCollection1> collection;
     std::atomic<uint64_t> gen{0};
 
-    bool append(IDWriteFontFile *file) {
+    void retire() {
+        if (!collection && !set && !loader) return;
+        collection.Reset();
+        set.Reset();
+        if (loader) {
+            factory->UnregisterFontFileLoader(loader.Get());
+            loader.Reset();
+        }
+        gen.fetch_add(1, std::memory_order_release);
+    }
+    bool addSource(IDWriteFontSetBuilder1 *builder, const Source &source) {
+        if (source.file) return SUCCEEDED(builder->AddFontFile(source.file.Get()));
+        if (!loader) {
+            ComPtr<IDWriteInMemoryFontFileLoader> candidate;
+            if (FAILED(factory->CreateInMemoryFontFileLoader(candidate.GetAddressOf())) ||
+                FAILED(factory->RegisterFontFileLoader(candidate.Get()))) return false;
+            loader = std::move(candidate);
+        }
+        ComPtr<IDWriteFontFile> file;
+        auto *owner = source.memory.Get();
+        return SUCCEEDED(loader->CreateInMemoryFontFileReference(factory.Get(), owner->bytes(), owner->size,
+                             static_cast<IUnknown *>(owner), file.GetAddressOf())) &&
+               SUCCEEDED(builder->AddFontFile(file.Get()));
+    }
+    bool build(const Source *newest) {
         ComPtr<IDWriteFontSetBuilder1> builder;
         ComPtr<IDWriteFontSet> nextSet;
         ComPtr<IDWriteFontCollection1> nextCollection;
-        if (FAILED(factory->CreateFontSetBuilder(builder.GetAddressOf())) ||
-            FAILED(builder->AddFontFile(file)) ||
-            (set && FAILED(builder->AddFontSet(set.Get()))) ||
-            FAILED(builder->CreateFontSet(nextSet.GetAddressOf())) ||
+        if (FAILED(factory->CreateFontSetBuilder(builder.GetAddressOf()))) return false;
+        if (newest && !addSource(builder.Get(), *newest)) return false;
+        if (set) {
+            if (FAILED(builder->AddFontSet(set.Get()))) return false;
+        } else {
+            // Preserve the last-registered-first lookup order after a trim.
+            for (auto it = registrations.rbegin(); it != registrations.rend(); ++it)
+                if (!addSource(builder.Get(), *it)) return false;
+        }
+        if (FAILED(builder->CreateFontSet(nextSet.GetAddressOf())) ||
             FAILED(factory->CreateFontCollectionFromFontSet(nextSet.Get(), nextCollection.GetAddressOf())))
             return false;
         set = std::move(nextSet);
         collection = std::move(nextCollection);
+        return true;
+    }
+    bool append(Source &&source) {
+        if (!build(&source)) {
+            // A failed in-memory file may already have been added to the
+            // loader. Never retain it or a half-rebuilt collection.
+            retire();
+            return false;
+        }
+        registrations.push_back(std::move(source));
         gen.fetch_add(1, std::memory_order_release);
         return true;
     }
@@ -137,39 +213,52 @@ public:
         if (textFactory())
             textFactory()->QueryInterface(__uuidof(IDWriteFactory5), reinterpret_cast<void **>(factory.GetAddressOf()));
     }
-    ~AppFonts() {
-        collection.Reset();
-        set.Reset();
-        if (loader) factory->UnregisterFontFileLoader(loader.Get());
-    }
+    ~AppFonts() { retire(); }
     uint64_t generation() const { return gen.load(std::memory_order_acquire); }
     bool addFile(const WCHAR *path) {
         std::lock_guard<std::mutex> guard(lock);
-        ComPtr<IDWriteFontFile> file;
-        return factory && SUCCEEDED(factory->CreateFontFileReference(path, nullptr, file.GetAddressOf())) &&
-            append(file.Get());
+        Source source;
+        return factory && SUCCEEDED(factory->CreateFontFileReference(path, nullptr, source.file.GetAddressOf())) &&
+            append(std::move(source));
     }
     bool addBytes(const uint8_t *bytes, uint32_t length) {
         std::lock_guard<std::mutex> guard(lock);
         if (!factory) return false;
-        if (!loader) {
-            ComPtr<IDWriteInMemoryFontFileLoader> candidate;
-            if (FAILED(factory->CreateInMemoryFontFileLoader(candidate.GetAddressOf())) ||
-                FAILED(factory->RegisterFontFileLoader(candidate.Get()))) return false;
-            loader = std::move(candidate);
+        for (const auto &entry : registrations) {
+            if (entry.memory && entry.memory->size == length &&
+                std::memcmp(bytes, entry.memory->bytes(), length) == 0) return true;
         }
-        ComPtr<IDWriteFontFile> file;
-        return SUCCEEDED(loader->CreateInMemoryFontFileReference(factory.Get(), bytes, length, nullptr,
-            file.GetAddressOf())) && append(file.Get());
+        Source source;
+        source.memory.Attach(new (std::nothrow) FontBytes(length));
+        if (!source.memory || !source.memory->bytes()) return false;
+        std::memcpy(source.memory->bytes(), bytes, length);
+        return append(std::move(source));
     }
     ComPtr<IDWriteFontCollection> find(const WCHAR *family) {
         if (gen.load(std::memory_order_acquire) == 0) return {};
         std::lock_guard<std::mutex> guard(lock);
+        if (registrations.empty()) return {};
+        if (!collection && !build(nullptr)) {
+            retire();
+            return {};
+        }
         UINT32 index = 0;
         BOOL found = FALSE;
-        if (collection && SUCCEEDED(collection->FindFamilyName(family, &index, &found)) && found)
+        if (SUCCEEDED(collection->FindFamilyName(family, &index, &found)) && found)
             return ComPtr<IDWriteFontCollection>(collection.Get());
         return {};
+    }
+    bool exceedsSoftLimit() {
+        std::lock_guard<std::mutex> guard(lock);
+        return registrations.size() > softFaceLimit;
+    }
+    void trim() {
+        std::lock_guard<std::mutex> guard(lock);
+        retire();
+    }
+    uint32_t loaderFiles() {
+        std::lock_guard<std::mutex> guard(lock);
+        return loader ? loader->GetFileCount() : 0;
     }
 };
 
@@ -205,6 +294,21 @@ struct FormatKeyHash {
     }
 };
 
+struct FormatCache {
+    struct Entry {
+        ComPtr<IDWriteTextFormat> format;
+        uint64_t lastUsed = 0;
+    };
+    std::mutex lock;
+    std::unordered_map<FormatKey, Entry, FormatKeyHash> cache;
+    uint64_t clock = 0;
+    uint64_t cachedAppGen = 0;
+};
+FormatCache &textFormats() {
+    static FormatCache cache;
+    return cache;
+}
+
 ComPtr<IDWriteTextFormat> cachedTextFormat(const char *family, bool mono, float size_px, int32_t weight, bool italic, bool rtl) {
     const int32_t clampedWeight = std::max(1, std::min(999, int(weight)));
     uint32_t sizeBits = 0;
@@ -212,14 +316,12 @@ ComPtr<IDWriteTextFormat> cachedTextFormat(const char *family, bool mono, float 
     const uint64_t appGen = appFonts().generation();
     FormatKey key{family && *family ? std::string(family) : std::string(), sizeBits, clampedWeight, appGen, mono, italic, rtl};
 
-    struct Entry {
-        ComPtr<IDWriteTextFormat> format;
-        uint64_t lastUsed = 0;
-    };
-    static std::mutex lock;
-    static std::unordered_map<FormatKey, Entry, FormatKeyHash> cache;
-    static uint64_t clock = 0;
-    static uint64_t cachedAppGen = 0;
+    auto &formats = textFormats();
+    auto &lock = formats.lock;
+    auto &cache = formats.cache;
+    auto &cachedAppGen = formats.cachedAppGen;
+    auto &clock = formats.clock;
+    using Entry = FormatCache::Entry;
     static constexpr size_t maxEntries = 128;
 
     {
@@ -361,11 +463,26 @@ struct ChromiumFaceFacts {
     bool hasMaxpInstructions = false;
 };
 
+struct FaceMetadata {
+    std::mutex lock;
+    std::array<ChromiumFaceFacts, 32> chromium;
+    size_t nextChromium = 0;
+
+    struct Hint { ComPtr<IDWriteFontFace> font; std::array<double, 5> values{}; };
+    std::array<Hint, 64> hints;
+    size_t nextHint = 0;
+};
+FaceMetadata &faceMetadata() {
+    static FaceMetadata cache;
+    return cache;
+}
+
 DWRITE_RENDERING_MODE chromiumRenderingMode(DWRITE_GLYPH_RUN &run) {
     const float gdi = std::max(1.F, std::round(run.fontEmSize * 64.F) / 64.F);
-    static std::array<ChromiumFaceFacts, 32> cache;
-    static size_t nextSlot = 0;
-    static std::mutex lock;
+    auto &metadata = faceMetadata();
+    auto &lock = metadata.lock;
+    auto &cache = metadata.chromium;
+    auto &nextSlot = metadata.nextChromium;
 
     std::vector<std::pair<UINT16, bool>> gaspRanges;
     bool hasMaxpInstructions = false;
@@ -436,6 +553,7 @@ struct ClusterSpan {
 };
 
 struct ShapedRun {
+    DWRITE_TEXT_RANGE textRange{};
     ComPtr<IDWriteFontFace> face;
     DWRITE_GLYPH_RUN glyphs{};
     DWRITE_MEASURING_MODE mode;
@@ -556,6 +674,7 @@ struct InkIndex {
         run->advances.reset(new (std::nothrow) FLOAT[count]);
         run->spans.reset(new (std::nothrow) ClusterSpan[count]);
         if (!run->ids || !run->advances || !run->spans) return E_OUTOFMEMORY;
+        run->textRange = {description->textPosition, description->stringLength};
         run->face = glyphs.fontFace;
         run->glyphs = glyphs;
         run->mode = mode;
@@ -613,6 +732,39 @@ struct InkIndex {
 
 // IDWriteTextLayout supplies the final shaped glyphs, including script-specific
 // kerning, substitutions, positions and fallback font faces in visual order.
+// IDWriteTextLayout retains the input. Copy offsets only when a run
+// actually needs correction. Both the shaped index and the bitmaps see
+// the same placement, so cluster extraction never drifts from the line.
+static bool stackMarks(const DWRITE_GLYPH_RUN &source,
+                       std::unique_ptr<DWRITE_GLYPH_OFFSET[]> &offsets) {
+    const auto n = source.glyphCount;
+    if (n < 2 || !source.glyphAdvances || !source.glyphIndices || source.isSideways ||
+        std::find(source.glyphAdvances, source.glyphAdvances + n, 0.0f) == source.glyphAdvances + n) return false;
+    DWRITE_FONT_METRICS face{};
+    source.fontFace->GetMetrics(&face);
+    if (!face.designUnitsPerEm || !(source.fontEmSize > 0)) return false;
+    const float scale = source.fontEmSize / face.designUnitsPerEm;
+    std::unique_ptr<DWRITE_GLYPH_METRICS[]> boxes(new (std::nothrow) DWRITE_GLYPH_METRICS[n]);
+    if (!boxes || FAILED(source.fontFace->GetDesignGlyphMetrics(source.glyphIndices, n, boxes.get(), FALSE))) return false;
+    RuneMarkEnvelope env{};
+    // DirectWrite's glyph indices are in logical order on both directions.
+    for (UINT32 i = 0; i < n; ++i) {
+        const auto &b = boxes[i];
+        const float y = source.glyphOffsets ? -source.glyphOffsets[i].ascenderOffset : 0;
+        const float top = y + (float(b.topSideBearing) - float(b.verticalOriginY)) * scale;
+        const float bottom = y + (float(b.advanceHeight) - float(b.bottomSideBearing) - float(b.verticalOriginY)) * scale;
+        const float dy = rune_mark_shift(&env, top, bottom, source.fontEmSize, source.glyphAdvances[i] > 0);
+        if (!std::isfinite(dy) || dy == 0) continue;
+        if (!offsets) {
+            offsets.reset(new (std::nothrow) DWRITE_GLYPH_OFFSET[n]{});
+            if (!offsets) return false;
+            if (source.glyphOffsets) std::copy_n(source.glyphOffsets, n, offsets.get());
+        }
+        offsets[i].ascenderOffset -= dy;
+    }
+    return bool(offsets);
+}
+
 class RunCollector final : public IDWriteTextRenderer {
     LONG refs = 1;
     MaskRun **tail = &runs;
@@ -664,6 +816,13 @@ public:
 
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(void *context, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode,
         const DWRITE_GLYPH_RUN *glyphs, const DWRITE_GLYPH_RUN_DESCRIPTION *description, IUnknown *) noexcept override {
+        std::unique_ptr<DWRITE_GLYPH_OFFSET[]> offsets;
+        DWRITE_GLYPH_RUN placed;
+        if (description && stackMarks(*glyphs, offsets)) {
+            placed = *glyphs;
+            placed.glyphOffsets = offsets.get();
+            glyphs = &placed;
+        }
         if (context) return static_cast<InkIndex *>(context)->capture(x, y, mode, *glyphs, description);
         DWRITE_FONT_METRICS face{};
         glyphs->fontFace->GetMetrics(&face);
@@ -857,6 +1016,13 @@ public:
     }
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(void *context, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode,
         const DWRITE_GLYPH_RUN *glyphs, const DWRITE_GLYPH_RUN_DESCRIPTION *description, IUnknown *) noexcept override {
+        std::unique_ptr<DWRITE_GLYPH_OFFSET[]> offsets;
+        DWRITE_GLYPH_RUN placed;
+        if (description && stackMarks(*glyphs, offsets)) {
+            placed = *glyphs;
+            placed.glyphOffsets = offsets.get();
+            glyphs = &placed;
+        }
         if (context) return static_cast<InkIndex *>(context)->capture(x, y, mode, *glyphs, description);
         if (glyphs->fontFace == lastFace && glyphs->fontEmSize == lastEm) return S_OK;
         lastFace = glyphs->fontFace;
@@ -1171,7 +1337,12 @@ extern "C" int32_t rune_desktop_line_quality_masks(const RuneDesktopLine *line, 
             glyph.glyphIndices = glyphs.glyphIndices + i;
             // The Rust experiment asks Swash for Source::Outline, including on color fonts.
             DWRITE_GLYPH_IMAGE_FORMATS formats;
+            // MinGW names the per-glyph overload separately in its COM headers.
+#if defined(__MINGW32__)
+            if (FAILED(face->GetGlyphImageFormats_(*glyph.glyphIndices, ppem, ppem, &formats))) return false;
+#else
             if (FAILED(face->GetGlyphImageFormats(*glyph.glyphIndices, ppem, ppem, &formats))) return false;
+#endif
             if (!(formats & (DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF))) continue;
             const auto p = points[span.first + i];
             const float pen = std::round((origin_x + p.x) * 4) / 4;
@@ -1438,10 +1609,10 @@ extern "C" int32_t rune_desktop_line_apple_hint_metrics(const RuneDesktopLine *l
     ComPtr<InkIndex> index;
     const auto *span = singleOutlineGlyph(line, owner, index);
     if (!span) return 0;
-    struct Entry { ComPtr<IDWriteFontFace> font; std::array<double, 5> values{}; };
-    static std::array<Entry, 64> cache;
-    static size_t next = 0;
-    static std::mutex lock;
+    auto &metadata = faceMetadata();
+    auto &lock = metadata.lock;
+    auto &cache = metadata.hints;
+    auto &next = metadata.nextHint;
     const auto &face = span->run->face;
     std::lock_guard<std::mutex> guard(lock);
     ComPtr<IDWriteFontFace5> comparable;
@@ -1458,6 +1629,35 @@ extern "C" int32_t rune_desktop_line_apple_hint_metrics(const RuneDesktopLine *l
     if (!e.values[0]) return 0;
     std::copy(e.values.begin(), e.values.end(), metrics);
     return 1;
+}
+
+int32_t rune_windows_direct_write_available(void) { return textFactory() != nullptr; }
+uint32_t rune_windows_loader_file_count(void) { return appFonts().loaderFiles(); }
+
+void rune_windows_trim_text_cache(int32_t mode) {
+    const bool retire = mode == 2 || appFonts().exceedsSoftLimit();
+    {
+        auto &formats = textFormats();
+        std::lock_guard<std::mutex> guard(formats.lock);
+        if (!retire && formats.cache.size() <= softFaceLimit) {
+            // Keep the registered loader and warm faces across idle frames.
+            // Contract excess buckets after a large format cache was cleared.
+            if (mode == 1) {
+                const auto cap = std::max<size_t>(16, 2 * formats.cache.size());
+                if (formats.cache.bucket_count() > cap) formats.cache.rehash(cap);
+            }
+            return;
+        }
+        decltype(formats.cache){}.swap(formats.cache);
+    }
+    {
+        auto &metadata = faceMetadata();
+        std::lock_guard<std::mutex> guard(metadata.lock);
+        metadata.chromium = {};
+        metadata.hints = {};
+        metadata.nextChromium = metadata.nextHint = 0;
+    }
+    appFonts().trim();
 }
 
 int32_t rune_desktop_register_font_file(const char *utf8_path) {
@@ -1615,6 +1815,77 @@ void rune_desktop_line_configure(RuneDesktopLine *line, const char *language, co
     const char *variations) {
     if (line) configureLine(*line, line->text.get(), line->position(line->byteCount), line->layout.Get(),
                             language, features, variations);
+}
+
+static std::unique_ptr<char[]> runFamily(const ShapedRun *run) {
+    ComPtr<IDWriteFontFace3> face;
+    ComPtr<IDWriteLocalizedStrings> names;
+    if (!run->face || FAILED(run->face.As(&face)) ||
+        FAILED(face->GetFamilyNames(&names)) || !names->GetCount()) return nullptr;
+    UINT32 name = 0, length = 0;
+    BOOL matched = FALSE;
+    if (FAILED(names->FindLocaleName(L"en-us", &name, &matched)) || !matched) name = 0;
+    if (FAILED(names->GetStringLength(name, &length)) || !length || length > 65535) return nullptr;
+    std::unique_ptr<wchar_t[]> wide(new (std::nothrow) wchar_t[length + 1]);
+    if (!wide || FAILED(names->GetString(name, wide.get(), length + 1))) return nullptr;
+    const int capacity = int(4 * length + 1);
+    std::unique_ptr<char[]> utf8(new (std::nothrow) char[capacity]);
+    if (!utf8 || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.get(), -1,
+                                      utf8.get(), capacity, nullptr, nullptr)) return nullptr;
+    return utf8;
+}
+
+void rune_desktop_line_family_at(RuneDesktopLine *line, int32_t byte,
+    RuneDesktopFamilyVisitor visit, void *context) {
+    if (!line || !line->layout || !visit || byte < 0 || byte >= line->byteCount) return;
+    const auto index = line->shapedIndex(line->layout.Get(), line->position(line->byteCount));
+    if (!index) return;
+    const UINT32 pos = line->position(byte);
+    for (const ShapedRun *run = index->runs; run; run = run->next) {
+        const auto range = run->textRange;
+        if (pos >= range.startPosition && pos - range.startPosition < range.length) {
+            if (auto family = runFamily(run)) visit(context, family.get());
+            return;
+        }
+    }
+}
+
+// Use the face chosen by DirectWrite, including run-local fallback and
+// private font collections. Typography applies only to that run's units.
+void rune_desktop_line_apply_families(RuneDesktopLine *line,
+    RuneDesktopFamilyResolver resolve, void *context) {
+    if (!line || !line->layout || !resolve) return;
+    const auto index = line->shapedIndex(line->layout.Get(), line->position(line->byteCount));
+    if (!index) return;
+    bool changed = false;
+    for (const ShapedRun *run = index->runs; run; run = run->next) {
+        auto utf8 = runFamily(run);
+        if (!utf8) continue;
+        float scale = 1;
+        const char *features = resolve(context, utf8.get(), &scale);
+        const auto range = run->textRange;
+        if (features && *features) {
+            ComPtr<IDWriteTypography> settings;
+            if (SUCCEEDED(textFactory()->CreateTypography(settings.GetAddressOf()))) {
+                readSettings(features, [&](UINT32 tag, double value) {
+                    if (value < 0 || value > UINT16_MAX || !std::isfinite(value) || value != std::floor(value)) return;
+                    settings->AddFontFeature({static_cast<DWRITE_FONT_FEATURE_TAG>(tag), UINT32(value)});
+                    if (tag == DWRITE_FONT_FEATURE_TAG_KERNING) {
+                        ComPtr<IDWriteTextLayout1> extended;
+                        if (SUCCEEDED(line->layout.As(&extended))) extended->SetPairKerning(value != 0, range);
+                    }
+                });
+                if (settings->GetFontFeatureCount() && SUCCEEDED(line->layout->SetTypography(settings.Get(), range)))
+                    changed = true;
+            }
+        }
+        FLOAT size = 0;
+        if (scale != 1 && std::isfinite(scale) && scale > 0 &&
+            SUCCEEDED(line->layout->GetFontSize(range.startPosition, &size)) &&
+            std::abs(size - run->glyphs.fontEmSize) < 0.001f &&
+            SUCCEEDED(line->layout->SetFontSize(size * scale, range))) changed = true;
+    }
+    if (changed) line->updateMetrics(line->layout.Get());
 }
 
 void rune_desktop_line_destroy(RuneDesktopLine *line) { delete line; }
@@ -1789,7 +2060,7 @@ int32_t rune_windows_line_blend_params(const RuneDesktopLine *line, float *gamma
         : (hasDefaults ? defaults->GetRenderingMode() : DWRITE_RENDERING_MODE_DEFAULT);
 
     ComPtr<IDWriteRenderingParams> custom;
-    if (SUCCEEDED(textFactory()->CreateCustomRenderingParams(
+    if (SUCCEEDED(static_cast<IDWriteFactory *>(textFactory())->CreateCustomRenderingParams(
             resolvedGamma, resolvedContrast, clearTypeLevel, dwGeometry, dwMode, custom.GetAddressOf())) && custom) {
         if (line->collector) {
             for (auto *run = line->collector->runs; run; run = run->next) {

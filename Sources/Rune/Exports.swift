@@ -44,10 +44,40 @@ public struct Color: Animatable, Hashable, Codable, Sendable {
         srgb(Float(r) / 255.0, Float(g) / 255.0, Float(b) / 255.0, Float(a) / 255.0)
     }
 
+    /// Decode the low 24 bits as opaque sRGB `0xRRGGBB`.
+    @inlinable
+    public static func srgb(_ rgb: UInt32) -> Color {
+        srgbU8(UInt8(truncatingIfNeeded: rgb >> 16),
+               UInt8(truncatingIfNeeded: rgb >> 8),
+               UInt8(truncatingIfNeeded: rgb))
+    }
+
+    /// Decode sRGB `0xRRGGBBAA` with straight alpha in the least significant byte.
+    @inlinable
+    public static func srgba(_ rgba: UInt32) -> Color {
+        srgbaU8(UInt8(truncatingIfNeeded: rgba >> 24),
+                UInt8(truncatingIfNeeded: rgba >> 16),
+                UInt8(truncatingIfNeeded: rgba >> 8),
+                UInt8(truncatingIfNeeded: rgba))
+    }
+
+    @inlinable
+    public static func srgbU8(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Color {
+        rgba8(r, g, b)
+    }
+
+    @inlinable
+    public static func srgbaU8(_ r: UInt8, _ g: UInt8, _ b: UInt8, _ a: UInt8) -> Color {
+        rgba8(r, g, b, a)
+    }
+
     /// Parses `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` (with or without leading `#`).
     public static func hex(_ str: String) -> Color? {
         var s = str.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("#") { s.removeFirst() }
+        // Hex color literals contain ASCII digits. Avoid interpreting
+        // Unicode lookalikes as bytes in imported vector assets.
+        guard s.utf8.count <= 8, s.utf8.allSatisfy({ $0 < 128 }) else { return nil }
         let chars = Array(s)
         func hexByte(_ hi: Character, _ lo: Character) -> UInt8? {
             guard let h = hi.hexDigitValue, let l = lo.hexDigitValue else { return nil }
@@ -146,23 +176,15 @@ public struct Color: Animatable, Hashable, Codable, Sendable {
         let lr = extendedSrgbDecode(r)
         let lg = extendedSrgbDecode(g)
         let lb = extendedSrgbDecode(b)
-        // CSS Color 4 linear Display P3 -> linear sRGB (D65; shared blue primary).
-        return Color(
-            r: 1.224_940_2 * lr - 0.224_940_18 * lg,
-            g: -0.042_056_955 * lr + 1.042_057 * lg,
-            b: -0.019_637_555 * lr - 0.078_636_05 * lg + 1.098_273_6 * lb,
-            a: a.clamped(to: 0...1)
-        )
+        let rgb = linearP3ToSrgb(SIMD3(lr, lg, lb))
+        return Color(r: rgb.x, g: rgb.y, b: rgb.z, a: a.clamped(to: 0...1))
     }
 
     /// Converts this linear sRGB color into Display P3 components `[r, g, b, a]` using the sRGB transfer curve (`rune::Color::to_p3`).
     @inlinable
     public func toP3() -> [Float] {
-        // CSS Color 4 linear sRGB -> linear Display P3 (D65; shared blue primary).
-        let pr = 0.822_461_96 * r + 0.177_538_04 * g
-        let pg = 0.033_194_2 * r + 0.966_805_8 * g
-        let pb = 0.017_082_63 * r + 0.072_397_44 * g + 0.910_519_9 * b
-        return [Self.extendedSrgbEncode(pr), Self.extendedSrgbEncode(pg), Self.extendedSrgbEncode(pb), a]
+        let p = linearSrgbToP3(SIMD3(r, g, b))
+        return [Self.extendedSrgbEncode(p.x), Self.extendedSrgbEncode(p.y), Self.extendedSrgbEncode(p.z), a]
     }
 
     /// Perceptual OKLCH constructor (`L in [0, 1]`, `C >= 0`, `hueDegrees in [0, 360)`).
@@ -354,9 +376,9 @@ public struct Color: Animatable, Hashable, Codable, Sendable {
     public func simd4(srgb: Bool) -> SIMD4<Float> {
         if srgb {
             return SIMD4<Float>(
-                RefShader.linearToSRGB(r),
-                RefShader.linearToSRGB(g),
-                RefShader.linearToSRGB(b),
+                Self.extendedSrgbEncode(r),
+                Self.extendedSrgbEncode(g),
+                Self.extendedSrgbEncode(b),
                 a.clamped(to: 0...1)
             )
         }
@@ -433,6 +455,12 @@ public struct Shadow: Sendable, Hashable, Codable {
     public var spread: Float
     public var color: Color
     public var inset: Bool
+
+    // Keep the source with the slot through copies, RTL mirroring, spring
+    // sampling and retirement. Ordinary shadows keep their original wire
+    // format and old encoded lists decode without this optional field.
+    var alphaCast: Bool?
+    var isAlphaCast: Bool { alphaCast == true }
 
     public init(
         x: Float = 0,

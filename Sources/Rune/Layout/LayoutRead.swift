@@ -160,6 +160,9 @@ struct LayoutSame: @unchecked Sendable {
 
 /// One layout dependency recorded by a view during a `Cx.layout*` call.
 struct LayoutReadEntry {
+    #if DEBUG
+    var source: PerfRegistration?
+    #endif
     var key: String
     var same: LayoutSame?
 
@@ -176,6 +179,7 @@ final class LayoutReadCollector {
     let rects: [String: [Float]?]
     var reads: [LayoutReadEntry] = []
     var viewportRead: Bool = false
+    var appDrag = DragViewRead()
     /// `Cx.windowSize` was read by this view pass (`61151c174`).
     var windowSizeRead: Bool = false
 
@@ -187,7 +191,8 @@ final class LayoutReadCollector {
         rects[key] ?? nil
     }
 
-    func noteRead(key: String, same: LayoutSame?) {
+    func noteRead(key: String, same: LayoutSame?, file: StaticString = #fileID,
+                  line: UInt = #line, column: UInt = #column) {
         let alreadyCounted = reads.contains { existing in
             guard existing.key == key else { return false }
             switch (existing.same, same) {
@@ -200,17 +205,13 @@ final class LayoutReadCollector {
             }
         }
         if !alreadyCounted {
-            reads.append(LayoutReadEntry(key: key, same: same))
+            var entry = LayoutReadEntry(key: key, same: same)
+            #if DEBUG
+            entry.source = .init(file: file, line: line, column: column)
+            #endif
+            reads.append(entry)
         }
     }
-}
-
-/// Retained state of all layout reads from the last committed view.
-struct LayoutSeenState {
-    var rects: [String: [Float]?] = [:]
-    var reads: [LayoutReadEntry] = []
-
-    var isEmpty: Bool { reads.isEmpty }
 }
 
 /// Fast key/path lookup index mirroring `crates/rune/src/runtime/key_index.rs`.
@@ -218,6 +219,15 @@ struct LayoutKeyIndex {
     private var firstByLeafKey: [String: Int] = [:]
     private var laterByLeafKey: [String: [Int]] = [:]
     private var byHighlightKey: [String: [Int]] = [:]
+
+    var retainedBytes: Int {
+        var bytes = firstByLeafKey.capacity * (MemoryLayout<(String, Int)>.stride + 1)
+        for entries in [laterByLeafKey, byHighlightKey] {
+            bytes += entries.capacity * (MemoryLayout<(String, [Int])>.stride + 1)
+            for values in entries.values { bytes += values.capacity * MemoryLayout<Int>.stride }
+        }
+        return bytes
+    }
     /// A prune or a replacement can provide different nodes in the same layout generation.
     private struct NodesID: Equatable {
         let stamp: UInt64
@@ -308,7 +318,7 @@ struct LayoutKeyIndex {
 
     /// The selector itself and each suffix after a slash may be the complete key.
     /// A slash can belong to a key, an ancestor scope, or both in different branches.
-    private static func forEachTail(of selector: String, _ visit: (String) -> Void) {
+    static func forEachTail(of selector: String, _ visit: (String) -> Void) {
         visit(selector)
         let bytes = selector.utf8
         for slash in bytes.indices where bytes[slash] == 0x2f {
@@ -319,7 +329,7 @@ struct LayoutKeyIndex {
 
     /// Rune compares the nearest keyed path components above a complete element or highlight
     /// key. A scoped selector may begin partway through an ancestor whose key contains slashes.
-    private static func matches<N>(
+    static func matches<N>(
         selector: String, key: String, ancestor: Int?, nodes: [N],
         keyOf: (N) -> String?, parentOf: (N) -> Int?
     ) -> Bool {
@@ -427,8 +437,9 @@ struct LayoutKeyIndex {
 
 extension SIMD4: LiveValue where Scalar == Float {
     public func encodeLiveLanes() -> MotionLanes? {
-        guard !x.isNaN && !y.isNaN && !z.isNaN && !w.isNaN else { return nil }
-        return MotionLanes(x, y, z, w)
+        guard let a = x.encodeLiveLanes(), let b = y.encodeLiveLanes(),
+              let c = z.encodeLiveLanes(), let d = w.encodeLiveLanes() else { return nil }
+        return MotionLanes(a.l0, b.l0, c.l0, d.l0)
     }
 
     public static func decodeLiveLanes(_ lanes: MotionLanes) -> SIMD4<Float> {
@@ -441,10 +452,12 @@ extension SIMD4: LiveValue where Scalar == Float {
 extension Cx {
     /// Laid-out rect `[x, y, w, h]` of `key` (or `"outer/inner"` key path) in unscrolled window
     /// points, or `nil` if unmounted. Scrolling never triggers re-evaluation of views reading this.
-    public func layout(_ key: String) -> [Float]? {
-        let memoRect = MemoScope.isInsideMemo ? MemoScope.readLayout(key) : nil
-        layoutCollector.noteRead(key: key, same: nil)
-        let rect = layoutCollector.seenRect(for: key) ?? memoRect
+    public func layout(_ key: String, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> [Float]? {
+        // A skipped memo did not refresh the collector. A settle can now be
+        // reading a newer layout (including an unmounted key). Return the same
+        // geometry that the memo records for its next invalidation.
+        let rect = MemoScope.isInsideMemo ? MemoScope.readLayout(key) : layoutCollector.seenRect(for: key)
+        layoutCollector.noteRead(key: key, same: nil, file: file, line: line, column: column)
         envState.reads.layoutReads.append(.layout(key: key, rect: rect.map { MotionRect.fromXYWH($0[0], $0[1], $0[2], $0[3]) }))
         return rect
     }
@@ -454,35 +467,34 @@ extension Cx {
     public func layoutWith<T: Equatable>(
         _ key: String,
         token: AnyHashable? = nil,
-        _ transform: @escaping ([Float]) -> T
+        _ transform: @escaping ([Float]) -> T,
+        file: StaticString = #fileID, line: UInt = #line, column: UInt = #column
     ) -> T? {
-        let memoRect = MemoScope.isInsideMemo ? MemoScope.peekLayoutRect(key, window: false) : nil
-        let rect = layoutCollector.seenRect(for: key) ?? memoRect
+        let rect = MemoScope.isInsideMemo ? MemoScope.peekLayoutRect(key, window: false)
+            : layoutCollector.seenRect(for: key)
         let built = MemoScope.makeLayoutWithRead(key, window: false, rect: rect, transform)
         if MemoScope.isInsideMemo {
             MemoScope.recordLayoutRead(built.read)
         }
-        layoutCollector.noteRead(key: key, same: LayoutSame.make(token: token, transform))
+        layoutCollector.noteRead(key: key, same: LayoutSame.make(token: token, transform), file: file, line: line, column: column)
         envState.reads.layoutReads.append(built.read)
         return built.value
     }
 
     /// `[width, height]` of `Cx.layout(key)`, re-running only when size changes.
-    public func layoutSize(_ key: String) -> [Float]? {
-        let memoSize = MemoScope.isInsideMemo ? MemoScope.readLayoutSize(key) : nil
-        let rect = layoutCollector.seenRect(for: key)
-        let value = rect.map(LayoutReadConstants.rectSize) ?? memoSize
-        layoutCollector.noteRead(key: key, same: LayoutSame.size)
+    public func layoutSize(_ key: String, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> [Float]? {
+        let value = MemoScope.isInsideMemo ? MemoScope.readLayoutSize(key)
+            : layoutCollector.seenRect(for: key).map(LayoutReadConstants.rectSize)
+        layoutCollector.noteRead(key: key, same: LayoutSame.size, file: file, line: line, column: column)
         envState.reads.layoutReads.append(.layoutSize(key: key, size: value.map { Vec2($0[0], $0[1]) }))
         return value
     }
 
     /// Laid-out rect `[x, y, w, h]` of `key` in window points *after* ancestor scroll offsets.
-    public func windowLayout(_ key: String) -> [Float]? {
-        let memoRect = MemoScope.isInsideMemo ? MemoScope.readWindowLayout(key) : nil
+    public func windowLayout(_ key: String, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> [Float]? {
         let winKey = LayoutReadConstants.windowKey(key)
-        layoutCollector.noteRead(key: winKey, same: nil)
-        let rect = layoutCollector.seenRect(for: winKey) ?? memoRect
+        let rect = MemoScope.isInsideMemo ? MemoScope.readWindowLayout(key) : layoutCollector.seenRect(for: winKey)
+        layoutCollector.noteRead(key: winKey, same: nil, file: file, line: line, column: column)
         envState.reads.layoutReads.append(.windowLayout(key: key, rect: rect.map { MotionRect.fromXYWH($0[0], $0[1], $0[2], $0[3]) }))
         return rect
     }
@@ -491,23 +503,24 @@ extension Cx {
     public func windowLayoutWith<T: Equatable>(
         _ key: String,
         token: AnyHashable? = nil,
-        _ transform: @escaping ([Float]) -> T
+        _ transform: @escaping ([Float]) -> T,
+        file: StaticString = #fileID, line: UInt = #line, column: UInt = #column
     ) -> T? {
         let winKey = LayoutReadConstants.windowKey(key)
-        let memoRect = MemoScope.isInsideMemo ? MemoScope.peekLayoutRect(key, window: true) : nil
-        let rect = layoutCollector.seenRect(for: winKey) ?? memoRect
+        let rect = MemoScope.isInsideMemo ? MemoScope.peekLayoutRect(key, window: true)
+            : layoutCollector.seenRect(for: winKey)
         let built = MemoScope.makeLayoutWithRead(key, window: true, rect: rect, transform)
         if MemoScope.isInsideMemo {
             MemoScope.recordLayoutRead(built.read)
         }
-        layoutCollector.noteRead(key: winKey, same: LayoutSame.make(token: token, transform))
+        layoutCollector.noteRead(key: winKey, same: LayoutSame.make(token: token, transform), file: file, line: line, column: column)
         envState.reads.layoutReads.append(built.read)
         return built.value
     }
 
     /// Laid-out rect `[x, y, w, h]` of the first element keyed `key` inside `scope` (`Cx::layout_in`).
-    public func layoutIn(_ scope: String, _ key: String) -> [Float]? {
-        layout(LayoutReadConstants.scopedKey(scope, key))
+    public func layoutIn(_ scope: String, _ key: String, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> [Float]? {
+        layout(LayoutReadConstants.scopedKey(scope, key), file: file, line: line, column: column)
     }
 
     /// `layoutWith` for the first element keyed `key` inside `scope` (`Cx::layout_in_with`).
@@ -515,19 +528,20 @@ extension Cx {
         _ scope: String,
         _ key: String,
         token: AnyHashable? = nil,
-        _ transform: @escaping ([Float]) -> T
+        _ transform: @escaping ([Float]) -> T,
+        file: StaticString = #fileID, line: UInt = #line, column: UInt = #column
     ) -> T? {
-        layoutWith(LayoutReadConstants.scopedKey(scope, key), token: token, transform)
+        layoutWith(LayoutReadConstants.scopedKey(scope, key), token: token, transform, file: file, line: line, column: column)
     }
 
     /// `[width, height]` of `layoutIn(scope, key)` (`Cx::layout_size_in`).
-    public func layoutSizeIn(_ scope: String, _ key: String) -> [Float]? {
-        layoutSize(LayoutReadConstants.scopedKey(scope, key))
+    public func layoutSizeIn(_ scope: String, _ key: String, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> [Float]? {
+        layoutSize(LayoutReadConstants.scopedKey(scope, key), file: file, line: line, column: column)
     }
 
     /// Post-scroll window-coordinate rect `[x, y, w, h]` of `key` inside `scope` (`Cx::window_layout_in`).
-    public func windowLayoutIn(_ scope: String, _ key: String) -> [Float]? {
-        windowLayout(LayoutReadConstants.scopedKey(scope, key))
+    public func windowLayoutIn(_ scope: String, _ key: String, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> [Float]? {
+        windowLayout(LayoutReadConstants.scopedKey(scope, key), file: file, line: line, column: column)
     }
 
     /// Post-scroll `windowLayoutWith` for `key` inside `scope` (`Cx::window_layout_in_with`).
@@ -535,15 +549,16 @@ extension Cx {
         _ scope: String,
         _ key: String,
         token: AnyHashable? = nil,
-        _ transform: @escaping ([Float]) -> T
+        _ transform: @escaping ([Float]) -> T,
+        file: StaticString = #fileID, line: UInt = #line, column: UInt = #column
     ) -> T? {
-        windowLayoutWith(LayoutReadConstants.scopedKey(scope, key), token: token, transform)
+        windowLayoutWith(LayoutReadConstants.scopedKey(scope, key), token: token, transform, file: file, line: line, column: column)
     }
 
     /// Resolved `(side, align)` chosen by `Anchor` placement for the anchored element `key` (`Cx::anchor_placement`).
-    public func anchorPlacement(_ key: String) -> (Side, Align)? {
+    public func anchorPlacement(_ key: String, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> (Side, Align)? {
         let memoPlaced = MemoScope.isInsideMemo ? MemoScope.readAnchorPlacement(key) : nil
-        layoutCollector.noteRead(key: LayoutReadConstants.anchorKey(key), same: nil)
+        layoutCollector.noteRead(key: LayoutReadConstants.anchorKey(key), same: nil, file: file, line: line, column: column)
         let resolved: (Side, Align)?
         if let p = envState.anchorPlacements[key] {
             resolved = (p.side, p.align)
@@ -559,35 +574,45 @@ extension Cx {
 
 extension El {
     /// Called with this element's post-scroll laid-out rect `[x, y, w, h]` in window points
-    /// once after first layout and whenever it moves or resizes by more than 0.5 pt.
-    public func onLayout(_ handler: @escaping (inout State, [Float]) -> Void) -> Self {
-        onLayoutTx { s, rect, _ in handler(&s, rect) }
+    /// once after first layout, when the display scale changes, and whenever
+    /// it moves or resizes by more than 0.5 pt.
+    public func onLayout(_ handler: @escaping (inout State, [Float]) -> Void,
+                            file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        onLayoutTx({ s, rect, _ in handler(&s, rect) }, file: file, line: line, column: column)
     }
 
     /// `onLayout` with access to `Tx` (e.g., call `tx.liveOnly()` to avoid view rebuilds).
-    public func onLayoutTx(_ handler: @escaping (inout State, [Float], inout Tx) -> Void) -> Self {
+    public func onLayoutTx(_ handler: @escaping (inout State, [Float], inout Tx) -> Void,
+                           file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.layout, file, line, column)
         copy.handlers.onLayout = handler
+        copy.handlers.onLayoutExact = false
         return copy
     }
 
     /// `onLayout` in global screen points (`windowOrigin + rect.origin`). Also fires when
     /// `Runtime.setWindowOrigin(_:)` moves the window without a relayout.
-    public func onScreenLayout(_ handler: @escaping (inout State, [Float]) -> Void) -> Self {
+    public func onScreenLayout(_ handler: @escaping (inout State, [Float]) -> Void,
+                               file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.screenLayout, file, line, column)
         copy.handlers.onScreenLayout = { s, rect, _ in handler(&s, rect) }
         return copy
     }
 
     /// Called with this element's drawn rect `[x, y, w, h]` in window points once its own and
     /// ancestors' springs have settled, on initial draw and whenever it moves by more than 0.5 pt.
-    public func onDrawnLayout(_ handler: @escaping (inout State, [Float]) -> Void) -> Self {
-        onDrawnLayoutTx { s, rect, _ in handler(&s, rect) }
+    public func onDrawnLayout(_ handler: @escaping (inout State, [Float]) -> Void,
+                            file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        onDrawnLayoutTx({ s, rect, _ in handler(&s, rect) }, file: file, line: line, column: column)
     }
 
     /// `onDrawnLayout` with access to `Tx` (`tx.liveOnly()` keeps live-only chases free of commits).
-    public func onDrawnLayoutTx(_ handler: @escaping (inout State, [Float], inout Tx) -> Void) -> Self {
+    public func onDrawnLayoutTx(_ handler: @escaping (inout State, [Float], inout Tx) -> Void,
+                                file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.drawnLayout, file, line, column)
         copy.handlers.onDrawnLayout = handler
         return copy
     }
@@ -597,15 +622,18 @@ extension El {
         var copy = self
         copy.drawnRectLive = rect
         copy.handlers.drawnRectUpdate = { r in rect.set(r) }
+        copy.handlers.drawnRectSink = .rect(rect)
         return copy
     }
 
     /// Writes each frame's drawn `[x, y, w, h]` (`SIMD4<Float>`) directly into `rect`.
     public func drawnRectInto(_ rect: Live<SIMD4<Float>>) -> Self {
         var copy = self
+        copy.drawnRectLive = nil
         copy.handlers.drawnRectUpdate = { r in
             rect.set(SIMD4<Float>(r.left, r.top, r.width, r.height))
         }
+        copy.handlers.drawnRectSink = .vector(rect)
         return copy
     }
 }

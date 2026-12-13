@@ -1,158 +1,6 @@
 import Foundation
 import Rune
 
-/// One selectable item in a `Combobox` (`rune_kit::combobox::ComboboxOption`).
-public struct ComboboxItem: Sendable, Equatable, Hashable {
-    public var id: String
-    public var label: String
-    public var detail: String
-    public var disabled: Bool
-
-    public init(id: String, label: String, detail: String = "", disabled: Bool = false) {
-        self.id = id
-        self.label = label
-        self.detail = detail
-        self.disabled = disabled
-    }
-
-    public init(_ opt: ComboboxOption<String>, disabled: Bool = false) {
-        self.id = opt.id
-        self.label = opt.label
-        self.detail = opt.detail ?? ""
-        self.disabled = disabled
-    }
-}
-
-/// Phase of a `ComboboxState` machine (`rune_kit::combobox::ComboboxPhase`).
-public enum ComboboxPhase: Sendable, Equatable {
-    case closed
-    /// `highlight`: the row id chosen by keys or pointer; `nil` selects the query's first enabled row.
-    case open(highlight: String?)
-}
-
-/// Input event processed by `ComboboxState.step(_:)` (`rune_kit::combobox::ComboboxEvent`).
-public enum ComboboxEvent: Sendable, Equatable {
-    case toggle(current: String?)
-    case close
-    case edited
-    case highlight(id: String, reveal: Bool)
-}
-
-/// Side effect emitted by `ComboboxState.step(_:)` (`rune_kit::combobox::ComboboxEffect`).
-public enum ComboboxEffect: Sendable, Equatable {
-    case reveal(String)
-}
-
-/// Combobox open/highlight/search state machine (`rune_kit::combobox::ComboboxState`).
-public struct ComboboxState: Sendable, Equatable {
-    public var search: TextEdit
-    public private(set) var phase: ComboboxPhase
-    public var trackedScrollY: Float = 0.0
-
-    public init(search: TextEdit = TextEdit(), phase: ComboboxPhase = .closed) {
-        self.search = search
-        self.phase = phase
-    }
-
-    public var isOpen: Bool {
-        if case .open = phase { return true }
-        return false
-    }
-
-    public var active: String? {
-        if case .open(let highlight) = phase { return highlight }
-        return nil
-    }
-
-    public mutating func close() {
-        _ = step(.close)
-    }
-
-    @discardableResult
-    public mutating func step(_ event: ComboboxEvent) -> [ComboboxEffect] {
-        switch (phase, event) {
-        case (.closed, .toggle(let current)):
-            search.clear()
-            search.preedit = nil
-            phase = .open(highlight: current)
-            trackedScrollY = 0.0
-            if let current {
-                return [.reveal(current)]
-            }
-            return []
-
-        case (.open, .toggle), (.open, .close):
-            phase = .closed
-            search.cancelPreedit()
-            return []
-
-        case (.open, .edited):
-            phase = .open(highlight: nil)
-            trackedScrollY = 0.0
-            return []
-
-        case (.open, .highlight(let id, let reveal)):
-            phase = .open(highlight: id)
-            return reveal ? [.reveal(id)] : []
-
-        case (.closed, _):
-            return []
-        }
-    }
-
-    /// Returns the index into `options` of the currently highlighted enabled row (or first enabled filtered row).
-    public func activeIndex(in options: [ComboboxItem], filtered: [Int]) -> Int? {
-        if let activeID = active,
-           let match = filtered.first(where: { !options[$0].disabled && options[$0].id == activeID }) {
-            return match
-        }
-        return filtered.first(where: { !options[$0].disabled })
-    }
-
-    /// Case-insensitive subsequence match score; contiguous runs and word boundaries rank highest.
-    public static func score(query: String, value: String) -> Int? {
-        let needle = Array(query)
-        var n = 0
-        var total = 0
-        var previous = false
-        var boundary = true
-
-        for ch in value.lowercased() {
-            if n < needle.count && ch == needle[n] {
-                total += 10 + (previous ? 12 : 0) + (boundary ? 8 : 0)
-                previous = true
-                n += 1
-            } else {
-                previous = false
-                total -= 1
-            }
-            boundary = !ch.isLetter && !ch.isNumber
-        }
-        return n == needle.count ? total : nil
-    }
-
-    /// Returns indices into `options` matching `query`, sorted by descending score then original order.
-    public static func filtered(_ options: [ComboboxItem], query: String) -> [Int] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return Array(options.indices) }
-        var matches: [(index: Int, score: Int)] = []
-        for (i, opt) in options.enumerated() {
-            let labelScore = score(query: q, value: opt.label)
-            let detailScore = opt.detail.isEmpty ? nil : score(query: q, value: opt.detail)
-            if let best = [labelScore, detailScore].compactMap({ $0 }).max() {
-                matches.append((i, best))
-            }
-        }
-        matches.sort { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.index < rhs.index
-        }
-        return matches.map(\.index)
-    }
-}
-
-/// Searchable select with Popover + borderless TextInput + virtualised lazy `PopupList`
-/// (`rune_kit::combobox::Combobox`).
 public struct Combobox<State> {
     private let key: String
     private let get: (State) -> ComboboxState
@@ -160,12 +8,25 @@ public struct Combobox<State> {
     private let options: [ComboboxItem]
     private var chooseHandler: ((inout State, String, inout Tx) -> Void)?
     private var currentID: String?
+    private var selection = ComboboxSelection()
+    private var removeHandler: ((inout State, String, inout Tx) -> Void)?
+    private var explicitLabel: String?
+    private var searchChange: ((inout State, String, inout Tx) -> Void)?
+    private var filterMode: ComboboxFilter = .builtIn
+    private var fillsParent = false
+    private var menu = MenuWidth()
+    private var leading: ((ComboboxItem) -> El<State>?)?
+    private var trailing: ((ComboboxItem, Bool) -> El<State>?)?
+    private var renderOption: ((ComboboxItem, Bool) -> El<State>)?
+    private var showCheck = true
+    private var footer: El<State>?
     private var placeholderText: String = ""
     private var searchPlaceholderText: String? = nil
     private var searchLabelText: String? = nil
     private var emptyText: String = "No results"
     private var widthValue: Float = 280.0
     private var maxHeightValue: Float = 192.0
+    private var boundaryKey = ""
     private var placementValue: Placement = .bottomStart
     private var triggerOverride: El<State>?
     private var isDisabled: Bool = false
@@ -203,6 +64,24 @@ public struct Combobox<State> {
         var copy = self
         copy.a11yLabel = text
         return copy
+    }
+
+    /// Display chips for a controlled selection and keep the search field open after a choice.
+    public func multiple(_ enabled: Bool = true) -> Self { with { $0.selection.multiple = enabled } }
+
+    /// Supply the selected IDs in display order. The first occurrence of each ID wins.
+    public func selected(_ ids: some Sequence<String>) -> Self { with { $0.selection.setIDs(ids) } }
+
+    public func selectedLabels(_ labels: some Sequence<String>) -> Self {
+        with { $0.selection.labels = Array(labels) }
+    }
+
+    public func closeOnChoose(_ close: Bool) -> Self { with { $0.selection.closeOnChoose = close } }
+
+    /// Removing a chip or hitting Backspace in an empty query calls this handler.
+    /// The default is the same handler as choosing a row, for apps that toggle membership.
+    public func onRemove(_ remove: @escaping (inout State, String, inout Tx) -> Void) -> Self {
+        with { $0.removeHandler = remove }
     }
 
     public func current(_ id: String?) -> Combobox<State> {
@@ -255,6 +134,13 @@ public struct Combobox<State> {
         return copy
     }
 
+    /// Confine the surface to a keyed pane. Clear with an empty key to use the window.
+    public func boundary(_ key: String) -> Self {
+        var copy = self
+        copy.boundaryKey = key
+        return copy
+    }
+
     /// Blurs what the window draws behind the open popover surface (`Combobox::backdrop_blur`).
     public func backdropBlur(_ sigma: Float) -> Combobox<State> {
         var copy = self
@@ -301,17 +187,56 @@ public struct Combobox<State> {
         return copy
     }
 
+    private func with(_ body: (inout Self) -> Void) -> Self {
+        var copy = self
+        body(&copy)
+        return copy
+    }
+
+    public func currentLabel(_ value: String?) -> Self { with { $0.explicitLabel = value } }
+    public func fill(_ flag: Bool = true) -> Self { with { $0.fillsParent = flag } }
+    public func menuWidth(_ points: Float) -> Self { with { $0.menu.setFixed(points) } }
+    public func menuMinWidth(_ points: Float) -> Self { with { $0.menu.setMinimum(points) } }
+    public func matchTriggerWidth(_ flag: Bool = true) -> Self { with { $0.menu.matchTrigger = flag } }
+    public func footer(_ node: El<State>) -> Self { with { $0.footer = node } }
+    public func showCheck(_ flag: Bool) -> Self { with { $0.showCheck = flag } }
+    public func renderOption(_ render: @escaping (ComboboxItem, Bool) -> El<State>) -> Self {
+        with { $0.renderOption = render }
+    }
+    public func optionLeading(_ render: @escaping (ComboboxItem) -> El<State>?) -> Self {
+        with { $0.leading = render }
+    }
+    public func optionTrailing(_ render: @escaping (ComboboxItem, Bool) -> El<State>?) -> Self {
+        with { $0.trailing = render }
+    }
+    public func onSearchChange(_ change: @escaping (inout State, String, inout Tx) -> Void) -> Self {
+        with { $0.searchChange = change }
+    }
+    public func externalFilter(_ flag: Bool = true) -> Self { filterMode(flag ? .external : .builtIn) }
+    public func filter(_ include: @escaping (ComboboxItem, String) -> Bool) -> Self { filterMode(.predicate(include)) }
+    public func filterWith(_ rank: @escaping ComboboxFilterFn) -> Self { filterMode(.custom(rank)) }
+    public func filterMode(_ filter: ComboboxFilter) -> Self { with { $0.filterMode = filter } }
+
     public func build(_ s: State, kit k: Kit, layer: inout [El<State>], cx: Cx<State>? = nil) -> El<State> {
-        buildInternal(stateValue: get(s), kit: k, layer: &layer, cx: cx)
+        buildInternal(get(s), kit: k, layer: &layer, cx: cx, renderTrigger: true, renderOverlay: true)
+    }
+
+    /// Stable anchor for a memoized trigger. This path does not rank or render rows.
+    public func buildTrigger(_ s: State, kit k: Kit, cx: Cx<State>? = nil) -> El<State> {
+        var layer: [El<State>] = []
+        return buildInternal(get(s), kit: k, layer: &layer, cx: cx, renderTrigger: true, renderOverlay: false)
+    }
+
+    public func buildOverlay(_ s: State, kit k: Kit, layer: inout [El<State>], cx: Cx<State>? = nil) {
+        let snapshot = get(s)
+        guard snapshot.isOpen && !isDisabled else { return }
+        _ = buildInternal(snapshot, kit: k, layer: &layer, cx: cx, renderTrigger: false, renderOverlay: true)
     }
 
     private func buildInternal(
-        stateValue comboState: ComboboxState,
-        kit k: Kit,
-        layer: inout [El<State>],
-        cx: Cx<State>?
+        _ comboState: ComboboxState, kit k: Kit, layer: inout [El<State>], cx: Cx<State>?,
+        renderTrigger: Bool, renderOverlay: Bool
     ) -> El<State> {
-        let selectedOpt = options.first { $0.id == currentID }
         let name = a11yLabel ?? placeholderText
         let defaultTriggerKey = "\(key)-value-trigger"
         let triggerKey = triggerOverride?.keyId ?? defaultTriggerKey
@@ -324,7 +249,11 @@ public struct Combobox<State> {
         let getter = get
         let upd = update
         let opts = options
-        let curID = currentID
+        let multiple = selection.multiple
+        let curID = multiple ? selection.ids.first : currentID
+        let config = selection.config
+        let filter = filterMode
+        let change = searchChange
 
         func scrollToOption(state st: inout ComboboxState, id: String, choices: [Int], tx: inout Tx) {
             guard let pos = choices.firstIndex(where: { opts[$0].id == id }) else { return }
@@ -340,64 +269,90 @@ public struct Combobox<State> {
             tx.scrollTo(viewportKey, offset: Vec2(0, st.trackedScrollY), animated: false)
         }
 
-        var triggerEl: El<State>
-        if let custom = triggerOverride {
-            triggerEl = custom
-        } else {
-            triggerEl = Select<State>(key + "-value", options: [])
-                .current(selectedOpt?.label)
-                .placeholder(placeholderText)
-                .label(name)
-                .appearance(.field)
-                .width(widthValue)
-                .open(open)
-                .disabled(isDisabled)
-                .trigger(kit: k)
-                .key(defaultTriggerKey)
-        }
-
-        if !isDisabled {
-            func toggleFromTrigger(_ s: inout State, _ tx: inout Tx) {
-                var wasOpen = false
-                upd(&s) { st in
-                    wasOpen = st.isOpen
-                    let effects = st.step(.toggle(current: curID))
-                    let choices = ComboboxState.filtered(opts, query: st.search.text)
-                    for eff in effects {
-                        if case .reveal(let id) = eff {
-                            scrollToOption(state: &st, id: id, choices: choices, tx: &tx)
-                        }
-                    }
-                }
-                if wasOpen {
-                    tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
-                } else {
-                    tx.focus(searchKey, focusVisible: tx.byKeys || tx.isFocusVisible)
-                }
+        func makeTrigger() -> El<State> {
+            var triggerEl: El<State>
+            if let custom = triggerOverride {
+                triggerEl = custom
+            } else if multiple {
+                triggerEl = makeChipTrigger(kit: k, key: defaultTriggerKey, name: name, open: open)
+            } else {
+                triggerEl = Select<State>(key + "-value", options: [])
+                    .currentLabel(resolveComboboxTriggerLabel(options, current: currentID, explicit: explicitLabel))
+                    .placeholder(placeholderText)
+                    .label(name)
+                    .appearance(.field)
+                    .width(widthValue)
+                    .fill(fillsParent)
+                    .disabled(isDisabled)
+                    .trigger(kit: k)
+                    .key(defaultTriggerKey)
             }
 
-            triggerEl = triggerEl
-                .onClick { s, tx in
-                    toggleFromTrigger(&s, &tx)
-                }
-                .onKey { s, ev, tx in
-                    switch ev.key {
-                    case .enter, .space, .arrowDown, .arrowUp, .text(" "):
-                        if tx.keyRepeat() { return true }
-                        toggleFromTrigger(&s, &tx)
-                        return true
-                    default:
-                        return false
+            if !isDisabled {
+                func toggleFromTrigger(_ s: inout State, _ tx: inout Tx) {
+                    var wasOpen = false
+                    var cleared = false
+                    upd(&s) { st in
+                        wasOpen = st.isOpen
+                        cleared = !wasOpen && !st.search.text.isEmpty
+                        let effects = st.step(.toggle(current: curID))
+                        guard !effects.isEmpty else { return }
+                        let choices = filter.apply(opts, query: st.search.text)
+                        for eff in effects {
+                            if case .reveal(let id) = eff {
+                                scrollToOption(state: &st, id: id, choices: choices, tx: &tx)
+                            }
+                        }
+                    }
+                    if cleared { change?(&s, "", &tx) }
+                    if wasOpen {
+                        tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
+                    } else {
+                        tx.focus(searchKey, focusVisible: tx.byKeys || tx.isFocusVisible)
                     }
                 }
+
+                triggerEl = triggerEl
+                    .onClick { s, tx in
+                        toggleFromTrigger(&s, &tx)
+                    }
+                    .onKey { s, ev, tx in
+                        switch ev.key {
+                        case .enter, .space, .arrowDown, .arrowUp, .text(" "):
+                            if tx.keyRepeat() { return true }
+                            toggleFromTrigger(&s, &tx)
+                            return true
+                        default:
+                            return false
+                        }
+                    }
+            }
+            return triggerEl.expanded(open)
         }
 
+        let trigger = renderTrigger ? makeTrigger() : nil
+        let anchor = anchorTrigger(RuneKit.triggerKey(key), trigger)
+        // The wrapper follows the parent alignment. Its value control
+        // measures its own width, even in a stretching column. A fixed
+        // custom trigger can only be measured through the wrapper when
+        // the overlay is built separately.
+        let result: El<State>
+        if fillsParent {
+            result = anchor.wFull().shrink(1)
+        } else if triggerOverride != nil, let trigger, case .points(let width) = trigger.layout.width {
+            result = anchor.w(width)
+        } else {
+            result = anchor
+        }
+        guard open && renderOverlay else { return result }
+        let menuWidth = menu.resolveFixed(
+            primary: defaultTriggerKey, fallbackKey: RuneKit.triggerKey(key), fallback: widthValue
+        )
         var popover = Popover<State>(key)
-            .trigger(triggerEl)
             .label(name)
-            .placement(placementValue)
+            .placement(placementValue).boundary(boundaryKey)
             .padding(0.0)
-            .width(widthValue)
+            .width(menuWidth)
             .animate(shouldAnimateFiltering)
             .open(open)
             .modalWheelOutside(modalWheelOutsideEnabled)
@@ -405,6 +360,7 @@ public struct Combobox<State> {
                 upd(&s) { $0.close() }
                 tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
             }
+        if let trigger { popover = popover.trigger(trigger) }
         if let sigma = backdropBlurSigma {
             popover = popover.backdropBlur(sigma)
         }
@@ -412,175 +368,96 @@ public struct Combobox<State> {
             popover = popover.surfaceFill(fill)
         }
 
-        guard open else {
-            return popover.build(kit: k, layer: &layer, cx: cx)
-        }
-
-        let choices = ComboboxState.filtered(options, query: comboState.search.text)
+        let choices = filter.apply(options, query: comboState.search.text)
         let active = comboState.activeIndex(in: options, filtered: choices)
         let activePos = active.flatMap { orig in choices.firstIndex(of: orig) }
-        let page = max(1, Int((maxHeightValue / max(1.0, rowHeight)).rounded(.down)) - 1)
+        let page = KitListNav.pageSize(viewport: maxHeightValue, rowHeight: rowHeight)
         let chooseCb = chooseHandler
+        let removeCb = removeHandler ?? chooseCb
 
         let resolvedSearchPlaceholder = searchPlaceholderText ?? RuneLabels.shared.label(for: .search(nil))
-        let trimmedSearchLabel = searchLabelText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedSearchLabel: String = if let custom = trimmedSearchLabel, !custom.isEmpty {
-            searchLabelText!
-        } else {
-            RuneLabels.shared.label(for: .search(name.isEmpty ? nil : name))
-        }
-
-        // Upstream builds the search on `TextInput` (`combobox.rs:353`), a single-line field.
-        var field: El<State> = Rune.textInput(
-            key: searchKey,
-            editAccess(
-                get: { getter($0).search },
-                set: { s, edit in upd(&s) { $0.search = edit } }
-            )
-        )
-            .singleLine()
+        let resolvedSearchLabel = comboboxSearchLabel(name, custom: searchLabelText)
+        var field = TextInput<State>(comboState.search)
+            .plain()
+            .leadingIcon(k.glyph.search)
+            .height(k.textSize(36))
+            .width(nil)
+            .placeholder(resolvedSearchPlaceholder)
             .label(resolvedSearchLabel)
             .autoComplete(.list)
-            .font(k.ty.uiCompact)
-            .color(k.c.textBase)
-            .placeholder(resolvedSearchPlaceholder, color: k.c.textFaint)
-            .caret(k.c.bgAccent, selection: k.alpha(k.c.textAccent, 0.30))
-            .grow(1.0)
-            .shrink(1.0)
-            .h(36.0)
-            .px(8.0)
-            .autofocus(true)
-        if let active, active < options.count {
-            field = field.activeDescendant("\(key)-option-\(options[active].id)")
-        }
-        if shouldAnimateFiltering {
-            field = field.animateLayout(k.motion.control).animateEditLayout()
-        }
-
-        field = field
+            .animateEditLayout(shouldAnimateFiltering)
+            .onEdit(editAccess(
+                get: { getter($0).search },
+                set: { s, edit in upd(&s) { $0.search = edit } }
+            ))
             .onChange { s, _, tx in
+                var query = ""
                 upd(&s) { st in
                     st.step(.edited)
-                    let updated = ComboboxState.filtered(opts, query: st.search.text)
-                    if let firstEnabled = updated.first(where: { !opts[$0].disabled }) {
-                        scrollToOption(state: &st, id: opts[firstEnabled].id, choices: updated, tx: &tx)
+                    query = st.search.text
+                    guard !filter.isExternal else { return }
+                    let updated = filter.apply(opts, query: query)
+                    if let first = updated.first(where: { !opts[$0].disabled }) {
+                        scrollToOption(state: &st, id: opts[first].id, choices: updated, tx: &tx)
                     } else {
-                        st.trackedScrollY = 0
                         tx.scrollTo(viewportKey, offset: .zero, animated: false)
                     }
                 }
+                change?(&s, query, &tx)
             }
-            .onInputKey { s, ev, tx in
-                var currentCombo = ComboboxState()
-                upd(&s) { currentCombo = $0 }
-                if currentCombo.search.preedit != nil {
-                    return ev.key == .enter || ev.key == .escape
+            .onKey { s, event, tx in
+                var outcome = ComboboxSearchKeyOutcome.ignored
+                var closed = false
+                upd(&s) { combo in
+                    outcome = applyComboboxSearchKey(
+                        &combo, options: opts, filter: filter, page: page, event: event, tx: &tx,
+                        config: config, reveal: scrollToOption
+                    )
+                    closed = !combo.isOpen
                 }
-                if ev.key == .escape {
-                    if !tx.keyRepeat() {
-                        upd(&s) { $0.close() }
-                        tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
-                    }
+                if closed { tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible) }
+                switch outcome {
+                case .ignored: return false
+                case .handled: return true
+                case .removeLast(let id):
+                    removeCb?(&s, id, &tx)
+                    return true
+                case .choose(let id):
+                    chooseCb?(&s, id, &tx)
                     return true
                 }
-                if ev.mods.alt || ev.mods.logo {
-                    return false
-                }
-                let currentChoices = ComboboxState.filtered(opts, query: currentCombo.search.text)
-                let enabled = currentChoices.filter { !opts[$0].disabled }
-                let act = currentCombo.activeIndex(in: opts, filtered: enabled)
-
-                if ev.key == .enter {
-                    if tx.keyRepeat() { return true }
-                    let chosenID = act.map { opts[$0].id }
-                    upd(&s) { $0.close() }
-                    tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
-                    if let chosenID {
-                        chooseCb?(&s, chosenID, &tx)
-                    }
-                    return true
-                }
-
-                let control = ev.mods.ctrl && !ev.mods.shift
-                let jump: Int?
-                if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift {
-                    switch ev.key {
-                    case .pageDown: jump = page
-                    case .pageUp: jump = -page
-                    case .end where currentCombo.search.text.isEmpty: jump = Int.max / 2
-                    case .home where currentCombo.search.text.isEmpty: jump = Int.min / 2
-                    default: jump = nil
-                    }
-                } else {
-                    jump = nil
-                }
-
-                if let jump {
-                    if !enabled.isEmpty {
-                        let idx = act.flatMap { enabled.firstIndex(of: $0) } ?? 0
-                        let clampedNext = min(max(0, idx + jump), enabled.count - 1)
-                        let nextID = opts[enabled[clampedNext]].id
-                        upd(&s) { st in
-                            let effects = st.step(.highlight(id: nextID, reveal: true))
-                            for eff in effects {
-                                if case .reveal(let id) = eff {
-                                    scrollToOption(state: &st, id: id, choices: currentChoices, tx: &tx)
-                                }
-                            }
-                        }
-                    }
-                    return true
-                }
-
-                let delta: Int?
-                switch ev.key {
-                case .arrowDown where !ev.mods.cmd && !ev.mods.ctrl:
-                    delta = 1
-                case .arrowUp where !ev.mods.cmd && !ev.mods.ctrl:
-                    delta = -1
-                case .text("n") where control, .command("n") where control:
-                    delta = 1
-                case .text("p") where control, .command("p") where control:
-                    delta = -1
-                default:
-                    delta = nil
-                }
-                guard let delta else { return false }
-
-                if !enabled.isEmpty {
-                    let idx = act.flatMap { enabled.firstIndex(of: $0) } ?? 0
-                    let count = enabled.count
-                    let nextIdx = ((idx + delta) % count + count) % count
-                    let nextID = opts[enabled[nextIdx]].id
-                    upd(&s) { st in
-                        let effects = st.step(.highlight(id: nextID, reveal: true))
-                        for eff in effects {
-                            if case .reveal(let id) = eff {
-                                scrollToOption(state: &st, id: id, choices: currentChoices, tx: &tx)
-                            }
-                        }
-                    }
-                }
-                return true
             }
 
-        // Build option rows lazily so only rows inside the mounted window construct PopupItem trees (`r472`).
-        let checkGlyph = k.glyph.checkSmall
-        let checkInk = k.c.iconBase
+        if let active, active < options.count {
+            field = field.activeDescendant("\(key)-option-\(options[active].id)")
+        }
+        // Keep Swift's public editor key for focus, direct editing and automation.
+        field.editActions.visual { $0.key(searchKey).traceKey("input").controls(viewportKey).autofocus(true) }
+
+        let (checkGlyph, checkInk, checkSize) = (k.glyph.checkSmall, k.c.iconBase, k.textSize(14))
+        let (leading, trailing, render, showCheck) = (leading, trailing, renderOption, showCheck)
+        let selected = multiple ? Set(selection.ids) : []
         let lazyRows = LazyPopupRows<State>(
             count: choices.count,
             idAt: { opts[choices[$0]].id },
             disabledAt: { opts[choices[$0]].disabled },
-            itemAt: { idx in
-                let opt = opts[choices[idx]]
-                let isCur = curID == opt.id
-                let checkIcon: El<State> = icon(checkGlyph, size: 14.0)
-                    .color(checkInk)
-                    .opacity(isCur ? 1.0 : 0.0)
-                return PopupItem<State>(opt.id, opt.label)
-                    .description(opt.detail)
-                    .disabled(opt.disabled)
-                    .trailing(checkIcon)
+            itemAt: { index in
+                let option = opts[choices[index]]
+                let chosen = multiple ? selected.contains(option.id) : curID == option.id
+                var item = PopupItem<State>(option.id, option.label).disabled(option.disabled).selected(chosen)
+                if let lead = leading?(option) { item = item.leading(lead) }
+                if let render {
+                    item = item.labelWith(render(option, chosen))
+                } else {
+                    item = item.description(option.detail)
+                }
+                var tail = trailing?(option, chosen)
+                if showCheck {
+                    let check: El<State> = icon(checkGlyph, size: checkSize).color(checkInk).opacity(chosen ? 1 : 0)
+                    tail = tail.map { row().gap(6).itemsCenter().child($0).child(check) } ?? check
+                }
+                if let tail { item = item.trailing(tail) }
+                return item
             }
         )
 
@@ -588,19 +465,15 @@ public struct Combobox<State> {
             .label(name)
             .maxHeight(maxHeightValue)
             .lazyRows(lazyRows)
+            .multiselectable(multiple)
             .active(activePos)
-            .scrollOffset(comboState.trackedScrollY)
-            .preferTrackedScroll(true)
             .emptyMessage(emptyText)
             .animateFiltering(shouldAnimateFiltering)
-            .onActive { s, i in
-                guard i < choices.count else { return }
-                let id = opts[choices[i]].id
-                upd(&s) { _ = $0.step(.highlight(id: id, reveal: false)) }
-            }
             .onChoose { s, id, tx in
-                upd(&s) { $0.close() }
-                tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
+                if config.closeOnChoose {
+                    upd(&s) { $0.close() }
+                    tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
+                }
                 chooseCb?(&s, id, &tx)
             }
             .buildList(kit: k, cx: cx)
@@ -609,11 +482,8 @@ public struct Combobox<State> {
         let searchHeader: El<State> = row()
             .key("header")
             .wFull()
-            .px(8.0)
-            .gap(6.0)
-            .itemsCenter()
-            .child(icon(k.glyph.search, size: 14.0).color(k.c.iconMuted))
-            .child(field)
+            .px(4.0)
+            .child(field.build(k, cx: cx).key("search"))
 
         let results: El<State> = col()
             .key("results")
@@ -623,7 +493,7 @@ public struct Combobox<State> {
             .minH(0.0)
             .child(list)
 
-        let body: El<State> = col()
+        var body: El<State> = col()
             .wFull()
             .shrink(1.0)
             .minH(0.0)
@@ -631,7 +501,71 @@ public struct Combobox<State> {
             .child(el().key("divider").wFull().h(1.0).bg(dividerColor).a11yHidden())
             .child(results)
 
-        popover = popover.child(body)
-        return popover.build(kit: k, layer: &layer, cx: cx)
+        if let footer {
+            body = body.child(el().key("footer-divider").wFull().h(1).bg(dividerColor).a11yHidden())
+                .child(col().key("footer").wFull().child(footer))
+        }
+        popover.child(body).buildOverlay(kit: k, layer: &layer, cx: cx)
+        return result
+    }
+}
+
+private extension Combobox {
+    func makeChipTrigger(kit k: Kit, key triggerKey: String, name: String, open: Bool) -> El<State> {
+        let c = k.c
+        let metrics = k.selectMetrics()
+        let remove = removeHandler ?? chooseHandler
+        var chips: El<State> = row().key("chips").grow(1).shrink(1).minW(0).flexWrap().gap(4).itemsCenter()
+        if selection.ids.isEmpty {
+            chips = chips.child(text(placeholderText).key("placeholder").font(k.ty.uiCompact)
+                .color(k.fieldPlaceholderColor()).truncate().a11yHidden())
+        } else {
+            let chipHeight = k.textSize(20)
+            let buttonSize = k.textSize(16)
+            let closeSize = k.textSize(10)
+            for (id, label) in resolveComboboxSelectedLabels(
+                options, selected: selection.ids, explicitLabels: selection.labels
+            ) {
+                var button: El<State> = el().key(comboboxChipRemoveKey(key, id)).size(buttonSize, buttonSize)
+                    .center().rounded(k.radius.sm).role(.button).label("Remove \(label)")
+                    .disabled(isDisabled).focusable(!isDisabled)
+                    .child(icon(k.glyph.close, size: closeSize).color(c.iconMuted).a11yHidden())
+                if !isDisabled {
+                    // Consume the press even for a read-only selection so the parent trigger stays closed.
+                    button = k.applyHoverMotion(button.hover(c.hover)).onPress { state, tx in
+                        remove?(&state, id, &tx)
+                    }
+                }
+                let caption: El<State> = text(label).key("label").font(k.ty.smallMedium)
+                    .color(c.textBase).shrink(1).truncate().a11yHidden()
+                let chip: El<State> = row().key(comboboxChipKey(key, id)).h(chipHeight).pl(6).pr(2)
+                    .gap(2).itemsCenter().rounded(k.radius.sm).bg(c.layer02).border(1, c.borderBase)
+                    .child(caption).child(button)
+                chips = chips.child(chip)
+            }
+        }
+        let glyph = open ? k.glyph.chevronUp : k.glyph.chevronDown
+        let chevron: El<State> = el().size(metrics.chevronBox, metrics.chevronBox).center()
+            .child(icon(glyph, size: metrics.chevron).key("chevron").color(c.iconMuted)).a11yHidden()
+        let base: El<State> = row().itemsCenter()
+        var trigger = (fillsParent ? base.wFull().shrink(1) : base.w(widthValue))
+            .key(triggerKey).minH(k.textSize(28)).pl(selection.ids.isEmpty ? 8 : 4).pr(6).py(3)
+            .gap(6).rounded(k.radius.md).bg(open ? kitOver(c.hover, c.bgBase) : c.bgBase)
+            .role(.combobox).label(name).disabled(isDisabled).focusable(!isDisabled)
+            .child(chips).child(chevron)
+        if let value = resolveComboboxMultiTriggerValue(
+            options, selected: selection.ids, explicitLabels: selection.labels, explicit: explicitLabel
+        ) {
+            trigger = trigger.a11yValue(value)
+        }
+        trigger = k.elevate(trigger, k.elevation.effectiveInput())
+        if open || isDisabled {
+            trigger = trigger.noFocusRing()
+        } else {
+            trigger = k.applyHoverMotion(
+                trigger.focusWithinRing(c.borderFocus, width: 1, offset: -1).focusWithinFlat().hover(c.hover)
+            )
+        }
+        return k.disabledDim(trigger, isDisabled)
     }
 }

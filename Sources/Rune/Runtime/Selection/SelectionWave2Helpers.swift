@@ -56,19 +56,32 @@ public enum SelectionRunExtender {
             return prim
         }
 
-        join(into: &primitives, rect: inputRect, fill: fill, radii: radii, clip: clip, turn: turn, reach: reach,
-             makePrimitive: makePrimitive)
+        // This standalone Swift API accepts a caller-owned draw list, so
+        // use its historic bounded search. Frame paint passes explicit slots.
+        var candidates = SelectionRectIndices()
+        for i in max(0, primitives.count - 256)..<primitives.count
+            where primitives[i].selectionIsRect && primitives[i].fill == fill && primitives[i].radii == radii {
+            candidates.record(i)
+        }
+        join(into: &primitives, indices: &candidates, rect: inputRect,
+             fill: fill, radii: radii, clip: clip, turn: turn, reach: reach, makePrimitive: makePrimitive)
     }
 
     internal static func join<P: SelectionPaintRect>(
-        into primitives: inout [P], rect input: SIMD4<Float>, fill: SIMD4<Float>, radii: SIMD4<Float>,
-        clip: SIMD4<Float>, turn: Float, reach: Float, makePrimitive: (SIMD4<Float>) -> P
+        into primitives: inout [P], indices: inout SelectionRectIndices,
+        rect input: SIMD4<Float>, fill: SIMD4<Float>, radii: SIMD4<Float>,
+        clip: SIMD4<Float>, turn: Float, reach: Float, joinFrom: Int = 0,
+        makePrimitive: (SIMD4<Float>) -> P
     ) {
         var rect = input
-        let from = max(0, primitives.count - 256)
+        indices.clamp(&rect, against: primitives, fill: fill, clip: clip)
+        guard rect.w > 0 else { return }
+        let from = max(joinFrom, primitives.count - 256)
         if turn == 0 {
             var foundIdx: Int? = nil
-            for idx in stride(from: primitives.count - 1, through: from, by: -1) {
+            for idx in indices.slots.reversed() {
+                guard idx >= joinFrom else { break }
+                guard primitives.indices.contains(idx) else { continue }
                 let p = primitives[idx]
                 guard p.selectionIsRect,
                       p.params.x == 0,
@@ -94,12 +107,12 @@ public enum SelectionRunExtender {
                 if covered {
                     let left = min(prevRect.x + prevRect.z, rect.x)
                     rect = SIMD4<Float>(left, top, max(0, rect.x + rect.z - left), bottom - top)
-                    primitives.append(makePrimitive(rect))
+                    indices.append(makePrimitive(rect), into: &primitives)
                 } else {
                     let right = max(prevRect.x, rect.x + rect.z)
-                    primitives[at].rect.z = right - prevRect.x
-                    primitives[at].rect.y = top
-                    primitives[at].rect.w = bottom - top
+                    var merged = SIMD4(prevRect.x, top, right - prevRect.x, bottom - top)
+                    indices.clamp(&merged, against: primitives, fill: fill, clip: clip, skipping: at)
+                    if merged.w > 0 { primitives[at].rect = merged }
                 }
                 return
             }
@@ -124,7 +137,7 @@ public enum SelectionRunExtender {
             }
         }
 
-        primitives.append(makePrimitive(rect))
+        indices.append(makePrimitive(rect), into: &primitives)
     }
 }
 
@@ -547,7 +560,7 @@ extension TextShapeKey {
         var h = fnvOffset
         mixString(&h, text)
         mixUInt64(&h, UInt64(pixelScale.bitPattern))
-        mix(&h, wrapAnywhere ? 1 : 0)
+        mix(&h, wrapAnywhere || style.wrapAnywhere ? 1 : 0)
         mixUInt64(&h, UInt64(style.size.bitPattern))
         mixUInt64(&h, UInt64(style.weight.bitPattern))
         mixUInt64(&h, UInt64((style.lineHeight ?? -1).bitPattern))
@@ -570,23 +583,64 @@ extension TextShapeKey {
         case .trailing: mix(&h, 2)
         case .justified: mix(&h, 3)
         }
-        if let spans {
+        // Match the layout projection's paint-only proof. A recolor must
+        // retain the geometry key, even if it introduces new span edges.
+        if let spans = TextSpan.layoutSpans(spans) {
             mixUInt64(&h, UInt64(spans.count))
             for s in spans {
                 mixString(&h, s.text)
                 mixUInt64(&h, UInt64((s.weight ?? -1).bitPattern))
                 mixUInt64(&h, UInt64((s.size ?? -1).bitPattern))
-                mix(&h, (s.italic ? 1 : 0) | (s.monospace ? 2 : 0) | (s.underline ? 4 : 0) | (s.strikethrough ? 8 : 0))
+                var effects: UInt8 = s.italic ? 1 : 0
+                if s.monospace { effects |= 2 }
+                if s.underline { effects |= 4 }
+                if s.strikethrough { effects |= 8 }
+                if s.overline { effects |= 16 }
+                if s.background != nil { effects |= 32 }
+                mix(&h, effects)
+                if s.pad != 0 { mixUInt64(&h, UInt64(s.pad.bitPattern)) }
+                if let family = s.fontFamily {
+                    switch family {
+                    case .sans: mix(&h, 1)
+                    case .mono: mix(&h, 2)
+                    case .systemMono: mix(&h, 3)
+                    case .named(let name): mix(&h, 4); mixString(&h, name)
+                    }
+                }
+                h = SpanStyle.mixElementFeatures(h, s.fontFeatures)
             }
         } else {
             mixUInt64(&h, 0)
         }
         mixUInt64(&h, UInt64(pills.count))
         for p in pills {
-            mixUInt64(&h, UInt64(p.range.lowerBound))
-            mixUInt64(&h, UInt64(p.range.upperBound))
+            mixUInt64(&h, UInt64(clamping: p.range.lowerBound))
+            mixUInt64(&h, UInt64(clamping: p.range.upperBound))
             mix(&h, p.isBare ? 1 : 0)
+            mix(&h, p.needsLeadingIcon ? 1 : 0)
+            mixUInt64(&h, UInt64((p.style.padX ?? p.style.pad).bitPattern))
+            mixUInt64(&h, UInt64(p.style.marginX.bitPattern))
+            mixUInt64(&h, UInt64((p.isBare ? p.bareGap : p.style.gap).bitPattern))
+            if let icon = p.icon { mixUInt64(&h, UInt64(icon.size.bitPattern)) }
+            if let image = p.inlineImage {
+                mixUInt64(&h, UInt64(image.width.bitPattern))
+                mixUInt64(&h, UInt64(image.ascent.bitPattern))
+                mixUInt64(&h, UInt64(image.descent.bitPattern))
+                mixUInt64(&h, UInt64(image.rise.bitPattern))
+            }
         }
+        if !style.features.isEmpty { mix(&h, 1); mixString(&h, style.features) }
+        if !style.variations.isEmpty { mix(&h, 2); mixString(&h, style.variations) }
+        if let direction = style.direction { mix(&h, 3); mixString(&h, direction.rawValue) }
+        switch style.opticalSize {
+        case .auto: break
+        case .fontDefault: mix(&h, 4)
+        case .fixed(let value): mix(&h, 5); mixUInt64(&h, UInt64(value.bitPattern))
+        }
+        // The extended defaults leave existing unstyled keys untouched.
+        h = SpanStyle.mixMonoTabColumns(h, style.monoTabColumns)
+        h = SpanStyle.mixLineHeightMode(h, style.lineHeightMode)
+        h = SpanStyle.mixSpanStyles(h, style.spanStyles)
         return h
     }
 }

@@ -42,7 +42,8 @@ try {
     };
     const expected = ['image-initial false false false shared=true', 'image-ready 0 8x4', 'image-ready 1 5x3',
         'image-ready 2 5x3', 'image-async-encoded 4x2', 'image-async-url 2x1', 'image-async-cache 2x1 entries=2 hits=1',
-        'image-async-apng 3x1 frames=4 plays=2 rgba=true timing=true'];
+        'image-async-apng 3x1 frames=4 plays=2 rgba=true timing=true', 'image-async-svg 20x8 viewport=true',
+        'image-async-ktx2 4x4 bytes=16 blocks=true rgba=true', 'image-color-icon true'];
     const imagesReady = () => expected.slice(1, 4).every(line => logs.includes(line));
     app = mountRuneBrowser(canvas, { exports: { ...api,
         rune_web_frame() { throw Error('Unexpected CPU draw'); },

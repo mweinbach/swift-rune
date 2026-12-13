@@ -2,7 +2,9 @@
 #include "wayland_clipboard.h"
 #include "wayland_touch.h"
 #include "wayland_drag.h"
+#include "wayland_payload.h"
 #include "GtkAccessibility.h"
+#include "linux_host_call.h"
 #include <gtk/gtk.h>
 #include <gdk/gdkx.h>
 #include <SDL.h>
@@ -17,13 +19,95 @@
 static GMutex service_lock;
 static GThread *owner_thread;
 static unsigned hosts;
+static int window_device_ready;
 static int initialized, available;
 static GtkClipboard *board;
 static GtkClipboard *primary;
 static GBytes *primary_owned;
 static struct RuneWaylandBoard *wayland;
+static struct RuneWaylandBoard *overlay_board;
+static void *overlay_display;
+static int overlay_scope;
+static struct RuneWaylandBoard *last_writer;
+
+static void refresh_boards(void) {
+    rune_wayland_board_pump(wayland);
+    rune_wayland_board_pump(overlay_board);
+}
+static struct RuneWaylandBoard *input_board(void) {
+    refresh_boards();
+    if (overlay_scope && overlay_display) return overlay_board;
+    if (!wayland || (!rune_wayland_board_focused(wayland) && rune_wayland_board_focused(overlay_board)))
+        return overlay_board;
+    return wayland;
+}
+static struct RuneWaylandBoard *selection_board(void) {
+    struct RuneWaylandBoard *input = input_board();
+    /* Old and new copies can coexist briefly while the other queue awaits
+       cancellation. A later copy on this display always takes precedence. */
+    if (rune_wayland_board_owns(last_writer)) return last_writer;
+    return input;
+}
+void rune_desktop_linux_overlay_scope(int delta) {
+    overlay_scope = MAX(0, overlay_scope + delta);
+}
+static void check_unfocused(void *state) {
+    struct RuneWaylandBoard *input = input_board();
+    *(int *)state = (input || (overlay_scope && overlay_display)) && !rune_wayland_board_can_write(input);
+}
+int rune_desktop_linux_focused_write(void) {
+    g_mutex_lock(&service_lock);
+    int direct = hosts && owner_thread == g_thread_self();
+    g_mutex_unlock(&service_lock);
+    return direct && rune_wayland_board_can_write(input_board());
+}
+int rune_desktop_linux_unfocused_clipboard(void) {
+    int unfocused = 0;
+    rune_desktop_linux_call_bounded(check_unfocused, &unfocused, RUNE_LINUX_CLIPBOARD_TIMEOUT_MS);
+    return unfocused;
+}
+void rune_desktop_linux_overlay_connect(void *display) {
+    if (!display || display == overlay_display) return;
+    if (overlay_display) rune_desktop_linux_overlay_end();
+    /* Cache an unavailable manager too. Never rebind for every show. */
+    overlay_display = display;
+    overlay_board = rune_wayland_board_open_overlay(display);
+    rune_desktop_linux_connect(0);
+}
+void rune_desktop_linux_overlay_activation_watch(void *display, void *surface, int enabled) {
+    if (display == overlay_display) rune_wayland_board_activation_watch(overlay_board, surface, enabled);
+}
+void *rune_desktop_linux_overlay_activation_input(void *display, void *surface, uint32_t *serial) {
+    if (display != overlay_display) return NULL;
+    return rune_wayland_board_activation_input(overlay_board, surface, serial);
+}
+void rune_desktop_linux_overlay_end(void) {
+    if (!overlay_display) return;
+    if (last_writer == overlay_board) last_writer = NULL;
+    rune_wayland_board_close(overlay_board);
+    overlay_board = NULL;
+    overlay_display = NULL;
+    overlay_scope = 0;
+    rune_desktop_linux_disconnect();
+}
 int rune_desktop_linux_wheel_points(uint32_t window_id, float x, float y, float *px, float *py) {
-    return rune_wayland_board_wheel_points(wayland, window_id, x, y, px, py);
+    int phase = 0;
+    float dx = 0, dy = 0;
+    if (!px || !py || rune_wayland_board_wheel(wayland, window_id, x, y, &dx, &dy, &phase) != 1) return 0;
+    *px = dx; *py = dy;
+    return 1;
+}
+int rune_desktop_linux_wheel(uint32_t window_id, float x, float y, float *dx, float *dy, int *phase) {
+    return rune_wayland_board_wheel(wayland, window_id, x, y, dx, dy, phase);
+}
+int rune_desktop_wayland_pointer_position(uint32_t window_id, double x, double y) {
+    return rune_wayland_board_position(wayland, window_id, x, y);
+}
+int rune_desktop_wayland_pointer_grab(uint32_t window_id, int mode) {
+    return rune_wayland_board_grab(wayland, window_id, mode);
+}
+int rune_desktop_wayland_relative_motion(uint32_t window_id, uint32_t wake_type, RuneWaylandRelativeSink sink) {
+    return rune_wayland_board_motion(wayland, window_id, wake_type, sink);
 }
 int rune_desktop_linux_right_alt_is_altgr(uint32_t window_id) {
     if (wayland) return rune_wayland_board_altgr(wayland);
@@ -51,6 +135,9 @@ int rune_desktop_linux_right_alt_is_altgr(uint32_t window_id) {
 }
 int rune_wayland_drag_context(uint32_t window_id, struct RuneWaylandDragContext *out) {
     return rune_wayland_board_drag_context(wayland, window_id, out);
+}
+int rune_wayland_payload_context(uint32_t window_id, struct RuneWaylandDragContext *out) {
+    return rune_wayland_board_payload_context(wayland, window_id, out);
 }
 static RuneMimeData *owned;
 static Window owned_window, last_window;
@@ -102,30 +189,39 @@ static void initialize(void) {
     }
 }
 
-struct Call { GCond cond; int done; void (*work)(void *); void *argument; };
+int rune_desktop_linux_has_host(void) {
+    g_mutex_lock(&service_lock);
+    int active = hosts != 0;
+    g_mutex_unlock(&service_lock);
+    return active;
+}
+int rune_desktop_linux_window_device_ready(void) {
+    return g_atomic_int_get(&window_device_ready);
+}
 void rune_desktop_linux_connect(uint32_t window_id) {
     rune_wayland_watch_touch_window(window_id);
     if (window_id && !wayland) wayland = rune_wayland_board_open(window_id);
     g_mutex_lock(&service_lock);
     if (!hosts) owner_thread = g_thread_self();
     ++hosts;
+    g_atomic_int_set(&window_device_ready, wayland != NULL || overlay_board != NULL);
     g_mutex_unlock(&service_lock);
 }
 static void dispatch_pending(void) {
-    g_mutex_lock(&service_lock);
-    struct Call *call;
-    while ((call = g_queue_pop_head(&pending))) {
-        g_mutex_unlock(&service_lock);
-        call->work(call->argument);
-        g_mutex_lock(&service_lock);
-        call->done = 1;
-        g_cond_signal(&call->cond);
-    }
-    g_mutex_unlock(&service_lock);
+    rune_host_dispatch_pending(&pending, &service_lock);
+}
+int rune_desktop_linux_overlay_pump(void) {
+    if (!overlay_display) return 0;
+    dispatch_pending();
+    rune_wayland_board_pump(overlay_board);
+    rune_wayland_board_serve_primary(overlay_board);
+    return rune_wayland_board_owns(overlay_board) || rune_wayland_board_owns_primary(overlay_board);
 }
 void rune_desktop_linux_pump(void) {
     dispatch_pending();
-    rune_wayland_board_pump(wayland);
+    refresh_boards();
+    rune_wayland_board_serve_primary(wayland);
+    rune_wayland_board_serve_primary(overlay_board);
     if (available) for (int i = 0; i < 32 && g_main_context_iteration(NULL, FALSE); ++i) {}
 }
 
@@ -159,9 +255,13 @@ static void primary_lost(GtkClipboard *clipboard, gpointer data) {
     if (primary_owned == data) primary_owned = NULL;
     g_bytes_unref(data);
 }
+int rune_linux_primary_offer(void *context, RunePrimaryProvide provide, RuneMimeDispose cancelled) {
+    return rune_wayland_board_offer_primary(input_board(), context, provide, cancelled);
+}
 void rune_linux_primary_write(const uint8_t *bytes, size_t count) {
     if (!bytes || !count || count > RUNE_CLIPBOARD_LIMIT) return;
-    if (wayland) { rune_wayland_board_write_primary(wayland, bytes, count); return; }
+    struct RuneWaylandBoard *input = input_board();
+    if (input) { rune_wayland_board_write_primary(input, bytes, count); return; }
     if (!x11_primary()) return;
     static const GtkTargetEntry targets[] = {
         {"UTF8_STRING", 0, 0}, {RUNE_PLAIN, 0, 0}, {"text/plain", 0, 0},
@@ -220,7 +320,8 @@ static void request_primary_format(void) {
 }
 void rune_linux_primary_read(RunePrimaryReply reply, void *context) {
     if (!reply) return;
-    if (wayland) { rune_wayland_board_read_primary(wayland, reply, context); return; }
+    struct RuneWaylandBoard *input = input_board();
+    if (input) { rune_wayland_board_read_primary(input, reply, context); return; }
     if (!x11_primary()) { reply(context, NULL, 0); return; }
     struct XPrimaryRead *request = g_new(struct XPrimaryRead, 1);
     *request = (struct XPrimaryRead){reply, context, 0};
@@ -240,7 +341,8 @@ static void primary_format_received(GtkClipboard *clipboard, GtkSelectionData *s
 void rune_linux_primary_read_format(const char *mime, RunePrimaryReply reply, void *context) {
     if (!reply) return;
     if (!mime || !*mime) { reply(context, NULL, 0); return; }
-    if (wayland) { rune_wayland_board_read_primary_format(wayland, mime, reply, context); return; }
+    struct RuneWaylandBoard *input = input_board();
+    if (input) { rune_wayland_board_read_primary_format(input, mime, reply, context); return; }
     if (!x11_primary()) { reply(context, NULL, 0); return; }
     struct XPrimaryFormatRead *request = g_new(struct XPrimaryFormatRead, 1);
     *request = (struct XPrimaryFormatRead){reply, context};
@@ -250,6 +352,7 @@ void rune_desktop_linux_disconnect(void) {
     g_mutex_lock(&service_lock);
     if (hosts) --hosts;
     int last = !hosts;
+    g_atomic_int_set(&window_device_ready, !last && (wayland != NULL || overlay_board != NULL));
     g_mutex_unlock(&service_lock);
     /* Requests accepted before the last window closed must finish. */
     dispatch_pending();
@@ -269,6 +372,7 @@ void rune_desktop_linux_disconnect(void) {
             gdk_display_flush(display);
         }
         rune_wayland_close_touch_windows();
+        if (last_writer == wayland) last_writer = NULL;
         rune_wayland_board_close(wayland);
         wayland = NULL;
         if (board && owned) {
@@ -277,7 +381,7 @@ void rune_desktop_linux_disconnect(void) {
         }
     }
 }
-static int on_gtk(void (*work)(void *), void *argument) {
+static int on_gtk(void (*work)(void *), void *argument, int64_t timeout_ms) {
     g_mutex_lock(&service_lock);
     if (!owner_thread) owner_thread = g_thread_self();
     if (owner_thread == g_thread_self()) {
@@ -286,18 +390,16 @@ static int on_gtk(void (*work)(void *), void *argument) {
         return 1;
     }
     if (!hosts) { g_mutex_unlock(&service_lock); return 0; }
-    struct Call call = {.work = work, .argument = argument};
-    g_cond_init(&call.cond);
-    g_queue_push_tail(&pending, &call);
-    /* The host's idle SDL wait is bounded. */
-    while (!call.done) g_cond_wait(&call.cond, &service_lock);
+    int result = rune_host_call_locked(&pending, &service_lock, work, argument, timeout_ms);
     g_mutex_unlock(&service_lock);
-    g_cond_clear(&call.cond);
-    return 1;
+    return result;
 }
 
 int rune_desktop_linux_call(void (*work)(void *), void *context) {
-    return work && on_gtk(work, context);
+    return work && on_gtk(work, context, -1);
+}
+int rune_desktop_linux_call_bounded(void (*work)(void *), void *context, uint32_t timeout_ms) {
+    return work ? on_gtk(work, context, timeout_ms) : 0;
 }
 
 static void get_data(GtkClipboard *clipboard, GtkSelectionData *selection, guint index, gpointer data) {
@@ -358,7 +460,13 @@ static int sdl_seat(void) {
 }
 static void write_clipboard(void *arg) {
     struct Write *write = arg;
-    if (wayland) { write->revision = rune_wayland_board_write(wayland, write->list, write->concealed); return; }
+    struct RuneWaylandBoard *input = input_board();
+    if (input) {
+        write->revision = rune_wayland_board_write(input, write->list, write->concealed);
+        if (write->revision >= 0) last_writer = input;
+        return;
+    }
+    if (overlay_scope && overlay_display) return;
     initialize();
     if (board) { write_gtk(write); return; }
     /* SDL2's Wayland seat offers plain text, without a concealed MIME type or
@@ -370,7 +478,7 @@ static void write_clipboard(void *arg) {
 int64_t rune_clipboard_write(const RuneMimeData *list, int concealed) {
     if (!list) return -1;
     struct Write write = {list, concealed, -1};
-    on_gtk(write_clipboard, &write);
+    on_gtk(write_clipboard, &write, RUNE_LINUX_CLIPBOARD_TIMEOUT_MS);
     return write.revision;
 }
 static void read_gtk(void *result) {
@@ -398,7 +506,8 @@ static void read_gtk(void *result) {
 }
 static void read_clipboard(void *arg) {
     RuneMimeData *list = arg;
-    if (wayland) { rune_wayland_board_read(wayland, list); return; }
+    struct RuneWaylandBoard *current = selection_board();
+    if (current) { rune_wayland_board_read(current, list); return; }
     initialize();
     if (board) read_gtk(list);
     else if (sdl_seat()) {
@@ -408,24 +517,29 @@ static void read_clipboard(void *arg) {
 }
 RuneMimeData *rune_clipboard_read(void) {
     RuneMimeData *list = rune_mime_create();
-    if (list) on_gtk(read_clipboard, list);
+    if (list && on_gtk(read_clipboard, list, RUNE_LINUX_CLIPBOARD_TIMEOUT_MS) < 0) {
+        rune_mime_free(list);
+        return NULL;
+    }
     return list;
 }
 static void get_revision(void *out) {
-    if (wayland) { *(int64_t *)out = rune_wayland_board_revision(wayland); return; }
+    struct RuneWaylandBoard *current = selection_board();
+    if (current) { *(int64_t *)out = rune_wayland_board_revision(current); return; }
     initialize();
     if (board) { refresh_owner(); *(int64_t *)out = revision; }
     else *(int64_t *)out = SDL_AtomicGet(&sdl_revision);
 }
 int64_t rune_clipboard_revision(void) {
     int64_t value = -1;
-    on_gtk(get_revision, &value);
+    on_gtk(get_revision, &value, RUNE_LINUX_CLIPBOARD_TIMEOUT_MS);
     return value;
 }
 struct Clear { int64_t expected; int cleared; };
 static void clear_gtk(void *arg) {
     struct Clear *clear = arg;
-    if (wayland) { clear->cleared = rune_wayland_board_clear(wayland, clear->expected); return; }
+    struct RuneWaylandBoard *current = selection_board();
+    if (current) { clear->cleared = rune_wayland_board_clear(current, clear->expected); return; }
     initialize();
     if (!board) {
         clear->cleared = clear->expected < 0 && sdl_seat() && SDL_SetClipboardText("") == 0;
@@ -452,7 +566,7 @@ static void clear_gtk(void *arg) {
 }
 int rune_clipboard_clear(int64_t expected) {
     struct Clear clear = {expected, 0};
-    on_gtk(clear_gtk, &clear);
+    on_gtk(clear_gtk, &clear, RUNE_LINUX_CLIPBOARD_TIMEOUT_MS);
     return clear.cleared;
 }
 
@@ -463,15 +577,27 @@ struct PickerCall {
     RuneDesktopPicker *picker;
     int save, folders, multiple, result;
     const char *title, *directory, *filename;
+    GCancellable *cancel;
 };
+static gboolean dismiss_picker(gpointer data) {
+    GtkNativeDialog *dialog = GTK_NATIVE_DIALOG(data);
+    if (gtk_native_dialog_get_visible(dialog)) gtk_native_dialog_hide(dialog);
+    return G_SOURCE_REMOVE;
+}
+static void cancel_picker(GCancellable *cancel, gpointer data) {
+    (void)cancel;
+    /* Cancellation may come from outside the nested GTK event loop. */
+    g_idle_add_full(G_PRIORITY_HIGH, dismiss_picker, g_object_ref(data), g_object_unref);
+}
 static void show_picker(void *arg) {
     struct PickerCall *call = arg;
+    if (call->cancel && g_cancellable_is_cancelled(call->cancel)) { call->result = 0; return; }
     initialize();
     if (!available) return;
     GtkFileChooserAction action = call->folders ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER :
         (call->save ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN);
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
-        *call->title ? call->title : NULL, NULL, action, NULL, NULL);
+        *call->title ? call->title : NULL, NULL, action, call->picker->confirm_label, NULL);
     GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
     gtk_file_chooser_set_select_multiple(chooser, call->multiple && !call->save && !call->folders);
     if (*call->directory) gtk_file_chooser_set_current_folder(chooser, call->directory);
@@ -483,13 +609,34 @@ static void show_picker(void *arg) {
     for (size_t i = 0; !call->folders && i < filters->count; ++i) {
         GtkFileFilter *filter = gtk_file_filter_new();
         gtk_file_filter_set_name(filter, filters->entries[i].type);
-        char **patterns = g_strsplit((const char *)filters->entries[i].bytes, ";", -1);
-        for (char **p = patterns; *p; ++p) gtk_file_filter_add_pattern(filter, *p);
-        g_strfreev(patterns);
+        const struct RuneMimeEntry *entry = filters->entries + i;
+        if (entry->length && !entry->bytes[entry->length - 1]) {
+            // Only rune_picker_filter_items accepts embedded NULs and validates every item.
+            for (size_t offset = 0; offset < entry->length;) {
+                uint8_t kind = entry->bytes[offset++];
+                const char *value = (const char *)entry->bytes + offset;
+                if (kind == 2) gtk_file_filter_add_mime_type(filter, value);
+                else gtk_file_filter_add_pattern(filter, value);
+                offset += strlen(value) + 1;
+            }
+        } else {
+            char **patterns = g_strsplit((const char *)entry->bytes, ";", -1);
+            for (char **p = patterns; *p; ++p) gtk_file_filter_add_pattern(filter, *p);
+            g_strfreev(patterns);
+        }
+        g_object_set_data(G_OBJECT(filter), "rune-filter-index", GSIZE_TO_POINTER(i + 1));
         gtk_file_chooser_add_filter(chooser, filter);
     }
     call->result = 0;
-    if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+    call->picker->selected_filter = 0;
+    gulong cancellation = call->cancel
+        ? g_cancellable_connect(call->cancel, G_CALLBACK(cancel_picker), dialog, NULL) : 0;
+    gboolean accepted = gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT;
+    if (cancellation) g_cancellable_disconnect(call->cancel, cancellation);
+    if (accepted && (!call->cancel || !g_cancellable_is_cancelled(call->cancel))) {
+        GtkFileFilter *chosen = gtk_file_chooser_get_filter(chooser);
+        if (call->save && chosen)
+            call->picker->selected_filter = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(chosen), "rune-filter-index"));
         GSList *files = gtk_file_chooser_get_filenames(chooser);
         call->result = files ? 1 : -1;
         for (GSList *f = files; f; f = f->next) {
@@ -501,8 +648,13 @@ static void show_picker(void *arg) {
 }
 int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multiple,
                      const char *title, const char *directory, const char *filename) {
-    struct PickerCall call = {picker, save, folders, multiple, -1, title, directory, filename};
-    if (picker) on_gtk(show_picker, &call);
+    return rune_picker_show_fallback(NULL, picker, save, folders, multiple, title, directory, filename);
+}
+int rune_picker_show_fallback(RunePortalPicker *job, RuneDesktopPicker *picker, int save, int folders,
+                              int multiple, const char *title, const char *directory, const char *filename) {
+    struct PickerCall call = {picker, save, folders, multiple, -1, title, directory, filename,
+                              job ? job->cancel : NULL};
+    if (picker) on_gtk(show_picker, &call, -1);
     return call.result;
 }
 #endif

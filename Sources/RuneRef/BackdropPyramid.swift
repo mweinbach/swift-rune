@@ -19,33 +19,177 @@ public enum BackdropPyramid {
     }
 
     public final class Blurred: @unchecked Sendable {
-        let up: Level
+        fileprivate let up: Level
         let place: SIMD4<Float>
 
         package func sample(at p: SIMD2<Float>) -> SIMD4<Float> {
             up.sample(SIMD2((p.x - place.x) / place.z, (p.y - place.y) / place.w))
         }
 
-        init(up: Level, place: SIMD4<Float>) {
+        fileprivate init(up: Level, place: SIMD4<Float>) {
             self.up = up
             self.place = place
         }
     }
 
-    final class Level: @unchecked Sendable {
+    /// A painter can keep its working buffers between frames. Returned samples
+    /// keep their level checked out until the last reader has finished.
+    package final class Scratch: Sendable {
+        fileprivate let pixels = Pool<SIMD4<Float>>(limit: mips + 2 + maxRecords)
+        fileprivate let window = Pool<SIMD4<Float>>(limit: 1)
+        fileprivate let axes = Pool<Axis>(limit: 4)
+        package init() {}
+
+        package struct Stats: Sendable {
+            package fileprivate(set) var retainedBytes = 0
+            package fileprivate(set) var largestBuffer = 0
+            package fileprivate(set) var reuses = 0
+            package fileprivate(set) var allocations = 0
+        }
+
+        package var stats: Stats {
+            var result = Stats()
+            pixels.account(into: &result)
+            window.account(into: &result)
+            axes.account(into: &result)
+            return result
+        }
+
+        package func trimUnused() {
+            pixels.trim()
+            window.trim()
+            axes.trim()
+        }
+
+        package func releaseAll() {
+            pixels.release()
+            window.release()
+            axes.release()
+        }
+    }
+
+    /// The 4 MiB limit is per buffer. In particular a full-screen capture
+    /// should not displace every small buffer a modal panel still needs.
+    fileprivate final class Pool<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        private var generation: UInt64 = 0
+        private var free: [(values: [T], peak: Int)] = []
+        private var hits = 0
+        private var misses = 0
+
+        init(limit: Int) { self.limit = limit }
+
+        func take(count: Int) -> ([T], Int, UInt64) {
+            lock.lock()
+            defer { lock.unlock() }
+            var best: Int?
+            for i in free.indices where free[i].values.capacity >= count {
+                if let previous = best, free[i].values.capacity >= free[previous].values.capacity { continue }
+                best = i
+            }
+            if let best {
+                hits &+= 1
+                let entry = free.remove(at: best)
+                return (entry.values, max(entry.peak, count), generation)
+            }
+            misses &+= 1
+            return ([], count, generation)
+        }
+
+        func put(_ values: [T], peak: Int, generation: UInt64) {
+            guard values.capacity <= 4 * 1024 * 1024 / MemoryLayout<T>.stride else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            guard self.generation == generation else { return }
+            if free.count >= limit {
+                guard let i = free.indices.min(by: { free[$0].values.capacity < free[$1].values.capacity }),
+                      values.capacity > free[i].values.capacity else { return }
+                free.remove(at: i)
+            }
+            free.append((values, peak))
+        }
+
+        func account(into stats: inout Scratch.Stats) {
+            lock.lock()
+            defer { lock.unlock() }
+            stats.allocations &+= misses
+            stats.reuses &+= hits
+            for entry in free {
+                let bytes = entry.values.capacity * MemoryLayout<T>.stride
+                stats.retainedBytes += bytes
+                stats.largestBuffer = max(stats.largestBuffer, bytes)
+            }
+        }
+
+        func trim() {
+            lock.lock()
+            defer { lock.unlock() }
+            free.removeAll { $0.peak == 0 }
+            for i in free.indices {
+                let peak = free[i].peak
+                if free[i].values.capacity > 2 * peak {
+                    free[i].values = []
+                    free[i].values.reserveCapacity(peak)
+                }
+                free[i].peak = 0
+            }
+        }
+
+        func release() {
+            lock.lock()
+            defer { lock.unlock() }
+            // A retained Blurred must not refill the pool on its way out.
+            generation &+= 1
+            free = []
+        }
+    }
+
+    /// Writes finish before sharing the buffer with readers. Row workers may
+    /// then write disjoint slices of one output level until their join.
+    fileprivate class Buffer<T: Sendable>: @unchecked Sendable {
+        private let pool: Pool<T>?
+        private let generation: UInt64
+        private let peak: Int
+        var values: [T]
+
+        init(pool: Pool<T>?, count: Int) {
+            self.pool = pool
+            (values, peak, generation) = pool?.take(count: count) ?? ([], count, 0)
+            values.reserveCapacity(count)
+        }
+
+        deinit {
+            guard let pool else { return }
+            values.removeAll(keepingCapacity: true)
+            pool.put(values, peak: peak, generation: generation)
+        }
+    }
+
+    private static func axes(_ range: Range<UInt32>, taps: Int, scratch: Scratch?,
+                             _ make: (UInt32, Int) -> Axis) -> Buffer<Axis> {
+        let buffer = Buffer(pool: scratch?.axes, count: range.count * taps)
+        for index in range {
+            for tap in 0..<taps { buffer.values.append(make(index, tap)) }
+        }
+        return buffer
+    }
+
+    fileprivate final class Level: Buffer<SIMD4<Float>>, @unchecked Sendable {
         let w: UInt32
         let h: UInt32
-        var px: [SIMD4<Float>]
 
-        init(w: UInt32, h: UInt32) {
+        init(w: UInt32, h: UInt32, scratch: Scratch?) {
             self.w = w
             self.h = h
-            self.px = [SIMD4<Float>](repeating: .zero, count: Int(w * h))
+            let count = Int(w) * Int(h)
+            super.init(pool: scratch?.pixels, count: count)
+            values.append(contentsOf: repeatElement(.zero, count: count))
         }
 
         func sample(_ uv: SIMD2<Float>) -> SIMD4<Float> {
             bilinear(uv, w: w, h: h) { x, y in
-                px[Int(y * w + x)]
+                values[Int(y * w + x)]
             }
         }
     }
@@ -65,7 +209,7 @@ public enum BackdropPyramid {
         SIMD4<Float>(half(v.x, nearestEven: nearestEven), half(v.y, nearestEven: nearestEven), half(v.z, nearestEven: nearestEven), half(v.w, nearestEven: nearestEven))
     }
 
-    private struct Axis: Sendable {
+    fileprivate struct Axis: Sendable {
         let i0: UInt32
         let i1: UInt32
         let f: Float
@@ -176,6 +320,7 @@ public enum BackdropPyramid {
 
     private static func runRows(
         run: ((_ job: @Sendable () -> Void) -> Void),
+        threads: Int?,
         out: Level,
         y0: UInt32,
         y1: UInt32,
@@ -185,34 +330,40 @@ public enum BackdropPyramid {
             let lock = NSLock()
             var next: UInt32
             let limit: UInt32
-            init(start: UInt32, limit: UInt32) {
+            let band: UInt32
+            init(start: UInt32, limit: UInt32, threads: Int?) {
+                let workers = min(Int(UInt32.max), max(1, threads ?? Int(limit)))
+                self.band = max(1, (limit - start) / UInt32(workers) / 4)
                 self.next = start
                 self.limit = limit
             }
-            func take() -> UInt32? {
+            func take() -> Range<UInt32>? {
                 lock.lock()
                 defer { lock.unlock() }
                 if next >= limit { return nil }
                 let y = next
-                next += 1
-                return y
+                next += min(limit - next, band)
+                return y..<next
             }
         }
-        let counter = Counter(start: y0, limit: y1)
+        guard y1 > y0, out.w > 0 else { return }
+        let counter = Counter(start: y0, limit: y1, threads: threads)
         let width = Int(out.w)
-        out.px.withUnsafeMutableBufferPointer { buf in
+        out.values.withUnsafeMutableBufferPointer { buf in
             let rawBase = UInt(bitPattern: buf.baseAddress)
             let count = buf.count
-            run {
+            let paint: @Sendable () -> Void = {
                 let ptr = UnsafeMutablePointer<SIMD4<Float>>(bitPattern: rawBase)
-                while let y = counter.take() {
-                    guard let ptr else { break }
-                    let rowStart = Int(y) * width
-                    precondition(rowStart + width <= count)
-                    let slice = UnsafeMutableBufferPointer(start: ptr.advanced(by: rowStart), count: width)
-                    row(y, slice)
+                while let band = counter.take(), let ptr {
+                    for y in band {
+                        let rowStart = Int(y) * width
+                        precondition(rowStart + width <= count)
+                        row(y, .init(start: ptr.advanced(by: rowStart), count: width))
+                    }
                 }
             }
+            if threads == 1 || y1 - y0 == 1 { paint() }
+            else { run(paint) }
         }
     }
 
@@ -220,6 +371,19 @@ public enum BackdropPyramid {
         record rec: Record,
         viewport: (UInt32, UInt32),
         nearestEven: Bool,
+        run: ((_ job: @Sendable () -> Void) -> Void),
+        window: @escaping @Sendable (UInt32, UInt32) -> SIMD4<Float>
+    ) -> Blurred {
+        blur(record: rec, viewport: viewport, nearestEven: nearestEven, scratch: nil,
+             run: run, window: window)
+    }
+
+    package static func blur(
+        record rec: Record,
+        viewport: (UInt32, UInt32),
+        nearestEven: Bool,
+        scratch: Scratch?,
+        threads: Int? = nil,
         run: ((_ job: @Sendable () -> Void) -> Void),
         window: @escaping @Sendable (UInt32, UInt32) -> SIMD4<Float>
     ) -> Blurred {
@@ -255,52 +419,45 @@ public enum BackdropPyramid {
         let cx1 = min(UInt32(max(0, Int32(ceilf(rec.region.z)) + 1)), viewport.0)
         let cy1 = min(UInt32(max(0, Int32(ceilf(rec.region.w)) + 1)), viewport.1)
         let cw = cx1 - cx0
-        var cache: [SIMD4<Float>] = []
-        cache.reserveCapacity(Int((cy1 - cy0) * cw))
+        let cache = Buffer(pool: scratch?.window, count: Int(cy1 - cy0) * Int(cw))
         for y in cy0..<cy1 {
             for x in cx0..<cx1 {
-                cache.append(window(x, y))
+                cache.values.append(window(x, y))
             }
         }
-        let cachedPixels = cache
         let cachedWindow: @Sendable (UInt32, UInt32) -> SIMD4<Float> = { x, y in
             if x >= cx0 && x < cx1 && y >= cy0 && y < cy1 {
-                return cachedPixels[Int((y - cy0) * cw + (x - cx0))]
+                return cache.values[Int((y - cy0) * cw + (x - cx0))]
             }
             return window(x, y)
         }
 
-        let offsets: [Float] = [-2.0, -1.0, 0.0, 1.0, 2.0]
         var down: [Level] = []
         down.reserveCapacity(rec.n + 1)
 
         for m in 0...rec.n {
             let (w, h) = dims(m)
-            let out = Level(w: w, h: h)
+            let out = Level(w: w, h: h, scratch: scratch)
             let (sx0, sy0, sx1, sy1) = scissor(m)
             if m == 0 {
                 let txStep = 1.0 / vw
                 let tyStep = 1.0 / vh
-                let xs: [[Axis]] = (sx0..<sx1).map { tx in
+                let xs = axes((sx0..<sx1), taps: 5, scratch: scratch) { tx, tap in
                     let u = (Float(tx) + 0.5) / Float(w)
-                    return offsets.map { o in
-                        let cu = min(max(u * windowMap.x + windowMap.z + txStep * o, windowRegion.x), windowRegion.z)
-                        return makeAxis(cu, viewport.0)
-                    }
+                    let c = min(max(u * windowMap.x + windowMap.z + txStep * Float(tap - 2), windowRegion.x), windowRegion.z)
+                    return makeAxis(c, viewport.0)
                 }
-                let ys: [[Axis]] = (sy0..<sy1).map { ty in
+                let ys = axes((sy0..<sy1), taps: 5, scratch: scratch) { ty, tap in
                     let u = (Float(ty) + 0.5) / Float(h)
-                    return offsets.map { o in
-                        let cv = min(max(u * windowMap.y + windowMap.w + tyStep * o, windowRegion.y), windowRegion.w)
-                        return makeAxis(cv, viewport.1)
-                    }
+                    let c = min(max(u * windowMap.y + windowMap.w + tyStep * Float(tap - 2), windowRegion.y), windowRegion.w)
+                    return makeAxis(c, viewport.1)
                 }
-                runRows(run: run, out: out, y0: sy0, y1: sy1) { ty, row in
-                    let ay = ys[Int(ty - sy0)]
+                runRows(run: run, threads: threads, out: out, y0: sy0, y1: sy1) { ty, row in
+                    let ay = Int(ty - sy0) * 5
                     for (idx, tx) in (sx0..<sx1).enumerated() {
-                        let ax = xs[idx]
+                        let ax = idx * 5
                         let v = down13 { ox, oy in
-                            tap(ax[Int(ox + 2.0)], ay[Int(oy + 2.0)], cachedWindow)
+                            tap(xs.values[ax + Int(ox + 2.0)], ys.values[ay + Int(oy + 2.0)], cachedWindow)
                         }
                         row[Int(tx)] = half4(v, nearestEven: nearestEven)
                     }
@@ -309,25 +466,23 @@ public enum BackdropPyramid {
                 let src = down[m - 1]
                 let txStep = 1.0 / Float(src.w)
                 let tyStep = 1.0 / Float(src.h)
-                let xs: [[Axis]] = (sx0..<sx1).map { tx in
+                let xs = axes((sx0..<sx1), taps: 5, scratch: scratch) { tx, tap in
                     let u = (Float(tx) + 0.5) / Float(w)
-                    return offsets.map { o in
-                        makeAxis(min(max(u + txStep * o, inside.x), inside.z), src.w)
-                    }
+                    let c = min(max(u + txStep * Float(tap - 2), inside.x), inside.z)
+                    return makeAxis(c, src.w)
                 }
-                let ys: [[Axis]] = (sy0..<sy1).map { ty in
+                let ys = axes((sy0..<sy1), taps: 5, scratch: scratch) { ty, tap in
                     let u = (Float(ty) + 0.5) / Float(h)
-                    return offsets.map { o in
-                        makeAxis(min(max(u + tyStep * o, inside.y), inside.w), src.h)
-                    }
+                    let c = min(max(u + tyStep * Float(tap - 2), inside.y), inside.w)
+                    return makeAxis(c, src.h)
                 }
-                runRows(run: run, out: out, y0: sy0, y1: sy1) { ty, row in
-                    let ay = ys[Int(ty - sy0)]
-                    let texel: (UInt32, UInt32) -> SIMD4<Float> = { x, y in src.px[Int(y * src.w + x)] }
+                runRows(run: run, threads: threads, out: out, y0: sy0, y1: sy1) { ty, row in
+                    let ay = Int(ty - sy0) * 5
+                    let texel: (UInt32, UInt32) -> SIMD4<Float> = { x, y in src.values[Int(y * src.w + x)] }
                     for (idx, tx) in (sx0..<sx1).enumerated() {
-                        let ax = xs[idx]
+                        let ax = idx * 5
                         let v = down13 { ox, oy in
-                            tap(ax[Int(ox + 2.0)], ay[Int(oy + 2.0)], texel)
+                            tap(xs.values[ax + Int(ox + 2.0)], ys.values[ay + Int(oy + 2.0)], texel)
                         }
                         row[Int(tx)] = half4(v, nearestEven: nearestEven)
                     }
@@ -339,7 +494,7 @@ public enum BackdropPyramid {
         var coarse: Level? = nil
         for m in (0..<rec.n).reversed() {
             let (w, h) = dims(m)
-            let out = Level(w: w, h: h)
+            let out = Level(w: w, h: h, scratch: scratch)
             let src = coarse ?? down[rec.n]
             let fine = down[m]
             let weight: Float = (m + 1 == rec.n) ? rec.share : 1.0
@@ -347,34 +502,32 @@ public enum BackdropPyramid {
             let tyStep = 1.0 / Float(src.h)
             let (sx0, sy0, sx1, sy1) = scissor(m)
 
-            let xs: [([Axis], Axis)] = (sx0..<sx1).map { tx in
+            let xs = axes((sx0..<sx1), taps: 4, scratch: scratch) { tx, tap in
                 let u = (Float(tx) + 0.5) / Float(w)
-                let cAxes = [-txStep, 0.0, txStep].map { o in makeAxis(min(max(u + o, inside.x), inside.z), src.w) }
-                let fAxis = makeAxis(min(max(u, inside.x), inside.z), fine.w)
-                return (cAxes, fAxis)
+                if tap == 3 { return makeAxis(min(max(u, inside.x), inside.z), fine.w) }
+                return makeAxis(min(max(u + txStep * Float(tap - 1), inside.x), inside.z), src.w)
             }
-            let ys: [([Axis], Axis)] = (sy0..<sy1).map { ty in
+            let ys = axes((sy0..<sy1), taps: 4, scratch: scratch) { ty, tap in
                 let u = (Float(ty) + 0.5) / Float(h)
-                let cAxes = [-tyStep, 0.0, tyStep].map { o in makeAxis(min(max(u + o, inside.y), inside.w), src.h) }
-                let fAxis = makeAxis(min(max(u, inside.y), inside.w), fine.h)
-                return (cAxes, fAxis)
+                if tap == 3 { return makeAxis(min(max(u, inside.y), inside.w), fine.h) }
+                return makeAxis(min(max(u + tyStep * Float(tap - 1), inside.y), inside.w), src.h)
             }
 
-            runRows(run: run, out: out, y0: sy0, y1: sy1) { ty, row in
-                let ay = ys[Int(ty - sy0)]
-                let coarseTexel: (UInt32, UInt32) -> SIMD4<Float> = { x, y in src.px[Int(y * src.w + x)] }
-                let fineTexel: (UInt32, UInt32) -> SIMD4<Float> = { x, y in fine.px[Int(y * fine.w + x)] }
+            runRows(run: run, threads: threads, out: out, y0: sy0, y1: sy1) { ty, row in
+                let ay = Int(ty - sy0) * 4
+                let coarseTexel: (UInt32, UInt32) -> SIMD4<Float> = { x, y in src.values[Int(y * src.w + x)] }
+                let fineTexel: (UInt32, UInt32) -> SIMD4<Float> = { x, y in fine.values[Int(y * fine.w + x)] }
                 for (idx, tx) in (sx0..<sx1).enumerated() {
-                    let ax = xs[idx]
+                    let ax = idx * 4
                     @inline(__always)
                     func s(_ dx: Int, _ dy: Int) -> SIMD4<Float> {
-                        tap(ax.0[dx], ay.0[dy], coarseTexel)
+                        tap(xs.values[ax + dx], ys.values[ay + dy], coarseTexel)
                     }
                     var c = s(1, 1) * 4.0
                     c = c + (((s(2, 1) + s(0, 1)) + s(1, 2)) + s(1, 0)) * 2.0
                     c = c + (((s(2, 2) + s(0, 0)) + s(2, 0)) + s(0, 2))
                     c = c / 16.0
-                    let f = tap(ax.1, ay.1, fineTexel)
+                    let f = tap(xs.values[ax + 3], ys.values[ay + 3], fineTexel)
                     let mixed = f * (1.0 - weight) + c * weight
                     row[Int(tx)] = half4(mixed, nearestEven: nearestEven)
                 }

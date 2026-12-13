@@ -94,14 +94,27 @@ public enum AndroidTouch {
         timeMs: Int64,
         scale: Float,
         longPressSeconds: Double? = nil,
+        telemetry: AndroidTouchTelemetry = .init(),
         to runtime: Runtime<State>
     ) -> Bool {
-        guard let phase = actionToPhase(action, flags: flags),
-              let point = pxToDpPoint(xPx: xPx, yPx: yPx, scale: scale) else {
+        guard let point = pxToDpPoint(xPx: xPx, yPx: yPx, scale: scale) else {
             return false
         }
         let id = pointerIdToUInt64(pointerId)
         let timeSecs = eventTimeMsToSeconds(timeMs)
+        let sample = telemetry.sample(id: id, scale: scale)
+        if sample.kind != .touch {
+            switch action {
+            case actionHoverEnter, actionHoverMove:
+                runtime.dispatchMappedHover(at: runtime.mapHostViewPoint(point), time: timeSecs, telemetry: sample)
+                return true
+            case actionHoverExit:
+                runtime.pointerLeave(at: timeSecs)
+                return true
+            default: break
+            }
+        }
+        guard let phase = actionToPhase(action, flags: flags) else { return false }
         dispatch(
             to: runtime,
             id: id,
@@ -109,7 +122,7 @@ public enum AndroidTouch {
             x: point.x,
             y: point.y,
             timeSeconds: timeSecs,
-            longPressSeconds: longPressSeconds
+            longPressSeconds: longPressSeconds, kind: sample.kind, metrics: sample.metrics
         )
         return true
     }
@@ -123,21 +136,17 @@ public enum AndroidTouch {
         x: Float,
         y: Float,
         timeSeconds: Double,
-        longPressSeconds: Double? = nil
+        longPressSeconds: Double? = nil,
+        kind: PointerKind = .touch, metrics: PointerMetrics? = nil
     ) {
         let point = Vec2(x, y)
-        let holdClock: Double?
-        if phase == .started, let override = longPressSeconds, override.isFinite, override > 0 {
-            // Runtime's touchDown adds the fixed 0.5s constant to `holdClock ?? nowClock()`, so
-            // shifting `holdClock` by `(override - defaultLongPressSeconds)` aligns the exact
-            // wake deadline (`now + override`) without mutating frozen Wave 1A core files.
-            let baseClock = runtime.currentTime
-            holdClock = baseClock + (override - defaultLongPressSeconds)
-        } else {
-            holdClock = nil
+        if phase == .started, let timeout = longPressSeconds {
+            runtime.setTouchLongPress(timeout)
         }
         runtime.hostInput(.pointer, eventTimestamp: timeSeconds) {
-            runtime.touch(id: id, phase: phase, at: point, time: timeSeconds, holdClock: holdClock)
+            if phase == .started { (kind == .touch ? InputTime.PersonInput.touch : .press).arrived() }
+            runtime.dispatchMappedPlatformPointer(id: id, phase: phase, at: runtime.mapHostViewPoint(point),
+                                                  time: timeSeconds, telemetry: .init(kind: kind, id: id, metrics: metrics))
         }
     }
 }

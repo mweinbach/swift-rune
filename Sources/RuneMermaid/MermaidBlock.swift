@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -429,7 +430,9 @@ enum BlockParser {
         let shaft = ht * 0.62
         let both = p == .x || p == .y
         let back = both ? (-hl + head) : -hl
-        var pts: [Vec2] = [
+        var pts: [Vec2] = []
+        pts.reserveCapacity(both ? 10 : 7)
+        pts.append(contentsOf: [
             Vec2(back, -shaft),
             Vec2(hl - head, -shaft),
             Vec2(hl - head, -ht),
@@ -437,15 +440,17 @@ enum BlockParser {
             Vec2(hl - head, ht),
             Vec2(hl - head, shaft),
             Vec2(back, shaft),
-        ]
+        ])
         if both {
             pts.append(contentsOf: [Vec2(back, ht), Vec2(-hl, 0.0), Vec2(back, -ht)])
         }
         let flip = p == .left || p == .up
-        return pts.map { pt in
-            let u = flip ? -pt.x : pt.x
-            let v = pt.y
-            return upright ? Vec2(ctr.x + v, ctr.y + u) : Vec2(ctr.x + u, ctr.y + v)
+        for i in pts.indices {
+            let u = flip ? -pts[i].x : pts[i].x
+            let v = pts[i].y
+            pts[i] = upright ? Vec2(ctr.x + v, ctr.y + u) : Vec2(ctr.x + u, ctr.y + v)
         }
+        return pts
     }
 }
+#endif

@@ -109,7 +109,7 @@ public enum RuneOverlayApp {
         let green = Color(r: 0.1, g: 0.85, b: 0.45, a: 1.0)
         let heading: El<ControlsState> = text("Display overlays").font(Tok.Typography.body)
         let testBtn: El<ControlsState> = row()
-            .key("test-overlay-input")
+            .key("test-overlay-input").traceByPosition()
             .role(.button)
             .label("Test overlay input")
             .p(16)

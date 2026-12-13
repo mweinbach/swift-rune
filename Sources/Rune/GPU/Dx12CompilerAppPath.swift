@@ -15,6 +15,8 @@ public final class Dx12DxcPathSlot: @unchecked Sendable {
     /// `nil` = unset; `.some(nil)` = `pick` looked first; `.some(path)` = the app's path.
     private var appDxc: String??
     private var compiler: Dx12CompilerChoice?
+    private var fallbackNotice: String?
+    private var reportedFallback = false
 
     public init() {}
 
@@ -33,6 +35,7 @@ public final class Dx12DxcPathSlot: @unchecked Sendable {
     /// was set first, else the executable's directory through `fromExe`.
     public func pick(exe: @autoclosure () -> String?) -> Dx12CompilerChoice {
         lock.withLock {
+            if fallbackNotice != nil { return .fxc }
             if let compiler { return compiler }
             if appDxc == nil { appDxc = .some(nil) }
             let chosen: Dx12CompilerChoice
@@ -45,6 +48,42 @@ public final class Dx12DxcPathSlot: @unchecked Sendable {
             return chosen
         }
     }
+
+    /// Only a verified recovery changes the cached choice. Failed adapters,
+    /// features and unrelated initialization errors can be retried with DXC.
+    @discardableResult
+    public func latchFxcFallback(dxcPath: String) -> Bool {
+        lock.withLock {
+            guard fallbackNotice == nil else { return false }
+            fallbackNotice = Dx12CompilerPicker.fxcFallbackMessage(dxcPath)
+            return true
+        }
+    }
+
+    /// Release all locks before reporting. A diagnostic subscriber can itself
+    /// create a window and consult the same compiler slot.
+    @discardableResult
+    public func flushFallbackNotice(emit: (String) -> Void) -> Bool {
+        let message: String? = lock.withLock {
+            guard let fallbackNotice, !reportedFallback else { return nil }
+            reportedFallback = true
+            return fallbackNotice
+        }
+        guard let message else { return false }
+        emit(message)
+        return true
+    }
+
+    public func create<Instance>(
+        exe: @autoclosure () -> String?,
+        build: (Dx12CompilerChoice) -> Instance,
+        isReady: (Instance) -> Bool
+    ) -> Instance {
+        Dx12CompilerPicker.createWithFxcFallback(
+            pick(exe: exe()), build: build, isReady: isReady,
+            onFallback: { path in self.latchFxcFallback(dxcPath: path) })
+    }
+
 }
 
 extension Dx12CompilerPicker {
@@ -74,5 +113,54 @@ extension Dx12CompilerPicker {
         if path.hasPrefix("/") || path.hasPrefix("\\\\") { return true }
         let chars = Array(path)
         return chars.count >= 3 && chars[0].isLetter && chars[1] == ":" && (chars[2] == "\\" || chars[2] == "/")
+    }
+}
+
+
+extension Dx12CompilerPicker {
+    /// Retry a dynamic compiler only if its instance lacks DX12. The caller
+    /// supplies the backend-specific readiness check so an instance with GL
+    /// or Vulkan adapters alone doesn't accidentally lock in FXC.
+    public static func createWithFxcFallback<Instance>(
+        _ compiler: Dx12CompilerChoice,
+        build: (Dx12CompilerChoice) -> Instance,
+        isReady: (Instance) -> Bool,
+        onFallback: (String) -> Void
+    ) -> Instance {
+        let first = build(compiler)
+        guard !isReady(first), case let .dynamicDxc(path) = compiler else { return first }
+        let second = build(.fxc)
+        if isReady(second) { onFallback(path) }
+        return second
+    }
+
+    @inline(never) static func fxcFallbackMessage(_ path: String) -> String {
+        "DX12 dynamic DXC failed to initialize from \(String(reflecting: path)), falling back to FXC (d3dcompiler_47.dll)"
+    }
+
+    @discardableResult
+    public static func latchFxcFallback(dxcPath: String) -> Bool {
+        shared.latchFxcFallback(dxcPath: dxcPath)
+    }
+
+    @discardableResult
+    public static func flushFallbackNotice() -> Bool {
+        shared.flushFallbackNotice { message in
+            #if !os(WASI)
+            FileHandle.standardError.write(Data("rune-gpu: \(message)\n".utf8))
+            #endif
+            Diagnostic.emit(.shader, .degraded, .shaderPrecompiledFallback, window: nil, message: message)
+        }
+    }
+
+    /// Entry point for DX12 instance factories. In Swift, the native window
+    /// renderer uses GL or Metal and doesn't require DXC to be installed.
+    public static func create<Instance>(build: (Dx12CompilerChoice) -> Instance,
+                                        isReady: (Instance) -> Bool) -> Instance {
+        let instance = createWithFxcFallback(pick(), build: build, isReady: isReady) {
+            latchFxcFallback(dxcPath: $0)
+        }
+        flushFallbackNotice()
+        return instance
     }
 }

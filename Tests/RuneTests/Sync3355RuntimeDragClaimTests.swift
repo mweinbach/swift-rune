@@ -506,9 +506,7 @@ struct Sync3355RuntimeDragClaimTests {
         _ = rt.frame(at: 3.04)
         rt.pointerUp(at: Vec2(60, 50), at: 3.05)
         _ = rt.frame(at: 3.06)
-        withKnownIssue("Swift gap (pre-existing): unmounting a dragged element does not deliver a cancelled .up via a fallback handler (upstream push_drag_gone)") {
-            #expect(rt.state.drags == expected)
-        }
+        #expect(rt.state.drags == expected)
     }
 
     // MARK: - Touch slop and scroll viewport arbitration
@@ -681,9 +679,7 @@ struct Sync3355RuntimeDragClaimTests {
         _ = rt.frame(at: 1.0 / 60.0)
         #expect(rt.state.drags.first == .down)
         #expect(rt.state.drags.last == .up)
-        withKnownIssue("Swift gap (pre-existing): a touch press focuses a text input on touch-down, upstream defers it") {
-            #expect(rt.focusedKey == nil, "claimed touch swipe over textInput must not focus it")
-        }
+        #expect(rt.focusedKey == nil, "claimed touch swipe over textInput must not focus it")
 
         rt.state.drags.removeAll()
         rt.touch(id: 2, phase: .started, at: Vec2(20, 75), time: 1.0)

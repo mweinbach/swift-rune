@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI deferred image and text clipboard results</title>
+<style>*{margin:0} #host{width:120px;height:80px} canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const reader = new OffscreenCanvas(2, 1).getContext('2d', {willReadFrequently:true});
+let app, image = false, denied = false, reserved = false, draws = 0;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'clipboard'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'), {wasi_snapshot_preview1:wasi.wasiImport});
+    wasi.initialize(instance);
+    if (!instance.exports.rune_web_clipboard_image) throw Error('Missing deferred image export');
+    // All writes, including the legacy copy path, stay inside this fixture.
+    Object.defineProperty(document, 'execCommand', {value: () => false});
+    Object.defineProperty(document, 'hasFocus', {value: () => true});
+    Object.defineProperty(navigator, 'userActivation', {value: {isActive:true}});
+    Object.defineProperty(navigator, 'clipboard', {value: {
+        async write(items) {
+            if (reserved) throw Error('Repeated browser write');
+            reserved = true;
+            const blob = await items[0].getType('image/png');
+            const bitmap = await createImageBitmap(blob);
+            reader.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            image = reader.getImageData(0,0,2,1).data.join(',') === '255,0,0,255,0,255,0,255';
+        },
+        async writeText(text) {
+            denied = text === 'denied';
+            throw new DOMException('Blocked by the fixture', 'NotAllowedError');
+        }
+    }});
+    const api = instance.exports;
+    const observed = {...api, rune_web_clipboard_image(token, mode) {
+        if (!reserved) throw Error('Swift extracted pixels before reserving access');
+        if (mode !== 0) ++draws;
+        return api.rune_web_clipboard_image(token, mode);
+    }};
+    app = mountRuneBrowser(canvas, { exports:observed }, {backend:'cpu'});
+    await app.ready;
+    await frame();
+    const click = fraction => {
+        const bounds = canvas.getBoundingClientRect();
+        for (const type of ['pointerdown','pointerup']) canvas.dispatchEvent(new PointerEvent(type, {
+            isPrimary:true, pointerType:'mouse', pointerId:1, button:0, bubbles:true, cancelable:true,
+            buttons:type === 'pointerdown' ? 1 : 0,
+            clientX:bounds.left + bounds.width*fraction, clientY:bounds.top + bounds.height*.5
+        }));
+    };
+    const deadline = performance.now() + 15000;
+    click(.25);
+    if (!reserved || draws) throw Error('Gesture did not reserve deferred copy');
+    while (!image && performance.now() < deadline) await frame();
+    click(.75);
+    let color;
+    while (performance.now() < deadline) {
+        await frame();
+        reader.drawImage(canvas, 0,0,1,1);
+        color = reader.getImageData(0,0,1,1).data.join(',');
+        if (color === '0,255,0,255' || color === '255,0,0,255') break;
+    }
+    if (!image || !denied || draws !== 1 || color !== '0,255,0,255') {
+        throw Error(JSON.stringify({image, denied, draws, color}));
+    }
+    result.textContent = 'PASS Swift copied image asynchronously and observed text denial without a system write';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { app?.dispose(); }
+</script>

@@ -59,10 +59,20 @@ public struct AppDrainedRequests<State> {
     public var colorScheme: ColorScheme? = nil
     public var urgent: Bool = false
     public var hotDidDrain: Bool = false
+    internal var woken = false
+    internal var changedByUpdates = false
     internal var hotActions: [(Runtime<State>, Double) -> Void] = []
+    internal var shares: [SharedContent] = []
     public var updates: [(_ state: inout State, _ tx: inout Tx) -> Void] = []
     public var updateIfs: [(_ state: inout State, _ tx: inout Tx) -> Bool] = []
     internal var orderedUpdates: [(_ state: inout State, _ tx: inout Tx) -> Bool] = []
+
+    /// A producer explicitly asking for a poll is different from an
+    /// update that used the same native wake to deliver its closure.
+    internal var onlyUpdates: Bool {
+        !woken && !urgent && window == .none && activation == .none &&
+            position == nil && logicalPosition == nil && place == nil
+    }
 
     /// Records the cancel order and strips a pending `.minimize` (`Requests::cancel_minimize`).
     internal mutating func cancelMinimize() {
@@ -84,7 +94,9 @@ public struct AppDrainedRequests<State> {
             && dockIconVisible == nil
             && colorScheme == nil
             && !urgent
+            && !woken
             && hotActions.isEmpty
+            && shares.isEmpty
             && updates.isEmpty
             && updateIfs.isEmpty
     }
@@ -92,7 +104,30 @@ public struct AppDrainedRequests<State> {
 
 /// Thread-safe shared command queue backing `AppHandle` (`rune::app::Shared<S>`).
 public final class AppShared<State>: @unchecked Sendable {
+    let deferredOverlays = DeferredOverlays()
     private let lock = NSLock()
+    private weak var minimizedWindow: WindowHandle?
+
+    func bindMinimizedWindow(_ window: WindowHandle) {
+        lock.withLock { if !closed { minimizedWindow = window } }
+    }
+
+    var isMinimized: Bool? {
+        let window: WindowHandle? = lock.withLock { closed ? nil : minimizedWindow }
+        return window?.isMinimized
+    }
+
+    private var sharedWindowState: SharedState<State>?
+
+    // Only the slot lookup crosses threads. The model itself is UI-thread
+    // state. Owning the slot here also releases it with the app handle.
+    func sharedWindowSlot(create: Bool) -> SharedState<State>? {
+        lock.withLock {
+            if sharedWindowState == nil && create { sharedWindowState = SharedState() }
+            return sharedWindowState
+        }
+    }
+
     private var waker: Waker
     private var visibleFlag: Bool
     #if os(Windows) || os(Linux)
@@ -100,7 +135,70 @@ public final class AppShared<State>: @unchecked Sendable {
     internal var reopenHiddenAt: UInt64? { lock.withLock { lastHiddenAt } }
     #endif
     private var errorMessage: String?
+    private var lossLatch: GpuLossLatch?
+    private var lossNotice: GpuLossWakeGuard?
+
+    var gpuLossLatch: GpuLossLatch? { lock.withLock { lossLatch } }
+
+    /// App handles already handed to setup code share this slot. A weak
+    /// publication hook lets the latch outlive a host without retaining it.
+    func setGpuLossPolicy(_ policy: GpuLossPolicy) {
+        let replaced = lock.withLock { () -> GpuLossWakeGuard? in
+            guard (lossLatch != nil) != (policy == .terminal) else { return nil }
+            let old = lossNotice
+            if policy == .terminal {
+                let latch = GpuLossLatch()
+                lossNotice = latch.addWakeGuard { [weak self] reason in self?.setWindowError(reason) }
+                lossLatch = latch
+            } else {
+                lossNotice = nil
+                lossLatch = nil
+            }
+            return old
+        }
+        replaced?.cancel()
+    }
     private var pending = AppDrainedRequests<State>()
+    private var closed = false
+    var isClosed: Bool { lock.withLock { closed } }
+
+    /// A browser canvas may be waiting on fonts or a device, without a frame
+    /// available to drain its application queue. Observe shutdown in place.
+    var hasPendingClose: Bool {
+        lock.withLock { closed || pending.quit || pending.relaunch || pending.window == .close }
+    }
+
+    /// A released host cannot accept work. Preserve the last window error
+    /// and release user captures only after unlocking, including the waker.
+    func closeHost() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        visibleFlag = false
+        let old = (pending, waker)
+        let slot = sharedWindowState
+        pending = AppDrainedRequests<State>()
+        waker = Waker()
+        lock.unlock()
+        slot?.closeHandleOpens()
+        deferredOverlays.close()
+        withExtendedLifetime(old) {}
+    }
+
+    func queueSharedWindow(_ spec: SharedWindowSpec<State>, handle: WindowHandle) {
+        lock.lock()
+        guard !closed else {
+            lock.unlock()
+            handle.markClosed("parent window is closed")
+            return
+        }
+        let slot = sharedWindowState ?? SharedState<State>()
+        sharedWindowState = slot
+        slot.queueOpen(spec, handle: handle)
+        let current = waker
+        lock.unlock()
+        current.wake()
+    }
     public let shortcuts = ShortcutHub<State>()
     internal let menuState = AppMenuState<State>()
 
@@ -109,10 +207,19 @@ public final class AppShared<State>: @unchecked Sendable {
         self.visibleFlag = isVisible
     }
 
+    /// Includes state updates enqueued since the last frame's drain, before
+    /// they have had a chance to dirty the runtime.
+    internal var headlessPending: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !closed && !pending.isEmpty
+    }
+
     public func setWaker(_ newWaker: Waker) {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         waker = newWaker
-        let shouldWake = !pending.isEmpty
+        let shouldWake = !pending.isEmpty || deferredOverlays.hasPending
         lock.unlock()
         if shouldWake {
             newWaker.wake()
@@ -122,6 +229,7 @@ public final class AppShared<State>: @unchecked Sendable {
     /// Installs the event loop waker and wakes immediately (`Shared::connect`).
     public func connect(_ newWaker: Waker) {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         waker = newWaker
         lock.unlock()
         newWaker.wake()
@@ -135,6 +243,7 @@ public final class AppShared<State>: @unchecked Sendable {
 
     public func setVisible(_ visible: Bool) {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         #if os(Windows) || os(Linux)
         if visibleFlag && !visible { lastHiddenAt = DesktopReopen.stamp() }
         #endif
@@ -150,12 +259,14 @@ public final class AppShared<State>: @unchecked Sendable {
 
     public func setWindowError(_ error: String?) {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         errorMessage = error
         lock.unlock()
     }
 
     public func wake() {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         let w = waker
         lock.unlock()
         w.wake()
@@ -164,6 +275,7 @@ public final class AppShared<State>: @unchecked Sendable {
     public func requestOpen() {
         mutateAndWake { req in
             req.window = .open
+            req.openToken = nil
             req.cancelMinimize()
         }
     }
@@ -179,6 +291,7 @@ public final class AppShared<State>: @unchecked Sendable {
     public func requestHide() {
         mutateAndWake { req in
             req.window = .hide
+            req.openToken = nil
             req.cancelMinimize()
         }
     }
@@ -198,11 +311,25 @@ public final class AppShared<State>: @unchecked Sendable {
     public func requestActivate(_ token: String? = nil) {
         mutateAndWake { req in
             req.cancelMinimize()
-            if let token, !token.isEmpty {
+            if let token {
+                // An explicit activation token belongs to this particular open
+                // request. Keep any independently queued focus request intact.
                 req.window = .open
-                req.openToken = token
+                req.openToken = token.isEmpty ? nil : token
+            } else {
+                req.activation = .activate
             }
-            req.activation = .activate
+        }
+    }
+
+    /// Initial visible creation may consume the token from an explicit
+    /// activate without draining unrelated placement, update or quit work.
+    func takeActivationToken() -> String? {
+        lock.withLock {
+            guard pending.window == .open, let token = pending.openToken, !token.isEmpty else { return nil }
+            pending.window = .none
+            pending.openToken = nil
+            return token
         }
     }
 
@@ -233,6 +360,7 @@ public final class AppShared<State>: @unchecked Sendable {
     public func requestClose() {
         mutateAndWake { req in
             req.window = .close
+            req.openToken = nil
             req.cancelMinimize()
         }
     }
@@ -274,20 +402,48 @@ public final class AppShared<State>: @unchecked Sendable {
         }
     }
 
+    /// Consume the pre-launch appearance without draining window requests or
+    /// updates that still need a live runtime.
+    func takeColorScheme() -> ColorScheme? {
+        lock.withLock {
+            defer { pending.colorScheme = nil }
+            return pending.colorScheme
+        }
+    }
+
+    internal func wakeApp() {
+        mutateAndWake { $0.woken = true }
+    }
+
+    /// Setup receives a producer waker. Preserve the host callback even
+    /// before the first native window is installed in the shared queue.
+    internal func setupWaker(_ host: Waker) -> Waker {
+        Waker { [weak self] in
+            if let self {
+                let open = self.lock.withLock {
+                    guard !self.closed else { return false }
+                    self.pending.woken = true
+                    return true
+                }
+                guard open else { return }
+            }
+            host.wake()
+        }
+    }
+
     public func wakeUrgent() {
         mutateAndWake { req in
+            req.woken = true
             req.urgent = true
         }
     }
 
     public func enqueueUrgentUpdate(_ update: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
-        mutateAndWake { req in
-            req.urgent = true
-            req.updates.append(update)
-            req.orderedUpdates.append { s, tx in
-                update(&s, &tx)
-                return true
-            }
+        // Tie admission to the transaction that actually applies the change.
+        // An update enqueued during this drain belongs to the following one.
+        enqueueUpdate { state, tx in
+            update(&state, &tx)
+            tx.requestUrgentFrame()
         }
     }
 
@@ -308,6 +464,19 @@ public final class AppShared<State>: @unchecked Sendable {
         }
     }
 
+    internal func pushShare(_ content: SharedContent) {
+        guard !content.isEmpty else { return }
+        mutateAndWake { $0.shares.append(content) }
+    }
+
+    internal func takeShares() -> [SharedContent] {
+        lock.withLock {
+            let shares = pending.shares
+            pending.shares.removeAll(keepingCapacity: true)
+            return shares
+        }
+    }
+
     public func enqueueHotAction(_ action: @escaping (Runtime<State>, Double) -> Void) {
         mutateAndWake { req in
             req.urgent = true
@@ -318,6 +487,7 @@ public final class AppShared<State>: @unchecked Sendable {
     /// Queues an `update` without waking the loop (`Shared::queue_update`).
     internal func queueUpdateWithoutWake(_ update: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         pending.updates.append(update)
         pending.orderedUpdates.append { s, tx in
             update(&s, &tx)
@@ -329,9 +499,37 @@ public final class AppShared<State>: @unchecked Sendable {
     /// Queues a conditional `updateIf` without waking the loop (`Shared::queue_update`).
     internal func queueUpdateIfWithoutWake(_ updateIf: @escaping (_ state: inout State, _ tx: inout Tx) -> Bool) {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         pending.updateIfs.append(updateIf)
         pending.orderedUpdates.append(updateIf)
         lock.unlock()
+    }
+
+    /// A browser can receive state updates before there is a drawable. Leave
+    /// any window and quit requests for the host's first lifecycle drain.
+    internal func takeStartupUpdates() -> [(inout State, inout Tx) -> Bool] {
+        lock.withLock {
+            let updates = pending.orderedUpdates
+            pending.orderedUpdates.removeAll()
+            pending.updates.removeAll()
+            pending.updateIfs.removeAll()
+            return updates
+        }
+    }
+
+    /// A hidden window may receive an open request before it has a runtime.
+    /// Take its shell requests now and preserve updates until the state exists.
+    internal func takeUnstartedWindowRequests() -> AppDrainedRequests<State> {
+        lock.withLock {
+            var requests = pending
+            pending = AppDrainedRequests<State>()
+            swap(&requests.updates, &pending.updates)
+            swap(&requests.updateIfs, &pending.updateIfs)
+            swap(&requests.orderedUpdates, &pending.orderedUpdates)
+            swap(&requests.hotActions, &pending.hotActions)
+            swap(&requests.shares, &pending.shares)
+            return requests
+        }
     }
 
     /// Takes all coalesced requests atomically without holding the lock across user callbacks (`Shared::take`).
@@ -366,6 +564,11 @@ public final class AppShared<State>: @unchecked Sendable {
         at now: Double,
         afterUpdate: ((Bool) -> Void)? = nil
     ) -> AppDrainedRequests<State> {
+        #if !os(WASI)
+        if deferredOverlays.hasWork && !runtime.browserOwnsOverlays && !runtime.headlessPoolOwnsOverlays {
+            deferredOverlays.drain(runtime.urlOpener.headless ? .headless : .desktop, runtime: runtime, at: now)
+        }
+        #endif
         lock.lock()
         let updates = pending.updates
         let updateIfs = pending.updateIfs
@@ -381,21 +584,40 @@ public final class AppShared<State>: @unchecked Sendable {
             hotAction(runtime, now)
         }
 
+        var changedByUpdates = false
         var batchMinimizeOrder: UInt64 = 0
         for fn in orderedUpdates {
             let (changed, minOrder) = runtime.updateIfOrdered(at: now, fn)
             if let minOrder, minOrder > batchMinimizeOrder {
                 batchMinimizeOrder = minOrder
             }
+            changedByUpdates = changedByUpdates || changed || minOrder != nil
             afterUpdate?(changed)
+        }
+
+        // Updates queued before this turn run first. Shares received by
+        // those updates still belong to this drain and can issue requests.
+        let shares = takeShares()
+        if let hook = runtime.onShare {
+            for content in shares {
+                let (changed, order) = runtime.updateIfOrdered(at: now) { state, tx in
+                    hook(&state, content, &tx)
+                    return true
+                }
+                if let order { batchMinimizeOrder = max(batchMinimizeOrder, order) }
+                changedByUpdates = changedByUpdates || changed || order != nil
+                afterUpdate?(changed)
+            }
         }
 
         lock.lock()
         var out = pending
         out.updates = updates
+        out.shares = shares
         out.updateIfs = updateIfs
         out.orderedUpdates = orderedUpdates
         out.hotDidDrain = !hotActions.isEmpty
+        out.changedByUpdates = changedByUpdates
         pending.lastCancelOrder = 0
         pending.window = .none
         pending.openToken = nil
@@ -408,18 +630,37 @@ public final class AppShared<State>: @unchecked Sendable {
         pending.dockIcon = nil
         pending.dockIconVisible = nil
         pending.colorScheme = nil
+        pending.woken = false
         pending.urgent = false
         pending.hotDidDrain = false
         lock.unlock()
 
+        if let scheme = out.colorScheme {
+            setAppColorSchemeState(scheme)
+            runtime.dirtyCaptionForSchemeChange()
+        }
         if batchMinimizeOrder > out.lastCancelOrder {
             _ = runtime.minimizeStep(.asked)
         }
         return out
     }
 
+    /// A failed keep-running startup waits for an explicit new request.
+    /// Retain queued model updates until a runtime is available to apply them.
+    func takeCreationRetry() -> WindowCreationRetry {
+        lock.withLock {
+            if closed || pending.quit { return .quit }
+            guard pending.window == .open || pending.window == .show ||
+                  pending.activation == .focus || pending.activation == .activate else { return .wait }
+            pending.window = .none
+            pending.activation = .none
+            return .retry
+        }
+    }
+
     private func mutateAndWake(_ body: (inout AppDrainedRequests<State>) -> Void) {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         body(&pending)
         let w = waker
         lock.unlock()
@@ -435,7 +676,7 @@ public final class AppHandle<State>: @unchecked Sendable {
         self.shared = shared
     }
 
-    public func wake() { shared.wake() }
+    public func wake() { shared.wakeApp() }
     public func wakeUrgent() { shared.wakeUrgent() }
     public func open() { shared.requestOpen() }
     public func show() { shared.requestShow() }
@@ -454,10 +695,16 @@ public final class AppHandle<State>: @unchecked Sendable {
     public func quit() { shared.requestQuit() }
     public func relaunch() { shared.requestRelaunch() }
     public func setDockIcon(_ icon: AppIcon) { shared.requestDockIcon(icon) }
+    /// Switch the running macOS app between regular and accessory policy.
+    public func setDockIcon(_ visible: Bool) { shared.requestDockIconVisible(visible) }
     public func setDockIconVisible(_ visible: Bool) { shared.requestDockIconVisible(visible) }
     public func setColorScheme(_ scheme: ColorScheme) { shared.requestColorScheme(scheme) }
 
     public var isVisible: Bool { shared.isVisible }
+
+    /// The backing desktop window's current minimized state, or nil while
+    /// hidden, closed, uncreated or running on an unsupported backend.
+    public var isMinimized: Bool? { shared.isMinimized }
     public var windowError: String? { shared.windowError }
 
     public func update(_ body: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
@@ -477,6 +724,7 @@ public final class AppHandle<State>: @unchecked Sendable {
         view: Runtime<State>.ViewFn? = nil,
         globalOnKey: Runtime<State>.KeyHandlerFn?? = nil,
         onKeyCapture: Runtime<State>.KeyHandlerFn?? = nil,
+        onKeyUpCapture: Runtime<State>.KeyHandlerFn?? = nil,
         poll: Runtime<State>.PollFn?? = nil,
         options: HotSwapOptions = HotSwapOptions()
     ) {
@@ -485,6 +733,7 @@ public final class AppHandle<State>: @unchecked Sendable {
                 view: view,
                 globalOnKey: globalOnKey,
                 onKeyCapture: onKeyCapture,
+                onKeyUpCapture: onKeyUpCapture,
                 poll: poll,
                 options: options,
                 at: now
@@ -559,21 +808,27 @@ public final class AppHandle<State>: @unchecked Sendable {
         shared.shortcuts.takeErrors()
     }
 
-    /// Requests dynamic custom URL scheme registration (`AppHandle::register_url_scheme`).
+    /// Request a URL scheme on this app's next UI turn. Passing `headless: true`
+    /// preserves the immediate standalone recorder used by Swift tooling.
     public func registerUrlScheme(_ scheme: String, headless: Bool = false) -> RegisterUrlScheme {
-        UrlSchemeRegistry.register(scheme: scheme, headless: headless)
+        if headless { return UrlSchemeRegistry.register(scheme: scheme, headless: true) }
+        let reply = RegisterUrlScheme(scheme: scheme)
+        switch UrlSchemeRegistry.validateScheme(scheme) {
+        case .failure(let error): reply.resolve(.failure(error))
+        case .success(let normalized):
+            let request = PendingUrlScheme(normalized, reply: reply)
+            updateIf { _, tx in
+                tx.runtimeActions[PendingUrlScheme.key] = request
+                return false
+            }
+        }
+        return reply
     }
 
     /// App-attributed GPU warmup (`AppHandle::warm_gpu_with`, `#2350`).
     /// No-op on macOS/iOS/web; runs `prepare` when GPU warmup is active and not latched lost.
     public func warmGpuWith(prepare: @escaping @Sendable () -> Void) {
-        #if os(Windows) || os(Linux)
-        DispatchQueue.global(qos: .userInitiated).async {
-            prepare()
-        }
-        #else
-        let _ = prepare
-        #endif
+        warmGpuWith([]) { _ in prepare() }
     }
 }
 
@@ -582,6 +837,14 @@ public final class AppHandle<State>: @unchecked Sendable {
 /// Strongly-typed window specification (`rune::WindowSpec<S>`).
 /// Named `AppWindowSpec` to coexist cleanly with `DesktopIntegration.WindowSpec`.
 public struct AppWindowSpec<State> {
+    internal var headlessOverlay: HeadlessOverlay<State>?
+    internal var headlessAttachments: (() -> [AnyWindowSpec])?
+    // Repeated requests from one pending desktop spec can focus the same
+    // window. An independently constructed spec still owns its own handle.
+    internal var pendingOpenIdentity = PendingWindowIdentity()
+    internal var browserConfig = WebAppConfig()
+    internal var browserHasOverlays = false
+    internal var browserHasPlayground = false
     public var key: String
     public var appSpec: AppSpec<State>
     public var options: WindowOptions
@@ -596,21 +859,33 @@ public struct AppWindowSpec<State> {
         set { openInactive = newValue }
     }
     public var keepRunning: Bool
+    public var releasesGpuWhenClosed = false
     public var onCreated: ((WindowHandle) -> Void)?
     public var onWindow: ((WindowHandle) -> Void)? = nil
     public var onWindowReleased: ((WindowHandle) -> Void)? = nil
     public var onReady: ((WindowHandle) -> Void)?
+    public var onOpenFailed: ((inout State, String, inout Tx) -> Void)?
+    public var onClose: ((inout State, inout Tx) -> Bool)?
     public var onQuit: ((inout State, inout Tx) -> Void)?
     public var onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil
+    var onQuitCleanupHook: QuitCleanupHook<State>?
+    var keepVisibleDuringQuitCleanupEnabled = false
     public var onQuitRequestWithReason: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil
     public var onCloseRequest: ((inout State, inout Tx) -> CloseResponse)? = nil
     public var onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil
+    public var onClipboardChange: ((inout State, inout Tx) -> Void)?
+    var serviceHandlers = ServiceHandlers<State>()
+    public var onActiveTrim: ((inout State, inout Tx) -> Bool)?
+    public var onRest: ((inout State, inout Tx) -> Bool)?
+    public var onMemoryWarning: ((inout State, inout Tx) -> Bool)?
+    public var inWindowPopupMenusEnabled = false
     public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
     public var onFieldMenu: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     public var onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil
     /// `WindowSpec::transient_for` / `WindowSpec::modal` (upstream 5c98fb07e).
     public var transient: TransientSpec = TransientSpec()
     public var onWindowGeometry: ((WindowGeometry) -> Void)? = nil
+    public var onWindowGeometryUpdate: ((inout State, WindowGeometry, inout Tx) -> Bool)? = nil
     public var onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
     public var placementConfig: AppWindowPlacementConfig = AppWindowPlacementConfig()
     public var logicalPositionValue: (Double, Double)? {
@@ -633,14 +908,32 @@ public struct AppWindowSpec<State> {
     }
     public var excludeFromCaptureValue: Bool? = nil
     public var keepAwakeValue: Bool = false
-    public var resizeAnchorValue: ResizeAnchor = .default
+    public internal(set) var flashWaitValue: Duration?
+    public var resizeAnchorValue: ResizeAnchor {
+        get { options.resizeAnchor }
+        set { options.resizeAnchor = newValue }
+    }
     public var onFramePresented: ((FramePresented) -> Void)? = nil
     public var onFrameStage: ((FrameStageEvent) -> Void)? = nil
+    public var onFrameStageGate: FrameGate?
+    public var onFrameObservationGate: FrameGate?
+    public var onFrameObservation: ((FrameObservation) -> Void)?
+    public var onFrameLanded: ((inout State, FrameLanded, inout Tx) -> Void)?
+    public var devStateHooks: DevStateHooks<State>?
+    public var ambientFpsValue: Float?
+    public var unfocusedFpsValue: Float?
+    public var resizeEdgesValue: ResizeEdges = .auto
     public var onWindowKey: ((WindowKeyEvent) -> Void)? = nil
     public var onWindowFocus: ((WindowFocusEvent) -> Void)? = nil
+    public var onWindowEvent: WindowEventHandler<State>?
+    public var pointerMap: PointerMap<State>?
+    internal var initialKeymap: Keymap?
+    public var onEdrHeadroom: EdrHeadroomHandler<State>?
     public var onGpuFallback: ((GpuFallback) -> Void)? = nil
     public var onReopen: ((inout State, Bool, inout Tx) -> Bool)?
+    public var onShareHook: IncomingShareHandler<State>?
     public var onOpenUrl: ((inout State, String, inout Tx) -> Void)?
+    internal var savedStateHooks = SavedStateHooks<State>()
     public var onFrameEncoded: ((FrameEncoded) -> Void)?
     public var onFrameDrawn: ((Runtime<State>) -> Void)?
     public var windowless: Bool
@@ -651,6 +944,7 @@ public struct AppWindowSpec<State> {
     public var gpuMemoryPolicy: GpuMemoryPolicy = .default
     public var gpuLossPolicy: GpuLossPolicy = .default
     public var prewarmEffects: PrewarmEffects = .none
+    public internal(set) var prewarmShaderSpecs: [ShaderSpec] = []
     public var cpuFirst: CpuFirst = .default
     public var resizeSync: ResizeSync = .default
     public var keyboardDispatch: KeyboardDispatch = .default
@@ -658,27 +952,29 @@ public struct AppWindowSpec<State> {
     public var colorScheme: ColorScheme = .default
     public var windowBackdrop: WindowBackdrop = .default
     public var wideColor: Bool = false
+    public var wideColorBlend: WideColorBlend = .linear
+    public var wideColorDepth: WideColorDepth = .float16
+    public var systemChrome = SystemChrome()
+    public var frameLatency: UInt32?
     public var textDisplayPolicy: TextDisplayPolicy = .default
     public var maxNativeMaterials: Int = 4
-    public var trimHeapAtRest: Bool = false
+    public var trimHeapAtRest: Bool = HeapTrimSettings.platformDefault
     public var trimCHeapAtRest: Bool = false
     public var menuItems: [NativeMenuItem<State>]
     public var appShared: AppShared<State>?
     public var childWindows: [AnyWindowSpec]
     public var args: [String]?
     internal var configureRuntime: ((AnyObject) -> Void)?
-    #if os(macOS)
     internal var compositor: AnyCompositor<State>?
     internal var frameDrawnUpdate: ((inout State, FrameEncoded, inout Tx) -> Void)?
-    #endif
     #if canImport(Metal)
     /// App-owned GPU set by `withGpu(_:)` (`WindowSpec::with_gpu`, `e698c68d8`).
     public var externalGpu: ExternalGpu? = nil
     #endif
     private let runAction: (@MainActor ([String]?) throws -> Void)?
-    #if os(Windows) || os(Linux) || os(macOS)
+    // Keep options that live on the application builder across mapApp,
+    // including when a window is mounted in a browser or headless host.
     internal var desktopBuilder: App<State>?
-    #endif
 
     public init(
         app: App<State>,
@@ -689,15 +985,19 @@ public struct AppWindowSpec<State> {
         onCreated: ((WindowHandle) -> Void)? = nil
     ) {
         self.key = key ?? app.title
-        #if os(Windows) || os(Linux) || os(macOS)
+        if app.hasAttachedOverlays {
+            self.headlessAttachments = {
+                app.buildAttachedOverlays(target: .headlessPool).compactMap { $0.headlessWindowSpec() }
+            }
+        }
         self.desktopBuilder = app
-        #endif
         self.appSpec = app.intoSpec()
-        var resolvedOptions = options ?? app.windowOptionsValue
+        var resolvedOptions = options?.inheritingWindowConstraints(from: app.windowOptionsValue) ?? app.windowOptionsValue
         if app.isWindowless && options == nil {
             resolvedOptions.visible = false
         }
         self.options = resolvedOptions
+        self.appSpec.inspectInputDenied = resolvedOptions.inspectDenyInput
         self.macosWindow = macosWindow ?? app.macosWindowValue
         self.windowsWindow = app.windowsWindowValue
         self.chrome = app.chromeStyle
@@ -705,20 +1005,32 @@ public struct AppWindowSpec<State> {
         self.openAs = app.openAs
         self.openInactive = openInactive ?? app.isOpenInactive
         self.keepRunning = app.keepsRunning || app.isWindowless
+        self.releasesGpuWhenClosed = app.releasesGpuWhenClosed
         self.onCreated = onCreated
         self.onWindow = app.onWindowHook
         self.onWindowReleased = app.onWindowReleasedHook
         self.onReady = app.onReadyHook
+        self.onOpenFailed = app.onOpenFailedHook
+        self.onClose = app.onCloseHook
         self.onQuit = app.onQuitHook
         self.onQuitRequest = app.onQuitRequestHook
         self.onQuitRequestWithReason = app.onQuitRequestWithReasonHook
+        self.onQuitCleanupHook = app.onQuitCleanupHook
+        self.keepVisibleDuringQuitCleanupEnabled = app.keepVisibleDuringQuitCleanupEnabled
         self.onCloseRequest = app.onCloseRequestHook
         self.onPower = app.onPowerHook
+        self.onClipboardChange = app.onClipboardChangeHook
+        self.serviceHandlers = app.serviceHandlers
+        self.onActiveTrim = app.onActiveTrimHook
+        self.onRest = app.onRestHook
+        self.onMemoryWarning = app.onMemoryWarningHook
+        self.inWindowPopupMenusEnabled = app.inWindowPopupMenusEnabled
         self.onPopupMenu = app.onPopupMenuHook
         self.onFieldMenu = app.onFieldMenuHook
         self.onOpenFiles = app.onOpenFilesHook
         self.transient = app.transientSpec
         self.onWindowGeometry = app.onWindowGeometryHook
+        self.onWindowGeometryUpdate = app.onWindowGeometryUpdateHook
         self.onPlacement = app.onPlacementHook
         var resolvedPlacement = app.placementConfig
         if let options {
@@ -730,23 +1042,39 @@ public struct AppWindowSpec<State> {
         self.placementConfig = resolvedPlacement
         self.excludeFromCaptureValue = app.excludeFromCaptureValue
         self.keepAwakeValue = app.keepAwakeValue
-        self.resizeAnchorValue = app.resizeAnchorValue
+        self.flashWaitValue = app.flashWaitValue
         self.onFramePresented = app.onFramePresentedHook
         self.onFrameStage = app.onFrameStageHook
+        self.onFrameStageGate = app.onFrameStageGate
+        self.onFrameObservationGate = app.onFrameObservationGate
+        self.onFrameObservation = app.onFrameObservationHook
+        self.onFrameLanded = app.onFrameLandedHook
+        self.devStateHooks = app.devStateHooks
+        self.ambientFpsValue = app.ambientFpsValue
+        self.unfocusedFpsValue = app.unfocusedFpsValue
+        self.resizeEdgesValue = app.resizeEdgesValue
         self.onWindowKey = app.onWindowKeyHook
         self.onWindowFocus = app.onWindowFocusHook
+        self.onWindowEvent = app.onWindowEventHook
+        self.pointerMap = app.pointerMapHook
+        self.initialKeymap = app.initialKeymap
+        self.onEdrHeadroom = app.onEdrHeadroomHook
         self.onGpuFallback = app.onGpuFallbackHook
         self.onReopen = app.onReopenHook
+        self.onShareHook = app.onShareHook
         self.onOpenUrl = app.onOpenUrlHook
+        self.savedStateHooks = app.savedStateHooks
+        self.savedStateHooks.rebind(key ?? app.title)
         self.onFrameEncoded = app.onFrameEncodedHook
         self.onFrameDrawn = app.onFrameInspectHook
-        #if os(macOS)
         self.compositor = app.compositorValue
         self.frameDrawnUpdate = app.onFrameDrawnHook
-        #endif
         #if canImport(Metal)
         self.externalGpu = app.externalGpuValue
         #endif
+        self.browserConfig = app.webAppConfig
+        self.browserHasOverlays = app.hasAttachedOverlays
+        self.browserHasPlayground = app.playgroundHost != nil
         self.windowless = app.isWindowless
         self.fitContentHeight = app.isFitContentHeight
         self.mediaKeys = app.mediaKeysEnabled
@@ -755,6 +1083,7 @@ public struct AppWindowSpec<State> {
         self.gpuMemoryPolicy = app.gpuMemoryPolicyValue
         self.gpuLossPolicy = app.gpuLossPolicyValue
         self.prewarmEffects = app.prewarmEffectsValue
+        self.prewarmShaderSpecs = app.prewarmShaderSpecs
         self.cpuFirst = app.cpuFirstMode
         self.resizeSync = app.resizeSyncMode
         self.keyboardDispatch = app.keyboardDispatchMode
@@ -762,6 +1091,10 @@ public struct AppWindowSpec<State> {
         self.colorScheme = app.colorSchemeValue
         self.windowBackdrop = app.windowBackdropValue
         self.wideColor = app.wideColorEnabled
+        self.wideColorBlend = app.wideColorBlendValue
+        self.wideColorDepth = app.wideColorDepthValue
+        self.systemChrome = app.systemChromeValue
+        self.frameLatency = app.frameLatencyValue
         self.textDisplayPolicy = app.textDisplayPolicyValue
         self.maxNativeMaterials = app.maxNativeMaterialsValue
         self.trimHeapAtRest = app.trimHeapAtRestEnabled
@@ -783,11 +1116,20 @@ public struct AppWindowSpec<State> {
 
     public init(key: String, app: AppSpec<State>) {
         self.key = key
-        #if os(Windows) || os(Linux) || os(macOS)
+        self.maxNativeMaterials = clampMaxNativeMaterials(app.maxNativeMaterials)
+        self.gpuLossPolicy = app.gpuLossPolicy
+        self.wideColor = app.wideColor
+        self.wideColorBlend = app.wideColorBlend
+        self.wideColorDepth = app.wideColorDepth
+        self.systemChrome = app.systemChrome
+        self.colorScheme = app.colorScheme
         self.desktopBuilder = nil
-        #endif
         self.appSpec = app
-        self.options = .default
+        self.ambientFpsValue = app.ambientFpsValue
+        self.unfocusedFpsValue = app.unfocusedFpsValue
+        self.onRest = app.onRest
+        self.onActiveTrim = app.onActiveTrim
+        self.options = .default.inspectDenyInput(app.inspectInputDenied)
         self.macosWindow = MacWindowOptions()
         self.chrome = .default
         self.titlebar = nil
@@ -799,6 +1141,7 @@ public struct AppWindowSpec<State> {
         self.onQuit = nil
         self.onReopen = nil
         self.onOpenUrl = nil
+        self.savedStateHooks.rebind(key)
         self.onFrameEncoded = nil
         self.onFrameDrawn = nil
         self.windowless = false
@@ -820,9 +1163,7 @@ public struct AppWindowSpec<State> {
     }
 
     public static func fromApp(_ key: String, _ app: App<State>) -> AppWindowSpec<State> {
-        var copy = AppWindowSpec(app: app)
-        copy.key = key
-        return copy
+        AppWindowSpec(app: app, key: key)
     }
 
     public func args(_ arguments: [String]) -> AppWindowSpec<State> {
@@ -838,13 +1179,17 @@ public struct AppWindowSpec<State> {
 
     public func options(_ options: WindowOptions) -> AppWindowSpec<State> {
         var copy = self
-        copy.options = options
+        copy.options = options.inheritingWindowConstraints(from: self.options)
+        copy.appSpec.inspectInputDenied = copy.options.inspectDenyInput
         copy.macosWindow = MacWindowOptions()
+        copy.windowsWindow = .default
         copy.placementConfig.physicalPosition = options.position
         copy.placementConfig.overrideFromOptions(position: options.position)
         #if os(Windows) || os(Linux) || os(macOS)
         if var builder = copy.desktopBuilder {
-            builder.windowOptionsValue = options
+            builder.windowOptionsValue = copy.options
+            builder.macosWindowValue = MacWindowOptions()
+            builder.windowsWindowValue = .default
             builder.placementConfig = copy.placementConfig
             copy.desktopBuilder = builder
         }
@@ -852,23 +1197,49 @@ public struct AppWindowSpec<State> {
         return copy
     }
 
+    @_disfavoredOverload
+    public func options(_ options: ConfiguredWindowOptions) -> AppWindowSpec<State> {
+        configuredOptions(options)
+    }
+
     public func configuredOptions(_ options: ConfiguredWindowOptions) -> AppWindowSpec<State> {
         var copy = self
-        copy.options = options.options
+        copy.options = options.options.inheritingWindowConstraints(from: self.options)
+        copy.appSpec.inspectInputDenied = copy.options.inspectDenyInput
         copy.macosWindow = options.native
         copy.windowsWindow = options.windows
         copy.transient.merge(from: options.transient)
+        if let edges = options.resizeEdgesOverride { copy.resizeEdgesValue = edges }
         copy.placementConfig.physicalPosition = options.options.position
         copy.placementConfig.overrideFromOptions(position: options.options.position)
         #if os(Windows) || os(Linux) || os(macOS)
         if var builder = copy.desktopBuilder {
-            builder.windowOptionsValue = options.options
+            builder.windowOptionsValue = copy.options
             builder.macosWindowValue = options.native
             builder.windowsWindowValue = options.windows
             builder.transientSpec.merge(from: options.transient)
+            builder.resizeEdgesValue = copy.resizeEdgesValue
             builder.placementConfig = copy.placementConfig
             copy.desktopBuilder = builder
         }
+        #endif
+        return copy
+    }
+
+    public func macosWindow(_ options: MacWindowOptions) -> AppWindowSpec<State> {
+        var copy = self
+        copy.macosWindow = options
+        #if os(Windows) || os(Linux) || os(macOS)
+        copy.desktopBuilder?.macosWindowValue = options
+        #endif
+        return copy
+    }
+
+    public func resizeSync(_ mode: ResizeSync) -> AppWindowSpec<State> {
+        var copy = self
+        copy.resizeSync = mode
+        #if os(Windows) || os(Linux) || os(macOS)
+        copy.desktopBuilder?.resizeSyncMode = mode
         #endif
         return copy
     }
@@ -876,6 +1247,9 @@ public struct AppWindowSpec<State> {
     public func windowsWindow(_ options: WindowsWindowOptions) -> AppWindowSpec<State> {
         var copy = self
         copy.windowsWindow = options
+        #if os(Windows) || os(Linux) || os(macOS)
+        copy.desktopBuilder?.windowsWindowValue = options
+        #endif
         return copy
     }
 
@@ -928,6 +1302,14 @@ public struct AppWindowSpec<State> {
     public func keepRunning(_ on: Bool = true) -> AppWindowSpec<State> {
         var copy = self
         copy.keepRunning = on
+        return copy
+    }
+
+    /// Give back graphics resources when an explicitly hidden window
+    /// stays alive. Its state is retained for the next show.
+    public func releaseGpuWhenClosed(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.releasesGpuWhenClosed = on
         return copy
     }
 
@@ -1012,6 +1394,12 @@ public struct AppWindowSpec<State> {
         var copy = self; copy.onWindowGeometry = body; return copy
     }
 
+    public func onWindowGeometry(_ body: @escaping (inout State, WindowGeometry, inout Tx) -> Bool) -> AppWindowSpec<State> {
+        var copy = self
+        copy.onWindowGeometryUpdate = body
+        return copy
+    }
+
     public func onPlacement(_ body: @escaping (inout State, WindowPlacement, inout Tx) -> Bool) -> AppWindowSpec<State> {
         var copy = self; copy.onPlacement = body; return copy
     }
@@ -1063,15 +1451,16 @@ public struct AppWindowSpec<State> {
     public func resizeAnchor(_ anchor: ResizeAnchor) -> AppWindowSpec<State> {
         var copy = self
         copy.resizeAnchorValue = anchor
-        copy.options.resizeAnchor = anchor
+        copy.desktopBuilder?.resizeAnchorValue = anchor
         return copy
     }
 
     public func excludeFromCapture(_ exclude: Bool) -> AppWindowSpec<State> {
         var copy = self
         copy.excludeFromCaptureValue = exclude
-        copy.macosWindow.excludeFromCapture = exclude
-        copy.windowsWindow.excludeFromCapture = exclude
+        #if os(Windows) || os(Linux) || os(macOS)
+        copy.desktopBuilder?.excludeFromCaptureValue = exclude
+        #endif
         return copy
     }
 
@@ -1080,11 +1469,69 @@ public struct AppWindowSpec<State> {
     }
 
     public func onFrameStage(_ body: @escaping (FrameStageEvent) -> Void) -> AppWindowSpec<State> {
-        var copy = self; copy.onFrameStage = body; return copy
+        var copy = self
+        copy.onFrameStage = body
+        copy.onFrameStageGate = nil
+        return copy
+    }
+
+    /// Emit stage callbacks only for turns beginning with the gate enabled.
+    public func onFrameStageWhen(_ gate: FrameGate, _ body: @escaping (FrameStageEvent) -> Void) -> Self {
+        var copy = self
+        copy.onFrameStage = body
+        copy.onFrameStageGate = gate
+        return copy
+    }
+
+    public func onFrameObservationWhen(_ gate: FrameGate, _ body: @escaping (FrameObservation) -> Void) -> Self {
+        var copy = self
+        copy.onFrameObservation = body
+        copy.onFrameObservationGate = gate
+        return copy
+    }
+
+    public func onFrameLanded(_ body: @escaping (inout State, FrameLanded, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.onFrameLanded = body
+        return copy
+    }
+
+    public func ambientFps(_ fps: Float) -> Self {
+        var copy = self
+        copy.ambientFpsValue = fps
+        return copy
+    }
+
+    public func unfocusedFps(_ fps: Float) -> Self {
+        var copy = self
+        copy.unfocusedFpsValue = fps
+        return copy
     }
 
     public func onWindowKey(_ body: @escaping (WindowKeyEvent) -> Void) -> AppWindowSpec<State> {
         var copy = self; copy.onWindowKey = body; return copy
+    }
+
+    public func onWindowEvent(_ body: @escaping WindowEventHandler<State>) -> Self {
+        var copy = self
+        copy.onWindowEvent = body
+        return copy
+    }
+
+    /// Convert logical window points to view coordinates for pointer, wheel,
+    /// and touch input. Return nil outside the presented surface. The map
+    /// replaces the normal zoom conversion for positions, not wheel deltas.
+    public func mapPointer(_ transform: @escaping PointerMap<State>) -> Self {
+        var copy = self
+        copy.pointerMap = transform
+        return copy
+    }
+
+    /// Runs on a headroom change immediately before the next native frame.
+    public func onEdrHeadroom(_ body: @escaping EdrHeadroomHandler<State>) -> Self {
+        var copy = self
+        copy.onEdrHeadroom = body
+        return copy
     }
 
     public func onWindowFocus(_ body: @escaping (WindowFocusEvent) -> Void) -> AppWindowSpec<State> {
@@ -1117,6 +1564,29 @@ public struct AppWindowSpec<State> {
 
     public func wideColor(_ enabled: Bool) -> AppWindowSpec<State> {
         var copy = self; copy.wideColor = enabled; return copy
+    }
+
+    public func gpuLossPolicy(_ policy: GpuLossPolicy) -> AppWindowSpec<State> {
+        var copy = self
+        copy.gpuLossPolicy = policy
+        copy.appSpec.gpuLossPolicy = policy
+        copy.appShared?.setGpuLossPolicy(policy)
+        return copy
+    }
+
+    public func maxNativeMaterials(_ count: Int) -> AppWindowSpec<State> {
+        var copy = self
+        copy.maxNativeMaterials = clampMaxNativeMaterials(count)
+        copy.appSpec.maxNativeMaterials = copy.maxNativeMaterials
+        return copy
+    }
+
+    public func wideColorBlend(_ blend: WideColorBlend) -> AppWindowSpec<State> {
+        var copy = self; copy.wideColorBlend = blend; return copy
+    }
+
+    public func frameLatency(_ frames: UInt32) -> AppWindowSpec<State> {
+        var copy = self; copy.frameLatency = min(2, max(1, frames)); return copy
     }
 
     public func textDisplayPolicy(_ policy: TextDisplayPolicy) -> AppWindowSpec<State> {
@@ -1174,6 +1644,7 @@ public struct AnyWindowSpec {
     public let handle: WindowHandle
     public let secondary: Bool
     private var childWindows: [AnyWindowSpec]
+    let serviceMessages: [String]
     internal let nativeHostEntry: NativeHostedWindowEntry?
     private let runner: @MainActor ([String]?) throws -> Void
 
@@ -1191,6 +1662,7 @@ public struct AnyWindowSpec {
         self.secondary = false
         self.childWindows = []
         self.nativeHostEntry = nil
+        self.serviceMessages = []
         self.runner = runner
     }
 
@@ -1210,6 +1682,7 @@ public struct AnyWindowSpec {
         self.secondary = secondary
         self.childWindows = spec.childWindows
         self.nativeHostEntry = entry
+        self.serviceMessages = spec.serviceMessages
         nonisolated(unsafe) let capturedEntry = entry
         self.runner = runner ?? { arguments in
             let parsed = arguments.map { ToolingArgs.parse($0) } ?? ToolingArgs.parse()
@@ -1226,6 +1699,12 @@ public struct AnyWindowSpec {
 
     public func makeHostEntry() -> HostedWindowEntry {
         requireNativeHostEntry()
+    }
+
+    /// A user-provided runner has no window metadata. Treat it as a visible
+    /// launch, just as we would an ordinary window with default options.
+    var opensAtLaunch: Bool {
+        nativeHostEntry?.opensAtLaunch != false || childWindows.contains { $0.opensAtLaunch }
     }
 
     internal func requireNativeHostEntry() -> NativeHostedWindowEntry {
@@ -1258,17 +1737,32 @@ public struct App<State> {
     public var minSize: Vec2?
     public var dark: Bool?
     public var makeState: () -> State
+    /// A custom app initializer runs once per launch. Playground scenes continue
+    /// to use the original specification's factory for each fresh staged state.
+    internal var needsStateFactory = false
+    internal var playgroundStateFactory: (() -> State)?
     public var view: (State, inout Cx<State>) -> El<State>
-    public var scenes: [String: (inout State, inout Tx) -> Void] = [:]
-    public var sceneOrder: [String] = []
+    var sceneRegistry = SceneRegistry<State>()
+    /// Swift dictionary view of the named presets. Use `scene(_:_:)` and
+    /// `sceneOrder` for names with distinct but canonically equivalent UTF-8.
+    public var scenes: [String: (inout State, inout Tx) -> Void] {
+        get { sceneRegistry.dictionary }
+        set { sceneRegistry.dictionary = newValue }
+    }
+    public var sceneOrder: [String] {
+        get { sceneRegistry.order }
+        set { sceneRegistry.order = newValue }
+    }
 
     public var srgbBlendEnabled: Bool = true
     public var fontSmoothingMode: FontSmoothing = .systemDefault
     public var textDisplayPolicyValue: TextDisplayPolicy = .default
     public var displayRenderingInfoValue: DisplayRenderingInfo? = nil
-    public var chromeStyle: Chrome = .standard
+    /// Full-size content under the native controls. Use `.chrome(.standard)` for a titled window.
+    public var chromeStyle: Chrome = .default
     public var customTitlebar: Titlebar? = nil
     public var windowOptionsValue: WindowOptions = WindowOptions()
+    var inspectSocketEndpoint: String?
     public var macosWindowValue: MacWindowOptions = MacWindowOptions()
     public var isFitContentHeight: Bool = false
     public var isFloatOnOpen: Bool = false
@@ -1284,6 +1778,7 @@ public struct App<State> {
     public var gpuMemoryPolicyValue: GpuMemoryPolicy = .default
     public var gpuLossPolicyValue: GpuLossPolicy = .default
     public var prewarmEffectsValue: PrewarmEffects = .none
+    public internal(set) var prewarmShaderSpecs: [ShaderSpec] = []
     public var cpuFirstMode: CpuFirst = .default
     public var resizeSyncMode: ResizeSync = .default
     public var keyboardDispatchMode: KeyboardDispatch = .default
@@ -1297,35 +1792,70 @@ public struct App<State> {
     public var emojiFamilyName: String? = nil
     public var maxNativeMaterialsValue: Int = 4
     public var wideColorEnabled: Bool = false
+    public var wideColorBlendValue: WideColorBlend = .linear
+    public var wideColorDepthValue: WideColorDepth = .float16
+    public var systemChromeValue = SystemChrome()
     public var vsyncEnabled: Bool = true
     public var mediaKeysEnabled: Bool = false
     public var wheelGlideEnabled: Bool = true
     public var wheelCurveSetting: WheelCurve = .chromium
     public var wheelLinePoints: Float? = nil
+    public var trackpadMomentumEnabled: Bool? = nil
     /// Validated `App.testIdAttribute` name, default `"data-testid"` (`RuntimeConfig::test_id_attribute`, 320e59160).
     public var testIdAttributeName: String = "data-testid"
+    internal var strictKeysOverride: Bool?
     public var revealFpsValue: Float? = nil
     public var ambientFpsValue: Float? = nil
     public var unfocusedFpsValue: Float? = nil
     public var frameLatencyValue: UInt32? = nil
-    public var trimHeapAtRestEnabled: Bool = false
+    public var trimHeapAtRestEnabled: Bool = HeapTrimSettings.platformDefault
     public var trimCHeapAtRestEnabled: Bool = false
-    public var contentAspectRatioValue: (Float, Float)? = nil
+    public var contentAspectRatioValue: (Float, Float)? {
+        get { sanitizeAspectRatio(windowOptionsValue.aspectRatio) }
+        set { windowOptionsValue.aspectRatio = sanitizeAspectRatio(newValue) }
+    }
     public var layoutSeedValue: LayoutSeed? = nil
     public var layoutSeedSaver: ((LayoutSeed) -> Void)? = nil
     public var settleReadyHook: (() -> Bool)? = nil
+    internal var settleStateHook: ((State) -> Bool)?
+    internal var settleTimeout: Double?
+    internal var frameSinkHook: (any FrameSink)? = nil
+    internal var gpuFrameSinkHook: (any GpuFrameSink)? = nil
+    internal var specFileDrop: ((inout State, [URL], inout Tx) -> Void)?
+    internal var specFileDropPhase: ((inout State, FileDropPhase, inout Tx) -> Void)?
     public var isAccessory: Bool = false
     public var usesStandardMenus: Bool = false
 
     public var fontData: [Data] = []
+    internal var scriptFallbackMap: ScriptFallbackMap = [:]
+    internal var lazyPUAFontBatches: [[Data]] = []
     public var fontFamilies: [String] = []
+    public internal(set) var familyFeatureDefaults: FamilyFeatureMap = [:]
     public var hotStateCodecValue: HotStateCodec<State>? = nil
     public var menuItems: [NativeMenuItem<State>] = []
     private enum AttachedOverlay {
         case spec(OverlaySpec<State>, (OverlayHandle<State>) -> Void)
-        case configured(() -> AnyObject)
+        case configured(prewarm: Bool, (HostedOverlayTarget, GpuLossLatch?, OverlayDefaults) -> any HostedOverlay)
     }
     private var attachedOverlays: [AttachedOverlay] = []
+    var hasAttachedOverlays: Bool { !attachedOverlays.isEmpty }
+    /// Reading launch policy must never create an overlay, start its state
+    /// factory, or deliver a receiver before the enclosing app is attached.
+    var prewarmsAttachedOverlay: Bool {
+        attachedOverlays.contains {
+            switch $0 {
+            case let .spec(spec, _): spec.options.prewarm
+            case let .configured(prewarm, _): prewarm
+            }
+        }
+    }
+    var opensAtLaunch: Bool {
+        (!isWindowless && windowOptionsValue.visible) || prewarmsAttachedOverlay ||
+            childWindows.contains { $0.opensAtLaunch }
+    }
+    var hasPendingHeadlessOverlays: Bool {
+        hasAttachedOverlays || sharedHandle.shared.deferredOverlays.hasPending
+    }
     public var overlayReceivers: [(OverlaySpec<State>, (OverlayHandle<State>) -> Void)] {
         get { attachedOverlays.compactMap { if case let .spec(spec, receive) = $0 { (spec, receive) } else { nil } } }
         set {
@@ -1347,15 +1877,41 @@ public struct App<State> {
     public var playgroundHost: PlaygroundHost<State>? = nil
 
     public var setupHook: ((Waker) -> Void)? = nil
+    public var setupStateHook: ((inout State, Waker) -> Void)? = nil
+
+    internal var nativeStateSetup: ((inout State, Waker) -> Void)? {
+        guard let setupStateHook else { return nil }
+        let shared = sharedHandle.shared
+        return { state, wake in setupStateHook(&state, shared.setupWaker(wake)) }
+    }
+
+    internal var nativeSetup: ((Waker) -> Void)? {
+        guard let setupHook else { return nil }
+        let shared = sharedHandle.shared
+        return { setupHook(shared.setupWaker($0)) }
+    }
+
     public var pollHook: ((inout State, Double, inout Tx) -> Bool)? = nil
     public var onKeyHook: ((inout State, KeyEvent, inout Tx) -> Bool)? = nil
     public var onKeyCaptureHook: ((inout State, KeyEvent, inout Tx) -> Bool)? = nil
+    public var onKeyUpCaptureHook: ((inout State, KeyEvent, inout Tx) -> Bool)? = nil
     public var onFocusHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onModifiersHook: ((inout State, Mods, inout Tx) -> Void)? = nil
     public var onVisibilityHook: ((inout State, Bool, inout Tx) -> Void)? = nil
+    public var onNetworkChangeHook: NetworkChangeHandler<State>?
+    public var onClockChangeHook: ClockChangeHandler<State>?
+    public var onURLChangeHook: UrlChangeHandler<State>?
+    internal var confirmLeaveEnabled = false
+    public var onBackGestureHook: BackGestureHandler<State>?
+    public var onMagicTapHook: MagicTapHandler<State>?
     /// `App.onFileDrag` (`App::on_file_drag`, upstream 08dee131e).
     public var onFileDragHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onRestHook: ((inout State, inout Tx) -> Bool)? = nil
+    public var onClipboardChangeHook: ((inout State, inout Tx) -> Void)? = nil
+    public var onRemoteNotificationTokenHook: ((inout State, RemoteNotificationToken, inout Tx) -> Void)?
+    public var onRemoteNotificationHook: ((inout State, String, RemoteNotificationCompletion, inout Tx) -> Void)?
+    var serviceHandlers = ServiceHandlers<State>()
+    public var onActiveTrimHook: ((inout State, inout Tx) -> Bool)? = nil
     /// `App::on_memory_warning` (`e130c780c`): runs on a platform memory warning after Rune trims caches.
     public var onMemoryWarningHook: ((inout State, inout Tx) -> Bool)? = nil
     /// `App::recover_panics` / `recover_panics_with` / `on_panic` (builders in `PanicRecovery.swift`).
@@ -1365,8 +1921,11 @@ public struct App<State> {
     public var onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)? = nil
     public var onQuitHook: ((inout State, inout Tx) -> Void)? = nil
     public var onQuitRequestHook: ((inout State, inout Tx) -> QuitResponse)? = nil
+    var onQuitCleanupHook: QuitCleanupHook<State>?
+    var keepVisibleDuringQuitCleanupEnabled = false
     public var onQuitRequestWithReasonHook: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil
     public var onPowerHook: ((inout State, PowerEvent, inout Tx) -> Void)? = nil
+    public var inWindowPopupMenusEnabled = false
     public var onPopupMenuHook: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
     public var onFieldMenuHook: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     public var onOpenFilesHook: ((inout State, [URL], inout Tx) -> Void)? = nil
@@ -1377,6 +1936,7 @@ public struct App<State> {
     public var onDisplayCloseHook: (() -> Void)? = nil
     public var onDisplaysHook: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil
     public var onWindowGeometryHook: ((WindowGeometry) -> Void)? = nil
+    public var onWindowGeometryUpdateHook: ((inout State, WindowGeometry, inout Tx) -> Bool)? = nil
     public var onPlacementHook: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
     public var placementConfig: AppWindowPlacementConfig = AppWindowPlacementConfig()
     public var logicalPositionValue: (Double, Double)? {
@@ -1399,40 +1959,61 @@ public struct App<State> {
     }
     public var excludeFromCaptureValue: Bool? = nil
     public var keepAwakeValue: Bool = false
-    public var resizeAnchorValue: ResizeAnchor = .default
+    public internal(set) var flashWaitValue: Duration?
+    public var resizeAnchorValue: ResizeAnchor {
+        get { windowOptionsValue.resizeAnchor }
+        set { windowOptionsValue.resizeAnchor = newValue }
+    }
     public var onFramePresentedHook: ((FramePresented) -> Void)? = nil
     /// `App::transient_for` / `App::modal` (upstream 5c98fb07e).
     public var transientSpec: TransientSpec = TransientSpec()
     public var onFrameStageHook: ((FrameStageEvent) -> Void)? = nil
+    public var onFrameStageGate: FrameGate?
+    public var onFrameObservationGate: FrameGate?
+    public var onFrameObservationHook: ((FrameObservation) -> Void)?
+    public var onFrameLandedHook: ((inout State, FrameLanded, inout Tx) -> Void)?
     public var onWindowKeyHook: ((WindowKeyEvent) -> Void)? = nil
     public var onWindowFocusHook: ((WindowFocusEvent) -> Void)? = nil
+    public var onWindowEventHook: WindowEventHandler<State>?
+    public var pointerMapHook: PointerMap<State>?
+    internal var initialKeymap: Keymap?
+    public var onEdrHeadroomHook: EdrHeadroomHandler<State>?
     public var onGpuFallbackHook: ((GpuFallback) -> Void)? = nil
     public var turnScopeHook: ((inout State, (inout State) -> Void) -> Void)? = nil
+    internal var turnHooks: WindowTurnHooks<State>?
     public var onReopenHook: ((inout State, Bool, inout Tx) -> Bool)? = nil
     /// `App::dev_state` save/restore hooks (`51014376e`); set via `devState(save:restore:)`.
     public var devStateHooks: DevStateHooks<State>? = nil
+    internal var initialDevSnapshot: [UInt8]?
+    public var onShareHook: IncomingShareHandler<State>?
     public var onOpenUrlHook: ((inout State, String, inout Tx) -> Void)? = nil
+    internal var savedStateHooks = SavedStateHooks<State>()
     public var sameTabRouterHook: ((String) -> Bool)? = nil
     public var onWindowHook: ((WindowHandle) -> Void)? = nil
     public var onWindowReleasedHook: ((WindowHandle) -> Void)? = nil
     public var onReadyHook: ((WindowHandle) -> Void)? = nil
+    public var onOpenFailedHook: ((inout State, String, inout Tx) -> Void)? = nil
     public var onFrameEncodedHook: ((FrameEncoded) -> Void)? = nil
     public var onFrameDrawnHook: ((inout State, FrameEncoded, inout Tx) -> Void)? = nil
     public var onFrameInspectHook: ((Runtime<State>) -> Void)? = nil
     public var devStatsReceiver: ((SurfaceStats) -> Void)? = nil
+    internal var devStatsSummary: (() -> String)?
     public var globalShortcuts: [AppGlobalShortcutEntry<State>] = []
     public var allowUnmodifiedShortcutsEnabled: Bool = false
     public var webCanvasID: String?
     public var usesFullViewport = false
     public var isWebDocument: Bool = false
+    public var isClickThroughEmpty: Bool = false
+    public internal(set) var preservesHostFocus: Bool = false
+    internal var onFocusExitHook: ((inout State, FocusExit, inout Tx) -> Void)?
     /// `App.webAutomation(_:)` (upstream efdfd97e1); builder in A11y/WebA11yTestId.swift.
     public var isWebAutomation: Bool = false
     public var fontURLStrings: [String] = []
     public var lateFontURLStrings: [String] = []
+    internal var onDemandFonts: [LazyFont] = []
 
     public let sharedHandle: AppHandle<State>
 
-    #if os(Windows) || os(Linux)
     /// A spec created directly from an AppSpec already owns a handle which can have queued work.
     internal init(windowSpec spec: AppSpec<State>, shared: AppShared<State>?) {
         title = spec.title
@@ -1440,10 +2021,19 @@ public struct App<State> {
         minSize = spec.minSize
         dark = spec.dark
         makeState = spec.makeState
+        playgroundStateFactory = spec.playgroundStateFactory
         view = spec.view
+        turnHooks = spec.turnHooks
+        onClockChangeHook = spec.onClockChange
+        ambientFpsValue = spec.ambientFpsValue
+        unfocusedFpsValue = spec.unfocusedFpsValue
+        onRestHook = spec.onRest
+        onActiveTrimHook = spec.onActiveTrim
         sharedHandle = AppHandle(shared: shared ?? AppShared())
+        inspectSocketEndpoint = spec.inspectSocketEndpoint
+        windowOptionsValue.inspectDenyInput = spec.inspectInputDenied
+        gpuLossPolicyValue = spec.gpuLossPolicy
     }
-    #endif
 
     public init(
         title: String = "Rune",
@@ -1526,7 +2116,9 @@ public struct App<State> {
 
     public func windowOptions(_ options: WindowOptions) -> App<State> {
         var copy = self
-        copy.windowOptionsValue = options
+        copy.windowOptionsValue = options.inheritingWindowConstraints(from: windowOptionsValue)
+        copy.macosWindowValue = MacWindowOptions()
+        copy.windowsWindowValue = .default
         copy.placementConfig.physicalPosition = options.position
         copy.placementConfig.overrideFromOptions(position: options.position)
         if let minSize = options.minSize {
@@ -1535,14 +2127,20 @@ public struct App<State> {
         return copy
     }
 
+    @_disfavoredOverload
+    public func windowOptions(_ options: ConfiguredWindowOptions) -> App<State> {
+        configuredOptions(options)
+    }
+
     public func configuredOptions(_ options: ConfiguredWindowOptions) -> App<State> {
         var copy = self
-        copy.windowOptionsValue = options.options
+        copy.windowOptionsValue = options.options.inheritingWindowConstraints(from: windowOptionsValue)
         copy.placementConfig.physicalPosition = options.options.position
         copy.placementConfig.overrideFromOptions(position: options.options.position)
         copy.macosWindowValue = options.native
         copy.windowsWindowValue = options.windows
         copy.transientSpec.merge(from: options.transient)
+        if let edges = options.resizeEdgesOverride { copy.resizeEdgesValue = edges }
         if let minSize = options.options.minSize {
             copy.minSize = minSize
         }
@@ -1619,6 +2217,10 @@ public struct App<State> {
 
     public func initState(_ make: @escaping () -> State) -> App<State> {
         var copy = self
+        // A spec made without an initializer has no independent reset
+        // factory. Let the supplied closure also seed playground resets.
+        copy.playgroundStateFactory = playgroundStateFactory ?? (needsStateFactory ? make : makeState)
+        copy.needsStateFactory = false
         copy.makeState = make
         return copy
     }
@@ -1657,6 +2259,7 @@ public struct App<State> {
     }
 
     public func gpuBackend(_ backend: GpuBackend) -> App<State> {
+        chooseGpuBackend(backend)
         var copy = self
         copy.gpuBackendPreference = backend
         return copy
@@ -1695,22 +2298,34 @@ public struct App<State> {
 
     public func overlay<Child>(_ spec: ConfiguredOverlay<Child>, receiver: @escaping (OverlayHandle<Child>) -> Void) -> Self {
         var copy = self
-        copy.attachedOverlays.append(.configured {
-            let handle = OverlayHandle(configured: spec)
+        copy.attachedOverlays.append(.configured(prewarm: spec.options.prewarm) { target, owner, defaults in
+            var configured = spec
+            defaults.inherit(&configured)
+            let handle = OverlayHandle<Child>(pending: ())
+            handle.connect(configured, to: target, gpuLossLatch: owner)
             receiver(handle)
             return handle
         })
         return copy
     }
 
-    func createAttachedOverlays() -> [AnyObject] {
-        attachedOverlays.map {
+    func createAttachedOverlays(inCanvas: Bool = false) -> [AnyObject] {
+        buildAttachedOverlays(target: inCanvas ? .canvas : .desktop).map { $0 }
+    }
+
+    internal func buildAttachedOverlays(target: HostedOverlayTarget) -> [any HostedOverlay] {
+        let owner = sharedHandle.shared.gpuLossLatch
+        let defaults = OverlayDefaults(from: self)
+        return attachedOverlays.map {
             switch $0 {
             case let .spec(spec, receive):
-                let handle = OverlayHandle(spec: spec)
+                var configured = ConfiguredOverlay(spec: spec)
+                defaults.inherit(&configured)
+                let handle = OverlayHandle<State>(pending: ())
+                handle.connect(configured, to: target, gpuLossLatch: owner)
                 receive(handle)
                 return handle
-            case let .configured(create): return create()
+            case let .configured(_, create): return create(target, owner, defaults)
             }
         }
     }
@@ -1737,6 +2352,15 @@ public struct App<State> {
     public func setup(_ hook: @escaping (Waker) -> Void) -> App<State> {
         var copy = self
         copy.setupHook = hook
+        copy.setupStateHook = nil
+        return copy
+    }
+
+    /// Configure the initialized state after a dev restore and before the first view.
+    public func setup(_ hook: @escaping (inout State, Waker) -> Void) -> App<State> {
+        var copy = self
+        copy.setupHook = nil
+        copy.setupStateHook = hook
         return copy
     }
 
@@ -1762,6 +2386,14 @@ public struct App<State> {
         return copy
     }
 
+    /// Observe logical key releases after physical input and IME filtering.
+    /// Return true to consume a release before it reaches the key layer or a control.
+    public func onKeyUpCapture(_ hook: @escaping (inout State, KeyEvent, inout Tx) -> Bool) -> App<State> {
+        var copy = self
+        copy.onKeyUpCaptureHook = hook
+        return copy
+    }
+
     public func onFocus(_ hook: @escaping (inout State, Bool, inout Tx) -> Void) -> App<State> {
         var copy = self
         copy.onFocusHook = hook
@@ -1771,6 +2403,44 @@ public struct App<State> {
     public func onModifiers(_ hook: @escaping (inout State, Mods, inout Tx) -> Void) -> App<State> {
         var copy = self
         copy.onModifiersHook = hook
+        return copy
+    }
+
+    /// Called for browser Back, Forward and fragment changes. Programmatic history
+    /// updates synchronize currentURL without firing this hook.
+    public func onURLChange(_ hook: @escaping UrlChangeHandler<State>) -> App<State> {
+        var copy = self
+        copy.onURLChangeHook = hook
+        return copy
+    }
+
+    public func onUrlChange(_ hook: @escaping UrlChangeHandler<State>) -> App<State> {
+        onURLChange(hook)
+    }
+
+    /// Set the initial browser leave prompt. Use Tx.setConfirmLeave when edits are saved.
+    public func confirmLeave(_ enabled: Bool) -> App<State> {
+        var copy = self
+        copy.confirmLeaveEnabled = enabled
+        return copy
+    }
+
+    public func onNetworkChange(_ hook: @escaping NetworkChangeHandler<State>) -> App<State> {
+        var copy = self
+        copy.onNetworkChangeHook = hook
+        return copy
+    }
+
+    /// Receive clock, time-zone and significant sleep or wake events on the UI thread.
+    public func onClockChange(_ hook: @escaping ClockChangeHandler<State>) -> App<State> {
+        var copy = self
+        copy.onClockChangeHook = hook
+        return copy
+    }
+
+    public func onBackGesture(_ hook: @escaping BackGestureHandler<State>) -> App<State> {
+        var copy = self
+        copy.onBackGestureHook = hook
         return copy
     }
 
@@ -1795,8 +2465,8 @@ public struct App<State> {
         return copy
     }
 
-    /// Runs on `UIApplication.didReceiveMemoryWarning` after Rune trims its caches and after
-    /// `onRest`; return whether visible state changed (`App::on_memory_warning`, `e130c780c`).
+    /// Runs on desktop and mobile memory warnings after Rune trims its caches and calls
+    /// `onRest`. Return whether visible state changed (`App::on_memory_warning`, `e130c780c`).
     public func onMemoryWarning(_ hook: @escaping (inout State, inout Tx) -> Bool) -> App<State> {
         var copy = self
         copy.onMemoryWarningHook = hook
@@ -1914,6 +2584,15 @@ public struct App<State> {
         return copy
     }
 
+    /// Runs with the native content geometry after creation and whenever the
+    /// applied size, scale, output or maximized/full-screen state changes.
+    /// Return true if state read by the view changed.
+    public func onWindowGeometry(_ hook: @escaping (inout State, WindowGeometry, inout Tx) -> Bool) -> App<State> {
+        var copy = self
+        copy.onWindowGeometryUpdateHook = hook
+        return copy
+    }
+
     /// Observes coalesced native window placement changes (`App::on_placement`, `#2582`).
     public func onPlacement(_ hook: @escaping (inout State, WindowPlacement, inout Tx) -> Bool) -> App<State> {
         var copy = self
@@ -1961,7 +2640,6 @@ public struct App<State> {
     public func resizeAnchor(_ anchor: ResizeAnchor) -> App<State> {
         var copy = self
         copy.resizeAnchorValue = anchor
-        copy.windowOptionsValue.resizeAnchor = anchor
         return copy
     }
 
@@ -1969,8 +2647,6 @@ public struct App<State> {
     public func excludeFromCapture(_ exclude: Bool) -> App<State> {
         var copy = self
         copy.excludeFromCaptureValue = exclude
-        copy.macosWindowValue.excludeFromCapture = exclude
-        copy.windowsWindowValue.excludeFromCapture = exclude
         return copy
     }
 
@@ -1983,12 +2659,58 @@ public struct App<State> {
     public func onFrameStage(_ hook: @escaping (FrameStageEvent) -> Void) -> App<State> {
         var copy = self
         copy.onFrameStageHook = hook
+        copy.onFrameStageGate = nil
+        return copy
+    }
+
+    /// Emit stage callbacks only for turns beginning with the gate enabled.
+    public func onFrameStageWhen(_ gate: FrameGate, _ body: @escaping (FrameStageEvent) -> Void) -> Self {
+        var copy = self
+        copy.onFrameStageHook = body
+        copy.onFrameStageGate = gate
+        return copy
+    }
+
+    public func onFrameObservationWhen(_ gate: FrameGate, _ body: @escaping (FrameObservation) -> Void) -> Self {
+        var copy = self
+        copy.onFrameObservationHook = body
+        copy.onFrameObservationGate = gate
+        return copy
+    }
+
+    public func onFrameLanded(_ body: @escaping (inout State, FrameLanded, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.onFrameLandedHook = body
         return copy
     }
 
     public func onWindowKey(_ hook: @escaping (WindowKeyEvent) -> Void) -> App<State> {
         var copy = self
         copy.onWindowKeyHook = hook
+        return copy
+    }
+
+    /// Observe desktop events before widget dispatch. Return true to handle
+    /// consumable input directly. Focus and lifecycle events always continue.
+    public func onWindowEvent(_ hook: @escaping WindowEventHandler<State>) -> Self {
+        var copy = self
+        copy.onWindowEventHook = hook
+        return copy
+    }
+
+    /// Convert logical window points to view coordinates for pointer, wheel,
+    /// and touch input. Return nil outside the presented surface. The map
+    /// replaces the normal zoom conversion for positions, not wheel deltas.
+    public func mapPointer(_ transform: @escaping PointerMap<State>) -> Self {
+        var copy = self
+        copy.pointerMapHook = transform
+        return copy
+    }
+
+    /// Runs on a headroom change immediately before the next native frame.
+    public func onEdrHeadroom(_ hook: @escaping EdrHeadroomHandler<State>) -> Self {
+        var copy = self
+        copy.onEdrHeadroomHook = hook
         return copy
     }
 
@@ -2013,14 +2735,23 @@ public struct App<State> {
     }
 
     public func appId(_ id: String) -> App<State> {
-        var copy = self; copy.appIdValue = id; return copy
+        var copy = self; copy.appIdValue = normalizeAppId(id); return copy
     }
 
     public func gpuMemoryPolicy(_ policy: GpuMemoryPolicy) -> App<State> {
+        setGpuMemoryPolicy(policy)
         var copy = self; copy.gpuMemoryPolicyValue = policy; return copy
     }
 
+    /// Sets the process-wide high-resolution image budget. Pass nil to
+    /// restore the default texture lifetime in every window and overlay.
+    public func imageGpuBudget(_ budget: GpuBudget?) -> App<State> {
+        ImageCache.setGpuBudget(budget)
+        return self
+    }
+
     public func gpuLossPolicy(_ policy: GpuLossPolicy) -> App<State> {
+        sharedHandle.shared.setGpuLossPolicy(policy)
         var copy = self; copy.gpuLossPolicyValue = policy; return copy
     }
 
@@ -2061,23 +2792,44 @@ public struct App<State> {
     }
 
     public func maxNativeMaterials(_ maxCount: Int) -> App<State> {
-        var copy = self; copy.maxNativeMaterialsValue = max(0, maxCount); return copy
+        var copy = self; copy.maxNativeMaterialsValue = clampMaxNativeMaterials(maxCount); return copy
     }
 
     public func wideColor(_ enabled: Bool) -> App<State> {
         var copy = self; copy.wideColorEnabled = enabled; return copy
     }
 
+    /// Chooses the transfer function for wide-color blending on supported
+    /// surfaces. Standard-gamut windows keep the existing sRGB preference.
+    public func wideColorBlend(_ blend: WideColorBlend) -> App<State> {
+        var copy = self; copy.wideColorBlendValue = blend; return copy
+    }
+
     public func wheelGlide(_ on: Bool) -> App<State> {
         var copy = self; copy.wheelGlideEnabled = on; return copy
     }
 
+    /// Synthesize rubber-banding and coasting on phased trackpad gestures.
+    /// Defaults to on for Linux/BSD desktop windows and off for headless
+    /// and platforms that provide their own momentum. Attached overlays
+    /// inherit this value unless they specify their own.
+    public func trackpadMomentum(_ on: Bool) -> Self {
+        var copy = self
+        copy.trackpadMomentumEnabled = on
+        return copy
+    }
+
     public func wheelLine(_ points: Float) -> App<State> {
-        var copy = self; copy.wheelLinePoints = points; return copy
+        var copy = self
+        copy.wheelLinePoints = points.isFinite && points > 0 ? points : nil
+        return copy
     }
 
     public func revealFps(_ fps: Float) -> App<State> {
-        var copy = self; copy.revealFpsValue = fps; return copy
+        var copy = self
+        let rate = normalizeFpsCap(fps)
+        copy.revealFpsValue = rate > 0 ? rate : nil
+        return copy
     }
 
     public func ambientFps(_ fps: Float) -> App<State> {
@@ -2095,7 +2847,6 @@ public struct App<State> {
     public func aspectRatio(_ width: Float, _ height: Float) -> App<State> {
         var copy = self
         copy.contentAspectRatioValue = (width, height)
-        copy.windowOptionsValue.aspectRatio = (width, height)
         return copy
     }
 
@@ -2105,11 +2856,21 @@ public struct App<State> {
         return copy
     }
 
+    /// Controls process-wide glibc trimming on Linux. RUNE_MALLOC_TRIM=0
+    /// always takes precedence, including over the explicit C-heap option.
     public func trimHeapAtRest(_ enabled: Bool) -> App<State> {
+        #if os(Linux) && canImport(Glibc)
+        HeapTrimSettings.setTrimEnabled(enabled)
+        #endif
         var copy = self; copy.trimHeapAtRestEnabled = enabled; return copy
     }
 
+    /// Allows glibc's C heap to be trimmed even if another allocator serves
+    /// ordinary allocations. Has no effect when trimming is disabled.
     public func trimCHeapAtRest(_ enabled: Bool) -> App<State> {
+        #if os(Linux) && canImport(Glibc)
+        HeapTrimSettings.setTrimCHeap(enabled)
+        #endif
         var copy = self; copy.trimCHeapAtRestEnabled = enabled; return copy
     }
 
@@ -2121,12 +2882,26 @@ public struct App<State> {
     }
 
     public func settleReady(_ check: @escaping () -> Bool) -> App<State> {
-        var copy = self; copy.settleReadyHook = check; return copy
+        var copy = self
+        copy.settleReadyHook = check
+        copy.settleStateHook = nil
+        copy.settleTimeout = nil
+        return copy
+    }
+
+    /// Poll the current state before each settled capture without advancing the virtual clock.
+    public func settleReady(timeout: Double = 2, _ check: @escaping (State) -> Bool) -> App<State> {
+        var copy = self
+        copy.settleReadyHook = nil
+        copy.settleStateHook = check
+        copy.settleTimeout = HeadlessRunner.boundedDurationSeconds(timeout) ?? 0
+        return copy
     }
 
     public func turnScope(_ hook: @escaping (inout State, (inout State) -> Void) -> Void) -> App<State> {
         var copy = self
         copy.turnScopeHook = hook
+        copy.turnHooks = nil
         return copy
     }
 
@@ -2200,6 +2975,14 @@ public struct App<State> {
         return copy
     }
 
+    /// Supply this window's application counters when its native trace closes.
+    public func devStats(_ summary: @escaping () -> String) -> Self {
+        var copy = self
+        copy.devStatsSummary = summary
+        return copy
+    }
+
+    /// Observe native frame statistics while the window presents frames.
     public func devStats(_ receiver: @escaping (SurfaceStats) -> Void) -> App<State> {
         var copy = self
         copy.devStatsReceiver = receiver
@@ -2226,10 +3009,7 @@ public struct App<State> {
 
     public func scene(_ name: String, _ apply: @escaping (inout State, inout Tx) -> Void) -> App<State> {
         var copy = self
-        copy.scenes[name] = apply
-        if !copy.sceneOrder.contains(name) {
-            copy.sceneOrder.append(name)
-        }
+        copy.sceneRegistry.register(name, apply)
         return copy
     }
 
@@ -2272,12 +3052,41 @@ public struct App<State> {
             fonts: fontData,
             families: fontFamilies,
             setup: setupHook,
+            setupState: setupStateHook,
             poll: pollHook,
+            onClockChange: onClockChangeHook,
             onKey: onKeyHook,
+            onFileDrop: specFileDrop,
+            onFileDropPhase: specFileDropPhase,
             view: view
         )
-        spec.sceneOrder = sceneOrder
+        // Avoid retaining the complete App and every previous mapApp
+        // override in AppSpec's autoclosure.
+        spec.makeState = makeState
+        spec.colorScheme = colorSchemeValue
+        spec.needsStateFactory = needsStateFactory
+        spec.playgroundStateFactory = playgroundStateFactory
+        spec.turnHooks = turnHooks
+        spec.sceneRegistry = sceneRegistry
         spec.srgbBlend = srgbBlendEnabled
+        spec.wideColor = wideColorEnabled
+        spec.wideColorBlend = wideColorBlendValue
+        spec.wideColorDepth = wideColorDepthValue
+        spec.systemChrome = systemChromeValue
+        spec.inspectSocketEndpoint = inspectSocketEndpoint
+        spec.inspectInputDenied = windowOptionsValue.inspectDenyInput
+        spec.familyFeatureDefaults = familyFeatureDefaults
+        spec.gpuLossPolicy = gpuLossPolicyValue
+        spec.maxNativeMaterials = maxNativeMaterialsValue
+        spec.frameSink = frameSinkHook
+        spec.gpuFrameSink = gpuFrameSinkHook
+        spec.ambientFpsValue = ambientFpsValue
+        spec.unfocusedFpsValue = unfocusedFpsValue
+        spec.onRest = onRestHook
+        spec.onActiveTrim = onActiveTrimHook
+        spec.settleState = settleStateHook ?? settleReadyHook.map { check in { _ in check() } }
+        spec.settleTimeout = settleTimeout
+        spec.strictKeys = strictKeysOverride
         return spec
     }
 
@@ -2293,12 +3102,20 @@ public struct App<State> {
     ) -> Runtime<State> {
         var initTx = Tx()
         // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` apply after the first layout.
-        let (initial, sceneSetup) = withSceneSetup {
+        let (initial, sceneSetup, sceneWindows) = withSceneSetupWindows {
             withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-                var s = makeState()
-                if let sceneName, let applyScene = scenes[sceneName] {
+                var s = PerfLaunch.initialize(makeState)
+                savedStateHooks.restoreInitial(&s)
+                if let sceneName, let applyScene = sceneRegistry[sceneName] {
                     applyScene(&s, &initTx)
                 }
+                #if DEBUG
+                if let initialDevSnapshot, let devStateHooks {
+                    WindowTurnHooks.restore(&s, hooks: turnHooks) {
+                        devStateHooks.restore(&$0, initialDevSnapshot)
+                    }
+                }
+                #endif
                 return s
             }
         }
@@ -2312,35 +3129,64 @@ public struct App<State> {
             onKey: onKeyHook,
             view: view
         )
+        runtime.seedWindowAppearance(colorSchemeValue)
         runtime.windowTitle = title
-        runtime.registeredScenes = scenes
+        runtime.registeredScenes = sceneRegistry
         runtime.makeInitialState = makeState
         runtime.hotStateCodec = hotStateCodecValue
         runtime.srgbBlend = srgbBlendEnabled
+        runtime.setMaxNativeMaterials(maxNativeMaterialsValue)
+        runtime.gpuLossPolicy = gpuLossPolicyValue
         runtime.fontSmoothing = fontSmoothingMode
-        runtime.setWheelGlide(wheelGlideEnabled)
-        runtime.setWheelCurve(wheelCurveSetting)
+        runtime.setMediaKeys(mediaKeysEnabled)
+        runtime.trimHeapAtRest = trimHeapAtRestEnabled
+        runtime.trimCHeapAtRest = trimCHeapAtRestEnabled
+        runtime.setSharedWindowSettings(self)
         runtime.textDisplayPolicy = textDisplayPolicyValue
         if let info = displayRenderingInfoValue {
             _ = runtime.setDisplayRenderingInfo(info)
         }
         runtime.poll = pollHook
+        runtime.onAppFileDrop = specFileDrop
+        runtime.onFileDrop = specFileDropPhase
+        runtime.onWindowEvent = onWindowEventHook
+        runtime.installPointerMap(pointerMapHook)
+        if let initialKeymap { runtime.setKeymap(initialKeymap) }
+        runtime.onEdrHeadroom = onEdrHeadroomHook
+        runtime.edrHasCompositor = compositorValue != nil
+        runtime.edrWideColor = wideColorEnabled
         runtime.onKeyCapture = onKeyCaptureHook
-        runtime.onPopupMenu = onPopupMenuHook
+        runtime.onKeyUpCapture = onKeyUpCaptureHook
+        runtime.installPopupMenus(from: self)
         runtime.onFocus = onFocusHook
+        runtime.onFocusExit = onFocusExitHook
         runtime.onModifiers = onModifiersHook
         runtime.onVisibility = onVisibilityHook
+        runtime.onNetworkChange = onNetworkChangeHook
+        runtime.setOnClockChange(onClockChangeHook)
+        runtime.onURLChange = onURLChangeHook
+        runtime.webPage.confirmLeave = confirmLeaveEnabled
+        runtime.onBackGesture = onBackGestureHook
+        runtime.onMagicTap = onMagicTapHook
         runtime.onFileDrag = onFileDragHook
         runtime.onRest = onRestHook
+        runtime.onMemoryWarning = onMemoryWarningHook
+        runtime.onClipboardChange = onClipboardChangeHook
+        runtime.onFrameLanded = onFrameLandedHook
+        runtime.serviceHandlers = serviceHandlers
+        runtime.onActiveTrim = onActiveTrimHook
         runtime.configurePanicRecovery(panicRecoveryConfig)
         runtime.onIme = onImeHook
         runtime.onClose = onCloseHook
         runtime.onQuit = onQuitHook
         runtime.turnScope = turnScopeHook
+        runtime.motionNeedsCause = true
+        runtime.turnHooks = turnHooks
         runtime.onReopen = onReopenHook
+        runtime.onShare = onShareHook
         runtime.onOpenUrl = onOpenUrlHook
         runtime.tabVisitsControls = tabVisitsControlsEnabled
-        runtime.setTestIdAttribute(testIdAttributeName)
+        if let strictKeysOverride { runtime.setStrictKeys(strictKeysOverride) }
         AppRuntimeConfigurer.configureShortcuts(
             runtime: runtime,
             entries: globalShortcuts,
@@ -2348,16 +3194,18 @@ public struct App<State> {
             sharedHandle: sharedHandle
         )
         runtime.setModifierKeys(sendsModifierKeys)
+        runtime.sharedWindowOwner = sharedHandle.shared
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
         runtime.mergeSceneSetup(sceneSetup)
+        runtime.mergeSceneWindows(sceneWindows, owner: sharedHandle.shared)
         sharedHandle.shared.setWaker(waker)
-        runtime.hotSetupHook = setupHook
-        let ((), setupSceneSetup) = withSceneSetup {
+        let ((), setupSceneSetup, setupWindows) = withSceneSetupWindows {
             withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-                setupHook?(waker)
+                runtime.runInitialSetup(setupStateHook, then: setupHook, waker: waker)
             }
         }
         runtime.mergeSceneSetup(setupSceneSetup)
+        runtime.mergeSceneWindows(setupWindows, owner: sharedHandle.shared)
         return runtime
     }
 
@@ -2370,39 +3218,53 @@ public struct App<State> {
         env: Env = Env(),
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Runtime<State> {
+        buildHeadlessRuntime(size: viewportSize, env: env, processEnvironment: processEnvironment, runOnReady: false)
+    }
+
+    /// Run the primary window's ready callback once, after its first frame.
+    /// Updates queued by the callback apply to the following frame.
+    public func headlessRuntimeWithOnReady(
+        size viewportSize: Vec2? = nil,
+        env: Env = Env(),
+        processEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Runtime<State> {
+        buildHeadlessRuntime(size: viewportSize, env: env, processEnvironment: processEnvironment, runOnReady: true)
+    }
+
+    private func buildHeadlessRuntime(
+        size viewportSize: Vec2?, env: Env, processEnvironment: [String: String], runOnReady: Bool
+    ) -> Runtime<State> {
+        Credentials.noteHeadlessRuntime()
         HeadlessRunner.registerFonts(fontData)
+        let lifecycle = HeadlessLifecycle(self, runOnReady: runOnReady)
         let runtime = makeRuntime(
             viewport: viewportSize ?? size,
             pixelScale: env.scale,
             systemDark: dark ?? env.systemDark,
             reducedMotion: false,
-            waker: Waker()
+            waker: lifecycle.waker
         )
+        runtime.setWindowKey("main")
+        runtime.windowFocused = false
+        runtime.setLiveWaker(Waker())
+        runtime.headlessLifecycle = lifecycle
         // `tooling::runtime_for` (which `App::headless_runtime` builds through): the capture
         // presets, never the machine's own settings, so runs stay reproducible (#981).
         runtime.applyCapturePresets(processEnvironment)
-        #if os(Windows)
-        runtime.setHeadlessWindowsTitlebar(customTitlebar, borderless: windowOptionsValue.borderless || chromeStyle.borderless)
-        #else
-        let resolvedChrome = customTitlebar?.macChrome(chromeStyle) ?? chromeStyle
-        if resolvedChrome.fullSizeContent && !(windowOptionsValue.borderless || chromeStyle.borderless) {
-            runtime.cxSettings.titlebarInset = resolvedChrome.titlebarInset()
-        } else {
-            runtime.cxSettings.titlebarInset = 0.0
-        }
-        #endif
+        runtime.setHeadlessChrome(chromeStyle, titlebar: customTitlebar,
+                                  borderless: windowOptionsValue.borderless || chromeStyle.borderless)
         if let pg = playgroundHost {
             runtime.playgroundHost = pg
             _ = try? PlaygroundAttach.attach(
                 runtime: runtime,
                 host: pg,
-                scenes: scenes,
-                sceneOrder: sceneOrder,
-                makeState: makeState,
+                registry: sceneRegistry,
+                makeState: playgroundStateFactory ?? makeState,
                 windowed: false,
                 forceAttach: true
             )
         }
+        lifecycle.attach(runtime, startup: childWindows)
         return runtime
     }
 
@@ -2413,13 +3275,26 @@ public struct App<State> {
 
     @MainActor
     public func tryRun(arguments: [String]? = nil) throws {
-        try run(arguments: arguments)
+        _ = try tryRunReport(arguments: arguments)
     }
 
-    /// Runs until the app quits, printing startup errors to stderr and exiting `1` on native targets (`App::run` / `tooling::started`).
+    /// Run with call-local tooling state. Returns the report published by this
+    /// invocation, or nil for native windows, help, HTML, and listing commands.
+    @MainActor
+    public func tryRunReport(arguments: [String]? = nil) throws -> HeadlessRun? {
+        let supplied = arguments ?? runOptions.arguments
+        guard let parsed = try RuneStartup.arguments(supplied) else { return nil }
+        let scope = StartupScope(parsed)
+        return try scope.run {
+            try scope.prepare(parsed)
+            try RuneApp.runConfigured(self, parsed: parsed)
+        }
+    }
+
+    /// Runs until the app quits, reporting native launch, argument and check failures with exit codes 1, 2 and 3.
     @MainActor
     public func runOrExit(arguments: [String]? = nil) {
-        RuneStartup.started {
+        RuneStartup.startApplication {
             try tryRun(arguments: arguments)
         }
     }

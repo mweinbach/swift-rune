@@ -6,6 +6,50 @@ import RuneMotion
 @Suite("Window Lifecycle Parity (covered, life, reveal, wake, backoff)")
 struct WindowLifecycleParityTests {
 
+    @Test("Hidden polling preserves minimize across an unavailable popup and the show request")
+    func minimizingDuringHiddenPollAndPopupCallback() {
+        struct State {
+            var polls = 0
+            var picks: [String?] = []
+        }
+        let rt = Runtime(state: State(), viewport: Vec2(100, 100)) { _, _ in el().sizeFull() }
+        rt.poll = { state, _, tx in
+            guard state.polls == 0 else { return false }
+            state.polls += 1
+            tx.minimize()
+            tx.popupMenu(PopupMenu().item("ok", "OK"), at: .point(10, 20)) { (state: inout State, pick, tx) in
+                state.picks.append(pick)
+                tx.minimize()
+            }
+            return true
+        }
+        var taken = [Bool]()
+        let show = rt.pollHiddenBeforeShow(at: 1) {
+            taken.append(rt.shellTakeMinimize())
+            return true
+        }
+        taken.append(rt.shellTakeMinimize())
+        #expect(show)
+        #expect(rt.state.polls == 1)
+        #expect(rt.state.picks == [nil])
+        #expect(taken == [false, true, true])
+        #expect(rt.minimizeState == .none)
+        #expect(!rt.hasPopup)
+    }
+
+    @Test("Hidden shell termination aborts the pending show and releases the held field")
+    func terminatingDuringHiddenShow() {
+        let rt = Runtime(state: 0, viewport: Vec2(100, 100)) { _, _ in el().sizeFull() }
+        rt.minimizeStep(.asked)
+        let show = rt.pollHiddenBeforeShow(at: 0) {
+            #expect(!rt.shellTakeMinimize())
+            return false
+        }
+        #expect(!show)
+        #expect(rt.minimizeState == .asked)
+        #expect(rt.shellTakeMinimize())
+    }
+
     // MARK: - window/covered_tests.rs (3 tests)
 
     @Test("window/covered_tests.rs:23 - covered window builds nothing across 100 updates and timers until it uncovers")
@@ -200,8 +244,110 @@ struct WindowLifecycleParityTests {
             .readSystem, .place, .shown(live: true), .cancelTimerFrame, .number, .focus, .redraw,
         ])
         #expect(WindowReveal.cached.effects(found: .hidden(minimized: false)) == [
+            .applyFrame, .place,
             .orderIn(focus: true), .shown(live: true), .cancelTimerFrame, .number, .redrawIfMoving,
         ])
+        #expect(WindowReveal.cached.effects(found: .shown(covered: false, minimized: false)) == [
+            .orderIn(focus: true), .shown(live: true), .cancelTimerFrame, .number, .redrawIfMoving,
+        ])
+    }
+
+    @Test func deferredWaylandCreationMapsTheWindowOnFirstOpenOrShow() {
+        for wayland in [false, true] {
+            for visible in [false, true] {
+                for atStart in [false, true] {
+                    let startup = WindowResumeAction.resolve(launcher: false, openAtStart: atStart,
+                                                             visible: visible, wayland: wayland)
+                    #expect(startup == (atStart && (!wayland || visible) ? .open : .defer))
+                    let launcher = WindowResumeAction.resolve(launcher: true, openAtStart: atStart,
+                                                              visible: visible, wayland: wayland)
+                    #expect(launcher == .launcher(reveal: atStart && visible))
+                }
+            }
+        }
+        #expect(!WindowResumeAction.createVisible(launcher: false, started: false, optionVisible: false))
+        #expect(WindowResumeAction.createVisible(launcher: false, started: true, optionVisible: false))
+        #expect(!WindowResumeAction.createVisible(launcher: true, started: true, optionVisible: true))
+    }
+
+    @Test func onlyWaylandSystemCoverSurvivesAnotherOpenOrShow() {
+        let suspended = WindowLife.shown(sight: WindowSight.seen.step(.system, on: true))
+        let found = WindowFound.forWindow(suspended, minimized: false, wayland: true)
+        #expect(found == .shownSuspended)
+        #expect(WindowFound.forWindow(suspended, minimized: false, wayland: false)
+            == .shown(covered: true, minimized: false))
+        let effects: [RevealEffect] = [.readSystem, .place, .keepSystemCover, .cancelTimerFrame, .number]
+        #expect(WindowReveal.show.effects(found: found) == effects)
+        #expect(WindowReveal.open.effects(found: found) == effects + [.focus])
+        #expect(WindowReveal.cached.effects(found: found)
+            == [.orderIn(focus: true), .shown(live: true), .cancelTimerFrame, .number, .redrawIfMoving])
+        let refused = WindowLife.shown(sight: WindowSight.seen.step(.surface, on: true))
+        let ordinary = WindowFound.forWindow(refused, minimized: true, wayland: true)
+        #expect(ordinary == .shown(covered: true, minimized: true))
+        #expect(WindowReveal.open.effects(found: ordinary).contains(.unminimize))
+        #expect(WindowFound.forWindow(.hidden(at: 3), minimized: false, wayland: true) == .hidden(minimized: false))
+    }
+
+    @Test func initialCreationFailuresRespectRetryAndFinishedPolicies() {
+        var ordinary = WindowLife.unopened
+        let finished = ordinary.failCreate(keepRunning: false, shown: false)
+        #expect(finished && ordinary.isFinished)
+        let reopened = ordinary.showPreservingSystemCover()
+        #expect(!reopened && ordinary.isFinished)
+        var persistent = WindowLife.unopened
+        let stopped = persistent.failCreate(keepRunning: true, shown: false)
+        #expect(!stopped && persistent == .unopened)
+        var cached = WindowLife.hidden(at: 1)
+        let lost = cached.failCreate(keepRunning: false, shown: true)
+        #expect(!lost && cached == .hidden(at: 1))
+        cached.showPreservingSystemCover()
+        #expect(cached.isUncovered)
+        cached.cover(.windows, on: true)
+        cached.cover(.surface, on: true)
+        cached.showPreservingSystemCover()
+        #expect(cached.isUncovered)
+    }
+
+    @Test func deniedWaylandActivationDoesNotInventVisibilityAndRecreationResetsCover() {
+        struct Seen {
+            var events: [Bool] = []
+            var polls: [Bool] = []
+        }
+        let runtime = Runtime(state: Seen(), viewport: Vec2(100, 50)) { _, _ in El<Seen>() }
+        runtime.onVisibility = { state, visible, tx in
+            #expect(tx.windowVisible() == visible)
+            state.events.append(visible)
+        }
+        runtime.poll = { state, _, tx in
+            state.polls.append(tx.windowVisible())
+            return false
+        }
+        var driver = CoveredWindowDriver()
+        runtime.setLiveVisible(true)
+        runtime.frame(at: 0)
+        #expect(runtime.state.events.isEmpty)
+        #expect(runtime.state.polls == [true])
+        for _ in 0..<2 { _ = driver.setOccluded(true, runtime: runtime, at: 1) }
+        #expect(runtime.state.events == [false] && !runtime.liveVisible)
+        _ = driver.setCover(.surface, on: true, runtime: runtime, at: 1)
+        for action in [WindowReveal.open, .show] {
+            let found = WindowFound.forWindow(driver.life, minimized: false, wayland: true)
+            let effects = action.effects(found: found, isMacOS: false)
+            #expect(effects.contains(.keepSystemCover))
+            #expect(effects.contains(.focus) == (action == .open))
+            driver.keepSystemCover(runtime: runtime, at: 2)
+            #expect(driver.life.isCoveredBy(.system) && !driver.life.isCoveredBy(.surface))
+            #expect(runtime.state.events == [false] && !runtime.liveVisible)
+        }
+        for _ in 0..<2 { _ = driver.setOccluded(false, runtime: runtime, at: 3) }
+        #expect(runtime.state.events == [false, true] && runtime.liveVisible)
+        _ = driver.setOccluded(true, runtime: runtime, at: 4)
+        var life = driver.life
+        life.hide { 1 }
+        life.showPreservingSystemCover()
+        runtime.setLiveVisible(life.isUncovered)
+        #expect(runtime.state.events == [false, true, false, true])
+        #expect(runtime.liveVisible)
     }
 
     // MARK: - window/wake_tests.rs (6 tests)

@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune name ordering</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import { createRuneTextImports } from '../../Sources/Rune/Resources/Web/rune-web-text.mjs';
+
+const result = document.querySelector('#result');
+const memory = new WebAssembly.Memory({ initial: 1 });
+const imports = createRuneTextImports(() => memory);
+const bytes = new Uint8Array(memory.buffer);
+const encoder = new TextEncoder();
+
+function check(left, right, tag, expected) {
+    let cursor = 0;
+    function encode(s) {
+        const text = encoder.encode(s);
+        bytes.set(text, cursor);
+        cursor += text.length;
+        return [cursor - text.length, text.length];
+    }
+    const actual = imports.compareNames(...encode(left), ...encode(right), ...encode(tag));
+    if (expected !== actual) throw Error("Unexpected result " + actual + " for " + tag);
+}
+
+try {
+    check('ä', 'z', 'de-DE', -1);
+    check('ä', 'z', 'sv-SE', 1);
+    check('İz', 'iz', 'tr', 0);
+    check('cafe', 'café', 'fr', -1);
+    check('doc02', 'doc2', 'en', 0);
+    check('doc2', 'doc10', '', -1);
+    check('a\0z', 'a\0w', 'en', 1);
+    check('a', 'b', 'not valid', 2);
+    for (let i = 0; i < 50; ++i) check('a', 'z', 'en-x-sort-' + i, -1);
+    check('ä', 'z', 'de-DE', -1);
+    result.textContent = 'PASS';
+} catch (e) {
+    result.textContent = 'FAIL ' + e.message;
+    throw e;
+}
+</script>

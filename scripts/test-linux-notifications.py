@@ -30,6 +30,20 @@ class NotificationServer:
         self.posts = 0
         self.closed = []
         self.errors = []
+        self.denied = False
+
+    def change_owner(self, step=0):
+        acquire = step % 2 == 1
+        self.denied = step == 1
+        args = GLib.Variant("(su)", (SERVICE, 4)) if acquire else GLib.Variant("(s)", (SERVICE,))
+        self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                           "RequestName" if acquire else "ReleaseName", args, GLib.VariantType("(u)"),
+                           Gio.DBusCallFlags.NONE, 1000)
+        if step == 0:
+            GLib.timeout_add(100, self.change_owner, 1)
+        elif step == 2:
+            GLib.timeout_add(100, self.change_owner, 3)
+        return False
 
     def emit(self, name, signature, values):
         self.bus.emit_signal(None, OBJECT, SERVICE, name, GLib.Variant(signature, values))
@@ -38,6 +52,10 @@ class NotificationServer:
     def handle(self, connection, sender, path, interface, name, params, invocation):
         try:
             if name == "GetCapabilities":
+                if self.denied:
+                    invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Fixture denied")
+                    GLib.timeout_add(100, self.change_owner, 2)
+                    return
                 invocation.return_value(GLib.Variant("(as)", (["actions", "body-markup", "inline-reply"],)))
                 return
             if name == "CloseNotification":
@@ -45,14 +63,24 @@ class NotificationServer:
                 self.closed.append(number)
                 self.emit("NotificationClosed", "(uu)", (number, 3))
                 invocation.return_value(None)
+                if number == 4202:
+                    GLib.idle_add(self.change_owner)
                 return
-            app, replace, _, title, body, actions, hints, timeout = params.unpack()
+            app, replace, icon, title, body, actions, hints, timeout = params.unpack()
             self.posts += 1
             number = 4201 if self.posts < 3 else 4202
             assert replace == (4201 if self.posts == 2 else 0), (self.posts, replace)
             assert title == ("Two" if self.posts == 2 else "One") and body == "A &lt; B"
             assert app == "Rune Fixture" and hints["desktop-entry"] == "dev.rune.notify.test"
-            assert hints["suppress-sound"] and hints["urgency"] == 1 and timeout == -1
+            assert icon == "org.example.Rune"
+            assert hints["suppress-sound"]
+            if self.posts == 2:
+                assert hints["urgency"] == 0 and timeout == 3210
+                assert hints["category"] == hints["x-canonical-private-synchronous"] == "dev.rune.chat"
+                *shape, pixels = hints["image-data"]
+                assert shape == [1, 1, 4, True, 8, 4] and list(pixels) == [10, 20, 30, 150]
+            else:
+                assert hints["urgency"] == 1 and timeout == -1
             assert hints["x-kde-reply-placeholder-text"] == "Say something"
             assert actions == ["default", "", "rune-0", "Open", "inline-reply", "Send"], actions
             invocation.return_value(GLib.Variant("(u)", (number,)))

@@ -65,6 +65,7 @@ public enum ToastStackState: Sendable, Equatable, Hashable {
     case expanded
     case held(left: Bool)
 
+    public func expanded() -> Bool { isExpanded }
     public var isExpanded: Bool {
         self != .collapsed
     }
@@ -78,7 +79,7 @@ public enum ToastTimer: Sendable, Equatable {
 }
 
 /// Sonner toast entry stored in `ToastStack.entries` (`rune_kit::toast_stack::ToastEntry<O>`).
-public struct ToastStackEntry<Payload: Sendable>: Sendable {
+public struct ToastStackEntry<Payload> {
     public let id: UInt64
     public var key: String
     public var options: Payload
@@ -95,7 +96,7 @@ public struct ToastStackEntry<Payload: Sendable>: Sendable {
 extension ToastStackEntry: Equatable where Payload: Equatable {}
 
 /// Events stepping the Sonner `ToastStack` machine (`rune_kit::toast_stack::ToastEvent`).
-public enum ToastEvent<Payload: Sendable>: Sendable {
+public enum ToastEvent<Payload> {
     case shown(key: String, options: Payload, secs: Double?, now: Double)
     case dismissed(id: UInt64?, now: Double)
     case pointerOver(now: Double)
@@ -206,8 +207,8 @@ extension ToastTimerPhase {
 
 /// Sonner toast stack state machine (`rune_kit::toast_stack::ToastStack<O>`), also preserving
 /// bounded FIFO `visible`/`queued` slot helpers.
-public struct ToastStack<Payload: Sendable>: Sendable {
-    public struct Slot: Sendable {
+public struct ToastStack<Payload> {
+    public struct Slot {
         public let id: UInt64
         public var payload: Payload
         public var duration: Double
@@ -245,6 +246,15 @@ public struct ToastStack<Payload: Sendable>: Sendable {
     // MARK: - Sonner Stack API (`toast_stack.rs`)
 
     public var front: ToastStackEntry<Payload>? { entries.last }
+
+    /// Edit existing entries without changing the number of entries.
+    public mutating func entriesMut<Result>(
+        _ body: (inout [ToastStackEntry<Payload>]) throws -> Result
+    ) rethrows -> Result {
+        let count = entries.count
+        defer { precondition(entries.count == count, "The number of toasts is fixed during editing") }
+        return try body(&entries)
+    }
 
     /// Current stack expansion/hold phase (`ToastStack::stack`).
     public var stack: ToastStackState { stackState }
@@ -495,11 +505,15 @@ public struct ToastStack<Payload: Sendable>: Sendable {
     }
 }
 
+extension ToastStackEntry: Sendable where Payload: Sendable {}
+extension ToastEvent: Sendable where Payload: Sendable {}
+extension ToastStack.Slot: Sendable where Payload: Sendable {}
+extension ToastStack: Sendable where Payload: Sendable {}
 extension ToastStack.Slot: Equatable where Payload: Equatable {}
 extension ToastStack: Equatable where Payload: Equatable {}
 
 /// Fluent toast card matching `rune_kit::toast::Toast` (`@opencode/ui` feedback/toast).
-public struct Toast<State> {
+public struct Toast<State>: ToastObserving {
     public struct ActionItem {
         public var label: String
         public var primary: Bool
@@ -516,6 +530,15 @@ public struct Toast<State> {
     public var actionItems: [ActionItem] = []
     public var closeHandler: ((inout State, inout Tx) -> Void)?
     public var showCloseWithoutHandler: Bool = false
+    private var wrapsTitle = false
+    private var contentChildren: [El<State>] = []
+    private var cardWidth = ToastMetrics.toastWidth
+    private var roleName = "status"
+    private var live: LiveRegion?
+    private var observers = ToastObservers()
+    private var progressValue: Float?
+    private var progressTint: Color?
+    private var progressThickness: Float = 3
 
     public var message: String {
         get { titleText }
@@ -585,7 +608,62 @@ public struct Toast<State> {
         return c
     }
 
-    public func build(using kit: Kit) -> El<State> {
+    public init(_ key: String, _ title: String) {
+        self.init(key: key, title: title)
+    }
+
+    private func with(_ configure: (inout Self) -> Void) -> Self {
+        var copy = self
+        configure(&copy)
+        return copy
+    }
+
+    public func wrapTitle(_ enabled: Bool = true) -> Self { with { $0.wrapsTitle = enabled } }
+    public func child(_ child: El<State>) -> Self { with { $0.contentChildren.append(child) } }
+    public func width(_ width: Float) -> Self {
+        with { if width.isFinite { $0.cardWidth = max(0, width) } }
+    }
+    public func role(_ role: String) -> Self { with { $0.roleName = kitNonblank(role) ?? $0.roleName } }
+    public func liveRegion(_ live: LiveRegion) -> Self { with { $0.live = live } }
+    public func onHoverChangeHandler(_ handler: BoolHandler) -> Self { with { $0.observers.hover = handler } }
+    public func onFocusWithinChangeHandler(_ handler: BoolHandler) -> Self {
+        with { $0.observers.focusWithin = handler }
+    }
+    public func onClose(_ f: @escaping (inout State) -> Void) -> Self { onClose { state, _ in f(&state) } }
+
+    public func progress(_ fraction: Float) -> Self { with { $0.progressValue = clampUnit(fraction) } }
+    public func progressColor(_ color: Color) -> Self { with { $0.progressTint = color } }
+    public func progressHeight(_ height: Float) -> Self {
+        with { if height.isFinite { $0.progressThickness = max(0, height) } }
+    }
+
+    /// Remaining fraction of a countdown. A permanent notification has no
+    /// timer bar. Paused timers use their saved duration regardless of now.
+    public static func countdownFraction(_ timer: ToastTimer, totalSecs: Double, now: Double) -> Float? {
+        let remaining: Double
+        switch timer {
+        case .forever: return nil
+        case .running(let due): remaining = due - now
+        case .paused(let left): remaining = left
+        }
+        guard remaining.isFinite, totalSecs.isFinite, totalSecs > 0 else { return 0 }
+        return clampUnit(Float(remaining / totalSecs))
+    }
+
+    public func countdown(_ timer: ToastTimer, totalSecs: Double, now: Double) -> Self {
+        with { $0.progressValue = Self.countdownFraction(timer, totalSecs: totalSecs, now: now) }
+    }
+
+    /// Retains the original Swift child keys such as "saved-dismiss".
+    public func build(using kit: Kit) -> El<State> { render(kit, prefixed: true) }
+
+    /// Uses local slot keys such as "title", "description" and "close".
+    public func build(_ kit: Kit) -> El<State> { render(kit, prefixed: false) }
+
+    private func render(_ kit: Kit, prefixed: Bool) -> El<State> {
+        func part(_ name: String) -> String { prefixed ? "\(key)-\(name)" : name }
+        let iconSize = kit.textSize(16)
+        let lineHeight = kit.textSize(20)
         let (bgCol, fgCol, borderCol, toneIcon): (Color, Color, Color, SVGIcon?) = {
             switch variant {
             case .neutral: return (kit.c.layer01, kit.c.textBase, .transparent, nil)
@@ -597,52 +675,43 @@ public struct Toast<State> {
             }
         }()
 
+        let title: El<State> = text(titleText).key(part("title"))
+            .font(kit.ty.uiMedium.lh(lineHeight)).color(fgCol).a11yHidden()
         var contentCol: El<State> = col()
-            .key("\(key)-content")
-            .grow(1)
-            .minW(0)
-            .gap(4)
-            .child(
-                text(titleText)
-                    .key("\(key)-title")
-                    .font(kit.ty.uiMedium.lh(20))
-                    .color(fgCol)
-                    .ellipsis()
-                    .a11yHidden()
-            )
+            .key(part("content")).grow(1).minW(0).gap(4).a11yHidden()
+            .child(wrapsTitle ? title.wrap(.wrap).wFull() : title.truncate())
         if let descriptionText, !descriptionText.isEmpty {
             contentCol = contentCol.child(
                 text(descriptionText)
-                    .key("\(key)-description")
+                    .key(part("description"))
                     .font(kit.ty.ui)
                     .color(variant == .neutral ? kit.c.textMuted : fgCol.alpha(0.85))
-                    .wFull()
+                    .wrap(.wrap).wFull()
                     .a11yHidden()
             )
         }
 
-        var topRow: El<State> = row().key("\(key)-top").wFull().gap(12).itemsStart()
+        var topRow: El<State> = row().key(part("top")).wFull().gap(12).itemsStart()
         if let customLead {
-            topRow = topRow.child(el().key("\(key)-icon").w(16).h(20).center().a11yHidden().child(customLead))
+            topRow = topRow.child(el().key(part("icon")).w(iconSize).h(lineHeight).center().a11yHidden().child(customLead))
         } else if let svg = iconSvg ?? toneIcon {
             let tint = iconColor ?? ((variant == .accent) ? kit.c.textAccent : (variant == .neutral ? kit.c.iconBase : fgCol))
-            topRow = topRow.child(el().key("\(key)-icon").w(16).h(20).center().a11yHidden().child(Rune.icon(svg, size: 16).color(tint)))
+            topRow = topRow.child(el().key(part("icon")).w(iconSize).h(lineHeight).center().a11yHidden().child(Rune.icon(svg, size: iconSize).color(tint)))
         }
         topRow = topRow.child(contentCol)
 
         if closeHandler != nil || showCloseWithoutHandler {
             var closeBtn: El<State> = row()
-                .key("\(key)-dismiss")
+                .key(prefixed ? "\(key)-dismiss" : "close")
                 .role(.button)
                 .label(RuneLabels.shared.label(for: .close))
-                .w(20)
-                .h(20)
+                .size(lineHeight, lineHeight)
                 .center()
                 .rounded(4)
                 .focusable()
                 .focusRing(kit.c.borderFocus, offset: 0)
                 .hover(kit.c.hover)
-                .child(Rune.icon(kit.glyph.close, size: 16).color(kit.c.iconMuted).a11yHidden())
+                .child(Rune.icon(kit.glyph.close, size: iconSize).color(kit.c.iconMuted).a11yHidden())
             if let closeHandler {
                 closeBtn = closeBtn.onClick(closeHandler)
             }
@@ -650,48 +719,55 @@ public struct Toast<State> {
         }
 
         var root: El<State> = col()
-            .key(key)
-            .role(.status)
-            .liveRegion(.polite)
-            .label(titleText)
-            .w(ToastMetrics.toastWidth)
+            .w(cardWidth)
             .p(12)
             .gap(12)
             .rounded(8)
             .bg(bgCol)
             .shadows(kit.shadowLayers(kit.elevation.floating))
-            .transition(.move(edge: .bottom))
-            .animate(Spring(duration: ToastMetrics.moveSecs, bounce: 0.0))
         if borderCol.a > 0 {
             root = root.border(1.0, borderCol)
         }
-        if let descriptionText, !descriptionText.isEmpty {
-            root = root.description(descriptionText)
-        }
-        root = root.child(topRow)
+        root = root.child(topRow).children(contentChildren)
 
         if !actionItems.isEmpty {
-            var actionsRow: El<State> = row().key("\(key)-actions").pl(28).gap(8).flexWrap()
+            var actionsRow: El<State> = row().key(part("actions")).pl(28).gap(8).flexWrap()
             for (idx, act) in actionItems.enumerated() {
                 let buttonVariant: ButtonVariant = act.primary ? .neutral : .ghost
-                actionsRow = actionsRow.child(
-                    kit.button(
-                        key: idx == 0 ? "\(key)-action" : "\(key)-action-\(idx)",
-                        act.label,
-                        variant: buttonVariant,
-                        size: .sm,
-                        onClick: act.handler
-                    )
-                )
+                let actionKey = part(idx == 0 ? "action" : "action-\(idx)")
+                if prefixed {
+                    actionsRow = actionsRow.child(kit.button(
+                        key: actionKey, act.label, variant: buttonVariant, size: .sm, onClick: act.handler
+                    ))
+                } else {
+                    actionsRow = actionsRow.child(Button<State>(key: actionKey, act.label)
+                        .variant(buttonVariant).controlSize(.regular).onPress(act.handler).build(kit))
+                }
             }
             root = root.child(actionsRow)
         }
-        return root
+        if let progressValue {
+            let fill: El<State> = el().key("progress-fill").hFull().wFrac(progressValue)
+                .bg(progressTint ?? kit.c.borderActive).a11yHidden()
+            let track: El<State> = row().key("progress").pin(right: 0, bottom: 0, left: 0)
+                .h(progressThickness).bg(kit.c.surfaceBase).a11yHidden().child(fill)
+            let clip: El<State> = el().key("progress-clip").pin(top: 0, right: 0, bottom: 0, left: 0)
+                .clipRounded(8).a11yHidden().child(track)
+            root = root.child(clip)
+        }
+        var toast = Headless.Toast<State>(key).role(roleName).label(titleText).content(root)
+        if let descriptionText { toast = toast.description(descriptionText) }
+        if let live { toast = toast.liveRegion(live) }
+        else if prefixed && roleName == "status" { toast = toast.liveRegion(.polite) }
+        toast.observers = observers
+        return toast.build().transition(.move(edge: .bottom))
+            .animate(Spring(duration: ToastMetrics.moveSecs, bounce: 0))
     }
 }
 
-/// Positioned viewport region holding a vertical stack of toasts (`rune_kit::toast_stack::ToastRegion`).
-public struct ToastRegion<State> {
+/// A notification landmark pinned over the viewport. Swift's standard
+/// placements remain available alongside explicit per-edge insets.
+public struct ToastRegion<State>: ToastObserving {
     public var key: String
     public var placement: ToastPlacement
     public var rightInset: Float
@@ -700,6 +776,9 @@ public struct ToastRegion<State> {
     public var gap: Float
     public var zIndex: Int
     public var children: [El<State>]
+    private var insets: ToastPin?
+    private var observers = ToastObservers()
+    private var name = "Notifications"
 
     public init(
         key: String = "toast-region",
@@ -729,31 +808,55 @@ public struct ToastRegion<State> {
         child(element)
     }
 
-    public func build() -> El<State> {
-        var stack: El<State> = col()
-            .key(key)
-            .role(.region)
-            .label("Notifications")
-            .gap(gap)
-            .z(zIndex)
+    public func label(_ value: String) -> Self {
+        var copy = self
+        if let value = kitNonblank(value) { copy.name = value }
+        return copy
+    }
+    public func gap(_ value: Float) -> Self {
+        var copy = self
+        if value.isFinite { copy.gap = max(0, value) }
+        return copy
+    }
+    public func pin(_ left: Float?, _ top: Float?, _ right: Float?, _ bottom: Float?) -> Self {
+        var copy = self
+        copy.insets = ToastPin(left, top, right, bottom)
+        return copy
+    }
+    public func pin(left: Float? = nil, top: Float? = nil, right: Float? = nil, bottom: Float? = nil) -> Self {
+        pin(left, top, right, bottom)
+    }
+    public func onHoverChangeHandler(_ handler: BoolHandler) -> Self {
+        var copy = self
+        copy.observers.hover = handler
+        return copy
+    }
+    public func onFocusWithinChangeHandler(_ handler: BoolHandler) -> Self {
+        var copy = self
+        copy.observers.focusWithin = handler
+        return copy
+    }
 
+    public func build(_ kit: Kit) -> El<State> { build() }
+
+    public func build() -> El<State> {
+        var region = Headless.ToastRegion<State>().key(key).label(name).gap(gap).toasts(children)
+        region.observers = observers
+        if let insets {
+            return region.pin(insets.left, insets.top, insets.right, insets.bottom).build().z(zIndex)
+        }
         switch placement {
         case .topLeading:
-            stack = stack.pin(top: inset, left: inset).itemsStart()
+            return region.pin(left: inset, top: inset).build().itemsStart().z(zIndex)
         case .topTrailing:
-            stack = stack.pin(top: rightInset, right: rightInset).itemsEnd()
+            return region.pin(top: rightInset, right: rightInset).build().itemsEnd().z(zIndex)
         case .bottomLeading:
-            stack = stack.pin(bottom: bottomInset, left: inset).itemsStart()
+            return region.pin(left: inset, bottom: bottomInset).build().itemsStart().z(zIndex)
         case .bottomTrailing:
-            stack = stack.pin(right: rightInset, bottom: bottomInset).itemsEnd()
+            return region.pin(right: rightInset, bottom: bottomInset).build().itemsEnd().z(zIndex)
         case .bottomCenter:
-            stack = stack.pin(right: inset, bottom: bottomInset, left: inset).itemsCenter()
+            return region.pin(left: inset, right: inset, bottom: bottomInset).build().itemsCenter().z(zIndex)
         }
-
-        for item in children {
-            stack = stack.child(item)
-        }
-        return stack
     }
 }
 
@@ -783,7 +886,7 @@ extension Kit {
     }
 
     /// Renders a `ToastStack` queue with per-toast hover pause/resume and dismiss callbacks.
-    public func toastStack<State, Payload: Sendable>(
+    public func toastStack<State, Payload>(
         key: String = "toast-region",
         _ stack: ToastStack<Payload>,
         placement: ToastPlacement = .bottomTrailing,
@@ -795,13 +898,13 @@ extension Kit {
             var toastEl = render(slot).build(using: self)
             if let hoverKeyPath {
                 let slotId = slot.id
-                toastEl = toastEl.onHover { s, inside, _ in
+                toastEl = toastEl.chainOnHoverChangeHandler(.init { (s: inout State, inside, _) in
                     if inside {
                         s[keyPath: hoverKeyPath].pause(id: slotId)
                     } else {
                         s[keyPath: hoverKeyPath].resume(id: slotId)
                     }
-                }
+                })
             }
             region = region.child(toastEl)
         }

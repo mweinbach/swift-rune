@@ -34,7 +34,7 @@ struct MermaidCode: Equatable, Sendable {
 
     /// `s` without the backticks that mark its code spans, and where its code is.
     static func split(_ s: String) -> (String, MermaidCode) {
-        if s.utf8.filter({ $0 == UInt8(ascii: "`") }).count >= 2 {
+        if s.utf8.lazy.filter({ $0 == UInt8(ascii: "`") }).dropFirst().first != nil {
             let (text, ranges) = ticked(s)
             if !ranges.isEmpty {
                 let whole = ranges.count == 1 && ranges[0] == (0..<text.utf8.count)
@@ -76,48 +76,48 @@ struct MermaidCode: Equatable, Sendable {
     static func readsAsCode(_ s: String) -> Bool {
         let t = trimWhitespace(s[...])
         if t.isEmpty { return false }
-        let words = splitUnicodeWhitespace(t)
-        if words.count == 1 {
-            return codeWord(trimWord(t)) || (hasMark(t) && words[0].unicodeScalars.contains(where: \.properties.isAlphabetic))
+        var words = 0, codeish = 0
+        forEachWord(t) { word in
+            words += 1
+            if word.utf8.contains(where: isCodePunctuation) { codeish += 1 }
         }
-        let codeish = words.filter { w in
-            w.unicodeScalars.contains { scalar in
-                guard scalar.isASCII else { return false }
-                switch scalar.value {
-                case 0x28, 0x29, 0x5B, 0x5D, 0x7B, 0x7D, // ()[]{}
-                     0x3D, 0x3C, 0x3E, 0x2E, 0x3A, 0x5F, // =<>.:_
-                     0x24, 0x2A, 0x2B, 0x2F, 0x26, 0x7C, 0x21: // $*+/&|!
-                    return true
-                default:
-                    return false
-                }
-            }
-        }.count
-        return hasMark(t) && codeish * 2 > words.count
+        if words == 1 {
+            return codeWord(trimWord(t)) || (hasMark(t) && t.unicodeScalars.contains(where: \.properties.isAlphabetic))
+        }
+        return hasMark(t) && codeish * 2 > words
+    }
+
+    private static func isCodePunctuation(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 0x28, 0x29, 0x5B, 0x5D, 0x7B, 0x7D, // ()[]{}
+             0x3D, 0x3C, 0x3E, 0x2E, 0x3A, 0x5F, // =<>.:_
+             0x24, 0x2A, 0x2B, 0x2F, 0x26, 0x7C, 0x21: // $*+/&|!
+            return true
+        default:
+            return false
+        }
     }
 
     /// A call (`name(`), an arrow, an assignment, a spread, an index or a type's brackets.
     private static func hasMark(_ t: Substring) -> Bool {
-        let bytes = Array(t.utf8)
-        var call = false
-        if bytes.count >= 2 {
-            for i in 0..<(bytes.count - 1) {
-                if bytes[i + 1] == UInt8(ascii: "(") && (isAsciiAlphanumeric(bytes[i]) || bytes[i] == UInt8(ascii: "_") || bytes[i] == UInt8(ascii: "$")) {
-                    call = true
-                    break
-                }
+        var previous: UInt8 = 0
+        for byte in t.utf8 {
+            if byte == UInt8(ascii: "("),
+               isAsciiAlphanumeric(previous) || previous == UInt8(ascii: "_") || previous == UInt8(ascii: "$") {
+                return true
             }
+            previous = byte
         }
-        return call || t.contains("=>") || t.contains(" = ") || t.contains("...") || t.contains("[]") || t.contains("::") || t.contains("{ ")
+        return t.contains("=>") || t.contains(" = ") || t.contains("...") || t.contains("[]") || t.contains("::") || t.contains("{ ")
     }
 
     /// The words of prose `s` that are code on their own: file paths and identifiers.
     private static func codeWords(_ s: String) -> [Range<Int>] {
         var out: [Range<Int>] = []
         let utf8 = s.utf8
-        for word in splitUnicodeWhitespace(s[...]) {
+        forEachWord(s[...]) { word in
             let core = trimWord(word)
-            if core.isEmpty || !codeWord(core) { continue }
+            if core.isEmpty || !codeWord(core) { return }
             let start = utf8.distance(from: s.startIndex, to: core.startIndex)
             let end = utf8.distance(from: s.startIndex, to: core.endIndex)
             out.append(start..<end)
@@ -247,26 +247,19 @@ struct MermaidCode: Equatable, Sendable {
         return sub
     }
 
-    private static func splitUnicodeWhitespace(_ s: Substring) -> [Substring] {
-        var out: [Substring] = []
-        var idx = s.startIndex
-        var wordStart: String.Index? = nil
-        while idx < s.endIndex {
-            let isWS = s.unicodeScalars[idx].properties.isWhitespace
-            if isWS {
-                if let ws = wordStart {
-                    out.append(s[ws..<idx])
+    private static func forEachWord(_ s: Substring, _ visit: (Substring) -> Void) {
+        var wordStart: String.Index?
+        for i in s.unicodeScalars.indices {
+            if s.unicodeScalars[i].properties.isWhitespace {
+                if let start = wordStart {
+                    visit(s[start..<i])
                     wordStart = nil
                 }
             } else if wordStart == nil {
-                wordStart = idx
+                wordStart = i
             }
-            idx = s.unicodeScalars.index(after: idx)
         }
-        if let ws = wordStart {
-            out.append(s[ws..<s.endIndex])
-        }
-        return out
+        if let start = wordStart { visit(s[start...]) }
     }
 
     @inline(__always) private static func isAsciiUpper(_ b: UInt8) -> Bool { b >= 0x41 && b <= 0x5A }

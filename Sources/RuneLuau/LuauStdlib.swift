@@ -885,7 +885,7 @@ internal enum LuauStdlib {
                         out.append(contentsOf: rawBytes)
                     } else {
                         let s = String(decoding: rawBytes, as: UTF8.self)
-                        out.append(contentsOf: (s as NSString).utf8String.map { String(format: spec + "s", $0) }?.utf8 ?? s.utf8)
+                        out.append(contentsOf: s.withCString { String(format: spec + "s", $0) }.utf8)
                     }
                 } else {
                     let str = try vm.valueToString(val)

@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 import RuneRef
 #if canImport(simd)
 import simd
@@ -7,6 +10,23 @@ import simd
 public protocol CpuBootExec: Sendable {
     var threads: Int { get }
     func run(_ job: @Sendable () -> Void)
+}
+
+/// An optional execution capability for persistent workers. One-shot and
+/// caller-supplied executors can still implement just CpuBootExec.
+protocol CpuBootIndexedExec: CpuBootExec {
+    var rasterScratch: CpuBootRaster.ScratchPool { get }
+    func runIndexed(_ job: @Sendable (Int) -> Void)
+}
+
+private extension CpuBootExec {
+    func runWithScratch(_ work: @Sendable (CpuBootRaster.ScratchPool?, Int) -> Void) {
+        if let indexed = self as? any CpuBootIndexedExec {
+            indexed.runIndexed { work(indexed.rasterScratch, $0) }
+        } else {
+            run { work(nil, 0) }
+        }
+    }
 }
 
 /// Threads spawned for a single `CpuBoot.paint` call and joined before returning (`cpu_boot::raster::Spawn`).
@@ -51,11 +71,19 @@ public enum CpuBootRaster {
 
     @inline(__always)
     public static func f16x4(_ v: SIMD4<Float>, _ rounding: HalfRounding) -> SIMD4<Float> {
-        BackdropPyramid.half4(v, nearestEven: rounding == .nearestEven)
+        // The normal-value path keeps ten mantissa bits per lane without
+        // requiring F16C (some Android x86 emulators misreport that feature).
+        let bits = unsafeBitCast(v, to: SIMD4<UInt32>.self)
+        let subnormal = ((bits & 0x7fff_ffff) .< 0x3880_0000) .& (bits .!= .zero)
+        if any(subnormal) { return BackdropPyramid.half4(v, nearestEven: rounding == .nearestEven) }
+        let adjusted = rounding == .nearestEven
+            ? bits &+ (0xfff &+ ((bits &>> 13) & 1))
+            : bits
+        return unsafeBitCast(adjusted & 0xffff_e000, to: SIMD4<Float>.self)
     }
 
-    private struct PowCache {
-        var tables: [(UInt32, [Float])] = []
+    fileprivate struct PowCache {
+        var tables: [(UInt32, [Float], [Float]?)] = []
         static let maxTables = 16
 
         mutating func index(for exponent: Float) -> Int {
@@ -70,8 +98,16 @@ public enum CpuBootRaster {
                 let f = Float(c) / 255.0
                 return exponent == 1.0 ? f : powf(f, exponent)
             }
-            tables.append((bits, values))
+            tables.append((bits, values, nil))
             return tables.count - 1
+        }
+
+        mutating func lcdMeans(at index: Int, exponent: Float) -> [Float] {
+            if let table = tables[index].2 { return table }
+            // Match the shader's sum / 3 / 255 order even near byte ties.
+            let table = (0...765).map { powf(Float($0) / 3 / 255, exponent) }
+            tables[index].2 = table
+            return table
         }
     }
 
@@ -118,6 +154,39 @@ public enum CpuBootRaster {
             }
         }
 
+        func replace(_ x: UInt32, _ y: UInt32, color: SIMD4<Float>, coverage: Float) {
+            guard coverage * 255 > 0.5 else { return }
+            let i = at(x, y)
+            precondition(i + 4 <= len)
+            if linear {
+                let prior = SIMD4(CpuBootBlend.srgbToLinear(base[i + 2]), CpuBootBlend.srgbToLinear(base[i + 1]),
+                                  CpuBootBlend.srgbToLinear(base[i]), Float(base[i + 3]) / 255)
+                let c = CpuBootBlend.quantizeLinearColor(color * coverage + prior * (1 - coverage))
+                (base[i], base[i + 1], base[i + 2], base[i + 3]) = c
+            } else {
+                let src = CpuBootBlend.PreSrc(color * coverage)
+                let keep: Float = 1 - Float(CpuBootBlend.quantize(coverage * 255)) / 255
+                for ch in 0..<4 {
+                    base[i + ch] = CpuBootBlend.quantize(src.c255[ch] + Float(base[i + ch]) * keep)
+                }
+            }
+        }
+
+        func blendMode(_ x: UInt32, _ y: UInt32, _ c: SIMD4<Float>, mode: BlendMode) {
+            let offset = at(x, y)
+            precondition(offset + 4 <= len)
+            var dst = SIMD4(base[offset], base[offset + 1], base[offset + 2], base[offset + 3])
+            if linear {
+                let d = SIMD4(CpuBootBlend.srgbToLinear(dst.z), CpuBootBlend.srgbToLinear(dst.y),
+                              CpuBootBlend.srgbToLinear(dst.x), Float(dst.w) / 255)
+                let result = CpuBootBlend.quantizeLinearColor(mode.blendPremulUnorm(src: c, dst: d))
+                dst = SIMD4(result.0, result.1, result.2, result.3)
+            } else {
+                mode.blendBGRA8(dst: &dst, srcRGBA: c)
+            }
+            for i in 0..<4 { base[offset + i] = dst[i] }
+        }
+
         @inline(__always)
         func blendLCD(_ x: UInt32, _ y: UInt32, _ c: SIMD4<Float>, _ k: SIMD3<Float>) {
             let offset = at(x, y)
@@ -141,7 +210,7 @@ public enum CpuBootRaster {
         }
     }
 
-    private final class Scratch {
+    fileprivate final class Scratch {
         var px: [SIMD4<Float>]
         var additive: Bool = false
         var plan: Int = 0
@@ -151,7 +220,7 @@ public enum CpuBootRaster {
         }
     }
 
-    private struct Occluder {
+    fileprivate struct Occluder {
         let n: UInt32
         let within: UInt32
         let solid: CpuBootBin.Solid
@@ -159,13 +228,22 @@ public enum CpuBootRaster {
         let r: (UInt32, UInt32, UInt32, UInt32)
     }
 
-    private struct Ranges {
+    fileprivate struct Ranges {
         static let maxRuns = 8
-        var runs: [(UInt32, UInt32)] = Array(repeating: (0, 0), count: maxRuns)
+        struct Runs {
+            var starts = SIMD8<UInt32>()
+            var ends = SIMD8<UInt32>()
+
+            subscript(i: Int) -> (UInt32, UInt32) {
+                get { (starts[i], ends[i]) }
+                set { starts[i] = newValue.0; ends[i] = newValue.1 }
+            }
+        }
+        var runs = Runs()
         var len: Int = 0
 
         mutating func cut(_ a: UInt32, _ b: UInt32) {
-            var next = Array(repeating: (UInt32(0), UInt32(0)), count: Self.maxRuns)
+            var next = Runs()
             var nextLen = 0
             for idx in 0..<len {
                 let (x0, x1) = runs[idx]
@@ -187,7 +265,7 @@ public enum CpuBootRaster {
         }
     }
 
-    private struct Segment {
+    fileprivate struct Segment {
         let y1: UInt32
         let solid: (UInt32, UInt32)
         let whole: (Float, Float)
@@ -196,12 +274,12 @@ public enum CpuBootRaster {
 
     @inline(__always)
     private static func rowFrom(_ v: Float) -> UInt32 {
-        UInt32(max(0, Int32(ceilf(v - 0.5))))
+        CpuBootShade.saturatingUInt32(ceilf(v - 0.5))
     }
 
     @inline(__always)
     private static func rowPast(_ v: Float) -> UInt32 {
-        UInt32(max(0, Int32(floorf(v - 0.5) + 1.0)))
+        CpuBootShade.saturatingUInt32(floorf(v - 0.5) + 1)
     }
 
     private static func solidBreaks(_ s: CpuBootBin.Solid, _ out: inout [UInt32]) {
@@ -224,7 +302,7 @@ public enum CpuBootRaster {
     }
 
     private static func centres(_ span: (Float, Float), _ x0: UInt32, _ x1: UInt32) -> (UInt32, UInt32) {
-        if span.0 > span.1 { return (x1, x1) }
+        if !(span.0 <= span.1) { return (x1, x1) }
         let fx0 = Float(x0)
         let fx1 = Float(x1)
         let a = UInt32(min(max(ceilf(span.0 - 0.5), fx0), fx1))
@@ -246,7 +324,131 @@ public enum CpuBootRaster {
         let pixels: [UInt8]
     }
 
+    struct ScratchStats {
+        let slots: Int
+        var populated = 0
+        var retainedBytes = 0
+        var layers = 0
+        var hits = 0
+        var misses = 0
+    }
+
+    /// Only reusable allocations cross the end of a phase. Scene references,
+    /// surface pointers and draw state stay in the short-lived tile painter.
+    fileprivate struct WorkerScratch {
+        var powers = PowCache()
+        var layers: [Scratch] = []
+        var occluders: [Occluder] = []
+        var active: [Int] = []
+        var rowMasks: [UInt32] = []
+        var breaks: [UInt32] = []
+        var segments: [Segment] = []
+
+        mutating func bound(layers count: Int) {
+            if layers.capacity > count * 2 || layers.count > count {
+                layers = layers.prefix(count).map { $0 }
+            }
+            Self.reset(&occluders, capacity: 64)
+            Self.reset(&active, capacity: 64)
+            Self.reset(&rowMasks, capacity: 64)
+            Self.reset(&breaks, capacity: 128)
+            Self.reset(&segments, capacity: 64)
+        }
+
+        private static func reset<T>(_ values: inout [T], capacity: Int) {
+            if values.capacity > capacity { values = [] }
+            else { values.removeAll(keepingCapacity: true) }
+        }
+
+        var retainedBytes: Int {
+            var total = layers.capacity * MemoryLayout<Scratch>.stride
+            for layer in layers { total += layer.px.capacity * MemoryLayout<SIMD4<Float>>.stride }
+            for table in powers.tables {
+                total += (table.1.capacity + (table.2?.capacity ?? 0)) * MemoryLayout<Float>.stride
+            }
+            total += occluders.capacity * MemoryLayout<Occluder>.stride
+            total += active.capacity * MemoryLayout<Int>.stride
+            total += rowMasks.capacity * MemoryLayout<UInt32>.stride
+            total += breaks.capacity * MemoryLayout<UInt32>.stride
+            total += segments.capacity * MemoryLayout<Segment>.stride
+            return total
+        }
+    }
+
+    final class ScratchPool: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slots: [WorkerScratch?]
+        private var hits = 0
+        private var misses = 0
+        let blur = BackdropPyramid.Scratch()
+        let maskFill = CpuBootFillScratch()
+
+        init(threads: Int) {
+            slots = Array(repeating: nil, count: max(1, threads))
+        }
+
+        fileprivate func take(_ slot: Int) -> WorkerScratch {
+            lock.lock()
+            defer { lock.unlock() }
+            guard slots.indices.contains(slot) else { return WorkerScratch() }
+            guard let value = slots[slot] else {
+                misses &+= 1
+                return WorkerScratch()
+            }
+            slots[slot] = nil
+            hits &+= 1
+            return value
+        }
+
+        fileprivate func store(_ slot: Int, _ value: consuming WorkerScratch) {
+            value.bound(layers: 2)
+            lock.lock()
+            defer { lock.unlock() }
+            if slots.indices.contains(slot) { slots[slot] = value }
+        }
+
+        func trim() {
+            blur.trimUnused()
+            maskFill.trimUnused()
+            lock.lock()
+            defer { lock.unlock() }
+            for i in slots.indices { slots[i]?.bound(layers: 1) }
+        }
+
+        func giveBack(all: Bool) {
+            blur.releaseAll()
+            maskFill.releaseAll()
+            lock.lock()
+            defer { lock.unlock() }
+            for i in slots.indices where slots[i] != nil {
+                slots[i] = all ? nil : WorkerScratch()
+            }
+        }
+
+        var stats: ScratchStats {
+            lock.lock()
+            defer { lock.unlock() }
+            var result = ScratchStats(slots: slots.count, hits: hits, misses: misses)
+            for case let scratch? in slots {
+                result.populated += 1
+                result.layers += scratch.layers.count
+                result.retainedBytes += scratch.retainedBytes
+            }
+            return result
+        }
+    }
+
     private struct TilePainter {
+        mutating func exchange(_ value: inout WorkerScratch) {
+            swap(&powCache, &value.powers)
+            swap(&layers, &value.layers)
+            swap(&occ, &value.occluders)
+            swap(&active, &value.active)
+            swap(&rowMasks, &value.rowMasks)
+            swap(&breaks, &value.breaks)
+            swap(&segs, &value.segments)
+        }
+
         let scene: CpuBootScene
         let bins: CpuBootBin.Bins
         let surface: Surface
@@ -256,11 +458,15 @@ public enum CpuBootRaster {
         var depth: Int = 0
         var tile: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
         var occ: [Occluder] = []
+        var active: [Int] = []
+        var rowMasks: [UInt32] = []
+        var nextOccluder = 0
         var currentN: UInt32 = 0
         var breaks: [UInt32] = []
         var segs: [Segment] = []
         let blurred: [CpuBootBackdrop.Blurred?]
         let turned: [TurnedBuffer?]
+        let cached: [CpuLayerRef: CpuLayerBitmap]
 
         func tileRect(tx: UInt32, ty: UInt32) -> (UInt32, UInt32, UInt32, UInt32) {
             let w = UInt32(scene.size.0)
@@ -292,6 +498,30 @@ public enum CpuBootRaster {
                     occ.append(Occluder(n: n, within: within, solid: solid, clip: CpuBootShade.Clip.ofStops(i, scene.fadeStops), r: (rx0, ry0, rx1, ry1)))
                 }
             }
+            // Occlusion is optional. Retain the largest candidates in an
+            // overloaded tile, preferring later paints when areas tie.
+            if occ.count > 32 {
+                occ.sort {
+                    let left = ($0.r.2 - $0.r.0) * ($0.r.3 - $0.r.1)
+                    let right = ($1.r.2 - $1.r.0) * ($1.r.3 - $1.r.1)
+                    return left == right ? $0.n > $1.n : left > right
+                }
+                occ.removeLast(occ.count - 32)
+                occ.sort { $0.n < $1.n }
+            }
+            nextOccluder = 0
+            rowMasks.removeAll(keepingCapacity: true)
+            rowMasks.append(contentsOf: repeatElement(0, count: occ.count))
+            var mask: UInt32 = 0
+            for k in occ.indices.reversed() {
+                mask |= rowMask(occ[k].r)
+                rowMasks[k] = mask
+            }
+        }
+
+        private func rowMask(_ r: (UInt32, UInt32, UInt32, UInt32)) -> UInt32 {
+            let start = r.1 - tile.1, end = r.3 - tile.1
+            return (UInt32.max << start) & ~(UInt32.max << end)
         }
 
         mutating func computeSegments(
@@ -305,33 +535,57 @@ public enum CpuBootRaster {
             if let solid { solidBreaks(solid, &breaks) }
             clipBreaks(clip, &breaks)
 
-            var lo = 0
-            var hi = occ.count
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if occ[mid].n <= currentN { lo = mid + 1 } else { hi = mid }
+            while nextOccluder < occ.count && occ[nextOccluder].n <= currentN { nextOccluder += 1 }
+            active.removeAll(keepingCapacity: true)
+            if nextOccluder < occ.count && rowMasks[nextOccluder] & rowMask(r) != 0 {
+                let within = bins.within[Int(currentN)]
+                for idx in nextOccluder..<occ.count {
+                    let o = occ[idx]
+                    if o.within == within && o.r.1 < r.3 && o.r.3 > r.1 && o.r.0 < r.2 && o.r.2 > r.0 {
+                        active.append(idx)
+                        breaks.append(o.r.1)
+                        breaks.append(o.r.3)
+                        solidBreaks(o.solid, &breaks)
+                        clipBreaks(o.clip, &breaks)
+                    }
+                }
             }
-            let within = bins.within[Int(currentN)]
-            var relevant: [Occluder] = []
-            for idx in lo..<occ.count {
-                let o = occ[idx]
-                if o.within == within && o.r.1 < r.3 && o.r.3 > r.1 && o.r.0 < r.2 && o.r.2 > r.0 {
-                    relevant.append(o)
-                    breaks.append(o.r.1)
-                    breaks.append(o.r.3)
-                    solidBreaks(o.solid, &breaks)
-                    clipBreaks(o.clip, &breaks)
+            if active.isEmpty && clip.radii == nil && clip.rect.z > clip.rect.x && clip.rect.w > clip.rect.y {
+                let first = Float(r.1) + 0.5, last = Float(r.3 - 1) + 0.5
+                let inset = clip.inset()
+                if first >= clip.rect.y + inset.y && last <= clip.rect.w - inset.w {
+                    let whole = (clip.rect.x + inset.x, clip.rect.z - inset.z)
+                    let inside: (UInt32, UInt32)?
+                    if let solid {
+                        if solid.radii == .zero && first - solid.edges.y >= solid.inset
+                            && solid.edges.w - last >= solid.inset {
+                            inside = centres(CpuBootBin.intersect((solid.edges.x + solid.inset,
+                                                                 solid.edges.z - solid.inset), whole), r.0, r.2)
+                        } else {
+                            inside = nil
+                        }
+                    } else {
+                        inside = (r.2, r.2)
+                    }
+                    if let inside {
+                        var visible = Ranges()
+                        visible.runs[0] = (r.0, r.2)
+                        visible.len = 1
+                        segs.removeAll(keepingCapacity: true)
+                        segs.append(Segment(y1: r.3, solid: inside, whole: whole, vis: visible))
+                        return
+                    }
                 }
             }
 
             breaks.removeAll { $0 < r.1 || $0 > r.3 }
             breaks.sort()
-            var deduped: [UInt32] = []
-            deduped.reserveCapacity(breaks.count)
-            for b in breaks where deduped.last != b {
-                deduped.append(b)
+            var unique = 0
+            for i in breaks.indices where unique == 0 || breaks[unique - 1] != breaks[i] {
+                breaks[unique] = breaks[i]
+                unique += 1
             }
-            breaks = deduped
+            breaks.removeLast(breaks.count - unique)
 
             segs.removeAll(keepingCapacity: true)
             guard breaks.count >= 2 else { return }
@@ -353,7 +607,9 @@ public enum CpuBootRaster {
                 var vis = Ranges()
                 vis.runs[0] = (r.0, r.2)
                 vis.len = 1
-                for o in relevant where o.r.1 <= ya && o.r.3 >= yb {
+                for idx in active {
+                    let o = occ[idx]
+                    guard o.r.1 <= ya && o.r.3 >= yb else { continue }
                     let covered = CpuBootBin.intersect(
                         CpuBootBin.intersect(o.solid.span(at: pa), o.solid.span(at: pb)),
                         CpuBootBin.intersect(CpuBootBin.clipSpan(o.clip, y: pa), CpuBootBin.clipSpan(o.clip, y: pb))
@@ -391,6 +647,19 @@ public enum CpuBootRaster {
             top.px[s] = f16x4(c16 + d * k, half)
         }
 
+        mutating func putMode(_ x: UInt32, _ y: UInt32, _ color: SIMD4<Float>, mode: BlendMode) {
+            if mode.isNormal { put(x, y, color); return }
+            if depth == 0 {
+                if mode.preservesTransparentSource && color == .zero { return }
+                surface.blendMode(x, y, color, mode: mode)
+            } else {
+                let s = slot(x, y)
+                let top = layers[depth - 1]
+                let out = mode.blendPremulF32(src: f16x4(color, scene.half), dst: top.px[s])
+                top.px[s] = f16x4(out, scene.half)
+            }
+        }
+
         mutating func putSpan(_ x0: UInt32, _ x1: UInt32, _ y: UInt32, _ c: SIMD4<Float>) {
             if x1 <= x0 { return }
             stats.spanPx += UInt64(x1 - x0)
@@ -424,7 +693,11 @@ public enum CpuBootRaster {
                 return
             }
             if i.params.y == KIND_LAYER_END {
-                if let plan = bins.scope[n], bins.layers[Int(plan)].turn != nil {
+                if let plan = bins.scope[n], case let .inlineCutout(slot) = bins.layers[Int(plan)].show {
+                    drawInlineCutout(bins.inlineCutouts[slot], r)
+                } else if let plan = bins.scope[n], let ref = bins.layers[Int(plan)].cacheRef {
+                    drawCached(bins.layers[Int(plan)], ref, r)
+                } else if let plan = bins.scope[n], bins.layers[Int(plan)].turn != nil {
                     drawTurned(plan: Int(plan), r: r)
                 } else {
                     closeLayer(r)
@@ -448,9 +721,19 @@ public enum CpuBootRaster {
                     radii: i.radii,
                     inset: max(i.params.z, 0.5)
                 )
-                drawShaded(i, kind: 11, r: r, clip: clip, solid: solid)
-            case 3, 5, 6, 10:
+                drawShaded(i, kind: 11, r: r, clip: clip, solid: i.boxSlant == 0 ? solid : nil)
+            case 5:
+                drawShape(CpuBootSegment(i), i, kind: kind, r: r, clip: clip)
+            case 6:
+                drawShape(CpuBootTriangle(i), i, kind: kind, r: r, clip: clip)
+            case 3 where i.params.z >= ShaderConstants.INSET_SHARP_SIGMA:
+                drawShadow(i, r: r, clip: clip, inset: true)
+            case 3, 10:
                 drawShaded(i, kind: kind, r: r, clip: clip, solid: nil)
+            case 12:
+                if let rect = i.effectFallbackRect(srgb: scene.srgbBlend) {
+                    drawShaded(rect, kind: 0, r: r, clip: clip, solid: CpuBootBin.interior(rect))
+                }
             case 13:
                 drawBackdrop(i, r: r, clip: clip)
             default:
@@ -487,7 +770,7 @@ public enum CpuBootRaster {
                 while segs[k].y1 <= y { k += 1 }
                 let seg = segs[k]
                 let whole = seg.whole
-                let (fa, fb) = (!l.additive && l.hole.w <= 0.0) ? centres(whole, r.0, r.2) : (r.2, r.2)
+                let (fa, fb) = (l.blendMode.isNormal && !l.additive && l.hole.w <= 0.0) ? centres(whole, r.0, r.2) : (r.2, r.2)
                 for runIdx in 0..<seg.vis.len {
                     let (va, vb) = seg.vis.runs[runIdx]
                     let a = max(fa, va)
@@ -539,7 +822,7 @@ public enum CpuBootRaster {
                     let (va, vb) = seg.vis.runs[runIdx]
                     for x in va..<vb where x < fa || x >= fb {
                         var s = topLayer.px[slot(x, y)]
-                        if s == .zero { continue }
+                        if l.blendMode.preservesTransparentSource && s == .zero { continue }
                         let px = Float(x) + 0.5
                         if l.additive {
                             s = SIMD4<Float>(
@@ -551,12 +834,61 @@ public enum CpuBootRaster {
                         }
                         let a = (px >= whole.0 && px <= whole.1) ? 1.0 : clip.alpha(SIMD2<Float>(px, py))
                         let h = holeAlpha(SIMD2<Float>(px, py), l.hole)
-                        if depth == 0 && s.w == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
+                        if l.blendMode.isNormal && depth == 0 && s.w == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
                             surface.writeOpaque(x, y, s)
                             continue
                         }
                         let c = s * (opacity * a * h)
-                        if c != .zero { put(x, y, c) }
+                        if c != .zero || !l.blendMode.preservesTransparentSource { putMode(x, y, c, mode: l.blendMode) }
+                    }
+                }
+            }
+        }
+
+        @inline(__always)
+        mutating func drawShapeEdge<Shape: CpuBootPreparedShape>(
+            _ shape: Shape, x: UInt32, y: UInt32, py: Float,
+            fill: SIMD4<Float>, whole: (Float, Float), clip: CpuBootShade.Clip
+        ) {
+            let px = Float(x) + 0.5
+            let coverage = shape.coverage(px, py)
+            if coverage == 0 { return }
+            let color = fill * coverage
+            if color == .zero { return }
+            let alpha = px >= whole.0 && px <= whole.1 ? 1 : clip.alpha([px, py])
+            stats.shadedPx += 1
+            if alpha > 0 { put(x, y, color * alpha) }
+        }
+
+        mutating func drawShape<Shape: CpuBootPreparedShape>(
+            _ prepared: Shape?, _ i: RenderInstance, kind: UInt32,
+            r: (UInt32, UInt32, UInt32, UInt32), clip: CpuBootShade.Clip
+        ) {
+            guard let shape = prepared else {
+                drawShaded(i, kind: kind, r: r, clip: clip, solid: nil)
+                return
+            }
+            if shape.empty { return }
+            computeSegments(r, solid: nil, clip: clip)
+            var k = 0
+            for y in r.1..<r.3 {
+                while segs[k].y1 <= y { k += 1 }
+                let seg = segs[k]
+                if seg.vis.len == 0 { continue }
+                let py = Float(y) + 0.5
+                let row = shape.row(py, r.0, r.2, seg.whole)
+                if row.visible.0 >= row.visible.1 { continue }
+                for index in 0..<seg.vis.len {
+                    let visible = seg.vis.runs[index]
+                    let lo = max(visible.0, row.visible.0), hi = min(visible.1, row.visible.1)
+                    if hi <= lo { continue }
+                    let a = min(max(row.inside.0, lo), hi), b = min(max(row.inside.1, lo), hi)
+                    for x in lo..<a {
+                        drawShapeEdge(shape, x: x, y: y, py: py, fill: i.fill, whole: seg.whole, clip: clip)
+                    }
+                    putSpan(a, b, y, i.fill * row.alpha)
+                    for x in b..<hi {
+                        drawShapeEdge(shape, x: x, y: y, py: py, fill: i.fill, whole: seg.whole, clip: clip)
                     }
                 }
             }
@@ -614,6 +946,66 @@ public enum CpuBootRaster {
             }
         }
 
+        /// A cache marker stores an upright image of its full bounds. Composite
+        /// only visible spans, retaining fractional coverage on both clip edges.
+        mutating func drawCached(_ layer: CpuBootBin.PlannedLayer, _ ref: CpuLayerRef,
+                                 _ r: (UInt32, UInt32, UInt32, UInt32)) {
+            guard let bitmap = cached[ref] else { return }
+            let begin = scene.instances[Int(layer.begin)]
+            let rect = begin.rect
+            let opacity = min(1, max(0, begin.fill.w))
+            guard opacity > 0, rect.z > 0, rect.w > 0 else { return }
+            let clip = CpuBootShade.Clip.ofStops(begin, scene.fadeStops)
+            let exact = rect.x.rounded() == rect.x && rect.y.rounded() == rect.y
+                && rect.z == Float(ref.width) && rect.w == Float(ref.height)
+            let scaleX = Float(ref.width) / rect.z, scaleY = Float(ref.height) / rect.w
+            let stride = ref.width * 4
+            computeSegments(r, solid: nil, clip: clip)
+            var k = 0
+            for y in r.1..<r.3 {
+                let py = Float(y) + 0.5
+                let dy = py - rect.y
+                guard dy >= 0, dy < rect.w else { continue }
+                while segs[k].y1 <= y { k += 1 }
+                let seg = segs[k]
+                let (fa, fb) = centres(seg.whole, r.0, r.2)
+                let localY = dy * scaleY - 0.5
+                let baseY = floorf(min(Float(ref.height - 1), max(-1, localY)))
+                let fy = min(1, max(0, localY - baseY))
+                let row0 = max(0, Int(baseY)) * stride
+                let row1 = min(ref.height - 1, Int(baseY) + 1) * stride
+                for run in 0..<seg.vis.len {
+                    let (va, vb) = seg.vis.runs[run]
+                    let left = max(va, fa), right = min(vb, fb)
+                    let blit = exact && depth == 0 && !surface.linear && right > left
+                    if blit {
+                        let src = row0 + (Int(left) - Int(rect.x)) * 4
+                        let dst = surface.at(left, y)
+                        let count = Int(right - left)
+                        precondition(dst + count * 4 <= surface.len && src >= 0 && src + count * 4 <= bitmap.pixels.count)
+                        bitmap.pixels.withUnsafeBufferPointer { pixels in
+                            CpuBootBlend.overBGRA8(surface.base + dst, src: pixels.baseAddress! + src,
+                                                  count: count, opacity: opacity, opaque: bitmap.opaque)
+                        }
+                        stats.spanPx += UInt64(count)
+                        if left == va && right == vb { continue }
+                    }
+                    for x in va..<vb {
+                        if blit && left <= x && x < right { continue }
+                        let px = Float(x) + 0.5
+                        let dx = px - rect.x
+                        guard dx >= 0, dx < rect.z else { continue }
+                        let alpha = (fa <= x && x < fb ? 1 : clip.alpha(SIMD2(px, py))) * opacity
+                        if alpha <= 0 { continue }
+                        let color = exact ? bitmap.texel(row0 + Int(dx) * 4)
+                            : bitmap.sampleBilinear(x: dx * scaleX - 0.5, row0: row0, row1: row1, fy: fy, maxX: ref.width - 1)
+                        if color != .zero { put(x, y, color * (alpha / 255)) }
+                        stats.shadedPx += 1
+                    }
+                }
+            }
+        }
+
         /// Composites a prerendered 90°-turned layer over `r` (`raster/turn.rs::turned`, `#2213`).
         mutating func drawTurned(plan: Int, r: (UInt32, UInt32, UInt32, UInt32)) {
             guard plan < turned.count, let t = turned[plan] else { return }
@@ -665,70 +1057,123 @@ public enum CpuBootRaster {
                     let top = CpuBootShade.mix4(texel(bx, by), texel(bx + 1, by), fx)
                     let bot = CpuBootShade.mix4(texel(bx, by + 1), texel(bx + 1, by + 1), fx)
                     let color = CpuBootShade.mix4(top, bot, fy)
-                    if color == .zero { continue }
+                    if l.blendMode.preservesTransparentSource && color == .zero { continue }
                     let a = opacity * clip.alpha(p) * holeAlpha(p, l.hole)
                     let out = color * a
-                    if out != .zero { put(x, y, out) }
+                    if out != .zero || !l.blendMode.preservesTransparentSource { putMode(x, y, out, mode: l.blendMode) }
                 }
             }
         }
 
-        mutating func drawShadow(_ i: RenderInstance, r: (UInt32, UInt32, UInt32, UInt32), clip: CpuBootShade.Clip) {
-            var key: UInt64? = nil
-            var sums = [Float](repeating: .nan, count: Int(CpuBootBin.tileW))
-            let cx = i.rect.x + i.rect.z * 0.5
-            computeSegments(r, solid: nil, clip: clip)
+        /// A flat interval is proven using the same subtraction order as
+        /// the scalar Gaussian. Rounding may disqualify an endpoint only.
+        private func shadowFlatBounds(_ reach: Float, center: Float, shift: Float,
+                                      whole: (Float, Float), from: UInt32, to: UInt32) -> (UInt32, UInt32) {
+            let x = center + shift
+            guard x.isFinite, reach.isFinite, reach >= 0, from < to else { return (to, to) }
+            var (a, b) = centres(CpuBootBin.intersect((x - reach, x + reach), whole), from, to)
+            func valid(_ n: UInt32) -> Bool {
+                let px = Float(n) + 0.5
+                return px >= whole.0 && px <= whole.1 && abs((px - center) - shift) <= reach
+            }
+            while a < b && !valid(a) { a += 1 }
+            while b > a && !valid(b - 1) { b -= 1 }
+            return (a, b)
+        }
+
+        mutating func drawShadow(_ i: RenderInstance, r: (UInt32, UInt32, UInt32, UInt32),
+                                 clip: CpuBootShade.Clip, inset: Bool = false) {
+            let half = SIMD2(i.rect.z, i.rect.w) * 0.5
+            let center = SIMD2(i.rect.x, i.rect.y) + half
+            let shift: Float = inset ? i.uv.x : 0
+            let hasHole = !inset && i.uv.z > 0
+            let hole = hasHole ? CpuBootShadowHole(i) : nil
+            let solid = inset ? CpuBootShadowHole.outerInterior(i) : nil
+            computeSegments(r, solid: solid, clip: clip)
             var k = 0
+            var key: UInt64?
+            var sums = SIMD64<Float>(repeating: .nan)
             for y in r.1..<r.3 {
-                let py = Float(y) + 0.5
                 while segs[k].y1 <= y { k += 1 }
                 let seg = segs[k]
-                let whole = seg.whole
-                let row = CpuBootShade.shadowRow(i, y: y, py: py)
+                guard seg.vis.len > 0 else { continue }
+                let py = Float(y) + 0.5
+                let row = inset ? CpuBootShade.insetShadowRow(i, y: y, py: py)
+                                : CpuBootShade.shadowRow(i, y: y, py: py)
+                if !inset && row.step == 0 { continue }
                 let rk = row.key()
                 if key != rk {
                     key = rk
-                    for idx in 0..<sums.count { sums[idx] = .nan }
+                    sums = SIMD64<Float>(repeating: .nan)
                 }
-                let fa: UInt32
-                let fb: UInt32
-                let flat: SIMD4<Float>
-                if i.uv.z <= 0.0, let (reach, cov) = row.flat() {
-                    let (a, b) = centres(CpuBootBin.intersect((cx - reach, cx + reach), whole), r.0, r.2)
-                    fa = a + 1
-                    fb = max(b > 0 ? b - 1 : 0, a + 1)
-                    flat = i.fill * cov
+                let zeroReach = row.zeroReach
+                let (innerA, innerB, outerA, outerB): (UInt32, UInt32, UInt32, UInt32)
+                if let hole {
+                    if py >= hole.outer.y && py <= hole.outer.w {
+                        (innerA, innerB) = centres(hole.interior.span(at: py), r.0, r.2)
+                        let (a, b) = centres((hole.outer.x, hole.outer.z), r.0, r.2)
+                        outerA = a > r.0 ? a - 1 : r.0
+                        outerB = b < r.2 ? b + 1 : r.2
+                    } else {
+                        (innerA, innerB, outerA, outerB) = (r.2, r.2, r.2, r.2)
+                    }
                 } else {
-                    fa = r.2
-                    fb = r.2
+                    (innerA, innerB, outerA, outerB) = (r.2, r.2, hasHole ? r.0 : r.2, r.2)
+                }
+                let (fa, fb): (UInt32, UInt32)
+                let flat: SIMD4<Float>
+                if inset && row.step == 0 {
+                    (fa, fb) = seg.solid
+                    flat = i.fill
+                } else if let (reach, cov) = row.flat() {
+                    (fa, fb) = shadowFlatBounds(reach, center: center.x, shift: shift, whole: seg.whole,
+                                                 from: inset ? seg.solid.0 : r.0, to: inset ? seg.solid.1 : r.2)
+                    flat = i.fill * (inset ? 1 - CpuBootShade.clamp01(cov) : cov)
+                } else {
+                    (fa, fb) = (r.2, r.2)
                     flat = .zero
                 }
-                if fb > fa {
-                    for runIdx in 0..<seg.vis.len {
-                        let (va, vb) = seg.vis.runs[runIdx]
-                        putSpan(max(fa, va), min(fb, vb), y, flat)
+                let left = min(fb, outerA), right = max(fa, outerB)
+                for run in 0..<seg.vis.len {
+                    let (va, vb) = seg.vis.runs[run]
+                    if flat != .zero {
+                        if fa < left { putSpan(max(va, fa), min(vb, left), y, flat) }
+                        if right < fb { putSpan(max(va, right), min(vb, fb), y, flat) }
                     }
-                }
-                for runIdx in 0..<seg.vis.len {
-                    let (va, vb) = seg.vis.runs[runIdx]
-                    for x in va..<vb where x < fa || x >= fb {
+                    for x in va..<vb {
+                        if (x >= fa && x < left) || (x >= right && x < fb) || (x >= innerA && x < innerB) {
+                            continue
+                        }
                         let px = Float(x) + 0.5
-                        let dx = px - cx
+                        let qx = px - center.x
+                        var outer: Float = 1
+                        if inset && (x < seg.solid.0 || x >= seg.solid.1) {
+                            outer = CpuBootShade.boxCov(SIMD2(qx, py - center.y), half: half, radii: i.radii)
+                            if outer == 0 { continue }
+                        }
+                        let dx = qx - shift
                         let cov: Float
                         if row.inside(dx) {
                             cov = CpuBootShade.shadowInside
+                        } else if row.step == 0 || abs(dx) >= zeroReach {
+                            cov = 0
                         } else {
-                            let sIdx = Int(x - tile.0)
-                            if sums[sIdx].isNaN {
-                                sums[sIdx] = row.sum(dx)
-                            }
-                            cov = sums[sIdx]
+                            let offset = Int(x - tile.0)
+                            if sums[offset].isNaN { sums[offset] = row.sum(dx) }
+                            cov = sums[offset]
                         }
-                        let c = CpuBootShade.shadowCov(i, row: row, px: px, cov: cov)
+                        let c: SIMD4<Float>
+                        if inset {
+                            c = i.fill * (outer * (1 - CpuBootShade.clamp01(cov)))
+                        } else if x >= outerA && x < outerB {
+                            c = CpuBootShade.shadowCov(i, row: row, px: px, cov: cov)
+                        } else {
+                            c = i.fill * cov
+                        }
                         if c == .zero { continue }
-                        let a = (px >= whole.0 && px <= whole.1) ? 1.0 : clip.alpha(SIMD2<Float>(px, py))
+                        let a = px >= seg.whole.0 && px <= seg.whole.1 ? 1 : clip.alpha(SIMD2(px, py))
                         stats.shadedPx += 1
-                        if a > 0.0 { put(x, y, c * a) }
+                        if a > 0 { put(x, y, c * a) }
                     }
                 }
             }
@@ -773,7 +1218,8 @@ public enum CpuBootRaster {
             let turn = i.params.x
             let rotated = turn != 0.0
             let filtered = i.uv.z > 0.0 || rotated
-            let lcdMode = (!filtered && i.radii.x >= 0.5) ? Int(floorf(i.radii.x + 0.5)) : 0
+            let lcdMode = !filtered && i.radii.x > 0.5
+                ? (Int(exactly: floorf(i.radii.x + 0.5)) ?? 0) : 0
             let lcd = lcdMode >= 1
             let lcdVertical = lcdMode == 3 || lcdMode == 4
             let lcdBGR = lcdMode == 2 || lcdMode == 4
@@ -803,6 +1249,7 @@ public enum CpuBootRaster {
             let span = i.uv.z > 0.0 ? SIMD2<Float>(i.uv.z, i.uv.w) : SIMD2<Float>(i.rect.z, i.rect.w)
             let tableIdx = powCache.index(for: e)
             let powTable = powCache.tables[tableIdx].1
+            let means = lcd && !byChannel ? powCache.lcdMeans(at: tableIdx, exponent: e) : []
             var count: UInt64 = 0
             computeSegments(r, solid: nil, clip: clip)
             var k = 0
@@ -818,6 +1265,32 @@ public enum CpuBootRaster {
                     let t0 = Int(i.uv.x) + Int(floorf(Float(r.0) + 0.5 - i.rect.x)) - Int(r.0)
                     for runIdx in 0..<seg.vis.len {
                         let (va, vb) = seg.vis.runs[runIdx]
+                        let first = t0 + Int(va)
+                        let length = Int(vb - va)
+                        if length >= 4, first >= 0, first <= pw - length,
+                           Float(va) + 0.5 >= whole.0, Float(vb) - 0.5 <= whole.1 {
+                            if depth == 0, !surface.linear {
+                                let dest = surface.base + surface.at(va, y)
+                                count += mask.withUnsafeBufferPointer {
+                                    CpuBootBlendLanes.overMask(dest, mask: $0.baseAddress! + rowStart + first,
+                                                               count: length, fill: i.fill, lut: powTable)
+                                }
+                                continue
+                            }
+                            if depth > 0 {
+                                let top = layers[depth - 1]
+                                let start = slot(va, y)
+                                let half = scene.half
+                                count += mask.withUnsafeBufferPointer { src in
+                                    top.px.withUnsafeMutableBufferPointer { dst in
+                                        CpuBootBlendLanes.overMaskLayer(dst.baseAddress! + start,
+                                            mask: src.baseAddress! + rowStart + first, count: length,
+                                            fill: i.fill, lut: powTable, additive: top.additive, half: half)
+                                    }
+                                }
+                                continue
+                            }
+                        }
                         for x in va..<vb {
                             let gx = t0 + Int(x)
                             if gx < 0 || gx >= pw { continue }
@@ -834,6 +1307,20 @@ public enum CpuBootRaster {
                 }
                 for runIdx in 0..<seg.vis.len {
                     let (va, vb) = seg.vis.runs[runIdx]
+                    if byChannel, !lcdVertical, !surface.linear, vb - va >= 4,
+                       Float(va) + 0.5 >= whole.0, Float(vb) - 0.5 <= whole.1,
+                       ty >= lcdLoY, ty <= lcdHiY {
+                        let tx = lcdOriginX + 3 * Int(floorf(Float(va) + 0.5 - i.rect.x))
+                        let length = Int(vb - va)
+                        if tx >= lcdLoX, tx <= lcdHiX + 1 - length * 3 {
+                            let dest = surface.base + surface.at(va, y)
+                            count += mask.withUnsafeBufferPointer { pixels in
+                                CpuBootBlendLanes.overLCD(dest, mask: pixels.baseAddress! + ty * pw + tx,
+                                    count: length, fill: i.fill, lut: powTable, bgr: lcdBGR)
+                            }
+                            continue
+                        }
+                    }
                     for x in va..<vb {
                         let px = Float(x) + 0.5
                         @inline(__always)
@@ -878,9 +1365,8 @@ public enum CpuBootRaster {
                                     SIMD3<Float>(f.w * k0, f.w * k1, f.w * k2)
                                 )
                             } else {
-                                let avg = (Float(c0) + Float(c1) + Float(c2)) / (3.0 * 255.0)
-                                let cov = (e == 1.0) ? avg : powf(avg, e)
-                                put(x, y, i.fill * (cov * a))
+                                let meanA = means[Int(c0) + Int(c1) + Int(c2)]
+                                put(x, y, i.fill * meanA * a)
                             }
                             continue
                         }
@@ -1148,8 +1634,9 @@ public enum CpuBootRaster {
             let vert3 = mode == 7 || mode == 8 || mode == 9
             let across: Float = horiz3 ? 3.0 : 1.0
             let down: Float = vert3 ? 3.0 : 1.0
-            let rgb = mode == 2 && scene.lcd && depth == 0 && scene.clear.w >= 1.0
-            let subpixelLayout = UInt32(max(0.0, floorf(i.uv.x + 0.5)))
+            let directBGR = mode == 4 && i.params.w >= 0
+            let rgb = (mode == 2 || directBGR) && scene.lcd && depth == 0 && scene.clear.w >= 1.0
+            let subpixelLayout = directBGR ? 2 : UInt32(max(0.0, floorf(i.uv.x + 0.5)))
             let firMode = UInt32(max(0.0, floorf(i.uv.y + 0.5)))
             let exponent = i.params.w
             let geom = scene.subpixelGeometry
@@ -1265,7 +1752,7 @@ public enum CpuBootRaster {
                             surface.blendLCD(x, y, fill * SIMD4(weights, meanA), weights * fill.w)
                         } else {
                             let value: Float
-                            if mode == 4 {
+                            if mode == 4 && !directBGR {
                                 value = Self.outlineTileCoverage(store: store, record: record,
                                                                  pixel: SIMD2(px - i.radii.x, py - i.radii.y), geom: geom)
                             } else if is2DPacked {
@@ -1305,36 +1792,109 @@ public enum CpuBootRaster {
                   let b = blurred[at] else {
                 return
             }
+            let filter = scene.backdropFilter(at: currentN)
             for y in r.1..<r.3 {
                 for x in r.0..<r.2 {
-                    let c = CpuBootBackdrop.composite(b, inst: i, clip: clip, p: SIMD2<Float>(Float(x) + 0.5, Float(y) + 0.5))
-                    if c != .zero { put(x, y, c) }
+                    let p = SIMD2<Float>(Float(x) + 0.5, Float(y) + 0.5)
+                    let (color, coverage) = CpuBootBackdrop.sample(b, inst: i, clip: clip, p: p, matrix: filter,
+                                                                 srgbBlend: scene.srgbBlend)
+                    guard coverage > 0 else { continue }
+                    if depth == 0 {
+                        surface.replace(x, y, color: color, coverage: coverage)
+                    } else {
+                        let layer = layers[depth - 1]
+                        let index = slot(x, y)
+                        let src = f16x4(color * coverage, scene.half)
+                        layer.px[index] = f16x4(src + layer.px[index] * (1 - coverage), scene.half)
+                    }
                 }
             }
         }
 
-        mutating func drawImage(_ i: RenderInstance, _ r: (UInt32, UInt32, UInt32, UInt32), _ clip: CpuBootShade.Clip) {
-            let pageIdx = Int(i.params.x)
-            guard pageIdx >= 0 && pageIdx < scene.images.count else { return }
-            let page = scene.images[pageIdx]
-            computeSegments(r, solid: nil, clip: clip)
+        /// Draw the leaf directly into its parent, using the intersection of
+        /// both clips and the product of all hole masks for source coverage.
+        mutating func drawInlineCutout(_ draw: InlineCutoutDraw, _ r: (UInt32, UInt32, UInt32, UInt32)) {
+            let begin = scene.instances[Int(draw.layerInstance)]
+            let leaf = scene.instances[Int(draw.leafInstance)]
+            let outer = CpuBootShade.Clip.ofStops(begin, scene.fadeStops)
+            let leafClip = leaf.clip == NO_CLIP && leaf.fade == .zero
+                ? nil : CpuBootShade.Clip.ofStops(leaf, scene.fadeStops)
+            let page = Int(draw.imagePage)
+            guard !draw.leafIsImage || scene.images.indices.contains(page) else { return }
+            computeSegments(r, solid: nil, clip: outer)
             var k = 0
             for y in r.1..<r.3 {
                 let py = Float(y) + 0.5
                 while segs[k].y1 <= y { k += 1 }
                 let seg = segs[k]
-                let whole = seg.whole
                 for runIdx in 0..<seg.vis.len {
                     let (va, vb) = seg.vis.runs[runIdx]
                     for x in va..<vb {
                         let p = SIMD2<Float>(Float(x) + 0.5, py)
-                        let c = CpuBootShade.image(i, page: page, p: p, srgbBlend: scene.srgbBlend)
+                        var coverage: Float = 1
+                        for n in 0..<Int(draw.holeCount) { coverage *= holeAlpha(p, draw.holes[n]) }
+                        if coverage <= 0 { continue }
+                        let c = draw.leafIsImage
+                            ? CpuBootShade.image(leaf, page: scene.images[page], p: p, srgbBlend: scene.srgbBlend)
+                            : CpuBootShade.boxes(leaf, kind: 0, p: p)
                         if c == .zero { continue }
-                        let a = (p.x >= whole.0 && p.x <= whole.1) ? 1.0 : clip.alpha(p)
+                        let oa = p.x >= seg.whole.0 && p.x <= seg.whole.1 ? 1 : outer.alpha(p)
+                        let a = oa * (leafClip?.alpha(p) ?? 1) * coverage
                         stats.shadedPx += 1
-                        put(x, y, c * a)
+                        if a > 0 { put(x, y, c * a) }
                     }
                 }
+            }
+        }
+
+        mutating func drawImage(_ i: RenderInstance, _ r: (UInt32, UInt32, UInt32, UInt32), _ clip: CpuBootShade.Clip) {
+            guard i.params.x >= 0, i.params.x < Float(scene.images.count),
+                  let prepared = CpuBootPreparedImage(i, page: scene.images[Int(i.params.x)],
+                                                      srgbBlend: scene.srgbBlend) else { return }
+            computeSegments(r, solid: prepared.interior, clip: clip)
+            let direct = depth == 0 && !surface.linear ? prepared.directOffset : nil
+            var k = 0
+            for y in r.1..<r.3 {
+                while segs[k].y1 <= y { k += 1 }
+                let seg = segs[k]
+                guard let row = prepared.prepareRow(y) else { continue }
+                for runIdx in 0..<seg.vis.len {
+                    let (va, vb) = seg.vis.runs[runIdx]
+                    let start = min(vb, max(va, seg.solid.0))
+                    let end = max(start, min(vb, seg.solid.1))
+                    drawImageEdge(prepared, row, y, va..<start, seg.whole, clip)
+                    if start < end {
+                        if let direct {
+                            let offset = surface.at(start, y)
+                            precondition(offset + Int(end - start) * 4 <= surface.len)
+                            let counts = prepared.blit(start, end, y: y, offset: direct, into: surface.base + offset)
+                            stats.spanPx += counts.opaque
+                            stats.shadedPx += counts.shaded
+                        } else {
+                            for x in start..<end {
+                                let c = prepared.sample(row, at: Float(x) + 0.5, interior: true)
+                                if c == .zero { continue }
+                                stats.shadedPx += 1
+                                put(x, y, c)
+                            }
+                        }
+                    }
+                    drawImageEdge(prepared, row, y, end..<vb, seg.whole, clip)
+                }
+            }
+        }
+
+        @inline(__always)
+        mutating func drawImageEdge(_ prepared: CpuBootPreparedImage, _ row: CpuBootPreparedImage.Row,
+                                    _ y: UInt32, _ range: Range<UInt32>, _ whole: (Float, Float),
+                                    _ clip: CpuBootShade.Clip) {
+            for x in range {
+                let px = Float(x) + 0.5
+                let c = prepared.sample(row, at: px, interior: false)
+                if c == .zero { continue }
+                let alpha = px >= whole.0 && px <= whole.1 ? 1 : clip.alpha(SIMD2(px, row.y))
+                stats.shadedPx += 1
+                put(x, y, c * alpha)
             }
         }
     }
@@ -1347,8 +1907,16 @@ public enum CpuBootRaster {
         exec: any CpuBootExec,
         wide: any CpuBootExec
     ) -> CpuBootReport {
+        run(scene: scene, bins: bins, target: &target, tiles: tiles, exec: exec, wide: wide, cached: [:])
+    }
+
+    static func run(
+        scene: CpuBootScene, bins: CpuBootBin.Bins, target: inout CpuBootTarget, tiles: [UInt32],
+        exec: any CpuBootExec, wide: any CpuBootExec, cached: [CpuLayerRef: CpuLayerBitmap]
+    ) -> CpuBootReport {
         var report = CpuBootReport()
         report.threads = exec.threads
+        report.countLayers(bins)
         if tiles.isEmpty { return report }
 
         let linearTarget = !scene.srgbBlend
@@ -1375,7 +1943,7 @@ public enum CpuBootRaster {
         for (p, l) in bins.layers.enumerated() {
             guard let turn = l.turn, l.show == .render else { continue }
             // Nested turned layers prerender inside their enclosing turned layer's sub-scene.
-            if bins.layers.contains(where: { $0.turn != nil && $0.begin < l.begin && l.end < $0.end }) { continue }
+            if bins.layers.contains(where: { ($0.turn != nil || $0.cacheRef != nil) && $0.begin < l.begin && l.end < $0.end }) { continue }
             let b = bins.bounds[Int(l.end)]
             let shown = tiles.contains { t in
                 let tx = t % bins.cols
@@ -1403,7 +1971,7 @@ public enum CpuBootRaster {
                     moved.append(copy)
                 }
             }
-            let part = scene.part(instances: moved, size: (w, h))
+            let part = scene.part(instances: moved, size: (w, h), indexOffset: UInt32(startIdx))
             let partBins = CpuBootBin.Bins.build(for: part)
             var partTarget = CpuBootTarget(width: w, height: h)
             let allTiles = (0..<partBins.tileCount).map(UInt32.init)
@@ -1438,8 +2006,16 @@ public enum CpuBootRaster {
                 let rawPtr = pxBuf.baseAddress!
                 let surface = Surface(base: rawPtr, len: targetLen, stride: targetStride, linear: linearTarget)
                 let chunk = tiles.count > 512 ? 16 : 1
-                exec.run {
-                    var painter = TilePainter(scene: scene, bins: bins, surface: surface, blurred: doneBlurred, turned: doneTurned)
+                exec.runWithScratch { pool, slot in
+                    var painter = TilePainter(scene: scene, bins: bins, surface: surface, blurred: doneBlurred, turned: doneTurned, cached: cached)
+                    var scratch = pool?.take(slot) ?? WorkerScratch()
+                    painter.exchange(&scratch)
+                    defer {
+                        if let pool {
+                            painter.exchange(&scratch)
+                            pool.store(slot, scratch)
+                        }
+                    }
                     while true {
                         acc.lock.lock()
                         let at = acc.nextIndex

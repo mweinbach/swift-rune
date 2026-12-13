@@ -1,27 +1,18 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "RuneLinuxActivationToken.h"
+#include "RuneLinuxFlash.h"
 #include "../CSDL2/shim.h"
 #include <SDL2/SDL_syswm.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef SDL_VIDEO_DRIVER_WAYLAND
-#include <errno.h>
-#include <wayland-client.h>
-
-/* Protocol metadata generated from WaylandActivationProtocol.inc in LinuxNotificationWindow.c. */
-extern const struct wl_interface rune_xdg_activation_interface;
-extern const struct wl_interface rune_xdg_activation_token_interface;
-
-enum { ActivationDestroy = 0, ActivationGetToken = 1 };
-enum { TokenSetSerial = 0, TokenSetAppId = 1, TokenSetSurface = 2, TokenCommit = 3, TokenDestroy = 4 };
+#include "LinuxPopupWaylandInternal.h"
 
 struct RuneLinuxActivationToken {
-    struct wl_display *display;
-    struct wl_event_queue *queue;
-    struct wl_proxy *activation;
-    struct wl_proxy *token;
-    char *value;
-    int done;
+    RuneLinuxFlash *wire;
+    uint32_t window_id, global;
+    char *app_id;
+    bool binding;
 };
 
 static int wayland_info(uint32_t window_id, SDL_SysWMinfo *info) {
@@ -32,27 +23,31 @@ static int wayland_info(uint32_t window_id, SDL_SysWMinfo *info) {
            info->info.wl.display && info->info.wl.surface;
 }
 
-static void global(void *data, struct wl_registry *registry, uint32_t name,
-                   const char *interface, uint32_t version) {
-    struct wl_proxy **activation = data;
-    if (!*activation && version && strcmp(interface, rune_xdg_activation_interface.name) == 0)
-        *activation = wl_registry_bind(registry, name, &rune_xdg_activation_interface, 1);
+// The popup input observer is present even with no open popups. Borrow
+// this window's registry and seat for the duration of one request only.
+static RuneLinuxPopupGroup *input_group(uint32_t window_id) {
+    SDL_Window *window = SDL_GetWindowFromID(window_id);
+    if (!window) return NULL;
+    RuneLinuxPopupGroup *group = SDL_GetWindowData(window, RUNE_WAYLAND_INPUT_GROUP);
+    if (!group || !group->wayland || group->disconnected || group->window != window ||
+        group->id != window_id || !group->wl) return NULL;
+    struct PopupWaylandGroup *wl = group->wl;
+    if (wl_display_get_error(wl->display) ||
+        wl_display_dispatch_queue_pending(wl->display, wl->queue) < 0) return NULL;
+    return group;
 }
 
-static void removed(void *data, struct wl_registry *registry, uint32_t name) {
-    (void)data; (void)registry; (void)name;
+int rune_linux_activation_input(uint32_t window_id, uint32_t *seat, uint32_t *serial, uint32_t *surface) {
+    RuneLinuxPopupGroup *group = input_group(window_id);
+    RuneLinuxSerialValue input = {0};
+    struct wl_surface *source = NULL;
+    if (!group || !group->wl->activation_name || !seat || !serial || !surface ||
+        !popup_wl_activation_input(group, &input, &source)) return 0;
+    *seat = input.seat;
+    *serial = input.serial;
+    *surface = popup_wl_id(source);
+    return 1;
 }
-
-static void token_done(void *data, struct wl_proxy *proxy, const char *token) {
-    (void)proxy;
-    struct RuneLinuxActivationToken *request = data;
-    if (request->done) return;
-    request->done = 1;
-    request->value = strdup(token ? token : "");
-}
-
-struct TokenListener { void (*done)(void *, struct wl_proxy *, const char *); };
-static const struct TokenListener token_listener = { token_done };
 
 int rune_linux_activation_token_supported(uint32_t window_id) {
     SDL_SysWMinfo info = {0};
@@ -61,88 +56,102 @@ int rune_linux_activation_token_supported(uint32_t window_id) {
 
 void rune_linux_activation_token_destroy(RuneLinuxActivationToken *request) {
     if (!request) return;
-    if (request->token) {
-        wl_proxy_marshal(request->token, TokenDestroy);
-        wl_proxy_destroy(request->token);
-    }
-    if (request->activation) {
-        wl_proxy_marshal(request->activation, ActivationDestroy);
-        wl_proxy_destroy(request->activation);
-    }
-    wl_display_flush(request->display);
-    if (request->queue) wl_event_queue_destroy(request->queue);
-    free(request->value);
+    rune_linux_flash_destroy(request->wire);
+    free(request->app_id);
     free(request);
 }
 
-RuneLinuxActivationToken *rune_linux_activation_token_request(uint32_t window_id, const char *app_id) {
-    SDL_SysWMinfo info = {0};
-    if (!wayland_info(window_id, &info)) return NULL;
-    struct wl_display *display = info.info.wl.display;
-    if (wl_display_get_error(display)) return NULL;
-    struct RuneLinuxActivationToken *request = calloc(1, sizeof *request);
-    if (!request) return NULL;
-    request->display = display;
-    request->queue = wl_display_create_queue(display);
-    if (!request->queue) { free(request); return NULL; }
-    /* Bind the global on a private queue so neither this roundtrip nor later polls dispatch
-     * SDL input (or another library's callbacks) reentrantly. */
-    struct wl_display *wrapper = wl_proxy_create_wrapper(display);
-    if (!wrapper) { rune_linux_activation_token_destroy(request); return NULL; }
-    wl_proxy_set_queue((struct wl_proxy *)wrapper, request->queue);
-    struct wl_registry *registry = wl_display_get_registry(wrapper);
-    wl_proxy_wrapper_destroy(wrapper);
-    if (registry) {
-        static const struct wl_registry_listener listener = { global, removed };
-        wl_registry_add_listener(registry, &listener, &request->activation);
-        wl_display_roundtrip_queue(display, request->queue);
-        wl_registry_destroy(registry);
-    }
-    if (!request->activation) { rune_linux_activation_token_destroy(request); return NULL; }
-
-    /* begin_token_request order: get_activation_token, [set_serial], set_surface, [set_app_id],
-     * commit, then a non-blocking flush. No input serial is tracked on the SDL host. */
-    request->token = wl_proxy_marshal_constructor(request->activation, ActivationGetToken,
-                                                  &rune_xdg_activation_token_interface, NULL);
-    if (!request->token) { rune_linux_activation_token_destroy(request); return NULL; }
-    wl_proxy_add_listener(request->token, (void (**)(void))&token_listener, request);
-    wl_proxy_marshal(request->token, TokenSetSurface, info.info.wl.surface);
-    if (app_id && *app_id) wl_proxy_marshal(request->token, TokenSetAppId, app_id);
-    wl_proxy_marshal(request->token, TokenCommit);
-    if (wl_display_flush(display) < 0 && errno != EAGAIN) {
-        rune_linux_activation_token_destroy(request);
+static RuneLinuxActivationToken *begin_request(uint32_t id, const char *app_id,
+                                               bool require_input, uint32_t seat, uint32_t serial) {
+    RuneLinuxPopupGroup *group = input_group(id);
+    RuneLinuxSerialValue input = {0};
+    struct wl_surface *source = NULL;
+    struct wl_seat *sender = group ? popup_wl_activation_input(group, &input, &source) : NULL;
+    if (require_input && (!sender || input.seat != seat || input.serial != serial))
         return NULL;
+    RuneLinuxActivationToken *request = calloc(1, sizeof *request);
+    if (!request) return NULL;
+    request->window_id = id;
+    if (group && group->wl->activation_name) {
+        struct PopupWaylandGroup *wl = group->wl;
+        request->global = wl->activation_name;
+        request->wire = rune_linux_activation_create(wl->display, sender ? source : wl->owner);
+        if (!rune_linux_activation_bind(request->wire, wl->registry, request->global) ||
+            !rune_linux_window_token(request->wire, input.serial, sender, app_id)) goto fail;
+    } else {
+        if (require_input || (group && group->wl->ready)) goto fail;
+        // A link opened while the window is still mapping can wait for
+        // discovery on its own queue within the link's existing budget.
+        request->wire = rune_linux_flash_create(id);
+        if (!rune_linux_flash_discover(request->wire)) goto fail;
+        request->binding = true;
+        if (app_id && *app_id && !(request->app_id = strdup(app_id))) goto fail;
     }
     return request;
+fail:
+    rune_linux_activation_token_destroy(request);
+    return NULL;
+}
+
+RuneLinuxActivationToken *rune_linux_activation_begin(uint32_t window_id, uint32_t seat, uint32_t serial,
+                                                       const char *app_id) {
+    return begin_request(window_id, app_id, true, seat, serial);
+}
+
+RuneLinuxActivationToken *rune_linux_activation_token_request(uint32_t window_id, const char *app_id) {
+    return begin_request(window_id, app_id, false, 0, 0);
+}
+
+int rune_linux_activation_send(uint32_t window_id, const char *token) {
+    if (!token || !*token) return -1;
+    RuneLinuxPopupGroup *group = input_group(window_id);
+    if (!group) return -1;
+    struct PopupWaylandGroup *wl = group->wl;
+    if (!wl->activation_name) return wl->ready ? -1 : 0;
+    RuneLinuxFlash *wire = rune_linux_activation_create(wl->display, wl->owner);
+    bool sent = rune_linux_activation_bind(wire, wl->registry, wl->activation_name) &&
+                rune_linux_window_activate(wire, token);
+    rune_linux_flash_destroy(wire);
+    return sent ? 1 : -1;
 }
 
 int rune_linux_activation_token_poll(RuneLinuxActivationToken *request, char **token) {
     if (token) *token = NULL;
     if (!request) return -1;
-    if (!request->done) {
-        if (wl_display_get_error(request->display)) return -1;
-        /* SDL reads the socket during its own event pump; only dispatch what is queued. */
-        if (wl_display_dispatch_queue_pending(request->display, request->queue) < 0) return -1;
+    const char *value = NULL;
+    int status = rune_linux_flash_poll(request->wire, &value);
+    if (status == RuneFlashToken && value) {
+        if (token && !(*token = strdup(value))) return -1;
+        return 1;
     }
-    if (!request->done) return 0;
-    if (token) {
-        *token = request->value;
-        request->value = NULL;
+    if (request->global) {
+        RuneLinuxPopupGroup *group = input_group(request->window_id);
+        if (!group || group->wl->activation_name != request->global) return -1;
     }
-    return 1;
+    if (status == RuneFlashBound && request->binding) {
+        request->binding = false;
+        return rune_linux_window_token(request->wire, 0, NULL, request->app_id) ? 0 : -1;
+    }
+    return status == RuneFlashWaiting ? 0 : -1;
 }
-
-void rune_linux_activation_token_free_string(char *token) { free(token); }
 
 #else
 int rune_linux_activation_token_supported(uint32_t window_id) { (void)window_id; return 0; }
+int rune_linux_activation_input(uint32_t id, uint32_t *seat, uint32_t *serial, uint32_t *surface) {
+    (void)id; (void)seat; (void)serial; (void)surface; return 0;
+}
+RuneLinuxActivationToken *rune_linux_activation_begin(uint32_t id, uint32_t seat,
+                                                       uint32_t serial, const char *app_id) {
+    (void)id; (void)seat; (void)serial; (void)app_id; return NULL;
+}
+int rune_linux_activation_send(uint32_t id, const char *token) { (void)id; (void)token; return -1; }
 RuneLinuxActivationToken *rune_linux_activation_token_request(uint32_t window_id, const char *app_id) {
     (void)window_id; (void)app_id; return NULL;
 }
 int rune_linux_activation_token_poll(RuneLinuxActivationToken *request, char **token) {
     (void)request; if (token) *token = NULL; return -1;
 }
-void rune_linux_activation_token_free_string(char *token) { free(token); }
 void rune_linux_activation_token_destroy(RuneLinuxActivationToken *request) { (void)request; }
 #endif
+void rune_linux_activation_token_free_string(char *token) { free(token); }
 #endif

@@ -145,12 +145,19 @@ struct Sync2921ImageMediaAudioTests {
         return true
     }
 
-    @Test("AudioOutput validates spec ranges and returns unsupported on non-Linux")
-    func specValidationAndUnsupported() {
-        #if !os(Linux)
+    @Test("AudioOutput validates spec ranges and identifies builds without a hardware driver")
+    func specValidationAndUnsupported() throws {
+        let previous = swapHeadlessAudioForThread(false)
+        defer { setHeadlessAudioForThread(previous) }
+        #if os(Linux) || (os(macOS) && canImport(CoreAudio) && canImport(AudioToolbox)) || (os(Windows) && canImport(CRuneMedia))
+        setHeadlessAudioForThread(true)
+        let output = try AudioOutput.open(.new(format: .i16, sampleRate: 48_000, channels: 2))
+        #expect(output.backend == .silent)
+        setHeadlessAudioForThread(false)
+        #else
         do {
             _ = try AudioOutput.open(AudioOutputSpec.new(format: .i16, sampleRate: 48_000, channels: 2))
-            Issue.record("expected AudioOutputError.unsupported on non-Linux")
+            Issue.record("expected AudioOutputError.unsupported without a hardware driver")
         } catch let err as AudioOutputError {
             #expect(err == .unsupported)
         } catch {
@@ -164,6 +171,12 @@ struct Sync2921ImageMediaAudioTests {
             AudioOutputSpec.new(format: .i16, sampleRate: 48_000, channels: 0),
             AudioOutputSpec.new(format: .i16, sampleRate: 48_000, channels: 9),
         ] {
+            do {
+                _ = try AudioOutput.open(badSpec)
+                Issue.record("expected invalidSpec before hardware access")
+            } catch AudioOutputError.invalidSpec {
+                // Validation runs before the driver can open a hardware stream.
+            }
             do {
                 _ = try AudioOutput.openSilent(badSpec)
                 Issue.record("expected invalidSpec")

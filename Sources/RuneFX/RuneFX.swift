@@ -211,7 +211,7 @@ public struct Heat: Sendable, Equatable {
     public func at(_ t: Float) -> Float {
         switch state {
         case .on(let since, let from):
-            let k = min(max(t - since, 0.0) / max(attack, 1e-3), 1.0)
+            let k = min(max((t - since) / max(attack, 1e-3), 0.0), 1.0)
             let inv = 1.0 - k
             let e = 1.0 - inv * inv * inv
             return from + (1.0 - from) * e

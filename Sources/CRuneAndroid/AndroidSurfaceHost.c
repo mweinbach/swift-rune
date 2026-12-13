@@ -1,5 +1,10 @@
 #if defined(__ANDROID__)
 #include "CRuneAndroid.h"
+#include "AndroidWarmContext.h"
+#include "AndroidFrameTarget.h"
+#include "AndroidFirstFrame.h"
+#include "AndroidKeyBase.h"
+#include <pthread.h>
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 #include <android/looper.h>
@@ -24,7 +29,6 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 
-extern EGLDisplay rune_android_shared_egl_display(void);
 extern void rune_android_attach_main_queue(ALooper *looper);
 
 struct RuneAndroidSurface {
@@ -35,8 +39,11 @@ struct RuneAndroidSurface {
     jobject assets_ref;
     AAssetManager *assets;
     jmethodID request_frame_method;
+    jfieldID frame_target_nanos;
+    jfieldID key_base;
     jmethodID close_requested_method;
     jmethodID keyboard_method;
+    jmethodID request_translucent_method;
     jmethodID attach_handle_method;
 
     // ANativeActivity-compatible shims for RuneText/RuneImages (Context) and AndroidSemanticBridge (View).
@@ -45,15 +52,18 @@ struct RuneAndroidSurface {
 
     ANativeWindow *window;
     EGLDisplay display;
+    RuneAndroidTakeContext take_prepared;
     EGLContext context;
     EGLSurface surface;
 
     RuneAndroidSurfaceCallbacks callbacks;
+    RuneAndroidFrameSwapped swapped;
     void *state;
     int attached;
     int bound_to_view;
     int visible;
     int presented;
+    RuneAndroidFirstFrame first_frame;
     int frame_requested;
     int32_t width;
     int32_t height;
@@ -121,6 +131,11 @@ static void release_surface_egl(RuneAndroidSurface *s) {
     s->surface = EGL_NO_SURFACE;
 }
 
+void rune_android_surface_prewarmer(void *surface, RuneAndroidTakeContext take) {
+    RuneAndroidSurface *s = surface;
+    if (s) s->take_prepared = take;
+}
+
 static int create_surface_egl(RuneAndroidSurface *s) {
     if (!s || !s->window) return 0;
     const EGLint attrs[] = {
@@ -132,7 +147,6 @@ static int create_surface_egl(RuneAndroidSurface *s) {
         EGL_ALPHA_SIZE, 8,
         EGL_NONE
     };
-    const EGLint context_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     const EGLDisplay previous_display = eglGetCurrentDisplay();
     const EGLContext previous_context = eglGetCurrentContext();
     const EGLSurface previous_draw = eglGetCurrentSurface(EGL_DRAW);
@@ -150,13 +164,9 @@ static int create_surface_egl(RuneAndroidSurface *s) {
         ANativeWindow_setBuffersGeometry(s->window, 0, 0, format) != 0) {
         goto failed;
     }
-    s->context = eglCreateContext(s->display, config, EGL_NO_CONTEXT, context_attrs);
-    s->surface = eglCreateWindowSurface(s->display, config, s->window, NULL);
-    if (s->context == EGL_NO_CONTEXT ||
-        s->surface == EGL_NO_SURFACE ||
-        !eglMakeCurrent(s->display, s->surface, s->surface, s->context)) {
-        goto failed;
-    }
+    if (!rune_android_attach_window_context(
+            s->display, config, s->window, &s->context, &s->surface, s->state,
+            s->take_prepared, s->callbacks.release_gpu)) goto failed;
     eglSwapInterval(s->display, 1);
     __android_log_print(ANDROID_LOG_INFO, "SwiftRune", "RuneSurfaceView GLES renderer: %s (%s)",
                         glGetString(GL_RENDERER), glGetString(GL_VERSION));
@@ -189,6 +199,10 @@ static void schedule_surface_gpu_poll(RuneAndroidSurface *s) {
     if (!s || s->gpu_fd < 0) return;
     struct itimerspec timer = {.it_value = {.tv_nsec = 4000000}};
     timerfd_settime(s->gpu_fd, 0, &timer, NULL);
+}
+
+void rune_android_surface_request_gpu_poll(void *surface) {
+    schedule_surface_gpu_poll(surface);
 }
 
 static int on_surface_wake(int fd, int events, void *data) {
@@ -347,12 +361,20 @@ static RuneAndroidSurface *allocate_surface_host(
     }
 
     // Look up each method clearing any NoSuchMethodError between calls so CheckJNI never aborts.
+    // Older or obfuscated View classes can omit this optional field and
+    // continue to render at the point of submission.
+    s->frame_target_nanos = (*env)->GetFieldID(env, view_cls, "frameTargetNanos", "J");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->frame_target_nanos = NULL; }
+    s->key_base = (*env)->GetFieldID(env, view_cls, "keyWithoutModifiers", "I");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->key_base = NULL; }
     s->request_frame_method = (*env)->GetMethodID(env, view_cls, "requestFrameFromNative", "()V");
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->request_frame_method = NULL; }
     s->close_requested_method = (*env)->GetMethodID(env, view_cls, "onRuneCloseRequested", "()V");
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->close_requested_method = NULL; }
     s->keyboard_method = (*env)->GetMethodID(env, view_cls, "setSoftKeyboardVisible", "(Z)V");
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->keyboard_method = NULL; }
+    s->request_translucent_method = (*env)->GetMethodID(env, view_cls, "requestSurfaceTranslucentFromNative", "()V");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->request_translucent_method = NULL; }
     s->attach_handle_method = (*env)->GetMethodID(env, view_cls, "attachNativeHandle", "(J)V");
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->attach_handle_method = NULL; }
     (*env)->DeleteLocalRef(env, view_cls);
@@ -367,6 +389,10 @@ static RuneAndroidSurface *allocate_surface_host(
     s->context_shim.env = env;
     s->context_shim.clazz = s->context_ref;
     s->context_shim.assetManager = s->assets;
+    rune_android_clipboard_init(vm, s->context_ref);
+    rune_android_documents_init(vm, s->context_ref);
+    rune_android_spell_init(vm, s->context_ref);
+    rune_android_credentials_init(vm, s->context_ref);
 
     s->semantics_shim.vm = vm;
     s->semantics_shim.env = env;
@@ -423,6 +449,13 @@ int32_t rune_android_surface_attach(
     void *state,
     RuneAndroidSurfaceCallbacks callbacks
 ) {
+    return rune_android_surface_attach_with_swap(raw, native_window, state, callbacks, NULL);
+}
+
+int32_t rune_android_surface_attach_with_swap(
+    void *raw, void *native_window, void *state,
+    RuneAndroidSurfaceCallbacks callbacks, RuneAndroidFrameSwapped swapped
+) {
     RuneAndroidSurface *s = raw;
     if (!s || !state || s->attached || s->wake_fd < 0) return -1;
     int writer = fcntl(s->wake_fd, F_DUPFD_CLOEXEC, 0);
@@ -430,6 +463,7 @@ int32_t rune_android_surface_attach(
 
     s->state = state;
     s->callbacks = callbacks;
+    s->swapped = swapped;
     s->attached = 1;
 
     if (native_window && native_window != s->window) {
@@ -483,6 +517,14 @@ void rune_android_surface_keyboard(void *raw, int32_t show) {
     JNIEnv *env = surface_env(s);
     if (!env || !s->view_ref || !s->keyboard_method) return;
     (*env)->CallVoidMethod(env, s->view_ref, s->keyboard_method, (jboolean)(show != 0));
+    clear_exception(env);
+}
+
+void rune_android_surface_request_translucent(void *raw) {
+    RuneAndroidSurface *s = raw;
+    JNIEnv *env = surface_env(s);
+    if (!env || !s->view_ref || !s->request_translucent_method) return;
+    (*env)->CallVoidMethod(env, s->view_ref, s->request_translucent_method);
     clear_exception(env);
 }
 
@@ -622,7 +664,8 @@ JNIEXPORT jboolean JNICALL Java_dev_rune_RuneSurfaceView_nativeOnSurfaceCreated(
     jobject java_surface
 ) {
     RuneAndroidSurface *s = surface_from_handle(env, thiz, handle);
-    if (!s || !java_surface) return JNI_FALSE;
+    if (!s || !s->attached || !s->state || !java_surface) return JNI_FALSE;
+    s->first_frame = (RuneAndroidFirstFrame){0};
     ANativeWindow *next = ANativeWindow_fromSurface(env, java_surface);
     if (!next) return JNI_FALSE;
 
@@ -663,6 +706,7 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnSurfaceChanged(
         ANativeWindow *next = ANativeWindow_fromSurface(env, java_surface);
         if (next) {
             if (s->window != next) {
+                s->first_frame = (RuneAndroidFirstFrame){0};
                 release_surface_egl(s);
                 if (s->window) ANativeWindow_release(s->window);
                 s->window = next;
@@ -673,6 +717,9 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnSurfaceChanged(
             }
         }
     }
+    s->first_frame.misses = 0;
+    if (s->width != width || s->height != height || !width || !height || s->density != density)
+        s->first_frame.presented = 0;
     s->width = width > 0 ? width : 0;
     s->height = height > 0 ? height : 0;
     int32_t next_dark = dark ? 1 : 0;
@@ -722,10 +769,11 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
     if (!s || !s->attached || !s->state || !s->visible || !s->window || !s->callbacks.frame) {
         return -1.0;
     }
-    if (s->surface == EGL_NO_SURFACE && !create_surface_egl(s)) {
-        return -1.0;
-    }
     s->frame_requested = 0;
+    if (s->surface == EGL_NO_SURFACE && !create_surface_egl(s)) {
+        s->first_frame.presented = 0;
+        return rune_android_first_retry(&s->first_frame);
+    }
 
     const EGLDisplay previous_display = eglGetCurrentDisplay();
     const EGLContext previous_context = eglGetCurrentContext();
@@ -739,10 +787,8 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
         EGLint error = eglGetError();
         __android_log_print(ANDROID_LOG_ERROR, "SwiftRune", "RuneSurfaceView could not bind EGL context (0x%x)", error);
         release_surface_egl(s);
-        if (error == EGL_CONTEXT_LOST && create_surface_egl(s)) {
-            return 0.0;
-        }
-        return -1.0;
+        s->first_frame.presented = 0;
+        return rune_android_first_retry(&s->first_frame);
     }
 
     EGLint w = 0;
@@ -757,7 +803,7 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
         if (switch_context && previous_context != EGL_NO_CONTEXT) {
             eglMakeCurrent(previous_display, previous_draw, previous_read, previous_context);
         }
-        return -1.0;
+        return rune_android_first_retry(&s->first_frame);
     }
 
     s->width = w;
@@ -765,7 +811,10 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
     s->density = sanitize_positive_density(density, 1.0f);
     s->dark = dark ? 1 : 0;
 
+    jlong target = s->frame_target_nanos ? (*env)->GetLongField(env, thiz, s->frame_target_nanos) : 0;
+    int64_t previous_target = rune_android_exchange_frame_target(target);
     double delay = s->callbacks.frame(s->state, w, h, s->density, s->dark);
+    rune_android_exchange_frame_target(previous_target);
     if (!isfinite(delay)) {
         if (switch_context && previous_context != EGL_NO_CONTEXT) {
             eglMakeCurrent(previous_display, previous_draw, previous_read, previous_context);
@@ -777,12 +826,11 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
         EGLint error = eglGetError();
         __android_log_print(ANDROID_LOG_ERROR, "SwiftRune", "RuneSurfaceView EGL swap failed (0x%x)", error);
         release_surface_egl(s);
-        if (error == EGL_CONTEXT_LOST && create_surface_egl(s)) {
-            return 0.0;
-        }
-        return -1.0;
+        s->first_frame.presented = 0;
+        return rune_android_first_retry(&s->first_frame);
     }
 
+    rune_android_first_success(&s->first_frame);
     if (!s->presented) {
         s->presented = 1;
         if (s->callbacks.presented) {
@@ -790,6 +838,7 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
         }
     }
 
+    if (s->swapped) s->swapped(s->state);
     if (s->callbacks.poll_gpu && s->callbacks.poll_gpu(s->state, 1)) {
         schedule_surface_gpu_poll(s);
     }
@@ -814,10 +863,20 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnMotion(
     jfloat x,
     jfloat y,
     jfloat hscroll,
-    jfloat vscroll
+    jfloat vscroll,
+    jint flags,
+    jint tool_type,
+    jfloat pressure,
+    jfloat tilt,
+    jfloat orientation,
+    jfloat major,
+    jfloat minor,
+    jlong time_ms
 ) {
     RuneAndroidSurface *s = surface_from_handle(env, thiz, handle);
     if (!s || !s->attached || !s->state || !s->callbacks.motion) return;
+    if (!isfinite(x) || !isfinite(y)) return;
+    if (action == 8 && (!isfinite(hscroll) || !isfinite(vscroll))) return;
     RuneAndroidMotion m = {
         .action = action,
         .id = pointer_id,
@@ -827,8 +886,12 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnMotion(
         .x = sanitize_finite_float(x, 0.0f),
         .y = sanitize_finite_float(y, 0.0f),
         .hscroll = sanitize_finite_float(hscroll, 0.0f),
-        .vscroll = sanitize_finite_float(vscroll, 0.0f)
+        .vscroll = sanitize_finite_float(vscroll, 0.0f),
+        .flags = flags, .tool_type = tool_type,
+        .pressure = pressure, .tilt = tilt, .orientation = orientation,
+        .major = major, .minor = minor, .time_ms = time_ms
     };
+    if (action == 8) rune_android_scroll_factors(&s->context_shim, &m);
     s->callbacks.motion(s->state, m);
     schedule_surface_text_idle(s);
 }
@@ -845,7 +908,11 @@ JNIEXPORT jboolean JNICALL Java_dev_rune_RuneSurfaceView_nativeOnKey(
 ) {
     RuneAndroidSurface *s = surface_from_handle(env, thiz, handle);
     if (!s || !s->attached || !s->state || !s->callbacks.key) return JNI_FALSE;
+    jint base = s->key_base ? (*env)->GetIntField(env, thiz, s->key_base) : 0;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); base = 0; }
+    uint32_t previous = rune_android_exchange_key_base((uint32_t)base);
     int32_t handled = s->callbacks.key(s->state, action, keycode, meta, repeat_count, (uint32_t)unicode_char);
+    rune_android_exchange_key_base(previous);
     if (handled) {
         schedule_surface_text_idle(s);
     }
@@ -872,6 +939,7 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnVisibilityChanged(
     RuneAndroidSurface *s = surface_from_handle(env, thiz, handle);
     if (!s) return;
     s->visible = visible ? 1 : 0;
+    if (s->visible) s->first_frame.misses = 0;
     if (s->attached && s->state && s->callbacks.visible) {
         s->callbacks.visible(s->state, s->visible);
     }
@@ -945,7 +1013,7 @@ static int register_surface_natives(JNIEnv *env, jobject view_obj) {
          (void *)Java_dev_rune_RuneSurfaceView_nativeOnSurfaceChanged},
         {"nativeOnSurfaceDestroyed", "(J)V", (void *)Java_dev_rune_RuneSurfaceView_nativeOnSurfaceDestroyed},
         {"nativeDrawFrame", "(JIIFZ)D", (void *)Java_dev_rune_RuneSurfaceView_nativeDrawFrame},
-        {"nativeOnMotion", "(JIIZIIFFFF)V", (void *)Java_dev_rune_RuneSurfaceView_nativeOnMotion},
+        {"nativeOnMotion", "(JIIZIIFFFFIIFFFFFJ)V", (void *)Java_dev_rune_RuneSurfaceView_nativeOnMotion},
         {"nativeOnKey", "(JIIIII)Z", (void *)Java_dev_rune_RuneSurfaceView_nativeOnKey},
         {"nativeOnFocusChanged", "(JZ)V", (void *)Java_dev_rune_RuneSurfaceView_nativeOnFocusChanged},
         {"nativeOnVisibilityChanged", "(JZ)V", (void *)Java_dev_rune_RuneSurfaceView_nativeOnVisibilityChanged},

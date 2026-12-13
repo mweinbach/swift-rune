@@ -10,12 +10,16 @@ public struct OdometerState: Sendable {
     public var cents: Int = 42
     public var tokens: UInt64 = 12_345
     public var store: RollingTextStore = RollingTextStore()
+    /// Embedded odometers follow the host theme unless a palette is specified.
+    public var dark: Bool?
 
     public init() {}
+
+    public init(dark: Bool?) { self.dark = dark }
 }
 
 public func odometerView(_ s: OdometerState, _ cx: inout Cx<OdometerState>) -> El<OdometerState> {
-    let k = Kit.neutral(dark: cx.systemDark)
+    let k = Kit.neutral(dark: s.dark ?? cx.systemDark)
     let c = k.c
     let big = TextStyle(size: 28, weight: 600).mono()
 
@@ -163,10 +167,15 @@ private func formatOdometerTokens(_ n: UInt64) -> String {
 @main
 public enum RuneOdometerApp {
     public static func makeSpec() -> AppSpec<OdometerState> {
+        makeSpec(dark: true)
+    }
+
+    /// The upstream demo uses a fixed dark palette. Pass nil to follow the system.
+    public static func makeSpec(dark: Bool?) -> AppSpec<OdometerState> {
         AppSpec(
             title: "Odometer",
             size: Vec2(420, 360),
-            state: OdometerState(),
+            state: OdometerState(dark: dark),
             view: odometerView
         )
     }

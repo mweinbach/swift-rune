@@ -123,6 +123,31 @@ struct PortableGLRendererTests {
         #expect(requested == loaded)
     }
 
+    @Test func alternatingReferenceAndFrameShadersPreservesImagePageFormats() throws {
+        let pages = [RGBA8Atlas(width: 1, height: 1, texels: [127, 60, 205, 255]),
+                     RGBA8Atlas(width: 1, height: 1, texels: [68, 169, 193, 255])]
+        let clip = SIMD4<Float>(0, 0, 8, 4)
+        let primitives = pages.indices.map { index in
+            Primitive.image(rect: SIMD4(Float(index * 4), 0, 4, 4), uv: SIMD4(0, 0, 1, 1),
+                            clip: clip, page: index, flags: IMAGE_FLAG_OPAQUE)
+        }
+        let instances = primitives.map {
+            RenderInstance(rect: $0.rect, fill: $0.fill, params: $0.params, uv: $0.uv, clip: clip)
+        }
+        try withTestGLTarget { renderer, capture in
+            for blend in [true, false, true] {
+                let frame = RenderFrame(width: 8, height: 4, srgbBlend: blend,
+                                        imagePages: pages, instances: instances)
+                let scene = RefScene(width: 8, height: 4, srgbBlend: blend,
+                                     imagePages: pages, primitives: primitives)
+                try assertMatches(scene, rendered: capture(8, 4) { try renderer.draw(frame) })
+                var reference = scene
+                reference.srgbBlend = false
+                try assertMatches(reference, rendered: capture(8, 4) { try renderer.draw(reference) })
+            }
+        }
+    }
+
     @Test("Primitive batches, atlas changes, blend modes and drawable resize")
     func primitivesAndResize() throws {
         try withTestGLRenderer { _, render in

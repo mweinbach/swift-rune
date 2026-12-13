@@ -33,17 +33,17 @@ public struct Trak: Equatable, Sendable {
             let faceOffset: Int
             if readUInt32BE(bytes, at: 0) == 0x74746366 /* 'ttcf' */ {
                 guard bytes.count >= 16 else { return nil }
-                let numFonts = Int(readUInt32BE(bytes, at: 8))
-                guard index < numFonts, 12 + index * 4 + 4 <= bytes.count else { return nil }
-                faceOffset = Int(readUInt32BE(bytes, at: 12 + index * 4))
+                let numFonts = Int(clamping: readUInt32BE(bytes, at: 8))
+                guard index < numFonts, index < (bytes.count - 12) / 4 else { return nil }
+                faceOffset = Int(clamping: readUInt32BE(bytes, at: 12 + index * 4))
             } else {
                 guard index == 0 else { return nil }
                 faceOffset = 0
             }
 
-            guard faceOffset >= 0, faceOffset + 12 <= bytes.count else { return nil }
+            guard faceOffset <= bytes.count - 12 else { return nil }
             let numTables = Int(readUInt16BE(bytes, at: faceOffset + 4))
-            guard faceOffset + 12 + numTables * 16 <= bytes.count else { return nil }
+            guard numTables <= (bytes.count - faceOffset - 12) / 16 else { return nil }
 
             var headOffset: Int?
             var headLength = 0
@@ -53,8 +53,8 @@ public struct Trak: Equatable, Sendable {
             for i in 0..<numTables {
                 let rec = faceOffset + 12 + i * 16
                 let tag = readUInt32BE(bytes, at: rec)
-                let off = Int(readUInt32BE(bytes, at: rec + 8))
-                let len = Int(readUInt32BE(bytes, at: rec + 12))
+                let off = Int(clamping: readUInt32BE(bytes, at: rec + 8))
+                let len = Int(clamping: readUInt32BE(bytes, at: rec + 12))
                 if tag == 0x68656164 /* 'head' */ {
                     headOffset = off
                     headLength = len
@@ -64,12 +64,13 @@ public struct Trak: Equatable, Sendable {
                 }
             }
 
-            guard let hOff = headOffset, headLength >= 20, hOff + 20 <= bytes.count,
-                  let tOff = trakOffset, trakLength > 0, tOff + trakLength <= bytes.count else {
+            guard let hOff = headOffset, headLength >= 20, hOff <= bytes.count - 20,
+                  let tOff = trakOffset, trakLength > 0, tOff < bytes.count, trakLength <= bytes.count - tOff else {
                 return nil
             }
             let upem = readUInt16BE(bytes, at: hOff + 18)
-            return parse(data.subdata(in: tOff..<(tOff + trakLength)), unitsPerEm: upem)
+            let start = data.startIndex + tOff
+            return parse(data[start..<(start + trakLength)], unitsPerEm: upem)
         }
     }
 
@@ -86,7 +87,7 @@ public struct Trak: Equatable, Sendable {
             }
             let nTracks = Int(readUInt16BE(b, at: horizOffset))
             let nSizes = Int(readUInt16BE(b, at: horizOffset + 2))
-            let sizeTableOffset = Int(readUInt32BE(b, at: horizOffset + 4))
+            let sizeTableOffset = Int(clamping: readUInt32BE(b, at: horizOffset + 4))
             guard nTracks > 0, nSizes > 0 else { return nil }
             let (tracksEnd, tracksEndOF) = horizOffset.addingReportingOverflow(8)
             let (tableBytes, tableOF) = nTracks.multipliedReportingOverflow(by: 8)
@@ -174,6 +175,20 @@ public struct Trak: Equatable, Sendable {
         return sizes[sizes.count - 1].units
     }
 
+    /// Native engines with tracking disabled need the desired spacing itself.
+    /// Opsz selects a point-size entry independently of device scale. Inline
+    /// fonts follow the same ratio as the main style.
+    static func points(size: Float, style: TextStyle) -> Float {
+        guard case let .fixed(points) = style.opticalSize, points.isFinite,
+              points > 0, style.size > 0 else { return size }
+        return abs(size - style.size) <= style.size * 1e-6 ? points : points * size / style.size
+    }
+
+    func desiredPx(pixelSize: Float, points: Float) -> Float {
+        guard unitsPerEm > 0, pixelSize > 0 else { return 0 }
+        return units(at: points).rounded(.towardZero) * pixelSize / unitsPerEm
+    }
+
     /// Extra per-glyph tracking adjustment in device pixels (`rune::text::trak::Trak::spacing`).
     /// Moves CoreText-compatible tracking from `pixelSize` to `pointSize` when `enabled`, or strips it when disabled.
     public func spacing(pixelSize: Float, pointSize: Float, enabled: Bool) -> Float {
@@ -215,6 +230,9 @@ public final class TrakCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: [Key: Trak?] = [:]
+    private let lease = TextMemory.fonts.track(0)
+    private var curves = 0
+    var heapBytes: Int { Int(lease.bytes) }
 
     public init() {}
 
@@ -229,10 +247,18 @@ public final class TrakCache: @unchecked Sendable {
 
         let parsed = Trak.ofSFNT(data, index: index)
         lock.lock()
-        if entries.count >= 256 && entries[key] == nil {
-            entries.removeAll(keepingCapacity: true)
+        // Another reader can have published the table while we parsed.
+        if let hit = entries[key] {
+            lock.unlock()
+            return hit
         }
-        entries[key] = parsed
+        if entries.count >= 256 {
+            entries.removeAll(keepingCapacity: true)
+            curves = 0
+        }
+        entries[key] = .some(parsed)
+        if let parsed { curves += TextMemory.arrayBytes(parsed.sizes) }
+        lease.set(Int64(TextLayoutLease.mapBytes(entries) + curves))
         lock.unlock()
         return parsed
     }
@@ -242,6 +268,8 @@ public final class TrakCache: @unchecked Sendable {
         lock.lock()
         if entries.count > 64 {
             entries.removeAll(keepingCapacity: false)
+            curves = 0
+            lease.set(0)
         }
         lock.unlock()
     }

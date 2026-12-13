@@ -4,8 +4,7 @@
 // - 2ba27b264: `crates/rune-text/src/icon/anim/tests.rs` (controlled playback) and
 //   `crates/rune/src/runtime/tests/icon_playback.rs` (El::icon_playback / live_icon_progress).
 //
-// Swift has no forward-probe frame cache (`SlotEntry::next`), so upstream assertions on cached
-// probe rasterization counts are adapted to pixel/state/UV assertions.
+// AnimatedIconProbeParityTests covers the forward-probe rasterization counts and byte budget.
 
 import Foundation
 import XCTest

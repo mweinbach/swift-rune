@@ -446,7 +446,8 @@ struct ElInc3ParityTests {
             var open = false
             var selected = 1
         }
-        let rt = Runtime<S>(state: S(), viewport: Vec2(300, 240), pixelScale: 1.0) { s, _ -> El<S> in
+        let rt = Runtime<S>(state: S(), viewport: Vec2(300, 240), pixelScale: 1.0) { s, cx -> El<S> in
+            cx.focusIntoPopovers(true)
             var root: El<S> = col().size(300, 240)
                 .child(el().key("before").size(40, 20).focusable().role(.button).onClick { s, _ in s.open = true })
                 .child(
@@ -459,7 +460,7 @@ struct ElInc3ParityTests {
                 .child(el().key("after").size(40, 20).focusable().role(.button))
             if s.open {
                 root = root.child(
-                    el().key("popover").size(60, 40).focusReturn("before")
+                    el().key("popover").size(60, 40).role(.dialog).focusReturn("before")
                         .anchored("before", side: .bottom)
                         .child(el().key("opt").size(50, 20).focusable().autofocus())
                 )
@@ -476,10 +477,11 @@ struct ElInc3ParityTests {
         _ = rt.keyDown(KeyEvent(key: .tab, mods: Mods(shift: true)), at: 0.0); rt.frame(at: 0.0)
         #expect(Self.focusedKey(in: rt) == "item-1", "Shift+Tab re-enters focusGroup on itemSelected member")
 
-        // Open anchored popover with autofocus + focusReturn("before"); closing returns focus to "before"
+        // A keyboard-opened popover takes focus from its return trigger.
+        _ = rt.keyDown(KeyEvent(key: .tab, mods: Mods(shift: true)), at: 0.0)
+        rt.frame(at: 0.0)
+        #expect(Self.focusedKey(in: rt) == "before")
         rt.update(at: 0.0) { s, _ in s.open = true }
-        // Blur current focus so autofocus inside popover applies cleanly
-        rt.update(at: 0.0) { _, tx in tx.blur() }
         rt.frame(at: 0.0)
         #expect(Self.focusedKey(in: rt) == "opt")
         rt.update(at: 0.0) { s, _ in s.open = false }

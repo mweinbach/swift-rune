@@ -72,10 +72,14 @@ struct CpuBootRecordFormatTests {
 
     @Test("A custom oversized glyph remains readable in the older Swift layout")
     func oversizedMask() throws {
-        let width = GlyphAtlas.atlasSize + 1
+        try oversizedMask(width: GlyphAtlas.atlasSize + 1)
+        try oversizedMask(width: 16_385)
+    }
+
+    private func oversizedMask(width: Int) throws {
         let glyph = RenderInstance(rect: SIMD4(0, 0, Float(width), 1), params: SIMD4(0, KIND_GLYPH, 0, 1))
         let scene = CpuBootScene(instances: [glyph], glyphPages: [Array(repeating: 255, count: width)],
-                                 glyphPageWidth: width, glyphPageHeight: 1, size: (width, 1))
+                                 glyphPageWidth: width, glyphPageHeight: 1, size: (min(width, 16_384), 1))
         #expect(throws: (any Error).self) { try CpuBootRecord.encodeForReplay(scene) }
         let restored = try #require(CpuBootRecord.decode(CpuBootRecord.encode(scene)))
         #expect(restored.glyphPageWidth == width && restored.glyphPages == scene.glyphPages)

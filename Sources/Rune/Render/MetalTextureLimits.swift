@@ -64,10 +64,10 @@ enum MetalTextureLimits {
 
     static func validateImage(_ image: RGBA8Atlas, resource: String, on device: MTLDevice, allowsEmptyPage: Bool = false) throws(MetalTextureSizeError) {
         try validate(width: image.width, height: image.height, resource: resource, on: device)
-        if allowsEmptyPage && image.texels.isEmpty { return }
+        if allowsEmptyPage && image.texelCount == 0 { return }
         let expected = image.width * image.height * 4
-        guard image.texels.count == expected else {
-            throw .byteCount(resource: resource, expected: expected, actual: image.texels.count)
+        guard image.texelCount == expected else {
+            throw .byteCount(resource: resource, expected: expected, actual: image.texelCount)
         }
     }
 }

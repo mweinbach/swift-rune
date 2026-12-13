@@ -23,7 +23,7 @@ struct NativePaintTraits: OptionSet {
     init<State>(_ el: borrowing El<State>, inScrollViewport: Bool = false) {
         var traits = Self()
         if el.stickyConfig?.edge != nil { traits.insert(.sticky) }
-        if el.anchor != nil || el.isModal { traits.insert(.anchoredOrModal) }
+        if el.anchor != nil || el.isModal || el.portalMeta != nil { traits.insert(.anchoredOrModal) }
         if el.isDissolve { traits.insert(.dissolve) }
         if el.isRaised { traits.insert(.raised) }
         if el.groupOpacity != nil { traits.insert(.groupOpacity) }
@@ -43,7 +43,7 @@ extension El {
     /// These nodes have ordinary box or single-line ink. Input and accessibility
     /// modifiers are preserved in the painted record and do not expand its ink.
     fileprivate var allowsOffscreenGeometry: Bool {
-        guard hasOnlyCulledPaintExtras, !isRaised, !isModal, !isDissolve,
+        guard hasOnlyCulledPaintExtras, textPaintBleedPt == 0, !isRaised, !isModal, !isDissolve,
               anchor == nil, flightId == nil, !isolatedLayer,
               scale == Vec2(1, 1), rotate == 0, offset == .zero, blur == 0,
               layout.scrollAxes.isEmpty, !layout.clipOverflow, clipRadius == nil,
@@ -52,6 +52,7 @@ extension El {
               !hasEditLens, role != .textInput, !isSecure, !focusable, a11yRange == nil,
               liveBindings.isEmpty, liveText == nil, loopingSpec == nil,
               groupOpacity == nil, pressScaleFactor == nil, virtualEstimate == nil,
+              _cold?.groupScale == nil, _cold?.hoverScale == nil, !usesGroupPaint, _cold?.hoverRadius == nil,
               growthSpec == nil, foldGlideSpec == nil, layoutAnim?.travel != .screen,
               iconPayload == nil, imagePayload == nil, pixelsPayload == nil,
               terminalGridPayload == nil, surfacePayload == nil,
@@ -59,7 +60,7 @@ extension El {
               advanceInRun == nil, pillChips.isEmpty, focusWithinRing == nil
         else { return false }
         if let stickyConfig {
-            guard case .left = stickyConfig.edge, stickyConfig.shadows.isEmpty,
+            guard stickyConfig.horizontal != nil, stickyConfig.vertical == nil, stickyConfig.shadows.isEmpty,
                   stickyConfig.fade == nil, stickyConfig.reveal == nil else { return false }
         }
         guard plainText != nil || richSpans != nil else { return true }
@@ -242,7 +243,8 @@ extension Runtime {
         // A flat adjacency buffer avoids allocating a separate array for every row and cell.
         // Links use the presented parent: an exiting or reparented node can become a scene root.
         // Sort compact presentation indices before converting them to mounted or exit slots.
-        let needsSort = tree.hasSticky || hasZOrder
+        let hasExitSlots = !tree.exits.isEmpty && !exitPaintSlots.isEmpty
+        let needsSort = tree.hasSticky || hasZOrder || hasExitSlots
         let slotCount = flatNodes.count + tree.exits.count
         var offsets = [Int](repeating: 0, count: slotCount + 1)
         let coversMountedTree = fromMountedScene && tree.exits.isEmpty && tree.order.count == flatNodes.count
@@ -285,7 +287,10 @@ extension Runtime {
             func before(_ a: Int, _ b: Int) -> Bool {
                 let lhs = identities[a], rhs = identities[b]
                 if lhs.zOrder != rhs.zOrder { return lhs.zOrder < rhs.zOrder }
-                return sticky && rank(lhs.traits) < rank(rhs.traits)
+                if sticky && rank(lhs.traits) != rank(rhs.traits) {
+                    return rank(lhs.traits) < rank(rhs.traits)
+                }
+                return hasExitSlots && exitPaintRank(lhs.id) < exitPaintRank(rhs.id)
             }
             tree.roots.sort(by: before)
             for parent in 0..<slotCount {

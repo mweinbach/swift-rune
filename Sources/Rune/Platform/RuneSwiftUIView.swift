@@ -14,6 +14,25 @@ public struct RuneView<State>: View {
 
     private let source: Source
     private let onUpdate: (@MainActor (Runtime<State>) -> Void)?
+    #if !os(macOS)
+    private var handle: RuneViewHandle?
+
+    public init(
+        _ app: App<State>, handle: RuneViewHandle,
+        onUpdate: (@MainActor (Runtime<State>) -> Void)? = nil
+    ) {
+        self.init(app, onUpdate: onUpdate)
+        self.handle = handle
+    }
+
+    public init(
+        _ spec: AppSpec<State>, handle: RuneViewHandle,
+        onUpdate: (@MainActor (Runtime<State>) -> Void)? = nil
+    ) {
+        self.init(spec, onUpdate: onUpdate)
+        self.handle = handle
+    }
+    #endif
 
     public init(
         _ spec: AppSpec<State>,
@@ -46,7 +65,7 @@ public struct RuneView<State>: View {
         #if os(macOS)
         RuneMacRepresentable(source: source, onUpdate: onUpdate)
         #else
-        RuneUIKitRepresentable(source: source, onUpdate: onUpdate)
+        RuneUIKitRepresentable(source: source, onUpdate: onUpdate, handle: handle)
         #endif
     }
 
@@ -89,8 +108,24 @@ public struct RuneView<State>: View {
         let source: Source
         let onUpdate: (@MainActor (Runtime<State>) -> Void)?
 
+        let handle: RuneViewHandle?
+
+        @MainActor
         final class Coordinator {
             var controller: RuneIOSViewController<State>?
+            private var handle: RuneViewHandle?
+
+            func connect(_ next: RuneViewHandle?) {
+                guard let view = controller?.runeView, handle !== next else { return }
+                handle?.detach(view)
+                next?.attach(view)
+                handle = next
+            }
+        }
+
+        static func dismantleUIViewController(_ controller: UIViewController, coordinator: Coordinator) {
+            coordinator.connect(nil)
+            coordinator.controller = nil
         }
 
         func makeCoordinator() -> Coordinator { Coordinator() }
@@ -103,6 +138,7 @@ public struct RuneView<State>: View {
                 case .app(let app): controller = try IOSApp.makeViewController(app)
                 }
                 context.coordinator.controller = controller
+                context.coordinator.connect(handle)
                 return controller
             } catch {
                 RuneStandardIO.error("RuneView failed to initialize UIKit host: \(error)\n")
@@ -112,6 +148,7 @@ public struct RuneView<State>: View {
 
         func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
             guard let controller = context.coordinator.controller ?? (uiViewController as? RuneIOSViewController<State>) else { return }
+            context.coordinator.connect(handle)
             if let onUpdate {
                 onUpdate(controller.runeView.runtime)
                 controller.runeView.renderTick()

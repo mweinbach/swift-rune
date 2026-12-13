@@ -612,7 +612,11 @@ public enum RuneGlassPanelApp {
         arguments: [String] = Array(CommandLine.arguments.dropFirst()),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> App<GlassPanelState> {
-        let isHeadless = ToolingArgs.parse(arguments).isHeadlessRequested || arguments.contains("--headless")
+        let parsed = ToolingArgs.parse(arguments)
+        let isHeadless = parsed.isHeadlessRequested || arguments.contains("--headless")
+        // The named upstream window is the 1 pt windowless host. A plain Swift
+        // capture and the four preview scenes show the full composition.
+        let preview = isHeadless && (parsed.windowName != "panel" || parsed.sceneName != nil)
         let origin = GlassPanelConfig.defaultPlacementOrigin(environment: environment)
         let dockSize = GlassPanelConfig.dockWindowSize
         let homeX = origin.0 + GlassPanelConfig.dockRect.x - GlassPanelConfig.margin
@@ -620,11 +624,11 @@ public enum RuneGlassPanelApp {
 
         var app = App<GlassPanelState>(
             "Glass panel",
-            size: isHeadless ? GlassPanelConfig.flightWindow : Vec2(1, 1),
-            init: { GlassPanelState(role: .flight, headlessPreview: isHeadless) },
+            size: preview ? GlassPanelConfig.flightWindow : Vec2(1, 1),
+            init: { GlassPanelState(role: preview ? .flight : .backdrop, headlessPreview: preview) },
             view: view
         )
-        .windowless(!isHeadless)
+        .windowless(!preview)
         .accessory(true)
         .args(arguments)
         .scene("asking") { s, _ in
@@ -718,6 +722,14 @@ public enum RuneGlassPanelApp {
 
     @MainActor
     public static func main() throws {
-        try RuneApp.run(makeApp())
+        let args = Array(CommandLine.arguments.dropFirst())
+        let parsed = ToolingArgs.parse(args)
+        let app = makeApp(arguments: args)
+        if parsed.windowName == "panel" || parsed.listWindows {
+            try RuneMultiWindow.runWindows([AppWindowSpec.fromApp("panel", app).boxed()],
+                                           options: RunOptions(accessory: true), arguments: args)
+        } else {
+            try RuneApp.run(app, arguments: args)
+        }
     }
 }

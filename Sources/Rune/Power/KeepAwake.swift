@@ -291,9 +291,28 @@ private final class KeepAwakeBackendRegistry: @unchecked Sendable {
 /// Why acquiring a platform keep-awake hold failed. Failures are soft: the controller settles in
 /// ``KeepAwake/State/shownIdle(requested:)`` and logs once.
 public struct KeepAwakeError: Error, Sendable, Equatable, CustomStringConvertible {
+    public enum Kind: Sendable, Equatable { case unsupported, failed }
+
+    public let kind: Kind
     public var message: String
-    public init(_ message: String) { self.message = message }
     public var description: String { message }
+
+    public init(_ message: String) {
+        self.init(kind: .failed, message: message)
+    }
+
+    private init(kind: Kind, message: String) {
+        self.kind = kind
+        self.message = message
+    }
+
+    public static func unsupported(_ reason: String) -> Self {
+        Self(kind: .unsupported, message: "keep_awake unsupported: \(reason)")
+    }
+
+    public static func failed(_ reason: String) -> Self {
+        Self(kind: .failed, message: "keep_awake failed: \(reason)")
+    }
 }
 
 /// What the window can offer the backend when a hold is acquired.

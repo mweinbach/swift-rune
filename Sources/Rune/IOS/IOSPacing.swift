@@ -23,8 +23,8 @@ public struct IOSInstant: Sendable, Hashable, Comparable, CustomStringConvertibl
 
     public init(seconds: Double) { self.sinceOrigin = .seconds(seconds) }
 
-    /// The current monotonic time (`ProcessInfo.systemUptime`, the `CACurrentMediaTime` clock).
-    public static func now() -> IOSInstant { IOSInstant(seconds: ProcessInfo.processInfo.systemUptime) }
+    /// Read the same monotonic clock as the host's frame pipeline.
+    public static func now() -> IOSInstant { IOSInstant(.nanoseconds(RuneExecutionContext.uptimeNanoseconds)) }
 
     public static func < (lhs: IOSInstant, rhs: IOSInstant) -> Bool { lhs.sinceOrigin < rhs.sinceOrigin }
     public static func + (lhs: IOSInstant, rhs: Duration) -> IOSInstant { IOSInstant(lhs.sinceOrigin + rhs) }
@@ -92,10 +92,44 @@ public enum IOSPacing {
     }
 }
 
+/// Which native frame deadline elapsed before the fallback timer took over.
+public enum IOSWatchdogReason: String, Sendable, Hashable, CustomStringConvertible {
+    case initialStart = "initial_start"
+    case postForeground = "post_foreground"
+    public var description: String { rawValue }
+}
+
+public struct IOSWatchdogReport: Sendable, Equatable {
+    public let reason: IOSWatchdogReason
+    public let attempt: AttemptToken
+    public let timeout: Duration
+    public let elapsed: Duration
+    public let hadNativeTick: Bool
+    public let tripCount: UInt32
+
+    private func milliseconds(_ value: Duration) -> Int128 {
+        let parts = value.components
+        return Int128(parts.seconds) * 1_000 + Int128(parts.attoseconds / 1_000_000_000_000_000)
+    }
+
+    public func diagnosticMessage() -> String {
+        "display-link watchdog tripped (\(reason); elapsed=\(milliseconds(elapsed))ms, " +
+        "timeout=\(milliseconds(timeout))ms, had_native_tick=\(hadNativeTick), " +
+        "trip=\(tripCount)): falling back to 60 Hz timer pacing"
+    }
+
+    public func emitDiagnostic(window: String? = nil) {
+        Diagnostic.emit(.surface, .degraded, .displayLinkWatchdogTripped,
+                        window: window, message: diagnosticMessage())
+    }
+}
+
 /// Explicit pacing mode of the display link (`pacing::State`).
 public enum IOSPacerState: Sendable, Equatable {
     /// Paused; `CADisplayLink` has neither ticked nor timed out into fallback pacing.
     case paused
+    /// A reattached or foregrounded link must arm a fresh watchdog when resumed.
+    case pausedPostForeground
     /// Unpaused; waiting up to `watchdogTimeout` for the first `CADisplayLink` tick.
     case watching(attempt: AttemptToken, due: IOSInstant)
     /// `CADisplayLink` delivered at least one native tick and is driving frames.
@@ -114,6 +148,8 @@ public enum IOSPacerState: Sendable, Equatable {
 public enum IOSPacerEvent: Sendable, Equatable {
     /// The link was unpaused at `now`.
     case resume(now: IOSInstant)
+    /// A new layer was attached or the scene returned from the background.
+    case foreground(now: IOSInstant)
     /// The link was paused.
     case pause
     /// A real `CADisplayLink` callback fired.
@@ -131,6 +167,7 @@ public enum IOSPacerEffect: Sendable, Equatable {
     /// delivering the current frame fails (matching `CADisplayLink` retrying next vsync).
     case scheduleTimer(attempt: AttemptToken, delay: Duration)
     /// Deliver a display-link tick to the view.
+    case watchdogTripped(IOSWatchdogReport)
     case deliverTick
 }
 
@@ -138,6 +175,10 @@ public enum IOSPacerEffect: Sendable, Equatable {
 public struct IOSPacer: Sendable, Equatable {
     public private(set) var state: IOSPacerState = .paused
     private var seq = Seq()
+    public private(set) var hadNativeTick = false
+    public private(set) var tripCount: UInt32 = 0
+    public private(set) var watchdogReason: IOSWatchdogReason?
+    private var armedAt: IOSInstant?
 
     public init() {}
 
@@ -147,16 +188,50 @@ public struct IOSPacer: Sendable, Equatable {
     }
 
     public mutating func step(_ event: IOSPacerEvent) -> [IOSPacerEffect] {
+        stepWithWindow(event, window: nil)
+    }
+
+    public mutating func stepWithWindow(_ event: IOSPacerEvent, window: String?) -> [IOSPacerEffect] {
+        let effects = stepPure(event)
+        for case .watchdogTripped(let report) in effects { report.emitDiagnostic(window: window) }
+        return effects
+    }
+
+    private mutating func arm(_ reason: IOSWatchdogReason, at now: IOSInstant) -> [IOSPacerEffect] {
+        let attempt = seq.nextAttempt()
+        let due = now + IOSPacing.watchdogTimeout
+        watchdogReason = reason
+        armedAt = now
+        state = .watching(attempt: attempt, due: due)
+        return [.scheduleTimer(attempt: attempt, delay: due.saturatingDurationSince(now))]
+    }
+
+    /// Pure transition for hosts which emit diagnostics after unlocking.
+    public mutating func stepPure(_ event: IOSPacerEvent) -> [IOSPacerEffect] {
         if state == .invalidated { return [] }
+        if case .nativeTick = event { hadNativeTick = true }
+        defer {
+            if case .watching = state {} else {
+                watchdogReason = nil
+                armedAt = nil
+            }
+        }
         switch (state, event) {
         case (_, .invalidate):
             state = .invalidated
             return []
         case let (.paused, .resume(now)):
-            let attempt = seq.nextAttempt()
-            let due = now + IOSPacing.watchdogTimeout
-            state = .watching(attempt: attempt, due: due)
-            return [.scheduleTimer(attempt: attempt, delay: due.saturatingDurationSince(now))]
+            return arm(.initialStart, at: now)
+        case let (.pausedPostForeground, .resume(now)),
+             let (.nativeRunning, .foreground(now)), let (.fallback, .foreground(now)):
+            return arm(.postForeground, at: now)
+        case (.nativePaused, .foreground), (.fallbackPaused, .foreground):
+            state = .pausedPostForeground
+            return []
+        case (.paused, .foreground), (.pausedPostForeground, .foreground),
+             (.watching, .foreground), (.pausedPostForeground, .nativeTick),
+             (.pausedPostForeground, .pause):
+            return []
         case (.nativePaused, .resume):
             state = .nativeRunning
             return []
@@ -168,7 +243,7 @@ public struct IOSPacer: Sendable, Equatable {
         case (.watching, .resume), (.nativeRunning, .resume), (.fallback, .resume):
             return []
         case (.watching, .pause):
-            state = .paused
+            state = watchdogReason == .postForeground ? .pausedPostForeground : .paused
             return []
         case (.nativeRunning, .pause):
             state = .nativePaused
@@ -201,7 +276,15 @@ public struct IOSPacer: Sendable, Equatable {
             let nextDue = Self.nextDeadline(due, now: now)
             let next = seq.nextAttempt()
             state = .fallback(attempt: next, due: nextDue)
-            return [.scheduleTimer(attempt: next, delay: nextDue.saturatingDurationSince(now)), .deliverTick]
+            let timer = IOSPacerEffect.scheduleTimer(attempt: next, delay: nextDue.saturatingDurationSince(now))
+            if let reason = watchdogReason, let armedAt {
+                if tripCount < .max { tripCount += 1 }
+                let report = IOSWatchdogReport(reason: reason, attempt: fired, timeout: IOSPacing.watchdogTimeout,
+                                               elapsed: now.saturatingDurationSince(armedAt),
+                                               hadNativeTick: hadNativeTick, tripCount: tripCount)
+                return [timer, .watchdogTripped(report), .deliverTick]
+            }
+            return [timer, .deliverTick]
         case (_, .timerFired):
             return []
         case (.invalidated, _):

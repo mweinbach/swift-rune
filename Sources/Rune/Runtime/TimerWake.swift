@@ -7,6 +7,9 @@ public enum TimerWakeState: Sendable, Equatable {
     case idle
     /// A timer poll asked the host for a frame at `at`, and the host has not served it yet.
     case asked(at: Double)
+    /// Input remains from a poll on this very host turn. Even a newly
+    /// scheduled zero-delay timer belongs to the next turn.
+    case followUp(at: Double)
     /// The frame asked at `polledAt` ran, so timers must count from `polledAt` rather than polling again.
     case taken(polledAt: Double)
 }
@@ -16,6 +19,8 @@ public enum TimerWakeState: Sendable, Equatable {
 public enum TimerWakeEvent: Sendable, Equatable {
     /// A resting wake's poll ran `at` and asked for a frame.
     case asked(at: Double)
+    /// A zero-time frame will drain input at this poll's clock.
+    case followUp(at: Double)
     /// A frame polls; `due` is true when a wake deadline came due since the timer's poll.
     case frame(due: Bool)
     /// The requested frame will not stand for its poll (window hid/showed or explicit wake cancel).
@@ -32,25 +37,27 @@ public struct TimerWake: Sendable, Equatable {
 
     public init() {}
 
-    /// Advances state according to `event` and returns the associated poll timestamp:
-    /// for `.frame(due: false)` from `.asked(at:)`, returns `at`; for `.cancel` from `.asked(at:)`,
-    /// returns `at`; otherwise `nil` (`TimerWake::step`).
+    /// Return the poll timestamp for a cancelled or reused poll. A timer
+    /// that came due supersedes a resting request, but not same-turn input.
     @discardableResult
     public mutating func step(_ event: TimerWakeEvent) -> Double? {
         switch (state, event) {
         case (_, .asked(let at)):
             state = .asked(at: at)
             return nil
+        case (_, .followUp(let at)):
+            state = .followUp(at: at)
+            return nil
         case (_, .pollAlone):
             state = .idle
             return nil
-        case (.asked(let at), .frame(due: false)):
+        case (.asked(let at), .frame(due: false)), (.followUp(let at), .frame):
             state = .taken(polledAt: at)
             return at
         case (_, .frame):
             state = .idle
             return nil
-        case (.asked(let at), .cancel):
+        case (.asked(let at), .cancel), (.followUp(let at), .cancel):
             state = .idle
             return at
         case (_, .cancel):
@@ -71,7 +78,7 @@ public struct TimerWake: Sendable, Equatable {
         switch state {
         case .idle:
             return nil
-        case .asked:
+        case .asked, .followUp:
             return true
         case .taken:
             return false
@@ -133,7 +140,7 @@ public struct TimerWake: Sendable, Equatable {
         switch state {
         case .idle:
             return nil
-        case .asked(let t), .taken(let t):
+        case .asked(let t), .followUp(let t), .taken(let t):
             return t
         }
     }

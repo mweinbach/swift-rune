@@ -50,6 +50,38 @@ struct ExampleParityTests {
         #expect(abs((on - off) - 16.0) < 0.01, "and lands 16 points over")
     }
 
+    @Test("Hello headless traces match the Rust window and switch", arguments: [false, true])
+    func helloWindowTrace(on: Bool) throws {
+        try withFontFamilies(sans: "", mono: "") {
+            let args = ToolingArgs.parse(on ? ["--scene", "on", "--scale", "2"] : ["--scale", "2"])
+            let output = try HeadlessRunner.run(RuneHelloApp.makeSpec(), args: args)
+            typealias Object = [String: Any]
+            let tree = try #require(JSONSerialization.jsonObject(with: output.treeJSON) as? Object)
+            let elements = try #require(tree["elements"] as? [Object])
+            #expect(elements.compactMap { $0["path"] as? String } == [
+                "#0", "#0/#0", "#0/switch", "#0/switch/knob",
+            ])
+            let label = try #require(elements.first { $0["role"] as? String == "text" })
+            let style = try #require(label["textStyle"] as? Object)
+            #expect(style["family"] as? String == "Inter")
+            let window = try #require(tree["accessibility"] as? Object)
+            #expect(window["role"] as? String == "window")
+            #expect(window["name"] as? String == "Hello")
+            #expect(window["key"] == nil)
+            let children = try #require(window["children"] as? [Object])
+            #expect(children.compactMap { $0["role"] as? String } == ["label", "switch", "status"])
+            #expect(children.first?["name"] as? String == (on ? "Lights on" : "Lights off"))
+            #expect(children.first?["key"] == nil)
+            let bounds = try #require(children.first?["bounds"] as? [Double])
+            #expect(bounds == (on ? [131.2, 72.9, 57.6, 16.3] : [130.4, 72.9, 59.3, 16.3]))
+            let control = try #require(children.first { $0["key"] as? String == "switch" })
+            #expect(control["states"] as? [String] == [on ? "checked" : "unchecked"])
+            #expect(control["actions"] as? [String] == ["click", "focus"])
+            #expect(control["value"] == nil)
+            #expect(children.last?["states"] as? [String] == ["live-polite"])
+        }
+    }
+
     @Test("hello: a scripted tap springs and settles on the virtual clock",
           arguments: [("0.25", 152.91, 58.39, true), ("1", 159.0, 57.62, false)])
     func helloHeadlessTapAtCaptureTime(time: String, knobX: Double, labelWidth: Double, moving: Bool) throws {

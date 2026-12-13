@@ -133,6 +133,14 @@ struct ToolingPartialClosureTests {
         let steps = try HeadlessRunner.parseScript(jsonData: Data(json.utf8))
         let publicEvents = HeadlessRunner.headlessEvents(from: steps).map(\.event)
         #expect(Array(publicEvents.prefix(2)) == [.paste("plain"), .paste("short")])
+        guard case .pasteContent(let rich) = publicEvents[2],
+              case .pasteContent(let image) = publicEvents[3] else {
+            Issue.record("rich paste was reduced to plain text")
+            return
+        }
+        #expect(rich.html == #"<b>Hi</b><img src="x">"#)
+        #expect(rich.rtf == "{\\rtf1 Hi}")
+        #expect(image.image?.width == 1 && image.image?.height == 2)
 
         let rt = Runtime<[ClipboardContent]>(
             state: [],
@@ -156,7 +164,7 @@ struct ToolingPartialClosureTests {
         #expect(rt.state[0].text == "plain" && rt.state[0].html == nil && rt.state[0].rtf == nil && rt.state[0].image == nil)
         #expect(rt.state[1].text == "short" && rt.state[1].html == nil && rt.state[1].rtf == nil && rt.state[1].image == nil)
         #expect(rt.state[2].text == "Hi")
-        #expect(rt.state[2].html == "<b>Hi</b><img src=x>")
+        #expect(rt.state[2].html == #"<b>Hi</b><img src="x">"#)
         #expect(rt.state[2].rtf == "{\\rtf1 Hi}")
         #expect(rt.state[2].image == nil)
         #expect(rt.state[3].text == "")
@@ -278,7 +286,7 @@ struct ToolingPartialClosureTests {
                 rt.keyDown(kev, isRepeat: false, at: 0.0)
             case .keyRepeat(let kev):
                 rt.keyDown(kev, isRepeat: true, at: 0.0)
-            case .physical(.key(_, _, let pressed, let rep)):
+            case .physical(.key(_, _, let pressed, let rep, _, _)):
                 physicalFlags.append((pressed, rep))
             default:
                 Issue.record("unexpected step \(step.action)")
@@ -1110,9 +1118,9 @@ struct ToolingPartialClosureTests {
             "--snap", snapPath.path,
         ]
         args.append(contentsOf: extra)
-        try runWindowsWithArgs(options: RunOptions(), arguments: args) { _ in windows() }
+        let report = try tryRunWindowsWithArgsReport(options: RunOptions(), arguments: args) { _ in windows() }
         let png = try readRGBAPNG(at: snapPath)
-        let run = try #require(HeadlessRun.current)
+        let run = try #require(report)
         return (png.width, png.height, png.rgba, run)
     }
 
@@ -1141,8 +1149,8 @@ struct ToolingPartialClosureTests {
             "--fps", "10",
             "--tree", treePath.path,
         ]
-        try runWindowsWithArgs(options: RunOptions(accessory: accessory), arguments: args) { _ in windows() }
-        return try #require(HeadlessRun.current)
+        let report = try tryRunWindowsWithArgsReport(options: RunOptions(accessory: accessory), arguments: args) { _ in windows() }
+        return try #require(report)
     }
 
     private static func desktopLeft() -> WindowOptions {
@@ -1318,7 +1326,7 @@ struct ToolingPartialClosureTests {
             App<Color>("fill", size: Vec2(1, 1), init: { c }, view: { c, _ in El<Color>().wFull().hFull().bg(c) })
         }
 
-        func render(_ name: String) throws -> Data {
+        func render(_ name: String) throws -> (Data, HeadlessRun) {
             let snap = dir.appendingPathComponent(name)
             let args = [
                 "--desktop", backdrop.path,
@@ -1327,7 +1335,7 @@ struct ToolingPartialClosureTests {
                 "--at", "0.5",
                 "--snap", snap.path,
             ]
-            try runWindowsWithArgs(options: RunOptions(), arguments: args) { (displays: [DisplayInfo]) in
+            let report = try tryRunWindowsWithArgsReport(options: RunOptions(), arguments: args) { (displays: [DisplayInfo]) in
                 #expect(displays.count == 1)
                 #expect(displays[0].size.0 == 240 && displays[0].size.1 == 160)
                 let back = AppWindowSpec<Color>.fromApp("back", fillApp(redColor))
@@ -1339,12 +1347,15 @@ struct ToolingPartialClosureTests {
                     )
                 return [back.boxed(), panel.boxed()]
             }
-            return try Data(contentsOf: snap)
+            return try (Data(contentsOf: snap), #require(report))
         }
 
-        let bytesA = try render("a.png")
-        let bytesB = try render("b.png")
+        let caller = HeadlessRun.current
+        let (bytesA, first) = try render("a.png")
+        let (bytesB, run) = try render("b.png")
         #expect(bytesA == bytesB)
+        #expect(first !== run)
+        #expect(HeadlessRun.current === caller)
 
         let png = try readRGBAPNG(at: dir.appendingPathComponent("a.png"))
         #expect(png.width == 240 && png.height == 160)
@@ -1366,7 +1377,6 @@ struct ToolingPartialClosureTests {
         #expect(px(180, 146) == [128, 128, 128, 255])
         #expect(px(4, 156) == [128, 128, 128, 255])
 
-        let run = try #require(HeadlessRun.current)
         #expect(run.desktopPath == backdrop.path)
         let backFrame = try #require(run.windowsAt(0.5).first { $0.key == "back" })
         #expect(backFrame.frame == [20.0, 20.0, 50.0, 30.0] && backFrame.visible && backFrame.focused)

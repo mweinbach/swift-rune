@@ -10,11 +10,13 @@ internal final class OutlineMaskPlan: @unchecked Sendable {
     let fills: [QueuedOutlineFill]
     let baseGeneration: UInt64
     let epoch: UInt64
+    let receipt: OutlineMaskReceipt
     private let lock = NSLock()
     private var materialized: R8Atlas?
 
     init(base: R8Atlas, curves: RenderOutlineAtlas, fills: [QueuedOutlineFill],
-         baseGeneration: UInt64, epoch: UInt64) {
+         baseGeneration: UInt64, epoch: UInt64, receipt: OutlineMaskReceipt = .init()) {
+        self.receipt = receipt
         self.base = base
         self.curves = curves
         self.fills = fills
@@ -92,13 +94,13 @@ extension QueuedOutlineFill {
         guard fill.coverage == 4 else {
             return fill.coverage == 0 && fill.hint == 0 && fill.radius == 0 && fill.scale == 1
         }
-        let available = min(curves.usedTexels, curves.texels.count)
-        guard let record = Int(exactly: fill.record), record < available, curves.texels[record].x <= 64 else { return false }
-        let count = Int(curves.texels[record].x)
-        guard record + 1 + 3 * count <= available else { return false }
+        guard let values = curves.descriptor(at: fill.record), let header = values.first,
+              header.x <= 64 else { return false }
+        let count = Int(header.x)
+        guard 1 + 3 * count <= values.count else { return false }
         for i in 0..<count {
-            let entry = record + 1 + 3 * i
-            let transform = curves.texels[entry + 1], glyph = curves.texels[entry + 2]
+            let entry = values.startIndex + 1 + 3 * i
+            let transform = values[entry + 1], glyph = values[entry + 2]
             if glyph.z != 0 || glyph.y != 0 || transform.z != Float(1).bitPattern || Float(bitPattern: transform.w) != 0 {
                 return false
             }

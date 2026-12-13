@@ -1,51 +1,53 @@
 import Foundation
 
-/// Area-weighted thumbnails of a decoded, straight-alpha RGBA canvas.
+/// Convert the composited canvas to the working gamut before filtering.
 internal enum ImageThumbnail {
     static func size(width: Int, height: Int, maxDimension: Int?) -> (width: Int, height: Int) {
-        let longest = max(width, height)
-        guard let limit = maxDimension, limit > 0, limit < longest else { return (width, height) }
-        return (max(1, (width * limit + longest / 2) / longest),
-                max(1, (height * limit + longest / 2) / longest))
+        let (w, h) = LinearMipGenerator.scaledDimensions(
+            width: UInt32(width), height: UInt32(height), maxPx: UInt32(clamping: maxDimension ?? 0)
+        )
+        return (Int(w), Int(h))
     }
 
-    static func resize(_ canvas: Data, width: Int, height: Int, to target: (width: Int, height: Int)) -> Data {
-        guard width != target.width || height != target.height else { return canvas }
-        var output = Data(count: target.width * target.height * 4)
-        output.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
-            canvas.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
-                for y in 0..<target.height {
-                    let top = Double(y * height) / Double(target.height)
-                    let bottom = Double((y + 1) * height) / Double(target.height)
-                    for x in 0..<target.width {
-                        let left = Double(x * width) / Double(target.width)
-                        let right = Double((x + 1) * width) / Double(target.width)
-                        var color = SIMD3<Double>.zero
-                        var alpha = 0.0
-                        for sy in Int(top)..<Int(bottom.rounded(.up)) {
-                            let dy = min(bottom, Double(sy + 1)) - max(top, Double(sy))
-                            for sx in Int(left)..<Int(right.rounded(.up)) {
-                                let dx = min(right, Double(sx + 1)) - max(left, Double(sx))
-                                let index = (sy * width + sx) * 4
-                                let weightedAlpha = dx * dy * Double(src[index + 3])
-                                alpha += weightedAlpha
-                                for channel in 0..<3 {
-                                    color[channel] += weightedAlpha * Double(src[index + channel])
-                                }
-                            }
-                        }
-                        let offset = (y * target.width + x) * 4
-                        if alpha > 0 {
-                            for channel in 0..<3 {
-                                dst[offset + channel] = UInt8(clamping: Int((color[channel] / alpha).rounded()))
-                            }
-                        }
-                        let area = (right - left) * (bottom - top)
-                        dst[offset + 3] = UInt8(clamping: Int((alpha / area).rounded()))
-                    }
-                }
-            }
+    static func finish(
+        _ frame: AnimatedImageFrame, maxPx: UInt32?, transform: ImageICCTransform?
+    ) throws -> AnimatedImageFrame {
+        try finish(frame, maxPx: maxPx, transform: transform, orientation: 1) { $1.applyRGBA(&$0) }
+    }
+
+    /// Work in encoded coordinates until the entire canvas has been filtered.
+    /// Rotating only the output avoids a full-size second canvas for thumbnails.
+    static func finish(
+        _ frame: AnimatedImageFrame, maxPx: UInt32?, transform: ImageICCTransform?, orientation: UInt8,
+        convert: (inout [UInt8], ImageICCTransform) -> Void
+    ) throws -> AnimatedImageFrame {
+        let (w, h) = LinearMipGenerator.scaledDimensions(
+            width: frame.width, height: frame.height, maxPx: maxPx ?? 0
+        )
+        let resize = w != frame.width || h != frame.height
+        guard resize || transform != nil || orientation != 1 else { return frame }
+
+        func filtered(_ bytes: UnsafeBufferPointer<UInt8>) throws -> [UInt8] {
+            let filter = try ImageRowDownsampler(
+                width: frame.width, height: frame.height, targetWidth: w, targetHeight: h, opaque: false
+            )
+            return try filter.resample(bytes)
         }
-        return output
+
+        let rgba: [UInt8]
+        if let transform {
+            var bytes = Array(frame.rgba)
+            convert(&bytes, transform)
+            rgba = resize ? try bytes.withUnsafeBufferPointer(filtered) : bytes
+        } else if resize {
+            rgba = try frame.rgba.withUnsafeBytes { try filtered($0.bindMemory(to: UInt8.self)) }
+        } else {
+            rgba = Array(frame.rgba)
+        }
+        let upright = try RasterDecodePlan.applyOrientation(width: w, height: h, rgba: rgba, orientation: orientation)
+        return AnimatedImageFrame(
+            width: upright.width, height: upright.height, rgba: Data(upright.rgba),
+            durationSeconds: frame.durationSeconds
+        )
     }
 }

@@ -11,6 +11,7 @@ typedef struct RuneWGLWorker RuneWGLWorker;
 // Set vsync to NULL when this drawable is only used to build the renderer.
 const char *rune_wgl_configure(HDC dc, HGLRC *out, int *vsync);
 int rune_wgl_vsync(void);
+int rune_wgl_swap_interval(int enabled);
 
 // Called on the owner thread. The worker acquires ctx and calls release exactly
 // once, including when it cannot start. prepare runs with the new context current.

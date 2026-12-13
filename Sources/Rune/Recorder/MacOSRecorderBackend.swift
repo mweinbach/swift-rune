@@ -1,5 +1,23 @@
 import Foundation
 
+/// Transfer the callback out of the lock before invoking application code.
+/// The permission bridge consumes the first OS reply, including on reentry.
+internal final class RecorderPermissionReply: @unchecked Sendable {
+    typealias Callback = @Sendable (MicPermission) throws -> Void
+    private let lock = NSLock()
+    private var callback: Callback?
+
+    init(_ callback: @escaping Callback) { self.callback = callback }
+
+    func deliver(granted: Bool) {
+        let reply = lock.withLock {
+            defer { callback = nil }
+            return callback
+        }
+        try? reply?(granted ? .granted : .denied)
+    }
+}
+
 #if os(macOS) && canImport(AVFoundation) && canImport(CoreAudio)
 @preconcurrency import AVFoundation
 import CoreAudio
@@ -56,8 +74,9 @@ internal enum RecorderBackend {
             callback(current)
             return
         }
+        let reply = RecorderPermissionReply(callback)
         AVCaptureDevice.requestAccess(for: .audio) { granted in
-            callback(granted ? .granted : .denied)
+            reply.deliver(granted: granted)
         }
     }
 
@@ -71,6 +90,8 @@ internal enum RecorderBackend {
         case .aac:
             settings[AVFormatIDKey] = Int(kAudioFormatMPEG4AAC)
             settings[AVEncoderAudioQualityKey] = AVAudioQuality.high.rawValue
+        case .opusWebM:
+            return .failure("Opus/WebM recording isn't supported by AVAudioRecorder on macOS yet. Use AAC or WAV.")
         case .wav:
             settings[AVFormatIDKey] = Int(kAudioFormatLinearPCM)
             settings[AVLinearPCMBitDepthKey] = 16
@@ -233,7 +254,7 @@ internal enum RecorderBackend {
     }
 }
 
-#elseif !canImport(CRuneMedia) || (!os(Windows) && !os(Linux))
+#elseif !(os(WASI) && canImport(CRuneDesktopText)) && (!canImport(CRuneMedia) || (!os(Windows) && !os(Linux)))
 
 internal final class RecorderBackendSession: @unchecked Sendable {
     enum Command {
@@ -248,17 +269,18 @@ internal final class RecorderBackendSession: @unchecked Sendable {
 
 internal enum RecorderBackend {
     static func permission() -> MicPermission { .restricted }
-    static func preflight() -> Result<Void, RecorderError> { .success(()) }
+    private static let unsupported: RecorderError = "recording isn't supported on this platform"
+    static func preflight() -> Result<Void, RecorderError> { .failure(unsupported) }
     static func requestPermission(_ callback: @escaping @Sendable (MicPermission) -> Void) {
         callback(.restricted)
     }
     static func start(shared: RecorderShared, attempt: UInt64, url: URL, options: RecorderOptions) -> Result<RecorderBackendSession, RecorderError> {
-        .failure("recording is unsupported on this platform")
+        .failure(unsupported)
     }
     static func pause(_ session: RecorderBackendSession) {}
     static func resume(_ session: RecorderBackendSession) {}
     static func stop(_ session: RecorderBackendSession) -> Result<Double, RecorderError> {
-        .failure("recording is unsupported on this platform")
+        .failure(unsupported)
     }
     static func finish(_ session: RecorderBackendSession) {}
     static func cancel(_ session: RecorderBackendSession) {}

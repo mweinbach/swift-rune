@@ -156,7 +156,7 @@ public final class HotPipeline: @unchecked Sendable {
         waker: Waker? = nil
     ) -> Result<MTLRenderPipelineState, HotBuildError> {
         do {
-            let lib = try device.makeLibrary(source: source, options: nil)
+            let lib = try MetalShaderVersion.makeLibrary(source: source, on: device)
             guard let vs = lib.makeFunction(name: vertexFunction) else {
                 throw HotBuildError(source: "metal", file: file, message: "[\(label)] Missing vertex function '\(vertexFunction)'")
             }
@@ -216,7 +216,7 @@ public final class HotPipeline: @unchecked Sendable {
         waker: Waker? = nil
     ) -> Result<MTLComputePipelineState, HotBuildError> {
         do {
-            let lib = try device.makeLibrary(source: source, options: nil)
+            let lib = try MetalShaderVersion.makeLibrary(source: source, on: device)
             guard let fn = lib.makeFunction(name: kernelFunction) else {
                 throw HotBuildError(source: "metal", file: file, message: "[\(label)] Missing compute kernel '\(kernelFunction)'")
             }

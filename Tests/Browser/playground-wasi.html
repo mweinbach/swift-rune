@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune browser Playground navigation</title>
+<style>canvas { width:100%; height:100% } #host { width:760px; height:320px }</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+
+const result = document.querySelector('#result');
+const host = document.querySelector('#host'), canvas = host.querySelector('canvas');
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const painted = [], errors = [];
+let app, state, current, frames = 0;
+try {
+    const wasi = new WASI(['playground-probe'], [], [new OpenFile(new File([])),
+        ConsoleStdout.lineBuffered(line => {
+            const match = /^gallery-state (\d+)$/.exec(line);
+            if (match) state = Number(match[1]);
+        }),
+        ConsoleStdout.lineBuffered(line => errors.push(line))]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/playground.wasm'),
+        { wasi_snapshot_preview1: wasi.wasiImport }, { fontDirectory: null });
+    wasi.initialize(instance);
+    const api = instance.exports;
+    const backend = new URL(location.href).searchParams.get('backend') ?? 'cpu';
+    const sample = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+    app = mountRuneBrowser(canvas, { exports: { ...api,
+        rune_web_accessibility() {
+            // Read the stage before WebGL releases its drawable, as in wake-wasi.
+            sample.drawImage(canvas, canvas.width / 2, canvas.height / 2, 1, 1, 0, 0, 1, 1);
+            current = { state, rgb: Array.from(sample.getImageData(0, 0, 1, 1).data.subarray(0, 3)) };
+            frames++;
+            return api.rune_web_accessibility();
+        }
+    } }, { backend, resizeTo: host });
+    await app.ready;
+
+    function shows(expected) {
+        if (current?.state !== expected) return false;
+        const [red, green, blue] = current.rgb;
+        if (expected === 0) return blue > red;
+        if (expected === 41) return green > red;
+        return red > green;
+    }
+    async function checkFrame(label, after, expected) {
+        const ready = () => frames > after && (expected === undefined || shows(expected));
+        const deadline = performance.now() + 10_000;
+        while (!ready() && performance.now() < deadline) await wait(10);
+        if (!ready()) throw Error(label + ' expected ' + (expected ?? 'focus movement'));
+        if (expected !== undefined) painted.push(current);
+    }
+    async function key(key, code, expected) {
+        const before = frames;
+        for (const type of ['keydown', 'keyup']) {
+            canvas.dispatchEvent(new KeyboardEvent(type, { key, code }));
+        }
+        await checkFrame(key, before, expected);
+    }
+
+    await checkFrame('Initial app', 0, 0);
+    await key('o', 'KeyO', 41);
+    await key('b', 'KeyB', 42);
+    // Digit shortcuts select a variant only while the side column owns the keyboard.
+    await key('ArrowRight', 'ArrowRight');
+    await key('2', 'Digit2', 77);
+    await key('b', 'KeyB', 78);
+    await key('r', 'KeyR', 77);
+    await key('ArrowLeft', 'ArrowLeft');
+    await key('Escape', 'Escape', 0);
+    result.textContent = 'PASS ' + JSON.stringify({ renderer: app.renderer.api, painted });
+} catch (error) {
+    result.textContent = 'FAIL ' + error.message + ' ' + JSON.stringify({ current, painted, errors: errors.slice(-3) });
+    throw error;
+} finally { app?.dispose(); }
+</script>

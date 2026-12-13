@@ -1,5 +1,6 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "RuneDesktopHotkeys.h"
+#include "portal_request.h"
 #include <gio/gio.h>
 #include <string.h>
 
@@ -15,13 +16,14 @@ typedef struct {
     GMainLoop *loop;
     GThread *thread;
     GDBusConnection *bus;
-    char *owner, *sender_path;
+    char *owner;
     guint activated, deactivated, closed;
-    guint64 serial;
     GHashTable *sessions;  /* Rune id -> owned portal object path */
     GHashTable *phases;    /* Rune id -> PHASE_* flags, present only for wants_release */
     RuneHotkeySink sink;
     RuneHotkeyPhaseSink phase_sink;
+    RunePortalShortcutSignal signal;
+    char *app_id, *current_session;
     void *context;
 } PortalHotkeys;
 
@@ -53,6 +55,7 @@ static int error_status(GError *error) {
         return RUNE_HOTKEY_DENIED;
     if (g_strcmp0(name, "org.freedesktop.portal.Error.Exist") == 0) return RUNE_HOTKEY_CONFLICT;
     if (g_strcmp0(name, "org.freedesktop.portal.Error.InvalidArgument") == 0) return RUNE_HOTKEY_INVALID;
+    if (name && rune_portal_unavailable_name(name)) return RUNE_HOTKEY_UNSUPPORTED;
     if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) ||
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_INTERFACE) ||
@@ -69,7 +72,7 @@ static char *preferred_trigger(uint8_t mods, const char *key) {
         {"up","Up"}, {"down","Down"}, {"minus","minus"}, {"equal","equal"}, {"comma","comma"},
         {"period","period"}, {"slash","slash"}, {"semicolon","semicolon"}, {"quote","apostrophe"},
         {"bracketleft","bracketleft"}, {"bracketright","bracketright"}, {"backslash","backslash"},
-        {"backquote","grave"}
+        {"backquote","grave"}, {"printscreen","Print"}
     };
     if (!key || (mods & ~15)) return NULL;
     char function[4];
@@ -100,77 +103,50 @@ static int close_object(PortalHotkeys *s, const char *path, const char *interfac
     if (result || g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT) ||
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) ||
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
-        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CLOSED))
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CLOSED) ||
+        g_dbus_connection_is_closed(s->bus))
         return RUNE_HOTKEY_OK;
+    // A manager that vanishes after the bus forwards Close can produce NoReply
+    // instead of NameHasNoOwner. Confirm loss of that unique owner before
+    // forgetting a binding. A negative reply from a live portal is still real.
+    if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY)) {
+        g_autoptr(GVariant) reply = g_dbus_connection_call_sync(s->bus, "org.freedesktop.DBus",
+            "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+            g_variant_new("(s)", s->owner), G_VARIANT_TYPE("(b)"),
+            G_DBUS_CALL_FLAGS_NO_AUTO_START, RPC_TIMEOUT_MS, NULL, NULL);
+        if (reply) {
+            gboolean alive = TRUE;
+            g_variant_get(reply, "(b)", &alive);
+            if (!alive) return RUNE_HOTKEY_OK;
+        }
+    }
     return error_status(error);
 }
 
-typedef struct { gboolean done; guint status; GVariant *values; } Response;
-
-static void on_response(GDBusConnection *bus, const char *sender, const char *path,
-                        const char *interface, const char *signal, GVariant *args, gpointer data) {
-    (void)bus; (void)sender; (void)path; (void)interface; (void)signal;
-    Response *response = data;
-    if (!response->done && g_variant_is_of_type(args, G_VARIANT_TYPE("(ua{sv})"))) {
-        g_variant_get(args, "(u@a{sv})", &response->status, &response->values);
-        response->done = TRUE;
-    }
-}
-
-static gboolean end_wait(gpointer data) {
-    ((Response *)data)->done = TRUE;
-    return G_SOURCE_REMOVE;
-}
-
-static void on_owner_change(GDBusConnection *bus, const char *sender, const char *path,
-                            const char *interface, const char *signal, GVariant *args, gpointer data) {
-    (void)bus; (void)sender; (void)path; (void)interface; (void)signal;
-    const char *name, *old, *current;
-    g_variant_get(args, "(&s&s&s)", &name, &old, &current);
-    if (!current[0]) end_wait(data);
-}
-
-/* Subscribe before the call. The Response signal may arrive before its method reply.
-   A private context keeps further register/close commands out of this consent wait. */
 static int request(PortalHotkeys *s, const char *method, const char *token, GVariant *body,
                    GVariant **values) {
-    g_autoptr(GMainContext) context = g_main_context_new();
-    g_main_context_push_thread_default(context);
-    Response response = {.status = G_MAXUINT};
-    g_autofree char *path = g_strdup_printf(PORTAL_PATH "/request/%s/%s", s->sender_path, token);
-    guint sub = g_dbus_connection_signal_subscribe(s->bus, s->owner, REQUEST, "Response",
-        path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_response, &response, NULL);
-    guint owner = g_dbus_connection_signal_subscribe(s->bus, "org.freedesktop.DBus", "org.freedesktop.DBus",
-        "NameOwnerChanged", "/org/freedesktop/DBus", s->owner, G_DBUS_SIGNAL_FLAGS_NONE, on_owner_change,
-        &response, NULL);
     g_autoptr(GError) error = NULL;
-    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(s->bus, s->owner, PORTAL_PATH, SHORTCUTS, method,
-        body, G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, RPC_TIMEOUT_MS, NULL, &error);
-    const char *expected_path = NULL;
-    if (reply) g_variant_get(reply, "(&o)", &expected_path);
-    int status = error_status(error);
-    if (g_strcmp0(expected_path, path) == 0) {
-        GSource *timeout = g_timeout_source_new(CONSENT_TIMEOUT_MS);
-        g_source_set_callback(timeout, end_wait, &response, NULL);
-        g_source_attach(timeout, context);
-        while (!response.done) g_main_context_iteration(context, TRUE);
-        g_source_destroy(timeout);
-        g_source_unref(timeout);
-        status = response.status == 0 ? RUNE_HOTKEY_OK :
-                 response.status == 1 ? RUNE_HOTKEY_DENIED : RUNE_HOTKEY_FAILED;
-    }
-    g_dbus_connection_signal_unsubscribe(s->bus, sub);
-    g_dbus_connection_signal_unsubscribe(s->bus, owner);
-    if (!response.values) close_object(s, expected_path ? expected_path : path, REQUEST);
-    g_main_context_pop_thread_default(context);
-    if (status == RUNE_HOTKEY_OK) *values = response.values;
-    else g_clear_pointer(&response.values, g_variant_unref);
-    return status;
+    guint status = G_MAXUINT;
+    RunePortalResult result = rune_portal_request(s->bus, s->owner, SHORTCUTS, method, token, body,
+        NULL, RPC_TIMEOUT_MS, CONSENT_TIMEOUT_MS, NULL, &status, values, &error);
+    if (result == RUNE_PORTAL_UNAVAILABLE) return RUNE_HOTKEY_UNSUPPORTED;
+    if (result != RUNE_PORTAL_RESPONSE) return error_status(error);
+    if (status != 0) g_clear_pointer(values, g_variant_unref);
+    return status == 0 ? RUNE_HOTKEY_OK : status == 1 ? RUNE_HOTKEY_DENIED : RUNE_HOTKEY_FAILED;
 }
 
-static int bind_shortcut(PortalHotkeys *s, guint32 id, const char *trigger) {
-    if (g_hash_table_contains(s->sessions, GUINT_TO_POINTER(id))) return RUNE_HOTKEY_CONFLICT;
-    g_autofree char *create = g_strdup_printf("rune_%" G_GUINT64_FORMAT, ++s->serial);
+static int bind_set(PortalHotkeys *s, RunePortalShortcutItem *items, size_t count, char **path) {
+    if (!count || s->current_session) return RUNE_HOTKEY_CONFLICT;
+    g_autoptr(GHashTable) members = g_hash_table_new(g_str_hash, g_str_equal);
+    for (size_t i = 0; i < count; ++i) {
+        RunePortalShortcutItem *item = items + i;
+        item->bound = 0;
+        if (!item->key || !*item->key || !item->description || !item->preferred_trigger ||
+            !g_utf8_validate(item->key, -1, NULL) || !g_utf8_validate(item->description, -1, NULL) ||
+            !g_utf8_validate(item->preferred_trigger, -1, NULL)) return RUNE_HOTKEY_INVALID;
+        if (!g_hash_table_insert(members, (gpointer)item->key, item)) return RUNE_HOTKEY_CONFLICT;
+    }
+    g_autofree char *create = rune_portal_token("shortcuts_create");
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(create));
@@ -184,38 +160,56 @@ static int bind_shortcut(PortalHotkeys *s, guint32 id, const char *trigger) {
         !g_variant_lookup(created, "session_handle", "&o", &session)) return RUNE_HOTKEY_FAILED;
     if (!g_variant_is_object_path(session)) return RUNE_HOTKEY_FAILED;
 
-    g_autofree char *bind = g_strdup_printf("%s_bind", create);
-    g_autofree char *description = g_strconcat("Shortcut ", trigger, NULL);
-    char key[11];
-    g_snprintf(key, sizeof key, "%u", id);
-    GVariantBuilder properties, shortcuts;
-    g_variant_builder_init(&properties, G_VARIANT_TYPE_VARDICT);
-    g_variant_builder_add(&properties, "{sv}", "description", g_variant_new_string(description));
-    g_variant_builder_add(&properties, "{sv}", "preferred_trigger", g_variant_new_string(trigger));
+    g_autofree char *bind = rune_portal_token("shortcuts_bind");
+    GVariantBuilder shortcuts;
     g_variant_builder_init(&shortcuts, G_VARIANT_TYPE("a(sa{sv})"));
-    g_variant_builder_add(&shortcuts, "(sa{sv})", key, &properties);
+    for (size_t i = 0; i < count; ++i) {
+        GVariantBuilder properties;
+        g_variant_builder_init(&properties, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&properties, "{sv}", "description", g_variant_new_string(items[i].description));
+        g_variant_builder_add(&properties, "{sv}", "preferred_trigger", g_variant_new_string(items[i].preferred_trigger));
+        g_variant_builder_add(&shortcuts, "(sa{sv})", items[i].key, &properties);
+    }
     g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(bind));
 
     g_autoptr(GVariant) bound = NULL;
     status = request(s, "BindShortcuts", bind, g_variant_new("(oa(sa{sv})sa{sv})",
                      session, &shortcuts, "", &options), &bound);
-    if (status == RUNE_HOTKEY_OK) {
-        /* Portal consent can succeed while binding a different set or no triggers. */
-        g_autoptr(GVariant) bindings = g_variant_lookup_value(bound, "shortcuts", G_VARIANT_TYPE("a(sa{sv})"));
-        status = RUNE_HOTKEY_DENIED;
-        if (bindings) {
-            GVariantIter iter;
-            g_variant_iter_init(&iter, bindings);
-            const char *name;
-            while (g_variant_iter_next(&iter, "(&sa{sv})", &name, NULL)) {
-                if (g_str_equal(name, key)) { status = RUNE_HOTKEY_OK; break; }
-            }
+    if (status != RUNE_HOTKEY_OK) {
+        close_object(s, session, SESSION);
+        return status;
+    }
+    /* The portal may accept just part of the set. Do not publish omitted ids. */
+    g_autoptr(GVariant) bindings = g_variant_lookup_value(bound, "shortcuts", G_VARIANT_TYPE("a(sa{sv})"));
+    if (bindings) {
+        GVariantIter iter;
+        g_variant_iter_init(&iter, bindings);
+        const char *name;
+        while (g_variant_iter_next(&iter, "(&sa{sv})", &name, NULL)) {
+            RunePortalShortcutItem *item = g_hash_table_lookup(members, name);
+            if (item) item->bound = 1;
         }
     }
-    if (status == RUNE_HOTKEY_OK) g_hash_table_insert(s->sessions, GUINT_TO_POINTER(id), g_strdup(session));
-    else close_object(s, session, SESSION);
-    return status;
+    *path = g_strdup(session);
+    return RUNE_HOTKEY_OK;
+}
+
+static int bind_shortcut(PortalHotkeys *s, guint32 id, const char *trigger) {
+    if (g_hash_table_contains(s->sessions, GUINT_TO_POINTER(id))) return RUNE_HOTKEY_CONFLICT;
+    g_autofree char *description = g_strconcat("Shortcut ", trigger, NULL);
+    char key[11];
+    g_snprintf(key, sizeof key, "%u", id);
+    RunePortalShortcutItem item = {key, description, trigger, 0};
+    g_autofree char *session = NULL;
+    int status = bind_set(s, &item, 1, &session);
+    if (status != RUNE_HOTKEY_OK) return status;
+    if (!item.bound) {
+        close_object(s, session, SESSION);
+        return RUNE_HOTKEY_DENIED;
+    }
+    g_hash_table_insert(s->sessions, GUINT_TO_POINTER(id), g_steal_pointer(&session));
+    return RUNE_HOTKEY_OK;
 }
 
 static void on_activated(GDBusConnection *bus, const char *sender, const char *path,
@@ -227,9 +221,14 @@ static void on_activated(GDBusConnection *bus, const char *sender, const char *p
     guint64 id, timestamp;
     g_autoptr(GVariant) options = NULL;
     g_variant_get(args, "(&o&st@a{sv})", &session, &key, &timestamp, &options);
+    g_variant_lookup(options, "activation_token", "&s", &token);
+    if (s->signal) {
+        s->signal(s->context, session, key, RUNE_HOTKEY_PRESSED, token);
+        return;
+    }
     if (!g_ascii_string_to_unsigned(key, 10, 0, G_MAXUINT32, &id, NULL) ||
         g_strcmp0(session, g_hash_table_lookup(s->sessions, GUINT_TO_POINTER((guint)id))) != 0) return;
-    g_variant_lookup(options, "activation_token", "&s", &token);
+
     guint flags = phase_flags(s, (guint32)id);
     if (flags & PHASE_WANTS_RELEASE) set_phase_flags(s, (guint32)id, flags | PHASE_ACTIVE);
     emit(s, (uint32_t)id, RUNE_HOTKEY_PRESSED, token);
@@ -244,6 +243,10 @@ static void on_deactivated(GDBusConnection *bus, const char *sender, const char 
     guint64 id, timestamp;
     g_autoptr(GVariant) options = NULL;
     g_variant_get(args, "(&o&st@a{sv})", &session, &key, &timestamp, &options);
+    if (s->signal) {
+        s->signal(s->context, session, key, RUNE_HOTKEY_RELEASED, NULL);
+        return;
+    }
     if (!g_ascii_string_to_unsigned(key, 10, 0, G_MAXUINT32, &id, NULL) ||
         g_strcmp0(session, g_hash_table_lookup(s->sessions, GUINT_TO_POINTER((guint)id))) != 0) return;
     guint flags = phase_flags(s, (guint32)id);
@@ -256,6 +259,11 @@ static void on_session_closed(GDBusConnection *bus, const char *sender, const ch
                               const char *interface, const char *signal, GVariant *args, gpointer data) {
     (void)bus; (void)sender; (void)interface; (void)signal; (void)args;
     PortalHotkeys *s = data;
+    if (s->signal) {
+        if (g_strcmp0(s->current_session, path) == 0) g_clear_pointer(&s->current_session, g_free);
+        s->signal(s->context, path, NULL, 0, NULL);
+        return;
+    }
     GHashTableIter iter;
     gpointer key, session;
     gboolean release = FALSE;
@@ -279,12 +287,10 @@ static void on_session_closed(GDBusConnection *bus, const char *sender, const ch
 }
 
 static int connect_portal(PortalHotkeys *s) {
-    g_autofree char *address = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-    if (!address) return RUNE_HOTKEY_UNSUPPORTED;
-    s->bus = g_dbus_connection_new_for_address_sync(address, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
-        G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION, NULL, NULL, NULL);
+    s->bus = rune_portal_open_session(g_main_loop_get_context(s->loop), RPC_TIMEOUT_MS, NULL);
     if (!s->bus) return RUNE_HOTKEY_UNSUPPORTED;
     g_dbus_connection_set_exit_on_close(s->bus, FALSE);
+    if (s->app_id) rune_portal_register(s->bus, s->app_id, RPC_TIMEOUT_MS, NULL);
     /* Get(version) also attempts normal D-Bus service activation. */
     g_autoptr(GVariant) result = g_dbus_connection_call_sync(s->bus, PORTAL_NAME, PORTAL_PATH,
         "org.freedesktop.DBus.Properties", "Get", g_variant_new("(ss)", SHORTCUTS, "version"),
@@ -299,8 +305,6 @@ static int connect_portal(PortalHotkeys *s) {
         G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, RPC_TIMEOUT_MS, NULL, NULL);
     if (!owner) return RUNE_HOTKEY_UNSUPPORTED;
     g_variant_get(owner, "(s)", &s->owner);
-    s->sender_path = g_strdup(g_dbus_connection_get_unique_name(s->bus) + 1);
-    g_strdelimit(s->sender_path, ".", '_');
     s->activated = g_dbus_connection_signal_subscribe(s->bus, s->owner, SHORTCUTS, "Activated", PORTAL_PATH,
         NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_activated, s, NULL);
     s->deactivated = g_dbus_connection_signal_subscribe(s->bus, s->owner, SHORTCUTS, "Deactivated", PORTAL_PATH,
@@ -310,7 +314,7 @@ static int connect_portal(PortalHotkeys *s) {
     return RUNE_HOTKEY_OK;
 }
 
-typedef enum { OPEN, BIND, UNBIND, STOP } Operation;
+typedef enum { OPEN, BIND, UNBIND, BIND_SET, CLOSE_SET, STOP } Operation;
 typedef struct {
     PortalHotkeys *s;
     Operation op;
@@ -318,6 +322,9 @@ typedef struct {
     const char *trigger;
     gboolean wants_release;
     GAsyncQueue *reply;
+    RunePortalShortcutItem *items;
+    size_t count;
+    char **session;
 } Command;
 
 static gboolean execute(gpointer data) {
@@ -342,7 +349,18 @@ static gboolean execute(gpointer data) {
         }
         break;
     }
+    case BIND_SET:
+        status = bind_set(s, cmd->items, cmd->count, cmd->session);
+        if (status == RUNE_HOTKEY_OK) s->current_session = g_strdup(*cmd->session);
+        break;
+    case CLOSE_SET:
+        if (s->current_session && g_str_equal(s->current_session, cmd->trigger)) {
+            close_object(s, s->current_session, SESSION);
+            g_clear_pointer(&s->current_session, g_free);
+        }
+        break;
     case STOP:
+        if (s->current_session) close_object(s, s->current_session, SESSION);
         if (s->activated) g_dbus_connection_signal_unsubscribe(s->bus, s->activated);
         if (s->deactivated) g_dbus_connection_signal_unsubscribe(s->bus, s->deactivated);
         if (s->closed) g_dbus_connection_signal_unsubscribe(s->bus, s->closed);
@@ -361,7 +379,7 @@ static gboolean execute(gpointer data) {
 
 static int run_command(PortalHotkeys *s, Operation op, guint32 id, const char *trigger, gboolean wants_release) {
     g_autoptr(GAsyncQueue) queue = g_async_queue_new();
-    Command command = {s, op, id, trigger, wants_release, queue};
+    Command command = {.s = s, .op = op, .id = id, .trigger = trigger, .wants_release = wants_release, .reply = queue};
     g_main_context_invoke(g_main_loop_get_context(s->loop), execute, &command);
     return GPOINTER_TO_INT(g_async_queue_pop(queue)) - 1;
 }
@@ -377,12 +395,15 @@ static gpointer run_portal(gpointer data) {
     return NULL;
 }
 
-static void *open_portal(RuneHotkeySink sink, RuneHotkeyPhaseSink phase_sink, void *context, int *status) {
+static void *open_portal(RuneHotkeySink sink, RuneHotkeyPhaseSink phase_sink,
+                         RunePortalShortcutSignal signal, void *context, const char *app_id, int *status) {
     if (status) *status = RUNE_HOTKEY_FAILED;
-    if (!sink && !phase_sink) return NULL;
+    if (!sink && !phase_sink && !signal) return NULL;
     PortalHotkeys *s = g_new0(PortalHotkeys, 1);
     s->sink = sink;
     s->phase_sink = phase_sink;
+    s->signal = signal;
+    s->app_id = g_strdup(app_id);
     s->context = context;
     s->sessions = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     s->phases = g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -400,7 +421,7 @@ void *rune_portal_hotkeys_open(RuneHotkeySink sink, void *context, int *status) 
         if (status) *status = RUNE_HOTKEY_FAILED;
         return NULL;
     }
-    return open_portal(sink, NULL, context, status);
+    return open_portal(sink, NULL, NULL, context, NULL, status);
 }
 
 void *rune_portal_hotkeys_open_phased(RuneHotkeyPhaseSink sink, void *context, int *status) {
@@ -408,8 +429,29 @@ void *rune_portal_hotkeys_open_phased(RuneHotkeyPhaseSink sink, void *context, i
         if (status) *status = RUNE_HOTKEY_FAILED;
         return NULL;
     }
-    return open_portal(NULL, sink, context, status);
+    return open_portal(NULL, sink, NULL, context, NULL, status);
 }
+
+void *rune_portal_hotkeys_open_set(RunePortalShortcutSignal signal, void *context, const char *app_id, int *status) {
+    return open_portal(NULL, NULL, signal, context, app_id, status);
+}
+
+int rune_portal_hotkeys_bind_set(void *manager, RunePortalShortcutItem *items, size_t count, char **session) {
+    PortalHotkeys *s = manager;
+    if (!s || !s->signal || !session || !items || !count) return RUNE_HOTKEY_INVALID;
+    *session = NULL;
+    g_autoptr(GAsyncQueue) queue = g_async_queue_new();
+    Command cmd = {.s = s, .op = BIND_SET, .reply = queue, .items = items, .count = count, .session = session};
+    g_main_context_invoke(g_main_loop_get_context(s->loop), execute, &cmd);
+    return GPOINTER_TO_INT(g_async_queue_pop(queue)) - 1;
+}
+
+void rune_portal_hotkeys_close_set(void *manager, const char *session) {
+    PortalHotkeys *s = manager;
+    if (s && s->signal && session) run_command(s, CLOSE_SET, 0, session, FALSE);
+}
+
+void rune_portal_hotkeys_free(char *session) { g_free(session); }
 
 int rune_portal_hotkeys_register_ex(void *manager, uint32_t id, uint8_t mods, const char *name, uint8_t wants_release) {
     if (!manager) return RUNE_HOTKEY_UNSUPPORTED;
@@ -442,7 +484,8 @@ void rune_portal_hotkeys_close(void *manager) {
     g_main_loop_unref(s->loop);
     g_hash_table_unref(s->sessions);
     g_hash_table_unref(s->phases);
-    g_free(s->sender_path);
+    g_free(s->app_id);
+    g_free(s->current_session);
     g_free(s->owner);
     g_free(s);
 }

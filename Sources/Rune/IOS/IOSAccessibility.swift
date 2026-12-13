@@ -137,6 +137,8 @@ public struct IOSAccessibilityElement: Sendable, Equatable {
     public var adjustable: Bool
     /// Custom actions exposed to VoiceOver's Actions rotor and Switch Control.
     public var customActions: [IOSAccessibilityCustomAction]
+    /// A separate semantic action so authored custom identifiers never collide with it.
+    public var showsContextMenu: Bool = false
     /// Nearest enclosing scrollable container, for three-finger `accessibilityScroll:`.
     public var scrollContainer: String?
     /// Supported scroll axes of `scrollContainer`.
@@ -147,11 +149,20 @@ public struct IOSAccessibilityElement: Sendable, Equatable {
     public var focused: Bool
 
     public static func == (a: Self, b: Self) -> Bool {
-        a.nodeID == b.nodeID && a.role == b.role && a.identifier == b.identifier && a.label == b.label &&
-            a.value == b.value && a.hint == b.hint && a.userInputLabels == b.userInputLabels &&
+        func equal(_ x: String?, _ y: String?) -> Bool {
+            switch (x, y) {
+            case (nil, nil): true
+            case let (x?, y?): TextUTF8Key.equalBytes(x, y)
+            default: false
+            }
+        }
+        return TextUTF8Key.equalBytes(a.nodeID, b.nodeID) && a.role == b.role &&
+            equal(a.identifier, b.identifier) && equal(a.label, b.label) &&
+            equal(a.value, b.value) && equal(a.hint, b.hint) &&
+            a.userInputLabels.elementsEqual(b.userInputLabels, by: TextUTF8Key.equalBytes) &&
             a.traits == b.traits && a.frame == b.frame && a.activatable == b.activatable &&
-            a.adjustable == b.adjustable && a.customActions == b.customActions &&
-            a.scrollContainer == b.scrollContainer && a.scrollAxes == b.scrollAxes &&
+            a.adjustable == b.adjustable && a.customActions == b.customActions && a.showsContextMenu == b.showsContextMenu &&
+            equal(a.scrollContainer, b.scrollContainer) && a.scrollAxes == b.scrollAxes &&
             a.inModal == b.inModal && a.focused == b.focused
     }
 }
@@ -216,6 +227,7 @@ public enum IOSAccessibilityRequestAction: Sendable, Equatable {
     case increment
     case decrement
     case scrollIntoView
+    case showContextMenu
     case customAction(Int32)
     /// Page scroll of a scroll container (`ActionData::ScrollUnit(ScrollUnit::Page)`).
     case scrollPage(IOSAccessibilityScrollAction)
@@ -328,14 +340,20 @@ internal enum IOSAKRole: Equatable {
         case .passwordInput: self = .passwordInput
         case .multilineTextInput: self = .multilineTextInput
         case .code: self = .code
+        case .note: self = .note
         case .blockquote: self = .blockquote
         case .searchbox: self = .searchInput
         case .spinbutton: self = .spinButton
         case .article: self = .article
+        case .window: self = .window
+        case .canvas: self = .canvas
+        case .meter: self = .meter
+        case .timer: self = .timer
+        case .document, .rowGroup, .tabPanel: self = .group
         case .terminal: self = .terminal
         case .menuBar, .menu, .separator, .listbox, .tree, .grid, .treeGrid, .radiogroup, .region, .main,
              .navigation, .banner, .complementary, .form, .search, .contentInfo, .toolbar, .splitter, .list,
-             .table:
+             .descriptionList, .term, .definition, .table:
             self = .other
         }
     }
@@ -404,7 +422,7 @@ internal extension AccessibilityNode {
     var iosSupportsPress: Bool { actions.contains(.press) }
     var iosSupportsFocus: Bool { actions.contains(.focus) }
     var iosSupportsStep: Bool { actions.contains(.increment) || actions.contains(.decrement) }
-    var iosSupportsCustomAction: Bool { !customActions.isEmpty }
+    var iosSupportsCustomAction: Bool { !customActions.isEmpty || actions.contains(.showContextMenu) }
     var iosScrollAxes: (vertical: Bool, horizontal: Bool) {
         let extras = extraActions
         return (extras.contains("scroll-up") || extras.contains("scroll-down"),
@@ -523,7 +541,7 @@ internal func iosResolveValue(_ node: AccessibilityNode, label: String?) -> Stri
         }
         if let word { return word }
     }
-    if let range = node.range, range.value.isFinite {
+    if let range = node.nativeRange {
         if role == .progressIndicator || role == .meter, range.max > range.min {
             let pct = Int64((((range.value - range.min) / (range.max - range.min)) * 100).clamped(0, 100).rounded())
             return "\(pct)%"

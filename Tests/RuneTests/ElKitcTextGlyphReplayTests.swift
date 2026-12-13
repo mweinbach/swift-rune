@@ -303,6 +303,33 @@ struct ElKitcTextGlyphReplayTests {
         #expect(glyphsRt == glyphsFresh, "replayed glyphs must match freshly walked glyphs")
     }
 
+    #if os(Linux) && canImport(CRuneDesktopText)
+    @Test func clippingAPeriodDoesNotChangeTheOrderOfMasksOnItsLine() throws {
+        let style = TextStyle(size: 18, weight: 400)
+        let line = try #require(DesktopTextLine(text: ".A", start: 0, style: style,
+                                                families: TextSystem().families(), language: nil, scale: 2))
+        let period = try #require(line.cells[0])
+        let letter = try #require(line.cells[1])
+        func paint(_ atlas: GlyphAtlas, in window: TextRasterWindow? = nil) -> [PositionedGlyph] {
+            [period, letter].flatMap { cell in
+                line.glyphs(for: cell, originX: 0, baselineY: 20, color: nil,
+                            atlas: atlas, cache: true, isolateCell: true, rasterWindow: window)
+            }
+        }
+        let full = paint(GlyphAtlas())
+        try #require(full.count == 2)
+        let clip = TextRasterWindow(lowerY: 0, upperY: full[0].rect.y - 1)
+        let scrolled = GlyphAtlas()
+        let partial = paint(scrolled, in: clip)
+        try #require(partial.count == 1)
+        #expect(partial[0].utf8Offset == 1)
+        #expect(partial[0].uv == full[1].uv)
+        let revealed = paint(scrolled)
+        #expect(revealed.map { $0.uv } == full.map { $0.uv })
+        #expect(revealed.map { $0.rect } == full.map { $0.rect })
+    }
+    #endif
+
     @Test("glyph_replay (#144): secure fields keep no glyphs")
     func secureFieldsKeepNoGlyphs() {
         struct S {

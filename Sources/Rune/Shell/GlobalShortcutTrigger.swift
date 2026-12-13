@@ -56,6 +56,12 @@ internal struct ShortcutDetails: Sendable, Hashable {
         return ShortcutDetails(id: trim(id), description: trim(description), wantsRelease: false)
     }
 
+    func portalId(_ shortcut: Shortcut) -> String { id ?? shortcut.description }
+
+    func portalDescription(_ shortcut: Shortcut) -> String {
+        description ?? "Shortcut \(shortcut)"
+    }
+
     static func hold() -> ShortcutDetails { ShortcutDetails(wantsRelease: true) }
 
     static func namedHold(_ id: String, _ description: String) -> ShortcutDetails {
@@ -74,6 +80,36 @@ internal protocol ShortcutPhaseBackendDriver: ShortcutBackendDriver {
     func register(id: UInt32, shortcut: ParsedShortcut, details: ShortcutDetails) -> Result<Void, ShortcutError>
     /// Registers a modifier double-press (feed key events into a `ShortcutDoubleTapDispatcher`).
     func registerDoublePress(id: UInt32, trigger: DoublePress, wantsRelease: Bool) -> Result<Void, ShortcutError>
+}
+
+internal struct ShortcutRegistration: Sendable {
+    let id: ShortcutId
+    let shortcut: ParsedShortcut
+    let details: ShortcutDetails
+}
+
+/// A single portal consent dialog can cover an entire startup batch.
+internal protocol ShortcutBatchBackendDriver: ShortcutBackendDriver {
+    func registerBatch(_ items: [ShortcutRegistration]) -> [Result<Void, ShortcutError>]
+}
+
+internal extension ParsedShortcut {
+    private static let portalNames = [
+        "escape": "Escape", "enter": "Return", "tab": "Tab", "backspace": "BackSpace",
+        "delete": "Delete", "insert": "Insert", "home": "Home", "end": "End", "pageup": "Prior",
+        "pagedown": "Next", "left": "Left", "right": "Right", "up": "Up", "down": "Down",
+        "printscreen": "Print", "quote": "apostrophe", "backquote": "grave"
+    ]
+
+    var portalTrigger: String {
+        var trigger = ""
+        for (bit, prefix) in [(Self.ctrlBit, "CTRL+"), (Self.altBit, "ALT+"),
+                              (Self.shiftBit, "SHIFT+"), (Self.superBit, "LOGO+")] where mods & bit != 0 {
+            trigger += prefix
+        }
+        if let name = Self.portalNames[keyName] { return trigger + name }
+        return trigger + (keyName.hasPrefix("f") && keyName.utf8.count > 1 ? keyName.uppercased() : keyName)
+    }
 }
 
 extension ShortcutPhaseBackendDriver {

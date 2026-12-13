@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune browser external surfaces</title>
+<style>* { margin: 0 } canvas { width: 32px; height: 24px }</style>
+<canvas width="32" height="24"></canvas>
+<pre id="result">Loading the Swift surface fixture…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import {RuneCycleScene} from '../../Sources/Rune/Resources/Web/rune-web-cycles.mjs';
+import {WASI, ConsoleStdout, OpenFile, File} from '/__rune/shim/index.js';
+
+const canvas = document.querySelector('canvas');
+const result = document.querySelector('#result');
+const backend = new URL(location.href).searchParams.get('backend') ?? 'webgl2';
+const reader = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently: true});
+const logs = [], frames = [], transfers = [], corners = [], requests = [];
+const prior = globalThis.rune;
+let app;
+function read() {
+    reader.drawImage(canvas, canvas.width >> 1, canvas.height >> 1, 1, 1, 0, 0, 1, 1);
+    frames.push(Array.from(reader.getImageData(0, 0, 1, 1).data));
+    reader.drawImage(canvas, 1, 1, 1, 1, 0, 0, 1, 1);
+    corners.push(Array.from(reader.getImageData(0, 0, 1, 1).data));
+}
+function tile(width, height, color, offscreen = false) {
+    const image = offscreen ? new OffscreenCanvas(width, height) : document.createElement('canvas');
+    image.width = width;
+    image.height = height;
+    const ctx = image.getContext('2d');
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, width, height);
+    return image;
+}
+async function expectDraw(issue, expected) {
+    const start = frames.length;
+    issue();
+    for (const deadline = performance.now() + 4000; performance.now() < deadline;) {
+        await new Promise(requestAnimationFrame);
+        const offset = frames.slice(start).findIndex(pixel => expected.every((v, i) => Math.abs(pixel[i] - v) <= 2));
+        if (offset >= 0) return start + offset;
+    }
+    throw Error('Missing draw of ' + expected + ', received ' + JSON.stringify({pixels: frames.slice(start, start + 6), requests: requests.slice(-6), transfers: transfers.slice(-6), logs: logs.slice(-4)}));
+}
+
+try {
+    const stdout = ConsoleStdout.lineBuffered(line => logs.push(line));
+    const wasi = new WASI(['rune-surface-probe'], [], [new OpenFile(new File([])), stdout, stdout]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/surface.wasm'),
+        {wasi_snapshot_preview1: wasi.wasiImport}, {fontDirectory: null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    const exports = {...api,
+        rune_web_scene_result(ok) {
+            if (ok) read();
+            return api.rune_web_scene_result(ok);
+        },
+        rune_web_cpu_frame(...args) {
+            const length = api.rune_web_cpu_frame(...args);
+            requests.push(['cpu', length]);
+            if (length > 0) queueMicrotask(read);
+            return length;
+        }
+    };
+    if (backend !== 'cpu') {
+        exports.rune_web_frame = () => { throw Error('Unexpected CPU fallback'); };
+        const audit = new RuneCycleScene();
+        let sequence;
+        exports.rune_web_scene = (...args) => {
+            const length = api.rune_web_scene(...args);
+            requests.push(['gpu', length]);
+            if (length > 0) {
+                const packet = audit.decode(api.memory.buffer, api.rune_web_buffer(0), length, 16384, sequence);
+                sequence = packet.sequence;
+                for (const draw of packet.surfaces) {
+                    if (draw.primary.length) transfers.push({bytes: draw.primary.length, patch: draw.patch?.regions});
+                }
+            }
+            return length;
+        };
+    }
+    app = mountRuneBrowser(canvas, {exports}, {backend, resizeTo: null});
+    await app.ready;
+    const surface = globalThis.rune.surface('probe');
+    const colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 0, 255, 255]];
+    for (const [index, color] of colors.entries()) {
+        const frame = await expectDraw(() => {
+            if (!api.rune_probe_surface_bytes(index + 1)) throw Error('Swift ByteFrame producer failed');
+            app.requestRedraw();
+        }, color);
+        if (!colors[0].every((v, i) => Math.abs(corners[frame][i] - v) <= 2)) {
+            throw Error('An unchanged pixel was overwritten during a partial upload');
+        }
+        const patch = index === 1 || index === 2;
+        const expected = patch ? {bytes: 6 * 6 * 4, patch: [[13, 9, 6, 6]]} : {bytes: 32 * 24 * 4};
+        if (backend !== 'cpu' && JSON.stringify(transfers.at(-1)) !== JSON.stringify(expected)) {
+            throw Error('Unexpected byte transfer ' + JSON.stringify(transfers));
+        }
+    }
+    const red = tile(12, 6, '#ff0000');
+    await expectDraw(() => surface.push(red), [255, 0, 0, 255]);
+    const green = tile(12, 6, '#00ff00', true);
+    await expectDraw(() => surface.push(green), [0, 255, 0, 255]);
+    const blue = await createImageBitmap(tile(18, 5, '#0000ff'));
+    await expectDraw(() => surface.push(blue), [0, 0, 255, 255]);
+    const yellow = new VideoFrame(tile(24, 6, '#ffff00'), {timestamp: 0});
+    await expectDraw(() => surface.push(yellow), [255, 255, 0, 255]);
+    if (blue.width !== 18) throw Error('A borrowed ImageBitmap was closed');
+    blue.close();
+    await expectDraw(() => surface.clear(), [0, 0, 0, 255]);
+    app.dispose();
+    app = null;
+    if (yellow.codedWidth !== 0) throw Error('The owned VideoFrame leaked after disposal');
+    let stale = false;
+    try { surface.clear(); } catch { stale = true; }
+    if (!stale || globalThis.rune !== prior) throw Error('Surface registration leaked');
+    result.textContent = 'PASS ' + JSON.stringify({backend, frames: frames.length, transfers});
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack + ' ' + logs.slice(-4).join(' / ');
+} finally {
+    app?.dispose();
+}
+</script>

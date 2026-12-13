@@ -7,7 +7,6 @@
 #include <shobjidl.h>
 #include "services_internal.h"
 
-#define RUNE_RGBA "application/x-rune-windows-rgba8"
 #define RUNE_PATHS "application/x-rune-windows-file-paths"
 static wchar_t *wide(const char *source) {
     if (!source) return NULL;
@@ -75,71 +74,52 @@ static HGLOBAL files_block(const struct RuneMimeEntry *entry) {
    by straight-alpha pixels. CF_DIBV5 is DWORD-aligned BGRA with explicit
    channel masks and a negative height for top-down rows. */
 static HGLOBAL dib_block(const struct RuneMimeEntry *entry) {
-    if (entry->length < 8) return NULL;
-    uint32_t dimensions[2];
-    memcpy(dimensions, entry->bytes, sizeof(dimensions));
-    const uint64_t pixels = (uint64_t)dimensions[0] * dimensions[1];
-    if (!pixels || pixels > (RUNE_CLIPBOARD_LIMIT - 8) / 4 || pixels * 4 != entry->length - 8) return NULL;
-    size_t length = (size_t)pixels * 4;
-    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(BITMAPV5HEADER) + length);
-    BITMAPV5HEADER *header = handle ? GlobalLock(handle) : NULL;
-    if (!header) { if (handle) GlobalFree(handle); return NULL; }
-    header->bV5Size = sizeof(*header); header->bV5Width = dimensions[0]; header->bV5Height = -(LONG)dimensions[1];
-    header->bV5Planes = 1; header->bV5BitCount = 32; header->bV5SizeImage = (DWORD)length;
-    header->bV5Compression = BI_BITFIELDS;
-    header->bV5RedMask = 0x00ff0000; header->bV5GreenMask = 0x0000ff00;
-    header->bV5BlueMask = 0x000000ff; header->bV5AlphaMask = 0xff000000;
-    header->bV5CSType = LCS_sRGB; header->bV5Intent = LCS_GM_IMAGES;
-    const uint8_t *rgba = entry->bytes + 8;
-    uint8_t *bgra = (uint8_t *)(header + 1);
-    for (size_t i = 0; i < length; i += 4) {
-        bgra[i] = rgba[i+2]; bgra[i+1] = rgba[i+1]; bgra[i+2] = rgba[i]; bgra[i+3] = rgba[i+3];
-    }
-    GlobalUnlock(handle);
-    return handle;
+    if (entry->length < 8 || entry->length > (size_t)RUNE_BITMAP_PIXELS * 4 + 8) return NULL;
+    size_t size = RUNE_DIB_V5_HEADER + entry->length - 8;
+    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
+    uint8_t *data = handle ? GlobalLock(handle) : NULL;
+    int ok = data && rune_dib_encode_v5(entry->bytes, entry->length, data, size);
+    if (data) GlobalUnlock(handle);
+    if (!ok && handle) GlobalFree(handle);
+    return ok ? handle : NULL;
 }
-/* Most Win32 drawing tools publish DIBV5 directly. Keep its alpha channel
-   and native row orientation before using GDI for older bitmap formats. */
-static int copy_dibv5(RuneMimeData *list) {
-    HGLOBAL memory = GetClipboardData(CF_DIBV5);
-    size_t capacity = memory ? GlobalSize(memory) : 0;
-    const BITMAPV5HEADER *h = capacity >= sizeof(*h) ? GlobalLock(memory) : NULL;
-    if (!h) return 0;
-    int copied = 0;
-    if (h->bV5Size != sizeof(*h) || h->bV5Planes != 1 || h->bV5BitCount != 32 ||
-        h->bV5Compression != BI_BITFIELDS || h->bV5ClrUsed || h->bV5ProfileSize ||
-        h->bV5Width <= 0 || !h->bV5Height || h->bV5RedMask != 0x00ff0000 ||
-        h->bV5GreenMask != 0x0000ff00 || h->bV5BlueMask != 0x000000ff ||
-        (h->bV5AlphaMask && h->bV5AlphaMask != 0xff000000)) goto done;
-    uint32_t width = (uint32_t)h->bV5Width;
-    uint32_t height = (uint32_t)(h->bV5Height < 0 ? -(int64_t)h->bV5Height : h->bV5Height);
-    uint64_t pixels = (uint64_t)width * height;
-    if (pixels > (RUNE_CLIPBOARD_LIMIT - 8) / 4 || pixels * 4 > capacity - sizeof(*h)) goto done;
-    size_t stride = (size_t)width * 4, length = (size_t)pixels * 4;
-    uint8_t *buffer = malloc(8 + length);
-    if (!buffer) goto done;
-    memcpy(buffer, &width, 4); memcpy(buffer + 4, &height, 4);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t *src = (const uint8_t *)(h + 1) + (h->bV5Height < 0 ? y : height - 1 - y) * stride;
-        uint8_t *dst = buffer + 8 + y * stride;
-        for (size_t i = 0; i < stride; i += 4) {
-            dst[i] = src[i+2]; dst[i+1] = src[i+1]; dst[i+2] = src[i];
-            dst[i+3] = h->bV5AlphaMask ? src[i+3] : 255;
-        }
-    }
-    copied = rune_mime_add(list, RUNE_RGBA, buffer, 8 + length);
-    free(buffer);
-done:
+
+static RuneDibStatus copy_dib(RuneMimeData *list, UINT format) {
+    HGLOBAL memory = GetClipboardData(format);
+    size_t size = memory ? GlobalSize(memory) : 0;
+    const uint8_t *data = size && size <= RUNE_DIB_LIMIT ? GlobalLock(memory) : NULL;
+    if (!data) return RUNE_DIB_INVALID;
+    size_t length;
+    uint8_t *rgba;
+    RuneDibStatus status = rune_dib_decode(data, size, &rgba, &length);
     GlobalUnlock(memory);
-    return copied;
+    if (status == RUNE_DIB_DECODED) {
+        rune_mime_add(list, RUNE_RGBA, rgba, length);
+        free(rgba);
+    }
+    return status;
 }
+
+/* Match ClipboardImage.fromPNG's header and size check before deciding
+   whether a registered PNG takes precedence over the DIB. */
+static uint32_t big_endian(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static int valid_png(const struct RuneMimeEntry *png) {
+    static const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!png || png->length < 24 || png->length > 32u * 1024u * 1024u ||
+        memcmp(png->bytes, signature, sizeof(signature)) || memcmp(png->bytes + 12, "IHDR", 4)) return 0;
+    uint32_t w = big_endian(png->bytes + 16), h = big_endian(png->bytes + 20);
+    return w && h && (uint64_t)w * h <= RUNE_BITMAP_PIXELS;
+}
+
 static void copy_bitmap(RuneMimeData *list) {
     HBITMAP bitmap = GetClipboardData(CF_BITMAP);
     BITMAP desc;
     if (!bitmap || !GetObjectW(bitmap, sizeof(desc), &desc) || desc.bmWidth <= 0 || desc.bmHeight <= 0) return;
     uint32_t width = (uint32_t)desc.bmWidth, height = (uint32_t)desc.bmHeight;
     uint64_t pixels = (uint64_t)width * height;
-    if (pixels > (RUNE_CLIPBOARD_LIMIT - 8) / 4) return;
+    if (pixels > RUNE_BITMAP_PIXELS) return;
     size_t length = (size_t)pixels * 4;
     uint8_t *buffer = malloc(8 + length);
     if (!buffer) return;
@@ -302,11 +282,16 @@ RuneMimeData *rune_clipboard_read(void) {
         char *type = utf8(name, length, &bytes);
         if (!type) continue;
         const char *mime = type;
+        if (!strcmp(type, RUNE_RGBA) || !strcmp(type, RUNE_PATHS)) { free(type); continue; }
         if (!strcmp(type, "HTML Format")) mime = "text/html";
         else if (!strcmp(type, "Rich Text Format")) mime = "text/rtf";
         else if (!strcmp(type, "PNG")) mime = "image/png";
         else if (!strcmp(type, "ExcludeClipboardContentFromMonitorProcessing")) mime = RUNE_CONCEALED;
-        else if (!strchr(type, '/') && strcmp(type, RUNE_CONCEALED)) { free(type); continue; }
+        else if (!strchr(type, '/') && strcmp(type, RUNE_CONCEALED) &&
+                 strcmp(type, "UniformResourceLocatorW") && strcmp(type, "UniformResourceLocator")) {
+            free(type);
+            continue;
+        }
         HGLOBAL memory = GetClipboardData(format);
         size_t size = memory ? GlobalSize(memory) : 0;
         if (size <= RUNE_CLIPBOARD_LIMIT && memory && !rune_mime_find(list, mime)) {
@@ -324,7 +309,19 @@ RuneMimeData *rune_clipboard_read(void) {
         }
         free(type);
     }
-    if (!rune_mime_find(list, "image/png") && !copy_dibv5(list)) copy_bitmap(list);
+    const struct RuneMimeEntry *png = rune_mime_find(list, "image/png");
+    if (!valid_png(png)) {
+        int has_v5 = IsClipboardFormatAvailable(CF_DIBV5);
+        int has_dib = IsClipboardFormatAvailable(CF_DIB);
+        RuneDibStatus first = has_v5 ? copy_dib(list, CF_DIBV5) : RUNE_DIB_INVALID;
+        if (first != RUNE_DIB_DECODED) {
+            RuneDibStatus second = has_dib ? copy_dib(list, CF_DIB) : RUNE_DIB_INVALID;
+            /* A corrupt or oversized image must never reach GetDIBits. */
+            if (!png && second != RUNE_DIB_DECODED &&
+                ((!has_v5 && !has_dib) || first == RUNE_DIB_UNSUPPORTED ||
+                 (!has_v5 && second == RUNE_DIB_UNSUPPORTED))) copy_bitmap(list);
+        }
+    }
     if (sizes) GlobalUnlock(sizes_handle);
     CloseClipboard();
     return list;
@@ -359,9 +356,29 @@ static HRESULT add_item(RuneDesktopPicker *picker, IShellItem *item) {
     }
     return hr;
 }
+void rune_picker_parent(RuneDesktopPicker *picker, uintptr_t hwnd) {
+    if (picker) { picker->parent = hwnd; picker->standalone = 0; }
+}
+void rune_picker_standalone(RuneDesktopPicker *picker) {
+    if (picker) { picker->parent = 0; picker->standalone = 1; }
+}
+uint32_t rune_picker_thread_id(void) { return GetCurrentThreadId(); }
+static BOOL CALLBACK close_visible_picker(HWND hwnd, LPARAM data) {
+    DWORD process = 0;
+    if (GetWindowThreadProcessId(hwnd, &process) && process == GetCurrentProcessId() &&
+        IsWindowVisible(hwnd) && PostMessageW(hwnd, WM_CLOSE, 0, 0)) *(int *)data = 1;
+    return TRUE;
+}
+int rune_picker_close_dialogs(uint32_t thread_id) {
+    int posted = 0;
+    if (thread_id) EnumThreadWindows(thread_id, close_visible_picker, (LPARAM)&posted);
+    return posted;
+}
+
 int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multiple,
                      const char *title, const char *directory, const char *filename) {
     if (!picker) return -1;
+    picker->selected_filter = 0;
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) return -1;
     IFileDialog *dialog = NULL;
@@ -371,6 +388,11 @@ int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multi
     const size_t count = folders ? 0 : picker->filters->count;
     COMDLG_FILTERSPEC *filters = count ? calloc(count, sizeof(*filters)) : NULL;
     wchar_t *wide_title = wide(title), *wide_dir = wide(directory), *wide_name = wide(filename);
+    wchar_t *confirm = wide(picker->confirm_label), *name_field = wide(picker->name_field_label);
+    if ((picker->confirm_label && !confirm) || (picker->name_field_label && !name_field)) {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
     hr = CoCreateInstance(save ? &CLSID_FileSaveDialog : &CLSID_FileOpenDialog, NULL,
                           CLSCTX_INPROC_SERVER, &IID_IFileDialog, (void **)&dialog);
     if (FAILED(hr)) goto done;
@@ -382,9 +404,12 @@ int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multi
     if (multiple && !save && !folders) flags |= FOS_ALLOWMULTISELECT;
     // `FileDialogOptions.addToRecent == false` keeps the choice out of Recent files (bf6dd2573).
     if (picker->dont_add_to_recent) flags |= FOS_DONTADDTORECENT;
+    else flags &= ~FOS_DONTADDTORECENT;
     hr = IFileDialog_SetOptions(dialog, flags);
     if (FAILED(hr)) goto done;
     if (wide_title && *wide_title) IFileDialog_SetTitle(dialog, wide_title);
+    if (confirm && FAILED(hr = IFileDialog_SetOkButtonLabel(dialog, confirm))) goto done;
+    if (name_field && FAILED(hr = IFileDialog_SetFileNameLabel(dialog, name_field))) goto done;
     if (wide_name && *wide_name && !folders) IFileDialog_SetFileName(dialog, wide_name);
     if (wide_dir && *wide_dir) {
         IShellItem *folder = NULL;
@@ -413,8 +438,21 @@ int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multi
             if (FAILED(hr)) goto done;
         }
     }
-    hr = IFileDialog_Show(dialog, GetActiveWindow());
+    HWND owner = picker->standalone ? NULL : (picker->parent ? (HWND)picker->parent : GetActiveWindow());
+    if (picker->parent) {
+        DWORD process = 0;
+        if (!GetWindowThreadProcessId(owner, &process) || process != GetCurrentProcessId()) {
+            hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            goto done;
+        }
+    }
+    hr = IFileDialog_Show(dialog, owner);
     if (FAILED(hr)) goto done;
+    if (save && count) {
+        UINT index = 0;
+        if (SUCCEEDED(IFileDialog_GetFileTypeIndex(dialog, &index)) && index <= count)
+            picker->selected_filter = index;
+    }
     if (multiple && !save && !folders) {
         hr = IFileDialog_QueryInterface(dialog, &IID_IFileOpenDialog, (void **)&open);
         if (FAILED(hr)) goto done;
@@ -439,6 +477,7 @@ done:
         free((void *)filters[i].pszName); free((void *)filters[i].pszSpec);
     }
     free(filters); free(wide_title); free(wide_dir); free(wide_name);
+    free(confirm); free(name_field);
     CoUninitialize();
     return hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ? 0 : SUCCEEDED(hr) && picker->count ? 1 : -1;
 }

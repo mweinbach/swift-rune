@@ -468,6 +468,14 @@ internal func computeGridLayout<Tree: LayoutTree>(
     var firstBaselineY: Float? = nil
 
     if input.runMode == .performLayout {
+        tree.setDetailedGridInfo(node, DetailedGridInfo(
+            columns: detailedTracks(colTracks, start: colShift, count: explicitColCount),
+            rows: detailedTracks(rowTracks, start: rowShift, count: explicitRowCount),
+            items: items.map {
+                DetailedGridItemsInfo(rowStart: $0.rowStart + 1, rowEnd: $0.rowEnd + 1,
+                                      columnStart: $0.colStart + 1, columnEnd: $0.colEnd + 1)
+            }
+        ))
         let defaultJustifyItems = style.justifyItems ?? .stretch
         let defaultAlignItems = style.alignItems ?? .stretch
 
@@ -617,6 +625,26 @@ internal func computeGridLayout<Tree: LayoutTree>(
 
 // MARK: - Grid Helpers
 
+private func detailedTracks(_ tracks: [GridTrack], start: Int, count: Int) -> DetailedGridTracksInfo {
+    var spans: [Range<Int>] = []
+    var begin: Int?
+    let positions: [Line<Float>] = tracks.enumerated().map { i, track in
+        if track.isCollapsed {
+            if begin == nil { begin = i }
+        } else if let start = begin {
+            spans.append(start..<i)
+            begin = nil
+        }
+        return Line(start: track.offset, end: track.offset + track.baseSize)
+    }
+    if let start = begin { spans.append(start..<tracks.count) }
+    return DetailedGridTracksInfo(
+        negativeImplicitTracks: start, explicitTracks: count,
+        positiveImplicitTracks: max(0, tracks.count - start - count),
+        positions: positions, collapsedTracks: spans
+    )
+}
+
 private func expandTemplateTracks(
     components: [GridTemplateComponent],
     containerSize: Float?,
@@ -662,7 +690,7 @@ private func computeAutoRepeatCount(
     containerSize: Float?,
     gap: Float
 ) -> Int {
-    guard let avail = containerSize, avail > 0 else { return 1 }
+    guard let avail = containerSize, avail.isFinite, avail > 0 else { return 1 }
     var singleRepSize: Float = 0
     for t in repeatedTracks {
         if let v = t.min.definiteValue(avail) {
@@ -674,9 +702,12 @@ private func computeAutoRepeatCount(
         }
     }
     let unit = singleRepSize + gap * Float(repeatedTracks.count)
-    if unit <= 0 { return 1 }
-    let count = Int(((avail + gap) / unit).rounded(.down))
-    return Swift.max(1, count)
+    guard unit.isFinite, unit > 0 else { return 1 }
+    // A fractional point minimum cannot generate an unbounded number of
+    // implicit lines. Keep the count representable by GridPlacement.line.
+    let count = ((Double(avail) + Double(gap)) / Double(unit)).rounded(.down)
+    let limit = Int(Int16.max) / Swift.max(1, repeatedTracks.count)
+    return Int(Swift.max(1, Swift.min(count, Double(limit))))
 }
 
 private func buildLineNameMap(explicitCount: Int, explicitNames: [[String]]) -> [String: [Int]] {

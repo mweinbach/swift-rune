@@ -110,7 +110,11 @@ internal enum GaneshArea {
         switch shape {
         case .path(let els): return els
         case .oval(let center, let radii): return GaneshConvex.oval(center: center, radii: radii)
-        case .rounded: return []
+        case .rounded(let lo, let hi, let r):
+            var builder = GPathBuilder()
+            builder.keepConics = true
+            pushRoundRect(&builder, lo: lo, hi: hi, r: r)
+            return builder.finish().map(elementsOfPath) ?? []
         }
     }
 
@@ -481,21 +485,30 @@ internal enum GaneshIcon {
         return gBound(n ?? 1.0, 0, 1)
     }
 
-    private static func numbers(_ s: String) -> [Float] {
-        var out: [Float] = []
-        var cur = ""
-        var prev: Character = " "
-        for c in s {
-            let starts = (c == "-" || c == "+") && prev != "e" && prev != "E"
-            if c == "," || c.isWhitespace || (starts && !cur.isEmpty) {
-                if let v = Float(cur) { out.append(v) }
-                cur.removeAll(keepingCapacity: true)
+    /// Split at Unicode whitespace, commas and adjacent signs. Slice the
+    /// source directly so each coordinate avoids building a scratch string.
+    static func numbers(_ source: String, finiteOnly: Bool = false) -> [Float] {
+        var values: [Float] = []
+        var start = source.startIndex
+        var previous: Unicode.Scalar = " "
+        let scalars = source.unicodeScalars
+        func append(until end: String.Index) {
+            if start < end, let value = Float(source[start..<end]), !finiteOnly || value.isFinite {
+                values.append(value)
             }
-            if !(c == "," || c.isWhitespace) { cur.append(c) }
-            prev = c
         }
-        if let v = Float(cur) { out.append(v) }
-        return out
+        for index in scalars.indices {
+            let ch = scalars[index]
+            let separator = ch == "," || ch.properties.isWhitespace
+            let sign = (ch == "-" || ch == "+") && previous != "e" && previous != "E"
+            if separator || (sign && start < index) {
+                append(until: index)
+                start = separator ? scalars.index(after: index) : index
+            }
+            previous = ch
+        }
+        append(until: source.endIndex)
+        return values
     }
 
     private static func parseTransform(_ list: String) -> GTransform {
@@ -726,7 +739,7 @@ internal enum GaneshIcon {
             return acc
         }
         if body.contains("<animate") || body.contains("<set") {
-            switch SVGAnimatedIcons.renderRestCoverage(body: body, viewBox: icon.viewBox, px: px, size: size, origin: origin) {
+            switch SVGAnimatedIcons.renderRestCoverage(body: body, viewBox: icon.viewBox, px: px, size: size, origin: origin, strokeScale: qStrokeScale) {
             case .rendered(let cov):
                 return cov
             case .rejected:

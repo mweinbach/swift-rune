@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8"><title>Direct glyph outline uploads</title><pre id="result">Running…</pre>
+<script type="module">
+import { RuneWebGL, loadRuneShaders } from '../../Sources/Rune/Resources/Web/rune-webgl.mjs';
+import { RuneWebGPU } from '../../Sources/Rune/Resources/Web/rune-webgpu.mjs';
+import { readRuneCanvas } from '../../Sources/Rune/Resources/Web/rune-web-capture.mjs';
+
+// One contour in a single band. The two instances select Windfoil and Slug
+// over the same record. Both sample from the original prefix after growth.
+function scene(first, used, revision = 1) {
+    const buffer = new ArrayBuffer(56 + 2*128 + 32 + (used-first)*16 + 5);
+    const u32 = new Uint32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
+    const f32 = new Float32Array(buffer, 0, u32.length);
+    u32.set([0x32475352, 32, 16, 2048 | 7, 2, 1, 1, 1, 1]);
+    f32[12] = 1;
+    for (let i=0; i<2; ++i) {
+        const at = 14 + 32*i;
+        f32.set([16*i,0,16,16, 16*i+4,12,1,1, 1,1,1,1, 0,0,0,i,
+                 0,2,0,1, 0,0,0,0, 0,0,32,16], at);
+    }
+    let pos = 14 + 64;
+    u32.set([1,2,3,4, revision,0,first,used], pos);
+    pos += 8;
+    if (!first) {
+        u32.set([1,1,0,0, 2,4,0,0], pos);
+        pos += 8;
+        for (const [x,y,a,b] of [[0,0,8,0],[8,0,8,8],[8,8,0,8],[0,8,0,0]]) {
+            f32.set([x,y,(x+a)/2,(y+b)/2,a,b,0,Math.max(x,a)], pos);
+            pos += 8;
+        }
+    }
+    return buffer;
+}
+
+async function check(api) {
+    const canvas = document.createElement('canvas');
+    const driver = api === 'WebGL' ? await RuneWebGL.create(canvas,await loadRuneShaders()) : await RuneWebGPU.create(canvas);
+    try {
+        const warming = driver.prepareOutlines();
+        if (warming !== driver.prepareOutlines()) throw Error(api+' issued duplicate compile');
+        if (!await warming) throw Error(api+' could not link outline pipeline '+driver.info.outlineError);
+        let writes=0;
+        const backend = driver.outlineBackend, original = backend.write;
+        backend.write = (...args) => { writes += args.at(-1).length / 4; original(...args); };
+        for (const [first,used,rev] of [[0,10,1],[10,4100,1],[4100,4100,1],[0,10,2]]) {
+            const packet = scene(first,used,rev);
+            const before = writes;
+            driver.device?.pushErrorScope('validation');
+            driver.draw(packet,0,packet.byteLength);
+            const {data} = await readRuneCanvas(driver, 0, 0, 32, 16);
+            const error = driver.gl ? driver.gl.getError() : (await driver.device.popErrorScope())?.message;
+            if (error) throw Error(api+' graphics error '+error);
+            if (writes-before !== used-first) throw Error(api+' wrong append size '+writes);
+            for (let y=0; y<16; y++) for (let x=0; x<32; x++) {
+                const inside = (x%16)>=4 && (x%16)<12 && y>=4 && y<12;
+                const i = 4*(32*y+x);
+                const want = inside ? 255 : 0;
+                if (Math.abs(data[i]-want)>1 || data[i+3]!==255) {
+                    throw Error(api+' glyph '+[x,y]+' expected '+want+' at '+used+' got '+data.slice(i,i+4));
+                }
+            }
+        }
+        return writes;
+    } finally { driver.dispose(); }
+}
+try {
+    const gl = await check('WebGL'), gpu = await check('WebGPU');
+    document.getElementById('result').textContent = 'PASS Windfoil and Slug, growth, append-only and replacement '+JSON.stringify({gl,gpu});
+} catch (error) { document.getElementById('result').textContent = 'FAIL '+error.stack; }
+</script>

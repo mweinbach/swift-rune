@@ -48,7 +48,7 @@ struct RemainingExampleParityTests {
         let last = try #require(rt.state.last)
         #expect(last.0 == "Read")
         #expect(last.1.text == "Hi")
-        #expect(last.1.html == "<b>Hi</b><img src=x>")
+        #expect(last.1.html == #"<b>Hi</b><img src="x">"#)
     }
 
     // Upstream: examples/rich-clipboard/src/main.rs:72
@@ -91,6 +91,35 @@ struct RemainingExampleParityTests {
         #expect(board.readRich(sanitizeUntrustedHTML: false) == sampleRichPayload())
     }
 
+    @Test("drag-out cancels an unclaimed app or custom MIME tile in the same frame", arguments: [false, true])
+    func unclaimedDragOut(custom: Bool) throws {
+        let state = DragOutState(file: URL(fileURLWithPath: "/tmp/a.txt"),
+            app: URL(fileURLWithPath: "/Applications/Example.app"), customScene: custom)
+        let rt = Runtime(state: state, viewport: Vec2(520, 200), pixelScale: 2, systemDark: true, view: dragOutView)
+        rt.frame(at: 0)
+        let key = custom ? "custom" : "app"
+        let rect = try #require(rt.element(byKey: key)?.rect)
+        let p = Vec2(rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+        rt.pointerMove(to: p, at: 0.01)
+        rt.pointerDown(at: p, at: 0.02)
+        rt.pointerMove(to: Vec2(p.x + 20, p.y), at: 0.03)
+        #expect(rt.events.contains { $0.hasPrefix("drag-out ") && $0.hasSuffix(key) })
+        rt.frame(at: 0.04)
+        #expect(rt.takeDragOut() == nil)
+        #expect(rt.state.dragging == nil)
+        #expect(rt.state.last?.0 == key)
+        #expect(rt.state.last?.1 == .cancelled)
+    }
+
+    @Test func dragTileUsesTheTitleAndLabelMetricsFromTheTheme() {
+        let file = URL(fileURLWithPath: "/tmp/a.txt")
+        let tile = dragOutTile(DragOutState(file: file, app: file), key: "file",
+                               title: "A file", detail: "a.txt") { DragItem().file($0.file) }
+        let styles = tile.children.map(\.textStyle)
+        #expect(styles.map(\.size) == [Tok.Typography.title.size, Tok.Typography.label.size])
+        #expect(styles.map(\.weight) == [Tok.Typography.title.weight, Tok.Typography.label.weight])
+    }
+
     // Upstream: examples/drag-out/src/main.rs:68 (unblocked drag state + tile layout)
     @Test("drag-out: renders file/app/text tiles and dims active tile while dragging")
     func dragOutTileLayoutAndDragState() throws {
@@ -112,10 +141,10 @@ struct RemainingExampleParityTests {
         rt.pointerMove(to: appCenter, at: 0.01)
         rt.pointerDown(at: appCenter, at: 0.02)
         rt.pointerMove(to: Vec2(appCenter.x + 20, appCenter.y), at: 0.03)
+        let started = try #require(rt.takeDragOut())
+        #expect(rt.state.dragging == nil)
         rt.frame(at: 0.04)
         #expect(rt.state.dragging == "app")
-
-        let started = try #require(rt.takeDragOutStart())
         #expect(started.item.files == [URL(fileURLWithPath: "/Applications/Example.app")])
 
         rt.finishDragOut(.copied, at: 0.05)
@@ -146,8 +175,8 @@ struct RemainingExampleParityTests {
         rt.pointerMove(to: fileCenter, at: 0.01)
         rt.pointerDown(at: fileCenter, at: 0.02)
         rt.pointerMove(to: Vec2(fileCenter.x + 24, fileCenter.y), at: 0.03)
+        let fileDrag = try #require(rt.takeDragOut())
         rt.frame(at: 0.04)
-        let fileDrag = try #require(rt.takeDragOutStart())
         #expect(fileDrag.item.files == [state.file])
         #expect(rt.state.dragging == "file")
 
@@ -162,13 +191,24 @@ struct RemainingExampleParityTests {
         rt.pointerMove(to: textCenter, at: 0.07)
         rt.pointerDown(at: textCenter, at: 0.08)
         rt.pointerMove(to: Vec2(textCenter.x + 24, textCenter.y), at: 0.09)
+        let textDrag = try #require(rt.takeDragOut())
         rt.frame(at: 0.10)
-        let textDrag = try #require(rt.takeDragOutStart())
         #expect(textDrag.item.text == "Hello from Rune")
         rt.finishDragOut(.cancelled, at: 0.11)
         rt.frame(at: 0.12)
         #expect(rt.state.last?.0 == "text")
         #expect(rt.state.last?.1 == .cancelled)
+    }
+
+    @Test func dropZoneTitlesUseTheSameMetricsAsDragTiles() {
+        let rt = Runtime(state: DropFilesState(), viewport: Vec2(680, 420), pixelScale: 2, view: dropFilesView)
+        let titles = rt.frameSnapshot(at: 0).snapshot.commands.compactMap { command -> PaintTextRun? in
+            guard case let .text(run) = command, ["Pictures", "Folder", "Anything"].contains(run.display)
+                else { return nil }
+            return run
+        }
+        #expect(titles.count == 3)
+        #expect(titles.allSatisfy { $0.style.size == Tok.Typography.title.size && $0.style.weight == Tok.Typography.title.weight })
     }
 
     // Upstream: examples/drop-files/src/main.rs:75 (unblocked zone layout & formatting)
@@ -295,15 +335,22 @@ struct RemainingExampleParityTests {
         }
     }
 
-    // Upstream: examples/kit-gallery/src/layer_timing.rs:40, 84 (manual #[ignore] GPU baseline benchmarks)
-    @Test(
-        "kit-gallery: disabled_controls_match_legacy_pixels & disabled_controls_gpu_cost",
-        .disabled("Manual upstream #[ignore] GPU baseline benchmark requiring RUNE_KIT_PIXEL_BASELINE & Metal timestamp queries")
-    )
-    func kitGalleryLayerTimingManualBenchmarks() {}
-
     @Test("phase2 batch A: background, showreel, cursed-settings, and lab App/.poll/.scene wiring")
     func phase2BatchAAppPollAndSceneWiring() throws {
+        struct SceneTrace: Decodable {
+            struct Node: Decodable {
+                let key: String?
+                let states: [String]?
+                let children: [Node]?
+
+                func isChecked(_ name: String) -> Bool {
+                    if key == name { return states?.contains("checked") == true }
+                    return children?.contains { $0.isChecked(name) } == true
+                }
+            }
+            let anim_t: Double
+            let accessibility: Node
+        }
         let bg = try HeadlessRunner.run(
             RuneBackgroundApp.makeApp(arguments: ["--headless"]),
             args: ToolingArgs.parse(["--scene", "ticked"])
@@ -322,7 +369,9 @@ struct RemainingExampleParityTests {
         )
         let srTree = String(decoding: sr.treeJSON, as: UTF8.self)
         #expect(srTree.contains("fire-flames"))
-        #expect(srTree.contains("\"anim_t\" : 1.6"))
+        // Accumulating fractional frame durations can round by a few ulps.
+        let fire = try JSONDecoder().decode(SceneTrace.self, from: sr.treeJSON)
+        #expect(abs(fire.anim_t - 1.6) < 1e-12)
         let srDeploy = try HeadlessRunner.run(
             RuneShowreelApp.makeApp(),
             args: ToolingArgs.parse(["--scene", "deploy", "--at", "3.6"])
@@ -333,9 +382,12 @@ struct RemainingExampleParityTests {
             RuneCursedSettingsApp.makeApp(),
             args: ToolingArgs.parse(["--scene", "fire", "--at", "0.8"])
         )
-        let csTree = String(decoding: cs.treeJSON, as: UTF8.self)
-        #expect(csTree.contains("firewall-flames"))
-        #expect(csTree.contains("\"anim_t\" : 0.8"))
+        // The compositor paints the flames under the allowed-apps card.
+        // CursedEffectsTests also checks the layer emitted by this scene.
+        let network = try JSONDecoder().decode(SceneTrace.self, from: cs.treeJSON)
+        #expect(network.accessibility.isChecked("firewall-switch"))
+        #expect(network.accessibility.isChecked("static-switch"))
+        #expect(abs(network.anim_t - 0.8) < 1e-12)
 
         let lab0 = try HeadlessRunner.run(
             RuneLabApp.makeApp(),

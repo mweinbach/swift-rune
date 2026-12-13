@@ -1,5 +1,6 @@
 import Foundation
 import Rune
+import RunePerf
 
 /// Built scenes, kept by source, style and hover, so a diagram rebuilt with nothing new costs a
 /// lookup, and a diagram streaming in builds each line held to the one before (`rune_mermaid::scenes`).
@@ -8,12 +9,15 @@ import Rune
 /// going first, and compares keys whole, so sources whose hashes collide never share a scene.
 /// A streaming source drops the shorter strings of the line it is growing, so however long a line
 /// runs it never pushes out the line before it, which each of its strings holds to.
-/// At thread rest it keeps only what the last commit used.
+/// Each window keeps its own cache. At rest it retains only the scenes used
+/// in that window's last commit.
 enum MermaidScenes {
     /// Scenes kept at most.
-    static let cacheLen = 32
+    static let cacheLen = 24
     /// Estimated bytes of scenes kept, unless one scene alone is larger.
-    static let cacheBytes = 8 << 20
+    static let cacheBytes = 4 << 20
+    static let staleCommits: UInt64 = 2_048
+    static let memoryGauge = MemoryGauge.heap("rune.mermaid.scenes")
     /// How many uncached lines back a growing build replays synchronously to keep small diagrams and
     /// multi-line streaming chunks deterministic without stalling a frame on a large cold burst or tab
     /// switch (upstream `MAX_HELD_LINES`).
@@ -23,7 +27,23 @@ enum MermaidScenes {
     /// the same instance, so `MermaidDrawingModel.sameLayout` can compare identity.
     final class Shared: Sendable {
         let scene: MermaidScene
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        private let source: String
+        init(_ scene: MermaidScene, source: String) {
+            self.scene = scene
+            self.source = source
+        }
+        #else
         init(_ scene: MermaidScene) { self.scene = scene }
+        #endif
+
+        func svg(_ style: MermaidTheme, framed: Bool) -> String {
+            #if os(WASI) && RUNE_BROWSER_ASSETS
+            (try? MermaidBrowser.svg(source, style: style, framed: framed).get()) ?? ""
+            #else
+            MermaidSVG.render(scene, paint: style, framed: framed)
+            #endif
+        }
     }
 
     /// A scene (or why it could not be built) and, for one built growing, what its layouts leave
@@ -40,6 +60,7 @@ enum MermaidScenes {
             self.memory = memory
         }
 
+        #if !os(WASI) || !RUNE_BROWSER_ASSETS
         init(scene: MermaidScene?, memory: SteadyMemory?) {
             if let s = scene {
                 self.result = .success(Shared(s))
@@ -48,6 +69,7 @@ enum MermaidScenes {
             }
             self.memory = memory
         }
+        #endif
     }
 
     /// What a scene is kept by (`scenes::Lookup`).
@@ -60,6 +82,7 @@ enum MermaidScenes {
         let growing: Bool
         /// Layout measures labels in the app's fonts.
         let fontEpoch: UInt64
+        let webGeneration: UInt64
 
         init(
             src: String,
@@ -67,7 +90,8 @@ enum MermaidScenes {
             hover: (MermaidHover, Color)?,
             growing: Bool,
             hash: UInt64? = nil,
-            fontEpoch: UInt64? = nil
+            fontEpoch: UInt64? = nil,
+            webGeneration: UInt64? = nil
         ) {
             let epoch = fontEpoch ?? TextMeasure.currentFontEpoch
             self.src = src
@@ -75,6 +99,7 @@ enum MermaidScenes {
             self.hover = hover
             self.growing = growing
             self.fontEpoch = epoch
+            self.webGeneration = webGeneration ?? webReadyGeneration()
             if let h = hash {
                 self.hash = h
             } else {
@@ -90,14 +115,18 @@ enum MermaidScenes {
                 }
                 hasher.combine(growing)
                 hasher.combine(epoch)
+                hasher.combine(self.webGeneration)
                 self.hash = UInt64(bitPattern: Int64(hasher.finalize()))
             }
         }
 
         /// Whether `self` and `other` differ only in source.
         func sameButSource(_ other: Lookup) -> Bool {
+            fontEpoch == other.fontEpoch && webGeneration == other.webGeneration && sameButSourceAndEpoch(other)
+        }
+
+        func sameButSourceAndEpoch(_ other: Lookup) -> Bool {
             growing == other.growing
-                && fontEpoch == other.fontEpoch
                 && MermaidScenes.sameHover(hover, other.hover)
                 && MermaidScenes.sameStyle(style, other.style)
         }
@@ -135,6 +164,7 @@ enum MermaidScenes {
         let hover: (MermaidHover, Color)?
         let growing: Bool
         let fontEpoch: UInt64
+        let webGeneration: UInt64
         let built: Built
         let bytes: Int
         /// When it was last looked up or kept, in `Cache.clock` ticks.
@@ -143,30 +173,44 @@ enum MermaidScenes {
         var commit: UInt64
 
         var key: Lookup {
-            Lookup(src: src, style: style, hover: hover, growing: growing, hash: hash, fontEpoch: fontEpoch)
+            Lookup(src: src, style: style, hover: hover, growing: growing, hash: hash, fontEpoch: fontEpoch, webGeneration: webGeneration)
         }
 
         func matches(_ k: Lookup) -> Bool {
             hash == k.hash && src == k.src && key.sameButSource(k)
         }
 
-        /// Whether a growing `k` has outgrown this: the same source, a line no shorter, cut short.
-        func outgrownBy(_ k: Lookup) -> Bool {
+        /// A fresh layout replaces the same source or a prefix on the same
+        /// growing line, even if the font epoch has advanced.
+        func superseded(by k: Lookup) -> Bool {
+            guard key.sameButSourceAndEpoch(k) else { return false }
+            if src == k.src { return true }
             guard k.growing, k.src.utf8.count > src.utf8.count else { return false }
             let kBytes = k.src.utf8
             let sBytes = src.utf8
             guard kBytes.starts(with: sBytes) else { return false }
             let tailStart = kBytes.index(kBytes.startIndex, offsetBy: sBytes.count)
-            return !kBytes[tailStart...].contains(UInt8(ascii: "\n")) && key.sameButSource(k)
+            return !kBytes[tailStart...].contains(UInt8(ascii: "\n"))
         }
     }
 
     struct Cache: Sendable {
         private var entries: [Entry] = []
         private(set) var bytes: Int = 0
+        var builds = 0
         private var clock: UInt64 = 0
+        private var gauge = MemoryLease.empty(gauge: MermaidScenes.memoryGauge)
 
         init() {}
+
+        var trackedBytes: Int64 { gauge.bytes }
+
+        private mutating func syncGauge() {
+            if !isKnownUniquelyReferenced(&gauge) {
+                gauge = MemoryLease.empty(gauge: MermaidScenes.memoryGauge)
+            }
+            gauge.set(Int64(bytes))
+        }
 
         var count: Int { entries.count }
 
@@ -176,11 +220,11 @@ enum MermaidScenes {
         }
 
         /// The scene kept for `k`, marked as just used.
-        mutating func get(_ k: Lookup) -> Built? {
+        mutating func get(_ k: Lookup, at now: UInt64 = runtimeCommitGeneration()) -> Built? {
             guard let i = entries.firstIndex(where: { $0.matches(k) }) else { return nil }
             clock &+= 1
             entries[i].used = clock
-            entries[i].commit = commitGeneration()
+            entries[i].commit = now
             return entries[i].built
         }
 
@@ -190,10 +234,17 @@ enum MermaidScenes {
         }
 
         /// Keeps `built` for `k`, estimated at `bytes`, making room for it.
-        mutating func insertSized(_ k: Lookup, _ built: Built, bytes: Int) {
-            entries.removeAll { $0.matches(k) || $0.outgrownBy(k) }
+        mutating func insertSized(
+            _ k: Lookup, _ built: Built, bytes: Int, at now: UInt64 = runtimeCommitGeneration()
+        ) {
+            entries.removeAll { $0.superseded(by: k) }
             recount()
-            while !entries.isEmpty && (entries.count >= MermaidScenes.cacheLen || self.bytes + bytes > MermaidScenes.cacheBytes) {
+            if now > 0 && self.bytes > MermaidScenes.cacheBytes / 2 {
+                removeStale(at: now)
+                recount()
+            }
+            while !entries.isEmpty &&
+                    (entries.count >= MermaidScenes.cacheLen || self.bytes > MermaidScenes.cacheBytes - bytes) {
                 var oldestIdx = 0
                 var oldestUsed = entries[0].used
                 for idx in 1..<entries.count {
@@ -216,18 +267,35 @@ enum MermaidScenes {
                 hover: k.hover,
                 growing: k.growing,
                 fontEpoch: k.fontEpoch,
+                webGeneration: k.webGeneration,
                 built: built,
                 bytes: bytes,
                 used: clock,
-                commit: commitGeneration()
+                commit: now
             ))
+            syncGauge()
         }
 
-        /// Drops what the last commit didn't use, and the spare room.
-        mutating func rest() {
-            let now = commitGeneration()
-            entries.removeAll { !(now > 0 && $0.commit == now) }
-            entries = Array(entries)
+        private mutating func removeStale(at now: UInt64) {
+            entries.removeAll {
+                $0.commit != 0 && now > $0.commit && now - $0.commit > MermaidScenes.staleCommits
+            }
+        }
+
+        /// Rest keeps just the last commit. A periodic trim also keeps recent
+        /// layouts warm while the window continues to render.
+        mutating func rest(at now: UInt64 = runtimeCommitGeneration()) {
+            entries = entries.filter { now > 0 && $0.commit == now }
+            recount()
+        }
+
+        mutating func trimUnused(at now: UInt64) {
+            removeStale(at: now)
+            if entries.isEmpty {
+                entries = []
+            } else if entries.capacity > max(entries.count * 2, 4) * 2 {
+                entries = entries.map { $0 }
+            }
             recount()
         }
 
@@ -235,10 +303,12 @@ enum MermaidScenes {
             entries.removeAll()
             bytes = 0
             clock = 0
+            syncGauge()
         }
 
         private mutating func recount() {
             bytes = entries.reduce(0) { $0 + $1.bytes }
+            syncGauge()
         }
     }
 
@@ -250,88 +320,94 @@ enum MermaidScenes {
     }
 
     private static func shapesBytes(_ shapes: [Shape]) -> Int {
-        shapes.reduce(0) { acc, s in
-            acc + MemoryLayout<Shape>.stride + s.ops.count * MemoryLayout<Shape.Op>.stride
+        var bytes = shapes.count * MemoryLayout<Shape>.stride
+        for shape in shapes {
+            bytes += shape.ops.count * MemoryLayout<Shape.Op>.stride
+            for case let .fillDiagram(spec, _, _, budget) in shape.ops {
+                bytes += spec.heapBytes
+                if budget != nil { bytes += MemoryLayout<PathBudget>.stride }
+            }
         }
+        return bytes
     }
 
     /// About how many bytes a kept scene holds (`scenes::built_bytes`).
     private static func builtBytes(src: String, built: Built) -> Int {
-        let sceneBytes: Int
-        if let s = built.scene {
-            let titleBytes = s.title?.utf8.count ?? 0
-            let piecesBytes = s.pieces.reduce(0) { acc, p in
-                acc + MemoryLayout<ScenePiece>.stride + p.key.utf8.count + shapesBytes(p.shapes)
-            }
-            let labelsBytes = s.labels.reduce(0) { acc, l in
-                acc + MemoryLayout<CanvasLabel>.stride + l.text.utf8.count
-            }
-            let keysBytes = s.labelKeys.reduce(0) { acc, k in
-                acc + MemoryLayout<LabelKey>.stride + k.key.utf8.count
-            }
-            let hoversBytes = s.hovers.reduce(0) { acc, h in
-                acc + MemoryLayout<HoverSpot>.stride
-                    + h.key.utf8.count
-                    + shapesBytes(h.shapes)
-                    + h.labels.count * MemoryLayout<Int>.stride
-            }
-            let opsBytes = s.ops.reduce(0) { acc, op in
-                acc + MemoryLayout<CanvasOp>.stride + opPointsCount(op) * MemoryLayout<Vec2>.stride
-            }
-            sceneBytes = MemoryLayout<MermaidScene>.size
-                + titleBytes
-                + piecesBytes
-                + labelsBytes
-                + keysBytes
-                + hoversBytes
-                + opsBytes
-        } else {
-            sceneBytes = 0
-        }
+        let sceneBytes = built.scene.map(sceneBytesFor) ?? 0
         return MemoryLayout<Entry>.size + src.utf8.count + sceneBytes + (built.memory?.heapBytes() ?? 0)
     }
 
-    private final class ThreadState {
-        var cache = Cache()
-        var builds = 0
-        var restHookRegistered = false
+    static func sceneBytesFor(_ s: MermaidScene) -> Int {
+        let titleBytes = s.title?.utf8.count ?? 0
+        let piecesBytes = s.pieces.reduce(0) { acc, p in
+            acc + MemoryLayout<ScenePiece>.stride + p.key.utf8.count + shapesBytes(p.shapes)
+        }
+        let labelsBytes = s.labels.reduce(0) { acc, l in
+            acc + MemoryLayout<CanvasLabel>.stride + l.text.utf8.count
+        }
+        let keysBytes = s.labelKeys.reduce(0) { acc, k in
+            acc + MemoryLayout<LabelKey>.stride + k.key.utf8.count
+        }
+        let hoversBytes = s.hovers.reduce(0) { acc, h in
+            acc + MemoryLayout<HoverSpot>.stride
+                + h.key.utf8.count
+                + shapesBytes(h.shapes)
+                + h.labels.count * MemoryLayout<Int>.stride
+        }
+        let opsBytes = s.ops.reduce(0) { acc, op in
+            acc + MemoryLayout<CanvasOp>.stride + opPointsCount(op) * MemoryLayout<Vec2>.stride
+        }
+        return MemoryLayout<MermaidScene>.size
+            + titleBytes
+            + piecesBytes
+            + labelsBytes
+            + keysBytes
+            + hoversBytes
+            + opsBytes
     }
 
-    private static let threadKey = "com.rune.mermaid.scenes.state"
-
-    private static func threadState() -> ThreadState {
-        let state = runeExecutionLocal(forKey: threadKey, create: ThreadState.init)
-        if !state.restHookRegistered {
-            state.restHookRegistered = true
-            RuntimeRestHooks.register {
-                restScenes()
-            }
-        }
-        return state
+    static func scenesSlot() -> RuntimeSlot<Cache> {
+        runtimeSlotWithTrim(Cache.init, rest: { $0.rest(at: $1) }, trim: { $0.trimUnused(at: $1) })
     }
 
     static var buildCount: Int {
-        get { threadState().builds }
-        set { threadState().builds = newValue }
+        get { scenesSlot().value.builds }
+        set { scenesSlot().value.builds = newValue }
     }
 
     static func withCache<R>(_ body: (inout Cache) -> R) -> R {
-        let state = threadState()
-        return body(&state.cache)
+        scenesSlot().withValue(body)
     }
 
     static func clearCache() {
-        let state = threadState()
-        state.cache.clear()
-        state.builds = 0
+        withCache {
+            $0.clear()
+            $0.builds = 0
+        }
     }
 
     static func restScenes() {
-        threadState().cache.rest()
+        withCache { $0.rest() }
     }
 
     private static func cached(_ key: Lookup) -> Built? {
-        threadState().cache.get(key)
+        withCache { $0.get(key) }
+    }
+
+    /// The first text measurement may initialize the font database. Any
+    /// other change during layout could have mixed two sets of metrics.
+    static func settledEpoch(_ before: UInt64, _ after: UInt64) -> UInt64? {
+        before == after || (before == 0 && after == 1) ? after : nil
+    }
+
+    static func cacheBuilt(_ key: Lookup, _ built: Built) {
+        if case .failure(.moduleUnavailable) = built.result { return }
+        guard key.webGeneration == webReadyGeneration(),
+              let epoch = settledEpoch(key.fontEpoch, TextMeasure.currentFontEpoch) else { return }
+        let settled = epoch == key.fontEpoch ? key : Lookup(
+            src: key.src, style: key.style, hover: key.hover, growing: key.growing, fontEpoch: epoch
+        )
+        withCache { $0.insert(settled, built) }
     }
 
     /// `source`'s scene, from the cache or built and kept; held to `prev` when it is `.some`.
@@ -346,7 +422,7 @@ enum MermaidScenes {
             return hit
         }
         let b = build(source, theme: theme, hover: hover, prev: prev)
-        threadState().cache.insert(key, b)
+        cacheBuilt(key, b)
         return b
     }
 
@@ -356,7 +432,10 @@ enum MermaidScenes {
         hover: (MermaidHover, Color)?,
         prev: SteadyMemory??
     ) -> Built {
-        threadState().builds += 1
+        buildCount += 1
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        return MermaidBrowser.scene(source, style: theme, hover: hover, previous: prev)
+        #else
         func makeScene() -> Result<MermaidScene, MermaidError> {
             tryRenderScene(source, theme: theme, hover: hover)
         }
@@ -376,6 +455,7 @@ enum MermaidScenes {
             mem.size = (try? finalResult.get().scene.size) ?? held
             return Built(result: finalResult, memory: mem)
         }
+        #endif
     }
 
     static func tryGrowing(
@@ -383,14 +463,27 @@ enum MermaidScenes {
         theme: MermaidTheme,
         hover: (MermaidHover, Color)?
     ) -> Result<Shared, MermaidError> {
+        growingBuilt(source, theme: theme, hover: hover).result
+    }
+
+    static func growingBuilt(
+        _ source: String,
+        theme: MermaidTheme,
+        hover: (MermaidHover, Color)?
+    ) -> Built {
         let trimmed = trimTrailingWhitespace(source)
         if let hit = cached(Lookup(src: trimmed, style: theme, hover: hover, growing: true)) {
-            return hit.result
+            return hit
         }
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        if !MermaidBrowser.isReady {
+            return build(trimmed, theme: theme, hover: hover, prev: .some(nil))
+        }
+        #endif
         var chain: [String] = [trimmed]
         var prev: SteadyMemory? = nil
         var truncated = false
-        while let last = chain.last, let nl = last.lastIndex(of: "\n") {
+        while let last = chain.last, let nl = last.lastIndex(where: { $0 == "\n" || $0 == "\r\n" }) {
             let shorter = trimTrailingWhitespace(String(last[..<nl]))
             if let hit = cached(Lookup(src: shorter, style: theme, hover: hover, growing: true)) {
                 prev = hit.memory
@@ -402,22 +495,18 @@ enum MermaidScenes {
             }
             chain.append(shorter)
         }
-        let last = chain.removeFirst()
+        let last = chain[0]
         // On a large cold burst with no cached prefix within `maxHeldLines`, nobody ever saw the
         // earlier intermediate lines: keep only `before` (the line right before `last`, cached for
         // subsequent tokens on `last`'s line) so a burst never replays dozens of throwaway layouts.
-        if truncated && chain.count > 1 {
-            chain.removeSubrange(1...)
-        }
-        let before = chain.first
-        for s in chain.reversed() {
+        let prefixes = truncated && chain.count > 2 ? chain[1..<2] : chain[1...]
+        for s in prefixes.reversed() {
+            let key = s == prefixes.first ? Lookup(src: s, style: theme, hover: hover, growing: true) : nil
             let b = build(s, theme: theme, hover: hover, prev: .some(prev))
-            if s == before {
-                threadState().cache.insert(Lookup(src: s, style: theme, hover: hover, growing: true), b)
-            }
+            if let key { cacheBuilt(key, b) }
             prev = b.memory
         }
-        return built(last, theme: theme, hover: hover, prev: .some(prev)).result
+        return built(last, theme: theme, hover: hover, prev: .some(prev))
     }
 
     static func growing(

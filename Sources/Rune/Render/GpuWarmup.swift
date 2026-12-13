@@ -153,6 +153,25 @@ public final class WarmedGpuHandle: @unchecked Sendable {
     public let warmedAt: Date
     public let librariesWarmed: Int
 
+    #if canImport(QuartzCore)
+    // Only an unused renderer can cross the worker boundary. Handing it
+    // out consumes the payload, leaving the device lease usable elsewhere.
+    private let rendererLock = NSLock()
+    private var renderer: MetalRenderer?
+
+    fileprivate func compileRenderer() throws {
+        let ready = try MetalRenderer(warmed: self)
+        rendererLock.withLock { renderer = ready }
+    }
+
+    internal func takeRenderer() -> MetalRenderer? {
+        rendererLock.withLock {
+            defer { renderer = nil }
+            return isAlive ? renderer : nil
+        }
+    }
+    #endif
+
     public init(
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
@@ -296,7 +315,7 @@ public final class PrewarmSlot: @unchecked Sendable {
         slotGeneration &+= 1
         dropped = result
         result = nil
-        currentState = .idle
+        currentState = shut ? .done : .idle
         cond.broadcast()
         cond.unlock()
         prepared?.forget(dropWaiting: false)
@@ -310,7 +329,7 @@ public final class PrewarmSlot: @unchecked Sendable {
         slotGeneration &+= 1
         dropped = result
         result = nil
-        currentState = .idle
+        currentState = shut ? .done : .idle
         cond.broadcast()
         cond.unlock()
         prepared?.forget(dropWaiting: true)
@@ -391,7 +410,11 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
     private let cond = NSCondition()
     private var parked: ParkedEntry?
     private var parkGeneration: UInt64 = 0
+    private var policyGeneration: UInt64 = 0
     private var makingUntil: Date?
+    private var activeBuilds = 0
+    private var stopped = false
+    private static let workerKey = "Rune.WarmGpuCoordinator.worker"
     private var pendingCompletions: [@Sendable (WarmedGpuHandle?) -> Void] = []
     private let prewarmSlot: PrewarmSlot
 
@@ -415,6 +438,7 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
         }
 
         let tracker = GpuDeviceTracker(device: dev)
+        GpuEvents.recordReady(backend: .metal)
 
         // Warm core shader libraries (prefers precompiled `.metallib` when bundled & fresh).
         var loaded = 0
@@ -439,27 +463,21 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
         )
         texDesc.usage = [.renderTarget]
         texDesc.storageMode = .private
-        if let tex = dev.makeTexture(descriptor: texDesc),
-           let cmdBuf = queue.makeCommandBuffer() {
-            tracker.attach(to: cmdBuf)
-            let rpd = MTLRenderPassDescriptor()
-            rpd.colorAttachments[0].texture = tex
-            rpd.colorAttachments[0].loadAction = .clear
-            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            rpd.colorAttachments[0].storeAction = .store
-            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
-                enc.endEncoding()
-            }
-            cmdBuf.commit()
-            cmdBuf.waitUntilCompleted()
-        }
+        guard let tex = dev.makeTexture(descriptor: texDesc),
+              let cmdBuf = queue.makeCommandBuffer() else { return nil }
+        tracker.attach(to: cmdBuf)
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = tex
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        rpd.colorAttachments[0].storeAction = .store
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
 
-        if emitEvents {
-            GpuEvents.presented()
-        }
-
-        guard !tracker.isLost else { return nil }
-        return WarmedGpuHandle(
+        guard cmdBuf.status == .completed, !tracker.isLost else { return nil }
+        let warmed = WarmedGpuHandle(
             device: dev,
             commandQueue: queue,
             tracker: tracker,
@@ -467,6 +485,13 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
             warmedAt: Date(),
             librariesWarmed: loaded
         )
+        #if canImport(QuartzCore)
+        do { try warmed.compileRenderer() }
+        catch { return nil }
+        #endif
+        guard warmed.isAlive else { return nil }
+        if emitEvents { GpuEvents.presented() }
+        return warmed
     }
 
     /// Warms a GPU on a background thread and parks it for `GpuWarmPolicy.lingerDuration` (30s) for `surfaceGpu()`.
@@ -487,7 +512,9 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
         completion: (@Sendable (WarmedGpuHandle?) -> Void)?
     ) {
         let until = now.addingTimeInterval(GpuWarmPolicy.lingerDuration)
+        let useWallClock = abs(now.timeIntervalSinceNow) < 5.0
         cond.lock()
+        guard !stopped else { cond.unlock(); return }
         if let entry = parked, entry.handle.isAlive, now <= entry.expiresAt {
             let extended = max(entry.expiresAt, until)
             parkGeneration &+= 1
@@ -500,7 +527,9 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
             completion?(entry.handle)
             return
         }
+        let retired = parked
         parked = nil
+        defer { withExtendedLifetime(retired) {} }
         if let currentUntil = makingUntil {
             makingUntil = max(currentUntil, until)
             if let completion {
@@ -510,24 +539,37 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
             return
         }
         makingUntil = until
-        let myWarmGen = parkGeneration &+ 1
-        parkGeneration = myWarmGen
+        activeBuilds += 1
+        let startedUnder = policyGeneration
+        parkGeneration &+= 1
         if let completion {
             pendingCompletions.append(completion)
         }
         cond.unlock()
 
-        startGpuWarmThread(named: "rune-gpu-warm") { [weak self] in
+        startGpuWarmThread(named: "rune-gpu-warm") { [self] in
+            Thread.current.threadDictionary[Self.workerKey] = self
+            defer {
+                Thread.current.threadDictionary.removeObject(forKey: Self.workerKey)
+                self.cond.lock()
+                self.activeBuilds -= 1
+                self.cond.broadcast()
+                self.cond.unlock()
+            }
+            guard self.cond.withLock({ !self.stopped && self.policyGeneration == startedUnder }) else { return }
             let handle = Self.warmSynchronously(
                 device: device,
                 pixelFormat: pixelFormat,
                 emitEvents: emitEvents
             )
-            guard let self else {
-                completion?(handle)
+            // Slow device creation cannot spend the unclaimed linger
+            // interval. Explicit test timestamps continue to use their clock.
+            let completed = useWallClock ? Date() : now
+            self.cond.lock()
+            guard !self.stopped, startedUnder == self.policyGeneration else {
+                self.cond.unlock()
                 return
             }
-            self.cond.lock()
             let deadline = self.makingUntil
             self.makingUntil = nil
             let callbacks = self.pendingCompletions
@@ -537,10 +579,9 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
             if let handle, handle.isAlive, let deadline {
                 self.parkGeneration &+= 1
                 expireGen = self.parkGeneration
-                self.parked = ParkedEntry(handle: handle, parkedAt: now, expiresAt: deadline)
-                if abs(now.timeIntervalSinceNow) < 5.0 {
-                    expireAt = deadline
-                }
+                let expiry = max(deadline, completed.addingTimeInterval(GpuWarmPolicy.lingerDuration))
+                self.parked = ParkedEntry(handle: handle, parkedAt: completed, expiresAt: expiry)
+                if useWallClock { expireAt = expiry }
             }
             self.cond.broadcast()
             self.cond.unlock()
@@ -549,6 +590,7 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
                 self.scheduleExpirySweep(at: expireAt, generation: expireGen)
             }
             for cb in callbacks {
+                guard self.cond.withLock({ !self.stopped && self.policyGeneration == startedUnder }) else { break }
                 cb(handle)
             }
         }
@@ -558,11 +600,12 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
         let delay = max(0, expiresAt.timeIntervalSinceNow)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
-            self.cond.lock()
-            if self.parkGeneration == generation {
-                self.parked = nil
+            let retired = self.cond.withLock { () -> ParkedEntry? in
+                guard self.parkGeneration == generation else { return nil }
+                defer { self.parked = nil }
+                return self.parked
             }
-            self.cond.unlock()
+            withExtendedLifetime(retired) {}
         }
     }
 
@@ -575,18 +618,30 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
         guard handle.isAlive else { return }
         let expiresAt = now.addingTimeInterval(max(0, linger))
         cond.lock()
+        guard !stopped, makingUntil == nil else { cond.unlock(); return }
+        if let entry = parked, entry.handle.isAlive && now <= entry.expiresAt {
+            cond.unlock()
+            return
+        }
+        let retired = parked
         parkGeneration &+= 1
+        let generation = parkGeneration
         parked = ParkedEntry(handle: handle, parkedAt: now, expiresAt: expiresAt)
         cond.broadcast()
         cond.unlock()
+        withExtendedLifetime(retired) {}
+        if abs(now.timeIntervalSinceNow) < 5.0 {
+            scheduleExpirySweep(at: expiresAt, generation: generation)
+        }
     }
 
     /// Returns a parked (or prewarmed) GPU handle if alive and within its TTL, waiting if `warmGpu` is still running (`warm_tests.rs`).
     public func surfaceGpu(at now: Date = Date()) -> WarmedGpuHandle? {
         cond.lock()
-        while makingUntil != nil {
+        while !stopped && makingUntil != nil {
             cond.wait()
         }
+        guard !stopped else { cond.unlock(); return nil }
         if let entry = parked {
             parked = nil
             cond.unlock()
@@ -601,13 +656,12 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
 
     /// Sweeps an expired or lost parked handle without returning it.
     public func sweepExpired(at now: Date = Date()) {
-        cond.lock()
-        if let entry = parked {
-            if !entry.handle.isAlive || now > entry.expiresAt {
-                parked = nil
-            }
+        let retired = cond.withLock { () -> ParkedEntry? in
+            guard let entry = parked, !entry.handle.isAlive || now > entry.expiresAt else { return nil }
+            parked = nil
+            return entry
         }
-        cond.unlock()
+        withExtendedLifetime(retired) {}
     }
 
     /// Access to the background prewarm slot.
@@ -616,28 +670,71 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
     /// Shuts the prewarm slot down before teardown (`prewarm::shutdown`, `d7ca6c5eb`).
     @discardableResult
     public func shutdownPrewarm(timeout: TimeInterval = WarmMachine.shutdownTimeoutSeconds) -> WarmMachine.ShutdownOutcome {
-        prewarmSlot.shutdown(timeout: timeout)
+        let timeout = timeout.isFinite ? max(0, timeout) : WarmMachine.shutdownTimeoutSeconds
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        let callbacks = retireHandles(stop: true)
+        let prewarm = prewarmSlot.shutdown(timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
+        withExtendedLifetime(callbacks) {}
+        var remaining = 0
+        if case .timedOut(let count) = prewarm { remaining = count }
+        let reentrant = (Thread.current.threadDictionary[Self.workerKey] as? WarmGpuCoordinator) === self
+        cond.lock()
+        while !reentrant && activeBuilds > 0 {
+            let left = deadline - ProcessInfo.processInfo.systemUptime
+            if left <= 0 { break }
+            _ = cond.wait(until: Date(timeIntervalSinceNow: left))
+        }
+        remaining += activeBuilds
+        cond.unlock()
+        return remaining == 0 ? .drained : .timedOut(remaining: remaining)
     }
 
     /// Reopens a shut-down prewarm slot (`device::reopen_prewarm`).
     public func reopenPrewarm() {
+        cond.lock()
+        defer { cond.unlock() }
+        guard activeBuilds == 0 else { return }
         prewarmSlot.reopen()
+        if !prewarmSlot.isShutDown { stopped = false }
     }
 
     /// Clears any parked or prewarmed handle (for tests).
-    public func resetForTesting() {
+    /// Retire cached and in-flight handles issued under the old policy. A
+    /// late GPU thread must never take callbacks from the next generation.
+    private func retireHandles(stop: Bool = false) -> [@Sendable (WarmedGpuHandle?) -> Void] {
         cond.lock()
+        if stop { stopped = true }
+        policyGeneration &+= 1
         parkGeneration &+= 1
+        let retired = parked
         parked = nil
         makingUntil = nil
         let callbacks = pendingCompletions
         pendingCompletions.removeAll()
         cond.broadcast()
         cond.unlock()
-        for cb in callbacks {
-            cb(nil)
+        withExtendedLifetime(retired) {}
+        return callbacks
+    }
+
+    func invalidateForPolicyChange() {
+        let callbacks = retireHandles()
+        #if os(macOS)
+        if prewarmSlot.state != .idle && !prewarmSlot.isShutDown {
+            prewarmSlot.restart()
+        } else {
+            prewarmSlot.discard()
         }
+        #else
+        prewarmSlot.discard()
+        #endif
+        for cb in callbacks { cb(nil) }
+    }
+
+    public func resetForTesting() {
+        let callbacks = retireHandles()
         prewarmSlot.cancel()
+        for cb in callbacks { cb(nil) }
     }
 }
 #endif

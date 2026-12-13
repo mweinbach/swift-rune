@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(CoreFoundation)
+#if !os(WASI) && canImport(CoreFoundation)
 import CoreFoundation
 #endif
 #if canImport(Dispatch)
@@ -29,23 +29,57 @@ import CoreGraphics
 
 /// Declarative application specification (`rune::App<State>`).
 public struct AppSpec<State> {
+    var inspectSocketEndpoint: String?
+    var inspectInputDenied = false
     public var title: String
     public var size: Vec2
     public var minSize: Vec2?
     public var dark: Bool?
+    public var colorScheme: ColorScheme = .system
     public var srgbBlend: Bool
+    public var wideColor: Bool
+    public var wideColorBlend: WideColorBlend
+    public var wideColorDepth: WideColorDepth
+    public var systemChrome: SystemChrome
+    public var frameSink: (any FrameSink)? = nil
+    public var gpuFrameSink: (any GpuFrameSink)? = nil
+    public var maxNativeMaterials = MAX_NATIVE_MATERIALS
+    public var gpuLossPolicy: GpuLossPolicy = .default
+    var settleState: ((State) -> Bool)?
+    var settleTimeout: Double?
+    var strictKeys: Bool?
     public var makeState: () -> State
-    /// Named scene presets invokable via `--scene <name>` for instant visual QA snapshots.
-    public var scenes: [String: (inout State, inout Tx) -> Void]
-    public var sceneOrder: [String] = []
+    var needsStateFactory = false
+    var playgroundStateFactory: (() -> State)?
+    var makePlaygroundState: () -> State { playgroundStateFactory ?? makeState }
+    var sceneRegistry = SceneRegistry<State>()
+    /// Swift dictionary view of the named presets. Use `scene(_:_:)` and
+    /// `sceneOrder` for names with distinct but canonically equivalent UTF-8.
+    public var scenes: [String: (inout State, inout Tx) -> Void] {
+        get { sceneRegistry.dictionary }
+        set { sceneRegistry.dictionary = newValue }
+    }
+    public var sceneOrder: [String] {
+        get { sceneRegistry.order }
+        set { sceneRegistry.order = newValue }
+    }
     public var fonts: [Data]
     public var families: [String]
+    public internal(set) var familyFeatureDefaults: FamilyFeatureMap = [:]
     public var setup: ((Waker) -> Void)?
+    /// Mutate the initialized state after restoration and before the first view.
+    public var setupState: ((inout State, Waker) -> Void)?
     public var poll: ((inout State, Double, inout Tx) -> Bool)?
+    public var onClockChange: ClockChangeHandler<State>?
+    public var ambientFpsValue: Float?
+    public var unfocusedFpsValue: Float?
+    public var onRest: ((inout State, inout Tx) -> Bool)?
+    public var onActiveTrim: ((inout State, inout Tx) -> Bool)?
     public var onKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onFileDrop: ((inout State, [URL], inout Tx) -> Void)?
     public var onFileDropPhase: ((inout State, FileDropPhase, inout Tx) -> Void)?
     public var view: (State, inout Cx<State>) -> El<State>
+    internal var turnHooks: WindowTurnHooks<State>?
 
     public init(
         title: String = "Rune",
@@ -53,12 +87,18 @@ public struct AppSpec<State> {
         minSize: Vec2? = nil,
         dark: Bool? = nil,
         srgbBlend: Bool = true,
+        wideColor: Bool = false,
+        wideColorBlend: WideColorBlend = .linear,
+        wideColorDepth: WideColorDepth = .float16,
+        systemChrome: SystemChrome = SystemChrome(),
         state: @autoclosure @escaping () -> State,
         scenes: [String: (inout State, inout Tx) -> Void] = [:],
         fonts: [Data] = [],
         families: [String] = [],
         setup: ((Waker) -> Void)? = nil,
+        setupState: ((inout State, Waker) -> Void)? = nil,
         poll: ((inout State, Double, inout Tx) -> Bool)? = nil,
+        onClockChange: ClockChangeHandler<State>? = nil,
         onKey: ((inout State, KeyEvent, inout Tx) -> Bool)? = nil,
         onFileDrop: ((inout State, [URL], inout Tx) -> Void)? = nil,
         onFileDropPhase: ((inout State, FileDropPhase, inout Tx) -> Void)? = nil,
@@ -69,13 +109,18 @@ public struct AppSpec<State> {
         self.minSize = minSize
         self.dark = dark
         self.srgbBlend = srgbBlend
+        self.wideColor = wideColor
+        self.wideColorBlend = wideColorBlend
+        self.wideColorDepth = wideColorDepth
+        self.systemChrome = systemChrome
         self.makeState = state
-        self.scenes = scenes
-        self.sceneOrder = scenes.keys.sorted()
+        self.sceneRegistry = SceneRegistry(scenes, order: scenes.keys.sorted())
         self.fonts = fonts
         self.families = families
         self.setup = setup
+        self.setupState = setupState
         self.poll = poll
+        self.onClockChange = onClockChange
         self.onKey = onKey
         self.onFileDrop = onFileDrop
         self.onFileDropPhase = onFileDropPhase
@@ -83,26 +128,36 @@ public struct AppSpec<State> {
     }
 
     public func scene(_ name: String, _ apply: @escaping (inout State) -> Void) -> Self {
-        var copy = self
-        copy.scenes[name] = { s, _ in apply(&s) }
-        if !copy.sceneOrder.contains(name) {
-            copy.sceneOrder.append(name)
-        }
-        return copy
+        scene(name) { state, _ in apply(&state) }
     }
 
     public func scene(_ name: String, _ apply: @escaping (inout State, inout Tx) -> Void) -> Self {
         var copy = self
-        copy.scenes[name] = apply
-        if !copy.sceneOrder.contains(name) {
-            copy.sceneOrder.append(name)
-        }
+        copy.sceneRegistry.register(name, apply)
         return copy
     }
 
     public func srgbBlend(_ enabled: Bool) -> Self {
         var copy = self
         copy.srgbBlend = enabled
+        return copy
+    }
+
+    public func wideColor(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.wideColor = enabled
+        return copy
+    }
+
+    public func wideColorBlend(_ blend: WideColorBlend) -> Self {
+        var copy = self
+        copy.wideColorBlend = blend
+        return copy
+    }
+
+    public func wideColorDepth(_ depth: WideColorDepth) -> Self {
+        var copy = self
+        copy.wideColorDepth = depth
         return copy
     }
 
@@ -133,6 +188,15 @@ public struct AppSpec<State> {
     public func setup(_ hook: @escaping (Waker) -> Void) -> Self {
         var copy = self
         copy.setup = hook
+        copy.setupState = nil
+        return copy
+    }
+
+    /// Run once before the first view, and again when a live edit reruns setup.
+    public func setup(_ hook: @escaping (inout State, Waker) -> Void) -> Self {
+        var copy = self
+        copy.setup = nil
+        copy.setupState = hook
         return copy
     }
 
@@ -168,6 +232,9 @@ public struct ToolingMarkOffset: Sendable, Equatable {
 
 /// Parsed headless CLI arguments (`rune::tooling::Args`).
 public struct ToolingArgs: Sendable, Equatable {
+    /// The Swift headless API returns a final image in addition to any
+    /// requested files. Process startup only consumes the run report.
+    internal var returnsFinalImage = true
     public var snapPath: String? = nil
     public var treePath: String? = nil
     public var sceneName: String? = nil
@@ -182,6 +249,8 @@ public struct ToolingArgs: Sendable, Equatable {
     public var viewportOverride: Vec2? = nil
     public var darkOverride: Bool? = nil
     public var reducedMotion: Bool = false
+    public var prefer = HeadlessPreferences()
+    public var textScale: Float?
     public var timeScale: Double = 1.0
     public var cpuBootDirectory: String?
     public var cpuBootThreads: Int = 6
@@ -190,6 +259,17 @@ public struct ToolingArgs: Sendable, Equatable {
     /// Require the platform GPU driver for captures, surfacing initialization errors.
     public var requireGPU: Bool = false
     public var durationOverride: Double? = nil
+    public var untilIdle: Double?
+    public var maxDuration: Double?
+    public var clipOut: String?
+    public var videoFps: Double?
+    public var seekable = false
+    public var shutter: Shutter?
+    public var videoCodec: VideoCodec?
+    public var prores: ProResProfile?
+    public var crf: UInt8?
+    public var bitrate: String?
+    public var videoRate: Double { videoFps ?? fps }
     public var durationAuto: Bool = false
     public var atTime: Double? = nil
     public var atMark: ToolingMarkOffset? = nil
@@ -201,6 +281,12 @@ public struct ToolingArgs: Sendable, Equatable {
     public var cropRects: [[Float]] = []
     public var stripEvery: Int? = nil
     public var listScenes: Bool = false
+    public var json: Bool = false
+    public var listStories = false
+    public var listStoriesPath: String?
+    public var planPath: String?
+    public var stageSize: Vec2?
+    public var stageOnly = false
     public var hasPlayground: Bool = false
     public var playgroundName: String? = nil
     public var playgroundVariant: String? = nil
@@ -216,6 +302,8 @@ public struct ToolingArgs: Sendable, Equatable {
     public var listWindows: Bool = false
     public var chromeOverlay: Bool = false
     public var realtime: Bool = false
+    public var inspectSocket: String?
+    public var inspectBackground = false
     public var windowScriptPath: String? = nil
     public var tracePath: String? = nil
     public var traceAll: Bool = false
@@ -231,6 +319,8 @@ public struct ToolingArgs: Sendable, Equatable {
     public var htmlTemplatePath: String? = nil
     public var htmlWidths: [Float] = []
     public var hotEnabled: Bool = false
+    public var snapOnPatch: String?
+    public var hotControl: String?
     public var hotPath: String? = nil
     public var hotThemePath: String? = nil
     public var hotKnobsPath: String? = nil
@@ -279,9 +369,12 @@ public struct ToolingArgs: Sendable, Equatable {
     }
 
     public var isHeadlessRequested: Bool {
+        if snapOnPatch != nil { return true }
+        if inspectSocket != nil && realtime && !isNative { return true }
+        if untilIdle != nil || maxDuration != nil || clipOut != nil || shutter != nil { return true }
         if snapPath != nil || cpuBootDirectory != nil || cropKey != nil || parseError != nil { return true }
         if treePath != nil || htmlPath != nil || videoPath != nil || stripPath != nil || desktopPath != nil { return true }
-        if listScenes || firstPixels || listWindows { return true }
+        if listScenes || listStories || firstPixels || listWindows || planPath != nil { return true }
         if !isNative {
             if scriptArg != nil || tracePath != nil || frameCount != nil || durationOverride != nil { return true }
             if durationAuto || outDir != nil || framesDir != nil { return true }
@@ -307,17 +400,21 @@ public struct ToolingArgs: Sendable, Equatable {
     /// Resolves a `mark:` expression (without the `mark:` prefix) against loaded script marks.
     /// Exact mark names win before splitting trailing `+SECONDS` / `-SECONDS` offsets (`headless.rs`).
     public static func resolveMarkTime(_ spec: String, marks: [String: Double]) throws -> Double {
-        if let exact = marks[spec] {
+        try resolveMarkTime(spec, known: marks.keys.sorted()) { marks[$0] }
+    }
+
+    static func resolveMarkTime(_ spec: String, known: [String], lookup: (String) -> Double?) throws -> Double {
+        if let exact = lookup(spec) {
             return max(0.0, exact)
         }
-        let known = Array(marks.keys).sorted()
+        guard !spec.isEmpty else { throw ToolingError.unknownMark(name: spec, known: known) }
         var idx = spec.index(after: spec.startIndex)
         while idx < spec.endIndex {
             let ch = spec[idx]
             if ch == "+" || ch == "-" {
                 if let offset = Double(spec[idx...]), offset.isFinite {
                     let name = String(spec[..<idx])
-                    guard let base = marks[name] else {
+                    guard let base = lookup(name) else {
                         throw ToolingError.unknownMark(name: name, known: known)
                     }
                     return max(0.0, base + offset)
@@ -331,8 +428,44 @@ public struct ToolingArgs: Sendable, Equatable {
         throw ToolingError.unknownMark(name: spec, known: known)
     }
 
-    public static func parse(_ arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> ToolingArgs {
+    func resolvedStartTime(known: [String], lookup: (String) -> Double?) throws -> Double {
+        if let expr = startMarkExpr { return try Self.resolveMarkTime(expr, known: known, lookup: lookup) }
+        if let mark = startMark {
+            guard let base = lookup(mark.name) else {
+                throw ToolingError.unknownMark(name: mark.name, known: known)
+            }
+            return max(0, base + mark.offset)
+        }
+        return startTime
+    }
+
+    public static func parse() -> ToolingArgs {
+        #if os(WASI) && !RUNE_TOOLING
+        ToolingProcessArgs.setExtraArgs([])
+        return ToolingArgs()
+        #else
+        let argv = Array(CommandLine.arguments.dropFirst())
+        guard processToolingEnabled() else {
+            var args = ToolingArgs()
+            args.extraArgs = argv
+            return args
+        }
+        var args = parse(argv)
+        #if !os(WASI) && (DEBUG || RUNE_TOOLING)
+        args.applyInspectionEnvironment(ProcessInfo.processInfo.environment, devTooling: true)
+        #endif
+        return args
+        #endif
+    }
+
+    public static func parse(_ arguments: [String]) -> ToolingArgs {
         var out = ToolingArgs()
+        #if os(WASI) && !RUNE_TOOLING
+        ToolingProcessArgs.setExtraArgs(arguments)
+        out.extraArgs = arguments
+        return out
+        #else
+        var invalidPlanDefault: String?
         var i = 0
         while i < arguments.count {
             let arg = arguments[i]
@@ -443,8 +576,15 @@ public struct ToolingArgs: Sendable, Equatable {
                 if i + 1 < arguments.count {
                     let v = arguments[i + 1]
                     if let n = Int(v) {
-                        out.frameCount = max(1, n)
+                        out.frameCount = max(0, n)
+                    } else if let number = Double(v) {
+                        if number.isFinite, let n = Int(exactly: max(0, number.rounded(.towardZero))) {
+                            out.frameCount = n
+                        } else {
+                            out.parseError = "--frames exceeds the frame counter"
+                        }
                     } else {
+                        // Swift also accepts a frame dump directory here.
                         out.framesDir = v
                     }
                     i += 1
@@ -453,30 +593,82 @@ public struct ToolingArgs: Sendable, Equatable {
                 if i + 1 < arguments.count { out.outDir = arguments[i + 1]; i += 1 }
             case "--strip":
                 if i + 1 < arguments.count { out.stripPath = arguments[i + 1]; i += 1 }
-            case "--cols":
-                if i + 1 < arguments.count, let v = Int(arguments[i + 1]) { out.stripCols = max(1, v); i += 1 }
+            case "--cols", "--every":
+                if i + 1 < arguments.count {
+                    i += 1
+                    if let value = Double(arguments[i]), value.isFinite,
+                       let count = Int(exactly: max(1, value.rounded(.towardZero))) {
+                        if arg == "--cols" { out.stripCols = count } else { out.stripEvery = count }
+                    } else {
+                        out.parseError = "not a number: \(arguments[i])"
+                    }
+                }
             case "--fps":
-                if i + 1 < arguments.count, let v = Double(arguments[i + 1]) { out.fps = max(1, v); i += 1 }
+                if i + 1 < arguments.count {
+                    i += 1
+                    if let v = Double(arguments[i]), v.isFinite, v > 0 { out.fps = v }
+                    else { out.parseError = "--fps must be finite and above zero" }
+                }
             case "--scale":
                 if i + 1 < arguments.count, let v = Float(arguments[i + 1]), v.isFinite && v > 0 {
                     out.pixelScale = v
                 }
                 if i + 1 < arguments.count { i += 1 }
             case "--time-scale":
-                if i + 1 < arguments.count, let v = Double(arguments[i + 1]) { out.timeScale = max(0.01, v); i += 1 }
+                if i + 1 < arguments.count {
+                    i += 1
+                    if let v = Double(arguments[i]), v.isFinite { out.timeScale = max(0.01, v) }
+                    else { out.parseError = "not a number: \(arguments[i])" }
+                }
+            case "--seekable": out.seekable = true
+            case "--shutter", "--codec", "--prores", "--crf", "--bitrate":
+                let flag = arguments[i]
+                if i + 1 < arguments.count {
+                    i += 1
+                    do {
+                        switch flag {
+                        case "--shutter": out.shutter = try Shutter.parse(arguments[i])
+                        case "--codec": out.videoCodec = try VideoCodec.parse(arguments[i])
+                        case "--prores": out.prores = try ProResProfile.parse(arguments[i])
+                        case "--crf": out.crf = try parseCRF(arguments[i])
+                        default: out.bitrate = try parseBitrate(arguments[i])
+                        }
+                    } catch { out.parseError = error.localizedDescription }
+                } else { out.parseError = flag + " needs a value" }
+            case "--until-idle", "--max-duration", "--clip-out", "--video-fps":
+                let flag = arguments[i]
+                if i + 1 < arguments.count {
+                    i += 1
+                    let value = arguments[i]
+                    if flag == "--clip-out" { out.clipOut = value }
+                    else if let seconds = Double(value) {
+                        if flag == "--until-idle" { out.untilIdle = seconds }
+                        else if flag == "--video-fps" { out.videoFps = seconds }
+                        else { out.maxDuration = seconds }
+                    } else { out.parseError = flag + " needs a number of seconds" }
+                } else { out.parseError = flag + " needs a value" }
             case "--duration":
                 if i + 1 < arguments.count {
                     let v = arguments[i + 1]
+                    out.durationAuto = false
+                    out.durationOverride = nil
                     if v == "auto" {
                         out.durationAuto = true
-                    } else if let d = Double(v) {
+                    } else if let d = Double(v), d.isFinite {
                         out.durationOverride = max(0, d)
+                    } else {
+                        out.parseError = "not a number: \(v)"
                     }
                     i += 1
                 }
             case "--at":
                 if i + 1 < arguments.count {
+                    out.atMark = nil
+                    out.atMarkExpr = nil
                     let v = arguments[i + 1]
+                    if !v.hasPrefix("mark:"), Double(v).map({ $0.isFinite && $0 >= 0 }) != true {
+                        invalidPlanDefault = "--at must be finite and non-negative"
+                    }
                     if v.hasPrefix("mark:") {
                         let expr = String(v.dropFirst("mark:".count))
                         if !expr.isEmpty {
@@ -490,6 +682,8 @@ public struct ToolingArgs: Sendable, Equatable {
                 }
             case "--start":
                 if i + 1 < arguments.count {
+                    out.startMark = nil
+                    out.startMarkExpr = nil
                     let v = arguments[i + 1]
                     if v.hasPrefix("mark:") {
                         let expr = String(v.dropFirst("mark:".count))
@@ -520,10 +714,23 @@ public struct ToolingArgs: Sendable, Equatable {
                 } else {
                     out.parseError = "--crop needs a value"
                 }
-            case "--every":
-                if i + 1 < arguments.count, let v = Int(arguments[i + 1]) { out.stripEvery = max(1, v); i += 1 }
             case "--list-scenes":
                 out.listScenes = true
+            case "--json":
+                out.json = true
+            case "--list-stories":
+                out.listStories = true
+                if i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
+                    i += 1
+                    out.listStoriesPath = arguments[i]
+                }
+            case "--plan":
+                if i + 1 < arguments.count {
+                    i += 1
+                    out.planPath = arguments[i]
+                } else { out.parseError = "--plan needs a value" }
+            case "--stage-only":
+                out.stageOnly = true
             case "--playground":
                 out.hasPlayground = true
                 if i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
@@ -582,27 +789,47 @@ public struct ToolingArgs: Sendable, Equatable {
                 if i + 1 < arguments.count { out.videoPath = arguments[i + 1]; i += 1 }
             case "--theme":
                 if i + 1 < arguments.count {
+                    if !["dark", "light"].contains(arguments[i + 1]) { invalidPlanDefault = "--theme is dark or light" }
                     let t = arguments[i + 1].lowercased()
                     if t == "dark" { out.darkOverride = true }
                     else if t == "light" { out.darkOverride = false }
                     i += 1
                 }
-            case "--size":
+            case "--size", "--stage":
                 if i + 1 < arguments.count {
-                    let parts = arguments[i + 1].lowercased().split(separator: "x")
-                    if parts.count == 2,
-                       let w = Float(parts[0]), w.isFinite && w > 0,
-                       let h = Float(parts[1]), h.isFinite && h > 0 {
-                        out.viewportOverride = Vec2(w, h)
-                    }
                     i += 1
-                }
+                    do {
+                        let size = try dimensions(arguments[i], flag: arg)
+                        if arg == "--size" { out.viewportOverride = size }
+                        else { out.stageSize = size }
+                    } catch { out.parseError = error.localizedDescription }
+                } else { out.parseError = "\(arg) needs a value" }
             case "--dark":
                 out.darkOverride = true
             case "--light":
                 out.darkOverride = false
             case "--reduced-motion":
                 out.reducedMotion = true
+            case "--inspect-socket":
+                if i + 1 < arguments.count {
+                    i += 1
+                    out.inspectSocket = arguments[i]
+                } else { out.parseError = "--inspect-socket needs a value" }
+            case "--inspect-background":
+                out.inspectBackground = true
+            case "--prefer", "--text-scale":
+                guard i + 1 < arguments.count else {
+                    out.parseError = "\(arg) needs a value"
+                    break
+                }
+                i += 1
+                do {
+                    let raw = arguments[i]
+                    if arg == "--prefer" { out.prefer = try HeadlessPreferences.parse(raw) }
+                    else { out.textScale = try HeadlessPreferences.scale(Float(raw.trimmingCharacters(in: .whitespacesAndNewlines))) }
+                } catch {
+                    out.parseError = arg == "--text-scale" ? "--text-scale must be a finite number above 0" : error.localizedDescription
+                }
             case "--cpu", "--force-cpu":
                 out.forceCPU = true
                 out.requireGPU = false
@@ -620,6 +847,14 @@ public struct ToolingArgs: Sendable, Equatable {
                         .compactMap { Float($0.trimmingCharacters(in: .whitespaces)) }
                         .filter { $0 > 0 }
                     i += 1
+                }
+            case "--snap-on-patch", "--hot-control":
+                if i + 1 < arguments.count {
+                    i += 1
+                    if arg == "--snap-on-patch" { out.snapOnPatch = arguments[i] }
+                    else { out.hotControl = arguments[i] }
+                } else {
+                    out.parseError = "\(arg) needs a value"
                 }
             case "--hot":
                 out.hotEnabled = true
@@ -650,11 +885,18 @@ public struct ToolingArgs: Sendable, Equatable {
             }
             i += 1
         }
+        if out.planPath != nil, let invalidPlanDefault { out.parseError = out.parseError ?? invalidPlanDefault }
         return out
+        #endif
     }
 
     /// Validated variant of `parse(_:)` that throws `ToolingError.invalidArgument` for invalid CLI flags (`args.rs`).
     public static func parseChecked(_ arguments: [String]) throws -> ToolingArgs {
+        #if os(WASI) && !RUNE_TOOLING
+        var args = ToolingArgs()
+        args.extraArgs = arguments
+        return args
+        #else
         var i = 0
         while i < arguments.count {
             let arg = arguments[i]
@@ -666,14 +908,8 @@ public struct ToolingArgs: Sendable, Equatable {
                 return arguments[i]
             }
             switch arg {
-            case "--size":
-                let v = try nextVal()
-                let parts = v.lowercased().split(separator: "x", omittingEmptySubsequences: false)
-                guard parts.count == 2,
-                      let w = Float(parts[0].trimmingCharacters(in: .whitespaces)), w.isFinite && w > 0,
-                      let h = Float(parts[1].trimmingCharacters(in: .whitespaces)), h.isFinite && h > 0 else {
-                    throw ToolingError.invalidArgument("--size is WxH, both above 0: \(v)")
-                }
+            case "--size", "--stage":
+                _ = try dimensions(nextVal(), flag: arg)
             case "--scale":
                 let v = try nextVal()
                 guard let s = Float(v.trimmingCharacters(in: .whitespaces)), s.isFinite && s > 0 else {
@@ -713,48 +949,91 @@ public struct ToolingArgs: Sendable, Equatable {
                 if i + 1 < arguments.count, KeycapsCorner.parse(arguments[i + 1]) != nil {
                     i += 1
                 }
-            case "--playground":
+            case "--playground", "--list-stories", "--hot":
                 if i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
                     i += 1
                 }
-            case "--snap", "--tree", "--scene", "--script", "--frames", "--out", "--strip",
-                 "--cols", "--fps", "--time-scale", "--duration", "--at", "--start",
-                 "--crop", "--cpu-boot", "--cpu-boot-threads", "--every", "--variant", "--window", "--window-script",
-                 "--trace", "--video", "--theme", "--desktop", "--html", "--html-template", "--html-widths":
-                _ = try nextVal()
+            case "--at", "--start":
+                let value = try nextVal()
+                if value.hasPrefix("mark:") {
+                    guard value.utf8.count > 5 else {
+                        throw ToolingError.invalidArgument("\(arg) mark needs a name")
+                    }
+                } else if Double(value)?.isFinite != true {
+                    throw ToolingError.invalidArgument("not a number: \(value)")
+                }
+            case "--fps":
+                let value = try nextVal()
+                guard Double(value) != nil else { throw ToolingError.invalidArgument("not a number: \(value)") }
+            case "--html-widths":
+                let value = try nextVal()
+                for width in value.split(separator: ",", omittingEmptySubsequences: false) {
+                    guard let w = Float(width.trimmingCharacters(in: .whitespaces)), w.isFinite, w > 0 else {
+                        throw ToolingError.invalidArgument("--html-widths is a list of widths above 0: \(value)")
+                    }
+                }
             default:
-                break
+                if case .required = Self.flag(named: arg)?.value { _ = try nextVal() }
             }
             i += 1
         }
         let parsed = parse(arguments)
         try parsed.checkCaptureArguments()
-        if parsed.playgroundVariant != nil && !parsed.hasPlayground {
-            throw ToolingError.invalidArgument("--variant needs --playground")
-        }
-        if parsed.wholeWindow && (!parsed.hasPlayground || parsed.snapPath == nil) {
-            throw ToolingError.invalidArgument("--whole-window needs --playground and --snap")
-        }
         return parsed
+        #endif
     }
 
     public func validate() throws {
         try checkCaptureArguments()
-        if playgroundVariant != nil && !hasPlayground {
-            throw ToolingError.invalidArgument("--variant needs --playground")
-        }
-        if wholeWindow && (!hasPlayground || snapPath == nil) {
-            throw ToolingError.invalidArgument("--whole-window needs --playground and --snap")
-        }
     }
 
     func checkCaptureArguments() throws {
         if let parseError { throw ToolingError.invalidArgument(parseError) }
-        if cropKey != nil && snapPath == nil {
-            throw ToolingError.invalidArgument("--crop KEY needs --snap")
+        try validatePlaygroundCaptures()
+        try validateInspectionArguments()
+        if let textScale, !textScale.isFinite || textScale <= 0 {
+            throw ToolingError.invalidArgument("--text-scale must be finite and above zero")
         }
-        if settle && snapPath == nil && treePath == nil {
-            throw ToolingError.invalidArgument("--settle needs --snap or --tree")
+        guard fps.isFinite, fps > 0, Int(exactly: (fps * 30).rounded()) != nil else {
+            throw ToolingError.invalidArgument("Invalid capture frame rate")
+        }
+        guard Int(exactly: (startTime * fps).rounded()) != nil,
+              Int(exactly: ((atTime ?? 0) * fps).rounded()) != nil else {
+            throw ToolingError.invalidArgument("Capture time exceeds the frame counter")
+        }
+        if let videoFps, !videoFps.isFinite || videoFps <= 0 {
+            throw ToolingError.invalidArgument("--video-fps must be finite and above zero")
+        }
+        if (seekable || videoFps != nil) && videoPath == nil {
+            throw ToolingError.invalidArgument("--seekable and --video-fps need --video")
+        }
+        if videoPath == nil && (videoCodec != nil || prores != nil || crf != nil || bitrate != nil) {
+            throw ToolingError.invalidArgument("--codec, --prores, --crf and --bitrate need --video")
+        }
+        if crf != nil, bitrate != nil { throw ToolingError.invalidArgument("--crf cannot be combined with --bitrate") }
+        if videoCodec != nil, prores != nil { throw ToolingError.invalidArgument("--codec cannot be combined with --prores") }
+        try shutter?.validate()
+        if shutter != nil && (isNative || desktopPath != nil) {
+            throw ToolingError.invalidArgument("--shutter requires a single-window headless capture")
+        }
+        if let untilIdle, !untilIdle.isFinite || untilIdle < 0 {
+            throw ToolingError.invalidArgument("--until-idle must be finite and non-negative")
+        }
+        if let maxDuration, !maxDuration.isFinite || maxDuration <= 0 {
+            throw ToolingError.invalidArgument("--max-duration must be finite and above zero")
+        }
+        if isNative && (untilIdle != nil || maxDuration != nil || clipOut != nil) {
+            throw ToolingError.invalidArgument("Clip capture flags require a headless run")
+        }
+        if desktopPath != nil && listScenes {
+            throw ToolingError.invalidArgument("--desktop cannot be combined with --list-scenes")
+        }
+        if desktopPath != nil && (untilIdle != nil || clipOut != nil) {
+            throw ToolingError.invalidArgument("--until-idle and --clip-out cannot be used with --desktop")
+        }
+        if settle && planPath == nil && untilIdle == nil && maxDuration == nil && clipOut == nil && snapPath == nil && treePath == nil && videoPath == nil && frameCount == nil
+            && stripPath == nil && outDir == nil && framesDir == nil && durationOverride == nil && !durationAuto {
+            throw ToolingError.invalidArgument("--settle needs --snap, --tree, --video, --out, --strip or --frames")
         }
         if !treeAt.isEmpty && treePath == nil {
             throw ToolingError.invalidArgument("--tree-at needs --tree")
@@ -780,6 +1059,7 @@ public struct ScriptStep: Sendable, Equatable {
 
     public enum Action: Sendable, Equatable {
         case move
+        case pointerLeave
         case pointerMotion(dx: Float, dy: Float)
         case down(PointerButton, Mods)
         case up(PointerButton, Mods)
@@ -789,6 +1069,7 @@ public struct ScriptStep: Sendable, Equatable {
         case physical(PhysicalInput)
         case physicalKey(PhysicalInput, KeyEvent, Character?)
         case shortcut(Chord)
+        case menu(String)
         case paste(ClipboardContent)
         case ime(Ime)
         case scroll(dx: Float, dy: Float)
@@ -808,6 +1089,11 @@ public struct ScriptStep: Sendable, Equatable {
         case quitRequest
         case quitRequestWithReason(QuitReason)
         case openUrl(String)
+        case clipboardChange
+        case service(message: String, input: ServiceInput)
+        case share(SharedContent)
+        case prefer(HeadlessPreferences)
+        case textScale(Float)
         case openFiles([URL])
         case dragFiles([URL])
         case dropFiles([URL])
@@ -815,6 +1101,7 @@ public struct ScriptStep: Sendable, Equatable {
         case popupPick(String?)
         case fileDialogAnswer(URL?)
         case fileDialogFiles([URL])
+        case userPresence(UserPresenceEvent)
         /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
         /// script window to the open window keyed `KEY` (`Kind::SelectWindow`, `d4cf8549d`).
         case selectWindow(String)
@@ -884,22 +1171,7 @@ public enum ToolingError: Error, LocalizedError, Equatable, Sendable {
 public enum HeadlessRunner {
     /// Unpremultiplies premultiplied sRGB pixel bytes in linear space (`tooling/headless.rs::straight_alpha`).
     public static func straightAlpha(_ pixels: inout [UInt8]) {
-        let count = pixels.count - (pixels.count % 4)
-        for i in stride(from: 0, to: count, by: 4) {
-            let a = Float(pixels[i + 3]) / 255.0
-            if a == 0.0 {
-                pixels[i] = 0
-                pixels[i + 1] = 0
-                pixels[i + 2] = 0
-            } else if a < 1.0 {
-                for c in 0..<3 {
-                    let encoded = Float(pixels[i + c]) / 255.0
-                    let linear = DragImage.srgbDecode(encoded) / a
-                    let reencoded = DragImage.srgbEncode(min(1.0, max(0.0, linear)))
-                    pixels[i + c] = UInt8((reencoded * 255.0).rounded())
-                }
-            }
-        }
+        SurfaceAlpha.straightAlpha(&pixels)
     }
 
     /// Bound on extra zero-dt layout-callback passes `--settle` runs at capture frames (`SETTLE_PASSES`).
@@ -916,6 +1188,33 @@ public enum HeadlessRunner {
             self.timedOut = timedOut
             self.waitMs = waitMs
         }
+    }
+
+    /// Shared by single-window and pooled captures. Poll and paint at the same virtual time.
+    static func waitUntilReady(
+        _ check: () -> Bool, timeout: Double, wake: HeadlessWakeSignal,
+        drain: () -> Void, paint: () throws -> Void
+    ) rethrows -> SettleOutcome {
+        let start = RuneExecutionContext.hostUptime
+        guard !check() else { return SettleOutcome(ready: true, timedOut: false, waitMs: 0) }
+        let deadline = start + max(0, timeout)
+        var ready = false
+        // Even a zero timeout gets one drain. The predicate may have
+        // published an update with the readiness signal.
+        repeat {
+            let remaining = deadline - RuneExecutionContext.hostUptime
+            if remaining > 0 { wake.wait(timeout: min(remaining, 0.002)) }
+            drain()
+            ready = check()
+            try paint()
+            if !ready && check() {
+                // Polling made the predicate true. Paint any updates it enqueued.
+                drain()
+                try paint()
+                ready = true
+            }
+        } while !ready && RuneExecutionContext.hostUptime < deadline
+        return SettleOutcome(ready: ready, timedOut: !ready, waitMs: (RuneExecutionContext.hostUptime - start) * 1000)
     }
 
     public struct Output: Sendable {
@@ -942,6 +1241,9 @@ public enum HeadlessRunner {
 
     /// Reads and parses a `--window-script` JSON file (`tooling.rs::read_window_script`).
     public static func readWindowScript(from path: String) throws -> [ScriptStep] {
+        if let cached = StartupScope.current?.windowScript, TextUTF8Key.equalBytes(cached.source, path) {
+            return cached.steps
+        }
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         return try parseScript(jsonData: data)
     }
@@ -971,705 +1273,12 @@ public enum HeadlessRunner {
         return deadline
     }
 
-    /// Distinguishes a JSON boolean (`true`/`false`) from an `NSNumber` (`0`/`1`), which Swift on
-    /// Apple platforms otherwise bridges to `Bool` via `is Bool`.
-    private static func isJSONBool(_ value: Any) -> Bool {
-        #if canImport(CoreFoundation)
-        if let num = value as? NSNumber {
-            return CFGetTypeID(num) == CFBooleanGetTypeID()
-        }
-        return false
-        #else
-        return value is Bool
-        #endif
-    }
-
-    /// Extracts a JSON number as `Double`, ignoring `NSNull` and booleans.
-    private static func scriptDouble(_ raw: Any?) -> Double? {
-        guard let raw, !(raw is NSNull), !isJSONBool(raw), let num = raw as? NSNumber else {
-            return nil
-        }
-        return num.doubleValue
-    }
-
-    /// Validates a script field holding seconds: finite, non-negative, and `<= maxScriptSeconds`
-    /// (`tooling/script.rs::script_secs`).
-    private static func parseScriptSeconds(from dict: [String: Any], key: String, default fallback: Double) throws -> Double {
-        let secs = scriptDouble(dict[key]) ?? fallback
-        guard secs.isFinite && secs >= 0.0 && secs <= maxScriptSeconds else {
-            throw ToolingError.invalidArgument(
-                "a script's \"\(key)\" must be between 0 and \(Int(maxScriptSeconds)) seconds: \(secs)"
-            )
-        }
-        return secs
-    }
-
-    /// Validates a gesture's `"dur"` (`drag`, `scroll`, `resize`) against `0...maxGestureSeconds`
-    /// and returns `(clampedDur, steps)` with steps clamped to `1...maxGestureSteps`
-    /// (`tooling/eased_input.rs::gesture_steps`).
-    public static func gestureSteps(dur: Double, gesture: String) throws -> (dur: Double, steps: Int) {
-        guard dur.isFinite && dur >= 0.0 && dur <= maxGestureSeconds else {
-            throw ToolingError.invalidArgument(
-                "\(gesture) \"dur\" must be between 0 and \(Int(maxGestureSeconds)) seconds: \(dur)"
-            )
-        }
-        let clampedDur = max(0.01, dur)
-        let steps = min(max(1, Int(ceil(clampedDur * 120.0))), maxGestureSteps)
-        return (clampedDur, steps)
-    }
-
-    private static func parseWaitSeconds(from value: Any?) throws -> Double? {
-        guard let value, !(value is NSNull) else { return nil }
-        guard let num = value as? NSNumber, !isJSONBool(value) else {
-            throw ToolingError.invalidArgument("wait_s must be between 0 and \(Int(maxScriptSeconds)) seconds")
-        }
-        let w = num.doubleValue
-        guard w.isFinite && w >= 0.0 && w <= maxScriptSeconds else {
-            throw ToolingError.invalidArgument("wait_s must be between 0 and \(Int(maxScriptSeconds)) seconds")
-        }
-        return w > 0.0 ? w : nil
-    }
-
-    private static func resolveScriptPosition(from e: [String: Any]) -> ScriptStep.Position {
-        if let k = e["key"] as? String {
-            return .key(k)
-        }
-        if let at = e["at"] as? [Any], at.count == 2,
-           let x = (at[0] as? NSNumber)?.floatValue,
-           let y = (at[1] as? NSNumber)?.floatValue {
-            return .xy(x, y)
-        }
-        if let x = (e["x"] as? NSNumber)?.floatValue, let y = (e["y"] as? NSNumber)?.floatValue {
-            return .xy(x, y)
-        }
-        return .relative(0, 0)
-    }
-
-    private static func parseScriptMods(from e: [String: Any]) -> Mods {
-        let cmd = (e["cmd"] as? Bool) ?? false
-        #if os(macOS)
-        let isMac = true
-        #else
-        let isMac = false
-        #endif
-        return Mods(
-            shift: (e["shift"] as? Bool) ?? false,
-            ctrl: ((e["ctrl"] as? Bool) ?? false) || (cmd && !isMac),
-            alt: (e["alt"] as? Bool) ?? false,
-            cmd: cmd,
-            logo: ((e["logo"] as? Bool) ?? false) || (cmd && isMac)
-        )
-    }
-
-    private static func parseScriptPaste(from dict: [String: Any]) -> ClipboardContent {
-        let txt = (dict["text"] as? String) ?? ""
-        let rawHTML = dict["html"] as? String
-        let html = rawHTML.map { RichClipboardPayload.sanitizeHTML($0) }
-        let rtf = dict["rtf"] as? String
-        var image: ClipboardImage? = nil
-        if let pngPath = dict["png"] as? String,
-           let raw = try? Data(contentsOf: URL(fileURLWithPath: pngPath)),
-           let decoded = ClipboardImage.decodeImageDataToRGBA(raw) {
-            image = ClipboardImage(width: UInt32(decoded.width), height: UInt32(decoded.height), pngData: raw)
-        }
-        return ClipboardContent(txt, html: html, rtf: rtf, image: image)
-    }
-
-    private static func physicalKeyCode(forName raw: String) -> PhysicalKeyCode? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count == 1, let ch = trimmed.first {
-            if let k = Key.named(String(ch)), let code = PhysicalKeyCode.from(k) {
-                return code
-            }
-            if ch == " " { return .space }
-        }
-        let lower = trimmed.lowercased()
-        switch lower {
-        case "enter", "return": return .enter
-        case "tab": return .tab
-        case "escape", "esc": return .escape
-        case "backspace": return .backspace
-        case "delete", "del": return .delete
-        case "space": return .space
-        case "left": return .arrowLeft
-        case "right": return .arrowRight
-        case "up": return .arrowUp
-        case "down": return .arrowDown
-        case "home": return .home
-        case "end": return .end
-        case "pageup": return .pageUp
-        case "pagedown": return .pageDown
-        case "minus": return .minus
-        case "equal": return .equal
-        case "bracketleft": return .bracketLeft
-        case "bracketright": return .bracketRight
-        case "backslash": return .backslash
-        case "semicolon": return .semicolon
-        case "quote": return .quote
-        case "backquote": return .backquote
-        case "comma": return .comma
-        case "period": return .period
-        case "slash": return .slash
-        default:
-            if lower.hasPrefix("f"), let n = Int(lower.dropFirst()), (1...24).contains(n) {
-                return PhysicalKeyCode.from(.f(UInt8(n)))
-            }
-            return Key.named(trimmed).flatMap(PhysicalKeyCode.from)
-        }
-    }
-
-    private static func parsePhysicalChord(_ raw: String) -> (code: PhysicalKeyCode, mods: Mods)? {
-        #if os(macOS)
-        let isMac = true
-        #else
-        let isMac = false
-        #endif
-        if let parsed = try? ParsedShortcut.parseOn(raw),
-           let code = physicalKeyCode(forName: parsed.keyName) {
-            let superHeld = (parsed.mods & ParsedShortcut.superBit) != 0
-            let ctrlHeld = (parsed.mods & ParsedShortcut.ctrlBit) != 0
-            let altHeld = (parsed.mods & ParsedShortcut.altBit) != 0
-            let shiftHeld = (parsed.mods & ParsedShortcut.shiftBit) != 0
-            let mods = Mods(
-                shift: shiftHeld,
-                ctrl: ctrlHeld || (!isMac && superHeld),
-                alt: altHeld,
-                cmd: superHeld,
-                logo: superHeld
-            )
-            return (code, mods)
-        }
-        if let code = physicalKeyCode(forName: raw) {
-            return (code, .none)
-        }
-        return nil
-    }
-
-    private static func scriptKeyBase(from e: [String: Any], name: String, mods: Mods) -> Character? {
-        if let base = e["base"] as? String {
-            return base.count == 1 ? base.first : nil
-        }
-        guard name.count == 1, !mods.shift, !mods.alt else { return nil }
-        return name.lowercased().first
-    }
-
-    private static func parseGesturePhase(_ raw: String?) -> GesturePhase {
-        switch raw?.lowercased() {
-        case "began": return .began
-        case "changed": return .changed
-        case "ended": return .ended
-        case "cancelled": return .cancelled
-        default: return .changed
-        }
-    }
-
-    /// Parses a `--script` JSON array (or `{"events": [...]}` object) into sorted `ScriptStep`s.
-    public static func parseScript(jsonData: Data) throws -> [ScriptStep] {
-        let raw = try JSONSerialization.jsonObject(with: jsonData, options: [])
-        let items: [[String: Any]]
-        if let arr = raw as? [[String: Any]] {
-            items = arr
-        } else if let dict = raw as? [String: Any], let arr = dict["events"] as? [[String: Any]] {
-            items = arr
-        } else {
-            throw CocoaError(.coderReadCorrupt)
-        }
-
-        var out: [ScriptStep] = []
-        for e in items {
-            let t: Double
-            if let rawT = e["t"], !(rawT is NSNull), !isJSONBool(rawT), let numT = rawT as? NSNumber {
-                t = numT.doubleValue
-            } else {
-                t = 0.0
-            }
-            guard t.isFinite && t >= 0.0 && t <= maxScriptSeconds else {
-                throw ToolingError.invalidArgument(
-                    "a script event's \"t\" must be between 0 and \(Int(maxScriptSeconds)) seconds: \(t)"
-                )
-            }
-
-            // `script.rs`: a per-event `"window"` switches the active window first (`d4cf8549d`).
-            if let rawWindow = e["window"], !(rawWindow is NSNull) {
-                guard let key = rawWindow as? String, !key.isEmpty else {
-                    throw ToolingError.invalidArgument("a script event's \"window\" must be a non-empty window key string")
-                }
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .selectWindow(key)))
-                let switchOnly = e.keys.allSatisfy { k in
-                    k == "t" || k == "window" || (k == "type" && (e[k] as? String) == "window")
-                }
-                if switchOnly { continue }
-            }
-            if (e["type"] as? String) == "window" {
-                guard let key = (e["window"] as? String) ?? (e["key"] as? String), !key.isEmpty else {
-                    throw ToolingError.invalidArgument("a \"window\" event needs a non-empty \"window\" or \"key\"")
-                }
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .selectWindow(key)))
-                continue
-            }
-            if let focused = e["focus"] as? Bool {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .windowFocus(focused)))
-                continue
-            }
-            // `script.rs` (`da870c76f`): keyed focus without Tab-press counts.
-            if let rawKey = e["focus_key"], !(rawKey is NSNull) {
-                guard let key = rawKey as? String, !key.isEmpty else {
-                    throw ToolingError.invalidArgument("a script event's \"focus_key\" must be a non-empty element key string")
-                }
-                let ring: Bool
-                if let rawRing = e["ring"], !(rawRing is NSNull) {
-                    guard isJSONBool(rawRing), let value = rawRing as? Bool else {
-                        throw ToolingError.invalidArgument("a script event's \"ring\" must be a boolean")
-                    }
-                    ring = value
-                } else {
-                    ring = true
-                }
-                if let waitS = try parseWaitSeconds(from: e["wait_s"]) {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: key, waitS: waitS)))
-                }
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .focusKey(key: key, ring: ring)))
-                continue
-            }
-            if let shortcutStr = e["shortcut"] as? String, let chord = Chord(parsing: shortcutStr) {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .shortcut(chord)))
-                continue
-            }
-            if let physStr = e["physical"] as? String, let (code, physMods) = parsePhysicalChord(physStr) {
-                let rep = (e["repeat"] as? Bool) ?? false
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .physical(.key(key: code, mods: physMods, pressed: true, repeat: rep))))
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .physical(.key(key: code, mods: physMods, pressed: false, repeat: false))))
-                if physMods != .none {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .physical(.modifiers(.none))))
-                }
-                continue
-            }
-            if let pasteStr = e["paste"] as? String {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .paste(ClipboardContent(pasteStr))))
-                continue
-            } else if let pasteObj = e["paste"] as? [String: Any] {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .paste(parseScriptPaste(from: pasteObj))))
-                continue
-            }
-            if let reopen = e["reopen"] as? Bool, reopen {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .reopen))
-                continue
-            }
-            if let powerStr = e["power"] as? String {
-                let event: PowerEvent
-                switch powerStr {
-                case "sleep", "will-sleep", "will_sleep":
-                    event = .willSleep
-                case "wake", "did-wake", "did_wake":
-                    event = .didWake(user: (e["user"] as? Bool) ?? true)
-                case "dark-wake", "dark_wake":
-                    event = .didWake(user: false)
-                case "lock", "screen-locked", "screen_locked":
-                    event = .screenLocked
-                case "unlock", "screen-unlocked", "screen_unlocked":
-                    event = .screenUnlocked
-                default:
-                    throw ToolingError.invalidArgument("unknown power event \"\(powerStr)\"; expected sleep, wake, dark-wake, lock, or unlock")
-                }
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .power(event)))
-                continue
-            }
-            if let closeReq = e["close_request"] as? Bool, closeReq {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .closeRequest))
-                continue
-            }
-            if let quitRaw = e["quit_request"] {
-                func parseQuitReason(_ s: String) throws -> QuitReason {
-                    switch s {
-                    case "user": return .user
-                    case "session_end", "session-end": return .sessionEnd
-                    case "unknown": return .unknown
-                    default:
-                        throw ToolingError.invalidArgument(
-                            "unknown quit_request reason \"\(s)\"; expected user, session_end, or unknown"
-                        )
-                    }
-                }
-                if let quitReq = quitRaw as? Bool, quitReq {
-                    if let reasonStr = e["reason"] as? String {
-                        out.append(ScriptStep(
-                            t: t,
-                            position: .relative(0, 0),
-                            action: .quitRequestWithReason(try parseQuitReason(reasonStr))
-                        ))
-                    } else {
-                        out.append(ScriptStep(t: t, position: .relative(0, 0), action: .quitRequest))
-                    }
-                    continue
-                }
-                if let reasonStr = quitRaw as? String {
-                    out.append(ScriptStep(
-                        t: t,
-                        position: .relative(0, 0),
-                        action: .quitRequestWithReason(try parseQuitReason(reasonStr))
-                    ))
-                    continue
-                }
-            }
-            if let openUrl = e["open_url"] as? String {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .openUrl(openUrl)))
-                continue
-            }
-            if let openFilesRaw = e["open_files"] {
-                guard let arr = openFilesRaw as? [Any] else {
-                    throw ToolingError.invalidArgument("open_files needs an array of path strings, like [\"a.txt\"]")
-                }
-                let urls = try arr.map { item -> URL in
-                    guard let s = item as? String else {
-                        throw ToolingError.invalidArgument("open_files entries must be strings")
-                    }
-                    return URL(fileURLWithPath: s)
-                }
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .openFiles(urls)))
-                continue
-            }
-            if let dragStr = e["drag_files"] as? String, dragStr == "leave" {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .dragFilesLeave))
-                continue
-            } else if let dragPaths = e["drag_files"] as? [String] {
-                let pos = resolveScriptPosition(from: e)
-                if case .key(let k) = pos, let waitS = try parseWaitSeconds(from: e["wait_s"]) {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: k, waitS: waitS)))
-                }
-                out.append(ScriptStep(t: t, position: pos, action: .dragFiles(dragPaths.map { URL(fileURLWithPath: $0) })))
-                continue
-            } else if let dragObj = e["drag_files"] as? [String: Any], let paths = dragObj["paths"] as? [String] {
-                let innerPos = resolveScriptPosition(from: dragObj)
-                let pos: ScriptStep.Position = if case .relative = innerPos { resolveScriptPosition(from: e) } else { innerPos }
-                if case .key(let k) = pos, let waitS = try parseWaitSeconds(from: e["wait_s"] ?? dragObj["wait_s"]) {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: k, waitS: waitS)))
-                }
-                out.append(ScriptStep(t: t, position: pos, action: .dragFiles(paths.map { URL(fileURLWithPath: $0) })))
-                continue
-            }
-            if let dropPaths = e["drop_files"] as? [String] {
-                let pos = resolveScriptPosition(from: e)
-                if case .key(let k) = pos, let waitS = try parseWaitSeconds(from: e["wait_s"]) {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: k, waitS: waitS)))
-                }
-                out.append(ScriptStep(t: t, position: pos, action: .dropFiles(dropPaths.map { URL(fileURLWithPath: $0) })))
-                continue
-            } else if let dropObj = e["drop_files"] as? [String: Any], let paths = dropObj["paths"] as? [String] {
-                let innerPos = resolveScriptPosition(from: dropObj)
-                let pos: ScriptStep.Position = if case .relative = innerPos { resolveScriptPosition(from: e) } else { innerPos }
-                if case .key(let k) = pos, let waitS = try parseWaitSeconds(from: e["wait_s"] ?? dropObj["wait_s"]) {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: k, waitS: waitS)))
-                }
-                let urls = paths.map { URL(fileURLWithPath: $0) }
-                let hover = try parseScriptSeconds(from: dropObj, key: "hover", default: 0.0)
-                if hover > 0 {
-                    out.append(ScriptStep(t: t, position: pos, action: .dragFiles(urls)))
-                    out.append(ScriptStep(t: t + hover, position: pos, action: .dropFiles(urls)))
-                } else {
-                    out.append(ScriptStep(t: t, position: pos, action: .dropFiles(urls)))
-                }
-                continue
-            }
-
-            let pos = resolveScriptPosition(from: e)
-            if case .key(let k) = pos, let waitS = try parseWaitSeconds(from: e["wait_s"]) {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: k, waitS: waitS)))
-            }
-            let mods = parseScriptMods(from: e)
-            let button = PointerButton(rawValue: (e["button"] as? String) ?? "primary") ?? .primary
-            let ty = (e["type"] as? String) ?? "tap"
-
-            switch ty {
-            case "move":
-                out.append(ScriptStep(t: t, position: pos, action: .move))
-
-            case "down":
-                out.append(ScriptStep(t: t, position: pos, action: .move))
-                out.append(ScriptStep(t: t, position: pos, action: .down(button, mods)))
-
-            case "up":
-                out.append(ScriptStep(t: t, position: pos, action: .up(button, mods)))
-
-            case "secondary-click":
-                let hold = try parseScriptSeconds(from: e, key: "hold", default: 0.08)
-                out.append(ScriptStep(t: t, position: pos, action: .move))
-                out.append(ScriptStep(t: t, position: pos, action: .down(.secondary, mods)))
-                out.append(ScriptStep(t: t + hold, position: pos, action: .up(.secondary, mods)))
-
-            case "tap", "click":
-                let hold = try parseScriptSeconds(from: e, key: "hold", default: 0.08)
-                out.append(ScriptStep(t: t, position: pos, action: .move))
-                out.append(ScriptStep(t: t, position: pos, action: .down(button, mods)))
-                out.append(ScriptStep(t: t + hold, position: .relative(0, 0), action: .up(button, mods)))
-
-            case "double-click", "double-tap", "triple-click":
-                let hold = try parseScriptSeconds(from: e, key: "hold", default: 0.06)
-                let gap = max(hold + 0.01, try parseScriptSeconds(from: e, key: "gap", default: 0.15))
-                let count = (ty == "triple-click") ? 3 : 2
-                for k in 0..<count {
-                    let start = t + gap * Double(k)
-                    out.append(ScriptStep(t: start, position: pos, action: .move))
-                    out.append(ScriptStep(t: start, position: pos, action: .down(.primary, mods)))
-                    out.append(ScriptStep(t: start + hold, position: .relative(0, 0), action: .up(.primary, mods)))
-                }
-
-            case "drag":
-                let rawDur = scriptDouble(e["dur"]) ?? 0.3
-                let (dur, steps) = try gestureSteps(dur: rawDur, gesture: "drag")
-                let toKey: String?
-                if let rawTo = e["to"], !(rawTo is NSNull) {
-                    let hasDx = e["dx"].map { !($0 is NSNull) } ?? false
-                    let hasDy = e["dy"].map { !($0 is NSNull) } ?? false
-                    if hasDx || hasDy {
-                        throw ToolingError.invalidArgument("drag takes either \"to\" or \"dx\"/\"dy\", not both")
-                    }
-                    guard let key = rawTo as? String, !key.isEmpty else {
-                        throw ToolingError.invalidArgument("drag \"to\" must be a non-empty element key")
-                    }
-                    toKey = key
-                } else {
-                    toKey = nil
-                }
-                let dx = (e["dx"] as? NSNumber)?.floatValue ?? 0
-                let dy = (e["dy"] as? NSNumber)?.floatValue ?? 0
-                out.append(ScriptStep(t: t, position: pos, action: .move))
-                out.append(ScriptStep(t: t, position: pos, action: .down(button, mods)))
-                for s in 1...steps {
-                    let f = Float(s) / Float(steps)
-                    let eased = f * f * (3.0 - 2.0 * f)
-                    let stepPos: ScriptStep.Position = toKey.map { .toward($0, eased) } ?? .relative(dx * eased, dy * eased)
-                    out.append(ScriptStep(
-                        t: t + dur * Double(s) / Double(steps),
-                        position: stepPos,
-                        action: .move
-                    ))
-                }
-                let endPos: ScriptStep.Position = toKey.map { .toward($0, 1.0) } ?? .relative(dx, dy)
-                out.append(ScriptStep(t: t + dur + 0.02, position: endPos, action: .up(button, mods)))
-
-            case "type":
-                let text = (e["text"] as? String) ?? ""
-                let every = try parseScriptSeconds(from: e, key: "every", default: 0.035)
-                for (k, ch) in text.enumerated() {
-                    let ev = KeyEvent(key: .text(String(ch)), mods: .none)
-                    out.append(ScriptStep(t: t + every * Double(k), position: .relative(0, 0), action: .keyDown(ev)))
-                }
-
-            case "key", "key-up":
-                let name = (e["name"] as? String) ?? ""
-                let key: Key
-                if mods.cmd, name.count == 1, let c = name.lowercased().first {
-                    key = .command(c)
-                } else if let named = Key.named(name) {
-                    key = named
-                } else {
-                    continue
-                }
-                let kev = KeyEvent(key: key, mods: mods)
-                let rep = (e["repeat"] as? Bool) ?? false
-                if let codeStr = e["code"] as? String, let phys = physicalKeyCode(forName: codeStr) {
-                    let base = scriptKeyBase(from: e, name: name, mods: mods)
-                    if ty == "key-up" {
-                        out.append(ScriptStep(t: t, position: .relative(0, 0), action: .physicalKey(.key(key: phys, mods: mods, pressed: false, repeat: false), kev, base)))
-                    } else {
-                        out.append(ScriptStep(t: t, position: .relative(0, 0), action: .physicalKey(.key(key: phys, mods: mods, pressed: true, repeat: rep), kev, base)))
-                        out.append(ScriptStep(t: t, position: .relative(0, 0), action: .physical(.key(key: phys, mods: mods, pressed: false, repeat: false))))
-                    }
-                } else if ty == "key-up" {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .keyUp(kev)))
-                } else {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: rep ? .keyRepeat(kev) : .keyDown(kev)))
-                }
-
-            case "shortcut":
-                if let chordStr = e["chord"] as? String, let chord = Chord(parsing: chordStr) {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .shortcut(chord)))
-                }
-
-            case "paste":
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .paste(parseScriptPaste(from: e))))
-
-            case "ime":
-                if let endpoints = e["select"] as? [Int] {
-                    guard endpoints.count == 2, endpoints[0] >= 0, endpoints[0] <= endpoints[1] else { continue }
-                    let range = endpoints[0]..<endpoints[1]
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .ime(.select(range))))
-                } else if let commit = e["commit"] as? String {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .ime(.commit(commit))))
-                } else if let preedit = e["preedit"] as? String {
-                    let cursorArr = e["cursor"] as? [Int]
-                    let range: Range<Int>? = (cursorArr?.count == 2) ? (cursorArr![0]..<cursorArr![1]) : nil
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .ime(.preedit(ImePreedit(text: preedit, cursorUTF8: range)))))
-                } else {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .ime(.cancel)))
-                }
-
-            case "reopen":
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .reopen))
-
-            case "open_url", "open-url":
-                if let u = e["url"] as? String {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .openUrl(u)))
-                }
-
-            case "drag_files", "drag-files":
-                if let paths = e["paths"] as? [String] {
-                    out.append(ScriptStep(t: t, position: pos, action: .dragFiles(paths.map { URL(fileURLWithPath: $0) })))
-                } else {
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .dragFilesLeave))
-                }
-
-            case "drop_files", "drop-files":
-                if let paths = e["paths"] as? [String] {
-                    let urls = paths.map { URL(fileURLWithPath: $0) }
-                    let hover = try parseScriptSeconds(from: e, key: "hover", default: 0.0)
-                    if hover > 0 {
-                        out.append(ScriptStep(t: t, position: pos, action: .dragFiles(urls)))
-                        out.append(ScriptStep(t: t + hover, position: pos, action: .dropFiles(urls)))
-                    } else {
-                        out.append(ScriptStep(t: t, position: pos, action: .dropFiles(urls)))
-                    }
-                }
-
-            case "menu-pick", "popup-pick":
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .popupPick(e["id"] as? String)))
-
-            case "menu-cancel", "popup-cancel":
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .popupPick(nil)))
-
-            case "pointer-motion":
-                let dx = (e["dx"] as? NSNumber)?.floatValue ?? 0
-                let dy = (e["dy"] as? NSNumber)?.floatValue ?? 0
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .pointerMotion(dx: dx, dy: dy)))
-
-            case "file-dialog":
-                let hasPath = e["path"].map { !($0 is NSNull) } ?? false
-                let hasPaths = e["paths"].map { !($0 is NSNull) } ?? false
-                if hasPath && hasPaths {
-                    throw ToolingError.invalidArgument("file-dialog takes either \"path\" or \"paths\", not both")
-                } else if hasPath {
-                    guard let p = e["path"] as? String else {
-                        throw ToolingError.invalidArgument("file-dialog \"path\" must be a string")
-                    }
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .fileDialogAnswer(URL(fileURLWithPath: p))))
-                } else if hasPaths {
-                    guard let arr = e["paths"] as? [Any] else {
-                        throw ToolingError.invalidArgument("file-dialog \"paths\" must be an array of strings")
-                    }
-                    let urls = try arr.map { item -> URL in
-                        guard let p = item as? String else {
-                            throw ToolingError.invalidArgument("file-dialog \"paths\" entries must be strings")
-                        }
-                        return URL(fileURLWithPath: p)
-                    }
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .fileDialogFiles(urls)))
-                } else {
-                    throw ToolingError.invalidArgument("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)")
-                }
-
-            case "file-dialog-cancel":
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .fileDialogAnswer(nil)))
-
-            case "wheel":
-                let dx = (e["dx"] as? NSNumber)?.floatValue ?? 0
-                let dy = (e["dy"] as? NSNumber)?.floatValue ?? 0
-                let phase = parseGesturePhase(e["phase"] as? String)
-                if case .relative = pos {} else {
-                    out.append(ScriptStep(t: t, position: pos, action: .move))
-                }
-                out.append(ScriptStep(t: t, position: pos, action: .wheel(WheelEvent(dx: dx, dy: dy, precise: e["precise"] as? Bool ?? true, phase: phase, mods: mods))))
-
-            case "magnify", "rotate", "smart-magnify":
-                if case .relative = pos {} else {
-                    out.append(ScriptStep(t: t, position: pos, action: .move))
-                }
-                let phase = parseGesturePhase(e["phase"] as? String)
-                let action: ScriptStep.Action
-                switch ty {
-                case "magnify":
-                    let delta = (e["delta"] as? NSNumber)?.floatValue ?? 0
-                    action = .magnify(MagnifyEvent(delta: delta, phase: phase))
-                case "rotate":
-                    let degrees = (e["degrees"] as? NSNumber)?.floatValue ?? 0
-                    action = .rotate(RotateEvent(degrees: degrees, phase: phase))
-                default:
-                    action = .smartMagnify
-                }
-                out.append(ScriptStep(t: t, position: pos, action: action))
-
-            case "scroll":
-                let dx = (e["dx"] as? NSNumber)?.floatValue ?? 0
-                let dy = (e["dy"] as? NSNumber)?.floatValue ?? 0
-                let rawDur = scriptDouble(e["dur"]) ?? 0.2
-                let (duration, steps) = try gestureSteps(dur: rawDur, gesture: "scroll")
-                out.append(ScriptStep(t: t, position: pos, action: .move))
-                var previous = Vec2.zero
-                for index in 1...steps {
-                    let fraction = Float(index) / Float(steps)
-                    let distance = fraction * (2 - fraction)
-                    let current = Vec2(dx * distance, dy * distance)
-                    out.append(ScriptStep(
-                        t: t + duration * Double(index) / Double(steps),
-                        position: pos,
-                        action: .scroll(dx: current.x - previous.x, dy: current.y - previous.y)
-                    ))
-                    previous = current
-                }
-                if e["fling"] as? Bool == true {
-                    let vx = 2 * dx / Float(duration) * 0.25
-                    let vy = 2 * dy / Float(duration) * 0.25
-                    out.append(ScriptStep(t: t + duration + 0.0001, position: pos, action: .fling(vx: vx, vy: vy)))
-                }
-
-            case "fling":
-                let vx = (e["vx"] as? NSNumber)?.floatValue ?? 0
-                let vy = (e["v"] as? NSNumber)?.floatValue ?? (e["vy"] as? NSNumber)?.floatValue ?? 0
-                out.append(ScriptStep(t: t, position: pos, action: .fling(vx: vx, vy: vy)))
-
-            case "resize", "resize_delta":
-                if ty == "resize_delta" || e["dw"] != nil || e["dh"] != nil || (e["w"] == nil && e["h"] == nil) {
-                    let dw = (e["dw"] as? NSNumber)?.floatValue ?? 0
-                    let dh = (e["dh"] as? NSNumber)?.floatValue ?? 0
-                    let defaultDur: Double = (ty == "resize_delta") ? 0.01 : 0.3
-                    let rawDur = scriptDouble(e["dur"]) ?? defaultDur
-                    let (dur, steps) = try gestureSteps(dur: rawDur, gesture: "resize")
-                    for s in 0...steps {
-                        let f = Float(s) / Float(steps)
-                        let eased = f * f * (3.0 - 2.0 * f)
-                        out.append(ScriptStep(
-                            t: t + dur * Double(s) / Double(steps),
-                            position: .relative(0, 0),
-                            action: .resizeDelta(dw: dw * eased, dh: dh * eased)
-                        ))
-                    }
-                } else {
-                    let w = (e["w"] as? NSNumber)?.floatValue ?? 800
-                    let h = (e["h"] as? NSNumber)?.floatValue ?? 600
-                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .resize(Vec2(w, h))))
-                }
-
-            case "wait":
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .move))
-
-            case "mark":
-                let markName = (e["name"] as? String) ?? ""
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .mark(markName)))
-
-            default:
-                break
-            }
-        }
-
-        out.sort { $0.t < $1.t }
-        return out
-    }
-
     /// Runs `spec` deterministically under `args`, writing `--snap`, `--tree`, `--frames`, and `--strip` files if specified.
     @discardableResult
     public static func run<State>(
         _ spec: AppSpec<State>,
         args: ToolingArgs,
-        chrome: Chrome = .standard,
+        chrome: Chrome = .default,
         windowKey: String = "main",
         availableWindows: [String] = ["main"],
         shortcutRegistry: ShortcutRegistry? = nil
@@ -1677,6 +1286,21 @@ public enum HeadlessRunner {
         if RuneMultiWindow.openedScope == nil {
             return try RuneMultiWindow.withOpenedScope {
                 try run(spec, args: args, chrome: chrome, windowKey: windowKey, availableWindows: availableWindows, shortcutRegistry: shortcutRegistry)
+            }
+        }
+        let hostPeers = try availableWindows.count == 1 &&
+            HeadlessWindows.wantsPool(args, staticKeys: [windowKey])
+        if args.inspectSocket != nil || args.desktopPath != nil || hostPeers {
+            var window = AppWindowSpec(key: windowKey, app: spec)
+            window.chrome = chrome
+            window.configureRuntime = { value in
+                if let rt = value as? Runtime<State>, let shortcutRegistry { rt.shortcutRegistry = shortcutRegistry }
+            }
+            if args.desktopPath != nil {
+                return try RuneMultiWindow.runHeadless([window.boxed()], args: args)
+            }
+            return try HeadlessWindows.runPool([window.boxed()], args: args) {
+                ToolingError.unknownWindow(name: args.windowName ?? "", available: availableWindows)
             }
         }
         return try runWithHooks(
@@ -1692,11 +1316,13 @@ public enum HeadlessRunner {
     internal static func runHostedWindowSpec<State>(
         _ spec: AppSpec<State>,
         args: ToolingArgs,
-        chrome: Chrome = .standard,
+        chrome: Chrome = .default,
         customTitlebar: Titlebar? = nil,
         windowKey: String = "main",
         availableWindows: [String] = ["main"],
         onReady: ((WindowHandle) -> Void)? = nil,
+        playgroundHost: PlaygroundHost<State>? = nil,
+        compositor: AnyCompositor<State>? = nil,
         appShared: AppShared<State>? = nil,
         windowOptions: WindowOptions? = nil,
         menuItems: [NativeMenuItem<State>] = [],
@@ -1708,10 +1334,15 @@ public enum HeadlessRunner {
         onCloseRequest: ((inout State, inout Tx) -> CloseResponse)? = nil,
         onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil,
         onQuitRequestWithReason: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil,
+        onQuitCleanup: QuitCleanupHook<State>? = nil,
+        keepVisibleDuringQuitCleanup: Bool = false,
         onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil,
         onQuit: ((inout State, inout Tx) -> Void)? = nil,
         onReopen: ((inout State, Bool, inout Tx) -> Bool)? = nil,
         onOpenUrl: ((inout State, String, inout Tx) -> Void)? = nil,
+        onClipboardChange: ((inout State, inout Tx) -> Void)? = nil,
+        onFrameLanded: ((inout State, FrameLanded, inout Tx) -> Void)? = nil,
+        serviceHandlers: ServiceHandlers<State> = .init(),
         shortcutRegistry: ShortcutRegistry? = nil,
         extraConfigure: ((Runtime<State>, Waker) -> Void)? = nil
     ) throws -> Output {
@@ -1723,6 +1354,8 @@ public enum HeadlessRunner {
             windowKey: windowKey,
             availableWindows: availableWindows,
             onReady: onReady,
+            playgroundHost: playgroundHost,
+            compositor: compositor,
             appShared: appShared,
             windowOptions: windowOptions,
             menuItems: menuItems,
@@ -1734,14 +1367,20 @@ public enum HeadlessRunner {
             onCloseRequest: onCloseRequest,
             onQuitRequest: onQuitRequest,
             onQuitRequestWithReason: onQuitRequestWithReason,
+            onQuitCleanup: onQuitCleanup,
+            keepVisibleDuringQuitCleanup: keepVisibleDuringQuitCleanup,
             onOpenFiles: onOpenFiles,
             shortcutRegistry: shortcutRegistry,
             extraConfigure: { runtime, waker in
                 runtime.fitHeight = fitContentHeight
+                runtime.fitWindowState.anchor = windowOptions?.resizeAnchor ?? .topLeft
                 runtime.windowResting = true
                 runtime.onQuit = onQuit
                 runtime.onReopen = onReopen
                 runtime.onOpenUrl = onOpenUrl
+                runtime.onClipboardChange = onClipboardChange
+                runtime.onFrameLanded = onFrameLanded
+                runtime.serviceHandlers = serviceHandlers
                 extraConfigure?(runtime, waker)
             }
         )
@@ -1767,6 +1406,11 @@ public enum HeadlessRunner {
     /// layout + text stack under it runs on 512 KB swift-testing cooperative threads.
     @inline(never)
     private static func runInOpenedScope<State>(_ app: App<State>, args: ToolingArgs, shortcutRegistry: ShortcutRegistry?) throws -> Output {
+        // The caller already parsed the main app's arguments (App::run_start
+        // consumes argv). A pool must not reinterpret them as window-local
+        // overrides and discard the requested scene, size or script.
+        var app = app
+        app.runOptions.arguments = nil
         var effectiveArgs = args
         if app.gpuBackendPreference == .software && !args.requireGPU {
             effectiveArgs.forceCPU = true
@@ -1778,27 +1422,28 @@ public enum HeadlessRunner {
         if let routed = try HeadlessWindows.routeApp(app, args: effectiveArgs) {
             return routed
         }
-        if !app.childWindows.isEmpty {
+        if !app.childWindows.isEmpty || effectiveArgs.desktopPath != nil || app.hasPendingHeadlessOverlays {
             var rootApp = app
             rootApp.childWindows = []
             var rootSpec = AppWindowSpec.fromApp("main", rootApp)
             rootSpec.childWindows = app.childWindows
-            return try RuneMultiWindow.runHeadless([rootSpec.boxed()], args: effectiveArgs)
+            return try RuneMultiWindow.runHeadless([rootSpec.boxed()], args: effectiveArgs, options: app.runOptions)
         }
-        let resolvedChrome = app.customTitlebar?.macChrome(app.chromeStyle) ?? app.chromeStyle
-        let reports: FrameReports<State>? = (app.onFrameEncodedHook != nil || app.onFrameDrawnHook != nil || app.onFrameInspectHook != nil)
-            ? FrameReports<State>(
-                onFrameEncoded: app.onFrameEncodedHook,
-                onFrameDrawn: app.onFrameDrawnHook,
-                onInspectDrawn: app.onFrameInspectHook,
-                drawnInterval: 0.0,
-                windowKey: "main"
-            )
-            : nil
-        return try runWithHooks(
+        let prepared = try prepareApp(app, args: effectiveArgs, shortcutRegistry: shortcutRegistry)
+        return try runPrepared(prepared)
+    }
+
+    /// Both pull-based stepping and CLI capture use the same setup, hooks, and renderer selection.
+    @inline(never)
+    static func prepareApp<State>(
+        _ app: App<State>, args: ToolingArgs, shortcutRegistry: ShortcutRegistry? = nil,
+        publishRun: Bool = true, renderer: OffscreenGPURenderer? = nil, settleTimeoutSeconds: Double = 2
+    ) throws -> HeadlessPrepareResult<State> {
+        let reports = FrameReports.forApp(app, windowKey: "main", drawnInterval: 0)
+        return try prepareHeadlessRun(
             spec: app.intoSpec(),
-            args: effectiveArgs,
-            chrome: resolvedChrome,
+            args: args,
+            chrome: app.chromeStyle,
             customTitlebar: app.customTitlebar,
             windowKey: "main",
             availableWindows: ["main"],
@@ -1812,31 +1457,54 @@ public enum HeadlessRunner {
             fitContentHeight: app.isFitContentHeight,
             webDocument: app.isWebDocument,
             settleReady: app.settleReadyHook,
+            settleTimeoutSeconds: settleTimeoutSeconds,
             onPower: app.onPowerHook,
             onCloseRequest: app.onCloseRequestHook,
-            onQuitRequest: app.onQuitRequestHook,
-            onQuitRequestWithReason: app.onQuitRequestWithReasonHook,
+            onQuitRequest: app.onQuitRequestWithReasonHook ?? app.onQuitRequestHook.map { hook in
+                { state, _, tx in hook(&state, &tx) }
+            },
+            onQuitCleanup: app.onQuitCleanupHook,
+            keepVisibleDuringQuitCleanup: app.keepVisibleDuringQuitCleanupEnabled,
             onOpenFiles: app.onOpenFilesHook,
             shortcutRegistry: shortcutRegistry,
+            standardError: .standardError,
+            publishRun: publishRun,
+            renderer: renderer,
             extraConfigure: { runtime, _ in
                 runtime.fontSmoothing = app.fontSmoothingMode
+                runtime.setTestIdAttribute(app.testIdAttributeName)
                 runtime.textDisplayPolicy = app.textDisplayPolicyValue
                 if let info = app.displayRenderingInfoValue {
                     _ = runtime.setDisplayRenderingInfo(info)
                 }
                 runtime.onKeyCapture = app.onKeyCaptureHook
-                runtime.onPopupMenu = app.onPopupMenuHook
+                runtime.onKeyUpCapture = app.onKeyUpCaptureHook
+                runtime.installPointerMap(app.pointerMapHook)
+                runtime.installPopupMenus(from: app)
                 runtime.onFocus = app.onFocusHook
                 runtime.onModifiers = app.onModifiersHook
                 runtime.onVisibility = app.onVisibilityHook
+                runtime.onNetworkChange = app.onNetworkChangeHook
+                runtime.setOnClockChange(app.onClockChangeHook)
+                runtime.onURLChange = app.onURLChangeHook
+                runtime.webPage.confirmLeave = app.confirmLeaveEnabled
+                runtime.onBackGesture = app.onBackGestureHook
+                runtime.onMagicTap = app.onMagicTapHook
                 runtime.onIme = app.onImeHook
                 runtime.onClose = app.onCloseHook
                 runtime.onQuit = app.onQuitHook
                 runtime.turnScope = app.turnScopeHook
+                runtime.turnHooks = app.turnHooks
+                runtime.setSharedWindowSettings(app)
                 runtime.onReopen = app.onReopenHook
+                runtime.onShare = app.onShareHook
                 runtime.onOpenUrl = app.onOpenUrlHook
+                runtime.onClipboardChange = app.onClipboardChangeHook
+                runtime.onFrameLanded = app.onFrameLandedHook
+                runtime.serviceHandlers = app.serviceHandlers
                 runtime.tabVisitsControls = app.tabVisitsControlsEnabled
                 runtime.fitHeight = app.isFitContentHeight
+                runtime.fitWindowState.anchor = app.windowOptionsValue.resizeAnchor
                 runtime.windowResting = true
                 AppRuntimeConfigurer.configureShortcuts(
                     runtime: runtime,
@@ -1846,7 +1514,7 @@ public enum HeadlessRunner {
                 )
                 if let pg = app.playgroundHost {
                     let spec = app.intoSpec()
-                    pg.bindScenes(spec.scenes, sceneOrder: spec.sceneOrder, view: app.view)
+                    pg.bindScenes(spec.sceneRegistry, view: app.view)
                     runtime.playgroundHost = pg
                 }
             }
@@ -1856,8 +1524,9 @@ public enum HeadlessRunner {
     internal static func registerFonts(_ fonts: [Data]) {
         #if canImport(CoreText) && canImport(CoreGraphics)
         var changed = false
-        for data in fonts {
-            guard let provider = CGDataProvider(data: data as CFData),
+        for raw in fonts {
+            guard let data = decodeIfWOFF2(raw),
+                  let provider = CGDataProvider(data: data as CFData),
                   let cgFont = CGFont(provider) else { continue }
             if CTFontManagerRegisterGraphicsFont(cgFont, nil) { changed = true }
         }
@@ -1867,14 +1536,14 @@ public enum HeadlessRunner {
         #endif
     }
 
-    private typealias CapturedHeadlessFrame = (refScene: RefScene?, renderFrame: RenderFrame?, surfaces: [RefSurfaceDraw])
+    typealias CapturedHeadlessFrame = (refScene: RefScene?, renderFrame: RenderFrame?, surfaces: [RefSurfaceDraw])
 
-    private enum HeadlessPrepareResult<State> {
+    enum HeadlessPrepareResult<State> {
         case early(Output)
         case prepared(HeadlessRunPrepared<State>)
     }
 
-    private final class HeadlessRunPrepared<State> {
+    final class HeadlessRunPrepared<State> {
         let spec: AppSpec<State>
         let args: ToolingArgs
         let chrome: Chrome
@@ -1886,33 +1555,35 @@ public enum HeadlessRunner {
         let reports: FrameReports<State>?
         let appShared: AppShared<State>?
         let windowOptions: WindowOptions?
+        var transparent = false
         let settleReady: (() -> Bool)?
         let settleTimeoutSeconds: Double
         let onPower: ((inout State, PowerEvent, inout Tx) -> Void)?
         let onCloseRequest: ((inout State, inout Tx) -> CloseResponse)?
-        let onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)?
+        let quitWindow: HeadlessQuitWindow
         let onOpenFiles: ((inout State, [URL], inout Tx) -> Void)?
         let standardError: FileHandle
 
         let steps: [ScriptStep]
+        let desktop: VirtualDesktop
+        var placement = HeadlessPlacement()
         let initialPublishedRun: HeadlessRun
         let wakeSignal: HeadlessWakeSignal
-        let vp: Vec2
+        var vp: Vec2
+        var capturePlan: ResolvedPlaygroundPlan?
         let isDark: Bool
         let runtime: Runtime<State>
         let shortcutGuard: ShortcutGuard?
         let limits: ((Float, Float), (Float, Float)?)
-        let surfaceW: Int
-        let surfaceH: Int
-        let gpu: OffscreenGPURenderer?
+        var surfaceW: Int
+        var surfaceH: Int
+        private(set) var gpu: OffscreenGPURenderer?
+        var deferredGPU = false
         let cpuBoot: CpuBootCapture?
         let devKey: DeviceKey
         var lastCompositedTime: Double?
-        let marks: [String: Double]
-        let resolvedAtTime: Double?
-        let resolvedStartTime: Double
-        let fps: Double
-        let treeFrames: [(frame: Int, index: Int)]
+        let timeline: HeadlessTimeline
+        var startup = HeadlessFirstPixels()
 
         init(
             spec: AppSpec<State>,
@@ -1930,10 +1601,11 @@ public enum HeadlessRunner {
             settleTimeoutSeconds: Double,
             onPower: ((inout State, PowerEvent, inout Tx) -> Void)?,
             onCloseRequest: ((inout State, inout Tx) -> CloseResponse)?,
-            onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)?,
+            quitWindow: HeadlessQuitWindow,
             onOpenFiles: ((inout State, [URL], inout Tx) -> Void)?,
             standardError: FileHandle,
             steps: [ScriptStep],
+            desktop: VirtualDesktop,
             initialPublishedRun: HeadlessRun,
             wakeSignal: HeadlessWakeSignal,
             vp: Vec2,
@@ -1946,11 +1618,7 @@ public enum HeadlessRunner {
             gpu: OffscreenGPURenderer?,
             cpuBoot: CpuBootCapture?,
             devKey: DeviceKey,
-            marks: [String: Double],
-            resolvedAtTime: Double?,
-            resolvedStartTime: Double,
-            fps: Double,
-            treeFrames: [(frame: Int, index: Int)]
+            timeline: HeadlessTimeline
         ) {
             self.spec = spec
             self.args = args
@@ -1967,10 +1635,11 @@ public enum HeadlessRunner {
             self.settleTimeoutSeconds = settleTimeoutSeconds
             self.onPower = onPower
             self.onCloseRequest = onCloseRequest
-            self.onQuitRequest = onQuitRequest
+            self.quitWindow = quitWindow
             self.onOpenFiles = onOpenFiles
             self.standardError = standardError
             self.steps = steps
+            self.desktop = desktop
             self.initialPublishedRun = initialPublishedRun
             self.wakeSignal = wakeSignal
             self.vp = vp
@@ -1984,14 +1653,14 @@ public enum HeadlessRunner {
             self.cpuBoot = cpuBoot
             self.devKey = devKey
             self.lastCompositedTime = nil
-            self.marks = marks
-            self.resolvedAtTime = resolvedAtTime
-            self.resolvedStartTime = resolvedStartTime
-            self.fps = fps
-            self.treeFrames = treeFrames
+            self.timeline = timeline
+            runtime.setCaptureHosted(true)
         }
 
         func close() {
+            runtime.interactionFlush()
+            runtime.closeFrameCaptureHost()
+            runtime.cancelAfterPresented()
             shortcutGuard?.close()
             if let appShared {
                 AppMenuBridge.markRunning(appShared, running: false, headless: false)
@@ -2001,22 +1670,66 @@ public enum HeadlessRunner {
         func drainSharedUpdates(at now: Double) {
             shortcutGuard?.drain()
             if let appShared {
-                _ = if let shortcutGuard {
+                let drained = if let shortcutGuard {
                     shortcutGuard.withReceiving {
                         appShared.applyStateUpdates(to: runtime, at: now)
                     }
                 } else {
                     appShared.applyStateUpdates(to: runtime, at: now)
                 }
+                if let place = drained.place { placement.pending = place }
             }
+        }
+
+        func applyPlacement(at time: Double) {
+            placement.apply(runtime, desktop: desktop, latest: appShared?.takePlace(), at: time)
+        }
+
+        /// Re-evaluate at the same virtual time. Wall time only limits the readiness wait.
+        func settle(
+            _ frame: inout CapturedHeadlessFrame, at now: Double, maxPasses: Int, waitReady: Bool = true
+        ) throws -> (passes: Int, outcome: SettleOutcome?) {
+            var passes = 0
+            func settleLayout() throws {
+                for _ in 0..<maxPasses {
+                    guard runtime.layoutSettlePending else { break }
+                    frame = try captureFrame(at: now)
+                    passes += 1
+                }
+            }
+            try settleLayout()
+            guard waitReady, let settleReady else { return (passes, nil) }
+            let outcome = try HeadlessRunner.waitUntilReady(
+                settleReady, timeout: settleTimeoutSeconds, wake: wakeSignal,
+                drain: { self.drainSharedUpdates(at: now) }
+            ) {
+                frame = try captureFrame(at: now)
+                try settleLayout()
+            }
+            return (passes, outcome)
         }
 
         @inline(never)
         func captureFrame(at now: Double) throws -> CapturedHeadlessFrame {
+            if !runtime.transparent() && (transparent || windowOptions?.transparent == true) {
+                runtime.clearColor = .transparent
+            }
+            if deferredGPU && runtime.hasPendingFrameCaptures {
+                gpu = try HeadlessGPUSelection.select(args)
+                deferredGPU = false
+            }
             if let gpu {
                 return (nil, try gpu.frame(runtime, at: now), [])
             }
-            let scene = runtime.frame(at: now)
+            let scene = runtime.referenceCaptureFrame(at: now)
+            // A capture may have been requested during this very update.
+            // Paint the mounted layout without running poll or input twice.
+            if deferredGPU && runtime.hasPendingFrameCaptures {
+                gpu = try HeadlessGPUSelection.select(args)
+                deferredGPU = false
+                if let frame = try gpu?.repaint(runtime) { return (nil, frame, []) }
+            }
+            if deferredGPU && !args.returnsFinalImage { return (scene, nil, []) }
             let surfaces = try NativeSurfaceReference.capture(runtime.surfaces, srgbBlend: scene.srgbBlend)
             return (scene, nil, surfaces)
         }
@@ -2030,8 +1743,45 @@ public enum HeadlessRunner {
         }
 
         @inline(never)
-        func renderAndReport(_ cap: CapturedHeadlessFrame, at now: Double, reportEncoded: Bool = true) throws -> Frame {
-            let commitsBefore = runtime.viewCommitCount
+        func renderAndReport(_ cap: CapturedHeadlessFrame, at now: Double, reportEncoded: Bool = true,
+                             attempt: FrameRedraw<State>? = nil, final: Bool = false) throws -> Frame {
+            let commitsBefore = attempt?.commitsBefore ?? runtime.viewCommitCount
+            let encodeStart = RuneExecutionContext.hostUptime
+            let updateMs = max(0, encodeStart - (attempt?.start ?? encodeStart)) * 1000
+            if deferredGPU && !runtime.hasPendingFrameCaptures {
+                if reportEncoded {
+                    attempt?.finish(runtime, renderer: nil)
+                    report(cap, at: now, drawCount: 0, commitsBefore: commitsBefore, updateMs: updateMs)
+                }
+                // Direct Swift runs can also return a preview of a tree.
+                // Render it once, only when returning to the caller.
+                if final && args.returnsFinalImage { return try renderCaptured(cap) }
+                return Frame(width: 0, height: 0, rgba: [])
+            }
+            let (outFrame, drawCount) = try FrameStageEmitter.withStage(.encode) {
+                try draw(cap, at: now, updateMs: updateMs)
+            }
+            runtime.answerRenderedCaptures(outFrame)
+            if reportEncoded {
+                let stamp = RuneExecutionContext.hostUptime
+                attempt?.finish(runtime, renderer: gpu)
+                report(cap, at: now, drawCount: drawCount, commitsBefore: commitsBefore,
+                       updateMs: updateMs, encodeMs: max(0, stamp - encodeStart) * 1000, stamp: stamp)
+            }
+            return outFrame
+        }
+
+        @inline(never)
+        func draw(
+            _ cap: CapturedHeadlessFrame, at now: Double, updateMs: Double = 0,
+            cpuRender: ((RefScene, [RefSurfaceDraw]) throws -> Frame)? = nil
+        ) throws -> (Frame, Int) {
+            func render() throws -> Frame {
+                if let cpuRender, let scene = cap.refScene {
+                    return try cpuRender(scene, cap.surfaces)
+                }
+                return try renderCaptured(cap)
+            }
             var rendered: Frame? = nil
             var drawCount = 0
             let dt = Float(max(0, now - (lastCompositedTime ?? now)))
@@ -2045,16 +1795,16 @@ public enum HeadlessRunner {
                     deviceKey: devKey,
                     pixelSize: (surfaceW, surfaceH),
                     dt: dt,
-                    updateMilliseconds: 0.0,
+                    updateMilliseconds: updateMs,
                     srgbBlend: runtime.srgbBlend,
                     runtime: runtime,
                     device: gpu?.metal.device,
                     commandQueue: gpu?.metal.commandQueue,
                     pixelFormat: runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb,
                     renderer: gpu?.metal,
-                    drawUI: { [self] in
+                    drawUI: {
                         drawCount += 1
-                        rendered = try? renderCaptured(cap)
+                        rendered = try? render()
                     }
                 )
                 #else
@@ -2062,12 +1812,12 @@ public enum HeadlessRunner {
                     deviceKey: devKey,
                     pixelSize: (surfaceW, surfaceH),
                     dt: dt,
-                    updateMilliseconds: 0.0,
+                    updateMilliseconds: updateMs,
                     srgbBlend: runtime.srgbBlend,
                     runtime: runtime,
-                    drawUI: { [self] in
+                    drawUI: {
                         drawCount += 1
-                        rendered = try? renderCaptured(cap)
+                        rendered = try? render()
                     }
                 )
                 #endif
@@ -2079,9 +1829,17 @@ public enum HeadlessRunner {
             }
             let outFrame = try rendered ?? {
                 drawCount = 1
-                return try renderCaptured(cap)
+                return try render()
             }()
-            if reportEncoded, let reports {
+            return (outFrame, drawCount)
+        }
+
+        func report(
+            _ cap: CapturedHeadlessFrame, at now: Double, drawCount: Int, commitsBefore: Int,
+            updateMs: Double = 0, encodeMs: Double = 0, stamp: Double = RuneExecutionContext.hostUptime
+        ) {
+            runtime.submittedWithoutClock()
+            if let reports {
                 let primCount = cap.renderFrame?.instances.count ?? cap.refScene?.primitives.count ?? 0
                 let glyphCount: Int
                 if let rf = cap.renderFrame {
@@ -2093,9 +1851,9 @@ public enum HeadlessRunner {
                 }
                 let encoded = FrameEncoded(
                     outcome: .drawn,
-                    frameMs: 0.0,
-                    updateMs: 0.0,
-                    encodeMs: 0.0,
+                    frameMs: updateMs + encodeMs,
+                    updateMs: updateMs,
+                    encodeMs: encodeMs,
                     committed: runtime.viewCommitCount != commitsBefore,
                     primitives: primCount,
                     glyphs: glyphCount,
@@ -2103,9 +1861,9 @@ public enum HeadlessRunner {
                     compositorAnimating: compositor?.isAnimating ?? false,
                     drawCount: drawCount,
                     compositorSummary: compositor?.summary(),
-                    at: now,
+                    at: stamp,
                     window: reports.windowKey ?? windowKey,
-                    started: now,
+                    started: stamp - (updateMs + encodeMs) / 1000,
                     refreshHz: args.fps
                 )
                 reports.record(encoded)
@@ -2114,14 +1872,13 @@ public enum HeadlessRunner {
                 }
                 reports.inspect(runtime)
             }
-            return outFrame
         }
     }
 
     internal static func runWithHooks<State>(
         spec: AppSpec<State>,
         args: ToolingArgs,
-        chrome: Chrome = .standard,
+        chrome: Chrome = .default,
         customTitlebar: Titlebar? = nil,
         windowKey: String = "main",
         availableWindows: [String] = ["main"],
@@ -2140,6 +1897,8 @@ public enum HeadlessRunner {
         onCloseRequest: ((inout State, inout Tx) -> CloseResponse)? = nil,
         onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil,
         onQuitRequestWithReason: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil,
+        onQuitCleanup: QuitCleanupHook<State>? = nil,
+        keepVisibleDuringQuitCleanup: Bool = false,
         onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil,
         shortcutRegistry: ShortcutRegistry? = nil,
         standardError: FileHandle = .standardError,
@@ -2149,7 +1908,7 @@ public enum HeadlessRunner {
             onQuitRequestWithReason ?? onQuitRequest.map { hook in
                 { state, _, tx in hook(&state, &tx) }
             }
-        switch try prepareHeadlessRun(
+        let prepared = try prepareHeadlessRun(
             spec: spec,
             args: args,
             chrome: chrome,
@@ -2170,17 +1929,30 @@ public enum HeadlessRunner {
             onPower: onPower,
             onCloseRequest: onCloseRequest,
             onQuitRequest: effectiveOnQuitRequest,
+            onQuitCleanup: onQuitCleanup,
+            keepVisibleDuringQuitCleanup: keepVisibleDuringQuitCleanup,
             onOpenFiles: onOpenFiles,
             shortcutRegistry: shortcutRegistry,
             standardError: standardError,
             extraConfigure: extraConfigure
-        ) {
+        )
+        return try runPrepared(prepared)
+    }
+
+    private static func runPrepared<State>(_ prepared: HeadlessPrepareResult<State>) throws -> Output {
+        switch prepared {
         case .early(let out):
             return out
         case .prepared(let ctx):
-            defer { ctx.close() }
-            try attachPlaygroundIfNeeded(ctx)
-            return try executePreparedHeadlessRun(ctx)
+            // Deferred actions (paste replies, dialogs, touch holds) run on
+            // a later turn but still have no physical arrival timestamp.
+            return try InputTime.withVirtualInput(true) {
+                defer { ctx.close() }
+                if let plan = ctx.capturePlan { return try executePlan(plan, ctx) }
+                try attachPlaygroundIfNeeded(ctx)
+                if let path = ctx.args.snapOnPatch { return try runHotSnapshots(ctx, path: path) }
+                return try executePreparedHeadlessRun(ctx)
+            }
         }
     }
 
@@ -2206,12 +1978,24 @@ public enum HeadlessRunner {
         onPower: ((inout State, PowerEvent, inout Tx) -> Void)?,
         onCloseRequest: ((inout State, inout Tx) -> CloseResponse)?,
         onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)?,
+        onQuitCleanup: QuitCleanupHook<State>?,
+        keepVisibleDuringQuitCleanup: Bool,
         onOpenFiles: ((inout State, [URL], inout Tx) -> Void)?,
         shortcutRegistry: ShortcutRegistry?,
         standardError: FileHandle,
+        publishRun: Bool = true,
+        renderer: OffscreenGPURenderer? = nil,
         extraConfigure: ((Runtime<State>, Waker) -> Void)?
     ) throws -> HeadlessPrepareResult<State> {
         try args.checkCaptureArguments()
+        if args.listStories {
+            let data = try listStories(spec: spec, host: playgroundHost, to: args.listStoriesPath)
+            return .early(Output(finalFrame: Frame(width: 1, height: 1, rgba: [0, 0, 0, 255]), treeJSON: data))
+        }
+        let plan = try args.planPath.map { try PlaygroundCapturePlan(path: $0) }
+        if plan != nil && playgroundHost?.isEnabled != true {
+            throw ToolingError.invalidArgument("--plan requires an enabled App.playground")
+        }
         if args.listWindows {
             for key in availableWindows {
                 print(key)
@@ -2222,39 +2006,46 @@ public enum HeadlessRunner {
                 windowKeys: availableWindows
             ))
         }
-        if let requestedWindow = args.windowName, !availableWindows.contains(requestedWindow) {
+        if let requestedWindow = args.windowName,
+           !availableWindows.contains(where: { TextUTF8Key.equalBytes($0, requestedWindow) }) {
             throw ToolingError.unknownWindow(name: requestedWindow, available: availableWindows)
         }
-        #if !os(WASI)
-        // Allow a sampling profiler to attach before the configured run starts.
-        if args.htmlPath == nil,
-           let setting = ProcessInfo.processInfo.environment["RUNE_HEADLESS_WAIT"],
-           let seconds = Double(setting),
-           let bounded = Self.boundedDurationSeconds(seconds), bounded > 0 {
-            Thread.sleep(forTimeInterval: bounded)
-        }
-        #endif
+        if args.htmlPath == nil && !args.listScenes { Self.waitForProfiler() }
         if args.listScenes {
-            for name in spec.scenes.keys.sorted() {
-                print(name)
+            let names = spec.sceneRegistry.names
+            let data = try JSONSerialization.data(withJSONObject: names, options: .withoutEscapingSlashes)
+            if args.json {
+                RuneStandardIO.output(String(decoding: data, as: UTF8.self) + "\n")
+            } else {
+                for name in names { print(name) }
             }
-            return .early(Output(finalFrame: Frame(width: 1, height: 1, rgba: [0, 0, 0, 255]), treeJSON: Data("{}".utf8)))
+            return .early(Output(finalFrame: Frame(width: 1, height: 1, rgba: [0, 0, 0, 255]), treeJSON: data))
+        }
+        if args.sceneName != nil && args.htmlPath == nil {
+            let names = spec.sceneRegistry.names
+            try RuneStartup.validateScene(args, names: names)
         }
         if let htmlPath = args.htmlPath {
             registerFonts(spec.fonts)
-            _ = try ToolingHTML.exportToFile(
+            let vp = args.stageSize ?? args.viewportOverride ?? spec.size
+            try HeadlessStepperConfig.checkSize(vp, scale: args.pixelScale)
+            let export = try ToolingHTML.exportToFile(
                 spec: spec,
                 outputPath: htmlPath,
                 widths: args.htmlWidths,
-                height: args.viewportOverride?.y,
+                height: vp.y,
                 scale: args.pixelScale,
                 dark: args.darkOverride ?? spec.dark ?? true,
                 fitHeight: fitContentHeight,
                 document: webDocument,
                 templatePath: args.htmlTemplatePath,
-                sceneName: args.sceneName
+                sceneName: args.sceneName,
+                playgroundHost: playgroundHost,
+                tooling: args,
+                windowKey: windowKey,
+                configure: extraConfigure
             )
-            let vp = args.viewportOverride ?? spec.size
+            standardError.write(Data("rune: wrote \(htmlPath) (\(export.elementCount) elements, widths \(export.widths))\n".utf8))
             let w = max(1, Int((vp.x * args.pixelScale).rounded()))
             let h = max(1, Int((vp.y * args.pixelScale).rounded()))
             return .early(Output(
@@ -2266,49 +2057,34 @@ public enum HeadlessRunner {
 
         registerFonts(spec.fonts)
 
+        var startup = HeadlessFirstPixels()
         // Load script steps upfront so `HeadlessRun.current` is populated before `spec.makeState()`.
-        var steps: [ScriptStep] = []
-        if let scriptArg = args.scriptArg {
-            let data: Data
-            let trimmed = scriptArg.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("[") || trimmed.hasPrefix("{") {
-                data = Data(trimmed.utf8)
-            } else {
-                data = try Data(contentsOf: URL(fileURLWithPath: scriptArg))
-            }
-            steps = try parseScript(jsonData: data)
-        }
+        try args.validateVideoOutput()
+        let (steps, desktop) = try HeadlessWindows.scriptAndDesktop(args)
 
-        let initialPublishedRun = HeadlessRun(
-            scriptPath: args.scriptArg,
-            events: steps.map(Self.headlessEvent(from:)),
-            scale: args.pixelScale,
-            fps: Float(args.fps),
-            size: args.viewportOverride ?? spec.size,
-            start: args.startTime,
-            frames: args.frameCount ?? 1,
-            end: steps.last?.t ?? 0.0,
-            desktopPath: args.desktopPath
-        )
-        HeadlessRun.publish(initialPublishedRun)
+        let timeline = try HeadlessTimeline.forRunner(args, steps: steps)
+        let initialPublishedRun = timeline.report(args, steps: steps, scale: args.pixelScale,
+                                                  size: args.viewportOverride ?? spec.size)
+        if publishRun { HeadlessRun.publish(initialPublishedRun) }
 
         var initTx = Tx()
         // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` recorded by the scene or the
         // initial state apply after the first layout.
-        let (initialState, sceneSetup) = withSceneSetup {
+        let (initialState, sceneSetup, sceneWindows) = withSceneSetupWindows {
             withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
                 var s = spec.makeState()
-                if let sceneName = args.sceneName, let applyScene = spec.scenes[sceneName] {
+                if let sceneName = args.sceneName, let applyScene = spec.sceneRegistry[sceneName] {
                     applyScene(&s, &initTx)
                 }
                 return s
             }
         }
 
+        startup.stateReady()
         let wakeSignal = HeadlessWakeSignal()
         let waker = Waker { wakeSignal.notify() }
         var vp = args.viewportOverride ?? spec.size
-        let isDark = args.darkOverride ?? spec.dark ?? true
+        let isDark = args.darkOverride ?? (plan == nil ? spec.dark ?? true : true)
         let runtime = Runtime<State>(
             state: initialState,
             viewport: vp,
@@ -2319,9 +2095,21 @@ public enum HeadlessRunner {
             onKey: spec.onKey,
             view: spec.view
         )
+        runtime.seedWindowAppearance(spec.colorScheme, override: args.darkOverride)
+        runtime.setHeadlessChrome(chrome, titlebar: customTitlebar,
+                                  borderless: windowOptions?.borderless == true || chrome.borderless)
+        runtime.setWindowKey(windowKey)
         runtime.windowTitle = spec.title
         runtime.srgbBlend = spec.srgbBlend
+        runtime.configureFamilyFeatures(spec.familyFeatureDefaults)
+        runtime.registeredScenes = spec.sceneRegistry
+        runtime.setMaxNativeMaterials(spec.maxNativeMaterials)
+        runtime.gpuLossPolicy = spec.gpuLossPolicy
+        if let strictKeys = spec.strictKeys { runtime.setStrictKeys(strictKeys) }
         runtime.poll = spec.poll
+        runtime.setOnClockChange(spec.onClockChange)
+        runtime.prepareForHeadlessFrames()
+        runtime.turnHooks = spec.turnHooks
         runtime.onAppFileDrop = spec.onFileDrop
         runtime.onFileDrop = spec.onFileDropPhase
         runtime.shortcutRegistry = shortcutRegistry
@@ -2331,8 +2119,11 @@ public enum HeadlessRunner {
         if args.tracePath != nil {
             runtime.traceChannels = [:]
         }
+        if args.treePath != nil { runtime.enableKeyWarnings() }
+        runtime.sharedWindowOwner = appShared
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
         extraConfigure?(runtime, waker)
+        args.initialPreferences.apply(to: runtime)
         if let mode = args.fontSmoothing {
             runtime.fontSmoothing = mode
         }
@@ -2346,23 +2137,33 @@ public enum HeadlessRunner {
             shortcutGuard = ShortcutGuard.attach(shared: appShared, wake: waker, headless: true)
         }
         appShared?.setWaker(waker)
-        runtime.hotSetup = spec.setup
         runtime.mergeSceneSetup(sceneSetup)
-        let ((), setupSceneSetup) = withSceneSetup {
+        runtime.mergeSceneWindows(sceneWindows, owner: appShared)
+        let ((), setupSceneSetup, setupWindows) = withSceneSetupWindows {
             withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-                spec.setup?(waker)
+                runtime.runInitialSetup(spec.setupState, then: spec.setup, waker: waker)
             }
         }
         runtime.mergeSceneSetup(setupSceneSetup)
+        runtime.mergeSceneWindows(setupWindows, owner: appShared)
+        if runtime.hasPendingSharedWindows {
+            // Pull-based steppers and direct AppSpec runs have no outer
+            // window pool. Keep their peers available through withWindow.
+            let lifecycle = HeadlessLifecycle(sceneOwner: appShared ?? AppShared<State>())
+            runtime.headlessLifecycle = lifecycle
+            lifecycle.attach(runtime, startup: [])
+        }
         shortcutGuard?.drain()
+        var earlyPlace: PlaceRequest?
         if let appShared {
-            _ = if let shortcutGuard {
+            let drained = if let shortcutGuard {
                 shortcutGuard.withReceiving {
                     appShared.applyStateUpdates(to: runtime, at: 0.0)
                 }
             } else {
                 appShared.applyStateUpdates(to: runtime, at: 0.0)
             }
+            earlyPlace = drained.place
         }
         let minSizeLimit = windowOptions?.minSize ?? spec.minSize ?? .zero
         let limits: ((Float, Float), (Float, Float)?) = (
@@ -2381,7 +2182,17 @@ public enum HeadlessRunner {
         let surfaceH = max(1, Int((vp.y * args.pixelScale).rounded()))
 
         do {
-            let gpu = try OffscreenGPURenderer.selected(for: args)
+            let resolvedPlan = try plan.map {
+                try preparePlan($0, args: args, spec: spec, host: playgroundHost, runtime: runtime)
+            }
+            startup.runtimeReady()
+            startup.preparingGPU()
+            let deferGPU = renderer == nil && args.skipsGPUUpfront(
+                hasFrameSink: spec.frameSink != nil, hasGPUSink: spec.gpuFrameSink != nil,
+                hasCompositor: compositor != nil
+            )
+            let gpu = try renderer ?? (deferGPU ? nil : HeadlessGPUSelection.select(args))
+            startup.gpuReady()
             let cpuBoot = try args.cpuBootDirectory.map { directory in
                 guard let gpu else { throw OffscreenRenderError.unavailable("--cpu-boot needs an offscreen GPU") }
                 // Both painters must see the children of a cached layer, including on replay.
@@ -2391,50 +2202,7 @@ public enum HeadlessRunner {
             }
             let devKey = gpu?.deviceKey ?? DeviceKey(rawValue: 0)
 
-            // Collect script marks and resolve `--at mark:...` / `--start mark:...` / `--tree-at`
-            var marks: [String: Double] = [:]
-            for step in steps {
-                if case .mark(let name) = step.action, !name.isEmpty {
-                    marks[name] = step.t
-                }
-            }
-            let resolvedAtTime: Double? = try {
-                if let expr = args.atMarkExpr {
-                    return try ToolingArgs.resolveMarkTime(expr, marks: marks)
-                }
-                if let m = args.atMark {
-                    guard let base = marks[m.name] else {
-                        throw ToolingError.unknownMark(name: m.name, known: Array(marks.keys).sorted())
-                    }
-                    return max(0.0, base + m.offset)
-                }
-                return args.atTime
-            }()
-            let resolvedStartTime: Double = try {
-                if let expr = args.startMarkExpr {
-                    return try ToolingArgs.resolveMarkTime(expr, marks: marks)
-                }
-                if let m = args.startMark {
-                    guard let base = marks[m.name] else {
-                        throw ToolingError.unknownMark(name: m.name, known: Array(marks.keys).sorted())
-                    }
-                    return max(0.0, base + m.offset)
-                }
-                return args.startTime
-            }()
-            let fps = max(1.0, args.fps)
-            let treeFrames: [(frame: Int, index: Int)] = try args.treeAt.enumerated().map { idx, specTime in
-                let t: Double
-                switch specTime {
-                case .seconds(let sec):
-                    t = sec
-                case .mark(let expr):
-                    t = try ToolingArgs.resolveMarkTime(expr, marks: marks)
-                }
-                return (frame: max(0, Int((t * fps).rounded())), index: idx)
-            }
-
-            return .prepared(HeadlessRunPrepared(
+            let prepared = HeadlessRunPrepared(
                 spec: spec,
                 args: args,
                 chrome: chrome,
@@ -2446,14 +2214,16 @@ public enum HeadlessRunner {
                 reports: reports,
                 appShared: appShared,
                 windowOptions: windowOptions,
-                settleReady: settleReady,
-                settleTimeoutSeconds: settleTimeoutSeconds,
+                settleReady: settleReady ?? spec.settleState.map { check in { runtime.withTurnRead(check) } },
+                settleTimeoutSeconds: spec.settleTimeout ?? settleTimeoutSeconds,
                 onPower: onPower,
                 onCloseRequest: onCloseRequest,
-                onQuitRequest: onQuitRequest,
+                quitWindow: HeadlessQuitWindow(runtime, request: onQuitRequest,
+                                               cleanup: onQuitCleanup, keepVisible: keepVisibleDuringQuitCleanup),
                 onOpenFiles: onOpenFiles,
                 standardError: standardError,
                 steps: steps,
+                desktop: desktop,
                 initialPublishedRun: initialPublishedRun,
                 wakeSignal: wakeSignal,
                 vp: vp,
@@ -2466,12 +2236,13 @@ public enum HeadlessRunner {
                 gpu: gpu,
                 cpuBoot: cpuBoot,
                 devKey: devKey,
-                marks: marks,
-                resolvedAtTime: resolvedAtTime,
-                resolvedStartTime: resolvedStartTime,
-                fps: fps,
-                treeFrames: treeFrames
-            ))
+                timeline: timeline
+            )
+            prepared.startup = startup
+            prepared.deferredGPU = deferGPU
+            prepared.capturePlan = resolvedPlan
+            prepared.placement.pending = earlyPlace
+            return .prepared(prepared)
         } catch {
             shortcutGuard?.close()
             if let appShared {
@@ -2491,17 +2262,22 @@ public enum HeadlessRunner {
         if let pg, pg.stories.isEmpty && pg.liveSpec.orderedPages.isEmpty && ctx.spec.scenes.isEmpty {
             throw ToolingError.playgroundNotConfigured
         }
-        _ = try PlaygroundAttach.attach(
+        let live = try PlaygroundAttach.attach(
             runtime: ctx.runtime,
             host: pg,
-            scenes: ctx.spec.scenes,
-            sceneOrder: ctx.spec.sceneOrder,
-            makeState: ctx.spec.makeState,
+            registry: ctx.spec.sceneRegistry,
+            makeState: ctx.spec.makePlaygroundState,
             open: ctx.args.playgroundName,
             openRequested: true,
             variant: ctx.args.playgroundVariant,
-            windowed: false
+            stageSize: ctx.args.stageSize,
+            windowed: false, queueLaunch: true
         )
+        if let stage = ctx.args.stageSize, let live {
+            let size = live.windowSizeForStage(stage)
+            try ctx.setCaptureSize(size, scale: ctx.args.pixelScale)
+            ctx.initialPublishedRun.size = ctx.vp
+        }
     }
 
     @inline(never)
@@ -2514,42 +2290,64 @@ public enum HeadlessRunner {
         let compositor = ctx.compositor
         let reports = ctx.reports
         let windowOptions = ctx.windowOptions
-        let settleReady = ctx.settleReady
-        let settleTimeoutSeconds = ctx.settleTimeoutSeconds
         let onPower = ctx.onPower
         let onCloseRequest = ctx.onCloseRequest
-        let onQuitRequest = ctx.onQuitRequest
+        let quit = HeadlessQuitCoordinator(wake: ctx.wakeSignal)
+        let quitWindows = [ctx.quitWindow]
         let onOpenFiles = ctx.onOpenFiles
         let standardError = ctx.standardError
         let steps = ctx.steps
-        let initialPublishedRun = ctx.initialPublishedRun
         let wakeSignal = ctx.wakeSignal
         let vp = ctx.vp
-        let isDark = ctx.isDark
         let runtime = ctx.runtime
-        let limits = ctx.limits
-        let surfaceW = ctx.surfaceW
-        let surfaceH = ctx.surfaceH
+        func drainQuit(at now: Double) -> Bool {
+            if quit.exited || quit.poll(at: now) { return true }
+            if runtime.quitRequested || runtime.relaunchRequested {
+                if runtime.takeHeadlessShell() == .quit { quit.begin(.user, at: now, windows: quitWindows) }
+            }
+            if runtime.takeUserCloseRequest(), !quit.quitting {
+                _ = runtime.requestNativeClose(fromUser: true, hook: onCloseRequest, at: runtime.currentTime)
+            }
+            return quit.exited
+        }
+        var limits = ctx.limits
         let gpu = ctx.gpu
         let cpuBoot = ctx.cpuBoot
-        let marks = ctx.marks
-        let resolvedAtTime = ctx.resolvedAtTime
-        let resolvedStartTime = ctx.resolvedStartTime
-        let fps = ctx.fps
-        let treeFrames = ctx.treeFrames
+        let timeline = ctx.timeline
+        let motionEnvironment = ProcessInfo.processInfo.environment
+        let profile = HeadlessFrameProfile(frames: min(timeline.lastFrame, FrameProfileLog.maxPreallocatedRows) + 1,
+                                           environment: motionEnvironment)
+        defer { profile?.report(to: standardError) }
+        let marks = timeline.marks
+        let resolvedAtTime = timeline.atTime
+        let fps = timeline.fps
+        let treeFrames = timeline.treeFrames
+        var attempt: FrameRedraw<State>?
+        defer { attempt?.end() }
         func drainSharedUpdates(at now: Double) { ctx.drainSharedUpdates(at: now) }
-        func captureFrame(at now: Double) throws -> CapturedHeadlessFrame { try ctx.captureFrame(at: now) }
-        func renderAndReport(_ cap: CapturedHeadlessFrame, at now: Double, reportEncoded: Bool = true) throws -> Frame {
-            try ctx.renderAndReport(cap, at: now, reportEncoded: reportEncoded)
+        func captureFrame(at now: Double) throws -> CapturedHeadlessFrame {
+            try FrameStageEmitter.withStage(.runtime) { try ctx.captureFrame(at: now) }
+        }
+        func renderAndReport(_ cap: CapturedHeadlessFrame, at now: Double, reportEncoded: Bool = true, final: Bool = false) throws -> Frame {
+            profile?.encodeBegin()
+            defer { attempt?.end(); attempt = nil; profile?.encodeEnd() }
+            return try ctx.renderAndReport(cap, at: now, reportEncoded: reportEncoded, attempt: attempt, final: final)
         }
 
         let dumpDir = args.outDir ?? args.framesDir
-        let videoEncoder: ToolingVideoEncoder? = try args.videoPath.map {
-            try ToolingVideoEncoder(outputPath: $0, width: surfaceW, height: surfaceH, fps: args.fps)
+        let outputs = try HeadlessOutputs(args: args, viewport: vp, sink: ctx.spec.frameSink)
+        let frameWriter = outputs.frameWriter
+        let traceWriter = outputs.trace
+        let driver = try ctx.spec.gpuFrameSink.map { sink in
+            guard let gpu else {
+                throw OffscreenRenderError.unavailable("GpuFrameSink needs an offscreen GPU renderer")
+            }
+            let driver = try GpuSinkDriver(sink, renderer: gpu, srgbBlend: runtime.srgbBlend)
+            try driver.reblend(runtime)
+            return driver
         }
-        let traceWriter: ToolingTraceWriter? = args.tracePath.map {
-            ToolingTraceWriter(path: $0, viewport: vp, fps: args.fps, scale: args.pixelScale, traceAll: args.traceAll)
-        }
+        let recording = try HeadlessRecording.make(gpu, outputs: outputs, driver: driver)
+        var queuedFrameIndex: Int?
         let isBorderless = (windowOptions?.borderless ?? false) || chrome.borderless
         func currentChromeLights() -> [[Float]]? {
             guard args.chromeOverlay else { return nil }
@@ -2561,151 +2359,80 @@ public enum HeadlessRunner {
             )
             return resolved.trafficLightRectsIn(width: runtime.viewport.x, rtl: RuneLabels.shared.isRTL)
         }
-        var screencastKeycaps = Keycaps()
-        var pointerRipples: [(x: Float, y: Float, t: Double)] = []
-        func applyInputOverlay(_ frame: Frame, at simT: Double) -> Frame {
-            var out = frame
-            if args.showPointer {
-                out = Self.paintPointerRipples(out, scale: args.pixelScale, presses: pointerRipples, at: simT)
-            }
-            if let corner = args.keysCorner {
-                let caps = screencastKeycaps.visible(at: simT)
-                if !caps.isEmpty {
-                    let darkCaps = args.keysThemeDark ?? runtime.backdropDark() ?? isDark
-                    out = Self.paintKeycapsOverlay(out, scale: args.pixelScale, caps: caps, corner: corner, dark: darkCaps)
-                }
-            }
-            return out
+        let overlay = HeadlessInputOverlay()
+        var hasGPUOverlay = false
+        func applyInputOverlay(_ frame: Frame) throws -> Frame {
+            hasGPUOverlay ? frame : try overlay.paint(frame)
         }
 
-        func applyChromeOverlay(_ frame: Frame, at simT: Double = runtime.currentTime, lights: [[Float]]? = nil) -> Frame {
-            let withInput = applyInputOverlay(frame, at: simT)
+        func applyChromeOverlay(_ frame: Frame, lights: [[Float]]? = nil) throws -> Frame {
+            let withInput = try applyInputOverlay(frame)
             guard let activeLights = lights ?? currentChromeLights() else { return withInput }
             return Self.paintTrafficLights(withInput, scale: args.pixelScale, lights: activeLights)
         }
 
-        var windowFrameMove: WindowFrameMove? = nil
-        var currentOuterFrame: [Float] = [0, 0, vp.x, vp.y]
-        var scriptedResizeFrom: Vec2 = vp
-        func stepWindowFrame(at now: Double) {
-            if case .moving(let anim, _, _) = windowFrameMove {
-                let (pos, _) = anim.sample(at: now)
-                let snapped = WindowFrame.snap(pos, scale: args.pixelScale)
-                let w = max(1.0, snapped[2])
-                let h = max(1.0, snapped[3])
-                currentOuterFrame = [snapped[0], snapped[1], w, h]
-                runtime.stepViewport(Vec2(w, h), pixelScale: args.pixelScale)
-                if anim.isDone(at: now) {
-                    windowFrameMove = nil
-                }
-            }
-        }
+        var frameMotion = HeadlessWindowFrameMotion()
         func applyPendingWindowFrame(at now: Double) {
-            guard let req = runtime.takeWindowFrameRequest() else { return }
-            guard let reqSize = req.size else { return }
-            let clamped = WindowFrame.clampSize(reqSize, min: limits.0, max: limits.1)
-            let from: [Float] = [0, 0, runtime.viewport.x, runtime.viewport.y]
-            let snappedTarget = WindowFrame.snap([0, 0, clamped.0, clamped.1], scale: args.pixelScale)
-            if req.animate, let spring = req.spring {
-                let prev = WindowFrameMove.takeMoving(&windowFrameMove)
-                let anim = WindowFrameAnim.retarget(
-                    previous: prev,
-                    spring: spring,
-                    now: now,
-                    from: from,
-                    to: snappedTarget
-                )
-                windowFrameMove = .moving(anim, origin: (0, 0))
-            } else {
-                currentOuterFrame = snappedTarget
-                windowFrameMove = nil
-                runtime.stepViewport(
-                    Vec2(max(1.0, snappedTarget[2]), max(1.0, snappedTarget[3])),
-                    pixelScale: args.pixelScale
-                )
-            }
+            frameMotion.take(runtime, at: now, limits: &limits, scale: args.pixelScale)
+        }
+        func stepWindowFrame(at now: Double) {
+            applyPendingWindowFrame(at: now)
+            frameMotion.step(runtime, at: now, scale: args.pixelScale)
         }
 
-        let motionEnvironment = ProcessInfo.processInfo.environment
+        let loopTally = runtime.loopCheck.map { _ in LoopCheckTally(path: motionEnvironment["RUNE_LOOP_CHECK_LOG"]) }
         let motionPath = motionEnvironment["RUNE_MOTION_GATE"]
         let motion = motionPath.map { _ in MotionGateSampler(runtime: runtime, hz: max(1, args.fps)) }
 
         // Mount at the origin of the virtual clock so scripted events reach the
         // initial layout before the clock advances to the requested capture.
-        var lastCaptured = try captureFrame(at: 0)
-        if runtime.hasPendingWindowFrame {
-            _ = runtime.takeFitWindowHeld()
-            applyPendingWindowFrame(at: 0)
+        let needsLoop = args.firstPixels || args.untilIdle != nil || args.maxDuration != nil || args.clipOut != nil
+            || args.shutter?.isActive == true
+            || cpuBoot != nil || motion != nil || profile != nil || !steps.isEmpty
+            || resolvedAtTime != nil
+            || args.durationOverride != nil
+            || args.durationAuto
+            || args.frameCount != nil
+            || timeline.startFrame > 0
+            || dumpDir != nil
+            || args.stripPath != nil
+            || args.tracePath != nil
+            || args.videoPath != nil
+            || !treeFrames.isEmpty
+            || args.settle
+        runtime.windowFocused = false
+        runtime.kitHooks.windowFocused = false
+        if windowOptions?.visible != false || args.windowName != nil {
+            runtime.windowFocus(true, at: 0)
         }
-        if runtime.viewport != vp {
+        if !needsLoop {
+            attempt = FrameRedraw(reports, runtime: runtime)
+            attempt?.latchInput()
+        }
+        var lastCaptured: CapturedHeadlessFrame = (nil, nil, [])
+        if !needsLoop || HeadlessTimeline.requiresInitialLayout(steps) {
+            if needsLoop { drainSharedUpdates(at: 0) }
             lastCaptured = try captureFrame(at: 0)
+            if runtime.hasPendingWindowFrame {
+                _ = runtime.takeFitWindowHeld()
+                stepWindowFrame(at: 0)
+            }
+            if runtime.viewport != vp {
+                lastCaptured = try captureFrame(at: 0)
+            }
         }
-        var capturedStripFrames: [Frame] = []
+        if !needsLoop { ctx.applyPlacement(at: 0) }
         var dumpedFrameCount = 0
         var didFireReady = false
         var lastRenderedLoopFrame: Frame? = nil
         var capturedSnapTreeData: Data? = nil
         var writtenTreeAtPaths: [String] = []
+        var clip = HeadlessClip()
+        var exposure = ShutterAccumulator()
         var settleOutcome: SettleOutcome? = nil
         var frameCpuSamples: [Double] = []
         var chromeOverlaps: [String] = []
         var recordedChromeOverlaps = false
-
-        func runSettlePasses(at animNow: Double) throws {
-            settleOutcome = nil
-            var passes = 0
-            while passes < Self.settlePasses && (runtime.hasPendingCommit || runtime.hasPendingActions) {
-                lastCaptured = try captureFrame(at: animNow)
-                passes += 1
-            }
-            if let settleReady {
-                let startNs = RuneExecutionContext.uptimeNanoseconds
-                if settleReady() {
-                    settleOutcome = SettleOutcome(ready: true, timedOut: false, waitMs: 0.0)
-                } else {
-                    let timeoutNs = UInt64(max(0.0, settleTimeoutSeconds) * 1_000_000_000.0)
-                    let deadlineNs = startNs &+ timeoutNs
-                    while true {
-                        let nowNs = RuneExecutionContext.uptimeNanoseconds
-                        if nowNs < deadlineNs {
-                            let remaining = Double(deadlineNs - nowNs) / 1_000_000_000.0
-                            wakeSignal.wait(timeout: min(remaining, 0.002))
-                        }
-                        drainSharedUpdates(at: animNow)
-                        let readyBefore = settleReady()
-                        lastCaptured = try captureFrame(at: animNow)
-                        var extraPasses = 0
-                        while extraPasses < Self.settlePasses && (runtime.hasPendingCommit || runtime.hasPendingActions) {
-                            lastCaptured = try captureFrame(at: animNow)
-                            extraPasses += 1
-                        }
-                        if readyBefore {
-                            let elapsedMs = Double(RuneExecutionContext.uptimeNanoseconds - startNs) / 1_000_000.0
-                            settleOutcome = SettleOutcome(ready: true, timedOut: false, waitMs: elapsedMs)
-                            break
-                        }
-                        if settleReady() {
-                            drainSharedUpdates(at: animNow)
-                            lastCaptured = try captureFrame(at: animNow)
-                            var finalPasses = 0
-                            while finalPasses < Self.settlePasses && (runtime.hasPendingCommit || runtime.hasPendingActions) {
-                                lastCaptured = try captureFrame(at: animNow)
-                                finalPasses += 1
-                            }
-                            let elapsedMs = Double(RuneExecutionContext.uptimeNanoseconds - startNs) / 1_000_000.0
-                            settleOutcome = SettleOutcome(ready: true, timedOut: false, waitMs: elapsedMs)
-                            break
-                        }
-                        if RuneExecutionContext.uptimeNanoseconds >= deadlineNs {
-                            let elapsedMs = Double(RuneExecutionContext.uptimeNanoseconds - startNs) / 1_000_000.0
-                            standardError.write(Data(String(format: "rune: --settle timed out after %.1f ms waiting for settle_ready (capture may be incomplete)\n", elapsedMs).utf8))
-                            settleOutcome = SettleOutcome(ready: false, timedOut: true, waitMs: elapsedMs)
-                            break
-                        }
-                    }
-                }
-            }
-        }
 
         func writeTreeData(_ data: Data, to filePath: String) throws {
             let url = URL(fileURLWithPath: filePath)
@@ -2717,244 +2444,109 @@ public enum HeadlessRunner {
         }
 
         var selectedSnapshot: Frame?
-        let needsLoop = cpuBoot != nil || motion != nil || !steps.isEmpty
-            || resolvedAtTime != nil
-            || args.durationOverride != nil
-            || args.durationAuto
-            || args.frameCount != nil
-            || (resolvedAtTime ?? 0.0) > 0.0
-            || dumpDir != nil
-            || args.stripPath != nil
-            || args.tracePath != nil
-            || args.videoPath != nil
-            || !treeFrames.isEmpty
-            || args.settle
         var reportedInLoop = false
 
         if needsLoop {
-            let dt = 1.0 / fps
-            let startFrame = max(0, Int((resolvedStartTime * fps).rounded()))
+            let dt = timeline.dt
+            let startFrame = timeline.startFrame
             let lastEventTime = steps.last?.t ?? 0.0
-            let endMarkOrTail = marks["end"] ?? (lastEventTime + 1.0)
-            let autoFrameCount = max(0, Int((endMarkOrTail * fps).rounded()) - startFrame) + 1
-            let hasOutput = dumpDir != nil || args.videoPath != nil
-            let targetOutputFrames: Int? = {
-                if let n = args.frameCount { return n }
-                if let d = args.durationOverride { return max(1, Int((d * fps).rounded())) }
-                if args.durationAuto || hasOutput { return autoFrameCount }
-                return nil
-            }()
-            let snapT: Double = resolvedAtTime ?? {
-                if let count = targetOutputFrames, count > 0 {
-                    return Double(startFrame + count - 1) * dt
-                }
-                return steps.isEmpty ? 0.0 : (lastEventTime + 1.0)
-            }()
-            let snapFrame = max(0, Int((snapT * fps).rounded()))
-            let lastOutputFrame = startFrame + max(1, targetOutputFrames ?? 1) - 1
+            let hasOutput = dumpDir != nil || args.videoPath != nil || args.stripPath != nil
+            let targetOutputFrames = timeline.outputCount
+            let snapFrame = timeline.snapFrame
             let maxTreeFrame = treeFrames.map(\.frame).max() ?? 0
-            let lastFrame = max(max(snapFrame, lastOutputFrame), maxTreeFrame)
-            initialPublishedRun.start = resolvedStartTime
-            initialPublishedRun.frames = targetOutputFrames ?? max(1, lastFrame + 1)
-            initialPublishedRun.end = endMarkOrTail
-            let maxSimTime = Double(lastFrame) * dt + dt * 0.25
+            let lastFrame = timeline.lastFrame
 
             var simStep = 0
             var simTime: Double = 0.0
             var stepCursor = 0
-            var lastDown = Vec2.zero
-            var dragTarget: Vec2? = nil
+            var pointer = ScriptPointer(resizeFrom: vp)
             var frameIndex = 0
             let dumpStride = max(1, args.stripEvery ?? 1)
             #if !os(WASI)
-            let wallStart = Date()
+            let wallStart = RuneExecutionContext.hostUptime
             #endif
 
-            if args.stripPath != nil, !args.cropRects.isEmpty {
-                let frameW = max(1, Int((vp.x * args.pixelScale).rounded()))
-                let frameH = max(1, Int((vp.y * args.pixelScale).rounded()))
-                _ = try Self.cropsPx(args.cropRects, scale: args.pixelScale, frameWidth: frameW, frameHeight: frameH)
-            }
             if let dumpDir {
                 try FileManager.default.createDirectory(atPath: dumpDir, withIntermediateDirectories: true)
             }
 
-            while simTime <= maxSimTime || (targetOutputFrames != nil && dumpedFrameCount < (targetOutputFrames ?? 0)) {
+            framesLoop: while simStep <= lastFrame {
                 #if !os(WASI)
                 if args.realtime {
                     guard let boundedSim = Self.boundedDurationSeconds(simTime) else {
                         throw ToolingError.invalidArgument("--realtime frame \(simStep): \(simTime) s is beyond the clock")
                     }
-                    let deadline = wallStart.addingTimeInterval(boundedSim)
-                    while true {
-                        let remaining = deadline.timeIntervalSinceNow
-                        if remaining <= 0 { break }
-                        if wakeSignal.wait(timeout: remaining) {
-                            drainSharedUpdates(at: runtime.currentTime)
-                        }
+                    let reached = wakeSignal.waitRealtime(until: boundedSim, since: wallStart,
+                                                         cleanup: { quit.deadline }) { elapsed in
+                        drainSharedUpdates(at: runtime.currentTime)
+                        return !drainQuit(at: elapsed)
                     }
+                    if !reached { break framesLoop }
                 }
                 #endif
+                if drainQuit(at: simTime) { break }
                 let fillNsBeforeUpdate = cpuBoot.map { _ in runtime.textSystem.glyphAtlas.outlineFillStats.elapsedNs } ?? 0
                 var frameClockStart = RuneExecutionContext.uptimeNanoseconds
-                while stepCursor < steps.count && steps[stepCursor].t <= simTime + 1e-6 {
+                let inputStart = stepCursor
+                while stepCursor < steps.count && steps[stepCursor].t <= simTime + 1e-9 {
                     let s = steps[stepCursor]
                     stepCursor += 1
                     if case let .awaitKey(waitKey, waitS) = s.action {
-                        if runtime.find(waitKey) == nil {
-                            let startWaitNs = RuneExecutionContext.uptimeNanoseconds
-                            let deadlineWaitNs = try Self.waitUntil(startNs: startWaitNs, seconds: waitS)
-                            while true {
-                                drainSharedUpdates(at: runtime.currentTime)
-                                lastCaptured = try captureFrame(at: runtime.currentTime)
-                                if runtime.find(waitKey) != nil {
-                                    break
-                                }
-                                let nowNs = RuneExecutionContext.uptimeNanoseconds
-                                if nowNs >= deadlineWaitNs {
-                                    throw ToolingError.invalidArgument("script: no element with key \"\(waitKey)\" after \(waitS) s")
-                                }
-                                let remaining = Double(deadlineWaitNs - nowNs) / 1_000_000_000.0
-                                wakeSignal.wait(timeout: min(remaining, 0.02))
-                            }
-                            frameClockStart = RuneExecutionContext.uptimeNanoseconds
+                        let waited = try Self.awaitKey(waitKey, seconds: waitS, wake: wakeSignal,
+                                                       mounted: { runtime.find(waitKey) != nil }) {
+                            drainSharedUpdates(at: runtime.currentTime)
+                            if drainQuit(at: simTime) { return false }
+                            lastCaptured = try captureFrame(at: runtime.currentTime)
+                            return true
                         }
+                        if quit.exited { break framesLoop }
+                        if waited { frameClockStart = RuneExecutionContext.uptimeNanoseconds }
                         continue
                     }
 
+                    reports?.note(s.action, focused: runtime.windowFocused)
                     if let motion {
                         switch s.action {
                         case .mark, .selectWindow: break
                         default: motion.input("script")
                         }
                     }
-                    if case .down = s.action {
-                        dragTarget = nil
-                    }
-
-                    let resolvedPos: Vec2
-                    switch s.position {
-                    case .key(let k):
-                        resolvedPos = try runtime.findShown(k)
-                    case let .toward(k, fraction):
-                        if dragTarget == nil {
-                            dragTarget = try runtime.findShown(k)
-                        }
-                        let target = dragTarget ?? lastDown
-                        resolvedPos = Vec2(
-                            lastDown.x + (target.x - lastDown.x) * fraction,
-                            lastDown.y + (target.y - lastDown.y) * fraction
-                        )
-                    case let .xy(x, y):
-                        let zoom = runtime.zoom()
-                        resolvedPos = Vec2(x / zoom, y / zoom)
-                    case .relative where s.action.usesCurrentPointer:
-                        resolvedPos = runtime.pointer() ?? .zero
-                    case let .relative(dx, dy):
-                        resolvedPos = Vec2(lastDown.x + dx, lastDown.y + dy)
-                    }
+                    let resolvedPos = try pointer.point(in: runtime, s)
 
                     // Input reaches the clock of the last drawn frame. The
                     // upcoming frame then advances newly retargeted springs.
                     let animNow = runtime.currentTime
+                    overlay.note(s, point: resolvedPos, time: simTime)
                     switch s.action {
-                    case .move:
-                        runtime.pointerMove(to: resolvedPos, at: animNow)
-                    case let .down(btn, mods):
-                        lastDown = resolvedPos
-                        pointerRipples.append((resolvedPos.x, resolvedPos.y, simTime))
-                        runtime.pointerDown(at: resolvedPos, button: btn, mods: mods, at: animNow)
-                    case let .up(btn, mods):
-                        dragTarget = nil
-                        runtime.pointerUp(at: resolvedPos, button: btn, mods: mods, at: animNow)
-                    case let .pointerMotion(dx, dy):
-                        let targetIdx: Int? = {
-                            if let p = runtime.pressedPath, let i = runtime.nodeByPath[p], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
-                                return i
-                            }
-                            if let f = runtime.focusedPath, let i = runtime.nodeByPath[f], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
-                                return i
-                            }
-                            return runtime.flatNodes.firstIndex(where: { $0.el.handlers.pointerLockHandler != nil })
-                        }()
-                        if let targetIdx, let handler = runtime.flatNodes[targetIdx].el.handlers.pointerLockHandler {
-                            runtime.update(at: animNow) { state, tx in
-                                handler(&state, Vec2(dx, dy), &tx)
-                            }
-                        }
-                    case .keyDown(let kev):
-                        screencastKeycaps.key(at: s.t, event: kev)
-                        runtime.keyDown(kev, at: animNow)
-                    case .keyRepeat(let kev):
-                        screencastKeycaps.key(at: s.t, event: kev)
-                        runtime.keyDown(kev, isRepeat: true, at: animNow)
-                    case .keyUp(let kev):
-                        _ = runtime.keyUp(kev, at: animNow)
-                    case .physical(let phys):
-                        if case let .key(code, physMods, true, _) = phys {
-                            if let mappedKey = Self.keyForPhysicalCode(code, mods: physMods) {
-                                screencastKeycaps.key(at: s.t, event: KeyEvent(key: mappedKey, mods: physMods))
-                            }
-                        }
-                        _ = runtime.physicalInput(phys, at: animNow)
-                    case let .physicalKey(phys, fallback, baseChar):
-                        screencastKeycaps.key(at: s.t, event: fallback)
-                        _ = runtime.physicalInput(phys, fallbackKey: fallback, baseChar: baseChar, at: animNow)
+                    case .resize, .resizeDelta:
+                        frameMotion.replace(runtime)
+                        pointer.input(in: runtime, s, at: resolvedPos, scale: args.pixelScale, scriptTime: s.t)
+                    case .move, .pointerLeave, .down, .up, .pointerMotion, .keyDown, .keyRepeat, .keyUp, .physical, .physicalKey,
+                         .paste, .ime, .scroll, .wheel, .magnify, .rotate, .smartMagnify, .fling, .windowFocus, .prefer,
+                         .textScale, .dragFiles, .dropFiles, .dragFilesLeave, .focusKey:
+                        pointer.input(in: runtime, s, at: resolvedPos, scale: args.pixelScale, scriptTime: s.t)
                     case .shortcut(let chord):
                         let sev = KeyEvent(key: chord.key, mods: chord.mods)
-                        screencastKeycaps.key(at: s.t, event: sev)
                         if runtime.activeModalPath == nil, let registry = runtime.shortcutRegistry {
                             if registry.dispatch(sev) != .unhandled {
                                 runtime.dirtyCommit(at: animNow, why: CommitWhy.input)
                             }
                         }
-                    case .paste(let clip):
-                        runtime.paste(clip, at: animNow)
-                    case .ime(let imeEv):
-                        _ = runtime.ime(imeEv, at: animNow)
-                    case let .scroll(dx, dy):
-                        let zoom = runtime.zoom()
-                        runtime.wheelXY(resolvedPos.x, resolvedPos.y, dx / zoom, dy / zoom, now: animNow)
-                    case .wheel(let wev):
-                        runtime.wheel(wev, at: resolvedPos, now: animNow)
-                    case .magnify(let mev):
-                        runtime.magnify(mev, at: resolvedPos, now: animNow)
-                    case .rotate(let event):
-                        runtime.rotate(event, at: resolvedPos, now: animNow)
-                    case .smartMagnify:
-                        runtime.smartMagnify(at: resolvedPos, now: animNow)
-                    case let .fling(vx, vy):
-                        let zoom = runtime.zoom()
-                        runtime.fling(vx: vx / zoom, vy: vy / zoom, at: resolvedPos, now: animNow)
-                    case .resize(let newVP):
-                        windowFrameMove = nil
-                        scriptedResizeFrom = newVP
-                        currentOuterFrame = [currentOuterFrame[0], currentOuterFrame[1], newVP.x, newVP.y]
-                        runtime.setViewport(newVP, pixelScale: args.pixelScale)
-                    case let .resizeDelta(dw, dh):
-                        if dw == 0.0 && dh == 0.0 {
-                            scriptedResizeFrom = runtime.windowViewport()
-                        }
-                        let nextVP = Vec2(
-                            max(1.0, scriptedResizeFrom.x + dw),
-                            max(1.0, scriptedResizeFrom.y + dh)
-                        )
-                        windowFrameMove = nil
-                        currentOuterFrame = [currentOuterFrame[0], currentOuterFrame[1], nextVP.x, nextVP.y]
-                        runtime.setViewport(nextVP, pixelScale: args.pixelScale)
-                    case .windowFocus(let foc):
-                        runtime.windowFocused = foc
+                    case .menu(let selector):
+                        guard let shared = ctx.appShared else { throw MenuError.notRunning }
+                        try AppMenuBridge.fire(selector, for: shared)
                     case .mark(let markName):
                         if args.realtime {
                             RuneStandardIO.output("rune-mark \(markName) \(s.t)\n")
                         }
                     case .reopen:
-                        _ = runtime.dispatchReopen(hasVisibleWindows: true, at: animNow)
+                        if !quit.quitting { _ = runtime.dispatchReopen(hasVisibleWindows: true, at: animNow) }
                     case .power(let ev):
                         if let onPower {
                             runtime.update(at: animNow) { state, tx in onPower(&state, ev, &tx) }
                         }
                     case .closeRequest:
+                        guard !quit.quitting else { break }
                         var decision: CloseResponse = .close
                         if let onCloseRequest {
                             runtime.update(at: animNow) { state, tx in decision = onCloseRequest(&state, &tx) }
@@ -2969,29 +2561,20 @@ public enum HeadlessRunner {
                         } else {
                             reason = .user
                         }
-                        var decision: QuitResponse = .quit
-                        QuitLifecycle.withScopedQuit(.request(reason)) {
-                            if let onQuitRequest {
-                                runtime.update(at: animNow) { state, tx in decision = onQuitRequest(&state, reason, &tx) }
-                            }
-                        }
-                        if decision == .quit {
-                            QuitLifecycle.withScopedQuit(.quitting(reason)) {
-                                runtime.dispatchQuit(at: animNow)
-                            }
-                        }
+                        quit.handleRequest(reason, at: simTime, windows: quitWindows)
+                        if quit.exited { break framesLoop }
                     case .openUrl(let url):
                         runtime.dispatchOpenUrl(url, at: animNow)
+                    case .clipboardChange:
+                        _ = runtime.dispatchClipboardChange(at: animNow)
+                    case let .service(message, input):
+                        _ = runtime.dispatchService(message, input: input, at: animNow)
+                    case .share(let content):
+                        runtime.dispatchShare(content, at: animNow)
                     case .openFiles(let urls):
                         if !urls.isEmpty, let onOpenFiles {
                             runtime.update(at: animNow) { state, tx in onOpenFiles(&state, urls, &tx) }
                         }
-                    case .dragFiles(let urls):
-                        runtime.dragFiles(urls, at: resolvedPos, at: animNow)
-                    case .dropFiles(let urls):
-                        runtime.dropFiles(urls, at: resolvedPos, at: animNow)
-                    case .dragFilesLeave:
-                        runtime.fileDrop(.exited, at: animNow)
                     case .popupPick(let id):
                         try? runtime.resolvePopup(id)
                     case .fileDialogAnswer(let url):
@@ -3004,63 +2587,207 @@ public enum HeadlessRunner {
                         }
                     case .fileDialogFiles(let urls):
                         try? runtime.resolveFileDialogFiles(urls, at: animNow)
+                    case .userPresence(let answer):
+                        try runtime.resolveUserPresence(answer.result)
                     case .awaitKey:
                         break
                     case .selectWindow(let key):
                         // A single hosted window: only its own key names an open window (`select_window`).
-                        if key != windowKey {
+                        if !TextUTF8Key.equalBytes(key, windowKey) {
                             throw ToolingError.invalidArgument("script: no open window with key \"\(key)\"")
                         }
-                    case let .focusKey(key, ring):
-                        runtime.scriptFocusKey(key, ring: ring, at: animNow)
                     }
                 }
 
                 let animNow = simTime * args.timeScale
                 drainSharedUpdates(at: animNow)
-                stepWindowFrame(at: animNow)
-                runtime.windowResting = (windowFrameMove == nil && !runtime.hasPendingWindowFrame)
-                motion?.before(runtime)
-                lastCaptured = try captureFrame(at: animNow)
-                let isSnapFrame = (simStep == snapFrame)
-                let matchingTreeIndices = treeFrames.filter { $0.frame == simStep }.map(\.index)
-                if args.settle && (isSnapFrame || !matchingTreeIndices.isEmpty) {
-                    try runSettlePasses(at: animNow)
+                if drainQuit(at: simTime) { break }
+                try driver?.reblend(runtime)
+                attempt?.end()
+                if simStep > 0, runtime.textIdleOwed, steps[inputStart..<stepCursor].allSatisfy(\.allowsIdleText) {
+                    runtime.performHeadlessTextIdle(reports?.host)
+                    frameClockStart = RuneExecutionContext.uptimeNanoseconds
                 }
-                if runtime.hasPendingWindowFrame {
-                    let shown = (frameIndex == 0 || runtime.takeFitWindowHeld()) ? 0.0 : (dt * args.timeScale)
-                    applyPendingWindowFrame(at: animNow - shown)
+                profile?.begin(runtime)
+                attempt = FrameRedraw(reports, runtime: runtime)
+                attempt?.latchInput()
+                let isSnapFrame = (simStep == snapFrame)
+                let takeSnapshot = isSnapFrame && args.snapPath != nil
+                let matchingTreeIndices = treeFrames.filter { $0.frame == simStep }.map(\.index)
+                let inRange = simStep >= startFrame && (targetOutputFrames.map { dumpedFrameCount < $0 } ?? false)
+                var capture = inRange ? driver.map {
+                    HeadlessGpuCapture(driver: $0, args: args, scale: args.pixelScale, index: frameIndex, time: simTime,
+                                       sample: frameIndex.isMultiple(of: dumpStride), cpuSink: frameWriter != nil,
+                                       snapshot: takeSnapshot, first: simStep == 0,
+                                       preview: args.returnsFinalImage && simStep == lastFrame && selectedSnapshot == nil,
+                                       overlay: overlay)
+                } : nil
+                if let recording, inRange {
+                    let sample = frameIndex.isMultiple(of: dumpStride)
+                    let deliver = frameWriter != nil || args.videoPath != nil ||
+                        (sample && (dumpDir != nil || args.stripPath != nil))
+                    if deliver {
+                        capture = recording.capture(capture, scale: args.pixelScale, index: frameIndex, time: simTime, sample: sample,
+                                                    snapshot: takeSnapshot, first: simStep == 0, overlay: overlay)
+                        if capture?.deferred != true {
+                            try recording.deliver(clip: &clip, finish: true)
+                            queuedFrameIndex = nil
+                        }
+                    }
+                }
+                hasGPUOverlay = capture != nil
+                var sinkOutput: GpuFrameOutput?
+                let captureRangeFrame = inRange && (capture != nil || frameWriter != nil || args.videoPath != nil || frameIndex.isMultiple(of: dumpStride)
+                    || (dumpDir == nil && args.stripPath == nil))
+                let shouldSettle = timeline.shouldSettle(
+                    frame: simStep, args: args, hasSink: capture != nil || frameWriter != nil,
+                    extraTree: !matchingTreeIndices.isEmpty
+                )
+                let wantsPixels = capture != nil || (isSnapFrame && !ctx.deferredGPU) || (simStep == 0 && args.firstPixels)
+                    || (captureRangeFrame && (hasOutput || frameWriter != nil))
+                    || (args.untilIdle != nil && args.snapPath != nil)
+                let shutter = wantsPixels ? args.shutter ?? Shutter() : Shutter()
+                var sampledBase: Frame?
+                var sampledCrop: CapturePixelRect?
+                var sampledLights: [[Float]]?
+                var anyAnimating = false
+                var exposureDecodeMs = 0.0
+                exposure.clear()
+                for sub in 0..<shutter.samples {
+                    // Each sample can include several zero-time settle passes.
+                    // Isolate samples even when two share a timestamp.
+                    runtime.takeVideoDecodeMs()
+                    let at = shutter.isActive
+                        ? shutter.sampleTime(frameIndex: UInt64(simStep), sampleIndex: sub, fps: fps) * args.timeScale
+                        : animNow
+                    let elapsed = max(0, at - runtime.currentTime)
+                    stepWindowFrame(at: at)
+                    runtime.windowResting = (!frameMotion.moving && !runtime.hasPendingWindowFrame)
+                    if sub == 0 { motion?.before(runtime) }
+                    // Compare only the first sample of each exposure, before
+                    // settling, and keep the real frame for rendering.
+                    let asked = sub == 0 && simStep > 0 && !frameMotion.moving
+                        ? loopTally?.ask(runtime, previous: lastCaptured.renderFrame, dt: elapsed) : nil
+                    lastCaptured = try captureFrame(at: at)
+                    if let asked {
+                        let time = shutter.isActive
+                            ? shutter.sampleTime(frameIndex: UInt64(simStep), sampleIndex: sub, fps: fps)
+                            : simTime
+                        loopTally?.add(at: time, input: inputStart != stepCursor, why: asked,
+                                       compared: runtime.loopChecked())
+                    }
+                    if shouldSettle {
+                        let outcome = try ctx.settle(&lastCaptured, at: at, maxPasses: Self.settlePasses,
+                                                     waitReady: sub == 0).outcome
+                        if sub == 0 {
+                            settleOutcome = outcome
+                            clip.record(outcome, frame: simStep, time: simTime, standardError: standardError)
+                        }
+                    }
+                    if runtime.hasPendingWindowFrame {
+                        let ordinaryDT = frameIndex == 0 ? 0 : dt * args.timeScale
+                        let shown = runtime.takeFitWindowHeld() ? 0 : (shutter.isActive ? elapsed : ordinaryDT)
+                        applyPendingWindowFrame(at: at - shown)
+                    }
+                    ctx.applyPlacement(at: simTime)
+                    exposureDecodeMs += runtime.takeVideoDecodeMs()
+                    anyAnimating = anyAnimating || runtime.isAnimating || frameMotion.moving
+                    if sub == 0 {
+                        // The trace header is streamed with the first recorded
+                        // frame. Resolve clip geometry before readback, even
+                        // for CPU outputs and asynchronous GPU captures.
+                        if simStep >= startFrame, args.captureCropRequested, !clip.cropLocked,
+                           let width = lastCaptured.renderFrame?.width ?? lastCaptured.refScene?.width,
+                           let height = lastCaptured.renderFrame?.height ?? lastCaptured.refScene?.height {
+                            try clip.lockCrop(width: width, height: height, runtime: runtime, args: args,
+                                              hasSink: frameWriter != nil, trace: traceWriter)
+                        }
+                        overlay.advance(viewport: runtime.viewport, args: args, at: simTime, dark: runtime.surfaceDark(),
+                                        srgbBlend: runtime.srgbBlend)
+                    }
+                    if var capture {
+                        let last = sub + 1 == shutter.samples
+                        if sub == 0, let frame = lastCaptured.renderFrame {
+                            sampledLights = currentChromeLights()
+                            capture.lights = sampledLights
+                            if takeSnapshot {
+                                sampledCrop = try Self.snapshotRect(runtime: runtime, args: args, width: frame.width,
+                                                                    height: frame.height)
+                            }
+                        }
+                        profile?.encodeBegin()
+                        let output = try ctx.draw(lastCaptured, capture: capture, at: at, attempt: attempt,
+                                                  shutter: shutter.isActive, last: last, exposure: &exposure)
+                        profile?.encodeEnd()
+                        if last {
+                            attempt?.end()
+                            attempt = nil
+                            sinkOutput = output
+                            sampledBase = output.frame
+                            reportedInLoop = true
+                        }
+                    } else if shutter.isActive {
+                        let last = sub + 1 == shutter.samples
+                        profile?.encodeBegin()
+                        let image = try ctx.renderAndReport(lastCaptured, at: at, reportEncoded: last, attempt: attempt)
+                        profile?.encodeEnd()
+                        if sub == 0 {
+                            sampledLights = currentChromeLights()
+                            if inRange {
+                                try clip.lockCrop(image, runtime: runtime, args: args, hasSink: frameWriter != nil, trace: traceWriter)
+                            }
+                            if takeSnapshot {
+                                sampledCrop = try Self.snapshotRect(runtime: runtime, args: args, width: image.width, height: image.height)
+                            }
+                        }
+                        exposure.accumulate(image)
+                        if last {
+                            attempt?.end()
+                            attempt = nil
+                            sampledBase = exposure.frame()
+                            reportedInLoop = true
+                        }
+                    }
                 }
                 let updateNs = RuneExecutionContext.uptimeNanoseconds - frameClockStart
                 let frameCpuMs = Double(updateNs) / 1_000_000
-                frameCpuSamples.append(frameCpuMs)
-                let takeSnapshot = isSnapFrame && args.snapPath != nil
+                profile?.updated(ms: frameCpuMs, commitWhy: runtime.commitWhy)
+                frameCpuSamples.append(max(0, frameCpuMs - exposureDecodeMs))
                 if let cpuBoot, let frame = lastCaptured.renderFrame {
                     let fills = runtime.textSystem.glyphAtlas.outlineFillStats
                     // The upstream CPU stage owns mask raster and copy, even when layout requested them.
                     let updateFillNs = min(updateNs, fills.elapsedNs &- fillNsBeforeUpdate)
+                    profile?.encodeBegin()
                     try cpuBoot.paint(frame, smoothing: runtime.fontSmoothing,
                                       atlasResets: Int(clamping: runtime.textSystem.glyphAtlas.resets),
                                       frameIndex: simStep, updateNs: updateNs - updateFillNs,
                                       snapshot: takeSnapshot, fills: fills)
+                    profile?.encodeEnd()
                 }
-                traceWriter?.recordFrame(runtime: runtime, tMs: simTime * 1000.0, cpuMs: frameCpuMs)
-                motion?.frame(runtime, awake: runtime.isAnimating || windowFrameMove != nil, renderFrame: lastCaptured.renderFrame)
+                if let traceWriter, !args.captureCropRequested || clip.cropLocked {
+                    runtime.addVideoDecodeMs(exposureDecodeMs)
+                    traceWriter.recordFrame(runtime: runtime, tMs: simTime * 1000.0, cpuMs: frameCpuMs)
+                }
+                motion?.frame(runtime, awake: anyAnimating, renderFrame: lastCaptured.renderFrame)
 
-                if args.realtime && !didFireReady {
+                if args.realtime && !didFireReady && !quit.quitting {
                     didFireReady = true
                     onReady?(WindowHandle(key: windowKey))
                 }
 
-                let frameLights = currentChromeLights()
+                let frameLights = shutter.isActive ? sampledLights : currentChromeLights()
+                if let sampledBase {
+                    lastRenderedLoopFrame = try applyChromeOverlay(sampledBase, lights: frameLights)
+                }
                 if isSnapFrame, let lights = frameLights {
                     chromeOverlaps = Self.findTrafficLightOverlaps(runtime: runtime, lights: lights, standardError: standardError)
                     recordedChromeOverlaps = true
                 }
                 if isSnapFrame || !matchingTreeIndices.isEmpty {
-                    let treeDataAtFrame = try runtime.enrichedTreeJSONData(
+                    let treeDataAtFrame = try runtime.headlessTreeJSONData(
                         pretty: true,
                         realTime: simTime,
+                        placed: ctx.placement.record,
                         settle: settleOutcome,
                         applyHook: true
                     )
@@ -3079,44 +2806,55 @@ public enum HeadlessRunner {
                     }
                 }
 
-                var snapshotPixels: Frame?
-                var drewFrame = false
+                var snapshotPixels: Frame? = sampledBase
+                var drewFrame = sampledBase != nil || sinkOutput != nil
+                if simStep == 0, args.firstPixels {
+                    let before = RuneExecutionContext.hostUptime
+                    let pixels = try sampledBase ?? renderAndReport(lastCaptured, at: animNow)
+                    ctx.startup.report(bytes: pixels.rgba.count, frameCpuMs: frameCpuMs, readbackStarted: before)
+                    snapshotPixels = pixels
+                    lastRenderedLoopFrame = try applyChromeOverlay(pixels, lights: frameLights)
+                    drewFrame = true
+                    reportedInLoop = true
+                }
                 if takeSnapshot {
-                    let rendered = try renderAndReport(lastCaptured, at: animNow)
+                    let rendered = try snapshotPixels ?? renderAndReport(lastCaptured, at: animNow)
                     reportedInLoop = true
                     snapshotPixels = rendered
                     drewFrame = true
-                    try cpuBoot?.gpu(applyInputOverlay(rendered, at: simTime))
-                    selectedSnapshot = try Self.snapshotCrop(applyChromeOverlay(rendered, at: simTime, lights: frameLights),
-                                                             runtime: runtime, args: args)
+                    try cpuBoot?.gpu(applyInputOverlay(rendered))
+                    let full = try applyChromeOverlay(rendered, lights: frameLights)
+                    selectedSnapshot = shutter.isActive ? (sampledCrop?.crop(full) ?? full)
+                        : try Self.snapshotCrop(full, runtime: runtime, args: args)
                 }
                 if simStep >= startFrame && (targetOutputFrames.map { dumpedFrameCount < $0 } ?? true) {
                     let sample = targetOutputFrames != nil && frameIndex.isMultiple(of: dumpStride)
                     let needDump = dumpDir != nil && sample
-                    let needVideo = videoEncoder != nil
+                    let needVideo = args.videoPath != nil
                     let needStrip = args.stripPath != nil && sample
                     let hasFrameObservers = compositor != nil
-                        || (reports?.wanted ?? false)
+                        || runtime.hasPendingAfterPresented
+                        || (reports?.needsRecord ?? false)
                         || (reports?.onFrameDrawn != nil)
                         || (reports?.onInspectDrawn != nil)
-                    let needRender = needDump || needVideo || needStrip || (args.frameCount != nil && hasFrameObservers)
-                    if needRender {
+                    let needSink = frameWriter != nil && targetOutputFrames != nil
+                    let needRender = needDump || needVideo || needStrip || needSink ||
+                        (args.frameCount != nil && hasFrameObservers && !drewFrame && !ctx.deferredGPU)
+                    if capture?.deferred == true {
+                        try recording?.deliver(clip: &clip)
+                        queuedFrameIndex = frameIndex
+                    } else if needRender {
                         let renderedBase = try snapshotPixels ?? renderAndReport(lastCaptured, at: animNow)
                         drewFrame = true
                         reportedInLoop = true
-                        let baseFrame = applyChromeOverlay(renderedBase, at: simTime, lights: frameLights)
-                        lastRenderedLoopFrame = baseFrame
-                        if needVideo {
-                            try videoEncoder?.writeFrame(baseFrame)
+                        let whole = try applyChromeOverlay(renderedBase, lights: frameLights)
+                        lastRenderedLoopFrame = whole
+                        if needDump || needStrip || needSink || needVideo {
+                            try clip.lockCrop(whole, runtime: runtime, args: args, hasSink: needSink, trace: traceWriter)
+                            try outputs.deliver(whole, clip: &clip, index: frameIndex, time: simTime, sample: sample,
+                                                capture: sinkOutput, lights: frameLights)
                         }
-                        if needDump, let dumpDir {
-                            let outURL = URL(fileURLWithPath: dumpDir).appendingPathComponent(String(format: "frame_%04d.png", frameIndex))
-                            try baseFrame.writePNG(to: outURL)
-                        }
-                        if needStrip {
-                            capturedStripFrames.append(try tileCrops(baseFrame, cropRectsPt: args.cropRects, scale: args.pixelScale))
-                        }
-                    } else if reports != nil && !drewFrame {
+                    } else if (reports != nil || runtime.hasPendingAfterPresented || runtime.hasPendingFrameCaptures) && !drewFrame {
                         _ = try renderAndReport(lastCaptured, at: animNow, reportEncoded: true)
                         drewFrame = true
                         reportedInLoop = true
@@ -3125,14 +2863,32 @@ public enum HeadlessRunner {
                     frameIndex += 1
                 }
 
+                if !drewFrame, runtime.hasPendingFrameCaptures {
+                    _ = try renderAndReport(lastCaptured, at: animNow)
+                    drewFrame = true
+                    reportedInLoop = true
+                }
                 if cpuBoot != nil, !drewFrame, let gpu, let frame = lastCaptured.renderFrame {
                     if compositor != nil {
                         _ = try renderAndReport(lastCaptured, at: animNow)
                     } else {
+                        profile?.encodeBegin()
                         _ = try gpu.submitOffscreen(frame)
+                        profile?.encodeEnd()
                     }
                 }
-                let explicitLengthRequested = args.snapPath != nil || args.durationAuto
+                profile?.finish(runtime, frame: simStep, events: stepCursor - inputStart, animating: anyAnimating)
+                if drainQuit(at: simTime) { break }
+                if args.untilIdle != nil || args.clipOut != nil {
+                    let idle = !quit.waiting && runtime.headlessIdle && !anyAnimating && ctx.appShared?.headlessPending != true
+                        && compositor?.isAnimating != true
+                    let stop = clip.canStop(frame: simStep, dt: dt, idle: idle,
+                                            scriptDone: stepCursor >= steps.count, tail: args.untilIdle)
+                    if stop && simStep >= startFrame && simStep >= maxTreeFrame && (resolvedAtTime == nil || simStep >= snapFrame) {
+                        break
+                    }
+                }
+                let explicitLengthRequested = args.snapPath != nil || args.maxDuration != nil || args.untilIdle != nil || args.clipOut != nil || args.durationAuto
                     || args.durationOverride != nil
                     || resolvedAtTime != nil
                     || args.frameCount != nil
@@ -3140,32 +2896,44 @@ public enum HeadlessRunner {
                     || args.tracePath != nil
                     || !treeFrames.isEmpty
                     || args.settle
-                if !explicitLengthRequested && stepCursor >= steps.count && !runtime.isAnimating && windowFrameMove == nil && simTime >= lastEventTime + dt {
-                    break
-                }
-                if let targetCount = targetOutputFrames, dumpedFrameCount >= targetCount, simStep >= snapFrame, simStep >= maxTreeFrame {
+                if !quit.waiting && !explicitLengthRequested && simStep >= startFrame && stepCursor >= steps.count
+                    && !runtime.isAnimating && !frameMotion.moving && !runtime.hasCaptureAnswers
+                    && !runtime.hasPendingFrameCaptures && !runtime.textIdleOwed && simTime >= lastEventTime + dt {
                     break
                 }
                 simStep += 1
                 simTime = Double(simStep) * dt
             }
-        } else if args.realtime && !didFireReady {
+        } else if !drainQuit(at: 0) && args.realtime && !didFireReady {
             didFireReady = true
             onReady?(WindowHandle(key: windowKey))
         }
 
+        if let recording {
+            try recording.deliver(clip: &clip, finish: true)
+            if let index = queuedFrameIndex, let latest = recording.pixels(at: index) {
+                lastRenderedLoopFrame = latest
+            }
+        }
         let finalFrame: Frame
         if let selectedSnapshot {
             finalFrame = selectedSnapshot
+        } else if lastCaptured.refScene == nil && lastCaptured.renderFrame == nil {
+            // A startup cancellation can end replay before the first delivery.
+            finalFrame = Frame(width: 0, height: 0, rgba: [])
+        } else if driver != nil && !args.returnsFinalImage && args.snapPath == nil {
+            // A render-only sink must never trigger a readback or a second
+            // compositor draw at shutdown. The launcher discards the image.
+            finalFrame = Frame(width: 0, height: 0, rgba: [])
         } else {
             let lastFrame = try lastRenderedLoopFrame ?? applyChromeOverlay(
-                renderAndReport(lastCaptured, at: runtime.currentTime, reportEncoded: !reportedInLoop),
-                at: runtime.currentTime
+                renderAndReport(lastCaptured, at: runtime.currentTime, reportEncoded: !reportedInLoop, final: true)
             )
-            finalFrame = try Self.snapshotCrop(lastFrame, runtime: runtime, args: args)
-        }
-        if args.firstPixels {
-            standardError.write(Data("rune: first pixels \(finalFrame.width)x\(finalFrame.height)\n".utf8))
+            if args.snapPath == nil, let rect = clip.crop {
+                finalFrame = rect.crop(lastFrame)
+            } else {
+                finalFrame = try Self.snapshotCrop(lastFrame, runtime: runtime, args: args)
+            }
         }
         if !recordedChromeOverlaps, let lights = currentChromeLights() {
             chromeOverlaps = Self.findTrafficLightOverlaps(runtime: runtime, lights: lights, standardError: standardError)
@@ -3174,9 +2942,10 @@ public enum HeadlessRunner {
         if let capturedSnapTreeData {
             treeData = capturedSnapTreeData
         } else {
-            treeData = try runtime.enrichedTreeJSONData(
+            treeData = try runtime.headlessTreeJSONData(
                 pretty: true,
                 realTime: runtime.currentTime,
+                placed: ctx.placement.record,
                 settle: settleOutcome,
                 applyHook: true
             )
@@ -3188,14 +2957,11 @@ public enum HeadlessRunner {
         if let snapPath = args.snapPath {
             try finalFrame.writePNG(to: URL(fileURLWithPath: snapPath))
         }
-        if let stripPath = args.stripPath, !capturedStripFrames.isEmpty {
-            guard let strip = Self.tiledStrip(frames: capturedStripFrames, cols: args.stripCols, gap: max(0, Int(4 * args.pixelScale))) else {
-                throw ToolingError.invalidArgument("\(stripPath): the strip is too large to build")
-            }
-            try strip.writePNG(to: URL(fileURLWithPath: stripPath))
-        }
-        try traceWriter?.finish()
-        try videoEncoder?.finish()
+        try outputs.finish()
+        try driver?.finish()
+        let written = outputs.requested && driver == nil ? clip.written : dumpedFrameCount
+        try clip.write(args: args, steps: steps, frames: written, size: runtime.viewport, pixels: finalFrame,
+                       samples: frameCpuSamples, standardError: standardError)
         if let motion, let motionPath {
             try MotionGateGate.writeEvidence(cell: "", rec: motion.rec, out: motionPath, environment: motionEnvironment)
             let findings = motionGateCheck(motion.rec).map { "\($0)\n" }.joined()
@@ -3224,15 +2990,16 @@ public enum HeadlessRunner {
         }
         // Headless runs open no links (`Tx::open_url`): say which URLs handlers asked to open.
         for req in runtime.urlOpener.takeRequests() {
-            standardError.write(Data("rune: open_url \(req.url) (headless: not opened)\n".utf8))
+            standardError.write(Data("rune: open_url \(req.logURL) (headless: not opened)\n".utf8))
         }
 
+        try loopTally?.report(to: standardError)
         return Output(
             finalFrame: finalFrame,
             treeJSON: treeData,
             frameCount: dumpedFrameCount,
             marks: marks,
-            windowKeys: [windowKey],
+            windowKeys: [windowKey] + runtime.sharedWindowKeys(),
             tracePath: args.tracePath,
             videoPath: args.videoPath,
             chromeOverlaps: chromeOverlaps,
@@ -3253,7 +3020,7 @@ public enum HeadlessRunner {
         func whole(_ v: Float, max edge: Int) -> Int? {
             let px = (Double(v) * Double(scale)).rounded()
             guard px.isFinite, px >= 0.0, px <= Double(edge) else { return nil }
-            return Int(px)
+            return Int(exactly: px)
         }
         return try crops.map { rect in
             guard rect.count == 4 else {
@@ -3318,7 +3085,9 @@ public enum HeadlessRunner {
             return clippedFrame(frame, rectPt: pixel.map(Float.init), scale: 1) ?? Frame(width: width, height: height, rgba: [])
         }
         if cropped.count == 1 { return cropped[0] }
-        let gap = max(0, Int((4.0 * Double(scale)).rounded(.towardZero)))
+        guard let gap = Int(exactly: (4.0 * Double(scale)).rounded(.towardZero)) else {
+            throw ToolingError.invalidArgument("--crop outside the frame")
+        }
         let tw = cropped.map(\.width).max() ?? frame.width
         var th = 0
         for part in cropped {
@@ -3383,7 +3152,9 @@ public enum HeadlessRunner {
         }
         let w = first.width
         let h = first.height
-        guard w >= 0, h >= 0, gap >= 0 else { return nil }
+        guard w >= 0, h >= 0, gap >= 0,
+              let pixelCount = checkedMul(w, h), let byteCount = checkedMul(pixelCount, 4),
+              frames.allSatisfy({ $0.width == w && $0.height == h && $0.rgba.count == byteCount }) else { return nil }
         let colCount = max(1, min(frames.count, max(1, cols)))
         let rowCount = (frames.count + colCount - 1) / colCount
         guard let wCols = checkedMul(colCount, w),
@@ -3392,8 +3163,8 @@ public enum HeadlessRunner {
               let rowGap = checkedMul(max(0, rowCount - 1), gap),
               let totalW = checkedAdd(wCols, colGap),
               let totalH = checkedAdd(hRows, rowGap),
-              totalW <= Int(UInt32.max),
-              totalH <= Int(UInt32.max),
+              UInt32(exactly: totalW) != nil,
+              UInt32(exactly: totalH) != nil,
               let totalPixels = checkedMul(totalW, totalH),
               let totalBytes = checkedMul(totalPixels, 4),
               let strideW = checkedAdd(w, gap),
@@ -3402,12 +3173,12 @@ public enum HeadlessRunner {
             return nil
         }
         var out = [UInt8](repeating: 0, count: totalBytes)
-        if gap > 0 {
+        if gap > 0 || !frames.count.isMultiple(of: colCount) {
             for idx in stride(from: 0, to: out.count, by: 4) {
                 out[idx] = 128; out[idx + 1] = 128; out[idx + 2] = 128; out[idx + 3] = 255
             }
         }
-        for (idx, frame) in frames.enumerated() where frame.width == w && frame.height == h {
+        for (idx, frame) in frames.enumerated() {
             guard let cx = checkedMul(idx % colCount, strideW),
                   let cy = checkedMul(idx / colCount, strideH) else {
                 return nil
@@ -3456,8 +3227,25 @@ public enum HeadlessRunner {
     internal static func paintTrafficLights(_ frame: Frame, scale: Float, lights: [[Float]]) -> Frame {
         guard lights.count >= 3 else { return frame }
         var px = frame.rgba
-        let w = frame.width
-        let h = frame.height
+        paintTrafficLights(&px, width: frame.width, height: frame.height, wide: false,
+                           scale: scale, lights: lights)
+        return Frame(width: frame.width, height: frame.height, rgba: px)
+    }
+
+    static func paintTrafficLights(_ px: inout [UInt8], width w: Int, height h: Int,
+                                   wide: Bool, scale: Float, lights: [[Float]]) {
+        guard w > 0, h > 0, w <= px.count / (wide ? 8 : 4) / h,
+              scale.isFinite, scale > 0, lights.count == 3,
+              lights.allSatisfy({ $0.count == 4 && $0.allSatisfy(\.isFinite) && $0[2] >= 0 && $0[3] >= 0 })
+        else { return }
+        // Match Rust's truncating pixel conversion. Keep an out-of-bounds
+        // sentinel on either side to clip the range without drawing an edge
+        // on the canvas when the actual chrome starts or ends offscreen.
+        func pixel(_ point: Float, _ limit: Int) -> Int {
+            if point <= -1 || point.isNaN { return -1 }
+            if point >= Float(limit) { return limit }
+            return Int(point)
+        }
         let colors: [[Float]] = [
             [255.0, 95.0, 87.0],
             [254.0, 188.0, 46.0],
@@ -3467,16 +3255,23 @@ public enum HeadlessRunner {
             guard x >= 0, y >= 0, x < w, y < h, a > 0 else { return }
             let i = (y * w + x) * 4
             for k in 0..<3 {
-                let blended = Float(px[i + k]) * (1.0 - a) + c[k] * a
-                px[i + k] = UInt8(max(0, min(255, Int(blended.rounded()))))
+                if wide {
+                    let offset = (i + k) * 2
+                    let value = Float(CapturePixels.read16(px, offset)) * (1 - a) + c[k] * 257 * a
+                    CapturePixels.put16(UInt16(clamping: Int(value.rounded())), into: &px, at: offset)
+                } else {
+                    let blended = Float(px[i + k]) * (1.0 - a) + c[k] * a
+                    px[i + k] = UInt8(max(0, min(255, Int(blended.rounded()))))
+                }
             }
         }
         for (r, c) in zip(lights, colors) where r.count == 4 {
             let cx = (r[0] + r[2] * 0.5) * scale
             let cy = (r[1] + r[3] * 0.5) * scale
             let rad = (r[2] * 0.5) * scale
-            for y in Int((cy - rad - 1.0).rounded(.down))...Int((cy + rad + 1.0).rounded(.up)) {
-                for x in Int((cx - rad - 1.0).rounded(.down))...Int((cx + rad + 1.0).rounded(.up)) {
+            guard cx.isFinite, cy.isFinite, rad.isFinite else { continue }
+            for y in pixel(cy - rad - 1, h)...pixel(cy + rad + 1, h) {
+                for x in pixel(cx - rad - 1, w)...pixel(cx + rad + 1, w) {
                     let dx = Float(x) + 0.5 - cx
                     let dy = Float(y) + 0.5 - cy
                     let dist = sqrt(dx * dx + dy * dy)
@@ -3486,10 +3281,10 @@ public enum HeadlessRunner {
             }
         }
         let zone = trafficLightZone(lights)
-        let x0 = Int((zone[0] * scale).rounded(.down))
-        let y0 = Int((zone[1] * scale).rounded(.down))
-        let x1 = Int((zone[2] * scale).rounded(.up))
-        let y1 = Int((zone[3] * scale).rounded(.up))
+        let x0 = pixel(zone[0] * scale, w)
+        let y0 = pixel(zone[1] * scale, h)
+        let x1 = pixel(zone[2] * scale, w)
+        let y1 = pixel(zone[3] * scale, h)
         let cyan: [Float] = [0.0, 200.0, 255.0]
         if x0 <= x1 {
             for x in x0...x1 {
@@ -3503,7 +3298,6 @@ public enum HeadlessRunner {
                 blend(x1, y, cyan, 0.8)
             }
         }
-        return Frame(width: w, height: h, rgba: px)
     }
 
     internal static func findTrafficLightOverlaps<State>(runtime: Runtime<State>, lights: [[Float]], standardError: FileHandle) -> [String] {
@@ -3514,15 +3308,19 @@ public enum HeadlessRunner {
         let zx1 = zone[2]
         let zy1 = zone[3]
         var overlaps: [String] = []
+        func rounded(_ values: [Float]) -> [Double] {
+            values.map { (Double($0) * 100).rounded() / 100 }
+        }
         for e in runtime.elements() {
             let drawn = e.text != nil || e.role == .icon || e.role == .button || e.role == .textInput
             let v = e.visible
             guard drawn, e.opacity > 0.01, v.count == 4, v[2] > 0.0, v[3] > 0.0 else { continue }
             if v[0] < zx1 && (v[0] + v[2]) > zx0 && v[1] < zy1 && (v[1] + v[3]) > zy0 {
                 overlaps.append(e.key ?? e.path)
-                standardError.write(Data("rune: chrome: \(e.path) overlaps the traffic lights at \(v)\n".utf8))
+                standardError.write(Data("rune: chrome: \(e.path) overlaps the traffic lights at \(rounded(v))\n".utf8))
             }
         }
+        standardError.write(Data("rune: chrome: traffic lights at \(rounded(lights[0])), \(overlaps.count) overlapping elements\n".utf8))
         return overlaps
     }
 
@@ -3541,19 +3339,21 @@ public enum HeadlessRunner {
         let ev: HeadlessScriptEvent
         switch step.action {
         case .move: ev = .pointer(.move)
+        case .pointerLeave: ev = .pointer(.leave)
         case let .down(btn, mods): ev = .pointer(.down, button: btn, mods: mods)
         case let .up(btn, mods): ev = .pointer(.up, button: btn, mods: mods)
         case let .pointerMotion(dx, dy): ev = .pointerMotion(dx: dx, dy: dy)
-        case .keyDown(let kev), .keyRepeat(let kev): ev = .keyDown(kev)
+        case .keyDown(let kev): ev = .keyDown(kev)
+        case .keyRepeat(let kev): ev = .keyRepeat(kev)
         case .keyUp(let kev): ev = .keyUp(kev)
-        case let .physicalKey(_, kev, _): ev = .keyDown(kev)
-        case let .physical(.key(code, mods, pressed, _)):
-            let k = keyForPhysicalCode(code, mods: mods) ?? .text("")
-            ev = pressed ? .keyDown(KeyEvent(key: k, mods: mods)) : .keyUp(KeyEvent(key: k, mods: mods))
-        case .physical: ev = .mark("physical")
+        case let .physicalKey(input, kev, _):
+            if case .key(_, _, _, true, _, _) = input { ev = .keyRepeat(kev) }
+            else { ev = .keyDown(kev) }
+        case .physical(let input): ev = .physical(input)
         case .shortcut(let chord): ev = .shortcut(chord.description)
-        case .paste(let c): ev = .paste(c.text)
-        case .ime: ev = .mark("ime")
+        case .menu(let item): ev = .menu(item)
+        case .paste(let c): ev = c.isRich ? .pasteContent(c) : .paste(c.text)
+        case .ime(let ime): ev = .ime(ime)
         case let .scroll(dx, dy): ev = .scroll(dx: dx, dy: dy)
         case .wheel(let w): ev = .wheel(dx: w.dx, dy: w.dy, mods: w.mods)
         case .magnify(let event): ev = .magnify(event)
@@ -3570,6 +3370,11 @@ public enum HeadlessRunner {
         case .quitRequest: ev = .quitRequest
         case .quitRequestWithReason(let reason): ev = .quitRequestWithReason(reason)
         case .openUrl(let u): ev = .openURL(u)
+        case .clipboardChange: ev = .clipboardChange
+        case let .service(message, input): ev = .service(message: message, input: input)
+        case .prefer(let value): ev = .prefer(value)
+        case .textScale(let value): ev = .textScale(value)
+        case .share(let content): ev = .share(content)
         case .openFiles(let urls): ev = .openFiles(urls)
         case .dragFiles(let urls):
             let dropAt: Vec2 = if case let .xy(x, y) = step.position { Vec2(x, y) } else { .zero }
@@ -3581,157 +3386,12 @@ public enum HeadlessRunner {
         case .popupPick(let id): ev = .popupMenu(id)
         case .fileDialogAnswer(let u): ev = .fileDialog(u?.path)
         case .fileDialogFiles(let urls): ev = .fileDialogFiles(urls)
+        case .userPresence(let event): ev = .userPresence(event)
         case let .awaitKey(k, w): ev = .awaitKey(key: k, waitS: w)
         case .selectWindow(let k): ev = .window(k)
         case let .focusKey(k, ring): ev = .focusKey(key: k, ring: ring)
         }
-        return HeadlessTimedEvent(t: step.t, position: pos, event: ev)
-    }
-
-    private static func keyForPhysicalCode(_ code: PhysicalKeyCode, mods: Mods) -> Key? {
-        switch code {
-        case .space: return .space
-        case .enter: return .enter
-        case .tab: return .tab
-        case .escape: return .escape
-        case .backspace: return .backspace
-        case .delete: return .delete
-        case .arrowLeft: return .arrowLeft
-        case .arrowRight: return .arrowRight
-        case .arrowUp: return .arrowUp
-        case .arrowDown: return .arrowDown
-        case .home: return .home
-        case .end: return .end
-        case .pageUp: return .pageUp
-        case .pageDown: return .pageDown
-        case .f1: return .f(1); case .f2: return .f(2); case .f3: return .f(3); case .f4: return .f(4)
-        case .f5: return .f(5); case .f6: return .f(6); case .f7: return .f(7); case .f8: return .f(8)
-        case .f9: return .f(9); case .f10: return .f(10); case .f11: return .f(11); case .f12: return .f(12)
-        case .keyA: return mods.cmd ? .command("a") : .text("a")
-        case .digit0: return .text("0"); case .digit1: return .text("1"); case .digit2: return .text("2")
-        case .digit3: return .text("3"); case .digit4: return .text("4"); case .digit5: return .text("5")
-        case .digit6: return .text("6"); case .digit7: return .text("7"); case .digit8: return .text("8")
-        case .digit9: return .text("9")
-        default: return nil
-        }
-    }
-
-    private static func paintPointerRipples(
-        _ frame: Frame,
-        scale: Float,
-        presses: [(x: Float, y: Float, t: Double)],
-        at now: Double
-    ) -> Frame {
-        let active = presses.filter { now >= $0.t - 1e-6 && (now - $0.t) <= 0.35 }
-        guard !active.isEmpty else { return frame }
-        var px = frame.rgba
-        let w = frame.width
-        let h = frame.height
-        for p in active {
-            let age = Float(max(0.0, min(1.0, (now - p.t) / 0.35)))
-            let cx = p.x * scale
-            let cy = p.y * scale
-            let outerR = (8.0 + 18.0 * age) * scale
-            let innerR = max(0.0, outerR - 2.5 * scale)
-            let alpha = (1.0 - age) * 0.72
-            let minX = max(0, Int((cx - outerR - 1).rounded(.down)))
-            let maxX = min(w - 1, Int((cx + outerR + 1).rounded(.up)))
-            let minY = max(0, Int((cy - outerR - 1).rounded(.down)))
-            let maxY = min(h - 1, Int((cy + outerR + 1).rounded(.up)))
-            guard minX <= maxX, minY <= maxY else { continue }
-            for y in minY...maxY {
-                for x in minX...maxX {
-                    let dx = Float(x) + 0.5 - cx
-                    let dy = Float(y) + 0.5 - cy
-                    let dist = sqrt(dx * dx + dy * dy)
-                    if dist >= innerR && dist <= outerR {
-                        let edge = min(1.0, min(outerR - dist + 0.5, dist - innerR + 0.5))
-                        let a = max(0.0, min(1.0, alpha * edge))
-                        let idx = (y * w + x) * 4
-                        px[idx] = UInt8(max(0, min(255, Int((Float(px[idx]) * (1 - a) + 96.0 * a).rounded()))))
-                        px[idx + 1] = UInt8(max(0, min(255, Int((Float(px[idx + 1]) * (1 - a) + 178.0 * a).rounded()))))
-                        px[idx + 2] = UInt8(max(0, min(255, Int((Float(px[idx + 2]) * (1 - a) + 255.0 * a).rounded()))))
-                    }
-                }
-            }
-        }
-        return Frame(width: w, height: h, rgba: px)
-    }
-
-    private static func paintKeycapsOverlay(
-        _ frame: Frame,
-        scale: Float,
-        caps: [Keycap],
-        corner: KeycapsCorner,
-        dark: Bool
-    ) -> Frame {
-        guard !caps.isEmpty else { return frame }
-        var px = frame.rgba
-        let w = frame.width
-        let h = frame.height
-        let marginPx = Int((16.0 * scale).rounded())
-        let gapPx = Int((8.0 * scale).rounded())
-        let pillH = max(12, Int((26.0 * scale).rounded()))
-        let widths: [Int] = caps.map { cap in
-            max(Int((28.0 * scale).rounded()), Int((Float(cap.label.count * 10 + 18) * scale).rounded()))
-        }
-        let totalW = widths.reduce(0, +) + max(0, widths.count - 1) * gapPx
-        let startY: Int
-        switch corner {
-        case .topLeft, .top, .topRight:
-            startY = min(max(0, marginPx), max(0, h - pillH))
-        case .bottomLeft, .bottom, .bottomRight:
-            startY = max(0, h - marginPx - pillH)
-        }
-        var curX: Int
-        switch corner {
-        case .topLeft, .bottomLeft:
-            curX = min(max(0, marginPx), max(0, w - totalW))
-        case .top, .bottom:
-            curX = max(0, (w - totalW) / 2)
-        case .topRight, .bottomRight:
-            curX = max(0, w - marginPx - totalW)
-        }
-
-        let fill: [Float] = dark ? [24.0, 26.0, 32.0] : [245.0, 246.0, 250.0]
-        let border: [Float] = dark ? [88.0, 94.0, 110.0] : [188.0, 194.0, 208.0]
-        let ink: [Float] = dark ? [240.0, 243.0, 250.0] : [26.0, 28.0, 34.0]
-        let fillAlpha: Float = 0.88
-        for (idx, pillW) in widths.enumerated() {
-            let x0 = max(0, curX)
-            let x1 = min(w - 1, curX + pillW - 1)
-            let y0 = max(0, startY)
-            let y1 = min(h - 1, startY + pillH - 1)
-            if x0 <= x1 && y0 <= y1 {
-                for y in y0...y1 {
-                    for x in x0...x1 {
-                        let isBorder = (x == x0 || x == x1 || y == y0 || y == y1)
-                        let c = isBorder ? border : fill
-                        let pIdx = (y * w + x) * 4
-                        for k in 0..<3 {
-                            let blended = Float(px[pIdx + k]) * (1.0 - fillAlpha) + c[k] * fillAlpha
-                            px[pIdx + k] = UInt8(max(0, min(255, Int(blended.rounded()))))
-                        }
-                    }
-                }
-                let barY0 = min(y1, y0 + pillH / 2 - max(1, Int(scale.rounded())))
-                let barY1 = min(y1, y0 + pillH / 2 + max(1, Int(scale.rounded())))
-                let barX0 = min(x1, x0 + max(3, Int((6.0 * scale).rounded())))
-                let barX1 = max(barX0, x1 - max(3, Int((6.0 * scale).rounded())))
-                if barX0 <= barX1 && barY0 <= barY1 && idx < caps.count {
-                    for y in barY0...barY1 {
-                        for x in barX0...barX1 where ((x - barX0) / max(2, Int((2.0 * scale).rounded()))) % 2 == 0 {
-                            let pIdx = (y * w + x) * 4
-                            for k in 0..<3 {
-                                px[pIdx + k] = UInt8(max(0, min(255, Int(ink[k].rounded()))))
-                            }
-                        }
-                    }
-                }
-            }
-            curX += pillW + gapPx
-        }
-        return Frame(width: w, height: h, rgba: px)
+        return HeadlessTimedEvent(step: step, position: pos, event: ev)
     }
 }
 
@@ -3741,8 +3401,10 @@ public extension Runtime {
     /// Centre of the visible portion of the element keyed `key`, clipped to ancestor clips and the window
     /// (`Runtime::find_shown`). Throws a descriptive `ToolingError.invalidArgument` if missing or not shown.
     func findShown(_ key: String) throws -> Vec2 {
+        syncRetainedHitsForInput()
         let els = elements()
-        guard let el = els.first(where: { !$0.exiting && selectsElementSelector(key, path: $0.path, key: $0.key) }),
+        let match = els.first { !$0.exiting && selectsElementSelector(key, path: $0.path, key: $0.key) }
+        guard let el = match ?? findTraceElement(key, in: els),
               el.rect.count >= 4, el.visible.count >= 4 else {
             if let fallback = find(key) {
                 return fallback
@@ -3782,25 +3444,15 @@ public extension Runtime {
 
     /// Path of the element from which `currentCursor()` reads the active pointer cursor shape (`Runtime::cursor_path`).
     func currentCursorPath() -> String? {
+        if cursorOverride != nil { return nil }
         guard pointerPosition.x >= 0,
               pointerPosition.y >= 0,
               pointerPosition.x < viewport.x,
               pointerPosition.y < viewport.y else {
             return nil
         }
-        if let tp = pressedPath, let idx = nodeByPath[tp], !flatNodes[idx].effectiveInert {
-            return flatNodes[idx].path
-        }
-        if let held = heldHover(), let idx = held, flatNodes.indices.contains(idx) {
-            return flatNodes[idx].path
-        }
-        if let hp = hoveredPath, let idx = hoverLive(hp), flatNodes.indices.contains(idx) {
-            return flatNodes[idx].path
-        }
-        if let hit = hitTest(at: pointerPosition, predicate: { _ in true }) {
-            return hit.node.path
-        }
-        return nil
+        if slice2State.autoscroll.cursor != nil { return nil }
+        return cursorOrigin().map { flatNodes[$0].path }
     }
 
     /// Presented shadows keyed by element path (authored animated shadows plus active sticky shadows).
@@ -3812,17 +3464,10 @@ public extension Runtime {
         }()
         var out: [String: [Shadow]] = [:]
         for node in flatNodes {
-            var list = presentedLoopShadows(for: node.nodeId, authored: node.el.shadows)
-            if let stickyShadows = node.el.stickyConfig?.shadows,
-               let stuck = infoByPath[node.path]?.stuck {
-                let factor = StickyMath.stuckShadowFactor(shift: abs(stuck))
-                if factor > 0.001 {
-                    for var sh in stickyShadows {
-                        sh.color.a *= factor
-                        list.append(sh)
-                    }
-                }
-            }
+            let list = StickyMath.appendingShadows(
+                to: presentedLoopShadows(for: node.nodeId, authored: node.el.shadows),
+                sticky: node.el.stickyConfig, shift: infoByPath[node.path]?.stuckXY ?? .zero
+            )
             if !list.isEmpty {
                 out[node.path] = list
             }
@@ -3834,7 +3479,7 @@ public extension Runtime {
     @discardableResult
     func settleLayoutPasses(maxPasses: Int = HeadlessRunner.settlePasses) -> (passes: Int, animating: Bool?) {
         var count = 0
-        while count < maxPasses && (hasPendingCommit || hasPendingActions) {
+        while count < maxPasses && layoutSettlePending {
             _ = frame(at: currentTime)
             count += 1
         }
@@ -3849,6 +3494,27 @@ public extension Runtime {
         settle: HeadlessRunner.SettleOutcome? = nil,
         applyHook: Bool = true
     ) -> [String: Any] {
+        makeEnrichedTree(realTime: realTime, placed: placed, settle: settle, applyHook: applyHook, headless: false)
+    }
+
+    /// Headless files use the Rust trace format. Live Swift inspectors
+    /// and direct JSON callers continue to consume runtime paths.
+    internal func headlessTreeJSONData(
+        pretty: Bool = true,
+        realTime: Double? = nil,
+        placed: [String: Any]? = nil,
+        settle: HeadlessRunner.SettleOutcome? = nil,
+        applyHook: Bool = true
+    ) throws -> Data {
+        let tree = makeEnrichedTree(realTime: realTime, placed: placed, settle: settle, applyHook: applyHook, headless: true)
+        let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        return try JSONSerialization.data(withJSONObject: tree, options: opts)
+    }
+
+    internal func makeEnrichedTree(
+        realTime: Double?, placed: [String: Any]?, settle: HeadlessRunner.SettleOutcome?,
+        applyHook: Bool, headless: Bool
+    ) -> [String: Any] {
         func r2(_ v: Float) -> Double { (Double(v) * 100.0).rounded() / 100.0 }
         func r3(_ v: Float) -> Double { (Double(v) * 1000.0).rounded() / 1000.0 }
 
@@ -3857,34 +3523,95 @@ public extension Runtime {
         let shadowsByPath = presentedShadowsByPath(elements: els)
         let cursorName = currentCursor().cssName ?? "default"
         let cursorPath = currentCursorPath()
+        let suppressBlur = systemReducedTransparency()
 
         var ancestryLayerOp: [Float] = []
         ancestryLayerOp.reserveCapacity(flatNodes.count)
-        var flatByPath: [String: (el: El<State>, layerOpacity: Float)] = [:]
+        var flatByPath: [String: (el: El<State>, layerOpacity: Float, id: NodeId)] = [:]
         flatByPath.reserveCapacity(flatNodes.count)
         for node in flatNodes {
             let parentOp: Float = node.parentIndex.flatMap { ancestryLayerOp.indices.contains($0) ? ancestryLayerOp[$0] : nil } ?? 1.0
             let effOp = parentOp * node.el.elLayerOpacity
             ancestryLayerOp.append(effOp)
-            flatByPath[node.path] = (node.el, effOp)
+            flatByPath[node.path] = (node.el, effOp, node.nodeId)
         }
 
         if var jsonEls = tree["elements"] as? [[String: Any]] {
+            let paths = headless ? HeadlessTreePath.paths(els) {
+                guard let entry = flatByPath[$0.path] else { return $0.key }
+                return entry.el.reportedKey($0.key)
+            } : []
+            // Cache only the nominal family. Two labels sharing the same
+            // stack may use different actual fallback faces.
+            let selectedRanges = headless ? computeActiveSelectionRangesByPath() : [:]
+            var traceFamilies: [FontFamily: String?] = [:]
+            var layoutSpacers = IndexSet()
             let count = min(jsonEls.count, els.count)
             for idx in 0..<count {
                 let e = els[idx]
                 let flat = flatByPath[e.path]
                 var obj = jsonEls[idx]
+                // treeJSON also checks whether this path became secure
+                // since the last paint. Never restore a redacted field.
+                let secure = e.secure || obj["secure"] as? Bool == true
+                if headless {
+                    // Unmounted rows contribute padding in the portable tree.
+                    // Keep the Swift layout spacers in the live inspector only.
+                    if e.key == "__v_top_spacer" || e.key == "__v_bot_spacer",
+                       let parent = e.parentIndex, activeVirtualPaths.contains(els[parent].path) {
+                        layoutSpacers.insert(idx)
+                    }
+                    obj["path"] = paths[idx]
+                    if let identity = flat?.el._cold?.traceIdentity { obj["key"] = identity.key }
+                    // A rolling text node paints its glyphs as children.
+                    // Its accessible label is the complete displayed string.
+                    if !secure, e.text == nil, e.roleName == "text", let label = e.label {
+                        obj["text"] = label
+                    } else if !secure, e.text != nil, let el = flat?.el,
+                              el.runtimeExtra("unmarkedPillText") != nil, let marked = el.plainText {
+                        obj["text"] = marked
+                    }
+                    obj["fill"] = e.fill.hex()
+                    if let color = e.textColor {
+                        obj["color"] = color.hex()
+                    } else if e.text != nil {
+                        // Unpainted labels can still inherit the foreground.
+                        obj["color"] = cxSettings.viewDefaults.textForeground.hex()
+                    }
+                    if let el = flat?.el, el._cold?.implicitFieldClip == true,
+                       el.layout.scrollAxes.isEmpty, el.clipRadius == nil, el.clipCorners == nil,
+                       el.clipFade == nil, el.mask == nil {
+                        obj.removeValue(forKey: "clips")
+                    }
+                    // Accessibility states live in the semantic tree. In a
+                    // portable trace “selected” is copied text, including
+                    // source case and any excluded ranges.
+                    obj.removeValue(forKey: "checked")
+                    obj.removeValue(forKey: "a11yHidden")
+                    obj.removeValue(forKey: "a11yValue")
+                    if e.a11yDescription?.isEmpty == true { obj.removeValue(forKey: "description") }
+                    obj.removeValue(forKey: "selected")
+                    if !secure, let range = selectedRanges[e.path], let content = flat?.el.selectableContent {
+                        obj["selected"] = CopyJoin.validCopySlice(in: content.displayed, range: range,
+                            uncopied: content.uncopied, source: content.source)
+                    }
+                    if let i = nodeByPath[e.path] {
+                        obj["focusable"] = traceCanFocus(i, role: e.roleName)
+                        if !secure, flat?.el.hasEditLens == true, e.caret != nil {
+                            obj["caret"] = traceFieldCaret(i)?.map(r2)
+                        }
+                    }
+                }
                 let layerOp = e.layerOpacity != 1.0 ? e.layerOpacity : (flat?.layerOpacity ?? 1.0)
-                let backdropBlur = e.backdropBlur != 0.0 ? e.backdropBlur : (flat?.el.backdropBlur ?? 0.0)
+                let backdropBlur = suppressBlur ? 0 : (e.backdropBlur != 0.0 ? e.backdropBlur : (flat?.el.backdropBlur ?? 0.0))
                 obj["layerOpacity"] = r3(layerOp)
                 obj["backdropBlur"] = r2(backdropBlur)
                 obj["radius"] = r2(e.radius)
                 if let bc = e.borderColor ?? flat.flatMap({ ($0.el.borderWidth > 0 && $0.el.borderColor.a > 0) ? $0.el.borderColor : nil }) {
-                    obj["borderColor"] = bc.hexString()
+                    obj["borderColor"] = headless ? bc.hex() : bc.hexString()
                 }
                 let resolvedTextStyle: ResolvedTextStyle? = e.textStyle ?? flat.flatMap { entry -> ResolvedTextStyle? in
-                    let hasText = e.text != nil || entry.el.plainText != nil || !(entry.el._cold?.richSpans?.isEmpty ?? true)
+                    let hasText = e.text != nil || entry.el.textContent != nil || !(entry.el._cold?.richSpans?.isEmpty ?? true)
                     guard hasText else { return nil }
                     let ts = entry.el.textStyle
                     let fam: String
@@ -3911,13 +3638,18 @@ public extension Runtime {
                         "tracking": r2(ts.tracking),
                         "italic": ts.italic,
                     ]
-                    if let fam = ts.family {
+                    if headless, !secure, let flat, let measured = nodeTextLayouts[flat.id],
+                       let name = textSystem.resolvedFamily(of: measured.box) {
+                        styleObj["family"] = name
+                    } else if headless, let family = flat?.el.textStyle.family {
+                        if traceFamilies[family] == nil {
+                            traceFamilies.updateValue(textSystem.resolvedFamily(for: family), forKey: family)
+                        }
+                        if let name = traceFamilies[family] ?? nil { styleObj["family"] = name }
+                    } else if let fam = ts.family {
                         styleObj["family"] = fam
                     }
                     obj["textStyle"] = styleObj
-                }
-                if abs(e.stuck) > 0.001 {
-                    obj["stuck"] = r2(e.stuck)
                 }
                 if e.materialFallback {
                     obj["materialFallback"] = true
@@ -3929,18 +3661,30 @@ public extension Runtime {
                             "y": r2(sh.y),
                             "blur": r2(sh.blur),
                             "spread": r2(sh.spread),
-                            "color": sh.color.hexString(),
+                            "color": headless ? sh.color.hex() : sh.color.hexString(),
                             "inset": sh.inset,
                         ]
                     }
                 }
-                if e.secure {
+                if secure {
                     obj.removeValue(forKey: "caret")
                 }
                 if cursorPath == e.path {
                     obj["cursor"] = cursorName
                 }
                 jsonEls[idx] = obj
+            }
+            // Rust reports layout nodes in tree order. Swift's live inspector
+            // follows paint order so a sticky header can appear after its rows.
+            // Reorder only the trace, after resolving parent paths and details.
+            if headless && count == jsonEls.count {
+                let ranks = els.prefix(count).map { nodeByPath[$0.path] ?? Int.max }
+                if zip(ranks, ranks.dropFirst()).contains(where: { $0 > $1 }) {
+                    let order = jsonEls.indices.sorted { ranks[$0] < ranks[$1] }
+                    jsonEls = order.compactMap { layoutSpacers.contains($0) ? nil : jsonEls[$0] }
+                } else if !layoutSpacers.isEmpty {
+                    jsonEls = jsonEls.indices.compactMap { layoutSpacers.contains($0) ? nil : jsonEls[$0] }
+                }
             }
             tree["elements"] = jsonEls
         }
@@ -3983,733 +3727,19 @@ public extension Runtime {
     }
 }
 
-public enum TraceClockMode: String, Sendable {
-    case virtual
-    case wall
-}
-
-/// Source reporting drawable presentation timestamps for trace timing (`frame::present_time::Source`).
-public protocol TracePresentSource: AnyObject, Sendable {
-    func take() -> [(seq: UInt64, atNs: UInt64?)]
-}
-
-/// Per-frame display target and drawable correlation metadata (`tooling::trace::FrameTiming`).
-public struct TraceFrameTiming: Sendable, Equatable {
-    public var targetMs: Double?
-    public var drawable: UInt64?
-    public var continuous: Bool
-    /// The display's current refresh rate, when known.
-    public var hz: Double?
-
-    public init(targetMs: Double? = nil, drawable: UInt64? = nil, continuous: Bool = false, hz: Double? = nil) {
-        self.targetMs = targetMs
-        self.drawable = drawable
-        self.continuous = continuous
-        self.hz = hz
-    }
-}
-
-/// Nearest-rank percentiles over a sample (`frame::present_time::Spread`).
-public struct TracePresentSpread: Sendable, Equatable {
-    public var p50: Double
-    public var p95: Double
-    public var max: Double
-
-    public static func of(_ values: [Double]) -> TracePresentSpread? {
-        guard !values.isEmpty else { return nil }
-        let sorted = values.sorted()
-        func rank(_ p: Double) -> Double {
-            let idx = Swift.max(1, Swift.min(sorted.count, Int((p * Double(sorted.count)).rounded(.up)))) - 1
-            return sorted[idx]
-        }
-        return TracePresentSpread(p50: rank(0.5), p95: rank(0.95), max: sorted[sorted.count - 1])
-    }
-}
-
-/// Summary of drawable present cadence in a wall-clock trace (`frame::present_time::Summary`).
-public struct TracePresentSummary: Sendable, Equatable {
-    public static let bunchedMs: Double = 2.0
-
-    public var hz: Double
-    public var frames: Int
-    public var presented: Int
-    public var skipped: Int
-    public var interval: TracePresentSpread?
-    public var bunched: Int
-    public var missed: Int
-    public var lag: TracePresentSpread?
-
-    public static func ofTrace(_ text: String) -> TracePresentSummary? {
-        var samples: TracePresentSamples?
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(rawLine.utf8)) as? [String: Any] else { continue }
-            if samples == nil {
-                samples = TracePresentSamples(hz: (obj["hz"] as? NSNumber)?.doubleValue ?? 60)
-            } else if obj["t"] != nil {
-                if let rate = (obj["hz"] as? NSNumber)?.doubleValue, rate.isFinite, rate > 0 {
-                    samples?.updateHz(rate)
-                }
-                let at = (obj["present_ms"] as? NSNumber)?.doubleValue
-                samples?.append(at: at, skipped: obj["present_ms"] != nil && at == nil,
-                                interval: (obj["present_dt_ms"] as? NSNumber)?.doubleValue,
-                                target: (obj["target_ms"] as? NSNumber)?.doubleValue)
-            }
-        }
-        return samples?.summary()
-    }
-
-    internal var displayDescription: String {
-        func spread(_ sample: TracePresentSpread?) -> String {
-            guard let sample else { return "none" }
-            return String(format: "p50 %.2f p95 %.2f max %.2f ms", sample.p50, sample.p95, sample.max)
-        }
-        return String(format: "present: %d frames, %d presented, %d skipped at %.0f Hz; interval %@; %d bunched (<2 ms), %d missed (>%.2f ms); lag %@",
-                      frames, presented, skipped, hz, spread(interval), bunched, missed, 1500 / hz, spread(lag))
-    }
-}
-
-private struct TracePresentSamples {
-    var hz: Double
-    private var frames = 0
-    private var presented = 0
-    private var skipped = 0
-    private var intervals: [Double] = []
-    private var lags: [Double] = []
-
-    init(hz: Double) { self.hz = hz > 0 && hz.isFinite ? hz : 60 }
-
-    mutating func updateHz(_ rate: Double) {
-        if rate.isFinite && rate > 0 {
-            self.hz = rate
-        }
-    }
-
-    mutating func append(at: Double?, skipped: Bool, interval: Double?, target: Double?) {
-        frames += 1
-        if skipped { self.skipped += 1 }
-        guard let at else { return }
-        presented += 1
-        if let interval { intervals.append(interval) }
-        if let target { lags.append(at - target) }
-    }
-
-    func summary() -> TracePresentSummary? {
-        guard presented + skipped > 0 else { return nil }
-        return TracePresentSummary(
-            hz: hz, frames: frames, presented: presented, skipped: skipped, interval: TracePresentSpread.of(intervals),
-            bunched: intervals.count { $0 < TracePresentSummary.bunchedMs },
-            missed: intervals.count { $0 > 1500 / hz }, lag: TracePresentSpread.of(lags)
-        )
-    }
-}
-
-private final class TracePresentsQueue {
-    private static let waitFrames: UInt32 = 32
-
-    private enum Present {
-        case noDrawable
-        case waiting(seq: UInt64)
-        case landed(seq: UInt64, at: Double)
-        case skipped(seq: UInt64)
-
-        var seq: UInt64? {
-            switch self {
-            case .noDrawable: return nil
-            case .waiting(let seq), .landed(let seq, _), .skipped(let seq): return seq
-            }
-        }
-    }
-
-    private struct Pending {
-        var lineWithoutBrace: String
-        var present: Present
-        var continuous: Bool
-        var targetMs: Double?
-        var age: UInt32
-    }
-
-    private enum Cadence {
-        case broken
-        case after(Double)
-    }
-
-    private let source: any TracePresentSource
-    private let startNs: UInt64
-    private var pending: [Pending] = []
-    private var cadence: Cadence = .broken
-
-    private var samples: TracePresentSamples
-    var summary: TracePresentSummary? { samples.summary() }
-
-    init(source: any TracePresentSource, startNs: UInt64, hz: Double) {
-        samples = TracePresentSamples(hz: hz)
-        self.source = source
-        self.startNs = startNs
-    }
-
-    func updateHz(_ rate: Double) {
-        samples.updateHz(rate)
-    }
-
-    private static func r3(_ v: Double) -> Double {
-        (v * 1000.0).rounded() / 1000.0
-    }
-
-    private static func msSince(startNs: UInt64, atNs: UInt64) -> Double {
-        let diff = Int64(bitPattern: atNs) &- Int64(bitPattern: startNs)
-        return r3(Double(diff) / 1_000_000.0)
-    }
-
-    func push(lineWithoutBrace: String, seq: UInt64?, continuous: Bool, targetMs: Double?, into out: inout [String]) {
-        for i in pending.indices {
-            pending[i].age &+= 1
-        }
-        let present: Present = seq.map { .waiting(seq: $0) } ?? .noDrawable
-        pending.append(Pending(lineWithoutBrace: lineWithoutBrace, present: present, continuous: continuous, targetMs: targetMs, age: 0))
-        poll()
-        writeReady(into: &out, all: false)
-    }
-
-    func flush(into out: inout [String]) {
-        poll()
-        writeReady(into: &out, all: true)
-    }
-
-    func hasOutstandingPresents() -> Bool {
-        poll()
-        return pending.contains { if case .waiting = $0.present { true } else { false } }
-    }
-
-    private func poll() {
-        for (seq, atNs) in source.take() {
-            guard let idx = pending.firstIndex(where: { $0.present.seq == seq }) else { continue }
-            if let atNs {
-                pending[idx].present = .landed(seq: seq, at: Self.msSince(startNs: startNs, atNs: atNs))
-            } else {
-                pending[idx].present = .skipped(seq: seq)
-            }
-        }
-    }
-
-    private func writeReady(into out: inout [String], all: Bool) {
-        while let first = pending.first {
-            let ready: Bool
-            if all || first.age >= Self.waitFrames {
-                ready = true
-            } else if case .waiting = first.present {
-                ready = false
-            } else {
-                ready = true
-            }
-            guard ready else { break }
-            let item = pending.removeFirst()
-            out.append(finishLine(item))
-        }
-    }
-
-    private func finishLine(_ item: Pending) -> String {
-        var line = item.lineWithoutBrace
-        let last: Double?
-        if case .after(let prev) = cadence, item.continuous {
-            last = prev
-        } else {
-            last = nil
-        }
-        switch item.present {
-        case .landed(_, let at):
-            cadence = .after(at)
-            samples.append(at: at, skipped: false, interval: last.map { Self.r3(at - $0) }, target: item.targetMs)
-            line.append(",\"present_ms\":\(at)")
-            if let last {
-                line.append(",\"present_dt_ms\":\(Self.r3(at - last))")
-            }
-        case .skipped:
-            cadence = .broken
-            samples.append(at: nil, skipped: true, interval: nil, target: nil)
-            line.append(",\"present_ms\":null")
-        case .noDrawable, .waiting:
-            cadence = .broken
-            samples.append(at: nil, skipped: false, interval: nil, target: nil)
-        }
-        line.append("}")
-        return line
-    }
-}
-
-#if !os(WASI) && canImport(Dispatch)
-/// Off-thread trace file writer matching `tooling/trace.rs::TraceOut` so frame submission never blocks on disk I/O.
-private final class TraceBackgroundWriter: @unchecked Sendable {
-    private final class HandleBox: @unchecked Sendable {
-        var fileHandle: FileHandle?
-        init(_ fh: FileHandle) { self.fileHandle = fh }
-    }
-
-    private let queue = DispatchQueue(label: "rune.trace.writer", qos: .utility)
-    private let box: HandleBox
-    private let path: String
-
-    init(path: String) throws {
-        self.path = path
-        let url = URL(fileURLWithPath: path)
-        let dir = url.deletingLastPathComponent()
-        if !dir.path.isEmpty {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        FileManager.default.createFile(atPath: path, contents: nil)
-        self.box = HandleBox(try FileHandle(forWritingTo: url))
-    }
-
-    func enqueue(_ batch: [String]) {
-        guard !batch.isEmpty else { return }
-        let payload = Data((batch.joined(separator: "\n") + "\n").utf8)
-        let handleBox = box
-        queue.async {
-            guard let fh = handleBox.fileHandle else { return }
-            try? fh.write(contentsOf: payload)
-        }
-    }
-
-    func flushAndClose() {
-        let handleBox = box
-        queue.sync {
-            if let fh = handleBox.fileHandle {
-                try? fh.synchronize()
-                try? fh.close()
-                handleBox.fileHandle = nil
-            }
-        }
-    }
-
-    deinit {
-        flushAndClose()
-    }
-}
-#endif
-
-internal final class ToolingTraceWriter {
-    private let hz: Double
-    private var lastHz: Double
-    var presentSummary: TracePresentSummary? { presents?.summary }
-    private let path: String
-    private let traceAll: Bool
-    private var lines: [String] = []
-    private var nextId: UInt32 = 1
-    private var ids: [String: UInt32] = [:]
-    private var nodeIdToPath: [NodeId: String] = [:]
-    private var described: [UInt32: (String, String, String, String)] = [:]
-    private var states: [UInt32: [Int]] = [:]
-    private var scrolled: [UInt32: [Int]] = [:]
-    private var effects: [UInt32: [String]] = [:]
-    private var goals: [UInt32: [Int64]] = [:]
-    private var channels = TraceChannels()
-    private var presents: TracePresentsQueue?
-    private var receiveLines: (([String]) -> Void)?
-    #if !os(WASI) && canImport(Dispatch)
-    private var backgroundWriter: TraceBackgroundWriter?
-    #endif
-
-    convenience init(path: String, viewport: Vec2, fps: Double, scale: Float, traceAll: Bool) {
-        self.init(path: path, viewport: viewport, fps: fps, scale: scale, traceAll: traceAll, clock: .virtual)
-    }
-
-    static func openClock(
-        path: String,
-        viewport: Vec2,
-        fps: Double,
-        scale: Float,
-        traceAll: Bool = false,
-        clock: TraceClockMode = .wall
-    ) -> ToolingTraceWriter {
-        ToolingTraceWriter(path: path, viewport: viewport, fps: fps, scale: scale, traceAll: traceAll, clock: clock)
-    }
-
-    init(path: String, viewport: Vec2, fps: Double, scale: Float, traceAll: Bool, clock: TraceClockMode) {
-        self.hz = fps
-        self.lastHz = Self.r2Double(fps)
-        self.path = path
-        self.traceAll = traceAll
-        var header: [String: Any] = [
-            "type": "header",
-            "launch": "rune",
-            "width": viewport.x,
-            "height": viewport.y,
-            "hz": fps,
-            "scale": scale,
-            "platform": "rune",
-            "units": "pt",
-            "clock": clock.rawValue,
-        ]
-        if clock != .virtual {
-            header["timestamp"] = "cpu-submit"
-        }
-        if let json = Self.encodeJSONLine(header) {
-            lines.append(json)
-        }
-    }
-
-    /// Enables non-blocking background disk writing on native platforms (`TraceOut`).
-    func enableBackgroundWriter() throws {
-        #if !os(WASI) && canImport(Dispatch)
-        guard backgroundWriter == nil else { return }
-        let writer = try TraceBackgroundWriter(path: path)
-        backgroundWriter = writer
-        if !lines.isEmpty {
-            writer.enqueue(lines)
-            lines.removeAll(keepingCapacity: false)
-        }
-        #endif
-    }
-
-    func recordPresents(source: any TracePresentSource, startNs: UInt64) {
-        presents = TracePresentsQueue(source: source, startNs: startNs, hz: hz)
-    }
-
-    /// A live window can run indefinitely. Deliver ready JSONL in submission order,
-    /// including the header, while the trace is open.
-    func streamLines(to receiver: @escaping ([String]) -> Void) {
-        receiveLines = receiver
-        sendReadyLines()
-    }
-
-    private func sendReadyLines() {
-        guard !lines.isEmpty else { return }
-        if let receiveLines {
-            receiveLines(lines)
-            lines.removeAll(keepingCapacity: false)
-            return
-        }
-        #if !os(WASI) && canImport(Dispatch)
-        if let backgroundWriter {
-            backgroundWriter.enqueue(lines)
-            lines.removeAll(keepingCapacity: false)
-        }
-        #endif
-    }
-
-    func recordFrame<State>(runtime: Runtime<State>, tMs: Double, cpuMs: Double) {
-        frameTimed(runtime: runtime, tMs: tMs, cpuMs: cpuMs, timing: TraceFrameTiming())
-    }
-
-    func frameTimed<State>(runtime: Runtime<State>, tMs: Double, cpuMs: Double, timing: TraceFrameTiming = TraceFrameTiming()) {
-        defer { sendReadyLines() }
-        let els = runtime.elements()
-        func isTraced(_ e: ElementInfo) -> Bool {
-            (traceAll || e.key != nil || e.traceName != nil) && !e.virtualExtent
-        }
-        func idFor(_ path: String) -> UInt32 {
-            if let existing = ids[path] { return existing }
-            let id = nextId
-            nextId &+= 1
-            ids[path] = id
-            return id
-        }
-
-        for node in runtime.flatNodes {
-            nodeIdToPath[node.nodeId] = node.path
-        }
-
-        let blank = runtime.blankLeaves()
-        var metas: [[String: Any]] = []
-        var changed: [[Any]] = []
-        var scrolledRows: [[Any]] = []
-        var seen = Set<UInt32>()
-
-        for e in els where isTraced(e) {
-            let id = idFor(e.path)
-            let name = e.traceName ?? e.path
-            let cls = e.traceNamespace?.className ?? "rune"
-            let host = e.traceNamespace?.host ?? "rune"
-            seen.insert(id)
-            if described[id] == nil
-                || described[id]?.0 != name
-                || described[id]?.1 != cls
-                || described[id]?.2 != host
-                || described[id]?.3 != e.role.rawValue {
-                described[id] = (name, cls, host, e.role.rawValue)
-                var meta: [String: Any] = [
-                    "id": id,
-                    "cls": cls,
-                    "nm": name,
-                    "host": host,
-                    "role": e.role.rawValue,
-                ]
-                if let pIdx = e.parentIndex, els.indices.contains(pIdx), isTraced(els[pIdx]) {
-                    meta["pv"] = idFor(els[pIdx].path)
-                }
-                metas.append(meta)
-            }
-
-            let effNames = ["\(name).scale", "\(name).blur"]
-            channels.sample(name: effNames[0], kind: .position, value: e.scale)
-            channels.owner(name: effNames[0], owner: id, unit: "ratio")
-            channels.sample(name: effNames[1], kind: .position, value: e.blur)
-            channels.owner(name: effNames[1], owner: id, unit: "pt")
-            if let prevEff = effects.updateValue(effNames, forKey: id) {
-                for oldName in prevEff where !effNames.contains(oldName) {
-                    channels.remove(name: oldName)
-                }
-            }
-
-            let r = e.rect.count == 4 ? e.rect : [Float](repeating: 0, count: 4)
-            let v = e.visible.count == 4 ? e.visible : r
-            let clipped = zip(r, v).contains { abs($0 - $1) > 0.5 }
-            let flags = (e.moving ? Int(TraceFlags.animated) : 0)
-                | (clipped ? Int(TraceFlags.clipped) : 0)
-                | (blank.contains(e.path) ? Int(TraceFlags.blank) : 0)
-            let q = [
-                Int((Double(r[0]) * 100.0).rounded()),
-                Int((Double(r[1]) * 100.0).rounded()),
-                Int((Double(r[2]) * 100.0).rounded()),
-                Int((Double(r[3]) * 100.0).rounded()),
-                Int((Double(e.opacity) * 1000.0).rounded()),
-                Int((Double(e.radius) * 100.0).rounded()),
-                flags,
-                Int((Double(v[0]) * 100.0).rounded()),
-                Int((Double(v[1]) * 100.0).rounded()),
-                Int((Double(v[2]) * 100.0).rounded()),
-                Int((Double(v[3]) * 100.0).rounded()),
-            ]
-            if states[id] != q {
-                states[id] = q
-                var row: [Any] = [
-                    id,
-                    Self.r2(r[0]),
-                    Self.r2(r[1]),
-                    Self.r2(r[2]),
-                    Self.r2(r[3]),
-                    Self.r3(e.opacity),
-                    Self.r2(e.radius),
-                    flags,
-                ]
-                if clipped {
-                    row.append(contentsOf: [Self.r2(v[0]), Self.r2(v[1]), Self.r2(v[2]), Self.r2(v[3])])
-                }
-                changed.append(row)
-            }
-            let sc = e.carriedScrolled.count == 2 ? e.carriedScrolled : [0, 0]
-            let qsc = [Int((Double(sc[0]) * 100.0).rounded()), Int((Double(sc[1]) * 100.0).rounded())]
-            if (scrolled[id] ?? [0, 0]) != qsc {
-                scrolledRows.append([id, Self.r2(sc[0]), Self.r2(sc[1])])
-                if qsc == [0, 0] {
-                    scrolled.removeValue(forKey: id)
-                } else {
-                    scrolled[id] = qsc
-                }
-            }
-        }
-
-        let gone = states.keys.filter { !seen.contains($0) }.sorted()
-        for id in gone {
-            states.removeValue(forKey: id)
-            described.removeValue(forKey: id)
-            scrolled.removeValue(forKey: id)
-            if let oldNames = effects.removeValue(forKey: id) {
-                for n in oldNames {
-                    channels.remove(name: n)
-                }
-            }
-        }
-
-        var handoverRows: [[String: Any]] = []
-        for h in runtime.takeRawMatchedHandovers() {
-            let fromPath = nodeIdToPath[h.from]
-            let toPath = nodeIdToPath[h.to]
-            let fromId: UInt32? = fromPath.flatMap { ids[$0] }
-            let toId: UInt32? = toPath.flatMap { ids[$0] }
-            guard fromId != nil || toId != nil else { continue }
-            let fromRect: [Float] = [h.start.left, h.start.top, h.start.right - h.start.left, h.start.bottom - h.start.top]
-            let toRect: [Float]
-            if let toPath, let presented = runtime.presentedRectByPath[toPath] {
-                toRect = [presented.left, presented.top, presented.right - presented.left, presented.bottom - presented.top]
-            } else {
-                toRect = [h.end.left, h.end.top, h.end.right - h.end.left, h.end.bottom - h.end.top]
-            }
-            handoverRows.append([
-                "from": fromId.map { $0 as Any } ?? NSNull(),
-                "to": toId.map { $0 as Any } ?? NSNull(),
-                "from_rect": fromRect.map(Self.r2),
-                "to_rect": toRect.map(Self.r2),
-            ])
-        }
-        if !gone.isEmpty {
-            ids = ids.filter { seen.contains($0.value) }
-        }
-
-        var retargetRows: [[Any]] = []
-        for (path, goal) in runtime.traceGoals() {
-            guard let id = ids[path], goal.count == 7 else { continue }
-            let q = goal.map { Int64((Double($0) * 10000.0).rounded()) }
-            if let old = goals.updateValue(q, forKey: id), old.count == 7 {
-                let scaleBit = (old[6] != q[6]) ? 15 : 0
-                let posBits = ((old[0] != q[0] || old[4] != q[4]) ? 1 : 0)
-                    | ((old[1] != q[1] || old[5] != q[5]) ? 2 : 0)
-                let ownBits = posBits | scaleBit | ((old[2] != q[2]) ? 4 : 0) | ((old[3] != q[3]) ? 8 : 0)
-                if ownBits != 0 {
-                    retargetRows.append([id, ownBits, posBits | scaleBit])
-                }
-            }
-        }
-        goals = goals.filter { seen.contains($0.key) }
-
-        let (edges, positionError) = runtime.scene.samplingError()
-        let retargetAudit = runtime.takeRetargetAudit()
-        let why = AnimSource.names(runtime.isAnimating ? runtime.animSources : 0)
-
-        var line: [String: Any] = [
-            "t": (tMs * 1000.0).rounded() / 1000.0,
-            "n": 1,
-            "quality": [
-                "cpu_ms": (cpuMs * 1000.0).rounded() / 1000.0,
-                "scene_edges": edges,
-                "position_error_px": Self.r3(positionError),
-                "retarget_lanes": retargetAudit.lanes,
-                "velocity_error_pt_s": Self.r3(retargetAudit.maxVelocityError),
-                "animating": runtime.isAnimating,
-                "why": why,
-            ],
-        ]
-        if let targetMs = timing.targetMs {
-            line["target_ms"] = Self.r3(targetMs)
-        }
-        if runtime.pressedPath != nil {
-            line["k"] = 1
-        }
-        if !retargetRows.isEmpty {
-            line["retarget"] = retargetRows
-        }
-        let touched = runtime.touchedTracks()
-        if !touched.isEmpty {
-            line["tk"] = touched.map { (path, prop, active) -> [Any] in
-                let who: Any = ids[path] ?? path
-                return [who, prop, active ? 1 : 0]
-            }
-        }
-        if !runtime.traceEvents.isEmpty {
-            line["ev"] = runtime.traceEvents
-            runtime.traceEvents.removeAll()
-        }
-        if !metas.isEmpty { line["m"] = metas }
-        if !changed.isEmpty { line["e"] = changed }
-        if !gone.isEmpty { line["g"] = gone }
-        if !handoverRows.isEmpty { line["handover"] = handoverRows }
-        if !scrolledRows.isEmpty { line["sc"] = scrolledRows }
-
-        if let runtimeChannels = runtime.traceChannels {
-            for (name, sample) in runtimeChannels {
-                channels.sample(name: name, kind: sample.kind, value: sample.value)
-            }
-        }
-
-        if var json = Self.encodeJSONLine(line) {
-            if json.hasSuffix("}") {
-                json.removeLast()
-                channels.writeJSON(into: &json)
-                if let rawHz = timing.hz, rawHz.isFinite, rawHz > 0 {
-                    let roundedHz = Self.r2Double(rawHz)
-                    if roundedHz > 0 && roundedHz != lastHz {
-                        lastHz = roundedHz
-                        presents?.updateHz(roundedHz)
-                        json.append(",\"hz\":\(roundedHz)")
-                    }
-                }
-                if let presents {
-                    presents.push(
-                        lineWithoutBrace: json,
-                        seq: timing.drawable,
-                        continuous: timing.continuous,
-                        targetMs: timing.targetMs.map { Self.r3($0) },
-                        into: &lines
-                    )
-                    return
-                }
-                json.append("}")
-            }
-            lines.append(json)
-        }
-    }
-
-    var awaitingPresentations: Bool { presents?.hasOutstandingPresents() == true }
-
-    func finish(waitForPresents seconds: Double = 0) throws {
-        #if canImport(QuartzCore) && !os(watchOS)
-        if seconds > 0 {
-            let deadline = ProcessInfo.processInfo.systemUptime + seconds
-            while awaitingPresentations && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.002)
-            }
-        }
-        #endif
-        presents?.flush(into: &lines)
-        if receiveLines != nil {
-            sendReadyLines()
-            return
-        }
-        #if !os(WASI) && canImport(Dispatch)
-        if let backgroundWriter {
-            sendReadyLines()
-            backgroundWriter.flushAndClose()
-            return
-        }
-        #endif
-        let url = URL(fileURLWithPath: path)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let body = lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
-        try Data(body.utf8).write(to: url, options: .runeOutput)
-    }
-
-    private static func r2(_ v: Float) -> Double {
-        r2Double(Double(v))
-    }
-
-    private static func r2Double(_ v: Double) -> Double {
-        (v * 100.0).rounded() / 100.0
-    }
-
-    private static func r3<T: BinaryFloatingPoint>(_ v: T) -> Double {
-        (Double(v) * 1000.0).rounded() / 1000.0
-    }
-
-    private static func encodeJSONLine(_ obj: [String: Any]) -> String? {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]) else {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
-    }
-}
-
 package final class ToolingVideoEncoder {
     private let width: Int
     private let height: Int
     private let outputPath: String
+    private let bytesPerPixel: Int
     #if os(macOS) || os(Linux) || os(Windows)
     private let process: Process
     private let stdinPipe: Pipe
     private var finished = false
     #endif
 
-    static func ffmpegArgs(outputPath: String, width: Int, height: Int, fps: Double) throws -> [String] {
-        let url = URL(fileURLWithPath: outputPath)
-        let ext = url.pathExtension.lowercased()
-        let codecArgs: [String]
-        let evenFilter = "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
-        let colorTags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-        switch ext {
-        case "mp4":
-            codecArgs = ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-vf", evenFilter] + colorTags + ["-movflags", "+faststart"]
-        case "mov":
-            codecArgs = ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-vendor", "apl0"] + colorTags
-        case "webm":
-            codecArgs = ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "4", "-vf", evenFilter] + colorTags
-        default:
-            throw ToolingError.unsupportedVideoContainer(ext: ext)
-        }
-        let safeOutput = (!outputPath.hasPrefix("/") && outputPath.hasPrefix("-")) ? "./\(outputPath)" : outputPath
-        let fpsString = fps.rounded() == fps ? String(Int(fps)) : String(fps)
-        return [
-            "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-f", "rawvideo", "-pix_fmt", "rgba",
-            "-s", "\(width)x\(height)", "-r", fpsString, "-i", "-",
-        ] + codecArgs + [safeOutput]
+    static func ffmpegArgs(outputPath: String, width: Int, height: Int, fps: Double, seekable: Bool = false) throws -> [String] {
+        try VideoConfig(seekable: seekable).ffmpegArguments(output: outputPath, width: width, height: height, fps: fps)
     }
 
     static func unpad(_ data: [UInt8], width: Int, height: Int, bytesPerRow: Int) -> [UInt8] {
@@ -4723,9 +3753,13 @@ package final class ToolingVideoEncoder {
         return out
     }
 
+    package convenience init(outputPath: String, width: Int, height: Int, fps: Double, seekable: Bool = false) throws {
+        try self.init(outputPath: outputPath, width: width, height: height, fps: fps, config: VideoConfig(seekable: seekable))
+    }
+
     #if os(macOS) || os(Linux) || os(Windows)
-    package convenience init(outputPath: String, width: Int, height: Int, fps: Double) throws {
-        let args = try Self.ffmpegArgs(outputPath: outputPath, width: width, height: height, fps: fps)
+    convenience init(outputPath: String, width: Int, height: Int, fps: Double, config: VideoConfig) throws {
+        let args = try config.ffmpegArguments(output: outputPath, width: width, height: height, fps: fps)
         guard let ffmpegPath = Self.findFFmpegOnPath() else {
             throw ToolingError.ffmpegUnavailable
         }
@@ -4742,22 +3776,25 @@ package final class ToolingVideoEncoder {
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
-        self.init(process: proc, stdinPipe: pipe, outputPath: outputPath, width: width, height: height)
+        self.init(process: proc, stdinPipe: pipe, outputPath: outputPath, width: width, height: height,
+                  bytesPerPixel: config.pipesHighDepth ? 8 : 4)
     }
     #else
-    package init(outputPath: String, width: Int, height: Int, fps: Double) throws {
+    init(outputPath: String, width: Int, height: Int, fps: Double, config: VideoConfig) throws {
         self.width = width
         self.height = height
         self.outputPath = outputPath
-        let _ = try Self.ffmpegArgs(outputPath: outputPath, width: width, height: height, fps: fps)
+        self.bytesPerPixel = config.pipesHighDepth ? 8 : 4
+        _ = try config.ffmpegArguments(output: outputPath, width: width, height: height, fps: fps)
         throw ToolingError.ffmpegUnavailable
     }
     #endif
 
     #if os(macOS) || os(Linux) || os(Windows)
-    init(process: Process, stdinPipe: Pipe, outputPath: String, width: Int, height: Int) {
+    init(process: Process, stdinPipe: Pipe, outputPath: String, width: Int, height: Int, bytesPerPixel: Int = 4) {
         self.width = width
         self.height = height
+        self.bytesPerPixel = bytesPerPixel
         self.outputPath = outputPath
         self.process = process
         self.stdinPipe = stdinPipe
@@ -4771,8 +3808,16 @@ package final class ToolingVideoEncoder {
     #endif
 
     package func writeFrame(_ frame: Frame) throws {
-        #if os(macOS) || os(Linux) || os(Windows)
         guard frame.width == width, frame.height == height else { return }
+        try writeFrameBytes(frame.rgba)
+    }
+
+    func writeFrameBytes(_ bytes: [UInt8]) throws {
+        #if os(macOS) || os(Linux) || os(Windows)
+        guard height > 0, width > 0, width <= Int.max / height / bytesPerPixel,
+              bytes.count == width * height * bytesPerPixel else {
+            throw ToolingError.encoderError(message: "video frame has an unexpected byte count")
+        }
         if !process.isRunning {
             try? stdinPipe.fileHandleForWriting.close()
             finished = true
@@ -4780,7 +3825,7 @@ package final class ToolingVideoEncoder {
             throw ToolingError.encoderError(message: "video encoder stopped reading (status \(process.terminationStatus))")
         }
         do {
-            try writePixels(frame.rgba)
+            try writePixels(bytes)
         } catch {
             try? stdinPipe.fileHandleForWriting.close()
             finished = true

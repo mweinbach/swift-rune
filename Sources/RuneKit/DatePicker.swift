@@ -1,8 +1,7 @@
 import Foundation
 import Rune
 
-// Calendar date picker (`DatePicker`) (`crates/rune-kit/src/controls/date_picker/mod.rs`,
-// upstream 0f417b4a3).
+// Calendar date picker (`DatePicker`) (`crates/rune-kit-core/src/controls/date_picker/mod.rs`).
 //
 // `DatePicker` renders a proleptic Gregorian month grid (`role="grid"` with
 // `role="columnheader"` weekdays and `role="gridcell"` days) with previous/next month and year
@@ -13,7 +12,9 @@ import Rune
 private let datePickerCellW: Float = 32.0
 private let datePickerCellH: Float = 28.0
 private let datePickerCellGap: Float = 2.0
-private let datePickerGridW: Float = datePickerCellW * 7.0 + datePickerCellGap * 6.0
+private func datePickerGridW(_ kit: Kit) -> Float {
+    kit.textSize(datePickerCellW) * 7 + datePickerCellGap * 6
+}
 
 /// Standalone month-grid calendar widget (`role="grid"` with `role="gridcell"` day cells)
 /// (`rune_kit::DatePicker`).
@@ -26,8 +27,12 @@ public struct DatePicker<State> {
     public var key: String?
     public var snapshot: DatePickerState
     /// Optional lens to the bound picker state (`nil` while a popover-embedded picker is closed).
-    internal var lens: WritableKeyPath<State, DatePickerState?>?
+    internal var lens: Headless.OptionalLens<DatePickerState>?
+    internal var slots = CalendarSlots<State>()
     public var labelText: String?
+    public private(set) var labelsRef: DateLabels?
+    public var onSelectRangeHandler: ((inout State, DateRange, inout Tx) -> Void)?
+    public var onRangeAnchorHandler: ((inout State, DateValue, inout Tx) -> Void)?
     public var todayValue: DateValue?
     public var minValue: DateValue?
     public var maxValue: DateValue?
@@ -45,7 +50,7 @@ public struct DatePicker<State> {
     ) {
         self.key = key
         self.snapshot = state
-        self.lens = stateKeyPath.map { $0.appending(path: \DatePickerState.optionalSelf) }
+        self.lens = stateKeyPath.map { .init($0.appending(path: \DatePickerState.optionalSelf)) }
     }
 
     /// Creates a month calendar bound to `stateKeyPath`, snapshotting its current value from `appState`.
@@ -55,34 +60,6 @@ public struct DatePicker<State> {
         in appState: State
     ) {
         self.init(key: key, appState[keyPath: stateKeyPath], stateKeyPath)
-    }
-
-    /// Internal constructor used by `DateField` and `DateTimeField` to embed a calendar inside
-    /// their popover (upstream `DatePicker::with_erased`).
-    internal init(
-        erased state: DatePickerState,
-        key: String,
-        label: String?,
-        today: DateValue?,
-        min: DateValue?,
-        max: DateValue?,
-        firstDayOfWeek: Weekday,
-        isDisabled: DisabledDateFn?,
-        lens: WritableKeyPath<State, DatePickerState?>?,
-        onSelect: ((inout State, DateValue, inout Tx) -> Void)?,
-        onEscape: ((inout State, inout Tx) -> Void)?
-    ) {
-        self.key = key
-        self.snapshot = state
-        self.lens = lens
-        self.labelText = label
-        self.todayValue = today
-        self.minValue = min
-        self.maxValue = max
-        self.firstDayOfWeekValue = firstDayOfWeek
-        self.isDisabledHandler = isDisabled
-        self.onSelectHandler = onSelect
-        self.onEscapeHandler = onEscape
     }
 
     private func with(_ f: (inout DatePicker<State>) -> Void) -> DatePicker<State> {
@@ -127,12 +104,12 @@ public struct DatePicker<State> {
 
     /// Disables the entire calendar, dimming it and stripping all interaction handlers.
     public func disabled(_ d: Bool = true) -> DatePicker<State> {
-        with { if d { $0.visualState = .disabled } }
+        with { if d { $0.visualState = .disabled } else if $0.visualState == .disabled { $0.visualState = .rest } }
     }
 
     /// Binds this calendar to its `DatePickerState` in the application state.
     public func onEdit(_ stateKeyPath: WritableKeyPath<State, DatePickerState>) -> DatePicker<State> {
-        with { $0.lens = stateKeyPath.appending(path: \DatePickerState.optionalSelf) }
+        onEditLens(.init(stateKeyPath))
     }
 
     /// Called when the user selects an enabled date via click, `Enter`, or `Space`.
@@ -150,204 +127,91 @@ public struct DatePicker<State> {
         with { $0.onEscapeHandler = f }
     }
 
+    /// Supplies both the displayed calendar text and the accessible names.
+    public func labels(_ labels: DateLabels) -> Self { with { $0.labelsRef = labels } }
+
+    public func onSelectRange(_ f: @escaping (inout State, DateRange) -> Void) -> Self {
+        onSelectRangeTx { state, range, _ in f(&state, range) }
+    }
+
+    public func onSelectRangeTx(_ f: @escaping (inout State, DateRange, inout Tx) -> Void) -> Self {
+        with { $0.onSelectRangeHandler = f }
+    }
+
+    public func onRangeAnchor(_ f: @escaping (inout State, DateValue) -> Void) -> Self {
+        onRangeAnchorTx { state, date, _ in f(&state, date) }
+    }
+
+    public func onRangeAnchorTx(_ f: @escaping (inout State, DateValue, inout Tx) -> Void) -> Self {
+        with { $0.onRangeAnchorHandler = f }
+    }
+
     /// Builds the calendar element using semantic tokens from `k`.
     public func build(_ k: Kit) -> El<State> {
         let disabled = visualState == .disabled
-        let constraints = DateConstraints.normalized(minValue, maxValue, isDisabledHandler)
-        let prefix = key ?? "date-picker-\(snapshot.id)"
-        let month = snapshot.viewMonth
-        let grid = MonthGrid.build(month, firstDayOfWeekValue)
-        let roving = grid.contains(snapshot.focused) ? snapshot.focused : month.firstDay
-
-        var wire: PickerWiring<State>?
-        if !disabled, let lens {
-            wire = PickerWiring(
-                lens: lens,
-                onSelect: onSelectHandler,
-                onEscape: onEscapeHandler,
-                firstDayOfWeek: firstDayOfWeekValue,
-                constraints: constraints,
-                prefix: prefix
-            )
+        var picker = self
+        let strings = labelsRef
+        picker.slots.root = slots.root ?? col().w(datePickerGridW(k)).gap(6).opacity(disabled ? 0.5 : 1)
+        picker.slots.header = slots.header ?? row().wFull().centerY().gap(2)
+        picker.slots.weekdays = slots.weekdays ?? row().gap(datePickerCellGap)
+        picker.slots.grid = slots.grid ?? col().gap(datePickerCellGap)
+        picker.slots.weekRow = slots.weekRow ?? { _ in row().gap(datePickerCellGap) }
+        picker.slots.emptyCell = slots.emptyCell ?? { el().size(k.textSize(datePickerCellW), k.textSize(datePickerCellH)) }
+        picker.slots.weekday = slots.weekday ?? { info in
+            row().size(k.textSize(datePickerCellW), k.textSize(22)).center()
+                .child(text(strings?.weekdayShort(info.weekday) ?? info.weekday.shortName).font(k.ty.smallMedium).color(k.c.textMuted).unselectable().a11yHidden())
         }
-
-        let header = datePickerHeader(k, prefix, month, constraints, disabled: disabled, wire: wire)
-        let gridLabel: String
-        if let l = labelText, !l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            gridLabel = l
-        } else {
-            gridLabel = "Calendar, \(month.title)"
+        picker.slots.heading = slots.heading ?? { month in
+            row().grow().shrink().minW(0).center()
+                .child(text(strings?.monthTitle(month) ?? month.title).font(k.ty.uiMedium).color(k.c.textStrong).unselectable())
         }
-
-        var weekdayRow: El<State> = row().key("\(prefix)-weekdays").role(.row).rowIndex(1).gap(datePickerCellGap)
-        for (colIdx, wd) in grid.weekdays.enumerated() {
-            weekdayRow = weekdayRow.child(
-                row()
-                    .key("\(prefix)-wd-\(colIdx)")
-                    .role(.columnHeader)
-                    .label(wd.fullName)
-                    .rowIndex(1)
-                    .columnIndex(colIdx + 1)
-                    .size(datePickerCellW, 22.0)
-                    .center()
-                    .child(text(wd.shortName).font(k.ty.smallMedium).color(k.c.textMuted).unselectable().a11yHidden())
-            )
-        }
-
-        var gridCol: El<State> = col()
-            .key("\(prefix)-grid")
-            .role(.grid)
-            .label(gridLabel)
-            .rowCount(7)
-            .columnCount(7)
-            .gap(datePickerCellGap)
-            .child(weekdayRow)
-
-        for (weekIdx, week) in grid.weeks.enumerated() {
-            let a11yRow = weekIdx + 2
-            var weekRow: El<State> = row()
-                .key("\(prefix)-week-\(weekIdx)")
-                .role(.row)
-                .rowIndex(a11yRow)
-                .gap(datePickerCellGap)
-            for (colIdx, cell) in week.enumerated() {
-                guard let day = cell else {
-                    weekRow = weekRow.child(el().size(datePickerCellW, datePickerCellH).a11yHidden())
-                    continue
-                }
-                let isSelected = snapshot.selected == day.date
-                let isToday = todayValue == day.date
-                let dayDisabled = constraints.isDisabled(day.date)
-                let isRoving = day.date == roving
-                var cellEl: El<State> = datePickerDayCell(
-                    k,
-                    prefix,
-                    day,
-                    a11yRow: a11yRow,
-                    a11yCol: colIdx + 1,
-                    isSelected: isSelected,
-                    isToday: isToday,
-                    dayDisabled: dayDisabled,
-                    widgetDisabled: disabled,
-                    isRoving: isRoving
-                )
-                if let w = wire {
-                    cellEl = w.bindDay(cellEl, day.date, dayDisabled: dayDisabled)
-                }
-                weekRow = weekRow.child(cellEl)
+        picker.slots.nav = slots.nav ?? { info in
+            let glyph: SVGIcon
+            switch info.action {
+            case .prevYear: glyph = KitIcons.chevronsLeft
+            case .prevMonth: glyph = KitIcons.chevronLeft
+            case .nextMonth: glyph = KitIcons.chevronRightThin
+            case .nextYear: glyph = KitIcons.chevronsRight
             }
-            gridCol = gridCol.child(weekRow)
+            let color = info.active ? k.c.iconMuted : k.c.iconFaint
+            let button: El<State> = row().size(k.textSize(24), k.textSize(24)).center().rounded(k.radius.sm).child(icon(glyph, size: k.textSize(14)).color(color))
+            return info.active ? k.interactive(button) : button.opacity(0.45)
         }
-
-        var root: El<State> = col()
-            .key(prefix)
-            .w(datePickerGridW)
-            .gap(6.0)
-            .disabled(disabled)
-            .child(header)
-            .child(gridCol)
-        if disabled {
-            root = root.opacity(0.5)
-        }
-        return root
+        picker.slots.day = slots.day ?? { datePickerDayCell(k, $0) }
+        return picker.build()
     }
 }
 
-private func datePickerHeader<State>(
-    _ k: Kit,
-    _ prefix: String,
-    _ month: CalendarMonth,
-    _ constraints: DateConstraints,
-    disabled: Bool,
-    wire: PickerWiring<State>?
-) -> El<State> {
-    func navBtn(_ suffix: String, _ glyph: SVGIcon, _ label: String, _ enabled: Bool, _ ev: DatePickerEvent) -> El<State> {
-        let active = enabled && !disabled
-        let color = active ? k.c.iconMuted : k.c.iconFaint
-        var btn: El<State> = row()
-            .key("\(prefix)-\(suffix)")
-            .role(.button)
-            .label(label)
-            .size(24.0, 24.0)
-            .center()
-            .rounded(k.radius.sm)
-            .disabled(!active)
-            .child(icon(glyph, size: 14.0).color(color))
-        if active {
-            btn = k.interactive(btn.focusable(true).hit())
-            if let w = wire {
-                btn = w.bindNav(btn, ev)
-            }
-        } else {
-            btn = btn.opacity(0.45)
-        }
-        return btn
-    }
-
-    let prevYear = navBtn("prev-year", KitIcons.chevronsLeft, "Previous year", constraints.canGoPrevYear(month), .moveYears(delta: -1, focusCell: false))
-    let prevMonth = navBtn("prev-month", KitIcons.chevronLeft, "Previous month", constraints.canGoPrevMonth(month), .moveMonths(delta: -1, focusCell: false))
-    let nextMonth = navBtn("next-month", KitIcons.chevronRightThin, "Next month", constraints.canGoNextMonth(month), .moveMonths(delta: 1, focusCell: false))
-    let nextYear = navBtn("next-year", KitIcons.chevronsRight, "Next year", constraints.canGoNextYear(month), .moveYears(delta: 1, focusCell: false))
-
-    let heading: El<State> = row()
-        .key("\(prefix)-heading")
-        .grow(1.0)
-        .shrink(1.0)
-        .minW(0.0)
-        .center()
-        .liveRegion(.polite)
-        .child(text(month.title).font(k.ty.uiMedium).color(k.c.textStrong).unselectable())
-
-    return row()
-        .key("\(prefix)-header")
-        .wFull()
-        .centerY()
-        .gap(2.0)
-        .child(prevYear)
-        .child(prevMonth)
-        .child(heading)
-        .child(nextMonth)
-        .child(nextYear)
-}
-
-private func datePickerDayCell<State>(
-    _ k: Kit,
-    _ prefix: String,
-    _ day: CalendarDay,
-    a11yRow: Int,
-    a11yCol: Int,
-    isSelected: Bool,
-    isToday: Bool,
-    dayDisabled: Bool,
-    widgetDisabled: Bool,
-    isRoving: Bool
-) -> El<State> {
+private func datePickerDayCell<State>(_ k: Kit, _ info: CalendarDayState) -> El<State> {
     let c = k.c
-    var cell: El<State> = row()
-        .key(dayKey(prefix, day.date))
-        .role(.gridCell)
-        .label(day.date.fullLabel)
-        .rowIndex(a11yRow)
-        .columnIndex(a11yCol)
-        // Upstream marks the selected day with `focus_selected(is_selected)`. In the Swift Runtime
-        // `focusSelected` also moves keyboard focus onto any newly mounted selected node
-        // (`checkFocusAndRevealSelected`), which would yank focus back to the selected day when
-        // paging months by keyboard. `itemSelected` carries the same selected state to
-        // `ElementInfo.itemSelected` / accessibility without the focus steal.
-        // TODO(s5-kit api): switch back to `.focusSelected(isSelected)` once the core Runtime
-        // matches upstream (no focus steal for re-mounted selected nodes outside focus groups).
-        .itemSelected(isSelected)
-        .size(datePickerCellW, datePickerCellH)
-        .center()
-        .rounded(k.radius.sm)
-
-    if isToday {
-        cell = cell.current(.date)
+    let day = info.day, dayDisabled = info.dayDisabled, widgetDisabled = info.widgetDisabled
+    var cell: El<State> = row().size(k.textSize(datePickerCellW), k.textSize(datePickerCellH)).center()
+    let radius = k.radius.sm
+    switch info.rangeRole {
+    case .start: cell = cell.corners(radius, 0, 0, radius)
+    case .middle: break
+    case .end: cell = cell.corners(0, radius, radius, 0)
+    case .none, .single: cell = cell.rounded(radius)
     }
-
     let fg: Color
     let font: TextStyle
-    if isSelected && !dayDisabled {
+    if dayDisabled {
+        if info.rangeRole == .middle {
+            cell = cell.bg(k.alpha(c.bgContrast, info.rangePreview ? 0.05 : 0.08))
+        }
+        cell = cell.opacity(0.45)
+        (fg, font) = (c.textFaint, k.ty.uiCompact)
+    } else if info.rangeRole == .middle {
+        cell = cell.bg(k.alpha(c.bgContrast, info.rangePreview ? 0.08 : 0.14))
+        if info.today { cell = cell.border(1, c.borderFocus) }
+        if !widgetDisabled { cell = cell.hover(c.hover).press(c.pressed) }
+        fg = info.today ? c.textStrong : (day.inMonth ? c.textBase : c.textFaint)
+        font = info.today ? k.ty.uiMedium : k.ty.uiCompact
+    } else if info.rangeRole.isEndpoint && info.rangePreview && !info.selected {
+        cell = cell.bg(k.alpha(c.bgContrast, 0.24)).border(1, c.borderFocus)
+        if !widgetDisabled { cell = cell.hover(c.hover).press(c.pressed) }
+        (fg, font) = (c.textStrong, k.ty.uiMedium)
+    } else if info.rangeRole.isEndpoint || info.selected {
         cell = cell.bg(c.bgContrast)
         if !widgetDisabled {
             cell = cell
@@ -355,10 +219,7 @@ private func datePickerDayCell<State>(
                 .press(k.on(c.contrastPressed, backdrop: c.bgContrast))
         }
         (fg, font) = (c.textContrast, k.ty.uiMedium)
-    } else if dayDisabled {
-        cell = cell.opacity(0.45)
-        (fg, font) = (c.textFaint, k.ty.uiCompact)
-    } else if isToday {
+    } else if info.today {
         cell = cell.border(1.0, c.borderFocus)
         if !widgetDisabled {
             cell = cell.hover(c.hover).press(c.pressed)
@@ -376,42 +237,42 @@ private func datePickerDayCell<State>(
         (fg, font) = (c.textBase, k.ty.uiCompact)
     }
 
-    if widgetDisabled {
-        cell = cell.disabled(true)
-    } else {
-        cell = cell
-            .focusable(true)
-            .tabIndex(isRoving ? 0 : -1)
-            .focusRing(2.0, offset: 1.0, c.borderFocus)
-        if dayDisabled {
-            cell = cell.ariaDisabled(true)
-        } else {
-            cell = cell.hit()
-        }
-    }
-
+    if !widgetDisabled { cell = cell.focusRing(2, offset: 1, c.borderFocus) }
     return cell.child(text("\(day.date.day)").font(font).color(fg).unselectable().a11yHidden())
 }
 
 /// Event wiring for `DatePicker` navigation buttons and day cells (upstream `PickerWiring`).
 internal struct PickerWiring<State> {
-    let lens: WritableKeyPath<State, DatePickerState?>
+    let lens: Headless.OptionalLens<DatePickerState>
     let onSelect: ((inout State, DateValue, inout Tx) -> Void)?
     let onEscape: ((inout State, inout Tx) -> Void)?
     let firstDayOfWeek: Weekday
     let constraints: DateConstraints
     let prefix: String
+    let rangeMode: Bool
+    let labels: DateLabels?
+    let onSelectRange: ((inout State, DateRange, inout Tx) -> Void)?
+    let onRangeAnchor: ((inout State, DateValue, inout Tx) -> Void)?
 
     func dispatch(_ s: inout State, _ tx: inout Tx, _ event: DatePickerEvent) {
-        guard var st = s[keyPath: lens] else { return }
-        let effects = st.stepWithConstraints(event, firstDayOfWeek: firstDayOfWeek, constraints: constraints)
-        s[keyPath: lens] = st
+        guard let effects = lens.update(&s, {
+            $0?.stepWithConstraints(event, firstDayOfWeek: firstDayOfWeek, constraints: constraints)
+        }) else { return }
         for eff in effects {
             switch eff {
             case .focusDate(let d):
                 tx.focus(dayKey(prefix, d), focusVisible: true)
             case .selected(let d):
                 onSelect?(&s, d, &tx)
+            case .rangeAnchor(let date):
+                let name = labels?.dayLabel(date) ?? date.fullLabel
+                tx.announce("Range start \(name). Select end date.", .polite)
+                onRangeAnchor?(&s, date, &tx)
+            case .rangeSelected(let range):
+                tx.announce(range.announcement(labels ?? DateLabels()), .polite)
+                onSelectRange?(&s, range, &tx)
+            case .rangeCancelled:
+                tx.announce("Cancelled range selection", .polite)
             case .dismiss:
                 onEscape?(&s, &tx)
             }
@@ -420,7 +281,7 @@ internal struct PickerWiring<State> {
 
     func bindNav(_ e: El<State>, _ event: DatePickerEvent) -> El<State> {
         let w = self
-        return e.onClick { s, tx in w.dispatch(&s, &tx, event) }
+        return e.onPress { s, tx in w.dispatch(&s, &tx, event) }
     }
 
     func bindDay(_ e: El<State>, _ date: DateValue, dayDisabled: Bool) -> El<State> {
@@ -432,7 +293,23 @@ internal struct PickerWiring<State> {
             handlePickerKey(w, &s, ev, &tx, date)
         }
         if !dayDisabled {
-            out = out.onClick { s, tx in
+            if rangeMode {
+                out = out.chainOnPointerMoveLocalHandler(.init { (s: inout State, _, tx) in
+                    guard let range = w.lens.value(s)?.rangeState else { return }
+                    guard range.isSelecting, range.hovered != date else {
+                        tx.liveOnly()
+                        return
+                    }
+                    w.dispatch(&s, &tx, .cellHovered(date))
+                }).chainOnHoverChangeHandler(.init { (s: inout State, inside, tx) in
+                    guard !inside, w.lens.value(s)?.rangeState.hovered == date else {
+                        tx.liveOnly()
+                        return
+                    }
+                    w.dispatch(&s, &tx, .cellUnhovered(date))
+                })
+            }
+            out = out.onPress { s, tx in
                 w.dispatch(&s, &tx, .select(date))
             }
         }
@@ -447,10 +324,15 @@ private func handlePickerKey<State>(
     _ tx: inout Tx,
     _ cellDate: DateValue
 ) -> Bool {
-    if timeFieldHasCommandMods(ev.mods) {
-        return false
-    }
-    let rtl = tx.keyDirection() == .rtl
+    guard let event = pickerKeyEvent(ev, direction: tx.keyDirection(), cellDate: cellDate) else { return false }
+    w.dispatch(&s, &tx, event)
+    return true
+}
+
+/// Maps one calendar grid key event. Physical arrow keys respect writing direction.
+public func pickerKeyEvent(_ ev: KeyEvent, direction: Direction, cellDate: DateValue) -> DatePickerEvent? {
+    guard !timeFieldHasCommandMods(ev.mods) else { return nil }
+    let rtl = direction == .rtl
     let event: DatePickerEvent
     switch ev.key {
     case .arrowLeft: event = .moveDays(rtl ? 1 : -1)
@@ -465,8 +347,7 @@ private func handlePickerKey<State>(
     case .space: event = .select(cellDate)
     case .text(let t) where t == " ": event = .select(cellDate)
     case .escape: event = .escape
-    default: return false
+    default: return nil
     }
-    w.dispatch(&s, &tx, event)
-    return true
+    return event
 }

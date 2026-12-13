@@ -9,8 +9,8 @@ struct MotionRuntimeParityTests {
 
     // MARK: - loop_sleep.rs (remaining 5/6 tests)
 
-    @Test("loop_sleep: cycles_share_deadlines_and_sleep_when_hidden_by_hover_groups")
-    func cyclesShareDeadlinesAndSleepWhenHiddenByHoverGroups() throws {
+    @Test("loop_sleep: cycles_share_deadlines_and_sleep_when_hidden_by_hover_groups", arguments: [false, true])
+    func cyclesShareDeadlinesAndSleepWhenHiddenByHoverGroups(_ native: Bool) throws {
         struct S { var hidden = false }
         let rt = Runtime<S>(state: S(), viewport: Vec2(100, 100), pixelScale: 1.0, systemDark: true) { s, _ in
             el().size(100, 100).hoverGroup().child(
@@ -19,15 +19,18 @@ struct MotionRuntimeParityTests {
                     .cycle(period: 1.0, phase: 0.0, stops: [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)], still: 0.4, fps: 30.0)
             )
         }
+        func draw(at time: Double) {
+            if native { _ = rt.renderFrame(at: time) } else { _ = rt.frame(at: time) }
+        }
         var t = 0.0
-        _ = rt.frame(at: t)
+        draw(at: t)
         #expect(!rt.isAnimating, "cycles must sleep rather than request continuous frames")
         let d0 = try #require(rt.nextWakeDeadline(after: t))
         #expect(abs(d0 - (t + 1.0 / 30.0)) < 1e-6)
 
         let commits = rt.commitCount
         t += 0.5
-        _ = rt.frame(at: t)
+        draw(at: t)
         #expect(rt.commitCount == commits)
         let d1 = try #require(rt.nextWakeDeadline(after: t))
         #expect(abs((d1 - t) - 1.0 / 30.0) < 1e-6)
@@ -36,26 +39,26 @@ struct MotionRuntimeParityTests {
             tx.instant()
             s.hidden = true
         }
-        _ = rt.frame(at: t)
+        draw(at: t)
         #expect(rt.nextWakeDeadline(after: t) == nil, "group-opacity zero must not wake")
 
         rt.update(at: t) { s, tx in
             tx.instant()
             s.hidden = false
         }
-        _ = rt.frame(at: t)
+        draw(at: t)
         #expect(rt.nextWakeDeadline(after: t) != nil)
 
         rt.setLiveVisible(false, at: t)
-        _ = rt.frame(at: t)
+        draw(at: t)
         #expect(rt.nextWakeDeadline(after: t) == nil)
 
         rt.setLiveVisible(true, at: t)
-        _ = rt.frame(at: t)
+        draw(at: t)
         #expect(rt.nextWakeDeadline(after: t) != nil)
 
         rt.reducedMotion = true
-        _ = rt.frame(at: t)
+        draw(at: t)
         #expect(rt.nextWakeDeadline(after: t) == nil)
     }
 
@@ -688,14 +691,18 @@ struct MotionRuntimeParityTests {
     }
 
     @Test("springs: a_duplicate_matched_id_matches_the_last_one_and_warns")
-    func duplicateMatchedIdMatchesLastOneAndWarns() {
+    func duplicateMatchedIdMatchesLastOneAndWarns() throws {
         let rt = Runtime<Int>(state: 0, viewport: Vec2(100, 100), pixelScale: 1.0, systemDark: true) { _, _ in
             col()
                 .child(el().key("a").matched("tile").size(10, 10))
                 .child(el().key("b").matched("tile").size(10, 10))
         }
         _ = rt.frame(at: 0.0)
-        #expect(rt.keyWarnings.contains { $0.contains("tile") || $0.contains("matched") }, "warnings: \(rt.keyWarnings)")
+        try #require(rt.keyWarnings.count == 1)
+        #expect(rt.keyWarnings[0].contains("duplicate matched id \"tile\""))
+        let last = try #require(rt.flatNodes.first { $0.key == "b" }).nodeId
+        #expect(rt.committedMatchedByFlightId.count == 1)
+        #expect(rt.committedMatchedByFlightId["tile"]?.id == last)
     }
 
     @Test("springs: presence_exits_stay_drawn_and_revive_mid_flight")

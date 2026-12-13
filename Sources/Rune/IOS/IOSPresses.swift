@@ -121,7 +121,8 @@ public enum IOSKeyDelivery {
             return took
         }
         if let physical = key.physical {
-            return runtime.physicalInput(.key(key: physical, mods: key.mods, pressed: pressed, repeat: isRepeat),
+            return runtime.physicalInput(.key(key: physical, mods: key.mods, pressed: pressed, repeat: isRepeat,
+                                              text: pressed ? key.text : nil, consumedMods: pressed ? key.consumedMods : .none),
                                          fallbackKey: key.logical, baseChar: key.base, at: now)
         }
         guard let ev = key.logical else { return false }
@@ -152,7 +153,7 @@ public enum IOSKeyDelivery {
 ///
 /// Owns the `IOSHardwareKeyboard` machine and main-queue repeat timers. The view forwards its four
 /// `presses*` overrides to `route(_:phase:)` and passes the returned set to `super`; non-keyboard
-/// presses (remote, game controller, volume) and keys the runtime did not take are returned.
+/// presses without a navigation fallback and keys the runtime did not take are returned.
 @MainActor
 public final class IOSPressRouter {
     public enum Phase: Sendable { case began, changed, ended, cancelled }
@@ -169,7 +170,7 @@ public final class IOSPressRouter {
 
     /// Snapshot of a `UIKey` for the pure mapper.
     public static func raw(_ key: UIKey) -> IOSRawUIKey {
-        IOSRawUIKey(hidUsage: key.keyCode.rawValue, modifierFlags: key.modifierFlags.rawValue,
+        IOSRawUIKey(hidUsage: Int(key.keyCode.rawValue), modifierFlags: Int(truncatingIfNeeded: key.modifierFlags.rawValue),
                     characters: key.characters, charactersIgnoringModifiers: key.charactersIgnoringModifiers)
     }
 
@@ -178,11 +179,10 @@ public final class IOSPressRouter {
         var unhandled = Set<UIPress>()
         var any = false
         for press in presses {
-            guard let key = press.key else {
+            guard let raw = press.key.map(Self.raw) ?? IOSKeys.rawUIKey(fromPressType: Int(press.type.rawValue)) else {
                 unhandled.insert(press)
                 continue
             }
-            let raw = Self.raw(key)
             let event: IOSHardwareKeyboard.Event
             switch phase {
             case .began: event = .keyDown(raw)

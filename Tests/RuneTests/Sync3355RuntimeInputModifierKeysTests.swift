@@ -474,7 +474,7 @@ struct Sync3355RuntimeInputModifierKeysTests {
     @Test("minimal_keymap_without_vmods_falls_back_to_mod1_and_mod4")
     func minimalKeymapFallback() {
         let (m1, m3, m4) = (Self.mod1, Self.mod3, Self.mod4)
-        let minimal = XkbModMasks.resolve(XkbRawModMasks(mod1: m1, mod4: m4))
+        let minimal = XkbModMasks.resolve(XkbRawModMasks(mod1: m1, mod4: m4, mod5: 1 << 7))
         #expect(minimal == XkbResolvedModMasks.fallback)
         #expect(minimal.altActive(m1) && minimal.superActive(m4))
         #expect(!minimal.hyperActive(m3) && !minimal.metaActive(m1))

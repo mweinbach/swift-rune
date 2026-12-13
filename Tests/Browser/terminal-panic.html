@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune fatal reactor cleanup</title>
+<canvas width="2" height="2"></canvas>
+<pre id="result">Running…</pre>
+<script type="module">
+import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { wakeRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web-wake.mjs';
+
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const memory = new WebAssembly.Memory({ initial: 1 });
+const trap = new WebAssembly.RuntimeError('terminal');
+let calls = 0, errors = 0, frames = 0, app;
+const events = [];
+const key = () => canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', bubbles: true }));
+const turn = () => new Promise(resolve => requestAnimationFrame(resolve));
+addEventListener('error', e => {
+    if (e.error === trap) { ++errors; e.preventDefault(); }
+});
+canvas.addEventListener('runepanic', e => {
+    e.preventDefault();
+    events.push(e.detail);
+});
+try {
+    app = mountRuneBrowser(canvas, {exports: {
+        memory, rune_web_enable() {}, __main_void: () => 0,
+        rune_web_buffer: () => 0, rune_web_field: () => 0, rune_web_next_wake: () => Infinity,
+        rune_web_event(length) {
+            const message = JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, 0, length)));
+            if (message.kind === 'key') { ++calls; throw trap; }
+            return 0;
+        },
+        rune_web_frame() {
+            ++frames;
+            new Uint32Array(memory.buffer, 0, 6).set([2, 2, -1, -1, -1, -1]);
+            return 24;
+        },
+        rune_web_dispose() { ++calls; }
+    }}, {backend: 'cpu', resizeTo: null});
+    await app.ready;
+    key();
+    const drawn = frames;
+    if (canvas.hasAttribute('data-rune-canvas') || !canvas.hasAttribute('data-rune-panicked')) {
+        throw Error('Failed mount kept its live canvas marker or lost the diagnostic');
+    }
+    key();
+    wakeRuneBrowser(memory);
+    app.requestRedraw();
+    await turn();
+    await turn();
+    app.dispose();
+    if (events.length !== 1 || events[0].phase !== 'handler' || events[0].message !== 'terminal' ||
+        errors !== 1 || calls !== 1 || frames !== drawn) {
+        throw Error(JSON.stringify({events, errors, calls, frames, drawn}));
+    }
+    result.textContent = 'PASS fatal event trap detached inputs, released the canvas and cancelled future frames';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally {
+    app?.dispose();
+}
+</script>

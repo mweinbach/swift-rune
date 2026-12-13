@@ -101,7 +101,10 @@ public enum RuneRegister {
     /// Collects every part's items: parts ordered by `module`, each part's items in its own order.
     public static func collect<Item: Sendable>(_ parts: [RegistryPart<Item>]) -> [Item] {
         let sorted = parts.sorted { $0.module < $1.module }
-        return sorted.flatMap(\.items)
+        var collected: [Item] = []
+        collected.reserveCapacity(sorted.reduce(0) { $0 + $1.items.count })
+        for part in sorted { collected.append(contentsOf: part.items) }
+        return collected
     }
 
     /// Folds `more` into `own` by `name`: an item matching an existing entry in `own` (excluding
@@ -114,7 +117,9 @@ public enum RuneRegister {
         join: (inout Item, Item) -> Void
     ) -> [Item] {
         let last = own.last
-        var out = own.isEmpty ? [] : Array(own.dropLast())
+        var out: [Item] = []
+        out.reserveCapacity(own.count + more.count)
+        out.append(contentsOf: own.dropLast())
         for item in more {
             let itemName = name(item)
             if let idx = out.firstIndex(where: { name($0) == itemName }) {

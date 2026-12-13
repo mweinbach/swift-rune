@@ -18,8 +18,8 @@ const PROPERTYKEY titleKey = {{0xf29f85e0, 0x4ff9, 0x1068, {0xab, 0x91, 0x08, 0x
 const wchar_t *wide(const uint16_t *s) { return reinterpret_cast<const wchar_t *>(s); }
 
 // Preserve embedded quotes and trailing backslashes when Explorer launches the link.
-std::wstring quoteArgument(const wchar_t *s) {
-    std::wstring out(1, L'"');
+void appendArgument(std::wstring &out, const wchar_t *s) {
+    out.push_back(L'"');
     size_t slashes = 0;
     for (; *s; ++s) {
         if (*s == L'\\') { ++slashes; continue; }
@@ -30,7 +30,6 @@ std::wstring quoteArgument(const wchar_t *s) {
     }
     out.append(slashes * 2, L'\\');
     out.push_back(L'"');
-    return out;
 }
 
 void collectRemoved(IObjectArray *items, std::unordered_set<std::wstring> &arguments) {
@@ -54,16 +53,22 @@ struct RuneWinJumpDraft {
     ComPtr<ICustomDestinationList> list;
     ComPtr<IObjectCollection> entries;
     std::unordered_set<std::wstring> removed;
-    std::wstring program, prefix, category;
+    std::wstring program, arguments, category;
+    size_t prefixLength = 0;
+    uint64_t included = 0;
     bool tasks = true, inList = false;
 
     HRESULT append() {
         UINT count = 0;
         HRESULT hr = entries->GetCount(&count);
         if (FAILED(hr) || !count) return hr;
-        if (tasks) return list->AddUserTasks(entries.Get());
+        if (tasks) {
+            hr = list->AddUserTasks(entries.Get());
+            if (SUCCEEDED(hr)) included += count;
+            return hr;
+        }
         // A privacy policy can hide custom categories. Tasks and allowed categories still commit.
-        list->AppendCategory(category.c_str(), entries.Get());
+        if (SUCCEEDED(list->AppendCategory(category.c_str(), entries.Get()))) included += count;
         return S_OK;
     }
     HRESULT newCollection() {
@@ -86,7 +91,11 @@ int32_t rune_win_jump_begin(RuneWinJumpDraft **out, const uint16_t *lead) {
     else if (length == path.size()) hr = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     else {
         draft->program.assign(path.data(), length);
-        if (lead) draft->prefix = quoteArgument(wide(lead)) + L" ";
+        if (lead) {
+            appendArgument(draft->arguments, wide(lead));
+            draft->arguments.push_back(L' ');
+            draft->prefixLength = draft->arguments.size();
+        }
         hr = CoCreateInstance(CLSID_DestinationList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&draft->list));
     }
     if (SUCCEEDED(hr)) {
@@ -129,7 +138,11 @@ int32_t rune_win_jump_item(RuneWinJumpDraft *draft, const uint16_t *title, const
     ComPtr<IShellLinkW> link;
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link));
     if (SUCCEEDED(hr)) hr = link->SetPath(draft->program.c_str());
-    if (SUCCEEDED(hr)) hr = link->SetArguments((draft->prefix + quoteArgument(wide(arg))).c_str());
+    if (SUCCEEDED(hr)) {
+        draft->arguments.resize(draft->prefixLength);
+        appendArgument(draft->arguments, wide(arg));
+        hr = link->SetArguments(draft->arguments.c_str());
+    }
     if (SUCCEEDED(hr)) hr = link->SetIconLocation(draft->program.c_str(), 0);
     if (SUCCEEDED(hr) && *description) hr = link->SetDescription(wide(description));
     ComPtr<IPropertyStore> properties;
@@ -148,6 +161,10 @@ int32_t rune_win_jump_commit(RuneWinJumpDraft *draft) {
     if (SUCCEEDED(hr)) hr = draft->list->CommitList();
     if (SUCCEEDED(hr)) draft->inList = false;
     return hr;
+}
+
+uint64_t rune_win_jump_count(const RuneWinJumpDraft *draft) {
+    return draft->included;
 }
 
 void rune_win_jump_dispose(RuneWinJumpDraft *draft) {

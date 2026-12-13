@@ -24,6 +24,7 @@ fileprivate struct SyncPrepared {
     var aspectFit: Int?
     var trailingChildOrd: Int? = nil
     var trailingEntryIndex: Int? = nil
+    var inlineEntryIndex: Int? = nil
     /// `El.lineWidget` children laid out in their text gaps, outside the flex flow (8f48c9eb7).
     var lineWidgetEntryIndex: Int? = nil
 }
@@ -42,19 +43,51 @@ private struct TrailingEntry {
     var textAlignY: Align?
 }
 
+/// Label children participate in the text run instead of the parent's flex layout.
+private struct InlineEntry {
+    var parentIndex: Int
+    var resolved: ElResolvedText
+    var usesLiveContent: Bool = false
+    var align: TextAlign
+    var textAlignY: Align?
+    var ordinals: [Int]
+    var childFlat: [Int: Int] = [:]
+}
+
 /// A text field's `El.lineWidget` children: placed in the gaps its layout opens below visual
 /// lines (`commit/inline.rs::place_line_widgets`, 8f48c9eb7).
-private struct LineWidgetEntry {
-    var parentIndex: Int
-    var nodeId: RuneMotion.NodeId
+private final class LineWidgetEntry {
+    let parentIndex: Int
+    let nodeId: RuneMotion.NodeId
+    /// Shared by the input's measurement closure and the placement pass.
+    /// The authored element and the text cache retain the ungapped layout.
     var resolved: ElResolvedInput
+    var measuredWidth: Float?
     /// Direct child ordinal -> flat index, filled as the children are visited.
     var childFlat: [Int: Int] = [:]
+
+    init(parentIndex: Int, nodeId: RuneMotion.NodeId, resolved: ElResolvedInput) {
+        self.parentIndex = parentIndex
+        self.nodeId = nodeId
+        self.resolved = resolved
+    }
 }
 
 /// Reconciles Rune elements with the per-runtime Taffy store, retaining node styles,
 /// child lists, measurements and solved geometry across view commits.
 final class RetainedLayoutCoordinator {
+    /// Set only on an isolated FrameSnapshot pass. A secure ancestor may
+    /// contain ordinary leaves whose displayed text must remain unchanged.
+    var maskedSnapshotLeaves = Set<RuneMotion.NodeId>()
+
+    /// Initial context of an independently sized subtree. IDs and paragraph
+    /// direction must be identical to a full root-down solve.
+    struct SubtreeRoot {
+        let path: String
+        let parentFlow: Flow
+        let parentDirected: Bool
+    }
+
     struct TextLayoutRecord {
         var box: TextLayoutBox
         var isInput: Bool
@@ -62,6 +95,7 @@ final class RetainedLayoutCoordinator {
 
     final class TextLayoutCollector: @unchecked Sendable {
         var map: [RuneMotion.NodeId: TextLayoutRecord] = [:]
+        var mounted: [RuneMotion.NodeId: TextLayoutRecord]?
         var liveIds: Set<RuneMotion.NodeId> = []
         let intrinsicShapes = IntrinsicTextShapes()
     }
@@ -71,10 +105,11 @@ final class RetainedLayoutCoordinator {
         var nodeId: RuneMotion.NodeId
         var shapeKey: TextShapeKey
         var text: String {
-            !isInput && shapeKey.spans?.isEmpty == false ? "" : shapeKey.authText
+            // Paint-only spans keep the authored text in the paragraph request.
+            !isInput && paragraphs == nil && shapeKey.spans?.isEmpty == false ? "" : shapeKey.authText
         }
         var isInput: Bool
-        /// A by-paragraph field's request (`layout_text`), for a leaf no measure laid out.
+        /// A field or by-line label keeps its paragraph route even when only ink changed and measurement was skipped.
         var paragraphs: ParagraphRequest? = nil
     }
 
@@ -88,7 +123,13 @@ final class RetainedLayoutCoordinator {
     }
 
     // Supply the current pass's collector and node identity to transferred input measures.
-    private typealias Measure = (Float?, Bool, TextLayoutCollector?, RuneMotion.NodeId) -> Vec2
+    private struct TextMeasurement {
+        var size: Vec2
+        var first: Float?
+        var last: Float?
+        var textHeight: Float
+    }
+    private typealias Measure = (Float?, Bool, TextLayoutCollector?, RuneMotion.NodeId) -> TextMeasurement
     private enum MeasureBox: @unchecked Sendable {
         case label(Int32)
         case fixed(Vec2)
@@ -200,6 +241,7 @@ final class RetainedLayoutCoordinator {
         let firstLeaf: Int
         let firstOverflow: Int
         let firstLabelMeasure: Int
+        let previousLabels: (base: Int, keys: [Int: TextShapeKey])?
         let firstRecord: Int
         let virtualRoot: VirtualRowRoot?
     }
@@ -231,14 +273,39 @@ final class RetainedLayoutCoordinator {
         var parentOffset: Int?
         var slot: SlotId = SlotId()
         var contentStyle: TaffyBridge.ContentExtent.Child
+        var scrollsX: Bool
+        var clipsLinesX: Bool
         var measure: MeasureBox?
         var childOffsetStart: Int32 = 0
         var childOffsetCount: Int32 = 0
         var flow: Flow = .ltr
         var pin: DirPin = .flowing
+        var textAlignY: Align = .start
     }
 
     private var store = RuneTaffy.LayoutEngine()
+    /// Detached memo projections must not pin retired layout slots.
+    internal var liveSlotCount: Int { store.liveCount }
+    var supportsSubtreeLayout: Bool { store.supportsSubtreeLayout }
+
+    /// Counters cover every solve in a commit (including size fitting,
+    /// placement retries and changing row heights). Node count itself is the
+    /// size of the applied tree, independent of the number of trials.
+    struct LayoutWork {
+        var solverVisits = 0
+        var placedNodes = 0
+        var textVisitedNodes = 0
+        var kind: String?
+
+        mutating func append(_ other: Self) {
+            solverVisits += other.solverVisits
+            placedNodes += other.placedNodes
+            textVisitedNodes += other.textVisitedNodes
+        }
+    }
+    var work = LayoutWork()
+    let boundary = RemountBoundaryCache()
+    var liveSizes: [LiveSizeSlot: LiveSizeSample] = [:]
     private var memoSpans: [ObjectIdentifier: MemoSpan] = [:]
     private var memoEnvironment: MemoEnvironment?
     private var lastMemoLayout: LayoutEngine.ResultNode?
@@ -248,6 +315,7 @@ final class RetainedLayoutCoordinator {
     private(set) var reusedVirtualRowRootCount = 0
     private var lastViewport: Vec2 = Vec2(-1, -1)
     private var lastFitHeight: Bool = false
+    private var lastFitWidth: Bool = false
 
     // Reusable scratch buffers across commits (trimmed on sparse shrink so swap memory stays tight).
     private var spareFlat: [PreparedNode] = []
@@ -260,13 +328,236 @@ final class RetainedLayoutCoordinator {
     private var spareMemoRecords: [MemoRecord] = []
     private var spareGeometryRuns: [(range: Range<Int>, cache: MemoGeometry)] = []
     private var spareSolved: [(RuneTaffy.Layout, LayoutEngine.ResultNode)] = []
+    // Track writes separately from displayed bytes. An instant write of the
+    // same label is a command to finish the current frame animation.
+    var liveTextModes: [RuneMotion.NodeId: (source: ObjectIdentifier, revision: UInt64)] = [:]
+
+    /// The retained Taffy tree already owns the layout. Keep its compact
+    /// measurement inputs only while this window has live layout bindings.
+    /// The next ordinary solve replaces the entire index, including slots
+    /// that Taffy has compacted and nodes currently playing an exit.
+    private struct LiveDimension {
+        let index: Int
+        let style: RuneTaffy.TaffyStyle
+        let fit: Int?
+        let parentRow: Bool
+    }
+
+    private struct LiveLabel {
+        let index: Int
+        let direction: TextFlow?
+        let source: ObjectIdentifier
+        var text: String
+    }
+
+    private final class LiveLayoutIndex {
+        var nodes: [PreparedNode] = []
+        var children: [Int] = []
+        var labels: [LabelMeasure] = []
+        var leaves: [TextLeafFallback] = []
+        var overflow: [OverflowLeaf] = []
+        var inline: [InlineEntry] = []
+        var trailing: [TrailingEntry] = []
+        var trailingSizes: TrailingChildSizesBox?
+        var dimensions: [LiveDimension] = []
+        var texts: [LiveLabel] = []
+        var fits: [(ratio: Float, raw: RuneTaffy.TaffyStyle)] = []
+        var fitOrder: [(index: Int, fit: Int)] = []
+        var anchors: [Int: RuneTaffy.TaffyStyle] = [:]
+        var ids: Set<RuneMotion.NodeId> = []
+        var limits: OverlaySizingConfig?
+        var intrinsicRoot: RuneTaffy.TaffyStyle?
+        var mirrored = false
+        var armed = false
+        var allowsTextSubtree = false
+        var textDependencies: [Int] = []
+        var textSubtree: Range<Int>?
+        var bytes: Int {
+            func bytes<T>(_ values: borrowing [T]) -> Int { values.capacity * MemoryLayout<T>.stride }
+            return bytes(nodes) + bytes(children) + bytes(labels) + bytes(leaves)
+                + bytes(overflow) + bytes(inline) + bytes(trailing) + bytes(dimensions) + bytes(texts)
+                + bytes(fits) + bytes(fitOrder) + bytes(textDependencies) + ids.capacity * MemoryLayout<RuneMotion.NodeId>.stride
+                + anchors.capacity * MemoryLayout<(Int, RuneTaffy.TaffyStyle)>.stride
+        }
+    }
+
+    private var liveIndex: LiveLayoutIndex?
+    // The generic label payload lives only across a synchronous invocation
+    // of tryRelayoutPass. A failed or skipped invocation must also clear it.
+    private var livePatch: Any?
+    private(set) var indexedLiveSolves: UInt64 = 0
+    private(set) var indexedLivePatches: Int = 0
+    private(set) var indexedLiveReflows: Int = 0
+    private(set) var lastIndexedTextSubtree: Range<Int>?
+    var indexedLiveBytes: Int { liveIndex?.bytes ?? 0 }
+
+    func armLiveIndex<State>(in runtime: Runtime<State>) {
+        guard let index = liveIndex, !index.armed else { return }
+        guard index.nodes.count == runtime.flatNodes.count, !boundary.admitted else {
+            liveIndex = nil
+            return
+        }
+        var dimensions = 0, labels = 0
+        for i in runtime.layoutObservers.liveSources {
+            let el = runtime.flatNodes[i].el
+            if el.hasLiveSize { dimensions += 1 }
+            if el._cold?.liveTextLayout?.reflow == true { labels += 1 }
+        }
+        // A retained memo can supply a live leaf without calling syncPrepare.
+        // Never patch an incomplete index.
+        guard dimensions == index.dimensions.count, labels == index.texts.count,
+              index.nodes.indices.allSatisfy({ index.nodes[$0].runtimeId == runtime.flatNodes[$0].nodeId })
+        else { liveIndex = nil; return }
+        // A fitted box or dependent overlay locks its own branch, not
+        // every unrelated label in the window. Capture the endpoints once
+        // per mount so a reflow doesn't rescan the surrounding tree.
+        index.allowsTextSubtree = store.supportsSubtreeLayout && !index.texts.isEmpty
+            && index.dimensions.isEmpty && index.trailing.isEmpty
+            && index.inline.isEmpty && index.limits == nil
+        if index.allowsTextSubtree {
+            let nodes = runtime.flatNodes
+            for i in nodes.indices {
+                let el = nodes[i].el
+                if el.portalMeta != nil { index.allowsTextSubtree = false; break }
+                if el.layout.aspectFit != nil { index.textDependencies.append(i) }
+                if el._cold?.spanYOfKey != nil {
+                    index.textDependencies.append(i)
+                    if let target = Runtime<State>.verticalSpanTarget(i, nodes: nodes) {
+                        index.textDependencies.append(target.target)
+                    }
+                }
+                if let anchor = el.anchor {
+                    index.textDependencies.append(i)
+                    if !anchor.backdrop || anchor.fit,
+                       let target = runtime.anchorPaintOrder.targets[nodes[i].nodeId] {
+                        index.textDependencies.append(target)
+                    }
+                    if let key = anchor.boundaryKey {
+                        let end = runtime.retainedSubtreeEnd(i)
+                        if let target = nodes.indices.first(where: {
+                            ($0 < i || $0 >= end) && matchesAuthoredKey(nodes[$0].key, key)
+                        }) {
+                            index.textDependencies.append(target)
+                        }
+                    }
+                }
+            }
+        }
+        index.armed = true
+    }
+
+    /// In a preorder tree the first and last dirty leaves identify the
+    /// smallest common enclosing range. A definite ancestor of that range
+    /// can retain its external position, size and the surrounding solve.
+    private func textSubtree<State>(
+        in runtime: Runtime<State>, changed: [Int: El<State>]
+    ) -> Range<Int>? {
+        guard let first = changed.keys.min(), let last = changed.keys.max() else { return nil }
+        var current = runtime.flatNodes[first].ancestorIndex
+        while let i = current, i > 0 {
+            let node = runtime.flatNodes[i]
+            if runtime.independentReflowAncestor(i), node.el.layout.scrollbarWidth == 0 {
+                let end = runtime.retainedSubtreeEnd(i)
+                if end > last {
+                    let range = i..<end
+                    guard liveIndex?.textDependencies.contains(where: range.contains) != true else { return nil }
+                    return range
+                }
+            }
+            current = node.ancestorIndex
+        }
+        return nil
+    }
+
+    func prepareLivePatch<State>(in runtime: Runtime<State>) {
+        livePatch = nil
+        guard let index = liveIndex, index.armed, !boundary.admitted,
+              index.nodes.count == runtime.flatNodes.count,
+              !runtime.pendingResizeRelayout, runtime.frozenSelectionTexts.isEmpty else { return }
+        var changed: [Int: El<State>] = [:]
+        for slot in index.texts {
+            let node = runtime.flatNodes[slot.index]
+            guard node.nodeId == index.nodes[slot.index].runtimeId,
+                  let source = node.el.liveText, ObjectIdentifier(source) == slot.source else { return }
+            if !source.get().utf8.elementsEqual(slot.text.utf8) { changed[slot.index] = node.el }
+        }
+        for slot in index.dimensions {
+            guard runtime.flatNodes[slot.index].nodeId == index.nodes[slot.index].runtimeId else { return }
+        }
+        index.textSubtree = index.allowsTextSubtree ? textSubtree(in: runtime, changed: changed) : nil
+        livePatch = changed
+    }
+
+    func discardLivePatch() { livePatch = nil }
+
+    func rejectLiveIndex() {
+        livePatch = nil
+        liveIndex = nil
+    }
+
+    /// The bounded solver has its own slot namespace. Follow authored child
+    /// indices in the outer tree, including through a keyed root. Never copy
+    /// slot IDs from the subtree into the full store.
+    func applyBoundaryBaselines(_ values: [Float?], at path: [Int]) {
+        guard var slot = boundary.rootSlot, !values.isEmpty else { return }
+        var changed = false
+        for depth in 0...path.count {
+            let index = path.count - depth
+            if index < values.count, store.firstBaseline(slot) != values[index] {
+                store.setFirstBaseline(slot, values[index])
+                changed = true
+            }
+            guard depth < path.count else { break }
+            var children = store.childIds(slot)
+            for _ in 0..<path[depth] { _ = children.next() }
+            guard let next = children.next() else { break }
+            slot = SlotId.from(next)
+        }
+        if changed {
+            lastMemoLayout = nil
+            // Per-span box checks omit baselines. Invalidate the solved
+            // geometry only, retaining the cached styles and measurements.
+            for span in memoSpans.values { span.geometry?.result = nil }
+        }
+    }
 
     var storageStats: RuneTaffy.StorageStats {
         store.storageStats()
     }
 
+    var estimatedStorageBytes: Int {
+        func bytes<T>(_ buffer: borrowing [T]) -> Int { buffer.capacity * MemoryLayout<T>.stride }
+        var size = storageStats.totalRetainedBytes
+        size += bytes(spareFlat) + bytes(spareFlatChildOffsets) + bytes(spareVisitChildOffsets)
+        size += bytes(sparePendingStyles) + bytes(spareLabelMeasures) + bytes(spareNonSecretLeaves)
+        size += bytes(spareOverflowLeaves) + bytes(spareMemoRecords) + bytes(spareGeometryRuns) + bytes(spareSolved)
+        size += indexedLiveBytes
+        return size
+    }
+
+    /// Memo spans keep stable slot identities. Reclaim capacity in place so a
+    /// post-rest commit can continue to reuse mounted spans and measurement keys.
+    func trim(idleRest: Bool) {
+        store.trimInPlace(idleRest: idleRest)
+        if idleRest {
+            rejectLiveIndex()
+            spareFlat = []
+            spareFlatChildOffsets = []
+            spareVisitChildOffsets = []
+            sparePendingStyles = []
+            spareLabelMeasures = []
+            spareNonSecretLeaves = []
+            spareOverflowLeaves = []
+            spareMemoRecords = []
+            spareGeometryRuns = []
+            spareSolved = []
+        }
+    }
+
     /// Drops retained memo spans and forces a full Taffy re-solve on the next commit (hot reload).
     func invalidateForHotReload() {
+        rejectLiveIndex()
+        liveTextModes.removeAll()
         memoSpans.removeAll(keepingCapacity: true)
         lastMemoLayout = nil
         store.markAllDirty()
@@ -308,9 +599,14 @@ final class RetainedLayoutCoordinator {
         viewport: Vec2,
         pixelScale: Float,
         textSystem: TextSystem,
+        sampleLiveScalar: ((LiveSource) -> Float)? = nil,
+        anchorBounds: SIMD4<Float>? = nil,
         fitHeight: Bool = false,
+        fitWidth: Bool = false,
+        overlayLimits: OverlaySizingConfig? = nil,
         textLayouts: TextLayoutCollector? = nil,
         virtualRows: [String: [String: Runtime<State>.CachedVirtualRow]] = [:],
+        subtree: SubtreeRoot? = nil,
         onLiveIdsReady: ((Set<RuneMotion.NodeId>) -> Void)? = nil
     ) -> LayoutEngine.ResultNode {
         var flat: [PreparedNode] = []
@@ -335,7 +631,16 @@ final class RetainedLayoutCoordinator {
         swap(&geometryRuns, &spareGeometryRuns)
         swap(&solved, &spareSolved)
 
+        var indexForNextFrame: LiveLayoutIndex?
         defer {
+            if let retained = indexForNextFrame {
+                swap(&retained.nodes, &flat)
+                swap(&retained.children, &flatChildOffsets)
+                swap(&retained.labels, &labelMeasures)
+                swap(&retained.leaves, &nonSecretLeaves)
+                swap(&retained.overflow, &overflowLeaves)
+            }
+            liveIndex = indexForNextFrame
             let flatCount = flat.count
             let childCount = flatChildOffsets.count
             let labelCount = labelMeasures.count
@@ -371,40 +676,53 @@ final class RetainedLayoutCoordinator {
         var anchorStyles: [Int: RuneTaffy.TaffyStyle] = [:]
         let fEpoch = textSystem.currentFontEpoch
         let langTag = textSystem.language
-        let storeRootPath = "/0"
-        let keyedRootPath = rootEl.storageKeyId.map { "/@\($0)" }
+        let storeRootPath = subtree?.path ?? "/0"
+        let keyedRootPath = subtree == nil ? rootEl.storageKeyId.map { "/@\($0)" } : nil
 
         let storeRootId = RuneMotion.NodeId.hash(storeRootPath)
         let runtimeRootId = keyedRootPath.map(RuneMotion.NodeId.hash) ?? storeRootId
 
-        if lastViewport != viewport || lastFitHeight != fitHeight {
+        if lastViewport != viewport || lastFitHeight != fitHeight || lastFitWidth != fitWidth {
+            rejectLiveIndex()
             lastMemoLayout = nil
             lastViewport = viewport
             lastFitHeight = fitHeight
+            lastFitWidth = fitWidth
             store.markAllDirty()
         }
-
-        store.beginCommit()
 
         let scale = pixelScale
         let environment = MemoEnvironment(textSystem: ObjectIdentifier(textSystem), fontEpoch: fEpoch,
             language: langTag, smoothing: textSystem.smoothing, scale: scale, collectsText: textLayouts != nil)
         if memoEnvironment != environment {
+            rejectLiveIndex()
             if memoEnvironment != nil { store.markAllDirty() }
             lastMemoLayout = nil
             memoEnvironment = environment
             memoSpans.removeAll(keepingCapacity: true)
         }
+        let liveLabels = livePatch as? [Int: El<State>]
+        let patch = liveLabels != nil && liveIndex?.limits == overlayLimits
+            && subtree == nil && onLiveIdsReady != nil ? liveIndex : nil
+        livePatch = nil
+        liveIndex = nil
+        lastIndexedTextSubtree = nil
+        if patch == nil { store.beginCommit() }
+        var liveDimensions: [LiveDimension] = []
+        var liveTexts: [LiveLabel] = []
+        var canIndex = subtree == nil && onLiveIdsReady != nil && textLayouts != nil
         var nextMemoSpans: [ObjectIdentifier: MemoSpan] = [:]
         if !memoSpans.isEmpty { nextMemoSpans.reserveCapacity(memoSpans.count) }
         var recordingMemo = false
+        var memoLabels: (base: Int, keys: [Int: TextShapeKey])?
         reusedMemoNodeCount = 0
         reusedVirtualRowRootCount = 0
         reusedMemoGeometry = false
         var geometryChanged = false
         var hasMirroredFlow = false
-        let trailingSizes = TrailingChildSizesBox()
+        let trailingSizes = patch?.trailingSizes ?? TrailingChildSizesBox()
         var trailingEntries: [TrailingEntry] = []
+        var inlineEntries: [InlineEntry] = []
         var lineWidgetEntries: [LineWidgetEntry] = []
         var trailingOverrideRects: [Int: MotionRect] = [:]
 
@@ -451,8 +769,18 @@ final class RetainedLayoutCoordinator {
         }
 
         func makeMeasure(el: borrowing El<State>, nodeId: RuneMotion.NodeId, flatIndex: Int, forcedTextFlow: TextFlow?, nodeFlow: Flow) -> (box: MeasureBox?, hash: UInt64?, redacted: Bool, trailingResolved: ElResolvedText?) {
+            if !maskedSnapshotLeaves.isEmpty, maskedSnapshotLeaves.contains(nodeId) {
+                // As in layout_masked_secure_snapshot, no authored spans, byte
+                // ranges, paragraph breaks, line widgets or wrapping survive.
+                let text = textSystem.shapeSecureSnapshot(
+                    mask: TextSystem.secureSnapshotMask, style: el.textStyle, pixelScale: scale
+                )
+                let measurement = TextMeasurement(size: text.size, first: text.lineBaselinesPx.first,
+                    last: text.lineBaselinesPx.last, textHeight: text.size.y)
+                return (.content { _, _, _, _ in measurement }, 0, true, nil)
+            }
             let trailingSpec = el.trailingLastLineSpec
-            guard el.children.isEmpty || trailingSpec != nil || (el.hasEditLens && el.hasLineWidgets) else { return (nil, nil, false, nil) }
+            guard el.children.isEmpty || trailingSpec != nil || el._cold?.inlineBoxes != nil || (el.hasEditLens && el.hasLineWidgets) else { return (nil, nil, false, nil) }
             if el.hasEditLens, let editLens = el.handlers.editLens {
                 let rawEdit = editLens.get(state)
                 let resolved = ElDisplayResolver.resolveInput(
@@ -460,6 +788,14 @@ final class RetainedLayoutCoordinator {
                     edit: rawEdit,
                     fallbackDirection: forcedTextFlow
                 )
+                let widgetEntry: LineWidgetEntry?
+                if el.hasLineWidgets {
+                    let entry = LineWidgetEntry(parentIndex: flatIndex, nodeId: nodeId, resolved: resolved)
+                    lineWidgetEntries.append(entry)
+                    widgetEntry = entry
+                } else {
+                    widgetEntry = nil
+                }
                 let measureStr = resolved.renderedString.isEmpty ? " " : resolved.renderedString
                 // A wrapped field of more than one paragraph lays out by paragraph (`layout_text`);
                 // one with line widgets lays out whole so its gaps open in one layout.
@@ -496,6 +832,7 @@ final class RetainedLayoutCoordinator {
                     hashTextGeometry(&hasher, key: fieldKey, text: measureStr, spans: resolved.spans,
                                      pills: resolved.pills, style: resolved.style)
                 }
+                hasher.combine(el._cold?.textAlignY ?? .start)
                 hasher.combine(resolved.isSingleLine)
                 hasher.combine(rawEdit.multiline)
                 hasher.combine(LineWidgetLayout.mixShapeKey(0, resolved.lineWidgets))
@@ -514,7 +851,7 @@ final class RetainedLayoutCoordinator {
                         emitGlyphs: false,
                         keep: keep,
                         countAsRebreak: (textLayouts != nil) && isRealLayout,
-                        request: paragraphs, forMeasurement: true
+                        request: paragraphs, forMeasurement: true, maskedDisplay: resolved.maskedDisplay && !resolved.showingPlaceholder
                     )
                     if !resolved.isSecure, isRealLayout, let collector = textLayouts {
                         collector.map[nodeId] = TextLayoutRecord(box: box, isInput: true)
@@ -526,14 +863,15 @@ final class RetainedLayoutCoordinator {
                         exact: resolved.style.exactLines
                     )
                     // `El.lineWidget` gaps add their height (`ParagraphLayout::line_widgets`).
-                    let textH = resolved.lineWidgets.isEmpty
-                        ? box.shaped.size.y
-                        : box.shaped.withLineWidgetGaps(resolved.lineWidgets, scale: scale).shaped.size.y
-                    return Vec2(box.shaped.size.x, max(textH, lineH))
+                    let runs = widgetEntry?.resolved.lineWidgets ?? []
+                    let shaped = runs.isEmpty ? box.shaped : box.shaped.withLineWidgetGaps(runs, scale: scale).shaped
+                    return TextMeasurement(size: Vec2(shaped.size.x, max(shaped.size.y, lineH)),
+                                           first: shaped.lineBaselinesPx.first,
+                                           last: shaped.lineBaselinesPx.last, textHeight: shaped.size.y)
                 }
                 return (.content(fn), resolved.isSecure ? 0 : h, resolved.isSecure, nil)
             } else if el.richSpans != nil || el.liveText != nil || el.plainText != nil || el.advanceInRun != nil {
-                let rawTxt = el.liveText?.get() ?? el.plainText
+                let rawTxt = el.liveMeasurementText
                 let resolved = ElDisplayResolver.resolveText(
                     el: el,
                     rawText: rawTxt,
@@ -547,14 +885,23 @@ final class RetainedLayoutCoordinator {
                 } else {
                     shapeText = resolved.displayedText
                 }
-                let isClampedOrEllipsis = resolved.style.maxLines > 0 || resolved.style.wrap == .ellipsis
+                let isClampedOrEllipsis = (resolved.style.maxLines > 0 && !resolved.style.usesColumns)
+                    || resolved.style.wrap == .ellipsis
                 if textLayouts != nil, !resolved.isSecure, resolved.advanceRun == nil,
                    !shapeText.isEmpty, resolved.truncateFade || isClampedOrEllipsis {
                     overflowLeaves.append((flatIndex, nodeId, resolved))
                 }
+                let byLineReq = el.isByLine ? Runtime<State>.staticByLineParagraphRequest(
+                    nodeId: nodeId, el: el, style: resolved.style, spans: resolved.spans, pills: resolved.pills
+                ) : nil
                 let labelKey: TextShapeKey?
                 if !resolved.isSecure, !shapeText.isEmpty, !resolved.truncateFade, resolved.advanceRun == nil, !isClampedOrEllipsis, textLayouts != nil {
-                    let sKey = TextShapeKey(
+                    let stored = el._cold?.memoLabelKey ?? memoLabels.flatMap { $0.keys[flatIndex - $0.base] }
+                    let sKey = stored?.rebound(
+                        text: shapeText, style: resolved.style, spans: resolved.spans, pills: resolved.pills,
+                        scale: scale, epoch: fEpoch, language: langTag, pretty: resolved.pretty,
+                        smoothing: textSystem.smoothing
+                    ) ?? TextShapeKey(
                         authText: shapeText,
                         spans: resolved.spans,
                         pills: resolved.pills,
@@ -570,7 +917,8 @@ final class RetainedLayoutCoordinator {
                         index: flatIndex,
                         nodeId: nodeId,
                         shapeKey: sKey,
-                        isInput: false
+                        isInput: false,
+                        paragraphs: trailingSpec == nil ? byLineReq : nil
                     ))
                     labelKey = sKey
                 } else {
@@ -586,8 +934,11 @@ final class RetainedLayoutCoordinator {
                         hasher.combine(adv.byteOffset)
                     }
                 }
+                hasher.combine(el._cold?.textAlignY ?? .start)
                 hasher.combine(el.isRevealed)
                 hasher.combine(el.isByLine)
+                let textPath = el.textPathSpec
+                if let textPath { hasher.combine(textPath.hashBits() ^ 0x7465_7874_7061_7468) }
                 hasher.combine(resolved.truncateFade)
                 hasher.combine(resolved.pretty)
                 if let tr = trailingSpec {
@@ -596,17 +947,34 @@ final class RetainedLayoutCoordinator {
                 }
                 let h = UInt64(bitPattern: Int64(hasher.finalize()))
                 let keep: TextKeep = resolved.isSecure ? .secret : .cached
+                if let textPath {
+                    // A view box or path bounds determine intrinsic size. The
+                    // line itself is shaped once, unconstrained and unwrapped.
+                    let intrinsic = textPath.intrinsicSize(resolved.style)
+                    let fn: Measure = { _, realLayout, layouts, id in
+                        if realLayout, !resolved.isSecure, let layouts {
+                            let box = textSystem.layoutKeyed(
+                                retaining: labelKey, intrinsicShapes: nil,
+                                text: resolved.spans?.isEmpty == false ? "" : resolved.displayedText,
+                                spans: resolved.spans, pills: resolved.pills, style: resolved.style,
+                                maxWidth: nil, pixelScale: scale, emitGlyphs: false, keep: keep,
+                                countAsRebreak: true, pretty: resolved.pretty, forMeasurement: true,
+                                maskedDisplay: resolved.maskedDisplay
+                            )
+                            layouts.map[id] = TextLayoutRecord(box: box, isInput: false)
+                        }
+                        return TextMeasurement(size: intrinsic, first: nil, last: nil, textHeight: intrinsic.y)
+                    }
+                    return (.content(fn), resolved.isSecure ? 0 : h, resolved.isSecure, nil)
+                }
                 let widthIndependent = labelKey != nil && resolved.style.wrap == .noWrap && trailingSpec == nil
-                let byLineReq = el.isByLine ? Runtime<State>.staticByLineParagraphRequest(
-                    nodeId: nodeId, el: el, style: resolved.style, spans: resolved.spans, pills: resolved.pills
-                ) : nil
                 if let tr = trailingSpec {
                     // Trailing-last-line labels also size around their trailing child, so they keep
                     // a dedicated closure measure instead of the flat label path.
                     let fn: Measure = { maxW, isRealLayout, textLayouts, nodeId in
                         let wrapW = (resolved.style.wrap == .noWrap && resolved.style.maxLines == 0)
                             ? nil
-                            : TextBoxGeometry.wrapWidth(maxW, scale: scale)
+                            : resolved.style.layoutWrapWidth(maxW, scale: scale)
                         let shaped: ShapedText
                         if resolved.truncateFade || resolved.advanceRun != nil || isClampedOrEllipsis {
                             shaped = resolved.shape(using: textSystem, maxWidth: wrapW, pixelScale: scale, emitGlyphs: false)
@@ -624,7 +992,7 @@ final class RetainedLayoutCoordinator {
                                 emitGlyphs: false,
                                 keep: keep,
                                 countAsRebreak: (textLayouts != nil) && isRealLayout,
-                                pretty: resolved.pretty, forMeasurement: true
+                                pretty: resolved.pretty, forMeasurement: true, maskedDisplay: resolved.maskedDisplay
                             )
                             if !resolved.isSecure, isRealLayout, let collector = textLayouts {
                                 collector.map[nodeId] = TextLayoutRecord(box: box, isInput: false)
@@ -646,7 +1014,9 @@ final class RetainedLayoutCoordinator {
                         if isClampedOrEllipsis, let mw = maxW, mw.isFinite {
                             outW = min(outW, max(0, mw))
                         }
-                        return Vec2(outW, tp.totalHeight)
+                        return TextMeasurement(size: Vec2(outW, tp.totalHeight),
+                                               first: shaped.lineBaselinesPx.first,
+                                               last: shaped.lineBaselinesPx.last, textHeight: shaped.size.y)
                     }
                     return (.content(fn), resolved.isSecure ? 0 : h, resolved.isSecure, resolved)
                 }
@@ -658,7 +1028,7 @@ final class RetainedLayoutCoordinator {
                     isClampedOrEllipsis: isClampedOrEllipsis,
                     widthIndependent: widthIndependent
                 ))
-                return (.label(labelIdx), resolved.isSecure ? 0 : h, resolved.isSecure, nil)
+                return (.label(labelIdx), resolved.isSecure ? 0 : h, resolved.isSecure, el._cold?.inlineBoxes == nil ? nil : resolved)
             } else if let (_, iconSize) = el.iconPayload {
                 var hasher = Hasher()
                 hasher.combine(4)
@@ -691,14 +1061,17 @@ final class RetainedLayoutCoordinator {
             siblingKeysSeen: inout [String: Int]
         ) -> SyncPrepared {
             let pin: DirPin = (el.isUnmirrored || el.anchor != nil) ? .physical : .flowing
-            let effectiveParentFlow: Flow = el.isUnmirrored ? .ltr : (parent?.nodeFlow ?? .ltr)
+            let portal = el.portalMeta
+            let effectiveParentFlow: Flow = el.isUnmirrored ? .ltr :
+                (portal?.ownerDirected == true ? portal!.ownerFlow : (parent?.nodeFlow ?? subtree?.parentFlow ?? .ltr))
             let (nodeFlow, _) = stepDirection(parent: effectiveParentFlow, el: el, state: state)
             if nodeFlow == .rtl { hasMirroredFlow = true }
-            let nodeDirected = (el.explicitDir != nil) || el.isUnmirrored || (parent?.nodeDirected == true)
+            let nodeDirected = (el.explicitDir != nil) || el.isUnmirrored || portal?.ownerDirected == true ||
+                (parent?.nodeDirected ?? subtree?.parentDirected ?? false)
             let forcedTextFlow: TextFlow? = (nodeDirected && !el.textDirByParagraph) ? nodeFlow.textFlow : nil
             let rawKey = el.storageKeyId
             let dupCount: Int
-            if let rawK = rawKey {
+            if let rawK = rawKey, portal == nil {
                 if siblingCount > 1 {
                     let count = siblingKeysSeen[rawK, default: 0]
                     siblingKeysSeen[rawK] = count + 1
@@ -710,14 +1083,16 @@ final class RetainedLayoutCoordinator {
                 dupCount = 0
             }
             let storePathId: RuneMotion.NodeId
-            if let parent {
+            if let portal {
+                storePathId = RuneMotion.NodeId.hash(portal.path(rawKey))
+            } else if let parent {
                 storePathId = rawKey.map { parent.storePathId.child(key: $0, dup: dupCount) }
                     ?? parent.storePathId.child(index: siblingIndex)
             } else {
                 storePathId = storeRootId
             }
             let runtimePathId: RuneMotion.NodeId
-            if keyedRootPath == nil {
+            if keyedRootPath == nil || portal != nil {
                 runtimePathId = storePathId
             } else if let parent {
                 runtimePathId = rawKey.map { parent.runtimePathId.child(key: $0, dup: dupCount) }
@@ -727,7 +1102,7 @@ final class RetainedLayoutCoordinator {
             }
             // Screen travel overrides this node's identity only. Children still derive
             // their stable IDs from the authored parent path.
-            let screenId: RuneMotion.NodeId? = el.layoutAnim?.travel == .screen
+            let screenId: RuneMotion.NodeId? = portal == nil && el.layoutAnim?.travel == .screen
                 ? rawKey.map { RuneMotion.NodeId.screenKey($0, dup: dupCount) }
                 : nil
             let keyHash = (screenId ?? storePathId).rawValue
@@ -737,12 +1112,13 @@ final class RetainedLayoutCoordinator {
             }
 
             var style = el.layout
+            if el._cold?.liveBindings != nil { applyLiveSize(of: el, to: &style, id: runtimeNodeId, sampleLiveScalar: sampleLiveScalar) }
             if parent == nil {
-                if style.width == .auto {
-                    style.width = .points(viewport.x)
-                }
-                if !fitHeight && style.height == .auto {
-                    style.height = .points(viewport.y)
+                if let overlayLimits {
+                    overlayLimits.applyRootSizing(&style, viewport: viewport)
+                } else {
+                    if !fitWidth && style.width == .auto { style.width = .points(viewport.x) }
+                    if !fitHeight && style.height == .auto { style.height = .points(viewport.y) }
                 }
             }
             let pictureRatioToMeasure = Self.configurePicture(el.pixelsPayload, style: &style)
@@ -825,9 +1201,12 @@ final class RetainedLayoutCoordinator {
                 screenIdentity: screenId != nil,
                 parentOffset: parent.map { $0.myIndex - myIndex },
                 contentStyle: TaffyBridge.ContentExtent.Child(effectiveTaffy),
+                scrollsX: hasScrollX,
+                clipsLinesX: (style.clipOverflow || el.clipFade != nil) && el.childClipAxes != .y,
                 measure: nil,
                 flow: nodeFlow,
-                pin: pin
+                pin: pin,
+                textAlignY: el._cold?.textAlignY ?? .start
             ))
 
             let fit = ratio.map { ratio in
@@ -841,10 +1220,39 @@ final class RetainedLayoutCoordinator {
                 var measured = copy el
                 measured.textStyle.byParagraphStart = nodeFlow.textFlow
                 measurement = makeMeasure(el: measured, nodeId: runtimeNodeId, flatIndex: myIndex, forcedTextFlow: forcedTextFlow, nodeFlow: nodeFlow)
+            } else if el.needsTextIsolates {
+                // Painting and hit testing use the flat element's directional
+                // markers. Retain layout in that same UTF-8 coordinate space.
+                let measured = el.applyingIsolates()
+                measurement = makeMeasure(el: measured, nodeId: runtimeNodeId, flatIndex: myIndex, forcedTextFlow: forcedTextFlow, nodeFlow: nodeFlow)
             } else {
                 measurement = makeMeasure(el: el, nodeId: runtimeNodeId, flatIndex: myIndex, forcedTextFlow: forcedTextFlow, nodeFlow: nodeFlow)
             }
             let (measureBox, measureHash, isRedacted, trailingResolved) = measurement
+            if canIndex {
+                if isRedacted || el.hasEditLens || el.pixelsPayload != nil {
+                    // Do not keep an input measure, secure text or a mutable image
+                    // aspect in a reusable patch. The ordinary solve rebinds them.
+                    canIndex = false
+                } else {
+                    if el.hasLiveSize {
+                        if el.outsideListDiscFont != nil || (parent == nil && overlayLimits != nil) {
+                            canIndex = false
+                        } else {
+                            liveDimensions.append(LiveDimension(index: myIndex, style: rawTaffy,
+                                fit: fit, parentRow: parent?.isRow == true))
+                        }
+                    }
+                    if el._cold?.liveTextLayout?.reflow == true, let source = el.liveText {
+                        if case .label = measureBox, el._cold?.inlineBoxes == nil {
+                            liveTexts.append(LiveLabel(index: myIndex, direction: forcedTextFlow,
+                                source: ObjectIdentifier(source), text: el.liveMeasurementText ?? ""))
+                        } else {
+                            canIndex = false
+                        }
+                    }
+                }
+            }
             flat[myIndex].measure = measureBox ?? pictureRatioToMeasure.map(MeasureBox.picture)
 
             var trailingChildOrd: Int? = nil
@@ -862,15 +1270,20 @@ final class RetainedLayoutCoordinator {
                     textAlignY: el._cold?.textAlignY
                 ))
             }
-            var lineWidgetEntryIndex: Int? = nil
-            if el.hasEditLens, el.hasLineWidgets, let editLens = el.handlers.editLens {
-                lineWidgetEntryIndex = lineWidgetEntries.count
-                lineWidgetEntries.append(LineWidgetEntry(
-                    parentIndex: myIndex,
-                    nodeId: runtimeNodeId,
-                    resolved: ElDisplayResolver.resolveInput(el: el, edit: editLens.get(state), fallbackDirection: forcedTextFlow)
-                ))
+            var inlineEntryIndex: Int? = nil
+            if let resolved = trailingResolved, el._cold?.inlineBoxes != nil {
+                let live = el.liveText?.get()
+                if live != nil { canIndex = false }
+                let placement = live.map { value in
+                    ElDisplayResolver.resolveText(el: el, rawText: value, isSecure: el.isSecure,
+                        fallbackDirection: forcedTextFlow)
+                } ?? resolved
+                inlineEntryIndex = inlineEntries.count
+                inlineEntries.append(InlineEntry(parentIndex: myIndex, resolved: placement, usesLiveContent: live != nil,
+                    align: el.textStyle.align, textAlignY: el._cold?.textAlignY, ordinals: el.inlineChildIndices))
             }
+            let lineWidgetEntryIndex = lineWidgetEntries.last?.parentIndex == myIndex
+                ? lineWidgetEntries.count - 1 : nil
 
             return SyncPrepared(
                 myIndex: myIndex,
@@ -887,6 +1300,7 @@ final class RetainedLayoutCoordinator {
                 aspectFit: fit,
                 trailingChildOrd: trailingChildOrd,
                 trailingEntryIndex: trailingEntryIndex,
+                inlineEntryIndex: inlineEntryIndex,
                 lineWidgetEntryIndex: lineWidgetEntryIndex
             )
         }
@@ -1194,7 +1608,11 @@ final class RetainedLayoutCoordinator {
             let firstRecord = memoRecords.count
             let identity = el.memoLayoutChildren
             let memoKey = identity.flatMap { memo -> ObjectIdentifier? in
-                guard memo.traits.isDisjoint(with: [.mutableLayout, .virtual, .growth]),
+                // Inline and trailing children are placed after the text has
+                // broken. Replaying a flex span skips the ordinal-to-child
+                // bindings required by the post-layout placement pass.
+                guard p.inlineEntryIndex == nil, p.trailingEntryIndex == nil, p.lineWidgetEntryIndex == nil,
+                      memo.traits.isDisjoint(with: [.mutableLayout, .virtual, .growth]),
                       memo.matches(el.children) else { return nil }
                 return ObjectIdentifier(memo)
             }
@@ -1229,7 +1647,8 @@ final class RetainedLayoutCoordinator {
             if memoKey != nil, let identity {
                 mark = MemoMark(identity: identity, wasRecording: wasRecording, firstLeaf: firstLeaf,
                                 firstOverflow: firstOverflow, firstLabelMeasure: firstLabelMeasure,
-                                firstRecord: firstRecord, virtualRoot: virtualRoot)
+                                previousLabels: memoLabels, firstRecord: firstRecord, virtualRoot: virtualRoot)
+                memoLabels = identity.labels.isEmpty ? nil : (myIndex + 1, identity.labels)
                 recordingMemo = true
             }
             let rows: [String: Runtime<State>.CachedVirtualRow]?
@@ -1263,6 +1682,7 @@ final class RetainedLayoutCoordinator {
             let (slot, dirty) = syncFinish(p, childMark: visit.childMark, childrenDirty: visit.childrenDirty)
             if let mark = visit.memo {
                 recordingMemo = mark.wasRecording
+                memoLabels = mark.previousLabels
                 memoRecords.append(MemoRecord(identity: mark.identity, root: p, nodes: p.myIndex..<flat.count,
                     leaves: mark.firstLeaf..<nonSecretLeaves.count, overflow: mark.firstOverflow..<overflowLeaves.count,
                     labelMeasures: mark.firstLabelMeasure..<labelMeasures.count, nestedStart: mark.firstRecord))
@@ -1298,6 +1718,9 @@ final class RetainedLayoutCoordinator {
                     if stack[parent].prepared.trailingChildOrd == childOrd,
                        let entryIdx = stack[parent].prepared.trailingEntryIndex {
                         trailingEntries[entryIdx].childFlatIndex = result.idx
+                    } else if let inline = stack[parent].prepared.inlineEntryIndex,
+                              inlineEntries[inline].ordinals.contains(childOrd) {
+                        inlineEntries[inline].childFlat[childOrd] = result.idx
                     } else if let lw = stack[parent].prepared.lineWidgetEntryIndex {
                         // Line-widget children sit in the field's text gaps, outside its flex flow.
                         lineWidgetEntries[lw].childFlat[childOrd] = result.idx
@@ -1324,37 +1747,147 @@ final class RetainedLayoutCoordinator {
             }
         }
 
-        var rootRes = syncTree()
-        var rootSlot = rootRes.slot
-        var slotsRemapped = false
-        store.endCommit(root: &rootSlot) { nodeIdx, newSlot in
-            slotsRemapped = true
-            let i = Int(nodeIdx)
-            if i < flat.count {
-                flat[i].slot = newSlot
+        func restoreFitStyles(_ index: LiveLayoutIndex) {
+            for (i, style) in index.anchors {
+                store.setStyleAndMarkAncestors(flat[i].slot, style: style, ancestors: ancestorSlots(of: i))
+            }
+            for (i, fit) in aspectFitOrder {
+                let horizontal = flat[i].parentOffset.map { store.style(flat[i + $0].slot).flexDirection.isRow } ?? false
+                let style = TaffyBridge.fitRoomStyle(raw: aspectFits[fit].raw, parentRow: horizontal)
+                store.setStyleAndMarkAncestors(flat[i].slot, style: style, ancestors: ancestorSlots(of: i))
             }
         }
-        rootRes.slot = rootSlot
-        memoSpans = nextMemoSpans
+
+        let rootRes: SyncResult
+        var rootSlot: SlotId
+        var slotsRemapped = false
+        if let patch, let liveLabels {
+            // Tree order and slot ownership are certified by the successful
+            // commit. Reuse prepared text and child offsets by moving their
+            // buffers out of the index until this pass finishes.
+            swap(&flat, &patch.nodes)
+            swap(&flatChildOffsets, &patch.children)
+            swap(&labelMeasures, &patch.labels)
+            swap(&nonSecretLeaves, &patch.leaves)
+            swap(&overflowLeaves, &patch.overflow)
+            rootSlot = flat[0].slot
+            rootRes = (0, rootSlot, true)
+            indexForNextFrame = patch
+            hasMirroredFlow = patch.mirrored
+            inlineEntries = patch.inline
+            trailingEntries = patch.trailing
+            aspectFits = patch.fits
+            aspectFitOrder = patch.fitOrder
+            anchorStyles = patch.anchors
+            textLayouts?.liveIds = patch.ids
+            geometryChanged = true
+            lastMemoLayout = nil
+
+            // Fitted and overlay styles belong to the previous room. Restore
+            // their unconstrained styles before applying this frame's samples.
+            if let original = patch.intrinsicRoot {
+                store.setStyleAndMarkAncestors(rootSlot, style: original, ancestors: [])
+                patch.intrinsicRoot = nil
+            }
+            if patch.textSubtree == nil { restoreFitStyles(patch) }
+            for dimension in patch.dimensions {
+                let i = dimension.index
+                let id = flat[i].runtimeId
+                var style = dimension.style
+                if let value = liveSizes[LiveSizeSlot(node: id, target: .width)] {
+                    style.size.width = .length(value.points)
+                }
+                if let value = liveSizes[LiveSizeSlot(node: id, target: .height)] {
+                    style.size.height = .length(value.points)
+                }
+                if let fit = dimension.fit {
+                    aspectFits[fit].raw = style
+                    style = TaffyBridge.fitRoomStyle(raw: style, parentRow: dimension.parentRow)
+                }
+                if anchorStyles[i] != nil { anchorStyles[i] = style }
+                if store.style(flat[i].slot) != style {
+                    store.setStyleAndMarkAncestors(flat[i].slot, style: style, ancestors: ancestorSlots(of: i))
+                }
+            }
+            if !liveLabels.isEmpty {
+                nonSecretLeaves.removeAll { liveLabels[$0.index] != nil }
+                overflowLeaves.removeAll { liveLabels[$0.index] != nil }
+                for ord in patch.texts.indices {
+                    let binding = patch.texts[ord], i = binding.index
+                    guard let el = liveLabels[i], case .label(let old) = flat[i].measure else { continue }
+                    let observed = el.liveMeasurementText ?? ""
+                    let measurement = makeMeasure(el: el, nodeId: flat[i].runtimeId, flatIndex: i,
+                        forcedTextFlow: binding.direction, nodeFlow: flat[i].flow)
+                    if case .label = measurement.box {
+                        let newLabel = labelMeasures.removeLast()
+                        labelMeasures[Int(old)] = newLabel
+                    }
+                    patch.texts[ord].text = observed
+                    // Also invalidate the authored hash on the next normal
+                    // commit, even if the label returns to its original text.
+                    let style = store.style(flat[i].slot)
+                    store.setStyleAndMarkAncestors(flat[i].slot, style: style, ancestors: ancestorSlots(of: i))
+                }
+                nonSecretLeaves.sort { $0.index < $1.index }
+                overflowLeaves.sort { $0.index < $1.index }
+            }
+            indexedLiveSolves &+= 1
+            indexedLivePatches = patch.dimensions.count
+            indexedLiveReflows = liveLabels.count
+        } else {
+            var synced = syncTree()
+            rootSlot = synced.slot
+            store.endCommit(root: &rootSlot) { nodeIdx, newSlot in
+                slotsRemapped = true
+                let i = Int(nodeIdx)
+                if i < flat.count {
+                    flat[i].slot = newSlot
+                }
+            }
+            synced.slot = rootSlot
+            rootRes = synced
+            memoSpans = nextMemoSpans
+            if canIndex, !flat.isEmpty, !liveDimensions.isEmpty || !liveTexts.isEmpty,
+               lineWidgetEntries.isEmpty,
+               // The only replayable custom measurements are authored
+               // trailing labels. A memo may have supplied other closures.
+               flat.reduce(into: 0, { count, node in
+                   if case .content = node.measure { count += 1 }
+               }) == trailingEntries.count {
+                let retained = LiveLayoutIndex()
+                retained.limits = overlayLimits
+                retained.mirrored = hasMirroredFlow
+                retained.dimensions = liveDimensions
+                retained.texts = liveTexts
+                retained.fits = aspectFits
+                retained.fitOrder = aspectFitOrder
+                retained.anchors = anchorStyles
+                retained.inline = inlineEntries
+                retained.trailing = trailingEntries
+                if !trailingEntries.isEmpty { retained.trailingSizes = trailingSizes }
+                retained.ids = textLayouts?.liveIds ?? []
+                indexForNextFrame = retained
+            }
+        }
 
         if let collector = textLayouts {
             onLiveIdsReady?(collector.liveIds)
         }
 
         let available = RuneTaffy.Size<RuneTaffy.AvailableSpace>(
-            width: .definite(viewport.x),
+            width: fitWidth ? .maxContent : .definite(viewport.x),
             height: fitHeight ? .maxContent : .definite(viewport.y)
         )
 
         // Scope closure capture inside a helper so `flat` and `labelMeasures` drop back to
         // refcount 1 immediately after layout and can be reused without COW copies on `defer`.
-        func runStoreComputeLayout(
+        func solveStore(
             root: SlotId? = nil,
             availableSpace: RuneTaffy.Size<RuneTaffy.AvailableSpace>? = nil
         ) {
             let prepared = flat
             let capturedLabels = labelMeasures
-            store.computeLayout(root: root ?? rootSlot, availableSpace: availableSpace ?? available, rounding: false) { input, ctx, style in
+            let measure: @Sendable (RuneTaffy.LayoutInput, Int?, RuneTaffy.TaffyStyle) -> RuneTaffy.LayoutOutput = { input, ctx, style in
                 guard let idx = ctx, idx >= 0, idx < prepared.count,
                       let box = prepared[idx].measure
                 else {
@@ -1375,32 +1908,57 @@ final class RetainedLayoutCoordinator {
                 }
                 let effectiveMaxW = input.knownDimensions.width.map { max(0, $0) } ?? maxW
                 let measured: Vec2
+                var textHeight: Float?
+                var baselines: (first: Float?, last: Float?) = (nil, nil)
                 switch box {
                 case .label(let labelIdx):
-                    let m = capturedLabels[Int(labelIdx)]
+                    var m = capturedLabels[Int(labelIdx)]
+                    if m.resolved.style.usesColumns, m.resolved.style.textColumns.columnPolicy == .sequential,
+                       input.knownDimensions.height != nil || !style.size.height.isAuto || !style.maxSize.height.isAuto {
+                        // Taffy passes the content height after padding, borders,
+                        // and the scrollbar. An unconstrained label stays a
+                        // single vertical stack through intrinsic measurement.
+                        if case .definite(let available) = input.availableSpace.height {
+                            m.resolved.style.columnHeight = max(0, available)
+                        } else if let known = input.knownDimensions.height {
+                            m.resolved.style.columnHeight = max(0, known)
+                        }
+                    }
                     let nodeId = prepared[idx].runtimeId
                     if m.widthIndependent, let labelKey = m.labelKey, let record = textLayouts?.map[nodeId],
                        !record.isInput, record.box.maxWidth == nil, record.box.shapeKey == labelKey {
                         measured = record.box.shaped.size
+                        let ys = record.box.shaped.lineBaselinesPx
+                        baselines = (ys.first, ys.last)
+                    } else if let (run, at) = m.resolved.advanceRun, !m.resolved.isSecure,
+                              let cell = textSystem.runSliceMetrics(run, at: at, style: m.resolved.style, pixelScale: scale) {
+                        measured = cell.size
+                        baselines = (cell.baselinePx, cell.baselinePx)
                     } else if m.resolved.truncateFade || m.resolved.advanceRun != nil || m.isClampedOrEllipsis {
-                        var sz = m.resolved.measure(
-                            using: textSystem,
-                            maxWidth: TextBoxGeometry.wrapWidth(effectiveMaxW, scale: scale),
-                            pixelScale: scale
-                        )
+                        let wrapWidth = m.resolved.style.layoutWrapWidth(effectiveMaxW, scale: scale)
+                        var sz: Vec2
+                        if !m.resolved.isSecure, input.runMode == .performLayout,
+                           let box = textSystem.preparedOverflowLayout(
+                               m.resolved, width: wrapWidth, scale: scale, create: true, forMeasurement: true
+                           ) {
+                            sz = box.shaped.size
+                            baselines = (box.shaped.lineBaselinesPx.first, box.shaped.lineBaselinesPx.last)
+                        } else {
+                            sz = m.resolved.measure(using: textSystem, maxWidth: wrapWidth, pixelScale: scale)
+                        }
                         if m.resolved.advanceRun == nil, let mw = effectiveMaxW, mw.isFinite {
                             sz.x = min(sz.x, max(0, mw))
                         }
                         measured = sz
                     } else {
                         let shapeMaxW: Float? = (m.resolved.style.wrap == .noWrap && m.resolved.style.maxLines == 0)
-                            ? nil : TextBoxGeometry.wrapWidth(effectiveMaxW, scale: scale)
+                            ? nil : m.resolved.style.layoutWrapWidth(effectiveMaxW, scale: scale)
                         let hasSpans = (m.resolved.spans?.isEmpty == false)
                         let keep: TextKeep = m.resolved.isSecure ? .secret : .cached
                         let lBox: TextLayoutBox
                         if let byLineReq = m.byLineReq {
                             lBox = textSystem.layoutInput(
-                                text: hasSpans ? "" : m.resolved.displayedText,
+                                text: m.resolved.displayedText,
                                 spans: m.resolved.spans,
                                 pills: m.resolved.pills,
                                 style: m.resolved.style,
@@ -1425,18 +1983,31 @@ final class RetainedLayoutCoordinator {
                                 emitGlyphs: false,
                                 keep: keep,
                                 countAsRebreak: (textLayouts != nil) && (isRealLayout || m.widthIndependent),
-                                pretty: m.resolved.pretty, forMeasurement: true
+                                pretty: m.resolved.pretty, forMeasurement: true, maskedDisplay: m.resolved.maskedDisplay
                             )
                         }
                         if !m.resolved.isSecure, isRealLayout || m.widthIndependent, let collector = textLayouts {
                             collector.map[nodeId] = TextLayoutRecord(box: lBox, isInput: false)
                         }
-                        measured = lBox.shaped.size
+                        // Parley gives an empty line a synthetic space when
+                        // measuring its intrinsic width. Keep the real layout
+                        // empty for paint, caret positions and textSize.
+                        if shapeMaxW == nil, m.resolved.displayedText.isEmpty,
+                           !hasSpans, m.resolved.pills.isEmpty, !m.resolved.isSecure, !textSystem.hasMeasurer {
+                            let width = textSystem.measure(" ", style: m.resolved.style, maxWidth: nil, pixelScale: scale).x
+                            measured = Vec2(width, lBox.shaped.size.y)
+                        } else {
+                            measured = lBox.shaped.size
+                        }
+                        baselines = (lBox.shaped.lineBaselinesPx.first, lBox.shaped.lineBaselinesPx.last)
                     }
                 case .fixed(let size):
                     measured = size
                 case .content(let measure):
-                    measured = measure(effectiveMaxW, isRealLayout, textLayouts, prepared[idx].runtimeId)
+                    let metrics = measure(effectiveMaxW, isRealLayout, textLayouts, prepared[idx].runtimeId)
+                    measured = metrics.size
+                    baselines = (metrics.first, metrics.last)
+                    textHeight = metrics.textHeight
                 case .picture(let ratio):
                     // Rust's picture measure receives known border-box dimensions, and
                     // available content-box space when neither side is known.
@@ -1452,10 +2023,130 @@ final class RetainedLayoutCoordinator {
                     } ?? maxW ?? 0
                     measured = Vec2(width, width / ratio)
                 }
-                return RuneTaffy.LayoutOutput.fromOuterSize(RuneTaffy.Size(
+                var result = RuneTaffy.LayoutOutput.fromOuterSize(RuneTaffy.Size(
                     width: input.knownDimensions.width ?? measured.x,
                     height: input.knownDimensions.height ?? measured.y
                 ))
+                if input.runMode == .performLayout, let first = baselines.first, scale > 0 {
+                    let width = input.parentSize.width
+                    let top = style.padding.top.resolveOrZero(width) + style.border.top.resolveOrZero(width)
+                    var origin = top
+                    let align = prepared[idx].textAlignY
+                    if align != .start {
+                        let bottom = style.padding.bottom.resolveOrZero(width) + style.border.bottom.resolveOrZero(width)
+                        var height = result.size.height + top + bottom
+                        if let maximum = style.maxSize.height.maybeResolve(input.parentSize.height) {
+                            height = min(height, maximum)
+                        }
+                        if let minimum = style.minSize.height.maybeResolve(input.parentSize.height) {
+                            height = max(height, minimum)
+                        }
+                        origin += align.textOffset(in: height - top - bottom, text: textHeight ?? measured.y)
+                    }
+                    let baseline = origin + first / scale
+                    if baseline.isFinite {
+                        result.firstBaselines.y = baseline
+                        result.lastBaselines.y = origin + (baselines.last ?? first) / scale
+                    }
+                }
+                return result
+            }
+            if let range = patch?.textSubtree, root == nil, availableSpace == nil,
+               !fitWidth && !fitHeight && overlayLimits == nil {
+                let slot = flat[range.lowerBound].slot
+                let size = store.layout(slot).size
+                let room = RuneTaffy.Size<RuneTaffy.AvailableSpace>(
+                    width: .definite(size.width), height: .definite(size.height)
+                )
+                store.computeSubtreeLayout(subroot: slot, availableSpace: room, rounding: false, measureLeaf: measure)
+                #if !BaselineTaffy
+                work.solverVisits += store.lastComputedNodes
+                #endif
+                if store.layout(slot).size == size {
+                    lastIndexedTextSubtree = range
+                    return
+                }
+                // Percentage min/max constraints can resolve differently
+                // under a local proposal. Keep the whole-root solve as the
+                // recovery path and invalidate every visited ancestor.
+                store.markDirtyAndAncestors(slot, ancestors: ancestorSlots(of: range.lowerBound))
+                if let patch {
+                    patch.textSubtree = nil
+                    restoreFitStyles(patch)
+                }
+            }
+            store.computeLayout(root: root ?? rootSlot, availableSpace: availableSpace ?? available,
+                                rounding: false, measureLeaf: measure)
+            #if !BaselineTaffy
+            work.solverVisits += store.lastComputedNodes
+            #endif
+        }
+
+        // Detached children have their own width proposals. Reconcile only fields
+        // in the current Taffy tree, then recurse when a detached root is solved.
+        // This also works inside trailing children, inline boxes and other widgets.
+        var autoFields: [Int: [LineWidgetEntry]] = [:]
+        if lineWidgetEntries.contains(where: { $0.resolved.lineWidgets.contains(where: { $0.auto }) }) {
+            var detached = Set<Int>()
+            for e in lineWidgetEntries { detached.formUnion(e.childFlat.values) }
+            for e in inlineEntries { detached.formUnion(e.childFlat.values) }
+            for e in trailingEntries where e.childFlatIndex >= 0 { detached.insert(e.childFlatIndex) }
+            for entry in lineWidgetEntries where entry.resolved.lineWidgets.contains(where: { $0.auto }) {
+                var parent = entry.parentIndex
+                while !detached.contains(parent), let offset = flat[parent].parentOffset {
+                    parent += offset
+                }
+                autoFields[parent, default: []].append(entry)
+            }
+        }
+
+        func runStoreComputeLayout(
+            detached rootIndex: Int = 0,
+            availableSpace room: RuneTaffy.Size<RuneTaffy.AvailableSpace>? = nil
+        ) {
+            let slot = rootIndex == 0 ? nil : flat[rootIndex].slot
+            solveStore(root: slot, availableSpace: room)
+            guard let fields = autoFields[rootIndex] else { return }
+            if rootIndex == 0 {
+                // Later whole-tree proposals may have changed an aspect-fit or anchor style.
+                for entry in lineWidgetEntries { entry.measuredWidth = nil }
+            }
+            // A new gap can change the width proposed to an input. Bound the
+            // feedback loop to three retries in the same frame, as in Rune.
+            for _ in 0..<3 {
+                var dirty = false
+                for field in fields.reversed() {
+                    let fieldSlot = flat[field.parentIndex].slot
+                    let box = store.layout(fieldSlot)
+                    let insets = box.border.left + box.padding.left + box.padding.right + box.border.right
+                    let width = max(0, box.size.width - insets)
+                    if field.measuredWidth == width { continue }
+                    field.measuredWidth = width
+                    var changed = false
+                    for i in field.resolved.lineWidgets.indices {
+                        let run = field.resolved.lineWidgets[i]
+                        guard run.auto else { continue }
+                        var height: Float = 0
+                        if let child = field.childFlat[run.child] {
+                            runStoreComputeLayout(detached: child, availableSpace: .init(
+                                width: .definite(width), height: .maxContent
+                            ))
+                            let measured = store.layout(flat[child].slot).size.height
+                            if measured.isFinite && measured > 0 { height = measured }
+                        }
+                        if abs(height - run.height) > 1e-4 {
+                            field.resolved.lineWidgets[i].height = height
+                            changed = true
+                        }
+                    }
+                    if changed {
+                        store.markDirtyAndAncestors(fieldSlot,
+                            ancestors: ancestorSlots(of: field.parentIndex, through: rootIndex))
+                        dirty = true
+                    }
+                }
+                guard dirty else { break }
+                solveStore(root: slot, availableSpace: room)
             }
         }
 
@@ -1466,7 +2157,7 @@ final class RetainedLayoutCoordinator {
             )
             for entry in trailingEntries.reversed() where entry.childFlatIndex >= 0 {
                 let childSlot = flat[entry.childFlatIndex].slot
-                runStoreComputeLayout(root: childSlot, availableSpace: intrinsicAvailable)
+                runStoreComputeLayout(detached: entry.childFlatIndex, availableSpace: intrinsicAvailable)
                 let box = store.layout(childSlot)
                 trailingSizes.byParent[entry.parentIndex] = Vec2(max(0, box.size.width), max(0, box.size.height))
             }
@@ -1474,17 +2165,28 @@ final class RetainedLayoutCoordinator {
 
         runStoreComputeLayout()
 
-        func ancestorSlots(of index: Int) -> [SlotId] {
+        // Max-content discovers the natural width. At the cap a definite
+        // second solve lets text wrap and contribute its full line height.
+        if fitWidth, let cap = overlayLimits?.maxSize?.0, cap.isFinite, cap > 0,
+           store.boxLayout(rootSlot).size.width >= cap - 0.5 {
+            var fixed = store.style(rootSlot)
+            indexForNextFrame?.intrinsicRoot = fixed
+            fixed.size.width = .length(cap)
+            store.setStyleAndMarkAncestors(rootSlot, style: fixed, ancestors: [])
+            runStoreComputeLayout(availableSpace: .init(width: .definite(cap), height: available.height))
+        }
+
+        func ancestorSlots(of index: Int, through root: Int = 0) -> [SlotId] {
             var ancestors: [SlotId] = []
             var current = index
-            while let offset = flat[current].parentOffset {
+            while let offset = flat[current].parentOffset, current + offset >= root {
                 current += offset
                 ancestors.append(flat[current].slot)
             }
             return ancestors
         }
 
-        if !aspectFits.isEmpty {
+        if !aspectFits.isEmpty && lastIndexedTextSubtree == nil {
             for (idx, fit) in aspectFitOrder {
                 let (ratio, raw) = aspectFits[fit]
                 let roomLayout = store.boxLayout(flat[idx].slot)
@@ -1501,12 +2203,51 @@ final class RetainedLayoutCoordinator {
 
         // Flat nodes are in preorder. Walking them backwards leaves each node's solved
         // children at the top of the stack in their original painter/layout order.
+        // A horizontal viewport is bounded by its direct child boxes. An
+        // explicit nowrap code line can also paint outside a fixed-width
+        // descendant. Propagate just these sparse text outsets to the nearest
+        // unclipped viewport, using the same mirrored offsets as extraction.
+        var nowrapEdges: [Int: Float] = [:]
+        func includeWideLine(at index: Int, layout: TextLayoutBox, input: Bool) {
+            var current = index
+            var x: Float = 0
+            while let offset = flat[current].parentOffset {
+                let parent = current + offset
+                let node = flat[parent]
+                let viewport = store.layout(node.slot).size.width
+                let child = store.layout(flat[current].slot)
+                if let rect = trailingOverrideRects[current] {
+                    x += rect.x
+                } else if node.flow == .rtl && flat[current].pin == .flowing {
+                    x += viewport - child.location.x - child.size.width
+                } else {
+                    x += child.location.x
+                }
+                if node.scrollsX {
+                    let bounds = store.layout(flat[index].slot)
+                    if let edge = layout.nowrapScrollEdge(
+                        x: x, width: bounds.size.width, viewport: viewport,
+                        left: bounds.padding.left + bounds.border.left,
+                        right: bounds.padding.right + bounds.border.right,
+                        rtl: node.flow == .rtl, input: input
+                    ) {
+                        nowrapEdges[parent] = max(nowrapEdges[parent] ?? 0, edge)
+                    }
+                    return
+                }
+                if node.clipsLinesX { return }
+                current = parent
+            }
+        }
         func extract(reusingMemos: Bool = false) -> LayoutEngine.ResultNode {
             solved.removeAll(keepingCapacity: true)
+            var placed = 0
+            defer { work.placedNodes += placed }
             var remaining = flat.count
             var memoIndex = reusingMemos ? geometryRuns.count - 1 : -1
             var capture: MemoGeometry?
             while remaining > 0 {
+                placed += 1
                 if memoIndex >= 0, geometryRuns[memoIndex].range.upperBound == remaining {
                     let (range, cache) = geometryRuns[memoIndex]
                     let index = range.lowerBound
@@ -1535,6 +2276,7 @@ final class RetainedLayoutCoordinator {
                 let cStart = Int(node.childOffsetStart)
                 let cCount = Int(node.childOffsetCount)
                 var children: [LayoutEngine.ResultNode] = []
+                var horizontalEnd = box.size.width
                 if cCount > 0 {
                     children.reserveCapacity(cCount)
                     for i in cStart..<(cStart + cCount) {
@@ -1550,14 +2292,24 @@ final class RetainedLayoutCoordinator {
                             )
                         }
                         children.append(placed)
+                        if node.scrollsX {
+                            let rect = placed.layout.localRect
+                            let edge = node.flow == .rtl ? box.size.width - rect.left : rect.right
+                            horizontalEnd = max(horizontalEnd, edge)
+                        }
                         content.include(childBox, style: child.contentStyle, content: placed.layout.contentSize)
                     }
                 }
                 let localRect = trailingOverrideRects[index] ?? MotionRect.fromXYWH(box.location.x, box.location.y, box.size.width, box.size.height)
                 let localSize = trailingOverrideRects[index].map { Vec2($0.width, $0.height) } ?? Vec2(box.size.width, box.size.height)
+                var contentSize = content.size
+                if node.scrollsX {
+                    contentSize.x = max(horizontalEnd, nowrapEdges[index] ?? 0)
+                }
                 let layout = ComputedLayout(
                     localRect: localRect,
-                    localSize: localSize, contentSize: content.size
+                    localSize: localSize, contentSize: contentSize,
+                    firstBaseline: store.firstBaseline(node.slot)
                 )
                 let result = LayoutEngine.ResultNode(layout: layout, children: children)
                 if let cache = capture {
@@ -1574,12 +2326,12 @@ final class RetainedLayoutCoordinator {
             return solved.removeLast().1
         }
 
-        if !anchorStyles.isEmpty {
+        if !anchorStyles.isEmpty && lastIndexedTextSubtree == nil {
             let preFitSolved = extract()
             let boundsToApply = AnchorLayoutHelper.collectFitBounds(
                 rootEl: rootEl,
                 solved: preFitSolved,
-                viewport: viewport
+                viewport: viewport, windowBounds: anchorBounds
             )
             if !boundsToApply.isEmpty {
                 for (idxPath, vertical, bound) in boundsToApply {
@@ -1592,12 +2344,23 @@ final class RetainedLayoutCoordinator {
                         targetIdx = cur + flatChildOffsets[Int(flat[cur].childOffsetStart) + c]
                     }
                     guard let idx = targetIdx, var style = anchorStyles[idx] else { continue }
-                    let dim: RuneTaffy.Dimension = .length(max(0, bound))
+                    // A definite CSS minimum wins over a maximum. Temporarily
+                    // lower both for this placement, and preserve the first bound
+                    // if a large menu overflows on the other axis too.
+                    let limit = max(0, bound)
+                    let dim: RuneTaffy.Dimension = .length(limit)
                     if vertical {
                         style.maxSize.height = dim
+                        if let minimum = style.minSize.height.maybeResolve(nil), minimum > limit {
+                            style.minSize.height = dim
+                        }
                     } else {
                         style.maxSize.width = dim
+                        if let minimum = style.minSize.width.maybeResolve(nil), minimum > limit {
+                            style.minSize.width = dim
+                        }
                     }
+                    anchorStyles[idx] = style
                     store.setStyleAndMarkAncestors(flat[idx].slot, style: style, ancestors: ancestorSlots(of: idx))
                 }
                 runStoreComputeLayout()
@@ -1605,7 +2368,21 @@ final class RetainedLayoutCoordinator {
         }
 
         if let collector = textLayouts {
+            // A successful subtree solve leaves all outer proposals,
+            // typography and IDs intact. Keep those original layouts even
+            // when they are no longer in the shared shape cache.
+            let unchanged = lastIndexedTextSubtree
+            if let unchanged, let previous = collector.mounted {
+                for leaf in nonSecretLeaves where !unchanged.contains(leaf.index) {
+                    collector.map[leaf.nodeId] = previous[leaf.nodeId]
+                }
+            }
             for leaf in overflowLeaves {
+                if let unchanged, !unchanged.contains(leaf.index),
+                   let old = collector.mounted?[leaf.id] {
+                    collector.map[leaf.id] = old
+                    continue
+                }
                 let bounds = store.layout(flat[leaf.index].slot)
                 let width = max(0, bounds.contentBoxSize().width - bounds.scrollbarSize.width)
                 if let box = textSystem.preparedOverflowLayout(
@@ -1616,6 +2393,34 @@ final class RetainedLayoutCoordinator {
                 }
             }
             for leaf in nonSecretLeaves {
+                defer {
+                    if leaf.shapeKey.style.hasNowrapLine, let layout = collector.map[leaf.nodeId]?.box {
+                        includeWideLine(at: leaf.index, layout: layout, input: leaf.isInput)
+                    }
+                }
+                if leaf.shapeKey.style.usesColumns {
+                    // A flex/grid probe can precede the final width or height
+                    // assignment. Keep the shaped stack and place its lines
+                    // from the actual box (including percentage heights).
+                    let bounds = store.layout(flat[leaf.index].slot)
+                    let content = bounds.contentBoxSize()
+                    let width = max(0, content.width - bounds.scrollbarSize.width)
+                    var style = leaf.shapeKey.style
+                    if style.textColumns.columnPolicy == .sequential, bounds.size.height > 0 {
+                        style.columnHeight = max(0, content.height - bounds.scrollbarSize.height)
+                    }
+                    let current = collector.map[leaf.nodeId]?.box
+                    if current?.maxWidth != width || current?.style != style || current?.spans != leaf.shapeKey.spans {
+                        let box = textSystem.layoutKeyed(
+                            retaining: leaf.shapeKey, intrinsicShapes: collector.intrinsicShapes,
+                            text: leaf.text, spans: leaf.shapeKey.spans, pills: leaf.shapeKey.pills,
+                            style: style, maxWidth: width, pixelScale: scale, emitGlyphs: false,
+                            pretty: leaf.shapeKey.pretty, forMeasurement: true
+                        )
+                        collector.map[leaf.nodeId] = TextLayoutRecord(box: box, isInput: false)
+                    }
+                    continue
+                }
                 if let record = collector.map[leaf.nodeId] {
                     // An earlier probe may already have supplied this break with another palette.
                     if record.box.spans != leaf.shapeKey.spans, record.box.shapeKey == leaf.shapeKey {
@@ -1625,7 +2430,7 @@ final class RetainedLayoutCoordinator {
                 }
                 let bounds = store.layout(flat[leaf.index].slot)
                 let contentWidth = max(0, bounds.contentBoxSize().width - bounds.scrollbarSize.width)
-                let wrapWidth = leaf.shapeKey.style.wrap == .noWrap ? nil : TextBoxGeometry.wrapWidth(contentWidth, scale: scale)
+                let wrapWidth = leaf.shapeKey.style.wrap == .noWrap ? nil : leaf.shapeKey.style.layoutWrapWidth(contentWidth, scale: scale)
                 if let request = leaf.paragraphs {
                     let box = textSystem.layoutInput(
                         text: leaf.text,
@@ -1673,7 +2478,7 @@ final class RetainedLayoutCoordinator {
                         width: .definite(containerW),
                         height: .maxContent
                     )
-                    runStoreComputeLayout(root: childSlot, availableSpace: clampedAvailable)
+                    runStoreComputeLayout(detached: entry.childFlatIndex, availableSpace: clampedAvailable)
                     cBox = store.layout(childSlot)
                 }
                 let cw = max(0, cBox.size.width)
@@ -1681,7 +2486,7 @@ final class RetainedLayoutCoordinator {
                 let isClampedOrEllipsis = entry.resolved.style.wrap == .ellipsis || entry.resolved.style.maxLines > 0
                 let wrapW: Float? = (entry.resolved.style.wrap == .noWrap && entry.resolved.style.maxLines == 0)
                     ? nil
-                    : TextBoxGeometry.wrapWidth(containerW, scale: scale)
+                    : entry.resolved.style.layoutWrapWidth(containerW, scale: scale)
                 let shaped: ShapedText
                 if let record = textLayouts?.map[flat[entry.parentIndex].runtimeId],
                    !record.isInput,
@@ -1715,6 +2520,84 @@ final class RetainedLayoutCoordinator {
             }
         }
 
+        func placeInlineChildren() {
+            for entry in inlineEntries {
+                let parent = flat[entry.parentIndex]
+                let box = store.layout(parent.slot)
+                let x0 = box.padding.left + box.border.left
+                let y0 = box.padding.top + box.border.top
+                let w = max(0, box.size.width - box.padding.right - box.border.right - x0)
+                let h = max(0, box.size.height - box.padding.bottom - box.border.bottom - y0)
+                let style = entry.resolved.style
+                let wrapW = style.wrap == .noWrap && style.maxLines == 0
+                    ? nil : entry.resolved.style.layoutWrapWidth(w, scale: scale)
+                let shaped: ShapedText
+                if !entry.usesLiveContent, let record = textLayouts?.map[parent.runtimeId],
+                   !record.isInput, record.box.maxWidth == wrapW {
+                    shaped = record.box.shaped
+                } else {
+                    shaped = entry.resolved.shape(using: textSystem, maxWidth: wrapW, pixelScale: scale,
+                        emitGlyphs: false, bypassCache: entry.usesLiveContent ? true : nil)
+                }
+                let originX = x0 + TextBoxGeometry.inlineOffset(align: entry.align, wrap: style.wrap,
+                    shaped: shaped, innerWidth: w, pixelScale: scale)
+                let slack = max(0, h - shaped.size.y)
+                let originY = y0 + (entry.textAlignY == .end ? slack : entry.textAlignY == .center ? slack / 2 : 0)
+                let byteCount = entry.resolved.displayedText.utf8.count
+                var advances: [Int: Float] = [:]
+                for (index, ordinal) in entry.ordinals.enumerated() {
+                    guard let child = entry.childFlat[ordinal] else { continue }
+                    guard style.inlineBoxSpacers.indices.contains(index) else {
+                        trailingOverrideRects[child] = .zero
+                        continue
+                    }
+                    var run = style.inlineBoxSpacers[index]
+                    #if !canImport(CoreText)
+                    let isTrailing = byteCount > 0 && run.offset == byteCount
+                    #endif
+                    if let cut = shaped.elided {
+                        guard let at = cut.inlineOffset(run.offset, contentLength: byteCount) else {
+                            trailingOverrideRects[child] = .zero
+                            continue
+                        }
+                        run = InlineBoxRun(offset: at, box: run.box)
+                    }
+                    let slot = run.box
+                    let caret = textSystem.caretRect(in: shaped, utf8Offset: run.offset, affinity: .downstream, pixelScale: scale)
+                    let line = shaped.lineIndex(forUTF8Offset: run.offset, affinity: .downstream)
+                    let baseline = shaped.lineBaselinesPx.indices.contains(line)
+                        ? shaped.lineBaselinesPx[line] / max(0.0001, scale) : caret.y + style.size * 0.8
+                    let top = slot.resolvedTopY(baseline: baseline, ascent: style.size * 0.8, descent: style.size * 0.2,
+                        lineTop: caret.y, lineHeight: caret.w)
+                    var x = caret.x
+                    #if !canImport(CoreText)
+                    // The terminal caret includes the spacer. Back up over the inline
+                    // slots for LTR. For RTL the trailing edge is already on the left.
+                    let cells = shaped.portableBidiCells[line]
+                    if isTrailing {
+                        let marker = cells?.first { $0.pillEdge == .trailing && $0.range.upperBound == run.offset }
+                        if marker?.rtl != true {
+                            for trailing in style.inlineBoxSpacers where trailing.offset == byteCount {
+                                x -= trailing.box.width
+                            }
+                        }
+                    } else if let marker = cells?.first(where: {
+                        $0.pillEdge == .leading && $0.range.lowerBound == run.offset
+                    }), marker.rtl {
+                        x -= marker.width
+                    }
+                    #endif
+                    x += advances[run.offset, default: 0]
+                    advances[run.offset, default: 0] += slot.width
+                    let room = RuneTaffy.Size<RuneTaffy.AvailableSpace>(
+                        width: .definite(slot.width), height: .definite(slot.height))
+                    runStoreComputeLayout(detached: child, availableSpace: room)
+                    trailingOverrideRects[child] = MotionRect.fromXYWH(originX + x, originY + top, slot.width, slot.height)
+                }
+            }
+        }
+        if !inlineEntries.isEmpty { placeInlineChildren() }
+
         /// `commit/inline.rs::place_line_widgets`: each widget child fills the field's content width
         /// in the gap its layout opened below the anchor line; an unplaced child (invalid anchor)
         /// collapses to nothing.
@@ -1741,6 +2624,7 @@ final class RetainedLayoutCoordinator {
                             maxWidth: wrapW,
                             pixelScale: scale,
                             emitGlyphs: false,
+                            keep: entry.resolved.isSecure ? .secret : .cached,
                             request: nil, forMeasurement: true
                         ).shaped
                     }
@@ -1754,8 +2638,11 @@ final class RetainedLayoutCoordinator {
                         trailingOverrideRects[childIdx] = MotionRect.fromXYWH(0, 0, 0, 0)
                         continue
                     }
-                    let room = RuneTaffy.Size<RuneTaffy.AvailableSpace>(width: .definite(contentW), height: .definite(max(0, slot.h)))
-                    runStoreComputeLayout(root: childSlot, availableSpace: room)
+                    let automatic = entry.resolved.lineWidgets.contains { $0.child == ord && $0.auto }
+                    let room = RuneTaffy.Size<RuneTaffy.AvailableSpace>(
+                        width: .definite(contentW), height: automatic ? .maxContent : .definite(max(0, slot.h))
+                    )
+                    runStoreComputeLayout(detached: childIdx, availableSpace: room)
                     let cBox = store.layout(childSlot)
                     let w = cBox.size.width > 0 || contentW == 0 ? cBox.size.width : contentW
                     let h = cBox.size.height > 0 || slot.h == 0 ? cBox.size.height : slot.h
@@ -1770,7 +2657,9 @@ final class RetainedLayoutCoordinator {
         // Taffy did not change any node, child list, or measurement. The prior solved
         // tree is a value snapshot. Text and live node records above still belong to this
         // pass. RTL mirroring and post-solve fitting can alter geometry outside Taffy.
-        let canRetainGeometry = !memoSpans.isEmpty && !hasMirroredFlow && anchorStyles.isEmpty && aspectFits.isEmpty && trailingEntries.isEmpty && lineWidgetEntries.isEmpty
+        boundary.rootSlot = rootSlot
+        if let textLayouts { work.textVisitedNodes += textLayouts.map.count }
+        let canRetainGeometry = !memoSpans.isEmpty && !hasMirroredFlow && anchorStyles.isEmpty && aspectFits.isEmpty && trailingEntries.isEmpty && inlineEntries.isEmpty && lineWidgetEntries.isEmpty
         if canRetainGeometry, !geometryChanged, let previous = lastMemoLayout {
             reusedMemoGeometry = true
             return previous

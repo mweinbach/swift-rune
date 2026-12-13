@@ -36,7 +36,15 @@ public struct ModuleMapping: Codable, Sendable, Equatable {
     public var status: String?
     public var note: String?
 
-    public init(upstream: String, swift: [String], status: String? = nil, note: String? = nil) {
+    public var swiftTarget: String?
+    public var testTarget: String?
+
+    public init(
+        upstream: String, swift: [String], status: String? = nil, note: String? = nil,
+        swiftTarget: String? = nil, testTarget: String? = nil
+    ) {
+        self.swiftTarget = swiftTarget
+        self.testTarget = testTarget
         self.upstream = upstream
         self.swift = swift
         self.status = status
@@ -157,7 +165,15 @@ public struct CrateExampleMapping: Codable, Sendable, Equatable {
     public var swiftTarget: String?
     public var note: String?
 
-    public init(upstreamPath: String, status: String, swiftTarget: String? = nil, note: String? = nil) {
+    public var swiftPath: String?
+    public var testTarget: String?
+
+    public init(
+        upstreamPath: String, status: String, swiftTarget: String? = nil, note: String? = nil,
+        swiftPath: String? = nil, testTarget: String? = nil
+    ) {
+        self.swiftPath = swiftPath
+        self.testTarget = testTarget
         self.upstreamPath = upstreamPath
         self.status = status
         self.swiftTarget = swiftTarget
@@ -176,6 +192,7 @@ public struct UpstreamMap: Codable, Sendable, Equatable {
     public var crateExamples: [CrateExampleMapping]?
     public var extraBins: [CrateExampleMapping]?
     public var swiftOnlyExecutables: [String]?
+    public var extraMappings: [ModuleMapping]?
 
     public init(
         version: Int,
@@ -186,7 +203,8 @@ public struct UpstreamMap: Codable, Sendable, Equatable {
         examples: [ExampleMapping],
         crateExamples: [CrateExampleMapping]? = nil,
         extraBins: [CrateExampleMapping]? = nil,
-        swiftOnlyExecutables: [String]? = nil
+        swiftOnlyExecutables: [String]? = nil,
+        extraMappings: [ModuleMapping]? = nil
     ) {
         self.version = version
         self.upstreamRepo = upstreamRepo
@@ -197,6 +215,7 @@ public struct UpstreamMap: Codable, Sendable, Equatable {
         self.crateExamples = crateExamples
         self.extraBins = extraBins
         self.swiftOnlyExecutables = swiftOnlyExecutables
+        self.extraMappings = extraMappings
     }
 }
 

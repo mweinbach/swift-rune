@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -181,23 +182,23 @@ enum GanttParser {
         format: String,
         inclusive: Bool
     ) -> RawTask? {
-        var parts = meta.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let fields = meta.split(separator: ",", omittingEmptySubsequences: false)
         var tags = GanttTags()
-        while let first = parts.first {
+        var start = fields.startIndex
+        tagsLoop: while start < fields.endIndex {
+            let first = fields[start].trimmingCharacters(in: .whitespaces)
             switch first {
             case "done": tags.done = true
             case "active": tags.active = true
             case "crit": tags.crit = true
             case "milestone": tags.milestone = true
             case "vert": tags.vert = true
-            default: break
+            default: break tagsLoop
             }
-            if first == "done" || first == "active" || first == "crit" || first == "milestone" || first == "vert" {
-                parts.removeFirst()
-            } else {
-                break
-            }
+            start += 1
         }
+        guard fields.count - start <= 3 else { return nil }
+        let parts = fields[start...].map { $0.trimmingCharacters(in: .whitespaces) }
 
         let id: String?
         let from: FromSpec
@@ -255,10 +256,14 @@ enum GanttParser {
             for (i, r) in raws.enumerated() {
                 if times[i] != nil { continue }
                 func linked(_ names: [String], pick: ((Double, Double)) -> Double, best: (Double, Double) -> Double) -> Double? {
-                    let known = names.compactMap { ids[$0] }
-                    let got = known.compactMap { k in times[k].map(pick) }
-                    guard !known.isEmpty, got.count == known.count else { return nil }
-                    return got.dropFirst().reduce(got[0], best)
+                    var result: Double?
+                    for name in names {
+                        guard let index = ids[name] else { continue }
+                        guard let bounds = times[index] else { return nil }
+                        let value = pick(bounds)
+                        result = result.map { best($0, value) } ?? value
+                    }
+                    return result
                 }
 
                 let start: Double?
@@ -315,22 +320,27 @@ enum GanttParser {
         let small = MermaidChart.small(paint)
         let bold = MermaidChart.bold(small)
         let w = Canvas.room(for: paint)
-        let rows = g.tasks.filter { !$0.tags.vert }
-        let marks = g.tasks.filter { $0.tags.vert }
-
-        var used: [Int] = []
-        for t in rows {
-            if let s = t.section, used.last != s {
-                used.append(s)
-            }
-        }
         let side = (w * 0.28).rounded(.down)
         let titles = g.sections.map { measureWrap($0, font: bold, maxWidth: max(side - 16.0, 1.0)) }
-        let left = min(used.map { titles[$0].size.x + 16.0 }.max() ?? 0.0, side)
-        let x0 = left + 4.0
+        var rows: [GanttTask] = []
+        var marks: [GanttTask] = []
+        var left: Float = 0
+        var lo = g.tasks.first?.start ?? 0.0
+        var hi = g.tasks.first?.end ?? 0.0
+        for task in g.tasks {
+            lo = min(lo, task.start)
+            hi = max(hi, task.end)
+            if task.tags.vert {
+                marks.append(task)
+            } else {
+                rows.append(task)
+                if let section = task.section {
+                    left = max(left, titles[section].size.x + 16.0)
+                }
+            }
+        }
+        let x0 = min(left, side) + 4.0
         let x1 = w - 4.0
-        let lo = g.tasks.map(\.start).min() ?? 0.0
-        var hi = g.tasks.map(\.end).max() ?? 0.0
         if hi - lo < 1.0 { hi = lo + MermaidDate.day }
 
         func sx(_ t: Double) -> Float {
@@ -426,3 +436,4 @@ enum GanttParser {
         return c.finishFitMutating(paint: paint)
     }
 }
+#endif

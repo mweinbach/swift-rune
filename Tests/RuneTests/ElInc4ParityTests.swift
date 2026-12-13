@@ -511,13 +511,15 @@ struct ElInc4ParityTests {
             )
         }
         _ = rt.frame(at: 0.0)
-        // Only overscan window around 0..10 (200pt / 20pt + 2x overscan = <= 50 rows) builds out of 1000!
+        // A fresh open builds the ten visible rows and one guard row.
         #expect(!tracker.builtIndices.isEmpty && tracker.builtIndices.count < 80)
-        #expect(rt.virtualLists.values.first?.lastMountedRange == 0..<15)
-        #expect(tracker.visibleRanges.isEmpty)
+        #expect(rt.virtualLists.values.first?.lastMountedRange == 0..<11)
+        // Measured rows arrive on the first frame. Filling more overscan
+        // below that viewport must leave the notification count at one.
+        #expect(tracker.visibleRanges == [0..<10])
         #expect(rt.isAnimating)
         _ = rt.frame(at: 0.01)
-        #expect(rt.virtualLists.values.first?.lastMountedRange == 0..<20)
+        #expect(rt.virtualLists.values.first?.lastMountedRange == 0..<16)
         #expect(tracker.visibleRanges == [0..<10])
 
         // Scroll to y = 200 (anchor row is row-10)

@@ -3,6 +3,27 @@ import Testing
 
 @Suite("Whole-point flex rows")
 struct WholeRowsTests {
+    @Test func aMovingSlotKeepsItsPhaseWithoutChangingItsNeighbours() throws {
+        var tree = TaffyTree()
+        var animated = TaffyStyle()
+        animated.size.height = .length(12.375)
+        animated.minSize.height = animated.size.height
+        animated.maxSize.height = animated.size.height
+        let first = tree.newLeafWithSimpleMeasure { _ in Size(width: 8, height: 2.5) }
+        let moving = tree.newLeaf(animated)
+        let last = tree.newLeaf(TaffyStyle(size: Size(width: .auto, height: .length(6.75))))
+        let root = try tree.newWithChildren(TaffyStyle(flexDirection: .column, wholeRows: true),
+                                            children: [first, moving, last])
+        for active in [false, true, false] {
+            animated.transientGrowthHeight = active
+            try tree.setStyle(moving, animated)
+            try tree.computeLayout(root, availableSpace: .maxContent)
+            let boxes = try [first, moving, last].map { try tree.unroundedLayout($0) }
+            #expect(boxes.map(\.size.height) == [3, active ? 12.375 : 12, 7])
+            #expect(boxes.last?.location.y == (active ? 15.375 : 15))
+        }
+    }
+
     @Test func measuredRowsReuseTheirFractionalMeasurementAcrossParentStyleChanges() throws {
         var tree = TaffyTree()
         var column = TaffyStyle(flexDirection: .column)

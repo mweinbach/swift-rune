@@ -1,4 +1,5 @@
 import Foundation
+import RuneRef
 #if canImport(simd)
 import simd
 #endif
@@ -8,6 +9,60 @@ import simd
 /// Maximum number of `Float` uniform scalars a custom element shader can receive
 /// (16 `float4`/`vec4<f32>` slots = 256 bytes, `MAX_SHADER_UNIFORM_FLOATS`).
 public let maxShaderUniformFloats = 64
+
+/// Maximum number of auxiliary pixel inputs in a fragment shader.
+public let maxShaderTextures = 4
+
+/// During compilation, present either the source layer or transparent pixels.
+/// A rejected shader always falls back to the unshaded source.
+public enum ShaderPending: UInt8, Sendable, Hashable, Codable {
+    case unshaded = 0, hidden
+}
+
+/// A resolved atlas sampling window. Rectangles are x/y/width/height in texels
+/// or in physical pixels relative to the element's top left, respectively.
+public struct ElementShaderTexture: Sendable, Equatable {
+    public var page: UInt32?
+    public var atlasUV: SIMD4<Float>
+    public var placeRect: SIMD4<Float>
+    public var size: SIMD2<Float>
+    public var flags: UInt32
+    public var contentTag: SIMD2<UInt64>
+
+    public init(
+        page: UInt32? = nil, atlasUV: SIMD4<Float> = .zero, placeRect: SIMD4<Float> = .zero,
+        size: SIMD2<Float> = .zero, flags: UInt32 = 0, contentTag: SIMD2<UInt64> = .zero
+    ) {
+        self.page = page
+        self.atlasUV = atlasUV
+        self.placeRect = placeRect
+        self.size = size
+        self.flags = flags
+        self.contentTag = contentTag
+    }
+}
+
+/// The 48-byte shader-visible portion of an auxiliary texture binding.
+@frozen public struct ShaderTexUniform: Sendable, Equatable {
+    public var atlasUV: SIMD4<Float>
+    public var placeRect: SIMD4<Float>
+    public var size: SIMD2<Float>
+    public var flags: UInt32
+    public var padding: UInt32 = 0
+
+    public init(_ slot: ElementShaderTexture = .init()) {
+        atlasUV = slot.atlasUV
+        placeRect = slot.placeRect
+        size = slot.size
+        flags = slot.flags
+    }
+}
+
+internal struct ShaderTexture: Equatable, Sendable {
+    let pixels: Pixels
+    let fit: SurfaceFit?
+    static func == (a: Self, b: Self) -> Bool { a.pixels === b.pixels && a.fit == b.fit }
+}
 
 /// Maximum size in bytes of caller uniform data passed to a custom element shader
 /// (`MAX_SHADER_UNIFORM_BYTES`).
@@ -22,12 +77,12 @@ public let maxShaderPipelines = 64
 
 /// Source language of a `ShaderSpec`.
 ///
-/// Upstream Rune only accepts WGSL. Swift Rune renders through Metal, so it accepts both:
+/// Swift Rune accepts WGSL plus native MSL on Metal.
 /// - `.wgsl`: the upstream contract (the source is appended after `elementShaderPreludeWGSL`).
 ///   On Metal it is translated to MSL by `WGSLToMSL`, which covers the common fragment subset
 ///   (functions, `let`/`var`/`const`, structs, `if`/`for`/`while`/`loop`, vector/matrix types,
 ///   `textureSample*`, the Rune prelude helpers). Shaders using unsupported constructs (pointers,
-///   `switch`, `continuing`, overrides, storage bindings) fail translation and draw unshaded,
+///   `switch`, `continuing`, storage bindings) fail translation and draw unshaded,
 ///   exactly like an upstream WGSL validation failure.
 /// - `.msl`: native Metal Shading Language appended after `elementShaderPreludeMSL`. The entry
 ///   point is a plain function `float4 fs_main(thread const RuneEnv& rune_env, RuneShaderIn in)`
@@ -51,9 +106,8 @@ public struct ShaderSpec: Sendable, Hashable, CustomStringConvertible {
     public let language: ShaderLanguage
     /// Content hash derived from the shader source, entry point and language.
     ///
-    /// Upstream derives it from BLAKE3; Swift uses FNV-1a 64 over the same
-    /// `"rune-element-shader-v1\0" + entry + "\0" + source` byte string (plus a language tag for
-    /// MSL). Only equality matters: it is never persisted or compared across implementations.
+    /// Little-endian prefix of the upstream BLAKE3 digest. Native MSL
+    /// uses a separate language tag to keep the Swift extension distinct.
     public let contentHash: UInt64
 
     /// A WGSL fragment shader using the default `"fs_main"` entry point (`ShaderSpec::new`).
@@ -72,6 +126,15 @@ public struct ShaderSpec: Sendable, Hashable, CustomStringConvertible {
     /// `ShaderSpec::with_entry_point`.
     public static func withEntryPoint(_ source: String, _ entryPoint: String) -> ShaderSpec {
         ShaderSpec(source, entryPoint: entryPoint, language: .wgsl)
+    }
+
+    /// Resolve pipeline constants before hashing so each specialization
+    /// has the same cache identity on WebGPU, OpenGL and Metal.
+    public func specializing(_ constants: [String: Double]) throws -> Self {
+        guard language == .wgsl else {
+            throw ElementShaderSourceError("WGSL pipeline constants require a WGSL shader")
+        }
+        return try Self(WGSLToMSL.resolvingOverrides(source, constants: constants), entryPoint: entryPoint)
     }
 
     /// A native Metal Shading Language fragment shader (Swift extension; see `ShaderLanguage.msl`).
@@ -93,23 +156,13 @@ public struct ShaderSpec: Sendable, Hashable, CustomStringConvertible {
     }
 
     static func hash(source: String, entryPoint: String, language: ShaderLanguage) -> UInt64 {
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        func eat<S: Sequence>(_ bytes: S) where S.Element == UInt8 {
-            for b in bytes {
-                h ^= UInt64(b)
-                h &*= 0x0000_0100_0000_01b3
-            }
-        }
-        eat("rune-element-shader-v1".utf8)
-        eat([0])
-        if language == .msl {
-            eat("msl".utf8)
-            eat([0])
-        }
-        eat(entryPoint.utf8)
-        eat([0])
-        eat(source.utf8)
-        return h
+        var chunks = [Array("rune-element-shader-v1\0".utf8)]
+        if language == .msl { chunks.append(Array("msl\0".utf8)) }
+        chunks.append(Array(entryPoint.utf8))
+        chunks.append([0])
+        chunks.append(Array(source.utf8))
+        let digest = Blake3.hash(chunks: chunks)
+        return digest.prefix(8).reversed().reduce(0) { ($0 << 8) | UInt64($1) }
     }
 }
 
@@ -286,6 +339,35 @@ public struct ElementShader: Sendable, Equatable {
     public private(set) var uniformData: ShaderUniforms
     /// Whether this shader opted into the runtime clock (`u_rune.time`).
     public private(set) var usesClock: Bool
+    public private(set) var pendingMode: ShaderPending = .unshaded
+    internal private(set) var textures: [ShaderTexture] = []
+
+    /// Number of populated input slots, up to four.
+    public var textureCount: Int { textures.count }
+    public var hasTextures: Bool { !textures.isEmpty }
+
+    /// Bind the next input across the full element. Excess inputs are ignored.
+    public func texture(_ pixels: Pixels) -> Self { addingTexture(pixels, fit: nil) }
+
+    /// Bind an input using the element's image placement and filter.
+    public func textureFit(_ pixels: Pixels, _ fit: SurfaceFit) -> Self {
+        addingTexture(pixels, fit: fit)
+    }
+
+    private func addingTexture(_ pixels: Pixels, fit: SurfaceFit?) -> Self {
+        guard textures.count < maxShaderTextures else { return self }
+        var copy = self
+        copy.textures.append(ShaderTexture(pixels: pixels, fit: fit))
+        return copy
+    }
+
+    public func pending(_ mode: ShaderPending) -> Self {
+        var copy = self
+        copy.pendingMode = mode
+        return copy
+    }
+
+    public func hideWhileCompiling() -> Self { pending(.hidden) }
 
     /// An element shader from a `ShaderSpec` (`ElementShader::new`).
     public init(_ spec: ShaderSpec) {
@@ -375,6 +457,8 @@ public struct ElementShaderDraw: Sendable, Equatable {
     /// 16 x `float4` resolved uniform params.
     public var params: [SIMD4<Float>]
     public var paramCount: UInt32
+    public private(set) var pending: ShaderPending
+    public private(set) var textures: [ElementShaderTexture]
     /// Hash of everything above; changes whenever the pass's output can.
     public var stateHash: UInt64
 
@@ -386,7 +470,9 @@ public struct ElementShaderDraw: Sendable, Equatable {
         scale: Float,
         time: Float,
         params: [SIMD4<Float>],
-        paramCount: UInt32
+        paramCount: UInt32,
+        pending: ShaderPending = .unshaded,
+        textures: [ElementShaderTexture] = []
     ) {
         self.layerInstance = layerInstance
         self.spec = spec
@@ -397,23 +483,49 @@ public struct ElementShaderDraw: Sendable, Equatable {
         var p = params
         if p.count < 16 { p += [SIMD4<Float>](repeating: .zero, count: 16 - p.count) }
         self.params = Array(p.prefix(16))
-        self.paramCount = paramCount
+        self.paramCount = min(paramCount, UInt32(maxShaderUniformFloats))
+        self.pending = pending
+        self.textures = Self.fourTextures(textures)
         self.stateHash = Self.hashDrawState(
             specHash: spec.contentHash, logicalSize: logicalSize, elementRect: elementRect,
-            scale: scale, time: time, params: self.params, paramCount: paramCount
+            scale: scale, time: time, params: self.params, paramCount: self.paramCount,
+            pending: self.pending, textures: self.textures
         )
+    }
+
+    // Ordinary passes share one empty table. A value copy is created only
+    // when a caller supplies auxiliary inputs.
+    private static let emptyTextures = [ElementShaderTexture](repeating: .init(), count: maxShaderTextures)
+    private static func fourTextures(_ inputs: [ElementShaderTexture]) -> [ElementShaderTexture] {
+        if inputs.isEmpty { return emptyTextures }
+        if inputs.count == maxShaderTextures { return inputs }
+        var result = emptyTextures
+        for (i, slot) in inputs.prefix(maxShaderTextures).enumerated() { result[i] = slot }
+        return result
+    }
+
+    public func withTextures(_ inputs: [ElementShaderTexture]) -> Self {
+        var copy = self
+        copy.textures = Self.fourTextures(inputs)
+        copy.refreshHash()
+        return copy
+    }
+
+    public func withPending(_ mode: ShaderPending) -> Self {
+        var copy = self
+        copy.pending = mode
+        copy.refreshHash()
+        return copy
     }
 
     static func hashDrawState(
         specHash: UInt64, logicalSize: SIMD2<Float>, elementRect: SIMD4<Float>, scale: Float,
-        time: Float, params: [SIMD4<Float>], paramCount: UInt32
+        time: Float, params: [SIMD4<Float>], paramCount: UInt32,
+        pending: ShaderPending, textures: [ElementShaderTexture]
     ) -> UInt64 {
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        var h: UInt64 = 0
         func mix(_ v: UInt64) {
-            var x = h ^ v
-            x &*= 0x9E37_79B9_7F4A_7C15
-            x ^= x >> 31
-            h = x
+            h = (((h << 5) | (h >> 59)) ^ v) &* 0x517c_c1b7_2722_0a95
         }
         func mixF(_ f: Float) { mix(UInt64(f.bitPattern)) }
         mix(specHash)
@@ -422,20 +534,69 @@ public struct ElementShaderDraw: Sendable, Equatable {
         mixF(scale)
         mixF(time)
         mix(UInt64(paramCount))
-        let active = min(16, (Int(paramCount) + 3) / 4)
+        mix(UInt64(pending.rawValue))
+        let active = (Int(min(paramCount, 64)) + 3) / 4
         for v in params.prefix(active) {
             for i in 0..<4 { mixF(v[i]) }
+        }
+        for slot in textures {
+            mix(UInt64(slot.page ?? .max))
+            if slot.page != nil {
+                for i in 0..<4 { mixF(slot.atlasUV[i]) }
+                for i in 0..<4 { mixF(slot.placeRect[i]) }
+                mixF(slot.size.x)
+                mixF(slot.size.y)
+                mix(UInt64(slot.flags))
+                mix(slot.contentTag.x)
+                mix(slot.contentTag.y)
+            }
         }
         return h
     }
 
-    /// Byte size of the uniform block (`size_of::<UniformBlock>() == 304`).
-    public static let uniformBlockSize = 304
+    /// Keep the device-pixel offset and the cache key in sync when a
+    /// capture or a child surface places this element at a new origin.
+    public mutating func translate(dx: Float, dy: Float) {
+        elementRect.x += dx
+        elementRect.y += dy
+        refreshHash()
+    }
 
-    /// The `RuneShaderUniforms` block as 76 little-endian 32-bit words (`uniform_block`):
+    private mutating func refreshHash() {
+        stateHash = Self.hashDrawState(
+            specHash: spec.contentHash, logicalSize: logicalSize, elementRect: elementRect,
+            scale: scale, time: time, params: params, paramCount: paramCount,
+            pending: pending, textures: textures
+        )
+    }
+
+    /// A traversal may fold surrounding layer markers. Restrict fallback
+    /// lookup to this subtree so identical child shaders never alias.
+    mutating func translate(dx: Float, dy: Float, in instances: inout [RenderInstance],
+                            subtree: Range<Int>, hint: Int) {
+        let packed = packU64ToFloat4(stateHash)
+        func matches(_ slot: Int) -> Bool {
+            instances[slot].params.y == KIND_LAYER && instances[slot].params.w == layerShaderParam &&
+                instances[slot].uv == packed
+        }
+        let slot = subtree.contains(hint) && matches(hint) ? hint : subtree.first(where: matches)
+        translate(dx: dx, dy: dy)
+        if let slot { instances[slot].uv = packU64ToFloat4(stateHash) }
+    }
+
+    /// Byte size of the uniform block (`size_of::<UniformBlock>() == 496`).
+    public static let uniformBlockSize = 496
+
+    /// The `RuneShaderUniforms` block as 124 little-endian 32-bit words (`uniform_block`):
     /// `size`@0, `pixel_size`@8, `layer_offset`@16, `layer_size`@24, `scale`@32, `time`@36,
-    /// `param_count`@40, `srgb_blend`@44, `params`@48.
+    /// `param_count`@40, `srgb_blend`@44, `params`@48, `tex`@304.
     public func uniformBlock(layerRect: SIMD4<Float>, srgbBlend: Bool) -> [UInt32] {
+        uniformBlockWithBound(layerRect: layerRect, srgbBlend: srgbBlend, boundMask: 0xf)
+    }
+
+    /// Zero the whole descriptor for each absent texture, even when its atlas
+    /// entry exists but was evicted or still awaits upload on this device.
+    public func uniformBlockWithBound(layerRect: SIMD4<Float>, srgbBlend: Bool, boundMask: UInt8) -> [UInt32] {
         var words = [UInt32](repeating: 0, count: Self.uniformBlockSize / 4)
         func put(_ i: Int, _ f: Float) { words[i] = f.bitPattern }
         put(0, logicalSize.x); put(1, logicalSize.y)
@@ -448,6 +609,16 @@ public struct ElementShaderDraw: Sendable, Equatable {
         words[11] = srgbBlend ? 1 : 0
         for (i, v) in params.prefix(16).enumerated() {
             for k in 0..<4 { put(12 + i * 4 + k, v[k]) }
+        }
+        for (i, slot) in textures.enumerated() where slot.page != nil && boundMask & (1 << i) != 0 {
+            let base = 76 + i * 12
+            for k in 0..<4 {
+                put(base + k, slot.atlasUV[k])
+                put(base + 4 + k, slot.placeRect[k])
+            }
+            put(base + 8, slot.size.x)
+            put(base + 9, slot.size.y)
+            words[base + 10] = slot.flags
         }
         return words
     }

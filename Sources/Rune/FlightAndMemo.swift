@@ -179,6 +179,13 @@ public final class MatchedFlightRegistry: @unchecked Sendable {
         return targetRect
     }
 
+    internal func releaseHidden() {
+        lock.withLock {
+            previousRects = [:]
+            activeFlights = [:]
+        }
+    }
+
     public var hasActiveFlights: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -234,46 +241,208 @@ public final class MotionGate: @unchecked Sendable {
 
 // MARK: - Subtree Memoization (`rune::memo`)
 
+/// A parent can reuse a previously built child by value, without calling
+/// cached() in its own scope. Discover those edges from shared element
+/// storage only under pressure. Swift keeps retired values alive until the
+/// mutex is released, so their ARC references cannot tell us what survives.
+private protocol RetainedMemoElement {
+    var memoStorageID: ObjectIdentifier? { get }
+    var memoLayoutID: ObjectIdentifier? { get }
+    func appendMemoPins(_ candidates: [ObjectIdentifier: MemoEntryID], to pins: inout [MemoEntryID])
+}
+
+extension El: RetainedMemoElement {
+    fileprivate var memoStorageID: ObjectIdentifier? { _cold.map(ObjectIdentifier.init) }
+    fileprivate var memoLayoutID: ObjectIdentifier? { memoLayoutChildren.map(ObjectIdentifier.init) }
+
+    fileprivate func appendMemoPins(_ candidates: [ObjectIdentifier: MemoEntryID], to pins: inout [MemoEntryID]) {
+        func visit(_ child: Self) {
+            if let storage = child.memoStorageID, let id = candidates[storage] {
+                // Record each occurrence. All references from the same
+                // owner are released together when that owner is evicted.
+                pins.append(id)
+            } else {
+                child.appendMemoPins(candidates, to: &pins)
+            }
+        }
+        for child in children { visit(child) }
+        if let portal = _cold?.portalData {
+            for entry in portal.entries { visit(entry.content) }
+        }
+    }
+}
+
 /// Cache storing memoized `El<State>` subtrees keyed by `id` and `Equatable` dependency snapshots.
 public final class MemoCache: @unchecked Sendable {
     public static let shared = MemoCache()
 
     private struct Entry {
         var deps: Any
-        var equals: (Any) -> Bool
         var srgbBlend: Bool
         var envHash: UInt64
-        var reads: [MemoRead]
-        var nestedIds: [String]
+        var providedIDs: ProvidedScopeIDs?
+        var reads: MemoReadSet
+        var nestedIds: [MemoEntryID]
         var passBuilt: UInt64
         var element: Any
         var virtualRowBox: AnyObject?
+        var footprint: MemoFootprint
+        /// The numeric key needs a prefix only when evicting nested entries.
+        var digestPrefix: String?
+        var depth = 0
+        var coldSince: UInt64 = 0
+        var coldAt: Double = .nan
     }
 
     private let lock = NSLock()
-    private var entries: [String: Entry] = [:]
-    private var entriesWithReadsCount: Int = 0
-    private var generation: UInt64 = 0
-    private var passCounter: UInt64 = 1
-    private var viewReads: [MemoRead] = []
-    private var viewReadsPass: UInt64 = 0
-    private var buildCount: UInt64 = 0
+    private var entries: [MemoEntryID: Entry] = [:]
+    private var parking = ParkedMemoStore()
+    internal var parkedMemoStatistics: ParkedMemoStatistics { lock.withLock { parking.statistics } }
+    internal func parkedMemoRecords() -> [ParkedMemo] { lock.withLock { parking.records } }
 
-    @inline(__always)
-    private func setEntryLocked(_ key: String, _ entry: Entry) {
-        if let old = entries.updateValue(entry, forKey: key), !old.reads.isEmpty {
-            entriesWithReadsCount -= 1
+    #if DEBUG
+    internal func setParkedMemoLimitForTesting(_ limit: Int?) {
+        lock.withLock { parking.limitOverride = limit }
+    }
+    #endif
+
+    /// Publish only the accepted pass. A memo can still be mounted elsewhere
+    /// under a different key, and a retained sibling range has a synthetic key.
+    internal func publishParkedMemos(
+        _ outgoing: [ParkedMemo], live: (ParkedMemo) -> Bool
+    ) {
+        lock.lock()
+        let retired = parking.remove(where: live)
+        var evicted: [ParkedMemo] = []
+        if !outgoing.isEmpty {
+            // Only a tab switch pays for this scan. A body that was rebuilt
+            // or invalidated since its last commit cannot be reactivated.
+            let owners = Set(entries.values.lazy.compactMap {
+                ($0.element as? RetainedMemoElement)?.memoLayoutID
+            })
+            evicted = parking.park(outgoing, owners: owners)
         }
-        if !entry.reads.isEmpty {
-            entriesWithReadsCount += 1
+        withExtendedLifetime((retired, evicted)) { lock.unlock() }
+    }
+
+    internal func recordParkedSplice() {
+        lock.withLock { parking.splices &+= 1 }
+    }
+
+    private func retireParkedLocked(_ entry: Entry?) -> [ParkedMemo] {
+        guard !parking.records.isEmpty,
+              let owner = (entry?.element as? RetainedMemoElement)?.memoLayoutID else { return [] }
+        return parking.remove { $0.owner == owner }
+    }
+
+    private var entriesWithReadsCount: Int = 0
+    private var storageVersion: UInt64 = 0
+    internal private(set) var depPullValidations: UInt64 = 0
+
+    /// User-defined equality can observe or invalidate the same memo cache.
+    /// Recheck its generation after calling out. A removed value can itself
+    /// have a reentrant deinitializer, so keep it alive through unlock.
+    private func inputsMatchLocked<T: Equatable>(
+        _ previous: Any, _ current: T, retaining displaced: inout Any?
+    ) -> Bool {
+        guard let value = previous as? T else { return false }
+        if T.self == Int.self || T.self == UInt64.self || T.self == Bool.self ||
+           T.self == String.self || T.self == CachedDigest.self {
+            return value == current
+        }
+        let before = storageVersion
+        lock.unlock()
+        let matches = value == current
+        lock.lock()
+        if before == storageVersion { return matches }
+        displaced = previous
+        return false
+    }
+
+    /// A selector may evaluate arbitrary application code. Keep the cache
+    /// unlocked while validating it, then reject the hit if reentrant writes
+    /// changed the entry or invalidated the caller's dictionary index.
+    private func readsHoldLocked(_ reads: MemoReadSet, against geometry: MemoGeometry, key: String) -> Bool {
+        if reads.isEmpty { return true }
+        let reportKey = RuneDiagnosticLog.regionMiss ? key : nil
+        switch reads.checkInline(geometry, epoch: TrackedIDGenerator.epoch, reportKey: reportKey) {
+        case .holds: return true
+        case .missed: return false
+        case .needsPull: depPullValidations &+= 1
+        }
+        let before = storageVersion
+        let copy = reads
+        lock.unlock()
+        let valid = copy.holds(against: geometry, reportKey: reportKey)
+        lock.lock()
+        return valid && before == storageVersion
+    }
+
+    private static func replay(_ reads: MemoReadSet, in scope: MemoBuildScope?) {
+        for group in reads.deferred { scope?.record(deferred: group) }
+        for read in reads.immediate {
+            if let scope {
+                scope.record(read)
+            } else if case .tracked(let id, let version) = read {
+                TrackedRecorder.record(id: id, version: version)
+            }
         }
     }
 
-    @inline(__always)
-    private func removeEntryLocked(_ key: String) {
-        if let old = entries.removeValue(forKey: key), !old.reads.isEmpty {
-            entriesWithReadsCount -= 1
+    private var generation: UInt64 = 0
+    private var passCounter: UInt64 = 1
+    private var viewReads = MemoReadSet()
+    private var viewReadsPass: UInt64 = 0
+    private var buildCount: UInt64 = 0
+    private var hitCount: UInt64 = 0
+    #if DEBUG
+    let verification = MemoVerification()
+    #endif
+    private let retention = MemoRetention()
+
+    /// Sample both counters under one lock so frame timings report consistent deltas.
+    internal var cacheCounts: (hits: UInt64, misses: UInt64) {
+        lock.withLock { (hitCount, buildCount) }
+    }
+
+    private func setEntryLocked(_ key: MemoEntryID, _ incoming: Entry) -> (Entry?, [ParkedMemo]) {
+        storageVersion &+= 1
+        var entry = incoming
+        entry.footprint.own += MemoryLayout<Entry>.stride + MemoryLayout<MemoEntryID>.stride
+        entry.footprint.own += key.stringBytes + (entry.digestPrefix?.utf8.count ?? 0)
+        entry.footprint.own += MemoFootprint.extraBytes(for: entry.reads, nested: entry.nestedIds)
+        entry.depth = (key.name ?? entry.digestPrefix ?? "").utf8.reduce(0) { $0 + ($1 == 47 ? 1 : 0) }
+        let replaced = entries.updateValue(entry, forKey: key)
+        if let old = replaced {
+            if !old.reads.isEmpty { entriesWithReadsCount -= 1 }
+            retention.add(-old.footprint.own, cold: old.coldSince != 0, handlerBytes: -old.footprint.handlerBytes)
         }
+        if !entry.reads.isEmpty { entriesWithReadsCount += 1 }
+        retention.add(entry.footprint.own, cold: false, handlerBytes: entry.footprint.handlerBytes)
+        syncMemoTableGaugeLocked()
+        retention.publish()
+        return (replaced, retireParkedLocked(replaced))
+    }
+
+    private func removeEntryLocked(_ key: MemoEntryID, into retired: inout [Entry]) {
+        guard let old = entries.removeValue(forKey: key) else { return }
+        storageVersion &+= 1
+        if !old.reads.isEmpty { entriesWithReadsCount -= 1 }
+        retention.add(-old.footprint.own, cold: old.coldSince != 0, handlerBytes: -old.footprint.handlerBytes)
+        retired.append(old)
+    }
+
+    @inline(__always)
+    private func touchLocked(_ index: Dictionary<MemoEntryID, Entry>.Index, pass: UInt64) {
+        entries.values[index].passBuilt = pass
+        guard entries.values[index].coldSince != 0 else { return }
+        entries.values[index].coldSince = 0
+        entries.values[index].coldAt = .nan
+        let size = entries.values[index].footprint.own
+        let closures = entries.values[index].footprint.handlerBytes
+        retention.add(-size, cold: true, handlerBytes: -closures)
+        retention.add(size, cold: false, handlerBytes: closures)
+        retention.publish()
     }
 
     /// Number of entries currently retained in the cache (`MemoCache::len`).
@@ -320,45 +489,239 @@ public final class MemoCache: @unchecked Sendable {
         advancePass()
     }
 
-    /// Trims unused scratch/storage capacity at rest (`MemoCache::rest`).
-    public func rest() {
-        lock.lock()
-        if entries.capacity > max(entries.count * 2, 64) {
-            entries = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value) })
-        }
-        lock.unlock()
+    /// Excludes cold entries that are retained only for quick remounts.
+    public var liveLen: Int { lock.withLock { entries.count - retention.coldCount } }
+    internal var liveBytes: Int { lock.withLock { retention.chargedLiveBytes } }
+    internal var coldBytes: Int { lock.withLock { retention.chargedColdBytes } }
+    internal var coldCount: Int { lock.withLock { retention.coldCount } }
+
+    internal var tableBytes: Int { lock.withLock { retention.tableBytes } }
+    internal var liveClosureBytes: Int { lock.withLock { retention.liveClosureBytes } }
+    internal var coldClosureBytes: Int { lock.withLock { retention.coldClosureBytes } }
+
+    private func syncMemoTableGaugeLocked() {
+        // Active and parked entries already pay for their key and entry.
+        let unused = entries.capacity - entries.count
+        let slack = unused * (MemoryLayout<MemoEntryID>.stride + MemoryLayout<Entry>.stride)
+        let reads = viewReads.immediate.capacity * MemoryLayout<MemoRead>.stride
+        let deferred = viewReads.deferred.capacity * MemoryLayout<DeferredMemoReads>.stride
+        retention.setTables(slack + entries.capacity + reads + deferred)
     }
 
-    /// Evicts entries not touched or built since `minPass` (`memo::keep_since`).
-    public func keepSince(_ minPass: UInt64) {
+    private func shrinkLocked() {
+        if entries.capacity > max(entries.count * 2, 64) {
+            storageVersion &+= 1
+            entries = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value) })
+        }
+    }
+
+    // A memo can own an arbitrary application object, including one whose
+    // deinitializer consults this cache. Release captures outside the mutex.
+    private func unlockRetiring(_ retired: consuming [Entry], parked: [ParkedMemo] = []) {
+        var projections = parked
+        if !parking.records.isEmpty {
+            for i in retired.indices {
+                if parking.records.isEmpty { break }
+                projections.append(contentsOf: retireParkedLocked(retired[i]))
+            }
+        }
+        syncMemoTableGaugeLocked()
+        retention.publish()
+        withExtendedLifetime((retired, projections)) { lock.unlock() }
+    }
+
+    public func rest() {
+        TrackedRecorder.trimValidationBuffers()
+        flushCold(shrink: true)
+    }
+
+    /// Discard all entries no longer in the committed view.
+    public func flushCold() { flushCold(shrink: false) }
+
+    /// Flush parked projections and compact the backing table while
+    /// preserving every memo reached by the current commit.
+    internal func flushColdAfterViewClose() { flushCold(shrink: true) }
+
+    private func flushCold(shrink: Bool) {
         lock.lock()
-        defer { lock.unlock() }
-        var evicted: [String] = []
-        for (key, value) in entries where value.passBuilt < minPass {
-            evicted.append(key)
+        var retired: [Entry] = []
+        if retention.coldCount != 0 {
+            retired.reserveCapacity(retention.coldCount)
+            let victims = entries.compactMap { id, entry in entry.coldSince == 0 ? nil : id }
+            for key in victims { removeEntryLocked(key, into: &retired) }
         }
-        for key in evicted {
-            removeEntryLocked(key)
+        if shrink { shrinkLocked() }
+        let parked = parking.remove { _ in true }
+        unlockRetiring(retired, parked: parked)
+    }
+
+    /// Keep a bounded recently unmounted generation for reuse on remount.
+    /// Calls without a clock participate in the commit and size budgets.
+    public func keepSince(_ minPass: UInt64) {
+        keepSince(minPass, now: .nan)
+    }
+
+    internal func keepSince(
+        _ minPass: UInt64, now: Double,
+        grace: UInt64 = MemoRetention.grace,
+        countLimit: Int = MemoRetention.entryLimit,
+        byteLimit: Int = MemoRetention.byteLimit
+    ) {
+        lock.lock()
+        guard minPass <= passCounter else { lock.unlock(); return }
+        parking.stamp(now)
+        retention.since = minPass
+        retention.epoch = max(1, retention.epoch &+ 1)
+        let epoch = retention.epoch
+        var victims: [MemoEntryID] = []
+        var oversized: Set<MemoEntryID> = []
+        var index = entries.startIndex
+        while index != entries.endIndex {
+            defer { entries.formIndex(after: &index) }
+            let (id, item) = entries[index]
+            if item.passBuilt >= minPass {
+                if item.coldSince != 0 { touchLocked(index, pass: item.passBuilt) }
+                continue
+            }
+            if grace == 0 || countLimit <= 0 || byteLimit <= 0 || item.footprint.mustDrop {
+                victims.append(id)
+                continue
+            }
+            if item.footprint.maximum > byteLimit {
+                oversized.insert(id)
+                continue
+            }
+            if item.coldSince == 0 {
+                entries.values[index].coldSince = epoch
+                entries.values[index].coldAt = now.isFinite ? now : .nan
+                retention.add(-item.footprint.own, cold: false, handlerBytes: -item.footprint.handlerBytes)
+                retention.add(item.footprint.own, cold: true, handlerBytes: item.footprint.handlerBytes)
+            } else if epoch >= item.coldSince && epoch - item.coldSince >= grace {
+                victims.append(id)
+            }
         }
+
+        var retired: [Entry] = []
+        for id in victims { removeEntryLocked(id, into: &retired) }
+        if !oversized.isEmpty {
+            dropWithColdParentsLocked(oversized, protected: [], into: &retired)
+        }
+        if retention.coldCount > max(0, countLimit) || retention.coldBytes > max(0, byteLimit) {
+            trimColdLocked(countLimit: countLimit, byteLimit: byteLimit, into: &retired)
+        }
+        unlockRetiring(retired)
+    }
+
+    /// Evict oldest roots first. When a removed root releases its final
+    /// reference to a cold descendant, prefer that descendant to another
+    /// complete row. Stop immediately once both budgets fit.
+    private func trimColdLocked(countLimit: Int, byteLimit: Int, into retired: inout [Entry]) {
+        var ordered = [MemoRetention.Candidate]()
+        ordered.reserveCapacity(retention.coldCount)
+        var nestedStorage = [ObjectIdentifier: MemoEntryID]()
+        for (id, item) in entries where item.coldSince != 0 {
+            ordered.append(.init(id: id, coldSince: item.coldSince, pass: item.passBuilt, depth: item.depth))
+            if item.depth > 0, let storage = (item.element as? RetainedMemoElement)?.memoStorageID {
+                nestedStorage[storage] = id
+            }
+        }
+        var pins = [MemoEntryID: Int]()
+        var children = [MemoEntryID: [MemoEntryID]]()
+        for (id, item) in entries {
+            var nested = item.nestedIds
+            if !nestedStorage.isEmpty {
+                (item.element as? RetainedMemoElement)?.appendMemoPins(nestedStorage, to: &nested)
+            }
+            guard !nested.isEmpty else { continue }
+            children[id] = nested
+            for child in nested { pins[child, default: 0] += 1 }
+        }
+        ordered.sort(by: MemoRetention.Candidate.older)
+        var cascade: [MemoEntryID] = []
+        for victim in ordered {
+            guard victim.depth == 0 || pins[victim.id, default: 0] == 0 else { continue }
+            cascade.append(victim.id)
+            while let id = cascade.popLast() {
+                if retention.coldCount <= countLimit && retention.coldBytes <= byteLimit { return }
+                guard let entry = entries[id], entry.coldSince != 0 else { continue }
+                removeEntryLocked(id, into: &retired)
+                for child in children[id] ?? [] {
+                    pins[child, default: 0] -= 1
+                    if pins[child] == 0 { cascade.append(child) }
+                }
+            }
+        }
+    }
+
+    private func dropWithColdParentsLocked(
+        _ victims: Set<MemoEntryID>, protected: Set<MemoEntryID>, into retired: inout [Entry]
+    ) {
+        var dropped = victims
+        while !dropped.isEmpty {
+            for id in dropped { removeEntryLocked(id, into: &retired) }
+            var parents = Set<MemoEntryID>()
+            for (id, item) in entries where item.coldSince != 0 && !protected.contains(id) {
+                if item.nestedIds.contains(where: dropped.contains) { parents.insert(id) }
+            }
+            dropped = parents
+        }
+    }
+
+    /// An active window may stop committing but continue to animate. Expire
+    /// only entries proven cold by a prior full view commit. A remount between
+    /// commits may still retain nested entries reachable from a live root.
+    @discardableResult
+    internal func trimUnused(now: Double, maximumAge: Double = MemoRetention.ageLimit) -> Int {
+        TrackedRecorder.trimValidationBuffers()
+        lock.lock()
+        var retired: [Entry] = []
+        if now.isFinite && retention.since > 0 && retention.coldCount > 0 {
+            var victims = Set<MemoEntryID>()
+            for (id, item) in entries where item.coldSince != 0 && item.passBuilt < retention.since {
+                let elapsed = now - item.coldAt
+                if elapsed.isFinite && elapsed >= maximumAge { victims.insert(id) }
+            }
+            if !victims.isEmpty {
+                var protected: Set<MemoEntryID> = []
+                var pending: [MemoEntryID] = []
+                for item in entries.values where item.coldSince == 0 || item.passBuilt >= retention.since {
+                    pending.append(contentsOf: item.nestedIds)
+                }
+                while let id = pending.popLast() {
+                    guard protected.insert(id).inserted, let item = entries[id] else { continue }
+                    pending.append(contentsOf: item.nestedIds)
+                }
+                victims.subtract(protected)
+                dropWithColdParentsLocked(victims, protected: protected, into: &retired)
+            }
+        }
+        shrinkLocked()
+        let count = retired.count
+        let parked = parking.trim(at: now, maximumAge: maximumAge)
+        unlockRetiring(retired, parked: parked)
+        return count
     }
 
     /// Removes specific scoped cache entries by key.
     public func removeEntries(ids: Set<String>) {
+        removeEntries(keys: Set(ids.map(MemoEntryID.named)))
+    }
+
+    internal func removeEntries(keys ids: Set<MemoEntryID>) {
         guard !ids.isEmpty else { return }
         lock.lock()
-        for id in ids {
-            removeEntryLocked(id)
-        }
-        lock.unlock()
+        var retired: [Entry] = []
+        for id in ids { removeEntryLocked(id, into: &retired) }
+        unlockRetiring(retired)
     }
 
     /// Marks cached entries used when their enclosing cached virtual row is reused directly (`keep_rows`, `25916a93`).
-    func touchEntries(ids: Set<String>, pass: UInt64) {
+    func touchEntries(ids: Set<MemoEntryID>, pass: UInt64) {
         guard !ids.isEmpty else { return }
         lock.lock()
         for id in ids {
-            if let index = entries.index(forKey: id), entries.values[index].passBuilt != pass {
-                entries.values[index].passBuilt = pass
+            if let index = entries.index(forKey: id), entries.values[index].passBuilt != pass || entries.values[index].coldSince != 0 {
+                touchLocked(index, pass: pass)
             }
         }
         lock.unlock()
@@ -375,18 +738,19 @@ public final class MemoCache: @unchecked Sendable {
         getOrBuildMemo(
             rawId: id,
             deps: deps,
-            ignoreDuplicateGuard: false,
-            callerLocation: "\(file):\(line):\(column)",
+            callerFile: file,
+            callerLine: line,
+            callerColumn: column,
             build: build
         )
     }
 
     func getOrBuildMemo<State, Deps: Equatable>(
         rawId: String,
+        numericId: MemoEntryID? = nil,
         elementKey: String? = nil,
+        materializeKey: () -> String? = { nil },
         deps: Deps,
-        ignoreDuplicateGuard: Bool = false,
-        callerLocation: String? = nil,
         site: String = "",
         callerFile: String? = nil,
         callerLine: UInt = 0,
@@ -396,17 +760,18 @@ public final class MemoCache: @unchecked Sendable {
     ) -> (element: El<State>, hit: Bool) {
         let srgb = Theme.blendsSrgb()
         let scope = MemoScope.current
-        let scopedId = scope?.scopedId(for: rawId) ?? rawId
+        let scopedId = numericId ?? .named(scope?.scopedId(for: rawId) ?? rawId)
         let env = scope?.envHash ?? MemoScope.activeEnvHash
+        let providedIDs = captureProvided()?.ids
         let curGeometry = scope?.geometry ?? MemoGeometry()
 
         func attachMemoKey(_ el: El<State>) -> El<State> {
-            let key = elementKey ?? rawId
-            guard !key.hasPrefix("cached:") else { return el }
+            guard numericId == nil else { return el }
+            let key = elementKey ?? materializeKey() ?? rawId
             let existing = el.keyId
             if let existing, existing != key {
                 let resolvedSite = !site.isEmpty ? site
-                    : (callerLocation ?? callerFile.map { "\($0):\(callerLine)" } ?? "")
+                    : (callerFile.map { "\($0):\(callerLine)" } ?? "")
                 PerfWarn.memoKeyReplaced(
                     id: key,
                     existing: existing,
@@ -419,49 +784,54 @@ public final class MemoCache: @unchecked Sendable {
                     out = out.key(key, file: callerFile, line: callerLine, column: callerColumn)
                 } else {
                     out = out.key(key)
-                    if let callerLocation { out.keyLocation = callerLocation }
                 }
             }
             return out
         }
 
+        if scope?.verificationPass == .rebuild { return (attachMemoKey(build()), false) }
+
         // Same-pass duplicate memo IDs bypass caching (`memo.rs:1067`), but still propagate reads
         // made inside the colliding build to the enclosing memo.
-        if !ignoreDuplicateGuard, let scope, !scope.isVerificationDryRun {
+        if numericId == nil, let scope, !scope.isVerificationDryRun {
             if !scope.seenScopedIds.insert(scopedId).inserted {
                 let savedTracked = TrackedRecorder.pause()
                 scope.prefixStack.append(rawId)
-                scope.readFrames.append([])
+                scope.readFrames.append(MemoReadSet())
                 scope.nestedFrames.append([])
                 let built = attachMemoKey(build())
                 TrackedRecorder.resume(savedTracked)
-                let capturedReads = scope.readFrames.popLast() ?? []
+                let capturedReads = scope.readFrames.popLast() ?? MemoReadSet()
                 _ = scope.nestedFrames.popLast()
                 _ = scope.prefixStack.popLast()
-                for r in capturedReads { scope.record(r) }
+                Self.replay(capturedReads, in: scope)
                 return (built, false)
             }
         }
 
+        var displaced: Any?
+        defer { withExtendedLifetime(displaced) {} }
         lock.lock()
         if let entryIndex = entries.index(forKey: scopedId),
            entries.values[entryIndex].srgbBlend == srgb,
            entries.values[entryIndex].envHash == env,
-           entries.values[entryIndex].equals(deps),
-           entries.values[entryIndex].reads.allSatisfy({ $0.matches(curGeometry) }),
+           RuneDiagnosticLog.matches(entries.values[entryIndex].providedIDs == providedIDs, rawId, "provided"),
+           RuneDiagnosticLog.matches(inputsMatchLocked(entries.values[entryIndex].deps, deps, retaining: &displaced), rawId, "version"),
+           readsHoldLocked(entries.values[entryIndex].reads, against: curGeometry, key: rawId),
            let cached = entries.values[entryIndex].element as? El<State> {
             let dryRun = scope?.isVerificationDryRun ?? false
             let recordedReads = entries.values[entryIndex].reads
             let cachedDeps = onReuse != nil ? (entries.values[entryIndex].deps as? Deps) : nil
-            var singleNested: String?
-            var touchedNested: Set<String> = []
+            var singleNested: MemoEntryID?
+            var touchedNested: Set<MemoEntryID> = []
             if !dryRun {
+                hitCount &+= 1
                 let pass = scope?.pass ?? passCounter
-                entries.values[entryIndex].passBuilt = pass
+                touchLocked(entryIndex, pass: pass)
                 let nested = entries.values[entryIndex].nestedIds
                 if nested.count == 1, let childIndex = entries.index(forKey: nested[0]),
                    entries.values[childIndex].nestedIds.isEmpty {
-                    entries.values[childIndex].passBuilt = pass
+                    touchLocked(childIndex, pass: pass)
                     singleNested = nested[0]
                 } else if !nested.isEmpty {
                     touchedNested = markNestedTouchedLocked(nested, pass: pass)
@@ -469,9 +839,14 @@ public final class MemoCache: @unchecked Sendable {
             }
             lock.unlock()
             if !dryRun {
+                #if DEBUG
+                if let scope, numericId == nil {
+                    verification.verify(cached, id: rawId, scope: scope) { attachMemoKey(build()) }
+                }
+                #endif
                 if let onReuse, let cachedDeps { onReuse(cachedDeps) }
                 if !recordedReads.isEmpty {
-                    for r in recordedReads { scope?.record(r) }
+                    Self.replay(recordedReads, in: scope)
                 }
                 scope?.recordNested(scopedId)
                 scope?.allTouchedScopedIds.insert(scopedId)
@@ -484,33 +859,46 @@ public final class MemoCache: @unchecked Sendable {
             return (cached, true)
         }
         lock.unlock()
+        // A changed version in a region verification pass should expose a
+        // mismatch, but must leave the committed entry and counters alone.
+        if scope?.isVerificationDryRun == true { return (attachMemoKey(build()), false) }
 
         let savedTracked = TrackedRecorder.pause()
-        scope?.prefixStack.append(rawId)
-        scope?.readFrames.append([])
+        scope?.prefixStack.append(numericId?.childPathComponent ?? rawId)
+        scope?.readFrames.append(MemoReadSet())
         scope?.nestedFrames.append([])
         var built = attachMemoKey(build())
-        if !built.children.isEmpty { built.memoLayoutChildren = MemoLayoutChildren(built.children) }
+        let ownsRootHandlers = built._cold?.memoInspection == nil
+        if numericId == nil {
+            built.ensureCold().memoInspection = ElementMemo(
+                path: ElementMemo.path(in: scope, rawId: rawId),
+                version: ElementMemo.digest(deps, env: env, fallback: scope?.pass ?? 0)
+            )
+        }
+        let ownsChildren = built.sealMemo()
         TrackedRecorder.resume(savedTracked)
-        let capturedReads = scope?.readFrames.popLast() ?? []
+        let capturedReads = scope?.readFrames.popLast() ?? MemoReadSet()
         let capturedNested = scope?.nestedFrames.popLast() ?? []
         _ = scope?.prefixStack.popLast()
 
-        let pass = scope?.pass ?? passCounter
+        let footprint = MemoFootprint.root(built, ownsChildren: ownsChildren, ownsRootHandlers: ownsRootHandlers)
         lock.lock()
+        let pass = scope?.pass ?? passCounter
         buildCount &+= 1
-        setEntryLocked(scopedId, Entry(
+        let replaced = setEntryLocked(scopedId, Entry(
             deps: deps,
-            equals: { other in (other as? Deps) == deps },
             srgbBlend: srgb,
             envHash: env,
+            providedIDs: providedIDs,
             reads: capturedReads,
             nestedIds: capturedNested,
             passBuilt: pass,
-            element: built
+            element: built,
+            footprint: footprint,
+            digestPrefix: numericId == nil ? nil : scope?.scopedId(for: "")
         ))
-        lock.unlock()
-        for r in capturedReads { scope?.record(r) }
+        withExtendedLifetime(replaced) { lock.unlock() }
+        Self.replay(capturedReads, in: scope)
         scope?.recordNested(scopedId)
         scope?.allTouchedScopedIds.insert(scopedId)
         return (built, false)
@@ -518,37 +906,49 @@ public final class MemoCache: @unchecked Sendable {
 
     func getOrBuildRegion<State, Inputs: Equatable>(
         rawId: String,
+        materializeKey: () -> String? = { nil },
         inputs: Inputs,
         build: () -> El<State>
     ) -> (element: El<State>, hit: Bool) {
         let srgb = Theme.blendsSrgb()
         let scope = MemoScope.current
-        let scopedId = "region:\(scope?.scopedId(for: rawId) ?? rawId)"
+        let scopedId = MemoEntryID.named("region:\(scope?.scopedId(for: rawId) ?? rawId)")
         let env = scope?.envHash ?? MemoScope.activeEnvHash
+        let providedIDs = captureProvided()?.ids
         let curGeometry = scope?.geometry ?? MemoGeometry()
+
+        if scope?.isVerificationDryRun == true {
+            var result = build()
+            if result.keyId == nil { result = result.key(materializeKey() ?? rawId) }
+            return (result, false)
+        }
 
         // Same-pass duplicate region IDs bypass caching (`memo.rs:638,663-664`).
         if let scope, !scope.isVerificationDryRun {
             if !scope.seenScopedIds.insert(scopedId).inserted {
                 var built = build()
-                if !rawId.hasPrefix("cached:") && built.keyId == nil { built = built.key(rawId) }
+                if built.keyId == nil { built = built.key(materializeKey() ?? rawId) }
                 return (built, false)
             }
         }
 
+        var displaced: Any?
+        defer { withExtendedLifetime(displaced) {} }
         lock.lock()
         if let entryIndex = entries.index(forKey: scopedId),
            entries.values[entryIndex].srgbBlend == srgb,
            entries.values[entryIndex].envHash == env,
-           entries.values[entryIndex].equals(inputs),
-           entries.values[entryIndex].reads.allSatisfy({ $0.matches(curGeometry) }),
+           RuneDiagnosticLog.matches(entries.values[entryIndex].providedIDs == providedIDs, rawId, "provided"),
+           RuneDiagnosticLog.matches(inputsMatchLocked(entries.values[entryIndex].deps, inputs, retaining: &displaced), rawId, "version"),
+           readsHoldLocked(entries.values[entryIndex].reads, against: curGeometry, key: rawId),
            let cached = entries.values[entryIndex].element as? El<State> {
             let dryRun = scope?.isVerificationDryRun ?? false
             let recordedReads = entries.values[entryIndex].reads
-            var touchedNested: Set<String> = []
+            var touchedNested: Set<MemoEntryID> = []
             if !dryRun {
+                hitCount &+= 1
                 let pass = scope?.pass ?? passCounter
-                entries.values[entryIndex].passBuilt = pass
+                touchLocked(entryIndex, pass: pass)
                 let nested = entries.values[entryIndex].nestedIds
                 if !nested.isEmpty {
                     touchedNested = markNestedTouchedLocked(nested, pass: pass)
@@ -557,7 +957,7 @@ public final class MemoCache: @unchecked Sendable {
             lock.unlock()
             if !dryRun {
                 if !recordedReads.isEmpty {
-                    for r in recordedReads { scope?.record(r) }
+                    Self.replay(recordedReads, in: scope)
                 }
                 scope?.recordNested(scopedId)
                 scope?.allTouchedScopedIds.insert(scopedId)
@@ -566,16 +966,16 @@ public final class MemoCache: @unchecked Sendable {
                 }
                 #if DEBUG
                 let savedTracked = TrackedRecorder.pause()
-                let prevDry = scope?.isVerificationDryRun ?? false
-                scope?.isVerificationDryRun = true
+                let previous = scope?.verificationPass ?? .normal
+                scope?.verificationPass = .checkRegionInputs
                 scope?.prefixStack.append("region:\(rawId)")
-                scope?.readFrames.append([])
+                scope?.readFrames.append(MemoReadSet())
                 scope?.nestedFrames.append([])
                 MemoRegionWarningsStore.recordIfMismatch(id: rawId, reused: cached, rebuild: build)
                 _ = scope?.nestedFrames.popLast()
                 _ = scope?.readFrames.popLast()
                 _ = scope?.prefixStack.popLast()
-                scope?.isVerificationDryRun = prevDry
+                scope?.verificationPass = previous
                 TrackedRecorder.resume(savedTracked)
                 #endif
             }
@@ -588,130 +988,155 @@ public final class MemoCache: @unchecked Sendable {
 
         TrackedRecorder.pushEmpty()
         scope?.prefixStack.append("region:\(rawId)")
-        scope?.readFrames.append([])
+        scope?.readFrames.append(MemoReadSet())
         scope?.nestedFrames.append([])
 
         var built = build()
-        if !rawId.hasPrefix("cached:") && built.keyId == nil { built = built.key(rawId) }
+        if built.keyId == nil { built = built.key(materializeKey() ?? rawId) }
 
-        if !built.children.isEmpty { built.memoLayoutChildren = MemoLayoutChildren(built.children) }
+        let ownsRootHandlers = built._cold?.memoInspection == nil
+        let ownsChildren = built.sealMemo()
         let trackedDeps = TrackedRecorder.pop()
-        var capturedReads = scope?.readFrames.popLast() ?? []
+        built.ensureCold().memoInspection = ElementMemo(
+            path: ElementMemo.path(in: scope, rawId: rawId),
+            version: ElementMemo.digest(inputs, env: env, fallback: scope?.pass ?? 0, tracked: Dictionary(uniqueKeysWithValues: trackedDeps.map { ($0.id, $0.version) }))
+        )
+        var capturedReads = scope?.readFrames.popLast() ?? MemoReadSet()
         let capturedNested = scope?.nestedFrames.popLast() ?? []
         _ = scope?.prefixStack.popLast()
 
-        for (cellId, ver) in trackedDeps {
-            capturedReads.append(.tracked(cellId: cellId, version: ver))
+        // Nested cache hits record their reads in MemoScope as well as
+        // replaying them into the parent recorder. Preserve first-read
+        // order across the whole region, including the guards controlling
+        // whether a child selector may run.
+        if !trackedDeps.isEmpty {
+            capturedReads.immediate.removeAll { if case .tracked = $0 { true } else { false } }
+            for (cellId, ver) in trackedDeps {
+                capturedReads.immediate.append(.tracked(cellId: cellId, version: ver))
+            }
         }
 
-        let pass = scope?.pass ?? passCounter
+        let footprint = MemoFootprint.root(built, ownsChildren: ownsChildren, ownsRootHandlers: ownsRootHandlers)
         lock.lock()
+        let pass = scope?.pass ?? passCounter
         buildCount &+= 1
-        setEntryLocked(scopedId, Entry(
+        let replaced = setEntryLocked(scopedId, Entry(
             deps: inputs,
-            equals: { other in (other as? Inputs) == inputs },
             srgbBlend: srgb,
             envHash: env,
+            providedIDs: providedIDs,
             reads: capturedReads,
             nestedIds: capturedNested,
             passBuilt: pass,
-            element: built
+            element: built,
+            footprint: footprint
         ))
-        lock.unlock()
-        for r in capturedReads { scope?.record(r) }
+        withExtendedLifetime(replaced) { lock.unlock() }
+        Self.replay(capturedReads, in: scope)
         scope?.recordNested(scopedId)
         scope?.allTouchedScopedIds.insert(scopedId)
         return (built, false)
     }
 
     @discardableResult
-    private func markNestedTouchedLocked(_ nestedIds: [String], pass: UInt64) -> Set<String> {
+    private func markNestedTouchedLocked(_ nestedIds: [MemoEntryID], pass: UInt64) -> Set<MemoEntryID> {
         guard !nestedIds.isEmpty else { return [] }
         var queue = nestedIds
-        var visited: Set<String> = []
+        var visited: Set<MemoEntryID> = []
         while let nid = queue.popLast() {
             guard visited.insert(nid).inserted, let idx = entries.index(forKey: nid) else { continue }
-            entries.values[idx].passBuilt = pass
+            touchLocked(idx, pass: pass)
             let grandchildren = entries.values[idx].nestedIds
             if !grandchildren.isEmpty { queue.append(contentsOf: grandchildren) }
         }
         return visited
     }
 
-    /// Returns `true` if any cached entry from the most recent pass read layout/caret geometry that differs in `geometry`.
-    func setViewReads(_ reads: [MemoRead], pass: UInt64) {
+    func setViewReads(_ reads: MemoReadSet, pass: UInt64) {
         lock.lock()
+        let old = viewReads
         viewReads = reads
         viewReadsPass = pass
-        lock.unlock()
+        syncMemoTableGaugeLocked()
+        withExtendedLifetime(old) { lock.unlock() }
     }
 
     func appendViewReads(_ reads: [MemoRead], pass: UInt64) {
+        appendViewReads(MemoReadSet(immediate: reads), pass: pass)
+    }
+
+    func appendViewReads(_ reads: MemoReadSet, pass: UInt64) {
         guard !reads.isEmpty else { return }
         lock.lock()
         if viewReadsPass != pass {
+            let old = viewReads
             viewReads = reads
             viewReadsPass = pass
+            syncMemoTableGaugeLocked()
+            withExtendedLifetime(old) { lock.unlock() }
         } else {
-            viewReads.append(contentsOf: reads)
+            viewReads.immediate.append(contentsOf: reads.immediate)
+            for group in reads.deferred { viewReads.record(group) }
+            syncMemoTableGaugeLocked()
+            lock.unlock()
         }
-        lock.unlock()
     }
 
     /// An unobserved frame does not need to assemble geometry for every mounted key.
     internal func hasInvalidatedReads(computing geometry: () -> MemoGeometry) -> Bool {
         let hasReads = lock.withLock {
-            (viewReadsPass == passCounter && !viewReads.isEmpty)
-                || (entriesWithReadsCount > 0 && entries.values.contains { $0.passBuilt == passCounter && !$0.reads.isEmpty })
+            (viewReadsPass == passCounter && viewReads.hasObservations)
+                || (entriesWithReadsCount > 0 && entries.values.contains { $0.passBuilt == passCounter && $0.reads.hasObservations })
         }
-        return hasReads && hasInvalidatedReads(against: geometry())
+        return hasReads && hasInvalidatedReads(against: geometry(), settling: true)
     }
 
     public func hasInvalidatedReads(against geometry: [String: MemoElementGeometry]) -> Bool {
         hasInvalidatedReads(against: MemoGeometry(geometry))
     }
 
-    private func hasInvalidatedReads(against geometry: MemoGeometry) -> Bool {
+    private func hasInvalidatedReads(against geometry: MemoGeometry, settling: Bool = false) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        if viewReadsPass == passCounter {
-            for r in viewReads where !r.matches(geometry) {
-                return true
-            }
-        }
-        if entriesWithReadsCount > 0 {
-            for (_, entry) in entries where entry.passBuilt == passCounter && !entry.reads.isEmpty {
-                for r in entry.reads where !r.matches(geometry) {
-                    return true
-                }
-            }
+        let top = viewReadsPass == passCounter ? viewReads : MemoReadSet()
+        let pass = passCounter
+        let current = entriesWithReadsCount == 0 ? [:] : entries
+        lock.unlock()
+        if !top.holds(against: geometry, settling: settling) { return true }
+        for entry in current.values where entry.passBuilt == pass && !entry.reads.isEmpty {
+            if !entry.reads.holds(against: geometry, settling: settling) { return true }
         }
         return false
     }
 
-    internal func observesTrackedCell(_ id: UInt32) -> Bool {
-        func readsCell(_ reads: [MemoRead]) -> Bool {
-            reads.contains { read in
-                guard case .tracked(let cellId, _) = read else { return false }
-                return cellId == id
-            }
-        }
+    internal func observesTrackedCell(_ id: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return (viewReadsPass == passCounter && readsCell(viewReads))
+        return (viewReadsPass == passCounter && viewReads.observes(id))
             || (entriesWithReadsCount > 0 && entries.values.contains {
-                $0.passBuilt == passCounter && readsCell($0.reads)
+                $0.passBuilt == passCounter && $0.reads.observes(id)
             })
     }
 
     /// Drops all cached subtrees (e.g. on hot reload or theme change).
     public func invalidateAll() {
         lock.lock()
-        defer { lock.unlock() }
-        entries.removeAll()
+        let retired = (entries, viewReads, parking.remove { _ in true })
+        storageVersion &+= 1
+        entries = [:]
         entriesWithReadsCount = 0
-        viewReads.removeAll()
+        viewReads = MemoReadSet()
+        retention.clear()
         generation &+= 1
+        withExtendedLifetime(retired) { lock.unlock() }
+    }
+
+    /// Inspect hidden, memoized branches as well as the mounted tree.
+    internal func visitStoredElements<State>(as: State.Type, _ body: (borrowing El<State>) -> Void) {
+        lock.withLock {
+            for item in entries.values {
+                if let element = item.element as? El<State> { body(element) }
+            }
+        }
     }
 
     /// Alias matching `memo::MemoCache::clear`.
@@ -720,17 +1145,22 @@ public final class MemoCache: @unchecked Sendable {
     }
 
     public func invalidate(id: String) {
+        invalidateEntry(.named(id))
+    }
+
+    internal func invalidateEntry(_ id: MemoEntryID) {
         lock.lock()
-        defer { lock.unlock() }
-        removeEntryLocked(id)
+        var retired: [Entry] = []
+        removeEntryLocked(id, into: &retired)
+        unlockRetiring(retired)
     }
 
     /// Removes all cached entries where the full key or any `/`-delimited segment starts with `prefix` (including `region:` segments).
     public func evictPrefix(_ prefix: String) {
         lock.lock()
-        defer { lock.unlock() }
-        var evicted: [String] = []
-        for key in entries.keys {
+        var evicted: [MemoEntryID] = []
+        for (id, entry) in entries {
+            let key = id.name ?? entry.digestPrefix ?? ""
             let matchesWhole = key.hasPrefix(prefix) || key.hasPrefix("region:\(prefix)")
             let matchesSegment = !matchesWhole && key.split(separator: "/").contains { seg in
                 if seg.hasPrefix(prefix) { return true }
@@ -740,13 +1170,13 @@ public final class MemoCache: @unchecked Sendable {
                 return false
             }
             if matchesWhole || matchesSegment {
-                evicted.append(key)
+                evicted.append(id)
             }
         }
-        for key in evicted {
-            removeEntryLocked(key)
-        }
+        var retired: [Entry] = []
+        for key in evicted { removeEntryLocked(key, into: &retired) }
         generation &+= 1
+        unlockRetiring(retired)
     }
 
     public func invalidateByPrefix(_ prefix: String) {
@@ -762,19 +1192,10 @@ public final class MemoCache: @unchecked Sendable {
     /// Returns cached region element if all previously read `Tracked` cell versions still match.
     func getRegionIfValid<State>(id: String) -> El<State>? {
         let srgb = Theme.blendsSrgb()
-        lock.lock()
-        defer { lock.unlock() }
-        guard let existing = entries["region:\(id)"],
+        guard let existing = lock.withLock({ entries[.named("region:\(id)")] }),
               existing.srgbBlend == srgb,
-              let cached = existing.element as? El<State> else {
-            return nil
-        }
-        for r in existing.reads {
-            if case .tracked(let cellId, let recordedVer) = r,
-               TrackedIDGenerator.version(for: cellId) != recordedVer {
-                return nil
-            }
-        }
+              let cached = existing.element as? El<State>,
+              existing.reads.holds(against: nil) else { return nil }
         return cached
     }
 }
@@ -806,8 +1227,8 @@ private final class VirtualRowMemoBox<State, Inputs: Equatable, Context: AnyObje
     struct VariantSlot {
         var element: El<State>
         var context: Context
-        var reads: [MemoRead]
-        var nestedIds: [String]
+        var reads: MemoReadSet
+        var nestedIds: [MemoEntryID]
         var rowLayout: VirtualRowLayout<State>?
     }
 
@@ -839,15 +1260,15 @@ extension MemoCache {
         build: (Context) -> El<State>
     ) -> VirtualRowContent<State> {
         let srgb = Theme.blendsSrgb()
-        let scopedId = scope.scopedId(for: id)
+        let scopedId = MemoEntryID.named(scope.scopedId(for: id))
         let env = scope.envHash
+        let providedIDs = captureProvided()?.ids
         let curGeometry = scope.geometry
         let dryRun = scope.isVerificationDryRun
         let pass = scope.pass
         let useSecondary = (variant == true)
 
         func attachMemoKey(_ el: El<State>) -> El<State> {
-            guard !id.hasPrefix("cached:") else { return el }
             let existing = el.keyId
             if let existing, existing != id {
                 PerfWarn.memoKeyReplaced(id: id, existing: existing, site: "\(callerFile):\(callerLine)")
@@ -855,6 +1276,8 @@ extension MemoCache {
             if existing == id { return el }
             return el.key(id, file: callerFile, line: callerLine, column: callerColumn)
         }
+
+        if dryRun { return VirtualRowContent(attachMemoKey(build(makeContext()))) }
 
         // Same-pass duplicate IDs bypass caching (`memo.rs:1067`).
         if !dryRun, !scope.seenScopedIds.insert(scopedId).inserted {
@@ -865,14 +1288,14 @@ extension MemoCache {
         var existingBox: VirtualRowMemoBox<State, Inputs, Context>?
         var hitSlot: VirtualRowMemoBox<State, Inputs, Context>.VariantSlot?
         var otherLayout: VirtualRowLayout<State>?
-        var singleNested: String?
-        var touchedNested: Set<String> = []
+        var singleNested: MemoEntryID?
+        var touchedNested: Set<MemoEntryID> = []
 
-        func touchNestedLocked(_ ids: [String]) {
+        func touchNestedLocked(_ ids: [MemoEntryID]) {
             if ids.isEmpty { return }
             if ids.count == 1, let childIdx = entries.index(forKey: ids[0]),
                entries.values[childIdx].nestedIds.isEmpty {
-                entries.values[childIdx].passBuilt = pass
+                touchLocked(childIdx, pass: pass)
                 if singleNested == nil && touchedNested.isEmpty {
                     singleNested = ids[0]
                 } else if singleNested != ids[0] {
@@ -894,12 +1317,15 @@ extension MemoCache {
             }
         }
 
+        var displaced: Any?
+        defer { withExtendedLifetime(displaced) {} }
         lock.lock()
         if let entryIndex = entries.index(forKey: scopedId),
+           RuneDiagnosticLog.matches(inputsMatchLocked(entries.values[entryIndex].deps, deps, retaining: &displaced), id, "version"),
            let box = entries.values[entryIndex].virtualRowBox as? VirtualRowMemoBox<State, Inputs, Context>,
            box.srgbBlend == srgb,
            box.envHash == env,
-           box.deps == deps {
+           RuneDiagnosticLog.matches(entries.values[entryIndex].providedIDs == providedIDs, id, "provided") {
             existingBox = box
             // Share the primary variant's layout projection when building or hitting secondary.
             if !dryRun, variantsShareLayout, useSecondary, var primary = box.primary,
@@ -915,15 +1341,18 @@ extension MemoCache {
                 }
             }
             let active = useSecondary ? box.secondary : box.primary
-            if let active, active.reads.allSatisfy({ $0.matches(curGeometry) }) {
+            let before = storageVersion
+            if let active, readsHoldLocked(active.reads, against: curGeometry, key: id) {
                 hitSlot = active
                 if !dryRun {
-                    entries.values[entryIndex].passBuilt = pass
+                    hitCount &+= 1
+                    touchLocked(entryIndex, pass: pass)
                     let hadReads = !entries.values[entryIndex].reads.isEmpty
                     let hasReads = !active.reads.isEmpty
                     if hadReads != hasReads {
                         entriesWithReadsCount += hasReads ? 1 : -1
                     }
+                    storageVersion &+= 1
                     entries.values[entryIndex].reads = active.reads
                     touchNestedLocked(active.nestedIds)
                     if let alt = useSecondary ? box.primary : box.secondary,
@@ -931,9 +1360,9 @@ extension MemoCache {
                         touchNestedLocked(alt.nestedIds)
                     }
                 }
-            } else if !dryRun {
+            } else if !dryRun, before == storageVersion {
                 // Keep dormant alternate's nested memos alive while building the active variant.
-                entries.values[entryIndex].passBuilt = pass
+                touchLocked(entryIndex, pass: pass)
                 if let alt = useSecondary ? box.primary : box.secondary {
                     touchNestedLocked(alt.nestedIds)
                 }
@@ -945,7 +1374,7 @@ extension MemoCache {
             if !dryRun {
                 updateContext(hit.context)
                 if !hit.reads.isEmpty {
-                    for r in hit.reads { scope.record(r) }
+                    Self.replay(hit.reads, in: scope)
                 }
                 scope.recordNested(scopedId)
                 scope.allTouchedScopedIds.insert(scopedId)
@@ -962,13 +1391,14 @@ extension MemoCache {
         // memos (such as syntax-highlighted diff code) are shared across both variants.
         let savedTracked = TrackedRecorder.pause()
         scope.prefixStack.append(id)
-        scope.readFrames.append([])
+        scope.readFrames.append(MemoReadSet())
         scope.nestedFrames.append([])
         let context = makeContext()
         var built = attachMemoKey(build(context))
-        if !built.children.isEmpty { built.memoLayoutChildren = MemoLayoutChildren(built.children) }
+        let ownsRootHandlers = built._cold?.memoInspection == nil
+        let ownsChildren = built.sealMemo()
         TrackedRecorder.resume(savedTracked)
-        let capturedReads = scope.readFrames.popLast() ?? []
+        let capturedReads = scope.readFrames.popLast() ?? MemoReadSet()
         let capturedNested = scope.nestedFrames.popLast() ?? []
         _ = scope.prefixStack.popLast()
 
@@ -977,13 +1407,18 @@ extension MemoCache {
         )
         let box = existingBox ?? VirtualRowMemoBox<State, Inputs, Context>(deps: deps, srgbBlend: srgb, envHash: env)
 
+        var footprint = MemoFootprint.root(built, ownsChildren: ownsChildren, ownsRootHandlers: ownsRootHandlers)
         lock.lock()
+        let retiredSlot = useSecondary ? box.secondary : box.primary
         if useSecondary {
             box.secondary = builtSlot
         } else {
             box.primary = builtSlot
         }
-        let allNested: [String]
+        if let other = useSecondary ? box.primary : box.secondary {
+            footprint.includeOwned(.root(other.element))
+        }
+        let allNested: [MemoEntryID]
         if let alt = useSecondary ? box.primary : box.secondary, !alt.nestedIds.isEmpty, alt.nestedIds != capturedNested {
             var merged = capturedNested
             for nid in alt.nestedIds where !merged.contains(nid) { merged.append(nid) }
@@ -992,20 +1427,21 @@ extension MemoCache {
             allNested = capturedNested
         }
         buildCount &+= 1
-        setEntryLocked(scopedId, Entry(
+        let replaced = setEntryLocked(scopedId, Entry(
             deps: deps,
-            equals: { other in (other as? Inputs) == deps },
             srgbBlend: srgb,
             envHash: env,
+            providedIDs: providedIDs,
             reads: capturedReads,
             nestedIds: allNested,
             passBuilt: pass,
             element: built,
-            virtualRowBox: box
+            virtualRowBox: box,
+            footprint: footprint
         ))
-        lock.unlock()
+        withExtendedLifetime((replaced, retiredSlot)) { lock.unlock() }
 
-        for r in capturedReads { scope.record(r) }
+        Self.replay(capturedReads, in: scope)
         scope.recordNested(scopedId)
         scope.allTouchedScopedIds.insert(scopedId)
         if let singleNested {
@@ -1072,7 +1508,9 @@ public func memoWithHash<State>(
 
 internal enum TrackedRecorder {
     private final class Box: @unchecked Sendable {
-        var stack: [[UInt32: UInt64]] = []
+        var stack: [OrderedTrackedFrame] = []
+        var evaluating: [(id: UInt64, name: String)] = []
+        var validationBuffers: [[MemoDependencyScratch.Edge]] = []
     }
 
     #if os(WASI)
@@ -1093,90 +1531,79 @@ internal enum TrackedRecorder {
 
     #endif
 
+    static var validationBufferCount: Int { box.validationBuffers.count }
+
+    static func takeValidationBuffer() -> [MemoDependencyScratch.Edge] {
+        if let buffer = box.validationBuffers.popLast() { return buffer }
+        var buffer: [MemoDependencyScratch.Edge] = []
+        buffer.reserveCapacity(56)
+        return buffer
+    }
+
+    static func recycleValidationBuffer(_ buffer: [MemoDependencyScratch.Edge]) {
+        let local = box
+        if local.validationBuffers.count < 4 { local.validationBuffers.append(buffer) }
+    }
+
+    static func trimValidationBuffers() {
+        #if os(WASI)
+        box.validationBuffers.removeAll()
+        #else
+        (RuneExecutionContext.locals[threadKey] as? Box)?.validationBuffers.removeAll()
+        #endif
+    }
+
+    static var execution: ObjectIdentifier { ObjectIdentifier(box) }
+    static var isRecording: Bool { !box.stack.isEmpty }
+    static func enterSelector(_ id: UInt64, name: String) throws {
+        let local = box
+        if let i = local.evaluating.firstIndex(where: { $0.id == id }) {
+            throw SelectorError.cycle(local.evaluating[i...].map { $0.name } + [name])
+        }
+        local.evaluating.append((id, name))
+    }
+    static func leaveSelector() { box.evaluating.removeLast() }
+
     static func pushEmpty() {
-        box.stack.append([:])
+        _ = RuneLocaleObserver.installed
+        box.stack.append(OrderedTrackedFrame())
     }
 
-    static func pop() -> [UInt32: UInt64] {
-        box.stack.popLast() ?? [:]
+    static func pop() -> [(id: UInt64, version: UInt64)] {
+        guard var frame = box.stack.popLast() else { return [] }
+        return frame.finish()
     }
 
-    static func record(id: UInt32, version: UInt64) {
+    static func record(id: UInt64, version: UInt64) {
         let b = box
-        guard !b.stack.isEmpty else { return }
-        b.stack[b.stack.count - 1][id] = version
+        guard let index = b.stack.indices.last else { return }
+        b.stack[index].record(id, version)
     }
 
-    static func replay(_ entries: [(id: UInt32, version: UInt64)]) {
+    static func replay(_ entries: [(id: UInt64, version: UInt64)]) {
         guard !entries.isEmpty else { return }
         let b = box
         guard let index = b.stack.indices.last else { return }
-        for entry in entries {
-            b.stack[index][entry.id] = TrackedIDGenerator.version(for: entry.id)
-        }
+        for entry in entries { b.stack[index].record(entry.id, entry.version) }
     }
 
-    static func pause() -> [[UInt32: UInt64]] {
+    static func pause() -> [OrderedTrackedFrame] {
         let b = box
         let saved = b.stack
         b.stack = []
         return saved
     }
 
-    static func resume(_ saved: [[UInt32: UInt64]]) {
-        box.stack = saved
+    static func resume(_ saved: [OrderedTrackedFrame]) { box.stack = saved }
+
+    static func paused<R>(_ body: () throws -> R) rethrows -> R {
+        let saved = pause()
+        defer { resume(saved) }
+        return try body()
     }
 }
 
-enum TrackedIDGenerator {
-    static let lock = NSLock()
-    nonisolated(unsafe) static var nextRawId: UInt32 = 1
-    nonisolated(unsafe) static var versions: [UInt32: UInt64] = [:]
-
-    static func next() -> UInt32 {
-        lock.lock()
-        defer { lock.unlock() }
-        let id = nextRawId
-        nextRawId &+= 1
-        versions[id] = 0
-        return id
-    }
-
-    static func setVersion(_ v: UInt64, for id: UInt32) {
-        lock.lock()
-        versions[id] = v
-        lock.unlock()
-    }
-
-    static func version(for id: UInt32) -> UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return versions[id] ?? 0
-    }
-
-    static func remove(_ id: UInt32) {
-        lock.lock()
-        versions.removeValue(forKey: id)
-        lock.unlock()
-    }
-
-    /// Checks whether every `(id, version)` pair still matches its cell's current version under
-    /// a single lock acquisition (`rune_core::tracked::all_hold`).
-    static func allHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
-        if reads.isEmpty { return true }
-        lock.lock()
-        defer { lock.unlock() }
-        for entry in reads {
-            if (versions[entry.id] ?? 0) != entry.version {
-                return false
-            }
-        }
-        return true
-    }
-}
-
-/// Hover is a paint input unless a view or virtual row explicitly reads its key.
-internal final class HoverReadDependency {
+internal final class ViewReadDependency {
     private var signal: Tracked<Bool>?
 
     func record() {
@@ -1184,6 +1611,11 @@ internal final class HoverReadDependency {
         let tracked = signal ?? Tracked(false)
         signal = tracked
         scope.record(.tracked(cellId: tracked.id, version: tracked.version))
+    }
+
+    func observed(in cache: MemoCache) -> Bool {
+        guard let signal else { return false }
+        return cache.observesTrackedCell(signal.id)
     }
 
     func changed(in cache: MemoCache) -> Bool {
@@ -1195,14 +1627,42 @@ internal final class HoverReadDependency {
 
 /// A value whose reads are recorded inside `region(_:)` blocks and whose writes bump a version (`rune::Tracked<T>`).
 public final class Tracked<T>: @unchecked Sendable {
-    public let id: UInt32
+    public let id: UInt64
     private let lock = NSLock()
     private var storage: T
     private var _version: UInt64 = 0
 
+    private let signal: TrackedToken
+
     public init(_ value: T) {
-        self.id = TrackedIDGenerator.next()
+        let token = TrackedIDGenerator.allocate()
+        self.signal = token
+        self.id = token.id
         self.storage = value
+    }
+
+    /// Independent identity, with a read dependency on the original signal.
+    public func clone() -> Tracked<T> { Tracked(value) }
+    public func token() -> TrackedToken { signal }
+
+    /// Equal assignments can be elided without recording dependencies
+    /// observed by a custom equality operator.
+    @discardableResult
+    public func set(_ value: T) -> Bool where T: Equatable {
+        while true {
+            let (current, stamp) = lock.withLock { (storage, _version) }
+            let same = TrackedRecorder.paused { current == value }
+            lock.lock()
+            if _version != stamp { lock.unlock(); continue }
+            if !same {
+                storage = value
+                _version = TrackedIDGenerator.nextVersion(after: _version)
+                TrackedIDGenerator.setVersion(_version, for: id)
+            }
+            lock.unlock()
+            withExtendedLifetime(current) {}
+            return !same
+        }
     }
 
     deinit {
@@ -1222,21 +1682,28 @@ public final class Tracked<T>: @unchecked Sendable {
         }
         set {
             lock.lock()
+            let old = storage
             storage = newValue
-            _version &+= 1
-            let v = _version
+            _version = TrackedIDGenerator.nextVersion(after: _version)
+            TrackedIDGenerator.setVersion(_version, for: id)
             lock.unlock()
-            TrackedIDGenerator.setVersion(v, for: id)
+            withExtendedLifetime(old) {}
+        }
+        _modify {
+            // In-place edits count as writes. Avoid a getter subscription
+            // and keep arbitrary caller code outside the cell lock.
+            var edited = untracked
+            defer { value = edited }
+            yield &edited
         }
     }
 
     public func modify(_ body: (inout T) -> Void) {
         lock.lock()
         body(&storage)
-        _version &+= 1
-        let v = _version
+        _version = TrackedIDGenerator.nextVersion(after: _version)
+        TrackedIDGenerator.setVersion(_version, for: id)
         lock.unlock()
-        TrackedIDGenerator.setVersion(v, for: id)
     }
 
     /// Reads without recording a dependency.
@@ -1248,10 +1715,9 @@ public final class Tracked<T>: @unchecked Sendable {
 
     public func touch() {
         lock.lock()
-        _version &+= 1
-        let v = _version
+        _version = TrackedIDGenerator.nextVersion(after: _version)
+        TrackedIDGenerator.setVersion(_version, for: id)
         lock.unlock()
-        TrackedIDGenerator.setVersion(v, for: id)
     }
 
     public var version: UInt64 {
@@ -1262,30 +1728,51 @@ public final class Tracked<T>: @unchecked Sendable {
 
     /// Checks whether every `(id, version)` pair still matches its `Tracked` cell's current version
     /// under a single lock acquisition (`rune_core::tracked::all_hold`).
-    public static func allHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
+    public static func allHold(_ reads: [(id: UInt64, version: UInt64)]) -> Bool {
         TrackedIDGenerator.allHold(reads)
+    }
+
+    @_disfavoredOverload
+    public static func allHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
+        trackedAllHold(reads)
     }
 }
 
 /// Top-level convenience matching `rune_core::tracked::all_hold`.
-public func trackedAllHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
+public func trackedAllHold(_ reads: [(id: UInt64, version: UInt64)]) -> Bool {
     TrackedIDGenerator.allHold(reads)
+}
+
+/// Accept snapshots captured with the original 32-bit cell identifiers.
+@_disfavoredOverload
+public func trackedAllHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
+    TrackedReads(entries: reads).allHold()
 }
 
 /// The `Tracked` values a closure read, at the versions it read them (`trackedReads`),
 /// for keeping a value derived from state outside a `region` while the state it came from is unchanged (`rune::Reads`).
 public struct TrackedReads: Sendable {
-    private let entries: [(id: UInt32, version: UInt64)]
+    private let entries: [(id: UInt64, version: UInt64)]
 
     public init() {
         self.entries = []
     }
 
-    internal init(entries: [(id: UInt32, version: UInt64)]) {
+    internal init(entries: [(id: UInt64, version: UInt64)]) {
         self.entries = entries
     }
 
-    var isEmpty: Bool { entries.isEmpty }
+    @_disfavoredOverload
+    internal init(entries: [(id: UInt32, version: UInt64)]) {
+        self.entries = entries.map { (UInt64($0.id), $0.version) }
+    }
+
+    public var isEmpty: Bool { entries.isEmpty }
+    public var count: Int { entries.count }
+    internal func verified(at epoch: UInt64) -> Bool { TrackedIDGenerator.verified(entries, at: epoch) }
+    internal func checkInline(_ epoch: UInt64) -> DependencyCheck {
+        TrackedIDGenerator.checkInline(entries, epoch: epoch) { $0 }
+    }
 
     /// Whether every recorded `(id, version)` still holds (`rune_core::tracked::all_hold`).
     public func allHold() -> Bool {
@@ -1315,7 +1802,7 @@ public typealias Reads = TrackedReads
 /// A `region` building around the call reads them too.
 public func trackedReads<R>(_ body: () throws -> R) rethrows -> (R, TrackedReads) {
     TrackedRecorder.pushEmpty()
-    var recorded: [UInt32: UInt64] = [:]
+    let recorded: [(id: UInt64, version: UInt64)]
     let out: R
     do {
         out = try body()
@@ -1324,8 +1811,7 @@ public func trackedReads<R>(_ body: () throws -> R) rethrows -> (R, TrackedReads
         _ = TrackedRecorder.pop()
         throw error
     }
-    let entries = recorded.keys.sorted().map { ($0, recorded[$0] ?? 0) }
-    let reads = TrackedReads(entries: entries)
+    let reads = TrackedReads(entries: recorded)
     reads.read()
     return (out, reads)
 }
@@ -1402,7 +1888,7 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         let dropped = inner.slot.cancel()
         inner.cond.broadcast()
         inner.cond.unlock()
-        _ = (oldWaker, dropped)
+        withExtendedLifetime((oldWaker, dropped)) {}
     }
 
     /// Builder-style debounce configuration (`latest.rs: debounce`).
@@ -1415,10 +1901,30 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
     }
 
     /// Whether a request is waiting out debounce or actively running.
+    /// This becomes false as soon as an answer lands, even before `take()`.
     public var isPending: Bool {
         inner.cond.lock()
         defer { inner.cond.unlock() }
         return inner.slot.isPending
+    }
+
+    /// Whether the newest request has an answer waiting for `take()`.
+    /// Checking readiness leaves the answer in the slot.
+    public var hasReady: Bool {
+        inner.cond.lock()
+        defer { inner.cond.unlock() }
+        if case .settled(.some) = inner.slot.request { return true }
+        return false
+    }
+
+    /// Pending work or an untaken answer. A single snapshot keeps this true
+    /// across a worker landing or a replacement request, so a settle predicate
+    /// can wait until the latest result has been applied.
+    public var isBusy: Bool {
+        inner.cond.lock()
+        defer { inner.cond.unlock() }
+        if case .settled(.none) = inner.slot.request { return false }
+        return true
     }
 
     public func setWaker(_ waker: @escaping @Sendable () -> Void) {
@@ -1426,7 +1932,7 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         let old = inner.slot.waker
         inner.slot.waker = waker
         inner.cond.unlock()
-        _ = old
+        withExtendedLifetime(old) {}
     }
 
     /// Submits a background task; only the newest request's result is retained.
@@ -1448,7 +1954,7 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         let oldKey = inner.slot.key
         inner.slot.key = nil
         let oldRequest = enqueueLocked(input, work: { value in try work(value) })
-        _ = (oldKey, oldRequest)
+        withExtendedLifetime((oldKey, oldRequest)) {}
     }
 
     /// Submits a background task that may settle with `nil` (superseding older answers without waking).
@@ -1460,24 +1966,24 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         let oldKey = inner.slot.key
         inner.slot.key = nil
         let oldRequest = enqueueLocked(input, work: { value in work(value) })
-        _ = (oldKey, oldRequest)
+        withExtendedLifetime((oldKey, oldRequest)) {}
     }
 
     /// Submits `work` only if `key` differs from the previous request's key.
-    public func requestIfChanged<Key: Hashable & Sendable>(
+    public func requestIfChanged<Key: Equatable & Sendable>(
         key: Key,
         work: @escaping @Sendable (Key) -> T
     ) {
         inner.cond.lock()
-        let wrapped = AnyHashable(key)
-        if inner.slot.key == wrapped {
+        if inner.slot.key?.matches(key) == true {
             inner.cond.unlock()
+            withExtendedLifetime((key, work)) {}
             return
         }
         let oldKey = inner.slot.key
-        inner.slot.key = wrapped
+        inner.slot.key = LatestSlot<T>.Key(key)
         let oldRequest = enqueueLocked(key, work: { value in work(value) })
-        _ = (oldKey, oldRequest)
+        withExtendedLifetime((oldKey, oldRequest)) {}
     }
 
     private func enqueueLocked<Input: Sendable>(
@@ -1488,6 +1994,15 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         let rawDue = now + debounceStorage
         let due = rawDue.isFinite ? rawDue : now
         let oldRequest = inner.slot.wait(due: due, work: { try work(input) })
+        #if os(WASI)
+        // A replacement can move the deadline earlier than an already
+        // scheduled browser timer. Stale timers check their attempt on entry.
+        let attempt = inner.slot.waiting?.attempt
+        inner.cond.unlock()
+        WASIEventLoop.schedule(after: due - now) { [inner] in
+            inner.drive(ifWaitingFor: attempt)
+        }
+        #else
         let shouldSubmit = !inner.slot.driven
         if shouldSubmit {
             inner.slot.driven = true
@@ -1499,6 +2014,7 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
             inner.slot.driven = false
             inner.cond.unlock()
         }
+        #endif
         return oldRequest
     }
 
@@ -1519,7 +2035,7 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         let dropped = inner.slot.cancel()
         inner.cond.broadcast()
         inner.cond.unlock()
-        _ = dropped
+        withExtendedLifetime(dropped) {}
     }
 }
 
@@ -1570,6 +2086,8 @@ public final class LaunchMarks: @unchecked Sendable {
         var missed: Bool = false
         var textComplete: Bool = false
         var inputReady: Bool = false
+        var recordingSpans: Bool?
+        var firstInputRecorded = false
         var onDisplayRecorded: Bool = false
         var keyArrived: Bool = false
         var keyHandled: Bool = false
@@ -1609,6 +2127,8 @@ public final class LaunchMarks: @unchecked Sendable {
             missed = false
             textComplete = false
             inputReady = false
+            if recordingSpans != nil { recordingSpans = false }
+            firstInputRecorded = false
             onDisplayRecorded = false
             keyArrived = false
             keyHandled = false
@@ -1676,7 +2196,9 @@ public final class LaunchMarks: @unchecked Sendable {
         activeTestScopes += 1
         scopeCountLock.unlock()
         let prev = currentLocalStore()
-        setLocalStore(Store())
+        let isolated = Store()
+        isolated.recordingSpans = false
+        setLocalStore(isolated)
         return TestScope(previous: prev)
     }
 
@@ -1865,6 +2387,14 @@ public final class LaunchMarks: @unchecked Sendable {
     public static func textMissed() { shared.textMissed() }
     public static func inputArrived(key: Bool) { shared.inputArrived(key: key) }
     public static func inputHandled(key: Bool) { shared.inputHandled(key: key) }
+    /// Start deferred Windows dictionaries only after a drawable is visible.
+    internal static func framePresented() {
+        guard presented() else { return }
+        #if os(Windows)
+        WindowsWordSegmenter.firstFramePresented()
+        #endif
+    }
+
     public static func loopWaits() { shared.loopWaits() }
     public static func counting() -> Bool { shared.counting() }
     public static func add(_ name: String, _ amount: UInt64) { shared.addMetric(name, amount: amount) }
@@ -1873,6 +2403,53 @@ public final class LaunchMarks: @unchecked Sendable {
     public static func marks() -> [(name: String, date: Date)] { shared.marks() }
     public static func metrics() -> [(name: String, value: UInt64)] { shared.metrics() }
     public static func notes() -> [(name: String, value: String)] { shared.notes() }
+}
+
+// MARK: - Optional startup timing
+
+extension LaunchMarks {
+    public func recordSpans() { withActiveStore { $0.recordingSpans = true } }
+
+    public func spansOn() -> Bool {
+        withActiveStore { store in
+            if let on = store.recordingSpans { return on }
+            let enabled: Bool
+            switch ProcessInfo.processInfo.environment["RUNE_STARTUP_SPANS"] {
+            case "1", "true", "TRUE", "yes": enabled = true
+            default: enabled = false
+            }
+            store.recordingSpans = enabled
+            return enabled
+        }
+    }
+
+    public func onDisplayRecorded() -> Bool { withActiveStore { $0.onDisplayRecorded } }
+
+    public func nextSpan(_ slots: [(String, String)]) -> (String, String)? {
+        guard spansOn() else { return nil }
+        return withActiveStore { store in
+            slots.first { pair in !store.recordedMarks.contains { $0.name == pair.0 } }
+        }
+    }
+
+    /// Record a person's first action once. Window activation, passive
+    /// pointer motion and modifier synchronization do not qualify.
+    public func firstInput(_ kind: String) {
+        guard spansOn() else { return }
+        withActiveStore { store in
+            guard !store.firstInputRecorded else { return }
+            store.firstInputRecorded = true
+            let name = "startup.input.first"
+            store.recordMark(name, at: Self.spanNow())
+            store.setNote(name, value: kind, overwrite: false)
+        }
+    }
+
+    public static func recordSpans() { shared.recordSpans() }
+    public static func spansOn() -> Bool { shared.spansOn() }
+    public static func onDisplayRecorded() -> Bool { shared.onDisplayRecorded() }
+    public static func firstInput(_ kind: String) { shared.firstInput(kind) }
+    public static func nextSpan(_ slots: [(String, String)]) -> (String, String)? { shared.nextSpan(slots) }
 }
 
 /// Rust-parity alias for `LaunchMarks` (`rune::marks`).
@@ -1893,6 +2470,12 @@ public enum RuneLabel: Sendable, Hashable {
     case spellcheck
     case spellcheckLanguages
     case language(String)
+    case substitutions
+    case smartQuotes
+    case smartDashes
+    case textReplacement
+    case spellingAndGrammar
+    case checkSpellingWhileTyping
     case menu(String)
     case minimize
     case maximize
@@ -1910,6 +2493,9 @@ public enum RuneLabel: Sendable, Hashable {
     case quit(String)
     /// A Markdown block's marker before `n` lines nested past the container bound (`Label::MoreNestedLines`, `#1122`).
     case moreNestedLines(Int)
+    /// Code-fold gutter actions use the one-based document line.
+    case expandFold(Int)
+    case collapseFold(Int)
     case openLink
     case copyLink
     case saveImageAs
@@ -1928,6 +2514,12 @@ public enum RuneLabel: Sendable, Hashable {
     case zoomOut
     case zoomToFit
     case contextMenu
+    case moveUp
+    case moveDown
+    case previousMatch
+    case nextMatch
+    case noMatches
+    case matchCount(Int, Int)
 
     public var englishDefault: String {
         switch self {
@@ -1942,6 +2534,12 @@ public enum RuneLabel: Sendable, Hashable {
         case .spellcheck: return "Spellcheck"
         case .spellcheckLanguages: return "Spellcheck Languages"
         case .language(let tag): return tag
+        case .substitutions: return "Substitutions"
+        case .smartQuotes: return "Smart Quotes"
+        case .smartDashes: return "Smart Dashes"
+        case .textReplacement: return "Text Replacement"
+        case .spellingAndGrammar: return "Spelling and Grammar"
+        case .checkSpellingWhileTyping: return "Check Spelling While Typing"
         case .menu(let name): return name
         case .minimize: return "Minimize"
         case .maximize: return "Maximize"
@@ -1957,6 +2555,8 @@ public enum RuneLabel: Sendable, Hashable {
         case .hideOthers: return "Hide Others"
         case .showAll: return "Show All"
         case .quit(let app): return "Quit \(app)"
+        case .expandFold(let line): return "Expand fold at line \(line)"
+        case .collapseFold(let line): return "Collapse fold at line \(line)"
         case .moreNestedLines(1): return "1 more nested line"
         case .moreNestedLines(let n): return "\(n) more nested lines"
         case .openLink: return "Open Link"
@@ -1979,6 +2579,12 @@ public enum RuneLabel: Sendable, Hashable {
         case .zoomOut: return "Zoom out"
         case .zoomToFit: return "Zoom to fit"
         case .contextMenu: return "Context menu"
+        case .moveUp: return "Move up"
+        case .moveDown: return "Move down"
+        case .previousMatch: return "Previous match"
+        case .nextMatch: return "Next match"
+        case .noMatches: return "No matches"
+        case let .matchCount(current, total): return "\(current) of \(total)"
         }
     }
 }
@@ -1996,8 +2602,11 @@ public final class RuneLabels: @unchecked Sendable {
 
     public func setLabels(_ namer: (@Sendable (RuneLabel) -> String?)?) {
         lock.lock()
-        defer { lock.unlock() }
+        let previous = self.namer
         self.namer = namer
+        lock.unlock()
+        // Captures may consult this same registry as they are released.
+        withExtendedLifetime(previous) {}
     }
 
     public func setLocale(_ tag: String?) {
@@ -2024,12 +2633,35 @@ public final class RuneLabels: @unchecked Sendable {
         return currentLocale
     }
 
-    public func label(for key: RuneLabel) -> String {
+    internal func named(_ key: RuneLabel) -> String? {
         lock.lock()
         let fn = namer
         lock.unlock()
-        return fn?(key) ?? key.englishDefault
+        return fn?(key)
     }
+
+    public func label(for key: RuneLabel) -> String {
+        named(key) ?? key.englishDefault
+    }
+}
+
+/// Install names for built-in controls and menus. Returning nil falls back to English.
+public func setLabels(_ namer: (@Sendable (RuneLabel) -> String?)?) {
+    RuneLabels.shared.setLabels(namer)
+}
+
+/// Supply the language used for native spellcheck dictionary names.
+public func setLocale(_ tag: String?) {
+    RuneLabels.shared.setLocale(tag)
+}
+
+/// Changes the app menu direction. Automatic follows the left-to-right default.
+public func setDirection(_ direction: Direction) {
+    RuneLabels.shared.setDirection(isRTL: direction == .rtl)
+}
+
+public func label(_ key: RuneLabel) -> String {
+    RuneLabels.shared.label(for: key)
 }
 
 // MARK: - Compositor Hook (`rune::compose`)
@@ -2077,12 +2709,36 @@ public struct CompositorFrameInfo: Sendable {
 public struct EffectSlot: Sendable, Equatable {
     public var index: UInt32
     public var mark: UInt32
-    public var data: SIMD4<Float>
-    public var rect: SIMD4<Float>
-    public var scale: Float
-    public var opacity: Float
-    public var bleed: Float
-    public var backdrop: Bool
+    /// The full source record, including clipping, fallback and slant.
+    public var instance: RenderInstance
+    public var data: SIMD4<Float> {
+        get { instance.uv }
+        set { instance.uv = newValue }
+    }
+    public var rect: SIMD4<Float> {
+        get { instance.rect }
+        set { instance.rect = newValue }
+    }
+    public var scale: Float {
+        get { instance.params.w }
+        set { instance.params.w = newValue }
+    }
+    public var opacity: Float {
+        get { instance.fill.w }
+        set { instance.fill.w = newValue }
+    }
+    public var slant: Float {
+        get { instance.effectSlant }
+        set { instance.border.z = newValue }
+    }
+    public var bleed: Float {
+        get { instance.params.z }
+        set { instance.params.z = newValue }
+    }
+    public var backdrop: Bool {
+        get { instance.params.x != 0 }
+        set { instance.params.x = newValue ? 1 : 0 }
+    }
 
     public init(
         index: UInt32,
@@ -2091,17 +2747,18 @@ public struct EffectSlot: Sendable, Equatable {
         rect: SIMD4<Float> = .zero,
         scale: Float = 1.0,
         opacity: Float = 1.0,
+        slant: Float = 0,
         bleed: Float = 0.0,
-        backdrop: Bool = false
+        backdrop: Bool = false,
+        instance: RenderInstance? = nil
     ) {
         self.index = index
         self.mark = mark
-        self.data = data
-        self.rect = rect
-        self.scale = scale
-        self.opacity = opacity
-        self.bleed = bleed
-        self.backdrop = backdrop
+        self.instance = instance ?? RenderInstance(
+            rect: rect, fill: SIMD4(0, 0, 0, opacity),
+            border: SIMD4(Float(mark & 0xffff), Float(mark >> 16), slant, 0),
+            params: SIMD4(backdrop ? 1 : 0, KIND_EFFECT, bleed, scale), uv: data
+        )
     }
 }
 
@@ -2126,10 +2783,8 @@ extension Runtime {
     internal func beginPaintGlyphFrame(pinnedMask: UInt32) {
         // The reference painter also protects the previous frame's page working set. Those
         // transient atlas reads do not hold curve IDs beyond a frame; flight captures do.
-        if textSystem.glyphAtlas.beginFrame(pinnedMask: pinnedMask | textFlightMaskPages, pinOutlines: !activeTextFlights.isEmpty) {
+        if textSystem.beginPlacementFrame(pinnedMask | textFlightMaskPages, !activeTextFlights.isEmpty) {
             // UVs, direct outline IDs, and their deferred fill recipes refer to one store generation.
-            textSystem.forgetRasterState()
-            textSystem.clearLayoutCaches()
             nodeTextLayouts.removeAll(keepingCapacity: true)
             exitingTextLayouts.removeAll(keepingCapacity: true)
         }
@@ -2151,13 +2806,27 @@ extension Runtime {
         at now: Double,
         _ emit: (PositionedGlyph, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) -> Void
     ) {
+        forEachTextFlightGlyph(at: now, screenClip: { _ in nil }) { glyph, rect, ink, clip, _ in
+            emit(glyph, rect, ink, clip)
+        }
+    }
+
+    /// A moving run is free of the destination's clip and fade. Reduced
+    /// motion draws the destination in place, with its current parent clip
+    /// and fade. The captured source keeps its own stationary clipping.
+    internal func forEachTextFlightGlyph(
+        at now: Double,
+        screenClip: (NodeId) -> MotionRect?,
+        _ emit: (PositionedGlyph, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, NodeId?) -> Void
+    ) {
         guard !activeTextFlights.isEmpty else { return }
         let scale = max(pixelScale, 0.5)
         let window = MotionRect.fromXYWH(0, 0, viewport.x, viewport.y)
         let defaultInk = cxSettings.viewDefaults.foreground ?? Tok.theme(dark: systemDark).text
 
         func draw(text: String, spans: [TextSpan]?, style: TextStyle, color: Color, alpha: Float,
-                  extent: MotionRect, at current: MotionRect, clip: MotionRect, captured: TextLayoutBox? = nil) {
+                  extent: MotionRect, at current: MotionRect, clip: MotionRect, captured: TextLayoutBox? = nil,
+                  destination: NodeId? = nil) {
             guard alpha > 0.0005, extent.width > 0, !text.isEmpty || spans?.isEmpty == false else { return }
             let shaped: ShapedText
             if let captured {
@@ -2174,7 +2843,7 @@ extension Runtime {
                     current.x + (glyph.rect.x - lineOrigin) * zoom, current.y + glyph.rect.y * zoom,
                     glyph.rect.z * zoom, glyph.rect.w * zoom
                 ) * scale
-                emit(glyph, rect, (glyph.color ?? color).scaleAlpha(alpha).simd4(srgb: srgbBlend), deviceClip)
+                emit(glyph, rect, (glyph.color ?? color).scaleAlpha(alpha).simd4(srgb: srgbBlend), deviceClip, destination)
             }
         }
 
@@ -2202,7 +2871,8 @@ extension Runtime {
                  captured: entry.sourceLayout)
             draw(text: target.el.plainText ?? "", spans: target.el.richSpans, style: target.el.textStyle,
                  color: color, alpha: alpha.target, extent: flight.destination, at: current,
-                 clip: reducedMotion ? intersectRects(target.clipRect, window) : clip)
+                 clip: reducedMotion ? intersectRects(screenClip(entry.targetNodeId) ?? target.clipRect, window) : clip,
+                 destination: reducedMotion ? entry.targetNodeId : nil)
         }
     }
 }

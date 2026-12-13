@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -126,3 +127,4 @@ enum MermaidChart {
         }
     }
 }
+#endif

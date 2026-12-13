@@ -13,14 +13,29 @@ public final class GpuLease: @unchecked Sendable {
     #if canImport(Metal)
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
+    public let errorScopes = GpuErrorScopeStack()
+    #if canImport(QuartzCore)
+    private let pipelineOwner: DevicePipelineGuard
+    #endif
     #endif
     public let tracker: GpuDeviceTracker
 
     #if canImport(Metal)
-    public init(device: MTLDevice, commandQueue: MTLCommandQueue, tracker: GpuDeviceTracker) {
+    public let limits: GpuDeviceLimits
+
+    public init(device: MTLDevice, commandQueue: MTLCommandQueue, tracker: GpuDeviceTracker,
+                limits: GpuDeviceLimits? = nil) {
         self.device = device
         self.commandQueue = commandQueue
         self.tracker = tracker
+        self.limits = limits ?? GpuLimits.required(adapter: .metal(device))
+        #if canImport(QuartzCore)
+        pipelineOwner = ShaderLibraryCache.register(on: device)
+        tracker.installPipelineOwner(pipelineOwner)
+        #endif
+        errorScopes.setUncapturedErrorHandler { [weak tracker] error in
+            tracker?.driverError(kind: error.filter.rawValue, message: error.description)
+        }
     }
     #else
     public init(tracker: GpuDeviceTracker = GpuDeviceTracker()) {
@@ -57,18 +72,24 @@ public struct GpuHandle: Sendable, CustomDebugStringConvertible {
 
     /// The `CompositorFrame.deviceKey` of the frames this device draws.
     public let key: DeviceKey
+    public let limits: GpuDeviceLimits
 
-    public init(lease: GpuLease?, tracker: GpuDeviceTracker, key: DeviceKey) {
+    public init(lease: GpuLease?, tracker: GpuDeviceTracker, key: DeviceKey, limits: GpuDeviceLimits? = nil) {
         self.weakLease = WeakGpuLease(lease)
         self.tracker = tracker
         self.key = key
+        #if canImport(Metal)
+        self.limits = limits ?? lease?.limits ?? .defaults
+        #else
+        self.limits = limits ?? .defaults
+        #endif
     }
 
     /// Creates a handle whose lease has already been dropped (useful for tests).
     public static func detached(key: DeviceKey = DeviceKey.next(), lost: Bool = false) -> GpuHandle {
         let tracker = GpuDeviceTracker()
         if lost {
-            tracker.markLost(reason: "detached")
+            tracker.markCleanDrop()
         }
         return GpuHandle(lease: nil, tracker: tracker, key: key)
     }
@@ -88,6 +109,26 @@ public struct GpuHandle: Sendable, CustomDebugStringConvertible {
         guard let lease = weakLease.upgrade(), !lease.tracker.isLost else { return nil }
         return try body(lease.device, lease.commandQueue)
     }
+
+    /// Lend a thread-confined recording queue with the window device's
+    /// error scopes. Submit and poll within the lease to receive completion
+    /// callbacks. Destroying this local queue does not destroy the host GPU.
+    public func withUploadQueue<R>(_ body: (MetalUploadQueue) throws -> R) rethrows -> R? {
+        guard !tracker.isLost, let lease = weakLease.upgrade(), !lease.tracker.isLost else { return nil }
+        let uploads = MetalUploadQueue(lease.commandQueue, scopes: lease.errorScopes)
+        uploads.retirement.setDeviceLostCallback { [weak owner = lease.tracker] reason, message in
+            if reason != .destroyed { owner?.driverLost(reason, message: message) }
+        }
+        return try withExtendedLifetime(lease) { try body(uploads) }
+    }
+    #elseif canImport(CRuneGL)
+    /// Resolves GL functions only during a compositor or warm-up callback
+    /// for this exact device. A stale or off-thread handle returns nil.
+    public func withOpenGL<R>(_ body: (OpenGLCompositorTarget.ProcResolver) throws -> R) rethrows -> R? {
+        guard !tracker.isLost, let access = OpenGLDeviceAccess.current, access.handle.key == key,
+              let lease = weakLease.upgrade(), lease === access.lease, !lease.tracker.isLost else { return nil }
+        return try body(access.resolve)
+    }
     #endif
 
     public var debugDescription: String {
@@ -99,8 +140,13 @@ extension CompositorFrame {
     /// A handle to this frame's device and queue for worker threads (`Frame::gpu_handle`, `#2990`),
     /// when the renderer belongs to a Rune host; `nil` when no host GPU lease is attached.
     public func gpuHandle() -> GpuHandle? {
+        guard isActiveFrame else { return nil }
         #if canImport(Metal) && canImport(QuartzCore)
         return renderer?.gpuHandle()
+        #elseif canImport(CRuneGL)
+        guard openGL != nil, let handle = OpenGLDeviceAccess.current?.handle,
+              handle.key == deviceKey, !handle.isLost else { return nil }
+        return handle
         #else
         return nil
         #endif

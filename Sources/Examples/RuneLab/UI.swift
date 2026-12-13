@@ -31,24 +31,15 @@ private struct LabPalette {
     let knob: Color
     let shadow: Color
 
-    static let dark: LabPalette = {
-        let k = Kit.neutral(dark: true)
-        return LabPalette(
-            base: k.c.bgBase,
-            deep: k.c.bgDeep,
-            text: k.c.textBase,
-            muted: k.c.textWeak,
-            faint: k.c.textWeak.alpha(0.65),
-            accent: k.c.bgAccent,
-            border: k.c.borderBase,
-            hover: Color.white.alpha(0.05),
-            pressed: Color.white.alpha(0.09),
-            selected: k.c.layer02,
-            track: k.c.layer03,
-            knob: k.c.textBase,
-            shadow: Color.black.alpha(0.30)
-        )
-    }()
+    // Resolved dark tokens from examples/lab/assets/theme.json. Lab uses
+    // its own OpenCode palette, including the original 8-bit alpha values.
+    static let dark = LabPalette(
+        base: hx(0x161616), deep: hx(0x080808), text: hx(0xfafafa),
+        muted: hx(0xaeaeae), faint: hx(0x808080), accent: hx(0xa2bcff),
+        border: .white.alpha(26.0 / 255), hover: .white.alpha(15.0 / 255),
+        pressed: .white.alpha(26.0 / 255), selected: hx(0x2e2e2e),
+        track: hx(0x3a3a3a), knob: hx(0xfafafa), shadow: .black.alpha(77.0 / 255)
+    )
 }
 
 private let bodyFont = TextStyle(size: 13.0, weight: 400.0)
@@ -170,15 +161,15 @@ private func sidebarView(_ s: LabState, p: LabPalette, hair: Float) -> El<LabSta
 private func stageView(_ s: LabState) -> El<LabState> {
     el()
         .key("stage")
-        .role(.group)
+        .mark(LabMark.stage)
+        .role("canvas")
         .grow(1)
         .hFull()
         .center()
         .bg(stageBackdrop(for: s.scene))
         .animate(Tok.Motion.DEFAULT)
-        .clip(true)
+        .clipSoft(0)
         .onDrag(onStageDrag)
-        .onDragEnd(onStageDragEnd)
         .child(stageCanvas(s, scene: s.scene))
 }
 
@@ -209,7 +200,7 @@ private func panelView(_ s: LabState, p: LabPalette, hair: Float) -> El<LabState
                 .child(
                     text(sc.hint)
                         .key("scene-hint")
-                        .w(panelW - 40)
+                        .w(panelW - 40).wrap(.wrap)
                         .font(TextStyle(size: 12.5, weight: 400, lineHeight: 18))
                         .color(p.muted)
                         .mt(8)
@@ -341,7 +332,7 @@ private func toggleRow(
 
     return row()
         .key(key)
-        .role(.switchControl)
+        .role(.switchControl).role("toggle")
         .label(label)
         .h(26)
         .wFull()
@@ -401,7 +392,7 @@ private func swatchRow(
         children.append(
             el()
                 .key("c\(j)")
-                .role(.button)
+                .role(.button).role("swatch")
                 .size(d, d)
                 .rounded(d * 0.5)
                 .bg(c)

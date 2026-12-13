@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitSortable
 import Foundation
 import Rune
 
@@ -336,3 +337,141 @@ func sortableCanStepFrom(
     }
     return next.group != fromGroup || next.index != fromIndex
 }
+
+/// The drag machine queries either an ordinary measured list or a virtual
+/// window. A virtual source can resolve a move without building offscreen rows.
+func sortableXBounds(_ rect: SIMD4<Float>) -> Vec2? {
+    guard rect.x.isFinite, rect.z.isFinite, rect.z > 0 else { return nil }
+    return Vec2(rect.x, rect.x + rect.z)
+}
+
+func sortableIntersectX(_ list: Vec2?, _ viewport: Vec2?) -> Vec2? {
+    guard let list, let viewport else { return list ?? viewport }
+    // Keep inverted endpoints: the intersection is empty, not unknown.
+    return Vec2(max(list.x, viewport.x), min(list.y, viewport.y))
+}
+
+public extension SortableLayout {
+    /// The visible horizontal interval, using mounted geometry for sparse groups.
+    var horizontalBounds: Vec2? {
+        var left = Float.infinity, right = -Float.infinity
+        func include(_ rect: SIMD4<Float>?) {
+            guard let bounds = rect.flatMap(sortableXBounds) else { return }
+            left = min(left, bounds.x)
+            right = max(right, bounds.y)
+        }
+        for group in groups {
+            include(group.headerRect)
+            include(group.bodyRect)
+            if !group.collapsed {
+                for item in group.items { include(item.rect) }
+            }
+        }
+        let span = left.isFinite && right.isFinite && right > left ? Vec2(left, right) : nil
+        return sortableIntersectX(span, viewportRect.flatMap(sortableXBounds))
+    }
+}
+
+protocol SortableDragSource {
+    var horizontalBounds: Vec2? { get }
+    var viewportRect: SIMD4<Float>? { get }
+    var scrollOffset: Float { get }
+    var maxScroll: Float { get }
+    func draggedRect(group: String?, index: Int, id: String) -> SIMD4<Float>?
+    func resolveTarget(
+        group: String?, index: Int, primary: String, ids: [String],
+        pointerY: Float, allowOnto: Bool
+    ) -> SortableDragTarget
+    func multiDestination(_ target: SortableTarget, ids: [String]) -> (index: Int, noop: Bool)
+}
+
+enum SortableDragTarget {
+    case gap(SortableTarget?, noop: Bool)
+    case onto(id: String, group: String?)
+}
+
+struct SortableDragIds {
+    let ids: [String]
+    private let set: Set<String>?
+    init(_ ids: [String]) {
+        self.ids = ids
+        self.set = ids.count > 16 ? Set(ids) : nil
+    }
+
+    func contains(_ id: String) -> Bool { set?.contains(id) ?? ids.contains(id) }
+}
+
+struct SortableLayoutSource: SortableDragSource {
+    var layout: SortableLayout
+    var dropOnto: [[Bool]] = []
+    var viewportRect: SIMD4<Float>? { layout.viewportRect }
+    var horizontalBounds: Vec2? { layout.horizontalBounds }
+    var scrollOffset: Float { layout.scrollOffset }
+    var maxScroll: Float { layout.maxScroll }
+
+    func draggedRect(group: String?, index: Int, id: String) -> SIMD4<Float>? {
+        if let row = layout.group(group), row.items.indices.contains(index),
+           row.items[index].id == id, row.items[index].rect.w > 0 {
+            return row.items[index].rect
+        }
+        for row in layout.groups {
+            if let item = row.items.first(where: { $0.id == id && $0.rect.w > 0 }) {
+                return item.rect
+            }
+        }
+        return nil
+    }
+
+    func multiDestination(_ target: SortableTarget, ids: [String]) -> (index: Int, noop: Bool) {
+        guard let group = layout.group(target.group) else { return (target.gap, ids.isEmpty) }
+        let dragged = SortableDragIds(ids)
+        let gap = min(max(target.gap, 0), group.items.count)
+        let destination = group.items[..<gap].count { !dragged.contains($0.id) }
+        guard !ids.isEmpty else { return (destination, true) }
+        guard ids.count <= group.items.count - destination,
+              zip(group.items[destination...], ids).allSatisfy({ $0.id == $1 })
+        else { return (destination, false) }
+        // Duplicate IDs in different groups cannot be treated as a no-op.
+        let matches = layout.groups.reduce(0) { count, row in
+            count + row.items.count { dragged.contains($0.id) }
+        }
+        return (destination, matches == ids.count)
+    }
+
+    private func dropTarget(
+        _ y: Float, primary: String, ids: [String]
+    ) -> SortableDragTarget? {
+        guard !dropOnto.isEmpty, y.isFinite else { return nil }
+        if let viewportRect, rectHasHeight(viewportRect), !rectContainsY(viewportRect, y) { return nil }
+        if layout.groups.contains(where: { $0.headerRect.map { rectContainsY($0, y) } == true }) {
+            return nil
+        }
+        for (group, flags) in zip(layout.groups, dropOnto) where !group.collapsed {
+            for (item, accepts) in zip(group.items, flags) where accepts && rectHasHeight(item.rect) {
+                let start = item.rect.y + item.rect.w * 0.25
+                let end = item.rect.y + item.rect.w * 0.75
+                if y >= start && y < end {
+                    guard item.id != primary, !ids.contains(item.id) else { return nil }
+                    return .onto(id: item.id, group: group.id)
+                }
+            }
+        }
+        return nil
+    }
+
+    func resolveTarget(
+        group: String?, index: Int, primary: String, ids: [String],
+        pointerY: Float, allowOnto: Bool
+    ) -> SortableDragTarget {
+        if allowOnto, let item = dropTarget(pointerY, primary: primary, ids: ids) { return item }
+        guard var target = resolvePointerTarget(layout, fromGroup: group, fromIndex: index, pointerY: pointerY)
+        else { return .gap(nil, noop: true) }
+        if ids.count <= 1 {
+            return .gap(target, noop: target.group == group && target.index == index)
+        }
+        let destination = multiDestination(target, ids: ids)
+        target.index = destination.index
+        return .gap(target, noop: destination.noop)
+    }
+}
+#endif

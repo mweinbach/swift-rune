@@ -18,7 +18,7 @@ Every `RuneApp` supports headless execution (`--snap`, `--tree`, `--script`, `--
 - [**Rebuilding Apple UIs in Rune**](docs/rebuilding-apple-uis.md) — SwiftUI/AppKit/UIKit-to-Rune cheat sheet and blueprints for macOS System Settings, iOS frosted tab bars, Liquid Glass cards, Spotlight launchers, unified custom titlebars, and split-view apps.
 - [**Visual Effects, Lighting & Custom GPU**](docs/effects-lighting-and-gpu.md) — Custom native Metal/OpenGL/WebGPU `Compositor` passes, `RuneFX` shader layers & procedural fills, `RuneLight` 2D/2.5D lighting & refractive glass, and `RuneKnobs` live tuning.
 - [**Testing, Profiling & Deployment**](docs/testing-and-deployment.md) — Headless CLI snapshots (`--snap`, `--tree`, `--script`), XCTest/Swift Testing with `HeadlessRunner` & `RuneRef.diff`, frame-phase profiling, and deployment checklists for macOS, iOS, Windows, Linux, Android, and WebAssembly.
-- [**Products & Modules**](docs/products-and-modules.md) — Full reference for all 18 SwiftPM library products, package traits (`DesktopMedia`), and platform backends.
+- [**Products & Modules**](docs/products-and-modules.md) — Reference for the SwiftPM library products, package traits, RuneKit widget selection, and platform backends.
 - [**Standalone App Example**](examples/SparkStudio) — Complete multi-panel SwiftPM desktop app consuming `Rune`, `RuneKit`, and `RuneMotion`.
 
 ## Installation (SwiftPM)
@@ -161,13 +161,19 @@ To measure scrolling on your machine, run `swift run --package-path Tests/Suppor
 
 ## Architecture & Upstream Mapping
 
-`swift-rune` is organized as a SwiftPM workspace mirroring the crates of upstream `anomalyco/rune`:
+The [products and modules guide](docs/products-and-modules.md) lists every library product and explains how to choose package traits. The narrower imports for Rust crates such as `RuneEdit` and `RuneText` reuse Swift's existing `Rune` definitions.
 
 | SwiftPM Target | Product | Upstream Crate | Responsibility |
 | :--- | :--- | :--- | :--- |
+| `RuneEmbed` | `RuneEmbed` | `crates/rune-embed` | Tree updates, event delivery and embedding in an existing host. |
+| `RuneHeadless` | `RuneHeadless` | `crates/rune-headless` | Control state machines that can run independently of the visual components. |
+| `RunePreview` | `RunePreview` | `crates/rune-preview` | Preview manifests, assets and bundles. |
+| `RunePerfMonitor` | `RunePerfMonitor` | `crates/rune-perf-monitor` | Frame timelines, live metrics, capture and inspection. |
+| `RunePsychoScript` | `RunePsychoScript` | `crates/rune-psychoscript` | JavaScript UI modules and bytecode execution with QuickJS. |
 | `RuneMotion` | `RuneMotion` | `crates/rune-motion` | Analytic `Spring(duration:bounce:)`, `Easing` / `CubicBezier`, `Decay`, `KeyframeTrack`, `AnimationStore` (velocity-preserving retargeting, merge/additive blending, premultiplied OKLab color interpolation), `Scene` (4-edge layout morphing, `Transition` enter/exit presence, `reducedMotion`), `Choreography`, `PhaseAnimator`, `Stagger`, `Sequence`/`Beat`, `Cycle`/`LoopTrack`, `VelocityTracker` / rubber-band gestures, `Animated`, `MotionTrace`, and `Clock`. |
 | `RuneRef` | `RuneRef` | `crates/rune-ref` | CPU reference rasterizer (`RuneRef.render`) implementing the exact uber-shader primitive set (`Primitive`, `RefScene`, `R8Atlas`, `RGBA8Atlas`), `Frame` PNG encode/decode, pixel-level `RuneRef.diff` (`Difference`, `PixelBlame`), and `rune-ref` CLI (`generate`, `check` GPU-vs-CPU differential parity). |
-| `RuneI18n` | `RuneI18n` | `crates/rune-i18n` | BCP-47 `LocaleInfo` parsing, RTL detection, script-aware `negotiateLocale`, system locale detection, CLDR `PluralCategory` rules, number/list formatting, `Template` (`{{name}}` interpolation), JSON `Catalog.fromJSON`, and `I18n` runtime lookup. |
+| `RuneJustify` | `RuneJustify` | `crates/rune-justify` | Chooses line breaks and spacing across a paragraph from measured word widths. Use [`.justifyTotalFit()`](docs/ui-guide.md#paragraph-justification) on wrapped text in Rune. |
+| `RuneI18n` | `RuneI18n` | `crates/rune-i18n` | BCP-47 `LocaleInfo` parsing, RTL detection, script-aware `negotiateLocale`, system locale detection, CLDR `PluralCategory` rules, number/list formatting, `Template` (`{{name}}` interpolation), JSON `Catalog.fromJSON`, parent-locale fallback, and `I18n` runtime lookup. |
 | `RuneTaffy` | `RuneTaffy` | `crates/rune-taffy` | Standalone CSS Flexbox, CSS Grid, Block, and Absolute layout engine (`LayoutEngine`, `TaffyStyle`, `MeasureFunc`, `LayoutCache`, dirty propagation, `roundLayout`). |
 | `Rune` | `Rune` | `crates/rune` | Declarative `El<State>` view tree (`row`, `col`, `el`, `text`, `liveText`, `rich`, `icon`, `image`, `canvas`, `textInput`), `Tok` / `JsonTheme` OKLCH design tokens, `LayoutEngine` (flexbox, CSS Grid, block, virtualized growth stacks), `TextEdit` Unicode grapheme editor & `Keybind`, `Shape` / `VectorPath` ear-clipped polygons & strokes, `Live<T>` / `Binding<T>` / `Tween<T>`, `Machine` (`Attempt`, `Seq`, `Effects`), Metal, OpenGL, OpenGL ES, WebGPU and WebGL 2 rendering, a portable CPU reference renderer, and native and browser app hosts, accessibility bridge, rich clipboard, file dialogs, spellcheck, and `HeadlessRunner`. |
 | `RuneKit` | `RuneKit` | `crates/rune-kit` | Themable component library built on `Kit.fromPalette(PaletteSeed)` with WCAG contrast enforcement: `button`, `iconButton`, `switchControl`, `checkbox`, `radioGroup`, `segmentedControl`, `slider`, `textInputField`, `textArea`, `field`, `badge`, `divider`, `card`, `progress`, `progressCircle`, `collapsible`, `accordion`, `combobox`, `select`, `dialog`, `toast` / `ToastStack`, `Tooltip`, `Popover`, `HoverCard`, `ContextMenu` / `Menu`, `PopupList`, `RollingText`, `ScrollBar`, `Search`, `ShortcutRecorder`, `ImageZoom`, `Shell` (`Sidebar`, `TabStrip`, `WindowTitlebar`, `PaneState`, `splitView`, `toolbar`), `tree`, `table`, streaming `MarkdownParser` / `markdown`, `Kit.syntax` (`RuneHighlights`), `Kit.mermaid` (`RuneMermaid`), and `FileDiff` / `diffView`. |
@@ -179,7 +185,7 @@ To measure scrolling on your machine, run `swift run --package-path Tests/Suppor
 | `RuneLight` | `RuneLight` | `crates/rune-light` | Real-time 2D/2.5D lighting with Metal and OpenGL shaders (SDF soft shadows, bevel normals, point/directional/spot lights, god rays, radiance-cascade GI, glass refraction). |
 | `RuneKnobs` | `RuneKnobs` | `crates/rune-knobs` | Live tuning values (`KnobGroup`, `KnobRegistry`) and `⌘⇧K` tuning panel. |
 | `RuneMermaid` | `RuneMermaid` | `crates/rune-mermaid` | Native Mermaid diagram parser, Sugiyama layout, connector routing, and renderer supporting 17 diagram families (flowchart, sequence, state, class, ER, pie, gantt, timeline, journey, gitGraph, mindmap, quadrant, xychart, sankey, block, C4, requirement) with 48 vector shapes. |
-| `RuneLuau` | `RuneLuau` | `crates/rune-luau` | Pure-Swift Luau lexer, parser, compiler, sandboxed bytecode VM, execution watchdog, `prelude.luau`, and `@rune/signal` / `@rune/ui` reactive bindings. |
+| `RuneLuau` | `RuneLuau` | Swift extension | Pure-Swift Luau lexer, parser, compiler, sandboxed bytecode VM, execution watchdog, `prelude.luau`, and `@rune/signal` / `@rune/ui` reactive bindings. |
 | `RuneRegister` | `RuneRegister` | `crates/rune-register` | Thread-safe distributed item registry (`DistributedRegistry`, `RegistryPart`, `RuneRegister.collect`, `RuneRegister.merge`) for decentralized scene, story, and knob registration. |
 | `OpenCodeTheme` | `OpenCodeTheme` | `themes/opencode` | OpenCode theme data, SVG icon sets, and styled components built on `Rune` and `RuneKit`. |
 
@@ -187,6 +193,11 @@ To measure scrolling on your machine, run `swift run --package-path Tests/Suppor
 
 | Executable | Target | Upstream Example | Description |
 | :--- | :--- | :--- | :--- |
+| `rune` | `RuneCLI` | `crates/rune-cli` | Create and inspect apps, capture runs, and build Android packages. |
+| `rune-capture-viewer` | `RuneCaptureViewer` | `crates/rune/examples/runecap_viewer.rs` | Open an offline `.runecap` capture. |
+| `rune-psychoscript-panel` | `RunePsychoScriptPanel` | `examples/psychoscript-panel` | Run the scripted panel example. |
+| `rune-embed-host` | `RuneEmbedHost` | Swift extension | Drive an embedded tree over the wire protocol. |
+| `rune-hot` | `RuneHotCLI` | Swift extension | Reload Swift code during development. |
 | `rune-hello` | `RuneHello` | `examples/hello` | Minimal interactive card with an animated toggle switch (`on` / `off` scenes). |
 | `rune-todo` | `RuneTodo` | `examples/todo` | Scrollable animated task list with `TextEdit` input, progress bar, filter pills, and enter/exit transitions. |
 | `rune-settings` | `RuneSettings` | `examples/settings` | Appearance, accent color, font scale, motion, and editor settings panel built with `RuneKit`. |
@@ -208,7 +219,7 @@ To measure scrolling on your machine, run `swift run --package-path Tests/Suppor
 | `rune-knobs` | `RuneKnobsDemo` | `examples/knobs` | Live tuning panel and `RuneKnobs` interactive controls demo. |
 | `rune-lab` | `RuneLab` | `examples/lab` | Shader, lighting, and motion experimentation lab. |
 | `rune-live-values` | `RuneLiveValues` | `examples/live-values` | Reactive `Live<T>` / `Binding<T>` value inspector demo. |
-| `rune-luau-panel` | `RuneLuauPanel` | `examples/luau-panel` | Live-evaluated `RuneLuau` scriptable UI panel. |
+| `rune-luau-panel` | `RuneLuauPanel` | Swift extension | Live-evaluated `RuneLuau` scriptable UI panel. |
 | `rune-matched` | `RuneMatched` | `examples/matched` | Matched-geometry `RuneMotion` layout transition showcase. |
 | `rune-odometer` | `RuneOdometer` | `examples/odometer` | Animated rolling-digit odometer counter demo. |
 | `rune-overlay` | `RuneOverlay` | `examples/overlay` | Transparent floating overlay window demo. |
@@ -268,7 +279,7 @@ For a custom native GPU pass, attach a `Compositor` with `App.compositor(_:)` an
 On Ubuntu, install the native development packages before building.
 
 ```sh
-sudo apt install pkg-config libsdl2-dev libegl-dev libgles-dev libgl1-mesa-dri libpango1.0-dev libgtk-3-dev libgtk-layer-shell0 libxi-dev libatk-bridge2.0-dev libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxkbcommon-dev libwayland-dev libwebp-dev liblcms2-dev libgstreamer-plugins-base1.0-dev
+sudo apt install pkg-config libsdl2-dev libegl-dev libgles-dev libgl1-mesa-dri libpango1.0-dev libgtk-3-dev libgtk-layer-shell0 libxi-dev libatk-bridge2.0-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shm0-dev libxext-dev libxkbcommon-dev libwayland-dev libwebp-dev liblcms2-dev libgstreamer-plugins-base1.0-dev
 RUNE_GPU_INFO=1 swift run rune-hello
 ```
 
@@ -305,7 +316,7 @@ To embed Rune in a UIKit app, set `window.rootViewController = try IOSApp.makeVi
 
 To capture a UIKit window, pass `ToolingArgs.parse(["--native", "--trace", path, "--frames", "120"])` as the controller’s `parsed` argument. Choose a writable file in the app container. The trace records display-link targets and, on Metal devices and Mac Catalyst, drawable presentation times. Capture ends at the frame limit, window detachment, or backgrounding.
 
-The Android example includes a NativeActivity manifest and a packaging script for Swift runtime libraries, resources, and Java input and accessibility bridges. [Build and run the Android app](examples/android/README.md)
+Run `swift run rune android build` to package the ARM64 Hello example, or `swift run rune android run` to select a connected device, install the APK and launch it. The example keeps its NativeActivity, Swift runtime libraries, shader and font assets, and Java input and accessibility bridges. [Build and run the Android app](examples/android/README.md)
 
 `mountRuneFields(canvas, send)` in `Sources/Rune/Resources/Web/rune-web.mjs` mounts a native textarea and password field beside an existing canvas. Pass Rune’s `WebAppHost.onFieldChange` updates to its `sync(field, activate)` method and route its edit, selection and secure insert events to the corresponding `WebAppHost` handlers. Call `dispose()` when the canvas unmounts.
 
@@ -315,9 +326,37 @@ The browser entry uses a WASI Preview 1 reactor. Build with matching Swift compi
 ./scripts/build-web.sh <wasip1-sdk> rune-web-hello -c release
 ```
 
-Release builds strip debug symbols. With Swift 6.4.2, the optimized `rune-hello` sample's Wasm file measured 63.63 MiB, or 18.19 MiB served with Brotli compression at quality 7. The JavaScript modules, shaders, and fonts add separate requests.
+Release builds strip debug symbols. Add `--out dist` to stage the reactor with its JavaScript, shader and font assets. The `--size` preset enables release optimizations for size and runs Binaryen's `wasm-opt -Oz` when installed. Add `--opt` to require Binaryen. Use `--size-report` or `--report-json` to measure the shipped Wasm and identify large functions while names are still available. Use `--names` to keep function names in the deployed binary. The report excludes assets served as separate requests.
 
-Serve the resulting `.wasm` file and copy the `Web/`, `GL/`, and `Fonts/` directories from `Sources/Rune/Resources/` alongside it. The browser loads its shaders and bundled fonts relative to the JS modules. The following example assumes a WASI Preview 1 host with `wasiImport` and `initialize`.
+For a loader that probes WebGPU and falls back to WebGL2, run the following command.
+
+```bash
+./scripts/build-web.sh <wasip1-sdk> rune-web-hello --size --dual-gpu --out dist --size-report
+```
+
+Serve `dist` over HTTPS or localhost and open `index.html`. The generated page includes a WASI Preview 1 host with console output, clocks and random bytes. It has no mounted filesystem. To keep changes to the generated page across builds, remove the marker comment near the top. Pass `--no-html` to leave the page alone or to stage only the runtime assets.
+
+For local development, serve `dist` and keep this command running in a separate terminal.
+
+```bash
+./scripts/build-web.sh <wasip1-sdk> rune-web-hello --dev --out dist --watch
+```
+
+The watcher uses Python 3 and SwiftPM to track manifests, source and resource files, plugins and scripts, including custom target paths and local package dependencies. It skips the staging and build directories. If a build fails, it waits for another change. Each successful build updates `.stamp`. The generated page saves the app's development state when available and reloads. Make sure the local server serves `.stamp` and revalidates changed files.
+
+For a custom dual-GPU page, import `web-loader.mjs` and supply `createWasi` as a function that creates a fresh WASI Preview 1 host for each attempt. Both entry points share the same Swift reactor. The browser imports the selected renderer on demand.
+
+```js
+import { bootRune } from './web-loader.mjs';
+
+const session = await bootRune({
+    runtime: {canvas: document.querySelector('canvas'), createWasi}
+});
+console.log(session.variant, session.app.renderer);
+// Call session.dispose() when the page removes the canvas.
+```
+
+For a manual deployment without `--out`, serve the resulting `.wasm` file and copy the `Web/`, `GL/`, and `Fonts/` directories from `Sources/Rune/Resources/` alongside it. The browser loads its shaders and bundled fonts relative to the JS modules. The following example assumes a WASI Preview 1 host with `wasiImport` and `initialize`.
 
 ```js
 import { instantiateRuneBrowser, mountRuneBrowser } from './Web/rune-web.mjs';
@@ -336,9 +375,19 @@ The reactor built by `scripts/build-web.sh` imports `rune_text` for browser font
 
 A resting browser app releases its animation-frame callback. Use `tx.wakeAfter(seconds)` to schedule the next poll, or call `waker.wake()` on the `Waker` supplied to `.setup` when external state changes. Swift tasks, input and resize events wake the app automatically. Continuous motion follows the display refresh rate.
 
+Call `.ambientFps(30).unfocusedFps(10)` on the app to limit background animation while the page is visible. Direct input can wake the canvas immediately. Use `.onRest` to release app caches after 10 seconds of visible inactivity and `.onActiveTrim` to release unused storage during sustained drawing. Both callbacks run on the UI thread and return `true` when the view needs updating.
+
 To check spelling in a browser text field, add `.spellcheck()` to the field and pass `{ spellDictionaries: ["en-US", "de"] }` as the third argument to `instantiateRuneBrowser`. A Swift browser app can also call `SpellChecker.shared.setWebDictionaries(["en-US", "de"])`. Serve each Hunspell pair beside the page, for example `spell/en-US.aff` and `spell/en-US.dic`. Rune fetches the selected dictionaries and its bundled Spellbook engine when a field first checks text. `SpellChecker.shared.setLanguages(["de", "en-US"])` selects both languages explicitly. The field accepts words found in either dictionary, and learning a word applies throughout the mounted app.
 
-The first browser frame uses the bundled Inter subsets in `Fonts/web/first/` and the original IBM Plex Mono. After presentation, Rune fetches all three full Inter weights from `Fonts/web/` and updates mounted windows together. An app that registers its own Inter keeps that family. Use `.fontUrl(...)` for a face the first frame needs, or `.fontUrlLater(...)` to fetch it after presentation. Both accept page-relative TrueType or OpenType URLs and read local font files on native platforms.
+The browser checks words in a dedicated worker when available. If your Content Security Policy restricts workers, include `blob:` in `worker-src` to allow Rune’s generated spelling worker. Pages that cannot start a worker can still use the bundled engine on the main thread.
+
+The first browser frame uses the bundled Inter subsets in `Fonts/web/first/` and the original IBM Plex Mono. Once the first frame is up, Rune fetches all three full Inter weights from `Fonts/web/` only if visible text uses a subset or explicitly names Inter. A later frame or another island can trigger the same single download. All mounted windows update together when the complete batch arrives. An app that registers its own Inter keeps that family. Use `.fontUrl(...)` for a face the first frame needs, or `.fontUrlLater(...)` to fetch it after presentation. Late URLs download concurrently. The browser decodes the faces one at a time and reuses each WOFF2 download for the page and Swift. Both URL methods accept page-relative TrueType, OpenType, and WOFF2 URLs in the browser and read local font files on native platforms. For anonymous or fingerprinted WOFF2 files, supply a `woff2Descriptor(bytes, url)` callback in the options to `instantiateRuneBrowser` on browsers without Brotli decompression streams. Return a descriptor such as `{ family: "Geist", weight: "400" }`. Rune can infer the family from conventional file names.
+
+Use `.fontUrlOnDemand("Geist", url: "fonts/Geist-Regular.woff2")` to defer a family until a run uses it. Use `.fontUrlFor("fonts/Greek.ttf", ranges: [0x0370...0x03ff])` for a fallback face that's needed only when Rune encounters a missing glyph in the given ranges. These rules save initial transfer size. The first matching run can use fallback metrics until the font arrives.
+
+For a browser route, read `cx.currentURL()` in the view and call `try tx.pushURL("/notes/42")` or `try tx.replaceURL("/notes")` from an event handler. History writes must stay on the same origin. Use `tx.setConfirmLeave(true)` while a document has unsaved changes and clear the flag after saving. Browsers decide whether to show a confirmation dialog.
+
+Call `.clickThroughEmpty()` on a browser app or island to let clicks outside interactive regions reach the page underneath. Pointer capture, active touches, and open popups keep input in Rune. Document mode leaves click handling with the page. Use `.preserveHostFocus()` to keep keyboard focus in the surrounding page while interacting with an embedded canvas.
 
 An app that uses `.webDocument()` lays out at its natural document height. The browser scrolls a band of rendered pixels with a 256-point skirt on each side. Rune repositions and redraws the band as the visible region approaches an edge. Use `.canvasId("article")` and call `mountRuneBrowser(null, instance)` to mount into that named canvas. Calling `.fullViewport()` on a named canvas makes it fill the browser window.
 
@@ -364,6 +413,18 @@ node Tests/Browser/run.mjs --fixture large-view-wasi --webgpu --compare-accessib
   --wasi-shim /path/to/node_modules/@bjorn3/browser_wasi_shim/dist
 ```
 
+To check idle wakes, timers, asynchronous image decoding and incremental GPU updates, build the wake probe and Web Hello. The wake probe checks that an idle canvas requests no animation frames. The loop test checks that a forced refresh replaces the full scene before incremental updates resume.
+
+```sh
+./scripts/build-web.sh swift-6.4.2-RELEASE_wasm wake-probe --package-path Tests/Browser/WakeApp
+./scripts/build-web.sh swift-6.4.2-RELEASE_wasm rune-web-hello
+node Tests/Browser/run.mjs --fixture wake-wasi --webgpu --wake-wasm /path/to/wake-probe.wasm --wasi-shim /path/to/node_modules/@bjorn3/browser_wasi_shim/dist
+node Tests/Browser/run.mjs --fixture loop-only-wasi --webgpu --web-hello-wasm /path/to/rune-web-hello.wasm --wasi-shim /path/to/node_modules/@bjorn3/browser_wasi_shim/dist
+node Tests/Browser/run.mjs --fixture pose-proof-wasi --webgpu --web-hello-wasm /path/to/rune-web-hello.wasm --wasi-shim /path/to/node_modules/@bjorn3/browser_wasi_shim/dist
+```
+
+The pose test runs the same 120 cards with `?pose-proof=plain&gpu-first=1` and `?pose-proof=retained`. It compares the pixels before scrolling and after 4 and 12 wheel events on WebGL 2 and WebGPU. It counts setup writes separately, checks each 16-byte scroll update and reports median update and encode times. It then discards the graphics context or device, checks the CPU fallback and verifies the restored pixels and subsequent scrolling.
+
 To check asynchronous Swift image loading, GIF playback, APNG composition and WebGL image pixels, build the small test app and pass its reactor to the same runner.
 
 ```sh
@@ -374,7 +435,7 @@ node Tests/Browser/run.mjs --fixture image-wasi --image-wasm /path/to/rune-image
 node Tests/Browser/run.mjs --fixture image-pages-wasi --webgpu --image-page-wasm /path/to/rune-image-page-probe.wasm --wasi-shim /path/to/node_modules/@bjorn3/browser_wasi_shim/dist
 
 ./scripts/build-web.sh swift-6.4.2-RELEASE_wasm rune-spell-probe --package-path Tests/Browser/SpellApp
-node Tests/Browser/run.mjs --fixture spell-wasi --spell-wasm /path/to/rune-spell-probe.wasm --wasi-shim /path/to/node_modules/@bjorn3/browser_wasi_shim/dist
+node Tests/Browser/run.mjs --fixture spell-wasi --webgpu --spell-wasm /path/to/rune-spell-probe.wasm --wasi-shim /path/to/node_modules/@bjorn3/browser_wasi_shim/dist
 ```
 
 To check browser clocks, seeded knobs, preferences and diagnostics in a real WebGPU window, run the diagnostics reactor with the same WASI shim.
@@ -418,6 +479,8 @@ Supported flags: `--snap <path>`, `--tree <path>`, `--scene <name>`, `--list-sce
 Frame-phase profiling measures view, commit, layout, text, paint and apply time on the rendering thread. Set `RUNE_FRAME_PROFILE=1` before launch to measure the first frame, or wrap a synchronous workload in `FrameProfiling.withRecording { ... }`. Read and clear the six wall-time values and six CPU-time values with `takeFramePhases()`. Its first call also enables measurements for subsequent frames on that thread. Tracing enables automatic phase timing. Explicit `measureFramePhase` calls always measure their closure. Debug builds enable idle and callback stall warnings by default. Set `RUNE_PERF_WARN=1` to inspect them in a release build.
 
 ## Upstream Parity & Sync Workflow (`rune-parity` & `.agents/skills/upstream-rune-sync`)
+
+The [Swift migration guide](docs/upstream-sync.md) covers the port through [Rust #6651](https://github.com/anomalyco/rune/commit/b6db6aed5a00ec9dd75e065baaad68731487102e). It lists the changes to input event patterns, host callbacks and scrolling precision. The Swift Luau VM, native renderers and existing `Rune` and `RuneKit` imports remain available.
 
 `swift-rune` tracks upstream `anomalyco/rune` parity using the `.upstream-sync.json` state file, the `.agents/skills/upstream-rune-sync` skill and its module map, and the `rune-parity` CLI.
 

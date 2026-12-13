@@ -109,10 +109,20 @@ final class MemoGeometry {
     /// The `Cx.windowSize` a memo's `.windowSize` read is checked against (`Seen::window_size`);
     /// `nil` outside a runtime.
     var windowSize: Vec2?
+    var viewportMetrics: ViewportMetrics?
+    var wallClock: ViewWallClock?
+
+    func withWallClock(_ clock: ViewWallClock) -> Self {
+        wallClock = clock
+        return self
+    }
+    var pixelScale: Float = 1
 
     /// Sets the window size reads are checked against and returns `self` (`61151c174`).
     @discardableResult
-    func withWindowSize(_ size: Vec2) -> MemoGeometry {
+    func withWindowSize(_ size: Vec2, metrics: ViewportMetrics? = nil, scale: Float = 1) -> MemoGeometry {
+        pixelScale = max(1, scale)
+        viewportMetrics = metrics ?? ViewportMetrics(windowSize: size)
         windowSize = size
         return self
     }
@@ -182,9 +192,27 @@ public enum MemoRead: Sendable, Equatable {
     case caret(key: String, rect: MotionRect?)
     case selectionRects(boxes: [[Float]])
     case fieldSelectionRects(key: String, boxes: [[Float]])
-    case tracked(cellId: UInt32, version: UInt64)
+    case tracked(cellId: UInt64, version: UInt64)
+
+    @_disfavoredOverload
+    public static func tracked(cellId: UInt32, version: UInt64) -> Self {
+        .tracked(cellId: UInt64(cellId), version: version)
+    }
+
     /// A `Cx.windowSize` read, and the content size in view points it returned (`61151c174`).
     case windowSize(width: Float, height: Float)
+    case visibleViewport(SIMD4<Float>)
+    case unoccludedViewportSize(Vec2)
+    case keyboardResizesViewport(Bool)
+    case clockGeneration(UInt64)
+    case wallWake(Duration)
+
+    internal var readsWindowMetrics: Bool {
+        switch self {
+        case .windowSize, .visibleViewport, .unoccludedViewportSize, .keyboardResizesViewport: return true
+        default: return false
+        }
+    }
 
     public static func == (lhs: MemoRead, rhs: MemoRead) -> Bool {
         switch (lhs, rhs) {
@@ -198,6 +226,11 @@ public enum MemoRead: Sendable, Equatable {
         case let (.selectionRects(b1), .selectionRects(b2)): return b1 == b2
         case let (.fieldSelectionRects(k1, b1), .fieldSelectionRects(k2, b2)): return k1 == k2 && b1 == b2
         case let (.tracked(c1, v1), .tracked(c2, v2)): return c1 == c2 && v1 == v2
+        case let (.clockGeneration(a), .clockGeneration(b)): return a == b
+        case let (.wallWake(a), .wallWake(b)): return a == b
+        case let (.visibleViewport(a), .visibleViewport(b)): return a == b
+        case let (.unoccludedViewportSize(a), .unoccludedViewportSize(b)): return a == b
+        case let (.keyboardResizesViewport(a), .keyboardResizesViewport(b)): return a == b
         case let (.windowSize(w1, h1), .windowSize(w2, h2)): return w1 == w2 && h1 == h2
         default: return false
         }
@@ -231,7 +264,17 @@ public enum MemoRead: Sendable, Equatable {
             let next = geometry.fieldSelection(for: key) ?? []
             return !SelectionRectsMath.boxesMoved(boxes, next)
         case .tracked(let cellId, let recordedVer):
-            return TrackedIDGenerator.version(for: cellId) == recordedVer
+            return recordedVer != .max && TrackedIDGenerator.version(for: cellId) == recordedVer
+        case .clockGeneration(let generation):
+            return geometry.wallClock.map { $0.generation == generation } ?? true
+        case .wallWake(let deadline):
+            return geometry.wallClock.map { $0.now < deadline } ?? true
+        case .visibleViewport(let rect):
+            return geometry.viewportMetrics.map { $0.visible == rect } ?? true
+        case .unoccludedViewportSize(let size):
+            return geometry.viewportMetrics.map { $0.unoccluded == size } ?? true
+        case .keyboardResizesViewport(let resizes):
+            return geometry.viewportMetrics.map { $0.keyboardResizes == resizes } ?? true
         case .windowSize(let width, let height):
             // `Seen::window_size == size`; geometry built outside a runtime knows no window.
             guard let seen = geometry.windowSize else { return true }
@@ -262,10 +305,13 @@ public enum MemoRead: Sendable, Equatable {
         case let (.layoutSize(k1, _), .layoutSize(k2, _)): return k1 == k2
         case let (.anchorPlacement(k1, _, _), .anchorPlacement(k2, _, _)): return k1 == k2
         case let (.caret(k1, _), .caret(k2, _)): return k1 == k2
-        case (.selectionRects, .selectionRects): return true
+        case (.selectionRects, .selectionRects), (.clockGeneration, .clockGeneration): return true
+        case let (.wallWake(a), .wallWake(b)): return a == b
         case let (.fieldSelectionRects(k1, _), .fieldSelectionRects(k2, _)): return k1 == k2
         case let (.tracked(c1, _), .tracked(c2, _)): return c1 == c2
-        case (.windowSize, .windowSize): return true
+        case (.windowSize, .windowSize), (.visibleViewport, .visibleViewport),
+             (.unoccludedViewportSize, .unoccludedViewportSize),
+             (.keyboardResizesViewport, .keyboardResizesViewport): return true
         default: return false
         }
     }
@@ -339,15 +385,31 @@ final class MemoBuildScope: @unchecked Sendable {
     let envHash: UInt64
     let geometry: MemoGeometry
     let pass: UInt64
+    // Shared across the row's nested memos but never part of an
+    // element's authored key. Defer encoding until a memo is requested.
+    var virtualRow: (list: String, key: String)?
     var prefixStack: [String] = []
-    var seenScopedIds: Set<String> = []
-    var cachedSlotIndex: [UInt64: Int] = [:]
-    var readFrames: [[MemoRead]] = []
-    var topLevelReads: [MemoRead] = []
-    var nestedFrames: [[String]] = []
-    var allTouchedScopedIds: Set<String> = []
+    var seenScopedIds: Set<MemoEntryID> = []
+    fileprivate var cachedSlotIndex: [MemoDigestScope: Int] = [:]
+    var readFrames: [MemoReadSet] = []
+    var topLevelReads = MemoReadSet()
+    var nestedFrames: [[MemoEntryID]] = []
+    var allTouchedScopedIds: Set<MemoEntryID> = []
     var regionWarnings: [String] = []
-    var isVerificationDryRun: Bool = false
+    // An explicit stale-memo probe must rebuild every descendant. The
+    // automatic region check verifies only the region's own inputs and
+    // respects the version boundary of any nested named memo.
+    enum VerificationPass { case normal, checkRegionInputs, rebuild }
+    var verificationPass = VerificationPass.normal
+    var isVerificationDryRun: Bool {
+        get { verificationPass != .normal }
+        set { verificationPass = newValue ? .rebuild : .normal }
+    }
+    var sawPortal = false
+    #if DEBUG
+    let threadVerification = MemoThreadVerification.current
+    var verificationState: Any?
+    #endif
     /// A `Cx.windowSize` read was made or replayed in this scope (`Replayed::window_size`).
     var windowSizeRead: Bool = false
 
@@ -359,12 +421,18 @@ final class MemoBuildScope: @unchecked Sendable {
     }
 
     func scopedId(for id: String) -> String {
-        if prefixStack.isEmpty { return id }
-        if prefixStack.count == 1 { return prefixStack[0] + "/" + id }
-        return (prefixStack + [id]).joined(separator: "/")
+        let local: String
+        if prefixStack.isEmpty { local = id }
+        else if prefixStack.count == 1 { local = prefixStack[0] + "/" + id }
+        else { local = (prefixStack + [id]).joined(separator: "/") }
+        guard let row = virtualRow else { return local }
+        return "row:\(row.list.utf8.count):\(row.list):\(row.key.utf8.count):\(row.key)/\(local)"
     }
 
     func resetForVirtualRow() {
+        virtualRow = nil
+        windowSizeRead = false
+        sawPortal = false
         prefixStack.removeAll(keepingCapacity: true)
         seenScopedIds.removeAll(keepingCapacity: true)
         cachedSlotIndex.removeAll(keepingCapacity: true)
@@ -375,16 +443,55 @@ final class MemoBuildScope: @unchecked Sendable {
         regionWarnings.removeAll(keepingCapacity: true)
     }
 
-    func record(_ read: MemoRead) {
-        if case .windowSize = read { windowSizeRead = true }
-        if readFrames.isEmpty {
-            topLevelReads.append(read)
-        } else {
-            readFrames[readFrames.count - 1].append(read)
+    /// A patched view or virtual row may throw after creating memos. Rewind
+    /// only its scope so the startup builder can use the very same IDs. The
+    /// ordinary view path never needs to take a checkpoint.
+    func attemptingHotBuild<R>(_ body: () throws -> R) rethrows -> R {
+        let seen = seenScopedIds
+        let touched = allTouchedScopedIds
+        let slots = cachedSlotIndex
+        let reads = readFrames
+        let topReads = topLevelReads
+        let nested = nestedFrames
+        let warnings = regionWarnings
+        let portal = sawPortal
+        let size = windowSizeRead
+        let tracked = TrackedRecorder.pause()
+        TrackedRecorder.resume(tracked)
+        do {
+            return try body()
+        } catch {
+            for id in allTouchedScopedIds.subtracting(touched) { cache.invalidateEntry(id) }
+            seenScopedIds = seen
+            allTouchedScopedIds = touched
+            cachedSlotIndex = slots
+            readFrames = reads
+            topLevelReads = topReads
+            nestedFrames = nested
+            regionWarnings = warnings
+            sawPortal = portal
+            windowSizeRead = size
+            TrackedRecorder.resume(tracked)
+            throw error
         }
     }
 
-    func recordNested(_ childId: String) {
+    func record(_ read: MemoRead) {
+        if case .wallWake(let deadline) = read, !isVerificationDryRun {
+            geometry.wallClock?.request(deadline)
+        }
+        if read.readsWindowMetrics { windowSizeRead = true }
+        if case .tracked(let id, let version) = read {
+            TrackedRecorder.record(id: id, version: version)
+        }
+        if readFrames.isEmpty {
+            topLevelReads.immediate.append(read)
+        } else {
+            readFrames[readFrames.count - 1].immediate.append(read)
+        }
+    }
+
+    func recordNested(_ childId: MemoEntryID) {
         guard !nestedFrames.isEmpty else { return }
         nestedFrames[nestedFrames.count - 1].append(childId)
     }
@@ -408,6 +515,7 @@ public enum MemoScope {
         srgbBlend: Bool,
         accent: Color? = nil,
         focusColor: Color? = nil,
+        selectionColor: Color? = nil,
         chromeInsets: [Float] = [0, 0, 0, 0],
         scrollerOverlay: Bool = true,
         hoverNone: Bool = false,
@@ -429,6 +537,7 @@ public enum MemoScope {
         h.combine(srgbBlend)
         h.combine(accent)
         h.combine(focusColor)
+        h.combine(selectionColor)
         for v in chromeInsets { h.combine(v.bitPattern) }
         h.combine(scrollerOverlay)
         h.combine(hoverNone)
@@ -447,8 +556,8 @@ public enum MemoScope {
     }
 
     final class TouchedIdsBox {
-        var ids: Set<String> = []
-        var reads: [MemoRead] = []
+        var ids: Set<MemoEntryID> = []
+        var reads = MemoReadSet()
         var trackedReads = TrackedReads()
         var windowSizeRead = false
     }
@@ -811,6 +920,10 @@ extension Cx {
 
     /// Registers `SelectionMark` slices saved via `SelectedText.mark()` so custom highlight boxes
     /// remain drawn after selection clears (`Cx::mark_texts`).
+    public mutating func markTexts<Marks: Sequence>(_ marks: Marks) where Marks.Element == SelectionMark {
+        envState.markedTexts.append(contentsOf: marks)
+    }
+
     public mutating func markTexts(_ marks: [SelectionMark]) {
         guard !marks.isEmpty else { return }
         envState.markedTexts.append(contentsOf: marks)
@@ -824,6 +937,96 @@ public func memoDigest(_ parts: AnyHashable...) -> UInt64 {
     var h = Hasher()
     for p in parts { h.combine(p) }
     return UInt64(bitPattern: Int64(h.finalize()))
+}
+
+/// A two-lane digest for pure-data trees. Both lanes consume the original values, so callers
+/// never have to reduce an existing pair to a single hash before memoizing it.
+public func memoDigest128(_ parts: AnyHashable...) -> (UInt64, UInt64) {
+    func hash(_ lane: UInt8) -> UInt64 {
+        var hasher = Hasher()
+        hasher.combine(lane)
+        for part in parts { hasher.combine(part) }
+        return UInt64(UInt(bitPattern: hasher.finalize()))
+    }
+    #if _pointerBitWidth(_32)
+    return (hash(0) | hash(2) << 32, hash(1) | hash(3) << 32)
+    #else
+    return (hash(0), hash(1))
+    #endif
+}
+
+/// Preserve the Swift one-lane overload independently of Rune's digest pairs.
+internal enum CachedDigest: Hashable, Sendable {
+    case single(UInt64)
+    case pair(UInt64, UInt64)
+}
+
+/// A repeated digest is counted independently under each memo, retained region,
+/// virtual row and parent cached occurrence. Hash components separately so
+/// path separators and either end of a list/row tuple stay unambiguous.
+internal struct MemoDigestScope: Hashable, Sendable {
+    let parent: UInt64
+    let digest: CachedDigest
+
+    init(_ digest: CachedDigest, in scope: MemoBuildScope?) {
+        self.digest = digest
+        guard let scope, !scope.prefixStack.isEmpty || scope.virtualRow != nil else {
+            parent = 0
+            return
+        }
+        func hash(_ lane: UInt32) -> UInt64 {
+            var hasher = Hasher()
+            hasher.combine(lane)
+            hasher.combine(scope.prefixStack)
+            if let row = scope.virtualRow {
+                hasher.combine(row.list)
+                hasher.combine(row.key)
+            }
+            return UInt64(UInt(bitPattern: hasher.finalize()))
+        }
+        #if _pointerBitWidth(_32)
+        parent = hash(0) | hash(1) << 32
+        #else
+        parent = hash(0)
+        #endif
+    }
+
+    static func next(_ digest: CachedDigest) -> MemoEntryID {
+        let scope = MemoScope.current
+        let key = Self(digest, in: scope)
+        let index = scope?.cachedSlotIndex[key] ?? 0
+        scope?.cachedSlotIndex[key] = index + 1
+        return .digest(key, occurrence: index)
+    }
+}
+
+/// Both the live cache and the nested/virtual keep lists use this representation.
+/// Warm digest lookups never render the numeric key as a string.
+internal enum MemoEntryID: Hashable, Sendable, ExpressibleByStringLiteral {
+    case named(String)
+    case digest(MemoDigestScope, occurrence: Int)
+
+    init(stringLiteral value: String) { self = .named(value) }
+
+    var name: String? {
+        guard case .named(let value) = self else { return nil }
+        return value
+    }
+
+    var stringBytes: Int { name?.utf8.count ?? 0 }
+
+    /// Used only while building a miss. A memo nested inside cached content
+    /// needs a private path segment, hidden from public element identities.
+    var childPathComponent: String {
+        switch self {
+        case .named(let value): return value
+        case .digest(let key, let index):
+            switch key.digest {
+            case .single(let a): return "\0d\(a):\(index)"
+            case .pair(let a, let b): return "\0p\(a):\(b):\(index)"
+            }
+        }
+    }
 }
 
 /// Returns diagnostics recorded by `region` / `regionWith` during cached hits (`memo::region_warnings`).
@@ -843,19 +1046,23 @@ public func cached<State>(
     build: () -> El<State>
 ) -> El<State> {
     let targetCache = cache ?? MemoScope.activeCache ?? .shared
-    let slot: Int
-    if let scope = MemoScope.current {
-        let count = scope.cachedSlotIndex[digest, default: 0]
-        scope.cachedSlotIndex[digest] = count + 1
-        slot = count
-    } else {
-        slot = 0
-    }
+    let key = CachedDigest.single(digest)
     return targetCache.getOrBuildMemo(
-        rawId: "cached:\(String(digest, radix: 16)):\(slot)",
-        deps: digest,
-        ignoreDuplicateGuard: true,
-        build: build
+        rawId: "", numericId: MemoDigestScope.next(key), deps: key, build: build
+    ).element
+}
+
+/// Caches a pure-data subtree by both digest lanes and its occurrence in the current pass.
+/// Identical sibling digests retain independent entries and preserve authored element keys.
+public func cached<State>(
+    _ digest: (UInt64, UInt64),
+    cache: MemoCache? = nil,
+    build: () -> El<State>
+) -> El<State> {
+    let targetCache = cache ?? MemoScope.activeCache ?? .shared
+    let key = CachedDigest.pair(digest.0, digest.1)
+    return targetCache.getOrBuildMemo(
+        rawId: "", numericId: MemoDigestScope.next(key), deps: key, build: build
     ).element
 }
 
@@ -868,8 +1075,13 @@ extension Runtime {
 
     /// Marks the tree dirty at the current clock. The next frame advances any new layout tracks
     /// through its elapsed time, as in Rust’s `invalidate()` followed by `frame(dt)`.
+    /// Other windows observing the model also rebuild after an explicit
+    /// invalidation, including changes inside a reference held by the model.
     public func invalidate() {
         invalidate(at: currentTime)
+        if let peer = sharedStateLink as? SharedStatePeer<State> {
+            peer.shared.notifyOthers(from: peer)
+        }
     }
 
     /// Updates dark/light mode (`Runtime::set_system_dark`).

@@ -84,14 +84,15 @@ struct A11yPresentationTests {
             el().role(.icon).key("keyed-icon"),
             el().role(.icon).label("named icon"),
             el().role(.icon).focusable().child(text("focus icon")),
-            el().role(.separator).key("silent-rule"),
+            el().role(.separator),
+            el().role(.separator).key("static-rule"),
             el().role(.separator).onClick { $0 += 1 }.key("grip"),
             row().scrollY().size(100, 10).child(text("scroll child").h(20)),
             col().inert().child(text("inert child").key("inert-child"))
         ])
         let expected: [ElementRole] = [
             .text, .group, .group, .group, .group, .text, .button, .button, .image, .image, .group,
-            .splitter, .scrollView, .text
+            .splitter, .splitter, .scrollView, .text
         ]
         for tree in try projections(view, state: 0) {
             try #require(tree.children.map(\.role) == expected)
@@ -103,10 +104,12 @@ struct A11yPresentationTests {
             #expect(tree.children[8].id == "keyed-icon")
             #expect(tree.children[9].label == "named icon")
             #expect(tree.children[10].isFocusable)
-            #expect(tree.children[11].id == "grip")
-            #expect(tree.children[12].children.first?.actions.contains(.scrollIntoView) == true)
-            #expect(tree.children[13].id == "inert-child")
-            #expect(tree.children[13].isDisabled)
+            #expect(tree.children[11].id == "static-rule")
+            #expect(!tree.children[11].actions.contains(.press))
+            #expect(tree.children[12].id == "grip")
+            #expect(tree.children[13].children.first?.actions.contains(.scrollIntoView) == true)
+            #expect(tree.children[14].id == "inert-child")
+            #expect(tree.children[14].isDisabled)
         }
     }
 

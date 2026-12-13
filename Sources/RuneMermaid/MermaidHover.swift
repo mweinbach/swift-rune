@@ -1,6 +1,7 @@
 import Foundation
 import Rune
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 enum HoverConstants {
     static let edgeSlop: Float = 8.0
     static let edgeHits = 16
@@ -14,6 +15,7 @@ struct HoverTrace {
     let line: [Vec2]
     let label: (index: Int, rect: (Float, Float, Float, Float))?
 }
+#endif
 
 struct HoverSpot {
     let key: String
@@ -22,6 +24,7 @@ struct HoverSpot {
     let labels: [Int]
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 extension Canvas {
     mutating func region(_ i: Int, outline: [Vec2]) {
         guard let (mode, _) = hover, mode != .off else { return }
@@ -45,11 +48,11 @@ extension Canvas {
             switch op {
             case let .fill(p, c) where c == line:
                 traceOps.append(.fill(points: p, color: lit))
-            case let .stroke(points, closed, width, roundCap, color) where color == line:
+            case let .stroke(points, closed, width, cap, color) where color == line:
                 if !closed {
                     path.append(contentsOf: points)
                 }
-                traceOps.append(.stroke(points: points, closed: closed, width: width + 0.5, roundCap: roundCap, color: lit))
+                traceOps.append(.stroke(points: points, closed: closed, width: width + 0.5, cap: cap, color: lit))
             default:
                 traceOps.append(op)
             }
@@ -58,7 +61,7 @@ extension Canvas {
             let pill = CanvasMath.roundedRect(x0: g.0, y0: g.1, x1: g.2, y1: g.3, r: 4.0)
             traceOps.append(.fill(points: pill, color: back))
             traceOps.append(.fill(points: pill, color: lit.alpha(lit.a * 0.14)))
-            traceOps.append(.stroke(points: pill, closed: true, width: 1.0, roundCap: true, color: lit))
+            traceOps.append(.stroke(points: pill, closed: true, width: 1.0, cap: .round, color: lit))
         }
         let part = currentPart()
         traces.append(HoverTrace(
@@ -73,7 +76,7 @@ extension Canvas {
     func hovers(map: (Vec2) -> Vec2) -> [HoverSpot] {
         guard let (reach, lit) = hover, reach != .off else { return [] }
         func drawn(_ v: Int) -> Bool {
-            v < regions.count && regions[v].count >= 3
+            regions.indices.contains(v) && regions[v].count >= 3
         }
         func makeRect(_ lo: Vec2, _ hi: Vec2) -> (Float, Float, Float, Float) {
             let a = map(lo)
@@ -87,11 +90,12 @@ extension Canvas {
                 return makeRect(lo, hi)
             }
         func outlineOp(_ v: Int) -> CanvasOp {
-            .stroke(points: regions[v], closed: true, width: 1.0, roundCap: true, color: lit)
+            .stroke(points: regions[v], closed: true, width: 1.0, cap: .round, color: lit)
         }
 
         var spots: [HoverSpot] = []
-        var seen: [String: Int] = [:]
+        spots.reserveCapacity(traces.count * 2 + regions.count)
+        var seen = [String: Int](minimumCapacity: traces.count + regions.count)
         func makeKey(_ part: Part) -> String {
             let base = "hover:\(partKey(part).0)"
             let n = (seen[base] ?? 0) + 1
@@ -128,19 +132,27 @@ extension Canvas {
             }
         }
 
-        for v in (0..<regions.count).filter({ drawn($0) }) {
-            if byNode[v].isEmpty { continue }
-            let mine = byNode[v].map { traces[$0] }
-            var shapes = mine.flatMap { $0.ops }.map { $0.mapped(by: map).toShape() }
-            if reach == .neighbours {
-                var near = mine.flatMap { [$0.ends.0, $0.ends.1] }.filter { drawn($0) }
-                near = Array(Set(near)).sorted()
-                for u in near {
-                    shapes.append(outlineOp(u).mapped(by: map).toShape())
+        for v in regions.indices where drawn(v) {
+            let indices = byNode[v]
+            if indices.isEmpty { continue }
+            var shapes: [Shape] = []
+            var labels: [Int] = []
+            var near: Set<Int> = []
+            for i in indices {
+                let trace = traces[i]
+                for op in trace.ops {
+                    shapes.append(op.mapped(by: map).toShape())
+                }
+                if let label = trace.label { labels.append(label.index) }
+                if reach == .neighbours {
+                    if drawn(trace.ends.0) { near.insert(trace.ends.0) }
+                    if drawn(trace.ends.1) { near.insert(trace.ends.1) }
                 }
             }
+            for u in near.sorted() {
+                shapes.append(outlineOp(u).mapped(by: map).toShape())
+            }
             let (lo, hi) = HoverGeometry.bounds(of: regions[v])
-            let labels = mine.compactMap { $0.label?.index }
             spots.append(HoverSpot(key: makeKey(.index(.node, v)), rect: makeRect(lo, hi), shapes: shapes, labels: labels))
         }
         return spots
@@ -164,7 +176,9 @@ enum HoverGeometry {
             for i in 0..<(line.count - 1) {
                 let a = line[i]
                 let b = line[i + 1]
-                let n = Int(min(max(ceilf(CanvasMath.dist(a, b) / 4.0), 1.0), 200.0))
+                let distance = CanvasMath.dist(a, b)
+                guard distance.isFinite else { continue }
+                let n = Int(min(max(ceilf(distance / 4.0), 1.0), 200.0))
                 for step in 0..<n {
                     pts.append(CanvasMath.lerp(a, b, Float(step) / Float(n)))
                 }
@@ -173,12 +187,14 @@ enum HoverGeometry {
         if let last = line.last {
             pts.append(last)
         }
-        pts = pts.filter { $0.x.isFinite && $0.y.isFinite }
+        pts.removeAll { !$0.x.isFinite || !$0.y.isFinite }
         guard !pts.isEmpty else { return [] }
 
-        var thin = slop
+        var thin = max(slop, 0.001)
+        var out: [(Float, Float, Float, Float)] = []
+        out.reserveCapacity(HoverConstants.edgeHits + 1)
         while true {
-            var out: [(Float, Float, Float, Float)] = []
+            out.removeAll(keepingCapacity: true)
             var lo = pts[0]
             var hi = pts[0]
             if pts.count >= 2 {
@@ -234,3 +250,4 @@ enum HoverGeometry {
         }
     }
 }
+#endif

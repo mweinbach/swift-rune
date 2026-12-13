@@ -317,6 +317,7 @@ public enum RuneLuauBenchApp {
             sources: Sources.single("return { spin = function() while true do end end, ok = function() return 1 end }")
         )
         let t0 = ContinuousClock.now
+        let cpuStart = PerfWarn.currentThreadCpuMark()
         var err: ScriptError?
         do {
             _ = try script.query("spin")
@@ -325,13 +326,18 @@ public enum RuneLuauBenchApp {
         } catch {
             err = ScriptError(kind: .runtime, message: error.localizedDescription)
         }
-        let tookMs = us(t0.duration(to: .now)) / 1000.0
+        // Match LuauWatchdog's 250 ms thread CPU budget and its wall-clock
+        // fallback. A descheduled thread does not consume its CPU budget.
+        let cpuMs = cpuStart.flatMap(PerfWarn.threadCpuSince).map { $0 / 1_000_000 }
+        let wallMs = us(t0.duration(to: .now)) / 1000.0
+        let chargedMs = cpuMs ?? wallMs
         let still = (try? script.query("ok"))?.asInt64
-        let ok = err?.kind == .timeout && tookMs < 260.0 && still == 1
+        let ok = err?.kind == .timeout && chargedMs < 260.0 && still == 1
         return Check(
             name: "watchdog",
             ok: ok,
-            detail: String(format: "stopped after %.1f ms (%@); the next call returned %@", tookMs, "\(err?.kind.rawValue ?? "none")", "\(still.map(String.init) ?? "nil")")
+            detail: String(format: "stopped after %.1f ms charged, %.1f ms wall (%@). The next call returned %@",
+                           chargedMs, wallMs, err?.kind.rawValue ?? "none", still.map(String.init) ?? "nil")
         )
     }
 

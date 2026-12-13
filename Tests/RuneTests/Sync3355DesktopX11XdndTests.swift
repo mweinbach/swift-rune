@@ -137,7 +137,7 @@ final class Sync3355DesktopX11XdndTests: XCTestCase {
 
         // Finished outcomes: v5 explicit, v5 rejected, v4 status fallback, XdndActionPrivate fallback.
         XCTAssertEqual(Action.finishedOutcome(accepted: true, finishedAction: .link, statusAction: .copy, offered: all, targetVersion: 5), .linked)
-        XCTAssertEqual(Action.finishedOutcome(accepted: false, finishedAction: .move, statusAction: .move, offered: all, targetVersion: 5), .cancelled)
+        XCTAssertEqual(Action.finishedOutcome(accepted: false, finishedAction: .move, statusAction: .move, offered: all, targetVersion: 5), .notAccepted)
         XCTAssertEqual(Action.finishedOutcome(accepted: true, finishedAction: .none, statusAction: .move, offered: all, targetVersion: 4), .moved)
         XCTAssertEqual(Action.finishedOutcome(accepted: true, finishedAction: .private, statusAction: .private, offered: [.copy, .move], targetVersion: 5), .copied)
         XCTAssertEqual(Action.finishedOutcome(accepted: true, finishedAction: .private, statusAction: .private, offered: .move, targetVersion: 5), .moved)
@@ -320,12 +320,12 @@ final class Sync3355DesktopX11XdndTests: XCTestCase {
         XCTAssertTrue(finFx.contains(.complete(dragId: 2, outcome: .copied)))
         XCTAssertTrue(state.isIdle)
 
-        // Late rejected status while waiting -> Leave + Cancelled.
+        // Late rejected status while waiting -> Leave + NotAccepted.
         _ = M.step(&state, atoms: atoms, event: Self.start(3, ops: .copy, offers: [M.Offer(atom: 1, bytes: [1])], maxDirect: 1))
         _ = M.step(&state, atoms: atoms, event: Self.motion(1, 1, 1, target: Self.target(700)))
         _ = M.step(&state, atoms: atoms, event: .buttonReleased(timestamp: 2))
         let rej = M.step(&state, atoms: atoms, event: Self.status(700, accepted: false, wantPosition: false, .none))
-        XCTAssertEqual(rej, [.sendLeave(target: Self.target(700), sourceWindow: 20), .complete(dragId: 3, outcome: .cancelled), .flush])
+        XCTAssertEqual(rej, [.sendLeave(target: Self.target(700), sourceWindow: 20), .complete(dragId: 3, outcome: .notAccepted), .flush])
         XCTAssertTrue(state.isIdle)
     }
 
@@ -333,13 +333,13 @@ final class Sync3355DesktopX11XdndTests: XCTestCase {
         let atoms = Self.testAtoms()
         let fileA = [M.Offer(atom: Self.atomUriList, bytes: Array("file:///a\r\n".utf8))]
 
-        // 1. !withinApp mutes own Rune windows (no XdndEnter sent, release cancels).
+        // 1. !withinApp mutes own Rune windows (no XdndEnter sent, release is rejected).
         var state = M.State.idle
         _ = M.step(&state, atoms: atoms, event: Self.start(3, ops: .copy, offers: fileA, maxDirect: 1024))
         let muted = M.step(&state, atoms: atoms, event: Self.motion(50, 50, 2, target: Self.target(10), own: true))
         XCTAssertFalse(muted.contains { if case .sendEnter = $0 { return true } else { return false } })
         let rel = M.step(&state, atoms: atoms, event: .buttonReleased(timestamp: 3))
-        XCTAssertTrue(rel.contains(.complete(dragId: 3, outcome: .cancelled)))
+        XCTAssertTrue(rel.contains(.complete(dragId: 3, outcome: .notAccepted)))
         XCTAssertTrue(state.isIdle)
 
         // 2. withinApp allows own window and resolves XdndActionPrivate to Copied.
@@ -402,7 +402,8 @@ final class Sync3355DesktopX11XdndTests: XCTestCase {
         for (id, ev, expectFlush) in cases {
             _ = M.step(&state, atoms: atoms, event: Self.start(id, ops: .copy, offers: [M.Offer(atom: Self.atomTextUtf8, bytes: [0x78])], maxDirect: 1024))
             let fx = M.step(&state, atoms: atoms, event: ev)
-            XCTAssertTrue(fx.contains(.complete(dragId: id, outcome: .cancelled)), "\(ev)")
+            let expected: DragOutcome = ev == .escapePressed ? .escaped : .cancelled
+            XCTAssertTrue(fx.contains(.complete(dragId: id, outcome: expected)), "\(ev)")
             XCTAssertEqual(fx.contains(.flush), expectFlush, "\(ev)")
             XCTAssertTrue(state.isIdle)
         }

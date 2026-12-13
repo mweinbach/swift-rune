@@ -31,6 +31,8 @@ internal enum AppDragEvent {
     case declined
     /// Primary button released in this window.
     case release
+    /// A system drag has accepted the session.
+    case handoff
     /// User pressed Escape.
     case escape
     /// Cancelled externally (new press, focus/modal cancel, `cancelPointer`, stage clear).
@@ -68,12 +70,14 @@ internal func stepAppDrag(_ state: inout AppDragPhase, _ event: AppDragEvent) ->
     case (.pending(let path, _, _), .started(let id, let payload, let sourceWindow)):
         state = .dragging(id: id, sourcePath: path, payload: payload, sourceWindow: sourceWindow)
         return [.notifyStart(sourcePath: path, payload: payload)]
-    case (.pending, .declined), (.pending, .release), (.pending, .escape), (.pending, .cancel):
+    case (.pending, .declined), (.pending, .release), (.pending, .escape), (.pending, .cancel), (.pending, .handoff):
         state = .idle
         return []
     case (.dragging(let id, let sourcePath, let payload, _), .release):
         state = .idle
         return [.resolveLocalDrop(id: id, sourcePath: sourcePath, payload: payload)]
+    case (.dragging(let id, let sourcePath, _, _), .handoff):
+        return [.finish(id: id, sourcePath: sourcePath, outcome: .handedOff)]
     case (.dragging(let id, let sourcePath, _, _), .escape):
         state = .idle
         return [.finish(id: id, sourcePath: sourcePath, outcome: .escaped)]
@@ -94,7 +98,8 @@ internal enum AppDragAction {
     case start(path: String, payload: DragPayload)
     case hoverMove(id: AppDragId, payload: DragPayload, at: Vec2)
     case hoverLeave
-    case drop(id: AppDragId, payload: DragPayload, at: Vec2, sourceWindow: AppDragWindowId, sourcePath: String)
+    case drop(id: AppDragId, payload: DragPayload, at: Vec2, outside: Bool, screen: (Int32, Int32)?,
+              sourceWindow: AppDragWindowId, sourcePath: String)
     case end(path: String, outcome: PayloadDragOutcome)
 
     var isHoverMove: Bool { if case .hoverMove = self { return true } else { return false } }
@@ -119,6 +124,9 @@ internal final class AppDragState<State> {
     /// The UI-thread session slot this window shares with the app's other windows.
     let store: AppDragSessionStore
     var phase: AppDragPhase = .idle
+    var preview = DragPreviewState<State>()
+    var handoff: AppDragHandoff<State>?
+    var previewOccluders: [Occluder] = []
     var endHandler: ((inout State, PayloadDragOutcome, inout Tx) -> Void)?
     var hovered: Hovered?
     /// Actions queued for the next frame (this window's share of the frame queue).
@@ -131,11 +139,19 @@ internal final class AppDragState<State> {
         self.windowId = AppDragSessionStore.allocWindowId()
     }
 
+    private var observing = false
+
+    func observe(_ waker: Waker) {
+        if observing { return }
+        observing = true
+        store.observe(window: windowId, waker: waker)
+    }
+
     deinit {
+        if observing { store.close(window: windowId) }
         if let ids = phase.draggingIds {
             store.clear(ifOwner: ids.sourceWindow, id: ids.id)
         }
-        store.clearPendingEnds(for: windowId)
     }
 
     var isIdle: Bool { phase.isIdle }
@@ -156,6 +172,9 @@ internal final class AppDragState<State> {
         }
         store.clearPendingEnds(for: windowId)
         phase = .idle
+        preview = DragPreviewState()
+        handoff = nil
+        previewOccluders.removeAll()
         endHandler = nil
         hovered = nil
         queue.removeAll()

@@ -566,7 +566,43 @@ public final class RuneText {
                 Arrays.fill(fences, at - run.start + 1, next - run.start + 1, used);
                 at = next;
             }
-            return used == count ? new CapturedGlyphs(shaped, fences, line.paint.getTypeface()) : null;
+            if (used != count) return null;
+            CapturedGlyphs captured = new CapturedGlyphs(shaped, fences, line.paint.getTypeface());
+            if (count > clusters) captured.separateMarks(line.paint, line.metrics[1], run.rtl);
+            return captured;
+        }
+
+        // Font.getGlyphBounds returns the design advance, independent of
+        // the GPOS offset already applied to each glyph by TextRunShaper.
+        private void separateMarks(Paint source, float baseline, boolean rtl) {
+            Paint paint = new Paint(source);
+            RectF box = new RectF();
+            float px = paint.getTextSize(), gap = Math.max(1, 0.06f * px);
+            float above = -0.48f * px, below = -0.02f * px;
+            float top = 0, bottom = 0;
+            boolean occupied = false;
+            for (int j = 0; j < ids.length; ++j) {
+                int i = rtl ? ids.length - j - 1 : j;
+                applyStyle(paint, synthetic[i]);
+                float advance = shaped.getFont(i).getGlyphBounds(ids[i], paint, box);
+                float y = positions[2 * i + 1] - baseline;
+                float a = y + box.top, b = y + box.bottom;
+                if (advance > 0) {
+                    top = a;
+                    bottom = b;
+                    occupied = b > a;
+                } else if (occupied && a < b) {
+                    float dy = 0;
+                    if (b <= above) {
+                        if (b + gap > top && a < bottom && top < above) dy = top - gap - b;
+                        top = Math.min(top, a + dy);
+                    } else if (a >= below) {
+                        if (a - gap < bottom && b > top && bottom > below) dy = bottom + gap - a;
+                        bottom = Math.max(bottom, b + dy);
+                    }
+                    positions[2 * i + 1] += dy;
+                }
+            }
         }
 
         private int edge(InkSpan span, boolean first) {

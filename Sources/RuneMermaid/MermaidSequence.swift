@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -267,15 +268,14 @@ enum SequenceParser {
             guard let colon = rest.firstIndex(of: ":") else { return false }
             let place = rest[..<colon].trimmingCharacters(in: .whitespaces)
             let text = String(rest[rest.index(after: colon)...])
-            let lower = place.lowercased()
             let pos: SequenceNotePos
-            if lower.hasPrefix("left of ") {
+            if mermaidPrefix(place.utf8, "left of ") {
                 guard let a = id(String(place.dropFirst("left of ".count))) else { return false }
                 pos = .left(a)
-            } else if lower.hasPrefix("right of ") {
+            } else if mermaidPrefix(place.utf8, "right of ") {
                 guard let a = id(String(place.dropFirst("right of ".count))) else { return false }
                 pos = .right(a)
-            } else if lower.hasPrefix("over ") {
+            } else if mermaidPrefix(place.utf8, "over ") {
                 let who = String(place.dropFirst("over ".count))
                 if let comma = who.firstIndex(of: ",") {
                     guard let a = id(String(who[..<comma])),
@@ -392,3 +392,4 @@ enum SequenceParser {
         return (nil, cleanQuoted(rest))
     }
 }
+#endif

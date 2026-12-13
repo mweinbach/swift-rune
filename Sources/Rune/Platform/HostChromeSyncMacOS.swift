@@ -212,6 +212,40 @@ public enum MacOSChromeLogic {
     }
 }
 
+/// AppKit reports geometry while entering and leaving full screen too. Those intermediate
+/// rectangles belong to the animation and must not reveal the menu or change the layout.
+struct MacFullScreenTracking {
+    private(set) var state: MacOSFullScreenState
+    private let panel: Bool
+    private var changed = false
+
+    init(styleMaskFullScreen: Bool, isPanel: Bool) {
+        panel = isPanel
+        state = styleMaskFullScreen && !isPanel ? .fullScreen : .windowed
+    }
+
+    mutating func observe(_ event: MacOSFullScreenEvent) -> Bool {
+        guard !panel else { return false }
+        let effects = stepMacOSFullScreen(&state, event)
+        // A host sync runs as part of a redraw. Only notifications need to wake it.
+        if case .sync = event { return false }
+        guard effects.contains(.redraw) else { return false }
+        changed = true
+        return true
+    }
+
+    mutating func geometryChanged() -> Bool {
+        guard state == .fullScreen else { return false }
+        changed = true
+        return true
+    }
+
+    mutating func takeChanged() -> Bool {
+        defer { changed = false }
+        return changed
+    }
+}
+
 #if os(macOS)
 import AppKit
 
@@ -240,8 +274,7 @@ extension Runtime {
         )
         let topInset = RuneMacWindowConfig.fullScreenTopInset(window: window, state: state)
         setTitlebarInset(RuneTrafficLights.titlebarInset(window, fullScreenState: state))
-        setChromeInsets(insets)
-        setFullScreenTopInset(topInset)
+        setChromeInsets(insets.withTop(topInset))
         setFullScreenState(MacOSChromeLogic.windowIsFullScreen(state: state, isPanel: isPanel))
         setMaximizedState(RuneMacWindowConfig.isMaximized(window))
     }
@@ -250,7 +283,8 @@ extension Runtime {
     @MainActor
     internal func syncWindowChrome(windowObject: AnyObject, chrome: Chrome, titlebar: Titlebar?) {
         guard let window = windowObject as? NSWindow else { return }
-        syncWindowChrome(window: window, chrome: chrome, titlebar: titlebar)
+        syncWindowChrome(window: window, chrome: chrome, titlebar: titlebar,
+                         fullScreenState: sync2921.hostedFullScreenState)
     }
 }
 
@@ -258,33 +292,19 @@ extension Runtime {
 /// will/did enter or leave full screen (`#2203`, `#2808`), and uncovering (`window/sight.rs`).
 @MainActor
 final class WindowChromeWatch {
-    nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
-    private(set) var fullScreenState: MacOSFullScreenState
+    private var tokens: [NSObjectProtocol] = []
+    private let watch: FullScreenWatch
+    var fullScreenState: MacOSFullScreenState { watch.state }
 
     init(window: NSWindow, onChange: @escaping @MainActor (MacOSFullScreenState) -> Void) {
-        let isFS = window.styleMask.contains(.fullScreen)
-        self.fullScreenState = MacOSFullScreenState.fromOS(winitFullScreen: isFS, styleMaskFullScreen: isFS)
-        let center = NotificationCenter.default
-        let fsEvents: [(Notification.Name, MacOSFullScreenEvent)] = [
-            (NSWindow.willEnterFullScreenNotification, .willEnter),
-            (NSWindow.didEnterFullScreenNotification, .didEnter),
-            (NSWindow.willExitFullScreenNotification, .willExit),
-            (NSWindow.didExitFullScreenNotification, .didExit),
-        ]
-        for (name, event) in fsEvents {
-            tokens.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    _ = stepMacOSFullScreen(&self.fullScreenState, event)
-                    onChange(self.fullScreenState)
-                }
-            })
-        }
-        tokens.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self, weak window] _ in
+        watch = FullScreenWatch(window: window, onStateChange: onChange)
+        tokens.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
                 guard let self, let window, !WindowCoverWatch.occluded(window) else { return }
                 let maskFS = window.styleMask.contains(.fullScreen)
-                _ = stepMacOSFullScreen(&self.fullScreenState, .sync(winitFullScreen: maskFS, styleMaskFullScreen: maskFS))
+                self.watch.sync(winitFullScreen: maskFS, styleMaskFullScreen: maskFS)
                 onChange(self.fullScreenState)
             }
         })
@@ -294,7 +314,7 @@ final class WindowChromeWatch {
         self.init(window: window) { _ in onChange() }
     }
 
-    deinit {
+    isolated deinit {
         for token in tokens {
             NotificationCenter.default.removeObserver(token)
         }

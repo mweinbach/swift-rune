@@ -262,8 +262,9 @@ struct ElShellSliceTests {
             var body = "Alpha beta gamma delta"
         }
         let rt = Runtime(state: MountState(), viewport: Vec2(320, 120), pixelScale: 1.0) { s, _ in
+            // Isolate the reveal from the default mount opacity.
             let kids: [El<MountState>] = s.show ? [
-                text(s.body).key("stream").color(.white).reveal(wordFade: 0.20)
+                text(s.body).key("stream").transition(.none).color(.white).reveal(wordFade: 0.20)
             ] : []
             return col().children(kids)
         }
@@ -631,7 +632,7 @@ struct ElShellSliceTests {
                 col().key("halfAnchor").timeScale(0.5).size(10, 10).bg(.white)
             ]
             if s.show {
-                let t: El<ShiftState> = text("Shift words cleanly").key("shiftText").color(.white).reveal(wordFade: 0.40)
+                let t: El<ShiftState> = text("Shift words cleanly").key("shiftText").transition(.none).color(.white).reveal(wordFade: 0.40)
                 kids.append(s.slowReveal ? t.timeScale(0.5) : t)
             }
             return col().children(kids)
@@ -658,7 +659,7 @@ struct ElShellSliceTests {
         struct RMState { var show = false }
         let rmRt = Runtime(state: RMState(), viewport: Vec2(280, 80), pixelScale: 1.0) { s, _ in
             let kids: [El<RMState>] = s.show ? [
-                text("Alpha beta gamma").key("rm").color(.white).reveal(wordFade: 0.80)
+                text("Alpha beta gamma").key("rm").transition(.none).color(.white).reveal(wordFade: 0.80)
             ] : []
             return col().children(kids)
         }

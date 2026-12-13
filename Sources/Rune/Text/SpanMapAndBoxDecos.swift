@@ -260,21 +260,30 @@ public struct PaintedDeco: Sendable, Equatable {
     public var deco: Deco
     public var ringColor: Color?
     public var ringWidth: Float
+    /// Physical border widths for a fragment with one or more open edges.
+    /// Order is top, right, bottom, left.
+    public var ringSides: SIMD4<Float>?
     /// Optional per-corner radii `[tl, tr, br, bl]` in device px (takes precedence over `deco.radius`).
     public var corners: [Float]?
     public var byte: UInt32
+    public var line: UInt32
+    public var pattern: DecoPattern?
 
     public init(
         deco: Deco,
         ring: (Color, Float)? = nil,
         corners: [Float]? = nil,
-        byte: UInt32 = 0
+        byte: UInt32 = 0,
+        line: UInt32 = 0,
+        pattern: DecoPattern? = nil
     ) {
         self.deco = deco
         self.ringColor = ring?.0
         self.ringWidth = ring?.1 ?? 0
         self.corners = corners
         self.byte = byte
+        self.line = line
+        self.pattern = pattern
     }
 
     /// Constructs a `PaintedDeco` with explicit per-corner radii (`PaintedDeco::with_corners`).
@@ -285,6 +294,18 @@ public struct PaintedDeco: Sendable, Equatable {
         byte: UInt32
     ) -> PaintedDeco {
         PaintedDeco(deco: deco, ring: ring, corners: corners, byte: byte)
+    }
+
+    public func withRingSides(_ sides: SIMD4<Float>) -> Self {
+        var copy = self
+        copy.ringSides = sides
+        return copy
+    }
+
+    public func withLine(_ line: UInt32) -> Self {
+        var copy = self
+        copy.line = line
+        return copy
     }
 
     public var ring: (Color, Float)? {
@@ -306,8 +327,8 @@ public struct SpanBoxRun: Sendable, Equatable, Hashable {
     }
 
     public init(_ range: Range<Int>, style: SpanBox) {
-        self.start = UInt32(max(0, range.lowerBound))
-        self.end = UInt32(max(max(0, range.lowerBound), range.upperBound))
+        self.start = UInt32(clamping: range.lowerBound)
+        self.end = UInt32(clamping: range.upperBound)
         self.style = style
     }
 }
@@ -335,81 +356,86 @@ public enum BoxDecorations: Sendable {
         scale: Float,
         origin: Vec2 = .zero
     ) -> [PaintedDeco] {
-        guard !spanBoxes.isEmpty else { return [] }
+        guard !spanBoxes.isEmpty, scale > 0, scale.isFinite else { return [] }
         var out: [PaintedDeco] = []
-        let lineCount = shaped.cursorLineCount
-        let isRTL = shaped.forcedDirection == .rtl || shaped.lineIsRTL.contains(true)
-
+        let geometry = TextRangeGeometry(shaped, system: textSystem, scale: scale)
+        var metrics: [Int: HighlightMetricLine] = [:]
         for sb in spanBoxes where sb.style.isPainted {
-            let a = Int(sb.start)
-            let b = Int(sb.end)
+            let a = Int(clamping: sb.start), b = Int(clamping: sb.end)
             guard a < b else { continue }
-            let fill = sb.style.bg ?? .transparent
-            let ring = sb.style.borderRing.map { ($0.0, $0.1 * scale) }
-            let rawCorners = sb.style.corners.map { $0 * scale }
-            let padLeftPx = sb.style.padLeft * scale
-            let padRightPx = sb.style.padRight * scale
+            let style = sb.style
+            let fill = style.bg ?? .transparent
+            let ring = style.borderRing.map { ($0.0, $0.1 * scale) }
+            let corners = style.corners.count == 4 ? style.corners.map { SpanBox.nonnegative($0) * scale } : [0, 0, 0, 0]
+            let lead = PillMetrics.spacerPx(style.padLeft, scale: scale)
+            let trail = PillMetrics.spacerPx(style.padRight, scale: scale)
+            let padTop = SpanBox.nonnegative(style.padTop) * scale
+            let padBottom = SpanBox.nonnegative(style.padBottom) * scale
+            for part in RunBaseline.fragments(a..<b, in: shaped.runBaselines) {
+                let boxes = geometry.boxes(part.range, pillBoxes: false)
+                for (i, entry) in boxes.enumerated() {
+                    let row = entry.line
+                    let clipped = part.range.clamped(to: shaped.lineUTF8Range(at: row))
+                    guard !clipped.isEmpty else { continue }
+                    let box = entry.rect * scale
+                    let gx0 = box.x, gx1 = box.x + box.z
+                    guard gx0 < gx1 else { continue }
+                    let (bytes, rtl) = geometry.spanFragment(clipped, row: row, minX: gx0, maxX: gx1)
+                    let multiple = (i > 0 && boxes[i - 1].line == row) ||
+                                   (i + 1 < boxes.count && boxes[i + 1].line == row)
+                    let fragment = multiple ? bytes : clipped
+                    let hasStart = !style.isOpenStart && fragment.lowerBound == a
+                    let hasEnd = !style.isOpenEnd && fragment.upperBound == b
+                    let left = rtl ? hasEnd : hasStart
+                    let right = rtl ? hasStart : hasEnd
 
-            for lineIdx in 0..<max(1, lineCount) {
-                let lr = shaped.lineUTF8Range(at: lineIdx)
-                guard lr.lowerBound < b && a < lr.upperBound else { continue }
-                let clipped = max(a, lr.lowerBound)..<min(b, lr.upperBound)
-                guard !clipped.isEmpty else { continue }
-                let boxes = textSystem.selectionRects(
-                    in: shaped,
-                    lines: lineIdx..<(lineIdx + 1),
-                    utf8Range: clipped,
-                    pixelScale: scale
-                )
-                guard !boxes.isEmpty else { continue }
-                let hasStart = lr.lowerBound <= a && a < lr.upperBound
-                let hasEnd = lr.lowerBound < b && b <= lr.upperBound
-                let keepLeft: Bool
-                let keepRight: Bool
-                if hasStart && hasEnd {
-                    keepLeft = true; keepRight = true
-                } else if isRTL {
-                    keepLeft = hasEnd; keepRight = hasStart
-                } else {
-                    keepLeft = hasStart; keepRight = hasEnd
-                }
-                let asc = fontSize * scale * 0.85
-                let desc = fontSize * scale * 0.25
-                let baseY = origin.y + (lineIdx < shaped.lineBaselinesPx.count
-                    ? shaped.lineBaselinesPx[lineIdx]
-                    : (Float(lineIdx) * shaped.lineHeight + fontSize * 0.85) * scale)
-                let top = (baseY - asc - 1.0 * scale).rounded()
-                let bot = (baseY + desc + 1.0 * scale).rounded()
-
-                for bb in boxes {
-                    let gx0 = bb.x * scale
-                    let gx1 = (bb.x + bb.z) * scale
-                    guard gx1 > gx0 else { continue }
-                    let x0 = gx0 - (keepLeft ? padLeftPx : 0)
-                    let x1 = gx1 + (keepRight ? padRightPx : 0)
-                    let l = (origin.x + x0).rounded()
-                    let r = (origin.x + x1).rounded()
-                    let w = max(0, r - l)
-                    let h = max(0, bot - top)
-                    guard w > 0 && h > 0 else { continue }
-                    let half = min(w, h) * 0.5
-                    let corners: [Float] = [
-                        keepLeft ? min(rawCorners[0], half) : 0,
-                        keepRight ? min(rawCorners[1], half) : 0,
-                        keepRight ? min(rawCorners[2], half) : 0,
-                        keepLeft ? min(rawCorners[3], half) : 0,
-                    ]
-                    let byte = UInt32(max(0, min(lr.upperBound, b) - 1))
-                    out.append(PaintedDeco.withCorners(
-                        deco: Deco(rect: SIMD4(l, top, w, h), color: fill, radius: 0),
-                        ring: ring,
-                        corners: corners,
-                        byte: byte
-                    ))
+                    if metrics[row] == nil { metrics[row] = HighlightMetricLine(geometry, row: row) }
+                    let ink = metrics[row]?.bounds(fragment, left: gx0, right: gx1)
+                    let baseline = part.deltaPx + (shaped.lineBaselinesPx.indices.contains(row)
+                        ? shaped.lineBaselinesPx[row] : (shaped.lineTopPt(row) + fontSize * 0.85) * scale)
+                    let top = (origin.y + (ink?.top ?? (baseline - fontSize * scale * 0.95)) - padTop).rounded()
+                    let bottom = (origin.y + (ink?.bottom ?? (baseline + fontSize * scale * 0.25)) + padBottom).rounded()
+                    let leftPad = rtl ? trail : lead, rightPad = rtl ? lead : trail
+                    let lo = (origin.x + gx0 - (left ? leftPad : 0)).rounded()
+                    let hi = (origin.x + gx1 + (right ? rightPad : 0)).rounded()
+                    guard hi > lo, bottom > top else { continue }
+                    let half = min(hi - lo, bottom - top) * 0.5
+                    let radii = [left ? min(corners[0], half) : 0, right ? min(corners[1], half) : 0,
+                                 right ? min(corners[2], half) : 0, left ? min(corners[3], half) : 0]
+                    let deco = Deco(rect: SIMD4(lo, top, hi - lo, bottom - top), color: fill, radius: 0)
+                    var painted = PaintedDeco(deco: deco, ring: ring, corners: radii,
+                                              byte: UInt32(clamping: fragment.upperBound - 1), line: UInt32(clamping: row))
+                    if let (_, width) = ring, !left || !right {
+                        painted.ringSides = SIMD4(width, right ? width : 0, width, left ? width : 0)
+                    }
+                    out.append(painted)
                 }
             }
         }
         return out
+    }
+
+    /// A single projection keeps direct, snapshot and device paints on
+    /// identical fragments when the text is elided, scaled or gliding.
+    static func paint(
+        _ style: TextStyle, in shaped: ShapedText, engine: TextSystem, shapeScale: Float,
+        origin: SIMD2<Float>, glide: SIMD2<Float> = .zero, stretch: SIMD2<Float>,
+        _ emit: (SIMD4<Float>, SIMD4<Float>, Color, Color, Float, SIMD4<Float>?, UInt32) -> Void
+    ) {
+        guard !style.spanBoxSpacers.isEmpty, shapeScale > 0, stretch.x > 0, stretch.y > 0 else { return }
+        let boxes = shaped.elided?.spanBoxes(style.spanBoxSpacers) ?? style.spanBoxSpacers
+        let projected = spanBoxDecorations(in: shaped, textSystem: engine, spanBoxes: boxes,
+            fontSize: style.size, scale: shapeScale, origin: Vec2(origin.x, origin.y))
+        let k = min(stretch.x, stretch.y)
+        for item in projected {
+            let box = item.deco.rect
+            let rect = SIMD4(origin.x + (box.x - origin.x) * stretch.x + glide.x,
+                             origin.y + (box.y - origin.y) * stretch.y + glide.y,
+                             box.z * stretch.x, box.w * stretch.y)
+            let corners = item.corners.map { SIMD4($0[0], $0[1], $0[2], $0[3]) * k } ?? .zero
+            emit(rect, corners, item.deco.color, item.ringColor ?? .transparent, item.ringWidth * k,
+                 item.ringSides.map { $0 * k }, item.byte)
+        }
     }
 }
 
@@ -506,26 +532,29 @@ extension TextDecorations {
                 let lr = shaped.lineUTF8Range(at: lineIdx)
                 guard lr.lowerBound < b && a < lr.upperBound else { continue }
                 let clipped = max(a, lr.lowerBound)..<min(b, lr.upperBound)
-                let boxes = textSystem.selectionRects(
-                    in: shaped,
-                    lines: lineIdx..<(lineIdx + 1),
-                    utf8Range: clipped,
-                    pixelScale: scale
-                )
-                let baseY = origin.y + (lineIdx < shaped.lineBaselinesPx.count
-                    ? shaped.lineBaselinesPx[lineIdx]
-                    : (Float(lineIdx) * shaped.lineHeight + fontSize * 0.80) * scale)
-                let y = (baseY - offset).rounded()
-                for bb in boxes {
-                    let w = bb.z * scale
-                    guard w > 0 else { continue }
-                    let x0 = origin.x + bb.x * scale
-                    out.append(PaintedDeco(
-                        deco: Deco(rect: SIMD4(x0, y, w, thickness), color: color, radius: 0),
-                        ring: nil,
-                        corners: nil,
-                        byte: UInt32(max(0, clipped.upperBound - 1))
-                    ))
+                for part in RunBaseline.fragments(clipped, in: shaped.runBaselines) {
+                    let clipped = part.range
+                    let boxes = textSystem.selectionRects(
+                        in: shaped,
+                        lines: lineIdx..<(lineIdx + 1),
+                        utf8Range: clipped,
+                        pixelScale: scale
+                    )
+                    let baseY = origin.y + part.deltaPx + (lineIdx < shaped.lineBaselinesPx.count
+                        ? shaped.lineBaselinesPx[lineIdx]
+                        : (Float(lineIdx) * shaped.lineHeight + fontSize * 0.80) * scale)
+                    let y = (baseY - offset).rounded()
+                    for bb in boxes {
+                        let w = bb.z * scale
+                        guard w > 0 else { continue }
+                        let x0 = origin.x + bb.x * scale
+                        out.append(PaintedDeco(
+                            deco: Deco(rect: SIMD4(x0, y, w, thickness), color: color, radius: 0),
+                            ring: nil,
+                            corners: nil,
+                            byte: UInt32(max(0, clipped.upperBound - 1))
+                        ))
+                    }
                 }
             }
         }
@@ -689,9 +718,10 @@ extension TextMeasure {
         guard !inlineBoxes.isEmpty else {
             return (measure(text, spans: spans, style: style, maxWidth: maxWidth), [])
         }
-        // Build placeholder inline-pill chips so the shaper reserves exact horizontal space for each box.
+        // Reserve horizontal space before line breaking, so inline boxes participate in wrapping.
         let sorted = inlineBoxes.enumerated().sorted { $0.element.offset < $1.element.offset }
         var effectiveStyle = style
+        effectiveStyle.inlineBoxSpacers = inlineBoxes
         if maxWidth != nil && effectiveStyle.wrap == .noWrap {
             effectiveStyle.wrap = .wrap
         }
@@ -704,11 +734,10 @@ extension TextMeasure {
                 pixelScale: 1.0,
                 emitGlyphs: false
             )
-            let lineH = max(style.resolvedLineHeight, shaped.lineHeight)
             let ascent = style.size * 0.80
             let descent = style.size * 0.20
-            var totalExtraW: Float = 0
-            var maxLineH = lineH
+            var extraAtByte: [Int: Float] = [:]
+            var maxLineH = shaped.size.y
             var placed: [PlacedInlineBox] = []
             placed.reserveCapacity(sorted.count)
 
@@ -716,10 +745,11 @@ extension TextMeasure {
                 let clamped = min(max(0, run.offset), text.utf8.count)
                 let caret = system.caretRect(in: shaped, utf8Offset: clamped, affinity: .downstream, pixelScale: 1.0)
                 let lineIdx = shaped.lineIndex(forUTF8Offset: clamped, affinity: .downstream)
-                let lineTop = Float(lineIdx) * lineH
-                let baseline = lineIdx < shaped.lineBaselinesPx.count
+                let lineTop = shaped.lineTopPt(lineIdx)
+                let lineH = shaped.lineBoxHeightPt(lineIdx)
+                let baseline = shaped.runBaselineDeltaPx(at: clamped) + (lineIdx < shaped.lineBaselinesPx.count
                     ? shaped.lineBaselinesPx[lineIdx]
-                    : (lineTop + ascent)
+                    : (lineTop + ascent))
                 let y = run.box.resolvedTopY(
                     baseline: baseline,
                     ascent: ascent,
@@ -727,17 +757,18 @@ extension TextMeasure {
                     lineTop: lineTop,
                     lineHeight: lineH
                 )
-                let x = caret.x + totalExtraW
+                let x = caret.x + extraAtByte[clamped, default: 0]
                 placed.append(PlacedInlineBox(
                     index: origIndex,
                     offset: clamped,
                     rect: MotionRect.fromXYWH(x, y, run.box.width, run.box.height),
                     lineIndex: lineIdx
                 ))
-                totalExtraW += run.box.width
-                maxLineH = max(maxLineH, run.box.height)
+                extraAtByte[clamped, default: 0] += run.box.width
+                maxLineH = max(maxLineH, lineTop + run.box.height)
             }
-            let outW = TextBoxGeometry.textWidth(shaped.size.x + totalExtraW)
+            let fallback = text.isEmpty ? extraAtByte[0, default: 0] : 0
+            let outW = TextBoxGeometry.textWidth(max(shaped.size.x, fallback))
             let outH = max(shaped.size.y, maxLineH)
             return (Vec2(outW, outH), placed.sorted { $0.index < $1.index })
         }
@@ -771,7 +802,7 @@ extension TextMeasure {
         }
     }
 
-    /// Releases cached layouts on the current thread's fallback measurement `TextSystem`
+    /// Drops the current thread's fallback measurement system
     /// (`rune_text::measure::rest`).
     public static func rest() {
         ThreadTextMeasurer.current.restFallback()
@@ -1021,6 +1052,7 @@ public enum InlineLineBreaker {
     }
 
     private enum Token {
+        case paragraphEnd(Int)
         case box(id: UInt64, byteIndex: Int, width: Float, height: Float)
         case text(range: Range<Int>, width: Float, isWhitespace: Bool)
     }
@@ -1065,13 +1097,10 @@ public enum InlineLineBreaker {
             let hi = min(max(lo, pill.range.upperBound), totalBytes)
             let leadId = pillBoxFlag | (pill.isBare ? pillBareFlag : 0) | (UInt64(i) << 1)
             let trailId = leadId | 1
-            let leadW: Float = pill.isBare
-                ? ((pill.icon?.size ?? 14.0) + pill.bareGap) * scale
-                : pillMetrics.lead(icon: pill.icon != nil, style: pill.style) * scale
-            let trailW: Float = pill.isBare ? 0 : pillMetrics.trail(style: pill.style) * scale
+            let (leadW, trailW) = pillMetrics.spacersPx(for: pill, scale: scale)
             allBoxes.append((lo, 2, nextOrd, leadId, leadW, style.size * scale))
             nextOrd += 1
-            if !pill.isBare {
+            if !pill.isBare && pill.inlineImage == nil {
                 allBoxes.append((hi, 0, nextOrd, trailId, trailW, style.size * scale))
                 nextOrd += 1
             }
@@ -1081,12 +1110,14 @@ public enum InlineLineBreaker {
             let hi = min(max(lo, Int(sb.end)), totalBytes)
             let leadId = spanBoxFlag | (UInt64(i) << 1)
             let trailId = leadId | 1
-            if sb.style.padLeft > 0 {
-                allBoxes.append((lo, 2, nextOrd, leadId, sb.style.padLeft * scale, style.size * scale))
+            let leftPx = PillMetrics.spacerPx(sb.style.padLeft, scale: scale)
+            let rightPx = PillMetrics.spacerPx(sb.style.padRight, scale: scale)
+            if !sb.style.isOpenStart && leftPx > 0 {
+                allBoxes.append((lo, 2, nextOrd, leadId, leftPx, style.size * scale))
                 nextOrd += 1
             }
-            if sb.style.padRight > 0 {
-                allBoxes.append((hi, 0, nextOrd, trailId, sb.style.padRight * scale, style.size * scale))
+            if !sb.style.isOpenEnd && rightPx > 0 {
+                allBoxes.append((hi, 0, nextOrd, trailId, rightPx, style.size * scale))
                 nextOrd += 1
             }
         }
@@ -1131,6 +1162,7 @@ public enum InlineLineBreaker {
         measureStyle.wrap = .noWrap
         var tokens: [Token] = []
         var boxCursor = 0
+        var advances: [Character: Float] = [:]
         func emitBoxes(at offset: Int, groups: Set<Int>) {
             while boxCursor < allBoxes.count && allBoxes[boxCursor].byteIndex == offset && groups.contains(allBoxes[boxCursor].group) {
                 let b = allBoxes[boxCursor]
@@ -1144,10 +1176,24 @@ public enum InlineLineBreaker {
             emitBoxes(at: lo, groups: [0, 1, 2])
             if hi > lo {
                 let slice = String(decoding: utf8[lo..<hi], as: UTF8.self)
-                if slice == "\n" { continue }
+                if slice == "\n" { tokens.append(.paragraphEnd(hi)); continue }
                 let isWS = utf8[lo..<hi].allSatisfy { $0 == 0x20 || $0 == 0x09 }
                 let w = TextMeasure.measure(slice, style: measureStyle, maxWidth: nil).x * scale
-                tokens.append(.text(range: lo..<hi, width: w, isWhitespace: isWS))
+                if wrapAnywhere, !isWS, let limit = maxWidth, w > limit * scale {
+                    // Only an oversize word needs emergency opportunities. Preserve
+                    // ligatures and kerning in the other premeasured chunks.
+                    var start = lo
+                    for cluster in slice {
+                        let stop = start + cluster.utf8.count
+                        let advance = advances[cluster] ?? TextMeasure.measure(
+                            String(cluster), style: measureStyle, maxWidth: nil).x * scale
+                        advances[cluster] = advance
+                        tokens.append(.text(range: start..<stop, width: advance, isWhitespace: false))
+                        start = stop
+                    }
+                } else {
+                    tokens.append(.text(range: lo..<hi, width: w, isWhitespace: isWS))
+                }
             }
         }
         emitBoxes(at: totalBytes, groups: [0, 1, 2])
@@ -1195,6 +1241,7 @@ public enum InlineLineBreaker {
     ) -> [RawLine] {
         let baseRoom = maxWidth ?? Float.greatestFiniteMagnitude
         var out: [RawLine] = []
+        var paragraph = 0
         var lineInPara = 0
         var curTokens: [(token: Token, x: Float)] = []
         var curBoxes: [PositionedBox] = []
@@ -1205,17 +1252,17 @@ public enum InlineLineBreaker {
         var fallbackOffset: Int = 0
 
         func currentCap() -> Float {
-            if let cap = caps.get(LineBreakCapsMap.LineKey(para: 0, line: lineInPara)) {
+            if let cap = caps.get(LineBreakCapsMap.LineKey(para: paragraph, line: lineInPara)) {
                 switch cap {
                 case .width(let w): return max(0, w)
-                case .chars: return baseRoom
+                case .chars(let n): return curTokens.count < Int(n) ? .greatestFiniteMagnitude : -1
                 }
             }
             return baseRoom
         }
 
-        func flushLine() {
-            guard !curTokens.isEmpty else { return }
+        func flushLine(force: Bool = false) {
+            guard force || !curTokens.isEmpty else { return }
             let tr: Range<Int>
             if let lo = textLo {
                 tr = lo..<textHi
@@ -1223,7 +1270,7 @@ public enum InlineLineBreaker {
                 tr = fallbackOffset..<fallbackOffset
             }
             out.append(RawLine(
-                paraIndex: 0,
+                paraIndex: paragraph,
                 lineInPara: lineInPara,
                 room: baseRoom,
                 textRange: tr,
@@ -1244,6 +1291,11 @@ public enum InlineLineBreaker {
         for tok in tokens {
             let capW = currentCap()
             switch tok {
+            case .paragraphEnd(let byte):
+                flushLine(force: true)
+                paragraph += 1
+                lineInPara = 0
+                fallbackOffset = byte
             case .box(let id, let byteIdx, let w, let h):
                 if !curTokens.isEmpty && curX + w > capW + 1e-4 {
                     flushLine()
@@ -1277,7 +1329,7 @@ public enum InlineLineBreaker {
                 }
             }
         }
-        flushLine()
+        if case .paragraphEnd = tokens.last { flushLine(force: true) } else { flushLine() }
         return out
     }
 
@@ -1290,10 +1342,65 @@ public enum InlineLineBreaker {
         return false
     }
 
+    /// Tokens remain in logical order even for RTL paragraphs. The leading
+    /// box may have a contiguous prefix such as an opening parenthesis.
+    /// Back up to the previous whitespace or inline object in that case.
+    private static func prefixWidth(_ box: PositionedBox, in line: RawLine) -> Float {
+        var prefix: Float = 0
+        for (token, _) in line.tokens {
+            switch token {
+            case .box(let id, _, _, _):
+                if id == box.id { return prefix }
+                prefix = 0
+            case .text(_, let width, let space):
+                prefix = space ? 0 : prefix + width
+            case .paragraphEnd:
+                prefix = 0
+            }
+        }
+        return 0
+    }
+
+    private static func shrinkBefore(_ box: PositionedBox, prefix: Float, backstep: Bool) -> LineBreakCap {
+        if prefix > 0 { return .width(box.x - min(prefix * 0.5, 0.5)) }
+        if backstep && box.width <= 0 { return .width(max(0, box.x - 0.5)) }
+        return .width(box.x + box.width * 0.5)
+    }
+
+    /// Attach a lead spacer to at least one visible grapheme. When an
+    /// emergency break is necessary, a cluster count progresses even if
+    /// a zero-width isolate would leave the pixel cap unchanged.
+    private static func orphanFix(_ line: RawLine, next: RawLine, trail: UInt64,
+                                  meta: [UInt64: BoxMeta], anywhere: Bool,
+                                  previous: LineBreakCap?) -> LineBreakCap? {
+        guard next.paraIndex == line.paraIndex else { return nil }
+        var width: Float = 0
+        var wordEnd = -1
+        var extra: UInt32 = 0
+        var visible = false
+        for (token, _) in next.tokens {
+            guard case .text(let range, let advance, let space) = token else { continue }
+            if space { break }
+            if anywhere && visible && line.advance + width + advance > line.room + 0.5 {
+                let count = UInt32(clamping: line.tokens.count) &+ extra
+                if case .chars(let old) = previous, count <= old { return .chars(old &+ 1) }
+                return .chars(count)
+            }
+            width += advance
+            wordEnd = range.upperBound
+            extra &+= 1
+            if advance > 0 { visible = true }
+        }
+        guard width > 0 else { return nil }
+        let after = meta[trail]?.index == wordEnd ?
+            next.boxes.first(where: { $0.id == trail })?.width ?? 0 : 0
+        return .width(line.advance + width + after + 1)
+    }
+
     private static func collectMisplaced(
         lines: [RawLine],
         boxMeta: [UInt64: BoxMeta],
-        wrapAnywhere _: Bool,
+        wrapAnywhere: Bool,
         caps: inout LineBreakCapsMap
     ) -> Bool {
         let lineAnchors: [(key: LineBreakCapsMap.LineKey, anchor: LineBreakAnchor)] = lines.map { raw in
@@ -1302,7 +1409,9 @@ public enum InlineLineBreaker {
                 anchor: lineAnchor(textRange: raw.textRange, boxes: raw.boxes, boxMeta: boxMeta)
             )
         }
-        var (staleLines, changed) = caps.reconcile(lines: lineAnchors)
+        let reconciliation = caps.reconcile(lines: lineAnchors)
+        let staleLines = reconciliation.staleLines
+        var changed = reconciliation.changed
         var skipLine: LineBreakCapsMap.LineKey? = nil
 
         for (li, line) in lines.enumerated() {
@@ -1331,24 +1440,15 @@ public enum InlineLineBreaker {
                     && pillBoxes[first - 2].id == (pillBoxes[first - 1].id & ~UInt64(1)) {
                     first -= 2
                 }
-                let logicalX = pillBoxes[first].x
+                let initial = pillBoxes[first]
+                let prefix = prefixWidth(initial, in: line)
                 let fix: LineBreakCap?
-                if logicalX < 0.5 {
+                if initial.x - prefix < 0.5 {
                     if trail != nil {
                         fix = nil
                     } else if !hasLabel, li + 1 < lines.count {
-                        let next = lines[li + 1]
-                        var wordW: Float = 0
-                        var trailW: Float = 0
-                        for (tok, _) in next.tokens {
-                            if case .text(_, let w, let isWS) = tok {
-                                if !isWS { wordW = w; break }
-                            }
-                        }
-                        if let t = next.boxes.first(where: { $0.id == (lead.id | 1) }) {
-                            trailW = t.width
-                        }
-                        fix = wordW > 0 ? .width(line.advance + wordW + trailW + 1.0) : nil
+                        fix = orphanFix(line, next: lines[li + 1], trail: lead.id | 1,
+                                        meta: boxMeta, anywhere: wrapAnywhere, previous: caps.get(key))
                     } else if li + 1 < lines.count {
                         let next = lines[li + 1]
                         if let t = next.boxes.first(where: { $0.id == (lead.id | 1) }), t.x < 0.5 {
@@ -1359,10 +1459,8 @@ public enum InlineLineBreaker {
                     } else {
                         fix = nil
                     }
-                } else if pillBoxes[first].width > 0 {
-                    fix = .width(logicalX + pillBoxes[first].width * 0.5)
                 } else {
-                    fix = .width(max(0, logicalX - 0.5))
+                    fix = shrinkBefore(initial, prefix: prefix, backstep: true)
                 }
                 if let capVal = fix, caps.insertAnchored(key: key, anchor: anchor, cap: capVal) {
                     changed = true
@@ -1380,31 +1478,40 @@ public enum InlineLineBreaker {
                 let emptyAfter = lr.lowerBound >= lr.upperBound || meta.index >= lr.upperBound
                 return emptyAfter
             }) {
+                let prefix = prefixWidth(lead, in: line)
                 let fix: LineBreakCap?
-                if lead.x < 0.5 {
-                    if li + 1 < lines.count {
-                        let next = lines[li + 1]
-                        var wordW: Float = 0
-                        var trailW: Float = 0
-                        for (tok, _) in next.tokens {
-                            if case .text(_, let w, let isWS) = tok, !isWS {
-                                wordW = w
-                                break
-                            }
-                        }
-                        if let t = next.boxes.first(where: { $0.id == (lead.id | 1) }) {
-                            trailW = t.width
-                        }
-                        fix = wordW > 0 ? .width(line.advance + wordW + trailW + 1.0) : nil
-                    } else {
-                        fix = nil
-                    }
+                if lead.x - prefix < 0.5 {
+                    fix = li + 1 < lines.count
+                        ? orphanFix(line, next: lines[li + 1], trail: lead.id | 1,
+                                    meta: boxMeta, anywhere: wrapAnywhere, previous: caps.get(key))
+                        : nil
                 } else {
-                    fix = .width(lead.x + lead.width * 0.5)
+                    fix = shrinkBefore(lead, prefix: prefix, backstep: false)
                 }
-                if let capVal = fix, caps.insertAnchored(key: key, anchor: anchor, cap: capVal) {
+                if let fix, caps.insertAnchored(key: key, anchor: anchor, cap: fix) {
                     changed = true
                     skipLine = LineBreakCapsMap.LineKey(para: key.para, line: key.line + 1)
+                    continue
+                }
+            }
+            // A trailing pad by itself at the start of the next line:
+            // move its last word down. When that word cannot move, widen
+            // the current line once to contain the pad with its text.
+            if li + 1 < lines.count, lines[li + 1].paraIndex == line.paraIndex {
+                let next = lines[li + 1]
+                if let trail = next.boxes.first(where: { box in
+                    guard (box.id & spanBoxFlag) != 0, (box.id & 1) == 1,
+                          let meta = boxMeta[box.id] else { return false }
+                    return box.x < 0.5 && meta.index <= next.textRange.lowerBound
+                }) {
+                    let shrink = LineBreakCap.width(max(1, line.advance - 1))
+                    let cap: LineBreakCap = line.advance > 1.5 &&
+                        !caps.containsAnchored(para: key.para, anchor: anchor, cap: shrink)
+                        ? shrink : .width(line.advance + trail.x + trail.width + 1)
+                    if caps.insertAnchored(key: key, anchor: anchor, cap: cap) {
+                        changed = true
+                        skipLine = LineBreakCapsMap.LineKey(para: key.para, line: key.line + 1)
+                    }
                 }
             }
         }

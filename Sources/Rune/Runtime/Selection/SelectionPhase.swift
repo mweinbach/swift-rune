@@ -32,6 +32,8 @@ public struct SelectionFar: Equatable, Sendable {
 
 /// Active anchor + focus range of a selectable-text selection (`phase.rs`).
 public struct ActiveSelection: Equatable, Sendable {
+    /// A host-owned selection may outlive every row in the current viewport.
+    public internal(set) var hostOwned = false
     public var path: String
     public var content: String
     public var anchor: Int
@@ -94,6 +96,12 @@ public enum SelectionPhase: Equatable, Sendable {
 
     public mutating func startDrag(selection: ActiveSelection, unit: SelectionUnit) {
         self = .dragging(selection, unit: unit)
+    }
+
+    /// Continue dragging from the original selection, preserving virtual
+    /// row endpoints and the word or paragraph the range started on.
+    mutating func resumeDrag(unit: SelectionUnit) {
+        if let selection { startDrag(selection: selection, unit: unit) }
     }
 
     public mutating func updateDrag(focus: Int, far: SelectionFar? = nil) {
@@ -269,11 +277,13 @@ public enum SelectionMath {
             }
 
             #if os(WASI) && RUNE_BROWSER_TEXT
-            return trimUncopied(uncopied, range: BrowserSegmentation.wordRange(in: content, at: i))
-            #elseif canImport(Darwin) || os(Linux) || os(Android)
-            return trimUncopied(uncopied, range: NativeWordSegmentation.wordRange(in: content, at: i))
-            #elseif os(Windows)
-            let ends = WindowsWordSegmenter.boundaries(in: content) ?? WindowsWordSegmenter.ruleBasedBoundaries(in: content)
+            let word = BrowserSegmentation.wordRange(in: content, at: i)
+            return trimUncopied(uncopied, range: TextSegmenter.tailoredWordRange(in: content, at: i, token: word))
+            #elseif (canImport(Darwin) && !os(macOS)) || os(Linux) || os(Android)
+            let word = NativeWordSegmentation.wordRange(in: content, at: i)
+            return trimUncopied(uncopied, range: TextSegmenter.tailoredWordRange(in: content, at: i, token: word))
+            #elseif os(macOS) || os(Windows)
+            let ends = TextSegmenter.wordEnds(content)
             let segment = partitionPoint(ends) { $0 <= i }
             let start = segment > 0 ? ends[segment - 1] : 0
             let end = segment < ends.count ? ends[segment] : len

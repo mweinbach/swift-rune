@@ -17,13 +17,19 @@ extension MetalRenderer {
     /// one (skipping prewarmed-device takeover, `host/create/gpu.rs` `initial_gpu`), else the
     /// prewarmed device or a new one on `preferredDevice`.
     static func forWindow(externalGpu: ExternalGpu?, preferredDevice: @autoclosure () -> MTLDevice?) throws -> MetalRenderer {
-        guard let gpu = externalGpu else {
-            return try adoptPrewarmedOrCreate(for: preferredDevice())
+        let renderer: MetalRenderer
+        if let gpu = externalGpu {
+            if gpu.isLost {
+                throw ExternalGpuError("the provided GPU device was lost before the window opened")
+            }
+            renderer = try MetalRenderer(gpu: gpu)
+        } else {
+            renderer = try adoptPrewarmedOrCreate(for: preferredDevice())
         }
-        if gpu.isLost {
-            throw ExternalGpuError("the provided GPU device was lost before the window opened")
-        }
-        return try MetalRenderer(gpu: gpu)
+        #if os(macOS)
+        renderer.renderEngine.outlineText.asyncSubpixel = true
+        #endif
+        return renderer
     }
 }
 
@@ -45,16 +51,17 @@ enum FrameCaptureHosting {
     /// and releases the runtime's hosted queue.
     static func cancel<State>(_ runtime: Runtime<State>, _ error: CaptureError) {
         runtime.cancelFrameCaptures(error)
-        runtime.cancelPendingSubtreeCaptures(error == .deviceLost ? "GPU device lost" : "window closed")
+        runtime.cancelAllSubtreeCaptures(error == .deviceLost ? "GPU device lost" : "window closed")
         runtime.setCaptureHosted(false)
     }
 
     /// Answers a finished readback (`GpuCaptureBatch::decode_mapped` / `fail`).
     static func completionAnswers(
         _ batch: MetalFrameCaptureBatch, completed: Bool, deviceLost: Bool, error: String?
-    ) -> [(UInt64, Result<FramePixels, CaptureError>)] {
-        if completed { return batch.decode() }
-        return batch.fail(deviceLost ? .deviceLost : .failed(error ?? "the capture command buffer failed"))
+    ) -> [(UInt64, Result<CapturedData, CaptureError>)] {
+        if completed { return batch.decodeData() }
+        let reason: CaptureError = deviceLost ? .deviceLost : .failed(error ?? "the capture command buffer failed")
+        return batch.ids.map { ($0, .failure(reason)) }
     }
 }
 
@@ -62,9 +69,9 @@ private final class CaptureAnswerSink<State>: @unchecked Sendable {
     weak var runtime: Runtime<State>?
     init(_ runtime: Runtime<State>) { self.runtime = runtime }
 
-    func answer(_ answers: [(UInt64, Result<FramePixels, CaptureError>)]) {
+    func answer(_ answers: [(UInt64, Result<CapturedData, CaptureError>)]) {
         guard let runtime, !answers.isEmpty else { return }
-        for (id, result) in answers { runtime.answerFrameCapture(id: id, result: result) }
+        for (id, result) in answers { runtime.answerCapturedData(id: id, result: result) }
         runtime.waker.wake()
     }
 }
@@ -91,10 +98,10 @@ extension MetalRenderer {
     ) {
         guard !requests.isEmpty else { return }
         let sink = CaptureAnswerSink(runtime)
-        var immediate: [(UInt64, Result<FramePixels, CaptureError>)] = []
-        let batch = MetalFrameCaptureBatch.encode(
+        var immediate: [(UInt64, Result<CapturedData, CaptureError>)] = []
+        let batch = MetalFrameCaptureBatch.encodeData(
             commandBuffer: commandBuffer, texture: texture, scale: max(runtime.pixelScale, 0.5),
-            requests: requests, emit: { immediate.append(($0, $1)) }
+            srgbBlend: runtime.srgbBlend, requests: requests, emit: { immediate.append(($0, $1)) }
         )
         sink.answer(immediate)
         guard let batch else { return }

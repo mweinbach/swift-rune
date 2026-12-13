@@ -195,7 +195,7 @@ private func tileEl(_ s: MatchedState, _ i: Int) -> El<MatchedState> {
                 state.zoomed = true
             }
         }
-        .child(el().sizeFull().pixelsFit(s.pictures[i], .fill))
+        .child(el().sizeFull().pixelsFit(s.pictures[i], .fill).surfaceSnapCropOrigin())
         .child(
             text("\(i + 1)  \(sceneNames[i])")
                 .font(TextStyle(size: 22, weight: 600))

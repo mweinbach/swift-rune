@@ -21,10 +21,10 @@ extension ClipboardImage {
     /// Wraps PNG bytes, reading the size from the `IHDR` header (`ClipboardImage::from_png`).
     /// Returns `nil` for anything that is not a PNG of a valid size.
     public static func fromPNG(_ png: Data) -> ClipboardImage? {
-        let bytes = [UInt8](png)
+        guard (24...maxImageBytes).contains(png.count) else { return nil }
+        let bytes = Array(png.prefix(24))
         let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-        guard bytes.count <= maxImageBytes, bytes.count >= 24,
-              Array(bytes[0..<8]) == signature,
+        guard Array(bytes[0..<8]) == signature,
               Array(bytes[12..<16]) == Array("IHDR".utf8) else {
             return nil
         }
@@ -48,11 +48,11 @@ extension ClipboardImage {
 
 extension ClipboardContent {
     /// HTML, RTF, an image or files beside the text (`ClipboardContent::is_rich`).
-    public var isRich: Bool { html != nil || rtf != nil || image != nil || !files.isEmpty || !customTypes.isEmpty }
+    public var isRich: Bool { html != nil || rtf != nil || image != nil || !files.isEmpty || url != nil || !webFiles.isEmpty || !customTypes.isEmpty }
     /// No text and no other form (`ClipboardContent::is_empty`).
     public var isEmpty: Bool { text.isEmpty && !isRich }
     /// Plain consumers (a field without `onInputPaste`, a text `onPaste`) take it (`has_plain`).
-    public var hasPlain: Bool { !text.isEmpty || !isRich }
+    public var hasPlain: Bool { !offeredOnly && (!text.isEmpty || !isRich) }
     /// Content from another app, its HTML sanitised (`ClipboardContent::untrusted`).
     public func untrusted() -> ClipboardContent {
         var c = self
@@ -65,7 +65,7 @@ extension RichClipboardPayload {
     fileprivate var anyImage: ClipboardImage? { content.image ?? image }
     fileprivate var anyFiles: [URL] { files.isEmpty ? content.files : files }
     fileprivate var pasteIsRich: Bool {
-        content.html != nil || content.rtf != nil || anyImage != nil || !anyFiles.isEmpty || !content.customTypes.isEmpty
+        content.isRich || anyImage != nil || !anyFiles.isEmpty || !customPayloads.isEmpty
     }
     var pasteIsEmpty: Bool { content.text.isEmpty && !pasteIsRich }
 
@@ -75,12 +75,11 @@ extension RichClipboardPayload {
     func answer(_ forms: Clipboard.Forms) -> ClipboardContent? {
         switch forms {
         case .text:
-            guard !content.text.isEmpty || !pasteIsRich else { return nil }
+            guard !content.offeredOnly, !content.text.isEmpty || !pasteIsRich else { return nil }
             return ClipboardContent(content.text)
         case .rich:
-            let had = !pasteIsEmpty
-            let textForms = ClipboardContent(content.text, html: content.html, rtf: content.rtf)
-            return (!had || !textForms.isEmpty) ? textForms : nil
+            guard let textForms = content.textForms() else { return nil }
+            return !pasteIsEmpty && textForms.isEmpty ? nil : textForms
         case .all:
             var all = content; all.image = anyImage; all.files = anyFiles; return all
         }
@@ -102,6 +101,7 @@ internal final class TxClipboardRead {
 internal enum ClipboardReply {
     /// A paste and, for a reply to a request, the target it was asked for (`Some(target)`).
     case paste(ClipboardContent, target: String??, primary: Bool = false)
+    case commitContent(ClipboardContent, target: String?)
     case read(UInt64, ClipboardContent)
 }
 
@@ -109,7 +109,11 @@ internal enum ClipboardReply {
 internal struct ClipboardRoutingState {
     /// Browser clipboard reads complete asynchronously, after a user activation or a paste event.
     var hostAnswersRequests = false
-    var pasteRequest: String?? = nil
+    var hostAnswersPastes = false
+    var pastes = PasteQueue()
+    var pasteReplies: ClipboardPasteReplies?
+    var drainingPastes = false
+    var lastPasteAccepted = false
     var readRequests: [UInt64] = []
     var clipboardReads: [(id: UInt64, read: TxClipboardRead.Fn)] = []
     var nextClipboardRead: UInt64 = 0
@@ -152,12 +156,31 @@ extension Runtime {
         pasteTarget != nil || hasAppPasteHandler
     }
 
+    internal func acceptsCommitContent() -> Bool {
+        guard !focusedIsSecure() else { return false }
+        if let path = focusedPath, let element = focusedInputElement(at: path), element.hasEditAccess {
+            guard let field = mobileEditableField(), !field.secure, field.mode != .none else { return false }
+            return element.handlers.onInputPaste != nil
+        }
+        guard let i = mobileAppEditor(), !isInSecureTextQuerySubtree(i),
+              flatNodes[i].el.imePurposeValue != .password,
+              let root = appPasteRootIndex else { return false }
+        return flatNodes[root].el.handlers.onPasteContent != nil
+    }
+
+    internal func clearPasteAccepted() { clipboardRouting.lastPasteAccepted = false }
+    internal func takePasteAccepted() -> Bool {
+        defer { clearPasteAccepted() }
+        return clipboardRouting.lastPasteAccepted
+    }
+
+    internal func commitContentPaste(target: String?, _ content: ClipboardContent) {
+        clipboardRouting.replies.append((.commitContent(content.untrusted(), target: target), InputTime.arrival()))
+    }
+
     /// The focused editable field's path, the target a paste is asked for (`paste_target`).
     public var pasteTarget: String? {
-        guard let path = focusedPath,
-              let el = focusedInputElement(at: path),
-              el.handlers.editLens != nil else { return nil }
-        return path
+        isEditableTextFieldFocused() ? focusedPath : nil
     }
 
     /// What the paste target hears (`paste_forms`): every form for a field with `onInputPaste`
@@ -167,9 +190,10 @@ extension Runtime {
         if let path = target {
             guard let el = focusedInputElement(at: path) else { return .text }
             if el.handlers.onInputPaste != nil { return .all }
-            if let lens = el.handlers.editLens {
+            if let lens = el.handlers.activeEditLens(in: state) {
                 let edit = lens.get(state)
-                if edit.isRichEnabled && !edit.isSecure && !el.isSecure { return .rich }
+                if edit.isRichEnabled && !edit.isSecure && !el.isSecure,
+                   path != focusedPath || !focusedIsSecure() { return .rich }
             }
             return .text
         }
@@ -213,8 +237,17 @@ extension Runtime {
         if let copy = tx.runtimeActions[txSecretCopyKey] as? TxSecretCopy {
             applySecretCopy(copy)
         }
+        var localPastes: [PasteRequest] = []
         if tx.pasteRequested {
-            clipboardRouting.pasteRequest = .some(pasteTarget)
+            let target = pasteTarget
+            for _ in 0..<min(Int(tx.pasteRequestCount), PasteQueue.maxPendingPastes) {
+                if !beginHostedPaste(target), let request = queuePasteRequest(target) {
+                    // Only answer this transaction's local reads. An older host
+                    // request may still be outstanding when the board changes.
+                    _ = clipboardRouting.pastes.takeOutbound(request.id)
+                    localPastes.append(request)
+                }
+            }
         }
         for read in tx.clipboardReads {
             guard let fn = read.take() else { continue }
@@ -227,32 +260,30 @@ extension Runtime {
         for key in tx.runtimeActions.keys.sorted() where key.hasPrefix("clipboardEffect#") {
             (tx.runtimeActions[key] as? (AnyObject) -> Void)?(self)
         }
-        answerClipboardRequests()
+        answerClipboardRequests(localPastes)
     }
 
     /// What the clipboard holds now, or `nil` when it holds nothing: never written, cleared
     /// (`Board::clear` leaves no content) or an empty system clipboard. Without a bound
     /// `Clipboard`, the runtime's own last copy stands in for it.
-    private func currentClipboardPayload() -> RichClipboardPayload? {
+    private func currentClipboardPayload(all: Bool) -> RichClipboardPayload? {
         if let board = boundClipboard {
-            let payload = board.readRich(sanitizeUntrustedHTML: false)
-            return payload.pasteIsEmpty ? nil : payload
+            let payload = board.readRich(sanitizeUntrustedHTML: false, all: all)
+            return payload.pasteIsEmpty && payload.content.offeredTypes.isEmpty ? nil : payload
         }
         let local = richClipboard.content == clipboard ? richClipboard : RichClipboardPayload(content: clipboard)
-        return local.pasteIsEmpty ? nil : local
+        return local.pasteIsEmpty && local.content.offeredTypes.isEmpty ? nil : local
     }
 
     /// Answers the latched paste and reads (`flush_memory`): a paste skips an empty clipboard;
     /// a read always hears back.
-    private func answerClipboardRequests() {
+    private func answerClipboardRequests(_ pastes: [PasteRequest]) {
         if clipboardRouting.hostAnswersRequests { return }
-        guard clipboardRouting.pasteRequest != nil || !clipboardRouting.readRequests.isEmpty else { return }
-        let payload = currentClipboardPayload()
-        if let target = clipboardRouting.pasteRequest {
-            clipboardRouting.pasteRequest = nil
-            if let content = payload?.answer(pasteForms(target)) {
-                pasteResult(target: target, markOwnPills(content.untrusted()))
-            }
+        guard !pastes.isEmpty || !clipboardRouting.readRequests.isEmpty else { return }
+        let all = !clipboardRouting.readRequests.isEmpty || pastes.contains { pasteForms($0.target) == .all }
+        let payload = currentClipboardPayload(all: all)
+        for request in pastes {
+            completePaste(request.id, payload?.answer(pasteForms(request.target)))
         }
         let reads = clipboardRouting.readRequests
         clipboardRouting.readRequests.removeAll()
@@ -268,11 +299,9 @@ extension Runtime {
     internal func pasteClipboardNow(at now: Double) -> Bool {
         guard acceptsPaste else { return false }
         let target = pasteTarget
-        if clipboardRouting.hostAnswersRequests {
-            clipboardRouting.pasteRequest = .some(target)
-            return true
-        }
-        if let content = currentClipboardPayload()?.answer(pasteForms(target)) {
+        if beginHostedPaste(target) { return true }
+        let forms = pasteForms(target)
+        if let content = currentClipboardPayload(all: forms == .all)?.answer(forms) {
             runPasteReply(markOwnPills(content.untrusted()), target: .some(target), at: now)
         }
         return true
@@ -282,11 +311,19 @@ extension Runtime {
 
     /// Runs the queued clipboard replies in order (`Action::Paste`, `Action::ClipboardRead`).
     internal func flushPendingPasteRequests(at now: Double) {
+        completeClipboardImages()
         pollSecretCopy()
+        drainReadyPastes(at: now)
         guard !clipboardRouting.replies.isEmpty else { return }
         let replies = clipboardRouting.replies
         clipboardRouting.replies.removeAll()
         for (reply, at) in replies {
+            if insideFramePollOrInput && panicRecovery.caughtInFrame {
+                if case .read(let id, _) = reply {
+                    clipboardRouting.clipboardReads.removeAll { $0.id == id }
+                }
+                continue
+            }
             // Each runs under the stamp of the input that queued it (`frame.rs`: `scope(at)`).
             InputTime.withArrival(at) {
                 switch reply {
@@ -295,6 +332,11 @@ extension Runtime {
                     // it changes is INPUT.
                     let inputMark = beginInputDispatch(at: now, routed: true)
                     runPasteReply(content, target: target, primary: primary, at: now)
+                    endInputDispatch(inputMark, queuedAction: true)
+                case .commitContent(let content, let target):
+                    let inputMark = beginInputDispatch(at: now, routed: true)
+                    let accepted = runPasteReply(content, target: .some(target), commitContent: true, at: now)
+                    clipboardRouting.lastPasteAccepted = accepted
                     endInputDispatch(inputMark, queuedAction: true)
                 case .read(let id, let content):
                     // `Action::ClipboardRead` is no input (`ActionQueue::push`): its change is
@@ -311,11 +353,14 @@ extension Runtime {
     }
 
     private func runClipboardRead(id: UInt64, _ content: ClipboardContent, at now: Double) {
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
         guard let i = clipboardRouting.clipboardReads.firstIndex(where: { $0.id == id }) else { return }
         let fn = clipboardRouting.clipboardReads.remove(at: i).read
         var tx = makeTx(at: now)
         var box: Any = state
-        fn(&box, content, &tx)
+        withPanicScope { fn(&box, content, &tx) }
+        if absorbPanic(&tx, phase: .handler, at: now) { return }
         if let updated = box as? State { state = updated }
         applyTx(tx, at: now)
     }
@@ -323,23 +368,36 @@ extension Runtime {
     /// A paste into the focused field, else the window's paste handler. A reply asked for one
     /// target is dropped once the target changed (`Action::Paste`).
     @discardableResult
-    private func runPasteReply(_ content: ClipboardContent, target: String??, primary: Bool = false, at now: Double) -> Bool {
+    internal func runPasteReply(_ content: ClipboardContent, target: String??, primary: Bool = false, commitContent: Bool = false, at now: Double) -> Bool {
+        let traceTiming = beginInteraction("paste", 3, focusedPath)
+        defer { endInteraction(traceTiming) }
         if case .some(let asked) = target, asked != pasteTarget { return false }
-        if primary {
-            guard let path = focusedPath, let el = focusedInputElement(at: path), el.hasEditAccess,
-                  !el.isSecure, let lens = el.handlers.editLens, !lens.get(state).isSecure else { return false }
+        if commitContent {
+            // The editor can lose focus or become secret between reading the
+            // provider and delivering its bytes. Never fall through to a window
+            // callback or overwrite the runtime clipboard on this path.
+            guard acceptsCommitContent() else { return false }
+        } else if primary {
+            guard let path = pasteTarget, !focusedIsSecure(), let el = focusedInputElement(at: path),
+                  !el.isSecure, let lens = el.handlers.activeEditLens(in: state), !lens.get(state).isSecure else { return false }
         } else {
             clipboard = content
             richClipboard = RichClipboardPayload(content: content)
         }
 
-        if let fPath = focusedPath, let fEl = focusedInputElement(at: fPath), let editLens = fEl.handlers.editLens {
+        // A reply without a captured target (including Runtime.paste) still
+        // resolves the live focused field at delivery, after any state changes.
+        if let fPath = pasteTarget, let fEl = focusedInputElement(at: fPath),
+           let editLens = fEl.handlers.activeEditLens(in: state) {
             let before = editLens.get(state)
+            if commitContent && before.isSecure { return false }
             var consumed = false
             if let hook = fEl.handlers.onInputPaste {
-                var tx = makeTx(at: now)
-                consumed = hook(&state, content, &tx)
+                var tx = makeTx(at: now, sourcePath: fPath)
+                consumed = fEl.handlers.withEditOverrides(in: &turnState) { hook(&$0, content, &tx) }
                 applyTx(tx, at: now)
+                guard fEl.handlers.editIsAvailable?(state) != false else { return !commitContent || consumed }
+                if commitContent && !consumed { return false }
             }
             if consumed {
                 let after = editLens.get(state)
@@ -349,14 +407,13 @@ extension Runtime {
                     dirtyCommit(at: now, why: CommitWhy.input)
                 }
             } else {
-                var edit = before
+                var edit = editLens.get(state)
                 let stateRevealed = edit.isRevealed
-                edit.setMaxLen(fEl.fieldMaxLen)
                 if fEl.isSecure {
                     edit.isSecure = true
                     if fEl.isRevealed { edit.isRevealed = true }
                 }
-                if let html = content.html, edit.isRichEnabled && !edit.isSecure {
+                if let html = content.html, edit.isRichEnabled && !edit.isSecure && !focusedIsSecure() {
                     if content.ownPills {
                         edit.pasteHTMLWithPills(html, plain: content.text)
                     } else {
@@ -374,18 +431,19 @@ extension Runtime {
             return true
         }
 
+        if commitContent && pasteTarget != nil { return false }
         guard let rIdx = appPasteRootIndex else { return false }
         let rootEl = flatNodes[rIdx].el
         if let onRich = rootEl.handlers.onPasteContent {
-            var tx = makeTx(at: now)
-            onRich(&state, content, &tx)
+            var tx = makeTx(at: now, source: rIdx)
+            invokeInputHandler(&tx) { state, tx in onRich(&state, content, &tx) }
             applyTx(tx, at: now)
             logInputEvent("paste window")
             return true
         }
         if content.hasPlain, let onText = rootEl.handlers.onPaste {
-            var tx = makeTx(at: now)
-            onText(&state, content.text, &tx)
+            var tx = makeTx(at: now, source: rIdx)
+            invokeInputHandler(&tx) { state, tx in onText(&state, content.text, &tx) }
             applyTx(tx, at: now)
             logInputEvent("paste window")
             return true

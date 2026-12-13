@@ -298,7 +298,7 @@ public final class PerfFileRecorder: @unchecked Sendable {
 
     internal final class BoundedSampleQueue: @unchecked Sendable {
         private let condition = NSCondition()
-        private var buffer: [FrameSample] = []
+        private var buffer: FrameSampleWindow
         private var closed = false
         private let capacity: Int
         private var timedWaits = 0
@@ -306,7 +306,7 @@ public final class PerfFileRecorder: @unchecked Sendable {
 
         init(capacity: Int) {
             self.capacity = capacity
-            self.buffer.reserveCapacity(capacity)
+            self.buffer = FrameSampleWindow(capacity: capacity, preallocate: true)
         }
 
         var waitCounts: (timed: Int, untimed: Int) {
@@ -354,7 +354,7 @@ public final class PerfFileRecorder: @unchecked Sendable {
                     condition.wait()
                 }
             }
-            return .sample(buffer.removeFirst())
+            return .sample(buffer.takeFront())
         }
     }
 
@@ -397,6 +397,9 @@ public final class PerfFileRecorder: @unchecked Sendable {
 
         let thread = Thread {
             defer { doneSemaphore.signal() }
+            // Foundation on Linux only sets the native name of a running
+            // thread. Keep the worker identifiable inside idle callbacks.
+            Thread.current.name = "rune-perf"
             Self.runStore(config: config, queue: queue, startNanos: startNanos, health: health)
         }
         thread.name = "rune-perf"
@@ -424,7 +427,7 @@ public final class PerfFileRecorder: @unchecked Sendable {
     public func record(_ frame: FrameSample) -> Bool {
         let nowNanos = DispatchTime.now().uptimeNanoseconds
         let elapsedMs = nowNanos >= startNanos ? (nowNanos - startNanos) / 1_000_000 : 0
-        var stamped = frame
+        var stamped = frame.sanitized()
         stamped.timestampMs = elapsedMs
         if queue.trySend(stamped) {
             return true
@@ -522,8 +525,14 @@ public final class PerfFileRecorder: @unchecked Sendable {
                 }
             }
         } catch {
-            _ = health.incrementErrors()
+            stopped(health, error)
         }
+    }
+
+    @inline(never)
+    private static func stopped(_ health: SharedHealth, _ error: Error) {
+        _ = health.incrementErrors()
+        try? FileHandle.standardError.write(contentsOf: Data("rune-perf: recorder stopped: \(error)\n".utf8))
     }
 
     private static func monotonicSeconds() -> TimeInterval {
@@ -606,14 +615,15 @@ final class PerfRotatingLog {
         var line = try JSONSerialization.data(withJSONObject: jsonObject, options: [.sortedKeys])
         line.append(0x0A)
         if UInt64(line.count) > limitBytes {
-            throw PerfRecorderError.io("performance record exceeds log limit")
+            throw perfRecordOverLimit("performance record exceeds log limit")
         }
-        let logURL = directory.appendingPathComponent(fileName)
-        let rotatedURL = directory.appendingPathComponent("\(fileName).1")
 
         if handle == nil {
+            let logURL = directory.appendingPathComponent(fileName)
             if !FileManager.default.fileExists(atPath: logURL.path) {
-                FileManager.default.createFile(atPath: logURL.path, contents: nil)
+                guard FileManager.default.createFile(atPath: logURL.path, contents: nil) else {
+                    throw PerfRecorderError.io("could not create performance log at \(logURL.path)")
+                }
             }
             let h = try FileHandle(forUpdating: logURL)
             let attrs = try FileManager.default.attributesOfItem(atPath: logURL.path)
@@ -622,7 +632,9 @@ final class PerfRotatingLog {
             handle = h
         }
 
-        if currentSize + UInt64(line.count) > limitBytes {
+        if currentSize > limitBytes - UInt64(line.count) {
+            let logURL = directory.appendingPathComponent(fileName)
+            let rotatedURL = directory.appendingPathComponent("\(fileName).1")
             try? handle?.close()
             handle = nil
             if FileManager.default.fileExists(atPath: rotatedURL.path) {
@@ -631,7 +643,9 @@ final class PerfRotatingLog {
             if FileManager.default.fileExists(atPath: logURL.path) {
                 try FileManager.default.moveItem(at: logURL, to: rotatedURL)
             }
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+            guard FileManager.default.createFile(atPath: logURL.path, contents: nil) else {
+                throw PerfRecorderError.io("could not create performance log at \(logURL.path)")
+            }
             let h = try FileHandle(forUpdating: logURL)
             currentSize = 0
             handle = h
@@ -721,10 +735,9 @@ final class PerfStoreWriter {
                 flush()
             }
         }
-        let recent = stats.recentFrames
-        if let incident = detector.detectFrame(
+        if let incident = detector.detectRecentFrame(
             sample: sample,
-            recent: recent,
+            recent: stats.frameWindow,
             windowId: sample.window,
             sourceId: sample.source
         ) {
@@ -923,7 +936,8 @@ final class PerfStoreWriter {
             guard let s else { return NSNull() }
             return ["p50": s.p50, "p95": s.p95, "max": s.max, "count": s.count]
         }
-        let recent = stats.recentFrames
+        let recent = stats.frameWindow
+        let metrics = recent.metrics()
         return [
             "total": stats.totalFrames,
             "anomalies": stats.anomalyCount,
@@ -931,24 +945,48 @@ final class PerfStoreWriter {
             "lifetime_max_work_ms": stats.lifetimeMaxWorkMs as Any? ?? NSNull(),
             "lifetime_max_ui_allocated_bytes": stats.lifetimeMaxAllocatedBytes as Any? ?? NSNull(),
             "recent_count": recent.count,
-            "timed_count": stats.timedCount,
+            "timed_count": metrics.work?.count ?? 0,
             "window_ms": stats.windowMs,
             "capacity": stats.capacity,
-            "work_ms": statJSON(stats.workMsStats),
-            "ui_allocated_bytes": statJSON(stats.allocatedBytesStats),
-            "input_to_frame_ms": statJSON(stats.inputToFrameMsStats),
-            "gpu_ms": statJSON(stats.gpuMsStats),
+            "work_ms": statJSON(metrics.work),
+            "ui_allocated_bytes": statJSON(metrics.allocations),
+            "input_to_frame_ms": statJSON(metrics.inputLatency),
+            "gpu_ms": statJSON(metrics.gpu),
             "latest": recent.last.map(Self.sampleDictionary) as Any? ?? NSNull(),
-            "recent_anomalies": stats.recentAnomalies.map(Self.sampleDictionary),
+            "recent_anomalies": recent.latestAnomalies.map(Self.sampleDictionary),
         ]
     }
 
     static func writeAtomicJSON(directory: URL, name: String, object: [String: Any], limit: Int) throws {
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        if data.count > limit {
-            throw PerfRecorderError.io("performance record exceeds byte cap")
+        let destination = directory.appendingPathComponent(name)
+        let temporary = directory.appendingPathComponent(".\(name).\(UUID().uuidString).tmp")
+        try Data().write(to: temporary, options: .withoutOverwriting)
+        do {
+            let file = try FileHandle(forWritingTo: temporary)
+            do {
+                var writer = BoundedJSONWriter(handle: file, limit: limit)
+                try writer.write(object)
+                try file.close()
+            } catch {
+                try? file.close()
+                throw error
+            }
+            #if os(Windows)
+            let moved = temporary.path.withCString(encodedAs: UTF16.self) { from in
+                destination.path.withCString(encodedAs: UTF16.self) { to in
+                    MoveFileExW(from, to, DWORD(MOVEFILE_REPLACE_EXISTING))
+                }
+            }
+            guard moved else { throw PerfRecorderError.io("MoveFileExW failed with Windows error \(GetLastError())") }
+            #else
+            guard rename(temporary.path, destination.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            #endif
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
         }
-        try data.write(to: directory.appendingPathComponent(name), options: .atomic)
     }
 
     private static func sampleDictionary(_ s: FrameSample) -> [String: Any] {

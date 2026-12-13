@@ -275,7 +275,7 @@ struct RunePlatformIncrement2Tests {
         let insets = ChromeInsets(leading: 76.0, trailing: 0.0, height: 38.0)
         let zoomed = insets.zoomed(2.0)
         #expect(zoomed.leading == 38.0 && zoomed.height == 19.0)
-        #expect(insets.bits().count == 3)
+        #expect(insets.bits() == [76, 0, 38, 0].map { Float($0).bitPattern })
 
         let dragEl = El<Int>().windowDrag()
         #expect(dragEl.isWindowDrag)

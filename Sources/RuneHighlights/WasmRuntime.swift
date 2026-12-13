@@ -71,11 +71,12 @@ func rotl64(_ x: Int64, _ n: Int64) -> Int64 {
 extension WasmHighlightsModule {
     @inline(__always)
     private func addr(_ a: Int32, _ off: UInt64, _ width: Int) throws -> Int {
-        let idx = Int(UInt32(bitPattern: a)) + Int(off)
-        guard idx >= 0, idx + width <= mem.count else {
+        guard let base = Int(exactly: UInt32(bitPattern: a)),
+              let offset = Int(exactly: off), width >= 0, width <= mem.count,
+              offset <= mem.count - width, base <= mem.count - width - offset else {
             try trap()
         }
-        return idx
+        return base + offset
     }
 
     @inline(__always)
@@ -179,22 +180,24 @@ extension WasmHighlightsModule {
 
     func grow(_ pages: Int32) -> Int32 {
         let old = mem.count / wasmPageSize
-        let add = Int(UInt32(bitPattern: pages))
-        let next = old + add
-        if next > wasmMaxPages {
-            return -1
+        // Negative values represent large unsigned deltas in Wasm. Bound
+        // both page counts and byte counts before converting on 32-bit hosts.
+        let limit = min(wasmMaxPages, Int.max / wasmPageSize)
+        guard pages >= 0, Int(pages) <= limit - old else { return -1 }
+        let next = old + Int(pages)
+        if next * wasmPageSize > mem.capacity {
+            // Keep page-aligned spare capacity bounded at 25% or 2 MiB.
+            let reserve = min(limit, next + min(32, next / 4))
+            mem.reserveCapacity(reserve * wasmPageSize)
         }
-        mem.append(contentsOf: repeatElement(0 as UInt8, count: add * wasmPageSize))
+        mem.append(contentsOf: repeatElement(0 as UInt8, count: Int(pages) * wasmPageSize))
         return Int32(truncatingIfNeeded: old)
     }
 
     func copy(_ dst: Int32, _ src: Int32, _ n: Int32) throws {
-        let d = Int(UInt32(bitPattern: dst))
-        let s = Int(UInt32(bitPattern: src))
-        let count = Int(UInt32(bitPattern: n))
-        guard max(d, s) + count <= mem.count else {
-            try trap()
-        }
+        guard let count = Int(exactly: UInt32(bitPattern: n)) else { try trap() }
+        let d = try addr(dst, 0, count)
+        let s = try addr(src, 0, count)
         guard count > 0, d != s else { return }
         mem.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -204,11 +207,8 @@ extension WasmHighlightsModule {
     }
 
     func fill(_ dst: Int32, _ v: Int32, _ n: Int32) throws {
-        let d = Int(UInt32(bitPattern: dst))
-        let count = Int(UInt32(bitPattern: n))
-        guard d + count <= mem.count else {
-            try trap()
-        }
+        guard let count = Int(exactly: UInt32(bitPattern: n)) else { try trap() }
+        let d = try addr(dst, 0, count)
         guard count > 0 else { return }
         let byte = UInt8(truncatingIfNeeded: v)
         mem.withUnsafeMutableBytes { raw in
@@ -233,9 +233,9 @@ enum WasmHost {
     ]
 
     private static func scalarAt(_ mem: [UInt8], _ ptr: Int32, _ len: Int32) -> Unicode.Scalar? {
-        let at = Int(UInt32(bitPattern: ptr))
-        let n = Int(UInt32(bitPattern: len))
-        guard at + n <= mem.count,
+        guard let at = Int(exactly: UInt32(bitPattern: ptr)),
+              let n = Int(exactly: UInt32(bitPattern: len)),
+              n <= mem.count, at <= mem.count - n,
               let s = String(bytes: mem[at..<(at + n)], encoding: .utf8)
         else { return nil }
         return s.unicodeScalars.first

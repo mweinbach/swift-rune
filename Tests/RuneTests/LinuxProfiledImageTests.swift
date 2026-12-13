@@ -1,6 +1,6 @@
 #if os(Linux)
 import Foundation
-import Rune
+@testable import Rune
 import Testing
 
 @Suite("Linux image decoding")
@@ -45,6 +45,8 @@ struct LinuxProfiledImageTests {
         try #require(frame.width == 3 && frame.height == 2)
         #expect(pixel(frame, 1, 0) == [199, 95, 40, 128])
         #expect(pixel(frame, 2, 1) == [128, 33, 143, 255])
+        let cover = try rasterRGBACover(bytes, px: 2)
+        #expect(Array(cover[4..<8]) == [199, 95, 40, 128])
     }
 
     @Test func webpAppliesClockwiseOrientation() throws {
@@ -56,6 +58,7 @@ struct LinuxProfiledImageTests {
         #expect(pixel(frame, 0, 0) == [176, 95, 48, 128])
         #expect(pixel(frame, 1, 0) == [26, 115, 66, 255])
         #expect(pixel(frame, 0, 2) == [110, 38, 139, 255])
+        #expect(try rasterRGBACover(bytes, px: 2) == Array(frame.rgba.prefix(16)))
     }
 
     @Test func webpAnimationTransformsEveryCompositedFrame() throws {
@@ -72,6 +75,38 @@ struct LinuxProfiledImageTests {
         }
         #expect(pixel(image.frames[0], 0, 0) == [128, 33, 143, 255])
         #expect(pixel(image.frames[1], 0, 0) == [252, 160, 124, 255])
+        #expect(try rasterRGBACover(bytes, px: 2) == Array(image.frames[0].rgba.prefix(16)))
+
+        // Parsing the header alone cannot promise how a decoder will treat
+        // EXIF on animated WebP. Our compositing cursor does know.
+        #expect(try probeRaster(bytes).uprightSize == nil)
+        let poster = try DecodedImage.decode(data: bytes, limits: .new().withFirstFrameOnly(true))
+        #expect(poster.frames == [image.frames[0]])
+        let streamed = try DecodedImage.decode(data: bytes, limits: .new().withStreamAnimationsOver(1))
+        try #require(streamed.streamMotion != nil)
+        #expect(streamed.frames == poster.frames)
+        #expect(streamed.frameRGBA(1)?.rgba == Array(image.frames[1].rgba))
+
+        let small = try DecodedImage.decode(data: bytes, maxDimension: 2)
+        try #require(small.frames.count == 2)
+        #expect(small.frames.allSatisfy { $0.width == 1 && $0.height == 2 })
+        let streamedSmall = try DecodedImage.decode(
+            data: bytes, maxDimension: 2, limits: .new().withStreamAnimationsOver(1)
+        )
+        let stream = try #require(streamedSmall.streamMotion)
+        // An isolated read returns straight RGBA. The cached paths read back
+        // the premultiplied mip, which rounds the first red channel up by one.
+        let raw: [UInt8] = [227, 133, 94, 170, 146, 106, 51, 170]
+        let cached: [UInt8] = [228, 133, 94, 170, 146, 106, 51, 170]
+        #expect(Array(small.frames[1].rgba) == raw)
+        #expect(streamedSmall.frameRGBA(1)?.rgba == raw)
+        #expect(small.frameRGBA(1)?.rgba == cached)
+        _ = stream.stepForTest(.request(target: 1, wake: false))
+        try #require(stream.begin(generation: 0) == .decode(target: 1))
+        _ = stream.finish(
+            generation: 0, outcome: .frame(index: 1, mips: small.mips(forFrame: 1), reachedTarget: true)
+        )
+        #expect(streamedSmall.frameRGBA(1)?.rgba == small.frameRGBA(1)?.rgba)
     }
 }
 #endif

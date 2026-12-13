@@ -4,6 +4,9 @@ import Metal
 #endif
 import Rune
 import RuneFX
+#if os(WASI)
+import RuneDemoRendering
+#endif
 
 /// Upload telemetry summary exported to tests without requiring `RuneFX` import.
 public struct ShowreelUploadStatsSummary: Sendable, Equatable {
@@ -13,44 +16,32 @@ public struct ShowreelUploadStatsSummary: Sendable, Equatable {
     public let direct: UInt64
 }
 
-/// Custom GPU compositor for `RuneShowreel` (`examples/showreel/src/gfx.rs`).
-/// Caches `FxRenderer` keyed by `(DeviceKey, pixelFormat)`, drops it on `releaseGpu()`,
-/// enables simulated fire + `Rgba16Float`, and records uploads via `prepareWithEncoder`.
+/// Slots are laid out and clipped by Rune. Prepare the whole effect graph
+/// once, then draw each layer at its position in the UI paint stream.
 final class ShowreelCompositor: Compositor, @unchecked Sendable {
     typealias State = ShowreelState
 
+    private(set) var fxDeviceKey: DeviceKey?
+    private var compiledPipelines = 0
+    private(set) var lastRenderError: String?
     #if canImport(Metal)
-    private struct FxCache {
-        let deviceKey: DeviceKey
-        let format: MTLPixelFormat
-        let fx: FxRenderer
-    }
-
-    private var fxCache: FxCache?
-    #else
-    private struct FxCache {
-        let deviceKey: DeviceKey
-    }
-
-    private var fxCache: FxCache?
+    private var format: MTLPixelFormat?
+    private var fx: FxRenderer?
+    #elseif canImport(CRuneGL)
+    private var fx: FxGLRenderer?
+    #elseif os(WASI)
+    private let web = DemoWebRenderer()
     #endif
 
-    init() {}
-
     var isAnimating: Bool { true }
-
-    var hasFx: Bool { fxCache != nil }
-
-    var fxDeviceKey: DeviceKey? { fxCache?.deviceKey }
+    var hasFx: Bool { fxDeviceKey != nil }
 
     var uploadStatsSummary: ShowreelUploadStatsSummary? {
         #if canImport(Metal)
-        guard let stats = fxCache?.fx.uploadStats else { return nil }
+        guard let stats = fx?.uploadStats else { return nil }
         return ShowreelUploadStatsSummary(
-            writes: stats.writes,
-            submits: stats.submits,
-            flushes: stats.flushes,
-            direct: stats.direct
+            writes: stats.writes, submits: stats.submits,
+            flushes: stats.flushes, direct: stats.direct
         )
         #else
         return nil
@@ -58,77 +49,192 @@ final class ShowreelCompositor: Compositor, @unchecked Sendable {
     }
 
     func releaseGpu() {
-        fxCache = nil
+        #if canImport(Metal)
+        fx = nil
+        format = nil
+        #elseif canImport(CRuneGL)
+        fx = nil
+        #elseif os(WASI)
+        web.release()
+        #endif
+        fxDeviceKey = nil
+        compiledPipelines = 0
     }
 
     func render(frame: CompositorFrame<ShowreelState>) {
-        let state = frame.runtime.state
-        let t = Float(state.t)
-        let w = UInt32(max(1, frame.pixelSize.width))
-        let h = UInt32(max(1, frame.pixelSize.height))
-        let wf = Float(w)
-        let hf = Float(h)
+        lastRenderError = nil
+        do {
+            try renderLayers(frame)
+        } catch {
+            lastRenderError = String(describing: error)
+            frame.drawUI()
+        }
+    }
 
+    private func renderLayers(_ frame: CompositorFrame<ShowreelState>) throws {
+        let t = Float(frame.runtime.state.t)
+        let viewport = SIMD2(UInt32(max(1, frame.pixelSize.width)), UInt32(max(1, frame.pixelSize.height)))
+        var indices: [UInt32: Int] = [:]
+        var layers: [FxLayer] = []
+        var slots: [FxSlot] = []
+        var fire = false
+        for slot in frame.effectSlots() {
+            guard let kind = ShowreelEffect(rawValue: slot.mark & 0xff), slot.scale > 0 else { continue }
+            let rect = slot.rect / slot.scale
+            let radii = slot.instance.radii
+            let radius = max(abs(radii.x), abs(radii.y), abs(radii.z), abs(radii.w)) / slot.scale
+            let shape = FxShape.rounded(x: rect.x, y: rect.y, w: rect.z, h: rect.w, radius: radius)
+            indices[slot.index] = layers.count
+            layers.append(kind.layer(slot.data, shape: shape, time: t))
+            slots.append(FxSlot(scale: slot.scale, clip: slot.instance.clip, fade: slot.instance.fade))
+            if kind == .fire { fire = true }
+        }
+        let options = FxOptions(dither: true, srgbBlend: frame.srgbBlend)
         #if canImport(Metal)
-        guard let device = frame.device,
-              let cmd = frame.commandBuffer else {
-            return
+        guard let device = frame.device, let buffer = frame.commandBuffer else { frame.drawUI(); return }
+        if fxDeviceKey != frame.deviceKey || format != frame.pixelFormat {
+            releaseGpu()
+            let next = try FxRenderer(device: device, pixelFormat: frame.pixelFormat, options: options)
+            next.setFireSimSyncWarmup(Rune.isHeadless())
+            next.setFireSim(true)
+            next.addFormat(.rgba16Float)
+            fx = next
+            format = frame.pixelFormat
+            fxDeviceKey = frame.deviceKey
         }
-
-        let deviceKey = frame.deviceKey
-        if fxCache == nil || fxCache?.deviceKey != deviceKey || fxCache?.format != frame.pixelFormat {
-            fxCache = nil
-            if let fx = try? FxRenderer(device: device, pixelFormat: frame.pixelFormat, options: FxOptions(dither: true, srgbBlend: false)) {
-                fx.setFireSim(true)
-                fx.addFormat(.rgba16Float)
-                fxCache = FxCache(deviceKey: deviceKey, format: frame.pixelFormat, fx: fx)
-            }
-        }
-        guard let fx = fxCache?.fx else { return }
+        guard let fx else { frame.drawUI(); return }
         fx.setSrgbBlend(frame.srgbBlend)
-
-        let shape = FxShape.rounded(x: 24, y: 24, w: max(32, wf - 48), h: max(32, hf - 48), radius: 14)
-        let layers: [FxLayer]
-        switch state.scene {
-        case .fire:
-            layers = [
-                ShowreelGfx.fire(height: 60.0, intensity: 1.2).on(shape).at(t),
-                ShowreelGfx.haze(height: 44.0, amount: 8.0).on(shape).at(t),
-            ]
-        case .glass:
-            layers = [
-                ShowreelGfx.mesh(palette: 1, speed: 0.4, drift: 0.5).on(shape).at(t),
-                ShowreelGfx.fluted().on(shape).at(t),
-            ]
-        default:
-            layers = [
-                ShowreelGfx.mesh(palette: 0).on(shape).at(t),
-            ]
-        }
-
-        let graph = fx.prepareWithEncoder(
-            commandBuffer: cmd,
-            frame: FxFrame(viewport: SIMD2<UInt32>(w, h), scale: 1.0, layers: layers),
-            slots: []
-        )
-        if let target = frame.targetTexture {
-            let rpd = MTLRenderPassDescriptor()
-            rpd.colorAttachments[0].texture = target
-            rpd.colorAttachments[0].loadAction = .clear
-            rpd.colorAttachments[0].storeAction = .store
-            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            if let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) {
-                try? fx.encode(graph: graph, viewport: SIMD2<UInt32>(w, h), encoder: enc)
-                enc.endEncoding()
+        fx.setFadeStops(frame.fadeStops())
+        fx.prepareWithEncoder(commandBuffer: buffer,
+            frame: FxFrame(viewport: viewport, scale: 1, layers: layers), slots: slots)
+        if fire { _ = try fx.simulate(commandBuffer: buffer) }
+        try frame.drawUIWithBackdrop { phase, site in
+            guard let layer = indices[site.instanceIndex] else { return }
+            switch phase {
+            case .backdrop(let commands):
+                if let texture = site.backdrop {
+                    try fx.blurBackdrop(commandBuffer: commands, backdrop: texture, layer: layer)
+                }
+            case .draw(let encoder):
+                try fx.drawLayer(encoder: encoder, format: site.pixelFormat, origin: site.origin, layer: layer)
             }
         }
+        #elseif canImport(CRuneGL)
+        guard let target = frame.openGL else { frame.drawUI(); return }
+        if fxDeviceKey != frame.deviceKey {
+            // The previous GL names belong to a different context.
+            fx?.abandon()
+            releaseGpu()
+            let next = try FxGLRenderer(resolve: target.resolve, options: options, pipelineCache: frame.pipelineCache())
+            next.setFireSimSyncWarmup(Rune.isHeadless())
+            fx = next
+            fxDeviceKey = frame.deviceKey
+        }
+        guard let fx else { frame.drawUI(); return }
+        fx.options = options
+        fx.setFireSim(fire)
+        let graph = fx.prepare(viewport: viewport, layers: layers, slots: slots)
+        try frame.drawUI { pass in
+            guard let layer = indices[pass.site.instanceIndex] else { return }
+            try fx.drawLayer(in: pass, graph: graph, viewport: viewport, layer: layer)
+        }
+        #elseif os(WASI)
+        web.draw(frame, fireSimulation: true, inline: true) { passes in
+            passes.inlineEffects(layers, slots: slots, indices: indices, options: options)
+        }
+        fxDeviceKey = web.deviceKey
         #else
-        let deviceKey = frame.deviceKey
-        if fxCache == nil || fxCache?.deviceKey != deviceKey {
-            fxCache = nil
-            fxCache = FxCache(deviceKey: deviceKey)
+        frame.drawUI()
+        #endif
+        #if canImport(Metal) || canImport(CRuneGL)
+        if compiledPipelines != fx.compiledPipelineCount {
+            compiledPipelines = fx.compiledPipelineCount
+            frame.notePipelineCompiled()
         }
         #endif
+    }
+}
+
+/// The low byte of the mark and the four effect-data channels follow gfx.rs.
+enum ShowreelEffect: UInt32 {
+    case chrome = 1, mesh, fluted, fire, electric, arc, glow, sparkles, shock
+    case lens, plastic, pulse, shimmer, grain, aurora, haze, grainGradient
+
+    func layer(_ d: SIMD4<Float>, shape: FxShape, time: Float) -> FxLayer {
+        let fx: Fx
+        switch self {
+        case .chrome:
+            fx = ShowreelGfx.chrome(variant: Int(d.x), border: d.y, flowMul: d.z, anchorElement: d.w > 0.5)
+        case .mesh:
+            return ShowreelGfx.mesh(palette: Int(d.x), speed: d.y, drift: d.w)
+                .on(shape).at(time).seed(UInt32(d.z) + 1)
+        case .fluted:
+            fx = ShowreelGfx.fluted(rib: d.x, refraction: d.y, frost: d.z, dispersion: d.w)
+        case .fire:
+            let style: FireStyle = d.z == 1 ? .border : d.z == 2 ? .heat : d.z == 3 ? .embers : .top
+            fx = ShowreelGfx.fire(height: d.x, intensity: d.y, style: style, smoke: d.w)
+        case .electric:
+            fx = ShowreelGfx.electric(intensity: d.x, amplitude: d.y, charged: d.z > 0.5, colorIndex: Int(d.w))
+        case .arc:
+            var p = ElectricParams()
+            p.style = .arc(a: SIMD2(d.x, d.y), b: SIMD2(d.z, d.w))
+            p.amplitude = 9
+            p.glow = 7
+            p.intensity = 1.2
+            fx = .electric(p)
+        case .glow:
+            fx = ShowreelGfx.glow(style: d.x == 1 ? .neon : d.x == 2 ? .aura : .soft,
+                                  colorIndex: Int(d.y), intensity: d.z, radius: d.w)
+        case .sparkles:
+            fx = ShowreelGfx.sparkles(burst: d.x < 0 ? nil : d.x, count: UInt32(d.y), size: d.z, colorIndex: Int(d.w))
+        case .shock:
+            fx = ShowreelGfx.shock(at: SIMD2(d.x, d.y), t0: d.z, amount: d.w)
+        case .lens:
+            fx = ShowreelGfx.lens(secondCenter: SIMD2(d.x, d.y), secondRadius: d.z, frost: d.w)
+        case .plastic:
+            fx = ShowreelGfx.plastic(colorIndex: Int(d.x), roughness: d.y, dome: d.z, bevel: d.w)
+        case .pulse:
+            fx = ShowreelGfx.pulse(style: d.x == 1 ? .breathe : d.x == 2 ? .heartbeat : .radar,
+                                   colorIndex: Int(d.y), period: d.z > 0 ? d.z : 2.4, reach: d.w)
+        case .shimmer:
+            fx = ShowreelGfx.shimmer(intensity: d.x, period: d.y, band: d.z)
+        case .grain:
+            var p = GrainParams()
+            p.amount = d.x
+            p.fps = d.y
+            fx = .grain(p)
+        case .aurora:
+            var p = AuroraParams()
+            p.intensity = d.x
+            p.speed = d.y
+            fx = .aurora(p)
+        case .haze:
+            fx = ShowreelGfx.haze(height: d.x, amount: d.y, wholeShape: d.z > 0.5)
+        case .grainGradient:
+            var p = GrainGradientParams()
+            p.kind = .radial
+            p.colors = Stops.hex([0x1b1530, 0x0a0a0c])
+            p.amount = 0.12
+            fx = .fill(FillParams(.grainGradient(p)))
+        }
+        return fx.on(shape).at(time)
+    }
+}
+
+func showreelEffect(_ kind: ShowreelEffect, _ data: SIMD4<Float>) -> El<ShowreelState> {
+    let slot: El<ShowreelState> = el().effect(UInt64(kind.rawValue)).effectData(data)
+    // Swift scissors the draw to the declared bleed. Fire and heat haze
+    // extend above the slot by a fixed distance independent of its size.
+    switch kind {
+    case .fire, .haze:
+        let unit = FxShape.rounded(x: 0, y: 0, w: 1, h: 1, radius: 0)
+        let outset = kind.layer(data, shape: unit, time: 0).paintOutset
+        return slot.effectBleed(kind == .fire ? max(200, outset) : outset)
+    case .glow:
+        let radius = data.w > 0 ? data.w : GlowParams.Defaults.radius
+        return slot.effectBleed(GlowParams(radius: radius).paintOutset)
+    default:
+        return slot
     }
 }
 
@@ -235,7 +341,7 @@ enum ShowreelGfx {
         p.style = style
         p.color = rgb(colorIndex)
         p.intensity = intensity
-        p.radius = radius > 0 ? radius : 14.0
+        p.radius = radius > 0 ? radius : GlowParams.Defaults.radius
         p.auraSpeed = 0.35
         return .glow(p)
     }
@@ -367,10 +473,17 @@ enum ShowreelGfx {
         tex.getBytes(&bytes, bytesPerRow: pxW * 4, from: MTLRegionMake2D(0, 0, pxW, pxH), mipmapLevel: 0)
         return RGBA8Atlas(width: pxW, height: pxH, texels: bytes)
         #else
+        #if canImport(CRuneGL) && canImport(CRuneOffscreenGL)
+        if let pixels = try? FxGLRenderer.atlas(width: pxW, height: pxH, scale: scale, layers: layers) {
+            return pixels
+        }
+        #endif
         return RGBA8Atlas(width: pxW, height: pxH)
         #endif
     }
 
+    // Standalone atlas previews for callers without a compositor. The live
+    // scenes use effect slots so each backdrop contains earlier UI draws.
     static func fxCanvas<S>(key: String, width: Float = ShowreelKit.W, height: Float = ShowreelKit.H, scale: Float = 1.0, layers: [FxLayer]) -> El<S> {
         let atlas = renderAtlas(width: width, height: height, scale: scale, layers: layers)
         return image(atlas).key(key).absolute(x: 0, y: 0).size(width, height)

@@ -16,6 +16,11 @@ import simd
 public final class MetalRenderer {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
+    private struct PackedReferencePipelines {
+        let paint, composite, additive: MTLRenderPipelineState
+    }
+    private var packedReferencePipelines: [MTLPixelFormat: PackedReferencePipelines] = [:]
+    private var extendedReferencePipelines: [MTLPixelFormat: MTLRenderPipelineState] = [:]
     private var pipelineLinearSRGB: MTLRenderPipelineState
     private var pipelineGammaSRGB: MTLRenderPipelineState
     private var pipelineFloatLayer: MTLRenderPipelineState
@@ -58,13 +63,51 @@ public final class MetalRenderer {
     private var referenceGlyphPages: [AtlasTexture] = []
     private var referenceImagePages: [AtlasTexture] = []
     private var surfaceRenderer: SurfaceRenderer?
+    private var surfaceBuild: SurfaceRenderer.Building?
+    private var surfaceBuildFailed = false
+    /// Source-over formats compiled during adoption rather than by the build worker.
+    internal private(set) var surfaceFormatCompiles = 0
     internal let renderEngine: RenderFrameEngine
+    internal var scaledRenderer: MetalRenderer?
+    let gpuPose = PoseGpuState()
+    var metalPose: MetalPoseStorage?
+    var drawingPoseFormat: MTLPixelFormat?
     public private(set) var deviceKey: DeviceKey
     private var ownedGpuLease: GpuLease?
     private weak var attachedGpuLease: GpuLease?
     private var attachedGpuTracker: GpuDeviceTracker?
+    var imageUploadGuard: ImageUploadGuard?
 
     public var activeSurfaceRenderer: SurfaceRenderer? { surfaceRenderer }
+
+    /// Walk the renderer's current allocation pools on its rendering thread.
+    public func gpuResourceUsage(windowID: UInt64 = 0) -> GpuResourceUsage {
+        var usage = GpuResourceUsage(deviceEpoch: attachedGpuTracker == nil ? 0 : deviceKey.rawValue,
+                                     windowID: windowID)
+        let engine = renderEngine
+        engine.layersPool.collectGpuResources(into: &usage)
+        engine.backdropBlur?.collectGpuResources(into: &usage, active: engine.backdropBlurUsed)
+        engine.uploader.collectGpuResources(into: &usage)
+        metalPose?.collectGpuResources(into: &usage)
+        engine.outlineText.collectGpuResources(into: &usage)
+        surfaceRenderer?.collectGpuResources(into: &usage)
+        for page in referenceGlyphPages { usage.add(page.texture, to: .glyphAtlas) }
+        for page in referenceImagePages { usage.add(page.texture, to: .imageAtlas) }
+        for entry in engine.backdrops {
+            usage.add(entry.texture, to: .backdropCopies, pinnedBackdrop: engine.backdropUsed && entry.active)
+        }
+        let retained = engine.damageLock.withLock { engine.damage.retained }
+        usage.add(retained?.texture, to: .damageCopy)
+        usage.add(retained?.scrollBack, to: .damageCopy)
+        if let nodes = engine.springBindings?.nodesBuffer {
+            usage[.instanceBuffers].add(bytes: UInt64(nodes.length))
+        }
+        if let ids = engine.springBindings?.idsBuffer {
+            usage[.instanceBuffers].add(bytes: UInt64(ids.length))
+        }
+        if let scaledRenderer { usage.includeSecondary(scaledRenderer.gpuResourceUsage(windowID: windowID)) }
+        return usage
+    }
 
     /// Returns a weak `GpuHandle` lending this renderer's Metal device and command queue
     /// (`Renderer::gpu_handle`, `#2990`), or `nil` when detached.
@@ -80,6 +123,7 @@ public final class MetalRenderer {
         attachedGpuLease = warmed.lease
         attachedGpuTracker = warmed.tracker
         deviceKey = warmed.deviceKey
+        attachImageWriter(to: warmed.tracker)
     }
 
     /// Detaches any host GPU lease so `gpuHandle()` returns `nil` and previously lent handles
@@ -88,13 +132,96 @@ public final class MetalRenderer {
         ownedGpuLease = nil
         attachedGpuLease = nil
         attachedGpuTracker = nil
+        imageUploadGuard = nil
+        uploader.nativeImageBindings = nil
     }
 
-    internal func acquireSurfaceRenderer(pixelFormat: MTLPixelFormat) -> SurfaceRenderer? {
-        if surfaceRenderer == nil {
-            surfaceRenderer = try? SurfaceRenderer(device: device, pixelFormat: pixelFormat)
+    /// Start only on the first real surface draw. There is no video
+    /// library, sampler or video pipeline cost for text-only frames.
+    public func buildSurfaces(_ draws: [SurfaceDraw], pixelFormat: MTLPixelFormat,
+                              done: @escaping @Sendable () -> Void) {
+        guard !draws.isEmpty, surfaceRenderer == nil, surfaceBuild == nil,
+              !surfaceBuildFailed, !gpuTracker.isLost else { return }
+        surfaceBuild = SurfaceRenderer.build(device: device, pixelFormat: pixelFormat,
+                                             extraFormats: renderEngine.extraFormats, done: done)
+    }
+
+    public var surfacesPending: Bool { surfaceRenderer == nil && surfaceBuild != nil }
+
+    public func trimUnusedSurfaces() { surfaceRenderer?.trimUnused() }
+
+    public func firstChangedSurfaceBefore() -> Int? {
+        surfaceRenderer?.changedBeforeInstances.min().map { Int(clamping: $0) }
+    }
+
+    public func planSurfaceDamage(_ instances: [RenderInstance], size: (UInt32, UInt32)) -> SurfaceDamagePlan {
+        guard !surfacesPending else { return .whole }
+        guard let sr = surfaceRenderer else { return .unchanged }
+        return PreparedSurfaceDamage.prepare(instances: instances, size: size,
+                                             before: (0..<sr.count).map { sr.beforeInstance(at: $0) }, source: sr).plan
+    }
+
+    @discardableResult
+    internal func pollSurfaceBuild() -> Bool {
+        guard let building = surfaceBuild else { return false }
+        do {
+            guard let finished = try SurfaceRenderer.finish(building) else { return false }
+            // A secondary surface can be registered while the worker compiles.
+            // Only these late additions require a pipeline on the render thread.
+            if renderEngine.hasExplicitFormat, try finished.addFormat(renderEngine.currentFormat) {
+                surfaceFormatCompiles += 1
+            }
+            for format in renderEngine.extraFormats {
+                if try finished.addFormat(format) { surfaceFormatCompiles += 1 }
+            }
+            surfaceRenderer = finished
+        } catch {
+            // Avoid a retry/wake loop on an unsupported adapter. An
+            // explicit synchronous capture can still retry the build.
+            surfaceBuildFailed = true
+            Diagnostic.emit(.shader, .degraded, .gpuUncapturedError,
+                            message: "Native surface shader compilation failed: \(error)")
+        }
+        surfaceBuild = nil
+        return true
+    }
+
+    internal func acquireSurfaceRenderer(_ draws: [SurfaceDraw], pixelFormat: MTLPixelFormat,
+                                         synchronous: Bool = false) -> SurfaceRenderer? {
+        let wake = renderEngine.layersPool.elementShaderWake
+        let sync = synchronous || renderEngine.layersPool.syncElementShaders || wake == nil
+        if sync && !draws.isEmpty { surfaceBuild?.waitForBuild() }
+        pollSurfaceBuild()
+        // Even when this frame has no draws, an existing renderer needs
+        // prepare([]) to release the previous producer's imported planes.
+        if surfaceRenderer != nil || draws.isEmpty { return surfaceRenderer }
+        if sync {
+            surfaceRenderer = try? SurfaceRenderer(device: device, pixelFormat: pixelFormat,
+                                                   extraFormats: renderEngine.extraFormats)
+        } else if let wake {
+            buildSurfaces(draws, pixelFormat: pixelFormat) { [weak wake] in wake?.wake() }
         }
         return surfaceRenderer
+    }
+
+    func importCompositorSurface(_ surface: NativeSurface, format: MTLPixelFormat,
+                                 commandBuffer: MTLCommandBuffer) throws -> ImportedSurface? {
+        // The compositor may be the only consumer. Join a pending async
+        // build before mounting a synchronous renderer for an immediate read.
+        surfaceBuild?.waitForBuild()
+        pollSurfaceBuild()
+        if surfaceRenderer == nil {
+            surfaceRenderer = try SurfaceRenderer(device: device, pixelFormat: format,
+                                                  extraFormats: renderEngine.extraFormats)
+        }
+        return try surfaceRenderer?.surfaceTexture(for: surface, commandBuffer: commandBuffer)
+    }
+
+    func ageCompositorSurfaces() {
+        // Direct imports encode their waits and retentions on this frame's
+        // command buffer. The host, not this cache, owns its commit.
+        surfaceRenderer?.noteFrameSubmitted()
+        surfaceRenderer?.pruneStale()
     }
 
     public enum RendererError: Error, CustomStringConvertible {
@@ -114,7 +241,17 @@ public final class MetalRenderer {
     }
 
     deinit {
+        renderEngine.layersPool.elementShaderCache?.compiler.shutdown()
         renderEngine.layersPool.registerTracker(nil)
+    }
+
+    /// A second presentation target borrows the original GPU's device
+    /// identity and lease but never its mutable renderer state.
+    func makeSurfaceRenderer() throws -> MetalRenderer {
+        guard let lease = attachedGpuLease, let tracker = attachedGpuTracker,
+              !lease.tracker.isLost, !tracker.isLost else { throw RendererError.metalUnavailable }
+        return try MetalRenderer(device: lease.device, commandQueue: lease.commandQueue, tracker: tracker,
+                                 ownedLease: lease, deviceKey: deviceKey)
     }
 
     public convenience init(warmed: WarmedGpuHandle) throws {
@@ -169,66 +306,80 @@ public final class MetalRenderer {
         self.attachedGpuLease = ownedLease
         self.attachedGpuTracker = tracker
 
-        let library: MTLLibrary
-        do {
-            library = try ShaderLibraryCache.load(
-                named: "legacy_rune",
-                source: Self.mslSource,
-                requiredFunction: "rune_vertex",
-                on: dev
-            )
-        } catch {
-            throw RendererError.shaderCompileFailed("\(error)")
-        }
-
-        guard let vertFn = library.makeFunction(name: "rune_vertex"),
-              let fragFn = library.makeFunction(name: "rune_fragment"),
-              let fsVertFn = library.makeFunction(name: "rune_fullscreen_vertex"),
-              let blurFragFn = library.makeFunction(name: "rune_blur_fragment"),
-              let compFragFn = library.makeFunction(name: "rune_layer_composite_fragment"),
-              let springsComputeFn = library.makeFunction(name: "rune_springs_compute") else {
-            throw RendererError.shaderCompileFailed("Missing shader entry points")
-        }
-
-        func buildPipeline(
-            vert: MTLFunction,
-            frag: MTLFunction,
-            pixelFormat: MTLPixelFormat,
-            blend: Bool = true,
-            additive: Bool = false
-        ) throws -> MTLRenderPipelineState {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vert
-            desc.fragmentFunction = frag
-            desc.colorAttachments[0].pixelFormat = pixelFormat
-            desc.colorAttachments[0].isBlendingEnabled = blend
-            if blend {
-                desc.colorAttachments[0].rgbBlendOperation = .add
-                desc.colorAttachments[0].alphaBlendOperation = .add
-                desc.colorAttachments[0].sourceRGBBlendFactor = .one
-                desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-                desc.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
-                desc.colorAttachments[0].destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
+        let prepared = try ShaderLibraryCache.makeState(
+            named: "legacy_rune", source: Self.mslSource,
+            requiredFunction: "rune_vertex", on: dev, variant: 0
+        ) { library, _ in
+            guard let vertFn = library.makeFunction(name: "rune_vertex"),
+                  let fragFn = library.makeFunction(name: "rune_fragment"),
+                  let fsVertFn = library.makeFunction(name: "rune_fullscreen_vertex"),
+                  let blurFragFn = library.makeFunction(name: "rune_blur_fragment"),
+                  let compFragFn = library.makeFunction(name: "rune_layer_composite_fragment"),
+                  let springsComputeFn = library.makeFunction(name: "rune_springs_compute") else {
+                throw RendererError.shaderCompileFailed("Missing shader entry points")
             }
-            return try dev.makeRenderPipelineState(descriptor: desc)
+
+            func buildPipeline(
+                vert: MTLFunction,
+                frag: MTLFunction,
+                pixelFormat: MTLPixelFormat,
+                blend: Bool = true,
+                additive: Bool = false
+            ) throws -> MTLRenderPipelineState {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vert
+                desc.fragmentFunction = frag
+                desc.colorAttachments[0].pixelFormat = pixelFormat
+                desc.colorAttachments[0].isBlendingEnabled = blend
+                if blend {
+                    desc.colorAttachments[0].rgbBlendOperation = .add
+                    desc.colorAttachments[0].alphaBlendOperation = .add
+                    desc.colorAttachments[0].sourceRGBBlendFactor = .one
+                    desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+                    desc.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+                    desc.colorAttachments[0].destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
+                }
+                return try dev.makeRenderPipelineState(descriptor: desc)
+            }
+
+            let pipelineLinearSRGB = try buildPipeline(vert: vertFn, frag: fragFn, pixelFormat: .bgra8Unorm_srgb)
+            let pipelineGammaSRGB = try buildPipeline(vert: vertFn, frag: fragFn, pixelFormat: .bgra8Unorm)
+            let pipelineFloatLayer = try buildPipeline(vert: vertFn, frag: fragFn, pixelFormat: .rgba16Float)
+
+            let pipelineBlur = try buildPipeline(vert: fsVertFn, frag: blurFragFn, pixelFormat: .rgba16Float, blend: false)
+
+            let pipelineCompositeLinear = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm_srgb)
+            let pipelineCompositeGamma = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm)
+            let pipelineCompositeFloat = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .rgba16Float)
+
+            let pipelineCompositeAddLinear = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm_srgb, additive: true)
+            let pipelineCompositeAddGamma = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm, additive: true)
+            let pipelineCompositeAddFloat = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .rgba16Float, additive: true)
+
+            let computeSpringsPipeline = try dev.makeComputePipelineState(function: springsComputeFn)
+            return (pipelineLinearSRGB: pipelineLinearSRGB,
+                    pipelineGammaSRGB: pipelineGammaSRGB,
+                    pipelineFloatLayer: pipelineFloatLayer,
+                    pipelineBlur: pipelineBlur,
+                    pipelineCompositeLinear: pipelineCompositeLinear,
+                    pipelineCompositeGamma: pipelineCompositeGamma,
+                    pipelineCompositeFloat: pipelineCompositeFloat,
+                    pipelineCompositeAddLinear: pipelineCompositeAddLinear,
+                    pipelineCompositeAddGamma: pipelineCompositeAddGamma,
+                    pipelineCompositeAddFloat: pipelineCompositeAddFloat,
+                    computeSpringsPipeline: computeSpringsPipeline)
         }
-
-        self.pipelineLinearSRGB = try buildPipeline(vert: vertFn, frag: fragFn, pixelFormat: .bgra8Unorm_srgb)
-        self.pipelineGammaSRGB = try buildPipeline(vert: vertFn, frag: fragFn, pixelFormat: .bgra8Unorm)
-        self.pipelineFloatLayer = try buildPipeline(vert: vertFn, frag: fragFn, pixelFormat: .rgba16Float)
-
-        self.pipelineBlur = try buildPipeline(vert: fsVertFn, frag: blurFragFn, pixelFormat: .rgba16Float, blend: false)
-
-        self.pipelineCompositeLinear = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm_srgb)
-        self.pipelineCompositeGamma = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm)
-        self.pipelineCompositeFloat = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .rgba16Float)
-
-        self.pipelineCompositeAddLinear = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm_srgb, additive: true)
-        self.pipelineCompositeAddGamma = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .bgra8Unorm, additive: true)
-        self.pipelineCompositeAddFloat = try buildPipeline(vert: fsVertFn, frag: compFragFn, pixelFormat: .rgba16Float, additive: true)
-
-
-        self.computeSpringsPipeline = try dev.makeComputePipelineState(function: springsComputeFn)
+        self.pipelineLinearSRGB = prepared.pipelineLinearSRGB
+        self.pipelineGammaSRGB = prepared.pipelineGammaSRGB
+        self.pipelineFloatLayer = prepared.pipelineFloatLayer
+        self.pipelineBlur = prepared.pipelineBlur
+        self.pipelineCompositeLinear = prepared.pipelineCompositeLinear
+        self.pipelineCompositeGamma = prepared.pipelineCompositeGamma
+        self.pipelineCompositeFloat = prepared.pipelineCompositeFloat
+        self.pipelineCompositeAddLinear = prepared.pipelineCompositeAddLinear
+        self.pipelineCompositeAddGamma = prepared.pipelineCompositeAddGamma
+        self.pipelineCompositeAddFloat = prepared.pipelineCompositeAddFloat
+        self.computeSpringsPipeline = prepared.computeSpringsPipeline
 
         let sampDesc = MTLSamplerDescriptor()
         sampDesc.minFilter = .linear
@@ -238,6 +389,7 @@ public final class MetalRenderer {
         self.samplerLinear = dev.makeSamplerState(descriptor: sampDesc)!
         self.renderEngine = try RenderFrameEngine(device: dev, gpuLoss: tracker)
         self.renderEngine.layersPool.drawingQueue = queue
+        attachImageWriter(to: tracker)
     }
 
     /// Hot-reloads a named Metal shader (`"shader"`, `"layer_blur"`, `"backdrop_blur"`,
@@ -249,7 +401,7 @@ public final class MetalRenderer {
         case "legacy_rune":
             ShaderSourceRegistry.shared.setOverride(named: name, source: source)
             ShaderLibraryCache.invalidate(device: device, named: name)
-            let lib = try device.makeLibrary(source: source, options: nil)
+            let lib = try MetalShaderVersion.makeLibrary(source: source, on: device)
             guard let vertFn = lib.makeFunction(name: "rune_vertex"),
                   let fragFn = lib.makeFunction(name: "rune_fragment"),
                   let fsVertFn = lib.makeFunction(name: "rune_fullscreen_vertex"),
@@ -297,6 +449,7 @@ public final class MetalRenderer {
             pipelineCompositeAddGamma = pAddGam
             pipelineCompositeAddFloat = pAddFlt
             computeSpringsPipeline = pCompute
+            packedReferencePipelines.removeAll()
 
         case "video":
             ShaderSourceRegistry.shared.setOverride(named: name, source: source)
@@ -356,6 +509,7 @@ public final class MetalRenderer {
         guard let cmdBuf = commandQueue.makeCommandBuffer() else { throw RendererError.metalUnavailable }
 
         try encodeMainPass(scene: scene, surfaces: surfaces, into: targetTex, commandBuffer: cmdBuf)
+        resolveGpuTimer(cmdBuf)
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
         if let error = cmdBuf.error { throw error }
@@ -368,36 +522,8 @@ public final class MetalRenderer {
             from: MTLRegionMake2D(0, 0, w, h),
             mipmapLevel: 0
         )
-        var rgba = Array<UInt8>(repeating: 0, count: w * h * 4)
-        for i in stride(from: 0, to: bgra.count, by: 4) {
-            let b = bgra[i]
-            let g = bgra[i + 1]
-            let r = bgra[i + 2]
-            let a = bgra[i + 3]
-            // Unpremultiply if partially transparent so straight RGBA matches `RuneRef`
-            if a > 0 && a < 255 {
-                let af = Float(a) / 255.0
-                if scene.srgbBlend {
-                    rgba[i] = UInt8(min(255.0, (Float(r) / af).rounded()))
-                    rgba[i + 1] = UInt8(min(255.0, (Float(g) / af).rounded()))
-                    rgba[i + 2] = UInt8(min(255.0, (Float(b) / af).rounded()))
-                } else {
-                    let lr = min(1.0, RefShader.srgbToLinear(Float(r) / 255.0) / af)
-                    let lg = min(1.0, RefShader.srgbToLinear(Float(g) / 255.0) / af)
-                    let lb = min(1.0, RefShader.srgbToLinear(Float(b) / 255.0) / af)
-                    rgba[i] = UInt8((RefShader.linearToSRGB(lr) * 255.0).rounded())
-                    rgba[i + 1] = UInt8((RefShader.linearToSRGB(lg) * 255.0).rounded())
-                    rgba[i + 2] = UInt8((RefShader.linearToSRGB(lb) * 255.0).rounded())
-                }
-                rgba[i + 3] = a
-            } else {
-                rgba[i] = r
-                rgba[i + 1] = g
-                rgba[i + 2] = b
-                rgba[i + 3] = a
-            }
-        }
-        return Frame(width: w, height: h, rgba: rgba)
+        SurfaceAlpha.premulToStraightRGBA(&bgra, bgra: true, srgbTarget: !scene.srgbBlend)
+        return Frame(width: w, height: h, rgba: bgra)
     }
 
     /// Renders `scene` directly into a `CAMetalDrawable` for 60/120Hz native window presentation.
@@ -447,6 +573,7 @@ public final class MetalRenderer {
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
         desc.usage = [.shaderRead]
+        desc.storageMode = MetalSharedTexturePolicy.cpuWritableSampledStorage(on: device)
         guard let texture = device.makeTexture(descriptor: desc) else {
             throw RendererError.textureAllocationFailed(resource: resource, width: width, height: height)
         }
@@ -505,6 +632,7 @@ public final class MetalRenderer {
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        renderEngine.frameDraws.addPass()
         enc.setRenderPipelineState(pipelineBlur)
         var vp = viewport
         var u = BlurUniforms(
@@ -514,6 +642,7 @@ public final class MetalRenderer {
         enc.setVertexBytes(&vp, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
         enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
         enc.setFragmentTexture(source, index: 0)
+        renderEngine.frameDraws.addDraws()
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         enc.endEncoding()
     }
@@ -552,8 +681,51 @@ public final class MetalRenderer {
         Result { try encode(scene: scene, surfaces: surfaces, into: target, commandBuffer: commandBuffer) }
     }
 
+    private func packedReferencePipelines(for format: MTLPixelFormat) throws -> PackedReferencePipelines? {
+        guard format.compactWideColor != nil else { return nil }
+        if let existing = packedReferencePipelines[format] { return existing }
+        let library = try ShaderLibraryCache.load(
+            named: "legacy_rune", source: Self.mslSource, requiredFunction: "rune_vertex", on: device
+        )
+        guard let vertex = library.makeFunction(name: "rune_vertex"),
+              let fragment = library.makeFunction(name: "rune_fragment"),
+              let quad = library.makeFunction(name: "rune_fullscreen_vertex"),
+              let composite = library.makeFunction(name: "rune_layer_composite_fragment") else {
+            throw RendererError.shaderCompileFailed("Missing compact reference shader entry points")
+        }
+        let states = try PackedReferencePipelines(
+            paint: RenderFrameEngine.makePipeline(device: device, vert: vertex, frag: fragment, format: format, additive: false),
+            composite: RenderFrameEngine.makePipeline(device: device, vert: quad, frag: composite, format: format, additive: false),
+            additive: RenderFrameEngine.makePipeline(device: device, vert: quad, frag: composite, format: format, additive: true)
+        )
+        packedReferencePipelines[format] = states
+        return states
+    }
+
+    private func ensureExtendedReferencePipeline(_ format: MTLPixelFormat) throws {
+        guard extendedReferencePipelines[format] == nil else { return }
+        let library = try ShaderLibraryCache.load(
+            named: "legacy_extended", source: Self.extendedReferenceMSL, requiredFunction: "rune_fragment", on: device
+        )
+        guard let vertex = library.makeFunction(name: "rune_vertex"), let fragment = library.makeFunction(name: "rune_fragment") else {
+            throw RendererError.shaderCompileFailed("Missing extended reference shader entry points")
+        }
+        extendedReferencePipelines[format] = try RenderFrameEngine.makePipeline(
+            device: device, vert: vertex, frag: fragment, format: format, additive: false
+        )
+    }
+
     private func encodeMainPass(scene: RefScene, surfaces: [SurfaceDraw] = [], into target: MTLTexture, commandBuffer: MTLCommandBuffer) throws {
         try uploadAtlases(scene)
+        let packed = try packedReferencePipelines(for: target.pixelFormat)
+        let extended = scene.primitives.contains {
+            $0.boxSlant != 0 || ($0.kind == .multiGradient && $0.params.z < 0)
+                || ($0.kind == .dashedRing && $0.uv.w > 0.5) || ($0.kind == .image && ($0.params.z != 0 || $0.params.w > 1))
+        }
+        if extended {
+            try ensureExtendedReferencePipeline(target.pixelFormat)
+            try ensureExtendedReferencePipeline(.rgba16Float)
+        }
 
         let w = scene.width
         let h = scene.height
@@ -567,13 +739,13 @@ public final class MetalRenderer {
         )
 
         var activeSurfRenderer: SurfaceRenderer? = nil
+        if surfaces.isEmpty, let sr = surfaceRenderer, sr.hasPreparedSurfaces {
+            try sr.prepare(draws: [], viewport: (UInt32(w), UInt32(h)), commandBuffer: commandBuffer).get()
+        }
         if !surfaces.isEmpty {
-            if surfaceRenderer == nil {
-                surfaceRenderer = try? SurfaceRenderer(device: device, pixelFormat: target.pixelFormat)
-            }
-            if let sr = surfaceRenderer {
+            if let sr = acquireSurfaceRenderer(surfaces, pixelFormat: target.pixelFormat, synchronous: true) {
                 sr.srgbBlend = scene.srgbBlend
-                try sr.prepare(draws: surfaces, viewport: (UInt32(w), UInt32(h))).get()
+                try sr.prepare(draws: surfaces, viewport: (UInt32(w), UInt32(h)), commandBuffer: commandBuffer).get()
                 if !sr.isEmpty {
                     activeSurfRenderer = sr
                 }
@@ -598,13 +770,20 @@ public final class MetalRenderer {
             pass.colorAttachments[0].storeAction = .store
             pass.colorAttachments[0].clearColor = level.clearColor
             if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                renderEngine.frameDraws.addPass()
                 let pipe: MTLRenderPipelineState
                 switch level.texture.pixelFormat {
                 case .bgra8Unorm: pipe = pipelineGammaSRGB
                 case .rgba16Float: pipe = pipelineFloatLayer
-                default: pipe = pipelineLinearSRGB
+                default: pipe = packed?.paint ?? pipelineLinearSRGB
                 }
-                enc.setRenderPipelineState(pipe)
+                if extended, let special = extendedReferencePipelines[level.texture.pixelFormat] {
+                    enc.setRenderPipelineState(special)
+                    var encoded: UInt32 = scene.srgbBlend ? 1 : 0
+                    enc.setFragmentBytes(&encoded, length: MemoryLayout<UInt32>.stride, index: 1)
+                } else {
+                    enc.setRenderPipelineState(pipe)
+                }
                 if !level.pending.isEmpty {
                     var vp = viewport
                     let byteLen = level.pending.count * MemoryLayout<Primitive>.stride
@@ -620,6 +799,7 @@ public final class MetalRenderer {
                             guard end > start else { return }
                             enc.setFragmentTexture(referenceGlyphPages[glyphPage].texture, index: 0)
                             enc.setFragmentTexture(referenceImagePages[imagePage].texture, index: 1)
+                            renderEngine.frameDraws.addDraws()
                             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
                                                instanceCount: end - start, baseInstance: start)
                         }
@@ -662,6 +842,7 @@ public final class MetalRenderer {
             pass.colorAttachments[0].loadAction = .load
             pass.colorAttachments[0].storeAction = .store
             if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                renderEngine.frameDraws.addPass()
                 while surfaceCursor < total && sr.beforeInstance(at: surfaceCursor) <= primIndex {
                     sr.draw(encoder: enc, index: surfaceCursor, pixelFormat: tex.pixelFormat)
                     surfaceCursor += 1
@@ -703,11 +884,44 @@ public final class MetalRenderer {
                 }
                 let dstTex = stack[stack.count - 1].texture
                 let isAdd = lp.params.z >= 0.5
+                // Reference scenes keep one viewport-sized source. The
+                // projected compositor performs the homogeneous transform
+                // and inverse sampling with a transparent texture border.
+                if let transform = lp.layerTransform {
+                    let clip = SIMD4(lp.clip.x, lp.clip.y, lp.clip.x + lp.clip.z, lp.clip.y + lp.clip.w)
+                    var marker = RenderInstance.beginLayer(bounds: lp.rect, clip: clip, spec: LayerSpec(opacity: lp.params.x))
+                    marker = marker.perspective(transform.rows.map(Float.init))
+                    guard var u = ProjectedLayerUniforms(
+                        instance: marker, source: SIMD4(0, 0, viewport.x, viewport.y), contentSize: viewport, hole: .zero
+                    ) else { continue }
+                    let pipeline = try renderEngine.layerEffectPipeline(
+                        format: dstTex.pixelFormat, mode: isAdd ? .plusLighter : .normal
+                    )
+                    let pass = MTLRenderPassDescriptor()
+                    pass.colorAttachments[0].texture = dstTex
+                    pass.colorAttachments[0].loadAction = .load
+                    pass.colorAttachments[0].storeAction = .store
+                    if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                        renderEngine.frameDraws.addPass()
+                        var g = RenderGlobals(viewport: viewport)
+                        enc.setRenderPipelineState(pipeline)
+                        u.bind(enc)
+                        enc.setVertexBytes(&g, length: MemoryLayout<RenderGlobals>.stride, index: 1)
+                        enc.setFragmentBytes(&g, length: MemoryLayout<RenderGlobals>.stride, index: 1)
+                        enc.setFragmentTexture(srcTex, index: 1)
+                        renderEngine.frameDraws.addDraws()
+                        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        enc.endEncoding()
+                    }
+                    continue
+                }
                 let compPipe: MTLRenderPipelineState
                 switch dstTex.pixelFormat {
                 case .bgra8Unorm: compPipe = isAdd ? pipelineCompositeAddGamma : pipelineCompositeGamma
                 case .rgba16Float: compPipe = isAdd ? pipelineCompositeAddFloat : pipelineCompositeFloat
-                default: compPipe = isAdd ? pipelineCompositeAddLinear : pipelineCompositeLinear
+                default:
+                    compPipe = isAdd ? (packed?.additive ?? pipelineCompositeAddLinear)
+                                     : (packed?.composite ?? pipelineCompositeLinear)
                 }
 
                 let pass = MTLRenderPassDescriptor()
@@ -715,6 +929,7 @@ public final class MetalRenderer {
                 pass.colorAttachments[0].loadAction = .load
                 pass.colorAttachments[0].storeAction = .store
                 if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                    renderEngine.frameDraws.addPass()
                     enc.setRenderPipelineState(compPipe)
                     var vp = viewport
                     var u = LayerCompositeUniforms(
@@ -728,6 +943,7 @@ public final class MetalRenderer {
                     enc.setFragmentBytes(&u, length: MemoryLayout<LayerCompositeUniforms>.stride, index: 0)
                     enc.setFragmentTexture(srcTex, index: 0)
                     enc.setFragmentSamplerState(samplerLinear, index: 0)
+                    renderEngine.frameDraws.addDraws()
                     enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                     enc.endEncoding()
                 }
@@ -741,7 +957,7 @@ public final class MetalRenderer {
                                               params: SIMD4(prim.params.x, KIND_BACKDROP_BLUR, 0, prim.params.w),
                                               clip: SIMD4(prim.clip.x, prim.clip.y, prim.clip.x + prim.clip.z, prim.clip.y + prim.clip.w))
                 var globals = RenderGlobals(viewport: viewport)
-                renderEngine.backdropBlur.encode(device: device, commandBuffer: commandBuffer, source: texture,
+                try renderEngine.requireBackdropBlur().encode(device: device, commandBuffer: commandBuffer, source: texture,
                                                  target: texture, targetFormat: texture.pixelFormat,
                                                  instance: instance, originOffset: .zero) { encoder in
                     encoder.setVertexBytes(&instance, length: MemoryLayout<RenderInstance>.stride, index: 0)
@@ -761,7 +977,124 @@ public final class MetalRenderer {
 
     // MARK: - Metal Shading Language (MSL) Uber-Shader matching `RefShader` 1:1
 
-    internal static let mslSource = """
+    internal static let mslSource = referenceSource(extended: false)
+    internal static let extendedReferenceMSL = referenceSource(extended: true)
+
+    private static func referenceSource(extended: Bool) -> String {
+        let helpers = extended ? RenderShaders.extendedColorMSL + RenderShaders.slantedMSL(distance: "sd_box") + RenderShaders.decorationLineMSL : ""
+        let gradientStop = extended ? """
+         else if (kind == 11 && prim.params.z < 0.0) {
+                float lean = prim.uv.z == 0.0 ? prim.uv.w : 0.0;
+                float outerCoverage = box_cov(sd_slanted(localP, halfSize, prim.radii, lean));
+                if (outerCoverage <= 0.0) return float4(0.0);
+                float2 local = localP + halfSize - prim.uv.xy;
+                float t;
+                if (prim.uv.z > 0.0) {
+                    t = length(local / max(prim.uv.zw, float2(1e-6)));
+                } else if (prim.uv.z < 0.0) {
+                    float horizontal = local.x < 0.0 ? -1.57079633 : 1.57079633;
+                    float angle = local.y == 0.0 ? (local.x == 0.0 ? 0.0 : horizontal) : atan2(local.x, -local.y);
+                    float turn = (angle - prim.uv.w) * 0.159154943;
+                    t = turn - floor(turn);
+                } else {
+                    t = 0.5 + dot(localP, prim.uv.xy);
+                }
+                bool clipStart = prim.params.x >= 1.5, clipEnd = prim.params.w >= 1.5;
+                float lo = clipStart ? prim.params.x - 2.0 : prim.params.x;
+                float hi = clipEnd ? prim.params.w - 2.0 : prim.params.w;
+                if ((clipStart && t < lo) || (clipEnd && t >= hi)) return float4(0.0);
+                float u = hi <= lo + 1e-6 ? (t >= lo ? 1.0 : 0.0) : clamp((t - lo) / (hi - lo), 0.0, 1.0);
+                outPremul = mix(prim.fill, prim.border, u) * outerCoverage;
+            }
+        """ : ""
+        let styledLine = extended ? """
+         else if (kind == 10 && prim.uv.w > 0.5) {
+                float a = prim.fill.w * deco_line_cov(localP + halfSize, prim.rect.zw, prim.params.x, prim.uv);
+                outPremul = float4(prim.fill.rgb * a, a);
+            }
+        """ : ""
+        let imageArgs = extended ? ", uint flags, uint encoded" : ""
+        let imageFlags = extended ? ", flags, encoded" : ""
+        let sampleArgs = extended ? ", int wrap, float2 point" : ""
+        let imageCall = extended ? ", uint(max(prim.params.z, 0.0)), encoded, int(max(prim.params.w, 0.0) + 0.5), localP + halfSize + prim.rect.xy" : ""
+        let imageMask = extended ? """
+
+                uint flags = uint(max(prim.params.z, 0.0));
+                if ((flags & 2u) != 0u) tex = float4(tex.a);
+                else if ((flags & 64u) != 0u) {
+                    if (encoded != 0u) {
+                        tex.rgb = max(float3(tex.a) - tex.rgb, float3(0.0));
+                    } else if (tex.a > 0.0) {
+                        float3 x = saturate(tex.rgb / tex.a);
+                        float3 inv = 1.0 - select(1.055 * pow(x, float3(1.0 / 2.4)) - 0.055, 12.92 * x, x <= float3(0.0031308));
+                        tex.rgb = select(pow((inv + 0.055) / 1.055, float3(2.4)), inv / 12.92, inv <= float3(0.04045)) * tex.a;
+                    }
+                }
+        """ : ""
+        let imageBounds = extended ? "wrap <= 1 && " : ""
+        let wrapIndex = extended ? """
+        static inline int wrappedIndex(int x, int n, int wrap) {
+            if (wrap == 2) return clamp(x, 0, n - 1);
+            int period = wrap == 4 ? 2 * n : n;
+            int m = x % period;
+            if (m < 0) m += period;
+            return m >= n ? period - 1 - m : m;
+        }
+
+        """ : ""
+        let imageLookup = extended ? """
+
+            bool nearest = (flags & 4u) != 0u;
+            if (wrap > 1) {
+                if (any(source.zw <= float2(0.0))) return float4(0.0);
+                int2 dim = int2(hi - lo) + int2(1);
+                float2 at = (point - source.xy) / source.zw * float2(dim);
+                if (wrap == 2) {
+                    at = clamp(at, float2(-1.0), float2(dim) + 1.0);
+                } else {
+                    float2 period = float2(dim) * (wrap == 4 ? 2.0 : 1.0);
+                    at = select(at, at - period * floor(at / period), abs(at) > float2(1048576.0));
+                }
+                float2 xy = at - (nearest ? 0.0 : 0.5);
+                int2 b = int2(floor(xy));
+                uint2 a = uint2(lo) + uint2(wrappedIndex(b.x, dim.x, wrap), wrappedIndex(b.y, dim.y, wrap));
+                if (nearest) return image_texel(atlas, a, flags, encoded);
+                uint2 z = uint2(lo) + uint2(wrappedIndex(b.x + 1, dim.x, wrap), wrappedIndex(b.y + 1, dim.y, wrap));
+                float2 weight = fract(xy);
+                return mix(mix(image_texel(atlas, a, flags, encoded), image_texel(atlas, uint2(z.x, a.y), flags, encoded), weight.x),
+                           mix(image_texel(atlas, uint2(a.x, z.y), flags, encoded), image_texel(atlas, z, flags, encoded), weight.x), weight.y);
+            }
+            if (nearest) {
+                uint2 t = uint2(clamp(floor(mix(start, end, coords)), lo, hi));
+                return image_texel(atlas, t, flags, encoded);
+            }
+        """ : ""
+        let fragmentArg = extended ? "\n    constant uint &encoded [[buffer(1)]]," : ""
+        let imageColor = extended ? """
+
+            if ((flags & 57u) != 0u) {
+                if (texel.a <= 0.0) return float4(0.0);
+                float3 c = texel.rgb;
+                if (encoded != 0u && (flags & 16u) == 0u) {
+                    c = select(pow((c + 0.055) / 1.055, float3(2.4)), c / 12.92, c <= float3(0.04045));
+                } else if (encoded == 0u && (flags & 16u) != 0u) {
+                    c = select(1.055 * pow(c, float3(1.0 / 2.4)) - 0.055, c * 12.92, c <= float3(0.0031308));
+                }
+                if ((flags & 1u) != 0u) c /= texel.a;
+                c = image_linear_srgb(c, flags);
+                if (encoded != 0u) {
+                    c = saturate(c);
+                    c = select(1.055 * pow(c, float3(1.0 / 2.4)) - 0.055, c * 12.92, c <= float3(0.0031308));
+                }
+                texel.rgb = c;
+            }
+        """ : ""
+        let extendedRect = extended ? "\n        bool lean = prim.params.x >= 0.0 && prim.uv.z == 0.0 && prim.uv.w < 0.0;\n        if (lean) dOuter = sd_slanted(localP, halfSize, prim.radii, prim.uv.x);" : ""
+        let extendedBorder = extended ? "\n            if (lean) dInner = dOuter + prim.params.x;" : ""
+        let extendedLine = extended ? "\n        outerCov = box_cov(sd_slanted(localP, halfSize, prim.radii, prim.uv.w));" : ""
+        let extendedAngle = extended ? "\n        if (prim.uv.z == 0.0) outerCov = box_cov(sd_slanted(localP, halfSize, prim.radii, prim.uv.w));" : ""
+        let angleT = extended ? "prim.uv.z == 0.0 ? saturate(0.5 + dot(localP, prim.uv.xy)) : saturate(length(rel))" : "saturate(length(rel))"
+        return """
     #include <metal_stdlib>
     using namespace metal;
 
@@ -892,34 +1225,34 @@ public final class MetalRenderer {
         return 2.0 * topLen + 3.0 * cornerLen + 2.0 * sideLen + saturate(atan2(-(p.y + sy), -(p.x + sx)) / 1.5707963268) * cornerLen;
     }
 
-    static inline float4 image_texel(texture2d<float> atlas, uint2 pixel) {
-        float4 texel = atlas.read(pixel);
+    \(helpers)static inline float4 image_texel(texture2d<float> atlas, uint2 pixel\(imageArgs)) {
+        float4 texel = atlas.read(pixel);\(imageColor)
         return float4(texel.rgb * texel.a, texel.a);
     }
 
-    static inline float4 sample_image(texture2d<float> atlas, float4 uv, float4 source, float2 coords) {
+    \(wrapIndex)static inline float4 sample_image(texture2d<float> atlas, float4 uv, float4 source, float2 coords\(imageArgs)\(sampleArgs)) {
         float2 size = float2(atlas.get_width(), atlas.get_height());
         float2 start = saturate(uv.xy) * size;
         float2 end = saturate(uv.zw) * size;
         float2 lower = min(start, end);
         float2 upper = max(start, end);
-        if (all(source.zw > source.xy)) {
+        if (\(imageBounds)all(source.zw > source.xy)) {
             lower = clamp(source.xy, float2(0), size);
             upper = clamp(source.zw, float2(0), size);
         }
         // Normalizing an integer texel edge can round it just outside its atlas slot.
         float2 lo = min(floor(lower + lower * 1.1920929e-7), size - 1.0);
-        float2 hi = clamp(ceil(upper - upper * 1.1920929e-7) - 1.0, lo, size - 1.0);
+        float2 hi = clamp(ceil(upper - upper * 1.1920929e-7) - 1.0, lo, size - 1.0);\(imageLookup)
         float2 pixel = clamp(mix(start, end, coords) - 0.5, lo, hi);
         uint2 first = uint2(floor(pixel));
         uint2 last = min(first + uint2(1), uint2(hi));
         float2 f = fract(pixel);
-        return mix(mix(image_texel(atlas, first), image_texel(atlas, uint2(last.x, first.y)), f.x),
-                   mix(image_texel(atlas, uint2(first.x, last.y)), image_texel(atlas, last), f.x), f.y);
+        return mix(mix(image_texel(atlas, first\(imageFlags)), image_texel(atlas, uint2(last.x, first.y)\(imageFlags)), f.x),
+                   mix(image_texel(atlas, uint2(first.x, last.y)\(imageFlags)), image_texel(atlas, last\(imageFlags)), f.x), f.y);
     }
 
     fragment float4 rune_fragment(
-        Varyings in [[stage_in]],
+        Varyings in [[stage_in]],\(fragmentArg)
         constant Primitive *prims [[buffer(0)]],
         texture2d<float> glyphAtlas [[texture(0)]],
         texture2d<float> imageAtlas [[texture(1)]],
@@ -953,7 +1286,7 @@ public final class MetalRenderer {
         float4 outPremul = float4(0.0);
 
         if (kind == 0) {
-            float dOuter = sd_box(localP, halfSize, prim.radii);
+            float dOuter = sd_box(localP, halfSize, prim.radii);\(extendedRect)
             float outerCov = box_cov(dOuter);
             if (outerCov <= 0.0) return float4(0.0);
             float dInner = dOuter - 10.0;
@@ -968,7 +1301,7 @@ public final class MetalRenderer {
                 float bw = prim.params.x;
                 float2 iHalf = max(float2(0.0), halfSize - bw);
                 float4 iRad = select(min(float4(0.0), prim.radii + bw), max(float4(0.0), prim.radii - bw), prim.radii >= 0.0);
-                dInner = sd_box(localP, iHalf, iRad);
+                dInner = sd_box(localP, iHalf, iRad);\(extendedBorder)
             }
             if (prim.border.w <= 0.0001) {
                 float a = prim.fill.w * outerCov;
@@ -1024,7 +1357,7 @@ public final class MetalRenderer {
             float a = prim.fill.w * outerCov * saturate(1.0 - lit);
             outPremul = float4(prim.fill.rgb * a, a);
         } else if (kind == 4) {
-            float outerCov = box_cov(sd_box(localP, halfSize, prim.radii));
+            float outerCov = box_cov(sd_box(localP, halfSize, prim.radii));\(extendedLine)
             if (outerCov <= 0.0) return float4(0.0);
             float2 dir = float2(cos(prim.params.z), sin(prim.params.z));
             float maxExt = abs(dir.x) * halfSize.x + abs(dir.y) * halfSize.y;
@@ -1094,9 +1427,9 @@ public final class MetalRenderer {
             float outerCov = box_cov(sd_box(localP, halfSize, prim.radii));
             if (outerCov <= 0.0) return float4(0.0);
             float2 uNorm = saturate((localP + halfSize) / max(prim.rect.zw, float2(1e-4)));
-            float4 tex = sample_image(imageAtlas, prim.uv, prim.border, uNorm);
+            float4 tex = sample_image(imageAtlas, prim.uv, prim.border, uNorm\(imageCall));\(imageMask)
             outPremul = tex * float4(prim.fill.rgb, 1.0) * (prim.fill.a * outerCov);
-        } else if (kind == 10) {
+        }\(styledLine) else if (kind == 10) {
             float bw = max(0.5, prim.params.x);
             float outerCov = box_cov(sd_box(localP, halfSize, prim.radii));
             if (outerCov <= 0.0) return float4(0.0);
@@ -1112,11 +1445,11 @@ public final class MetalRenderer {
             float dCov = max(min(saturate(pos + 0.5), saturate(prim.params.z - pos + 0.5)), saturate(pos - period + prim.params.z + 0.5));
             float alpha = prim.fill.w * ringCov * dCov;
             outPremul = float4(prim.fill.rgb * alpha, alpha);
-        } else if (kind == 11) {
-            float outerCov = box_cov(sd_box(localP, halfSize, prim.radii));
+        }\(gradientStop) else if (kind == 11) {
+            float outerCov = box_cov(sd_box(localP, halfSize, prim.radii));\(extendedAngle)
             if (outerCov <= 0.0) return float4(0.0);
             float2 rel = (frag - prim.uv.xy) / max(prim.uv.zw, float2(1e-3));
-            float4 col = mix(prim.fill, prim.border, saturate(length(rel)));
+            float4 col = mix(prim.fill, prim.border, \(angleT));
             float a = col.w * outerCov;
             outPremul = float4(col.rgb * a, a);
         }
@@ -1300,6 +1633,7 @@ public final class MetalRenderer {
         outputs[gid] = float4(x, y, op, 0.0);
     }
     """
+    }
 }
 #endif
 

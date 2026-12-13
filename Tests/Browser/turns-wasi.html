@@ -1,0 +1,107 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser turns, tasks and keyboard boundaries in one Swift reactor</title>
+<style>
+main{display:flex} canvas{display:block;height:40px}
+#primary{width:160px} #sibling{width:80px}
+</style>
+<main>
+    <button id="before">Before</button>
+    <div><canvas id="primary"></canvas></div>
+    <button id="middle">Middle</button>
+    <div id="panel"><canvas id="sibling"></canvas></div>
+    <button id="after">After</button>
+</main>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result');
+const host = id => document.getElementById(id);
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const lines = [], coverage = [];
+let app, index = 0;
+function check(ok, message) {
+    if (!ok) throw Error(message + ' ' + JSON.stringify({active:document.activeElement?.id, lines:lines.slice(-25), coverage}));
+}
+async function until(condition, label) {
+    const deadline = performance.now() + 5000;
+    while (!condition()) {
+        check(performance.now() < deadline, label);
+        await frame();
+    }
+}
+async function press(key, expected, target) {
+    const start = lines.length;
+    const released = new Promise(resolve => document.addEventListener('keyup', resolve, {capture:true, once:true}));
+    result.textContent = 'Press ' + key + ' ' + (++index);
+    await released;
+    await frame();
+    await frame();
+    const observed = lines.slice(start).filter(line => /^(?:focus |(?:primary|sibling) (?:backward|forward|escape)$)/.test(line));
+    check(observed.join(',') === expected, 'Expected ' + expected + ' after ' + key);
+    if (target) check(document.activeElement === host(target), 'Expected host focus on ' + target);
+}
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello','--proof','turns'], [], [
+        new OpenFile(new File([])), ConsoleStdout.lineBuffered(line => lines.push(line)), ConsoleStdout.lineBuffered(console.error),
+    ]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'), {wasi_snapshot_preview1:wasi.wasiImport});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    let selected = 0;
+    const exported = {...api,
+        rune_web_select_canvas(slot) {
+            const previous = api.rune_web_select_canvas(slot);
+            if (previous >= 0) selected = slot;
+            return previous;
+        },
+        rune_web_occluded(covered) {
+            const dirty = api.rune_web_occluded(covered);
+            coverage.push([selected, covered, dirty]);
+            return dirty;
+        },
+    };
+    app = mountRuneBrowser(host('primary'), {exports:exported}, {backend:'cpu'});
+    await app.ready;
+    await until(() => ['startup update', 'sibling drawn 1', 'background', 'received 2'].every(line => lines.includes(line)),
+        'Missing startup jobs or frame callback');
+    check(!lines.includes('sibling drawn 0'), 'The first frame preceded the startup update');
+    host('before').focus();
+    await press('Tab', 'focus first');
+    await press('Tab', 'focus second');
+    await press('Tab', 'primary forward', 'middle');
+    await press('Tab', 'focus third');
+    await press('Tab', 'sibling forward', 'after');
+    await press('Shift+Tab', 'focus third');
+    await press('Shift+Tab', 'sibling backward', 'middle');
+    await press('Shift+Tab', 'focus second');
+    await press('Shift+Tab', 'focus first');
+    await press('Shift+Tab', 'primary backward', 'before');
+    await press('Tab', 'focus first');
+    await press('Escape', 'primary escape,focus second');
+    await press('Escape', 'primary escape', 'before');
+
+    // Mutate shared state while only the second canvas is off screen.
+    host('panel').style.transform = 'translateY(200vh)';
+    await until(() => coverage.some(([slot, covered]) => slot > 0 && covered), 'No per-canvas occlusion');
+    const start = lines.length;
+    const canvas = host('primary');
+    const bounds = canvas.getBoundingClientRect();
+    for (const type of ['pointerdown','pointerup']) {
+        canvas.dispatchEvent(new PointerEvent(type, {pointerType:'mouse', pointerId:7, isPrimary:true,
+            clientX:bounds.left+25, clientY:bounds.top+20, button:0, buttons:type === 'pointerup'?0:1, bubbles:true, cancelable:true}));
+    }
+    await new Promise(resolve => setTimeout(resolve, 350));
+    check(!lines.slice(start).some(line => line.startsWith('sibling drawn ')), 'Drew while covered');
+    host('panel').style.transform = '';
+    await until(() => lines.includes('sibling drawn 2'), 'Shared state did not catch up on reveal');
+    check(coverage.some(([slot, covered, dirty]) => slot > 0 && !covered && dirty), 'Forgot pending work on reveal');
+    check(lines.includes('duplicate canvas #sibling is already mounted by a Rune island'), 'Duplicate mount error lost');
+    check(lines.includes('missing cannot mount web island #no-canvas: Missing Rune canvas'), 'DOM mount reason lost');
+    check(lines.filter(line => line.startsWith('received ')).join(',') === 'received 0,received 1,received 2',
+        'Queue violated send order or delivered after break');
+    result.textContent = 'PASS ' + JSON.stringify({keys:index, coverage, tasks:'FIFO and background', errors:2});
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { app?.dispose(); }
+</script>

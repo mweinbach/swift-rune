@@ -65,6 +65,8 @@ public enum WebVideo {
     /// resolves it against the document base URL).
     public static func validateSource(_ source: MediaSource, headers: [(name: String, value: String)]) -> Result<String, PhaseErrorMessage> {
         switch source {
+        case .stream(let stream):
+            return validateSource(url: stream.url.absoluteString, headers: headers)
         case .url(let url):
             return validateSource(url: url.absoluteString, headers: headers)
         case .file(let url):
@@ -291,7 +293,25 @@ public enum WebVideo {
         now: Double,
         pushVideo: Bool
     ) -> Bool {
-        runWebTurn(&c, validate: { validateSource(source, headers: headers) }, host: &host, now: now, pushVideo: pushVideo)
+        runWebTurn(&c, validate: {
+            let validated = validateSource(source, headers: headers)
+            guard case .success = validated, case .stream(let stream) = source else { return validated }
+            guard stream.length <= UInt64(Int.max / 4 * 3) else {
+                return .failure(PhaseErrorMessage("Media byte stream too large for the browser bridge"))
+            }
+            // The web command bridge transfers a URL string. Materialize bytes only when
+            // creating the element, avoiding additional reads for every playback tick.
+            let hint = stream.mime.prefix(while: { $0 != ";" })
+            let valid = (hint.hasPrefix("video/") || hint.hasPrefix("audio/"))
+                && hint.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "/+.-".contains($0)) }
+            let mime = valid ? String(hint) : "application/octet-stream"
+            do {
+                let bytes = try stream.readToEnd()
+                return .success("data:\(mime);base64,\(bytes.base64EncodedString())")
+            } catch {
+                return .failure(PhaseErrorMessage("Failed to read media byte stream"))
+            }
+        }, host: &host, now: now, pushVideo: pushVideo)
     }
 
     /// `runWebTurn` with a pre-built validator, so callers holding a raw URL or path string

@@ -164,37 +164,15 @@ extension RunePrint {
         /// Composites straight-alpha RGBA8 pixels onto opaque white `(255, 255, 255)` paper and
         /// emits tightly packed RGB24 bytes.
         static func rgbaToRGBOnWhite(_ rgba: [UInt8]) -> [UInt8] {
-            let pixelCount = rgba.count / 4
             var rgb: [UInt8] = []
-            rgb.reserveCapacity(pixelCount * 3)
-            rgba.withUnsafeBufferPointer { src in
-                for p in 0..<pixelCount {
-                    let base = p * 4
-                    let a = src[base + 3]
-                    if a == 255 {
-                        rgb.append(src[base])
-                        rgb.append(src[base + 1])
-                        rgb.append(src[base + 2])
-                    } else if a == 0 {
-                        rgb.append(255)
-                        rgb.append(255)
-                        rgb.append(255)
-                    } else {
-                        rgb.append(compositeOnWhite(src[base], alpha: a))
-                        rgb.append(compositeOnWhite(src[base + 1], alpha: a))
-                        rgb.append(compositeOnWhite(src[base + 2], alpha: a))
-                    }
-                }
+            rgb.reserveCapacity((rgba.count / 4) * 3)
+            for i in stride(from: 0, to: rgba.count - rgba.count % 4, by: 4) {
+                let color = PixelConversion.overWhite(SIMD4(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]))
+                rgb.append(color.x)
+                rgb.append(color.y)
+                rgb.append(color.z)
             }
             return rgb
-        }
-
-        /// `(c * a + 255 * (255 - a) + 127) / 255` in integer arithmetic.
-        @inline(__always)
-        static func compositeOnWhite(_ channel: UInt8, alpha: UInt8) -> UInt8 {
-            let a = Int(alpha)
-            let inv = 255 - a
-            return UInt8((Int(channel) * a + 255 * inv + 127) / 255)
         }
 
         /// Encodes `input` using the PDF 1.4 `/RunLengthDecode` (PackBits) filter (PDF 1.4 §3.3.4),

@@ -2455,6 +2455,8 @@ internal enum GSVGPathParser {
         func fromUnit(_ p: GPoint) -> GPoint {
             rotate(angle, GPoint(x: p.x * rx, y: p.y * ry))
         }
+        // The normalization step can overflow for extreme but finite SVG radii.
+        guard arc.isFinite else { return }
         let segments = Int(ceil(abs(arc / (2.0 * pi / 3.0))))
         let width = arc / Float(segments)
         let t = tanf(0.5 * width)

@@ -187,3 +187,21 @@ struct MermaidSVGTests {
         #expect(format(-Float.greatestFiniteMagnitude).hasPrefix("-"))
     }
 }
+
+extension MermaidSVGTests {
+    @Test func squareCapsSurviveMappingInkAndExport() throws {
+        let ink = Color(r: 0.8, g: 0.1, b: 0.2, a: 0.5)
+        let line = CanvasOp.stroke(points: [.zero, Vec2(20, 10)], closed: false, width: 2, cap: .square, color: ink)
+        var drawing = Canvas()
+        drawing.ops.append(line.mapped { Vec2($0.x + 1, $0.y + 2) })
+        let style = DiagramStyle.neutral(dark: false)
+        let scene = try #require(drawing.finish(scale: 1, paint: style))
+        let shape = try #require(scene.pieces.first?.shapes.first)
+        guard case .stroke(_, false, 2, .square, _) = shape.ops.first else {
+            Issue.record("Expected a square-capped stroke after ink flattening")
+            return
+        }
+        let svg = MermaidSVG.render(scene, paint: style, framed: false)
+        #expect(svg.contains(#"stroke-linecap="square""#))
+    }
+}

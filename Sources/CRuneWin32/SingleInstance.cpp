@@ -5,19 +5,17 @@
 #include "RuneSingleInstance.h"
 #include <algorithm>
 #include <chrono>
-#include <cstring>
+#include <optional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace {
-constexpr char magic[] = "rune-instance 2";
-constexpr char magicV3[] = "rune-instance 3";
-constexpr char legacyMagic[] = "rune-instance 1";
+constexpr DWORD answerLive = 1000;
+constexpr DWORD liveWait = 5000;
 constexpr DWORD answerWithin = 50;
 constexpr DWORD reachFor = 5000;
 constexpr DWORD handedWait = 10000;
-constexpr size_t maxBody = 1u << 20;
 
 struct Handle {
     HANDLE value;
@@ -65,9 +63,12 @@ std::wstring pipeName(const uint16_t *id, size_t idLength, DWORD session, const 
 }
 
 HANDLE createPipe(const std::wstring &name) {
+    // The listener serves one connection at a time. Enforce that limit
+    // independently of FILE_FLAG_FIRST_PIPE_INSTANCE (some compatibility
+    // layers ignore the flag on a second create).
     return CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES, 16, 65536, 0, nullptr);
+                            1, 16, 65536, 0, nullptr);
 }
 
 using Clock = std::chrono::steady_clock;
@@ -87,10 +88,11 @@ bool operation(HANDLE pipe, HANDLE event, HANDLE stop, DWORD wait, DWORD &n, Sta
     if (!start(&op, &n)) {
         if (GetLastError() != ERROR_IO_PENDING) return false;
         HANDLE events[] = {event, stop};
-        if (WaitForMultipleObjects(stop ? 2 : 1, events, FALSE, wait) != WAIT_OBJECT_0) {
+        const DWORD status = WaitForMultipleObjects(stop ? 2 : 1, events, FALSE, wait);
+        if (status != WAIT_OBJECT_0) {
             CancelIoEx(pipe, &op);
             GetOverlappedResult(pipe, &op, &n, TRUE);
-            SetLastError(ERROR_OPERATION_ABORTED);
+            SetLastError(status == WAIT_TIMEOUT ? WAIT_TIMEOUT : ERROR_OPERATION_ABORTED);
             return false;
         }
         return GetOverlappedResult(pipe, &op, &n, FALSE) != FALSE;
@@ -98,91 +100,89 @@ bool operation(HANDLE pipe, HANDLE event, HANDLE stop, DWORD wait, DWORD &n, Sta
     return true;
 }
 
-struct Listener {
+std::wstring releasedName(DWORD pid) {
+    return L"Local\\rune-instance-released-" + std::to_wstring(pid);
+}
+
+bool released(DWORD pid) {
+    Handle marker(OpenEventW(SYNCHRONIZE, FALSE, releasedName(pid).c_str()));
+    return marker.value && WaitForSingleObject(marker.value, 0) == WAIT_OBJECT_0;
+}
+
+// A quitting process can outlive its pipe. Hold this marker until process
+// exit so its replacement can distinguish release from slow shutdown.
+HANDLE releaseMarker() {
+    static Handle marker(CreateEventW(nullptr, TRUE, FALSE, releasedName(GetCurrentProcessId()).c_str()));
+    return marker.value;
+}
+} // namespace
+
+struct RuneInstancePipe {
     Handle pipe;
     Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     Handle thread;
     DWORD threadId = 0;
-    RuneInstanceQuitting quitting;
-    RuneInstanceReceive receive;
-    Listener(HANDLE pipe, RuneInstanceQuitting quitting, RuneInstanceReceive receive)
-        : pipe(pipe), quitting(quitting), receive(receive) {}
+    RuneInstanceServe serve;
+    RuneInstancePipe(HANDLE pipe, RuneInstanceServe serve) : pipe(pipe), serve(serve) {}
 };
-SRWLOCK ownerLock = SRWLOCK_INIT;
-std::shared_ptr<Listener> owner;
 
-bool readMessage(Listener &server, std::vector<uint8_t> &message, size_t &start, size_t &length, bool &answers,
-                 int32_t &version) {
-    BYTE buf[4096];
-    for (;;) {
-        if (message.size() >= sizeof(magic)) {
-            // v3 (byte-safe TLV) and v2 (NUL-separated UTF-8) share the 16-byte magic and u32 length.
-            const bool v3 = std::memcmp(message.data(), magicV3, sizeof(magicV3)) == 0;
-            answers = v3 || std::memcmp(message.data(), magic, sizeof(magic)) == 0;
-            if (!answers && std::memcmp(message.data(), legacyMagic, sizeof(legacyMagic)) != 0) return false;
-            version = v3 ? 3 : (answers ? 2 : 1);
-            start = sizeof(magic) + (answers ? sizeof(uint32_t) : 0);
-            if (answers && message.size() >= start) {
-                uint32_t len;
-                std::memcpy(&len, message.data() + sizeof(magic), sizeof(len));
-                length = len; // Windows targets are little-endian.
-                if (length > maxBody) return false;
-                if (message.size() >= start + length) break;
-            }
-        }
-        DWORD got;
-        bool ok = operation(server.pipe.value, server.event.value, server.stop.value, INFINITE, got,
-                            [&](OVERLAPPED *o, DWORD *n) { return ReadFile(server.pipe.value, buf, sizeof(buf), n, o); });
-        if (!ok || got == 0) {
-            if (answers || !start || (GetLastError() != ERROR_BROKEN_PIPE && GetLastError() != ERROR_NO_DATA)) return false;
-            length = message.size() - start;
-            break;
-        }
-        message.insert(message.end(), buf, buf + got);
-        if (message.size() > sizeof(magic) + sizeof(uint32_t) + maxBody) return false;
-    }
-    // v3 bodies carry raw OS strings; Swift validates their TLV records.
-    return length <= maxBody && (version == 3 || length == 0 || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-        reinterpret_cast<const char *>(message.data() + start), static_cast<int>(length), nullptr, 0) > 0);
+extern "C" int32_t rune_win_instance_stopped(RuneInstancePipe *server) {
+    return WaitForSingleObject(server->stop.value, 0) != WAIT_TIMEOUT;
 }
 
+extern "C" int32_t rune_win_instance_connect(RuneInstancePipe *server) {
+    if (rune_win_instance_stopped(server)) return 0;
+    DWORD n = 0;
+    if (operation(server->pipe.value, server->event.value, server->stop.value, INFINITE, n,
+        [&](OVERLAPPED *o, DWORD *) { return ConnectNamedPipe(server->pipe.value, o); })) return 1;
+    // A v1 client can write and close before the listener runs. It still
+    // has readable data and needs a DisconnectNamedPipe before reuse.
+    DWORD error = GetLastError();
+    return error == ERROR_PIPE_CONNECTED || error == ERROR_NO_DATA;
+}
+
+extern "C" void rune_win_instance_disconnect(RuneInstancePipe *server) {
+    DisconnectNamedPipe(server->pipe.value);
+}
+
+extern "C" uint32_t rune_win_instance_io(RuneInstancePipe *server, uint8_t *buffer, uint32_t length,
+                                         int32_t writing, uint32_t wait, int32_t cancellable, uint32_t *processed) {
+    *processed = 0;
+    if (!wait) return WAIT_TIMEOUT;
+    if (cancellable && rune_win_instance_stopped(server)) return ERROR_OPERATION_ABORTED;
+    DWORD transferred = 0;
+    bool ok = operation(server->pipe.value, server->event.value, cancellable ? server->stop.value : nullptr,
+                        wait, transferred, [&](OVERLAPPED *o, DWORD *count) {
+        return writing ? WriteFile(server->pipe.value, buffer, length, count, o)
+                       : ReadFile(server->pipe.value, buffer, length, count, o);
+    });
+    if (!ok) return GetLastError();
+    *processed = transferred;
+    return ERROR_SUCCESS;
+}
+
+namespace {
+SRWLOCK ownerLock = SRWLOCK_INIT;
+std::shared_ptr<RuneInstancePipe> owner;
+
 DWORD WINAPI serve(void *arg) {
-    std::unique_ptr<std::shared_ptr<Listener>> held(static_cast<std::shared_ptr<Listener> *>(arg));
-    Listener &server = **held;
-    while (WaitForSingleObject(server.stop.value, 0) == WAIT_TIMEOUT) {
-        DWORD n;
-        bool connected = operation(server.pipe.value, server.event.value, server.stop.value, INFINITE, n,
-            [&](OVERLAPPED *o, DWORD *) { return ConnectNamedPipe(server.pipe.value, o); });
-        if (connected || GetLastError() == ERROR_PIPE_CONNECTED) {
-            std::vector<uint8_t> message;
-            size_t start = 0, length = 0;
-            bool answers = false;
-            int32_t version = 0;
-            if (readMessage(server, message, start, length, answers, version)) {
-                bool quitting = server.quitting() != 0;
-                if (answers) {
-                    BYTE reply = quitting ? 'Q' : 'A';
-                    if (operation(server.pipe.value, server.event.value, server.stop.value, INFINITE, n,
-                        [&](OVERLAPPED *o, DWORD *num) { return WriteFile(server.pipe.value, &reply, 1, num, o); })) {
-                        // Disconnect drops unread bytes. The sender chooses its own deadline.
-                        FlushFileBuffers(server.pipe.value);
-                    }
-                }
-                if (!answers || !quitting) server.receive(message.data() + start, static_cast<uint32_t>(length), version);
-            }
-        }
-        DisconnectNamedPipe(server.pipe.value);
-    }
+    std::unique_ptr<std::shared_ptr<RuneInstancePipe>> held(static_cast<std::shared_ptr<RuneInstancePipe> *>(arg));
+    RuneInstancePipe &server = **held;
+    server.serve(&server);
+    CloseHandle(server.pipe.value);
+    server.pipe.value = nullptr;
+    if (auto marker = releaseMarker()) SetEvent(marker);
     return 0;
 }
 
-void listen(HANDLE pipe, RuneInstanceQuitting quitting, RuneInstanceReceive receive) {
-    auto next = std::make_shared<Listener>(pipe, quitting, receive);
+void listen(HANDLE pipe, RuneInstanceServe callback) {
+    auto next = std::make_shared<RuneInstancePipe>(pipe, callback);
     if (!next->event.value || !next->stop.value) return;
     AcquireSRWLockExclusive(&ownerLock);
     if (!owner) {
-        auto argument = std::unique_ptr<std::shared_ptr<Listener>>(new std::shared_ptr<Listener>(next));
+        if (auto marker = releaseMarker()) ResetEvent(marker);
+        auto argument = std::make_unique<std::shared_ptr<RuneInstancePipe>>(next);
         next->thread.value = CreateThread(nullptr, 0, serve, argument.get(), 0, &next->threadId);
         if (next->thread.value) {
             argument.release();
@@ -192,12 +192,12 @@ void listen(HANDLE pipe, RuneInstanceQuitting quitting, RuneInstanceReceive rece
     ReleaseSRWLockExclusive(&ownerLock);
 }
 
-enum class Sent { delivered, quitting, gone, nobody };
+enum class Sent { delivered, quitting, gone, nobody, busy };
 
 Sent send(const std::wstring &name, const std::vector<unsigned char> &sid, DWORD session,
-          const uint8_t *message, DWORD length, ULONG &pid) {
+          const uint8_t *message, DWORD length, ULONG &pid, DWORD within, RuneInstanceMark mark) {
     if (!length) return Sent::nobody;
-    const auto deadline = Clock::now() + std::chrono::milliseconds(answerWithin);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(within);
     Handle pipe;
     for (;;) {
         pipe.value = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -206,28 +206,60 @@ Sent send(const std::wstring &name, const std::vector<unsigned char> &sid, DWORD
         DWORD err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND) return Sent::gone;
         DWORD remaining = timeLeft(deadline);
-        if (err != ERROR_PIPE_BUSY || !remaining) return Sent::nobody;
-        if (!WaitNamedPipeW(name.c_str(), remaining)) {
-            return GetLastError() == ERROR_FILE_NOT_FOUND ? Sent::gone : Sent::nobody;
-        }
+        if (err != ERROR_PIPE_BUSY) return Sent::nobody;
+        if (!remaining) return Sent::busy;
+        WaitNamedPipeW(name.c_str(), remaining);
     }
     DWORD remoteSession;
     if (!GetNamedPipeServerProcessId(pipe.value, &pid) ||
         !ProcessIdToSessionId(pid, &remoteSession) || remoteSession != session) return Sent::nobody;
-    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
     std::vector<unsigned char> remoteSID;
     if (!process.value || !userSID(process.value, remoteSID) || remoteSID != sid) return Sent::nobody;
     AllowSetForegroundWindow(pid);
+    if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return Sent::nobody;
+    DWORD exitCode = 0;
+    if (!GetExitCodeProcess(process.value, &exitCode) || exitCode != STILL_ACTIVE) return Sent::quitting;
     Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!event.value) return Sent::nobody;
     DWORD n;
-    if (!operation(pipe.value, event.value, nullptr, timeLeft(deadline), n,
-        [&](OVERLAPPED *o, DWORD *num) { return WriteFile(pipe.value, message, length, num, o); }) || n != length) return Sent::nobody;
     BYTE reply = 0;
-    if (!operation(pipe.value, event.value, nullptr, timeLeft(deadline), n,
-        [&](OVERLAPPED *o, DWORD *num) { return ReadFile(pipe.value, &reply, 1, num, o); }) || n != 1) return Sent::nobody;
-    if (reply == 'A') return Sent::delivered;
-    return reply == 'Q' ? Sent::quitting : Sent::nobody;
+    bool sent = operation(pipe.value, event.value, nullptr, timeLeft(deadline), n,
+        [&](OVERLAPPED *o, DWORD *num) { return WriteFile(pipe.value, message, length, num, o); }) && n == length;
+    if (sent && mark) mark("instance.sent");
+    bool answered = sent && operation(pipe.value, event.value, nullptr, timeLeft(deadline), n,
+        [&](OVERLAPPED *o, DWORD *num) { return ReadFile(pipe.value, &reply, 1, num, o); }) && n == 1;
+    if (mark) mark("instance.answered");
+    if (answered && reply == 'A') return Sent::delivered;
+    if (answered && reply == 'Q') return Sent::quitting;
+    return Sent::busy;
+}
+
+enum class Free { claimed, held, ask };
+
+// Don't ask the same quitting owner again. Keep trying to claim the name,
+// then ask the winner if a different launch got it first.
+Free waitFree(const std::wstring &name, DWORD pid, RuneInstanceServe callback) {
+    const auto until = Clock::now() + std::chrono::milliseconds(handedWait);
+    Handle process(OpenProcess(SYNCHRONIZE, FALSE, pid));
+    auto ended = [&] { return !process.value || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT; };
+    std::optional<Clock::time_point> gone;
+    while (Clock::now() < until) {
+        HANDLE pipe = createPipe(name);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            if (process.value && !released(pid)) WaitForSingleObject(process.value, timeLeft(until));
+            listen(pipe, callback);
+            return Free::claimed;
+        }
+        const DWORD error = GetLastError();
+        if ((error != ERROR_ACCESS_DENIED && error != ERROR_PIPE_BUSY) || released(pid)) return Free::ask;
+        if (ended()) {
+            if (!gone) gone = Clock::now();
+            if (Clock::now() - *gone > std::chrono::milliseconds(answerWithin)) return Free::ask;
+        }
+        Sleep(1);
+    }
+    return ended() ? Free::ask : Free::held;
 }
 } // namespace
 
@@ -236,37 +268,55 @@ extern "C" int32_t rune_win_instance_process_alive(uint32_t pid) {
     return process.value && WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT;
 }
 
+extern "C" void rune_win_instance_wait(uint32_t pid, int32_t claiming) {
+    Handle process(OpenProcess(SYNCHRONIZE, FALSE, pid));
+    if (!process.value) return;
+    const auto until = Clock::now() + std::chrono::milliseconds(claiming ? 1000 : handedWait);
+    do {
+        const DWORD left = timeLeft(until);
+        if (WaitForSingleObject(process.value, claiming ? std::min<DWORD>(left, 2) : left) != WAIT_TIMEOUT ||
+            (claiming && released(pid))) break;
+    } while (Clock::now() < until);
+}
+
 extern "C" int32_t rune_win_instance_claim(const uint16_t *id, size_t idLength, const uint8_t *message, uint32_t length,
-                                            uint32_t handedPid, RuneInstanceQuitting quitting, RuneInstanceReceive receive) {
+                                            uint32_t handedPid, int32_t relaunching, RuneInstanceServe callback,
+                                            RuneInstanceMark mark) {
     DWORD session;
     std::vector<unsigned char> sid;
-    if ((!id && idLength) || (!message && length) || !quitting || !receive || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+    if ((!id && idLength) || (!message && length) || !callback || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
         !userSID(GetCurrentProcess(), sid)) return 1;
-    auto waitHanded = Clock::now() + std::chrono::milliseconds(handedWait);
+    const auto waitHanded = Clock::now() + std::chrono::milliseconds(handedWait);
     for (int generation = 0; generation < 8; ++generation) {
         std::wstring name = pipeName(id, idLength, session, sid, generation);
         const auto deadline = Clock::now() + std::chrono::milliseconds(reachFor);
+        std::optional<Clock::time_point> slow;
         for (;;) {
             HANDLE pipe = createPipe(name);
             if (pipe != INVALID_HANDLE_VALUE) {
-                listen(pipe, quitting, receive);
+                listen(pipe, callback);
                 return 1;
             }
-            if (GetLastError() != ERROR_ACCESS_DENIED) return 1;
-            if (handedPid && Clock::now() < waitHanded && rune_win_instance_process_alive(handedPid)) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_ACCESS_DENIED && error != ERROR_PIPE_BUSY) return 1;
+            if (handedPid && Clock::now() < waitHanded && rune_win_instance_process_alive(handedPid) && !released(handedPid)) {
                 Sleep(1);
                 continue;
             }
             ULONG server = 0;
-            Sent result = send(name, sid, session, message, length, server);
+            Sent result = send(name, sid, session, message, length, server, slow ? answerLive : answerWithin, mark);
             if (result == Sent::delivered) return 0;
             if (result == Sent::quitting) {
-                handedPid = server;
-                waitHanded = Clock::now() + std::chrono::milliseconds(handedWait);
-                continue;
+                const Free state = waitFree(name, server, callback);
+                if (state == Free::claimed) return 1;
+                if (state == Free::ask) continue;
             }
             if (result == Sent::gone && Clock::now() < deadline) continue;
             if (result == Sent::gone) return 1;
+            if (result == Sent::busy && !relaunching) {
+                if (!slow) slow = Clock::now() + std::chrono::milliseconds(liveWait);
+                if (Clock::now() < *slow) continue;
+            }
             break;
         }
     }
@@ -275,15 +325,13 @@ extern "C" int32_t rune_win_instance_claim(const uint16_t *id, size_t idLength, 
 
 extern "C" void rune_win_instance_release(void) {
     AcquireSRWLockExclusive(&ownerLock);
-    auto released = std::move(owner);
-    if (released) SetEvent(released->stop.value);
+    auto current = std::move(owner);
+    if (current) SetEvent(current->stop.value);
     ReleaseSRWLockExclusive(&ownerLock);
-    if (released && released->threadId != GetCurrentThreadId()) {
-        // The stop event wakes overlapped reads and connects. Disconnecting also
-        // wakes FlushFileBuffers when an attached peer never reads its reply.
-        DisconnectNamedPipe(released->pipe.value);
-        WaitForSingleObject(released->thread.value, INFINITE);
-    }
+    // All client I/O is overlapped and has one bounded deadline. Stopping
+    // a listener can still answer a launch which has reached its hold phase.
+    if (current && current->threadId != GetCurrentThreadId())
+        WaitForSingleObject(current->thread.value, INFINITE);
 }
 
 namespace {

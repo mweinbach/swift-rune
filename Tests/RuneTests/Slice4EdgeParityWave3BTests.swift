@@ -132,20 +132,35 @@ struct Slice4EdgeParityWave3BTests {
     }
     #endif
 
-    @Test("A key lands the vertical finger fling and leaves a horizontal glide alone")
-    func keyboardScrollLandsOnlyTheVerticalLane() throws {
+    @Test("A key lands the vertical finger fling and leaves a horizontal glide alone", arguments: [false, true])
+    func keyboardScrollLandsOnlyTheVerticalLane(alreadyFocused: Bool) throws {
         let rt = Runtime(state: (), viewport: Vec2(200, 200), pixelScale: 1) { _, _ in
             col().key("scroll").size(200, 200).focusable().scrollXY()
                 .child(el().key("content").size(800, 1200))
         }
         _ = rt.frame(at: 0)
+        // Focus commits on a tap. A pan must neither acquire it nor blur a
+        // previously focused scroll view (runtime/input/touch.rs).
+        if alreadyFocused {
+            rt.touchDown(id: 0, at: Vec2(90, 160), time: 0.001)
+            #expect(rt.focusedKey == nil)
+            rt.touchUp(id: 0, at: Vec2(90, 160), time: 0.002)
+            _ = rt.frame(at: 0.005)
+            #expect(rt.focusedKey == "scroll")
+        }
         rt.touchDown(id: 1, at: Vec2(90, 160), time: 0.01)
         rt.touchMove(id: 1, at: Vec2(90, 100), time: 0.06)
         rt.touchUp(id: 1, at: Vec2(90, 100), time: 0.07)
         _ = rt.frame(at: 0.08)
         let path = try #require(rt.element(byKey: "scroll")?.path)
-        #expect(rt.focusedKey == "scroll")
         #expect((rt.slice2State.scrollModes[path]?.coast() ?? 0) > 0)
+        guard alreadyFocused else {
+            #expect(rt.focusedKey == nil)
+            #expect(!rt.keyDown(KeyEvent(key: .arrowDown), at: 0.09))
+            #expect(rt.slice2State.touchScroll != nil)
+            return
+        }
+        #expect(rt.focusedKey == "scroll")
         let before = rt.scrollOffset(forKey: "scroll").y
         #expect(rt.keyDown(KeyEvent(key: .arrowDown), at: 0.09))
         for i in 1...5 { _ = rt.frame(at: 0.09 + Double(i) / 60) }
@@ -619,7 +634,8 @@ struct Slice4EdgeParityWave3BTests {
         dragRt.pointerMove(to: Vec2(60, 60), at: 0.15)
         _ = dragRt.frame(at: 0.16)
         _ = dragRt.frame(at: 0.165)
-        #expect(dragRt.state.events == ["start1", "start2", "end1:cancelled", "end2:cancelled"])
+        // pointer_drag::untaken_drags_started_in_one_turn_end_in_order
+        #expect(dragRt.state.events == ["start1", "end1:cancelled", "start2", "end2:cancelled"])
 
         // 4. Turned parent clips child in layer coordinates & Pick().transparent skips exiting opacity-0 (`pose_hit.rs:148,223,268`).
         let poseRt = Runtime(state: true, viewport: Vec2(240, 240), pixelScale: 1.0) { showExiting, _ in

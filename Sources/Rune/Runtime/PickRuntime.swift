@@ -55,11 +55,11 @@ extension Runtime {
         guard el.hasAuthoredHandlers else { return false }
         let h = el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onDoubleClick != nil
-            || h.onSecondaryClick != nil || h.onMiddlePress != nil || h.onDrag != nil
+            || h.onSecondaryClick != nil || h.systemContextMenu != nil || h.onMiddlePress != nil || h.onDrag != nil
             || h.dragOut != nil || h.onPointerDown != nil || h.onPointerUp != nil
             || h.onPointerMove != nil || h.onHover != nil || h.onHoverChange != nil
             || h.onWheel != nil || h.onMagnify != nil || h.onRotate != nil
-            || h.onSmartMagnify != nil || h.editLens != nil || h.onLink != nil
+            || h.onSmartMagnify != nil || h.onButton != nil || h.editLens != nil || h.onLink != nil
             || h.onLinkSecondary != nil || h.pointerLockHandler != nil || !h.edgeDrags.isEmpty
     }
 
@@ -72,7 +72,7 @@ extension Runtime {
         // In-app payload drop targets are drop hits too (`hit.rs` `h.drop.is_some() || h.app_drop.is_some()`).
         if el.appDropTarget != nil { return true }
         guard el.hasAuthoredHandlers, let drop = el.handlers.drop else { return false }
-        return drop.onDropFiles != nil || drop.onDropHover != nil || drop.onDropMove != nil
+        return drop.onDropFiles != nil || drop.onDropText != nil || drop.onDropHover != nil || drop.onDropMove != nil
             || drop.onDropHoverWithin != nil || drop.onDropMoveWithin != nil
             || drop.acceptsDrag != nil || drop.dropFeedback != nil
     }
@@ -116,8 +116,12 @@ extension Runtime {
 
         let candidates: [String]
         if !hitGeometryByPath.isEmpty {
-            let order = hasPaintOrder ? paintOrderPaths : flatNodes.map(\.path)
-            candidates = pickCandidates.paths(at: point, viewport: viewport, order: order, geometry: hitGeometryByPath)
+            if hasPaintOrder {
+                candidates = paintCandidates(at: point)
+            } else {
+                candidates = pickCandidates.paths(at: point, viewport: viewport,
+                                                  order: flatNodes.map(\.path), geometry: hitGeometryByPath)
+            }
         } else {
             candidates = flatNodes.map(\.path)
         }
@@ -129,10 +133,11 @@ extension Runtime {
             guard !seen.contains(path) else { continue }
             if !hitGeometryByPath.isEmpty {
                 guard let hit = hitGeometryByPath[path], !hit.isExiting else { continue }
-                if !allowTransparent && hit.opacity <= 0.001 { continue }
+                if !filtering && !allowTransparent && hit.opacity <= 0.001 { continue }
                 guard hit.contains(point) else { continue }
                 if let idx = nodeByPath[path] {
                     if filtering {
+                        guard acceptsPointer(idx, geometry: hit, at: point) else { continue }
                         let matchInteractive = pick.onlyInteractive && isInteractivePickTarget(idx)
                         let matchDrop = pick.onlyDropTargets && isDropPickTarget(idx)
                         if !(matchInteractive || matchDrop) { continue }
@@ -186,286 +191,271 @@ extension Runtime {
 
     /// Presented key of the currently focused element, if mounted (`Runtime::presented_focus_key`).
     public func presentedFocusKey() -> String? {
-        guard let fp = focusedPath, let idx = nodeByPath[fp] else { return nil }
-        return flatNodes[idx].key
+        guard let fp = focusedPath, let idx = nodeByPath[fp], !subtreeExiting(idx),
+              presentedRectByPath[fp] != nil else { return nil }
+        let node = flatNodes[idx]
+        if !node.el.textLinks.isEmpty {
+            guard let link = focusedLinkIndex, node.el.textLinks.indices.contains(link),
+                  firstLinkLineRect(atPath: fp, linkIndex: link) != nil else { return nil }
+            return node.el.textLinks[link].id
+        }
+        return node.key
     }
 
-    /// Hit-tests the UTF-8 byte offset inside text element `key` at window point `(x, y)` (`Runtime::text_offset_at`).
+    /// Returns the UTF-8 caret offset under a presented point. Uniform and
+    /// non-uniform scaling, text alignment, rotation and scrolling all apply.
     public func textOffsetAt(_ key: String, x: Float, y: Float) -> Int? {
-        guard x.isFinite, y.isFinite else { return nil }
-        guard let idx = flatNodes.firstIndex(where: { selectsElementSelector(key, path: $0.path, key: $0.key) }) else {
-            return nil
-        }
-        let node = flatNodes[idx]
-        if node.el.isSecure { return nil }
-        let pt = Vec2(x, y)
-        if let editLens = node.el.handlers.editLens {
-            let edit = editLens.get(state)
-            if edit.isSecure { return nil }
-            return textCaretHit(node: node, windowPos: pt, edit: edit).utf8Offset
-        }
-        if let posText = node.el._cold?.positionedTextPayload {
-            let rect = presentedRectByPath[node.path] ?? node.targetRect
-            let lx = x - rect.x
-            let ly = y - rect.y
-            return Self.positionedTextOffsetAt(posText, localX: lx, localY: ly)
-        }
-        let plain: String?
-        if let p = node.el.plainText {
-            plain = p
-        } else if let spans = node.el.richSpans {
-            plain = spans.map(\.text).joined()
-        } else if let lt = node.el.liveText {
-            plain = lt.get()
-        } else {
-            plain = nil
-        }
-        guard let text = plain else { return nil }
-        let rect = presentedRectByPath[node.path] ?? node.targetRect
-        let contentX = rect.x + node.el.layout.padding.left + node.el.borderWidth
-        let contentY = rect.y + node.el.layout.padding.top + node.el.borderWidth
-        let maxW = max(0, rect.width - node.el.layout.padding.left - node.el.layout.padding.right - node.el.borderWidth * 2)
-        let shaped = textSystem.shape(
-            text: text,
-            style: node.el.textStyle,
-            maxWidth: node.el.textStyle.wrap == .noWrap ? nil : maxW,
-            pixelScale: pixelScale,
-            emitGlyphs: false
-        )
-        let off = textSystem.hitTestUTF8Offset(in: shaped, localX: x - contentX, localY: y - contentY, pixelScale: pixelScale)
-        return max(0, min(text.utf8.count, off))
+        textOffsetAt(key, x: x, y: y, prepareLayout: false)
     }
 
-    /// Queries the visual line metrics containing `byteOffset` in text element `key` (`Runtime::text_line`).
+    private func textOffsetAt(_ key: String, x: Float, y: Float, prepareLayout: Bool) -> Int? {
+        guard x.isFinite, y.isFinite, let idx = liveTextQueryRoot(key) else { return nil }
+        // A selector can read a custom editor binding. Resolve it only once
+        // for both targeted paragraph preparation and hit testing.
+        if prepareLayout && !textRows.isEmpty { fillTextNearNode(idx) }
+        syncRetainedHitsForInput()
+        let node = flatNodes[idx]
+        let point = Vec2(x, y)
+        if let edit = node.el.handlers.activeEditLens(in: state)?.get(state) {
+            return textCaretHit(node: node, windowPos: point, edit: edit).utf8Offset
+        }
+        let rect = presentedRectByPath[node.path] ?? node.targetRect
+        let scale = presentedScales[node.path] ?? Vec2(1, 1)
+        let inset = textInsets(node)
+        let local: Vec2
+        if let turn = hitGeometryByPath[node.path]?.turn {
+            guard let unturned = turn.unturnPoint(point) else { return nil }
+            local = unturned
+        } else {
+            local = point
+        }
+        if let positioned = node.el._cold?.positionedTextPayload {
+            let transform = PositionedTransform.pageBox(positioned, inset: inset, rect: rect, scale: scale)
+            guard let source = transform.toSource(local.x, local.y) else { return nil }
+            return positioned.hit(x: source[0], y: source[1]).caretByte
+        }
+        guard let metrics = queryTextLayout(node, inset: inset), scale.x > 0, scale.y > 0 else { return nil }
+        let shaped = metrics.shaped
+        let inner = max(0, rect.width - (inset.left + inset.right) * scale.x)
+        let leading = TextBoxGeometry.inlineOffset(
+            align: metrics.style.align, wrap: metrics.style.wrap, shaped: shaped,
+            innerWidth: inner, textScale: scale.x, pixelScale: pixelScale
+        )
+        let draw = textSystem.hitTestUTF8Offset(
+            in: shaped, localX: (local.x - rect.x - leading) / scale.x - inset.left,
+            localY: (local.y - rect.y) / scale.y - inset.top, pixelScale: pixelScale
+        )
+        let offset = shaped.elided?.contentOffset(forDrawn: draw) ?? draw
+        return SelectionMath.floorCharBoundary(in: metrics.content, offset: offset)
+    }
+
+    private func queryTextLayout(
+        _ node: FlatNode, inset: Sides
+    ) -> (content: String, style: TextStyle, shaped: ShapedText)? {
+        if let record = nodeTextLayouts[node.nodeId] {
+            let box = record.box
+            return (box.authText, box.style, box.shaped)
+        }
+        let el = node.el
+        guard let raw = el.liveText?.get() ?? el.plainText ?? el.richSpans?.map(\.text).joined() else { return nil }
+        let resolved = ElDisplayResolver.resolveText(el: el, rawText: raw, isSecure: false,
+            innerHeight: max(0, node.localSize.y - inset.top - inset.bottom))
+        let inner = max(0, node.localSize.x - inset.left - inset.right)
+        let width = resolved.style.layoutWrapWidth(inner, scale: pixelScale)
+        let shape = resolved.shape(
+            using: textSystem, maxWidth: width, pixelScale: pixelScale, emitGlyphs: false, bypassCache: false
+        )
+        return (resolved.displayedText, resolved.style, shape)
+    }
+
+    /// The last laid-out line containing a model byte. A drawn replacement
+    /// or composition may wrap, in which case its visual fragments form one
+    /// model line and the adjacent line starts remain distinct.
     public func textLine(_ key: String, byteOffset: Int) -> TextLine? {
-        guard let idx = flatNodes.firstIndex(where: { selectsElementSelector(key, path: $0.path, key: $0.key) }) else {
-            return nil
-        }
-        let node = flatNodes[idx]
-        if node.el.isSecure { return nil }
-        let clampedOffset = max(0, byteOffset)
-        let rect = presentedRectByPath[node.path] ?? node.targetRect
-        let padL = node.el.layout.padding.left + node.el.borderWidth
-        let padT = node.el.layout.padding.top + node.el.borderWidth
-        let maxW = max(0, rect.width - padL - node.el.layout.padding.right - node.el.borderWidth)
-
-        let text: String
-        // A field showing concealed/replaced ranges or line-widget gaps reads its drawn layout
-        // (`Runtime::text_line` over the node's text layout, 226090a5e/8f48c9eb7).
-        var drawn: (edit: TextEdit, resolved: ElResolvedInput)? = nil
-        if let editLens = node.el.handlers.editLens {
-            let edit = editLens.get(state)
-            if edit.isSecure { return nil }
-            text = edit.text
-            let shown = node.el.withEditDisplayOverrides(edit)
-            if shown.hasDisplayTransforms || node.el.hasLineWidgets {
-                drawn = (shown, ElDisplayResolver.resolveInput(el: node.el, edit: shown, innerWidth: maxW, pxScale: pixelScale))
+        guard let index = liveTextQueryRoot(key) else { return nil }
+        syncRetainedHitsForInput()
+        let node = flatNodes[index]
+        let inset = textInsets(node)
+        let edit = node.el.handlers.activeEditLens(in: state).map { node.el.withEditDisplayOverrides($0.get(state)) }
+        let box = presentedRectByPath[node.path] ?? node.targetRect
+        let scale = presentedScales[node.path] ?? Vec2(1, 1)
+        let shaped: ShapedText
+        let displayed: Int
+        let map: DisplayMap?
+        let shift: Float
+        if let edit {
+            let inner = max(0, node.localSize.x - inset.left - inset.right)
+            if let record = nodeTextLayouts[node.nodeId], record.isInput, !node.el.hasLineWidgets {
+                shaped = record.box.shaped
+            } else {
+                shaped = inputCaretLayout(node, edit: edit, innerWidth: inner).0
             }
-        } else if let p = node.el.plainText {
-            text = p
-        } else if let spans = node.el.richSpans {
-            text = spans.map(\.text).joined()
-        } else if let lt = node.el.liveText {
-            text = lt.get()
+            let mapping = edit.displayMap()
+            map = mapping
+            displayed = mapping.modelToDisplay(max(0, min(byteOffset, edit.text.utf8.count)))
+            shift = edit.multiline ? 0 : (inputScroll[node.path] ?? 0)
         } else {
-            return nil
+            // Swift Rune also exposes line geometry for non-editable labels.
+            guard let text = queryTextLayout(node, inset: inset) else { return nil }
+            shaped = text.shaped
+            let offset = max(0, min(text.content.utf8.count, byteOffset))
+            displayed = shaped.elided?.drawnOffset(forContent: offset, end: false) ?? offset
+            shift = 0
+            map = nil
         }
-
-        let offset = min(clampedOffset, text.utf8.count)
-        var shaped = textSystem.shape(
-            text: text,
-            style: node.el.textStyle,
-            maxWidth: node.el.textStyle.wrap == .noWrap ? nil : maxW,
-            pixelScale: pixelScale,
-            emitGlyphs: false
-        )
-        var lineOffset = offset
-        var modelStart: (Int) -> Int = { $0 }
-        if let (edit, resolved) = drawn {
-            shaped = textSystem.shape(text: resolved.renderedString, spans: resolved.spans, pills: resolved.pills,
-                                      style: resolved.style, maxWidth: resolved.maxWidthForShape,
-                                      pixelScale: pixelScale, emitGlyphs: false)
-            if !resolved.lineWidgets.isEmpty {
-                shaped = shaped.withLineWidgetGaps(resolved.lineWidgets, scale: pixelScale).shaped
-            }
-            lineOffset = min(edit.displayIndex(forUTF8Offset: offset), resolved.renderedString.utf8.count)
-            if edit.hasDisplayTransforms { modelStart = { edit.modelIndex($0) } }
-        }
-        let lineHeight = max(1.0, shaped.lineHeight > 0 ? shaped.lineHeight : (node.el.textStyle.lineHeight ?? (node.el.textStyle.size * 1.25)))
-        var lines: [(start: Int, end: Int, x: Float, y: Float, width: Float)] = []
-        #if canImport(CoreText) && canImport(CoreGraphics)
-        for line in shaped.lineStrings {
-            let end = line.utf8Start + line.text.utf8.count
-            lines.append((start: line.utf8Start, end: end, x: line.originX, y: line.originY, width: shaped.size.x))
-        }
-        #else
-        for line in shaped.portableLines {
-            let end = line.utf8Start + line.text.utf8.count
-            let w = line.charOffsets.last ?? shaped.size.x
-            lines.append((start: line.utf8Start, end: end, x: line.originX, y: line.originY, width: w))
-        }
-        #endif
-        if lines.isEmpty {
-            return TextLine(
-                rect: [rect.x + padL, rect.y + padT, shaped.size.x, lineHeight],
-                start: 0,
-                prev: nil,
-                next: nil
-            )
-        }
-        var chosenIdx = 0
-        // A byte where a wrapped line ends and the next begins sits on the next line.
-        if drawn != nil, let wrapped = lines.indices.dropFirst().first(where: {
-            lines[$0].start == lineOffset && lines[$0 - 1].end == lineOffset
-        }) {
-            chosenIdx = wrapped
-        } else {
-        for (i, line) in lines.enumerated() {
-            if lineOffset >= line.start && lineOffset <= line.end {
-                chosenIdx = i
-                break
-            }
-            if lineOffset > line.end {
-                chosenIdx = i
+        let count = max(1, shaped.cursorLineCount)
+        func byte(_ i: Int) -> Int { shaped.lineUTF8Range(at: i).lowerBound }
+        func head(_ i: Int) -> Bool {
+            guard i > 0, let map else { return true }
+            let at = byte(i)
+            return !map.spans.contains { span in
+                span.display.lowerBound < at && (at < span.display.upperBound
+                    || (span.model.isEmpty && at == span.display.upperBound))
             }
         }
+        func model(_ i: Int) -> Int {
+            let start = byte(i)
+            if let map { return map.displayToModelStart(start) }
+            return shaped.elided?.contentOffset(forDrawn: start) ?? start
         }
-        let chosen = lines[chosenIdx]
-        let lx = rect.x + padL + chosen.x
-        let ly = rect.y + padT + chosen.y
+        var first = shaped.lineIndex(forUTF8Offset: displayed, affinity: .downstream)
+        while first > 0 && !head(first) { first -= 1 }
+        var last = first
+        while last + 1 < count && !head(last + 1) { last += 1 }
+        var previous = first - 1
+        while previous > 0 && !head(previous) { previous -= 1 }
+        let top = shaped.lineTopPt(first)
+        let bottom = shaped.lineTopPt(last) + max(1, shaped.lineBoxHeightPt(last))
+        let left = edit == nil ? shaped.lineOriginXPt(at: first) : 0
+        let width = edit == nil ? shaped.lineInkAdvancePx(at: first, scale: pixelScale) / max(1e-4, pixelScale) : shaped.size.x
         return TextLine(
-            rect: [lx, ly, max(0, chosen.width), lineHeight],
-            start: modelStart(chosen.start),
-            prev: chosenIdx > 0 ? modelStart(lines[chosenIdx - 1].start) : nil,
-            next: (chosenIdx + 1 < lines.count) ? modelStart(lines[chosenIdx + 1].start) : nil
+            rect: [box.x + (inset.left + left - shift) * scale.x, box.y + (inset.top + top) * scale.y,
+                   max(0, width) * scale.x, max(0, bottom - top) * scale.y],
+            start: model(first), prev: first > 0 ? model(previous) : nil,
+            next: last + 1 < count ? model(last + 1) : nil
         )
     }
 
-    internal static func positionedTextOffsetAt(_ text: PositionedText, localX: Float, localY: Float) -> Int? {
-        guard !text.entries.isEmpty else { return 0 }
-        var totalBytes = 0
-        var ranges: [(start: Int, end: Int, entry: PositionedText.Entry)] = []
-        for entry in text.entries {
-            let start = totalBytes
-            let end = start + entry.text.utf8.count
-            ranges.append((start, end, entry))
-            totalBytes = end
+    /// Read callbacks share side effects with the requesting transaction, but each
+    /// declares its own live-only status. A read must not cancel an outer animation.
+    /// Returns false after a recovered failure to stop the current batch.
+    private func runPickCallback<Value>(
+        _ value: Value, tx: inout Tx, dirtied: inout Bool, invoke: (inout Any, Value, inout Tx) -> Bool
+    ) -> Bool {
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
+        let outer = tx.takeChainFlags()
+        let motion = (tx.commitKind, tx.askedMotion, tx.motionSource, tx.followEdgeRequested, tx.colorMotionSpring)
+        defer {
+            tx.liveOnlyRequested = outer.live
+            tx.localOnlyRequested = outer.local && !outer.live
         }
-        guard totalBytes > 0 else { return 0 }
-        var best = ranges[0]
-        var bestDist = Float.greatestFiniteMagnitude
-        for r in ranges {
-            let lh = r.entry.style.lineHeight ?? (r.entry.style.size * 1.25)
-            let estW = Float(max(1, r.entry.text.count)) * r.entry.style.size * 0.6
-            let cx = r.entry.x + estW * 0.5
-            let cy = r.entry.y + lh * 0.5
-            let dx = localX - cx
-            let dy = (localY - cy) * 2.0
-            let dist = dx * dx + dy * dy
-            if dist < bestDist {
-                bestDist = dist
-                best = r
-            }
+        var stateBox: Any = state
+        let clock = tx.clock
+        guard let ran = runGuardedHandler(&tx, at: clock, { txn in
+            invoke(&stateBox, value, &txn)
+        }) else { return false }
+        guard ran, let updated = stateBox as? State else { return true }
+        state = updated
+        if sharedStateLink != nil, !tx.staysLocal { sharedMutation(tx)?.sharedRead = true }
+        if tx.liveOnlyRequested {
+            (tx.commitKind, tx.askedMotion, tx.motionSource, tx.followEdgeRequested, tx.colorMotionSpring) = motion
+            if !liveSubscriptions.isEmpty { liveLane.set() }
+            if tx.requestedFocusKey != nil { dirtyCommit(at: tx.clock) }
+        } else {
+            dirtied = true
+            dirtyCommit(at: tx.clock)
         }
-        let estW = max(1.0, Float(max(1, best.entry.text.count)) * best.entry.style.size * 0.6)
-        let frac = ((localX - best.entry.x) / estW).clamped(to: 0...1)
-        let count = best.end - best.start
-        let chosen = best.start + Int((Float(count) * frac).rounded())
-        return max(0, min(totalBytes, chosen))
+        return true
     }
 
-    /// Runs all Wave 1A/1B deferred `Tx` reads (`multiPickReads`, `elementsReads`, `layoutReads`,
-    /// `presentedReads`, `textOffsetReads`, `textLineReads`) alongside `pickReads`.
-    internal func runSync2921TxReads(_ tx: inout Tx) {
-        var guardIterations = 0
-        while guardIterations < 32 && (
-            !tx.pickReads.isEmpty
-                || !tx.multiPickReads.isEmpty
-                || !tx.elementsReads.isEmpty
-                || !tx.layoutReads.isEmpty
-                || !tx.presentedReads.isEmpty
-                || !tx.textOffsetReads.isEmpty
-                || !tx.textLineReads.isEmpty
-        ) {
-            guardIterations += 1
-            if !tx.pickReads.isEmpty {
-                let batch = tx.pickReads
-                tx.pickReads.removeAll(keepingCapacity: true)
-                for read in batch {
-                    let picked = elementsAtWithin(read.within, x: read.x, y: read.y, pick: read.pick).first
-                    var stateBox: Any = state
-                    if read.invoke(&stateBox, picked, &tx), let updated = stateBox as? State {
-                        state = updated
-                    }
-                }
+    /// Run the reads in request order before committing any replacement view.
+    /// A read registered inside a callback belongs to the next frame.
+    /// Report callback invalidation independently of any pre-existing dirty commit.
+    @discardableResult
+    internal func runOrderedReads(_ tx: inout Tx) -> Bool {
+        var dirtied = false
+        let batch = tx.queuedReads
+        tx.queuedReads = []
+        var snapshot: [ElementInfo]?
+        var damage: FrameDamageInfo?
+        for item in batch {
+            guard let request = item.take() else { continue }
+            let completed: Bool
+            switch request {
+            case .element(let read):
+                let hit = elementsAtWithin(read.within, x: read.x, y: read.y, pick: read.pick).first
+                completed = runPickCallback(hit, tx: &tx, dirtied: &dirtied, invoke: read.invoke)
+            case .stack(let read):
+                let hits = elementsAtWithin(read.within, x: read.x, y: read.y, pick: read.pick)
+                completed = runPickCallback(hits, tx: &tx, dirtied: &dirtied, invoke: read.invoke)
+            case .elements(.elements(let callback)):
+                if snapshot == nil { snapshot = elements() }
+                completed = runPickCallback(snapshot!, tx: &tx, dirtied: &dirtied, invoke: callback)
+            case .elements(.damage(let callback)):
+                if damage == nil { damage = frameDamage() }
+                completed = runPickCallback(damage!, tx: &tx, dirtied: &dirtied, invoke: callback)
+            case .layout(let read):
+                completed = runPickCallback(windowLayoutNow(read.key), tx: &tx, dirtied: &dirtied, invoke: read.invoke)
+            case .presented(let read):
+                completed = runPickCallback(presented(read.key), tx: &tx, dirtied: &dirtied, invoke: read.invoke)
+            case .textOffset(let read):
+                let offset = textOffsetAt(read.key, x: read.x, y: read.y, prepareLayout: true)
+                completed = runPickCallback(offset, tx: &tx, dirtied: &dirtied, invoke: read.invoke)
+            case .textLine(let read):
+                completed = runPickCallback(textLine(read.key, byteOffset: read.byteOffset), tx: &tx, dirtied: &dirtied, invoke: read.invoke)
+            case .anchor(let key, let callback):
+                completed = runPickCallback(virtualAnchorWide(key), tx: &tx, dirtied: &dirtied, invoke: callback)
+            case .staticHTML(let options, let callback):
+                let result: Result<StaticHTMLSnapshot, StaticHTMLError>
+                do { result = .success(try snapshotStaticHTML(options)) }
+                catch { result = .failure(error) }
+                completed = runPickCallback(result, tx: &tx, dirtied: &dirtied, invoke: callback)
+            case .revealCaret(let read):
+                completed = runPickCallback(revealCaret(read.key), tx: &tx, dirtied: &dirtied, invoke: read.invoke)
             }
-            if !tx.multiPickReads.isEmpty {
-                let batch = tx.multiPickReads
-                tx.multiPickReads.removeAll(keepingCapacity: true)
-                for read in batch {
-                    let picked = elementsAtWithin(read.within, x: read.x, y: read.y, pick: read.pick)
-                    var stateBox: Any = state
-                    if read.invoke(&stateBox, picked, &tx), let updated = stateBox as? State {
-                        state = updated
-                    }
-                }
+            if !completed { dirtied = true; break }
+            if tx.carriesPanicSignal { return true }
+        }
+
+        if !companions.gpu.hosted, !companions.gpu.delivering,
+           let reads = tx.runtimeActions.removeValue(forKey: Tx.gpuReadsKey) as? [GpuResourcesRead] {
+            // Non-hosted reads are synchronous. Even a captured sample can
+            // have changed since the last poll, including an absent sample.
+            if !reads.isEmpty { dirtied = true }
+            let usage = gpuResourceUsage
+            for read in reads {
+                guard let callback = read.take() else { continue }
+                guard runPickCallback(usage, tx: &tx, dirtied: &dirtied, invoke: callback) else { break }
+                if tx.carriesPanicSignal { return true }
             }
-            if !tx.elementsReads.isEmpty {
-                let batch = tx.elementsReads
-                tx.elementsReads.removeAll(keepingCapacity: true)
-                let snap = elements()
-                for read in batch {
-                    var stateBox: Any = state
-                    if read.invoke(&stateBox, snap, &tx), let updated = stateBox as? State {
-                        state = updated
-                    }
-                }
-            }
-            if !tx.layoutReads.isEmpty {
-                let batch = tx.layoutReads
-                tx.layoutReads.removeAll(keepingCapacity: true)
-                for read in batch {
-                    let rect = flatNodes.first(where: { selectsElementSelector(read.key, path: $0.path, key: $0.key) })
-                        .map { [$0.targetRect.left, $0.targetRect.top, $0.targetRect.width, $0.targetRect.height] }
-                    var stateBox: Any = state
-                    if read.invoke(&stateBox, rect, &tx), let updated = stateBox as? State {
-                        state = updated
-                    }
-                }
-            }
-            if !tx.presentedReads.isEmpty {
-                let batch = tx.presentedReads
-                tx.presentedReads.removeAll(keepingCapacity: true)
-                for read in batch {
-                    let pres = presented(read.key)
-                    var stateBox: Any = state
-                    if read.invoke(&stateBox, pres, &tx), let updated = stateBox as? State {
-                        state = updated
-                    }
-                }
-            }
-            if !tx.textOffsetReads.isEmpty {
-                let batch = tx.textOffsetReads
-                tx.textOffsetReads.removeAll(keepingCapacity: true)
-                for read in batch {
-                    let off = textOffsetAt(read.key, x: read.x, y: read.y)
-                    var stateBox: Any = state
-                    if read.invoke(&stateBox, off, &tx), let updated = stateBox as? State {
-                        state = updated
-                    }
-                }
-            }
-            if !tx.textLineReads.isEmpty {
-                let batch = tx.textLineReads
-                tx.textLineReads.removeAll(keepingCapacity: true)
-                for read in batch {
-                    let line = textLine(read.key, byteOffset: read.byteOffset)
-                    var stateBox: Any = state
-                    if read.invoke(&stateBox, line, &tx), let updated = stateBox as? State {
-                        state = updated
-                    }
-                }
-            }
+        }
+        if !tx.queuedReads.isEmpty {
+            pendingPickReads.append(contentsOf: tx.queuedReads)
+            tx.queuedReads = []
+            waker.wake()
+        }
+        return dirtied
+    }
+
+    // Reference paint preserves its own presented colors, corner radii,
+    // text metrics and clipping. Only immutable view metadata is missing
+    // from a deferred record. Synthetic links and exiting nodes already
+    // contain their final data and have no corresponding mounted element.
+    internal func completeInspectionDetails(_ info: inout ElementInfo,
+                                            pending: NativeFrameInspection.PendingDetails) {
+        switch pending {
+        case .none: return
+        case .native:
+            completeNativeAccessibilityRecord(&info)
+            completeWave1AElementInfo(&info)
+        case .reference:
+            guard info.a11yInput == nil, !info.exiting, let index = nodeByPath[info.path],
+                  flatNodes.indices.contains(index) else { return }
+            let snap = flatNodes[index]
+            info.a11yInput = ElementA11yInput(snap.el, modalMember: a11yModalMember(info.path))
+            info.testId = snap.el.a11yTestId
+            applyInspectionDetails(&info, snap: snap, native: false)
         }
     }
 
@@ -476,6 +466,7 @@ extension Runtime {
         let snap = flatNodes[idx]
         let el = snap.el
         info.testId = el.a11yTestId
+        applyInspectionDetails(&info, snap: snap, native: true)
 
         // Effective layerOpacity (product down the ancestor chain).
         var effLayerOpacity = el.elLayerOpacity
@@ -485,7 +476,7 @@ extension Runtime {
             cur = flatNodes[pi].parentIndex
         }
         info.layerOpacity = effLayerOpacity.clamped(to: 0...1)
-        info.backdropBlur = el.backdropBlur
+        info.backdropBlur = cxSettings.systemReducedTransparency ? 0 : el.backdropBlur
 
         let c = el.corners
         if c.maxMagnitude > 0 {
@@ -498,9 +489,10 @@ extension Runtime {
         let bw = el.borderWidth
         info.borderColor = bw > 0 ? el.borderColor : nil
         info.inset = [pad.left + bw, pad.top + bw, pad.right + bw, pad.bottom + bw]
-        info.wrap = el.textStyle.wrap != .noWrap
+        info.wrap = el.wraps()
         info.truncate = el.textStyle.wrap == .ellipsis || el.textStyle.maxLines > 0 || el.isTruncateFadeEnabled
-        info.clips = el.layout.clipOverflow || el.clipRadius != nil || el.clipCorners != nil
+        info.clips = el.layout.clipOverflow || !el.layout.scrollAxes.isEmpty || el.clipRadius != nil
+            || el.clipCorners != nil || el.clipFade != nil || el.mask != nil
         info.scrollAxes = [el.layout.scrollAxes.contains(.horizontal), el.layout.scrollAxes.contains(.vertical)]
         info.raised = el.isRaised
 
@@ -527,9 +519,42 @@ extension Runtime {
                 tracking: st.letterSpacing,
                 italic: st.italic
             )
-            if !info.secure && info.textSize == nil {
+            if !info.secure, !el.hasEditLens, el.liveText != nil || info.truncate {
+                // Use the width that chose the cut. The presentation rectangle
+                // may still be crossing the old width during a resize.
+                let inset = el.textContentInsets(scale: pixelScale)
+                let innerWidth = max(0, snap.targetRect.width - inset.left - inset.right)
+                let shaped: ShapedText
+                if let label = nodeTextLayouts[snap.nodeId], !label.isInput {
+                    // Reuse the displayed layout so inspecting a ticker does
+                    // not cache a fresh copy of every intermediate value.
+                    shaped = label.box.shaped
+                } else {
+                    let label = ElDisplayResolver.resolveText(
+                        el: el, rawText: el.liveText?.get() ?? el.plainText, isSecure: false,
+                        innerHeight: max(0, snap.targetRect.height - inset.top - inset.bottom)
+                    )
+                    shaped = label.shape(
+                        using: textSystem, maxWidth: label.style.layoutWrapWidth(innerWidth, scale: pixelScale),
+                        pixelScale: pixelScale, emitGlyphs: false, bypassCache: el.liveText != nil
+                    )
+                }
+                info.textSize = [shaped.size.x, shaped.size.y]
+                info.drawnText = shaped.drawnText
+                info.elision = shaped.elided
+                info.textCut = shaped.wasTruncated || shaped.elided != nil
+                    || (el.isTruncateFadeEnabled && el.advanceInRun == nil
+                        && shaped.size.x * pixelScale > innerWidth * pixelScale + 0.5)
+            } else if !info.secure, info.textSize == nil, !info.exiting,
+                      let layout = nodeTextLayouts[snap.nodeId], layout.isInput == el.hasEditLens {
+                // The plain string cannot recover attributed runs, pill icon
+                // widths, inline padding, or the width that chose a wrap.
+                let shaped = layout.box.shaped
+                info.textSize = [shaped.size.x, shaped.size.y]
+                info.textCut = info.elision != nil || shaped.elided != nil || shaped.wasTruncated
+            } else if !info.secure && info.textSize == nil {
                 let sampleText: String? = {
-                    if let editLens = el.handlers.editLens {
+                    if let editLens = el.handlers.activeEditLens(in: state) {
                         let edit = editLens.get(state)
                         return edit.isSecure ? nil : edit.text
                     }
@@ -545,7 +570,7 @@ extension Runtime {
                         style: st,
                         maxWidth: st.wrap == .noWrap ? nil : maxW,
                         pixelScale: pixelScale,
-                        emitGlyphs: false
+                        emitGlyphs: false, bypassCache: el.liveText != nil
                     )
                     info.textSize = [shaped.size.x, shaped.size.y]
                     info.textCut = info.elision != nil || (info.truncate && shaped.size.x > maxW + 0.5)
@@ -559,6 +584,8 @@ extension Runtime {
     @inline(never)
     internal func applyWave1AInfoOnEmit(
         _ info: inout ElementInfo,
+        el: borrowing El<State>,
+        hasLayerOpacity: Bool,
         snap: FlatNode,
         corners: Corners,
         borderColor: Color,
@@ -567,23 +594,33 @@ extension Runtime {
         nodeIsSecure: Bool,
         elementTextSize: [Float]?,
         elementTextCut: Bool,
-        modalMember: Bool?
+        modalMember: Bool?,
+        deferVirtualDetails: Bool
     ) {
-        let el = snap.el
-        info.a11yInput = ElementA11yInput(el, edit: editValue, modalMember: modalMember)
-        if el.isModal, hasScopedModalLayers { applyScopedModalA11yState(&info.a11yInput!, path: snap.path) }
-        info.testId = el.a11yTestId
-        var effLayerOpacity = el.elLayerOpacity
-        var cur = snap.parentIndex
-        while let pi = cur, flatNodes.indices.contains(pi) {
-            effLayerOpacity *= flatNodes[pi].el.elLayerOpacity
-            cur = flatNodes[pi].parentIndex
+        if !deferVirtualDetails || editValue != nil || nodeIsSecure || info.exiting || info.focused ||
+            el.hasEditLens || el.isModal || el.textHighlights != nil || !el.liveBindings.isEmpty ||
+            el.attachedSystemMaterial != nil || el.focusWithinFlat || el.focusHighlightColor != nil ||
+            el.flightId != nil {
+            info.a11yInput = ElementA11yInput(copy el, edit: editValue, modalMember: modalMember)
+            if el.isModal, hasScopedModalLayers { applyScopedModalA11yState(&info.a11yInput!, path: snap.path) }
+            info.testId = el.a11yTestId
+            applyInspectionDetails(&info, snap: snap, native: false)
+        }
+        // Most frames have no static layer opacity. Avoid walking the full
+        // ancestry of every virtual cell when there is nothing to multiply.
+        if hasLayerOpacity || info.exiting {
+            var effLayerOpacity = el.elLayerOpacity
+            var cur = snap.parentIndex
+            while let pi = cur, flatNodes.indices.contains(pi) {
+                effLayerOpacity *= flatNodes[pi].el.elLayerOpacity
+                cur = flatNodes[pi].parentIndex
+            }
+            info.layerOpacity = effLayerOpacity.clamped(to: 0...1)
         }
         let pad = el.layout.padding
         let bw = el.borderWidth
-        info.layerOpacity = effLayerOpacity.clamped(to: 0...1)
-        info.backdropBlur = el.backdropBlur
-        info.cornerRadii = [corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft]
+        info.backdropBlur = cxSettings.systemReducedTransparency ? 0 : el.backdropBlur
+        if corners != .zeroValue { info.cornerRadii = corners.array }
         info.borderColor = bw > 0 ? borderColor : nil
         if editValue != nil || hasTextValue || el.richSpans != nil {
             let st = el.textStyle
@@ -604,13 +641,28 @@ extension Runtime {
                 italic: st.italic
             )
         }
-        info.inset = [pad.left + bw, pad.top + bw, pad.right + bw, pad.bottom + bw]
+        if bw != 0 || pad.left != 0 || pad.top != 0 || pad.right != 0 || pad.bottom != 0 {
+            info.inset = [pad.left + bw, pad.top + bw, pad.right + bw, pad.bottom + bw]
+        }
         info.textSize = nodeIsSecure ? nil : elementTextSize
-        info.wrap = el.textStyle.wrap != .noWrap
+        info.wrap = el.wraps()
         info.truncate = el.textStyle.wrap == .ellipsis || el.textStyle.maxLines > 0 || el.isTruncateFadeEnabled
         info.textCut = elementTextCut
-        info.clips = el.layout.clipOverflow || el.clipRadius != nil || el.clipCorners != nil
-        info.scrollAxes = [el.layout.scrollAxes.contains(.horizontal), el.layout.scrollAxes.contains(.vertical)]
+        // An entering label can be fully transparent at the first paint.
+        // Measurement already resolved fallback faces, spans and the final
+        // wrap width. Report that layout even when no glyphs were submitted.
+        if info.textSize == nil, hasTextValue || editValue != nil, !nodeIsSecure, !info.exiting,
+           el.liveText == nil, let layout = nodeTextLayouts[snap.nodeId],
+           layout.isInput == (editValue != nil) {
+            let shaped = layout.box.shaped
+            info.textSize = [shaped.size.x, shaped.size.y]
+            info.textCut = elementTextCut || shaped.wasTruncated || shaped.elided != nil
+        }
+        info.clips = el.layout.clipOverflow || !el.layout.scrollAxes.isEmpty || el.clipRadius != nil
+            || el.clipCorners != nil || el.clipFade != nil || el.mask != nil
+        if !el.layout.scrollAxes.isEmpty {
+            info.scrollAxes = [el.layout.scrollAxes.contains(.horizontal), el.layout.scrollAxes.contains(.vertical)]
+        }
         info.raised = el.isRaised
     }
 }

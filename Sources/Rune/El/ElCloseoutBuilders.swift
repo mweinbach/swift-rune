@@ -200,15 +200,25 @@ extension El {
         return c
     }
 
-    private func setOneLineElide(_ elide: TextElide) -> Self {
+    mutating func allowLabelShrink() {
+        if layout.flexShrink == 0 { layout.flexShrink = 1 }
+        if layout.minWidth == .auto { layout.minWidth = .points(0) }
+    }
+
+    private func setOneLineElide(_ elide: TextElide, options: MiddleTruncate? = nil) -> Self {
         if hasEditLens { return self }
         var c = self
-        c.textStyle.wrap = .ellipsis
-        c.textStyle.elide = elide
-        c.textStyle.maxLines = 0
-        c.isTruncateFadeEnabled = false
-        c.layout.flexShrink = 1
-        c.layout.minWidth = .points(0)
+        // Store only the final style. Each assignment back to the element
+        // interns the whole value, including its wrapping metadata.
+        var style = c.textStyle
+        style.wrap = .ellipsis
+        style.wrapAnywhere = false
+        style.elide = elide
+        style.middleTruncate = options
+        style.maxLines = 0
+        c.textStyle = style
+        if c.isTruncateFadeEnabled { c.isTruncateFadeEnabled = false }
+        c.allowLabelShrink()
         return c
     }
 
@@ -220,6 +230,17 @@ extension El {
     /// Single-line truncation keeping both ends (`"…"` in the middle, `El::truncate_middle`).
     public func truncateMiddle() -> Self {
         setOneLineElide(.middle)
+    }
+
+    /// Keep a trailing number of graphemes when the marker and suffix fit.
+    public func truncateMiddleWith(_ options: MiddleTruncate) -> Self {
+        setOneLineElide(.middle, options: options)
+    }
+
+    @discardableResult
+    public mutating func setTruncateMiddleWith(_ options: MiddleTruncate) -> Self {
+        self = truncateMiddleWith(options)
+        return self
     }
 
     /// Single-line truncation keeping the end (`"…"` at the start, `El::truncate_head`).
@@ -246,11 +267,11 @@ extension El {
     public func truncateFadeWidth(_ em: Float) -> Self {
         var c = self
         c.textStyle.wrap = .noWrap
+        c.textStyle.wrapAnywhere = false
         c.textStyle.maxLines = 0
         c.isTruncateFadeEnabled = true
         c.truncateFadeEm = max(0, em)
-        c.layout.flexShrink = 1
-        c.layout.minWidth = .points(0)
+        c.allowLabelShrink()
         return c
     }
 
@@ -300,10 +321,27 @@ extension El {
         return c
     }
 
+    /// ElementInfo is also consumed by Swift code that addresses chips by
+    /// authored byte range. Keep that view free of generated isolate marks.
+    internal var inspectionText: String? {
+        guard let text = plainText else { return nil }
+        return runtimeExtra("unmarkedPillText") as? String ?? text
+    }
+
+    /// Static textual chips are directional units even without an explicit
+    /// isolate. Editable fields and bare inline icons use their own layout.
+    internal var needsTextIsolates: Bool {
+        guard let cold = _cold else { return false }
+        if cold.isolates?.isEmpty == false { return true }
+        guard let chips = runtimeExtra("pillChips") as? [PillChip],
+              runtimeExtra("unmarkedPillText") == nil else { return false }
+        return chips.contains { !$0.isBare }
+    }
+
     /// Inserts queued directional isolate marks into text and shifts all byte ranges idempotently.
     internal func applyingIsolates() -> Self {
         let rawIsolates = isolatesSpec
-        guard !rawIsolates.isEmpty,
+        guard needsTextIsolates,
               !hasEditLens,
               advanceInRun == nil,
               !(isSecure && !isRevealed) else {
@@ -329,7 +367,34 @@ extension El {
                 lastEnd = b
             }
         }
+        // Both inputs are ordered and non-overlapping. Merge once, giving
+        // an explicit direction priority over every chip that it touches.
+        let chips = pillChips
+        if !chips.isEmpty {
+            let explicit = isolates
+            isolates = []
+            isolates.reserveCapacity(explicit.count + chips.count)
+            var next = 0
+            for chip in chips where !chip.isBare {
+                let range = chip.range
+                let a = range.lowerBound, b = range.upperBound
+                guard a >= 0, a < b, b <= utf8.count, isUTF8CharBoundary(a), isUTF8CharBoundary(b) else { continue }
+                // A previously materialized paragraph already has marks
+                // outside its pill range. Never insert a second pair.
+                if a >= 3, utf8.count - b >= 3, utf8[a - 3] == 0xe2, utf8[a - 2] == 0x81,
+                   (0xa6...0xa8).contains(utf8[a - 1]),
+                   utf8[b] == 0xe2, utf8[b + 1] == 0x81, utf8[b + 2] == 0xa9 { continue }
+                while next < explicit.count && explicit[next].range.upperBound <= a {
+                    isolates.append(explicit[next])
+                    next += 1
+                }
+                guard next == explicit.count || explicit[next].range.lowerBound >= b else { continue }
+                isolates.append((range, .auto))
+            }
+            isolates.append(contentsOf: explicit[next...])
+        }
         if isolates.isEmpty {
+            guard !rawIsolates.isEmpty else { return self }
             var cleared = self
             cleared.isolatesSpec = []
             return cleared
@@ -359,28 +424,45 @@ extension El {
             marked.append(String(decoding: utf8[cursor..<utf8.count], as: UTF8.self))
         }
 
-        func shiftPoint(_ p: Int, openAtP: Bool, closeAtP: Bool) -> Int {
-            var opens = 0
-            var closes = 0
-            for iso in isolates {
-                if iso.range.lowerBound < p || (openAtP && iso.range.lowerBound == p) { opens += 1 }
-                if iso.range.upperBound < p || (closeAtP && iso.range.upperBound == p) { closes += 1 }
+        // Valid isolates are disjoint and ordered. The number of markers
+        // preceding a byte can be found without scanning the entire label
+        // for each rich span, link, replacement or inline child.
+        func countBefore(_ p: Int, starts: Bool, inclusive: Bool) -> Int {
+            var lo = 0
+            var hi = isolates.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let range = isolates[mid].range
+                let edge = starts ? range.lowerBound : range.upperBound
+                if edge < p || (inclusive && edge == p) { lo = mid + 1 }
+                else { hi = mid }
             }
+            return lo
+        }
+
+        func shiftPoint(_ p: Int, openAtP: Bool, closeAtP: Bool) -> Int {
+            let opens = countBefore(p, starts: true, inclusive: openAtP)
+            let closes = countBefore(p, starts: false, inclusive: closeAtP)
             return p + markLen * (opens + closes)
         }
 
         func remapRange(_ range: Range<Int>) -> Range<Int> {
             let start = range.lowerBound
             let end = range.upperBound
-            let within = isolates.first { $0.range.lowerBound <= start && end <= $0.range.upperBound }
-            let s = shiftPoint(start, openAtP: within.map { $0.range.lowerBound == start } ?? false, closeAtP: true)
-            let e = shiftPoint(end, openAtP: false, closeAtP: within.map { $0.range.upperBound != end } ?? true)
+            let i = countBefore(start, starts: false, inclusive: !range.isEmpty)
+            let within = i < isolates.count && isolates[i].range.lowerBound <= start && end <= isolates[i].range.upperBound
+            let s = shiftPoint(start, openAtP: within && isolates[i].range.lowerBound == start, closeAtP: true)
+            let e = shiftPoint(end, openAtP: false, closeAtP: !within || isolates[i].range.upperBound != end)
             return s..<max(s, e)
         }
 
         var c = self
+        if chips.contains(where: { !$0.isBare }) { c.runtimeExtras["unmarkedPillText"] = authored }
         if c.plainText != nil {
             c.plainText = marked
+        }
+        if !c.textHelpRanges.isEmpty {
+            c.textHelpRanges = c.textHelpRanges.map { $0.withRange(remapRange($0.range)) }
         }
         if !c.textLinks.isEmpty {
             c.textLinks = c.textLinks.map { link in
@@ -394,9 +476,7 @@ extension El {
         }
         if let hls = c.textHighlights, !hls.isEmpty {
             c.textHighlights = hls.map { h in
-                var nh = h
-                nh.byteRange = remapRange(h.byteRange)
-                return nh
+                h.projected(to: remapRange(h.byteRange))
             }
         }
         var pills = c.pillChips
@@ -417,19 +497,48 @@ extension El {
             }
             c.runtimeExtras["inlineIcons"] = icons
         }
+        if var boxes = c._cold?.inlineBoxes {
+            for index in boxes.indices {
+                // An anchored replacement starts just inside an opening isolate.
+                boxes[index].offset = shiftPoint(boxes[index].offset, openAtP: true, closeAtP: true)
+            }
+            c.ensureCold().inlineBoxes = boxes
+        }
+        if let fills = c._cold?.lineFills {
+            c.ensureCold().lineFills = fills.map { $0.withRange(remapRange($0.range)) }
+        }
+        if !c.textDecorations.isEmpty {
+            let entries = c.textDecorations.map { $0.withRange(remapRange($0.range)) }
+            c.ensureCold().textDecorations = entries
+        }
+        if let boxes = c._cold?.spanBoxes {
+            c.ensureCold().spanBoxes = boxes.map { (remapRange($0.range), $0.style) }
+        }
+        if !c.textStyle.spanStyles.isEmpty {
+            c.textStyle.spanStyles = c.textStyle.spanStyles.map { style in
+                let range = remapRange(style.start..<style.end)
+                return style.withRange(range.lowerBound, range.upperBound)
+            }
+        }
+        if !c.textStyle.noWrapRanges.isEmpty {
+            c.textStyle.noWrapRanges = c.textStyle.noWrapRanges.map(remapRange)
+        }
+        c.remapRangeProjection(remapRange)
         var uncopied = c.uncopiedRanges.map(remapRange)
         for (k, iso) in isolates.enumerated() {
             let before = 2 * markLen * k
             let openRange = (iso.range.lowerBound + before)..<(iso.range.lowerBound + before + markLen)
             let closeRange = (iso.range.upperBound + before + markLen)..<(iso.range.upperBound + before + 2 * markLen)
-            let openAt = uncopied.firstIndex(where: { $0.lowerBound >= openRange.lowerBound }) ?? uncopied.endIndex
-            uncopied.insert(openRange, at: openAt)
-            let closeAt = uncopied.firstIndex(where: { $0.lowerBound >= closeRange.lowerBound }) ?? uncopied.endIndex
-            uncopied.insert(closeRange, at: closeAt)
+            uncopied.append(openRange)
+            uncopied.append(closeRange)
         }
+        uncopied.sort { $0.lowerBound < $1.lowerBound }
         c.runtimeExtras[El.uncopiedExtraKey] = uncopied
 
-        if let authoredDefs = c.runtimeExtras["richSpanDefs"] as? [RichSpan] {
+        if var colors = c.compactSpans {
+            colors.remapByteRanges(remapRange)
+            c = c.spans(colors)
+        } else if let authoredDefs = c.runtimeExtras["richSpanDefs"] as? [RichSpan] {
             let remappedDefs = authoredDefs.map { sp -> RichSpan in
                 var copySpan = sp
                 copySpan.byteRange = remapRange(sp.byteRange)

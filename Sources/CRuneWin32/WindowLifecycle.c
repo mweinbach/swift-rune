@@ -42,37 +42,76 @@ static void activate_window(HWND window) {
     if (AllowSetForegroundWindow(GetCurrentProcessId())) SetForegroundWindow(window);
 }
 
-void rune_lifecycle_hold(HWND window, RuneWinLifecycle *state, BOOL activate) {
-    if (state->presented || state->cloaked) return;
-    BOOL cloak = TRUE;
-    if (SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+static void set_transitions_disabled(HWND window, BOOL disabled) {
+    DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled));
+}
+
+// An in-flight first presentation can become a full-screen transition. Keep its
+// activation request and extend the same deadline, without double cloaking.
+static void hold(HWND window, RuneWinLifecycle *state, BOOL activate, BOOL suppress) {
+    if (suppress && !state->suppress_transitions) set_transitions_disabled(window, TRUE);
+    if (!state->cloaked) {
+        BOOL cloak = TRUE;
+        if (FAILED(DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+            if (suppress) set_transitions_disabled(window, FALSE);
+            if (activate && !state->concealed && IsWindowVisible(window) && !IsIconic(window))
+                activate_window(window);
+            return;
+        }
         state->cloaked = TRUE;
-        state->deadline = GetTickCount64() + 1000;
-        state->activate_on_lift = activate;
-        if (!SetTimer(window, rune_cloak_timer, 1000, NULL)) rune_lifecycle_lift(window, state, FALSE);
     }
+    state->deadline = GetTickCount64() + 1000;
+    state->activate_on_lift |= activate;
+    state->suppress_transitions |= suppress;
+    if (!SetTimer(window, rune_cloak_timer, 1000, NULL)) rune_lifecycle_lift(window, state, TRUE);
+}
+
+void rune_lifecycle_hold(HWND window, RuneWinLifecycle *state, BOOL activate) {
+    if (!state->presented) hold(window, state, activate, FALSE);
+}
+
+void rune_lifecycle_hold_transition(HWND window, RuneWinLifecycle *state, BOOL activate) {
+    hold(window, state, activate, TRUE);
 }
 
 void rune_lifecycle_lift(HWND window, RuneWinLifecycle *state, BOOL may_activate) {
     if (!state->cloaked) return;
     BOOL activate = may_activate && state->activate_on_lift;
-    state->cloaked = state->activate_on_lift = FALSE;
+    BOOL restore = state->suppress_transitions;
+    state->cloaked = state->activate_on_lift = state->suppress_transitions = FALSE;
     KillTimer(window, rune_cloak_timer);
-    BOOL cloak = FALSE;
-    DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak));
-    if (activate && IsWindowVisible(window) && !IsIconic(window)) activate_window(window);
+    if (!state->concealed) {
+        BOOL cloak = FALSE;
+        DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    }
+    if (restore) {
+        DwmFlush();
+        set_transitions_disabled(window, FALSE);
+    }
+    if (activate && !state->concealed && IsWindowVisible(window) && !IsIconic(window)) activate_window(window);
 }
 
-void rune_lifecycle_presented(HWND window, RuneWinLifecycle *state) {
-    if (state->presented) return;
+void rune_lifecycle_presented(HWND window, RuneWinLifecycle *state, int width, int height) {
     state->presented = TRUE;
+    if (!state->cloaked) return;
+    RECT client;
+    UINT limit = state->max_surface_dimension ? state->max_surface_dimension : 16384;
+    if (width > 0 && height > 0 && GetClientRect(window, &client)) {
+        UINT x = (UINT)(client.right - client.left), y = (UINT)(client.bottom - client.top);
+        // A stale swap can race WM_SIZE. A zero or oversized client can only be
+        // presented with a clamped extent, so exact equality is not required.
+        if (x && y && x <= limit && y <= limit && (x != (UINT)width || y != (UINT)height)) return;
+    }
     rune_lifecycle_lift(window, state, TRUE);
 }
 
-void rune_lifecycle_install_session_lock(HWND window, RuneWinLifecycle *state) {
-    if (state->registered) return;
+int rune_lifecycle_install_session_lock(HWND window, RuneWinLifecycle *state) {
+    if (!window) return -2;
+    if (state->registered) return 1;
     InitOnceExecuteOnce(&session_once, load_session_api, NULL, NULL);
-    state->registered = register_session && unregister_session && register_session(window, 0);
+    if (!register_session || !unregister_session) return -1;
+    state->registered = register_session(window, 0);
+    return state->registered ? 1 : 0;
 }
 
 void rune_lifecycle_destroy(HWND window, RuneWinLifecycle *state) {

@@ -105,13 +105,35 @@ public enum OverlayKeys {
         !canTakeKeys(keyPolicy) && (optIn || input == .none)
     }
 
+    public enum LayerKeyboardMode: Int32, Sendable {
+        case none = 0
+        case exclusive = 1
+        case onDemand = 2
+    }
+
+    public static func layerShellCanRequestKeys(policy: OverlayKeyPolicy, protocolVersion: UInt32) -> Bool {
+        switch policy {
+        case .none: false
+        case .exclusive: true
+        case .activating, .nonActivating: protocolVersion >= 4
+        }
+    }
+
+    public static func layerShellInteractivity(
+        policy: OverlayKeyPolicy, protocolVersion: UInt32, holdKeys: Bool
+    ) -> LayerKeyboardMode {
+        guard layerShellCanRequestKeys(policy: policy, protocolVersion: protocolVersion) else { return .none }
+        if policy == .exclusive { return holdKeys ? .exclusive : .none }
+        return .onDemand
+    }
+
     /// Mirrors `platform/layer_shell_machine/keyboard.rs::supports_keys`.
     public static func layerShellSupportsKeys(
         policy: OverlayKeyPolicy,
         protocolVersion: UInt32,
         hasKeyboard: Bool
     ) -> Bool {
-        canTakeKeys(policy) && protocolVersion >= 4 && hasKeyboard
+        layerShellCanRequestKeys(policy: policy, protocolVersion: protocolVersion) && hasKeyboard
     }
 }
 

@@ -10,7 +10,7 @@ internal extension RecorderError {
 
 /// Streams into a sibling of the destination. A cancelled take leaves an earlier recording intact.
 internal final class DesktopRecordingFile {
-    private enum Sink { case wav(FileHandle), aac(OpaquePointer) }
+    private enum Sink { case wav(FileHandle), aac(OpaquePointer), opus(OpusRecording) }
     private var sink: Sink?
     private let staged: URL
     private let destination: URL
@@ -24,9 +24,14 @@ internal final class DesktopRecordingFile {
         destination = url.standardizedFileURL
         staged = destination.deletingLastPathComponent()
             .appendingPathComponent(".rune-recording-\(UUID().uuidString)")
-            .appendingPathExtension(options.format == .wav ? "wav" : "m4a")
+            .appendingPathExtension(options.format.fileExtension)
         do {
             switch options.format {
+            case .opusWebM:
+                guard options.sampleRate == WebMRecording.sampleRate else {
+                    throw RecorderError("Opus/WebM requires 48 kHz PCM")
+                }
+                sink = .opus(try OpusRecording(url: staged, channels: options.channels))
             case .wav:
                 let header = FakeMicrophone.wavHeader(rate: options.sampleRate, dataBytes: 0, channels: options.channels)
                 try header.write(to: staged, options: .withoutOverwriting)
@@ -48,15 +53,20 @@ internal final class DesktopRecordingFile {
     }
 
     func append(_ samples: [Float], frames count: Int) throws {
+        guard options.channels > 0, count >= 0, count <= samples.count / Int(options.channels) else {
+            throw RecorderError("Invalid recording frame count")
+        }
         let sampleCount = count * Int(options.channels)
         switch sink {
+        case .opus(let encoder):
+            try encoder.append(samples.prefix(sampleCount))
         case .wav(let file):
             let bytes = (frames + UInt64(count)) * UInt64(options.channels) * 2
             guard bytes <= UInt32.max - 36 else { throw RecorderError("The recording is too long for a WAV file") }
             if pcm.count < sampleCount { pcm = Array(repeating: 0, count: sampleCount) }
             for i in 0..<sampleCount {
                 let x = samples[i].isFinite ? min(1, max(-1, samples[i])) : 0
-                pcm[i] = Int16(clamping: Int((x * 32_768).rounded())).littleEndian
+                pcm[i] = Int16(clamping: Int((x * 32_767).rounded())).littleEndian
             }
             try pcm.withUnsafeBytes { try file.write(contentsOf: $0.prefix(sampleCount * 2)) }
         case .aac(let handle):
@@ -74,6 +84,8 @@ internal final class DesktopRecordingFile {
         var error = [CChar](repeating: 0, count: 512)
         let size = error.count
         switch sink {
+        case .opus(let encoder):
+            try encoder.finish(duration: duration)
         case .wav(let file):
             let bytes = UInt32(frames * UInt64(options.channels) * 2)
             try file.seek(toOffset: 0)
@@ -94,7 +106,7 @@ internal final class DesktopRecordingFile {
         switch sink {
         case .aac(let handle): rune_mic_aac_close(handle)
         case .wav(let file): try? file.close()
-        case nil: break
+        case .opus, nil: break
         }
         sink = nil
         try? FileManager.default.removeItem(at: staged)

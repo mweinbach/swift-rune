@@ -54,15 +54,15 @@ public struct Mods: Sendable, Hashable, Codable {
     public static let none = Mods()
 
     /// A native Apple Command, or a scripted Command independent of the physical Control key.
-    internal var isTextLineCommand: Bool { cmd && (KeyPlatform.current.isMac || !ctrl) }
+    internal var isTextLineCommand: Bool { isTextLineCommand(on: .current) }
+
+    internal func isTextLineCommand(on platform: KeyPlatform) -> Bool {
+        platform.isMac ? ChordBits.held(self, platform: platform) & ChordBits.primary != 0 : cmd && !ctrl && !logo
+    }
 
     /// Platform primary shortcut modifier (`cmd` on Apple window hosts, `ctrl` elsewhere).
     public var primaryCommand: Bool {
-        #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-        return cmd
-        #else
-        return ctrl
-        #endif
+        KeyPlatform.current.isMac ? cmd : ctrl
     }
 }
 
@@ -97,6 +97,9 @@ public enum Key: Sendable, Hashable {
     case modeChange
     /// Next keyboard layout group (`ISO_Next_Group`, DOM `"GroupNext"`). Text fields ignore it.
     case groupNext
+    /// Hardware media transport. Dispatch requires the window to opt in with mediaKeys().
+    case media(MediaKey)
+    case browserBack, browserForward
     case pause
     case modifier(ModifierKey, pressed: Bool)
 
@@ -141,7 +144,20 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
     }
 
     public init(chordMods: [ChordMod], key chordKey: ChordKey, platform: KeyPlatform = .current) {
-        let bits = chordMods.reduce(UInt8(0)) { $0 | $1.bit }
+        var bits = chordMods.reduce(UInt8(0)) { $0 | $1.bit }
+        if chordKey == .char("{") || chordKey == .char("}") { bits |= ChordBits.shift }
+        let chordKey: ChordKey = switch chordKey {
+        case .char("{"): .char("[")
+        case .char("}"): .char("]")
+        case .char("\t"): .tab
+        case .char("\n"), .char("\r"): .enter
+        case .char("\u{1b}"): .escape
+        case .char("\u{8}"): .backspace
+        case .char("\u{7f}"): .delete
+        case .char(let c) where c.isASCII: .char(ChordTable.lowerChar(c))
+        case .function(let n): .function(min(24, max(1, n)))
+        default: chordKey
+        }
         self.chordModBits = bits
         self.chordKey = chordKey
         let resolvedMods = ChordBits.modsFromBits(bits, platform: platform)
@@ -170,7 +186,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
             return []
         }
         var out: [Chord] = []
-        for rawPart in trimmed.split(separator: ",", omittingEmptySubsequences: false) {
+        for rawPart in ShortcutScanner(trimmed).alternatives() {
             let part = String(rawPart).trimmingCharacters(in: .whitespacesAndNewlines)
             out.append(try parse(part, platform: platform))
         }
@@ -193,10 +209,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
                 throw ChordError.trailingPlus
             }
             let modsPart = String(beforeFinalPlus.dropLast())
-            if modsPart.trimmingCharacters(in: .whitespaces).isEmpty {
-                throw ChordError.unknownModifier("")
-            }
-            modifierTokens = modsPart.split(separator: "+", omittingEmptySubsequences: false).map {
+            modifierTokens = modsPart.trimmingCharacters(in: .whitespaces).isEmpty ? [] : modsPart.split(separator: "+", omittingEmptySubsequences: false).map {
                 String($0).trimmingCharacters(in: .whitespaces)
             }
             keyToken = "+"
@@ -221,15 +234,9 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
             bits |= cm.bit
         }
 
-        guard var parsedChordKey = ChordTable.chordKey(named: keyToken) else {
+        guard let parsedChordKey = ChordTable.chordKey(named: keyToken) else {
             throw ChordError.unknownKey(keyToken)
         }
-        // Per upstream chord.rs:135-136: only '{' and '}' fold unconditionally to Shift + '[' / ']'.
-        if case .char(let ch) = parsedChordKey, ch == "{" || ch == "}" {
-            parsedChordKey = (ch == "{") ? .char("[") : .char("]")
-            bits |= ChordBits.shift
-        }
-
         var modsList: [ChordMod] = []
         if (bits & ChordBits.primary) != 0 { modsList.append(.primary) }
         if (bits & ChordBits.ctrl) != 0 { modsList.append(.ctrl) }
@@ -250,25 +257,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
     }
 
     public func matches(_ ev: KeyEvent, on platform: KeyPlatform) -> Bool {
-        let want = ChordBits.fold(chordModBits, platform: platform)
-        let got = ChordBits.held(ev.mods, platform: platform)
-        guard let gotKey = ChordTable.chordKey(from: ev.key) else { return false }
-        if want == got && gotKey == chordKey {
-            return true
-        }
-        // Fallback 1 (chord.rs:214): Shift+[ / Shift+{ — event carries Shift and typed a US shifted char.
-        if want == got, ev.mods.shift, case .char(let typed) = gotKey,
-           let unshifted = ChordTable.usUnshifted(typed), .char(unshifted) == chordKey {
-            return true
-        }
-        // Fallback 2 (chord.rs:219): OS delivered Shift alongside non-alphanumeric shifted char (e.g. mod+plus vs Shift+=).
-        if (want | ChordBits.shift) == got,
-           case .char(let ch) = chordKey,
-           !ch.isLetter, !ch.isNumber,
-           gotKey == .char(ch) {
-            return true
-        }
-        return false
+        matches(ev, keyModifierState: KeyModifierState(), on: platform)
     }
 
     public func sameKeys(_ other: Chord, on platform: KeyPlatform = .current) -> Bool {
@@ -285,21 +274,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
     }
 
     public func keycaps(on platform: KeyPlatform = .current) -> [String] {
-        var caps: [String] = mods(on: platform).map { mod in
-            switch (mod, platform) {
-            case (.primary, .mac): return "⌘"
-            case (.ctrl, .mac): return "⌃"
-            case (.alt, .mac): return "⌥"
-            case (.shift, .mac): return "⇧"
-            case (.super, .mac): return "⌘"
-            case (.primary, _), (.ctrl, _): return "Ctrl"
-            case (.alt, _): return "Alt"
-            case (.shift, _): return "Shift"
-            case (.super, .windows): return "Win"
-            case (.super, .linux): return "Super"
-            case (.hyper, _): return "Hyper"
-            }
-        }
+        var caps = mods(on: platform).map { $0.keycap(on: platform) }
         if platform.isMac,
            case .char(let ch) = chordKey,
            let keyName = MacOSCarbonKeyMap.carbonKeyName(for: .char(ch)),
@@ -380,6 +355,9 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
         case .scrollLock: return "scrolllock"
         case .modeChange: return "modechange"
         case .groupNext: return "groupnext"
+        case .media(let key): return key.canonicalName
+        case .browserBack: return "browserback"
+        case .browserForward: return "browserforward"
         case .pause: return "pause"
         }
     }
@@ -411,6 +389,9 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
         case .scrollLock: return "Scroll Lock"
         case .modeChange: return "Mode Change"
         case .groupNext: return "Group Next"
+        case .browserBack: return "Back"
+        case .browserForward: return "Forward"
+        case .media(let key): return mac ? key.keycapLabel : key.transportLabel
         case .pause: return "Pause"
         }
     }
@@ -502,18 +483,113 @@ extension Keybind where Action == Void {
 /// Rich clipboard payload (`rune::ClipboardContent`): plain text and optionally HTML, RTF, an
 /// image and files. Its description shows only sizes, never the contents.
 public struct ClipboardContent: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
-    public var text: String
-    public var html: String?
-    public var rtf: String?
-    public var image: ClipboardImage?
-    /// Files on the clipboard. Like the image, only pastes to a hook carry them (`ClipboardContent::files`).
-    public var files: [URL]
-    /// The clipboard still holds the pill copy this runtime wrote last (`own_pills`). Not part of equality.
-    internal var ownPills: Bool = false
-    /// Custom MIME forms written beside the others in one copy, in insertion order (`ClipboardContent::custom`); add with `withType(_:_:)`.
-    public internal(set) var customTypes: [(mime: String, bytes: Data)] = []
-    /// MIME types the OS clipboard advertised when this content was read; empty when unknown (`offered_types`). Not part of equality.
-    public internal(set) var offeredTypes: [String] = []
+    /// Keep a plain copy small. Rich and metadata-only forms share storage
+    /// until either value is changed. Only this value type mutates the box.
+    private struct Extras: Sendable {
+        var html: String?
+        var rtf: String?
+        var image: ClipboardImage?
+        var files: [URL] = []
+        var url: String?
+        var urlTitle: String?
+        var webFiles: [WebFile] = []
+        var custom: [(mime: String, bytes: Data)] = []
+        var offered: [String] = []
+        var ownPills = false
+        var offeredOnly = false
+    }
+
+    private final class Storage: @unchecked Sendable {
+        var value: Extras
+        init(_ value: Extras) { self.value = value }
+    }
+
+    private var storage: Storage?
+    public var text: String {
+        didSet { if offeredOnly { offeredOnly = false } }
+    }
+
+    private mutating func set<Value>(_ key: WritableKeyPath<Extras, Value>, _ value: Value, empty: Bool) {
+        if storage == nil && empty { return }
+        if !isKnownUniquelyReferenced(&storage) { storage = Storage(storage?.value ?? Extras()) }
+        storage!.value[keyPath: key] = value
+    }
+
+    public var html: String? {
+        get { storage?.value.html }
+        set { set(\.html, newValue, empty: newValue == nil) }
+    }
+
+    public var rtf: String? {
+        get { storage?.value.rtf }
+        set { set(\.rtf, newValue, empty: newValue == nil) }
+    }
+
+    public var image: ClipboardImage? {
+        get { storage?.value.image }
+        set { set(\.image, newValue, empty: newValue == nil) }
+    }
+
+    /// Files on the clipboard. Only pastes to a hook carry them.
+    public internal(set) var url: String? {
+        get { storage?.value.url }
+        set { set(\.url, newValue, empty: newValue == nil) }
+    }
+
+    public internal(set) var urlTitle: String? {
+        get { storage?.value.urlTitle }
+        set { set(\.urlTitle, newValue, empty: newValue == nil) }
+    }
+
+    public func withURL(_ url: String) -> Self { addingURL(url, title: nil, textFallback: true) }
+
+    public func withURLAndTitle(_ url: String, title: String) -> Self {
+        addingURL(url, title: title, textFallback: true)
+    }
+
+    internal func addingURL(_ url: String, title: String?, textFallback: Bool) -> Self {
+        guard let clean = ClipboardURIList.sanitizeURL(url) else { return self }
+        var copy = self
+        if textFallback && copy.text.isEmpty { copy.text = clean }
+        copy.url = clean
+        copy.urlTitle = title.flatMap(ClipboardURIList.sanitizeURLTitle)
+        return copy
+    }
+
+    public var files: [URL] {
+        get { storage?.value.files ?? [] }
+        set { set(\.files, newValue, empty: newValue.isEmpty) }
+    }
+
+    /// Browser File handles. They have no filesystem path and are read lazily.
+    public internal(set) var webFiles: [WebFile] {
+        get { storage?.value.webFiles ?? [] }
+        set { set(\.webFiles, newValue, empty: newValue.isEmpty) }
+    }
+
+    /// Custom MIME forms in insertion order. Add with withType(_:_:).
+    public internal(set) var customTypes: [(mime: String, bytes: Data)] {
+        get { storage?.value.custom ?? [] }
+        set { set(\.custom, newValue, empty: newValue.isEmpty) }
+    }
+
+    /// Types advertised by the OS, even when no form could be decoded.
+    public internal(set) var offeredTypes: [String] {
+        get { storage?.value.offered ?? [] }
+        set { set(\.offered, newValue, empty: newValue.isEmpty) }
+    }
+
+    /// An unreadable or custom-only offer must never become an empty text
+    /// paste, which could delete a selection.
+    internal var offeredOnly: Bool {
+        get { storage?.value.offeredOnly ?? false }
+        set { set(\.offeredOnly, newValue, empty: !newValue) }
+    }
+
+    internal var ownPills: Bool {
+        get { storage?.value.ownPills ?? false }
+        set { set(\.ownPills, newValue, empty: !newValue) }
+    }
 
     /// Whether this clipboard content still holds the pill copy written by Rune (`ClipboardContent::has_own_pills`).
     public var hasOwnPills: Bool {
@@ -523,20 +599,20 @@ public struct ClipboardContent: Sendable, Equatable, CustomStringConvertible, Cu
 
     public init(_ text: String = "", html: String? = nil, rtf: String? = nil, image: ClipboardImage? = nil, files: [URL] = []) {
         self.text = text
-        self.html = html
-        self.rtf = rtf
-        self.image = image
-        self.files = files
+        if html != nil || rtf != nil || image != nil || !files.isEmpty {
+            self.storage = Storage(Extras(html: html, rtf: rtf, image: image, files: files))
+        }
     }
 
     public static func == (a: ClipboardContent, b: ClipboardContent) -> Bool {
         a.text == b.text && a.html == b.html && a.rtf == b.rtf && a.image == b.image && a.files == b.files
-            && a.customTypes.elementsEqual(b.customTypes, by: { $0.mime == $1.mime && $0.bytes == $1.bytes })
+            && a.url == b.url && a.urlTitle == b.urlTitle
+            && a.webFiles == b.webFiles && a.customTypes.elementsEqual(b.customTypes, by: { $0.mime == $1.mime && $0.bytes == $1.bytes })
     }
 
     public var description: String {
         "ClipboardContent(text: \(text.utf8.count), html: \(html.map { String($0.utf8.count) } ?? "nil"), "
-            + "rtf: \(rtf.map { String($0.utf8.count) } ?? "nil"), image: \(image.map { "\($0.width)x\($0.height)" } ?? "nil"), files: \(files.count))"
+            + "rtf: \(rtf.map { String($0.utf8.count) } ?? "nil"), image: \(image.map { "\($0.width)x\($0.height)" } ?? "nil"), files: \(files.count), url: \(url.map { String($0.utf8.count) } ?? "nil"), webFiles: \(webFiles.count), custom: \(customTypes.count))"
     }
 
     public var debugDescription: String { description }
@@ -598,7 +674,7 @@ public struct TextEdit: Sendable, Equatable {
         var secondary: [Caret] = []
         var marks: [TextMark]
         var richMarks: [RichMarkRange]
-        var blocks: [Block]
+        var blocks: SparseBlocks
         var softBreaks: [Int]
         /// Where this snapshot's raw text shifts start in `transformShiftLog` (upstream 888cd328d).
         var shiftGeneration: Int = -1
@@ -609,7 +685,82 @@ public struct TextEdit: Sendable, Equatable {
     public static let maxHistoryBytes = 1024 * 1024
     public static let multilineSecureMask = "••••••••••••"
 
-    public private(set) var text: String
+    // Ordinary drafts keep Swift String's native in-place and copy-on-write
+    // paths. In secure mode only the immutable allocation is retained.
+    private var ordinaryText: String
+    private var secretText: SecureTextBytes?
+
+    /// Secure edits own private UTF-8 bytes. Replacing them drops this
+    /// editor's ownership and the last owner zeroes the allocation. Swift
+    /// Strings passed in or read out remain under the caller's control.
+    public private(set) var text: String {
+        get { secretText?.string ?? ordinaryText }
+        set {
+            if isSecure {
+                secretText = SecureTextBytes.copy(newValue)
+            } else {
+                ordinaryText = newValue
+            }
+        }
+        _modify {
+            if isSecure {
+                var copy = secretText?.string ?? ""
+                defer { secretText = SecureTextBytes.copy(copy) }
+                yield &copy
+            } else {
+                yield &ordinaryText
+            }
+        }
+    }
+
+    /// Borrows the exact UTF-8 bytes without constructing a String for secure
+    /// input. The pointer is valid only inside the callback.
+    public func withUTF8<Result>(_ body: (UnsafeBufferPointer<UInt8>) throws -> Result) rethrows -> Result {
+        if let secretText { return try secretText.withUTF8(body) }
+        var value = ordinaryText
+        return try value.withUTF8(body)
+    }
+
+    internal var textByteCount: Int { secretText?.count ?? ordinaryText.utf8.count }
+
+    /// A consumed input key can move the caret without calling the ordinary
+    /// editor path. Keep only the committed bytes and selection, leaving
+    /// draft history and callbacks unretained. A secure snapshot shares the
+    /// same immutable allocation until the last owner releases it.
+    internal final class CaretFollowCheck {
+        let path: String
+        private let ordinary: String
+        private let secret: SecureTextBytes?
+        private let anchor, cursor: Int
+        private let secondary: [SecondaryCaret]
+        private let affinity: TextAffinity
+
+        init(path: String, edit: TextEdit) {
+            self.path = path
+            ordinary = edit.ordinaryText
+            secret = edit.secretText
+            anchor = edit.anchor
+            cursor = edit.cursor
+            secondary = edit.secondaryCaretsStorage
+            affinity = edit.caretAffinity
+        }
+
+        func changed(_ edit: TextEdit) -> Bool {
+            guard cursor == edit.cursor, anchor == edit.anchor, affinity == edit.caretAffinity,
+                  secondary.elementsEqual(edit.secondaryCaretsStorage, by: {
+                      $0.anchor == $1.anchor && $0.focus == $1.focus
+                  }) else { return true }
+            if let secret {
+                if secret === edit.secretText { return false }
+                return secret.withUTF8 { bytes in edit.withUTF8 { !bytes.elementsEqual($0) } }
+            }
+            if let current = edit.secretText {
+                return current.withUTF8 { !ordinary.utf8.elementsEqual($0) }
+            }
+            return !HistoryText.sameBytes(ordinary, edit.ordinaryText)
+        }
+    }
+
     /// Active caret position in UTF-8 bytes (`0...text.utf8.count`).
     public private(set) var cursor: Int
     /// Selection anchor in UTF-8 bytes (`anchor == cursor` when collapsed).
@@ -629,51 +780,28 @@ public struct TextEdit: Sendable, Equatable {
     }
     /// Whether Home/End jump to visual line boundaries on macOS (`TextEdit::line_home_end`).
     public var lineHomeEnd: Bool = false
-    /// Maximum number of Unicode scalar values the field may hold via editing (`El::max_len`,
-    /// `TextEdit::set_max_len`, upstream `ff7554370`). `nil` means unlimited.
-    public var maxLen: Int? = nil
-
-    /// Sets the field's maximum Unicode scalar count (`TextEdit::set_max_len`, upstream `ff7554370`).
-    public mutating func setMaxLen(_ max: Int?) {
-        maxLen = max
+    /// Insertion limits do not truncate existing text when the limit changes.
+    public var inputBudget: InputBudget?
+    internal var automaticSubstitutions = TextSubstitutions.none
+    internal var userTextReplacements: [UserTextReplacement]?
+    internal var customQuotes: TextQuoteStorage?
+    internal var fieldSubstitutionSource: FieldSubstitutionSource?
+    /// A plain Return in a multiline field inserts a new line. The primary
+    /// shortcut modifier plus Return submits the field.
+    public var returnInsertsNewline = false
+    public var maxLen: Int? {
+        get { inputBudget?.max }
+        set { inputBudget = newValue.map(InputBudget.chars) }
     }
 
-    /// Builder form of `setMaxLen(_:)`.
+    public mutating func setMaxLen(_ max: Int?) { maxLen = max }
+
     public func withMaxLen(_ max: Int?) -> TextEdit {
         var copy = self
         copy.maxLen = max
         return copy
     }
 
-    /// Cuts `s` to what fits in place of `range` under `maxLen`, at an extended grapheme cluster
-    /// edge (Unicode scalar count, matching `crates/rune-edit/src/replace.rs::fit`).
-    internal func fit(replacing range: Range<Int>, with s: String) -> String {
-        guard let maxCount = maxLen else { return s }
-        let limit = max(0, maxCount)
-        let a = range.lowerBound
-        let b = range.upperBound
-        let tailBytes = max(0, text.utf8.count - b)
-        if s.isEmpty || (a + tailBytes + s.utf8.count <= limit) {
-            return s
-        }
-        let utf8 = text.utf8
-        let aIdx = utf8.index(utf8.startIndex, offsetBy: min(a, utf8.count))
-        let bIdx = utf8.index(utf8.startIndex, offsetBy: min(b, utf8.count))
-        let kept = text[..<aIdx].unicodeScalars.count + text[bIdx...].unicodeScalars.count
-        let room = max(0, limit - kept)
-        if s.unicodeScalars.count <= room {
-            return s
-        }
-        var used = 0
-        var endIdx = s.startIndex
-        for idx in s.indices {
-            let next = s.index(after: idx)
-            used += s[idx..<next].unicodeScalars.count
-            if used > room { break }
-            endIdx = next
-        }
-        return String(s[..<endIdx])
-    }
     /// Internal multi-caret storage carrying per-caret vertical column goal and affinity.
     internal var secondaryCaretsStorage: [SecondaryCaret] = []
     /// Secondary carets for multi-caret editing (`TextEdit::carets`).
@@ -703,6 +831,7 @@ public struct TextEdit: Sendable, Equatable {
     // A standalone plain edit accepts paragraphs. A standalone password defaults to one line.
     // Keep the author's choice when the view changes its bound field mode.
     private var authoredMultiline: Bool?
+    internal var explicitlyMultiline: Bool { authoredMultiline == true }
     private var fieldMultiline: Bool?
     public var multiline: Bool {
         get { fieldMultiline ?? authoredMultiline ?? !isSecure }
@@ -723,9 +852,12 @@ public struct TextEdit: Sendable, Equatable {
     public var isSecure: Bool = false {
         didSet {
             if isSecure && !oldValue {
+                secretText = SecureTextBytes.copy(ordinaryText)
+                ordinaryText = ""
                 undoStack.removeAll()
                 redoStack.removeAll()
                 historyBytes = 0
+                historyTrimAfterBytes = 0
                 historyRun = .closed
                 if undoGroupState.isOpen {
                     undoGroupState = .unrecorded
@@ -733,7 +865,7 @@ public struct TextEdit: Sendable, Equatable {
                 secondaryCaretsStorage.removeAll()
                 marks.removeAll()
                 richMarks.removeAll()
-                blocks.removeAll()
+                blockStorage = SparseBlocks(count: 0)
                 softBreaks.removeAll()
                 typingStyle = .inherited
                 preedit = nil
@@ -741,6 +873,8 @@ public struct TextEdit: Sendable, Equatable {
                 concealedStorage.removeAll()
                 replacementStorage.removeAll()
             } else if !isSecure && oldValue {
+                ordinaryText = secretText?.string ?? ""
+                secretText = nil
                 if case .unrecorded = undoGroupState {
                     syncRichInvariants()
                     undoGroupState = .open(makeSnapshot())
@@ -751,11 +885,38 @@ public struct TextEdit: Sendable, Equatable {
     public var isRevealed: Bool = false
     /// Whether this field holds keyboard focus, as the shell or app records it
     /// (`TextEdit::focused`); kept across `replaceText`.
-    public var focused: Bool = false
+    public var focused: Bool {
+        get { focusIdentity != nil }
+        set {
+            if newValue != focused {
+                focusIdentity = newValue ? EditorFocusIdentity() : nil
+            }
+        }
+    }
+    // Focus provenance is deliberately absent from Equatable. Two public
+    // values with identical content and focus compare equally across windows.
+    internal private(set) var focusIdentity: EditorFocusIdentity?
     public var spellcheckEnabled: Bool = false
     public var marks: [TextMark] = []
     public internal(set) var richMarks: [RichMarkRange] = []
-    public internal(set) var blocks: [Block] = [.paragraph]
+    internal var blockStorage = SparseBlocks(count: 1) {
+        didSet {
+            if oldValue != blockStorage {
+                denseBlocks = blockStorage.count > 1 ? DenseBlockCache() : nil
+            }
+        }
+    }
+    private var denseBlocks: DenseBlockCache?
+    internal var hasCachedBlocks: Bool { denseBlocks?.hasValue == true }
+
+    /// The public per-line view is materialized only when a caller asks for it.
+    public internal(set) var blocks: [Block] {
+        get {
+            if blockStorage.count == 1 && blockStorage.isPlain { return DenseBlockCache.singleParagraph }
+            return denseBlocks?.get(blockStorage) ?? blockStorage.dense()
+        }
+        set { blockStorage = SparseBlocks(newValue) }
+    }
     public internal(set) var softBreaks: [Int] = []
     public var allowedRichMarks: RichMark.AllowMask? = nil {
         didSet { syncRichInvariants() }
@@ -769,22 +930,54 @@ public struct TextEdit: Sendable, Equatable {
     public internal(set) var caretAffinity: TextAffinity = .downstream
     /// Optional Ctrl+Shift forced paragraph direction (`direction_keys.rs`).
     public var dir: FieldDir = .natural
+    private var composition: (bytes: SecureTextBytes?, cursor: Range<Int>?)? {
+        didSet { preeditMapCache = composition == nil ? nil : DisplayMapCache() }
+    }
+
+    internal var preeditByteCount: Int? {
+        guard let composition else { return nil }
+        return composition.bytes?.count ?? 0
+    }
+
     /// Optional open IME composition `(preeditText, cursorRangeInBytes)`.
-    public var preedit: (text: String, cursor: Range<Int>?)? = nil {
-        didSet {
-            if preedit == nil && !preeditClauses.isEmpty {
-                preeditClauses.removeAll()
+    /// A replacement, commit or cancellation drops the old owned bytes.
+    public var preedit: (text: String, cursor: Range<Int>?)? {
+        get {
+            guard let composition else { return nil }
+            return (composition.bytes?.string ?? "", composition.cursor)
+        }
+        set {
+            if let newValue, !isSecure {
+                composition = (SecureTextBytes.copy(newValue.text), newValue.cursor)
+            } else {
+                composition = nil
+                if !preeditClauses.isEmpty { preeditClauses.removeAll() }
             }
         }
     }
+
+    /// Borrows an open composition during the callback. Returns nil when
+    /// the field has no preedit. The pointer must not escape the callback.
+    public func withPreeditUTF8<Result>(
+        _ body: (UnsafeBufferPointer<UInt8>) throws -> Result
+    ) rethrows -> Result? {
+        guard let composition else { return nil }
+        if let bytes = composition.bytes { return try bytes.withUTF8(body) }
+        return try body(UnsafeBufferPointer(start: nil, count: 0))
+    }
+
     /// Platform-supplied IME clauses for the open preedit composition (`rune::edit::Clause`).
-    public var preeditClauses: [ImeClause] = []
+    public var preeditClauses: [ImeClause] = [] {
+        didSet {
+            if isSecure && !preeditClauses.isEmpty { preeditClauses.removeAll() }
+        }
+    }
     /// Set when the last key press in `handleKey` requested blurring focus (e.g. non-composing Escape).
     public private(set) var didRequestBlur: Bool = false
     private var editedTag: Bool = false
 
     /// Whether `text` is non-empty and still holds the value last set via `init` or `replaceText` (`TextEdit::is_pristine`).
-    public var isPristine: Bool { !text.isEmpty && !editedTag }
+    public var isPristine: Bool { textByteCount != 0 && !editedTag }
 
     /// Marks the current `text` as user-edited (`!isPristine`, `TextEdit::mark_edited`).
     public mutating func markEdited() { editedTag = true }
@@ -794,10 +987,30 @@ public struct TextEdit: Sendable, Equatable {
 
     /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y
     /// (`TextEdit::concealed`, upstream 226090a5e).
-    internal var concealedStorage: [Range<Int>] = []
+    internal var concealedStorage: [Range<Int>] {
+        get { plainMapCache?.concealed ?? [] }
+        set { installDisplayTransforms(newValue, replacementStorage) }
+    }
     /// Sorted, disjoint replacement text drawn in place of model ranges (`TextEdit::replacements`,
     /// upstream 17b7cc5ac).
-    internal var replacementStorage: [TextReplacement] = []
+    internal var replacementStorage: [TextReplacement] {
+        get { plainMapCache?.replacements ?? [] }
+        set { installDisplayTransforms(concealedStorage, newValue) }
+    }
+
+    // Identity editors stay allocation-free. Copying a transformed or composing
+    // editor shares both read caches without making them part of value equality.
+    internal private(set) var plainMapCache: DisplayMapCache?
+    internal private(set) var preeditMapCache: DisplayMapCache?
+
+    internal mutating func installDisplayTransforms(
+        _ concealed: [Range<Int>], _ replacements: [TextReplacement]
+    ) {
+        plainMapCache = concealed.isEmpty && replacements.isEmpty ? nil
+            : DisplayMapCache(concealed: concealed, replacements: replacements)
+        if composition != nil { preeditMapCache = DisplayMapCache() }
+    }
+
     /// Strict left-to-right byte-order drawing (`TextEdit::byte_order`, upstream 17b7cc5ac).
     internal var byteOrderStorage: Bool = false
     /// Raw text shifts since the last recorded undo step, so undo/redo rebases display transforms
@@ -807,12 +1020,13 @@ public struct TextEdit: Sendable, Equatable {
 
     private var undoStack: [HistoryChange] = []
     private var redoStack: [HistoryChange] = []
-    private var historyBytes: Int = 0
+    private(set) var historyBytes: Int = 0
+    private(set) var historyTrimAfterBytes: Int = 0
     private var historyRun: HistoryRun = .closed
     private var undoGroupState: UndoGroupState = .closed
 
     public static func == (lhs: TextEdit, rhs: TextEdit) -> Bool {
-        lhs.text == rhs.text &&
+        (lhs.secretText === rhs.secretText ? lhs.ordinaryText == rhs.ordinaryText : lhs.text == rhs.text) &&
         lhs.cursor == rhs.cursor &&
         lhs.anchor == rhs.anchor &&
         lhs.secondaryCaretsStorage == rhs.secondaryCaretsStorage &&
@@ -825,7 +1039,7 @@ public struct TextEdit: Sendable, Equatable {
         lhs.focused == rhs.focused &&
         lhs.marks == rhs.marks &&
         lhs.richMarks == rhs.richMarks &&
-        lhs.blocks == rhs.blocks &&
+        lhs.blockStorage == rhs.blockStorage &&
         lhs.softBreaks == rhs.softBreaks &&
         lhs.dir == rhs.dir &&
         lhs.preedit?.text == rhs.preedit?.text &&
@@ -833,16 +1047,20 @@ public struct TextEdit: Sendable, Equatable {
         lhs.preeditClauses == rhs.preeditClauses &&
         lhs.concealedStorage == rhs.concealedStorage &&
         lhs.replacementStorage == rhs.replacementStorage &&
-        lhs.byteOrderStorage == rhs.byteOrderStorage
+        lhs.byteOrderStorage == rhs.byteOrderStorage &&
+        lhs.automaticSubstitutions == rhs.automaticSubstitutions &&
+        lhs.userTextReplacements == rhs.userTextReplacements &&
+        (lhs.customQuotes === rhs.customQuotes || lhs.customQuotes?.style == rhs.customQuotes?.style)
     }
 
     public init(_ initial: String = "") {
-        self.text = initial
+        self.ordinaryText = initial
         let end = initial.utf8.count
         self.cursor = end
         self.anchor = end
         let lineCount = 1 + initial.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
-        self.blocks = Array(repeating: .paragraph, count: lineCount)
+        self.blockStorage = SparseBlocks(count: lineCount)
+        self.denseBlocks = lineCount > 1 ? DenseBlockCache() : nil
     }
 
     public init(_ initial: String = "", multiline: Bool) {
@@ -880,7 +1098,7 @@ public struct TextEdit: Sendable, Equatable {
         marks.removeAll()
         richMarks.removeAll()
         let lineCount = isSecure ? 0 : 1 + value.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
-        blocks = Array(repeating: .paragraph, count: lineCount)
+        blockStorage = SparseBlocks(count: lineCount)
         softBreaks.removeAll()
         concealedStorage.removeAll()
         replacementStorage.removeAll()
@@ -908,7 +1126,7 @@ public struct TextEdit: Sendable, Equatable {
     public mutating func selectAll() {
         breakHistoryGroup()
         anchor = 0
-        cursor = text.utf8.count
+        cursor = textByteCount
         secondaryCaretsStorage.removeAll()
         typingStyle = .inherited
         caretColumn = .free
@@ -987,7 +1205,7 @@ public struct TextEdit: Sendable, Equatable {
     public mutating func selectWord(atUTF8Offset offset: Int) {
         breakHistoryGroup()
         let snapped = snapToGraphemeBoundary(offset)
-        let left = prevWordBoundary(from: snapped == text.utf8.count ? snapped : nextGraphemeBoundary(from: snapped))
+        let left = prevWordBoundary(from: snapped == textByteCount ? snapped : nextGraphemeBoundary(from: snapped))
         let right = nextWordBoundary(from: left)
         anchor = left
         cursor = right
@@ -1015,38 +1233,52 @@ public struct TextEdit: Sendable, Equatable {
     }
 
     internal func wordUnitRange(atUTF8Offset offset: Int) -> (Int, Int) {
-        let snapped = snapToGraphemeBoundary(offset)
-        let left = prevWordBoundary(from: snapped == text.utf8.count ? snapped : nextGraphemeBoundary(from: snapped))
-        let right = nextWordBoundary(from: left)
-        return (left, right)
+        SelectionMath.unitRange(in: text, at: snapToGraphemeBoundary(offset), unit: .word)
     }
 
     internal func hardLineParagraphRange(atUTF8Offset offset: Int) -> (Int, Int) {
         let lineIdx = lineIndexOfUTF8(offset)
         let lineRange = lineRangeUTF8(of: lineIdx)
-        let textCount = text.utf8.count
+        let textCount = textByteCount
         let end = (lineRange.upperBound < textCount) ? lineRange.upperBound + 1 : lineRange.upperBound
         return (lineRange.lowerBound, end)
     }
 
     /// Inserts `inserted` at the current caret (or every active caret in multi-caret mode).
     public mutating func insert(_ inserted: String) {
+        insert(inserted, kind: .other, userInput: false)
+    }
+
+    /// Apply an insertion originating from typing, IME, paste or a custom input handler.
+    public mutating func insertUser(_ inserted: String) {
         insert(inserted, kind: .other)
     }
 
-    internal mutating func insert(_ inserted: String, kind: EditKind) {
-        let filtered = sanitizeInput(inserted)
+    internal mutating func insert(_ inserted: String, kind: EditKind, userInput: Bool = true) {
+        insertSanitized(sanitizeInput(inserted), kind: kind, userInput: userInput, typed: false)
+    }
+
+    /// A single typed scalar can start its own substitution undo step.
+    /// Pasted text and programmatic insertions bypass this path.
+    private mutating func insertComposedText(_ inserted: String) {
+        let clean = sanitizeInput(inserted)
+        guard !clean.isEmpty else { return }
+        let kind: EditKind = clean.utf8.contains(10) || clean.utf8.contains(13) ? .lineBreak : .text
+        insertSanitized(clean, kind: kind, userInput: true, typed: true)
+    }
+
+    private mutating func insertSanitized(_ filtered: String, kind: EditKind, userInput: Bool, typed: Bool) {
         if !secondaryCaretsStorage.isEmpty && !isSecure {
-            multiInsert(filtered, kind: kind)
+            multiInsert(filtered, kind: kind, userInput: userInput)
             return
         }
         let rawRange = (isHiddenMultiline && isPristine)
-            ? (0..<text.utf8.count)
+            ? (0..<textByteCount)
             : selectedUTF8Range
         let covered = coverPills(rawRange.lowerBound, rawRange.upperBound)
         let range = covered.0..<covered.1
         let inserting = !filtered.isEmpty
-        let fitted = fit(replacing: range, with: filtered)
+        let fitted = fit(replacing: range, with: filtered, userInput: userInput)
         // Full: a key or paste cut to nothing changes nothing (a selection stays), and one that
         // adds nothing over no selection is no edit (`replace.rs`, upstream `ff7554370`).
         if fitted.isEmpty && (inserting || range.isEmpty) && maxLen != nil {
@@ -1067,6 +1299,10 @@ public struct TextEdit: Sendable, Equatable {
         preedit = nil
         recordUndoChange(before: before, kind: kind)
         markEdited()
+        if typed && !isSecure && substitutions().any() && newLen == filtered.utf8.count,
+           let scalar = filtered.unicodeScalars.first, scalar.utf8.count == newLen {
+            substituteAfterTyping(scalar, at: range.lowerBound)
+        }
     }
 
     /// Deletes backward (or the active selection, or previous word when `word == true`).
@@ -1084,7 +1320,7 @@ public struct TextEdit: Sendable, Equatable {
             syncRichInvariants()
             let lineIdx = lineIndexOfUTF8(cursor)
             let lineRange = lineRangeUTF8(of: lineIdx)
-            let blk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
+            let blk = lineIdx < blockStorage.count ? blockStorage[lineIdx] : .paragraph
             let isSoft = softBreaks.contains(lineIdx)
             if cursor == lineRange.lowerBound && !isSoft && blk != .paragraph {
                 switch blk {
@@ -1139,19 +1375,19 @@ public struct TextEdit: Sendable, Equatable {
         deleteForward(word: word, kind: .other)
     }
 
-    internal mutating func deleteForward(word: Bool, kind: EditKind) {
+    internal mutating func deleteForward(word: Bool, kind: EditKind, platform: KeyPlatform = .current) {
         if hasSelection || (isHiddenMultiline && isPristine) {
             insert("", kind: kind)
             return
         }
-        guard cursor < text.utf8.count else { return }
+        guard cursor < textByteCount else { return }
         let target: Int
         if let pillEnd = pillAfter(cursor) {
             target = pillEnd
         } else if !word && hasDisplayTransforms {
             target = displayDeleteTo(cursor)
         } else {
-            target = word ? nextWordBoundary(from: cursor) : nextGraphemeBoundary(from: cursor)
+            target = word ? nextWord(cursor, platform: platform) : nextGraphemeBoundary(from: cursor)
         }
         let covered = coverPills(cursor, target)
         let range = covered.0..<covered.1
@@ -1186,7 +1422,8 @@ public struct TextEdit: Sendable, Equatable {
         setCursor(utf8Offset: nextPos, extendSelection: extend)
     }
 
-    public mutating func moveRight(extend: Bool = false, word: Bool = false, toLineBoundary: Bool = false) {
+    public mutating func moveRight(extend: Bool = false, word: Bool = false, toLineBoundary: Bool = false,
+                                   platform: KeyPlatform = .current) {
         if !extend && hasSelection && !word && !toLineBoundary {
             collapseSelectionToEnd()
             return
@@ -1195,7 +1432,7 @@ public struct TextEdit: Sendable, Equatable {
         if toLineBoundary {
             nextPos = lineEnd(for: cursor)
         } else if word {
-            nextPos = nextWordBoundary(from: cursor)
+            nextPos = nextWord(cursor, platform: platform)
         } else if let pillEnd = pillAfter(cursor) {
             nextPos = pillEnd
         } else if hasDisplayTransforms {
@@ -1206,7 +1443,7 @@ public struct TextEdit: Sendable, Equatable {
         setCursor(utf8Offset: nextPos, extendSelection: extend)
     }
 
-    private mutating func moveVerticalKey(down: Bool, extend: Bool, layout: ShapedText?, textSystem: TextSystem?, pixelScale: Float) {
+    internal mutating func moveVerticalKey(down: Bool, extend: Bool, layout: ShapedText?, textSystem: TextSystem?, pixelScale: Float) {
         if let layout {
             moveLine(delta: down ? 1 : -1, in: layout, textSystem: textSystem ?? TextSystem(), pixelScale: pixelScale, extend: extend)
         } else if down {
@@ -1216,7 +1453,7 @@ public struct TextEdit: Sendable, Equatable {
         }
     }
 
-    private mutating func moveToLineEdge(end: Bool, extend: Bool, layout: ShapedText?, textSystem: TextSystem?) {
+    internal mutating func moveToLineEdge(end: Bool, extend: Bool, layout: ShapedText?, textSystem: TextSystem?) {
         if let layout, layout.cursorLineCount > 0 {
             lineEdge(end: end, in: layout, textSystem: textSystem ?? TextSystem(), extend: extend)
         } else if hasDisplayTransforms {
@@ -1245,13 +1482,13 @@ public struct TextEdit: Sendable, Equatable {
 
     public mutating func moveDown(extend: Bool = false) {
         guard multiline else {
-            setCursor(utf8Offset: text.utf8.count, extendSelection: extend)
+            setCursor(utf8Offset: textByteCount, extendSelection: extend)
             return
         }
         let curLineStart = lineStart(for: cursor)
         let curLineEnd = lineEnd(for: cursor)
-        guard curLineEnd < text.utf8.count else {
-            setCursor(utf8Offset: text.utf8.count, extendSelection: extend)
+        guard curLineEnd < textByteCount else {
+            setCursor(utf8Offset: textByteCount, extendSelection: extend)
             return
         }
         let colChars = graphemeCount(from: curLineStart, to: cursor)
@@ -1278,7 +1515,8 @@ public struct TextEdit: Sendable, Equatable {
         if !secondaryCaretsStorage.isEmpty && !isSecure {
             multiPaste(s)
         } else {
-            insert(s)
+            // Normalize only once. A lone CR before a CRLF is significant.
+            insertSanitized(s, kind: .other, userInput: true, typed: false)
         }
     }
 
@@ -1287,12 +1525,12 @@ public struct TextEdit: Sendable, Equatable {
         isRevealed = false
         guard isSecure else { return }
         text = displayString
-        let end = text.utf8.count
+        let end = textByteCount
         cursor = end
         anchor = end
         marks.removeAll()
         richMarks.removeAll()
-        blocks.removeAll()
+        blockStorage = SparseBlocks(count: 0)
         softBreaks.removeAll()
         typingStyle = .inherited
         preedit = nil
@@ -1304,11 +1542,15 @@ public struct TextEdit: Sendable, Equatable {
         !isSecure && !undoGroupState.isOpen
     }
 
+    /// Whether an edit can be recovered from either history stack.
+    public var hasHistory: Bool { !undoStack.isEmpty || !redoStack.isEmpty }
+
     /// Drops the undo and redo stacks while keeping the document and selection (`history.rs:153`).
     public mutating func clearHistory() {
         undoStack.removeAll()
         redoStack.removeAll()
         historyBytes = 0
+        historyTrimAfterBytes = 0
         historyRun = .closed
         if undoGroupState.isOpen {
             syncRichInvariants()
@@ -1351,17 +1593,16 @@ public struct TextEdit: Sendable, Equatable {
             return true
         }
         guard let change = undoStack.popLast() else { return false }
-        historyBytes = max(0, historyBytes - change.byteCost)
         // Public model text may have been replaced by the app. Never restore stale history.
         if !change.leadsTo(text, after: true) {
             undoStack.removeAll()
             redoStack.removeAll()
             historyBytes = 0
+            historyTrimAfterBytes = 0
             return false
         }
         restoreChange((change.at, change.inserted.utf8.count, change.removed), change.before, shifts: change.shifts, reverse: true)
         redoStack.append(change)
-        historyBytes += change.byteCost
         return true
     }
 
@@ -1374,16 +1615,15 @@ public struct TextEdit: Sendable, Equatable {
             return true
         }
         guard let change = redoStack.popLast() else { return false }
-        historyBytes = max(0, historyBytes - change.byteCost)
         if !change.leadsTo(text, after: false) {
             undoStack.removeAll()
             redoStack.removeAll()
             historyBytes = 0
+            historyTrimAfterBytes = 0
             return false
         }
         restoreChange((change.at, change.removed.utf8.count, change.inserted), change.after, shifts: change.shifts, reverse: false)
         undoStack.append(change)
-        historyBytes += change.byteCost
         return true
     }
 
@@ -1403,7 +1643,7 @@ public struct TextEdit: Sendable, Equatable {
         secondaryCaretsStorage = meta.secondary.map { SecondaryCaret(anchor: $0.anchor, focus: $0.focus) }
         marks = meta.marks
         richMarks = meta.richMarks
-        blocks = meta.blocks
+        blockStorage = meta.blocks
         softBreaks = meta.softBreaks
         typingStyle = .inherited
         caretColumn = .free
@@ -1421,7 +1661,7 @@ public struct TextEdit: Sendable, Equatable {
             secondary: secondaryCaretPairs(),
             marks: marks,
             richMarks: richMarks,
-            blocks: blocks,
+            blocks: blockStorage,
             softBreaks: softBreaks,
             shiftGeneration: transformShiftGeneration,
             shiftStart: transformShiftLog.count
@@ -1455,7 +1695,7 @@ public struct TextEdit: Sendable, Equatable {
         return record
     }
 
-    internal mutating func recordUndoChange(before: Snapshot?, kind: EditKind = .other) {
+    internal mutating func recordUndoChange(before: Snapshot?, kind: EditKind = .other, amending: Bool = false) {
         // The raw text shifts this step made, for rebasing display transforms on undo/redo
         // (`record_change_with_shifts`, 888cd328d). An open undo group keeps collecting them.
         let rawShifts = before.map { transformShifts(since: $0) } ?? []
@@ -1469,7 +1709,7 @@ public struct TextEdit: Sendable, Equatable {
             secondary: secondaryCaretPairs(),
             marks: marks,
             richMarks: richMarks,
-            blocks: blocks,
+            blocks: blockStorage,
             softBreaks: softBreaks
         )
         // Bytes, as upstream compares (`before.text.as_str() == self.text`): Swift's `==` takes
@@ -1479,6 +1719,21 @@ public struct TextEdit: Sendable, Equatable {
             return
         }
         let change = HistoryChange.toText(before, text, after: after, rawShifts: rawShifts)
+
+        // A formatter amends the latest step without ending the typing run.
+        // Rejecting the entire step removes its history entry as well.
+        if amending, redoStack.isEmpty, var last = undoStack.last, last.leadsTo(before.text, after: true) {
+            subtractHistoryCost(last.byteCost)
+            if last.amend(mid: before.text, next: change) {
+                undoStack[undoStack.count - 1] = last
+                historyBytes += last.byteCost
+                trimHistory()
+            } else {
+                undoStack.removeLast()
+                historyRun = .closed
+            }
+            return
+        }
 
         // Public model text may have been replaced by the app: a history that doesn't lead to
         // the document this edit started from is dropped.
@@ -1494,12 +1749,13 @@ public struct TextEdit: Sendable, Equatable {
             undoStack.removeAll()
             redoStack.removeAll()
             historyBytes = 0
+            historyTrimAfterBytes = 0
             historyRun = .closed
         }
 
         if !redoStack.isEmpty {
             let redoCost = redoStack.reduce(0) { $0 + $1.byteCost }
-            historyBytes = max(0, historyBytes - redoCost)
+            subtractHistoryCost(redoCost)
             redoStack.removeAll()
         }
 
@@ -1516,19 +1772,58 @@ public struct TextEdit: Sendable, Equatable {
            last.after == change.before,
            last.leadsTo(before.text, after: true) {
             let idx = undoStack.count - 1
-            historyBytes = max(0, historyBytes - last.byteCost)
             undoStack[idx].join(mid: before.text, next: change)
-            historyBytes += undoStack[idx].byteCost
+            let replacement = undoStack[idx]
+            if replacement.after.unsharedCost(with: last.after) == 0,
+               last.after.unsharedCost(with: replacement.after) == 0,
+               replacement.textByteCost >= last.textByteCost {
+                historyBytes += replacement.textByteCost - last.textByteCost
+            } else {
+                subtractHistoryCost(last.byteCost)
+                historyBytes += replacement.byteCost
+            }
         } else {
             historyBytes += change.byteCost
             undoStack.append(change)
         }
 
-        // The newest step stays, however large: it's the way back from what was just done.
-        while undoStack.count > 1 && (undoStack.count > Self.maxHistorySteps || historyBytes > Self.maxHistoryBytes) {
-            let dropped = undoStack.removeFirst()
-            historyBytes = max(0, historyBytes - dropped.byteCost)
+        trimHistory()
+    }
+
+    private mutating func subtractHistoryCost(_ bytes: Int) {
+        historyBytes = max(0, historyBytes - bytes)
+        historyTrimAfterBytes = max(0, historyTrimAfterBytes - bytes)
+    }
+
+    internal var uniqueHistoryBytes: Int {
+        var seen: Set<UInt> = []
+        var total = 0
+        for step in redoStack { total += step.uniqueCost(&seen) }
+        for step in undoStack { total += step.uniqueCost(&seen) }
+        return total
+    }
+
+    /// Fast-path the sum of step sizes until it can exceed the remaining
+    /// unique memory budget. Evict only when distinct buffers no longer fit.
+    private mutating func trimHistory() {
+        while undoStack.count > Self.maxHistorySteps {
+            subtractHistoryCost(undoStack.removeFirst().byteCost)
         }
+        guard undoStack.count > 1, historyBytes > Self.maxHistoryBytes,
+              historyBytes > historyTrimAfterBytes else { return }
+        var seen: Set<UInt> = []
+        var total = 0
+        for step in redoStack { total += step.uniqueCost(&seen) }
+        for index in undoStack.indices.reversed() {
+            let extra = undoStack[index].uniqueCost(&seen)
+            if index < undoStack.count - 1 && total + extra > Self.maxHistoryBytes {
+                for step in undoStack[...index] { historyBytes -= step.byteCost }
+                undoStack.removeFirst(index + 1)
+                break
+            }
+            total += extra
+        }
+        historyTrimAfterBytes = historyBytes + max(0, Self.maxHistoryBytes - total)
     }
 
     internal mutating func pushUndoSnapshot(_ before: Snapshot, kind: EditKind = .other) {
@@ -1559,7 +1854,7 @@ public struct TextEdit: Sendable, Equatable {
         var bytes = 0
         func fits(_ c: HistoryChange) -> Bool {
             steps += 1
-            bytes += c.byteCost
+            bytes += c.jsonByteCost
             return steps <= maxSteps && bytes <= maxBytes
         }
         // The newest undo step first: it's the way back from what was done last.
@@ -1619,7 +1914,7 @@ public struct TextEdit: Sendable, Equatable {
         let now = makeSnapshot()
         func same(_ m: HistoryMeta) -> Bool {
             HistoryText.sameBytes(doc, now.text) && m.marks == now.marks && m.richMarks == now.richMarks
-                && m.blocks == now.blocks && m.softBreaks == now.softBreaks
+                && m.blocks.runs == now.blocks.runs && m.softBreaks == now.softBreaks
         }
         let leadsHere = (undo.last?.after ?? redo.last?.before).map(same) ?? false
         if !leadsHere {
@@ -1641,16 +1936,11 @@ public struct TextEdit: Sendable, Equatable {
             undo.append(HistoryChange.between(stored, now))
         }
 
-        var totalBytes = undo.reduce(0) { $0 + $1.byteCost } + redo.reduce(0) { $0 + $1.byteCost }
-        // The newest step stays, however large.
-        while undo.count > 1 && (undo.count > Self.maxHistorySteps || totalBytes > Self.maxHistoryBytes) {
-            let dropped = undo.removeFirst()
-            totalBytes = max(0, totalBytes - dropped.byteCost)
-        }
-
         undoStack = undo
         redoStack = redo
-        historyBytes = totalBytes
+        historyBytes = undo.reduce(0) { $0 + $1.byteCost } + redo.reduce(0) { $0 + $1.byteCost }
+        historyTrimAfterBytes = 0
+        trimHistory()
         historyRun = .closed
         return true
     }
@@ -1699,7 +1989,7 @@ public struct TextEdit: Sendable, Equatable {
         preedit = nil
         preeditClauses.removeAll()
         guard !isSecure else { return }
-        insert(committed, kind: .other)
+        insertComposedText(committed)
     }
 
     public mutating func cancelPreedit() {
@@ -1720,12 +2010,22 @@ public struct TextEdit: Sendable, Equatable {
         return true
     }
 
+    /// UTF-8 interval of the clause being converted, falling back to a
+    /// nonempty selection supplied by an input method without target clauses.
+    public func preeditTarget() -> Range<Int>? {
+        guard let length = preeditByteCount else { return nil }
+        if let target = preeditClauses.first(where: { $0.isTarget && $0.utf8Range.upperBound <= length }) {
+            return target.utf8Range
+        }
+        guard let cursor = composition?.cursor, !cursor.isEmpty, cursor.upperBound <= length else { return nil }
+        return cursor
+    }
+
     /// Returns effective IME clauses for the active preedit (`Composition::clauses` in `edit/ime.rs`).
     public func effectivePreeditClauses() -> [ImeClause] {
-        guard let active = preedit, !active.text.isEmpty else { return [] }
+        guard let len = preeditByteCount, len > 0 else { return [] }
         if !preeditClauses.isEmpty { return preeditClauses }
-        let len = active.text.utf8.count
-        if let c = active.cursor, c.lowerBound < c.upperBound, c.upperBound <= len {
+        if let c = preeditTarget() {
             return [
                 ImeClause(utf8Range: 0..<c.lowerBound, isTarget: false),
                 ImeClause(utf8Range: c.lowerBound..<c.upperBound, isTarget: true),
@@ -1738,13 +2038,21 @@ public struct TextEdit: Sendable, Equatable {
     /// Publishes surrounding paragraph context (at most `maxContextBytes` per side) for IME reconversion.
     /// Always returns `nil` when `isSecure == true`.
     public func imeTextSnapshot(maxContextBytes: Int = 1024) -> ImeText? {
-        guard !isSecure else { return nil }
+        guard !isSecure, !isComposing else { return nil }
         return ImeUTF16Bridge.imeTextSlice(
             text: text,
             selectionUTF8: selectedUTF8Range,
             maxContextBytes: maxContextBytes
         )
     }
+
+    /// Single-paragraph reconversion context, distinct from the moving multiline window.
+    public func imeText() -> ImeText? { imeTextSnapshot() }
+
+    public mutating func cancelComposition() { cancelPreedit() }
+
+    @discardableResult
+    public mutating func finishComposition() -> Bool { finishPreedit() }
 
     /// Applies an OS `ImeEvent` (`rune::edit::ime::step`).
     @discardableResult
@@ -1794,9 +2102,10 @@ public struct TextEdit: Sendable, Equatable {
     }
 
     /// Returns the inline mark mapped from a formatting shortcut chord (`b`/`i`/`u`) if allowed (`input.rs:274`).
-    public func formatChord(_ ev: KeyEvent) -> RichMark? {
-        guard isRichEnabled && !isSecure else { return nil }
-        guard ev.mods.primaryCommand && ev.mods.primaryAlone && !ev.mods.shift else { return nil }
+    public func formatChord(_ ev: KeyEvent) -> RichMark? { formatChord(ev, on: .current) }
+
+    public func formatChord(_ ev: KeyEvent, on platform: KeyPlatform) -> RichMark? {
+        guard isRichEnabled, !isSecure, ev.editCommandOn(platform) != nil else { return nil }
         let mark: RichMark
         if ev.isCommand("b") {
             mark = .bold
@@ -1811,15 +2120,15 @@ public struct TextEdit: Sendable, Equatable {
     }
 
     private func atEndOfTrailingBlock() -> Bool {
-        let n = text.utf8.count
+        let n = textByteCount
         return !isSecure
             && multiline
             && preedit == nil
-            && ((anchor == n && cursor == n && (blocks.last == .code || blocks.last == .quote)) || atTrailingRuleStop())
+            && ((anchor == n && cursor == n && (blockStorage.last == .code || blockStorage.last == .quote)) || atTrailingRuleStop())
     }
 
     private mutating func leaveTrailingBlock() {
-        let n = text.utf8.count
+        let n = textByteCount
         if maxLen != nil && fit(replacing: n..<n, with: "\n").isEmpty {
             return
         }
@@ -1842,7 +2151,7 @@ public struct TextEdit: Sendable, Equatable {
         recordUndoChange(before: before, kind: .other)
     }
 
-    private mutating func insertNewline(blockForNewLine: Block, soft: Bool) {
+    internal mutating func insertNewline(blockForNewLine: Block, soft: Bool) {
         guard !isSecure && multiline else { return }
         syncRichInvariants()
         let covered = coverPills(selectedUTF8Range.lowerBound, selectedUTF8Range.upperBound)
@@ -1867,6 +2176,9 @@ public struct TextEdit: Sendable, Equatable {
         caretColumn = .free
         caretAffinity = .downstream
         recordUndoChange(before: before, kind: .lineBreak)
+        if substitutions().textReplacement {
+            substituteAfterTyping("\n", at: range.lowerBound)
+        }
     }
 
     /// Processes a keyboard `KeyEvent`, returning how the editor responded.
@@ -1905,12 +2217,23 @@ public struct TextEdit: Sendable, Equatable {
         handleKeyInner(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale, readOnly: false)
     }
 
+    @discardableResult
+    public mutating func keyInOn(_ ev: KeyEvent, layout: ShapedText? = nil, platform: KeyPlatform) -> EditOutcome {
+        handleKeyInner(ev, layout: layout, textSystem: nil, pixelScale: 1, readOnly: false, platform: platform)
+    }
+
+    @discardableResult
+    public mutating func keyInReadOnlyOn(_ ev: KeyEvent, layout: ShapedText? = nil, platform: KeyPlatform) -> EditOutcome {
+        handleKeyInner(ev, layout: layout, textSystem: nil, pixelScale: 1, readOnly: true, platform: platform)
+    }
+
     internal mutating func handleKeyInner(
         _ ev: KeyEvent,
         layout: ShapedText?,
         textSystem: TextSystem?,
         pixelScale: Float,
-        readOnly: Bool
+        readOnly: Bool,
+        platform: KeyPlatform = .current
     ) -> EditOutcome {
         didRequestBlur = false
         if case .modifier = ev.key { return .ignored }
@@ -1921,7 +2244,7 @@ public struct TextEdit: Sendable, Equatable {
         if isHiddenMultiline {
             switch ev.key {
             case .arrowLeft, .arrowRight, .arrowUp, .arrowDown, .home, .end:
-                cursor = text.utf8.count
+                cursor = textByteCount
                 anchor = shift ? 0 : cursor
                 return .navigation
             default:
@@ -1929,11 +2252,18 @@ public struct TextEdit: Sendable, Equatable {
             }
         }
 
-        if let ctrlLetter = ev.controlBinding {
+        if ev.key == .enter && returnInsertsNewline && multiline && !isSecure {
+            guard preedit == nil && !readOnly else { return .ignored }
+            let held = ChordBits.held(ev.mods, platform: platform)
+            if held == ChordBits.primary { return .submit }
+            if held & ~(ChordBits.shift | ChordBits.alt) != 0 { return .ignored }
+        }
+
+        if let ctrlLetter = ev.controlBindingOn(platform) {
             switch ctrlLetter {
             case "a", "e", "b", "f", "p", "n":
                 if isHiddenMultiline {
-                    cursor = text.utf8.count
+                    cursor = textByteCount
                     anchor = shift ? 0 : cursor
                     return .navigation
                 }
@@ -1942,11 +2272,11 @@ public struct TextEdit: Sendable, Equatable {
                     let right = ctrlLetter == "e" || ctrlLetter == "f"
                     let line = ctrlLetter == "a" || ctrlLetter == "e"
                     let arrow = KeyEvent(key: right ? .arrowRight : .arrowLeft, mods: Mods(shift: shift, cmd: line))
-                    return handleKeyInner(arrow, layout: layout, textSystem: textSystem, pixelScale: pixelScale, readOnly: readOnly)
+                    return handleKeyInner(arrow, layout: layout, textSystem: textSystem, pixelScale: pixelScale, readOnly: readOnly, platform: platform)
                 default:
                     if !secondaryCaretsStorage.isEmpty {
                         let navEv = KeyEvent(key: ctrlLetter == "n" ? .arrowDown : .arrowUp, mods: Mods(shift: shift))
-                        multiNavigate(navEv, layout: layout, textSystem: textSystem, pixelScale: pixelScale, primaryCol: savedColumn)
+                        multiNavigate(navEv, layout: layout, textSystem: textSystem, pixelScale: pixelScale, primaryCol: savedColumn, platform: platform)
                     } else {
                         moveVerticalKey(down: ctrlLetter == "n", extend: shift, layout: layout, textSystem: textSystem, pixelScale: pixelScale)
                     }
@@ -1964,90 +2294,51 @@ public struct TextEdit: Sendable, Equatable {
             case "h":
                 guard !readOnly else { return .ignored }
                 let beforeText = text
-                let beforeBlocks = blocks
+                let beforeBlocks = blockStorage
                 if !secondaryCaretsStorage.isEmpty {
                     multiBackspace(word: false, line: false)
                 } else {
                     backspace(word: false, line: false, kind: .delete)
                 }
-                return (text != beforeText || blocks != beforeBlocks) ? .modified : .navigation
+                return (text != beforeText || blockStorage != beforeBlocks) ? .modified : .navigation
             case "k":
                 guard !readOnly else { return .ignored }
-                breakHistoryGroup()
-                if isHiddenMultiline && isPristine {
-                    insert("", kind: .deleteRun)
-                    return .modified
-                }
-                let end = lineEnd(for: cursor)
-                if cursor < end || hasSelection {
-                    if !hasSelection { anchor = end }
-                    insert("", kind: .deleteRun)
-                    return .modified
-                }
-                return .ignored
+                var discarded = ""
+                return applyCommand(.deleteToEndOfLine, layout: layout, killBuffer: &discarded,
+                                    platform: platform, textSystem: textSystem, pixelScale: pixelScale)
             default:
                 break
             }
         }
 
-        if ev.isCommandChordOn(.current) || ev.isWindowMenuChordOn(.current) {
-            return .ignored
-        }
-
-        if ev.mods.primaryCommand && ev.mods.primaryAlone {
+        if let command = ev.editCommandOn(platform) {
             breakHistoryGroup()
-            if ev.isCommand("a") {
+            switch command {
+            case "a":
                 selectAll()
                 return .navigation
-            }
-            if ev.isCommand("z") {
-                guard !readOnly else { return .ignored }
-                if shift {
-                    return redo() ? .modified : .ignored
-                } else {
-                    return undo() ? .modified : .ignored
-                }
-            }
-            if ev.isCommand("y") {
-                guard !readOnly else { return .ignored }
+            case "z" where !readOnly:
+                return (shift ? redo() : undo()) ? .modified : .ignored
+            case "y" where !readOnly && !platform.isMac:
                 return redo() ? .modified : .ignored
-            }
-            if ev.isCommand("b") || ev.isCommand("i") || ev.isCommand("u") {
-                guard !readOnly else { return .ignored }
-                if let mark = formatChord(ev) {
-                    toggleMark(mark)
-                    return .modified
-                }
-                return .ignored
-            }
-            if ev.isCommand("c") {
-                if let copied = copy() { return .copy(copied) }
-                return .ignored
-            }
-            if ev.isCommand("x") {
-                guard !readOnly else { return .ignored }
-                if let cutStr = cut() { return .copy(cutStr) }
-                return .ignored
-            }
-            switch ev.key {
-            case .arrowLeft, .arrowRight, .arrowUp, .arrowDown, .home, .end, .backspace, .delete:
-                break
-            case .enter where !readOnly && multiline && isSecure:
-                return .submit
-            default:
-                return .ignored
-            }
-        } else if ev.mods.primaryCommand {
-            if !Self.isNonAppleAltGrText(ev, on: .current) {
-                return .ignored
+            case "b", "i", "u":
+                guard !readOnly, let mark = formatChord(ev, on: platform) else { return .ignored }
+                toggleMark(mark)
+                return .modified
+            case "c":
+                return copy().map(EditOutcome.copy) ?? .ignored
+            case "x" where !readOnly:
+                return cut().map(EditOutcome.copy) ?? .ignored
+            default: return .ignored
             }
         }
+        if ev.isCommandChordOn(platform) || ev.isWindowMenuChordOn(platform) { return .ignored }
 
         if !secondaryCaretsStorage.isEmpty {
             switch ev.key {
             case .arrowLeft, .arrowRight, .arrowUp, .arrowDown, .home, .end:
                 breakHistoryGroup()
-                multiNavigate(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale, primaryCol: savedColumn)
+                multiNavigate(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale, primaryCol: savedColumn, platform: platform)
                 return .navigation
             default:
                 break
@@ -2062,7 +2353,7 @@ public struct TextEdit: Sendable, Equatable {
 
         // Native Ctrl is both the physical word modifier and the shortcut modifier on Windows and Linux.
         // A script can send cmd without Ctrl to request the same line command as an Apple keyboard.
-        if ev.mods.isTextLineCommand {
+        if ev.mods.isTextLineCommand(on: platform) {
             switch ev.key {
             case .arrowLeft, .arrowRight:
                 moveToLineEdge(end: ev.key == .arrowRight, extend: shift, layout: layout, textSystem: textSystem)
@@ -2071,7 +2362,7 @@ public struct TextEdit: Sendable, Equatable {
                 setCursor(utf8Offset: 0, extendSelection: shift)
                 return .navigation
             case .arrowDown:
-                setCursor(utf8Offset: text.utf8.count, extendSelection: shift)
+                setCursor(utf8Offset: textByteCount, extendSelection: shift)
                 return .navigation
             case .backspace:
                 guard !readOnly else { return .ignored }
@@ -2115,26 +2406,26 @@ public struct TextEdit: Sendable, Equatable {
             breakHistoryGroup()
         }
 
-        let word = alt || (ev.mods.ctrl && !KeyPlatform.current.isMac)
+        let word = alt || (ev.mods.ctrl && !platform.isMac)
         switch ev.key {
         case .backspace:
             guard !readOnly else { return .ignored }
             let beforeText = text
-            let beforeBlocks = blocks
+            let beforeBlocks = blockStorage
             if !secondaryCaretsStorage.isEmpty {
                 multiBackspace(word: word, line: false)
             } else {
                 backspace(word: word, line: false, kind: word ? .deleteRun : .delete)
             }
-            return (text != beforeText || blocks != beforeBlocks) ? .modified : .navigation
+            return (text != beforeText || blockStorage != beforeBlocks) ? .modified : .navigation
 
         case .delete:
             guard !readOnly else { return .ignored }
             let before = text
             if !secondaryCaretsStorage.isEmpty {
-                multiDelete(word: word)
+                multiDelete(word: word, platform: platform)
             } else {
-                deleteForward(word: word, kind: word ? .deleteRun : .delete)
+                deleteForward(word: word, kind: word ? .deleteRun : .delete, platform: platform)
             }
             return text != before ? .modified : .navigation
 
@@ -2144,11 +2435,11 @@ public struct TextEdit: Sendable, Equatable {
                 leaveTrailingBlock()
                 return .modified
             }
-            if let (nextPos, aff) = visualStep(layout: layout, right: right, word: word) {
+            if let (nextPos, aff) = visualStep(layout: layout, right: right, word: word, platform: platform) {
                 setCursor(utf8Offset: nextPos, extendSelection: shift)
                 caretAffinity = aff
             } else if right {
-                moveRight(extend: shift, word: word)
+                moveRight(extend: shift, word: word, platform: platform)
             } else {
                 moveLeft(extend: shift, word: word)
             }
@@ -2165,8 +2456,8 @@ public struct TextEdit: Sendable, Equatable {
 
         case .home, .end:
             let end = ev.key == .end
-            if homeEndIsDoc(ev.mods, macos: KeyPlatform.current.isMac, lineHomeEnd: lineHomeEnd) {
-                setCursor(utf8Offset: end ? text.utf8.count : 0, extendSelection: shift)
+            if homeEndIsDoc(ev.mods, macos: platform.isMac, lineHomeEnd: lineHomeEnd) {
+                setCursor(utf8Offset: end ? textByteCount : 0, extendSelection: shift)
             } else {
                 moveToLineEdge(end: end, extend: shift, layout: layout, textSystem: textSystem)
             }
@@ -2187,7 +2478,7 @@ public struct TextEdit: Sendable, Equatable {
                 return .modified
             }
             if !secondaryCaretsStorage.isEmpty {
-                if shift || alt {
+                if shift || alt || returnInsertsNewline {
                     multiInsert("\n", kind: .lineBreak)
                     return .modified
                 }
@@ -2196,7 +2487,7 @@ public struct TextEdit: Sendable, Equatable {
             syncRichInvariants()
             let r = selectedUTF8Range
             let lineIdx = lineIndexOfUTF8(r.lowerBound)
-            let blk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
+            let blk = lineIdx < blockStorage.count ? blockStorage[lineIdx] : .paragraph
             let lineRange = lineRangeUTF8(of: lineIdx)
             if shift && isRichEnabled {
                 // Rules are standalone dividers and always break into a paragraph.
@@ -2209,7 +2500,7 @@ public struct TextEdit: Sendable, Equatable {
             }
             switch blk {
             case .code:
-                let nextNotCode = (lineIdx + 1 >= blocks.count) || blocks[lineIdx + 1] != .code
+                let nextNotCode = (lineIdx + 1 >= blockStorage.count) || blockStorage[lineIdx + 1] != .code
                 if r.isEmpty && lineRange.isEmpty && nextNotCode {
                     setBlock(.paragraph)
                 } else {
@@ -2234,6 +2525,10 @@ public struct TextEdit: Sendable, Equatable {
                 insertNewline(blockForNewLine: .paragraph, soft: false)
                 return .modified
             case .paragraph:
+                if returnInsertsNewline {
+                    insertNewline(blockForNewLine: .paragraph, soft: false)
+                    return .modified
+                }
                 return .submit
             }
 
@@ -2266,16 +2561,20 @@ public struct TextEdit: Sendable, Equatable {
         case .space:
             guard !readOnly else { return .ignored }
             if !ev.mods.ctrl {
-                insert(" ", kind: .text)
+                insertComposedText(" ")
                 return .modified
             }
             return .ignored
 
         case .text(let s):
-            guard !readOnly else { return .ignored }
-            if !ev.mods.ctrl || (!KeyPlatform.current.isMac && ev.mods.alt) {
-                let kind: EditKind = s.contains(where: { $0 == "\n" || $0 == "\r" }) ? .lineBreak : .text
-                insert(s, kind: kind)
+            // Physical control keys can also arrive as raw text. A keyboard
+            // commit containing a tab, or a multiline return, is valid input.
+            guard !readOnly, s.unicodeScalars.contains(where: {
+                $0.properties.generalCategory != .control || $0 == "\t"
+                    || (multiline && ($0 == "\n" || $0 == "\r"))
+            }) else { return .ignored }
+            if !ev.mods.ctrl || (!platform.isMac && ev.mods.alt) {
+                insertComposedText(s)
                 return .modified
             }
             return .ignored
@@ -2298,7 +2597,7 @@ public struct TextEdit: Sendable, Equatable {
     /// (`TextEdit::home_end_target`).
     public func homeEndTarget(layout: ShapedText?, end: Bool, mods: Mods, macos: Bool, textSystem: TextSystem? = nil) -> Int {
         if homeEndIsDoc(mods, macos: macos, lineHomeEnd: lineHomeEnd) {
-            return end ? text.utf8.count : 0
+            return end ? textByteCount : 0
         }
         if let layout, layout.cursorLineCount > 0 {
             let ts = textSystem ?? TextSystem()
@@ -2311,9 +2610,19 @@ public struct TextEdit: Sendable, Equatable {
     public var displayString: String {
         guard isSecure && !isRevealed else { return text }
         if multiline {
-            return text.isEmpty ? "" : Self.multilineSecureMask
+            return textByteCount == 0 ? "" : Self.multilineSecureMask
         }
-        return String(repeating: "•", count: text.unicodeScalars.count)
+        return String(repeating: "•", count: maskedScalarCount(through: textByteCount))
+    }
+
+    // Each non-continuation byte starts one scalar. Count the slots
+    // straight from the secure allocation without decoding a hidden value.
+    private func maskedScalarCount(through end: Int) -> Int {
+        withUTF8 { bytes in
+            var count = 0
+            for byte in bytes.prefix(end) where byte & 0xc0 != 0x80 { count += 1 }
+            return count
+        }
     }
 
     /// UTF-8 byte offset in `displayString` corresponding to `byte` in `text` (`TextEdit::display_index`, `46dfcd834`).
@@ -2321,22 +2630,22 @@ public struct TextEdit: Sendable, Equatable {
     public func displayIndex(forUTF8Offset byte: Int) -> Int {
         if isSecure && !isRevealed {
             if multiline {
-                return text.isEmpty ? 0 : Self.multilineSecureMask.utf8.count
+                return textByteCount == 0 ? 0 : Self.multilineSecureMask.utf8.count
             }
-            let floored = clampScalarBoundary(byte)
-            let endIdx = text.utf8.index(text.utf8.startIndex, offsetBy: floored)
-            return text[..<endIdx].unicodeScalars.count * "•".utf8.count
+            return maskedScalarCount(through: clampScalarBoundary(byte)) * "•".utf8.count
         }
         if hasDisplayTransforms {
             return transformModelToDisplay(byte)
         }
-        return min(max(0, byte), text.utf8.count)
+        return min(max(0, byte), textByteCount)
     }
 
     // MARK: - Grapheme & Word Boundary Helpers
 
     public func snapToGraphemeBoundary(_ utf8Offset: Int) -> Int {
-        let clamped = utf8Offset.clamped(to: 0...text.utf8.count)
+        let clamped = utf8Offset.clamped(to: 0...textByteCount)
+        guard clamped > 0, clamped < textByteCount else { return clamped }
+        let text = self.text
         let lower = text.graphemeByte(atOrBefore: clamped)
         guard lower < clamped else { return lower }
         let start = text.utf8.index(text.startIndex, offsetBy: lower)
@@ -2358,7 +2667,7 @@ public struct TextEdit: Sendable, Equatable {
 
     private func nextGraphemeBoundary(from offset: Int) -> Int {
         let idx = stringIndex(forUTF8Offset: offset)
-        guard idx < text.endIndex else { return text.utf8.count }
+        guard idx < text.endIndex else { return textByteCount }
         let next = text.index(after: idx)
         return text.utf8.distance(from: text.utf8.startIndex, to: next.samePosition(in: text.utf8)!)
     }
@@ -2367,69 +2676,42 @@ public struct TextEdit: Sendable, Equatable {
         c.isLetter || c.isNumber || c == "_"
     }
 
-    /// Text typed, pasted or committed into this field (`edit.rs::sanitize`). Single-line fields
-    /// drop control characters, line breaks included (stripped, as `<input type=text>` does);
-    /// multi-line fields fold CRLF to LF (and multi-line secure fields also drop control
-    /// characters other than `\n` and `\t`, a lone CR becoming LF).
-    private func sanitizeInput(_ s: String) -> String {
-        let isControl: (Unicode.Scalar) -> Bool = { $0.properties.generalCategory == .control }
-        let isLineSeparator: (Unicode.Scalar) -> Bool = { $0 == "\u{2028}" || $0 == "\u{2029}" }
+    /// Strip hard breaks from single-line input. Tabs and other characters
+    /// are part of the value, including in passwords. Multiline input folds
+    /// CRLF to LF and secure multiline fields also normalize a lone CR.
+    internal func sanitizeInput(_ s: String) -> String {
+        Self.sanitizeInput(s, multiline: multiline, isSecure: isSecure)
+    }
+
+    internal static func sanitizeInput(_ s: String, multiline: Bool, isSecure: Bool) -> String {
+        // CRLF is one Character, but the normalization rules apply to scalars.
+        if multiline && !s.utf8.contains(0x0D) { return s }
+        var out = ""
+        out.reserveCapacity(s.utf8.count)
         if !multiline {
-            var out = String.UnicodeScalarView()
-            for c in s.unicodeScalars where !isControl(c) && !isLineSeparator(c) { out.append(c) }
-            return String(out)
-        }
-        if isSecure {
-            var out = String.UnicodeScalarView()
-            let scalars = Array(s.unicodeScalars)
-            for (i, c) in scalars.enumerated() {
-                if c == "\r" {
-                    if i + 1 >= scalars.count || scalars[i + 1] != "\n" { out.append("\n") }
-                    continue
+            for scalar in s.unicodeScalars {
+                switch scalar {
+                case "\n", "\r", "\u{2028}", "\u{2029}": continue
+                default: out.unicodeScalars.append(scalar)
                 }
-                if (!isControl(c) || c == "\n" || c == "\t") && !isLineSeparator(c) { out.append(c) }
             }
-            return String(out)
+        } else {
+            var pendingCR = false
+            for scalar in s.unicodeScalars {
+                if pendingCR && scalar != "\n" { out.unicodeScalars.append(isSecure ? "\n" : "\r") }
+                pendingCR = scalar == "\r"
+                if !pendingCR { out.unicodeScalars.append(scalar) }
+            }
+            if pendingCR { out.unicodeScalars.append(isSecure ? "\n" : "\r") }
         }
-        // Most pastes: copied whole, not a character at a time (#990). Checked by byte:
-        // `"\r\n"` is one `Character`, so `contains("\r")` would miss it.
-        guard s.utf8.contains(0x0D) else { return s }
-        var out = String.UnicodeScalarView()
-        let scalars = Array(s.unicodeScalars)
-        for (i, c) in scalars.enumerated() {
-            if c == "\r" && i + 1 < scalars.count && scalars[i + 1] == "\n" { continue }
-            out.append(c)
-        }
-        return String(out)
+        return out
     }
 
     private func prevBackspaceBoundary(from offset: Int) -> Int {
-        let start = prevGraphemeBoundary(from: offset)
-        let lo = stringIndex(forUTF8Offset: start)
-        let hi = stringIndex(forUTF8Offset: offset)
-        let cluster = text[lo..<hi]
-        if cluster == "\r\n" {
-            return start
-        }
-        let isEmojiSeq = cluster.unicodeScalars.contains { scalar in
-            let v = scalar.value
-            return v == 0xFE0F
-                || v == 0x20E3
-                || (0x1F3FB...0x1F3FF).contains(v)
-                || (0x1F1E6...0x1F1FF).contains(v)
-                || (0xE0020...0xE007F).contains(v)
-        } || (cluster.unicodeScalars.contains { $0.value == 0x200D } && cluster.unicodeScalars.contains {
-            $0.properties.isEmojiPresentation || $0.properties.isEmoji
-        })
-        if isEmojiSeq {
-            return start
-        }
-        guard offset > 0 else { return 0 }
-        let scalarIdx = text.unicodeScalars.index(before: hi)
-        return text.utf8.distance(from: text.utf8.startIndex, to: scalarIdx)
+        prevBackspace(in: text, before: snapToGraphemeBoundary(offset))
     }
 
-    private func visualStep(layout: ShapedText?, right: Bool, word: Bool) -> (Int, TextAffinity)? {
+    private func visualStep(layout: ShapedText?, right: Bool, word: Bool, platform: KeyPlatform) -> (Int, TextAffinity)? {
         guard let shaped = layout else { return nil }
         let arrow: CaretArrow = {
             switch (right, word) {
@@ -2454,7 +2736,19 @@ public struct TextEdit: Sendable, Equatable {
             return nil
         }
         switch landing {
-        case .at(let j, let side):
+        case .at(var j, var side):
+            if word && !platform.isMac {
+                // Chromium advances through spaces after a word in the
+                // current visual direction. A bidi run can reverse it.
+                let step: CaretArrow = right ? .right : .left
+                while CaretVisualStepper.spaceAhead(shaped, at: j, side: side, right: right),
+                      case let (.at(next, nextSide), _)? = CaretVisualStepper.visualIn(
+                        shaped, at: j, side: side, arrow: step, hidden: hidden),
+                      next != j || nextSide != side {
+                    j = next
+                    side = nextSide
+                }
+            }
             if transformed {
                 return (modelIndexStepping(j, forward: j >= curDisp), side)
             }
@@ -2466,7 +2760,7 @@ public struct TextEdit: Sendable, Equatable {
                 case (true, false):
                     return pillAfter(cursor) ?? (transformed ? nextVisibleChar(cursor) : nextGraphemeBoundary(from: cursor))
                 case (true, true):
-                    return nextWordBoundary(from: cursor)
+                    return nextWord(cursor, platform: platform)
                 case (false, false):
                     return pillBefore(cursor) ?? (transformed ? prevVisibleChar(cursor) : prevGraphemeBoundary(from: cursor))
                 case (false, true):
@@ -2485,7 +2779,7 @@ public struct TextEdit: Sendable, Equatable {
         nextWord(offset)
     }
 
-    private func lineStart(for offset: Int) -> Int {
+    internal func lineStart(for offset: Int) -> Int {
         var idx = stringIndex(forUTF8Offset: offset)
         while idx > text.startIndex {
             let prev = text.index(before: idx)
@@ -2495,7 +2789,7 @@ public struct TextEdit: Sendable, Equatable {
         return text.utf8.distance(from: text.utf8.startIndex, to: idx.samePosition(in: text.utf8)!)
     }
 
-    private func lineEnd(for offset: Int) -> Int {
+    internal func lineEnd(for offset: Int) -> Int {
         var idx = stringIndex(forUTF8Offset: offset)
         while idx < text.endIndex && !text[idx].isNewline {
             idx = text.index(after: idx)
@@ -2562,12 +2856,12 @@ public struct TextEdit: Sendable, Equatable {
                 cur += 1
             }
         }
-        if cur == lineIndex { return lineLo..<text.utf8.count }
-        return text.utf8.count..<text.utf8.count
+        if cur == lineIndex { return lineLo..<textByteCount }
+        return textByteCount..<textByteCount
     }
 
     internal func lineIndexOfUTF8(_ byteOffset: Int) -> Int {
-        let clamped = min(max(0, byteOffset), text.utf8.count)
+        let clamped = min(max(0, byteOffset), textByteCount)
         var count = 0
         var i = 0
         for b in text.utf8 {
@@ -2624,8 +2918,8 @@ extension TextEdit {
 
     /// Replaces `range` (e.g. a misspelled word) with `replacement` while recording an undo snapshot.
     public mutating func replaceUTF8Range(_ range: Range<Int>, with replacement: String) {
-        let lo = max(0, min(text.utf8.count, range.lowerBound))
-        let hi = max(lo, min(text.utf8.count, range.upperBound))
+        let lo = max(0, min(textByteCount, range.lowerBound))
+        let hi = max(lo, min(textByteCount, range.upperBound))
         let before = captureUndoBaseline()
         let startIdx = stringIndex(forUTF8Offset: lo)
         let endIdx = stringIndex(forUTF8Offset: hi)
@@ -2642,9 +2936,9 @@ extension TextEdit {
 extension TextEdit: CustomDebugStringConvertible {
     public var debugDescription: String {
         if isSecure {
-            return "TextEdit(text: \"[redacted]\", anchor: [redacted], cursor: [redacted], marks: \(marks.count), blocks: \(blocks.count), isSecure: \(isSecure), isRevealed: \(isRevealed))"
+            return "TextEdit(text: \"[redacted]\", anchor: [redacted], cursor: [redacted], marks: \(marks.count), blocks: \(blockStorage.count), isSecure: \(isSecure), isRevealed: \(isRevealed))"
         }
         let sec = secondaryCaretsStorage.isEmpty ? "" : ", secondary: \(secondaryCaretsStorage.map(\.asCaret))"
-        return "TextEdit(text: \(String(reflecting: text)), anchor: \(anchor), cursor: \(cursor)\(sec), marks: \(marks.count), blocks: \(blocks.count), isSecure: \(isSecure), isRevealed: \(isRevealed))"
+        return "TextEdit(text: \(String(reflecting: text)), anchor: \(anchor), cursor: \(cursor)\(sec), marks: \(marks.count), blocks: \(blockStorage.count), isSecure: \(isSecure), isRevealed: \(isRevealed))"
     }
 }

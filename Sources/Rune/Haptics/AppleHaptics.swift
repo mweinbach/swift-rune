@@ -35,9 +35,9 @@ public enum AppleHaptics {
         switch haptic {
         case .selection, .levelChange:
             return .levelChange
-        case .impact(.light), .alignment:
+        case .impact(.light), .impact(.soft), .alignment:
             return .alignment
-        case .impact(.medium), .impact(.heavy):
+        case .impact(.medium), .impact(.heavy), .impact(.rigid):
             return .generic
         case .success, .warning, .error:
             return nil
@@ -92,6 +92,8 @@ public enum AppleHaptics {
             case .light: style = .light
             case .medium: style = .medium
             case .heavy: style = .heavy
+            case .soft: style = .soft
+            case .rigid: style = .rigid
             }
             let gen = UIImpactFeedbackGenerator(style: style)
             gen.prepare()

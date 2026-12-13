@@ -8,7 +8,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ("rune-video-layer-" + [guid]::N
 [void][IO.Directory]::CreateDirectory($scratch)
 Push-Location $scratch
 try {
-    & cl.exe /nologo /std:c++17 /EHsc /MD /W4 "/I$bridge/include" "$bridge/VideoLayer.cpp" "$PSScriptRoot/Probe.cpp" /Fe:probe.exe /link d3d11.lib dwmapi.lib user32.lib gdi32.lib
+    & cl.exe /nologo /std:c++17 /EHsc /MD /W4 "/I$bridge/include" "$bridge/VideoLayer.cpp" "$PSScriptRoot/Probe.cpp" /Fe:probe.exe /link d3d11.lib dcomp.lib dwmapi.lib user32.lib gdi32.lib
     if ($LASTEXITCODE) { throw 'Video layer fixture build failed' }
     $pixelResult = & .\probe.exe
     $pixelResult | Write-Output

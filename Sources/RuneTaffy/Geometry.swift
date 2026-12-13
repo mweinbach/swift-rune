@@ -64,6 +64,8 @@ public struct Contain: OptionSet, Sendable, Equatable, Hashable {
     public static let layout = Contain(rawValue: 1 << 2)
     public static let style = Contain(rawValue: 1 << 3)
     public static let paint = Contain(rawValue: 1 << 4)
+    public static let content: Contain = [.layout, .paint, .style]
+    public static let strict: Contain = [.size, .layout, .paint, .style]
 }
 
 extension Size {

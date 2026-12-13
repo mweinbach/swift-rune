@@ -9,13 +9,13 @@ public let AUDIO_MIN_CHANNELS: UInt16 = 1
 /// Maximum supported channel count (`rune_media::audio::MAX_CHANNELS`).
 public let AUDIO_MAX_CHANNELS: UInt16 = 8
 /// Minimum ring-buffer duration in milliseconds (`rune_media::audio::buffer::MIN_BUFFER_MS`).
-public let AUDIO_MIN_BUFFER_MS: UInt64 = 20
+public let AUDIO_MIN_BUFFER_MS: UInt64 = 100
 /// Default ring-buffer duration in milliseconds (`rune_media::audio::buffer::DEFAULT_BUFFER_MS`).
-public let AUDIO_DEFAULT_BUFFER_MS: UInt64 = 250
+public let AUDIO_DEFAULT_BUFFER_MS: UInt64 = 2_500
 /// Maximum ring-buffer duration in milliseconds (`rune_media::audio::buffer::MAX_BUFFER_MS`).
 public let AUDIO_MAX_BUFFER_MS: UInt64 = 10_000
-/// Maximum ring-buffer memory allocation in bytes (32 MiB, `rune_media::audio::buffer::MAX_BUFFER_BYTES`).
-public let AUDIO_MAX_BUFFER_BYTES: Int = 32 * 1024 * 1024
+/// Maximum ring-buffer memory allocation in bytes (16 MiB, `rune_media::audio::buffer::MAX_BUFFER_BYTES`).
+public let AUDIO_MAX_BUFFER_BYTES: Int = 16 * 1024 * 1024
 /// Target per-write audio quantum duration in milliseconds (~10 ms, `rune_media::audio::buffer::QUANTUM_MS`).
 public let AUDIO_QUANTUM_MS: UInt64 = 10
 
@@ -27,6 +27,11 @@ internal struct ValidatedAudioSpec: Sendable {
     let frameBytes: Int
     let capacityFrames: Int
     let quantumFrames: Int
+    let targetLatencySeconds: Double?
+    let negotiatesFormat: Bool
+    let renderCallback: AudioRenderCallback?
+    var isPullMode: Bool { renderCallback != nil }
+    var latencyMS: UInt64 { UInt64((targetLatencySeconds ?? 0.060) * 1000) }
     let volume: Float
     let muted: Bool
     let appName: String
@@ -42,7 +47,7 @@ extension SampleFormat {
 }
 
 extension AudioOutputSpec {
-    /// Creates an audio output specification with upstream defaults (250 ms buffer, volume 1.0, unmuted).
+    /// Creates an audio output specification with upstream defaults (2.5 second buffer, volume 1.0, unmuted).
     public static func new(
         format: SampleFormat,
         sampleRate: UInt32,
@@ -61,6 +66,10 @@ extension AudioOutputSpec {
         )
     }
 
+    public func bufferDuration(_ duration: Duration) -> AudioOutputSpec {
+        bufferDuration(MediaDuration.requestedSeconds(duration))
+    }
+
     public func bufferDuration(_ seconds: Double) -> AudioOutputSpec {
         var copy = self
         copy.bufferDurationSeconds = seconds
@@ -68,8 +77,9 @@ extension AudioOutputSpec {
     }
 
     public func volume(_ value: Float) -> AudioOutputSpec {
+        guard value.isFinite else { return self }
         var copy = self
-        copy.volume = value
+        copy.volume = min(1, max(0, value))
         return copy
     }
 
@@ -113,15 +123,14 @@ extension AudioOutputSpec {
         if frameBytes <= 0 {
             throw AudioOutputError.invalidSpec("invalid frame size")
         }
-        let capacityFrames = AudioPcmBuffer.boundedCapacityFrames(
+        let latency = targetLatencySeconds.map(AudioRender.clampedLatency) ?? (renderCallback == nil ? nil : 0.010)
+        let capacityFrames = renderCallback == nil ? AudioPcmBuffer.boundedCapacityFrames(
             sampleRate: sampleRate,
             frameBytes: frameBytes,
             requestedSeconds: bufferDurationSeconds
-        )
-        let quantumFrames = AudioPcmBuffer.quantumFrames(
-            sampleRate: sampleRate,
-            capacityFrames: capacityFrames
-        )
+        ) : 0
+        let quantumFrames = AudioRender.quantumFrames(rate: sampleRate,
+            targetLatency: latency, capacityFrames: capacityFrames)
         let clampedVolume = AudioPcmBuffer.sanitizeVolume(volume)
         return ValidatedAudioSpec(
             format: format,
@@ -130,6 +139,9 @@ extension AudioOutputSpec {
             frameBytes: frameBytes,
             capacityFrames: capacityFrames,
             quantumFrames: quantumFrames,
+            targetLatencySeconds: latency,
+            negotiatesFormat: negotiatesFormat,
+            renderCallback: renderCallback,
             volume: clampedVolume,
             muted: muted,
             appName: appName.isEmpty ? "Rune" : appName,
@@ -146,7 +158,7 @@ internal struct AudioByteRing: Sendable {
     private var count: Int = 0
 
     init(capacityBytes: Int) {
-        self.storage = [UInt8](repeating: 0, count: max(1, capacityBytes))
+        self.storage = [UInt8](repeating: 0, count: max(0, capacityBytes))
     }
 
     var capacityBytes: Int { storage.count }
@@ -163,6 +175,7 @@ internal struct AudioByteRing: Sendable {
     mutating func pushBack(_ bytes: UnsafeBufferPointer<UInt8>) {
         guard !bytes.isEmpty else { return }
         let cap = storage.count
+        precondition(bytes.count <= cap - count)
         let writePos = (head + count) % cap
         let first = min(bytes.count, cap - writePos)
         storage.withUnsafeMutableBytes { dst in
@@ -180,12 +193,14 @@ internal struct AudioByteRing: Sendable {
     mutating func pushFront(_ bytes: UnsafeBufferPointer<UInt8>) {
         guard !bytes.isEmpty else { return }
         let cap = storage.count
-        let n = bytes.count
+        guard cap > 0 else { return }
+        let n = min(cap, bytes.count)
+        count = min(count, cap - n)
         let newHead = (head + cap - n) % cap
         let first = min(n, cap - newHead)
         storage.withUnsafeMutableBytes { dst in
             let dstBase = dst.baseAddress!.assumingMemoryBound(to: UInt8.self)
-            let srcBase = bytes.baseAddress!
+            let srcBase = bytes.baseAddress!.advanced(by: bytes.count - n)
             dstBase.advanced(by: newHead).update(from: srcBase, count: first)
             if first < n {
                 dstBase.update(from: srcBase.advanced(by: first), count: n - first)
@@ -199,6 +214,7 @@ internal struct AudioByteRing: Sendable {
     mutating func pushBackOverwrite(_ bytes: UnsafeBufferPointer<UInt8>) {
         guard !bytes.isEmpty else { return }
         let cap = storage.count
+        guard cap > 0 else { return }
         if bytes.count >= cap {
             let start = bytes.count - cap
             storage.withUnsafeMutableBytes { dst in
@@ -287,18 +303,25 @@ internal struct AudioPcmBuffer: Sendable {
     private var rewound: AudioByteRing
     private var rewindScratch: [UInt8]
 
-    init(format: SampleFormat, frameBytes: Int, capacityFrames: Int) {
+    init(format: SampleFormat, frameBytes: Int, capacityFrames: Int, sampleRate: UInt32) {
         self.format = format
         self.frameBytes = max(1, frameBytes)
-        self.capacityFrames = max(1, capacityFrames)
-        let bytes = self.capacityFrames * self.frameBytes
-        self.ring = AudioByteRing(capacityBytes: bytes)
-        self.tail = AudioByteRing(capacityBytes: bytes)
-        self.rewound = AudioByteRing(capacityBytes: bytes)
-        self.rewindScratch = [UInt8](repeating: 0, count: bytes)
+        self.capacityFrames = min(max(capacityFrames, 0), AUDIO_MAX_BUFFER_BYTES / self.frameBytes)
+        self.ring = AudioByteRing(capacityBytes: self.capacityFrames * self.frameBytes)
+        // Pause replays the most recent half second of confirmed output.
+        // Keep only complete frames and allocate no storage in pull mode.
+        let maxTailFrames = (2 * 1024 * 1024) / self.frameBytes
+        let tailFrames = min(self.capacityFrames, max(1, Int(sampleRate / 2)), maxTailFrames)
+        let tailBytes = tailFrames * self.frameBytes
+        self.tail = AudioByteRing(capacityBytes: tailBytes)
+        self.rewound = AudioByteRing(capacityBytes: tailBytes)
+        self.rewindScratch = [UInt8](repeating: 0, count: tailBytes)
     }
 
-    /// Clamps requested buffer duration into `[20 ms, 10 s]` and caps memory at 32 MiB.
+    var tailCapacityFrames: Int { tail.capacityBytes / frameBytes }
+    var retainedFrames: Int { tail.byteCount / frameBytes }
+
+    /// Clamp the requested duration to 100 ms through 10 s and the ring to 16 MiB.
     internal static func boundedCapacityFrames(
         sampleRate: UInt32,
         frameBytes: Int,
@@ -308,12 +331,13 @@ internal struct AudioPcmBuffer: Sendable {
         let maxSec = Double(AUDIO_MAX_BUFFER_MS) / 1000.0
         let defaultSec = Double(AUDIO_DEFAULT_BUFFER_MS) / 1000.0
         let clampedSec: Double
-        if requestedSeconds.isFinite && requestedSeconds > 0 {
+        if requestedSeconds.isFinite {
             clampedSec = min(max(requestedSeconds, minSec), maxSec)
         } else {
             clampedSec = defaultSec
         }
-        let requestedFrames = UInt64((clampedSec * Double(sampleRate)).rounded(.towardZero))
+        let duration = MediaDuration.durationFromSeconds(clampedSec)
+        let requestedFrames = AudioMachine.durationToFrames(duration, sampleRate: sampleRate)
         let maxFramesByBytes = UInt64(max(1, AUDIO_MAX_BUFFER_BYTES / max(1, frameBytes)))
         let frames = max(UInt64(1), min(requestedFrames, maxFramesByBytes))
         return Int(clamping: frames)
@@ -376,8 +400,7 @@ internal struct AudioPcmBuffer: Sendable {
     /// Returns the number of frames copied (never mutates read pointers until `commitRead`).
     func peekScaled(maxFrames: Int, gain: Float, scratch: inout [UInt8]) -> Int {
         guard maxFrames > 0 else { return 0 }
-        let maxBytes = min(maxFrames * frameBytes, scratch.count)
-        let alignedMax = (maxBytes / frameBytes) * frameBytes
+        let alignedMax = min(maxFrames, scratch.count / frameBytes) * frameBytes
         guard alignedMax > 0 else { return 0 }
 
         var copied = 0
@@ -395,8 +418,8 @@ internal struct AudioPcmBuffer: Sendable {
 
     /// Commits `frames` previously peeked, moving their raw pre-gain bytes into the rolling `tail`.
     mutating func commitRead(frames: Int) {
-        var remainingBytes = frames * frameBytes
-        if remainingBytes <= 0 { return }
+        guard frames > 0 else { return }
+        var remainingBytes = min(frames, Int(clamping: queuedFrames)) * frameBytes
         if !rewound.isEmpty {
             let fromRewound = min(remainingBytes, rewound.byteCount)
             rewound.consume(fromRewound, intoTail: &tail)
@@ -412,8 +435,7 @@ internal struct AudioPcmBuffer: Sendable {
     @discardableResult
     mutating func rewindTail(unheardFrames: UInt64) -> UInt64 {
         let tailFrames = UInt64(tail.byteCount / frameBytes)
-        let rewindRoomFrames = UInt64(rewound.freeBytes / frameBytes)
-        let framesToRewind = min(unheardFrames, min(tailFrames, rewindRoomFrames))
+        let framesToRewind = min(unheardFrames, tailFrames)
         if framesToRewind > 0 {
             let byteCount = Int(framesToRewind) * frameBytes
             tail.copyBack(into: &rewindScratch, dstOffset: 0, byteCount: byteCount)
@@ -444,7 +466,7 @@ internal struct AudioPcmBuffer: Sendable {
             }
             return
         }
-        if abs(g - 1.0) <= 1e-7 {
+        if g == 1.0 {
             return
         }
         switch format {
@@ -475,7 +497,7 @@ internal struct AudioPcmBuffer: Sendable {
                         | (UInt32(ptr[off + 2]) << 16)
                         | (UInt32(ptr[off + 3]) << 24)
                     let f = Float(bitPattern: bits)
-                    let scaled = f.isFinite ? min(max(f * g, -1.0), 1.0) : 0.0
+                    let scaled = f.isFinite ? f * g : 0.0
                     let outBits = scaled.bitPattern
                     ptr[off] = UInt8(truncatingIfNeeded: outBits)
                     ptr[off + 1] = UInt8(truncatingIfNeeded: outBits >> 8)

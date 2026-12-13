@@ -124,7 +124,8 @@ private func audioInputAsciiLowercased(_ s: String) -> [UInt8] {
 }
 
 internal func audioInputCleanDeviceString(_ raw: String) -> String {
-    String(raw.unicodeScalars.filter { $0 != "\0" }).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !raw.utf8.contains(0) { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+    return String(raw.unicodeScalars.filter { $0 != "\0" }).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 private func audioInputNormalizeChannels(_ channels: UInt16) -> UInt16 {
@@ -182,8 +183,25 @@ public struct AudioInputConfig: Sendable, CustomStringConvertible {
     public private(set) var sampleRate: UInt32
     /// Target interleaved channel count.
     public private(set) var channels: UInt16
-    /// Requested bounded ring-buffer capacity in `Float` samples.
-    public private(set) var bufferCapacitySamples: Int
+    private enum BufferSizing: Sendable {
+        case samples(Int)
+        case duration(Duration)
+    }
+    private var bufferSizing: BufferSizing
+
+    /// Requested capacity in interleaved samples. A duration follows the
+    /// final sample rate and channel count regardless of builder order.
+    public var bufferCapacitySamples: Int {
+        switch bufferSizing {
+        case .samples(let samples):
+            return samples
+        case .duration(let duration):
+            let frames = AudioMachine.durationToFrames(duration, sampleRate: max(sampleRate, 1))
+            let limit = UInt64(AUDIO_INPUT_MAX_BUFFER_SAMPLES)
+            let samples = min(limit, frames) * UInt64(max(channels, 1))
+            return Int(min(limit, max(1, samples)))
+        }
+    }
     internal private(set) var callback: AudioInputCallback?
     internal private(set) var waker: Waker?
 
@@ -193,7 +211,7 @@ public struct AudioInputConfig: Sendable, CustomStringConvertible {
         self.deviceId = nil
         self.sampleRate = sampleRate
         self.channels = channels
-        self.bufferCapacitySamples = AUDIO_INPUT_DEFAULT_BUFFER_SAMPLES
+        self.bufferSizing = .samples(AUDIO_INPUT_DEFAULT_BUFFER_SAMPLES)
         self.callback = nil
         self.waker = nil
     }
@@ -233,20 +251,20 @@ public struct AudioInputConfig: Sendable, CustomStringConvertible {
     /// `channels...1_048_576`, rounded to whole frames).
     public func bufferCapacitySamples(_ samples: Int) -> AudioInputConfig {
         var copy = self
-        copy.bufferCapacitySamples = samples
+        copy.bufferSizing = .samples(samples)
         return copy
     }
 
     /// Sets the bounded ring-buffer capacity by duration in seconds (clamped to `1_048_576`
     /// samples).
     public func bufferDuration(_ seconds: Double) -> AudioInputConfig {
+        bufferDuration(MediaDuration.durationFromSeconds(seconds))
+    }
+
+    /// Resolves a media duration against the final sample rate and channel count.
+    public func bufferDuration(_ duration: Duration) -> AudioInputConfig {
         var copy = self
-        let rate = Double(max(sampleRate, 1))
-        let rawFrames = seconds.isFinite ? max(0, (seconds * rate).rounded(.down)) : 0
-        let frames = rawFrames >= Double(AUDIO_INPUT_MAX_BUFFER_SAMPLES) ? AUDIO_INPUT_MAX_BUFFER_SAMPLES : Int(rawFrames)
-        let (product, overflow) = frames.multipliedReportingOverflow(by: Int(max(channels, 1)))
-        let samples = overflow ? Int.max : product
-        copy.bufferCapacitySamples = min(max(samples, 1), AUDIO_INPUT_MAX_BUFFER_SAMPLES)
+        copy.bufferSizing = .duration(duration)
         return copy
     }
 
@@ -282,7 +300,7 @@ public struct AudioInputConfig: Sendable, CustomStringConvertible {
             throw .invalidConfig("buffer_capacity_samples must be greater than zero")
         }
         var copy = self
-        copy.bufferCapacitySamples = min(bufferCapacitySamples, AUDIO_INPUT_MAX_BUFFER_SAMPLES)
+        copy.bufferSizing = .samples(min(bufferCapacitySamples, AUDIO_INPUT_MAX_BUFFER_SAMPLES))
         return copy
     }
 

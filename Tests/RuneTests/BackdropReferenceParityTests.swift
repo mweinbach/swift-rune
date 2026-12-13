@@ -53,7 +53,15 @@ struct BackdropReferenceParityTests {
         let gl = try PortableGLRenderer(resolve: OffscreenGLContext.resolve, isGLES: OffscreenGLContext.isGLES)
         defer { gl.close() }
         compare(try context.withFramebuffer(width: 96, height: 64) { try gl.draw(scene) }, backend: "reference GL")
-        compare(try context.withFramebuffer(width: 96, height: 64) { try gl.draw(frame) }, backend: "GL")
+        // The widest blur traverses several levels. An RGBA8 sampler that
+        // rounds each axis can drift beyond the Rust oracle on the up pass.
+        // Re-entering SDR also checks that the precision selection is live.
+        for precision in [LayerPrecision.matchSurface, .highPrecision, .matchSurface] {
+            gl.setLayerPrecision(precision)
+            let output = try context.withFramebuffer(width: 96, height: 64) { try gl.draw(frame) }
+            if precision == .matchSurface { #expect(gl.layerFormat == .rgba8Unorm) }
+            compare(output, backend: "GL \(precision)")
+        }
         #endif
     }
 }

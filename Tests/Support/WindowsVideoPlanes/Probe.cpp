@@ -35,7 +35,8 @@ struct GLContext {
     HDC dc = GetDC(window);
     HGLRC gl;
     GLContext() {
-        PIXELFORMATDESCRIPTOR desc{sizeof(desc), 1};
+        PIXELFORMATDESCRIPTOR desc{};
+        desc.nSize = sizeof(desc); desc.nVersion = 1;
         desc.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
         desc.iPixelType = PFD_TYPE_RGBA; desc.cColorBits = 32;
         int fmt = ChoosePixelFormat(dc, &desc);
@@ -114,7 +115,7 @@ static bool exercise(Compositor &compositor, D3D_DRIVER_TYPE driver, UINT w, UIN
             }
         }
         require(!rune_win_plane_read(image.Get(),w,h,y.data(),y.size()-1,c.data(),c.size(),message,sizeof(message)), "reject short output");
-        RuneWinPlaneCopy copy{uploader,image.Get(),w,h,rune_win_shared_gl_available()};
+        RuneWinPlaneCopy copy{uploader,image.Get(),w,h,rune_win_shared_gl_available(),0};
         require(rune_win_plane_copy_gl(&copy,textures[0],textures[1]),"upload NV12 to both GL textures");
         directTransfers += !!copy.transferred_on_gpu;
         for (UINT i=0;i<2;i++) {

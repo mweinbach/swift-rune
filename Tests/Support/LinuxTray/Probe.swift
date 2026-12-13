@@ -7,6 +7,17 @@ private func report(_ line: String) {
 
 // A tray-only app. No window or GLib main loop is required to deliver native callbacks.
 private final class Probe: @unchecked Sendable {
+    let host = NSCondition()
+    var hostUpdates = 0
+    var lastHost: Bool?
+    func requireHost(_ shown: Bool) {
+        host.lock()
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while lastHost != shown { precondition(host.wait(until: deadline)) }
+        host.unlock()
+        precondition(tray.hostShown() == shown)
+        report("HOST " + String(shown))
+    }
     let resumeCallback = DispatchSemaphore(value: 0)
     lazy var tray: SystemTray = SystemTray(spec: TraySpec(
         id: "org.rune.TrayProbe", title: "Rune tray probe", tooltip: "First tooltip",
@@ -15,6 +26,26 @@ private final class Probe: @unchecked Sendable {
         menu: [.action(id: "open", label: "Open"), .separator, .action(id: "blocked", label: "Disabled").enabled(false)]
     )) { [weak self] event in
         switch event {
+        case .hostChanged(let shown):
+            guard let self else { return }
+            self.host.lock()
+            precondition(self.lastHost != shown)
+            self.hostUpdates += 1
+            self.lastHost = shown
+            self.host.broadcast()
+            self.host.unlock()
+        case .menuOpened:
+            guard let self, self.tray.spec.menuOnPrimaryClick else { return }
+            let chord = try! ParsedShortcut.parseOn("ctrl+shift+s", platform: .linux)
+            self.tray.setMenu([
+                .action(id: "hide", label: "Hide"),
+                .submenu("Nested_menu", [
+                    .check(id: "save", label: "Save", checked: true).keyEquivalent(chord),
+                    .submenu("Offline", [.action(id: "blocked", label: "Blocked")]).enabled(false),
+                ]),
+            ])
+            report("OPENED")
+        case .filesDropped: fatalError("SNI must not forward file drops")
         case .activate(let token):
             report("ACTIVATE " + (token ?? "<nil>"))
         case .menu(let id):
@@ -32,6 +63,9 @@ private final class Probe: @unchecked Sendable {
     }
 
     func show() throws {
+        host.lock()
+        lastHost = nil
+        host.unlock()
         try tray.showNative().get()
         precondition(tray.isVisible)
         report("VISIBLE")
@@ -70,7 +104,14 @@ private var probe: Probe? = Probe()
 try probe!.show()
 while let command = readLine() {
     switch command {
+    case "host-yes": probe!.requireHost(true)
+    case "host-no": probe!.requireHost(false)
     case "menu": probe!.replaceMenu()
+    case "primary":
+        probe!.tray.update(probe!.tray.spec.menuOnPrimaryClick())
+        report("PRIMARY")
+    case "variants":
+        probe!.changePixels(.rgba(1, 1, [1, 2, 3, 4]).withRGBA(2, 1, [1, 2, 3, 4, 5, 6, 7, 8]))
     case "tooltip":
         probe!.tray.setTooltip("Updated tooltip")
         report("TOOLTIP UPDATED")

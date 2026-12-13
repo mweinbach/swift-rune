@@ -39,7 +39,7 @@ try {
             const length = api.rune_web_scene(time, force);
             if (length <= 0) return length;
             const ptr = api.rune_web_buffer(0), h = new Uint32Array(api.memory.buffer, ptr, 14);
-            if (h[0] === 0x31435352) return length; // A cycle update retains the preceding scene geometry.
+            if (h[0] === 0x31435352 || h[0] === 0x32435352) return length; // A cycle update retains the preceding scene geometry.
             if (h[0] !== 0x32475352 && h[0] !== 0x33475352) throw Error('Unexpected RenderFrame packet');
             const instances = new Float32Array(api.memory.buffer, ptr + 56, h[4] * 32);
             const scale = h[1] / host.getBoundingClientRect().width;

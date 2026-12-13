@@ -7,7 +7,7 @@ internal func shrinkArray<T>(_ v: inout [T], floor: Int) {
             v = []
         } else {
             var next: [T] = []
-            next.reserveCapacity(cap)
+            next.reserveCapacity(v.count)
             next.append(contentsOf: v)
             v = next
         }
@@ -16,11 +16,11 @@ internal func shrinkArray<T>(_ v: inout [T], floor: Int) {
 
 internal func shrinkDictionary<K: Hashable, V>(_ d: inout [K: V], floor: Int) {
     let cap = max(d.count * 2, floor)
-    if d.capacity > cap {
+    if (d.isEmpty && d.capacity > 0) || d.capacity > cap * 2 {
         if d.isEmpty {
             d = [:]
         } else {
-            var next = Dictionary<K, V>(minimumCapacity: cap)
+            var next = Dictionary<K, V>(minimumCapacity: d.count)
             for (k, v) in d {
                 next[k] = v
             }
@@ -34,44 +34,142 @@ extension AnimationStore {
         !activeIndices.isEmpty
     }
 
-    /// Compacts live tracks and lanes when idle (no active tracks) and capacity has grown far
-    /// beyond live count. Returns `remap` mapping old track indices to new ones whenever any live
-    /// track moved so `Scene` can rewrite its track handles (`store/compact.rs`).
-    internal mutating func compactWithRemap() -> [UInt32]? {
-        if !activeIndices.isEmpty {
-            return nil
+    /// Lane indices belong to the store. A track ID can be held by a clock, choreography
+    /// or a caller, so a live timeline is compacted without moving its track slots.
+    private struct PackedLanes {
+        var target: [Float] = []
+        var origin: [Float] = []
+        var value: [Float] = []
+        var velocity: [Float] = []
+        var layer: [Layer] = []
+        var more: [UInt32] = []
+        var scheduled: [UInt32] = []
+        var curve: [Curve] = []
+        var extras: [Extra] = []
+        var segments: [Pending] = []
+
+        init(count: Int) {
+            target.reserveCapacity(count)
+            origin.reserveCapacity(count)
+            value.reserveCapacity(count)
+            velocity.reserveCapacity(count)
+            layer.reserveCapacity(count)
+            more.reserveCapacity(count)
+            scheduled.reserveCapacity(count)
+            curve.reserveCapacity(count)
         }
+
+        mutating func append(_ store: borrowing AnimationStore, track t: Int) -> UInt32 {
+            let result = UInt32(target.count)
+            let start = Int(store.tLane0[t])
+            for l in start..<(start + Int(store.tN[t])) {
+                target.append(store.lTarget[l])
+                origin.append(store.lOrigin[l])
+                value.append(store.lValue[l])
+                velocity.append(store.lVel[l])
+                layer.append(store.lLayer[l])
+                curve.append(store.lCurve[l])
+
+                // Compact each linked run contiguously in its original traversal order.
+                // Copy the entire records, including restWithin and any explicit velocity.
+                var m = store.lMore[l]
+                more.append(m == AnimationStore.none ? m : UInt32(extras.count))
+                while m != AnimationStore.none {
+                    var item = store.extra[Int(m)]
+                    m = item.next
+                    if m != AnimationStore.none { item.next = UInt32(extras.count + 1) }
+                    extras.append(item)
+                }
+                var p = store.lPending[l]
+                scheduled.append(p == AnimationStore.none ? p : UInt32(segments.count))
+                while p != AnimationStore.none {
+                    var segment = store.pending[Int(p)]
+                    p = segment.next
+                    if p != AnimationStore.none { segment.next = UInt32(segments.count + 1) }
+                    segments.append(segment)
+                }
+            }
+            return result
+        }
+
+        consuming func install(into store: inout AnimationStore) {
+            store.lTarget = target
+            store.lOrigin = origin
+            store.lValue = value
+            store.lVel = velocity
+            store.lLayer = layer
+            store.lMore = more
+            store.lPending = scheduled
+            store.lCurve = curve
+            for i in store.laneFree.indices { store.laneFree[i] = [] }
+            store.extra = extras
+            store.extraFree = AnimationStore.none
+            store.pending = segments
+            store.pendingFree = AnimationStore.none
+        }
+    }
+
+    private var liveLaneCount: Int {
+        var count = 0
+        for t in tMeta.indices where tMeta[t].alive { count += Int(tN[t]) }
+        return count
+    }
+
+    internal mutating func shrinkTransient() {
+        shrinkArray(&touchedBuffer, floor: 64)
+        shrinkArray(&setTouched, floor: 64)
+        shrinkArray(&starts, floor: 64)
+        shrinkArray(&tickedStarts, floor: 64)
+        eventCarry.shrink()
+        shrinkArray(&clockFree, floor: 16)
+    }
+
+    /// Active stores can pack sparse lane pools without renumbering any tracks. At rest,
+    /// also compact track slots and return a remap for the scene's cached handles.
+    internal mutating func compactWithRemap() -> [UInt32]? {
         let liveTracks = index.count
         let laneFloor = max(liveTracks * 8, 256)
         let trackFloor = max(liveTracks * 2, 64)
-        let sparse = tMeta.capacity > trackFloor
-            || lTarget.capacity > laneFloor
-            || trackFree.capacity > 64
-            || extra.capacity > 64
-            || pending.capacity > 64
-            || activeIndices.capacity > 64
-            || touchedBuffer.capacity > 64
-            || setTouched.capacity > 64
-            || starts.capacity > 64
-            || tickedStarts.capacity > 64
-            || index.capacity > trackFloor
-            || nodeHead.capacity > max(nodeHead.count * 2, 64)
+        let lanesSparse = (lTarget.capacity > laneFloor &&
+            (laneFree.contains { !$0.isEmpty } || lTarget.capacity > max(lTarget.count * 2, 256)))
             || laneFree.contains { $0.capacity > 64 }
-        if !sparse {
+        let extraSparse = (extraFree != Self.none && extra.capacity > 64)
+            || extra.capacity > max(extra.count * 2, 64)
+        let pendingSparse = (pendingFree != Self.none && pending.capacity > 64)
+            || pending.capacity > max(pending.count * 2, 64)
+        if isAnimatingAny {
+            if lanesSparse || extraSparse || pendingSparse {
+                var packed = PackedLanes(count: liveLaneCount)
+                for t in tMeta.indices where tMeta[t].alive {
+                    let next = packed.append(self, track: t)
+                    tLane0[t] = next
+                }
+                packed.install(into: &self)
+            }
+            shrinkArray(&activeIndices, floor: 64)
+            shrinkTransient()
             return nil
         }
+        let sparse = tMeta.capacity > trackFloor
+            || lanesSparse || extraSparse || pendingSparse
+            || trackFree.capacity > 64
+            || activeIndices.capacity > 64
+            || touchedBuffer.capacity > max(touchedBuffer.count * 2, 64)
+            || setTouched.capacity > max(setTouched.count * 2, 64)
+            || starts.capacity > max(starts.count * 2, 64)
+            || tickedStarts.capacity > max(tickedStarts.count * 2, 64)
+            || index.capacity > trackFloor
+            || nodeHead.capacity > max(nodeHead.count * 2, 64)
+        guard sparse else { return nil }
 
         if liveTracks == 0 {
-            lTarget = []
-            lValue = []
-            lVel = []
-            lLayer = []
-            lMore = []
-            lPending = []
-            lCurve = []
-            for i in laneFree.indices {
-                laneFree[i] = []
+            eventCarry.updateEach {
+                if case let .settled(track, node, prop) = $0 {
+                    let retired = TrackId(index: Self.none, generation: track.generation)
+                    $0 = .settled(track: retired, node: node, prop: prop)
+                }
             }
+            PackedLanes(count: 0).install(into: &self)
             tLane0 = []
             tN = []
             tSettleAt = []
@@ -99,29 +197,8 @@ extension AnimationStore {
         }
 
         let oldLen = tMeta.count
-        var liveLanes = 0
-        for t in 0..<oldLen where tMeta[t].alive {
-            liveLanes += Int(tN[t])
-        }
-
+        var packed = PackedLanes(count: liveLaneCount)
         var remap = [UInt32](repeating: Self.none, count: oldLen)
-        var newLTarget: [Float] = []
-        var newLValue: [Float] = []
-        var newLVel: [Float] = []
-        var newLLayer: [Layer] = []
-        var newLMore: [UInt32] = []
-        var newLPending: [UInt32] = []
-        var newLCurve: [Curve] = []
-        newLTarget.reserveCapacity(liveLanes)
-        newLValue.reserveCapacity(liveLanes)
-        newLVel.reserveCapacity(liveLanes)
-        newLLayer.reserveCapacity(liveLanes)
-        newLMore.reserveCapacity(liveLanes)
-        newLPending.reserveCapacity(liveLanes)
-        newLCurve.reserveCapacity(liveLanes)
-        var newExtra: [Extra] = []
-        var newPending: [Pending] = []
-
         var newTLane0: [UInt32] = []
         var newTN: [UInt8] = []
         var newTSettleAt: [Double] = []
@@ -148,57 +225,7 @@ extension AnimationStore {
             guard meta.alive else { continue }
             let newT = UInt32(newTMeta.count)
             remap[oldT] = newT
-            let oldL0 = Int(tLane0[oldT])
-            let n = Int(tN[oldT])
-            let newL0 = UInt32(newLTarget.count)
-            for l in oldL0..<(oldL0 + n) {
-                newLTarget.append(lTarget[l])
-                newLValue.append(lValue[l])
-                newLVel.append(lVel[l])
-                newLLayer.append(lLayer[l])
-                newLCurve.append(lCurve[l])
-
-                var mHead = Self.none
-                var mTail = Self.none
-                var curM = lMore[l]
-                while curM != Self.none {
-                    let e = extra[Int(curM)]
-                    let idx = UInt32(newExtra.count)
-                    newExtra.append(Extra(layer: e.layer, next: Self.none))
-                    if mHead == Self.none {
-                        mHead = idx
-                    } else {
-                        newExtra[Int(mTail)].next = idx
-                    }
-                    mTail = idx
-                    curM = e.next
-                }
-                newLMore.append(mHead)
-
-                var pHead = Self.none
-                var pTail = Self.none
-                var curP = lPending[l]
-                while curP != Self.none {
-                    let p = pending[Int(curP)]
-                    let idx = UInt32(newPending.count)
-                    newPending.append(Pending(
-                        at: p.at,
-                        target: p.target,
-                        velocity: p.velocity,
-                        curve: p.curve,
-                        blend: p.blend,
-                        next: Self.none
-                    ))
-                    if pHead == Self.none {
-                        pHead = idx
-                    } else {
-                        newPending[Int(pTail)].next = idx
-                    }
-                    pTail = idx
-                    curP = p.next
-                }
-                newLPending.append(pHead)
-            }
+            let newL0 = packed.append(self, track: oldT)
             let prevHead = newNodeHead.updateValue(newT, forKey: meta.node.rawValue) ?? Self.none
             meta.nodeNext = prevHead
             newIndex[Key(node: meta.node.rawValue, prop: meta.prop.rawValue)] = newT
@@ -207,7 +234,7 @@ extension AnimationStore {
             newTN.append(tN[oldT])
             newTSettleAt.append(tSettleAt[oldT])
             newTNextDue.append(tNextDue[oldT])
-            newTSlot.append(tSlot[oldT])
+            newTSlot.append(Self.none)
             newTMeta.append(meta)
             newTClock.append(tClock[oldT])
             newTHeld.append(tHeld[oldT])
@@ -234,16 +261,18 @@ extension AnimationStore {
         remapIds(&starts)
         remapIds(&tickedStarts)
 
-        lTarget = newLTarget
-        lValue = newLValue
-        lVel = newLVel
-        lLayer = newLLayer
-        lMore = newLMore
-        lPending = newLPending
-        lCurve = newLCurve
-        for i in laneFree.indices {
-            laneFree[i] = []
+        eventCarry.updateEach { event in
+            guard case let .settled(track, node, prop) = event else { return }
+            var updated = track
+            let i = track.indexInt
+            if i < oldLen, oldMeta[i].alive, oldMeta[i].generation == track.generation {
+                updated.index = remap[i]
+            } else {
+                updated.index = Self.none
+            }
+            event = .settled(track: updated, node: node, prop: prop)
         }
+        packed.install(into: &self)
         tLane0 = newTLane0
         tN = newTN
         tSettleAt = newTSettleAt
@@ -253,10 +282,6 @@ extension AnimationStore {
         tClock = newTClock
         tHeld = newTHeld
         trackFree = []
-        extra = newExtra
-        extraFree = Self.none
-        pending = newPending
-        pendingFree = Self.none
         activeIndices = []
         index = newIndex
         countsByProperty = newCountsByProperty

@@ -12,6 +12,7 @@ layout(location = 6) in vec4 aClip;
 layout(location = 7) in uvec4 aFade;
 uniform vec2 uViewport;
 uniform vec2 uOrigin;
+uniform vec4 uPoseProjection;
 #ifdef RUNE_OUTLINE_VERTEX
 uniform int uAtlasFill;
 #endif
@@ -33,6 +34,15 @@ void main() {
     vBorder = aBorder;
     vParams = aParams;
     vUV = aUV;
+#ifdef RUNE_BLUR_ATLAS
+    vClip = aClip;
+    vFade = aFade;
+    vec2 atlasCorner = vec2(float(RUNE_VERTEX_ID & 1), float((RUNE_VERTEX_ID >> 1) & 1));
+    vPoint = aRect.xy + atlasCorner * aRect.zw;
+    vec2 atlasPoint = (vPoint - uOrigin) / uViewport;
+    gl_Position = vec4(atlasPoint.x * 2.0 - 1.0, 1.0 - atlasPoint.y * 2.0, 0.0, 1.0);
+    return;
+#endif
     float kind = aParams.y;
 #ifdef RUNE_FRAME_SPRINGS
     if (uSpringFirst >= 0) {
@@ -76,6 +86,20 @@ void main() {
         lo = max(lo, vRect.xy + vUV.xy);
         hi = max(lo, min(hi, vRect.xy + vec2(-vUV.z, vUV.w)));
     }
+    // Keep a one-pixel fringe for antialiased clip edges. Huge clip
+    // sentinels and rotated glyphs retain their original vertex positions.
+    bool rotatedQuad = (kind == 2.0 && aParams.x != 0.0) || (kind == 8.0 && aBorder.y != 0.0);
+    bool clipFinite = all(lessThan(floatBitsToUint(aClip) & uvec4(0x7F800000u), uvec4(0x71000000u)));
+    bool quadFinite = all(lessThan(floatBitsToUint(vec4(lo, hi)) & uvec4(0x7F800000u), uvec4(0x7F800000u)));
+    if (!rotatedQuad && clipFinite && quadFinite) {
+        if (any(lessThanEqual(aClip.zw, aClip.xy))) {
+            hi = lo;
+        } else {
+            lo = max(lo, aClip.xy - 1.0);
+            hi = min(hi, aClip.zw + 1.0);
+            if (any(lessThanEqual(hi, lo))) hi = lo;
+        }
+    }
     vec2 corner = vec2(float(RUNE_VERTEX_ID & 1), float((RUNE_VERTEX_ID >> 1) & 1));
     vPoint = mix(lo, hi, corner);
     vec2 point = vPoint;
@@ -85,7 +109,7 @@ void main() {
         float c = cos(aParams.x), s = sin(aParams.x);
         point = center + mat2(c, s, -s, c) * q;
     }
-    gl_Position = vec4(((point - uOrigin) / uViewport * 2.0 - 1.0) * vec2(1.0, -1.0), 0.0, 1.0);
+    gl_Position = vec4(((point - uOrigin - uPoseProjection.xy) / uViewport * 2.0 - 1.0) * vec2(1.0, -1.0), 0.0, 1.0);
 #ifdef RUNE_OUTLINE_VERTEX
     // Sampling uses GL row zero for the first atlas row, as glTex(Sub)Image2D does.
     if (uAtlasFill != 0) gl_Position.y = -gl_Position.y;

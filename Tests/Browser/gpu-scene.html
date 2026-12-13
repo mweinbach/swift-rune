@@ -32,6 +32,7 @@ const instances = [
 const memory = new WebAssembly.Memory({ initial: 1 });
 let rendered = false;
 let uploads = 0;
+const transitions = [];
 function scene(time, force) {
     if (rendered && !force) return 0;
     rendered = true;
@@ -54,14 +55,23 @@ try {
     });
     if (!gl) throw Error('WebGL 2 is unavailable');
     const draw = gl.drawArrays.bind(gl);
-    let presented = 0;
+    let presented = 0, onPresent;
     gl.drawArrays = (...args) => {
         draw(...args);
-        if (gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) === null) ++presented;
+        if (gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) === null) {
+            ++presented;
+            onPresent?.();
+        }
     };
     const uiPasses = 2;
     app = mountRuneBrowser(canvas, { exports: {
         memory, rune_web_enable() {}, __main_void: () => 0, rune_web_scene: scene, rune_web_ui_passes: () => uiPasses,
+        rune_web_gpu_lost() { transitions.push('lost'); },
+        rune_web_gpu_ready(gl, length) {
+            const info = JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, 0, length)));
+            if (!gl || info.api !== 'WebGL 2' || !info.renderer) throw Error('Missing WebGL adapter information');
+            transitions.push('ready');
+        },
         rune_web_frame() { throw Error('Unexpected CPU rasterization'); },
         rune_web_field: () => 0, rune_web_buffer: () => 0, rune_web_event: () => 0
     } }, { backend: 'webgl2' });
@@ -93,13 +103,20 @@ try {
     const lifecycle = gl.getExtension('WEBGL_lose_context');
     if (lifecycle) {
         const before = uploads;
+        transitions.length = 0;
         const lost = new Promise(resolve => canvas.addEventListener('webglcontextlost', resolve, { once: true }));
         const restored = new Promise(resolve => canvas.addEventListener('webglcontextrestored', resolve, { once: true }));
         lifecycle.loseContext();
         await lost;
         await new Promise(resolve => setTimeout(resolve, 80));
+        // Context restoration starts asynchronous compilation. Read back
+        // in the first presentation turn, before the browser clears its buffer.
+        const painted = new Promise(resolve => { onPresent = resolve; });
         lifecycle.restoreContext();
         await restored;
+        await painted;
+        onPresent = null;
+        if (transitions.join() !== 'lost,ready') throw Error('Unexpected WebGL device events ' + transitions);
         if (uploads <= before) throw Error('Restored context did not request complete scene and atlases');
         if (presented !== uiPasses * uploads) throw Error('Restored context skipped a requested UI pass');
         if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL reported an error after restoring its context');

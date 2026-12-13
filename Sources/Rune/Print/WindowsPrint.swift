@@ -120,30 +120,7 @@ extension RunePrint {
         /// Composites straight-alpha RGBA8 pixels onto opaque white paper and converts to top-down
         /// 32-bit BGRX (`[B, G, R, 0xFF]`) for Win32 `StretchDIBits`.
         static func rgbaToTopDownBGRXOnWhite(_ rgba: [UInt8]) -> [UInt8] {
-            let pixelCount = rgba.count / 4
-            var out: [UInt8] = []
-            out.reserveCapacity(rgba.count)
-            for p in 0..<pixelCount {
-                let base = p * 4
-                let a = rgba[base + 3]
-                let r: UInt8
-                let g: UInt8
-                let b: UInt8
-                if a == 255 {
-                    (r, g, b) = (rgba[base], rgba[base + 1], rgba[base + 2])
-                } else if a == 0 {
-                    (r, g, b) = (255, 255, 255)
-                } else {
-                    r = RunePrint.PDF.compositeOnWhite(rgba[base], alpha: a)
-                    g = RunePrint.PDF.compositeOnWhite(rgba[base + 1], alpha: a)
-                    b = RunePrint.PDF.compositeOnWhite(rgba[base + 2], alpha: a)
-                }
-                out.append(b)
-                out.append(g)
-                out.append(r)
-                out.append(0xFF)
-            }
-            return out
+            PixelConversion.toBGRXOnWhite(rgba)
         }
 
         /// Encodes `text` as a NUL-terminated UTF-16 buffer, stripping interior NULs.

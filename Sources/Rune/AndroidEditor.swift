@@ -29,11 +29,37 @@ public enum AndroidEditorInfo {
 public struct AndroidEditorConfig: Sendable, Equatable, Hashable {
     public var inputType: Int32
     public var imeOptions: Int32
+    public var autofill: Autofill?
+    public var acceptsContent: Bool
 
-    public init(inputType: Int32, imeOptions: Int32) {
+    public init(inputType: Int32, imeOptions: Int32, autofill: Autofill? = nil, acceptsContent: Bool = false) {
+        self.acceptsContent = acceptsContent
         self.inputType = inputType
         self.imeOptions = imeOptions
+        self.autofill = autofill
     }
+
+    /// Android Autofill Framework hints. Unsupported hints keep the platform
+    /// default, whereas an explicit `off` opts the view out.
+    public var autofillHint: String? {
+        switch autofill {
+        case .username: "username"
+        case .email: "emailAddress"
+        case .currentPassword: "password"
+        case .newPassword: "newPassword"
+        case .oneTimeCode: "smsOTPCode"
+        case .name: "personName"
+        case .givenName: "personGivenName"
+        case .familyName: "personFamilyName"
+        case .tel: "phoneNumber"
+        case .streetAddress: "streetAddress"
+        case .postalCode: "postalCode"
+        case .country: "addressCountry"
+        case .off, .organization, .url, nil: nil
+        }
+    }
+
+    public var autofillOff: Bool { autofill == .off }
 
     /// Default multi-line text keyboard configuration used by multi-line `InputMode.text`
     /// fields and app-owned `El.imeCursor` editors.
@@ -54,9 +80,13 @@ public struct AndroidEditorSnapshot: Sendable, Equatable {
     /// Whether a finger tap landed on an editable text field since the previous frame, so the
     /// host can re-show a keyboard hidden by Back while the field kept focus.
     public var fieldTap: Bool
+    /// The focused editor's left, top, right and bottom in view-local pixels.
+    public var boundsPx: SIMD4<Int32>?
 
-    public init(config: AndroidEditorConfig? = nil, reset: Bool = false, fieldTap: Bool = false) {
+    public init(config: AndroidEditorConfig? = nil, reset: Bool = false, fieldTap: Bool = false,
+                boundsPx: SIMD4<Int32>? = nil) {
         self.config = config
+        self.boundsPx = boundsPx
         self.reset = reset
         self.fieldTap = fieldTap
     }
@@ -72,7 +102,9 @@ public enum AndroidEditor {
     public static func config(
         mode: InputMode,
         singleLine: Bool,
-        secure: Bool
+        secure: Bool,
+        autofill: Autofill? = nil,
+        acceptsContent: Bool = false
     ) -> AndroidEditorConfig? {
         if mode == .none {
             return nil
@@ -130,37 +162,47 @@ public enum AndroidEditor {
             imeOptions |= AndroidEditorInfo.imeActionDone
         }
 
-        return AndroidEditorConfig(inputType: inputType, imeOptions: imeOptions)
+        return AndroidEditorConfig(inputType: inputType, imeOptions: imeOptions, autofill: autofill,
+                                   acceptsContent: !secure && acceptsContent)
     }
 
     /// Inspects `runtime` for a focused editable input field's `(mode, singleLine, secure)`.
     public static func focusedEditableInput<State>(
         in runtime: Runtime<State>
     ) -> (mode: InputMode, singleLine: Bool, secure: Bool)? {
-        guard let fp = runtime.focusedPath,
-              let el = runtime.focusedInputElement(at: fp),
-              el.hasEditAccess,
-              !el.a11yReadOnly,
-              let editLens = el.handlers.editLens else {
-            return nil
-        }
-        let edit = editLens.get(runtime.state)
-        let mode = el._cold?.inputMode ?? .text
-        let secure = el.isSecure || edit.isSecure
-        let singleLine = el.isSingleLineInput
-        return (mode, singleLine, secure)
+        guard let field = runtime.mobileEditableField() else { return nil }
+        return (field.mode, !field.edit.multiline, field.secure)
     }
 
-    /// Returns the active Android `AndroidEditorConfig` for `runtime`, if an editable text field
-    /// (including a secure password/PIN field) or an app-owned `El.imeCursor` wants a soft keyboard.
+    private static func bounds<State>(of field: Runtime<State>.MobileField, in runtime: Runtime<State>) -> SIMD4<Int32>? {
+        let box = runtime.presentedRectByPath[field.path] ?? runtime.flatNodes[field.index].targetRect
+        let scale = runtime.pixelScale.isFinite && runtime.pixelScale > 0 ? runtime.pixelScale : 1
+        let px = SIMD4(box.x, box.y, box.x + box.width, box.y + box.height) * scale
+        guard px.x.isFinite, px.y.isFinite, px.z.isFinite, px.w.isFinite else { return nil }
+        func coordinate(_ value: Float) -> Int32 {
+            Int32(max(Double(Int32.min), min(Double(Int32.max), Double(value.rounded()))))
+        }
+        let r = SIMD4(coordinate(px.x), coordinate(px.y), coordinate(px.z), coordinate(px.w))
+        return r.z > r.x && r.w > r.y ? r : nil
+    }
+
+    private static func activeConfig<State>(for runtime: Runtime<State>, field: Runtime<State>.MobileField?) -> AndroidEditorConfig? {
+        if let field {
+            return config(mode: field.mode, singleLine: !field.edit.multiline, secure: field.secure,
+                          autofill: field.autofill, acceptsContent: runtime.acceptsCommitContent())
+        }
+        guard let app = runtime.mobileAppEditor() else { return nil }
+        if runtime.flatNodes[app].el.imePurposeValue == .password {
+            return config(mode: .text, singleLine: false, secure: true)
+        }
+        var config = AndroidEditorConfig.defaultMultiline
+        config.acceptsContent = runtime.acceptsCommitContent()
+        return config
+    }
+
+    /// A writable Rune field or app-owned caret can request the software keyboard.
     public static func activeConfig<State>(for runtime: Runtime<State>) -> AndroidEditorConfig? {
-        if let info = focusedEditableInput(in: runtime) {
-            return config(mode: info.mode, singleLine: info.singleLine, secure: info.secure)
-        }
-        if runtime.imeArea != nil || runtime.imeCursorArea != nil {
-            return .defaultMultiline
-        }
-        return nil
+        activeConfig(for: runtime, field: runtime.mobileEditableField())
     }
 
     /// Samples the current Android soft-keyboard configuration and consumes `imeReset` from `runtime`.
@@ -171,11 +213,14 @@ public enum AndroidEditor {
         fieldTapped: Bool = false
     ) -> AndroidEditorSnapshot {
         let reset = runtime.consumeImeReset()
-        let active = activeConfig(for: runtime)
+        let tapped = runtime.takeFieldTap() || fieldTapped
+        let field = runtime.mobileEditableField()
+        let active = activeConfig(for: runtime, field: field)
         return AndroidEditorSnapshot(
             config: active,
             reset: reset,
-            fieldTap: fieldTapped && active != nil
+            fieldTap: tapped && active != nil,
+            boundsPx: active == nil ? nil : field.flatMap { bounds(of: $0, in: runtime) }
         )
     }
 }

@@ -278,7 +278,7 @@ struct ShellAuditParityTests {
         let clock = FrameClock(start: 0.0)
         let fresh = FrameClockStep(catchUp: 0.0, dt: FrameClock.resumeStep)
 
-        #expect(clock.frameStep(at: 0.005, running: false) == fresh)
+        #expect(clock.frameStep(at: 0.005, running: false) == FrameClockStep(catchUp: 0, dt: 0.005))
         #expect(clock.frameStep(at: 2.005, running: false) == fresh)
 
         let late = clock.frameStep(at: 2.054, running: true)

@@ -97,8 +97,12 @@ public enum TrailingLastLineLayout {
         if let explicit = textHeightPt {
             textH = max(0, explicit)
         } else if shownLines > 0 && shownLines < shaped.lineCount {
-            let clampedPx = (shaped.lineTopPt(shownLines - 1) + shaped.lineBoxHeightPt(shownLines - 1)) * s
-            textH = TextLineMetrics.specHeight(layoutHeightPx: clampedPx, style: style, scale: s, exact: style.exactLines) / s
+            // The full layout already accounts for the line height mode.
+            // Clamp to the last visible line's bottom edge in device pixels
+            // before positioning the child (text_layout.rs, clamped_style_height).
+            let last = shownLines - 1
+            let bottomPx = (shaped.lineTopPt(last) + shaped.lineBoxHeightPt(last)) * s
+            textH = min(bottomPx.rounded(.up), shaped.size.y * s) / s
         } else {
             textH = max(0, shaped.size.y)
         }

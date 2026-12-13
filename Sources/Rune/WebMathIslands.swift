@@ -46,10 +46,21 @@ public final class SharedStateCell<State>: @unchecked Sendable {
     private var storage: State
     private var versionValue: UInt64 = 1
     private var onMutate: MutateHook?
+    fileprivate let turnHooks: WindowTurnHooks<State>?
+    fileprivate let turnScope: ((inout State, (inout State) -> Void) -> Void)?
+
+    fileprivate init(primary: Runtime<State>) {
+        groupId = IslandGroupAllocator.shared.allocate()
+        storage = primary.state
+        turnHooks = primary.turnHooks
+        turnScope = primary.turnScope
+    }
 
     public init(_ state: State) {
         self.groupId = IslandGroupAllocator.shared.allocate()
         self.storage = state
+        turnHooks = nil
+        turnScope = nil
     }
 
     /// The shared state value.
@@ -160,7 +171,7 @@ public final class SharedIslandRuntime<State> {
         shared: AppShared<State>,
         defaults: SharedIslandDefaults
     ) -> SharedIslandRuntime<State> {
-        SharedIslandRuntime(runtime: runtime, state: SharedStateCell(runtime.state), shared: shared, defaults: defaults)
+        SharedIslandRuntime(runtime: runtime, state: SharedStateCell(primary: runtime), shared: shared, defaults: defaults)
     }
 
     /// Returns the shared state handle and inherited defaults needed to build a sibling island
@@ -191,6 +202,11 @@ public final class SharedIslandRuntime<State> {
             onKey: island.onKeyHandler,
             view: island.view
         )
+        rt.setWindowKey(island.canvasId)
+        rt.turnHooks = state.turnHooks
+        rt.turnScope = state.turnScope
+        rt.setTestIdAttribute(defaults.testIdAttribute)
+        rt.webAutomation = defaults.webAutomation
         rt.motionNeedsCause = true
         rt.setLiveWaker(liveWake)
         rt.srgbBlend = defaults.srgbBlend
@@ -199,6 +215,8 @@ public final class SharedIslandRuntime<State> {
             rt.clearColor = Color(r: 0, g: 0, b: 0, a: 0)
         }
         rt.onFocus = island.onFocusHandler
+        rt.onFocusExit = island.onFocusExitHandler
+        rt.webPage.preserveHostFocus = island.preservesHostFocus
         return SharedIslandRuntime(runtime: rt, state: state, shared: nil, defaults: defaults)
     }
 
@@ -229,6 +247,7 @@ public final class SharedIslandRuntime<State> {
         let inputBefore = runtime.inputHandlerRuns
         let liveOnlyBefore = runtime.liveOnlyEvents &+ runtime.liveChecks
         runtime.state = state.state
+        runtime.enterWindowTurn()
 
         // `SharedDriver::poll`: a poll only counts as a mutation when it reports a change.
         let originalPoll = runtime.poll
@@ -243,6 +262,7 @@ public final class SharedIslandRuntime<State> {
         }
         defer {
             runtime.poll = originalPoll
+            runtime.leaveWindowTurn()
             state.state = runtime.state
             let handlerRuns = runtime.inputHandlerRuns &- inputBefore
             // Every `Tx.liveOnly()` application bumps exactly one of these counters; a live-only
@@ -254,6 +274,19 @@ public final class SharedIslandRuntime<State> {
             if stateChanged {
                 seenVersion = state.bump()
             }
+        }
+        return try body(runtime)
+    }
+
+    /// Exposes this island's retained tree with the latest shared state for
+    /// frame inspection. Reading never schedules a sibling redraw. The turn's
+    /// original state is restored even when the inspector throws.
+    public func withRuntimeTemporarily<R>(_ body: (Runtime<State>) throws -> R) rethrows -> R {
+        runtime.state = state.state
+        runtime.enterWindowTurn()
+        defer {
+            runtime.leaveWindowTurn()
+            state.state = runtime.state
         }
         return try body(runtime)
     }

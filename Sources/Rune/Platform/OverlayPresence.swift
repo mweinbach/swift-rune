@@ -427,6 +427,11 @@ public struct OverlayCapabilities: Sendable, Equatable {
     public var captureExclusion: OverlaySupport
     public var nonactivatingKeys: OverlaySupport
     public var globalPointer: OverlaySupport
+    public var placement: OverlaySupport = .unknown
+    public var alwaysOnTop: OverlaySupport = .unknown
+    public var clickThrough: OverlaySupport = .unknown
+    public var idleInhibit: OverlaySupport = .unknown
+    public var shortcutsInhibit: OverlaySupport = .unknown
     /// Wayland layer-shell outside-press catcher support (`OverlayCapabilities::outside`, `1c21eea40`).
     public var outside: OverlaySupport = .unsupported
 
@@ -438,6 +443,29 @@ public struct OverlayCapabilities: Sendable, Equatable {
         self.captureExclusion = captureExclusion
         self.nonactivatingKeys = nonactivatingKeys
         self.globalPointer = globalPointer
+    }
+
+    internal static func placed(captureExclusion: OverlaySupport, nonactivatingKeys: OverlaySupport,
+                                globalPointer: OverlaySupport) -> Self {
+        var caps = Self(captureExclusion: captureExclusion, nonactivatingKeys: nonactivatingKeys,
+                        globalPointer: globalPointer)
+        caps.placement = .supported
+        caps.alwaysOnTop = .supported
+        caps.clickThrough = .supported
+        caps.idleInhibit = .unsupported
+        caps.shortcutsInhibit = .unsupported
+        return caps
+    }
+
+    /// An ordinary Wayland xdg_toplevel has no positioning or stacking request.
+    /// Only an entire input region can be enabled or disabled on this fallback.
+    internal static func toplevel(input: OverlayInput) -> Self {
+        var caps = placed(captureExclusion: .unsupported, nonactivatingKeys: .unsupported,
+                          globalPointer: .unsupported)
+        caps.placement = .unsupported
+        caps.alwaysOnTop = .unsupported
+        caps.clickThrough = input == .regions ? .unsupported : .supported
+        return caps
     }
 }
 
@@ -528,7 +556,7 @@ public enum OverlayGeometry {
             return [0, 0, area.x, area.y]
         case let .rect(rect):
             return [rect.x, rect.y, max(rect.width, 1), max(rect.height, 1)]
-        case let .atPointer(offset):
+        case let .atPointer(offset), let .followPointer(offset):
             // No pointer known here: centers (`local_rect` -> `local_rect_with_pointer(.., None)`, `68ec9b5e6`).
             let (w, h) = (max(at.size.x, 1), max(at.size.y, 1))
             let (x, y) = clampAtPointer(size: (w, h), offset: offset, pointer: nil, area: (area.x, area.y))
@@ -644,6 +672,19 @@ public enum OverlayGeometry {
             width: w,
             height: h
         )
+    }
+
+    /// AppKit uses a bottom-up desktop. Clamp in top-down logical points, then
+    /// reconstruct the origin preserving the window's original fractional size.
+    static func followAppKitOrigin(
+        screenOrigin: (Double, Double), screenSize: (Double, Double),
+        size: (Double, Double), offset: Vec2, pointer: (Double, Double),
+        policy: PointerEdgePolicy = .clamp
+    ) -> (x: Double, y: Double) {
+        let local = (Float(pointer.0 - screenOrigin.0), Float(screenOrigin.1 + screenSize.1 - pointer.1))
+        let (x, y) = placeAtPointer(size: (Float(size.0), Float(size.1)), offset: offset,
+                                    pointer: local, area: (Float(screenSize.0), Float(screenSize.1)), policy: policy)
+        return (screenOrigin.0 + Double(x), screenOrigin.1 + screenSize.1 - Double(y) - size.1)
     }
 }
 
@@ -934,6 +975,8 @@ public final class OverlayPointerState {
     public private(set) var displayId: UInt32? = nil
     public private(set) var pending: Vec2? = nil
     public private(set) var recoveredRelease: Vec2? = nil
+    public private(set) var cursor: Cursor?
+    public private(set) var pollAt: Double?
 
     public init(input: OverlayInput = .legacy, interactive: Bool = true, regions: [MotionRect] = [], followPointer: Bool = false) {
         self.input = input
@@ -951,11 +994,69 @@ public final class OverlayPointerState {
     }
 
     public var isWanted: Bool {
-        resolvedInput != .none || followPointer || isCaptured
+        resolvedInput != .none || followPointer || isCaptured || cursor != nil
     }
 
     /// Whether a `.regions` overlay actually needs active pointer polling (`#1507`):
     /// empty hit regions with no active capture or pointer-follow need no polling.
+    /// Event monitors cover motion without installing a perpetual timer.
+    /// Region hit testing alone needs periodic sampling of the pointer.
+    public var needsMonitors: Bool {
+        followPointer || resolvedInput == .regions || isCaptured || cursor != nil
+    }
+
+    public var needsPoll: Bool {
+        resolvedInput == .regions && (!regions.isEmpty || isCaptured || cursor != nil)
+    }
+
+    public func syncPoll(visible: Bool, now: Double) {
+        if visible && needsPoll {
+            if pollAt == nil { pollAt = now }
+        } else {
+            pollAt = nil
+        }
+    }
+
+    public func pollDue(_ now: Double) -> Bool { pollAt.map { $0 <= now } ?? false }
+
+    public func rearmPoll(now: Double) {
+        pollAt = needsPoll ? now + 1.0 / 120.0 : nil
+    }
+
+    public func pollDeadline(occluded: Bool) -> Double? {
+        deadline(poll: pollAt, occluded: occluded)
+    }
+
+    @discardableResult
+    public func setRegions(_ value: [MotionRect], visible: Bool, now: Double) -> Bool {
+        guard value != regions else { return false }
+        regions = value
+        syncPoll(visible: visible, now: now)
+        return true
+    }
+
+    /// Return the cursor to apply. Release ownership with the arrow exactly
+    /// once when leaving a hit region, then leave the next window alone.
+    @discardableResult
+    public func setCursor(_ next: Cursor?) -> Cursor? {
+        let hadCursor = cursor != nil
+        cursor = next
+        if let next { return next }
+        return hadCursor ? .default : nil
+    }
+
+    public func reapplyCursor(at point: Vec2, inside: Bool) -> Cursor? {
+        guard let cursor else { return nil }
+        return inside && hit(point) ? cursor : setCursor(nil)
+    }
+
+    func cursorForPointer(_ want: Cursor, at point: Vec2, inside: Bool, shown: Bool,
+                          injected: Bool) -> Cursor? {
+        guard shown else { return setCursor(nil) }
+        guard !injected else { return nil }
+        return setCursor(inside && resolvedInput != .none && hit(point) ? want : nil)
+    }
+
     public var wantsPointerPolling: Bool {
         switch resolvedInput {
         case .none, .legacy:
@@ -1060,15 +1161,19 @@ public final class OverlayPointerState {
     }
 
     @discardableResult
+    public func sampleDisplay(_ id: UInt32?) -> Bool {
+        guard let id, id != displayId else { return false }
+        displayId = id
+        return true
+    }
+
+    @discardableResult
     public func read(buttons: UInt, now: Double, at point: Vec2, inside: Bool, displayChanged: Bool = false) -> Bool {
         _ = apply(.sampled(buttonDown: (buttons & 1) != 0, now: now, at: point))
         let wasInside = self.inside
         self.inside = inside
-        let prevLast = last
+        guard inside || wasInside || isCaptured || displayChanged, last != point else { return false }
         last = point
-        if !(inside || wasInside || isCaptured || displayChanged) || prevLast == point {
-            return false
-        }
         pending = point
         return true
     }
@@ -1087,6 +1192,9 @@ public final class OverlayPointerState {
 
     public func stopped() {
         _ = hold.step(.stopped)
+        pollAt = nil
+        cursor = nil
+        displayId = nil
         pending = nil
         last = nil
         inside = false
@@ -1218,8 +1326,16 @@ public enum OverlaySizing {
         scale: Float
     ) -> Bool {
         let s = (scale.isFinite && scale > 0) ? scale : 1.0
-        let curPx = (Int64((current.0 * s).rounded()), Int64((current.1 * s).rounded()))
-        let nxtPx = (Int64((next.0 * s).rounded()), Int64((next.1 * s).rounded()))
+        func pixel(_ coordinate: Float) -> Int64 {
+            // The product can overflow even when both operands are finite.
+            let rounded = (coordinate * s).rounded()
+            if rounded.isNaN { return 0 }
+            if rounded >= Float(Int64.max) { return .max }
+            if rounded <= Float(Int64.min) { return .min }
+            return Int64(rounded)
+        }
+        let curPx = (pixel(current.0), pixel(current.1))
+        let nxtPx = (pixel(next.0), pixel(next.1))
         return curPx != nxtPx || abs(current.0 - next.0) > 1e-3 || abs(current.1 - next.1) > 1e-3
     }
 
@@ -1244,10 +1360,22 @@ public enum OverlaySizing {
         displaySize: (UInt32, UInt32),
         workAreaSize: (UInt32, UInt32)?
     ) -> (UInt32, UInt32) {
+        targetAreaPx(placement: placement, displaySize: displaySize, workAreaSize: workAreaSize, policy: .clamp)
+    }
+
+    /// Use the same bounds for content fitting and placement, including
+    /// the Windows taskbar for an overflowing cursor indicator.
+    public static func targetAreaPx(
+        placement: OverlayPlacement?,
+        displaySize: (UInt32, UInt32),
+        workAreaSize: (UInt32, UInt32)?,
+        policy: PointerEdgePolicy
+    ) -> (UInt32, UInt32) {
+        if policy == .allowOverflow, placement?.pointerOffset != nil { return displaySize }
         switch placement {
         case .fullDisplay, .rect:
             return displaySize
-        case .edge, .edgeAligned, .atPointer, nil:
+        case .edge, .edgeAligned, .atPointer, .followPointer, nil:
             return workAreaSize ?? displaySize
         }
     }
@@ -1439,6 +1567,7 @@ public enum OverlayPointerInput: Equatable, Sendable {
     case down(x: Float, y: Float, button: PointerButton = .primary, mods: Mods = .none)
     case up(x: Float, y: Float, button: PointerButton = .primary, mods: Mods = .none)
     case wheel(x: Float, y: Float, deltaX: Float, deltaY: Float, mods: Mods = .none)
+    case phasedWheel(x: Float, y: Float, delta: WheelDelta, mods: Mods, phase: GesturePhase)
     case leave
     case cancel
 
@@ -1448,6 +1577,11 @@ public enum OverlayPointerInput: Equatable, Sendable {
             return x.isFinite && y.isFinite
         case .wheel(let x, let y, let dx, let dy, _):
             return x.isFinite && y.isFinite && dx.isFinite && dy.isFinite
+        case .phasedWheel(let x, let y, let delta, _, _):
+            switch delta {
+            case .points(let dx, let dy), .lines(let dx, let dy):
+                return x.isFinite && y.isFinite && dx.isFinite && dy.isFinite
+            }
         case .leave, .cancel:
             return true
         }
@@ -1460,7 +1594,9 @@ public struct OverlayPointerQueue: Sendable {
 
     private var items: [OverlayPointerInput] = []
 
-    public init() {}
+    public init() {
+        items.reserveCapacity(Self.maxQueued)
+    }
 
     public var count: Int { items.count }
     public var isEmpty: Bool { items.isEmpty }
@@ -1483,6 +1619,13 @@ public struct OverlayPointerQueue: Sendable {
         }
         items.append(event)
         return wasEmpty
+    }
+
+    /// Swap with an empty scratch buffer so the producer can enqueue a
+    /// second batch while the first is being delivered.
+    mutating func drain(into scratch: inout [OverlayPointerInput]) {
+        precondition(scratch.isEmpty)
+        swap(&items, &scratch)
     }
 
     public mutating func drain() -> [OverlayPointerInput] {
@@ -1530,6 +1673,7 @@ public enum OverlayPointerOwnership: Equatable, Sendable {
         case .middle: return 1 << 2
         case .back: return 1 << 3
         case .forward: return 1 << 4
+        case .other: return 1 << 5
         }
     }
 

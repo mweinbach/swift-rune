@@ -11,6 +11,23 @@
 #include <new>
 
 namespace {
+// The MinGW UIAutomation headers lack these text IDs and the CaretPosition enum.
+#if defined(__MINGW32__)
+constexpr int isReadOnlyAttribute = 40015;
+constexpr int annotationTypesAttribute = 40031;
+constexpr LONG spellingAnnotation = 60001;
+constexpr int caretPositionAttribute = 40038;
+constexpr LONG caretUnknown = 0, caretEndOfLine = 1, caretBeginningOfLine = 2;
+#else
+constexpr int isReadOnlyAttribute = UIA_IsReadOnlyAttributeId;
+constexpr int annotationTypesAttribute = UIA_AnnotationTypesAttributeId;
+constexpr LONG spellingAnnotation = AnnotationType_SpellingError;
+constexpr int caretPositionAttribute = UIA_CaretPositionAttributeId;
+constexpr LONG caretUnknown = CaretPosition_Unknown;
+constexpr LONG caretEndOfLine = CaretPosition_EndOfLine;
+constexpr LONG caretBeginningOfLine = CaretPosition_BeginningOfLine;
+#endif
+
 struct Span {
     int start, end;
     int endpoint(TextPatternRangeEndpoint side) const {
@@ -378,7 +395,7 @@ public:
         Span range;
         HRESULT hr = read(snapshot, range);
         if (FAILED(hr)) return hr;
-        if (id != UIA_IsReadOnlyAttributeId) return S_OK;
+        if (id != isReadOnlyAttribute) return S_OK;
         if (value.vt != VT_BOOL) return E_INVALIDARG;
         if ((value.boolVal != VARIANT_FALSE) != snapshot.readOnly) return S_OK;
         return runeCreateTextRange(source, *snapshot.content, range.start, range.end, out);
@@ -416,25 +433,52 @@ public:
         Span range;
         HRESULT hr = read(snapshot, range);
         if (FAILED(hr)) return hr;
-        if (id == UIA_IsReadOnlyAttributeId) {
+        if (id == isReadOnlyAttribute) {
             out->vt = VT_BOOL;
             out->boolVal = snapshot.readOnly ? VARIANT_TRUE : VARIANT_FALSE;
             return S_OK;
         }
-        if (id == UIA_CaretPositionAttributeId) {
-            CaretPosition position = CaretPosition_Unknown;
+        if (id == annotationTypesAttribute) {
+            const auto &field = *snapshot.content;
+            const auto &spans = field.spelling;
+            if (spans.empty()) return S_OK;
+            const auto length = static_cast<int>(field.text.size());
+            const auto at = range.start == length && length ? length - 1 : range.start;
+            const auto boundary = std::upper_bound(spans.begin(), spans.end(), at);
+            // Clean text returns VT_EMPTY. A mixed range needs the system's
+            // reserved singleton even if the first and last letters agree.
+            if (boundary != spans.end() && *boundary < range.end) {
+                hr = UiaGetReservedMixedAttributeValue(&out->punkVal);
+                if (SUCCEEDED(hr)) out->vt = VT_UNKNOWN;
+                return hr;
+            }
+            if ((boundary - spans.begin()) % 2 == 0) return S_OK;
+            SAFEARRAY *list = SafeArrayCreateVector(VT_I4, 0, 1);
+            if (!list) return E_OUTOFMEMORY;
+            LONG zero = 0, annotation = spellingAnnotation;
+            hr = SafeArrayPutElement(list, &zero, &annotation);
+            if (FAILED(hr)) {
+                SafeArrayDestroy(list);
+                return hr;
+            }
+            out->vt = VT_ARRAY | VT_I4;
+            out->parray = list;
+            return S_OK;
+        }
+        if (id == caretPositionAttribute) {
+            LONG position = caretUnknown;
             if (range.start == range.end) {
                 const auto &data = *snapshot.content;
                 const int offset = range.start, length = static_cast<int>(data.text.size());
                 const auto newline = [&](wchar_t ch) { return data.valueOnly ? ch == L'\n' : lineBreak(ch); };
                 if (offset == 0 || newline(data.text[offset - 1])) {
-                    position = CaretPosition_BeginningOfLine;
+                    position = caretBeginningOfLine;
                 } else if (offset == length || newline(data.text[offset])) {
-                    position = CaretPosition_EndOfLine;
+                    position = caretEndOfLine;
                 } else if (!data.valueOnly) {
                     auto at = std::lower_bound(data.characters.begin(), data.characters.end(), offset);
                     if (std::binary_search(data.lineStarts.begin(), data.lineStarts.end(), static_cast<int>(at - data.characters.begin()))) {
-                        position = CaretPosition_BeginningOfLine;
+                        position = caretBeginningOfLine;
                     }
                 }
             }

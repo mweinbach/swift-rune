@@ -94,7 +94,7 @@ public enum WaylandForeign {
 public protocol WaylandForeignExporterDriver {
     associatedtype ExportedId: Hashable
 
-    /// Opens a display's `zxdg_exporter_v2` binding once. Returning `nil` marks the display
+    /// Opens a display's `zxdg_exporter_v2` binding once. Returning `false` marks the display
     /// `.unavailable` so subsequent windows on the same display do not retry a roundtrip.
     mutating func openDisplay(_ displayKey: UInt) -> Bool
 
@@ -111,6 +111,15 @@ public protocol WaylandForeignExporterDriver {
 
     /// Tears down the cached per-display `zxdg_exporter_v2` controller before `wl_display` closes.
     mutating func closeDisplay(_ displayKey: UInt)
+
+    /// Relinquishes the disconnected controller without sending requests.
+    mutating func disarmDisplay(_ displayKey: UInt)
+    mutating func displayFailed(_ displayKey: UInt) -> Bool
+}
+
+public extension WaylandForeignExporterDriver {
+    mutating func disarmDisplay(_ displayKey: UInt) {}
+    mutating func displayFailed(_ displayKey: UInt) -> Bool { false }
 }
 
 /// Caches one `zxdg_exporter_v2` binding per `wl_display` and tracks each shown Wayland window's
@@ -119,6 +128,7 @@ public struct WaylandForeignDisplayCache<Driver: WaylandForeignExporterDriver> {
     private enum DisplaySlot {
         case unavailable
         case live
+        case dead
     }
 
     private struct ExportEntry {
@@ -136,7 +146,7 @@ public struct WaylandForeignDisplayCache<Driver: WaylandForeignExporterDriver> {
         self.driver = driver
     }
 
-    /// Number of displays currently cached (`.live` or `.unavailable`).
+    /// Number of cached display slots, including negative results and dead connections.
     public var cachedDisplayCount: Int { controllers.count }
 
     /// Number of windows currently tracked in the export table.
@@ -144,6 +154,22 @@ public struct WaylandForeignDisplayCache<Driver: WaylandForeignExporterDriver> {
 
     /// Currently focused Wayland surface key, if any.
     public var focusedSurfaceKey: UInt? { focusedSurface }
+
+    /// Invalidate cached tokens as well as pending exports. Mark the display
+    /// before disconnecting it. A subsequent shutdown permits pointer reuse.
+    public mutating func markDisplayDead(_ displayKey: UInt) {
+        guard controllers[displayKey] == .live else { return }
+        controllers[displayKey] = .dead
+        for key in exports.keys where exports[key]?.displayKey == displayKey {
+            exports[key]?.exportedId = nil
+            exports[key]?.state = .unavailable
+        }
+        driver.disarmDisplay(displayKey)
+    }
+
+    public func isDisplayDead(_ displayKey: UInt) -> Bool {
+        controllers[displayKey] == .dead
+    }
 
     /// Records focus gain/loss for a Wayland window (`window_focus_raw`).
     public mutating func windowFocus(displayKey: UInt, surfaceKey: UInt, focused: Bool) {
@@ -193,6 +219,10 @@ public struct WaylandForeignDisplayCache<Driver: WaylandForeignExporterDriver> {
             apply(&entry, surfaceKey: key, event: .handle(incoming))
             exports[key] = entry
         }
+        if controllers[entry.displayKey] == .live, driver.displayFailed(entry.displayKey) {
+            markDisplayDead(entry.displayKey)
+            return nil
+        }
         return entry.state.handle
     }
 
@@ -217,7 +247,13 @@ public struct WaylandForeignDisplayCache<Driver: WaylandForeignExporterDriver> {
 
     private mutating func ensureDisplay(_ displayKey: UInt) -> Bool {
         if let existing = controllers[displayKey] {
-            if case .live = existing { return true }
+            if case .live = existing {
+                if driver.displayFailed(displayKey) {
+                    markDisplayDead(displayKey)
+                    return false
+                }
+                return true
+            }
             return false
         }
         if driver.openDisplay(displayKey) {

@@ -37,7 +37,7 @@ struct RunePlatformPartialClosureWaveATests {
             view: { s, _ in
                 El<State>().size(240, 100)
                     .onPhysicalInput { s, ev, _ in
-                        if case .key(let code, _, true, false) = ev {
+                        if case .key(let code, _, true, false, _, _) = ev {
                             s.physicalSeen.append(code)
                         }
                         return false
@@ -457,11 +457,18 @@ struct RunePlatformPartialClosureWaveATests {
             HoverEntry(zone: "outer", over: false),
         ])
 
-        // Fading-in modal mounted while covered does not accept drop at commit frame.
+        // The entering modal already owns its hit area and shields the outer zone.
         rt.update(at: 0.04) { s, _ in s.modal = true }
-        _ = rt.dropFiles([png2], at: Vec2(150, 150), at: 0.05)
+        let blocked = URL(fileURLWithPath: "/tmp/blocked.png")
+        _ = rt.dropFiles([blocked], at: Vec2(50, 50), at: 0.05)
         _ = rt.hiddenWake()
-        #expect(rt.state.dropped.count == 1)
+        #expect(rt.state.dropped == [DropEntry(zone: "outer", files: ["a.png"])])
+        _ = rt.dropFiles([png2], at: Vec2(150, 150), at: 0.06)
+        _ = rt.hiddenWake()
+        #expect(rt.state.dropped == [
+            DropEntry(zone: "outer", files: ["a.png"]),
+            DropEntry(zone: "modal", files: ["b.png"]),
+        ])
     }
 
     @Test("drop_tests.rs:154,168 - unmount swaps hover cleanly and plain target queues zero frames on move")

@@ -7,6 +7,7 @@ typedef struct RuneLinuxDrag {
     int (*begin)(struct RuneLinuxDrag *, const RuneMimeData *, unsigned operations, int within_app);
     int (*poll)(struct RuneLinuxDrag *);
     void (*destroy)(struct RuneLinuxDrag *);
+    int direct_save;
     RuneMimeData *payload;
     const RuneLinuxDragPreview *preview;
 } RuneLinuxDrag;

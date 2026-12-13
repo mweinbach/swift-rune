@@ -21,6 +21,7 @@ internal struct ThumbnailDecodedFrame: Sendable {
     let height: UInt32
     let rgba: [UInt8]
     let actualTime: Double
+    var gamut: ColorGamut = .srgb
 }
 
 internal protocol ThumbnailDecoderProtocol: AnyObject, Sendable {
@@ -67,7 +68,6 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
     let precision: ThumbnailPrecision
     let frames: [Thumbnail]
     let testOpener: ThumbnailTestThrowingOpener?
-    weak var owner: Thumbnails?
 
     private let plan: [ThumbnailDecodeStep]
     private let lock = NSLock()
@@ -106,29 +106,11 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
         self.testOpener = testOpener
     }
 
-    var completed: Int {
-        syncOwnerCancellation()
-        return lock.withLock { completedCount }
-    }
+    var completed: Int { lock.withLock { completedCount } }
 
-    var isDone: Bool {
-        syncOwnerCancellation()
-        return lock.withLock { phase == .done }
-    }
+    var isDone: Bool { lock.withLock { phase == .done } }
 
-    func syncOwnerCancellation() {
-        if let owner, owner.lock.withLock({ owner.cancelled }) {
-            cancel()
-        }
-    }
-
-    func isCancelled() -> Bool {
-        if let owner, owner.lock.withLock({ owner.cancelled }) {
-            lock.withLock { cancelledFlag = true }
-            return true
-        }
-        return lock.withLock { cancelledFlag }
-    }
+    func isCancelled() -> Bool { lock.withLock { cancelledFlag } }
 
     func cancel() {
         let shouldFailQueued: Bool = lock.withLock {
@@ -195,7 +177,7 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
             let alreadySettled = slot.lock.withLock { slot.outcomeStorage != nil }
             if alreadySettled { continue }
             // Publish pixels BEFORE outcome so observers seeing outcome observe populated pixels.
-            slot.pixels.set(width: frame.width, height: frame.height, rgba: frame.rgba)
+            slot.pixels.setGamut(width: frame.width, height: frame.height, rgba: frame.rgba, gamut: frame.gamut)
             let didSet: Bool = slot.lock.withLock {
                 guard slot.outcomeStorage == nil else { return false }
                 slot.outcomeStorage = .success(frame.actualTime)
@@ -234,7 +216,6 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
     }
 
     func wait() {
-        syncOwnerCancellation()
         #if !os(WASI)
         doneCondition.lock()
         while !isDoneFlag {
@@ -287,6 +268,20 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
         case .failure(let err):
             failRemaining(err.message)
         }
+        #elseif os(Android)
+        do {
+            let decoder = try AndroidThumbnailDecoder(source: source, headers: headers)
+            try driveDecoder(decoder)
+        } catch {
+            failRemaining(String(describing: error))
+        }
+        #elseif canImport(CRuneMedia)
+        do {
+            let decoder = try DesktopThumbnailDecoder(source: source, headers: headers, precision: precision)
+            try driveDecoder(decoder)
+        } catch {
+            failRemaining(String(describing: error))
+        }
         #else
         failRemaining(thumbnailUnsupportedMessage)
         #endif
@@ -322,22 +317,6 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
     }
 }
 
-/// Lifetime owner stored in `Thumbnails.backendStorage`; cancels remaining work on `deinit`.
-internal final class ThumbnailBatchOwner: @unchecked Sendable {
-    let state: ThumbnailBatchState
-
-    init(state: ThumbnailBatchState) {
-        self.state = state
-    }
-
-    deinit {
-        state.cancel()
-    }
-}
-
-/// Bounded FIFO queue for pending thumbnail batches (`video/thumbnails.rs::Queue`, `f73a2eaa6`).
-/// Prunes already-cancelled batches on enqueue (collecting them into `pruned` so callers release
-/// them outside the queue lock) and shrinks oversized empty buffers after bursts.
 internal struct ThumbnailQueue {
     var jobs: [ThumbnailBatchState] = []
     var workers: Int = 0
@@ -492,40 +471,13 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
         maxSize: UInt32,
         precision: ThumbnailPrecision
     ) -> Result<AppleThumbnailDecoder, ThumbnailError> {
+        do { try source.validateAppleAsset(headers: headers) }
+        catch { return .failure(ThumbnailError(String(describing: error))) }
         if let reason = Player.unsupportedFormatReason(for: source) {
             return .failure(ThumbnailError(reason))
         }
-        let url: URL
-        switch source {
-        case .file(let fileURL):
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir) else {
-                return .failure(ThumbnailError("no such file: \(fileURL.path)"))
-            }
-            guard !isDir.boolValue else {
-                return .failure(ThumbnailError("not a file: \(fileURL.path)"))
-            }
-            url = fileURL.standardizedFileURL
-        case .url(let remoteURL):
-            if remoteURL.isFileURL, let host = remoteURL.host, !host.isEmpty, host.lowercased() != "localhost" {
-                return .failure(ThumbnailError("unsupported file URL host: \(remoteURL.absoluteString)"))
-            }
-            url = remoteURL
-        }
-
-        var options: [String: Any] = [:]
-        if source.isFile || url.isFileURL {
-            options[AVURLAssetReferenceRestrictionsKey] = AVAssetReferenceRestrictions.forbidAll.rawValue
-            #if os(macOS)
-            options[AVURLAssetShouldSupportAliasDataReferencesKey] = false
-            #endif
-        } else if !headers.isEmpty {
-            var dict: [String: String] = [:]
-            for (k, v) in headers { dict[k] = v }
-            options["AVURLAssetHTTPHeaderFieldsKey"] = dict
-        }
-
-        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+        let url = source.locationURL
+        let asset = source.makeAVAsset(url: url, headers: headers)
 
         final class MetaBox: @unchecked Sendable {
             var error: String?
@@ -535,7 +487,7 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
         }
         let box = MetaBox()
         let sem = DispatchSemaphore(value: 0)
-        Task.detached {
+        let task = Task.detached {
             do {
                 let tracks = try await asset.loadTracks(withMediaType: .video)
                 guard let track = tracks.first else {
@@ -550,12 +502,12 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
                 let transform = try await track.load(.preferredTransform)
                 let w = abs(natSize.width * transform.a + natSize.height * transform.c).rounded()
                 let h = abs(natSize.width * transform.b + natSize.height * transform.d).rounded()
-                if w < 1.0 || h < 1.0 {
+                guard let width = UInt32(exactly: w), let height = UInt32(exactly: h), width > 0, height > 0 else {
                     box.error = "video track has no size"
                     sem.signal()
                     return
                 }
-                box.size = (UInt32(w), UInt32(h))
+                box.size = (width, height)
                 let minFD = try await track.load(.minFrameDuration)
                 let minFDSec = CMTimeGetSeconds(minFD)
                 if minFDSec.isFinite && minFDSec > 0 {
@@ -571,7 +523,11 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
             }
             sem.signal()
         }
-        sem.wait()
+        guard sem.wait(timeout: .now() + VideoPhases.loadPatienceSeconds) == .success else {
+            task.cancel()
+            asset.cancelLoading()
+            return .failure("timed out loading thumbnail metadata")
+        }
         if let err = box.error {
             return .failure(ThumbnailError(err))
         }
@@ -615,7 +571,8 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
             }
         }
 
-        switch Self.cgImageToOpaqueRGBA(cgAndTime.0) {
+        let gamut = videoImageGamut(cgAndTime.0)
+        switch Self.cgImageToOpaqueRGBA(cgAndTime.0, gamut: gamut) {
         case .failure(let err):
             return .failure(err)
         case .success(let (w, h, bytes)):
@@ -629,12 +586,12 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
                         targetWidth: tw,
                         targetHeight: th
                     )
-                    return .success(ThumbnailDecodedFrame(width: sw, height: sh, rgba: scaled, actualTime: cgAndTime.1))
+                    return .success(ThumbnailDecodedFrame(width: sw, height: sh, rgba: scaled, actualTime: cgAndTime.1, gamut: gamut))
                 } catch {
                     return .failure(ThumbnailError(error.localizedDescription))
                 }
             }
-            return .success(ThumbnailDecodedFrame(width: w, height: h, rgba: bytes, actualTime: cgAndTime.1))
+            return .success(ThumbnailDecodedFrame(width: w, height: h, rgba: bytes, actualTime: cgAndTime.1, gamut: gamut))
         }
     }
 
@@ -646,7 +603,7 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
         let box = CopyBox()
         let sem = DispatchSemaphore(value: 0)
         let gen = generator
-        Task.detached {
+        let task = Task.detached {
             do {
                 let res = try await gen.image(at: cmTarget)
                 let actual = CMTimeGetSeconds(res.actualTime)
@@ -657,13 +614,17 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
             }
             sem.signal()
         }
-        sem.wait()
+        guard sem.wait(timeout: .now() + VideoPhases.loadPatienceSeconds) == .success else {
+            task.cancel()
+            gen.cancelAllCGImageGeneration()
+            return .failure("timed out decoding a thumbnail")
+        }
         return box.result
     }
 
-    private static func cgImageToOpaqueRGBA(_ image: CGImage) -> Result<(UInt32, UInt32, [UInt8]), ThumbnailError> {
+    private static func cgImageToOpaqueRGBA(_ image: CGImage, gamut: ColorGamut) -> Result<(UInt32, UInt32, [UInt8]), ThumbnailError> {
         let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        switch drawVideoCGImage(image, bitmapInfo: bitmapInfo) {
+        switch drawVideoCGImage(image, bitmapInfo: bitmapInfo, gamut: gamut) {
         case .failure(let err):
             return .failure(err)
         case .success(let (w, h, raw)):
@@ -678,15 +639,20 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
     }
 }
 
-/// Draws `image` into an 8-bpc 32-bpp sRGB bitmap context configured with `bitmapInfo`
+internal func videoImageGamut(_ image: CGImage) -> ColorGamut {
+    image.colorSpace?.isWideGamutRGB == true ? .displayP3 : .srgb
+}
+
+/// Draws `image` into an 8-bpc 32-bpp bitmap context configured with `bitmapInfo`
 /// (`video/macos/asset.rs::draw_cgimage`, shared by poster BGRA and thumbnail RGBA, `f73a2eaa6`).
-internal func drawVideoCGImage(_ image: CGImage, bitmapInfo: UInt32) -> Result<(UInt32, UInt32, [UInt8]), ThumbnailError> {
+internal func drawVideoCGImage(_ image: CGImage, bitmapInfo: UInt32, gamut: ColorGamut = .srgb) -> Result<(UInt32, UInt32, [UInt8]), ThumbnailError> {
     let w = image.width
     let h = image.height
     guard w > 0, h > 0 else { return .failure("decoded an empty frame") }
+    guard w <= MAX_FRAME_DIMENSION, h <= MAX_FRAME_DIMENSION else { return .failure("decoded frame is too large") }
     var bytes = [UInt8](repeating: 0, count: w * h * 4)
-    guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else {
-        return .failure("sRGB color space unavailable")
+    guard let cs = CGColorSpace(name: gamut == .displayP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB) else {
+        return .failure("video color space unavailable")
     }
     let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
         guard let ptr = raw.baseAddress,
@@ -743,7 +709,23 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
         .new(MediaSource.parse(pathOrUrl))
     }
 
+    public static func new(_ url: URL) -> ThumbnailRequest {
+        .new(url.isFileURL ? .file(url) : .url(url))
+    }
+
+    public static func new(_ stream: MediaStream) -> ThumbnailRequest {
+        .new(.stream(stream))
+    }
+
     public func times(_ values: [Double]) -> ThumbnailRequest {
+        addingTimes(values)
+    }
+
+    public func times<S: Sequence>(_ values: S) -> ThumbnailRequest where S.Element == Double {
+        addingTimes(values)
+    }
+
+    private func addingTimes<S: Sequence>(_ values: S) -> ThumbnailRequest where S.Element == Double {
         var copy = self
         copy.times.append(contentsOf: values)
         return copy
@@ -781,7 +763,7 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
 
     /// Starts decoding thumbnails off the UI thread and returns the batch handle (`ThumbnailRequest::start`).
     public func start() -> Thumbnails {
-        #if canImport(AVFoundation) && canImport(CoreGraphics) && !os(watchOS)
+        #if (canImport(AVFoundation) && canImport(CoreGraphics) && !os(watchOS)) || canImport(CRuneMedia) || os(Android)
         return startInner(testOpener: nil)
         #else
         return startUnsupported()
@@ -800,11 +782,7 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
             waker: waker,
             settled: true
         )
-        let batch = Thumbnails(items: frames)
-        state.owner = batch
-        batch.lock.withLock {
-            batch.backendStorage = ThumbnailBatchOwner(state: state)
-        }
+        let batch = Thumbnails(state: state)
         if frames.isEmpty {
             state.finishDone()
         } else {
@@ -843,11 +821,7 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
             settled: false,
             testOpener: testOpener
         )
-        let batch = Thumbnails(items: frames)
-        state.owner = batch
-        batch.lock.withLock {
-            batch.backendStorage = ThumbnailBatchOwner(state: state)
-        }
+        let batch = Thumbnails(state: state)
         for idx in invalid {
             _ = state.settleError(slot: idx, message: thumbnailInvalidTimestampMessage)
         }
@@ -861,6 +835,8 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
 }
 
 extension Thumbnail {
+    public var gamut: ColorGamut { pixels.gamut }
+
     /// Actual presentation timestamp (in seconds) of the decoded frame, once ready (`Thumbnail::actual_time`).
     public var actualTime: Double? {
         guard case .success(let t)? = outcome else { return nil }
@@ -896,9 +872,9 @@ extension Thumbnails {
         ThumbnailRequest.new(pathOrUrl)
     }
 
-    private var batchState: ThumbnailBatchState? {
-        lock.withLock { (backendStorage as? ThumbnailBatchOwner)?.state }
-    }
+    public static func request(_ url: URL) -> ThumbnailRequest { ThumbnailRequest.new(url) }
+
+    public static func request(_ stream: MediaStream) -> ThumbnailRequest { ThumbnailRequest.new(stream) }
 
     public var frames: [Thumbnail] { items }
 
@@ -911,7 +887,7 @@ extension Thumbnails {
     public var isEmpty: Bool { items.isEmpty }
 
     public var completed: Int {
-        batchState?.completed ?? items.filter(\.isReady).count
+        batchState?.completed ?? items.filter(\.isSettled).count
     }
 
     public var isDone: Bool {

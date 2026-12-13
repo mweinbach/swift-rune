@@ -88,7 +88,7 @@ internal struct KitUnseenPresenceState {
     /// Retained paint order lets adjacent draws update consecutive slots directly. The ID
     /// index also addresses raised nodes, matched flights, and duplicate draws out of order.
     struct PaintedFrame {
-        private struct Entry {
+        struct Entry {
             var id: NodeId
             var sample: PaintedNode
             var frame: UInt64
@@ -316,7 +316,8 @@ internal struct KitUnseenPresenceState {
         scrolls: [String: Vec2],
         scrollMax: [String: Vec2],
         wasPinnedToBottom: Set<String>,
-        viewport: Vec2
+        viewport: Vec2,
+        shadowMargin: (NodeId, [Shadow]) -> Float
     ) -> (unseenNew: [Bool], unseenPrevIds: Set<NodeId>) {
         let nothing = drewNothing(nodes: prevNodes)
         guard !nothing.isEmpty else { return ([], []) }
@@ -347,8 +348,10 @@ internal struct KitUnseenPresenceState {
             if hasLoopOrLiveOpacity {
                 ownOpacity = 1.0
             } else {
-                let gOp = max(0.0, el.groupOpacity?.rest ?? 1.0)
-                ownOpacity = el.opacity * gOp
+                // A group can reveal by hover or focus during a layout spring.
+                // Keep its actions moving with it even while they rest hidden.
+                let maximum = el.groupOpacity.map { max(0, $0.rest, $0.hovered) } ?? 1
+                ownOpacity = el.opacity * maximum
             }
             let parentAlpha: Float = {
                 if let p = n.parentIndex, p < i { return alpha[p] }
@@ -398,11 +401,7 @@ internal struct KitUnseenPresenceState {
                 swept = r
             }
 
-            var shadowMargin: Float = 0
-            for s in el.shadows where !s.inset {
-                shadowMargin = max(shadowMargin, abs(s.x) + abs(s.y) + max(0, s.spread) + s.blur * 1.5)
-            }
-            let margin = shadowMargin + el.blur * 3.0 + (el.focusable ? 4.0 : 0.0)
+            let margin = shadowMargin(n.nodeId, el.shadows) + el.blur * 3.0 + (el.focusable ? 4.0 : 0.0)
 
             if alpha[i] >= (1.0 / 512.0),
                parentClip.width > 0, parentClip.height > 0,
@@ -415,11 +414,7 @@ internal struct KitUnseenPresenceState {
 
             let nextClip: MotionRect
             if el.layout.clipOverflow || el.clipRadius != nil || el.clipCorners != nil || el.clipFade != nil || !el.layout.scrollAxes.isEmpty {
-                let left = max(parentClip.left, swept.left)
-                let top = max(parentClip.top, swept.top)
-                let right = max(left, min(parentClip.right, swept.right))
-                let bottom = max(top, min(parentClip.bottom, swept.bottom))
-                nextClip = MotionRect(left: left, top: top, right: right, bottom: bottom)
+                nextClip = el.childClipAxes.intersect(parentClip, swept)
             } else {
                 nextClip = parentClip
             }
@@ -524,10 +519,30 @@ extension Runtime {
         return winClip.width > 0.001 && winClip.height > 0.001
     }
 
+    private func unseenShadowMargin(_ id: NodeId, _ shadows: [Shadow]) -> Float {
+        guard !shadows.isEmpty || hasRetreatingShadows(id) else { return 0 }
+        return paintShadowMargin(id, shadows)
+    }
+
+    /// Mounts hidden by a group land with their authored presence complete.
+    /// Existing members must still follow their parent's layout springs, so
+    /// this mask is separate from the swept-visibility test.
+    private func restGroupHidden(_ index: Int) -> Bool {
+        var i = index
+        var alpha: Float = 1
+        while true {
+            if let group = flatNodes[i].el.groupOpacity {
+                alpha *= max(0, group.rest)
+                if alpha < 1.0 / 512 { return true }
+            }
+            guard let parent = flatNodes[i].parentIndex, parent < i else { return false }
+            i = parent
+        }
+    }
+
     internal func applyUnseenPresenceAfterCommit(
         specs: [NodeSpec],
-        cut: Bool,
-        to scene: inout Scene
+        cut: Bool
     ) -> Bool {
         guard specs.count == flatNodes.count else { return false }
 
@@ -544,7 +559,7 @@ extension Runtime {
         let heldIndices = Set(scrollRequestsState.keeps.compactMap { keep in
             keep.hold.flatMap { nodeByPath[$0.path] }
         })
-        let hasSticky = !cut && (!heldIndices.isEmpty || flatNodes.contains { $0.isSticky })
+        let hasSticky = !cut && (!heldIndices.isEmpty || layoutObservers.hasStickyNodes)
         var cumSticky = hasSticky ? [Vec2](repeating: .zero, count: flatNodes.count) : []
         // `scene.commit` already wrote every resting property and frame directly when
         // no animation tracks or screen-travel paths exist in the scene.
@@ -581,10 +596,17 @@ extension Runtime {
             let winClip = intersectRects(clip, winRect)
             let inViewNow = (winClip.width > 0.001 && winClip.height > 0.001) || (traits.contains(.isolatedOrTransition) && flatNodes[i].el.isolatedLayer)
 
+            // Reviving an existing exit takes the already-present slot path
+            // through Scene.commit, so complete its hidden entrance here too.
+            if traits.contains(.isolatedOrTransition), unseenPresence.indexById[id] == nil,
+               scene.phase(id) == .entering, flatNodes[i].el.flightId == nil, restGroupHidden(i) {
+                scene.enterNow(id)
+            }
+
             if !inViewNow {
                 // 2. `enters_unseen`: newly mounted nodes clipped out of view land immediately at rest.
                 if traits.contains(.isolatedOrTransition), let trans = flatNodes[i].el.transition,
-                   unseenPresence.indexById[id] == nil,
+                   unseenPresence.indexById[id] == nil, !waitingForFirstGrowthStep(i),
                    scene.phase(id) == .entering,
                    trans.insertion.pointOffset == .zero,
                    trans.insertion.relativeOffset == .zero {
@@ -594,6 +616,18 @@ extension Runtime {
                 // 3. `unseen_before_and_after`: rows staying unseen snap their layout frame and visuals
                 // so offscreen reflow/colour changes do not animate invisibly (`unseen_presence.rs`).
                 if mayNeedLandUnseen, scene.mayNeedLandUnseen(id), kitHooks.unseenPresence.frameById[id]?.inView == false {
+                    // A shadow still in motion can be the only part of a node
+                    // inside the viewport. Test against the actual clip, including
+                    // a zero-area clip which admits no bleed.
+                    let el = flatNodes[i].el
+                    let bleed = unseenShadowMargin(id, el.shadows) + el.blur * 3 + (el.focusable ? 4 : 0)
+                    if bleed > 0 {
+                        let limit = intersectRects(flatNodes[i].clipRect, winRect)
+                        let box = specs[i].rect.offsetBy(mySticky)
+                        if limit.width > 0, limit.height > 0,
+                           box.right > limit.left - bleed, box.left < limit.right + bleed,
+                           box.bottom > limit.top - bleed, box.top < limit.bottom + bleed { continue }
+                    }
                     let parentOrigin: Vec2
                     if let parent = flatNodes[i].parentIndex, specs[parent].id == specs[i].parent {
                         parentOrigin = specs[parent].rect.origin
@@ -636,10 +670,27 @@ extension Runtime {
         return didReenter
     }
 
+    private func waitingForFirstGrowthStep(_ i: Int) -> Bool {
+        guard let parent = flatNodes[i].parentIndex, virtualLists[flatNodes[parent].path] != nil else { return false }
+        let key = (flatNodes[i].el.foldGlideSpec == nil ? "growth:" : "fold:") + flatNodes[i].path
+        guard let growth = growthRows[key]?.track else { return false }
+        return growth.h <= 1e-4 && growth.target > 1e-4
+    }
+
     internal func landUnseenEntrances(on scene: inout Scene) {
-        for id in kitHooks.unseenPresence.offscreenEntrances
-        where kitHooks.unseenPresence.frameById[id]?.geometricallyInView == false && scene.phase(id) == .entering {
+        // Only a newly mounted virtual row can be discarded based on its first
+        // painted rectangle. A normal child may start outside its parent's
+        // clip by design and enter through the clip as its offset animates.
+        guard !virtualLists.isEmpty else { return }
+        for id in kitHooks.unseenPresence.offscreenEntrances {
+            guard let i = nodeIndexById[id], let parent = flatNodes[i].parentIndex,
+                  virtualLists[flatNodes[parent].path] != nil,
+                  let sample = kitHooks.unseenPresence.frameById[id],
+                  !sample.geometricallyInView, scene.phase(id) == .entering else { continue }
+            // A growing row's zero-height mount precedes its first growth step.
+            if sample.drawn.height <= 1e-4, waitingForFirstGrowthStep(i) { continue }
             scene.enterNow(id)
+            traceLandings?.nextBuild(id)
         }
     }
 
@@ -654,7 +705,12 @@ extension Runtime {
                   let previous = kitHooks.unseenPresence.frameById[id],
                   !previous.visible || previous.inheritedOpacity < (1.0 / 512.0) else { continue }
             if ancestors == nil { ancestors = kitHooks.unseenPresence.frameById.visibleAncestors() }
-            if ancestors?.contains(id) == false { scene.unmount(id) }
+            if ancestors?.contains(id) == false {
+                if let traceLandings, let exit = exitingSnapshots[id] {
+                    traceLandings.noteGone(exit.path)
+                }
+                scene.unmount(id)
+            }
         }
     }
 
@@ -667,8 +723,8 @@ extension Runtime {
         previousIndexById: [NodeId: Int],
         specs: inout [NodeSpec],
         cut: Bool,
-        on scene: inout Scene,
-        activeFlightIds: Set<NodeId>
+        activeFlightIds: Set<NodeId>,
+        snappedWordReveals: inout Set<Int>
     ) -> [NodeId] {
         guard kitHooks.unseenPresence.hasBuilt,
               specs.count == flatNodes.count,
@@ -681,7 +737,7 @@ extension Runtime {
         // The swept-visibility pass can only suppress these motion fields or re-enter a
         // replacement. An instant scroll remount with none of them needs only to retire
         // previously invisible omissions. A flight remains independently owned.
-        if replacedContainers.isEmpty && !specs.contains(where: {
+        if replacedContainers.isEmpty && layoutObservers.wordReveals.isEmpty && !specs.contains(where: {
             $0.transition != nil || $0.layoutAnim != nil || $0.styleSpring != nil
         }) {
             guard !cut else { return [] }
@@ -697,15 +753,26 @@ extension Runtime {
             scrolls: scrollOffsets,
             scrollMax: scrollMaxExtents,
             wasPinnedToBottom: wasPinnedToBottom,
-            viewport: viewport
+            viewport: viewport,
+            shadowMargin: unseenShadowMargin
         )
 
+        if !layoutObservers.groupOpacity.isEmpty {
+            for i in specs.indices where previousIndexById[specs[i].id] == nil && specs[i].transition != nil {
+                if flatNodes[i].el.flightId == nil, restGroupHidden(i) {
+                    specs[i].snapMount = true
+                    traceLandings?.unseen.insert(specs[i].id)
+                }
+            }
+        }
         if unseenNew.count == flatNodes.count {
             for i in flatNodes.indices {
                 let node = flatNodes[i]
                 let nid = node.nodeId
                 let entersUnseen = unseenNew[i] && node.el.flightId == nil
                 if entersUnseen {
+                    if layoutObservers.authored[i].contains(.wordReveal) { snappedWordReveals.insert(i) }
+                    traceLandings?.unseen.insert(nid)
                     specs[i].transition = nil
                     specs[i].layoutAnim = nil
                     specs[i].styleSpring = nil

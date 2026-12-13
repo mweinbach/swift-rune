@@ -558,7 +558,7 @@ public func richClipboardView(_ s: RichClipboardState, _ cx: inout Cx<RichClipbo
     let overColor = Color(r: 0.94, g: 0.56, b: 0.24, a: 1.0)
     let overlineSample: El<RichClipboardState> = rich(overlineSrc, [
         RichSpan(overRange).bold().color(overColor),
-        RichSpan(bothRange).underline(true),
+        RichSpan(bothRange).underline(color: Color(r: 0.35, g: 0.68, b: 1, a: 1)),
     ])
         .key("overline-sample")
         .font(Tok.Typography.label)

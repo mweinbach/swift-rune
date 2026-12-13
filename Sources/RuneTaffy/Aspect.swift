@@ -540,10 +540,18 @@ internal func computeLeafLayoutCore(
         )
     }
 
-    // Subtract padding/border/scrollbar from available space for leaf measurement
+    // Definite available space describes the border box. Measure the
+    // constrained content area so a leaf wrapping at a max-width reports
+    // the same height as it will at its final layout width.
     let avail = Size(
-        width: input.availableSpace.width.maybeSet(known.width).maybeSub(pbSum.width + scrollbarSize.width).mapDefiniteValue { Swift.max(0, $0) },
-        height: input.availableSpace.height.maybeSet(known.height).maybeSub(pbSum.height + scrollbarSize.height).mapDefiniteValue { Swift.max(0, $0) }
+        width: input.availableSpace.width.maybeSet(known.width).mapDefiniteValue {
+            let outer = maybeClamp($0, min: resolvedMin.width, max: resolvedMax.width)
+            return Swift.max(0, outer - (pbSum.width + scrollbarSize.width))
+        },
+        height: input.availableSpace.height.maybeSet(known.height).mapDefiniteValue {
+            let outer = maybeClamp($0, min: resolvedMin.height, max: resolvedMax.height)
+            return Swift.max(0, outer - (pbSum.height + scrollbarSize.height))
+        }
     )
     let contentKnown = Size(
         width: known.width.map { Swift.max(0, $0 - pbSum.width - scrollbarSize.width) },

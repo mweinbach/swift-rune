@@ -9,16 +9,21 @@ export const MAX_DROP_FILES = 32;
 
 const EFFECTS = ['none', 'copy', 'move', 'link'];
 
+function hasDragType(transfer, type) {
+    const types = transfer?.types;
+    if (!types) return false;
+    if (typeof types.includes === 'function') return types.includes(type);
+    if (typeof types.contains === 'function') return types.contains(type);
+    return typeof types[Symbol.iterator] === 'function' && Array.from(types).includes(type);
+}
+
 export function hasDraggedFiles(event) {
-    const dt = event?.dataTransfer;
-    if (!dt) return false;
-    const types = dt.types;
-    if (types) {
-        if (typeof types.includes === 'function' && types.includes('Files')) return true;
-        if (typeof types.contains === 'function' && types.contains('Files')) return true;
-        if (typeof types[Symbol.iterator] === 'function' && Array.from(types).includes('Files')) return true;
-    }
-    return (dt.files?.length ?? 0) > 0;
+    const transfer = event?.dataTransfer;
+    return hasDragType(transfer, 'Files') || (transfer?.files?.length ?? 0) > 0;
+}
+
+export function hasDraggedText(event) {
+    return hasDragType(event?.dataTransfer, 'text/plain');
 }
 
 /// Modifier keys and `effectAllowed` sent with each drag event.
@@ -48,16 +53,21 @@ export function mountRuneDrop(targets, { send, dropState, point, offer, settle, 
     const surface = isSurface ?? (target => targets.includes(target));
     const read = () => decodeDropState(dropState?.() ?? 0);
     const onDragOver = event => {
-        if (!hasDraggedFiles(event)) return;
-        event.preventDefault();
+        const files = hasDraggedFiles(event);
+        if (!files && !hasDraggedText(event)) return;
+        if (files) event.preventDefault();
         active = true;
         const pt = point?.(event);
-        const payload = { kind: 'file_drag_over', ...dragMeta(event) };
+        const payload = { kind: files ? 'file_drag_over' : 'text_drag_over', ...dragMeta(event) };
         if (pt) { payload.x = pt.x; payload.y = pt.y; }
         send(payload);
         const { effect } = read();
-        if (event.dataTransfer) {
+        // Leave ordinary browser text editing alone unless Rune accepts the drag.
+        if (files) {
             event.dataTransfer.dropEffect = effect !== 'none' ? effect : (fallbackEffect?.() ?? 'none');
+        } else if (effect !== 'none') {
+            event.preventDefault();
+            event.dataTransfer.dropEffect = effect;
         }
     };
     const onDragLeave = event => {
@@ -68,6 +78,21 @@ export function mountRuneDrop(targets, { send, dropState, point, offer, settle, 
     const onDrop = event => {
         const fileList = event.dataTransfer?.files;
         if (!fileList?.[0]) {
+            if (hasDraggedText(event)) {
+                active = false;
+                let text = '';
+                try { text = event.dataTransfer.getData?.('text/plain') ?? ''; } catch {}
+                if (!text) {
+                    send({ kind: 'file_drag_leave' });
+                    return;
+                }
+                const payload = { kind: 'text_drop', text, ...dragMeta(event) };
+                const pt = point?.(event);
+                if (pt) { payload.x = pt.x; payload.y = pt.y; }
+                send(payload);
+                if (read().claimed) event.preventDefault();
+                return;
+            }
             if (active) {
                 active = false;
                 send({ kind: 'file_drag_leave' });

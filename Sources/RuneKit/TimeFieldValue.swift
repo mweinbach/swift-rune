@@ -1,4 +1,5 @@
 import Foundation
+import Rune
 
 // Validated local civil time, date, and combined date-time values for `TimeField` and
 // `DateTimeField` (`crates/rune-kit/src/controls/time_field/value.rs`, upstream 0e48b55fc +
@@ -17,14 +18,7 @@ internal let dateValueMinYear: Int32 = 1
 internal let dateValueMaxYear: Int32 = 9999
 
 /// Clock display and entry cycle for `TimeField` and `DateTimeField` (`rune_kit::HourCycle`).
-public enum HourCycle: Sendable, Hashable, CaseIterable {
-    /// 24-hour clock (`00`-`23`, no AM/PM segment).
-    case h24
-    /// 12-hour clock (`01`-`12` with an AM/PM segment).
-    case h12
-
-    public static let `default`: HourCycle = .h24
-}
+public typealias HourCycle = Rune.HourCycle
 
 /// Day of the week for civil calendar grids (`DatePicker`) and `DateValue.weekday` (`rune_kit::Weekday`).
 public enum Weekday: Sendable, Hashable, CaseIterable {

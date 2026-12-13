@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune math canvas paths</title>
+<pre id="result">Loading math raster…</pre>
+<script type="module">
+import {createRuneMathCanvasImports} from '../../Sources/Rune/Resources/Web/rune-web-math-raster.mjs';
+const result = document.getElementById('result');
+const memory = new WebAssembly.Memory({initial:1});
+const {mathCanvas} = createRuneMathCanvasImports(() => memory);
+const check = (condition, why) => { if (!condition) throw Error(why); };
+try {
+    const f = value => new Uint32Array(new Float32Array([value]).buffer)[0];
+    const words = [
+        // A compound glyph. The counter must survive nonzero filling.
+        1,f(2),f(2), 2,f(18),f(2), 2,f(18),f(18), 2,f(2),f(18), 5,
+        1,f(5),f(5), 2,f(5),f(15), 2,f(15),f(15), 2,f(15),f(5), 5,
+        6,0xff0000ff,
+        // Separate translucent rule and a curved radical-like outline.
+        8,f(0),f(20),f(18),f(2),0x8000ff00,
+        1,f(22),f(4), 3,f(24),f(16),f(26),f(4), 4,f(28),f(0),f(30),f(16),f(32),f(4),
+        7,0xffff0000
+    ];
+    check(!mathCanvas(0,4097,1,30), 'texture width cap');
+    check(!mathCanvas(0,4096,512,30), 'pixel budget');
+    check(mathCanvas(0,32,24,50), 'surface');
+    new Uint32Array(memory.buffer,32,words.length).set(words);
+    check(mathCanvas(1,0,0,0,32,words.length), 'drawing');
+    memory.grow(1);
+    check(mathCanvas(2,0,0,0,0,0,65536), 'readback after memory growth');
+    const rgba = new Uint8Array(memory.buffer,65536,32*24*4);
+    const pixel = (x,y) => Array.from(rgba.slice((y*32+x)*4,(y*32+x+1)*4)).join();
+    check(pixel(3,3) === '255,0,0,255', 'nonzero glyph fill ' + pixel(3,3));
+    check(pixel(10,10) === '0,0,0,0', 'compound glyph counter');
+    check(pixel(2,21) === '0,255,0,128', 'straight-alpha rule ' + pixel(2,21));
+    check(rgba.some((v,i) => i%4 === 2 && v > 0), 'Bezier stroke');
+    check(mathCanvas(3), 'canvas release');
+    check(!mathCanvas(2,0,0,0,0,0,65536), 'read after release');
+    check(mathCanvas(0,20,20,15), 'replacement canvas');
+    check(!mathCanvas(1,0,0,0,32,2), 'truncated path');
+    mathCanvas(3);
+    result.textContent = 'PASS bounded compound fill, straight-alpha rule and stroke';
+} catch (error) {
+    result.textContent = 'FAIL ' + (error.stack || error);
+}
+</script>

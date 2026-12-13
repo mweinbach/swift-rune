@@ -164,6 +164,11 @@ public struct TransitionEffect: Sendable, Hashable {
         pointOffset != .zero || relativeOffset != .zero
     }
 
+    public var isOpacityOnly: Bool {
+        (zeroOpacity ?? 1) < 1 && zeroScale == Vec2(1, 1) && relativeOffset == .zero
+            && pointOffset == .zero && zeroBlur == 0 && reveal == nil && draw == 1
+    }
+
     public var showsNothing: Bool {
         // A fade window changes nothing when there is no fade.
         (zeroOpacity == nil || zeroOpacity == 1.0) &&

@@ -5,19 +5,37 @@ public let hapticStops: [String] = ["Peek", "Quarter", "Half", "Three-quarter", 
 
 public struct HapticsDemo: Sendable {
     public var stop: Int
-    public var log: [String]
+    private var entries: [String]
+    private var oldest = 0
+    public var log: [String] {
+        get {
+            guard oldest != 0 else { return entries }
+            return Array(entries[oldest...]) + entries[..<oldest]
+        }
+        set {
+            entries = Array(newValue.suffix(6))
+            oldest = 0
+        }
+    }
 
     public init(stop: Int = 2, log: [String] = []) {
         self.stop = stop
-        self.log = log
+        self.entries = Array(log.suffix(6))
+        entries.reserveCapacity(6)
+    }
+
+    fileprivate mutating func pushLog(_ label: String) {
+        if entries.count < 6 {
+            entries.append(label)
+        } else {
+            entries[oldest] = label
+            oldest = (oldest + 1) % entries.count
+        }
     }
 
     public mutating func record(_ label: String, haptic: Haptic, tx: inout Tx) {
         tx.haptic(haptic)
-        log.append(label)
-        if log.count > 6 {
-            log.removeFirst()
-        }
+        pushLog(label)
     }
 }
 
@@ -38,7 +56,7 @@ private func hapticTriggerButton(
         .role(.button)
         .label(label)
         .focusable(true)
-        .onClick { state, tx in
+        .onPress { state, tx in
             state.record(label, haptic: haptic, tx: &tx)
         }
         .child(text(label).font(Tok.Typography.label).color(t.text))
@@ -64,7 +82,7 @@ public func hapticsView(_ s: HapticsDemo, _ cx: inout Cx<HapticsDemo>) -> El<Hap
                 .label(name)
                 .checked(active)
                 .focusable(true)
-                .onClick { state, tx in
+                .onPress { state, tx in
                     if state.stop != i {
                         state.stop = i
                         state.record("Selection", haptic: .selection, tx: &tx)
@@ -90,9 +108,10 @@ public func hapticsView(_ s: HapticsDemo, _ cx: inout Cx<HapticsDemo>) -> El<Hap
         .child(hapticTriggerButton(key: "notify-warning", label: "Warning", haptic: .warning, theme: t))
         .child(hapticTriggerButton(key: "notify-error", label: "Error", haptic: .error, theme: t))
 
-    let logText = s.log.isEmpty
+    let recent = s.log
+    let logText = recent.isEmpty
         ? "No haptics requested yet — pick a stop or trigger above"
-        : "Recent requests: \(s.log.joined(separator: " -> "))"
+        : "Recent requests: \(recent.joined(separator: " -> "))"
 
     return col()
         .key("haptics-story")
@@ -123,10 +142,7 @@ public func hapticsStory() -> Story<HapticsDemo> {
     Story(path: "Controls/Haptics", { HapticsDemo() }, hapticsView)
         .trigger("n", "Next stop (Selection)") { s, _ in
             s.stop = (s.stop + 1) % hapticStops.count
-            s.log.append("Selection")
-            if s.log.count > 6 {
-                s.log.removeFirst()
-            }
+            s.pushLog("Selection")
         }
         .variant("Default") { _, _ in }
         .variant("Full stop") { s, _ in

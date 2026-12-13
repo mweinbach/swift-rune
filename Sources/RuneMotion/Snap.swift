@@ -212,6 +212,13 @@ public struct Carry<T: Sendable>: Sendable {
         reported = 0
     }
 
+    /// Rewrite carried handles without changing the boundary between old and unread events.
+    internal mutating func updateEach(_ update: (inout T) -> Void) {
+        for i in storage.indices { update(&storage[i]) }
+    }
+
+    internal var estimatedBytes: Int { motionStorage(storage) }
+
     internal mutating func shrink() {
         let cap = max(storage.count * 2, 16)
         if storage.capacity > cap {
@@ -219,7 +226,7 @@ public struct Carry<T: Sendable>: Sendable {
                 storage = []
             } else {
                 var compacted: [T] = []
-                compacted.reserveCapacity(cap)
+                compacted.reserveCapacity(storage.count)
                 compacted.append(contentsOf: storage)
                 storage = compacted
             }

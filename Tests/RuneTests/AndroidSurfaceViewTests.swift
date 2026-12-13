@@ -79,7 +79,9 @@ struct AndroidSurfaceViewTests {
         #expect(host.runtime.state == 1)
 
         // Surface destroyed (e.g. app backgrounded or Fragment paused): releases GPU, preserves state.
+        host.runtime.setRenderTier(.hardwareGpu)
         host.surfaceDestroyed(contextCurrent: true)
+        #expect(host.runtime.renderTier() == nil)
         #expect(!host.isSurfaceReady)
         #expect(host.lifecycleState == .paused)
         #expect(gpuReleases == [true])

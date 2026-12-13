@@ -146,19 +146,16 @@ struct Sync3355GraphicsShapeGradientPaintTests {
         #expect(left[2] > 200 && left[0] < 40, "bottom (blue) rotated 90 deg CW lands on left: \(left)")
     }
 
-    @Test("rotated_shape_emits_zero_layers_for_static_and_live_rotation")
-    func rotatedShapeZeroLayersStaticAndLive() throws {
+    @Test("rotated_shape_emits_zero_layers_for_static_and_live_rotation", arguments: [false, true])
+    func rotatedShapeZeroLayersStaticAndLive(live: Bool) throws {
         // A red bar extending right from the centre [50, 50] to [90, 50], plus a white stroke.
         let needle = Shape()
             .fillSvg("M 50 44 H 90 V 56 H 50 Z", color: Self.red)
             .strokeSvg("M 50 50 H 88", width: 2, cap: .round, color: Self.white)
-        // Upstream drives the turn with `live_rotation`; Swift's production painter does not consume
-        // `El.liveRotation` yet (only the reference painter does), so the same frames are driven by an
-        // instant `rotate` change instead, which exercises the same per-frame direct-turn path.
+        let rotation = Live<Float>(0)
         let rt = Runtime(state: Float(0), viewport: Vec2(100, 100), pixelScale: 1) { s, _ in
-            el().size(100, 100).bg(Self.black).child(
-                canvas(needle).key("needle").size(100, 100).origin(0.5, 0.5).rotate(s)
-            )
+            let hand: El<Float> = canvas(needle).key("needle").size(100, 100).origin(0.5, 0.5)
+            return el().size(100, 100).bg(Self.black).child(live ? hand.liveRotation(rotation) : hand.rotate(s))
         }
         rt.pageMode()
         let f0 = rt.renderFrame(at: 0)
@@ -168,7 +165,8 @@ struct Sync3355GraphicsShapeGradientPaintTests {
         #expect(Self.rgba(px0, 100, 50, 75)[0] < 10, "at 0 rad bottom arm must be black")
 
         // Rotate to +90 deg CW: zero KIND_LAYER; the arm now points down.
-        rt.update(at: 1.0 / 120.0) { s, tx in s = .pi / 2; tx.instant() }
+        if live { rotation.set(.pi / 2) }
+        else { rt.update(at: 1.0 / 120.0) { s, tx in s = .pi / 2; tx.instant() } }
         let f90 = rt.renderFrame(at: 1.0 / 120.0)
         #expect(Self.count(f90, KIND_LAYER) == 0, "rotated pure shape must emit ZERO KIND_LAYER markers")
         #expect(Self.count(f90, KIND_TRIANGLE) >= 2)
@@ -178,7 +176,8 @@ struct Sync3355GraphicsShapeGradientPaintTests {
         #expect(Self.rgba(px90, 100, 75, 50)[0] < 10, "at +90 deg CW old right arm must be black")
 
         // Rotate to 180 deg: the arm points left, still zero KIND_LAYER.
-        rt.update(at: 2.0 / 120.0) { s, tx in s = .pi; tx.instant() }
+        if live { rotation.set(.pi) }
+        else { rt.update(at: 2.0 / 120.0) { s, tx in s = .pi; tx.instant() } }
         let f180 = rt.renderFrame(at: 2.0 / 120.0)
         #expect(Self.count(f180, KIND_LAYER) == 0)
         let px180 = try Self.cpuRender(f180)

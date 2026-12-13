@@ -57,6 +57,33 @@ public enum ChordMod: Sendable, Hashable {
     /// (`bcd0aec10`).
     case hyper
 
+    internal func keycap(on platform: KeyPlatform) -> String {
+        switch (self, platform) {
+        case (.primary, .mac): return "⌘"
+        case (.ctrl, .mac): return "⌃"
+        case (.alt, .mac): return "⌥"
+        case (.shift, .mac): return "⇧"
+        case (.super, .mac): return "⌘"
+        case (.primary, _), (.ctrl, _): return "Ctrl"
+        case (.alt, _): return "Alt"
+        case (.shift, _): return "Shift"
+        case (.super, .windows): return "Win"
+        case (.super, .linux): return "Super"
+        case (.hyper, _): return "Hyper"
+        }
+    }
+
+    /// Control, Option, Shift, Command. The abstract Command flag folds
+    /// into the physical primary key so both flags produce one cap.
+    static func held(_ mods: Mods, on platform: KeyPlatform) -> [ChordMod] {
+        var held: [ChordMod] = []
+        if mods.ctrl || (!platform.isMac && mods.cmd) { held.append(.ctrl) }
+        if mods.alt { held.append(.alt) }
+        if mods.shift { held.append(.shift) }
+        if mods.logo || (platform.isMac && mods.cmd) { held.append(.super) }
+        return held
+    }
+
     internal var bit: UInt8 {
         switch self {
         case .primary: return ChordBits.primary
@@ -66,6 +93,17 @@ public enum ChordMod: Sendable, Hashable {
         case .super: return ChordBits.super
         case .hyper: return ChordBits.hyper
         }
+    }
+}
+
+/// Keycaps displayed while holding a shortcut's modifiers before the
+/// primary key is pressed. Apple glyphs are never sent through localization.
+public func modifierKeycaps(_ mods: Mods, on platform: KeyPlatform = .current) -> [String] {
+    ChordMod.held(mods, on: platform).map { modifier in
+        if platform.isMac { return modifier.keycap(on: .mac) }
+        // Held keys use the translatable word "Super" on every PC platform.
+        // A Windows Chord label separately uses its short "Win" spelling.
+        return label(.key(modifier.keycap(on: .linux)))
     }
 }
 
@@ -94,6 +132,9 @@ public enum ChordKey: Sendable, Hashable {
     case scrollLock
     case modeChange
     case groupNext
+    /// Hardware media transport. Dispatch requires the window to opt in with mediaKeys().
+    case media(MediaKey)
+    case browserBack, browserForward
     case pause
 }
 
@@ -165,7 +206,10 @@ internal enum ChordBits {
     /// Resolves `Mods` to chord modifier bits on `platform`, accepting both real macOS events
     /// (`Mods(cmd: true, logo: true)`) and bare script/test events (`Mods(cmd: true)`).
     static func held(_ m: Mods, platform: KeyPlatform) -> UInt8 {
-        var bits: UInt8 = m.cmd ? Self.primary : 0
+        // The synthetic cmd-only form is platform independent. A native
+        // event can mirror a physical Control or Logo in cmd, so resolve
+        // the concrete modifier exactly once using the selected platform.
+        var bits: UInt8 = m.cmd && !m.ctrl && !m.logo ? Self.primary : 0
         if m.ctrl { bits |= platform.isMac ? Self.ctrl : Self.primary }
         if m.logo { bits |= platform.isMac ? Self.primary : Self.super }
         if m.alt { bits |= Self.alt }
@@ -253,16 +297,6 @@ internal enum ChordTable {
         case " ": return "space"
         case "+": return "plus"
         case ",": return "comma"
-        case "-": return "minus"
-        case "=": return "equal"
-        case ".": return "period"
-        case "/": return "slash"
-        case "\\": return "backslash"
-        case "`": return "backquote"
-        case ";": return "semicolon"
-        case "'": return "quote"
-        case "[": return "bracketleft"
-        case "]": return "bracketright"
         default: return String(c)
         }
     }
@@ -298,8 +332,12 @@ internal enum ChordTable {
         case "scrolllock": return .scrollLock
         case "modechange": return .modeChange
         case "groupnext": return .groupNext
+        case "browserback": return .browserBack
+        case "browserforward": return .browserForward
         case "pause", "break": return .pause
         default:
+            if (lower.hasPrefix("media") || lower == "playpause" || lower == "fastforward" || lower == "rewind"),
+               let key = MediaKey.parse(lower) { return .media(key) }
             if let ch = charNamed(lower) {
                 return .char(ch)
             }
@@ -309,7 +347,7 @@ internal enum ChordTable {
                     return .function(n)
                 }
             }
-            if raw.count == 1, let ch = raw.first {
+            if let ch = DomKeyNames.singleCharacter(lower) {
                 return .char(lowerChar(ch))
             }
             return nil
@@ -320,7 +358,7 @@ internal enum ChordTable {
         switch key {
         case .command(let ch): return .char(lowerChar(ch))
         case .text(let s):
-            guard s.count == 1, let ch = s.first else { return nil }
+            guard let ch = DomKeyNames.singleCharacter(s) else { return nil }
             return .char(lowerChar(ch))
         case .enter: return .enter
         case .tab: return .tab
@@ -345,6 +383,9 @@ internal enum ChordTable {
         case .scrollLock: return .scrollLock
         case .modeChange: return .modeChange
         case .groupNext: return .groupNext
+        case .media(let key): return .media(key)
+        case .browserBack: return .browserBack
+        case .browserForward: return .browserForward
         case .pause: return .pause
         case .modifier: return nil
         }
@@ -376,6 +417,9 @@ internal enum ChordTable {
         case .scrollLock: return .scrollLock
         case .modeChange: return .modeChange
         case .groupNext: return .groupNext
+        case .media(let key): return .media(key)
+        case .browserBack: return .browserBack
+        case .browserForward: return .browserForward
         case .pause: return .pause
         }
     }
@@ -414,9 +458,11 @@ extension KeyEvent {
     }
 
     /// ASCII Emacs/macOS Control binding letter (`Ctrl-A`, `Ctrl-E`, `Ctrl-B`, `Ctrl-F`, `Ctrl-P`, `Ctrl-N`, `Ctrl-D`, `Ctrl-H`, `Ctrl-K`), or `nil`.
-    public var controlBinding: Character? {
-        #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-        guard mods.ctrl && !mods.alt && !mods.cmd && !mods.logo else { return nil }
+    public var controlBinding: Character? { controlBindingOn(.current) }
+
+    /// macOS text bindings can be replayed on a different host OS.
+    public func controlBindingOn(_ platform: KeyPlatform) -> Character? {
+        guard platform.isMac, ChordBits.held(mods, platform: platform) & ~ChordBits.shift == ChordBits.ctrl else { return nil }
         let letter: Character?
         switch key {
         case .command(let c):
@@ -435,8 +481,5 @@ extension KeyEvent {
             return nil
         }
         return ch
-        #else
-        return nil
-        #endif
     }
 }

@@ -1,5 +1,6 @@
 #if defined(_WIN32)
 #include "include/RuneMicrophone.h"
+#include "include/RuneAudioOutput.h"
 
 #include <windows.h>
 #include <audioclient.h>
@@ -10,6 +11,10 @@
 #include <cstring>
 #include <cwchar>
 #include <new>
+#include <memory>
+#include <propsys.h>
+#include <wrl/client.h>
+#include "WindowsAudioFormat.h"
 
 #if __has_include(<windows.security.authorization.appcapabilityaccess.h>)
 #include <appmodel.h>
@@ -78,6 +83,88 @@ int rune_mic_permission(void) {
 #endif
 }
 
+namespace {
+// PKEY_Device_FriendlyName from functiondiscoverykeys_devpkey.h.
+const PROPERTYKEY friendlyName = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+
+std::unique_ptr<char[]> utf8(const wchar_t *text) {
+    if (!text) return nullptr;
+    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, nullptr, 0, nullptr, nullptr);
+    if (size < 1) return nullptr;
+    std::unique_ptr<char[]> out(new(std::nothrow) char[size]);
+    if (!out || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, out.get(), size, nullptr, nullptr))
+        return nullptr;
+    return out;
+}
+
+HRESULT input_endpoint(IMMDeviceEnumerator *devices, const char *id, IMMDevice **result) {
+    if (!id || !*id) return devices->GetDefaultAudioEndpoint(eCapture, eConsole, result);
+    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, id, -1, nullptr, 0);
+    if (size < 1) return E_INVALIDARG;
+    std::unique_ptr<wchar_t[]> name(new(std::nothrow) wchar_t[size]);
+    if (!name) return E_OUTOFMEMORY;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, id, -1, name.get(), size)) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IMMDevice> endpoint;
+    HRESULT hr = devices->GetDevice(name.get(), &endpoint);
+    DWORD state = 0;
+    if (SUCCEEDED(hr)) hr = endpoint->GetState(&state);
+    Microsoft::WRL::ComPtr<IMMEndpoint> direction;
+    if (SUCCEEDED(hr)) hr = endpoint.As(&direction);
+    EDataFlow flow = eAll;
+    if (SUCCEEDED(hr)) hr = direction->GetDataFlow(&flow);
+    if (FAILED(hr)) return hr;
+    if (!(state & DEVICE_STATE_ACTIVE) || flow != eCapture) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    *result = endpoint.Detach();
+    return S_OK;
+}
+}
+
+void rune_mic_devices(void *context, RuneMicVisitor visit) {
+    if (!visit) return;
+    struct Apartment {
+        HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE) return;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IMMDeviceEnumerator> devices;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices)))) return;
+    ComPtr<IMMDeviceCollection> inputs;
+    UINT count = 0;
+    if (FAILED(devices->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &inputs)) ||
+        FAILED(inputs->GetCount(&count))) return;
+    ComPtr<IMMDevice> current;
+    LPWSTR preferred = nullptr;
+    if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eCapture, eConsole, &current))) current->GetId(&preferred);
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> device;
+        LPWSTR id = nullptr;
+        if (FAILED(inputs->Item(i, &device)) || FAILED(device->GetId(&id)) || !id) continue;
+        const bool is_default = preferred && std::wcscmp(id, preferred) == 0;
+        auto identifier = utf8(id);
+        CoTaskMemFree(id);
+        if (!identifier) continue;
+        ComPtr<IPropertyStore> store;
+        PROPVARIANT property{};
+        std::unique_ptr<char[]> label;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &store)) &&
+            SUCCEEDED(store->GetValue(friendlyName, &property)) && property.vt == VT_LPWSTR) {
+            label = utf8(property.pwszVal);
+        }
+        PropVariantClear(&property);
+        ComPtr<IAudioClient> client;
+        WAVEFORMATEX *mix = nullptr;
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                      reinterpret_cast<void **>(client.GetAddressOf())))) {
+            client->GetMixFormat(&mix);
+        }
+        visit(context, identifier.get(), label ? label.get() : identifier.get(), is_default,
+              mix ? mix->nSamplesPerSec : 0, mix ? mix->nChannels : 0);
+        CoTaskMemFree(mix);
+    }
+    CoTaskMemFree(preferred);
+}
+
 struct RuneMic {
     IMMDeviceEnumerator *devices = nullptr;
     wchar_t *endpoint_id = nullptr;
@@ -89,6 +176,7 @@ struct RuneMic {
     UINT32 packet_capacity = 0, packet_frames = 0, next_frame = 0;
     uint32_t rate = 0;
     uint16_t channels = 0;
+    bool follows_default = true;
     bool synthetic = false, paused = false, running = false, release_apartment = false;
     ULONGLONG next_tick = 0;
     uint64_t generated = 0;
@@ -105,13 +193,14 @@ struct RuneMic {
         if (release_apartment) CoUninitialize();
     }
 
-    HRESULT open_device() {
+    HRESULT open_device(const char *id) {
+        follows_default = !id || !*id;
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         release_apartment = SUCCEEDED(hr);
         if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return hr;
         IMMDevice *endpoint = nullptr;
         hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices));
-        if (SUCCEEDED(hr)) hr = devices->GetDefaultAudioEndpoint(eCapture, eConsole, &endpoint);
+        if (SUCCEEDED(hr)) hr = input_endpoint(devices, id, &endpoint);
         if (SUCCEEDED(hr)) hr = endpoint->GetId(&endpoint_id);
         if (SUCCEEDED(hr)) hr = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                                     reinterpret_cast<void **>(&client));
@@ -119,16 +208,14 @@ struct RuneMic {
         if (FAILED(hr)) return hr;
         next_device_check = GetTickCount64() + 1000;
 
-        WAVEFORMATEX pcm = {};
-        pcm.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-        pcm.nChannels = channels;
-        pcm.nSamplesPerSec = rate;
-        pcm.wBitsPerSample = 32;
-        pcm.nBlockAlign = static_cast<WORD>(channels * sizeof(float));
-        pcm.nAvgBytesPerSec = rate * pcm.nBlockAlign;
+        auto pcm = rune_audio::format(rate, channels, true);
+        const uint16_t tag = pcm.Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE
+            ? static_cast<uint16_t>(pcm.SubFormat.Data1) : pcm.Format.wFormatTag;
+        if (!rune_pcm_float_format(tag, pcm.Format.nChannels, pcm.Format.wBitsPerSample, pcm.Format.nBlockAlign))
+            return AUDCLNT_E_UNSUPPORTED_FORMAT;
         const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &pcm, nullptr);
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500000, 0, &pcm.Format, nullptr);
         if (FAILED(hr)) return hr;
         ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!ready) return HRESULT_FROM_WIN32(GetLastError());
@@ -141,7 +228,7 @@ struct RuneMic {
     HRESULT receive(DWORD timeout) {
         // An endpoint can stay connected after the user changes the default input.
         // Interrupt the take just as for a disconnected microphone.
-        if (devices && GetTickCount64() >= next_device_check) {
+        if (follows_default && devices && GetTickCount64() >= next_device_check) {
             next_device_check = GetTickCount64() + 1000;
             IMMDevice *current = nullptr;
             wchar_t *id = nullptr;
@@ -172,7 +259,11 @@ struct RuneMic {
         }
         const size_t count = static_cast<size_t>(frames) * channels * sizeof(float);
         if (flags & AUDCLNT_BUFFERFLAGS_SILENT) std::memset(packet, 0, count);
-        else std::memcpy(packet, source, count);
+        else if (!rune_pcm_copy_frames(packet, packet_capacity * channels * sizeof(float),
+                                        source, count, frames, channels * sizeof(float))) {
+            capture->ReleaseBuffer(frames);
+            return E_UNEXPECTED;
+        }
         hr = capture->ReleaseBuffer(frames);
         if (SUCCEEDED(hr)) packet_frames = frames;
         return hr;
@@ -197,9 +288,9 @@ struct RuneMic {
     }
 };
 
-RuneMic *rune_mic_open(uint32_t sample_rate, uint16_t channels, int synthetic,
-                       char *error, size_t capacity) {
-    if (sample_rate < 8000 || sample_rate > 192000 || channels < 1 || channels > 2) {
+static RuneMic *open_microphone(uint32_t sample_rate, uint16_t channels, int synthetic,
+                                const char *id, char *error, size_t capacity) {
+    if (sample_rate < 8000 || sample_rate > 192000 || channels < 1 || channels > 8) {
         describe_failure(E_INVALIDARG, "Opening microphone", error, capacity);
         return nullptr;
     }
@@ -213,7 +304,7 @@ RuneMic *rune_mic_open(uint32_t sample_rate, uint16_t channels, int synthetic,
             mic->packet_capacity = (sample_rate + 99) / 100;
             mic->next_tick = GetTickCount64() + 10;
         } else {
-            hr = mic->open_device();
+            hr = mic->open_device(id);
         }
         if (SUCCEEDED(hr)) {
             if (!mic->packet_capacity || mic->packet_capacity > UINT32_MAX / (channels * sizeof(float))) {
@@ -232,6 +323,21 @@ RuneMic *rune_mic_open(uint32_t sample_rate, uint16_t channels, int synthetic,
     }
     mic->running = true;
     return mic;
+}
+
+RuneMic *rune_mic_open(uint32_t rate, uint16_t channels, int synthetic, char *error, size_t capacity) {
+    return open_microphone(rate, channels, synthetic, nullptr, error, capacity);
+}
+
+RuneMic *rune_mic_open_device(uint32_t rate, uint16_t channels, const char *id, int,
+                              char *error, size_t capacity) {
+    return open_microphone(rate, channels, 0, id, error, capacity);
+}
+
+void rune_mic_resolved_id(RuneMic *mic, char *id, size_t capacity) {
+    if (!id || !capacity) return;
+    auto name = utf8(mic ? mic->endpoint_id : nullptr);
+    std::snprintf(id, capacity, "%s", name ? name.get() : "");
 }
 
 int rune_mic_read(RuneMic *mic, float *out, uint32_t capacity_frames, uint32_t timeout_ms,

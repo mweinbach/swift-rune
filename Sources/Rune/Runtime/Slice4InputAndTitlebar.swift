@@ -248,6 +248,19 @@ public struct PressRepeatMachine: Equatable, Sendable {
 
     public var attempt: PressRepeatAttempt? { state.attempt }
 
+    /// An already due repeat still requests a frame. Its deadline is owned
+    /// by the press itself, so a release immediately removes the wake.
+    public var deadline: Double? {
+        if case .armed(_, _, let due) = state { return due }
+        return nil
+    }
+
+    internal mutating func rebind(from old: String, to next: String) {
+        if case let .armed(attempt, path, due) = state, path == old {
+            state = .armed(attempt: attempt, path: next, due: due)
+        }
+    }
+
     public func waiting(at now: Double) -> Bool {
         if case .armed(_, _, let due) = state {
             return now + 1e-6 < due
@@ -256,10 +269,7 @@ public struct PressRepeatMachine: Equatable, Sendable {
     }
 
     public func nextWakeDeadline(after now: Double) -> Double? {
-        if case .armed(_, _, let due) = state, due > now {
-            return due
-        }
-        return nil
+        deadline.map { max(now, $0) }
     }
 }
 
@@ -280,6 +290,9 @@ public struct TitlebarCaption: Equatable, Sendable {
     public var minimizable: Bool
     public var maximizable: Bool
     public var state: TitlebarCaptionState
+    /// The desktop's layout for a client-drawn Linux frame. Windows uses the native button order.
+    public var layout: LinuxTitlebar.ButtonLayout?
+    public var edges: LinuxTitlebar.Sides = .none
 
     public init(height: Float, hidden: Bool = false, mirrored: Bool = RuneLabels.shared.isRTL,
                 maximized: Bool = false, minimizable: Bool = true, maximizable: Bool = true,
@@ -298,17 +311,18 @@ public struct TitlebarCaption: Equatable, Sendable {
 public struct TitlebarPair: Equatable, Sendable {
     public var at: Double
     public var point: Vec2
+    public var touch: Bool
 
-    public init(at: Double, point: Vec2) {
+    public init(at: Double, point: Vec2, touch: Bool = false) {
         self.at = at
         self.point = point
+        self.touch = touch
     }
 
-    /// True when a press at `point` and `now` pairs with this press within `interval` and 4pt per-axis slop.
-    public func second(now: Double, point: Vec2, interval: Double) -> Bool {
-        (now - at) <= interval
-            && abs(point.x - self.point.x) <= 4.0
-            && abs(point.y - self.point.y) <= 4.0
+    /// Match the device before applying its double-click time and distance limits.
+    public func second(now: Double, point: Vec2, interval: Double, touch: Bool = false) -> Bool {
+        self.touch == touch && PressRun.follows(then: at, was: self.point, now: now, point: point,
+                                                interval: interval, touch: touch)
     }
 }
 
@@ -343,12 +357,13 @@ private func titlebarPairOf(
     _ last: TitlebarPair?,
     now: Double,
     point: Vec2,
-    interval: Double
+    interval: Double,
+    touch: Bool
 ) -> (TitlebarPair?, Bool) {
-    if let last, last.second(now: now, point: point, interval: interval) {
+    if let last, last.second(now: now, point: point, interval: interval, touch: touch) {
         return (nil, true)
     }
-    return (TitlebarPair(at: now, point: point), false)
+    return (TitlebarPair(at: now, point: point, touch: touch), false)
 }
 
 private func titlebarCurrentPair(_ state: TitlebarPressState) -> TitlebarPair? {
@@ -368,16 +383,16 @@ private func titlebarKeepSecondary(_ state: TitlebarPressState, _ pair: Titlebar
 }
 
 /// Pure transition for titlebar presses and custom-titlebar window menu opening (`titlebar::step`).
-public func stepTitlebar(_ state: inout TitlebarPressState, _ event: TitlebarEvent) -> [TitlebarRequest] {
+public func stepTitlebar(_ state: inout TitlebarPressState, _ event: TitlebarEvent, touch: Bool = false) -> [TitlebarRequest] {
     switch event {
     case .region(let now, let point, let interval):
-        let (next, double) = titlebarPairOf(titlebarCurrentPair(state), now: now, point: point, interval: interval)
+        let (next, double) = titlebarPairOf(titlebarCurrentPair(state), now: now, point: point, interval: interval, touch: touch)
         state = titlebarKeepSecondary(state, next)
         return [.action(double ? .doubleClick : .drag)]
 
     case .empty(let now, let point, let interval, let band):
         guard band else { return [] }
-        let (next, double) = titlebarPairOf(titlebarCurrentPair(state), now: now, point: point, interval: interval)
+        let (next, double) = titlebarPairOf(titlebarCurrentPair(state), now: now, point: point, interval: interval, touch: touch)
         state = titlebarKeepSecondary(state, next)
         return double ? [.action(.doubleClick)] : []
 
@@ -398,31 +413,116 @@ public func stepTitlebar(_ state: inout TitlebarPressState, _ event: TitlebarEve
 }
 
 /// Titlebar runtime sub-state (`titlebar::Titlebar`).
+public enum WindowMenuTrigger: Sendable, Equatable {
+    case none
+    case onPress
+    case onRelease
+}
+
 public struct TitlebarMachine: Equatable, Sendable {
+    /// The native Linux host waits for motion before handing off a window drag.
+    /// Other hosts can opt into the same policy. Touch always waits for motion.
+    public var deferMouseDrag = false
+    public var menuTrigger = WindowMenuTrigger.none
+    public private(set) var holding: TitlebarPair?
+    public private(set) var toggling = false
+    public private(set) var settledUntil: Double?
+    public static let dragThreshold: Float = 8
     public var action: TitlebarAction? = nil
     public var press: TitlebarPressState = .rest
     public var nativeBand: Float = 0.0
     public var windowMenu: WindowMenu? = nil
     public var caption: TitlebarCaption? = nil
-    internal var headlessWindowsTitlebar: Titlebar?
+    internal var headless: HeadlessTitlebar?
+    internal var headlessChrome: Chrome = .standard
 
     public init() {}
 
-    public mutating func pressRegion(now: Double, x: Float, y: Float, interval: Double) {
-        act(.region(now: now, point: Vec2(x, y), interval: interval))
+    public mutating func pressRegion(now: Double, x: Float, y: Float, interval: Double, touch: Bool = false) {
+        guard acceptsTitlebarPress(at: now) else { return }
+        let p = Vec2(x, y)
+        holding = nil
+        if touch || deferMouseDrag {
+            let (next, double) = titlebarPairOf(titlebarCurrentPair(press), now: now,
+                                                point: p, interval: interval, touch: touch)
+            if !double {
+                holding = next
+                press = titlebarArmed(next)
+                action = nil
+                return
+            }
+        }
+        act(.region(now: now, point: p, interval: interval), touch: touch)
     }
 
-    public mutating func pressEmpty(now: Double, x: Float, y: Float, interval: Double) {
-        let band = y < nativeBand
-        act(.empty(now: now, point: Vec2(x, y), interval: interval, band: band))
+    public mutating func pressEmpty(now: Double, x: Float, y: Float, interval: Double, touch: Bool = false) {
+        guard y < nativeBand else { otherPress(); return }
+        guard acceptsTitlebarPress(at: now) else { return }
+        holding = nil
+        act(.empty(now: now, point: Vec2(x, y), interval: interval, band: true), touch: touch)
+    }
+
+    @discardableResult
+    public mutating func movePointer(_ point: Vec2) -> Bool {
+        guard let held = holding,
+              abs(point.x - held.point.x) >= Self.dragThreshold ||
+              abs(point.y - held.point.y) >= Self.dragThreshold else { return false }
+        holding = nil
+        action = .drag
+        return true
+    }
+
+    public mutating func releasePrimary() { holding = nil }
+    public mutating func leave() { holding = nil }
+    public mutating func otherPress() {
+        if holding != nil { holding = nil; press = .rest }
+    }
+
+    public mutating func beginToggle() {
+        toggling = true
+        settledUntil = nil
+        holding = nil
+        press = .rest
+    }
+
+    public mutating func endToggle(until: Double) {
+        toggling = false
+        settledUntil = max(settledUntil ?? until, until)
+        holding = nil
+        press = .rest
+    }
+
+    private mutating func acceptsTitlebarPress(at now: Double) -> Bool {
+        if toggling { return false }
+        if let until = settledUntil, now < until { return false }
+        settledUntil = nil
+        return true
+    }
+
+    public mutating func secondaryDown(trigger: WindowMenuTrigger) {
+        guard !toggling else { return }
+        otherPress()
+        settledUntil = nil
+        if trigger == .onPress { windowMenu = .pointer }
+        act(.secondaryDown(region: trigger == .onRelease))
+    }
+
+    public mutating func pressResize() -> Bool {
+        guard !toggling else { return false }
+        holding = nil
+        settledUntil = nil
+        press = titlebarKeepSecondary(press, nil)
+        action = nil
+        return true
     }
 
     public mutating func clear() {
+        holding = nil
         act(.clear)
     }
 
-    public mutating func act(_ event: TitlebarEvent) {
-        for request in stepTitlebar(&press, event) {
+    public mutating func act(_ event: TitlebarEvent, touch: Bool = false) {
+        for request in stepTitlebar(&press, event, touch: touch) {
             switch request {
             case .action(let titlebarAction):
                 action = titlebarAction
@@ -462,25 +562,33 @@ extension Runtime {
         return kitHooks.titlebar.windowMenu
     }
 
+    public func setDeferTitlebarDrag(_ enabled: Bool) { kitHooks.titlebar.deferMouseDrag = enabled }
+
+    public func setWindowMenuTrigger(_ trigger: WindowMenuTrigger) { kitHooks.titlebar.menuTrigger = trigger }
+
+    internal func beginTitlebarToggle() { kitHooks.titlebar.beginToggle() }
+    internal func endTitlebarToggle(_ until: Double) { kitHooks.titlebar.endToggle(until: until) }
+
     /// Clears pending titlebar press state (`Titlebar::clear`).
     internal func clearTitlebarPress() {
         kitHooks.titlebar.clear()
     }
 
     /// Handles a primary press that hit no interactive target (`Runtime::pointer_down` bare drag / empty band).
-    internal func recordTitlebarPressOnMiss(at pos: Vec2, button: PointerButton, now: Double) {
-        guard button == .primary else { return }
-        if isBareTitlebarDragRegion(at: pos) {
-            kitHooks.titlebar.pressRegion(now: now, x: pos.x, y: pos.y, interval: kitHooks.doubleClickInterval)
+    internal func recordTitlebarPressOnMiss(at pos: Vec2, region: Bool, now: Double, touch: Bool) {
+        if region {
+            kitHooks.titlebar.pressRegion(now: now, x: pos.x, y: pos.y, interval: kitHooks.doubleClickInterval, touch: touch)
         } else {
-            kitHooks.titlebar.pressEmpty(now: now, x: pos.x, y: pos.y, interval: kitHooks.doubleClickInterval)
+            kitHooks.titlebar.pressEmpty(now: now, x: pos.x, y: pos.y, interval: kitHooks.doubleClickInterval, touch: touch)
         }
     }
 
     /// Records secondary button down against bare `.windowDrag()` regions when custom caption chrome is active.
     internal func recordSecondaryTitlebarDown(at pos: Vec2, captured: Bool) {
-        let region = !captured && kitHooks.titlebar.caption != nil && isBareTitlebarDragRegion(at: pos)
-        kitHooks.titlebar.act(.secondaryDown(region: region))
+        var trigger = kitHooks.titlebar.menuTrigger
+        if trigger == .none, kitHooks.titlebar.caption != nil { trigger = .onRelease }
+        let region = !captured && trigger != .none && isBareTitlebarDragRegion(at: pos)
+        kitHooks.titlebar.secondaryDown(trigger: region ? trigger : .none)
     }
 
     /// Records secondary button up against bare `.windowDrag()` regions (`titlebar::secondary_region_up`).
@@ -494,7 +602,7 @@ extension Runtime {
     internal func isSecondaryTextOrInputHit(at pos: Vec2) -> Bool {
         guard let hit = hitTest(at: pos) else { return false }
         let n = hit.node
-        if n.el.handlers.editLens != nil { return true }
+        if textboxInput(n.index) != nil { return true }
         if n.el.isSelectable {
             return !(n.el.plainText ?? "").isEmpty || !(n.el.richSpans?.isEmpty ?? true)
         }
@@ -506,7 +614,18 @@ extension Runtime {
     @discardableResult
     internal func cancelPointerForFocusLoss(at now: Double) -> Bool {
         slice2State.autoscroll.cancel()
-        var didMarkDirty = false
+        longPress.mouse = nil
+        selectionState.armedForDrift = nil
+        cancelTouchHold()
+        var didMarkDirty = cancelTouchCaptures(at: now)
+        if cancelGestureArena(invalidatePending: false) { didMarkDirty = true }
+        if cancelLongPressDrag(at: now) { didMarkDirty = true }
+        if let finger = slice2State.touchFinger {
+            finishTouchKeyboardDismiss(cancelled: true)
+            slice2State.touchFinger = nil
+            applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: finger.mode.scroll, velocity: 0)), at: now)
+        }
+        cancelTouchMulti(at: now, includingTrackpad: true)
         kitHooks.titlebar.clear()
         primaryPointerHeld = false
         secondaryPointerHeld = false
@@ -518,8 +637,8 @@ extension Runtime {
             if !drag.isTextSelectionDrag,
                let idx = nodeByPath[drag.path],
                let onEnd = flatNodes[idx].el.handlers.onDragEnd {
-                var tx = makeTx(at: now, button: drag.button)
-                onEnd(&state, true, &tx)
+                var tx = makePressTx(at: now, button: drag.button, source: idx)
+                invokeInputHandler(&tx) { state, tx in onEnd(&state, true, &tx) }
                 applyTx(tx, at: now)
             }
             dirtyCommit(at: now)
@@ -554,8 +673,8 @@ extension Runtime {
             hoveredKey = nil
             if let idx = nodeByPath[old], !flatNodes[idx].el.hasKitHoverDelays,
                let cb = flatNodes[idx].el.handlers.onHover {
-                var tx = makeTx(at: now)
-                cb(&state, false, &tx)
+                var tx = makeTx(at: now, source: idx)
+                invokeInputHandler(&tx) { state, tx in cb(&state, false, &tx) }
                 applyTx(tx, at: now)
             }
             dirtyCommit(at: now)

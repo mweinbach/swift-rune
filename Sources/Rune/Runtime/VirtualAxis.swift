@@ -36,6 +36,23 @@ internal struct VirtualListAxisState: Sendable {
     var gridTiles = VirtualRowPlaces<String>([])
     var gridTilesVersion: UInt64? = nil
     var gridTilesCount: Int = -1
+    var gridRows = GridRowMap()
+    var gridAvailableWidth: Float = 0
+
+    func row(of item: Int) -> Int { gridRows.row(of: item, columns: gridCols) }
+
+    /// Sticky metadata is authored in item coordinates. The runtime windows
+    /// and positions row containers in a wrapped grid.
+    func stickyRows(_ items: [Int]?) -> [Int]? {
+        guard !horizontal, let items else { return nil }
+        guard isGrid else { return items }
+        var result: [Int] = []
+        for item in items where item >= 0 && item < gridTiles.keys.count {
+            let r = row(of: item)
+            if result.last != r { result.append(r) }
+        }
+        return result.isEmpty ? nil : result
+    }
 
     var isGrid: Bool { gridCols > 0 }
 
@@ -51,26 +68,24 @@ internal struct VirtualListAxisState: Sendable {
     /// The grid row holding tile `key` (an authored tile key, scoped key or descendant selector).
     func gridRow(revealing key: String, path: String) -> Int? {
         guard isGrid, !gridTiles.keys.isEmpty else { return nil }
-        if let tile = gridTiles.index(ofAuthoredKey: key) { return tile / gridCols }
-        for slash in key.utf8.indices where key.utf8[slash] == 0x2f {
-            if let tile = gridTiles.index(ofAuthoredKey: String(key[..<slash])) { return tile / gridCols }
-        }
-        return nil
+        return VirtualRowSelector(key).row(in: gridTiles, path: path).map { row(of: $0) }
     }
 
     /// The tile range of grid rows `rows`; `rows` itself for other lists (`item_range_of_rows`).
     func itemRange(ofRows rows: Range<Int>) -> Range<Int> {
         guard isGrid else { return rows }
         let count = gridTiles.keys.count
-        let lo = min(count, rows.lowerBound * gridCols)
-        return lo..<max(lo, min(count, rows.upperBound * gridCols))
+        let lo = gridRows.items(on: rows.lowerBound, count: count, columns: gridCols).lowerBound
+        let hi = gridRows.items(on: rows.upperBound, count: count, columns: gridCols).lowerBound
+        return lo..<max(lo, hi)
     }
 
     /// Prefix of a grid row container's key; the rest is `cols:firstTileKey`.
     static let gridRowKeyPrefix = "__vgrid"
 
-    static func gridRowKey(tiles: [String], row: Int, cols: Int) -> String {
-        "\(gridRowKeyPrefix)\(cols):\(tiles[min(tiles.count - 1, row * cols)])"
+    static func gridRowKey(tiles: [String], row: Int, cols: Int, map: GridRowMap = .init()) -> String {
+        let start = map.items(on: row, count: tiles.count, columns: cols).lowerBound
+        return "\(gridRowKeyPrefix)\(cols):\(tiles[start])"
     }
 
     /// The first tile of grid row container `key`, as encoded by `gridRowKey`.
@@ -81,6 +96,8 @@ internal struct VirtualListAxisState: Sendable {
 
     mutating func clearGrid() {
         gridCols = 0
+        gridRows = GridRowMap()
+        gridAvailableWidth = 0
         gridCellW = 0
         gridColGap = 0
         gridFixedCols = nil
@@ -109,13 +126,27 @@ extension RuntimeVirtualListState {
 internal struct VirtualScrollFrame: Sendable, Equatable {
     var axes: ScrollAxes
     var widthBound: Float
+    var noAnchor = false
+    var resizeProportion = false
+    var estimatesFromMaxHeight = false
 }
 
 extension Runtime {
     /// Notes the scroll viewport `el` at `path` for the lists inside it (`ScrollCtx`).
     internal func noteVirtualScrollFrame(_ el: borrowing El<State>, path: String, ctx: inout VirtualExpansionContext) {
         let bound = virtualWidthBound(el.layout, available: viewport.x)
-        ctx.virtualScrollFrames[path] = VirtualScrollFrame(axes: el.layout.scrollAxes, widthBound: bound.isFinite ? bound : viewport.x)
+        if !resizeProportions.isEmpty { noteResizeViewport(el, path: path) }
+        let limited: Bool
+        if case .points(let height) = el.layout.maxHeight {
+            limited = height.isFinite
+        } else {
+            limited = false
+        }
+        ctx.virtualScrollFrames[path] = VirtualScrollFrame(
+            axes: el.layout.scrollAxes, widthBound: bound.isFinite ? bound : viewport.x,
+            noAnchor: el.excludesScrollAnchor, resizeProportion: el.scrollResizeProportionEnabled,
+            estimatesFromMaxHeight: limited
+        )
     }
 
     /// `el`'s growth spec as a growth stack: a horizontal list's items and a grid's rows never
@@ -141,6 +172,35 @@ extension Runtime {
     ) -> Int? {
         if let list, list.axis.horizontal, let index = byPath[list.scrollPath] { return index }
         return !nodes[listIdx].el.layout.scrollAxes.isEmpty ? listIdx : nodes[listIdx].enclosingVScrollIndex
+    }
+
+    /// Preserve the append-only fast path with or without an explicit version.
+    /// Probe a bounded sample before trusting the old keys. Debug builds also
+    /// verify mounted items so invalid keys cannot silently redirect a handler.
+    internal func appendingVirtualItems(
+        _ source: VirtualRowSource<State>, to previous: VirtualRowPlaces<String>,
+        mounted: Range<Int>, path: String
+    ) -> VirtualRowPlaces<String>? {
+        let count = previous.keys.count
+        guard count > 0, source.count > count, previous.byteExactKeys == source.byteExactKeys else { return nil }
+        let sourceState = state
+        func matches(_ item: Int) -> Bool {
+            let old = previous.keys[item]
+            guard let key = source.storageKey(sourceState, item, matching: old) else { return true }
+            #if DEBUG
+            PerfWarn.virtualRowsAppendBroken(path: path, index: item,
+                expected: VirtualRowKeyEncoding.authoredKey(old) ?? old,
+                actual: VirtualRowKeyEncoding.authoredKey(key) ?? key)
+            #endif
+            return false
+        }
+        guard matches(0), (count <= 1 || matches(count / 2)), (count <= 2 || matches(count - 1)) else { return nil }
+        #if DEBUG
+        for item in mounted.clamped(to: 0..<count) {
+            if item != 0, item != count / 2, item != count - 1, !matches(item) { return nil }
+        }
+        #endif
+        return previous.appendingUnique((count..<source.count).map { source.storageKey(sourceState, $0) ?? "" })
     }
 
     /// Resolves list `el`'s axis before it windows (`window`: `resolve_horizontal`, the grid's
@@ -186,13 +246,13 @@ extension Runtime {
         let version = el.virtualRowsVersionHash
         let retained = axis.gridTilesCount == count && axis.gridTiles.byteExactKeys == source.byteExactKeys
             && (rowReuseMode == .remount || (version != nil && version == axis.gridTilesVersion))
-        if !retained {
-            var keys: [String] = []
-            keys.reserveCapacity(count)
-            for index in 0..<count {
-                keys.append(VirtualRowKeyEncoding.storageKey(source.key(state, index), byteExact: source.byteExactKeys))
-            }
-            if keys != axis.gridTiles.keys {
+        if el._cold?.virtualRowsAppendOnly == true, version == axis.gridTilesVersion,
+           let items = appendingVirtualItems(source, to: axis.gridTiles,
+                    mounted: axis.itemRange(ofRows: vState.lastMountedRange), path: path) {
+            axis.gridTiles = items
+        } else if !retained {
+            let prior = axis.gridTiles.byteExactKeys == source.byteExactKeys ? axis.gridTiles.keys : nil
+            if let keys = source.changedKeys(state, previous: prior) {
                 var places = VirtualRowPlaces(keys, byteExactKeys: source.byteExactKeys)
                 if places.hasDuplicates {
                     var repaired = keys
@@ -206,43 +266,66 @@ extension Runtime {
         axis.gridTilesCount = count
 
         let previousCols = axis.gridCols
+        let map = GridRowMap(count: count, columns: cols, fullRows: el.virtualGridBreaks)
+        let widthChanged = map.isActive && abs(axis.gridAvailableWidth - availW) > 0.5
+        // A suffix append can change the total without regrouping existing rows.
+        let regrouped = previousCols != cols || map.breaks != axis.gridRows.breaks || widthChanged
+        let oldCount = vState.axis.gridTilesCount
+        if !regrouped, oldCount > 0, count > 0, oldCount != count {
+            // The first tile is a row's stable key. A growing or shrinking
+            // partial row keeps that key, but its old maximum height is stale.
+            // A section break restarts packing, so item % columns is insufficient.
+            let lastShared = min(oldCount, count) - 1
+            let row = map.row(of: lastShared, columns: cols)
+            if map.fullRow(row) == nil, map.row(of: lastShared + 1, columns: cols) == row,
+               vState.measuredByKey.heights.indices.contains(row) {
+                vState.measuredByKey.setHeight(nil, at: row)
+                vState.heightScans.removeAll(keepingCapacity: true)
+            }
+        }
         axis.gridCols = cols
+        axis.gridRows = map
+        axis.gridAvailableWidth = availW
         axis.gridCellW = spec.cellW
         axis.gridColGap = gaps.col
         axis.gridFixedCols = spec.cols
         axis.gridPadLeft = pad.left
         axis.gridPadRight = pad.right
         let tiles = axis.gridTiles.keys
-        if previousCols != cols {
+        if regrouped {
             // Reflow regroups the tiles (`set_grid_cols`): rows re-key and re-measure. Keep the
             // reader on the row now holding the first tile of the row they were reading.
             let anchorTile = vState.lastAnchorKey.flatMap(VirtualListAxisState.firstTile(ofGridRowKey:))
             vState.lastKeys = []
+            vState.heightScans.removeAll(keepingCapacity: true)
             if let anchorTile, let tile = axis.gridTiles.index(of: anchorTile), !tiles.isEmpty {
-                vState.lastAnchorKey = VirtualListAxisState.gridRowKey(tiles: tiles, row: tile / cols, cols: cols)
+                vState.lastAnchorKey = VirtualListAxisState.gridRowKey(tiles: tiles, row: axis.row(of: tile), cols: cols, map: map)
             } else {
                 vState.lastAnchorKey = nil
             }
         }
         vState.axis = axis
 
-        let rows = tiles.isEmpty ? 0 : (tiles.count + cols - 1) / cols
+        let rows = map.rowCount(count: tiles.count, columns: cols)
+        let trackWidth = Float(cols) * spec.cellW + Float(cols - 1) * gaps.col
+        let fullWidth = max(trackWidth, availW - pad.left - pad.right)
         let cellW = spec.cellW
         let colGap = gaps.col
         el.virtualRowsSource = VirtualRowSource<State>(
             count: rows,
             byteExactKeys: false,
-            key: { _, rowIndex in VirtualListAxisState.gridRowKey(tiles: tiles, row: rowIndex, cols: cols) },
+            deferredReads: source.deferredReads,
+            key: { _, rowIndex in VirtualListAxisState.gridRowKey(tiles: tiles, row: rowIndex, cols: cols, map: map) },
             buildContent: { state, rowIndex in
-                let lo = rowIndex * cols
-                let hi = min(tiles.count, lo + cols)
+                let items = map.items(on: rowIndex, count: tiles.count, columns: cols)
+                let isFull = map.fullRow(rowIndex) != nil
                 var built: [El<State>] = []
-                built.reserveCapacity(max(0, hi - lo))
-                for index in lo..<max(lo, hi) {
+                built.reserveCapacity(items.count)
+                for index in items {
                     var tile = source.keyed(source.buildContent(state, index).element, storageKey: tiles[index])
                     // Each tile sits in a column track `cellW` wide (`set_grid_columns`).
                     if tile.layout.width == .auto || tile.layout.width == .fraction(1.0) {
-                        tile.layout.width = .points(cellW)
+                        tile.layout.width = .points(isFull ? fullWidth : cellW)
                     }
                     tile.layout.flexShrink = 0
                     built.append(tile)
@@ -251,7 +334,8 @@ extension Runtime {
             }
         )
         // A cached key list stays valid only for the same tiles in the same columns.
-        el.virtualRowsVersionHash = version.map { $0 &* 1_000_003 &+ UInt64(cols) }
+        // Include partially filled rows even when the generated count is unchanged.
+        el.virtualRowsVersionHash = version.map { ($0 &* 1_000_003 &+ UInt64(cols)) &* 1_000_003 &+ UInt64(count) }
         el.layout.displayMode = .flex
         el.layout.direction = .column
         el.layout.wrap = false
@@ -279,9 +363,11 @@ extension Runtime {
     internal func virtualGridNeedsRetry(listPath: String, laidOutWidth: Float?) -> Bool {
         guard let width = laidOutWidth, var list = virtualLists[listPath], list.axis.isGrid else { return false }
         let cols = list.axis.gridColumns(forWidth: width)
-        list.axis.gridMeasuredWidth = cols != list.axis.gridCols ? width : nil
+        let retry = cols != list.axis.gridCols
+            || (list.axis.gridRows.isActive && abs(width - list.axis.gridAvailableWidth) > 0.5)
+        list.axis.gridMeasuredWidth = retry ? width : nil
         virtualLists[listPath] = list
-        return cols != list.axis.gridCols
+        return retry
     }
 
     /// `reveal_row_x`'s fallback for an item of a horizontal list not mounted yet: it stands where
@@ -291,6 +377,7 @@ extension Runtime {
         for node in flatNodes {
             guard let list = virtualLists[node.path], list.axis.horizontal,
                   Self.inScrollRevealScope(scope, path: node.path),
+                  Self.inScrollRevealScope(scope, path: list.scrollPath),
                   let index = Self.virtualRevealRow(key, in: list.rowPlaces, path: node.path),
                   index < list.lastKeys.count,
                   let vIdx = nodeByPath[list.scrollPath] else { continue }
@@ -313,6 +400,8 @@ extension Runtime {
     /// regroup its tiles, so the relayout falls back to a full commit (`windows_move`).
     internal static func virtualGridReflows(_ list: RuntimeVirtualListState, listIdx: Int?, nodes: [FlatNode]) -> Bool {
         guard list.axis.isGrid, let listIdx, listIdx < nodes.count else { return false }
-        return list.axis.gridColumns(forWidth: nodes[listIdx].targetRect.width) != list.axis.gridCols
+        let width = nodes[listIdx].targetRect.width
+        return list.axis.gridColumns(forWidth: width) != list.axis.gridCols
+            || (list.axis.gridRows.isActive && abs(width - list.axis.gridAvailableWidth) > 0.5)
     }
 }

@@ -16,6 +16,14 @@ struct CyclePaint {
     /// millisecond. Only a previously recorded decorative frame may use this slack.
     static let displayTolerance = 0.0005
 
+    /// A display tick just before the wake may service it. Never consume
+    /// a full intervening hardware tick or advance the same sample twice.
+    static func due(_ deadline: Double?, since previous: Double, at wall: Double) -> Bool {
+        guard let deadline else { return false }
+        let slack = min(0.005, max(0, deadline - previous) * 0.25)
+        return deadline - wall <= slack
+    }
+
     struct Slot {
         let node: NodeId
         var element: Int
@@ -27,6 +35,7 @@ struct CyclePaint {
         var opacityScale: Float
         var paintScale: Float
         let curve: Cycle
+        var patch: CyclePatch?
     }
 
     struct RotationSlot {
@@ -44,6 +53,7 @@ struct CyclePaint {
         let node: NodeId
         var index: Int
         let icon: SVGIcon
+        let inline: InlineIconPlayback?
         let pixelSize: Int
         let drawnSize: Float?
         let origin: SIMD2<Float>
@@ -54,8 +64,9 @@ struct CyclePaint {
 
     struct SlideSlot {
         let windowNode: NodeId
-        let counterNode: NodeId
+        let counterNode: NodeId?
         var instances: Range<Int>
+        let patch: SlidePatch
     }
 
     private(set) var serial: UInt64 = 0
@@ -64,10 +75,14 @@ struct CyclePaint {
     private(set) var rotations: [RotationSlot] = []
     private(set) var iconSlots: [IconSlot] = []
     private(set) var slides: [SlideSlot] = []
+    var caretPulse: CaretPulseSlot?
     private(set) var openSlideIndex: Int? = nil
     private(set) var mixed: Bool = false
+    private(set) var retainedConflict: Bool = false
     private(set) var missed: String? = nil
     private(set) var interval: Double?
+
+    mutating func bumpPaint() { serial &+= 1 }
 
     mutating func begin(generation: Int = 0) {
         serial &+= 1
@@ -76,10 +91,73 @@ struct CyclePaint {
         rotations.removeAll(keepingCapacity: true)
         iconSlots.removeAll(keepingCapacity: true)
         slides.removeAll(keepingCapacity: true)
+        caretPulse = nil
         openSlideIndex = nil
         mixed = false
+        retainedConflict = false
         missed = nil
         interval = nil
+    }
+
+    mutating func recordInterval(_ value: Double) {
+        interval = min(interval ?? value, value)
+    }
+
+    mutating func shiftForDotInsertion(at index: Int, count: Int) {
+        _ = caretPulse?.remap { $0 >= index ? $0 + count : $0 }
+        for i in slots.indices where slots[i].index >= index { slots[i].index += count }
+        for i in rotations.indices where rotations[i].index >= index { rotations[i].index += count }
+        for i in iconSlots.indices where iconSlots[i].index >= index { iconSlots[i].index += count }
+        for i in slides.indices {
+            let range = slides[i].instances
+            let lo = range.lowerBound >= index ? range.lowerBound + count : range.lowerBound
+            let hi = range.upperBound > index ? range.upperBound + count : range.upperBound
+            slides[i].instances = lo..<max(lo, hi)
+        }
+    }
+
+    mutating func applyRetainedExtraction(_ extraction: RetainedExtraction, shifts: CompositeShifts) {
+        func moved(_ i: Int) -> Int? {
+            extraction.position(i).map { Int(clamping: shifts.offsetFor(UInt32(clamping: $0))) }
+        }
+        if caretPulse?.remap(moved) == false {
+            caretPulse = nil
+            markRetainedConflict()
+            return
+        }
+        for i in slots.indices {
+            guard let j = moved(slots[i].index) else { markRetainedConflict(); return }
+            if let span = slots[i].patch?.length, span > 1,
+               moved(slots[i].index + span - 1) != j + span - 1 {
+                markRetainedConflict()
+                return
+            }
+            slots[i].index = j
+        }
+        for i in rotations.indices {
+            guard let j = moved(rotations[i].index) else { markRetainedConflict(); return }
+            rotations[i].index = j
+        }
+        for i in iconSlots.indices {
+            guard let j = moved(iconSlots[i].index) else { markRetainedConflict(); return }
+            iconSlots[i].index = j
+        }
+        for i in slides.indices {
+            let range = slides[i].instances
+            guard let lo = moved(range.lowerBound), let hi = moved(range.upperBound), hi - lo == range.count
+            else { markRetainedConflict(); return }
+            slides[i].instances = lo..<hi
+        }
+    }
+
+    mutating func markRetainedConflict() {
+        retainedConflict = true
+        mixed = true
+    }
+
+    mutating func recomposited(shifted: Bool) {
+        serial &+= 1
+        if shifted { markRetainedConflict() }
     }
 
     mutating func otherDeadline() {
@@ -100,7 +178,8 @@ struct CyclePaint {
         scale: Float = 1.0,
         opacityScale: Float = 1.0,
         curve: Cycle,
-        interval: Double
+        interval: Double?,
+        patch: CyclePatch? = nil
     ) {
         slots.append(Slot(
             node: node,
@@ -112,9 +191,12 @@ struct CyclePaint {
             scale: scale,
             opacityScale: opacityScale,
             paintScale: scale,
-            curve: curve
+            curve: curve,
+            patch: patch
         ))
-        self.interval = min(self.interval ?? interval, interval)
+        // Display-rate cycles still need a patch slot. Only stepped
+        // cycles request a timer deadline from the host.
+        if let interval { recordInterval(interval) }
     }
 
     mutating func recordRotation(
@@ -141,6 +223,7 @@ struct CyclePaint {
         node: NodeId,
         index: Int,
         icon: SVGIcon,
+        inline: InlineIconPlayback? = nil,
         pixelSize: Int,
         drawnSize: Float?,
         origin: SIMD2<Float>,
@@ -152,6 +235,7 @@ struct CyclePaint {
             node: node,
             index: index,
             icon: icon,
+            inline: inline,
             pixelSize: pixelSize,
             drawnSize: drawnSize,
             origin: origin,
@@ -161,11 +245,15 @@ struct CyclePaint {
         ))
     }
 
-    mutating func recordSlide(windowNode: NodeId, counterNode: NodeId, instances: Range<Int>, open: Bool = false) {
-        if open {
-            openSlideIndex = slides.count
-        }
-        slides.append(SlideSlot(windowNode: windowNode, counterNode: counterNode, instances: instances))
+    var openSlide: SlidePatch? { openSlideIndex.map { slides[$0].patch } }
+
+    var recordedLoopCount: Int {
+        slides.reduce(slots.count + rotations.count) { $0 + ($1.counterNode == nil ? 1 : 2) }
+    }
+
+    mutating func recordSlide(windowNode: NodeId, counterNode: NodeId?, start: Int, patch: SlidePatch) {
+        openSlideIndex = slides.count
+        slides.append(SlideSlot(windowNode: windowNode, counterNode: counterNode, instances: start..<start, patch: patch))
     }
 
     mutating func closeOpenSlide(endIndex: Int) {
@@ -189,6 +277,7 @@ struct CyclePaint {
         if let lastIdx = iconSlots.indices.last, iconSlots[lastIdx].index == start + 1 {
             iconSlots[lastIdx].index = start
         }
+        if caretPulse?.fold(start: start, opacity: opacity) == false { caretPulse = nil }
         for k in slides.indices {
             var lo = slides[k].instances.lowerBound
             var hi = slides[k].instances.upperBound
@@ -205,6 +294,9 @@ struct CyclePaint {
     }
 
     mutating func restoreTreeOrder(_ treeIndex: [Int]) {
+        if let node = caretPulse?.node, treeIndex.indices.contains(node) {
+            caretPulse?.node = treeIndex[node]
+        }
         for i in slots.indices where slots[i].element < treeIndex.count {
             slots[i].element = treeIndex[slots[i].element]
         }
@@ -220,7 +312,7 @@ extension El {
             !autofocus && !focusGroup && a11yHelp == nil && opacity == 1 &&
             borderWidth == 0 && shadows.isEmpty && blur == 0 && backdropBlur == 0 &&
             !isolatedLayer && rotate == 0 && plainText == nil && richSpans == nil &&
-            shapes.isEmpty && iconPayload == nil && pixelsPayload == nil && surfacePayload == nil &&
+            shapes.isEmpty && _cold?.shapeBuilder == nil && dotCycleSpec == nil && iconPayload == nil && pixelsPayload == nil && surfacePayload == nil &&
             imagePayload == nil && terminalGridPayload == nil && gradient == nil &&
             liveText == nil && liveBindings.isEmpty && hoverBg == nil && pressBg == nil &&
             pressColor == nil && pressScaleFactor == nil && focusFillColor == nil &&
@@ -234,21 +326,43 @@ extension Runtime {
     public func cyclePaintInfo() -> (paint: UInt64, indices: [UInt32]) {
         var out: [UInt32] = []
         out.reserveCapacity(cyclePaint.slots.count + cyclePaint.rotations.count + cyclePaint.iconSlots.count)
-        for s in cyclePaint.slots { out.append(UInt32(s.index)) }
+        for slot in cyclePaint.slots {
+            for i in 0..<(slot.patch?.updates ?? 1) { out.append(UInt32(slot.index + i)) }
+        }
         for r in cyclePaint.rotations { out.append(UInt32(r.index)) }
         for ic in cyclePaint.iconSlots { out.append(UInt32(ic.index)) }
+        cyclePaint.caretPulse?.appendIndices(to: &out)
+        for slot in dotPaint.slots {
+            for index in slot.span { out.append(UInt32(index)) }
+        }
         out.sort()
         return (cyclePaint.serial, out)
     }
 
     /// Loop-only step (`RuntimeCore::loop_step`, commits `45cbf2fb9`, `7940c8375`, `cbe95190f`,
     /// `09ca21f22`, `2162e1b0a`): patches recorded opacity-cycle, rotation-icon, and animated-SVG
-    /// icon instances in `frame` by advancing `dt` seconds without running view, layout, or paint.
+    /// icon instances, eligible opacity tracks, live bindings and rigid scrolls in `frame` by advancing
+    /// `dt` seconds without running view, layout, or paint.
     /// Returns the ascending deduplicated patched instance indices, or a typed `LoopStepRefusal`.
     public func loopStep(frame: inout RenderFrame, dt: Double, serial: UInt64? = nil, commit: Int? = nil) -> Result<[UInt32], LoopStepRefusal> {
+        loopCheck?.begin()
+        return stepLoopSlots(frame: &frame, dt: dt, serial: serial, commit: commit, quiet: false)
+    }
+
+    /// A normal frame already advanced time, sent input, and sampled tracks.
+    /// Share slot validation and instance mutation without doing that work twice.
+    func patchQuietLoops(frame: inout RenderFrame, serial: UInt64) -> Result<[UInt32], LoopStepRefusal> {
+        stepLoopSlots(frame: &frame, dt: 0, serial: serial, commit: nil, quiet: true)
+    }
+
+    private func stepLoopSlots(frame: inout RenderFrame, dt: Double, serial: UInt64?, commit: Int?,
+                               quiet: Bool) -> Result<[UInt32], LoopStepRefusal> {
+        let dirtyShapes = hasDirtyShapeForMode()
         guard dt.isFinite, dt >= 0 else {
             return .failure(LoopStepRefusal("late"))
         }
+        if hasCappedReveal { return .failure(LoopStepRefusal("a reveal")) }
+        if hasBusyRetainedLayers || cyclePaint.retainedConflict { return .failure(LoopStepRefusal("retained present")) }
         let targetNow = currentTime + dt
         if let serial, cyclePaint.serial != serial {
             return .failure(LoopStepRefusal("other motion or a commit"))
@@ -259,18 +373,30 @@ extension Runtime {
         guard cyclePaint.generation == viewCommitCount, !cyclePaint.mixed else {
             return .failure(LoopStepRefusal("other motion or a commit"))
         }
-        guard liveVisible, !reducedMotion, cxSettings.viewTimeScale > 0, !isTracing, traceChannels == nil,
-              rewindRecorder == nil, !RasterCheck.enabled else {
+        // Held tracks have no slots. Under reduced motion a step must
+        // have a running loop and must not advance an animated icon.
+        let running = cyclePaint.recordedLoopCount > 0 || dotPaint.waking > 0
+        guard liveVisible, cxSettings.viewTimeScale > 0, !isTracing, traceChannels == nil,
+              !RasterCheck.enabled else {
             return .failure(LoopStepRefusal("not live"))
         }
-        // Any build-started motion track still running requires an ordinary paint (`2162e1b0a`).
-        if scene.store.running {
-            return .failure(LoopStepRefusal("motion: a track"))
-        }
-        if liveStore.isAnimating {
-            return .failure(LoopStepRefusal("motion: a live value"))
-        }
-        let nonLoopSources = animSources & ~(AnimSource.loop | AnimSource.iconAnim)
+        let scaledNow = quiet ? lastScaledAnimNow : cxSettings.scaledTime(at: targetNow)
+        guard targetNow.isFinite, scaledNow.isFinite else { return .failure(LoopStepRefusal("late")) }
+        let scrollSteps: [ScrollStep]
+        let opacityPlan: OpacityPlan
+        if quiet {
+            scrollSteps = []
+            opacityPlan = OpacityPlan()
+        } else { do {
+            scrollSteps = try planScrollSteps(in: frame, wall: targetNow, at: scaledNow)
+            opacityPlan = try planOpacitySteps(in: frame, wall: targetNow, scaled: scaledNow)
+        } catch { return .failure(error) } }
+        var allowed = AnimSource.loop | AnimSource.iconAnim
+        if cyclePaint.caretPulse != nil { allowed |= AnimSource.caretPulse }
+        if !scrollSteps.isEmpty { allowed |= AnimSource.scroll }
+        if opacityPlan.scene { allowed |= AnimSource.tracks }
+        if opacityPlan.live { allowed |= AnimSource.live }
+        let nonLoopSources = animSources & ~allowed
         if nonLoopSources != 0 {
             let otherReasons: [(UInt32, String)] = [
                 (AnimSource.tracks, "motion: a track"),
@@ -284,12 +410,16 @@ extension Runtime {
                 (AnimSource.video, "motion: video"),
                 (AnimSource.textFill, "motion: text fill"),
                 (AnimSource.shaderClock, "motion: a shader clock"),
+                (AnimSource.caretPulse, "motion: a pulsing caret"),
             ]
             let why: String = otherReasons.first(where: { (nonLoopSources & $0.0) != 0 }).map { $0.1 } ?? "motion: unknown"
             return .failure(LoopStepRefusal(why))
         }
         let nonLoopResting = !(isAnimating && animSources == 0)
-            && !isStale
+            && !isStale && !hasPendingHiddenWork && !hasPendingActions
+            && !hasPendingAfterPresented && !hasAfterPresentedAnswers
+            && !hasPendingFrameCaptures && !hasPendingSubtreeCaptures && !hasCaptureAnswers
+            && !hasPendingGpuResourceReads && windowEffects.pendingOpacity == nil
             && !forceInitialSettle
             && pendingWindowFrame == nil
             && hoverDelays.isEmpty
@@ -298,39 +428,69 @@ extension Runtime {
             && kitHooks.pressRepeat.nextWakeDeadline(after: currentTime) == nil
             && !filesHeld
             && !hasPendingInput
-            && !livePending
-            && surfaces.isEmpty
-            && !(wakeDeadlines.first.map { $0 <= currentTime } ?? false)
+            && (!livePending || (opacityPlan.tween && !liveLane.waker.isVisiblePending))
+            && !hasPullVideoSurface
+            && !(pollWakeDeadline().map { $0 <= currentTime } ?? false)
             && !hasOtherPaintDeadline
-        if !nonLoopResting {
+        if !quiet && !nonLoopResting {
             return .failure(LoopStepRefusal("other motion or a commit"))
         }
-        if let pollDue = pollWakeDeadline(), pollDue <= targetNow {
+        if !quiet, let pollDue = pollWakeDeadline(), pollDue <= targetNow {
             return .failure(LoopStepRefusal("timer due"))
         }
-        if timerWake.isAsked || polledChange || virtualFill.resuming(at: targetNow) {
+        if !quiet, timerWake.isAsked || polledChange || virtualFill.resuming(at: targetNow)
+            || windowedItems.fill.resuming(at: targetNow) {
             return .failure(LoopStepRefusal("a list filling"))
         }
-        if let otherWake = nextWakeDeadline(after: currentTime, includePaint: true, includeLoops: false),
+        if !quiet, let otherWake = nextWakeDeadline(after: currentTime, includePaint: true, includeLoops: false),
            otherWake <= targetNow {
             return .failure(LoopStepRefusal("other motion or a commit"))
         }
 
-        let hasCycles = !cyclePaint.slots.isEmpty
         let hasRotations = !cyclePaint.rotations.isEmpty
         let hasIcons = !cyclePaint.iconSlots.isEmpty
-        let hasLoops = !loopRuntime.tracks.isEmpty
-        guard hasLoops || hasIcons else {
+        let hasLoops = visibleLoopCount != 0
+        guard dotPaint.waking == dotPaint.slots.count else {
+            return .failure(LoopStepRefusal("a dot cycle paint didn't record"))
+        }
+        guard hasLoops || hasIcons || cyclePaint.caretPulse != nil || !dotPaint.slots.isEmpty ||
+              !opacityPlan.updates.isEmpty || !scrollSteps.isEmpty else {
             return .failure(LoopStepRefusal("no loop"))
         }
 
-        let recordedLoopCount = cyclePaint.slots.count + cyclePaint.rotations.count + 2 * cyclePaint.slides.count
-        if recordedLoopCount != loopRuntime.tracks.count {
+        let recordedLoopCount = cyclePaint.recordedLoopCount
+        if recordedLoopCount != visibleLoopCount {
             return .failure(LoopStepRefusal(loopRefusalReason()))
+        }
+        if reducedMotion && (!running || hasIcons) {
+            return .failure(LoopStepRefusal("not live"))
+        }
+
+        if loopCheck != nil {
+            // Headless capture asks directly, bypassing the host's due and
+            // large-gap checks. Keep the explicit Swift stepping API intact.
+            let maxGap = FrameClock.maxGap + (isAnimating ? 0 : cyclePaint.interval ?? 0)
+            if (isAnimating || !hasIcons) && dt > maxGap {
+                return .failure(LoopStepRefusal("late"))
+            }
+            if !isAnimating && !CyclePaint.due(activePaintedLoopWake, since: currentTime, at: targetNow) {
+                return .failure(LoopStepRefusal("no loop due"))
+            }
         }
 
         // Verify recorded slots still match `frame.instances` (`slots_hold`).
+        for slot in dotPaint.slots where !slot.holds(frame.instances) {
+            return .failure(LoopStepRefusal("a slot moved"))
+        }
         for slot in cyclePaint.slots {
+            if let patch = slot.patch {
+                if let reason = patch.reason { return .failure(LoopStepRefusal(reason)) }
+                guard patch.holds(frame.instances, at: slot.index),
+                      patch.reports.allSatisfy({ reportedPath(at: $0.element) == $0.path }) else {
+                    return .failure(LoopStepRefusal("a slot moved"))
+                }
+                continue
+            }
             guard frame.instances.indices.contains(slot.index),
                   frame.instances[slot.index].rect == slot.rect,
                   frame.instances[slot.index].params.y == KIND_RECT,
@@ -352,19 +512,37 @@ extension Runtime {
                   frame.instances[slot.index].params.y == KIND_GLYPH else {
                 return .failure(LoopStepRefusal("a slot moved"))
             }
+            let controls = iconAnimControls(nodeId: slot.node, inline: slot.inline)
             guard textSystem.iconAnimSlotsReady(
                 slot.icon,
                 pixelSize: slot.pixelSize,
                 drawnSize: slot.drawnSize,
                 mirrored: slot.mirrored,
-                scopeID: slot.node.rawValue
+                strokeScale: slot.inline == nil ? mountedNode(slot.node)?.el.iconStrokeScaleValue ?? 1 : 1,
+                rate: controls?.rate ?? .iconDefault,
+                playback: controls?.playback ?? .auto,
+                scopeID: slot.inline?.scope(slot.node) ?? slot.node.rawValue
             ) else {
                 return .failure(LoopStepRefusal("an animated icon needs an atlas slot"))
             }
         }
 
-        let scaledNow = cxSettings.scaledTime(at: targetNow)
+        if let rewind = rewindRecorder {
+            guard rewind.canRecordUnchanged(writerID: runtimeId, viewport: viewport) else {
+                return .failure(LoopStepRefusal("rewind: needs sync"))
+            }
+            guard !rewindHasInexactSlide else { return .failure(LoopStepRefusal("rewind: slide")) }
+            if !rewind.isPaused && rewindHasInexactCycle {
+                return .failure(LoopStepRefusal("rewind: keyed cycle"))
+            }
+        }
         let scaledDelta = scaledNow - lastScaledAnimNow
+        let slideSteps: [SlideStep]
+        let pulseFill: SIMD4<Float>?
+        do {
+            slideSteps = try planSlideSteps(in: frame, delta: scaledDelta)
+            pulseFill = try planCaretPulse(in: frame, wall: targetNow)
+        } catch { return .failure(error) }
 
         // Pre-sample rotation tracks so a stopped rotation refuses before mutating `frame`.
         var sampledTurns: [Float] = []
@@ -382,29 +560,137 @@ extension Runtime {
             }
         }
 
-        currentTime = targetNow
-        lastScaledAnimNow = scaledNow
-        scene.setTime(scaledNow)
+        guard holdsSplicedShapes(frame) else {
+            return .failure(LoopStepRefusal("versioned shape changed"))
+        }
+        let shapePatches: [PreparedShapePatch]
+        do {
+            shapePatches = dirtyShapes ? try planLoopShapeSplices(in: frame) : []
+        } catch { return .failure(error) }
+
+        if let loopCheck {
+            // Patch a value copy before changing any runtime state. The
+            // ordinary paint will use the same two clocks and compare once.
+            var prediction = frame
+            var ignored: [UInt32] = []
+            applyOpacitySteps(opacityPlan, at: scaledNow, frame: &prediction, patched: &ignored, predicting: true)
+            applyScrollSteps(scrollSteps, frame: &prediction, patched: &ignored, predicting: true)
+            applySlideSteps(slideSteps, frame: &prediction, patched: &ignored, predicting: true)
+            applyLoopSamples(wall: targetNow, scaled: scaledNow, turns: sampledTurns,
+                             frame: &prediction, patched: &ignored, predicting: true)
+            if let pulseFill { cyclePaint.caretPulse?.apply(pulseFill, to: &prediction.instances) }
+            applyLoopShapeSplices(shapePatches, frame: &prediction, patched: &ignored, predicting: true)
+            loopCheck.prediction = .init(wall: targetNow, animation: scaledNow, instances: prediction.instances)
+            return .failure(LoopStepRefusal("checked against an ordinary frame"))
+        }
+
+        // Drop our old value copy before the first mutation so the common
+        // in-place path keeps its instance buffer across animation ticks.
+        if let state = versionedShapeState, state.cycleSerial == cyclePaint.serial {
+            state.output = nil
+        }
+        if !quiet {
+            if idlePaint.cycleSerial != nil { idlePaint.invalidate() }
+            currentTime = targetNow
+            lastScaledAnimNow = scaledNow
+            scene.setTime(scaledNow)
+        }
+        var stream = frame.instanceStream
+        stream?.proof = nil
+        frame.instanceStream = nil
+        uploadPrefixTracker.invalidate()
         var patched: [UInt32] = []
         patched.reserveCapacity(cyclePaint.slots.count + cyclePaint.rotations.count + cyclePaint.iconSlots.count)
 
+        // Translations and opacity tracks share one scene sample.
+        if !scrollSteps.isEmpty { advanceScrollSteps(scrollSteps, at: scaledNow) }
+        if !quiet { advanceSlideSteps(slideSteps) }
+        if !quiet, opacityPlan.scene || !scrollSteps.isEmpty || !slideSteps.isEmpty {
+            lastFrameOutput?.changed = []
+            lastFrameOutput = scene.frameForRendering(at: scaledNow)
+        }
+        applyOpacitySteps(opacityPlan, at: scaledNow, frame: &frame, patched: &patched)
+        applyScrollSteps(scrollSteps, frame: &frame, patched: &patched)
+        applySlideSteps(slideSteps, frame: &frame, patched: &patched)
+
+        applyLoopSamples(wall: targetNow, scaled: scaledNow, turns: sampledTurns,
+                         frame: &frame, patched: &patched, predicting: false)
+
+        if let pulseFill { applyCaretPulse(pulseFill, wall: targetNow, frame: &frame, patched: &patched) }
+        applyLoopShapeSplices(shapePatches, frame: &frame, patched: &patched)
+        if quiet && !shapePatches.isEmpty {
+            // Keep the slot identities but retire geometry cached for the
+            // preceding paint. A shape can enter an existing dirty region.
+            let previous = cyclePaint.serial
+            cyclePaint.bumpPaint()
+            if paintCommands?.serial == previous { paintCommands?.serial = cyclePaint.serial }
+            versionedShapeState?.cycleSerial = cyclePaint.serial
+        }
+        patched.sort()
+        var unique: [UInt32] = []
+        unique.reserveCapacity(patched.count)
+        for idx in patched where unique.last != idx {
+            unique.append(idx)
+        }
+        if unique.first == 0 {
+            frame.clearColor = nativeClear(frame.instances.first, width: frame.width, height: frame.height,
+                                           publishing: true)
+        }
+        if !quiet && rewindRecorder != nil { recordRewindSlots(opacityPlan, at: targetNow) }
+        uploadPrefixTracker.finishPatch(&frame, base: stream, indices: unique, strict: paintKeepStrict)
+        if let bridge = presentBridge, bridge.hasBaseStream {
+            guard bridge.syncBaseInstancesFromComposited(frame.instances, patched: unique) else {
+                return .failure(LoopStepRefusal("retained draw changed"))
+            }
+            retainedFrame = frame
+        }
+        if let state = versionedShapeState, state.cycleSerial == cyclePaint.serial {
+            state.output = frame
+            state.clear = clearColor
+        }
+        return .success(unique)
+    }
+
+    /// Patch the same command fields for real and checked steps. A forecast
+    /// can fill the alternate glyph tile like ordinary paint, but leaves
+    /// inspection data, playback clocks and wake deadlines untouched.
+    private func applyLoopSamples(wall targetNow: Double, scaled scaledNow: Double, turns sampledTurns: [Float],
+                                  frame: inout RenderFrame, patched: inout [UInt32], predicting: Bool) {
         // 1. Sample opacity-cycle slots
-        if hasCycles {
+        if !dotPaint.slots.isEmpty {
+            for i in dotPaint.slots.indices {
+                var slot = dotPaint.slots[i]
+                guard !slot.matchesSample(at: targetNow, reducedMotion: reducedMotion) else { continue }
+                slot.apply(at: targetNow, reducedMotion: reducedMotion, instances: &frame.instances)
+                if !predicting { dotPaint.slots[i] = slot }
+                for index in slot.span { patched.append(UInt32(index)) }
+            }
+        }
+        if !cyclePaint.slots.isEmpty {
             for slot in cyclePaint.slots {
                 let v = slot.curve.sample(at: targetNow)
+                if let patch = slot.patch {
+                    patch.apply(v, at: slot.index, in: &frame.instances)
+                    if !predicting {
+                        applyCycleReports(patch, at: v)
+                        for i in 0..<patch.updates { patched.append(UInt32(slot.index + i)) }
+                    }
+                    continue
+                }
                 let a = slot.ink.w * v * slot.scale
                 frame.instances[slot.index].fill = SIMD4(slot.ink.x * a, slot.ink.y * a, slot.ink.z * a, a)
                 frame.instances[slot.index].params.w = v * slot.scale
+                if predicting { continue }
                 updateReportedOpacity(v * slot.opacityScale, at: slot.element)
                 hitGeometryByPath[slot.path]?.opacity = v * slot.opacityScale
                 kitHooks.unseenPresence.updateCycleOpacity(slot.node, opacity: v * slot.opacityScale)
                 patched.append(UInt32(slot.index))
             }
-            invalidateNativeMotionElements()
+            if !predicting { invalidateNativeMotionElements() }
         }
 
         // 2. Sample rotation icon slots (`45cbf2fb9`)
-        if hasRotations {
+        if !cyclePaint.rotations.isEmpty {
             for (slot, turn) in zip(cyclePaint.rotations, sampledTurns) {
                 frame.instances[slot.index].params.x = turn
                 patched.append(UInt32(slot.index))
@@ -413,33 +699,47 @@ extension Runtime {
 
         // 3. Sample animated SVG icon slots beside loops (`7940c8375`)
         var iconWakeWall: Double? = nil
-        if hasIcons {
+        if !cyclePaint.iconSlots.isEmpty {
             var nextWakeScaled: Double? = nil
             var anyLive = false
+            var anyMoving = false
             var anyChanged = false
             let pageW = Float(textSystem.glyphAtlas.pagePixelSize.x)
             let pageH = Float(textSystem.glyphAtlas.pagePixelSize.y)
             for slot in cyclePaint.iconSlots {
-                let mountT = textSystem.iconAnimIsFinite(slot.icon)
-                    ? iconMountTime(node: slot.node, icon: slot.icon, fallback: scaledNow)
-                    : 0.0
+                let controls = iconAnimControls(nodeId: slot.node, inline: slot.inline)
+                let mountT: Double
+                let playback: IconPlaybackInput
+                if let controls {
+                    guard let clip = textSystem.iconAnimClipInfo(slot.icon) else { continue }
+                    (mountT, playback) = iconPlaybackSample(
+                        IconPlaybackClockKey(node: slot.node, icon: slot.icon, inline: slot.inline), playback: controls.playback,
+                        duration: clip.duration, indefinite: clip.isIndefinite, at: scaledNow, advance: !predicting)
+                } else {
+                    mountT = textSystem.iconAnimIsFinite(slot.icon)
+                        ? iconMountTime(node: slot.node, icon: slot.icon, fallback: scaledNow)
+                        : 0.0
+                    playback = .auto
+                }
                 guard let anim = textSystem.animatedIconQuadInPlace(
                     slot.icon,
                     pixelSize: slot.pixelSize,
                     drawnSize: slot.drawnSize,
                     origin: slot.origin,
                     mirrored: slot.mirrored,
+                    strokeScale: slot.inline == nil ? mountedNode(slot.node)?.el.iconStrokeScaleValue ?? 1 : 1,
+                    rate: controls?.rate ?? .iconDefault,
                     at: scaledNow,
                     mountTime: mountT,
-                    scopeID: slot.node.rawValue
+                    playback: playback,
+                    scopeID: slot.inline?.scope(slot.node) ?? slot.node.rawValue
                 ) else {
                     continue
                 }
                 switch anim.state {
                 case .moving:
                     anyLive = true
-                    let w = scaledNow + 1.0 / 30.0
-                    nextWakeScaled = nextWakeScaled.map { min($0, w) } ?? w
+                    anyMoving = true
                 case .waitingUntil(let wakeAt):
                     anyLive = true
                     nextWakeScaled = nextWakeScaled.map { min($0, wakeAt) } ?? wakeAt
@@ -468,7 +768,13 @@ extension Runtime {
                     patched.append(UInt32(slot.index))
                 }
             }
+            if predicting { return }
             animatedIconsShown = anyLive
+            animatedIconsActive = anyMoving && cxSettings.viewTimeScale > 0
+            iconAnimWake = nextWakeScaled
+            animSources &= ~AnimSource.iconAnim
+            if animatedIconsActive { animSources |= AnimSource.iconAnim }
+            isAnimating = animSources != 0
             if let wakeAt = nextWakeScaled {
                 iconWakeWall = targetNow + max(0.0, wakeAt - scaledNow) / Double(cxSettings.viewTimeScale)
             }
@@ -477,29 +783,38 @@ extension Runtime {
                 frame.glyphs = glyphAtlas.bases[0]
                 frame.glyphPages = glyphAtlas.bases.count > 1 ? glyphAtlas.bases : []
                 frame.glyphGeneration = glyphAtlas.generation
-                frame.glyphPageRevisions = glyphAtlas.revisions
-                frame.rawGlyphPageRevisions = glyphAtlas.rawRevisions
-                frame.glyphPagePatches = glyphAtlas.patches
-                frame.rawGlyphPagePatches = glyphAtlas.rawPatches
+                frame.publishGlyphReceipts(glyphAtlas, atlas: textSystem.glyphAtlas)
             }
         }
 
+        guard !predicting else { return }
         // Rearm earliest loop wake across cycle interval and animated icons
         let cycleWakeWall = cyclePaint.interval.map { targetNow + $0 }
         activePaintedLoopWake = [cycleWakeWall, iconWakeWall].compactMap { $0 }.min()
+    }
 
-        patched.sort()
-        var unique: [UInt32] = []
-        unique.reserveCapacity(patched.count)
-        for idx in patched where unique.last != idx {
-            unique.append(idx)
+    internal var rewindCanRecordUnchanged: Bool {
+        guard let rewind = rewindRecorder else { return true }
+        return rewind.canRecordUnchanged(writerID: runtimeId, viewport: viewport)
+            && !rewindHasInexactSlide && (rewind.isPaused || !rewindHasInexactCycle)
+    }
+
+    private var visibleLoopCount: Int {
+        if let commands = paintCommands, commands.serial == cyclePaint.serial {
+            return commands.visibleLoops.count
         }
-        return .success(unique)
+        if !reducedMotion { return loopRuntime.tracks.count }
+        return loopRuntime.tracks.reduce(into: 0) { count, item in
+            if !item.value.heldStill(at: scene.store.nodeTime(item.key), reducedMotion: true) { count += 1 }
+        }
     }
 
     private func loopRefusalReason() -> String {
         if let missed = cyclePaint.missed { return missed }
-        for (nid, _) in loopRuntime.tracks {
+        for (nid, track) in loopRuntime.tracks {
+            if track.heldStill(at: scene.store.nodeTime(nid), reducedMotion: reducedMotion) { continue }
+            if let commands = paintCommands, commands.serial == cyclePaint.serial,
+               !commands.visibleLoops.contains(nid) { continue }
             if cyclePaint.slots.contains(where: { $0.node == nid })
                 || cyclePaint.rotations.contains(where: { $0.node == nid })
                 || cyclePaint.slides.contains(where: { $0.windowNode == nid || $0.counterNode == nid }) {
@@ -509,8 +824,12 @@ extension Runtime {
             let n = flatNodes[i]
             switch n.el.loopingSpec?.kind {
             case .opacityCycle:
+                if n.el.blur != 0 || n.el.rotate != 0 || n.el.hasLayerAffine ||
+                    n.el.runtimeExtra(RenderExtrasKey.cacheEnabled) as? Bool == true {
+                    return "a cycle in a layer"
+                }
                 if !n.el.isA11yHidden { return "a cycle screen readers see" }
-                if !n.el.children.isEmpty { return "a cycle with children" }
+                if n.el.elLayerOpacity != 1 || n.el.elPaintAlpha != 1 { return "a cycle that fades itself" }
                 if n.el.hasAuthoredHandlers || n.el.focusable || n.el.isHit { return "a cycle that takes input" }
                 return "a cycle paint didn't record"
             case .rotation, .rotationPaced:
@@ -525,19 +844,65 @@ extension Runtime {
         return "a loop it can't draw"
     }
 
+    /// Hosts retain only frames whose scheduled work might be serviced in
+    /// place. Each tick rechecks the current input, clocks, and all slots.
+    func canKeepCycleFrame(_ frame: borrowing RenderFrame) -> Bool {
+        let hasMotion = activePaintedLoopWake != nil || (isAnimating &&
+            (activePaintedLoopsAnimating || animatedIconsActive || cyclePaint.caretPulse != nil || paintCommands?.opacity.isEmpty == false || paintCommands?.scrolls.isEmpty == false))
+        guard hasMotion, !hasOtherPaintDeadline, !cyclePaint.mixed, !textSystem.glyphAtlas.missedThisFrame,
+              !isTracing, rewindCanRecordUnchanged, hostDotCycles.isEmpty,
+              !hasBusyRetainedLayers, !cyclePaint.retainedConflict,
+              cyclePaint.recordedLoopCount == visibleLoopCount,
+              !cyclePaint.slots.contains(where: { $0.patch?.reason != nil }),
+              frame.elidedLayers.isEmpty, !frame.surfaces.contains(where: { $0.surface.videoAttachment != nil }),
+              frame.materials.isEmpty,
+              frame.elementShaders.isEmpty, frame.filters.isEmpty,
+              frame.instanceStream != nil else { return false }
+        return true
+    }
+
     func paintCycleTick(frame: inout RenderFrame, serial: UInt64, commit: Int, at now: Double) -> Bool {
-        let clear = clearColor.simd4(srgb: srgbBlend)
-        guard frame.srgbBlend == srgbBlend,
-              frame.clearColor == SIMD4(clear.x * clear.w, clear.y * clear.w, clear.z * clear.w, clear.w),
-              let due = activePaintedLoopWake, due - now <= CyclePaint.displayTolerance, now.isFinite,
-              !hasOtherPaintDeadline else {
+        paintCycleTick(frame: &frame, serial: serial, commit: commit, at: now, allowLateWallCycles: false)
+    }
+
+    /// During browser suspension, purely decorative opacity cycles can miss
+    /// multiple display intervals. Each such sample depends only on absolute
+    /// wall time. Never jump a scaled clock, a paused view or mixed motion.
+    private var canResumeWallCycles: Bool {
+        guard liveVisible, !isAnimating, !reducedMotion, cxSettings.viewTimeScale == 1,
+              activePaintedLoopWake != nil, !cyclePaint.slots.isEmpty, dotPaint.slots.isEmpty,
+              cyclePaint.slots.count == visibleLoopCount else { return false }
+        return cyclePaint.slots.allSatisfy { scene.store.nodeTimeScale($0.node) == 1 }
+    }
+
+    func paintCycleTick(frame: inout RenderFrame, serial: UInt64, commit: Int, at now: Double,
+                        allowLateWallCycles: Bool) -> Bool {
+        let scale = max(pixelScale, 0.5)
+        let vp = SIMD2((viewport.x * scale).bitPattern, (viewport.y * scale).bitPattern)
+        guard canKeepCycleFrame(frame), let stream = frame.instanceStream,
+              stream.paint == paintCount, stream.scaleBits == scale.bitPattern, stream.viewportBits == vp,
+              stream.textEmitKey == textSystem.emitKey(), stream.glyphResets == textSystem.glyphAtlas.resets,
+              allShownPixelsCurrent, !textSystem.asyncFallbacksReady,
+              frame.srgbBlend == srgbBlend,
+              frame.clearColor == clearColorFor([Float(frame.width), Float(frame.height)]),
+              now.isFinite, now >= currentTime,
+              (!isAnimating && !cyclePaint.iconSlots.isEmpty) ||
+                  now - currentTime <= FrameClock.maxGap + (isAnimating ? 0 : cyclePaint.interval ?? 0) ||
+                  (allowLateWallCycles && canResumeWallCycles),
+              CyclePaint.due(activePaintedLoopWake, since: currentTime, at: now) ||
+                  (isAnimating && (activePaintedLoopsAnimating || animatedIconsActive || cyclePaint.caretPulse != nil || paintCommands?.opacity.isEmpty == false || paintCommands?.scrolls.isEmpty == false)) else {
             return false
         }
         let dt = max(0.0, now - currentTime)
-        if case .success = loopStep(frame: &frame, dt: dt, serial: serial, commit: commit) {
+        switch loopStep(frame: &frame, dt: dt, serial: serial, commit: commit) {
+        case .success(let written):
+            LiveFrameLog.current?.frame?.looped = written.count
+            frameHadCommitted = false
             return true
+        case .failure(let refusal):
+            LiveFrameLog.current?.frame?.loopWhy = refusal.reason
+            return false
         }
-        return false
     }
 }
 
@@ -555,14 +920,29 @@ internal extension Runtime {
             let due = currentTime + delay
             activePaintedLoopWake = min(activePaintedLoopWake ?? due, due)
         }
+        if track.held(reducedMotion) {
+            if scale > 0 && !track.heldStill(at: nodeTime, reducedMotion: reducedMotion) {
+                activePaintedLoopsAnimating = true
+            }
+            return
+        }
         if track.isActive(at: nodeTime) {
-            if let interval = track.frameInterval() {
+            if scale > 0, let remaining = track.dwellRemaining(at: nodeTime) {
+                cyclePaint.otherDeadline()
+                wake(after: remaining / scale)
+            } else if let interval = track.frameInterval() {
+                if scale <= 0 {
+                    // Only opacity cycles continue on the wall clock.
+                    guard case .opacityCycle = track.spec.kind else { return }
+                }
+                cyclePaint.recordInterval(interval)
                 wake(after: interval)
             } else if scale > 0 {
                 activePaintedLoopsAnimating = true
             }
         }
         if scale > 0, let start = track.pendingStart(at: nodeTime) {
+            cyclePaint.otherDeadline()
             wake(after: max(0, start - nodeTime) / scale)
         }
     }
@@ -581,7 +961,7 @@ internal extension Runtime {
             let parentId = prevNodes[prevParentIdx].nodeId
             guard let liveParent = newPass.node(parentId),
                   !liveParent.el.hasInstantChanges,
-                  liveParent.el.childExitTransition != nil else {
+                  liveParent.el.hasChildExitOverride else {
                 continue
             }
             out.append((prevNode.nodeId, liveParent.el))
@@ -609,7 +989,10 @@ internal extension Runtime {
             specs: specs,
             times: times,
             startFor: { elSliceRenderState.loopCatchUp.loopStart(id: $0, scene: scene) },
-            sceneContains: { scene.contains($0) },
+            // A hidden node is still mounted, so its loop cools and keeps its
+            // clock. An exit snapshot can outlive its children in the scene.
+            // It must not lend its old phase to a newly mounted subtree.
+            sceneContains: { nodeIndexById[$0] != nil && scene.contains($0) },
             reducedMotion: reducedMotion,
             cut: cut
         )
@@ -646,7 +1029,7 @@ internal extension Runtime {
     /// True when any non-sleeping loop needs frame advances (`isAnimating`).
     func hasActiveMotionLoops(at appNow: Double) -> Bool {
         _ = appNow
-        if reducedMotion || !liveVisible {
+        if !liveVisible {
             return false
         }
         return activePaintedLoopsAnimating
@@ -654,7 +1037,7 @@ internal extension Runtime {
 
     /// Earliest wall-clock deadline needed by any active painted `Cycle` frame interval OR delayed `LoopTrack`.
     func nextLoopWakeDeadline(after now: Double) -> Double? {
-        if reducedMotion || !liveVisible {
+        if !liveVisible {
             return nil
         }
         guard let wake = activePaintedLoopWake, wake > now else { return nil }

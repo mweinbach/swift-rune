@@ -4,7 +4,7 @@
 #include <string.h>
 
 enum {
-    timer_sets = 3, query_count = RuneGLTimerMaxIntervals + 1,
+    max_sets = 4, query_count = RuneGLTimerMaxIntervals + 1,
     gl_extensions = 0x1F03, gl_num_extensions = 0x821D, gl_timestamp = 0x8E28,
     gl_time_elapsed = 0x88BF, gl_disjoint = 0x8FBB, gl_counter_bits = 0x8864,
     gl_current_query = 0x8865, gl_result = 0x8866, gl_available = 0x8867
@@ -28,7 +28,8 @@ struct RuneGLTimer {
     void (RUNE_GL_CALL *EndQuery)(GLenum);
     void (RUNE_GL_CALL *GetQueryObjectuiv)(GLuint, GLenum, GLuint *);
     void (RUNE_GL_CALL *GetQueryObjectui64v)(GLuint, GLenum, uint64_t *);
-    Sample samples[timer_sets];
+    Sample samples[max_sets];
+    int sets, intervals;
     int head, pending, active, es, elapsed, counter_bits;
 };
 
@@ -43,13 +44,15 @@ static int has_disjoint_timer(const RuneGLTimer *timer) {
 }
 
 static Sample *recording(RuneGLTimer *timer) {
-    return &timer->samples[(timer->head + timer->pending) % timer_sets];
+    return &timer->samples[(timer->head + timer->pending) % timer->sets];
 }
 
-RuneGLTimer *rune_gl_timer_open(RuneGLResolve resolve) {
+static RuneGLTimer *open_timer(RuneGLResolve resolve, int sets, int intervals) {
     if (!resolve) return NULL;
     RuneGLTimer *timer = calloc(1, sizeof(*timer));
     if (!timer) return NULL;
+    timer->sets = sets;
+    timer->intervals = intervals;
 #define LOOKUP(field, name) do { \
         void *address = resolve(name); \
         if (!address) goto unsupported; \
@@ -91,9 +94,9 @@ RuneGLTimer *rune_gl_timer_open(RuneGLResolve resolve) {
         GLint stale = 0;
         timer->GetIntegerv(gl_disjoint, &stale);
     }
-    for (int i = 0; i < timer_sets; ++i) {
-        timer->GenQueries(query_count, timer->samples[i].queries);
-        if (!timer->samples[i].queries[query_count - 1]) {
+    for (int i = 0; i < timer->sets; ++i) {
+        timer->GenQueries(intervals + 1, timer->samples[i].queries);
+        if (!timer->samples[i].queries[intervals]) {
             rune_gl_timer_close(timer);
             return NULL;
         }
@@ -104,8 +107,16 @@ unsupported:
     return NULL;
 }
 
+RuneGLTimer *rune_gl_timer_open(RuneGLResolve resolve) {
+    return open_timer(resolve, 3, RuneGLTimerMaxIntervals);
+}
+
+RuneGLTimer *rune_gl_frame_timer_open(RuneGLResolve resolve) {
+    return open_timer(resolve, max_sets, 1);
+}
+
 int rune_gl_timer_begin(RuneGLTimer *timer) {
-    if (!timer || timer->active || timer->pending == timer_sets) return 0;
+    if (!timer || timer->active || timer->pending == timer->sets) return 0;
     Sample *sample = recording(timer);
     sample->count = 0;
     if (timer->elapsed) {
@@ -123,7 +134,7 @@ int rune_gl_timer_begin(RuneGLTimer *timer) {
 int rune_gl_timer_mark(RuneGLTimer *timer, uint32_t label) {
     if (!timer || !timer->active) return 0;
     Sample *sample = recording(timer);
-    if (sample->count == RuneGLTimerMaxIntervals) {
+    if (sample->count == timer->intervals) {
         rune_gl_timer_cancel(timer);
         return 0;
     }
@@ -153,13 +164,14 @@ void rune_gl_timer_end(RuneGLTimer *timer) {
 void rune_gl_timer_close(RuneGLTimer *timer) {
     if (!timer) return;
     rune_gl_timer_cancel(timer);
-    for (int i = 0; i < timer_sets; ++i) timer->DeleteQueries(query_count, timer->samples[i].queries);
+    for (int i = 0; i < timer->sets; ++i) timer->DeleteQueries(timer->intervals + 1, timer->samples[i].queries);
     free(timer);
 }
 
 void rune_gl_timer_abandon(RuneGLTimer *timer) { free(timer); }
 
-int rune_gl_timer_read(RuneGLTimer *timer, int wait, RuneGLTimerInterval *out, int capacity) {
+static int read_intervals(RuneGLTimer *timer, int wait, RuneGLTimerInterval *out, int capacity,
+                          uint64_t *begin_ns, uint64_t *end_ns) {
     if (!timer || !timer->pending) return 0;
     Sample *sample = &timer->samples[timer->head];
     if (!out || capacity < sample->count) return -1;
@@ -182,6 +194,8 @@ int rune_gl_timer_read(RuneGLTimer *timer, int wait, RuneGLTimerInterval *out, i
     }
     uint64_t previous = 0;
     if (!timer->elapsed) timer->GetQueryObjectui64v(sample->queries[0], gl_result, &previous);
+    if (begin_ns) *begin_ns = previous;
+    if (end_ns) *end_ns = last_value;
     const uint64_t mask = UINT64_MAX >> (64 - timer->counter_bits);
     int valid = 1;
     for (int i = 0; i < sample->count; ++i) {
@@ -197,7 +211,17 @@ int rune_gl_timer_read(RuneGLTimer *timer, int wait, RuneGLTimerInterval *out, i
         out[i].milliseconds = (double)nanos / 1000000.0;
         previous = value;
     }
-    timer->head = (timer->head + 1) % timer_sets;
+    timer->head = (timer->head + 1) % timer->sets;
     --timer->pending;
     return valid ? sample->count : -1;
+}
+
+int rune_gl_timer_read(RuneGLTimer *timer, int wait, RuneGLTimerInterval *out, int capacity) {
+    return read_intervals(timer, wait, out, capacity, NULL, NULL);
+}
+
+int rune_gl_timer_read_ticks(RuneGLTimer *timer, uint64_t *begin_ns, uint64_t *end_ns) {
+    RuneGLTimerInterval interval;
+    if (!timer || timer->intervals != 1 || !begin_ns || !end_ns) return 0;
+    return read_intervals(timer, 1, &interval, 1, begin_ns, end_ns) == 1;
 }

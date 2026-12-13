@@ -7,23 +7,31 @@ extension NativeSurfaceVideoFrame {
     /// Returns immutable, tightly packed source planes in their original encoding.
     internal func bytePlanes() throws -> [Data] {
         switch source {
+        #if os(WASI)
+        case .webVideo, .webExternal:
+            // This is a DOM element identifier, with pixels owned by the page until GPU import.
+            throw NativeSurfaceError.importFailed("Browser video frames require a web texture import")
+        #endif
         case .bytes(let bytes):
             guard size == (bytes.width, bytes.height), format == bytes.format else {
                 throw NativeSurfaceError.importFailed("byte surface size or format differs from its frame")
             }
             return bytes.planes
+        #if os(Android) && canImport(CRuneGL)
+        case .hardwareBuffer:
+            throw NativeSurfaceError.importFailed("AHardwareBuffer needs an Android EGL image importer")
+        #endif
         case .dmabuf(let buf):
-            defer { buf.notifyReleased() }
-            guard size == buf.size, format == .bgra else {
+            guard size == buf.size, format == buf.format else {
                 throw NativeSurfaceError.importFailed("dmabuf surface size or format differs from its frame")
             }
-            return [try buf.readLinearBGRA()]
+            return try buf.readLinearPlanes()
         #if os(Windows)
         case .shared(let frame):
-            guard size == (frame.texture.width, frame.texture.height), format == .bgra else {
+            guard size == frame.texture.size, format == frame.texture.format else {
                 throw NativeSurfaceError.importFailed("shared surface size or format differs from its frame")
             }
-            return [try frame.bytes()]
+            return try frame.bytePlanes()
         #if canImport(CRuneMedia)
         case .decoded(let picture):
             guard size == (picture.width, picture.height), format == picture.format else {
@@ -34,8 +42,9 @@ extension NativeSurfaceVideoFrame {
         #endif
         #if canImport(CoreVideo) && canImport(IOSurface) && canImport(Metal)
         case .pixelBuffer(let source):
+            try source.producerFence?.requireReadyForCPU()
             let buffer = source.cvBuffer
-            let planar = format == .nv12Video || format == .nv12Full
+            let planar = format.isBiplanar
             guard size == source.size, format == (try source.surfaceFormat()),
                   CVPixelBufferGetPlaneCount(buffer) == (planar ? 2 : 0) else {
                 throw NativeSurfaceError.importFailed("CoreVideo surface size or format differs from its frame")
@@ -51,7 +60,7 @@ extension NativeSurfaceVideoFrame {
                 let ptr = planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, index) : CVPixelBufferGetBaseAddress(buffer)
                 guard let ptr else { throw NativeSurfaceError.importFailed("CoreVideo surface plane is unavailable") }
                 let stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, index) : CVPixelBufferGetBytesPerRow(buffer)
-                let rowBytes = Int(size.0) * (planar ? 1 : 4)
+                let rowBytes = Int(size.0) * format.rowBytesPerPixel
                 let height = Int(size.1) / (index == 0 ? 1 : 2)
                 let rows = planar ? CVPixelBufferGetHeightOfPlane(buffer, index) : CVPixelBufferGetHeight(buffer)
                 guard rowBytes <= stride, height <= rows else {
@@ -78,9 +87,22 @@ internal struct SurfacePlaneSampler: Sendable {
         let width: Int
         let height: Int
         let channels: Int
+        let wordSamples: Bool
 
         func texel(x: Int, y: Int) -> SIMD4<Float> {
-            let index = data.startIndex + (y * width + x) * channels
+            let component = (y * width + x) * channels
+            if wordSamples {
+                let i = data.startIndex + component * 2
+                func word(_ offset: Int) -> UInt32 {
+                    UInt32(data[i + offset]) | (UInt32(data[i + offset + 1]) << 8)
+                }
+                if channels == 4 {
+                    return SIMD4(unpackSurfaceF16(word(0)), unpackSurfaceF16(word(2)),
+                                 unpackSurfaceF16(word(4)), unpackSurfaceF16(word(6)))
+                }
+                return SIMD4(Float(word(0)), channels == 2 ? Float(word(2)) : 0, 0, 1)
+            }
+            let index = data.startIndex + component
             let r = Float(data[index])
             if channels == 1 { return SIMD4(r, 0, 0, 255) }
             let g = Float(data[index + 1])
@@ -107,63 +129,97 @@ internal struct SurfacePlaneSampler: Sendable {
     }
 
     private let first: Plane
+    private let retainedFrame: (any VideoFrameHandle)?
+    private let crop: CropRect
     private let chroma: Plane?
     private let format: SurfacePixelFormat
-    private let matrix: SurfaceMatrix
-    private let transfer: SurfaceTransfer
+    private let color: SurfaceColorInfo
+    private let hdr: SIMD4<Float>
     private let srgbBlend: Bool
     private let filter: ImageFilter
 
-    init(frame: NativeSurfaceVideoFrame, srgbBlend: Bool, filter: ImageFilter = .linear) throws {
+    init(frame: NativeSurfaceVideoFrame, srgbBlend: Bool, filter: ImageFilter = .linear,
+         edrHeadroom: Float = 1) throws {
+        retainedFrame = frame.handle
+        crop = frame.crop
         let planes = try frame.bytePlanes()
         let width = Int(frame.size.0), height = Int(frame.size.1)
-        let planar = frame.format == .nv12Video || frame.format == .nv12Full
-        first = Plane(data: planes[0], width: width, height: height, channels: planar ? 1 : 4)
-        chroma = planar ? Plane(data: planes[1], width: width / 2, height: height / 2, channels: 2) : nil
+        let expected = try frame.format.planeByteSizes(width: frame.size.0, height: frame.size.1)
+        guard planes.map(\.count) == expected else {
+            throw NativeSurfaceError.importFailed("source plane sizes differ from the frame format")
+        }
+        let planar = frame.format.isBiplanar
+        let words = frame.format.isP010 || frame.format == .rgba16Float
+        first = Plane(data: planes[0], width: width, height: height, channels: planar ? 1 : 4, wordSamples: words)
+        chroma = planar ? Plane(data: planes[1], width: width / 2, height: height / 2,
+                                channels: 2, wordSamples: words) : nil
         format = frame.format
-        matrix = frame.color.matrix
-        transfer = frame.color.transfer
+        color = frame.color
+        hdr = SurfaceHDR.uniform(transfer: color.transfer, peakNits: frame.hdrPeakNits,
+                                 headroom: srgbBlend ? 1 : edrHeadroom)
         self.srgbBlend = srgbBlend
         self.filter = filter
     }
 
-    private func convert(_ primary: SIMD4<Float>, chroma: SIMD4<Float>?) -> SIMD4<Float> {
+    /// External textures skip transfer conversion for a packed RGB view
+    /// and apply the descriptor's matrices for biplanar imports.
+    func sampleExternal(_ uv: SIMD2<Float>, linear: Bool, descriptor: ExternalTextureDescriptor) -> SIMD4<Float> {
+        let pixel = linear ? first.bilinear(uv) : first.nearest(uv)
         if let chroma {
-            let raw = ByteFrame.nv12Sample(y: primary.x, cb: chroma.x, cr: chroma.y, fullRange: format == .nv12Full,
-                                           matrix: matrix, transfer: .linear)
-            return SIMD4(ByteFrame.convertTransfer(raw.x, transfer: transfer, srgbBlend: srgbBlend),
-                         ByteFrame.convertTransfer(raw.y, transfer: transfer, srgbBlend: srgbBlend),
-                         ByteFrame.convertTransfer(raw.z, transfer: transfer, srgbBlend: srgbBlend),
-                         1.0)
+            let pair = linear ? chroma.bilinear(uv) : chroma.nearest(uv)
+            let divisor: Float = format.isP010 ? 65_535 : 255
+            return SIMD4(descriptor.convertYCbCr(SIMD3(pixel.x, pair.x, pair.y) / divisor), 1)
         }
-        let alpha = primary.w / 255
-        let red = format == .bgra ? primary.z : primary.x
-        let blue = format == .bgra ? primary.x : primary.z
-        return SIMD4(ByteFrame.convertTransfer(red / 255, transfer: transfer, srgbBlend: srgbBlend) * alpha,
-                     ByteFrame.convertTransfer(primary.y / 255, transfer: transfer, srgbBlend: srgbBlend) * alpha,
-                     ByteFrame.convertTransfer(blue / 255, transfer: transfer, srgbBlend: srgbBlend) * alpha, alpha)
+        if format == .rgba16Float { return pixel }
+        let rgba = format == .bgra ? SIMD4(pixel.z, pixel.y, pixel.x, pixel.w) : pixel
+        return rgba / 255
     }
 
-    /// Coordinates and display size are in buffer orientation, after applying the frame rotation and mirror.
+    private func convert(_ primary: SIMD4<Float>, chroma: SIMD4<Float>?) -> SIMD4<Float> {
+        let raw: SIMD3<Float>
+        let alpha: Float
+        if let chroma {
+            raw = color.ycbcr(y: primary.x, cb: chroma.x, cr: chroma.y, format: format)
+            alpha = 1
+        } else {
+            let scale: Float = format == .rgba16Float ? 1 : 255
+            alpha = primary.w / scale
+            let red = format == .bgra ? primary.z : primary.x
+            let blue = format == .bgra ? primary.x : primary.z
+            raw = SIMD3(red, primary.y, blue) / scale
+        }
+        return SIMD4(color.convert(raw, hdr: hdr, srgbBlend: srgbBlend) * alpha, alpha)
+    }
+
     func sample(bufferPixel: SIMD2<Float>, displaySize: SIMD2<Float>, exact: Bool) -> SIMD4<Float> {
         guard bufferPixel.x.isFinite, bufferPixel.y.isFinite, displaySize.x.isFinite, displaySize.y.isFinite else { return .zero }
         if exact {
-            let x = Int(min(max(bufferPixel.x, 0), Float(first.width - 1)))
-            let y = Int(min(max(bufferPixel.y, 0), Float(first.height - 1)))
+            let x = Int(min(max(bufferPixel.x, 0), Float(crop.width - 1))) + Int(crop.x)
+            let y = Int(min(max(bufferPixel.y, 0), Float(crop.height - 1))) + Int(crop.y)
             return convert(first.texel(x: x, y: y), chroma: chroma?.texel(x: x / 2, y: y / 2))
         }
         let divisor = SIMD2(max(1, displaySize.x), max(1, displaySize.y))
         let uv = bufferPixel / divisor
-        if filter == .nearest {
-            return convert(first.nearest(uv), chroma: chroma?.nearest(uv))
+        let size = SIMD2(Float(crop.width), Float(crop.height))
+        let origin = SIMD2(Float(crop.x), Float(crop.y))
+        let coded = SIMD2(Float(first.width), Float(first.height))
+        func mapped(_ point: SIMD2<Float>) -> SIMD2<Float> {
+            guard origin != .zero || size != coded else { return point }
+            let pos = point * size
+            return (origin + SIMD2(min(max(pos.x, 0.5), size.x - 0.5),
+                                    min(max(pos.y, 0.5), size.y - 0.5))) / coded
         }
-        let tapsX = Int(min(8, max(1, (Float(first.width) / divisor.x).rounded(.up))))
-        let tapsY = Int(min(8, max(1, (Float(first.height) / divisor.y).rounded(.up))))
+        if filter == .nearest {
+            let coord = mapped(uv)
+            return convert(first.nearest(coord), chroma: chroma?.nearest(coord))
+        }
+        let tapsX = Int(min(8, max(1, (size.x / divisor.x).rounded(.up))))
+        let tapsY = Int(min(8, max(1, (size.y / divisor.y).rounded(.up))))
         var sum = SIMD4<Float>.zero
         for y in 0..<tapsY {
             for x in 0..<tapsX {
                 let offset = SIMD2((Float(x) + 0.5) / Float(tapsX) - 0.5, (Float(y) + 0.5) / Float(tapsY) - 0.5)
-                let coord = uv + offset / divisor
+                let coord = mapped(uv + offset / divisor)
                 sum += convert(first.bilinear(coord), chroma: chroma?.bilinear(coord))
             }
         }

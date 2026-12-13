@@ -286,7 +286,7 @@ struct Sync3355KitDateTimeValueTests {
         #expect(KitIcons.chevronRightThin.paths == ["M6.5 5L9.5 8L6.5 11"])
         #expect(KitIcons.chevronsLeft.paths == ["M8.5 5L5.5 8L8.5 11M11.5 5L8.5 8L11.5 11"])
         #expect(KitIcons.chevronsRight.paths == ["M4.5 5L7.5 8L4.5 11M7.5 5L10.5 8L7.5 11"])
-        // Upstream keeps these out of the 32-glyph proof list.
-        #expect(KitIcons.allBuiltIn.count == 32)
+        // Upstream keeps these out of the 35-glyph proof list.
+        #expect(KitIcons.allBuiltIn.count == 35)
     }
 }

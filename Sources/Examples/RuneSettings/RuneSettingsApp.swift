@@ -221,7 +221,7 @@ public func settingsView(_ s: SettingsState, _ cx: inout Cx<SettingsState>) -> E
 
     var window: El<SettingsState> = col()
         .key("window")
-        .role(.region)
+        .role(.window)
         .bg(windowBg)
         .wFull()
         .hFull()
@@ -652,10 +652,9 @@ private func segmented(_ p: SettingsPaint, current: ColorScheme) -> El<SettingsS
         segs = segs.child(
             El<SettingsState>()
                 .key(name)
-                .role(.tab)
+                .role("segment")
                 .label(name)
                 .checked(isSelected)
-                .selected(isSelected ? "true" : "false")
                 .focusable(true)
                 .size(seg, h - 2 * pad)
                 .center()
@@ -676,7 +675,7 @@ private func segmented(_ p: SettingsPaint, current: ColorScheme) -> El<SettingsS
 
     return el()
         .key("segmented")
-        .role(.group)
+        .role("segmented")
         .size(w, h)
         .p(pad)
         .rounded(Tok.Radius.md)
@@ -893,10 +892,9 @@ private func backdropRow(
         segs = segs.child(
             El<SettingsState>()
                 .key("backdrop-\(name)")
-                .role(.tab)
+                .role("segment")
                 .label("Backdrop \(name)")
                 .checked(selected)
-                .selected(selected ? "true" : "false")
                 .focusable(true)
                 .size(seg, h - 2.0 * pad)
                 .center()
@@ -918,7 +916,7 @@ private func backdropRow(
 
     let switcher: El<SettingsState> = el()
         .key("backdrop-segmented")
-        .role(.group)
+        .role("segmented")
         .size(w, h)
         .p(pad)
         .rounded(Tok.Radius.md)

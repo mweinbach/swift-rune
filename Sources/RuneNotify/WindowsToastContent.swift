@@ -86,7 +86,26 @@ enum WindowsToastContent {
         return scheme.lowercased()
     }
 
-    static func xml(_ notification: Notification, scheme: String?, background: Bool) -> String {
+    /// Group keys are namespaced so an authored "rune" remains distinct
+    /// from the default group used by notifications without a grouping key.
+    static func group(for name: String?) -> String {
+        guard let name, !name.isEmpty else { return "rune" }
+        // WinRT counts UTF-16 units. Use the same bound as our toast tags,
+        // including supplementary characters and embedded NUL handling.
+        if name.utf16.count > maxTagLength - 2 || name.utf8.contains(0) {
+            return "g:" + hex64(rustDefaultHash(name))
+        }
+        return "g:" + name
+    }
+
+    static func groupFromToast(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw != "rune" else { return nil }
+        let name = raw.hasPrefix("g:") ? String(raw.dropFirst(2)) : raw
+        return name.isEmpty ? nil : name
+    }
+
+    static func xml(_ notification: Notification, scheme: String?, background: Bool,
+                    avatarURI: String? = nil, imageURI: String? = nil) -> String {
         let userInfo = notification.info.filter { $0.0 != identifierKey && $0.0 != RuneNotifyConstants.actionKey }
         let info = [(identifierKey, notification.id)] + userInfo
         var attributes = "launch=\"\(escape(query(info)))\""
@@ -94,9 +113,18 @@ enum WindowsToastContent {
             let url = "\(scheme)://notification/\(percent(notification.id))?\(query(userInfo))"
             attributes = "activationType=\"protocol\" launch=\"\(escape(url))\""
         }
+        if notification.urgency == .timeSensitive || notification.urgency == .critical {
+            attributes = "scenario=\"urgent\" " + attributes
+        }
         var result = "<toast \(attributes)><visual><binding template=\"ToastGeneric\">"
         for text in [notification.title, notification.subtitle, notification.body].compactMap({ $0 }) where !text.isEmpty {
             result += "<text>\(escape(text))</text>"
+        }
+        if let avatarURI {
+            result += "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"\(escape(avatarURI))\"/>"
+        }
+        if let imageURI {
+            result += "<image placement=\"hero\" src=\"\(escape(imageURI))\"/>"
         }
         result += "</binding></visual>"
         var inputs = "", buttons = ""
@@ -116,7 +144,7 @@ enum WindowsToastContent {
             buttons += "<action content=\"\(escape(label))\" arguments=\"\(arguments)\" activationType=\"\(mode)\"\(hint)/>"
         }
         if !buttons.isEmpty { result += "<actions>\(inputs)\(buttons)</actions>" }
-        switch notification.sound {
+        switch notification.urgency == .passive ? .none : notification.sound {
         case .none: result += "<audio silent=\"true\"/>"
         case .default: break
         case .named(let sound): result += "<audio src=\"\(escape(sound))\"/>"

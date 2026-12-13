@@ -647,10 +647,12 @@ struct Wave4RuneExamplesTests {
         #expect(rt.element(byKey: "curves") != nil)
     }
 
-    @Test("rune-site-scenes: --only runtime renders valid PNG on Metal")
+    @Test("rune-site-scenes: --only runtime renders a valid GPU snapshot")
     func siteScenesRuntimeScene() throws {
+        #if canImport(Metal) || canImport(CRuneOffscreenGL)
         #if canImport(Metal)
         guard MTLCreateSystemDefaultDevice() != nil else { return }
+        #endif
         try withTempDir("rune-site-scenes-runtime") { dir in
             let outputs = try RuneSiteScenesApp.runCLI(arguments: ["--only", "runtime", "--out", dir.path])
             #expect(outputs.count == 1)

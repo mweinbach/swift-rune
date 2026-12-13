@@ -514,3 +514,18 @@ struct ExtendedDiagramsTests {
         #expect(abs(midY - beforeY) < abs(afterY - beforeY) - 1.0)
     }
 }
+
+extension ExtendedDiagramsTests {
+    @Test func autoTicksKeepTheirOriginalStepAndDecimalBoundsIncludeBothEnds() throws {
+        let series = XYChartSeries(kind: .line, name: "", values: [-0.1, 4.9])
+        let (bounds, ticks) = XYChartParser.scale(range: nil, series: [series])
+        #expect(bounds.0 == -1 && bounds.1 == 5)
+        #expect(ticks == [-1, 0, 1, 2, 3, 4, 5])
+        let (range, decimal) = XYChartParser.scale(range: (0.6, 1.4), series: [series])
+        #expect(range.0 == 0.6 && range.1 == 1.4)
+        let first = try #require(decimal.first)
+        let last = try #require(decimal.last)
+        #expect(abs(first - 0.6) < 0.00001)
+        #expect(abs(last - 1.4) < 0.00001)
+    }
+}

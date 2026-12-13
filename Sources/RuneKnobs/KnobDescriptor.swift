@@ -122,7 +122,9 @@ public struct Knob: Sendable, Hashable, Codable {
         self.labels = labels
         self.about = about
         self.hints = hints
-        self.kind = labels.isEmpty ? kind : .select
+        // A boolean uses Off/On for display and keyboard shortcuts while
+        // retaining its typed value and checkbox interaction.
+        self.kind = labels.isEmpty || kind == .bool ? kind : .select
     }
 
     // MARK: - Typed Factories

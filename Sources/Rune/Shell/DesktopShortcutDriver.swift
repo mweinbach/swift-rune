@@ -36,9 +36,12 @@ private func receiveDesktopModifierKey(_ context: UnsafeMutableRawPointer?, _ ke
 
 /// Runs on the shortcut service's owner thread. Native listeners deliver through
 /// the shared sink, which enqueues state changes on the owning window's turn.
-final class DesktopShortcutDriver: ShortcutPhaseBackendDriver {
+final class DesktopShortcutDriver: ShortcutPhaseBackendDriver, ShortcutBatchBackendDriver {
     private let manager: UnsafeMutableRawPointer
     private let receiver: DesktopShortcutReceiver
+    #if os(Linux)
+    private let portal: WaylandShortcutBindings?
+    #endif
     private let bind: (UnsafeMutableRawPointer?, UInt32, UInt8, UnsafePointer<CChar>?, UInt8) -> Int32
     private let unbind: (UnsafeMutableRawPointer?, UInt32) -> Int32
     private let setModifierSink: (UnsafeMutableRawPointer?, RuneHotkeyModifierSink?, UnsafeMutableRawPointer?) -> Int32
@@ -73,6 +76,18 @@ final class DesktopShortcutDriver: ShortcutPhaseBackendDriver {
         let receiver = DesktopShortcutReceiver(sink: sink, windows: windows)
         self.receiver = receiver
         var status = Int32(RUNE_HOTKEY_FAILED)
+        #if os(Linux)
+        let portal = wayland ? WaylandShortcutBindings(sink: sink) : nil
+        self.portal = portal
+        if let portal {
+            guard let manager = rune_portal_hotkeys_open_set(receivePortalShortcut,
+                Unmanaged.passUnretained(portal).toOpaque(), RuneAppIdentity.appId, &status) else {
+                throw Self.error(status, id: 0, accelerator: "")
+            }
+            self.manager = manager
+            return
+        }
+        #endif
         guard let manager = open(receiveDesktopShortcut, Unmanaged.passUnretained(receiver).toOpaque(), &status) else {
             throw Self.error(status, id: 0, accelerator: "")
         }
@@ -81,6 +96,13 @@ final class DesktopShortcutDriver: ShortcutPhaseBackendDriver {
 
     deinit {
         // close joins the listener before its borrowed Swift context can go away.
+        #if os(Linux)
+        if let portal {
+            portal.close(manager)
+            withExtendedLifetime(portal) { close(manager) }
+            return
+        }
+        #endif
         withExtendedLifetime(receiver) { close(manager) }
     }
 
@@ -89,9 +111,22 @@ final class DesktopShortcutDriver: ShortcutPhaseBackendDriver {
     }
 
     func register(id: UInt32, shortcut: ParsedShortcut, details: ShortcutDetails) -> Result<Void, ShortcutError> {
+        #if os(Linux)
+        if let portal {
+            return portal.register(manager, [.init(id: id, shortcut: shortcut, details: details)]).first
+                ?? .failure(.notRunning)
+        }
+        #endif
         let wantsRelease: UInt8 = details.wantsRelease ? 1 : 0
         let status = shortcut.keyName.withCString { bind(manager, id, shortcut.mods & 0x0f, $0, wantsRelease) }
         return status == RUNE_HOTKEY_OK ? .success(()) : .failure(Self.error(status, id: id, accelerator: shortcut.description))
+    }
+
+    func registerBatch(_ items: [ShortcutRegistration]) -> [Result<Void, ShortcutError>] {
+        #if os(Linux)
+        if let portal { return portal.register(manager, items) }
+        #endif
+        return items.map { register(id: $0.id, shortcut: $0.shortcut, details: $0.details) }
     }
 
     func registerDoublePress(id: UInt32, trigger: DoublePress, wantsRelease: Bool) -> Result<Void, ShortcutError> {
@@ -111,6 +146,9 @@ final class DesktopShortcutDriver: ShortcutPhaseBackendDriver {
     }
 
     func unregister(id: UInt32) -> Result<Void, ShortcutError> {
+        #if os(Linux)
+        if let portal { return portal.unregister(manager, id: id) }
+        #endif
         if receiver.doubleTaps.contains(id) {
             let result = receiver.doubleTaps.unregister(id)
             if receiver.doubleTaps.isEmpty && modifierSinkInstalled {
@@ -123,7 +161,7 @@ final class DesktopShortcutDriver: ShortcutPhaseBackendDriver {
         return status == RUNE_HOTKEY_OK ? .success(()) : .failure(Self.error(status, id: id, accelerator: ""))
     }
 
-    private static func error(_ status: Int32, id: UInt32, accelerator: String) -> ShortcutError {
+    static func error(_ status: Int32, id: UInt32, accelerator: String) -> ShortcutError {
         switch Int(status) {
         case RUNE_HOTKEY_CONFLICT: .alreadyInUse(owner: nil)
         case RUNE_HOTKEY_INVALID: .invalidAccelerator(accelerator)

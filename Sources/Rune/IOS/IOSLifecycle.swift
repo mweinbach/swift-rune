@@ -18,7 +18,18 @@ public enum IOSLifecycleNotification: Sendable, Equatable, Hashable, CaseIterabl
     case willTerminate
     case didReceiveMemoryWarning
     case reduceMotionChanged
+    case increasedContrastChanged
+    case reducedTransparencyChanged
     case contentSizeCategoryChanged
+    case boldTextChanged
+    case buttonShapesChanged
+    case differentiateWithoutColorChanged
+    case invertColorsChanged
+    case largeContentViewerEnabledChanged
+    case systemTimeZoneChanged
+    case currentLocaleChanged
+    case systemClockChanged
+    case significantTimeChanged
 }
 
 /// UIKit lifecycle notification names, Dynamic Type mapping and text-scale sanitizing.
@@ -33,7 +44,18 @@ public enum IOSLifecycle {
     public static let willTerminate = "UIApplicationWillTerminateNotification"
     public static let didReceiveMemoryWarning = "UIApplicationDidReceiveMemoryWarningNotification"
     public static let reduceMotionChanged = "UIAccessibilityReduceMotionStatusDidChangeNotification"
+    public static let increasedContrastChanged = "UIAccessibilityDarkerSystemColorsStatusDidChangeNotification"
+    public static let reducedTransparencyChanged = "UIAccessibilityReduceTransparencyStatusDidChangeNotification"
     public static let contentSizeCategoryChanged = "UIContentSizeCategoryDidChangeNotification"
+    public static let boldTextChanged = "UIAccessibilityBoldTextStatusDidChangeNotification"
+    public static let buttonShapesChanged = "UIAccessibilityButtonShapesEnabledStatusDidChangeNotification"
+    public static let differentiateWithoutColorChanged = "UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification"
+    public static let invertColorsChanged = "UIAccessibilityInvertColorsStatusDidChangeNotification"
+    public static let largeContentViewerEnabledChanged = "UILargeContentViewerInteractionEnabledStatusDidChangeNotification"
+    public static let systemTimeZoneChanged = "NSSystemTimeZoneDidChangeNotification"
+    public static let currentLocaleChanged = "NSCurrentLocaleDidChangeNotification"
+    public static let systemClockChanged = "NSSystemClockDidChangeNotification"
+    public static let significantTimeChanged = "UIApplicationSignificantTimeChangeNotification"
 
     /// All UIKit notification names observed by a live `RuneIOSView`, paired with their action.
     public static let observedNotifications: [(name: String, kind: IOSLifecycleNotification)] = [
@@ -44,7 +66,18 @@ public enum IOSLifecycle {
         (willTerminate, .willTerminate),
         (didReceiveMemoryWarning, .didReceiveMemoryWarning),
         (reduceMotionChanged, .reduceMotionChanged),
+        (increasedContrastChanged, .increasedContrastChanged),
+        (reducedTransparencyChanged, .reducedTransparencyChanged),
         (contentSizeCategoryChanged, .contentSizeCategoryChanged),
+        (boldTextChanged, .boldTextChanged),
+        (buttonShapesChanged, .buttonShapesChanged),
+        (differentiateWithoutColorChanged, .differentiateWithoutColorChanged),
+        (invertColorsChanged, .invertColorsChanged),
+        (largeContentViewerEnabledChanged, .largeContentViewerEnabledChanged),
+        (systemTimeZoneChanged, .systemTimeZoneChanged),
+        (currentLocaleChanged, .currentLocaleChanged),
+        (systemClockChanged, .systemClockChanged),
+        (significantTimeChanged, .significantTimeChanged),
     ]
 
     /// Decodes a UIKit `NSNotification.Name` raw string into an `IOSLifecycleNotification`.
@@ -137,32 +170,52 @@ public final class IOSEventPump<Event: IOSPumpEvent> {
     /// Dispatches `event` immediately if idle, or defers it to the active outer dispatch when
     /// called reentrantly.
     public func dispatch(_ event: Event, _ handle: (Event) -> Void) {
-        if destroyed || destroyQueued { return }
+        dispatchHandled(event) { handle($0); return true }
+    }
+
+    /// A rejected destroy has not torn down the host. Let the next safe
+    /// callback retry it rather than permanently latching a failed delivery.
+    public func dispatchHandled(_ event: Event, _ handle: (Event) -> Bool) {
+        guard !destroyed && !destroyQueued else { return }
         if active {
             if event.isDestroy { destroyQueued = true }
             deferred.append(event)
             return
         }
         active = true
+        defer { active = false }
+        run(event, handle)
+        drain(handle)
+    }
+
+    /// UIKit can detach or release a surface during a synchronous geometry
+    /// query. Finish the read before replaying callbacks, even if it throws.
+    public func guardRead<Value>(_ read: () throws -> Value, drain handle: (Event) -> Void) rethrows -> Value? {
+        guard !active, !destroyed, !destroyQueued else { return nil }
+        active = true
         defer {
+            drain { handle($0); return true }
             active = false
-            // Swift has no unwinding; this mirrors `ActiveGuard` clearing leftovers.
-            if !deferred.isEmpty {
-                deferred.removeAll()
-                destroyQueued = false
-            }
         }
-        func run(_ ev: Event) {
-            if destroyed { return }
-            if ev.isDestroy {
-                destroyed = true
-                destroyQueued = false
-            }
-            handle(ev)
+        return try read()
+    }
+
+    private func run(_ event: Event, _ handle: (Event) -> Bool) {
+        guard !destroyed else { return }
+        if event.isDestroy {
+            destroyed = true
+            destroyQueued = false
         }
-        run(event)
-        while !deferred.isEmpty {
-            run(deferred.removeFirst())
+        if !handle(event) && event.isDestroy { destroyed = false }
+    }
+
+    private func drain(_ handle: (Event) -> Bool) {
+        var index = 0
+        while index < deferred.count {
+            let next = deferred[index]
+            index += 1
+            run(next, handle)
         }
+        deferred.removeAll(keepingCapacity: true)
     }
 }

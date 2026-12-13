@@ -933,7 +933,7 @@ struct VirtualAndGrowthSlice2ParityTests {
         c2.passes = 0
         _ = fitWinRt.frame(at: 0.02 + 1.0 / 120.0)
         #expect(c2.passes == 1, "measured once from scroll maxH")
-        #expect(fitWinRt.virtualLists.values.first?.lastMountedRange == 0..<8)
+        #expect(fitWinRt.virtualLists.values.first?.lastMountedRange == 0..<6)
 
         // 3. a_first_showing_in_an_absolute_popover_estimates_from_its_own_max_h
         let c3 = Counters()
@@ -954,7 +954,7 @@ struct VirtualAndGrowthSlice2ParityTests {
         c3.passes = 0
         _ = popRt.frame(at: 0.02 + 1.0 / 120.0)
         #expect(c3.passes == 1, "measured once from popover maxH")
-        #expect(popRt.virtualLists.values.first?.lastMountedRange == 0..<8)
+        #expect(popRt.virtualLists.values.first?.lastMountedRange == 0..<6)
 
         // 4. a_first_showing_reveals_a_row_below_its_first_window
         let belowRt = Runtime<Bool>(state: false, viewport: Vec2(300, 500), pixelScale: 1.0) { show, _ in

@@ -322,7 +322,7 @@ struct FocusWhenShownParityTests {
         let rt = Self.runtime()
         Self.pollAsking(rt)
         rt.state.askOnPoll = true
-        _ = try #require(rt.restingWake(), "the runtime rests, so the poll runs alone")
+        try #require(rt.restingWake() != nil, "the runtime rests, so the poll runs alone")
         let plain = try #require(rt.elements().first { $0.key == "plain" })
         let p = Vec2(plain.rect[0] + plain.rect[2] / 2, plain.rect[1] + plain.rect[3] / 2)
         rt.pointerDown(at: p, at: 0.505)
@@ -340,7 +340,7 @@ struct FocusWhenShownParityTests {
         let rt = Self.runtime()
         Self.pollAsking(rt)
         rt.state.askOnPoll = true
-        _ = try #require(rt.restingWake())
+        try #require(rt.restingWake() != nil)
         let plain = try #require(rt.elements().first { $0.key == "plain" })
         let p = Vec2(plain.rect[0] + plain.rect[2] / 2, plain.rect[1] + plain.rect[3] / 2)
         rt.pointerDown(at: p, at: 0.505)
@@ -377,7 +377,7 @@ struct FocusWhenShownParityTests {
         let rt = Self.runtime()
         Self.pollAsking(rt)
         rt.state.askOnPoll = true
-        _ = try #require(rt.restingWake())
+        try #require(rt.restingWake() != nil)
         // Swift's `onClick` makes its element focusable, as `.focusable()` does upstream.
         let other = try #require(rt.elements().first { $0.key == "other" })
         let p = Vec2(other.rect[0] + other.rect[2] / 2, other.rect[1] + other.rect[3] / 2)

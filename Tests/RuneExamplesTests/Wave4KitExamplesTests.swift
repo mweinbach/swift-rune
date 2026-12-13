@@ -425,7 +425,7 @@ struct Wave4KitPlaygroundTests {
         func backdropLabel(active: WindowBackdrop, supported: Set<WindowBackdrop> = []) -> String? {
             var cx = Cx<SettingsState>(viewport: Vec2(620, 640), pixelScale: 1.0, systemDark: true)
             cx.envState.windowBackdrop = active
-            cx.envState.supportedBackdrops = supported
+            cx.envState.supportedBackdrops = WindowBackdropSupport(supported)
             let root = settingsView(s, &cx)
             return findEl(root, key: "backdrop-status")?.a11yLabel
         }
@@ -2602,15 +2602,18 @@ struct Wave4KitAppsTests {
         // `receiveFileDrop` evaluates `acceptsDrag` on "folder" (>2 files -> false) and notifies ancestor "strip".
         _ = rt.receiveFileDrop(.entered(three, at: folder), at: 1.0 / 60.0)
         _ = rt.frame(at: 1.0 / 60.0)
-        #expect(rt.sync2921.activeDropOperation == nil, "folder acceptsDrag rejects >2 files")
+        #expect(rt.state.folderRejected)
+        let initialPoint = try #require(rt.state.stripPoint)
         #expect(rt.state.stripOver)
         #expect(rt.state.dragging.count == 3)
 
         // Move across to "anything": strip stays hovered and "anything" becomes hovered.
         _ = rt.receiveFileDrop(.hovered(at: anything), at: 2.0 / 60.0)
         _ = rt.frame(at: 2.0 / 60.0)
+        #expect(!rt.state.folderRejected)
         #expect(rt.state.over == "anything")
         #expect(rt.state.stripOver)
+        #expect(rt.state.stripPoint != initialPoint)
         _ = rt.receiveFileDrop(.exited, at: 3.0 / 60.0)
         _ = rt.frame(at: 3.0 / 60.0)
         #expect(!rt.state.stripOver)
@@ -2624,7 +2627,11 @@ struct Wave4KitAppsTests {
 
         _ = rt.receiveFileDrop(.entered([DroppedFile(url: URL(fileURLWithPath: "one.txt"))], at: folder), at: 5.0 / 60.0)
         _ = rt.frame(at: 5.0 / 60.0)
-        #expect(rt.sync2921.activeDropOperation == nil, "read-only folder rejects drag")
+        #expect(rt.state.folderRejected)
+        rt.dropFiles([URL(fileURLWithPath: "one.txt")], at: folder, at: 6.0 / 60.0)
+        _ = rt.frame(at: 6.0 / 60.0)
+        #expect(rt.state.last == nil)
+        #expect(rt.state.rejectedMsg?.contains("read-only") == true)
     }
 
     @Test("drop-files::dropped_file_buttons_queue_open_and_reveal_requests_and_expose_a11y")

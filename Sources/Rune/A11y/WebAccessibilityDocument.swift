@@ -13,6 +13,7 @@ struct WebDocumentAccessibilityNode: Equatable, Sendable {
     var font: Font?
     var text: String?
     var inlineRange: Range<Int>?
+    var inlineHref = false
 
     struct Font: Equatable, Sendable {
         var family: String
@@ -41,6 +42,7 @@ struct WebDocumentAccessibilityNode: Equatable, Sendable {
         if let inlineRange {
             try fields.set(.inlineStart, inlineRange.lowerBound)
             try fields.set(.inlineEnd, inlineRange.upperBound)
+            if inlineHref { try fields.set(.inlineHref, true) }
         }
         if let scrollX, let contentWidth {
             try fields.set(.pageScrollX, scrollX)
@@ -91,7 +93,7 @@ struct WebAccessibilityDocument<State> {
         }
         let dy = Double(runtime.pageOffset)
         func visit(_ item: inout AccessibilityNode, inheritedX: Double, ownerBox: MotionRect? = nil) {
-            let index = item.runtimePath.flatMap { runtime.nodeByPath[$0] }
+            let index = item.runtimePath.flatMap(runtime.webMirrorIndex)
             var x = inheritedX
             var descendantX = x
             var metadata = item.webDocument ?? WebDocumentAccessibilityNode()
@@ -169,11 +171,11 @@ struct WebAccessibilityDocument<State> {
     /// HTML ranges address UTF-16 units after noncopyable UTF-8 ranges are removed. Split at link
     /// boundaries once so a paragraph with many links does not repeatedly scan its entire prefix.
     private func projectText(_ text: String, el: El<State>, path: String, item: inout AccessibilityNode) -> String {
-        let excluded = el.uncopiedRanges
+        let reader = AccessibilityTextProjection(text, element: el)
         let length = text.utf8.count
         let links = el.textLinks
         guard !links.isEmpty else {
-            return excluded.isEmpty ? text : CopyJoin.copySlice(in: text, range: 0..<length, uncopied: excluded)
+            return reader.text
         }
         let ranges = links.map { link in
             SelectionMath.floorCharBoundary(in: text, offset: link.byteRange.lowerBound)..<SelectionMath.floorCharBoundary(in: text, offset: link.byteRange.upperBound)
@@ -187,7 +189,7 @@ struct WebAccessibilityDocument<State> {
         var previous = 0, count = 0
         var printable = ""
         for bound in boundaries.sorted() where bound > previous {
-            let part = CopyJoin.copySlice(in: text, range: previous..<bound, uncopied: excluded)
+            let part = reader.slice(previous..<bound)
             printable += part
             count += part.utf16.count
             units[bound] = count
@@ -202,16 +204,24 @@ struct WebAccessibilityDocument<State> {
             guard let start = units[ranges[k].lowerBound], let end = units[ranges[k].upperBound], end > start else { continue }
             let focusable = el.focusable && !item.isDisabled
             var actions: [AccessibilityAction] = item.isDisabled ? [] : [.press]
+            if !item.isDisabled, let i = runtime.webMirrorIndex(path),
+               runtime.supportsLinkSecondary(runtime.flatNodes[i], link: link) {
+                actions.append(.showContextMenu)
+            }
             if focusable { actions.append(.focus) }
-            let label = link.label ?? CopyJoin.copySlice(in: text, range: ranges[k], uncopied: excluded)
-            let safeHref = WebURLSecurity.checkHref(link.id)
+            let label = link.label ?? reader.slice(ranges[k])
+            // An authored address wins even when invalid. Never turn a
+            // refused address or a logical action ID into a navigation.
+            let target = link.href ?? link.id
+            let address = link.href != nil || target.contains { "./:?#".contains($0) }
+            let safeHref = address ? WebURLSecurity.checkHref(target) : nil
             let rawHelp = link.help.map(runeHelpWords)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let linkHelp = (rawHelp != nil && !rawHelp!.isEmpty && rawHelp != label.trimmingCharacters(in: .whitespacesAndNewlines)) ? rawHelp : nil
             var child = AccessibilityNode(id: link.id, role: link.role, label: label, help: linkHelp,
                                           frame: item.frame, isFocused: focused == k, isFocusable: focusable,
                                           url: safeHref, isDisabled: item.isDisabled, actions: actions)
             child.runtimePath = prefix + String(k)
-            child.webDocument = .init(inlineRange: start..<end)
+            child.webDocument = .init(inlineRange: start..<end, inlineHref: link.href != nil && safeHref != nil)
             item.children.append(child)
         }
         return printable
@@ -220,31 +230,24 @@ struct WebAccessibilityDocument<State> {
     /// Document anchors can be focused and activated before the browser scrolls their glyphs
     /// into the canvas. All other semantic actions use the shared native accessibility routing.
     func performLinkAction(_ path: String, action: AccessibilityAction, at now: Double) -> Bool? {
-        guard runtime.nodeByPath[path] == nil, let marker = path.range(of: "#link-", options: .backwards),
-              let k = Int(path[marker.upperBound...]), let index = runtime.nodeByPath[String(path[..<marker.lowerBound])] else { return nil }
+        guard runtime.webMirrorIndex(path) == nil, let marker = path.range(of: "#link-", options: .backwards),
+              let k = Int(path[marker.upperBound...]), let index = runtime.webMirrorIndex(String(path[..<marker.lowerBound])) else { return nil }
         let model = runtime.flatNodes[index]
         let el = model.el
         guard runtime.hasActiveTextLinks(el), el.textLinks.indices.contains(k),
-              runtime.a11yAllowed(index), !el.a11yDisabled else { return false }
-        var ancestor: Int? = index
-        while let i = ancestor {
-            let n = runtime.flatNodes[i]
-            if n.el.isA11yHidden || n.el.opacity <= 0.01 { return false }
-            ancestor = n.parentIndex
-        }
+              !el.isSecure, runtime.webMirrorActionAllowed(index) else { return false }
         let link = el.textLinks[k]
-        guard let text = el.plainText ?? el.richSpans?.map(\.text).joined(),
-              !CopyJoin.copySlice(in: text, range: link.byteRange, uncopied: el.uncopiedRanges).isEmpty else { return false }
+        guard !A11ySpokenText.spokenSlice(for: el, range: link.byteRange).isEmpty else { return false }
         switch action {
+        case .showContextMenu:
+            return runtime.activateLinkSecondary(at: index, linkIndex: k, at: now)
         case .focus where el.focusable && runtime.canFocusIndex(index):
-            runtime.setFocus(path: model.path, keyboard: true, at: now)
-            runtime.focusedLinkIndex = k
-            runtime.focusedKey = link.id
+            runtime.setFocus(path: model.path, keyboard: true, at: now, linkIndex: k)
             runtime.dirtyCommit(at: now)
         case .press:
             guard let onLink = el.handlers.onLink else { return false }
-            var tx = runtime.makeTx(at: now)
-            onLink(&runtime.state, link.id, &tx)
+            var tx = runtime.makeTx(at: now, source: index)
+            onLink(&runtime.turnState, link.id, &tx)
             runtime.applyTx(tx, at: now)
             runtime.dirtyCommit(at: now, why: CommitWhy.input)
         default: return false
@@ -254,10 +257,11 @@ struct WebAccessibilityDocument<State> {
 
     private static func carriesAnchor(_ node: AccessibilityNode, htmlRole: String?) -> Bool {
         if node.url != nil { return true }
-        if htmlRole == "article" || htmlRole == "alertdialog" { return true }
+        let name = htmlRole ?? node.roleNameOverride ?? AccessibilityRoleSpec.name(of: node.role)
+        if AccessibilityRoleSpec.byName[name]?.tag != nil || name == "document" { return true }
         switch node.role {
         case .main, .navigation, .banner, .contentInfo, .region, .complementary, .figure,
-             .list, .listItem, .listbox, .dialog, .alertDialog, .table, .row, .cell, .gridCell, .columnHeader, .rowHeader, .heading:
+             .descriptionList, .term, .definition, .note, .list, .listItem, .listbox, .dialog, .alertDialog, .table, .row, .cell, .gridCell, .columnHeader, .rowHeader, .heading:
             return true
         case .group: return node.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         default: return false
@@ -274,13 +278,8 @@ func webPageTextSelects<State>(_ el: El<State>) -> Bool {
     if h.onClick != nil || h.onClickPress != nil || h.onDoubleClick != nil || h.onSecondaryClick != nil ||
         h.onMiddlePress != nil || h.onPointerDown != nil || h.onPointerUp != nil || h.onPointerMove != nil ||
         h.onDrag != nil || h.onDragStart != nil || h.dragOut != nil || h.editLens != nil || el.isWindowDrag ||
-        el.a11yHref != nil || h.onMagnify != nil || h.onRotate != nil || h.onSmartMagnify != nil { return false }
-    if let role = el.runtimeExtras["htmlRole"] as? String,
-       ["spinbutton", "scrollbar", "searchbox", "textbox", "slider", "checkbox", "switch", "radio", "tab",
-        "combobox", "option", "menuitem", "menuitemcheckbox", "menuitemradio"].contains(role) { return false }
-    switch el.role {
-    case .button, .link, .tab, .checkbox, .switchControl, .radio, .combobox, .option, .menuItem, .menuItemCheckbox,
-         .menuItemRadio, .slider, .textInput, .passwordInput, .multilineTextInput: return false
-    default: return true
-    }
+        el.a11yHref != nil || h.onMagnify != nil || h.onRotate != nil || h.onSmartMagnify != nil || h.onButton != nil { return false }
+    if el.role == .passwordInput || el.role == .multilineTextInput { return false }
+    let role = (el.runtimeExtras["htmlRole"] as? String) ?? el.a11yRawRole ?? AccessibilityRoleSpec.name(of: el.role)
+    return AccessibilityRoleSpec.byName[role]?.takesPointer != true
 }

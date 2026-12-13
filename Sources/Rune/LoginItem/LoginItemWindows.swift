@@ -24,7 +24,9 @@ internal enum LoginItemWindows {
 
     /// Quotes one command-line argument according to Win32 `CommandLineToArgvW` rules.
     static func quoteWin32Arg(_ arg: String) -> String {
-        if !arg.isEmpty && !arg.unicodeScalars.contains(where: { $0 == " " || $0 == "\t" || $0 == "\"" }) {
+        if !arg.isEmpty && !arg.utf8.contains(where: {
+            $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\t") || $0 == UInt8(ascii: "\"")
+        }) {
             return arg
         }
         var out = "\""

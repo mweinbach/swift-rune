@@ -333,7 +333,7 @@ final class Sync3355RuntimeDragAppTests: XCTestCase {
         _ = rt.frame(at: 5 * f)
         XCTAssertEqual(rt.appDragHovered(), "outer")
 
-        // 4. Release on outer: leave fires, then onPayloadDrop, then onPayloadDragEnd(.dropped).
+        // 4. Release on outer delivers the payload, then leaves and ends the session.
         rt.pointerUp(at: Vec2(285, 190), at: 5.5 * f)
         _ = rt.frame(at: 6 * f)
         XCTAssertFalse(rt.isAppDragging())
@@ -567,7 +567,7 @@ final class Sync3355RuntimeDragAppTests: XCTestCase {
         rtB.pointerMove(to: Vec2(60, 50), at: 6.6 * f)
         _ = rtB.frame(at: 7 * f)
         XCTAssertEqual(rtB.appDragHovered(), "device")
-        weak var weakA = rtA
+        weak let weakA = rtA
         rtA = nil
         XCTAssertNil(weakA, "closing a window releases its runtime")
         XCTAssertFalse(rtB.isAppDragging())

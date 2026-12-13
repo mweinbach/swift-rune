@@ -23,8 +23,49 @@ public protocol IOSAccessibilityElementHost: AnyObject {
     func accessibilityDecrement(node: String)
     func accessibilityScroll(node: String?, rawDirection: Int) -> Bool
     func accessibilityPerformEscape() -> Bool
+    func accessibilityPerformMagicTap(node: String?) -> Bool
+    func accessibilityElementDidLoseFocus(node: String)
     func accessibilityElementDidBecomeFocused(node: String)
     func accessibilityCustomAction(node: String, actionID: Int32) -> Bool
+    func accessibilityShowContextMenu(node: String) -> Bool
+}
+
+public extension IOSAccessibilityElementHost {
+    func accessibilityPerformMagicTap(node: String?) -> Bool { false }
+    func accessibilityElementDidLoseFocus(node: String) {}
+    func accessibilityShowContextMenu(node: String) -> Bool { false }
+}
+
+// Share the same Voice Control names, action rotor, values and traits between
+// UIKit's flat element API and the table/list containers hosted by RuneIOSView.
+private extension IOSAccessibilityElement {
+    @MainActor func configure(_ element: UIAccessibilityElement, host: any IOSAccessibilityElementHost) {
+        element.accessibilityLabel = label
+        element.accessibilityValue = value
+        element.accessibilityHint = hint
+        element.accessibilityIdentifier = identifier
+        element.accessibilityTraits = traits.uiKit
+        element.accessibilityUserInputLabels = userInputLabels.isEmpty ? nil : userInputLabels
+        let node = nodeID
+        var actions = customActions.map { action in
+            let id = action.id
+            return UIAccessibilityCustomAction(name: action.name) { [weak element, weak host] _ in
+                MainActor.assumeIsolated {
+                    guard element?.accessibilityContainer != nil else { return false }
+                    return host?.accessibilityCustomAction(node: node, actionID: id) ?? false
+                }
+            }
+        }
+        if showsContextMenu {
+            actions.append(UIAccessibilityCustomAction(name: NSLocalizedString("Show menu", comment: "Accessibility action")) { [weak element, weak host] _ in
+                MainActor.assumeIsolated {
+                    guard element?.accessibilityContainer != nil else { return false }
+                    return host?.accessibilityShowContextMenu(node: node) ?? false
+                }
+            })
+        }
+        element.accessibilityCustomActions = actions.isEmpty ? nil : actions
+    }
 }
 
 /// `RuneAccessibilityElement`: one flat UIKit element configured from an `IOSAccessibilityElement`.
@@ -44,27 +85,16 @@ public final class RuneIOSAccessibilityElement: UIAccessibilityElement {
     public func configure(_ desc: IOSAccessibilityElement) {
         descriptor = desc
         isAccessibilityElement = true
-        accessibilityLabel = desc.label
-        accessibilityValue = desc.value
-        accessibilityHint = desc.hint
-        accessibilityIdentifier = desc.identifier
-        accessibilityTraits = desc.traits.uiKit
         accessibilityFrameInContainerSpace = CGRect(x: desc.frame.x, y: desc.frame.y,
                                                     width: desc.frame.width, height: desc.frame.height)
-        accessibilityUserInputLabels = desc.userInputLabels.isEmpty ? nil : desc.userInputLabels
-        if desc.customActions.isEmpty {
-            accessibilityCustomActions = nil
-        } else {
-            let node = nodeID
-            accessibilityCustomActions = desc.customActions.map { action in
-                let id = action.id
-                return UIAccessibilityCustomAction(name: action.name) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.host?.accessibilityCustomAction(node: node, actionID: id) ?? false
-                    }
-                }
-            }
-        }
+        if let host { desc.configure(self, host: host) }
+    }
+
+    fileprivate func detach() {
+        host = nil
+        descriptor = nil
+        accessibilityContainer = nil
+        accessibilityCustomActions = nil
     }
 
     public override func accessibilityActivate() -> Bool {
@@ -84,6 +114,14 @@ public final class RuneIOSAccessibilityElement: UIAccessibilityElement {
 
     public override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
         host?.accessibilityScroll(node: nodeID, rawDirection: direction.rawValue) ?? false
+    }
+
+    public override func accessibilityPerformMagicTap() -> Bool {
+        host?.accessibilityPerformMagicTap(node: nodeID) ?? false
+    }
+
+    public override func accessibilityElementDidLoseFocus() {
+        host?.accessibilityElementDidLoseFocus(node: nodeID)
     }
 
     public override func accessibilityPerformEscape() -> Bool {
@@ -115,9 +153,14 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
     /// Monotonic clock (seconds).
     public var clock: () -> Double = { ProcessInfo.processInfo.systemUptime }
 
-    private var elementsByNode: [String: RuneIOSAccessibilityElement] = [:]
-    private var cachedArray: [RuneIOSAccessibilityElement]?
+    private var elementsByNode: [TextUTF8Key: UIAccessibilityElement] = [:]
+    private var containers: [AccessibilityIdentity: RuneUIAccessibilityElement] = [:]
+    private var cachedArray: [UIAccessibilityElement]?
+    private var initialFocusPending = false
+    private var magicTap = IOSMagicTapRoute()
     private let observers = ObserverTokens()
+    private var viewer: IOSLargeContentViewer?
+    private var visualTraitsPending = false
 
     public init(runtime: Runtime<State>, container: UIView) {
         self.runtime = runtime
@@ -134,8 +177,12 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
         UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
     }
 
-    /// Observes VoiceOver / Switch Control status (`register_a11y_observers`).
+    /// Observe assistive technology status and display preferences.
     public func registerObservers() {
+        registerObservers(includingDisplayPreferences: true)
+    }
+
+    internal func registerObservers(includingDisplayPreferences: Bool) {
         guard observers.tokens.isEmpty else { return }
         let names: [Notification.Name] = [
             UIAccessibility.voiceOverStatusDidChangeNotification,
@@ -144,6 +191,40 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
         for name in names {
             observers.tokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.statusChanged() }
+            })
+        }
+        if let container, viewer == nil {
+            viewer = IOSLargeContentViewer(view: container, query: { [weak self] point in
+                self?.runtime.largeContentAtWindow(point)
+            }, activate: { [weak self] node, point in
+                guard let self, self.runtime.activateLargeContentNodeWindow(node, point: point) else { return }
+                self.requestFrame?()
+            })
+        }
+        // These settings are independent of VoiceOver. Queue a refresh at the
+        // next frame so a UIKit callback never mutates a view being built.
+        let visual: [Notification.Name] = [
+            UIAccessibility.boldTextStatusDidChangeNotification,
+            UIAccessibility.buttonShapesEnabledStatusDidChangeNotification,
+            UIAccessibility.differentiateWithoutColorDidChangeNotification,
+            UIAccessibility.invertColorsStatusDidChangeNotification,
+            UILargeContentViewerInteraction.enabledStatusDidChangeNotification,
+            UIContentSizeCategory.didChangeNotification,
+        ]
+        for name in visual {
+            observers.tokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.visualTraitsPending else { return }
+                    self.visualTraitsPending = true
+                    self.requestFrame?()
+                }
+            })
+        }
+        guard includingDisplayPreferences else { return }
+        for name in [UIAccessibility.darkerSystemColorsStatusDidChangeNotification,
+                     UIAccessibility.reduceTransparencyStatusDidChangeNotification] {
+            observers.tokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.adapter.requestSettingsRefresh() }
             })
         }
     }
@@ -159,24 +240,42 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
     }
 
     public func deactivate() {
+        magicTap.reset()
         adapter.deactivate()
+        for element in elementsByNode.values { (element as? RuneIOSAccessibilityElement)?.detach() }
+        for element in containers.values { element.detach() }
+        containers.removeAll()
         elementsByNode.removeAll()
         cachedArray = nil
+        initialFocusPending = false
     }
 
     public func resetThrottle() { adapter.resetThrottle() }
 
     /// Runs queued requests; returns whether any ran (the view should then redraw).
     @discardableResult
-    public func receive() -> Bool { adapter.receive(runtime, at: clock()) }
+    public func receive() -> Bool {
+        let refresh = visualTraitsPending
+        visualTraitsPending = false
+        let changed = refresh && runtime.readAccessibilityVisualTraits()
+        return adapter.receive(runtime, at: clock()) || changed
+    }
+
+    internal func detachLargeContentViewer() {
+        viewer?.detach()
+        viewer = nil
+    }
 
     /// UIKit `accessibilityElements` on the host view (`elements_array`).
     public func accessibilityElements() -> [Any] {
         var pending: [IOSAccessibilityNotification] = []
         if !adapter.isActive || cachedArray == nil {
             let sync = adapter.syncImmediate(runtime, at: clock())
-            if sync.changed || cachedArray == nil { rebuildCachedElements() }
+            if sync.changed || cachedArray == nil || adapter.hierarchy != nil { rebuildCachedElements() }
             pending = sync.notifications
+            // UIKit may query before the first frame. Keep RuneView's initial
+            // focused-control handoff out of this potentially reentrant call.
+            initialFocusPending = adapter.exportsHierarchy && adapter.elements.contains(where: \.focused)
         }
         let array = cachedArray ?? []
         post(pending)
@@ -187,14 +286,16 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
     public func syncOnFrame() {
         let wasEmpty = cachedArray == nil
         let sync = adapter.syncOnFrame(runtime, now: clock(), scrolling: scrollActive())
-        if sync.changed || (adapter.isActive && cachedArray == nil) { rebuildCachedElements() }
+        if sync.changed || adapter.hierarchy != nil || (adapter.isActive && cachedArray == nil) { rebuildCachedElements() }
         var notifications = sync.notifications
-        if wasEmpty && !adapter.elements.isEmpty && !notifications.contains(where: {
+        if (wasEmpty || initialFocusPending) && !adapter.elements.isEmpty && !notifications.contains(where: {
             if case .announcement = $0 { return false }
             return true
         }) {
-            notifications.append(.layoutChanged(focus: nil))
+            let focus = adapter.exportsHierarchy ? adapter.elements.first(where: \.focused)?.nodeID : nil
+            notifications.append(.layoutChanged(focus: focus))
         }
+        initialFocusPending = false
         schedule(sync.wakeAfter)
         post(notifications)
     }
@@ -202,7 +303,7 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
     private func syncOnWake(_ attempt: AttemptToken) {
         if receive() { requestFrame?() }
         let sync = adapter.syncOnWake(runtime, attempt: attempt, now: clock(), scrolling: scrollActive())
-        if sync.changed || (adapter.isActive && cachedArray == nil) { rebuildCachedElements() }
+        if sync.changed || adapter.hierarchy != nil || (adapter.isActive && cachedArray == nil) { rebuildCachedElements() }
         schedule(sync.wakeAfter)
         post(sync.notifications)
     }
@@ -217,15 +318,44 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
 
     private func rebuildCachedElements() {
         guard let container else { return }
-        var live: [String: RuneIOSAccessibilityElement] = [:]
+        defer {
+            if let id = magicTap.voiceOverFocus, elementsByNode[TextUTF8Key(id)] == nil {
+                magicTap.voiceOverFocus = nil
+            }
+        }
+        var live: [TextUTF8Key: UIAccessibilityElement] = [:]
+        if adapter.exportsHierarchy {
+            guard let root = adapter.takeHierarchy() else { return }
+            let array = UIKitAccessibilityMapper.updateElements(from: root, container: container, cache: &containers) { [weak self] target, action in
+                Task { @MainActor in
+                    guard let self, self.adapter.isActive else { return }
+                    if self.runtime.accessibilityAction(target, action, at: self.clock()) { self.requestFrame?() }
+                }
+            }
+            for element in containers.values where element.isAccessibilityElement {
+                live[TextUTF8Key(element.actionTarget)] = element
+            }
+            for desc in adapter.elements {
+                guard let element = live[TextUTF8Key(desc.nodeID)] as? RuneUIAccessibilityElement else { continue }
+                element.iosHost = self
+                desc.configure(element, host: self)
+            }
+            elementsByNode = live
+            cachedArray = array
+            return
+        }
         var array: [RuneIOSAccessibilityElement] = []
         array.reserveCapacity(adapter.elements.count)
         for desc in adapter.elements {
-            let element = elementsByNode[desc.nodeID]
+            let key = TextUTF8Key(desc.nodeID)
+            let element = elementsByNode[key] as? RuneIOSAccessibilityElement
                 ?? RuneIOSAccessibilityElement(container: container, host: self, nodeID: desc.nodeID)
             element.configure(desc)
-            live[desc.nodeID] = element
+            live[key] = element
             array.append(element)
+        }
+        for (key, element) in elementsByNode where live[key] == nil {
+            (element as? RuneIOSAccessibilityElement)?.detach()
         }
         elementsByNode = live
         cachedArray = array
@@ -239,9 +369,9 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
                 guard !text.isEmpty else { continue }
                 UIAccessibility.post(notification: .announcement, argument: text)
             case .layoutChanged(let focus):
-                UIAccessibility.post(notification: .layoutChanged, argument: focus.flatMap { elementsByNode[$0] })
+                UIAccessibility.post(notification: .layoutChanged, argument: focus.flatMap { elementsByNode[TextUTF8Key($0)] })
             case .screenChanged(let focus):
-                UIAccessibility.post(notification: .screenChanged, argument: focus.flatMap { elementsByNode[$0] })
+                UIAccessibility.post(notification: .screenChanged, argument: focus.flatMap { elementsByNode[TextUTF8Key($0)] })
             }
         }
     }
@@ -262,13 +392,39 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
         if let request = adapter.decrementAction(node) { adapter.queue(request) }
     }
 
+    public func accessibilityShowContextMenu(node: String) -> Bool {
+        guard let request = adapter.contextMenu(node) else { return false }
+        adapter.queue(request)
+        return true
+    }
+
     public func accessibilityCustomAction(node: String, actionID: Int32) -> Bool {
         guard let request = adapter.customAction(node, actionID: actionID) else { return false }
         adapter.queue(request)
         return true
     }
 
+    public func accessibilityPerformMagicTap(node: String?) -> Bool {
+        guard container != nil, magicTap.begin(target: node) else { return false }
+        let target = node ?? magicTap.voiceOverFocus
+        let handled = target.map { runtime.performMagicTapNode($0) } ?? runtime.performMagicTap()
+        if handled {
+            requestFrame?()
+        } else if node != nil {
+            let token = magicTap.markDeclined()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.magicTap.clearDecline(token) }
+            }
+        }
+        return handled
+    }
+
+    public func accessibilityElementDidLoseFocus(node: String) {
+        magicTap.lostFocus(node)
+    }
+
     public func accessibilityElementDidBecomeFocused(node: String) {
+        magicTap.voiceOverFocus = node
         for request in adapter.focusActions(node) { adapter.queue(request) }
     }
 

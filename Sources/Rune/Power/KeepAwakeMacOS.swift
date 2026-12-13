@@ -1,4 +1,17 @@
 import Foundation
+
+extension KeepAwakeScope {
+    var assertionType: String {
+        self == .system ? "PreventUserIdleSystemSleep" : "PreventUserIdleDisplaySleep"
+    }
+
+    func assertionName(_ reason: String) -> String {
+        let name = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        return self == .system ? "Rune keep system awake" : KeepAwake.defaultAssertionName
+    }
+}
+
 #if os(macOS) && canImport(IOKit)
 import IOKit.pwr_mgt
 
@@ -23,7 +36,7 @@ public struct MacKeepAwakeBackend: KeepAwakeBackend {
 /// RAII wrapper around one macOS IOKit display-sleep assertion (`MacGuard`).
 public final class MacKeepAwakeHold: KeepAwakeHold {
     /// `kIOPMAssertionTypePreventUserIdleDisplaySleep`.
-    public static let assertionType = "PreventUserIdleDisplaySleep"
+    public static let assertionType = KeepAwakeScope.display.assertionType
 
     public private(set) var assertionID: IOPMAssertionID?
 
@@ -32,16 +45,20 @@ public final class MacKeepAwakeHold: KeepAwakeHold {
     /// Creates a `PreventUserIdleDisplaySleep` assertion named `reason` (default
     /// ``KeepAwake/defaultAssertionName``).
     public static func acquire(reason: String) -> Result<MacKeepAwakeHold, KeepAwakeError> {
-        let name = reason.isEmpty ? KeepAwake.defaultAssertionName : reason
+        acquire(scope: .display, reason: reason)
+    }
+
+    static func acquire(scope: KeepAwakeScope, reason: String) -> Result<MacKeepAwakeHold, KeepAwakeError> {
+        let name = scope.assertionName(reason)
         var id: IOPMAssertionID = 0
         let kr = IOPMAssertionCreateWithName(
-            assertionType as CFString,
+            scope.assertionType as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
             name as CFString,
             &id
         )
         guard kr == kIOReturnSuccess else {
-            return .failure(KeepAwakeError("IOPMAssertionCreateWithName failed (IOReturn \(kr))"))
+            return .failure(.failed("IOPMAssertionCreateWithName failed (IOReturn \(kr))"))
         }
         return .success(MacKeepAwakeHold(id: id))
     }

@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI CPU-first startup</title>
+<style>*{margin:0} #host{width:320px;height:240px} canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'retained-scroll'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'), {wasi_snapshot_preview1: wasi.wasiImport});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    if (!api.rune_web_gpu_startup) throw Error('Missing CPU-first startup driver');
+    const events = [];
+    let presented = false, fallback = null;
+    canvas.addEventListener('runegpufallback', event => { fallback = event.detail; });
+    canvas.addEventListener('runepresent', () => { presented = true; });
+    const exported = {...api,
+        rune_web_gpu_startup(event, capabilities, now) {
+            const action = api.rune_web_gpu_startup(event, capabilities, now);
+            const cpu = document.querySelector('canvas[data-rune-cpu]');
+            events.push({event, capabilities, action, now, cpu: !!cpu?.isConnected, presented});
+            return action;
+        }
+    };
+    // Select the real GL path on both WebGPU and older Chromium. The test
+    // does not depend on whether a software GL adapter may replace the CPU.
+    globalThis.RUNE_CPU_FIRST = 'auto';
+    Object.defineProperty(navigator, 'gpu', {configurable: true, value: undefined});
+    app = mountRuneBrowser(canvas, {exports:exported});
+    await app.ready;
+    // A queued CPU frame may arrive while asynchronous GL linking finishes.
+    // It must leave the chosen backend unchanged and schedule no new attempt.
+    const first = events[0], attempts = events.filter(e => e.action === -3);
+    const gl = attempts[0];
+    const renderer = app.renderer?.api;
+    const softwareRejected = renderer === 'Canvas 2D' && fallback?.stage === 'init' &&
+        fallback.reason === 'WebGL software fallback adapter rejected under CpuFirst::Auto' &&
+        document.querySelector('canvas[data-rune-cpu]')?.isConnected;
+    const promoted = renderer === 'WebGL 2' && !fallback && !document.querySelector('canvas[data-rune-cpu]');
+    if (!first?.cpu || !first.presented || first.action !== 250 || first.event !== 0 ||
+        !(first.capabilities & 4) || first.capabilities & 1 || attempts.length !== 1 ||
+        gl.event !== 3 || gl.now - first.now < 249.99 || !(softwareRejected || promoted) ||
+        events.slice(events.indexOf(gl) + 1).some(e => e.event !== 2 || e.action !== -1)) {
+        throw Error(JSON.stringify({ events, renderer, fallback }));
+    }
+    result.textContent = 'PASS '+JSON.stringify({events, renderer, fallback});
+} catch (error) { result.textContent = 'FAIL '+error.stack; }
+finally { app?.dispose(); delete navigator.gpu; delete globalThis.RUNE_CPU_FIRST; }
+</script>

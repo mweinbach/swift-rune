@@ -123,13 +123,18 @@ public enum MotionSource: Sendable, Equatable {
 public struct ScrollRevealRequest: Sendable, Equatable {
     public var scope: String?
     public var key: String
+    public var highlight: String?
     public var center: Bool
+    public var unlessVisible: Bool
     public var animated: Bool
 
-    public init(scope: String? = nil, key: String, center: Bool = false, animated: Bool = true) {
+    public init(scope: String? = nil, key: String, highlight: String? = nil,
+                center: Bool = false, unlessVisible: Bool = false, animated: Bool = true) {
         self.scope = scope
         self.key = key
+        self.highlight = highlight
         self.center = center
+        self.unlessVisible = unlessVisible
         self.animated = animated
     }
 
@@ -145,8 +150,22 @@ public struct ScrollRevealRequest: Sendable, Equatable {
 /// Offset or anchored scroll request (`Tx.scrollTo`, `Tx.scrollToX`, `Tx.scrollKeyTo`, `Tx.scrollKeyCenterAt`, etc.).
 public struct ScrollOffsetRequest: Sendable, Equatable {
     public var key: String
-    public var x: Float?
-    public var y: Float?
+    /// Full document coordinates. The Float accessors preserve the original
+    /// Swift API at the boundary to renderable viewport geometry.
+    public var x64: Double?
+    public var y64: Double?
+    public var x: Float? {
+        get { x64.map(Float.init) }
+        set { x64 = newValue.map(Double.init) }
+    }
+    public var y: Float? {
+        get { y64.map(Float.init) }
+        set { y64 = newValue.map(Double.init) }
+    }
+    /// Relative viewport requests use the latest queued position on each requested axis.
+    internal var relative = false
+    public var preJump = true
+    public var source: ScrollSource = .programmatic
     public var glide: Spring?
     public var anchor: Bool
     public var centerAnchor: Bool
@@ -164,11 +183,18 @@ public struct ScrollOffsetRequest: Sendable, Equatable {
         hand: Bool = false
     ) {
         self.key = key
-        self.x = x
-        self.y = y
+        x64 = x.map(Double.init)
+        y64 = y.map(Double.init)
         self.glide = glide
+        source = hand ? .direct : .programmatic
         self.anchor = anchor
         self.centerAnchor = centerAnchor
         self.hand = hand
+    }
+
+    public init(key: String, x64: Double?, y64: Double?, anchor: Bool = false) {
+        self.init(key: key, anchor: anchor)
+        self.x64 = x64
+        self.y64 = y64
     }
 }

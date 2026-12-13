@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune lazy browser lexer</title>
+<pre id="result">Starting the Swift highlighter…</pre>
+<script type="module">
+import { instantiateRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { disposeRuneHighlights } from '../../Sources/Rune/Resources/Web/rune-web-highlights.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+
+const result = document.getElementById('result');
+const check = (condition, message) => { if (!condition) throw Error(message); };
+const fetchResource = globalThis.fetch;
+let requests = 0, api;
+try {
+    globalThis.fetch = (input, options) => {
+        if (String(input).endsWith('highlights.wasm')) requests++;
+        return fetchResource(input, options);
+    };
+    const wasi = new WASI(['worker-probe'], [], [
+        new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)
+    ]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/worker.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory:null});
+    wasi.initialize(instance);
+    api = instance.exports;
+    check(api.rune_lexer_probe && api.rune_web_highlights_ready, 'Missing Swift guest exports');
+    check(api.rune_lexer_probe(0) === 1, 'Plain and universal paths');
+    await Promise.resolve();
+    check(requests === 0, 'Unnecessary lexer fetch');
+    check(api.rune_lexer_probe(1) === 2, 'Fallback while loading');
+    let state = 0;
+    for (let i = 0; i < 250 && state === 0; i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        state = api.rune_lexer_probe(2);
+    }
+    check(state === 3, 'Swift document and edit result ' + state);
+    check(requests === 1, 'Expected one guest fetch, got ' + requests);
+    result.textContent = 'PASS ' + JSON.stringify({requests, state});
+} catch (error) {
+    result.textContent = 'FAIL ' + error.message;
+    throw error;
+} finally {
+    globalThis.fetch = fetchResource;
+    if (api) disposeRuneHighlights(api.memory);
+}
+</script>

@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune lazy browser diagrams</title>
+<pre id="result">Starting the Swift diagram renderer…</pre>
+<script type="module">
+import { instantiateRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { disposeRuneMermaid } from '../../Sources/Rune/Resources/Web/rune-web-mermaid.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+
+const result = document.getElementById('result');
+const check = (condition, message) => { if (!condition) throw Error(message); };
+const fetchResource = globalThis.fetch;
+let requests = 0, failures = 0, api;
+try {
+    globalThis.fetch = (input, options) => {
+        if (String(input).endsWith('mermaid.wasm')) requests++;
+        if (String(input).endsWith('nonexistent-diagram.wasm')) {
+            failures++;
+            return Promise.resolve(new Response('Not found', { status: 404 }));
+        }
+        return fetchResource(input, options);
+    };
+    const wasi = new WASI(['worker-probe'], [], [
+        new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)
+    ]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/worker.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory:null});
+    wasi.initialize(instance);
+    api = instance.exports;
+    check(api.rune_mermaid_probe && api.rune_web_mermaid_ready && api.rune_web_mermaid_measure,
+        'Missing Swift diagram exports');
+    for (let step = 0; step <= 5; ++step) {
+        let state = api.rune_mermaid_probe(step);
+        for (let i = 0; i < 250 && state === 0; ++i) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+            state = api.rune_mermaid_probe(step);
+        }
+        check(state === step + 1, 'Diagram step ' + step + ' returned ' + state);
+        await Promise.resolve();
+        if (step === 0) check(requests === 0, 'Unsupported header triggered a download');
+        if (step === 2) check(requests === 1, 'Expected one guest fetch, got ' + requests);
+    }
+    check(requests === 2 && failures === 1, 'Missing failure or recovery');
+    result.textContent = 'PASS ' + JSON.stringify({requests, failures});
+} catch (error) {
+    result.textContent = 'FAIL ' + error.message;
+    throw error;
+} finally {
+    globalThis.fetch = fetchResource;
+    if (api) disposeRuneMermaid(api.memory);
+}
+</script>

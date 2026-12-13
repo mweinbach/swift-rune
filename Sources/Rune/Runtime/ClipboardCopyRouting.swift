@@ -5,22 +5,23 @@ import Foundation
 internal let txSecretCopyKey = "secretClipboardWrite"
 
 /// A pending `Tx.copySecret` write. Its description shows only its size (`ClipboardWrite`'s Debug).
-internal struct TxSecretCopy: CustomStringConvertible, CustomDebugStringConvertible {
+internal final class TxSecretCopy: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     let text: String
     let clearAfter: Double
     let slot: SecretSlot
+    init(text: String, clearAfter: Double, slot: SecretSlot) {
+        self.text = text
+        self.clearAfter = clearAfter
+        self.slot = slot
+    }
+    convenience init(text: String, clearAfter: Duration) {
+        let parts = clearAfter.components
+        let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        self.init(text: text, clearAfter: seconds, slot: SecretSlot())
+    }
+    deinit { slot.settleDroppedUnwritten() }
     var description: String { "ClipboardWrite(concealed, \(text.utf8.count) bytes, clears after \(clearAfter)s)" }
     var debugDescription: String { description }
-}
-
-/// Routes a hold's early clear to the handle the bound `Clipboard` returned for the write.
-internal final class SecretCopyRoute: SecretClipboardRoute, @unchecked Sendable {
-    let handle: SecretClipboardHandle
-    init(handle: SecretClipboardHandle) { self.handle = handle }
-    func requestClear(slot: SecretSlot) {
-        let cleared = handle.clearNow()
-        slot.markReleased(cleared ? .cleared : handle.state)
-    }
 }
 
 /// The pill copy written last, while the clipboard still holds that exact write (`OwnPills`).
@@ -35,8 +36,14 @@ internal struct ClipboardCopyState {
     /// A concealed copy asked for while no `Clipboard` is bound, left for the host (`copy_request`).
     var pendingConcealed: TxSecretCopy? = nil
     /// The concealed copy written last and its clear route.
-    var held: (slot: SecretSlot, route: SecretCopyRoute)? = nil
+    weak var held: SecretClipboardHandle? = nil
     var ownPills: OwnPillCopy? = nil
+    var webHost = false
+    var webImage: PendingClipboardImage?
+    var webReply: ClipboardWriteReply?
+    var hostWrites: ClipboardHostWrites?
+    var images: ClipboardImageReplies?
+    var callbacks: [UInt64: ClipboardWriteReply] = [:]
 }
 
 extension Tx {
@@ -45,13 +52,10 @@ extension Tx {
     /// and can clear it early. It replaces any other copy this handler asked for (`Tx::copy_secret`).
     @discardableResult
     public mutating func copySecret(_ text: String, clearAfter: Duration) -> SecretClipboardHold {
-        let parts = clearAfter.components
-        let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
-        let slot = SecretSlot()
-        clipboardWrite = nil
-        runtimeActions["richClipboardWrite"] = nil
-        runtimeActions[txSecretCopyKey] = TxSecretCopy(text: text, clearAfter: seconds, slot: slot)
-        return SecretClipboardHold(slot: slot)
+        let copy = TxSecretCopy(text: text, clearAfter: clearAfter)
+        supersedeCopy()
+        runtimeActions[txSecretCopyKey] = copy
+        return SecretClipboardHold(slot: copy.slot)
     }
 }
 
@@ -61,26 +65,29 @@ extension Runtime {
 
     /// Writes a concealed copy to the bound clipboard, or leaves it for the host (`flush_memory`).
     internal func applySecretCopy(_ copy: TxSecretCopy) {
+        supersedeHostCopy()
+        supersedeWebCopy()
         copyRequest = nil
         clipboardRouting.copies.ownPills = nil
+        clipboardRouting.copies.pendingConcealed?.slot.settleDroppedUnwritten()
+        clipboardRouting.copies.pendingConcealed = nil
+        guard !copy.slot.isCancelled else {
+            copy.slot.settleDroppedUnwritten()
+            return
+        }
         guard let board = boundClipboard else {
             clipboardRouting.copies.pendingConcealed = copy
             return
         }
-        clipboardRouting.copies.pendingConcealed = nil
         let handle = board.writeSecret(copy.text, ttlSeconds: copy.clearAfter)
-        let route = SecretCopyRoute(handle: handle)
-        copy.slot.route = route
-        copy.slot.markHeld()
-        clipboardRouting.copies.held = (copy.slot, route)
+        handle.bind(copy.slot)
+        if handle.state == .holding { clipboardRouting.copies.held = handle }
     }
 
-    /// Reports a held concealed copy that was replaced or cleared to its hold (the worker's watch).
+    /// Native providers may observe a revision change before the next timer
+    /// tick. A memory clipboard has already reported the change synchronously.
     internal func pollSecretCopy() {
-        guard let held = clipboardRouting.copies.held else { return }
-        let now = held.route.handle.state
-        if now != .holding {
-            held.slot.markReleased(now)
+        if let held = clipboardRouting.copies.held, held.state != .holding {
             clipboardRouting.copies.held = nil
         }
     }

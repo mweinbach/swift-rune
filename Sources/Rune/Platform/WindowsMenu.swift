@@ -42,6 +42,10 @@ final class WindowsMenu<State> {
         }
     }
 
+    var hasNativeMenubar: Bool {
+        attached && rune_win_menu_attached(native) != 0
+    }
+
     func close() {
         rune_win_menu_close(native)
         native = nil
@@ -146,7 +150,7 @@ final class WindowsMenu<State> {
         let physical = Win32Keyboard.physicalKey(scan: scan) ?? PhysicalKeyCode.from(key)
         guard let item = match(KeyEvent(key: key, mods: mods), physical: physical) else { return deliver() }
         if item.keysFirst {
-            if deliver() { return true }
+            if KeyFallback.$native.withValue(.menu, operation: deliver) { return true }
             return !waitsForChar && AppMenuBridge.fireIfCurrent(id: item.id, revision: item.revision, for: shared)
         }
         if AppMenuBridge.fireIfCurrent(id: item.id, revision: item.revision, for: shared) {
@@ -158,7 +162,10 @@ final class WindowsMenu<State> {
 
     func character(_ event: KeyEvent, deliver: () -> Bool) -> Bool {
         guard let item = match(event, physical: nil) else { return deliver() }
-        if item.keysFirst { return deliver() || AppMenuBridge.fireIfCurrent(id: item.id, revision: item.revision, for: shared) }
+        if item.keysFirst {
+            return KeyFallback.$native.withValue(.menu, operation: deliver) ||
+                AppMenuBridge.fireIfCurrent(id: item.id, revision: item.revision, for: shared)
+        }
         return AppMenuBridge.fireIfCurrent(id: item.id, revision: item.revision, for: shared) || deliver()
     }
 }

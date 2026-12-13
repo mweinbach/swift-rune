@@ -8,6 +8,8 @@
 #include <dcomp.h>
 #include <dxgi1_3.h>
 #include <wrl/client.h>
+#include "FrameSlot.hpp"
+#include "FrameIdleWait.hpp"
 
 // One flip-sequential surface. The UI thread owns this object. A registered wait can
 // only post its wake message; it never draws or touches any COM object.
@@ -17,41 +19,54 @@ class RunePresentQueue {
     // before DirectComposition visual/target/device (#2957).
     Microsoft::WRL::ComPtr<IDCompositionDevice> composition;
     Microsoft::WRL::ComPtr<IDCompositionTarget> target;
-    Microsoft::WRL::ComPtr<IDCompositionVisual> visual;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> root, visual;
     Chain chain;
+    // During an opted-in live resize the same D3D11 device copies the
+    // interop surface into a single-buffer, copy-model HWND swap chain.
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> drag;
+    UINT dragWidth = 0, dragHeight = 0;
+    bool dragging = false, dragDetached = false;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-    Microsoft::WRL::ComPtr<ID3D11Query> firstCopy;
+    Microsoft::WRL::ComPtr<ID3D11Query> copyComplete;
+    RuneFrameIdleWait idleWait;
+    HRESULT copyStatus = S_OK;
     HWND owner = nullptr, child = nullptr;
     HANDLE slot = nullptr;
-    PTP_WAIT wait = nullptr;
-    UINT wake = 0;
-    ULONG_PTR token = 0;
-    bool owed = false, full = true, committed = false, topmost = false, waiting = false, childVisible = false;
-    // Swap-chain slot backpressure across wait timeouts (`window/win32/slot.rs`, b2b3ced72;
-    // pure model: Rune `Win32FrameSlot`). `outcome` is written by the thread-pool callback.
-    // `probing` marks a granted fallback probe draw; `timeouts` counts 100 ms waits that timed
-    // out for the queued frame; `probes` counts consecutive unconfirmed probe draws.
-    bool probing = false;
-    UINT timeouts = 0, probes = 0;
-    volatile LONG outcome = 0;
+    RuneWinFrameSlot frameSlot;
+    UINT preservingBuffers = 0;
+    bool full = true, committed = false, topmost = false, childVisible = false;
     UINT width = 0, height = 0;
-    void clearSlot();
-    void cancelWait();
     HRESULT openComposition(ID3D11Device *device, IDXGIDevice *dxgi, IDXGISwapChain1 *surface, bool compositionTopmost);
     HRESULT reveal();
-    static VOID CALLBACK notify(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP_WAIT wait, TP_WAIT_RESULT result);
+    HRESULT waitLive();
 public:
+    IDCompositionDevice *videoDevice() const { return composition.Get(); }
+    IDCompositionVisual *videoRoot() const { return root.Get(); }
+    IDCompositionVisual *uiVisual() const { return visual.Get(); }
+    IDXGISwapChain2 *statisticsChain() const { return chain.Get(); }
+    HRESULT setTopmost(bool enabled);
     RunePresentQueue() = default;
     RunePresentQueue(const RunePresentQueue&) = delete;
     RunePresentQueue &operator=(const RunePresentQueue&) = delete;
     ~RunePresentQueue();
-    HRESULT open(HWND window, UINT wakeMessage, ID3D11Device *device, UINT w, UINT h, bool overGdi = false, bool compositionTopmost = false);
+    HRESULT open(HWND window, UINT wakeMessage, ID3D11Device *device, UINT w, UINT h, bool overGdi = false, bool compositionTopmost = false, bool transparent = false);
     HRESULT resize(UINT w, UINT h);
-    bool needsWholeFrame() const { return full; }
+    bool canDrag() const { return target && composition && (committed || dragDetached); }
+    bool dragActive() const { return dragging; }
+    HRESULT beginDrag(UINT w, UINT h);
+    HRESULT resizeDrag(UINT w, UINT h);
+    HRESULT presentDrag(ID3D11Texture2D *source);
+    HRESULT detachDrag();
+    HRESULT attachDrag();
+    void endDrag();
+    void releaseDrag();
+    UINT copyRingBuffers() const { return needsWholeFrame() ? 0 : preservingBuffers; }
+    bool needsWholeFrame() const { return full || dragging; }
     void hide();
-    bool take();
-    // 0 stale wake, 1 signalled (draw), 2 timed out (re-check liveness, stays owed), 3 probe draw.
-    int awakened(ULONG_PTR messageToken);
-    HRESULT present(ID3D11Texture2D *source, const RECT *dirty, UINT count);
+    bool take() { return frameSlot.take(slot); }
+    bool armAfterPresent() { return dragging || frameSlot.armAfterPresent(slot); }
+    int awakened(ULONG_PTR ticket) { return frameSlot.cameBack(ticket); }
+    HRESULT present(ID3D11Texture2D *source, const RECT *dirty, UINT count, bool vsync = true,
+                    const RECT *copies = nullptr, UINT copyCount = 0);
 };
 #endif

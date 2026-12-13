@@ -167,6 +167,52 @@ static int visible_gates(View *view) {
     return 0;
 }
 
+static int material_power(View *view) {
+    const GUID battery = {0xe00958c0,0xc213,0x4ace,{0xac,0x77,0xfe,0xcc,0xed,0x2e,0xee,0xa5}};
+    const GUID energy = {0x550e8400,0xe29b,0x41d4,{0xa7,0x16,0x44,0x66,0x55,0x44,0x00,0x00}};
+    struct { GUID guid; DWORD length, value; } setting = {0};
+    // Registration may seed either setting. Drain any real notifications
+    // before injecting a known state, without modifying system policy.
+    (void)rune_win_material_saver(view->window);
+    CHECK(!drain_idle());
+    setting.length = sizeof(DWORD);
+    setting.guid = battery;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    setting.guid = energy;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    CHECK(!rune_win_material_saver(view->window));
+    MSG event;
+    while (PeekMessageW(&event, view->hwnd, WM_SETTINGCHANGE, WM_SETTINGCHANGE, PM_REMOVE)) {}
+
+    setting.length--;
+    setting.value = 2;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    setting.length++;
+    setting.guid.Data1++;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, 0);
+    CHECK(!rune_win_material_saver(view->window));
+    CHECK(!PeekMessageW(&event, view->hwnd, WM_SETTINGCHANGE, WM_SETTINGCHANGE, PM_REMOVE));
+
+    setting.guid = energy;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    CHECK(rune_win_material_saver(view->window));
+    CHECK(PeekMessageW(&event, view->hwnd, WM_SETTINGCHANGE, WM_SETTINGCHANGE, PM_REMOVE));
+    setting.value = 1;
+    setting.guid = battery;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    setting.value = 0;
+    setting.guid = energy;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    CHECK(rune_win_material_saver(view->window));
+    CHECK(!PeekMessageW(&event, view->hwnd, WM_SETTINGCHANGE, WM_SETTINGCHANGE, PM_REMOVE));
+    setting.guid = battery;
+    SendMessageW(view->hwnd, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&setting);
+    CHECK(!rune_win_material_saver(view->window));
+    CHECK(PeekMessageW(&event, view->hwnd, WM_SETTINGCHANGE, WM_SETTINGCHANGE, PM_REMOVE));
+    return 0;
+}
+
 static DWORD WINAPI run(void *desktop) {
     CHECK(SetThreadDesktop(desktop));
     View back = {0}, front = {0};
@@ -176,6 +222,7 @@ static DWORD WINAPI run(void *desktop) {
     CHECK(!crowd(&front, &back));
     CHECK(!deferred_request(&back));
     CHECK(!visible_gates(&back));
+    CHECK(!material_power(&back));
     rune_win_destroy(front.window);
     rune_win_destroy(back.window);
     puts("PASS Win32 turn-end redraw, fairness, visibility and single delivery");

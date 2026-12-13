@@ -181,13 +181,16 @@ internal enum TitlebarResizeEdges {
 }
 
 extension Runtime {
-    /// The resize cursor for a live `.windowResize` element under the pointer, if any. Inert
-    /// (modal-blocked) edges are skipped by the hit test, so an open modal shows no resize cursor.
-    internal func windowResizeCursor() -> Cursor? {
-        guard pressedPath == nil,
-              let hit = hitTestDetailed(at: pointerPosition, predicate: { $0.el._cold?.windowResizeEdge != nil }),
-              let edge = hit.node.el._cold?.windowResizeEdge else { return nil }
-        return TitlebarResizeEdges.cursor(for: edge)
+    /// The same primary target chooses the resize action and cursor. Looking
+    /// through it for a resize ancestor would steal presses from its controls.
+    internal func bareResizeEdge(_ node: borrowing FlatNode) -> ResizeEdge? {
+        guard let edge = node.el._cold?.windowResizeEdge, !node.el.noWindowDrag,
+              hoverAllowed(node), !node.isHidden, !subtreeExiting(node.index) else { return nil }
+        let h = node.el.handlers
+        guard !h.hasPress, h.onDoubleClick == nil, h.onDrag == nil,
+              h.onPointerDown == nil, h.dragOut == nil, node.el.attachedDragOutItem == nil,
+              node.el.appDragSource == nil, textboxInput(node.index) == nil else { return nil }
+        return edge
     }
 
     /// Stores the window's configured `ResizeEdges` policy and borderless flag

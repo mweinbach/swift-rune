@@ -392,6 +392,36 @@ internal final class MacOSGlobalHotKeyDriver: ShortcutPhaseBackendDriver {
 }
 #endif
 
+/// SDL reports the actual video driver, which is authoritative for a native
+/// Wayland window. An XWayland window can still prefer the desktop-wide portal.
+internal struct LinuxShortcutEnvironment: Sendable {
+    static let cached = LinuxShortcutEnvironment(ProcessInfo.processInfo.environment)
+    let session: String?
+    let waylandDisplay: Bool
+    let x11Display: Bool
+
+    init(_ environment: [String: String]) {
+        func value(_ key: String) -> String? {
+            environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        session = value("XDG_SESSION_TYPE")?.lowercased()
+        waylandDisplay = value("WAYLAND_DISPLAY")?.isEmpty == false
+        x11Display = value("DISPLAY")?.isEmpty == false
+    }
+
+    func connect<Backend>(
+        wayland: Bool, open: (Bool) -> Result<Backend, ShortcutError>
+    ) -> Result<Backend, ShortcutError> {
+        let preferPortal = wayland || session == "wayland" || (session != "x11" && waylandDisplay)
+        if preferPortal {
+            let portal = open(true)
+            if case .success = portal { return portal }
+            if wayland || !x11Display { return portal }
+        }
+        return x11Display ? open(false) : .failure(.unsupported)
+    }
+}
+
 internal func defaultShortcutConnect(wayland: Bool, sink: @escaping ShortcutSink) -> Result<any ShortcutBackendDriver, ShortcutError> {
     #if os(macOS)
     do {
@@ -402,11 +432,18 @@ internal func defaultShortcutConnect(wayland: Bool, sink: @escaping ShortcutSink
         return .failure(.rejectedByOS("\(error)"))
     }
     #elseif (os(Windows) || os(Linux)) && canImport(CRuneDesktopServices)
-    do {
-        return .success(try DesktopShortcutDriver(wayland: wayland, sink: sink))
-    } catch {
-        return .failure(error)
+    func open(_ nativeWayland: Bool) -> Result<any ShortcutBackendDriver, ShortcutError> {
+        do {
+            return .success(try DesktopShortcutDriver(wayland: nativeWayland, sink: sink))
+        } catch {
+            return .failure(error)
+        }
     }
+    #if os(Linux)
+    return LinuxShortcutEnvironment.cached.connect(wayland: wayland, open: open)
+    #else
+    return open(false)
+    #endif
     #else
     _ = sink
     return .failure(.unsupported)
@@ -431,6 +468,12 @@ private func nativeSystemShortcutOwner(_ shortcut: ParsedShortcut) -> String? {
 // MARK: - Service Engine & Thread-Local Storage
 
 internal typealias ShortcutEngineJob = @Sendable (ShortcutServiceEngine) -> Void
+
+internal struct ShortcutRegistrationRequest: Sendable {
+    let id: ShortcutId
+    let trigger: ShortcutTrigger
+    let details: ShortcutDetails
+}
 
 internal final class ShortcutServiceEngine {
     let title: String
@@ -482,6 +525,81 @@ internal final class ShortcutServiceEngine {
             }
         }
         return apply(.register(id: id, trigger: trigger, claimed: alreadyClaimed), details: details)
+    }
+
+    /// Consent belongs to the whole set, but a backend may grant only a subset.
+    /// Keep results in declaration order, claiming only the confirmed triggers.
+    func registerBatch(_ items: [ShortcutRegistrationRequest]) -> [Result<Void, ShortcutError>] {
+        if items.isEmpty { return [] }
+        if items.count == 1 {
+            let item = items[0]
+            return [registerTrigger(id: item.id, trigger: item.trigger, details: item.details)]
+        }
+        if case .virtual = bindings {
+            return items.map { registerTrigger(id: $0.id, trigger: $0.trigger, details: $0.details) }
+        }
+        var results = Array<Result<Void, ShortcutError>>(repeating: .success(()), count: items.count)
+        var chords: [(Int, ShortcutRegistration)] = []
+        var doubles: [Int] = []
+        var accepted: [ShortcutTrigger] = []
+        for (index, item) in items.enumerated() {
+            let trigger = item.trigger
+            if bindings.hasConflict(trigger) || accepted.contains(where: { $0.conflicts(with: trigger) }) {
+                results[index] = .failure(.alreadyInUse(owner: title))
+                continue
+            }
+            switch trigger {
+            case .chord(let shortcut):
+                if claims.isClaimed(shortcut) {
+                    results[index] = .failure(.alreadyInUse(owner: owner(of: shortcut)))
+                    continue
+                }
+                chords.append((index, ShortcutRegistration(id: item.id, shortcut: shortcut, details: item.details)))
+            case .doublePress(let doublePress):
+                if doublePressClaims.isClaimed(doublePress) {
+                    results[index] = .failure(.alreadyInUse(owner: owner(ofDoublePress: doublePress)))
+                    continue
+                }
+                doubles.append(index)
+            }
+            accepted.append(trigger)
+        }
+        guard !accepted.isEmpty else { return results }
+        if case .disconnected = bindings {
+            switch connect(wayland, sink) {
+            case .success(let driver): bindings = .connected(native: driver, registrations: [:])
+            case .failure(let error):
+                for (index, _) in chords { results[index] = .failure(error) }
+                for index in doubles { results[index] = .failure(error) }
+                return results
+            }
+        }
+        guard case .connected(let driver, _) = bindings else { return results }
+        func record(_ result: Result<Void, ShortcutError>, at index: Int) {
+            let item = items[index]
+            switch result {
+            case .success:
+                results[index] = apply(.bound(id: item.id, trigger: item.trigger), details: item.details)
+            case .failure: results[index] = result
+            }
+        }
+        if !chords.isEmpty, let batch = driver as? any ShortcutBatchBackendDriver {
+            let outcomes = batch.registerBatch(chords.map { $0.1 })
+            for (offset, entry) in chords.enumerated() {
+                record(outcomes.indices.contains(offset) ? outcomes[offset] : .failure(.notRunning), at: entry.0)
+            }
+        } else {
+            for (index, chord) in chords {
+                record(registerShortcutTrigger(on: driver, id: chord.id, trigger: .chord(chord.shortcut),
+                    details: chord.details), at: index)
+            }
+        }
+        for index in doubles {
+            let item = items[index]
+            record(registerShortcutTrigger(on: driver, id: item.id, trigger: item.trigger, details: item.details), at: index)
+        }
+        if bindings.registrations.isEmpty { _ = apply(.rejected(.unsupported), details: .default) }
+        return results
     }
 
     /// Who holds a conflicting double-press: this App or another Rune App in the process.
@@ -725,12 +843,17 @@ internal final class ShortcutControl: @unchecked Sendable {
         _ stamp: ShortcutStamp?,
         _ body: @escaping @Sendable (ShortcutServiceEngine) -> Result<T, ShortcutError>
     ) -> Result<T, ShortcutError> {
+        callStampedMany(stamp.map { [$0] } ?? [], body)
+    }
+
+    func callStampedMany<T: Sendable>(
+        _ stamps: [ShortcutStamp],
+        _ body: @escaping @Sendable (ShortcutServiceEngine) -> Result<T, ShortcutError>
+    ) -> Result<T, ShortcutError> {
         lock.lock()
         let call = ShortcutAttachEvent<ShortcutEngineJob>.call(from: currentShortcutThreadID(), shared: false)
         let effect = stepShortcutAttachment(&attachment, event: call).first
-        if let stamp {
-            stamp.store(hosts)
-        }
+        for stamp in stamps { stamp.store(hosts) }
         switch effect {
         case .run(let wake):
             lock.unlock()
@@ -984,12 +1107,7 @@ public final class ShortcutHub<State>: @unchecked Sendable {
         register(trigger: .chord(shortcut), details: .default, handler: .press(handler))
     }
 
-    /// Registers any trigger kind with its handler (`service.rs::Hub::register`).
-    internal func register(
-        trigger: ShortcutTrigger,
-        details: ShortcutDetails,
-        handler: ShortcutHandler<State>
-    ) -> Result<UInt32, ShortcutError> {
+    private func prepareRegistration(_ trigger: ShortcutTrigger) -> Result<ShortcutId, ShortcutError> {
         switch trigger {
         case .chord(let shortcut):
             if !isUnmodifiedAllowed {
@@ -1004,10 +1122,19 @@ public final class ShortcutHub<State>: @unchecked Sendable {
         case .doublePress(let doublePress):
             if case .failure(let err) = doublePress.validate() { return .failure(err) }
         }
-        let id: UInt32
-        switch shortcutGlobalCounters.takeId() {
-        case .success(let v): id = v
-        case .failure(let err): return .failure(err)
+        return shortcutGlobalCounters.takeId()
+    }
+
+    /// Registers any trigger kind with its handler (`service.rs::Hub::register`).
+    internal func register(
+        trigger: ShortcutTrigger,
+        details: ShortcutDetails,
+        handler: ShortcutHandler<State>
+    ) -> Result<UInt32, ShortcutError> {
+        let id: ShortcutId
+        switch prepareRegistration(trigger) {
+        case .success(let value): id = value
+        case .failure(let error): return .failure(error)
         }
         let stamp = ShortcutStamp()
         handlers.insert(id: id, stamp: stamp, entry: handler)
@@ -1019,6 +1146,46 @@ public final class ShortcutHub<State>: @unchecked Sendable {
             return .failure(err)
         }
         return .success(id)
+    }
+
+    /// Install handlers before contacting the backend, since activation may arrive
+    /// as soon as the portal grants a shortcut, even before the bind call returns.
+    internal func registerPending() -> [ShortcutError] {
+        let pending = takePending()
+        var errors = [ShortcutError?](repeating: nil, count: pending.count)
+        var indices: [Int] = []
+        var stamps: [ShortcutStamp] = []
+        var requests: [ShortcutRegistrationRequest] = []
+        for (index, item) in pending.enumerated() {
+            let trigger: ShortcutTrigger
+            switch item.trigger {
+            case .failure(let error): errors[index] = error; continue
+            case .success(let value): trigger = value
+            }
+            switch prepareRegistration(trigger) {
+            case .failure(let error): errors[index] = error
+            case .success(let id):
+                let stamp = ShortcutStamp()
+                handlers.insert(id: id, stamp: stamp, entry: item.handler)
+                requests.append(.init(id: id, trigger: trigger, details: item.details))
+                indices.append(index)
+                stamps.append(stamp)
+            }
+        }
+        if !requests.isEmpty {
+            let result = control.callStampedMany(stamps) { [requests] engine in
+                .success(engine.registerBatch(requests))
+            }
+            for (offset, request) in requests.enumerated() {
+                switch result.map({ $0[offset] }).flatMap({ $0 }) {
+                case .success: break
+                case .failure(let error):
+                    handlers.remove(id: request.id)
+                    errors[indices[offset]] = error
+                }
+            }
+        }
+        return errors.compactMap { $0 }
     }
 
     /// Releases `id`. A phase-aware registration whose handler already observed `.pressed`
@@ -1320,20 +1487,11 @@ internal final class ShortcutAttaching {
             live: live,
             closesWake: closesWake
         )
-        for pending in shared.shortcuts.takePending() {
-            let outcome: Result<Void, ShortcutError>
-            switch pending.trigger {
-            case .success(let trigger):
-                outcome = shared.shortcuts.register(trigger: trigger, details: pending.details, handler: pending.handler).map { _ in () }
-            case .failure(let err):
-                outcome = .failure(err)
+        for error in shared.shortcuts.registerPending() {
+            if let data = "rune: \(error)\n".data(using: .utf8) {
+                FileHandle.standardError.write(data)
             }
-            if case .failure(let error) = outcome {
-                if let data = "rune: \(error)\n".data(using: .utf8) {
-                    FileHandle.standardError.write(data)
-                }
-                shared.shortcuts.recordError(error)
-            }
+            shared.shortcuts.recordError(error)
         }
         return guardObj
     }

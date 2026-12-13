@@ -328,7 +328,7 @@ public func emojiFamilyView(_ s: EmojiFamilyDemo, _ cx: inout Cx<EmojiFamilyDemo
             .role(.button)
             .label(label)
             .checked(active)
-            .onClick { state, tx in
+            .onPress { state, tx in
                 if custom {
                     if !state.registered {
                         _ = tx.addFont(demoEmojiFont())

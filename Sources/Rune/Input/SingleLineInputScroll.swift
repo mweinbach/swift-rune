@@ -18,7 +18,7 @@ extension Runtime {
             }
             return 0
         }
-        if edit.hasDisplayTransforms {
+        if edit.hasDisplayTransforms || edit.preedit != nil {
             return edit.transformedCaretDisplayIndex(contentLength: edit.display().text.utf8.count)
         }
         return edit.cursor.clamped(to: 0...edit.displayString.utf8.count)
@@ -41,6 +41,18 @@ extension Runtime {
             inputMachines.inputScroll.removeValue(forKey: path)
             return 0
         }
+        let scroll = predictedSingleLineScroll(path: path, edit: edit, shaped: shaped,
+            showingPlaceholder: showingPlaceholder, innerWidthPt: innerWidthPt, pixelScale: pixelScale)
+        inputMachines.inputScroll[path] = scroll
+        return scroll
+    }
+
+    /// Layout reads predict the offset without publishing a speculative pose.
+    internal func predictedSingleLineScroll(
+        path: String, edit: TextEdit, shaped: ShapedText, showingPlaceholder: Bool,
+        innerWidthPt: Float, pixelScale: Float
+    ) -> Float {
+        guard !edit.multiline else { return 0 }
         let caretW: Float = 1.5
         let byteOff = displayCaretByteOffset(for: edit, showingPlaceholder: showingPlaceholder)
         let cx = textSystem.caretRect(in: shaped, utf8Offset: byteOff, affinity: edit.caretAffinity, pixelScale: pixelScale).x
@@ -52,8 +64,6 @@ extension Runtime {
         }
         scroll = min(scroll, cx)
         let maxScroll = max(0.0, fullW + caretW - visible)
-        scroll = max(0.0, min(scroll, maxScroll))
-        inputMachines.inputScroll[path] = scroll
-        return scroll
+        return max(0.0, min(scroll, maxScroll))
     }
 }

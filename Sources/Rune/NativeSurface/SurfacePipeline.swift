@@ -83,6 +83,19 @@ public enum SurfacePollStatus: Sendable, Equatable {
     case deviceLost
 }
 
+/// Space out busy polls until new work arrives. Resetting before a fresh
+/// submission keeps that first completion responsive even after a long wait.
+internal struct SurfacePollBackoff {
+    private var delay = 1
+
+    mutating func reset() { delay = 1 }
+
+    mutating func nextMilliseconds() -> Int {
+        defer { delay = delay == 1 ? 4 : 8 }
+        return delay
+    }
+}
+
 /// Coalesced wakeup handle for `SurfaceCompletionWorker`. Holding a reference never blocks `stop()`.
 public final class SurfaceCompletionWake: @unchecked Sendable {
     fileprivate enum Signal: Equatable {
@@ -95,6 +108,7 @@ public final class SurfaceCompletionWake: @unchecked Sendable {
     fileprivate let condition = NSCondition()
     fileprivate var signal: Signal = .idle
     fileprivate var exited: Bool = false
+    fileprivate var poll: (@Sendable () throws -> SurfacePollStatus)?
 
     fileprivate init() {}
 
@@ -103,10 +117,11 @@ public final class SurfaceCompletionWake: @unchecked Sendable {
         switch signal {
         case .idle:
             signal = .pending
-            condition.signal()
-        case .polling:
+            condition.broadcast()
+        case .polling(rewake: false):
             signal = .polling(rewake: true)
-        case .pending, .stopped:
+            condition.broadcast()
+        case .polling(rewake: true), .pending, .stopped:
             break
         }
         condition.unlock()
@@ -154,10 +169,11 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
         self.workerThread = nil
     }
 
-    public init(name: String = "rune-video-completion", poll: @escaping @Sendable () -> SurfacePollStatus) {
+    public init(name: String = "rune-video-completion", poll: @escaping @Sendable () throws -> SurfacePollStatus) {
         let shared = SurfaceCompletionWake()
         self.wakeHandle = shared
         #if !os(WASI)
+        shared.poll = poll
         let thread = Thread {
             let myId = ObjectIdentifier(shared)
             let prev = RuneExecutionContext.locals[Self.activeWorkerKey]
@@ -169,7 +185,15 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
                     RuneExecutionContext.locals.removeObject(forKey: Self.activeWorkerKey)
                 }
             }
-            Self.runLoop(shared: shared, poll: poll)
+            Self.runLoop(shared: shared)
+            // The closure can own the last device reference. Release it before
+            // reporting a joined worker, outside the wake mutex.
+            shared.poll = nil
+            shared.condition.lock()
+            shared.signal = .stopped
+            shared.exited = true
+            shared.condition.broadcast()
+            shared.condition.unlock()
         }
         thread.name = name
         self.workerThread = thread
@@ -198,29 +222,20 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
         wakeHandle.condition.broadcast()
         wakeHandle.condition.unlock()
 
-        let hadThread: Bool = lock.withLock {
-            let had = workerThread != nil
-            workerThread = nil
-            return had
-        }
+        lock.withLock { workerThread = nil }
         #if !os(WASI)
         let onOwnWorker = (RuneExecutionContext.locals[Self.activeWorkerKey] as? ObjectIdentifier)
             == ObjectIdentifier(wakeHandle)
-        if hadThread && !onOwnWorker {
-            _ = wakeHandle.waitStopped(timeoutSeconds: 5.0)
+        if !onOwnWorker {
+            wakeHandle.condition.lock()
+            while !wakeHandle.exited { wakeHandle.condition.wait() }
+            wakeHandle.condition.unlock()
         }
         #endif
     }
 
-    private static func runLoop(shared: SurfaceCompletionWake, poll: @Sendable () -> SurfacePollStatus) {
-        defer {
-            shared.condition.lock()
-            shared.signal = .stopped
-            shared.exited = true
-            shared.condition.broadcast()
-            shared.condition.unlock()
-        }
-
+    private static func runLoop(shared: SurfaceCompletionWake) {
+        guard let poll = shared.poll else { return }
         while true {
             shared.condition.lock()
             while shared.signal == .idle {
@@ -238,8 +253,10 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
                 shared.condition.unlock()
             }
 
+            var backoff = SurfacePollBackoff()
             inner: while true {
-                switch poll() {
+                guard let status = try? poll() else { return }
+                switch status {
                 case .queueEmpty:
                     enum EmptyDecision {
                         case exit
@@ -262,7 +279,7 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
                     case .exit:
                         return
                     case .continuePolling:
-                        break
+                        backoff.reset()
                     case .goIdle:
                         break inner
                     }
@@ -272,13 +289,20 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
                         shared.condition.unlock()
                         return
                     }
-                    _ = shared.condition.wait(until: Date().addingTimeInterval(0.001))
+                    if shared.signal == .polling(rewake: false) {
+                        let delay = Double(backoff.nextMilliseconds()) / 1000
+                        let deadline = Date().addingTimeInterval(delay)
+                        while shared.signal == .polling(rewake: false) {
+                            if !shared.condition.wait(until: deadline) { break }
+                        }
+                    }
                     if shared.signal == .stopped {
                         shared.condition.unlock()
                         return
                     }
-                    if case .polling = shared.signal {
+                    if shared.signal == .polling(rewake: true) {
                         shared.signal = .polling(rewake: false)
+                        backoff.reset()
                     }
                     shared.condition.unlock()
                 case .deviceLost:
@@ -300,7 +324,7 @@ private extension NSCondition {
 /// FIFO GPU readback/dmabuf completion worker that stops and joins before releasing its device (`#1620`).
 public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
     private enum QueueState {
-        case running([T])
+        case running
         case stopping
         case stopped
     }
@@ -309,8 +333,11 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
     /// without an explicit `stop()` still invokes `deinit` and terminates the OS thread.
     private final class Shared: @unchecked Sendable {
         let condition = NSCondition()
-        var state: QueueState = .running([])
+        var state: QueueState = .running
+        var queue: [T?] = []
+        var head = 0
         var exited: Bool = false
+        var run: (@Sendable (T) throws -> Bool)?
 
         func waitStopped(timeoutSeconds: Double = 5.0) -> Bool {
             condition.lock()
@@ -329,9 +356,10 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
     private var workerThread: Thread?
 
     /// Spawns a named FIFO worker; `run` returns `false` to break (e.g., on device loss).
-    public init(name: String = "rune-dmabuf-read", run: @escaping @Sendable (T) -> Bool) {
+    public init(name: String = "rune-dmabuf-read", run: @escaping @Sendable (T) throws -> Bool) {
         #if !os(WASI)
         let shared = self.shared
+        shared.run = run
         let thread = Thread {
             let myId = ObjectIdentifier(shared)
             let prev = RuneExecutionContext.locals[Self.activeWorkerKey]
@@ -343,7 +371,9 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
                     RuneExecutionContext.locals.removeObject(forKey: Self.activeWorkerKey)
                 }
             }
-            Self.runQueue(shared: shared, run: run)
+            Self.runQueue(shared: shared)
+            shared.run = nil
+            Self.finish(shared)
         }
         thread.name = name
         self.workerThread = thread
@@ -363,9 +393,8 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
     public func send(_ item: T) -> Bool {
         shared.condition.lock()
         defer { shared.condition.unlock() }
-        if case .running(var queue) = shared.state {
-            queue.append(item)
-            shared.state = .running(queue)
+        if case .running = shared.state {
+            shared.queue.append(item)
             shared.condition.signal()
             return true
         }
@@ -385,67 +414,69 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
 
     /// Signals stop, drops any unpolled items outside the lock, and waits for the worker to exit (`#1620`).
     public func stop() {
-        let pending: [T] = shared.condition.withLocked {
-            switch shared.state {
-            case .running(let queue):
-                shared.state = .stopping
-                shared.condition.broadcast()
-                return queue
-            case .stopping:
-                shared.condition.broadcast()
-                return []
-            case .stopped:
-                return []
-            }
-        }
-        let hadThread: Bool = threadLock.withLock {
-            let had = workerThread != nil
-            workerThread = nil
-            return had
-        }
+        let pending = Self.stopAccepting(shared)
+        threadLock.withLock { workerThread = nil }
         #if !os(WASI)
         let onOwnWorker = (RuneExecutionContext.locals[Self.activeWorkerKey] as? ObjectIdentifier)
             == ObjectIdentifier(shared)
-        if hadThread && !onOwnWorker {
-            _ = shared.waitStopped(timeoutSeconds: 5.0)
+        if !onOwnWorker {
+            shared.condition.lock()
+            while !shared.exited { shared.condition.wait() }
+            shared.condition.unlock()
         }
         #endif
         withExtendedLifetime(pending) {}
     }
 
-    private static func runQueue(shared: Shared, run: @Sendable (T) -> Bool) {
-        defer {
-            let pending: [T] = shared.condition.withLocked {
-                let leftovers: [T]
-                if case .running(let q) = shared.state { leftovers = q } else { leftovers = [] }
-                shared.state = .stopped
-                shared.exited = true
-                shared.condition.broadcast()
-                return leftovers
-            }
-            withExtendedLifetime(pending) {}
+    /// Drop queued items outside the lock. Their deinitializers may call
+    /// send() or stop() on the same worker.
+    private static func stopAccepting(_ shared: Shared) -> [T?] {
+        shared.condition.withLocked {
+            guard case .running = shared.state else { return [] }
+            shared.state = .stopping
+            let pending = shared.queue
+            shared.queue = []
+            shared.head = 0
+            shared.condition.broadcast()
+            return pending
         }
+    }
 
+    private static func finish(_ shared: Shared) {
+        _ = stopAccepting(shared)
+        shared.condition.lock()
+        shared.state = .stopped
+        shared.exited = true
+        shared.condition.broadcast()
+        shared.condition.unlock()
+    }
+
+    private static func runQueue(shared: Shared) {
+        guard let run = shared.run else { return }
         while true {
             let nextItem: T? = shared.condition.withLocked {
-                while true {
-                    switch shared.state {
-                    case .stopping, .stopped:
-                        return nil
-                    case .running(var queue):
-                        if !queue.isEmpty {
-                            let item = queue.removeFirst()
-                            shared.state = .running(queue)
-                            return item
-                        }
+                while case .running = shared.state {
+                    if shared.head == shared.queue.count {
                         shared.condition.wait()
+                        continue
                     }
+                    let item = shared.queue[shared.head]
+                    shared.queue[shared.head] = nil
+                    shared.head += 1
+                    // Amortize compaction for video streams with many pending
+                    // fences. Each dequeued item releases immediately.
+                    if shared.head == shared.queue.count {
+                        shared.queue.removeAll(keepingCapacity: true)
+                        shared.head = 0
+                    } else if shared.head >= 256 && shared.head >= shared.queue.count / 2 {
+                        shared.queue.removeFirst(shared.head)
+                        shared.head = 0
+                    }
+                    return item
                 }
+                return nil
             }
-            guard let item = nextItem else { return }
-            if !run(item) {
-                return
-            }
+            guard let item = nextItem, (try? run(item)) == true else { return }
         }
     }
 }
@@ -536,16 +567,27 @@ public final class SurfaceTimingBufferPool<Pair: Sendable>: @unchecked Sendable 
 
 /// A `NativeSurface`'s current frame imported as GPU texture plane(s) for compositors (`#2568`).
 public struct ImportedSurface: @unchecked Sendable {
+    internal var handle: (any VideoFrameHandle)?
+    internal var capturedFrame: NativeSurfaceVideoFrame?
+    public var hasProducerFence: Bool { capturedFrame?.producerFence != nil }
+    public var display: DisplayGeometry? {
+        if let handle { return handle.display }
+        return try? DisplayGeometry(codedSize: size, orient: orient)
+    }
     #if canImport(Metal)
     private let texturePlanes: [MTLTexture]
+    #if canImport(CoreVideo) && canImport(IOSurface)
+    internal var retainedPlanes: RetainedPlaneToken?
+    #endif
     #endif
     public let frameId: UInt64
     public let revision: UInt64
     public let size: (UInt32, UInt32)
     public let format: SurfacePixelFormat
     public let color: SurfaceColorInfo
+    public internal(set) var hdrPeakNits: Float?
     public let orient: Orient
-    public let mirrored: Bool
+    public internal(set) var mirrored: Bool
 
     #if canImport(Metal)
     public init(
@@ -568,25 +610,40 @@ public struct ImportedSurface: @unchecked Sendable {
         self.mirrored = mirrored
     }
 
-    /// Imported Metal texture plane(s): 1 plane for BGRA/RGBA, 2 planes (Y + CbCr) for NV12.
-    public var planes: [MTLTexture] {
-        switch format {
-        case .bgra, .rgba: return Array(texturePlanes.prefix(1))
-        case .nv12Video, .nv12Full: return Array(texturePlanes.prefix(2))
-        }
+    /// Queue the source's Metal wait before sampling a direct import.
+    @discardableResult
+    public func encodeWait(on commandBuffer: MTLCommandBuffer) -> Bool {
+        guard let fence = capturedFrame?.producerFence, fence.tryIsSignaled() != true else { return false }
+        return fence.encodeWait(on: commandBuffer)
     }
 
-    /// Plane 0 (`bgra8Unorm`/`rgba8Unorm` or NV12 `r8Unorm` luma).
+    /// Transfer a strong reference to the imported planes to a command
+    /// buffer. This also retains any producer release hook until completion.
+    public func retainUntilCompleted(_ commandBuffer: MTLCommandBuffer) {
+        let captured = self
+        commandBuffer.addCompletedHandler { _ in withExtendedLifetime(captured) {} }
+    }
+
+    /// One packed texture or the pair of luma and interleaved chroma textures.
+    public var planes: [MTLTexture] { Array(texturePlanes.prefix(format.isBiplanar ? 2 : 1)) }
+
     public var texture: MTLTexture { texturePlanes[0] }
 
-    /// Plane 1 (`rg8Unorm` interleaved CbCr for NV12, `nil` for BGRA/RGBA).
     public var chroma: MTLTexture? {
-        switch format {
-        case .bgra, .rgba: return nil
-        case .nv12Video, .nv12Full: return texturePlanes.count > 1 ? texturePlanes[1] : nil
-        }
+        format.isBiplanar && texturePlanes.count > 1 ? texturePlanes[1] : nil
     }
     #else
+    /// Immutable plane copies on a software importer, tightly packed in
+    /// the source pixel format. A packed image has one plane.
+    public internal(set) var planes: [Data] = []
+    #if canImport(CRuneGL)
+    /// Present when the caller supplied a GL context. For GPU-only imports
+    /// the texture names are available here and byte planes remain empty.
+    public internal(set) var glTextures: OpenGLSurfacePlanes?
+    #endif
+    public var texture: Data? { planes.first }
+    public var chroma: Data? { format.isBiplanar && planes.count > 1 ? planes[1] : nil }
+
     public init(
         frameId: UInt64,
         revision: UInt64,
@@ -606,8 +663,15 @@ public struct ImportedSurface: @unchecked Sendable {
     }
     #endif
 
-    /// Upright dimensions `(width, height)` in pixels after applying `orient`.
+    public var displaySize: (UInt32, UInt32) { uprightSize }
+    public var displayWidth: UInt32 { uprightSize.0 }
+    public var displayHeight: UInt32 { uprightSize.1 }
+    public var displayGeometry: DisplayGeometry? { display }
+    public var crop: CropRect { display?.crop ?? .full(size) }
+    public var sampleAspect: SampleAspect { display?.sampleAspect ?? .square }
+
+    /// Upright dimensions after cropping, pixel aspect correction, and orientation.
     public var uprightSize: (UInt32, UInt32) {
-        orient.upright(width: size.0, height: size.1)
+        handle?.display.displaySize ?? orient.upright(width: size.0, height: size.1)
     }
 }

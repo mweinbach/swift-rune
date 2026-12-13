@@ -37,7 +37,7 @@ public enum Headless {
 /// Handlers collected by a builder and attached to its root once built, unless disabled
 /// (`rune_kit::Acts`).
 public struct Acts<State> {
-    private var list: [(El<State>) -> El<State>] = []
+    private var list: [TxHandler] = []
 
     /// Creates an empty handler collection.
     public init() {}
@@ -47,26 +47,30 @@ public struct Acts<State> {
 
     /// Queues a state-typed press handler.
     public mutating func press(_ f: @escaping (inout State) -> Void) {
-        list.append { e in e.onClick(f) }
+        pressHandler(TxHandler(f))
     }
 
     /// Queues a state-typed press handler receiving `Tx`.
     public mutating func pressTx(_ f: @escaping (inout State, inout Tx) -> Void) {
-        list.append { e in e.onClick(f) }
+        pressHandler(TxHandler(f))
     }
 
     /// Queues a state-independent press handler receiving `Tx`.
     public mutating func pressTxAny(_ f: @escaping (inout Tx) -> Void) {
-        let handler: (inout State, inout Tx) -> Void = { _, tx in f(&tx) }
-        list.append { e in e.onClick(handler) }
+        pressHandler(.any(f))
+    }
+
+    /// Adds a prebuilt handler without wrapping or re-erasing its state.
+    public mutating func pressHandler(_ handler: TxHandler) {
+        list.append(handler)
     }
 
     /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
     public func apply(_ e: El<State>, enabled: Bool) -> El<State> {
         guard enabled else { return e }
         var out = e
-        for f in list {
-            out = f(out)
+        for handler in list {
+            out.setOnPress(handler)
         }
         return out
     }
@@ -82,35 +86,6 @@ public func over(_ top: Color, _ bottom: Color) -> Color {
 /// `pressed` over the fill (`rune_kit::press_over`).
 public func pressOver(_ hover: Color, _ pressed: Color) -> Color {
     kitPressOver(hover, pressed)
-}
-
-// MARK: - Role helper
-
-extension Headless {
-    /// Maps an upstream ARIA role string to the closest `ElementRole`.
-    ///
-    /// TODO(core API): `"tabpanel"` has no `ElementRole` case in `Sources/Rune` yet; it maps to
-    /// `.group` until `ElementRole.tabPanel` (or a public `El.role(_ rawRole: String)`) exists.
-    internal static func elementRole(_ raw: String) -> ElementRole {
-        switch raw {
-        case "button": .button
-        case "switch": .switchControl
-        case "checkbox": .checkbox
-        case "region": .region
-        case "group": .group
-        case "listbox": .listbox
-        case "option": .option
-        case "menu": .menu
-        case "menuitem": .menuItem
-        case "tablist": .tabList
-        case "tab": .tab
-        case "dialog": .dialog
-        case "alertdialog": .alertDialog
-        case "tooltip": .tooltip
-        case "tabpanel": .group
-        default: ElementRole(rawValue: raw) ?? .group
-        }
-    }
 }
 
 // MARK: - Headless controls (`headless/controls.rs`)
@@ -170,6 +145,9 @@ extension Headless {
         /// technology, and drops press handlers.
         public func disabled(_ disabled: Bool) -> Self { with { $0.disabledValue = disabled } }
 
+        /// Replaces the queued activation callbacks without wrapping their state.
+        public func withActs(_ acts: Acts<State>) -> Self { with { $0.acts = acts } }
+
         /// Marks the button `aria-disabled` while keeping it focusable (WAI-ARIA focusable disabled
         /// pattern), still dropping press handlers.
         public func ariaDisabled(_ disabled: Bool) -> Self { with { $0.ariaDisabledValue = disabled } }
@@ -179,6 +157,8 @@ extension Headless {
 
         /// Press handler (invoked on click, `Space`, and `Enter` when enabled).
         public func onPress(_ f: @escaping (inout State) -> Void) -> Self { with { $0.acts.press(f) } }
+        public func onPress(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { with { $0.acts.pressTx(f) } }
+        public func onPress(_ handler: TxHandler) -> Self { with { $0.acts.pressHandler(handler) } }
 
         /// Press handler receiving `Tx`.
         public func onPressTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { with { $0.acts.pressTx(f) } }
@@ -221,6 +201,11 @@ extension Headless {
         private var disabledValue: Bool = false
         private var acts = Acts<State>()
 
+        private var returnActivates = true
+
+        /// Whether Return activates this toggle in addition to Space.
+        public func pressOnReturn(_ enabled: Bool = true) -> Self { with { $0.returnActivates = enabled } }
+
         /// Creates a headless toggle button in state `pressed` around `content`.
         public init(_ pressed: Bool, _ content: El<State>) {
             self.pressedValue = pressed
@@ -242,6 +227,9 @@ extension Headless {
         /// Disables the toggle and drops toggle handlers.
         public func disabled(_ disabled: Bool) -> Self { with { $0.disabledValue = disabled } }
 
+        /// Replaces the queued activation callbacks without wrapping their state.
+        public func withActs(_ acts: Acts<State>) -> Self { with { $0.acts = acts } }
+
         /// Called on click, `Space`, or `Enter` when enabled.
         public func onToggle(_ f: @escaping (inout State) -> Void) -> Self { with { $0.acts.press(f) } }
 
@@ -251,12 +239,15 @@ extension Headless {
         /// State-independent toggle handler.
         public func onToggleTxAny(_ f: @escaping (inout Tx) -> Void) -> Self { with { $0.acts.pressTxAny(f) } }
 
+        /// Accepts an existing state-erased or state-independent toggle action.
+        public func onToggleHandler(_ handler: TxHandler) -> Self { with { $0.acts.pressHandler(handler) } }
+
         /// Returns `content` decorated as an accessible toggle button.
         public func build() -> El<State> {
             var btn = Button(content).pressed(pressedValue).disabled(disabledValue)
+                .pressOnReturn(returnActivates).withActs(acts)
             if let labelText { btn = btn.label(labelText) }
             if let descriptionText { btn = btn.description(descriptionText) }
-            btn.acts = acts
             return btn.build()
         }
     }
@@ -270,6 +261,11 @@ extension Headless {
         private var descriptionText: String?
         private var disabledValue: Bool = false
         private var acts = Acts<State>()
+
+        private var returnActivates = true
+
+        /// Whether Return activates this switch in addition to Space.
+        public func pressOnReturn(_ enabled: Bool = true) -> Self { with { $0.returnActivates = enabled } }
 
         /// Creates a headless switch in state `checked` around `content`.
         public init(_ checked: Bool, _ content: El<State>) {
@@ -292,6 +288,9 @@ extension Headless {
         /// Disables the switch and drops toggle handlers.
         public func disabled(_ disabled: Bool) -> Self { with { $0.disabledValue = disabled } }
 
+        /// Replaces the queued activation callbacks without wrapping their state.
+        public func withActs(_ acts: Acts<State>) -> Self { with { $0.acts = acts } }
+
         /// Called on click, `Space`, or `Enter` when enabled.
         public func onToggle(_ f: @escaping (inout State) -> Void) -> Self { with { $0.acts.press(f) } }
 
@@ -301,6 +300,9 @@ extension Headless {
         /// State-independent toggle handler.
         public func onToggleTxAny(_ f: @escaping (inout Tx) -> Void) -> Self { with { $0.acts.pressTxAny(f) } }
 
+        /// Accepts an existing state-erased or state-independent toggle action.
+        public func onToggleHandler(_ handler: TxHandler) -> Self { with { $0.acts.pressHandler(handler) } }
+
         /// Returns `content` decorated with `role="switch"` and `aria-checked`.
         public func build() -> El<State> {
             let enabled = !disabledValue
@@ -309,7 +311,7 @@ extension Headless {
                 .checked(checkedValue)
                 .focusable(enabled)
                 .disabled(disabledValue)
-            if enabled { e = e.pressOnReturn() }
+            if enabled && returnActivates { e = e.pressOnReturn() }
             if let labelText { e = e.label(labelText) }
             if let descriptionText { e = e.description(descriptionText) }
             return acts.apply(e, enabled: enabled)
@@ -352,6 +354,9 @@ extension Headless {
         /// Disables the checkbox and drops toggle handlers.
         public func disabled(_ disabled: Bool) -> Self { with { $0.disabledValue = disabled } }
 
+        /// Replaces the queued activation callbacks without wrapping their state.
+        public func withActs(_ acts: Acts<State>) -> Self { with { $0.acts = acts } }
+
         /// Called on click or `Space` when enabled.
         public func onToggle(_ f: @escaping (inout State) -> Void) -> Self { with { $0.acts.press(f) } }
 
@@ -360,6 +365,9 @@ extension Headless {
 
         /// State-independent toggle handler.
         public func onToggleTxAny(_ f: @escaping (inout Tx) -> Void) -> Self { with { $0.acts.pressTxAny(f) } }
+
+        /// Accepts an existing state-erased or state-independent toggle action.
+        public func onToggleHandler(_ handler: TxHandler) -> Self { with { $0.acts.pressHandler(handler) } }
 
         /// Returns `content` decorated with `role="checkbox"` and its checked/mixed state.
         public func build() -> El<State> {

@@ -168,7 +168,7 @@ struct Sync3355GraphicsTextSpanStyleTests {
         let el: El<Int> = text("ab 12 cd").spanFamily(0..<2, .mono).spanFeature(3..<5, "tnum").spanFamily(6..<8, .named("Menlo"))
         let html = HTMLCSSExporter.textHTML(el)
         #expect(html.contains("<span style=\"font-family:var(--rune-mono)\">ab</span>"), "\(html)")
-        #expect(html.contains("<span style=\"font-feature-settings:'tnum' 1\">12</span>"), "\(html)")
+        #expect(html.contains("<span style=\"font-feature-settings:&#39;tnum&#39; 1\">12</span>"), "\(html)")
         #expect(html.contains("font-family:Menlo,var(--rune-sans)"), "\(html)")
         let plain: El<Int> = text("ab")
         #expect(HTMLCSSExporter.textHTML(plain) == "ab")

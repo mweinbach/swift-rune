@@ -121,15 +121,20 @@ layout(std140) uniform RunePass {
     Light lights[8];
 } F;
 
-// Data texture uTex0 stores each primitive as one row of six RGBA32F texels.
+// Data texture uTex0 stores each primitive as six adjacent RGBA32F texels.
 uniform sampler2D uTex0, uTex1, uTex2, uTex3, uTex4, uTex5, uTex6, uTex7;
 #ifndef RUNE_LIGHT_VERTEX
 out vec4 result;
 #endif
+ivec2 primIndex(int i) {
+    int columns = max(textureSize(uTex0, 0).x / 6, 1);
+    return ivec2((i % columns) * 6, i / columns);
+}
 Prim primAt(int i) {
-    return Prim(texelFetch(uTex0, ivec2(0, i), 0), texelFetch(uTex0, ivec2(1, i), 0),
-                texelFetch(uTex0, ivec2(2, i), 0), texelFetch(uTex0, ivec2(3, i), 0),
-                texelFetch(uTex0, ivec2(4, i), 0), texelFetch(uTex0, ivec2(5, i), 0));
+    ivec2 origin = primIndex(i);
+    return Prim(texelFetch(uTex0, origin + ivec2(0, 0), 0), texelFetch(uTex0, origin + ivec2(1, 0), 0),
+                texelFetch(uTex0, origin + ivec2(2, 0), 0), texelFetch(uTex0, origin + ivec2(3, 0), 0),
+                texelFetch(uTex0, origin + ivec2(4, 0), 0), texelFetch(uTex0, origin + ivec2(5, 0), 0));
 }
 float choose(float a, float b, bool c) { return c ? b : a; }
 vec4 choose(vec4 a, vec4 b, bool c) { return c ? b : a; }

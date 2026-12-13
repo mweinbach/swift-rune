@@ -396,7 +396,7 @@ struct TextCloseoutRemainingTests {
         #expect(second == first && atlas.copies == 1)
         atlas.endFrame()
         #expect(atlas.pages.count == 1)
-        #expect(atlas.pages[0].height == 128)
+        #expect(atlas.pages[0].height == 64)
         atlas.invalidate()
         #expect(atlas.pages[0].dirty == 0..<atlas.pages[0].height)
 

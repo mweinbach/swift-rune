@@ -464,7 +464,7 @@ struct MemoSnapshotParityTests {
         #expect(c.regionBuilds == 1)
         #expect(c.innerMemoBuilds == 1)
 
-        // Hide branch -> `keepSince` evicts unvisited `branch`; outer region must not capture `t` from inner memo.
+        // Hiding the branch leaves it cold. The outer region must not capture `t` from its inner memo.
         t.value = 20
         rt.update { s, _ in s = false }
         _ = rt.frame(at: 0.02)
@@ -477,10 +477,20 @@ struct MemoSnapshotParityTests {
         #endif
         #expect(c.innerMemoBuilds == 1)
 
-        // Show branch again -> evicted entry rebuilds!
+        // A quick remount reuses the same entry. Rest must still evict
+        // the branch once hidden, so the following remount rebuilds.
         rt.update { s, _ in s = true }
         _ = rt.frame(at: 0.04)
+        #expect(c.branchBuilds == 1)
+        rt.update { s, _ in s = false }
+        _ = rt.frame(at: 0.06)
+        #expect(rt.memo.coldCount == 1)
+        rt.rest()
+        #expect(rt.memo.coldCount == 0)
+        rt.update { s, _ in s = true }
+        _ = rt.frame(at: 0.08)
         #expect(c.branchBuilds == 2)
+        #expect(c.innerMemoBuilds == 1)
     }
 
     @Test func layoutSizeAndWindowLayoutThresholdInsideMemo() {
@@ -525,6 +535,32 @@ struct MemoSnapshotParityTests {
         _ = rt.frame(at: 0.1)
         #expect(builds.n == initialBuilds + 3)
         #expect(rt.element(byKey: "sz")?.text == "sz=150x10")
+    }
+
+    @Test func memoizedReadsUseTheLayoutThatInvalidatedThem() {
+        let rt = Runtime(state: 123, viewport: Vec2(360, 300)) { width, cx in
+            col().sizeFull()
+                .child(el().key("target").size(Float(width), 20))
+                .child(memo("readout", 0) {
+                    let raw = cx.layout("target")?[2]
+                    let derived = cx.layoutWith("target") { $0[2] }
+                    let size = cx.layoutSize("target")?[0]
+                    let window = cx.windowLayout("target")?[2]
+                    let threshold = cx.windowLayoutWith("target") { $0[2] }
+                    let values = [raw, derived, size, window, threshold].map { String(Int($0 ?? -1)) }
+                    return text(values.joined(separator: ","))
+                })
+        }
+        _ = rt.frame(at: 0)
+        for width in [123, 176, 88, 125] {
+            rt.update { size, tx in
+                size = width
+                tx.instant()
+            }
+            _ = rt.frame(at: rt.currentTime + 0.05)
+            let expected = Array(repeating: String(width), count: 5).joined(separator: ",")
+            #expect(rt.element(byKey: "readout")?.text == expected)
+        }
     }
 
     @Test func regionWithTrackedCellsAndDebugWarnings() {

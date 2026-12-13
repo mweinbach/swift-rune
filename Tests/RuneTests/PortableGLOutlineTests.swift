@@ -1,10 +1,34 @@
 #if (os(macOS) || os(Linux) || os(Windows)) && canImport(CRuneOffscreenGL)
+import Foundation
 import Testing
 @testable import Rune
 
 @MainActor
 @Suite("Portable GPU outline text")
 struct PortableGLOutlineTests {
+    @Test("A compositor preparing the first GPU frame leaves masks usable by the CPU")
+    func cpuHandoverKeepsMasks() throws {
+        let runtime = Runtime(state: (), viewport: Vec2(180, 72), pixelScale: 1) { _, _ in
+            text("Rune").font(TextStyle(size: 22).smoothing(.windfoilChromium)).color(.white)
+        }
+        runtime.clearColor = .black
+        let atlas = runtime.textSystem.glyphAtlas
+        try withTestGLTarget { gl, capture in
+            guard gl.prepareOutlineText(lcd: false).outlines else { return }
+            gl.setRetainCPUForHandover(true)
+            #expect(gl.retainCPUForHandover)
+            gl.attachText(atlas)
+            #expect(atlas.withOutlineStore { $0.support } == .masksOnly)
+            let frame = gl.frame(runtime, at: 0)
+            _ = try capture(frame.width, frame.height) { try gl.draw(frame) }
+            #expect(atlas.withOutlineStore { $0.support } == .masksOnly)
+            #expect(frame.glyphs.texels.contains(where: { $0 > 0 }))
+            gl.setRetainCPUForHandover(false)
+            gl.attachText(atlas)
+            #expect(atlas.withOutlineStore { $0.support } == .drawn)
+        }
+    }
+
     @Test("Native text uses the GL outline shader during live scaling")
     func liveLabel() throws {
         let scale = Live<Float>(1)
@@ -27,12 +51,43 @@ struct PortableGLOutlineTests {
                 if frame.outlines != nil { moving = frame }
             }
             let frame = try #require(moving)
+            #expect(runtime.textSystem.glyphAtlas.withOutlineStore { $0.support } == .drawn)
             let curved = frame.instances.filter { $0.params.y == KIND_GLYPH && $0.radii.w > 0 }
             #expect(curved.count >= 3)
             let pixels = try capture(frame.width, frame.height) { try gl.draw(frame) }
             #expect(stride(from: 0, to: pixels.rgba.count, by: 4).filter { pixels.rgba[$0] > 160 }.count > 80)
             #expect(runtime.textSystem.outlineRendererSupport == nil)
             #expect(!runtime.textSystem.glyphAtlas.defersOutlineMasks)
+        }
+    }
+
+    @Test("Fused horizontal RGB and BGR match three independent coverage samples")
+    func fusedChannels() throws {
+        try withTestGLTarget { fused, capture in
+            let fast = "else if (!vertical) {\n        spatial = outline_horizontal_rgb"
+            let source = try PortableGLRenderer.bundledShader("outline.frag")
+            try #require(source.contains(fast))
+            let scalar = try PortableGLRenderer(resolve: OffscreenGLContext.resolve,
+                                                isGLES: OffscreenGLContext.isGLES) { name in
+                guard name == "outline.frag" else { return try PortableGLRenderer.bundledShader(name) }
+                return source.replacingOccurrences(of: fast, with: "else if (false) {\n        spatial = outline_horizontal_rgb")
+            }
+            defer { scalar.close() }
+            let supported = fused.prepareOutlineText(lcd: true)
+            let comparison = scalar.prepareOutlineText(lcd: true)
+            #expect(supported.lcd == comparison.lcd)
+            guard supported.lcd && comparison.lcd else { return }
+            for (mode, layout) in [(2, 1), (2, 2), (4, 2), (4, 0)] {
+                var frame = try CpuBootOutlineTests.frame(mode: Float(mode), lcd: true, layer: false)
+                frame.instances[0].uv.x = Float(layout)
+                for zoom: Float in [0.73, 1, 1.25, 1.65, 2.75] {
+                    frame.instances[0].radii.w = zoom
+                    let expected = try capture(frame.width, frame.height) { try scalar.draw(frame) }
+                    let actual = try capture(frame.width, frame.height) { try fused.draw(frame) }
+                    let high = zip(expected.rgba, actual.rgba).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
+                    #expect(high <= 1, "mode \(mode) layout \(layout) zoom \(zoom) error \(high)")
+                }
+            }
         }
     }
 
@@ -43,7 +98,8 @@ struct PortableGLOutlineTests {
             #expect(support.outlines)
             let cases: [(Float, Bool, Bool)] = [
                 (0, false, false), (2, true, false), (2, false, false),
-                (2, true, true), (0, false, true), (3, false, false)
+                (2, true, true), (0, false, true), (3, false, false),
+                (4, true, false), (4, true, true), (4, false, false)
             ]
             for (mode, lcd, layer) in cases {
                 let frame = try CpuBootOutlineTests.frame(mode: mode, lcd: lcd, layer: layer)
@@ -166,6 +222,12 @@ struct PortableGLOutlineTests {
         }
         defer { gl.close() }
         #expect(!gl.prepareOutlineText(lcd: true).outlines)
+        #expect(gl.uberShader == "unavailable")
+        let atlas = GlyphAtlas(width: 64, height: 64)
+        gl.attachText(atlas)
+        #expect(atlas.withOutlineStore { $0.support } == .unavailable)
+        CpuBoot.attachText(atlas)
+        #expect(atlas.withOutlineStore { $0.support } == .drawn)
         #expect(!gl.prepareOutlineText(lcd: false).outlines)
         #expect(attempts == 1)
         let glyph = RenderInstance(rect: SIMD4(0, 0, 1, 1), fill: SIMD4(repeating: 1),

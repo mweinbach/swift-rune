@@ -19,7 +19,7 @@ extension Runtime {
     /// `El.onDropFileHandles` under `point` hears `onDropHover(true)` (`drag_file_handles` /
     /// `drag_file_handles_with`).
     public func dragFileHandles(at point: Vec2?, mods: Mods = .none, allowed: DragOperations = .copy, at now: Double = 0.0) {
-        _ = dragHandlePayload(at: point, meta: FileDragMeta(mods: mods, allowed: allowed), at: now)
+        dragPayload(.opaqueHandles, at: point, meta: FileDragMeta(mods: mods, allowed: allowed), at: now)
     }
 
     /// Cross-target `handles` dropped at `point` (window points, or `nil` when the platform
@@ -33,199 +33,355 @@ extension Runtime {
         operation: DragOperation? = nil,
         at now: Double = 0.0
     ) {
-        let meta = FileDragMeta(mods: mods, allowed: allowed)
-        if !liveVisible || holdsFileStep(aims: true) || !fileDragSession.heldHandleSteps.isEmpty {
-            fileDragSession.heldHandleSteps.append(.drop(handles: handles, point: point, meta: meta, operation: operation, at: now))
-            return
-        }
-        performDropFileHandles(handles, at: point, meta: meta, operation: operation, at: now)
+        let meta = FileDragMeta(mods: mods, allowed: allowed, selected: operation)
+        dropPayload(.handles(handles), at: point, meta: meta, at: now)
     }
 
-    internal func dragHandlePayload(at point: Vec2?, meta: FileDragMeta, at now: Double) -> Bool {
-        if !liveVisible || holdsFileStep(aims: true) || !fileDragSession.heldHandleSteps.isEmpty {
-            fileDragSession.heldHandleSteps.append(.drag(point: point, meta: meta, at: now))
-            return true
-        }
-        return performDragHandlePayload(at: point, meta: meta, at: now)
-    }
+    // MARK: Hover and feedback
 
-    // MARK: Hover (`drag_payload_with` + `hover_files` for `DragPayload::OpaqueHandles`)
-
-    /// Returns whether anything this step aims at changed (a new target, observers within, the
-    /// point, modifiers, or the operation the target's feedback resolves).
+    /// Resolves the target on every move. A dual drag can change representation when
+    /// it enters another element, without changing its window-wide identifier.
     @discardableResult
-    internal func performDragHandlePayload(at point: Vec2?, meta: FileDragMeta, at now: Double) -> Bool {
+    internal func performDragPayload(
+        _ payload: FileDragPayload, at point: Vec2?, meta: FileDragMeta, at now: Double
+    ) -> Bool {
         currentTime = now
-        let previousPoint = draggedFilesPoint
-        let previousMeta = fileDragSession.meta
-        let previousOp = sync2921.activeDropOperation
+        let moved = draggedFilesPoint != point
+        let metaChanged = fileDragSession.meta != meta
+        let entering = fileDragSession.payload != payload
+        let previousFeedback = fileDragSession.feedback
         let id = fileDragSession.currentOrAllocId()
-        let entering = fileDragSession.payload != .opaqueHandles
-        fileDragSession.payload = .opaqueHandles
-        fileDragSession.endingId = nil
-        fileDragSession.meta = meta
+        fileDragSession.payload = payload
+        setFileDragMeta(meta, paths: payload.txPaths)
         draggedFilesPoint = point
-        sync2921.activeDragPaths = []
-        sync2921.activeDragMods = meta.mods
-        sync2921.activeDragOperations = meta.allowed
+        let windowChanged = notifyFileDragEnter(id: id, payload: payload, meta: meta, at: now)
+        guard !filesHeld else { return windowChanged }
 
-        var changed = notifyFileDragEnter(id: id, payload: .opaqueHandles, meta: meta, at: now) || entering
-        let target = point.flatMap { handleHoverTarget(at: $0) }
-        let feedback = evaluateHandleFeedback(target: target, id: id, at: point, meta: meta)
-        sync2921.activeDropOperation = feedback.operation
-        let context = HandleDragContext(id: id, point: point, meta: meta, operation: feedback.operation)
-
-        if target?.path != dropHoverPath || (target != nil && !dropHoverAccepted) {
+        let target = externalDropTarget(payload, at: point, meta: meta, id: id)
+        let feedback = evaluateDropFeedback(target: target, id: id, at: point, meta: meta)
+        let caretMoved = externalTextCaret != target?.inputCaret
+        setExternalTextCaret(target?.inputCaret)
+        let accepted = target?.takesSome == true
+        let changed = target?.path != dropHoverPath || accepted != dropHoverAccepted
+        if changed {
             endFileDropHover(at: now)
-            if let target {
-                dropHoverPath = target.path
-                dropHoverKey = target.key
-                dropHoverAccepted = true
-                let onHover = target.drop?.onDropHover
-                activeDropHoverEnd = onHover.map { cb in { state, tx in cb(&state, false, &tx) } }
-                fileDragSession.hoverOperationOverride = nil
-                if let onHover {
-                    var tx = handleDragTx(context, rect: target.rect, at: now)
-                    onHover(&state, true, &tx)
-                    recordHandleHoverOverride(tx, path: target.path, meta: meta)
-                    applyTx(tx, at: now)
-                    if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-                }
-            }
-            changed = true
+            fileDragSession.hoverOperationOverride = nil
+            fileDragSession.hoverDescriptionOverride = nil
         }
-
-        changed = updateHandleHoverWithin(at: point, context: context, at: now) || changed
-
-        let moved = previousPoint != point
-        let metaChanged = previousMeta != meta
-        if let target, let point, moved || metaChanged || changed, let onMove = target.drop?.onDropMove {
-            var tx = handleDragTx(context, rect: target.rect, at: now)
-            tx.dropPoint = fileDropPoint(windowPos: point, rect: target.rect)
-            onMove(&state, [], &tx)
-            recordHandleHoverOverride(tx, path: target.path, meta: meta)
-            applyTx(tx, at: now)
-            if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-        }
-        if let point, moved || metaChanged {
-            for path in handleMoveWithinChain(at: point) {
-                guard let idx = nodeByPath[path], let onMoveWithin = flatNodes[idx].el.handlers.drop?.onDropMoveWithin else { continue }
-                let rect = presentedRectByPath[path] ?? flatNodes[idx].targetRect
-                var tx = handleDragTx(context, rect: rect, at: now)
-                onMoveWithin(&state, fileDropPointerEvent(windowPos: point, rect: rect), &tx)
+        fileDragSession.feedback = feedback
+        fileDragSession.feedbackPoint = point
+        fileDragSession.feedbackMeta = meta
+        fileDragSession.feedbackCommit = commitCount
+        sync2921.activeDropOperation = meta.reportedOperation(feedback)
+        var context = DragContext(
+            id: id, point: point, paths: payload.txPaths, meta: meta, operation: sync2921.activeDropOperation
+        )
+        if changed, let target {
+            dropHoverPath = target.path
+            dropHoverKey = target.key
+            dropHoverAccepted = accepted
+            let onHover = accepted ? target.drop?.onDropHover : target.drop?.onDropRejectedHover
+            activeDropHoverEnd = onHover.map { cb in { state, tx in cb(&state, false, &tx) } }
+            if let onHover {
+                var tx = dragTx(context, path: target.path, rect: target.rect, at: now)
+                invokeInputHandler(&tx) { state, tx in onHover(&state, true, &tx) }
+                recordDropOverrides(tx, meta: meta)
                 applyTx(tx, at: now)
                 if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
             }
         }
-        pendingDropHoverChanged = pendingDropHoverChanged || changed
-        return changed || moved || metaChanged || previousOp != feedback.operation
-            || target.map { $0.drop?.dropFeedback != nil } == true
+        applyDropOverrides(meta)
+        context.operation = sync2921.activeDropOperation
+        // Passive ancestors see text only when an element in the chain accepts text.
+        let withinPoint = payload.isFileDrag || target != nil ? point : nil
+        var withinChanged = updateDropHoverWithin(at: withinPoint, context: context, at: now)
+        var scheduledMove = false
+        if let point, accepted, target?.drop?.onDropMove != nil,
+           changed || metaChanged || entering || moved {
+            scheduledMove = pendingDropMovePoint == nil
+            pendingDropMovePoint = point
+        }
+        if let withinPoint, moved || metaChanged || entering {
+            for path in handleMoveWithinChain(at: withinPoint) {
+                guard let idx = nodeByPath[path], let callback = flatNodes[idx].el.handlers.drop?.onDropMoveWithin else { continue }
+                let rect = presentedRectByPath[path] ?? flatNodes[idx].targetRect
+                var tx = dragTx(context, path: path, rect: rect, at: now)
+                invokeInputHandler(&tx) { state, tx in
+                    callback(&state, fileDropPointerEvent(windowPos: withinPoint, rect: rect), &tx)
+                }
+                applyTx(tx, at: now)
+                if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
+                withinChanged = true
+            }
+        }
+        let wake = entering || caretMoved || windowChanged || changed || withinChanged || scheduledMove || metaChanged
+            || previousFeedback != fileDragSession.feedback || target?.drop?.dropFeedback != nil
+        pendingDropHoverChanged = pendingDropHoverChanged || wake
+        return wake
     }
 
-    // MARK: Drop (`run_drop_handles`)
+    internal func recordDropOverrides(_ tx: Tx, meta: FileDragMeta) {
+        if let op = tx.dropOperationOverride {
+            fileDragSession.hoverOperationOverride = .some(op.flatMap { meta.allowed.contains($0) ? $0 : nil })
+        }
+        if let desc = tx.dropDescriptionOverride { fileDragSession.hoverDescriptionOverride = .some(desc) }
+        applyDropOverrides(meta)
+    }
 
-    internal func performDropFileHandles(_ handles: [RuneFileHandle], at point: Vec2?, meta: FileDragMeta, operation: DragOperation?, at now: Double) {
+    private func applyDropOverrides(_ meta: FileDragMeta) {
+        guard var feedback = fileDragSession.feedback else { return }
+        if let op = fileDragSession.hoverOperationOverride {
+            feedback = feedback.withOperation(op).withAccepted(nil).constrained(to: meta.allowed)
+        }
+        if let desc = fileDragSession.hoverDescriptionOverride { feedback = feedback.withDescription(desc) }
+        fileDragSession.feedback = feedback
+        sync2921.activeDropOperation = meta.reportedOperation(feedback)
+    }
+
+    // MARK: Drop
+
+    /// A feedback callback may refuse an uncommitted operation. An explicit operation
+    /// committed by the host wins over a preference expressed while hovering.
+    @discardableResult
+    internal func performDropPayload(
+        _ content: ExternalDropContent, at point: Vec2?, meta: FileDragMeta, at now: Double
+    ) -> Bool {
         let inputMark = beginInputDispatch(at: now, routed: true)
         defer { endInputDispatch(inputMark) }
         currentTime = now
+        flushDropMove(at: now)
+        cancelPendingAsk()
         let id = fileDragSession.currentOrAllocId()
-        let previousOverride = fileDragSession.hoverOperationOverride
-        fileDragSession.hoverOperationOverride = nil
-        fileDragSession.overId = nil
-        fileDragSession.payload = nil
-        fileDragSession.endingId = id
-        draggedFilesPoint = nil
-
-        let target = point.flatMap { handleDropTarget(at: $0, handles: handles) }
-        let baseFeedback = evaluateHandleFeedback(target: target, id: id, at: point, meta: meta)
+        let targetPoint: Vec2?
+        if case .paths = content { targetPoint = point ?? draggedFilesPoint } else { targetPoint = point }
+        let target: ExternalDropTarget?
+        if case .handles(let handles) = content {
+            target = handleDropTarget(at: targetPoint, handles: handles)
+        } else {
+            target = externalDropTarget(content.payload, at: targetPoint, meta: meta, id: id)
+        }
+        let feedback = evaluateDropFeedback(target: target, id: id, at: targetPoint, meta: meta)
+        let traceTiming = beginInteraction("on_drop_files", 3, nil)
+        defer { endInteraction(traceTiming) }
+        let previousOverride = target?.path == dropHoverPath ? fileDragSession.hoverOperationOverride : nil
+        endFileDragSession()
         endFileDropHover(at: now)
-        endOpaqueHandleHoverWithin(at: now)
+        endDropHoverWithin(at: now)
 
         var claimed = false
-        if let target, let spec = target.handles {
-            var resolvedOp = operation ?? baseFeedback.operation
+        var armedAsk = false
+        if let target {
+            var operation = meta.selected ?? feedback.resolvedOperation(meta.mods)
             var hadOverride = target.drop?.dropFeedback != nil
-            if operation == nil, let previousOverride, previousOverride.path == target.path {
-                resolvedOp = previousOverride.operation.flatMap { meta.allowed.contains($0) ? $0 : nil }
+            if meta.selected == nil, let previousOverride {
+                operation = previousOverride.flatMap { meta.allowed.contains($0) ? $0 : nil }
                 hadOverride = true
             }
-            let refusedByFeedback = operation == nil && hadOverride && resolvedOp == nil
-            var tx = makeTx(at: now)
-            tx.setFileDragContext(
-                id: id,
-                point: point.map { fileDropPoint(windowPos: $0, rect: target.rect) },
-                paths: [],
-                mods: meta.mods,
-                allowed: meta.allowed,
-                operation: resolvedOp
+            let refused = meta.selected == nil && hadOverride && operation == nil
+            let context = DragContext(
+                id: id, point: targetPoint, paths: target.paths, meta: meta, operation: operation
             )
-            var ran = false
-            if !target.accepted.isEmpty, !refusedByFeedback, let onDrop = spec.onDropFileHandles {
-                onDrop(&state, target.accepted, &tx)
-                ran = true
-                claimed = true
+            var tx = dragTx(context, path: target.path, rect: target.rect, at: now)
+            if operation == .ask && target.takesSome && !refused {
+                fileDragSession.pendingAskId = id
+                armedAsk = true
             }
-            if !target.rejected.isEmpty {
-                if let onReject = spec.onDropRejectedFileHandles {
-                    onReject(&state, target.rejected, &tx)
+            var ran = false
+            switch (content, target.opaque) {
+            case (.handles, _):
+                if !target.accepted.isEmpty, !refused, let callback = target.handles?.onDropFileHandles {
+                    invokeInputHandler(&tx) { state, tx in callback(&state, target.accepted, &tx) }
                     ran = true
-                    claimed = true
-                } else if spec.claimsRejectsHandles(target.drop), !refusedByFeedback {
-                    claimed = true
+                }
+                if !target.rejected.isEmpty {
+                    if let callback = target.handles?.onDropRejectedFileHandles {
+                        invokeInputHandler(&tx) { state, tx in callback(&state, target.rejected, &tx) }
+                        ran = true
+                    } else if !refused && target.handles?.claimsRejectsHandles(target.drop) == true {
+                        claimed = true
+                    }
+                }
+            case (.text(let text), _), (.pathsAndText(_, let text), true):
+                if !refused, let caret = target.inputCaret, operation != nil {
+                    claimed = insertExternalText(text, at: caret, now: now)
+                } else if !refused, let callback = target.drop?.onDropText {
+                    invokeInputHandler(&tx) { state, tx in callback(&state, text, &tx) }
+                    ran = true
+                }
+            case (.paths, _), (.pathsAndText, false):
+                if !target.acceptedPaths.isEmpty, !refused, let callback = target.drop?.onDropFiles {
+                    invokeInputHandler(&tx) { state, tx in callback(&state, target.acceptedPaths, &tx) }
+                    ran = true
+                }
+                if !target.rejectedPaths.isEmpty {
+                    if let callback = target.drop?.onDropRejected {
+                        invokeInputHandler(&tx) { state, tx in callback(&state, target.rejectedPaths, &tx) }
+                        ran = true
+                    } else if !refused && target.drop?.claimsRejects == true {
+                        claimed = true
+                    }
                 }
             }
             if ran {
+                claimed = true
                 tx.clearFileDragContext()
                 applyTx(tx, at: now)
                 if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
             }
         }
+        // Preserve the Swift-only window fallback for unclaimed path drops.
+        let paths = content.payload.txPaths
+        if target == nil, !paths.isEmpty, let appDrop = onAppFileDrop {
+            var tx = makeTx(at: now)
+            tx.setFileDragContext(
+                id: id, point: targetPoint.map { PointerPress(window: $0, local: $0, elementSize: viewport) },
+                paths: paths, mods: meta.mods, allowed: meta.allowed, operation: meta.selected
+            )
+            invokeInputHandler(&tx) { state, tx in appDrop(&state, paths, &tx) }
+            applyTx(tx, at: now)
+            if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
+            claimed = true
+        }
+        if !claimed && armedAsk {
+            cancelPendingAsk()
+        } else if !armedAsk && meta.selected == .ask {
+            fileDragSession.pendingDropFinishes.append((id, nil))
+        }
         fileDragSession.lastDropClaimed = claimed
-        sync2921.activeDropOperation = nil
-        resetFileDragMeta()
         notifyFileDragLeave(at: now)
+        return claimed
     }
 
     // MARK: Targets & feedback
 
-    internal struct HandleDropTarget {
+    internal struct ExternalDropTarget {
         var path: String
         var key: String?
         var rect: MotionRect
         var drop: DropSpec<State>?
         var handles: DropFileHandlesSpec<State>?
-        var accepted: [RuneFileHandle]
-        var rejected: [RuneFileHandle]
-        /// An opaque hover accepts before the names are known (`Target::opaque`).
+        var accepted: [RuneFileHandle] = []
+        var rejected: [RuneFileHandle] = []
+        var paths: [URL] = []
+        var acceptedPaths: [URL] = []
+        var rejectedPaths: [URL] = []
+        /// Opaque handle hovers and text drags have no path-based filters.
         var opaque: Bool
+        var inputCaret: InputDropCaret? = nil
 
-        var takesSome: Bool { opaque || !accepted.isEmpty }
+        var takesSome: Bool { opaque || !accepted.isEmpty || !acceptedPaths.isEmpty }
     }
 
-    internal struct HandleDragContext {
+    internal struct DragContext {
         var id: FileDragId
         var point: Vec2?
+        var paths: [URL]
         var meta: FileDragMeta
         var operation: DragOperation?
     }
 
-    /// `drop_target_in_chain` for `DragPayload::OpaqueHandles`: the innermost element that takes
-    /// handle drops.
-    internal func handleHoverTarget(at point: Vec2) -> HandleDropTarget? {
-        guard let hit = hitTestDetailed(at: point, canRepaintDuringQuery: true, predicate: { node in
-            node.el.handlers.dropFileHandles?.takesHandleDrop == true
+    /// A destination with an explicit file rejection handler also wins over text fallback.
+    /// Query the operation for the current native drag without moving it,
+    /// running enter/leave callbacks or publishing new hover state.
+    public func evaluateDropOperation() -> DragOperation? {
+        guard let id = fileDragSession.overId, let payload = fileDragSession.payload else { return nil }
+        let point = draggedFilesPoint
+        let meta = fileDragSession.meta
+        if let feedback = fileDragSession.feedback,
+           fileDragSession.feedbackCommit == commitCount, fileDragSession.feedbackPoint == point,
+           fileDragSession.feedbackMeta == meta {
+            return feedback.resolvedOperation(meta.mods)
+        }
+        let target = externalDropTarget(payload, at: point, meta: meta, id: id)
+        return evaluateDropFeedback(target: target, id: id, at: point, meta: meta).resolvedOperation(meta.mods)
+    }
+
+    private func externalDropTarget(
+        _ payload: FileDragPayload, at point: Vec2?, meta: FileDragMeta, id: FileDragId
+    ) -> ExternalDropTarget? {
+        let paths = payload.txPaths
+        if !paths.isEmpty, let target = pathDropTarget(paths, at: point, id: id, meta: meta) { return target }
+        if case .paths = payload { return nil }
+        if payload != .opaqueHandles, let point,
+           let top = hitTestDetailed(at: point, predicate: { [self] node in
+               node.el.handlers.drop?.onDropText != nil || admitsNodeHit(node)
+           }) {
+            // Explicit text handlers win at the same level and within the
+            // editor. A file destination has already had first refusal.
+            var current: Int? = top.node.index
+            while let i = current, flatNodes.indices.contains(i) {
+                let node = flatNodes[i]
+                if node.el.handlers.drop?.onDropText != nil { break }
+                if let field = textboxInput(i) {
+                    let input = flatNodes[field]
+                    if input.el.handlers.drop?.onDropText != nil { break }
+                    if let caret = inputDropCaret(field, at: point) {
+                        return ExternalDropTarget(path: input.path, key: input.key,
+                            rect: presentedRectByPath[input.path] ?? input.targetRect, drop: nil,
+                            handles: nil, opaque: true, inputCaret: caret)
+                    }
+                }
+                current = node.parentIndex
+            }
+        }
+        let accepts: (FlatNode) -> Bool = { node in
+            if payload == .opaqueHandles { return node.el.handlers.dropFileHandles?.takesHandleDrop == true }
+            return node.el.handlers.drop?.onDropText != nil
+        }
+        guard let hit = externalDropHit(at: point, predicate: accepts) else { return nil }
+        return ExternalDropTarget(
+            path: hit.node.path, key: hit.node.key, rect: hit.rect, drop: hit.node.el.handlers.drop,
+            handles: hit.node.el.handlers.dropFileHandles, opaque: true
+        )
+    }
+
+    /// The active modal or app root receives drops whose host omitted the position.
+    private func externalDropHit(
+        at point: Vec2?, predicate: (FlatNode) -> Bool
+    ) -> (node: FlatNode, rect: MotionRect)? {
+        if let point {
+            return withoutActuallyEscaping(predicate) { test in
+                guard let hit = hitTestDetailed(at: point, canRepaintDuringQuery: true, predicate: test) else { return nil }
+                return (hit.node, hit.rect)
+            }
+        }
+        guard !flatNodes.isEmpty else { return nil }
+        let root = activeModalPath.flatMap { currentNodeIndex($0) } ?? playgroundAppRootNodeIndex()
+        guard flatNodes.indices.contains(root), !subtreeExiting(root) else { return nil }
+        let node = flatNodes[root]
+        guard !node.effectiveInert, predicate(node) else { return nil }
+        return (node, presentedRectByPath[node.path] ?? node.targetRect)
+    }
+
+    internal func pathDropTarget(
+        _ paths: [URL], at point: Vec2?, id: FileDragId?, meta: FileDragMeta
+    ) -> ExternalDropTarget? {
+        var split: (accepted: [URL], rejected: [URL]) = ([], [])
+        guard let hit = externalDropHit(at: point, predicate: { node in
+            guard let spec = node.el.handlers.drop else { return false }
+            let rect = presentedRectByPath[node.path] ?? node.targetRect
+            let info = DropInfo(paths: paths, point: point.map { fileDropPointerEvent(windowPos: $0, rect: rect) },
+                                mods: meta.mods, allowed: meta.allowed, dragId: id)
+            // Swift filters can trigger a repaint during a query, including a filter-only
+            // overlay. Evaluate them before deciding whether this element consumes the files.
+            if withTurnRead({ spec.acceptsDrag?($0, info) }) == false {
+                split = ([], paths)
+            } else {
+                split = spec.split(paths)
+                if spec.onDropFiles == nil { split = ([], paths) }
+            }
+            return !split.accepted.isEmpty || (!split.rejected.isEmpty && spec.claimsRejects)
         }) else { return nil }
-        let el = hit.node.el
-        return HandleDropTarget(
-            path: hit.node.path, key: hit.node.key, rect: hit.rect,
-            drop: el.handlers.drop, handles: el.handlers.dropFileHandles,
-            accepted: [], rejected: [], opaque: true
+        return ExternalDropTarget(
+            path: hit.node.path, key: hit.node.key, rect: hit.rect, drop: hit.node.el.handlers.drop,
+            handles: hit.node.el.handlers.dropFileHandles, paths: paths, acceptedPaths: split.accepted,
+            rejectedPaths: split.rejected, opaque: false
         )
     }
 
     /// `drop_handle_target_in_chain`: the innermost element that takes some of `handles`, or
     /// that claims handle rejects.
-    internal func handleDropTarget(at point: Vec2, handles: [RuneFileHandle]) -> HandleDropTarget? {
+    internal func handleDropTarget(at point: Vec2?, handles: [RuneFileHandle]) -> ExternalDropTarget? {
         func split(_ node: FlatNode) -> (accepted: [RuneFileHandle], rejected: [RuneFileHandle], claims: Bool)? {
             guard let spec = node.el.handlers.dropFileHandles else { return nil }
             let claims = spec.claimsRejectsHandles(node.el.handlers.drop)
@@ -233,12 +389,12 @@ extension Runtime {
             let (accepted, rejected) = spec.splitHandles(handles, accepts: node.el.handlers.drop?.accepts)
             return (accepted, rejected, claims)
         }
-        guard let hit = hitTestDetailed(at: point, canRepaintDuringQuery: true, predicate: { node in
+        guard let hit = externalDropHit(at: point, predicate: { node in
             guard let s = split(node) else { return false }
             return !s.accepted.isEmpty || (!s.rejected.isEmpty && s.claims)
         }), let s = split(hit.node) else { return nil }
         let el = hit.node.el
-        return HandleDropTarget(
+        return ExternalDropTarget(
             path: hit.node.path, key: hit.node.key, rect: hit.rect,
             drop: el.handlers.drop, handles: el.handlers.dropFileHandles,
             accepted: s.accepted, rejected: s.rejected, opaque: false
@@ -247,21 +403,24 @@ extension Runtime {
 
     /// `evaluate_handle_feedback` / `evaluate_target_feedback`: the target's `El.dropFeedback`,
     /// constrained to what the source allows, or a copy when it takes the drag.
-    internal func evaluateHandleFeedback(target: HandleDropTarget?, id: FileDragId, at point: Vec2?, meta: FileDragMeta) -> DropFeedback {
+    internal func evaluateDropFeedback(target: ExternalDropTarget?, id: FileDragId, at point: Vec2?, meta: FileDragMeta) -> DropFeedback {
         guard let target else { return .none() }
+        if target.inputCaret != nil {
+            let operation: DragOperation? = meta.allowed.contains(.copy) ? .copy :
+                (meta.allowed.contains(.move) ? .move : nil)
+            return DropFeedback(operation: operation)
+        }
         if let feedback = target.drop?.dropFeedback {
             let info = DropInfo(
-                paths: [],
+                paths: target.paths,
                 point: point.map { fileDropPointerEvent(windowPos: $0, rect: target.rect) },
                 mods: meta.mods,
                 allowed: meta.allowed,
                 dragId: id
             )
-            var result = feedback(state, info)
-            if let op = result.operation, !meta.allowed.contains(op) { result.operation = nil }
-            return result
+            return withTurnRead { feedback($0, info) }.constrained(to: meta.allowed)
         }
-        let rejectsTaken = !target.rejected.isEmpty
+        let rejectsTaken = (!target.rejected.isEmpty || !target.rejectedPaths.isEmpty)
             && (target.drop?.onDropRejected != nil || target.handles?.onDropRejectedFileHandles != nil)
         let acceptsDrop = target.takesSome || rejectsTaken
         return DropFeedback(operation: acceptsDrop && meta.allowed.contains(.copy) ? .copy : nil)
@@ -295,16 +454,16 @@ extension Runtime {
 
     /// Moves the `El.onDropHoverWithin` observers to those around `point`: `false` (with the drag
     /// cleared) for the ones left, `true` (with the drag) for the ones entered.
-    private func updateHandleHoverWithin(at point: Vec2?, context: HandleDragContext?, at now: Double) -> Bool {
+    private func updateDropHoverWithin(at point: Vec2?, context: DragContext?, at now: Double) -> Bool {
         let next = handleHoverWithinChain(at: point)
         let previous = sync2921.activeDropHoverWithinPaths
         sync2921.activeDropHoverWithinPaths = Set(next)
         var ran = false
         for path in previous.sorted() where !next.contains(path) {
             guard let idx = nodeByPath[path], let onWithin = flatNodes[idx].el.handlers.drop?.onDropHoverWithin else { continue }
-            var tx = makeTx(at: now)
+            var tx = makeTx(at: now, source: idx)
             tx.clearFileDragContext()
-            onWithin(&state, false, &tx)
+            invokeInputHandler(&tx) { state, tx in onWithin(&state, false, &tx) }
             applyTx(tx, at: now)
             if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
             ran = true
@@ -313,8 +472,8 @@ extension Runtime {
             guard let idx = nodeByPath[path], let onWithin = flatNodes[idx].el.handlers.drop?.onDropHoverWithin else { continue }
             let rect = presentedRectByPath[path] ?? flatNodes[idx].targetRect
             var tx: Tx
-            if let context { tx = handleDragTx(context, rect: rect, at: now) } else { tx = makeTx(at: now); tx.clearFileDragContext() }
-            onWithin(&state, true, &tx)
+            if let context { tx = dragTx(context, path: path, rect: rect, at: now) } else { tx = makeTx(at: now, source: idx); tx.clearFileDragContext() }
+            invokeInputHandler(&tx) { state, tx in onWithin(&state, true, &tx) }
             applyTx(tx, at: now)
             if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
             ran = true
@@ -322,33 +481,26 @@ extension Runtime {
         return ran
     }
 
-    /// Ends the observers within of an opaque handle drag that left or dropped.
-    internal func endOpaqueHandleHoverWithin(at now: Double) {
+    /// Ends the observers within of an external drag that left or dropped.
+    internal func endDropHoverWithin(at now: Double) {
         guard !sync2921.activeDropHoverWithinPaths.isEmpty else { return }
-        _ = updateHandleHoverWithin(at: nil, context: nil, at: now)
+        _ = updateDropHoverWithin(at: nil, context: nil, at: now)
     }
 
     // MARK: Drag context helpers
 
-    /// `set_tx_drag(tx, Some(id), drop_point, payload.tx_paths(), meta, op)` for an opaque drag.
-    private func handleDragTx(_ context: HandleDragContext, rect: MotionRect, at now: Double) -> Tx {
-        var tx = makeTx(at: now)
+    /// `set_tx_drag(tx, Some(id), drop_point, payload.tx_paths(), meta, op)`.
+    private func dragTx(_ context: DragContext, path: String, rect: MotionRect, at now: Double) -> Tx {
+        var tx = makeTx(at: now, sourcePath: path)
         tx.setFileDragContext(
             id: context.id,
             point: context.point.map { fileDropPoint(windowPos: $0, rect: rect) },
-            paths: [],
+            paths: context.paths,
             mods: context.meta.mods,
             allowed: context.meta.allowed,
             operation: context.operation
         )
         return tx
-    }
-
-    /// `Over::tx_op_override`: the operation a hover callback set (`Tx.setDropOperation`), for
-    /// the drop on the same target.
-    private func recordHandleHoverOverride(_ tx: Tx, path: String, meta: FileDragMeta) {
-        guard let override = tx.dropOperationOverride else { return }
-        fileDragSession.hoverOperationOverride = (path, override.flatMap { meta.allowed.contains($0) ? $0 : nil })
     }
 
     internal func fileDropPoint(windowPos: Vec2, rect: MotionRect) -> PointerPress {
@@ -378,8 +530,15 @@ extension Runtime {
     /// `dropHoverPath` state's `endDropHover`): `false` to the hovered target, with the drag
     /// cleared.
     internal func endFileDropHover(at now: Double, why: UInt16 = CommitWhy.input) {
-        guard dropHoverPath != nil else { return }
+        guard let path = dropHoverPath else { return }
         let endFn = activeDropHoverEnd
+        fileDragSession.hoverOperationOverride = nil
+        fileDragSession.hoverDescriptionOverride = nil
+        fileDragSession.feedback = nil
+        fileDragSession.feedbackMeta = nil
+        fileDragSession.feedbackPoint = nil
+        fileDragSession.feedbackCommit = nil
+        sync2921.activeDropOperation = nil
         dropHoverPath = nil
         dropHoverKey = nil
         dropHoverAccepted = false
@@ -387,9 +546,9 @@ extension Runtime {
         pendingDropMovePoint = nil
         lastEmittedDropMovePoint = nil
         guard let endFn else { return }
-        var tx = makeTx(at: now)
+        var tx = makeTx(at: now, sourcePath: path)
         tx.clearFileDragContext()
-        endFn(&state, &tx)
+        invokeInputHandler(&tx, endFn)
         applyTx(tx, at: now, why: why)
         if !tx.liveOnlyRequested { dirtyCommit(at: now, why: why) }
     }

@@ -5,6 +5,7 @@ import Foundation
 final class LinuxSystemTray {
     private let handle: OpaquePointer
     private var currentSpec: TraySpec
+    private var menu: DbusMenuModel
 
     private final class Observer {
         let send: @Sendable (TrayEvent) -> Void
@@ -12,7 +13,8 @@ final class LinuxSystemTray {
     }
 
     init(_ spec: TraySpec, onEvent: @escaping @Sendable (TrayEvent) -> Void) throws {
-        let model = try Self.model(spec)
+        menu = DbusMenuModel(items: spec.menu)
+        let model = try Self.model(spec, menu: menu)
         let observer = Unmanaged.passRetained(Observer(onEvent)).toOpaque()
         var message = [CChar](repeating: 0, count: 512)
         guard let handle = rune_linux_tray_open(model, observer, { context, item, token in
@@ -46,44 +48,49 @@ final class LinuxSystemTray {
             }
         }
         let keepPixels = currentSpec.icon == spec.icon
-        rune_linux_tray_update(handle, try Self.model(spec, keepPixels: keepPixels), keepPixels ? 1 : 0)
+        var replacement = menu
+        replacement.update(spec.menu)
+        let model = try Self.model(spec, menu: replacement, keepPixels: keepPixels)
+        rune_linux_tray_update(handle, model, keepPixels ? 1 : 0)
+        menu = replacement
         currentSpec = spec
     }
 
-    private static func model(_ spec: TraySpec, keepPixels: Bool = false) throws -> OpaquePointer {
+    private static func model(_ spec: TraySpec, menu: DbusMenuModel, keepPixels: Bool = false) throws -> OpaquePointer {
         let icon = try spec.icon?.validated()
         // NUL cannot occur in a D-Bus STRING. Reject it before crossing the C string boundary.
-        func valid(_ text: String) -> Bool { !text.utf8.contains(0) }
+        func valid(_ text: String?) -> Bool { text?.utf8.contains(0) != true }
         guard valid(spec.id), valid(spec.title), valid(spec.tooltip), valid(spec.iconName),
-              spec.menu.allSatisfy({ item in
-                  switch item {
-                  case .separator: return true
-                  case let .action(id, label, _), let .check(id, label, _, _):
-                      return valid(id) && valid(label)
-                  }
+              menu.ids.allSatisfy({ id in
+                  guard let node = menu.node(id) else { return false }
+                  return valid(node.action) && valid(node.label) && valid(node.shortcut?.keyName)
               }) else { throw TrayError.backend("A tray string contains a NUL character") }
 
-        let model: OpaquePointer?
+        guard let model = rune_linux_tray_spec(spec.id, spec.title, spec.tooltip, spec.iconName, nil, 0, 0)
+        else { throw TrayError.backend("Could not create the StatusNotifierItem") }
+        rune_linux_tray_options(model, spec.menuOnPrimaryClick ? 1 : 0) { context, status in
+            guard let context else { return }
+            let observer = Unmanaged<Observer>.fromOpaque(context).takeUnretainedValue()
+            observer.send(status == 2 ? .menuOpened : .hostChanged(status == 1))
+        }
         if let icon, !keepPixels {
-            model = icon.rgba.withUnsafeBytes {
-                rune_linux_tray_spec(spec.id, spec.title, spec.tooltip, spec.iconName,
-                                     $0.bindMemory(to: UInt8.self).baseAddress, icon.width, icon.height)
-            }
-        } else {
-            model = rune_linux_tray_spec(spec.id, spec.title, spec.tooltip, spec.iconName, nil, 0, 0)
-        }
-        guard let model else { throw TrayError.backend("Could not create the StatusNotifierItem") }
-        for item in spec.menu {
-            switch item {
-            case .separator: rune_linux_tray_item(model, nil, nil, 0)
-            case let .action(id, label, enabled):
-                rune_linux_tray_item(model, id, TrayLabelFormatting.dbusMenuLabel(label), enabled ? 1 : 0)
-            case let .check(id, label, checked, enabled):
-                rune_linux_tray_check_item(
-                    model, id, TrayLabelFormatting.dbusMenuLabel(label), enabled ? 1 : 0, checked ? 1 : 0
-                )
+            for strike in icon.bitmaps {
+                strike.rgba.withUnsafeBytes {
+                    rune_linux_tray_pixmap(model, $0.bindMemory(to: UInt8.self).baseAddress, strike.width, strike.height)
+                }
             }
         }
+        func appendChildren(of parent: Int32) {
+            for serial in menu.children(of: parent) {
+                guard let node = menu.node(serial) else { continue }
+                let sym = node.shortcut.flatMap { TrayLabelFormatting.dbusMenuShortcut($0).first?.last }
+                rune_linux_tray_node(model, serial, parent, node.action,
+                                     node.label.map(TrayLabelFormatting.dbusMenuLabel), node.enabled ? 1 : 0,
+                                     node.checked.map { $0 ? 1 : 0 } ?? -1, node.shortcut?.mods ?? 0, sym)
+                if node.submenu { appendChildren(of: serial) }
+            }
+        }
+        appendChildren(of: 0)
         return model
     }
 }

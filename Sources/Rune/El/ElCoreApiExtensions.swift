@@ -7,18 +7,19 @@ import RuneMotion
 
 // MARK: - Free Element Constructors (`crates/rune/src/el.rs`)
 
-/// A 1-point horizontal hairline rule that snaps cleanly to 1 device pixel (`rune::hairline`).
+/// A horizontal rule painted at half the thickness of its 1-point layout box (`rune::hairline`).
 public func hairline<State>(_ color: Color) -> El<State> {
     El<State>(direction: .row).h(1.0).bg(color).hairline()
 }
 
-/// Pre-positioned glyph run element (`rune::positioned_text`).
+/// Selectable page overlay (`rune::positioned_text`). Explicitly styled
+/// entries retain Swift's glyph drawing behavior.
 public func positionedText<State>(_ text: PositionedText) -> El<State> {
     var node = El<State>(direction: .row)
     node.role = .text
     node.ensureCold().positionedTextPayload = text
-    node = node.cursor(.text)
-    return node
+    if text.page != nil { return node.selectable() }
+    return node.cursor(.text)
 }
 
 /// Vector canvas built lazily from laid-out `(size, scale)` (`rune::canvas_with`).
@@ -52,6 +53,10 @@ extension El {
 
     /// Lazily materialized variable-height virtual item source (`El::virtual_items`).
     public func virtualItems(_ source: AnyVirtualItems<State>) -> Self {
+        if source.window != nil {
+            precondition(children.isEmpty && virtualEstimate == nil && virtualRowsSource == nil,
+                         "virtualItems builds its own children and cannot be combined with virtual rows")
+        }
         var copy = self
         copy.ensureCold().virtualItemsSource = source
         return copy
@@ -80,31 +85,38 @@ extension El {
     /// Identifies the selected virtual row key even while unrealized (`El::virtual_selected_row`).
     public func virtualSelectedRow(_ key: String?) -> Self {
         var copy = self
-        copy.ensureCold().virtualSelectedRow = key
+        copy.ensureCold().virtualSelectedRow = .some(key)
         return copy
     }
 
     // MARK: Visuals, Pixel Snap, Icons, Cutouts & Effects
 
-    /// Snaps this element to a 1-device-pixel hairline (`El::hairline`).
+    /// Halve the thin axis around its midpoint at paint time (`El::hairline`).
     public func hairline(_ enabled: Bool = true) -> Self {
         var copy = self
         copy.ensureCold().isHairline = enabled
         return copy
     }
 
-    /// Circular feathered alpha cutout `(center, innerRadius, outerRadius)` (`El::cutout_circle`).
+    /// Set a circular alpha cutout, replacing any holes previously added with
+    /// the centre and radius APIs. The centre is relative to the element.
     public func cutoutCircle(_ center: Vec2, inner: Float, outer: Float) -> Self {
-        cutoutCircles([(center: center, inner: inner, outer: outer)])
+        var copy = self
+        let start = max(0, inner)
+        copy.ensureCold().cutoutCircles = [(center: center, inner: start, outer: max(start, outer))]
+        return copy
     }
 
-    /// Multiple circular feathered alpha cutouts (`El::cutout_circles`).
+    /// Append finite holes. Their alpha masks intersect, while hit testing
+    /// continues to use the original bounds of the element.
     public func cutoutCircles(_ circles: [(center: Vec2, inner: Float, outer: Float)]) -> Self {
-        guard !circles.isEmpty else { return self }
         var copy = self
-        var existing = copy._cold?.cutoutCircles ?? []
-        existing.append(contentsOf: circles)
-        copy.ensureCold().cutoutCircles = existing
+        for (center, inner, outer) in circles where center.x.isFinite && center.y.isFinite && inner.isFinite && outer.isFinite {
+            let start = max(0, inner)
+            let cold = copy.ensureCold()
+            if cold.cutoutCircles == nil { cold.cutoutCircles = [] }
+            cold.cutoutCircles?.append((center: center, inner: start, outer: max(start, outer)))
+        }
         return copy
     }
 
@@ -119,6 +131,9 @@ extension El {
     /// Declares whether a custom GPU effect shader folds the element's opacity itself (`El::effect_applies_opacity`).
     public func effectAppliesOpacity(_ on: Bool = true) -> Self {
         var copy = self
+        if copy.runtimeExtra(RenderExtrasKey.effectSpec) == nil {
+            copy.runtimeExtras[RenderExtrasKey.effectSpec] = RenderEffectSpec()
+        }
         copy.ensureCold().effectAppliesOpacity = on
         return copy
     }
@@ -126,7 +141,7 @@ extension El {
     /// Attaches a lazy `(size, scale) -> Shape` builder to this element (`El::shape_with`).
     public func shapeWith(_ build: @escaping (Vec2, Float) -> Shape) -> Self {
         var copy = self
-        copy.ensureCold().shapeBuilder = build
+        copy.ensureCold().shapeBuilder = ShapeBuilder { size, scale, _ in build(size, scale) }
         return copy
     }
 
@@ -153,9 +168,7 @@ extension El {
     /// Sampling filter (`.linear` or `.nearest`) for scaled pixel/surface/web images (`El::image_filter`).
     public func imageFilter(_ filter: ImageFilter) -> Self {
         var copy = self
-        if filter != .linear || copy._cold != nil {
-            copy.ensureCold().imageFilter = filter
-        }
+        copy.ensureCold().imageFilter = filter
         return copy
     }
 
@@ -203,12 +216,27 @@ extension El {
 
     /// Adds multiple `LineFill` bands (`El::line_fills`).
     public func lineFills(_ fills: [LineFill]) -> Self {
-        guard !fills.isEmpty else { return self }
+        guard !isSecure, fills.contains(where: { $0.isVisible }) else { return self }
         var copy = self
         var list = copy._cold?.lineFills ?? []
-        list.append(contentsOf: fills)
+        list.append(contentsOf: fills.lazy.filter { $0.isVisible })
         copy.ensureCold().lineFills = list
         return copy
+    }
+
+    /// Visual outsets participate in text culling independently from glyph effects.
+    internal var lineFillOutsetPt: Float {
+        _cold?.lineFills?.reduce(0) { max($0, $1.outsetX, $1.outsetY) } ?? 0
+    }
+
+    internal var textPaintBleedPt: Float {
+        var bleed = max(lineFillOutsetPt, textEffectBleedPt)
+        if let boxes = _cold?.spanBoxes {
+            for (_, box) in boxes where box.isPainted {
+                bleed = max(bleed, box.padLeft, box.padRight, box.padTop, box.padBottom)
+            }
+        }
+        return bleed
     }
 
     /// Draws an inline styled background/border box around UTF-8 byte range `range` (`El::span_box`).
@@ -234,22 +262,70 @@ extension El {
 
     /// Batch overload for `overline` (`El::overlines`).
     public func overlines(_ items: [(Range<Int>, Color?)]) -> Self {
-        let valid = items.filter { $0.0.lowerBound < $0.0.upperBound }
-        guard !valid.isEmpty else { return self }
-        var copy = self
-        var list = copy._cold?.overlines ?? []
-        list.append(contentsOf: valid.map { (range: $0.0, color: $0.1) })
-        copy.ensureCold().overlines = list
-        return copy
+        textDecorations(items.map { range, color in
+            let line = TextDecoration.overline(range)
+            return color.map { line.color($0) } ?? line
+        })
+    }
+
+    /// Two strokes through the specified UTF-8 range. Omit the color to use the text ink.
+    public func doubleStrike(_ range: Range<Int>, _ color: Color? = nil) -> Self {
+        doubleStrikes([(range, color)])
+    }
+
+    public func doubleStrikes(_ items: [(Range<Int>, Color?)]) -> Self {
+        textDecorations(items.map { range, color in
+            let line = TextDecoration.strikethrough(range).double()
+            return color.map { line.color($0) } ?? line
+        })
+    }
+
+    /// A pair of underlines under the same UTF-8 range, in the ink color by default.
+    public func doubleUnderline(_ range: Range<Int>, _ color: Color? = nil) -> Self {
+        doubleUnderlines([(range, color)])
+    }
+
+    public func doubleUnderlines(_ items: [(Range<Int>, Color?)]) -> Self {
+        textDecorations(items.map { range, color in
+            let line = TextDecoration.underline(range).double()
+            return color.map { line.color($0) } ?? line
+        })
     }
 
     /// Embeds a child `El` inline at UTF-8 byte `at` using `slot` dimensions (`El::inline`).
     public func inline(at byteOffset: Int, slot: InlineBox, child: El<State>) -> Self {
+        guard !hasEditAccess, slot.width.isFinite, slot.height.isFinite else { return self }
         var copy = self
         var list = copy._cold?.inlineBoxes ?? []
-        list.append((offset: max(0, byteOffset), slot: slot, child: child))
+        if plainText != nil || richSpans != nil || liveText != nil {
+            // A live string may already differ from the authored placeholder
+            // when inline(at:) runs. Anchors always use the placeholder.
+            let source = _cold?.liveTextLayout?.placeholder ?? authoredTextForNoWrap
+            guard InlineIconLayout.isUTF8Boundary(byteOffset, in: source) else { return self }
+            var indices = inlineChildIndices
+            let sized = child.size(slot.width, slot.height)
+            if indices.count == copy.children.count && indices.count == list.count {
+                // Keep accessibility and focus order in text order, including repeated offsets.
+                let i = list.firstIndex { $0.offset > byteOffset } ?? list.count
+                copy.children.insert(sized, at: i)
+                list.insert((byteOffset, slot, sized), at: i)
+                indices.append(indices.count)
+            } else {
+                indices.append(copy.children.count)
+                copy.children.append(sized)
+                list.append((byteOffset, slot, sized))
+            }
+            copy.ensureCold().runtimeExtras["inlineAnchors"] = indices
+        } else {
+            // Non-text containers can carry unmounted descriptors through handler lifting.
+            list.append((offset: max(0, byteOffset), slot: slot, child: child))
+        }
         copy.ensureCold().inlineBoxes = list
         return copy
+    }
+
+    internal var inlineChildIndices: [Int] {
+        _cold?.runtimeExtras["inlineAnchors"] as? [Int] ?? []
     }
 
     /// Renders a pill chip backed by a raster `Pixels` thumbnail (`El::pill_with_image`).
@@ -288,30 +364,95 @@ extension El {
     /// Replaces the text content of a text element reused as a template, clearing stale byte-offset
     /// metadata (isolates, inline boxes, inline anchors, pills, highlights, links, rings, line fills,
     /// span boxes, overlines, and rich spans) (`El::set_content`, `2d480018f`).
-    public func setContent(_ content: String) -> Self {
+    public func setContent(_ content: String) -> Self { setContent(TextStr.native(content)) }
+
+    public func setContent(_ content: SharedText) -> Self { setContent(.fromShared(content)) }
+
+    @_disfavoredOverload
+    public func setContent(_ content: TextStr) -> Self {
+        guard !hasEditAccess, textContent != nil || richSpans != nil else { return self }
         var copy = self
-        copy.plainText = content
+        copy.textContent = content
+        return copy.clearingAuthoredTextRanges(redacting: false)
+    }
+
+    /// Strip byte-indexed annotations before layout. Secure display keeps
+    /// ordinary rich runs as its text source, and only a revealed label may
+    /// retain a strike or highlight. Never modify the authored memo tree.
+    internal func clearingAuthoredTextRanges(redacting: Bool, revealedInput: Bool = false) -> Self {
+        var copy = self
+        let revealedLabel = redacting && !hasEditLens && isRevealed
+        if redacting {
+            copy.isSecure = true
+            copy.dropLineWidgetChildren()
+            if copy.hasAuthoredHandlers {
+                copy.handlers.onLink = nil
+                copy.handlers.onLinkSecondary = nil
+            }
+            if !textLinks.isEmpty, !hasEditLens, role == .text { copy.focusable = false }
+            copy.runtimeExtras[Self.selectableExtraKey] = false
+            copy.liveText = nil
+        }
+        var style = textStyle
+        if redacting {
+            style.textIndent = 0
+            style.hangingIndent = .none
+        }
+        style.paragraphBlocks = []
+        style.noWrapRanges = []
+        style.spanStyles = redacting && revealedInput && hasEditLens
+            ? style.spanStyles.compactMap { $0.forTextInput() }
+            : []
+        style.inlineBoxSpacers = []
+        style.spanBoxSpacers = []
+        style.lineLayouts = []
+        copy.textStyle = style
         if let cold = copy._cold {
             let cleared = cold.clone()
-            cleared.richSpans = nil
-            cleared.textHighlights = nil
+            if !redacting { cleared.richSpans = nil }
+            cleared.advanceInRun = nil
+            if !revealedLabel { cleared.textHighlights = nil }
             cleared.textLinks = nil
             cleared.spanBoxes = nil
             cleared.lineFills = nil
             cleared.isolates = nil
-            cleared.inlineBoxes = nil
+            if cleared.inlineBoxes != nil {
+                for index in inlineChildIndices.reversed() where copy.children.indices.contains(index) {
+                    copy.children.remove(at: index)
+                    if let trailing = cleared.trailingLastLine, trailing.childIndex > index {
+                        cleared.trailingLastLine = TrailingLastLineSpec(gap: trailing.gap, childIndex: trailing.childIndex - 1)
+                    }
+                }
+                cleared.runtimeExtras.removeValue(forKey: EditDisplayTransformKey.replacements)
+                cleared.inlineBoxes = nil
+            }
+            if redacting {
+                cleared.textIndent = 0
+                cleared.liveTextLayout = nil
+                if !hasEditLens { cleared.textCaseValue = nil }
+                if let trailing = cleared.trailingLastLine, copy.children.indices.contains(trailing.childIndex) {
+                    copy.children.remove(at: trailing.childIndex)
+                }
+                cleared.trailingLastLine = nil
+            }
             cleared.spanRings = nil
-            cleared.overlines = nil
+            cleared.textDecorations = []
             cleared.runtimeExtras.removeValue(forKey: "pillChips")
+            cleared.runtimeExtras.removeValue(forKey: "unmarkedPillText")
             cleared.runtimeExtras.removeValue(forKey: "inlineIcons")
             cleared.runtimeExtras.removeValue(forKey: "inlineAnchors")
             cleared.runtimeExtras.removeValue(forKey: "richSpanDefs")
+            cleared.runtimeExtras.removeValue(forKey: "compactColorSpans")
+            cleared.runtimeExtras.removeValue(forKey: "paragraphSpanProof")
+            cleared.runtimeExtras.removeValue(forKey: "richSpansShared")
+            cleared.runtimeExtras.removeValue(forKey: "textHelpRanges")
             cleared.runtimeExtras.removeValue(forKey: "resolvedPillInputPills")
             cleared.runtimeExtras.removeValue(forKey: "resolvedPillInputRanges")
             cleared.runtimeExtras.removeValue(forKey: "resolvedPillInputText")
-            cleared.runtimeExtras.removeValue(forKey: ShellElExtrasKey.strikes)
+            if !revealedLabel { cleared.runtimeExtras.removeValue(forKey: ShellElExtrasKey.strikes) }
             cleared.runtimeExtras.removeValue(forKey: El.uncopiedExtraKey)
             copy._cold = cleared
+            copy.clearRangeProjection()
         }
         return copy
     }
@@ -326,7 +467,8 @@ extension El {
     /// Mutating twin of `textIndent(_:)` (`El::set_text_indent`).
     @discardableResult
     public mutating func setTextIndent(_ points: Float) -> Self {
-        ensureCold().textIndent = points.isFinite ? points : 0
+        textStyle.textIndent = points.isFinite ? points : 0
+        ensureCold().textIndent = textStyle.textIndent
         return self
     }
 
@@ -360,40 +502,54 @@ extension El {
 
     /// Sets multi-line or single-line elision mode to middle (`El::elide_middle`).
     public func elideMiddle() -> Self {
+        elideMiddleWith(.default)
+    }
+
+    /// Change only the overflow cut, preserving wrapping and any line limit.
+    public func elideMiddleWith(_ options: MiddleTruncate) -> Self {
+        if hasEditLens { return self }
         var copy = self
         copy.textStyle.elide = .middle
+        copy.textStyle.middleTruncate = options
         return copy
     }
 
     /// Sets multi-line or single-line elision mode to head (`El::elide_head`).
     public func elideHead() -> Self {
+        if hasEditLens { return self }
         var copy = self
         copy.textStyle.elide = .head
+        copy.textStyle.middleTruncate = nil
         return copy
     }
 
-    /// Recursively applies dynamic `TextHighlight` ranges to every text element in this subtree (`El::highlight_texts`).
+    /// Adds paint-only marks to existing labels, including styled runs.
+    /// The closure receives UTF-8 source text. Neither protected content
+    /// nor live, input or memoized subtrees are exposed to the closure.
     public func highlightTexts(_ makeHighlights: (String) -> [TextHighlight]) -> Self {
         func walk(_ node: inout El<State>) {
-            if let text = node.plainText {
-                let extra = makeHighlights(text)
-                if !extra.isEmpty {
-                    var existing = node.textHighlights ?? []
-                    existing.append(contentsOf: extra)
-                    node.textHighlights = existing
+            guard !node.isSecure, node._cold?.memoInspection == nil else { return }
+            if !node.hasEditLens, node.liveText == nil,
+               let text = node.plainText ?? node._cold?.positionedTextPayload?.page?.text
+                    ?? node.richSpans?.map(\.text).joined() {
+                let bytes = text.utf8
+                let count = bytes.count
+                func boundary(_ offset: Int) -> Bool {
+                    guard offset >= 0, offset <= count else { return false }
+                    return offset == count || bytes[bytes.index(bytes.startIndex, offsetBy: offset)] & 0xC0 != 0x80
                 }
-            } else if let spans = node.richSpans {
-                let joined = spans.map(\.text).joined()
-                let extra = makeHighlights(joined)
+                let extra = makeHighlights(text).filter { mark in
+                    let range = mark.byteRange
+                    return (mark.isCaret || !range.isEmpty) &&
+                        boundary(range.lowerBound) && boundary(range.upperBound)
+                }
                 if !extra.isEmpty {
-                    var existing = node.textHighlights ?? []
-                    existing.append(contentsOf: extra)
-                    node.textHighlights = existing
+                    var all = node.textHighlights ?? []
+                    all.append(contentsOf: extra)
+                    node.textHighlights = all
                 }
             }
-            for i in node.children.indices {
-                walk(&node.children[i])
-            }
+            for i in node.children.indices { walk(&node.children[i]) }
         }
         var copy = self
         walk(&copy)
@@ -468,7 +624,7 @@ extension El {
     /// Opts this element out of automatic scroll-anchor pinning (`El::no_scroll_anchor`).
     public func noScrollAnchor(_ enabled: Bool = true) -> Self {
         var copy = self
-        copy.ensureCold().noScrollAnchor = enabled
+        copy.setNoScrollAnchor(enabled)
         return copy
     }
 
@@ -476,14 +632,14 @@ extension El {
     public func rideBottom(_ minTop: Float) -> Self {
         var copy = self
         copy.ensureCold().rideBottomMinTop = minTop.isFinite ? minTop : 0
-        return copy
+        return copy.frameMotion(.instant)
     }
 
     // MARK: Motion & Live Bindings
 
     /// Binds this element's rotation (radians) to a `Live<Float>` or `Binding<Float>` (`El::live_rotation`).
     public func liveRotation(_ binding: Binding<Float>) -> Self {
-        var copy = self
+        var copy = bindLive(.rotation, binding)
         copy.ensureCold().liveRotationBinding = binding
         return copy
     }
@@ -508,7 +664,8 @@ extension El {
     /// Visual translation offset applied while pressed (`El::press_offset`).
     public func pressOffset(_ x: Float, _ y: Float) -> Self {
         var copy = self
-        copy.ensureCold().pressOffset = Vec2(x.isFinite ? x : 0, y.isFinite ? y : 0)
+        let value = x.isFinite && y.isFinite && (x != 0 || y != 0) ? Vec2(x, y) : nil
+        if value != nil || copy._cold != nil { copy.ensureCold().pressOffset = value }
         return copy
     }
 
@@ -643,7 +800,12 @@ extension El {
     /// Draws this element's focus ring whenever the element keyed `key` has keyboard focus (`El::focus_ring_for`).
     public func focusRingFor(_ key: String, width: Float, offset: Float, color: Color) -> Self {
         var copy = self
-        copy.ensureCold().focusRingFor = (key, max(0, width), offset, color)
+        let focus = copy.ensureCold()
+        focus.focusWithinRing = nil
+        focus.focusRingColor = nil
+        focus.noFocusRing = false
+        focus.focusWithinKeyboard = false
+        focus.focusRingFor = (key, max(0, width), offset, color)
         return copy
     }
 
@@ -655,14 +817,23 @@ extension El {
     /// Explicit corner radius for the keyboard focus ring (`El::focus_ring_radius`).
     public func focusRingRadius(_ radius: Float) -> Self {
         var copy = self
-        copy.ensureCold().focusRingRadius = max(0, radius)
+        copy.ensureCold().focusRingRadius = radius.isFinite ? max(0, radius) : 0
         return copy
     }
 
     /// Restricts focus acquisition on this element to keyboard navigation only (`El::keyboard_focus_only`).
     public func keyboardFocusOnly(_ enabled: Bool = true) -> Self {
         var copy = self
-        copy.ensureCold().keyboardFocusOnly = enabled
+        copy.ensureCold().keyboardFocusOnly = enabled ? true : nil
+        return copy
+    }
+
+    /// Allow this focusable element to receive focus on a pointer press under
+    /// Cx.keyboardFocusOnly(). Calling this on a passive element does not turn
+    /// it into a focus target. The last explicit focus policy wins.
+    public func focusOnPress(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().keyboardFocusOnly = enabled ? false : nil
         return copy
     }
 
@@ -708,6 +879,7 @@ extension El {
 
     /// Enables or disables keyboard caret browsing inside selectable text (`El::caret_browsing`).
     public func caretBrowsing(_ on: Bool = true) -> Self {
+        guard on || _cold?.caretBrowsing == true else { return self }
         var copy = self
         copy.ensureCold().caretBrowsing = on
         return copy
@@ -727,9 +899,20 @@ extension El {
         return copy
     }
 
-    /// Traps keyboard Tab focus inside this modal container (`El::modal_trap`).
+    /// Isolate the background and trap focus until the modal's own controls close it.
+    /// Escape and outside clicks do not dismiss a trap-only modal.
     public func modalTrap(_ enabled: Bool = true) -> Self {
         var copy = self
+        if enabled {
+            copy.isModal = true
+            copy.modalClickOutside = false
+            copy.ensureCold().modalWheelOutside = false
+            copy.ensureCold().modalSecondaryRepost = false
+            copy.ensureCold().runtimeExtras[ModalScopeExtras.host] = nil
+            if copy.handlers.modalDismiss != nil { copy.handlers.modalDismiss = nil }
+        } else if copy._cold?.modalTrap == true && copy.handlers.modalDismiss == nil {
+            copy.isModal = false
+        }
         copy.ensureCold().modalTrap = enabled
         return copy
     }
@@ -743,12 +926,23 @@ extension El {
 
     /// Rich keycap chips (with optional icon glyphs) displayed in the tooltip footer (`El::help_keys`).
     public func helpKeys(_ keys: [HelpKey]) -> Self {
-        var copy = self
-        copy.ensureCold().helpKeyChips = keys
-        let labels = keys.map(\.label).filter { !$0.isEmpty }
-        if !labels.isEmpty {
-            copy = copy.helpKeys(labels)
+        guard var help = a11yHelp, !help.isEmpty else { return self }
+        var chips = _cold?.helpKeyChips ?? []
+        let previous = help.lazy.filter { $0 == runeHelpKeySeparator }.count
+        // Raw help labels can include encoded keycaps of their own.
+        if chips.count < previous {
+            chips.append(contentsOf: repeatElement(.text(""), count: previous - chips.count))
         }
+        for key in keys {
+            let label = key.label.filter { $0 != runeHelpKeySeparator && $0 != runeHelpRowSeparator }
+            guard key.icon != nil || !label.isEmpty else { continue }
+            help.append(runeHelpKeySeparator)
+            help += label
+            chips.append(key.label(label))
+        }
+        var copy = self
+        copy.a11yHelp = help
+        copy.ensureCold().helpKeyChips = chips
         return copy
     }
 
@@ -769,7 +963,18 @@ extension El {
     /// Virtual keyboard input mode hint for mobile/web text inputs (`El::input_mode`).
     public func inputMode(_ mode: InputMode) -> Self {
         var copy = self
-        copy.ensureCold().inputMode = mode
+        let cold = copy.ensureCold()
+        cold.inputMode = mode
+        if copy.hasEditLens {
+            copy.handlers.fieldSubstitutionSource = cold.substitutionsForField(secure: isSecure)
+        }
+        return copy
+    }
+
+    /// Choose a virtual Return key label. A plain search field defaults to Search.
+    public func enterKeyHint(_ hint: EnterKeyHint) -> Self {
+        var copy = self
+        copy.ensureCold().enterKeyHint = hint
         return copy
     }
 
@@ -783,6 +988,8 @@ extension El {
     /// Marks this element as an interactive client-side window resize handle for `edge` (`El::window_resize`).
     public func windowResize(_ edge: ResizeEdge) -> Self {
         var copy = self
+        if copy.isWindowDrag { copy.runtimeExtras.removeValue(forKey: "windowDrag") }
+        copy.noWindowDrag = false
         copy.ensureCold().windowResizeEdge = edge
         return copy
     }
@@ -790,8 +997,7 @@ extension El {
     /// Sets macOS Option-as-Alt behavior per modifier side (`El::ime_option_as_alt_mode`).
     public func imeOptionAsAltMode(_ mode: OptionAsAlt) -> Self {
         var copy = self
-        copy.ensureCold().optionAsAltMode = mode
-        copy.ensureCold().optionAsAlt = (mode != .none)
+        if mode != .none || copy._cold != nil { copy.ensureCold().optionAsAltMode = mode }
         return copy
     }
 
@@ -940,28 +1146,28 @@ extension El {
     /// ARIA `aria-rowcount` (`El::row_count`).
     public func rowCount(_ count: Int) -> Self {
         var copy = self
-        copy.ensureCold().a11yRowCount = count
+        copy.ensureCold().a11yRowCount = Int(UInt32(clamping: count))
         return copy
     }
 
     /// ARIA `aria-colcount` (`El::column_count`).
     public func columnCount(_ count: Int) -> Self {
         var copy = self
-        copy.ensureCold().a11yColumnCount = count
+        copy.ensureCold().a11yColumnCount = Int(UInt32(clamping: count))
         return copy
     }
 
     /// ARIA `aria-rowindex` (`El::row_index`).
     public func rowIndex(_ index: Int) -> Self {
         var copy = self
-        copy.ensureCold().a11yRowIndex = index
+        copy.ensureCold().a11yRowIndex = Int(UInt32(clamping: index))
         return copy
     }
 
     /// ARIA `aria-colindex` (`El::column_index`).
     public func columnIndex(_ index: Int) -> Self {
         var copy = self
-        copy.ensureCold().a11yColumnIndex = index
+        copy.ensureCold().a11yColumnIndex = Int(UInt32(clamping: index))
         return copy
     }
 
@@ -971,8 +1177,10 @@ extension El {
         label: String? = nil,
         _ handler: @escaping (inout State, inout Tx) -> Void
     ) -> Self {
+        let label = label ?? name
+        guard AccessibilityCustomAction.accepts(name: name, label: label) else { return self }
         var copy = self
-        copy.handlers.onA11yActions.append((name: name, label: label ?? name, handler: handler))
+        AccessibilityCustomAction.register((name, label, handler), in: &copy.handlers.onA11yActions)
         return copy
     }
 
@@ -1031,13 +1239,36 @@ extension El {
     }
 
     /// Stateless layout notification (`El::on_layout_any`).
+    public func onLayoutAny(_ handler: @escaping ([Float], inout Tx) -> Void,
+                            file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        onLayoutTx({ _, rect, tx in handler(rect, &tx) }, file: file, line: line, column: column)
+    }
+
+    /// Retains the one-argument function type for existing method references.
+    @_disfavoredOverload
     public func onLayoutAny(_ handler: @escaping ([Float], inout Tx) -> Void) -> Self {
-        onLayoutTx { _, rect, tx in handler(rect, &tx) }
+        onLayoutAny(handler, file: #fileID, line: #line, column: #column)
+    }
+
+    /// Report every change in the laid-out bounds, including sub-point widths
+    /// that can cross a line break. Use onLayoutAny for ordinary layout observers.
+    public func onLayoutAnyExact(_ handler: @escaping ([Float], inout Tx) -> Void,
+                                 file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        var copy = onLayoutAny(handler, file: file, line: line, column: column)
+        copy.handlers.onLayoutExact = true
+        return copy
     }
 
     /// Stateless visibility notification (`El::on_visible_any`).
+    public func onVisibleAny(_ handler: @escaping (Bool, inout Tx) -> Void,
+                             file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        onVisible({ _, visible, tx in handler(visible, &tx) }, file: file, line: line, column: column)
+    }
+
+    /// Retains the one-argument function type for existing method references.
+    @_disfavoredOverload
     public func onVisibleAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
-        onVisible { _, visible, tx in handler(visible, &tx) }
+        onVisibleAny(handler, file: #fileID, line: #line, column: #column)
     }
 
     /// Stateless press handler receiving only `Tx` (`El::on_press_tx_any`).
@@ -1054,8 +1285,15 @@ extension El {
     }
 
     /// Stateless wheel handler (`El::on_wheel_any`).
+    public func onWheelAny(_ handler: @escaping (WheelEvent, inout Tx) -> Bool,
+                           file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        onWheel({ _, event, tx in handler(event, &tx) }, file: file, line: line, column: column)
+    }
+
+    /// Retains the one-argument function type for existing method references.
+    @_disfavoredOverload
     public func onWheelAny(_ handler: @escaping (WheelEvent, inout Tx) -> Bool) -> Self {
-        onWheel { _, event, tx in handler(event, &tx) }
+        onWheelAny(handler, file: #fileID, line: #line, column: #column)
     }
 
     /// Stateless pinch-magnify handler (`El::on_magnify_any`).
@@ -1117,11 +1355,23 @@ extension El {
     /// and its laid-out rect `[x, y, w, h]` (`El::on_link_hover`).
     public func onLinkHover(_ handler: @escaping (inout State, String?, [Float]?, inout Tx) -> Void) -> Self {
         var copy = self
-        guard !copy.hasEditLens, !copy.isSecure else { return copy }
-        guard copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
+        guard !copy.isSecure else { return copy }
+        guard copy.hasEditLens || copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
             return copy
         }
         copy.handlers.onLinkHover = handler
+        return copy
+    }
+
+    /// Reports a focused inline link's ID and first line in window points
+    /// (left, top, width, height). Leaving the label reports two nil values.
+    /// Switching links within a label reports only the newly focused link.
+    public func onLinkFocus(_ handler: @escaping (inout State, String?, [Float]?, inout Tx) -> Void) -> Self {
+        guard !hasEditLens, !isSecure,
+              plainText != nil || richSpans != nil || liveText != nil || role == .text
+                || _cold?.positionedTextPayload != nil else { return self }
+        var copy = self
+        copy.handlers.onLinkFocus = handler
         return copy
     }
 

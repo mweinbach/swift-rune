@@ -3,6 +3,55 @@ import Foundation
 import simd
 #endif
 
+/// Keep a single line pending until its neighbour is known. The common
+/// one-box case uses no temporary arrays. Documents may order lines either
+/// way, so the vertical intersection is split in visual order.
+private struct PositionedLineBoxes {
+    private var first: SIMD4<Float>?
+    private var rest: [SIMD4<Float>] = []
+    var count: Int { first == nil ? 0 : rest.count + 1 }
+    subscript(_ i: Int) -> SIMD4<Float> {
+        get { i == 0 ? first! : rest[i - 1] }
+        set {
+            if i == 0 { first = newValue } else { rest[i - 1] = newValue }
+        }
+    }
+
+    mutating func append(_ edges: SIMD4<Float>) {
+        if first == nil { first = edges } else { rest.append(edges) }
+    }
+
+    mutating func clamp(to other: inout Self) {
+        for i in 0..<count {
+            var p = self[i]
+            for j in 0..<other.count {
+                var q = other[j]
+                guard p.x < q.z, p.z > q.x, p.w > p.y, q.w > q.y else { continue }
+                if p.y < q.y && p.w > q.y {
+                    let split = (min(p.w, q.w) + q.y) * 0.5
+                    p.w = split
+                    q.y = split
+                } else if q.y < p.y && q.w > p.y {
+                    let split = (min(p.w, q.w) + p.y) * 0.5
+                    q.w = split
+                    p.y = split
+                }
+                other[j] = q
+            }
+            self[i] = p
+        }
+    }
+
+    mutating func drain(_ visit: ([Float]) -> Void) {
+        for i in 0..<count {
+            let q = self[i]
+            if q.z > q.x && q.w > q.y { visit([q.x, q.y, q.z - q.x, q.w - q.y]) }
+        }
+        first = nil
+        rest.removeAll(keepingCapacity: true)
+    }
+}
+
 // MARK: - PositionedText Immutable Geometry & Spatial Hit-Test Index (crates/rune-text/src/positioned.rs)
 
 /// One AccessKit-sized (`<= 255` characters) chunk of a `PositionedText` line in source coordinates
@@ -386,7 +435,7 @@ public final class PositionedTextGeometry: @unchecked Sendable {
         return out
     }
 
-    /// Allocation-free visitor for `rangeBoxes(_:)`.
+    /// Streaming visitor for `rangeBoxes(_:)`.
     public func forEachRangeBox(_ range: Range<Int>, _ visit: ([Float]) -> Void) {
         let total = len
         let a = floorScalarBoundary(min(max(0, range.lowerBound), total))
@@ -394,6 +443,7 @@ public final class PositionedTextGeometry: @unchecked Sendable {
         guard a < b, !lines.isEmpty else { return }
 
         let firstLine = partitionLines { Int($0.byteEnd) <= a }
+        var previous = PositionedLineBoxes(), current = PositionedLineBoxes()
         for li in firstLine..<lines.count {
             let line = lines[li]
             let ls = Int(line.byteStart)
@@ -419,17 +469,22 @@ public final class PositionedTextGeometry: @unchecked Sendable {
                     if vOverlap && hGap <= maxH * 2.0 {
                         cur = SIMD4(min(c.x, rx0), min(c.y, ry0), max(c.z, rx1), max(c.w, ry1))
                     } else {
-                        visit([c.x, c.y, max(0, c.z - c.x), max(0, c.w - c.y)])
+                        current.append(c)
                         cur = SIMD4(rx0, ry0, rx1, ry1)
                     }
                 } else {
                     cur = SIMD4(rx0, ry0, rx1, ry1)
                 }
             }
-            if let c = cur {
-                visit([c.x, c.y, max(0, c.z - c.x), max(0, c.w - c.y)])
+            if let c = cur { current.append(c) }
+            guard current.count > 0 else { continue }
+            if previous.count > 0 {
+                previous.clamp(to: &current)
+                previous.drain(visit)
             }
+            swap(&previous, &current)
         }
+        previous.drain(visit)
     }
 
     /// Caret vertical bar `[x, y, 0, h]` in source coordinates at UTF-8 byte offset `byte`.
@@ -758,50 +813,15 @@ public final class PositionedTextGeometry: @unchecked Sendable {
     }
 }
 
-// MARK: - PositionedText Bridge (extending Wave 1A's Core/Wave1BStubs.swift PositionedText)
-
-private final class PositionedTextStore: @unchecked Sendable {
-    static let shared = PositionedTextStore()
-    private let lock = NSLock()
-    private var map: [UInt64: PositionedTextGeometry] = [:]
-    private var order: [UInt64] = []
-    private let capacity = 4096
-
-    func insert(_ geom: PositionedTextGeometry) {
-        lock.lock()
-        defer { lock.unlock() }
-        if map[geom.id] == nil {
-            order.append(geom.id)
-        }
-        map[geom.id] = geom
-        if order.count > capacity {
-            let evicted = order.removeFirst()
-            map.removeValue(forKey: evicted)
-        }
-    }
-
-    func lookup(_ id: UInt64) -> PositionedTextGeometry? {
-        lock.lock()
-        defer { lock.unlock() }
-        return map[id]
-    }
-}
-
-private let positionedTextIDPrefix = "__rune_pt_geom_id:"
+// MARK: - PositionedText
 
 extension PositionedText {
-    /// Builds immutable positioned text with one `[x, y, w, h]` character box per Unicode scalar
-    /// (`rune_text::PositionedText::new`).
+    /// One character box per Unicode scalar of a page drawn by another
+    /// layer. These rectangles supply hit, selection and reader geometry.
     public static func new(_ text: String, rects: [[Float]]) -> PositionedText {
-        let geom = PositionedTextGeometry(text: text, rects: rects)
-        PositionedTextStore.shared.insert(geom)
-        if text.isEmpty {
-            return PositionedText(entries: [], viewBox: nil)
-        }
-        var style = TextStyle(size: max(1, geom.bounds[2]), lineHeight: geom.bounds[3])
-        style.family = .custom(positionedTextIDPrefix + String(geom.id))
-        let entry = Entry(text: text, x: geom.bounds[0], y: geom.bounds[1], style: style, color: nil)
-        return PositionedText(entries: [entry], viewBox: nil)
+        var overlay = PositionedText()
+        overlay.page = PositionedTextGeometry(text: text, rects: rects)
+        return overlay
     }
 
     /// Convenience initializer mirroring `PositionedText.new(_:rects:)`.
@@ -813,13 +833,7 @@ extension PositionedText {
 
     /// Immutable spatial-indexed geometry backing this `PositionedText`.
     public var geometry: PositionedTextGeometry {
-        if entries.count == 1,
-           case .custom(let fam) = entries[0].style.family,
-           fam.hasPrefix(positionedTextIDPrefix),
-           let id = UInt64(fam.dropFirst(positionedTextIDPrefix.count)),
-           let cached = PositionedTextStore.shared.lookup(id) {
-            return cached
-        }
+        if let page { return page }
         if entries.isEmpty {
             return PositionedTextGeometry(text: "", rects: [])
         }

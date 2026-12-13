@@ -41,11 +41,46 @@ public struct TypeSelect: Sendable {
             query += lower
         }
         lastAt = now
-        let scalars = Array(query.unicodeScalars)
-        let allSame = scalars.count > 1 && scalars.allSatisfy { $0 == scalars[0] }
-        let searchQuery = allSame ? String(scalars[0]) : query
-        let cycle = scalars.count == 1 || allSame
-        return (searchQuery, cycle)
+        guard let scalar = query.unicodeScalars.first else { return ("", false) }
+        if query.unicodeScalars.allSatisfy({ $0 == scalar }) { return (String(scalar), true) }
+        return (query, false)
+    }
+
+    /// Compare the lowercase scalar stream rather than normalized graphemes.
+    /// U+0130 lowercases to i + combining dot, so a single i should match.
+    static func lowerStartsWith(_ label: String, _ prefix: String) -> Bool {
+        struct Folded {
+            var input: String.UnicodeScalarView.Iterator
+            var tail: String.UnicodeScalarView.Iterator?
+            mutating func next() -> Unicode.Scalar? {
+                if let value = tail?.next() { return value }
+                guard let scalar = input.next() else { return nil }
+                if scalar.isASCII {
+                    if 65...90 ~= scalar.value { return Unicode.Scalar(scalar.value + 32) }
+                    return scalar
+                }
+                tail = scalar.properties.lowercaseMapping.unicodeScalars.makeIterator()
+                return tail?.next()
+            }
+        }
+        var want = Folded(input: prefix.unicodeScalars.makeIterator())
+        var candidate = Folded(input: label.unicodeScalars.makeIterator())
+        while let next = want.next() {
+            if candidate.next() != next { return false }
+        }
+        return true
+    }
+
+    internal func match(
+        count: Int, current: Int?, query: String, cycleSingleChar: Bool, label: (Int) -> String
+    ) -> Int? {
+        guard !query.isEmpty, count > 0 else { return nil }
+        let start = cycleSingleChar ? current.map { ($0 % count + 1 + count) % count } ?? 0 : 0
+        for offset in 0..<count {
+            let idx = (start + offset) % count
+            if Self.lowerStartsWith(label(idx), query) { return idx }
+        }
+        return nil
     }
 
     public func match(
@@ -54,16 +89,7 @@ public struct TypeSelect: Sendable {
         query: String,
         cycleSingleChar: Bool
     ) -> Int? {
-        guard !query.isEmpty, !labels.isEmpty else { return nil }
-        let n = labels.count
-        let start = cycleSingleChar ? ((current ?? -1) + 1) : (current ?? 0)
-        for offset in 0..<n {
-            let idx = ((start % n) + n + offset) % n
-            if labels[idx].lowercased().hasPrefix(query) {
-                return idx
-            }
-        }
-        return nil
+        match(count: labels.count, current: current, query: query, cycleSingleChar: cycleSingleChar) { labels[$0] }
     }
 }
 
@@ -103,6 +129,7 @@ public struct FocusMachine: Sendable {
     public var hoveredHighlight: Bool = false
     public var openedModalKind: ModalOpenedKind = .dialog
     public var typeSelect = TypeSelect()
+    internal var landmarks = FocusLandmarks()
     public var disarmedScrimReturn: Bool = false
     /// The focus the gesture or commit underway took away (`Focus::None { blurred }`); a commit
     /// that settles with no press held clears it (`FocusEvent::Settled`).
@@ -134,13 +161,17 @@ public struct FocusMachine: Sendable {
         }
     }
 
-    public mutating func resetForModalClose() {
+    internal mutating func clearModalPresentation() {
         highlightHidden = false
         highlightedPath = nil
         hoveredHighlight = false
         openedModalKind = .dialog
-        typeSelect.reset()
         disarmedScrimReturn = false
+    }
+
+    public mutating func resetForModalClose() {
+        clearModalPresentation()
+        typeSelect.reset()
     }
 
     public static func listKind(for role: ElementRole) -> MenuListKind? {
@@ -160,10 +191,10 @@ extension Runtime {
     public func highlightedElementKey() -> String? {
         let fm = inputMachines.focusMachine
         guard !fm.highlightHidden else { return nil }
-        if let hp = fm.highlightedPath, let idx = nodeByPath[hp] {
+        if let hp = fm.highlightedPath, let idx = currentNodeIndex(hp) {
             return flatNodes[idx].key
         }
-        if focusVisible, let fp = focusedPath, let idx = nodeByPath[fp], flatNodes[idx].el.focusHighlightColor != nil {
+        if focusVisible, let fp = focusedPath, let idx = currentNodeIndex(fp), flatNodes[idx].el.focusHighlightColor != nil {
             return flatNodes[idx].key
         }
         return nil
@@ -174,12 +205,14 @@ extension Runtime {
     }
 
     internal func groupMemberIndices(groupIndex: Int) -> [Int] {
-        let prefix = flatNodes[groupIndex].path + "/"
-        return flatNodes.indices.filter { i in
-            i != groupIndex &&
-            (flatNodes[i].path == flatNodes[groupIndex].path || flatNodes[i].path.hasPrefix(prefix)) &&
-            canFocusIndex(i)
+        guard flatNodes.indices.contains(groupIndex) else { return [] }
+        var members: [Int] = []
+        var i = groupIndex + 1
+        while i < flatNodes.count, let parent = flatNodes[i].ancestorIndex, parent >= groupIndex {
+            if canFocusIndex(i), findFocusGroupAncestor(of: i) == groupIndex { members.append(i) }
+            i += 1
         }
+        return members
     }
 
     internal func menuItemLabel(at idx: Int) -> String {
@@ -195,17 +228,23 @@ extension Runtime {
     /// (the action is input), `DIRTY` when the commit's focus sync did.
     internal func finishPreeditIfNeeded(forPath path: String?, at now: Double, why: UInt16 = CommitWhy.input) {
         guard let path else { return }
-        guard let idx = nodeByPath[path],
-              let editLens = flatNodes[idx].el.handlers.editLens else {
+        guard let idx = currentNodeIndex(path),
+              let editLens = flatNodes[idx].el.handlers.activeEditLens(in: state) else {
             return
         }
         var edit = editLens.get(state)
         if let activePreedit = edit.preedit?.text, edit.finishPreedit() {
-            editLens.set(&state, edit)
-            var tx = makeTx(at: now)
+            inputMachines.compositionGeneration &+= 1
+            writeEdit(edit, through: editLens, source: idx)
+            var tx = makeTx(at: now, source: idx)
             if flatNodes[idx].el.layoutAnim == nil { tx.instant() }
-            flatNodes[idx].el.handlers.onTextChange?(&state, edit.text, &tx)
-            _ = flatNodes[idx].el.handlers.onInputChange?(&state, edit.text, &tx)
+            if let callback = flatNodes[idx].el.handlers.onTextChange {
+                invokeInputHandler(&tx) { state, tx in callback(&state, edit.text, &tx) }
+            }
+            if let callback = flatNodes[idx].el.handlers.onInputChange {
+                _ = invokeInputHandler(&tx, onFailure: true) { state, tx in callback(&state, edit.text, &tx) }
+            }
+            if tx.discardedForPanic { return }
             applyTx(tx, at: now, markDirtyIfNotLiveOnly: false, why: why)
             _ = dispatchIme(.commit(activePreedit), at: now)
             imeReset = true
@@ -217,7 +256,7 @@ extension Runtime {
     @discardableResult
     internal func updateMenuHoverHighlight(hoveredPath newHover: String?) -> Bool {
         var hoverRowIdx: Int? = nil
-        if let hp = newHover, let hIdx = nodeByPath[hp], !flatNodes[hIdx].effectiveInert {
+        if let hp = newHover, let hIdx = currentNodeIndex(hp), !flatNodes[hIdx].effectiveInert {
             var walk: Int? = hIdx
             while let cur = walk {
                 if flatNodes[cur].effectiveInert { break }
@@ -231,7 +270,10 @@ extension Runtime {
                 walk = flatNodes[cur].parentIndex
             }
         }
-        if hasFocusedTextInput {
+        // A click hides the keyboard ring and its replacement highlight.
+        // Repainting the click under a stationary pointer must not restore
+        // the highlight before the pointer actually moves.
+        if hasFocusedTextInput || hoverPaused {
             hoverRowIdx = nil
         }
         if let rowIdx = hoverRowIdx {
@@ -247,8 +289,12 @@ extension Runtime {
             inputMachines.focusMachine.highlightHidden = false
             inputMachines.focusMachine.highlightedPath = rowPath
             inputMachines.focusMachine.hoveredHighlight = true
+            // A repaint can replace the item under a stationary pointer. Preserve how
+            // focus arrived even after commit clears the transient menu presentation.
+            hoveredHighlightActive = flatNodes[rowIdx].el.focusHighlightColor != nil
             return changed
-        } else if inputMachines.focusMachine.hoveredHighlight {
+        } else if inputMachines.focusMachine.hoveredHighlight || hoveredHighlightActive {
+            hoveredHighlightActive = false
             inputMachines.focusMachine.hoveredHighlight = false
             inputMachines.focusMachine.highlightedPath = nil
             inputMachines.focusMachine.highlightHidden = true
@@ -280,8 +326,8 @@ extension Runtime {
 
     internal func invokeKeyboardPress(_ node: FlatNode, at now: Double) -> Bool {
         if let onClick = node.el.handlers.onClick {
-            var tx = makeTx(at: now)
-            onClick(&state, &tx)
+            var tx = makeTx(at: now, source: node.index)
+            invokeInputHandler(&tx, element: node.path, onClick)
             applyTx(tx, at: now)
             return true
         }
@@ -295,8 +341,8 @@ extension Runtime {
                 mods: .none,
                 clicks: 1
             )
-            var tx = makeTx(at: now)
-            onClickPress(&state, press, &tx)
+            var tx = makeTx(at: now, source: node.index)
+            invokeInputHandler(&tx, element: node.path) { state, tx in onClickPress(&state, press, &tx) }
             applyTx(tx, at: now)
             return true
         }
@@ -319,6 +365,15 @@ extension Runtime {
     ) -> Bool {
         let fNode = flatNodes[fIdx]
         let fm = inputMachines.focusMachine
+        if ev.key == .arrowDown && ev.mods == Mods(alt: true),
+           fNode.el.role == .combobox && !fNode.el.hasEditLens && canFocusIndex(fIdx) {
+            if !isRepeat {
+                inputMachines.focusMachine.lastPressedWasPointer = false
+                focusVisible = true
+                _ = invokeKeyboardPress(fNode, at: now)
+            }
+            return true
+        }
 
         // 1. Search field paired with `.focusFollows()` menu/listbox (`focus.rs` searchable menu).
         if let followsGroupIdx = findSearchFollowsGroup(forFocusedIndex: fIdx) {
@@ -344,7 +399,7 @@ extension Runtime {
                     return true
                 }
                 if ev.mods == .none && ev.key == .enter && !isRepeat && !fm.highlightHidden,
-                   let hp = fm.highlightedPath, let hIdx = nodeByPath[hp],
+                   let hp = fm.highlightedPath, let hIdx = currentNodeIndex(hp),
                    invokeKeyboardPress(flatNodes[hIdx], at: now) {
                     return true
                 }
@@ -380,7 +435,8 @@ extension Runtime {
 
         // 4. Direct focus-group keyboard navigation: arrows, Home/End, PageUp/PageDown, TypeSelect.
         // Inside an active `El.keyLayer`, only a group within the layer navigates (`1e4bd1e79`).
-        guard let groupIdx = findFocusGroupAncestor(of: fIdx), keyLayerAllows(groupIdx) else {
+        guard !fNode.el.hasEditLens, !isCaretBrowsingEnabled(at: fIdx),
+              let groupIdx = findFocusGroupAncestor(of: fIdx), keyLayerAllows(groupIdx) else {
             return false
         }
         return navigateGroupContainer(groupIdx, focusedNode: fNode, ev: ev, isRepeat: isRepeat, at: now)
@@ -392,7 +448,7 @@ extension Runtime {
         at now: Double
     ) -> Bool {
         let scopePrefix: String?
-        if let mPath = activeModalPath, let mIdx = nodeByPath[mPath] {
+        if let mPath = activeModalPath, let mIdx = currentNodeIndex(mPath) {
             scopePrefix = flatNodes[mIdx].path
         } else {
             scopePrefix = nil
@@ -409,7 +465,7 @@ extension Runtime {
         let fm = inputMachines.focusMachine
         if !fm.highlightHidden,
            let hp = fm.highlightedPath,
-           let hIdx = nodeByPath[hp],
+           let hIdx = currentNodeIndex(hp),
            ev.mods == .none,
            (ev.key == .enter || ev.key == .space),
            !isRepeat,
@@ -428,12 +484,16 @@ extension Runtime {
     ) -> Bool {
         let fm = inputMachines.focusMachine
         let members = groupMemberIndices(groupIndex: groupIdx)
+        if let focused = fNode?.index, let handled = virtualFocusGroupKey(
+            group: groupIdx, focused: focused, members: members, event: ev, at: now
+        ) { return handled }
         guard !members.isEmpty else { return false }
-        let listKind = FocusMachine.listKind(for: flatNodes[groupIdx].el.role)
-
-        if ev.mods == .none,
-           (ev.key == .arrowRight || ev.key == .arrowDown || ev.key == .arrowLeft || ev.key == .arrowUp),
-           !(listKind == .wrapMenu && (ev.key == .arrowLeft || ev.key == .arrowRight)) {
+        let role = flatNodes[groupIdx].el.role
+        let vertical = role == .menu || role == .listbox || role == .list || role == .tree
+        let horizontalArrow = ev.key == .arrowLeft || ev.key == .arrowRight
+        let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo
+        if plain && !ev.mods.shift && (ev.key == .arrowDown || ev.key == .arrowUp || (!vertical && horizontalArrow)) {
+            inputMachines.focusMachine.typeSelect.reset()
             let isRtl = flatNodes[groupIdx].flow == .rtl
             let forward: Bool
             switch ev.key {
@@ -460,10 +520,13 @@ extension Runtime {
             }
             guard let curPath = fm.highlightedPath ?? focusedPath,
                   let curPos = members.firstIndex(where: { flatNodes[$0].path == curPath }) else {
-                return false
+                return moveFocusToGroupMember(forward ? members[0] : members[members.count - 1], at: now)
             }
             let nextPos: Int
-            if listKind == .clampedList {
+            // Preserve Swift's non-wrapping, selection-following listboxes.
+            // A transient options list wraps like a menu.
+            if role == .list || role == .grid || role == .tree ||
+                (role == .listbox && flatNodes[groupIdx].el.isFocusFollowsSelection) {
                 nextPos = forward ? min(members.count - 1, curPos + 1) : max(0, curPos - 1)
             } else {
                 nextPos = forward ? (curPos + 1) % members.count : (curPos - 1 + members.count) % members.count
@@ -474,68 +537,69 @@ extension Runtime {
         let focusedIsSlider = fNode.map {
             $0.el.role == .slider || $0.el.handlers.onStep != nil || $0.el.handlers.onStepLimit != nil
         } ?? false
-        if !focusedIsSlider && ev.mods == .none && (ev.key == .home || ev.key == .end || ev.key == .pageUp || ev.key == .pageDown) {
+        let page = (ev.key == .pageUp || ev.key == .pageDown) && (role == .menu || role == .listbox)
+        if !focusedIsSlider && plain && !ev.mods.shift && (ev.key == .home || ev.key == .end || page) {
+            inputMachines.focusMachine.typeSelect.reset()
             let curPath = fm.highlightedPath ?? focusedPath
-            let curPos = curPath.flatMap { cp in members.firstIndex(where: { flatNodes[$0].path == cp }) } ?? 0
+            let curPos = curPath.flatMap { cp in members.firstIndex(where: { flatNodes[$0].path == cp }) }
             let nextPos: Int
-            switch ev.key {
-            case .home:
-                nextPos = 0
-            case .end:
-                nextPos = members.count - 1
-            case .pageDown, .pageUp:
-                let step = pageStepCount(forGroup: groupIdx, members: members)
-                nextPos = ev.key == .pageDown
-                    ? min(members.count - 1, curPos + step)
-                    : max(0, curPos - step)
-            default:
-                nextPos = curPos
+            if page, let curPos {
+                nextPos = pageItem(members, at: curPos, down: ev.key == .pageDown)
+            } else {
+                nextPos = ev.key == .home || ev.key == .pageUp ? 0 : members.count - 1
             }
             return moveFocusToGroupMember(members[nextPos], at: now)
         }
 
-        if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !isRepeat && isMenuLikeContainer(groupIdx),
-           case .text(let ch) = ev.key, ch != " ", fNode?.el.handlers.editLens == nil {
-            let labels = members.map { menuItemLabel(at: $0) }
+        if plain, vertical || role == .tabList, case .text(let ch) = ev.key,
+           ch.contains(where: { !$0.isWhitespace }), fNode?.el.handlers.editLens == nil {
             let curPath = fm.highlightedPath ?? focusedPath
             let curPos = curPath.flatMap { cp in members.firstIndex(where: { flatNodes[$0].path == cp }) }
-            let (q, cycle) = inputMachines.focusMachine.typeSelect.push(ch, at: now)
-            if let hit = inputMachines.focusMachine.typeSelect.match(
-                labels: labels,
-                current: curPos,
-                query: q,
-                cycleSingleChar: cycle
-            ) {
-                return moveFocusToGroupMember(members[hit], at: now)
-            }
+            let (query, cycle) = inputMachines.focusMachine.typeSelect.push(ch, at: now)
+            let hit = inputMachines.focusMachine.typeSelect.match(
+                count: members.count, current: curPos, query: query, cycleSingleChar: cycle
+            ) { self.menuItemLabel(at: members[$0]) }
+            if let hit { return moveFocusToGroupMember(members[hit], at: now) }
         }
-
         return false
     }
 
-    private func pageStepCount(forGroup groupIdx: Int, members: [Int]) -> Int {
-        var walk: Int? = groupIdx
-        var scrollHeight: Float = 0
-        while let cur = walk {
-            if flatNodes[cur].el.layout.scrollAxes.contains(.vertical) {
-                scrollHeight = flatNodes[cur].targetRect.height
+    /// Select the farthest item entirely contained in one viewport starting
+    /// at the focused item, always advancing at least one for tall rows.
+    internal func pageItem(_ members: [Int], at pos: Int, down: Bool) -> Int {
+        let node = flatNodes[members[pos]]
+        var cursor = node.ancestorIndex
+        var height = Float.infinity
+        while let i = cursor {
+            if !flatNodes[i].el.layout.scrollAxes.isEmpty {
+                height = flatNodes[i].localRect.height
                 break
             }
-            walk = flatNodes[cur].parentIndex
+            cursor = flatNodes[i].ancestorIndex
         }
-        guard scrollHeight > 0, !members.isEmpty else { return 1 }
-        let totalH = members.reduce(Float(0)) { $0 + max(1, flatNodes[$1].targetRect.height) }
-        let avgH = max(1, totalH / Float(members.count))
-        return max(1, Int(floor(scrollHeight / avgH)) - 1)
+        let step = down ? 1 : -1
+        var last = pos
+        while members.indices.contains(last + step) {
+            let rect = flatNodes[members[last + step]].targetRect
+            let distance = down ? rect.bottom - node.targetRect.top : node.targetRect.bottom - rect.top
+            if distance > height + 0.5 { break }
+            last += step
+        }
+        if last != pos { return last }
+        return min(members.count - 1, max(0, pos + step))
     }
 
     @discardableResult
-    private func moveFocusToGroupMember(_ memberIdx: Int, at now: Double) -> Bool {
+    internal func moveFocusToGroupMember(_ memberIdx: Int, at now: Double, landed: Bool = false) -> Bool {
         let nextNode = flatNodes[memberIdx]
+        let previous = focusedPath.flatMap(currentNodeIndex).map { flatNodes[$0] }
         let moved = (focusedPath != nextNode.path)
         if moved {
             finishPreeditIfNeeded(forPath: focusedPath, at: now)
         }
+        // Arrow and type-ahead navigation take ownership of the highlight.
+        // A later exit from the row under the pointer must leave it intact.
+        hoveredHighlightActive = false
         assignFocusPath(nextNode.path, keyboard: true)
         focusedKey = nextNode.key
         inputMachines.focusMachine.highlightHidden = false
@@ -546,11 +610,11 @@ extension Runtime {
         inputMachines.focusMachine.focusHandoff = false
         clearTabStartFocusPath()
         focusVisible = true
-        ensureNodeVisibleInScrollAncestors(index: memberIdx, at: now)
+        handleKitFocusTransition(prevNode: previous, newPath: nextNode.path, at: now,
+                                 revealKeyboardTarget: memberIdx)
         dirtyCommit(at: now, why: CommitWhy.input)
         if let g = findFocusGroupAncestor(of: memberIdx),
-           (nextNode.el.role == .radio || nextNode.el.role == .tab || flatNodes[g].el.isFocusFollowsSelection),
-           moved {
+           rovingFollows(group: g, item: memberIdx), moved || landed {
             _ = invokeKeyboardPress(nextNode, at: now)
         }
         return true

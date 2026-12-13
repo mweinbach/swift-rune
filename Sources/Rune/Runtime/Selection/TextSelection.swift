@@ -73,24 +73,44 @@ public struct TextSelection: Equatable, Hashable, Sendable {
 
 /// Payload delivered to `El.onSelectionChange` handlers (`crates/rune/src/runtime/selection/text_selection.rs`).
 public struct SelectionChange: Equatable, Sendable {
-    public var selection: TextSelection?
+    private var full: TextSelection?
+    private var lazyDocument: LazyDocumentSelection?
+    public var selection: TextSelection? {
+        get { full ?? lazyDocument?.read() }
+        set { full = newValue; lazyDocument = nil }
+    }
+
+    /// Only reads position metadata, without asking the document to produce selected text.
+    public var virtualDocumentSelection: VirtualDocumentCopyRange? { lazyDocument?.range }
     public var was: Bool
     public var isDragging: Bool
 
     public init(selection: TextSelection?, was: Bool, isDragging: Bool) {
-        self.selection = selection
+        self.full = selection
         self.was = was
         self.isDragging = isDragging
     }
 
+    internal init(snapshot: SelectionSnapshot?, was: Bool, isDragging: Bool) {
+        self.full = snapshot?.skipEager == true && snapshot?.document != nil ? nil : snapshot?.text
+        self.lazyDocument = snapshot?.document
+        self.was = was
+        self.isDragging = isDragging
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.was == rhs.was && lhs.isDragging == rhs.isDragging &&
+        lhs.virtualDocumentSelection == rhs.virtualDocumentSelection && lhs.selection == rhs.selection
+    }
+
     /// True on the frame a selection newly entered this element's subtree.
     public var started: Bool {
-        !was && selection != nil
+        !was && (full != nil || lazyDocument != nil)
     }
 
     /// True on the frame a selection left or cleared from this element's subtree.
     public var cleared: Bool {
-        was && selection == nil
+        was && full == nil && lazyDocument == nil
     }
 }
 
@@ -100,6 +120,51 @@ public struct SelectionMark: Equatable, Hashable, Sendable {
     public var path: String
     public var range: Range<Int>
     public var text: String
+
+    public static func new(_ path: String, _ range: Range<Int>, _ text: String) -> Self {
+        Self(path: path, range: range, text: text)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.range == rhs.range && TextUTF8Key.equalBytes(lhs.path, rhs.path)
+            && TextUTF8Key.equalBytes(lhs.text, rhs.text)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(range)
+        hasher.combine(TextUTF8Key(path))
+        hasher.combine(TextUTF8Key(text))
+    }
+
+    /// Exclude trailing line breaks without relying on Swift's grapheme
+    /// boundaries. In particular CRLF is one Character but two UTF-8 bytes.
+    /// Call after validating the stored range with matches(_:).
+    internal func forEachPaintRange(_ visit: (Range<Int>) -> Void) {
+        var start = range.lowerBound, end = start, next = start
+        for byte in text.utf8 {
+            next += 1
+            if byte == 10 {
+                if end > start { visit(start..<end) }
+                start = next
+                end = next
+            } else if byte != 13 {
+                end = next
+            }
+        }
+        if end > start { visit(start..<end) }
+    }
+
+    /// The stored bytes guard against applying a mark to replacement text.
+    /// Cache invalidation and both paint paths must accept the same ranges.
+    internal func matches(_ content: String) -> Bool {
+        let lo = range.lowerBound, hi = range.upperBound
+        let bytes = content.utf8
+        guard lo >= 0, hi <= bytes.count, lo < hi, range.count == text.utf8.count,
+              SelectionMath.floorCharBoundary(in: content, offset: lo) == lo,
+              SelectionMath.floorCharBoundary(in: content, offset: hi) == hi else { return false }
+        let start = bytes.index(bytes.startIndex, offsetBy: lo)
+        return bytes[start..<bytes.index(start, offsetBy: range.count)].elementsEqual(text.utf8)
+    }
 
     public init(path: String, range: Range<Int>, text: String) {
         self.path = path
@@ -139,6 +204,14 @@ public extension Tx {
     /// Current `TextSelection` snapshot exposed to handlers during event dispatch (`Tx::text_selection`).
     func textSelection() -> TextSelection? {
         runtimeActions[Self.currentSelectionActionKey] as? TextSelection
+            ?? (runtimeActions[Self.virtualSelectionKey] as? LazyDocumentSelection)?.read()
+    }
+
+    internal static let virtualSelectionKey = "rune.documentSelection"
+
+    /// Returns the selected document range without materializing the text.
+    func virtualDocumentSelection() -> VirtualDocumentCopyRange? {
+        (runtimeActions[Self.virtualSelectionKey] as? LazyDocumentSelection)?.range
     }
 
     internal var pendingSelectTextRequest: (key: String, range: Range<Int>)? {

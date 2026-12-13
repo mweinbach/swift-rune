@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 
 /// Uniform 2D CSR spatial grid over axis-aligned boxes `(x0, y0, x1, y1)`, used by
@@ -137,3 +138,4 @@ struct SpatialGrid: Sendable {
         }
     }
 }
+#endif

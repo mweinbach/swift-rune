@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -92,15 +93,16 @@ enum ConnectorRenderer {
                 }
 
                 var runs = [r.curve]
-                if let g = gap, hitsCurve(g) {
-                    runs = runs.flatMap { outside(curve: $0, rect: g) }
+                var scratch: [[Vec2]] = []
+                func cut(_ rect: (Float, Float, Float, Float)) {
+                    guard hitsCurve(rect) else { return }
+                    for run in runs { scratch.append(contentsOf: outside(curve: run, rect: rect)) }
+                    swap(&runs, &scratch)
+                    scratch.removeAll(keepingCapacity: true)
                 }
-                for rect in titles where hitsCurve(rect) {
-                    runs = runs.flatMap { outside(curve: $0, rect: rect) }
-                }
-                for (j, g) in allGaps where j != i && hitsCurve(g) {
-                    runs = runs.flatMap { outside(curve: $0, rect: g) }
-                }
+                if let gap { cut(gap) }
+                for rect in titles { cut(rect) }
+                for (j, rect) in allGaps where j != i { cut(rect) }
                 drawConnector(into: &c, runs: runs, tips: ((r.tipStart, r.dirStart), (r.tipEnd, r.dirEnd)), edge: e, paint: paint)
                 if let m = labels[i], let at = r.label, let g = gap {
                     let chip = (g.0 + 1.0, g.1 + 1.0, g.2 - 1.0, g.3 - 1.0)
@@ -287,3 +289,4 @@ enum ConnectorRenderer {
         return Vec2(x + 30.0, ctr.y)
     }
 }
+#endif

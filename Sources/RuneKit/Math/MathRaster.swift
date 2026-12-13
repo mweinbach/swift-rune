@@ -1,5 +1,9 @@
 import Foundation
 import Rune
+import RunePerf
+#if os(WASI) && RUNE_BROWSER_ASSETS
+import CRuneMathEmbedded
+#endif
 
 #if canImport(CoreGraphics) && canImport(CoreText)
 import CoreGraphics
@@ -13,8 +17,8 @@ import CoreText
 ///   and each of the 20 KaTeX TrueType fonts is parsed lazily on first use.
 /// - Hard texture and memory bounds: `pxW <= 4096`, `pxH <= 4096`, `pxW * pxH <= 1_048_576`,
 ///   `logicalW <= 4096`, `logicalH <= 1024`, `maxDashes = 2048`.
-/// - Uses CoreText/CoreGraphics on Apple platforms and a pure-Swift TrueType outline +
-///   anti-aliased winding scanline rasteriser fallback on Linux/Windows/Android/WASI.
+/// - Uses CoreText/CoreGraphics on Apple platforms, Canvas2D in browser reactors,
+///   and a pure-Swift TrueType outline + winding scanline rasteriser elsewhere.
 internal enum MathRaster: Sendable {
     internal static let maxTextureDim: UInt32 = 4096
     internal static let maxCanvasPixels: UInt64 = 1_048_576
@@ -76,10 +80,10 @@ internal enum MathRaster: Sendable {
         // while preserving explicit `\color{...}` colours.
         if itemColor == .opaqueBlack {
             return MathRGBA8(
-                r: UInt8((min(max(defaultInk.r, 0.0), 1.0) * 255.0).rounded()),
-                g: UInt8((min(max(defaultInk.g, 0.0), 1.0) * 255.0).rounded()),
-                b: UInt8((min(max(defaultInk.b, 0.0), 1.0) * 255.0).rounded()),
-                a: UInt8((min(max(defaultInk.a, 0.0), 1.0) * 255.0).rounded())
+                r: MathRGBA8.channel(defaultInk.r),
+                g: MathRGBA8.channel(defaultInk.g),
+                b: MathRGBA8.channel(defaultInk.b),
+                a: MathRGBA8.channel(defaultInk.a)
             )
         }
         return itemColor
@@ -505,6 +509,7 @@ internal enum MathRaster: Sendable {
 
     private final class FontStore: @unchecked Sendable {
         let pack: [UInt8]
+        let lease: MemoryLease
         let ranges: [(Int, Int)?]
         private let lock = NSLock()
         private var parsed: [ParsedFont?]
@@ -547,6 +552,7 @@ internal enum MathRaster: Sendable {
                 pos = dataEnd
             }
             self.pack = pack
+            self.lease = MathCacheLimits.gauge.track(Int64(pack.capacity))
             self.ranges = ranges
             self.parsed = [ParsedFont?](repeating: nil, count: count)
             self.attempted = [Bool](repeating: false, count: count)
@@ -574,25 +580,47 @@ internal enum MathRaster: Sendable {
 
     private final class SharedFontStoreBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var loaded = false
         private var store: FontStore?
 
         static let shared = SharedFontStoreBox()
 
         func get() -> FontStore? {
-            lock.lock()
-            defer { lock.unlock() }
-            if !loaded {
-                loaded = true
-                if let compressed = MathResources.loadResource(name: "katex-fonts.pack", ext: "deflate"),
-                   let pack = MathDeflate.inflateRawDeflate(compressed, maxBytes: MathRaster.maxFontPackBytes)
-                {
-                    store = FontStore(pack: pack)
-                }
+            if let cached = lock.withLock({ store }) { return cached }
+            guard let compressed = MathResources.loadResource(name: "katex-fonts.pack", ext: "deflate") else {
+                return nil
             }
-            return store
+            return load(compressed)
+        }
+
+        func load(_ compressed: [UInt8]) -> FontStore? {
+            guard let pack = MathDeflate.inflateRawDeflate(compressed, maxBytes: MathRaster.maxFontPackBytes),
+                  let loaded = FontStore(pack: pack) else { return nil }
+            return lock.withLock {
+                if let store { return store }
+                store = loaded
+                return loaded
+            }
+        }
+
+        var bytes: Int { lock.withLock { Int(store?.lease.bytes ?? 0) } }
+
+        func take() -> FontStore? {
+            lock.withLock {
+                defer { store = nil }
+                return store
+            }
         }
     }
+
+    static func prepareWebFonts(_ compressed: [UInt8]) -> Bool {
+        SharedFontStoreBox.shared.load(compressed) != nil
+    }
+
+    internal static var fontStoreBytes: Int { SharedFontStoreBox.shared.bytes }
+
+    internal static func takeFontStore() -> AnyObject? { SharedFontStoreBox.shared.take() }
+
+    internal static func clearFontStore() { _ = takeFontStore() }
 
     internal static func prewarm() {
         _ = SharedFontStoreBox.shared.get()
@@ -610,6 +638,7 @@ internal enum MathRaster: Sendable {
     ) -> Rasterized? {
         let emPt = min(max(bodyPt * katexEmRatio, 8.0), 72.0)
         let clampedScale = min(max(scale, 0.5), 3.0)
+        guard clampedScale.isFinite else { return nil }
         let logicalW = dl.width * emPt + 2.0 * rasterMarginPt
         let logicalH = (dl.height + dl.depth) * emPt + 2.0 * rasterMarginPt
         guard logicalW.isFinite, logicalH.isFinite,
@@ -628,17 +657,35 @@ internal enum MathRaster: Sendable {
             return nil
         }
 
+        #if !os(WASI) || !RUNE_BROWSER_ASSETS
         guard let store = SharedFontStoreBox.shared.get() else {
             return nil
         }
+        let top = rasterMarginPt * clampedScale
+        #endif
 
         let emPx = emPt * clampedScale
         let marginPx = rasterMarginPt * clampedScale
-        let top = marginPx
         let canvasW = Float(pxW)
         let canvasH = Float(pxH)
         let byteLen = Int(pxW) * Int(pxH) * 4
 
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        guard rune_math_canvas(0, pxW, pxH, emPx, nil, 0, nil) != 0 else { return nil }
+        defer { _ = rune_math_canvas(3, 0, 0, 0, nil, 0, nil) }
+        guard canvasBatches(dl, emPx: emPx, marginPx: marginPx, canvasW: canvasW, canvasH: canvasH, ink: ink,
+                            emit: { words in
+            words.withUnsafeBufferPointer { data in
+                rune_math_canvas(1, 0, 0, 0, data.baseAddress, data.count, nil) != 0
+            }
+        }) else { return nil }
+        // Canvas ImageData is already straight-alpha RGBA.
+        var out = [UInt8](repeating: 0, count: byteLen)
+        let read = out.withUnsafeMutableBufferPointer { bytes in
+            rune_math_canvas(2, 0, 0, 0, nil, 0, bytes.baseAddress)
+        }
+        guard read != 0 else { return nil }
+        #else
         #if canImport(CoreGraphics) && canImport(CoreText)
         guard let premul = rasterizeCoreGraphics(
             dl: dl,
@@ -690,6 +737,7 @@ internal enum MathRaster: Sendable {
             }
             i &+= 4
         }
+        #endif
 
         let pixels = Pixels()
         pixels.set(width: pxW, height: pxH, rgba: out)
@@ -943,6 +991,7 @@ internal enum MathRaster: Sendable {
     ) -> Rasterized? {
         let emPt = min(max(bodyPt * katexEmRatio, 8.0), 72.0)
         let clampedScale = min(max(scale, 0.5), 3.0)
+        guard clampedScale.isFinite else { return nil }
         let logicalW = dl.width * emPt + 2.0 * rasterMarginPt
         let logicalH = (dl.height + dl.depth) * emPt + 2.0 * rasterMarginPt
         guard logicalW.isFinite, logicalH.isFinite,
@@ -1028,12 +1077,47 @@ internal enum MathRaster: Sendable {
     ) -> [UInt8]? {
         var buf = [UInt8](repeating: 0, count: pxW * pxH * 4)
 
+        let painted = visitOutlines(
+            dl, store: store, emPx: emPx, marginPx: marginPx, top: top, canvasW: canvasW, canvasH: canvasH, ink: ink,
+            path: { contours, ox, oy, sx, sy, fill, color in
+                var edges: [Edge] = []
+                let position = { (x: Float, y: Float) in (ox + x * sx, oy + y * sy) }
+                for contour in contours {
+                    if fill {
+                        flattenOutline(commands: contour, transform: position, edges: &edges)
+                    } else {
+                        strokeOutline(commands: contour, transform: position,
+                                      halfWidth: max(0.04 * emPx, 1.0) * 0.5, edges: &edges)
+                    }
+                }
+                if !edges.isEmpty {
+                    fillEdges(edges, width: pxW, height: pxH, color: color, buf: &buf)
+                }
+                return true
+            },
+            box: { x0, y0, x1, y1, color in
+                fillRect(x0: x0, y0: y0, x1: x1, y1: y1, width: pxW, height: pxH, color: color, buf: &buf)
+                return true
+            }
+        )
+        return painted ? buf : nil
+    }
+
+    /// Browser and native software drawing share glyph lookup, the coordinate
+    /// transform, clipping and the dash budget. Both consume trusted local
+    /// contours, never raw drawing instructions from a guest.
+    private static func visitOutlines(
+        _ dl: MathWire.DisplayList, store: FontStore,
+        emPx: Float, marginPx: Float, top: Float, canvasW: Float, canvasH: Float, ink: Color,
+        path: ([[OutlineCmd]], Float, Float, Float, Float, Bool, MathRGBA8) -> Bool,
+        box: (Float, Float, Float, Float, MathRGBA8) -> Bool
+    ) -> Bool {
         for item in dl.items {
             switch item {
             case .glyph(let x, let y, let gScale, let charCode, let color, let fontName):
-                guard let scalar = Unicode.Scalar(charCode) else { return nil }
+                guard let scalar = Unicode.Scalar(charCode) else { return false }
                 if scalar.properties.isWhitespace { continue }
-                guard let primary = store.resolveFont(fontName) else { return nil }
+                guard let primary = store.resolveFont(fontName) else { return false }
                 let face: ParsedFont
                 let gid: UInt16
                 if let g = primary.mapGlyph(charCode) {
@@ -1045,7 +1129,7 @@ internal enum MathRaster: Sendable {
                     face = fallback
                     gid = g
                 } else {
-                    return nil
+                    return false
                 }
                 let gx = marginPx + x * emPx
                 let gy = top + y * emPx
@@ -1055,17 +1139,8 @@ internal enum MathRaster: Sendable {
                 let fontPx = min(max(gScale * emPx, 1.0), 512.0)
                 let s = fontPx / Float(face.unitsPerEm)
                 let contours = face.glyphOutline(gid: gid)
-                var edges: [Edge] = []
-                for contour in contours {
-                    flattenOutline(
-                        commands: contour,
-                        transform: { (gx + $0 * s, gy - $1 * s) },
-                        edges: &edges
-                    )
-                }
-                if !edges.isEmpty {
-                    let c = resolveColor(color, defaultInk: ink)
-                    fillEdges(edges, width: pxW, height: pxH, color: c, buf: &buf)
+                if !contours.isEmpty, !path(contours, gx, gy, s, -s, true, resolveColor(color, defaultInk: ink)) {
+                    return false
                 }
 
             case .line(let x, let y, let width, let thickness, let color, let dashed):
@@ -1090,12 +1165,12 @@ internal enum MathRaster: Sendable {
                         let seg0 = max(cx, x0)
                         let seg1 = min(cx + dash, x1)
                         if seg1 > seg0 {
-                            fillRect(x0: seg0, y0: y0, x1: seg1, y1: y1, width: pxW, height: pxH, color: c, buf: &buf)
+                            if !box(seg0, y0, seg1, y1, c) { return false }
                         }
                         cx += period
                     }
                 } else {
-                    fillRect(x0: x0, y0: y0, x1: x1, y1: y1, width: pxW, height: pxH, color: c, buf: &buf)
+                    if !box(x0, y0, x1, y1, c) { return false }
                 }
 
             case .rect(let x, let y, let width, let height, let color):
@@ -1107,7 +1182,7 @@ internal enum MathRaster: Sendable {
                 let y1 = min(ry + height * emPx, canvasH)
                 if x1 > x0 && y1 > y0 {
                     let c = resolveColor(color, defaultInk: ink)
-                    fillRect(x0: x0, y0: y0, x1: x1, y1: y1, width: pxW, height: pxH, color: c, buf: &buf)
+                    if !box(x0, y0, x1, y1, c) { return false }
                 }
 
             case .path(let x, let y, let fill, let color, let commands):
@@ -1123,28 +1198,77 @@ internal enum MathRaster: Sendable {
                     }
                 }
                 let c = resolveColor(color, defaultInk: ink)
-                if fill {
-                    var edges: [Edge] = []
-                    flattenOutline(commands: converted, transform: { (ox + $0 * emPx, oy + $1 * emPx) }, edges: &edges)
-                    if !edges.isEmpty {
-                        fillEdges(edges, width: pxW, height: pxH, color: c, buf: &buf)
-                    }
-                } else {
-                    let strokeW = max(0.04 * emPx, 1.0)
-                    var edges: [Edge] = []
-                    strokeOutline(
-                        commands: converted,
-                        transform: { (ox + $0 * emPx, oy + $1 * emPx) },
-                        halfWidth: strokeW * 0.5,
-                        edges: &edges
-                    )
-                    if !edges.isEmpty {
-                        fillEdges(edges, width: pxW, height: pxH, color: c, buf: &buf)
-                    }
-                }
+                if !path([converted], ox, oy, emPx, emPx, fill, c) { return false }
             }
         }
-        return buf
+        return true
+    }
+
+    /// Complete paths in 32-bit words for rune-web-math-raster.mjs. Keep one
+    /// compound path per glyph so that its counters use the same winding rule.
+    internal static func canvasBatches(
+        _ dl: MathWire.DisplayList, emPx: Float, marginPx: Float, canvasW: Float, canvasH: Float, ink: Color,
+        emit: ([UInt32]) -> Bool
+    ) -> Bool {
+        guard let store = SharedFontStoreBox.shared.get() else { return false }
+        var words: [UInt32] = []
+        func flush() -> Bool {
+            guard !words.isEmpty else { return true }
+            guard emit(words) else { return false }
+            words.removeAll(keepingCapacity: true)
+            return true
+        }
+        func rgba(_ color: MathRGBA8) -> UInt32 {
+            UInt32(color.r) | (UInt32(color.g) << 8) | (UInt32(color.b) << 16) | (UInt32(color.a) << 24)
+        }
+        guard visitOutlines(
+            dl, store: store, emPx: emPx, marginPx: marginPx, top: marginPx, canvasW: canvasW, canvasH: canvasH, ink: ink,
+            path: { contours, ox, oy, sx, sy, fill, color in
+                let start = words.count
+                func point(_ x: Float, _ y: Float) {
+                    words.append((ox + x * sx).bitPattern)
+                    words.append((oy + y * sy).bitPattern)
+                }
+                for contour in contours {
+                    for command in contour {
+                        switch command {
+                        case let .moveTo(x, y):
+                            words.append(1)
+                            point(x, y)
+                        case let .lineTo(x, y):
+                            words.append(2)
+                            point(x, y)
+                        case let .quadTo(x1, y1, x, y):
+                            words.append(3)
+                            point(x1, y1)
+                            point(x, y)
+                        case let .cubicTo(x1, y1, x2, y2, x, y):
+                            words.append(4)
+                            point(x1, y1)
+                            point(x2, y2)
+                            point(x, y)
+                        case .close:
+                            words.append(5)
+                        }
+                    }
+                }
+                if words.count != start {
+                    words.append(fill ? 6 : 7)
+                    words.append(rgba(color))
+                }
+                return words.count < 16_384 || flush()
+            },
+            box: { x0, y0, x1, y1, color in
+                words.append(8)
+                words.append(x0.bitPattern)
+                words.append(y0.bitPattern)
+                words.append((x1 - x0).bitPattern)
+                words.append((y1 - y0).bitPattern)
+                words.append(rgba(color))
+                return words.count < 16_384 || flush()
+            }
+        ) else { return false }
+        return flush()
     }
 
     private static func addEdge(_ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, into edges: inout [Edge]) {

@@ -339,6 +339,7 @@ private func runMetalTimings() throws -> String {
         )
         let graph = ctx.fx.prepare(frame: frame)
         var samples: [Double] = []
+        samples.reserveCapacity(12)
         for round in 0..<4 {
             for _ in 0..<4 {
                 let cmd = ctx.queue.makeCommandBuffer()!

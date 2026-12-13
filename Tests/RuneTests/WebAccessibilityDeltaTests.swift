@@ -284,3 +284,24 @@ struct WebAccessibilityDeltaTests {
         #expect(observedCollision)
     }
 }
+
+extension WebAccessibilityDeltaTests {
+    @Test func publicSnapshotDoesNotConsumeThePendingBrowserUpdate() throws {
+        let rt = Runtime(state: false, viewport: Vec2(200, 100)) { checked, _ -> El<Bool> in
+            el().key("toggle").role(.checkbox).checked(checked).label("Status").size(140, 32)
+        }
+        let mirror = WebAccessibilityProjection()
+        mirror.enablePatches()
+        _ = rt.frame(at: 0)
+        _ = try #require(mirror.update(rt))
+        #expect(rt.a11yJSON().contains(#""c":"false""#))
+        #expect(mirror.update(rt) == nil)
+        rt.update { checked, _ in checked.toggle() }
+        _ = rt.frame(at: 0.1)
+        #expect(rt.a11yJSON().contains(#""c":"true""#))
+        let patch = try object(mirror.update(rt))
+        #expect(patch["nodes"] != nil)
+        #expect(patch["root"] == nil)
+        #expect(mirror.update(rt) == nil)
+    }
+}

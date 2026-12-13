@@ -73,11 +73,10 @@ public struct LoopClock: Sendable, Equatable {
         reducedMotion: Bool,
         timeScale: Float = 1.0
     ) -> Double? where S.Element == LoopTrack {
-        guard !reducedMotion else { return nil }
         let s = Double(sanitizeScale(timeScale))
         guard s > 0 else { return nil }
         var earliest: Double? = nil
-        for track in tracks {
+        for track in tracks where !track.held(reducedMotion) {
             if let startAt = track.pendingStart(at: now) {
                 let wakeAt = now + max(0.0, (startAt - now) / s)
                 earliest = earliest.map { min($0, wakeAt) } ?? wakeAt

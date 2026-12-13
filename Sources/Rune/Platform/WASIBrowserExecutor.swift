@@ -73,9 +73,11 @@ final class WASIBrowserExecutor: MainExecutor, TaskExecutor, SchedulingExecutor,
         defer { running = false }
         let timerDeadline = ContinuousClock.now + .milliseconds(1)
         let deadline = timerDeadline + .milliseconds(1)
-        // Rotate the timer cursor so far-future deadlines cannot starve later timers.
-        var remaining = min(64, timers.count)
-        while remaining > 0 && ContinuousClock.now < timerDeadline {
+        // A cold Wasm function or a pause can consume the budget before
+        // the first check. Make progress once per queue, then enforce the
+        // time and count limits. Rotate past timers that are not due.
+        for checked in 0..<min(64, timers.count) {
+            if checked > 0 && ContinuousClock.now >= timerDeadline { break }
             if nextTimer >= timers.count { nextTimer = 0 }
             if timers[nextTimer].delay() <= 0 {
                 let job = timers[nextTimer].job
@@ -83,10 +85,9 @@ final class WASIBrowserExecutor: MainExecutor, TaskExecutor, SchedulingExecutor,
                 timers.removeLast()
                 enqueue(ExecutorJob(job))
             } else { nextTimer += 1 }
-            remaining -= 1
         }
-        for _ in 0..<64 {
-            guard !stopped, !condition(), ContinuousClock.now < deadline,
+        for executed in 0..<64 {
+            guard !stopped, !condition(), executed == 0 || ContinuousClock.now < deadline,
                   let priority = ready.keys.max(), let job = ready[priority]?.popFirst() else { break }
             if ready[priority]?.isEmpty == true { ready.removeValue(forKey: priority) }
             job.runSynchronously(isolatedTo: asUnownedSerialExecutor(), taskExecutor: asUnownedTaskExecutor())

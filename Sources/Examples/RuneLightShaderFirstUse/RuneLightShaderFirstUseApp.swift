@@ -55,13 +55,20 @@ enum RuneLightShaderFirstUseApp {
         let renderer = try MetalRenderer(device: device)
         _ = renderer.hasCompiledExtendedShaders
         let runeMs = elapsedMs(since: tRune)
+        let firstUse = try renderer.firstUseMs()
 
         let tFx = clock.now
         let fx = try FxRenderer(device: device, pixelFormat: .bgra8Unorm_srgb, options: FxOptions())
-        fx.addFormat(.rgba16Float)
-        try fx.buildEveryPipeline()
-        fx.setFireSim(true)
         let fxMs = elapsedMs(since: tFx)
+        let layerStart = clock.now
+        fx.addFormat(.rgba16Float)
+        let layerMs = elapsedMs(since: layerStart)
+        let pipelinesStart = clock.now
+        try fx.buildEveryPipeline()
+        let pipelinesMs = elapsedMs(since: pipelinesStart)
+        let fireStart = clock.now
+        fx.setFireSim(true)
+        let fireMs = elapsedMs(since: fireStart)
 
         let tLight = clock.now
         let light = try LightRenderer(device: device, width: 64, height: 64, outputFormat: .rgba8Unorm)
@@ -106,17 +113,27 @@ enum RuneLightShaderFirstUseApp {
             }
         }
 
-        report(deviceMs, runeMs, fxMs, lightMs, glassMs)
+        report(device: deviceMs, renderer: runeMs, firstUse: firstUse, fx: fxMs,
+               layer: layerMs, pipelines: pipelinesMs, fire: fireMs, light: lightMs, glass: glassMs)
         #elseif !canImport(CRuneGL) || !canImport(CRuneOffscreenGL)
         RuneStandardIO.error("error: a desktop GL context or Metal device is required\n")
         Foundation.exit(1)
         #endif
     }
 
-    static func report(_ deviceMs: Double, _ runeMs: Double, _ fxMs: Double, _ lightMs: Double, _ glassMs: Double) {
-        print(String(
-            format: "{\"device\":%.3f,\"rune\":%.3f,\"fx\":%.3f,\"light\":%.3f,\"glass\":%.3f}",
-            deviceMs, runeMs, fxMs, lightMs, glassMs
-        ))
+    static func report(device: Double, renderer: Double, firstUse: [(String, Double)], fx: Double,
+                       layer: Double, pipelines: Double, fire: Double, light: Double, glass: Double) {
+        var fields = [("device", device), ("renderer", renderer)]
+        fields.append(contentsOf: firstUse)
+        fields += [("fx", fx), ("fx_layer_format", layer), ("fx_every_pipeline", pipelines),
+                   ("fx_fire_sim", fire), ("light", light), ("glass", glass)]
+        // Keep the Swift host's renderer label and aggregate FX timing.
+        fields += [("rune", renderer), ("fx_total", fx + layer + pipelines + fire)]
+        let locale = Locale(identifier: "en_US_POSIX")
+        let json = fields.map { key, ms in
+            let value = String(format: "%.3f", locale: locale, ms)
+            return "\"\(key)\":\(value)"
+        }
+        print("{\(json.joined(separator: ","))}")
     }
 }

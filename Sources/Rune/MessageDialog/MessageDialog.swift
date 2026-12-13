@@ -1,6 +1,26 @@
 import Foundation
 
-// MARK: - Native modal message dialogs (`crates/rune/src/message_dialog.rs`, upstream 7de971b0e)
+// MARK: - Native modal message dialogs (`crates/rune/src/message_dialog.rs`)
+
+/// Zero represents an absent choice. Storing the one-based button index keeps the
+/// optional response slots in the Zenity, KDialog and MessageBox plans at four bytes.
+@propertyWrapper
+internal struct DialogButtonIndex: Sendable, Equatable {
+    private var encoded: UInt32 = 0
+
+    init(wrappedValue: Int?) { self.wrappedValue = wrappedValue }
+
+    var wrappedValue: Int? {
+        get { encoded == 0 ? nil : Int(encoded - 1) }
+        set {
+            guard let newValue, let index = UInt32(exactly: newValue), index < .max else {
+                encoded = 0
+                return
+            }
+            encoded = index + 1
+        }
+    }
+}
 
 /// Severity and system icon shown by a `MessageDialog` (`message_dialog::MessageKind`).
 public enum MessageKind: Sendable, Equatable, Hashable {
@@ -92,8 +112,8 @@ public enum MessageResult: Sendable, Equatable, Hashable {
 ///
 /// - **macOS**: AppKit `NSAlert`. Must be invoked on the main thread; returns `.unsupported`
 ///   off the main thread.
-/// - **Windows**: Win32 `MessageBoxW` (upstream's `TaskDialogIndirect` plan is computed by
-///   `MessageDialogWindows.TaskDialogPlan` for parity).
+/// - **Windows** uses `TaskDialogIndirect` for custom button labels and falls back to
+///   `MessageBoxW` when Common Controls cannot present the dialog.
 /// - **Linux**: `zenity` with `kdialog` fallback when a graphical session (`DISPLAY` or
 ///   `WAYLAND_DISPLAY`) is present; `.unsupported` when headless or neither helper is installed.
 /// - **Web, Android, iOS, and headless runs**: `.unsupported` (`show()` returns `nil`).
@@ -187,7 +207,7 @@ public struct MessageDialog: Sendable, Equatable, Hashable {
     /// Presents the native modal dialog and returns the full `MessageResult`. Headless runs and
     /// tests never spawn OS UI and return `.unsupported`.
     public func tryShow() -> MessageResult {
-        if MessageDialog.headless() { return .unsupported }
+        if OffscreenScope.dialogsSuppressed || MessageDialog.headless() { return .unsupported }
         return MessageDialogSystem.show(self)
     }
 

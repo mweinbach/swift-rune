@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitSortable
 import Testing
 import Rune
 import RuneKit
@@ -434,3 +435,4 @@ struct Sync3355KitSortableListTests {
         #expect(rt.state.items == ["Alpha", "Beta", "Gamma"])
     }
 }
+#endif

@@ -1,7 +1,26 @@
 #pragma once
+
+/* A fresh, audio-only, or confirmed hardware reader can seek in place.
+   Once CPU video has started, replace the reader while retaining its source
+   to avoid a decoder deadlock between concurrent ReadSample and seek calls. */
+typedef struct RuneMFReaderState {
+    int streaming;
+    int hardware;
+} RuneMFReaderState;
+static inline void rune_mf_reader_read(RuneMFReaderState *state) { state->streaming = 1; }
+static inline void rune_mf_reader_hardware(RuneMFReaderState *state) {
+    state->hardware = state->streaming = 1;
+}
+static inline int rune_mf_reader_rebuild_on_seek(RuneMFReaderState *state, int has_video) {
+    int rebuild = has_video && state->streaming && !state->hardware;
+    if (rebuild) state->streaming = 0;
+    return rebuild;
+}
+
 #ifdef _WIN32
 #include <stddef.h>
 #include <stdint.h>
+#include "RuneMediaByteSource.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -13,6 +32,27 @@ typedef struct RunePictureInfo {
     uint32_t width, height, natural_width;
     int full_range, bt709;
 } RunePictureInfo;
+
+/* A nonempty extension selects strict local path or provider resolution.
+   An empty extension selects a remote URL. Probes read container metadata
+   and negotiate a decoder only if the video dimensions are missing. */
+struct RuneMedia *rune_mf_open(const char *uri, const char *extension, const RuneMediaByteSource *stream,
+                               int audio_only, int headless, int probe, const int64_t *adapter_luid,
+                               struct RuneMediaInfo *info, RunePictureInfo *picture,
+                               char *error, size_t capacity);
+
+/* Independent, thread-confined float PCM reader. A sample is borrowed
+   throughout the callback only. Read returns 1 for progress, 0 at EOS,
+   or -1 on a decode failure. */
+typedef struct RuneMediaAudioReader RuneMediaAudioReader;
+typedef int (*RuneMediaSamples)(void *context, double pts, const uint8_t *pcm, size_t byte_count);
+RuneMediaAudioReader *rune_mf_audio_open(const char *uri, const char *extension, const RuneMediaByteSource *stream,
+                                         uint32_t *rate, uint16_t *channels, char *error, size_t capacity);
+int rune_mf_audio_seek(RuneMediaAudioReader *reader, double seconds, char *error, size_t capacity);
+int rune_mf_audio_read(RuneMediaAudioReader *reader, RuneMediaSamples emit, void *context, char *error, size_t capacity);
+void rune_mf_audio_close(RuneMediaAudioReader *reader);
+void rune_mf_clock_land(struct RuneMedia *media, double position);
+void rune_mf_clock_nudge(struct RuneMedia *media, double correction);
 
 /* Opens a live player on the renderer's adapter. A null LUID uses the default adapter.
    Software decoding, and finally the legacy RGB path, remain available on unsupported systems. */
@@ -37,7 +77,6 @@ int rune_media_picture_dxgi_source(const RuneMediaPicture *picture);
 const uint8_t *rune_media_picture_bytes(const RuneMediaPicture *picture);
 void rune_media_picture_release(RuneMediaPicture *picture);
 /* Timestamp of the most recent delivered sample, negative before the first. */
-double rune_media_last_picture_time(const struct RuneMedia *media);
 #ifdef __cplusplus
 }
 #endif

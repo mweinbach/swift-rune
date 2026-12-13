@@ -52,6 +52,20 @@ public func classifyScopeError(
     return nil
 }
 
+extension GpuErrorScopeStack {
+    /// Check the complete shader build, including errors reported before
+    /// a driver throws. Pop every scope before returning or throwing.
+    public func checkedSync<Value>(_ build: () throws -> Value) throws -> Value {
+        let (result, errors) = withErrorScopes { Result(catching: build) }
+        if let error = classifyScopeError(memory: errors.memory,
+                                          internal: errors.internal,
+                                          validation: errors.validation) {
+            throw error
+        }
+        return try result.get()
+    }
+}
+
 /// Async primary-shader check answer slot (`None` while pending, `Some(nil)` when accepted,
 /// `Some(reason)` when rejected).
 public final class UberCheckAnswer: @unchecked Sendable {
@@ -60,6 +74,20 @@ public final class UberCheckAnswer: @unchecked Sendable {
     private var errorReason: String?
 
     public init() {}
+
+    /// Deliver the answer before waking the current host. A host can
+    /// replace the callback while the driver still owns the completion.
+    public static func popScopeAnswer(
+        wake: Waker,
+        pop: (@escaping @Sendable (String?) -> Void) -> Void
+    ) -> UberCheckAnswer {
+        let answer = UberCheckAnswer()
+        pop { error in
+            answer.resolve(error: error)
+            wake.wake()
+        }
+        return answer
+    }
 
     public func resolve(error: String?) {
         lock.withLock {
@@ -92,6 +120,11 @@ public enum UberCheck: Sendable {
     public var isChecking: Bool {
         if case .checking = self { return true }
         return false
+    }
+
+    public var hasAnswer: Bool {
+        guard case let .checking(_, answer) = self else { return false }
+        return answer.hasAnswer
     }
 
     public var failedReason: String? {
@@ -137,3 +170,19 @@ public enum UberCheckEvent: Sendable {
 public enum UberCheckEffect: Sendable, Equatable {
     case fail(String)
 }
+
+#if DEBUG
+/// Exercise the real shader compiler's failure path without changing
+/// global caches or injecting an error into a different thread's build.
+enum ShaderRefusal {
+    @TaskLocal static var classic = false
+    @TaskLocal static var windfoil = false
+
+    static func withUberShadersRefused<Value>(_ refuse: Bool, _ body: () throws -> Value) rethrows -> Value {
+        try $classic.withValue(refuse) { try $windfoil.withValue(refuse, operation: body) }
+    }
+
+    static let invalidGLSL = "void main() { missing_symbol(); }"
+    static let invalidMSL = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 fs() { return missing_symbol; }"
+}
+#endif

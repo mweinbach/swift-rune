@@ -69,6 +69,8 @@ internal enum SVGAnimAttrKind: Equatable, Hashable, Sendable {
     case fillOpacity
     case strokeOpacity
     case strokeWidth
+    case strokeDasharray
+    case strokeDashoffset
     case transform(SVGAnimTransformKind)
 
     @inline(__always)
@@ -91,7 +93,8 @@ internal enum SVGAnimAttrKind: Equatable, Hashable, Sendable {
         case .fillOpacity: return 14
         case .strokeOpacity: return 15
         case .strokeWidth: return 16
-        case .transform: return nil
+        case .strokeDashoffset: return 17
+        case .strokeDasharray, .transform: return nil
         }
     }
 }
@@ -108,6 +111,13 @@ internal struct SVGAnimKeyVal: Equatable, Sendable {
     var v1: Float
     var v2: Float
     var len: UInt8
+    var dashArray: SVGStrokeDash.DashArray?
+
+    static func dashes(_ array: SVGStrokeDash.DashArray) -> Self {
+        var value = Self(0, len: 0)
+        value.dashArray = array
+        return value
+    }
 
     init(_ v0: Float, _ v1: Float = 0, _ v2: Float = 0, len: UInt8) {
         self.v0 = v0
@@ -162,6 +172,10 @@ internal struct SVGAnimPaintProps: Equatable, Sendable {
     var fill: Bool?
     var stroke: Bool?
     var strokeWidth: Float?
+    var nonScalingStroke: Bool = false
+    var dashArray: SVGStrokeDash.DashArray?
+    var dashOffset: Float?
+    var pathLength: Float?
     var fillRule: GAAARule?
     var cap: GLineCap?
     var join: GLineJoin?
@@ -169,7 +183,7 @@ internal struct SVGAnimPaintProps: Equatable, Sendable {
     var fillOpacity: Float?
     var strokeOpacity: Float?
 
-    static func fromAttrs(_ attrs: [(String, String)]) -> SVGAnimPaintProps {
+    static func fromAttrs(_ attrs: [(String, String)], diagonal: Float) -> SVGAnimPaintProps {
         @inline(__always) func get(_ k: String) -> String? { SVGIconAnimParser.findAttr(attrs, k) }
         return SVGAnimPaintProps(
             fill: get("fill").map { SVGIconAnimParser.trimASCII($0) != "none" },
@@ -177,6 +191,10 @@ internal struct SVGAnimPaintProps: Equatable, Sendable {
             strokeWidth: get("stroke-width").flatMap(SVGIconAnimParser.parseDim).map {
                 min(SVGIconAnimLimits.maxStrokeWidth, max(0, $0))
             },
+            nonScalingStroke: get("vector-effect").map { SVGIconAnimParser.trimASCII($0) == "non-scaling-stroke" } ?? false,
+            dashArray: get("stroke-dasharray").flatMap { SVGStrokeDash.parseDashArray($0, diagonal: diagonal) },
+            dashOffset: get("stroke-dashoffset").flatMap { SVGStrokeDash.parseDashOffset($0, diagonal: diagonal) },
+            pathLength: get("pathLength").flatMap(SVGStrokeDash.parsePathLength),
             fillRule: get("fill-rule").map {
                 SVGIconAnimParser.trimASCII($0) == "evenodd" ? GAAARule.evenOdd : GAAARule.nonZero
             },
@@ -233,7 +251,34 @@ internal enum SVGAnimOp: Equatable, Sendable {
 
 /// A compiled monochrome animated icon: flat op stream + validated SMIL tracks.
 internal struct SVGCompiledAnim: Equatable, Sendable {
-    var view: Float
+    /// Heap-backed payloads kept alive by the plan, including parsed path commands.
+    var retainedBytes: Int {
+        var total = MemoryLayout<Self>.stride + ops.capacity * MemoryLayout<SVGAnimOp>.stride
+        total += tracks.capacity * MemoryLayout<SVGAnimTrack>.stride
+        for op in ops {
+            switch op {
+            case .drawShape(_, _, _, _, _, let paint), .pushGroup(_, _, _, _, let paint, _):
+                total += (paint.dashArray?.values.capacity ?? 0) * MemoryLayout<Float>.stride
+            case .popGroup: break
+            }
+            if case .drawShape(_, .path(let path), _, _, _, _) = op {
+                total += path.capacity * MemoryLayout<GEl>.stride
+            }
+        }
+        for track in tracks {
+            total += track.values.capacity * MemoryLayout<SVGAnimKeyVal>.stride
+            if track.attr == .strokeDasharray {
+                for value in track.values {
+                    total += (value.dashArray?.values.capacity ?? 0) * MemoryLayout<Float>.stride
+                }
+            }
+            total += track.keyTimes.capacity * MemoryLayout<Float>.stride
+            total += track.keySplines.capacity * MemoryLayout<SIMD4<Float>>.stride
+        }
+        return total
+    }
+
+    var viewBox: SVGViewBox.Rect
     var ops: [SVGAnimOp]
     var tracks: [SVGAnimTrack]
     var nodeCount: Int
@@ -282,7 +327,7 @@ internal enum SVGIconAnimParser {
             && (body.contains("<animate") || body.contains("<set"))
     }
 
-    /// Compiles `body` (for an icon with square `viewBox`) into a pre-parsed monochrome animation AST.
+    /// Resolves the root SVG view box and compiles the monochrome animation once.
     static func compile(_ body: String, viewBox view: Float) -> SVGAnimCompileOutcome {
         compileInner(body, view: view) ?? .rejected
     }
@@ -300,11 +345,13 @@ internal enum SVGIconAnimParser {
 
     private static func compileInner(_ body: String, view: Float) -> SVGAnimCompileOutcome? {
         guard mayBeAnimated(body),
-              view.isFinite,
-              view >= SVGIconAnimLimits.minViewDim,
-              view <= SVGIconAnimLimits.maxViewDim else {
+              let box = SVGViewBox.resolve(body: body, view: view),
+              max(box.width, box.height) >= SVGIconAnimLimits.minViewDim,
+              abs(box.minX) <= SVGIconAnimLimits.maxCoord,
+              abs(box.minY) <= SVGIconAnimLimits.maxCoord else {
             return nil
         }
+        let diagonal = SVGStrokeDash.viewBoxDiagonal(box)
         let bytes = Array(body.utf8)
         if bytes.contains(0) {
             return nil
@@ -380,7 +427,7 @@ internal enum SVGIconAnimParser {
                     } else {
                         tr = .identity
                     }
-                    let paint = SVGAnimPaintProps.fromAttrs(attrs)
+                    let paint = SVGAnimPaintProps.fromAttrs(attrs, diagonal: diagonal)
                     if !selfClosing {
                         ops.append(.pushGroup(
                             nodeId: nodeId,
@@ -423,7 +470,7 @@ internal enum SVGIconAnimParser {
                     } else {
                         tr = .identity
                     }
-                    let paint = SVGAnimPaintProps.fromAttrs(attrs)
+                    let paint = SVGAnimPaintProps.fromAttrs(attrs, diagonal: diagonal)
                     ops.append(.drawShape(
                         nodeId: nodeId,
                         geom: geom,
@@ -448,7 +495,7 @@ internal enum SVGIconAnimParser {
                     if let parent = stack.last,
                        let target = parent.nodeId,
                        tracks.count < SVGIconAnimLimits.maxAnimations,
-                       let track = parseTrack(tag: tag, attrs: attrs, target: target, stack: stack) {
+                       let track = parseTrack(tag: tag, attrs: attrs, target: target, stack: stack, diagonal: diagonal) {
                         if track.attr == .opacity && parent.pushedGroup {
                             // A group whose opacity is animated may drop below 1.0 at runtime:
                             // count it against MAX_LAYERS now and mark the PushGroup op.
@@ -507,12 +554,25 @@ internal enum SVGIconAnimParser {
         if !stack.isEmpty {
             return nil
         }
+        // Offsets cannot change a solid stroke. Retain the static fast path unless
+        // a base pattern or an animated dash array can make the phase visible.
+        if tracks.contains(where: { $0.attr == .strokeDashoffset }) &&
+           !tracks.contains(where: { $0.attr == .strokeDasharray }) &&
+           !ops.contains(where: { op in
+               switch op {
+               case .drawShape(_, _, _, _, _, let p), .pushGroup(_, _, _, _, let p, _):
+                   return p.dashArray?.isNone == false
+               case .popGroup: return false
+               }
+           }) {
+            tracks.removeAll { $0.attr == .strokeDashoffset }
+        }
         if tracks.isEmpty || shapes == 0 {
             return .staticOnly
         }
         let hasIndefinite = tracks.contains { !$0.isSet && $0.repeatCount == nil }
         return .animated(SVGCompiledAnim(
-            view: view,
+            viewBox: box,
             ops: ops,
             tracks: tracks,
             nodeCount: Int(nextNodeId),
@@ -638,6 +698,8 @@ internal enum SVGIconAnimParser {
         case .fillOpacity: return inherited({ $0.fillOpacity }, default: 1.0)
         case .strokeOpacity: return inherited({ $0.strokeOpacity }, default: 1.0)
         case .strokeWidth: return inherited({ $0.strokeWidth }, default: 1.0)
+        case .strokeDashoffset: return inherited({ $0.dashOffset }, default: 0.0)
+        case .strokeDasharray: return nil
         case .r:
             if case .circle(_, _, let r) = parent.baseGeom { return r }
             return nil
@@ -696,7 +758,8 @@ internal enum SVGIconAnimParser {
         tag: String,
         attrs: [(String, String)],
         target: UInt16,
-        stack: [StackEntry]
+        stack: [StackEntry],
+        diagonal: Float
     ) -> SVGAnimTrack? {
         guard let parent = stack.last,
               let rawAttrName = findAttr(attrs, "attributeName") else {
@@ -707,7 +770,7 @@ internal enum SVGIconAnimParser {
         let attr: SVGAnimAttrKind
         if tag == "animateTransform" {
             guard attrName == "transform" else { return nil }
-            let rawType = findAttr(attrs, "type").map(trimASCII) ?? "translate"
+            let rawType = findAttr(attrs, "type")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "translate"
             let kind: SVGAnimTransformKind
             switch rawType {
             case "translate": kind = .translate
@@ -737,6 +800,8 @@ internal enum SVGIconAnimParser {
             case "fill-opacity": attr = .fillOpacity
             case "stroke-opacity": attr = .strokeOpacity
             case "stroke-width": attr = .strokeWidth
+            case "stroke-dashoffset": attr = .strokeDashoffset
+            case "stroke-dasharray": attr = .strokeDasharray
             default: return nil
             }
         }
@@ -803,11 +868,22 @@ internal enum SVGIconAnimParser {
         let freeze = findAttr(attrs, "fill").map(trimASCII) == "freeze"
         let additiveSum = !isSet && findAttr(attrs, "additive").map(trimASCII) == "sum"
 
+        func parseValue(_ raw: String, attr: SVGAnimAttrKind, isDelta: Bool) -> SVGAnimKeyVal? {
+            if attr == .strokeDasharray {
+                return SVGStrokeDash.parseDashArray(raw, diagonal: diagonal, isDelta: isDelta)
+                    .map(SVGAnimKeyVal.dashes)
+            }
+            if attr == .strokeDashoffset {
+                return SVGStrokeDash.parseDashOffset(raw, diagonal: diagonal).map(SVGAnimKeyVal.scalar)
+            }
+            return parseKeyVal(raw, attr: attr, isDelta: isDelta)
+        }
+
         var values: [SVGAnimKeyVal] = []
         var extraAdditive = false
         if isSet {
             guard let rawTo = findAttr(attrs, "to"),
-                  let v = parseKeyVal(rawTo, attr: attr, isDelta: false) else {
+                  let v = parseValue(rawTo, attr: attr, isDelta: false) else {
                 return nil
             }
             values.append(v)
@@ -823,7 +899,7 @@ internal enum SVGIconAnimParser {
                 if values.count >= SVGIconAnimLimits.maxKeyframes {
                     return nil
                 }
-                guard let kv = parseKeyVal(t, attr: attr, isDelta: additiveSum) else {
+                guard let kv = parseValue(t, attr: attr, isDelta: additiveSum) else {
                     return nil
                 }
                 values.append(kv)
@@ -834,24 +910,29 @@ internal enum SVGIconAnimParser {
             let byRaw = findAttr(attrs, "by")
             switch (fromRaw, toRaw, byRaw) {
             case (let f?, let t?, _):
-                guard let fv = parseKeyVal(f, attr: attr, isDelta: additiveSum),
-                      let tv = parseKeyVal(t, attr: attr, isDelta: additiveSum) else {
+                guard let fv = parseValue(f, attr: attr, isDelta: additiveSum),
+                      let tv = parseValue(t, attr: attr, isDelta: additiveSum) else {
                     return nil
                 }
                 values.append(fv)
                 values.append(tv)
             case (let f?, nil, let b?):
-                guard let fv = parseKeyVal(f, attr: attr, isDelta: additiveSum),
-                      let bv = parseKeyVal(b, attr: attr, isDelta: true) else {
+                guard let fv = parseValue(f, attr: attr, isDelta: additiveSum),
+                      let bv = parseValue(b, attr: attr, isDelta: true) else {
                     return nil
                 }
-                let len = max(fv.len, bv.len)
-                let tv = SVGAnimKeyVal(fv.v0 + bv.v0, fv.v1 + bv.v1, fv.v2 + bv.v2, len: len)
                 values.append(fv)
-                values.append(clampKeyVal(tv, attr: attr, isDelta: additiveSum))
+                if let from = fv.dashArray, let by = bv.dashArray {
+                    guard let to = SVGStrokeDash.adding(from, by, clampNonnegative: !additiveSum) else { return nil }
+                    values.append(.dashes(to))
+                } else {
+                    let len = max(fv.len, bv.len)
+                    let tv = SVGAnimKeyVal(fv.v0 + bv.v0, fv.v1 + bv.v1, fv.v2 + bv.v2, len: len)
+                    values.append(clampKeyVal(tv, attr: attr, isDelta: additiveSum))
+                }
             case (nil, let t?, _):
                 guard let base = defaultBaseKeyVal(stack: stack, attr: attr),
-                      let tv = parseKeyVal(t, attr: attr, isDelta: false) else {
+                      let tv = parseValue(t, attr: attr, isDelta: false) else {
                     return nil
                 }
                 values.append(base)
@@ -865,10 +946,13 @@ internal enum SVGIconAnimParser {
                 // SMIL `by`-only animation is implicitly additive (`additive="sum"`):
                 // for `scale`, identity is `(1, 1)` so `by` interpolates `(1, 1) -> (1 + bx, 1 + by)`;
                 // for all other attributes, identity is `0` so `by` interpolates `0 -> by` (signed!).
-                guard let bv = parseKeyVal(b, attr: attr, isDelta: true) else {
+                guard let bv = parseValue(b, attr: attr, isDelta: true) else {
                     return nil
                 }
-                if attr == .transform(.scale) {
+                if let by = bv.dashArray {
+                    values.append(.dashes(.init(values: Array(repeating: 0, count: by.values.count))))
+                    values.append(bv)
+                } else if attr == .transform(.scale) {
                     values.append(SVGAnimKeyVal(1.0, 1.0, 0.0, len: 2))
                     values.append(clampKeyVal(SVGAnimKeyVal(1.0 + bv.v0, 1.0 + bv.v1, 0.0, len: 2), attr: attr, isDelta: false))
                 } else {
@@ -949,6 +1033,11 @@ internal enum SVGIconAnimParser {
 
     private static func defaultBaseKeyVal(stack: [StackEntry], attr: SVGAnimAttrKind) -> SVGAnimKeyVal? {
         switch attr {
+        case .strokeDasharray:
+            for element in stack.reversed() {
+                if let pattern = element.basePaint?.dashArray { return .dashes(pattern) }
+            }
+            return .dashes(.none)
         case .transform(.scale): return SVGAnimKeyVal(1.0, 1.0, 0.0, len: 2)
         case .transform(.translate): return SVGAnimKeyVal(0.0, 0.0, 0.0, len: 2)
         case .transform(.rotate): return SVGAnimKeyVal(0.0, 0.0, 0.0, len: 3)
@@ -976,6 +1065,11 @@ internal enum SVGIconAnimParser {
         for i in 0..<(values.count - 1) {
             let a = values[i]
             let b = values[i + 1]
+            if let from = a.dashArray, let to = b.dashArray {
+                total += SVGStrokeDash.distance(from, to)
+                dists.append(total)
+                continue
+            }
             let len = Int(max(a.len, b.len))
             var sq: Float = 0.0
             for j in 0..<len {
@@ -1013,6 +1107,10 @@ internal enum SVGIconAnimParser {
         switch attr {
         case .opacity, .fillOpacity, .strokeOpacity:
             kv.v0 = isDelta ? min(1.0, max(-1.0, kv.v0)) : min(1.0, max(0.0, kv.v0))
+        case .strokeDasharray:
+            break
+        case .strokeDashoffset:
+            kv.v0 = min(SVGStrokeDash.maxDashVal, max(-SVGStrokeDash.maxDashVal, kv.v0))
         case .strokeWidth:
             let lim = SVGIconAnimLimits.maxStrokeWidth
             kv.v0 = isDelta ? min(lim, max(-lim, kv.v0)) : min(lim, max(0.0, kv.v0))

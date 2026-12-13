@@ -749,7 +749,8 @@ struct UpstreamSync1240to1299PlatformTests {
         try prefs.set("theme", value: "light")
         #expect(Prefs.at(file).get("theme", as: String.self) == "light")
         let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-        #expect(entries == ["prefs.json"])
+        // The shared lock persists across replacements. No temporary data file may remain.
+        #expect(entries.sorted() == ["prefs.json", "prefs.json.lock"])
     }
 
     // MARK: - 5. #1286: GPU Adapter Picking & Logging

@@ -24,7 +24,7 @@ try {
     const api = instance.exports;
     check(typeof api.rune_web_next_wake === 'function', 'Missing deadline export');
     let calls = 0, painted = 0, color, width;
-    const waits = [];
+    const waits = [], presentations = [];
     const backend = new URL(location.href).searchParams.get('backend') ?? 'cpu';
     const entry = backend === 'cpu' ? 'rune_web_frame' : 'rune_web_scene';
     const sample = new OffscreenCanvas(1,1).getContext('2d', {willReadFrequently:true});
@@ -35,6 +35,7 @@ try {
             width = canvas.width;
             sample.drawImage(canvas, width-1, canvas.height-1, 1, 1, 0, 0, 1, 1);
             color = Array.from(sample.getImageData(0, 0, 1, 1).data.subarray(0,3));
+            presentations.push({color, calls, at:performance.now()});
             painted++;
             return api.rune_web_accessibility();
         }
@@ -55,18 +56,26 @@ try {
     }
     function key(k) { canvas.dispatchEvent(new KeyboardEvent('keydown', {key:k, code:'Key'+k.toUpperCase()})); }
     await until(() => color && color[0] === 8, 'Initial frame');
+    // The first key can compile Wasm event handlers on demand. Pay that
+    // cost before arming a timer whose two states must both be presented.
+    key('w');
+    await until(() => color.every(n => Math.abs(n - 40) <= 1), 'Warmup frame');
     await rest();
     for (const [k, active, done] of [['t', [80,0,0], [0,90,0]], ['f', [0,0,120], [160,0,160]], ['h', [0,90,110], [80,100,0]]]) {
+        // The GPU can present both states before the next timer callback.
+        // Check the actual presentation order, timestamps and call counts.
+        presentations.length = 0;
         const submitted = performance.now();
         key(k);
-        const same = c => color && c.every((n,i) => Math.abs(color[i]-n) <= 1);
-        await until(() => same(active), 'Wake input ' + k);
-        const before = calls;
-        const started = performance.now();
-        await until(() => same(done), 'Timed work ' + k);
-        check(performance.now() - submitted >= 245, 'Completed the 250 ms wait early for ' + k);
-        check(calls - before <= 2, 'Polled while waiting for ' + k + ': ' + (calls - before) + ' calls');
-        waits.push({key:k, elapsedMS:Math.round(performance.now() - started), calls:calls - before});
+        const match = target => presentations.find(p => target.every((n,i) => Math.abs(p.color[i]-n) <= 1));
+        await until(() => match(active), 'Wake input ' + k);
+        await until(() => match(done), 'Timed work ' + k);
+        const first = match(active), last = match(done);
+        const count = last.calls - first.calls;
+        check(count > 0, 'Reversed wake states for ' + k);
+        check(last.at - submitted >= 245, 'Completed the 250 ms wait early for ' + k);
+        check(count <= 2, 'Polled while waiting for ' + k + ': ' + count + ' calls');
+        waits.push({key:k, elapsedMS:Math.round(last.at - first.at), calls:count});
         await rest();
     }
     key('i');

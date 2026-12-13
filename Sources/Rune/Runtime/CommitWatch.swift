@@ -26,6 +26,7 @@ extension Runtime {
         let why = why | commitWhyPending
         commitWhyPending = 0
         commitWhy |= why
+        accessibilityActivity.desktop.why |= why
         if InteractionGate.isOn {
             perfWatch.interaction.committed(why: why)
         }
@@ -90,7 +91,6 @@ extension Runtime {
            el.handlers.editLens != nil, el.resolvedSelectionStyle != nil {
             return true
         }
-        guard selectionState.coordinator.phase.selection != nil else { return false }
-        return currentTextSelection().map { !$0.isEmpty } ?? false
+        return hasNonemptySelection()
     }
 }

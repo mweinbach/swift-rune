@@ -16,6 +16,26 @@ struct AndroidSemanticTreeTests {
         #expect(edit.text == "BC")
     }
 
+    @Test func mixedSliderRetainsSpeechAndOmitsNumericInterface() throws {
+        let bounds = MotionRect.fromXYWH(0, 0, 120, 30)
+        var slider = AccessibilityNode(id: "level", role: .slider, label: "Level", value: "Mixed", frame: bounds)
+        slider.range = A11yRange(value: .nan, min: 0, max: 10, step: 1)
+        let projection = AndroidSemanticTree()
+        let mixed = projection.project(slider, viewport: bounds, scale: 1)
+        #expect(mixed.first?.range == nil)
+        #expect(mixed.first?.value == "Mixed")
+        _ = try JSONEncoder().encode(mixed)
+        slider.range = A11yRange(value: 3, min: 0, max: 10, step: .infinity)
+        let resolved = projection.project(slider, viewport: bounds, scale: 1)
+        #expect(resolved.first?.range == A11yRange(value: 3, min: 0, max: 10))
+        #expect(resolved.first?.id == mixed.first?.id)
+        slider.range?.max = .infinity
+        #expect(slider.nativeRange == nil)
+        slider.range = A11yRange(value: 3, min: 0, max: 10, step: 1)
+        slider.isSecure = true
+        #expect(slider.nativeRange == nil)
+    }
+
     @Test func identityClippingAndPasswordRedaction() throws {
         let bounds = MotionRect.fromXYWH(0, 0, 120, 80)
         var field = AccessibilityNode(id: "secret", role: .passwordInput, label: "Secret", value: "private-value",

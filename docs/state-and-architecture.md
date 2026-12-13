@@ -162,6 +162,14 @@ tx.wakeAfter(0.5)                            // schedule a future poll/redraw in
 tx.quit()
 ```
 
+### Sensitive links and credentials
+
+For a link whose host is sensitive, use `try tx.openUrlRedacted(url)` or `openUrlRedactedThen`. The opener receives the original URL. Failure logs omit the entire destination. Ordinary URL diagnostics also omit credentials, paths, query parameters, and fragments.
+
+Use `writeAccount(service:account:secret:)`, `readAccount(service:account:)`, and `deleteAccount(service:account:)` when a single service holds multiple sign-ins. The account-specific methods leave sibling accounts intact. The service-wide methods retain their original scope. Use `Credentials.memory()` for isolated tests.
+
+`Credentials.system()` uses the Keychain on Apple platforms. After a headless runtime starts, calls to `Credentials.system()` share an in-memory store for the rest of the process. Set `RUNE_CREDENTIALS=memory` to select that store before creating the runtime. On other platforms the native credential store is currently unavailable.
+
 ### Controlling Motion Per-Transaction
 ```swift
 tx.instant()                                 // skip animations for this state change

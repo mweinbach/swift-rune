@@ -543,7 +543,9 @@ struct StickySlice2ParityTests {
             let button: El<Bool> = el().key("escape").size(15, 15).pin(top: -262.5, left: 3.25)
                 .role(.button).label("Escaping button").bg(.white).hit()
             var gutter = el().key("gutter").size(38, 24).stickyLeft(6.5).mark(27).child(button)
-            if rtl { gutter = gutter.pin(top: 0, left: 250) }
+            // This gutter stays on the physical left. The logical edge
+            // mirrors independently of the child's RTL button placement.
+            if rtl { gutter = gutter.pin(top: 0, left: 250).stickyRight(6.5) }
             let band = el().key("row").size(700, 24).pin(top: 300, left: 0).child(gutter)
             let inner = el().key("inner").size(180, 120).pin(top: 0, left: 0).scrollXY()
                 .child(el().size(800, 490).child(band))

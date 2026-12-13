@@ -9,9 +9,8 @@ import Foundation
 /// Wayland) a `SessionLockWireDriver`.
 ///
 /// Owned by the event loop and touched only from the UI thread (upstream `SessionLockController`
-/// owned by `Windows`). swift-rune's Linux host is SDL2 + C and attaches no wire driver yet, so
-/// every lock request takes the non-Wayland path and reports `.unsupported`, exactly like
-/// upstream on Windows, macOS, X11 and dead Wayland displays.
+/// owned by `Windows`). The Linux overlay event loop supplies a private Wayland queue.
+/// On other display systems, requests report `.unsupported`.
 public final class SessionLockController {
     /// Maximum time an orderly exit waits for an in-flight `unlock_and_destroy` +
     /// `wl_display.sync` roundtrip before giving up on a frozen compositor
@@ -38,22 +37,27 @@ public final class SessionLockController {
     /// Connects the session-lock hub to this event loop, attaches the Wayland wire driver (if
     /// any), publishes `sessionLockSupported()`, and drains lock requests queued before run.
     public func resumed(wake: @escaping @Sendable () -> Void, wire: (any SessionLockWireDriver)? = nil) {
+        resumed(wake: wake, wire: wire, displayFailed: false)
+    }
+
+    func resumed(wake: @escaping @Sendable () -> Void, wire: (any SessionLockWireDriver)?, displayFailed: Bool) {
         hub.connect(wake)
         self.wire = wire
+        if displayFailed && wire == nil { _ = SessionLockMachine.step(&fallbackState, .connectionFailed) }
         hub.setSupported(wire?.isSupported ?? false)
         poll()
     }
 
     /// Drains pending `lockSession` / `unlockSession` commands and dispatches Wayland events.
-    public func poll() {
-        if let wire {
-            deliverWireOutcomes(wire.dispatch(), extra: nil)
-        }
-        drainCommands()
-    }
+    public func poll() { pollCommands(hub.drain()) }
 
-    func drainCommands() {
-        for command in hub.drain() {
+    func drainCommands() { pollCommands(hub.drain()) }
+
+    func pollCommands(_ commands: [SessionLockHubCommand]) {
+        // A callback may queue both a new lock and a new overlay. Keep those
+        // commands together for the next snapshot.
+        if let wire { deliverWireOutcomes(wire.dispatch(), extra: nil) }
+        for command in commands {
             handleCommand(command)
         }
     }
@@ -75,6 +79,7 @@ public final class SessionLockController {
                     deliverWireOutcomes(outcomes, extra: nil)
                 } else {
                     deliverWireOutcomes(outcomes, extra: onEvent)
+                    if outcomes.contains(.active(.connectionLost)) { onEvent(.connectionLost) }
                 }
                 return
             }
@@ -97,8 +102,12 @@ public final class SessionLockController {
     private func handleUnsupportedLock(_ onEvent: OnSessionLockEvent, _ handle: SessionLockHandleState) {
         _ = handle
         let effects = SessionLockMachine.step(&fallbackState, .requestLock(lockId: 1, supported: false))
-        for effect in effects where effect == .emitUnsupported {
-            onEvent(.unsupported(SessionLockReason.requiresWayland))
+        for effect in effects {
+            switch effect {
+            case .emitUnsupported: onEvent(.unsupported(SessionLockReason.requiresWayland))
+            case .emitConnectionLost: onEvent(.connectionLost)
+            default: break
+            }
         }
     }
 
@@ -111,6 +120,9 @@ public final class SessionLockController {
                 let ended: Bool
                 switch event {
                 case .locked: ended = false
+                case .connectionLost:
+                    ended = true
+                    hub.setSupported(false)
                 case .unlocked, .finished, .unsupported: ended = true
                 }
                 if let (callback, handle) = active {
@@ -125,6 +137,18 @@ public final class SessionLockController {
     }
 
     /// Whether the event loop should wake on Wayland display reads for this session lock.
+    func markDisplayDead() {
+        (wire as? SessionLockWire)?.markDead()
+        hub.setSupported(false)
+    }
+
+    func releaseWayland() { wire = nil }
+
+    func forgetWayland() {
+        markDisplayDead()
+        releaseWayland()
+    }
+
     public var needsWaylandWake: Bool {
         wire?.needsWaylandWake ?? false
     }

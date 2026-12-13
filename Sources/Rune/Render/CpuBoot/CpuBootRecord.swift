@@ -190,6 +190,46 @@ public enum CpuBootRecord {
         return out
     }
 
+    /// Validate the target and every serialized range before allocating
+    /// playback buffers. Limits match the RCB1 decoder, including on WASM32.
+    struct Budget {
+        var maxBytes = 512 * 1024 * 1024
+        var maxFrameDimension = 16_384
+        var maxFrameBytes = 256 * 1024 * 1024
+        var maxInstances = 1_000_000
+        var maxGlyphPages = 64
+        var maxImagePages = 256
+        var maxImageDimension = 16_384
+        var maxImageBytes = 256 * 1024 * 1024
+
+        func acceptsFrame(width: Int, height: Int) -> Bool {
+            width > 0 && height > 0 && width <= maxFrameDimension && height <= maxFrameDimension
+                && width <= maxFrameBytes / 4 / height
+        }
+
+        func imageBytes(width: Int, height: Int) -> Int? {
+            guard width >= 0, height >= 0, width <= maxImageDimension, height <= maxImageDimension,
+                  height == 0 || (width > 0 && width <= maxImageBytes / 4 / height) else { return nil }
+            return width * height * 4
+        }
+    }
+
+    private struct Payload {
+        let masks: ArraySlice<UInt8>
+        let pages: Int
+        let width: Int
+        let height: Int
+        let images: [(Int, ArraySlice<UInt8>)]
+
+        func glyphPages() -> [[UInt8]] {
+            let length = width * height
+            return (0..<pages).map { page in
+                let start = masks.startIndex + page * length
+                return Array(masks[start..<(start + length)])
+            }
+        }
+    }
+
     private struct Reader {
         let bytes: [UInt8]
         var at = 0
@@ -209,61 +249,71 @@ public enum CpuBootRecord {
 
         mutating func count() -> Int? { u32().flatMap(Int.init(exactly:)) }
 
-        mutating func tail(pages: Int, width: Int, height: Int) -> ([[UInt8]], [(Int, [UInt8])])? {
+        mutating func tail(pages: Int, width: Int, height: Int, budget: Budget) -> Payload? {
             guard width > 0, height > 0, height <= Int.max / width else { return nil }
             let length = width * height
-            guard pages <= remaining / length else { return nil }
-            var masks: [[UInt8]] = []
-            for _ in 0..<pages {
-                guard let page = take(length) else { return nil }
-                masks.append(Array(page))
-            }
-            guard let imagesCount = count(), imagesCount <= remaining / 8 else { return nil }
-            var images: [(Int, [UInt8])] = []
+            guard remaining >= 4, pages <= (remaining - 4) / length,
+                  let masks = take(pages * length), let imagesCount = count(),
+                  imagesCount <= budget.maxImagePages, imagesCount <= remaining / 8 else { return nil }
+            var images: [(Int, ArraySlice<UInt8>)] = []
             for _ in 0..<imagesCount {
-                guard let w = count(), let h = count(), w <= Int.max / 4,
-                      h == 0 || w * 4 <= remaining / h,
-                      let texels = take(w * 4 * h) else { return nil }
-                images.append((w, Array(texels)))
+                guard let w = count(), let h = count(),
+                      let length = budget.imageBytes(width: w, height: h),
+                      let texels = take(length) else { return nil }
+                images.append((w, texels))
             }
-            return remaining == 0 ? (masks, images) : nil
+            guard remaining == 0 else { return nil }
+            return Payload(masks: masks, pages: pages, width: width, height: height, images: images)
         }
     }
 
     public static func decode(_ bytes: [UInt8]) -> Recording? {
+        decode(bytes, budget: Budget())
+    }
+
+    static func decode(_ bytes: [UInt8], budget: Budget) -> Recording? {
+        // The decoded buffers are disjoint slices of the input, so bounding
+        // the input also bounds their cumulative size.
+        guard bytes.count <= budget.maxBytes else { return nil }
         var r = Reader(bytes: bytes)
         guard let header = r.take(4), header.elementsEqual(magic), let w = r.count(), let h = r.count(),
+              budget.acceptsFrame(width: w, height: h),
               let c0 = r.u32(), let c1 = r.u32(), let c2 = r.u32(), let c3 = r.u32(),
-              let flags = r.u32(), let count = r.count() else { return nil }
-        let stride = MemoryLayout<RenderInstance>.stride
-        guard count <= r.remaining / stride, let raw = r.take(count * stride), let pages = r.count() else { return nil }
+              let flags = r.u32(), let count = r.count(), count <= budget.maxInstances else { return nil }
+        let recordBytes = MemoryLayout<RenderInstance>.stride
+        guard r.remaining >= 8, count <= (r.remaining - 8) / recordBytes,
+              let raw = r.take(count * recordBytes), let pages = r.count(), pages <= budget.maxGlyphPages else { return nil }
 
         let side = GlyphAtlas.atlasSize
         var canonical = r
         var legacy = r
-        var instances = [RenderInstance](repeating: .zero, count: count)
-        instances.withUnsafeMutableBytes { $0.copyBytes(from: raw) }
-        let payload: ([[UInt8]], [(Int, [UInt8])])
-        let pageWidth: Int, pageHeight: Int
-        if let tail = canonical.tail(pages: pages, width: side, height: side) {
+        let payload: Payload
+        if let tail = canonical.tail(pages: pages, width: side, height: side, budget: budget) {
             payload = tail
-            (pageWidth, pageHeight) = (side, side)
         } else if let pw = legacy.count(), let ph = legacy.count(),
-                  let tail = legacy.tail(pages: pages, width: pw, height: ph) {
+                  // Nonempty Swift mask pages may be extra-wide. The complete
+                  // mask must fit the bounded payload in tail().
+                  pages > 0 || (pw <= budget.maxImageDimension && ph <= budget.maxImageDimension),
+                  let tail = legacy.tail(pages: pages, width: pw, height: ph, budget: budget) {
             payload = tail
-            (pageWidth, pageHeight) = (pw, ph)
-        } else if pages == 1, !instances.contains(where: { $0.params.y == KIND_GLYPH }),
-                  let tail = r.tail(pages: 0, width: side, height: side) {
-            // Some Rust captures count their lazily unallocated primary page but write no
-            // bytes for it. A frame with no glyph draws is unambiguous in this case.
+        } else if pages == 1, let tail = r.tail(pages: 0, width: side, height: side, budget: budget) {
+            // Older Rust captures counted a lazily unallocated primary page
+            // without writing it. This form cannot contain glyph draws.
+            guard !raw.withUnsafeBytes({ storage in
+                (0..<count).contains {
+                    storage.loadUnaligned(fromByteOffset: $0 * recordBytes, as: RenderInstance.self).params.y == KIND_GLYPH
+                }
+            }) else { return nil }
             payload = tail
-            (pageWidth, pageHeight) = (side, side)
         } else {
             return nil
         }
-        return Recording(instances: instances, glyphPages: payload.0, glyphPageWidth: pageWidth,
-                         glyphPageHeight: pageHeight, images: payload.1, size: (w, h),
-                         clear: SIMD4(Float(bitPattern: c0), Float(bitPattern: c1), Float(bitPattern: c2), Float(bitPattern: c3)),
+        var instances = [RenderInstance](repeating: .zero, count: count)
+        instances.withUnsafeMutableBytes { $0.copyBytes(from: raw) }
+        return Recording(instances: instances, glyphPages: payload.glyphPages(), glyphPageWidth: payload.width,
+                         glyphPageHeight: payload.height, images: payload.images.map { ($0.0, Array($0.1)) },
+                         size: (w, h), clear: SIMD4(Float(bitPattern: c0), Float(bitPattern: c1),
+                                                  Float(bitPattern: c2), Float(bitPattern: c3)),
                          lcd: flags & 1 != 0)
     }
 }

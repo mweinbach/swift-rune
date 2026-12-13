@@ -212,6 +212,8 @@ public struct VirtualChildBoundsX: Sendable, Equatable {
         let style = child.layout
         let bound: Float
         if style.isAbsolute {
+            // This is an upper bound, which may be infinite. Resolve
+            // percentages only against the actual containing box in layout.
             if let left = style.pinLeft, let right = style.pinRight {
                 bound = outer - left - right
             } else {

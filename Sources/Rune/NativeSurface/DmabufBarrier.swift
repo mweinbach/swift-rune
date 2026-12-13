@@ -40,14 +40,22 @@ public enum DmabufBarrier {
         case release
     }
 
+    /// Vulkan ownership transitions differ between raw copies, a YCbCr
+    /// conversion pass and a texture directly sampled by application shaders.
+    public enum ReadTarget: Sendable, Equatable, Hashable {
+        case transferSrc, shaderRead, directSample
+    }
+
     public enum ImageLayout: Sendable, Equatable, Hashable {
         case general
         case transferSrcOptimal
+        case shaderReadOnlyOptimal
     }
 
     public enum PipelineStage: Sendable, Equatable, Hashable {
         case topOfPipe
         case transfer
+        case fragmentShader
         case bottomOfPipe
         case allCommands
     }
@@ -55,6 +63,7 @@ public enum DmabufBarrier {
     public enum AccessMask: Sendable, Equatable, Hashable {
         case none
         case transferRead
+        case shaderRead
         case memoryWrite
         case memoryReadWrite
     }
@@ -88,61 +97,39 @@ public enum DmabufBarrier {
             external: ExternalQueueFamily,
             queueFamilyIndex: UInt32
         ) -> BarrierSpec {
-            let externalRaw = external.raw
-            switch (phase, external) {
-            case (.acquire, .foreign):
+            planFor(phase: phase, target: .transferSrc, external: external, queueFamilyIndex: queueFamilyIndex)
+        }
+
+        public static func planFor(
+            phase: TransferPhase,
+            target: ReadTarget,
+            external: ExternalQueueFamily,
+            queueFamilyIndex: UInt32
+        ) -> BarrierSpec {
+            let layout: ImageLayout = target == .transferSrc ? .transferSrcOptimal : .shaderReadOnlyOptimal
+            let access: AccessMask = target == .transferSrc ? .transferRead : .shaderRead
+            let stage: PipelineStage = switch target {
+            case .transferSrc: .transfer
+            case .shaderRead: .fragmentShader
+            case .directSample: .allCommands
+            }
+            let foreign = external == .foreign
+            switch phase {
+            case .acquire:
                 return BarrierSpec(
-                    srcStage: .topOfPipe,
-                    dstStage: .transfer,
-                    srcAccess: .none,
-                    dstAccess: .transferRead,
-                    oldLayout: .general,
-                    newLayout: .transferSrcOptimal,
-                    srcQueueFamily: externalRaw,
-                    dstQueueFamily: queueFamilyIndex,
-                    memoryBarrier: nil
+                    srcStage: foreign ? .topOfPipe : .allCommands, dstStage: stage,
+                    srcAccess: .none, dstAccess: access,
+                    oldLayout: .general, newLayout: layout,
+                    srcQueueFamily: external.raw, dstQueueFamily: queueFamilyIndex,
+                    memoryBarrier: foreign ? nil : MemoryBarrierSpec(srcAccess: .memoryWrite, dstAccess: access)
                 )
-            case (.release, .foreign):
+            case .release:
                 return BarrierSpec(
-                    srcStage: .transfer,
-                    dstStage: .bottomOfPipe,
-                    srcAccess: .transferRead,
-                    dstAccess: .none,
-                    oldLayout: .transferSrcOptimal,
-                    newLayout: .general,
-                    srcQueueFamily: queueFamilyIndex,
-                    dstQueueFamily: externalRaw,
-                    memoryBarrier: nil
-                )
-            case (.acquire, .externalFallback):
-                return BarrierSpec(
-                    srcStage: .allCommands,
-                    dstStage: .transfer,
-                    srcAccess: .none,
-                    dstAccess: .transferRead,
-                    oldLayout: .general,
-                    newLayout: .transferSrcOptimal,
-                    srcQueueFamily: externalRaw,
-                    dstQueueFamily: queueFamilyIndex,
-                    memoryBarrier: MemoryBarrierSpec(
-                        srcAccess: .memoryWrite,
-                        dstAccess: .transferRead
-                    )
-                )
-            case (.release, .externalFallback):
-                return BarrierSpec(
-                    srcStage: .transfer,
-                    dstStage: .allCommands,
-                    srcAccess: .transferRead,
-                    dstAccess: .none,
-                    oldLayout: .transferSrcOptimal,
-                    newLayout: .general,
-                    srcQueueFamily: queueFamilyIndex,
-                    dstQueueFamily: externalRaw,
-                    memoryBarrier: MemoryBarrierSpec(
-                        srcAccess: .transferRead,
-                        dstAccess: .memoryReadWrite
-                    )
+                    srcStage: stage, dstStage: foreign ? .bottomOfPipe : .allCommands,
+                    srcAccess: access, dstAccess: .none,
+                    oldLayout: layout, newLayout: .general,
+                    srcQueueFamily: queueFamilyIndex, dstQueueFamily: external.raw,
+                    memoryBarrier: foreign ? nil : MemoryBarrierSpec(srcAccess: access, dstAccess: .memoryReadWrite)
                 )
             }
         }

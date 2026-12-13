@@ -8,6 +8,27 @@ public final class NotificationService: Sendable {
         self.backend = backend
     }
 
+    /// Installs the mobile delegate or begins a background Linux permission probe.
+    /// Call before launching to receive notification taps that start the app.
+    public func prepare() { backend.prepare() }
+
+    /// Observes future permission changes. Use `permission` to read the current snapshot.
+    public func onPermissionChange(_ handler: @escaping NotificationPermissionHandler) {
+        backend.setPermissionChangeHandler(handler)
+    }
+
+    public func clearPermissionChangeHandler() {
+        backend.setPermissionChangeHandler(nil)
+    }
+
+    /// Sets the iOS app icon count, returning whether the request was dispatched.
+    @discardableResult public func setBadge(_ count: UInt32) -> Bool { backend.setBadge(count) }
+
+    @discardableResult public func clearBadge() -> Bool { setBadge(0) }
+
+    /// Bounds in-process Windows toast activation handles. Other hosts return zero.
+    @discardableResult public func setClickRetention(_ limit: Int) -> Int { backend.setClickRetention(limit) }
+
     /// Whether notifications can be posted in the current process environment.
     public var isAvailable: Bool {
         backend.isAvailable
@@ -97,6 +118,23 @@ public final class NotificationService: Sendable {
         backend.remove(ids: ids)
     }
 
+    /// Fetches notifications currently shown to the user. Backends without
+    /// system history report the notifications still tracked in this process.
+    public func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) {
+        backend.delivered(completion)
+    }
+
+    public func delivered() async -> [DeliveredNotification] {
+        await withCheckedContinuation { continuation in
+            delivered { continuation.resume(returning: $0) }
+        }
+    }
+
+    public func removeGroup(_ group: String) {
+        guard !group.isEmpty else { return }
+        backend.removeGroup(group)
+    }
+
     /// Installs a callback invoked when the user clicks a notification or action.
     public func onClick(_ handler: @escaping @Sendable (NotificationClick) -> Void) {
         backend.setClickHandler(handler)
@@ -117,6 +155,23 @@ public final class NotificationService: Sendable {
 public enum RuneNotify {
     public typealias Permission = NotificationPermission
     public static let shared = NotificationService(backend: PlatformDefaultNotificationBackend.shared)
+
+    public static let defaultClickRetention = 256
+    public static let maxClickRetention = 4096
+    public static let maxImageBytes = NotificationImage.maxBytes
+    public static let maxImageDimension = NotificationImage.maxDimension
+
+    public static func prepare() { shared.prepare() }
+    public static func onPermissionChange(_ handler: @escaping NotificationPermissionHandler) {
+        shared.onPermissionChange(handler)
+    }
+
+    public static func clearPermissionChangeHandler() { shared.clearPermissionChangeHandler() }
+    public static func clearClickHandler() { shared.clearClickHandler() }
+
+    @discardableResult public static func setBadge(_ count: UInt32) -> Bool { shared.setBadge(count) }
+    @discardableResult public static func clearBadge() -> Bool { shared.clearBadge() }
+    @discardableResult public static func setClickRetention(_ limit: Int) -> Int { shared.setClickRetention(limit) }
 
     public static var isAvailable: Bool { shared.isAvailable }
     public static var isAppFocused: Bool { shared.isAppFocused }
@@ -176,6 +231,13 @@ public enum RuneNotify {
     public static func remove(ids: [String]) {
         shared.remove(ids: ids)
     }
+
+    public static func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) {
+        shared.delivered(completion)
+    }
+
+    public static func delivered() async -> [DeliveredNotification] { await shared.delivered() }
+    public static func removeGroup(_ group: String) { shared.removeGroup(group) }
 
     public static func onClick(_ handler: @escaping @Sendable (NotificationClick) -> Void) {
         shared.onClick(handler)

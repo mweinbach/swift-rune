@@ -259,21 +259,27 @@ public enum WaylandTeardown {
         case drop
         case backdrop
         case presentation
+        case popup
         case output
         case serial
         case activation
+        case transient
     }
 
-    /// Ordered Wayland teardown sequence (`71add23e5` added `.foreign` after `.primarySelection`).
+    /// Release helpers before the SDL display disconnects. Output and
+    /// activation state are tracked by the Swift hosts alongside the
+    /// shared protocol objects.
     public static let subsystemShutdownOrder: [Subsystem] = [
         .primarySelection,
         .foreign,
         .drop,
         .backdrop,
         .presentation,
+        .popup,
         .output,
         .serial,
         .activation,
+        .transient,
     ]
 
     /// Result of a bounded Wayland teardown sync roundtrip.
@@ -446,6 +452,7 @@ public enum WaylandSerial {
         var keyboardFocus: WaylandSurfaceId?
         var pointerPress: PressEntry?
         var lastTouchPress: PressEntry?
+        var keyboardPress: PressEntry?
         var lastInput: InputEntry?
     }
 
@@ -490,6 +497,23 @@ public enum WaylandSerial {
                 }
             }
             return (exact ?? fallback)?.1
+        }
+
+        /// Popup grabs need a press on their precise owner. A keyboard
+        /// invocation may open a menu, but cannot initiate a pointer drag.
+        public func latestPopupGrabForSurface(_ surface: WaylandSurfaceId) -> CapturedSerial? {
+            var best: (UInt64, CapturedSerial)?
+            for (seat, info) in seats {
+                func consider(_ entry: PressEntry?, _ kind: InputKind) {
+                    guard let entry, entry.surface == surface,
+                          best == nil || entry.order > best!.0 else { return }
+                    best = (entry.order, CapturedSerial(seat: seat, serial: entry.serial, kind: kind))
+                }
+                consider(info.pointerPress, .pointer)
+                consider(info.lastTouchPress, .touch)
+                consider(info.keyboardPress, .keyboard)
+            }
+            return best?.1
         }
 
         /// Returns the most recent input serial across all seats (pointer press/release,
@@ -582,6 +606,7 @@ public enum WaylandSerial {
                 } else if !keyboard && info.hasKeyboard {
                     info.hasKeyboard = false
                     info.keyboardFocus = nil
+                    info.keyboardPress = nil
                     if info.lastInput?.kind == .keyboard {
                         info.lastInput = nil
                     }
@@ -597,7 +622,8 @@ public enum WaylandSerial {
                     if info.pointerFocus == surface {
                         info.pointerFocus = nil
                     }
-                    if let last = info.lastInput, last.kind == .pointer, last.surface == surface {
+                    if let last = info.lastInput, last.kind == .pointer,
+                       last.surface == surface || last.surface == nil {
                         info.lastInput = nil
                     }
                     seats[seat] = info
@@ -643,14 +669,21 @@ public enum WaylandSerial {
                     if info.keyboardFocus == surface {
                         info.keyboardFocus = nil
                     }
-                    if let last = info.lastInput, last.kind == .keyboard, last.surface == surface {
+                    if info.keyboardPress?.surface == surface || info.keyboardPress?.surface == nil {
+                        info.keyboardPress = nil
+                    }
+                    if let last = info.lastInput, last.kind == .keyboard,
+                       last.surface == surface || last.surface == nil {
                         info.lastInput = nil
                     }
                     seats[seat] = info
                 }
-            case .keyboardKey(let seat, let serial, pressed: _):
+            case .keyboardKey(let seat, let serial, let pressed):
                 let order = bumpOrder()
                 var info = seats[seat] ?? SeatSerials()
+                if pressed {
+                    info.keyboardPress = PressEntry(surface: info.keyboardFocus, serial: serial, order: order)
+                }
                 info.lastInput = InputEntry(
                     surface: info.keyboardFocus,
                     serial: serial,
@@ -662,6 +695,9 @@ public enum WaylandSerial {
                 for (seat, var info) in seats {
                     if info.keyboardFocus == surface {
                         info.keyboardFocus = nil
+                    }
+                    if info.keyboardPress?.surface == surface || info.keyboardPress?.surface == nil {
+                        info.keyboardPress = nil
                     }
                     if let last = info.lastInput, last.kind == .keyboard,
                        last.surface == surface || last.surface == nil {
@@ -675,6 +711,7 @@ public enum WaylandSerial {
                     if info.keyboardFocus == surface { info.keyboardFocus = nil }
                     if info.pointerPress?.surface == surface { info.pointerPress = nil }
                     if info.lastTouchPress?.surface == surface { info.lastTouchPress = nil }
+                    if info.keyboardPress?.surface == surface { info.keyboardPress = nil }
                     if info.lastInput?.surface == surface { info.lastInput = nil }
                     seats[seat] = info
                 }

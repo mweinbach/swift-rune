@@ -515,7 +515,7 @@ public struct PrintJob: Sendable {
         case let .failure(error): return .failure(error)
         case let .success(value): prepared = value
         }
-        if RunePrint.headless() {
+        if OffscreenScope.dialogsSuppressed || RunePrint.headless() {
             return .success(.unsupported)
         }
         return RunePrint.System.print(prepared, options: _options)

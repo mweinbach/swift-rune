@@ -1,5 +1,6 @@
 import Foundation
 import RuneMotion
+import RuneTaffy
 
 public enum FlexDirection: Sendable, Hashable, Codable {
     case row
@@ -13,6 +14,10 @@ public enum AlignItems: Sendable, Hashable, Codable {
     case center
     case end
     case stretch
+    case baseline
+    case normal
+    case flexStart, flexEnd
+    case selfStart, selfEnd
 }
 
 public enum JustifyContent: Sendable, Hashable, Codable {
@@ -22,6 +27,18 @@ public enum JustifyContent: Sendable, Hashable, Codable {
     case spaceBetween
     case spaceAround
     case spaceEvenly
+    case normal
+    case stretch
+    case flexStart, flexEnd
+}
+
+public typealias AlignContent = JustifyContent
+public typealias JustifyItems = AlignItems
+public typealias JustifySelf = AlignItems?
+
+extension Optional where Wrapped == AlignItems {
+    /// Use the grid container's item alignment.
+    public static var auto: Self { nil }
 }
 
 public enum Dimension: Sendable, Hashable, Codable {
@@ -60,6 +77,22 @@ public enum StickyEdge: Sendable, Hashable, Codable {
     case top(Float)
     case bottom(Float)
     case left(Float)
+    case right(Float)
+
+    internal var inset: Float {
+        switch self {
+        case .top(let x), .bottom(let x), .left(let x), .right(let x): x
+        }
+    }
+
+    internal var fadeSlot: Int {
+        switch self {
+        case .left: 0
+        case .top: 1
+        case .right: 2
+        case .bottom: 3
+        }
+    }
 }
 
 private final class GridStyleBox<Value: Hashable & Sendable>: Hashable, Sendable {
@@ -82,10 +115,18 @@ public struct LayoutStyle: Sendable, Hashable {
     public var wrap: Bool = false
     public var wrapReverse: Bool = false
     public var wholeRows: Bool = false
-    public var alignItems: AlignItems = .stretch
+    internal var declaredAlignItems: AlignItems?
+    public var alignItems: AlignItems {
+        get { declaredAlignItems ?? .stretch }
+        set { declaredAlignItems = newValue }
+    }
     public var alignSelf: AlignItems? = nil
     public var alignContent: JustifyContent? = nil
-    public var justifyContent: JustifyContent = .start
+    internal var declaredJustifyContent: JustifyContent?
+    public var justifyContent: JustifyContent {
+        get { declaredJustifyContent ?? .start }
+        set { declaredJustifyContent = newValue }
+    }
     public var boxSizingBorderBox: Bool = true
 
     // Flex and block nodes only carry two references for the optional grid configuration.
@@ -122,16 +163,35 @@ public struct LayoutStyle: Sendable, Hashable {
     public var columnGap: Float = 0
 
     public var isAbsolute: Bool = false
-    public var pinLeft: Float? = nil
-    public var pinTop: Float? = nil
-    public var pinRight: Float? = nil
-    public var pinBottom: Float? = nil
+    // Preserve each unit through memo equality, resize and placement transfer.
+    // The existing point-valued accessors still accept and return fixed insets.
+    internal var insetLeft: LengthPercentageAuto = .auto
+    internal var insetTop: LengthPercentageAuto = .auto
+    internal var insetRight: LengthPercentageAuto = .auto
+    internal var insetBottom: LengthPercentageAuto = .auto
+    public var pinLeft: Float? {
+        get { insetLeft.maybeResolve(nil) }
+        set { insetLeft = newValue.map(LengthPercentageAuto.length) ?? .auto }
+    }
+    public var pinTop: Float? {
+        get { insetTop.maybeResolve(nil) }
+        set { insetTop = newValue.map(LengthPercentageAuto.length) ?? .auto }
+    }
+    public var pinRight: Float? {
+        get { insetRight.maybeResolve(nil) }
+        set { insetRight = newValue.map(LengthPercentageAuto.length) ?? .auto }
+    }
+    public var pinBottom: Float? {
+        get { insetBottom.maybeResolve(nil) }
+        set { insetBottom = newValue.map(LengthPercentageAuto.length) ?? .auto }
+    }
 
     public var scrollAxes: ScrollAxes = []
     public var scrollbarWidth: Float = 0
     public var stickBottom: Bool = false
     public var clipOverflow: Bool = false
     internal var usesNaturalGrowthContents = false
+    internal var transientGrowthHeight = false
     public var sticky: StickyEdge? = nil
 
     var isWholeRowsColumn: Bool {
@@ -159,11 +219,15 @@ public struct ComputedLayout: Sendable, Equatable {
     public var localSize: Vec2
     /// Content extent `(width, height)` inside scrollable containers.
     public var contentSize: Vec2
+    /// First alphabetic baseline in points from the local border box's top edge.
+    public var firstBaseline: Float?
 
-    public init(localRect: MotionRect = .zero, localSize: Vec2? = nil, contentSize: Vec2 = .zero) {
+    public init(localRect: MotionRect = .zero, localSize: Vec2? = nil, contentSize: Vec2 = .zero,
+                firstBaseline: Float? = nil) {
         self.localRect = localRect
         self.localSize = localSize ?? Vec2(localRect.width, localRect.height)
         self.contentSize = contentSize
+        self.firstBaseline = firstBaseline
     }
 }
 

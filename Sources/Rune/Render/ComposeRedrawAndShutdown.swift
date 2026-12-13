@@ -63,6 +63,10 @@ extension CompositorFrame {
     /// drawing, on frames where nothing a slot shows changed (a slot that moved or resized is
     /// redrawn where it was and is: its instance changed). Without `partialFrames` it does nothing.
     public func effectsUnchanged() {
+        guard isActiveFrame, uiDrawCount == 0 else { return }
+        #if canImport(CRuneGL)
+        if openGLRenderer?.compositorAllowsDamage == true { openGLRenderer?.compositorEffectsUnchanged = true }
+        #endif
         #if canImport(Metal) && canImport(QuartzCore)
         renderer?.effectsUnchanged()
         #endif
@@ -79,14 +83,26 @@ extension CompositorFrame {
 /// calling `exit(_:)` directly so driver `atexit` destructors never tear down underneath an active
 /// GPU init thread.
 ///
-/// Returns `true` when all background GPU warm-up work finished cleanly (or none was running,
-/// including platforms without Metal), and `false` if it did not finish within the timeout.
+/// Returns `true` when all background GPU warm-up work finished cleanly (or none was running), and `false` if it did not finish within the timeout.
 @discardableResult
 public func shutdownGpu(timeout: TimeInterval = WarmMachine.shutdownTimeoutSeconds) -> Bool {
+    shutdownGpuOutcome(timeout: timeout) == .drained
+}
+
+/// Standalone hosts need the outstanding count for their process-exit diagnostic.
+func shutdownGpuOutcome(timeout: TimeInterval = WarmMachine.shutdownTimeoutSeconds) -> WarmMachine.ShutdownOutcome {
+    let timeout = timeout.isFinite ? max(0, timeout) : WarmMachine.shutdownTimeoutSeconds
     #if canImport(Metal)
-    // Upstream: `matches!(device::shutdown_prewarm(), ShutdownOutcome::Drained)`.
-    WarmGpuCoordinator.shared.shutdownPrewarm(timeout: timeout) == .drained
+    return WarmGpuCoordinator.shared.shutdownPrewarm(timeout: timeout)
+    #elseif ((os(Linux) || os(Windows)) && canImport(CRuneOffscreenGL) || os(Android)) && canImport(CRuneGL)
+    let deadline = Date(timeIntervalSinceNow: timeout)
+    var remaining = 0
+    #if os(Linux) || os(Windows)
+    if case .timedOut(let count) = OpenGLWarmup.shared.shutdownOutcome(timeout: timeout) { remaining += count }
+    #endif
+    remaining += GLProgramCache.shared.remainingDrains(until: deadline)
+    return remaining == 0 ? .drained : .timedOut(remaining: remaining)
     #else
-    return true
+    return .drained
     #endif
 }

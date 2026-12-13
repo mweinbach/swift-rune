@@ -524,7 +524,8 @@ struct Sync3086TextEditMediaTests {
                 index: 0,
                 glyph: i,
                 size: 16,
-                coords: UInt64(i)
+                // Stable icon keys store the glyph in the high half of the ID.
+                coords: (UInt64(i) << 32) | UInt64(i)
             )
             return MaskCache.SnapshotEntry(key: key, width: 0, height: 0, left: 0, top: 0, bytes: [])
         }
@@ -864,17 +865,24 @@ struct Sync3086TextEditMediaTests {
         final class CounterGate: @unchecked Sendable {
             let cond = NSCondition()
             var entered = 0
+            var firstOpen = false
             var open = false
-            func markEnteredAndWait() {
+            func markEnteredAndWait(first: Bool) {
                 cond.lock()
                 entered += 1
                 cond.broadcast()
-                while !open { cond.wait() }
+                while !open && !(first && firstOpen) { cond.wait() }
                 cond.unlock()
             }
             func waitUntilEntered(_ target: Int) {
                 cond.lock()
                 while entered < target { cond.wait() }
+                cond.unlock()
+            }
+            func releaseFirst() {
+                cond.lock()
+                firstOpen = true
+                cond.broadcast()
                 cond.unlock()
             }
             func releaseAll() {
@@ -915,12 +923,13 @@ struct Sync3086TextEditMediaTests {
 
         let workerCap = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
         let gate = CounterGate()
+        defer { gate.releaseAll() }
         var blockers: [Thumbnails] = []
         for i in 0..<workerCap {
             let b = Thumbnails.request("hold-\(i).mp4")
                 .at(0.0)
                 .startWithDecoder { _, _, _, _ in
-                    gate.markEnteredAndWait()
+                    gate.markEnteredAndWait(first: i == 0)
                     return .success(ClosureThumbnailDecoder { at, _, _ in
                         .success(ThumbnailDecodedFrame(width: 1, height: 1, rgba: [UInt8(i), 1, 2, 255], actualTime: at))
                     })
@@ -957,7 +966,7 @@ struct Sync3086TextEditMediaTests {
                 if i % 2 == 1 {
                     strip.cancel()
                 }
-                // `strip` goes out of scope here, cancelling queued work via `ThumbnailBatchOwner.deinit`.
+                // `strip` goes out of scope here, cancelling queued work via `Thumbnails.deinit`.
             }
         }
 
@@ -974,15 +983,29 @@ struct Sync3086TextEditMediaTests {
         liveBatches.append((tailToken, tail))
 
         let unreleased = cancelledWeaks.filter { $0.ref != nil }.count
-        gate.releaseAll()
-        for b in blockers { b.wait() }
+        let liveQueued = order.snapshot().isEmpty && liveBatches.allSatisfy { _, strip in
+            !strip.isDone && strip.frame(0)?.isSettled == false
+        }
+
+        // A single worker makes FIFO dequeue order observable. Four workers
+        // can record callbacks out of order after dequeuing in FIFO order.
+        gate.releaseFirst()
+        blockers[0].wait()
         for (_, strip) in liveBatches { strip.wait() }
+        gate.releaseAll()
+        for blocker in blockers.dropFirst() { blocker.wait() }
+        for (_, strip) in liveBatches {
+            #expect(strip.isDone)
+            #expect(strip.frame(0)?.isReady == true)
+        }
+        #expect(liveQueued, "surviving batches must stay queued until a worker is released")
 
         #expect(unreleased == 0, "cancelled queued batches must prune on enqueue before workers resume")
         #expect(order.snapshot() == [20, 55, 70], "uncancelled batches must execute in FIFO order: \(order.snapshot())")
 
         let (peakCap, shrunkCap) = shrinkOversizedEmptyThumbnailQueueSample(burst: 128)
         #expect(peakCap >= 128)
+        #expect(shrunkCap >= 16)
         #expect(shrunkCap <= 64, "oversized empty queue must shrink to <= 64, got \(shrunkCap)")
     }
     #endif

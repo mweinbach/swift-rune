@@ -32,8 +32,9 @@ struct TextClipboardImageParityTests {
         _ = e.handleKey(KeyEvent(key: .arrowLeft, mods: Mods(alt: true)))
         #expect(e.cursor == 0)
 
-        // Apple motion stops at word ends. Windows and Linux advance to the next word start.
-        let forwardStops = KeyPlatform.current == .mac ? [2, 12, 13] : [3, 13]
+        // The space after "hi" is included on Windows and Linux. Adjacent punctuation
+        // is a separate stop on every platform, including after a multi-word pill.
+        let forwardStops = KeyPlatform.current == .mac ? [2, 12, 13] : [3, 12, 13]
         for stop in forwardStops {
             _ = e.handleKey(KeyEvent(key: .arrowRight, mods: Mods(alt: true)))
             #expect(e.cursor == stop)
@@ -348,11 +349,8 @@ struct TextClipboardImageParityTests {
     func collationSelectedLanguage() {
         let swedish = RuneCollation.nameOrder(languageTag: "sv-SE")
         let german = RuneCollation.nameOrder(languageTag: "de-DE")
-        #if os(macOS) || os(Windows)
         #expect(german("ä", "z") == .orderedAscending)
-        #else
-        #expect(german("ä", "z") == .orderedDescending)
-        #endif
+        #expect(german("Apfel", "Äpfel") == .orderedAscending)
         #expect(swedish("ä", "z") == .orderedDescending)
         #if os(Windows)
         let unknown = RuneCollation.nameOrder(languageTag: "# invalid #")

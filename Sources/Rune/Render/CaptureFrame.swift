@@ -76,7 +76,18 @@ public struct PendingFrameCapture: Sendable, Equatable {
     /// `[x, y, width, height]` in window points, or `nil` for the whole frame.
     public let rect: SIMD4<Float>?
 
+    public let kind: CaptureKind
+
     public init(id: UInt64, rect: SIMD4<Float>?) {
+        // Swift 6.4 on x86-64 can misalign the optional SIMD temporary
+        // returned by a delegating initializer in debug builds.
+        self.id = id
+        self.rect = rect
+        self.kind = .srgb8
+    }
+
+    public init(id: UInt64, rect: SIMD4<Float>?, kind: CaptureKind) {
+        self.kind = kind
         self.id = id
         self.rect = rect
     }
@@ -90,6 +101,8 @@ public enum CaptureFormat: Sendable, Equatable {
     case bgra8UnormSrgb
     case rgb10a2Unorm
     case rgba16Float
+    /// Raw BGR10_XR and BGR10_XR_sRGB memory has one shared transfer.
+    case bgr10Xr
 
     /// Bytes per pixel (`bytes_per_pixel`).
     public var bytesPerPixel: Int {
@@ -105,6 +118,7 @@ public enum CaptureFormat: Sendable, Equatable {
     #if canImport(Metal)
     /// The capture format for a Metal texture format, or `nil` when unsupported.
     public init?(_ format: MTLPixelFormat) {
+        if format.compactWideColor != nil { self = .bgr10Xr; return }
         switch format {
         case .rgba8Unorm: self = .rgba8Unorm
         case .rgba8Unorm_srgb: self = .rgba8UnormSrgb
@@ -128,12 +142,15 @@ public enum FrameCapture {
         guard x.isFinite, y.isFinite, w.isFinite, h.isFinite, scale.isFinite, scale > 0, w > 0, h > 0 else {
             return .failure(.emptyRect)
         }
-        let maxW = Float(size.0), maxH = Float(size.1)
-        func clamp(_ v: Float, _ hi: Float) -> UInt32 { UInt32(min(max(v, 0), hi)) }
-        let x0 = clamp((x * scale).rounded(.down), maxW)
-        let y0 = clamp((y * scale).rounded(.down), maxH)
-        let x1 = clamp(((x + w) * scale).rounded(.up), maxW)
-        let y1 = clamp(((y + h) * scale).rounded(.up), maxH)
+        func clamp(_ v: Float, _ limit: UInt32) -> UInt32 {
+            if v <= 0 { return 0 }
+            if v >= Float(limit) { return limit }
+            return UInt32(v)
+        }
+        let x0 = clamp((x * scale).rounded(.down), size.0)
+        let y0 = clamp((y * scale).rounded(.down), size.1)
+        let x1 = clamp(((x + w) * scale).rounded(.up), size.0)
+        let y1 = clamp(((y + h) * scale).rounded(.up), size.1)
         guard x1 > x0, y1 > y0 else { return .failure(.emptyRect) }
         return .success(SIMD4(x0, y0, x1 - x0, y1 - y0))
     }
@@ -144,29 +161,30 @@ public enum FrameCapture {
     public static func decodeRegionToStraightRGBA(
         _ src: [UInt8], rowBytes: Int, region: SIMD4<UInt32>, format: CaptureFormat
     ) -> Result<[UInt8], CaptureError> {
-        src.withUnsafeBufferPointer { decodeRegion($0, rowBytes: rowBytes, region: region, format: format) }
+        decodeRegionToStraightRGBA(src, rowBytes: rowBytes, region: region, format: format, srgbBlend: false)
+    }
+
+    public static func decodeRegionToStraightRGBA(
+        _ src: [UInt8], rowBytes: Int, region: SIMD4<UInt32>, format: CaptureFormat, srgbBlend: Bool
+    ) -> Result<[UInt8], CaptureError> {
+        src.withUnsafeBufferPointer {
+            decodeRegion($0, rowBytes: rowBytes, region: region, format: format, srgbBlend: srgbBlend)
+        }
     }
 
     static func decodeRegion(
-        _ src: UnsafeBufferPointer<UInt8>, rowBytes: Int, region: SIMD4<UInt32>, format: CaptureFormat
+        _ src: UnsafeBufferPointer<UInt8>, rowBytes: Int, region: SIMD4<UInt32>, format: CaptureFormat,
+        srgbBlend: Bool = false
     ) -> Result<[UInt8], CaptureError> {
-        let bpp = format.bytesPerPixel
-        let (rx, ry, rw, rh) = (Int(region.x), Int(region.y), Int(region.z), Int(region.w))
-        guard rw > 0, rh > 0 else { return .failure(.emptyRect) }
-        let (pxCount, o1) = rw.multipliedReportingOverflow(by: rh)
-        let (outLen, o2) = pxCount.multipliedReportingOverflow(by: 4)
-        guard !o1, !o2 else { return .failure(.failed("capture buffer size overflow")) }
-        let span = rw * bpp
-        let xOff = rx * bpp
+        let layout: ReadRegion
+        do {
+            layout = try ReadRegion(length: src.count, rowBytes: rowBytes, region: region, format: format, resultSize: 4)
+        } catch { return .failure(error) }
+        let span = layout.span
         var out = [UInt8]()
-        out.reserveCapacity(outLen)
-        for row in 0..<rh {
-            let (rowStart, o3) = (ry + row).multipliedReportingOverflow(by: rowBytes)
-            guard !o3 else { return .failure(.failed("capture row offset overflow")) }
-            let start = rowStart + xOff
-            guard start >= 0, start + span <= src.count else {
-                return .failure(.failed("mapped readback buffer shorter than expected"))
-            }
+        out.reserveCapacity(layout.count * 4)
+        for row in 0..<layout.rows {
+            let start = layout.origin + row * rowBytes
             switch format {
             case .rgba8Unorm, .rgba8UnormSrgb, .bgra8Unorm, .bgra8UnormSrgb:
                 out.append(contentsOf: src[start..<(start + span)])
@@ -180,12 +198,20 @@ public enum FrameCapture {
                         out.append(contentsOf: [0, 0, 0, 0])
                     } else {
                         func u8(_ v: Float) -> UInt8 {
-                            let linear = min(max(v / a, 0), 1)
-                            return UInt8(min(max((srgbEncode(linear) * 255).rounded(), 0), 255))
+                            let straight = CapturePixels.unit(v / a)
+                            return CapturePixels.byte(srgbBlend ? straight : srgbEncode(straight))
                         }
                         out.append(contentsOf: [u8(r), u8(g), u8(b), UInt8((a * 255).rounded())])
                     }
                     i += 8
+                }
+            case .bgr10Xr:
+                for i in stride(from: start, to: start + span, by: 4) {
+                    let pixel = unpackBgr10Xr(src, at: i)
+                    out.append(CapturePixels.byte(CapturePixels.unit(pixel.x)))
+                    out.append(CapturePixels.byte(CapturePixels.unit(pixel.y)))
+                    out.append(CapturePixels.byte(CapturePixels.unit(pixel.z)))
+                    out.append(255)
                 }
             case .rgb10a2Unorm:
                 var i = start
@@ -205,31 +231,7 @@ public enum FrameCapture {
         }
         switch format {
         case .rgba8Unorm, .rgba8UnormSrgb, .bgra8Unorm, .bgra8UnormSrgb:
-            out.withUnsafeMutableBufferPointer { p in
-                var i = 0
-                while i < p.count {
-                    if format.isBGRA { p.swapAt(i, i + 2) }
-                    let a = p[i + 3]
-                    if a == 0 {
-                        p[i] = 0; p[i + 1] = 0; p[i + 2] = 0
-                    } else if a != 255 {
-                        if format.isSRGB {
-                            // Unpremultiply in linear light (`surface_alpha::straight_alpha`).
-                            let af = Float(a) / 255
-                            for c in 0..<3 {
-                                let lin = srgbDecode(Float(p[i + c]) / 255) / af
-                                p[i + c] = UInt8(min(max((srgbEncode(min(lin, 1)) * 255).rounded(), 0), 255))
-                            }
-                        } else {
-                            let a32 = UInt32(a)
-                            for c in 0..<3 {
-                                p[i + c] = UInt8(min((UInt32(p[i + c]) * 255 + a32 / 2) / a32, 255))
-                            }
-                        }
-                    }
-                    i += 4
-                }
-            }
+            SurfaceAlpha.premulToStraightRGBA(&out, bgra: format.isBGRA, srgbTarget: format.isSRGB)
         default:
             break
         }
@@ -241,13 +243,8 @@ public enum FrameCapture {
         _ bgra: [UInt8], size: (UInt32, UInt32), stride: Int, scale: Float,
         requests: [PendingFrameCapture], emit: (UInt64, Result<FramePixels, CaptureError>) -> Void
     ) {
-        for req in requests {
-            let result = cropRect(req.rect, scale: scale, size: size).flatMap { region in
-                decodeRegionToStraightRGBA(bgra, rowBytes: stride, region: region, format: .bgra8Unorm).map {
-                    FramePixels(width: region.z, height: region.w, scale: scale, rgba: $0)
-                }
-            }
-            emit(req.id, result)
+        captureCPUBufferData(bgra, size: size, stride: stride, scale: scale, requests: requests) { id, result in
+            emit(id, result.flatMap { $0.bytes() })
         }
     }
 
@@ -263,25 +260,7 @@ public enum FrameCapture {
 
     /// IEEE 754 binary16 to `Float` (portable; `Float16` is unavailable on x86_64 macOS).
     static func halfToFloat(_ h: UInt16) -> Float {
-        let sign: UInt32 = UInt32(h & 0x8000) << 16
-        let exp = Int((h >> 10) & 0x1f)
-        let mant = UInt32(h & 0x3ff)
-        let bits: UInt32
-        if exp == 0 {
-            if mant == 0 {
-                bits = sign
-            } else {
-                var e = -1
-                var m = mant
-                repeat { e += 1; m <<= 1 } while m & 0x400 == 0
-                bits = sign | UInt32(127 - 15 - e) << 23 | (m & 0x3ff) << 13
-            }
-        } else if exp == 0x1f {
-            bits = sign | 0x7f80_0000 | (mant << 13)
-        } else {
-            bits = sign | UInt32(exp - 15 + 127) << 23 | (mant << 13)
-        }
-        return Float(bitPattern: bits)
+        f16BitsToF32(h)
     }
 }
 
@@ -290,14 +269,16 @@ public enum FrameCapture {
 /// frame (`GpuCaptureBatch` / `encode_gpu_captures`). Encode after the frame's draw into the same
 /// command buffer; once it completes, `decode()` yields every answer.
 public final class MetalFrameCaptureBatch: @unchecked Sendable {
-    struct Item { let id: UInt64; let rel: SIMD4<UInt32> }
+    struct Item { let id: UInt64; let rel: SIMD4<UInt32>; let kind: CaptureKind }
     let buffer: MTLBuffer
     let rowBytes: Int
     let format: CaptureFormat
     public let scale: Float
     let items: [Item]
+    let srgbBlend: Bool
 
-    init(buffer: MTLBuffer, rowBytes: Int, format: CaptureFormat, scale: Float, items: [Item]) {
+    init(buffer: MTLBuffer, rowBytes: Int, format: CaptureFormat, scale: Float, items: [Item], srgbBlend: Bool) {
+        self.srgbBlend = srgbBlend
         self.buffer = buffer
         self.rowBytes = rowBytes
         self.format = format
@@ -315,6 +296,16 @@ public final class MetalFrameCaptureBatch: @unchecked Sendable {
         commandBuffer: MTLCommandBuffer, texture: MTLTexture, scale: Float,
         requests: [PendingFrameCapture], emit: (UInt64, Result<FramePixels, CaptureError>) -> Void
     ) -> MetalFrameCaptureBatch? {
+        encodeData(commandBuffer: commandBuffer, texture: texture, scale: scale, srgbBlend: false,
+                   requests: requests) { id, result in emit(id, result.flatMap { $0.bytes() }) }
+    }
+
+    /// Encode all requested crops into one union readback in the source
+    /// format. The callback receives only requests that fail synchronously.
+    public static func encodeData(
+        commandBuffer: MTLCommandBuffer, texture: MTLTexture, scale: Float, srgbBlend: Bool,
+        requests: [PendingFrameCapture], emit: (UInt64, Result<CapturedData, CaptureError>) -> Void
+    ) -> MetalFrameCaptureBatch? {
         guard !requests.isEmpty else { return nil }
         if texture.isFramebufferOnly {
             for r in requests { emit(r.id, .failure(.unsupportedSurface)) }
@@ -325,10 +316,10 @@ public final class MetalFrameCaptureBatch: @unchecked Sendable {
             return nil
         }
         let size = (UInt32(texture.width), UInt32(texture.height))
-        var valid: [(UInt64, SIMD4<UInt32>)] = []
+        var valid: [(PendingFrameCapture, SIMD4<UInt32>)] = []
         for r in requests {
             switch FrameCapture.cropRect(r.rect, scale: scale, size: size) {
-            case .success(let region): valid.append((r.id, region))
+            case .success(let region): valid.append((r, region))
             case .failure(let e): emit(r.id, .failure(e))
             }
         }
@@ -340,30 +331,36 @@ public final class MetalFrameCaptureBatch: @unchecked Sendable {
         }
         let w = Int(x1 - x0), h = Int(y1 - y0)
         let rowBytes = (w * format.bytesPerPixel + 255) / 256 * 256
-        guard let buffer = texture.device.makeBuffer(length: rowBytes * h, options: .storageModeShared),
-              let blit = commandBuffer.makeBlitCommandEncoder() else {
-            for (id, _) in valid { emit(id, .failure(.failed("cannot allocate the readback buffer"))) }
+        let (length, overflow) = rowBytes.multipliedReportingOverflow(by: h)
+        guard !overflow, let buffer = texture.device.makeBuffer(length: length, options: .storageModeShared),
+              let blit = commandBuffer.makeRuneBlitCommandEncoder() else {
+            for (request, _) in valid { emit(request.id, .failure(.failed("cannot allocate the readback buffer"))) }
             return nil
         }
         blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
                   sourceOrigin: MTLOrigin(x: Int(x0), y: Int(y0), z: 0),
                   sourceSize: MTLSize(width: w, height: h, depth: 1),
                   to: buffer, destinationOffset: 0, destinationBytesPerRow: rowBytes,
-                  destinationBytesPerImage: rowBytes * h)
+                  destinationBytesPerImage: length)
         blit.endEncoding()
-        let items = valid.map { Item(id: $0.0, rel: SIMD4($0.1.x - x0, $0.1.y - y0, $0.1.z, $0.1.w)) }
-        return MetalFrameCaptureBatch(buffer: buffer, rowBytes: rowBytes, format: format, scale: scale, items: items)
+        let items = valid.map { request, region in
+            Item(id: request.id, rel: SIMD4(region.x - x0, region.y - y0, region.z, region.w), kind: request.kind)
+        }
+        return MetalFrameCaptureBatch(buffer: buffer, rowBytes: rowBytes, format: format,
+                                      scale: scale, items: items, srgbBlend: srgbBlend)
     }
 
-    /// Decodes the completed readback into one answer per request (`decode_mapped`).
-    public func decode() -> [(UInt64, Result<FramePixels, CaptureError>)] {
+    public func decodeData() -> [(UInt64, Result<CapturedData, CaptureError>)] {
         let mapped = UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt8.self), count: buffer.length)
         return items.map { item in
-            let res = FrameCapture.decodeRegion(mapped, rowBytes: rowBytes, region: item.rel, format: format).map {
-                FramePixels(width: item.rel.z, height: item.rel.w, scale: scale, rgba: $0)
-            }
-            return (item.id, res)
+            let result = FrameCapture.decodeData(mapped, rowBytes: rowBytes, region: item.rel, format: format,
+                                                 srgbBlend: srgbBlend, scale: scale, kind: item.kind)
+            return (item.id, result)
         }
+    }
+
+    public func decode() -> [(UInt64, Result<FramePixels, CaptureError>)] {
+        decodeData().map { ($0.0, $0.1.flatMap { $0.bytes() }) }
     }
 
     /// Answers every request with `error` (device loss or teardown; `GpuCaptureBatch::fail`).
@@ -413,10 +410,10 @@ extension Tx {
     ) {
         let invoke: CaptureRegistry.FrameCallback = { box, result, tx in
             guard var typed = box as? S else { return false }
-            onResult(&typed, result, &tx)
+            onResult(&typed, result.flatMap { $0.bytes() }, &tx)
             box = typed
             return true
         }
-        CaptureRegistry.enqueue(.frame(rect: rect, invoke: invoke), into: &self)
+        CaptureRegistry.enqueue(.frame(rect: rect, kind: .srgb8, invoke: invoke), into: &self)
     }
 }

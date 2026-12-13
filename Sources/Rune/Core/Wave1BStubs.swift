@@ -70,12 +70,18 @@ public struct GpuFallback: Sendable, Equatable, Hashable {
     }
 }
 
-/// System sleep/wake and screen lock notifications delivered to `App.onPower` (`rune::PowerEvent`).
+/// Sleep, wake, screen lock and console session changes delivered to `App.onPower`.
 public enum PowerEvent: Sendable, Equatable, Hashable {
     case willSleep
     case didWake(user: Bool)
     case screenLocked
     case screenUnlocked
+    /// The console returned to this user, for example after Fast User Switching.
+    /// Reported by macOS and by headless scripts on every platform.
+    case sessionActive
+    /// The console switched away from this user without necessarily locking.
+    /// Reported by macOS and by headless scripts on every platform.
+    case sessionInactive
 }
 
 // MARK: - Window, Display & Platform Types (`rune::window`, `rune::platform`, `rune::overlay`)
@@ -92,6 +98,8 @@ public enum ColorScheme: String, Sendable, Hashable, Codable {
 /// CPU-first launch rasterization policy (`rune::CpuFirst`).
 public enum CpuFirst: String, Sendable, Hashable, Codable {
     case auto
+    /// Start on the CPU and hand over even when the only available GPU adapter is software.
+    case gpu
     case only
     case off
 
@@ -185,7 +193,8 @@ public enum DisplayEvent: Sendable, Equatable {
 /// Guard handle returned by `watchDisplayQueue` (`rune::DisplayQueueWatch`).
 public final class DisplayQueueWatch: @unchecked Sendable {
     public let id: UInt64
-    internal var onDrop: (@Sendable () -> Void)?
+    private let lock = NSLock()
+    private var onDrop: (@Sendable () -> Void)?
 
     public init(id: UInt64 = 0, onDrop: (@Sendable () -> Void)? = nil) {
         self.id = id
@@ -193,8 +202,10 @@ public final class DisplayQueueWatch: @unchecked Sendable {
     }
 
     public func cancel() {
-        let fn = onDrop
-        onDrop = nil
+        let fn = lock.withLock {
+            defer { onDrop = nil }
+            return onDrop
+        }
         fn?()
     }
 
@@ -315,6 +326,8 @@ public struct WindowsWindowOptions: Sendable, Equatable, Hashable, Codable {
     public var excludeFromCapture: Bool?
     public var noActivate: Bool
     public var toolWindow: Bool
+    /// Hide the taskbar button without changing the window frame or Alt-Tab behavior.
+    public var skipTaskbar: Bool
     public var undecoratedShadow: Bool?
     /// Places a transparent DX12 DirectComposition swap chain in the HWND's `topmost = true`
     /// target slot (`IDCompositionDevice::CreateTargetForHwnd(hwnd, true)`), reserving
@@ -328,14 +341,28 @@ public struct WindowsWindowOptions: Sendable, Equatable, Hashable, Codable {
         excludeFromCapture: Bool? = nil,
         noActivate: Bool = false,
         toolWindow: Bool = false,
+        skipTaskbar: Bool = false,
         undecoratedShadow: Bool? = nil,
         compositionTopmost: Bool = false
     ) {
         self.excludeFromCapture = excludeFromCapture
         self.noActivate = noActivate
         self.toolWindow = toolWindow
+        self.skipTaskbar = skipTaskbar
         self.undecoratedShadow = undecoratedShadow
         self.compositionTopmost = compositionTopmost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            excludeFromCapture: try values.decodeIfPresent(Bool.self, forKey: .excludeFromCapture),
+            noActivate: try values.decodeIfPresent(Bool.self, forKey: .noActivate) ?? false,
+            toolWindow: try values.decodeIfPresent(Bool.self, forKey: .toolWindow) ?? false,
+            skipTaskbar: try values.decodeIfPresent(Bool.self, forKey: .skipTaskbar) ?? false,
+            undecoratedShadow: try values.decodeIfPresent(Bool.self, forKey: .undecoratedShadow),
+            compositionTopmost: try values.decodeIfPresent(Bool.self, forKey: .compositionTopmost) ?? false
+        )
     }
 
     public func excludeFromCapture(_ exclude: Bool) -> Self {
@@ -346,6 +373,9 @@ public struct WindowsWindowOptions: Sendable, Equatable, Hashable, Codable {
     }
     public func toolWindow(_ on: Bool = true) -> Self {
         var copy = self; copy.toolWindow = on; return copy
+    }
+    public func skipTaskbar(_ skip: Bool = true) -> Self {
+        var copy = self; copy.skipTaskbar = skip; return copy
     }
     public func undecoratedShadow(_ on: Bool) -> Self {
         var copy = self; copy.undecoratedShadow = on; return copy
@@ -367,7 +397,8 @@ public enum DesktopSetting: Sendable, Equatable, Hashable {
 /// Guard handle for desktop setting change watches (`rune::DesktopSettingWatch`).
 public final class DesktopSettingWatch: @unchecked Sendable {
     public let id: UInt64
-    internal var onDrop: (@Sendable () -> Void)?
+    private let lock = NSLock()
+    private var onDrop: (@Sendable () -> Void)?
 
     public init(id: UInt64 = 0, onDrop: (@Sendable () -> Void)? = nil) {
         self.id = id
@@ -375,8 +406,10 @@ public final class DesktopSettingWatch: @unchecked Sendable {
     }
 
     public func cancel() {
-        let fn = onDrop
-        onDrop = nil
+        let fn = lock.withLock {
+            defer { onDrop = nil }
+            return onDrop
+        }
         fn?()
     }
 
@@ -451,41 +484,93 @@ public struct SpanBox: Sendable, Equatable, Hashable, Codable {
     public var bg: Color?
     public var padLeft: Float
     public var padRight: Float
+    public var padTop: Float
+    public var padBottom: Float
     public var corners: [Float]
     public var borderColor: Color?
     public var borderWidth: Float
+    public private(set) var isOpenStart: Bool
+    public private(set) var isOpenEnd: Bool
+
+    internal static func nonnegative(_ x: Float) -> Float { x.isFinite ? max(0, x) : 0 }
 
     public init(
         bg: Color? = nil,
         padLeft: Float = 0,
         padRight: Float = 0,
+        padTop: Float = 1,
+        padBottom: Float = 1,
         corners: [Float] = [0, 0, 0, 0],
         borderColor: Color? = nil,
         borderWidth: Float = 0
     ) {
         self.bg = bg
-        self.padLeft = max(0, padLeft)
-        self.padRight = max(0, padRight)
-        self.corners = corners.count == 4 ? corners : [0, 0, 0, 0]
+        self.padLeft = Self.nonnegative(padLeft)
+        self.padRight = Self.nonnegative(padRight)
+        self.padTop = Self.nonnegative(padTop)
+        self.padBottom = Self.nonnegative(padBottom)
+        self.corners = corners.count == 4 ? corners.map(Self.nonnegative) : [0, 0, 0, 0]
         self.borderColor = borderColor
-        self.borderWidth = max(0, borderWidth)
+        self.borderWidth = Self.nonnegative(borderWidth)
+        self.isOpenStart = false
+        self.isOpenEnd = false
+    }
+
+    /// Archives from before vertical padding always used a one-point inset.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(bg: values.decodeIfPresent(Color.self, forKey: .bg),
+                      padLeft: values.decode(Float.self, forKey: .padLeft),
+                      padRight: values.decode(Float.self, forKey: .padRight),
+                      padTop: values.decodeIfPresent(Float.self, forKey: .padTop) ?? 1,
+                      padBottom: values.decodeIfPresent(Float.self, forKey: .padBottom) ?? 1,
+                      corners: values.decode([Float].self, forKey: .corners),
+                      borderColor: values.decodeIfPresent(Color.self, forKey: .borderColor),
+                      borderWidth: values.decode(Float.self, forKey: .borderWidth))
+        isOpenStart = try values.decodeIfPresent(Bool.self, forKey: .isOpenStart) ?? false
+        isOpenEnd = try values.decodeIfPresent(Bool.self, forKey: .isOpenEnd) ?? false
     }
 
     public static func new() -> SpanBox { SpanBox() }
     public func bg(_ color: Color) -> Self { var c = self; c.bg = color; return c }
-    public func padX(_ points: Float) -> Self { var c = self; c.padLeft = max(0, points); c.padRight = max(0, points); return c }
-    public func pad(_ left: Float, _ right: Float) -> Self { var c = self; c.padLeft = max(0, left); c.padRight = max(0, right); return c }
-    public func radius(_ r: Float) -> Self { let v = max(0, r); var c = self; c.corners = [v, v, v, v]; return c }
+    public func pad(_ points: Float) -> Self { padX(points, points) }
+    public func padX(_ points: Float) -> Self { pad(points) }
+    public func pad(_ left: Float, _ right: Float) -> Self { padX(left, right) }
+    public func padX(_ left: Float, _ right: Float) -> Self {
+        var copy = self
+        copy.padLeft = Self.nonnegative(left)
+        copy.padRight = Self.nonnegative(right)
+        return copy
+    }
+    public func padY(_ top: Float, _ bottom: Float) -> Self {
+        var copy = self
+        copy.padTop = Self.nonnegative(top)
+        copy.padBottom = Self.nonnegative(bottom)
+        return copy
+    }
+    public func vpad(_ points: Float) -> Self { padY(points, points) }
+    public func radius(_ r: Float) -> Self { corners(r, r, r, r) }
     public func corners(_ tl: Float, _ tr: Float, _ br: Float, _ bl: Float) -> Self {
-        var c = self; c.corners = [max(0, tl), max(0, tr), max(0, br), max(0, bl)]; return c
+        var copy = self
+        copy.corners = [tl, tr, br, bl].map(Self.nonnegative)
+        return copy
     }
     public func border(_ color: Color, width: Float = 1.0) -> Self {
-        var c = self; c.borderColor = color; c.borderWidth = max(0, width); return c
+        var copy = self
+        copy.borderWidth = Self.nonnegative(width)
+        copy.borderColor = copy.borderWidth > 0 ? color : nil
+        return copy
+    }
+    public func withOpenEdges(start: Bool, end: Bool) -> Self {
+        var copy = self
+        copy.isOpenStart = copy.isOpenStart || start
+        copy.isOpenEnd = copy.isOpenEnd || end
+        return copy
     }
 }
 
-/// Pre-positioned glyph run container for `positionedText(_:)` (`rune_text::PositionedText`).
-/// Wave 1B (`rune-text-edit`) adds builder & shaping extensions.
+/// Spatial text over an already rendered page, or explicitly styled Swift
+/// entries that supply their own glyphs. Copies share immutable page geometry.
 public struct PositionedText: Sendable, Equatable {
     public struct Entry: Sendable, Equatable {
         public var text: String
@@ -503,15 +588,23 @@ public struct PositionedText: Sendable, Equatable {
         }
     }
 
-    public var entries: [Entry]
+    /// Explicit draw commands. Assigning a new list replaces any page overlay.
+    public var entries: [Entry] {
+        didSet { page = nil }
+    }
+    internal var page: PositionedTextGeometry?
     public var viewBox: Vec2?
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.page === rhs.page && lhs.entries == rhs.entries && lhs.viewBox == rhs.viewBox
+    }
 
     public init(entries: [Entry] = [], viewBox: Vec2? = nil) {
         self.entries = entries
         self.viewBox = viewBox
     }
 
-    public var isEmpty: Bool { entries.isEmpty }
+    public var isEmpty: Bool { page?.text.isEmpty ?? entries.isEmpty }
 
     public func viewBox(_ width: Float, _ height: Float) -> Self {
         var copy = self
@@ -552,9 +645,18 @@ public struct LineFill: Sendable, Equatable, Hashable {
     public var start: Int
     public var end: Int
     public var bg: Color?
-    public var leftBarWidth: Float
+    public var leftBarWidth: Float {
+        didSet { leftBarWidth = Self.points(leftBarWidth) }
+    }
     public var leftBarColor: Color?
-    public var radius: Float
+    public var radius: Float {
+        didSet { radius = Self.points(radius) }
+    }
+    public private(set) var outsetX: Float
+    public private(set) var outsetY: Float
+
+    @inline(__always)
+    private static func points(_ value: Float) -> Float { value.isFinite && value > 0 ? value : 0 }
 
     public init(
         start: Int,
@@ -562,26 +664,58 @@ public struct LineFill: Sendable, Equatable, Hashable {
         bg: Color? = nil,
         leftBarWidth: Float = 0,
         leftBarColor: Color? = nil,
-        radius: Float = 0
+        radius: Float = 0,
+        outsetX: Float = 0,
+        outsetY: Float = 0
     ) {
-        self.start = max(0, start)
-        self.end = max(self.start, end)
+        self.start = Int(clamping: UInt32(clamping: start))
+        self.end = max(self.start, Int(clamping: UInt32(clamping: end)))
         self.bg = bg
-        self.leftBarWidth = max(0, leftBarWidth)
+        self.leftBarWidth = Self.points(leftBarWidth)
         self.leftBarColor = leftBarColor
-        self.radius = max(0, radius)
+        self.radius = Self.points(radius)
+        self.outsetX = Self.points(outsetX)
+        self.outsetY = Self.points(outsetY)
     }
 
+    /// The Rune constructor uses a six-point radius. The original Swift
+    /// member initializer continues to default to a square band.
     public static func new(start: Int, end: Int) -> LineFill {
-        LineFill(start: start, end: end)
+        LineFill(start: start, end: end, radius: 6)
     }
 
-    public var range: Range<Int> { start..<end }
-    public func bg(_ color: Color) -> Self { var c = self; c.bg = color; return c }
+    public static func new(_ start: Int, _ end: Int) -> LineFill { new(start: start, end: end) }
+    public var range: Range<Int> { max(0, start)..<max(0, start, end) }
+
+    public func bg(_ color: Color) -> Self { var result = self; result.bg = color; return result }
+
     public func leftBar(width: Float, color: Color) -> Self {
-        var c = self; c.leftBarWidth = max(0, width); c.leftBarColor = color; return c
+        var result = self
+        result.leftBarWidth = width
+        result.leftBarColor = result.leftBarWidth > 0 ? color : nil
+        return result
     }
-    public func radius(_ r: Float) -> Self { var c = self; c.radius = max(0, r); return c }
+
+    public func leftBar(_ width: Float, _ color: Color) -> Self { leftBar(width: width, color: color) }
+
+    public func radius(_ r: Float) -> Self {
+        var result = self
+        result.radius = r
+        return result
+    }
+
+    /// Expand the painted band in points without changing line breaking,
+    /// glyph placement, selection geometry or the element's measured size.
+    public func outset(_ x: Float, _ y: Float) -> Self {
+        var result = self
+        result.outsetX = Self.points(x)
+        result.outsetY = Self.points(y)
+        return result
+    }
+
+    public func outsetX(_ x: Float) -> Self { outset(x, outsetY) }
+    public func outsetY(_ y: Float) -> Self { outset(outsetX, y) }
+    internal var isVisible: Bool { start < end && (bg != nil || (leftBarColor != nil && leftBarWidth > 0)) }
 }
 
 /// Inline raster image embedded in a text run or pill (`rune::el::InlineImage`).
@@ -705,6 +839,72 @@ public struct ImageLimits: Sendable, Equatable, Hashable, Codable {
     public var maxPixels: UInt64
     public var maxAlloc: UInt64
     public var streamAnimationsOver: UInt64?
+    private var sourceSideLimit: UInt32?
+    private var sourcePixelLimit: UInt64?
+    private var sourceAllocationLimit: UInt64?
+    private var stillOnly: Bool?
+    private var generateMips: Bool?
+    private var releaseAfterUpload: Bool?
+    // Internal limits used only during preflight or a scaled decode. Never decoded from user data.
+    internal private(set) var usesSourceBudget = false
+
+    private func promoted(allocation: UInt64) -> Self {
+        var result = self
+        result.maxSide = maxSourceSide
+        result.maxPixels = maxSourcePixels
+        result.maxAlloc = allocation
+        result.usesSourceBudget = true
+        return result
+    }
+
+    internal var forSourceDecode: Self { promoted(allocation: maxSourceAlloc) }
+    internal var forWebScaledPreflight: Self { promoted(allocation: .max) }
+    internal var forProbe: Self {
+        // A streaming or scaled DCT decoder can read large rasters without a full source buffer.
+        // An explicit byte limit still applies to the probe, even if the pixel limit was raised.
+        let liftDefault = sourcePixelLimit != nil && effectiveMaxAlloc == IMAGE_MAX_ALLOC
+        return promoted(allocation: sourceAllocationLimit ?? (liftDefault ? .max : effectiveMaxAlloc))
+    }
+
+    /// Scaled loads can opt into a larger source budget without raising the final raster limits.
+    public var maxSourceSide: UInt32 {
+        get { sourceSideLimit ?? effectiveMaxSide }
+        set { sourceSideLimit = newValue }
+    }
+    public var maxSourcePixels: UInt64 {
+        get { sourcePixelLimit ?? min(maxPixels, IMAGE_MAX_PIXELS) }
+        set { sourcePixelLimit = newValue }
+    }
+    public var maxSourceAlloc: UInt64 {
+        get { sourceAllocationLimit ?? effectiveMaxAlloc }
+        set { sourceAllocationLimit = newValue }
+    }
+    /// Generate sub-mips for linear-light minification. Disable for stills drawn 1:1.
+    public var mips: Bool {
+        get { generateMips ?? true }
+        set { generateMips = newValue ? nil : false }
+    }
+
+    /// Release CPU pixels after upload for reloadable still images. Metadata survives.
+    public var gpuOnly: Bool {
+        get { releaseAfterUpload ?? false }
+        set { releaseAfterUpload = newValue ? true : nil }
+    }
+
+    public var firstFrameOnly: Bool {
+        get { stillOnly ?? false }
+        set { stillOnly = newValue ? true : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case maxSide, maxPixels, maxAlloc, streamAnimationsOver
+        case sourceSideLimit = "maxSourceSide"
+        case sourcePixelLimit = "maxSourcePixels"
+        case sourceAllocationLimit = "maxSourceAlloc"
+        case stillOnly = "firstFrameOnly"
+        case generateMips = "mips"
+        case releaseAfterUpload = "gpuOnly"
+    }
 
     public static let `default` = ImageLimits()
 
@@ -712,12 +912,24 @@ public struct ImageLimits: Sendable, Equatable, Hashable, Codable {
         maxSide: UInt32 = 16_384,
         maxPixels: UInt64 = 64 * 1024 * 1024,
         maxAlloc: UInt64 = 256 * 1024 * 1024,
-        streamAnimationsOver: UInt64? = 16 * 1024 * 1024
+        streamAnimationsOver: UInt64? = 16 * 1024 * 1024,
+        maxSourceSide: UInt32? = nil,
+        maxSourcePixels: UInt64? = nil,
+        maxSourceAlloc: UInt64? = nil,
+        firstFrameOnly: Bool = false,
+        mips: Bool = true,
+        gpuOnly: Bool = false
     ) {
         self.maxSide = maxSide
         self.maxPixels = maxPixels
         self.maxAlloc = maxAlloc
         self.streamAnimationsOver = streamAnimationsOver
+        sourceSideLimit = maxSourceSide
+        sourcePixelLimit = maxSourcePixels
+        sourceAllocationLimit = maxSourceAlloc
+        stillOnly = firstFrameOnly ? true : nil
+        generateMips = mips ? nil : false
+        releaseAfterUpload = gpuOnly ? true : nil
     }
 }
 
@@ -755,6 +967,7 @@ public enum AudioOutputState: Sendable, Equatable, Hashable {
 /// Asynchronous audio stream event (`rune_media::audio::AudioEvent`).
 public enum AudioEvent: Sendable, Equatable, Hashable {
     case underrun
+    case deviceChanged(sampleRate: UInt32, channels: UInt16)
     case ended
     case deviceLost(String)
 }
@@ -762,15 +975,50 @@ public enum AudioEvent: Sendable, Equatable, Hashable {
 /// Audio playback clock position (`rune_media::audio::AudioPosition`).
 public struct AudioPosition: Sendable, Equatable, Hashable {
     public var heardFrames: UInt64
+    public var acceptedFrames: UInt64
     public var sampleRate: UInt32
     public var queuedFrames: UInt64
-    public var latencySeconds: Double
+    public var latencySeconds: Double {
+        didSet {
+            if oldValue != latencySeconds {
+                latency = Self.latency(fromSeconds: latencySeconds, sampleRate: sampleRate)
+            }
+        }
+    }
+    /// Time already accepted by the device but not heard, at nanosecond precision.
+    public private(set) var latency: Duration
 
-    public init(heardFrames: UInt64 = 0, sampleRate: UInt32 = 48_000, queuedFrames: UInt64 = 0, latencySeconds: Double = 0) {
+    /// Playback time for the frames heard, truncated to whole nanoseconds.
+    public var duration: Duration {
+        AudioMachine.framesToDuration(heardFrames, sampleRate: sampleRate)
+    }
+
+    public init(heardFrames: UInt64 = 0, acceptedFrames: UInt64? = nil, sampleRate: UInt32 = 48_000, queuedFrames: UInt64 = 0, latencySeconds: Double = 0) {
         self.heardFrames = heardFrames
+        self.acceptedFrames = max(heardFrames, acceptedFrames ?? heardFrames)
         self.sampleRate = sampleRate
         self.queuedFrames = queuedFrames
         self.latencySeconds = latencySeconds
+        self.latency = Self.latency(fromSeconds: latencySeconds, sampleRate: sampleRate)
+    }
+
+    internal init(heardFrames: UInt64, acceptedFrames: UInt64, sampleRate: UInt32,
+                  queuedFrames: UInt64, latencyFrames: UInt64) {
+        self.heardFrames = heardFrames
+        self.acceptedFrames = max(heardFrames, acceptedFrames)
+        self.sampleRate = sampleRate
+        self.queuedFrames = queuedFrames
+        self.latencySeconds = AudioMachine.framesToSeconds(latencyFrames, sampleRate: sampleRate)
+        self.latency = AudioMachine.framesToDuration(latencyFrames, sampleRate: sampleRate)
+    }
+
+    private static func latency(fromSeconds seconds: Double, sampleRate: UInt32) -> Duration {
+        // Preserve exact frame boundaries when reconstructing a public snapshot.
+        if let frames = UInt64(exactly: (seconds * Double(sampleRate)).rounded()),
+           AudioMachine.framesToSeconds(frames, sampleRate: sampleRate) == seconds {
+            return AudioMachine.framesToDuration(frames, sampleRate: sampleRate)
+        }
+        return MediaDuration.durationFromSeconds(seconds)
     }
 
     public var heardSeconds: Double {
@@ -787,6 +1035,7 @@ public enum AudioOutputError: Error, Sendable, Equatable {
 
 /// Errors pushing samples into an `AudioOutput` (`rune_media::audio::AudioPushError`).
 public enum AudioPushError: Error, Sendable, Equatable {
+    case pullMode
     case full
     case draining
     case deviceLost
@@ -800,6 +1049,9 @@ public struct AudioOutputSpec: Sendable {
     public var sampleRate: UInt32
     public var channels: UInt16
     public var bufferDurationSeconds: Double
+    public var targetLatencySeconds: Double?
+    public var negotiatesFormat: Bool
+    public var renderCallback: AudioRenderCallback?
     public var volume: Float
     public var muted: Bool
     public var appName: String
@@ -810,12 +1062,15 @@ public struct AudioOutputSpec: Sendable {
         format: SampleFormat = .f32,
         sampleRate: UInt32 = 48_000,
         channels: UInt16 = 2,
-        bufferDurationSeconds: Double = 0.25,
+        bufferDurationSeconds: Double = Double(AUDIO_DEFAULT_BUFFER_MS) / 1_000,
         volume: Float = 1.0,
         muted: Bool = false,
         appName: String = "Rune",
         streamName: String = "Audio",
-        waker: Waker? = nil
+        waker: Waker? = nil,
+        targetLatencySeconds: Double? = nil,
+        negotiatesFormat: Bool = false,
+        renderCallback: AudioRenderCallback? = nil
     ) {
         self.format = format
         self.sampleRate = sampleRate
@@ -826,30 +1081,34 @@ public struct AudioOutputSpec: Sendable {
         self.appName = appName
         self.streamName = streamName
         self.waker = waker
+        self.targetLatencySeconds = targetLatencySeconds
+        self.negotiatesFormat = negotiatesFormat
+        self.renderCallback = renderCallback
     }
 }
 
 /// Audio PCM output stream handle (`rune_media::audio::AudioOutput`).
 /// Wave 1B (`rune-image-media`) implements platform backends via `extension AudioOutput`.
 public final class AudioOutput: @unchecked Sendable {
-    public let spec: AudioOutputSpec
+    internal let requestedSpec: AudioOutputSpec
+    /// The original format request and the currently installed event callback.
+    public var spec: AudioOutputSpec {
+        guard let engine = lock.withLock({ backendStorage }) else { return requestedSpec }
+        return requestedSpec.waker(engine.shared.currentWaker)
+    }
     internal let lock = NSLock()
-    internal var stateStorage: AudioOutputState = .paused
-    internal var positionStorage: AudioPosition
-    internal var eventsStorage: [AudioEvent] = []
     internal var volumeStorage: Float
     internal var mutedStorage: Bool
-    internal var backendStorage: AnyObject? = nil
+    internal var backendStorage: AudioOutputEngine?
 
     public init(spec: AudioOutputSpec) {
-        self.spec = spec
-        self.positionStorage = AudioPosition(sampleRate: spec.sampleRate)
+        self.requestedSpec = spec
         self.volumeStorage = spec.volume
         self.mutedStorage = spec.muted
     }
 
-    public var state: AudioOutputState { lock.withLock { stateStorage } }
-    public var position: AudioPosition { lock.withLock { positionStorage } }
+    public var state: AudioOutputState { engine?.shared.currentState ?? .paused }
+    public var position: AudioPosition { currentPosition() }
 }
 
 /// Seek precision for video thumbnail extraction (`rune_media::video::ThumbnailPrecision`).
@@ -908,24 +1167,32 @@ public final class Thumbnail: @unchecked Sendable {
     }
 
     public var outcome: Result<Double, ThumbnailError>? { lock.withLock { outcomeStorage } }
-    public var isReady: Bool { outcome != nil }
+    /// Errors are settled but have no picture ready for display.
+    public var isReady: Bool { hasSucceeded }
+    public var isSettled: Bool { outcome != nil }
 }
 
 /// Handle to a running video thumbnail extraction batch (`rune_media::video::Thumbnails`).
 /// Wave 1B (`rune-image-media`) implements extraction via `extension Thumbnails`.
 public final class Thumbnails: @unchecked Sendable {
     public let items: [Thumbnail]
-    internal let lock = NSLock()
-    internal var cancelled: Bool = false
-    internal var backendStorage: AnyObject? = nil
+    internal let batchState: ThumbnailBatchState?
 
     public init(items: [Thumbnail] = []) {
         self.items = items
+        self.batchState = nil
     }
 
-    public func cancel() {
-        lock.withLock { cancelled = true }
+    internal init(state: ThumbnailBatchState) {
+        self.items = state.frames
+        self.batchState = state
     }
+
+    /// Remaining queued slots settle immediately. A running decoder checks
+    /// cancellation on both sides of every frame extraction.
+    public func cancel() { batchState?.cancel() }
+
+    deinit { batchState?.cancel() }
 }
 
 // MARK: - GPU, Render, System Material & Frame Profiling Stubs (`wave1b-rune-gpu-render`)
@@ -971,9 +1238,19 @@ public enum RendererKind: String, Sendable, Hashable, Codable {
 /// Per-element overrides for `El.systemMaterialWith` (`rune::MaterialParams`).
 public struct MaterialParams: Sendable, Equatable, Hashable, Codable {
     public var tint: Color?
-    public var tintOpacity: Float?
-    public var luminosityOpacity: Float?
-    public var saturation: Float?
+    public var tintOpacity: Float? {
+        didSet { tintOpacity = Self.bounded(tintOpacity, max: 1) }
+    }
+    public var luminosityOpacity: Float? {
+        didSet { luminosityOpacity = Self.bounded(luminosityOpacity, max: 1) }
+    }
+    public var saturation: Float? {
+        didSet { saturation = Self.bounded(saturation, max: Self.maxSaturation) }
+    }
+
+    private static func bounded(_ value: Float?, max: Float) -> Float? {
+        value.flatMap { clampParam($0, max: max) }
+    }
 
     public static let `default` = MaterialParams()
 
@@ -984,15 +1261,25 @@ public struct MaterialParams: Sendable, Equatable, Hashable, Codable {
         saturation: Float? = nil
     ) {
         self.tint = tint
-        self.tintOpacity = tintOpacity
-        self.luminosityOpacity = luminosityOpacity
-        self.saturation = saturation
+        self.tintOpacity = Self.bounded(tintOpacity, max: 1)
+        self.luminosityOpacity = Self.bounded(luminosityOpacity, max: 1)
+        self.saturation = Self.bounded(saturation, max: Self.maxSaturation)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            tint: values.decodeIfPresent(Color.self, forKey: .tint),
+            tintOpacity: values.decodeIfPresent(Float.self, forKey: .tintOpacity),
+            luminosityOpacity: values.decodeIfPresent(Float.self, forKey: .luminosityOpacity),
+            saturation: values.decodeIfPresent(Float.self, forKey: .saturation)
+        )
     }
 
     public func tint(_ color: Color) -> Self { var c = self; c.tint = color; return c }
-    public func tintOpacity(_ opacity: Float) -> Self { var c = self; c.tintOpacity = opacity.clamped(to: 0...1); return c }
-    public func luminosityOpacity(_ opacity: Float) -> Self { var c = self; c.luminosityOpacity = opacity.clamped(to: 0...1); return c }
-    public func saturation(_ sat: Float) -> Self { var c = self; c.saturation = max(0, sat); return c }
+    public func tintOpacity(_ opacity: Float) -> Self { var c = self; c.tintOpacity = opacity; return c }
+    public func luminosityOpacity(_ opacity: Float) -> Self { var c = self; c.luminosityOpacity = opacity; return c }
+    public func saturation(_ sat: Float) -> Self { var c = self; c.saturation = sat; return c }
 }
 
 /// One frame's list of native system material regions (`rune::MaterialFrame`).
@@ -1044,6 +1331,10 @@ public enum FrameStage: String, Sendable, Hashable, Codable {
     case present
     case textWarm
     case systemFontFallback
+    /// Drain queued input and actions.
+    case input
+    /// Step animation, scroll, deferred text and post-paint layout reports.
+    case motion
 }
 
 /// Event emitted to `App.onFrameStage` (`rune::FrameStageEvent`).
@@ -1104,11 +1395,33 @@ public struct WindowFocusEvent: Sendable, Equatable {
 
 /// Per-thread CPU time mark in nanoseconds (`rune::ThreadCpuMark`).
 public struct ThreadCpuMark: Sendable, Equatable, Hashable {
+    #if os(Windows)
+    // Windows may only know the conversion rate after this sample.
+    // Keep raw marks distinct from explicit nanosecond inputs.
+    internal var units: UInt64
+    internal var usesCycles: Bool
+
+    public var nanoseconds: UInt64 {
+        get { usesCycles ? UInt64((Self.rawCPUTime(units) ?? 0).rounded()) : units }
+        set { units = newValue; usesCycles = false }
+    }
+
+    internal init(cycles: UInt64) {
+        units = cycles
+        usesCycles = true
+    }
+
+    public init(nanoseconds: UInt64 = 0) {
+        units = nanoseconds
+        usesCycles = false
+    }
+    #else
     public var nanoseconds: UInt64
 
     public init(nanoseconds: UInt64 = 0) {
         self.nanoseconds = nanoseconds
     }
+    #endif
 }
 
 // MARK: - Services, Clipboard, Dialog, Popup & Web Stubs (`wave1b-rune-app-services`, `wave1b-rune-platform-web-android`)
@@ -1123,7 +1436,7 @@ public enum CredentialError: Error, Sendable, Equatable, CustomStringConvertible
 
     public var description: String {
         switch self {
-        case .empty: return "empty service name"
+        case .empty: return "empty service or account name"
         case .invalid: return "the credential can't be stored"
         case .unsupported: return "this platform has no credential store"
         case .denied: return "access to the credential store was denied"
@@ -1134,22 +1447,54 @@ public enum CredentialError: Error, Sendable, Equatable, CustomStringConvertible
 
 /// Stored credential holding an account name and secret bytes (`rune::credentials::Credential`).
 /// `description` and `debugDescription` redact the secret bytes.
-public struct Credential: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+public struct Credential: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public let account: String
-    public let secret: [UInt8]
+    private let storage: Storage
+
+    /// Always return a caller-owned copy. The allocation shared by credential
+    /// values is immutable until its last owner releases and wipes it.
+    public var secret: [UInt8] { storage.bytes.withUnsafeBufferPointer { Array($0) } }
+    public var secretData: Data { Data(storage.bytes) }
+    public var secretString: String? { String(bytes: storage.bytes, encoding: .utf8) }
+
+    private final class Storage: @unchecked Sendable {
+        private(set) var bytes: [UInt8]
+        init(_ bytes: UnsafeBufferPointer<UInt8>) { self.bytes = Array(bytes) }
+        deinit {
+            bytes.withUnsafeMutableBufferPointer { buffer in
+                if let p = buffer.baseAddress { wipeSecret(p, buffer.count) }
+            }
+        }
+    }
 
     public init(account: String, secret: [UInt8]) {
         self.account = account
-        self.secret = secret
+        self.storage = secret.withUnsafeBufferPointer(Storage.init)
     }
 
     public init(account: String, secretData: Data) {
         self.account = account
-        self.secret = Array(secretData)
+        self.storage = secretData.withUnsafeBytes { Storage($0.bindMemory(to: UInt8.self)) }
+    }
+
+    init(account: String, copyingSecret bytes: UnsafeBufferPointer<UInt8>) {
+        self.account = account
+        self.storage = Storage(bytes)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.account.utf8.elementsEqual(rhs.account.utf8) else { return false }
+        return lhs.storage.bytes.withUnsafeBufferPointer { a in
+            rhs.storage.bytes.withUnsafeBufferPointer { b in equalSecrets(a, b) }
+        }
+    }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: ["account": account, "secret": "<redacted>"])
     }
 
     public var description: String {
-        "Credential(account: \"\(account)\", secret: [redacted \(secret.count) bytes])"
+        "Credential(account: \"\(account)\", secret: [redacted \(storage.bytes.count) bytes])"
     }
 
     public var debugDescription: String { description }
@@ -1160,6 +1505,8 @@ public enum ImpactStrength: String, Sendable, Hashable, Codable {
     case light
     case medium
     case heavy
+    case soft
+    case rigid
 }
 
 /// Tactile feedback cue requested via `Tx.haptic(_:)` (`rune::haptics::Haptic`).
@@ -1222,9 +1569,9 @@ public enum UrlSchemeError: Error, Sendable, Equatable, CustomStringConvertible 
 
     public var description: String {
         switch self {
-        case .invalid: return "invalid URL scheme"
-        case .unsupported(let why): return "URL scheme registration unsupported: \(why)"
-        case .failed(let why): return "URL scheme registration failed: \(why)"
+        case .invalid: return "not a URL scheme"
+        case .unsupported(let why): return "can't claim a URL scheme here: \(why)"
+        case .failed(let why): return "couldn't claim the URL scheme: \(why)"
         }
     }
 }
@@ -1234,6 +1581,7 @@ public final class RegisterUrlScheme: @unchecked Sendable {
     public let scheme: String
     internal let lock = NSLock()
     internal var outcomeStorage: Result<Void, UrlSchemeError>? = nil
+    internal var waiters: [CheckedContinuation<Result<Void, UrlSchemeError>, Never>] = []
 
     public init(scheme: String) {
         self.scheme = scheme
@@ -1245,6 +1593,8 @@ public final class RegisterUrlScheme: @unchecked Sendable {
 /// Provider abstraction backing a sandboxed / portal `RuneFileHandle` (`rune::file_dialog::FileHandleProvider`).
 public protocol FileHandleProvider: Sendable {
     func readData() throws -> Data
+    /// Return up to length bytes from the requested offset, or empty data at EOF.
+    func readRange(offset: UInt64, length: Int) throws -> Data
     func writeData(_ data: Data) throws
     /// MIME type reported by the source, when known (`FileHandle::mime`, bf28c3b5a).
     var mime: String? { get }
@@ -1279,8 +1629,19 @@ public struct RuneFileHandle: Sendable {
 
     public func writeData(_ data: Data) throws {
         if let provider { try provider.writeData(data); return }
-        if let path { try data.write(to: URL(fileURLWithPath: path), options: .atomic); return }
+        if let path { try data.write(to: URL(fileURLWithPath: path), options: .runeFileWrite); return }
         throw NSError(domain: "RuneFileHandle", code: 3, userInfo: [NSLocalizedDescriptionKey: "no writable backing for \(name)"])
+    }
+}
+
+extension Data.WritingOptions {
+    /// WASI lacks the sibling temporary files required for Foundation's atomic replacement.
+    static var runeFileWrite: Self {
+        #if os(WASI)
+        []
+        #else
+        .atomic
+        #endif
     }
 }
 
@@ -1336,6 +1697,29 @@ public struct PopupMenuStyle: Sendable, Equatable, Hashable {
 
 /// App-drawn pop-up menu request handed to `App.onPopupMenu` (`rune::PopupMenuRequest`).
 public struct PopupMenuRequest: Sendable, Equatable {
+    internal let openSignal = PopupOpenSignal(true)
+
+    /// Copies of this request close together. A later menu has its own flag.
+    public func isOpen() -> Bool { openSignal.read() }
+
+    public consuming func intoMenu() -> PopupMenu { menu }
+
+    /// Shared by copies of a single presentation, independent of any
+    /// other request with an equal menu, key or anchor.
+    public var submenuOpenPath: [Int] {
+        get { openSignal.submenu }
+        nonmutating set { openSignal.submenu = newValue }
+    }
+
+    package func updateSubmenu(_ open: Bool?, at path: [Int]) {
+        openSignal.update(open, at: path)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.menu == rhs.menu && lhs.anchor == rhs.anchor && lhs.point == rhs.point &&
+            lhs.anchorRect == rhs.anchorRect && lhs.minWidth == rhs.minWidth && lhs.positioned == rhs.positioned
+    }
+
     public var menu: PopupMenu
     public var anchor: PopupAnchor
     public var point: PointerPress
@@ -1414,20 +1798,49 @@ public enum CopyImageError: Error, Sendable, Equatable {
 }
 
 /// Browser clipboard/dropped file handle (`rune::WebFile`).
-public final class WebFile: @unchecked Sendable {
+public final class WebFile: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public let name: String
     public let mimeType: String
+    public var mime: String { mimeType }
     public let size: UInt64
+    /// Browser identity for JavaScript interop. Native file fixtures have no id.
+    public let id: UInt32?
     internal let bytesLoader: (@Sendable () -> Data?)?
+    internal let asyncLoader: (@Sendable (Int) async -> Data?)?
+    private let release: (@Sendable () -> Void)?
 
     public init(name: String, mimeType: String = "", size: UInt64 = 0, bytesLoader: (@Sendable () -> Data?)? = nil) {
+        self.id = nil
         self.name = name
         self.mimeType = mimeType
         self.size = size
         self.bytesLoader = bytesLoader
+        self.asyncLoader = nil
+        self.release = nil
     }
 
+    internal init(id: UInt32, name: String, mimeType: String, size: UInt64,
+                  bytesLoader: @escaping @Sendable () -> Data?,
+                  asyncLoader: (@Sendable (Int) async -> Data?)? = nil, release: (@Sendable () -> Void)?) {
+        self.id = id
+        self.name = name
+        self.mimeType = mimeType
+        self.size = size
+        self.bytesLoader = bytesLoader
+        self.asyncLoader = asyncLoader
+        self.release = release
+    }
+
+    deinit { release?() }
+
     public func readBytes() -> Data? { bytesLoader?() }
+
+    public static func == (a: WebFile, b: WebFile) -> Bool {
+        a === b || (a.id != nil && a.id == b.id)
+    }
+
+    public var description: String { "WebFile(mime: \(mimeType), size: \(size))" }
+    public var debugDescription: String { description }
 }
 
 /// Rounded clip entry for a DOM-hosted web image (`rune::WebImageClip`).
@@ -1636,31 +2049,6 @@ public enum PointerInput: Sendable, Equatable {
     case cancel
 }
 
-/// Keycap chip rendered inside a tooltip help footer (`rune::HelpKey`).
-public struct HelpKey: Sendable, Equatable, Hashable {
-    public var label: String
-    public var icon: SVGIcon?
-    public var iconSize: Float?
-
-    public init(label: String, icon: SVGIcon? = nil, iconSize: Float? = nil) {
-        self.label = label
-        self.icon = icon
-        self.iconSize = iconSize
-    }
-
-    public static func text(_ label: String) -> HelpKey { HelpKey(label: label) }
-    public static func icon(_ icon: SVGIcon, label: String, size: Float? = nil) -> HelpKey {
-        HelpKey(label: label, icon: icon, iconSize: size)
-    }
-    public static func cmd() -> HelpKey { HelpKey(label: "⌘") }
-    public static func shift() -> HelpKey { HelpKey(label: "⇧") }
-    public static func option() -> HelpKey { HelpKey(label: "⌥") }
-    public static func ctrl() -> HelpKey { HelpKey(label: "⌃") }
-
-    public func label(_ text: String) -> Self { var c = self; c.label = text; return c }
-    public func size(_ points: Float) -> Self { var c = self; c.iconSize = points; return c }
-}
-
 /// Kind of OS drag-and-drop badge description (`rune::DropDescriptionKind`).
 public enum DropDescriptionKind: String, Sendable, Hashable, Codable {
     case none
@@ -1707,9 +2095,12 @@ public struct DropFeedback: Sendable, Equatable, Hashable {
     public var operation: DragOperation?
     public var description: DropDescription?
 
-    public init(operation: DragOperation? = nil, description: DropDescription? = nil) {
+    private var accepted: DragOperations?
+
+    public init(operation: DragOperation? = nil, description: DropDescription? = nil, accepted: DragOperations? = nil) {
         self.operation = operation
         self.description = description
+        self.accepted = accepted
     }
 
     public static func new(_ operation: DragOperation?) -> DropFeedback { DropFeedback(operation: operation) }
@@ -1717,6 +2108,25 @@ public struct DropFeedback: Sendable, Equatable, Hashable {
     public static func copy() -> DropFeedback { DropFeedback(operation: .copy) }
     public static func moveFiles() -> DropFeedback { DropFeedback(operation: .move) }
     public static func link() -> DropFeedback { DropFeedback(operation: .link) }
+    public static func ask() -> DropFeedback { DropFeedback(operation: .ask) }
+
+    /// Operations accepted by the target, defaulting to just the preferred operation.
+    public var acceptedOperations: DragOperations { accepted ?? operation ?? [] }
+    public func prefers(_ operation: DragOperation) -> Self { withOperation(operation) }
+    public func accepts(_ operations: DragOperations) -> Self { withAccepted(operations) }
+    public func withAccepted(_ operations: DragOperations?) -> Self { var c = self; c.accepted = operations; return c }
+
+    internal func constrained(to allowed: DragOperations) -> Self {
+        var result = self
+        let intersection = accepted?.intersection(allowed)
+        result.accepted = intersection
+        if let operation, !(intersection ?? allowed).contains(operation) { result.operation = nil }
+        return result
+    }
+
+    internal func resolvedOperation(_ mods: Mods) -> DragOperation? {
+        operation ?? accepted?.resolve(mods)
+    }
 
     public func withOperation(_ operation: DragOperation?) -> Self { var c = self; c.operation = operation; return c }
     public func description(_ description: DropDescription) -> Self { var c = self; c.description = description; return c }
@@ -1727,15 +2137,22 @@ public struct DropFeedback: Sendable, Equatable, Hashable {
 public typealias DragOperations = DragOperation
 
 public extension DragOperation {
-    /// Resolves the default OS drag operation for the current modifier keys (`DragOperations::resolve`).
-    /// With no modifier preference it falls back to Copy, then Move, then Link, then Ask
-    /// (`99f808675`: an Ask-only offer resolves to `.ask`, and a modifier never picks Ask), then
-    /// Swift's drop-target `.generic`.
+    static let none: Self = []
+    /// Concrete actions only. The source can separately offer `.ask`.
+    static let all: Self = [.copy, .move, .link]
+
+    static func fromOperation(_ action: DragOperation) -> Self { action }
+    func with(_ action: DragOperation) -> Self { union(action) }
+
+    /// Alt or Ctrl+Shift prefers Link, Shift prefers Move, and Ctrl prefers
+    /// Copy. Swift also recognizes Command as a Move request. Ask and the
+    /// Swift-specific generic target apply only without a concrete operation.
     func resolve(_ mods: Mods) -> DragOperation? {
         if isEmpty { return nil }
-        if mods.cmd && mods.alt && contains(.link) { return .link }
-        if mods.alt && contains(.copy) { return .copy }
-        if mods.cmd && contains(.move) { return .move }
+        if (mods.alt || (mods.ctrl && mods.shift)) && contains(.link) { return .link }
+        if mods.shift && !mods.ctrl && contains(.move) { return .move }
+        if mods.ctrl && !mods.shift && contains(.copy) { return .copy }
+        if mods.cmd && !mods.ctrl && !mods.alt && contains(.move) { return .move }
         if contains(.copy) { return .copy }
         if contains(.move) { return .move }
         if contains(.link) { return .link }
@@ -1813,6 +2230,13 @@ public enum InputMode: String, Sendable, Hashable, Codable {
     public var htmlValue: String { rawValue }
 }
 
+/// The HTML `enterkeyhint` action for the virtual keyboard's Return key.
+public enum EnterKeyHint: String, Sendable, Hashable, Codable, CaseIterable {
+    case enter, done, go, next, previous, search, send
+
+    public var htmlValue: String { rawValue }
+}
+
 /// Autofill / credential hint for text fields (`rune::Autofill`, HTML `autocomplete`).
 public enum Autofill: String, Sendable, Hashable, Codable {
     case off
@@ -1855,7 +2279,19 @@ public final class AnyVirtualItems<State> {
     private let _build: (Int) -> El<State>
     public let identity: ObjectIdentifier
 
+    internal let window: WindowedItemSource<State>?
+
+    internal init(window: WindowedItemSource<State>) {
+        self.window = window
+        self.identity = window.identity
+        self._count = { window.keys().count }
+        self._key = { window.keys()[$0] }
+        self._estimatedHeight = { _ in 0 }
+        self._build = { window.build(window.keys()[$0]) }
+    }
+
     public init<Source: VirtualItems>(_ source: Source) where Source.State == State {
+        self.window = nil
         self.identity = ObjectIdentifier(source)
         self._count = { source.count }
         self._key = { source.key(at: $0) }

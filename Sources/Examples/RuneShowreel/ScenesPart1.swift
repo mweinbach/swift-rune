@@ -57,9 +57,7 @@ enum ShowreelScenesPart1 {
         let ox = (ShowreelKit.W - totalW * zoom) / 2.0
         let oy = card ? 168.0 : (ShowreelKit.H - totalH * zoom) / 2.0
 
-        let chromeFx = ShowreelGfx.chrome(variant: 4, border: 0, flowMul: 1.25, anchorElement: false)
-        var layers: [FxLayer] = []
-        layers.reserveCapacity(cells.count)
+        var root: El<ShowreelState> = el().size(ShowreelKit.W, ShowreelKit.H).bg(ShowreelKit.c(0x000000))
         for (x, y, g) in cells {
             let delay = 0.08 + Double(g) * 0.11 + Double(x) * 0.012 + Double(y) * 0.018
             let k = ShowreelKit.track(t, 0.0, [(delay, 1.0, ShowreelKit.sp(0.55, 0.38))])
@@ -67,21 +65,12 @@ enum ShowreelScenesPart1 {
             let cx = ox + (Float(x) + 0.5) * cell * zoom
             let cy = oy + (Float(y) + 0.5) * cell * zoom
             if size < 0.5 { continue }
-            let shape = FxShape.rounded(
-                x: cx - size / 2.0,
-                y: cy - size / 2.0,
-                w: size,
-                h: size,
-                radius: 2.5 * zoom * k
+            root = root.child(
+                showreelEffect(.chrome, [4, 0, 1.25, 0]).key("c\(x)_\(y)")
+                    .absolute(x: cx - size / 2, y: cy - size / 2)
+                    .size(size, size).rounded(2.5 * zoom * k)
             )
-            layers.append(chromeFx.on(shape).at(Float(t)))
         }
-
-        var root: El<ShowreelState> = el()
-            .w(ShowreelKit.W)
-            .h(ShowreelKit.H)
-            .bg(ShowreelKit.c(0x000000))
-            .child(ShowreelGfx.fxCanvas(key: "word-fx", layers: layers))
 
         if card {
             let a = ShowreelKit.ease(t, 0.9, 0.6)
@@ -106,17 +95,11 @@ enum ShowreelScenesPart1 {
         ("fx: frosted glass reads a blurred backdrop", "9e1d4b2", "39s", "5h", 0xff5ca8),
     ]
 
-    private static func deployStatus(_ label: String, color: UInt32, pulseColor: Int?, t: Double) -> El<ShowreelState> {
+    private static func deployStatus(_ label: String, color: UInt32, pulseColor: Int?) -> El<ShowreelState> {
         var d: El<ShowreelState> = el().size(8, 8)
         if let p = pulseColor {
-            d = d.child(
-                ShowreelGfx.fxLayerEl(
-                    key: "pulse-\(label)",
-                    x: 0, y: 0, w: 8, h: 8, radius: 4, bleed: 14,
-                    fx: ShowreelGfx.pulse(style: .breathe, colorIndex: p, period: 1.2, reach: 9.0),
-                    t: Float(t)
-                )
-            )
+            d = d.child(showreelEffect(.pulse, [1, Float(p), 1.2, 9]).key("pulse-\(label)").traceByPosition()
+                .absolute(x: 0, y: 0).size(8, 8).rounded(4).effectBleed(14))
         }
         d = d.child(ShowreelKit.dot(color, 8).absolute(x: 0, y: 0))
         return row().w(118).gap(9).itemsCenter().child(d).child(ShowreelKit.t(label, 13, 500, ShowreelKit.TEXT))
@@ -170,24 +153,16 @@ enum ShowreelScenesPart1 {
             .size(132, 40)
             .rounded(20)
             .scale(scale)
-            .child(ShowreelGfx.fxLayerEl(
-                key: "deploy-glow",
-                x: 0, y: 0, w: 132, h: 40, radius: 20, bleed: 40,
-                fx: ShowreelGfx.glow(style: .soft, colorIndex: 0, intensity: 0.22 * hover, radius: 12),
-                t: Float(t)
-            ))
-            .child(ShowreelGfx.fxLayerEl(
-                key: "deploy-chrome",
-                x: 0, y: 0, w: 132, h: 40, radius: 20, bleed: 0,
-                fx: ShowreelGfx.chrome(variant: 5, border: 0, flowMul: flow, anchorElement: false),
-                t: Float(t)
-            ))
+            .child(showreelEffect(.glow, [0, 0, 0.22 * hover, 12]).key("deploy-glow").traceByPosition()
+                .absolute(x: 0, y: 0).size(132, 40).rounded(20))
+            .child(showreelEffect(.chrome, [5, 0, flow, 0]).key("deploy-chrome").traceByPosition()
+                .absolute(x: 0, y: 0).size(132, 40).rounded(20))
             .child(row().absolute(x: 0, y: 0).size(132, 40).center().child(ShowreelKit.t("Deploy", 15, 600, 0x0e0f12)))
 
         let logo: El<ShowreelState> = el()
             .size(26, 26)
             .rounded(7)
-            .linearGradient(top: ShowreelKit.c(0x54b3fd), bottom: ShowreelKit.c(0x3d6bff), angleRadians: 2.3)
+            .linearGradient(angle: 2.3, stops: [(0, ShowreelKit.c(0x54b3fd)), (1, ShowreelKit.c(0x3d6bff))])
 
         let top: El<ShowreelState> = row()
             .wFull()
@@ -227,25 +202,21 @@ enum ShowreelScenesPart1 {
 
         let grow = ShowreelKit.track(t, 0.0, [(insert, 1.0, ShowreelKit.sp(0.5, 0.18))])
         let isReady = t >= readyT
-        var list: El<ShowreelState> = col().wFull().rounded(14).bg(ShowreelKit.c(ShowreelKit.PANEL)).border(1, ShowreelKit.hair()).clip(true)
+        var list: El<ShowreelState> = col().wFull().rounded(14).bg(ShowreelKit.c(ShowreelKit.PANEL)).border(1, ShowreelKit.hair()).clipRounded(14)
 
         if grow > 0.001 {
             let progress = ShowreelKit.ease(t, insert + 0.1, readyT - insert - 0.15)
             let fade = 1.0 - ShowreelKit.ease(t, readyT, 0.3)
-            let barW = max(1, 260.0 * progress)
+            let barW = 260 * progress
             let bar: El<ShowreelState> = el().mt(4).w(260).h(3).rounded(2).bg(ShowreelKit.ca(0xffffff, 0.08 * fade))
                 .child(
                     el().absolute(x: 0, y: 0).h(3).w(barW).rounded(2).bg(ShowreelKit.ca(0xffb547, fade))
-                        .child(ShowreelGfx.fxLayerEl(
-                            key: "bar-shimmer",
-                            x: 0, y: 0, w: barW, h: 3, radius: 2, bleed: 0,
-                            fx: ShowreelGfx.shimmer(intensity: 0.5 * fade, period: 0.9, band: 40),
-                            t: Float(t)
-                        ))
+                        .child(showreelEffect(.shimmer, [0.5 * fade, 0.9, 40, 0]).key("bar-shimmer").traceByPosition()
+                            .absolute(x: 0, y: 0).size(barW, 3).rounded(2))
                 )
             let st = isReady
-                ? deployStatus("Ready", color: 0x34d399, pulseColor: 4, t: t)
-                : deployStatus("Building", color: 0xffb547, pulseColor: 5, t: t)
+                ? deployStatus("Ready", color: 0x34d399, pulseColor: 4)
+                : deployStatus("Building", color: 0xffb547, pulseColor: 5)
             let fresh = deployListRow(
                 "README: a 30 second showcase, cut from real renders",
                 "ba5b054",
@@ -266,69 +237,69 @@ enum ShowreelScenesPart1 {
 
         for (i, r) in deployRows.enumerated() {
             if i > 0 || grow > 0.001 {
-                list = list.child(el().wFull().h(1).bg(ShowreelKit.hair()))
+                list = list.child(el().key("sep-\(i)").wFull().h(1).bg(ShowreelKit.hair()))
             }
-            list = list.child(deployListRow(r.0, r.1, r.2, r.3, r.4, deployStatus("Ready", color: 0x34d399, pulseColor: nil, t: t)))
+            list = list.child(deployListRow(r.0, r.1, r.2, r.3, r.4, deployStatus("Ready", color: 0x34d399, pulseColor: nil)))
         }
 
-        var root: El<ShowreelState> = col()
-            .w(ShowreelKit.W)
-            .h(ShowreelKit.H)
+        let header: El<ShowreelState> = row().wFull().itemsEnd()
+            .child(col().gap(6)
+                .child(ShowreelKit.t("Deployments", 26, 600, ShowreelKit.TEXT))
+                .child(ShowreelKit.t("Every push to dev ships to production.", 13.5, 400, ShowreelKit.MUTED)))
+            .child(spacer())
+            .child(row().w(230).h(36).px(12).rounded(10).itemsCenter()
+                .bg(ShowreelKit.c(ShowreelKit.PANEL)).border(1, ShowreelKit.hair())
+                .child(ShowreelKit.t("Search deployments…", 13, 400, ShowreelKit.FAINT)))
+            .child(el().w(10))
+            .child(row().h(36).px(14).rounded(10).itemsCenter()
+                .bg(ShowreelKit.c(ShowreelKit.PANEL)).border(1, ShowreelKit.hair())
+                .child(ShowreelKit.t("All environments", 13, 500, ShowreelKit.MUTED)))
+        let page: El<ShowreelState> = col()
+            .size(ShowreelKit.W, ShowreelKit.H)
             .bg(ShowreelKit.c(ShowreelKit.BG))
             .child(top)
             .child(tabRow)
             .child(el().wFull().h(1).bg(ShowreelKit.hair()))
-            .child(el().p(24).child(list))
+            .child(col().wFull().px(32).pt(26).gap(20).child(header).child(list))
 
-        // Confirm dialog between TAP and DISMISS
-        let sheetK = ShowreelKit.track(t, 0.0, [
-            (tap + 0.08, 1.0, ShowreelKit.sp(0.42, 0.25)),
-            (dismiss, 0.0, ShowreelKit.sp(0.32, 0.0)),
-        ])
-        if sheetK > 0.01 {
-            let confirmPress = ShowreelKit.pressed(t, confirm)
-            let sheet: El<ShowreelState> = col()
-                .key("confirm-sheet")
-                .absolute(x: (ShowreelKit.W - 360) / 2.0, y: 170 + 18 * (1 - sheetK))
-                .w(360)
-                .p(22)
-                .gap(12)
-                .rounded(16)
-                .bg(ShowreelKit.c(ShowreelKit.RAISED))
-                .border(1, ShowreelKit.ca(0xffffff, 0.12))
-                .shadow(Shadow(y: 16, blur: 40, color: ShowreelKit.ca(0x000000, 0.6)))
-                .opacity(sheetK.clamped(to: 0...1))
-                .scale(0.94 + 0.06 * sheetK)
-                .child(ShowreelKit.t("Deploy to Production?", 16, 600, ShowreelKit.TEXT))
-                .child(ShowreelKit.t("This will promote ba5b054 to anomaly.co/rune.", 13, 400, ShowreelKit.MUTED))
-                .child(
-                    row().wFull().gap(10).mt(4)
-                        .child(spacer())
-                        .child(row().h(34).px(14).rounded(9).center().bg(ShowreelKit.ca(0xffffff, 0.06)).child(ShowreelKit.t("Cancel", 13, 500, ShowreelKit.MUTED)))
-                        .child(
-                            row().h(34).px(16).rounded(9).center().scale(1.0 - 0.07 * confirmPress).bg(ShowreelKit.c(0xf4f6fb))
-                                .child(ShowreelKit.t("Confirm", 13, 600, 0x0e0f12))
-                        )
-                )
-            root = root.child(sheet)
+        let dim = ShowreelKit.ease(t, tap + 0.05, 0.3) * (1 - ShowreelKit.ease(t, dismiss, 0.3))
+        var root: El<ShowreelState> = el().size(ShowreelKit.W, ShowreelKit.H)
+            .child(page.absolute(x: 0, y: 0))
+            .child(el().key("dim").absolute(x: 0, y: 0).size(ShowreelKit.W, ShowreelKit.H)
+                .backdropBlur(10 * dim).bg(ShowreelKit.ca(0, 0.68 * dim)))
+        if t >= tap + 0.05 && t < dismiss {
+            root = root.child(deploySheet(at: t, confirm: confirm))
         }
+        return root.child(ShowreelKit.pointerAt(t, start: (560, 420),
+            path: [(0.12, 861, 33), (1.0, 500, 333)], taps: [tap, confirm]))
+    }
 
-        if isReady {
-            root = root.child(ShowreelGfx.fxLayerEl(
-                key: "deploy-sparkles",
-                x: 804, y: 12, w: 132, h: 40, radius: 20, bleed: 60,
-                fx: ShowreelGfx.sparkles(burst: Float(readyT), count: 16, size: 10, colorIndex: 4),
-                t: Float(t)
-            ))
-        }
-
-        root = root.child(ShowreelKit.pointerAt(
-            t,
-            start: (640, 220),
-            path: [(0.15, 868, 32), (1.15, 585, 286), (2.5, 760, 440)],
-            taps: [tap, confirm]
-        ))
-        return root
+    private static func deploySheet(at t: Double, confirm: Double) -> El<ShowreelState> {
+        let flow: Float = 1 + 1.8 * (t > confirm ? exp(-Float(t - confirm) * 1.6) : 0)
+        let button: El<ShowreelState> = el().size(372, 58).rounded(29)
+            .scale(1 - 0.06 * ShowreelKit.pressed(t, confirm))
+            .child(showreelEffect(.chrome, [5, 0, flow, 0])
+                .absolute(x: 0, y: 0).size(372, 58).rounded(29))
+            .child(row().absolute(x: 0, y: 0).size(372, 58).center()
+                .child(ShowreelKit.t("Deploy", 18, 600, 0x0e0f12)))
+            .child(showreelEffect(.sparkles, [Float(confirm) + 0.06, 14, 11, 0]).key("deploy-sparkles").traceByPosition()
+                .absolute(x: 0, y: 0).size(372, 58).rounded(29).effectBleed(60))
+        let details: El<ShowreelState> = row().gap(8).itemsCenter()
+            .child(ShowreelKit.mono("dev", 12, ShowreelKit.MUTED))
+            .child(ShowreelKit.t("·", 12, 400, ShowreelKit.FAINT))
+            .child(ShowreelKit.mono("ba5b054", 12, ShowreelKit.MUTED))
+            .child(ShowreelKit.t("·", 12, 400, ShowreelKit.FAINT))
+            .child(ShowreelKit.t("README: a 30 second showcase", 13, 400, ShowreelKit.MUTED))
+        return col().key("sheet").absolute(x: 264, y: 150).w(432).p(30).gap(8).rounded(24)
+            .bg(ShowreelKit.c(0x151518)).border(1, ShowreelKit.ca(0xffffff, 0.1))
+            .shadow(Shadow(y: 24, blur: 60, color: ShowreelKit.ca(0, 0.6)))
+            .transition(.scale(0.9).combined(with: .opacity))
+            .child(row().gap(10).itemsCenter().child(ShowreelKit.dot(0x34d399, 8))
+                .child(ShowreelKit.t("Production", 12.5, 600, 0x6ee7b7)))
+            .child(ShowreelKit.t("Deploy rune to production?", 21, 600, ShowreelKit.TEXT))
+            .child(details)
+            .child(el().h(18))
+            .child(button)
     }
 
     // MARK: - Glass
@@ -344,10 +315,8 @@ enum ShowreelScenesPart1 {
     static func glassView(_ s: ShowreelState) -> El<ShowreelState> {
         let t = s.t
         var root: El<ShowreelState> = el().w(ShowreelKit.W).h(ShowreelKit.H).bg(ShowreelKit.c(0x120a1e))
-            .child(ShowreelGfx.fxCanvas(
-                key: "glass-bg",
-                layers: [ShowreelGfx.mesh(palette: 7, speed: 0.55, drift: 0.22).on(FxShape.rounded(x: 0, y: 0, w: ShowreelKit.W, h: ShowreelKit.H, radius: 0)).at(Float(t)).seed(3)]
-            ))
+            .child(showreelEffect(.mesh, [7, 0.55, 3, 0.22]).key("glass-bg").traceByPosition()
+                .absolute(x: 0, y: 0).size(ShowreelKit.W, ShowreelKit.H))
 
         var wave: El<ShowreelState> = row().absolute(x: 40, y: 400).w(ShowreelKit.W - 40).h(80).gap(4).itemsEnd()
         for i in 0..<112 {
@@ -387,16 +356,11 @@ enum ShowreelScenesPart1 {
 
         for (i, item) in queueTracks.enumerated() {
             let k = ShowreelKit.track(t, 0.0, [(1.05 + Double(i) * 0.07, 1.0, ShowreelKit.sp(0.5, 0.2))])
-            let thumbSize = max(1, 48.0 * k.clamped(to: 0...1))
+            let thumbSize = 48 * k.clamped(to: 0...1)
             queue = queue.child(
                 row().wFull().h(68).gap(14).itemsCenter().offset(24 * (1 - k), 0)
-                    .child(ShowreelGfx.fxLayerEl(
-                        key: "q-thumb-\(i)",
-                        x: 0, y: 0, w: thumbSize, h: thumbSize, radius: 10, bleed: 0,
-                        fx: ShowreelGfx.mesh(palette: item.3, speed: 0.4),
-                        t: Float(t),
-                        seed: UInt32(i + 5)
-                    ).size(thumbSize, thumbSize))
+                    .child(showreelEffect(.mesh, [Float(item.3), 0.4, Float(i + 5), 0])
+                        .key("q-thumb-\(i)").traceByPosition().size(thumbSize, thumbSize).rounded(10))
                     .child(
                         col().gap(4).grow(1)
                             .child(ShowreelKit.ta(item.0, 15, 600, 0xffffff, k))
@@ -407,11 +371,8 @@ enum ShowreelScenesPart1 {
         }
 
         return root
-            .child(
-                el().absolute(x: x, y: 0).size(gw + 10, ShowreelKit.H)
-                    .backdropBlur(18)
-                    .bg(ShowreelKit.ca(0x1b1230, 0.42))
-            )
+            .child(showreelEffect(.fluted, [18, 16, 0.12, 0.3]).effectBackdrop()
+                .absolute(x: x, y: 0).size(gw + 10, ShowreelKit.H))
             .child(el().absolute(x: x, y: 0).w(1).h(ShowreelKit.H).bg(ShowreelKit.ca(0xffffff, 0.35)))
             .child(queue)
     }
@@ -486,19 +447,13 @@ enum ShowreelScenesPart1 {
         return el().w(ShowreelKit.W).h(ShowreelKit.H).bg(ShowreelKit.c(ShowreelKit.BG))
             .child(side.absolute(x: 0, y: 0))
             .child(thread)
-            .child(ShowreelGfx.fxLayerEl(
-                key: "fire-glow",
-                x: cx0, y: cy0, w: 460, h: 220, radius: 18, bleed: 80,
-                fx: ShowreelGfx.glow(style: .soft, colorIndex: 8, intensity: 0.25 + 0.9 * blaze, radius: 30),
-                t: Float(t)
-            ))
-            .child(ShowreelGfx.fxLayerEl(
-                key: "fire-flames",
-                x: cx0, y: cy0, w: 460, h: 220, radius: 18, bleed: 200,
-                fx: ShowreelGfx.fire(height: 64 + 70 * blaze, intensity: flame, style: .top, smoke: 0.6),
-                t: Float(t)
-            ))
+            .child(showreelEffect(.glow, [0, 8, 0.25 + 0.9 * blaze, 30]).key("fire-glow").traceByPosition()
+                .absolute(x: cx0, y: cy0).size(460, 220).rounded(18))
+            .child(showreelEffect(.fire, [64 + 70 * blaze, flame, 0, 0.6]).key("fire-flames").traceByPosition()
+                .absolute(x: cx0, y: cy0).size(460, 220).rounded(18))
             .child(card)
+            .child(showreelEffect(.haze, [150, 1.6 * blaze, 0, 0]).effectBackdrop()
+                .absolute(x: cx0 - 10, y: cy0 - 170).size(480, 180))
             .child(ShowreelKit.pointerAt(t, start: (700, 520), path: [(0.25, cx0 + 400, cy0 + 182)], taps: [tap]))
     }
 }

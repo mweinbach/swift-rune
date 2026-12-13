@@ -4,6 +4,7 @@
 <pre id="result">Running…</pre>
 <script type="module">
 import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { watchGPUReset } from './gpu-reset.mjs';
 import { width, height, viewWidth, glyphs, images, scene } from './atlas-scene.mjs';
 
 function mount(backend) {
@@ -12,6 +13,11 @@ function mount(backend) {
     const memory = new WebAssembly.Memory({ initial: 1 });
     const sample = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
     const colors = [], forced = [];
+    let presented;
+    const recovered = new Promise((resolve, reject) => {
+        presented = resolve;
+        canvas.addEventListener('runerenderererror', event => reject(event.detail), { once: true });
+    });
     const app = mountRuneBrowser(canvas, { exports: {
         memory, rune_web_enable() {}, __main_void() { return 0; }, rune_web_buffer() { return 0; },
         rune_web_event() { return 0; }, rune_web_field() { return 0; },
@@ -29,40 +35,27 @@ function mount(backend) {
             if (canvas.width !== viewWidth || canvas.height !== height) throw Error('Canvas dimensions differ');
             sample.drawImage(canvas, width, 0, 1, 1, 0, 0, 1, 1);
             colors.push(Array.from(sample.getImageData(0, 0, 1, 1).data));
+            if (colors.length === 2) presented();
             return 0;
         }
     } }, { backend, resizeTo: null });
-    return { app, canvas, colors, forced };
+    return { app, canvas, colors, forced, recovered };
 }
 
 const result = document.getElementById('result'), mounted = [];
 try {
     if (!navigator.gpu) throw Error('A WebGPU-capable browser is required');
-    const requestAdapter = navigator.gpu.requestAdapter.bind(navigator.gpu);
-    let firstDevice, devices = 0;
-    navigator.gpu.requestAdapter = async options => {
-        const adapter = await requestAdapter(options);
-        const requestDevice = adapter.requestDevice.bind(adapter);
-        adapter.requestDevice = async descriptor => {
-            const device = await requestDevice(descriptor);
-            if (++devices === 1) {
-                firstDevice = device;
-                // The public API allows intentional destruction. Model an unexpected driver reset
-                // by translating its reason; the actual native device and its resources still die.
-                Object.defineProperty(device, 'lost', { value: device.lost.then(info => ({
-                    reason: 'unknown', message: 'Fixture reset (' + info.reason + ')'
-                })) });
-            }
-            return device;
-        };
-        return adapter;
-    };
+    const reset = watchGPUReset();
     const live = mount(undefined);
     mounted.push(live.app);
     await live.app.ready;
     if (live.app.renderer.api !== 'WebGPU') throw Error('Automatic selection missed WebGPU');
-    firstDevice.destroy();
-    for (let i = 0; i < 300 && live.colors.length < 2; i++) await new Promise(requestAnimationFrame);
+    // Wait for the recovered frame or a terminal loss. Frame cadence is not
+    // a deadline for the second device's asynchronous shader compilation.
+    const recovered = live.recovered;
+    reset.reset();
+    await recovered;
+    const { devices } = reset;
     const colors = [[201, 41, 77, 255], [11, 197, 249, 255]];
     if (devices !== 2 || JSON.stringify(live.forced) !== '[1,1]' || JSON.stringify(live.colors) !== JSON.stringify(colors)) {
         throw Error('Device recovery failed: ' + JSON.stringify({ devices, forced: live.forced, colors: live.colors }));
@@ -77,9 +70,15 @@ try {
     }
     const explicit = mount('webgpu');
     mounted.push(explicit.app);
-    let rejected = false;
-    try { await explicit.app.ready; } catch { rejected = true; }
-    if (!rejected || explicit.colors.length) throw Error('Explicit WebGPU ignored an unavailable adapter');
+    let rejected = false, initReason;
+    explicit.canvas.addEventListener('runegpufallback', event => {
+        if (event.detail.stage === 'init') initReason = event.detail.reason;
+        event.preventDefault();
+    });
+    try { await explicit.app.ready; } catch (error) { rejected = error.message === initReason; }
+    if (!rejected || !initReason || explicit.colors.length || document.querySelector('pre[data-rune-error]')) {
+        throw Error('Missing startup failure or cancelled fallback notification');
+    }
     result.textContent = 'PASS ' + JSON.stringify({ devices, forced: live.forced, colors, fallback: fallback.app.renderer.api,
         explicitUnavailableRejected: rejected });
 } catch (error) {

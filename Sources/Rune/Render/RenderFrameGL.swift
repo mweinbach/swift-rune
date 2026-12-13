@@ -20,6 +20,12 @@ extension RenderFrame {
     /// A native frame that only uses the primary atlas can skip per-draw page selection entirely.
     @discardableResult
     func validateForGL() throws -> Bool {
+        try validateForGL(recoverLayerMarkers: false)
+    }
+
+    /// Native production draws can discard stray endings and hide an
+    /// unclosed subtree. Packet and explicit validation stay strict.
+    func validateForGL(recoverLayerMarkers: Bool) throws -> Bool {
         guard Self.matchesGLVertexLayout else {
             throw RenderFrameInputError("Rune RenderInstance is incompatible with the GL vertex layout")
         }
@@ -28,16 +34,16 @@ extension RenderFrame {
         }
         guard Self.finite(clearColor) else { throw RefSceneError.nonFiniteClearColor }
         if baseGlyphPages.isEmpty {
-            try Self.validateAtlas(width: baseGlyphAtlas.width, height: baseGlyphAtlas.height, channels: 1, bytes: baseGlyphAtlas.texels.count)
+            try Self.validateAtlas(width: baseGlyphAtlas.width, height: baseGlyphAtlas.height, channels: 1, bytes: baseGlyphAtlas.texelCount)
         }
-        for page in baseGlyphPages where !page.texels.isEmpty {
-            try Self.validateAtlas(width: page.width, height: page.height, channels: 1, bytes: page.texels.count)
+        for page in baseGlyphPages where page.texelCount > 0 {
+            try Self.validateAtlas(width: page.width, height: page.height, channels: 1, bytes: page.texelCount)
         }
         if imagePages.isEmpty {
-            try Self.validateAtlas(width: images.width, height: images.height, channels: 4, bytes: images.texels.count)
+            try Self.validateAtlas(width: images.width, height: images.height, channels: 4, bytes: images.texelCount)
         }
-        for page in imagePages where !page.texels.isEmpty {
-            try Self.validateAtlas(width: page.width, height: page.height, channels: 4, bytes: page.texels.count)
+        for page in imagePages where page.texelCount != 0 {
+            try Self.validateAtlas(width: page.width, height: page.height, channels: 4, bytes: page.texelCount)
         }
 
         var depth = 0
@@ -55,8 +61,8 @@ extension RenderFrame {
             case KIND_LAYER:
                 depth += 1
             case KIND_LAYER_END:
-                guard depth > 0 else { throw RefSceneError.unbalancedLayerEnd(index: index) }
-                depth -= 1
+                if depth > 0 { depth -= 1 }
+                else if !recoverLayerMarkers { throw RefSceneError.unbalancedLayerEnd(index: index) }
             default:
                 guard item.params.y >= 0, item.params.y <= KIND_BACKDROP_BLUR,
                       item.params.y == item.params.y.rounded() else {
@@ -64,7 +70,7 @@ extension RenderFrame {
                 }
             }
         }
-        guard depth == 0 else { throw RefSceneError.unclosedLayers(remaining: depth) }
+        guard recoverLayerMarkers || depth == 0 else { throw RefSceneError.unclosedLayers(remaining: depth) }
         return needsImageFallback
     }
 
@@ -73,7 +79,7 @@ extension RenderFrame {
     func packedForLegacyWebPacket() throws -> RenderFrame {
         let needsImageFallback = try validateForGL()
         guard !imagePages.isEmpty || needsImageFallback else { return self }
-        var pages = imagePages.isEmpty ? [images] : imagePages.map { $0.texels.isEmpty ? RGBA8Atlas() : $0 }
+        var pages = imagePages.isEmpty ? [images] : imagePages.map { $0.texelCount == 0 ? RGBA8Atlas() : $0 }
         let pageCount = pages.count
         if needsImageFallback { pages.append(RGBA8Atlas()) }
         var frame = self

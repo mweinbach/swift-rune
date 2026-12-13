@@ -8,12 +8,49 @@
 #include <string.h>
 #include "preview.h"
 
+static void release_source(void *context) {
+    puts("released");
+    g_free(context);
+}
+static void provide_uris(void *context, RuneMimeOutput *output) {
+    gchar *bytes = NULL;
+    gsize size = 0;
+    puts("requested");
+    if (g_file_get_contents(context, &bytes, &size, NULL))
+        rune_mime_supply(output, (const uint8_t *)bytes, size);
+    g_free(bytes);
+}
+static uint8_t save(void *context, const uint8_t *uri, size_t size) {
+    const gchar *path = context;
+    gchar *expected = g_filename_to_uri(path, NULL, NULL);
+    gboolean accepted = expected && strlen(expected) == size && !memcmp(expected, uri, size);
+    g_free(expected);
+    if (!accepted) return 'F';
+    return g_file_set_contents(path, "saved directly", -1, NULL) ? 'S' : 'E';
+}
+
 static RuneMimeData *read_payload(const char *directory) {
     static const char *types[] = {"text/plain;charset=utf-8", "text/uri-list", "image/png"};
     static const char *names[] = {"text", "uris", "png"};
     RuneMimeData *items = rune_mime_create();
+    if (!items) return NULL;
+    gchar *direct = g_build_filename(directory, "receiver.txt", NULL);
+    if (!rune_mime_add(items, "XdndDirectSave0", NULL, 0)
+        || !rune_mime_direct_save(items, "offered.txt", direct, save, release_source)) {
+        g_free(direct);
+        rune_mime_free(items);
+        return NULL;
+    }
     for (size_t i = 0; items && i < G_N_ELEMENTS(types); ++i) {
         gchar *path = g_build_filename(directory, names[i], NULL);
+        if (i == 1) {
+            if (!rune_mime_add_provider(items, types[i], path, provide_uris, release_source)) {
+                g_free(path);
+                rune_mime_free(items);
+                return NULL;
+            }
+            continue;
+        }
         gchar *bytes = NULL;
         gsize length = 0;
         gboolean ok = g_file_get_contents(path, &bytes, &length, NULL)

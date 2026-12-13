@@ -16,13 +16,14 @@ public enum DefaultFonts {
     public static let sansFamily = "Inter"
     public static let monoFamily = "IBM Plex Mono"
 
-    // Rune's native default TextSystem chooses Inter for both configurable slots.
+    // Match TextSystem::default and FontConfig on native platforms. Resolve
+    // ui-monospace per platform while preserving explicit app family lists.
     // The browser selects its bundled monospace face before any system fallback.
     static var defaultMonoSlot: String {
         #if os(WASI)
         monoFamily
         #else
-        sansFamily
+        "ui-monospace"
         #endif
     }
 
@@ -88,14 +89,20 @@ public enum DefaultFonts {
         #endif
     }
 
-    public static var resourceBundle: Bundle { Bundle.module }
+    public static var resourceBundle: Bundle { Bundle.runeModule }
 
     public static func fontURL(named name: String) -> URL? {
-        Bundle.module.url(forResource: name, withExtension: "ttf", subdirectory: "Fonts")
-            ?? Bundle.module.resourceURL?.appendingPathComponent("Fonts/\(name).ttf")
+        #if os(WASI)
+        // SwiftPM's Bundle.module traps when a browser has no mounted resources.
+        // The web host registers the shipped faces through FontFace instead.
+        nil
+        #else
+        Bundle.runeModule.url(forResource: name, withExtension: "ttf", subdirectory: "Fonts")
+            ?? Bundle.runeModule.resourceURL?.appendingPathComponent("Fonts/\(name).ttf")
             .takeIfExists()
-            ?? Bundle.module.url(forResource: name, withExtension: "ttf", subdirectory: "Resources/Fonts")
-            ?? Bundle.module.url(forResource: name, withExtension: "ttf")
+            ?? Bundle.runeModule.url(forResource: name, withExtension: "ttf", subdirectory: "Resources/Fonts")
+            ?? Bundle.runeModule.url(forResource: name, withExtension: "ttf")
+        #endif
     }
 }
 
@@ -106,12 +113,53 @@ internal final class DesktopAppFonts: @unchecked Sendable {
     private let lock = NSLock()
     private var registered: Set<[UInt8]> = []
 
+    #if os(Linux)
+    // Fontconfig ranks an opsz range before weight. At small sizes this
+    // can hide an app's variable face behind a bundled static face of the
+    // same family. Prefer the private name, retaining normal fallbacks for
+    // missing glyphs, slants and weights outside the variable range.
+    private struct VariableFace {
+        let name: String
+        let italic: Bool
+        let weights: ClosedRange<Float>
+    }
+    private var variableFaces: [String: [VariableFace]] = [:]
+
+    func variableCandidates(_ candidates: [String], weight: Float, italic: Bool) -> [String] {
+        lock.withLock {
+            guard !variableFaces.isEmpty else { return candidates }
+            var result = [String]()
+            for name in candidates {
+                if let faces = variableFaces[name.lowercased()] {
+                    for face in faces where face.italic == italic && face.weights.contains(weight) {
+                        result.append(face.name)
+                    }
+                }
+                result.append(name)
+            }
+            return result
+        }
+    }
+
+    private func registerVariableFaces(_ font: Data) {
+        let count = InstalledFontFace.count(font)
+        guard count > 0, count <= 256,
+              (0..<count).contains(where: { InstalledFontFace(font, index: $0)?.attributes.weights != nil })
+        else { return }
+        for face in LocalFontFaces.register(font) where face.variable {
+            guard let weights = InstalledFontFace(font, index: face.faceIndex)?.attributes.weights else { continue }
+            variableFaces[face.name.lowercased(), default: []].append(
+                VariableFace(name: face.nativeName, italic: face.italic, weights: weights))
+        }
+    }
+    #endif
+
     func register(_ fonts: [Data]) {
         guard !fonts.isEmpty else { return }
         DefaultFonts.registerIfNeeded()
         var changed = false
-        for font in fonts {
-            guard !font.isEmpty, let length = UInt32(exactly: font.count) else { continue }
+        for raw in fonts {
+            guard let font = decodeIfWOFF2(raw), let length = UInt32(exactly: font.count) else { continue }
             let digest = Blake3.hash(Array(font))
             lock.lock()
             if !registered.contains(digest) {
@@ -120,6 +168,9 @@ internal final class DesktopAppFonts: @unchecked Sendable {
                 }
                 if ok {
                     registered.insert(digest)
+                    #if os(Linux)
+                    registerVariableFaces(font)
+                    #endif
                     FamilyAliasesRegistry.recordFontData(font)
                     changed = true
                 }

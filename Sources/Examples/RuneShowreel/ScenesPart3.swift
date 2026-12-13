@@ -1,6 +1,5 @@
 import Foundation
 import Rune
-import RuneFX
 import RuneMotion
 
 enum ShowreelScenesPart3 {
@@ -63,10 +62,10 @@ enum ShowreelScenesPart3 {
 
         var root: El<ShowreelState> = el()
             .w(ShowreelKit.W).h(ShowreelKit.H)
-            .linearGradient(top: ShowreelKit.c(0x17161a), bottom: ShowreelKit.c(0x0a0a0b), angleRadians: 1.57)
+            .linearGradient(angle: 1.57, stops: [(0, ShowreelKit.c(0x17161a)), (1, ShowreelKit.c(0x0a0a0b))])
             .child(
                 el().absolute(x: bx, y: by).size(bw, bh).rounded(30)
-                    .linearGradient(top: ShowreelKit.c(0x232227), bottom: ShowreelKit.c(0x161619), angleRadians: 1.57)
+                    .linearGradient(angle: 1.57, stops: [(0, ShowreelKit.c(0x232227)), (1, ShowreelKit.c(0x161619))])
                     .border(1, ShowreelKit.ca(0xffffff, 0.08))
                     .shadow(Shadow(y: 30, blur: 60, color: ShowreelKit.ca(0x000000, 0.6)))
             )
@@ -77,23 +76,18 @@ enum ShowreelScenesPart3 {
                     .child(row().gap(6).itemsCenter().child(ShowreelKit.dot(0xff5a4d, 7)).child(ShowreelKit.t("REC", 12, 600, 0xff5a4d)))
             )
 
-        var fxLayers: [FxLayer] = []
-        var knobDots: [(Float, Float)] = []
         for i in 0..<4 {
             let kx = kx0 + 280.0 + Float(i) * 70.0
             let ky = by + 46.0
-            let ang = sin(Float(t) * 0.9 + Float(i) * 1.3) * 2.2 - 1.5708
+            let ang = sin(Float(t) * 0.9 + Float(i) * 1.3) * 2.2 - Float.pi / 2
             let dx = cos(ang) * 16.0
             let dy = sin(ang) * 16.0
-            fxLayers.append(
-                ShowreelGfx.plastic(colorIndex: 10, roughness: 0.35, dome: 0.7, bevel: 10)
-                    .on(FxShape.rounded(x: kx, y: ky, w: 54, h: 54, radius: 27))
-                    .at(Float(t))
-            )
-            knobDots.append((kx + 27.0 + dx - 3.0, ky + 27.0 + dy - 3.0))
+            root = root
+                .child(showreelEffect(.plastic, [10, 0.35, 0.7, 10])
+                    .absolute(x: kx, y: ky).size(54, 54).rounded(27))
+                .child(ShowreelKit.dot(0xf1ece1, 6).absolute(x: kx + 27 + dx - 3, y: ky + 27 + dy - 3))
         }
 
-        var keyLabels: [(Float, Float, String, UInt32)] = []
         for (i, item) in padKeys.enumerated() {
             let (colIdx, label) = item
             let cx = Float(i % 8)
@@ -103,33 +97,17 @@ enum ShowreelScenesPart3 {
             let y = ky0 + cy * (keySize + gap) + 3.0 * p
             let size = keySize * (1.0 - 0.04 * p)
             let off = (keySize - size) / 2.0
-            let dark = (colIdx == 10 || colIdx == 99)
-
-            root = root.child(
-                el().absolute(x: x, y: ky0 + cy * (keySize + gap) + 5.0).size(keySize, keySize).rounded(14)
-                    .bg(ShowreelKit.ca(0x000000, 0.45))
-            )
-
-            let faceShape = FxShape.rounded(x: x + off, y: y + off, w: size, h: size, radius: 14)
-            if p > 0.01 {
-                fxLayers.append(
-                    ShowreelGfx.glow(style: .soft, colorIndex: padLight[i], intensity: 1.4 * p, radius: 16)
-                        .on(faceShape).at(Float(t))
-                )
-            }
-            let faceFx = colIdx == 99
-                ? ShowreelGfx.chrome(variant: 0, border: 0, flowMul: 1.4, anchorElement: true)
-                : ShowreelGfx.plastic(colorIndex: colIdx, roughness: 0.22, dome: 0.35, bevel: 7)
-            fxLayers.append(faceFx.on(faceShape).at(Float(t)))
-            keyLabels.append((x + off + 10.0, y + off + 8.0, label, (dark && colIdx != 99) ? 0xb9b9c2 : 0x2a2a2e))
-        }
-
-        root = root.child(ShowreelGfx.fxCanvas(key: "keys-fx", layers: fxLayers))
-        for (dx, dy) in knobDots {
-            root = root.child(ShowreelKit.dot(0xf1ece1, 6).absolute(x: dx, y: dy))
-        }
-        for (lx, ly, label, color) in keyLabels {
-            root = root.child(el().absolute(x: lx, y: ly).child(ShowreelKit.ta(label, 11.5, 600, color, 0.85)))
+            let face = colIdx == 99
+                ? showreelEffect(.chrome, [0, 0, 1.4, 1])
+                : showreelEffect(.plastic, [Float(colIdx), 0.22, 0.35, 7])
+            let text: El<ShowreelState> = ShowreelKit.ta(label, 11.5, 600, colIdx == 10 ? 0xb9b9c2 : 0x2a2a2e, 0.85)
+            root = root
+                .child(el().absolute(x: x, y: ky0 + cy * (keySize + gap) + 5)
+                    .size(keySize, keySize).rounded(14).bg(ShowreelKit.ca(0x000000, 0.45)))
+                .child(showreelEffect(.glow, [0, Float(padLight[i]), 1.4 * p, 16])
+                    .absolute(x: x + off, y: y + off).size(size, size).rounded(14))
+                .child(face.absolute(x: x + off, y: y + off).size(size, size).rounded(14))
+                .child(el().absolute(x: x + off + 10, y: y + off + 8).child(text))
         }
         return root
     }
@@ -145,15 +123,10 @@ enum ShowreelScenesPart3 {
         ("Cold coast", "Travel · 11 min", 6),
     ]
 
-    private static func storyCard(_ title: String, _ meta: String, _ pal: Int, _ w: Float, _ h: Float, _ seed: UInt32, _ t: Double) -> El<ShowreelState> {
+    private static func storyCard(_ title: String, _ meta: String, _ pal: Int, _ w: Float, _ h: Float, _ seed: Float) -> El<ShowreelState> {
         col().w(w).gap(10)
-            .child(ShowreelGfx.fxLayerEl(
-                key: "story-\(title)",
-                x: 0, y: 0, w: w, h: h, radius: 18, bleed: 0,
-                fx: ShowreelGfx.mesh(palette: pal, speed: 0.5, drift: 0.25),
-                t: Float(t),
-                seed: seed
-            ).size(w, h))
+            .child(showreelEffect(.mesh, [Float(pal), 0.5, seed, 0.25])
+                .key("story-\(title)").traceByPosition().size(w, h).rounded(18))
             .child(ShowreelKit.t(title, 17, 600, ShowreelKit.TEXT))
             .child(ShowreelKit.t(meta, 13, 400, ShowreelKit.MUTED))
     }
@@ -163,14 +136,14 @@ enum ShowreelScenesPart3 {
         let scroll = 50.0 * Float(t) + ShowreelKit.track(t, 0.0, [(0.9, 260.0, ShowreelKit.sp(1.1, 0.0))])
         var feed: El<ShowreelState> = col().absolute(x: 40, y: 30 - scroll).w(ShowreelKit.W - 80).gap(28)
             .child(col().gap(4).child(ShowreelKit.t("Today", 30, 600, ShowreelKit.TEXT)).child(ShowreelKit.t("Friday, November 6", 14, 500, ShowreelKit.MUTED)))
-            .child(storyCard("Glass, light and the long weekend", "Featured · 14 min", 0, ShowreelKit.W - 80, 300, 1, t))
+            .child(storyCard("Glass, light and the long weekend", "Featured · 14 min", 0, ShowreelKit.W - 80, 300, 1))
 
         let cardW = (ShowreelKit.W - 80.0 - 40.0) / 3.0
         for rowIdx in stride(from: 0, to: stories.count, by: 3) {
             var r: El<ShowreelState> = row().gap(20)
             for i in rowIdx..<min(rowIdx + 3, stories.count) {
                 let item = stories[i]
-                r = r.child(storyCard(item.0, item.1, item.2, cardW, 180, UInt32(10 + i + item.2), t))
+                r = r.child(storyCard(item.0, item.1, item.2, cardW, 180, Float(10 + (i - rowIdx) + item.2)))
             }
             feed = feed.child(r)
         }
@@ -182,27 +155,16 @@ enum ShowreelScenesPart3 {
         let tabs = ["Today", "Search", "Saved", "Profile"]
         let slot = bw / 4.0
         let sel = ShowreelKit.track(t, 0.0, [(0.55, 2.0, ShowreelKit.sp(0.7, 0.28)), (1.75, 1.0, ShowreelKit.sp(0.6, 0.3))])
-        let sx = bx + slot * sel + 6.0
+        let sx = bx + slot * (sel + 0.5)
 
         var root: El<ShowreelState> = el().w(ShowreelKit.W).h(ShowreelKit.H).bg(ShowreelKit.c(0x0b0b0d))
             .child(feed)
-            .child(
-                el().absolute(x: bx, y: by).size(bw, bh).rounded(bh / 2.0)
-                    .backdropBlur(18)
-                    .bg(ShowreelKit.ca(0x1b1b20, 0.65))
-                    .border(1, ShowreelKit.ca(0xffffff, 0.16))
-            )
-            .child(
-                el().absolute(x: sx, y: by + 6).size(slot - 12, bh - 12).rounded((bh - 12) / 2.0)
-                    .bg(ShowreelKit.ca(0xffffff, 0.16))
-                    .border(1, ShowreelKit.ca(0xffffff, 0.24))
-            )
-            .child(
-                el().absolute(x: bx + bw + 16, y: by).size(bh, bh).rounded(bh / 2.0)
-                    .backdropBlur(18)
-                    .bg(ShowreelKit.ca(0x1b1b20, 0.65))
-                    .border(1, ShowreelKit.ca(0xffffff, 0.16))
-            )
+            // Include the lens shadow (28 pt) and the drop above and below
+            // the bar in the region committed by Swift's isolated effect pass.
+            .child(showreelEffect(.lens, [sx, by + bh / 2, 42, 0.2]).effectBleed(28 + (42 - bh / 2))
+                .effectBackdrop(true).absolute(x: bx, y: by).size(bw, bh).rounded(bh / 2))
+            .child(showreelEffect(.lens, [0, 0, 0, 0.25]).effectBleed(28)
+                .effectBackdrop(true).absolute(x: bx + bw + 16, y: by).size(bh, bh).rounded(bh / 2))
 
         for (i, name) in tabs.enumerated() {
             let on = abs(sel - Float(i)) < 0.5

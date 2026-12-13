@@ -20,6 +20,16 @@ internal struct TailHandoff: Sendable {
     var frames: [Frame]
     var rows: [Row]
 
+    var incomingPath: String {
+        String(incomingKey.dropFirst(incomingKey.hasPrefix("fold:") ? 5 : 7))
+    }
+
+    mutating func syncRowHeights(_ growth: [String: RuntimeGrowthEntry]) {
+        for i in rows.indices {
+            if let entry = growth[rows[i].growthKey] { rows[i].from = entry.track.h }
+        }
+    }
+
     func progress(in growth: [String: RuntimeGrowthEntry]) -> (left: Float, rate: Float) {
         guard let track = growth[incomingKey]?.track, track.target > 0 else { return (0, 0) }
         return (min(1, max(0, 1 - track.h / track.target)), track.v / track.target)
@@ -67,14 +77,15 @@ extension Runtime {
         for (index, node) in nodes.enumerated() {
             let fixedSibling = node.parentIndex == panelNode.parentIndex && mountedNode(node.nodeId)?.targetRect == node.targetRect
             if ancestors.contains(index) || (panelIndex..<panelEnd).contains(index) || fixedSibling,
-               let old = scene.get(node.nodeId, Props.FRAME) {
+               !node.el.hasLiveRectBinding, let old = scene.get(node.nodeId, Props.FRAME) {
                 let dy = old.y - node.localRect.y
                 let dh = old.height - node.localRect.height
                 if dy != 0 || dh != 0 {
                     frames.append(.init(id: node.nodeId, target: node.localRect, dy: dy, dh: dh))
                 }
             }
-            if node.parentIndex == stack, node.nodeId != arrival.nodeId, node.el.isArrivesWhole, !node.el.isStreaming,
+            if node.parentIndex == stack, node.nodeId != arrival.nodeId,
+               node.el.isArrivesWhole || node.el.foldGlideSpec != nil, !node.el.isStreaming,
                let from = growthRows[growthKey(node)]?.track.h, from != node.localRect.height {
                 rows.append(.init(growthKey: growthKey(node), from: from, to: node.localRect.height))
             }

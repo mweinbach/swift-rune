@@ -16,15 +16,27 @@ static uint32_t modifiers(void) {
 
 // Resolve shortcut punctuation with the active layout and Shift/Caps Lock, independently
 // of Ctrl/Alt. TranslateMessage still owns dead keys and committed text.
-static uint32_t shortcut_character(UINT vk, UINT scan, HKL layout) {
+static uint32_t shortcut_character(UINT vk, UINT scan, HKL layout, uint32_t *mods) {
     BYTE state[256];
     WCHAR text[8];
     if (!GetKeyboardState(state)) return 0;
-    state[VK_CONTROL] = state[VK_LCONTROL] = state[VK_RCONTROL] = 0;
-    state[VK_MENU] = state[VK_LMENU] = state[VK_RMENU] = 0;
     state[VK_LWIN] = state[VK_RWIN] = 0;
-    // Bit 2 reads the layout without changing the keyboard's pending dead-key state.
-    int length = ToUnicodeEx(vk, scan, state, text, ARRAYSIZE(text), 4, layout);
+    // Bit 2 reads the layout without changing its pending dead key. Both left Ctrl+Alt
+    // and right Alt can type text. When the pair types nothing, keep the shortcut on
+    // the layout's normal character (Ctrl+Alt+B on a US layout).
+    int length = 0;
+    if ((state[VK_CONTROL] & state[VK_MENU]) & 0x80) {
+        length = ToUnicodeEx(vk, scan, state, text, ARRAYSIZE(text), 4, layout);
+        for (int i = 0; i < length; ++i) {
+            if (text[i] < 32 || (text[i] >= 127 && text[i] < 160)) { length = 0; break; }
+        }
+        if (length != 0) *mods |= 256; // AltGr produced text or a dead key.
+    }
+    if (!length) {
+        state[VK_CONTROL] = state[VK_LCONTROL] = state[VK_RCONTROL] = 0;
+        state[VK_MENU] = state[VK_LMENU] = state[VK_RMENU] = 0;
+        length = ToUnicodeEx(vk, scan, state, text, ARRAYSIZE(text), 4, layout);
+    }
     if (length == 1 && !(text[0] >= 0xd800 && text[0] <= 0xdfff)) return text[0];
     if (length == 2 && text[0] >= 0xd800 && text[0] <= 0xdbff &&
         text[1] >= 0xdc00 && text[1] <= 0xdfff)

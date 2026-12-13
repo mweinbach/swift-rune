@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 
 // MARK: - Web Start Mode, Surface Config, Backend Policy & Timers (`platform/web_math.rs`)
 
@@ -6,6 +9,10 @@ import Foundation
 public enum WebStart: String, Sendable, Equatable, Hashable, Codable {
     /// Start on `CpuCanvas` and hand over to WebGPU/WebGL2 once ready (`CpuFirst::Auto` full window).
     case cpuFirst
+    /// Keep the CPU canvas alive until a device, including a software renderer, is ready.
+    case cpuFirstGpu
+
+    public var isCpuFirst: Bool { self == .cpuFirst || self == .cpuFirstGpu }
     /// Stay permanently on `CpuCanvas` (`CpuFirst::Only`).
     case cpuOnly
     /// Start directly on GPU without CPU fallback (`CpuFirst::Off`, inline `canvas_id`, `web_document`, or `GpuLossPolicy::Terminal`).
@@ -23,6 +30,7 @@ public enum WebStart: String, Sendable, Equatable, Hashable, Codable {
         }
         switch cpuFirst {
         case .auto: return .cpuFirst
+        case .gpu: return .cpuFirstGpu
         case .only: return .cpuOnly
         case .off: return .gpuFirst
         }
@@ -236,6 +244,48 @@ public enum WebSurfaceHealthEffect: Sendable, Equatable, Hashable {
     case reportGaveUp(String)
 }
 
+/// Synchronous GPUCanvasContext.configure results and host retry notifications.
+enum WebSurfaceSignal: Int32 {
+    case rejected = 0, retryDue, presented, resized
+}
+
+extension WebAppHost {
+    /// The browser owns the timer. The canvas health machine owns the
+    /// budget and returns the next delay in milliseconds, or zero to stop.
+    func webSurfaceStatus(_ signal: WebSurfaceSignal, reason: String = "") -> Int32 {
+        switch signal {
+        case .rejected:
+            guard surfaceHealth.canDraw else { return 0 }
+            let attempt = machineSeq.nextAttempt()
+            _ = surfaceHealth.step(seq: &machineSeq, event: .begin(attempt))
+            let effects = surfaceHealth.step(seq: &machineSeq, event: .outcome(attempt: attempt, error: reason))
+            for effect in effects {
+                switch effect {
+                case .reportFirst(let message):
+                    Diagnostic.emit(.surface, .error, .surfaceConfigureFailed,
+                                    message: "Web canvas refused configuration: \(message)")
+                case .reportGaveUp(let message):
+                    Diagnostic.emit(.surface, .error, .surfaceConfigureFailed,
+                                    message: "Web canvas is waiting for a resize: \(message)")
+                case .scheduleRetry(_, let delay):
+                    return Int32((delay * 1000).rounded())
+                case .configure: break
+                }
+            }
+        case .retryDue:
+            if case .waitingRetry(_, let attempt) = surfaceHealth {
+                _ = surfaceHealth.step(seq: &machineSeq, event: .retryDue(attempt))
+            }
+        case .presented:
+            _ = surfaceHealth.step(seq: &machineSeq, event: .presented)
+            Diagnostic.resetCodeForWindow(.surfaceConfigureFailed, window: nil)
+        case .resized:
+            _ = surfaceHealth.step(seq: &machineSeq, event: .resized)
+        }
+        return 0
+    }
+}
+
 // MARK: - CPU-First GPU Startup Scheduler (`web_math::GpuStartup`)
 
 public enum WebGpuStartPhase: Sendable, Equatable, Hashable {
@@ -402,6 +452,38 @@ public enum WebGpuStartupEffect: Sendable, Equatable, Hashable {
     case failNoBackend
 }
 
+/// Per-canvas bridge for CPU-first startup. The timer in the browser owns
+/// cancellation. The original AttemptToken remains private to the Swift reducer.
+extension WebGpuStartup {
+    /// The browser passes its monotonic clock in milliseconds. A nonnegative
+    /// result schedules the next macrotask, including a zero-delay yield.
+    mutating func browserStep(_ event: Int32, capabilities: Int32, at nowMs: Double, seq: inout Seq) -> Double {
+        let now = nowMs / 1_000
+        let gpu = capabilities & 1 != 0
+        let compilesAsync = capabilities & 2 != 0
+        let gl = capabilities & 4 != 0
+        let input: WebGpuStartupEvent
+        switch event {
+        case 0: input = .firstPresented(at: now, hasNavigatorGPU: gpu, compilesAsync: compilesAsync, webglEnabled: gl)
+        case 1: input = .needsGPU(at: now, hasNavigatorGPU: gpu, webglEnabled: gl)
+        case 2: input = .frameDrawn(at: now)
+        case 3:
+            guard case .scheduled(let token, _, _, _, _, _) = self else { return -1 }
+            input = .checkDue(attempt: token, now: now)
+        case 4: input = .webGPUSucceeded
+        case 5: input = .webGPUFailed(now: now)
+        default: return -1
+        }
+        switch step(seq: &seq, event: input).array.first {
+        case .scheduleCheck(_, let delay): return delay * 1_000
+        case .askWebGPU: return -2
+        case .askWebGL2: return -3
+        case .failNoBackend: return -4
+        case nil: return -1
+        }
+    }
+}
+
 // MARK: - CPU Canvas Policy (`platform/web_math/cpu_canvas.rs`)
 
 public extension NeedsGpu {
@@ -409,7 +491,8 @@ public extension NeedsGpu {
     var isDegradable: Bool {
         switch self {
         case .linearBlend, .nativeSurfaces, .compositor, .effect, .rotatedLayer,
-             .filteredLayer, .layerBlurUnsupported, .backdropInLayer:
+             .filteredLayer, .layerBlurUnsupported, .backdropInLayer,
+             .elementShader, .layerMask, .layerMotionBlur, .scrollFadeBlur, .layerDropShadow:
             return true
         case .target, .slugText, .atlasResets, .outlineGlyph, .unbalancedLayer, .unknownKind:
             return false
@@ -444,11 +527,11 @@ public enum WebCpuNeedsGpuAction: Sendable, Equatable {
 
 /// Once-per-reason bitmask preventing repeated console spam for `NeedsGpu` (`cpu_canvas::NeedsGpuLogMask`).
 public struct WebNeedsGpuLogMask: Sendable, Equatable, Hashable {
-    private var bits: UInt16 = 0
+    private var bits: UInt32 = 0
 
     public init() {}
 
-    private static func bit(for reason: NeedsGpu) -> UInt16 {
+    private static func bit(for reason: NeedsGpu) -> UInt32 {
         switch reason {
         case .linearBlend: return 1 << 0
         case .nativeSurfaces: return 1 << 1
@@ -460,9 +543,14 @@ public struct WebNeedsGpuLogMask: Sendable, Equatable, Hashable {
         case .outlineGlyph: return 1 << 7
         case .unknownKind: return 1 << 8
         case .target: return 1 << 9
-        case .compositor: return 1 << 10
-        case .atlasResets: return 1 << 11
-        case .unbalancedLayer: return 1 << 12
+        case .elementShader: return 1 << 10
+        case .layerMask: return 1 << 11
+        case .layerMotionBlur: return 1 << 12
+        case .scrollFadeBlur: return 1 << 13
+        case .layerDropShadow: return 1 << 14
+        case .compositor: return 1 << 15
+        case .atlasResets: return 1 << 16
+        case .unbalancedLayer: return 1 << 17
         }
     }
 
@@ -491,7 +579,7 @@ public enum WebCpuReason: String, Sendable, Equatable, Hashable {
     public static func forStart(_ start: WebStart) -> WebCpuReason {
         switch start {
         case .cpuOnly: return .cpuOnly
-        case .cpuFirst, .gpuFirst: return .pendingGpu
+        case .cpuFirst, .cpuFirstGpu, .gpuFirst: return .pendingGpu
         }
     }
 
@@ -547,7 +635,7 @@ public enum WebDrawMode: Sendable, Equatable, Hashable {
         webglRestoring: Bool
     ) -> Bool {
         let initialTakeover: Bool
-        if start == .cpuFirst, case .cpu(let reason) = self, reason.awaitsInitialGpu {
+        if start.isCpuFirst, case .cpu(let reason) = self, reason.awaitsInitialGpu {
             initialTakeover = true
         } else {
             initialTakeover = false
@@ -700,8 +788,8 @@ public struct WebGpuAdapterInfo: Sendable, Equatable, Hashable {
 
 /// 3-loss / 5-minute forgiveness window matching `rune_gpu::fallback::LossState`.
 public struct WebGpuLossWindow: Sendable, Equatable, Hashable {
-    public static let maxLosses: UInt8 = 3
-    public static let forgivenessSeconds: Double = 300.0
+    public static let maxLosses = GpuFallbackChain.lossLimit
+    public static let forgivenessSeconds = GpuFallbackChain.forgiveLossSeconds
 
     public var losses: UInt8
     public var lastLossAt: Double?
@@ -713,17 +801,16 @@ public struct WebGpuLossWindow: Sendable, Equatable, Hashable {
 
     public func effectiveLosses(at now: Double) -> UInt8 {
         guard let last = lastLossAt else { return 0 }
-        if now - last >= Self.forgivenessSeconds { return 0 }
-        return losses
+        return GpuLossState.counting(mode: .hardware, losses: losses, lastLoss: last).effectiveLosses(at: now)
     }
 
-    /// Records a loss at `now`; returns the new count if recovery is still permitted (`<= maxLosses`), or `nil` when budget exhausted.
+    /// The third loss exhausts the budget. Each quiet five-minute interval forgives one loss.
     public mutating func recordLoss(at now: Double) -> UInt8? {
         let base = effectiveLosses(at: now)
-        let next = base &+ 1
+        let next = base == .max ? base : base + 1
         losses = next
         lastLossAt = now
-        return next <= Self.maxLosses ? next : nil
+        return next < Self.maxLosses ? next : nil
     }
 }
 
@@ -1054,11 +1141,13 @@ public struct WebPlatformSnapshot: Sendable, Equatable {
     public var forcedColors: [[Double]]?
     public var textScale: Double?
     public var languages: [String]?
+    public var hourCycle: HourCycle?
     public var hover: Bool?
     public var coarse: Bool?
     public var focused: Bool
     public var visible: Bool
     public var visualViewport: [Float]?
+    public var largeViewportHeight: Float
 
     public init(
         dark: Bool? = nil,
@@ -1068,11 +1157,13 @@ public struct WebPlatformSnapshot: Sendable, Equatable {
         forcedColors: [[Double]]? = nil,
         textScale: Double? = nil,
         languages: [String]? = nil,
+        hourCycle: HourCycle? = nil,
         hover: Bool? = nil,
         coarse: Bool? = nil,
         focused: Bool = true,
         visible: Bool = true,
-        visualViewport: [Float]? = nil
+        visualViewport: [Float]? = nil,
+        largeViewportHeight: Float = 0
     ) {
         self.dark = dark
         self.reducedMotion = reducedMotion
@@ -1081,11 +1172,13 @@ public struct WebPlatformSnapshot: Sendable, Equatable {
         self.forcedColors = forcedColors
         self.textScale = textScale
         self.languages = languages
+        self.hourCycle = hourCycle
         self.hover = hover
         self.coarse = coarse
         self.focused = focused
         self.visible = visible
         self.visualViewport = visualViewport
+        self.largeViewportHeight = largeViewportHeight
     }
 }
 
@@ -1148,7 +1241,7 @@ public extension WebMath {
     /// surface requesting `transparent` (`web_math::select_surface_alpha`, #3026).
     ///
     /// - Opaque apps keep `defaultMode` (`.opaque`) so the browser avoids compositing over the page.
-    /// - Transparent WebGPU canvases pick `.preMultiplied` when offered, falling back to opaque otherwise.
+    /// - Browser WebGPU supports premultiplied compositing even when the adapter omits it from its reported modes.
     /// - Transparent WebGL2 canvases keep `defaultMode` while enabling runtime transparency.
     static func selectSurfaceAlpha(
         defaultMode: WebCompositeAlphaMode,
@@ -1159,7 +1252,7 @@ public extension WebMath {
         guard transparent else {
             return WebSurfaceAlpha(mode: defaultMode, transparent: false)
         }
-        if supported.contains(.preMultiplied) {
+        if backend == .webGPU || supported.contains(.preMultiplied) {
             return WebSurfaceAlpha(mode: .preMultiplied, transparent: true)
         }
         if backend == .webGL2 {
@@ -1413,6 +1506,19 @@ public extension WebMath {
     }
 
     /// Parses browser default font scale (`rootFontSize / 16px`) clamped to `[0.5, 4.0]`.
+    static func parseClockChange(_ raw: String?) -> ClockChangeKind? {
+        switch raw {
+        case "time_zone": .timeZoneChanged
+        case "system_clock": .systemClockAdjusted
+        case "significant_time": .significantTimeChange
+        default: nil
+        }
+    }
+
+    static func parseHourCycle(_ raw: String?) -> HourCycle? {
+        raw.flatMap(HourCycle.fromIntlHourCycle)
+    }
+
     static func parseTextScale(_ raw: Double?) -> Float {
         guard let raw, raw.isFinite, raw > 0 else { return 1.0 }
         return Float(min(4.0, max(0.5, raw)))

@@ -120,12 +120,12 @@ internal enum ShellSliceRenderHelpers {
             max(0, devRect.z + 2.0 * g),
             max(0, devRect.w + 2.0 * g)
         )
-        let radii = SIMD4<Float>(
-            devRadii.x != 0 ? max(0, devRadii.x + (devRadii.x >= 0 ? g : -g)) : 0,
-            devRadii.y != 0 ? max(0, devRadii.y + (devRadii.y >= 0 ? g : -g)) : 0,
-            devRadii.z != 0 ? max(0, devRadii.z + (devRadii.z >= 0 ? g : -g)) : 0,
-            devRadii.w != 0 ? max(0, devRadii.w + (devRadii.w >= 0 ? g : -g)) : 0
-        )
+        func grown(_ radius: Float) -> Float {
+            guard radius != 0 else { return 0 }
+            let magnitude = max(0, abs(radius) + g)
+            return radius < 0 ? -magnitude : magnitude
+        }
+        let radii = SIMD4(grown(devRadii.x), grown(devRadii.y), grown(devRadii.z), grown(devRadii.w))
         return (rect, radii, ow)
     }
 
@@ -138,6 +138,7 @@ internal enum ShellSliceRenderHelpers {
         if el.elOutline != nil { count += 1 }
         if el.imagePayload != nil || el.pixelsPayload != nil || el.surfacePayload != nil { count += 1 }
         if el.iconPayload != nil { count += 1 }
+        if el.dotCycleSpec != nil { count += 1 }
         if hasText { count += 1 }
         return count
     }

@@ -1,6 +1,9 @@
 import Foundation
+import OpenCodeTheme
 import Rune
+import RuneDemoRendering
 import RuneMotion
+import RuneFX
 
 enum Grab {
     case lamp(Vec2)
@@ -9,7 +12,7 @@ enum Grab {
     case key(Int)
 }
 
-enum LabShotKind: Equatable {
+enum LabShotKind: Equatable, Sendable {
     case ripple
     case rippleCard
     case ping
@@ -18,7 +21,7 @@ enum LabShotKind: Equatable {
     case sparkles
 }
 
-struct LabShot {
+struct LabShot: Sendable {
     let kind: LabShotKind
     let at: Vec2
     let t0: Float
@@ -42,12 +45,26 @@ struct LabState {
     var recording: Bool = true
     var uploading: Bool = true
     var neonOn: Bool = true
-    var shots: [LabShot] = []
+    var shots = OneShots<LabShot>(cap: 8)
     var card: Animated<Vec2> = Animated<Vec2>(cardRest)
-    var lastDragPos: Vec2? = nil
-    var cardVelocity: Vec2 = .zero
+    var cardVelocity = VelocityTracker<Vec2>()
     var lens: Vec2 = lensRest
     var grab: Grab? = nil
+
+    var draggingCard: Bool {
+        if case .card = grab { return true }
+        return false
+    }
+
+    /// The held value of an Animated card is constant. Shutter samples
+    /// during a drag follow the measured trajectory through that value.
+    func cardPosition(at time: Double) -> Vec2 {
+        guard draggingCard else { return card.sample(at: time) }
+        let p = card.target
+        let v = cardVelocity.velocity()
+        let dt = Float(time - now)
+        return Vec2(p.x + v.x * dt, p.y + v.y * dt)
+    }
 
     func k(_ scene: LabScene, _ id: String) -> Float {
         guard let i = knobSpecs(for: scene).firstIndex(where: { $0.id == id }) else {
@@ -111,17 +128,17 @@ enum RuneLabApp {
             view: labView
         )
         .compositor(gfx)
+        .onFrameObservationWhen(FrameGate(true)) { gfx.observe($0) }
+        .font(OpenCodeTheme.monoMediumFont)
         .families(["Inter", "IBM Plex Mono"])
         .modifierKeys(true)
         .onKey(onLabKey)
         .poll { s, t, _ in
             let moved = s.now != t
             s.now = t
-            let beforeShots = s.shots.count
-            s.shots.removeAll { (Float(t) - $0.t0) >= 1.5 }
-            let shotExpired = s.shots.count != beforeShots
-            return shotExpired
-                || (moved && (!s.shots.isEmpty || !s.card.isSettled(at: t) || s.keys.contains { !$0.isSettled(at: t) }))
+            s.shots.prune(at: Float(t), life: 3)
+            return moved && (s.shots.isAnimating(at: Float(t), life: 3)
+                || !s.card.isSettled(at: t) || s.keys.contains { !$0.isSettled(at: t) })
         }
         .scene("lamp") { s, _ in s.scene = .lamp }
         .scene("flashlight") { s, _ in s.scene = .flashlight }
@@ -186,7 +203,7 @@ enum RuneLabApp {
     }
 
     static func main() throws {
-        try makeApp().run()
+        try makeApp().runDemo()
     }
 }
 

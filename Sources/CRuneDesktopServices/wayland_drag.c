@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "linux_drag_internal.h"
 #include "wayland_drag.h"
+#include "wayland_payload.h"
 #include "wayland_file_drop.h"
 #include "wayland_drag_icon.h"
 #include "services_internal.h"
@@ -14,6 +15,7 @@ struct WaylandDrag {
     struct RuneWaylandDragIcon icon;
     const RuneMimeData *formats;
     struct RuneWaylandDropStatus *target;
+    struct RuneWaylandWriters *writers;
     uint64_t initial_local_drops;
     int within_app, result, left_pointer, dropped;
     uint32_t action, offered_actions;
@@ -37,15 +39,13 @@ static void drag_send(void *context, struct wl_data_source *source, const char *
     }
     /* The receiver owns the pipe. Its write can outlive the drag and must
        never stall the SDL event thread. */
-    GBytes *bytes = g_bytes_new(entry->bytes, entry->length);
-    rune_wayland_send_bytes(fd, bytes);
-    g_bytes_unref(bytes);
+    rune_wayland_send_drag(fd, entry, d->writers);
 }
 static void drag_cancelled(void *context, struct wl_data_source *source) {
     (void)source;
     struct WaylandDrag *d = context;
     if (d->left_pointer) d->target->recover_left_press = 1;
-    d->result = 0;
+    d->result = d->dropped ? RUNE_DRAG_NOT_ACCEPTED : 0;
 }
 static void drag_dropped(void *context, struct wl_data_source *source) {
     (void)source;
@@ -57,7 +57,7 @@ static void drag_dropped(void *context, struct wl_data_source *source) {
 static void drag_finished(void *context, struct wl_data_source *source) {
     (void)source;
     struct WaylandDrag *d = context;
-    if (!d->within_app && d->target->local_drops != d->initial_local_drops) d->result = 0;
+    if (!d->within_app && d->target->local_drops != d->initial_local_drops) d->result = RUNE_DRAG_NOT_ACCEPTED;
     else if (d->action & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) d->result = 2;
     else if (d->action & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) d->result = 1;
     /* No action (Hyprland <= 0.57.2) or an unresolved Ask: Copied whenever Copy was offered,
@@ -84,9 +84,13 @@ static int begin(RuneLinuxDrag *base, const RuneMimeData *data, unsigned operati
     if (operations & 16u) allowed |= WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
     if (!allowed || !data || !data->count || d->source ||
         !rune_wayland_drag_context(d->window_id, &seat) || !seat.serial ||
-        seat.target->active || seat.target->consumed_serial == seat.serial) return 0;
+        seat.target->active) return 0;
+    rune_wayland_payload_cancel_local(seat.target->payload, seat.serial);
+    if (seat.target->consumed_serial == seat.serial) return 0;
     d->source = wl_data_device_manager_create_data_source(seat.manager);
     if (!d->source) return 0;
+    d->writers = g_new0(struct RuneWaylandWriters, 1);
+    d->writers->refs = 1;
     d->formats = data;
     d->within_app = within_app;
     d->target = seat.target;
@@ -115,6 +119,8 @@ static int begin(RuneLinuxDrag *base, const RuneMimeData *data, unsigned operati
 }
 static void end_source(struct WaylandDrag *d) {
     if (!d->source) return;
+    rune_wayland_stop_writers(d->writers);
+    d->writers = NULL;
     wl_data_source_destroy(d->source);
     rune_wayland_icon_destroy(&d->icon);
     d->target->active = 0;
@@ -124,13 +130,13 @@ static void end_source(struct WaylandDrag *d) {
 void rune_wayland_drag_escape(struct RuneWaylandDropStatus *seat) {
     struct WaylandDrag *d = (struct WaylandDrag *)seat->source;
     if (!d || d->dropped || d->result >= 0) return;
-    d->result = 0;
+    d->result = RUNE_DRAG_ESCAPED;
     if (d->left_pointer) seat->recover_left_press = 1;
     end_source(d);
 }
 static int result(RuneLinuxDrag *base) {
     struct WaylandDrag *d = (struct WaylandDrag *)base;
-    if (!d->source) return 0;
+    if (!d->source) return d->result;
     struct RuneWaylandDragContext seat;
     if (!rune_wayland_drag_context(d->window_id, &seat) || wl_display_get_error(seat.display)) d->result = 0;
     if (d->result < 0) return -1;

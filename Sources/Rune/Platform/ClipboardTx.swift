@@ -20,15 +20,22 @@ private final class ClipboardEffectSequence: @unchecked Sendable {
 
 private let clipboardEffectSequence = ClipboardEffectSequence()
 
+#if os(Linux)
+/// Kept by the Wayland source while it is advertised, independently of
+/// window visibility and the ordinary CLIPBOARD selection.
+internal final class LinuxPrimaryProvider {
+    let read: () -> String?
+    let lost: () -> Void
+
+    init(read: @escaping () -> String?, lost: @escaping () -> Void) {
+        self.read = read
+        self.lost = lost
+    }
+}
+#endif
+
 /// The prefix `Runtime.latchClipboardRequests` runs effects under.
 internal let clipboardEffectKeyPrefix = "clipboardEffect#"
-
-/// A pending `Tx.copyFormatsThen` callback, superseded by a later copy in the same handler.
-internal final class ClipboardCopyThen {
-    var superseded = false
-}
-
-private let clipboardCopyThenKey = "clipboardCopyFormatsThen"
 
 /// What a `Tx` clipboard effect needs from the runtime that latches it.
 internal protocol ClipboardEffectHost: AnyObject {
@@ -86,18 +93,6 @@ extension Tx {
         runtimeActions[key] = erased
     }
 
-    /// Fires the `onLost` notice of an offer this handler copied before, and marks its pending
-    /// `copyFormatsThen` superseded (`set_copy`).
-    private mutating func supersedeCopy() {
-        if let previous = runtimeActions["richClipboardWrite"] as? RichClipboardPayload {
-            previous.offer?.fireLost()
-        }
-        if let then = runtimeActions[clipboardCopyThenKey] as? ClipboardCopyThen {
-            then.superseded = true
-            runtimeActions[clipboardCopyThenKey] = nil
-        }
-    }
-
     /// Copies a multi-MIME `ClipboardOffer` in one atomic clipboard write: custom MIME types, lazy
     /// providers, and an optional `onLost` ownership notice (`Tx::copy_formats`).
     ///
@@ -109,8 +104,7 @@ extension Tx {
     /// )
     /// ```
     public mutating func copyFormats(_ offer: ClipboardOffer) {
-        supersedeCopy()
-        copyRich(RichClipboardPayload(offer: offer))
+        copyRich(RichClipboardPayload(copying: offer))
     }
 
     /// Like `copyFormats(_:)`, and calls `onResult` on a later frame with `.success` once the
@@ -121,23 +115,7 @@ extension Tx {
         _ onResult: @escaping (_ state: inout S, _ result: Result<Void, CopyError>, _ tx: inout Tx) -> Void
     ) {
         copyFormats(offer)
-        let then = ClipboardCopyThen()
-        runtimeActions[clipboardCopyThenKey] = then
-        addClipboardEffect { host in
-            let result: Result<Void, CopyError>
-            if then.superseded {
-                result = .failure(.superseded)
-            } else if let board = host.clipboardEffectBoard {
-                result = board.offerWriteResult(offer) ?? .failure(.superseded)
-            } else {
-                result = .success(())
-            }
-            host.clipboardEffectDeliver { stateBox, tx in
-                guard var typed = stateBox as? S else { return }
-                onResult(&typed, result, &tx)
-                stateBox = typed
-            }
-        }
+        attachCopyReply(onResult)
     }
 
     /// Lists the MIME types the clipboard offers and hands them to `body` on a later frame
@@ -276,7 +254,7 @@ extension Runtime: ClipboardEffectHost {
         case .none: text = nil
         case .text(let t): text = t
         case .selection: text = selectedText()
-        case .app(let provider): text = provider(state)
+        case .app(let provider): text = withTurnRead(provider)
         }
         guard let text, !text.isEmpty else { return nil }
         return text
@@ -295,10 +273,15 @@ extension Runtime: ClipboardEffectHost {
 
     internal func clipboardEffectDeliverLater(_ body: @escaping (inout Any, inout Tx) -> Void) {
         let box = UncheckedBox((runtime: self, body: body))
-        DispatchQueue.main.async {
+        let deliver: @Sendable () -> Void = {
             box.value.runtime.clipboardEffectDeliver(box.value.body)
             box.value.runtime.needsCommit = true
         }
+        #if canImport(Dispatch)
+        DispatchQueue.main.async(execute: deliver)
+        #else
+        MainQueueDispatcher.shared.enqueue(deliver)
+        #endif
     }
 
     /// Builds and hands over a claimed primary selection in the current turn, shown or hidden,
@@ -318,7 +301,7 @@ extension Runtime: ClipboardEffectHost {
             case .none: text = nil
             case .text(let t): text = t
             case .selection: text = selectedText()
-            case .app(let provider): text = provider(state)
+            case .app(let provider): text = withTurnRead(provider)
             }
         }
         clipboardRouting.primary.write = nil
@@ -327,9 +310,37 @@ extension Runtime: ClipboardEffectHost {
     }
 
     #if os(Linux)
-    /// Hands a claimed primary selection to the GTK / Wayland services now (`primary_due`).
-    internal func handOverPrimaryDue() {
-        if let text = primaryDue() { DesktopServices.writePrimarySelection(text) }
+    /// Advertise a new claim on the host thread. A native paste can ask
+    /// for the actual text later, including while an overlay is hidden.
+    internal func handOverPrimaryDue(
+        install: (LinuxPrimaryProvider) -> Bool = DesktopServices.installPrimaryProvider
+    ) {
+        notePrimarySelection()
+        guard clipboardRouting.primary.claim else { return }
+        let source = clipboardEffectSequence.take()
+        let eager = clipboardRouting.primary.write
+        let provider = LinuxPrimaryProvider(read: { [weak self] in
+            guard let self, self.primaryTextWanted(source: source) else { return eager }
+            let value = self.servePrimary()
+            self.clipboardRouting.primary.served = nil
+            return value
+        }, lost: { [weak self] in
+            guard let self, self.clipboardRouting.primary.source == source,
+                  !self.clipboardRouting.primary.claim else { return }
+            self.primarySelectionLost()
+        })
+        if install(provider) {
+            clipboardRouting.primary.source = source
+            clipboardRouting.primary.claim = false
+            clipboardRouting.primary.wanted = false
+            clipboardRouting.primary.write = nil
+            clipboardRouting.primary.served = nil
+        } else {
+            // X11 and desktops without a Wayland PRIMARY device retain
+            // the eager handoff to the toolkit-owned selection.
+            clipboardRouting.primary.source = nil
+            if let text = primaryDue() { DesktopServices.writePrimarySelection(text) }
+        }
     }
     #endif
 }

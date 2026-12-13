@@ -181,3 +181,113 @@ struct MermaidScenesTests {
         }
     }
 }
+
+extension MermaidScenesTests {
+    @Test func fontChangesReplaceOldPrefixesWithoutSharingMetrics() {
+        let style = DiagramStyle.neutral(dark: true)
+        func key(_ source: String, _ epoch: UInt64) -> MermaidScenes.Lookup {
+            .init(src: source, style: style, hover: nil, growing: true, fontEpoch: epoch)
+        }
+        let oldLine = key("flowchart LR", 10)
+        let oldPrefix = key("flowchart LR\n  A", 10)
+        let nextLine = key("flowchart LR", 11)
+        let nextFull = key("flowchart LR\n  A --> B", 11)
+        var cache = MermaidScenes.Cache()
+        cache.insert(oldLine, noneBuilt())
+        cache.insert(oldPrefix, noneBuilt())
+        #expect(cache.get(nextLine) == nil)
+        cache.insert(nextLine, noneBuilt())
+        cache.insert(nextFull, noneBuilt())
+        #expect(cache.count == 2)
+        #expect(cache.contains(nextLine) && cache.contains(nextFull))
+        #expect(!cache.contains(oldLine) && !cache.contains(oldPrefix))
+    }
+
+    @Test func onlyFirstFontInitializationMayChangeEpochDuringLayout() {
+        #expect(MermaidScenes.settledEpoch(0, 0) == 0)
+        #expect(MermaidScenes.settledEpoch(5, 5) == 5)
+        #expect(MermaidScenes.settledEpoch(0, 1) == 1)
+        #expect(MermaidScenes.settledEpoch(1, 2) == nil)
+        #expect(MermaidScenes.settledEpoch(0, 2) == nil)
+        #expect(MermaidScenes.settledEpoch(1 << 63, (1 << 63) + 1) == nil)
+    }
+
+    @Test func insertSweepsStaleScenesOnlyAboveHalfBudget() {
+        #expect(MermaidScenes.cacheLen == 24)
+        #expect(MermaidScenes.cacheBytes == 4 << 20)
+        let style = DiagramStyle.neutral(dark: false)
+        func key(_ id: String) -> MermaidScenes.Lookup {
+            .init(src: "graph TD\n  " + id, style: style, hover: nil, growing: false, fontEpoch: 2)
+        }
+        let old = key("Old"), warm = key("Warm"), bump = key("Bump"), fresh = key("Fresh")
+        var cache = MermaidScenes.Cache()
+        let quarter = MermaidScenes.cacheBytes / 4
+        let last = UInt64(1) + MermaidScenes.staleCommits + 1
+        cache.insertSized(old, noneBuilt(), bytes: quarter, at: 1)
+        cache.insertSized(warm, noneBuilt(), bytes: quarter, at: 1)
+        #expect(cache.get(warm, at: last / 2) != nil)
+        cache.insertSized(bump, noneBuilt(), bytes: 64, at: last)
+        #expect(cache.contains(old))
+        #expect(cache.bytes == quarter * 2 + 64)
+        #expect(cache.trackedBytes == Int64(cache.bytes))
+        cache.insertSized(fresh, noneBuilt(), bytes: 128, at: last)
+        #expect(!cache.contains(old))
+        #expect(cache.contains(warm) && cache.contains(bump) && cache.contains(fresh))
+        #expect(cache.bytes == quarter + 192)
+        #expect(cache.trackedBytes == Int64(cache.bytes))
+        cache.clear()
+        #expect(cache.trackedBytes == 0)
+    }
+
+    @Test func periodicTrimPreservesInitialAndRecentEntries() {
+        let style = DiagramStyle.neutral(dark: false)
+        let old = MermaidScenes.Lookup(src: "graph TD\n  Old", style: style, hover: nil, growing: false)
+        let fresh = MermaidScenes.Lookup(src: "graph TD\n  New", style: style, hover: nil, growing: false)
+        let first = MermaidScenes.Lookup(src: "graph TD\n  First", style: style, hover: nil, growing: false)
+        var cache = MermaidScenes.Cache()
+        let expiry = 10 + MermaidScenes.staleCommits
+        cache.insertSized(first, noneBuilt(), bytes: 32, at: 0)
+        cache.insertSized(old, noneBuilt(), bytes: 4_096, at: 10)
+        cache.insertSized(fresh, noneBuilt(), bytes: 4_096, at: expiry)
+        cache.trimUnused(at: expiry)
+        #expect(cache.contains(old))
+        cache.trimUnused(at: expiry + 1)
+        #expect(!cache.contains(old))
+        #expect(cache.contains(first) && cache.contains(fresh))
+        #expect(cache.trackedBytes == 4_128)
+        cache.rest(at: expiry)
+        #expect(cache.count == 1 && cache.contains(fresh))
+        #expect(cache.bytes == 4_096 && cache.trackedBytes == 4_096)
+    }
+
+    @Test func sceneStorageAndRestBelongToOneRuntime() {
+        final class Probe { weak var slot: RuntimeSlot<MermaidScenes.Cache>? }
+        func window(_ probe: Probe, _ source: String) -> Runtime<Bool> {
+            let style = DiagramStyle.neutral(dark: true)
+            return Runtime(state: true, viewport: Vec2(100, 100)) { draw, _ in
+                probe.slot = MermaidScenes.scenesSlot()
+                if draw { _ = MermaidScenes.growing(source, theme: style, hover: nil) }
+                return el()
+            }
+        }
+        let a = Probe(), b = Probe()
+        var first: Runtime<Bool>? = window(a, "flowchart LR\n  A --> B")
+        var second: Runtime<Bool>? = window(b, "flowchart LR\n  X --> Y")
+        first?.frame(at: 0)
+        second?.frame(at: 0)
+        #expect(a.slot !== b.slot)
+        #expect((a.slot?.value.count ?? 0) > 0)
+        #expect((b.slot?.value.count ?? 0) > 0)
+        second?.update(at: 0.01) { state, _ in state = false }
+        second?.frame(at: 0.016)
+        second?.rest()
+        #expect(b.slot?.value.count == 0)
+        #expect(b.slot?.value.trackedBytes == 0)
+        #expect((a.slot?.value.count ?? 0) > 0)
+        #expect((a.slot?.value.trackedBytes ?? 0) > 0)
+        first = nil
+        #expect(a.slot == nil)
+        second = nil
+        #expect(b.slot == nil)
+    }
+}

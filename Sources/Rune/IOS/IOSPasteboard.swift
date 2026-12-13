@@ -69,7 +69,7 @@ public struct IOSPasteboardContent: Sendable, Equatable {
     }
 
     /// Whether the read-back carried plain text (`ClipboardContent::has_plain`).
-    public var hasPlain: Bool { !content.text.isEmpty }
+    public var hasPlain: Bool { content.hasPlain }
 
     /// Same content with untrusted HTML sanitized (`ClipboardContent::untrusted`).
     public func untrusted() -> IOSPasteboardContent {
@@ -100,9 +100,9 @@ public enum IOSPasteboard {
     /// Maximum accepted HTML/RTF payload (4 MiB, `clipboard::html::MAX_RICH_BYTES`).
     public static let maxRichBytes = 4 * 1024 * 1024
     /// Maximum bytes read for one explicitly requested format (`offer::MAX_FORMAT_BYTES`).
-    public static let maxFormatBytes = 64 * 1024 * 1024
+    public static let maxFormatBytes = ClipboardOffer.maxFormatBytes
     /// Maximum PNG bytes accepted from the pasteboard (`MAX_IMAGE_BYTES`).
-    public static let maxImageBytes = 64 * 1024 * 1024
+    public static let maxImageBytes = ClipboardImage.maxImageBytes
 
     public static let filesUnsupportedError = "iOS clipboard does not support local file paths"
 
@@ -201,15 +201,7 @@ public enum IOSPasteboard {
     public static func mapPasteboardTypes(_ types: [String]) -> [String] {
         var out: [String] = []
         for type in types {
-            let mapped: String
-            switch type {
-            case "public.utf8-plain-text", "public.plain-text", "public.text": mapped = mimeTextUTF8
-            case "public.html": mapped = mimeHTML
-            case "public.rtf": mapped = mimeRTF
-            case "public.png", "public.jpeg", "public.tiff", "public.heic": mapped = mimePNG
-            case "public.file-url": mapped = mimeURIList
-            default: mapped = type.trimmingCharacters(in: .whitespaces)
-            }
+            let mapped = ClipboardMIME.appleUTIToMIME(type).trimmingCharacters(in: .whitespaces)
             if !mapped.isEmpty, !out.contains(where: { eq($0, mapped) }) { out.append(mapped) }
         }
         return out
@@ -219,12 +211,10 @@ public enum IOSPasteboard {
     /// through `ClipboardImage.fromPNG` (`assemble_content`).
     public static func assembleContent(text: String?, html: String?, rtf: String?, png: Data?,
                                        offeredTypes: [String] = []) -> IOSPasteboardContent? {
-        let html = html.flatMap { !$0.isEmpty && $0.utf8.count <= maxRichBytes ? $0 : nil }
-        let rtf = rtf.flatMap { !$0.isEmpty && $0.utf8.count <= maxRichBytes ? $0 : nil }
-        let image = png.flatMap(ClipboardImage.fromPNG)
-        if text == nil && html == nil && rtf == nil && image == nil { return nil }
-        return IOSPasteboardContent(content: ClipboardContent(text ?? "", html: html, rtf: rtf, image: image),
-                                    offeredTypes: offeredTypes)
+        guard let content = ClipboardContent.fromReadForms(ClipboardReadForms(
+            text: text, html: html, rtf: rtf, png: png, offeredTypes: offeredTypes
+        )) else { return nil }
+        return IOSPasteboardContent(content: content, offeredTypes: offeredTypes)
     }
 
     /// Pasteboard type to read for an explicitly requested MIME (`read_format` fallbacks).
@@ -288,9 +278,13 @@ public enum IOSPasteboardBackend {
     }
 
     static func png(_ pb: UIPasteboard) -> Data? {
-        if let png = data(pb, type: IOSPasteboard.utiPNG, max: IOSPasteboard.maxImageBytes) { return png }
-        guard pb.hasImages, let data = pb.image?.pngData() else { return nil }
-        return !data.isEmpty && data.count <= IOSPasteboard.maxImageBytes ? data : nil
+        if let png = data(pb, type: IOSPasteboard.utiPNG, max: IOSPasteboard.maxImageBytes),
+           ClipboardImage.fromPNG(png) != nil { return png }
+        guard pb.hasImages, let image = pb.image else { return nil }
+        let pixels = image.size.width * image.size.height * image.scale * image.scale
+        guard pixels.isFinite, pixels > 0, pixels <= CGFloat(ClipboardImage.maxImagePixels),
+              let png = image.pngData(), ClipboardImage.fromPNG(png) != nil else { return nil }
+        return png
     }
 
     /// Explicit paste/read: reads contents (may show the iOS 16+ paste banner).

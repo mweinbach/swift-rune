@@ -1,5 +1,16 @@
 import Foundation
 
+public extension Tx {
+    /// Reissue a delayed hover enter after at least this many seconds.
+    /// Invoke from an onHoverChange(true) callback on a delayed element.
+    /// The pointer must stay inside until the deadline. Press, blur or
+    /// removal cancels this wait without emitting an unmatched leave.
+    mutating func deferHoverEnter(_ delay: Double) {
+        guard delay.isFinite else { return }
+        runtimeActions["deferHoverEnter"] = max(0, delay)
+    }
+}
+
 /// Phase of a single `El.hoverDelays` element's delayed hover report
 /// (`crates/rune/src/runtime/input/hover_delay.rs`).
 public enum DelayedHoverPhase: Equatable, Sendable {
@@ -18,6 +29,8 @@ public enum HoverDelayEvent: Equatable, Sendable {
     case settle(inside: Bool, mayEnter: Bool, enterDelay: Float, leaveDelay: Float, now: Double)
     /// Frame clock reached `now`: report any wait whose deadline `due <= now`.
     case due(now: Double)
+    /// Delay the pending enter by a caller-chosen interval, in seconds.
+    case deferEnter(delay: Double, now: Double)
     /// Pointer pressed: cancel a pending enter wait (leave waits continue).
     case pressed
     /// Element left the tree or window lost focus: report `false` only if already shown, and stop waits.
@@ -77,6 +90,11 @@ public func stepHoverDelayState(_ state: inout DelayedHoverPhase?, event: HoverD
         default:
             return []
         }
+
+    case let .deferEnter(delay, now):
+        let due = now + max(0, delay)
+        state = .enterDue(due: due)
+        return [.wakeAt(due)]
 
     case .pressed:
         if case .enterDue = state {

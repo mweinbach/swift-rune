@@ -31,40 +31,15 @@ internal enum AudioInputMacOS {
     }
 
     private static func readInputChannels(_ device: AudioObjectID) -> UInt16 {
-        var addr = address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(device, &addr, 0, nil, &size) == noErr,
-              Int(size) >= MemoryLayout<AudioBufferList>.offset(of: \AudioBufferList.mBuffers) ?? 8
-        else { return 0 }
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: 16)
-        defer { raw.deallocate() }
-        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, raw) == noErr else { return 0 }
-        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
-        let header = MemoryLayout<AudioBufferList>.offset(of: \AudioBufferList.mBuffers) ?? 8
-        let maxBuffers = max(0, (Int(size) - header) / MemoryLayout<AudioBuffer>.stride)
-        var total: UInt32 = 0
-        for (i, buffer) in list.enumerated() where i < maxBuffers {
-            total &+= buffer.mNumberChannels
-        }
-        return UInt16(min(total, UInt32(UInt16.max)))
+        CoreAudioHardware.channels(device, scope: kAudioObjectPropertyScopeInput)
     }
 
     private static func readNominalSampleRate(_ device: AudioObjectID) -> UInt32 {
-        var addr = address(kAudioDevicePropertyNominalSampleRate)
-        var rate: Float64 = 0
-        var size = UInt32(MemoryLayout<Float64>.size)
-        let status = AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &rate)
-        guard status == noErr, rate.isFinite, rate > 0 else { return 0 }
-        return UInt32(min(rate.rounded(), Double(UInt32.max)))
+        CoreAudioHardware.nominalRate(device)
     }
 
-    /// The system default input `AudioDeviceID` (`default_input_device_id`).
     static func defaultInputDeviceID() -> AudioObjectID? {
-        var addr = address(kAudioHardwarePropertyDefaultInputDevice)
-        var device: AudioObjectID = 0
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &device)
-        return (status == noErr && device != 0) ? device : nil
+        CoreAudioHardware.defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
     }
 
     private static func enumerateAudioDeviceIDs() -> [AudioObjectID] {
@@ -72,12 +47,14 @@ internal enum AudioInputMacOS {
         var size: UInt32 = 0
         let system = AudioObjectID(kAudioObjectSystemObject)
         guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
-        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        let stride = MemoryLayout<AudioObjectID>.stride
+        guard size > 0, Int(size).isMultiple(of: stride) else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / stride)
         let status = ids.withUnsafeMutableBufferPointer { buf in
             AudioObjectGetPropertyData(system, &addr, 0, nil, &size, buf.baseAddress!)
         }
-        guard status == noErr else { return [] }
-        return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+        guard status == noErr, Int(size).isMultiple(of: stride), Int(size) / stride <= ids.count else { return [] }
+        return Array(ids.prefix(Int(size) / stride))
     }
 
     /// Resolves a CoreAudio `AudioDeviceID` for an input device UID, if present and active
@@ -162,6 +139,10 @@ internal enum AudioInputMacOS {
         func handleBuffer(_ aq: AudioQueueRef, _ buffer: AudioQueueBufferRef, scratch: inout [Float]) {
             guard !isStopping, let shared, !shared.isStopped else { return }
             let byteLen = Int(buffer.pointee.mAudioDataByteSize)
+            guard byteLen <= Int(buffer.pointee.mAudioDataBytesCapacity) else {
+                shared.markDeviceLost("CoreAudio reported an oversized capture buffer")
+                return
+            }
             if byteLen >= 4 {
                 let bytes = UnsafeRawBufferPointer(start: buffer.pointee.mAudioData, count: byteLen)
                 audioInputDecodeF32LE(bytes, into: &scratch)
@@ -178,8 +159,14 @@ internal enum AudioInputMacOS {
         init(_ queue: AudioQueueRef) { self.queue = queue }
     }
 
+    /// One buffer per serial AudioQueue callback queue. Reserve the largest
+    /// callback before recording so that even the first callback can reuse it.
     private final class Scratch: @unchecked Sendable {
         var samples: [Float] = []
+
+        init(sampleCount: Int) {
+            samples.reserveCapacity(sampleCount)
+        }
     }
 
     static func openStream(
@@ -211,7 +198,8 @@ internal enum AudioInputMacOS {
         )
 
         let handle = Handle(shared: shared)
-        let scratch = Scratch()
+        let framesPerBuffer = min(max(sampleRate / 50, 256), 4_096)
+        let scratch = Scratch(sampleCount: Int(framesPerBuffer) * Int(channels))
         var queueRef: AudioQueueRef?
         let status = AudioQueueNewInputWithDispatchQueue(&queueRef, &format, 0, handle.callbackQueue) {
             [weak handle] aq, buffer, _, _, _ in
@@ -238,8 +226,7 @@ internal enum AudioInputMacOS {
             }
         }
 
-        let framesPerBuffer = min(max(sampleRate / 50, 256), 4_096)
-        let bufferBytes = framesPerBuffer.multipliedReportingOverflow(by: bytesPerFrame).partialValue
+        let bufferBytes = framesPerBuffer * bytesPerFrame
         for _ in 0..<numAudioQueueBuffers {
             var buffer: AudioQueueBufferRef?
             let allocStatus = AudioQueueAllocateBuffer(queue, bufferBytes, &buffer)

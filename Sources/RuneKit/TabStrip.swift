@@ -46,6 +46,28 @@ public enum TabOverflow: Sendable, Equatable {
     public static let horizontalDefault = TabOverflow.shrinkThenScroll()
     public static let verticalDefault = TabOverflow.scroll()
 
+    /// Text size at which titles remain useful on a crowded strip.
+    public static let titleFloor: Float = 96
+
+    public func withTitleFloor(_ floor: Float, scale: Float) -> Self {
+        guard case .shrinkThenScroll(let lo, let hi, let pin, let fade) = self,
+              scale.isFinite, floor.isFinite, !lo.isNaN else { return self }
+        let ramp = min(1, max(0, (scale - 1) / 0.3))
+        guard ramp > 0 else { return self }
+        let raised = lo + (max(0, floor) * scale - lo) * ramp
+        return .shrinkThenScroll(minWidth: max(lo, raised), maxWidth: hi, pinnedWidth: pin, fadeWidth: fade)
+    }
+
+    fileprivate func scaled(_ k: Kit) -> Self {
+        switch self {
+        case .shrinkThenScroll(let lo, let hi, let pin, let fade):
+            return .shrinkThenScroll(minWidth: k.textSize(lo), maxWidth: k.textSize(hi),
+                                     pinnedWidth: k.textSize(pin), fadeWidth: k.textSize(fade))
+        case .scroll(let fade): return .scroll(fadeWidth: k.textSize(fade))
+        case .shrink(let lo, let hi): return .shrink(minWidth: k.textSize(lo), maxWidth: k.textSize(hi))
+        }
+    }
+
     public static func densityFor(_ width: Float) -> TabDensity {
         if width <= 44.0 {
             return .iconOnly
@@ -97,17 +119,11 @@ public enum TabOverflow: Sendable, Equatable {
         case .scroll:
             return nil
         case .shrink(let minW, let maxW):
-            let hi = Float.maximum(maxW, minW)
-            guard unpinnedCount > 0 else { return hi }
-            let totalGap = Float(max(0, unpinnedCount + pinnedCount - 1)) * gap
-            let raw = (available - Float(pinnedCount) * 36.0 - totalGap) / Float(unpinnedCount)
-            return Float.minimum(Float.maximum(raw, minW), hi)
+            return shrinkTabWidth(available: available, unpinned: unpinnedCount, pinned: pinnedCount,
+                                  pinnedWidth: 36, minWidth: minW, maxWidth: maxW, gap: gap)
         case .shrinkThenScroll(let minW, let maxW, let pinnedW, _):
-            let hi = Float.maximum(maxW, minW)
-            guard unpinnedCount > 0 else { return hi }
-            let totalGap = Float(max(0, unpinnedCount + pinnedCount - 1)) * gap
-            let raw = (available - Float(pinnedCount) * pinnedW - totalGap) / Float(unpinnedCount)
-            return Float.minimum(Float.maximum(raw, minW), hi)
+            return shrinkTabWidth(available: available, unpinned: unpinnedCount, pinned: pinnedCount,
+                                  pinnedWidth: pinnedW, minWidth: minW, maxWidth: maxW, gap: gap)
         }
     }
 }
@@ -137,6 +153,10 @@ public enum TabItemStatus: Sendable, Equatable {
     case dot(Color)
     case badge(String, tone: BadgeTone = .neutral)
     case spinner
+    case busy
+    case attention
+    case unread
+    case failed
 }
 
 /// Assistive technology words for a tab strip's close button and tab status (`rune_kit::shell::TabWords`).
@@ -165,10 +185,12 @@ public struct TabWords: Sendable, Equatable {
 }
 
 public struct TabReorder: Sendable, Equatable {
+    public var id: String
     public var from: Int
     public var to: Int
 
-    public init(from: Int, to: Int) {
+    public init(id: String = "", from: Int, to: Int) {
+        self.id = id
         self.from = from
         self.to = to
     }
@@ -268,6 +290,11 @@ private func motionRectContains(_ rect: MotionRect, _ pt: Vec2) -> Bool {
     pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom
 }
 
+public enum TabDragMode: Sendable, Equatable {
+    case reorder(from: Int, to: Int, delta: Float, pitch: Float, pinned: Bool)
+    case tearOut(from: Int, offset: Vec2)
+}
+
 public enum TabDragPhase: Sendable, Equatable {
     case idle
     case pressing(id: String, index: Int, start: Vec2, current: Vec2)
@@ -342,6 +369,18 @@ public struct TabDragState: Sendable, Equatable {
     private var pressAnchor: Vec2? = nil
     private var pressScrollOffset: Float = 0
     fileprivate var draggedPitch: Float? = nil
+    fileprivate var draggedPinned = false
+    /// Set while the reorder callback commits the model change.
+    public fileprivate(set) var dropping: TabReorder?
+
+    public var mode: TabDragMode? {
+        switch phase {
+        case .dragging(_, let from, let to, let delta):
+            return .reorder(from: from, to: to, delta: delta, pitch: draggedPitch ?? 1, pinned: draggedPinned)
+        case .tornOut(_, let from, _): return .tearOut(from: from, offset: tearOffset)
+        default: return nil
+        }
+    }
     private var tabRects: [String: MotionRect] = [:]
 
     public init() {}
@@ -365,6 +404,8 @@ public struct TabDragState: Sendable, Equatable {
             && lhs.pressAnchor == rhs.pressAnchor
             && lhs.pressScrollOffset == rhs.pressScrollOffset
             && lhs.draggedPitch == rhs.draggedPitch
+            && lhs.mode == rhs.mode
+            && lhs.dropping == rhs.dropping
             && lhs.tabRects == rhs.tabRects
             && lhs.group == rhs.group
     }
@@ -567,6 +608,7 @@ public struct TabDragState: Sendable, Equatable {
         to windowPoint: Vec2,
         orientation: TabOrientation = .horizontal,
         tabCenters: [Float] = [],
+        pitches: [Float]? = nil,
         tabSize: Float = 120.0,
         count: Int,
         tearOut: TearOutSpec? = nil,
@@ -574,6 +616,7 @@ public struct TabDragState: Sendable, Equatable {
         scrollOffset: Float = 0,
         partition: Range<Int>? = nil
     ) -> DragOutcome {
+        draggedPinned = isPinned
         let alongDelta: (Vec2, Vec2) -> Float = { a, b in
             orientation == .horizontal ? (b.x - a.x) : (b.y - a.y)
         }
@@ -592,6 +635,7 @@ public struct TabDragState: Sendable, Equatable {
                 windowPoint: windowPoint,
                 orientation: orientation,
                 tabCenters: tabCenters,
+                pitches: pitches,
                 tabSize: tabSize,
                 count: count,
                 scrolled: scrolled,
@@ -635,6 +679,7 @@ public struct TabDragState: Sendable, Equatable {
                 windowPoint: windowPoint,
                 orientation: orientation,
                 tabCenters: tabCenters,
+                pitches: pitches,
                 tabSize: tabSize,
                 count: count,
                 offset: primary,
@@ -654,6 +699,7 @@ public struct TabDragState: Sendable, Equatable {
                 windowPoint: windowPoint,
                 orientation: orientation,
                 tabCenters: tabCenters,
+                pitches: pitches,
                 tabSize: tabSize,
                 count: count,
                 offset: offset,
@@ -670,6 +716,7 @@ public struct TabDragState: Sendable, Equatable {
                 windowPoint: windowPoint,
                 orientation: orientation,
                 tabCenters: tabCenters,
+                pitches: pitches,
                 tabSize: tabSize,
                 count: count,
                 scrolled: scrolled,
@@ -687,6 +734,7 @@ public struct TabDragState: Sendable, Equatable {
         windowPoint: Vec2,
         orientation: TabOrientation,
         tabCenters: [Float],
+        pitches: [Float]?,
         tabSize: Float,
         count: Int,
         scrolled: Float,
@@ -700,7 +748,13 @@ public struct TabDragState: Sendable, Equatable {
         let range = partition ?? 0..<max(1, count)
         let minAlong = Float(range.lowerBound - originIndex - 1) * pitch
         let maxAlong = Float(range.upperBound - originIndex) * pitch
-        let overAlong = along >= minAlong && along <= maxAlong
+        let overAlong: Bool
+        if let pitches {
+            let travel = laneDeltaBounds(pitches, index: originIndex, lo: range.lowerBound, hi: range.upperBound)
+            overAlong = isOverLane(along: along, minDelta: travel.min, maxDelta: travel.max, margin: pitch)
+        } else {
+            overAlong = along >= minAlong && along <= maxAlong
+        }
         tearOffset = Vec2(windowPoint.x - anchor.x, windowPoint.y - anchor.y)
         draggedPitch = pitch
 
@@ -726,6 +780,12 @@ public struct TabDragState: Sendable, Equatable {
             handedOffTearOut = nil
             liftedRect = nil
             pressAnchor = anchor
+            if let pitches {
+                let slot = resolveReorderSlot(pitches, index: originIndex, lo: range.lowerBound,
+                                              hi: range.upperBound, along: along)
+                phase = .dragging(id: id, fromIndex: originIndex, toIndex: slot.to, offset: slot.delta)
+                return .tearMoved(TabTearMove(id: id, index: originIndex, windowPoint: windowPoint, insideStrip: true, grab: grabPoint))
+            }
             let minOffset = Float(range.lowerBound - originIndex) * pitch
             let maxOffset = Float(range.upperBound - 1 - originIndex) * pitch
             let delta = along.clamped(to: min(minOffset, 0)...max(maxOffset, 0))
@@ -756,6 +816,7 @@ public struct TabDragState: Sendable, Equatable {
         windowPoint: Vec2,
         orientation: TabOrientation,
         tabCenters: [Float],
+        pitches: [Float]?,
         tabSize: Float,
         count: Int,
         offset: Float,
@@ -794,6 +855,12 @@ public struct TabDragState: Sendable, Equatable {
         let range = partition ?? 0..<count
         guard range.contains(from) else { return .none }
         let step = max(1, tabSize)
+        if let pitches {
+            draggedPitch = step
+            let slot = resolveReorderSlot(pitches, index: from, lo: range.lowerBound, hi: range.upperBound, along: offset)
+            phase = .dragging(id: id, fromIndex: from, toIndex: slot.to, offset: slot.delta)
+            return slot.to == currentTarget ? .none : .moved(TabReorder(id: id, from: currentTarget, to: slot.to))
+        }
         let minOffset = Float(range.lowerBound - from) * step
         let maxOffset = Float(range.upperBound - 1 - from) * step
         let delta = offset.clamped(to: minOffset...maxOffset)
@@ -809,7 +876,7 @@ public struct TabDragState: Sendable, Equatable {
         }
         phase = .dragging(id: id, fromIndex: from, toIndex: target, offset: delta)
         if target != currentTarget {
-            return .moved(TabReorder(from: currentTarget, to: target))
+            return .moved(TabReorder(id: id, from: currentTarget, to: target))
         }
         return .none
     }
@@ -901,8 +968,8 @@ public struct TabDragState: Sendable, Equatable {
             pastSlop = false
         }
         switch phase {
-        case .dragging(_, let from, let to, _) where from != to:
-            return TabReorder(from: from, to: to)
+        case .dragging(let id, let from, let to, _) where from != to:
+            return TabReorder(id: id, from: from, to: to)
         default:
             return nil
         }
@@ -1004,22 +1071,8 @@ public enum TabAutoScroll {
         }
     }
 
-    private struct ViewKey: Hashable {
-        let runtime: UInt64
-        let strip: String
-    }
-
-    private final class Viewports { var entries: [ViewKey: Viewport] = [:] }
-
     fileprivate static func viewport(for strip: String) -> Viewport {
-        guard let runtime = currentRuntimeId() else { return Viewport() }
-        let cache = runeExecutionLocal(forKey: "rune.kit.tabStripViewports", create: Viewports.init)
-        let key = ViewKey(runtime: runtime, strip: strip)
-        if let found = cache.entries[key] { return found }
-        if cache.entries.count >= kept { cache.entries.removeAll(keepingCapacity: true) }
-        let value = Viewport()
-        cache.entries[key] = value
-        return value
+        OverflowViews.kept(strip, limit: kept, make: Viewport.init)
     }
 }
 
@@ -1040,6 +1093,7 @@ public struct StripTabItem<State> {
     public var isClosable: Bool
     public var isDisabled: Bool
     public var isPulsing: Bool
+    public var pulseSequence: UInt32 = 0
     /// Highlighted while its context menu is open; keeps it built past `BAND_PAST` (`TabItem::marked`).
     public var isMarked: Bool
     public var status: TabItemStatus
@@ -1049,6 +1103,10 @@ public struct StripTabItem<State> {
     /// Lets dragging this tab move the window and double-clicking it trigger the titlebar's
     /// double-click action (`TabItem::window_drag`).
     public var isWindowDrag: Bool
+    /// Let the decorated element's OS drag source own the gesture.
+    public var isDragOut = false
+    public var helpText: String?
+    public var helpDetailText: String?
     public var decorateFn: ((El<State>, TabDensity) -> El<State>)?
 
     public init(id: String, title: String) {
@@ -1069,6 +1127,9 @@ public struct StripTabItem<State> {
         self.decorateFn = nil
     }
 
+    public func dragOut(_ enabled: Bool = true) -> Self { var c = self; c.isDragOut = enabled; return c }
+    public func help(_ text: String) -> Self { var c = self; c.helpText = text; return c }
+    public func helpDetail(_ text: String) -> Self { var c = self; c.helpDetailText = text; return c }
     public func subtitle(_ value: String?) -> Self { var c = self; c.subtitle = value; return c }
     public func icon(_ svg: SVGIcon?) -> Self { var c = self; c.iconSvg = svg; return c }
     public func avatar(_ element: El<State>?) -> Self { var c = self; c.avatarEl = element; return c }
@@ -1087,6 +1148,7 @@ public struct StripTabItem<State> {
     public func disabled(_ on: Bool = true) -> Self { var c = self; c.isDisabled = on; return c }
     public func pulse(_ on: Bool = true) -> Self { var c = self; c.isPulsing = on; return c }
     /// Highlights the tab while its context menu is open (`TabItem::marked`).
+    public func pulse(_ sequence: UInt32) -> Self { var c = self; c.pulseSequence = sequence; return c }
     public func marked(_ on: Bool = true) -> Self { var c = self; c.isMarked = on; return c }
     public func status(_ value: TabItemStatus) -> Self { var c = self; c.status = value; return c }
     public func badge(_ value: String?) -> Self { var c = self; c.badgeText = value; return c }
@@ -1115,13 +1177,22 @@ public struct TabStrip<State> {
     private var selectOnDragStartOverride: Bool? = nil
     private var matchedPrefixValue: String? = nil
     private var reorderSpringValue: Spring = MotionTokens.SNAP
-    private var trailingWidthValue: Float = 28.0
+    private var trailingWidthValue: Float?
+    private var rowHeightValue: Float?
+    private var floorValue: Float? = TabOverflow.titleFloor
+    private var showChevrons = true
+    private var wheelScrollX = true
+    private var minScrollWidth: Float?
+    private var maxScrollWidth: Float?
+    private var pinnedScrollWidth: Float?
+    private var autoHelp = true
     private var fillColor: Color? = nil
     private var closeIconSvg: SVGIcon? = nil
     private var closeTabStopValue: Bool = false
     private var wordsValue: TabWords = .default
     private var hoverNoneValue: Bool = false
     private var busyIndicatorFn: ((Kit) -> El<State>)? = nil
+    private var essentialBusyMotion = false
     private var onSelectFn: ((inout State, String, inout Tx) -> Void)? = nil
     private var onCloseFn: ((inout State, String, inout Tx) -> Void)? = nil
     private var onDoubleClickFn: ((inout State, String, inout Tx) -> Void)? = nil
@@ -1182,6 +1253,23 @@ public struct TabStrip<State> {
     public func selectOnDragStart(_ on: Bool) -> Self { var c = self; c.selectOnDragStartOverride = on; return c }
     public func matchedPrefix(_ prefix: String?) -> Self { var c = self; c.matchedPrefixValue = prefix; return c }
     public func reorderSpring(_ spring: Spring) -> Self { var c = self; c.reorderSpringValue = spring; return c }
+    /// Total strip width, including the six-point Swift shell insets on both
+    /// sides. Counting them as tab space would show an overflow fade even when
+    /// every tab fits. Use availableWidth for an already-inset lane width.
+    public func viewportWidth(_ width: Float?) -> Self {
+        var c = self
+        c.availableWidth = width.map { $0 - Self.horizontalInset * 2 }
+        return c
+    }
+    private static var horizontalInset: Float { 6 }
+    public func rowHeight(_ points: Float) -> Self { var c = self; c.rowHeightValue = max(1, points); return c }
+    public func titleFloor(_ points: Float?) -> Self { var c = self; c.floorValue = points; return c }
+    public func overflowChevrons(_ on: Bool = true) -> Self { var c = self; c.showChevrons = on; return c }
+    public func scrollXWheel(_ enabled: Bool = true) -> Self { var c = self; c.wheelScrollX = enabled; return c }
+    public func tabMinWidth(_ points: Float) -> Self { var c = self; c.minScrollWidth = points; return c }
+    public func tabMaxWidth(_ points: Float) -> Self { var c = self; c.maxScrollWidth = points; return c }
+    public func pinnedTabWidth(_ points: Float) -> Self { var c = self; c.pinnedScrollWidth = points; return c }
+    public func helpWhenTruncated(_ on: Bool = true) -> Self { var c = self; c.autoHelp = on; return c }
     public func trailingWidth(_ points: Float) -> Self { var c = self; c.trailingWidthValue = max(0, points); return c }
     public func fill(_ color: Color) -> Self { var c = self; c.fillColor = color; return c }
     public func closeIcon(_ svg: SVGIcon?) -> Self { var c = self; c.closeIconSvg = svg; return c }
@@ -1190,6 +1278,9 @@ public struct TabStrip<State> {
     public func words(_ words: TabWords) -> Self { var c = self; c.wordsValue = words; return c }
     /// Shows every closable non-icon-only tab's close button at rest for touch / hoverless screens (`TabStrip::hover_none`).
     public func hoverNone(_ on: Bool = true) -> Self { var c = self; c.hoverNoneValue = on; return c }
+    /// Preserve activity motion for the default busy spinner under Reduce Motion.
+    /// A custom busy indicator remains responsible for its own motion.
+    public func busyEssential(_ on: Bool = true) -> Self { var c = self; c.essentialBusyMotion = on; return c }
     public func busyIndicator(_ f: @escaping (Kit) -> El<State>) -> Self { var c = self; c.busyIndicatorFn = f; return c }
     public func dragState(_ keyPath: WritableKeyPath<State, TabDragState>, current: TabDragState) -> Self {
         dragState(current: current) { state, mutate in
@@ -1208,8 +1299,9 @@ public struct TabStrip<State> {
         c.dragStateValue = current
         return c
     }
-    public func tearOut(_ spec: TearOutSpec) -> Self { var c = self; c.tearOutSpec = spec; return c }
+    public func tearOut(_ spec: TearOutSpec?) -> Self { var c = self; c.tearOutSpec = spec; return c }
     public func leading(_ element: El<State>?) -> Self { var c = self; c.leadingEl = element; return c }
+    public func trailingAction(_ element: El<State>) -> Self { trailing(element) }
     public func trailing(_ element: El<State>?) -> Self { var c = self; c.trailingEl = element; return c }
     public func availableWidth(_ w: Float) -> Self { var c = self; c.availableWidth = w; return c }
     public func onSelect(_ f: @escaping (inout State, String, inout Tx) -> Void) -> Self { var c = self; c.onSelectFn = f; return c }
@@ -1322,21 +1414,50 @@ public struct TabStrip<State> {
             scrolled = 0
         }
         let along = (vertical ? point.y : point.x) - origin + scrolled
-        var start: Float = 0
-        for (i, p) in pitches.enumerated() {
-            if i < room.count {
-                start += room[i]
-            }
-            // A collapsed group's hidden tab takes no place to land in.
-            if p == 0 {
-                continue
-            }
-            if i >= pinned && along < start + p * 0.5 {
-                return i
-            }
-            start += p
-        }
-        return pitches.count
+        return landingSlotAlong(pitches, roomBefore: room, pinned: pinned, along: along)
+    }
+
+    private var intrinsicTabs: Bool {
+        if case .scroll = effectiveOverflow { return orientation == .horizontal }
+        return false
+    }
+
+    static func titleFont(_ k: Kit) -> TextStyle {
+        var font = k.ty.uiCompact
+        font.weight = k.ty.uiMedium.weight
+        font.letterSpacing = 0
+        return font
+    }
+
+    private static func leadChrome(_ k: Kit) -> Float { 18 + k.textSize(16) }
+
+    private func hasStatus(_ item: StripTabItem<State>) -> Bool {
+        item.status != .none || item.badgeText?.isEmpty == false
+    }
+
+    private func trailingRoom(_ item: StripTabItem<State>, kit k: Kit) -> Float {
+        let status = hasStatus(item)
+        let close = item.isClosable && onCloseFn != nil
+        let slots: Float = hoverNoneValue && status && close ? 2 : (status || close ? 1 : 0)
+        return 4 + k.iconSlot(.small, 20) * slots
+    }
+
+    private var scrollBounds: (lo: Float, hi: Float, pin: Float) {
+        let minimum = minScrollWidth ?? 28
+        let maximum = maxScrollWidth ?? 224
+        let pinned = pinnedScrollWidth ?? 36
+        return (minimum.isInfinite ? 28 : (minimum.isNaN ? .nan : max(0, minimum)),
+                maximum.isNaN ? .nan : max(0, maximum),
+                pinned.isFinite ? max(0, pinned) : 36)
+    }
+
+    private func measuredWidth(_ item: StripTabItem<State>, kit k: Kit) -> Float {
+        let bounds = scrollBounds
+        if item.isPinned { return bounds.pin }
+        let label = TextMeasure.measure(item.title, style: Self.titleFont(k)).x
+        let points = label.isFinite ? max(0, label).rounded(.up) : 0
+        let raw = Self.leadChrome(k) + points + trailingRoom(item, kit: k)
+        return clampTabWidth(raw, minWidth: bounds.lo, maxWidth: bounds.hi)
     }
 
     private func assembleStrip(
@@ -1346,13 +1467,41 @@ public struct TabStrip<State> {
         collectLayer: Bool,
         layerOut: inout [El<State>]
     ) -> El<State> {
-        let dens = effectiveDensity
-        let tabH = dens.height
-        let overflowMode = effectiveOverflow
         let vertical = orientation == .vertical
-        // Tabs given whole take the lazy path too: each is built once, in order (pinned first).
-        let (slots, buildTab) = resolvedSlots()
+        let dens = effectiveDensity
+        let tabH = rowHeightValue ?? k.textSize(dens.height)
+        var overflowMode = overflow ?? effectiveOverflow.scaled(k)
+        if !vertical, let floorValue {
+            overflowMode = overflowMode.withTitleFloor(floorValue, scale: k.textScale())
+        }
+        let (slots, source) = resolvedSlots()
         let count = slots.count
+        let contentWidth = intrinsicTabs
+        let banded = contentWidth && lazySource != nil && count > BAND_PAST
+        let buildTab: (Int) -> StripTabItem<State>
+        let widths: [Float]?
+        if banded {
+            // Unmounted items keep their previous measured width, falling back
+            // to a representative slot until the viewport reaches them.
+            let bounds = scrollBounds
+            let strip = keyId
+            widths = slots.map { slot in
+                if slot.pinned { return bounds.pin }
+                let known = Rune.layoutWith("\(strip)-tab-\(slot.id)") { $0[2] }
+                let width = known.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 120
+                return clampTabWidth(width, minWidth: bounds.lo, maxWidth: bounds.hi)
+            }
+            buildTab = source
+        } else if contentWidth {
+            // Measure and render with the same item, including a lazy builder
+            // whose callback returns fields, handlers or other stateful views.
+            let built = slots.indices.map(source)
+            widths = built.map { measuredWidth($0, kit: k) }
+            buildTab = { built[$0] }
+        } else {
+            widths = nil
+            buildTab = source
+        }
         let pinnedCount = slots.filter(\.pinned).count
         var workingDrag = dragStateValue
 
@@ -1399,7 +1548,7 @@ public struct TabStrip<State> {
         let computedUnpinnedWidth: Float? = {
             let base: Float?
             if let avail = availableWidth {
-                let trailingReserve = trailingEl != nil ? (trailingWidthValue + effectiveGap) : 0.0
+                let trailingReserve = trailingEl != nil ? ((trailingWidthValue ?? k.iconSlot(.large, 28)) + effectiveGap) : 0.0
                 let taken = trailingReserve + totalBreakRoom
                 base = overflowMode.tabWidth(
                     available: avail - taken,
@@ -1410,7 +1559,7 @@ public struct TabStrip<State> {
             } else {
                 base = nil
             }
-            if let locked = workingDrag.widthLock, locked > 0 {
+            if !contentWidth, let locked = workingDrag.widthLock, locked > 0 {
                 return minTabWidth.map { Float.maximum(locked, $0) } ?? locked
             }
             return base
@@ -1429,18 +1578,40 @@ public struct TabStrip<State> {
         // separator after it), its row down.
         let safeComputed = computedUnpinnedWidth.flatMap { $0.isFinite ? $0 : nil }
         let tabW = safeComputed ?? Self.defaultTabWidth(overflowMode)
-        let unpinnedDensity = density ?? (vertical ? dens : TabOverflow.densityFor(tabW))
-        let pinnedW = overflowMode.pinnedTabWidth
+        let representative: Float
+        if let widths {
+            let shownWidths = widths.indices.compactMap { i -> Float? in
+                !slots[i].pinned && !prepared.hidden[i] && widths[i].isFinite ? widths[i] : nil
+            }
+            let mean = shownWidths.isEmpty ? 120 : shownWidths.reduce(0, +) / Float(shownWidths.count)
+            representative = clampTabWidth(mean, minWidth: scrollBounds.lo, maxWidth: scrollBounds.hi)
+        } else {
+            representative = tabW
+        }
+        let pinnedW = contentWidth ? scrollBounds.pin : overflowMode.pinnedTabWidth
         let tabWidth: Float? = vertical ? safeComputed : tabW
         let pitch: (Bool, Bool) -> Float = { pin, twoLine in
             vertical
-                ? (twoLine ? TabStripBand.twoLineHeight : tabH) + effectiveGap
+                ? (twoLine ? k.textSize(TabStripBand.twoLineHeight) : tabH) + effectiveGap
                 : (pin ? pinnedW : tabW) + effectiveGap
         }
+        // A divider between fitted tabs paints in the existing gap. Giving
+        // it another flex slot would make a fitted strip scroll on selection.
+        // Preserve the wider pitches of Swift's overflow and lazy bands.
+        let fittedDividers: Bool
+        if let availableWidth, !vertical, !contentWidth {
+            let unpinned = visibleUnpinned + incomingReserve
+            let tabs = Float(unpinned) * tabW + Float(pinnedCount) * pinnedW
+            let gaps = Float(max(0, unpinned + pinnedCount - 1)) * effectiveGap
+            let tail = trailingEl == nil ? 0 : (trailingWidthValue ?? k.iconSlot(.large, 28)) + effectiveGap
+            fittedDividers = tabs + gaps + totalBreakRoom + tail <= availableWidth.nextUp
+        } else {
+            fittedDividers = false
+        }
         let pitches: [Float] = slots.indices.map { i in
-            prepared.hidden[i]
-                ? 0
-                : pitch(slots[i].pinned, slots[i].twoLine) + (separatorAfter(i) ? Self.separatorWidth + effectiveGap : 0)
+            if prepared.hidden[i] { return 0 }
+            if let widths { return widths[i] + effectiveGap }
+            return pitch(slots[i].pinned, slots[i].twoLine) + (!fittedDividers && separatorAfter(i) ? Self.separatorWidth + effectiveGap : 0)
         }
         let groupLayout = prepared.layout(pitches: pitches, pinned: pinnedCount, broken: broken, gap: effectiveGap, tear: tearOutSpec)
         let listKey = "\(keyId)-list"
@@ -1448,8 +1619,18 @@ public struct TabStrip<State> {
         let viewport = (dragUpdate != nil || workingDrag.activeIncomingPoint != nil) ? TabAutoScroll.viewport(for: keyId) : nil
         let landing: Int?
         if let incomingPt = workingDrag.activeIncomingPoint {
-            let slot = Self.incomingLandingSlot(pitches: pitches, room: room, pinned: pinnedCount, point: incomingPt, viewport: viewport, vertical: vertical)
-            workingDrag.openGap(slot: slot, pitch: pitch(false, false))
+            // An incoming placeholder consumes width. Hit-test the resting
+            // geometry so that introducing that slot cannot move the target.
+            var hitPitches = pitches
+            if !vertical, !contentWidth, workingDrag.widthLock == nil, let availableWidth {
+                let trail = trailingEl != nil ? ((trailingWidthValue ?? k.iconSlot(.large, 28)) + effectiveGap) : 0
+                if let resting = overflowMode.tabWidth(available: availableWidth - trail - totalBreakRoom,
+                    unpinnedCount: visibleUnpinned, pinnedCount: pinnedCount, gap: effectiveGap) {
+                    for i in pinnedCount..<count where !prepared.hidden[i] { hitPitches[i] += resting - tabW }
+                }
+            }
+            let slot = Self.incomingLandingSlot(pitches: hitPitches, room: room, pinned: pinnedCount, point: incomingPt, viewport: viewport, vertical: vertical)
+            workingDrag.openGap(slot: slot, pitch: contentWidth ? representative + effectiveGap : pitch(false, false))
             landing = slot
         } else {
             landing = workingDrag.incomingSlot(count: count)
@@ -1460,7 +1641,7 @@ public struct TabStrip<State> {
         let shown: [Bool]? = count > BAND_PAST ? {
             let along = vertical
                 ? (tabH + effectiveGap) * TabStripBand.verticalStepRows
-                : (tabW + effectiveGap) * TabStripBand.horizontalStepTabs
+                : (representative + effectiveGap) * TabStripBand.horizontalStepTabs
             let fallback = vertical ? TabStripBand.verticalFallback : (availableWidth ?? TabStripBand.horizontalFallback)
             let band = TabStripBand.band(
                 listKey: listKey,
@@ -1545,6 +1726,7 @@ public struct TabStrip<State> {
                 stripChildren.append(built.header)
             }
         }
+        let barriers = (0...count).map { broken[$0] || prepared.boundaries[$0] }
         for i in 0..<count {
             if broken[i] || prepared.starts[i] {
                 space()
@@ -1560,26 +1742,25 @@ public struct TabStrip<State> {
             }
             space()
             let item = buildTab(i)
-            let baseLo = item.isPinned ? 0 : pinnedCount
-            let baseHi = item.isPinned ? pinnedCount : count
-            // A single-tab drag stops at breaks and group boundaries: tabs inside a group stay
-            // inside their group, and ungrouped tabs stay outside groups.
-            let barrier: (Int) -> Bool = { broken[$0] || prepared.boundaries[$0] }
-            let laneLo = (baseLo <= i ? (baseLo...i).reversed().first(where: barrier) : nil) ?? baseLo
-            let laneHi = (i + 1 < baseHi ? ((i + 1)..<baseHi).first(where: barrier) : nil) ?? baseHi
+            let lane = partitionBounds(index: i, count: count, pinned: pinnedCount,
+                                       isPinned: item.isPinned, barriers: barriers)
+            let width: Float? = vertical ? nil : (banded ? measuredWidth(item, kit: k)
+                : (widths?[i] ?? (item.isPinned ? pinnedW : tabW)))
+            let rowDensity = width.map { TabOverflow.densityFor($0 / k.textScale()) } ?? dens
             let owningGroup = prepared.tabGroup[i]
             atChild[i] = stripChildren.count
             let built = buildSingleTab(
                 item: item,
                 index: i,
                 tabBarCount: count,
-                partition: laneLo..<laneHi,
-                pitch: pitches[i],
+                partition: lane,
+                pitch: (contentWidth ? width.map { $0 + effectiveGap } : nil) ?? pitches[i],
+                pitches: pitches,
                 listKey: listKey,
                 viewport: viewport,
-                dens: item.isPinned ? .iconOnly : unpinnedDensity,
+                dens: item.isPinned ? .iconOnly : (density ?? rowDensity),
                 tabH: tabH,
-                computedUnpinnedWidth: tabWidth,
+                computedUnpinnedWidth: width,
                 dragStateValue: workingDrag,
                 elevateDragged: elevateDragged,
                 layered: collectLayer,
@@ -1596,7 +1777,7 @@ public struct TabStrip<State> {
                 }
             }
             stripChildren.append(built.tab)
-            if separatorAfter(i) {
+            if !contentWidth && separatorAfter(i) {
                 // A separator inside a dragged or passed unit moves with it.
                 let sepShift = groupLayout.tabUnit[i].map { workingDrag.unitShift($0, vertical: vertical) } ?? .zero
                 var sep: El<State> = el()
@@ -1604,6 +1785,9 @@ public struct TabStrip<State> {
                     .w(Self.separatorWidth)
                     .h(tabH * 0.55)
                     .bg(k.c.borderMuted)
+                if fittedDividers {
+                    sep = sep.mx(-(effectiveGap + Self.separatorWidth) / 2)
+                }
                 if sepShift != .zero {
                     sep = sep.offset(sepShift.x, sepShift.y).animateLayout(reorderSpringValue)
                 }
@@ -1643,7 +1827,11 @@ public struct TabStrip<State> {
                 .grow(1)
                 .minW(0)
                 .itemsCenter()
+                .h(tabH)
                 .scrollX()
+                .scrollXWheel(wheelScrollX)
+                .scrollFade(.strength(overflowMode.fadeWidth).linear().fullAt(0.1))
+                .scrollMargin(overflowMode.fadeWidth)
                 .child(list)
         } else {
             let list = col()
@@ -1660,7 +1848,9 @@ public struct TabStrip<State> {
                 .grow(1)
                 .minH(0)
                 .scroll()
-                .child(list)
+                .scrollFade(.feather(overflowMode.fadeWidth))
+                .scrollMargin(overflowMode.fadeWidth)
+                .child(list.pb(overflowMode.fadeWidth))
         }
 
         if let viewport {
@@ -1668,11 +1858,15 @@ public struct TabStrip<State> {
         }
 
         if orientation == .horizontal {
+            if showChevrons {
+                track = ScrollOverflow(scrollKey, track).fill(fillColor ?? k.c.layer01).build(k)
+                    .grow(1).shrink(1).minW(0).h(tabH)
+            }
             var strip: El<State> = row()
                 .key(keyId)
                 .wFull()
                 .h(tabH + 6)
-                .px(6)
+                .px(Self.horizontalInset)
                 .gap(4)
                 .itemsCenter()
                 .bg(fillColor ?? k.c.layer01)
@@ -1716,6 +1910,7 @@ public struct TabStrip<State> {
         tabBarCount: Int,
         partition: Range<Int>,
         pitch: Float,
+        pitches: [Float],
         listKey: String,
         viewport: TabAutoScroll.Viewport?,
         dens: TabDensity,
@@ -1760,6 +1955,7 @@ public struct TabStrip<State> {
             isEditing: isEditing,
             kit: k
         )
+        tab = attachTabHelp(tab, item: item, density: dens, width: computedUnpinnedWidth, kit: k)
         if let groupAccent {
             // The owning group's tint along the tab: bottom edge across, leading edge down.
             let bar: El<State> = orientation == .vertical
@@ -1776,6 +1972,7 @@ public struct TabStrip<State> {
                 tabBarCount: tabBarCount,
                 partition: partition,
                 pitch: pitch,
+                pitches: pitches,
                 viewport: viewport,
                 computedUnpinnedWidth: computedUnpinnedWidth,
                 isSelected: isSelected,
@@ -1812,9 +2009,10 @@ public struct TabStrip<State> {
         let defaults = TabWords.default
         switch status {
         case .none: return ""
-        case .spinner: return tabWord(words.busy, default: defaults.busy, label: .working)
-        case .dirty: return tabWord(words.attention, default: defaults.attention, label: .needsAttention)
-        case .dot: return tabWord(words.unread, default: defaults.unread, label: .unread)
+        case .busy, .spinner: return tabWord(words.busy, default: defaults.busy, label: .working)
+        case .attention, .dirty: return tabWord(words.attention, default: defaults.attention, label: .needsAttention)
+        case .failed: return tabWord(words.failed, default: defaults.failed, label: .failed)
+        case .unread, .dot: return tabWord(words.unread, default: defaults.unread, label: .unread)
         case .badge(_, let tone):
             switch tone {
             case .danger: return tabWord(words.failed, default: defaults.failed, label: .failed)
@@ -1822,6 +2020,34 @@ public struct TabStrip<State> {
             case .info, .neutral, .success, .accent: return tabWord(words.unread, default: defaults.unread, label: .unread)
             }
         }
+    }
+
+    private func titleHides(
+        _ item: StripTabItem<State>, density: TabDensity, width: Float?, kit k: Kit
+    ) -> Bool {
+        guard item.editorEl == nil else { return false }
+        if item.isPinned || density == .iconOnly { return true }
+        let hasSlot = (item.isClosable && onCloseFn != nil) || hasStatus(item)
+        guard orientation == .horizontal, density == .compact, hasSlot else { return false }
+        return !intrinsicTabs || width.map { $0 <= Self.leadChrome(k) + trailingRoom(item, kit: k) } == true
+    }
+
+    private func attachTabHelp(
+        _ tab: El<State>, item: StripTabItem<State>, density: TabDensity, width: Float?, kit k: Kit
+    ) -> El<State> {
+        if let help = item.helpText { return help.isEmpty ? tab : tab.help(help) }
+        let detail = item.helpDetailText.flatMap { $0.isEmpty ? nil : $0 }
+        guard autoHelp, item.editorEl == nil, !item.title.isEmpty else {
+            return detail.map { tab.help($0) } ?? tab
+        }
+        if titleHides(item, density: density, width: width, kit: k) {
+            var shown = tab.help(item.title)
+            if let detail { shown = shown.helpRow(detail) }
+            return shown
+        }
+        var path = "\(keyId)-title-wrap-\(item.id)"
+        if item.subtitle?.isEmpty == false { path = "\(keyId)-lines-\(item.id)/" + path }
+        return tab.helpWhenDescendantTruncated(path, item.title, detail)
     }
 
     @inline(never)
@@ -1839,7 +2065,7 @@ public struct TabStrip<State> {
         // A marked tab (its context menu open) keeps the hover wash (`item.marked => c.hover`).
         let bg: Color = (isSelected || isEditing) ? k.c.surfaceRaised : ((isHovered || item.isMarked) ? k.c.surfaceHover : .transparent)
         let statusDesc = Self.statusWords(wordsValue, item.status)
-        let rowH = (orientation == .vertical && item.subtitle != nil) ? TabStripBand.twoLineHeight : tabH
+        let rowH = (orientation == .vertical && item.subtitle != nil) ? k.textSize(TabStripBand.twoLineHeight) : tabH
         var tab: El<State> = row()
             .key("\(keyId)-tab-\(item.id)")
             .role(.tab)
@@ -1850,7 +2076,7 @@ public struct TabStrip<State> {
             .disabled(item.isDisabled)
             .positionInSet(index + 1, size: tabBarCount)
             .h(rowH)
-            .px(item.isPinned ? 8 : 10)
+            .px(intrinsicTabs ? 6 : (item.isPinned ? 8 : 10))
             .gap(6)
             .itemsCenter()
             .rounded(StripTabItem<State>.cornerRadius)
@@ -1868,7 +2094,7 @@ public struct TabStrip<State> {
             // Every horizontal tab has a fixed width (`width: Some(tab_w)`): the strip's share, else
             // the overflow's `max_width`, so the band's pitches are what it draws.
             if item.isPinned {
-                tab = tab.w(effectiveOverflow.pinnedTabWidth).center()
+                tab = tab.w(computedUnpinnedWidth ?? effectiveOverflow.pinnedTabWidth).center()
             } else {
                 tab = tab.w(computedUnpinnedWidth ?? Self.defaultTabWidth(effectiveOverflow))
             }
@@ -1885,6 +2111,13 @@ public struct TabStrip<State> {
             )
         }
 
+        if item.pulseSequence > 0 && !isSelected {
+            let beats = [Beat(at: 0, opacity: 0), Beat(at: 0.18, opacity: 1, easing: .easeOut),
+                         Beat(at: 0.9, opacity: 0, easing: .easeOut)]
+            tab = tab.child(el().key("pulse-\(item.pulseSequence)").pin(top: 0, right: 0, bottom: 0, left: 0)
+                .rounded(6).border(1, k.c.borderStrong).sequence(MotionSequence(frames: beats))
+                .motionIntent(.pulse).a11yHidden())
+        }
         if item.isPulsing {
             tab = tab.border(1.5, k.c.borderFocus)
         } else if isSelected {
@@ -1900,18 +2133,19 @@ public struct TabStrip<State> {
         isSelected: Bool,
         kit k: Kit
     ) -> El<State>? {
+        let side = k.textSize(16)
         if let avatar = item.avatarEl {
             return row().key("\(keyId)-avatar-\(item.id)")
-                .size(16, 16)
+                .size(side, side)
                 .center()
                 .a11yHidden()
                 .child(avatar)
         }
         if let svg = item.iconSvg {
-            return el().w(StripTabItem<State>.iconSlot).h(tabH).center().a11yHidden()
-                .child(Rune.icon(svg, size: 14).color(isSelected ? k.c.iconBase : k.c.iconMuted))
+            return el().w(intrinsicTabs ? side : k.iconSlot(.small, 20)).h(tabH).center().a11yHidden()
+                .child(Rune.icon(svg, size: k.textSize(14)).color(isSelected ? k.c.iconBase : k.c.iconMuted))
         }
-        return nil
+        return intrinsicTabs ? el().size(side, side).a11yHidden() : nil
     }
 
     @inline(never)
@@ -1920,6 +2154,7 @@ public struct TabStrip<State> {
         dens: TabDensity,
         isSelected: Bool,
         iconOnly: Bool,
+        width: Float?,
         fg: Color,
         kit k: Kit
     ) -> El<State>? {
@@ -1931,14 +2166,16 @@ public struct TabStrip<State> {
         }
         guard !iconOnly else { return nil }
         // `text-[13px] font-medium` with zero tracking so long titles match OpenCode (`tab-nav.tsx`).
-        var titleFont = k.ty.uiCompact
-        titleFont.weight = k.ty.uiMedium.weight
-        titleFont.letterSpacing = 0.0
+        let titleFont = Self.titleFont(k)
 
-        let fade = StripTabItem<State>.titleFade
-        let emphasized = isSelected || item.isMarked
-        let compact = (orientation == .horizontal) && (dens == .compact)
+        let fade = k.textSize(StripTabItem<State>.titleFade)
+        let emphasized = isSelected || item.isMarked || hasStatus(item)
+        let compact = titleHides(item, density: dens, width: width, kit: k)
+        // The strip owns the trailing edge. Isolate the title text so its
+        // first strong character cannot move the fade over the leading icon.
+        let titleBytes = 0..<item.title.utf8.count
         let label: El<State> = text(item.title)
+            .isolate(titleBytes, .auto)
             .key("\(keyId)-title-\(item.id)")
             .font(titleFont)
             .color(fg)
@@ -1955,21 +2192,24 @@ public struct TabStrip<State> {
                 .minW(0)
                 .a11yHidden()
                 .child(label.truncateFadeWidth(0.0).opacity(0.0))
+        } else if intrinsicTabs {
+            let rest = label.truncateFadeWidth(fade / max(1, titleFont.size))
+            titleRow = row().key("\(keyId)-title-wrap-\(item.id)")
+                .grow(1).shrink().minW(0)
+                .mr(compact ? 4 : trailingRoom(item, kit: k))
+                .a11yHidden().child(compact ? rest.groupOpacity(1, 0) : rest)
         } else if emphasized {
-            // Unconditional 16pt linear fade at the title's own logical end (`tab.rs:title`, #1324).
             titleRow = row()
                 .key("\(keyId)-title-wrap-\(item.id)")
                 .grow(1)
                 .shrink()
                 .minW(0)
                 .a11yHidden()
-                .dir(.auto)
-                .clipFadeLinear(left: 0, top: 0, right: fade, bottom: 0)
+                .clipFadeXLinear(0, fade)
                 .child(label.truncateFadeWidth(0.0))
         } else {
             let restFade = fade / max(1.0, titleFont.size)
             let restLabel = label
-                .dir(.auto)
                 .truncateFadeWidth(restFade)
                 .groupOpacity(1.0, 0.0)
             if compact {
@@ -1988,6 +2228,7 @@ public struct TabStrip<State> {
                     .minW(0)
                     .child(restLabel)
                 let hoveredLabel: El<State> = text(item.title)
+                    .isolate(titleBytes, .auto)
                     .key("\(keyId)-title-hovered-label-\(item.id)")
                     .font(titleFont)
                     .color(fg)
@@ -1998,8 +2239,7 @@ public struct TabStrip<State> {
                 let hovered: El<State> = row()
                     .key("\(keyId)-title-hovered-\(item.id)")
                     .pin(top: 0, right: 0, bottom: 0, left: 0)
-                    .dir(.auto)
-                    .clipFadeLinear(left: 0, top: 0, right: fade, bottom: 0)
+                    .clipFadeXLinear(0, fade)
                     .groupOpacity(0.0, 1.0)
                     .child(hoveredLabel)
                 titleRow = row()
@@ -2014,9 +2254,12 @@ public struct TabStrip<State> {
         }
 
         if let sub = item.subtitle, !sub.isEmpty {
-            return col().grow(1).minW(0).a11yHidden()
-                .child(titleRow)
-                .child(text(sub).font(k.ty.small).color(k.c.textFaint).ellipsis())
+            var subtitle: El<State> = text(sub).key("subtitle").font(k.ty.small)
+                .isolate(0..<sub.utf8.count, .auto)
+                .color(k.c.textFaint).truncateFadeWidth(fade / max(1, k.ty.small.size))
+            if autoHelp && item.helpText == nil { subtitle = subtitle.helpWhenTruncated(sub) }
+            return col().key("\(keyId)-lines-\(item.id)").grow(1).minW(0).a11yHidden()
+                .child(titleRow).child(subtitle)
         }
         return titleRow
     }
@@ -2029,14 +2272,19 @@ public struct TabStrip<State> {
                 return k.badge(badgeText, tone: .neutral).key("\(keyId)-status-\(item.id)").a11yHidden()
             }
             return nil
+        case .attention, .unread, .failed:
+            let tint = item.status == .attention ? k.c.warning.fg
+                : (item.status == .failed ? k.c.danger.fg : k.c.textAccent)
+            return el().key("\(keyId)-status-\(item.id)").size(7, 7).rounded(3.5).bg(tint).a11yHidden()
         case .dirty:
             return el().key("\(keyId)-status-\(item.id)").w(StripTabItem<State>.dotSize).h(StripTabItem<State>.dotSize).rounded(3.5).bg(k.c.textAccent).a11yHidden()
         case .dot(let col):
             return el().key("\(keyId)-status-\(item.id)").w(StripTabItem<State>.dotSize).h(StripTabItem<State>.dotSize).rounded(3.5).bg(col).a11yHidden()
         case .badge(let label, let tone):
             return k.badge(label, tone: tone).key("\(keyId)-status-\(item.id)").a11yHidden()
-        case .spinner:
-            return (busyIndicatorFn?(k) ?? k.radarSpinner(key: "\(keyId)-spin-\(item.id)", size: 12)).a11yHidden()
+        case .busy, .spinner:
+            return (busyIndicatorFn?(k) ?? Spinner<State>().size(12)
+                .essential(essentialBusyMotion).build(k, key: "\(keyId)-spin-\(item.id)")).a11yHidden()
         }
     }
 
@@ -2060,17 +2308,48 @@ public struct TabStrip<State> {
         if let leading = buildTabLeadingAccessory(item: item, tabH: tabH, isSelected: isSelected, kit: k) {
             tab = tab.child(leading)
         }
-        if let mid = buildTabTitleOrEditor(item: item, dens: dens, isSelected: isSelected, iconOnly: iconOnly, fg: fg, kit: k) {
+        if let mid = buildTabTitleOrEditor(item: item, dens: dens, isSelected: isSelected, iconOnly: iconOnly, width: computedUnpinnedWidth, fg: fg, kit: k) {
             tab = tab.child(mid)
         }
+        let side = k.iconSlot(.small, 20)
         if let statusMark = buildTabStatusMark(item: item, kit: k) {
-            tab = tab.child(statusMark)
+            if intrinsicTabs && !iconOnly {
+                let status: El<State> = row().key("status").size(side, side).center()
+                    .pin(top: (tabH - side) / 2, right: 4 + (touch ? side : 0))
+                    .a11yHidden().child(statusMark)
+                tab = tab.child(closable && !touch ? status.groupOpacity(1, 0) : status)
+            } else {
+                tab = tab.child(statusMark)
+            }
         }
         if closable, let onCloseFn {
-            let closeLock = (orientation == .horizontal) ? computedUnpinnedWidth : nil
+            if closeTabStopValue {
+                // The Swift opt-in also exposes the close control to arrows.
+                // Nested buttons are independent stops in a roving group.
+                let origin = "\(keyId)-tab-\(item.id)"
+                let target = "\(keyId)-close-\(item.id)"
+                let vertical = orientation == .vertical
+                tab = tab.chainOnKey { _, event, tx in
+                    guard event.mods == .none else { return false }
+                    let next: Key = vertical ? .arrowDown : (tx.keyDirection() == .rtl ? .arrowLeft : .arrowRight)
+                    let previous: Key = vertical ? .arrowUp : (tx.keyDirection() == .rtl ? .arrowRight : .arrowLeft)
+                    if tx.focused() == origin, event.key == next {
+                        tx.focus(target, ring: true)
+                        return true
+                    }
+                    if tx.focused() == target, event.key == previous {
+                        tx.focus(origin, ring: true)
+                        return true
+                    }
+                    return false
+                }
+            }
+            let closeLock = (orientation == .horizontal && !intrinsicTabs) ? computedUnpinnedWidth : nil
             let close = buildTabCloseButton(item: item, touch: touch, closeLock: closeLock, onCloseFn: onCloseFn, kit: k)
             if iconOnly {
                 tab = tab.child(el().pin(top: 0, right: 0, bottom: 0, left: 0).center().child(close))
+            } else if intrinsicTabs {
+                tab = tab.child(close.pin(top: (tabH - side) / 2, right: 4).size(side, side))
             } else {
                 tab = tab.child(close)
             }
@@ -2102,7 +2381,7 @@ public struct TabStrip<State> {
             onCloseFn(&s, idCopy, &tx)
         }
         if !closeTabStopValue {
-            closeBtn = closeBtn.focusable(false)
+            closeBtn = closeBtn.focusable(false).noFocusRing()
         }
         if !touch {
             closeBtn = closeBtn.groupOpacity(0.0, 1.0)
@@ -2118,6 +2397,7 @@ public struct TabStrip<State> {
         tabBarCount: Int,
         partition: Range<Int>,
         pitch: Float,
+        pitches: [Float],
         viewport: TabAutoScroll.Viewport?,
         computedUnpinnedWidth: Float?,
         isSelected: Bool,
@@ -2134,7 +2414,7 @@ public struct TabStrip<State> {
         tab = tab.focusable()
 
         if item.isClosable && !item.isPinned, let onCloseFn {
-            let closeLock = (orientation == .horizontal) ? computedUnpinnedWidth : nil
+            let closeLock = (orientation == .horizontal && !intrinsicTabs) ? computedUnpinnedWidth : nil
             tab = tab.onMiddlePress { s, tx in
                 if let dragUpdate, let closeLock, closeLock > 0 {
                     dragUpdate(&s) { $0.lockWidthForClose(closeLock) }
@@ -2194,6 +2474,9 @@ public struct TabStrip<State> {
             }
         }
 
+        if item.isDragOut {
+            return selectEarly && onSelectFn != nil ? tab.pressOnDown() : tab
+        }
         if let dragUpdate {
             tab = tab.onPointerDown { s, press, tx in
                 guard press.button == .primary else { return }
@@ -2263,7 +2546,11 @@ public struct TabStrip<State> {
                         } else {
                             tx.animated()
                         }
-                        if let reorder { onReorder?(&s, reorder, &tx) }
+                        if let reorder {
+                            dragUpdate(&s) { $0.dropping = reorder }
+                            onReorder?(&s, reorder, &tx)
+                            dragUpdate(&s) { $0.dropping = nil }
+                        }
                         if torn {
                             onTear?(&s, TabTearOut(
                                 id: idCopy,
@@ -2297,6 +2584,7 @@ public struct TabStrip<State> {
                         outcome = d.follow(
                             to: drag.window,
                             orientation: orientation,
+                            pitches: pitches,
                             tabSize: pitch,
                             count: tabBarCount,
                             tearOut: tearSpec,
@@ -2372,7 +2660,7 @@ public struct TabStrip<State> {
             // Lifted with its group: the header's travel, or the group's tear-out offset.
             let shift = dragStateValue.unitShift(unit, vertical: vertical)
             if groupTorn {
-                let tabHeight: Float = (vertical && item.subtitle != nil) ? TabStripBand.twoLineHeight : tabH
+                let tabHeight: Float = (vertical && item.subtitle != nil) ? k.textSize(TabStripBand.twoLineHeight) : tabH
                 if dragStateValue.handedOff {
                     tab = tab.opacity(0.0).opacityMotion(Anim<Float>.instant).motionIntent(.cut)
                 } else if layered, let pill = pillSnapshot {
@@ -2390,7 +2678,7 @@ public struct TabStrip<State> {
                 }
             }
         } else if isTorn || isHandedOff {
-            let tabHeight: Float = (vertical && item.subtitle != nil) ? TabStripBand.twoLineHeight : tabH
+            let tabHeight: Float = (vertical && item.subtitle != nil) ? k.textSize(TabStripBand.twoLineHeight) : tabH
             if isTorn && layered && !isHandedOff, let pill = pillSnapshot {
                 let w = computedUnpinnedWidth ?? dragStateValue.liftedRect?.width ?? 224.0
                 let floatEl: El<State> = el()

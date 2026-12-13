@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -150,13 +151,16 @@ enum FlowchartParser {
                 f.edges[i].onCluster.1 = inside(from, r.sg) ? nil : r.sg
             }
         }
-        var keep: [FlowchartNode] = []
+        var removed = [Bool](repeating: false, count: f.nodes.count)
+        for i in redirects.keys { removed[i] = true }
         var remap = Array(repeating: 0, count: f.nodes.count)
-        for i in 0..<f.nodes.count where redirects[i] == nil {
-            remap[i] = keep.count
-            keep.append(f.nodes[i])
+        var kept = 0
+        for i in f.nodes.indices where !removed[i] {
+            remap[i] = kept
+            if kept != i { f.nodes[kept] = f.nodes[i] }
+            kept += 1
         }
-        f.nodes = keep
+        f.nodes.removeSubrange(kept...)
         for i in 0..<f.edges.count {
             f.edges[i].from = remap[f.edges[i].from]
             f.edges[i].to = remap[f.edges[i].to]
@@ -495,7 +499,8 @@ enum FlowchartParser {
             let v = part[part.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             switch k {
             case "shape":
-                let name = v.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()
+                let raw = v.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                let name = raw.utf8.contains { $0 >= 65 && $0 <= 90 } ? raw.lowercased() : raw
                 kind = NodeShape.named(name) ?? .rect
             case "label":
                 label = cleanQuoted(v)
@@ -704,3 +709,4 @@ enum FlowchartParser {
         return FlowchartLink(id: id, line: line, start: start, end: end, minlen: minlen, label: label)
     }
 }
+#endif

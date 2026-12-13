@@ -50,29 +50,20 @@ struct DesktopMenuSnapshot: Sendable {
 
 struct DesktopMenuSection: Sendable {
     let title: String
+    let accessKey: Character?
     let items: [DesktopMenuEntry]
 
     fileprivate init<State>(title: String, items: [NativeMenuItem<State>]) {
         self.title = title
-        var order: [Int] = []
-        var anchors: [String: Int] = [:]
-        for (offset, item) in items.enumerated() {
-            if let after = item.afterId, let anchor = anchors[after], let index = order.firstIndex(of: anchor) {
-                order.insert(offset, at: index + 1)
-                // Subsequent siblings follow this item, including separators without a unique ID.
-                anchors[after] = offset
-            } else {
-                order.append(offset)
-            }
-            if !item.isSeparator { anchors[item.id] = offset }
-        }
-        self.items = order.map { DesktopMenuEntry(items[$0]) }
+        self.accessKey = items.lazy.compactMap { $0.menuAccessKeyChar }.first
+        self.items = NativeMenuValidator.orderEntries(items).map(DesktopMenuEntry.init)
     }
 }
 
 struct DesktopMenuEntry: Sendable {
     let id: String
     let title: String
+    let accessKey: Character?
     let isSeparator: Bool
     let isAlternate: Bool
     let checked: Bool
@@ -84,12 +75,13 @@ struct DesktopMenuEntry: Sendable {
     fileprivate init<State>(_ item: NativeMenuItem<State>) {
         id = item.id
         title = item.title
+        accessKey = item.accessKeyChar
         isSeparator = item.isSeparator
         isAlternate = item.isAlternate
         checked = item.checked
         enabled = item.enabled
         keysFirst = item.keysFirst
         accelerator = (item.isSeparator || item.submenuItems != nil) ? nil : item.keyEquivalent.flatMap(Chord.init(parsing:))
-        submenu = item.submenuItems.map { $0.map(DesktopMenuEntry.init) }
+        submenu = item.submenuItems.map { NativeMenuValidator.orderEntries($0).map(DesktopMenuEntry.init) }
     }
 }

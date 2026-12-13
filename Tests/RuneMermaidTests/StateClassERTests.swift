@@ -279,3 +279,31 @@ struct StateClassERTests {
         }
     }
 }
+
+extension StateClassERTests {
+    @Test func aNoteReservesItsEntireItemBudgetBeforeInsertingAnyNodes() {
+        var existing = StateParser(maxItems: 2)
+        let inserted = existing.readStatement("A")
+        #expect(inserted)
+        let attached = existing.readStatement("note right of A: atomic")
+        #expect(!attached)
+        #expect(existing.diagram.nodes.map(\.id) == ["A"])
+        #expect(existing.diagram.notes.isEmpty && existing.diagram.edges.isEmpty)
+        guard case .itemLimit(limit: 2, kind: _) = existing.limit() else {
+            Issue.record("Missing item limit for the connecting edge")
+            return
+        }
+
+        var unseen = StateParser(maxItems: 2)
+        let created = unseen.readStatement("note left of B: atomic")
+        #expect(!created)
+        #expect(unseen.diagram.nodes.isEmpty && unseen.diagram.notes.isEmpty && unseen.diagram.edges.isEmpty)
+
+        var fits = StateParser(maxItems: 3)
+        let accepted = fits.readStatement("note left of B: ok")
+        #expect(accepted)
+        #expect(fits.diagram.nodes.count == 2)
+        #expect(fits.diagram.edges.count == 1)
+        #expect(fits.diagram.notes.first?.text == "ok")
+    }
+}

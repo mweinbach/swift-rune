@@ -23,8 +23,9 @@ extension Runtime {
     /// Turns synthesized trackpad rubber-band and release momentum on or off for this runtime
     /// (`Runtime::set_trackpad_momentum`).
     public func setTrackpadMomentum(_ on: Bool) {
+        let was = trackpadMomentum
         slice2State.trackpadMomentum = on
-        if !on { cancelTrackpadPanClamped() }
+        if !on && was { cancelTrackpadPanClamped() }
     }
 
     /// The trackpad pan machine's phase (`ScrollTables::trackpad_state`).
@@ -47,6 +48,10 @@ extension Runtime {
         applyTrackpadEffects(TrackpadMomentum.step(&slice2State.trackpad, .lost), now: nowClock())
     }
 
+    internal var hasActiveTrackpadScroll: Bool {
+        trackpadState != .idle || slice2State.touchScroll != nil
+    }
+
     /// Cancels an active trackpad pan cleanly (clamping any overscroll back into bounds) when
     /// reduced motion turns on or a conflicting scroll takes over.
     internal func cancelTrackpadPanClamped() {
@@ -54,7 +59,10 @@ extension Runtime {
             slice2State.trackpad = .idle
             interruptScrollCoast((id, horizontal))
         } else if case .armed = slice2State.trackpad {
-            applyTrackpadEffects(TrackpadMomentum.step(&slice2State.trackpad, .lost), now: nowClock())
+            slice2State.trackpad = .idle
+            if let touch = slice2State.touchScroll { interruptScrollCoast((touch.id, touch.horizontal)) }
+        } else if let touch = slice2State.touchScroll, touch.coasting {
+            interruptScrollCoast((touch.id, touch.horizontal))
         }
     }
 
@@ -79,12 +87,21 @@ extension Runtime {
                 }
                 if inBounds { trackpadForgetOverscroll(path: path, horizontal: current.horizontal) }
             }
-            if inBounds { slice2State.touchScroll = nil }
+            if inBounds {
+                slice2State.touchScroll = nil
+                pixelSnapGlides.settleRigid(current.id)
+            }
             return
         }
         if current.id == id && current.horizontal == horizontal {
             if let path = trackpadViewportPath(id) {
                 trackpadClampAndHalt(path: path, horizontal: horizontal)
+            }
+            if trackpadStopsDead || !trackpadMomentum {
+                if horizontal { pixelSnapGlides.snapRigidX(id) }
+                else { pixelSnapGlides.snapRigidY(id) }
+            } else {
+                pixelSnapGlides.settleRigid(id)
             }
             slice2State.touchScroll = nil
         }
@@ -124,15 +141,10 @@ extension Runtime {
             cancelTrackpadPanClamped()
             return false
         }
-        inputMachines.wheelLock.syncGesture(gesture)
-        let horizontal: Bool
-        if let locked = inputMachines.wheelLock.keepsAxis(gesture, dx: dx, dy: dy, phased: phased) {
-            horizontal = locked
-        } else {
-            let across: String? = abs(dx) > abs(dy) ? scrollContainerAt(at: point, axis: .horizontal) : nil
-            horizontal = inputMachines.wheelLock.repick(gesture, acrossPath: across)
-        }
-        trackpadPanDelta(gesture: gesture, x: point.x, y: point.y, dx: dx, dy: dy, horizontal: horizontal, start: start, now: now)
+        guard let pick = pickWheelAxis(gesture: gesture, dx: dx, dy: dy, event: ev, phased: phased,
+                                       rubberBand: true, at: point, start: start, now: now) else { return true }
+        trackpadPanDelta(gesture: gesture, x: point.x, y: point.y, dx: pick.dx, dy: pick.dy,
+                         horizontal: pick.horizontal, start: start, now: now)
         return true
     }
 
@@ -146,7 +158,7 @@ extension Runtime {
         let livePath: (String, Bool) -> Bool = { path, h in
             guard let i = self.nodeByPath[path] else { return false }
             let n = self.flatNodes[i]
-            return !n.effectiveInert && !self.subtreeExiting(i)
+            return !n.effectiveInert && self.hoverAllowed(i) && !self.subtreeExiting(i)
                 && n.el.layout.scrollAxes.contains(h ? .horizontal : .vertical)
         }
         let latchedPan: String? = slice2State.trackpad.panning.flatMap { pan in
@@ -160,7 +172,7 @@ extension Runtime {
         } else if horizontal {
             var latched: String? = nil
             if case .horizontal(let p)? = inputMachines.wheelLock.ownerOf(gesture), livePath(p, true) { latched = p }
-            guard let picked = latched ?? scrollContainerAt(at: point, axis: .horizontal) else { return }
+            guard let picked = latched ?? scrollContainerAt(at: point, axis: .horizontal, start: start) else { return }
             (path, held) = (picked, latched != nil)
         } else {
             let heldPath = inputMachines.wheelLock.verticalTarget(at: now, x: x, y: y, dy: dy).flatMap { livePath($0, false) ? $0 : nil }
@@ -168,7 +180,7 @@ extension Runtime {
                 (path, held) = (heldPath, true)
             } else if let i = verticalWheelTarget(dy: dy, at: point, start: start) {
                 (path, held) = (flatNodes[i].path, false)
-            } else if let innermost = scrollContainerAt(at: point, axis: .vertical) {
+            } else if let innermost = scrollContainerAt(at: point, axis: .vertical, start: start) {
                 // When already at an end and no outer ancestor has room, pick the innermost
                 // scrollable viewport so pulling past the top or bottom rubber-bands cleanly.
                 (path, held) = (innermost, false)
@@ -179,8 +191,18 @@ extension Runtime {
         }
         guard let idx = nodeByPath[path] else { return }
         let id = flatNodes[idx].nodeId
+        let before = hasActiveRetainedLayers ? preciseScrollOffset(path: path) : nil
         let effects = TrackpadMomentum.step(&slice2State.trackpad, .delta(id: id, horizontal: horizontal, delta: delta, now: now))
         applyTrackpadEffects(effects, now: now)
+        if let before, let limit = scrollMaxExtents[path] {
+            let cur = preciseScrollOffset(path: path)
+            if cur.x >= 0, cur.x <= Double(limit.x), cur.y >= 0,
+               cur.y <= (wideScrollLayouts[path]?.maximum ?? Double(limit.y)) {
+                let residual = horizontal ? Vec2(-dx, 0) : Vec2(0, -dy)
+                routeWheelToRetainedPose(id, newOffset: Vec2(Float(cur.x), Float(cur.y)), residualDelta: residual,
+                                         moved: abs(cur.x - before.x) > 1e-6 || abs(cur.y - before.y) > 1e-6)
+            } else { noteWheelRejectedForPose(.outsidePaintedCoverage) }
+        }
         if horizontal {
             logEvent(String(format: "trackpad-x %.1f", dx))
         } else {
@@ -220,25 +242,28 @@ extension Runtime {
             slice2State.touchScroll = nil
             return
         }
-        let cur = scrollOffsets[path] ?? .zero
-        let maxExt = scrollMaxExtents[path] ?? .zero
+        if !horizontal { foldScrollSlack(path: path) }
+        let cur = preciseScrollOffset(path: path)
+        let maxExt = preciseScrollMax(path: path)
         let origin: Double
         if horizontal {
             slice2State.scrollHorizontalVelocities[path] = 0
-            origin = TrackpadMomentum.invRubberBand(Double(cur.x), max: Double(maxExt.x))
+            origin = TrackpadMomentum.invRubberBand(cur.x, max: maxExt.x)
         } else {
             updateScrollMode(forPath: path, event: .halt)
-            origin = TrackpadMomentum.invRubberBand(Double(cur.y), max: Double(maxExt.y))
+            origin = TrackpadMomentum.invRubberBand(cur.y, max: maxExt.y)
         }
         slice2State.touchScroll = .held(id: id, origin: origin, horizontal: horizontal)
+        rememberTouchBounds()
     }
 
     private func trackpadReleaseCatch() {
         guard case .held(let id, _, let horizontal)? = slice2State.touchScroll else { return }
         let path = trackpadViewportPath(id)
         let overscrolled = path.map { trackpadOverscrolled(path: $0, horizontal: horizontal) } ?? false
-        if overscrolled && !trackpadStopsDead {
+        if overscrolled, !trackpadStopsDead, let path, allowsRubberBand(path: path, horizontal: horizontal) {
             slice2State.touchScroll = .coasting(id: id, horizontal: horizontal)
+            slice2State.touchCoastOrigin = .trackpad
         } else {
             if let path { trackpadClampAndHalt(path: path, horizontal: horizontal) }
             slice2State.touchScroll = nil
@@ -254,19 +279,21 @@ extension Runtime {
             slice2State.touchScroll = nil
             return
         }
-        let cur = scrollOffsets[path] ?? .zero
-        let maxExt = scrollMaxExtents[path] ?? .zero
+        if !horizontal { foldScrollSlack(path: path) }
+        let cur = preciseScrollOffset(path: path)
+        let maxExt = preciseScrollMax(path: path)
         let origin: Double
         if horizontal {
             slice2State.scrollHorizontalVelocities[path] = 0
-            origin = TrackpadMomentum.invRubberBand(Double(cur.x), max: Double(maxExt.x))
+            origin = TrackpadMomentum.invRubberBand(cur.x, max: maxExt.x)
         } else {
             slice2State.scrollModes[path] = (slice2State.scrollModes[path] ?? .default).toRest()
-            origin = TrackpadMomentum.invRubberBand(Double(cur.y), max: Double(maxExt.y))
+            origin = TrackpadMomentum.invRubberBand(cur.y, max: maxExt.y)
         }
         // The wheel's own ease on this axis gives way to the hand.
         cancelWheelGlides(for: path, vertical: !horizontal, horizontal: horizontal)
         slice2State.touchScroll = .dragging(id: id, origin: origin, horizontal: horizontal)
+        rememberTouchBounds()
     }
 
     private func trackpadEndPan(id: NodeId, horizontal: Bool, velocity: Float, now: Double) {
@@ -283,8 +310,8 @@ extension Runtime {
                 } else {
                     // `st.land(stick)`: a stick-to-bottom viewport left at its end follows it again.
                     let stick = nodeByPath[path].map { flatNodes[$0].el.layout.stickBottom } ?? false
-                    let limit = scrollMaxExtents[path]?.y ?? 0
-                    let pinned = stick && (scrollOffsets[path]?.y ?? 0) >= limit - 0.5
+                    let limit = preciseScrollMax(path: path).y
+                    let pinned = stick && preciseScrollOffset(path: path).y >= limit - 0.5
                     updateScrollMode(forPath: path, event: pinned ? .pin : .rest)
                     if pinned { wasPinnedToBottom.insert(path) } else { wasPinnedToBottom.remove(path) }
                 }
@@ -295,7 +322,9 @@ extension Runtime {
             }
             return
         }
-        applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: id, velocity: velocity)), at: now)
+        let effects = TouchScrollMachine.step(&slice2State.touchScroll, .up(id: id, velocity: velocity))
+        if slice2State.touchScroll?.coasting == true { slice2State.touchCoastOrigin = .trackpad }
+        applyTouchEffects(effects, at: now)
     }
 
     // MARK: Helpers
@@ -306,8 +335,8 @@ extension Runtime {
     }
 
     private func trackpadOverscrolled(path: String, horizontal: Bool) -> Bool {
-        let cur = scrollOffsets[path] ?? .zero
-        let maxExt = scrollMaxExtents[path] ?? .zero
+        let cur = preciseScrollOffset(path: path)
+        let maxExt = preciseScrollMax(path: path)
         return horizontal ? (cur.x < 0 || cur.x > maxExt.x) : (cur.y < 0 || cur.y > maxExt.y)
     }
 
@@ -323,8 +352,8 @@ extension Runtime {
     /// Clamps the axis back into bounds and puts its motion at rest (`offset.clamp(0, max)` +
     /// `st.halt()` / `XMotion::Rest`).
     private func trackpadClampAndHalt(path: String, horizontal: Bool) {
-        let maxExt = scrollMaxExtents[path] ?? .zero
-        let before = scrollOffsets[path] ?? .zero
+        let maxExt = preciseScrollMax(path: path)
+        let before = preciseScrollOffset(path: path)
         var cur = before
         if horizontal {
             cur.x = min(max(cur.x, 0), max(0, maxExt.x))
@@ -335,8 +364,7 @@ extension Runtime {
         }
         trackpadForgetOverscroll(path: path, horizontal: horizontal)
         guard cur != before else { return }
-        scrollOffsets[path] = cur
-        scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: cur)
+        storePreciseScrollOffset(cur, path: path)
         scrollMovedSinceLastFrame = true
         updateScrollPositions(at: nowClock())
     }

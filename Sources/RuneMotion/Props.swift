@@ -164,6 +164,14 @@ public enum PropClass: Sendable, Hashable, Codable {
         return (pos, pos * 10.0)
     }
 
+    public func reducePreservingEasing(_ curve: Curve) -> Curve {
+        if !curve.isInstant, self == .opacity || self == .presence,
+           case let .tween(duration, easing) = curve, easing.isMonotonicUnit {
+            return .tween(duration: min(duration, Curve.REDUCED_FADE.logicalDuration), easing: easing)
+        }
+        return forReducedMotion(curve)
+    }
+
     /// Maps an authored curve when `reducedMotion` is enabled: instant and zero-duration curves
     /// stay instant; spatial/scale/rotation/shape/blur cut instantly; opacity/color/presence take
     /// a short fade (capped at `REDUCED_FADE`, never lengthened); direct gesture/scroll flings
@@ -243,6 +251,13 @@ public enum Props {
     public static let TRANSFORM = Prop<Transform2D>(id: PropId(20), propClass: .spatial, name: "transform")
     public static let BORDER_BOTTOM = Prop<MotionColor>(id: PropId(21), propClass: .color, name: "borderBottom")
     public static let ICON_TURN = Prop<Float>(id: PropId(22), propClass: .rotation, name: "iconTurn")
+    /// Non-spatial presence (opacity and blur). 12 is the existing Swift border property.
+    public static let PRESENCE_OPACITY = Prop<Float>(id: PropId(23), propClass: .presence, name: "presenceOpacity")
+    /// Y-axis projection in radians, matching the runtime custom property.
+    public static let ROTATE_Y = Prop<Float>(id: PropId(107), propClass: .rotation, name: "rotateY")
+    public static let CONIC_ANGLE = Prop<Float>(id: PropId(110), propClass: .rotation, name: "conicAngle")
+    public static let DASH_PHASE = Prop<Float>(id: PropId(111), propClass: .spatial, name: "dashPhase")
+    public static let ROTATE_X = Prop<Float>(id: PropId(112), propClass: .rotation, name: "rotateX")
     public static let GROUP_REST = Prop<Float>(id: PropId(94), propClass: .opacity, name: "groupRest")
     public static let PRESS_SCALE = Prop<Float>(id: PropId(96), propClass: .scale, name: "pressScale")
     public static let GROUP_LIT = Prop<Float>(id: PropId(97), propClass: .opacity, name: "groupLit")

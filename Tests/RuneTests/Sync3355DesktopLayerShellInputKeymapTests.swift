@@ -37,7 +37,7 @@ import Testing
         // Different payload with the exact same byte length must still invalidate the cache.
         let dePayload = "xkb_keymap { layout = de; };"
         #expect(usPayload.utf8.count == dePayload.utf8.count)
-        weak var firstWeak = first
+        weak let firstWeak = first
         first = nil
         second = nil
         #expect(firstWeak != nil, "cache retains the active keymap while idle")
@@ -89,7 +89,7 @@ import Testing
         #expect(compiles == 2)
 
         // Explicit clear drops the entry so the next request compiles again.
-        weak var weakFirst = first
+        weak let weakFirst = first
         first = nil
         afterFail = nil
         cache.clear()

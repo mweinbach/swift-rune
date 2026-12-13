@@ -59,9 +59,9 @@ public enum LayerShellPinch {
         switch event {
         case .begin:
             if case .active(_, let rotated) = state {
-                effects.push(.pinch(delta: 0, phase: .ended))
+                effects.push(.pinch(delta: 0, phase: .cancelled))
                 if rotated {
-                    effects.push(.rotate(degrees: 0, phase: .ended))
+                    effects.push(.rotate(degrees: 0, phase: .cancelled))
                 }
             }
             state = .active(prevScale: 1.0, rotated: false)
@@ -85,9 +85,10 @@ public enum LayerShellPinch {
         case .end, .reset:
             guard case .active(_, let rotated) = state else { return effects }
             state = .idle
-            effects.push(.pinch(delta: 0, phase: .ended))
+            let phase: GesturePhase = event == .end(cancelled: false) ? .ended : .cancelled
+            effects.push(.pinch(delta: 0, phase: phase))
             if rotated {
-                effects.push(.rotate(degrees: 0, phase: .ended))
+                effects.push(.rotate(degrees: 0, phase: phase))
             }
         }
         return effects
@@ -121,10 +122,12 @@ public enum LayerShellPinch {
         for effect in effects {
             switch effect {
             case .pinch(let delta, let phase):
-                let ev = MagnifyEvent(delta: Float(delta), phase: phase)
+                let ev = MagnifyEvent(delta: Float(delta), phase: phase == .cancelled ? .ended : phase,
+                                      cancelled: phase == .cancelled)
                 if runtime.magnify(ev, at: windowPos, now: now) { handled = true }
             case .rotate(let degrees, let phase):
-                let ev = RotateEvent(degrees: degrees, phase: phase)
+                let ev = RotateEvent(degrees: degrees, phase: phase == .cancelled ? .ended : phase,
+                                     cancelled: phase == .cancelled)
                 if runtime.rotate(ev, at: windowPos, now: now) { handled = true }
             }
         }

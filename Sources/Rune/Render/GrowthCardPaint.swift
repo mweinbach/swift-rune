@@ -27,10 +27,14 @@ enum GrowthCardPaint {
         return clip && !(overflow && live) && live
     }
 
-    /// `soft_edges::inherit_fade` after 0fe180b4b: a node's own fade on an edge takes over the
-    /// inherited one when it is at least as wide, or when it sits inset from it at all.
-    static func ownFadeTakesOver(own o: Float, inherited w: Float, inset: Float) -> Bool {
-        o > 0 && (inset > 0 || o >= w)
+    /// Keep the inherited ramp until the inner one ends at least as far
+    /// inside without making the active clip boundary brighter. Once the
+    /// clip has passed the inherited ramp there is no competing edge.
+    static func ownFadeTakesOver(own o: Float, inherited w: Float, outerDistance: Float, innerDistance: Float) -> Bool {
+        guard o > 0, o.isFinite else { return false }
+        guard w > 0, w.isFinite, outerDistance < w else { return true }
+        let outer = max(0, outerDistance), inner = max(0, innerDistance)
+        return inner < o && inner * w <= outer * o && o - inner >= w - outer
     }
 }
 

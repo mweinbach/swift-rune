@@ -4,8 +4,12 @@ import Android
 #endif
 
 public enum LayerPoolLimits {
+    #if os(WASI)
+    public static let maxDimension: Int = 3072
+    #else
     public static let maxDimension: Int = 4096
-    public static let spareBudgetBytes: Int = 32 * 1024 * 1024
+    #endif
+    public static let spareBudgetBytes: Int = Int(LayerPolicy.spareBudget)
     public static let restingSpareBudgetBytes: Int = 8 * 1024 * 1024
 }
 
@@ -19,15 +23,33 @@ public struct LayerPlanScope: Sendable, Equatable {
     public var clip: SIMD4<Float>
     public var limit: SIMD4<Float>
     public var fade: SIMD4<UInt32>
+    public var fadeStops: SIMD2<Float>?
     public var opacity: Float
     public var blend: RenderBlend
+    public var blendMode: BlendMode
     public var blur: Float
     public var support: Float
     public var cache: (UInt64, UInt64)?
     public var planned: LayerPlanPlanned
+    /// Rotation scopes retain the old angle/pivot API. Matrix scopes carry
+    /// their complete transform so shear and perspective cannot be inlined.
     public var turn: (Float, SIMD2<Float>)?
+    public var transform: RenderLayerTransform? {
+        get { matrixTransform ?? turn.map { .rotation(angle: $0.0, pivot: $0.1) } }
+        set {
+            if case let .rotation(angle, pivot)? = newValue {
+                turn = (angle, pivot)
+                matrixTransform = nil
+            } else {
+                turn = nil
+                matrixTransform = newValue
+            }
+        }
+    }
+    private var matrixTransform: RenderLayerTransform?
     public var free: Bool
     public var frame: SIMD4<Float>
+    public var inlineCutout: InlineCutout = .none
     public var hole: SIMD4<Float>
     /// The layer runs a custom `El.shader` pass, so it always isolates (`Layer::shader`).
     public var shader: Bool
@@ -41,13 +63,16 @@ public struct LayerPlanScope: Sendable, Equatable {
         clip: SIMD4<Float> = NO_CLIP,
         limit: SIMD4<Float> = NO_CLIP,
         fade: SIMD4<UInt32> = .zero,
+        fadeStops: SIMD2<Float>? = nil,
         opacity: Float = 1.0,
         blend: RenderBlend = .sourceOver,
+        blendMode: BlendMode = .normal,
         blur: Float = 0.0,
         support: Float = 0.0,
         cache: (UInt64, UInt64)? = nil,
         planned: LayerPlanPlanned = .inline,
         turn: (Float, SIMD2<Float>)? = nil,
+        transform: RenderLayerTransform? = nil,
         free: Bool = false,
         frame: SIMD4<Float>? = nil,
         hole: SIMD4<Float> = .zero,
@@ -61,8 +86,10 @@ public struct LayerPlanScope: Sendable, Equatable {
         self.clip = clip
         self.limit = limit
         self.fade = fade
+        self.fadeStops = fadeStops
         self.opacity = opacity
         self.blend = blend
+        self.blendMode = blendMode
         self.blur = blur
         self.support = support
         self.cache = cache
@@ -72,9 +99,11 @@ public struct LayerPlanScope: Sendable, Equatable {
         self.frame = frame ?? edges
         self.hole = hole
         self.shader = shader
+        if let transform { self.transform = transform }
     }
 
     public static func == (lhs: LayerPlanScope, rhs: LayerPlanScope) -> Bool {
+        lhs.inlineCutout == rhs.inlineCutout &&
         lhs.begin == rhs.begin &&
         lhs.end == rhs.end &&
         lhs.parent == rhs.parent &&
@@ -82,16 +111,16 @@ public struct LayerPlanScope: Sendable, Equatable {
         lhs.vis == rhs.vis &&
         lhs.clip == rhs.clip &&
         lhs.limit == rhs.limit &&
-        lhs.fade == rhs.fade &&
+        lhs.fade == rhs.fade && lhs.fadeStops == rhs.fadeStops &&
         lhs.opacity == rhs.opacity &&
         lhs.blend == rhs.blend &&
+        lhs.blendMode == rhs.blendMode &&
         lhs.blur == rhs.blur &&
         lhs.support == rhs.support &&
         lhs.cache?.0 == rhs.cache?.0 &&
         lhs.cache?.1 == rhs.cache?.1 &&
         lhs.planned == rhs.planned &&
-        lhs.turn?.0 == rhs.turn?.0 &&
-        lhs.turn?.1 == rhs.turn?.1 &&
+        lhs.transform == rhs.transform &&
         lhs.free == rhs.free &&
         lhs.frame == rhs.frame &&
         lhs.hole == rhs.hole &&
@@ -146,10 +175,12 @@ public struct LayerHeld: Sendable, Equatable {
         bytes: UInt64? = nil,
         cache: (UInt64, UInt64)? = nil,
         lastUsed: UInt64 = 0,
-        content: SIMD2<Float> = .zero
+        content: SIMD2<Float> = .zero,
+        bpp: UInt64 = LayerPlannerConstants.bpp
     ) {
         self.size = size
-        self.bytes = bytes ?? UInt64(size.x) * UInt64(size.y) * LayerPlannerConstants.bpp
+        let physical = (UInt64(size.x) * UInt64(size.y)).multipliedReportingOverflow(by: bpp)
+        self.bytes = bytes ?? (physical.overflow ? UInt64.max : physical.partialValue)
         self.cache = cache
         self.lastUsed = lastUsed
         self.content = content
@@ -186,6 +217,14 @@ public enum LayerPoolMove: Sendable, Equatable {
     case drop(LayerKept)
 }
 
+/// Operations for renderers that own targets directly. A swap transfers the
+/// target and any attached resources without routing them through the spare pool.
+public enum LayerTargetMove: Sendable, Equatable {
+    case pool(LayerPoolMove)
+    case dropSlot(Int)
+    case swap(Int, Int, bothHeld: Bool)
+}
+
 public enum LayerPoolSource: Sendable, Equatable {
     case slot(Int)
     case retained(Int)
@@ -217,7 +256,7 @@ public enum LayerPlannerConstants {
         if let sink {
             sink(msg)
         } else {
-            fputs("\(msg)\n", stderr)
+            FileHandle.standardError.write(Data("\(msg)\n".utf8))
         }
     }
 
@@ -243,6 +282,14 @@ public enum LayerPlannerConstants {
         return (SIMD2<UInt32>(bw, bh), w, h)
     }
 
+    /// A valid isolated layer can end at a device limit which falls inside
+    /// the last 64-pixel bucket. Only the backing allocation is rounded.
+    static func clampedBucketOf(_ bounds: SIMD4<Float>, maxTarget: UInt32)
+        -> (bucket: SIMD2<UInt32>, width: UInt32, height: UInt32) {
+        let size = bucketOf(bounds)
+        return ([min(size.bucket.x, maxTarget), min(size.bucket.y, maxTarget)], size.width, size.height)
+    }
+
     /// Whether a target of `size` fits a layer drawing `width`×`height` (`bucket`), used alike
     /// when keeping a slot's target, handing one to a later layer, and claiming a parked spare
     /// (`render/layers/plan.rs::size_fits`, `#3072`).
@@ -252,10 +299,9 @@ public enum LayerPlannerConstants {
         height: UInt32,
         bucket: SIMD2<UInt32>
     ) -> Bool {
-        size.x >= width && size.y >= height && (
-            size == bucket ||
-            UInt64(size.x) * UInt64(size.y) <= 2 * UInt64(max(width, Self.bucket)) * UInt64(max(height, Self.bucket))
-        )
+        guard size.x >= width, size.y >= height else { return false }
+        let area = UInt64(max(width, Self.bucket)) * UInt64(max(height, Self.bucket))
+        return size == bucket || area > UInt64.max / 2 || UInt64(size.x) * UInt64(size.y) <= 2 * area
     }
 
     /// Hides the layers `open` still holds when a frame's instances end, and every layer opened after
@@ -286,8 +332,10 @@ public struct LayerPoolSnapshot<T: LayerHeldDescribing> {
     public var slots: [T?]
     public var retained: [T]
     public var spare: [T]
+    public var bpp: UInt64
 
-    public init(slots: [T?] = [], retained: [T] = [], spare: [T] = []) {
+    public init(slots: [T?] = [], retained: [T] = [], spare: [T] = [], bpp: UInt64 = LayerPlannerConstants.bpp) {
+        self.bpp = max(1, bpp)
         self.slots = slots
         self.retained = retained
         self.spare = spare
@@ -302,7 +350,7 @@ public struct LayerPoolSnapshot<T: LayerHeldDescribing> {
         case .spare(let at):
             return spare[at].held()
         case .new(let size):
-            return LayerHeld(size: size)
+            return LayerHeld(size: size, bpp: bpp)
         }
     }
 }
@@ -357,7 +405,8 @@ public struct LayerPoolView: @unchecked Sendable {
     mutating func bytes<T: LayerHeldDescribing>(pools: LayerPoolSnapshot<T>) -> UInt64 {
         var total: UInt64 = 0
         for place in 0..<len {
-            total += held(place, pools: pools).bytes
+            let addition = total.addingReportingOverflow(held(place, pools: pools).bytes)
+            total = addition.overflow ? .max : addition.partialValue
         }
         return total
     }
@@ -416,7 +465,42 @@ private func shrinkScratch<T>(_ scratch: inout [T], keep: Int, trigger: Int) {
 
 public struct LayerPlanner: @unchecked Sendable {
     public var dispositions: [LayerDisposition] = []
-    public var moves: [LayerPoolMove] = []
+    public private(set) var targetMoves: [LayerTargetMove] = []
+    private var initialSpares = 0
+
+    /// Preserve the original exhaustive switch API for external pool owners.
+    /// Production renderers consume targetMoves directly. Only callers using
+    /// the older operations need to expand a swap into adjacent park/set pairs.
+    public var moves: [LayerPoolMove] {
+        get {
+            var spare = initialSpares
+            var result: [LayerPoolMove] = []
+            result.reserveCapacity(targetMoves.count)
+            for action in targetMoves {
+                switch action {
+                case .pool(let move):
+                    switch move {
+                    case .park: spare += 1
+                    case .set(_, .spare), .drop(.spare): spare -= 1
+                    default: break
+                    }
+                    result.append(move)
+                case .dropSlot(let slot):
+                    result.append(.park(slot))
+                    result.append(.drop(.spare(spare)))
+                case .swap(let first, let later, let bothHeld):
+                    result.append(.park(first))
+                    if bothHeld {
+                        result.append(.park(later))
+                        result.append(.set(slot: first, from: .spare(spare + 1)))
+                    }
+                    result.append(.set(slot: later, from: .spare(spare)))
+                }
+            }
+            return result
+        }
+        set { targetMoves = newValue.map(LayerTargetMove.pool) }
+    }
     public var slots: [LayerPoolSource?] = []
     public var kept: LayerPoolView = LayerPoolView(ownerKind: .retained)
     public var parked: LayerPoolView = LayerPoolView(ownerKind: .spare)
@@ -427,7 +511,7 @@ public struct LayerPlanner: @unchecked Sendable {
     public func capacities() -> [Int] {
         [
             dispositions.capacity,
-            moves.capacity,
+            targetMoves.capacity,
             slots.capacity,
             kept.order.capacity,
             parked.order.capacity,
@@ -440,9 +524,14 @@ public struct LayerPlanner: @unchecked Sendable {
         budget: UInt64,
         isolate: Bool,
         maxDim: UInt32,
-        maxTarget: UInt32 = .max
+        maxTarget: UInt32 = .max,
+        maxCaches: Int = MAX_RETAINED_TARGETS,
+        // Direct clients can supply synthetic scopes whose actual contents
+        // live outside the draw stream. The native paint walk always has
+        // exact marker ranges and must never cache a missing elided raster.
+        rangesIncludeContents: Bool = false
     ) {
-        let bpp = LayerPlannerConstants.bpp
+        let bpp = max(1, pools.bpp)
         dispositions.removeAll(keepingCapacity: true)
         dispositions.reserveCapacity(plan.count)
         for _ in 0..<plan.count { dispositions.append(.skip) }
@@ -456,11 +545,13 @@ public struct LayerPlanner: @unchecked Sendable {
                 slots.append(nil)
             }
         }
-        moves.removeAll(keepingCapacity: true)
+        targetMoves.removeAll(keepingCapacity: true)
         kept.reset(pools.retained.count)
-        parked.reset(pools.spare.count)
+        initialSpares = pools.spare.count
+        parked.reset(initialSpares)
 
         var active: UInt64 = 0
+        var activeCount = 0
         // Claim resident cache hits first so existing on-screen caches never thrash under a tight budget.
         for (index, layer) in plan.enumerated() {
             let rect = LayerPlannerConstants.rectOf(layer.edges)
@@ -468,12 +559,12 @@ public struct LayerPlanner: @unchecked Sendable {
             guard let cache = layer.cache else { continue }
             guard let at = kept.position(pools: pools, { $0.cache?.0 == cache.0 && $0.cache?.1 == cache.1 }) else { continue }
             let bytes = kept.held(at, pools: pools).bytes
-            let over = bytes > budget - active
-            if over && layer.begin + 1 < layer.end { continue }
-            if !over { active += bytes }
+            let over = bytes > budget - active || activeCount >= maxCaches
+            if over && layer.end > layer.begin && layer.end - layer.begin > 1 { continue }
+            if !over { active += bytes; activeCount += 1 }
             dispositions[index] = .cached(rect: rect, cache: over ? nil : cache)
             slots[index] = kept.swapRemove(at)
-            moves.append(.set(slot: index, from: .retained(at)))
+            targetMoves.append(.pool(.set(slot: index, from: .retained(at))))
         }
 
         for (index, layer) in plan.enumerated() {
@@ -486,12 +577,12 @@ public struct LayerPlanner: @unchecked Sendable {
             }
             if layer.planned == .hidden || rect.z == 0 || rect.w == 0 || parentBlocked {
                 dispositions[index] = .skip
-                parkSlot(index, pools: pools)
+                if !rangesIncludeContents { parkSlot(index, pools: pools) }
                 continue
             }
             if !isolate {
                 dispositions[index] = .inline
-                parkSlot(index, pools: pools)
+                if !rangesIncludeContents { parkSlot(index, pools: pools) }
                 continue
             }
 
@@ -501,20 +592,24 @@ public struct LayerPlanner: @unchecked Sendable {
             if let reqCache = layer.cache {
                 let previous = kept.position(pools: pools, { $0.cache?.0 == reqCache.0 })
                 let pixels = UInt64(b.bucket.x) * UInt64(b.bucket.y)
-                if b.bucket.x <= maxDim && b.bucket.y <= maxDim && pixels <= (budget - active) / bpp {
+                let hasContents = layer.end > layer.begin && layer.end - layer.begin > 1
+                if !rangesIncludeContents || hasContents,
+                   b.bucket.x <= maxDim && b.bucket.y <= maxDim && pixels <= (budget - active) / bpp,
+                   activeCount < maxCaches {
+                    activeCount += 1
                     active += pixels * bpp
                     cache = reqCache
                     if let at = previous {
                         parkSlot(index, pools: pools)
                         slots[index] = kept.swapRemove(at)
-                        moves.append(.set(slot: index, from: .retained(at)))
+                        targetMoves.append(.pool(.set(slot: index, from: .retained(at))))
                     } else {
-                        trim(active: active, budget: budget, pools: pools)
+                        trim(active: active, budget: budget, count: max(0, maxCaches) - activeCount, pools: pools)
                     }
                 } else {
                     if let at = previous {
                         kept.swapRemove(at)
-                        moves.append(.drop(.retained(at)))
+                        targetMoves.append(.pool(.drop(.retained(at))))
                     }
                     bounds = LayerPlannerConstants.rectOf(layer.vis)
                     b = LayerPlannerConstants.bucketOf(bounds)
@@ -532,72 +627,110 @@ public struct LayerPlanner: @unchecked Sendable {
             if cache == nil &&
                 !layer.shader &&
                 layer.opacity == 1.0 &&
-                layer.blend == .sourceOver &&
+                layer.blend == .sourceOver && layer.blendMode == .normal &&
                 !additiveParent &&
                 layer.blur == 0.0 &&
-                layer.fade.w == 0 &&
+                layer.fade.w == 0 && layer.fadeStops == nil &&
                 scissorClip &&
-                layer.turn == nil &&
+                layer.transform == nil &&
                 layer.hole.w == 0.0
             {
                 dispositions[index] = .inline
-                parkSlot(index, pools: pools)
+                if !rangesIncludeContents { parkSlot(index, pools: pools) }
                 continue
             }
 
             if b.width == 0 || b.height == 0 {
                 dispositions[index] = .skip
-                parkSlot(index, pools: pools)
+                if !rangesIncludeContents { parkSlot(index, pools: pools) }
                 continue
             }
-            if b.bucket.x > maxTarget || b.bucket.y > maxTarget {
+            if b.width > maxTarget || b.height > maxTarget {
                 // No texture that size can be made: drawn unisolated beats failing the frame (`b5d991dda`, `419e0c3a5`).
-                LayerPlannerConstants.logOverLimitInlineFallbackOnce(bucket: b.bucket, maxTarget: maxTarget)
+                LayerPlannerConstants.logOverLimitInlineFallbackOnce(bucket: [b.width, b.height], maxTarget: maxTarget)
                 dispositions[index] = .inline
-                parkSlot(index, pools: pools)
+                if !rangesIncludeContents { parkSlot(index, pools: pools) }
                 continue
             }
 
             dispositions[index] = .render(rect: bounds, cache: cache)
-            let fits: Bool = if let source = slots[index] {
-                LayerPlannerConstants.sizeFits(
-                    size: pools.held(source).size,
-                    width: b.width,
-                    height: b.height,
-                    bucket: b.bucket
-                )
-            } else {
-                false
-            }
-
-            if !fits {
-                parkSlot(index, pools: pools)
-                let spareAt = parked.position(pools: pools) { t in
-                    LayerPlannerConstants.sizeFits(
-                        size: t.size,
-                        width: b.width,
-                        height: b.height,
-                        bucket: b.bucket
-                    )
-                }
-                if let at = spareAt {
-                    slots[index] = parked.swapRemove(at)
-                    moves.append(.set(slot: index, from: .spare(at)))
-                } else {
-                    slots[index] = .new(b.bucket)
-                    moves.append(.create(slot: index, size: b.bucket))
-                }
-            }
-            if layer.blur == 0.0 {
-                moves.append(.unblur(index))
+            if !rangesIncludeContents {
+                assignTarget(index, bounds: bounds, plan: plan, pools: pools, maxTarget: maxTarget, allowHandoff: false)
             }
         }
-        trim(active: active, budget: budget, pools: pools)
+        trim(active: active, budget: budget, count: max(0, maxCaches) - activeCount, pools: pools)
+        guard rangesIncludeContents else { return }
+
+        // With exact marker ranges every disposition is known. A displaced
+        // texture can move to a later slot, including across a chain of swaps,
+        // before we allocate anything for the earlier slot.
+        for index in plan.indices {
+            switch dispositions[index] {
+            case .cached: continue
+            case .skip, .inline: parkSlot(index, pools: pools)
+            case .render(let bounds, _):
+                assignTarget(index, bounds: bounds, plan: plan, pools: pools, maxTarget: maxTarget, allowHandoff: true)
+            }
+        }
+    }
+
+    private func laterTaker<T: LayerHeldDescribing>(
+        after index: Int, size: SIMD2<UInt32>, maxTarget: UInt32, pools: LayerPoolSnapshot<T>
+    ) -> Int? {
+        for next in (index + 1)..<dispositions.count {
+            guard case .render(let bounds, _) = dispositions[next] else { continue }
+            let b = LayerPlannerConstants.clampedBucketOf(bounds, maxTarget: maxTarget)
+            guard LayerPlannerConstants.sizeFits(size: size, width: b.width, height: b.height, bucket: b.bucket)
+            else { continue }
+            if let source = slots[next],
+               LayerPlannerConstants.sizeFits(size: pools.held(source).size, width: b.width,
+                                              height: b.height, bucket: b.bucket) { continue }
+            return next
+        }
+        return nil
+    }
+
+    private mutating func assignTarget<T: LayerHeldDescribing>(
+        _ index: Int, bounds: SIMD4<Float>, plan: [LayerPlanScope],
+        pools: LayerPoolSnapshot<T>, maxTarget: UInt32, allowHandoff: Bool
+    ) {
+        let b = LayerPlannerConstants.clampedBucketOf(bounds, maxTarget: maxTarget)
+        while let source = slots[index] {
+            let size = pools.held(source).size
+            if LayerPlannerConstants.sizeFits(size: size, width: b.width, height: b.height, bucket: b.bucket) {
+                break
+            }
+            if !allowHandoff {
+                parkSlot(index, pools: pools)
+                break
+            }
+            guard let later = laterTaker(after: index, size: size, maxTarget: maxTarget, pools: pools) else {
+                slots[index] = nil
+                targetMoves.append(.dropSlot(index))
+                break
+            }
+            targetMoves.append(.swap(index, later, bothHeld: slots[later] != nil))
+            slots.swapAt(index, later)
+            if plan[later].blur == 0 { targetMoves.append(.pool(.unblur(later))) }
+        }
+        if slots[index] == nil {
+            let spareAt = parked.position(pools: pools) { t in
+                LayerPlannerConstants.sizeFits(size: t.size, width: b.width, height: b.height, bucket: b.bucket)
+            }
+            if let at = spareAt {
+                slots[index] = parked.swapRemove(at)
+                targetMoves.append(.pool(.set(slot: index, from: .spare(at))))
+            } else {
+                slots[index] = .new(b.bucket)
+                targetMoves.append(.pool(.create(slot: index, size: b.bucket)))
+            }
+        }
+        if plan[index].blur == 0 { targetMoves.append(.pool(.unblur(index))) }
     }
 
     public mutating func settle(len: Int, retained: Int, spare: Int) {
         settles &+= 1
-        moves.removeAll(keepingCapacity: true)
+        targetMoves.removeAll(keepingCapacity: true)
         slots.removeAll(keepingCapacity: true)
         kept.reset(0)
         parked.reset(0)
@@ -609,7 +742,7 @@ public struct LayerPlanner: @unchecked Sendable {
         let trigger = max(len, LayerPlannerConstants.warmCapacity) * 2
         let keep = len <= smallReserve ? smallReserve : max(len, LayerPlannerConstants.warmCapacity)
         shrinkScratch(&dispositions, keep: keep, trigger: trigger)
-        shrinkScratch(&moves, keep: keep, trigger: trigger)
+        shrinkScratch(&targetMoves, keep: keep, trigger: trigger)
         shrinkScratch(&slots, keep: keep, trigger: trigger)
         let keptKeep = retained <= smallReserve ? smallReserve : max(retained, LayerPlannerConstants.warmCapacity)
         let keptTrigger = max(retained, LayerPlannerConstants.warmCapacity) * 2
@@ -622,25 +755,31 @@ public struct LayerPlanner: @unchecked Sendable {
     private mutating func parkSlot<T: LayerHeldDescribing>(_ index: Int, pools: LayerPoolSnapshot<T>) {
         guard index < slots.count, let source = slots[index] else { return }
         slots[index] = nil
-        moves.append(.park(index))
+        let cap = LayerPolicy.spareBytes(bpp: pools.bpp)
+        if pools.held(source).bytes > cap {
+            // A single oversize slot cannot displace older useful spares.
+            targetMoves.append(.dropSlot(index))
+            return
+        }
+        targetMoves.append(.pool(.park(index)))
         parked.push(source)
         var totalBytes = parked.bytes(pools: pools)
-        while totalBytes > LayerPlannerConstants.spareBytes {
+        while totalBytes > cap || parked.len > MAX_SPARE_TARGETS {
             let oldest = parked.oldest(pools: pools)
             totalBytes -= parked.held(oldest, pools: pools).bytes
             parked.swapRemove(oldest)
-            moves.append(.drop(.spare(oldest)))
+            targetMoves.append(.pool(.drop(.spare(oldest))))
         }
     }
 
-    private mutating func trim<T: LayerHeldDescribing>(active: UInt64, budget: UInt64, pools: LayerPoolSnapshot<T>) {
+    private mutating func trim<T: LayerHeldDescribing>(active: UInt64, budget: UInt64, count: Int, pools: LayerPoolSnapshot<T>) {
         let available = budget >= active ? (budget - active) : 0
         var totalBytes = kept.bytes(pools: pools)
-        while totalBytes > available {
+        while totalBytes > available || kept.len > count {
             let oldest = kept.oldest(pools: pools)
             totalBytes -= kept.held(oldest, pools: pools).bytes
             kept.swapRemove(oldest)
-            moves.append(.drop(.retained(oldest)))
+            targetMoves.append(.pool(.drop(.retained(oldest))))
         }
     }
 }

@@ -1,4 +1,7 @@
 import Foundation
+#if os(Windows) && canImport(CRuneDesktopText)
+import CRuneDesktopText
+#endif
 #if canImport(CoreText)
 import CoreText
 #endif
@@ -16,7 +19,12 @@ import RuneRef
 import simd
 #endif
 
+public typealias Family = FontFamily
+
 public enum FontFamily: Sendable, Hashable, Codable {
+    public static let sans = Self.systemUI
+    public static let mono = Self.monospace
+
     case systemUI
     case monospace
     /// The platform's monospaced UI face, followed by the app's mono slot.
@@ -48,17 +56,24 @@ public enum FontFamily: Sendable, Hashable, Codable {
     package var isMonospace: Bool { self == .monospace || self == .systemMono }
 
     /// A named stack falls back to the app's sans slot, just as Rune's paragraph shaper does.
-    internal func stack(sans: String, mono: String) -> String {
-        let sans = Self.expandingSystemMono(in: sans.isEmpty ? DefaultFonts.sansFamily : sans, fallback: DefaultFonts.sansFamily)
+    internal func stack(sans: String, mono: String, system: [String] = systemMonoFamilies) -> String {
+        let sans = Self.expandingSystemMono(in: sans.isEmpty ? DefaultFonts.sansFamily : sans,
+                                           fallback: DefaultFonts.sansFamily, system: system)
         switch self {
         case .systemUI: return sans
         case .monospace, .systemMono:
-            let slot = Self.expandingSystemMono(in: mono.isEmpty ? DefaultFonts.defaultMonoSlot : mono, fallback: sans)
-            if self == .systemMono && !Self.systemMonoFamilies.isEmpty {
-                return (Self.systemMonoFamilies + [slot]).joined(separator: ", ")
+            let slot = Self.expandingSystemMono(in: mono.isEmpty ? DefaultFonts.defaultMonoSlot : mono,
+                                               fallback: sans, system: system)
+            if self == .systemMono && !system.isEmpty {
+                return (system + [slot]).joined(separator: ", ")
             }
             return slot
-        case .custom(let names): return names.isEmpty || TextUTF8Key.equalBytes(names, sans) ? sans : names + ", " + sans
+        case .custom(let raw):
+            // Family::Named("ui-monospace") is a literal font name. A comma
+            // switches to CSS list semantics, which preserve quoted literals.
+            let names = raw.utf8.contains(44)
+                ? Self.expandingSystemMono(in: raw, fallback: sans, system: system) : raw
+            return names.isEmpty || TextUTF8Key.equalBytes(names, sans) ? sans : names + ", " + sans
         }
     }
 
@@ -72,6 +87,34 @@ public enum FontFamily: Sendable, Hashable, Codable {
         }
         var result: [String] = []
         forEachFamily(in: stack) { name, _ in result.append(name) }
+        return result
+    }
+
+    internal static func namesSystemMono(_ stack: String) -> Bool {
+        guard stack.utf8.contains(UInt8(ascii: "-")),
+              stack.range(of: "ui-monospace", options: .caseInsensitive) != nil else { return false }
+        var found = false
+        forEachFamily(in: stack) { _, token in
+            if token.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("ui-monospace") == .orderedSame { found = true }
+        }
+        return found
+    }
+
+    /// Named candidates for worker queries. Generic keywords are native
+    /// fallbacks. Quoting a keyword explicitly requests a literal family.
+    internal static func namedCandidates(in stack: String, singleLiteral: Bool) -> [String] {
+        if singleLiteral && !stack.utf8.contains(44) {
+            let name = stack.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? [] : [name]
+        }
+        var result = [String]()
+        forEachFamily(in: stack) { name, token in
+            let raw = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if raw != "ui-monospace", !cssGenericFamilies.contains(raw), !result.contains(name) {
+                result.append(name)
+            }
+        }
         return result
     }
 
@@ -97,12 +140,12 @@ public enum FontFamily: Sendable, Hashable, Codable {
         return result.joined(separator: ", ")
     }
 
-    private static let cssGenericFamilies: Set<String> = [
+    static let cssGenericFamilies: Set<String> = [
         "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
         "ui-serif", "ui-sans-serif", "ui-rounded", "emoji", "math", "fangsong",
     ]
 
-    private static let systemMonoFamilies: [String] = {
+    static let systemMonoFamilies: [String] = {
         #if canImport(CoreText)
         [".SF NS Mono", "Menlo"]
         #elseif os(Windows)
@@ -116,7 +159,7 @@ public enum FontFamily: Sendable, Hashable, Codable {
         #endif
     }()
 
-    private static func forEachFamily(in stack: String, _ visit: (String, Substring) -> Void) {
+    static func forEachFamily(in stack: String, _ visit: (String, Substring) -> Void) {
         var name = ""
         var quote: Character?
         var start = stack.startIndex
@@ -156,6 +199,18 @@ public enum OpticalSize: Sendable, Hashable, Codable {
     case fontDefault
     case fixed(Float)
 
+    /// Optical design follows the logical run size even when a high-DPI
+    /// surface or a supersampled target asks for a larger raster.
+    func points(for size: Float, hasExplicitAxis: Bool) -> Float? {
+        let value: Float
+        switch self {
+        case .auto where !hasExplicitAxis: value = size
+        case .fixed(let points): value = points
+        case .auto, .fontDefault: return nil
+        }
+        return value.isFinite && value > 0 ? value : nil
+    }
+
     public static func == (lhs: OpticalSize, rhs: OpticalSize) -> Bool {
         switch (lhs, rhs) {
         case (.auto, .auto), (.fontDefault, .fontDefault): return true
@@ -185,6 +240,33 @@ public enum TextElide: String, Sendable, Hashable, Codable {
     case head
 }
 
+// Font assignment can leave element-level choices alone. Each optional
+// enum uses one of the spare tags in its existing byte. Shape equality and
+// serialized styles use the resolved value, independent of how it was set.
+private protocol ElementTextChoice: Hashable, Codable, Sendable {
+    static var initial: Self { get }
+}
+
+extension TextWrap: ElementTextChoice {
+    fileprivate static var initial: Self { .noWrap }
+}
+
+extension TextAlign: ElementTextChoice {
+    fileprivate static var initial: Self { .leading }
+}
+
+private struct StyleChoice<Value: ElementTextChoice>: Sendable, Hashable, Codable {
+    var authored: Value?
+    var resolved: Value { authored ?? .initial }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.resolved == rhs.resolved }
+    func hash(into hasher: inout Hasher) { hasher.combine(resolved) }
+    func encode(to encoder: Encoder) throws { try resolved.encode(to: encoder) }
+
+    init(_ value: Value? = nil) { authored = value }
+    init(from decoder: Decoder) throws { authored = try Value(from: decoder) }
+}
+
 /// Typographic styling matching `rune::TextStyle`.
 public struct TextStyle: Sendable, Hashable, Codable {
     public var size: Float
@@ -194,8 +276,19 @@ public struct TextStyle: Sendable, Hashable, Codable {
     public var letterSpacing: Float
     public var italic: Bool
     public var family: FontFamily
-    public var align: TextAlign
-    public var wrap: TextWrap
+    private var alignChoice = StyleChoice<TextAlign>()
+    internal var suppliesAlignment: Bool { alignChoice.authored != nil }
+    public var align: TextAlign {
+        get { alignChoice.resolved }
+        set { alignChoice.authored = newValue }
+    }
+
+    private var wrapChoice = StyleChoice<TextWrap>()
+    internal var suppliesWrap: Bool { wrapChoice.authored != nil }
+    public var wrap: TextWrap {
+        get { wrapChoice.resolved }
+        set { wrapChoice.authored = newValue }
+    }
     public var wrapAnywhere: Bool
     public var elide: TextElide
     public var maxLines: Int
@@ -205,8 +298,8 @@ public struct TextStyle: Sendable, Hashable, Codable {
     public var features: String
     public var opticalSize: OpticalSize
     public var direction: TextFlow?
-    /// First-line indent in points (`El::text_indent`, upstream #2013): positive indents the first
-    /// line, negative produces a hanging indent on subsequent lines.
+    /// First-line indent in points (`El::text_indent`, upstream #2013): negative values
+    /// outdent the first line. Use hangingIndent to offset continuation lines.
     public var textIndent: Float = 0.0
     /// A by-paragraph field's text (`TextSpec::by_paragraph`, `text/paragraphs.rs`): set, its
     /// pills' labels are shaped between U+2068 FSI and U+2069 PDI, and with `direction` nil each
@@ -218,7 +311,7 @@ public struct TextStyle: Sendable, Hashable, Codable {
     internal var paragraphBlocks: [Block] = []
     /// A placeholder starts inside its field's first block using the field font size.
     internal var placeholderIndent: Float = 0
-    internal var hasBlockInsets: Bool { !paragraphBlocks.isEmpty || placeholderIndent > 0 }
+    internal var hasBlockInsets: Bool { !paragraphBlocks.isEmpty || placeholderIndent > 0 || textIndent != 0 || !lineLayouts.isEmpty }
     /// Authored UTF-8 byte ranges kept on one line (CSS `white-space: nowrap`, upstream `27807fd84` / `#3050`).
     /// Not encoded so existing `TextStyle` JSON snapshots stay backward compatible.
     public var noWrapRanges: [Range<Int>] {
@@ -254,11 +347,17 @@ public struct TextStyle: Sendable, Hashable, Codable {
         get { _ext.value.codeBlockStyle }
         set { _ext.modify { $0.codeBlockStyle = newValue } }
     }
-    /// Rarely-set fields above, boxed (nil when all default) so `TextStyle`, stored inline in
-    /// every `El`, stays small: deep debug view builders keep many `El` temporaries per frame.
+    /// Rarely set fields use separate copy-on-write storage to keep
+    /// `TextStyle` and retained layout keys compact.
     internal var _ext = TextStyleExtRef()
 
     fileprivate func blockInsetsPx(at paragraph: Int, scale: Float, rtl: Bool) -> SIMD2<Float> {
+        let base = paragraphInsetsPx(at: paragraph, scale: scale, rtl: rtl)
+        let first = lineIndentPx(paragraph, continuation: false, scale: scale)
+        return base + (rtl ? SIMD2(0, first) : SIMD2(first, 0))
+    }
+
+    internal func paragraphInsetsPx(at paragraph: Int, scale: Float, rtl: Bool) -> SIMD2<Float> {
         if placeholderIndent > 0 {
             let indent = (placeholderIndent * scale).rounded()
             return rtl ? SIMD2(0, indent) : SIMD2(indent, 0)
@@ -279,8 +378,8 @@ public struct TextStyle: Sendable, Hashable, Codable {
         letterSpacing: Float = 0.0,
         italic: Bool = false,
         family: FontFamily = .systemUI,
-        align: TextAlign = .leading,
-        wrap: TextWrap = .noWrap,
+        align: TextAlign,
+        wrap: TextWrap,
         wrapAnywhere: Bool = false,
         elide: TextElide = .end,
         maxLines: Int = 0,
@@ -298,8 +397,8 @@ public struct TextStyle: Sendable, Hashable, Codable {
         self.letterSpacing = letterSpacing
         self.italic = italic
         self.family = family
-        self.align = align
-        self.wrap = wrap
+        self.alignChoice.authored = align
+        self.wrapChoice.authored = wrap
         self.wrapAnywhere = wrapAnywhere
         self.elide = elide
         self.maxLines = max(0, maxLines)
@@ -312,8 +411,43 @@ public struct TextStyle: Sendable, Hashable, Codable {
         self.textIndent = textIndent.isFinite ? textIndent : 0.0
     }
 
+    /// Omitted alignment and wrapping leave the corresponding element
+    /// settings unchanged when applied via El.font.
+    @_disfavoredOverload
+    public init(
+        size: Float = 13.0,
+        weight: Float = 400.0,
+        lineHeight: Float? = nil,
+        letterSpacing: Float = 0.0,
+        italic: Bool = false,
+        family: FontFamily = .systemUI,
+        align: TextAlign? = nil,
+        wrap: TextWrap? = nil,
+        wrapAnywhere: Bool = false,
+        elide: TextElide = .end,
+        maxLines: Int = 0,
+        exactLines: Bool = true,
+        fontSmoothing: FontSmoothing = .systemDefault,
+        variations: String = "",
+        features: String = "",
+        opticalSize: OpticalSize = .auto,
+        direction: TextFlow? = nil,
+        textIndent: Float = 0.0
+    ) {
+        self.init(size: size, weight: weight, lineHeight: lineHeight, letterSpacing: letterSpacing,
+                  italic: italic, family: family, align: align ?? .leading, wrap: wrap ?? .noWrap,
+                  wrapAnywhere: wrapAnywhere,
+                  elide: elide, maxLines: maxLines, exactLines: exactLines, fontSmoothing: fontSmoothing,
+                  variations: variations, features: features, opticalSize: opticalSize,
+                  direction: direction, textIndent: textIndent)
+        alignChoice = StyleChoice(align)
+        wrapChoice = StyleChoice(wrap)
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case size, weight, lineHeight, letterSpacing, italic, family, align, wrap, wrapAnywhere, elide, maxLines, exactLines, fontSmoothing, variations, features, opticalSize, direction, textIndent
+        case size, weight, lineHeight, letterSpacing, italic, family
+        case alignChoice = "align", wrapChoice = "wrap", wrapAnywhere, elide
+        case maxLines, exactLines, fontSmoothing, variations, features, opticalSize, direction, textIndent
     }
 
     public init(from decoder: Decoder) throws {
@@ -325,8 +459,8 @@ public struct TextStyle: Sendable, Hashable, Codable {
             letterSpacing: try c.decode(Float.self, forKey: .letterSpacing),
             italic: try c.decode(Bool.self, forKey: .italic),
             family: try c.decode(FontFamily.self, forKey: .family),
-            align: try c.decode(TextAlign.self, forKey: .align),
-            wrap: try c.decode(TextWrap.self, forKey: .wrap),
+            align: try c.decode(TextAlign.self, forKey: .alignChoice),
+            wrap: try c.decode(TextWrap.self, forKey: .wrapChoice),
             wrapAnywhere: try c.decodeIfPresent(Bool.self, forKey: .wrapAnywhere) ?? false,
             elide: try c.decodeIfPresent(TextElide.self, forKey: .elide) ?? .end,
             maxLines: try c.decodeIfPresent(Int.self, forKey: .maxLines) ?? 0,
@@ -437,6 +571,20 @@ public struct TextStyle: Sendable, Hashable, Codable {
     public func justify(_ on: Bool = true) -> TextStyle {
         var copy = self
         copy.align = on ? .justified : .leading
+        copy.isTotalFit = false
+        return copy
+    }
+
+    public internal(set) var isTotalFit: Bool {
+        get { _ext.value.isTotalFit }
+        set { _ext.modify { $0.isTotalFit = newValue } }
+    }
+
+    /// Opt in to whole-paragraph justification for proportional left-to-right text.
+    public func justifyTotalFit() -> TextStyle {
+        var copy = self
+        copy.align = .justified
+        copy.isTotalFit = true
         return copy
     }
 
@@ -463,6 +611,13 @@ public struct TextStyle: Sendable, Hashable, Codable {
         copy.italic = on
         return copy
     }
+
+    public var tracking: Float {
+        get { letterSpacing }
+        set { letterSpacing = newValue }
+    }
+
+    public func tracking(_ spacing: Float) -> TextStyle { letterSpacing(spacing) }
 
     public func letterSpacing(_ spacing: Float) -> TextStyle {
         var copy = self
@@ -576,11 +731,13 @@ public struct TextSpan: Sendable, Hashable {
 
 /// Vector SVG path icon definition (`M/L/H/V/C/Q/Z` or SVG body in a square `viewBox`, typically `16` or `24`).
 public struct SVGIcon: Sendable, Hashable {
-    public var viewBox: Float
-    public var paths: [String]
-    public var strokeWidth: Float?
+    var catalogName: String = ""
+    var owned: OwnedIcon? = nil
+    public var viewBox: Float { didSet { owned = nil } }
+    public var paths: [String] { didSet { owned = nil } }
+    public var strokeWidth: Float? { didSet { owned = nil } }
     /// Optional raw SVG body markup (multi-color paths/shapes/gradients, `currentColor`, groups, transforms).
-    public var body: String?
+    public var body: String? { didSet { owned = nil } }
 
     public init(viewBox: Float = 24.0, paths: [String], strokeWidth: Float? = 2.0, body: String? = nil) {
         self.viewBox = max(1, viewBox)
@@ -631,6 +788,19 @@ public struct PositionedGlyph: Sendable, Equatable {
         init(_ entry: GlyphAtlas.ColorGlyphEntry) { self.entry = entry }
     }
     private var colorBitmap: ColorBitmap?
+    // Adjacent desktop glyphs can sample different subrectangles of one
+    // mask. Keep its integral allocation, including the transparent rows
+    // omitted from each quad, so cache hits mark exactly the same slot.
+    // Occupies the alignment gap before rect on 64-bit platforms.
+    fileprivate var maskSlot: UInt64 = 0
+
+    mutating func recordMaskSlot(_ entry: GlyphAtlas.Entry) {
+        guard let x = UInt16(exactly: entry.pixelOrigin.x),
+              let y = UInt16(exactly: entry.pixelOrigin.y) else { maskSlot = 0; return }
+        let area = UInt32(clamping: entry.pixelSize.x * entry.pixelSize.y)
+        maskSlot = UInt64(x) | UInt64(y) << 16 | UInt64(area) << 32
+    }
+
     fileprivate var retainedColorGlyph: GlyphAtlas.ColorGlyphEntry? {
         guard let entry = colorBitmap?.entry, (colorGlyphIndex ?? 0) == entry.index else { return nil }
         return entry
@@ -672,6 +842,23 @@ public struct PositionedGlyph: Sendable, Equatable {
     // Native tile shared by adjacent graphemes. Its gamma table depends on paint-time ink.
     var windowsMask: WindowsGlyphMask?
     #endif
+    /// Preserve every platform-specific replay dependency when a large
+    /// layout is considered for compact retention.
+    internal var canPackForReplay: Bool {
+        guard colorBitmap == nil, colorGlyphIndex == nil, maskShiftY == 0,
+              outlineGroup == nil, !usesInkDilation else { return false }
+        #if os(Linux) || os(Windows) || os(Android)
+        guard desktopCellOffset == 0 else { return false }
+        #endif
+        #if os(WASI) && canImport(CRuneDesktopText)
+        guard browserMask == nil else { return false }
+        #endif
+        #if os(Windows)
+        guard windowsMask == nil else { return false }
+        #endif
+        return true
+    }
+
     internal var hasLCDMask: Bool {
         #if os(Windows)
         return windowsMask?.rgb != nil
@@ -689,6 +876,8 @@ public struct PositionedGlyph: Sendable, Equatable {
         utf8Offset: Int = 0
     ) {
         self.rect = rect
+        // Float equality collapses signed zero. Retained instance comparisons use bytes.
+        self.rect.y += 0
         self.uv = uv
         self.color = color
         self.colorGlyphIndex = colorGlyphIndex
@@ -728,6 +917,13 @@ public struct ShapedText: @unchecked Sendable {
         public var icon: SVGIcon?
         public var iconRect: SIMD4<Float>?
         public var iconColor: Color?
+        internal var playback: InlineIconPlayback?
+
+        internal func playback(_ pill: PillChip) -> Self {
+            var copy = self
+            copy.playback = icon == nil ? nil : InlineIconPlayback(pill)
+            return copy
+        }
 
         public init(
             pillIndex: Int,
@@ -755,7 +951,15 @@ public struct ShapedText: @unchecked Sendable {
         public var pill: PillChip
         public var rect: SIMD4<Float>
         public var cornerRadius: Float
-        public var image: RGBA8Atlas?
+        private var explicitImage: RGBA8Atlas?
+        internal var pixelSource: Pixels? {
+            guard explicitImage == nil, pill.bareImage == nil else { return nil }
+            return pill.inlineImage?.pixels ?? pill.pillPixels
+        }
+        public var image: RGBA8Atlas? {
+            get { explicitImage ?? pill.resolvedImage }
+            set { explicitImage = newValue }
+        }
         public var icon: SVGIcon?
         public var color: Color?
 
@@ -772,7 +976,7 @@ public struct ShapedText: @unchecked Sendable {
             self.pill = pill
             self.rect = rect
             self.cornerRadius = cornerRadius
-            self.image = image
+            self.explicitImage = image
             self.icon = icon
             self.color = color
         }
@@ -838,6 +1042,8 @@ public struct ShapedText: @unchecked Sendable {
     public var size: Vec2
     public var lineCount: Int
     public var lineHeight: Float
+    public internal(set) var custom: CustomTextLayout? = nil
+    public internal(set) var columns: ColumnLayout? = nil
     public var glyphs: [PositionedGlyph]
     public var underlines: [SIMD4<Float>]
     /// Per underline in `underlines`, its `Span::underline` colour (`nil` = the text colour);
@@ -883,6 +1089,9 @@ public struct ShapedText: @unchecked Sendable {
     }
     #if canImport(CRuneDesktopText) && !canImport(CoreText)
     internal var desktopParagraph: DesktopParagraph? = nil
+    /// Ascenders and descenders survive a measured layout releasing its
+    /// platform fragments. These ranges carry no strings, glyphs or handles.
+    internal var highlightFaces: [HighlightFaceRange] = []
     internal var desktopRestingText: DesktopRestingText? = nil
     #endif
 
@@ -928,8 +1137,13 @@ public struct ShapedText: @unchecked Sendable {
     }
 
     /// The line at `localY` (points): by `grownLineTopsPt` when lines grew, else by `lineHeight`.
-    internal func lineIndex(atLocalY localY: Float, lineCount n: Int) -> Int {
+    internal func lineIndex(atLocalY localY: Float, lineCount n: Int, localX: Float = 0) -> Int {
         guard n > 0 else { return 0 }
+        if let columns, let slice = columns.columnForX(localX * columns.scale) {
+            let originalY = localY - slice.yOffset / columns.scale
+            let i = columns.layout.lineIndex(atLocalY: originalY, lineCount: columns.layout.lineCount)
+            return min(n - 1, max(slice.lines.lowerBound, min(slice.lines.upperBound - 1, i)))
+        }
         if grownLineTopsPt.count == n {
             var idx = 0
             for (i, top) in grownLineTopsPt.enumerated() where localY >= top {
@@ -951,12 +1165,14 @@ public struct ShapedText: @unchecked Sendable {
     }
     /// Parley's per-line baseline in device pixels from the layout's top.
     internal var lineBaselinesPx: [Float] = []
+    internal var runBaselines: [RunBaseline] = []
     /// Per underline in `underlines`, where its line's glyph runs end (points, alignment in), so
     /// paint can end a run that ends its line where it ends (`underline::underline_edges`).
     internal var underlineLineEndsPt: [Float] = []
 
     /// Horizontal extent of the laid-out lines, including their alignment offsets, in points.
     internal func lineExtent(scale: Float) -> ClosedRange<Float> {
+        if let custom, let extent = custom.extent { return (extent.0 / custom.scale)...(extent.1 / custom.scale) }
         var left = Float.infinity
         var right = -Float.infinity
         #if canImport(CoreText) && canImport(CoreGraphics)
@@ -1043,18 +1259,44 @@ internal struct PillMetrics: Sendable, Hashable {
     }
 
     func lead(icon hasIcon: Bool, style: PillStyle) -> Float {
-        let resolvedPad = (style.pad != PillStyle.default.pad) ? style.pad : pad
+        let resolvedPad = self.resolvedPad(style: style)
         let resolvedGap = (style.gap != PillStyle.default.gap) ? style.gap : iconGap
-        return margin + resolvedPad + (hasIcon ? (icon + resolvedGap) : 0)
+        return resolvedMargin(style: style) + resolvedPad + (hasIcon ? (icon + resolvedGap) : 0)
     }
 
     func trail(style: PillStyle) -> Float {
-        let resolvedPad = (style.pad != PillStyle.default.pad) ? style.pad : pad
-        return resolvedPad + margin
+        let resolvedPad = self.resolvedPad(style: style)
+        return resolvedPad + resolvedMargin(style: style)
+    }
+
+    // Parley allocates each spacer in whole device pixels before breaking the line.
+    // Keep the two edges independent. Replacement images retain their authored width.
+    static func spacerPx(_ points: Float, scale: Float) -> Float {
+        let px = points * scale
+        return px.isFinite ? max(0, px.rounded()) : 0
+    }
+
+    func spacersPx(for pill: PillChip, scale: Float) -> (lead: Float, trail: Float) {
+        if let image = pill.inlineImage {
+            return (image.width.isFinite ? min(1e7, max(0, image.width * scale)) : 0, 0)
+        }
+        if pill.isBare {
+            return (Self.spacerPx((pill.icon?.size ?? 14) + pill.bareGap, scale: scale), 0)
+        }
+        return (Self.spacerPx(lead(icon: pill.needsLeadingIcon, style: pill.style), scale: scale),
+                Self.spacerPx(trail(style: pill.style), scale: scale))
     }
 
     func resolvedPad(style: PillStyle) -> Float {
-        (style.pad != PillStyle.default.pad) ? style.pad : pad
+        let value = style.padX ?? (style.pad != PillStyle.default.pad ? style.pad : pad)
+        return value.isFinite ? max(0, value) : 0
+    }
+
+    func resolvedMargin(style: PillStyle) -> Float { style.authoredMargin ?? margin }
+
+    func corner(_ rect: SIMD4<Float>, _ style: PillStyle) -> Float {
+        let radius = style.radius ?? 5
+        return radius.isFinite ? min(max(0, radius), min(rect.z, rect.w) * 0.5) : 0
     }
 }
 
@@ -1136,10 +1378,17 @@ public final class GlyphAtlas: @unchecked Sendable {
     public static let cpuStartBytes: Int = atlasSize * cpuStartRows
     /// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction, `atlas.rs:48`).
     public static let maxSteadyPages: Int = 2
+    /// LCD bands use more shelf space. The web atlas retains its two-page budget.
+    #if os(WASI)
+    public static let maxSteadyPagesLCD = maxSteadyPages
+    #else
+    public static let maxSteadyPagesLCD = 3
+    #endif
     /// Hard ceiling on total glyph atlas pages (`atlas.rs:50`).
     public static let maxOverflowPages: Int = 8
     /// Upstream CPU byte budget for cached RGBA color glyphs (`atlas.rs:52`, `COLOR_GLYPH_BUDGET`).
-    public static let colorGlyphBudgetBytes: Int = 16 * 1024 * 1024
+    public static let colorGlyphBudgetBytes: Int = 8 * 1024 * 1024
+    public static let colorGlyphIdleBudgetBytes: Int = 1 << 20
     /// Quarter-pixel Y glide phases matching `glyph_emit::GLIDE_PHASES`.
     public static let glidePhases: UInt8 = 4
 
@@ -1158,7 +1407,10 @@ public final class GlyphAtlas: @unchecked Sendable {
         var used: ShelfUse = .idle
         var full: Bool = false
         var age: UInt64
-        var liveTexels: UInt32 = 0
+        private(set) var occupancy: GlyphShelfTouches?
+        var liveTexels: UInt32 { occupancy?.live ?? 0 }
+        var previousLiveTexels: UInt32 { occupancy?.previousLive ?? 0 }
+        var evicted = false
 
         init(width: Int, height: Int, age: UInt64) {
             self.width = width
@@ -1168,6 +1420,14 @@ public final class GlyphAtlas: @unchecked Sendable {
 
         mutating func reset(age: UInt64) {
             self = ShelfState(width: width, height: height, age: age)
+        }
+
+        mutating func recycle(age: UInt64) {
+            let reuse = occupancy
+            reuse?.clearKeepingCapacity()
+            reset(age: age)
+            occupancy = reuse
+            evicted = true
         }
 
         var nonEmpty: Bool {
@@ -1189,14 +1449,21 @@ public final class GlyphAtlas: @unchecked Sendable {
                 return nil
             }
             let pos = (x, y)
+            if occupancy == nil { occupancy = GlyphShelfTouches(width: width) }
+            occupancy?.insert(x: x, y: y, area: UInt32(clamping: w * h))
+            used = .thisFrame
             x += w + 1
             self.h = max(self.h, h)
             return pos
         }
 
-        mutating func touch(texels: UInt32) {
+        mutating func touch(texels: UInt32, origin: SIMD2<Int>?) {
             used = .thisFrame
-            liveTexels = liveTexels &+ min(UInt32.max &- liveTexels, texels)
+            if let origin {
+                occupancy?.touch(x: origin.x, y: origin.y, area: texels)
+            } else {
+                occupancy?.estimate(texels)
+            }
         }
 
         mutating func endFrame() {
@@ -1204,7 +1471,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             case .thisFrame: used = .lastFrame
             case .idle, .lastFrame: used = .idle
             }
-            liveTexels = 0
+            occupancy?.endFrame()
         }
     }
 
@@ -1273,6 +1540,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         var lcdFilterMode: UInt8 = 0
         var geometryHash: UInt32 = 0
         var allowFontSmoothing: Bool = true
+        var pipelineFlags: UInt8 = 0
         var smoothingLevel: UInt8 = UInt8(AppleFontSmoothingPreference.defaultLevel)
     }
 
@@ -1297,7 +1565,7 @@ public final class GlyphAtlas: @unchecked Sendable {
     }
 
     private struct IconKey: Hashable {
-        var icon: SVGIcon
+        var icon: IconCacheKey
         var pixelSize: Int
         var drawnSixtyFourths: UInt8 = 0
         var mirrored: Bool = false
@@ -1322,11 +1590,33 @@ public final class GlyphAtlas: @unchecked Sendable {
     private weak var cpuMaskPool: CpuBootPool?
 
     internal func fillMasks(on pool: CpuBootPool?) {
-        lock.withLock { cpuMaskPool = pool }
+        lock.withLock {
+            cpuMaskPool = pool
+            outlineLock.withLock {
+                if pool != nil {
+                    outlines.store.setSupport(.masksOnly)
+                } else if outlineStorage?.store.support == .masksOnly {
+                    outlineStorage?.store.setSupport(.drawn)
+                }
+            }
+        }
     }
 
     internal func withOutlineStore<R>(_ body: (OutlineStore) -> R) -> R {
         outlineLock.withLock { body(outlines.store) }
+    }
+
+    /// Observe an existing store without allocating outline storage for classic text.
+    internal var residentOutlineGeneration: UInt64 {
+        outlineLock.withLock { outlineStorage?.store.generation ?? 0 }
+    }
+
+    internal var usedOutlineBytes: UInt64 {
+        outlineLock.withLock { UInt64(outlineStorage?.store.usedLen ?? 0) * 16 }
+    }
+
+    var canDrawOutlines: Bool {
+        outlineLock.withLock { outlineStorage?.store.support.drawsOutlines ?? true }
     }
 
     internal var hasOutlineRecords: Bool {
@@ -1353,8 +1643,19 @@ public final class GlyphAtlas: @unchecked Sendable {
         lock.withLock { _displayContext = context }
     }
 
+    private var explicitPipeline: (mode: FontSmoothing, stages: ApplePipeline)?
+    fileprivate func setPipelineOverride(_ stages: ApplePipeline?, for mode: FontSmoothing) {
+        lock.withLock { explicitPipeline = stages.map { (mode, $0) } }
+    }
+    fileprivate func pipelineOverride(for mode: FontSmoothing) -> ApplePipeline? {
+        lock.withLock { explicitPipeline?.mode == mode ? explicitPipeline?.stages : nil }
+    }
+
     internal func effectivePipeline(for mode: FontSmoothing) -> ApplePipeline {
-        let (respect, level) = lock.withLock { (_respectUserFontSmoothing, _displayContext.profile.appleFontSmoothingLevel) }
+        let (respect, level, chosen) = lock.withLock {
+            (_respectUserFontSmoothing, _displayContext.profile.appleFontSmoothingLevel, explicitPipeline)
+        }
+        if let chosen, chosen.mode == mode { return chosen.stages }
         guard respect else { return mode.pipeline(smoothingAllowedByUser: true) }
         if let level { return mode.pipeline(smoothingAllowedByUser: level > 0) }
         return mode.pipeline
@@ -1371,8 +1672,13 @@ public final class GlyphAtlas: @unchecked Sendable {
     private var pageZero: R8Atlas
     /// Materializes a full `targetWidth × targetHeight` `R8Atlas` for GPU texture upload / callers expecting full height.
     private func fullPageAtlasLocked(_ page: Int) -> R8Atlas {
+        if denseMaskPageLocked(page) == nil {
+            let sparse = sparseMasks.pages[page]
+            if page == 0 && !sparse.hasMasks && !page0Shelf.nonEmpty { return pageZero }
+            let snapshot = sparse.snapshot(width: targetWidth, height: targetHeight)
+            return R8Atlas(width: targetWidth, height: targetHeight, source: snapshot)
+        }
         let raw = (page == 0) ? pageZero : overflowPages[page - 1].atlas
-        if page == 0 && !backingAllocated { return raw }
         if raw.width == targetWidth && raw.height == targetHeight && raw.texels.count == targetWidth * targetHeight {
             return raw
         }
@@ -1394,7 +1700,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             for (page, reset) in maskPageEpochs where usedPages & (1 << page) != 0 {
                 epoch = max(epoch, reset)
             }
-            let sz = backingAllocated ? SIMD2(targetWidth, targetHeight) : SIMD2(pageZero.width, pageZero.height)
+            let sz = backingAllocated || page0Shelf.nonEmpty ? SIMD2(targetWidth, targetHeight) : SIMD2(pageZero.width, pageZero.height)
             return (sz, epoch)
         }
     }
@@ -1411,6 +1717,17 @@ public final class GlyphAtlas: @unchecked Sendable {
     private var lcdOutlineMasks: [TextOutlineMaskKey: Entry] = [:]
     private var lcdGroupMasks: [TextOutlineGroupMaskKey: Entry] = [:]
     private var outlineMaskFills: [QueuedOutlineFill] = []
+    private var hasBGRFills = false
+    private var outlineEpoch = OutlineEpochState.empty
+    var currentOutlineEpoch: OutlineEpochState { lock.withLock { outlineEpoch } }
+
+    public var hasGPUMasks: Bool {
+        lock.withLock { sparseMasks.pages.contains { $0.hasSettledMasks } }
+    }
+
+    public func hasGPUMasks(onPage page: Int) -> Bool {
+        lock.withLock { sparseMasks.pages.indices.contains(page) && sparseMasks.pages[page].hasSettledMasks }
+    }
     private var savedMaskPlan: (generation: UInt64, plan: OutlineMaskPlan)?
     private var savedPagePlans: (generation: UInt64, plans: [OutlineMaskPlan?])?
     private var baseGeneration: UInt64 = 1
@@ -1463,17 +1780,25 @@ public final class GlyphAtlas: @unchecked Sendable {
     private var backingAllocated: Bool = false
     private var page0Shelf: ShelfState
     private var page0Dirty: (Int, Int)? = nil
-    private var page0Gen: UInt64 = 1
-    /// Monotonic atlas-wide page generation counter so popped and recreated overflow pages never
-    /// collide with stale reusable bordered slot handles.
-    private var nextPageGen: UInt64 = 2
+    private var page0Gen: UInt64 = GlyphPageEpoch.next()
     /// Monotonic counter incremented each time the renderer consumes dirty atlas rows
     /// (`rowsUploaded`), so double-buffered animated slots detect missed drawables per slot
     /// without horizontal shelf aliasing.
     private var uploadGen: UInt64 = 0
     private var overflowPages: [AtlasPageState] = []
     private var clock: UInt64 = 1
+    /// Page additions and physical shelf evictions invalidate only their own coordinates.
+    private var pageClock: UInt64 = 0
+    private var lcdShelves = FontSmoothing.platformDefault.isLCD
+    private var steadyPages: Int { lcdShelves ? Self.maxSteadyPagesLCD : Self.maxSteadyPages }
+
+    internal func setLCD(_ enabled: Bool) {
+        lock.withLock { lcdShelves = enabled }
+    }
+
     private var resetsCount: UInt64 = 0
+    private var missesCount: UInt64 = 0
+    private var frameCapacityMiss = false
     private var rasterizedCount: UInt64 = 0
     private var accessCounter: UInt64 = 0
 
@@ -1495,11 +1820,19 @@ public final class GlyphAtlas: @unchecked Sendable {
     #endif
     private var colorGlyphCache: [ColorGlyphKey: (entry: ColorGlyphEntry, lastUsed: UInt64, lastFrame: UInt64)] = [:]
     private var colorGlyphByIndex: [UInt32: ColorGlyphEntry] = [:]
-    private var colorGlyphBytes: Int = 0
+    private var colorRetirementEpoch: UInt64 = 0
+    private var colorGlyphBytes: Int = 0 {
+        didSet {
+            if colorGlyphBytes < oldValue { colorRetirementEpoch &+= 1 }
+            colorGlyphLease.set(Int64(colorGlyphBytes))
+        }
+    }
+    private var replayedColors: Set<UInt32> = []
     private var nextColorGlyphIndex: UInt32 = 1
     private var portableGlyphCache: [PortableGlyphKey: (entry: Entry, lastUsed: UInt64, lastFrame: UInt64)] = [:]
-    private var iconCache: [IconKey: (entry: Entry, lastUsed: UInt64, lastFrame: UInt64)] = [:]
+    private var iconCache: [IconKey: (entry: Entry, lastUsed: UInt64, lastFrame: UInt64, stable: MaskCache.StableKey)] = [:]
     private var frameSequence: UInt64 = 0
+    private let sparseMasks = SparseGlyphStorage()
     #if os(Windows)
     private struct LastWindowsMask {
         let sourcePage: UInt16
@@ -1527,7 +1860,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         )
     }
 
-    /// Initializes the atlas with an explicit color-glyph CPU memory budget (`#807`, default 16 MiB).
+    /// Initializes the atlas with an explicit color-glyph CPU memory budget (`#807`, default 8 MiB).
     public init(
         width: Int = GlyphAtlas.atlasSize,
         height: Int = GlyphAtlas.atlasSize,
@@ -1536,6 +1869,12 @@ public final class GlyphAtlas: @unchecked Sendable {
     ) {
         let w = max(1, width)
         let h = max(1, height)
+        // A renderer can present frames from several runtimes. The same local
+        // write count on unrelated atlases does not imply the same pixels.
+        let revision = ImageAtlasRevisionSeed.allocate()
+        self.generation = revision
+        self.baseGeneration = revision
+        self.pageChanges[0] = PageChange(revision: revision, rawRevision: revision)
         self.targetWidth = w
         self.targetHeight = h
         self.pageZero = R8Atlas(width: 1, height: 1)
@@ -1551,11 +1890,13 @@ public final class GlyphAtlas: @unchecked Sendable {
         return 1 + overflowPages.count
     }
 
-    /// Alpha texels for a page returned by `Entry.page` / `PositionedGlyph.atlasPage` (`atlas.rs:253`).
+    /// CPU rows for a page. A GPU-only page has no dense storage. Use
+    /// `readPageAlpha` for packed bitmap masks or `atlases` for all deferred fills.
     public func pageData(_ page: Int) -> [UInt8]? {
         lock.lock()
         defer { lock.unlock() }
         guard page >= 0 && page <= overflowPages.count else { return nil }
+        if sparseMasks.backing == .gpu { return denseMaskPageLocked(page)?.texels ?? [] }
         if let plan = maskPagePlanLocked(page) { return plan.cpuAtlas().texels }
         if page == 0 {
             return backingAllocated ? pageZero.texels : []
@@ -1568,6 +1909,7 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     internal struct PageSnapshot {
         let baseUsedRows: Int
+        let pageRows: [GlyphPageRows]
         let bases: [R8Atlas]
         let fills: [OutlineMaskPlan?]
         let revisions: [UInt64]
@@ -1575,6 +1917,9 @@ public final class GlyphAtlas: @unchecked Sendable {
         let patches: [GlyphAtlasPatch?]
         let rawPatches: [GlyphAtlasPatch?]
         let generation: UInt64
+        let pageEpochs: [UInt64]
+        let overwriteEpochs: [UInt64]
+        let globalClock: UInt64
     }
 
     /// Page-local CPU rasters. Vertically stacked snapshots remain available via compositedAtlas().
@@ -1589,10 +1934,17 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     internal func framePages() -> PageSnapshot {
         lock.withLock {
+            #if DEBUG && !os(WASI)
+            if let recorder = fillRecorder { recordFillsLocked(pendingFillsLocked(), to: recorder) }
+            #endif
             if !outlineMaskFills.isEmpty, let cpuMaskPool {
                 fillQueuedMasksLocked(on: cpuMaskPool)
+            } else {
+                flushCPUOnlyFillsLocked()
             }
-            if let publishedPages, publishedPages.generation == generation { return publishedPages }
+            if let publishedPages, publishedPages.generation == generation,
+               publishedPages.globalClock == clock &- pageClock,
+               publishedPages.pageEpochs.count == 1 + overflowPages.count { return publishedPages }
             let bases = (0...overflowPages.count).map { fullPageAtlasLocked($0) }
             var revisions: [UInt64] = [], rawRevisions: [UInt64] = [], patches: [GlyphAtlasPatch?] = []
             var rawPatches: [GlyphAtlasPatch?] = []
@@ -1609,23 +1961,72 @@ public final class GlyphAtlas: @unchecked Sendable {
                 }
             }
             // A recycled shelf keeps its old texels. Only a fresh page guarantees a zero tail.
-            let baseUsedRows = maskPageEpochs[0] == nil ? (page0Shelf.usedRows()?.1 ?? 0) : targetHeight
-            let snapshot = PageSnapshot(baseUsedRows: baseUsedRows, bases: bases, fills: maskPagePlansLocked(bases: bases),
-                                revisions: revisions, rawRevisions: rawRevisions, patches: patches, rawPatches: rawPatches, generation: generation)
+            let pageRows = bases.indices.map { page in
+                GlyphPageRows(shelf: shelfLocked(page).usedRows()?.1 ?? 0,
+                              external: sparseMasks.pages[page].externalRows,
+                              pending: dirtyRowsLocked(page)?.1 ?? 0)
+            }
+            let baseUsedRows = maskPageEpochs[0] == nil ? pageRows[0].required : targetHeight
+            let snapshot = PageSnapshot(baseUsedRows: baseUsedRows, pageRows: pageRows, bases: bases, fills: maskPagePlansLocked(bases: bases),
+                                revisions: revisions, rawRevisions: rawRevisions, patches: patches, rawPatches: rawPatches, generation: generation,
+                                pageEpochs: bases.indices.map { pageGenLocked(UInt16($0)) },
+                                overwriteEpochs: bases.indices.map { sparseMasks.pages[$0].overwriteEpoch },
+                                globalClock: clock &- pageClock)
+            clearPendingFillsLocked()
             publishedPages = snapshot
             return snapshot
         }
     }
 
-    /// Publishes the CPU-painted rows to the next GPU upload and retires their fill recipes.
+    /// Explicit drains consume only unsubmitted reservations. Moving a complete
+    /// window back to the CPU also restores previously submitted GPU masks.
+    internal func materializePendingMasks(on pool: CpuBootPool?, threads: Int) -> CpuBoot.FillReport {
+        lock.withLock {
+            let pages = takeFillsLocked(onCPU: true)
+            guard !pages.isEmpty else { return .init() }
+            var jobs: [QueuedOutlineFill] = []
+            jobs.reserveCapacity(pages.reduce(0) { $0 + $1.fills.count })
+            for (page, fills) in pages {
+                for var job in fills {
+                    job.rect.y += UInt32(page * targetHeight)
+                    jobs.append(job)
+                }
+            }
+            let report = rasterizeMasksLocked(jobs, on: pool, threads: threads)
+            hasBGRFills = outlineMaskFills.contains { $0.fill.isLCDBGR }
+            syncMaskGaugeLocked()
+            return report
+        }
+    }
+
     private func fillQueuedMasksLocked(on pool: CpuBootPool) {
+        guard rasterizeMasksLocked(outlineMaskFills, on: pool, threads: pool.threads).masks > 0 else { return }
+        clearPendingFillsLocked()
+        for sparse in sparseMasks.pages { sparse.fillReceipt = nil }
+        hasBGRFills = false
+        outlineMaskFills.removeAll(keepingCapacity: true)
+        syncMaskGaugeLocked()
+    }
+
+    /// Publishes CPU-painted rows to the next GPU upload. The CPU job receives
+    /// page-local coordinates, while the gutter and receipt use the original page.
+    private func rasterizeMasksLocked(
+        _ jobs: [QueuedOutlineFill], on pool: CpuBootPool?, threads: Int
+    ) -> CpuBoot.FillReport {
         let start = RuneExecutionContext.uptimeNanoseconds
-        let pageJobs = outlineMaskFills.map { item in
+        let pageJobs = jobs.map { item in
             var job = item
             job.rect.y %= UInt32(targetHeight)
             return job
         }
-        let filled = withOutlineStore { pool.fillMasks(pageJobs, store: $0) }
+        let filled = withOutlineStore { store in
+            if let pool { return pool.fillRetainedMasks(pageJobs, store: store) }
+            let batch = CpuBootMaskBatch(pageJobs)
+            let exec = CpuBootSpawnExec(min(max(1, threads), batch.requestedThreads))
+            exec.run { batch.work(store, using: OutlineF8.self) }
+            return batch
+        }
+        guard filled.isReady else { return .init() }
         let covered = RuneExecutionContext.uptimeNanoseconds
         generation &+= 1
         baseGeneration = generation
@@ -1633,29 +2034,25 @@ public final class GlyphAtlas: @unchecked Sendable {
         savedPagePlans = nil
         publishedPages = nil
         combinedSnapshot = nil
-        for (job, bytes) in zip(outlineMaskFills, filled.masks) {
+        for (job, bytes) in zip(jobs, filled.masks) {
             let r = job.rect
             let page = Int(r.y) / targetHeight
             let x = Int(r.x), y = Int(r.y) % targetHeight, w = Int(r.z), h = Int(r.w)
-            ensureBackingLocked(page: page, needRows: y + h + 1)
-            if page == 0 {
-                blitWithGutter(into: &pageZero.texels, pageWidth: targetWidth, dstX: x, dstY: y,
-                               bw: w, bh: h, bitmap: bytes)
-                page0Dirty = page0Dirty.map { (min($0.0, y - 1), max($0.1, y + h + 1)) } ?? (y - 1, y + h + 1)
-            } else {
-                blitWithGutter(into: &overflowPages[page - 1].atlas.texels, pageWidth: targetWidth,
-                               dstX: x, dstY: y, bw: w, bh: h, bitmap: bytes)
-                let dirty = overflowPages[page - 1].dirty
-                overflowPages[page - 1].dirty = dirty.map { (min($0.0, y - 1), max($0.1, y + h + 1)) } ?? (y - 1, y + h + 1)
-            }
+            writeMaskLocked(page, x: x, y: y, w: w, h: h, bitmap: bytes)
+            sparseMasks.pages[page].didWrite()
             pageChanges[page, default: PageChange()].write(
                 SIMD4(x - 1, y - 1, x + w + 1, y + h + 1), generation: generation, raw: true)
         }
-        fillStats.masks &+= UInt64(outlineMaskFills.count)
-        fillStats.texels &+= filled.texels
-        fillStats.coverNs &+= covered - start
-        fillStats.copyNs &+= RuneExecutionContext.uptimeNanoseconds - covered
-        outlineMaskFills.removeAll(keepingCapacity: true)
+        let report = CpuBoot.FillReport(
+            threads: min(filled.requestedThreads, pool?.threads ?? CpuBootSpawnExec(threads).threads),
+            masks: jobs.count, texels: filled.texels, coverNs: covered - start,
+            copyNs: RuneExecutionContext.uptimeNanoseconds - covered
+        )
+        fillStats.masks &+= UInt64(report.masks)
+        fillStats.texels &+= report.texels
+        fillStats.coverNs &+= report.coverNs
+        fillStats.copyNs &+= report.copyNs
+        return report
     }
 
     /// Returns a single `R8Atlas` containing all active pages stacked vertically (`width x (height * pageCount)`).
@@ -1671,7 +2068,8 @@ public final class GlyphAtlas: @unchecked Sendable {
         let single = overflowPages.isEmpty
         let plan = OutlineMaskPlan(base: base ?? compositedBaseLocked(), curves: curves,
                                    fills: outlineMaskFills, baseGeneration: single ? rawGlyphRevisionLocked(page: 0) : baseGeneration,
-                                   epoch: single ? maskEpochLocked(page: 0) : resetsCount)
+                                   epoch: single ? maskEpochLocked(page: 0) : resetsCount,
+                                   receipt: single ? sparseMasks.pages[0].receiptForCurrentFills() : .init())
         savedMaskPlan = (generation, plan)
         return plan
     }
@@ -1697,7 +2095,8 @@ public final class GlyphAtlas: @unchecked Sendable {
         let plans: [OutlineMaskPlan?] = bases.indices.map { page in
             guard !perPage[page].isEmpty else { return nil }
             return OutlineMaskPlan(base: bases[page], curves: curves, fills: perPage[page],
-                                   baseGeneration: rawGlyphRevisionLocked(page: page), epoch: maskEpochLocked(page: page))
+                                   baseGeneration: rawGlyphRevisionLocked(page: page), epoch: maskEpochLocked(page: page),
+                                   receipt: sparseMasks.pages[page].receiptForCurrentFills())
         }
         savedPagePlans = (generation, plans)
         return plans
@@ -1719,31 +2118,14 @@ public final class GlyphAtlas: @unchecked Sendable {
         let pageH = max(1, targetHeight)
         let pageBytes = pageW * pageH
         var combined = [UInt8](repeating: 0, count: pageBytes * total)
-        if backingAllocated && pageZero.width == pageW && pageZero.height == pageH && pageZero.texels.count == pageBytes {
-            combined.replaceSubrange(0..<pageBytes, with: pageZero.texels)
-        } else if backingAllocated && !pageZero.texels.isEmpty {
-            let copyRows = min(pageH, pageZero.height)
-            let copyCols = min(pageW, pageZero.width)
-            for row in 0..<copyRows {
-                let srcStart = row * pageZero.width
-                let dstStart = row * pageW
-                combined.replaceSubrange(dstStart..<(dstStart + copyCols), with: pageZero.texels[srcStart..<(srcStart + copyCols)])
-            }
-        }
-        for i in overflowPages.indices {
-            let pageAtlas = overflowPages[i].atlas
-            let dstBase = (i + 1) * pageBytes
-            if pageAtlas.width == pageW && pageAtlas.height == pageH && pageAtlas.texels.count == pageBytes {
-                combined.replaceSubrange(dstBase..<(dstBase + pageBytes), with: pageAtlas.texels)
-            } else if !pageAtlas.texels.isEmpty && pageAtlas.width > 0 {
-                let copyRows = min(pageH, pageAtlas.height)
-                let copyCols = min(pageW, pageAtlas.width)
-                for row in 0..<copyRows {
-                    let srcStart = row * pageAtlas.width
-                    guard srcStart + copyCols <= pageAtlas.texels.count else { break }
-                    let dstStart = dstBase + row * pageW
-                    combined.replaceSubrange(dstStart..<(dstStart + copyCols), with: pageAtlas.texels[srcStart..<(srcStart + copyCols)])
-                }
+        for page in 0..<total {
+            let base = page * pageBytes
+            if let raw = denseMaskPageLocked(page) {
+                let count = min(pageBytes, raw.texelCount)
+                combined.replaceSubrange(base..<(base + count), with: raw.texels.prefix(count))
+            } else if sparseMasks.pages[page].hasMasks {
+                let snapshot = sparseMasks.pages[page].snapshot(width: pageW, height: pageH)
+                combined.replaceSubrange(base..<(base + pageBytes), with: snapshot.makeTexels())
             }
         }
         let result = R8Atlas(width: pageW, height: pageH * total, texels: combined)
@@ -1767,33 +2149,221 @@ public final class GlyphAtlas: @unchecked Sendable {
         return clock
     }
 
+    /// Global structural changes, excluding local shelf reuse and appended pages.
+    public var globalClock: UInt64 { lock.withLock { clock &- pageClock } }
+
+    /// One generation per physical slot. Unallocated pages have generation zero.
+    public func pageGens() -> [UInt64] {
+        lock.withLock { (0..<Self.maxOverflowPages).map { pageGenLocked(UInt16($0)) } }
+    }
+
+    internal func emissionEpochs(globalOnly: Bool) -> (pages: UInt64, colors: UInt64) {
+        lock.withLock { (globalOnly ? clock &- pageClock : clock, colorRetirementEpoch) }
+    }
+
+    /// Frame-local lookup for a motion recording. Desktop text packs a
+    /// whole run in one tile and crops each grapheme to its covered rows.
+    /// A quarter-pixel shift can hide or reveal a row of faint edge pixels.
+    /// Match those columns to the resting tile so the recorder measures
+    /// translation independently of that change in the crop.
+    struct GlideProbe {
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        fileprivate var resting: [SIMD3<Int>: Entry] = [:]
+        fileprivate var count = -1
+        #endif
+    }
+
+    func motionCrop(_ glyph: PositionedGlyph, probe: inout GlideProbe) -> SIMD2<Float> {
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        guard glyph.maskSlot != 0, glyph.maskShiftY != 0 else { return .zero }
+        let slot = glyph.maskSlot
+        let origin = SIMD3(Int(slot & 0xffff), Int((slot >> 16) & 0xffff), Int(glyph.atlasPage))
+        if probe.resting[origin] == nil {
+            lock.withLock {
+                guard probe.count != portableGlyphCache.count else { return }
+                probe.count = portableGlyphCache.count
+                for case (.desktop(var key), let cached) in portableGlyphCache where key.phase.y != 0 {
+                    key.phase.y = 0
+                    let entry = cached.entry
+                    // The shifted run can add one trailing row to its last
+                    // tile to sample the lower bilinear neighbor.
+                    guard let rest = portableGlyphCache[.desktop(key)]?.entry,
+                          rest.pixelSize.x == entry.pixelSize.x,
+                          (0...1).contains(entry.pixelSize.y - rest.pixelSize.y) else { continue }
+                    probe.resting[SIMD3(entry.pixelOrigin.x, entry.pixelOrigin.y, Int(entry.page))] = rest
+                }
+            }
+        }
+        guard let rest = probe.resting[origin] else { return .zero }
+        let uv = glyph.uv * SIMD4(Float(targetWidth), Float(targetHeight), Float(targetWidth), Float(targetHeight))
+        let left = Int(uv.x.rounded()) - origin.x, right = Int(uv.z.rounded()) - origin.x
+        guard left >= 0, right <= rest.pixelSize.x, left < right,
+              let rows = desktopCoveredRows(of: rest, columns: left..<right) else { return .zero }
+        return SIMD2(Float(origin.y + rows.lowerBound) - uv.y.rounded(),
+                     Float(origin.y + rows.upperBound) - uv.w.rounded())
+        #else
+        return .zero
+        #endif
+    }
+
+    /// Glyph placement histories are bounded by the resident atlas entries.
+    /// No second table is needed to retire a phase with an evicted page.
+    internal func glyphShifts() -> [SIMD3<UInt32>: Float] {
+        lock.withLock {
+            var shifts: [SIMD3<UInt32>: Float] = [:]
+            func insert(_ entry: Entry, _ phase: Int) {
+                guard phase > 0 else { return }
+                let x = Float(entry.pixelOrigin.x), y = Float(entry.pixelOrigin.y), page = Float(entry.page)
+                shifts[SIMD3(x.bitPattern, y.bitPattern, page.bitPattern)] = Float(phase) / Float(Self.glidePhases)
+            }
+            #if canImport(CoreText) && canImport(CoreGraphics)
+            for (key, cached) in glyphCache where key.subpixelYBin != 0 && key.smoothing.isOutlineMode {
+                insert(cached.entry, Int(key.subpixelYBin))
+            }
+            #elseif canImport(CRuneDesktopText)
+            for (key, cached) in portableGlyphCache {
+                if case .desktop(let mask) = key { insert(cached.entry, mask.phase.y) }
+            }
+            #endif
+            return shifts
+        }
+    }
+
     /// Pins the pages of a previously emitted layout before any new mask can recycle them.
     internal func retainPages(_ pages: Set<UInt16>, since resets: UInt64?) -> Bool {
+        retainPages(pages, since: resets, glyphs: [])
+    }
+
+    /// A reset counter recorded per page lets us validate any older draw
+    /// directly, including one skipped by a prior frame's viewport.
+    private func intactLocked(_ pages: Set<UInt16>, since generation: UInt64) -> Bool {
+        guard generation <= resetsCount, generation >= outlineResetEpoch else { return false }
+        for page in pages {
+            let index = Int(page)
+            guard index <= overflowPages.count, maskEpochLocked(page: index) <= generation else { return false }
+        }
+        return true
+    }
+
+    internal func pagesAreIntact(_ pages: Set<UInt16>, since generation: UInt64) -> Bool {
+        lock.withLock { intactLocked(pages, since: generation) }
+    }
+
+    internal func retainPages(_ pages: Set<UInt16>, since resets: UInt64?, glyphs: [PositionedGlyph]) -> Bool {
         lock.withLock {
-            guard resets == resetsCount else { return false }
+            guard let resets, intactLocked(pages, since: resets) else { return false }
             for page in pages { touchLocked(page: page, texels: 0) }
+            for glyph in glyphs where glyph.colorGlyphIndex == nil && pages.contains(glyph.atlasPage) {
+                touchGlyphLocked(glyph, area: nil)
+            }
             return true
+        }
+    }
+
+    private func validPagesLocked(_ pages: UInt8, since generation: UInt64) -> UInt8 {
+        guard generation <= resetsCount, generation >= outlineResetEpoch else { return 0 }
+        var valid = pages
+        for page in 0..<Self.maxOverflowPages where pages & (1 << page) != 0 {
+            if page > overflowPages.count || maskEpochLocked(page: page) > generation {
+                valid &= ~(1 << page)
+            }
+        }
+        return valid
+    }
+
+    /// Keep the other phase variants warm when an independent shelf was recycled.
+    internal func retainSurvivingPages(_ pages: UInt8, since generation: UInt64) -> UInt8 {
+        lock.withLock {
+            let valid = validPagesLocked(pages, since: generation)
+            for page in 0..<Self.maxOverflowPages where valid & (1 << page) != 0 {
+                touchLocked(page: UInt16(page), texels: 0)
+            }
+            return valid
         }
     }
 
     /// Pin cached phase variants only if every shelf they reference predates the receipt.
     internal func retainGlyphPlacements(_ pages: UInt8, since generation: UInt64) -> Bool {
         lock.withLock {
-            guard outlineResetEpoch <= generation else { return false }
+            guard generation >= outlineResetEpoch, generation <= resetsCount,
+                  pages == validPagesLocked(pages, since: generation) else { return false }
             for page in 0..<Self.maxOverflowPages where pages & (1 << page) != 0 {
-                guard maskEpochLocked(page: page) <= generation, page <= overflowPages.count else { return false }
                 touchLocked(page: UInt16(page), texels: 0)
             }
             return true
         }
     }
 
-    internal func touchGlyphPlacements(_ texels: SIMD8<UInt32>) {
+    struct ReplayEpoch: Equatable {
+        let resets: UInt64
+        let global: UInt64
+        let colors: UInt64
+    }
+
+    var replayEpoch: ReplayEpoch {
         lock.withLock {
-            for page in 0..<Self.maxOverflowPages where texels[page] != 0 && page <= overflowPages.count {
-                touchLocked(page: UInt16(page), texels: texels[page])
-            }
+            ReplayEpoch(resets: resetsCount, global: clock &- pageClock, colors: colorRetirementEpoch)
         }
+    }
+
+    /// Bits 0...7 identify individual mask pages. Color and unpaged
+    /// placements use separate witnesses, independent of shelf reuse.
+    func retiredReplayPages(since stamp: ReplayEpoch) -> UInt16 {
+        lock.withLock {
+            var mask: UInt16 = stamp.colors == colorRetirementEpoch ? 0 : 1 << 8
+            if stamp.global != clock &- pageClock { mask |= 0x2ff }
+            else if stamp.resets != resetsCount {
+                mask |= UInt16(~validPagesLocked(.max, since: stamp.resets))
+            }
+            return mask
+        }
+    }
+
+    /// Page zero stays resident. Retain secondary pages for a full frame
+    /// after their most recent use, including replay and explicit frame pins.
+    public func gpuPageEvictable(_ page: Int) -> Bool {
+        lock.withLock { page > 0 && (page > overflowPages.count || shelfLocked(page).used == .idle) }
+    }
+
+    internal func liveMaskTexels(on page: Int) -> UInt32 {
+        lock.withLock { (0...overflowPages.count).contains(page) ? shelfLocked(page).liveTexels : 0 }
+    }
+
+    internal func touchMask(_ entry: Entry) {
+        lock.withLock { touchMaskLocked(entry) }
+    }
+
+    internal func touchMask(_ slot: BorderedSlot) {
+        lock.withLock {
+            guard pageGenLocked(slot.page) == slot.pageGen else { return }
+            touchLocked(page: slot.page, texels: UInt32(slot.side * slot.side), origin: SIMD2(slot.x, slot.y))
+        }
+    }
+
+    internal func touchMask(_ glyph: PositionedGlyph, area: UInt32) {
+        lock.withLock { touchGlyphLocked(glyph, area: area) }
+    }
+
+    private func touchGlyphLocked(_ glyph: PositionedGlyph, area: UInt32?) {
+        let page = glyph.atlasPage, uv = glyph.uv
+        if glyph.maskSlot != 0 {
+            let slot = glyph.maskSlot
+            touchLocked(page: page, texels: UInt32(slot >> 32),
+                        origin: SIMD2(Int(slot & 0xffff), Int((slot >> 16) & 0xffff)))
+            return
+        }
+        guard uv.x > 0, uv.y > 0, uv.z > uv.x, uv.w > uv.y, uv.z <= 1, uv.w <= 1 else { return }
+        let x = Int((uv.x * Float(targetWidth)).rounded())
+        let y = Int((uv.y * Float(targetHeight)).rounded())
+        let texels = area ?? UInt32(clamping:
+            Int(((uv.z - uv.x) * Float(targetWidth)).rounded()) *
+            Int(((uv.w - uv.y) * Float(targetHeight)).rounded()))
+        touchLocked(page: page, texels: texels, origin: SIMD2(x, y))
+    }
+
+    private func touchMaskLocked(_ entry: Entry) {
+        touchLocked(page: entry.page, texels: UInt32(clamping: entry.pixelSize.x * entry.pixelSize.y),
+                    origin: entry.pixelOrigin)
     }
 
     /// Number of shelf page resets since creation (`atlas.rs:258`).
@@ -1801,6 +2371,19 @@ public final class GlyphAtlas: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return resetsCount
+    }
+
+    /// Wrapping count of otherwise valid placements denied because every
+    /// page was in use. Unlike page resets, a miss leaves earlier quads valid.
+    public var missed: UInt64 { lock.withLock { missesCount } }
+
+    /// A retry may fill in omitted glyphs once earlier page pins are released.
+    public var missedThisFrame: Bool { lock.withLock { frameCapacityMiss } }
+
+    /// A draw can be kept only if all placements succeeded and none of its
+    /// page coordinates were recycled while building the draw.
+    internal var placementStatus: (resets: UInt64, missed: UInt64) {
+        lock.withLock { (resetsCount, missesCount) }
     }
 
     /// Number of glyphs and icons placed into the atlas since creation (`atlas.rs:263`).
@@ -1814,16 +2397,9 @@ public final class GlyphAtlas: @unchecked Sendable {
     public func invalidate() {
         lock.lock()
         defer { lock.unlock() }
-        page0Dirty = page0Shelf.usedRows()
-        for i in overflowPages.indices {
-            overflowPages[i].dirty = overflowPages[i].shelf.usedRows()
-        }
         generation &+= 1
         baseGeneration = generation
-        for page in 0...overflowPages.count {
-            let atlas = page == 0 ? pageZero : overflowPages[page - 1].atlas
-            pageChanges[page, default: PageChange()].write(SIMD4(0, 0, atlas.width, atlas.height), generation: generation, raw: true)
-        }
+        for page in 0...overflowPages.count { resendMaskRowsLocked(page) }
     }
 
     /// Marks `page` as used in the current frame (`atlas.rs:299`).
@@ -1849,29 +2425,21 @@ public final class GlyphAtlas: @unchecked Sendable {
     internal func beginFrame(pinnedMask: UInt32, pinOutlines: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        frameCapacityMiss = false
+        for page in sparseMasks.pages.indices { acceptSparseUploadsLocked(page) }
         let recycledOutlines = outlineLock.withLock { outlineStorage?.store.beginFrame(pinned: pinOutlines) == true }
         if recycledOutlines {
-            evictionCandidates.removeAll(keepingCapacity: true)
-            // Captured frames own their immutable curves and atlas-fill plans. New layouts must
-            // resolve every old outline-backed placement, even when its page was not recycled.
-            #if canImport(CoreText) && canImport(CoreGraphics)
-            glyphCache = glyphCache.filter { $0.value.entry.outlineGroup == nil }
-            #endif
-            #if canImport(CRuneDesktopText) && !canImport(CoreText)
-            portableGlyphCache = portableGlyphCache.filter { $0.value.entry.desktopTile == nil }
-            #endif
-            lcdOutlineMasks.removeAll(keepingCapacity: true)
-            lcdGroupMasks.removeAll(keepingCapacity: true)
-            outlineMaskFills.removeAll(keepingCapacity: true)
-            savedMaskPlan = nil
-            savedPagePlans = nil
-            clock &+= 1
-            resetsCount &+= 1
-            outlineResetEpoch = resetsCount
-            generation &+= 1
-            baseGeneration = generation
+            forgetOutlineMasksLocked()
+        } else if let plan = savedMaskPlan?.plan ?? savedPagePlans?.plans.compactMap({ $0 }).first,
+                  let source = plan.curves.payload.sources,
+                  !plan.curves.payload.values.isEmpty && source.uploaded >= plan.curves.usedTexels {
+            // Re-publish the immutable placement list without retaining the
+            // acknowledged upload through an otherwise unchanged resting frame.
+            discardMaskSnapshotsLocked()
         }
+        beginOutlineEpochLocked(pinned: pinOutlines)
         frameSequence &+= 1
+        if !replayedColors.isEmpty { replayedColors.removeAll(keepingCapacity: true) }
         #if os(Windows)
         lastWindowsMask = nil
         #endif
@@ -1886,13 +2454,16 @@ public final class GlyphAtlas: @unchecked Sendable {
             totalLive += UInt64(shelfLocked(p).liveTexels)
         }
         let halfPage = max(1, UInt64(targetWidth * targetHeight / 2))
-        let needed = min(Self.maxOverflowPages, max(Self.maxSteadyPages, Int(totalLive / halfPage) + Self.maxSteadyPages))
+        let needed = min(Self.maxOverflowPages, max(steadyPages, Int(totalLive / halfPage) + steadyPages))
         let fullCount = (0..<total).filter { shelfLocked($0).full }.count
         if fullCount >= needed || total > needed {
             let keep = min(needed, total)
             if let oldest = (0..<keep)
                 .filter({ p in shelfLocked(p).full && (pinnedMask & (UInt32(1) << min(p, 31))) == 0 })
-                .min(by: { shelfLocked($0).age < shelfLocked($1).age }) {
+                .min(by: {
+                    let a = shelfLocked($0), b = shelfLocked($1)
+                    return (a.liveTexels, a.age) < (b.liveTexels, b.age)
+                }) {
                 evictPageLocked(oldest)
             }
             for p in keep..<total {
@@ -1906,6 +2477,8 @@ public final class GlyphAtlas: @unchecked Sendable {
                     break
                 }
                 overflowPages.removeLast()
+                sparseMasks.removeLast()
+                syncMaskGaugeLocked()
                 publishedPages = nil
                 pageChanges.removeValue(forKey: last)
                 combinedSnapshot = nil
@@ -1925,8 +2498,34 @@ public final class GlyphAtlas: @unchecked Sendable {
         return recycledOutlines
     }
 
+    #if canImport(CRuneDesktopText) && !canImport(CoreText)
+    /// Desktop mask keys retain the run's original bytes. Remove those keys even
+    /// when another frame still uses the already-rasterized pixels.
+    fileprivate func forgetDesktopSources(_ sources: Set<TextUTF8Key>) {
+        lock.lock()
+        defer { lock.unlock() }
+        evictionCandidates.removeAll(keepingCapacity: true)
+        for case .desktop(let key) in portableGlyphCache.keys where sources.contains(key.text) {
+            portableGlyphCache.removeValue(forKey: .desktop(key))
+        }
+        for case .desktop(let key, let width, let height) in colorGlyphCache.keys where sources.contains(key.text) {
+            if let removed = colorGlyphCache.removeValue(forKey: .desktop(key, width: width, height: height)) {
+                colorGlyphBytes -= removed.entry.rgba.count
+                colorGlyphByIndex.removeValue(forKey: removed.entry.index)
+            }
+        }
+        #if os(WASI)
+        lastBrowserMask = nil
+        lastBrowserGeometry = nil
+        browserWhiteRows = browserWhiteRows.filter { !sources.contains($0.key.text) }
+        #endif
+    }
+    #endif
+
     /// Drops glyph and icon cache entries older than 1 frame (`GlyphCache::drop_orphans`, `#905`).
-    public func dropOrphans() {
+    public func dropOrphans() { dropOrphans(atRest: true) }
+
+    fileprivate func dropOrphans(atRest: Bool) {
         lock.lock()
         defer { lock.unlock() }
         evictionCandidates.removeAll(keepingCapacity: true)
@@ -1945,8 +2544,13 @@ public final class GlyphAtlas: @unchecked Sendable {
             glyphCache = glyphCache.filter { (f &- $0.value.lastFrame) <= 1 }
         }
         #endif
-        if !colorGlyphCache.isEmpty && colorGlyphCache.values.contains(where: { (f &- $0.lastFrame) > 1 }) {
-            colorGlyphCache = colorGlyphCache.filter { (f &- $0.value.lastFrame) <= 1 }
+        // A soft trim must not touch color slots as they can still be
+        // referenced by a frame in progress. Below the idle floor the
+        // small emoji working set survives even an idle sweep.
+        if atRest && colorGlyphBytes > Self.colorGlyphIdleBudgetBytes {
+            colorGlyphCache = colorGlyphCache.filter {
+                $0.value.lastFrame == f || replayedColors.contains($0.value.entry.index)
+            }
             var liveIndices = Set<UInt32>(minimumCapacity: colorGlyphCache.count)
             var totalBytes = 0
             for v in colorGlyphCache.values {
@@ -1981,20 +2585,150 @@ public final class GlyphAtlas: @unchecked Sendable {
         return colorGlyphByIndex[index]
     }
 
+    /// A retained color glyph can replay without rasterizing or touching
+    /// its source key. Pin by slot in constant time for the next idle sweep.
+    fileprivate func touchColor(_ index: UInt32) {
+        guard index != 0 else { return }
+        lock.withLock {
+            if colorGlyphByIndex[index] != nil { replayedColors.insert(index) }
+        }
+    }
+
     /// True once at least one mask/glyph/icon has triggered CPU backing allocation (`#830`).
     public var hasAllocatedBacking: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return backingAllocated
+        return backingAllocated || overflowPages.contains { $0.atlas.texelCount > 0 }
     }
+
+    /// Number of rows with live placements or staged writes on this page.
+    public func pageUsedRows(_ page: Int) -> Int {
+        lock.withLock {
+            guard page >= 0 && page <= overflowPages.count else { return 0 }
+            let dirty = page == 0 ? page0Dirty : overflowPages[page - 1].dirty
+            return max(dirty?.1 ?? 0, shelfLocked(page).usedRows()?.1 ?? 0)
+        }
+    }
+
+    /// Backing is eligible for reclamation only after an eviction. Untracked external
+    /// writes on otherwise idle shelves must survive a trim.
+    private func pageBudget(page: Int, _ shelf: ShelfState, dirty: (Int, Int)?) -> (used: Int, keep: Int) {
+        let rows = max(dirty?.1 ?? 0, shelf.usedRows()?.1 ?? 0, sparseMasks.pages[page].externalRows)
+        guard shelf.evicted else { return (rows * targetWidth, .max) }
+        guard rows > 0 else { return (0, 0) }
+        return (rows * targetWidth, min(targetHeight, 2 * growCPURowsLocked(needRows: rows)) * targetWidth)
+    }
+
+    /// CPU glyph mask pages and outline storage. Query the backing heaps without building
+    /// padded GPU upload images or forcing an outline atlas to be allocated.
+    public func cpuResidency() -> AtlasCpuResidency {
+        var result = AtlasCpuResidency.zero
+        lock.withLock {
+            func add(_ page: Int, _ atlas: R8Atlas, _ shelf: ShelfState, _ dirty: (Int, Int)?) {
+                let allocated = atlas.texels.capacity
+                guard allocated > 0 else { return }
+                let budget = pageBudget(page: page, shelf, dirty: dirty)
+                let pinned = min(allocated, budget.keep)
+                result.addClassified(allocated: UInt64(allocated), used: UInt64(min(atlas.texels.count, budget.used)),
+                                     pinned: UInt64(pinned), evictable: UInt64(allocated - pinned))
+            }
+            if backingAllocated { add(0, pageZero, page0Shelf, page0Dirty) }
+            for (index, page) in overflowPages.enumerated() { add(index + 1, page.atlas, page.shelf, page.dirty) }
+            for sparse in sparseMasks.pages { result += sparse.residency() }
+        }
+        outlineLock.withLock {
+            if let outlines = outlineStorage {
+                result += outlines.store.cpuResidencyBytes()
+                let sources = UInt64(outlines.store.sourceBytes)
+                if sources > 0 { result.addPinned(sources, sources) }
+            }
+        }
+        return result
+    }
+
+    public var hasMasks: Bool {
+        lock.withLock {
+            #if canImport(CoreText) && canImport(CoreGraphics)
+            if !glyphCache.isEmpty { return true }
+            #endif
+            if !colorGlyphCache.isEmpty || !colorGlyphByIndex.isEmpty { return true }
+            return page0Shelf.nonEmpty || !overflowPages.isEmpty || !portableGlyphCache.isEmpty ||
+                !iconCache.isEmpty || backingAllocated || page0Dirty != nil || !outlineMaskFills.isEmpty
+        } || hasOutlineRecords
+    }
+
+    /// Release excess CPU storage without invalidating referenced UVs, upload revisions
+    /// or active glyphs. Growth after an eviction keeps up to two times the live rows.
+    public func trimUnused() {
+        lock.withLock {
+            var changed = false
+            func trim(_ atlas: inout R8Atlas, _ budget: (used: Int, keep: Int)) {
+                guard atlas.texels.capacity > budget.keep else { return }
+                let targetRows = budget.used == 0 ? 0 : growCPURowsLocked(needRows: budget.used / targetWidth)
+                var bytes: [UInt8] = []
+                bytes.reserveCapacity(budget.keep)
+                bytes.append(contentsOf: atlas.texels.prefix(targetRows * targetWidth))
+                atlas.texels = bytes
+                atlas.height = max(1, bytes.count / targetWidth)
+                changed = true
+            }
+            if backingAllocated, page0Shelf.evicted {
+                let budget = pageBudget(page: 0, page0Shelf, dirty: page0Dirty)
+                trim(&pageZero, budget)
+                page0Shelf.evicted = false
+            }
+            for index in overflowPages.indices where overflowPages[index].shelf.evicted {
+                let budget = pageBudget(page: index + 1, overflowPages[index].shelf, dirty: overflowPages[index].dirty)
+                trim(&overflowPages[index].atlas, budget)
+                overflowPages[index].shelf.evicted = false
+            }
+            if changed {
+                if pageZero.texels.isEmpty, overflowPages.isEmpty {
+                    pageZero = R8Atlas()
+                    backingAllocated = false
+                }
+                combinedSnapshot = nil
+                publishedPages = nil
+                savedMaskPlan = nil
+                savedPagePlans = nil
+            }
+            func compact<K, V>(_ map: inout [K: V], floor: Int) {
+                if map.capacity > max(floor, 2 * map.count) {
+                    map = Dictionary(uniqueKeysWithValues: map.map { ($0.key, $0.value) })
+                }
+            }
+            compact(&portableGlyphCache, floor: 64)
+            compact(&iconCache, floor: 32)
+            compact(&lcdOutlineMasks, floor: 16)
+            compact(&lcdGroupMasks, floor: 16)
+            #if canImport(CoreText) && canImport(CoreGraphics)
+            compact(&glyphCache, floor: 64)
+            #endif
+            for page in sparseMasks.pages.indices {
+                acceptSparseUploadsLocked(page)
+                let shelf = shelfLocked(page)
+                if !shelf.nonEmpty { shelf.occupancy?.trimUnused() }
+                sparseMasks.pages[page].trimUnused()
+            }
+            syncMaskGaugeLocked()
+            if outlineMaskFills.capacity > max(16, 2 * outlineMaskFills.count) {
+                outlineMaskFills = outlineMaskFills.map { $0 }
+            }
+        }
+        OutlineExtractionScratch.trim(idleRest: false)
+        outlineLock.withLock { outlineStorage?.store.trimUnused() }
+        lock.withLock { trimOutlineEpochLocked(resting: false) }
+    }
+
+    /// Release placements and advance generations without switching renderers.
+    public func releaseMasksKeepingBacking() { releaseMasks(keepBacking: true) }
 
     /// Allocated CPU backing size in bytes (`0` for measure-only `TextSystem`s, starts at 256 KiB on
     /// default 2048×2048 pages and doubles in row steps as shelves fill, upstream #2260).
     public var allocatedBackingBytes: Int {
         lock.lock()
         defer { lock.unlock() }
-        guard backingAllocated else { return 0 }
-        return pageZero.texels.count + overflowPages.reduce(0) { $0 + $1.atlas.texels.count }
+        return (backingAllocated ? pageZero.texelCount : 0) + overflowPages.reduce(0) { $0 + $1.atlas.texelCount }
     }
 
     /// Total cached entries across R8 glyph/icon and RGBA color-glyph tables.
@@ -2083,15 +2817,22 @@ public final class GlyphAtlas: @unchecked Sendable {
     /// vertical interval, independent of how tall its neighbors made the shared tile.
     internal func desktopCoveredRows(of entry: Entry, columns: Range<Int>) -> Range<Int>? {
         if let tile = entry.desktopTile {
-            return withOutlineStore { store in
-                guard tile.generation == store.generation else { return nil }
-                return tile.coveredRows(columns: columns, store: store)
+            let result = withOutlineStore { store -> (Bool, Range<Int>?) in
+                guard tile.generation == store.generation else { return (false, nil) }
+                return (true, tile.coveredRows(columns: columns, store: store))
             }
+            if result.0 { return result.1 }
         }
         lock.lock()
         defer { lock.unlock() }
         let page = Int(entry.page)
         guard page <= overflowPages.count else { return nil }
+        if denseMaskPageLocked(page) == nil,
+           let bytes = readMaskLocked(page: page, origin: entry.pixelOrigin, size: entry.pixelSize, recover: true)?.pixels {
+            guard columns.lowerBound >= 0, columns.upperBound <= entry.pixelSize.x, !columns.isEmpty else { return nil }
+            return Self.coveredRows(0..<entry.pixelSize.y, columns: columns, stride: entry.pixelSize.x,
+                                    startY: 0, pixels: bytes)
+        }
         let source = page == 0 ? pageZero : overflowPages[page - 1].atlas
         let x = entry.pixelOrigin.x + columns.lowerBound
         let y = entry.pixelOrigin.y
@@ -2110,11 +2851,20 @@ public final class GlyphAtlas: @unchecked Sendable {
         defer { lock.unlock() }
         let page = Int(entry.page)
         guard page <= overflowPages.count else { return false }
-        let source = page == 0 ? pageZero : overflowPages[page - 1].atlas
         let w = entry.pixelSize.x
         let h = entry.pixelSize.y
-        let x0 = entry.pixelOrigin.x
-        let y0 = entry.pixelOrigin.y
+        let source: R8Atlas
+        let x0: Int, y0: Int
+        if denseMaskPageLocked(page) == nil,
+           let bytes = readMaskLocked(page: page, origin: entry.pixelOrigin, size: entry.pixelSize, recover: true)?.pixels {
+            source = R8Atlas(width: w, height: h, texels: bytes)
+            x0 = 0
+            y0 = 0
+        } else {
+            source = page == 0 ? pageZero : overflowPages[page - 1].atlas
+            x0 = entry.pixelOrigin.x
+            y0 = entry.pixelOrigin.y
+        }
         guard w > 0, h > 0, h < Int(UInt16.max), x0 >= 0, y0 >= 0, x0 + w <= source.width,
               (y0 + h - 1) * source.width + x0 + w <= source.texels.count else {
             return false
@@ -2227,7 +2977,11 @@ public final class GlyphAtlas: @unchecked Sendable {
                                bitmap: () -> Data?) -> ColorGlyphEntry? {
         let key = key.map { ColorGlyphKey.desktop($0, width: width, height: height) }
         if let key, let cached = lock.withLock({ cachedColorGlyphLocked(key) }) { return cached }
-        guard let pixels = bitmap() else { return nil }
+        let cached: [UInt8]? = lock.withLock {
+            guard case .desktop(let tile, _, _) = key else { return nil }
+            return cachedDesktopBytesLocked(tile, width: width, height: height, color: true)
+        }
+        guard let pixels = cached.map({ Data($0) }) ?? bitmap() else { return nil }
         return storeColorGlyph(key: key, size: SIMD2(width, height), bearing: .zero, pixels: pixels)
     }
 
@@ -2239,7 +2993,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let cached = lastBrowserMask, cached.source === source, cached.rgb == rgb {
-            touchLocked(page: cached.entry.page, texels: UInt32(size.x * size.y))
+            touchMaskLocked(cached.entry)
             return cached.entry
         }
         var variant = key
@@ -2256,12 +3010,12 @@ public final class GlyphAtlas: @unchecked Sendable {
         guard !overflow, size.x > 0, size.y > 0, pixels.count == count else { return nil }
         let fingerprint = BrowserCoverageShelf.fingerprint(pixels, size: size)
         for page in 0...overflowPages.count {
-            let sheet = page == 0 ? pageZero : overflowPages[page - 1].atlas
+            let sheet = denseMaskPageLocked(page) ?? fullPageAtlasLocked(page)
             if let origin = browserCoverage[page].origin(fingerprint, pixels: pixels, size: size, page: sheet.texels, stride: sheet.width) {
                 let invW = 1 / Float(max(1, targetWidth)), invH = 1 / Float(max(1, targetHeight))
                 let uv = SIMD4(Float(origin.x) * invW, Float(origin.y) * invH,
                                Float(origin.x + size.x) * invW, Float(origin.y + size.y) * invH)
-                touchLocked(page: UInt16(page), texels: UInt32(pixels.count))
+                touchLocked(page: UInt16(page), texels: UInt32(pixels.count), origin: origin)
                 return (uv, UInt16(page), origin)
             }
         }
@@ -2287,16 +3041,17 @@ public final class GlyphAtlas: @unchecked Sendable {
             portableGlyphCache.values[index].lastUsed = accessCounter
             portableGlyphCache.values[index].lastFrame = frameSequence
             let entry = portableGlyphCache.values[index].entry
-            touchLocked(page: entry.page, texels: UInt32(width * height))
+            touchMaskLocked(entry)
             return entry
         }
-        let tile = deferOutlineMasks ? deferredTile() : nil
+        let cached = key.flatMap { cachedDesktopBytesLocked($0, width: width, height: height, color: false) }
+        let tile = cached == nil && deferOutlineMasks ? deferredTile() : nil
         let fill = tile.flatMap { tile in withOutlineStore { $0.fill(for: tile) } }
         let coverage: [UInt8]?
         if fill != nil {
             coverage = nil
         } else {
-            guard let pixels = bitmap() else { return nil }
+            guard let pixels = cached ?? bitmap() else { return nil }
             coverage = pixels
         }
         #if os(WASI)
@@ -2346,7 +3101,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             portableGlyphCache.values[index].lastUsed = accessCounter
             portableGlyphCache.values[index].lastFrame = frameSequence
             let entry = portableGlyphCache.values[index].entry
-            touchLocked(page: entry.page, texels: UInt32(entry.pixelSize.x * entry.pixelSize.y))
+            touchMaskLocked(entry)
             lock.unlock()
             return entry
         }
@@ -2485,6 +3240,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             lcdFilterMode: lcdFilter.rawValue,
             geometryHash: profile.geometryHash,
             allowFontSmoothing: pipeline.dilate,
+            pipelineFlags: (pipeline.flatten ? 1 : 0) | (pipeline.hint ? 2 : 0),
             smoothingLevel: UInt8(clamping: smoothingLevel)
         )
         lock.lock()
@@ -2493,7 +3249,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             cached.lastUsed = accessCounter
             cached.lastFrame = frameSequence
             glyphCache[key] = cached
-            touchLocked(page: cached.entry.page, texels: UInt32(cached.entry.pixelSize.x * cached.entry.pixelSize.y))
+            touchMaskLocked(cached.entry)
             lock.unlock()
             return cached.entry
         }
@@ -2672,6 +3428,18 @@ public final class GlyphAtlas: @unchecked Sendable {
     }
     #endif
 
+    func removeDynamicIcon(_ id: UInt64) {
+        lock.withLock {
+            for key in iconCache.keys where key.icon.dynamicID == id {
+                iconCache.removeValue(forKey: key)
+            }
+        }
+    }
+
+    func hasIconKey(_ token: IconCacheKey) -> Bool {
+        lock.withLock { iconCache.keys.contains { $0.icon == token } }
+    }
+
     public static func rasterizeIconBitmap(
         _ icon: SVGIcon,
         pixelSize: Int,
@@ -2704,24 +3472,29 @@ public final class GlyphAtlas: @unchecked Sendable {
             rasterDrawn = nil
         }
         let (scaleQ, qScale) = SVGStrokeScale.quantize(strokeScale)
-        let key = IconKey(icon: icon, pixelSize: px, drawnSixtyFourths: q, mirrored: mirrored, strokeScaleQ: scaleQ)
+        let key = IconKey(icon: icon.cacheKey, pixelSize: px, drawnSixtyFourths: q, mirrored: mirrored, strokeScaleQ: scaleQ)
         lock.lock()
         if let index = iconCache.index(forKey: key) {
             accessCounter &+= 1
             iconCache.values[index].lastUsed = accessCounter
             iconCache.values[index].lastFrame = frameSequence
             let entry = iconCache.values[index].entry
-            touchLocked(page: entry.page, texels: UInt32(entry.pixelSize.x * entry.pixelSize.y))
+            let side = entry.pixelSize.x + 2
+            touchLocked(page: entry.page, texels: UInt32(side * side),
+                        origin: SIMD2(entry.pixelOrigin.x - 1, entry.pixelOrigin.y - 1))
             lock.unlock()
             return entry
         }
+        let size = UInt32(px) | (UInt32(q) << 24) | (mirrored ? 1 << 31 : 0)
+        let stable = MaskCache.StableKey.icon(icon, size: size, strokeScaleQ: scaleQ)
+        let cached = maskSession.read(stable, width: px, height: px)
         lock.unlock()
 
-        var bitmap = Self.rasterizeIconBitmap(icon, pixelSize: px, drawnSize: rasterDrawn, strokeScale: qScale)
+        var bitmap = cached ?? Self.rasterizeIconBitmap(icon, pixelSize: px, drawnSize: rasterDrawn, strokeScale: qScale)
         guard bitmap.contains(where: { $0 != 0 }) else {
             return nil
         }
-        if mirrored && px > 1 && bitmap.count >= px * px {
+        if cached == nil && mirrored && px > 1 && bitmap.count >= px * px {
             for row in 0..<px {
                 let rowBase = row * px
                 for col in 0..<(px / 2) {
@@ -2739,7 +3512,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         }
         let entry = placed.makeEntry(px: px)
         accessCounter &+= 1
-        iconCache[key] = (entry, accessCounter, frameSequence)
+        iconCache[key] = (entry, accessCounter, frameSequence, stable)
         evictLRUIfNeededLocked()
         lock.unlock()
         return entry
@@ -2753,7 +3526,8 @@ public final class GlyphAtlas: @unchecked Sendable {
         strokeScale: Float = 1.0
     ) -> Entry {
         let px = drawnSize != nil ? max(1, pixelSize) : max(4, pixelSize)
-        return rasterizeIconIfPlaced(icon, pixelSize: pixelSize, drawnSize: drawnSize, mirrored: mirrored, strokeScale: strokeScale)
+        let (resolved, _) = IconSwapRegistry.resolvedIcon(for: icon)
+        return rasterizeIconIfPlaced(resolved, pixelSize: pixelSize, drawnSize: drawnSize, mirrored: mirrored, strokeScale: strokeScale)
             ?? Entry(uv: .zero, pixelSize: SIMD2<Int>(px, px), bearingPx: .zero)
     }
 
@@ -2761,22 +3535,19 @@ public final class GlyphAtlas: @unchecked Sendable {
         page == 0 ? page0Shelf : overflowPages[page - 1].shelf
     }
 
-    private func touchLocked(page: UInt16, texels: UInt32) {
+    private func touchLocked(page: UInt16, texels: UInt32, origin: SIMD2<Int>? = nil) {
         if page == 0 {
-            page0Shelf.touch(texels: texels)
+            page0Shelf.touch(texels: texels, origin: origin)
         } else {
             let idx = Int(page) - 1
             if idx >= 0 && idx < overflowPages.count {
-                overflowPages[idx].shelf.touch(texels: texels)
+                overflowPages[idx].shelf.touch(texels: texels, origin: origin)
             }
         }
     }
 
     private func allocPageGenLocked() -> UInt64 {
-        let id = nextPageGen
-        nextPageGen = nextPageGen &+ 1
-        if nextPageGen == 0 { nextPageGen = 1 }
-        return id
+        GlyphPageEpoch.next()
     }
 
     private func pageGenLocked(_ page: UInt16) -> UInt64 {
@@ -2799,11 +3570,12 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     /// Records that dirty rows on `page` were consumed/uploaded by the renderer (`atlas/fill.rs` `rows_uploaded`).
     public func rowsUploaded(page: Int, rows: (Int, Int)) {
-        _ = (page, rows)
-        lock.lock()
-        uploadGen = uploadGen &+ 1
-        if uploadGen == 0 { uploadGen = 1 }
-        lock.unlock()
+        lock.withLock {
+            bumpUploadGenerationLocked()
+            if rows.0 < rows.1 {
+                requeueFillsLocked(page: page, rows: rows.0..<rows.1)
+            }
+        }
     }
 
     /// Maximum inner pixel side `px` that fits a `(px + 2) × (px + 2)` bordered icon tile plus shelf gutter.
@@ -2830,7 +3602,12 @@ public final class GlyphAtlas: @unchecked Sendable {
             return nil
         }
         let epoch = pageGenLocked(UInt16(page))
-        ensureBackingLocked(page: page, needRows: ay + side + 1)
+        if !usesSparseMasksLocked(page) {
+            ensureBackingLocked(page: page, needRows: ay + side + 1)
+            if let position = SparseMaskSlot(x: ax + 1, y: ay + 1, w: px, h: px, padding: 2) {
+                sparseMasks.pages[page].recordCPU(position)
+            }
+        }
         let pageW = targetWidth
         let pageH = targetHeight
         let slot = BorderedSlot(
@@ -2843,7 +3620,6 @@ public final class GlyphAtlas: @unchecked Sendable {
             pageHeight: pageH
         )
         writeBorderedPixelsLocked(slot: slot, px: px, coverage: coverage)
-        touchLocked(page: slot.page, texels: UInt32(side * side))
         rasterizedCount &+= 1
         return slot
     }
@@ -2854,8 +3630,9 @@ public final class GlyphAtlas: @unchecked Sendable {
         guard px > 0, slot.side == px + 2, coverage.count >= px * px else { return false }
         return lock.withLock {
             guard pageGenLocked(slot.page) == slot.pageGen else { return false }
+            if !usesSparseMasksLocked(Int(slot.page)) { sparseMasks.pages[Int(slot.page)].recordOverwrite() }
             writeBorderedPixelsLocked(slot: slot, px: px, coverage: coverage)
-            touchLocked(page: slot.page, texels: UInt32(slot.side * slot.side))
+            touchLocked(page: slot.page, texels: UInt32(slot.side * slot.side), origin: SIMD2(slot.x, slot.y))
             return true
         }
     }
@@ -2865,6 +3642,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         guard px > 0, slot.side == px + 2, coverage.count >= px * px else { return false }
         return lock.withLock {
             guard pageGenLocked(slot.page) == slot.pageGen else { return false }
+            if !usesSparseMasksLocked(Int(slot.page)) { sparseMasks.pages[Int(slot.page)].recordOverwrite() }
             writeBorderedPixelsLocked(slot: slot, px: px, coverage: coverage)
             return true
         }
@@ -2901,30 +3679,28 @@ public final class GlyphAtlas: @unchecked Sendable {
             }
         }
 
-        publishedPages = nil
-        savedMaskPlan = nil
-        savedPagePlans = nil
-        combinedSnapshot = nil
-        let d = (ay - 1, ay + side + 1)
-        if page == 0 {
-            blitBordered(into: &pageZero.texels, pageW: pageZero.width)
-            page0Dirty = page0Dirty.map { (min($0.0, d.0), max($0.1, d.1)) } ?? d
+        discardMaskSnapshotsLocked()
+        let edges = SIMD4(ax - 1, ay - 1, ax + side + 1, ay + side + 1)
+        if usesSparseMasksLocked(page), let position = SparseMaskSlot(x: ax + 1, y: ay + 1, w: px, h: px, padding: 2) {
+            sparseMasks.pages[page].write(position, bytes: coverage)
+            markMaskRowsLocked(page, edges: edges, exact: false)
         } else {
-            let idx = page - 1
-            let pageW = overflowPages[idx].atlas.width
-            blitBordered(into: &overflowPages[idx].atlas.texels, pageW: pageW)
-            overflowPages[idx].dirty = overflowPages[idx].dirty.map { (min($0.0, d.0), max($0.1, d.1)) } ?? d
+            if page == 0 {
+                blitBordered(into: &pageZero.texels, pageW: targetWidth)
+            } else {
+                blitBordered(into: &overflowPages[page - 1].atlas.texels, pageW: targetWidth)
+            }
+            markMaskRowsLocked(page, edges: edges)
         }
-        generation &+= 1
-        baseGeneration = generation
-        pageChanges[page, default: PageChange()].write(
-            SIMD4(ax - 1, ay - 1, ax + side + 1, ay + side + 1),
-            generation: generation,
-            raw: true
-        )
+        publishRawMaskWriteLocked(page, edges: edges)
     }
 
     private func evictPageLocked(_ page: Int) {
+        guard sparseMasks.pages.indices.contains(page) else { return }
+        // Drop our snapshot first so an unshared slab can be refilled in place.
+        discardMaskSnapshotsLocked()
+        sparseMasks.pages[page].evict()
+        syncMaskGaugeLocked()
         evictionCandidates.removeAll(keepingCapacity: true)
         if !outlineMaskFills.isEmpty {
             outlineMaskFills.removeAll { Int($0.rect.y) / targetHeight == page }
@@ -2952,17 +3728,18 @@ public final class GlyphAtlas: @unchecked Sendable {
         }
         iconCache = iconCache.filter { $0.value.entry.page != p16 }
         clock &+= 1
+        pageClock &+= 1
         resetsCount &+= 1
         maskPageEpochs[page] = resetsCount
         let age = clock
         let nextGen = allocPageGenLocked()
         if page == 0 {
             page0Dirty = nil
-            page0Shelf.reset(age: age)
+            page0Shelf.recycle(age: age)
             page0Gen = nextGen
         } else if page >= 1 && page <= overflowPages.count {
             overflowPages[page - 1].dirty = nil
-            overflowPages[page - 1].shelf.reset(age: age)
+            overflowPages[page - 1].shelf.recycle(age: age)
             overflowPages[page - 1].epoch = nextGen
         }
         generation &+= 1
@@ -2970,7 +3747,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         // Resetting a raw shelf invalidates placements but leaves every texel intact.
         // Its next bitmap write still applies to the last published page. Discarding
         // deferred masks changes the materialized page, so their shelf starts a new revision.
-        if pageChanges[page]?.hasDeferredMasks == true {
+        if sparseMasks.backing == .gpu || pageChanges[page]?.hasDeferredMasks == true {
             pageChanges[page] = PageChange(revision: generation, rawRevision: generation)
         }
     }
@@ -2982,10 +3759,18 @@ public final class GlyphAtlas: @unchecked Sendable {
         for page in 0...overflowPages.count {
             evictPageLocked(page)
         }
+        // Every per-page increment cancels out of globalClock. A full
+        // reset also discards color and outline placements with no page.
+        clock &+= 1
+        outlineResetEpoch = resetsCount
         colorGlyphCache.removeAll(keepingCapacity: true)
         colorGlyphByIndex.removeAll(keepingCapacity: true)
         colorGlyphBytes = 0
+        replayedColors = []
         outlineMaskFills.removeAll(keepingCapacity: true)
+        hasBGRFills = false
+        outlineEpoch.step(.cleared)
+        for sparse in sparseMasks.pages { sparse.fillReceipt = nil }
         savedMaskPlan = nil
         savedPagePlans = nil
         lcdOutlineMasks.removeAll(keepingCapacity: true)
@@ -3000,8 +3785,13 @@ public final class GlyphAtlas: @unchecked Sendable {
     /// matches again (`Atlas::release_masks`, upstream 72250ec39). Keeps the renderer's outline
     /// support and row limit, and the font smoothing / display settings. A hidden overlay calls
     /// this (through `TextSystem.releaseMasks()`) when it releases its GPU surface.
-    public func releaseMasks() {
+    public func releaseMasks() { releaseMasks(keepBacking: false) }
+
+    private func releaseMasks(keepBacking: Bool) {
         lock.lock()
+        frameCapacityMiss = false
+        sparseMasks.release()
+        if !keepBacking { sparseMasks.backing = .cpu }
         pageZero = R8Atlas(width: 1, height: 1)
         backingAllocated = false
         page0Dirty = nil
@@ -3015,9 +3805,12 @@ public final class GlyphAtlas: @unchecked Sendable {
         colorGlyphCache = [:]
         colorGlyphByIndex = [:]
         colorGlyphBytes = 0
+        replayedColors = []
         lcdOutlineMasks = [:]
         lcdGroupMasks = [:]
         outlineMaskFills = []
+        hasBGRFills = false
+        outlineEpoch.step(.cleared)
         savedMaskPlan = nil
         savedPagePlans = nil
         combinedSnapshot = nil
@@ -3042,7 +3835,10 @@ public final class GlyphAtlas: @unchecked Sendable {
         // The released page starts a new revision so no earlier patch applies to it.
         pageChanges = [0: PageChange(revision: generation, rawRevision: generation)]
         lock.unlock()
-        outlineLock.withLock { outlineStorage?.store.release() }
+        outlineLock.withLock {
+            if keepBacking { outlineStorage?.store.releaseKeepingBacking() }
+            else { outlineStorage?.store.release() }
+        }
     }
 
     private func growCPURowsLocked(needRows: Int) -> Int {
@@ -3089,11 +3885,12 @@ public final class GlyphAtlas: @unchecked Sendable {
         let oledMode = profile.oledMode && profile.halationCompensationEnabled
         let gammaQ: UInt16 = useCustomLUT ? UInt16(clamping: Int((min(3.0, max(1.0, gamma)) * 20).rounded())) : 0
         let contrastQ: UInt16 = useCustomLUT ? UInt16(clamping: Int((min(1.0, max(0.0, contrast)) * 50).rounded())) : 0
-        let profileKey = SIMD3<UInt16>(profile.cacheKeyBits, gammaQ, contrastQ)
+        let maskBits = isLCD ? _displayContext.maskProfileBits : profile.cacheKeyBits
+        let profileKey = SIMD3<UInt16>(maskBits, gammaQ, contrastQ)
         if let last = lastWindowsMask,
            last.sourcePage == sourcePage && last.tile == tile && last.bucket == bucket && last.lcd == isLCD
             && last.profileKey == profileKey {
-            touchLocked(page: last.entry.page, texels: 0)
+            touchMaskLocked(last.entry)
             return last.entry
         }
         let key = PortableGlyphKey.windowsMask(
@@ -3101,7 +3898,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             tile: tile,
             bucket: bucket,
             lcd: isLCD,
-            displayProfileBits: profile.cacheKeyBits,
+            displayProfileBits: maskBits,
             gammaQ: gammaQ,
             contrastQ: contrastQ
         )
@@ -3110,7 +3907,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             portableGlyphCache.values[index].lastUsed = accessCounter
             portableGlyphCache.values[index].lastFrame = frameSequence
             let entry = portableGlyphCache.values[index].entry
-            touchLocked(page: entry.page, texels: 0)
+            touchMaskLocked(entry)
             lastWindowsMask = LastWindowsMask(sourcePage: sourcePage, tile: tile, bucket: bucket, lcd: isLCD, profileKey: profileKey, entry: entry)
             return entry
         }
@@ -3125,6 +3922,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         let pixels: [UInt8]
         if let lcd {
             guard var rgb = lcd.rgb?(), rgb.count == packedWidth * h else { return nil }
+            if _displayContext.usesBGRMask { SubpixelOrder.swapLCDBGR(&rgb) }
             table.withUnsafeBufferPointer { lut in
                 rgb.withUnsafeMutableBufferPointer { buf in
                     let lutPtr = lut.baseAddress!
@@ -3134,7 +3932,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             }
             pixels = rgb
         } else {
-            let source = page == 0 ? pageZero : overflowPages[page - 1].atlas
+            let source = denseMaskPageLocked(page) ?? fullPageAtlasLocked(page)
             guard x >= 0, y >= 0, w > 0, h > 0, x + w <= source.width,
                   (y + h - 1) * source.width + x + w <= source.texels.count else { return nil }
             let srcWidth = source.width
@@ -3167,7 +3965,9 @@ public final class GlyphAtlas: @unchecked Sendable {
     #endif
 
     private func placeLocked(width bw: Int, height bh: Int) -> (page: Int, x: Int, y: Int)? {
-        guard bw > 0, bh > 0, bw + 2 <= targetWidth, bh + 2 <= targetHeight else {
+        guard bw > 0, bh > 0 else { return nil }
+        guard bw <= targetWidth - 2, bh <= targetHeight - 2 else {
+            LaunchMarks.textMissed()
             return nil
         }
         let total = 1 + overflowPages.count
@@ -3182,7 +3982,6 @@ public final class GlyphAtlas: @unchecked Sendable {
                     pos = overflowPages[p - 1].shelf.alloc(w: bw, h: bh)
                 }
                 if let (x, y) = pos {
-                    if p == 0 { ensureBackingLocked() }
                     return (p, x, y)
                 }
             }
@@ -3196,7 +3995,6 @@ public final class GlyphAtlas: @unchecked Sendable {
                 pos = overflowPages[p - 1].shelf.alloc(w: bw, h: bh)
             }
             if let (x, y) = pos {
-                if p == 0 { ensureBackingLocked() }
                 return (p, x, y)
             }
         }
@@ -3210,36 +4008,44 @@ public final class GlyphAtlas: @unchecked Sendable {
             evictPageLocked(p)
             let pos = p == 0 ? page0Shelf.alloc(w: bw, h: bh) : overflowPages[p - 1].shelf.alloc(w: bw, h: bh)
             if let (x, y) = pos {
-                if p == 0 { ensureBackingLocked() }
                 return (p, x, y)
             }
         }
-        // 4. Steady-state page pair reached: recycle the oldest page not touched this frame.
-        if total >= Self.maxSteadyPages,
+        // 4. During a frame, today's live area is still zero on all candidates.
+        // Prefer the least-used page of the preceding frame, then the oldest.
+        if total >= steadyPages,
            let p = (0..<total)
             .filter({ p in
                 let s = shelfLocked(p)
                 return s.used != .thisFrame && s.nonEmpty
             })
-            .min(by: { shelfLocked($0).age < shelfLocked($1).age }) {
+            .min(by: {
+                let a = shelfLocked($0), b = shelfLocked($1)
+                return (a.previousLiveTexels, a.age) < (b.previousLiveTexels, b.age)
+            }) {
             evictPageLocked(p)
             let pos = p == 0 ? page0Shelf.alloc(w: bw, h: bh) : overflowPages[p - 1].shelf.alloc(w: bw, h: bh)
             if let (x, y) = pos {
-                if p == 0 { ensureBackingLocked() }
                 return (p, x, y)
             }
         }
         // 5. Grow overflow page up to MAX_OVERFLOW_PAGES.
         if total < Self.maxOverflowPages {
             clock &+= 1
+            pageClock &+= 1
             let epoch = allocPageGenLocked()
             var newPage = AtlasPageState(width: targetWidth, height: targetHeight, age: clock, epoch: epoch)
             if let (x, y) = newPage.shelf.alloc(w: bw, h: bh) {
                 overflowPages.append(newPage)
+                sparseMasks.appendPage()
                 return (overflowPages.count, x, y)
             }
         }
-        // Every page is referenced this frame; leave unplaced rather than overwriting emitted quads.
+        // Every page is referenced this frame. Keep previously emitted
+        // quads valid and wait for a complete frame before marking text ready.
+        missesCount &+= 1
+        frameCapacityMiss = true
+        LaunchMarks.textMissed()
         return nil
     }
 
@@ -3248,27 +4054,17 @@ public final class GlyphAtlas: @unchecked Sendable {
             return nil
         }
 
-        publishedPages = nil
-        savedMaskPlan = nil
-        savedPagePlans = nil
-        ensureBackingLocked(page: page, needRows: dstY + bh + 1)
+        discardMaskSnapshotsLocked()
         let pageW = targetWidth
         let pageH = targetHeight
-        if page == 0 {
-            if let bitmap { blitWithGutter(into: &pageZero.texels, pageWidth: pageW, dstX: dstX, dstY: dstY, bw: bw, bh: bh, bitmap: bitmap) }
-            let d = (dstY - 1, dstY + bh + 1)
-            page0Dirty = page0Dirty.map { (min($0.0, d.0), max($0.1, d.1)) } ?? d
-        } else {
-            let idx = page - 1
-            if let bitmap { blitWithGutter(into: &overflowPages[idx].atlas.texels, pageWidth: pageW, dstX: dstX, dstY: dstY, bw: bw, bh: bh, bitmap: bitmap) }
-            let d = (dstY - 1, dstY + bh + 1)
-            overflowPages[idx].dirty = overflowPages[idx].dirty.map { (min($0.0, d.0), max($0.1, d.1)) } ?? d
+        if let bitmap {
+            writeMaskLocked(page, x: dstX, y: dstY, w: bw, h: bh, bitmap: bitmap)
+            syncMaskGaugeLocked()
         }
-
         rasterizedCount &+= 1
-        touchLocked(page: UInt16(page), texels: UInt32(bw * bh))
         generation &+= 1
         if bitmap != nil { baseGeneration = generation }
+        sparseMasks.pages[page].didWrite()
         pageChanges[page, default: PageChange()].write(
             SIMD4(dstX - 1, dstY - 1, dstX + bw + 1, dstY + bh + 1), generation: generation, raw: bitmap != nil
         )
@@ -3290,6 +4086,10 @@ public final class GlyphAtlas: @unchecked Sendable {
         var job = QueuedOutlineFill(rect: rect, fill: fill)
         job.crop = crop
         outlineMaskFills.append(job)
+        hasBGRFills = hasBGRFills || fill.isLCDBGR
+        outlineEpoch.step(.fillQueued)
+        sparseMasks.pages[Int(entry.page)].fillReceipt = nil
+        sparseMasks.pages[Int(entry.page)].pendingFills.insert(SIMD2(rect.x, UInt32(entry.pixelOrigin.y)))
     }
 
     /// Places a gray or RGB coverage recipe. CPU users get a complete bitmap
@@ -3351,30 +4151,44 @@ public final class GlyphAtlas: @unchecked Sendable {
         let packedH = vert ? h * 3 : h
         guard packedW <= targetWidth - 2, packedH <= targetHeight - 2 else { return nil }
 
+        // The deferred GPU fill writes spatial triples. Channel-ordered BGR tiles
+        // must be permuted once, before caching and any subsequent readback.
+        func rasterLocked(_ store: OutlineStore, _ fill: OutlineFillParams) -> [UInt8]? {
+            let swap = layout == .bgr && _displayContext.usesBGRMask && !fill.isLCDBGR
+            guard swap || !deferOutlineMasks || (fill.isLCDBGR && cpuMaskPool == nil && store.support != .masksOnly)
+            else { return nil }
+            var bytes = OutlineMaskFiller.fillMask(store: store, fill: fill, atX: 0, atY: 0,
+                                                   width: UInt32(packedW), height: UInt32(packedH))
+            if swap { SubpixelOrder.swapLCDBGR(&bytes) }
+            return bytes
+        }
+
         // Fast path: single uncropped outline glyph (covers standard macOS/single-glyph cached draws).
         if group.glyphs.count == 1, let part = group.glyphs.first,
            part.outline.coverage != 1,
            part.rect == SIMD4(0, 0, group.size.x, group.size.y) {
             let o = part.outline
             return lock.withLock {
-                let profileBits = _displayContext.profile.cacheKeyBits
+                let profileBits = _displayContext.maskProfileBits
                 let key = TextOutlineMaskKey(
                     generation: group.generation, record: o.record, hint: o.hint, size: SIMD2(w, h),
                     pen: o.pen, scale: o.scale, radius: o.radius, coverage: coverage,
                     displayProfileBits: profileBits, geometryHash: geomHash
                 )
                 if let hit = lcdOutlineMasks[key] {
-                    touchLocked(page: hit.page, texels: UInt32(packedW * packedH))
+                    touchMaskLocked(hit)
                     return hit
                 }
                 let packedPen = SIMD2(horiz ? 3 * o.pen.x : o.pen.x, vert ? 3 * o.pen.y : o.pen.y)
                 let fill = OutlineFillParams(record: o.record, hint: o.hint, scale: o.scale, radius: o.radius,
-                                             pen: packedPen, coverage: coverage, subpixel2D: subpixel2D)
+                                             pen: packedPen,
+                                             coverage: layout == .bgr && _displayContext.usesBGRMask && coverage == COVERAGE_LCD_RGB
+                                                ? COVERAGE_LCD_BGR : coverage,
+                                             subpixel2D: subpixel2D)
                 let start = RuneExecutionContext.uptimeNanoseconds
                 let mask: (valid: Bool, bytes: [UInt8]?) = withOutlineStore { store in
                     guard store.generation == group.generation else { return (false, nil) }
-                    return (true, deferOutlineMasks ? nil : OutlineMaskFiller.fillMask(store: store, fill: fill, atX: 0, atY: 0,
-                                            width: UInt32(packedW), height: UInt32(packedH)))
+                    return (true, rasterLocked(store, fill))
                 }
                 let covered = RuneExecutionContext.uptimeNanoseconds
                 guard mask.valid, let placed = allocateAndBlit(width: packedW, height: packedH, bitmap: mask.bytes) else { return nil }
@@ -3402,20 +4216,18 @@ public final class GlyphAtlas: @unchecked Sendable {
             return nil
         }
         return lock.withLock {
-            let profileBits = _displayContext.profile.cacheKeyBits
+            let profileBits = _displayContext.maskProfileBits
             let key = TextOutlineGroupMaskKey(
                 group: group, coverage: coverage, displayProfileBits: profileBits, geometryHash: geomHash
             )
             if let hit = lcdGroupMasks[key] {
-                touchLocked(page: hit.page, texels: UInt32(packedW * packedH))
+                touchMaskLocked(hit)
                 return hit
             }
             let start = RuneExecutionContext.uptimeNanoseconds
             let mask: (fill: OutlineFillParams, bytes: [UInt8]?)? = withOutlineStore { store in
                 guard store.generation == group.generation, let fill = store.fill(for: tile) else { return nil }
-                let bytes = deferOutlineMasks ? nil : OutlineMaskFiller.fillMask(store: store, fill: fill, atX: 0, atY: 0,
-                                                                                 width: UInt32(packedW), height: UInt32(packedH))
-                return (fill, bytes)
+                return (fill, rasterLocked(store, fill))
             }
             let covered = RuneExecutionContext.uptimeNanoseconds
             guard let mask, let placed = allocateAndBlit(width: packedW, height: packedH, bitmap: mask.bytes) else { return nil }
@@ -3436,7 +4248,7 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     /// Directly packs an arbitrary R8 mask onto the shelf pages (matching `Atlas::put` in `atlas.rs:429`).
     public func placeMask(width bw: Int, height bh: Int, bitmap: [UInt8]) -> Entry? {
-        guard bw > 0, bh > 0, bitmap.count >= bw * bh else { return nil }
+        guard bw > 0, bh > 0, bw <= bitmap.count / bh else { return nil }
         lock.lock()
         defer { lock.unlock() }
         guard let placed = allocateAndBlit(width: bw, height: bh, bitmap: bitmap) else {
@@ -3568,6 +4380,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             colorGlyphCache[key] = (entry, accessCounter, frameSequence)
             colorGlyphByIndex[index] = entry
             colorGlyphBytes += pixels.count
+            maskSession.colorPlaced &+= 1
             evictColorGlyphBudgetLocked(preserving: key)
             evictLRUIfNeededLocked()
             return entry
@@ -3889,10 +4702,974 @@ public final class GlyphAtlas: @unchecked Sendable {
         }
     }
     #endif
+    private let colorGlyphLease = TextMemory.atlas.track(0)
+    internal var trackedColorGlyphBytes: Int { Int(colorGlyphLease.bytes) }
+    #if DEBUG && !os(WASI)
+    var fillRecorder = OutlineFillRecorder.process
+    #endif
+    private var maskSession = MaskSession()
+    #if canImport(CRuneDesktopText) && !canImport(CoreText)
+    private var maskFonts = MaskFontRegistry()
+    #endif
     #if os(WASI) && canImport(CRuneDesktopText)
     private var browserWhiteRows: [DesktopMaskKey: (style: Int32, columns: Range<Int>, encoded: Int32)] = [:]
     #endif
 
+}
+
+// MARK: - Sparse mask backing
+
+extension GlyphAtlas {
+    public var backing: AtlasBacking { lock.withLock { sparseMasks.backing } }
+
+    /// Resident CPU allocations, including packed masks and their slot tables.
+    public var cpuBytes: Int { lock.withLock { maskBytesLocked() } }
+    internal var trackedMaskBytes: Int { lock.withLock { sparseMasks.measuredBytes } }
+
+    public func hasSparseMasks(_ page: Int) -> Bool {
+        lock.withLock { sparseMasks.pages.indices.contains(page) && sparseMasks.pages[page].hasMasks }
+    }
+
+    /// Distinguishes physical page reuse from ordinary writes to the same shelf.
+    public func pageEpoch(_ page: Int) -> UInt64 {
+        guard let index = UInt16(exactly: page) else { return 0 }
+        return pageGen(index)
+    }
+
+    /// Latest resident glyph, icon or outline placement. Resends keep this revision.
+    public func pageContentRev(_ page: Int) -> UInt64 {
+        lock.withLock {
+            sparseMasks.pages.indices.contains(page) ? sparseMasks.pages[page].contentRevision : 0
+        }
+    }
+
+    /// Highest revision for which every dirty bitmap and pending outline has been drained.
+    public func pageDrainedRev(_ page: Int) -> UInt64 {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return 0 }
+            acceptSparseUploadsLocked(page)
+            return sparseMasks.pages[page].drainedRevision
+        }
+    }
+
+    public func pageHasPendingFills(_ page: Int) -> Bool {
+        lock.withLock { sparseMasks.pages.indices.contains(page) && !sparseMasks.pages[page].pendingFills.isEmpty }
+    }
+
+    public func pageNeedsFullResend(_ page: Int) -> Bool {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return false }
+            acceptSparseUploadsLocked(page)
+            let sparse = sparseMasks.pages[page]
+            return sparse.fullResend || sparse.resentByAtlas
+        }
+    }
+
+    public func pageNeedsUpload(_ page: Int) -> Bool {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return false }
+            acceptSparseUploadsLocked(page)
+            return dirtyRowsLocked(page) != nil || sparseMasks.pages[page].pendingWork
+        }
+    }
+
+    /// The alpha plane in shelf coordinates, without allocating an unused
+    /// texture tail. Deferred analytic fills are available from `atlases`.
+    public func readPageAlpha(_ page: Int) -> [UInt8] {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return [] }
+            if let raw = denseMaskPageLocked(page) { return raw.texels }
+            let sparse = sparseMasks.pages[page]
+            let rows = max(dirtyRowsLocked(page)?.1 ?? 0, shelfLocked(page).usedRows()?.1 ?? 0, sparse.requiredRows)
+            guard rows > 0 else { return [] }
+            return sparse.snapshot(width: targetWidth, height: rows).makeTexels()
+        }
+    }
+
+    public func setBacking(_ backing: AtlasBacking) {
+        lock.withLock {
+            sparseMasks.backing = backing
+            for page in sparseMasks.pages.indices {
+                acceptSparseUploadsLocked(page)
+                switch backing {
+                case .cpu:
+                    // A CPU painter cannot reference device-only placements.
+                    // Older captured frames retain their own recovery sources.
+                    evictSettledMasksLocked(page: page, rows: 0..<targetHeight)
+                    mergeSparseLocked(page)
+                case .gpu: releaseCPUPageLocked(page)
+                }
+            }
+            syncMaskGaugeLocked()
+        }
+    }
+
+    public func releaseCPUPages() { setBacking(.gpu) }
+
+    public func mergeSparseIntoCPUPage(_ page: Int) {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return }
+            mergeSparseLocked(page)
+            syncMaskGaugeLocked()
+        }
+    }
+
+    public func ensurePageRows(_ page: Int, needRows: Int) {
+        guard needRows > 0 else { return }
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return }
+            mergeSparseLocked(page)
+            ensureBackingLocked(page: page, needRows: needRows)
+            syncMaskGaugeLocked()
+        }
+    }
+
+    /// Writes rows owned by the caller. Existing GPU slots are restored before
+    /// the edit, and this page stays CPU-backed until its shelf is recycled.
+    /// The buffer is valid only during `write`, which runs under the atlas lock.
+    @discardableResult
+    public func withMutablePageData(
+        _ page: Int, dirtyRows: Range<Int>, _ write: (UnsafeMutableBufferPointer<UInt8>) -> Void
+    ) -> Bool {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page), !dirtyRows.isEmpty,
+                  dirtyRows.lowerBound >= 0, dirtyRows.upperBound <= targetHeight else { return false }
+            mergeSparseLocked(page)
+            ensureBackingLocked(page: page, needRows: dirtyRows.upperBound)
+            let sparse = sparseMasks.pages[page]
+            sparse.external = true
+            sparse.recordOverwrite()
+            sparse.dirtyRect = nil
+            discardMaskSnapshotsLocked()
+            if page == 0 {
+                pageZero.texels.withUnsafeMutableBufferPointer { write($0) }
+            } else {
+                overflowPages[page - 1].atlas.texels.withUnsafeMutableBufferPointer { write($0) }
+            }
+            let edges = SIMD4(0, dirtyRows.lowerBound, targetWidth, dirtyRows.upperBound)
+            markMaskRowsLocked(page, edges: edges, exact: false)
+            publishRawMaskWriteLocked(page, edges: edges)
+            return true
+        }
+    }
+
+    /// Writes one software-rasterized reservation, including its clear gutter.
+    public func writeCPUFill(page: Int, rect: SIMD4<Int>, mask: [UInt8]) {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page),
+                  let slot = SparseMaskSlot(x: rect.x, y: rect.y, w: rect.z, h: rect.w),
+                  slot.edges.z <= targetWidth, slot.edges.w <= targetHeight,
+                  mask.count >= slot.length else { return }
+            discardMaskSnapshotsLocked()
+            if !usesSparseMasksLocked(page) { sparseMasks.pages[page].recordOverwrite() }
+            writeMaskLocked(page, x: rect.x, y: rect.y, w: rect.z, h: rect.w, bitmap: mask)
+            publishRawMaskWriteLocked(page, edges: slot.edges)
+        }
+    }
+
+    public func markDirtyRect(page: Int, rect: SIMD4<Int>) {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return }
+            let edges = SIMD4(max(0, rect.x), max(0, rect.y), min(targetWidth, rect.z), min(targetHeight, rect.w))
+            guard edges.x < edges.z && edges.y < edges.w else { return }
+            let sparse = sparseMasks.pages[page]
+            if usesSparseMasksLocked(page) { sparse.resend() } else { sparse.recordOverwrite() }
+            markMaskRowsLocked(page, edges: edges)
+            publishRawMaskWriteLocked(page, edges: edges)
+        }
+    }
+
+    /// Consume inclusive-lower, exclusive-upper bounds of modified CPU pixels.
+    public func takeDirtyRect(_ page: Int) -> SIMD4<Int>? {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return nil }
+            if denseMaskPageLocked(page) != nil { mergeSparseLocked(page) }
+            let sparse = sparseMasks.pages[page]
+            guard let rows = dirtyRowsLocked(page) else { return nil }
+            let rect = sparse.dirtyRect
+            setDirtyRowsLocked(page, nil)
+            sparse.dirtyRect = nil
+            let resent = sparse.resentByAtlas
+            sparse.resentByAtlas = false
+            sparse.markDrained()
+            let matches = rect.map { $0.y == rows.0 && $0.w == rows.1 } ?? false
+            if denseMaskPageLocked(page) != nil && (!shelfLocked(page).nonEmpty || (!matches && !resent)) {
+                sparse.external = true
+            }
+            if matches, let rect { return rect }
+            let y = max(rows.0, 0), end = min(rows.1, targetHeight)
+            return end > y ? SIMD4(0, y, targetWidth, end) : nil
+        }
+    }
+
+    public func resendRows() { invalidate() }
+    public func widenDirtyRows() { invalidate() }
+
+    public func resendPage(_ page: Int) {
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return }
+            generation &+= 1
+            baseGeneration = generation
+            resendMaskRowsLocked(page)
+        }
+    }
+
+    /// Uploads are acknowledged after the entire batch succeeds. Concurrent
+    /// appends and later writes to an animated slot stay pending.
+    /// Returns true for a full resend, external damage or in-place replacement.
+    @discardableResult
+    public func drainSparseUploads(
+        page: Int, forceFull: Bool = false, scratch: inout [UInt8],
+        _ upload: (Int, Int, Int, Int, UnsafeRawBufferPointer) throws -> Void
+    ) rethrows -> Bool {
+        let batch = lock.withLock { () -> (SparseMaskSnapshot, SparseMaskStamp?, Bool)? in
+            guard sparseMasks.pages.indices.contains(page), denseMaskPageLocked(page) == nil else { return nil }
+            acceptSparseUploadsLocked(page)
+            let sparse = sparseMasks.pages[page]
+            let dirty = dirtyRowsLocked(page) != nil
+            guard forceFull || sparse.pendingWork || dirty else { return nil }
+            let previous = forceFull || (dirty && !sparse.pendingWork) ? nil : sparse.acceptedStamp
+            return (sparse.snapshot(width: targetWidth, height: targetHeight), previous, sparse.pendingOverwrite)
+        }
+        guard let (snapshot, previous, overwrote) = batch else { return false }
+        try snapshot.upload(since: previous, scratch: &scratch) { r, bytes in
+            try upload(r.x, r.y, r.z, r.w, bytes)
+        }
+        snapshot.stamp.acknowledge()
+        lock.withLock {
+            guard sparseMasks.pages.indices.contains(page) else { return }
+            let sparse = sparseMasks.pages[page]
+            if sparse.stamp == snapshot.stamp {
+                sparse.acceptUploads()
+                setDirtyRowsLocked(page, nil)
+                sparse.dirtyRect = nil
+                sparse.resentByAtlas = false
+                bumpUploadGenerationLocked()
+                if snapshot.needsReset(since: previous) {
+                    requeueFillsLocked(page: page, rows: 0..<targetHeight)
+                }
+                sparse.markDrained()
+            } else {
+                acceptSparseUploadsLocked(page)
+            }
+            syncMaskGaugeLocked()
+        }
+        return overwrote || snapshot.needsReset(since: previous)
+    }
+
+    @discardableResult
+    public func drainSparseUploads(
+        page: Int, forceFull: Bool = false,
+        _ upload: (Int, Int, Int, Int, UnsafeRawBufferPointer) throws -> Void
+    ) rethrows -> Bool {
+        var scratch: [UInt8] = []
+        return try drainSparseUploads(page: page, forceFull: forceFull, scratch: &scratch, upload)
+    }
+
+    /// Backends accepting ordinary RGB masks need not support BGR swaps.
+    /// Flush just those reservations, leaving all other jobs in page order.
+    @discardableResult
+    public func flushCPUOnlyFills() -> Bool {
+        lock.withLock { flushCPUOnlyFillsLocked() }
+    }
+
+    @discardableResult
+    private func flushCPUOnlyFillsLocked() -> Bool {
+        guard hasBGRFills else { return false }
+        let start = RuneExecutionContext.uptimeNanoseconds
+        var flushed: [(page: Int, job: QueuedOutlineFill, bytes: [UInt8])] = []
+        var evicted: [Int: [SIMD2<Int>: Int]] = [:]
+        withOutlineStore { store in
+            for var job in outlineMaskFills where job.fill.isLCDBGR {
+                let page = Int(job.rect.y) / targetHeight
+                job.rect.y %= UInt32(targetHeight)
+                let key = SIMD2(job.rect.x, job.rect.y)
+                guard sparseMasks.pages[page].pendingFills.contains(key) else { continue }
+                sparseMasks.pages[page].pendingFills.remove(key)
+                guard store.hasCPURecord(job.fill.record, hint: job.fill.hint) else {
+                    evicted[page, default: [:]][SIMD2(Int(key.x), Int(key.y))] = Int(job.rect.z) * Int(job.rect.w)
+                    continue
+                }
+                flushed.append((page, job, job.mask(in: store)))
+            }
+        }
+        guard !flushed.isEmpty || !evicted.isEmpty else { return false }
+        let covered = RuneExecutionContext.uptimeNanoseconds
+        outlineMaskFills.removeAll { item in
+            guard item.fill.isLCDBGR else { return false }
+            let page = Int(item.rect.y) / targetHeight
+            let key = SIMD2(item.rect.x, item.rect.y % UInt32(targetHeight))
+            return !sparseMasks.pages[page].pendingFills.contains(key)
+        }
+        hasBGRFills = outlineMaskFills.contains { $0.fill.isLCDBGR }
+        // Placement changes invalidate the renderer even when no bytes were written.
+        for (page, entries) in evicted { discardRasterMasksLocked(page: page, evicted: entries) }
+        for (page, job, bytes) in flushed {
+            let x = Int(job.rect.x), y = Int(job.rect.y), w = Int(job.rect.z), h = Int(job.rect.w)
+            sparseMasks.pages[page].fillReceipt = nil
+            writeMaskLocked(page, x: x, y: y, w: w, h: h, bitmap: bytes)
+            publishRawMaskWriteLocked(page, edges: SIMD4(x - 1, y - 1, x + w + 1, y + h + 1))
+            fillStats.texels &+= UInt64(w * h)
+        }
+        if !sparseMasks.pages.contains(where: { !$0.pendingFills.isEmpty }) {
+            outlineEpoch.step(.fillsDrained(hasRecords: hasOutlineRecords))
+        }
+        guard !flushed.isEmpty else { return false }
+        fillStats.masks &+= UInt64(flushed.count)
+        fillStats.coverNs &+= covered - start
+        fillStats.copyNs &+= RuneExecutionContext.uptimeNanoseconds - covered
+        return true
+    }
+
+    private func beginOutlineEpochLocked(pinned: Bool) {
+        let pending = sparseMasks.pages.contains { !$0.pendingFills.isEmpty }
+        outlineLock.withLock {
+            guard let store = outlineStorage?.store else {
+                outlineEpoch.step(.beginFrame(pinned: pinned, hasPending: pending, hasRecords: false))
+                return
+            }
+            if !pinned, store.exceedsActiveSoftRows, canReleaseOutlinesLocked(store),
+               promoteSettledMasksLocked(store) {
+                outlineEpoch.step(.cleared)
+            }
+            outlineEpoch.step(.beginFrame(pinned: pinned, hasPending: pending, hasRecords: store.hasRecords))
+        }
+    }
+
+    /// A quiet frame can release its packed curves immediately. Active trims
+    /// wait for two passes so a transient pause does not churn the store.
+    public func restOutlines() {
+        OutlineExtractionScratch.trim(idleRest: true)
+        lock.withLock { trimOutlineEpochLocked(resting: true) }
+    }
+
+    private func trimOutlineEpochLocked(resting: Bool) {
+        outlineLock.withLock {
+            guard let store = outlineStorage?.store else { return }
+            store.acceptCompletedUploads()
+            let canRelease = store.rows > OutlineStore.minRows && canReleaseOutlinesLocked(store)
+            let event: OutlineEpochState.Event = resting
+                ? .rest(canRelease: canRelease) : .trimUnused(canRelease: canRelease)
+            if outlineEpoch.step(event), !promoteSettledMasksLocked(store) { outlineEpoch = .filling }
+        }
+    }
+
+    private func canReleaseOutlinesLocked(_ store: OutlineStore) -> Bool {
+        #if os(WASI)
+        return false
+        #else
+        return sparseMasks.backing == .gpu && store.backing == .gpu && !store.hasDirtyTexels
+            && store.diagramTexelsUsed == 0 && sparseMasks.pages.allSatisfy {
+                $0.pendingFills.isEmpty && $0.fillReceipt?.acknowledged != false
+            }
+        #endif
+    }
+
+    /// Called with both the placement and curve locks. Preflight all pages
+    /// first so a custom packed record without a recovery source keeps its
+    /// whole generation alive.
+    private func promoteSettledMasksLocked(_ store: OutlineStore) -> Bool {
+        var jobs = Array(repeating: [QueuedOutlineFill](), count: sparseMasks.pages.count)
+        for var job in outlineMaskFills {
+            let page = Int(job.rect.y) / targetHeight
+            guard usesSparseMasksLocked(page) else { return false }
+            job.rect.y %= UInt32(targetHeight)
+            jobs[page].append(job)
+        }
+        var sources: [Int: OutlineSources] = [:]
+        for page in jobs.indices where !jobs[page].isEmpty {
+            guard let subset = store.recoverySources.subset(for: jobs[page]) else { return false }
+            sources[page] = subset
+        }
+        for (page, source) in sources {
+            sparseMasks.pages[page].promote(jobs[page], sources: source)
+        }
+        // The placement and page stay live. Remove only the now-stale
+        // immediate drawing metadata; cached entries still name the same UV.
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        for i in glyphCache.indices where glyphCache.values[i].entry.outlineGroup != nil {
+            glyphCache.values[i].entry.outlineGroup = nil
+        }
+        #endif
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        for i in portableGlyphCache.indices where portableGlyphCache.values[i].entry.desktopTile != nil {
+            portableGlyphCache.values[i].entry.desktopTile = nil
+        }
+        #endif
+        outlineMaskFills = []
+        hasBGRFills = false
+        discardMaskSnapshotsLocked()
+        store.releaseKeepingBacking()
+        generation &+= 1
+        baseGeneration = generation
+        syncMaskGaugeLocked()
+        return true
+    }
+
+    private func evictSettledMasksLocked(page: Int, rows: Range<Int>) {
+        discardRasterMasksLocked(page: page, evicted: sparseMasks.pages[page].evictSettled(in: rows))
+    }
+
+    private func discardRasterMasksLocked(page: Int, evicted: [SIMD2<Int>: Int]) {
+        guard !evicted.isEmpty else { return }
+        func keep(_ entry: Entry) -> Bool {
+            Int(entry.page) != page || evicted[entry.pixelOrigin] == nil
+        }
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        glyphCache = glyphCache.filter { keep($0.value.entry) }
+        #endif
+        portableGlyphCache = portableGlyphCache.filter { keep($0.value.entry) }
+        lcdOutlineMasks = lcdOutlineMasks.filter { keep($0.value) }
+        lcdGroupMasks = lcdGroupMasks.filter { keep($0.value) }
+        evictionCandidates.removeAll(keepingCapacity: true)
+        if let occupancy = shelfLocked(page).occupancy {
+            for (position, area) in evicted {
+                occupancy.forget(x: position.x, y: position.y, area: UInt32(clamping: area))
+            }
+        }
+        clock &+= 1
+        resetsCount &+= 1
+        maskPageEpochs[page] = resetsCount
+        outlineLock.withLock { outlineStorage?.store.bumpGeneration() }
+        generation &+= 1
+        baseGeneration = generation
+        discardMaskSnapshotsLocked()
+        syncMaskGaugeLocked()
+    }
+
+    /// Pending reservations in page-local coordinates, grouped in page order.
+    public var hasPendingFills: Bool {
+        lock.withLock { sparseMasks.pages.contains { !$0.pendingFills.isEmpty } }
+    }
+
+    public func takeFills() -> [(page: Int, fills: [QueuedOutlineFill])] {
+        lock.withLock {
+            flushCPUOnlyFillsLocked()
+            return takeFillsLocked(onCPU: false)
+        }
+    }
+
+    public func takeCPUFills() -> [(page: Int, fills: [QueuedOutlineFill])] {
+        lock.withLock { takeFillsLocked(onCPU: true) }
+    }
+
+    #if DEBUG && !os(WASI)
+    private func recordFillsLocked(_ pages: [[QueuedOutlineFill]], to recorder: OutlineFillRecorder) {
+        guard !pages.isEmpty else { return }
+        withOutlineStore { recorder.record(.init(store: $0, fills: pages.flatMap { $0 })) }
+    }
+    #endif
+
+    private func pendingFillsLocked() -> [[QueuedOutlineFill]] {
+        guard sparseMasks.pages.contains(where: { !$0.pendingFills.isEmpty }) else { return [] }
+        var pages = Array(repeating: [QueuedOutlineFill](), count: sparseMasks.pages.count)
+        for var job in outlineMaskFills {
+            let page = Int(job.rect.y) / targetHeight
+            job.rect.y %= UInt32(targetHeight)
+            let key = SIMD2(job.rect.x, job.rect.y)
+            if sparseMasks.pages[page].pendingFills.contains(key) { pages[page].append(job) }
+        }
+        return pages
+    }
+
+    private func takeFillsLocked(onCPU: Bool) -> [(page: Int, fills: [QueuedOutlineFill])] {
+        var pages = pendingFillsLocked()
+        guard !pages.isEmpty else { return [] }
+        var deferred: [Int: Set<SIMD2<UInt32>>] = [:]
+        var evicted: [Int: [SIMD2<Int>: Int]] = [:]
+        if onCPU || hasBGRFills {
+            withOutlineStore { store in
+                for page in pages.indices {
+                    pages[page].removeAll { job in
+                        let fill = job.fill
+                        let missing = onCPU && !store.hasCPURecord(fill.record, hint: fill.hint)
+                        guard missing || (!onCPU && fill.isLCDBGR) else { return false }
+                        let r = job.rect
+                        if fill.isLCDBGR {
+                            // BGR needs CPU coverage and cannot run in the GPU fill pass.
+                            evicted[page, default: [:]][SIMD2(Int(r.x), Int(r.y))] = Int(r.z) * Int(r.w)
+                        } else {
+                            deferred[page, default: []].insert(SIMD2(r.x, r.y))
+                        }
+                        return true
+                    }
+                }
+            }
+        }
+        #if DEBUG && !os(WASI)
+        if let recorder = fillRecorder { recordFillsLocked(pages, to: recorder) }
+        #endif
+        for page in pages.indices where !pages[page].isEmpty {
+            sparseMasks.pages[page].fillReceipt = nil
+        }
+        if onCPU || !evicted.isEmpty {
+            outlineMaskFills.removeAll { job in
+                let page = Int(job.rect.y) / targetHeight
+                let key = SIMD2(job.rect.x, job.rect.y % UInt32(targetHeight))
+                return (onCPU || job.isLCDBGR) && sparseMasks.pages[page].pendingFills.contains(key)
+                    && deferred[page]?.contains(key) != true
+            }
+            hasBGRFills = outlineMaskFills.contains { $0.isLCDBGR }
+            if pages.contains(where: { !$0.isEmpty }) {
+                generation &+= 1
+                discardMaskSnapshotsLocked()
+            }
+        }
+        for (page, entries) in evicted { discardRasterMasksLocked(page: page, evicted: entries) }
+        if deferred.isEmpty {
+            clearPendingFillsLocked(markDrained: !onCPU)
+        } else {
+            for (index, page) in sparseMasks.pages.enumerated() where !page.pendingFills.isEmpty {
+                page.pendingFills = deferred[index] ?? []
+            }
+        }
+        return pages.indices.compactMap { pages[$0].isEmpty ? nil : ($0, pages[$0]) }
+    }
+
+    private func clearPendingFillsLocked(markDrained: Bool = true) {
+        var drained = false
+        for (page, sparse) in sparseMasks.pages.enumerated() where !sparse.pendingFills.isEmpty {
+            sparse.pendingFills.removeAll(keepingCapacity: true)
+            if markDrained && dirtyRowsLocked(page) == nil { sparse.markDrained() }
+            drained = true
+        }
+        if drained { outlineEpoch.step(.fillsDrained(hasRecords: hasOutlineRecords)) }
+    }
+
+    private func requeueFillsLocked(page: Int, rows: Range<Int>) {
+        guard sparseMasks.pages.indices.contains(page), !rows.isEmpty else { return }
+        evictSettledMasksLocked(page: page, rows: rows)
+        let sparse = sparseMasks.pages[page]
+        for job in outlineMaskFills where Int(job.rect.y) / targetHeight == page {
+            let y = Int(job.rect.y) % targetHeight
+            if y - 1 < rows.upperBound && y + Int(job.rect.w) + 1 > rows.lowerBound {
+                if sparse.pendingFills.insert(SIMD2(job.rect.x, UInt32(y))).inserted {
+                    outlineEpoch.step(.fillQueued)
+                    sparse.fillReceipt = nil
+                    discardMaskSnapshotsLocked()
+                }
+            }
+        }
+    }
+
+    /// A device lost all analytic mask coverage. Bitmap slots are unaffected.
+    public func refillGPUMasks() {
+        lock.withLock {
+            for page in sparseMasks.pages.indices { requeueFillsLocked(page: page, rows: 0..<targetHeight) }
+        }
+    }
+
+    /// Compare GPU mask fills with the same records rasterized in software.
+    public func gpuFills() -> [(page: Int, rect: SIMD4<UInt32>, bytes: [UInt8])] {
+        lock.withLock {
+            guard !outlineMaskFills.isEmpty else { return [] }
+            return withOutlineStore { store in
+                outlineMaskFills.compactMap { item in
+                    var job = item
+                    let page = Int(job.rect.y) / targetHeight
+                    job.rect.y %= UInt32(targetHeight)
+                    guard !sparseMasks.pages[page].pendingFills.contains(SIMD2(job.rect.x, job.rect.y)) else { return nil }
+                    return (page, job.rect, job.mask(in: store))
+                }
+            }
+        }
+    }
+
+    /// A GPU-only store cannot be invalidated in place after releasing the
+    /// CPU prefix. Forget placements that held addresses in that generation.
+    public func invalidateOutlines() {
+        lock.withLock {
+            for page in sparseMasks.pages.indices { evictSettledMasksLocked(page: page, rows: 0..<targetHeight) }
+            if outlineLock.withLock({ outlineStorage?.store.invalidate() == true }) {
+                forgetOutlineMasksLocked()
+            }
+        }
+    }
+
+    private func forgetOutlineMasksLocked() {
+        clearPendingFillsLocked()
+        discardMaskSnapshotsLocked()
+        evictionCandidates.removeAll(keepingCapacity: true)
+        // Captured frames own their immutable curves and atlas-fill plans. New layouts must
+        // resolve every old outline-backed placement, even when its page was not recycled.
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        glyphCache = glyphCache.filter { $0.value.entry.outlineGroup == nil }
+        #endif
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        portableGlyphCache = portableGlyphCache.filter { $0.value.entry.desktopTile == nil }
+        #endif
+        lcdOutlineMasks.removeAll(keepingCapacity: true)
+        lcdGroupMasks.removeAll(keepingCapacity: true)
+        outlineMaskFills.removeAll(keepingCapacity: true)
+        hasBGRFills = false
+        outlineEpoch.step(.cleared)
+        for sparse in sparseMasks.pages { sparse.fillReceipt = nil }
+        savedMaskPlan = nil
+        savedPagePlans = nil
+        clock &+= 1
+        resetsCount &+= 1
+        outlineResetEpoch = resetsCount
+        generation &+= 1
+        baseGeneration = generation
+    }
+
+    private func dirtyRowsLocked(_ page: Int) -> (Int, Int)? {
+        page == 0 ? page0Dirty : overflowPages[page - 1].dirty
+    }
+
+    private func setDirtyRowsLocked(_ page: Int, _ rows: (Int, Int)?) {
+        if page == 0 { page0Dirty = rows }
+        else { overflowPages[page - 1].dirty = rows }
+    }
+
+    private func markMaskRowsLocked(_ page: Int, edges: SIMD4<Int>, exact: Bool = true) {
+        let previous = dirtyRowsLocked(page)
+        let sparse = sparseMasks.pages[page]
+        if exact { sparse.markDirty(edges, existingRows: previous) }
+        else { sparse.dirtyRect = nil }
+        let lo = min(previous?.0 ?? edges.y, edges.y)
+        let hi = max(previous?.1 ?? edges.w, edges.w)
+        setDirtyRowsLocked(page, (lo, hi))
+    }
+
+    private func denseMaskPageLocked(_ page: Int) -> R8Atlas? {
+        if page == 0 { return backingAllocated ? pageZero : nil }
+        let atlas = overflowPages[page - 1].atlas
+        return atlas.texelCount == 0 ? nil : atlas
+    }
+
+    private func usesSparseMasksLocked(_ page: Int) -> Bool {
+        sparseMasks.backing == .gpu && !sparseMasks.pages[page].external
+            && targetWidth <= Int(UInt16.max) && targetHeight <= Int(UInt16.max)
+            && denseMaskPageLocked(page) == nil
+    }
+
+    private func maskBytesLocked() -> Int {
+        var bytes = backingAllocated ? pageZero.texels.capacity : 0
+        for page in overflowPages { bytes += page.atlas.texels.capacity }
+        for sparse in sparseMasks.pages { bytes += sparse.heapBytes }
+        return bytes
+    }
+
+    private func syncMaskGaugeLocked() { sparseMasks.sync(bytes: maskBytesLocked()) }
+
+    private func bumpUploadGenerationLocked() {
+        uploadGen &+= 1
+        if uploadGen == 0 { uploadGen = 1 }
+    }
+
+    private func acceptSparseUploadsLocked(_ page: Int) {
+        let sparse = sparseMasks.pages[page]
+        guard sparse.acceptUploads() else { return }
+        sparse.dirtyRect = nil
+        sparse.resentByAtlas = false
+        setDirtyRowsLocked(page, nil)
+        sparse.markDrained()
+        bumpUploadGenerationLocked()
+        syncMaskGaugeLocked()
+    }
+
+    private func resendMaskRowsLocked(_ page: Int) {
+        let sparse = sparseMasks.pages[page]
+        let rows = max(shelfLocked(page).usedRows()?.1 ?? 0, sparse.externalRows)
+        if rows > 0 {
+            markMaskRowsLocked(page, edges: SIMD4(0, 0, targetWidth, rows), exact: false)
+        }
+        sparse.dirtyRect = nil
+        sparse.resentByAtlas = true
+        if dirtyRowsLocked(page) != nil && (usesSparseMasksLocked(page) || sparse.hasMasks) {
+            sparse.resend()
+        } else if rows > 0 {
+            sparse.recordOverwrite()
+        }
+        pageChanges[page, default: PageChange()].write(SIMD4(0, 0, targetWidth, targetHeight),
+                                                       generation: generation, raw: true)
+    }
+
+    private func discardMaskSnapshotsLocked() {
+        publishedPages = nil
+        savedMaskPlan = nil
+        savedPagePlans = nil
+        combinedSnapshot = nil
+    }
+
+    private func publishRawMaskWriteLocked(_ page: Int, edges: SIMD4<Int>) {
+        sparseMasks.pages[page].didWrite()
+        if edges.w > (shelfLocked(page).usedRows()?.1 ?? 0) {
+            let sparse = sparseMasks.pages[page]
+            sparse.externalRows = max(sparse.externalRows, edges.w)
+        }
+        discardMaskSnapshotsLocked()
+        generation &+= 1
+        baseGeneration = generation
+        pageChanges[page, default: PageChange()].write(edges, generation: generation, raw: true)
+        syncMaskGaugeLocked()
+    }
+
+    private func releaseCPUPageLocked(_ page: Int) {
+        let sparse = sparseMasks.pages[page]
+        guard !sparse.external, targetWidth <= Int(UInt16.max), targetHeight <= Int(UInt16.max),
+              let raw = denseMaskPageLocked(page) else { return }
+        sparse.migrateCPU(raw.texels, stride: targetWidth)
+        if page == 0 {
+            pageZero = R8Atlas()
+            backingAllocated = false
+        } else {
+            overflowPages[page - 1].atlas = R8Atlas(width: targetWidth, height: 1, texels: [])
+        }
+        discardMaskSnapshotsLocked()
+    }
+
+    private func mergeSparseLocked(_ page: Int) {
+        let sparse = sparseMasks.pages[page]
+        guard sparse.hasMasks || sparse.hasSettledMasks else { return }
+        let rows = sparse.requiredRows
+        ensureBackingLocked(page: page, needRows: rows)
+        let pending: Range<Int>?
+        if page == 0 {
+            pending = sparse.mergeCPU(into: &pageZero.texels, stride: targetWidth)
+        } else {
+            pending = sparse.mergeCPU(into: &overflowPages[page - 1].atlas.texels, stride: targetWidth)
+        }
+        if let pending {
+            let edges = SIMD4(0, pending.lowerBound, targetWidth, pending.upperBound)
+            markMaskRowsLocked(page, edges: edges, exact: false)
+            sparse.resentByAtlas = true
+        }
+        discardMaskSnapshotsLocked()
+    }
+
+    private func writeMaskLocked(_ page: Int, x: Int, y: Int, w: Int, h: Int, bitmap: [UInt8]) {
+        let slot = SparseMaskSlot(x: x, y: y, w: w, h: h)
+        let sparse = sparseMasks.pages[page]
+        let edges = SIMD4(x - 1, y - 1, x + w + 1, y + h + 1)
+        if let slot, usesSparseMasksLocked(page) {
+            sparse.write(slot, bytes: bitmap)
+            markMaskRowsLocked(page, edges: edges, exact: false)
+            return
+        }
+        ensureBackingLocked(page: page, needRows: y + h + 1)
+        if page == 0 {
+            blitWithGutter(into: &pageZero.texels, pageWidth: targetWidth, dstX: x, dstY: y, bw: w, bh: h, bitmap: bitmap)
+        } else {
+            blitWithGutter(into: &overflowPages[page - 1].atlas.texels, pageWidth: targetWidth,
+                           dstX: x, dstY: y, bw: w, bh: h, bitmap: bitmap)
+        }
+        if let slot { sparse.recordCPU(slot) }
+        markMaskRowsLocked(page, edges: edges)
+    }
+
+    // MARK: - Persisted mask replay
+
+    #if canImport(CRuneDesktopText) && !canImport(CoreText)
+    internal var maskFontCount: Int { lock.withLock { maskFonts.faces.count } }
+
+    private func cachedDesktopBytesLocked(
+        _ key: DesktopMaskKey, width: Int, height: Int, color: Bool
+    ) -> [UInt8]? {
+        guard let cache = maskSession.offered?.cache, !color || cache.hasColor,
+              let stable = maskFonts.key(key, width: width, height: height, color: color)
+        else { return nil }
+        return maskSession.read(stable, width: width, height: height)
+    }
+    #endif
+
+    internal var maskCacheHits: UInt64 { lock.withLock { maskSession.hits } }
+
+    internal func trimMasks(idle: Bool, slot: OfferedMaskSlot = .shared,
+                            writable: Bool = MaskCache.buildStamp() != nil && MaskCache.currentSink() != nil) {
+        lock.withLock {
+            maskSession.trim(slot: slot, idle: idle, writable: writable, now: ProcessInfo.processInfo.systemUptime)
+            // Stable icon names live at the placement, and disappear on
+            // eviction. Only descriptors referenced by live native tiles
+            // should keep the file backing a font identity alive.
+            #if canImport(CRuneDesktopText) && !canImport(CoreText)
+            if !maskFonts.faces.isEmpty {
+                var live: Set<DesktopFont> = []
+                for case .desktop(let key) in portableGlyphCache.keys { live.insert(key.font) }
+                for case .desktop(let key, _, _) in colorGlyphCache.keys { live.insert(key.font) }
+                maskFonts.retain(live)
+            }
+            #endif
+        }
+    }
+
+    @discardableResult
+    internal func maskCacheFrame(
+        _ frame: Bool, now: TimeInterval, slot: OfferedMaskSlot, stamp: UInt64?,
+        sink: (@Sendable ([UInt8]) -> Void)?
+    ) -> TimeInterval? {
+        var write: MaskSession.Write?
+        let wake: TimeInterval? = lock.withLock {
+            if case .written = maskSession.saving {
+                // Do not acquire another window's later offer.
+            } else if maskSession.offered == nil {
+                maskSession.offered = slot.get()
+            }
+            guard let sink, let stamp else { return nil }
+            let placed = rasterizedCount &+ maskSession.colorPlaced
+            let effects = maskSession.saving.step(frame ? .frame(now: now, placed: placed) : .poll(now: now, placed: placed))
+            if case .written = maskSession.saving, let consumed = maskSession.offered {
+                slot.clear(ifSame: consumed)
+                maskSession.offered = nil
+            }
+            for effect in effects {
+                switch effect {
+                case .write:
+                    let snapshot = captureMasksLocked()
+                    let request = MaskSession.Write(stamp: stamp, snapshot: snapshot, earlier: maskSession.offered, sink: sink)
+                    maskSession.saving.markWriting(done: request.done, placed: placed)
+                    write = request
+                case .wakeIn(let delay):
+                    return delay
+                }
+            }
+            return nil
+        }
+        write?.start()
+        return wake
+    }
+
+    internal func maskSnapshot() -> [MaskCache.SnapshotEntry] {
+        captureMasks().entries()
+    }
+
+    internal func captureMasks() -> MaskSnapshot {
+        lock.withLock { captureMasksLocked() }
+    }
+
+    private func captureMasksLocked() -> MaskSnapshot {
+        var remaining = MaskCache.budget
+        var snapshot = MaskSnapshot()
+        func include(_ key: MaskCache.StableKey, width: Int, height: Int, bytes: [UInt8]) {
+            let cost = MaskCache.entryBytes + bytes.count
+            guard remaining >= cost, bytes.count == width * height * (key.color ? 4 : 1) else { return }
+            remaining -= cost
+            snapshot.items.append(.bitmap(key, SIMD2(width, height), bytes))
+        }
+
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        var raw: RenderOutlineAtlas?
+        func capture(_ stable: MaskCache.StableKey, page: Int, origin: SIMD2<Int>, size: SIMD2<Int>) {
+            guard sparseMasks.pages.indices.contains(page) else { return }
+            for var job in outlineMaskFills where Int(job.rect.y) / targetHeight == page {
+                job.rect.y %= UInt32(targetHeight)
+                let x = origin.x - Int(job.rect.x), y = origin.y - Int(job.rect.y)
+                guard x >= 0, y >= 0, x <= Int(job.rect.z) - size.x, y <= Int(job.rect.w) - size.y
+                else { continue }
+                // Keep native paths when possible. Only arbitrary packed
+                // records need a shared snapshot of the raw curve atlas.
+                let backing: DeferredGlyphMask.Backing? = withOutlineStore { store in
+                    if let paths = store.recoverySources.subset(for: [job]) { return .paths(paths) }
+                    guard store.hasFullCPUTexels, store.hasCPURecord(job.fill.record, hint: job.fill.hint)
+                    else { return nil }
+                    if raw == nil { raw = store.snapshot() }
+                    return raw.map(DeferredGlyphMask.Backing.texels)
+                }
+                guard let backing, let item = DeferredGlyphMask(job: job, origin: origin, size: size, backing: backing)
+                else { return }
+                snapshot.items.append(.deferred(stable, item))
+                remaining -= MaskCache.entryBytes
+                return
+            }
+            if let item = sparseMasks.pages[page].settledDescriptor(origin: origin, size: size) {
+                snapshot.items.append(.deferred(stable, item))
+                remaining -= MaskCache.entryBytes
+            } else if let bytes = maskBytesLocked(page: page, x: origin.x, y: origin.y, width: size.x, height: size.y) {
+                include(stable, width: size.x, height: size.y, bytes: bytes)
+            }
+        }
+        for (key, glyph) in portableGlyphCache.sorted(by: { $0.value.lastUsed > $1.value.lastUsed }) {
+            guard remaining > MaskCache.entryBytes else { break }
+            let entry = glyph.entry
+            let size = entry.pixelSize
+            guard case .desktop(let tile) = key,
+                  size.x * size.y <= remaining - MaskCache.entryBytes,
+                  let stable = maskFonts.key(tile, width: size.x, height: size.y, color: false)
+            else { continue }
+            capture(stable, page: Int(entry.page), origin: entry.pixelOrigin, size: size)
+        }
+        for (key, glyph) in colorGlyphCache.sorted(by: { $0.value.lastUsed > $1.value.lastUsed }) {
+            guard remaining > MaskCache.entryBytes else { break }
+            guard case .desktop(let tile, let width, let height) = key,
+                  glyph.entry.rgba.count <= remaining - MaskCache.entryBytes,
+                  let stable = maskFonts.key(tile, width: width, height: height, color: true)
+            else { continue }
+            include(stable, width: width, height: height, bytes: Array(glyph.entry.rgba))
+        }
+        #endif
+        for value in iconCache.values.sorted(by: { $0.lastUsed > $1.lastUsed }) {
+            guard remaining > MaskCache.entryBytes else { break }
+            let entry = value.entry
+            let size = entry.pixelSize
+            guard size.x * size.y <= remaining - MaskCache.entryBytes,
+                  let bytes = maskBytesLocked(page: Int(entry.page), x: entry.pixelOrigin.x, y: entry.pixelOrigin.y,
+                                              width: size.x, height: size.y) else { continue }
+            include(value.stable, width: size.x, height: size.y, bytes: bytes)
+        }
+        return snapshot
+    }
+
+    func readMask(page: Int, origin: SIMD2<Int>, size: SIMD2<Int>, recover: Bool) -> GlyphMaskReadback? {
+        lock.withLock { readMaskLocked(page: page, origin: origin, size: size, recover: recover) }
+    }
+
+    private func readMaskLocked(page: Int, origin: SIMD2<Int>, size: SIMD2<Int>, recover: Bool) -> GlyphMaskReadback? {
+        guard sparseMasks.pages.indices.contains(page), size.x > 0, size.y > 0,
+              origin.x >= 0, origin.y >= 0, origin.x <= targetWidth - size.x,
+              origin.y <= targetHeight - size.y else { return nil }
+        // A ligature or combining mark can address one cell in a larger tile.
+        for var job in outlineMaskFills where Int(job.rect.y) / targetHeight == page {
+            job.rect.y %= UInt32(targetHeight)
+            let x = origin.x - Int(job.rect.x), y = origin.y - Int(job.rect.y)
+            let w = Int(job.rect.z), h = Int(job.rect.w)
+            guard x >= 0, y >= 0, x <= w - size.x, y <= h - size.y else { continue }
+            return withOutlineStore { store -> GlyphMaskReadback? in
+                var source = store
+                if store.requiresRebuild(job.fill) {
+                    guard recover, let (local, fill) = store.rebuiltFill(job.fill) else { return nil }
+                    source = local
+                    job.fill = fill
+                }
+                guard source.hasCPURecord(job.fill.record, hint: job.fill.hint) else { return nil }
+                let mode = job.fill.coverage == 4 ? source.texel(job.fill.record + 3).z : job.fill.coverage
+                let tile = job.mask(in: source)
+                guard tile.count == w * h else { return nil }
+                if size.x == w && size.y == h {
+                    return GlyphMaskReadback(pixels: tile, width: w, height: h, coverage: mode)
+                }
+                var pixels: [UInt8] = []
+                pixels.reserveCapacity(size.x * size.y)
+                for row in y..<(y + size.y) {
+                    let start = row * w + x
+                    pixels.append(contentsOf: tile[start..<(start + size.x)])
+                }
+                return GlyphMaskReadback(pixels: pixels, width: size.x, height: size.y, coverage: mode)
+            }
+        }
+        if recover, let tile = sparseMasks.pages[page].settledMask(origin: origin, size: size) { return tile }
+        guard let pixels = maskBytesLocked(page: page, x: origin.x, y: origin.y, width: size.x, height: size.y)
+        else { return nil }
+        return GlyphMaskReadback(pixels: pixels, width: size.x, height: size.y, coverage: 0)
+    }
+
+    /// Recover a single mask without allocating or reading a complete page.
+    private func maskBytesLocked(page: Int, x: Int, y: Int, width: Int, height: Int) -> [UInt8]? {
+        guard sparseMasks.pages.indices.contains(page), width >= 0, height >= 0,
+              x >= 0, y >= 0, x <= targetWidth - width, y <= targetHeight - height else { return nil }
+        if width == 0 || height == 0 { return [] }
+        if let plane = denseMaskPageLocked(page) {
+            guard y + height <= plane.texelCount / targetWidth else { return nil }
+            var result: [UInt8] = []
+            result.reserveCapacity(width * height)
+            for row in y..<(y + height) {
+                let start = row * targetWidth + x
+                result.append(contentsOf: plane.texels[start..<(start + width)])
+            }
+            return result
+        }
+        return sparseMasks.pages[page].croppedMask(x: x, y: y, width: width, height: height)
+    }
 }
 
 /// Restricted view of `GlyphAtlas` for `loopStep` in-place animated icon updates (`atlas.rs` `InPlaceAtlas`).
@@ -3927,9 +5704,11 @@ public final class TextSystem: @unchecked Sendable {
     private struct FontKey: Hashable {
         var family: FontFamily
         var sizePx10: Int
+        var logicalSize: Float
         var weight: Float
         var italic: Bool
         var fontScopeEpoch: UInt64
+        var opticalSize: OpticalSize
         var variations: String
         var features: String
     }
@@ -3960,10 +5739,11 @@ public final class TextSystem: @unchecked Sendable {
         var lineHeightPx: Float
     }
 
+    // Widths one ULP apart can straddle a break. Share only exact constraints.
     private struct MeasureKey: Hashable {
         var text: TextUTF8Key
         var style: TextStyle
-        var maxWidthHalfPt: Int
+        var maxWidthBits: UInt32?
         var scale100: Int
         var pillsHash: UInt64 = 0
         var fontEpoch: UInt64 = 1
@@ -3975,7 +5755,7 @@ public final class TextSystem: @unchecked Sendable {
         var text: TextUTF8Key
         var spans: [TextSpan]?
         var style: TextStyle
-        var maxWidthHalfPt: Int
+        var maxWidthBits: UInt32?
         var scaleBits: UInt32
         var pillsHash: UInt64
         var fontEpoch: UInt64
@@ -3988,7 +5768,7 @@ public final class TextSystem: @unchecked Sendable {
         var text: TextUTF8Key
         var spans: [TextSpan]?
         var style: TextStyle
-        var maxWidthHalfPt: Int
+        var maxWidthBits: UInt32?
         var scale100: Int
         var pillsHash: UInt64
         var fontEpoch: UInt64
@@ -3998,6 +5778,8 @@ public final class TextSystem: @unchecked Sendable {
     private struct CachedElision {
         var elision: TextElision
         var withoutGlyphs: ShapedText
+        var generation: UInt64
+        var cost: Int
         /// Elision commit epoch it was last used in (`elisionEpoch`; also `rest()`'s staleness clock).
         var epoch: UInt64 = 0
     }
@@ -4129,6 +5911,7 @@ public final class TextSystem: @unchecked Sendable {
     /// keeping an overflowing unspaced token on one line to match upstream `parley` word wrapping.
     private static func isLineBreakOpportunity(at pos: Int, in ns: NSString, start: Int, end: Int) -> Bool {
         guard pos > start, pos < end else { return true }
+        if let forced = PrettyLineBreaker.pairBreak(ns, at: pos, start: start) { return forced }
         let b = ns.character(at: pos - 1)
         let a = ns.character(at: pos)
         if (0xD800...0xDBFF).contains(b) && (0xDC00...0xDFFF).contains(a) { return false }
@@ -4199,6 +5982,7 @@ public final class TextSystem: @unchecked Sendable {
         inlineBoxes: [InlineBoxRun] = [],
         in authText: String,
         fontSize: Float,
+        scale: Float,
         isolate: Bool = false
     ) -> (shapedText: String, map: ShapedText.MarkerMap, prepared: [PreparedPill], spacers: [PreparedSpacer]) {
         let hasPaddedSpanBoxes = spanBoxes.contains { $0.style.padLeft > 0 || $0.style.padRight > 0 }
@@ -4252,17 +6036,19 @@ public final class TextSystem: @unchecked Sendable {
         }
         if hasPaddedSpanBoxes {
             for sb in spanBoxes {
-                let lo = min(max(0, Int(sb.start)), utf8Count)
-                let hi = min(max(lo, Int(sb.end)), utf8Count)
+                let lo = min(max(0, Int(clamping: sb.start)), utf8Count)
+                let hi = min(max(lo, Int(clamping: sb.end)), utf8Count)
                 guard lo < hi,
                       InlineIconLayout.isUTF8Boundary(lo, in: authText),
                       InlineIconLayout.isUTF8Boundary(hi, in: authText) else { continue }
-                if sb.style.padLeft > 0 {
-                    events.append(InsertEvent(byteOffset: lo, group: 2, order: order, kind: .spanPad(widthPt: sb.style.padLeft, isTrail: false)))
+                let leftPx = PillMetrics.spacerPx(sb.style.padLeft, scale: scale)
+                let rightPx = PillMetrics.spacerPx(sb.style.padRight, scale: scale)
+                if !sb.style.isOpenStart && leftPx > 0 {
+                    events.append(InsertEvent(byteOffset: lo, group: 2, order: order, kind: .spanPad(widthPt: leftPx / scale, isTrail: false)))
                     order += 1
                 }
-                if sb.style.padRight > 0 {
-                    events.append(InsertEvent(byteOffset: hi, group: 0, order: order, kind: .spanPad(widthPt: sb.style.padRight, isTrail: true)))
+                if !sb.style.isOpenEnd && rightPx > 0 {
+                    events.append(InsertEvent(byteOffset: hi, group: 0, order: order, kind: .spanPad(widthPt: rightPx / scale, isTrail: true)))
                     order += 1
                 }
             }
@@ -4327,14 +6113,7 @@ public final class TextSystem: @unchecked Sendable {
             switch ev.kind {
             case .pillLead(let vIdx):
                 let pill = partials[vIdx].pill
-                let leadW: Float
-                if let img = pill.inlineImage {
-                    leadW = max(0, img.width)
-                } else if pill.isBare {
-                    leadW = (pill.icon?.size ?? 14.0) + pill.bareGap
-                } else {
-                    leadW = pm.lead(icon: pill.icon != nil, style: pill.style)
-                }
+                let leadW = pm.spacersPx(for: pill, scale: scale).lead / scale
                 let leadU16 = shapedU16
                 entries.append(.init(shapedU16: leadU16, authU16: prevAuthU16, isTrail: false))
                 shaped.append("\u{FFFC}")
@@ -4365,7 +6144,7 @@ public final class TextSystem: @unchecked Sendable {
                     shapedU16 += 1
                 }
                 if !pill.isBare && pill.inlineImage == nil {
-                    let trailW = pm.trail(style: pill.style)
+                    let trailW = pm.spacersPx(for: pill, scale: scale).trail / scale
                     let tu16 = shapedU16
                     entries.append(.init(shapedU16: tu16, authU16: prevAuthU16, isTrail: true))
                     shaped.append("\u{FFFC}")
@@ -4407,28 +6186,189 @@ public final class TextSystem: @unchecked Sendable {
 
     private let lock = NSLock()
     public let glyphAtlas: GlyphAtlas
+    private var emission: GlyphEmission?
+    internal var glyphEmission: GlyphEmission? { lock.withLock { emission } }
+    internal func updateGlyphEmission(_ mutate: (inout GlyphEmission) -> Void) {
+        lock.withLock {
+            var updated = emission ?? GlyphEmission()
+            mutate(&updated)
+            emission = updated.active ? updated : nil
+        }
+    }
     /// Installed while constructing a frame for a renderer that can bind quadratic glyph records.
     internal var outlineRendererSupport: ((Bool) -> (outlines: Bool, lcd: Bool))?
     internal var outlinePaths = OutlinePaths()
+
+    public var drawsOutlines: Bool { smoothing.isOutlineMode && glyphAtlas.canDrawOutlines }
+    private var glidingOutlines = true
+
+    /// Fixed-scale scrolling and translation can reuse atlas masks on low-fill-rate GPUs.
+    /// Actual scale animation can still draw outlines when this switch is off.
+    public var outlineGliding: Bool { lock.withLock { glidingOutlines } }
+    public var drawsOutlineGlides: Bool { outlineGliding && drawsOutlines }
+
+    @discardableResult
+    public func setOutlineGliding(_ enabled: Bool) -> Bool {
+        lock.withLock {
+            guard glidingOutlines != enabled else { return false }
+            glidingOutlines = enabled
+            return true
+        }
+    }
+
+
+    /// A retained outline draw skips shaping, but it must still visit
+    /// the moving path so its first resting frame can place atlas masks.
+    public func keepOutlineMoving(_ node: UInt64) {
+        if drawsOutlines { outlinePaths.keepMoving(node) }
+    }
     private var outlinePathsRevision: UInt64 = 0
-    public let glyphCache = GlyphReplayCache()
+    public let glyphCache: GlyphReplayCache
+    public let dynamicIcons: DynamicIconCache
     public let colorIcons = ColorIconRasterizer()
     internal let animatedIcons = SVGAnimatedIcons()
     private var languageTagOverride: String?
     /// Per-script fallback families (`TextSystem::script_fallbacks`, upstream `2bc25b066`; `ScriptFonts.swift`).
     internal let scriptFallbacks = ScriptFallbackBox()
+    internal let asyncSystemFonts = AsyncSystemFonts()
+    private var measurementProvider: (any TextMeasurer)?
+    public var measurer: (any TextMeasurer)? { lock.withLock { measurementProvider } }
+    public var hasMeasurer: Bool { measurer != nil }
+
+    public func setMeasurer(_ value: (any TextMeasurer)?) {
+        lock.withLock { measurementProvider = value }
+        invalidateMeasurements()
+    }
+
+    /// Notify Rune that a provider's metrics changed. Advance only this text
+    /// system's family epoch so unrelated windows retain their shaped text.
+    public func invalidateMeasurements() {
+        lock.lock()
+        FontFamiliesRegistry.advance(&ownFamilies)
+        lock.unlock()
+        dropShapedLayouts()
+    }
     private var usesScopedFamilies = true
+    public private(set) var isIsolated = false
+    private var systemFontsOverride: Bool?
+    private var selectionStorage: LocalFontSelection?
+    private var privateSelection: LocalFontSelection? {
+        get { selectionStorage }
+        set {
+            selectionStorage = newValue
+            selectionLease.set(Int64(newValue?.heapBytes ?? 0))
+        }
+    }
+    private var privatePUA: LazyPUAFonts?
+    internal private(set) var onDemandFonts = OnDemandFonts.shared
+    private var demandEpoch: UInt64 = 0
+    private var demandFallbacks: [String] = []
+
+    var onDemandBehind: Bool {
+        let epoch = onDemandFonts.epoch
+        return epoch != 0 && lock.withLock { demandEpoch != epoch }
+    }
+
+    /// New lazy rules must get a chance to match runs already in the layout
+    /// cache. New fallback families also alter the cascade of a cached font.
+    @discardableResult
+    func followOnDemand() -> Bool {
+        let epoch = onDemandFonts.epoch
+        guard epoch != 0 else { return false }
+        let changed = lock.withLock {
+            guard demandEpoch != epoch else { return false }
+            demandEpoch = epoch
+            demandFallbacks = onDemandFonts.fallbackFamilies
+            #if canImport(CoreText) && canImport(CoreGraphics)
+            fontCache.removeAll(keepingCapacity: true)
+            #endif
+            return true
+        }
+        if changed { dropShapedLayouts() }
+        return changed
+    }
+    private var facesTaken = 0
+
+    public var fullFacesBehind: Bool {
+        guard !isIsolated else { return false }
+        let count = FullFaceRegistry.shared.count
+        return count != 0 && lock.withLock { facesTaken < count }
+    }
+
+    /// Bring this window up to the current process registry. Face decoding
+    /// and native registration stay outside both the window and registry locks.
+    @discardableResult
+    public func followFullFaces() -> Bool {
+        guard !isIsolated else { return false }
+        let count = FullFaceRegistry.shared.count
+        guard count > 0 else { return false }
+        let start = lock.withLock { facesTaken }
+        guard start < count else { return false }
+        let pending = FullFaceRegistry.shared.since(start)
+        guard !pending.isEmpty else { return false }
+        lock.lock()
+        guard start + pending.count > facesTaken else { lock.unlock(); return false }
+        var selection = privateSelection ?? LocalFontSelection()
+        for entry in pending.dropFirst(facesTaken - start) {
+            selection.merge(entry.selection, replace: !entry.additive)
+            if entry.privateUse {
+                for name in entry.families where !selection.pua.contains(name) { selection.pua.append(name) }
+            }
+        }
+        facesTaken = start + pending.count
+        privateSelection = selection
+        ownFamilies.aliases.merge(selection.aliases)
+        lock.unlock()
+        dropShapedLayouts()
+        return true
+    }
+
+    public var systemFontsAllowed: Bool { systemFontsOverride != false && systemFontsEnabled() }
+
+    internal var localFontSelection: LocalFontSelection? {
+        let (own, scope, follows, fallback) = lock.withLock {
+            (privateSelection, ownFamilies, usesScopedFamilies, demandFallbacks)
+        }
+        let families = follows ? (FontFamiliesRegistry.threadOverride ?? scope) : scope
+        let active = families.fontSet
+        var selection = own
+        if let active, !active.selection.names.isEmpty {
+            if selection == nil { selection = active.selection }
+            else { selection?.merge(active.selection, replace: true) }
+        }
+        if asyncSystemFonts.isEnabled {
+            let pending = asyncSystemFonts.pendingFamilies
+            if !pending.isEmpty {
+                if selection == nil { selection = LocalFontSelection() }
+                selection?.pendingSystem = pending
+            }
+        }
+        if !fallback.isEmpty || families.emojiFamily != nil {
+            if selection == nil { selection = LocalFontSelection() }
+            selection?.onDemand = fallback
+            selection?.preferredEmoji = families.emojiFamily
+        }
+        if !families.familyFeatures.isEmpty {
+            if selection == nil { selection = LocalFontSelection() }
+            selection?.familyFeatureDefaults = families.familyFeatures
+            selection?.familyFeatureStamp = families.familyFeatureStamp
+        }
+        if selection != nil { selection?.system = systemFontsAllowed }
+        return selection
+    }
     #if os(Windows) || os(Linux) || (os(WASI) && RUNE_BROWSER_TEXT)
     // Each window or browser document can choose different faces for the same family slot.
     private var desktopFaceBoxes: (epoch: UInt64, boxes: DesktopFaceBoxes)?
     #endif
     private var ownFamilies: FontFamiliesRegistry.State
     private var followedWindowEpoch: UInt64?
+    private var followedFamilyFeaturesEpoch = FamilyFeaturesRegistry.chosen.epoch
     private var lastFontSettingsEpoch = FontFamiliesRegistry.settingsEpoch
     private var lastObservedFontEpoch: UInt64 = 0
     private var lastObservedLanguageEpoch: UInt64 = TextLanguageRegistry.currentEpoch()
     #if canImport(CoreText) && canImport(CoreGraphics)
     private var fontCache: [FontKey: CTFont] = [:]
+    private let fontCacheLease = TextMemory.fonts.track(0)
     #endif
     private struct PrimaryFontCacheKey: Hashable, Sendable {
         var family: FontFamily
@@ -4472,8 +6412,11 @@ public final class TextSystem: @unchecked Sendable {
             normalized.paragraphBlocks = []
             normalized.placeholderIndent = 0
             normalized.hangingIndent = .none
+            normalized.textIndent = 0
+            normalized.lineLayouts = []
             normalized.codeBlockStyle = .default
             normalized.elide = .end
+            normalized.middleTruncate = nil
             normalized.maxLines = 0
             normalized.exactLines = false
             self.shapingStyle = normalized
@@ -4483,17 +6426,102 @@ public final class TextSystem: @unchecked Sendable {
         }
     }
 
-    public var smoothing: FontSmoothing = .platformDefault {
+    private var requestedSmoothing: FontSmoothing = .platformDefault
+    private var subpixelState: SubpixelState = .auto
+
+    /// Effective mode. Assigning it records the requested mode so a grayscale
+    /// fallback can be reversed on a different monitor.
+    public var smoothing: FontSmoothing {
+        get { drawnSmoothing }
+        set { setFontSmoothing(newValue) }
+    }
+
+    public func fontSmoothing() -> FontSmoothing { requestedSmoothing }
+
+    public func setFontSmoothing(_ mode: FontSmoothing) {
+        if glyphAtlas.pipelineOverride(for: smoothing) != nil {
+            glyphAtlas.setPipelineOverride(nil, for: smoothing)
+            forgetRasterState()
+        }
+        requestedSmoothing = mode
+        // Resolving an LCD preference is independent of AppleFontSmoothing.
+        // Native hosts supply their per-window order before first paint.
+        if mode.isLCD && needsSubpixelDetection() && outlineRendererSupport != nil {
+            setDetectedSubpixelOrder(.systemOrder())
+        }
+        drawnSmoothing = resolvedSmoothing(in: displayContext)
+    }
+
+    public func subpixelOrder() -> SubpixelOrder {
+        lock.withLock { subpixelState.current(respectUser: _respectUserFontSmoothing) }
+    }
+
+    internal var shouldRefreshSubpixelOrder: Bool {
+        requestedSmoothing.isLCD && lock.withLock { _respectUserFontSmoothing && !subpixelState.isExplicit }
+    }
+
+    public func needsSubpixelDetection() -> Bool {
+        requestedSmoothing.isLCD && lock.withLock { _respectUserFontSmoothing && subpixelState == .auto }
+    }
+
+    @discardableResult
+    public func setSubpixelOrder(_ order: SubpixelOrder) -> Bool {
+        updateSubpixelOrder(.explicit(order))
+    }
+
+    @discardableResult
+    public func setDetectedSubpixelOrder(_ order: SubpixelOrder) -> Bool {
+        updateSubpixelOrder(.detected(order))
+    }
+
+    private func updateSubpixelOrder(_ next: SubpixelState) -> Bool {
+        let previous = subpixelOrder()
+        let oldMode = smoothing
+        let accepted = lock.withLock {
+            guard next.isExplicit || !subpixelState.isExplicit else { return false }
+            subpixelState = next
+            return true
+        }
+        guard accepted else { return false }
+        setDisplayContext(displayContext)
+        return subpixelOrder() != previous || smoothing != oldMode
+    }
+
+    private func resolvedSmoothing(in context: ResolvedTextContext) -> FontSmoothing {
+        let requested = requestedSmoothing
+        guard requested.isLCD else { return requested }
+        let layout = context.effectiveSubpixel(for: requested, dualSourceSupported: true)
+        return requested.drawn(lcdOK: layout.isSubpixel)
+    }
+
+    internal func frameSmoothing() -> FontSmoothing {
+        let mode = resolvedSmoothing(in: displayContext)
+        guard mode.isLCD, let prepare = outlineRendererSupport else { return mode }
+        let support = prepare(true)
+        #if os(Windows) && canImport(CRuneDesktopText)
+        if mode == .clearType && rune_windows_direct_write_available() == 0 { return .directWrite }
+        #endif
+        return mode.drawn(lcdOK: support.outlines && support.lcd)
+    }
+
+    internal func applyFrameSmoothing() {
+        guard requestedSmoothing.isLCD else { return }
+        let mode = frameSmoothing()
+        if mode != smoothing { drawnSmoothing = mode }
+    }
+
+    private var drawnSmoothing: FontSmoothing = .platformDefault {
         didSet {
             // `set_font_smoothing`: `PipelineState::from_mode` never queries `AppleFontSmoothing`
             // (upstream e1394b86f); `.on` honouring the host preference stays deferred.
             let state = ApplePipelineState.fromMode(smoothing, respectUserSmoothing: respectUserFontSmoothing)
             lock.withLock { _applePipelineState = state }
+            glyphAtlas.setLCD(smoothing.isLCD)
             if smoothing != oldValue {
                 lock.lock()
                 measureCache.removeAll(keepingCapacity: true)
                 shapeCache.removeAll(keepingCapacity: true)
-                elisionCache.removeAll(keepingCapacity: true)
+                clearElisions(keepingCapacity: true)
                 typesetterCache.removeAll(keepingCapacity: true)
                 preparedShapeCache.removeAll(keepingCapacity: true)
                 clearLayoutSlots()
@@ -4539,15 +6567,23 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     @discardableResult
-    internal func setDisplayContext(_ context: ResolvedTextContext) -> Bool {
+    internal func setDisplayContext(_ source: ResolvedTextContext) -> Bool {
+        var context = source
         let (changed, needsInvalidation): (Bool, Bool) = lock.withLock {
+            // An unspecified order lets Swift's display profile continue to choose
+            // geometry. Explicit choices apply even to deterministic captures.
+            switch subpixelState {
+            case .explicit(let order): context.horizontalOrder = order
+            case .detected(let order) where _respectUserFontSmoothing: context.horizontalOrder = order
+            default: context.horizontalOrder = nil
+            }
             guard _displayContext != context else { return (false, false) }
             let invalid = _displayContext.rasterizationDiffers(from: context)
             _displayContext = context
             if invalid {
                 measureCache.removeAll(keepingCapacity: true)
                 shapeCache.removeAll(keepingCapacity: true)
-                elisionCache.removeAll(keepingCapacity: true)
+                clearElisions(keepingCapacity: true)
                 typesetterCache.removeAll(keepingCapacity: true)
                 preparedShapeCache.removeAll(keepingCapacity: true)
                 layoutCache.removeAll(keepingCapacity: true)
@@ -4557,6 +6593,10 @@ public final class TextSystem: @unchecked Sendable {
         }
         guard changed else { return false }
         glyphAtlas.setDisplayContext(context)
+        if requestedSmoothing.isLCD {
+            let resolved = resolvedSmoothing(in: context)
+            if resolved != smoothing { drawnSmoothing = resolved }
+        }
         return needsInvalidation
     }
 
@@ -4568,6 +6608,7 @@ public final class TextSystem: @unchecked Sendable {
     @discardableResult
     public func setRespectUserFontSmoothing(_ respect: Bool) -> Bool {
         let mode = smoothing
+        let oldOrder = subpixelOrder()
         let changedSetting: Bool = lock.withLock {
             guard _respectUserFontSmoothing != respect else { return false }
             _respectUserFontSmoothing = respect
@@ -4591,13 +6632,14 @@ public final class TextSystem: @unchecked Sendable {
         lock.lock()
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
-        elisionCache.removeAll(keepingCapacity: true)
+        clearElisions(keepingCapacity: true)
         typesetterCache.removeAll(keepingCapacity: true)
         preparedShapeCache.removeAll(keepingCapacity: true)
         layoutCache.removeAll(keepingCapacity: true)
         clearLayoutSlots()
         lock.unlock()
-        return pipelineChanged
+        let displayChanged = setDisplayContext(displayContext)
+        return pipelineChanged || displayChanged || mode != smoothing || oldOrder != subpixelOrder()
     }
 
     /// `macos::smoothing::PipelineState`: the active mode's CoreGraphics pipeline, resolved or
@@ -4639,6 +6681,7 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     public func effectivePipeline(for mode: FontSmoothing) -> ApplePipeline {
+        if let override = glyphAtlas.pipelineOverride(for: mode) { return override }
         guard respectUserFontSmoothing else {
             return mode.pipeline(smoothingAllowedByUser: true)
         }
@@ -4648,8 +6691,21 @@ public final class TextSystem: @unchecked Sendable {
         return mode.pipeline
     }
 
+    /// Override the active CoreGraphics stages until setFontSmoothing is called.
+    public func setApplePipeline(_ pipeline: ApplePipeline) {
+        guard glyphAtlas.pipelineOverride(for: smoothing) != pipeline else { return }
+        glyphAtlas.setPipelineOverride(pipeline, for: smoothing)
+        forgetRasterState()
+    }
+
+    internal var cachedEmissionPipeline: ApplePipeline? {
+        glyphAtlas.pipelineOverride(for: smoothing)
+            ?? peekApplePipeline(mode: smoothing, respect: respectUserFontSmoothing)
+    }
+
     public var applePipeline: ApplePipeline {
         let mode = smoothing
+        if let override = glyphAtlas.pipelineOverride(for: mode) { return override }
         guard respectUserFontSmoothing else { return mode.pipeline(smoothingAllowedByUser: true) }
         if let level = displayProfile.appleFontSmoothingLevel {
             return mode.pipeline(smoothingAllowedByUser: level > 0)
@@ -4657,17 +6713,74 @@ public final class TextSystem: @unchecked Sendable {
         return resolveApplePipeline()
     }
 
+    /// Whether a hidden window still holds masks, rasterized color icons,
+    /// animation slots, glyph runs, or outline records.
+    public var hasMasks: Bool {
+        glyphAtlas.hasMasks || !glyphCache.isEmpty || colorIcons.imageCount > 0 || animatedIcons.cachedSlotCount > 0
+    }
+
     /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
     /// (keeping the renderer's support and row limit), shaped glyph runs and colour glyphs,
     /// advancing the atlas page generation so no earlier placement or slot matches again
     /// (`TextSystem::release_masks`, upstream 72250ec39). Layout metrics, compiled icon
     /// animations and icon classifications stay; the next draw re-rasterizes what it needs.
-    public func releaseMasks() {
-        glyphAtlas.releaseMasks()
+    public func releaseMasks() { releaseMasks(keepingBacking: false) }
+
+    public func releaseMasksKeepingBacking() { releaseMasks(keepingBacking: true) }
+
+    private func releaseMasks(keepingBacking: Bool) {
+        if keepingBacking { glyphAtlas.releaseMasksKeepingBacking() }
+        else { glyphAtlas.releaseMasks() }
+        glyphCache.release()
+        colorIcons.releaseImages()
+        animatedIcons.releaseSlots()
         lock.lock()
         shapeCache.removeAll(keepingCapacity: false)
-        elisionCache.removeAll(keepingCapacity: false)
+        clearElisions(keepingCapacity: false)
         lock.unlock()
+    }
+
+    /// Discard hidden-window layout and raster work without invalidating
+    /// callers' retained snapshots or changing font configuration.
+    public func releaseHidden() {
+        glyphEmission?.effects?.trim()
+        resetShapingCaches()
+        releaseMasks()
+        lock.withLock {
+            measureCache = [:]
+            typesetterCache = [:]
+            preparedShapeCache = [:]
+            layoutCache = [:]
+            clearLayoutSlots()
+            primaryTraks = [:]
+            primaryAxes = [:]
+            syncPrimaryFontTables()
+            hasPreparedWidthSlots = false
+            _rasterRevision &+= 1
+            outlinePaths = OutlinePaths()
+            outlinePathsRevision &+= 1
+        }
+        paragraphState.release()
+        tabularCache.release()
+        glyphAtlas.trimMasks(idle: true)
+        trakCache.rest()
+        colorIcons.trimUnused()
+        animatedIcons.trimUnused(keepHeld: false)
+        dynamicIcons.trim()
+        SystemFontPrewarm.trimIdle()
+        SystemFontFiles.shared.trimIdle()
+        #if os(Windows) && canImport(CRuneDesktopText)
+        rune_windows_trim_text_cache(2)
+        #endif
+    }
+
+    /// A retained layout may remain visible without re-emitting glyphs.
+    public func touchGlyphCacheLayouts(_ layouts: some Sequence<TextLayoutBox>) {
+        glyphCache.touchTextLayouts(layouts)
+    }
+
+    public func touchGlyphCacheLayout(_ layout: TextLayoutBox) {
+        glyphCache.touchTextLayouts(CollectionOfOne(layout))
     }
 
     private struct CachedShape {
@@ -4705,6 +6818,7 @@ public final class TextSystem: @unchecked Sendable {
     /// By-paragraph field layouts, printable ASCII's measures and the lazy paste's scratch
     /// (`text/paragraphs.rs`, `text/paragraphs/lazy.rs`).
     internal let paragraphState = ParagraphState()
+    internal let runCellLayouts = RunCellLayoutCache()
 
     private var _rasterRevision: UInt64 = 0
     internal var rasterRevision: UInt64 {
@@ -4758,24 +6872,37 @@ public final class TextSystem: @unchecked Sendable {
     // Called under the text lock. A mounted box can stamp an ordinary slot without
     // hashing only while it is that slot's resident. Prepared widths use their base key.
     private func storeLayout(_ box: TextLayoutBox, for key: TextShapeKey) {
+        // Keep the line geometry available but never reuse partial glyphs.
+        if box.hasGlyphs && glyphAtlas.missedThisFrame {
+            box.hasGlyphs = false
+            return
+        }
         if let previous = layoutCache.updateValue(box, forKey: key) {
             previous.ordinaryCache = nil
             layoutCacheCost -= UInt64(previous.cacheCost)
         }
         layoutCacheCost += UInt64(box.cacheCost)
-        if !key.hasPreparedWidth { box.ordinaryCache = layoutCacheIdentity }
+        layoutLease.sync(layoutCache, payload: layoutCacheCost)
+        if !key.hasPreparedWidth || (box.maxWidth == nil && !isPreparingLayouts) {
+            box.ordinaryCache = layoutCacheIdentity
+        }
     }
 
     private func removeLayoutSlot(_ key: TextShapeKey) {
         if let box = layoutCache.removeValue(forKey: key) {
             box.ordinaryCache = nil
             layoutCacheCost -= UInt64(box.cacheCost)
+            layoutLease.sync(layoutCache, payload: layoutCacheCost)
         }
     }
 
     private func clearLayoutSlots() {
+        tabularCache.clear()
+        runCellLayouts.release()
         layoutCache.removeAll(keepingCapacity: true)
         layoutCacheCost = 0
+        layoutLease.sync(layoutCache, payload: 0)
+        layoutCacheIdentity.clearHints()
         layoutCacheIdentity = TextLayoutCacheIdentity()
     }
 
@@ -4784,7 +6911,7 @@ public final class TextSystem: @unchecked Sendable {
         lock.lock()
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
-        elisionCache.removeAll(keepingCapacity: true)
+        clearElisions(keepingCapacity: true)
         typesetterCache.removeAll(keepingCapacity: true)
         preparedShapeCache.removeAll(keepingCapacity: true)
         clearLayoutSlots()
@@ -4800,51 +6927,147 @@ public final class TextSystem: @unchecked Sendable {
     /// Whether an entry last used in commit `used` is two or more commits behind commit `g`.
     /// Entries a sweep stamped with the commit just begun (`used > g`) count as fresh.
     private static func isStale(used: UInt64, lastCommit g: UInt64) -> Bool {
-        used <= g && g - used >= 2
+        used < g
+    }
+
+    /// Drop descriptor lookups and parsed CSS while preserving the live
+    /// layouts that already reference the resolved platform fonts.
+    private func resetShapingCaches() {
+        featureCache.clear()
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        lock.withLock {
+            fontCache = [:]
+            fontCacheLease.set(0)
+        }
+        #elseif canImport(CRuneDesktopText) && (os(Linux) || os(Windows) || (os(WASI) && RUNE_BROWSER_TEXT))
+        DesktopFont.trimShapingDescriptors()
+        #endif
     }
 
     /// Window at rest (`TextSystem::rest`, `#905`): evicts layout/shape/measure/elision/typesetter
-    /// entries the last two commits didn't use, forgets their glyph runs, and drops orphan glyph
+    /// entries the last commit did not use, forgets their glyph runs, and drops orphan glyph
     /// cache entries.
     public func rest() {
+        resetShapingCaches()
+        releaseStaleLayouts(atRest: true)
+        SystemFontPrewarm.trimIdle()
+        SystemFontFiles.shared.trimIdle()
+    }
+
+    /// Sweep unused layouts while retaining speculative preparation and
+    /// layouts that mounted nodes still own.
+    public func trimUnused() { releaseStaleLayouts(atRest: false) }
+
+    /// Reclaim stale, unmounted text immediately after closing a view.
+    /// Active nodes and the last committed layouts stay ready for reuse.
+    public func trimAfterViewClose() {
+        releaseStaleLayouts(atRest: false, coldTrim: true)
+    }
+
+    /// Worker sweeps preserve held layouts and the active fallback itself.
+    internal func trimUnusedLocal() { releaseStaleLayouts(atRest: false, localMeasurer: true) }
+
+    private func releaseStaleLayouts(atRest: Bool, localMeasurer: Bool = false, coldTrim: Bool = false) {
+        let keepWarm = !atRest && !localMeasurer && ParagraphState.keepsWarmLayouts
+        if atRest { glyphEmission?.effects?.trim() }
+        featureCache.dropShapeScratch()
+        #if os(Windows) && canImport(CRuneDesktopText)
+        defer { rune_windows_trim_text_cache(atRest ? 1 : 0) }
+        #endif
+        outlinePaths.trim()
+        dynamicIcons.trim()
+        animatedIcons.trimUnused(keepHeld: !atRest)
+        colorIcons.trimUnused()
         var evictedKeys: [TextShapeKey] = []
         lock.lock()
+        // Intrinsic probes are cache-owned. Give up their references before
+        // testing ownership, or they look like live labels after a view closes.
+        if !keepWarm || coldTrim { layoutCacheIdentity.clearHints() }
         if layoutCommitSeq > 0 {
             // `endCommit` moved the generation on after the last commit.
             let g = layoutCommitSeq &- 1
             measureCache = measureCache.filter { !Self.isStale(used: $0.value.usedGeneration, lastCommit: g) }
             shapeCache = shapeCache.filter { !Self.isStale(used: $0.value.usedGeneration, lastCommit: g) }
             typesetterCache = typesetterCache.filter { !Self.isStale(used: $0.value.lastUsedCommit, lastCommit: g) }
-            for (k, b) in layoutCache where Self.isStale(used: b.lastUsedCommit, lastCommit: g) {
-                evictedKeys.append(k)
+            if keepWarm {
+                evictedKeys = ParagraphState.activeTrimKeys(in: &layoutCache, at: g,
+                    budget: coldTrim ? ParagraphState.coldTrimStaleBytes : ParagraphState.staleBytes,
+                    used: { $0.lastUsedCommit }, cost: { $0.cacheCost },
+                    held: { $0.preparedPass != nil || !isKnownUniquelyReferenced(&$0) })
+            } else {
+                for key in Array(layoutCache.keys) {
+                    guard let index = layoutCache.index(forKey: key),
+                          Self.isStale(used: layoutCache.values[index].lastUsedCommit, lastCommit: g) else { continue }
+                    if !atRest && (layoutCache.values[index].preparedPass != nil ||
+                                   !isKnownUniquelyReferenced(&layoutCache.values[index])) { continue }
+                    evictedKeys.append(key)
+                }
             }
             for k in evictedKeys {
                 removeLayoutSlot(k)
             }
         }
-        evictedKeys += evictPrepared(over: 0)
+        if atRest { evictedKeys += evictPrepared(over: 0) }
         let orphaned = dropOrphanShapes(afterRemoving: evictedKeys)
-        // Elisions run on their own per-commit epoch (`beginElisionCommit`), bumped as each commit begins.
+        // Runtime marks explicit elision epochs. Standalone text clients
+        // can advance only the layout commit sequence.
         let e = elisionEpoch
-        elisionCache = elisionCache.filter { !Self.isStale(used: $0.value.epoch, lastCommit: e) }
+        let last = layoutCommitSeq > 0 ? layoutCommitSeq &- 1 : 0
+        if keepWarm {
+            let expired = ParagraphState.activeTrimKeys(in: &elisionCache, at: last,
+                budget: coldTrim ? ParagraphState.coldTrimElisionBytes : ParagraphState.staleElisionBytes,
+                used: { $0.generation }, cost: { $0.cost }, held: { _ in false })
+            for key in expired { elisionCache.removeValue(forKey: key) }
+        } else {
+            elisionCache = elisionCache.filter {
+                !Self.isStale(used: $0.value.epoch, lastCommit: e) &&
+                !Self.isStale(used: $0.value.generation, lastCommit: last)
+            }
+        }
+        ParagraphState.shrink(&layoutCache, floor: 64)
+        layoutLease.sync(layoutCache, payload: layoutCacheCost)
+        ParagraphState.shrink(&preparedShapeCache, floor: 64)
+        ParagraphState.shrink(&elisionCache, floor: 32)
+        syncFilteredElisions()
         if primaryTraks.count > 64 {
             primaryTraks.removeAll(keepingCapacity: false)
         }
         if primaryAxes.count > 64 {
             primaryAxes.removeAll(keepingCapacity: false)
         }
+        ParagraphState.shrink(&primaryTraks, floor: 32)
+        ParagraphState.shrink(&primaryAxes, floor: 32)
+        syncPrimaryFontTables()
+        var cacheOnly: Set<ObjectIdentifier> = []
+        if !atRest && !glyphCache.isEmpty {
+            // Iterating over a copied key list avoids a second strong
+            // reference to every box through a Dictionary.Values view.
+            for key in Array(layoutCache.keys) {
+                if let index = layoutCache.index(forKey: key),
+                   isKnownUniquelyReferenced(&layoutCache.values[index]) {
+                    cacheOnly.insert(ObjectIdentifier(layoutCache.values[index]))
+                }
+            }
+        }
         lock.unlock()
+        glyphCache.trim(idleRest: atRest, cacheOnly: cacheOnly)
         trakCache.rest()
         for k in orphaned {
             glyphCache.forget(shapeKey: k)
         }
-        paragraphState.rest()
-        glyphAtlas.dropOrphans()
+        paragraphState.rest(keepHeld: !atRest, keepWarm: keepWarm, coldTrim: coldTrim)
+        runCellLayouts.trim(keepHeld: !atRest, keepWarm: keepWarm, coldTrim: coldTrim)
+        glyphAtlas.dropOrphans(atRest: atRest)
+        glyphAtlas.trimUnused()
+        if atRest { glyphAtlas.restOutlines() }
+        glyphAtlas.trimMasks(idle: atRest)
+        if !localMeasurer { TextMeasure.rest() }
     }
 
     /// Resolves and caches the primary font's `trak` table for `(family, weight, italic)`,
     /// capping the cache at 256 entries (`system/fonts.rs::primary_trak`, `b765b9ad2`).
     public func primaryTrak(family: FontFamily, weight: Float, italic: Bool) -> Trak? {
+        syncGlobalFamiliesIfNeeded()
         let key = PrimaryFontCacheKey(family: family, weight: weight, italic: italic)
         lock.lock()
         if let hit = primaryTraks[key] {
@@ -4856,15 +7079,22 @@ public final class TextSystem: @unchecked Sendable {
         #if canImport(CoreText) && canImport(CoreGraphics)
         let style = TextStyle(size: 14.0, weight: weight, italic: italic, family: family)
         let ctFont = resolveCTFont(style: style, pixelScale: 1.0)
-        if let trakData = CTFontCopyTable(ctFont, CTFontTableTag(kCTFontTableTrak), []) as Data? {
+        if CTFontCopyTable(ctFont, CTFontTableTag(0x53544154), []) != nil,
+           let trakData = CTFontCopyTable(ctFont, CTFontTableTag(kCTFontTableTrak), []) as Data? {
             resolved = Trak.parse(trakData, unitsPerEm: UInt16(clamping: CTFontGetUnitsPerEm(ctFont)))
         }
+        #else
+        let slots = families()
+        let stack = family.stack(sans: slots.sans, mono: slots.mono)
+        resolved = localFontSelection?.coverage(in: stack, weight: weight, italic: italic)
+            .faces.first?.source?.tracking
         #endif
         lock.lock()
         if primaryTraks.count >= 256 && primaryTraks[key] == nil {
             primaryTraks.removeAll(keepingCapacity: true)
         }
-        primaryTraks[key] = resolved
+        primaryTraks[key] = .some(resolved)
+        syncPrimaryFontTables()
         lock.unlock()
         return resolved
     }
@@ -4872,6 +7102,7 @@ public final class TextSystem: @unchecked Sendable {
     /// Resolves and caches the primary font's variation axes for `(family, weight, italic)`,
     /// capping the cache at 256 entries (`system/fonts.rs::primary_axes`, `b765b9ad2`).
     public func primaryVariationAxes(family: FontFamily, weight: Float, italic: Bool) -> [(UInt32, Float)] {
+        syncGlobalFamiliesIfNeeded()
         let key = PrimaryFontCacheKey(family: family, weight: weight, italic: italic)
         lock.lock()
         if let hit = primaryAxes[key] {
@@ -4879,12 +7110,25 @@ public final class TextSystem: @unchecked Sendable {
             return hit
         }
         lock.unlock()
-        let axes: [(UInt32, Float)] = [(0x7767_6874, weight.clamped(to: 100...900))]
+        let axes: [(UInt32, Float)]
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        let style = TextStyle(size: 14, weight: weight, italic: italic, family: family)
+        let font = resolveCTFont(style: style, pixelScale: 1)
+        if let bytes = CTFontCopyTable(font, CTFontTableTag(0x66766172), []) as Data? {
+            axes = HiddenFontAxes.read(bytes, weight: weight)
+        } else { axes = [] }
+        #else
+        let slots = families()
+        let stack = family.stack(sans: slots.sans, mono: slots.mono)
+        axes = localFontSelection?.coverage(in: stack, weight: weight, italic: italic)
+            .faces.first?.source?.hiddenAxes(weight: weight) ?? []
+        #endif
         lock.lock()
         if primaryAxes.count >= 256 && primaryAxes[key] == nil {
             primaryAxes.removeAll(keepingCapacity: true)
         }
         primaryAxes[key] = axes
+        syncPrimaryFontTables()
         lock.unlock()
         return axes
     }
@@ -4977,7 +7221,8 @@ public final class TextSystem: @unchecked Sendable {
         pixelSize px: Int,
         currentColor: Color = .white,
         oneColor: Color? = nil,
-        mirrored: Bool = false
+        mirrored: Bool = false,
+        strokeScale: Float = 1
     ) -> DecodedImage? {
         colorIcons.rasterize(
             icon,
@@ -4985,6 +7230,7 @@ public final class TextSystem: @unchecked Sendable {
             currentColor: currentColor,
             oneColor: oneColor,
             mirrored: mirrored,
+            strokeScale: strokeScale,
             animated: animatedIcons
         )
     }
@@ -5019,6 +7265,7 @@ public final class TextSystem: @unchecked Sendable {
         pixelSize px: Int,
         drawnSize: Float? = nil,
         mirrored: Bool = false,
+        strokeScale: Float = 1,
         scopeID: UInt64 = 0
     ) -> Bool {
         let (resolved, _) = IconSwapRegistry.resolvedIcon(for: icon)
@@ -5028,6 +7275,7 @@ public final class TextSystem: @unchecked Sendable {
             pixelSize: px,
             drawnSize: drawnSize,
             mirrored: mirrored,
+            strokeScale: strokeScale,
             scopeID: scopeID
         )
     }
@@ -5040,6 +7288,7 @@ public final class TextSystem: @unchecked Sendable {
         drawnSize: Float? = nil,
         origin: SIMD2<Float> = .zero,
         mirrored: Bool = false,
+        strokeScale: Float = 1,
         at t: Double,
         mountTime mountT: Double = 0.0,
         scopeID: UInt64 = 0
@@ -5053,6 +7302,7 @@ public final class TextSystem: @unchecked Sendable {
             drawnSize: drawnSize,
             origin: origin,
             mirrored: mirrored,
+            strokeScale: strokeScale,
             at: t,
             mountTime: mountT,
             scopeID: scopeID
@@ -5067,6 +7317,7 @@ public final class TextSystem: @unchecked Sendable {
         drawnSize: Float? = nil,
         origin: SIMD2<Float> = .zero,
         mirrored: Bool = false,
+        strokeScale: Float = 1,
         at t: Double,
         mountTime mountT: Double = 0.0,
         scopeID: UInt64 = 0
@@ -5079,6 +7330,7 @@ public final class TextSystem: @unchecked Sendable {
             drawnSize: drawnSize,
             origin: origin,
             mirrored: mirrored,
+            strokeScale: strokeScale,
             at: t,
             mountTime: mountT,
             scopeID: scopeID
@@ -5087,7 +7339,7 @@ public final class TextSystem: @unchecked Sendable {
 
     /// Rasterizes a standalone `SVGIcon` into the glyph atlas and returns a `PositionedGlyph` quad (`text/mod.rs` `icon_quad`).
     public func iconQuad(_ icon: SVGIcon, pixelSize: Float, origin: SIMD2<Float> = .zero) -> PositionedGlyph? {
-        guard pixelSize.isFinite && pixelSize > 0 else { return nil }
+        guard pixelSize.isFinite, pixelSize > 0, pixelSize <= Float(GaneshIcon.maxIconPx) else { return nil }
         let px = max(1, Int(pixelSize.rounded()))
         let (resolved, _) = IconSwapRegistry.resolvedIcon(for: icon)
         guard let entry = glyphAtlas.rasterizeIconIfPlaced(resolved, pixelSize: px) else {
@@ -5108,11 +7360,12 @@ public final class TextSystem: @unchecked Sendable {
         pixelSize px: Int,
         drawnSize: Float,
         origin: SIMD2<Float> = .zero,
-        mirrored: Bool = false
+        mirrored: Bool = false,
+        strokeScale: Float = 1
     ) -> PositionedGlyph? {
         guard px > 0, drawnSize.isFinite, drawnSize > 0 else { return nil }
         let (resolved, _) = IconSwapRegistry.resolvedIcon(for: icon)
-        guard let entry = glyphAtlas.rasterizeIconIfPlaced(resolved, pixelSize: px, drawnSize: drawnSize, mirrored: mirrored) else {
+        guard let entry = glyphAtlas.rasterizeIconIfPlaced(resolved, pixelSize: px, drawnSize: drawnSize, mirrored: mirrored, strokeScale: strokeScale) else {
             return nil
         }
         return PositionedGlyph(
@@ -5128,6 +7381,10 @@ public final class TextSystem: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _shapeCount
+    }
+
+    internal var cachedElisionBytes: UInt64 {
+        lock.withLock { elisionCost }
     }
 
     public var cachedElisionCount: Int {
@@ -5159,6 +7416,10 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     /// Current number of cached laid-out boxes (`TextSystem::cached_layout_count`).
+    internal var cachedLayoutCapacity: Int {
+        lock.withLock { layoutCache.capacity }
+    }
+
     public var cachedLayoutCount: Int {
         lock.withLock { layoutCache.count }
     }
@@ -5169,7 +7430,7 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     internal func cachedLayoutBox(for shapeKey: TextShapeKey) -> TextLayoutBox? {
-        lock.withLock { layoutCache[shapeKey] }.map { presentedLayout($0, spans: shapeKey.spans) }
+        lock.withLock { residentLayout(for: shapeKey) }.map { presentedLayout($0, spans: shapeKey.spans) }
     }
 
     internal func layoutKeys() -> Set<TextShapeKey> {
@@ -5207,7 +7468,7 @@ public final class TextSystem: @unchecked Sendable {
     internal func preparedOverflowLayout(
         _ leaf: ElResolvedText, width: Float?, scale: Float, create: Bool = false, forMeasurement: Bool = false
     ) -> TextLayoutBox? {
-        guard !leaf.isSecure, leaf.advanceRun == nil,
+        guard !leaf.isSecure, leaf.advanceRun == nil, !leaf.style.usesColumns,
               leaf.truncateFade || Self.needsElision(leaf.style, maxWidth: width) else { return nil }
         // Swift permits a raw fallback alongside independently authored rich text.
         // Use the bytes the shaper draws for both the cached decision and its cut.
@@ -5278,6 +7539,20 @@ public final class TextSystem: @unchecked Sendable {
             drawn.elided = cut
             drawn.wasTruncated = true
             drawn.drawnText = cut.drawnString(from: content)
+            // Preparation skips speculative elision caches. Promote just the
+            // final painted cut, including a cut prepared during an idle pass,
+            // so later ordinary measurements can reuse it across commits.
+            if let width = box.maxWidth, width.isFinite, !isPreparingLayouts {
+                let geometry = box.cachedGeometry
+                let shapeKey = geometry.shapeKey
+                var style = shapeKey.style
+                if style.fontSmoothing == .systemDefault { style.fontSmoothing = smoothing }
+                let key = ElisionKey(text: shapeKey.utf8Source, spans: shapeKey.layoutSpans,
+                    style: style.byteOrderNormalized, maxWidthBits: width.bitPattern,
+                    scale100: shapeKey.scale100, pillsHash: Self.hashPills(shapeKey.pills),
+                    fontEpoch: shapeKey.fontEpoch, langEpoch: TextLanguageRegistry.currentEpoch())
+                cacheElision(key, cut: cut, measured: geometry.shaped)
+            }
         }
         return drawn
     }
@@ -5286,24 +7561,122 @@ public final class TextSystem: @unchecked Sendable {
         for key: TextShapeKey, matchingWidth width: Float?, forMeasurement: Bool = false
     ) -> TextLayoutBox? {
         lock.withLock { () -> TextLayoutBox? in
-            if let box = layoutCache[key], Self.widthsMatch(width, box.maxWidth) { return box }
+            if let box = layoutCache[key], box.matchesDisplayWidth(width) { return box }
             return layoutCache[key.prepared(at: width)]
         }.map { presentedLayout($0, spans: key.spans, forMeasurement: forMeasurement) }
     }
 
-    /// Called under the cache lock. Reuse the ordinary slot until an idle pass needs
-    /// a second width. That break gets a slot a mounted view can subsequently find.
+    /// Called under the cache lock. Keep an unconstrained repeat probe beside
+    /// a definite line break. An initial unconstrained probe may still become
+    /// the first definite layout. Idle preparation can retain any extra width.
     private func layoutStorageKey(for key: TextShapeKey, width: Float?) -> TextShapeKey {
         let preparing = isPreparingLayouts
-        guard preparing || preparedPass != 0 else { return key }
+        guard width == nil || preparing || preparedPass != 0 || layoutCacheIdentity.hasAlternateWidths else { return key }
         let ordinary = layoutCache[key]
-        if let ordinary, Self.widthsMatch(width, ordinary.maxWidth) { return key }
+        if let ordinary, ordinary.matchesDisplayWidth(width) { return key }
         let alternate = key.prepared(at: width)
         if preparing && ordinary != nil {
             hasPreparedWidthSlots = true
             return alternate
         }
+        if width == nil && ordinary != nil { return alternate }
         return layoutCache[alternate] != nil ? alternate : key
+    }
+
+    internal func intrinsicWidths(for key: TextShapeKey) -> (min: Float, max: Float)? {
+        lock.withLock { layoutCacheIdentity.widths(for: key) }
+    }
+
+    internal func rememberIntrinsicWidths(
+        _ widths: (min: Float, max: Float), for key: TextShapeKey, probe: TextLayoutBox
+    ) {
+        lock.withLock {
+            #if !(canImport(CoreText) && canImport(CoreGraphics))
+            // Portable layout counts shared display shapes at insertion. The
+            // min/max probe is owned, so it never reaches that insertion.
+            _shapedCount += 1
+            #endif
+            layoutCacheIdentity.remember(widths, for: key, probe: probe)
+        }
+    }
+
+    /// Called with the cache lock. Move only an exclusive, released break.
+    /// The previous visible width stays cached while a view or a reader still
+    /// holds it. On the following resize the other buffer is usually free.
+    private func takeBreakBuffer(_ key: TextShapeKey, width: Float?) -> TextLayoutBox? {
+        guard width != nil, !key.hasPreparedWidth, !isPreparingLayouts,
+              let index = layoutCache.index(forKey: key),
+              !layoutCache.values[index].matchesDisplayWidth(width) else { return nil }
+        let old = layoutCache.values[index].maxWidth
+        let minProbe = old == 0 && !key.style.hasBlockInsets && key.style.hangingIndent.isNone
+            && !key.pretty && !TotalFit.eligible(key.authText, style: key.style)
+        if (old == nil || minProbe || layoutCache.values[index].lastUsedCommit != layoutCommitSeq),
+           isKnownUniquelyReferenced(&layoutCache.values[index]) {
+            let result = layoutCache.values[index]
+            removeLayoutSlot(key)
+            return result
+        }
+
+        var spare: TextLayoutBox?
+        if let previous = layoutCacheIdentity.alternate(for: key) {
+            let slot = key.prepared(at: previous)
+            if let i = layoutCache.index(forKey: slot),
+               layoutCache.values[i].lastUsedCommit != layoutCommitSeq,
+               layoutCache.values[i].preparedPass == nil,
+               isKnownUniquelyReferenced(&layoutCache.values[i]) {
+                spare = layoutCache.values[i]
+                removeLayoutSlot(slot)
+            }
+        }
+        if let held = layoutCache[key] {
+            removeLayoutSlot(key)
+            storeLayout(held, for: key.prepared(at: old))
+            held.ordinaryCache = layoutCacheIdentity
+            if let old {
+                layoutCacheIdentity.rememberAlternate(old, for: key)
+            }
+        }
+        return spare
+    }
+
+    /// A plain, leading single line measured at max-content already owns the
+    /// geometry for a larger width. Keep width metadata on the Swift box and
+    /// leave any view holding the earlier measurement untouched.
+    private func reuseMeasuredLine(_ key: TextShapeKey, width: Float?) -> TextLayoutBox? {
+        guard let width, width.isFinite, !key.hasPreparedWidth, !isPreparingLayouts,
+              let index = layoutCache.index(forKey: key), layoutCache.values[index].maxWidth == nil,
+              layoutCache.values[index].fitsOnOneLine(width) else { return nil }
+        let exclusive = isKnownUniquelyReferenced(&layoutCache.values[index])
+        let result = exclusive ? layoutCache.values[index] : layoutCache.values[index].clone()
+        result.maxWidth = width
+        result.lastUsedCommit = layoutCommitSeq
+        if !exclusive {
+            _ = takeBreakBuffer(key, width: width)
+            storeLayout(result, for: key)
+        }
+        return result
+    }
+
+    /// Repeat probes can survive the ordinary slot while sharing its native
+    /// shaped runs. Prefer a definite break when both are available.
+    /// The commit retained possible exit animations before the scene could
+    /// report which ones finished immediately. Let the pending cold trim
+    /// count settled labels against the stale budget again. This leaves
+    /// the commit clock and any independently retained layouts intact.
+    internal func retireClosedLayouts(_ keys: Set<TextShapeKey>) {
+        guard !keys.isEmpty else { return }
+        lock.withLock {
+            guard layoutCommitSeq > 1 else { return }
+            let latest = layoutCommitSeq - 1
+            for key in keys {
+                guard let box = residentLayout(for: key), box.lastUsedCommit == latest else { continue }
+                box.lastUsedCommit = latest - 1
+            }
+        }
+    }
+
+    private func residentLayout(for key: TextShapeKey) -> TextLayoutBox? {
+        layoutCache[key] ?? layoutCache[key.prepared(at: nil)]
     }
 
     /// Marks layouts first shaped by an idle pass and limits the bytes it leaves unmounted.
@@ -5351,29 +7724,71 @@ public final class TextSystem: @unchecked Sendable {
     private func dropOrphanShapes(afterRemoving keys: [TextShapeKey]) -> Set<TextShapeKey> {
         guard !keys.isEmpty else { return [] }
         var orphaned = Set(keys.map(\.unpreparedKey))
-        if preparedPass != 0 {
+        if hasPreparedWidthSlots || layoutCacheIdentity.hasAlternateWidths {
             for key in layoutCache.keys { orphaned.remove(key.unpreparedKey) }
+        } else {
+            for key in orphaned where residentLayout(for: key) != nil {
+                orphaned.remove(key)
+            }
         }
-        for key in orphaned { preparedShapeCache.removeValue(forKey: key) }
+        for key in orphaned { preparedShapeCache.removeValue(forKey: key.preparationKey) }
         return orphaned
+    }
+
+    /// A field that became secure must leave no old plaintext keys in the
+    /// measurement, layout, glyph, or per-field paragraph caches. Styles, scales
+    /// and widths can differ across probes, so match the original UTF-8 bytes.
+    internal func redactPreviousLayout(_ key: TextShapeKey, field: UInt64) {
+        var sources: Set<TextUTF8Key> = [key.utf8Source]
+        paragraphState.redact(field: field, sources: &sources)
+        if let spans = key.spans {
+            for span in spans where !span.text.isEmpty { sources.insert(TextUTF8Key(span.text)) }
+        }
+        runCellLayouts.redact(sources)
+        lock.lock()
+        layoutCacheIdentity.clearHints()
+        for candidate in layoutCache.keys.filter({ sources.contains($0.utf8Source) }) {
+            removeLayoutSlot(candidate)
+        }
+        for candidate in preparedShapeCache.keys.filter({ sources.contains($0.utf8Source) }) {
+            preparedShapeCache.removeValue(forKey: candidate)
+        }
+        for candidate in measureCache.keys.filter({ sources.contains($0.text) }) {
+            measureCache.removeValue(forKey: candidate)
+        }
+        for candidate in shapeCache.keys.filter({ sources.contains($0.text) }) {
+            shapeCache.removeValue(forKey: candidate)
+        }
+        for candidate in typesetterCache.keys.filter({ sources.contains($0.text) }) {
+            typesetterCache.removeValue(forKey: candidate)
+        }
+        for candidate in elisionCache.keys.filter({ sources.contains($0.text) }) {
+            removeElision(candidate)
+        }
+        lock.unlock()
+        glyphCache.forgetMatching { sources.contains($0.utf8Source) }
+        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        glyphAtlas.forgetDesktopSources(sources)
+        #endif
     }
 
     /// Evicts a superseded layout/shape/glyph entry immediately (`text_layout::supersede`).
     public func supersede(_ key: TextShapeKey) {
         lock.lock()
         removeLayoutSlot(key)
-        if preparedPass != 0 {
+        removeLayoutSlot(key.prepared(at: nil))
+        if hasPreparedWidthSlots || layoutCacheIdentity.hasAlternateWidths {
             for alternate in layoutCache.keys.filter({ $0.hasPreparedWidth && $0.unpreparedKey == key }) {
                 removeLayoutSlot(alternate)
             }
         }
-        preparedShapeCache.removeValue(forKey: key)
+        preparedShapeCache.removeValue(forKey: key.preparationKey)
         lock.unlock()
         glyphCache.forget(shapeKey: key)
     }
 
     // Fresh entries may exceed the budget. Only layouts absent from the last two
-    // commits share the 3 MiB allowance, matching text/layout_cache.rs.
+    // commits share the 2 MiB allowance, matching text/layout/cache.rs.
     private func sweepLayoutCache(at generation: UInt64) -> [TextShapeKey] {
         guard layoutCacheCost > UInt64(ParagraphState.staleBytes) else { return [] }
         let evicted = ParagraphState.staleKeys(in: layoutCache, at: generation, budget: ParagraphState.staleBytes,
@@ -5385,7 +7800,7 @@ public final class TextSystem: @unchecked Sendable {
     /// Completes the current commit, retaining its active layouts and budgeting older entries.
     public func endCommit(activeKeys: Set<TextShapeKey>) {
         endCommit { now in
-            for key in activeKeys { layoutCache[key]?.lastUsedCommit = now }
+            for key in activeKeys { residentLayout(for: key)?.lastUsedCommit = now }
             if hasPreparedWidthSlots { refreshPreparedWidths(activeKeys, at: now) }
         }
     }
@@ -5404,7 +7819,7 @@ public final class TextSystem: @unchecked Sendable {
                     if box.ordinaryCache === layoutCacheIdentity {
                         box.lastUsedCommit = now
                     } else {
-                        layoutCache[box.shapeKey]?.lastUsedCommit = now
+                        residentLayout(for: box.shapeKey)?.lastUsedCommit = now
                     }
                     if hasPreparedWidthSlots { active.insert(box.shapeKey) }
                 }
@@ -5416,7 +7831,7 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     private func refreshPreparedWidths(_ active: Set<TextShapeKey>, at now: UInt64) {
-        for (key, box) in layoutCache where key.hasPreparedWidth && active.contains(key.unpreparedKey) {
+        for (key, box) in layoutCache where key.hasPreparedWidth && box.preparedPass != nil && active.contains(key.unpreparedKey) {
             box.lastUsedCommit = now
         }
     }
@@ -5425,14 +7840,37 @@ public final class TextSystem: @unchecked Sendable {
         lock.lock()
         refresh(layoutCommitSeq)
         let evictedKeys = sweepLayoutCache(at: layoutCommitSeq)
+        if !elisionCache.isEmpty {
+            let expired = ParagraphState.staleKeys(in: elisionCache, at: layoutCommitSeq,
+                budget: ParagraphState.staleElisionBytes, used: { $0.generation }, cost: { $0.cost })
+            for key in expired { removeElision(key) }
+        }
         let orphaned = dropOrphanShapes(afterRemoving: evictedKeys)
         layoutCommitSeq &+= 1
         lock.unlock()
         paragraphState.endCommit()
+        runCellLayouts.endCommit()
 
         for k in orphaned {
             glyphCache.forget(shapeKey: k)
         }
+    }
+
+    private func syncFilteredElisions() {
+        elisionCost = elisionCache.values.reduce(0) { $0 + UInt64($1.cost) }
+        elisionLease.sync(elisionCache, payload: elisionCost)
+    }
+
+    private func clearElisions(keepingCapacity: Bool) {
+        elisionCache.removeAll(keepingCapacity: keepingCapacity)
+        elisionCost = 0
+        elisionLease.sync(elisionCache, payload: 0)
+    }
+
+    private func removeElision(_ key: ElisionKey) {
+        guard let old = elisionCache.removeValue(forKey: key) else { return }
+        elisionCost -= UInt64(old.cost)
+        elisionLease.sync(elisionCache, payload: elisionCost)
     }
 
     public func beginElisionCommit() {
@@ -5446,28 +7884,187 @@ public final class TextSystem: @unchecked Sendable {
         let cur = elisionEpoch
         if !elisionCache.isEmpty && elisionCache.values.contains(where: { $0.epoch != cur }) {
             elisionCache = elisionCache.filter { $0.value.epoch == cur }
+            syncFilteredElisions()
         }
         lock.unlock()
     }
 
-    public init(glyphAtlas: GlyphAtlas = GlyphAtlas()) {
+    /// Give an isolated paint walk its own glyph, raster and elision caches,
+    /// while preserving this window's family choices and private faces.
+    internal func isolatedPaintSystem(grayscale: Bool) -> TextSystem {
+        let families = activeFamilies()
+        let copy = TextSystem(glyphAtlas: GlyphAtlas(), initialFamilies: families)
+        copy.usesScopedFamilies = false
+        copy.isIsolated = isIsolated
+        if isIsolated { copy.asyncSystemFonts.isolateCollection() }
+        lock.withLock {
+            copy.systemFontsOverride = systemFontsOverride
+            copy.measurementProvider = measurementProvider
+            copy.languageTagOverride = languageTagOverride
+            copy.privateSelection = privateSelection
+            copy.privatePUA = privatePUA
+            copy.onDemandFonts = onDemandFonts
+            copy.demandFallbacks = demandFallbacks
+            copy.demandEpoch = demandEpoch
+            copy.subpixelState = subpixelState
+        }
+        copy.scriptFallbacks.useMeasurementMap(scriptFallbacks.snapshot)
+        if !copy.isIsolated {
+            _ = copy.followFullFaces()
+            copy.ownFamilies = families
+        }
+        copy.setRespectUserFontSmoothing(respectUserFontSmoothing)
+        copy.setDisplayContext(displayContext)
+        copy.setFontSmoothing(grayscale ? smoothing.drawn(lcdOK: false) : requestedSmoothing)
+        copy.outlineRendererSupport = outlineRendererSupport
+        return copy
+    }
+
+    /// Standalone runtimes and headless captures ignore host display preferences.
+    /// A caller-supplied TextSystem retains its own selection.
+    @usableFromInline
+    internal static func standalone() -> TextSystem {
+        let text = TextSystem()
+        text.setRespectUserFontSmoothing(false)
+        return text
+    }
+
+    public convenience init(glyphAtlas: GlyphAtlas = GlyphAtlas()) {
+        // The Swift default constructor honors an enclosing font guard.
+        let families = FontFamiliesRegistry.threadOverride
+            ?? FontFamiliesRegistry.noteFonts(nil, sans: "", mono: "")
+        self.init(glyphAtlas: glyphAtlas, initialFamilies: families)
+    }
+
+    private init(glyphAtlas: GlyphAtlas, initialFamilies: FontFamiliesRegistry.State) {
+        let stage = FrameStageEmitter.enter(.textWarm)
+        defer { stage.end() }
         self.glyphAtlas = glyphAtlas
-        self.ownFamilies = FontFamiliesRegistry.threadOverride ?? .init(sans: "", mono: "", epoch: 1)
+        self.glyphCache = GlyphReplayCache(atlas: glyphAtlas)
+        let colors = colorIcons
+        let animations = animatedIcons
+        self.dynamicIcons = DynamicIconCache(limits: .default) { [weak glyphAtlas, weak colors, weak animations] id in
+            glyphAtlas?.removeDynamicIcon(id)
+            colors?.evictDynamic(id)
+            animations?.evictDynamic(id)
+        }
+        self.ownFamilies = initialFamilies
         self.lastObservedFontEpoch = ownFamilies.epoch
         self.languageTagOverride = TextLanguageRegistry.currentLanguageTag()
     }
 
-    internal convenience init(forMeasurement: Void) {
-        self.init()
-        usesScopedFamilies = false
-        followMeasurementFontFamilies()
+    /// Construct a window text system with a shared custom set and private
+    /// family slots. Runtime arrivals are applied independently per window.
+    public convenience init(fonts: [Data], families: (sans: String, mono: String),
+                            glyphAtlas: GlyphAtlas = GlyphAtlas()) {
+        let set = fonts.isEmpty ? nil : CustomFontCache.shared.load(fonts)
+        let selected = FontFamiliesRegistry.noteFonts(set, sans: families.sans, mono: families.mono)
+        self.init(glyphAtlas: glyphAtlas, initialFamilies: selected)
+        _ = followFullFaces()
     }
 
-    internal func followMeasurementFontFamilies() {
-        let families = FontFamiliesRegistry.snapshot()
+    /// Build a private collection whose family choices, on-demand faces,
+    /// language, script fallbacks and measurement epochs stay in this instance.
+    public convenience init(config: FontConfig, glyphAtlas: GlyphAtlas = GlyphAtlas()) {
+        self.init(glyphAtlas: glyphAtlas, initialFamilies: .init(sans: "", mono: "", epoch: 1))
+        usesScopedFamilies = false
+        isIsolated = true
+        onDemandFonts = OnDemandFontRegistry()
+        asyncSystemFonts.isolateCollection()
+        systemFontsOverride = config.systemFontsOverride
+        measurementProvider = config.provider
+        languageTagOverride = config.languageTag
+        _ = scriptFallbacks.mutate { $0 = config.scripts; return true }
+        let own = config.data.isEmpty ? nil : CustomFontCache.shared.load(config.data)
+        var selection = own?.selection ?? LocalFontSelection()
+        var fonts = own?.bytes ?? []
+        if config.includeBundled ?? config.data.isEmpty {
+            let bundled = SharedFontSet.bundled
+            selection.merge(bundled.selection)
+            fonts.append(contentsOf: bundled.bytes)
+        }
+        privateSelection = selection
+        if !config.lazyData.isEmpty {
+            let lazy = LazyPUAFonts()
+            lazy.register(config.lazyData)
+            privatePUA = lazy
+        }
+        ownFamilies = FontFamiliesRegistry.makeState(
+            sans: config.sans, mono: config.mono, emojiFamily: config.emoji,
+            fonts: fonts, aliases: selection.aliases
+        )
+        ownFamilies.familyFeatures = config.familyFeatureDefaults
+        ownFamilies.familyFeatureStamp = familyFeaturesMapHash(config.familyFeatureDefaults)
+        lastObservedFontEpoch = ownFamilies.epoch
+    }
+
+    /// Add a face to this collection without publishing its name or epoch
+    /// to sibling windows. Invalid fonts leave all caches untouched.
+    @discardableResult
+    public func addFontBytes(_ bytes: Data) -> [String] {
+        guard let data = decodeIfWOFF2(bytes) else { return [] }
+        var selection = LocalFontSelection()
+        let names = selection.add(data)
+        guard !names.isEmpty else { return [] }
         lock.lock()
-        ownFamilies = families
+        if var existing = privateSelection {
+            existing.merge(selection)
+            selection = existing
+        }
+        privateSelection = selection
+        var previous = ownFamilies
+        if !previous.fonts.contains(data) { previous.fonts.append(data) }
+        previous.aliases.merge(selection.aliases)
+        FontFamiliesRegistry.advance(&previous)
+        ownFamilies = previous
         lock.unlock()
+        syncGlobalFamiliesIfNeeded()
+        return names
+    }
+
+    func ensureLazyPUAFonts(_ text: String) {
+        guard let lazy = isIsolated ? privatePUA : LazyPUAFonts.shared,
+              lazy.hasPending, containsPUA(text) else { return }
+        lazy.materialize { bytes in
+            if isIsolated { return addStaticFontBytes(bytes) }
+            return commitFont(bytes, additive: true, privateUse: true).families
+        }
+        if !isIsolated { _ = followFullFaces() }
+        let added = lazy.materializedFamilies
+        guard !added.isEmpty else { return }
+        lock.withLock {
+            if privateSelection == nil { privateSelection = LocalFontSelection() }
+            privateSelection?.pua = added
+        }
+    }
+
+    func lazyPUAFamilies(for text: String) -> (ranges: [Range<Int>], names: [String]) {
+        guard let lazy = isIsolated ? privatePUA : LazyPUAFonts.shared else { return ([], []) }
+        let names = lazy.materializedFamilies
+        guard !names.isEmpty else { return ([], []) }
+        let ranges = puaRanges(text)
+        return (ranges, ranges.isEmpty ? [] : names)
+    }
+
+    internal convenience init(measuring families: FontFamiliesRegistry.State) {
+        self.init(glyphAtlas: GlyphAtlas(), initialFamilies: families)
+        usesScopedFamilies = false
+        scriptFallbacks.useMeasurementMap(families.scripts)
+        _ = followFullFaces()
+        ownFamilies = families
+    }
+
+    /// Advance family and script choices without reloading the same faces.
+    /// The bytes, aliases and epoch come from a single locked snapshot.
+    internal func followMeasurementFontFamilies(_ families: FontFamiliesRegistry.State) -> Bool {
+        guard !isIsolated else { return false }
+        let current = lock.withLock { ownFamilies }
+        guard (current.fontSet != nil && current.fontSet === families.fontSet)
+                || current.fonts == families.fonts else { return false }
+        scriptFallbacks.useMeasurementMap(families.scripts)
+        _ = followFullFaces()
+        lock.withLock { ownFamilies = families }
+        return true
     }
 
     /// Window text retains its own slots while painting. Sibling windows on the same thread
@@ -5485,7 +8082,7 @@ public final class TextSystem: @unchecked Sendable {
         #if os(Windows) || os(Linux) || (os(WASI) && RUNE_BROWSER_TEXT)
         desktopFaceBoxes = nil
         #endif
-        ownFamilies = FontFamiliesRegistry.makeState(sans: ownFamilies.sans, mono: ownFamilies.mono)
+        FontFamiliesRegistry.advance(&ownFamilies)
         lock.unlock()
         syncGlobalFamiliesIfNeeded()
     }
@@ -5501,43 +8098,94 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     internal var windowFontFamiliesBehind: Bool {
-        guard let choice = FontFamiliesRegistry.windowChoice else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        return followedWindowEpoch != choice.epoch
+        guard !isIsolated else { return false }
+        if fullFacesBehind || scriptFontsBehind || onDemandBehind || familyFeaturesBehind { return true }
+        let choice = FontFamiliesRegistry.windowChoice
+        let language = TextLanguageRegistry.currentEpoch()
+        let settings = FontFamiliesRegistry.settingsEpoch
+        return lock.withLock {
+            lastObservedLanguageEpoch != language || lastFontSettingsEpoch != settings
+                || (choice != nil && followedWindowEpoch != choice?.epoch)
+        }
+    }
+
+    @discardableResult
+    public func followChosen() -> Bool {
+        guard !isIsolated else { return false }
+        let fonts = followWindowFontFamilies()
+        let scripts = followScriptFonts()
+        let previous = lock.withLock { languageShapedEpoch }
+        syncGlobalFamiliesIfNeeded()
+        return fonts || scripts || previous != lock.withLock { languageShapedEpoch }
     }
 
     internal func followWindowFontFamilies() -> Bool {
-        guard let choice = FontFamiliesRegistry.windowChoice else { return false }
+        guard !isIsolated else { return false }
+        let defaultsChanged = followFamilyFeatures()
+        let rulesChanged = followOnDemand()
+        let facesChanged = followFullFaces() || rulesChanged || defaultsChanged
+        guard let choice = FontFamiliesRegistry.windowChoice else { return facesChanged }
         lock.lock()
         guard followedWindowEpoch != choice.epoch else {
             lock.unlock()
-            return false
+            return facesChanged
         }
         followedWindowEpoch = choice.epoch
         lock.unlock()
         let famChanged = setFamilies(sans: choice.sans, mono: choice.mono)
         let emojiChanged = setEmojiFamily(choice.emojiFamily)
-        return famChanged || emojiChanged
+        return famChanged || emojiChanged || facesChanged
+    }
+
+    public var familyFeaturesMap: FamilyFeatureMap { activeFamilies().familyFeatures }
+    var familyFeaturesHash: UInt64 { activeFamilies().familyFeatureStamp }
+
+    var familyFeaturesBehind: Bool {
+        guard !isIsolated else { return false }
+        let chosen = FamilyFeaturesRegistry.chosen.epoch
+        return lock.withLock { followedFamilyFeaturesEpoch != chosen }
+    }
+
+    @discardableResult
+    func followFamilyFeatures() -> Bool {
+        guard !isIsolated else { return false }
+        let chosen = FamilyFeaturesRegistry.chosen
+        let needsUpdate = lock.withLock {
+            guard followedFamilyFeaturesEpoch != chosen.epoch else { return false }
+            followedFamilyFeaturesEpoch = chosen.epoch
+            return true
+        }
+        return needsUpdate && replaceFamilyFeatures(chosen.map, publish: false)
+    }
+
+    @discardableResult
+    func replaceFamilyFeatures(_ map: FamilyFeatureMap, publish: Bool) -> Bool {
+        let changed = lock.withLock {
+            guard ownFamilies.familyFeatures != map else { return false }
+            ownFamilies.familyFeatures = map
+            ownFamilies.familyFeatureStamp = familyFeaturesMapHash(map)
+            FontFamiliesRegistry.advance(&ownFamilies)
+            return true
+        }
+        guard changed else { return false }
+        if publish && !isIsolated { FontFamiliesRegistry.noteFamilyFeatures(map) }
+        dropShapedLayouts()
+        return true
     }
 
     private func activeFamilies() -> FontFamiliesRegistry.State {
+        if isIsolated { return lock.withLock { ownFamilies } }
         let settings = FontFamiliesRegistry.settingsEpoch
         lock.lock()
         if lastFontSettingsEpoch != settings {
-            ownFamilies = FontFamiliesRegistry.makeState(
-                sans: ownFamilies.sans,
-                mono: ownFamilies.mono,
-                emojiFamily: ownFamilies.emojiFamily,
-                fonts: ownFamilies.fonts,
-                scope: ownFamilies.scope
-            )
+            FontFamiliesRegistry.advance(&ownFamilies)
             lastFontSettingsEpoch = settings
         }
         let own = ownFamilies
         let scoped = usesScopedFamilies
         lock.unlock()
-        return scoped ? (FontFamiliesRegistry.threadOverride ?? FontFamiliesRegistry.threadFonts ?? own) : own
+        if scoped && fullFacesBehind { _ = followFullFaces() }
+        return scoped ? (FontFamiliesRegistry.threadOverride ?? own) : own
     }
 
     /// Preferred BCP-47 language tag used for CJK fallback and `kCTLanguageAttributeName` (`TextSystem::language`).
@@ -5569,7 +8217,7 @@ public final class TextSystem: @unchecked Sendable {
         languageShapedEpoch &+= 1
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
-        elisionCache.removeAll(keepingCapacity: true)
+        clearElisions(keepingCapacity: true)
         typesetterCache.removeAll(keepingCapacity: true)
         preparedShapeCache.removeAll(keepingCapacity: true)
         clearLayoutSlots()
@@ -5581,21 +8229,55 @@ public final class TextSystem: @unchecked Sendable {
     /// Drops shaped and measured layouts (`TextSystem::drop_shaped`), e.g. when script fallbacks change.
     internal func dropShapedLayouts() {
         lock.lock()
+        languageShapedEpoch &+= 1
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
-        elisionCache.removeAll(keepingCapacity: true)
+        clearElisions(keepingCapacity: true)
         typesetterCache.removeAll(keepingCapacity: true)
         preparedShapeCache.removeAll(keepingCapacity: true)
         clearLayoutSlots()
         lock.unlock()
+        // asciiLine takes the paragraph lock before shaping. Invalidate in
+        // the same order, after dropping the text lock.
+        paragraphState.lock.withLock { paragraphState.ascii.removeAll(keepingCapacity: true) }
         glyphCache.clear()
     }
 
     /// Cache epoch for the active family slots, including a thread-scoped measurement override.
     public var currentFontEpoch: UInt64 { activeFamilies().epoch }
 
-    /// Bumped by `setLanguage`, the one shaped-cache drop the family epoch does not cover.
+    /// Covers script maps, language and other local cache drops outside the family epoch.
     private var languageShapedEpoch: UInt64 = 0
+    internal let tabularCache = TabularCache()
+    internal let featureCache = TextFeatureCache()
+    internal let layoutLease = TextLayoutLease()
+    internal let elisionLease = TextLayoutLease()
+    private var elisionCost: UInt64 = 0
+    private let selectionLease = TextMemory.fonts.track(0)
+    private let primaryLease = TextMemory.fonts.track(0)
+
+    /// This window's contribution. A shared set, system registration table
+    /// or installed-family catalog holds its own lease for all its readers.
+    internal var fontsGaugeBytes: Int {
+        var bytes = Int(selectionLease.bytes + primaryLease.bytes) + trakCache.heapBytes
+        bytes += privateSystemFontBytes + asyncSystemFonts.heapBytes
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        bytes += Int(fontCacheLease.bytes)
+        #endif
+        return bytes
+    }
+
+    /// Called under the text lock on cache misses and when trimming.
+    private func syncPrimaryFontTables() {
+        var bytes = TextLayoutLease.mapBytes(primaryTraks) + TextLayoutLease.mapBytes(primaryAxes)
+        for case let table? in primaryTraks.values { bytes += TextMemory.arrayBytes(table.sizes) }
+        for axes in primaryAxes.values { bytes += TextMemory.arrayBytes(axes) }
+        primaryLease.set(Int64(bytes))
+    }
+    /// Charged layout payload, including cached layouts retained by current views.
+    public var cachedLayoutBytes: UInt64 { lock.withLock { layoutCacheCost } }
+    internal var cachedLayoutMapBytes: Int { lock.withLock { TextLayoutLease.mapBytes(layoutCache) } }
+    internal var cachedElisionMapBytes: Int { lock.withLock { TextLayoutLease.mapBytes(elisionCache) } }
 
     /// Generation that changes whenever shaped caches are dropped (font families, runtime faces,
     /// async / script fallbacks and emoji family through `currentFontEpoch`, plus language
@@ -5654,6 +8336,9 @@ public final class TextSystem: @unchecked Sendable {
         glyphAtlas.colorGlyph(index)
     }
 
+    /// Protect a cached color slot while replaying a previously shaped frame.
+    public func touchColorGlyph(_ index: UInt32) { glyphAtlas.touchColor(index) }
+
     /// The RGBA image of a color glyph quad, returning an empty image for `0` or an out-of-range index.
     public func colorGlyphOrEmpty(_ index: UInt32) -> GlyphAtlas.ColorGlyphEntry {
         colorGlyphOpt(index) ?? .empty
@@ -5661,7 +8346,8 @@ public final class TextSystem: @unchecked Sendable {
 
     /// Looks up the pixels held by this shaped glyph, including uncached and evicted glyphs.
     public func colorGlyph(for glyph: PositionedGlyph) -> GlyphAtlas.ColorGlyphEntry? {
-        glyph.retainedColorGlyph ?? glyph.colorGlyphIndex.flatMap(glyphAtlas.colorGlyph)
+        if let index = glyph.colorGlyphIndex { glyphAtlas.touchColor(index) }
+        return glyph.retainedColorGlyph ?? glyph.colorGlyphIndex.flatMap(glyphAtlas.colorGlyph)
     }
 
     /// The coverage atlas sample to paint for a shaped glyph in straight RGBA.
@@ -5736,28 +8422,89 @@ public final class TextSystem: @unchecked Sendable {
     /// into canonical family candidates (`e642c7d9e`).
     public func resolvedEmojiFamilies() -> [String] {
         guard let raw = activeFamilies().emojiFamily else { return [] }
-        return FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: raw))
+        let candidates = FontFamily.candidates(in: raw)
+        if isIsolated { return activeFamilies().aliases.resolveCandidates(candidates) }
+        return FontFamiliesRegistry.resolveFamilyCandidates(candidates)
+    }
+
+    internal func needsSystemMono(_ family: FontFamily, monoSpan: Bool) -> Bool {
+        let slots = families()
+        if family == .systemMono { return true }
+        let mono = slots.mono.isEmpty ? DefaultFonts.defaultMonoSlot : slots.mono
+        if (family == .monospace || monoSpan) && FontFamily.namesSystemMono(mono) { return true }
+        if !family.isMonospace && FontFamily.namesSystemMono(slots.sans) { return true }
+        if case .custom(let css) = family {
+            return css.utf8.contains(44) && FontFamily.namesSystemMono(css)
+        }
+        return false
+    }
+
+    /// Report the first shaped face without laying out an offscreen or
+    /// unmeasured row just for a trace (rune-text's `resolved_family_of`).
+    internal func resolvedFamily(of box: TextLayoutBox) -> String? {
+        if let group = box.paragraphs {
+            for paragraph in group.paragraphs where paragraph.shaped {
+                if let name = resolvedFamily(of: paragraph.layout) { return name }
+            }
+            return nil
+        }
+        #if (canImport(CoreText) && canImport(CoreGraphics)) || ((os(Linux) || os(Windows)) && canImport(CRuneDesktopText))
+        let shaped = box.shaped.columns?.layout ?? box.shaped
+        func publicName(_ name: String) -> String? {
+            // Never export the content-specific family generated for local fonts.
+            guard name.hasPrefix("RuneL") else { return name }
+            return localFontSelection?.faces.values.lazy.flatMap { $0 }.first { $0.nativeName == name }?.name
+        }
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        for record in shaped.lineStrings {
+            guard let line = record.ctLine, let runs = CTLineGetGlyphRuns(line) as? [CTRun] else { continue }
+            for run in runs where CTRunGetGlyphCount(run) > 0 {
+                let attributes = CTRunGetAttributes(run) as NSDictionary
+                guard let value = attributes[kCTFontAttributeName] else { continue }
+                return publicName(CTFontCopyFamilyName(value as! CTFont) as String)
+            }
+        }
+        #else
+        let paragraph = shaped.desktopParagraph ?? lock.withLock { preparedShapeCache[box.shapeKey.preparationKey] }
+        if let first = paragraph?.fragments.lazy.compactMap({ $0?.firstFamily }).first {
+            return publicName(first)
+        }
+        #endif
+        #endif
+        return nil
     }
 
     /// Resolves `family` to the canonical family name registered for its first resolvable candidate
     /// (honoring OpenType `name`-table localized aliases, `TextSystem::resolved_family`).
     public func resolvedFamily(for family: FontFamily) -> String? {
         let active = activeFamilies()
-        let stack = family.stack(sans: active.sans, mono: active.mono)
-        let candidates = FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
+        let system = needsSystemMono(family, monoSpan: false) ? FontFamily.systemMonoFamilies : []
+        let stack = family.stack(sans: active.sans, mono: active.mono, system: system)
+        let authored = FontFamily.candidates(in: stack)
+        let local = localFontSelection
+        if let local, !local.system { return local.canonical(authored) }
+        let candidates = isIsolated ? authored : FontFamiliesRegistry.resolveFamilyCandidates(authored)
         #if canImport(CoreText) && canImport(CoreGraphics)
         DefaultFonts.registerIfNeeded()
-        if let matched = Self.firstMatchingFont(in: candidates, sizePx: 14) {
-            return CTFontCopyFamilyName(matched) as String
-        }
         #endif
+        // A registered face later in the list must not take precedence
+        // over an earlier family installed on the system.
         for name in candidates {
-            if let canonical = FamilyAliasesRegistry.resolveCanonical(name) {
+            if let canonical = local?.canonical([name]) { return canonical }
+            if !isIsolated, let canonical = FamilyAliasesRegistry.resolveCanonical(name) { return canonical }
+            if let canonical = active.aliases.resolveCanonical(name) { return canonical }
+            guard systemFontsAllowed else { continue }
+            #if canImport(CoreText) && canImport(CoreGraphics)
+            if let matched = Self.firstMatchingFont(in: [name], sizePx: 14) {
+                return CTFontCopyFamilyName(matched) as String
+            }
+            #else
+            if let reference = DefaultFontFaceCache.shared.resolve(name),
+               let data = SystemFontFiles.shared.load(reference.path),
+               let face = InstalledFontFace(data, index: reference.face), let canonical = face.family {
                 return canonical
             }
-            if let canonical = active.aliases.resolveCanonical(name) {
-                return canonical
-            }
+            #endif
         }
         return candidates.first
     }
@@ -5769,14 +8516,10 @@ public final class TextSystem: @unchecked Sendable {
         let normalized = normalizeEmojiFamily(family)
         let previous = activeFamilies()
         guard previous.emojiFamily != normalized else { return false }
-        _ = FontFamiliesRegistry.setEmojiFamily(normalized)
-        let state = FontFamiliesRegistry.makeState(
-            sans: previous.sans,
-            mono: previous.mono,
-            emojiFamily: normalized,
-            fonts: previous.fonts,
-            scope: previous.scope
-        )
+        if !isIsolated { _ = FontFamiliesRegistry.setEmojiFamily(normalized) }
+        var state = previous
+        state.emojiFamily = normalized
+        FontFamiliesRegistry.advance(&state)
         lock.lock()
         ownFamilies = state
         lock.unlock()
@@ -5787,20 +8530,14 @@ public final class TextSystem: @unchecked Sendable {
     /// Registers runtime font bytes into this text system and process-wide registry (`TextSystem::add_font`, upstream #1930).
     @discardableResult
     public func addFont(_ bytes: Data) -> Int {
-        let count = FontFamiliesRegistry.addFont(bytes)
-        #if canImport(CoreText) && canImport(CoreGraphics)
-        if !bytes.isEmpty,
-           let provider = CGDataProvider(data: bytes as CFData),
-           let cgFont = CGFont(provider) {
-            CTFontManagerRegisterGraphicsFont(cgFont, nil)
+        if isIsolated {
+            _ = addFontBytes(bytes)
+            return activeFamilies().fonts.count
         }
-        #elseif canImport(CRuneDesktopText)
-        if !bytes.isEmpty {
-            DesktopAppFonts.shared.register([bytes])
-        }
-        #endif
+        let result = addFontChecked(bytes)
+        if result.added { _ = followFullFaces() }
         syncGlobalFamiliesIfNeeded()
-        return count
+        return FullFaceRegistry.shared.count
     }
 
     #if canImport(CoreText) && canImport(CoreGraphics)
@@ -5817,7 +8554,7 @@ public final class TextSystem: @unchecked Sendable {
     }
     #endif
 
-    /// Validates and hot-reloads a font file (`.ttf`/`.otf`/`.ttc`), bypassing CoreText's global
+    /// Validates and hot-reloads a font file (`.ttf`/`.otf`/`.ttc`/`.woff2`), bypassing CoreText's global
     /// name cache via `CTFontManagerCreateFontDescriptorsFromData`, bumping `FontFamiliesRegistry`
     /// epoch, and flushing `TextSystem`, `GlyphAtlas`, and `OutlineStore` caches.
     public func reloadFont(
@@ -5828,6 +8565,9 @@ public final class TextSystem: @unchecked Sendable {
     ) throws {
         guard !bytes.isEmpty else {
             throw HotBuildError(source: "font", message: "Font data is empty")
+        }
+        guard let bytes = decodeIfWOFF2(bytes) else {
+            throw HotBuildError(source: "font", message: "Invalid WOFF2 data or font exceeds size limit")
         }
         #if canImport(CoreText) && canImport(CoreGraphics)
         guard let descriptors = CTFontManagerCreateFontDescriptorsFromData(bytes as CFData) as? [CTFontDescriptor],
@@ -5884,14 +8624,11 @@ public final class TextSystem: @unchecked Sendable {
     public func setFamilies(sans: String, mono: String) -> Bool {
         let previous = activeFamilies()
         guard !previous.matches(sans: sans, mono: mono) else { return false }
-        _ = FontFamiliesRegistry.setFamilies(sans: sans, mono: mono)
-        let state = FontFamiliesRegistry.makeState(
-            sans: sans,
-            mono: mono,
-            emojiFamily: previous.emojiFamily,
-            fonts: previous.fonts,
-            scope: previous.scope
-        )
+        if !isIsolated { _ = FontFamiliesRegistry.setFamilies(sans: sans, mono: mono) }
+        var state = previous
+        state.sans = sans
+        state.mono = mono
+        FontFamiliesRegistry.advance(&state)
         lock.lock()
         ownFamilies = state
         lock.unlock()
@@ -5899,8 +8636,10 @@ public final class TextSystem: @unchecked Sendable {
         return true
     }
 
-    private func syncGlobalFamiliesIfNeeded() {
+    internal func syncGlobalFamiliesIfNeeded() {
+        followFamilyFeatures()
         followScriptFonts()
+        followOnDemand()
         let langEpoch = TextLanguageRegistry.currentEpoch()
         let activeFontEpoch = currentFontEpoch
         var clearGlyphs = false
@@ -5911,23 +8650,24 @@ public final class TextSystem: @unchecked Sendable {
             #endif
             measureCache.removeAll(keepingCapacity: true)
             shapeCache.removeAll(keepingCapacity: true)
-            elisionCache.removeAll(keepingCapacity: true)
+            clearElisions(keepingCapacity: true)
             typesetterCache.removeAll(keepingCapacity: true)
             preparedShapeCache.removeAll(keepingCapacity: true)
             primaryTraks.removeAll(keepingCapacity: true)
             primaryAxes.removeAll(keepingCapacity: true)
+            syncPrimaryFontTables()
             clearLayoutSlots()
             lastObservedFontEpoch = activeFontEpoch
             clearGlyphs = true
         }
-        if lastObservedLanguageEpoch != langEpoch {
+        if !isIsolated && lastObservedLanguageEpoch != langEpoch {
             let globalTag = TextLanguageRegistry.currentLanguageTag()
             if languageTagOverride != globalTag {
                 languageTagOverride = globalTag
                 languageShapedEpoch &+= 1
                 measureCache.removeAll(keepingCapacity: true)
                 shapeCache.removeAll(keepingCapacity: true)
-                elisionCache.removeAll(keepingCapacity: true)
+                clearElisions(keepingCapacity: true)
                 typesetterCache.removeAll(keepingCapacity: true)
                 preparedShapeCache.removeAll(keepingCapacity: true)
                 clearLayoutSlots()
@@ -5962,6 +8702,10 @@ public final class TextSystem: @unchecked Sendable {
 
     private static func firstMatchingFont(in families: [String], sizePx: CGFloat) -> CTFont? {
         for name in families {
+            if name == ".SF NS" || name == ".SF UI" {
+                if let ui = CTFontCreateUIFontForLanguage(.system, sizePx, nil) { return ui }
+                continue
+            }
             // The hidden SF Mono name resolves to a substitute through CTFontCreateWithName.
             if name == ".SF NS Mono" {
                 #if os(macOS)
@@ -6043,13 +8787,16 @@ public final class TextSystem: @unchecked Sendable {
     internal func resolveCTFont(style: TextStyle, pixelScale: Float) -> CTFont {
         syncGlobalFamiliesIfNeeded()
         let families = activeFamilies()
+        let style = featureCache.shapingStyle(style)
         let sizePx = style.size * pixelScale
         let key = FontKey(
             family: style.family,
             sizePx10: Int((sizePx * 10.0).rounded()),
+            logicalSize: style.size,
             weight: style.weight,
             italic: style.italic,
             fontScopeEpoch: families.epoch,
+            opticalSize: style.opticalSize,
             variations: style.variations,
             features: style.features
         )
@@ -6071,26 +8818,49 @@ public final class TextSystem: @unchecked Sendable {
         DefaultFonts.registerIfNeeded()
 
         let stack = style.family.stack(sans: families.sans, mono: families.mono)
-        let candidates = FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
+        let selection = localFontSelection
+        let candidates = selection?.nativeCandidates(stack, weight: style.weight, italic: style.italic)
+            ?? FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
         let mono = style.family.isMonospace
         let baseFont = Self.firstMatchingFont(in: candidates, sizePx: CGFloat(sizePx))
             ?? CTFontCreateUIFontForLanguage(mono ? .userFixedPitch : .system, CGFloat(sizePx), nil)
             ?? CTFontCreateWithName((mono ? "Menlo-Regular" : "SFProText-Regular") as CFString, CGFloat(sizePx), nil)
 
         let familyName = CTFontCopyFamilyName(baseFont) as String
-        let featureSettings = Self.parseOpenTypeFeatures(style.shapingFeatures(monospace: mono))
-        let variationSettings = Self.parseFontVariations(style.variations)
+        let explicit = style.shapingFeatures(monospace: mono)
+        let selected = ResolvedFamilySettings(selection: selection, stack: stack, base: explicit, scales: [:])
+        let openType = selected?.settings(for: familyName).0.map {
+            FontFeature.cssList(SpanStyle.parseCSSFeatures($0))
+        } ?? explicit
+        let featureSettings = Self.parseOpenTypeFeatures(openType)
         let declaredFaces = FaceWeightsRegistry.snapshot()
         let weighted: CTFont
         let targetWeight = FaceWeightsRegistry.effectiveCSSWeight(
             familyName: familyName, requestedWeight: style.weight, faces: declaredFaces
         )
-        if let faceMatch = FaceWeightsRegistry.matchingFace(
-               inFamily: familyName,
-               targetCSSWeight: targetWeight,
-               italic: style.italic,
-               sizePx: CGFloat(sizePx)
-           ) {
+        let faceMatch = FaceWeightsRegistry.matchingFace(
+            inFamily: familyName,
+            targetCSSWeight: targetWeight,
+            italic: style.italic,
+            sizePx: CGFloat(sizePx)
+        )
+        var variationSettings = Self.parseFontVariations(style.variations)
+        // User variations override automatic sizing. A fixed optical
+        // size takes precedence over the raw variation list.
+        // A static default and a variable weight can share a family.
+        // Read the design axes from the actual weight/style match.
+        if let fvar = CTFontCopyTable(faceMatch ?? baseFont, CTFontTableTag(0x66766172), []) as Data? {
+            let opsz = NSNumber(value: UInt32(0x6F70737A))
+            if case .fixed = style.opticalSize { variationSettings.removeValue(forKey: opsz) }
+            if let points = style.opticalSize.points(for: style.size, hasExplicitAxis: variationSettings[opsz] != nil) {
+                variationSettings[opsz] = Double(points)
+            }
+            for (axis, value) in HiddenFontAxes.read(fvar, weight: style.weight) {
+                let key = NSNumber(value: axis)
+                if variationSettings[key] == nil { variationSettings[key] = Double(value) }
+            }
+        }
+        if let faceMatch {
             if !featureSettings.isEmpty || !variationSettings.isEmpty {
                 var extraAttrs: [CFString: Any] = [:]
                 if !featureSettings.isEmpty {
@@ -6138,10 +8908,19 @@ public final class TextSystem: @unchecked Sendable {
                 weighted = CTFontCreateCopyWithAttributes(baseFont, CGFloat(sizePx), nil, desc)
             }
         }
+        // Distinct subset files get distinct native names. Keep later
+        // subsets in the Core Text cascade even if the first face matched.
+        let resolved: CTFont
+        if let selection, !selection.onDemand.isEmpty || candidates.count > 1 && selection.hasSubsets {
+            resolved = scriptFallbackFont(weighted, families: Array(candidates.dropFirst()))
+        } else {
+            resolved = weighted
+        }
         lock.lock()
-        fontCache[key] = weighted
+        fontCache[key] = resolved
+        fontCacheLease.set(Int64(TextLayoutLease.mapBytes(fontCache)))
         lock.unlock()
-        return weighted
+        return resolved
     }
 
     private final class CTRunDelegateWidthBox {
@@ -6205,7 +8984,11 @@ public final class TextSystem: @unchecked Sendable {
         // `bypassCache` (Slice 3) and `keep: .secret` (kitc) both keep secure text out of every cache.
         let keep: TextKeep = requestedBypass ? .secret : requestedKeep
         let bypassCache = keep == .secret
-        if text.isEmpty {
+        if !bypassCache {
+            followOnDemand()
+            ensureLazyPUAFonts(text)
+        }
+        if text.isEmpty && !hasMeasurer {
             return Vec2(0, Self.specLineHeight(lineCount: 1, lineHeightPt: style.resolvedLineHeight, scale: pixelScale, exact: style.exactLines))
         }
         var effectiveStyle = style
@@ -6215,7 +8998,7 @@ public final class TextSystem: @unchecked Sendable {
         if maxWidth != nil && effectiveStyle.wrap == .noWrap {
             effectiveStyle.wrap = .wrap
         }
-        let effectivePretty = pretty
+        let effectivePretty = (style.pretty ?? pretty)
             && maxWidth != nil
             && effectiveStyle.wrap == .wrap
             && effectiveStyle.align != .justified
@@ -6228,15 +9011,15 @@ public final class TextSystem: @unchecked Sendable {
                 style: effectiveStyle,
                 maxWidth: maxWidth,
                 pixelScale: pixelScale,
-                pretty: effectivePretty, bypassCache: true
+                pretty: effectivePretty, bypassCache: true, skipProvider: keep == .secret
             ).size
         }
-        let maxWKey = maxWidth.map { Int(($0 * 2.0).rounded()) } ?? -1
+        let maxWKey = maxWidth.map(\.bitPattern)
         let pHash = Self.hashPills(pills)
         let key = MeasureKey(
             text: TextUTF8Key(text),
             style: effectiveStyle,
-            maxWidthHalfPt: maxWKey,
+            maxWidthBits: maxWKey,
             scale100: Int((pixelScale * 100).rounded()),
             pillsHash: pHash,
             fontEpoch: currentFontEpoch,
@@ -6252,7 +9035,7 @@ public final class TextSystem: @unchecked Sendable {
                         text: key.text,
                         spans: nil,
                         style: effectiveStyle,
-                        maxWidthHalfPt: maxWKey,
+                        maxWidthBits: maxWKey,
                         scale100: key.scale100,
                         pillsHash: pHash,
                         fontEpoch: key.fontEpoch,
@@ -6260,6 +9043,7 @@ public final class TextSystem: @unchecked Sendable {
                     )
                     if let eIdx = elisionCache.index(forKey: eKey) {
                         elisionCache.values[eIdx].epoch = elisionEpoch
+                        elisionCache.values[eIdx].generation = layoutCommitSeq
                     }
                 }
                 lock.unlock()
@@ -6288,7 +9072,8 @@ public final class TextSystem: @unchecked Sendable {
         maxWidth: Float?,
         pixelScale: Float,
         pretty: Bool = false,
-        bypassCache: Bool = false
+        bypassCache: Bool = false,
+        skipProvider: Bool = false
     ) -> ShapedText {
         measureRuntimePhase(.text) {
             shapeImpl(
@@ -6302,16 +9087,9 @@ public final class TextSystem: @unchecked Sendable {
                 glidePx: .zero,
                 countRebreak: false,
                 bypassCache: bypassCache,
-                pretty: pretty
+                pretty: pretty,
+                skipProvider: skipProvider
             )
-        }
-    }
-
-    private static func widthsMatch(_ a: Float?, _ b: Float?) -> Bool {
-        switch (a, b) {
-        case (nil, nil): return true
-        case let (x?, y?): return abs(x - y) <= 0.1
-        default: return false
         }
     }
 
@@ -6435,9 +9213,13 @@ public final class TextSystem: @unchecked Sendable {
         countAsRebreak: Bool = true,
         pretty: Bool = false,
         rasterWindow: TextRasterWindow? = nil,
-        forMeasurement: Bool = false
+        forMeasurement: Bool = false,
+        maskedDisplay: Bool = false
     ) -> TextLayoutBox {
-        let key = measuredKey?.layoutOnly
+        // Secret text may be visibly revealed. Keep the original bytes
+        // and all its layout probes inside the system shaper.
+        if keep != .secret { followOnDemand() }
+        let key = measuredKey.flatMap { $0.usesScale(pixelScale) ? $0.layoutOnly : nil }
         let content: String
         let layoutSpans: [TextSpan]?
         if let key {
@@ -6451,12 +9233,54 @@ public final class TextSystem: @unchecked Sendable {
             content = text
             layoutSpans = nil
         }
+        if style.usesColumns {
+            let scale = pixelScale.isFinite && pixelScale > 0 ? pixelScale : 1
+            let config = style.textColumns
+            let track = maxWidth.map { $0 * scale }
+            let columnWidth = ColumnLayout.breakWidth(track, config: config, scale: scale)
+            let inner = layoutKeyed(retaining: nil, intrinsicShapes: intrinsicShapes,
+                text: content, spans: spans, pills: pills, style: style.columnStackStyle,
+                maxWidth: columnWidth, pixelScale: scale,
+                emitGlyphs: emitGlyphs, glidePx: glidePx, keep: keep, countAsRebreak: countAsRebreak,
+                pretty: pretty, forMeasurement: forMeasurement, maskedDisplay: maskedDisplay)
+            let shapeKey = key.flatMap { $0.style == style ? $0 : nil } ?? TextShapeKey(
+                authText: content, spans: spans, pills: pills, style: style, pixelScale: scale,
+                fontEpoch: currentFontEpoch, languageTag: language, maxWidth: maxWidth,
+                pretty: pretty, defaultSmoothing: smoothing)
+            let columns = ColumnLayout(layout: inner.shaped, config: config, scale: scale, maxWidth: track,
+                                       maxHeight: style.columnHeight.map { $0 * scale }, maxLines: style.maxLines)
+            return TextLayoutBox(shapeKey: shapeKey, authText: content, spans: spans, pills: pills,
+                                 style: style, pixelScale: scale, maxWidth: maxWidth,
+                                 shaped: columns.projected(), hasGlyphs: emitGlyphs, prepared: nil)
+        }
+        if keep != .secret { ensureLazyPUAFonts(content) }
+        // Only display resolution can supply this proof. In particular a
+        // public .secret request never infers safety from the string itself.
+        if keep != .secret || maskedDisplay, pills.isEmpty, spans?.isEmpty != false,
+           let shaped = customDisplayLayout(content, style: style, maxWidth: maxWidth, pixelScale: pixelScale),
+           let custom = shaped.custom {
+            let shapeKey = key ?? TextShapeKey(
+                authText: content, spans: nil, pills: [], style: style, pixelScale: custom.scale,
+                fontEpoch: currentFontEpoch, languageTag: language, maxWidth: maxWidth,
+                pretty: pretty, defaultSmoothing: smoothing
+            )
+            return TextLayoutBox(
+                shapeKey: shapeKey, authText: content, spans: nil, pills: [], style: style,
+                pixelScale: custom.scale, maxWidth: maxWidth,
+                shaped: shaped,
+                hasGlyphs: emitGlyphs, prepared: nil
+            )
+        }
+        if asyncSystemFonts.preparesFonts && keep != .secret {
+            prepareSystemFonts(content, style: style, spans: spans)
+        }
         let layout = GlyphAtlas.withInitialSpanInks(spans, emitGlyphs: emitGlyphs) {
             layoutGeometry(retaining: key, intrinsicShapes: intrinsicShapes, text: content,
                 spans: layoutSpans, pills: pills, style: style,
                 maxWidth: maxWidth, pixelScale: pixelScale, emitGlyphs: emitGlyphs, glidePx: glidePx,
                 keep: keep, countAsRebreak: countAsRebreak, pretty: pretty, rasterWindow: rasterWindow)
         }
+        if keep != .secret { requestOnDemandFonts(content, style: style, spans: spans, pills: pills) }
         return presentedLayout(layout, spans: spans, forMeasurement: forMeasurement)
     }
 
@@ -6483,7 +9307,10 @@ public final class TextSystem: @unchecked Sendable {
         if let recent = lock.withLock({ geometry.recentPaint?.view(of: geometry, spans: spans, bucket: bucket) }),
            recent.shaped.foregroundMasksAreResident(in: glyphAtlas) { return recent }
         let painted = geometry.applyingSpanInks(spans, atlas: glyphAtlas)
-        if painted !== geometry { lock.withLock { geometry.recentPaint = .init(painted) } }
+        if painted !== geometry {
+            if glyphAtlas.missedThisFrame { painted.hasGlyphs = false }
+            else { lock.withLock { geometry.recentPaint = .init(painted) } }
+        }
         return painted
     }
 
@@ -6508,7 +9335,7 @@ public final class TextSystem: @unchecked Sendable {
         if emitGlyphs, let rasterWindow, keep != .secret, !Self.needsElision(style, maxWidth: maxWidth) {
             let measure = layoutGeometry(retaining: retainedKey, text: text, spans: spans, pills: pills, style: style,
                                          maxWidth: maxWidth, pixelScale: pixelScale, emitGlyphs: false,
-                                         countAsRebreak: countAsRebreak, pretty: pretty)
+                                         keep: keep, countAsRebreak: countAsRebreak, pretty: pretty)
             if let prepared = measure.prepared, measure.shaped.lineCount > 1,
                rasterWindow.lowerY > 0 || rasterWindow.upperY < measure.shaped.size.y {
                 return paintInWindow(measure, prepared: prepared, window: rasterWindow, glide: glidePx)
@@ -6517,7 +9344,7 @@ public final class TextSystem: @unchecked Sendable {
                measure.shaped.glyphPlacementsAreResident(in: glyphAtlas) { return measure }
             retainedKey = measure.shapeKey
         }
-        return measureRuntimePhase(.text) {
+        return measureRuntimePhaseCost(.text) {
             let scale = max(pixelScale, 1.0)
             let authText = text
             let effectiveMaxW = maxWidth
@@ -6538,6 +9365,8 @@ public final class TextSystem: @unchecked Sendable {
             let effectivePretty = shapeKey.pretty
 
             if authText.isEmpty || keep == .secret || Self.needsElision(style, maxWidth: effectiveMaxW) {
+                let stage = FrameStageEmitter.isTextSampleActive && !authText.isEmpty ? FrameStageEmitter.enter(.text) : nil
+                defer { stage?.end() }
                 let shaped = shapeImpl(
                     text: text,
                     spans: spans,
@@ -6547,9 +9376,11 @@ public final class TextSystem: @unchecked Sendable {
                     pixelScale: scale,
                     emitGlyphs: emitGlyphs,
                     glidePx: glidePx,
-                    // Secure text never enters the shared shape cache (upstream `Keep::Secret`).
-                    bypassCache: keep == .secret,
-                    pretty: effectivePretty
+                    // Owned live labels keep only this tick's cut. Neither their elision
+                    // probes nor secure text belong in a shared cache.
+                    bypassCache: keep != .cached,
+                    pretty: effectivePretty,
+                    skipProvider: keep == .secret
                 )
                 return TextLayoutBox(
                     shapeKey: shapeKey,
@@ -6560,7 +9391,7 @@ public final class TextSystem: @unchecked Sendable {
                     pixelScale: scale,
                     maxWidth: effectiveMaxW,
                     shaped: shaped,
-                    hasGlyphs: emitGlyphs,
+                    hasGlyphs: emitGlyphs && !glyphAtlas.missedThisFrame,
                     prepared: nil
                 )
             }
@@ -6569,9 +9400,14 @@ public final class TextSystem: @unchecked Sendable {
             if keep == .cached && glidePx == .zero {
                 lock.lock()
                 storageKey = layoutStorageKey(for: shapeKey, width: effectiveMaxW)
-                if var cachedBox = layoutCache[storageKey] {
+                if !emitGlyphs, countAsRebreak, let fitted = reuseMeasuredLine(storageKey, width: effectiveMaxW) {
+                    lock.unlock()
+                    return fitted
+                }
+                let moved = countAsRebreak ? takeBreakBuffer(storageKey, width: effectiveMaxW) : nil
+                if var cachedBox = moved ?? layoutCache[storageKey] {
                     cachedBox.lastUsedCommit = layoutCommitSeq
-                    if Self.widthsMatch(cachedBox.maxWidth, effectiveMaxW) {
+                    if cachedBox.matchesDisplayWidth(effectiveMaxW) {
                         if !emitGlyphs || (cachedBox.hasGlyphs && cachedBox.shaped.glyphPlacementsAreResident(in: glyphAtlas)) {
                             lock.unlock()
                             return cachedBox
@@ -6589,7 +9425,7 @@ public final class TextSystem: @unchecked Sendable {
                                     rows: cachedBox.shaped.lineStrings.indices, glide: .zero, resets: glyphAtlas.resets)
                             } else {
                                 withGlyphs = breakLines(prepared: prepared, maxWidth: effectiveMaxW,
-                                                        emitGlyphs: true, glidePx: .zero, pretty: effectivePretty)
+                                                        emitGlyphs: true, glidePx: .zero, styleOverride: shapeKey.rasterStyle, pretty: effectivePretty)
                             }
                             let outBox = unique ? cachedBox : cachedBox.clone()
                             outBox.shaped = withGlyphs
@@ -6604,14 +9440,16 @@ public final class TextSystem: @unchecked Sendable {
                     } else if let prepared = cachedBox.prepared {
                         if countAsRebreak {
                             removeLayoutSlot(storageKey)
-                            let unique = isKnownUniquelyReferenced(&cachedBox)
+                            let unique = moved != nil || isKnownUniquelyReferenced(&cachedBox)
                             lock.unlock()
+                            let stage = FrameStageEmitter.isTextSampleActive ? FrameStageEmitter.enter(.text) : nil
+                            defer { stage?.end() }
                             let reShaped = breakLines(
                                 prepared: prepared,
                                 maxWidth: effectiveMaxW,
                                 emitGlyphs: emitGlyphs,
                                 glidePx: .zero,
-                                pretty: effectivePretty
+                                styleOverride: shapeKey.rasterStyle, pretty: effectivePretty
                             )
                             let outBox = unique ? cachedBox : cachedBox.clone()
                             outBox.maxWidth = effectiveMaxW
@@ -6630,7 +9468,7 @@ public final class TextSystem: @unchecked Sendable {
                                 maxWidth: effectiveMaxW,
                                 emitGlyphs: emitGlyphs,
                                 glidePx: .zero,
-                                pretty: effectivePretty
+                                styleOverride: shapeKey.rasterStyle, pretty: effectivePretty
                             )
                             return TextLayoutBox(
                                 shapeKey: shapeKey,
@@ -6641,7 +9479,7 @@ public final class TextSystem: @unchecked Sendable {
                                 pixelScale: scale,
                                 maxWidth: effectiveMaxW,
                                 shaped: probed,
-                                hasGlyphs: emitGlyphs,
+                                hasGlyphs: emitGlyphs && !glyphAtlas.missedThisFrame,
                                 prepared: prepared
                             )
                         }
@@ -6653,14 +9491,24 @@ public final class TextSystem: @unchecked Sendable {
                 }
             }
 
-            let cachedPrepared = lock.withLock { preparedShapeCache[shapeKey] }
+            let cachedPrepared = lock.withLock { () -> TextPreparedShape? in
+                if keep == .owned && intrinsicShapes != nil { return nil }
+                if let prepared = preparedShapeCache[shapeKey.preparationKey] { return prepared }
+                guard keep == .cached, glidePx == .zero, countAsRebreak,
+                      let prepared = layoutCacheIdentity.takeProbe(for: shapeKey)?.prepared else { return nil }
+                preparedShapeCache[shapeKey.preparationKey] = prepared
+                return prepared
+            }
+            let stage = FrameStageEmitter.isTextSampleActive && (cachedPrepared == nil || countAsRebreak)
+                ? FrameStageEmitter.enter(.text) : nil
+            defer { stage?.end() }
             if let prepared = cachedPrepared {
                 let shaped = breakLines(
                     prepared: prepared,
                     maxWidth: effectiveMaxW,
                     emitGlyphs: emitGlyphs,
                     glidePx: glidePx,
-                    pretty: effectivePretty
+                    styleOverride: shapeKey.rasterStyle, pretty: effectivePretty, emitDecorations: keep == .owned
                 )
                 let box = TextLayoutBox(
                     shapeKey: shapeKey,
@@ -6676,9 +9524,12 @@ public final class TextSystem: @unchecked Sendable {
                 )
                 if keep == .cached && glidePx == .zero && countAsRebreak {
                     lock.lock()
+                    _rebrokenCount += 1
                     box.lastUsedCommit = layoutCommitSeq
                     storeLayout(box, for: storageKey)
                     lock.unlock()
+                } else if emitGlyphs && glyphAtlas.missedThisFrame {
+                    box.hasGlyphs = false
                 }
                 return box
             }
@@ -6697,7 +9548,7 @@ public final class TextSystem: @unchecked Sendable {
                 maxWidth: effectiveMaxW,
                 emitGlyphs: emitGlyphs,
                 glidePx: glidePx,
-                pretty: effectivePretty
+                styleOverride: shapeKey.rasterStyle, pretty: effectivePretty, emitDecorations: keep == .owned
             )
             let box = TextLayoutBox(
                 shapeKey: shapeKey,
@@ -6715,35 +9566,46 @@ public final class TextSystem: @unchecked Sendable {
             _shapedCount += 1
             shapeCallCounter &+= 1
             if keep == .cached {
-                preparedShapeCache[shapeKey] = prepared
+                preparedShapeCache[shapeKey.preparationKey] = prepared
                 if glidePx == .zero && countAsRebreak {
                     box.lastUsedCommit = layoutCommitSeq
                     storeLayout(box, for: storageKey)
                 }
             }
             lock.unlock()
+            if (keep != .cached || glidePx != .zero || !countAsRebreak) && emitGlyphs && glyphAtlas.missedThisFrame {
+                box.hasGlyphs = false
+            }
             return box
         }
     }
 
     /// `box` broken again at `maxWidth` from the shape it holds, without shaping
     /// (`line_break::rebreak` of a kept paragraph, `paragraphs.rs`); nil when it holds none.
-    internal func rebreakOwned(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool) -> TextLayoutBox? {
+    internal func rebreakOwned(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool, style: TextStyle? = nil) -> TextLayoutBox? {
+        rebreakOwned(box, maxWidth: maxWidth, emitGlyphs: emitGlyphs, style: style, countAsRebreak: true)
+    }
+
+    internal func rebreakOwned(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool,
+                               style: TextStyle? = nil, countAsRebreak: Bool) -> TextLayoutBox? {
         guard let prepared = box.prepared, box.shapeKey.usesSmoothing(smoothing) else { return nil }
+        var key = box.shapeKey.layoutOnly
+        if let style { key.style = style }
         let shaped = measureRuntimePhase(.text) {
-            breakLines(prepared: prepared, maxWidth: maxWidth, emitGlyphs: emitGlyphs, glidePx: .zero, pretty: box.shapeKey.pretty)
+            breakLines(prepared: prepared, maxWidth: maxWidth, emitGlyphs: emitGlyphs, glidePx: .zero,
+                       styleOverride: key.rasterStyle, pretty: key.pretty, emitDecorations: true)
         }
-        lock.withLock { _rebrokenCount += 1 }
+        if countAsRebreak { lock.withLock { _rebrokenCount += 1 } }
         return TextLayoutBox(
-            shapeKey: box.shapeKey.layoutOnly,
+            shapeKey: key,
             authText: box.authText,
-            spans: box.shapeKey.layoutSpans,
+            spans: key.layoutSpans,
             pills: box.pills,
-            style: box.style,
+            style: key.style,
             pixelScale: box.pixelScale,
             maxWidth: maxWidth,
             shaped: shaped,
-            hasGlyphs: emitGlyphs,
+            hasGlyphs: emitGlyphs && !glyphAtlas.missedThisFrame,
             prepared: prepared
         ).applyingSpanInks(box.spans, atlas: glyphAtlas)
     }
@@ -6763,6 +9625,45 @@ public final class TextSystem: @unchecked Sendable {
         bypassCache: Bool = false,
         pretty: Bool = false
     ) -> ShapedText {
+        shapeResolved(text: text, spans: spans, pills: pills, style: style, maxWidth: maxWidth,
+                      pixelScale: pixelScale, emitGlyphs: emitGlyphs, glidePx: glidePx,
+                      bypassCache: bypassCache, pretty: pretty, certifiedInkOnly: false)
+    }
+
+    /// Shapes a producer-certified syntax slice. Foreground changes reuse geometry without
+    /// walking the flattened runs again to discover which ones affect layout.
+    public func shape(
+        text: String,
+        spans: CertifiedSpans,
+        pills: [PillChip] = [],
+        style: TextStyle,
+        maxWidth: Float?,
+        pixelScale: Float,
+        emitGlyphs: Bool = true,
+        glidePx: Vec2 = .zero,
+        bypassCache: Bool = false,
+        pretty: Bool = false
+    ) -> ShapedText {
+        let runs = RichSpanFlattener.flatten(spans, in: text, base: style)
+        return shapeResolved(text: text, spans: runs, pills: pills, style: style, maxWidth: maxWidth,
+                             pixelScale: pixelScale, emitGlyphs: emitGlyphs, glidePx: glidePx,
+                             bypassCache: bypassCache, pretty: pretty,
+                             certifiedInkOnly: spans.isPaintOnly && !style.italic && style.family != .monospace)
+    }
+
+    private func shapeResolved(
+        text: String,
+        spans: [TextSpan]? = nil,
+        pills: [PillChip] = [],
+        style: TextStyle,
+        maxWidth: Float?,
+        pixelScale: Float,
+        emitGlyphs: Bool = true,
+        glidePx: Vec2 = .zero,
+        bypassCache: Bool = false,
+        pretty: Bool = false,
+        certifiedInkOnly: Bool
+    ) -> ShapedText {
         if emitGlyphs { _ = applePipeline }
         return measureRuntimePhase(.text) {
             var result = GlyphAtlas.withInitialSpanInks(spans, emitGlyphs: emitGlyphs) {
@@ -6776,16 +9677,49 @@ public final class TextSystem: @unchecked Sendable {
                     emitGlyphs: emitGlyphs,
                     glidePx: glidePx,
                     bypassCache: bypassCache,
-                    pretty: pretty
+                    pretty: style.pretty ?? pretty,
+                    certifiedInkOnly: certifiedInkOnly
                 )
             }
             result.applyScopedGlyphMasks(in: glyphAtlas)
+            if emitGlyphs, let paint = glyphEmission { return paint.place(result, using: self) }
             return result
         }
     }
 
     private static func needsElision(_ style: TextStyle, maxWidth: Float?) -> Bool {
         style.maxLines > 0 || (style.wrap == .ellipsis && (maxWidth ?? 0) > 0)
+    }
+
+    internal static let secureSnapshotMask = TextEdit.multilineSecureMask
+
+    /// Shape only the synthetic display. Source byte offsets, rich paragraph
+    /// runs and registered measuring callbacks must not affect a snapshot.
+    internal func shapeSecureSnapshot(mask: String, style base: TextStyle, pixelScale: Float) -> ShapedText {
+        var style = base
+        style._ext = TextStyleExtRef()
+        style.lineHeightMode = base.lineHeightMode
+        style.byParagraphStart = nil
+        style.paragraphBlocks = []
+        style.spanBoxSpacers = []
+        style.inlineBoxSpacers = []
+        style.textIndent = 0
+        style.placeholderIndent = 0
+        style.wrap = .noWrap
+        style.wrapAnywhere = false
+        style.maxLines = 0
+        style.exactLines = false
+        return shapeImpl(text: mask, style: style, maxWidth: nil, pixelScale: pixelScale,
+                         emitGlyphs: false, bypassCache: true, skipProvider: true)
+    }
+
+    // Exact geometry probes have already consulted the chosen provider. Keep the
+    // fallback on this system's fonts even when another provider is lent later.
+    internal func shapeForLineMeasurement(
+        _ text: String, style: TextStyle, maxWidth: Float?
+    ) -> ShapedText {
+        shapeImpl(text: text, style: style, maxWidth: maxWidth, pixelScale: 1,
+                  emitGlyphs: false, skipMeasurer: true)
     }
 
     private func shapeImpl(
@@ -6799,15 +9733,46 @@ public final class TextSystem: @unchecked Sendable {
         glidePx: Vec2 = .zero,
         countRebreak: Bool = true,
         bypassCache requestedBypass: Bool = false,
-        pretty: Bool = false
+        pretty: Bool = false,
+        certifiedInkOnly: Bool = false,
+        skipProvider: Bool = false,
+        skipMeasurer: Bool = false
     ) -> ShapedText {
+        if style.usesColumns {
+            let scale = pixelScale.isFinite && pixelScale > 0 ? pixelScale : 1
+            let config = style.textColumns
+            let track = maxWidth.map { $0 * scale }
+            let columnWidth = ColumnLayout.breakWidth(track, config: config, scale: scale)
+            let stack = shapeImpl(text: text, spans: paintSpans, pills: pills, style: style.columnStackStyle,
+                                  maxWidth: columnWidth, pixelScale: scale,
+                                  emitGlyphs: emitGlyphs, glidePx: glidePx, countRebreak: countRebreak,
+                                  bypassCache: requestedBypass, pretty: pretty, certifiedInkOnly: certifiedInkOnly,
+                                  skipProvider: skipProvider, skipMeasurer: skipMeasurer)
+            let columns = ColumnLayout(layout: stack, config: config, scale: scale, maxWidth: track,
+                                       maxHeight: style.columnHeight.map { $0 * scale }, maxLines: style.maxLines)
+            return columns.projected()
+        }
         // Scratch-only elision and fade probes must not fill the unbudgeted run caches.
         let bypassCache = requestedBypass || isPreparingLayouts
         var style = style
         if style.fontSmoothing == .systemDefault { style.fontSmoothing = smoothing }
         style = style.byteOrderNormalized
-        let authText = paintSpans.map { $0.map(\.text).joined() } ?? text
-        let spans = TextSpan.layoutSpans(paintSpans)
+        let authText = certifiedInkOnly ? text : (paintSpans.map { $0.map(\.text).joined() } ?? text)
+        if !skipProvider {
+            followOnDemand()
+            ensureLazyPUAFonts(authText)
+        }
+        if !skipProvider, !skipMeasurer, pills.isEmpty, paintSpans?.isEmpty != false,
+           let shaped = customDisplayLayout(authText, style: style, maxWidth: maxWidth, pixelScale: pixelScale) {
+            return shaped
+        }
+        if asyncSystemFonts.preparesFonts && !requestedBypass {
+            prepareSystemFonts(authText, style: style, spans: paintSpans)
+        }
+        defer {
+            if !skipProvider { requestOnDemandFonts(authText, style: style, spans: paintSpans, pills: pills) }
+        }
+        let spans = certifiedInkOnly ? nil : TextSpan.layoutSpans(paintSpans)
         func painted(_ shape: ShapedText) -> ShapedText {
             guard emitGlyphs, paintSpans?.contains(where: { $0.color != nil && !$0.text.isEmpty }) == true else { return shape }
             return shape.applyingSpanInks(paintSpans)
@@ -6832,7 +9797,7 @@ public final class TextSystem: @unchecked Sendable {
         let pHash = Self.hashPills(pills)
         let fEpoch = currentFontEpoch
         let lEpoch = TextLanguageRegistry.currentEpoch()
-        let maxWKey = maxWidth.map { Int(($0 * 2.0).rounded()) } ?? -1
+        let maxWKey = maxWidth.map(\.bitPattern)
         let scaleKey = Int((scale * 100.0).rounded())
         let needsElide = Self.needsElision(style, maxWidth: maxWidth)
         let canCacheShape = glidePx == .zero && !bypassCache
@@ -6847,7 +9812,7 @@ public final class TextSystem: @unchecked Sendable {
             text: TextUTF8Key(authText),
             spans: spans,
             style: style,
-            maxWidthHalfPt: maxWKey,
+            maxWidthBits: maxWKey,
             scaleBits: scale.bitPattern,
             pillsHash: pHash,
             fontEpoch: fEpoch,
@@ -6859,7 +9824,8 @@ public final class TextSystem: @unchecked Sendable {
         if let sKey {
             lock.lock()
             if let idx = shapeCache.index(forKey: sKey),
-               shapeCache.values[idx].pages.isEmpty || glyphAtlas.retainPages(shapeCache.values[idx].pages, since: shapeCache.values[idx].atlasResets) {
+               shapeCache.values[idx].pages.isEmpty || glyphAtlas.retainPages(shapeCache.values[idx].pages, since: shapeCache.values[idx].atlasResets,
+                    glyphs: shapeCache.values[idx].shaped.glyphs) {
                 shapeCache.values[idx].usedGeneration = layoutCommitSeq
                 let shaped = shapeCache.values[idx].shaped
                 if shaped.elided != nil {
@@ -6867,7 +9833,7 @@ public final class TextSystem: @unchecked Sendable {
                         text: sKey.text,
                         spans: spans,
                         style: style,
-                        maxWidthHalfPt: maxWKey,
+                        maxWidthBits: maxWKey,
                         scale100: scaleKey,
                         pillsHash: pHash,
                         fontEpoch: fEpoch,
@@ -6875,6 +9841,7 @@ public final class TextSystem: @unchecked Sendable {
                     )
                     if let eIdx = elisionCache.index(forKey: eKey) {
                         elisionCache.values[eIdx].epoch = elisionEpoch
+                        elisionCache.values[eIdx].generation = layoutCommitSeq
                     }
                 }
                 lock.unlock()
@@ -6894,7 +9861,7 @@ public final class TextSystem: @unchecked Sendable {
                 scale: scale,
                 emitGlyphs: emitGlyphs,
                 pillsHash: pHash,
-                maxWidthHalfPt: maxWKey,
+                maxWidthBits: maxWKey,
                 scale100: scaleKey,
                 fontEpoch: fEpoch,
                 langEpoch: lEpoch,
@@ -6922,7 +9889,7 @@ public final class TextSystem: @unchecked Sendable {
 
         lock.lock()
         _shapeCount &+= 1
-        if let sKey {
+        if let sKey, !emitGlyphs || !glyphAtlas.missedThisFrame {
             if shapeCache.count > 2048 {
                 shapeCache.removeAll(keepingCapacity: true)
             }
@@ -6942,7 +9909,7 @@ public final class TextSystem: @unchecked Sendable {
         scale: Float,
         emitGlyphs: Bool,
         pillsHash: UInt64,
-        maxWidthHalfPt: Int,
+        maxWidthBits: UInt32?,
         scale100: Int,
         fontEpoch: UInt64,
         langEpoch: UInt64,
@@ -6954,7 +9921,7 @@ public final class TextSystem: @unchecked Sendable {
                 text: TextUTF8Key(authText),
                 spans: spans,
                 style: style,
-                maxWidthHalfPt: maxWidthHalfPt,
+                maxWidthBits: maxWidthBits,
                 scale100: scale100,
                 pillsHash: pillsHash,
                 fontEpoch: fontEpoch,
@@ -6973,7 +9940,10 @@ public final class TextSystem: @unchecked Sendable {
         let width = clampsLines ? maxWidth : nil
 
         func shape(_ text: String, spans: [TextSpan]?, pills: [PillChip], styleOverride: TextStyle, glyphs: Bool) -> ShapedText {
-            shapeCoreImpl(text: text, spans: spans, pills: pills, style: styleOverride, maxWidth: width,
+            #if DEBUG
+            if clampsLines { BoundedElision.probes?.recordLayout(text.utf8.count) }
+            #endif
+            return shapeCoreImpl(text: text, spans: spans, pills: pills, style: styleOverride, maxWidth: width,
                           pixelScale: scale, emitGlyphs: glyphs, glidePx: glyphs ? glidePx : .zero,
                           bypassCache: bypassCache)
         }
@@ -6982,6 +9952,10 @@ public final class TextSystem: @unchecked Sendable {
             let mappedSpans = spans.map { cut.mapSpans($0, originalLength: authText.utf8.count, drawn: drawn) }
             let mappedPills = cut.pills(pills)
             var cutStyle = uncutStyle
+            if cutStyle.direction == nil, cut.marker.isEmpty, cut.tail == authText.utf8.count,
+               Direction.of(drawn) == nil, let direction = Direction.of(authText) {
+                cutStyle.direction = direction == .rtl ? .rtl : .ltr
+            }
             cutStyle.noWrapRanges = cut.noWrapRanges(uncutStyle.noWrapRanges)
             cutStyle.spanStyles = cut.spanStyles(uncutStyle.spanStyles)
             cutStyle.spanBoxSpacers = cut.spanBoxes(uncutStyle.spanBoxSpacers)
@@ -6998,41 +9972,83 @@ public final class TextSystem: @unchecked Sendable {
         if let eKey, let cached = lock.withLock({ () -> CachedElision? in
             guard let idx = elisionCache.index(forKey: eKey) else { return nil }
             elisionCache.values[idx].epoch = elisionEpoch
+            elisionCache.values[idx].generation = layoutCommitSeq
             return elisionCache.values[idx]
         }) {
             return emitGlyphs ? cutShape(cached.elision, glyphs: true) : cached.withoutGlyphs
         }
 
-        let full = shape(authText, spans: spans, pills: pills, styleOverride: uncutStyle, glyphs: false)
         let limit = clampsLines ? style.maxLines : 1
         let maxWPx = maxWidth.map { max(1, $0 * scale) } ?? .greatestFiniteMagnitude
-        let lastWidth = clampsLines ? full.lineAdvancePx(at: min(limit, full.lineCount) - 1) : full.lastLineAdvancePx
+        let options = style.elide == .middle ? style.middleTruncate : nil
+        let endMode = style.elide == .end || options?.tailGraphemes == 0
+        let lines = clampsLines ? limit : nil
+        let count = authText.utf8.count
+        let (full, probeEnd) = BoundedElision.probe(
+            text: authText, style: style, pills: pills,
+            scale: scale, width: width == nil ? nil : maxWPx, endMode: endMode
+        ) { end in
+            if end == count {
+                return shape(authText, spans: spans, pills: pills, styleOverride: uncutStyle, glyphs: false)
+            }
+            return cutShape(TextElision(head: end, tail: count, ellipsis: ""))
+        }
         lock.withLock { shapeMissCount += 1 }
-        if full.lineCount <= limit && lastWidth <= maxWPx + 0.5 {
-            return emitGlyphs ? shape(authText, spans: spans, pills: pills, styleOverride: uncutStyle, glyphs: true) : full
+
+        func displayFull() -> ShapedText {
+            emitGlyphs ? shape(authText, spans: spans, pills: pills, styleOverride: uncutStyle, glyphs: true) : full
+        }
+        if full.elisionFits(style: style, scale: scale, maxWidth: maxWPx, lines: lines, checkAllLines: !endMode) {
+            if probeEnd < count, !emitGlyphs {
+                // A max-content probe can stop after proving the label is
+                // wider than the intrinsic width cap. This isn't a cut.
+                var sample = full
+                sample.elided = nil
+                sample.wasTruncated = false
+                sample.drawnText = authText
+                return sample
+            }
+            return displayFull()
         }
         let measured: ShapedText
         let elision: TextElision
-        if clampsLines {
-            (measured, elision) = computeClamped(authText: authText, pills: pills, lines: limit, full: full, maxWPx: maxWPx) {
+        if let chosen = TextElision.search(text: authText, pills: pills, style: style, scale: scale,
+                                          maxWidth: maxWPx, lines: lines, options: options,
+                                          measure: { cutShape($0) }) {
+            (measured, elision) = chosen
+        } else if clampsLines {
+            (measured, elision) = computeClamped(authText: authText, pills: pills, lines: limit, full: full,
+                                                maxWPx: maxWPx, scale: scale, style: style,
+                                                marker: options?.ellipsis ?? TextElision.ellipsis, probeEnd: probeEnd) {
                 cutShape($0)
             }
         } else {
-            (measured, elision) = computeTruncated(authText: authText, pills: pills, mode: style.elide, maxWPx: maxWPx) {
-                cutShape($0)
-            }
+            return displayFull()
         }
-        if let eKey {
-            lock.withLock {
-                if elisionCache.count > 2048 { elisionCache.removeAll(keepingCapacity: true) }
-                elisionCache[eKey] = CachedElision(elision: elision, withoutGlyphs: measured, epoch: elisionEpoch)
-            }
-        }
+        if let eKey { cacheElision(eKey, cut: elision, measured: measured) }
         return emitGlyphs ? cutShape(elision, glyphs: true) : measured
     }
 
-    private func computeClamped(
+    private func cacheElision(_ key: ElisionKey, cut: TextElision, measured: ShapedText) {
+        lock.withLock {
+            if let index = elisionCache.index(forKey: key), elisionCache.values[index].elision == cut {
+                elisionCache.values[index].epoch = elisionEpoch
+                elisionCache.values[index].generation = layoutCommitSeq
+                return
+            }
+            let entry = CachedElision(elision: cut, withoutGlyphs: measured, generation: layoutCommitSeq,
+                cost: ParagraphState.layoutCost(textBytes: measured.drawnText.utf8.count), epoch: elisionEpoch)
+            if let previous = elisionCache.updateValue(entry, forKey: key) {
+                elisionCost -= UInt64(previous.cost)
+            }
+            elisionCost += UInt64(entry.cost)
+            elisionLease.sync(elisionCache, payload: elisionCost)
+        }
+    }
+
+    func computeClamped(
         authText: String, pills: [PillChip], lines: Int, full: ShapedText, maxWPx: Float,
+        scale: Float, style: TextStyle, marker: String, probeEnd: Int? = nil,
         measure: (TextElision) -> ShapedText
     ) -> (ShapedText, TextElision) {
         let totalLen = authText.utf8.count
@@ -7040,7 +10056,7 @@ public final class TextSystem: @unchecked Sendable {
         let rawStart = min(totalLen, full.lineUTF8Range(at: lastIdx).lowerBound)
         let rawEnd = (lines < full.lineCount)
             ? min(totalLen, max(rawStart, full.lineUTF8Range(at: lines).upperBound))
-            : totalLen
+            : min(totalLen, probeEnd ?? totalLen)
         let start = TextElision.pillStartBefore(pills, at: rawStart)
         let end = TextElision.pillEndAfter(pills, at: rawEnd, len: totalLen)
         let utf8 = authText.utf8
@@ -7063,19 +10079,19 @@ public final class TextSystem: @unchecked Sendable {
                 let fIdx = utf8.index(utf8.startIndex, offsetBy: min(floor, totalLen))
                 let pEnd = utf8.index(utf8.startIndex, offsetBy: min(start, totalLen))
                 var slice = String(authText[fIdx..<pEnd])
-                while let last = slice.unicodeScalars.last, CharacterSet.whitespacesAndNewlines.contains(last) {
+                let blanks: CharacterSet = full.custom == nil ? .whitespacesAndNewlines : .whitespaces
+                while let last = slice.unicodeScalars.last, blanks.contains(last) {
                     slice.unicodeScalars.removeLast()
                 }
                 head = floor + slice.utf8.count
             } else {
                 head = bounds[j]
             }
-            return TextElision(head: head, tail: totalLen)
+            return TextElision(head: head, tail: totalLen, ellipsis: marker)
         }
 
         func fits(_ cand: ShapedText) -> Bool {
-            let shownLast = min(lines, cand.lineCount) - 1
-            return cand.lineCount <= lines && cand.lineAdvancePx(at: shownLast) <= maxWPx + 0.5
+            cand.elisionFits(style: style, scale: scale, maxWidth: maxWPx, lines: lines, checkAllLines: false)
         }
 
         var lo = 0
@@ -7086,64 +10102,6 @@ public final class TextSystem: @unchecked Sendable {
             let e = cut(mid)
             let cand = measure(e)
             if fits(cand) {
-                lo = mid
-                best = (mid, cand, e)
-            } else {
-                hi = mid - 1
-            }
-        }
-        if let best, best.0 == lo {
-            return (best.1, best.2)
-        }
-        let finalE = cut(lo)
-        let finalCand = measure(finalE)
-        return (finalCand, finalE)
-    }
-
-    private func computeTruncated(
-        authText: String, pills: [PillChip], mode: TextElide, maxWPx: Float,
-        measure: (TextElision) -> ShapedText
-    ) -> (ShapedText, TextElision) {
-        let bounds = TextElision.cutBounds(in: authText, start: 0, end: authText.utf8.count, pills: pills)
-        let n = max(0, bounds.count - 1)
-
-        func isBlank(_ g: Int) -> Bool {
-            !TextElision.hasPillOverlap(pills, bounds[g], bounds[g + 1])
-                && TextElision.isBlankSlice(in: authText, byteRange: bounds[g]..<bounds[g + 1])
-        }
-
-        func cut(_ k: Int) -> TextElision {
-            var h: Int
-            var tCount: Int
-            switch mode {
-            case .end:
-                h = k
-                tCount = 0
-            case .middle:
-                h = k - k / 2
-                tCount = k / 2
-            case .head:
-                h = 0
-                tCount = k
-            }
-            var t = n - tCount
-            while h > 0 && isBlank(h - 1) {
-                h -= 1
-            }
-            while t < n && isBlank(t) {
-                t += 1
-            }
-            return TextElision(head: bounds[h], tail: bounds[t])
-        }
-
-        var lo = 0
-        var hi = n
-        var best: (Int, ShapedText, TextElision)? = nil
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2
-            let e = cut(mid)
-            let cand = measure(e)
-            if cand.lineCount == 1 && cand.lastLineAdvancePx <= maxWPx + 0.5 {
                 lo = mid
                 best = (mid, cand, e)
             } else {
@@ -7183,7 +10141,7 @@ public final class TextSystem: @unchecked Sendable {
             // An empty code block keeps its spacing above and below (`19d4ccfee`).
             let codeGapPt = style.codeVerticalGapPx(scale: scale) / scale
             var empty = ShapedText(
-                size: Vec2(insets.x, emptyH + 2 * codeGapPt),
+                size: Vec2(max(0, insets.x), emptyH + 2 * codeGapPt),
                 lineCount: 1,
                 lineHeight: lhPt,
                 glyphs: [],
@@ -7203,10 +10161,12 @@ public final class TextSystem: @unchecked Sendable {
         }
         recordShapeCall()
 
-        let effectiveLang = TextLanguageRegistry.effectiveLanguageTag(for: authText, chosen: language)
+        // Later paragraphs can depend on the interface language even when
+        // the first paragraph has an unambiguous script.
+        let requestedLanguage = language
         if bypassCache {
             let prepared = prepareShape(authText: authText, spans: spans, pills: pills, style: style,
-                                        scale: scale, languageTag: language)
+                                        scale: scale, languageTag: language, allowScratch: false)
             return breakLines(prepared: prepared, maxWidth: maxWidth, emitGlyphs: emitGlyphs,
                               glidePx: glidePx, styleOverride: style, pretty: pretty)
         }
@@ -7216,7 +10176,7 @@ public final class TextSystem: @unchecked Sendable {
             pills: pills,
             style: style,
             scale: scale,
-            languageTag: effectiveLang,
+            languageTag: requestedLanguage,
             fontEpoch: currentFontEpoch
         )
         let builtPrepared: TextPreparedShape
@@ -7290,7 +10250,18 @@ public final class TextSystem: @unchecked Sendable {
         style: TextStyle,
         scale: Float,
         languageTag: String?,
-        fixedBreakPolicy: Bool = false
+        fixedBreakPolicy: Bool = false,
+        allowScratch: Bool = true
+    ) -> TextPreparedShape {
+        return featureCache.withShapeScratch(allowScratch && !authText.isEmpty) {
+            prepareAttributedShape(authText: authText, spans: spans, pills: pills, style: style, scale: scale,
+                                   languageTag: languageTag, fixedBreakPolicy: fixedBreakPolicy, scratch: $0)
+        }
+    }
+
+    private func prepareAttributedShape(
+        authText: String, spans: [TextSpan]?, pills: [PillChip], style: TextStyle, scale: Float,
+        languageTag: String?, fixedBreakPolicy: Bool, scratch: TextShapeScratch?
     ) -> TextPreparedShape {
         let style = style.byteOrderNormalized
         let lhPt = style.resolvedLineHeight
@@ -7301,6 +10272,7 @@ public final class TextSystem: @unchecked Sendable {
             inlineBoxes: style.inlineBoxSpacers,
             in: authText,
             fontSize: style.size,
+            scale: scale,
             isolate: style.byParagraphStart != nil
         )
 
@@ -7309,22 +10281,32 @@ public final class TextSystem: @unchecked Sendable {
         let baseDescentPx = CTFontGetDescent(baseFont)
 
         // Track CJK fallback coverage skip (`60ee12143`) whenever system CJK fonts are registered.
-        let effectiveLang = TextLanguageRegistry.effectiveLanguageTag(for: authText, chosen: languageTag)
-        lock.withLock {
-            if !cjkFallbackState.loadedLocales.isEmpty {
-                cjkFallbackState.collectCJKFallbackRequests(in: authText, locale: effectiveLang)
-            }
-        }
+        let languages = ParagraphLanguages(authText, chosen: languageTag)
+        lock.withLock { cjkFallbackState.collectCJKFallbackRequests(in: authText, languages: languages) }
 
         let attrStr = CFAttributedStringCreateMutable(kCFAllocatorDefault, 0)!
         CFAttributedStringReplaceString(attrStr, CFRangeMake(0, 0), shapedText as CFString)
         let fullLen = CFAttributedStringGetLength(attrStr)
         CFAttributedStringSetAttribute(attrStr, CFRangeMake(0, fullLen), kCTFontAttributeName, baseFont)
-        if let langTag = effectiveLang {
+        if let langTag = languages.base {
             CFAttributedStringSetAttribute(attrStr, CFRangeMake(0, fullLen), kCTLanguageAttributeName, langTag as CFString)
         }
-        if style.letterSpacing != 0 {
-            let kern = CGFloat(style.letterSpacing * scale) as CFNumber
+        for override in languages.overrides {
+            let lo = markerMap.shapedU16ForSpanBoundary(override.utf16.lowerBound, isEnd: false)
+            let hi = markerMap.shapedU16ForSpanBoundary(override.utf16.upperBound, isEnd: true)
+            guard hi > lo, hi <= fullLen else { continue }
+            let range = CFRangeMake(lo, hi - lo)
+            if let tag = override.tag {
+                CFAttributedStringSetAttribute(attrStr, range, kCTLanguageAttributeName, tag as CFString)
+            } else {
+                CFAttributedStringRemoveAttribute(attrStr, range, kCTLanguageAttributeName)
+            }
+        }
+        let tracked = style.features.isEmpty || featureCache.resolve(style.features).tracked
+        let baseSpacing = coreTextSpacingPx(for: style, base: style, scale: scale, tracked: tracked)
+        var hasSpacing = baseSpacing != 0
+        if hasSpacing {
+            let kern = CGFloat(baseSpacing) as CFNumber
             CFAttributedStringSetAttribute(attrStr, CFRangeMake(0, fullLen), kCTKernAttributeName, kern)
         }
 
@@ -7333,14 +10315,14 @@ public final class TextSystem: @unchecked Sendable {
                                            Self.paragraphStyle(rtl: direction == .rtl))
         } else {
             let shapedNS = shapedText as NSString
+            var ends = [Int]()
+            if let scratch { swap(&ends, &scratch.paragraphEnds) }
+            for i in 0..<fullLen where shapedNS.character(at: i) == 0x0A { ends.append(i) }
+            if fullLen > 0, ends.last != fullLen - 1 { ends.append(fullLen) }
+            scratch?.paragraphEnds = ends
             var start = 0
             var previousRTL: Bool?
-            while start < fullLen {
-                var end = fullLen
-                for i in start..<fullLen where shapedNS.character(at: i) == 0x0A {
-                    end = i
-                    break
-                }
+            for end in ends {
                 let paragraph = shapedNS.substring(with: NSRange(location: start, length: end - start))
                 let next = end < fullLen ? end + 1 : fullLen
                 if let rtl = Self.paragraphIsRTL(paragraph, style: style, previous: &previousRTL) {
@@ -7363,10 +10345,13 @@ public final class TextSystem: @unchecked Sendable {
         // proportional text holding code (`mono_style` turns the strut cut off).
         let cutsCodePadding = !style.family.isMonospace && (spans?.contains(where: { $0.monospace }) ?? false)
         let hasTabs = shapedText.contains("\t")
-        var spanTabInfo: [(u16Range: Range<Int>, spacePx: CGFloat, isMonospace: Bool)] = []
-        if let spans {
+        var spanTabInfo: [TextShapeScratch.Tab] = []
+        if let scratch { swap(&spanTabInfo, &scratch.tabs) }
+        defer { scratch?.tabs = spanTabInfo }
+        let spanRanges = TextShapeScratch.index(spans, scratch: scratch)
+        if !spanRanges.isEmpty {
             var authU16Cursor = 0
-            for span in spans {
+            for (_, span) in spanRanges {
                 let u16Count = span.text.utf16.count
                 guard u16Count > 0 else { continue }
                 let sLo = markerMap.shapedU16ForSpanBoundary(authU16Cursor, isEnd: false)
@@ -7378,16 +10363,25 @@ public final class TextSystem: @unchecked Sendable {
                         var subStyle = style
                         if let w = span.weight { subStyle.weight = w }
                         if span.italic { subStyle.italic = true }
-                        if span.monospace { subStyle.family = .monospace }
+                        if span.monospace {
+                            if !style.family.isMonospace { subStyle.features = "" }
+                            subStyle.family = .monospace
+                        }
                         if let sz = span.size { subStyle.size = sz }
-                        let subFont = resolveCTFont(style: subStyle, pixelScale: scale)
+                        let hidden = subStyle.size <= 0
+                        let subFont = hidden ? baseFont : resolveCTFont(style: subStyle, pixelScale: scale)
                         CFAttributedStringSetAttribute(attrStr, range, kCTFontAttributeName, subFont)
-                        let isCodePadding = cutsCodePadding
-                            && !span.monospace
-                            && (span.size.map { $0 < style.size } ?? false)
-                            && !span.text.isEmpty
-                            && span.text.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
-                        if (span.monospace || span.size != nil) && !isCodePadding {
+                        let spacing = coreTextSpacingPx(for: subStyle, base: style, scale: scale, tracked: tracked)
+                        if spacing != baseSpacing {
+                            CFAttributedStringSetAttribute(attrStr, range, kCTKernAttributeName, CGFloat(spacing) as CFNumber)
+                            hasSpacing = true
+                        }
+                        if hidden {
+                            let delegate = Self.makeWidthDelegate(widthPx: 0, ascentPx: 0, descentPx: 0)
+                            CFAttributedStringSetAttribute(attrStr, range, kCTRunDelegateAttributeName, delegate)
+                        }
+                        let isCodePadding = cutsCodePadding && InlineCodeBox.isPadding(span, in: style)
+                        if !hidden && (span.monospace || span.size != nil) && !isCodePadding {
                             spanBoxes.append(InlineSpanBox(
                                 u16Range: sLo..<sHi,
                                 ascentPx: Float(CTFontGetAscent(subFont)),
@@ -7398,7 +10392,7 @@ public final class TextSystem: @unchecked Sendable {
                         if hasTabs {
                             spanTabInfo.append((
                                 u16Range: sLo..<sHi,
-                                spacePx: Self.spaceAdvancePx(font: subFont, letterSpacingPx: style.letterSpacing * scale),
+                                spacePx: hidden ? 0 : Self.spaceAdvancePx(font: subFont, letterSpacingPx: spacing),
                                 isMonospace: span.monospace
                             ))
                         }
@@ -7418,7 +10412,23 @@ public final class TextSystem: @unchecked Sendable {
                 authU16Cursor += u16Count
             }
         }
-        applySpanStylesAndScriptFallbacks(attrStr, authText: authText, spans: spans, style: style, scale: scale, markerMap: markerMap)
+        applySpanStylesAndScriptFallbacks(attrStr, authText: authText, spans: spans, style: style, scale: scale,
+                                         markerMap: markerMap, languages: languages,
+                                         tracked: tracked, hasSpacing: &hasSpacing, spanRanges: spanRanges,
+                                         scratch: scratch)
+
+        // A bidi or other standalone formatting control stays invisible under tracking.
+        if hasSpacing {
+            var u16 = 0
+            for scalar in shapedText.unicodeScalars {
+                let length = scalar.utf16.count
+                if RunTypography.isFormatControl(scalar) {
+                    CFAttributedStringSetAttribute(attrStr, CFRangeMake(u16, length), kCTKernAttributeName,
+                                                   CGFloat(0) as CFNumber)
+                }
+                u16 += length
+            }
+        }
 
         // Install CTRunDelegate width reservations on pill/icon placeholder scalars.
         var pillMarkerU16 = Set<Int>()
@@ -7502,29 +10512,30 @@ public final class TextSystem: @unchecked Sendable {
 
         // Install CTRunDelegate tab width reservations preserving 1:1 string indices (`text/tests.rs:89`).
         if hasTabs {
-            let baseSpacePx = Self.spaceAdvancePx(font: baseFont, letterSpacingPx: style.letterSpacing * scale)
-            var u16Pos = 0
+            let baseSpacePx = Self.spaceAdvancePx(font: baseFont, letterSpacingPx: baseSpacing)
+            let typography = RunTypography(text: authText, spans: spans, style: style, tracked: tracked)
+            var u16Pos = 0, authByte = 0
             var monoCol = 0
-            var inMonoSpan = false
-            for scalar in shapedText.unicodeScalars {
+            for cluster in shapedText {
                 let activeSpan = spanTabInfo.first(where: { $0.u16Range.contains(u16Pos) })
-                let isMono = (style.family.isMonospace) || (activeSpan?.isMonospace == true)
-                if !style.family.isMonospace {
-                    if !isMono {
-                        inMonoSpan = false
-                        monoCol = 0
-                    } else if !inMonoSpan {
-                        inMonoSpan = true
-                        monoCol = 0
-                    }
-                }
-                if scalar.value == 0x0A {
+                let family = typography.at(authByte)?.spanFamily
+                let isMono = family?.isMono ?? (style.family.isMonospace || activeSpan?.isMonospace == true)
+                if !isMono { monoCol = 0 }
+                if cluster.isNewline {
                     monoCol = 0
-                } else if scalar.value == 0x09 {
-                    let spacePx = activeSpan?.spacePx ?? baseSpacePx
+                } else if cluster == "\t" {
+                    var spacePx = activeSpan?.spacePx ?? baseSpacePx
+                    if let family {
+                        var sub = style
+                        sub.family = family.fontFamily
+                        let font = resolveCTFont(style: sub, pixelScale: scale)
+                        let spacing = coreTextSpacingPx(for: sub, base: style, scale: scale, tracked: tracked,
+                            override: typography.at(authByte)?.spanLetterSpacing)
+                        spacePx = Self.spaceAdvancePx(font: font, letterSpacingPx: spacing)
+                    }
                     let tabWidthPx: CGFloat
                     if isMono {
-                        let cols = 4 - (monoCol % 4)
+                        let cols = style.monoTabColumns - (monoCol % style.monoTabColumns)
                         tabWidthPx = CGFloat(cols) * spacePx
                         monoCol += cols
                     } else {
@@ -7539,11 +10550,14 @@ public final class TextSystem: @unchecked Sendable {
                     CFAttributedStringReplaceString(attrStr, tabRange, "\u{FFFC}" as CFString)
                     CFAttributedStringSetAttribute(attrStr, tabRange, kCTRunDelegateAttributeName, tabDelegate)
                 } else if isMono && !pillMarkerU16.contains(u16Pos) {
-                    monoCol += 1
+                    monoCol += MonoCells.tabColumns(cluster)
                 }
-                u16Pos += scalar.utf16.count
+                if !pillMarkerU16.contains(u16Pos) { authByte += cluster.utf8.count }
+                u16Pos += cluster.utf16.count
             }
         }
+        CoreTextCellLayout.apply(attrStr, text: authText, spans: spans, style: style, scale: scale,
+                                 markers: markerMap, system: self)
 
         // A keyed no-wrap layout retains its break policy. Its one visual line can be shaped
         // directly, including fallback fonts, bidi, clusters, tabs and inline delegates. The
@@ -7632,6 +10646,7 @@ public final class TextSystem: @unchecked Sendable {
         var authUTF8Cursor = 0
         let authNS = authText as NSString
         var previousLineParaRTL: Bool? = nil
+        let totalFit = TotalFit.eligible(authText, style: style)
 
         func authoredSlice(fromAuthU16 a0: Int, toAuthU16 a1: Int) -> String {
             guard a1 > a0, a1 <= authNS.length else { return "" }
@@ -7655,7 +10670,10 @@ public final class TextSystem: @unchecked Sendable {
             }
             let insets = style.blockInsetsPx(at: paragraph, scale: scale, rtl: paraIsRTL)
             let availableWidthPx = maxWidth.map { max(1, $0 * scale - insets.x - insets.y) }
-            let effectiveWrapWidthPx = style.wrap == .wrap ? availableWidthPx.map { CGFloat($0) } : nil
+            let lineRule = style.layoutOfLine(paragraph)
+            let effectiveWrapWidthPx = style.wrap == .wrap && !lineRule.nowrap ? availableWidthPx.map { CGFloat($0) } : nil
+            let continuationDelta = style.lineIndentPx(paragraph, continuation: true, scale: scale)
+                - style.lineIndentPx(paragraph, continuation: false, scale: scale)
             // Continuation-line hanging indent (`indent::resolve_hanging`, `c49e2103e`): measured once
             // the paragraph wraps, then every line after its first is indented by it.
             var paraHangPx: Float? = nil
@@ -7702,20 +10720,37 @@ public final class TextSystem: @unchecked Sendable {
                     var cursor = u16Start
                     var out: [(ctLine: CTLine, segStart: Int, count: Int, isParaLast: Bool, wPx: Float, twPx: Float, fittingWidthPx: Float, emergency: Bool)] = []
                     var lineIdxInPara = 0
+                    var fitted: [TotalFit.Fragment]?
+                    if totalFit, !lineRule.nowrap, let availableWidthPx {
+                        let paragraph = shapedNS.substring(with: NSRange(location: cursor, length: hardEnd - cursor))
+                        let all = CTTypesetterCreateLine(typesetter, CFRangeMake(cursor, hardEnd - cursor))
+                        let hang = style.hangingIndent.isNone ? 0 : continuationHangPx(typesetter)
+                        let rest = max(1, availableWidthPx - continuationDelta - hang)
+                        fitted = TotalFit.lines(paragraph, width: availableWidthPx, continuationWidth: rest,
+                                                style: style, rtl: paraIsRTL, base: cursor, utf16: true,
+                                                protected: noWrapU16, documentEligible: totalFit) { _, lo, hi in
+                            Float(CTLineGetOffsetForStringIndex(all, hi, nil) - CTLineGetOffsetForStringIndex(all, lo, nil))
+                        }
+                    }
                     while cursor < hardEnd {
                         var count: CFIndex
                         var emergency = false
                         var hangingStart: Int?
-                        let hangPx: Float = (lineIdxInPara > 0 && effectiveWrapWidthPx != nil && !style.hangingIndent.isNone) ? continuationHangPx(typesetter) : 0
-                        if let wrapW = effectiveWrapWidthPx {
-                            let targetW = lineCaps?[lineIdxInPara] ?? (hangPx > 0 ? max(1, wrapW - CGFloat(hangPx)) : wrapW)
-                            let suggested: CFIndex
-                            if style.wrapAnywhere {
-                                suggested = CTTypesetterSuggestLineBreak(typesetter, cursor, Double(targetW))
-                            } else {
-                                let raw = CTTypesetterSuggestLineBreak(typesetter, cursor, Double(targetW))
-                                suggested = Self.keepUnbrokenWordIntact(raw, segStart: cursor, hardEnd: hardEnd, in: shapedNS)
-                            }
+                        let extraHang = (lineIdxInPara > 0 && !style.hangingIndent.isNone) ? continuationHangPx(typesetter) : 0
+                        let hangPx: Float = lineIdxInPara > 0 ? continuationDelta + extraHang : 0
+                        let lineBoxWidth = max(1, (maxWidth ?? 0) * scale - insets.x - insets.y - hangPx)
+                        let fitLine = fitted?[lineIdxInPara]
+                        if let fitLine {
+                            count = fitLine.end - cursor
+                        } else if let wrapW = effectiveWrapWidthPx {
+                            let targetW = lineCaps?[lineIdxInPara] ?? (hangPx != 0 ? CGFloat(lineBoxWidth) : wrapW)
+                            let raw = CTTypesetterSuggestLineBreak(typesetter, cursor, Double(targetW))
+                            let adjusted = cursor + raw >= hardEnd ? raw : PrettyLineBreaker.adjustedBreak(
+                                shapedNS, paragraphStart: u16Start, cursor: cursor, hardEnd: hardEnd,
+                                suggested: raw, fitting: CTTypesetterSuggestClusterBreak(typesetter, cursor, Double(targetW)),
+                                protected: noWrapU16)
+                            let suggested = style.wrapAnywhere ? adjusted :
+                                Self.keepUnbrokenWordIntact(adjusted, segStart: cursor, hardEnd: hardEnd, in: shapedNS)
                             count = min(max(1, suggested), hardEnd - cursor)
                             if style.wrapAnywhere {
                                 let endIdx = cursor + count
@@ -7766,12 +10801,28 @@ public final class TextSystem: @unchecked Sendable {
                                 for idx in pLo..<preparedPills.count {
                                     let vp = preparedPills[idx]
                                     let fullLo = vp.leadShapedU16
-                                    if fullLo >= tentativeEnd { break }
+                                    if fullLo > tentativeEnd { break }
                                     let fullHi = (vp.trailShapedU16 ?? max(vp.labelShapedU16Hi - 1, vp.leadShapedU16)) + 1
-                                    if tentativeEnd > fullLo && tentativeEnd < fullHi && fullLo > cursor {
-                                        count = fullLo - cursor
-                                        break
+                                    guard tentativeEnd < fullHi, fullLo >= cursor else { continue }
+                                    var label = vp.labelShapedU16Lo
+                                    while label < vp.labelShapedU16Hi, let scalar = UnicodeScalar(shapedNS.character(at: label)),
+                                          scalar.properties.isDefaultIgnorableCodePoint {
+                                        label += 1
                                     }
+                                    if tentativeEnd > label && vp.pill.isBare { continue }
+                                    var lead = fullLo
+                                    while lead > cursor {
+                                        let c = shapedNS.character(at: lead - 1)
+                                        if c == 0xfffc || UnicodeScalar(c)?.properties.isWhitespace == true { break }
+                                        lead -= 1
+                                    }
+                                    if lead > cursor {
+                                        count = lead - cursor
+                                    } else if tentativeEnd <= label, label < hardEnd {
+                                        let first = shapedNS.rangeOfComposedCharacterSequence(at: label)
+                                        count = min(hardEnd, NSMaxRange(first)) - cursor
+                                    }
+                                    break
                                 }
                             }
                             // Suppress every soft and emergency line break strictly inside any noWrapRange (`27807fd84`).
@@ -7798,6 +10849,9 @@ public final class TextSystem: @unchecked Sendable {
                                     let next = shapedNS.character(at: pos)
                                     if (0xD800...0xDBFF).contains(prev) && (0xDC00...0xDFFF).contains(next) { return false }
                                     if isBreakSpace(next) { return false }
+                                    if let forced = PrettyLineBreaker.pairBreak(shapedNS, at: pos, start: u16Start) {
+                                        return forced
+                                    }
                                     return isBreakAfterChar(prev) || isCJKOrObject(prev) || isCJKOrObject(next)
                                 }
                                 var b = cursor + count
@@ -7879,7 +10933,7 @@ public final class TextSystem: @unchecked Sendable {
                                 }
                                 anyTruncated = true
                             }
-                        } else if style.align == .justified && !isParaLast && style.wrap == .wrap, let availableWidthPx {
+                        } else if style.align == .justified && (!isParaLast || (fitLine?.spacing ?? 0) < 0) && style.wrap == .wrap, availableWidthPx != nil {
                             var trimmed = count
                             while trimmed > 1 {
                                 let ch = shapedNS.character(at: cursor + trimmed - 1)
@@ -7890,7 +10944,7 @@ public final class TextSystem: @unchecked Sendable {
                                 }
                             }
                             let baseLine = trimmed < count ? CTTypesetterCreateLine(typesetter, CFRangeMake(cursor, trimmed)) : ctLine
-                            let targetWPx = Double(max(1, availableWidthPx - hangPx))
+                            let targetWPx = Double(fitLine?.setWidth ?? lineBoxWidth)
                             if let jLine = CTLineCreateJustifiedLine(baseLine, 1.0, targetWPx) {
                                 ctLine = jLine
                             }
@@ -7917,7 +10971,7 @@ public final class TextSystem: @unchecked Sendable {
                 // `#933`: pills and `wrapAnywhere` text wrap prettily too (`line_break::break_new`
                 // breaks once with the pills' adjustments, scores, then breaks again with the caps
                 // first and the pills' adjustments after them).
-                if pretty, style.paragraphBlocks.isEmpty, style.hangingIndent.isNone,
+                if pretty, style.paragraphBlocks.allSatisfy({ $0 == .paragraph }), style.lineLayouts.isEmpty,
                    let wrapW = effectiveWrapWidthPx,
                    style.wrap == .wrap,
                    style.align != .justified,
@@ -7940,12 +10994,14 @@ public final class TextSystem: @unchecked Sendable {
                             isEmergency: entry.emergency
                         )
                     }
+                    let first = style.lineIndentPx(paragraph, continuation: false, scale: scale)
                     if let caps = PrettyLineBreaker.prettyLineCaps(
                         lines: greedyInfos,
                         in: shapedNS,
                         fontSizePt: style.size,
                         scale: scale,
-                        maxWidthPx: Float(wrapW),
+                        maxWidthPx: Float(wrapW) + first,
+                        firstIndentPx: first, continuationIndentPx: first + continuationDelta + (paraHangPx ?? 0),
                         boxU16: pillBoxU16,
                         noWrapU16: noWrapU16
                     ) {
@@ -7961,8 +11017,8 @@ public final class TextSystem: @unchecked Sendable {
                     let a1 = markerMap.authU16(forShapedU16: entry.segStart + entry.count)
                     let sub = authoredSlice(fromAuthU16: a0, toAuthU16: a1)
                     // A hanging continuation line starts inside its inline-start edge (`c49e2103e`).
-                    let hang = lineInPara > 0 ? (paraHangPx ?? 0) : 0
-                    let lineInsets = hang > 0 ? (paraIsRTL ? SIMD2(insets.x, insets.y + hang) : SIMD2(insets.x + hang, insets.y)) : insets
+                    let hang = lineInPara > 0 ? continuationDelta + (paraHangPx ?? 0) : 0
+                    let lineInsets = hang != 0 ? (paraIsRTL ? SIMD2(insets.x, insets.y + hang) : SIMD2(insets.x + hang, insets.y)) : insets
                     visualLines.append(VisualLine(
                         ctLine: entry.ctLine,
                         authUTF8Start: authUTF8Cursor,
@@ -8027,7 +11083,43 @@ public final class TextSystem: @unchecked Sendable {
         var grownLineHeightsPx: [Float] = []
         var grownExtraPx: Float = 0
         let strutParleyOverPx = InlineCodeBox.quantizedBox(ascentPx: ascentPx, descentPx: descentPx, lineHeightPx: lhPx).over
-        if !spanBoxes.isEmpty {
+        let typography = RunTypography(text: authText, spans: nil, style: style)
+        let byteAtUTF16 = emitGlyphs || typography.adjustsHeight ? authoredByteOffsets(prepared) : []
+        var runBaselines: [RunBaseline] = []
+        if typography.adjustsHeight {
+            func authoredByte(_ index: Int) -> Int {
+                let u16 = max(0, markerMap.authU16(forShapedU16: index))
+                return byteAtUTF16.isEmpty ? min(u16, authText.utf8.count) : byteAtUTF16[min(u16, byteAtUTF16.count - 1)]
+            }
+            for item in visualLines {
+                var metrics = LineTypography(style: style, scale: scale)
+                for run in CTLineGetGlyphRuns(item.ctLine) as? [CTRun] ?? [] {
+                    let r = CTRunGetStringRange(run)
+                    let lo = max(item.u16Start, r.location + item.strIndexBase)
+                    let hi = min(item.u16End, r.location + r.length + item.strIndexBase)
+                    guard hi > lo else { continue }
+                    let attrs = CTRunGetAttributes(run) as NSDictionary
+                    guard attrs[kCTRunDelegateAttributeName] == nil,
+                          let rawFont = attrs[kCTFontAttributeName] else { continue }
+                    let font = rawFont as! CTFont
+                    let from = authoredByte(lo), to = authoredByte(hi)
+                    guard from < to else { continue }
+                    let box = spanBoxes.first { $0.u16Range.contains(lo) }
+                    metrics.add(range: from..<to,
+                        ascent: Float(CTFontGetAscent(font)), descent: Float(CTFontGetDescent(font)),
+                        relativePx: box?.lineHeightPx, overrides: typography)
+                }
+                let placement = metrics.place(strutOver: strutParleyOverPx)
+                lineGrowthPx.append(placement.growth)
+                runBaselines.append(contentsOf: placement.baselines)
+            }
+            if lineGrowthPx.contains(where: { $0.over != 0 || $0.under != 0 }) {
+                let boxes = InlineCodeBox.lineBoxes(growth: lineGrowthPx, lineHeightPx: lhPx)
+                grownBoxes = boxes.lines
+                grownExtraPx = boxes.heightPx - Float(visualLines.count) * lhPx
+                grownLineHeightsPx = boxes.lines.map { $0.heightPx }
+            }
+        } else if !spanBoxes.isEmpty {
             var anyGrown = false
             lineGrowthPx.reserveCapacity(visualLines.count)
             for item in visualLines {
@@ -8050,6 +11142,25 @@ public final class TextSystem: @unchecked Sendable {
                 lineGrowthPx = []
             }
         }
+        if !visualLines.isEmpty, preparedPills.contains(where: { $0.pill.inlineImage != nil }) {
+            if lineGrowthPx.isEmpty {
+                lineGrowthPx = Array(repeating: (over: 0, under: 0), count: visualLines.count)
+            }
+            for prepared in preparedPills {
+                guard let image = prepared.pill.inlineImage else { continue }
+                let at = prepared.labelShapedU16Lo
+                let i = partitionPoint(visualLines) { $0.u16End <= at }
+                guard i < visualLines.count && visualLines[i].u16Start <= at else { continue }
+                InlineIconLayout.includeInlineHeight(image, scale: scale, baselinePx: strutParleyOverPx,
+                    lineHeightPx: lhPx, growth: &lineGrowthPx[i])
+            }
+            if lineGrowthPx.contains(where: { $0.over > 0 || $0.under > 0 }) {
+                let boxes = InlineCodeBox.lineBoxes(growth: lineGrowthPx, lineHeightPx: lhPx)
+                grownBoxes = boxes.lines
+                grownExtraPx = boxes.heightPx - Float(visualLines.count) * lhPx
+                grownLineHeightsPx = boxes.lines.map { $0.heightPx }
+            }
+        }
         // `Block.code` outer spacing and inner vertical padding (`paragraphs/layout.rs` `code_vgap`,
         // `19d4ccfee`): the lines of each code run move down past the gap before it.
         let codeGapPx = style.codeVerticalGapPx(scale: scale)
@@ -8064,7 +11175,19 @@ public final class TextSystem: @unchecked Sendable {
 
         // CoreText clusters use UTF-16 indices in the string containing pill markers.
         // Carry authored bytes to paint so bidi runs and ligatures take their mark's ink.
-        let byteAtUTF16 = emitGlyphs ? authoredByteOffsets(prepared) : []
+        let baselineU16: [RunBaseline]
+        if runBaselines.isEmpty || decoratedRanges.isEmpty {
+            baselineU16 = []
+        } else {
+            let keys = Array(Set(runBaselines.flatMap { [$0.range.lowerBound, $0.range.upperBound] })).sorted()
+            let offsets = ShapeStyles.utf16Offsets(of: keys, in: authText)
+            baselineU16 = runBaselines.compactMap { run -> RunBaseline? in
+                guard let start = offsets[run.range.lowerBound], let end = offsets[run.range.upperBound] else { return nil }
+                let lo = markerMap.shapedU16ForSpanBoundary(start, isEnd: false)
+                let hi = markerMap.shapedU16ForSpanBoundary(end, isEnd: true)
+                return lo < hi ? RunBaseline(range: lo..<hi, deltaPx: run.deltaPx) : nil
+            }
+        }
         var glyphsOut: [PositionedGlyph] = []
         var underlinesOut: [SIMD4<Float>] = []
         var underlineColorsOut: [Color?] = []
@@ -8147,13 +11270,30 @@ public final class TextSystem: @unchecked Sendable {
                 // font's content area, other spans balance on the cap height, whole device px;
                 // touching runs with one background merge into a rect as tall as the widest run.
                 if decoratedRanges.contains(where: { $0.background != nil }) {
-                    var pieces: [(x0: Float, padPx: Float, run: InlineCodeBox.RunBackground)] = []
+                    var pieces: [(x0: Float, x1: Float, baseline: Float, run: InlineCodeBox.RunBackground)] = []
+                    var edges: [TextEdgeRun]?
                     let lineRuns = CTLineGetGlyphRuns(item.ctLine) as? [CTRun] ?? []
                     for dec in decoratedRanges {
                         guard let bg = dec.background else { continue }
                         let lo = max(item.u16Start, dec.u16Range.lowerBound)
                         let hi = min(item.u16End, dec.u16Range.upperBound)
                         guard hi > lo else { continue }
+                        let pads = WrappedTextEdges.pads(dec.pad * scale, for: dec.u16Range,
+                                                        line: item.u16Start..<item.u16End, rtl: item.isRTL) {
+                            if let edges { return edges }
+                            let runs = lineRuns.compactMap { run -> TextEdgeRun? in
+                                guard CTRunGetGlyphCount(run) > 0 else { return nil }
+                                let r = CTRunGetStringRange(run)
+                                let start = item.strIndexBase + r.location
+                                var position = CGPoint.zero
+                                CTRunGetPositions(run, CFRangeMake(0, 1), &position)
+                                let width = Float(CTRunGetTypographicBounds(run, CFRangeMake(0, 0), nil, nil, nil))
+                                return TextEdgeRun(range: start..<(start + r.length), left: Float(position.x),
+                                    right: Float(position.x) + width, rtl: CTRunGetStatus(run).contains(.rightToLeft))
+                            }
+                            edges = runs
+                            return runs
+                        }
                         for run in lineRuns {
                             let r = CTRunGetStringRange(run)
                             let rLo = max(lo, r.location + item.strIndexBase)
@@ -8162,36 +11302,38 @@ public final class TextSystem: @unchecked Sendable {
                             let attrs = CTRunGetAttributes(run) as NSDictionary
                             guard let rf = attrs[kCTFontAttributeName] else { continue }
                             let runFont = rf as! CTFont
-                            let a = Float(CTLineGetOffsetForStringIndex(item.ctLine, rLo - item.strIndexBase, nil))
-                            let b = Float(CTLineGetOffsetForStringIndex(item.ctLine, rHi - item.strIndexBase, nil))
-                            let x0 = alignOffsetPx + min(a, b)
-                            let w = abs(b - a)
-                            guard w * invS > 0.01 else { continue }
-                            let capPx = Float(CTFontGetCapHeight(runFont))
-                            let v = InlineCodeBox.backgroundVertical(
-                                baselinePx: baselineYPx,
-                                mono: dec.monospace,
-                                ascentPx: Float(CTFontGetAscent(runFont)),
-                                descentPx: Float(CTFontGetDescent(runFont)),
-                                capHeightPx: capPx > 0 ? capPx : nil,
-                                fontSizePx: Float(CTFontGetSize(runFont))
-                            )
-                            let padPx = dec.pad * scale
-                            let l = (x0 - padPx).rounded()
-                            let rr = (x0 + w + padPx).rounded()
-                            pieces.append((x0, padPx, InlineCodeBox.RunBackground(
-                                rect: SIMD4<Float>(l, v.top, rr - l, v.bottom - v.top),
-                                color: bg
-                            )))
+                            for part in RunBaseline.fragments(rLo..<rHi, in: baselineU16) {
+                                let rLo = part.range.lowerBound, rHi = part.range.upperBound
+                                let baselineYPx = baselineYPx + part.deltaPx
+                                let a = Float(CTLineGetOffsetForStringIndex(item.ctLine, rLo - item.strIndexBase, nil))
+                                let b = Float(CTLineGetOffsetForStringIndex(item.ctLine, rHi - item.strIndexBase, nil))
+                                let x0 = alignOffsetPx + min(a, b)
+                                let w = abs(b - a)
+                                guard w * invS > 0.01 else { continue }
+                                let capPx = Float(CTFontGetCapHeight(runFont))
+                                let v = InlineCodeBox.backgroundVertical(
+                                    baselinePx: baselineYPx,
+                                    mono: dec.monospace,
+                                    ascentPx: Float(CTFontGetAscent(runFont)),
+                                    descentPx: Float(CTFontGetDescent(runFont)),
+                                    capHeightPx: capPx > 0 ? capPx : nil,
+                                    fontSizePx: Float(CTFontGetSize(runFont))
+                                )
+                                let l = (x0 - pads.x).rounded()
+                                let rr = (x0 + w + pads.y).rounded()
+                                pieces.append((x0, x0 + w, baselineYPx, InlineCodeBox.RunBackground(
+                                    rect: SIMD4<Float>(l, v.top, rr - l, v.bottom - v.top),
+                                    color: bg
+                                )))
+                            }
                         }
                     }
                     pieces.sort { $0.x0 < $1.x0 }
-                    var merged: [InlineCodeBox.RunBackground] = []
-                    var lastBg: Int? = nil
+                    var merged = InlineCodeBox.BackgroundLine()
                     for p in pieces {
-                        InlineCodeBox.appendMerging(p.run, pad: p.padPx, into: &merged, last: &lastBg)
+                        merged.append(p.run, start: p.x0, end: p.x1, baseline: p.baseline)
                     }
-                    for m in merged {
+                    for m in merged.boxes {
                         rawBackgroundsOut.append((m.rect * invS, m.color))
                     }
                 }
@@ -8200,23 +11342,27 @@ public final class TextSystem: @unchecked Sendable {
                     let lo = max(item.u16Start, dec.u16Range.lowerBound)
                     let hi = min(item.u16End, dec.u16Range.upperBound)
                     guard hi > lo else { continue }
-                    let x0Px = Float(CTLineGetOffsetForStringIndex(item.ctLine, lo - item.strIndexBase, nil))
-                    let x1Px = Float(CTLineGetOffsetForStringIndex(item.ctLine, hi - item.strIndexBase, nil))
-                    let xPt = originXPt + min(x0Px, x1Px) * invS
-                    let wPt = abs(x1Px - x0Px) * invS
-                    guard wPt > 0.01 else { continue }
-                    if dec.underline {
-                        let uy = baselineYPx * invS + max(1.0, style.size * 0.12)
-                        underlinesOut.append(SIMD4<Float>(xPt, uy, wPt, strokeThicknessPt))
-                        underlineColorsOut.append(dec.underlineColor)
-                        // Where its line's glyph runs end (points, alignment in), for `underline_edges`:
-                        // inline boxes (pills, inline icons) don't count (`underline.rs:12-15`).
-                        if lineGlyphEndPx == nil { lineGlyphEndPx = Self.glyphRunsEndPx(item.ctLine) }
-                        underlineLineEnds.append((alignOffsetPx + (lineGlyphEndPx ?? item.widthPx)) * invS)
-                    }
-                    if dec.strikethrough {
-                        let sy = baselineYPx * invS - ascentPt * 0.35
-                        strikethroughsOut.append(SIMD4<Float>(xPt, sy, wPt, strokeThicknessPt))
+                    for part in RunBaseline.fragments(lo..<hi, in: baselineU16) {
+                        let lo = part.range.lowerBound, hi = part.range.upperBound
+                        let baselineYPx = baselineYPx + part.deltaPx
+                        let x0Px = Float(CTLineGetOffsetForStringIndex(item.ctLine, lo - item.strIndexBase, nil))
+                        let x1Px = Float(CTLineGetOffsetForStringIndex(item.ctLine, hi - item.strIndexBase, nil))
+                        let xPt = originXPt + min(x0Px, x1Px) * invS
+                        let wPt = abs(x1Px - x0Px) * invS
+                        guard wPt > 0.01 else { continue }
+                        if dec.underline {
+                            let uy = baselineYPx * invS + max(1.0, style.size * 0.12)
+                            underlinesOut.append(SIMD4<Float>(xPt, uy, wPt, strokeThicknessPt))
+                            underlineColorsOut.append(dec.underlineColor)
+                            // Where its line's glyph runs end (points, alignment in), for `underline_edges`:
+                            // inline boxes (pills, inline icons) don't count (`underline.rs:12-15`).
+                            if lineGlyphEndPx == nil { lineGlyphEndPx = Self.glyphRunsEndPx(item.ctLine) }
+                            underlineLineEnds.append((alignOffsetPx + (lineGlyphEndPx ?? item.widthPx)) * invS)
+                        }
+                        if dec.strikethrough {
+                            let sy = baselineYPx * invS - ascentPt * 0.35
+                            strikethroughsOut.append(SIMD4<Float>(xPt, sy, wPt, strokeThicknessPt))
+                        }
                     }
                 }
             }
@@ -8321,9 +11467,9 @@ public final class TextSystem: @unchecked Sendable {
                         starts.append((pIdx, nil))
                     }
                 }
-                let marginPx = pm.margin * scale
                 for (pIdx, leadBox) in starts {
                     let vp = preparedPills[pIdx]
+                    let marginPx = pm.resolvedMargin(style: vp.pill.style) * scale
                     let trailBox = markerBoxes[(pIdx << 1) | 1]
                     let padPx = pm.resolvedPad(style: vp.pill.style) * scale
                     let label = labelGeometry(vp)
@@ -8348,7 +11494,7 @@ public final class TextSystem: @unchecked Sendable {
                             rect: rectPt,
                             background: vp.pill.style.background,
                             ring: vp.pill.style.ring,
-                            cornerRadius: min(5.0, rectPt.w * 0.5)
+                            cornerRadius: pm.corner(rectPt, vp.pill.style)
                         ))
                         continue
                     }
@@ -8377,28 +11523,32 @@ public final class TextSystem: @unchecked Sendable {
                     let rectPx = SIMD4<Float>(x0Px.rounded(), topPx, max(0, x1Px - x0Px).rounded(), botPx - topPx)
                     let rectPt = rectPx * invS
                     var iconRectPt: SIMD4<Float>? = nil
-                    if vp.pill.icon?.svg != nil {
+                    if vp.pill.needsLeadingIcon {
                         let iconPx = max(1.0, (pm.icon * scale).rounded())
                         let ixPx = (rtlLead ? (rectPx.x + rectPx.z - padPx - iconPx) : (rectPx.x + padPx)).rounded()
                         let iyPx = ((topPx + botPx - iconPx) * 0.5).rounded()
-                        iconRectPt = SIMD4<Float>(ixPx * invS, iyPx * invS, iconPx * invS, iconPx * invS)
+                        let icon = SIMD4<Float>(ixPx * invS, iyPx * invS, iconPx * invS, iconPx * invS)
+                        iconRectPt = icon
+                        if vp.pill.pillPixels != nil || vp.pill.bareImage != nil {
+                            inlineIconsOut.append(.init(pillIndex: vp.pillIndex, pill: vp.pill, rect: icon, cornerRadius: 0))
+                        }
                     }
                     pillChipsOut.append(ShapedText.PillChipQuad(
                         pillIndex: vp.pillIndex,
                         rect: rectPt,
                         background: vp.pill.style.background,
                         ring: vp.pill.style.ring,
-                        cornerRadius: min(5.0, rectPt.w * 0.5),
+                        cornerRadius: pm.corner(rectPt, vp.pill.style),
                         icon: vp.pill.icon?.svg,
                         iconRect: iconRectPt,
                         iconColor: vp.pill.style.color
-                    ))
+                    ).playback(vp.pill))
                 }
             }
 
             if emitGlyphs {
                 emitLineGlyphs(runs, prepared: prepared, markerMap: markerMap, byteAtUTF16: byteAtUTF16,
-                               style: style, alignOffsetPx: alignOffsetPx, baselineYPx: baselineYPx,
+                               runBaselines: runBaselines, style: style, alignOffsetPx: alignOffsetPx, baselineYPx: baselineYPx,
                                glidePx: glidePx, glyphsOut: &glyphsOut, glyphPensOut: &glyphPensOut)
             }
             lineGlyphRanges.append(lineStartGlyphIdx..<glyphsOut.count)
@@ -8440,6 +11590,7 @@ public final class TextSystem: @unchecked Sendable {
         shapedOut.grownLineMetricHeightsPt = grownLineHeightsPx.map { $0 * invS }
         shapedOut.lineIsRTL = visualLines.map(\.isRTL)
         shapedOut.lineBaselinesPx = lineBaselines
+        shapedOut.runBaselines = runBaselines
         shapedOut.underlineLineEndsPt = underlineLineEnds
         shapedOut.spanBoxPaddingWidthPx = prepared.spanBoxPaddingWidthPx
         shapedOut.glyphPens = glyphPensOut.count == glyphsOut.count ? glyphPensOut : []
@@ -8496,7 +11647,7 @@ public final class TextSystem: @unchecked Sendable {
 
     private func emitLineGlyphs(
         _ runs: [CTRun], prepared: TextPreparedShape, markerMap: ShapedText.MarkerMap,
-        byteAtUTF16: [Int], style: TextStyle, alignOffsetPx: Float, baselineYPx: Float,
+        byteAtUTF16: [Int], runBaselines: [RunBaseline], style: TextStyle, alignOffsetPx: Float, baselineYPx: Float,
         glidePx: Vec2, glyphsOut: inout [PositionedGlyph], glyphPensOut: inout [GlyphPen]
     ) {
         let pillMarkerKey = "RunePillMarker" as CFString
@@ -8519,12 +11670,15 @@ public final class TextSystem: @unchecked Sendable {
             let runFont = Unmanaged<CTFont>.fromOpaque(fontValue).takeUnretainedValue()
             let runFontSizePx = Float(CTFontGetSize(runFont))
             let runIsColor = GlyphAtlas.isColorFont(runFont)
+            let shift = CoreTextCellLayout.shiftPx(run)
+            let marks = CoreTextCellLayout.markCorrections(run, font: runFont)
             withRunBuffers(run, count: glyphCount) { glyphs, positions, indices in
                 for i in 0..<glyphCount {
                     let authoredIndex = max(0, markerMap.authU16(forShapedU16: indices[i]))
                     let byte = byteAtUTF16.isEmpty ? authoredIndex : byteAtUTF16[min(authoredIndex, byteAtUTF16.count - 1)]
-                    let gxPx = alignOffsetPx + Float(positions[i].x)
-                    let gyPx = baselineYPx - Float(positions[i].y)
+                    let gxPx = alignOffsetPx + Float(positions[i].x) + shift
+                    let deltaY = RunBaseline.offset(runBaselines, at: byte) - Float(positions[i].y) - (marks?[i] ?? 0)
+                    let gyPx = baselineYPx + deltaY
                     if runIsColor, let colorEntry = glyphAtlas.rasterizeColorGlyph(
                         font: runFont,
                         glyph: glyphs[i],
@@ -8532,7 +11686,7 @@ public final class TextSystem: @unchecked Sendable {
                     ), colorEntry.pixelSize.x > 0 && colorEntry.pixelSize.y > 0 {
                         let quadXPx = roundf(gxPx) + colorEntry.bearingPx.x
                         let quadYPx = roundf(gyPx) + colorEntry.bearingPx.y
-                        glyphPensOut.append(GlyphPen(font: runFont, glyph: glyphs[i], sizePx: runFontSizePx, xPx: gxPx, glideX: 0, binY: 0, smoothing: style.fontSmoothing, isColor: true, yOffsetPx: -Float(positions[i].y)))
+                        glyphPensOut.append(GlyphPen(font: runFont, glyph: glyphs[i], sizePx: runFontSizePx, xPx: gxPx, glideX: 0, binY: 0, smoothing: style.fontSmoothing, isColor: true, yOffsetPx: deltaY))
                         glyphsOut.append(PositionedGlyph(
                             rect: SIMD4<Float>(
                                 quadXPx * invS,
@@ -8547,10 +11701,7 @@ public final class TextSystem: @unchecked Sendable {
                     }
 
                     let pen = TextBoxGeometry.glyphPen(at: gxPx, ppem: runFontSizePx, glide: glidePx.x, smoothing: style.fontSmoothing)
-                    let phases = Float(GlyphAtlas.glidePhases)
-                    let y = gyPx.rounded() * phases + (glidePx.y * phases).rounded()
-                    let quadYPx = floorf(y / phases)
-                    let binYArg = UInt8(y - quadYPx * phases)
+                    let (quadYPx, binYArg) = TextBoxGeometry.glyphPenY(at: gyPx, glide: glidePx.y)
                     if let spanInks {
                         let ink = spanInks.color(at: byte, cursor: &cursor)
                         if ink != previousInk {
@@ -8574,7 +11725,7 @@ public final class TextSystem: @unchecked Sendable {
                     let finalQuadYPx = quadYPx + entry.bearingPx.y
                     glyphPensOut.append(GlyphPen(font: runFont, glyph: glyphs[i], sizePx: runFontSizePx, xPx: gxPx,
                                                  glideX: glidePx.x, binY: binYArg, smoothing: style.fontSmoothing, isColor: false,
-                                                 yOffsetPx: -Float(positions[i].y), phase: pen.phase, bearingX: entry.bearingPx.x,
+                                                 yOffsetPx: deltaY, phase: pen.phase, bearingX: entry.bearingPx.x,
                                                  maskTexels: UInt32(entry.pixelSize.x * entry.pixelSize.y)))
                     var positioned = PositionedGlyph(
                         rect: SIMD4<Float>(
@@ -8603,7 +11754,7 @@ public final class TextSystem: @unchecked Sendable {
         let previous = lock.withLock { measured.windowPaint }
         let matchingWidth = previous?.box.maxWidth == measured.maxWidth
         if let previous, matchingWidth, previous.window == window, previous.glide == glide,
-           glyphAtlas.retainPages(previous.box.desktopPages, since: previous.resets) {
+           glyphAtlas.retainPages(previous.box.desktopPages, since: previous.resets, glyphs: previous.box.shaped.glyphs) {
             return previous.box
         }
         let box = measured.clone()
@@ -8616,16 +11767,16 @@ public final class TextSystem: @unchecked Sendable {
                 box.shaped.backgrounds = prior.backgrounds
             } else {
                 box.shaped = breakLines(prepared: prepared, maxWidth: measured.maxWidth, emitGlyphs: false,
-                                        glidePx: glide, pretty: measured.shapeKey.pretty, emitDecorations: true)
+                                        glidePx: glide, styleOverride: measured.shapeKey.rasterStyle, pretty: measured.shapeKey.pretty, emitDecorations: true)
             }
         }
         let band = window.expanded(for: measured.style, spans: measured.spans, scale: prepared.scale)
         box.shaped = fillMeasuredGlyphs(box.shaped, prepared: prepared, rows: band.lines(in: box.shaped),
                                         glide: glide, resets: resets)
-        box.hasGlyphs = true
+        box.hasGlyphs = !glyphAtlas.missedThisFrame
         box.rasterWindow = window
         box.desktopPages = Set(box.shaped.glyphs.map(\.atlasPage))
-        lock.withLock { measured.windowPaint = (window, glide, resets, box) }
+        if box.hasGlyphs { lock.withLock { measured.windowPaint = (window, glide, resets, box) } }
         return box
     }
 
@@ -8642,7 +11793,7 @@ public final class TextSystem: @unchecked Sendable {
             if let line = rec.ctLine {
                 emitLineGlyphs(CTLineGetGlyphRuns(line) as? [CTRun] ?? [],
                                prepared: prepared, markerMap: layout.markerMap, byteAtUTF16: byteAtUTF16,
-                               style: prepared.style, alignOffsetPx: rec.originX * prepared.scale,
+                               runBaselines: layout.runBaselines, style: prepared.style, alignOffsetPx: rec.originX * prepared.scale,
                                baselineYPx: layout.lineBaselinesPx[row], glidePx: glide,
                                glyphsOut: &glyphs, glyphPensOut: &pens)
             }
@@ -8688,8 +11839,9 @@ public final class TextSystem: @unchecked Sendable {
         if lineIdx < shaped.markerMap.lines.count && !shaped.markerMap.entries.isEmpty {
             let lineMeta = shaped.markerMap.lines[lineIdx]
             let globalAuthU16 = lineMeta.authU16Start + localAuthU16
-            return shaped.markerMap.shapedU16(forAuthU16: globalAuthU16)
+            let mapped = shaped.markerMap.shapedU16(forAuthU16: globalAuthU16)
                 .clamped(to: lineMeta.shapedU16Start...lineMeta.shapedU16End)
+            return CTLineGetStringRange(ctLine).location + mapped - lineMeta.shapedU16Start
         }
         let ctRange = CTLineGetStringRange(ctLine)
         return ctRange.location + localAuthU16
@@ -8726,12 +11878,20 @@ public final class TextSystem: @unchecked Sendable {
             return hitTestUTF8OffsetPortable(in: shaped, localX: localX, localY: localY, pixelScale: pixelScale)
         }
         let scale = pixelScale > 0 ? max(pixelScale, 0.0625) : 1.0
-        let lineIdx = shaped.lineIndex(atLocalY: localY, lineCount: shaped.lineStrings.count)
+        let lineIdx = shaped.lineIndex(atLocalY: localY, lineCount: shaped.lineStrings.count, localX: localX)
         let rec = shaped.lineStrings[lineIdx]
         guard let ctLine = rec.ctLine, !rec.text.isEmpty else {
             return rec.utf8Start
         }
         let relXPx = CGFloat((localX - rec.originX) * scale)
+        let rtl = shaped.forcedDirection.map { $0 == .rtl } ?? shaped.lineIsRTL(at: lineIdx)
+        if shaped.markerMap.entries.isEmpty,
+           rtl || rec.text.unicodeScalars.contains(where: { Direction.ofStrongScalar($0) == .rtl }),
+           let hit = shaped.coreTextVisualCells(on: lineIdx, in: ctLine).mixedPrimaryHit(
+               x: Float(relXPx), baseRTL: rtl
+           ) {
+            return min(hit, shaped.endBeforeNewline(on: lineIdx))
+        }
         let u16Idx = CTLineGetStringIndexForPosition(ctLine, CGPoint(x: relXPx, y: 0))
         if u16Idx == kCFNotFound {
             return rec.utf8Start
@@ -8739,7 +11899,8 @@ public final class TextSystem: @unchecked Sendable {
         let localU16: Int
         if lineIdx < shaped.markerMap.lines.count && !shaped.markerMap.entries.isEmpty {
             let lineMeta = shaped.markerMap.lines[lineIdx]
-            let clampedShaped = u16Idx.clamped(to: lineMeta.shapedU16Start...lineMeta.shapedU16End)
+            let global = lineMeta.shapedU16Start + u16Idx - CTLineGetStringRange(ctLine).location
+            let clampedShaped = global.clamped(to: lineMeta.shapedU16Start...lineMeta.shapedU16End)
             let authU16 = shaped.markerMap.authU16(forShapedU16: clampedShaped)
             localU16 = authU16 - lineMeta.authU16Start
         } else {
@@ -8765,6 +11926,9 @@ public final class TextSystem: @unchecked Sendable {
 
     /// `selectionRects` over lines `lines` of `shaped` only (one paragraph of a by-paragraph field).
     internal func selectionRects(in shaped: ShapedText, lines: Range<Int>, utf8Range: Range<Int>, pixelScale: Float) -> [SIMD4<Float>] {
+        if shaped.custom != nil {
+            return selectionRectsPortable(in: shaped, lines: lines, utf8Range: utf8Range, pixelScale: pixelScale)
+        }
         guard !utf8Range.isEmpty, !shaped.lineStrings.isEmpty else { return [] }
         let scale = pixelScale > 0 ? max(pixelScale, 0.0625) : 1.0
         let invS = 1.0 / scale
@@ -8782,7 +11946,13 @@ public final class TextSystem: @unchecked Sendable {
                 hiIdx = mid
             }
         }
+        var seams = SelectionLineClamp()
         for lineIdx in loIdx..<lines.upperBound {
+            let start = rects.count
+            defer {
+                shaped.columns?.constrainSelection(&rects, from: start, line: lineIdx)
+                seams.append(&rects, from: start, line: lineIdx, shaped: shaped)
+            }
             let rec = shaped.lineStrings[lineIdx]
             let lineStart = rec.utf8Start
             if lineStart >= utf8Range.upperBound { break }
@@ -8842,6 +12012,8 @@ public final class TextSystem: @unchecked Sendable {
                 var positions = Array<CGPoint>(repeating: .zero, count: glyphCount)
                 CTRunGetGlyphs(run, CFRangeMake(0, glyphCount), &glyphs)
                 CTRunGetPositions(run, CFRangeMake(0, glyphCount), &positions)
+                let shift = CoreTextCellLayout.shiftPx(run)
+                let marks = CoreTextCellLayout.markCorrections(run, font: runFont)
 
                 for i in 0..<glyphCount {
                     var g = glyphs[i]
@@ -8851,10 +12023,10 @@ public final class TextSystem: @unchecked Sendable {
                         continue
                     }
 
-                    let gxPx = alignOffsetPx + Float(positions[i].x)
+                    let gxPx = alignOffsetPx + Float(positions[i].x) + shift
                     let floorX = floorf(gxPx)
                     let subX = gxPx - floorX
-                    let gyPx = baselineYPx - Float(positions[i].y)
+                    let gyPx = baselineYPx - Float(positions[i].y) - (marks?[i] ?? 0)
 
                     let minX = Int(floor(bbox.minX)) - 1
                     let maxX = Int(ceil(bbox.maxX + CGFloat(subX))) + 1
@@ -8945,7 +12117,7 @@ public final class TextSystem: @unchecked Sendable {
         pretty: Bool = false,
         rasterWindow: TextRasterWindow? = nil
     ) -> TextLayoutBox {
-        measureRuntimePhase(.text) {
+        measureRuntimePhaseCost(.text) {
             let scale = max(pixelScale, 1.0)
             let authText = text
             let effectiveMaxW = maxWidth
@@ -8976,25 +12148,46 @@ public final class TextSystem: @unchecked Sendable {
             if keep == .cached, glidePx == .zero, !authText.isEmpty {
                 let cached = lock.withLock { () -> TextLayoutBox? in
                     storageKey = layoutStorageKey(for: shapeKey, width: effectiveMaxW)
-                    guard let box = layoutCache[storageKey], Self.widthsMatch(box.maxWidth, effectiveMaxW) else { return nil }
+                    if !emitGlyphs, countAsRebreak, let fitted = reuseMeasuredLine(storageKey, width: effectiveMaxW) {
+                        return fitted
+                    }
+                    guard let box = layoutCache[storageKey], box.matchesDisplayWidth(effectiveMaxW) else { return nil }
                     box.lastUsedCommit = layoutCommitSeq
                     if !emitGlyphs || box.hasGlyphs { return box }
                     upgradeExistingWidth = true
                     return nil
                 }
                 if let cached {
-                    if !emitGlyphs || glyphAtlas.retainPages(cached.desktopPages, since: cached.desktopAtlasResets) {
+                    if !emitGlyphs || glyphAtlas.retainPages(cached.desktopPages, since: cached.desktopAtlasResets, glyphs: cached.shaped.glyphs) {
                         return cached
                     }
                     upgradeExistingWidth = true
                 }
             }
-            var prepared = keep == .cached ? lock.withLock { preparedShapeCache[shapeKey] } : nil
+            var prepared = keep == .cached ? lock.withLock { () -> ShapedText.DesktopParagraph? in
+                if let runs = preparedShapeCache[shapeKey.preparationKey] { return runs }
+                #if canImport(CRuneDesktopText) && !canImport(CoreText)
+                if countAsRebreak, glidePx == .zero {
+                    return layoutCacheIdentity.takeProbe(for: shapeKey)?.shaped.desktopParagraph
+                }
+                #endif
+                return nil
+            } : nil
+            let reusingRuns = prepared != nil
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
-            if prepared == nil, keep == .cached { prepared = intrinsicShapes?.paragraphs[shapeKey] }
+            if prepared == nil, keep == .cached { prepared = intrinsicShapes?.paragraphs[shapeKey.preparationKey] }
             #endif
-            let box = breakPortable(shapeKey, maxWidth: effectiveMaxW, scale: scale, emitGlyphs: emitGlyphs,
-                                    keep: keep, glidePx: glidePx, previousBreak: prepared)
+            // A cached measurement may still need glyph atlas placement. That
+            // pass reuses the same break, so it is not a new shaping sample.
+            let stage = FrameStageEmitter.isTextSampleActive && !authText.isEmpty && !upgradeExistingWidth
+                && (prepared == nil || countAsRebreak) ? FrameStageEmitter.enter(.text) : nil
+            defer { stage?.end() }
+            // Intrinsic width pairs own their shape, but like the display
+            // cache they need the full native rich line for the second break.
+            let retain: TextKeep = keep == .owned && intrinsicShapes != nil ? .cached : keep
+            var box = breakPortable(shapeKey, maxWidth: effectiveMaxW, scale: scale, emitGlyphs: emitGlyphs,
+                                    keep: retain, glidePx: glidePx, previousBreak: prepared)
+            guard !emitGlyphs || box.hasGlyphs else { return box }
             if keep == .cached {
                 #if canImport(CRuneDesktopText) && !canImport(CoreText)
                 let native = box.shaped.desktopParagraph
@@ -9002,7 +12195,7 @@ public final class TextSystem: @unchecked Sendable {
                 if !countAsRebreak, prepared == nil, let native, let intrinsicShapes {
                     // Line fragments belong to the proposed width. The next proposal only needs
                     // the original paragraphs' advances and native font fallback decisions.
-                    intrinsicShapes.paragraphs[shapeKey] = .init(linesByStart: native.linesByStart,
+                    intrinsicShapes.paragraphs[shapeKey.preparationKey] = .init(linesByStart: native.linesByStart,
                                                                  fragments: [], ranges: [])
                 }
                 #endif
@@ -9011,19 +12204,28 @@ public final class TextSystem: @unchecked Sendable {
                 // upgrade the existing measured layout slot so subsequent commits reuse its glyphs.
                 guard glidePx == .zero && !authText.isEmpty && (countAsRebreak || (emitGlyphs && upgradeExistingWidth)) else { return box }
                 lock.withLock {
-                    let priorLayout = layoutCache[storageKey]
+                    let buffer = countAsRebreak && reusingRuns
+                        ? takeBreakBuffer(storageKey, width: effectiveMaxW) : nil
+                    let priorLayout = buffer ?? layoutCache[storageKey]
                     if !countAsRebreak {
-                        guard let priorLayout, Self.widthsMatch(priorLayout.maxWidth, effectiveMaxW) else { return }
+                        guard let priorLayout, priorLayout.matchesDisplayWidth(effectiveMaxW) else { return }
                     }
                     #if canImport(CRuneDesktopText) && !canImport(CoreText)
                     if let native {
-                        preparedShapeCache[shapeKey] = native
-                        if countAsRebreak, let priorLayout, !Self.widthsMatch(priorLayout.maxWidth, effectiveMaxW) {
+                        preparedShapeCache[shapeKey.preparationKey] = native
+                        if countAsRebreak, let priorLayout, !priorLayout.matchesDisplayWidth(effectiveMaxW) {
                             _rebrokenCount += 1
                         }
                     }
                     #endif
-                    if priorLayout == nil { _shapedCount += 1 }
+                    if priorLayout == nil {
+                        if reusingRuns { _rebrokenCount += 1 }
+                        else { _shapedCount += 1 }
+                    }
+                    if let buffer {
+                        buffer.replacePortableBreak(with: box)
+                        box = buffer
+                    }
                     box.lastUsedCommit = layoutCommitSeq
                     box.preparedPass = priorLayout?.preparedPass
                     storeLayout(box, for: storageKey)
@@ -9047,13 +12249,13 @@ public final class TextSystem: @unchecked Sendable {
         result.desktopRestingText = nil
         if !fresh, let previous = lock.withLock({ box.browserPaint }), previous.revision == rasterRevision,
            previous.origin.matches(restingXPx), previous.rgb == rgb, previous.spans == paintSpans,
-           glyphAtlas.retainPages(previous.pages, since: previous.resets) {
+           glyphAtlas.retainPages(previous.pages, since: previous.resets, glyphs: previous.glyphs) {
             previous.decorations?.apply(to: &result)
             result.glyphs = previous.glyphs
             result.lineGlyphRanges = [0..<previous.glyphs.count]
             return result
         }
-        guard let paragraph = measured.desktopParagraph ?? lock.withLock({ preparedShapeCache[key] }),
+        guard let paragraph = measured.desktopParagraph ?? lock.withLock({ preparedShapeCache[key.preparationKey] }),
               let line = paragraph.fragments.first ?? nil,
               let (glyphs, origin) = line.browserLabelGlyphs(record.text, spans: box.spans, inks: box.spanInks, originX: record.originX,
                     baselineY: baseline / box.pixelScale, restingXPx: restingXPx, atlas: glyphAtlas) else { return nil }
@@ -9063,14 +12265,16 @@ public final class TextSystem: @unchecked Sendable {
            spans.contains(where: { $0.underline || $0.strikethrough || $0.background != nil }) {
             let indexed = PortableTextSpans(spans)
             let drawn = BrowserLabelDecorations()
-            line.appendDecorations(spans: indexed.entries, index: indexed.index(at:), originX: record.originX,
+            line.appendDecorations(spans: indexed.entries, index: indexed.index(at:),
+                line: record.utf8Start..<(record.utf8Start + record.text.utf8.count),
+                rtl: result.lineIsRTL(at: 0), originX: record.originX,
                 baselinePx: baseline, style: key.rasterStyle, backgrounds: &drawn.backgrounds,
                 underlines: &drawn.underlines, strikethroughs: &drawn.strikethroughs, underlineEnds: &drawn.underlineEnds)
             drawn.backgrounds = Self.mergeContiguousBackgrounds(drawn.backgrounds)
             drawn.apply(to: &result)
             decorations = drawn
         }
-        if !fresh { lock.withLock { box.browserPaint = (origin, rgb, paintSpans, glyphs, decorations, pages, resets, _rasterRevision) } }
+        if !fresh && !glyphAtlas.missedThisFrame { lock.withLock { box.browserPaint = (origin, rgb, paintSpans, glyphs, decorations, pages, resets, _rasterRevision) } }
         result.glyphs = glyphs
         result.lineGlyphRanges = [0..<glyphs.count]
         return result
@@ -9081,7 +12285,7 @@ public final class TextSystem: @unchecked Sendable {
                                      keep: TextKeep, glidePx: Vec2) -> TextLayoutBox {
         if let cached = lock.withLock({ measured.windowPaint }),
            cached.window == window, cached.glide == glidePx,
-           glyphAtlas.retainPages(cached.box.desktopPages, since: cached.resets) {
+           glyphAtlas.retainPages(cached.box.desktopPages, since: cached.resets, glyphs: cached.box.shaped.glyphs) {
             return cached.box
         }
         let key = measured.shapeKey
@@ -9089,7 +12293,7 @@ public final class TextSystem: @unchecked Sendable {
         let prefetch = window.expanded(for: key.style, spans: key.spans, scale: scale)
         let box: TextLayoutBox
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
-        let prepared = measured.shaped.desktopParagraph ?? lock.withLock { preparedShapeCache[key] }
+        let prepared = measured.shaped.desktopParagraph ?? lock.withLock { preparedShapeCache[key.preparationKey] }
         var native = lock.withLock { measured.desktopRasterLayout }
         if native == nil, let prepared, key.spans == nil, key.pills.isEmpty, key.style.align != .justified {
             native = DesktopRasterLayout(shaped: measured.shaped, paragraph: prepared)
@@ -9112,12 +12316,31 @@ public final class TextSystem: @unchecked Sendable {
         box.rasterWindow = window
         box.desktopPages = Set(box.shaped.glyphs.map(\.atlasPage))
         box.desktopAtlasResets = resets
+        guard !glyphAtlas.missedThisFrame else {
+            box.hasGlyphs = false
+            return box
+        }
         lock.withLock {
             measured.lastUsedCommit = layoutCommitSeq
             measured.windowPaint = (window, glidePx, resets, box)
         }
         return box
     }
+
+    #if canImport(CRuneDesktopText) && !canImport(CoreText)
+    /// Snapshot export needs the cluster map even on a measured label whose
+    /// native lines live only in the shape cache. Never request glyph masks.
+    func snapshotParagraph(text: String, spans: [TextSpan], pills: [PillChip], style: TextStyle,
+                           maxWidth: Float?, scale: Float) -> ShapedText.DesktopParagraph? {
+        let key = TextShapeKey(authText: text, spans: TextSpan.layoutSpans(spans), pills: pills,
+                               style: style, pixelScale: scale, fontEpoch: currentFontEpoch, languageTag: language,
+                               maxWidth: maxWidth, pretty: style.pretty ?? false, defaultSmoothing: smoothing)
+        if let saved = lock.withLock({ preparedShapeCache[key.preparationKey] }) { return saved }
+        return shapePortable(text: text, spans: key.spans, pills: pills, style: key.rasterStyle,
+                             maxWidth: maxWidth, pixelScale: scale, emitGlyphs: false, nativeFonts: true,
+                             pretty: key.pretty, retain: .cached).desktopParagraph
+    }
+    #endif
 
     private func breakPortable(_ key: TextShapeKey, maxWidth: Float?, scale: Float, emitGlyphs: Bool,
                                keep: TextKeep, glidePx: Vec2 = .zero, previousBreak: ShapedText.DesktopParagraph? = nil,
@@ -9126,7 +12349,7 @@ public final class TextSystem: @unchecked Sendable {
         if Self.needsElision(key.style, maxWidth: maxWidth) {
             shaped = shapeImpl(text: key.authText, spans: key.spans, pills: key.pills, style: key.rasterStyle,
                                maxWidth: maxWidth, pixelScale: scale, emitGlyphs: emitGlyphs, glidePx: glidePx,
-                               bypassCache: keep == .secret)
+                               bypassCache: keep != .cached, skipProvider: keep == .secret)
         } else {
             shaped = shapePortable(text: key.authText, spans: key.spans, pills: key.pills, style: key.rasterStyle,
                                    maxWidth: maxWidth, pixelScale: scale, emitGlyphs: emitGlyphs,
@@ -9135,7 +12358,7 @@ public final class TextSystem: @unchecked Sendable {
         }
         let box = TextLayoutBox(shapeKey: key, authText: key.authText, spans: key.spans, pills: key.pills,
                                 style: key.style, pixelScale: scale, maxWidth: maxWidth, shaped: shaped,
-                                hasGlyphs: emitGlyphs, prepared: nil)
+                                hasGlyphs: emitGlyphs && !glyphAtlas.missedThisFrame, prepared: nil)
         if keep != .secret && emitGlyphs {
             box.desktopAtlasResets = glyphAtlas.resets
             box.desktopPages = Set(shaped.glyphs.map(\.atlasPage))
@@ -9143,15 +12366,22 @@ public final class TextSystem: @unchecked Sendable {
         return box
     }
 
-    internal func rebreakOwned(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool) -> TextLayoutBox? {
+    internal func rebreakOwned(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool, style: TextStyle? = nil) -> TextLayoutBox? {
+        rebreakOwned(box, maxWidth: maxWidth, emitGlyphs: emitGlyphs, style: style, countAsRebreak: true)
+    }
+
+    internal func rebreakOwned(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool,
+                               style: TextStyle? = nil, countAsRebreak: Bool) -> TextLayoutBox? {
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         guard box.shaped.desktopParagraph != nil, box.shapeKey.usesSmoothing(smoothing), box.shapeKey.fontEpoch == currentFontEpoch,
               box.shapeKey.languageTag == language else { return nil }
+        var key = box.shapeKey.layoutOnly
+        if let style { key.style = style }
         let next = measureRuntimePhase(.text) {
-            breakPortable(box.shapeKey.layoutOnly, maxWidth: maxWidth, scale: box.pixelScale, emitGlyphs: emitGlyphs,
+            breakPortable(key, maxWidth: maxWidth, scale: box.pixelScale, emitGlyphs: emitGlyphs,
                           keep: .owned, previousBreak: box.shaped.desktopParagraph)
         }
-        lock.withLock { _rebrokenCount += 1 }
+        if countAsRebreak { lock.withLock { _rebrokenCount += 1 } }
         return next.applyingSpanInks(box.spans)
         #else
         return nil
@@ -9193,8 +12423,10 @@ public final class TextSystem: @unchecked Sendable {
         var ink = TextInkAccumulator()
         var top: Float = 0
         for paragraph in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let locale = TextLanguageRegistry.effectiveLanguageTag(for: String(paragraph), chosen: language)
             if let line = DesktopTextLine(text: String(paragraph), start: 0, style: style,
-                families: families(), language: language, scale: scale) {
+                families: families(), language: locale, scale: scale, selection: localFontSelection,
+                scriptFamilies: shapingScriptFamilies(style, locale: locale)) {
                 line.addInk(to: &ink, originYPx: top.rounded())
             }
             top += style.resolvedLineHeight * scale
@@ -9267,7 +12499,7 @@ public final class TextSystem: @unchecked Sendable {
         let key = MeasureKey(
             text: TextUTF8Key(text),
             style: effectiveStyle,
-            maxWidthHalfPt: maxWidth.map { Int(($0 * 2.0).rounded()) } ?? -1,
+            maxWidthBits: maxWidth.map(\.bitPattern),
             scale100: Int((pixelScale * 100.0).rounded()),
             pillsHash: Self.hashPills(pills),
             fontEpoch: currentFontEpoch, pretty: pretty, bitmapFallback: !nativeFonts
@@ -9299,15 +12531,8 @@ public final class TextSystem: @unchecked Sendable {
     private struct PortableTextSpans {
         let entries: [(utf8Range: Range<Int>, span: TextSpan)]
 
-        init(_ spans: [TextSpan]?) {
-            var entries: [(Range<Int>, TextSpan)] = []
-            var start = 0
-            for span in spans ?? [] where !span.text.isEmpty {
-                let end = start + span.text.utf8.count
-                entries.append((start..<end, span))
-                start = end
-            }
-            self.entries = entries
+        init(_ spans: [TextSpan]?, scratch: TextShapeScratch? = nil) {
+            entries = TextShapeScratch.index(spans, scratch: scratch)
         }
 
         func index(at byte: Int) -> Int? {
@@ -9336,10 +12561,45 @@ public final class TextSystem: @unchecked Sendable {
         glidePx: Vec2 = .zero,
         rasterWindow: TextRasterWindow? = nil
     ) -> ShapedText {
+        let cold = previousBreak == nil && !text.isEmpty && nativeFonts
+        let inline = !pills.isEmpty || !style.spanBoxSpacers.isEmpty || !style.noWrapRanges.isEmpty
+        return featureCache.withShapeScratch((cold || inline) && !bypassCache && retain != .secret) {
+            shapePortableResolved(
+                text: text, spans: spans, pills: pills, style: style, maxWidth: maxWidth, pixelScale: pixelScale,
+                emitGlyphs: emitGlyphs, bypassCache: bypassCache, nativeFonts: nativeFonts, pretty: pretty,
+                retain: retain, previousBreak: previousBreak, glidePx: glidePx, rasterWindow: rasterWindow,
+                scratch: $0
+            )
+        }
+    }
+
+    private func shapePortableResolved(
+        text: String,
+        spans: [TextSpan]? = nil,
+        pills: [PillChip] = [],
+        style: TextStyle,
+        maxWidth: Float?,
+        pixelScale: Float,
+        emitGlyphs: Bool = true,
+        bypassCache: Bool = false,
+        nativeFonts: Bool = false,
+        pretty: Bool = false,
+        retain: TextKeep? = nil,
+        previousBreak: ShapedText.DesktopParagraph? = nil,
+        glidePx: Vec2 = .zero,
+        rasterWindow: TextRasterWindow? = nil,
+        scratch: TextShapeScratch?
+    ) -> ShapedText {
         let _ = bypassCache
+        let features = style.features.isEmpty ? ShapingFeatures.empty : featureCache.resolve(style.features)
+        let normalized = features.stripped
+            ? FontFeature.cssList(features.features + [FontFeature("trak", features.tracked ? 1 : 0)])
+            : features.css
+        let style = normalized == style.features ? style : style.features(normalized)
         let scale = pixelScale > 0 ? max(pixelScale, 0.0625) : 1.0
         let invS = 1.0 / scale
         let lineH = style.resolvedLineHeight
+        let codeGapPx = style.codeVerticalGapPx(scale: scale)
         let fullText = spans.map { $0.map(\.text).joined() } ?? text
 
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
@@ -9357,7 +12617,7 @@ public final class TextSystem: @unchecked Sendable {
         func blankStrut() -> DesktopTextLine? {
             guard nativeFonts else { return nil }
             return DesktopTextLine(text: " ", start: 0, style: style, families: families(),
-                                   language: language, scale: scale, faceBoxes: faceBoxes)
+                                   language: language, scale: scale, selection: localFontSelection, faceBoxes: faceBoxes)
         }
         #endif
         if fullText.isEmpty {
@@ -9367,35 +12627,38 @@ public final class TextSystem: @unchecked Sendable {
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
             let strut = blankStrut()
             let newlinePt = (strut?.strutFontHeightPt ?? 0) / 4
-            let baselines = strut.map { [$0.strutBaselinePx] } ?? []
+            let baselines = strut.map { [codeGapPx + $0.strutBaselinePx] } ?? []
             #else
             let newlinePt: Float = 0
             let baselines: [Float] = []
             #endif
-            return ShapedText(
-                size: Vec2(insets.x, emptyH),
+            let codeGapPt = codeGapPx * invS
+            var empty = ShapedText(
+                size: Vec2(max(0, insets.x), emptyH + 2 * codeGapPt),
                 lineCount: 1,
                 lineHeight: lineH,
                 glyphs: [],
                 underlines: [],
                 strikethroughs: [],
                 backgrounds: [],
-                portableLines: [(0, "", 0, originX, [0])],
+                portableLines: [(0, "", codeGapPt, originX, [0])],
                 paragraphNewlinePt: newlinePt,
                 lineAdvancesPx: [(0, 0)],
                 lineBaselinesPx: baselines
             )
+            if codeGapPt > 0 {
+                empty.grownLineTopsPt = [codeGapPt]
+                empty.grownLineHeightsPt = [lineH]
+                empty.grownLineMetricHeightsPt = [lineH]
+            }
+            return empty
         }
         if previousBreak == nil { recordShapeCall() }
 
-        let portableEffectiveLang = TextLanguageRegistry.effectiveLanguageTag(for: fullText, chosen: language)
-        lock.withLock {
-            if !cjkFallbackState.loadedLocales.isEmpty {
-                cjkFallbackState.collectCJKFallbackRequests(in: fullText, locale: portableEffectiveLang)
-            }
-        }
+        let languages = ParagraphLanguages(fullText, chosen: language)
+        lock.withLock { cjkFallbackState.collectCJKFallbackRequests(in: fullText, languages: languages) }
 
-        let indexedSpans = PortableTextSpans(spans)
+        let indexedSpans = PortableTextSpans(spans, scratch: scratch)
         let spanEntries = indexedSpans.entries
 
         let pm = PillMetrics(size: style.size)
@@ -9403,7 +12666,9 @@ public final class TextSystem: @unchecked Sendable {
             guard !pills.isEmpty else { return [] }
             let utf8Len = fullText.utf8.count
             let sorted = pills.enumerated().sorted { $0.element.range.lowerBound < $1.element.range.lowerBound }
-            var out: [(idx: Int, pill: PillChip)] = []
+            var out: [TextShapeScratch.Pill] = []
+            if let scratch { swap(&out, &scratch.pills) }
+            out.reserveCapacity(sorted.count)
             var prevEnd = 0
             for (origIdx, p) in sorted {
                 let s = p.range.lowerBound
@@ -9414,44 +12679,49 @@ public final class TextSystem: @unchecked Sendable {
                 out.append((origIdx, p))
                 prevEnd = e
             }
+            scratch?.pills = out
             return out
         }()
 
-        let pillRanges = validPills.map(\.pill.range)
+        var pillRanges = [Range<Int>]()
+        if let scratch { swap(&pillRanges, &scratch.pillRanges) }
+        pillRanges.append(contentsOf: validPills.lazy.map(\.pill.range))
+        scratch?.pillRanges = pillRanges
         let isolateRanges = style.byParagraphStart == nil ? [] : pillRanges
+        let barePillStarts = Set(validPills.lazy.filter { $0.pill.isBare }.map { $0.pill.range.lowerBound })
         var leadWidths: [Int: Float] = [:], trailWidths: [Int: Float] = [:]
         var portableSpanBoxPadPx: Float = 0
         for (_, pill) in validPills {
-            let leadW: Float
-            if let img = pill.inlineImage {
-                leadW = max(0, img.width)
-            } else if pill.isBare {
-                leadW = (pill.icon?.size ?? 14) + pill.bareGap
-            } else {
-                leadW = pm.lead(icon: pill.icon != nil, style: pill.style)
-            }
-            leadWidths[pill.range.lowerBound, default: 0] += leadW
-            if !pill.isBare && pill.inlineImage == nil {
-                trailWidths[pill.range.upperBound, default: 0] += pm.trail(style: pill.style)
+            let room = pm.spacersPx(for: pill, scale: scale)
+            leadWidths[pill.range.lowerBound, default: 0] += room.lead / scale
+            if room.trail > 0 {
+                trailWidths[pill.range.upperBound, default: 0] += room.trail / scale
             }
         }
         for sb in style.spanBoxSpacers {
-            let lo = min(max(0, Int(sb.start)), fullText.utf8.count)
-            let hi = min(max(lo, Int(sb.end)), fullText.utf8.count)
-            guard lo < hi else { continue }
-            if sb.style.padLeft > 0 {
-                leadWidths[lo, default: 0] += sb.style.padLeft
-                portableSpanBoxPadPx += sb.style.padLeft * scale
+            let lo = min(max(0, Int(clamping: sb.start)), fullText.utf8.count)
+            let hi = min(max(lo, Int(clamping: sb.end)), fullText.utf8.count)
+            guard lo < hi, InlineIconLayout.isUTF8Boundary(lo, in: fullText),
+                  InlineIconLayout.isUTF8Boundary(hi, in: fullText) else { continue }
+            let leftPx = PillMetrics.spacerPx(sb.style.padLeft, scale: scale)
+            let rightPx = PillMetrics.spacerPx(sb.style.padRight, scale: scale)
+            if !sb.style.isOpenStart && leftPx > 0 {
+                leadWidths[lo, default: 0] += leftPx / scale
+                portableSpanBoxPadPx += leftPx
             }
-            if sb.style.padRight > 0 {
-                trailWidths[hi, default: 0] += sb.style.padRight
-                portableSpanBoxPadPx += sb.style.padRight * scale
+            if !sb.style.isOpenEnd && rightPx > 0 {
+                trailWidths[hi, default: 0] += rightPx / scale
+                portableSpanBoxPadPx += rightPx
             }
         }
         for ib in style.inlineBoxSpacers {
             let at = min(max(0, ib.offset), fullText.utf8.count)
             if ib.box.width > 0 {
-                leadWidths[at, default: 0] += ib.box.width
+                if at == fullText.utf8.count {
+                    trailWidths[at, default: 0] += ib.box.width
+                } else {
+                    leadWidths[at, default: 0] += ib.box.width
+                }
             }
         }
         func leadExtra(atUTF8 offset: Int) -> Float { leadWidths.isEmpty ? 0 : (leadWidths[offset] ?? 0) }
@@ -9468,8 +12738,12 @@ public final class TextSystem: @unchecked Sendable {
             indexedSpans.index(at: utf8Offset).map { spanEntries[$0].span }
         }
 
+        let typography = RunTypography(text: fullText, spans: spans, style: style, tracked: features.tracked)
+
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         let nativeFamilies = families()
+        let selection = localFontSelection
+        let scriptFamilies = ParagraphScriptFamilies(languages, system: self, style: style)
         // Foreground, background and decoration ranges paint over the same shaped
         // run. Only font changes and inline metric boxes require grouping graphemes.
         let needsSpanFonts = spanEntries.contains {
@@ -9479,51 +12753,71 @@ public final class TextSystem: @unchecked Sendable {
         }
         let cutsCodePadding = !style.family.isMonospace && spanEntries.contains { $0.span.monospace }
         let hasDecorations = spanEntries.contains { $0.span.background != nil || $0.span.underline || $0.span.strikethrough }
-        let tabs = DesktopTabStops(fullText) { style.family.isMonospace || spanAt(utf8Offset: $0)?.monospace == true }
+        let tabs = DesktopTabStops(fullText, tabColumns: style.monoTabColumns) { byte in
+            if let family = typography.at(byte)?.spanFamily { return family.isMono }
+            return style.family.isMonospace || spanAt(utf8Offset: byte)?.monospace == true
+        }
         var nativeWidths: DesktopTextLine.Cells?
         var paragraphLayouts: [Int: (text: String, line: DesktopTextLine)] = [:]
+        var isolateParagraphs = Set<Int>()
         func desktopLine(_ text: String, start: Int, rtl: Bool? = nil,
-                         stretch: ((Character, Int) -> Float)? = nil) -> DesktopTextLine? {
+                         paragraph: Int? = nil, stretch: ((Character, Int) -> Float)? = nil) -> DesktopTextLine? {
             guard nativeFonts else { return nil }
             var lineStyle = style
             if let rtl { lineStyle.direction = rtl ? .rtl : .ltr }
-            return DesktopTextLine(text: text, start: start, style: lineStyle, families: nativeFamilies, language: language,
-                scale: scale, faceBoxes: faceBoxes, cutsCodePadding: cutsCodePadding, pillRanges: pillRanges, tabs: tabs,
-                span: needsSpanFonts ? spanAt(utf8Offset:) : nil, stretch: stretch, extra: validPills.isEmpty ? nil : { byte, end in
+            return DesktopTextLine(text: text, start: start, style: lineStyle, families: nativeFamilies,
+                language: languages.tag(at: start), scale: scale, selection: selection,
+                scriptFamilies: scriptFamilies.at(start),
+                faceBoxes: faceBoxes, cutsCodePadding: cutsCodePadding, pillRanges: pillRanges, tabs: tabs,
+                typography: typography, span: needsSpanFonts ? spanAt(utf8Offset:) : nil, stretch: stretch, extra: leadWidths.isEmpty && trailWidths.isEmpty ? nil : { byte, end in
                     (leadExtra(atUTF8: byte), trailExtra(endingAtUTF8: end))
-                }, displayContext: displayContext)
+                }, replaced: validPills.isEmpty ? nil : { first, last in
+                    pillContaining(first, last)?.pill.inlineImage != nil
+                }, displayContext: displayContext, isolateOrder: paragraph.flatMap { index in
+                    isolateParagraphs.contains(index) ? paragraphLayouts[index]?.line.cells : nil
+                }, scratch: scratch, systemSmoothing: smoothing)
         }
         #endif
         func charAdvance(_ ch: Character, atUTF8 utf8Offset: Int) -> Float {
             if let (_, pill) = pillContaining(utf8Offset, utf8Offset + ch.utf8.count), pill.inlineImage != nil {
                 return 0
             }
+            let tracking = typography.spacing(utf8Offset, ch, default: style.letterSpacing)
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
             if let cell = nativeWidths?[utf8Offset], cell.character == ch {
-                return cell.advance + style.letterSpacing
+                return cell.advance + tracking
             }
             if nativeFonts, let replacement = desktopLine(String(ch), start: utf8Offset)?.cells[utf8Offset] {
-                return replacement.advance + style.letterSpacing
+                return replacement.advance + tracking
             }
             #endif
             let match = spanAt(utf8Offset: utf8Offset)
-            let isMono = match?.monospace == true || style.family.isMonospace
+            let isMono = typography.at(utf8Offset)?.spanFamily?.isMono
+                ?? (match?.monospace == true || style.family.isMonospace)
             let fontSz = match?.size ?? style.size
+            if isMono, let width = MonoCells.count(ch) {
+                let cell = PortableGlyphFont.advanceRatio(for: "0", mono: true) * fontSz + tracking
+                if cell > 0 { return Float(width) * cell }
+            }
             let count = ch.unicodeScalars.count
             let scalarSum = ch.unicodeScalars.reduce(Float(0)) { acc, scalar in
                 acc + PortableGlyphFont.advanceRatio(for: scalar, mono: isMono) * fontSz
             }
-            return scalarSum + (count > 0 ? style.letterSpacing : 0)
+            return scalarSum + (count > 0 ? tracking : 0)
         }
 
         // Split into raw lines on '\n' and wrap/ellipsis if requested.
         var lines: [(utf8Start: Int, text: String, width: Float, isRTL: Bool, isParaLast: Bool, insets: SIMD2<Float>, paraStart: Int)] = []
+        var totalFitSpacing: [Int: Float] = [:]
+        let totalFit = TotalFit.eligible(fullText, style: style)
+        let totalFitRanges = totalFit ? TextNoWrap.sanitize(style.noWrapRanges + pillRanges, in: fullText) : []
         var portableTruncated = false
         let rawParagraphs = fullText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         let ownedPlainParagraph = retain == .owned && rawParagraphs.count == 1 && spanEntries.isEmpty
             && pills.isEmpty && style.wrap == .wrap && style.maxLines == 0
-        let keepNativeParagraph = (retain == .cached || ownedPlainParagraph) && !bypassCache && nativeFonts
+        let keepNativeParagraph = (retain == .cached || ownedPlainParagraph || previousBreak != nil)
+            && retain != .secret && !bypassCache && nativeFonts
         let retained = keepNativeParagraph ? previousBreak : nil
         #endif
         var previousDirection: Bool?
@@ -9534,43 +12828,59 @@ public final class TextSystem: @unchecked Sendable {
             let isRTL = Self.paragraphIsRTL(isolated?.text ?? para, style: style, previous: &previousDirection) ?? false
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
             let paragraphLayout = retained?.linesByStart[cursorUTF8] ?? desktopLine(para, start: cursorUTF8, rtl: isRTL)
-            if let paragraphLayout { paragraphLayouts[cursorUTF8] = (para, paragraphLayout) }
+            if let paragraphLayout {
+                paragraphLayouts[cursorUTF8] = (para, paragraphLayout)
+                // A line break can separate LRI/RLI/FSI from its PDI. Keep the resolved
+                // paragraph order across the break, including neutral spaces at either end.
+                if style.wrap == .wrap, !style.isByteOrder, validPills.isEmpty, para.utf8.contains(0xe2),
+                   para.unicodeScalars.contains(where: { (0x2066...0x2068).contains($0.value) }) {
+                    isolateParagraphs.insert(cursorUTF8)
+                }
+            }
             nativeWidths = paragraphLayout?.cells
             #endif
             let insets = style.blockInsetsPx(at: pIdx, scale: scale, rtl: isRTL) * invS
             let availableWidth = maxWidth.map { max(invS, $0 - insets.x - insets.y) }
+            let lineRule = style.layoutOfLine(pIdx)
             if para.isEmpty {
                 lines.append((cursorUTF8, "", 0, isRTL, true, insets, cursorUTF8))
-            } else if style.wrap == .wrap, let maxW = availableWidth {
-                let usePretty = pretty && !isRTL && style.align != .justified && style.maxLines == 0
-                    && !style.family.isMonospace && !containsStrongRTL(para) && style.hangingIndent.isNone
-                func wrapAt(_ text: String, base: Int, width: Float, pretty: Bool) -> [(start: Int, text: String, width: Float)] {
-                    PrettyLineBreaker.wrap(text, width: width, fontSize: style.size,
-                                           wrapAnywhere: style.wrapAnywhere, pretty: pretty,
-                                           utf8Start: cursorUTF8 + base, pillRanges: pillRanges,
-                                           noWrapRanges: style.noWrapRanges) { ch, local in
-                        let byte = cursorUTF8 + base + local
-                        return (charAdvance(ch, atUTF8: byte), leadExtra(atUTF8: byte),
-                                trailExtra(endingAtUTF8: byte + ch.utf8.count))
-                    }
-                }
-                var wrapped = wrapAt(para, base: 0, width: maxW, pretty: usePretty)
-                // Continuation lines wrap inside the hanging indent (`c49e2103e`).
-                var hangPt: Float = 0
-                if !style.hangingIndent.isNone, wrapped.count > 1 {
-                    hangPt = HangingIndentLayout.portablePt(style.hangingIndent, paragraph: para, scale: scale) { ch, local in
+            } else if style.wrap == .wrap, !lineRule.nowrap, let maxW = availableWidth {
+                let firstIndent = style.lineIndentPx(pIdx, continuation: false, scale: scale) * invS
+                var continuation = style.lineIndentPx(pIdx, continuation: true, scale: scale) * invS
+                if !style.hangingIndent.isNone {
+                    continuation += HangingIndentLayout.portablePt(style.hangingIndent, paragraph: para, scale: scale) { ch, local in
                         let byte = cursorUTF8 + local
                         return leadExtra(atUTF8: byte) + charAdvance(ch, atUTF8: byte) + trailExtra(endingAtUTF8: byte + ch.utf8.count)
                     }
-                    if hangPt > 0 {
-                        let restStart = wrapped[1].start
-                        let rest = String(decoding: Array(para.utf8)[restStart...], as: UTF8.self)
-                        let tail = wrapAt(rest, base: restStart, width: max(invS, maxW - hangPt), pretty: false)
-                        wrapped = [wrapped[0]] + tail.map { (start: $0.start + restStart, text: $0.text, width: $0.width) }
+                }
+                let hangPt = continuation - firstIndent
+                if totalFit, let fitted = TotalFit.lines(
+                    para, width: maxW, continuationWidth: max(invS, maxW - hangPt),
+                    style: style, rtl: isRTL, base: cursorUTF8, utf16: false,
+                    protected: totalFitRanges, documentEligible: totalFit, advance: { ch, start, end in
+                        leadExtra(atUTF8: start) + charAdvance(ch, atUTF8: start) + trailExtra(endingAtUTF8: end)
                     }
+                ) {
+                    for (i, part) in fitted.enumerated() {
+                        totalFitSpacing[part.start] = part.spacing
+                        let lineInsets = i == 0 ? insets : SIMD2(insets.x + hangPt, insets.y)
+                        lines.append((part.start, part.text, part.natural, false, i == fitted.count - 1, lineInsets, cursorUTF8))
+                    }
+                    continue
+                }
+                let usePretty = pretty && !isRTL && style.align != .justified && style.maxLines == 0
+                    && !style.family.isMonospace && !containsStrongRTL(para)
+                    && style.lineLayouts.isEmpty && style.paragraphBlocks.allSatisfy { $0 == .paragraph }
+                let wrapped = PrettyLineBreaker.wrap(para, width: maxW, fontSize: style.size,
+                    wrapAnywhere: style.wrapAnywhere, pretty: usePretty, utf8Start: cursorUTF8,
+                    pillRanges: pillRanges, barePillStarts: barePillStarts, noWrapRanges: style.noWrapRanges,
+                    firstIndent: firstIndent, continuationIndent: continuation, pixel: invS) { ch, local in
+                    let byte = cursorUTF8 + local
+                    return (charAdvance(ch, atUTF8: byte), leadExtra(atUTF8: byte),
+                            trailExtra(endingAtUTF8: byte + ch.utf8.count))
                 }
                 for (i, line) in wrapped.enumerated() {
-                    let lineInsets = (i > 0 && hangPt > 0) ? (isRTL ? SIMD2(insets.x, insets.y + hangPt) : SIMD2(insets.x + hangPt, insets.y)) : insets
+                    let lineInsets = (i > 0 && hangPt != 0) ? (isRTL ? SIMD2(insets.x, insets.y + hangPt) : SIMD2(insets.x + hangPt, insets.y)) : insets
                     lines.append((cursorUTF8 + line.start, line.text, line.width, isRTL, i == wrapped.count - 1, lineInsets, cursorUTF8))
                 }
             } else if style.wrap == .ellipsis, let maxW = availableWidth, maxW > 0 {
@@ -9708,8 +13018,25 @@ public final class TextSystem: @unchecked Sendable {
             portableTruncated = true
         }
 
+        // Resolve the same code-run boundaries as the CoreText path, including wrapped
+        // continuations and blank paragraphs. The gap also moves raster-window culling.
+        var grownBoxes: [InlineCodeBox.LineBox] = []
+        var grownExtraPt: Float = 0
+        if codeGapPx > 0 {
+            var paragraph = 0
+            let paragraphs = lines.map { line in
+                defer { if line.isParaLast { paragraph += 1 } }
+                return paragraph
+            }
+            grownBoxes = CodeBlockLayout.uniformBoxes(count: lines.count, lineHeightPx: lineH * scale)
+            let extra = CodeBlockLayout.applyVerticalGaps(
+                &grownBoxes, paragraphs: paragraphs, blocks: style.paragraphBlocks, gapPx: codeGapPx)
+            grownExtraPt = extra * invS
+        }
+
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
-        let canDeferMeasureFragments = !emitGlyphs && retain != .owned && validPills.isEmpty && !portableTruncated
+        let canDeferMeasureFragments = !typography.adjustsHeight && !emitGlyphs && retain != .owned && validPills.isEmpty && !portableTruncated
+            && style.inlineBoxSpacers.isEmpty && style.spanBoxSpacers.isEmpty
             && style.align != .justified && tabs.isEmpty && !style.wrapAnywhere
         let hasInlineHeightSpans = needsSpanFonts && spanEntries.contains { $0.span.monospace || $0.span.size != nil }
         var lineParaLayouts: [DesktopTextLine?] = []
@@ -9753,15 +13080,15 @@ public final class TextSystem: @unchecked Sendable {
             // only need their layout geometry (from `paraLine`), not a native per-line raster layout.
             if emitGlyphs, let rasterWindow, validPills.isEmpty, !portableTruncated,
                style.align != .justified, tabs.isEmpty, !item.isRTL,
-               let paraLine, !paraLine.cells.hasRTL, !hasInlineHeightSpans {
-                let estTop = Float(index) * lineH
+               let paraLine, !paraLine.cells.hasRTL, !hasInlineHeightSpans, !typography.adjustsHeight {
+                let estTop = grownBoxes.isEmpty ? Float(index) * lineH : grownBoxes[index].topPx * invS
                 if estTop + lineH * 2 < rasterWindow.lowerY || estTop - lineH > rasterWindow.upperY {
                     desktopLines.append(nil)
                     lineGrowth.append((0, 0))
                     continue
                 }
             }
-            let built = desktopLine(item.text, start: item.utf8Start, rtl: item.isRTL)
+            let built = desktopLine(item.text, start: item.utf8Start, rtl: item.isRTL, paragraph: item.paraStart)
             desktopLines.append(built)
             lineGrowth.append(built?.growth ?? (over: 0, under: 0))
         }
@@ -9770,20 +13097,55 @@ public final class TextSystem: @unchecked Sendable {
         }
         let strutLine = desktopLines.lazy.compactMap { $0 }.first ?? paragraphLayouts.values.first?.line ?? blankStrut()
         let strutBaselinePx = strutLine?.strutBaselinePx ?? lineH * scale * 0.78
-        let grownBoxes: [InlineCodeBox.LineBox]
-        let grownExtraPt: Float
-        if lineGrowth.contains(where: { $0.over > 0 || $0.under > 0 }) {
-            let boxes = InlineCodeBox.lineBoxes(growth: lineGrowth, lineHeightPx: lineH * scale)
-            grownBoxes = boxes.lines
-            grownExtraPt = (boxes.heightPx - Float(lines.count) * (lineH * scale)) * invS
-        } else {
-            grownBoxes = []
-            grownExtraPt = 0
-        }
         #else
-        let grownBoxes: [InlineCodeBox.LineBox] = []
-        let grownExtraPt: Float = 0
+        let strutBaselinePx = lineH * scale * 0.78
+        var lineGrowth = [(over: Float, under: Float)](repeating: (0, 0), count: lines.count)
         #endif
+
+        var runBaselines: [RunBaseline] = []
+        if typography.adjustsHeight {
+            for (index, item) in lines.enumerated() {
+                #if canImport(CRuneDesktopText) && !canImport(CoreText)
+                if let line = desktopLines[index] {
+                    runBaselines.append(contentsOf: line.runBaselines)
+                    continue
+                }
+                #endif
+                // Bitmap-only targets use the portable font's proportional strut.
+                var metrics = LineTypography(style: style, scale: scale)
+                var byte = item.utf8Start
+                for ch in item.text {
+                    let next = byte + ch.utf8.count
+                    let size = spanAt(utf8Offset: byte)?.size ?? style.size
+                    let relativePx = style.size > 0 ? lineH * scale * size / style.size : lineH * scale
+                    metrics.add(range: byte..<next, ascent: size * scale * 0.78,
+                        descent: size * scale * 0.22, relativePx: relativePx, overrides: typography)
+                    byte = next
+                }
+                let placed = metrics.place(strutOver: strutBaselinePx)
+                lineGrowth[index] = placed.growth
+                runBaselines.append(contentsOf: placed.baselines)
+            }
+        }
+        for (_, pill) in validPills {
+            guard let image = pill.inlineImage else { continue }
+            let offset = pill.range.lowerBound
+            let i = partitionPoint(lines) { $0.utf8Start <= offset } - 1
+            guard i >= 0, i < lines.count, offset < lines[i].utf8Start + lines[i].text.utf8.count else { continue }
+            InlineIconLayout.includeInlineHeight(image, scale: scale, baselinePx: strutBaselinePx,
+                lineHeightPx: lineH * scale, growth: &lineGrowth[i])
+        }
+        if lineGrowth.contains(where: { $0.over != 0 || $0.under != 0 }) {
+            let lineHeightPx = lineH * scale
+            var boxes = InlineCodeBox.lineBoxes(growth: lineGrowth, lineHeightPx: lineHeightPx)
+            for i in grownBoxes.indices {
+                let gap = grownBoxes[i].topPx - Float(i) * lineHeightPx
+                boxes.lines[i].topPx += gap
+                boxes.lines[i].bottomPx += gap
+            }
+            grownBoxes = boxes.lines
+            grownExtraPt += (boxes.heightPx - Float(lines.count) * lineHeightPx) * invS
+        }
 
         let alignmentWidth: Float
         if let maxWidth, style.wrap == .wrap || style.hasBlockInsets {
@@ -9808,6 +13170,7 @@ public final class TextSystem: @unchecked Sendable {
         lineRecords.reserveCapacity(lines.count)
         var bidiCells: [Int: [PortableCaretCell]] = [:]
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
+        var highlightFaces: [HighlightFaceRange] = []
         let restingText = emitGlyphs ? DesktopRestingText(glide: glidePx, cache: !bypassCache, rasterWindow: rasterWindow, atlas: glyphAtlas) : nil
         #endif
         var lineGlyphRanges: [Range<Int>] = []
@@ -9825,7 +13188,7 @@ public final class TextSystem: @unchecked Sendable {
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
             let baselinePx = lineTopPx.rounded() + strutBaselinePx + lineGrowth[idx].over
             #else
-            let baselinePx = lineTopPx + lineH * scale * 0.78
+            let baselinePx = lineTopPx + strutBaselinePx + lineGrowth[idx].over
             #endif
             baselinesPx.append(baselinePx)
             let baselineOffset = baselinePx * invS - originY
@@ -9866,11 +13229,15 @@ public final class TextSystem: @unchecked Sendable {
                 }
             }
             let fitted = item.width - hanging
-            fittedWidth = max(fittedWidth, item.insets.x + fitted)
             let free = availableWidth - fitted
-            let extraPerSpace = spaces > 0 ? max(0, free) / Float(spaces) : 0
+            let spacing = portableTruncated && idx == lines.count - 1 ? nil : totalFitSpacing[item.utf8Start]
+            if spacing != nil && item.isParaLast {
+                spaces = item.text.count(where: expands)
+            }
+            let extraPerSpace = spacing ?? (spaces > 0 ? max(0, free) / Float(spaces) : 0)
+            fittedWidth = max(fittedWidth, item.insets.x + fitted + (spacing ?? 0) * Float(spaces))
             func stretch(_ ch: Character, at byte: Int) -> Float {
-                guard extraPerSpace > 0, byte < visibleEnd else { return 0 }
+                guard extraPerSpace != 0, byte < visibleEnd else { return 0 }
                 return expands(ch) ? extraPerSpace : 0
             }
             let flushOffset: Float
@@ -9887,17 +13254,21 @@ public final class TextSystem: @unchecked Sendable {
             let originX = item.insets.x + flushOffset - (item.isRTL ? hanging : 0)
 
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
-            let native = extraPerSpace > 0
-                ? desktopLine(item.text, start: item.utf8Start, rtl: item.isRTL, stretch: stretch) : desktopLines[idx]
+            let native = extraPerSpace != 0
+                ? desktopLine(item.text, start: item.utf8Start, rtl: item.isRTL, paragraph: item.paraStart, stretch: stretch) : desktopLines[idx]
             let paintNative = emitGlyphs && (native?.hasVisibleInk(in: rasterWindow, baselinePx: baselinePx, glide: glidePx) ?? false)
             var nativeColors: [Int: Color] = [:]
             nativeWidths = native?.cells
-            if emitGlyphs, let native, hasDecorations {
-                native.appendDecorations(spans: spanEntries, index: indexedSpans.index(at:), originX: originX,
+            let metricLine = native ?? lineParaLayouts[idx]
+            metricLine?.appendHighlightFaces(in: item.utf8Start..<lineEnd, to: &highlightFaces)
+            if (emitGlyphs || retain == .owned), let native, hasDecorations {
+                native.appendDecorations(spans: spanEntries, index: indexedSpans.index(at:),
+                    line: item.utf8Start..<lineEnd, rtl: item.isRTL, originX: originX,
                     baselinePx: baselinePx, style: style, backgrounds: &rawBackgrounds, underlines: &underlines,
                     strikethroughs: &strikethroughs, underlineEnds: &underlineEnds)
             }
-            if let native, !native.leadingMarkers.isEmpty || !native.trailingMarkers.isEmpty || native.cells.hasRTL {
+            if let native, !native.leadingMarkers.isEmpty || !native.trailingMarkers.isEmpty || native.cells.hasRTL
+                || !style.inlineBoxSpacers.isEmpty || !style.spanBoxSpacers.isEmpty {
                 var cells = native.cells.values.map { cell in
                     PortableCaretCell(range: cell.byte..<cell.byteEnd, left: cell.left,
                                       width: cell.advance + stretch(cell.character, at: cell.byte),
@@ -9912,6 +13283,25 @@ public final class TextSystem: @unchecked Sendable {
                 for (byte, marker) in native.trailingMarkers {
                     cells.append(.init(range: byte..<byte, left: marker.left, width: marker.width,
                                        rtl: marker.rtl, space: false, pillEdge: .trailing))
+                }
+                // Plain inline children and padded span boxes have no pill run to create a
+                // marker. Keep their insertion points separate from the glyphs. At the seam
+                // of adjacent boxes a caret can include padding from *both* sides, while
+                // each painted box extends only to the end of its own padding.
+                if !style.inlineBoxSpacers.isEmpty || !style.spanBoxSpacers.isEmpty {
+                    for cell in native.cells.values {
+                        let start = cell.byte, end = cell.byteEnd
+                        let lead = leadExtra(atUTF8: start), trail = trailExtra(endingAtUTF8: end)
+                        let x1 = cell.left + cell.advance + stretch(cell.character, at: start)
+                        if lead > 0 && native.leadingMarkers[start] == nil {
+                            cells.append(.init(range: start..<start, left: cell.isRTL ? x1 : cell.left - lead,
+                                               width: lead, rtl: cell.isRTL, space: false, pillEdge: .leading))
+                        }
+                        if trail > 0 && native.trailingMarkers[end] == nil {
+                            cells.append(.init(range: end..<end, left: cell.isRTL ? cell.left - trail : x1,
+                                               width: trail, rtl: cell.isRTL, space: false, pillEdge: .trailing))
+                        }
+                    }
                 }
                 bidiCells[idx] = cells.sorted { ($0.left, $0.range.lowerBound) < ($1.left, $1.range.lowerBound) }
             }
@@ -9981,7 +13371,8 @@ public final class TextSystem: @unchecked Sendable {
                 continue
             }
             if native == nil, validPills.isEmpty, (!emitGlyphs || rasterWindow != nil), let paraLine = lineParaLayouts[idx] {
-                let offsets = paraLine.sliceCharOffsets(for: item.text, utf8Start: item.utf8Start)
+                let offsets = paraLine.sliceCharOffsets(for: item.text, utf8Start: item.utf8Start,
+                                                        typography: typography, letterSpacing: style.letterSpacing)
                 lineRecords.append((item.utf8Start, item.text, originY, originX, offsets))
                 lineGlyphRanges.append(lineStartGlyphIdx..<lineStartGlyphIdx)
                 lineAdvancesPx.append(((item.width + extraPerSpace * Float(spaces)) * scale, hanging * scale))
@@ -9993,7 +13384,8 @@ public final class TextSystem: @unchecked Sendable {
             charOffsets.append(0)
             var penX: Float = 0
             var bytePos = item.utf8Start
-            var pillBounds: [Int: (left: Float, right: Float, iconX: Float?)] = [:]
+            var pillBounds: [Int: (left: Float, right: Float, iconRTL: Bool?, ascentPx: Float, descentPx: Float)] = [:]
+            var bitmapCells: [PortableCaretCell] = []
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
             var lineTileCache = DesktopTextLine.LineTileCache()
             #endif
@@ -10008,6 +13400,7 @@ public final class TextSystem: @unchecked Sendable {
                 let tExtra = trailExtra(endingAtUTF8: chEnd)
                 penX += lExtra
 
+                let shift = RunBaseline.offset(runBaselines, at: chStart) * invS
                 let spanMatch = spanAt(utf8Offset: chStart)
                 let spanBold = (spanMatch?.weight ?? style.weight) >= 600.0
                 let spanItalic = (spanMatch?.italic == true) || style.italic
@@ -10022,6 +13415,18 @@ public final class TextSystem: @unchecked Sendable {
                 #else
                 let needsBitmapFont = true
                 #endif
+                if needsBitmapFont && !style.spanBoxSpacers.isEmpty {
+                    if lExtra > 0 {
+                        bitmapCells.append(.init(range: chStart..<chStart, left: penX - lExtra,
+                                                 width: lExtra, rtl: false, space: false, pillEdge: .leading))
+                    }
+                    bitmapCells.append(.init(range: chStart..<chEnd, left: penX, width: chW,
+                                             rtl: false, space: ch == " " || ch == "\u{A0}"))
+                    if tExtra > 0 {
+                        bitmapCells.append(.init(range: chEnd..<chEnd, left: penX + chW,
+                                                 width: tExtra, rtl: false, space: false, pillEdge: .trailing))
+                    }
+                }
                 // A chip continued on the next line stops at this line's visible edge.
                 // Hanging whitespace keeps its positions for editing.
                 if let (index, pill) = pillContaining(chStart, chEnd),
@@ -10041,7 +13446,7 @@ public final class TextSystem: @unchecked Sendable {
                     if let img = pill.inlineImage {
                         if chStart == pill.range.lowerBound {
                             let h = max(0, img.ascent + img.descent)
-                            let y = originY + baselineOffset - (img.ascent + img.rise)
+                            let y = originY + baselineOffset + shift - (img.ascent + img.rise)
                             inlineIconsOut.append(.init(
                                 pillIndex: index,
                                 pill: pill,
@@ -10065,47 +13470,50 @@ public final class TextSystem: @unchecked Sendable {
                                 cornerRadius: pill.bareRadius, image: pill.bareImage, icon: pill.icon?.svg, color: pill.style.color))
                         }
                     } else {
+                        let margin = pm.resolvedMargin(style: pill.style)
                         var x0 = left, x1 = right
                         if lExtra > 0 {
                             #if canImport(CRuneDesktopText) && !canImport(CoreText)
-                            x0 = min(x0, leadX + (rtlLead ? 0 : pm.margin))
-                            x1 = max(x1, leadX + lExtra - (rtlLead ? pm.margin : 0))
+                            x0 = min(x0, leadX + (rtlLead ? 0 : margin))
+                            x1 = max(x1, leadX + lExtra - (rtlLead ? margin : 0))
                             #else
-                            x0 = min(x0, leadX + pm.margin)
+                            x0 = min(x0, leadX + margin)
                             x1 = max(x1, leadX + lExtra)
                             #endif
                         }
                         if tExtra > 0 {
                             #if canImport(CRuneDesktopText) && !canImport(CoreText)
-                            x0 = min(x0, trailX + (rtlTrail ? pm.margin : 0))
-                            x1 = max(x1, trailX + tExtra - (rtlTrail ? 0 : pm.margin))
+                            x0 = min(x0, trailX + (rtlTrail ? margin : 0))
+                            x1 = max(x1, trailX + tExtra - (rtlTrail ? 0 : margin))
                             #else
                             x0 = min(x0, trailX)
-                            x1 = max(x1, trailX + tExtra - pm.margin)
+                            x1 = max(x1, trailX + tExtra - margin)
                             #endif
                         }
                         let old = pillBounds[index]
-                        var iconX = old?.iconX
-                        if lExtra > 0, pill.icon?.svg != nil {
-                            let pad = pm.resolvedPad(style: pill.style)
-                            #if canImport(CRuneDesktopText) && !canImport(CoreText)
-                            iconX = rtlLead ? leadX + lExtra - pm.margin - pad - pm.icon : leadX + pm.margin + pad
-                            #else
-                            iconX = leadX + pm.margin + pad
-                            #endif
+                        var iconRTL = old?.iconRTL
+                        var ascent = old?.ascentPx ?? 0, descent = old?.descentPx ?? 0
+                        #if canImport(CRuneDesktopText) && !canImport(CoreText)
+                        if let box = nativeCell?.fontBoxPx {
+                            ascent = max(ascent, box.ascentPx)
+                            descent = max(descent, abs(box.descentPx))
                         }
-                        pillBounds[index] = (min(x0, old?.left ?? x0), max(x1, old?.right ?? x1), iconX)
+                        #else
+                        let rtlLead = false
+                        #endif
+                        if chStart == pill.range.lowerBound && pill.needsLeadingIcon { iconRTL = rtlLead }
+                        pillBounds[index] = (min(x0, old?.left ?? x0), max(x1, old?.right ?? x1), iconRTL, ascent, descent)
                     }
                 }
 
                 if needsBitmapFont, let bg = spanMatch?.background {
-                    rawBackgrounds.append((SIMD4<Float>(originX + penX, originY, chW, boxHeightPt), bg))
+                    rawBackgrounds.append((SIMD4<Float>(originX + penX, originY + shift, chW, boxHeightPt), bg))
                 }
                 if needsBitmapFont, spanMatch?.underline == true {
-                    underlines.append(SIMD4<Float>(originX + penX, originY + baselineOffset + 1.5, chW, 1.0))
+                    underlines.append(SIMD4<Float>(originX + penX, originY + baselineOffset + shift + 1.5, chW, 1.0))
                 }
                 if needsBitmapFont, spanMatch?.strikethrough == true {
-                    strikethroughs.append(SIMD4<Float>(originX + penX, originY + lineH * 0.52, chW, 1.0))
+                    strikethroughs.append(SIMD4<Float>(originX + penX, originY + shift + lineH * 0.52, chW, 1.0))
                 }
 
                 let isReplacedInlineImage = pillContaining(chStart, chEnd)?.pill.inlineImage != nil
@@ -10126,7 +13534,7 @@ public final class TextSystem: @unchecked Sendable {
                     #endif
                     let paintBitmap = needsBitmapFont && (rasterWindow.map { band in
                         let (height, bearing) = PortableGlyphFont.bitmapHeightAndBearing(fontSizePx: fontSz * scale)
-                        let top = (baselinePx + bearing) * invS
+                        let top = (baselinePx + bearing) * invS + shift
                         return band.intersects(top, top + Float(height) * invS)
                     } ?? true)
                     if paintBitmap {
@@ -10138,7 +13546,7 @@ public final class TextSystem: @unchecked Sendable {
                                 italic: spanItalic
                             )
                             let gx = originX + penX + entry.bearingPx.x * invS
-                            let gy = originY + baselineOffset + entry.bearingPx.y * invS
+                            let gy = originY + baselineOffset + shift + entry.bearingPx.y * invS
                             let gw = Float(entry.pixelSize.x) * invS
                             let gh = Float(entry.pixelSize.y) * invS
                             glyphs.append(PositionedGlyph(
@@ -10164,21 +13572,38 @@ public final class TextSystem: @unchecked Sendable {
                     charOffsets.append(penX)
                 }
             }
+            if !bitmapCells.isEmpty && bidiCells[idx] == nil { bidiCells[idx] = bitmapCells }
             for (pIdx, p) in validPills where !p.isBare && p.inlineImage == nil {
                 guard let b = pillBounds[pIdx] else { continue }
-                let h = boxHeightPt
-                let chipRect = SIMD4<Float>(b.left, originY, max(0, b.right - b.left), h)
-                let iconRect = b.iconX.map { SIMD4<Float>($0, originY + (h - pm.icon) * 0.5, pm.icon, pm.icon) }
+                // Match CoreText and Parley. Chips hug the label's fonts even on a line
+                // with extra leading, larger neighboring text or a tall inline image.
+                let asc = b.ascentPx > 0 ? b.ascentPx : style.size * scale * 0.95
+                let desc = b.ascentPx > 0 ? b.descentPx : style.size * scale * 0.25
+                let top = (baselinePx - asc - scale).rounded()
+                let bottom = (baselinePx + desc + scale).rounded()
+                let x = (b.left * scale).rounded()
+                let width = (max(0, b.right - b.left) * scale).rounded()
+                let chipRect = SIMD4<Float>(x, top, width, bottom - top) * invS
+                let iconRect = b.iconRTL.map { rtl in
+                    let pad = pm.resolvedPad(style: p.style) * scale
+                    let size = max(1, (pm.icon * scale).rounded())
+                    let ix = (rtl ? x + width - pad - size : x + pad).rounded()
+                    let iy = ((top + bottom - size) * 0.5).rounded()
+                    return SIMD4<Float>(ix, iy, size, size) * invS
+                }
+                if let iconRect, p.pillPixels != nil || p.bareImage != nil {
+                    inlineIconsOut.append(.init(pillIndex: pIdx, pill: p, rect: iconRect, cornerRadius: 0))
+                }
                 pillChipsOut.append(ShapedText.PillChipQuad(
                     pillIndex: pIdx,
                     rect: chipRect,
                     background: p.style.background,
                     ring: p.style.ring,
-                    cornerRadius: min(5.0, h * 0.5),
+                    cornerRadius: pm.corner(chipRect, p.style),
                     icon: p.icon?.svg,
                     iconRect: iconRect,
                     iconColor: p.style.color
-                ))
+                ).playback(p))
             }
             lineRecords.append((item.utf8Start, item.text, originY, originX, charOffsets))
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
@@ -10221,10 +13646,12 @@ public final class TextSystem: @unchecked Sendable {
         shaped.grownLineHeightsPt = grownBoxes.map { ($0.bottomPx - $0.topPx) * invS }
         shaped.grownLineMetricHeightsPt = grownBoxes.map { $0.heightPx * invS }
         shaped.lineBaselinesPx = baselinesPx
+        shaped.runBaselines = runBaselines
         shaped.underlineLineEndsPt = underlineEnds.count == underlines.count ? underlineEnds : []
         shaped.spanBoxPaddingWidthPx = portableSpanBoxPadPx
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         shaped.desktopRestingText = restingText
+        shaped.highlightFaces = highlightFaces
         shaped.paragraphNewlinePt = (strutLine?.strutFontHeightPt ?? 0) / 4
         if keepNativeParagraph, !paragraphLayouts.isEmpty {
             shaped.desktopParagraph = .init(linesByStart: paragraphLayouts.mapValues(\.line), fragments: desktopLines,
@@ -10241,8 +13668,11 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     internal func hitTestUTF8OffsetPortable(in shaped: ShapedText, localX: Float, localY: Float, pixelScale: Float) -> Int {
+        if let custom = shaped.custom {
+            return custom.hit(x: localX * custom.scale, y: localY * custom.scale).index
+        }
         guard !shaped.portableLines.isEmpty else { return 0 }
-        let line = shaped.lineIndex(atLocalY: localY, lineCount: shaped.portableLines.count)
+        let line = shaped.lineIndex(atLocalY: localY, lineCount: shaped.portableLines.count, localX: localX)
         return shaped.portableHit(on: line, at: localX)
     }
 
@@ -10250,6 +13680,11 @@ public final class TextSystem: @unchecked Sendable {
         guard !utf8Range.isEmpty else { return [] }
         let lineRange = lines ?? shaped.portableLines.indices
         guard !lineRange.isEmpty else { return [] }
+        if let custom = shaped.custom {
+            return custom.rangeBoxesWithLines(utf8Range).compactMap { box in
+                lineRange.contains(box.line) ? box.rect / custom.scale : nil
+            }
+        }
         var loIdx = lineRange.lowerBound
         var hiIdx = lineRange.upperBound
         while loIdx < hiIdx {
@@ -10263,7 +13698,13 @@ public final class TextSystem: @unchecked Sendable {
             }
         }
         var rects: [SIMD4<Float>] = []
+        var seams = SelectionLineClamp()
         for index in loIdx..<lineRange.upperBound {
+            let start = rects.count
+            defer {
+                shaped.columns?.constrainSelection(&rects, from: start, line: index)
+                seams.append(&rects, from: start, line: index, shaped: shaped)
+            }
             let rec = shaped.portableLines[index]
             let lineStart = rec.utf8Start
             if lineStart >= utf8Range.upperBound { break }

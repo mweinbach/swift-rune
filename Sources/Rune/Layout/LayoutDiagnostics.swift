@@ -4,19 +4,44 @@ import RuneTaffy
 /// Debug-only layout warnings for mistakes that lay out without error but look broken.
 /// Port of `crates/rune/src/runtime/commit/layout_diagnostics.rs`.
 public enum LayoutDiagnostics {
-    private static let lock = NSLock()
-    private nonisolated(unsafe) static var warnedSites: Set<String> = []
+    private final class Sites: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reported: [String: String] = [:]
 
-    /// Emits each layout diagnostic once per element path in debug builds.
+        func insert(_ site: String, path: String) -> Bool {
+            lock.withLock {
+                guard reported[site] == nil else { return false }
+                reported[site] = path
+                return true
+            }
+        }
+
+        func contains(_ needle: String) -> Bool {
+            lock.withLock {
+                reported.contains { $0.key.contains(needle) || $0.value.contains(needle) }
+            }
+        }
+
+        func clear() { lock.withLock { reported.removeAll() } }
+    }
+
+    private static let process = Sites()
+    @TaskLocal private static var scoped: Sites?
+    private static var warnings: Sites { scoped ?? process }
+
+    /// An isolated scope lets concurrent tests exercise the same source location.
+    static func withIsolatedWarnings<Result>(_ body: () throws -> Result) rethrows -> Result {
+        try $scoped.withValue(Sites(), operation: body)
+    }
+
+    /// Deduplicate by the viewport builder's call site, falling back to
+    /// the element path for directly constructed layout styles.
     static func checkCollapsedScrolls<State>(
         nodes: [Runtime<State>.FlatNode],
         warnHandler: ((String) -> Void)? = nil
     ) {
-        func warnOnce(_ key: String, _ message: String) {
-            let inserted: Bool = lock.withLock {
-                warnedSites.insert(key).inserted
-            }
-            guard inserted else { return }
+        func warnOnce(_ key: String, _ message: String, path: String = "") {
+            guard warnings.insert(key, path: path) else { return }
             if let warnHandler {
                 warnHandler(message)
             } else {
@@ -33,37 +58,50 @@ public enum LayoutDiagnostics {
                 warnOnce("whole-rows-dir:\(n.path)", "rune: .wholeRows() on \(n.path) requires a non-wrapping flex column. (debug builds only)")
             }
             guard !style.scrollAxes.isEmpty else { continue }
-            let site = n.path
-            let directChildren = nodes.indices.filter { nodes[$0].parentIndex == i }
+            func callSite() -> String {
+                #if DEBUG
+                if let site = n.el._cold?.scrollRegistration { return site.location }
+                #endif
+                return n.path
+            }
 
             if n.el.growthSpec != nil {
+                let site = callSite()
                 let msg = "rune: scroll viewport \(n.path) (.scroll at \(site)) also sets .growth(..); "
                     + "put .growth(..) on a child column inside .scroll(..) so the viewport box "
                     + "does not take the stack's presented height. (debug builds only)"
-                warnOnce("growth:\(site)", msg)
+                warnOnce("growth:\(site)", msg, path: n.path)
             }
 
-            if let firstGrowthRelIdx = directChildren.firstIndex(where: { nodes[$0].el.growthSpec != nil }),
-               firstGrowthRelIdx + 1 < directChildren.count {
-                let gNode = nodes[directChildren[firstGrowthRelIdx]]
+            // Flat layout is preorder. Stop at the next sibling and skip
+            // nested descendants without allocating a direct-child array.
+            let short = style.scrollAxes.contains(.vertical) && n.targetRect.height < 0.5
+            var content: Float = 0
+            var firstStack: Int?
+            var followed = false
+            var child = i + 1
+            while child < nodes.count, let parent = nodes[child].ancestorIndex, parent >= i {
+                if parent == i {
+                    if short { content = max(content, nodes[child].localRect.bottom) }
+                    if firstStack != nil {
+                        followed = true
+                        if !short { break }
+                    } else if nodes[child].el.growthSpec != nil {
+                        firstStack = child
+                    }
+                }
+                child += 1
+            }
+            if followed, let firstStack {
+                let site = callSite()
+                let gNode = nodes[firstStack]
                 let msg = "rune: growth stack \(gNode.path) inside scroll viewport \(n.path) (.scroll at \(site)) "
                     + "has sibling elements after it; a growth stack must be the last (or only) "
                     + "child of its scroll viewport so nothing below it overlaps its growing rows. (debug builds only)"
-                warnOnce("growth-sibling:\(site)", msg)
+                warnOnce("growth-sibling:\(site)", msg, path: n.path)
             }
 
-            guard n.el.layout.scrollAxes.contains(.vertical),
-                  n.targetRect.height < 0.5 else {
-                continue
-            }
-
-            var content: Float = 0.0
-            for j in directChildren {
-                let childRect = nodes[j].targetRect
-                let relBottom = (childRect.top - n.targetRect.top) + childRect.height
-                content = max(content, relBottom)
-            }
-            guard content >= 0.5 else { continue }
+            guard short, content >= 0.5 else { continue }
 
             var up: Int? = i
             var collapsed = false
@@ -74,29 +112,26 @@ public enum LayoutDiagnostics {
                     collapsed = true
                     break
                 }
-                up = curNode.parentIndex
+                up = curNode.ancestorIndex
             }
             guard collapsed else { continue }
+            let site = callSite()
 
             let msg = "rune: scroll viewport \(n.path) (.scroll at \(site)) is 0 pt tall inside a .grow() container "
                 + "while its content is \(content) pt. .grow() sets flex-basis 0, so it only fills space a "
                 + "bounded parent leaves: bound an ancestor's height (.h(..), .h_full()) or set .min_h(..), "
                 + "and put .min_h(0.0) on nested flex columns. (debug builds only)"
-            warnOnce(site, msg)
+            warnOnce(site, msg, path: n.path)
         }
     }
 
     /// Returns whether any recorded warning site contains `needle`.
     public static func hasWarned(matching needle: String) -> Bool {
-        lock.withLock {
-            warnedSites.contains { $0.contains(needle) }
-        }
+        warnings.contains(needle)
     }
 
     /// Resets deduplicated warning sites (for test isolation).
     public static func resetWarnedSitesForTesting() {
-        lock.withLock {
-            warnedSites.removeAll()
-        }
+        warnings.clear()
     }
 }

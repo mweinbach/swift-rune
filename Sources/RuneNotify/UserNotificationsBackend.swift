@@ -25,12 +25,23 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
     /// set replaced whole, and `add` runs on the center's completion queues across threads.
     internal static let processCategories = BoundedCategoryStore<UNNotificationCategory>(limit: categoriesMax)
 
+    // All backend instances address the same notification center. The gate
+    // serializes submission with cancellation across authorization callbacks.
+    private struct Delivery: Sendable {
+        var pending = PendingNotificationGenerations()
+        var timers = NotificationExpiryTracker()
+    }
+    private static let delivery = NotifyLock(initialState: Delivery())
+
     private struct State: Sendable {
         var clickHandler: (@Sendable (NotificationClick) -> Void)?
         var delegateInstalled: Bool = false
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
+    #if os(iOS)
+    private let inbox = NotificationClickInbox()
+    #endif
 
     public override init() {
         super.init()
@@ -48,7 +59,14 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
 
     /// Presentation options returned from `userNotificationCenter(_:willPresent:withCompletionHandler:)`.
     public static func presentationOptions(hasSound: Bool) -> UNNotificationPresentationOptions {
-        hasSound ? [.list, .banner, .sound] : [.list, .banner]
+        presentationOptions(hasSound: hasSound, hasBadge: false)
+    }
+
+    public static func presentationOptions(hasSound: Bool, hasBadge: Bool) -> UNNotificationPresentationOptions {
+        var options: UNNotificationPresentationOptions = [.list, .banner]
+        if hasSound { options.insert(.sound) }
+        if hasBadge { options.insert(.badge) }
+        return options
     }
 
     /// True when running inside a `.app` bundle with a valid bundle identifier.
@@ -57,8 +75,8 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         guard let id = bundle.bundleIdentifier, !id.isEmpty else {
             return false
         }
-        #if os(macOS)
-        return bundle.bundlePath.hasSuffix(".app")
+        #if os(macOS) || os(iOS)
+        return IOSNotificationFormat.bundled(id: id, path: bundle.bundlePath)
         #else
         return true
         #endif
@@ -82,6 +100,11 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         return DispatchQueue.main.sync {
             MainActor.assumeIsolated(check)
         }
+        #elseif os(iOS)
+        guard isAvailable else { return false }
+        let check: @MainActor @Sendable () -> Bool = { UIApplication.shared.applicationState == .active }
+        if Thread.isMainThread { return MainActor.assumeIsolated(check) }
+        return DispatchQueue.main.sync { MainActor.assumeIsolated(check) }
         #else
         return false
         #endif
@@ -237,17 +260,62 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         add: @escaping @Sendable (Notification) throws -> Void
     ) {
         let options = Self.authorizationOptions(sound: notification.sound != .none)
+        let centerIsNative = center is UNUserNotificationCenter
+        let token = delivery.withLock { $0.pending.post(notification.id) }
         Self.requestAuthorization(on: center, options: options) { granted, _ in
-            guard granted else { return }
             Self.caught("a notification post callback") {
-                try add(notification)
+                try delivery.withLock { state in
+                    guard state.pending.complete(notification.id, token), granted else { return }
+                    try add(notification)
+                    if centerIsNative {
+                        Self.scheduleExpiry(id: notification.id, ttl: notification.expiresAfter,
+                                            timers: &state.timers)
+                    }
+                }
             }
         }
+    }
+
+    public func prepare() {
+        #if os(iOS)
+        if isAvailable { installDelegate() }
+        #endif
+    }
+
+    private func installDelegate() {
+        let install = lock.withLock { state -> Bool in
+            guard !state.delegateInstalled else { return false }
+            state.delegateInstalled = true
+            return true
+        }
+        if install { UNUserNotificationCenter.current().delegate = self }
+    }
+
+    public func setBadge(_ count: UInt32) -> Bool {
+        #if os(iOS)
+        guard isAvailable else { return false }
+        let value = Int(clamping: count)
+        if #available(iOS 16, *) {
+            UNUserNotificationCenter.current().setBadgeCount(value) { _ in }
+        } else {
+            let apply: @MainActor @Sendable () -> Void = {
+                UIApplication.shared.applicationIconBadgeNumber = value
+            }
+            if Thread.isMainThread { MainActor.assumeIsolated(apply) }
+            else { DispatchQueue.main.async(execute: apply) }
+        }
+        return true
+        #else
+        return false
+        #endif
     }
 
     public func post(_ notification: Notification) -> Bool {
         guard isAvailable else { return false }
 
+        #if os(iOS)
+        let notification = IOSNotificationFormat.clean(notification)
+        #endif
         let center = UNUserNotificationCenter.current()
         Self.postOn(center: center, notification: notification) { [weak self] note in
             guard let self else { return }
@@ -258,23 +326,79 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
 
     public func remove(ids: [String]) {
         guard !ids.isEmpty, isAvailable else { return }
+        #if os(iOS)
+        let ids = ids.map(IOSNotificationFormat.clean)
+        #endif
+        Self.delivery.withLock { state in
+            for id in ids {
+                state.pending.remove(id)
+                state.timers.cancel(id)
+            }
+            Self.removeFromCenter(ids)
+        }
+    }
+
+    private static func removeFromCenter(_ ids: [String]) {
         let center = UNUserNotificationCenter.current()
         center.removeDeliveredNotifications(withIdentifiers: ids)
         center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
-    public func setClickHandler(_ handler: (@Sendable (NotificationClick) -> Void)?) {
-        let shouldInstall = lock.withLock { state -> Bool in
-            state.clickHandler = handler
-            if handler != nil, !state.delegateInstalled, isAvailable {
-                state.delegateInstalled = true
-                return true
+    private static func scheduleExpiry(id: String, ttl: Duration?, timers: inout NotificationExpiryTracker) {
+        guard let ttl, let ns = NotificationExpiry.nanoseconds(ttl) else {
+            timers.cancel(id)
+            return
+        }
+        let now = DispatchTime.now()
+        let (token, expired) = timers.arm(id, nowMS: now.uptimeNanoseconds / 1_000_000, ttl: ttl)
+        if !expired.isEmpty { removeFromCenter(expired) }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: now + .nanoseconds(Int(clamping: ns))) {
+            delivery.withLock { state in
+                if state.timers.complete(id, token) { removeFromCenter([id]) }
             }
-            return false
         }
-        if shouldInstall {
-            UNUserNotificationCenter.current().delegate = self
+    }
+
+    public func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) {
+        guard isAvailable else { completion([]); return }
+        UNUserNotificationCenter.current().getDeliveredNotifications { items in
+            completion(items.map { item in
+                let request = item.request
+                return DeliveredNotification(id: request.identifier, group: request.content.threadIdentifier,
+                                             title: request.content.title)
+            })
         }
+    }
+
+    public func removeGroup(_ group: String) {
+        #if os(iOS)
+        let group = IOSNotificationFormat.clean(group)
+        #endif
+        guard !group.isEmpty, isAvailable else { return }
+        let center = UNUserNotificationCenter.current()
+        let matches: @Sendable ([UNNotificationRequest]) -> Void = { [self] requests in
+            let ids = requests.compactMap { request in
+                !request.identifier.isEmpty && request.content.threadIdentifier.utf8.elementsEqual(group.utf8)
+                    ? request.identifier : nil
+            }
+            remove(ids: ids)
+        }
+        center.getDeliveredNotifications { matches($0.map(\.request)) }
+        center.getPendingNotificationRequests(completionHandler: matches)
+    }
+
+    public func setClickHandler(_ handler: (@Sendable (NotificationClick) -> Void)?) {
+        #if os(iOS)
+        inbox.setHandler(handler)
+        #else
+        let previous = lock.withLock { state in
+            let old = state.clickHandler
+            state.clickHandler = handler
+            return old
+        }
+        withExtendedLifetime(previous) {}
+        #endif
+        if handler != nil, isAvailable { installDelegate() }
     }
 
     public func bringToFront() {
@@ -305,6 +429,17 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
             content.subtitle = subtitle
         }
         content.body = notification.body
+        if let group = notification.group { content.threadIdentifier = group }
+        var attachments = [UNNotificationAttachment]()
+        for (id, image) in [("rune.avatar", notification.avatar), ("rune.image", notification.image)] {
+            guard let file = image?.temporaryCopy() else { continue }
+            do {
+                attachments.append(try UNNotificationAttachment(identifier: id, url: file, options: nil))
+            } catch {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+        if !attachments.isEmpty { content.attachments = attachments }
 
         var userInfo: [String: String] = [:]
         userInfo.reserveCapacity(notification.info.count)
@@ -425,6 +560,18 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         defer { completionHandler() }
         let request = response.notification.request
         let userText = (response as? UNTextInputNotificationResponse)?.userText
+        #if os(iOS)
+        let pairs = request.content.userInfo.compactMap { key, value -> (String, String)? in
+            guard let key = key as? String, let value = value as? String else { return nil }
+            return (key, value)
+        }
+        guard let click = IOSNotificationFormat.click(id: request.identifier, info: pairs,
+            action: response.actionIdentifier, text: userText) else { return }
+        let date = response.notification.responds(to: NSSelectorFromString("date"))
+            ? response.notification.date.timeIntervalSinceReferenceDate : nil
+        inbox.receive(click, key: IOSNotificationFormat.responseKey(
+            id: request.identifier, action: response.actionIdentifier, seconds: date))
+        #else
         let click = Self.parseClick(
             identifier: request.identifier,
             userInfo: request.content.userInfo,
@@ -435,6 +582,7 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         // installs its replacement without deadlocking.
         let handler = lock.withLock { $0.clickHandler }
         handler?(click)
+        #endif
     }
 
     public func userNotificationCenter(
@@ -442,7 +590,12 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler(Self.presentationOptions(hasSound: notification.request.content.sound != nil))
+        let content = notification.request.content
+        #if os(iOS)
+        completionHandler(Self.presentationOptions(hasSound: content.sound != nil, hasBadge: content.badge != nil))
+        #else
+        completionHandler(Self.presentationOptions(hasSound: content.sound != nil))
+        #endif
     }
 }
 #endif
@@ -484,6 +637,12 @@ public final class LinuxNotifySendBackend: NotificationBackend, @unchecked Senda
         #endif
         self.availableOverride = isAvailable
         self.runner = runner ?? defaultNotificationCommandRunner
+    }
+
+    public func prepare() { native?.prepare() }
+
+    public func setPermissionChangeHandler(_ handler: NotificationPermissionHandler?) {
+        native?.setPermissionChangeHandler(handler)
     }
 
     public var isAvailable: Bool {
@@ -543,9 +702,10 @@ public final class LinuxNotifySendBackend: NotificationBackend, @unchecked Senda
             if !appName.isEmpty {
                 args.append("--app-name=\(appName)")
             }
-            if let iconPath = identity.iconPath, !iconPath.isEmpty {
-                args.append("--icon=\(iconPath)")
-            }
+            // The custom runner resolves paths in its own process environment.
+            let icon = LinuxNotificationFormat.fdoAppIcon(
+                iconName: identity.iconName, iconPath: identity.iconPath, pathExists: { _ in true })
+            if !icon.isEmpty { args.append("--icon=\(icon)") }
         }
         if !notification.id.isEmpty {
             args.append("--replace-id=\(Self.replaceIdentifier(for: notification.id))")
@@ -577,6 +737,10 @@ public final class LinuxNotifySendBackend: NotificationBackend, @unchecked Senda
         }
     }
 
+    public func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) {
+        if let native { native.delivered(completion) } else { completion([]) }
+    }
+    public func removeGroup(_ group: String) { native?.removeGroup(group) }
     public func remove(ids: [String]) { native?.remove(ids: ids) }
     public func setClickHandler(_ handler: (@Sendable (NotificationClick) -> Void)?) {
         native?.setClickHandler(handler)
@@ -715,9 +879,30 @@ public final class WindowsToastBackend: NotificationBackend, @unchecked Sendable
         }
     }
 
+    public func delivered(_ completion: @escaping @Sendable ([DeliveredNotification]) -> Void) {
+        #if os(Windows)
+        if let native { native.delivered(completion); return }
+        #endif
+        completion([])
+    }
+
+    public func removeGroup(_ group: String) {
+        #if os(Windows)
+        native?.removeGroup(group)
+        #endif
+    }
+
     public func remove(ids: [String]) {
         #if os(Windows)
         native?.remove(ids: ids)
+        #endif
+    }
+
+    public func setClickRetention(_ limit: Int) -> Int {
+        #if os(Windows)
+        return native?.setClickRetention(limit) ?? 0
+        #else
+        return 0
         #endif
     }
 
@@ -765,6 +950,10 @@ public enum PlatformDefaultNotificationBackend {
     public static var shared: any NotificationBackend {
         #if canImport(UserNotifications)
         return UserNotificationsBackend.shared
+        #elseif os(WASI) && RUNE_BROWSER_TEXT
+        return BrowserNotifications.shared
+        #elseif os(Android)
+        return NativeAndroidNotifications.shared
         #elseif os(Linux)
         return NativeLinuxNotifications.shared
         #elseif os(Windows)

@@ -47,10 +47,18 @@ public enum LoopKind: Sendable, Equatable {
     case rotation
     /// A `rotation` sampled on its own timer at `fps` Hz (`LoopSpec.fps(_:)`).
     case rotationPaced(fps: Float)
+    /// Clockwise conic start-angle sweep, in radians.
+    case conicAngle
+    case conicAnglePaced(fps: Float)
+    /// One complete dash-plus-gap cycle per period.
+    case dashPhase
+    case dashPhasePaced(fps: Float)
     /// An eased one-way sweep that wraps, in fractions of the node's own size.
     case slide(from: Vec2, to: Vec2)
     /// A `slide` swept along `easing` instead of ease-in-out.
     case slideEased(from: Vec2, to: Vec2, easing: Easing)
+    /// A slide sampled on its own timer, retaining its authored easing.
+    case slidePaced(from: Vec2, to: Vec2, easing: Easing, fps: Float)
 }
 
 /// Specification for clock-driven periodic or finite looping motion (`looping.rs`).
@@ -59,13 +67,25 @@ public struct LoopSpec: Sendable, Equatable {
     public var delay: Double
     public var mode: LoopMode
     public var kind: LoopKind
+    public var essential: Bool
 
-    public init(period: Double, delay: Double = 0.0, mode: LoopMode = .wrap, kind: LoopKind) {
+    public init(period: Double, delay: Double = 0.0, mode: LoopMode = .wrap, kind: LoopKind, essential: Bool = false) {
         self.period = max(period, 1e-6)
         self.delay = max(0.0, delay)
         self.mode = mode
         self.kind = kind
+        self.essential = essential
     }
+
+    /// Keep an essential progress cue running under reduced motion.
+    /// For a paired slide, opt in both halves together.
+    public func essential(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.essential = on
+        return copy
+    }
+
+    public func held(_ reducedMotion: Bool) -> Bool { reducedMotion && !essential }
 
     public static func sequence(_ frames: MotionSequence) -> LoopSpec {
         LoopSpec(period: max(frames.duration, 1e-6), delay: frames.delay, kind: .sequence(frames))
@@ -95,6 +115,14 @@ public struct LoopSpec: Sendable, Equatable {
         LoopSpec(period: period, delay: 0.0, kind: .rotation)
     }
 
+    public static func conicAngle(period: Double) -> Self {
+        LoopSpec(period: period, kind: .conicAngle)
+    }
+
+    public static func dashPhase(period: Double) -> Self {
+        LoopSpec(period: period, kind: .dashPhase)
+    }
+
     /// Reduced motion holds the sweep's midpoint; removal cools it back to no offset.
     public static func slide(period: Double, from: Vec2, to: Vec2) -> LoopSpec {
         LoopSpec(period: period, delay: 0.0, kind: .slide(from: from, to: to))
@@ -106,6 +134,8 @@ public struct LoopSpec: Sendable, Equatable {
         switch kind {
         case let .slide(from, to), let .slideEased(from, to, _):
             copy.kind = .slideEased(from: from, to: to, easing: easing)
+        case let .slidePaced(from, to, _, fps):
+            copy.kind = .slidePaced(from: from, to: to, easing: easing, fps: fps)
         default:
             break
         }
@@ -119,7 +149,7 @@ public struct LoopSpec: Sendable, Equatable {
         return copy
     }
 
-    /// Sample rate in Hz for a rotation, scale, opacity cycle, `MotionSequence` or `ShadowSequence`,
+    /// Sample rate in Hz for a rotation, slide, scale, opacity cycle, `MotionSequence` or `ShadowSequence`,
     /// defaulting to `Cycle.DISPLAY_RATE` (`0.0`, every display frame). Positive finite values clamp
     /// to `>= 1.0` Hz and wake on their own timer (`LoopTrack.frameInterval()`); `Cycle.DISPLAY_RATE`,
     /// non-positive, or non-finite values return to display-rate sampling. Other loop kinds keep theirs.
@@ -129,6 +159,20 @@ public struct LoopSpec: Sendable, Equatable {
         switch copy.kind {
         case .rotation, .rotationPaced:
             copy.kind = (hz == Cycle.DISPLAY_RATE) ? .rotation : .rotationPaced(fps: hz)
+        case .conicAngle, .conicAnglePaced:
+            copy.kind = hz == Cycle.DISPLAY_RATE ? .conicAngle : .conicAnglePaced(fps: hz)
+        case .dashPhase, .dashPhasePaced:
+            copy.kind = hz == Cycle.DISPLAY_RATE ? .dashPhase : .dashPhasePaced(fps: hz)
+        case let .slide(from, to):
+            if hz != Cycle.DISPLAY_RATE {
+                copy.kind = .slidePaced(from: from, to: to, easing: .easeInOut, fps: hz)
+            }
+        case let .slideEased(from, to, easing), let .slidePaced(from, to, easing, _):
+            if hz != Cycle.DISPLAY_RATE {
+                copy.kind = .slidePaced(from: from, to: to, easing: easing, fps: hz)
+            } else if case .slidePaced = kind {
+                copy.kind = easing == .easeInOut ? .slide(from: from, to: to) : .slideEased(from: from, to: to, easing: easing)
+            }
         case .opacityCycle(var cycle):
             cycle.fps = hz
             copy.kind = .opacityCycle(cycle)
@@ -164,9 +208,10 @@ private func isOneShotKind(_ kind: LoopKind) -> Bool {
     }
 }
 
-private func isSlideKind(_ kind: LoopKind) -> Bool {
+private func supportsTimes(_ kind: LoopKind) -> Bool {
     switch kind {
-    case .slide, .slideEased: return true
+    case .slide, .slideEased, .slidePaced, .conicAngle, .conicAnglePaced, .dashPhase, .dashPhasePaced:
+        return true
     default: return false
     }
 }
@@ -181,7 +226,7 @@ public struct LoopTrack: Sendable {
     }
 
     public private(set) var spec: LoopSpec
-    /// Finite repetition count for slide loops (`.slide` / `.slideEased`); `nil` repeats forever.
+    /// Finite count for slides, angle sweeps and dash cycles. `nil` repeats forever.
     public private(set) var times: UInt32?
     private var phaseState: PhaseState
     private var phase0: Double
@@ -199,14 +244,14 @@ public struct LoopTrack: Sendable {
         self.amplitude = amp
     }
 
-    /// Starts a track whose slide loop (`.slide` or `.slideEased`) plays `times` periods and then
+    /// Starts a slide, conic-angle or dash-phase loop that plays `times` periods and then
     /// rests at its end pose (`to`), matching CSS `animation-iteration-count` with
-    /// `animation-fill-mode: forwards`. Non-slide loop kinds ignore `times`.
+    /// `animation-fill-mode: forwards`. Other kinds ignore `times`.
     public init(spec: LoopSpec, times: UInt32, now: Double) {
         precondition(spec.period.isFinite && spec.period > 0.0, "LoopTrack period must be finite and positive")
         precondition(spec.delay.isFinite && spec.delay >= 0.0, "LoopTrack delay must be finite and non-negative")
         self.spec = spec
-        let effectiveTimes: UInt32? = isSlideKind(spec.kind) ? times : nil
+        let effectiveTimes: UInt32? = supportsTimes(spec.kind) ? times : nil
         self.times = effectiveTimes
         self.phaseState = (effectiveTimes == 0) ? .done : .playing(since: now + spec.delay)
         self.phase0 = 0.0
@@ -226,11 +271,11 @@ public struct LoopTrack: Sendable {
         if isOneShotKind(spec.kind) {
             return true
         }
-        return isSlideKind(spec.kind) && times != nil
+        return supportsTimes(spec.kind) && times != nil
     }
 
     private var totalDuration: Double {
-        if let n = times, isSlideKind(spec.kind) {
+        if let n = times, supportsTimes(spec.kind) {
             return spec.period * Double(n)
         }
         return spec.period
@@ -244,7 +289,7 @@ public struct LoopTrack: Sendable {
         case .done: return 1.0
         }
         if isFinite {
-            if isSlideKind(spec.kind) {
+            if supportsTimes(spec.kind) {
                 let n = times ?? 0
                 if n == 0 { return 1.0 }
                 let elapsed = now - since
@@ -276,7 +321,7 @@ public struct LoopTrack: Sendable {
     /// restarts the track from `now`.
     public mutating func retimeWithTimes(spec newSpec: LoopSpec, times newTimes: UInt32?, at now: Double) {
         precondition(newSpec.period.isFinite && newSpec.period > 0.0, "LoopTrack period must be finite and positive")
-        let effectiveTimes: UInt32? = isSlideKind(newSpec.kind) ? newTimes : nil
+        let effectiveTimes: UInt32? = supportsTimes(newSpec.kind) ? newTimes : nil
         if spec == newSpec && times == effectiveTimes { return }
         let newFinite = isOneShotKind(newSpec.kind) || effectiveTimes != nil
         if isFinite || newFinite {
@@ -298,7 +343,11 @@ public struct LoopTrack: Sendable {
     /// Cools to rest without stopping or resetting phase. Reversal inherits envelope velocity.
     /// A finite track that cooled mid-play carries on from where its phase had reached; one
     /// that played out stays `.done` and does not replay.
-    public mutating func setEnabled(_ enabled: Bool, at now: Double) {
+    public mutating func setEnabled(_ enabled: Bool, at now: Double, snap: Bool = false) {
+        if snap {
+            amplitude.set(enabled ? 1 : 0)
+            return
+        }
         amplitude.animateTo(enabled ? 1.0 : 0.0, anim: Anim(curve: .spring(Spring(duration: 0.18, bounce: 0.0))), at: now)
     }
 
@@ -325,6 +374,22 @@ public struct LoopTrack: Sendable {
     }
 
     /// True while the track needs frames at `now`.
+    public func held(_ reducedMotion: Bool) -> Bool { spec.held(reducedMotion) }
+
+    /// A held loop may still be easing home after its element dropped it.
+    /// Only kinds whose calm pose uses the envelope need those frames.
+    public func heldStill(at now: Double, reducedMotion: Bool) -> Bool {
+        guard held(reducedMotion) else { return false }
+        switch spec.kind {
+        case .opacityCycle, .rotation, .rotationPaced, .conicAngle, .conicAnglePaced,
+             .dashPhase, .dashPhasePaced, .opacity:
+            return true
+        case .sequence(let s) where !s.isRepeating: return true
+        case .shadow(let s) where !s.isRepeating: return true
+        default: return amplitude.isSettled(at: now)
+        }
+    }
+
     public func isActive(at now: Double) -> Bool {
         switch phaseState {
         case .done:
@@ -347,12 +412,35 @@ public struct LoopTrack: Sendable {
         return nil
     }
 
+    /// Time until a piecewise slide starts moving again. A finite slide never
+    /// sleeps beyond its last period. The envelope must already be at rest.
+    public func dwellRemaining(at now: Double) -> Double? {
+        let easing: Easing
+        switch spec.kind {
+        case let .slideEased(_, _, e), let .slidePaced(_, _, e, _): easing = e
+        default: return nil
+        }
+        guard case .piecewise = easing, now.isFinite, isActive(at: now), amplitude.isSettled(at: now),
+              case let .playing(since) = phaseState, now >= since, spec.mode == .wrap else { return nil }
+        let phase = phase(at: now)
+        guard let end = easing.flatSegmentEnd(phase) else { return nil }
+        var delay = (end - phase) * spec.period
+        let left = times == nil ? Double.infinity : totalDuration - (now - since)
+        if end == 1, delay < left - spec.period * 1e-9, easing.sample(Float(phase)) == easing.sample(0),
+           let headEnd = easing.flatSegmentEnd(0), headEnd < 1 {
+            delay += headEnd * spec.period
+        }
+        delay = min(delay, left)
+        return delay.isFinite && delay > max(1e-9, spec.period * 1e-12) ? delay : nil
+    }
+
     /// A paced loop's timer interval. Continuous tracks use the host's frame request.
     public func frameInterval() -> Double? {
         switch spec.kind {
         case .opacityCycle(let c):
             return c.frameInterval()
-        case .rotationPaced(let fps), .scalePaced(_, _, let fps):
+        case .rotationPaced(let fps), .scalePaced(_, _, let fps), .slidePaced(_, _, _, let fps),
+             .conicAnglePaced(let fps), .dashPhasePaced(let fps):
             let hz = normalizeFps(fps)
             return hz != Cycle.DISPLAY_RATE ? (1.0 / Double(hz)) : nil
         case .sequence(let s):
@@ -372,15 +460,18 @@ public struct LoopTrack: Sendable {
     }
 
     public func sampleAt(now: Double, wall: Double, reduced: Bool) -> Float {
+        let reduced = held(reduced)
         let ph = reduced ? Float(0.0) : Float(phase(at: now))
         switch spec.kind {
         case .sequence:
             return pose(at: now, reduced: reduced)?.opacity ?? 1.0
         case .opacityCycle(let c):
             return reduced ? c.still : c.sample(at: wall)
-        case .rotation, .rotationPaced:
+        case .rotation, .rotationPaced, .conicAngle, .conicAnglePaced:
             return ph * (.pi * 2.0)
-        case .slide, .slideEased, .scale, .scalePaced, .shadow:
+        case .dashPhase, .dashPhasePaced:
+            return ph
+        case .slide, .slideEased, .slidePaced, .scale, .scalePaced, .shadow:
             return 1.0
         case let .opacity(low, high):
             let triangle = ph < 0.5 ? ph * 2.0 : (1.0 - ph) * 2.0
@@ -392,6 +483,7 @@ public struct LoopTrack: Sendable {
     /// (`LoopTrack::scale`). Reduced motion holds the calm first pose; removing a periodic loop
     /// cools toward `1.0`.
     public func scale(at now: Double, reduced: Bool) -> Float? {
+        let reduced = held(reduced)
         switch spec.kind {
         case let .scale(low, high), let .scalePaced(low, high, _):
             let ph = reduced ? Float(0.0) : Float(phase(at: now))
@@ -410,6 +502,7 @@ public struct LoopTrack: Sendable {
     /// for other kinds or a `ShadowSequence.release()` track that isn't playing
     /// (`LoopTrack::shadow_pose`).
     public func shadowPose(at now: Double, reduced: Bool) -> (beat: ShadowBeat, weight: Float)? {
+        let reduced = held(reduced)
         guard case let .shadow(frames) = spec.kind else { return nil }
         switch frames.mode {
         case .repeating:
@@ -426,6 +519,7 @@ public struct LoopTrack: Sendable {
 
     /// A `slide`'s offset in fractions of the node's own size.
     public func offset(at now: Double, reduced: Bool) -> Vec2? {
+        let reduced = held(reduced)
         let from: Vec2
         let to: Vec2
         let easing: Easing
@@ -434,7 +528,7 @@ public struct LoopTrack: Sendable {
             from = f
             to = t
             easing = .easeInOut
-        case let .slideEased(f, t, e):
+        case let .slideEased(f, t, e), let .slidePaced(f, t, e, _):
             from = f
             to = t
             easing = e
@@ -465,6 +559,7 @@ public struct LoopTrack: Sendable {
     }
 
     public func pose(at now: Double, reduced: Bool) -> Beat? {
+        let reduced = held(reduced)
         guard case let .sequence(frames) = spec.kind else { return nil }
         switch frames.mode {
         case .repeating:

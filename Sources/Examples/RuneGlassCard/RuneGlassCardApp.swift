@@ -429,7 +429,7 @@ public enum RuneGlassCardApp {
         )
 
         let parsed = ToolingArgs.parse(Array(arguments.dropFirst()))
-        let patternApp = App<Void>(
+        var patternApp = App<Void>(
             title: "Glass card pattern",
             size: canvasSize,
             minSize: canvasSize,
@@ -447,24 +447,26 @@ public enum RuneGlassCardApp {
             )
         ) { hud in
             hud.show()
-            if !parsed.isHeadlessRequested && environment["GLASS_CARD_MANUAL"] == nil {
-                DispatchQueue.global(qos: .utility).async {
+            if !parsed.isHeadlessRequested && !arguments.contains("--headless") && environment["GLASS_CARD_MANUAL"] == nil {
+                DispatchQueue.global(qos: .utility).async { [weak hud] in
                     while true {
                         Thread.sleep(forTimeInterval: 1.6)
+                        guard let hud else { return }
                         hud.update { pill in pill.expanded.toggle() }
                     }
                 }
             }
         }
 
-        if !parsed.isHeadlessRequested,
+        if !parsed.isHeadlessRequested && !arguments.contains("--headless"),
            let secStr = environment["GLASS_CARD_SECONDS"],
            let seconds = Double(secStr),
            seconds > 0 {
             let handle = patternApp.handle()
-            DispatchQueue.global(qos: .utility).async {
-                Thread.sleep(forTimeInterval: seconds)
-                handle.quit()
+            patternApp = patternApp.onReady { window in
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) {
+                    if !window.isClosed { handle.quit() }
+                }
             }
         }
 
@@ -501,7 +503,6 @@ public enum RuneGlassCardApp {
         )
         .args([])
 
-        let traceArgs: [String] = environment["GLASS_CARD_TRACE"].map { ["--native", "--trace", $0] } ?? []
         var cardApp = App<GlassCardState>(
             title: "Glass card",
             size: canvasSize,
@@ -518,7 +519,10 @@ public enum RuneGlassCardApp {
         .scene("floating") { s, _ in s.docked = false; s.measure = false; s.layout = .single }
         .scene("docked") { s, _ in s.docked = true; s.measure = false; s.layout = .single }
         .scene("measure") { s, _ in s.docked = false; s.measure = true; s.layout = .single }
-        .args(traceArgs)
+
+        if let path = environment["GLASS_CARD_TRACE"] {
+            cardApp = cardApp.args(["--native", "--trace", path])
+        }
 
         if let maxStr = environment["GLASS_CARD_MAX_MATERIALS"], let maxCount = Int(maxStr) {
             cardApp = cardApp.maxNativeMaterials(maxCount)
@@ -526,19 +530,23 @@ public enum RuneGlassCardApp {
 
         let cardHandle = cardApp.handle()
         let parsed = ToolingArgs.parse(Array(arguments.dropFirst()))
-        if !parsed.isHeadlessRequested {
-            if environment["GLASS_CARD_MANUAL"] == nil {
-                DispatchQueue.global(qos: .utility).async {
-                    while true {
-                        Thread.sleep(forTimeInterval: 1.6)
-                        cardHandle.update(toggleCardAuto)
+        if !parsed.isHeadlessRequested && !arguments.contains("--headless") {
+            // Building a spec also happens for deterministic, in-process
+            // headless runs. Start the wall clock only for a live window.
+            cardApp = cardApp.onReady { window in
+                if environment["GLASS_CARD_MANUAL"] == nil {
+                    DispatchQueue.global(qos: .utility).async {
+                        while true {
+                            Thread.sleep(forTimeInterval: 1.6)
+                            guard !window.isClosed else { return }
+                            cardHandle.update(toggleCardAuto)
+                        }
                     }
                 }
-            }
-            if let secStr = environment["GLASS_CARD_SECONDS"], let seconds = Double(secStr), seconds > 0 {
-                DispatchQueue.global(qos: .utility).async {
-                    Thread.sleep(forTimeInterval: seconds)
-                    cardHandle.quit()
+                if let secStr = environment["GLASS_CARD_SECONDS"], let seconds = Double(secStr), seconds > 0 {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) {
+                        if !window.isClosed { cardHandle.quit() }
+                    }
                 }
             }
         }

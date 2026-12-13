@@ -9,15 +9,11 @@ extension Color {
     public func brightness(_ factor: Float) -> Color {
         if !factor.isFinite || factor == 1 { return self }
         if factor <= 0 { return Color(r: 0, g: 0, b: 0, a: a) }
-        func encode(_ c: Float) -> Float {
-            let x = min(max(c, 0), 1)
-            return x <= 0.0031308 ? x * 12.92 : 1.055 * powf(x, 1 / 2.4) - 0.055
+        // Scale before clamping. A P3 highlight can exceed the sRGB display
+        // range and still become representable when dimmed.
+        func scale(_ lin: Float) -> Float {
+            Color.extendedSrgbDecode(min(max(Color.extendedSrgbEncode(lin) * factor, 0), 1))
         }
-        func decode(_ c: Float) -> Float {
-            let x = min(max(c, 0), 1)
-            return x <= 0.04045 ? x / 12.92 : powf((x + 0.055) / 1.055, 2.4)
-        }
-        func scale(_ lin: Float) -> Float { decode(min(max(encode(lin) * factor, 0), 1)) }
         return Color(r: scale(r), g: scale(g), b: scale(b), a: a)
     }
 }

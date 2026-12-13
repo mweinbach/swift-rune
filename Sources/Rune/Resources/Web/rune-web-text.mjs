@@ -1,5 +1,20 @@
+import { describeTables, sfntTables } from './rune-web-sfnt.mjs';
+import { CanvasSpaceCache, canvasStripWidth, measureCanvasRun } from './rune-web-platform-text.mjs';
+import {nativeViewImport} from './rune-native-view.mjs';
+import { isWoff2, maxFontBytes, urlFontDescriptor, woff2Metadata } from './rune-web-woff2.mjs';
+import { recordPanic } from './rune-web-panic.mjs';
+import { historyImport } from './rune-web-navigation.mjs';
 import { wakeRuneBrowser } from './rune-web-wake.mjs';
 import { createRuneSpellImports } from './rune-web-spell.mjs';
+import { createRuneHighlightImports } from './rune-web-highlights.mjs';
+import { createRuneMermaidImports } from './rune-web-mermaid.mjs';
+import { createRuneIntlImports } from './rune-web-intl.mjs';
+import { createRuneColorIconImports } from './rune-web-color-icons.mjs';
+import { createRuneMathCanvasImports } from './rune-web-math-raster.mjs';
+import { createRuneStorageImports } from './rune-web-storage.mjs';
+import { runeAppBadge } from './rune-web-badge.mjs';
+import { createRuneNotificationImports } from './rune-web-notifications.mjs';
+import { createRuneDevStateImports } from './rune-web-dev-state.mjs';
 import { isFixedPitchAsset, writeFixedPitchCells } from './rune-web-fixed-pitch.mjs';
 // Font shaping, bidi selection geometry and glyph coverage use the browser's installed
 // font fallback. Rune owns line breaking, styles, atlas packing and drawing.
@@ -7,12 +22,43 @@ import { withRunePageClock } from './rune-page-clock.mjs';
 
 const utf8 = new TextDecoder('utf-8', { ignoreBOM: true });
 const asciiOffsets = Uint32Array.from({ length: 257 }, (_, i) => i);
-const utf16be = new TextDecoder('utf-16be');
 const pendingFonts = new WeakMap();
 const bundledFonts = new WeakMap();
 const fontSources = new WeakMap();
 const fontPages = new WeakMap();
 const reactorFonts = new WeakMap();
+const fontGenerations = new WeakMap();
+
+function fontGeneration(doc) { return fontGenerations.get(doc) ?? 0; }
+function advanceFontGeneration(doc) {
+    if (doc) fontGenerations.set(doc, fontGeneration(doc) + 1);
+}
+const ownedFaces = new WeakSet();
+
+// Browser fallback runs use host @font-face rules. Recompute their geometry when those
+// fonts finish loading, ignoring Rune's own registrations and temporary shaping aliases.
+function watchDocumentFonts(doc, changed) {
+    const fonts = doc?.fonts;
+    let live = true;
+    const loaded = event => {
+        if (!live) return;
+        const faces = event?.fontfaces;
+        if (faces?.length && Array.from(faces).every(face => ownedFaces.has(face))) return;
+        advanceFontGeneration(doc);
+        changed();
+    };
+    fonts?.addEventListener?.('loadingdone', loaded);
+    if (fonts?.status === 'loading') fonts.ready?.then(() => loaded()).catch(() => {});
+    return () => {
+        live = false;
+        fonts?.removeEventListener?.('loadingdone', loaded);
+    };
+}
+
+function addFace(doc, face) {
+    ownedFaces.add(face);
+    doc.fonts.add(face);
+}
 const defaultFontDirectory = new URL('../Fonts/', import.meta.url);
 const interFiles = ['Inter-Regular', 'Inter-Medium', 'Inter-SemiBold'];
 let aliasCount = 0;
@@ -36,14 +82,16 @@ function wordSegmenter(language) {
 const genericFamilies = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui',
     'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'emoji', 'math', 'fangsong']);
 
-function installFont(doc, source, { bundled = false, startup = false, firstCut = false } = {}) {
+function installFont(doc, source, { bundled = false, startup = false, firstCut = false, additive = false } = {}) {
     const { bytes, info, face } = source;
     let families = fontSources.get(doc);
     if (!families) fontSources.set(doc, families = new Map());
     const key = info.family.toLowerCase();
     let faces = families.get(key);
     if (!faces) families.set(key, faces = new Map());
-    const slot = [face.weight, face.style, face.stretch].join('/');
+    const style = [face.weight, face.style, face.stretch].join('/');
+    // A Unicode subset augments the same face instead of evicting the last shard.
+    const slot = additive ? style + '/' + (sourceCount + 1) : style;
     const previous = faces.get(slot);
     const page = pageFonts(doc);
     if (bundled && (page.appFamilies.has(key) || (previous && !previous.bundled))) return;
@@ -59,7 +107,8 @@ function installFont(doc, source, { bundled = false, startup = false, firstCut =
         }
     }
     if (previous) doc.fonts.delete(previous.face);
-    doc.fonts.add(face);
+    addFace(doc, face);
+    advanceFontGeneration(doc);
     faces.set(slot, { bytes, ...info, face, bundled, firstCut, asciiFixedPitch: source.asciiFixedPitch, id: ++sourceCount });
     const { colorFamilies } = page;
     if ([...faces.values()].some(source => source.color)) colorFamilies.add(key);
@@ -78,73 +127,61 @@ function cssFamilyKey(css) {
 
 // Preserve quoted commas and escaped characters when walking the authored stack.
 // CSSOM normalizes multi-word names, quotes, and generic families for Canvas.
-function familyStack(style, raw, fallback) {
-    const tokens = raw.match(/(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\.|[^"',\\])+/gu) ?? [];
-    const families = [];
-    for (const token of tokens) {
-        const value = token.trim();
-        if (!value) continue;
+function safeFamily(style, value) {
+    if (style) {
         style.fontFamily = '';
         style.fontFamily = value;
-        let css = style.fontFamily || CSS.escape(value);
-        if (/^(?:inherit|initial|unset|revert|revert-layer)$/i.test(css)) css = JSON.stringify(value);
-        const key = cssFamilyKey(css);
-        families.push({ css, key: !css.startsWith('"') && genericFamilies.has(key) ? null : key });
+        const css = style.fontFamily;
+        if (css && !/^(?:inherit|initial|unset|revert|revert-layer)$/i.test(css)) return css;
+    } else {
+        // Workers lack a CSSStyleDeclaration. Quote names explicitly, keeping
+        // the distinction between a literal "serif" and the generic serif.
+        if (genericFamilies.has(value.toLowerCase()) || /^(?:-apple-system|BlinkMacSystemFont)$/i.test(value)) return value;
+        if (/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/u.test(value)) return value;
     }
-    if (families.at(-1)?.css !== fallback) families.push({ css: fallback, key: null });
+    return JSON.stringify(value);
+}
+
+export function familyStack(style, raw, fallback, bundled = false) {
+    const tokens = raw.match(/(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\.|[^"',\\])+/gu) ?? [];
+    if (bundled) tokens.push(fallback === 'monospace' ? 'IBM Plex Mono' : 'Inter');
+    const families = [];
+    const seen = new Set();
+    for (const token of tokens) {
+        const value = token.replace(/[\u0000-\u001f\u007f-\u009f]/gu, '').trim();
+        if (!value) continue;
+        const css = safeFamily(style, value);
+        const key = cssFamilyKey(css);
+        if (!key || key === 'rune platform' || seen.has(key)) continue;
+        seen.add(key);
+        families.push({ css, key: !/^["']/.test(css) && genericFamilies.has(key) ? null : key });
+    }
+    for (const name of [fallback === 'monospace' ? 'ui-monospace' : 'system-ui', fallback]) {
+        if (!families.some(f => f.key === null && f.css.toLowerCase() === name)) families.push({ css: name, key: null });
+    }
     return families;
 }
 
 // Swift AppSpec supplies font bytes. FontFace requires an explicit CSS family; obtain
 // the family, weight and style from the sfnt name and OS/2 tables.
-function fontDescriptor(bytes) {
-    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (bytes.length < 12) return null;
-    const tags = new Map();
-    const tableCount = data.getUint16(4);
-    for (let i = 0; i < tableCount; ++i) {
-        const pos = 12 + i * 16;
-        if (pos + 16 > bytes.length) return null;
-        const tag = String.fromCharCode(...bytes.subarray(pos, pos + 4));
-        const offset = data.getUint32(pos + 8);
-        const size = data.getUint32(pos + 12);
-        if (offset + size > bytes.length) return null;
-        tags.set(tag, [offset, size]);
+function fontDescriptor(bytes, url, woff2Descriptor, declared) {
+    if (isWoff2(bytes)) {
+        const metadata = woff2Metadata(bytes);
+        if (metadata) return metadata.then(({ bytes, tables }) => describeTables(bytes, tables, declared));
+        const hint = woff2Descriptor?.(bytes, url) ?? urlFontDescriptor(url);
+        if (!hint?.family) return null;
+        const weight = declared?.get(hint.family.toLowerCase())?.get(Number(hint.weight ?? 400));
+        return { style: 'normal', ...hint, weight: weight ?? hint.weight ?? '400' };
     }
-    const name = tags.get('name');
-    if (!name || name[1] < 6) return null;
-    const end = name[0] + name[1];
-    const count = data.getUint16(name[0] + 2);
-    const strings = name[0] + data.getUint16(name[0] + 4);
-    let family, priority = 0;
-    for (let i = 0; i < count; ++i) {
-        const p = name[0] + 6 + 12 * i;
-        if (p + 12 > end) return null;
-        const platform = data.getUint16(p);
-        const id = data.getUint16(p + 6);
-        const pos = strings + data.getUint16(p + 10);
-        const length = data.getUint16(p + 8);
-        if (![0, 3].includes(platform) || ![1, 16].includes(id) || pos + length > end) continue;
-        const score = (id === 16 ? 2 : 0) + (data.getUint16(p + 4) === 0x409 ? 2 : 1);
-        if (score > priority) {
-            family = utf16be.decode(bytes.subarray(pos, pos + length));
-            priority = score;
-        }
-    }
-    if (!family) return null;
-    const os2 = tags.get('OS/2');
-    const weight = os2 && os2[1] >= 6 ? data.getUint16(os2[0] + 4) : 400;
-    const italic = os2 && os2[1] >= 64 && (data.getUint16(os2[0] + 62) & 1);
-    const widths = ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal',
-        'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'];
-    const stretch = os2 && os2[1] >= 8 ? widths[data.getUint16(os2[0] + 6) - 1] : undefined;
-    return { family, weight: String(Math.min(1000, Math.max(1, weight))), style: italic ? 'italic' : 'normal', stretch: stretch ?? 'normal',
-        color: ['COLR', 'CBDT', 'sbix', 'SVG '].some(tag => tags.has(tag)) };
+    return describeTables(bytes, sfntTables(bytes), declared);
 }
 
 function closestFace(faces, line) {
-    const distance = face => Math.abs(Number(face.weight) - line.weight) +
-        ((face.style === 'italic') === Boolean(line.italic) ? 0 : 1000);
+    const distance = face => {
+        const [low, high = low] = face.weight.split(' ').map(Number);
+        return Math.max(0, low - line.weight, line.weight - high) +
+            ((face.style !== 'normal') === Boolean(line.italic) ? 0 : 1000);
+    };
     return [...faces.values()].reduce((a, b) => distance(a) <= distance(b) ? a : b);
 }
 
@@ -152,16 +189,13 @@ function closestFace(faces, line) {
 // cmaps keep the browser's white platform mask. The bytes have already loaded
 // as a FontFace, but their table offsets still need bounds checks here.
 function nominalGlyphs(bytes) {
+    if (isWoff2(bytes)) return null;
     const font = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (font.byteLength < 12 || 12 + font.getUint16(4) * 16 > font.byteLength) return null;
-    let cmap, glyphCount = 0;
-    for (let i = 0; i < font.getUint16(4); ++i) {
-        const record = 12 + 16 * i, tag = font.getUint32(record);
-        const offset = font.getUint32(record + 8), size = font.getUint32(record + 12);
-        if (offset + size > font.byteLength) return null;
-        if (tag === 0x636d6170) cmap = new DataView(bytes.buffer, bytes.byteOffset + offset, size);
-        if (tag === 0x6d617870 && size >= 6) glyphCount = font.getUint16(offset + 4);
-    }
+    const tags = sfntTables(bytes);
+    const mask = tags?.get('cmap'), maxp = tags?.get('maxp');
+    if (!mask || !maxp || maxp[1] < 6) return null;
+    const cmap = new DataView(bytes.buffer, bytes.byteOffset + mask[0], mask[1]);
+    const glyphCount = font.getUint16(maxp[0] + 4);
     if (!cmap || !glyphCount || cmap.byteLength < 4 || 4 + 8 * cmap.getUint16(2) > cmap.byteLength) return null;
     const tables = new Map();
     for (let i = 0; i < cmap.getUint16(2); ++i) {
@@ -333,6 +367,7 @@ function registeredCell(doc, line, start, end) {
 const advanceProbes = new WeakMap();
 const probeGapEm = 4;
 function advanceProbe(source) {
+    if (isWoff2(source.bytes)) return null;
     if (advanceProbes.has(source)) return advanceProbes.get(source);
     const bytes = source.bytes instanceof Uint8Array ? source.bytes.slice() : new Uint8Array(source.bytes.slice(0));
     const d = new DataView(bytes.buffer);
@@ -369,13 +404,42 @@ function advanceProbe(source) {
 
 // For callers that perform their own WebAssembly instantiation. Resolve memory
 // lazily because instance.exports does not exist when the imports are prepared.
-export function createRuneTextImports(getMemory, doc = globalThis.document, spellDictionaries = []) {
+function createTextContext(doc) {
+    // Prefer the owner document so its @font-face set is visible to Swift's
+    // detached measurement canvas. A worker shares its own fonts with an
+    // OffscreenCanvas. Either implementation can be disabled by host policy.
+    const options = { willReadFrequently: true };
+    try {
+        const context = doc?.createElement?.('canvas')?.getContext?.('2d', options);
+        if (context) return context;
+    } catch {}
+    try {
+        return new globalThis.OffscreenCanvas(64, 64).getContext('2d', options);
+    } catch { return null; }
+}
+
+// The browser's canvas API needs an explicit base direction in workers.
+// Honor the first strong letter for runs without an authored direction.
+function canvasDirection(text) {
+    for (const value of text) {
+        if (value === '\u200f' || value === '\u061c') return 'rtl';
+        if (value === '\u200e') return 'ltr';
+        if (!/\p{Letter}/u.test(value)) continue;
+        return /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1eeff}]/u.test(value) ? 'rtl' : 'ltr';
+    }
+    return 'ltr';
+}
+
+export function createRuneTextImports(getMemory, doc = globalThis.document, spellDictionaries = [], woff2Descriptor, bundled = false, storageComplete, notificationEvent, highlightsReady, mermaidExports) {
     const runs = new Map();
     const aliases = new Map();
     const familyStacks = [new Map(), new Map()];
     const fixedPitchStyles = new Map();
+    const spaceMetrics = new CanvasSpaceCache();
+    let maskStrip;
     // Tokens belong to this reactor and document. A retired token is never reassigned.
     const geometryTokens = new Map();
+    const nameCollators = new Map();
     let nextGeometryToken = 3;
     let next = 1, root, spans, explicitSpans, range, familyStyle, defaultContext, unkernedContext, svgClusterOwners;
     const memory = () => getMemory().buffer;
@@ -536,12 +600,13 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
     }
 
     function lineOrigin(line) {
+        if (!root) return 0;
         mountSpan(measurementSpan(line));
         return line.origin ??= line.element.getBoundingClientRect().left;
     }
 
     function contextFor(line) {
-        if (line.kerning !== 'none' || 'fontKerning' in defaultContext) return defaultContext;
+        if (!root || line.kerning !== 'none' || 'fontKerning' in defaultContext) return defaultContext;
         // WebKit takes kerning from an attached canvas's CSS when its 2D context
         // lacks fontKerning. A separate canvas keeps regular lines using native kerning.
         if (!unkernedContext) {
@@ -556,7 +621,13 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
     function measure(line, ptr, size) {
         const context = contextFor(line);
         applyFont(context, line);
-        const m = context.measureText(line.text);
+        if (maskStrip?.owner === line) maskStrip = undefined;
+        // A standalone shape can follow an explicit font invalidation without a
+        // document loading event. Keep the host cache inside the synchronous scene
+        // so it never revives an evicted Swift face box or an old baseline.
+        const m = sceneBatchDepth > 0
+            ? spaceMetrics.measure(context, line, fontGeneration(doc), sceneBatchEpoch)
+            : context.measureText(line.text);
         const ascent = m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent;
         const descent = m.fontBoundingBoxDescent ?? m.actualBoundingBoxDescent;
         const x = Math.floor(-m.actualBoundingBoxLeft);
@@ -574,6 +645,7 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
             out.setFloat32(ptr + 36, context.measureText('H').actualBoundingBoxAscent, true);
         }
         line.baseline = ascent;
+        line.inkRight = right;
         line.shaping = null;
         line.clusterOwners = null;
         line.resolvedInk = null;
@@ -587,6 +659,7 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
         // Only range, caret and ink queries need a DOM position. Canvas supplies the metrics above.
         line.origin = undefined;
         line.carets?.clear();
+        if (!root) line.prefixWidths = new Map([[0, 0], [line.text.length, m.width]]);
         line.tile = null;
     }
 
@@ -747,8 +820,40 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
     }
 
     function coverage(line, x, y, width, height, rgb = 0xffffff) {
+        const generation = fontGeneration(doc);
         const last = line.tile;
-        if (last && last.x === x && last.y === y && last.width === width && last.height === height && last.rgb === rgb) return last;
+        if (last && last.x === x && last.y === y && last.width === width && last.height === height &&
+            last.rgb === rgb && last.generation === generation) return last;
+
+        // A WASI text run arrives already shaped and kerned by Canvas. Read
+        // horizontally adjacent native tiles together without changing the
+        // original pen, coverage columns, clipping or bilinear neighbors.
+        // The reactor holds at most one strip, independent of retained lines.
+        let strip = maskStrip;
+        if (strip?.owner !== line || strip.generation !== generation || strip.rgb !== rgb ||
+            strip.y !== y || strip.height !== height || x < strip.x || x + width > strip.x + strip.width) {
+            const mayBatch = (width === 256 || width === 257) && height <= 129 &&
+                !line.clusters && !line.clip && !line.numericMaskSource;
+            const right = mayBatch ? line.inkRight + (width - 256) : x + width;
+            const span = Math.min(canvasStripWidth(height), right - x);
+            if (!(span > width)) {
+                const image = readCoverage(line, x, y, width, height, rgb);
+                return line.tile = { x, y, width, height, rgb, generation, ...image };
+            }
+            const image = readCoverage(line, x, y, span, height, rgb);
+            strip = maskStrip = { owner: line, x, y, width: span, height, rgb, generation, ...image };
+        }
+        const mask = new Uint8Array(width * height);
+        copyMaskColumns(strip.mask, strip.width, x - strip.x, mask, width, 0, width, height);
+        let rgba;
+        if (strip.rgba) {
+            rgba = new Uint8ClampedArray(width * height * 4);
+            copyMaskColumns(strip.rgba, strip.width * 4, (x - strip.x) * 4, rgba, width * 4, 0, width * 4, height);
+        }
+        return line.tile = { x, y, width, height, rgb, generation, mask, rgba };
+    }
+
+    function readCoverage(line, x, y, width, height, rgb) {
         const context = contextFor(line), canvas = context.canvas;
         // A native tile is at most 256 × 128, plus one neighbor for filtering.
         // Keep that working surface across cells. A larger ownership probe gets
@@ -803,13 +908,30 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
         } else {
             for (let i = 0; i < mask.length; ++i) mask[i] = ink[i * 4 + 3];
         }
-        return line.tile = { x, y, width, height, rgb, mask, rgba };
+        return { mask, rgba };
     }
 
     function bounds(line, start, end) {
         return unitBounds(line, line.offsets[start], line.offsets[end]);
     }
+    // Prefix widths preserve contextual kerning across graphemes. The WASM
+    // offsets table converts UTF-8 indices to UTF-16 before this lookup.
+    function prefixWidth(line, end) {
+        const widths = line.prefixWidths;
+        if (widths.has(end)) return widths.get(end);
+        applyFont(defaultContext, line);
+        const width = defaultContext.measureText(line.text.slice(0, end)).width;
+        widths.set(end, width);
+        return width;
+    }
     function unitBounds(line, from, to) {
+        if (!root) {
+            const first = prefixWidth(line, from), last = prefixWidth(line, to);
+            const left = line.direction === 'rtl'
+                ? prefixWidth(line, line.text.length) - Math.max(first, last)
+                : Math.min(first, last);
+            return { left, width: Math.abs(last - first) };
+        }
         mountSpan(measurementSpan(line));
         const first = line.chunks[line.chunkAt[from]], last = line.chunks[line.chunkAt[to > from ? to - 1 : to]];
         range.setStart(first.node, from - first.start);
@@ -876,7 +998,7 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
                         const face = new FontFace(name, bytes, { weight: source.weight, style: source.style, stretch: source.stretch,
                             featureSettings: settings.featureSettings, variationSettings: settings.variationSettings });
                         if (face.status === 'loaded') {
-                            doc.fonts.add(face);
+                            addFace(doc, face);
                             aliases.set(cacheKey, alias = { key: cacheKey, family: name, face, users: 0 });
                         }
                     }
@@ -960,7 +1082,20 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
         return line.shaping;
     }
 
+    let workerSegmenter;
     function fallbackCluster(line, from) {
+        if (!root) {
+            // Prefer the same grapheme boundaries used by the surrounding
+            // editor. Older workers still keep surrogate pairs together.
+            if (!line.segments && typeof Intl?.Segmenter === 'function') {
+                workerSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+                line.segments = workerSegmenter.segment(line.text);
+            }
+            const part = line.segments?.containing?.(from);
+            if (part) return { owner: part.index, end: part.index + part.segment.length };
+            const owner = from && line.text.codePointAt(from - 1) > 0xffff ? from - 1 : from;
+            return { owner, end: owner + (line.text.codePointAt(owner) > 0xffff ? 2 : 1) };
+        }
         if (svgClusterOwners === undefined) {
             // Some SVG engines report independently measured character boxes
             // for a shaped lam-alef. Such boxes may even hit the next letter.
@@ -1058,7 +1193,12 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
         // marks. Only use the isolated draw when its coverage matches the
         // original native line, including the space around the entire cell.
         const rect = unitBounds(line, owner, end);
-        const pen = rect.left - lineOrigin(line);
+        // DOM ranges can round an integer pen one 1/64 px layout unit down.
+        // Flooring that coordinate would add a blank column to the extracted
+        // mask. Accept the snapped pen only after comparing its native ink below.
+        const measured = rect.left - lineOrigin(line);
+        const integer = Math.round(measured);
+        const pen = Math.abs(measured - integer) <= 1 / 64 ? integer : measured;
         const text = line.text.slice(owner, end);
         applyFont(context, line);
         const m = context.measureText(text);
@@ -1096,7 +1236,36 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
 
     return {
         ...createRuneSpellImports(getMemory, doc, spellDictionaries),
+        ...createRuneDevStateImports(getMemory),
+        ...createRuneStorageImports(getMemory, storageComplete, doc?.defaultView ?? globalThis),
+        ...createRuneNotificationImports(getMemory, doc, notificationEvent),
+        ...createRuneIntlImports(getMemory),
+        ...createRuneHighlightImports(getMemory, highlightsReady),
+        ...createRuneMermaidImports(getMemory, mermaidExports),
+        ...createRuneMathCanvasImports(getMemory, doc),
+        ...createRuneColorIconImports(getMemory, doc),
         wake(delay) { wakeRuneBrowser(getMemory(), delay); },
+        compareNames(a, aLen, b, bLen, tag, tagLen) {
+            const language = string(tag, tagLen);
+            let collator = nameCollators.get(language);
+            if (collator === undefined) {
+                try {
+                    collator = new Intl.Collator(language || undefined, {
+                        numeric: true, sensitivity: 'accent',
+                    });
+                } catch {
+                    collator = null;
+                }
+                if (nameCollators.size === 32) nameCollators.delete(nameCollators.keys().next().value);
+                nameCollators.set(language, collator);
+            }
+            if (!collator) return 2;
+            return Math.sign(collator.compare(string(a, aLen), string(b, bLen)));
+        },
+        appBadge: runeAppBadge,
+        timezoneOffset(epochMilliseconds) {
+            return -60 * new Date(epochMilliseconds).getTimezoneOffset();
+        },
         word_range(ptr, size, position, result) {
             const text = string(ptr, size);
             const segment = wordSegmenter('und')?.segment(text).containing(position);
@@ -1118,9 +1287,11 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
             if (/^win/i.test(name)) return 3;
             return 0;
         },
-        create(ptr, count, familyPtr, familyLen, size, weight, italic, mono, direction, metrics, metricsSize, willConfigure = 0) {
-            if (!doc?.documentElement || count <= 0) return 0;
-            if (!root) {
+        create(ptr, count, familyPtr, familyLen, size, weight, italic, mono, direction, metrics, metricsSize, willConfigure = 0, explicitInter = -1) {
+            if (count <= 0) return 0;
+            defaultContext ??= createTextContext(doc);
+            if (!defaultContext) return 0;
+            if (!root && doc?.documentElement && doc.createRange && doc.defaultView?.getComputedStyle) {
                 root = doc.createElement('div');
                 // These reads finish synchronously. A document-wide live Range for every
                 // retained line would also make the browser update them all on removal.
@@ -1140,10 +1311,8 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
                 // Shaping spans reset inherited styles. Keep their layout measurable while hiding the whole subtree.
                 root.style.cssText = 'all:initial;position:fixed;left:0;top:0;visibility:hidden;opacity:0;pointer-events:none;contain:layout style;';
                 familyStyle = doc.createElement('span').style;
-                defaultContext = doc.createElement('canvas').getContext('2d', { willReadFrequently: true });
             }
-            if (!defaultContext) return 0;
-            if (!root.isConnected) doc.documentElement.append(root);
+            if (root && !root.isConnected) doc.documentElement.append(root);
             const text = string(ptr, count);
             const family = string(familyPtr, familyLen);
             // CSS parsing depends on the declared stack and its generic fallback.
@@ -1151,10 +1320,21 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
             const stacks = familyStacks[mono ? 1 : 0];
             let families = stacks.get(family);
             if (!families) {
-                families = familyStack(familyStyle, family, mono ? 'monospace' : 'sans-serif');
+                families = familyStack(familyStyle, family, mono ? 'monospace' : 'sans-serif', bundled);
                 if (stacks.size >= 64) stacks.clear();
                 stacks.set(family, families);
             }
+            // The Swift descriptor retains authorship across fallback expansion
+            // and alias resolution. Older reactors still supply a raw CSS list.
+            const bundle = reactorFonts.get(getMemory())?.bundle;
+            if (bundle?.observe && size > 0.002 && Number.isFinite(size) && text) {
+                const explicit = explicitInter < 0
+                    ? familyStack(familyStyle, family, mono ? 'monospace' : 'sans-serif').some(f => f.key === 'inter')
+                    : explicitInter !== 0;
+                bundle.observe(text, families, weight, italic, explicit);
+            }
+            if (!(size > 0 && Number.isFinite(size))) size = 14;
+            weight = Math.max(1, Math.min(1000, weight || 0));
             const prefix = (italic ? 'italic ' : '') + weight + ' ' + size + 'px ';
             const font = prefix + families.map(f => f.css).join(', ');
             const explicitDirection = direction === 2 ? 'rtl' : direction === 1 ? 'ltr' : null;
@@ -1178,7 +1358,8 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
                 /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u.test(text);
             const line = { text, font, baseFont: font, prefix, families, aliases: [], size, weight, italic, kerning: 'normal',
                 offsets, hasColor, carets: null, explicitDirection, direction: explicitDirection };
-            if (!explicitDirection) {
+            if (!root) line.direction ??= canvasDirection(line.text);
+            else if (!explicitDirection) {
                 mountSpan(measurementSpan(line));
                 line.direction = doc.defaultView.getComputedStyle(line.element).direction;
             }
@@ -1215,10 +1396,21 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
                 line.element.style.font = line.font;
                 line.element.lang = line.lang;
             }
-            const features = string(featurePtr, featureLen), axes = string(axisPtr, axisLen);
+            // Plain strings remain valid for older Swift modules. A leading
+            // unit separator introduces per-face settings, with the empty
+            // key holding the explicitly authored, family-independent list.
+            let features = string(featurePtr, featureLen), perFace;
+            const axes = string(axisPtr, axisLen);
+            if (features.startsWith('\u001f')) {
+                try {
+                    const table = JSON.parse(features.slice(1));
+                    if (table && typeof table[''] === 'string') perFace = table;
+                } catch { /* Ignore malformed optional feature settings. */ }
+                features = perFace?.[''] ?? '';
+            }
             line.kerning = features.split(',').some(s => s.startsWith('kern=') && Number(s.slice(5)) === 0) ? 'none' : 'normal';
             if (line.element) line.element.style.fontKerning = line.kerning;
-            line.configuredStack = Boolean(features || axes);
+            line.configuredStack = Boolean(features || axes || perFace);
             if (line.configuredStack) {
                 const stack = [];
                 for (const family of line.families) {
@@ -1230,7 +1422,13 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
                     // Canvas has no per-draw arbitrary OpenType settings. A private
                     // FontFace using the original bytes supplies them to Canvas and DOM.
                     const src = closestFace(faces, line);
-                    const key = JSON.stringify([src.id, features, axes]);
+                    const actual = perFace && Object.hasOwn(perFace, family.key) && typeof perFace[family.key] === 'string'
+                        ? perFace[family.key] : features;
+                    if (!actual && !axes) {
+                        stack.push(family.css);
+                        continue;
+                    }
+                    const key = JSON.stringify([src.id, actual, axes]);
                     let alias = aliases.get(key);
                     if (!alias) {
                         const settings = (value, integer) => value.split(',').filter(Boolean).map(item => {
@@ -1240,9 +1438,9 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
                         }).filter(Boolean).join(', ') || 'normal';
                         const family = 'RuneFont' + (++aliasCount);
                         const face = new FontFace(family, src.bytes, { weight: src.weight, style: src.style, stretch: src.stretch,
-                            featureSettings: settings(features, true), variationSettings: settings(axes, false) });
+                            featureSettings: settings(actual, true), variationSettings: settings(axes, false) });
                         if (face.status === 'loaded') {
-                            doc.fonts.add(face);
+                            addFace(doc, face);
                             aliases.set(key, alias = { key, family, face, source: src, users: 0 });
                         }
                     }
@@ -1264,6 +1462,7 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
             line?.svgText?.parentNode.remove();
             line?.probe?.element.remove();
             line?.element?.remove();
+            if (maskStrip?.owner === line) maskStrip = undefined;
             runs.delete(id);
             if (!runs.size) root?.remove();
         },
@@ -1290,6 +1489,23 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
                     const rect = bounds(line, index, index + 1);
                     return [rect.left - lineOrigin(line), rect.width, caret(line, index), caret(line, index + 1)];
                 })) return;
+            }
+            // Worker shaping has no DOM ranges. Carets share prefix
+            // advances across adjacent cells, including surrogate pairs
+            // and ligatures. Preserve kerning across the whole source run.
+            if (!root && count > 1 && count <= 8192) {
+                const pending = new Set();
+                for (let i = 0; i < ints.length; i += 7) {
+                    const start = line.offsets[ints[i]], end = line.offsets[ints[i + 1]];
+                    if (!line.prefixWidths.has(start)) pending.add(start);
+                    if (!line.prefixWidths.has(end)) pending.add(end);
+                }
+                if (pending.size) {
+                    applyFont(defaultContext, line);
+                    const ends = Array.from(pending);
+                    const widths = measureCanvasRun(defaultContext, line.text, [0, line.text.length, ends.length], ends);
+                    ends.forEach((end, i) => line.prefixWidths.set(end, widths[i]));
+                }
             }
             const origin = lineOrigin(line);
             for (let i = 0; i < ints.length; i += 7) {
@@ -1354,28 +1570,106 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
             new Uint8Array(memory(), destination >>> 0, rgba.length).set(rgba);
             return 1;
         },
-        font_url(ptr, count, late) {
-            if (doc?.fonts && count) requestFont(getMemory(), doc, string(ptr, count), Boolean(late));
+        panic(message, n, location, locationLength, phase, phaseLength) {
+            recordPanic(getMemory(), string(message, n), string(location, locationLength), string(phase, phaseLength));
+        },
+        native_view(op, id, ptr, length) {
+            return nativeViewImport(getMemory(), doc, op, id, length ? string(ptr, length) : '');
+        },
+        // Only the WebHello example imports this callback. Keep its observations
+        // local to the document hosting this reactor, including nested fixtures.
+        hello_proof_report(kind, ptr, length) {
+            const win = doc?.defaultView;
+            if (!win) return;
+            const data = JSON.parse(string(ptr, length));
+            const key = ['__runeFramesDrawn', '__inputProof', '__keyboardResizeProof', '__textboxMirrorProof',
+                '__imageProof', '__imageScaledProof', '__auditProof', '__auditScroll'][kind];
+            if (!key) return;
+            if (kind === 4 || kind === 5) {
+                const {name, ...image} = data;
+                (win[key] ??= {})[name] = image;
+                return;
+            }
+            if (kind !== 7) {
+                const counter = kind === 0 ? 'count' : 'polls';
+                data[counter] = (win[key]?.[counter] ?? 0) + 1;
+            }
+            win[key] = data;
+        },
+        // The WebHello pose proof compares the two render paths in the
+        // document that owns this reactor, including when loaded in a frame.
+        pose_proof_frame(draws, views, wheelFrames, poseFrames, writes, bytes, rejected, ptr, count, gpu) {
+            const win = doc?.defaultView;
+            if (!win) return;
+            const rejections = Array.from(new BigUint64Array(memory(), ptr >>> 0, count), Number);
+            Object.assign(win.__poseProof ??= {}, {
+                draws: draws >>> 0, views: views >>> 0, wheelFrames: Number(wheelFrames), poseFrames: Number(poseFrames),
+                pose16bWrites: Number(writes), poseBytes: Number(bytes), rejectedTotal: Number(rejected),
+                rejections, rendererKind: gpu ? 'gpu' : 'cpu',
+            });
+        },
+        pose_proof_encoded(seq, updateMs, encodeMs) {
+            const win = doc?.defaultView;
+            if (!win) return;
+            const proof = win.__poseProof ??= {};
+            (proof.frameTimes ??= []).push({seq: Number(seq), updateMs, encodeMs});
+        },
+        document_color_scheme(dark) {
+            const style = doc?.documentElement?.style;
+            if (style) style.colorScheme = dark ? 'dark' : 'light';
+        },
+        history(op, ptr, length, out, capacity) {
+            return historyImport(doc?.defaultView ?? globalThis.window, memory(), op, ptr, length, out, capacity);
+        },
+        font_weight(ptr, count, weight, low, high) {
+            const state = fontState(getMemory(), doc);
+            if (!count) { state.declared = new Map(); return; }
+            if (!(low >= 1 && low <= high && high <= 1000 && Number.isFinite(weight))) return;
+            const key = string(ptr, count).toLowerCase();
+            let cuts = state.declared.get(key);
+            if (!cuts) state.declared.set(key, cuts = new Map());
+            if (!cuts.has(weight)) cuts.set(weight, low + ' ' + high);
+        },
+        font_url(ptr, count, mode) {
+            if (!count) return;
+            if (mode === 2 || mode === 3) {
+                requestDemandFont(getMemory(), doc, string(ptr, count), mode === 3, woff2Descriptor);
+            } else if (doc?.fonts) requestFont(getMemory(), doc, string(ptr, count), Boolean(mode), woff2Descriptor);
         },
         font(ptr, count) {
-            if (!doc?.fonts || !count) return 0;
-            const bytes = new Uint8Array(memory(), ptr >>> 0, count >>> 0).slice();
-            const info = fontDescriptor(bytes);
-            if (!info) return 0;
+            if (!doc?.fonts || !count || (count >>> 0) > maxFontBytes || typeof FontFace !== 'function') return 0;
             try {
-                const face = new FontFace(info.family, bytes, info);
-                if (face.status === 'error') return 0;
                 const key = getMemory();
-                const pending = pendingFonts.get(key) ?? [];
-                function register() {
-                    installFont(doc, { bytes, info, face }, { startup: !fontState(key, doc).presented });
+                const view = new Uint8Array(key.buffer, ptr >>> 0, count >>> 0);
+                // Inspect SFNTs before retaining the one copy needed for aliases,
+                // atlas coverage and later CSS overrides. Wasm memory can detach
+                // as soon as the import returns.
+                const compressed = isWoff2(view);
+                let bytes = compressed ? view.slice() : view;
+                const state = fontState(key, doc);
+                const info = fontDescriptor(bytes, null, woff2Descriptor, state.declared);
+                if (!info) return 0;
+                // Swift registers a private, renamed SFNT while installing a fetched
+                // face. Keep its family but hand the browser the compact original.
+                if (!compressed) bytes = state.wire && /^RuneL[0-9a-f]{20}-0$/.test(info.family)
+                    ? state.wire : view.slice();
+                function prepare(info) {
+                    if (!info) throw new Error('No usable font name');
+                    const face = new FontFace(info.family, bytes, info);
+                    if (face.status === 'error') throw new Error('Invalid font ' + info.family);
+                    const register = () => installFont(doc, { bytes, info, face }, { startup: !fontState(key, doc).presented });
+                    // Preserve synchronous registration for decoded SFNTs. WOFF2 metadata is
+                    // asynchronous, and participates in the same first-presentation barrier.
+                    return face.status === 'loaded' ? Promise.resolve(register()) : face.load().then(register);
                 }
-                // Make an already decoded face available immediately while waking Swift only
-                // after its font-registration call has returned through the Wasm import.
-                const ready = face.status === 'loaded' ? Promise.resolve(register()) : face.load().then(register);
-                pending.push(ready.then(() => notifyFontChange(doc)).catch(error =>
-                    console.warn('Rune could not register font ' + info.family, error)));
-                pendingFonts.set(key, pending);
+                const ready = info instanceof Promise ? info.then(prepare) : prepare(info);
+                const done = ready.then(() => notifyFontChange(doc)).catch(error =>
+                    console.warn('Rune could not register font', error));
+                if (!state.presented) {
+                    const pending = pendingFonts.get(key) ?? [];
+                    pending.push(done);
+                    pendingFonts.set(key, pending);
+                }
                 return 1;
             } catch { return 0; }
         }
@@ -1387,7 +1681,7 @@ export function runeTextFontsReady(memory) {
     pendingFonts.delete(memory);
     const state = reactorFonts.get(memory);
     if (state?.eager.size) {
-        pending.push(loadAppFonts(state.doc, state.eager, true));
+        pending.push(loadAppFonts(state, state.eager, true, state.woff2Descriptor));
         state.eager.clear();
     }
     return pending.length ? Promise.all(pending) : null;
@@ -1402,52 +1696,182 @@ function pageFonts(doc) {
 }
 
 function notifyFontChange(doc) {
+    advanceFontGeneration(doc);
     for (const changed of pageFonts(doc).changed) changed();
 }
 
 function fontState(memory, doc) {
     let state = reactorFonts.get(memory);
-    if (!state) reactorFonts.set(memory, state = { doc, eager: new Set(), late: new Set(), presented: false });
+    if (!state) reactorFonts.set(memory, state = { doc, eager: new Set(), late: new Set(), presented: false,
+        responders: new Set(), completed: new Map(), declared: new Map(), mounts: 0,
+        lateResponders: new Set(), lateSeen: new Set() });
     return state;
 }
 
-async function fetchFace(url, family, weight) {
+// The only registrations allowed to use the fetched WOFF2 are synchronous
+// imports from this transfer. A collection may select a different member.
+function withFontWire(state, bytes, transfer) {
+    const previous = state.wire;
+    state.wire = bytes?.length >= 8 && isWoff2(bytes) &&
+        new DataView(bytes.buffer, bytes.byteOffset, 8).getUint32(4) !== 0x74746366 ? bytes : null;
+    try { return transfer(); }
+    finally { state.wire = previous; }
+}
+
+async function downloadFont(url) {
     const response = await fetch(url);
     if (!response.ok) throw new Error(url + ' returned HTTP ' + response.status);
+    if (Number(response.headers?.get('content-length')) > maxFontBytes) throw new Error('Oversized font at ' + url);
     const bytes = new Uint8Array(await response.arrayBuffer());
-    const info = family ? { family, weight, style: 'normal' } : fontDescriptor(bytes);
-    if (!info) throw new Error('Unrecognized TrueType/OpenType font at ' + url);
+    if (bytes.length > maxFontBytes) throw new Error('Oversized font at ' + url);
+    return bytes;
+}
+
+async function fetchFace(url, family, weight, woff2Descriptor, declared) {
+    return decodeFace(await downloadFont(url), url, family, weight, woff2Descriptor, declared);
+}
+
+async function decodeFace(bytes, url, family, weight, woff2Descriptor, declared) {
+    const info = family ? { family, weight, style: 'normal' } : await fontDescriptor(bytes, url, woff2Descriptor, declared);
+    if (!info) throw new Error('Unrecognized TrueType/OpenType/WOFF2 font at ' + url);
     const [face, asciiFixedPitch] = await Promise.all([new FontFace(info.family, bytes, info).load(), isFixedPitchAsset(bytes)]);
     return { bytes, info, face, asciiFixedPitch };
 }
 
-function loadAppFonts(doc, requested, startup = false) {
-    const { urls } = pageFonts(doc);
+function loadAppFonts(state, requested, startup = false, woff2Descriptor, demand = false, additive = false) {
+    const { doc, declared } = state;
+    const page = pageFonts(doc);
+    const { urls } = page;
     const fresh = [...requested].filter(url => !urls.has(url));
+    if (!startup) {
+        // Start all transfers immediately. Decode in declaration order, one file
+        // per document at a time. A slow fetch needn't block other batches.
+        let prior = Promise.resolve();
+        for (const url of fresh) {
+            const failed = error => {
+                if (!demand) console.warn('Rune could not load font ' + url, error);
+                return null;
+            };
+            const download = downloadFont(url).catch(failed);
+            const ready = prior.then(() => download).then(bytes => {
+                if (!bytes) return null;
+                const result = (page.decoding ?? Promise.resolve()).then(async () => {
+                    const source = await decodeFace(bytes, url, null, null, woff2Descriptor, declared);
+                    installFont(doc, source, { startup, additive });
+                    if (!demand) deliverLateFont(state, url, bytes);
+                    notifyFontChange(doc);
+                    return source;
+                }).catch(failed);
+                page.decoding = result.then(() => {});
+                return result;
+            });
+            urls.set(url, ready);
+            prior = ready;
+        }
+        return Promise.all([...requested].map(async url => {
+            const source = await urls.get(url);
+            // URL downloads are page-wide. Each reactor has its own registry.
+            if (!demand && source && deliverLateFont(state, url, source.bytes)) notifyFontChange(doc);
+            return source;
+        }));
+    }
     if (fresh.length) {
-        // Parallel downloads, registration in declaration order, and one wake for the batch.
-        const batch = Promise.all(fresh.map(url => fetchFace(url).catch(error => {
-            console.warn('Rune could not load font ' + url, error);
+        // Eager fonts remain a single, ordered first-presentation barrier.
+        const batch = Promise.all(fresh.map(url => fetchFace(url, null, null, woff2Descriptor, declared).catch(error => {
+            if (!demand) console.warn('Rune could not load font ' + url, error);
             return null;
         }))).then(sources => {
-            for (const source of sources) if (source) installFont(doc, source, { startup });
+            for (const source of sources) if (source) installFont(doc, source, { startup, additive });
             if (sources.some(Boolean)) notifyFontChange(doc);
+            return sources;
         });
-        for (const url of fresh) urls.set(url, batch);
+        fresh.forEach((url, i) => urls.set(url, batch.then(sources => sources[i])));
     }
-    return Promise.all(new Set([...requested].map(url => urls.get(url))));
+    return Promise.all([...requested].map(url => urls.get(url)));
 }
 
-function requestFont(memory, doc, path, late) {
+function deliverLateFont(state, url, bytes) {
+    const respond = state.lateResponders.values().next().value;
+    if (!respond || state.lateSeen.has(url)) return false;
+    state.lateSeen.add(url);
+    return withFontWire(state, bytes, () => respond(bytes));
+}
+
+// Deduplication uses the absolute URL. Swift keys rules by the original URL.
+// Respond once per reactor even if several of its canvases share the page.
+async function requestDemandFont(memory, doc, path, additive, woff2Descriptor) {
+    const state = fontState(memory, doc);
+    let bytes = null;
+    try {
+        const url = new URL(path, doc.baseURI).href;
+        if (doc.fonts && typeof FontFace === 'function') {
+            const [source] = await loadAppFonts(state, [url], false, woff2Descriptor, true, additive);
+            bytes = source?.bytes ?? null;
+        }
+    } catch { /* Failed slots are latched in OnDemandFonts. */ }
+    // Even a bad URL can be requested during a Swift layout. Wait for that turn to return.
+    await Promise.resolve();
+    const respond = state.responders.values().next().value;
+    if (respond) withFontWire(state, bytes, () => respond(path, bytes));
+    else state.completed.set(path, bytes);
+}
+
+function requestFont(memory, doc, path, late, woff2Descriptor) {
     let url;
     try { url = new URL(path, doc.baseURI).href; }
     catch (error) { console.warn('Rune could not resolve font ' + path, error); return; }
     const state = fontState(memory, doc);
     if (state.presented) {
-        loadAppFonts(doc, [url]);
+        loadAppFonts(state, [url], false, woff2Descriptor);
     } else {
+        state.woff2Descriptor = woff2Descriptor;
         (late ? state.late : state.eager).add(url);
     }
+}
+
+// The canvas API does not expose the face selected for each run. Use cmap
+// coverage for registered faces, and a distinct advance for ambiguous stacks
+// (system or page fonts and WOFF2). A missing primary can fall through to the
+// cut while CJK missing from both faces must not start a download.
+function usesCutInter(doc, text, families, weight, italic, cuts) {
+    const index = families.findIndex(f => f.key === 'inter');
+    if (index < 0) return false;
+    const cut = closestFace(cuts, { weight, italic });
+    if (!cut.firstCut) return false;
+    if (cut.nominal === undefined) cut.nominal = nominalGlyphs(cut.bytes);
+    const before = families.slice(0, index);
+    const registered = fontSources.get(doc);
+    const earlier = before.map(f => {
+        const sources = registered?.get(f.key);
+        if (!sources?.size) return null;
+        const source = closestFace(sources, { weight, italic });
+        if (source.nominal === undefined) source.nominal = nominalGlyphs(source.bytes);
+        return source.nominal;
+    });
+    const ambiguous = earlier.includes(null);
+    for (const scalar of text) {
+        const cp = scalar.codePointAt(0);
+        if (!cut.nominal?.(cp) || earlier.some(covered => covered?.(cp))) continue;
+        if (!ambiguous) return true;
+        // Keep the probe private to this check, including on pages that never
+        // use Inter. Use a fixed size so fractional CSS advances stay visible.
+        const bytes = advanceProbe(cut), context = createTextContext(doc);
+        if (!bytes || !context) return false;
+        const name = 'RuneFont' + (++aliasCount);
+        const face = new FontFace(name, bytes, { weight: cut.weight, style: cut.style });
+        if (face.status !== 'loaded') return false;
+        addFace(doc, face);
+        try {
+            const stack = families.map(f => f.css);
+            const prefix = (italic ? 'italic ' : '') + weight + ' 16px ';
+            context.font = prefix + stack.join(', ');
+            const base = context.measureText(text).width;
+            stack.splice(index, 0, name);
+            context.font = prefix + stack.join(', ');
+            return context.measureText(text).width - base > 8;
+        } finally { doc.fonts.delete(face); }
+    }
+    return false;
 }
 
 function loadBundledFonts(doc, url, firstCut) {
@@ -1459,51 +1883,87 @@ function loadBundledFonts(doc, url, firstCut) {
         fetchFace(new URL(directory + file + '.ttf', url), 'Inter', String(400 + 100 * index)));
     const faces = [...inter(firstCut ? 'web/first/' : ''),
         fetchFace(new URL('IBMPlexMono-Regular.ttf', url), 'IBM Plex Mono', '400')];
-    let full;
+    let full, armed = false, demanded = false;
+    function cuts() {
+        if (pageFonts(doc).appFamilies.has('inter')) return;
+        const faces = fontSources.get(doc)?.get('inter');
+        return faces?.size && [...faces.values()].some(s => s.firstCut) ? faces : undefined;
+    }
+    function fetchIfReady() {
+        if (!armed || !demanded || full || !cuts()) return full;
+        // Publish all three weights together. A failed batch never replaces a
+        // single cut or retries on another island's first frame.
+        full = Promise.all(inter('web/')).then(sources => {
+            if (!cuts()) return;
+            for (const source of sources) installFont(doc, source, { bundled: true });
+            notifyFontChange(doc);
+        }).catch(error => console.warn('Rune kept the first-cut Inter faces', error));
+        return full;
+    }
     const entry = {
         ready: Promise.all(faces).then(sources => {
             for (const source of sources) installFont(doc, source, { bundled: true, firstCut: firstCut && source.info.family === 'Inter' });
         }).catch(error => { loads.delete(key); throw error; }),
+        observe: firstCut ? (text, families, weight, italic, explicit) => {
+            const sources = cuts();
+            if (!sources || !(explicit || usesCutInter(doc, text, families, weight, italic, sources))) return;
+            demanded = true;
+            entry.observe = null;
+            fetchIfReady();
+        } : null,
         complete() {
-            if (!firstCut || full) return full;
-            const { appFamilies } = pageFonts(doc);
-            const sources = fontSources.get(doc)?.get('inter');
-            if (appFamilies.has('inter') || !sources || ![...sources.values()].some(source => source.firstCut)) return;
-            // Publish all three weights together, and keep every first cut on a failed download.
-            full = Promise.all(inter('web/')).then(sources => {
-                if (appFamilies.has('inter')) return;
-                for (const source of sources) installFont(doc, source, { bundled: true });
-                notifyFontChange(doc);
-            }).catch(error => console.warn('Rune kept the first-cut Inter faces', error));
-            return full;
+            armed = true;
+            return fetchIfReady();
         }
     };
     loads.set(key, entry);
     return entry;
 }
 
-export function mountRuneTextFonts(memory, doc, changed) {
+export function mountRuneTextFonts(memory, doc, changed, respond, lateRespond) {
     const state = fontState(memory, doc);
     const { changed: listeners } = pageFonts(state.doc);
     listeners.add(changed);
+    const stopWatching = watchDocumentFonts(state.doc, changed);
+    let mounted = true;
+    ++state.mounts;
+    if (lateRespond) state.lateResponders.add(lateRespond);
+    if (respond) {
+        state.responders.add(respond);
+        for (const [path, bytes] of state.completed) withFontWire(state, bytes, () => respond(path, bytes));
+        state.completed.clear();
+    }
     return {
         presented() {
             state.presented = true;
-            const ready = [state.bundle?.complete(), loadAppFonts(state.doc, state.late)];
+            const ready = [state.bundle?.complete(), loadAppFonts(state, state.late, false, state.woff2Descriptor)];
             state.late.clear();
             return Promise.all(ready);
         },
-        dispose() { listeners.delete(changed); state.presented = false; }
+        dispose() {
+            if (!mounted) return;
+            mounted = false;
+            stopWatching();
+            listeners.delete(changed);
+            state.responders.delete(respond);
+            state.lateResponders.delete(lateRespond);
+            if (!--state.mounts) state.presented = false;
+        }
     };
 }
 
 // Supply the same WASI imports as for a regular reactor. Pass fontDirectory: null
 // to use installed fonts and any FontFace instances already registered by the page.
+// In browsers without Brotli Compression Streams, woff2Descriptor(bytes, urlOrNull) may
+// supply a FontFace descriptor including family for byte-only or fingerprinted assets.
 export async function instantiateRuneBrowser(source, imports, {
-    fontDirectory = defaultFontDirectory, document: doc = globalThis.document, spellDictionaries = []
+    fontDirectory = defaultFontDirectory, document: doc = globalThis.document, spellDictionaries = [], woff2Descriptor
 } = {}) {
     let instance;
-    const namespaces = { ...imports, rune_text: createRuneTextImports(() => instance.exports.memory, doc, spellDictionaries) };
+    const namespaces = { ...imports, rune_text: createRuneTextImports(() => instance.exports.memory, doc, spellDictionaries, woff2Descriptor, Boolean(fontDirectory && doc?.fonts),
+        (...result) => instance.exports.rune_web_storage_completed?.(...result),
+        (...result) => instance.exports.rune_notify_web_event?.(...result),
+        () => instance.exports.rune_web_highlights_ready?.(), () => instance.exports) };
     if (imports?.wasi_snapshot_preview1) {
         namespaces.wasi_snapshot_preview1 = withRunePageClock(imports.wasi_snapshot_preview1, () => instance?.exports.memory);
     }
@@ -1514,7 +1974,7 @@ export async function instantiateRuneBrowser(source, imports, {
     const result = binary instanceof Response ? await WebAssembly.instantiateStreaming(binary, namespaces) :
         await WebAssembly.instantiate(binary, namespaces);
     instance = result.instance ?? result;
-    if (doc?.fonts && fontDirectory) {
+    if (doc?.fonts && typeof FontFace === 'function' && fontDirectory) {
         const directory = new URL(fontDirectory, import.meta.url);
         // Reactors predating font invalidation and custom four-file bundles use full faces up front.
         const firstCut = directory.href === defaultFontDirectory.href && !!instance.exports.rune_web_fonts_changed;

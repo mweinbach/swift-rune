@@ -109,7 +109,7 @@ struct Sync2921CoreApiLivePrefsMarksTests {
     func trackedAllHoldDetectsMutation() {
         let a = Tracked<Int>(10)
         let b = Tracked<String>("hello")
-        let snap: [(UInt32, UInt64)] = [(a.id, a.version), (b.id, b.version)]
+        let snap: [(UInt64, UInt64)] = [(a.id, a.version), (b.id, b.version)]
 
         #expect(trackedAllHold(snap) == true)
         let reads = TrackedReads(entries: snap)

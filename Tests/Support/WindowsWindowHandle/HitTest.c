@@ -1,6 +1,8 @@
 /*
  * Run in a Visual Studio developer prompt with clang on PATH, from the package root.
- * clang -std=c11 -ISources/CRuneWin32/include Tests/Support/WindowsWindowHandle/HitTest.c Sources/CRuneWin32/Win32.c -o hit-test.exe -lopengl32 -lgdi32 -luser32 -lshell32 -ldwmapi -limm32
+ * Compile with -ISources/CRuneWin32/include -ISources/CRuneProcwatch/include.
+ * Link the CRuneWin32 target objects and libraries from Package.swift plus
+ * Sources/CRuneProcwatch/OSVersion.c for the shared Windows build query.
  * The test shows two inactive windows, queries one point in their client areas, and
  * closes them. A second GUI thread makes same-thread WM_NCHITTEST forwarding insufficient.
  */
@@ -58,6 +60,14 @@ static int present_and_hit(RuneWinWindow *window, int color, POINT point, HWND e
     return hit && shown;
 }
 
+static int check_alpha_and_target(HWND hwnd, POINT point, HWND target, BYTE alpha) {
+    DwmFlush();
+    BYTE actual = 0;
+    DWORD flags = 0;
+    return GetLayeredWindowAttributes(hwnd, NULL, &actual, &flags) && (flags & LWA_ALPHA)
+        && actual == alpha && WindowFromPoint(point) == target;
+}
+
 int main(void) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RECT workspace;
@@ -82,7 +92,28 @@ int main(void) {
         POINT point = {x + 33, y + 33};
         passed = present_and_hit(window, 0, point, overlay)
               && rune_win_click_through(window, 1) && present_and_hit(window, 1, point, below)
+              && rune_win_click_through(window, 0) && present_and_hit(window, 2, point, overlay)
+              && rune_win_window_opacity(window, 127, 0) && check_alpha_and_target(overlay, point, overlay, 127)
+              && rune_win_window_opacity(window, 0, 1) && rune_win_click_through(window, 0)
+              && check_alpha_and_target(overlay, point, below, 0)
+              && rune_win_click_through(window, 1) && rune_win_window_opacity(window, 255, 0)
+              && check_alpha_and_target(overlay, point, below, 255)
               && rune_win_click_through(window, 0) && present_and_hit(window, 2, point, overlay);
+        if (passed) {
+            // A replacement gets fresh GL names but keeps the original HWND,
+            // immutable pixel format, hit routing and front-buffer contents.
+            int pixel_format = GetPixelFormat(wglGetCurrentDC());
+            GLuint texture = 0;
+            glGenTextures(1, &texture);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            rune_win_manage_context_loss(window);
+            passed = pixel_format && glIsTexture(texture)
+                  && rune_win_recreate_gl(window, error, sizeof(error))
+                  && rune_win_hwnd(window) == overlay
+                  && GetPixelFormat(wglGetCurrentDC()) == pixel_format && !glIsTexture(texture)
+                  && present_and_hit(window, 1, point, overlay);
+            if (!passed) fprintf(stderr, "WGL recovery failed (%s)\n", error);
+        }
         rune_win_destroy(window);
     } else {
         fprintf(stderr, "%s\n", error);

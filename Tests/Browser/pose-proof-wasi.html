@@ -1,0 +1,304 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WebHello retained and plain pose scroll</title>
+<style>* { margin: 0 } #host { width: 480px; height: 640px } canvas { display: block; width: 100%; height: 100% }</style>
+<div id="host"></div>
+<pre id="result">Loading the pose proof…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { poseMagic } from '../../Sources/Rune/Resources/Web/rune-web-pose.mjs';
+import { watchGPUReset } from './gpu-reset.mjs';
+import { WASI, OpenFile, File, ConsoleStdout } from '/__rune/shim/index.js';
+
+const host = document.querySelector('#host'), result = document.querySelector('#result');
+const url = new URL(location.href), backend = url.searchParams.get('backend') ?? 'webgl2';
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const expect = (condition, message) => { if (!condition) throw Error(message); };
+const checkpoints = new Map();
+let module, writes = 0, restore;
+function observeProjectionWrites() {
+    if (backend === 'webgpu') {
+        const write = GPUQueue.prototype.writeBuffer;
+        GPUQueue.prototype.writeBuffer = function(buffer, offset, data, ...rest) {
+            if (buffer.label === 'Rune retained projection') {
+                expect(data.byteLength === 16 && offset === 0, 'Invalid WebGPU projection write');
+                ++writes;
+            }
+            return write.call(this, buffer, offset, data, ...rest);
+        };
+        restore = () => GPUQueue.prototype.writeBuffer = write;
+    } else {
+        const gl = WebGL2RenderingContext.prototype, locations = new WeakSet();
+        const get = gl.getUniformLocation, write = gl.uniform4fv;
+        gl.getUniformLocation = function(program, name) {
+            const location = get.call(this, program, name);
+            if (location && name === 'uPoseProjection') locations.add(location);
+            return location;
+        };
+        gl.uniform4fv = function(location, data, ...rest) {
+            if (locations.has(location)) {
+                expect(data.byteLength === 16, 'Invalid WebGL projection write');
+                ++writes;
+            }
+            return write.call(this, location, data, ...rest);
+        };
+        restore = () => { gl.getUniformLocation = get; gl.uniform4fv = write; };
+    }
+}
+
+async function run(mode) {
+    const retained = mode === 'retained';
+    const target = new URL(url);
+    target.searchParams.set('pose-proof', mode);
+    if (retained) {
+        // Exercise CPU handover on software adapters too, including on loss.
+        globalThis.RUNE_CPU_FIRST = 'gpu';
+        globalThis.__runeForceWebGL = backend === 'webgl2';
+    } else target.searchParams.set('gpu-first', '1');
+    history.replaceState(null, '', target);
+    delete window.__poseProof;
+    const canvas = document.createElement('canvas');
+    host.replaceChildren(canvas);
+    const wasi = new WASI(['rune-web-hello'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const loaded = await instantiateRuneBrowser(module ?? fetch('/__rune/web-hello.wasm'),
+        {wasi_snapshot_preview1: wasi.wasiImport});
+    module = loaded.module;
+    wasi.initialize(loaded.instance);
+    const api = loaded.instance.exports;
+    const reader = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently: true});
+    const sampleAt = [0, 4, 12];
+    let sample = 0, pixels, lost = 0, forced = false, recovered;
+    let startupCPU = false, recoveryCPU = false;
+    const surfaceSignals = [], backoff = [];
+    let pendingFailures = 0, failedDraws = 0, coveredPolls = 0;
+    let arms = 0, expectedWrites = 0;
+    const reset = retained && backend === 'webgpu' ? watchGPUReset() : null;
+    const redrawn = new Promise((resolve, reject) => {
+        recovered = resolve;
+        canvas.addEventListener('runerenderererror', event => reject(event.detail), {once: true});
+    });
+    const app = mountRuneBrowser(canvas, {exports: {...api,
+        rune_web_cpu_frame(...args) {
+            const size = api.rune_web_cpu_frame(...args);
+            if (size > 0 && window.__poseProof?.rendererKind === 'cpu') {
+                if (lost) recoveryCPU = true;
+                else startupCPU = true;
+            }
+            return size;
+        },
+        rune_web_gpu_lost() {
+            ++lost;
+            return api.rune_web_gpu_lost();
+        },
+        rune_web_scene(time, force) {
+            if (lost) forced ||= Boolean(force);
+            const length = api.rune_web_scene(time, force);
+            expectedWrites = writes;
+            if (length > 0) {
+                const packet = new DataView(api.memory.buffer, api.rune_web_buffer(0), length);
+                if (packet.getUint32(0, true) === poseMagic) {
+                    // A periodic cache trim can retire a live stream mid-test.
+                    // Count the new setup separately from the 16-byte updates.
+                    if (packet.getUint32(12, true)) ++arms;
+                    ++expectedWrites;
+                }
+            }
+            return length;
+        },
+        rune_web_poll_hidden(time) {
+            ++coveredPolls;
+            return api.rune_web_poll_hidden(time);
+        },
+        rune_web_surface_health(signal, length) {
+            const delay = api.rune_web_surface_health(signal, length);
+            surfaceSignals.push(signal);
+            if (signal === 0) {
+                expect(length > 0, 'No surface diagnostic');
+                backoff.push(delay);
+            }
+            return delay;
+        },
+        rune_web_scene_result(success) {
+            if (!success) {
+                expect(pendingFailures > 0, 'Unexpected draw failure');
+                --pendingFailures;
+                ++failedDraws;
+                return api.rune_web_scene_result(success);
+            }
+            expect(writes === expectedWrites, 'Wrong number of projection writes for this packet');
+            if (sampleAt.includes(sample)) {
+                const {width, height} = canvas;
+                reader.canvas.width = width;
+                reader.canvas.height = height;
+                reader.drawImage(canvas, 0, 0);
+                pixels = new Uint32Array(reader.getImageData(0, 0, width, height).data.buffer);
+            }
+            const flags = api.rune_web_scene_result(success);
+            if (lost) recovered();
+            return flags;
+        }
+    }}, {backend: retained ? undefined : backend, resizeTo: canvas});
+    try {
+        await app.ready;
+        await document.fonts.ready;
+        for (let i = 0; i < 4; ++i) await frame();
+        const proof = window.__poseProof;
+        expect(proof?.rendererKind === 'gpu' && proof.draws && proof.views && pixels,
+            'GPU proof did not start ' + JSON.stringify(proof));
+        expect(app.renderer?.api === (backend === 'webgpu' ? 'WebGPU' : 'WebGL 2'), 'Unexpected renderer');
+        expect(startupCPU === retained, 'Unexpected CPU startup policy');
+        const bounds = canvas.getBoundingClientRect();
+        const before = writes, startArm = arms, timings = [];
+        let views;
+        function sendWheel() {
+            pixels = null;
+            const event = new WheelEvent('wheel', {clientX: bounds.left + 170, clientY: bounds.top + 220,
+                deltaMode: 0, deltaY: 12, bubbles: true, cancelable: true});
+            canvas.dispatchEvent(event);
+            expect(event.defaultPrevented, 'Wheel ignored');
+        }
+        async function wheel() {
+            const previous = proof.draws;
+            sendWheel();
+            for (let i = 0; i < 120 && previous === proof.draws; ++i) await frame();
+            expect(previous < proof.draws, 'No wheel draw');
+        }
+        for (sample = 0; sample <= 12; ++sample) {
+            if (sample) {
+                const poses = proof.poseFrames;
+                await wheel();
+                if (!retained || proof.poseFrames > poses) timings.push(proof.frameTimes.at(-1));
+            }
+            if (sample === 2) views = proof.views;
+            if (sample > 2 && retained) expect(proof.views === views, 'Pose-only scroll rebuilt the view');
+            if (!sampleAt.includes(sample)) continue;
+            expect(pixels?.length, 'No image at ' + sample);
+            if (!retained) {
+                if (sample) expect(pixels.some((p, i) => p !== checkpoints.get(0)[i]), 'No visible scrolling');
+                checkpoints.set(sample, pixels);
+            } else {
+                const expected = checkpoints.get(sample);
+                expect(pixels.length === expected.length, 'Canvas size changed');
+                const different = pixels.findIndex((p, i) => p !== expected[i]);
+                expect(different === -1, 'Retained pixel mismatch at wheel ' + sample + ', pixel ' + different);
+            }
+        }
+        const observed = writes - before;
+        const {draws, wheelFrames, poseFrames, pose16bWrites, poseBytes, frameTimes, rejectedTotal, rejections} = proof;
+        const setups = arms - startArm;
+        const median = field => timings.map(t => t[field]).sort((a, b) => a - b)[Math.floor(timings.length / 2)];
+        const report = {draws, views: proof.views, wheelFrames, poseFrames, pose16bWrites, poseBytes, observed, setups,
+            rejectedTotal, medianUpdateMs: median('updateMs'), medianEncodeMs: median('encodeMs')};
+        expect(frameTimes.length === draws && frameTimes.every((f, i) =>
+            f.updateMs >= 0 && f.encodeMs >= 0 && (!i || f.seq > frameTimes[i - 1].seq)), 'Missing frame timings');
+        expect(rejections.reduce((s, n) => s + n, 0) === rejectedTotal, 'Inconsistent rejection counts');
+        expect(retained ? poseFrames >= 8 && pose16bWrites === poseFrames && poseBytes === 16 * pose16bWrites &&
+            setups >= 1 && observed === pose16bWrites + setups : !poseFrames && !pose16bWrites && !poseBytes && !observed,
+            'Unexpected pose writes ' + JSON.stringify(report));
+        if (!retained && backend === 'webgpu') {
+            // Exercise the Swift surface machine through the real WASI ABI,
+            // including a successful retry that resets the failure count.
+            const context = canvas.getContext('webgpu');
+            const configure = context.configure.bind(context);
+            const device = context.getConfiguration().device;
+            context.configure = config => {
+                expect(config.device === device, 'Device replaced for a surface error');
+                if (pendingFailures) throw new DOMException('Refusing surface', 'InvalidStateError');
+                configure(config);
+            };
+            async function until(done) {
+                for (let i = 0; i < 600; ++i) {
+                    if (done()) return;
+                    await frame();
+                }
+                throw Error('Surface stalled ' + JSON.stringify({surfaceSignals, failedDraws, backoff}));
+            }
+            try {
+                sample = 12; // Keep reading the canvas on successful submits.
+                pendingFailures = 1;
+                context.unconfigure();
+                sendWheel();
+                await until(() => pixels && surfaceSignals.at(-1) === 2);
+                expect(surfaceSignals.join() === '0,1,2' && backoff.join() === '50',
+                    'Swift did not acknowledge the successful retry');
+                expect(pixels.some((p, i) => p !== checkpoints.get(sample)[i]), 'Retry dropped the wheel event');
+
+                pendingFailures = 5;
+                context.unconfigure();
+                sendWheel();
+                await until(() => failedDraws === 6);
+                expect(backoff.join() === '50,50,100,200,400,0' && !pixels, 'Unexpected retry schedule ' + backoff);
+                const before = coveredPolls;
+                app.requestRedraw();
+                await until(() => coveredPolls > before);
+                expect(failedDraws === 6 && !pixels, 'Covered WASI work submitted another frame');
+                const oldWidth = canvas.width;
+                canvas.style.width = (bounds.width + 24) + 'px';
+                await until(() => pixels && canvas.width > oldWidth);
+                expect(!lost && surfaceSignals.slice(3).join() === '0,1,0,1,0,1,0,1,0,3',
+                    'Resize did not recover the same GPU ' + surfaceSignals);
+                expect(pixels.length === canvas.width * canvas.height && pixels.some(p => p !== pixels[0]),
+                    'Resize presented a blank frame');
+                report.backoff = backoff;
+            } finally {
+                delete context.configure;
+            }
+        }
+        if (retained || backend === 'webgl2') {
+            // Full-window WebGL falls back to CPU even after GPU-first startup.
+            // The replacement device must receive a complete scene at the old
+            // offset before accepting another projection-only scroll.
+            sample = 12;
+            pixels = null;
+            if (reset) {
+                reset.reset();
+            } else {
+                const ext = canvas.getContext('webgl2').getExtension('WEBGL_lose_context');
+                expect(ext, 'Missing WEBGL_lose_context');
+                const loss = new Promise(resolve => canvas.addEventListener('webglcontextlost', resolve, {once: true}));
+                ext.loseContext();
+                await loss;
+                // Chromium must finish dispatching the loss event and release
+                // its old context before the extension can restore it.
+                await new Promise(resolve => setTimeout(resolve, 100));
+                ext.restoreContext();
+            }
+            await redrawn;
+            expect(lost === 1 && recoveryCPU && forced && (!reset || reset.devices === 2),
+                'Incomplete recovery ' + JSON.stringify({lost, recoveryCPU, forced, devices: reset?.devices}));
+            const expected = checkpoints.get(sample);
+            expect(pixels?.length === expected.length && pixels.every((p, i) => p === expected[i]),
+                'Recovered pixels lost the scroll position or scene');
+            while (canvas.style.opacity === '0') await frame();
+            expect(proof.rendererKind === 'gpu', 'The replacement GPU did not take over');
+            report.recoveryCPU = recoveryCPU;
+            if (!retained) return report;
+            const beforeResume = proof.poseFrames, writesAtResume = writes, armsAtResume = arms;
+            for (sample = 13; sample <= 18; ++sample) await wheel();
+            report.resumedPoses = proof.poseFrames - beforeResume;
+            const rearmed = arms - armsAtResume;
+            expect(rearmed >= 1 && report.resumedPoses >= 3 && writes - writesAtResume === rearmed + report.resumedPoses,
+                'Retained scroll did not resume after device loss ' + JSON.stringify(report));
+        }
+        return report;
+    } finally {
+        app.dispose();
+        reset?.restore();
+    }
+}
+
+try {
+    observeProjectionWrites();
+    const plain = await run('plain');
+    const retained = await run('retained');
+    result.textContent = 'PASS ' + JSON.stringify({backend, plain, retained, equalPixelsAt: [...checkpoints.keys()]});
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally {
+    restore?.();
+    delete globalThis.RUNE_CPU_FIRST;
+    delete globalThis.__runeForceWebGL;
+    history.replaceState(null, '', url);
+}
+</script>

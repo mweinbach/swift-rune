@@ -1,5 +1,11 @@
 import Foundation
 
+/// First installed copy hook wins. Returning false requests an encoded copy
+/// when the source texture permits it.
+public typealias StagingDirectCopyTextureRows = @Sendable (
+    _ source: any StagingTextureHandle, _ destination: any StagingTextureHandle, _ rows: Int
+) -> Bool
+
 /// Process-wide direct buffer write hook (matches `rune_staging::Direct`).
 /// Returns `true` if the write was written directly in place, or `false` to fall back to staging.
 public typealias StagingDirect = @Sendable (
@@ -76,9 +82,12 @@ public protocol StagingTextureHandle: AnyObject, Sendable {
     var hasSingleBlockCopySize: Bool { get }
     /// Identity key used to detect pending staged writes targeting the same underlying texture.
     var stagingIdentityKey: ObjectIdentifier { get }
+    /// False for textures which can only be read through the direct hook.
+    var supportsCopySource: Bool { get }
 }
 
 public extension StagingTextureHandle {
+    var supportsCopySource: Bool { true }
     var hasSingleBlockCopySize: Bool { bytesPerPixel > 0 }
     var stagingIdentityKey: ObjectIdentifier { ObjectIdentifier(self) }
 }
@@ -97,6 +106,9 @@ public protocol StagingChunkBuffer: StagingBufferHandle {
 
 /// Command encoder recording copy commands from staged chunks to destination buffers/textures.
 public protocol StagingCommandEncoder: AnyObject, Sendable {
+    /// Copy matching-format texture rows without a CPU round trip.
+    func copyTexture(from src: any StagingTextureHandle, to dst: any StagingTextureHandle,
+                     width: Int, height: Int) -> Bool
     func copyBuffer(
         from src: any StagingChunkBuffer,
         sourceOffset: Int,
@@ -129,6 +141,13 @@ public protocol StagingCommandEncoder: AnyObject, Sendable {
 }
 
 public extension StagingCommandEncoder {
+    /// Existing custom write-only encoders can keep their protocol conformance.
+    /// Implement this operation when using Staging.copyTextureRows.
+    func copyTexture(from src: any StagingTextureHandle, to dst: any StagingTextureHandle,
+                     width: Int, height: Int) -> Bool {
+        false
+    }
+
     func copyBufferToTexture(
         from src: any StagingChunkBuffer,
         sourceOffset: Int,
@@ -230,6 +249,7 @@ private final class OnceRegistry<T: Sendable>: @unchecked Sendable {
     }
 }
 
+private let globalDirectCopyTextureRows = OnceRegistry<StagingDirectCopyTextureRows>()
 private let globalDirectRegistry = OnceRegistry<StagingDirect>()
 private let globalDirectTextureRegistry = OnceRegistry<StagingDirectTexture>()
 private let globalDirectTextureRectRegistry = OnceRegistry<StagingDirectTextureRect>()
@@ -241,27 +261,9 @@ private func alignUp(_ value: Int, to alignment: Int) -> Int {
     return rem == 0 ? value : value + (alignment - rem)
 }
 
-@inline(__always)
-private func nextPowerOfTwo(_ value: Int) -> Int {
-    if value <= 1 { return 1 }
-    let maxPow2 = 1 << (Int.bitWidth - 2)
-    if value > maxPow2 {
-        return value
-    }
-    var v = UInt(value - 1)
-    v |= v >> 1
-    v |= v >> 2
-    v |= v >> 4
-    v |= v >> 8
-    v |= v >> 16
-    if MemoryLayout<UInt>.size == 8 {
-        v |= v >> 32
-    }
-    return Int(v + 1)
-}
-
-private final class ChunkState: @unchecked Sendable {
+internal final class ChunkState: @unchecked Sendable {
     let buffer: any StagingChunkBuffer
+    deinit { retireBuffer(buffer) }
     var used: Int = 0
     var mapped: Bool = true
     /// False for one-shot oversized chunks, which unmap and drop on encode without remapping.
@@ -278,98 +280,41 @@ private enum CopyDestination: @unchecked Sendable {
     case textureRect(any StagingTextureHandle, x: Int, y: Int, width: Int, height: Int, bytesPerRow: Int)
 }
 
-private struct PendingWrite: @unchecked Sendable {
-    let src: any StagingChunkBuffer
-    let offset: Int
-    let size: Int
-    let destination: CopyDestination
+private enum PendingWrite: @unchecked Sendable {
+    case write(src: any StagingChunkBuffer, offset: Int, size: Int, destination: CopyDestination)
+    case copyTexture(src: any StagingTextureHandle, dst: any StagingTextureHandle, width: Int, height: Int)
 }
 
-/// Hands a chunk back when GPU execution completes; if dropped without succeeding (unsubmitted encoder or lost device),
-/// increments `lostCounter`. Also decrements `oversizedInFlight` once done (after recycling).
-private final class ChunkReturnGuard: @unchecked Sendable {
+/// A dropped encoder and a failed callback are both losses. Recycle and
+/// account for a submitted chunk at most once even if an encoder misbehaves.
+private final class SubmissionGuard: @unchecked Sendable {
     private let lock = NSLock()
-    private var chunk: ChunkState?
-    private let recycle: @Sendable (ChunkState) -> Void
-    private let onLost: @Sendable () -> Void
-    private var onFinish: (@Sendable () -> Void)?
+    private var finish: (@Sendable (Bool) -> Void)?
 
-    init(
-        chunk: ChunkState,
-        recycle: @escaping @Sendable (ChunkState) -> Void,
-        onLost: @escaping @Sendable () -> Void,
-        onFinish: (@Sendable () -> Void)? = nil
-    ) {
-        self.chunk = chunk
-        self.recycle = recycle
-        self.onLost = onLost
-        self.onFinish = onFinish
-    }
+    init(_ finish: @escaping @Sendable (Bool) -> Void) { self.finish = finish }
 
-    func complete(succeeded: Bool) {
+    func complete(_ succeeded: Bool) {
         lock.lock()
-        let taken = chunk
-        chunk = nil
-        let finish = onFinish
-        onFinish = nil
+        let callback = finish
+        finish = nil
         lock.unlock()
-        guard let taken else {
-            finish?()
-            return
-        }
-        if succeeded {
-            recycle(taken)
-        } else {
-            onLost()
-        }
-        finish?()
+        callback?(succeeded)
     }
 
-    deinit {
-        lock.lock()
-        let unreturned = chunk != nil
-        chunk = nil
-        let finish = onFinish
-        onFinish = nil
-        lock.unlock()
-        if unreturned {
-            onLost()
-        }
-        finish?()
-    }
+    deinit { finish?(false) }
 }
 
-/// Zero-buffer lost-chunk guard attached to `encoder.onSubmittedWorkDone` for one-shot oversized
-/// chunks, preserving `Staging.lost` without retaining or remapping the buffer.
-private final class LostChunkGuard: @unchecked Sendable {
-    private let lock = NSLock()
-    private var completed = false
-    private let onLost: @Sendable () -> Void
+/// Memory held by the uploader. Returned but not yet reused storage is
+/// evictable. GPU copies remain in flight until their completion callback.
+public struct StagingResidency: Sendable, Hashable {
+    public internal(set) var allocatedBytes: UInt64 = 0
+    public internal(set) var usedBytes: UInt64 = 0
+    public internal(set) var pinnedBytes: UInt64 = 0
+    public internal(set) var evictableBytes: UInt64 = 0
+    public internal(set) var inFlightBytes: UInt64 = 0
+    public internal(set) var allocations: UInt32 = 0
 
-    init(onLost: @escaping @Sendable () -> Void) {
-        self.onLost = onLost
-    }
-
-    func complete(succeeded: Bool) {
-        lock.lock()
-        let alreadyCompleted = completed
-        completed = true
-        lock.unlock()
-        guard !alreadyCompleted else { return }
-        if !succeeded {
-            onLost()
-        }
-    }
-
-    deinit {
-        lock.lock()
-        let uncompleted = !completed
-        completed = true
-        lock.unlock()
-        if uncompleted {
-            onLost()
-        }
-    }
+    public init() {}
 }
 
 /// Per-frame GPU upload staging pool matching `crates/rune-staging`.
@@ -378,17 +323,21 @@ public final class Staging: @unchecked Sendable {
     public static let chunkSize: Int = 128 * 1024
     /// Maximum returned normal chunks kept in the free pool.
     public static let keepChunks: Int = 8
-    /// Maximum aggregate bytes kept in the normal free pool (`4 MiB`).
-    public static let keepBytes: Int = 4 << 20
-    /// Maximum individual normal chunk size eligible for retention (`4 MiB`, matching `keepBytes`).
+    /// Maximum aggregate bytes kept in the normal free pool (`2 MiB`).
+    public static let keepBytes: Int = 2 << 20
+    /// Keep the smallest uploads warm during idle periods.
+    public static let idleKeepChunks = 2
+    public static let idleKeepBytes = 512 << 10
+    public static let textureOffsetAlignment = 512
+    /// Maximum individual normal chunk size eligible for retention (`2 MiB`, matching `keepBytes`).
     public static let keepChunkMax: Int = keepBytes
     /// Allocation granularity for oversized (`> keepChunkMax`) chunks (`64 KiB`).
     public static let oversizedAlign: Int = OversizedStaging.align
     /// Maximum returned oversized chunks kept in the oversized pool (`2`).
     public static let oversizedKeepChunks: Int = OversizedStaging.keepChunks
-    /// Maximum aggregate bytes kept in the oversized pool (`32 MiB`).
+    /// Maximum aggregate bytes kept in the oversized pool (`20 MiB`).
     public static let oversizedKeepBytes: Int = OversizedStaging.keepBytes
-    /// Consecutive flushes without an oversized write before evicting the oversized pool (`60`).
+    /// Consecutive flushes without an oversized write before evicting the oversized pool (`12`).
     public static let oversizedIdleFlushes: UInt32 = OversizedStaging.idleFlushes
     /// Pending staged bytes threshold above which `write*` auto-submits (`16 MiB`).
     public static let maxPending: Int = 16 << 20
@@ -415,6 +364,11 @@ public final class Staging: @unchecked Sendable {
     }
 
     private let backend: any StagingBackend
+    public static func setDirectCopyTextureRows(_ copy: @escaping StagingDirectCopyTextureRows) {
+        globalDirectCopyTextureRows.setIfUnset(copy)
+    }
+
+    private let customCopyTextureRows: StagingDirectCopyTextureRows?
     private let customDirect: StagingDirect?
     private let customDirectTexture: StagingDirectTexture?
     private let customDirectTextureRect: StagingDirectTextureRect?
@@ -424,24 +378,35 @@ public final class Staging: @unchecked Sendable {
     private let returnLock = NSLock()
     private var active: [ChunkState] = []
     private var free: [ChunkState] = []
+    private var normal: StagingRing.State = .burst
+    private var retired: [ChunkState] = []
     private var oversizedFree: [ChunkState] = []
     private var oversizedState: OversizedStaging.State = .cold
+    // Protected by returnLock. Completion callbacks never take the main lock.
     private var returned: [ChunkState] = []
+    private var normalGeneration: UInt64 = 0
+    private var oversizedGeneration: UInt64 = 0
+    private var inFlightBytes: UInt64 = 0
+    private var inFlightChunks = 0
+    private var _lost: UInt64 = 0
+    private var _oversizedInFlight = 0
+
     private var pending: [PendingWrite] = []
     private var pendingBytes: Int = 0
+    private var stagedBytes: Int = 0
     private var _stats = StagingStats()
     private var _busy: Bool = false
-    private var _lost: UInt64 = 0
     private var _oversizedActive: Bool = false
-    private var _oversizedInFlight: Int = 0
 
     public init(
         backend: any StagingBackend,
         direct: StagingDirect? = nil,
         directTexture: StagingDirectTexture? = nil,
-        directTextureRect: StagingDirectTextureRect? = nil
+        directTextureRect: StagingDirectTextureRect? = nil,
+        directCopyTextureRows: StagingDirectCopyTextureRows? = nil
     ) {
         self.backend = backend
+        self.customCopyTextureRows = directCopyTextureRows
         self.customDirect = direct
         self.customDirectTexture = directTexture
         self.customDirectTextureRect = directTextureRect
@@ -461,18 +426,18 @@ public final class Staging: @unchecked Sendable {
         return !pending.isEmpty
     }
 
-    /// Whether any recyclable oversized (`> 4 MiB`) staging chunks are currently in flight on the
+    /// Whether any recyclable oversized (`> 2 MiB`) staging chunks are currently in flight on the
     /// GPU awaiting return.
     public var hasOversizedInFlight: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
+        returnLock.lock()
+        defer { returnLock.unlock() }
         return _oversizedInFlight > 0
     }
 
     /// Chunks whose writes may never have landed because their encoder was dropped unsubmitted or device was lost.
     public var lost: UInt64 {
-        stateLock.lock()
-        defer { stateLock.unlock() }
+        returnLock.lock()
+        defer { returnLock.unlock() }
         return _lost
     }
 
@@ -483,7 +448,44 @@ public final class Staging: @unchecked Sendable {
         return _stats
     }
 
-    /// Stages a write of `data` to `buffer` at `offset` (or handles it in place via `Direct`).
+    /// Array slots and shared control structures. Chunk payloads belong to
+    /// the GPU residency snapshot, even for unified-memory staging buffers.
+    public func cpuHeapBytes() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        returnLock.lock()
+        defer { returnLock.unlock() }
+        let slots = active.capacity + free.capacity + retired.capacity
+                  + oversizedFree.capacity + returned.capacity
+        let bookkeeping = MemoryLayout<StagingStats>.stride + MemoryLayout<StagingRing.State>.stride
+                        + MemoryLayout<OversizedStaging.State>.stride + 6 * MemoryLayout<Int>.stride
+                        + 5 * MemoryLayout<UInt64>.stride + 3 * MemoryLayout<NSLock>.stride
+                        + 5 * MemoryLayout<[ChunkState]>.stride + MemoryLayout<[PendingWrite]>.stride
+        return bookkeeping + slots * MemoryLayout<ChunkState>.stride
+             + pending.capacity * MemoryLayout<PendingWrite>.stride
+    }
+
+    public func residency() -> StagingResidency {
+        lock.lock()
+        defer { lock.unlock() }
+        returnLock.lock()
+        defer { returnLock.unlock() }
+        var result = StagingResidency()
+        result.inFlightBytes = inFlightBytes
+        result.usedBytes = inFlightBytes
+        for chunk in active {
+            result.usedBytes += UInt64(min(chunk.used, chunk.buffer.length))
+            result.pinnedBytes += UInt64(chunk.buffer.length)
+        }
+        for group in [free, oversizedFree, returned] {
+            for chunk in group { result.evictableBytes += UInt64(chunk.buffer.length) }
+        }
+        result.allocatedBytes = result.pinnedBytes + result.evictableBytes + result.inFlightBytes
+        result.allocations = UInt32(clamping: active.count + free.count + oversizedFree.count
+            + returned.count + inFlightChunks)
+        return result
+    }
+
     public func writeBuffer(_ buffer: any StagingBufferHandle, offset: Int, data: UnsafeRawBufferPointer) {
         guard !data.isEmpty else { return }
         if let direct = customDirect ?? globalDirectRegistry.get(), direct(buffer, offset, data) {
@@ -495,7 +497,7 @@ public final class Staging: @unchecked Sendable {
             return
         }
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         if backend.isQueuePassthrough {
             backend.writeQueueBuffer(buffer, offset: offset, data: data)
             return
@@ -505,7 +507,7 @@ public final class Staging: @unchecked Sendable {
             guard let srcBase = data.baseAddress, let dstBase = dstSpan.baseAddress else { return }
             dstBase.copyMemory(from: srcBase, byteCount: size)
         }
-        pending.append(PendingWrite(src: src, offset: at, size: size, destination: .buffer(buffer, offset)))
+        pending.append(.write(src: src, offset: at, size: size, destination: .buffer(buffer, offset)))
     }
 
     public func writeBuffer(_ buffer: any StagingBufferHandle, offset: Int, data: [UInt8]) {
@@ -606,7 +608,7 @@ public final class Staging: @unchecked Sendable {
         }
 
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         if backend.isQueuePassthrough {
             backend.writeQueueTextureRect(
                 texture,
@@ -621,8 +623,9 @@ public final class Staging: @unchecked Sendable {
         }
         let rowAlign = backend.rowAlignment
         let padded = alignUp(rowBytes, to: rowAlign)
-        let size = padded * height
-        let (src, at) = stageLocked(size: size, align: rowAlign) { dstSpan in
+        let (size, overflow) = padded.multipliedReportingOverflow(by: height)
+        guard !overflow else { return }
+        let (src, at) = stageLocked(size: size, align: max(Self.textureOffsetAlignment, rowAlign)) { dstSpan in
             guard let srcBase = trimmed.baseAddress, let dstBase = dstSpan.baseAddress else { return }
             if padded == rowBytes {
                 dstBase.copyMemory(from: srcBase, byteCount: byteLen)
@@ -634,7 +637,7 @@ public final class Staging: @unchecked Sendable {
                 }
             }
         }
-        pending.append(PendingWrite(
+        pending.append(.write(
             src: src,
             offset: at,
             size: size,
@@ -675,13 +678,51 @@ public final class Staging: @unchecked Sendable {
         }
     }
 
-    /// Records pending writes into `encoder` and releases/unmaps active chunks for GPU execution.
+    /// Preserve FIFO order on both texture identities, including distinct
+    /// wrappers of the same underlying texture. A source lacking GPU copy
+    /// usage can still migrate via the direct shared-memory path.
+    @discardableResult
+    public func tryCopyTextureRows(from src: any StagingTextureHandle, to dst: any StagingTextureHandle,
+                                   rows: Int) -> Bool {
+        let width = min(src.width, dst.width)
+        let height = min(rows, src.height, dst.height)
+        guard width > 0, height > 0, src.stagingIdentityKey != dst.stagingIdentityKey else { return true }
+        if let direct = customCopyTextureRows ?? globalDirectCopyTextureRows.get() {
+            func ordered() -> Bool {
+                guard busy else { return true }
+                return lock.withLock { !hasPendingTextureLocked(src) && !hasPendingTextureLocked(dst) }
+            }
+            if !src.supportsCopySource && !ordered() { submit() }
+            if ordered(), direct(src, dst, height) { return true }
+        }
+        guard src.supportsCopySource else { return false }
+        lock.lock()
+        defer { unlockAfterRetirement() }
+        if backend.isQueuePassthrough {
+            let tracked = backend.createTrackedEncoder()
+            let copied = tracked.encoder.copyTexture(from: src, to: dst, width: width, height: height)
+            if !copied { lostCopy() }
+            backend.submitTracked(tracked)
+            return copied
+        }
+        pending.append(.copyTexture(src: src, dst: dst, width: width, height: height))
+        setBusy(true)
+        return true
+    }
+
+    public func copyTextureRows(from src: any StagingTextureHandle, to dst: any StagingTextureHandle,
+                                rows: Int) {
+        tryCopyTextureRows(from: src, to: dst, rows: rows)
+    }
+
+    /// Records pending writes into the encoder and releases active chunks.
     public func flush(into encoder: any StagingCommandEncoder) {
         let isBusy = busy
         if !isBusy && !isOversizedActive { return }
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         if pending.isEmpty && active.isEmpty {
+            setBusy(false)
             _ = stepOversizedLocked(.flush(hadOversized: false))
             return
         }
@@ -693,9 +734,13 @@ public final class Staging: @unchecked Sendable {
     public func record(into encoder: any StagingCommandEncoder) {
         guard busy else { return }
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         guard !pending.isEmpty else { return }
         copyLocked(into: encoder)
+        if active.isEmpty {
+            trackSubmission(nil, recycle: false, in: encoder)
+            setBusy(false)
+        }
         _stats.flushes += 1
     }
 
@@ -703,7 +748,7 @@ public final class Staging: @unchecked Sendable {
     public func submit() {
         guard busy else { return }
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         submitLocked()
     }
 
@@ -711,50 +756,86 @@ public final class Staging: @unchecked Sendable {
     /// Chunks holding pending writes stay.
     public func trim() {
         lock.lock()
-        _ = stepOversizedLocked(.trim)
+        defer { unlockAfterRetirement() }
+        StagingRing.step(&normal, event: .trim)
+        stepOversizedLocked(.trim, drain: false)
         returnLock.lock()
+        normalGeneration &+= 1
+        retired.append(contentsOf: returned)
         returned.removeAll()
         returnLock.unlock()
+        retired.append(contentsOf: free)
         free.removeAll()
-        oversizedFree.removeAll()
-        lock.unlock()
     }
 
-    /// Frees only retained oversized (`> 4 MiB`) chunks and resets the oversized pool, keeping
-    /// normal `<= 4 MiB` chunks intact for the next frame.
+    /// Release burst uploads at rest while retaining the two smallest
+    /// normal buffers, up to a combined 512 KiB.
     public func trimOversized() {
         lock.lock()
-        _ = stepOversizedLocked(.trim)
-        oversizedFree.removeAll()
-        // Drain returned chunks: normal <= 4 MiB chunks move into `free`; oversized chunks are
-        // dropped because the pool is now `.cold`.
-        receiveLocked()
-        lock.unlock()
+        defer { unlockAfterRetirement() }
+        StagingRing.step(&normal, event: .trim)
+        stepOversizedLocked(.trim, drain: false)
+        returnLock.lock()
+        for chunk in returned {
+            if chunk.buffer.length <= Self.idleKeepBytes {
+                chunk.used = 0
+                free.append(chunk)
+            } else {
+                retired.append(chunk)
+            }
+        }
+        returned.removeAll()
+        returnLock.unlock()
+        StagingRing.trimFree(&free, maxChunks: Self.idleKeepChunks,
+                             maxBytes: Self.idleKeepBytes, retired: &retired)
     }
 
     // MARK: - Internal Test Inspection Helpers
 
     internal func debugActiveChunks() -> [(length: Int, recyclable: Bool)] {
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         return active.map { ($0.buffer.length, $0.recyclable) }
     }
 
     internal func debugKeptNormalBytes() -> Int {
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         receiveLocked()
         return free.reduce(0) { $0 + $1.buffer.length }
     }
 
     internal func debugKeptOversized() -> (count: Int, bytes: Int) {
         lock.lock()
-        defer { lock.unlock() }
+        defer { unlockAfterRetirement() }
         receiveLocked()
         return (oversizedFree.count, oversizedBytesLocked())
     }
 
     // MARK: - Internal Locked Operations
+
+    internal func debugTextureOffsets() -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.compactMap {
+            if case .write(_, let offset, _, .textureRect) = $0 { return offset }
+            return nil
+        }
+    }
+
+    internal func debugNormalRing() -> (state: StagingRing.State, sizes: [Int]) {
+        lock.lock()
+        defer { unlockAfterRetirement() }
+        receiveLocked()
+        return (normal, free.map { $0.buffer.length }.sorted())
+    }
+
+    private func unlockAfterRetirement() {
+        let dropping = retired
+        retired = []
+        lock.unlock()
+        withExtendedLifetime(dropping) {}
+    }
 
     private var isOversizedActive: Bool {
         stateLock.lock()
@@ -774,32 +855,23 @@ public final class Staging: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    private func incrementOversizedInFlight() {
-        stateLock.lock()
-        _oversizedInFlight += 1
-        stateLock.unlock()
-    }
-
-    private func decrementOversizedInFlight() {
-        stateLock.lock()
-        _oversizedInFlight = max(0, _oversizedInFlight - 1)
-        stateLock.unlock()
-    }
-
-    private func incrementLost() {
-        stateLock.lock()
-        _lost += 1
-        stateLock.unlock()
-    }
-
     private func hasPendingTextureLocked(_ texture: any StagingTextureHandle) -> Bool {
         let key = texture.stagingIdentityKey
-        return pending.contains { write in
-            if case .textureRect(let pendingTex, _, _, _, _, _) = write.destination {
-                return pendingTex.stagingIdentityKey == key
+        return pending.contains { operation in
+            switch operation {
+            case .write(_, _, _, .textureRect(let target, _, _, _, _, _)):
+                return target.stagingIdentityKey == key
+            case .copyTexture(let src, let dst, _, _):
+                return src.stagingIdentityKey == key || dst.stagingIdentityKey == key
+            case .write: return false
             }
-            return false
         }
+    }
+
+    private func lostCopy() {
+        returnLock.lock()
+        _lost &+= 1
+        returnLock.unlock()
     }
 
     private func oversizedBytesLocked() -> Int {
@@ -807,11 +879,16 @@ public final class Staging: @unchecked Sendable {
     }
 
     @discardableResult
-    private func stepOversizedLocked(_ event: OversizedStaging.Event) -> OversizedStaging.Effect? {
+    private func stepOversizedLocked(_ event: OversizedStaging.Event, drain: Bool = true) -> OversizedStaging.Effect? {
         let effect = OversizedStaging.step(&oversizedState, event: event)
         setOversizedActive(oversizedState.isActive)
         if case .evict = effect {
+            returnLock.lock()
+            oversizedGeneration &+= 1
+            returnLock.unlock()
+            retired.append(contentsOf: oversizedFree)
             oversizedFree.removeAll()
+            if drain { receiveLocked() }
         }
         return effect
     }
@@ -822,10 +899,13 @@ public final class Staging: @unchecked Sendable {
         fill: (UnsafeMutableRawBufferPointer) -> Void
     ) -> (any StagingChunkBuffer, Int) {
         let size = alignUp(rawSize, to: backend.copyBufferAlignment)
-        if pendingBytes + size > Self.maxPending {
+        if size > Self.maxPending - pendingBytes {
             submitLocked()
         }
         let isOversized = size > Self.keepChunkMax
+        if size > StagingRing.activeSmallFlushBytes {
+            StagingRing.step(&normal, event: .largeWrite)
+        }
         let recyclable: Bool
         if isOversized {
             let poolable = OversizedStaging.allocSize(size) <= OversizedStaging.keepBytes
@@ -883,7 +963,7 @@ public final class Staging: @unchecked Sendable {
                     chunk = free.swapRemove(freeIdx)
                 } else {
                     _stats.chunks += 1
-                    let cap = max(Self.chunkSize, nextPowerOfTwo(size))
+                    let cap = max(Self.chunkSize, nextPowerOfTwoCount(size))
                     let buf = backend.createStagingChunk(size: cap)
                     chunk = ChunkState(buffer: buf, recyclable: true)
                 }
@@ -904,6 +984,7 @@ public final class Staging: @unchecked Sendable {
             return (chunk.buffer, at)
         }
         pendingBytes += size
+        stagedBytes = min(stagedBytes + min(size, Self.maxPending), Self.maxPending)
         _stats.writes += 1
         _stats.bytes += UInt64(size)
         setBusy(true)
@@ -923,96 +1004,100 @@ public final class Staging: @unchecked Sendable {
             chunk.used = 0
             let size = chunk.buffer.length
             if size <= Self.keepChunkMax {
-                let kept = free.reduce(0) { $0 + $1.buffer.length }
-                if free.count < Self.keepChunks && kept + size <= Self.keepBytes {
-                    free.append(chunk)
-                }
+                StagingRing.insertFree(chunk, in: &free, state: normal, retired: &retired)
             } else if size <= OversizedStaging.keepBytes && oversizedState.acceptsReturns {
                 while oversizedFree.count >= OversizedStaging.keepChunks
                     || oversizedBytesLocked() + size > OversizedStaging.keepBytes {
                     guard !oversizedFree.isEmpty else { break }
-                    oversizedFree.removeFirst()
+                    retired.append(oversizedFree.removeFirst())
                 }
                 oversizedFree.append(chunk)
+            } else {
+                retired.append(chunk)
             }
+        }
+    }
+
+    /// Returns may be late, after an idle trim or the transition from a
+    /// burst. Only completions matching the retention generation can park.
+    private func trackSubmission(_ chunk: ChunkState?, recycle: Bool, in encoder: any StagingCommandEncoder) {
+        let size = chunk?.buffer.length ?? 0
+        let oversized = size > Self.keepChunkMax
+        let returning = recycle ? chunk : nil
+        returnLock.lock()
+        if size > 0 {
+            inFlightBytes += UInt64(size)
+            inFlightChunks += 1
+        }
+        if recycle && oversized { _oversizedInFlight += 1 }
+        let generation = oversized ? oversizedGeneration : normalGeneration
+        returnLock.unlock()
+        let completion = SubmissionGuard { [weak self] success in
+            guard let self else { return }
+            self.returnLock.lock()
+            defer { self.returnLock.unlock() }
+            if size > 0 {
+                self.inFlightBytes -= UInt64(size)
+                self.inFlightChunks -= 1
+            }
+            if recycle && oversized { self._oversizedInFlight -= 1 }
+            guard success else { self._lost &+= 1; return }
+            guard let returning else { return }
+            if size > StagingRing.activeSmallFlushBytes {
+                let current = oversized ? self.oversizedGeneration : self.normalGeneration
+                guard generation == current else { return }
+            }
+            returning.mapped = true
+            self.returned.append(returning)
+        }
+        if let returning {
+            returning.buffer.remapOnComplete(in: encoder) { completion.complete($0) }
+        } else {
+            encoder.onSubmittedWorkDone { completion.complete($0) }
         }
     }
 
     private func encodeLocked(into encoder: any StagingCommandEncoder) {
+        let hadPending = !pending.isEmpty
         copyLocked(into: encoder)
-        let drained = active
-        active.removeAll(keepingCapacity: true)
+        if hadPending && active.isEmpty { trackSubmission(nil, recycle: false, in: encoder) }
+        let uploaded = stagedBytes
+        stagedBytes = 0
+        if StagingRing.step(&normal, event: .flush(uploadedBytes: uploaded)) == .trimToSmallActive {
+            returnLock.lock()
+            normalGeneration &+= 1
+            returnLock.unlock()
+            receiveLocked()
+            StagingRing.trimActiveFree(&free, active: active, keepBytes: normal.keepBytes, retired: &retired)
+        }
         var hadOversized = false
-        for chunk in drained {
-            let isOversized = chunk.buffer.length > Self.keepChunkMax
-            if isOversized {
-                hadOversized = true
-            }
+        for chunk in active {
+            let size = chunk.buffer.length
+            let oversized = size > Self.keepChunkMax
+            if oversized && size <= OversizedStaging.keepBytes { hadOversized = true }
+            let recycle = chunk.recyclable && (oversized || size <= normal.keepBytes)
             chunk.mapped = false
             chunk.buffer.unmap()
-            if !chunk.recyclable {
-                let lostGuard = LostChunkGuard { [weak self] in
-                    self?.incrementLost()
-                }
-                encoder.onSubmittedWorkDone { succeeded in
-                    lostGuard.complete(succeeded: succeeded)
-                }
-                continue
-            }
-            let onFinish: (@Sendable () -> Void)?
-            if isOversized {
-                incrementOversizedInFlight()
-                onFinish = { [weak self] in
-                    self?.decrementOversizedInFlight()
-                }
-            } else {
-                onFinish = nil
-            }
-            let buffer = chunk.buffer
-            let returnGuard = ChunkReturnGuard(
-                chunk: chunk,
-                recycle: { [weak self] returnedChunk in
-                    guard let self else { return }
-                    self.returnLock.lock()
-                    returnedChunk.mapped = true
-                    self.returned.append(returnedChunk)
-                    self.returnLock.unlock()
-                },
-                onLost: { [weak self] in
-                    self?.incrementLost()
-                },
-                onFinish: onFinish
-            )
-            buffer.remapOnComplete(in: encoder) { succeeded in
-                returnGuard.complete(succeeded: succeeded)
-            }
+            if !recycle { retired.append(chunk) }
+            trackSubmission(chunk, recycle: recycle, in: encoder)
         }
+        active.removeAll(keepingCapacity: true)
         setBusy(false)
-        _ = stepOversizedLocked(.flush(hadOversized: hadOversized))
+        stepOversizedLocked(.flush(hadOversized: hadOversized))
     }
 
     private func copyLocked(into encoder: any StagingCommandEncoder) {
-        for p in pending {
-            switch p.destination {
-            case .buffer(let dst, let dstOffset):
-                encoder.copyBuffer(
-                    from: p.src,
-                    sourceOffset: p.offset,
-                    to: dst,
-                    destinationOffset: dstOffset,
-                    size: p.size
-                )
-            case .textureRect(let tex, let x, let y, let width, let height, let bytesPerRow):
-                encoder.copyBufferToTexture(
-                    from: p.src,
-                    sourceOffset: p.offset,
-                    bytesPerRow: bytesPerRow,
-                    to: tex,
-                    x: x,
-                    y: y,
-                    width: width,
-                    height: height
-                )
+        if !pending.isEmpty { trackEncoder(encoder) }
+        for operation in pending {
+            switch operation {
+            case let .write(src, offset, size, .buffer(dst, dstOffset)):
+                encoder.copyBuffer(from: src, sourceOffset: offset, to: dst,
+                                   destinationOffset: dstOffset, size: size)
+            case let .write(src, offset, _, .textureRect(tex, x, y, width, height, bytesPerRow)):
+                encoder.copyBufferToTexture(from: src, sourceOffset: offset, bytesPerRow: bytesPerRow,
+                                            to: tex, x: x, y: y, width: width, height: height)
+            case let .copyTexture(src, dst, width, height):
+                if !encoder.copyTexture(from: src, to: dst, width: width, height: height) { lostCopy() }
             }
         }
         pending.removeAll(keepingCapacity: true)
@@ -1021,9 +1106,9 @@ public final class Staging: @unchecked Sendable {
 
     private func submitLocked() {
         guard !pending.isEmpty else { return }
-        let encoder = backend.createCommandEncoder()
-        encodeLocked(into: encoder)
-        backend.submit(encoder)
+        let tracked = backend.createTrackedEncoder()
+        encodeLocked(into: tracked.encoder)
+        backend.submitTracked(tracked)
         _stats.submits += 1
     }
 }
@@ -1072,8 +1157,10 @@ public final class InMemoryStagingTexture: StagingTextureHandle, @unchecked Send
     public let height: Int
     public let bytesPerPixel: Int
     public var bytes: [UInt8]
+    public let supportsCopySource: Bool
 
-    public init(width: Int, height: Int, bytesPerPixel: Int = 4) {
+    public init(width: Int, height: Int, bytesPerPixel: Int = 4, supportsCopySource: Bool = true) {
+        self.supportsCopySource = supportsCopySource
         self.width = width
         self.height = height
         self.bytesPerPixel = bytesPerPixel
@@ -1263,6 +1350,21 @@ public final class InMemoryStagingEncoder: StagingCommandEncoder, @unchecked Sen
             }
         }
         lock.unlock()
+    }
+
+    public func copyTexture(from src: any StagingTextureHandle, to dst: any StagingTextureHandle,
+                            width: Int, height: Int) -> Bool {
+        guard let src = src as? InMemoryStagingTexture, let dst = dst as? InMemoryStagingTexture,
+              src.bytesPerPixel == dst.bytesPerPixel else { return false }
+        lock.lock()
+        ops.append {
+            src.readBytes().withUnsafeBytes { raw in
+                dst.writeRect(from: raw, sourceOffset: 0, bytesPerRow: src.width * src.bytesPerPixel,
+                              x: 0, y: 0, width: width, height: height)
+            }
+        }
+        lock.unlock()
+        return true
     }
 
     public func onSubmittedWorkDone(_ completion: @escaping @Sendable (Bool) -> Void) {

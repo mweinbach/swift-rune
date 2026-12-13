@@ -203,7 +203,7 @@ public struct LineSelection: Sendable, Equatable, Hashable {
         let sorted = input.sorted { $0.lowerBound < $1.lowerBound }
         var out: [ClosedRange<Int>] = []
         for r in sorted {
-            if let last = out.last, r.lowerBound <= last.upperBound + 1 {
+            if let last = out.last, r.lowerBound <= last.upperBound || r.lowerBound - 1 == last.upperBound {
                 out[out.count - 1] = last.lowerBound...max(last.upperBound, r.upperBound)
             } else {
                 out.append(r)

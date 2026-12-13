@@ -49,6 +49,8 @@ public enum AndroidHapticCue: Hashable, Sendable {
         case .impact(.light): self = .impactLight
         case .impact(.medium): self = .impactMedium
         case .impact(.heavy): self = .impactHeavy
+        case .impact(.soft): self = .impactSoft
+        case .impact(.rigid): self = .impactRigid
         case .success: self = .notifySuccess
         case .warning: self = .notifyWarning
         case .error: self = .notifyError

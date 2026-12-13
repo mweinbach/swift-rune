@@ -77,9 +77,9 @@ struct HeadlessCropTests {
     @Test("The playground searches onstage until --whole-window is requested and ignores an exiting target")
     func stageScope() throws {
         let runtime = Runtime(state: true, viewport: Vec2(20, 16), pixelScale: 1) { show, _ in
-            let target: El<Bool> = el().key("target").size(2, 2).transition(.opacity)
+            let target: El<Bool> = el().key("target").traceKey("row/id").size(2, 2).transition(.opacity)
             let stage: El<Bool> = col().key("playground-stage-2").size(8, 4)
-            return col().sizeFull().child(el().key("outside").size(3, 3)).child(show ? stage.child(target) : stage)
+            return col().sizeFull().child(el().key("outside").traceKey("row/id").size(3, 3)).child(show ? stage.child(target) : stage)
         }
         _ = runtime.frame(at: 0)
         let frame = pixels()
@@ -90,6 +90,11 @@ struct HeadlessCropTests {
         let stage = try crop([])
         #expect(stage.width == 8 && stage.height == 4)
         #expect(try crop(["--crop", "target"]).width == 2)
+        #expect(try crop(["--crop", "#0/playground-stage-2/target"]).width == 2)
+        #expect(try crop(["--crop", "row/id"]).width == 2)
+        #expect(try crop(["--crop", "#0/playground-stage-2/#!row%2Fid"]).width == 2)
+        #expect(try crop(["--crop", "row/id", "--whole-window"]).width == 3)
+        #expect(try crop(["--crop", "#0/outside", "--whole-window"]).width == 3)
         #expect(throws: ToolingError.invalidArgument("--crop outside: no element on the playground's stage has that key or path; --whole-window searches the whole window")) {
             try crop(["--crop", "outside"])
         }

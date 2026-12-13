@@ -29,7 +29,7 @@ internal struct HeadlessOpenedQueue {
         stash.append(contentsOf: RuneMultiWindow.takeOpened())
         let out = stash
         stash.removeAll()
-        return RuneMultiWindow.flatten(out)
+        return RuneMultiWindow.flattenWithOverlays(out)
     }
 }
 
@@ -39,6 +39,7 @@ internal struct HeadlessOpenedQueue {
 internal struct HeadlessWindowChanges {
     var front = false
     var keys = false
+    var quit = false
     var place: PlaceRequest? = nil
 }
 
@@ -58,9 +59,21 @@ internal struct HeadlessPoolWindowConfig {
 /// `runWindows` factory window, an `App.window` child) or opened dynamically via
 /// `RuneMultiWindow.openWindow` (`tooling::HostedWindow`).
 internal protocol HeadlessPoolWindow: AnyObject {
+    #if canImport(Metal)
+    var initialGpu: ExternalGpu? { get }
+    #endif
+    #if !os(WASI)
+    func makeInspectionWindow() -> InspectionWindow
+    var inspectionWake: InspectionWake? { get }
+    #endif
     var key: String { get }
+    var frameSink: (any FrameSink)? { get }
+    var hasCompositor: Bool { get }
+    var skipsRender: Bool { get }
+    var gpuFrameSink: (any GpuFrameSink)? { get }
     var life: DesktopWindowLife { get }
     var onTop: Bool { get }
+    var zRank: Int { get }
     var clickThrough: Bool { get }
     var openedOnFrame: Int? { get set }
     var hasOnReady: Bool { get }
@@ -69,20 +82,31 @@ internal protocol HeadlessPoolWindow: AnyObject {
     func startOnDesktop(_ desktop: VirtualDesktop)
     func drainRequests(desktop: VirtualDesktop, t: Double, isCapture: Bool) -> HeadlessWindowChanges
     var pending: Bool { get }
+    var idle: Bool { get }
+    var textIdleOwed: Bool { get }
+    func runTextIdleTurn()
     /// Steps the window `dt` seconds and builds its frame (`HeadlessApp::frame` / `step_background`).
     func step(dt: Double, desktop: VirtualDesktop, realT: Double)
+    func sample(dt: Double, offset: Double, desktop: VirtualDesktop, realT: Double, presenting: Bool)
     func windowFocus(_ focused: Bool)
     func close()
     func closeRequested()
     func runReopen()
     func runPower(_ event: PowerEvent)
-    func runQuitRequest(_ reason: QuitReason) -> QuitResponse
+    var quitWindow: HeadlessQuitWindow { get }
     func runOpenUrl(_ url: String)
     func runOpenFiles(_ urls: [URL])
+    func runShare(_ content: SharedContent)
+    func runClipboardChange()
+    func runService(_ message: String, input: ServiceInput)
+    func applyPreferences(_ patch: HeadlessLivePreferences)
     func runOnReady()
     func fireShortcut(_ chord: Chord) -> Bool
+    func fireMenu(_ selector: String) throws
     var popupOpen: Bool { get }
     var fileDialogOpen: Bool { get }
+    var userPresenceOpen: Bool { get }
+    func resolveUserPresence(_ answer: UserPresenceEvent) throws
     func resolvePopup(_ picked: String?) throws
     func resolveFileDialog(_ url: URL?) throws
     func resolveFileDialogFiles(_ urls: [URL]) throws
@@ -96,9 +120,29 @@ internal protocol HeadlessPoolWindow: AnyObject {
     func scriptInput(_ step: ScriptStep, at point: Vec2, scale: Float)
     /// Binds (or unbinds) the offscreen renderer this window captures with (`rebind_capture_target`).
     func bindCapture(_ gpu: OffscreenGPURenderer?)
+    var recordingRenderer: OffscreenGPURenderer? { get }
+    func prepareCapture(_ args: ToolingArgs, canDefer: Bool, sink: (any GpuFrameSink)?, driver: GpuSinkDriver?) throws -> GpuSinkDriver?
+    func beginGPUFrame(_ capture: HeadlessGpuCapture) throws
+    func drawGPUFrame(_ capture: HeadlessGpuCapture, shutter: Bool, last: Bool,
+                      exposure: inout ShutterAccumulator) throws -> GpuFrameOutput
+    func endGPUFrame()
+    func resolveCaptureRects(args: ToolingArgs, hasSink: Bool, clip: inout HeadlessClip,
+                             trace: ToolingTraceWriter?, snapshot: Bool) throws -> CapturePixelRect?
+    func paintCPU(at index: Int, snapshot: Bool, updateNs: UInt64) throws
+    func captureGPU(_ pixels: Frame) throws
+    func trace(_ trace: ToolingTraceWriter, time: Double, cpuMs: Double)
+    func snapshotRect(_ frame: Frame, args: ToolingArgs) throws -> CapturePixelRect?
+    func chromeLights() -> [[Float]]?
+    func chromeOverlaps(lights: [[Float]], standardError: FileHandle) -> [String]
+    var surfaceDark: Bool { get }
+    var srgbBlend: Bool { get }
     func capture() throws -> Frame
+    func snapshotCrop(_ frame: Frame, args: ToolingArgs) throws -> Frame
+    func lockClipCrop(_ frame: Frame, args: ToolingArgs, hasSink: Bool, clip: inout HeadlessClip,
+                      trace: ToolingTraceWriter?) throws
     func treeJSONData(realTime: Double, settle: HeadlessRunner.SettleOutcome?) throws -> Data
-    func settlePasses(at realT: Double)
+    func settle(at realT: Double, desktop: VirtualDesktop, wake: HeadlessWakeSignal,
+                waitReady: Bool, presenting: Bool, drain: () -> Void) -> HeadlessRunner.SettleOutcome?
     func finishRun(standardError: FileHandle)
     /// `Tx.openSharedWindow` / `AppHandle.openSharedWindow` queued windows over this window's state
     /// (`HeadlessApp::has_pending_shared_windows`, `b7c08e2ae`).
@@ -106,9 +150,13 @@ internal protocol HeadlessPoolWindow: AnyObject {
     func takePendingSharedWindows() -> [AnyWindowSpec]
     /// A shared-state write from another window left this one dirty (`needs_commit`, `b7c08e2ae`).
     var needsCatchUp: Bool { get }
+    func beginProfile(_ profile: HeadlessFrameProfile)
+    func finishProfile(_ profile: HeadlessFrameProfile, frame: Int, events: Int, moving: Bool)
+    var hasDragTarget: Bool { get }
 }
 
 extension HeadlessPoolWindow {
+    var zRank: Int { onTop ? 1 : 0 }
     var visible: Bool { life.isShown }
     var finished: Bool { life.isFinished }
     /// Keyboard focus may land here (`HostedWindow::can_key`).
@@ -117,21 +165,32 @@ extension HeadlessPoolWindow {
 
 /// Builds a pool window from a type-erased host entry (`AnyWindowSpec::into_headless`).
 internal protocol HeadlessPoolHostable {
-    func makeHeadlessPoolWindow(_ config: HeadlessPoolWindowConfig) -> any HeadlessPoolWindow
+    func makeHeadlessPoolWindow(_ config: HeadlessPoolWindowConfig) throws -> any HeadlessPoolWindow
 }
 
 extension TypedHostedWindowEntry: HeadlessPoolHostable {
-    func makeHeadlessPoolWindow(_ config: HeadlessPoolWindowConfig) -> any HeadlessPoolWindow {
-        HeadlessHostedWindow(spec: spec, handle: handle, secondary: secondary, config: config)
+    func makeHeadlessPoolWindow(_ config: HeadlessPoolWindowConfig) throws -> any HeadlessPoolWindow {
+        var own = try spec.tryResolveArgs {
+            inheritedHeadlessArgs(config.args, selected: config.selected, applyScene: config.applyScene)
+        }
+        if !config.selected { own.stageSize = nil }
+        if own.sceneName != nil {
+            let names = spec.appSpec.sceneRegistry.names
+            try RuneStartup.validateScene(own, names: names)
+        }
+        let hosted = HeadlessHostedWindow(spec: spec, handle: handle, secondary: secondary,
+                                          config: config, resolvedArgs: own)
+        try hosted.runtime.attachWindowPlayground(spec, args: own, windowed: false)
+        return hosted
     }
 }
 
 extension AnyWindowSpec {
     /// This window as a hosted window inside a non-`--desktop` headless run
     /// (`AnyWindowSpec::into_headless`); `nil` for a spec without an `AppWindowSpec`.
-    internal func intoHeadless(_ config: HeadlessPoolWindowConfig) -> (any HeadlessPoolWindow)? {
+    internal func intoHeadless(_ config: HeadlessPoolWindowConfig) throws -> (any HeadlessPoolWindow)? {
         guard let hostable = nativeHostEntry as? HeadlessPoolHostable else { return nil }
-        return hostable.makeHeadlessPoolWindow(config)
+        return try hostable.makeHeadlessPoolWindow(config)
     }
 }
 
@@ -142,6 +201,7 @@ internal func inheritedHeadlessArgs(_ args: ToolingArgs, selected: Bool, applySc
     if !selected {
         inherited.viewportOverride = nil
     }
+    if !selected || !applyScene { inherited.stageSize = nil }
     if !applyScene {
         inherited.sceneName = nil
         inherited.hasPlayground = false
@@ -153,70 +213,162 @@ internal func inheritedHeadlessArgs(_ args: ToolingArgs, selected: Bool, applySc
 
 /// A `Runtime<State>` hosted by the headless window pool (`HostedWindow` + `TypedHeadlessApp`).
 internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
+    #if !os(WASI)
+    let inspectionWake: InspectionWake?
+    private let inspectDenyInput: Bool
+
+    func makeInspectionWindow() -> InspectionWindow {
+        let window = InspectionWindow(key: key, target: runtime, inputDenied: inspectDenyInput, headless: true)
+        let surface = InspectionSurface(runtime, compositor: paint.compositor, gpu: gpu)
+        window.compositorAnimating = { surface.animating }
+        window.drawSurface = { [weak self] now, dt, readback in
+            guard let self else { throw CaptureError.windowClosed }
+            self.runtime.applyOffscreenAppearance()
+            self.stepWindowFrame(at: now)
+            let pixels = try surface.draw(at: now, dt: dt, readback: readback,
+                                          reportingTo: self.paint, key: self.key)
+            self.takeWindowFrame(at: now, dt: Double(dt))
+            return pixels
+        }
+        window.fireMenu = { [weak self] item in
+            guard let self else { throw MenuError.notRunning }
+            try self.fireMenu(item)
+        }
+        window.onEvent = { [weak self, weak window] step in
+            guard let self, let window else { throw InspectionFailure("window closed", code: .window) }
+            switch step.action {
+            case .reopen: self.runReopen()
+            case .power(let event): self.runPower(event)
+            case .clipboardChange: self.runClipboardChange()
+            case .openUrl(let url): self.runOpenUrl(url)
+            case .openFiles(let files): self.runOpenFiles(files)
+            case .share(let content): self.runShare(content)
+            case let .service(message, input): self.runService(message, input: input)
+            case .closeRequest:
+                self.closeRequested()
+                window.visible = self.visible
+                if self.finished { window.finish() }
+            default: return false
+            }
+            return true
+        }
+        return window
+    }
+    #endif
     let key: String
     let runtime: Runtime<State>
-    private let spec: AppWindowSpec<State>
+    // Keep only the settings used after startup. Retaining the factory
+    // would keep a closed child's compositor alive for the whole pool.
+    private let appShared: AppShared<State>?
+    private let initialPosition: (Int32, Int32)?
+    private let settleState: ((State) -> Bool)?
+    private let settleTimeout: Double
+    let frameSink: (any FrameSink)?
+    let gpuFrameSink: (any GpuFrameSink)?
+    #if canImport(Metal)
+    let initialGpu: ExternalGpu?
+    #endif
+    private var captureAttempt: FrameRedraw<State>?
+    private let paint: HeadlessWindowPaint<State>
+    private let overlayHost: HeadlessOverlay<State>?
+    private var reports: FrameReports<State>? { paint.reports }
     private let handle: WindowHandle?
     private(set) var life: DesktopWindowLife
     private let keepRunning: Bool
+    private let releasesGpuWhenClosed: Bool
     private(set) var onTop: Bool
-    let clickThrough: Bool
+    private let windowClickThrough: Bool
+    var clickThrough: Bool { overlayHost?.clickThrough ?? windowClickThrough }
+    var zRank: Int { overlayHost?.zRank ?? (onTop ? 1 : 0) }
     private var onReady: ((WindowHandle) -> Void)?
     var openedOnFrame: Int?
-    private var lastDown: Vec2 = .zero
-    private var dragTarget: Vec2? = nil
-    private var resizeFrom: Vec2
+    private var pointer: ScriptPointer
     private var limits: ((Float, Float), (Float, Float)?)
+    private var frameMotion = HeadlessWindowFrameMotion()
     private let scale: Float
     private var shortcutGuard: ShortcutGuard?
     private let onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)?
-    private let onQuitRequestHook: ((inout State, QuitReason, inout Tx) -> QuitResponse)?
+    let quitWindow: HeadlessQuitWindow
     private let onPowerHook: ((inout State, PowerEvent, inout Tx) -> Void)?
     private let onOpenFilesHook: ((inout State, [URL], inout Tx) -> Void)?
     private weak var gpu: OffscreenGPURenderer?
     private var ownedGPU: OffscreenGPURenderer?
+    private var deferredGPU: ToolingArgs?
+    var hasCompositor: Bool { paint.compositor != nil }
+    var skipsRender: Bool { deferredGPU != nil }
     private var lastScene: RefScene?
     private var lastRenderFrame: RenderFrame?
     private var surfaces: Result<[RefSurfaceDraw], any Error> = .success([])
     private var origin: Vec2 = .zero
+    private var placement = HeadlessPlacement()
+    private var exposureOffset: Double = 0
+    private var cpuBoot: CpuBootCapture?
+    private let chrome: Chrome
+    private let titlebar: Titlebar?
+    private let borderless: Bool
 
-    init(spec: AppWindowSpec<State>, handle: WindowHandle?, secondary: Bool, config: HeadlessPoolWindowConfig) {
+    init(spec: AppWindowSpec<State>, handle: WindowHandle?, secondary: Bool,
+         config: HeadlessPoolWindowConfig, resolvedArgs: ToolingArgs? = nil) {
         let args = config.args
-        let own = spec.resolveArgs { inheritedHeadlessArgs(args, selected: config.selected, applyScene: config.applyScene) }
+        let own = resolvedArgs ?? spec.resolveArgs {
+            inheritedHeadlessArgs(args, selected: config.selected, applyScene: config.applyScene)
+        }
         let scale = max(0.5, config.scale)
         let physical: Vec2? = spec.options.physicalSize.map { Vec2(Float($0.0) / scale, Float($0.1) / scale) }
         let size: Vec2 = config.selected
             ? (own.viewportOverride ?? physical ?? spec.appSpec.size)
             : (physical ?? spec.appSpec.size)
         self.key = spec.key
-        self.spec = spec
+        self.appShared = spec.appShared
+        self.initialPosition = spec.options.position
+        self.chrome = spec.chrome
+        self.titlebar = spec.titlebar
+        self.borderless = spec.options.borderless || spec.chrome.borderless
+        self.settleState = spec.appSpec.settleState
+        self.settleTimeout = spec.appSpec.settleTimeout ?? 2
+        self.frameSink = spec.appSpec.frameSink
+        self.gpuFrameSink = spec.appSpec.gpuFrameSink
+        #if canImport(Metal)
+        self.initialGpu = spec.externalGpu
+        #endif
+        self.paint = HeadlessWindowPaint(spec: spec, key: spec.key)
+        self.overlayHost = spec.headlessOverlay
         self.handle = handle
         self.scale = scale
         self.keepRunning = spec.keepRunning || secondary
+        self.releasesGpuWhenClosed = spec.releasesGpuWhenClosed && !spec.macosWindow.launcher
         self.onTop = spec.options.alwaysOnTop
-        self.clickThrough = spec.options.clickThrough
-        // `app.on_ready.take().filter(|_| args.realtime)`.
-        self.onReady = args.realtime ? spec.onReady : nil
+        self.windowClickThrough = spec.options.clickThrough
+        // An inspection controlled by a duration can start without --realtime.
+        let live = args.realtime || (args.inspectSocket != nil && args.isHeadlessRequested)
+        self.onReady = live ? spec.onReady : nil
         self.onCloseRequestHook = spec.onCloseRequest
-        self.onQuitRequestHook = spec.effectiveOnQuitRequest
         self.onPowerHook = spec.onPower
         self.onOpenFilesHook = spec.onOpenFiles
         HeadlessRunner.registerFonts(spec.appSpec.fonts)
 
         let wake = config.wake
+        #if !os(WASI)
+        let signal = args.inspectSocket.map { _ in InspectionWake() }
+        self.inspectionWake = signal
+        self.inspectDenyInput = spec.options.inspectDenyInput
+        let waker = Waker { signal?.signal(); wake.notify() }
+        #else
         let waker = Waker { wake.notify() }
+        #endif
         var initTx = Tx()
+        Credentials.noteHeadlessRuntime()
         let appSpec = spec.appSpec
-        let (initial, sceneSetup) = withSceneSetup {
+        let (initial, sceneSetup, sceneWindows) = withSceneSetupWindows {
             withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
                 var s = appSpec.makeState()
-                if let name = own.sceneName, let apply = appSpec.scenes[name] {
+                if let name = own.sceneName, let apply = appSpec.sceneRegistry[name] {
                     apply(&s, &initTx)
                 }
                 return s
             }
         }
-        let rt = Runtime<State>(
+        let rt = spec.headlessOverlay?.runtime ?? Runtime<State>(
             state: initial,
             viewport: size,
             pixelScale: scale,
@@ -226,15 +378,53 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
             onKey: appSpec.onKey,
             view: appSpec.view
         )
+        if spec.headlessOverlay != nil {
+            rt.state = initial
+            rt.setViewport(spec.appSpec.size, pixelScale: scale)
+            rt.setSystemDark(own.darkOverride ?? config.dark)
+            rt.reducedMotion = own.reducedMotion
+        }
+        // The pool elects the key window after all startup windows exist.
+        // Other windows start inactive and receive no synthetic blur.
+        rt.windowFocused = false
+        rt.kitHooks.windowFocused = false
+        rt.headlessPoolOwnsOverlays = true
+        rt.seedWindowAppearance(spec.colorScheme, override: own.darkOverride)
+        if spec.headlessOverlay == nil {
+            rt.setHeadlessChrome(spec.chrome, titlebar: spec.titlebar,
+                                 borderless: spec.options.borderless || spec.chrome.borderless)
+        }
         rt.windowTitle = appSpec.title
         rt.srgbBlend = appSpec.srgbBlend
+        rt.configureFamilyFeatures(appSpec.familyFeatureDefaults)
+        rt.registeredScenes = appSpec.sceneRegistry
+        rt.setMaxNativeMaterials(spec.maxNativeMaterials)
+        rt.gpuLossPolicy = spec.gpuLossPolicy
+        if let strictKeys = appSpec.strictKeys { rt.setStrictKeys(strictKeys) }
         rt.poll = appSpec.poll
+        rt.setOnClockChange(appSpec.onClockChange)
+        rt.prepareForHeadlessFrames()
+        if args.tracePath != nil && rt.traceChannels == nil { rt.traceChannels = [:] }
+        if config.selected && args.treePath != nil { rt.enableKeyWarnings() }
+        rt.turnHooks = appSpec.turnHooks
+        rt.setWindowKey(spec.key)
         rt.onAppFileDrop = appSpec.onFileDrop
         rt.onFileDrop = appSpec.onFileDropPhase
         rt.fitHeight = spec.fitContentHeight
+        rt.fitWindowState.anchor = spec.options.resizeAnchor
         rt.applyCapturePresets()
+        rt.sharedWindowOwner = spec.appShared
         rt.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
         spec.configureRuntime?(rt)
+        rt.sharedWindowSettings = SharedWindowSettings(spec)
+        rt.seedSystemChrome(spec.systemChrome)
+        if let handle { rt.attachSystemChromeHandle(handle) }
+        if let hook = spec.onClose { rt.onClose = hook }
+        rt.onWindowEvent = spec.onWindowEvent
+        rt.installPointerMap(spec.pointerMap)
+        rt.installPopupMenus(from: spec)
+        if let keymap = spec.initialKeymap { rt.setKeymap(keymap) }
+        rt.onEdrHeadroom = spec.onEdrHeadroom
         // `b7c08e2ae`: a primary app with `App.sharedWindow` windows shares its state with them.
         rt.linkPrimarySharedState(owner: spec.appShared, waker: waker)
         rt.textDisplayPolicy = own.applyingTextDisplayOverrides(to: spec.textDisplayPolicy)
@@ -243,35 +433,78 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         }
         if let onQuit = spec.onQuit { rt.onQuit = onQuit }
         if let onReopen = spec.onReopen { rt.onReopen = onReopen }
+        rt.onShare = spec.onShareHook
         if let onOpenUrl = spec.onOpenUrl { rt.onOpenUrl = onOpenUrl }
+        if let hook = spec.onClipboardChange { rt.onClipboardChange = hook }
+        if let hook = spec.onFrameLanded { rt.onFrameLanded = hook }
+        rt.serviceHandlers = spec.serviceHandlers
+        own.initialPreferences(inheriting: args).apply(to: rt)
         rt.windowResting = true
         rt.mergeSceneSetup(sceneSetup)
+        rt.mergeSceneWindows(sceneWindows)
         self.runtime = rt
-        if let appShared = spec.appShared {
+        quitWindow = HeadlessQuitWindow(rt, request: spec.effectiveOnQuitRequest,
+                                       cleanup: spec.onQuitCleanupHook,
+                                       keepVisible: spec.keepVisibleDuringQuitCleanupEnabled)
+        rt.windowEffects.transparent = spec.options.transparent
+        if let appShared {
             AppMenuBridge.attach(spec.menuItems, to: appShared, headless: true)
             shortcutGuard = ShortcutGuard.attach(shared: appShared, wake: waker, headless: true)
             appShared.setWaker(waker)
         }
-        let ((), setupSceneSetup) = withSceneSetup {
+        let ((), setupSceneSetup, setupWindows) = withSceneSetupWindows {
             withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-                appSpec.setup?(waker)
+                rt.runInitialSetup(appSpec.setupState, then: appSpec.setup, waker: waker)
             }
         }
         rt.mergeSceneSetup(setupSceneSetup)
-        self.limits = spec.options.sizeLimits(appMin: appSpec.minSize.map { ($0.x, $0.y) })
+        rt.mergeSceneWindows(setupWindows)
+        // Headless windows have no native minimum. Only application-specified
+        // constraints participate in the virtual frame and content-fit math.
+        self.limits = spec.options.sizeLimits(appMin: appSpec.minSize.map { ($0.x, $0.y) } ?? (0, 0))
         if rt.fitHeight {
             let fitted = WindowFrame.clampSize((size.x, rt.contentHeight()), min: limits.0, max: limits.1)
             rt.setViewport(Vec2(fitted.0, fitted.1), pixelScale: scale)
         }
-        self.resizeFrom = rt.viewport
+        self.pointer = ScriptPointer(resizeFrom: rt.viewport)
         self.life = spec.options.visible ? .shown : .unopened
+        quitWindow.pauseHost = { [weak self] keepVisible in
+            self?.onReady = nil
+            if !keepVisible { self?.hide() }
+        }
+        quitWindow.finishHost = { [weak self] in
+            guard let self, !self.life.isFinished else { return }
+            self.hide()
+            self.finishHost()
+        }
+        if let overlay = spec.headlessOverlay {
+            overlay.prepare(selected: config.selected, area: config.selected ? own.viewportOverride : nil, wake: waker)
+            syncOverlayLife(overlay)
+        }
+    }
+
+    private func syncOverlayLife(_ overlay: HeadlessOverlay<State>) {
+        if overlay.finished {
+            life.hide()
+            life.finish()
+        } else if overlay.drawing {
+            life.show()
+        } else {
+            life.hide()
+        }
     }
 
     var hasOnReady: Bool { onReady != nil }
     var viewport: Vec2 { runtime.viewport }
 
     func startOnDesktop(_ desktop: VirtualDesktop) {
-        let opened = desktop.openAt(position: spec.options.position, size: (runtime.viewport.x, runtime.viewport.y))
+        if let overlayHost {
+            overlayHost.resolve(desktop, at: 0, scale: scale)
+            origin = runtime.windowOrigin
+            pointer = ScriptPointer(resizeFrom: runtime.viewport)
+            return
+        }
+        let opened = desktop.openAt(position: initialPosition, size: (runtime.viewport.x, runtime.viewport.y))
         origin = Vec2(opened[0], opened[1])
         _ = runtime.setWindowOrigin(origin)
     }
@@ -284,13 +517,26 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
     private func hide() {
         guard life.isShown else { return }
         life.hide()
+        runtime.cancelAfterPresented()
         _ = runtime.keysLost(at: runtime.currentTime)
         runtime.cancelPopups()
         runtime.cancelFileDialogs(at: runtime.currentTime)
+        runtime.cancelShares(at: runtime.currentTime)
+        runtime.cancelUserPresence()
         runtime.cancelPointer(at: runtime.currentTime)
+        if releasesGpuWhenClosed {
+            lastScene = nil
+            lastRenderFrame = nil
+            surfaces = .success([])
+            paint.releaseHidden()
+            runtime.releaseHidden()
+        } else {
+            runtime.dropImages()
+        }
     }
 
     func closeRequested() {
+        if overlayHost != nil || quitWindow.closing { return }
         guard life.closes(keepRunning: keepRunning, headless: true) else { return }
         var decision: CloseResponse = .close
         if let hook = onCloseRequestHook {
@@ -302,6 +548,12 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
     }
 
     func close() {
+        guard !quitWindow.closing else { return }
+        if let overlayHost {
+            overlayHost.handle.close()
+            syncOverlayLife(overlayHost)
+            return
+        }
         guard life.closes(keepRunning: keepRunning, headless: true) else { return }
         finishClose(runHook: true)
     }
@@ -315,18 +567,30 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         if !keepRunning {
             runtime.cancelPopups()
             runtime.cancelFileDialogs(at: runtime.currentTime)
-            life.finish()
-            shortcutGuard?.close()
-            shortcutGuard = nil
-            // A closed shared window drops only itself, never the shared state (`b7c08e2ae`).
-            runtime.unlinkSharedState()
+            runtime.cancelShares(at: runtime.currentTime)
+            runtime.cancelUserPresence()
+            runtime.closeFrameCaptureHost()
+            runtime.cancelAfterPresented()
+            finishHost()
         }
         runtime.clearShellRequests()
     }
 
+    private func finishHost() {
+        handle?.markClosed()
+        appShared?.closeHost()
+        onReady = nil
+        life.finish()
+        shortcutGuard?.close()
+        shortcutGuard = nil
+        paint.close()
+        // Only this window detaches. The shared application state can outlive it.
+        runtime.unlinkSharedState()
+    }
+
     private func request(_ req: AppWindowRequest, _ changes: inout HeadlessWindowChanges) {
         switch req {
-        case .open where life.isFinished, .show where life.isFinished:
+        case .open where life.isFinished || quitWindow.closing, .show where life.isFinished || quitWindow.closing:
             break
         case .open:
             show()
@@ -345,15 +609,26 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
     }
 
     private func applyPlace(_ desktop: VirtualDesktop, _ place: PlaceRequest, t: Double) {
-        let (display, frame) = desktop.place(request: place, size: (runtime.viewport.x, runtime.viewport.y))
-        origin = Vec2(frame[0], frame[1])
-        _ = runtime.setWindowOrigin(origin)
-        RuneStandardIO.output("rune-placed {\"display\":\(display),\"frame\":[\(frame.map { "\($0)" }.joined(separator: ","))],\"t\":\(t)}\n")
+        if let point = placement.apply(runtime, desktop: desktop, latest: place, at: t) { origin = point }
     }
 
     func drainRequests(desktop: VirtualDesktop, t: Double, isCapture: Bool) -> HeadlessWindowChanges {
         var changes = HeadlessWindowChanges()
-        if let appShared = spec.appShared {
+        guard !finished else { return changes }
+        defer { runtime.publishHeadlessSystemChrome(to: handle) }
+        if let overlayHost {
+            let requests = overlayHost.drain(desktop, at: t, scale: scale)
+            origin = runtime.windowOrigin
+            syncOverlayLife(overlayHost)
+            if !life.isShown {
+                runtime.cancelPopups()
+                runtime.refuseFileDialog(OverlayFileDialogs.hiddenReason, at: t)
+            }
+            changes.front = requests.front
+            changes.keys = requests.keys
+            return changes
+        }
+        if let appShared {
             shortcutGuard?.drain()
             let drained = if let shortcutGuard {
                 shortcutGuard.withReceiving { appShared.applyStateUpdates(to: runtime, at: runtime.currentTime) }
@@ -377,6 +652,22 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
                 if isCapture { changes.place = place } else { applyPlace(desktop, place, t: t) }
             }
         }
+        for request in handle?.takeExtendedHeadless() ?? [] {
+            switch request {
+            case .setLogicalPosition(let x, let y):
+                origin = Vec2(Float(x), Float(y))
+                _ = runtime.setWindowOrigin(origin)
+            case .setSizeLimits(let newLimits): limits = newLimits.asTuple
+            case .setSystemChrome(let chrome): runtime.setSystemChrome(chrome)
+            case .setColorScheme(let scheme):
+                runtime.setColorScheme(scheme)
+            case .setWindowBackdrop(let backdrop): runtime.setWindowBackdrop(backdrop)
+            case .placeDisplay(let target, let placement):
+                let place = PlaceRequest(display: target, placement: placement)
+                if isCapture { changes.place = place } else { applyPlace(desktop, place, t: t) }
+            default: break
+            }
+        }
         for queued in handle?.takeHeadless() ?? [] {
             switch queued.request {
             case .open: request(.open, &changes)
@@ -389,8 +680,24 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
             case let .setPosition(x, y):
                 origin = Vec2(Float(x), Float(y))
                 _ = runtime.setWindowOrigin(origin)
+            case let .setOuterFrame(x, y, width, height):
+                frameMotion.replace(runtime)
+                origin = Vec2(Float(x), Float(y))
+                let size = WindowFrame.clampSize((width, height), min: limits.0, max: limits.1)
+                runtime.setWindowViewport(Vec2(size.0, size.1), pixelScale: scale)
+                _ = runtime.setWindowOrigin(origin)
             case .setAlwaysOnTop(let on):
                 onTop = on
+            case .opacity(let request):
+                handle?.setOpacityState(request.target)
+            case .bindOpacity(let binding):
+                if let initial = binding.peekF32() { handle?.setOpacityState(initial) }
+            case .setTransparent(let on):
+                runtime.windowEffects.pendingTransparent = on
+            case .setFrame(let request):
+                runtime.queueWindowHandleFrame(request)
+            case .center:
+                runtime.queueWindowHandleFrame(WindowFrameRequest(center: true))
             case let .resize(width, height, animate):
                 runtime.queueWindowHandleFrame(WindowFrameRequest(size: (width, height), animate: animate))
             case .setTitle(let title):
@@ -399,58 +706,126 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
                 break
             }
         }
-        // `Shell::Close` closes without asking; `Shell::Quit | Relaunch` end nothing headless.
-        if runtime.closeWindowRequested {
-            close()
-            runtime.clearShellRequests()
+        // A shell quit belongs to the whole pool. A relaunch cannot start an
+        // external process in a scripted run and does not close the window.
+        let userClose = runtime.takeUserCloseRequest()
+        switch runtime.takeHeadlessShell() {
+        case .quit: changes.quit = true
+        case .close: close()
+        case .relaunch: break
+        case nil: if userClose { closeRequested() }
         }
         if !life.isShown {
             runtime.cancelPopups()
+            runtime.refuseShare("cannot open a share sheet while the window is hidden")
+            runtime.refuseUserPresence()
         }
+        if let place = changes.place { placement.pending = place }
         return changes
     }
 
+    var textIdleOwed: Bool { runtime.textIdleOwed }
+    func runTextIdleTurn() { runtime.performHeadlessTextIdle(reports?.host) }
+
+    var idle: Bool {
+        !pending && !frameMotion.moving && !runtime.hasPendingWindowFrame && !paint.animating
+            && overlayHost?.fading != true && runtime.headlessIdle
+    }
+
     var pending: Bool {
-        runtime.closeWindowRequested || (handle?.headlessPending ?? false)
+        !finished && (runtime.closeWindowRequested || runtime.quitRequested || runtime.userCloseRequested
+            || (handle?.headlessPending ?? false) || (appShared?.headlessPending ?? false)
+            || hasPendingSharedWindows || (overlayHost?.pending ?? false)
+        )
     }
 
     func step(dt: Double, desktop: VirtualDesktop, realT: Double) {
+        sample(dt: dt, offset: 0, desktop: desktop, realT: realT, presenting: true)
+    }
+
+    func sample(dt: Double, offset: Double, desktop: VirtualDesktop, realT: Double, presenting: Bool) {
         guard !life.isFinished else { return }
-        let now = runtime.currentTime + max(0.0, dt)
+        defer { runtime.publishHeadlessSystemChrome(to: handle) }
+        if let overlayHost {
+            overlayHost.tick(at: realT)
+            syncOverlayLife(overlayHost)
+        }
+        // The public clock advances one frame. The runtime clock is already
+        // partway into that interval after the preceding exposure.
+        let delta = max(0, dt + offset - exposureOffset)
+        if dt != 0 || offset != 0 { exposureOffset = offset }
+        let now = runtime.currentTime + delta
+        runtime.applyOffscreenAppearance()
+        let attempt = paint.begin(runtime, presenting: presenting)
+        defer { attempt?.end() }
+        stepWindowFrame(at: now)
+        runtime.setCaptureHosted(true)
+        prepareDeferredCapture()
         if let gpu {
-            lastRenderFrame = try? gpu.frame(runtime, at: now)
+            lastRenderFrame = try? FrameStageEmitter.withStage(.runtime) { try gpu.frame(runtime, at: now) }
             lastScene = nil
         } else {
-            let scene = runtime.frame(at: now)
+            let scene = FrameStageEmitter.withStage(.runtime) { runtime.referenceCaptureFrame(at: now) }
             lastScene = scene
             lastRenderFrame = nil
-            surfaces = Result { try NativeSurfaceReference.capture(runtime.surfaces, srgbBlend: scene.srgbBlend) }
-        }
-        applyWindowFrame()
-    }
-
-    private func applyWindowFrame() {
-        if let req = runtime.takeWindowFrameRequest(), let reqSize = req.size {
-            let clamped = WindowFrame.clampSize(reqSize, min: limits.0, max: limits.1)
-            runtime.stepViewport(Vec2(max(1, clamped.0), max(1, clamped.1)), pixelScale: scale)
-        } else if runtime.fitHeight {
-            let clamped = WindowFrame.clampSize((runtime.viewport.x, runtime.contentHeight()), min: limits.0, max: limits.1)
-            if abs(clamped.1 - runtime.viewport.y) > 0.5 {
-                runtime.stepViewport(Vec2(runtime.viewport.x, clamped.1), pixelScale: scale)
+            prepareDeferredCapture()
+            if let gpu, let repainted = try? gpu.repaint(runtime) {
+                lastScene = nil
+                lastRenderFrame = repainted
+            } else if deferredGPU?.returnsFinalImage == false {
+                surfaces = .success([])
+            } else {
+                surfaces = Result { try NativeSurfaceReference.capture(runtime.surfaces, srgbBlend: scene.srgbBlend) }
             }
         }
+        takeWindowFrame(at: now, dt: delta)
+        if let point = placement.apply(runtime, desktop: desktop, latest: appShared?.takePlace(), at: realT) {
+            origin = point
+        }
+        guard life.isShown, presenting else { return }
+        paint.finish(attempt, runtime: runtime, key: key, at: now, renderer: gpu,
+                     rendered: lastRenderFrame, scene: lastScene, skipsRender: skipsRender) { try self.capture() }
     }
 
-    func settlePasses(at realT: Double) {
-        var passes = 0
-        while passes < HeadlessRunner.settlePasses && (runtime.hasPendingCommit || runtime.hasPendingActions) {
-            step(dt: 0.0, desktop: VirtualDesktop.single(scale: Double(scale)), realT: realT)
-            passes += 1
+    private func stepWindowFrame(at now: Double) {
+        frameMotion.take(runtime, at: now, limits: &limits, scale: scale)
+        if frameMotion.step(runtime, at: now, scale: scale) != nil { origin = runtime.windowOrigin }
+        runtime.windowResting = !frameMotion.moving && !runtime.hasPendingWindowFrame
+    }
+
+    private func takeWindowFrame(at now: Double, dt: Double) {
+        // Bare headless captures do not composite a desktop. A fade cannot
+        // affect those pixels and must not keep the capture loop awake.
+        _ = runtime.takeWindowOpacityRequest()
+        let shown = runtime.hasPendingWindowFrame && runtime.takeFitWindowHeld() ? 0.0 : dt
+        frameMotion.take(runtime, at: now - shown, limits: &limits, scale: scale)
+    }
+
+    func settle(
+        at realT: Double, desktop: VirtualDesktop, wake: HeadlessWakeSignal,
+        waitReady: Bool, presenting: Bool, drain: () -> Void
+    ) -> HeadlessRunner.SettleOutcome? {
+        func settleLayout() {
+            for _ in 0..<HeadlessRunner.settlePasses {
+                guard runtime.layoutSettlePending else { break }
+                sample(dt: 0, offset: 0, desktop: desktop, realT: realT, presenting: presenting)
+            }
+        }
+        settleLayout()
+        guard waitReady, let check = settleState else { return nil }
+        return HeadlessRunner.waitUntilReady(
+            { runtime.withTurnRead(check) }, timeout: settleTimeout, wake: wake, drain: drain
+        ) {
+            sample(dt: 0, offset: 0, desktop: desktop, realT: realT, presenting: presenting)
+            settleLayout()
         }
     }
 
     func windowFocus(_ focused: Bool) {
-        runtime.dispatchFocus(focused, at: runtime.currentTime)
+        reports?.host?.reportFocus(focused)
+        overlayHost?.handle.deliverFocus(focused)
+        if !focused { reports?.clearInput() }
+        runtime.windowFocus(focused, at: runtime.currentTime)
     }
 
     func runReopen() {
@@ -462,23 +837,24 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         runtime.update(at: runtime.currentTime) { s, tx in hook(&s, event, &tx) }
     }
 
-    func runQuitRequest(_ reason: QuitReason) -> QuitResponse {
-        var decision: QuitResponse = .quit
-        QuitLifecycle.withScopedQuit(.request(reason)) {
-            if let hook = onQuitRequestHook {
-                runtime.update(at: runtime.currentTime) { s, tx in decision = hook(&s, reason, &tx) }
-            }
-        }
-        if decision == .quit {
-            QuitLifecycle.withScopedQuit(.quitting(reason)) {
-                runtime.dispatchQuit(at: runtime.currentTime)
-            }
-        }
-        return decision
-    }
-
     func runOpenUrl(_ url: String) {
         runtime.dispatchOpenUrl(url, at: runtime.currentTime)
+    }
+
+    func runClipboardChange() {
+        _ = runtime.dispatchClipboardChange(at: runtime.currentTime)
+    }
+
+    func runService(_ message: String, input: ServiceInput) {
+        runtime.dispatchService(message, input: input, at: runtime.currentTime)
+    }
+
+    func applyPreferences(_ patch: HeadlessLivePreferences) {
+        patch.apply(to: runtime)
+    }
+
+    func runShare(_ content: SharedContent) {
+        runtime.dispatchShare(content, at: runtime.currentTime)
     }
 
     func runOpenFiles(_ urls: [URL]) {
@@ -489,6 +865,7 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
     func runOnReady() {
         guard let ready = onReady else { return }
         onReady = nil
+        guard handle?.isClosed != true else { return }
         ready(handle ?? WindowHandle(key: key))
     }
 
@@ -500,8 +877,15 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         return true
     }
 
+    func fireMenu(_ selector: String) throws {
+        guard let shared = appShared else { throw MenuError.notRunning }
+        try AppMenuBridge.fire(selector, for: shared)
+    }
+
     var popupOpen: Bool { runtime.popupJSON() != nil }
     var fileDialogOpen: Bool { runtime.fileDialogJSON() != nil || runtime.hasOpenFilesDialog() }
+    var userPresenceOpen: Bool { runtime.userPresence != nil }
+    func resolveUserPresence(_ answer: UserPresenceEvent) throws { try runtime.resolveUserPresence(answer.result) }
 
     func resolvePopup(_ picked: String?) throws {
         try runtime.resolvePopup(picked)
@@ -523,118 +907,147 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
 
     func hasKey(_ key: String) -> Bool { runtime.find(key) != nil }
     func hasShownKey(_ key: String) -> Bool { (try? runtime.findShown(key)) != nil }
+    var hasDragTarget: Bool { pointer.dragTarget != nil }
 
     func scriptPoint(_ step: ScriptStep) throws -> Vec2 {
-        if case .down = step.action { dragTarget = nil }
-        let point: Vec2
-        switch step.position {
-        case .key(let k):
-            point = try runtime.findShown(k)
-        case let .toward(k, fraction):
-            if dragTarget == nil {
-                dragTarget = try runtime.findShown(k)
-            }
-            let target = dragTarget ?? lastDown
-            point = Vec2(lastDown.x + (target.x - lastDown.x) * fraction, lastDown.y + (target.y - lastDown.y) * fraction)
-        case let .xy(x, y):
-            let zoom = runtime.zoom()
-            point = Vec2(x / zoom, y / zoom)
-        case .relative where step.action.usesCurrentPointer:
-            point = runtime.pointer() ?? .zero
-        case let .relative(dx, dy):
-            point = Vec2(lastDown.x + dx, lastDown.y + dy)
-        }
-        switch step.action {
-        case .down: lastDown = point
-        case .up: dragTarget = nil
-        default: break
-        }
-        return point
+        try pointer.point(in: runtime, step)
     }
 
-    func scriptInput(_ step: ScriptStep, at p: Vec2, scale: Float) {
-        // Input reaches the clock of the window's last drawn frame (`script_input`).
-        let now = runtime.currentTime
-        switch step.action {
-        case .move:
-            runtime.pointerMove(to: p, at: now)
-        case let .down(button, mods):
-            runtime.pointerDown(at: p, button: button, mods: mods, at: now)
-        case let .up(button, mods):
-            runtime.pointerUp(at: p, button: button, mods: mods, at: now)
-        case let .pointerMotion(dx, dy):
-            let targetIdx: Int? = {
-                if let pp = runtime.pressedPath, let i = runtime.nodeByPath[pp], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
-                    return i
-                }
-                if let f = runtime.focusedPath, let i = runtime.nodeByPath[f], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
-                    return i
-                }
-                return runtime.flatNodes.firstIndex(where: { $0.el.handlers.pointerLockHandler != nil })
-            }()
-            if let targetIdx, let handler = runtime.flatNodes[targetIdx].el.handlers.pointerLockHandler {
-                runtime.update(at: now) { state, tx in handler(&state, Vec2(dx, dy), &tx) }
-            }
-        case .keyDown(let ev):
-            runtime.keyDown(ev, at: now)
-        case .keyRepeat(let ev):
-            runtime.keyDown(ev, isRepeat: true, at: now)
-        case .keyUp(let ev):
-            _ = runtime.keyUp(ev, at: now)
-        case .physical(let phys):
-            _ = runtime.physicalInput(phys, at: now)
-        case let .physicalKey(phys, fallback, baseChar):
-            _ = runtime.physicalInput(phys, fallbackKey: fallback, baseChar: baseChar, at: now)
-        case .paste(let clip):
-            runtime.paste(clip, at: now)
-        case .ime(let ev):
-            _ = runtime.ime(ev, at: now)
-        case let .scroll(dx, dy):
-            let zoom = runtime.zoom()
-            runtime.wheelXY(p.x, p.y, dx / zoom, dy / zoom, now: now)
-        case .wheel(let ev):
-            runtime.wheel(ev, at: p, now: now)
-        case .magnify(let ev):
-            runtime.magnify(ev, at: p, now: now)
-        case .rotate(let ev):
-            runtime.rotate(ev, at: p, now: now)
-        case .smartMagnify:
-            runtime.smartMagnify(at: p, now: now)
-        case let .fling(vx, vy):
-            let zoom = runtime.zoom()
-            runtime.fling(vx: vx / zoom, vy: vy / zoom, at: p, now: now)
-        case .resize(let size):
-            resizeFrom = size
-            runtime.setViewport(size, pixelScale: scale)
-        case let .resizeDelta(dw, dh):
-            if dw == 0.0 && dh == 0.0 { resizeFrom = runtime.windowViewport() }
-            runtime.setViewport(Vec2(max(1.0, resizeFrom.x + dw), max(1.0, resizeFrom.y + dh)), pixelScale: scale)
-        case .windowFocus(let focused):
-            runtime.windowFocused = focused
-        case let .focusKey(key, ring):
-            runtime.scriptFocusKey(key, ring: ring, at: now)
-        case .dragFiles(let urls):
-            runtime.dragFiles(urls, at: p, at: now)
-        case .dropFiles(let urls):
-            runtime.dropFiles(urls, at: p, at: now)
-        case .dragFilesLeave:
-            runtime.fileDrop(.exited, at: now)
-        case .shortcut, .mark, .awaitKey, .reopen, .power, .closeRequest, .quitRequest, .quitRequestWithReason,
-             .openUrl, .openFiles, .popupPick, .fileDialogAnswer, .fileDialogFiles, .selectWindow:
-            // Pool-level events (`run_headless_pool`): never reach one window's input.
-            break
+    func scriptInput(_ step: ScriptStep, at point: Vec2, scale: Float) {
+        reports?.note(step.action, focused: runtime.windowFocused)
+        pointer.input(in: runtime, step, at: point, scale: scale, scriptTime: step.t)
+    }
+
+    private func prepareDeferredCapture() {
+        guard let args = deferredGPU, runtime.hasPendingFrameCaptures else { return }
+        do { bindCapture(try HeadlessGPUSelection.select(args)) }
+        catch {
+            bindCapture(nil)
+            runtime.cancelFrameCaptures(.failed(String(describing: error)))
         }
     }
 
     func bindCapture(_ renderer: OffscreenGPURenderer?) {
+        deferredGPU = nil
         ownedGPU = renderer
         gpu = renderer
+        cpuBoot = nil
+    }
+
+    var recordingRenderer: OffscreenGPURenderer? { overlayHost == nil ? gpu : nil }
+
+    func prepareCapture(_ args: ToolingArgs, canDefer: Bool, sink: (any GpuFrameSink)?, driver: GpuSinkDriver?) throws -> GpuSinkDriver? {
+        // The pool owns a single capture device. A consumer can lend the
+        // same texture again after a script changes the selected window.
+        if let driver {
+            try driver.drain()
+            let renderer = driver.device.renderer
+            try renderer.giveBack(all: true)
+            renderer.releaseDamageCopy()
+            bindCapture(renderer)
+        } else if canDefer {
+            bindCapture(nil)
+            deferredGPU = args
+        } else {
+            bindCapture(try HeadlessGPUSelection.select(args))
+        }
+        if let directory = args.cpuBootDirectory {
+            guard let gpu else { throw OffscreenRenderError.unavailable("--cpu-boot needs an offscreen GPU") }
+            try gpu.setLayerCacheBudget(0)
+            cpuBoot = try CpuBootCapture(directory: directory, threads: args.cpuBootThreads,
+                                         adapter: gpu.adapter, atlas: runtime.textSystem.glyphAtlas)
+        }
+        guard let sink else { return nil }
+        guard let gpu else { throw OffscreenRenderError.unavailable("GpuFrameSink needs an offscreen GPU renderer") }
+        let consumer = try driver ?? GpuSinkDriver(sink, renderer: gpu, srgbBlend: runtime.srgbBlend)
+        try consumer.reblend(runtime)
+        return consumer
+    }
+
+    func beginGPUFrame(_ capture: HeadlessGpuCapture) throws {
+        try capture.reblend(runtime)
+        captureAttempt = paint.begin(runtime)
+    }
+
+    func endGPUFrame() {
+        captureAttempt?.end()
+        captureAttempt = nil
+    }
+
+    func resolveCaptureRects(args: ToolingArgs, hasSink: Bool, clip: inout HeadlessClip,
+                             trace: ToolingTraceWriter?, snapshot: Bool) throws -> CapturePixelRect? {
+        guard let width = lastRenderFrame?.width ?? lastScene?.width,
+              let height = lastRenderFrame?.height ?? lastScene?.height else {
+            throw OffscreenRenderError.capture("Missing hosted window frame")
+        }
+        try clip.lockCrop(width: width, height: height, runtime: runtime, args: args,
+                          hasSink: hasSink, trace: trace)
+        return snapshot ? try HeadlessRunner.snapshotRect(runtime: runtime, args: args,
+                                                         width: width, height: height) : nil
+    }
+
+    func drawGPUFrame(_ capture: HeadlessGpuCapture, shutter: Bool, last: Bool,
+                      exposure: inout ShutterAccumulator) throws -> GpuFrameOutput {
+        guard let frame = lastRenderFrame else { throw OffscreenRenderError.capture("Missing hosted window frame") }
+        return try paint.drawGPU(frame, capture: capture, runtime: runtime, key: key, attempt: captureAttempt,
+                                 shutter: shutter, last: last, exposure: &exposure)
+    }
+
+    func paintCPU(at index: Int, snapshot: Bool, updateNs: UInt64) throws {
+        guard let cpuBoot, let frame = lastRenderFrame else { return }
+        let atlas = runtime.textSystem.glyphAtlas
+        try cpuBoot.paint(frame, smoothing: runtime.fontSmoothing, atlasResets: Int(clamping: atlas.resets),
+                          frameIndex: index, updateNs: updateNs, snapshot: snapshot, fills: atlas.outlineFillStats)
+    }
+
+    func captureGPU(_ pixels: Frame) throws { try cpuBoot?.gpu(pixels) }
+
+    func trace(_ trace: ToolingTraceWriter, time: Double, cpuMs: Double) {
+        trace.recordFrame(runtime: runtime, tMs: time * 1000, cpuMs: cpuMs)
+    }
+
+    func beginProfile(_ profile: HeadlessFrameProfile) { profile.begin(runtime) }
+
+    func finishProfile(_ profile: HeadlessFrameProfile, frame: Int, events: Int, moving: Bool) {
+        profile.finish(runtime, frame: frame, events: events, animating: moving || runtime.isAnimating)
+    }
+
+    func snapshotRect(_ frame: Frame, args: ToolingArgs) throws -> CapturePixelRect? {
+        try HeadlessRunner.snapshotRect(runtime: runtime, args: args, width: frame.width, height: frame.height)
+    }
+
+    func chromeLights() -> [[Float]]? {
+        let resolved = Chrome.resolvedHeadless(base: chrome, titlebar: titlebar, borderless: borderless,
+                                               override: runtime.cxSettings.titlebarOverride)
+        return resolved.trafficLightRectsIn(width: runtime.viewport.x, rtl: RuneLabels.shared.isRTL)
+    }
+
+    func chromeOverlaps(lights: [[Float]], standardError: FileHandle) -> [String] {
+        HeadlessRunner.findTrafficLightOverlaps(runtime: runtime, lights: lights, standardError: standardError)
+    }
+
+    var surfaceDark: Bool { runtime.surfaceDark() }
+    var srgbBlend: Bool { runtime.srgbBlend }
+
+    func snapshotCrop(_ frame: Frame, args: ToolingArgs) throws -> Frame {
+        try HeadlessRunner.snapshotCrop(frame, runtime: runtime, args: args)
+    }
+
+    func lockClipCrop(_ frame: Frame, args: ToolingArgs, hasSink: Bool, clip: inout HeadlessClip,
+                      trace: ToolingTraceWriter?) throws {
+        try clip.lockCrop(frame, runtime: runtime, args: args, hasSink: hasSink, trace: trace)
     }
 
     func capture() throws -> Frame {
+        if let pixels = paint.pixels { return try pixels.get() }
+        let frame = try captureUnfaded()
+        return paint.compositor == nil ? overlayHost?.faded(frame) ?? frame : frame
+    }
+
+    private func captureUnfaded() throws -> Frame {
         if let gpu {
             let frame = try lastRenderFrame ?? gpu.frame(runtime, at: runtime.currentTime)
-            return try gpu.renderOffscreen(frame)
+            return try paint.render(frame, using: gpu, runtime: runtime)
         }
         if lastScene == nil {
             let scene = runtime.frame(at: runtime.currentTime)
@@ -642,28 +1055,37 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
             surfaces = Result { try NativeSurfaceReference.capture(runtime.surfaces, srgbBlend: scene.srgbBlend) }
         }
         guard let scene = lastScene else { throw OffscreenRenderError.capture("Missing hosted window scene") }
-        return try RuneRef.render(scene, surfaces: surfaces.get())
+        return try paint.render(scene, surfaces: surfaces.get(), runtime: runtime)
     }
 
     func treeJSONData(realTime: Double, settle: HeadlessRunner.SettleOutcome?) throws -> Data {
-        try runtime.enrichedTreeJSONData(pretty: true, realTime: realTime, settle: settle, applyHook: true)
+        try runtime.headlessTreeJSONData(pretty: true, realTime: realTime, placed: overlayHost?.placed ?? placement.record,
+                                         settle: settle, applyHook: true)
     }
 
     func finishRun(standardError: FileHandle) {
+        runtime.interactionFlush(wait: false)
+        runtime.closeFrameCaptureHost()
+        runtime.cancelAfterPresented()
         shortcutGuard?.close()
         shortcutGuard = nil
-        if let appShared = spec.appShared {
+        if let appShared {
             AppMenuBridge.markRunning(appShared, running: false, headless: false)
         }
         for req in runtime.urlOpener.takeRequests() {
-            standardError.write(Data("rune: open_url \(req.url) (headless: not opened)\n".utf8))
+            standardError.write(Data("rune: open_url \(req.logURL) (headless: not opened)\n".utf8))
         }
         runtime.unlinkSharedState()
     }
 
-    var hasPendingSharedWindows: Bool { !life.isFinished && runtime.hasPendingSharedWindows }
+    var hasPendingSharedWindows: Bool {
+        !life.isFinished && (runtime.hasPendingSharedWindows || appShared?.deferredOverlays.hasPending == true)
+    }
 
-    func takePendingSharedWindows() -> [AnyWindowSpec] { runtime.takePendingSharedWindows() }
+    func takePendingSharedWindows() -> [AnyWindowSpec] {
+        let overlays = appShared?.deferredOverlays.takeHeadless(OverlayDefaults(from: runtime)) ?? []
+        return runtime.takePendingSharedWindows() + overlays
+    }
 
     var needsCatchUp: Bool { !life.isFinished && life.isShown && runtime.hasPendingCommit }
 }
@@ -676,6 +1098,49 @@ private let headlessPoolPasses = 8
 /// Manages all windows in a non-`--desktop` headless run: the initial window(s) plus any windows
 /// opened dynamically through `RuneMultiWindow.openWindow` (`tooling::WindowPool`).
 internal final class HeadlessWindowPool {
+    private var preferences = HeadlessLivePreferences()
+    let quitCoordinator: HeadlessQuitCoordinator
+
+    /// Open requests also arrive inside nonthrowing settle and host callbacks.
+    /// Preserve the first failure until the driver regains control.
+    private var openedError: (any Error)?
+
+    func checkOpened() throws {
+        if let openedError { throw openedError }
+    }
+
+    /// A script may switch capture to another member later. Its textures
+    /// must stay on the device chosen for the initial capture.
+    func withInitialGpu<Result>(_ body: () throws -> Result) rethrows -> Result {
+        #if canImport(Metal)
+        if let gpu = capture.flatMap({ windows[$0].initialGpu }) ?? windows.lazy.compactMap(\.initialGpu).first {
+            return try HeadlessExternalGpu.$current.withValue(gpu, operation: body)
+        }
+        #endif
+        return try body()
+    }
+
+    func applyPreferences(_ patch: HeadlessLivePreferences) {
+        preferences.merge(patch)
+        for window in windows where !window.finished { window.applyPreferences(patch) }
+    }
+
+    /// An erased request belongs to the active window's state. Don't let a
+    /// sibling claim it while the active window is waiting for first layout.
+    func runTextIdleTurns(_ ready: (Int) -> Bool) -> Bool {
+        var ran = false
+        if let active, !windows[active].finished, windows[active].textIdleOwed {
+            guard ready(active) else { return false }
+            windows[active].runTextIdleTurn()
+            ran = true
+        }
+        for i in windows.indices where i != active && !windows[i].finished && windows[i].textIdleOwed && ready(i) {
+            windows[i].runTextIdleTurn()
+            ran = true
+        }
+        return ran
+    }
+
     var windows: [any HeadlessPoolWindow]
     var z: [Int]
     var active: Int?
@@ -703,14 +1168,15 @@ internal final class HeadlessWindowPool {
         self.scale = scale
         self.dark = dark
         self.wake = wake
+        self.quitCoordinator = HeadlessQuitCoordinator(wake: wake)
         self.standardError = standardError
         if let key = args.windowName {
-            capture = initial.firstIndex { !$0.finished && $0.key == key }
+            capture = initial.firstIndex { !$0.finished && TextUTF8Key.equalBytes($0.key, key) }
         } else {
             capture = initial.isEmpty ? nil : 0
         }
         var order = Array(initial.indices)
-        order.sort { !initial[$0].onTop && initial[$1].onTop }
+        order.sort { initial[$0].zRank < initial[$1].zRank }
         z = order
         let cap = capture.flatMap { initial[$0].canKey ? $0 : nil }
         active = cap ?? order.reversed().first { initial[$0].canKey }
@@ -718,9 +1184,13 @@ internal final class HeadlessWindowPool {
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         _ = drainOpened(args: args, desktop: desktop, currentFrame: nil, startup: true)
         // When `--window KEY` matched a window opened during startup, it starts active.
-        if let cap = capture, windows[cap].canKey {
-            bringToFront(cap)
+        if let cap = capture, canScriptWindow(cap) {
+            if windows[cap].visible { bringToFront(cap) }
             active = cap
+        }
+        if !args.listWindows, let initial = active {
+            active = nil
+            focus(initial)
         }
     }
 
@@ -728,8 +1198,8 @@ internal final class HeadlessWindowPool {
         let ws = windows
         // A stable sort keeps the stack order within each level (`sort_by_key(on_top)`).
         z = z.enumerated().sorted { a, b in
-            let (ta, tb) = (ws[a.element].onTop, ws[b.element].onTop)
-            return ta != tb ? (!ta && tb) : a.offset < b.offset
+            let (ta, tb) = (ws[a.element].zRank, ws[b.element].zRank)
+            return ta != tb ? ta < tb : a.offset < b.offset
         }.map(\.element)
     }
 
@@ -741,12 +1211,11 @@ internal final class HeadlessWindowPool {
 
     func focus(_ next: Int?) {
         if active == next { return }
-        let hadMultiple = windows.count > 1 || active != nil
         if let old = active {
             if pointerCaptured == old { pointerCaptured = nil }
-            if hadMultiple { windows[old].windowFocus(false) }
+            windows[old].windowFocus(false)
         }
-        if let new = next, hadMultiple {
+        if let new = next {
             windows[new].windowFocus(true)
         }
         active = next
@@ -756,12 +1225,16 @@ internal final class HeadlessWindowPool {
         z.reversed().first { windows[$0].canKey }
     }
 
+    private func canScriptWindow(_ index: Int) -> Bool {
+        windows[index].canKey || (targetKey != nil && capture == index && !windows[index].finished)
+    }
+
     func settleActive() {
-        if let pc = pointerCaptured, !windows[pc].visible {
+        if let pc = pointerCaptured, !canScriptWindow(pc) {
             pointerCaptured = nil
         }
-        if let a = active, windows[a].canKey { return }
-        let next = topmostVisible()
+        if let a = active, canScriptWindow(a) { return }
+        let next = topmostVisible() ?? capture.flatMap { canScriptWindow($0) ? $0 : nil }
         if next != active { focus(next) }
     }
 
@@ -769,30 +1242,40 @@ internal final class HeadlessWindowPool {
     /// (`WindowPool::drain_opened`).
     @discardableResult
     func drainOpened(args: ToolingArgs, desktop: VirtualDesktop, currentFrame: Int?, startup: Bool) -> Bool {
+        guard openedError == nil else { return false }
         var added = false
+        var openedTarget: Int?
+        var lastFocusable: Int?
         while hasPendingOpens() {
             var specs = opened.take()
             // `b7c08e2ae`: shared windows a window's `Tx` / `AppHandle` opened join the same queue.
             for w in windows where w.hasPendingSharedWindows {
-                specs.append(contentsOf: RuneMultiWindow.flatten(w.takePendingSharedWindows()))
+                specs.append(contentsOf: RuneMultiWindow.flattenWithOverlays(w.takePendingSharedWindows()))
             }
             if specs.isEmpty { break }
             for spec in specs {
-                if spec.key.isEmpty {
-                    standardError.write(Data("rune: empty window key\n".utf8))
+                let taken = windows.contains { !$0.finished && TextUTF8Key.equalBytes($0.key, spec.key) }
+                guard spec.admitOpen(keyTaken: taken) else {
+                    if let reason = spec.handle.failure() { standardError.write(Data("rune: \(reason)\n".utf8)) }
                     continue
                 }
-                if windows.contains(where: { !$0.finished && $0.key == spec.key }) {
-                    standardError.write(Data("rune: a window keyed \"\(spec.key)\" is already open\n".utf8))
-                    continue
-                }
-                let isTarget = targetKey == spec.key
+                let isTarget = targetKey.map { TextUTF8Key.equalBytes($0, spec.key) } == true
                 let config = HeadlessPoolWindowConfig(args: args, selected: isTarget, applyScene: false,
                                                       scale: scale, dark: dark, wake: wake)
-                guard let win = spec.intoHeadless(config) else {
+                let launched: (any HeadlessPoolWindow)?
+                do {
+                    launched = try spec.intoHeadless(config)
+                } catch {
+                    spec.reject(error.localizedDescription)
+                    openedError = error
+                    return added
+                }
+                guard let win = launched else {
+                    spec.reject("window has no AppWindowSpec to host headless")
                     standardError.write(Data("rune: window \"\(spec.key)\" has no AppWindowSpec to host headless\n".utf8))
                     continue
                 }
+                win.applyPreferences(preferences)
                 win.startOnDesktop(desktop)
                 win.openedOnFrame = currentFrame
                 let idx = windows.count
@@ -801,20 +1284,28 @@ internal final class HeadlessWindowPool {
                 windows.append(win)
                 z.append(idx)
                 sortZ()
-                if isTarget { capture = idx }
+                if isTarget {
+                    capture = idx
+                    openedTarget = idx
+                }
                 if visible {
                     bringToFront(idx)
-                    if !startup && canKey {
-                        focus(idx)
-                    } else if startup && isTarget && canKey {
-                        active = idx
-                    }
+                    if !startup && canKey { lastFocusable = idx }
                 }
                 if currentFrame != nil {
                     windows[idx].step(dt: 0.0, desktop: desktop, realT: 0.0)
                 }
                 added = true
             }
+        }
+        // A transaction can open the requested target and several siblings.
+        // Choose once, after all their nested opens, so an inactive sibling
+        // never receives an artificial focus/blur pair.
+        if let index = openedTarget, !windows[index].finished {
+            if windows[index].visible { bringToFront(index) }
+            if startup { active = index } else { focus(index) }
+        } else if let index = lastFocusable, windows[index].canKey {
+            focus(index)
         }
         return added
     }
@@ -823,9 +1314,11 @@ internal final class HeadlessWindowPool {
     /// (`WindowPool::drain_all`); returns a place request the capture window made.
     @discardableResult
     func drainAll(args: ToolingArgs, desktop: VirtualDesktop, t: Double, currentFrame: Int?) -> PlaceRequest? {
+        guard !exited, !pollQuitCleanup(at: t) else { return nil }
         var capturePlace: PlaceRequest? = nil
         for _ in 0..<headlessPoolPasses {
             drainOpened(args: args, desktop: desktop, currentFrame: currentFrame, startup: false)
+            guard openedError == nil else { return capturePlace }
             var i = 0
             while i < windows.count {
                 let isCapture = capture == i
@@ -833,8 +1326,13 @@ internal final class HeadlessWindowPool {
                 if isCapture, let p = changes.place { capturePlace = p }
                 if changes.front && windows[i].visible { bringToFront(i) }
                 if changes.keys && windows[i].canKey { focus(i) }
+                if changes.quit {
+                    beginQuit(.user, at: t)
+                    if exited { return capturePlace }
+                }
                 i += 1
             }
+            if pollQuitCleanup(at: t) { return capturePlace }
             settleActive()
             if !hasPendingOpens() && !windows.contains(where: \.pending) { break }
         }
@@ -843,13 +1341,13 @@ internal final class HeadlessWindowPool {
 
     /// `WindowPool::has_pending_opens`.
     func hasPendingOpens() -> Bool {
-        opened.hasOpened() || windows.contains { $0.hasPendingSharedWindows }
+        !quitting && (opened.hasOpened() || windows.contains { $0.hasPendingSharedWindows })
     }
 
     /// Switches the active script window to the live window keyed `key` (`select_window`).
     @discardableResult
     func selectWindow(_ key: String) throws -> Int {
-        guard let idx = windows.lastIndex(where: { !$0.finished && $0.key == key }) else {
+        guard let idx = windows.lastIndex(where: { !$0.finished && TextUTF8Key.equalBytes($0.key, key) }) else {
             throw ToolingError.invalidArgument("script: no open window with key \"\(key)\"")
         }
         if windows[idx].visible { bringToFront(idx) }
@@ -868,6 +1366,19 @@ internal final class HeadlessWindowPool {
 
     func defaultTarget() -> Int { active ?? capture ?? 0 }
 
+    // A live --window target scopes key lookups to the current script window. A missing
+    // or clipped key must not silently redirect an event to a different application window.
+    private var scopedKeyWindow: Int? {
+        guard targetKey != nil, let capture, !windows[capture].finished else { return nil }
+        let index = defaultTarget()
+        return windows[index].finished ? nil : index
+    }
+
+    private func keyWindow(_ key: String) -> Int {
+        if let scopedKeyWindow { return scopedKeyWindow }
+        return probeOrder().first { windows[$0].visible && windows[$0].hasShownKey(key) } ?? defaultTarget()
+    }
+
     /// Which window and view point a script event targets (`resolve_script_target`).
     func resolveScriptTarget(_ step: ScriptStep) throws -> (Int, Vec2) {
         let isDown: Bool = if case .down = step.action { true } else { false }
@@ -877,18 +1388,18 @@ internal final class HeadlessWindowPool {
         let target: Int
         switch step.position {
         case .key(let key):
-            target = probeOrder().first { windows[$0].visible && windows[$0].hasShownKey(key) } ?? defaultTarget()
+            target = keyWindow(key)
         case .toward(let key, _):
-            if let cap = pointerCaptured {
+            if let cap = pointerCaptured, windows[cap].hasDragTarget {
                 target = cap
             } else {
-                target = probeOrder().first { windows[$0].visible && windows[$0].hasShownKey(key) } ?? defaultTarget()
+                target = keyWindow(key)
             }
         default:
             target = (isMove || isUp) ? (pointerCaptured ?? defaultTarget()) : defaultTarget()
         }
-        if isDown && active != target && windows[target].canKey {
-            bringToFront(target)
+        if isDown && active != target && canScriptWindow(target) {
+            if windows[target].visible { bringToFront(target) }
             focus(target)
         }
         let point = try windows[target].scriptPoint(step)
@@ -899,7 +1410,8 @@ internal final class HeadlessWindowPool {
 
     /// `any_has_key`: some visible window holds an element keyed `key`.
     func anyHasKey(_ key: String) -> Bool {
-        probeOrder().contains { windows[$0].visible && windows[$0].hasKey(key) }
+        if let scopedKeyWindow { return windows[scopedKeyWindow].hasKey(key) }
+        return probeOrder().contains { windows[$0].visible && windows[$0].hasKey(key) }
     }
 }
 
@@ -909,27 +1421,44 @@ internal enum HeadlessWindows {
     /// Whether a run needs the multi-window pool: `--window KEY` names no static window, the
     /// script switches windows, or `--list-windows` lists windows a `--scene` opens.
     static func wantsPool(_ args: ToolingArgs, staticKeys: [String], hasShared: Bool = false) throws -> Bool {
-        guard args.desktopPath == nil, args.htmlPath == nil else { return false }
+        guard args.desktopPath == nil, args.htmlPath == nil, args.planPath == nil, args.snapOnPatch == nil,
+              !args.listStories else { return false }
+        if args.inspectSocket != nil { return true }
         if args.listWindows { return args.sceneName != nil }
+        if args.sceneName != nil && !args.listScenes { return true }
         // `b7c08e2ae` `run_headless_windows_selected`: windows sharing state run together.
         if hasShared && staticKeys.count > 1 && !args.listScenes { return true }
-        if let key = args.windowName, !staticKeys.contains(key) { return true }
+        if let key = args.windowName, !staticKeys.contains(where: { TextUTF8Key.equalBytes($0, key) }) { return true }
         return try scriptSteps(args).contains { if case .selectWindow = $0.action { true } else { false } }
     }
 
     static func scriptSteps(_ args: ToolingArgs) throws -> [ScriptStep] {
-        guard let scriptArg = args.scriptArg else { return [] }
-        let trimmed = scriptArg.trimmingCharacters(in: .whitespacesAndNewlines)
-        let data = trimmed.hasPrefix("[") || trimmed.hasPrefix("{")
+        try scriptAndDesktop(args).steps
+    }
+
+    static func scriptData(_ source: String) throws -> Data {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("[") || trimmed.hasPrefix("{")
             ? Data(trimmed.utf8)
-            : try Data(contentsOf: URL(fileURLWithPath: scriptArg))
-        return try HeadlessRunner.parseScript(jsonData: data)
+            : try Data(contentsOf: URL(fileURLWithPath: source))
+    }
+
+    static func scriptAndDesktop(_ args: ToolingArgs) throws -> (steps: [ScriptStep], desktop: VirtualDesktop) {
+        let scale = Double(args.pixelScale)
+        guard let scriptArg = args.scriptArg else { return ([], .single(scale: scale)) }
+        if let cached = StartupScope.current?.script, TextUTF8Key.equalBytes(cached.source, scriptArg),
+           let desktop = StartupScope.current?.scriptDesktop {
+            return (cached.steps, desktop)
+        }
+        let data = try scriptData(scriptArg)
+        return try (HeadlessRunner.parseScript(jsonData: data), VirtualDesktop.fromScript(jsonData: data, scale: scale))
     }
 
     /// `try_headless` for one `App`: the pool hosts `"main"` plus any `openWindow` windows
     /// (`headless_window_spec_keyed` / `list_windows_with_scene`).
     static func routeApp<State>(_ app: App<State>, args: ToolingArgs) throws -> HeadlessRunner.Output? {
-        guard app.childWindows.isEmpty, try wantsPool(args, staticKeys: ["main"]) else { return nil }
+        guard app.childWindows.isEmpty, !app.hasPendingHeadlessOverlays,
+              try wantsPool(args, staticKeys: ["main"]) else { return nil }
         let main = AnyWindowSpec(AppWindowSpec.fromApp("main", app))
         return try runPool([main], args: args) {
             ToolingError.unknownWindow(name: args.windowName ?? "", available: ["main"])
@@ -939,17 +1468,22 @@ internal enum HeadlessWindows {
     /// `headless_window` for `runWindows` factories (`run_headless_windows`, `list_windows_with_scene`):
     /// returns `nil` when the static window runner handles `args`. Windows the factory itself opened
     /// with `openWindow` join the static ones.
-    static func routeMultiWindow(_ flat: [AnyWindowSpec], args: ToolingArgs) throws -> HeadlessRunner.Output? {
+    static func routeMultiWindow(
+        _ flat: [AnyWindowSpec], args: ToolingArgs, hasFactoryWindows: Bool = false
+    ) throws -> HeadlessRunner.Output? {
         // `--desktop` hosts opened windows itself (`virtual_desktop::Desk::drain_opened`).
-        guard args.desktopPath == nil else { return nil }
+        guard args.desktopPath == nil, args.planPath == nil, args.snapOnPatch == nil, !args.listStories else { return nil }
         // `windows.extend(flatten(take_opened()))`: windows the factory opened are selectable too.
-        let factoryOpened = RuneMultiWindow.flatten(RuneMultiWindow.takeOpened())
+        let factoryOpened = RuneMultiWindow.flattenWithOverlays(RuneMultiWindow.takeOpened())
         let openedGuard = HeadlessOpenedGuard()
         defer { withExtendedLifetime(openedGuard) {} }
         let all = flat + factoryOpened
         try RuneMultiWindow.validate(all)
         let staticKeys = all.map(\.key)
-        guard try !factoryOpened.isEmpty || wantsPool(args, staticKeys: staticKeys, hasShared: all.contains(where: \.isShared)) else { return nil }
+        let hostOverlays = !args.listScenes && args.htmlPath == nil && all.contains(where: \.isHeadlessOverlay)
+        let hostFactoryWindows = !args.listScenes && args.htmlPath == nil && (hasFactoryWindows || !factoryOpened.isEmpty)
+        guard try hostOverlays || hostFactoryWindows ||
+                wantsPool(args, staticKeys: staticKeys, hasShared: all.contains(where: \.isShared)) else { return nil }
         if args.listWindows && args.sceneName == nil {
             for key in staticKeys { print(key) }
             return HeadlessRunner.Output(
@@ -977,27 +1511,43 @@ internal enum HeadlessWindows {
         if args.htmlPath != nil || args.listScenes {
             throw missingWindow()
         }
-        for (flag, set) in [("--video", args.videoPath != nil), ("--strip", args.stripPath != nil),
-                            ("--trace", args.tracePath != nil), ("--cpu-boot", args.cpuBootDirectory != nil)] where set {
-            throw ToolingError.invalidArgument("\(flag) is not supported while headless hosts windows opened with openWindow")
-        }
+        try args.validateVideoOutput()
+        if !args.listWindows && args.inspectSocket == nil { HeadlessRunner.waitForProfiler() }
+        var firstPixels = HeadlessFirstPixels()
         let scale = max(0.5, args.pixelScale)
         let dark = args.darkOverride ?? true
-        let steps = try scriptSteps(args)
+        let (steps, desktop) = try scriptAndDesktop(args)
         let wake = HeadlessWakeSignal()
-        let desktop = VirtualDesktop.single(scale: Double(scale))
         // `run_headless_windows_selected`: the selected window takes `--scene` unless it shares
         // another window's state, when window 0 (its primary) does.
-        let selectedIndex = args.windowName.flatMap { key in windows.firstIndex { $0.key == key } }
+        let selectedIndex = args.windowName.flatMap { key in windows.firstIndex { TextUTF8Key.equalBytes($0.key, key) } }
         let sceneIndex = selectedIndex.map { windows[$0].isShared ? 0 : $0 } ?? 0
-        let initial: [any HeadlessPoolWindow] = windows.enumerated().compactMap { i, w in
-            let config = HeadlessPoolWindowConfig(args: args, selected: args.windowName.map { $0 == w.key } ?? (i == 0),
+        let timeline = try HeadlessTimeline.forRunner(args, steps: steps)
+        let fallback = selectedIndex.map { windows[$0].size } ?? windows.first?.size ?? Vec2(800, 600)
+        let report = timeline.report(args, steps: steps, scale: scale, size: args.viewportOverride ?? fallback)
+        if !args.listWindows, args.inspectSocket == nil { HeadlessRun.publish(report) }
+        let initial: [any HeadlessPoolWindow] = try windows.enumerated().compactMap { i, w in
+            let config = HeadlessPoolWindowConfig(args: args, selected: args.windowName.map { TextUTF8Key.equalBytes($0, w.key) } ?? (i == 0),
                                                   applyScene: i == sceneIndex, scale: scale, dark: dark, wake: wake)
-            return w.intoHeadless(config)
+            return try w.intoHeadless(config)
         }
+        firstPixels.stateReady()
         let pool = HeadlessWindowPool(windows: initial, args: args, desktop: desktop, scale: scale, dark: dark,
                                       wake: wake, standardError: standardError)
-        defer { for w in pool.windows { w.finishRun(standardError: standardError) } }
+        defer {
+            for w in pool.windows { w.finishRun(standardError: standardError) }
+            InteractionOutbox.flush()
+        }
+        try pool.checkOpened()
+        if let socket = args.inspectSocket {
+            #if os(WASI)
+            throw ToolingError.invalidArgument("--inspect-socket requires a native host")
+            #else
+            return try pool.withInitialGpu {
+                try InspectionHeadless.run(socket: socket, pool: pool, desktop: desktop, args: args)
+            }
+            #endif
+        }
         if args.listWindows {
             for w in pool.windows { print(w.key) }
             return HeadlessRunner.Output(
@@ -1006,8 +1556,13 @@ internal enum HeadlessWindows {
                 windowKeys: pool.windows.map(\.key)
             )
         }
-        return try HeadlessPoolLoop(pool: pool, args: args, steps: steps, desktop: desktop, scale: scale,
-                                    standardError: standardError, missingWindow: missingWindow).run()
+        firstPixels.runtimeReady()
+        if let capture = pool.capture { report.size = pool.windows[capture].viewport }
+        return try pool.withInitialGpu {
+            try HeadlessPoolLoop(pool: pool, args: args, steps: steps, timeline: timeline, startup: firstPixels,
+                                 desktop: desktop, scale: scale,
+                                 standardError: standardError, missingWindow: missingWindow).run()
+        }
     }
 }
 
@@ -1016,10 +1571,22 @@ private struct HeadlessPoolLoop {
     let pool: HeadlessWindowPool
     let args: ToolingArgs
     let steps: [ScriptStep]
+    let timeline: HeadlessTimeline
+    let startup: HeadlessFirstPixels
     let desktop: VirtualDesktop
     let scale: Float
     let standardError: FileHandle
     let missingWindow: () -> any Error
+
+    private func drain(at time: Double, frame: Int?) throws {
+        pool.drainAll(args: args, desktop: desktop, t: time, currentFrame: frame)
+        try pool.checkOpened()
+    }
+
+    private func openPending(frame: Int) throws {
+        pool.drainOpened(args: args, desktop: desktop, currentFrame: frame, startup: false)
+        try pool.checkOpened()
+    }
 
     private func writeData(_ data: Data, to path: String) throws {
         let url = URL(fileURLWithPath: path)
@@ -1031,89 +1598,69 @@ private struct HeadlessPoolLoop {
     }
 
     func run() throws -> HeadlessRunner.Output {
-        var marks: [String: Double] = [:]
-        for step in steps {
-            if case .mark(let name) = step.action, !name.isEmpty, marks[name] == nil { marks[name] = step.t }
-        }
-        let fps = max(1.0, args.fps)
-        let dt = 1.0 / fps
-        let atTime: Double? = try {
-            if let expr = args.atMarkExpr { return try ToolingArgs.resolveMarkTime(expr, marks: marks) }
-            if let m = args.atMark {
-                guard let base = marks[m.name] else {
-                    throw ToolingError.unknownMark(name: m.name, known: marks.keys.sorted())
-                }
-                return max(0.0, base + m.offset)
-            }
-            return args.atTime
-        }()
-        let startTime: Double = try {
-            if let expr = args.startMarkExpr { return try ToolingArgs.resolveMarkTime(expr, marks: marks) }
-            if let m = args.startMark {
-                guard let base = marks[m.name] else {
-                    throw ToolingError.unknownMark(name: m.name, known: marks.keys.sorted())
-                }
-                return max(0.0, base + m.offset)
-            }
-            return args.startTime
-        }()
-        let treeFrames: [(frame: Int, index: Int)] = try args.treeAt.enumerated().map { idx, spec in
-            let t: Double
-            switch spec {
-            case .seconds(let s): t = s
-            case .mark(let expr): t = try ToolingArgs.resolveMarkTime(expr, marks: marks)
-            }
-            return (max(0, Int((t * fps).rounded())), idx)
-        }
-        // `Timeline::of`.
-        let startFrame = max(0, Int((startTime * fps).rounded()))
-        let scriptEnd = steps.last?.t ?? 0.0
-        let dumpDir = args.outDir ?? args.framesDir
-        let autoFrames = max(0, Int(((marks["end"] ?? (scriptEnd + 1.0)) * fps).rounded()) - startFrame) + 1
-        let frames: Int = {
-            if let n = args.frameCount { return n }
-            if let d = args.durationOverride { return max(1, Int((d * fps).rounded())) }
-            if args.durationAuto || dumpDir != nil { return autoFrames }
-            return 0
-        }()
-        let snapT = atTime ?? (frames > 0 ? Double(startFrame + frames - 1) * dt : (steps.isEmpty ? 0.0 : scriptEnd + 1.0))
-        let snapFrame = max(0, Int((snapT * fps).rounded()))
-        let maxTree = treeFrames.map(\.frame).max() ?? 0
-        let lastFrame = max(snapFrame, startFrame + max(frames, 1) - 1, maxTree)
+        try InputTime.withVirtualInput(true) { try runOnVirtualClock() }
+    }
 
-        let fallbackSize = pool.capture.map { pool.windows[$0].viewport } ?? Vec2(800, 600)
-        HeadlessRun.publish(HeadlessRun(
-            scriptPath: args.scriptArg,
-            events: HeadlessRunner.headlessEvents(from: steps),
-            scale: scale,
-            fps: Float(fps),
-            size: fallbackSize,
-            start: Double(startFrame) * dt,
-            frames: frames,
-            end: Double(lastFrame) * dt
-        ))
+    private func runOnVirtualClock() throws -> HeadlessRunner.Output {
+        let marks = timeline.marks
+        let fps = timeline.fps
+        let dt = timeline.dt
+        let atTime = timeline.atTime
+        let treeFrames = timeline.treeFrames
+        let startFrame = timeline.startFrame
+        let dumpDir = args.outDir ?? args.framesDir
+        let frames = timeline.frames
+        let snapFrame = timeline.snapFrame
+        let maxTree = treeFrames.map(\.frame).max() ?? 0
+        let lastFrame = timeline.lastFrame
+        let profile = HeadlessFrameProfile(frames: min(lastFrame, FrameProfileLog.maxPreallocatedRows) + 1)
+        defer { profile?.report(to: standardError) }
         if let dumpDir {
             try FileManager.default.createDirectory(atPath: dumpDir, withIntermediateDirectories: true)
         }
 
+        let sink = pool.capture.flatMap { pool.windows[$0].frameSink } ?? pool.windows.lazy.compactMap(\.frameSink).first
+        var gpuSink = pool.capture.flatMap { pool.windows[$0].gpuFrameSink } ?? pool.windows.lazy.compactMap(\.gpuFrameSink).first
+        var driver: GpuSinkDriver?
+        let outputs = try HeadlessOutputs(args: args, viewport: nil, sink: sink)
+        var recording: HeadlessRecording?
+        var clip = HeadlessClip()
+        var overlay = HeadlessInputOverlay()
+        var firstPixels = startup
         var boundCapture: Int? = nil
         func rebindCapture() throws {
             guard boundCapture != pool.capture else { return }
-            if let old = boundCapture { pool.windows[old].bindCapture(nil) }
+            if let old = boundCapture {
+                try recording?.deliver(clip: &clip, finish: true)
+                recording = nil
+                pool.windows[old].bindCapture(nil)
+                overlay = HeadlessInputOverlay()
+            }
             if let cap = pool.capture {
-                pool.windows[cap].bindCapture(try OffscreenGPURenderer.selected(for: args))
+                firstPixels.preparingGPU()
+                if gpuSink == nil { gpuSink = pool.windows[cap].gpuFrameSink }
+                let canDefer = args.skipsGPUUpfront(
+                    hasFrameSink: outputs.frameWriter != nil || pool.windows[cap].frameSink != nil,
+                    hasGPUSink: gpuSink != nil, hasCompositor: pool.windows.contains(where: \.hasCompositor)
+                )
+                driver = try pool.windows[cap].prepareCapture(args, canDefer: canDefer, sink: gpuSink, driver: driver)
+                firstPixels.gpuReady()
+                try outputs.bindTrace(pool.windows[cap].viewport)
+                if outputs.frameWriter == nil { outputs.frameWriter = pool.windows[cap].frameSink.map(HeadlessFrameWriter.init) }
+                recording = try HeadlessRecording.make(pool.windows[cap].recordingRenderer, outputs: outputs,
+                                                        driver: driver)
             }
             boundCapture = pool.capture
         }
         try rebindCapture()
 
         // Events at t = 0 find keys and hit elements in a laid-out first frame.
-        if let first = steps.first(where: { step in
-            switch step.action { case .mark, .selectWindow: false; default: true }
-        }), first.t <= 1e-9 {
-            pool.drainAll(args: args, desktop: desktop, t: 0.0, currentFrame: nil)
+        if HeadlessTimeline.requiresInitialLayout(steps) {
+            try drain(at: 0.0, frame: nil)
             for w in pool.windows where !w.finished { w.step(dt: 0.0, desktop: desktop, realT: 0.0) }
-            pool.drainOpened(args: args, desktop: desktop, currentFrame: nil, startup: false)
+            // The first poll may have opened the script's target. Give it a
+            // zero-time layout before resolving even the very first key.
+            try openPending(frame: 0)
         }
 
         var next = 0
@@ -1121,26 +1668,32 @@ private struct HeadlessPoolLoop {
         var snapTree: Data? = nil
         var treeAtPaths: [String] = []
         var dumped = 0
+        var queuedFrameIndex: Int?
+        var exposure = ShutterAccumulator()
+        var overlaps: [String] = []
+        var lastFramePixels: Frame?
+        var samples: [Double] = []
+        var lastTime = 0.0
+        var lastSettle: HeadlessRunner.SettleOutcome?
         #if !os(WASI)
-        let wallStart = Date()
+        let wallStart = RuneExecutionContext.hostUptime
         #endif
-        for k in 0...lastFrame {
+        framesLoop: for k in 0...lastFrame {
+            if pool.exited { break }
             let realT = Double(k) * dt
             #if !os(WASI)
             if args.realtime {
                 guard let bounded = HeadlessRunner.boundedDurationSeconds(realT) else {
                     throw ToolingError.invalidArgument("--realtime frame \(k): \(realT) s is beyond the clock")
                 }
-                let deadline = wallStart.addingTimeInterval(bounded)
-                while true {
-                    let remaining = deadline.timeIntervalSinceNow
-                    if remaining <= 0 { break }
-                    if pool.wake.wait(timeout: remaining) {
-                        pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
-                    }
-                }
+                pool.waitRealtimeFrame(k, until: bounded, since: wallStart, args: args, desktop: desktop)
+                if pool.exited { break }
             }
             #endif
+            var frameStart = RuneExecutionContext.hostUptime
+            let inputStart = next
+            lastTime = realT
+            if pool.pollQuitCleanup(at: realT) { break }
             while next < steps.count && steps[next].t <= realT + 1e-9 {
                 let step = steps[next]
                 next += 1
@@ -1149,30 +1702,46 @@ private struct HeadlessPoolLoop {
                     continue
                 }
                 if case let .awaitKey(key, waitS) = step.action {
-                    try awaitKey(key, waitS: waitS, realT: realT, k: k)
+                    let waited = try awaitKey(key, waitS: waitS, realT: realT, k: k)
+                    if pool.exited { break framesLoop }
+                    if waited { frameStart = RuneExecutionContext.hostUptime }
                     continue
                 }
                 let (target, point) = try pool.resolveScriptTarget(step)
+                overlay.note(step, point: point, time: realT)
                 switch step.action {
                 case .mark(let name):
                     if args.realtime { RuneStandardIO.output("rune-mark \(name) \(step.t)\n") }
                 case .reopen:
-                    for w in pool.windows where !w.finished { w.runReopen() }
+                    if !pool.quitting {
+                        for w in pool.windows where !w.finished { w.runReopen() }
+                    }
                 case .power(let ev):
                     for w in pool.windows where !w.finished { w.runPower(ev) }
                 case .closeRequest:
-                    pool.windows[target].closeRequested()
+                    if !pool.quitting { pool.windows[target].closeRequested() }
                 case .quitRequest, .quitRequestWithReason:
                     let reason: QuitReason = if case .quitRequestWithReason(let r) = step.action { r } else { .user }
-                    for w in pool.windows where !w.finished {
-                        if w.runQuitRequest(reason) == .defer { break }
-                    }
+                    pool.handleQuitRequest(reason, at: realT)
+                    if pool.exited { break framesLoop }
                 case .openUrl(let url):
                     pool.windows[target].runOpenUrl(url)
+                case .clipboardChange:
+                    for window in pool.windows where !window.finished { window.runClipboardChange() }
+                case let .service(message, input):
+                    pool.windows[target].runService(message, input: input)
+                case .prefer(let value):
+                    pool.applyPreferences(.init(prefer: value))
+                case .textScale(let value):
+                    pool.applyPreferences(.init(textScale: value))
+                case .share(let content):
+                    pool.windows[target].runShare(content)
                 case .openFiles(let urls):
                     pool.windows[target].runOpenFiles(urls)
                 case .shortcut(let chord):
                     for i in pool.probeOrder() where pool.windows[i].fireShortcut(chord) { break }
+                case .menu(let selector):
+                    try fireScriptMenu(selector, through: pool.probeOrder().map { pool.windows[$0].fireMenu })
                 case .popupPick(let picked):
                     let i = pool.probeOrder().first { pool.windows[$0].popupOpen } ?? target
                     try pool.windows[i].resolvePopup(picked)
@@ -1182,10 +1751,13 @@ private struct HeadlessPoolLoop {
                 case .fileDialogFiles(let urls):
                     let i = pool.probeOrder().first { pool.windows[$0].fileDialogOpen } ?? target
                     try pool.windows[i].resolveFileDialogFiles(urls)
+                case .userPresence(let answer):
+                    let i = pool.probeOrder().first { pool.windows[$0].userPresenceOpen } ?? target
+                    try pool.windows[i].resolveUserPresence(answer)
                 default:
                     pool.windows[target].scriptInput(step, at: point, scale: scale)
                 }
-                pool.drainOpened(args: args, desktop: desktop, currentFrame: k, startup: false)
+                try openPending(frame: k)
             }
 
             // Frame 0 has drawn: a window runs `on_ready` after its first frame.
@@ -1197,9 +1769,16 @@ private struct HeadlessPoolLoop {
                     ranReady = true
                 }
             }
-            if ranReady { pool.drainOpened(args: args, desktop: desktop, currentFrame: k, startup: false) }
+            if ranReady {
+                try openPending(frame: k)
+            }
 
-            pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+            try drain(at: realT, frame: k)
+            if pool.exited { break }
+            if steps[inputStart..<next].allSatisfy(\.allowsIdleText),
+               pool.runTextIdleTurns({ k > (pool.windows[$0].openedOnFrame ?? 0) }) {
+                frameStart = RuneExecutionContext.hostUptime
+            }
             var bg = 0
             while bg < pool.windows.count {
                 if pool.capture != bg {
@@ -1209,7 +1788,8 @@ private struct HeadlessPoolLoop {
                 }
                 bg += 1
             }
-            pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+            try drain(at: realT, frame: k)
+            if pool.exited { break }
             try rebindCapture()
 
             guard let cap = pool.capture else {
@@ -1219,15 +1799,109 @@ private struct HeadlessPoolLoop {
                 continue
             }
             let win = pool.windows[cap]
+            if let profile { win.beginProfile(profile) }
             let firstFrame = k == 0 || win.openedOnFrame == k
-            win.step(dt: firstFrame ? 0.0 : dt, desktop: desktop, realT: realT)
             let isSnap = k == snapFrame
             let treeIndices = treeFrames.filter { $0.frame == k }.map(\.index)
-            if args.settle && (isSnap || !treeIndices.isEmpty) {
-                win.settlePasses(at: realT)
+            let inRange = k >= startFrame && dumped < frames
+            let sample = dumped.isMultiple(of: max(1, args.stripEvery ?? 1))
+            let hasSink = outputs.frameWriter != nil
+            let deliver = inRange && (hasSink || args.videoPath != nil ||
+                (sample && (dumpDir != nil || args.stripPath != nil)))
+            let takeSnapshot = isSnap && args.snapPath != nil
+            var capture = inRange ? driver.map {
+                HeadlessGpuCapture(driver: $0, args: args, scale: scale, index: dumped, time: realT,
+                                   sample: sample, cpuSink: hasSink, snapshot: takeSnapshot,
+                                   first: k == 0, preview: args.returnsFinalImage && k == lastFrame && snapshot == nil,
+                                   overlay: overlay)
+            } : nil
+            if let recording, deliver {
+                capture = recording.capture(capture, scale: scale, index: dumped, time: realT, sample: sample,
+                                            snapshot: takeSnapshot, first: k == 0, overlay: overlay)
+                if capture?.deferred != true { try recording.deliver(clip: &clip, finish: true) }
             }
+            if let capture { try win.beginGPUFrame(capture) }
+            defer { if capture != nil { win.endGPUFrame() } }
+            var sinkOutput: GpuFrameOutput?
+            let settling = timeline.shouldSettle(
+                frame: k, args: args, hasSink: capture != nil || hasSink, extraTree: !treeIndices.isEmpty
+            )
+            let wantsPixels = capture != nil || (isSnap && !win.skipsRender) || deliver || (args.firstPixels && k == 0) ||
+                (args.untilIdle != nil && args.snapPath != nil)
+            let shutter = wantsPixels ? args.shutter ?? Shutter() : Shutter()
+            var snapRect: CapturePixelRect?
+            var lights: [[Float]]?
+            var movingDuringExposure = false
+            var settleOutcome: HeadlessRunner.SettleOutcome?
+            exposure.clear()
+            for sub in 0..<shutter.samples {
+                let first = sub == 0
+                let last = sub + 1 == shutter.samples
+                let offset = shutter.isActive ? shutter.sampleTime(from: 0, sampleIndex: sub, fps: fps) : 0
+                let elapsed = first && !firstFrame ? dt : 0
+                let before = RuneExecutionContext.uptimeNanoseconds
+                let presenting = last && capture == nil
+                win.sample(dt: elapsed * args.timeScale, offset: offset * args.timeScale,
+                           desktop: desktop, realT: realT, presenting: presenting)
+                if settling {
+                    let result = win.settle(at: realT, desktop: desktop, wake: pool.wake,
+                                            waitReady: first, presenting: presenting) {
+                        pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+                    }
+                    try pool.checkOpened()
+                    if first { settleOutcome = result }
+                    if pool.exited { break framesLoop }
+                }
+                if args.cpuBootDirectory != nil {
+                    profile?.encodeBegin()
+                    try win.paintCPU(at: k, snapshot: takeSnapshot, updateNs: RuneExecutionContext.uptimeNanoseconds - before)
+                    profile?.encodeEnd()
+                }
+                if first && args.chromeOverlay { lights = win.chromeLights() }
+                if first {
+                    if k >= startFrame, args.captureCropRequested, !clip.cropLocked {
+                        _ = try win.resolveCaptureRects(args: args, hasSink: hasSink, clip: &clip,
+                                                        trace: outputs.trace, snapshot: false)
+                    }
+                    overlay.advance(viewport: win.viewport, args: args, at: realT, dark: win.surfaceDark,
+                                    srgbBlend: win.srgbBlend)
+                }
+                if var capture {
+                    capture.lights = lights
+                    if first && capture.readback {
+                        snapRect = try win.resolveCaptureRects(args: args, hasSink: hasSink, clip: &clip,
+                                                               trace: outputs.trace, snapshot: takeSnapshot)
+                    }
+                    profile?.encodeBegin()
+                    let output = try win.drawGPUFrame(capture, shutter: shutter.isActive, last: last, exposure: &exposure)
+                    profile?.encodeEnd()
+                    movingDuringExposure = movingDuringExposure || !win.idle
+                    if last {
+                        win.endGPUFrame()
+                        sinkOutput = output
+                    }
+                } else if shutter.isActive {
+                    profile?.encodeBegin()
+                    let pixels = try win.capture()
+                    profile?.encodeEnd()
+                    if first && deliver {
+                        try win.lockClipCrop(pixels, args: args, hasSink: hasSink, clip: &clip, trace: outputs.trace)
+                    }
+                    if first && takeSnapshot { snapRect = try win.snapshotRect(pixels, args: args) }
+                    exposure.accumulate(pixels)
+                    movingDuringExposure = movingDuringExposure || !win.idle
+                }
+            }
+            let cpuMs = (RuneExecutionContext.hostUptime - frameStart) * 1000
+            profile?.updated(ms: cpuMs)
+            clip.record(settleOutcome, frame: k, time: realT, standardError: standardError)
+            if args.clipOut != nil { samples.append(cpuMs) }
+            if let trace = outputs.trace, !args.captureCropRequested || clip.cropLocked {
+                win.trace(trace, time: realT, cpuMs: cpuMs)
+            }
+            lastSettle = settleOutcome
             if isSnap || !treeIndices.isEmpty {
-                let data = try win.treeJSONData(realTime: realT, settle: nil)
+                let data = try win.treeJSONData(realTime: realT, settle: settleOutcome)
                 if isSnap {
                     snapTree = data
                     if let path = args.treePath { try writeData(data, to: path) }
@@ -1240,17 +1914,38 @@ private struct HeadlessPoolLoop {
                     }
                 }
             }
-            if isSnap && args.snapPath != nil {
-                snapshot = try win.capture()
-            }
-            if let dumpDir, k >= startFrame, dumped < frames {
-                if dumped.isMultiple(of: max(1, args.stripEvery ?? 1)) {
-                    let frame = try snapshot.flatMap { isSnap ? $0 : nil } ?? win.capture()
-                    try frame.writePNG(to: URL(fileURLWithPath: dumpDir).appendingPathComponent(String(format: "frame_%04d.png", dumped)))
+            if isSnap, let lights { overlaps = win.chromeOverlaps(lights: lights, standardError: standardError) }
+            lastFramePixels = nil
+            queuedFrameIndex = capture?.deferred == true ? dumped : nil
+            if queuedFrameIndex != nil { try recording?.deliver(clip: &clip) }
+            if wantsPixels && (capture == nil || sinkOutput?.frame != nil) {
+                let before = RuneExecutionContext.hostUptime
+                profile?.encodeBegin()
+                let raw = try sinkOutput?.frame ?? (shutter.isActive ? exposure.frame() : win.capture())
+                profile?.encodeEnd()
+                if k == 0, args.firstPixels {
+                    firstPixels.report(bytes: raw.rgba.count, frameCpuMs: cpuMs, readbackStarted: before)
                 }
-                dumped += 1
+                let input = sinkOutput == nil ? try overlay.paint(raw) : raw
+                if takeSnapshot { try win.captureGPU(input) }
+                let pixels = lights.map { HeadlessRunner.paintTrafficLights(input, scale: scale, lights: $0) } ?? input
+                lastFramePixels = pixels
+                if takeSnapshot {
+                    snapshot = shutter.isActive ? (snapRect?.crop(pixels) ?? pixels)
+                        : try win.snapshotCrop(pixels, args: args)
+                }
+                if deliver {
+                    try win.lockClipCrop(pixels, args: args, hasSink: hasSink, clip: &clip, trace: outputs.trace)
+                    try outputs.deliver(pixels, clip: &clip, index: dumped, time: realT, sample: sample,
+                                        capture: sinkOutput, lights: lights)
+                }
             }
-            pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+            if inRange { dumped += 1 }
+            if let profile {
+                win.finishProfile(profile, frame: k, events: next - inputStart, moving: movingDuringExposure)
+            }
+            try drain(at: realT, frame: k)
+            if pool.exited { break }
             // `b7c08e2ae`: catch up visible windows the capture window dirtied through shared state.
             for _ in 0..<4 {
                 var stepped = false
@@ -1259,49 +1954,70 @@ private struct HeadlessPoolLoop {
                     stepped = true
                 }
                 if !stepped { break }
-                pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+                try drain(at: realT, frame: k)
+                if pool.exited { break framesLoop }
+            }
+            if args.untilIdle != nil || args.clipOut != nil {
+                let idle = !pool.cleanupWaiting && !movingDuringExposure && pool.windows.allSatisfy { $0.finished || $0.idle }
+                let stop = clip.canStop(frame: k, dt: dt, idle: idle, scriptDone: next == steps.count, tail: args.untilIdle)
+                if stop && k >= startFrame && k >= maxTree && (atTime == nil || k >= snapFrame) { break }
             }
         }
 
         guard let cap = pool.capture else { throw missingWindow() }
         let win = pool.windows[cap]
-        let finalFrame = try snapshot ?? win.capture()
+        if let recording {
+            try recording.deliver(clip: &clip, finish: true)
+            if let index = queuedFrameIndex { lastFramePixels = recording.pixels(at: index) }
+        }
+        let finalFrame: Frame
+        if let snapshot { finalFrame = snapshot }
+        else if (driver != nil || win.skipsRender) && !args.returnsFinalImage && args.snapPath == nil {
+            finalFrame = Frame(width: 0, height: 0, rgba: [])
+        }
+        else {
+            let pixels = try lastFramePixels ?? win.capture()
+            if args.snapPath == nil, let crop = clip.crop { finalFrame = crop.crop(pixels) }
+            else { finalFrame = try win.snapshotCrop(pixels, args: args) }
+        }
         let treeData: Data
         if let snapTree {
             treeData = snapTree
         } else {
-            treeData = try win.treeJSONData(realTime: Double(lastFrame) * dt, settle: nil)
+            treeData = try win.treeJSONData(realTime: lastTime, settle: lastSettle)
             if let path = args.treePath { try writeData(treeData, to: path) }
         }
         if let snapPath = args.snapPath {
             try finalFrame.writePNG(to: URL(fileURLWithPath: snapPath))
         }
+        try outputs.finish()
+        try driver?.finish()
+        let written = outputs.requested && driver == nil ? clip.written : dumped
+        try clip.write(args: args, steps: steps, frames: written, size: win.viewport, pixels: finalFrame,
+                       samples: samples, standardError: standardError)
         return HeadlessRunner.Output(
             finalFrame: finalFrame,
             treeJSON: treeData,
             frameCount: dumped,
             marks: marks,
             windowKeys: pool.windows.map(\.key),
-            treeAtPaths: treeAtPaths
+            tracePath: args.tracePath,
+            videoPath: args.videoPath,
+            chromeOverlaps: overlaps,
+            treeAtPaths: treeAtPaths,
+            settleOutcome: lastSettle
         )
     }
 
     /// Waits up to `waitS` wall seconds for an element keyed `key` in any visible window, pumping
     /// zero-dt frames with the clock stopped (`await_key_in_pool`).
-    private func awaitKey(_ key: String, waitS: Double, realT: Double, k: Int) throws {
-        if pool.anyHasKey(key) { return }
-        let startNs = RuneExecutionContext.uptimeNanoseconds
-        let deadlineNs = try HeadlessRunner.waitUntil(startNs: startNs, seconds: waitS)
-        while true {
-            pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+    private func awaitKey(_ key: String, waitS: Double, realT: Double, k: Int) throws -> Bool {
+        try HeadlessRunner.awaitKey(key, seconds: waitS, wake: pool.wake, mounted: { pool.anyHasKey(key) }) {
+            try drain(at: realT, frame: k)
+            if pool.exited { return false }
             for w in pool.windows where !w.finished { w.step(dt: 0.0, desktop: desktop, realT: realT) }
-            pool.drainOpened(args: args, desktop: desktop, currentFrame: k, startup: false)
-            if pool.anyHasKey(key) { return }
-            let nowNs = RuneExecutionContext.uptimeNanoseconds
-            if nowNs >= deadlineNs {
-                throw ToolingError.invalidArgument("script: no element with key \"\(key)\" after \(waitS) s")
-            }
-            pool.wake.wait(timeout: min(Double(deadlineNs - nowNs) / 1_000_000_000.0, 0.02))
+            try openPending(frame: k)
+            return !pool.exited
         }
     }
 }

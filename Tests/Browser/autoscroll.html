@@ -1,0 +1,98 @@
+<!doctype html><meta charset="utf-8"><title>Middle autoscroll</title>
+<canvas id="scene" style="width:200px;height:120px"></canvas>
+<input id="other"><pre id="result">Running</pre>
+<script type="module">
+import { mountRuneBrowser, navigatorPlatformHint } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+
+const canvas = document.querySelector('canvas'), result = document.querySelector('#result');
+const memory = new WebAssembly.Memory({initial:1}), encoder = new TextEncoder(), decoder = new TextDecoder();
+const check = (value, what) => { if (!value) throw Error(what); };
+const nextTask = () => new Promise(resolve => setTimeout(resolve, 5));
+let active = false, app, field = {key:'editor', text:'Rune', base:0, anchor:0, focus:4, secure:false};
+let clicks = 0;
+const events = [];
+function write(value) {
+    const bytes = encoder.encode(JSON.stringify(value));
+    new Uint8Array(memory.buffer, 0, bytes.length).set(bytes);
+    return bytes.length;
+}
+const instance = {exports: {
+    memory, rune_web_enable(){}, __main_void:()=>0, rune_web_buffer:()=>0,
+    rune_web_config:()=>write({canvasId:'scene',clickThroughEmpty:true}),
+    rune_web_frame:()=>0, rune_web_accessibility:()=>0,
+    rune_web_click_through:()=>write({capture:false,rects:[]}),
+    rune_web_field() {
+        if (!field) return 0;
+        const length = write({field});
+        field = null;
+        return length;
+    },
+    rune_web_autoscroll:()=>Number(active),
+    rune_web_event(size) {
+        const event = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, 0, size)));
+        events.push(event);
+        if (event.kind === 'pointerdown') active = !active && event.button === 'middle';
+        if (event.kind === 'key') active = false;
+        return 1;
+    }
+}};
+const pointer = (target, type, button = 1) => target.dispatchEvent(new PointerEvent(type, {
+    pointerType:'mouse',pointerId:7,isPrimary:true,button,buttons:type==='pointerdown' ? (button === 1 ? 4 : 1) : 0,
+    clientX:66,clientY:70,bubbles:true,cancelable:true
+}));
+const press = () => {
+    pointer(canvas, 'pointerdown');
+    pointer(canvas, 'pointerup');
+    check(active && canvas.style.pointerEvents === 'auto', 'latched pan captures click-through surface');
+};
+const key = (field, key, code) => field.dispatchEvent(new KeyboardEvent('keydown', {key, code, bubbles:true, cancelable:true}));
+const paste = target => target.dispatchEvent(new ClipboardEvent('paste', {bubbles:true,cancelable:true}));
+const beforeInput = (target, inputType) => {
+    const event = new InputEvent('beforeinput', {inputType,bubbles:true,cancelable:true});
+    // Blink strips the optional type emitted by browsers supporting Paste As Quotation.
+    if (!event.inputType && inputType === 'insertFromPasteAsQuotation') {
+        Object.defineProperty(event, 'inputType', { value: inputType });
+    }
+    return target.dispatchEvent(event);
+};
+try {
+    app = mountRuneBrowser(null, instance, {backend:'cpu'});
+    await app.ready;
+    check(events.find(e => e.kind === 'preferences')?.platformHint === navigatorPlatformHint(), 'structured platform hint');
+    const editor = document.querySelector('textarea'), outside = document.querySelector('#other');
+    check(editor && editor !== outside, 'plain field mounted');
+    press();
+    check(!paste(editor), 'no PRIMARY paste during autoscroll');
+    check(!beforeInput(editor,'insertFromPaste'), 'no beforeinput insertion during autoscroll');
+    check(!beforeInput(editor,'insertFromPasteAsQuotation'), 'no quoted paste during autoscroll');
+    check(paste(outside) && beforeInput(outside,'insertFromPaste'), 'host page unaffected');
+    check(!pointer(canvas,'auxclick'), 'native middle click action suppressed');
+    key(editor,'Shift','ShiftLeft');
+    check(active, 'modifier alone keeps pan active');
+    check(!key(editor,'a','KeyA') && !active, 'printable key dismisses autoscroll');
+    check(events.filter(e => e.kind === 'key' && e.key === 'a' && e.field).length === 1, 'one field key forwarded');
+    check(!paste(editor), 'paste suppressed within dismissal task');
+    await nextTask();
+    check(paste(editor), 'suppression released after dismissal');
+    check(canvas.style.pointerEvents === 'none', 'click-through restored');
+    const link = document.createElement('a');
+    link.addEventListener('click', () => clicks++);
+    document.querySelector('[data-rune-a11y]').append(link);
+    press();
+    const start = events.length;
+    check(!pointer(link,'pointerdown',0) && !active, 'mirror dismisses active pan');
+    pointer(link,'pointerup',0);
+    check(!pointer(link,'click',0) && clicks === 0, 'link not activated by dismissal');
+    const mirrored = events.slice(start).filter(e => e.kind === 'pointerdown' || e.kind === 'pointerup');
+    check(mirrored.length === 2 && mirrored[0].kind === 'pointerdown' && mirrored[1].kind === 'pointerup',
+        'one matching pointer sequence');
+    await nextTask();
+    pointer(link,'pointerdown',0); pointer(link,'pointerup',0); pointer(link,'click',0);
+    check(clicks === 1, 'ordinary link click still works');
+    press();
+    app.dispose();
+    check(paste(canvas) && key(canvas,'b','KeyB'), 'active cancellation and listener removal on dispose');
+    result.textContent = 'PASS browser platform hints, controlled middle paste, dismissal through IME and mirror, click-through and teardown';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { app?.dispose(); }
+</script>

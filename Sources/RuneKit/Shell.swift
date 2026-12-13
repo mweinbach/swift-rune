@@ -197,6 +197,7 @@ public struct PaneState: Sendable, Equatable {
     public struct GripStart: Sendable, Equatable {
         public var width: Float
         public var open: Bool
+        fileprivate var drag: Headless.SplitDragState = .idle
     }
 
     /// How a closed sidebar is peeking over the workspace (`rune_kit::shell::pane::PeekPhase`).
@@ -602,19 +603,21 @@ public struct PaneState: Sendable, Equatable {
         }
     }
 
-    public mutating func pressGrip(at point: Vec2) {
-        grip.press(GripStart(width: width, open: isOpen), at: point)
-    }
+    public mutating func pressGrip(at point: Vec2) { beginResize(at: point) }
 
     /// Moves a held resize grip to `point`, `travel` points wider than where it started.
     /// Returns `true` when visible state (`width` or `dock`) changed (`PaneState::drag_grip`, `#2369`).
     @discardableResult
-    internal mutating func dragGrip(at point: Vec2, travel: Float) -> Bool {
+    internal mutating func dragGrip(
+        at point: Vec2, travel: Float, direction: Headless.DragDirection = .forward
+    ) -> Bool {
+        guard var held = grip.moved(to: point) else { return false }
+        let effect = held.drag.step(.moved(position: travel), .points().direction(direction))
+        grip.hold(held)
+        guard let next = effect.live else { return false }
         let beforeWidth = width
         let beforeDock = dock
-        if let start = grip.moved(to: point) {
-            dragTo(width: start.width + travel)
-        }
+        dragTo(width: next)
         return width != beforeWidth || dock != beforeDock
     }
 
@@ -634,8 +637,15 @@ public struct PaneState: Sendable, Equatable {
         return width != beforeWidth || dock != beforeDock
     }
 
-    public mutating func releaseGrip() {
-        grip.release()
+    public mutating func releaseGrip() { releaseGrip(cancelled: false) }
+
+    public mutating func releaseGrip(cancelled: Bool) {
+        guard var held = grip.release() else { return }
+        let result = held.drag.step(cancelled ? .cancel : .release)
+        if case let .cancel(restore, _) = result.effect {
+            setWidth(restore)
+            setOpen(held.open)
+        }
     }
 
     @discardableResult
@@ -659,7 +669,11 @@ public struct PaneState: Sendable, Equatable {
     }
 
     public mutating func beginResize(at point: Vec2? = nil) {
-        grip.press(GripStart(width: width, open: isOpen), at: point)
+        var held = GripStart(width: width, open: isOpen)
+        // Keep travel below minWidth so the pane can still cross its
+        // collapse threshold. The pane applies the display minimum.
+        held.drag.step(.press(origin: 0, value: width, min: 0, max: maxWidth))
+        grip.press(held, at: point)
     }
 
     public mutating func updateResize(deltaWidth: Float, collapseThreshold: Float = 80) {
@@ -667,15 +681,9 @@ public struct PaneState: Sendable, Equatable {
         dragTo(deltaWidth, positiveGrows: true, collapseThreshold: collapseThreshold)
     }
 
-    public mutating func endResize() {
-        grip.release()
-    }
+    public mutating func endResize() { releaseGrip() }
 
-    public mutating func cancelResize() {
-        guard let start = grip.release() else { return }
-        width = start.width
-        setOpen(start.open)
-    }
+    public mutating func cancelResize() { releaseGrip(cancelled: true) }
 
     public mutating func resetWidth() {
         setWidth(defaultAskedWidth)
@@ -703,12 +711,17 @@ public func isSidebarToggle(_ key: Key, mods: Mods, macOS: Bool = KeyPlatform.cu
     guard !mods.alt, !mods.logo || (macOS && mods.cmd) else { return false }
     let letter: String
     switch key {
-    case .text(let s): letter = s.lowercased()
-    case .command(let ch): letter = String(ch).lowercased()
+    case .command(let ch):
+        // The logical command already represents the host's primary modifier.
+        letter = String(ch).lowercased()
+    case .text(let s):
+        // Raw text from Swift hosts still needs the physical shortcut modifier.
+        guard macOS ? mods.cmd : (mods.ctrl && !mods.cmd) else { return false }
+        letter = s.lowercased()
     default: return false
     }
-    let shiftB = letter == "b" && mods.shift && (macOS ? (mods.cmd && !mods.ctrl) : (mods.ctrl && !mods.cmd))
-    let ctrlS = macOS && letter == "s" && mods.cmd && mods.ctrl && !mods.shift
+    let shiftB = letter == "b" && mods.shift && !(macOS && mods.ctrl)
+    let ctrlS = macOS && letter == "s" && mods.ctrl && !mods.shift
     return shiftB || ctrlS
 }
 
@@ -1033,7 +1046,7 @@ extension Kit {
                 .justifyBetween()
                 .borderSides(bottom: 1.0, color: c.borderWeak)
             if let title {
-                header = header.child(text(title).font(ty.smallMedium).color(c.textMuted))
+                header = header.child(Rune.text(title).font(ty.smallMedium).color(c.textMuted))
             } else {
                 header = header.child(spacer())
             }
@@ -1080,7 +1093,7 @@ extension Kit {
                 .bg(isActive ? c.layer01 : .transparent)
                 .onClick { s in onSelectTab(&s, tab.id) }
                 .child(
-                    text(tab.dirty ? "\(tab.title) •" : tab.title)
+                    Rune.text(tab.dirty ? "\(tab.title) •" : tab.title)
                         .font(isActive ? ty.smallMedium : ty.small)
                         .color(isActive ? c.textBase : c.textMuted)
                 )

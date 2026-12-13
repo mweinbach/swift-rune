@@ -71,7 +71,10 @@ public enum RunePacingApp {
                         handle.show()
                     }
                     let wide = (i % 2 == 0)
-                    handle.update { s, _ in s.wide = wide }
+                    handle.update { state, tx in
+                        state.wide = wide
+                        tx.animated()
+                    }
                 }
                 for _ in 0..<50 {
                     if stop.isStopped() { return }
@@ -94,7 +97,10 @@ public enum RunePacingApp {
         let startRect = rt.element(byKey: "pill")?.rect
         let startX = (startRect?.count ?? 0) >= 3 ? startRect![2] : 100.0
 
-        rt.update(at: 0.01) { s, _ in s.wide = true }
+        rt.update(at: 0.01) { state, tx in
+            state.wide = true
+            tx.animated()
+        }
         let _ = rt.frame(at: 0.15)
         let animatingMid = rt.isAnimating
         let midRect = rt.element(byKey: "pill")?.rect

@@ -30,6 +30,12 @@ try {
     const yInCanvas = path => get(path).getBoundingClientRect().top - canvas.getBoundingClientRect().top;
     const target = get(second.path), combo = get(owner.path);
     expect(combo.getAttribute('aria-activedescendant') === target.id, 'Relations use the nearest repeated key');
+    patch({nodes:[{...owner, controls:['option'], owns:['b/option', 'a/option', 'b/option']}]});
+    expect(combo.getAttribute('aria-controls') === target.id, 'Controls resolves the nearest named record');
+    expect(combo.getAttribute('aria-owns') === target.id + ' ' + get(first.path).id, 'Portal ownership uses ordered unique DOM IDs');
+    patch({nodes:[{...owner, controls:['missing'], owns:['missing']}]});
+    expect(!combo.hasAttribute('aria-owns') && !combo.hasAttribute('aria-controls'), 'Unresolved relations clear old IDs');
+    patch({nodes:[owner]});
     const mirror = canvas.nextElementSibling;
     const observer = new MutationObserver(() => {});
     observer.observe(mirror, {subtree:true, attributes:true, childList:true, characterData:true});
@@ -61,6 +67,25 @@ try {
     expect(!oldA.isConnected && get('a/option') && get('b/option') === target, 'A container role replacement keeps its children');
     patch({removed:[second.path], announcement:{live:'polite',text:'Row removed'}});
     expect(!target.isConnected && mirror.querySelector('[aria-live=polite]').textContent === 'Row removed', 'Removal and announcement-only patches work');
+
+    patch({announcements:[
+        {live:'assertive',text:'Check permissions'},
+        {live:'polite',text:'Upload paused'},
+        {live:'assertive',text:'Token expired'}
+    ]});
+    const urgent = mirror.querySelector('[aria-live=assertive]');
+    const normal = mirror.querySelector('[aria-live=polite]');
+    expect(urgent.getAttribute('role') === 'alert' && normal.getAttribute('role') === 'status',
+        'Assertive and polite announcements have distinct persistent regions');
+    expect(urgent.textContent === 'Check permissions' && normal.textContent === 'Row removed',
+        'A new alert does not replace an undelivered polite message');
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    expect(urgent.textContent === 'Token expired' && normal.textContent === 'Upload paused',
+        'Both announcement queues drain in order');
+    patch({announcement:{live:'polite',text:'Upload paused\u200B'}});
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    expect(normal.textContent === 'Upload paused\u200B' && urgent.textContent === 'Token expired',
+        'Repeated status text leaves the current alert alone');
 
     const rows = Array.from({length:96}, (_, i) => {
         const path = 'row' + i;

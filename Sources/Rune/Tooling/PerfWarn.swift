@@ -1,4 +1,5 @@
 import Foundation
+import RunePerf
 
 #if canImport(Darwin)
 import Darwin
@@ -40,7 +41,8 @@ public enum CommitBudget {
             ("text", text),
             ("apply", apply),
         ]
-        let top = parts.max(by: { $0.1 < $1.1 }).flatMap { $0.1 > 0 ? $0 : nil }
+        // Iterator::max_by selects the last phase when two costs tie.
+        let top = parts.reversed().max(by: { $0.1 < $1.1 }).flatMap { $0.1 > 0 ? $0 : nil }
         let whyNames = CommitWhy.names(why)
 
         var line = String(format: "rune: commit took %.1f ms, over RUNE_COMMIT_BUDGET_MS=", totalMs)
@@ -50,8 +52,9 @@ public enum CommitBudget {
             let pct = totalMs > 0 ? (100.0 * top.1 / totalMs) : 0
             line += String(format: "; most in %@ (%.0f%%)", top.0, pct)
         }
-        if !whyNames.isEmpty {
-            line += "; committed for \(whyNames.joined(separator: ", "))"
+        for (index, name) in whyNames.enumerated() {
+            line += index == 0 ? "; committed for " : ", "
+            line += name
         }
         if leftOut > 0 {
             line += " (\(leftOut) more over budget since the last line)"
@@ -95,7 +98,7 @@ public final class CommitMeter {
     /// pure relayout or view-skipping virtual-row remount, `commits.rs::view_commit`).
     @inline(__always)
     public func viewCommit() {
-        viewCommits &+= 1
+        if viewCommits < .max { viewCommits += 1 }
     }
 
     public func poll() {
@@ -122,23 +125,20 @@ public final class CommitMeter {
     }
 
     private func recordHoverRow(name: String, at siteKey: String, path: String) {
-        var rows = hoverRows[siteKey] ?? []
-        if rows.count >= Self.hoverRowsThreshold || rows.contains(path) { return }
-        rows.append(path)
-        hoverRows[siteKey] = rows
-        guard rows.count >= Self.hoverRowsThreshold else { return }
-        let example = rows[0]
+        if let rows = hoverRows[siteKey], rows.count >= Self.hoverRowsThreshold || rows.contains(path) { return }
+        hoverRows[siteKey, default: []].append(path)
+        guard let rows = hoverRows[siteKey], rows.count == Self.hoverRowsThreshold,
+              let example = rows.first else { return }
         PerfWarn.warnOnce(site: "hover rows \(siteKey)") {
             "`\(name)` set at \(siteKey) committed the view for \(Self.hoverRowsThreshold) elements (as \"\(example)\"): each one the pointer crosses runs the whole view; \(Self.handlerFix(name))"
         }
     }
 
     public func frameEnds(scrolling: Bool, committed: Bool, instantKey: String? = nil) {
-        let frameSources = sources
-        sources.removeAll(keepingCapacity: true)
+        defer { sources.removeAll(keepingCapacity: true) }
 
         if let key = instantKey, committed {
-            instantStreak += 1
+            if instantStreak < .max { instantStreak += 1 }
             if instantStreak == Self.instantFramesThreshold {
                 PerfWarn.warnOnce(site: "instant scroll \(key)") {
                     "an instant scroll (`Tx::scroll_to_instant`, `scroll_to_y`, `scroll_key_to`) moved \"\(key)\" on \(Self.instantFramesThreshold) frames in a row, each with a commit: an app stepping its own glide this way runs the view every frame; glide with `Tx::scroll_to_with(key, x, y, spring)`, which runs on Rune's clock with no commits"
@@ -153,15 +153,15 @@ public final class CommitMeter {
             counts.removeAll(keepingCapacity: true)
             return
         }
-        frames += 1
+        if frames < .max { frames += 1 }
         guard committed else { return }
 
         var seen = Set<String>()
-        for s in frameSources {
+        for s in sources {
             guard seen.insert(s.site).inserted else { continue }
-            let nextCount = (counts[s.site] ?? 0) + 1
-            counts[s.site] = nextCount
-            if nextCount >= Self.commitsThreshold && nextCount * Self.shareDivisor >= frames {
+            if counts[s.site, default: 0] < .max { counts[s.site, default: 0] += 1 }
+            guard let nextCount = counts[s.site] else { continue }
+            if nextCount >= Self.commitsThreshold && UInt64(nextCount) * UInt64(Self.shareDivisor) >= UInt64(frames) {
                 let capturedFrames = frames
                 PerfWarn.warnOnce(site: "scroll commit \(s.site)") {
                     Self.scrollCommitMessage(source: s, count: nextCount, frames: capturedFrames)
@@ -223,7 +223,7 @@ public final class CommitMeter {
             return "paint hover with `El::hover`, `hover_group` and `group_*` styles (`hover_alone` for a target inside a lit row) instead of state, or say `Tx::live_only` when the handler only sets live values"
         case "on_layout_tx", "on_drawn_layout_tx", "on_pointer_move_local", "on_wheel":
             return "when the handler only moves live values or bookkeeping, say `Tx::live_only` (`on_layout` and `on_drawn_layout` take one in their `_tx` forms)"
-        case "on_visible_rows":
+        case "on_visible_rows", "on_fully_visible_rows", "on_visible_rows_detail":
             return "return true only when the visible range changed what the view shows"
         default:
             return "say `Tx::live_only` when the handler changes nothing the view reads"
@@ -461,7 +461,7 @@ public enum PerfRunQ {
         probeLock.lock()
         probeCallCount += 1
         let nowNs = RuneExecutionContext.uptimeNanoseconds
-        if let cached = loadCache, nowNs >= cached.atNs, (nowNs - cached.atNs) < 3_000_000_000 {
+        if let cached = loadCache, nowNs >= cached.atNs, (nowNs - cached.atNs) < 5_000_000_000 {
             let busy = cached.busy
             probeLock.unlock()
             return busy
@@ -496,8 +496,19 @@ public enum PerfRunQ {
     }
 
     /// Computes blocked wall ms if the callback blocked rather than computed or waited in the run queue.
-    public static func blockedMs(wallMs: Double, cpuMs: Double, waitMs: Double?, loaded: Bool) -> Double? {
-        if waitMs == nil && loaded { return nil }
+    public static func majorPageFaults() -> UInt64? {
+        ProcessTimingProbes.majorPageFaults()
+    }
+
+    public static func majorPageFaultsDelta(before: UInt64?, after: UInt64?) -> UInt64 {
+        guard let before, let after, after >= before else { return 0 }
+        return after - before
+    }
+
+    public static func blockedMs(wallMs: Double, cpuMs: Double, waitMs: Double?, loaded: Bool,
+                                 majorFaults: UInt64 = 0) -> Double? {
+        guard majorFaults == 0, wallMs.isFinite, wallMs > stallMs, cpuMs.isFinite,
+              waitMs?.isFinite ?? !loaded else { return nil }
         let clampedWait = max(0.0, min(wallMs, waitMs ?? 0.0))
         let blocked = wallMs - clampedWait
         return (blocked > stallMs && blocked > stallCPURatio * cpuMs) ? blocked : nil
@@ -517,7 +528,7 @@ public enum PerfLaunch {
             (initMs, "`init`"),
             (viewMs, "the first `view`"),
         ]
-        let slowest = parts.max(by: { $0.0 < $1.0 })?.1 ?? ""
+        let slowest = parts.reversed().max(by: { $0.0 < $1.0 })?.1 ?? ""
         return String(
             format: "first frame took %.0f ms (setup %.0f ms, init %.0f ms, first view %.0f ms, window and GPU %.0f ms); the slowest is %@: start slow work from `on_ready`",
             totalMs, setupMs, initMs, viewMs, runeMs, slowest
@@ -568,11 +579,14 @@ public enum PerfWarn {
         public var wallMs: Double
         public var cpuMs: Double?
         public var waitMs: Double?
+        public var majorFaults: UInt64?
 
-        public init(wallMs: Double = 0.0, cpuMs: Double? = 0.0, waitMs: Double? = 0.0) {
+        public init(wallMs: Double = 0.0, cpuMs: Double? = 0.0, waitMs: Double? = 0.0,
+                    majorFaults: UInt64? = 0) {
             self.wallMs = wallMs
             self.cpuMs = cpuMs
             self.waitMs = waitMs
+            self.majorFaults = majorFaults
         }
     }
 
@@ -588,7 +602,7 @@ public enum PerfWarn {
             lock.withLock { sample }
         }
 
-        public func advance(wallMs: Double, cpuMs: Double, waitMs: Double? = 0.0) {
+        public func advance(wallMs: Double, cpuMs: Double, waitMs: Double? = 0.0, majorFaults: UInt64? = 0) {
             lock.withLock {
                 sample.wallMs += wallMs
                 sample.cpuMs = sample.cpuMs.map { $0 + cpuMs }
@@ -596,6 +610,12 @@ public enum PerfWarn {
                     sample.waitMs = a + b
                 } else {
                     sample.waitMs = nil
+                }
+                if let a = sample.majorFaults, let b = majorFaults {
+                    let sum = a.addingReportingOverflow(b)
+                    sample.majorFaults = sum.overflow ? .max : sum.partialValue
+                } else {
+                    sample.majorFaults = nil
                 }
             }
         }
@@ -655,33 +675,24 @@ public enum PerfWarn {
 
     /// Returns the calling thread's user + system CPU time in milliseconds, when available.
     public static func threadCpuMs() -> Double? {
-        #if os(Windows)
-        let ms = rune_win_thread_cpu_ms()
-        return ms >= 0 ? ms : nil
-        #elseif canImport(Darwin) || os(Linux) || os(Android)
-        return Rune.threadCpuMs()
-        #else
-        return nil
-        #endif
+        Rune.threadCpuNs().map { $0 / 1e6 }
     }
 
     /// Captures a raw per-thread CPU mark in nanoseconds (`frame::profile::thread_cpu_mark`).
     public static func currentThreadCpuMark() -> ThreadCpuMark? {
-        guard let ms = threadCpuMs(), ms.isFinite, ms >= 0 else { return nil }
-        return ThreadCpuMark(nanoseconds: UInt64((ms * 1_000_000.0).rounded()))
+        Rune.threadCpuMark()
     }
 
     /// Returns elapsed thread CPU nanoseconds since `mark`, or `nil` when unavailable.
     public static func threadCpuSince(_ mark: ThreadCpuMark) -> Double? {
-        guard let now = currentThreadCpuMark() else { return nil }
-        return now.nanoseconds >= mark.nanoseconds ? Double(now.nanoseconds - mark.nanoseconds) : 0.0
+        Rune.threadCpuSince(mark)
     }
 
     /// Times one app callback on the main thread and emits a single warning per site if blocked
     /// on wall time rather than computing (`perf_warn::Stall`, commits `ef558f4da`, `223cf604c`, `46fe77da1`).
     public struct Stall {
         private enum Stamp {
-            case real(wallStartNs: UInt64, cpuMark: ThreadCpuMark)
+            case real(wallStartNs: UInt64, cpuMark: ThreadCpuMark, faults: UInt64?)
             case fake(FakeStallSample)
         }
 
@@ -698,25 +709,29 @@ public enum PerfWarn {
             if let clock = PerfWarn.fakeStallClock {
                 return Stall(stamp: .fake(clock.current()))
             }
+            // Count faults incurred while reading either clock in this window.
+            let faults = PerfRunQ.majorPageFaults()
             guard let mark = PerfWarn.currentThreadCpuMark() else {
                 return Stall(stamp: nil)
             }
-            return Stall(stamp: .real(wallStartNs: RuneExecutionContext.uptimeNanoseconds, cpuMark: mark))
+            return Stall(stamp: .real(wallStartNs: RuneExecutionContext.uptimeNanoseconds, cpuMark: mark, faults: faults))
         }
 
         public func end(overloaded: Bool? = nil, _ what: () -> (site: String, name: String)) {
             guard let stamp else { return }
             switch stamp {
-            case let .real(wallStartNs, cpuMark):
+            case let .real(wallStartNs, cpuMark, faults):
                 let nowNs = RuneExecutionContext.uptimeNanoseconds
                 let wallMs = Double(nowNs >= wallStartNs ? nowNs - wallStartNs : 0) / 1_000_000.0
                 guard wallMs > PerfRunQ.stallMs else { return }
                 let cpuMs = PerfWarn.threadCpuSince(cpuMark).map { $0 / 1_000_000.0 }
+                let endFaults = faults.flatMap { _ in PerfRunQ.majorPageFaults() }
                 Self.endSlowMeasured(
                     wallMs: wallMs,
                     cpuMs: cpuMs,
                     waitedMs: nil,
                     loaded: overloaded ?? PerfRunQ.overloaded(),
+                    majorFaults: PerfRunQ.majorPageFaultsDelta(before: faults, after: endFaults),
                     what: what
                 )
             case let .fake(before):
@@ -730,6 +745,7 @@ public enum PerfWarn {
                     cpuMs: cpuMs,
                     waitedMs: waitedMs,
                     loaded: overloaded ?? false,
+                    majorFaults: PerfRunQ.majorPageFaultsDelta(before: before.majorFaults, after: after.majorFaults),
                     what: what
                 )
             }
@@ -740,11 +756,13 @@ public enum PerfWarn {
             cpuMs: Double?,
             waitedMs: Double?,
             loaded: Bool,
+            majorFaults: UInt64,
             what: () -> (site: String, name: String)
         ) {
             // Without a thread CPU reading, computing cannot be distinguished from blocking: stay quiet.
             guard let cpuMs else { return }
-            guard let blocked = PerfRunQ.blockedMs(wallMs: wallMs, cpuMs: cpuMs, waitMs: waitedMs, loaded: loaded) else {
+            guard let blocked = PerfRunQ.blockedMs(wallMs: wallMs, cpuMs: cpuMs, waitMs: waitedMs,
+                                                 loaded: loaded, majorFaults: majorFaults) else {
                 return
             }
             let (site, name) = what()
@@ -776,6 +794,17 @@ public enum PerfWarn {
         guard isNew else { return }
         let text = "rune: \(message()). (debug builds only; RUNE_PERF_WARN=0 silences)"
         log.lock.withLock { log.lines.append(text) }
+        #if !os(WASI)
+        if testLog == nil { FileHandle.standardError.write(Data((text + "\n").utf8)) }
+        #endif
+    }
+
+    internal static func liveTextIgnored(site: String?, reason: String) {
+        guard isEnabled else { return }
+        let at = site.map { " at \($0)" } ?? ""
+        warnOnce(site: "live text\(at) \(reason)") {
+            "Rune ignored .liveText(...)\(at) because \(reason). Bind a plain text(...) element with wrapping, truncation or maxLines, or rebuild rich text in the view when the value changes"
+        }
     }
 
     /// Drains warnings emitted since the last call (and optionally resets deduplication for tests).
@@ -844,8 +873,20 @@ public enum PerfWarn {
     }
 
     public static func handlerSite(name: String, path: String) -> String {
-        let stripped = String(path.filter { !($0.isASCII && $0.isNumber) })
-        return "\(name) \(stripped)"
+        var site = String()
+        site.reserveCapacity(name.utf8.count + 1 + path.utf8.count)
+        site.append(name)
+        site.append(" ")
+        // Upstream groups numbered rows by removing ASCII digits, including
+        // digits joined to a combining accent. Preserve all other scalars.
+        let scalars = path.unicodeScalars
+        var start = scalars.startIndex
+        for i in scalars.indices where (48...57).contains(scalars[i].value) {
+            if start < i { site.unicodeScalars.append(contentsOf: scalars[start..<i]) }
+            start = scalars.index(after: i)
+        }
+        if start < scalars.endIndex { site.unicodeScalars.append(contentsOf: scalars[start...]) }
+        return site
     }
 
     /// Per-window performance watch (`perf_warn::Watch`).

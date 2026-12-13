@@ -286,17 +286,25 @@ public struct DisplayMap: Sendable, Hashable {
     /// overlapped replacement span's display bytes, excluding concealed and preedit-replaced bytes,
     /// and merging contiguous display segments (`DisplayMap::map_range`).
     public func mapRange(_ start: Int, _ end: Int) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        forEachMappedRange(start, end) { out.append($0..<$1) }
+        return out
+    }
+
+    /// Stream the merged fragments of one model interval without a result array.
+    internal func forEachMappedRange(_ start: Int, _ end: Int, _ emit: (Int, Int) -> Void) {
         let s = min(max(0, start), modelLen)
         let e = min(max(0, end), modelLen)
-        if s >= e { return [] }
-        if spans.isEmpty { return [s..<e] }
-        var out: [Range<Int>] = []
+        if s >= e { return }
+        if spans.isEmpty { emit(s, e); return }
+        var pending: Range<Int>?
         func pushMerged(_ ds: Int, _ de: Int) {
             guard ds < de else { return }
-            if let last = out.last, last.upperBound == ds {
-                out[out.count - 1] = last.lowerBound..<de
+            if let last = pending, last.upperBound == ds {
+                pending = last.lowerBound..<de
             } else {
-                out.append(ds..<de)
+                if let last = pending { emit(last.lowerBound, last.upperBound) }
+                pending = ds..<de
             }
         }
         var cur = s
@@ -325,7 +333,7 @@ public struct DisplayMap: Sendable, Hashable {
             let ds = modelToDisplayEnd(cur)
             pushMerged(ds, ds + (e - cur))
         }
-        return out
+        if let pending { emit(pending.lowerBound, pending.upperBound) }
     }
 }
 

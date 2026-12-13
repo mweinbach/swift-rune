@@ -10,28 +10,115 @@ import simd
 
 // MARK: - Terminal Grid Painting (`src/runtime/paint/grid.rs`)
 
-private final class TerminalGridDrawnRowBox {
+/// Limits of all rounding-sensitive y values relative to the row origin.
+/// Cached glyph extents also let a narrower clip discard offscreen glyphs.
+struct TerminalRowYBounds {
+    private var minimum: Float = .infinity
+    private var maximum: Float = -.infinity
+    private var earliestBottom: Float = .infinity
+    private var latestTop: Float = -.infinity
+
+    mutating func include(_ y: Float) {
+        minimum = min(minimum, y)
+        maximum = max(maximum, y)
+    }
+
+    mutating func includeGlyph(top: Float, bottom: Float, origin: Float) {
+        earliestBottom = min(earliestBottom, bottom)
+        latestTop = max(latestTop, top)
+        if bottom < origin { include(top - origin - 1) }
+    }
+
+    func allVisible(dy: Float, clip: SIMD4<Float>) -> Bool {
+        earliestBottom + dy >= clip.y && latestTop + dy <= clip.y + clip.w
+    }
+
+    /// Integer translations preserve the pen phase when both origins are
+    /// representable at 1/256 px and rounding never crosses through zero.
+    func translation(from oldY: Float, to newY: Float, radial: Bool) -> Float? {
+        if oldY.bitPattern == newY.bitPattern { return 0 }
+        let dy = newY - oldY
+        guard !radial, dy.isFinite, dy != 0, dy == dy.rounded(.towardZero),
+              oldY + dy == newY, abs(oldY) < 16_384, abs(newY) < 16_384,
+              (oldY * 256).rounded() == oldY * 256,
+              (newY * 256).rounded() == newY * 256 else { return nil }
+        if minimum <= maximum {
+            guard (oldY + minimum >= 0 && newY + minimum >= 0)
+                || (oldY + maximum < 0 && newY + maximum < 0) else { return nil }
+        }
+        return dy
+    }
+}
+
+private final class TerminalGridDrawnRowBox: TerminalGridDrawnStorage {
+    var retainedBytes: Int {
+        var size = VisualFootprint()
+        size.add(VisualFootprint.objectHeader)
+        size.buffer(primitives)
+        size.add(glyphPages.capacity * MemoryLayout<(Int, UInt16)>.stride)
+        size.buffer(touchedPages)
+        return size.bytes
+    }
+
     let key: UInt64
+    let y: Float
+    let clipY: SIMD2<Float>
+    let bounds: TerminalRowYBounds
+    let radial: Bool
     let primitives: [Primitive]
-    let glyphPrimOffsets: [Int]
     let glyphPages: [Int: UInt16]
     let touchedPages: [(UInt16, UInt32)]
-    let glyphCount: Int
 
     init(
-        key: UInt64,
-        primitives: [Primitive],
-        glyphPrimOffsets: [Int],
-        glyphPages: [Int: UInt16],
-        touchedPages: [(UInt16, UInt32)],
-        glyphCount: Int
+        key: UInt64, y: Float, clip: SIMD4<Float>, bounds: TerminalRowYBounds, radial: Bool,
+        primitives: [Primitive], glyphPages: [Int: UInt16], touchedPages: [(UInt16, UInt32)]
     ) {
         self.key = key
+        self.y = y
+        self.clipY = SIMD2(clip.y, clip.w)
+        self.bounds = bounds
+        self.radial = radial
         self.primitives = primitives
-        self.glyphPrimOffsets = glyphPrimOffsets
         self.glyphPages = glyphPages
         self.touchedPages = touchedPages
-        self.glyphCount = glyphCount
+    }
+
+    func replay(
+        dy: Float, clip: SIMD4<Float>, atlas: GlyphAtlas, into output: inout [Primitive],
+        pages: inout [(index: Int, page: UInt16)], mask: inout UInt32, count: inout Int
+    ) {
+        for (page, texels) in touchedPages { atlas.touch(page: page, texels: texels) }
+        let sameClip = clipY.x.bitPattern == clip.y.bitPattern && clipY.y.bitPattern == clip.w.bitPattern
+        let allVisible = bounds.allVisible(dy: dy, clip: clip)
+        let start = output.count
+        if allVisible { output.append(contentsOf: primitives) }
+        for index in primitives.indices {
+            var item = primitives[index]
+            if dy != 0 {
+                item.rect.y += dy
+                if item.kind == .segment || item.kind == .triangle {
+                    item.uv.y += dy
+                    item.uv.w += dy
+                    if item.kind == .triangle { item.fadeOrigin.y += dy }
+                }
+            }
+            if let page = glyphPages[index] {
+                if !allVisible && (item.rect.y > clip.y + clip.w || item.rect.y + item.rect.w < clip.y) { continue }
+                let absolute = allVisible ? start + index : output.count
+                if page != 0 { pages.append((absolute, page)) }
+                mask |= UInt32(1) << min(UInt32(page), 31)
+                count += 1
+            }
+            if !sameClip {
+                item.clip.y = clip.y
+                item.clip.w = clip.w
+            }
+            if !allVisible {
+                output.append(item)
+            } else if dy != 0 || !sameClip {
+                output[start + index] = item
+            }
+        }
     }
 }
 
@@ -43,7 +130,7 @@ private extension TerminalGridRowCacheBox {
         return existing
     }
 
-    func storeDrawn(_ drawn: TerminalGridDrawnRowBox) {
+    func storeDrawn(_ drawn: TerminalGridDrawnRowBox?) {
         lock.lock()
         drawnStorage = drawn
         lock.unlock()
@@ -59,6 +146,7 @@ extension Runtime {
         devClip: SIMD4<Float>,
         localAlpha: Float,
         defaultColor: Color = .white,
+        flow: Flow = .ltr,
         effRotate: Float,
         useLayer: Bool,
         lcdAvailable: (() -> Bool)? = nil,
@@ -100,9 +188,17 @@ extension Runtime {
             return SIMD4<Float>(rx0, ry0, rx1, ry1)
         }
 
-        @inline(__always)
-        func intersectClip(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> {
-            SIMD4<Float>(max(a.x, b.x), max(a.y, b.y), min(a.z, b.z), min(a.w, b.w))
+        let clipEnd = SIMD2(devClip.x + devClip.z, devClip.y + devClip.w)
+        let x0 = pxGrid(originPtX)
+        let x1 = pxGrid(originPtX + cols * cw)
+        let exactW = x1 - x0
+        func resolvedStyle(_ style: TextStyle) -> TextStyle {
+            var directed = style
+            if !directed.isByteOrder {
+                if directed.byParagraphStart != nil { directed.byParagraphStart = flow.textFlow }
+                else { directed.direction = flow.textFlow }
+            }
+            return directed
         }
 
         var environment = Hasher()
@@ -111,19 +207,19 @@ extension Runtime {
         environment.combine(textSystem.language)
         environment.combine(textSystem.smoothing)
         environment.combine(textSystem.rasterRevision)
+        environment.combine(flow)
         for (k, row) in grid.rows.enumerated() {
             let y0 = pxGrid(originPtY + Float(k) * ch)
             let y1 = pxGrid(originPtY + Float(k + 1) * ch)
-            if roundEdge(y0) + shiftY > devClip.w || roundEdge(y1) + shiftY < devClip.y {
+            if roundEdge(y0) + shiftY > clipEnd.y || roundEdge(y1) + shiftY < devClip.y {
                 continue
             }
-            let x0 = pxGrid(originPtX)
-            let x1 = pxGrid(originPtX + cols * cw)
             let rowR = edgeRect(x0, y0, x1, y1)
 
             // The row holds shaped glyph UVs. A new atlas or a recycled page requires reshaping.
             var shapeKey = environment
             shapeKey.combine(row.contentFingerprint)
+            shapeKey.combine(textSystem.textEpoch)
             shapeKey.combine(textSystem.glyphAtlas.placementClock)
             let contentHash = UInt64(bitPattern: Int64(shapeKey.finalize()))
             let nativeLCD: Bool
@@ -138,13 +234,16 @@ extension Runtime {
             hasher.combine(contentHash)
             hasher.combine(nativeLCD)
             hasher.combine(rowR.x.bitPattern)
-            hasher.combine(rowR.y.bitPattern)
             hasher.combine(rowR.z.bitPattern)
-            hasher.combine(rowR.w.bitPattern)
+            hasher.combine((rowR.w - rowR.y).bitPattern)
+            hasher.combine(y1 > y0)
+            hasher.combine(exactW.bitPattern)
+            hasher.combine(originPtX.bitPattern)
+            hasher.combine(shiftX.bitPattern)
+            hasher.combine(cw.bitPattern)
+            hasher.combine(grid.columns)
             hasher.combine(devClip.x.bitPattern)
-            hasher.combine(devClip.y.bitPattern)
             hasher.combine(devClip.z.bitPattern)
-            hasher.combine(devClip.w.bitPattern)
             hasher.combine(localAlpha.bitPattern)
             hasher.combine(defaultColor.r.bitPattern)
             hasher.combine(defaultColor.g.bitPattern)
@@ -154,51 +253,51 @@ extension Runtime {
             hasher.combine(srgb)
             hasher.combine(systemDark)
             hasher.combine(rot.bitPattern)
-            let cacheKey = UInt64(bitPattern: Int64(hasher.finalize()))
+            func cacheKey() -> UInt64 {
+                var key = hasher
+                key.combine(textSystem.emitKey())
+                return UInt64(bitPattern: Int64(key.finalize()))
+            }
 
-            if let cached = row.cache.getDrawnIfMatch(cacheKey) {
-                let baseIdx = primitives.count
-                primitives.append(contentsOf: cached.primitives)
-                for relIdx in cached.glyphPrimOffsets {
-                    let absIdx = baseIdx + relIdx
-                    guard let page = cached.glyphPages[relIdx] else { continue }
-                    if page != 0 { glyphPageEntries.append((absIdx, page)) }
-                    usedGlyphMask |= UInt32(1) << min(UInt32(page), 31)
-                }
-                for (page, texels) in cached.touchedPages {
-                    textSystem.glyphAtlas.touch(page: page, texels: texels)
-                }
-                glyphCount += cached.glyphCount
+            if let cached = row.cache.getDrawnIfMatch(cacheKey()),
+               let dy = cached.bounds.translation(from: cached.y, to: rowR.y, radial: cached.radial) {
+                cached.replay(dy: dy, clip: devClip, atlas: textSystem.glyphAtlas, into: &primitives,
+                              pages: &glyphPageEntries, mask: &usedGlyphMask, count: &glyphCount)
                 continue
             }
 
-            let laid = row.cache.laidRow(pixelScale: s, widthPt: widthPt, contentHash: contentHash) {
+            let epoch = textSystem.textEpoch
+            let placement = textSystem.glyphAtlas.placementStatus
+            let laid = row.cache.laidRow(
+                pixelScale: s, widthPt: widthPt, contentHash: contentHash,
+                canStore: textSystem.glyphAtlas.placementStatus == placement
+            ) {
                 let lineMaxW: Float? = (row.style.wrap == .noWrap) ? nil : widthPt
-                let lineShaped = textSystem.shape(
+                let lineShaped = textSystem.layoutKeyed(
                     text: row.text,
                     spans: row.spans.isEmpty ? nil : row.spans,
-                    style: row.style,
+                    style: resolvedStyle(row.style),
                     maxWidth: lineMaxW,
                     pixelScale: s,
-                    emitGlyphs: true
-                )
+                    emitGlyphs: true, keep: .owned, countAsRebreak: false
+                ).shaped
                 let cellShapes = row.cells.map { cell in
-                    textSystem.shape(
+                    textSystem.layoutKeyed(
                         text: cell.text,
                         spans: nil,
-                        style: cell.style,
+                        style: resolvedStyle(cell.style),
                         maxWidth: nil,
                         pixelScale: s,
-                        emitGlyphs: true
-                    )
+                        emitGlyphs: true, keep: .owned, countAsRebreak: false
+                    ).shaped
                 }
                 return (lineShaped, cellShapes)
             }
 
             let rowStartIdx = primitives.count
-            let startGlyphCount = glyphCount
+            var bounds = TerminalRowYBounds()
+            var radial = false
             var touchedPages: [(UInt16, UInt32)] = []
-            var rowGlyphOffsets: [Int] = []
             var rowGlyphPages: [Int: UInt16] = [:]
             var cacheable = true
 
@@ -206,6 +305,7 @@ extension Runtime {
             for f in row.fills {
                 let fx0 = pxGrid(originPtX + Float(f.startColumn) * cw)
                 let fx1 = pxGrid(originPtX + Float(f.endColumn) * cw)
+                guard fx1 > fx0 && y1 > y0 else { continue }
                 let b = edgeRect(fx0, y0, fx1, y1)
                 let fill4 = f.color.scaleAlpha(localAlpha).simd4(srgb: srgb)
                 if fill4.w > 0.0005 {
@@ -229,6 +329,12 @@ extension Runtime {
             ) {
                 let origin = SIMD2<Float>(textOrigX * s, textOrigY * s)
                 let baselines = TextBoxGeometry.roundedBaselines(originYPx: origin.y, shaped: shaped)
+                if !shaped.glyphs.isEmpty {
+                    for baseline in shaped.lineBaselinesPx {
+                        bounds.include(baseline - 1)
+                        bounds.include(baseline + 1)
+                    }
+                }
                 textSystem.emitTextDecorationsAndPills(
                     shaped: shaped,
                     textOriginX: textOrigX,
@@ -257,9 +363,13 @@ extension Runtime {
                         pixelScale: s, restsExact: true, baselines: baselines, line: &line, atlas: textSystem.glyphAtlas
                     )
                     let gx0 = rect.x, gy0 = rect.y, gw = rect.z, gh = rect.w
-                    if gy0 > devClip.w || gy0 + gh < devClip.y || gx0 > devClip.z || gx0 + gw < devClip.x {
+                    if gx0 > clipEnd.x || gx0 + gw < devClip.x { continue }
+                    if gy0 > clipEnd.y || gy0 + gh < devClip.y {
+                        // A later clip can reveal glyphs which are absent here.
+                        cacheable = false
                         continue
                     }
+                    bounds.includeGlyph(top: gy0, bottom: gy0 + gh, origin: rowR.y)
                     let gc = (g.color ?? baseColor).scaleAlpha(localAlpha).simd4(srgb: srgb)
                     let absIdx = primitives.count
                     let relIdx = absIdx - rowStartIdx
@@ -270,7 +380,7 @@ extension Runtime {
                         cacheable = false
                         continue
                     }
-                    let texels = UInt32(max(0, gw * gh))
+                    let texels = UInt32(max(0, gw * gh * (primitive.radii.x > 0 ? 3 : 1)))
                     if let existingIdx = touchedPages.firstIndex(where: { $0.0 == page }) {
                         touchedPages[existingIdx].1 &+= texels
                     } else {
@@ -278,7 +388,6 @@ extension Runtime {
                     }
                     if page != 0 { glyphPageEntries.append((absIdx, page)) }
                     usedGlyphMask |= UInt32(1) << min(UInt32(page), 31)
-                    rowGlyphOffsets.append(relIdx)
                     rowGlyphPages[relIdx] = page
                     glyphCount += 1
                 }
@@ -286,17 +395,8 @@ extension Runtime {
 
             // 2. Main row text clipped to row bounds if overflowing.
             let lineFullPx = laid.line.size.x * s
-            let exactW = x1 - x0
             let overflows = lineFullPx > widthPt * s + 0.5 && lineFullPx > max(rowR.z - rowR.x, exactW) + 0.5
-            var bounds = rowR
             let rtl = laid.line.forcedDirection.map { $0 == .rtl } ?? laid.line.primaryIsRTL
-            if !overflows {
-                if rtl {
-                    bounds.x = min(bounds.x, bounds.z - max(exactW, lineFullPx))
-                } else {
-                    bounds.z = max(bounds.z, bounds.x + max(exactW, lineFullPx))
-                }
-            }
             // Wrapped lines already align within widthPt in the shaper.
             var lineX = rowR.x
             if row.style.wrap == .noWrap {
@@ -307,7 +407,11 @@ extension Runtime {
                 case .trailing: if !rtl { lineX += extra }
                 }
             }
-            let textClip = intersectClip(devClip, bounds)
+            var textClip = devClip
+            if overflows {
+                textClip.x = max(devClip.x, rowR.x)
+                textClip.z = max(0, min(clipEnd.x, rowR.z) - textClip.x)
+            }
             emitShapedText(
                 laid.line,
                 originPtX: lineX / s,
@@ -334,25 +438,31 @@ extension Runtime {
                 let atY = roundEdge(y0) + shiftY
                 for op in shape.ops {
                     switch op {
-                    case let .fill(points, col):
-                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
-                        if c4.w <= 0.0005 { continue }
-                        for (indices, aaMask) in Shape.triangulate(points) {
-                            let p0 = points[indices[0]]
-                            let p1 = points[indices[1]]
-                            let p2 = points[indices[2]]
-                            primitives.append(.triangle(
-                                v0: SIMD2<Float>(atX + p0.x * s, atY + p0.y * s),
-                                v1: SIMD2<Float>(atX + p1.x * s, atY + p1.y * s),
-                                v2: SIMD2<Float>(atX + p2.x * s, atY + p2.y * s),
-                                aaMask: aaMask,
-                                color: c4,
-                                clip: devClip
-                            ))
+                    case let .rect(rect, _, _), let .rectGradient(rect, _, _):
+                        if rect.count >= 4 {
+                            bounds.include(rect[1] * s)
+                            bounds.include((rect[1] + rect[3]) * s)
                         }
-                    case let .stroke(points, closed, width, cap, col):
+                    default: break
+                    }
+                    switch op {
+                    case .hidden: continue
+                    case let .segment(_, _, _, _, color):
+                        op.pushReferenceSegment(scale: s, color: color.scaleAlpha(localAlpha).simd4(srgb: srgb),
+                            clip: devClip, primitives: &primitives, origin: SIMD2(atX, atY),
+                            k: SIMD2(repeating: s), quantize: false, cache: strokeMeshCache)
+                    case .fill, .fillCompound, .fillArea, .fillDiagram, .tris:
+                        ShapeSolidPaint.pushReference(op,
+                            at: { p in SIMD2(atX + p.x * s, atY + p.y * s) },
+                            color: { $0.scaleAlpha(localAlpha).simd4(srgb: srgb) },
+                            clip: devClip, primitives: &primitives)
+                    case let .stroke(points, closed, width, _, col), let .strokeStyled(points, closed, width, _, col):
                         let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
                         if c4.w <= 0.0005 { continue }
+                        if op.pushStrokeMesh(scale: s, color: c4, clip: devClip, primitives: &primitives,
+                                             origin: SIMD2(atX, atY), k: SIMD2(repeating: s), quantize: false,
+                                             cache: strokeMeshCache) { continue }
+                        guard let cap = op.strokeCap else { continue }
                         let strokeW = width * s
                         let roundCap = (cap == .round)
                         let n = points.count
@@ -367,36 +477,6 @@ extension Runtime {
                                 width: strokeW,
                                 color: c4,
                                 roundCap: roundCap,
-                                clip: devClip
-                            ))
-                        }
-                    case let .fillCompound(contours, rule, col):
-                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
-                        if c4.w <= 0.0005 { continue }
-                        let (verts, tris) = Shape.triangulateCompound(contours, rule: rule)
-                        for (indices, aaMask) in tris {
-                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
-                            primitives.append(.triangle(
-                                v0: SIMD2<Float>(atX + p0.x * s, atY + p0.y * s),
-                                v1: SIMD2<Float>(atX + p1.x * s, atY + p1.y * s),
-                                v2: SIMD2<Float>(atX + p2.x * s, atY + p2.y * s),
-                                aaMask: aaMask,
-                                color: c4,
-                                clip: devClip
-                            ))
-                        }
-                    case let .fillArea(area, col):
-                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
-                        if c4.w <= 0.0005 { continue }
-                        let (verts, tris) = area.triangles()
-                        for (indices, aaMask) in tris {
-                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
-                            primitives.append(.triangle(
-                                v0: SIMD2<Float>(atX + p0.x * s, atY + p0.y * s),
-                                v1: SIMD2<Float>(atX + p1.x * s, atY + p1.y * s),
-                                v2: SIMD2<Float>(atX + p2.x * s, atY + p2.y * s),
-                                aaMask: aaMask,
-                                color: c4,
                                 clip: devClip
                             ))
                         }
@@ -416,38 +496,22 @@ extension Runtime {
                             fill: c4,
                             clip: devClip
                         ))
-                    case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                    case let .fillGradient(_, gradient), let .fillCompoundGradient(_, _, gradient),
+                         let .fillAreaGradient(_, gradient), let .rectGradient(_, _, gradient):
+                        if case .radial = gradient.kind { radial = true }
                         _ = ShapeGradientPaint.pushReference(op, at: { p in SIMD2<Float>(atX + p.x * s, atY + p.y * s) }, opacity: localAlpha, srgb: srgb, clip: devClip, primitives: &primitives)
-                    case let .tris(points, colors):
-                        let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
-                        for t in 0..<masks.count {
-                            let col = colors[min(t, colors.count - 1)]
-                            let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
-                            if c4.w <= 0.0005 { continue }
-                            let p0 = points[t * 3], p1 = points[t * 3 + 1], p2 = points[t * 3 + 2]
-                            primitives.append(.triangle(
-                                v0: SIMD2<Float>(atX + p0.x * s, atY + p0.y * s),
-                                v1: SIMD2<Float>(atX + p1.x * s, atY + p1.y * s),
-                                v2: SIMD2<Float>(atX + p2.x * s, atY + p2.y * s),
-                                aaMask: masks[t],
-                                color: c4,
-                                clip: devClip
-                            ))
-                        }
                     }
                 }
             }
 
-            if cacheable {
-                let rowPrims = Array(primitives[rowStartIdx...])
+            if cacheable && textSystem.textEpoch == epoch && textSystem.glyphAtlas.placementStatus == placement {
                 row.cache.storeDrawn(TerminalGridDrawnRowBox(
-                    key: cacheKey,
-                    primitives: rowPrims,
-                    glyphPrimOffsets: rowGlyphOffsets,
-                    glyphPages: rowGlyphPages,
-                    touchedPages: touchedPages,
-                    glyphCount: glyphCount - startGlyphCount
+                    key: cacheKey(), y: rowR.y, clip: devClip, bounds: bounds, radial: radial,
+                    primitives: Array(primitives[rowStartIdx...]), glyphPages: rowGlyphPages,
+                    touchedPages: touchedPages
                 ))
+            } else {
+                row.cache.storeDrawn(nil)
             }
         }
     }
@@ -456,7 +520,7 @@ extension Runtime {
     internal func paintTerminalGridInstances(
         _ grid: TerminalGrid, snappedRect: SIMD4<Float>, exactRect: SIMD4<Float>,
         clip: SIMD4<Float>, fade: SIMD4<UInt32>,
-        opacity: Float, defaultColor: Color,
+        opacity: Float, defaultColor: Color, flow: Flow = .ltr,
         into instances: inout [RenderInstance], marks: inout [UInt32],
         glyphFixups: inout [(index: Int, normUV: SIMD4<Float>, texW: Float, texH: Float, page: UInt16, forceScaled: Bool)],
         imageFixups: inout [(index: Int, texelEdges: SIMD4<Float>, imgW: Float, imgH: Float)],
@@ -466,8 +530,10 @@ extension Runtime {
         var glyphPages: [(index: Int, page: UInt16)] = []
         var mask: UInt32 = 0
         var count = 0
-        paintTerminalGrid(grid, devRect: snappedRect, exactRectPx: exactRect, devClip: clip,
-                          localAlpha: opacity, defaultColor: defaultColor, effRotate: 0, useLayer: false,
+        // Reference primitives use x/y/width/height, device instances use clip edges.
+        let scissor = SIMD4(clip.x, clip.y, max(0, clip.z - clip.x), max(0, clip.w - clip.y))
+        paintTerminalGrid(grid, devRect: snappedRect, exactRectPx: exactRect, devClip: scissor,
+                          localAlpha: opacity, defaultColor: defaultColor, flow: flow, effRotate: 0, useLayer: false,
                           lcdAvailable: lcdAvailable,
                           primitives: &primitives, glyphPageEntries: &glyphPages, usedGlyphMask: &mask, glyphCount: &count)
         let pages = Dictionary(uniqueKeysWithValues: glyphPages.map { ($0.index, $0.page) })
@@ -475,8 +541,9 @@ extension Runtime {
             SIMD4<Float>(c.x * c.w, c.y * c.w, c.z * c.w, c.w)
         }
         for (index, p) in primitives.enumerated() {
+            let edges = p.clip == scissor ? clip : SIMD4(p.clip.x, clip.y, p.clip.x + p.clip.z, clip.w)
             var i = RenderInstance(rect: p.rect, radii: p.radii, fill: premultiply(p.fill), border: premultiply(p.border),
-                                   params: SIMD4<Float>(p.params.x, KIND_RECT, 0, 1), uv: p.uv, clip: p.clip, fade: fade)
+                                   params: SIMD4<Float>(p.params.x, KIND_RECT, 0, 1), uv: p.uv, clip: edges, fade: fade)
             switch p.kind {
             case .roundedRect:
                 break

@@ -64,6 +64,12 @@ public enum RollingTextWheel {
         return target
     }
 
+    private static let faceStrings = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+    static func faceString(_ position: Int64) -> String {
+        faceStrings[Int(remEuclid(position, 10))]
+    }
+
     /// The face a wheel shows at `position`.
     public static func face(_ position: Int64) -> Character {
         Character(UnicodeScalar(UInt8(48 + remEuclid(position, 10))))
@@ -71,16 +77,26 @@ public enum RollingTextWheel {
 
     /// rolling-number's `entryRanks`: 0 for tokens that stay, then 1, 2, ... in cascade order.
     public static func entryRanks(_ retained: [Bool], _ cascade: Cascade) -> [Int] {
-        if cascade != .outward {
-            var order = retained.indices.filter { !retained[$0] }
-            if cascade == .end { order.reverse() }
-            var ranks = retained.map { $0 ? 0 : 1 }
-            if cascade != .none {
-                for (rank, i) in order.enumerated() {
-                    ranks[i] = rank + 1
-                }
+        switch cascade {
+        case .none:
+            return retained.map { $0 ? 0 : 1 }
+        case .start:
+            var rank = 0
+            return retained.map {
+                if $0 { return 0 }
+                rank += 1
+                return rank
+            }
+        case .end:
+            var ranks = [Int](repeating: 0, count: retained.count)
+            var rank = 0
+            for i in retained.indices.reversed() where !retained[i] {
+                rank += 1
+                ranks[i] = rank
             }
             return ranks
+        case .outward:
+            break
         }
         var ranks = retained.indices.map { retained[$0] ? 0 : $0 + 1 }
         if !retained.contains(true) { return ranks }
@@ -164,8 +180,8 @@ public enum RollingTextWheel {
     /// and duration (in 10 ms steps) and kept for the life of the process, at most 256 of them.
     public static func blurBeats(rows: UInt64, duration: Float) -> (sharp: [Beat]?, smear: [Beat]?) {
         let rows = min(rows, 12)
-        let ms = UInt32(max(0, (duration * 100.0).rounded()))
-        if rows == 0 { return (nil, nil) }
+        guard rows > 0, duration.isFinite, duration >= 0 else { return (nil, nil) }
+        let ms = UInt32(min(Double(UInt32.max), Double((duration * 100.0).rounded())))
         let cacheKey = (rows << 32) | UInt64(ms)
         beatCache.lock.lock()
         defer { beatCache.lock.unlock() }

@@ -1,5 +1,9 @@
 import Foundation
 import Rune
+import RunePerf
+#if os(WASI) && canImport(CRuneMathEmbedded)
+import CRuneMathEmbedded
+#endif
 
 /// Pure-Swift WebAssembly 1.0 (+ sign-extension, saturating truncations, bulk memory)
 /// sandboxed interpreter for `ratex-math.wasm` (`crates/rune-kit/src/math/sandbox.rs`).
@@ -29,12 +33,37 @@ internal enum WasmSandboxLimits: Sendable {
 
 internal enum MathResources: Sendable {
     internal static func loadResource(name: String, ext: String) -> [UInt8]? {
+        #if os(WASI)
+        guard ext == "deflate" else { return nil }
+        if MathBrowserWorker.reactor.enabled {
+            let asset = MathWebAsset.allCases.first { $0.file == name + ".deflate" }
+            return asset.flatMap { MathBrowserWorker.reactor.assets.bytes($0) }
+        }
+        #endif
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        return nil
+        #elseif os(WASI) && canImport(CRuneMathEmbedded)
+        let data: UnsafePointer<UInt8>?
+        var length = 0
+        switch name {
+        case "ratex-math.wasm": data = rune_ratex_deflate(&length)
+        case "katex-fonts.pack": data = rune_katex_deflate(&length)
+        default: return nil
+        }
+        guard let data else { return nil }
+        return Array(UnsafeBufferPointer(start: data, count: length))
+        #else
+        #if os(macOS)
+        let resources = Bundle.installedModule("RuneKit", fallback: .module)
+        #else
+        let resources = Bundle.module
+        #endif
         let candidates: [URL?] = [
-            Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Resources/Math"),
-            Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Math"),
-            Bundle.module.resourceURL.map { $0.appendingPathComponent("Resources/Math/\(name).\(ext)") },
-            Bundle.module.resourceURL.map { $0.appendingPathComponent("Math/\(name).\(ext)") },
-            Bundle.module.url(forResource: name, withExtension: ext),
+            resources.url(forResource: name, withExtension: ext, subdirectory: "Resources/Math"),
+            resources.url(forResource: name, withExtension: ext, subdirectory: "Math"),
+            resources.resourceURL.map { $0.appendingPathComponent("Resources/Math/\(name).\(ext)") },
+            resources.resourceURL.map { $0.appendingPathComponent("Math/\(name).\(ext)") },
+            resources.url(forResource: name, withExtension: ext),
         ]
         for case let url? in candidates {
             if let data = try? Data(contentsOf: url) {
@@ -42,6 +71,7 @@ internal enum MathResources: Sendable {
             }
         }
         return nil
+        #endif
     }
 }
 
@@ -174,7 +204,16 @@ private enum WasmOp {
 internal final class WasmModule: @unchecked Sendable {
     fileprivate let types: [WasmFuncType]
     fileprivate let canonicalTypeIds: [UInt32]
-    fileprivate let functions: [WasmCompiledFunc]
+    fileprivate typealias FunctionInfo = (
+        canon: UInt32, params: Int, nonParams: Int, locals: Int,
+        maxStack: Int, codeOff: Int, brOff: Int
+    )
+    // The decoded module owns the immutable instruction and branch arrays.
+    // Each instance borrows them for its lifetime and owns isolated linear memory.
+    fileprivate let codeStorage: UnsafeMutablePointer<WasmInst>
+    fileprivate let brTableStorage: UnsafeMutablePointer<WasmBranchTarget>
+    fileprivate let fnMeta: [FunctionInfo]
+    fileprivate let lease: MemoryLease
     fileprivate let tableMin: Int
     fileprivate let tableMax: Int
     fileprivate let memoryMinPages: Int
@@ -409,7 +448,6 @@ internal final class WasmModule: @unchecked Sendable {
 
         self.types = types
         self.canonicalTypeIds = canonicalTypeIds
-        self.functions = functions
         self.tableMin = tableMin
         self.tableMax = tableMax
         self.memoryMinPages = memoryMinPages
@@ -421,6 +459,57 @@ internal final class WasmModule: @unchecked Sendable {
         self.startFunc = startFunc
         self.elements = elements
         self.dataSegments = dataSegments
+        // Flatten all function code and branch tables once per module for fast raw-pointer indexing.
+        var totalInsts = 0
+        var totalBr = 0
+        var metadata: [FunctionInfo] = []
+        metadata.reserveCapacity(functions.count)
+        for fn in functions {
+            metadata.append((
+                fn.canonicalTypeId, fn.paramCount, fn.nonParamLocalCount, fn.localCount,
+                fn.maxStackDepth, totalInsts, totalBr
+            ))
+            totalInsts += fn.code.count
+            totalBr += fn.brTables.count
+        }
+        fnMeta = metadata
+        let cPtr = UnsafeMutablePointer<WasmInst>.allocate(capacity: max(totalInsts, 1))
+        let bPtr = UnsafeMutablePointer<WasmBranchTarget>.allocate(capacity: max(totalBr, 1))
+        var ci = 0
+        var bi = 0
+        for fn in functions {
+            fn.code.withUnsafeBufferPointer { source in
+                if let ptr = source.baseAddress {
+                    cPtr.advanced(by: ci).initialize(from: ptr, count: source.count)
+                }
+                ci += source.count
+            }
+            fn.brTables.withUnsafeBufferPointer { source in
+                if let ptr = source.baseAddress {
+                    bPtr.advanced(by: bi).initialize(from: ptr, count: source.count)
+                }
+                bi += source.count
+            }
+        }
+        self.codeStorage = cPtr
+        self.brTableStorage = bPtr
+
+
+        let instructions = max(totalInsts, 1) * MemoryLayout<WasmInst>.stride
+        let branches = max(totalBr, 1) * MemoryLayout<WasmBranchTarget>.stride
+        let tables = metadata.capacity * MemoryLayout<FunctionInfo>.stride
+        let data = dataSegments.reduce(0) { $0 + $1.bytes.capacity }
+        let elementBytes = elements.reduce(0) { $0 + $1.funcIndices.capacity * MemoryLayout<UInt32>.stride }
+        let signatures = types.reduce(0) { $0 + $1.params.capacity + $1.results.capacity }
+        let fixed = globals.capacity * MemoryLayout<WasmGlobalDef>.stride
+            + types.capacity * MemoryLayout<WasmFuncType>.stride
+            + canonicalTypeIds.capacity * MemoryLayout<UInt32>.stride
+        lease = MathCacheLimits.gauge.track(Int64(instructions + branches + tables + data + elementBytes + signatures + fixed))
+    }
+
+    deinit {
+        codeStorage.deallocate()
+        brTableStorage.deallocate()
     }
 
     private enum ControlKind {
@@ -1204,12 +1293,6 @@ internal final class WasmInstance {
     private let stackSlots: Int
     private let stackBuf: UnsafeMutablePointer<UInt64>
     private let frameBuf: UnsafeMutablePointer<CallFrame>
-    // Flat copies of each function's code/brTables in contiguous raw memory for zero-ARC dispatch!
-    private let codeStorage: UnsafeMutablePointer<WasmInst>
-    private let brTableStorage: UnsafeMutablePointer<WasmBranchTarget>
-    private let funcCodeOffsets: [Int]
-    private let funcBrOffsets: [Int]
-
     internal var fuel: UInt64 = WasmSandboxLimits.fuelBudget
 
     internal init(module: WasmModule) throws {
@@ -1222,38 +1305,6 @@ internal final class WasmInstance {
         self.stackBuf.initialize(repeating: 0, count: stackSlots)
         self.frameBuf = UnsafeMutablePointer<CallFrame>.allocate(capacity: WasmSandboxLimits.maxRecursionDepth + 2)
         self.frameBuf.initialize(repeating: CallFrame(funcIndex: 0, pc: 0, localsBase: 0, stackBase: 0), count: WasmSandboxLimits.maxRecursionDepth + 2)
-
-        // Flatten all function code and branch tables once per instance for fast raw-pointer indexing.
-        var totalInsts = 0
-        var totalBr = 0
-        var fCodeOff: [Int] = []
-        var fBrOff: [Int] = []
-        fCodeOff.reserveCapacity(module.functions.count)
-        fBrOff.reserveCapacity(module.functions.count)
-        for fn in module.functions {
-            fCodeOff.append(totalInsts)
-            totalInsts += fn.code.count
-            fBrOff.append(totalBr)
-            totalBr += fn.brTables.count
-        }
-        self.funcCodeOffsets = fCodeOff
-        self.funcBrOffsets = fBrOff
-        let cPtr = UnsafeMutablePointer<WasmInst>.allocate(capacity: max(totalInsts, 1))
-        let bPtr = UnsafeMutablePointer<WasmBranchTarget>.allocate(capacity: max(totalBr, 1))
-        var ci = 0
-        var bi = 0
-        for fn in module.functions {
-            for inst in fn.code {
-                cPtr[ci] = inst
-                ci += 1
-            }
-            for bt in fn.brTables {
-                bPtr[bi] = bt
-                bi += 1
-            }
-        }
-        self.codeStorage = cPtr
-        self.brTableStorage = bPtr
 
         // Initialize element segments.
         for seg in module.elements {
@@ -1285,8 +1336,12 @@ internal final class WasmInstance {
     deinit {
         stackBuf.deallocate()
         frameBuf.deallocate()
-        codeStorage.deallocate()
-        brTableStorage.deallocate()
+    }
+
+    internal var liveBytes: Int {
+        let tables = globals.capacity * MemoryLayout<UInt64>.stride + table.capacity * MemoryLayout<Int32>.stride
+        let frames = (WasmSandboxLimits.maxRecursionDepth + 2) * MemoryLayout<CallFrame>.stride
+        return memory.byteLength + WasmSandboxLimits.maxStackHeight + frames + tables
     }
 
     internal var memoryByteSize: Int {
@@ -1323,18 +1378,22 @@ internal final class WasmInstance {
         return try call(funcIndex: idx, args: args)
     }
 
+    // The same guest limits apply to debug hosts. Keep the dispatch loop
+    // optimized so per-instruction debug overhead does not exhaust its deadline.
+    @_optimize(speed)
     internal func call(funcIndex entryFunc: Int, args: [UInt64]) throws -> [UInt64] {
-        guard entryFunc >= 0 && entryFunc < module.functions.count else { throw WasmTrap.malformedModule }
-        let entryFn = module.functions[entryFunc]
-        guard args.count == entryFn.paramCount else { throw WasmTrap.malformedModule }
-        guard entryFn.localCount + entryFn.maxStackDepth <= stackSlots else {
+        let fnMeta = module.fnMeta
+        guard entryFunc >= 0 && entryFunc < fnMeta.count else { throw WasmTrap.malformedModule }
+        let entryFn = fnMeta[entryFunc]
+        guard args.count == entryFn.params else { throw WasmTrap.malformedModule }
+        guard entryFn.locals + entryFn.maxStack <= stackSlots else {
             throw WasmTrap.callStackExhausted
         }
 
         let stack = stackBuf
         let frames = frameBuf
-        let allCode = codeStorage
-        let allBr = brTableStorage
+        let allCode = module.codeStorage
+        let allBr = module.brTableStorage
         let maxRec = WasmSandboxLimits.maxRecursionDepth
         let maxSlots = stackSlots
 
@@ -1342,28 +1401,22 @@ internal final class WasmInstance {
         for i in 0..<args.count {
             stack[i] = args[i]
         }
-        if entryFn.nonParamLocalCount > 0 {
-            stack.advanced(by: entryFn.paramCount).initialize(repeating: 0, count: entryFn.nonParamLocalCount)
+        if entryFn.nonParams > 0 {
+            stack.advanced(by: entryFn.params).initialize(repeating: 0, count: entryFn.nonParams)
         }
 
         var curFunc = entryFunc
         var localsBase = 0
-        var stackBase = entryFn.localCount
+        var stackBase = entryFn.locals
         var sp = stackBase
         var pc = 0
-        var codeBase = allCode.advanced(by: funcCodeOffsets[curFunc])
-        var brBase = allBr.advanced(by: funcBrOffsets[curFunc])
+        var codeBase = allCode.advanced(by: fnMeta[curFunc].codeOff)
+        var brBase = allBr.advanced(by: fnMeta[curFunc].brOff)
         var frameDepth = 0
 
         var memPtr = memory.ptr
         var memSize = UInt64(memory.byteLength)
         var remFuel = fuel
-
-        let fnMeta: [(canon: UInt32, params: Int, nonParams: Int, locals: Int, maxStack: Int, codeOff: Int, brOff: Int)] =
-            module.functions.indices.map { i in
-                let f = module.functions[i]
-                return (f.canonicalTypeId, f.paramCount, f.nonParamLocalCount, f.localCount, f.maxStackDepth, funcCodeOffsets[i], funcBrOffsets[i])
-            }
 
         defer { fuel = remFuel }
 
@@ -2315,27 +2368,21 @@ private func wasmMaxF64(_ a: Double, _ b: Double) -> Double {
 
 private final class SharedWasmModuleBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var loaded = false
-    private var cached: WasmModule?
+    private weak var cached: WasmModule?
 
     static let shared = SharedWasmModuleBox()
 
     func get() -> WasmModule? {
         lock.lock()
         defer { lock.unlock() }
-        if !loaded {
-            loaded = true
-            if let compressed = MathResources.loadResource(name: "ratex-math.wasm", ext: "deflate"),
-               let wasmBytes = MathDeflate.inflateRawDeflate(
-                   compressed,
-                   maxBytes: WasmSandboxLimits.maxWasmInflateBytes
-               ),
-               let mod = try? WasmModule(bytes: wasmBytes)
-            {
-                cached = mod
-            }
-        }
-        return cached
+        if let cached { return cached }
+        guard let compressed = MathResources.loadResource(name: "ratex-math.wasm", ext: "deflate"),
+              let wasmBytes = MathDeflate.inflateRawDeflate(
+                  compressed, maxBytes: WasmSandboxLimits.maxWasmInflateBytes
+              ),
+              let module = try? WasmModule(bytes: wasmBytes) else { return nil }
+        cached = module
+        return module
     }
 }
 
@@ -2344,6 +2391,9 @@ private final class SharedWasmModuleBox: @unchecked Sendable {
 internal final class MathSandbox {
     private let module: WasmModule
     private var instance: WasmInstance?
+    private let instanceLease = MemoryLease.empty(gauge: MathCacheLimits.gauge)
+    var moduleBytes: Int { Int(module.lease.bytes) }
+    var liveBytes: Int { moduleBytes + Int(instanceLease.bytes) }
     private let allocInputFunc: Int
     private let renderTexFunc: Int
     private let outPtrFunc: Int
@@ -2362,8 +2412,7 @@ internal final class MathSandbox {
         self.allocInputFunc = allocIdx
         self.renderTexFunc = renderIdx
         self.outPtrFunc = outIdx
-        MathRaster.prewarm()
-        _ = ensureInstance()
+
     }
 
     private func ensureInstance() -> WasmInstance? {
@@ -2371,23 +2420,33 @@ internal final class MathSandbox {
         guard let fresh = try? WasmInstance(module: module) else { return nil }
         instance = fresh
         instanceGeneration &+= 1
+        // RaTeX lazily initializes its static lookup tables on first use. Warm
+        // only the trusted literal, before processing any user-supplied bytes.
+        // evalWire meters this initialization independently and recycles traps.
+        guard evalWire("x") != nil, instance === fresh else {
+            recycle()
+            return nil
+        }
+        lastFuelConsumed = 0
         return fresh
     }
 
-    internal func recycle() {
+    internal func releaseInstance() {
         instance = nil
+        instanceLease.set(0)
     }
+
+    internal func recycle() { releaseInstance() }
 
     /// Runs `tex` inside the Wasm sandbox and returns the raw (still untrusted) `RM01` wire bytes.
     internal func evalWire(
         _ tex: String,
         fuelBudget: UInt64 = WasmSandboxLimits.fuelBudget
     ) -> [UInt8]? {
+        guard !tex.isEmpty, tex.utf8.count <= WasmSandboxLimits.maxInputBytes,
+              let inst = ensureInstance() else { return nil }
+        defer { instanceLease.set(Int64(instance?.liveBytes ?? 0)) }
         let utf8 = Array(tex.utf8)
-        guard !utf8.isEmpty && utf8.count <= WasmSandboxLimits.maxInputBytes else {
-            return nil
-        }
-        guard let inst = ensureInstance() else { return nil }
         inst.fuel = fuelBudget
 
         let ptr: UInt32
@@ -2469,6 +2528,7 @@ internal final class MathSandbox {
         deadlineSeconds: Double = WasmSandboxLimits.wallDeadlineSeconds
     ) -> MathRaster.Rasterized? {
         guard ensureInstance() != nil else { return nil }
+        MathRaster.prewarm()
         let start = ContinuousClock.now
         guard let bytes = evalWire(tex) else { return nil }
         if elapsedSeconds(since: start) > deadlineSeconds {

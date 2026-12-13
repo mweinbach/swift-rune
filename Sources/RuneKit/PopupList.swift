@@ -106,7 +106,7 @@ extension Kit {
                     .wFull()
                     .px(10)
                     .py(8)
-                    .child(text(emptyText).font(ty.textSmall).color(c.textMuted))
+                    .child(Rune.text(emptyText).font(ty.textSmall).color(c.textMuted))
             )
         } else {
             for (idx, item) in items.enumerated() {
@@ -124,14 +124,14 @@ extension Kit {
                     .opacity(item.disabled ? 0.45 : 1.0)
 
                 var leftCol: El<State> = col().grow(1).minW(0).gap(1)
-                    .child(text(item.label).font(ty.uiCompact).color(isActive ? c.textStrong : c.textBase))
+                    .child(Rune.text(item.label).font(ty.uiCompact).color(isActive ? c.textStrong : c.textBase))
                 if let desc = item.description {
-                    leftCol = leftCol.child(text(desc).font(ty.small).color(c.textMuted))
+                    leftCol = leftCol.child(Rune.text(desc).font(ty.small).color(c.textMuted))
                 }
                 rowEl = rowEl.child(leftCol)
 
                 if let shortcut = item.shortcut {
-                    rowEl = rowEl.child(text(shortcut).font(ty.small).color(c.textFaint))
+                    rowEl = rowEl.child(Rune.text(shortcut).font(ty.small).color(c.textFaint))
                 }
 
                 if !item.disabled {
@@ -166,10 +166,18 @@ public struct PopupItem<State> {
     public var leadingEl: El<State>?
     public var trailingEl: El<State>?
     public var isDisabled: Bool = false
+    public var isSelected: Bool = false
 
     public init(_ id: String, _ label: String) {
         self.id = id
         self.label = label
+    }
+
+    public init(_ item: ComboboxItem) {
+        self.id = item.id
+        self.label = item.label
+        self.descriptionText = item.detail.isEmpty ? nil : item.detail
+        self.isDisabled = item.disabled
     }
 
     public init(_ item: PopupListItem) {
@@ -206,6 +214,12 @@ public struct PopupItem<State> {
         return copy
     }
 
+    public func selected(_ on: Bool = true) -> PopupItem<State> {
+        var copy = self
+        copy.isSelected = on
+        return copy
+    }
+
     public func disabled(_ on: Bool = true) -> PopupItem<State> {
         var copy = self
         copy.isDisabled = on
@@ -220,6 +234,28 @@ internal struct LazyPopupRows<State> {
     let idAt: (Int) -> String
     let disabledAt: (Int) -> Bool
     let itemAt: (Int) -> PopupItem<State>
+    var indexKeyed = false
+}
+
+/// Only an actual pointer move admits a row-enter callback. Scrolling and
+/// filtering can change the item under a stationary pointer on their own.
+private final class PopupListHover {
+    private var moved = false
+    private var last: Vec2?
+
+    func record(_ point: PointerEvent) {
+        let position = Vec2(point.windowX, point.windowY)
+        if position != last { moved = true }
+        last = position
+    }
+
+    func scrolled() { moved = false }
+    func clear() { moved = false; last = nil }
+
+    func take() -> Bool {
+        defer { moved = false }
+        return moved
+    }
 }
 
 /// Anchored, virtualised popup listbox driven by an outside field or `Combobox`
@@ -247,7 +283,12 @@ public struct PopupList<State> {
     private var backdropBlurSigma: Float?
     private var surfaceFillColor: Color?
     private var modalWheelOutsideEnabled: Bool = false
-    private var onActiveHandler: ((inout State, Int) -> Void)?
+    private var allowsMultiple = false
+    private var onActiveHandler: ((inout State, Int, inout Tx) -> Void)?
+    private var onHoverHandler: ((inout State, Int?, inout Tx) -> Void)?
+    private var onOutsideHandler: ((inout State, PointerButton, PointerEvent, inout Tx) -> Void)?
+    private var boundaryKey: String?
+    private var nonBlocking = false
     private var onChooseHandler: ((inout State, String, inout Tx) -> Void)?
     private var onCloseHandler: ((inout State) -> Void)?
 
@@ -345,11 +386,58 @@ public struct PopupList<State> {
         return copy
     }
 
+    public func boundary(_ key: String) -> Self {
+        var copy = self
+        copy.boundaryKey = key.isEmpty ? nil : key
+        return copy
+    }
+
+    public func nonBlockingDismiss(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.nonBlocking = enabled
+        return copy
+    }
+
+    public func onOutsidePress(
+        _ action: @escaping (inout State, PointerButton, PointerEvent, inout Tx) -> Void
+    ) -> Self {
+        var copy = self
+        copy.onOutsideHandler = action
+        return copy
+    }
+
+    /// Numeric row identities avoid building offscreen items to ask for their IDs.
+    /// A choice always delivers the ID supplied by the materialized item.
+    public func fromCount(_ count: Int, _ row: @escaping (Int) -> PopupItem<State>) -> Self {
+        lazyRows(LazyPopupRows(
+            count: max(0, count), idAt: { String($0) }, disabledAt: { row($0).isDisabled },
+            itemAt: row, indexKeyed: true
+        ))
+    }
+
+    public func fromCountKeyed(
+        _ count: Int, id: @escaping (Int) -> String, _ row: @escaping (Int) -> PopupItem<State>
+    ) -> Self {
+        lazyRows(LazyPopupRows(
+            count: max(0, count), idAt: id, disabledAt: { row($0).isDisabled }, itemAt: row
+        ))
+    }
+
     public func items(_ items: [PopupItem<State>]) -> PopupList<State> {
         var copy = self
         copy.itemList = items
         copy.lazyRowsSource = nil
         return copy
+    }
+
+    @_disfavoredOverload
+    public func items(_ options: [ComboboxItem]) -> Self {
+        items(options.map(PopupItem<State>.init))
+    }
+
+    @_disfavoredOverload
+    public func item(_ option: ComboboxItem) -> Self {
+        item(PopupItem(option))
     }
 
     public func item(_ item: PopupItem<State>) -> PopupList<State> {
@@ -370,6 +458,13 @@ public struct PopupList<State> {
     public func animateFiltering(_ on: Bool) -> PopupList<State> {
         var copy = self
         copy.shouldAnimateFiltering = on
+        return copy
+    }
+
+    /// Active-descendant navigation stays independent from per-option selection.
+    public func multiselectable(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.allowsMultiple = enabled
         return copy
     }
 
@@ -404,8 +499,22 @@ public struct PopupList<State> {
     }
 
     public func onActive(_ f: @escaping (inout State, Int) -> Void) -> PopupList<State> {
+        onActiveTx { state, index, _ in f(&state, index) }
+    }
+
+    public func onActiveTx(_ f: @escaping (inout State, Int, inout Tx) -> Void) -> Self {
         var copy = self
         copy.onActiveHandler = f
+        return copy
+    }
+
+    public func onHoverChange(_ f: @escaping (inout State, Int?) -> Void) -> Self {
+        onHoverChangeTx { state, index, _ in f(&state, index) }
+    }
+
+    public func onHoverChangeTx(_ f: @escaping (inout State, Int?, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.onHoverHandler = f
         return copy
     }
 
@@ -457,38 +566,37 @@ public struct PopupList<State> {
 
         let viewportKey = "\(key)-viewport"
         let naturalVpH = min(Float(count) * rh, maxHeightValue)
-        let measuredVpH = cx?.layoutSize(viewportKey)?[1]
-        let renderVpH = (measuredVpH ?? 0) > 0 ? min(measuredVpH!, naturalVpH) : naturalVpH
-        let cxScrollY = cx?.scrollOffset(of: viewportKey).y ?? 0.0
-        let scrollY = preferTrackedScroll ? trackedScrollYValue : max(trackedScrollYValue, cxScrollY)
-        let overscan: Float = 265.0
-        let start = count == 0 ? 0 : max(0, Int(((scrollY - overscan) / rh).rounded(.down)))
-        let end = count == 0 ? 0 : min(count, Int(((scrollY + max(renderVpH, rh) + overscan) / rh).rounded(.up)))
-        let safeStart = min(start, end)
-        let beforeH = Float(safeStart) * rh
-        let afterH = Float(max(0, count - end)) * rh
-
-        var rows: El<State> = col().key("\(key)-rows").wFull().shrink(0.0)
+        // If the whole list fits in the initial buffer, mount it together.
+        // This also makes the last option addressable on the opening frame.
+        let overscan: Float = 265
+        let bufferedHeight = min(naturalVpH, overscan)
+        let fitsWindow = Float(count) * rh <= bufferedHeight + min(2 * bufferedHeight, overscan)
+        // The runtime tracks wheel, scrollbar and keyboard movement together.
+        // Only a caller explicitly supplying its own offset owns that window.
+        let virtual = !fitsWindow && !preferTrackedScroll && trackedScrollYValue == 0
+        let gate = PopupListHover()
+        let (activity, hover, choose) = (onActiveHandler, onHoverHandler, onChooseHandler)
+        let multiple = allowsMultiple
+        let rowPrefix = "\(key)-option-"
+        let rowKey: (Int) -> String = { rowPrefix + idAt($0) }
+        var rows: El<State> = col().key("\(key)-rows").traceKey("rows").wFull().shrink(0.0)
         if shouldAnimateFiltering {
             rows = rows.kitFilterKeys((0..<count).map(idAt))
             // The viewport springs to its new height while matches crossfade in their new row slots.
             rows = rows.animateLayout(.instant)
         }
-        let extraActiveBefore = validActive.flatMap { $0 < safeStart ? $0 : nil }
-        let extraActiveAfter = validActive.flatMap { $0 >= end ? $0 : nil }
-
         let weakColor = k.c.textWeak.a > 0 ? k.c.textWeak : k.c.textMuted
         func makeItemRow(_ i: Int) -> El<State> {
             let option = itemAt(i)
             let optID = option.id
             let isActive = validActive == i
             var itemRow: El<State> = row()
-                .key("\(key)-option-\(optID)")
+                .key(rowKey(i))
                 .role(.option)
                 .label(option.label)
                 .itemSelected(isActive)
                 .focusSelected(isActive)
-                .revealSelected(isActive)
+                .revealSelected(!virtual && isActive)
                 .positionInSet(i + 1, size: count)
                 .disabled(option.isDisabled)
                 .wFull()
@@ -500,6 +608,7 @@ public struct PopupList<State> {
                 .rounded(rowRadius)
                 .transition(Transition.opacity)
                 .bg(isActive ? k.c.hover : .transparent)
+            if multiple { itemRow = itemRow.checked(option.isSelected) }
             if shouldAnimateFiltering {
                 itemRow = itemRow.animate(k.motion.overlay).animateLayout(.instant)
             }
@@ -531,62 +640,94 @@ public struct PopupList<State> {
                 itemRow = itemRow.child(trail.a11yHidden())
             }
 
-            if option.isDisabled {
-                itemRow = k.disabledDim(itemRow, true).inert(true)
-            } else {
-                if let onActive = onActiveHandler {
-                    itemRow = itemRow.onHover { s, hovering, _ in
-                        if hovering { onActive(&s, i) }
-                    }
-                }
-                if let onChoose = onChooseHandler {
-                    itemRow = itemRow.onClick { s, tx in
-                        onChoose(&s, optID, &tx)
-                    }
-                    .focusable(false)
+            let disabled = option.isDisabled
+            if disabled {
+                itemRow = k.disabledDim(itemRow, true)
+            } else if !isActive {
+                itemRow = k.applyHoverMotion(itemRow.hover(k.c.hover))
+            }
+            if hover != nil || (!disabled && activity != nil) {
+                itemRow = itemRow.onHover { state, inside, tx in
+                    guard inside && gate.take() else { tx.liveOnly(); return }
+                    if !disabled { activity?(&state, i, &tx) }
+                    hover?(&state, disabled ? nil : i, &tx)
                 }
             }
+            itemRow = itemRow.focusable(false).preserveFocusOnPress()
+                .onPress { state, tx in
+                    if !disabled, let choose { choose(&state, optID, &tx) }
+                    else { tx.liveOnly() }
+                }
             if shouldAnimateFiltering {
                 itemRow = itemRow.arrivesWhole()
             }
             return itemRow
         }
 
-        if let activeIdx = extraActiveBefore {
-            let headH = Float(activeIdx) * rh
-            if headH > 0 {
-                rows = rows.child(el().key("\(key)-before-head").wFull().h(headH).shrink(0.0).kitVirtualSpacer())
-            }
-            rows = rows.child(makeItemRow(activeIdx))
-            let midH = Float(max(0, safeStart - activeIdx - 1)) * rh
-            if midH > 0 {
-                rows = rows.child(el().key("\(key)-before-tail").wFull().h(midH).shrink(0.0).kitVirtualSpacer())
-            }
-        } else if beforeH > 0 {
-            rows = rows.child(el().key("\(key)-before").wFull().h(beforeH).shrink(0.0).kitVirtualSpacer())
-        }
+        if fitsWindow {
+            for i in 0..<count { rows = rows.child(makeItemRow(i)) }
+        } else if virtual {
+            // The runtime mounts only the visual window. Providing the selected
+            // key allows a distant active item to be revealed before it is built.
+            rows = rows.virtualRows(count: count, estimatedRowHeight: rh,
+                    key: { _, i in rowKey(i) }, build: { _, i in makeItemRow(i) })
+                .virtualRowHeights { _, _ in rh }
+                .virtualOverscan(min(2, overscan / max(rh, naturalVpH)), 0.5)
+                .revealSelected()
+                .virtualSelectedRow(validActive.map(rowKey))
+            if lazyRowsSource?.indexKeyed == true { rows = rows.virtualRowsVersion(count) }
+        } else {
+            // Preserve Swift's explicit scroll-offset API for callers driving
+            // their own viewport, including animated filter transitions.
+            let measuredVpH = cx?.layoutSize(viewportKey)?[1]
+            let renderVpH = (measuredVpH ?? 0) > 0 ? min(measuredVpH!, naturalVpH) : naturalVpH
+            let cxScrollY = cx?.scrollOffset(of: viewportKey).y ?? 0.0
+            let scrollY = preferTrackedScroll ? trackedScrollYValue : max(trackedScrollYValue, cxScrollY)
+            let start = count == 0 ? 0 : max(0, Int(((scrollY - overscan) / rh).rounded(.down)))
+            let end = count == 0 ? 0 : min(count, Int(((scrollY + max(renderVpH, rh) + overscan) / rh).rounded(.up)))
+            let safeStart = min(start, end)
+            let beforeH = Float(safeStart) * rh
+            let afterH = Float(max(0, count - end)) * rh
 
-        for i in safeStart..<end {
-            rows = rows.child(makeItemRow(i))
-        }
+            let extraActiveBefore = validActive.flatMap { $0 < safeStart ? $0 : nil }
+            let extraActiveAfter = validActive.flatMap { $0 >= end ? $0 : nil }
 
-        if let activeIdx = extraActiveAfter {
-            let midH = Float(max(0, activeIdx - end)) * rh
-            if midH > 0 {
-                rows = rows.child(el().key("\(key)-after-head").wFull().h(midH).shrink(0.0).kitVirtualSpacer())
+            if let activeIdx = extraActiveBefore {
+                let headH = Float(activeIdx) * rh
+                if headH > 0 {
+                    rows = rows.child(el().key("\(key)-before-head").wFull().h(headH).shrink(0.0).kitVirtualSpacer())
+                }
+                rows = rows.child(makeItemRow(activeIdx))
+                let midH = Float(max(0, safeStart - activeIdx - 1)) * rh
+                if midH > 0 {
+                    rows = rows.child(el().key("\(key)-before-tail").wFull().h(midH).shrink(0.0).kitVirtualSpacer())
+                }
+            } else if beforeH > 0 {
+                rows = rows.child(el().key("\(key)-before").wFull().h(beforeH).shrink(0.0).kitVirtualSpacer())
             }
-            rows = rows.child(makeItemRow(activeIdx))
-            let tailH = Float(max(0, count - activeIdx - 1)) * rh
-            if tailH > 0 {
-                rows = rows.child(el().key("\(key)-after-tail").wFull().h(tailH).shrink(0.0).kitVirtualSpacer())
+
+            for i in safeStart..<end {
+                rows = rows.child(makeItemRow(i))
             }
-        } else if afterH > 0 {
-            rows = rows.child(el().key("\(key)-after").wFull().h(afterH).shrink(0.0).kitVirtualSpacer())
+
+            if let activeIdx = extraActiveAfter {
+                let midH = Float(max(0, activeIdx - end)) * rh
+                if midH > 0 {
+                    rows = rows.child(el().key("\(key)-after-head").wFull().h(midH).shrink(0.0).kitVirtualSpacer())
+                }
+                rows = rows.child(makeItemRow(activeIdx))
+                let tailH = Float(max(0, count - activeIdx - 1)) * rh
+                if tailH > 0 {
+                    rows = rows.child(el().key("\(key)-after-tail").wFull().h(tailH).shrink(0.0).kitVirtualSpacer())
+                }
+            } else if afterH > 0 {
+                rows = rows.child(el().key("\(key)-after").wFull().h(afterH).shrink(0.0).kitVirtualSpacer())
+            }
         }
 
         let isEmpty = count == 0
         var viewport: El<State> = col()
-            .key(viewportKey)
+            .key(viewportKey).traceKey("viewport")
             .role(.listbox)
             .wFull()
             .shrink(1.0)
@@ -595,12 +736,25 @@ public struct PopupList<State> {
             .scrollEdgeFade(16.0)
             .scrollMargin(16.0)
             .child(rows)
+        if multiple { viewport = viewport.multiselectable(true) }
         viewport = viewport.h(naturalVpH).minH(isEmpty ? 0.0 : rh)
         if shouldAnimateFiltering {
             viewport = viewport.animateLayout(MotionTokens.REFLOW)
         }
         if let a11yLabel {
             viewport = viewport.label(a11yLabel)
+        }
+
+        if activity != nil || hover != nil {
+            viewport = viewport.onPointerMoveAny { (pointer: PointerEvent, tx: inout Tx) in
+                gate.record(pointer)
+                tx.liveOnly()
+            }.chainScrollOffset { _ in gate.scrolled() }
+            .onHoverChange { state, inside, tx in
+                guard !inside else { tx.liveOnly(); return }
+                gate.clear()
+                if let hover { hover(&state, nil, &tx) } else { tx.liveOnly() }
+            }
         }
 
         var emptyEl: El<State> = row()
@@ -616,7 +770,7 @@ public struct PopupList<State> {
         }
 
         var scrollWrapped = viewport
-            .scrollBarStyled(.fromKit(k).key(PopoverAnchor.scrollAreaKey(key)), viewportKey: viewportKey)
+            .popupScrollBar(k, area: PopoverAnchor.scrollAreaKey(key))
             .wFull()
             .shrink(1.0)
             .minH(0.0)
@@ -642,7 +796,7 @@ public struct PopupList<State> {
 
     public func build(kit k: Kit, layer: inout [El<State>], cx: Cx<State>? = nil) {
         guard isOpen else { return }
-        if let close = onCloseHandler {
+        if !nonBlocking, let close = onCloseHandler {
             var scrimEl = PopoverAnchor.scrim(key: "\(key)-scrim", onClose: close)
             if modalWheelOutsideEnabled {
                 scrimEl = scrimEl
@@ -661,7 +815,21 @@ public struct PopupList<State> {
             .w(widthValue)
             .p(paddingValue)
             .preserveFocusOnPress(true)
-            .child(list)
+            .focusable(false)
+            .onPress(TxHandler.any { $0.liveOnly() })
+        if nonBlocking && (onOutsideHandler != nil || onCloseHandler != nil) {
+            let (outside, close) = (onOutsideHandler, onCloseHandler)
+            let observer: El<State> = el().key("dismiss-observer")
+                .pin(top: 0, right: 0, bottom: 0, left: 0)
+                .a11yHidden()
+                .onAnyPress { state, button, p, tx in
+                    guard p.x < 0 || p.y < 0 || p.x > p.w || p.y > p.h else { tx.liveOnly(); return }
+                    outside?(&state, button, p, &tx)
+                    close?(&state)
+                }
+            content = content.child(observer)
+        }
+        content = content.child(list)
         if !shouldAnimateFiltering {
             content = content.animate(k.motion.overlay).instantChanges()
         }
@@ -682,6 +850,7 @@ public struct PopupList<State> {
             instant: !shouldAnimateFiltering,
             animateLayout: shouldAnimateFiltering
         ).z(61)
+        if let boundaryKey { anchoredOverlay = anchoredOverlay.anchoredIn(boundaryKey) }
         if shouldAnimateFiltering {
             anchoredOverlay = anchoredOverlay.animateLayout(MotionTokens.REFLOW)
         }

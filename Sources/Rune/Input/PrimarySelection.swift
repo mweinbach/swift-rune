@@ -68,7 +68,7 @@ extension Runtime {
     /// A key of what's selected, without building unbuilt virtual rows: a field's path and selected
     /// range, or selectable text's ends (`primary_selection_key`). `nil` when empty or secret.
     internal func primarySelectionKey() -> Int? {
-        if let path = focusedPath, let el = focusedInputElement(at: path), let lens = el.handlers.editLens {
+        if let path = focusedPath, let el = focusedInputElement(at: path), let lens = el.handlers.activeEditLens(in: state) {
             if el.isSecure || primaryFocusSecure() { return nil }
             let edit = lens.get(state)
             if edit.isSecure { return nil }
@@ -90,16 +90,24 @@ extension Runtime {
         hasher.combine(s.focus)
         hasher.combine(s.far?.path)
         hasher.combine(s.betweenHash)
+        hasher.combine(documentSelection(pieces: false)?.provider?.revision)
         return hasher.finalize()
     }
 
     /// What's selected, as the primary selection gives it (`primary_selection_text`).
     internal func primarySelectionText() -> String? {
-        if let path = focusedPath, let el = focusedInputElement(at: path), let lens = el.handlers.editLens {
+        if let path = focusedPath, let el = focusedInputElement(at: path), let lens = el.handlers.activeEditLens(in: state) {
             guard !el.isSecure, !primaryFocusSecure() else { return nil }
             let edit = lens.get(state)
             guard !edit.isSecure else { return nil }
-            let text = edit.selectedText
+            let text = el._cold?.pillCopyTextLookup.map { edit.selectedWithPills($0) } ?? edit.selectedText
+            return text.isEmpty ? nil : text
+        }
+        return primarySelectableText()
+    }
+
+    private func primarySelectableText() -> String? {
+        if let document = documentSelection(pieces: false), let text = document.provider?.read(document.range) {
             return text.isEmpty ? nil : text
         }
         guard let text = selectedText(), !text.isEmpty else { return nil }
@@ -111,7 +119,7 @@ extension Runtime {
     /// building rows until `servePrimary()`.
     private func primaryOffer() -> (key: Int, offer: PrimarySelection.Offer)? {
         let hasFocusedInput = focusedPath.flatMap { focusedInputElement(at: $0) } != nil
-        if !hasFocusedInput && selectionSpansUnmounted() {
+        if !hasFocusedInput && (selectionSpansUnmounted() || documentSelection(pieces: false)?.provider != nil) {
             guard let key = primarySelectionKey() else { return nil }
             return (key, .selection)
         }
@@ -163,9 +171,9 @@ extension Runtime {
         case .text(let t):
             text = t
         case .selection:
-            text = selectedText()
+            text = primarySelectableText()
         case .app(let provider):
-            text = provider(state)
+            text = withTurnRead(provider)
         }
         let resolved = text ?? ""
         clipboardRouting.primary.served = resolved
@@ -173,16 +181,17 @@ extension Runtime {
     }
 
     internal func primaryPasteDown(at point: Vec2, now: Double) -> Bool {
-        guard let path = primaryTargetPath(at: point), let idx = nodeByPath[path], !subtreeExiting(idx),
-              hoverAllowed(idx) else { return false }
+        guard let target = primaryTargetPath(at: point), let i = nodeByPath[target],
+              let idx = textboxInput(i), !subtreeExiting(idx), hoverAllowed(idx) else { return false }
         let node = flatNodes[idx]
-        guard node.el.hasEditAccess, !node.el.isSecure, let lens = node.el.handlers.editLens,
+        let path = node.path
+        guard node.el.hasEditAccess, !node.el.isSecure, let lens = node.el.handlers.activeEditLens(in: state),
               !lens.get(state).isSecure else { return false }
         setFocus(path: path, keyboard: false, at: now)
         var edit = lens.get(state)
         let hit = textCaretHit(node: node, windowPos: point, edit: edit)
         edit.setCursor(hit, extendSelection: false)
-        lens.set(&state, edit)
+        writeEdit(edit, through: lens, source: node.index)
         clipboardRouting.primary.paste = path
         dirtyCommit(at: now, why: CommitWhy.input)
         return true

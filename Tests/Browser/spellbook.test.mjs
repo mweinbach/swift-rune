@@ -92,6 +92,8 @@ test('Rune prose ranges use the pinned Unicode boundaries and survive subsequent
 });
 
 test('the page shares one lazy fetch and can retry a failed engine request', async () => {
+    // Start a new page's module cache even when Node runs all hosts in one process.
+    const { loadSpellbook } = await import('../../Sources/Rune/Resources/Web/rune-spellbook.mjs?retry-test');
     const binary = await readFile(url);
     let attempts = 0;
     const original = globalThis.fetch;
@@ -107,4 +109,53 @@ test('the page shares one lazy fetch and can retry a failed engine request', asy
     } finally {
         globalThis.fetch = original;
     }
+});
+
+test('spelling guest requires a Wasm header, bounded bytes, the dictionary ABI and no imports', async t => {
+    const { validateSpellHeader, validateSpellModule, loadSpellbookURL } =
+        await import('../../Sources/Rune/Resources/Web/rune-spellbook.mjs');
+    const binary = await readFile(url);
+    assert.equal(validateSpellHeader(binary), true);
+    assert.equal(validateSpellHeader(binary.subarray(0, 7)), false);
+    assert.equal(validateSpellHeader(Uint8Array.from([1, 97, 115, 109, 1, 0, 0, 0])), false);
+    const oversized = new Uint8Array(4 * 1024 * 1024 + 1);
+    oversized.set(binary);
+    assert.equal(validateSpellHeader(oversized), false);
+    assert.equal(validateSpellModule(await WebAssembly.compile(binary)), true);
+    assert.equal(validateSpellModule(await WebAssembly.compile(binary.subarray(0, 8))), false);
+    t.mock.method(globalThis, 'fetch', async () => new Response(oversized));
+    await assert.rejects(loadSpellbookURL(url), /Oversized/);
+});
+
+test('spelling suggestions reject malformed lengths, excessive counts and invalid UTF-8', async () => {
+    const { decodeSpellSuggestions: decode } = await import('../../Sources/Rune/Resources/Web/rune-spellbook.mjs');
+    const wire = Uint8Array.of(1, 0, 0, 0, 2, 0, 0, 0, 0xc3, 0xa9);
+    assert.deepEqual(decode(wire), ['é']);
+    assert.deepEqual(decode(new Uint8Array()), []);
+    for (const bytes of [wire.subarray(0, 9), Uint8Array.of(65, 0, 0, 0),
+        Uint8Array.of(1, 0, 0, 0, 1, 1, 0, 0), Uint8Array.of(...wire, 0),
+        Uint8Array.of(1, 0, 0, 0, 1, 0, 0, 0, 255), new Uint8Array(32769)]) {
+        assert.throws(() => decode(bytes));
+    }
+});
+
+test('the default guest can use a standalone SwiftPM Web directory on a missing asset', async t => {
+    const { loadSpellbook } = await import('../../Sources/Rune/Resources/Web/rune-spellbook.mjs?swiftpm');
+    const requests = [];
+    let status = 503;
+    t.mock.method(globalThis, 'fetch', async asset => {
+        requests.push(asset.pathname.split('/').pop());
+        if (asset.href === url.href) return new Response(await readFile(url));
+        return new Response(null, {status});
+    });
+    await assert.rejects(loadSpellbook(), /HTTP 503/);
+    assert.deepEqual(requests, ['spell.wasm']);
+    requests.length = 0;
+    status = 404;
+    const [first, second] = await Promise.all([loadSpellbook(), loadSpellbook()]);
+    assert.equal(first, second);
+    assert.deepEqual(requests, ['spell.wasm', 'rune-spellbook.wasm']);
+    const local = first.dictionary(rules, words);
+    assert.equal(local.check('cafés'), true);
+    local.free();
 });

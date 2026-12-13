@@ -10,16 +10,9 @@ import RuneMotion
 // `drag_mods` and `drag_operations` populated) and `false` once when it leaves or drops (after
 // element hover-end and drop/reject callbacks, with those cleared), never duplicated.
 //
-// Swift dispatches a host's file step when it arrives rather than queueing it for the frame
-// (see `Platform/FileStepHold.swift`). Every path a desktop drag takes — headless
-// `dragFiles` / `dropFiles` / `dragFilesLeave`, hosts through `fileDrop(_:at:)`, replays of
-// held steps, `releaseFiles` — goes through `draggedFiles`, so the session follows its
-// transitions (`fileDragPayloadDidChange`): `nil` → files is the enter, which notifies the hook
-// at once, ahead of the hover the same step runs; files → `nil` is the leave or drop, whose
-// `false` waits for the end of the step's frame (`flushFileDragSession`), after the hover end
-// and drop callbacks it ran, as upstream's `notify_file_drag_leave` runs after them in the same
-// queued step. Cross-target handle drags (`El.onDropFileHandles`, bf28c3b5a) take the same
-// session through `DropHandles.swift`.
+// Swift delivers host steps immediately unless the window is covered or the live tree
+// needs rebuilding. All payloads share one queue, one identifier and one hover session,
+// preserving order across changes in data format and window visibility.
 
 /// Monotonic identifier for a single file-drag session over a window (`rune::FileDragId`).
 ///
@@ -79,6 +72,14 @@ extension Tx {
 internal struct FileDragMeta: Sendable, Equatable {
     var mods: Mods = .none
     var allowed: DragOperations = .copy
+    var selected: DragOperation?
+
+    func reportedOperation(_ feedback: DropFeedback) -> DragOperation? {
+        let accepted = feedback.acceptedOperations
+        guard !accepted.isEmpty else { return nil }
+        if let selected, accepted.contains(selected) { return selected }
+        return feedback.resolvedOperation(mods)
+    }
 
     /// `DragMeta::copy_default`.
     static let copyDefault = FileDragMeta()
@@ -91,22 +92,44 @@ internal enum FileDragPayload: Sendable, Equatable {
     /// Web / handle drag whose file names are hidden by the browser until the drop.
     /// `El.onDropFileHandles` targets optimistically accept during hover and filter on drop.
     case opaqueHandles
+    /// A plain text drag. Its contents arrive at drop time only.
+    case text
+    /// Prefer the file representation whenever the hit chain has a matching file target.
+    case pathsAndText([URL])
 
     var isEmpty: Bool {
-        switch self {
-        case .paths(let paths): return paths.isEmpty
-        case .opaqueHandles: return false
-        }
+        if case .paths(let paths) = self { return paths.isEmpty }
+        return false
     }
+
+    var isFileDrag: Bool { self == .opaqueHandles || !txPaths.isEmpty }
 
     var txPaths: [URL] {
         switch self {
-        case .paths(let paths): return paths
-        case .opaqueHandles: return []
+        case .paths(let paths), .pathsAndText(let paths): return paths
+        case .opaqueHandles, .text: return []
         }
     }
 
-    var isOpaque: Bool { self == .opaqueHandles }
+    var isOpaque: Bool { self == .opaqueHandles || self == .text }
+}
+
+/// The contents of an external drop. Keeping separate hover and drop payloads ensures
+/// that neither filenames nor text need to be read before the user confirms the drop.
+internal enum ExternalDropContent {
+    case paths([URL])
+    case handles([RuneFileHandle])
+    case text(String)
+    case pathsAndText([URL], String)
+
+    var payload: FileDragPayload {
+        switch self {
+        case .paths(let paths): return .paths(paths)
+        case .handles: return .opaqueHandles
+        case .text: return .text
+        case .pathsAndText(let paths, _): return .pathsAndText(paths)
+        }
+    }
 }
 
 /// Per-window file drag session (`runtime/input/drop.rs` `FileDrag`'s `next_id`,
@@ -118,27 +141,23 @@ internal struct FileDragSessionState<State> {
     var onFileDrag: ((inout State, Bool, inout Tx) -> Void)? = nil
     /// The id of the drag over the window (`Over::id`).
     var overId: FileDragId? = nil
-    /// The id of the drag whose leave or drop ran this frame, kept for the callbacks the step
-    /// still runs after `draggedFiles` clears (`FileEvent::Drop { id, .. }`).
-    var endingId: FileDragId? = nil
     /// Drag id for which `onFileDrag(true)` ran and `false` has not yet run (`notified_id`).
     var notifiedId: FileDragId? = nil
-    /// The leave of `notifiedId` waits for the end of the step's frame.
-    var leavePending: Bool = false
     /// What the drag over the window carries (`Over::payload`), for handle drags.
     var payload: FileDragPayload? = nil
     /// Modifier keys and source-allowed operations of the drag (`Over::meta`).
     var meta: FileDragMeta = .copyDefault
     /// Whether the most recent file drop was claimed by a Rune drop target (`last_drop_claimed`).
     var lastDropClaimed: Bool = false
-    /// Handle steps arriving while file steps wait for a build (`hold.rs`'s `DropHandles`).
-    var heldHandleSteps: [HeldHandleStep] = []
-    /// `Over::tx_op_override` of an opaque handle hover: the target path and the operation its
-    /// hover callback set, for a drop on the same target.
-    var hoverOperationOverride: (path: String, operation: DragOperation?)? = nil
-    /// An opaque handle drag left through `dragFilesLeave`: its observers within hear `false` at
-    /// the end of the frame, after the target's hover end.
-    var withinEndPending: Bool = false
+    /// Feedback and overrides belong to the current target and are cleared on retarget.
+    var feedback: DropFeedback?
+    var feedbackPoint: Vec2?
+    var feedbackMeta: FileDragMeta?
+    var feedbackCommit: UInt64?
+    var hoverOperationOverride: DragOperation??
+    var hoverDescriptionOverride: DropDescription??
+    var pendingAskId: FileDragId?
+    var pendingDropFinishes: [(FileDragId, DragOperation?)] = []
 
     /// `FileDrag::alloc_id`.
     mutating func allocId() -> FileDragId {
@@ -155,12 +174,6 @@ internal struct FileDragSessionState<State> {
         overId = id
         return id
     }
-}
-
-/// A handle drag step held for the frame's build.
-internal enum HeldHandleStep {
-    case drag(point: Vec2?, meta: FileDragMeta, at: Double)
-    case drop(handles: [RuneFileHandle], point: Vec2?, meta: FileDragMeta, operation: DragOperation?, at: Double)
 }
 
 extension Runtime {
@@ -181,17 +194,35 @@ extension Runtime {
     /// The `FileDragId` of the file drag over the window, if any.
     public var fileDragId: FileDragId? { fileDragSession.overId }
 
-    /// The id a file-drag element callback runs under (`set_tx_drag(tx, Some(id), ..)`): the drag
-    /// over the window, or the one whose leave or drop this step runs.
-    internal var fileDragTxId: FileDragId? { fileDragSession.overId ?? fileDragSession.endingId }
+    /// The destination's feedback for an active drag. Nil means no drag is active.
+    public var dropFeedback: DropFeedback? { fileDragSession.feedback }
 
-    /// The id a drop runs under: the drag over the window, the one this step ended, or a fresh
-    /// one for a drop that arrives without an enter (`drop_files_with`'s `alloc_id`).
-    internal func fileDragIdForDrop() -> FileDragId {
-        if let id = fileDragTxId { return id }
-        let id = fileDragSession.allocId()
-        fileDragSession.endingId = id
-        return id
+    /// A text-only drag has no path or handle representation.
+    public var draggingText: Bool { fileDragSession.payload == .text }
+
+    /// An Ask drop stays pending until the application resolves that drag or a new drop
+    /// supersedes it. Hosts drain completed actions after applying the frame's transactions.
+    internal func hasPendingDropFinish() -> Bool {
+        fileDragSession.pendingAskId != nil || !fileDragSession.pendingDropFinishes.isEmpty
+    }
+
+    internal func takeDropFinishes() -> [(FileDragId, DragOperation?)] {
+        defer { fileDragSession.pendingDropFinishes.removeAll() }
+        return fileDragSession.pendingDropFinishes
+    }
+
+    internal func cancelPendingAsk() {
+        if let id = fileDragSession.pendingAskId {
+            fileDragSession.pendingAskId = nil
+            fileDragSession.pendingDropFinishes.append((id, nil))
+        }
+    }
+
+    internal func latchDropFinishes(_ tx: Tx) {
+        for (id, action) in tx.dropFinishes where fileDragSession.pendingAskId == id {
+            fileDragSession.pendingAskId = nil
+            fileDragSession.pendingDropFinishes.append((id, action))
+        }
     }
 
     /// Whether any element or the window hook takes file drags (`RuntimeCore::has_drop_targets`):
@@ -201,13 +232,29 @@ extension Runtime {
         if fileDragSession.onFileDrag != nil { return true }
         for i in flatNodes.indices {
             let node = flatNodes[i]
-            guard !node.effectiveInert, !subtreeExiting(i) else { continue }
+            guard hoverAllowed(node), !subtreeExiting(i) else { continue }
             let handles = node.el.handlers.dropFileHandles
             if handles?.takesHandleDrop == true || handles?.onDropRejectedFileHandles != nil { return true }
+            if node.el.hasEditLens && canDropTextIntoInput(i) { return true }
             guard let drop = node.el.handlers.drop else { continue }
-            if drop.onDropFiles != nil || drop.claimsRejects || drop.onDropHoverWithin != nil || drop.onDropMoveWithin != nil {
+            if drop.onDropFiles != nil || drop.onDropText != nil || drop.claimsRejects || drop.onDropHoverWithin != nil || drop.onDropMoveWithin != nil {
                 return true
             }
+        }
+        return false
+    }
+
+    /// A source-only window also needs a Wayland data device. Ignore
+    /// handlers that cannot currently be reached because of a modal or exit.
+    internal func hasDragOut() -> Bool {
+        guard osDragSupported else { return false }
+        for i in flatNodes.indices {
+            let node = flatNodes[i]
+            let editableSource = node.el.hasEditLens && node.el._cold?.dragSelectionEnabled != false
+                && !node.el.isSecure && !node.el.inheritsSecureText && !isNodeDisabled(i)
+                && node.el.handlers.activeEditLens(in: state)?.get(state).isSecure == false
+            guard editableSource || node.el.handlers.dragOut != nil || node.el.attachedDragOutItem != nil else { continue }
+            if hoverAllowed(node), !subtreeExiting(i) { return true }
         }
         return false
     }
@@ -222,27 +269,37 @@ extension Runtime {
 
     // MARK: Desktop path drags with modifier keys and allowed operations
 
-    /// `drag_files_with`: `urls` dragged at `point`, with the drag's modifier keys and the
-    /// operations its source allows.
     public func dragFiles(_ urls: [URL], at point: Vec2?, mods: Mods, allowed: DragOperations, at now: Double = 0.0) {
-        setFileDragMeta(FileDragMeta(mods: mods, allowed: allowed), paths: urls)
-        dragFiles(urls, at: point, at: now)
+        dragPayload(.paths(urls), at: point, meta: FileDragMeta(mods: mods, allowed: allowed), at: now)
     }
 
-    /// `drag_files_to_with`: the drag moved to `point` (or its modifier keys / allowed operations
-    /// changed). An opaque handle drag (`dragFileHandles`) hovers again at `point`.
     @discardableResult
     public func dragFilesTo(_ point: Vec2, mods: Mods, allowed: DragOperations, at now: Double = 0.0) -> Bool {
-        if fileDragSession.payload == .opaqueHandles {
-            return dragHandlePayload(at: point, meta: FileDragMeta(mods: mods, allowed: allowed), at: now)
-        }
-        guard let urls = draggedFiles else { return false }
-        setFileDragMeta(FileDragMeta(mods: mods, allowed: allowed), paths: urls)
-        return dragFilesTo(point, at: now)
+        dragFilesTo(Optional(point), mods: mods, allowed: allowed, at: now)
     }
 
-    /// `drop_files_with`: `urls` dropped at `point`, with modifier keys, source-allowed
-    /// operations, and the operation the host committed (when it says).
+    /// Update the location and available operations while retaining the
+    /// source's selected operation. A missing point pauses target feedback.
+    @discardableResult
+    public func dragFilesTo(_ point: Vec2?, mods: Mods, allowed: DragOperations, at now: Double = 0.0) -> Bool {
+        let meta = FileDragMeta(mods: mods, allowed: allowed, selected: pendingOrActiveDragMeta?.selected)
+        return dragPayloadTo(point, meta: meta, at: now)
+    }
+
+    /// An enter deferred until the next layout has priority over the previous
+    /// session. A plain position update inherits its preceding metadata.
+    internal var pendingOrActiveDragMeta: FileDragMeta? {
+        for (step, _) in pendingHiddenDrops.reversed() {
+            switch step {
+            case .hover(_, _, let meta, _): return meta
+            case .dragTo(_, let meta, _):
+                if let meta { return meta }
+            case .leave, .drop: return nil
+            }
+        }
+        return fileDragSession.payload == nil ? nil : fileDragSession.meta
+    }
+
     @discardableResult
     public func dropFiles(
         _ urls: [URL],
@@ -252,13 +309,16 @@ extension Runtime {
         operation: DragOperation?,
         at now: Double = 0.0
     ) -> Bool {
-        setFileDragMeta(FileDragMeta(mods: mods, allowed: allowed), paths: urls)
-        sync2921.activeDropOperation = operation
-        defer {
-            sync2921.activeDropOperation = nil
-            if draggedFiles == nil { resetFileDragMeta() }
-        }
-        return dropFiles(urls, at: point, at: now)
+        dropPayload(.paths(urls), at: point, meta: FileDragMeta(mods: mods, allowed: allowed, selected: operation), at: now)
+    }
+
+    /// Update only modifiers, preserving the host's selected operation, position and payload.
+    @discardableResult
+    internal func updateDragMods(_ mods: Mods, at now: Double) -> Bool {
+        var meta = fileDragSession.meta
+        guard let payload = fileDragSession.payload, meta.mods != mods else { return false }
+        meta.mods = mods
+        return dragPayload(payload, at: draggedFilesPoint, meta: meta, at: now)
     }
 
     internal func setFileDragMeta(_ meta: FileDragMeta, paths: [URL]) {
@@ -277,48 +337,24 @@ extension Runtime {
 
     // MARK: Session transitions
 
-    /// `draggedFiles` changed from `old`: a desktop drag entered (`nil` → files), left or dropped
-    /// (files → `nil`), or a step cleared it with no desktop drag (`nil` → `nil`), which ends an
-    /// opaque handle drag the same way.
-    internal func fileDragPayloadDidChange(from old: [URL]?) {
-        switch (old, draggedFiles) {
-        case (nil, let urls?):
-            let id = fileDragSession.currentOrAllocId()
-            fileDragSession.payload = .paths(urls)
-            fileDragSession.endingId = nil
-            notifyFileDragEnter(id: id, payload: .paths(urls), meta: fileDragSession.meta, at: currentTime)
-        case (_?, let urls?):
-            fileDragSession.payload = .paths(urls)
-        case (_?, nil):
-            endFileDragSession()
-        case (nil, nil):
-            // A leave or drop step with no desktop drag over the window: it ends an opaque
-            // handle drag, and a drop still starts a fresh claim.
-            if fileDragSession.payload == .opaqueHandles {
-                fileDragSession.withinEndPending = true
-                fileDragSession.hoverOperationOverride = nil
-                endFileDragSession()
-            } else {
-                fileDragSession.lastDropClaimed = false
-            }
-        }
-    }
-
-    /// The drag over the window left or dropped: its id stays readable for the rest of the step,
-    /// and `onFileDrag(false)` waits for the end of the frame.
     internal func endFileDragSession() {
-        if let id = fileDragSession.overId { fileDragSession.endingId = id }
+        setExternalTextCaret(nil)
         fileDragSession.overId = nil
         fileDragSession.payload = nil
-        fileDragSession.lastDropClaimed = false
-        fileDragSession.leavePending = fileDragSession.notifiedId != nil
+        fileDragSession.feedback = nil
+        fileDragSession.hoverOperationOverride = nil
+        fileDragSession.hoverDescriptionOverride = nil
+        draggedFilesPoint = nil
+        pendingDropHoverChanged = false
+        sync2921.activeDropOperation = nil
+        resetFileDragMeta()
     }
 
     /// `notify_file_drag_enter`.
     @discardableResult
     internal func notifyFileDragEnter(id: FileDragId, payload: FileDragPayload, meta: FileDragMeta, at now: Double) -> Bool {
+        guard payload.isFileDrag else { return notifyFileDragLeave(at: now) }
         if fileDragSession.notifiedId == id { return false }
-        fileDragSession.leavePending = false
         var ran = false
         let previous = fileDragSession.notifiedId
         fileDragSession.notifiedId = id
@@ -338,7 +374,6 @@ extension Runtime {
     /// `notify_file_drag_leave`.
     @discardableResult
     internal func notifyFileDragLeave(at now: Double) -> Bool {
-        fileDragSession.leavePending = false
         guard fileDragSession.notifiedId != nil else { return false }
         fileDragSession.notifiedId = nil
         guard let hook = fileDragSession.onFileDrag else { return false }
@@ -359,7 +394,7 @@ extension Runtime {
         } else {
             tx.clearFileDragContext()
         }
-        hook(&state, active, &tx)
+        invokeInputHandler(&tx) { state, tx in hook(&state, active, &tx) }
         applyTx(tx, at: now)
         if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
     }
@@ -369,32 +404,4 @@ extension Runtime {
         flightRecorder.record(kind: event, at: currentTime)
     }
 
-    /// End of a frame's input: replays handle steps that waited for its build, then runs the
-    /// `onFileDrag(false)` of a drag whose leave or drop ran (`notify_file_drag_leave` after the
-    /// step's hover end and drop callbacks).
-    internal func flushFileDragSession(at now: Double) {
-        if !fileDragSession.heldHandleSteps.isEmpty, liveVisible, pendingHiddenDrops.isEmpty, !fileStepTreeStale {
-            let steps = fileDragSession.heldHandleSteps
-            fileDragSession.heldHandleSteps.removeAll()
-            for step in steps {
-                switch step {
-                case .drag(let point, let meta, let t):
-                    _ = performDragHandlePayload(at: point, meta: meta, at: t)
-                case .drop(let handles, let point, let meta, let operation, let t):
-                    performDropFileHandles(handles, at: point, meta: meta, operation: operation, at: t)
-                }
-            }
-        }
-        if fileDragSession.withinEndPending {
-            fileDragSession.withinEndPending = false
-            if fileDragSession.overId == nil { endOpaqueHandleHoverWithin(at: now) }
-        }
-        if fileDragSession.leavePending, fileDragSession.overId == nil {
-            notifyFileDragLeave(at: now)
-        }
-        if fileDragSession.overId == nil {
-            fileDragSession.endingId = nil
-            if draggedFiles == nil, fileDragSession.payload == nil { fileDragSession.meta = .copyDefault }
-        }
-    }
 }

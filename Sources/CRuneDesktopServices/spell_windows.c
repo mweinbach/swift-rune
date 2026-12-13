@@ -5,6 +5,7 @@
 #include <objbase.h>
 #include <spellcheck.h>
 #include <stdlib.h>
+#include <string.h>
 #include "RuneDesktopSpell.h"
 
 /* The SDK declares these spellcheck.idl IDs but does not export them in uuid.lib. */
@@ -35,6 +36,82 @@ static wchar_t *to_wide(const char *utf8, int *count) {
     }
     if (count) *count = n - 1;
     return wide;
+}
+
+/* Windows 10 1903 and later export these stable C interfaces. Keeping
+   the module loaded makes the function table valid across worker threads. */
+typedef struct {
+    void *(__cdecl *names)(const char *, const int32_t *, int32_t, int32_t *);
+    int32_t (__cdecl *name)(const void *, const char *, wchar_t *, int32_t, int32_t *);
+    void (__cdecl *close_names)(void *);
+    void *(__cdecl *open_collator)(const char *, int32_t *);
+    int32_t (__cdecl *compare)(const void *, const uint16_t *, int32_t, const uint16_t *, int32_t);
+    void (__cdecl *close_collator)(void *);
+} SpellIcu;
+
+static INIT_ONCE icu_once = INIT_ONCE_STATIC_INIT;
+static SpellIcu icu;
+static BOOL CALLBACK load_icu(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once; (void)parameter; (void)context;
+    HMODULE dll = LoadLibraryExW(L"icu.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return TRUE;
+#define RESOLVE(field, symbol) do { \
+    FARPROC fn = GetProcAddress(dll, symbol); \
+    memcpy(&icu.field, &fn, sizeof(fn)); \
+} while (0)
+    RESOLVE(names, "uldn_openForContext");
+    RESOLVE(name, "uldn_localeDisplayName");
+    RESOLVE(close_names, "uldn_close");
+    RESOLVE(open_collator, "ucol_open");
+    RESOLVE(compare, "ucol_strcoll");
+    RESOLVE(close_collator, "ucol_close");
+#undef RESOLVE
+    return TRUE;
+}
+
+int rune_spell_display_name(const char *tag, const char *locale, void *context, RuneSpellString emit) {
+    if (!tag || !locale || !emit) return 0;
+    InitOnceExecuteOnce(&icu_once, load_icu, NULL, NULL);
+    if (!icu.names || !icu.name || !icu.close_names) return 0;
+    /* UDISPCTX_DIALECT_NAMES, LENGTH_FULL, NO_SUBSTITUTE */
+    const int32_t options[] = {1, 0x200, 0x301};
+    int32_t status = 0;
+    void *names = icu.names(locale, options, 3, &status);
+    if (!names) return 0;
+    wchar_t wide[1024];
+    int32_t count = status <= 0 ? icu.name(names, tag, wide, 1024, &status) : 0;
+    icu.close_names(names);
+    if (status > 0 || count <= 0 || count >= 1024) return 0;
+    char value[4096];
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, count,
+                                value, (int)sizeof(value) - 1, NULL, NULL);
+    if (n <= 0) return 0;
+    value[n] = 0;
+    emit(context, value);
+    return 1;
+}
+
+void *rune_spell_open_collator(const char *locale) {
+    if (!locale) return NULL;
+    InitOnceExecuteOnce(&icu_once, load_icu, NULL, NULL);
+    if (!icu.open_collator || !icu.close_collator || !icu.compare) return NULL;
+    int32_t status = 0;
+    void *collator = icu.open_collator(locale, &status);
+    if (status > 0 && collator) {
+        icu.close_collator(collator);
+        return NULL;
+    }
+    return collator;
+}
+
+int rune_spell_compare(const void *collator, const uint16_t *a, int32_t alen, const uint16_t *b, int32_t blen) {
+    const uint16_t empty = 0;
+    if (!collator || alen < 0 || blen < 0 || (!a && alen) || (!b && blen)) return 0;
+    return icu.compare(collator, a ? a : &empty, alen, b ? b : &empty, blen);
+}
+
+void rune_spell_close_collator(void *collator) {
+    if (collator) icu.close_collator(collator);
 }
 
 static int start_session(SpellSession *session, const char *tag) {
@@ -144,9 +221,9 @@ int rune_spell_check(const char *tag, const char *text, void *context, RuneSpell
     return ok;
 }
 
-int rune_spell_suggest(const char *tag, const char *word, void *context, RuneSpellString emit) {
+int rune_spell_suggest_utf16(const char *tag, const uint16_t *word, void *context, RuneSpellString emit) {
     if (!tag || !emit) return 0;
-    wchar_t *wide = to_wide(word, NULL);
+    const wchar_t *wide = (const wchar_t *)word;
     if (!wide) return 0;
     SpellSession session = {0};
     IEnumString *suggestions = NULL;
@@ -155,17 +232,28 @@ int rune_spell_suggest(const char *tag, const char *word, void *context, RuneSpe
         && emit_strings(suggestions, context, emit);
     if (suggestions) IEnumString_Release(suggestions);
     finish_session(&session);
+    return ok;
+}
+
+int rune_spell_learn_utf16(const char *tag, const uint16_t *word) {
+    if (!tag) return 0;
+    const wchar_t *wide = (const wchar_t *)word;
+    if (!wide) return 0;
+    SpellSession session = {0};
+    int ok = start_session(&session, tag) && SUCCEEDED(ISpellChecker_Add(session.checker, wide));
+    finish_session(&session);
+    return ok;
+}
+int rune_spell_suggest(const char *tag, const char *word, void *context, RuneSpellString emit) {
+    wchar_t *wide = to_wide(word, NULL);
+    int ok = rune_spell_suggest_utf16(tag, (const uint16_t *)wide, context, emit);
     free(wide);
     return ok;
 }
 
 int rune_spell_learn(const char *tag, const char *word) {
-    if (!tag) return 0;
     wchar_t *wide = to_wide(word, NULL);
-    if (!wide) return 0;
-    SpellSession session = {0};
-    int ok = start_session(&session, tag) && SUCCEEDED(ISpellChecker_Add(session.checker, wide));
-    finish_session(&session);
+    int ok = rune_spell_learn_utf16(tag, (const uint16_t *)wide);
     free(wide);
     return ok;
 }

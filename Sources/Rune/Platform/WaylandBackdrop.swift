@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 
 // =============================================================================
 // Wayland Behind-Window Blur & Per-Element Material Region Policy
@@ -7,6 +10,7 @@ import Foundation
 
 /// Surface composite alpha mode relevant to Wayland / Win32 backdrop eligibility.
 public enum SurfaceCompositeAlphaMode: String, Sendable, Equatable, Hashable {
+    case auto
     case opaque
     case preMultiplied
     case postMultiplied
@@ -15,7 +19,7 @@ public enum SurfaceCompositeAlphaMode: String, Sendable, Equatable, Hashable {
     public var isTranslucent: Bool {
         switch self {
         case .preMultiplied, .postMultiplied, .inherit: return true
-        case .opaque: return false
+        case .auto, .opaque: return false
         }
     }
 }
@@ -592,18 +596,21 @@ public enum WaylandBackdropPolicy {
         }
     }
 
-    /// Whether the surface and Wayland compositor can currently activate `WindowBackdrop.blur`.
+    /// An opaque configured surface can switch to translucent compositing.
+    /// Activation still requires an actual translucent buffer.
+    public static func hostSupportsBlur(_ inputs: Inputs) -> Bool {
+        guard inputs.isWayland, !inputs.cpuPainter, inputs.`protocol`.supportsBlur,
+              let alpha = inputs.alphaMode else { return false }
+        return !inputs.transparent || alpha.isTranslucent
+    }
+
     public static func surfaceSupportsBlur(_ inputs: Inputs) -> Bool {
-        guard inputs.isWayland, inputs.transparent, !inputs.cpuPainter else {
-            return false
-        }
-        let hasTranslucentAlpha = inputs.alphaMode?.isTranslucent ?? false
-        return hasTranslucentAlpha && inputs.`protocol`.supportsBlur
+        inputs.transparent && hostSupportsBlur(inputs)
     }
 
     /// Returns the `WindowBackdrop` support bitmask for `inputs`.
     public static func supportedMask(_ inputs: Inputs) -> UInt8 {
-        surfaceSupportsBlur(inputs) ? blurSupportBit : 0
+        hostSupportsBlur(inputs) ? blurSupportBit : 0
     }
 
     /// Only `WindowBackdrop.blur` activates on Wayland.

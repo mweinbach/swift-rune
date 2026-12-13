@@ -19,8 +19,19 @@ extension El {
 
     @discardableResult
     public mutating func setShrink() -> Self {
-        layout.flexShrink = 1.0
-        if layout.minWidth == .auto {
+        setShrinkBy(1)
+    }
+
+    public func shrinkBy(_ factor: Float) -> Self {
+        var copy = self
+        copy.setShrinkBy(factor)
+        return copy
+    }
+
+    @discardableResult
+    public mutating func setShrinkBy(_ factor: Float) -> Self {
+        layout.flexShrink = factor.isFinite && factor > 0 ? factor : 0
+        if layout.flexShrink > 0 && layout.minWidth == .auto {
             layout.minWidth = .points(0)
         }
         return self
@@ -33,6 +44,24 @@ extension El {
     /// Size height to fit-content (`height: fit-content`, `El::h_fit`).
     public func hFit() -> Self { var copy = self; copy.setHFit(); return copy }
     @discardableResult public mutating func setHFit() -> Self { layout.height = .fitContent; return self }
+
+    @discardableResult public mutating func setW(_ value: Float) -> Self { layout.width = .points(value); return self }
+    @discardableResult public mutating func setH(_ value: Float) -> Self { layout.height = .points(value); return self }
+    @discardableResult public mutating func setWFrac(_ fraction: Float) -> Self {
+        layout.width = .fraction(fraction)
+        return self
+    }
+
+    @discardableResult public mutating func setSize(_ width: Float, _ height: Float) -> Self {
+        layout.width = .points(width)
+        layout.height = .points(height)
+        return self
+    }
+
+    @discardableResult public mutating func setAspectRatio(_ ratio: Float) -> Self {
+        layout.aspectRatio = ratio.isFinite && ratio > 0 ? ratio : nil
+        return self
+    }
 
     /// Mutating twin of `hFrac` (`El::set_h_frac`).
     @discardableResult public mutating func setHFrac(_ f: Float) -> Self { layout.height = .fraction(f); return self }
@@ -47,7 +76,9 @@ extension El {
     public mutating func setAutoFitColumns(_ minWidth: Float) -> Self {
         layout.displayMode = .grid
         var g = layout.grid ?? GridContainerStyle()
-        g.autoColumnsMode = .autoFit(minWidth)
+        g.templateColumns = []
+        g.autoColumnsMode = minWidth.isFinite && minWidth > 0 ? .autoFit(minWidth) : nil
+        if g.autoColumnsMode == nil { g.templateColumns = [.fr(1)] }
         layout.grid = g
         return self
     }
@@ -58,7 +89,9 @@ extension El {
     public mutating func setAutoFillColumns(_ minWidth: Float) -> Self {
         layout.displayMode = .grid
         var g = layout.grid ?? GridContainerStyle()
-        g.autoColumnsMode = .autoFill(minWidth)
+        g.templateColumns = []
+        g.autoColumnsMode = minWidth.isFinite && minWidth > 0 ? .autoFill(minWidth) : nil
+        if g.autoColumnsMode == nil { g.templateColumns = [.fr(1)] }
         layout.grid = g
         return self
     }
@@ -80,6 +113,58 @@ extension El {
         g.autoColumnsMode = nil
         g.templateColumns = tracks
         layout.grid = g
+        return self
+    }
+
+    /// Stretch the occupied rows to share the container's remaining height.
+    public func autoFitRows(_ minHeight: Float) -> Self {
+        var copy = self
+        copy.setAutoFitRows(minHeight)
+        return copy
+    }
+
+    @discardableResult
+    public mutating func setAutoFitRows(_ minHeight: Float) -> Self {
+        setResponsiveRows(.autoFit(minHeight), minimum: minHeight)
+    }
+
+    /// Keep room for every row that fits, including unoccupied rows.
+    public func autoFillRows(_ minHeight: Float) -> Self {
+        var copy = self
+        copy.setAutoFillRows(minHeight)
+        return copy
+    }
+
+    @discardableResult
+    public mutating func setAutoFillRows(_ minHeight: Float) -> Self {
+        setResponsiveRows(.autoFill(minHeight), minimum: minHeight)
+    }
+
+    private mutating func setResponsiveRows(_ mode: GridAutoRowsMode, minimum: Float) -> Self {
+        layout.displayMode = .grid
+        var grid = layout.grid ?? GridContainerStyle()
+        grid.autoRowsMode = minimum.isFinite && minimum > 0 ? mode : nil
+        grid.templateRows = grid.autoRowsMode == nil ? [.fr(1)] : []
+        layout.grid = grid
+        return self
+    }
+
+    public func equalRows(_ count: Int) -> Self { gridTemplateRows(GridTrack.repeatCount(max(1, count), .fr(1))) }
+    @discardableResult public mutating func setEqualRows(_ count: Int) -> Self { self = equalRows(count); return self }
+    @discardableResult public mutating func setEqualColumns(_ count: Int) -> Self { self = equalColumns(count); return self }
+    @discardableResult public mutating func setGridAutoFlow(_ flow: GridAutoFlow) -> Self { self = gridAutoFlow(flow); return self }
+    @discardableResult public mutating func setAlignContent(_ align: AlignContent) -> Self { self = alignContent(align); return self }
+    @discardableResult public mutating func setJustifySelf(_ align: JustifySelf) -> Self { self = justifySelf(align); return self }
+    @discardableResult public mutating func setJustifyItems(_ align: JustifyItems) -> Self { self = justifyItems(align); return self }
+
+    /// Size the explicit rows with fixed, fractional or intrinsic tracks.
+    public func gridRows(_ tracks: [GridTrack]) -> Self {
+        gridTemplateRows(tracks)
+    }
+
+    @discardableResult
+    public mutating func setGridRows(_ tracks: [GridTrack]) -> Self {
+        self = gridTemplateRows(tracks)
         return self
     }
 
@@ -143,6 +228,8 @@ extension El {
     @discardableResult public mutating func setJustifyAround() -> Self { layout.justifyContent = .spaceAround; return self }
     @discardableResult public mutating func setJustifyEvenly() -> Self { layout.justifyContent = .spaceEvenly; return self }
     @discardableResult public mutating func setFlexWrap() -> Self { layout.wrap = true; return self }
+    @discardableResult public mutating func setItemsBaseline() -> Self { layout.alignItems = .baseline; return self }
+    @discardableResult public mutating func setSelfBaseline() -> Self { layout.alignSelf = .baseline; return self }
     @discardableResult public mutating func setItemsStart() -> Self { layout.alignItems = .start; return self }
     @discardableResult public mutating func setItemsCenter() -> Self { layout.alignItems = .center; return self }
     @discardableResult public mutating func setItemsEnd() -> Self { layout.alignItems = .end; return self }
@@ -194,6 +281,13 @@ extension El {
         return copy
     }
 
+    /// Hide a mounted subtree without discarding editor state, scroll
+    /// offsets, virtual measurements or memoized children. Reveal restores
+    /// the layout in one frame while siblings follow their own springs.
+    public func hidden(_ hidden: Bool = true) -> Self { displayNone(hidden) }
+
+    public mutating func setHidden(_ hidden: Bool) { layout.displayNone = hidden }
+
     /// Use CSS `box-sizing: content-box` instead of the default `border-box`.
     public func contentBox() -> Self {
         var copy = self
@@ -217,6 +311,11 @@ extension El {
 
     /// Override parent cross-axis alignment for this child (`align-self: flex-start`).
     public func selfStart() -> Self { alignSelf(.start) }
+
+    /// Align this row's children at the first baseline of their text.
+    public func itemsBaseline() -> Self { var copy = self; copy.layout.alignItems = .baseline; return copy }
+
+    public func selfBaseline() -> Self { alignSelf(.baseline) }
 
     /// Override parent cross-axis alignment for this child (`align-self: center`).
     public func selfCenter() -> Self { alignSelf(.center) }

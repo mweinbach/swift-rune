@@ -19,12 +19,22 @@ public final class RuneMacView<State>: NSView {
     private let preferredSize: Vec2
     private var keyObservers: [NSObjectProtocol] = []
     private var systemObserver: MacOSSystemObserver?
+    private var clockObserver: ClockChangeObserver?
 
     /// Creates an embeddable AppKit view from an `AppSpec`.
     public convenience init(
         spec: AppSpec<State>,
         frame: NSRect = .zero,
         parsed: ToolingArgs = ToolingArgs.parse([])
+    ) throws {
+        try self.init(spec: spec, frame: frame, parsed: parsed, sharingGPUWith: nil)
+    }
+
+    convenience init(
+        spec: AppSpec<State>,
+        frame: NSRect,
+        parsed: ToolingArgs = ToolingArgs.parse([]),
+        sharingGPUWith parent: MetalRenderer?
     ) throws {
         var app = App<State>(
             title: spec.title,
@@ -34,14 +44,20 @@ public final class RuneMacView<State>: NSView {
             state: spec.makeState(),
             view: spec.view
         )
-        app.scenes = spec.scenes
+        app.sceneRegistry = spec.sceneRegistry
         app.fontData = spec.fonts
         app.fontFamilies = spec.families
+        app.familyFeatureDefaults = spec.familyFeatureDefaults
         app.setupHook = spec.setup
+        app.setupStateHook = spec.setupState
         app.pollHook = spec.poll
+        app.onClockChangeHook = spec.onClockChange
+        app.turnHooks = spec.turnHooks
         app.onKeyHook = spec.onKey
         app.srgbBlendEnabled = spec.srgbBlend
-        try self.init(app: app, frame: frame, parsed: parsed, onFileDrop: spec.onFileDrop, onFileDropPhase: spec.onFileDropPhase)
+        app.maxNativeMaterialsValue = spec.maxNativeMaterials
+        try self.init(app: app, frame: frame, parsed: parsed, onFileDrop: spec.onFileDrop,
+                      onFileDropPhase: spec.onFileDropPhase, sharingGPUWith: parent)
     }
 
     /// Creates an embeddable AppKit view from a configured `App`.
@@ -58,12 +74,13 @@ public final class RuneMacView<State>: NSView {
         frame: NSRect,
         parsed: ToolingArgs,
         onFileDrop: ((inout State, [URL], inout Tx) -> Void)?,
-        onFileDropPhase: ((inout State, FileDropPhase, inout Tx) -> Void)?
+        onFileDropPhase: ((inout State, FileDropPhase, inout Tx) -> Void)?,
+        sharingGPUWith parent: MetalRenderer? = nil
     ) throws {
         HeadlessRunner.registerFonts(appBuilder.fontData)
         var initialState = appBuilder.makeState()
         var initTx = Tx()
-        if let sceneName = parsed.sceneName, let applyScene = appBuilder.scenes[sceneName] {
+        if let sceneName = parsed.sceneName, let applyScene = appBuilder.sceneRegistry[sceneName] {
             applyScene(&initialState, &initTx)
         }
         let targetSize = parsed.viewportOverride ?? appBuilder.size
@@ -89,10 +106,17 @@ public final class RuneMacView<State>: NSView {
             onKey: appBuilder.onKeyHook,
             view: appBuilder.view
         )
+        rt.setRespectUserFontSmoothing(true)
+        rt.enableAsyncSystemFallbacks()
+        rt.setMediaKeys(appBuilder.mediaKeysEnabled)
+        if let strictKeys = appBuilder.strictKeysOverride { rt.setStrictKeys(strictKeys) }
         rt.windowTitle = appBuilder.title
+        rt.registeredScenes = appBuilder.sceneRegistry
         rt.recordEvents = false
         rt.urlOpener.headless = false
-        rt.srgbBlend = appBuilder.srgbBlendEnabled
+        rt.srgbBlend = WindowSurfaceFormat.metal(wideColor: appBuilder.wideColorEnabled,
+            blend: appBuilder.wideColorBlendValue, srgbBlend: appBuilder.srgbBlendEnabled)
+            .effectiveSrgbBlend(appBuilder.srgbBlendEnabled)
         rt.fontSmoothing = parsed.fontSmoothing ?? appBuilder.fontSmoothingMode
         rt.textDisplayPolicy = parsed.applyingTextDisplayOverrides(to: appBuilder.textDisplayPolicyValue)
         if let explicitDisplay = appBuilder.displayRenderingInfoValue {
@@ -101,16 +125,34 @@ public final class RuneMacView<State>: NSView {
             _ = rt.setDisplayRenderingInfo(DesktopDisplays.renderingInfo(forScreen: initialScreen))
         }
         rt.poll = appBuilder.pollHook
+        rt.onWindowEvent = appBuilder.onWindowEventHook
+        rt.installPointerMap(appBuilder.pointerMapHook)
+        if let keymap = appBuilder.initialKeymap { rt.setKeymap(keymap) }
+        rt.onEdrHeadroom = appBuilder.onEdrHeadroomHook
+        rt.edrHasCompositor = appBuilder.compositorValue != nil
+        rt.edrWideColor = appBuilder.wideColorEnabled
         rt.onKeyCapture = appBuilder.onKeyCaptureHook
-        rt.onPopupMenu = appBuilder.onPopupMenuHook
+        rt.onKeyUpCapture = appBuilder.onKeyUpCaptureHook
+        rt.installPopupMenus(from: appBuilder)
         rt.onFocus = appBuilder.onFocusHook
         rt.onModifiers = appBuilder.onModifiersHook
         rt.onVisibility = appBuilder.onVisibilityHook
+        rt.onNetworkChange = appBuilder.onNetworkChangeHook
+        rt.setOnClockChange(appBuilder.onClockChangeHook)
+        rt.onRest = appBuilder.onRestHook
+        rt.onActiveTrim = appBuilder.onActiveTrimHook
+        rt.onMemoryWarning = appBuilder.onMemoryWarningHook
+        rt.onBackGesture = appBuilder.onBackGestureHook
+        rt.onMagicTap = appBuilder.onMagicTapHook
         rt.onIme = appBuilder.onImeHook
         rt.onClose = appBuilder.onCloseHook
         rt.onQuit = appBuilder.onQuitHook
         rt.turnScope = appBuilder.turnScopeHook
+        rt.motionNeedsCause = true
+        rt.turnHooks = appBuilder.turnHooks
+        rt.setSharedWindowSettings(appBuilder)
         rt.onReopen = appBuilder.onReopenHook
+        rt.onShare = appBuilder.onShareHook
         rt.onOpenUrl = appBuilder.onOpenUrlHook
         rt.onAppFileDrop = onFileDrop
         rt.onFileDrop = onFileDropPhase
@@ -121,14 +163,8 @@ public final class RuneMacView<State>: NSView {
         _ = rt.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
         rt.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
 
-        let renderer = try MetalRenderer()
-        let reports: FrameReports<State>? = (appBuilder.onFrameEncodedHook != nil || appBuilder.onFrameDrawnHook != nil || appBuilder.onFrameInspectHook != nil)
-            ? FrameReports<State>(
-                onFrameEncoded: appBuilder.onFrameEncodedHook,
-                onFrameDrawn: appBuilder.onFrameDrawnHook,
-                onInspectDrawn: appBuilder.onFrameInspectHook
-            )
-            : nil
+        let renderer = try parent?.makeSurfaceRenderer() ?? MetalRenderer.makeWindowRenderer()
+        let reports = FrameReports.forApp(appBuilder)
         let meter = SurfaceMeter(name: appBuilder.title)
         let host = RuneMetalHostView<State>(
             frame: NSRect(origin: .zero, size: initialFrame.size),
@@ -169,13 +205,18 @@ public final class RuneMacView<State>: NSView {
             return true
         })
         let forcedReducedMotion = parsed.reducedMotion
+        self.clockObserver = ClockChangeObserver { [weak rt, weak host] kind in
+            rt?.notifyClockChange(kind)
+            host?.requestRender()
+        }
         self.systemObserver = MacOSSystemObserver { [weak rt, weak host] in
             guard let rt else { return }
             _ = rt.syncHostSystemPreferences(forceReducedMotion: forcedReducedMotion)
             rt.markNeedsCommit()
             host?.requestRender()
         }
-        appBuilder.setupHook?(waker)
+        rt.attachNetworkWatch()
+        rt.runInitialSetup(appBuilder.setupStateHook, then: appBuilder.setupHook, waker: waker)
     }
 
     @available(*, unavailable)
@@ -247,6 +288,29 @@ public final class RuneMacView<State>: NSView {
     /// Mutates the view's Rune state and schedules a redraw.
     public func update(_ body: (inout State, inout Tx) -> Void) {
         runtime.update(body)
+        hostView.requestRender()
+    }
+
+    /// Native popups may be ordered above their parent only after a successful Metal submission.
+    func preparePopupFrame() -> Bool {
+        layoutSubtreeIfNeeded()
+        hostView.requestRender()
+        return hostView.didFireReady
+    }
+
+    /// A nonactivating popup receives the key window's events through its
+    /// event monitor while the parent retains its active title bar.
+    func routePopupKey(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown: hostView.keyDown(with: event)
+        case .keyUp: hostView.keyUp(with: event)
+        case .flagsChanged: hostView.flagsChanged(with: event)
+        default: break
+        }
+    }
+
+    func setPopupFocus(_ focused: Bool) {
+        runtime.dispatchFocus(focused, at: hostView.currentElapsedTime())
         hostView.requestRender()
     }
 

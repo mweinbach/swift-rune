@@ -74,7 +74,9 @@ public enum RuneFXCPU: Sendable {
         let uy = fade(fy)
         let ab = a + (b - a) * ux
         let cd = c + (d - c) * ux
-        return (ab + (cd - ab) * uy) * 1.41421
+        // The CPU tables use the nearest Float to √2. The shorter literal
+        // in the shaders serves the independent per-fragment noise path.
+        return (ab + (cd - ab) * uy) * Float(2).squareRoot()
     }
 
     private static func disp(_ x0: Float, _ t0: Float, per0: Int32, seed: UInt32, oct: UInt32) -> Float {
@@ -99,38 +101,49 @@ public enum RuneFXCPU: Sendable {
         return s / n * 1.6
     }
 
-    private static func pushSamples(_ data: inout [SIMD4<Float>], _ v: [Float]) {
-        var idx = 0
-        while idx < v.count {
-            let x = v[idx]
-            let y = idx + 1 < v.count ? v[idx + 1] : 0.0
-            let z = idx + 2 < v.count ? v[idx + 2] : 0.0
-            let w = idx + 3 < v.count ? v[idx + 3] : 0.0
-            data.append(SIMD4<Float>(x, y, z, w))
-            idx += 4
+    static func pushSamples(_ data: inout [SIMD4<Float>], _ values: [Float]) {
+        data.reserveCapacity(data.count + (values.count + 3) / 4)
+        var index = 0
+        while index + 4 <= values.count {
+            data.append(SIMD4(values[index], values[index + 1], values[index + 2], values[index + 3]))
+            index += 4
+        }
+        if index < values.count {
+            var tail = SIMD4<Float>.zero
+            for i in index..<values.count { tail[i - index] = values[i] }
+            data.append(tail)
         }
     }
 
-    private static func blur3(_ v: [Float], radius: Float, wrap: Bool) -> [Float] {
+    /// Three moving box filters over a periodic border or a clamped arc.
+    /// Only the first window needs indexing arithmetic for each sample.
+    static func blur3(_ v: [Float], radius: Float, wrap: Bool) -> [Float] {
         let n = v.count
-        let r = min(max(Int(roundf(radius * 0.58)), 0), max(n / 2 - 1, 0))
-        if r == 0 { return v }
+        let limit = n / 2 - 1
+        guard limit > 0, radius > 0 else { return v }
+        let r = Int(min(roundf(radius * 0.58), Float(limit)))
+        guard r > 0 else { return v }
         var a = v
         var b = [Float](repeating: 0.0, count: n)
-        func at(_ arr: [Float], _ i: Int) -> Float {
-            if wrap {
-                return arr[remEuclid(i, n)]
-            } else {
-                return arr[min(max(i, 0), n - 1)]
-            }
-        }
+        let inv = 1.0 / Float(2 * r + 1)
+        let last = n - 1
         for _ in 0..<3 {
-            var acc: Float = 0.0
-            for k in -r...r { acc += at(a, k) }
-            let inv = 1.0 / Float(2 * r + 1)
+            var acc: Float = 0
+            for k in -r...r {
+                acc += a[k < 0 ? (wrap ? k + n : 0) : k]
+            }
+            var lo = wrap ? n - r : 0
+            var hi = r + 1
             for i in 0..<n {
                 b[i] = acc * inv
-                acc += at(a, i + r + 1) - at(a, i - r)
+                acc += a[hi] - a[lo]
+                if wrap {
+                    hi = hi == last ? 0 : hi + 1
+                    lo = lo == last ? 0 : lo + 1
+                } else {
+                    hi = min(hi + 1, last)
+                    lo = max(i + 1 - r, 0)
+                }
             }
             swap(&a, &b)
         }
@@ -214,14 +227,20 @@ public enum RuneFXCPU: Sendable {
         strike: UInt32,
         memory: UInt32
     ) -> [Float] {
+        // Midpoint displacement doubles the segment count at each
+        // refinement. Ping-pong two buffers throughout all levels.
         var pts = initial
+        var next: [Float] = []
+        let endpoint = periodic ? 0 : 1
+        let capacity = ((pts.count - endpoint) << levels) + endpoint
+        pts.reserveCapacity(capacity)
+        next.reserveCapacity(capacity)
         for lv in 0..<levels {
             let m = pts.count
             let seg = periodic ? m : m - 1
             let sd = hu(lv < memory ? channel : strike, lv * 7919 + 1)
             let a = amp(lv)
-            var next: [Float] = []
-            next.reserveCapacity(seg * 2 + 1)
+            next.removeAll(keepingCapacity: true)
             for i in 0..<seg {
                 let p0 = pts[i]
                 let p1 = pts[(i + 1) % m]
@@ -229,7 +248,7 @@ public enum RuneFXCPU: Sendable {
                 next.append((p0 + p1) * 0.5 + a * gauss3(hu(sd, UInt32(i) * 3)))
             }
             if !periodic { next.append(pts[m - 1]) }
-            pts = next
+            swap(&pts, &next)
         }
         return pts
     }
@@ -321,11 +340,12 @@ public enum RuneFXCPU: Sendable {
 
         switch p.style {
         case .arc(let a, let b):
-            let l = max(hypotf(b.x - a.x, b.y - a.y), 1.0)
-            let n = nextMult4(min(max(Int(ceilf(l)), 32), 1024))
+            let d = b - a
+            let l = max(1, sqrtf(d.x * d.x + d.y * d.y))
+            let n = nextMult4(Int(min(max(ceilf(l), 32), 1024)))
             let step = l / Float(n - 1)
             let amp = arcAmp(p, len: l)
-            let levels = UInt32(min(max(Int(ceilf(log2f(max(l * freq * 6.0, 8.0)))), 3), 8))
+            let levels = UInt32(min(max(3, ceilf(log2f(max(8, l * freq * 6.0)))), 8))
             let paths: [[Float]] = (0..<max(strands, 2)).map { j in
                 let ks = k - Int32(j)
                 let ctrl = mpd([0.0, 0.0], periodic: false, levels: levels, amp: { lv in amp * 0.65 * powf(2.0, -0.62 * Float(lv)) }, channel: st.channel(ks), strike: st.strikeSeed(ks), memory: 2)
@@ -334,7 +354,7 @@ public enum RuneFXCPU: Sendable {
             for v in paths[0..<strands] { pushSamples(&data, v) }
             for v in paths[0..<strands] { pushSamples(&data, blur3(v, radius: p.glow * 1.2 / step, wrap: false)) }
 
-            let dir = SIMD2<Float>((b.x - a.x) / l, (b.y - a.y) / l)
+            let dir = d / l
             let nrm = SIMD2<Float>(-dir.y, dir.x)
             var forks = 0
             outer: for j in 0..<2 {
@@ -488,9 +508,12 @@ public enum RuneFXCPU: Sendable {
             let fq = 3.0 + 4.0 * u01(hk &+ 6)
             let ph = Self.tau * u01(hk &+ 7)
             let drift = (u01(hk &+ 8) - 0.5) * 14.0
-            let grow = 1.0 - expf(-age * 3.0)
-            let x = x0 + drift * age + sway * sinf(age * fq + ph) * grow
-            let vx = drift + sway * (cosf(age * fq + ph) * fq * grow + sinf(age * fq + ph) * 3.0 * expf(-age * 3.0))
+            let settle = expf(-age * 3.0)
+            let grow = 1.0 - settle
+            let phase = age * fq + ph
+            let sin = sinf(phase), cos = cosf(phase)
+            let x = x0 + drift * age + sway * sin * grow
+            let vx = drift + sway * (cos * fq * grow + sin * 3.0 * settle)
             let sz = p.emberSize * (0.5 + 0.8 * u01(hk &+ 9)) * (1.0 - 0.4 * a)
             let attack = min(max(age / 0.05, 0.0), 1.0)
             let temp = expf(-age / (life * 0.42)) * (1.0 - a * a) * (0.8 + 0.3 * u01(hk &+ 10)) * attack

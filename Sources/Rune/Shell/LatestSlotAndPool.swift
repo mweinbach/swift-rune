@@ -32,7 +32,24 @@ internal struct LatestSlot<T: Sendable>: @unchecked Sendable {
     var seq = LatestSeq()
     var request: Request = .settled(nil)
     var driven: Bool = false
-    var key: AnyHashable?
+    /// Equality includes the submitted Swift type. AnyHashable alone would
+    /// collapse Int(1), UInt(1), and Double(1) into a single request.
+    struct Key: Sendable {
+        let type: ObjectIdentifier
+        let value: any Sendable
+
+        init<K: Equatable & Sendable>(_ key: K) {
+            type = ObjectIdentifier(K.self)
+            value = key
+        }
+
+        func matches<K: Equatable & Sendable>(_ key: K) -> Bool {
+            guard type == ObjectIdentifier(K.self), let stored = value as? K else { return false }
+            return stored == key
+        }
+    }
+
+    var key: Key?
     var waker: (@Sendable () -> Void)?
 
     init(waker: (@Sendable () -> Void)? = nil) {
@@ -52,6 +69,13 @@ internal struct LatestSlot<T: Sendable>: @unchecked Sendable {
         case .waiting, .running: return true
         case .settled: return false
         }
+    }
+
+    /// Return only scalar scheduling data. A job copied across cond.wait
+    /// could otherwise release superseded user captures under the slot lock.
+    var waiting: (due: Double, attempt: LatestAttempt)? {
+        guard case .waiting(let job) = request else { return nil }
+        return (job.due, job.attempt)
     }
 
     var settledValue: T?? {
@@ -74,7 +98,7 @@ internal struct LatestSlot<T: Sendable>: @unchecked Sendable {
     /// Drops the newest request, running or not, returning any superseded request and key
     /// so the caller drops them outside the lock (`2d480018f`).
     @discardableResult
-    mutating func cancel() -> (previous: Request, oldKey: AnyHashable?) {
+    mutating func cancel() -> (previous: Request, oldKey: Key?) {
         let previous = request
         let oldKey = key
         request = .settled(nil)
@@ -142,11 +166,17 @@ internal final class LatestInner<T: Sendable>: LatestDrive, @unchecked Sendable 
         self.throwingWaker = throwingWaker
     }
 
-    func drive() {
+    func drive() { drive(ifWaitingFor: nil) }
+
+    func drive(ifWaitingFor attempt: LatestAttempt?) {
         cond.lock()
+        if let attempt, slot.waiting?.attempt != attempt {
+            cond.unlock()
+            return
+        }
         let started: LatestSlot<T>.Job
         while true {
-            guard case .waiting(let job) = slot.request else {
+            guard let job = slot.waiting else {
                 slot.driven = false
                 cond.unlock()
                 return
@@ -163,7 +193,7 @@ internal final class LatestInner<T: Sendable>: LatestDrive, @unchecked Sendable 
             }
             #if os(WASI)
             cond.unlock()
-            WASIEventLoop.schedule(after: job.due - now) { self.drive() }
+            WASIEventLoop.schedule(after: job.due - now) { self.drive(ifWaitingFor: job.attempt) }
             return
             #else
             _ = cond.wait(until: Date().addingTimeInterval(job.due - now))
@@ -184,7 +214,7 @@ internal final class LatestInner<T: Sendable>: LatestDrive, @unchecked Sendable 
         cond.broadcast()
         cond.unlock()
         // Drop any superseded answer outside the slot lock (`1a3eb449f`).
-        withExtendedLifetime(stale) {}
+        withExtendedLifetime((stale, outcome, started)) {}
         wake?()
         if let extraWake {
             try? extraWake()

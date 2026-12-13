@@ -1018,7 +1018,9 @@ public final class Script: @unchecked Sendable {
         LuauRequire.install(into: newVM, compiled: compiled)
         newVM.sandbox()
 
-        // Run entry module
+        // A prewarmed VM can predate this frame by seconds. Timers in the
+        // entry module start at installation, after building the environment.
+        newSched.setClock(clock)
         let entryVal = try runTimed(on: newVM) {
             try LuauRequire.runEntry(vm: newVM, compiled: compiled)
         }

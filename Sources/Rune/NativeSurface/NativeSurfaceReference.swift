@@ -44,7 +44,7 @@ internal enum NativeSurfaceReference {
                 source = Source(frame: snapshot.frame, mirrored: snapshot.mirrored, sampler: sampler)
                 sources[sourceKey] = source
             }
-            let placement = Placement(draw: draw, frame: source.frame, mirrored: source.mirrored)
+            let placement = Placement(draw: draw, frame: source.frame, mirrored: source.mirrored, srgbBlend: srgbBlend)
             let sampler = source.sampler
             result.append(RefSurfaceDraw(beforeInstance: draw.beforeInstance, rect: draw.rect) { pixel in
                 placement.shade(pixel, sampler: sampler)
@@ -61,9 +61,9 @@ internal enum NativeSurfaceReference {
         let clip: CpuBootShade.Clip
         let opacity: Float
         let orient: Orient
-        let mirrored, exact: Bool
+        let mirrored, exact, invert, srgbBlend: Bool
 
-        init(draw: SurfaceDraw, frame: NativeSurfaceVideoFrame, mirrored: Bool) {
+        init(draw: SurfaceDraw, frame: NativeSurfaceVideoFrame, mirrored: Bool, srgbBlend: Bool) {
             let geometry = draw.imageGeometry(frame: frame)
             imageOrigin = SIMD2(geometry.rect.x, geometry.rect.y)
             imageSize = SIMD2(geometry.rect.z, geometry.rect.w)
@@ -77,7 +77,9 @@ internal enum NativeSurfaceReference {
             radii = draw.radii
             fade = draw.fade
             fadeOrigin = draw.fadeOrigin
-            opacity = draw.opacity
+            opacity = abs(draw.opacity)
+            invert = draw.invertColors()
+            self.srgbBlend = srgbBlend
             let (width, offset) = unpackSurfaceFade(draw.clipFade)
             let clipRadii = unpackClipRadii(draw.clipFade.w)
             clip = CpuBootShade.Clip(rect: draw.clip, fadeWidth: width, fadeOffset: offset,
@@ -97,7 +99,8 @@ internal enum NativeSurfaceReference {
             if mirrored { local.x = imageSize.x - local.x }
             let d = local - imageSize * 0.5
             let mapped = SIMD2(orient.m00 * d.x + orient.m01 * d.y, orient.m10 * d.x + orient.m11 * d.y)
-            return sampler.sample(bufferPixel: mapped + displaySize * 0.5, displaySize: displaySize, exact: exact) * mask
+            let sample = sampler.sample(bufferPixel: mapped + displaySize * 0.5, displaySize: displaySize, exact: exact)
+            return (invert ? SurfaceColorInfo.inverted(sample, srgbBlend: srgbBlend) : sample) * mask
         }
 
         private func nodeCoverage(_ p: SIMD2<Float>) -> Float {

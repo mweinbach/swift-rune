@@ -28,7 +28,7 @@ function visualViewportBox(win) {
 
 // A canvas owns its app menus. Other secondary clicks use the browser's own menu over
 // an actual text field, selection, link or page instead of offering to save the canvas.
-export function mountRunePopup(canvas, send, fields, signal) {
+export function mountRunePopup(canvas, send, fields, signal, hostFocus) {
     const doc = canvas.ownerDocument;
     const win = doc.defaultView;
     let levels = [], token = null, listeners, nativeCleanup, claimed = false;
@@ -57,16 +57,18 @@ export function mountRunePopup(canvas, send, fields, signal) {
             const editor = fields?.activeEditor?.();
             if (editor && editor.isConnected && !editor.inert && !editor.hidden) {
                 editor.focus({preventScroll: true});
+            } else if (hostFocus && !hostFocus.focused) {
+                hostFocus.release();
             } else {
                 canvas.focus({preventScroll: true});
             }
         }
     }
 
-    function answer(id) {
+    function answer(id, refocus = true) {
         if (token == null) return;
         const current = token;
-        hide(true);
+        hide(refocus);
         send({kind: 'menu', token: current, id});
     }
 
@@ -74,6 +76,7 @@ export function mountRunePopup(canvas, send, fields, signal) {
         hide();
         disarm();
         if (!packet?.menu) return;
+        hostFocus?.remember();
         token = packet.token;
         const style = packet.style ?? packet.menu.style ?? {};
         const defaults = packet.dark
@@ -240,9 +243,9 @@ export function mountRunePopup(canvas, send, fields, signal) {
         const options = {capture: true, signal: listeners.signal};
         doc.addEventListener('keydown', key, options);
         doc.addEventListener('pointerdown', event => {
-            if (!levels.some(level => level.menu.contains(event.target))) answer(null);
+            if (!levels.some(level => level.menu.contains(event.target))) answer(null, !hostFocus || event.target === canvas);
         }, options);
-        win.addEventListener('blur', () => answer(null), {signal: listeners.signal});
+        win.addEventListener('blur', () => answer(null, !hostFocus), {signal: listeners.signal});
         win.addEventListener('resize', () => answer(null), {signal: listeners.signal});
     }
 
@@ -312,6 +315,7 @@ export function mountRunePopup(canvas, send, fields, signal) {
     return {
         show,
         arm,
+        disarm,
         isOpen() { return levels.length > 0; },
         isBrowserMenuArmed() { return Boolean(nativeCleanup); },
         dispose() { hide(); disarm(); }

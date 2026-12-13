@@ -9,6 +9,7 @@ interface RuneHostBridge {
     View hostView();
     InputMethodManager ime();
     boolean runeAction(String op, int id, JSONObject args);
+    boolean runePayload(String op, int id, byte[] bytes);
     boolean isRuneReaderActive();
     boolean clearFocusOnEditorBlur();
 }

@@ -144,8 +144,11 @@ struct Sync3355DesktopWin32Tests {
         #expect(timeout(&slot) == .probe)
         #expect(slot.take(waitable: .timeout, register: { true }) == .draw)
 
-        // A signal resets the backoff back to `timeoutBudget(0)`.
+        // Each unpaid probe consumes one release before a new draw can start.
         slot.presented()
+        #expect(slot.surplus == 2)
+        #expect(slot.take(waitable: .signalled, register: { true }) == .later)
+        #expect(slot.cameBack(.signalled) == .debtPaid)
         #expect(slot.take(waitable: .signalled, register: { true }) == .draw)
         slot.presented()
         #expect(slot.state == .owed(timeouts: 0, probes: 0))
@@ -159,6 +162,8 @@ struct Sync3355DesktopWin32Tests {
         #expect(Win32FrameSlot.CameBack.ready.rawValue == 1)
         #expect(Win32FrameSlot.CameBack.timedOut.rawValue == 2)
         #expect(Win32FrameSlot.CameBack.probe.rawValue == 3)
+        #expect(Win32FrameSlot.CameBack.debtPaid.rawValue == 5)
+        #expect(Win32FrameSlot.CameBack.recreateSurface.rawValue == 6)
         #expect(Win32FrameSlot.WaitOutcome.pending.rawValue == 0)
         #expect(Win32FrameSlot.WaitOutcome.signalled.rawValue == 1)
         #expect(Win32FrameSlot.WaitOutcome.timedOut.rawValue == 2)

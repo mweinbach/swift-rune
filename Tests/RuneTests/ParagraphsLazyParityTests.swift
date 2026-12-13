@@ -387,7 +387,13 @@ struct ParagraphsLazyParityTests {
         #expect(ts.paragraphState.lastParagraphs != nil)
         ts.endCommit()
         #expect(ts.paragraphState.lastParagraphs == nil)
-        #expect(ParagraphState.staleBytes == 3 << 20)
+        #if os(iOS) || os(Android) || os(WASI) || arch(wasm32)
+        #expect(ParagraphState.staleBytes == 384 << 10)
+        #expect(ParagraphState.staleParagraphBytes == 96 << 10)
+        #else
+        #expect(ParagraphState.staleBytes == 4 << 20)
+        #expect(ParagraphState.staleParagraphBytes == 512 << 10)
+        #endif
         // `evict_to`: stale entries past the budget go oldest first; the last two commits' stay.
         let laid = try #require(ts.paragraphState.cache.values.first?.layout)
         var cache: [UInt64: ParagraphCacheEntry] = [:]
@@ -401,7 +407,7 @@ struct ParagraphsLazyParityTests {
         #expect(Set(cache.keys) == [1, 2, 3])
         ParagraphState.evict(&cache, 10, budget: 0)
         #expect(Set(cache.keys) == [1, 2])
-        #expect(ParagraphCacheEntry(laid, used: 0, textLen: 10).cost == 10 * 64 + 2048)
+        #expect(ParagraphCacheEntry(laid, used: 0, textLen: 10).cost == 10 * 40 + 1_280)
     }
 
     @Test("a caret key or a press near waiting lines shapes them first; typing does not")

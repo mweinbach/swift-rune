@@ -30,12 +30,31 @@ extension El {
     /// this is a no-op. The El holds no text, so an out-of-range / mid-scalar `at` is checked
     /// against the bound edit at layout: such a widget is not placed (`El::line_widget`).
     public func lineWidget(at: Int, height: Float, child: El<State>) -> El<State> {
-        guard height.isFinite, height > 0, at >= 0, hasEditLens, !isSingleLineInput, !isSecure else { return self }
+        lineWidgetWithHeight(at: at, height: .fixed(height), child: child)
+    }
+
+    /// Measure a full-width child at the field's current content width and
+    /// reserve that height below the line containing this model byte.
+    public func lineWidgetAuto(at: Int, child: El<State>) -> El<State> {
+        lineWidgetWithHeight(at: at, height: .auto, child: child)
+    }
+
+    /// Attach a block to a multiline input with a fixed or measured height.
+    /// As for `lineWidget`, the anchor must be a UTF-8 scalar boundary.
+    public func lineWidgetWithHeight(at: Int, height: LineWidgetHeight, child: El<State>) -> El<State> {
+        guard at >= 0, hasEditLens, !isSingleLineInput, !isSecure else { return self }
         var copy = self
         let ord = copy.children.count
-        copy.children.append(child.wFull().h(height))
         var runs = copy.lineWidgetRuns
-        runs.append(LineWidgetRun(at: at, height: height, child: ord))
+        switch height {
+        case .fixed(let points):
+            guard points.isFinite && points > 0 else { return self }
+            copy.children.append(child.wFull().h(points))
+            runs.append(LineWidgetRun(at: at, height: points, child: ord))
+        case .auto:
+            copy.children.append(child.wFull())
+            runs.append(LineWidgetRun(at: at, height: 0, child: ord, auto: true))
+        }
         copy.ensureCold().runtimeExtras[LineWidgetExtrasKey.runs] = runs
         return copy
     }
@@ -49,6 +68,23 @@ extension El {
     internal var hasLineWidgets: Bool {
         guard let cold = _cold, !cold.runtimeExtras.isEmpty else { return false }
         return !lineWidgetRuns.isEmpty
+    }
+
+    internal var hasAutoLineWidgets: Bool {
+        hasEditLens && lineWidgetRuns.contains { $0.auto }
+    }
+
+    /// The authored element stays independent of the layout pass. Publish
+    /// resolved gaps on the flattened copy so every text geometry consumer
+    /// uses the exact same heights as placement, including snapshots and IME.
+    internal mutating func applyMeasuredLineWidgets(_ children: [LayoutEngine.ResultNode]) {
+        var runs = lineWidgetRuns
+        for i in runs.indices where runs[i].auto {
+            let ord = runs[i].child
+            let height = children.indices.contains(ord) ? children[ord].layout.localSize.y : 0
+            runs[i].height = height.isFinite && height > 0 ? height : 0
+        }
+        ensureCold().runtimeExtras[LineWidgetExtrasKey.runs] = runs
     }
 
     /// Whether direct child `ord` is a line widget's child (`is_line_widget_child`).

@@ -17,7 +17,14 @@ import Testing
             .setDark(true),
             .setAccent(.default),
             .setReduceMotion(false),
+            .setIncreasedContrast(false),
+            .setReducedTransparency(false),
+            .setBoldText(false),
+            .setButtonShapes(false),
+            .setDifferentiateWithoutColor(false),
+            .setInvertColors(false),
             .setTextScale(1.0),
+            .setLargeContentViewerEnabled(false),
             .setSafeArea(SIMD4(59, 0, 34, 0)),
             .setKeyboardInset(0),
             .setVisible(true),
@@ -192,7 +199,14 @@ import Testing
             .setDark(false),
             .setAccent(.default),
             .setReduceMotion(false),
+            .setIncreasedContrast(false),
+            .setReducedTransparency(false),
+            .setBoldText(false),
+            .setButtonShapes(false),
+            .setDifferentiateWithoutColor(false),
+            .setInvertColors(false),
             .setTextScale(1.0),
+            .setLargeContentViewerEnabled(false),
             .setSafeArea(SIMD4(59, 0, 34, 0)),
             .setKeyboardInset(0),
             .setVisible(true),
@@ -212,6 +226,38 @@ import Testing
         // Identical layout does not emit a redundant resize or wake when settled.
         _ = collect(&s, .frameDone(animating: false, wakeAfterSecs: nil))
         #expect(collect(&s, .layoutChanged(viewport: SIMD2(852, 393), scale: 3)).isEmpty)
+    }
+
+    @Test func increaseContrastAndReduceTransparencyReplayOnAttachAndEachWakeTheIdleLink() {
+        var state = IOSHostState()
+        #expect(collect(&state, .increasedContrastChanged(true)).isEmpty)
+        #expect(collect(&state, .reducedTransparencyChanged(true)).isEmpty)
+        let attached = collect(&state, .windowAttached(viewport: [390, 844], scale: 3, dark: true, safeArea: .zero))
+        #expect(attached.contains(.setIncreasedContrast(true)))
+        #expect(attached.contains(.setReducedTransparency(true)))
+        _ = collect(&state, .frameDone(animating: false, wakeAfterSecs: nil))
+        #expect(collect(&state, .increasedContrastChanged(true)).isEmpty)
+        #expect(collect(&state, .reducedTransparencyChanged(true)).isEmpty)
+        #expect(collect(&state, .increasedContrastChanged(false)) == [.setIncreasedContrast(false), .startDisplayLink])
+        _ = collect(&state, .frameDone(animating: false, wakeAfterSecs: nil))
+        #expect(collect(&state, .reducedTransparencyChanged(false)) == [.setReducedTransparency(false), .startDisplayLink])
+        _ = collect(&state, .backgrounded)
+        #expect(collect(&state, .increasedContrastChanged(true)) == [.setIncreasedContrast(true)])
+        #expect(state.link == .stopped)
+    }
+
+    @Test func displayFeaturesPublishBeforeAttachReplayAndClearAtIdle() {
+        var state = IOSHostState()
+        let fold = DisplayFeature.fold([390, 0, 0, 844], orientation: .vertical, state: .halfOpened)
+        #expect(collect(&state, .displayFeaturesChanged([])).isEmpty)
+        #expect(collect(&state, .displayFeaturesChanged([fold])) == [.setDisplayFeatures([fold])])
+        #expect(state.link == .stopped)
+        let attached = collect(&state, .windowAttached(viewport: [780, 844], scale: 3, dark: true, safeArea: .zero))
+        #expect(attached.contains(.setDisplayFeatures([fold])))
+        _ = collect(&state, .frameDone(animating: false, wakeAfterSecs: nil))
+        #expect(collect(&state, .displayFeaturesChanged([fold])).isEmpty)
+        #expect(collect(&state, .displayFeaturesChanged([])) == [.setDisplayFeatures([]), .startDisplayLink])
+        #expect(state.displayFeatures.isEmpty)
     }
 
     @Test func safeAreaKeyboardAndDarkModeDeduplicateAndWakeOnChange() {
@@ -289,5 +335,33 @@ import Testing
         #expect(collect(&s, .foregrounded).isEmpty)
         #expect(collect(&s, .memoryWarning).isEmpty)
         #expect(collect(&s, .displayLinkTick(targetTimestamp: 9.0)).isEmpty)
+    }
+}
+
+extension Sync3355MobileIOSHostMachineTests {
+    @Test func preferencesSeedAttachmentAndOnlyChangedValuesWakeIdleViews() {
+        var state = IOSHostState()
+        let prefs: [(IOSHostEvent, IOSHostEffect)] = [
+            (.boldTextChanged(true), .setBoldText(true)),
+            (.buttonShapesChanged(true), .setButtonShapes(true)),
+            (.differentiateWithoutColorChanged(true), .setDifferentiateWithoutColor(true)),
+            (.invertColorsChanged(true), .setInvertColors(true)),
+            (.hourCycleChanged(.h24), .setHourCycle(.h24)),
+            (.largeContentViewerEnabledChanged(true), .setLargeContentViewerEnabled(true))
+        ]
+        for (event, _) in prefs { #expect(collect(&state, event).isEmpty) }
+        let attach = collect(&state, .windowAttached(viewport: SIMD2(360, 780), scale: 3, dark: true, safeArea: .zero))
+        for (event, effect) in prefs {
+            #expect(attach.contains(effect))
+            #expect(collect(&state, event).isEmpty)
+        }
+        _ = collect(&state, .frameDone(animating: false, wakeAfterSecs: nil))
+        #expect(collect(&state, .hourCycleChanged(.h12)) == [.setHourCycle(.h12), .startDisplayLink])
+        for kind in [ClockChangeKind.systemClockAdjusted, .significantTimeChange, .timeZoneChanged] {
+            #expect(collect(&state, .clockChanged(kind)) == [.clockChanged(kind)])
+        }
+        _ = collect(&state, .destroy)
+        for (event, _) in prefs { #expect(collect(&state, event).isEmpty) }
+        #expect(collect(&state, .clockChanged(.systemClockAdjusted)).isEmpty)
     }
 }

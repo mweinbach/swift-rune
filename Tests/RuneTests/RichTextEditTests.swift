@@ -49,8 +49,8 @@ struct RichTextEditTests {
     }
 
     @MainActor
-    @Test("field navigation and both paint paths use the same side of a soft wrap")
-    func wrappedFieldKeyboardCaret() throws {
+    @Test("field navigation and both paint paths use the same side of a soft wrap", arguments: [false, true])
+    func wrappedFieldKeyboardCaret(extend: Bool) throws {
         struct State {
             var edit = TextEdit("one two three four five six seven eight nine ten eleven twelve\nend", multiline: true)
         }
@@ -63,7 +63,7 @@ struct RichTextEditTests {
                     .size(90, 180).focused(true).caret(color)
             }
             rt.srgbBlend = false
-            func draw(_ time: Double) throws -> [Float] {
+            func draw(_ time: Double, selected: Bool = false) throws -> [Float] {
                 let ink = color.simd4(srgb: rt.srgbBlend)
                 let painted: SIMD4<Float>?
                 if metal {
@@ -71,8 +71,15 @@ struct RichTextEditTests {
                 } else {
                     painted = rt.frame(at: time).primitives.first(where: { $0.fill == ink })?.rect
                 }
-                let rect = try #require(painted)
                 let caret = try #require(rt.element(byKey: "field")?.caret)
+                if selected {
+                    // A nonempty range suppresses the insertion bar. Navigation still
+                    // needs the exact soft-wrap side of the selection's active end.
+                    #expect(painted == nil)
+                    #expect(!rt.state.edit.selectedUTF8Range.isEmpty)
+                    return caret
+                }
+                let rect = try #require(painted)
                 #expect(rect.y == caret[1] * rt.pixelScale)
                 #expect(rect.w == caret[3] * rt.pixelScale)
                 return caret
@@ -83,10 +90,15 @@ struct RichTextEditTests {
             let second = try draw(0.02)
             let middleByte = rt.state.edit.cursor
             #expect(second[0] == first[0] && second[1] == first[1] + 22)
-            #expect(rt.keyDown(KeyEvent(key: .arrowDown, mods: Mods(shift: true)), at: 0.03))
-            let third = try draw(0.04)
-            #expect(third[1] == second[1] + 22)
-            #expect(rt.state.edit.selectedUTF8Range.lowerBound == middleByte)
+            #expect(rt.keyDown(KeyEvent(key: .arrowDown, mods: Mods(shift: extend)), at: 0.03))
+            let third = try draw(0.04, selected: extend)
+            #expect(third[0] == second[0] && third[1] == second[1] + 22)
+            #expect(rt.state.edit.cursor > middleByte)
+            if extend {
+                #expect(rt.state.edit.selectedUTF8Range == middleByte..<rt.state.edit.cursor)
+            } else {
+                #expect(rt.state.edit.selectedUTF8Range.isEmpty)
+            }
             #expect(rt.keyDown(KeyEvent(key: .arrowUp), at: 0.05))
             let back = try draw(0.06)
             #expect(rt.state.edit.cursor == middleByte)

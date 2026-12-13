@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Independent RuneEmbed canvases</title>
+<style> canvas { display:block; width:240px; height:100px } </style>
+<canvas id="first"></canvas><canvas id="second"></canvas>
+<pre id="result">Starting…</pre>
+<script type="module">
+import { JsEmbedHost } from '../../Sources/Rune/Resources/Web/rune-web-embed.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+
+const result = document.getElementById('result');
+function check(value, why) { if (!value) throw Error(why); }
+function rejects(fn, why) {
+    try { fn(); } catch { return; }
+    throw Error(why);
+}
+async function until(condition, message) {
+    const end = performance.now() + 9000;
+    while (!condition() && performance.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
+    check(condition(), message);
+}
+const callback = [], queue = [];
+let first, second;
+try {
+    const module = await WebAssembly.compileStreaming(fetch('/__rune/embed.wasm'));
+    function mount(id, callback) {
+        const wasi = new WASI(['rune-embed-host'], [], [new OpenFile(new File([])),
+            ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+        const options = JSON.stringify({ width: 240, height: 100, transparent: true });
+        return JsEmbedHost.load(id, module, wasi, options, callback,
+            { backend: 'cpu', resizeTo: null }, { fontDirectory: null });
+    }
+    first = await mount('first', json => callback.push(JSON.parse(json)));
+    second = await mount('second');
+    await Promise.all([first.ready, second.ready]);
+    check(first.is_mounted() && second.is_mounted(), 'lost canvas on startup');
+    rejects(() => first.send_tree('{"bad":1}'), 'accepted a tree without an ID');
+    rejects(() => first.want_rects('[-1]'), 'accepted an invalid ID');
+    rejects(() => first.apply_patch('{"ops":[{}]}'), 'accepted an empty operation');
+    rejects(() => first.dispatch('{"cmd":"unknown"}'), 'accepted an unknown command');
+    const tree = width => JSON.stringify({id:1,kind:'col',props:{w_full:true,h_full:true},children:[
+        {id:2,kind:'box',key:'button',props:{w:width,h:40,fill:'#3366ff',on_press:true}}
+    ]});
+    first.send_tree(tree(104));
+    second.send_tree(tree(76));
+    first.want_rects('[2]');
+    second.want_rects('[2]');
+    function drain() { queue.push(...JSON.parse(second.drain_events())); return queue.length; }
+    await until(() => callback.length && drain(), 'missing initial geometry');
+    check(callback[0].type === 'layout_rect' && callback[0].rect[2] === 104, JSON.stringify(callback));
+    check(queue[0].type === 'layout_rect' && queue[0].rect[2] === 76, JSON.stringify(queue));
+    check(first.drain_events() === '[]', 'callback events were delivered twice');
+    first.apply_patch('{"ops":[{"op":"patch_props","id":2,"patch":{"w":150}}]}');
+    await until(() => callback.some(e => e.rect?.[2] === 150), 'missing patched rect');
+    check(drain() === 1, 'a patch reached a different canvas');
+    const canvas = document.getElementById('first');
+    const box = canvas.getBoundingClientRect();
+    for (const type of ['pointermove','pointerdown','pointerup']) {
+        canvas.dispatchEvent(new PointerEvent(type, { clientX:box.left+35,clientY:box.top+22,
+            buttons:type==='pointerdown'?1:0,pointerType:'mouse',pointerId:1,isPrimary:true,bubbles:true }));
+    }
+    await until(() => callback.some(e => e.type === 'press' && e.id === 2 && e.key === 'button'), 'no button press');
+    first.unmount();
+    first.unmount();
+    await until(() => callback.at(-1)?.type === 'unmounted', 'missing callback on unmount');
+    check(!first.is_mounted() && second.is_mounted(), 'unmount affected a sibling');
+    check(!first.dispatch('{"cmd":"blur"}'), 'dispatch to disposed app');
+    check(second.dropped_events() === 0n, 'unexpected event loss');
+    check(!second.dispatch('{"cmd":"unmount"}'), 'unmount command ignored');
+    check(JSON.parse(second.drain_events())[0]?.type === 'unmounted', 'missing final queued event');
+    result.textContent = JSON.stringify({passed:true,callback,queue});
+} catch (error) {
+    result.textContent = JSON.stringify({passed:false,error:String(error),stack:error.stack,callback,queue});
+} finally { first?.unmount(); second?.unmount(); }
+</script>

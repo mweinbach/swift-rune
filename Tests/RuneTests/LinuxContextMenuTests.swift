@@ -103,6 +103,21 @@ struct LinuxContextMenuTests {
         #expect(window.runtime.state.bodyClicks == 1)
     }
 
+    @Test func explicitMnemonicsOpenSubmenusAndSkipDisabledDuplicateKeys() {
+        let window = documentWindow()
+        let formats = PopupMenu().accessKey("x")
+            .item(PopupMenuItem(id: "unavailable", title: "Unavailable", enabled: false).accessKey("d"))
+            .item(PopupMenuItem(id: "pdf", title: "Portable Document").accessKey("d"))
+        let menu = PopupMenu().item("details", "Details").submenu("Export", formats)
+        window.runtime.update { _, tx in
+            tx.popupMenu(menu, at: "trigger") { (s: inout Document, pick, _) in s.picks.append(pick) }
+        }
+        window.settle()
+        window.key(.text("x"))
+        window.key(.text("D"))
+        #expect(window.runtime.state.picks == ["pdf"])
+    }
+
     @Test func keyAnchorKeepsSelectionAndKeyboardTraversesOnlyEnabledRows() throws {
         let window = documentWindow()
         let picker = PopupMenu()

@@ -1,7 +1,7 @@
 import Foundation
 import Rune
 
-// Port of `crates/rune-kit/src/headless/popover.rs` (upstream `1dcbb2c30`): headless anchored
+// Port of `crates/rune-headless/src/popover.rs` (upstream `1dcbb2c30`): headless anchored
 // popover pairing a caller-supplied trigger `El` with a caller-supplied floating surface `El`.
 
 extension Headless {
@@ -11,11 +11,6 @@ extension Headless {
     /// `aria-haspopup`, and `aria-controls`) and, while `open` is true, pushes the caller's
     /// unstyled content surface (plus any dismiss scrim) into `layer` for mounting with `root`.
     public struct Popover<State> {
-        private enum CloseKind {
-            case modal((String) -> Dismiss<State>)
-            case nonModal((String) -> Dismiss<State>)
-        }
-
         private var key: String
         private var triggerEl: El<State>?
         private var contentEl: El<State>?
@@ -29,7 +24,8 @@ extension Headless {
         private var modalWheelOutsideValue: Bool = false
         private var focusReturnValue: Bool = true
         private var dismissValue: Dismiss<State>?
-        private var onCloseKind: CloseKind?
+        private var onCloseHandler: TxHandler?
+        private var linksControls = true
 
         /// Creates a headless popover keyed `key` (closed by default, modal dismissal, `.bottomStart`
         /// placement, `role="dialog"`, `aria-haspopup="dialog"`).
@@ -62,8 +58,11 @@ extension Headless {
 
         /// Preferred placement relative to the trigger (keeps existing gap and collision options).
         public func placement(_ placement: Placement) -> Self {
-            with { $0.floatingValue = FloatingPlacement(placement).gap($0.floatingValue.gapPoints()) }
+            with { $0.floatingValue = $0.floatingValue.preferring(placement) }
         }
+
+        /// Keep the floating surface in the named pane. An empty or missing key uses the window.
+        public func boundary(_ key: String) -> Self { with { $0.floatingValue = $0.floatingValue.boundary(key) } }
 
         /// Distance in points between trigger and floating content (default `4.0`).
         public func gap(_ gap: Float) -> Self { with { $0.floatingValue = $0.floatingValue.gap(gap) } }
@@ -76,6 +75,9 @@ extension Headless {
 
         /// Value for `aria-haspopup` on the trigger (default `.dialog`).
         public func hasPopup(_ popup: HasPopup?) -> Self { with { $0.hasPopupValue = popup } }
+
+        /// Set aria-controls on the trigger while the surface is open.
+        public func controls(_ on: Bool) -> Self { with { $0.linksControls = on } }
 
         /// Accessible label on the floating surface.
         public func label(_ label: String) -> Self { with { $0.labelText = kitNonblank(label) } }
@@ -98,27 +100,23 @@ extension Headless {
         public func dismiss(_ dismiss: Dismiss<State>) -> Self {
             with {
                 $0.dismissValue = dismiss
-                $0.onCloseKind = nil
+                $0.onCloseHandler = nil
             }
         }
 
         /// Registers a close callback for outside presses and Escape.
         public func onClose(_ f: @escaping (inout State) -> Void) -> Self {
-            with {
-                $0.dismissValue = nil
-                $0.onCloseKind = $0.modalValue
-                    ? .modal { k in Dismiss.modal(k, onDismiss: f) }
-                    : .nonModal { k in Dismiss.nonModal(k, onDismiss: f) }
-            }
+            onCloseHandler(TxHandler(f))
         }
 
-        /// Registers a close callback receiving `Tx` for outside presses and Escape.
         public func onCloseTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
+            onCloseHandler(TxHandler(f))
+        }
+
+        public func onCloseHandler(_ handler: TxHandler) -> Self {
             with {
                 $0.dismissValue = nil
-                $0.onCloseKind = $0.modalValue
-                    ? .modal { k in Dismiss.modalTx(k, onDismiss: f) }
-                    : .nonModal { k in Dismiss.nonModalTx(k, onDismiss: f) }
+                $0.onCloseHandler = handler
             }
         }
 
@@ -133,25 +131,24 @@ extension Headless {
             if var t = triggerEl {
                 t = t.expanded(open)
                 if let p = hasPopupValue { t = t.hasPopup(p) }
-                if open { t = t.controls(panelKey) }
+                if open && linksControls { t = t.controls(panelKey) }
                 anchor = anchor.child(t)
             }
             guard open else { return anchor }
 
-            var surface = (contentEl ?? el()).key(panelKey).role(Headless.elementRole(roleValue))
+            var surface = (contentEl ?? el()).key(panelKey).role(roleValue)
             if let labelText { surface = surface.label(labelText) }
             if let descriptionText { surface = surface.description(descriptionText) }
             if focusReturnValue { surface = surface.focusReturn(anchorKey) }
 
             var dismiss = dismissValue
-            if dismiss == nil, let kind = onCloseKind {
-                let sk = "\(key)-scrim"
-                switch kind {
-                case .modal(let f), .nonModal(let f): dismiss = f(sk)
-                }
+            if dismiss == nil, let handler = onCloseHandler {
+                let scrim = "\(key)-scrim"
+                dismiss = modalValue ? .modalHandler(scrim, handler) : .nonModalHandler(scrim, handler)
             }
-            if let dismiss {
-                surface = dismiss.modalWheelOutside(modalWheelOutsideValue).mount(surface, layer: &layer)
+            if var dismiss {
+                if modalWheelOutsideValue { dismiss = dismiss.modalWheelOutside(true) }
+                surface = dismiss.mountAnchored(surface, anchorKey: anchorKey, layer: &layer)
             }
 
             layer.append(floatingValue.apply(surface, anchorKey: anchorKey))

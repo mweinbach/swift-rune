@@ -9,17 +9,21 @@ extension LinuxContextMenu {
         var body = content
         if body.layout.width == .auto { body = body.wFull() }
         if body.layout.height == .auto && !fitsContentHeight { body = body.hFull() }
-        // Margins, flex-item sizing, and positioning relative to a parent have no
-        // effect on a root layout. Putting it in the window must preserve that rule.
+        // Taffy places a root at its leading margin without adding that
+        // margin to its intrinsic size. Reproduce the origin as a relative
+        // inset so the synthetic window never grows or shrinks its child.
+        let root = content.layout
+        let x = root.isAbsolute ? 0 : root.pinLeft ?? -(root.pinRight ?? 0)
+        let y = root.isAbsolute ? 0 : root.pinTop ?? -(root.pinBottom ?? 0)
         body.layout.margin = .all(0)
         body.layout.flexGrow = 0
         body.layout.flexShrink = 0
         body.layout.flexBasis = .auto
         body.layout.alignSelf = .start
         body.layout.isAbsolute = false
-        body.layout.pinLeft = nil
+        body.layout.pinLeft = root.margin.left + x
         body.layout.pinRight = nil
-        body.layout.pinTop = nil
+        body.layout.pinTop = root.margin.top + y
         body.layout.pinBottom = nil
         let window = col().wFull().child(body)
         guard var show, !levels.isEmpty else { return window }

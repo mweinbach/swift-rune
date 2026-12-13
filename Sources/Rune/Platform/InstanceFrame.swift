@@ -1,4 +1,13 @@
 import Foundation
+#if os(Windows)
+import CRuneWin32
+#elseif canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 // =============================================================================
 // Byte-safe single-instance wire framing and launch payload
@@ -191,8 +200,7 @@ public enum InstanceFrame {
         var i = 0
         while i < body.count {
             let tag = body[i]
-            guard i + 5 <= body.count else { return nil }
-            let len = Int(readLE(body, at: i + 1))
+            guard body.count - i >= 5, let len = Int(exactly: readLE(body, at: i + 1)) else { return nil }
             let start = i + 5
             let (end, overflow) = start.addingReportingOverflow(len)
             guard !overflow, end <= body.count else { return nil }
@@ -268,8 +276,8 @@ public enum InstanceFrame {
     /// Decodes a complete framed packet (v3 or v2 header + body), bounded by `maxBody`.
     public static func decode(packet: [UInt8], maxBody: Int = SingleInstance.maxMessageBytes) -> DecodedMessage? {
         guard packet.count >= headLen, let version = version(ofMagic: packet[0..<magicLen]) else { return nil }
-        let len = Int(readLE(packet, at: magicLen))
-        guard len <= maxBody, packet.count >= headLen + len else { return nil }
+        guard let len = Int(exactly: readLE(packet, at: magicLen)),
+              len <= maxBody, len <= packet.count - headLen else { return nil }
         let body = Array(packet[headLen..<(headLen + len)])
         return version == 3 ? decodeV3(body) : decodeV2(body)
     }
@@ -317,7 +325,7 @@ public enum InstanceFrame {
     /// This process's raw arguments after the executable name (`std::env::args_os().skip(1)`).
     public static func currentArguments() -> [OSString] {
         #if os(Windows)
-        return CommandLine.arguments.dropFirst().map { OSString($0) }
+        return InstanceRelaunch.nativeValues(RUNE_LAUNCH_ARGUMENTS)
         #else
         let argc = Int(CommandLine.argc)
         guard argc > 1 else { return [] }
@@ -339,7 +347,16 @@ public enum InstanceFrame {
 
     /// This process's working directory (`std::env::current_dir`), when readable.
     public static func currentDirectory() -> OSString? {
+        #if os(Windows)
+        return InstanceRelaunch.nativeValues(RUNE_LAUNCH_DIRECTORY).first
+        #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+        guard let path = getcwd(nil, 0) else { return nil }
+        defer { free(path) }
+        let bytes = UnsafeRawPointer(path).assumingMemoryBound(to: UInt8.self)
+        return OSString(bytes: Array(UnsafeBufferPointer(start: bytes, count: strlen(path))))
+        #else
         let path = FileManager.default.currentDirectoryPath
         return path.isEmpty ? nil : OSString(path)
+        #endif
     }
 }

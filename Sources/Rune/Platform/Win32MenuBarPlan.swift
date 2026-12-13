@@ -121,9 +121,36 @@ public enum Win32MenuBar {
         title.replacingOccurrences(of: "&", with: "&&").replacingOccurrences(of: "\t", with: " ")
     }
 
+    /// Inserts one mnemonic before the first scalar match, escaping all literal ampersands.
+    public static func formatTitle(_ title: String, accessKey: Character?) -> String {
+        guard let key = accessKey.flatMap(NativeMenuValidator.accessKey) else { return escapeTitle(title) }
+        let needle = String(key).lowercased()
+        var found = false
+        var result = ""
+        result.reserveCapacity(title.utf8.count + 4)
+        for scalar in title.unicodeScalars {
+            switch scalar {
+            case "&": result += "&&"
+            case "\t": result += " "
+            default:
+                if !found && String(scalar).lowercased() == needle {
+                    result += "&"
+                    found = true
+                }
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        if !found { result += "(&" + String(key).uppercased() + ")" }
+        return result
+    }
+
     /// A menu item's title with its right-aligned shortcut hint after a tab (`win32::format_item_label`).
     public static func formatItemLabel(_ title: String, equivalent: Chord?) -> String {
-        let escaped = escapeTitle(title)
+        formatItemLabel(title, accessKey: nil, equivalent: equivalent)
+    }
+
+    public static func formatItemLabel(_ title: String, accessKey: Character?, equivalent: Chord?) -> String {
+        let escaped = formatTitle(title, accessKey: accessKey)
         guard let equivalent else { return escaped }
         return escaped + "\t" + equivalent.menuKeycaps(on: .windows).joined(separator: "+")
     }
@@ -185,36 +212,15 @@ public enum Win32MenuBar {
         for group in groups {
             let entries = planEntries(group.items, ancestorsEnabled: true,
                                       commands: &plan.commands, accelerators: &plan.accelerators)
-            plan.tops.append(Win32TopMenuPlan(name: group.name, title: escapeTitle(labelMenu(group.name)),
-                                              entries: entries))
+            let key = group.items.lazy.compactMap { $0.menuAccessKeyChar }.first
+            let title = formatTitle(labelMenu(group.name), accessKey: key)
+            plan.tops.append(Win32TopMenuPlan(name: group.name, title: title, entries: entries))
         }
         return plan
     }
 
-    /// Orders entries within one menu by `afterId`, matching macOS's anchor semantics: items naming
-    /// the same anchor chain in the order given, and an anchor not in this menu appends at the end
-    /// (`win32::order_entries`).
     static func orderEntries<State>(_ entries: [NativeMenuItem<State>]) -> [NativeMenuItem<State>] {
-        var ordered: [Int] = []
-        // The last item placed after each anchor, so chained items keep their order.
-        var chained: [(anchor: String, offset: Int)] = []
-        for (offset, entry) in entries.enumerated() {
-            var insertAt: (anchor: String, index: Int)?
-            if let anchor = entry.afterId {
-                let position = chained.first(where: { $0.anchor == anchor })
-                    .flatMap { link in ordered.firstIndex(of: link.offset) }
-                    ?? ordered.firstIndex { !entries[$0].isSeparator && entries[$0].id == anchor }
-                insertAt = position.map { (anchor, $0 + 1) }
-            }
-            if let insertAt {
-                ordered.insert(offset, at: insertAt.index)
-                chained.removeAll { $0.anchor == insertAt.anchor }
-                chained.append((insertAt.anchor, offset))
-            } else {
-                ordered.append(offset)
-            }
-        }
-        return ordered.map { entries[$0] }
+        NativeMenuValidator.orderEntries(entries)
     }
 
     private static func planEntries<State>(
@@ -231,7 +237,7 @@ public enum Win32MenuBar {
                 let enabled = ancestorsEnabled && item.enabled
                 let planned = planEntries(children, ancestorsEnabled: enabled,
                                           commands: &commands, accelerators: &accelerators)
-                out.append(.submenu(label: escapeTitle(item.title),
+                out.append(.submenu(label: formatTitle(item.title, accessKey: item.accessKeyChar),
                                     flags: submenuFlags(enabled: enabled, checked: item.checked),
                                     children: planned))
             } else {
@@ -246,7 +252,7 @@ public enum Win32MenuBar {
                         keysFirst: item.keysFirst))
                 }
                 out.append(.action(commandId: commandId,
-                                   label: formatItemLabel(item.title, equivalent: chord),
+                                   label: formatItemLabel(item.title, accessKey: item.accessKeyChar, equivalent: chord),
                                    flags: actionFlags(enabled: enabled, checked: item.checked)))
             }
         }

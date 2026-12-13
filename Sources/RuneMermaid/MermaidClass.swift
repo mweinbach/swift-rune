@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -245,11 +246,18 @@ enum ClassParser {
                   let toIdx = ensureClass(rightId),
                   budget() else { return false }
 
-            var parts: [String] = []
-            if let lc = leftCard, !lc.isEmpty { parts.append(lc) }
-            if let lbl = labelPart, !lbl.isEmpty { parts.append(lbl) }
-            if let rc = rightCard, !rc.isEmpty { parts.append(rc) }
-            let label = parts.isEmpty ? nil : parts.joined(separator: " · ")
+            var label: String?
+            func addLabel(_ part: String?) {
+                guard let part, !part.isEmpty else { return }
+                if label == nil { label = part }
+                else {
+                    label?.append(" · ")
+                    label?.append(part)
+                }
+            }
+            addLabel(leftCard)
+            addLabel(labelPart)
+            addLabel(rightCard)
 
             let from: Int
             let to: Int
@@ -455,3 +463,4 @@ enum ClassDrawer {
         )
     }
 }
+#endif

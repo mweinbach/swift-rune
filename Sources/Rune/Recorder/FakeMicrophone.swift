@@ -10,11 +10,18 @@ public enum MediaPlaybackGate {
     }
 
     public static func enable() {
-        lock.withLock { _enabled = true }
+        let first = lock.withLock {
+            if _enabled { return false }
+            _enabled = true
+            return true
+        }
+        guard first else { return }
         #if canImport(AVFoundation) && !os(watchOS)
         Player.startPreexistingApplePlayers()
         #elseif canImport(CRuneMedia)
         Player.startPreexistingDesktopPlayers()
+        #elseif os(Android)
+        for player in AndroidPlayers.shared.live() { player.enable() }
         #endif
         #if os(WASI)
         // Browser audio clips created before playback was allowed start now (upstream dad596564).
@@ -51,6 +58,8 @@ public enum RecordFormat: String, Sendable, Equatable, Codable {
     case aac
     /// 16-bit PCM WAV.
     case wav
+    /// Opus audio in a WebM container.
+    case opusWebM
 }
 
 /// Where a recorder is.
@@ -70,7 +79,7 @@ public enum RecorderState: Sendable, Equatable {
 }
 
 /// Microphone access, as the system reports it.
-public enum MicPermission: String, Sendable, Equatable {
+public enum MicPermission: String, Sendable, Equatable, Codable {
     case granted
     case denied
     case undetermined
@@ -80,7 +89,7 @@ public enum MicPermission: String, Sendable, Equatable {
 /// A finished recording.
 public struct Recording: Sendable, Equatable {
     public var url: URL
-    public var path: String { url.path }
+    public var path: String { url.isFileURL ? url.path : url.absoluteString }
     /// Seconds of audio, pauses excluded.
     public var duration: Double
 
@@ -122,7 +131,7 @@ public struct FakeMicrophone: Sendable, Equatable {
     // Legacy compatibility stored/computed helpers
     public var sampleRate: Int {
         switch signal {
-        case let .samples(rate, _): return Int(rate)
+        case let .samples(rate, _): return Int(clamping: rate)
         default: return 48_000
         }
     }
@@ -278,7 +287,8 @@ public struct FakeMicrophone: Sendable, Equatable {
         case .success(let inp): input = inp
         case .failure: input = FakeInput(rate: Self.defaultRate, kind: .silence)
         }
-        let frames = UInt64(max(0.0, durationSeconds * Double(input.rate)).rounded(.down))
+        guard durationSeconds.isFinite,
+              let frames = UInt64(exactly: max(0.0, durationSeconds * Double(input.rate)).rounded(.down)) else { return Data() }
         return Self.encodeWAVData(input: input, frames: frames) ?? Data()
     }
 
@@ -296,14 +306,14 @@ public struct FakeMicrophone: Sendable, Equatable {
             withUnsafeBytes(of: le) { put(at, Array($0)) }
         }
         put(0, Array("RIFF".utf8))
-        putU32(4, 36 &+ dataBytes)
+        putU32(4, UInt32(clamping: 36 + UInt64(dataBytes)))
         put(8, Array("WAVEfmt ".utf8))
         putU32(16, 16)
         putU16(20, 1) // PCM
         putU16(22, channels)
         putU32(24, rate)
-        putU32(28, rate &* UInt32(channels) &* 2)
-        putU16(32, channels * 2)
+        putU32(28, UInt32(clamping: UInt64(rate) * UInt64(channels) * 2))
+        putU16(32, UInt16(clamping: UInt32(channels) * 2))
         putU16(34, 16)
         put(36, Array("data".utf8))
         putU32(40, dataBytes)
@@ -311,8 +321,8 @@ public struct FakeMicrophone: Sendable, Equatable {
     }
 
     internal static func encodeWAVData(input: FakeInput, frames: UInt64) -> Data? {
+        guard frames <= min(UInt64(UInt32.max) - 36, UInt64(Int.max) - 44) / 2 else { return nil }
         let byteCount64 = frames * 2
-        guard byteCount64 <= UInt64(UInt32.max) - 36 else { return nil }
         var out = wavHeader(rate: input.rate, dataBytes: UInt32(byteCount64))
         out.reserveCapacity(44 + Int(byteCount64))
         for i in 0..<frames {
@@ -324,10 +334,6 @@ public struct FakeMicrophone: Sendable, Equatable {
     }
 
     internal static func writeWAV(to url: URL, input: FakeInput, frames: UInt64) -> Result<Void, RecorderError> {
-        let byteCount64 = frames * 2
-        guard byteCount64 <= UInt64(UInt32.max) - 36 else {
-            return .failure("the recording is too long for a WAV file")
-        }
         guard let data = encodeWAVData(input: input, frames: frames) else {
             return .failure("the recording is too long for a WAV file")
         }
@@ -362,17 +368,17 @@ public struct FakeMicrophone: Sendable, Equatable {
         var fmtOffset: Int?
         var dataRange: Range<Int>?
         var at = 12
-        while at + 8 <= b.count {
-            let len = Int(u32(at + 4))
+        while at <= b.count - 8 {
+            let len = Int(clamping: u32(at + 4))
             let start = at + 8
-            let end = min(b.count, start &+ len)
+            let end = start + min(len, b.count - start)
             let tag = String(decoding: b[at..<(at + 4)], as: UTF8.self)
             if tag == "fmt ", end - start >= 16 {
                 fmtOffset = start
             } else if tag == "data" {
                 dataRange = start..<end
             }
-            at = end + (len & 1)
+            at = end == b.count ? end : end + (len & 1)
         }
         guard let f = fmtOffset, let dRange = dataRange else {
             return .failure(.message("no fmt or data chunk"))

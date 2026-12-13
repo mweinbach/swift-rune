@@ -23,12 +23,14 @@ extension ScrollBarMetrics {
 public struct ScrollBarArrowColors: Sendable, Equatable {
     public var ink: Color
     public var inkHover: Color
+    public var inkPress: Color?
     public var hover: Color
     public var press: Color
 
-    public init(ink: Color, inkHover: Color, hover: Color, press: Color) {
+    public init(ink: Color, inkHover: Color, inkPress: Color? = nil, hover: Color, press: Color) {
         self.ink = ink
         self.inkHover = inkHover
+        self.inkPress = inkPress
         self.hover = hover
         self.press = press
     }
@@ -97,7 +99,11 @@ extension KitScrollBarStyle {
         s.trackRadius = 0.0
         s.width = ScrollBarMetrics.windowsThumb
         s.hoverWidth = ScrollBarMetrics.windowsThumb
-        return s
+        guard let highlight = kit.forced else { return s }
+        return s.systemContrast(SystemContrast(
+            window: kit.c.bgBase, text: kit.c.textBase, highlight: highlight, highlightText: kit.c.textContrast,
+            disabled: kit.c.textFaint, button: kit.c.bgBase, buttonText: kit.c.textBase, link: highlight
+        ))
     }
 
     /// Corner radius for the thumb element: the style's explicit radius capped at a full pill
@@ -121,5 +127,37 @@ extension KitScrollBarStyle {
         #else
         return shiftJumps
         #endif
+    }
+}
+
+public extension KitScrollBarStyle {
+    private func mapArrows(_ configure: (inout ScrollBarArrowColors) -> Void) -> Self {
+        guard var colors = arrows else { return self }
+        configure(&colors)
+        var copy = self
+        copy.arrows = colors
+        return copy
+    }
+
+    func arrowInk(_ color: Color) -> Self { mapArrows { $0.ink = color } }
+    func arrowInkHover(_ color: Color) -> Self { mapArrows { $0.inkHover = color } }
+    func arrowInkPress(_ color: Color) -> Self { mapArrows { $0.inkPress = color } }
+    func arrowHover(_ color: Color) -> Self { mapArrows { $0.hover = color } }
+    func arrowPress(_ color: Color) -> Self { mapArrows { $0.press = color } }
+
+    /// Apply the platform palette to every visible part. Following overrides
+    /// can customize individual slots. Arrowless styles remain arrowless.
+    func systemContrast(_ palette: SystemContrast?) -> Self {
+        guard let palette else { return self }
+        var result = thumb(palette.buttonText).thumbHover(palette.highlight)
+            .thumbPress(palette.highlight).track(palette.window).trackBorder(1, palette.buttonText)
+        result.trackHoverColor = nil
+        return result.mapArrows {
+            $0.ink = palette.buttonText
+            $0.inkHover = palette.highlightText
+            $0.inkPress = palette.button
+            $0.hover = palette.highlight
+            $0.press = palette.buttonText
+        }
     }
 }

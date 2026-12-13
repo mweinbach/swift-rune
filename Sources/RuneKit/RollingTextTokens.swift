@@ -67,11 +67,14 @@ public enum RollingTextTokens {
             if int != next.int {
                 return next.int > int ? 1 : -1
             }
-            let n = max(frac.utf8.count, next.frac.utf8.count)
-            let a = frac + String(repeating: "0", count: n - frac.utf8.count)
-            let b = next.frac + String(repeating: "0", count: n - next.frac.utf8.count)
-            if b == a { return 0 }
-            return b > a ? 1 : -1
+            var left = frac.utf8.makeIterator()
+            var right = next.frac.utf8.makeIterator()
+            for _ in 0..<max(frac.utf8.count, next.frac.utf8.count) {
+                let a = left.next() ?? 48
+                let b = right.next() ?? 48
+                if a != b { return b > a ? 1 : -1 }
+            }
+            return 0
         }
     }
 
@@ -94,14 +97,18 @@ public enum RollingTextTokens {
 
     /// Rust `char::is_alphanumeric`: Unicode Alphabetic or Numeric.
     static func isAlphanumeric(_ g: String) -> Bool {
-        g.unicodeScalars.allSatisfy { $0.properties.isAlphabetic || $0.properties.numericType != nil }
+        if g.utf8.count == 1, let byte = g.utf8.first {
+            return (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+        }
+        return g.unicodeScalars.allSatisfy { $0.properties.isAlphabetic || $0.properties.numericType != nil }
     }
 
     /// Whether the label holds right-to-left or bidi-control text. Its glyphs can't be set one cell
     /// at a time without changing their visual order, so it shows as one text, as rolling-number
     /// leaves such a value unanimated.
     public static func bidi(_ text: String) -> Bool {
-        text.unicodeScalars.contains { s in
+        guard text.utf8.contains(where: { $0 >= 128 }) else { return false }
+        return text.unicodeScalars.contains { s in
             switch s.value {
             case 0x0590...0x08FF, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069, 0xFB1D...0xFEFF:
                 return true
@@ -113,6 +120,7 @@ public enum RollingTextTokens {
 
     public static func split(_ text: String) -> Split {
         var g: [(at: Int, text: String)] = []
+        g.reserveCapacity(text.utf8.count)
         var offset = 0
         for ch in text {
             let s = String(ch)
@@ -167,14 +175,19 @@ public enum RollingTextTokens {
                 let k = start - 1
                 tokens.append(token("n\(n)c\(g[k].text)", "n\(n)c", k, .symbol))
             }
-            var place = (start..<intEnd).filter { digitAt($0) }.count
+            var place = 0
+            for k in start..<intEnd where digitAt(k) { place += 1 }
+            mag.int.reserveCapacity(place)
+            if decimal { mag.frac.reserveCapacity(end - intEnd - 1) }
             for k in start..<intEnd {
                 if digitAt(k) {
                     place -= 1
                     mag.int += g[k].text
-                    tokens.append(token("n\(n)d\(place)", "n\(n)d\(place)", k, .digit(digitValue(k))))
+                    let key = "n\(n)d\(place)"
+                    tokens.append(token(key, key, k, .digit(digitValue(k))))
                 } else {
-                    tokens.append(token("n\(n)g\(place)", "n\(n)g\(place)", k, .group))
+                    let key = "n\(n)g\(place)"
+                    tokens.append(token(key, key, k, .group))
                 }
             }
             if decimal {
@@ -182,11 +195,14 @@ public enum RollingTextTokens {
                 for (f, k) in ((intEnd + 1)..<end).enumerated() {
                     let place = -f - 1
                     mag.frac += g[k].text
-                    tokens.append(token("n\(n)d\(place)", "n\(n)d\(place)", k, .digit(digitValue(k))))
+                    let key = "n\(n)d\(place)"
+                    tokens.append(token(key, key, k, .digit(digitValue(k))))
                 }
             }
-            let trimmed = String(mag.int.drop { $0 == "0" })
-            mag.int = trimmed.isEmpty ? "0" : trimmed
+            if mag.int.utf8.first == 48 {
+                let trimmed = mag.int.drop { $0 == "0" }
+                mag.int = trimmed.isEmpty ? "0" : String(trimmed)
+            }
             numbers.append(mag)
             segments.append([])
             i = end

@@ -1,10 +1,46 @@
 #if os(Windows)
 import CRuneDesktopText
+import Dispatch
 internal import _FoundationICU
 
 enum WindowsWordSegmenter {
-    static func start() { rune_windows_segmenter_start() }
-    static func firstFramePresented() { rune_windows_segmenter_presented() }
+    private static let dictionaries = DictionaryLoadTable()
+
+    // The hooks remain in the host, but ASCII windows need no DLL or worker.
+    static func start() {}
+
+    static func firstFramePresented() {
+        let pending = dictionaries.firstFramePresented()
+        for language in DictionaryLanguage.allCases where pending & language.bit != 0 {
+            _ = ready(language)
+        }
+    }
+
+    private static func ready(_ language: DictionaryLanguage) -> Bool {
+        switch dictionaries.encounter(language) {
+        case .useICU: return true
+        case .fallback: return false
+        case .warmAndFallback:
+            DispatchQueue.global(qos: .utility).async {
+                // Use one temporary iterator during startup. Only the actual
+                // editor thread should retain the per-language iterator.
+                let success = bounds(language.sample, language, reuse: false) != nil
+                dictionaries.transition(language, success ? .warmSucceeded : .warmFailed)
+            }
+            return false
+        }
+    }
+
+    private static func bounds(_ text: String, _ language: DictionaryLanguage, reuse: Bool = true) -> [Int]? {
+        DictionaryScratch.withOffsets(text) { pointer, units, ends in
+            rune_windows_dictionary_word_ends(Int32(language.rawValue), pointer, units, ends, reuse ? 1 : 0)
+        }
+    }
+
+    static func wordBounds(_ text: String, _ language: DictionaryLanguage) -> [Int]? {
+        guard ready(language) else { return nil }
+        return bounds(text, language)
+    }
 
     /// Before System32's dictionaries are ready ICU4X uses the rule-based
     /// word breaks, grouping contiguous complex-script text by language.
@@ -40,55 +76,22 @@ enum WindowsWordSegmenter {
         return ends.sorted()
     }
 
-    /// Replace only the interior word flags of dictionary-script runs, retaining
-    /// the visual caret's standard UAX word flags elsewhere.
+    /// Replace only the interior word flags of ready dictionary runs,
+    /// leaving the caller's supplied UAX word flags untouched elsewhere.
     static func visualWordBreaks(_ standard: Set<Int>, in text: String) -> Set<Int> {
-        guard text.utf8.contains(where: { $0 >= 0xe0 }),
-              let length = Int32(exactly: text.utf16.count) else { return standard }
-        let utf16 = Array(text.utf16)
-        var flags = [UInt8](repeating: 0, count: utf16.count + 1)
-        var byte = 0, unit = 0
-        for scalar in text.unicodeScalars {
-            if standard.contains(byte) { flags[unit] = 1 }
-            unit += scalar.utf16.count
-            byte += scalar.utf8.count
-        }
-        if standard.contains(byte) { flags[unit] = 1 }
-        guard rune_windows_visual_word_breaks(utf16, length, &flags) != 0 else { return standard }
-        var result: Set<Int> = []
-        byte = 0
-        unit = 0
-        for scalar in text.unicodeScalars {
-            if flags[unit] != 0 { result.insert(byte) }
-            unit += scalar.utf16.count
-            byte += scalar.utf8.count
-        }
-        if flags[unit] != 0 { result.insert(byte) }
-        return result
+        TextSegmenter.refineDictionaryWords(standard, in: text, segment: wordBounds)
     }
 
-    /// UTF-8 word ends for selection. A cold or missing system ICU leaves the
-    /// synchronous Unicode rule fallback available even on the first frame.
+    /// The optional query exposes dictionary readiness to desktop hosts.
+    /// Selection itself uses all ready languages and keeps cold runs intact.
     static func boundaries(in text: String) -> [Int]? {
-        guard let length = Int32(exactly: text.utf16.count) else { return nil }
-        if length == 0 { return [] }
-        let utf16 = Array(text.utf16)
-        var ends = [Int32](repeating: 0, count: utf16.count)
-        let count = rune_windows_word_ends(utf16, length, &ends)
-        guard count >= 0 else { return nil }
-        var bytes: [Int] = []
-        bytes.reserveCapacity(Int(count))
-        var unit = 0, byte = 0, i = 0
-        for scalar in text.unicodeScalars {
-            unit += scalar.utf16.count
-            byte += scalar.utf8.count
-            if i < count, ends[i] == unit {
-                bytes.append(byte)
-                i += 1
-            }
+        var complete = true
+        let ends = TextSegmenter.wordsWithComplexSegmenter(text) { run, language in
+            let found = wordBounds(run, language)
+            if found == nil { complete = false }
+            return found
         }
-        if bytes.last != byte { bytes.append(byte) }
-        return bytes
+        return complete ? ends : nil
     }
 }
 #endif

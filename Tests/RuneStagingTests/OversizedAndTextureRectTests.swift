@@ -78,7 +78,7 @@ struct OversizedAndTextureRectTests {
 
     // MARK: - Portable In-Memory Staging Pool Tests (crates/rune-staging/src/tests.rs)
 
-    @Test("tests.rs: 2 MiB and 4 MiB chunks are kept and reused within KEEP_BYTES; 8 MiB first+second allocates 2")
+    @Test("tests.rs: 2 MiB normal, recurring 4 and 8 MiB oversized chunks are reused")
     func largeChunksUpToKeepBytesAreReused() {
         let backend = InMemoryStagingBackend()
         let tex = InMemoryStagingTexture(width: 1024, height: 1024, bytesPerPixel: 4)
@@ -94,7 +94,7 @@ struct OversizedAndTextureRectTests {
         }
         #expect(staging2m.stats.chunks == 1, "2 MiB chunk should be kept and reused")
 
-        // 4 MiB: full 1024x1024 RGBA8 page, equal to KEEP_BYTES.
+        // A 4 MiB page exceeds the active 2 MiB ring, so only recurring writes are pooled.
         let staging4m = Staging(backend: backend)
         let rows4m = [UInt8](repeating: 0xBB, count: 4 << 20)
         for _ in 0..<4 {
@@ -103,7 +103,9 @@ struct OversizedAndTextureRectTests {
             staging4m.flush(into: enc)
             backend.submit(enc)
         }
-        #expect(staging4m.stats.chunks == 1, "4 MiB chunk should be kept and reused")
+        #expect(staging4m.stats.chunks == 2)
+        #expect(staging4m.debugKeptNormalBytes() == 0)
+        #expect(staging4m.debugKeptOversized() == (1, 4 << 20))
 
         // 8 MiB: exceeds KEEP_BYTES; first upload is one-shot (dropped), second allocates recyclable chunk -> 2 chunks.
         let staging8m = Staging(backend: backend)
@@ -118,15 +120,15 @@ struct OversizedAndTextureRectTests {
         #expect(staging8m.stats.chunks == 2, "8 MiB chunk exceeds KEEP_BYTES and first upload is one-shot")
     }
 
-    @Test("tests.rs: stage picks smallest fitting free chunk")
-    func stagePicksSmallestFittingFreeChunk() {
+    @Test("tests.rs: stage picks smallest fitting free chunk", arguments: [1, 2])
+    func stagePicksSmallestFittingFreeChunk(megabytes: Int) {
         let backend = InMemoryStagingBackend()
         let tex = InMemoryStagingTexture(width: 1024, height: 512, bytesPerPixel: 4)
         let staging = Staging(backend: backend)
-        let large = [UInt8](repeating: 1, count: 2 << 20)
+        let large = [UInt8](repeating: 1, count: megabytes << 20)
         let small = [UInt8](repeating: 2, count: 4096)
 
-        // Push a 2 MiB chunk onto free list first, then both 2 MiB and 128 KiB return.
+        // Warm a large chunk first, then return the large and a 128 KiB chunk together.
         staging.writeTextureRows(tex, y: 0, rows: large)
         do {
             let enc = backend.createCommandEncoder()
@@ -140,9 +142,9 @@ struct OversizedAndTextureRectTests {
             staging.flush(into: enc)
             backend.submit(enc)
         }
-        #expect(staging.stats.chunks == 2, "one 2 MiB chunk and one 128 KiB chunk")
+        #expect(staging.stats.chunks == 2)
 
-        // Next frame writes small first, then large: small must pick the 128 KiB chunk so large reuses 2 MiB.
+        // The 1 MiB pair fits together. The 2 MiB pair must evict the old large chunk.
         staging.writeTextureRows(tex, y: 0, rows: small)
         staging.writeTextureRows(tex, y: 0, rows: large)
         do {
@@ -150,7 +152,14 @@ struct OversizedAndTextureRectTests {
             staging.flush(into: enc)
             backend.submit(enc)
         }
-        #expect(staging.stats.chunks == 2, "small write must pick 128 KiB chunk, leaving 2 MiB chunk free")
+        if megabytes == 1 {
+            #expect(staging.stats.chunks == 2)
+            #expect(staging.debugKeptNormalBytes() == (1 << 20) + Staging.chunkSize)
+        } else {
+            #expect(staging.stats.chunks == 3)
+            #expect(staging.debugKeptNormalBytes() == 2 << 20)
+        }
+        #expect(tex.readBytes().prefix(large.count).allSatisfy { $0 == 1 })
     }
 
     @Test("tests.rs: one-shot oversized retains 0 bytes and preserves lost counter")
@@ -249,11 +258,11 @@ struct OversizedAndTextureRectTests {
         #expect(kept.count >= 1 && kept.bytes <= 20 << 20)
     }
 
-    @Test("tests.rs: oversized pool bounds (2 chunks, 32 MiB), >32 MiB one-shot, small isolation, and 2x slack limit")
+    @Test("tests.rs: oversized pool bounds (2 chunks, 20 MiB), >20 MiB one-shot, small isolation, and 2x slack limit")
     func oversizedPoolBoundsAnd2xSlackLimit() {
         let backend = InMemoryStagingBackend()
 
-        // > 32 MiB is never kept even when repeated.
+        // > 20 MiB is never kept even when repeated.
         let buf36m = InMemoryStagingBuffer(size: 36 << 20)
         let data36m = [UInt8](repeating: 0x11, count: 36 << 20)
         let st36m = Staging(backend: backend)
@@ -263,11 +272,11 @@ struct OversizedAndTextureRectTests {
             st36m.flush(into: enc)
             backend.submit(enc)
         }
-        #expect(st36m.stats.chunks == 3, "> 32 MiB writes are always one-shot")
+        #expect(st36m.stats.chunks == 3, "> 20 MiB writes are always one-shot")
         let kept36m = st36m.debugKeptOversized()
         #expect(kept36m.count == 0 && kept36m.bytes == 0)
 
-        // Byte cap: two 20 MiB chunks cannot both stay under 32 MiB, so oldest is evicted.
+        // Byte cap: two 20 MiB chunks cannot both stay under 20 MiB, so oldest is evicted.
         let deferredBackend = InMemoryStagingBackend()
         deferredBackend.onSubmitEncoder = { _ in }
         let buf24m = InMemoryStagingBuffer(size: 24 << 20)
@@ -291,7 +300,7 @@ struct OversizedAndTextureRectTests {
         let afterArm = st.debugKeptOversized()
         #expect(afterArm.count == 1 && afterArm.bytes == 20 << 20)
 
-        // Submit two 20 MiB chunks concurrently: when both return, total 40 MiB > 32 MiB so only 1 (20 MiB) stays.
+        // Submit two 20 MiB chunks concurrently: when both return, total 40 MiB > 20 MiB so only 1 (20 MiB) stays.
         let enc1 = deferredBackend.createCommandEncoder() as! InMemoryStagingEncoder
         st.writeBuffer(buf24m, offset: 0, data: data20m)
         st.flush(into: enc1)
@@ -303,9 +312,9 @@ struct OversizedAndTextureRectTests {
         enc1.finishAndRun()
         enc2.finishAndRun()
         let afterCap = st.debugKeptOversized()
-        #expect(afterCap.count == 1 && afterCap.bytes == 20 << 20, "32 MiB byte cap evicts oldest 20 MiB chunk")
+        #expect(afterCap.count == 1 && afterCap.bytes == 20 << 20, "20 MiB byte cap evicts oldest 20 MiB chunk")
 
-        // Small <= 4 MiB write must NOT steal the 20 MiB oversized chunk.
+        // Small <= 2 MiB write must NOT steal the 20 MiB oversized chunk.
         let chunksBeforeSmall = st.stats.chunks
         st.writeBuffer(buf24m, offset: 0, data: small)
         flushAndFinish(st)
@@ -319,10 +328,10 @@ struct OversizedAndTextureRectTests {
         flushAndFinish(st)
         #expect(st.stats.chunks == chunksBefore8m + 1, "8 MiB write must not pin 20 MiB chunk (> 2x slack)")
         let after8m = st.debugKeptOversized()
-        #expect(after8m.count == 2 && after8m.bytes == 28 << 20)
+        #expect(after8m.count == 1 && after8m.bytes == 8 << 20)
     }
 
-    @Test("tests.rs: oversized evicts after 60 idle/empty flushes and on trimOversized + hasOversizedInFlight")
+    @Test("tests.rs: oversized evicts after 12 idle/empty flushes and on trimOversized + hasOversizedInFlight")
     func oversizedEvictsAfterIdleFlushesAndOnTrimOversized() {
         let backend = InMemoryStagingBackend()
         let buf = InMemoryStagingBuffer(size: 10 << 20)
@@ -335,7 +344,7 @@ struct OversizedAndTextureRectTests {
             backend.submit(enc)
         }
 
-        // 1. Flush-count TTL eviction after 60 non-oversized flushes.
+        // 1. Flush-count TTL eviction after 12 non-oversized flushes.
         let st = Staging(backend: backend)
         st.writeBuffer(buf, offset: 0, data: small)
         flushAndWait(st)
@@ -354,7 +363,7 @@ struct OversizedAndTextureRectTests {
         st.writeBuffer(buf, offset: 0, data: small)
         flushAndWait(st)
         #expect(st.debugKeptOversized() == (0, 0), "evicted after OVERSIZED_IDLE_FLUSHES non-oversized flushes")
-        #expect(st.debugKeptNormalBytes() == Staging.chunkSize, "normal <= 4 MiB chunk stays kept")
+        #expect(st.debugKeptNormalBytes() == Staging.chunkSize, "normal <= 2 MiB chunk stays kept")
 
         // Even empty flushes (e.g. Metal Direct path where staging is not busy) age out the pool.
         for _ in 0..<2 {
@@ -394,7 +403,7 @@ struct OversizedAndTextureRectTests {
         #expect(!st2.hasOversizedInFlight, "in-flight clears once GPU completes and returns chunk")
         st2.trimOversized()
         #expect(st2.debugKeptOversized() == (0, 0), "trimOversized drops returned and free oversized chunks")
-        #expect(st2.debugKeptNormalBytes() == Staging.chunkSize, "trimOversized keeps normal <= 4 MiB chunks")
+        #expect(st2.debugKeptNormalBytes() == Staging.chunkSize, "trimOversized keeps normal <= 2 MiB chunks")
     }
 
     @Test("tests.rs: writeTextureRect writes unaligned subrects without clobbering neighbors")

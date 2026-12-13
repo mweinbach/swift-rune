@@ -1,4 +1,9 @@
 import Foundation
+@_spi(RuneRuntime) import RuneI18n
+#if os(Linux)
+import CRuneLinux
+import Dispatch
+#endif
 
 // =============================================================================
 // Linux Desktop Services, Color Scheme, Settings Portal, Languages, Text Scale,
@@ -171,7 +176,7 @@ public extension DesktopSetting {
 
 /// Thread-safe deduplicating dispatcher for desktop setting watches (`platform/desktop_settings.rs`).
 public final class DesktopSettingsRegistry: @unchecked Sendable {
-    public static let shared = DesktopSettingsRegistry()
+    public static let shared = DesktopSettingsRegistry(native: true)
 
     private struct Entry {
         var namespace: String
@@ -183,8 +188,15 @@ public final class DesktopSettingsRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var nextId: UInt64 = 1
     private var watches: [UInt64: Entry] = [:]
+    private let native: Bool
+    #if os(Linux)
+    private let delivery = DispatchQueue(label: "rune-desktop-settings")
+    private var pending: [(id: UInt64, value: DesktopSetting)] = []
+    private var dispatching = false
+    #endif
 
-    public init() {}
+    public init() { native = false }
+    private init(native: Bool) { self.native = native }
 
     /// Registers a watch for `(namespace, key)`. Cancelling/deallocating the returned handle unregisters it.
     public func watch(
@@ -198,14 +210,83 @@ public final class DesktopSettingsRegistry: @unchecked Sendable {
             watches[assigned] = Entry(namespace: namespace, key: key, last: nil, onChange: onChange)
             return assigned
         }
+        #if os(Linux)
+        if native, !namespace.utf8.contains(0), !key.utf8.contains(0) {
+            rune_linux_desktop_setting_watch(id, namespace, key) { id, kind, signed, unsigned, real, string in
+                let value: DesktopSetting
+                switch Int(kind) {
+                case RUNE_DESKTOP_BOOL: value = .bool(signed != 0)
+                case RUNE_DESKTOP_SIGNED: value = .int(signed)
+                case RUNE_DESKTOP_UNSIGNED: value = .uint(unsigned)
+                case RUNE_DESKTOP_DOUBLE: value = .double(real)
+                case RUNE_DESKTOP_STRING:
+                    guard let string else { return }
+                    value = .str(String(cString: string))
+                default: return
+                }
+                DesktopSettingsRegistry.shared.enqueue(id: id, value: value)
+            }
+        }
+        #endif
         return DesktopSettingWatch(id: id) { [weak self] in
             self?.unwatch(id)
         }
     }
 
     public func unwatch(_ id: UInt64) {
-        lock.withLock { _ = watches.removeValue(forKey: id) }
+        let removed = lock.withLock { watches.removeValue(forKey: id) }
+        #if os(Linux)
+        if native, let removed, !removed.namespace.utf8.contains(0), !removed.key.utf8.contains(0) {
+            rune_linux_desktop_setting_unwatch(id)
+        }
+        #else
+        _ = removed
+        #endif
     }
+
+    #if os(Linux)
+    /// Keep user callbacks off the D-Bus thread. A callback can cancel
+    /// itself or create another watch without re-entering the registry.
+    func enqueue(id: UInt64, value: DesktopSetting) {
+        let schedule = lock.withLock {
+            guard watches[id] != nil else { return false }
+            pending.append((id, value))
+            guard !dispatching else { return false }
+            dispatching = true
+            return true
+        }
+        if schedule { delivery.async { self.drain() } }
+    }
+
+    private func drain() {
+        while true {
+            let batch = lock.withLock { () -> [(id: UInt64, value: DesktopSetting)] in
+                guard !pending.isEmpty else {
+                    dispatching = false
+                    return []
+                }
+                let count = min(pending.count, 64)
+                var latest: [(id: UInt64, value: DesktopSetting)] = []
+                for update in pending.prefix(count) {
+                    latest.removeAll { $0.id == update.id }
+                    latest.append(update)
+                }
+                pending.removeFirst(count)
+                return latest
+            }
+            if batch.isEmpty { return }
+            for (id, value) in batch {
+                let callback = lock.withLock { () -> (@Sendable (DesktopSetting) -> Void)? in
+                    guard var entry = watches[id], value != entry.last else { return nil }
+                    entry.last = value
+                    watches[id] = entry
+                    return entry.onChange
+                }
+                callback?(value)
+            }
+        }
+    }
+    #endif
 
     /// Delivers a portal setting change to matching watches, deduplicating consecutive equal values.
     public func offer(namespace: String, key: String, value: DesktopSetting) {
@@ -243,57 +324,85 @@ public func desktopSetting(
 // MARK: - Preferred User Languages (`languages.rs`)
 
 public enum PlatformLanguages {
-    /// Trims whitespace, drops empty entries, and removes duplicates while keeping preference order.
     public static func normalize<S: Sequence>(_ languages: S) -> [String] where S.Element == String {
-        var out: [String] = []
-        for raw in languages {
-            let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tag.isEmpty && !out.contains(tag) {
-                out.append(tag)
-            }
-        }
-        return out
+        PreferredLanguages.normalize(languages)
     }
 
-    /// Parses a Windows double-NUL-terminated (`REG_MULTI_SZ`) UTF-16 language list.
+    public static func pushTag(_ output: inout [String], _ raw: String) {
+        PreferredLanguages.pushTag(&output, raw)
+    }
+
     public static func parseWideMultiSz(_ units: [UInt16]) -> [String] {
-        var segments: [String] = []
-        var current: [UInt16] = []
-        for u in units {
-            if u == 0 {
-                if current.isEmpty { break }
-                segments.append(String(decoding: current, as: UTF16.self))
-                current.removeAll(keepingCapacity: true)
-            } else {
-                current.append(u)
-            }
-        }
-        if !current.isEmpty {
-            segments.append(String(decoding: current, as: UTF16.self))
-        }
-        return normalize(segments)
+        PreferredLanguages.parseWideMultiSZ(units)
     }
 
-    /// Parses POSIX locale variables (`LANGUAGE` colon list, then `LC_ALL`, `LC_MESSAGES`, `LANG`),
-    /// stripping `.codeset` / `@modifier`, replacing `_` with `-`, and dropping `C`, `POSIX`, duplicates.
     public static func posixLanguages(env: (String) -> String?) -> [String] {
-        var out: [String] = []
-        var candidates: [String] = []
-        if let list = env("LANGUAGE") {
-            candidates.append(contentsOf: list.split(separator: ":", omittingEmptySubsequences: false).map(String.init))
+        PreferredLanguages.posixLanguages(env)
+    }
+
+    public static func parseBCP47TagList(_ tags: String) -> [String] {
+        PreferredLanguages.parseBCP47TagList(tags)
+    }
+
+    public static func mergeBCP47TagLists(_ appTags: String, _ systemTags: String) -> [String] {
+        PreferredLanguages.mergeBCP47TagLists(appTags, systemTags)
+    }
+
+    @discardableResult
+    public static func setAndroidLanguagesFromTags(_ tags: String) -> [String] {
+        PreferredLanguages.setAndroidLanguagesFromTags(tags)
+    }
+
+    public static var androidLanguages: [String]? { PreferredLanguages.androidLanguages }
+
+    static func read() -> [String] {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        // A request can precede the first window's preferences packet.
+        let languages = normalize(BrowserSpellChecker().preferredLanguages)
+        if !languages.isEmpty {
+            PreferredLanguages.publish(languages)
+            return languages
         }
-        for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let v = env(name) {
-                candidates.append(v)
-            }
+        #endif
+        return RuneI18n.systemLanguages()
+    }
+
+    static func publish(_ languages: [String]) {
+        #if os(Android) || os(WASI)
+        PreferredLanguages.publish(languages)
+        #if os(Android)
+        // A new Activity can be constructed after Android changes locale in
+        // the same process. New windows start with the latest JNI snapshot.
+        cache.lock.withLock { cache.snapshot = PreferredLanguages.androidLanguages }
+        #endif
+        #endif
+    }
+
+    /// Defer OS access until a view asks. Updates after the first read are
+    /// kept per window so explicit overrides are independent.
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var snapshot: [String]?
+        var generation: UInt64 = 0
+    }
+    private static let cache = Cache()
+
+    static func cached() -> [String] {
+        if let snapshot = cache.lock.withLock({ cache.snapshot }) { return snapshot }
+        let fresh = read()
+        return cache.lock.withLock {
+            if let snapshot = cache.snapshot { return snapshot }
+            cache.snapshot = fresh
+            return fresh
         }
-        for raw in candidates {
-            let cut = raw.split(maxSplits: 1, omittingEmptySubsequences: false) { $0 == "." || $0 == "@" }.first ?? ""
-            let tag = cut.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "_", with: "-")
-            if tag.isEmpty || tag == "C" || tag == "POSIX" || out.contains(tag) { continue }
-            out.append(tag)
-        }
-        return out
+    }
+
+    static var isCached: Bool { cache.lock.withLock { cache.snapshot != nil } }
+    static var settingGeneration: UInt64 { cache.lock.withLock { cache.generation } }
+
+    static func notifySettingChange(_ area: [UInt16]?) {
+        guard let area, isLocaleSettingChangeArea(String(decoding: area, as: UTF16.self)) else { return }
+        cache.lock.withLock { cache.generation &+= 1 }
     }
 
     /// Whether a Win32 `WM_SETTINGCHANGE` area string announces a locale/language change.
@@ -305,60 +414,11 @@ public enum PlatformLanguages {
 
 // MARK: - System Text-Size Scale (`text_scale.rs`)
 
-public enum PlatformTextScale {
-    public static let `default`: Float = 1.0
-    public static let minScale: Float = 0.25
-    public static let maxScale: Float = 5.0
-    private static let iosDefaultBodyPoints: Double = 17.0
+public typealias PlatformTextScale = SystemTextScale
 
-    /// Sanitizes a positive finite scale factor into `0.25...5.0`.
-    public static func sanitize(_ scale: Float) -> Float? {
-        guard scale.isFinite, scale > 0 else { return nil }
-        return Swift.min(Swift.max(scale, minScale), maxScale)
-    }
-
-    public static func fromDouble(_ scale: Double) -> Float? {
-        guard scale.isFinite, scale > 0 else { return nil }
-        return Swift.min(Swift.max(Float(scale), minScale), maxScale)
-    }
-
-    /// Converts Windows `HKCU\Software\Microsoft\Accessibility\TextScaleFactor` DWORD percentage.
-    public static func fromWindowsPercent(_ percent: UInt32) -> Float? {
-        guard percent > 0 else { return nil }
-        return sanitize(Float(percent) / 100.0)
-    }
-
-    /// Converts an iOS Dynamic Type body point size into a scale factor relative to 17 pt `Large`.
-    public static func fromIOSBodyPoints(_ points: Double) -> Float? {
-        fromDouble(points / iosDefaultBodyPoints)
-    }
-
-    /// Maps an iOS `UIContentSizeCategory` string to its body scale relative to 17 pt `Large`.
-    public static func fromIOSCategory(_ category: String) -> Float? {
-        let pt: Double
-        switch category {
-        case "UICTContentSizeCategoryXS", "UIContentSizeCategoryExtraSmall": pt = 14.0
-        case "UICTContentSizeCategoryS", "UIContentSizeCategorySmall": pt = 15.0
-        case "UICTContentSizeCategoryM", "UIContentSizeCategoryMedium": pt = 16.0
-        case "UICTContentSizeCategoryL", "UIContentSizeCategoryLarge": pt = 17.0
-        case "UICTContentSizeCategoryXL", "UIContentSizeCategoryExtraLarge": pt = 19.0
-        case "UICTContentSizeCategoryXXL", "UIContentSizeCategoryExtraExtraLarge": pt = 21.0
-        case "UICTContentSizeCategoryXXXL", "UIContentSizeCategoryExtraExtraExtraLarge": pt = 23.0
-        case "UICTContentSizeCategoryAccessibilityM", "UIContentSizeCategoryAccessibilityMedium": pt = 28.0
-        case "UICTContentSizeCategoryAccessibilityL", "UIContentSizeCategoryAccessibilityLarge": pt = 33.0
-        case "UICTContentSizeCategoryAccessibilityXL", "UIContentSizeCategoryAccessibilityExtraLarge": pt = 40.0
-        case "UICTContentSizeCategoryAccessibilityXXL", "UIContentSizeCategoryAccessibilityExtraExtraLarge": pt = 47.0
-        case "UICTContentSizeCategoryAccessibilityXXXL", "UIContentSizeCategoryAccessibilityExtraExtraExtraLarge": pt = 53.0
-        default: return nil
-        }
-        return fromIOSBodyPoints(pt)
-    }
-
-    /// Parses a `RUNE_TEXT_SCALE` environment string.
-    public static func parseEnv(_ raw: String) -> Float? {
-        guard let v = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
-        return sanitize(v)
-    }
+extension SystemTextScale {
+    /// Historical name used by the desktop preferences API.
+    public static let `default` = defaultScale
 }
 
 // MARK: - Linux Secret Service Credentials Protocol (`credentials/secret_service.rs`)
@@ -367,6 +427,8 @@ public enum PlatformTextScale {
 /// prompt results, cross-collection tidy-up, and secret zeroing are tested off-screen.
 public protocol LinuxSecretServiceOps {
     mutating func searchItems(service: String) throws(CredentialError) -> (unlocked: [String], locked: [String])
+    /// A D-Bus implementation can include the account in the search attributes.
+    mutating func searchItems(service: String, account: String?) throws(CredentialError) -> (unlocked: [String], locked: [String])
     mutating func unlock(objects: [String]) throws(CredentialError) -> (alreadyUnlocked: [String], prompt: String)
     mutating func promptUnlock(prompt: String) throws(CredentialError) -> [String]
     mutating func readAlias(_ alias: String) throws(CredentialError) -> String
@@ -383,7 +445,30 @@ public protocol LinuxSecretServiceOps {
     mutating func itemAccount(item: String) throws(CredentialError) -> String
     mutating func getSecret(item: String) throws(CredentialError) -> [UInt8]
     mutating func deleteItem(item: String) throws(CredentialError) -> String
+    mutating func deleteItemOutcome(item: String) throws(CredentialError) -> LinuxSecretService.DeleteOutcome
     mutating func promptUnit(prompt: String) throws(CredentialError)
+}
+
+public extension LinuxSecretServiceOps {
+    /// Keep the original prompt-only implementations source compatible.
+    mutating func deleteItemOutcome(item: String) throws(CredentialError) -> LinuxSecretService.DeleteOutcome {
+        .deleted(try deleteItem(item: item))
+    }
+
+    /// Filter metadata before requesting any unlock, including for older service-only backends.
+    mutating func searchItems(service: String, account: String?) throws(CredentialError) -> (unlocked: [String], locked: [String]) {
+        let items = try searchItems(service: service)
+        guard let account else { return items }
+        var unlocked: [String] = []
+        var locked: [String] = []
+        for path in items.unlocked where try itemAccount(item: path).utf8.elementsEqual(account.utf8) {
+            unlocked.append(path)
+        }
+        for path in items.locked where try itemAccount(item: path).utf8.elementsEqual(account.utf8) {
+            locked.append(path)
+        }
+        return (unlocked, locked)
+    }
 }
 
 public enum LinuxSecretService {
@@ -395,14 +480,29 @@ public enum LinuxSecretService {
     public static let rpcTimeout: TimeInterval = 25.0
     public static let promptTimeout: TimeInterval = 300.0
 
+    public enum DeleteOutcome: Sendable, Equatable {
+        case deleted(String)
+        case missing
+        case maybeMissing(CredentialError)
+    }
+
+    /// Some GDBus daemons report UnknownMethod for an item that disappeared
+    /// after SearchItems. Only a second scoped lookup can confirm that race.
+    static func deletionError(_ name: String, failure: CredentialError) throws(CredentialError) -> DeleteOutcome {
+        switch name {
+        case "org.freedesktop.Secret.Error.NoSuchObject", "org.freedesktop.DBus.Error.UnknownObject":
+            return .missing
+        case "org.freedesktop.DBus.Error.UnknownMethod":
+            return .maybeMissing(failure)
+        default: throw failure
+        }
+    }
+
     /// Zeroes `buffer` in place to minimize secret lifetime in memory.
     public static func zeroize(_ buffer: inout [UInt8]) {
         guard !buffer.isEmpty else { return }
-        buffer.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            for i in 0..<raw.count {
-                base.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self)
-            }
+        buffer.withUnsafeMutableBufferPointer { raw in
+            if let p = raw.baseAddress { wipeSecret(p, raw.count) }
         }
     }
 
@@ -428,7 +528,16 @@ public enum LinuxSecretService {
         service: String,
         unlock: Bool
     ) throws(CredentialError) -> [String] {
-        var (unlocked, locked) = try ops.searchItems(service: service)
+        try itemsWith(ops: &ops, service: service, account: nil, unlock: unlock)
+    }
+
+    public static func itemsWith<O: LinuxSecretServiceOps>(
+        ops: inout O,
+        service: String,
+        account: String?,
+        unlock: Bool
+    ) throws(CredentialError) -> [String] {
+        var (unlocked, locked) = try ops.searchItems(service: service, account: account)
         if unlock {
             try unlockWith(ops: &ops, objects: locked)
             unlocked.append(contentsOf: locked)
@@ -467,15 +576,23 @@ public enum LinuxSecretService {
     private static func deleteWith<O: LinuxSecretServiceOps>(
         ops: inout O,
         service: String,
+        account: String?,
         keepPath: String?
-    ) throws(CredentialError) {
-        for item in try itemsWith(ops: &ops, service: service, unlock: keepPath == nil) {
+    ) throws(CredentialError) -> Bool {
+        var deleted = false
+        for item in try itemsWith(ops: &ops, service: service, account: account, unlock: keepPath == nil) {
             if keepPath == item { continue }
-            let prompt = try ops.deleteItem(item: item)
-            if prompt != "/" {
-                try ops.promptUnit(prompt: prompt)
+            switch try ops.deleteItemOutcome(item: item) {
+            case .missing: continue
+            case .maybeMissing(let error):
+                let (open, locked) = try ops.searchItems(service: service, account: account)
+                if open.contains(item) || locked.contains(item) { throw error }
+            case .deleted(let prompt):
+                if prompt != "/" { try ops.promptUnit(prompt: prompt) }
+                deleted = true
             }
         }
+        return deleted
     }
 
     public static func writeWith<O: LinuxSecretServiceOps>(
@@ -484,9 +601,29 @@ public enum LinuxSecretService {
         account: String,
         secret: [UInt8]
     ) throws(CredentialError) {
+        try writeScopedWith(ops: &ops, service: service, account: account, secret: secret, tidyAccount: nil)
+    }
+
+    /// Replace only the unlocked duplicates of this exact account across collections.
+    public static func writeAccountWith<O: LinuxSecretServiceOps>(
+        ops: inout O,
+        service: String,
+        account: String,
+        secret: [UInt8]
+    ) throws(CredentialError) {
+        try writeScopedWith(ops: &ops, service: service, account: account, secret: secret, tidyAccount: account)
+    }
+
+    private static func writeScopedWith<O: LinuxSecretServiceOps>(
+        ops: inout O,
+        service: String,
+        account: String,
+        secret: [UInt8],
+        tidyAccount: String?
+    ) throws(CredentialError) {
         let collection = try collectionWith(ops: &ops)
         let label = account.isEmpty ? service : "\(account) @ \(service)"
-        var payload = secret
+        var payload = secret.withUnsafeBufferPointer { Array($0) }
         defer { zeroize(&payload) }
         let (made, prompt) = try ops.createItem(
             collection: collection,
@@ -503,7 +640,7 @@ public enum LinuxSecretService {
             createdPath = (fromPrompt != "/") ? fromPrompt : made
         }
         if createdPath != "/" {
-            _ = try? deleteWith(ops: &ops, service: service, keepPath: createdPath)
+            _ = try? deleteWith(ops: &ops, service: service, account: tidyAccount, keepPath: createdPath)
         }
     }
 
@@ -511,8 +648,24 @@ public enum LinuxSecretService {
         ops: inout O,
         service: String
     ) throws(CredentialError) -> Credential? {
+        try readMatchingWith(ops: &ops, service: service, account: nil)
+    }
+
+    public static func readAccountWith<O: LinuxSecretServiceOps>(
+        ops: inout O,
+        service: String,
+        account: String
+    ) throws(CredentialError) -> Credential? {
+        try readMatchingWith(ops: &ops, service: service, account: account)
+    }
+
+    private static func readMatchingWith<O: LinuxSecretServiceOps>(
+        ops: inout O,
+        service: String,
+        account: String?
+    ) throws(CredentialError) -> Credential? {
         var newest: (UInt64, String)?
-        for path in try itemsWith(ops: &ops, service: service, unlock: true) {
+        for path in try itemsWith(ops: &ops, service: service, account: account, unlock: true) {
             let modified = try ops.itemModified(item: path)
             if let current = newest {
                 if modified > current.0 || (modified == current.0 && path > current.1) {
@@ -523,16 +676,28 @@ public enum LinuxSecretService {
             }
         }
         guard let (_, path) = newest else { return nil }
-        let account = try ops.itemAccount(item: path)
-        let secret = try ops.getSecret(item: path)
-        return Credential(account: account, secret: secret)
+        let storedAccount = try ops.itemAccount(item: path)
+        if let account, !storedAccount.utf8.elementsEqual(account.utf8) { return nil }
+        var secret = try ops.getSecret(item: path)
+        defer { zeroize(&secret) }
+        return Credential(account: storedAccount, secret: secret)
     }
 
+    @discardableResult
     public static func deleteAllWith<O: LinuxSecretServiceOps>(
         ops: inout O,
         service: String
-    ) throws(CredentialError) {
-        try deleteWith(ops: &ops, service: service, keepPath: nil)
+    ) throws(CredentialError) -> Bool {
+        try deleteWith(ops: &ops, service: service, account: nil, keepPath: nil)
+    }
+
+    @discardableResult
+    public static func deleteAccountWith<O: LinuxSecretServiceOps>(
+        ops: inout O,
+        service: String,
+        account: String
+    ) throws(CredentialError) -> Bool {
+        try deleteWith(ops: &ops, service: service, account: account, keepPath: nil)
     }
 }
 
@@ -638,7 +803,7 @@ public enum WaylandShortcutSession {
 
     public enum State<H: Sendable & Equatable, R: Sendable, U: Sendable>: Sendable {
         case idle(committed: [PortalShortcut])
-        case bound(session: H, committed: [PortalShortcut])
+        case bound(session: H, committed: [PortalShortcut], active: [ShortcutId] = [])
         case binding(
             attempt: AttemptToken,
             committed: [PortalShortcut],
@@ -655,6 +820,7 @@ public enum WaylandShortcutSession {
         case unregister(id: UInt32, reply: U)
         case bindFinished(attempt: AttemptToken, result: Result<BindOutcome<H>, ShortcutError>)
         case activated(session: H, portalId: String, token: String?)
+        case deactivated(session: H, portalId: String)
         case sessionClosed(session: H)
         case shutdown
     }
@@ -666,6 +832,7 @@ public enum WaylandShortcutSession {
         case replyRegister(reply: R, results: [Result<Void, ShortcutError>])
         case replyUnregister(reply: U, result: Result<Void, ShortcutError>)
         case activate(id: UInt32, token: String?)
+        case deactivate(id: ShortcutId)
     }
 
     public static func step<H: Sendable & Equatable, R: Sendable, U: Sendable>(
@@ -719,13 +886,13 @@ public enum WaylandShortcutSession {
             case .register(let batches):
                 switch result {
                 case .success(let outcome):
-                    let bound = Set(outcome.boundPortalIds)
+                    let bound = Set(outcome.boundPortalIds.map(TextUTF8Key.init))
                     for batch in batches {
                         var results: [Result<Void, ShortcutError>] = []
                         results.reserveCapacity(batch.entries.count)
                         for entry in batch.entries {
                             switch entry {
-                            case .success(let shortcut) where bound.contains(shortcut.portalId):
+                            case .success(let shortcut) where bound.contains(TextUTF8Key(shortcut.portalId)):
                                 committed.append(shortcut)
                                 results.append(.success(()))
                             case .success:
@@ -803,14 +970,26 @@ public enum WaylandShortcutSession {
             }
 
         case let .activated(session, portalId, token):
-            if case .bound(let current, let committed) = state,
+            if case .bound(let current, let committed, var active) = state,
                current == session,
-               let item = committed.first(where: { $0.portalId == portalId }) {
+               let item = committed.first(where: { $0.portalId.utf8.elementsEqual(portalId.utf8) }) {
+                if !active.contains(item.id) { active.append(item.id) }
+                state = .bound(session: current, committed: committed, active: active)
                 effects.push(.activate(id: item.id, token: token))
             }
 
+        case let .deactivated(session, portalId):
+            if case .bound(let current, let committed, var active) = state,
+               current == session,
+               let item = committed.first(where: { $0.portalId.utf8.elementsEqual(portalId.utf8) }) {
+                active.removeAll { $0 == item.id }
+                state = .bound(session: current, committed: committed, active: active)
+                effects.push(.deactivate(id: item.id))
+            }
+
         case let .sessionClosed(session):
-            if case .bound(let current, let committed) = state, current == session {
+            if case .bound(let current, let committed, let active) = state, current == session {
+                for id in active { effects.push(.deactivate(id: id)) }
                 state = .idle(committed: committed)
             }
 
@@ -820,7 +999,7 @@ public enum WaylandShortcutSession {
             switch prev {
             case .idle, .closed:
                 break
-            case .bound(let session, _):
+            case .bound(let session, _, _):
                 effects.push(.closeSession(session))
             case .binding(let attempt, _, let inFlight, let queued):
                 effects.push(.cancelBind(attempt))
@@ -907,11 +1086,11 @@ public enum WaylandShortcutSession {
     ) -> [QueuedOp<R, U>]? {
         let committed: [PortalShortcut]
         switch state {
-        case .idle(let c), .bound(_, let c): committed = c
+        case .idle(let c), .bound(_, let c, _): committed = c
         default: return queued
         }
         var seenIds = Set(committed.map(\.id))
-        var seenPortalIds = Set(committed.map(\.portalId))
+        var seenPortalIds = Set(committed.map { TextUTF8Key($0.portalId) })
         var pendingBatches: [PendingRegister<R>] = []
         var toBind: [PortalShortcut] = []
 
@@ -926,7 +1105,7 @@ public enum WaylandShortcutSession {
             for item in items {
                 if item.portalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     entries.append(.failure(.invalidAccelerator("empty portal shortcut id")))
-                } else if !seenIds.insert(item.id).inserted || !seenPortalIds.insert(item.portalId).inserted {
+                } else if !seenIds.insert(item.id).inserted || !seenPortalIds.insert(TextUTF8Key(item.portalId)).inserted {
                     entries.append(.failure(.conflict(existingId: item.portalId)))
                 } else {
                     toBind.append(item)
@@ -955,7 +1134,7 @@ public enum WaylandShortcutSession {
         case .idle(let c):
             oldSession = nil
             prevCommitted = c
-        case .bound(let s, let c):
+        case .bound(let s, let c, _):
             oldSession = s
             prevCommitted = c
         default:
@@ -986,7 +1165,7 @@ public enum WaylandShortcutSession {
     ) -> [QueuedOp<R, U>]? {
         let committed: [PortalShortcut]
         switch state {
-        case .idle(let c), .bound(_, let c): committed = c
+        case .idle(let c), .bound(_, let c, _): committed = c
         default: return queued
         }
         var target = committed
@@ -1008,7 +1187,7 @@ public enum WaylandShortcutSession {
                 effects.push(.replyUnregister(reply: reply, result: .success(())))
             }
             return queued
-        case .bound(let session, let prevCommitted):
+        case .bound(let session, let prevCommitted, _):
             effects.push(.closeSession(session))
             if target.isEmpty {
                 state = .idle(committed: [])

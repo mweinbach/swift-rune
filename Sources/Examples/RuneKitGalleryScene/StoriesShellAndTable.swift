@@ -345,7 +345,7 @@ public func tableOptions(_ s: GalleryState, _ k: Kit, _ layer: inout [El<Gallery
                 .bg(c.bgBase)
                 .border(1.0, c.borderWeak)
                 .clipRounded(k.radius.md)
-                .child(tableWithMenu)
+                .child(tableWithMenu.grow(1).minH(0))
         )
         .child(text(status).font(k.ty.small).color(c.textMuted))
 }
@@ -494,7 +494,7 @@ public func tableWide(_ s: GalleryState, _ k: Kit, _ layer: inout [El<GallerySta
                 .bg(c.bgBase)
                 .border(1.0, c.borderWeak)
                 .clipRounded(k.radius.md)
-                .child(tableWithMenu)
+                .child(tableWithMenu.grow(1).minH(0))
         )
         .child(text(status).font(k.ty.small).color(c.textMuted))
 }

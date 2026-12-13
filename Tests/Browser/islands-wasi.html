@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Three browser canvases sharing one Swift WASI reactor</title>
+<style>*{margin:0} main{display:flex} canvas{display:block;width:100px;height:72px}</style>
+<main><canvas id="primary"></canvas><canvas id="shared"></canvas><canvas id="other"></canvas></main>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result');
+const primary = document.querySelector('#primary'), shared = document.querySelector('#shared'), other = document.querySelector('#other');
+const backend = new URL(location.href).searchParams.get('backend') ?? 'webgl2';
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const pixels = new Map();
+const reader = new OffscreenCanvas(1,1).getContext('2d', {willReadFrequently:true});
+function sample(canvas) {
+    reader.drawImage(canvas,Math.floor(canvas.width/3),Math.floor(canvas.height/2),1,1,0,0,1,1);
+    pixels.set(canvas,Array.from(reader.getImageData(0,0,1,1).data,
+        b => b > 235 ? 'f' : b < 20 ? '0' : '?').join(''));
+}
+function click(canvas, x = 30) {
+    const bounds = canvas.getBoundingClientRect();
+    for (const kind of ['pointerdown','pointerup']) {
+        canvas.dispatchEvent(new PointerEvent(kind,{pointerType:'mouse',pointerId:7,isPrimary:true,
+            clientX:bounds.left+x,clientY:bounds.top+30,button:0,buttons:kind === 'pointerup'?0:1,bubbles:true,cancelable:true}));
+    }
+}
+let app, devices = 0;
+const proto = globalThis.GPUAdapter?.prototype;
+const requestDevice = proto?.requestDevice;
+try {
+    if (backend === 'webgpu') {
+        proto.requestDevice = function (options) {
+            ++devices;
+            return requestDevice.call(this, options);
+        };
+    }
+    const {WASI, ConsoleStdout, OpenFile, File} = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello','--proof','islands'],[],
+        [new OpenFile(new File([])),ConsoleStdout.lineBuffered(console.log),ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'),{wasi_snapshot_preview1:wasi.wasiImport});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    let selected = 0, starts = 0;
+    const slots = new Map([[0,primary]]);
+    const ready = [];
+    const checks = [];
+    const exported = {...api,
+        rune_web_config() {
+            const length = api.rune_web_config();
+            if (!length) throw Error('No Swift browser session after app startup');
+            return length;
+        },
+        __main_void() { ++starts; return api.__main_void(); },
+        rune_web_select_canvas(id) {
+            const previous = api.rune_web_select_canvas(id);
+            if (previous >= 0) selected = id;
+            return previous;
+        },
+        rune_web_islands() {
+            const n = api.rune_web_islands();
+            if (n > 0) {
+                const json = new TextDecoder().decode(new Uint8Array(api.memory.buffer,api.rune_web_buffer(0),n));
+                for (const {slot,canvasId,kind} of JSON.parse(json)) {
+                    if (kind === 'mount') slots.set(slot,document.getElementById(canvasId));
+                    if (kind === 'unmount') slots.delete(slot);
+                }
+            }
+            return n;
+        },
+        rune_web_island_ready(id, ok) {
+            ready.push({id,ok});
+            api.rune_web_island_ready(id,ok);
+        },
+        rune_web_scene_result(success) {
+            if (!success) { api.rune_web_scene_result(0); return; }
+            sample(slots.get(selected));
+            api.rune_web_scene_result(success);
+        }
+    };
+    app = mountRuneBrowser(primary,{exports:exported},{backend});
+    await app.ready;
+    async function verify(label, expected) {
+        // A remounted WebGPU canvas must recompile pipelines on a fresh device.
+        const deadline = performance.now() + 30_000;
+        while (true) {
+            const actual = [primary,shared,other].map(c => {
+                if (!c.hasAttribute('data-rune-canvas')) return '-';
+                if (backend === 'cpu') sample(c);
+                return pixels.get(c) ?? 'pending';
+            }).join(' ');
+            if (actual === expected) { checks.push(label); return; }
+            if (performance.now() >= deadline) throw Error(label + ' expected ' + expected + ' actual ' + actual + ' mounts ' + JSON.stringify(ready));
+            await frame();
+        }
+    }
+    await verify('three first draws', 'f00f f00f 00ff');
+    click(shared);
+    await verify('shared to primary', '0f0f 0f0f 00ff');
+    click(other);
+    await verify('independent app', '0f0f 0f0f ff0f');
+    click(primary,85);
+    await verify('unmount shared', '0f0f - ff0f');
+    click(primary);
+    await verify('primary survives', 'f00f - ff0f');
+    pixels.delete(shared);
+    click(primary,85);
+    await verify('remount reads latest', 'f00f f00f ff0f');
+    click(primary);
+    await verify('primary to shared', '0f0f 0f0f ff0f');
+    if (selected !== 0 || starts !== 1 || ready.length !== 3 || ready.some(entry=>!entry.ok))
+        throw Error('Incorrect startup or selection ' + JSON.stringify({selected,starts,ready}));
+    if (backend === "webgpu" && devices !== 1) throw Error("Expected one shared GPU device, got " + devices);
+    app.dispose();
+    if (document.querySelector('[data-rune-canvas]')) throw Error('Island markers leaked after disposal');
+    result.textContent = 'PASS ' + JSON.stringify({backend,starts,ready,checks,devices});
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { if (backend === "webgpu" && proto) proto.requestDevice = requestDevice; app?.dispose(); }
+</script>

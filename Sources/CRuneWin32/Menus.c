@@ -4,6 +4,7 @@
 #include <commctrl.h>
 #include <stdlib.h>
 #include "RuneMenus.h"
+#include "RuneWinPopup.h"
 #include "WindowRedraw.h"
 
 struct RuneWinMenu {
@@ -13,6 +14,7 @@ struct RuneWinMenu {
     RuneWinMenuSelect select;
     uint64_t revision;
     int tracking;
+    uintptr_t turns;
 };
 struct RuneWinMenuDraft {
     HMENU bar, section;
@@ -25,10 +27,14 @@ static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UIN
     RuneWinMenu *m = (RuneWinMenu *)userdata;
     switch (msg) {
     case WM_ENTERMENULOOP:
+        if (!m->tracking && !wp) m->turns = rune_win_start_menu_turns(hwnd);
         ++m->tracking;
         break;
     case WM_EXITMENULOOP:
-        if (m->tracking) --m->tracking;
+        if (m->tracking && !--m->tracking) {
+            rune_win_stop_menu_turns(hwnd, m->turns);
+            m->turns = 0;
+        }
         // A menu revision received while the native menu was open may now be installed.
         rune_request_window_paint(hwnd, FALSE);
         break;
@@ -37,7 +43,7 @@ static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UIN
         // outside our range belong to child controls or the system (`menu_command_id`, 5edfbe9aa).
         UINT command = LOWORD(wp);
         if (lp == 0 && HIWORD(wp) == 0 && command >= RUNE_WIN_MENU_COMMAND_BASE &&
-            command <= RUNE_WIN_MENU_COMMAND_MAX && m->bar) {
+            command <= RUNE_WIN_MENU_COMMAND_MAX && rune_win_menu_attached(m)) {
             UINT state = GetMenuState(m->bar, command, MF_BYCOMMAND);
             if (state != (UINT)-1 && !(state & (MF_DISABLED | MF_GRAYED))) {
                 m->select(m->owner, command, m->revision);
@@ -47,7 +53,9 @@ static LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UIN
         break;
     }
     case WM_NCDESTROY:
+        rune_win_stop_menu_turns(hwnd, m->turns);
         RemoveWindowSubclass(hwnd, menu_proc, id);
+        if (m->bar && GetMenu(hwnd) != m->bar && IsMenu(m->bar)) DestroyMenu(m->bar);
         m->hwnd = NULL;
         m->bar = NULL; // DestroyWindow releases its attached menu.
         break;
@@ -70,6 +78,10 @@ RuneWinMenu *rune_win_menu_open(void *hwnd, void *owner, RuneWinMenuSelect selec
 }
 
 int rune_win_menu_tracking(RuneWinMenu *m) { return m && m->tracking; }
+
+int rune_win_menu_attached(const RuneWinMenu *m) {
+    return m && m->hwnd && m->bar && IsWindow(m->hwnd) && GetMenu(m->hwnd) == m->bar;
+}
 
 RuneWinMenuDraft *rune_win_menu_begin(void) {
     RuneWinMenuDraft *draft = calloc(1, sizeof(*draft));
@@ -150,8 +162,16 @@ void rune_win_menu_dispose(RuneWinMenuDraft *draft) {
 void rune_win_menu_close(RuneWinMenu *m) {
     if (!m) return;
     if (m->hwnd) {
+        rune_win_stop_menu_turns(m->hwnd, m->turns);
         RemoveWindowSubclass(m->hwnd, menu_proc, (UINT_PTR)m);
-        if (m->bar && SetMenu(m->hwnd, NULL)) DestroyMenu(m->bar);
+        // A custom frame can have replaced our HMENU behind the host's back.
+        // Never detach the replacement or destroy an attached HMENU on failure.
+        if (m->bar && rune_win_menu_attached(m)) {
+            m->tracking = 0;
+            (void)rune_win_menu_install(m, NULL, 0);
+        } else if (m->bar && IsMenu(m->bar)) {
+            DestroyMenu(m->bar);
+        }
     }
     free(m);
 }

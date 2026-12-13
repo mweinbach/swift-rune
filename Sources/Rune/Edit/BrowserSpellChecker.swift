@@ -2,11 +2,20 @@
 import CRuneDesktopText
 import Foundation
 
-/// The browser fetches Hunspell dictionaries on the first check. The checker otherwise
-/// stays on the rendering thread, like Rune's wasm backend.
+/// The host returns cached UTF-8 ranges synchronously. Dictionary loading and checks
+/// run in a dedicated worker when available. Generation changes invalidate provisional
+/// results and wake the field without reentering a checker holding its cache lock.
 final class BrowserSpellChecker: DictionarySpellCheckBackend, @unchecked Sendable {
     private enum Request: Int32 {
-        case available, preferred, select, check, suggest, learn, ignore, generation
+        case available, preferred, select, check, suggest, learn, ignore, generation, setURL
+    }
+
+    static func setURL(_ url: String) {
+        var source = url
+        source.withUTF8 { bytes in
+            guard let count = Int32(exactly: bytes.count) else { return }
+            _ = rune_browser_spell_request(Request.setURL.rawValue, bytes.baseAddress, count)
+        }
     }
 
     private struct Result {
@@ -80,3 +89,11 @@ final class BrowserSpellChecker: DictionarySpellCheckBackend, @unchecked Sendabl
     }
 }
 #endif
+
+/// Change the location of the optional browser Hunspell engine. Empty and
+/// unchanged URLs have no effect. Native dictionaries use the system backend.
+public func setWebSpellURL(_ url: String) {
+    #if os(WASI) && RUNE_BROWSER_TEXT
+    BrowserSpellChecker.setURL(url)
+    #endif
+}

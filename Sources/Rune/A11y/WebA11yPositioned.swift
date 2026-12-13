@@ -50,8 +50,13 @@ enum WebA11yPositionedRuns {
     }
 
     /// Plain fallback (`text_runs`): the whole text, split only at links.
-    static func plainRuns(path: String, text: String, links: [TextLink]) -> [WebA11yRun] {
-        guard !links.isEmpty else { return text.isEmpty ? [] : [WebA11yRun(text: text)] }
+    static func plainRuns(path: String, text: String, links: [TextLink],
+                          projection: AccessibilityTextProjection? = nil) -> [WebA11yRun] {
+        func spoken(_ range: Range<Int>) -> String { projection?.slice(range) ?? slice(text, range) }
+        guard !links.isEmpty else {
+            let words = projection?.text ?? text
+            return words.isEmpty ? [] : [WebA11yRun(text: words)]
+        }
         var out: [WebA11yRun] = []
         func pushPlain(_ s: String) {
             guard !s.isEmpty else { return }
@@ -61,40 +66,54 @@ enum WebA11yPositionedRuns {
         var at = 0
         for (idx, link) in links.enumerated() {
             let la = min(link.byteRange.lowerBound, total), lb = min(link.byteRange.upperBound, total)
-            if la > at { pushPlain(slice(text, at..<la)) }
+            if la > at { pushPlain(spoken(at..<la)) }
             if lb > max(la, at) {
-                let label = slice(text, max(la, at)..<lb)
-                if let href = link.resolvedHref ?? (link.id.isEmpty ? nil : link.id) {
-                    out.append(WebA11yRun(text: label, href: link.resolvedHref ?? (isInlineURL(href) ? href : nil), path: path,
-                                          link: idx, description: description(link.help, label: label)))
+                let label = spoken(max(la, at)..<lb)
+                if label.isEmpty { at = lb; continue }
+                if let run = linkRun(link, index: idx, path: path, label: label) {
+                    out.append(run)
                 } else {
                     pushPlain(label)
                 }
             }
             at = max(at, lb)
         }
-        if at < total { pushPlain(slice(text, at..<total)) }
+        if at < total { pushPlain(spoken(at..<total)) }
         return out
     }
 
+    // Validate the authored destination before distinguishing real URLs
+    // from action IDs. An invalid explicit href must never fall back to the ID.
+    private static func linkRun(_ link: TextLink, index: Int, path: String, label: String,
+                                rect: [Float]? = nil) -> WebA11yRun? {
+        guard let target = WebURLSecurity.checkHref(link.href ?? link.id) else { return nil }
+        let href = link.href != nil || isInlineURL(target) ? target : nil
+        return WebA11yRun(text: label, href: href, path: path, link: index,
+                          description: description(link.help, label: label), rect: rect)
+    }
+
     static func isInlineURL(_ url: String) -> Bool {
-        let lower = url.lowercased()
-        return lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:")
-            || lower.hasPrefix("tel:") || (url.hasPrefix("#") && url.count > 1)
+        url.hasPrefix("http://") || url.hasPrefix("https://") || url.hasPrefix("mailto:") ||
+            url.hasPrefix("/") || url.hasPrefix("./") || url.hasPrefix("../") || url.hasPrefix("?") ||
+            (url.hasPrefix("#") && url.utf8.count > 1)
     }
 
     static func description(_ help: String?, label: String) -> String? {
-        guard let help, !help.isEmpty, help != label else { return nil }
-        return help
+        guard let help else { return nil }
+        let words = runeHelpWords(help).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, words != label.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return words
     }
 
     /// Per-line runs with `rect` boxes scaled by `scale` (`[sx, sy]`).
-    static func runs(path: String, text pt: PositionedText, links: [TextLink], scale: [Float]) -> [WebA11yRun] {
+    static func runs(path: String, text pt: PositionedText, links: [TextLink], scale: [Float],
+                     projection: AccessibilityTextProjection? = nil) -> [WebA11yRun] {
         let geometry = pt.geometry
         guard !geometry.isEmpty else { return [] }
         let text = geometry.text
+        func spoken(_ range: Range<Int>) -> String { projection?.slice(range) ?? slice(text, range) }
         if geometry.len > maxMirrorBytes || geometry.lineCount > maxMirrorLines {
-            return plainRuns(path: path, text: text, links: links)
+            return plainRuns(path: path, text: text, links: links, projection: projection)
         }
         var lines: [(range: Range<Int>, rect: [Float])] = []
         lines.reserveCapacity(geometry.lineCount)
@@ -113,7 +132,7 @@ enum WebA11yPositionedRuns {
         out.reserveCapacity(lines.count)
         for (range, lineRect) in lines {
             if links.isEmpty {
-                let s = slice(text, range)
+                let s = spoken(range)
                 if !s.isEmpty { out.append(WebA11yRun(text: s, rect: scaleRect(lineRect, scale))) }
                 continue
             }
@@ -123,19 +142,17 @@ enum WebA11yPositionedRuns {
                 if rawB <= at || rawA >= range.upperBound { continue }
                 let la = max(rawA, at), lb = min(rawB, range.upperBound)
                 if la > at {
-                    let s = slice(text, at..<la)
+                    let s = spoken(at..<la)
                     if !s.isEmpty {
                         out.append(WebA11yRun(text: s, rect: scaleRect(rangeRect(geometry, at..<la, fallback: lineRect), scale)))
                     }
                 }
                 if lb > la {
-                    let label = slice(text, la..<lb)
+                    let label = spoken(la..<lb)
                     if !label.isEmpty {
                         let rect = scaleRect(rangeRect(geometry, la..<lb, fallback: lineRect), scale)
-                        if let target = link.resolvedHref ?? (link.id.isEmpty ? nil : link.id) {
-                            let href = link.href != nil || isInlineURL(target) ? target : nil
-                            out.append(WebA11yRun(text: label, href: href, path: path, link: idx,
-                                                  description: description(link.help, label: label), rect: rect))
+                        if let run = linkRun(link, index: idx, path: path, label: label, rect: rect) {
+                            out.append(run)
                         } else {
                             out.append(WebA11yRun(text: label, rect: rect))
                         }
@@ -144,7 +161,7 @@ enum WebA11yPositionedRuns {
                 at = max(at, lb)
             }
             if at < range.upperBound {
-                let s = slice(text, at..<range.upperBound)
+                let s = spoken(at..<range.upperBound)
                 if !s.isEmpty {
                     out.append(WebA11yRun(text: s, rect: scaleRect(rangeRect(geometry, at..<range.upperBound, fallback: lineRect), scale)))
                 }

@@ -44,6 +44,8 @@ public struct HelpLook: Sendable, Equatable {
         public var gap: Float
         public var lead: Float
         public var upper: Bool
+        var iconResolver: HelpKeyIconResolver?
+        public var iconSize: Float?
 
         public init(
             fill: Color,
@@ -76,7 +78,22 @@ public struct HelpLook: Sendable, Equatable {
     public var paddingY: Float
     public var font: TextStyle
     public var maxW: Float?
-    public var gapBelow: Float
+    fileprivate var placementGapBelow: Float
+
+    /// Expected gap for a plain text row at the configured size. Placement
+    /// uses the measured first baseline instead, including keycap padding.
+    public var gapBelow: Float {
+        get { placementGapBelow + estimatedLineDrop }
+        set { placementGapBelow = newValue - estimatedLineDrop }
+    }
+
+    private var estimatedLineDrop: Float {
+        guard let line else { return 0 }
+        func baseline(_ style: TextStyle) -> Float {
+            (style.lineHeight ?? style.size * 1.4) * 0.5 + style.size * 0.35
+        }
+        return max(0, (baseline(line) - (paddingY + baseline(font))).rounded())
+    }
     public var gapOver: Float
     public var margin: Float
     public var delaySeconds: Double?
@@ -93,6 +110,7 @@ public struct HelpLook: Sendable, Equatable {
     public var defaultSide: Side?
     /// Pointer arrow triangle size in logical points (`HelpLook::arrow`, #1911).
     public var arrowSize: Float
+    public var line: TextStyle? = nil
 
     public static let maxShadows = 4
 
@@ -121,7 +139,7 @@ public struct HelpLook: Sendable, Equatable {
             paddingY: 4.0,
             font: TextStyle(size: 12.0, weight: 400.0, lineHeight: 16.0),
             maxW: 300.0,
-            gapBelow: 6.0,
+            placementGapBelow: 6.0,
             gapOver: 4.0,
             margin: 4.0,
             delaySeconds: nil,
@@ -165,6 +183,24 @@ public struct HelpLook: Sendable, Equatable {
     public func rowGap(_ gap: Float) -> HelpLook {
         var copy = self
         copy.rowGap = gap.isFinite ? max(0.0, gap) : 0.0
+        return copy
+    }
+
+    public func sitOnLine(_ strut: TextStyle) -> Self {
+        var copy = self
+        copy.line = strut
+        return copy
+    }
+
+    public func keycapIcon(_ resolve: @escaping @Sendable (String) -> SVGIcon?) -> Self {
+        var copy = self
+        copy.key.iconResolver = HelpKeyIconResolver(resolve)
+        return copy
+    }
+
+    public func keycapIconSize(_ size: Float) -> Self {
+        var copy = self
+        copy.key.iconSize = size.isFinite ? max(0, size) : 0
         return copy
     }
 
@@ -232,7 +268,7 @@ public struct HelpLook: Sendable, Equatable {
 
     public func gap(_ g: Float) -> HelpLook {
         var copy = self
-        copy.gapBelow = g
+        copy.placementGapBelow = g
         copy.gapOver = g
         return copy
     }
@@ -308,13 +344,13 @@ internal struct HelpTarget: Equatable, Sendable {
 internal enum HelpTipState: Equatable, Sendable {
     case idle
     case warm(until: Double)
-    case waiting(target: HelpTarget, since: Double)
+    case waiting(target: HelpTarget, since: Double, open: Double, at: Vec2)
     case open(target: HelpTarget, since: Double)
     case suppressed(target: HelpTarget)
 
     var target: HelpTarget? {
         switch self {
-        case .waiting(let target, _), .open(let target, _), .suppressed(let target):
+        case .waiting(let target, _, _, _), .open(let target, _), .suppressed(let target):
             return target
         case .idle, .warm:
             return nil
@@ -351,6 +387,7 @@ internal struct HelpDrawnTip: Sendable {
     var side: Side?
     var alpha: Float
     var scale: Float
+    var keycaps: [HelpKey] = []
 }
 
 internal struct HelpRuntimeState: Sendable {
@@ -361,23 +398,32 @@ internal struct HelpRuntimeState: Sendable {
     var tipState: HelpTipState = .idle
     var currentTip: (text: String, rect: SIMD4<Float>)? = nil
     var drawn: HelpDrawnTip? = nil
+    var drawnOccluders: [Occluder] = []
     var leaving: (tip: HelpDrawnTip, closedAt: Double)? = nil
     var native: Bool = false
     var regions: [(rect: SIMD4<Float>, text: String)] = []
+}
+
+/// Sensor jitter is measured relative to where the wait started, so a
+/// sequence of small moves eventually counts as actual motion.
+internal func movedPastHelpRest(_ start: Vec2, _ point: Vec2) -> Bool {
+    let dx = point.x - start.x, dy = point.y - start.y
+    return dx * dx + dy * dy > 4
 }
 
 internal func stepHelpTip(
     _ tip: inout HelpTipState,
     event: HelpStepEvent,
     openDelay: Double,
-    skipDelay: Double
+    skipDelay: Double,
+    point: Vec2 = .zero
 ) -> [HelpEffect] {
     func suppress(_ t: inout HelpTipState) -> [HelpEffect] {
         switch t {
         case .open(let target, _):
             t = .suppressed(target: target)
             return [.fadeOut]
-        case .waiting(let target, _), .suppressed(let target):
+        case .waiting(let target, _, _, _), .suppressed(let target):
             t = .suppressed(target: target)
             return []
         case .idle, .warm:
@@ -404,8 +450,8 @@ internal func stepHelpTip(
             if currentlyWarm {
                 t = .open(target: target, since: now)
             } else {
-                effects.append(.wakeAt(now + openDelay))
-                t = .waiting(target: target, since: now)
+                if now + 1e-6 < now + openDelay { effects.append(.wakeAt(now + openDelay)) }
+                t = .waiting(target: target, since: now, open: openDelay, at: point)
             }
         } else if wasOpen && skipDelay > 0.0 {
             t = .warm(until: now + skipDelay)
@@ -430,10 +476,10 @@ internal func stepHelpTip(
     case .dismiss:
         return suppress(&tip)
     case .pointerMoved(let now):
-        // Upstream #2846/#2912: reset tooltip wait timer when pointer moves inside `El.help`.
-        if case .waiting(let target, _) = tip {
-            tip = .waiting(target: target, since: now)
-            return [.wakeAt(now + openDelay)]
+        // Explicit reset for callers that already crossed their own slop.
+        if case .waiting(let target, _, _, _) = tip {
+            tip = .waiting(target: target, since: now, open: openDelay, at: point)
+            return now + 1e-6 < now + openDelay ? [.wakeAt(now + openDelay)] : []
         }
         return []
     case .frame(let over, let now):
@@ -452,7 +498,15 @@ internal func stepHelpTip(
         case .covered(let at) where tip.target == at:
             effects = suppress(&tip)
         case .help(let at) where tip.target == at:
-            effects = []
+            if case .waiting(_, let since, let oldDelay, let start) = tip,
+               movedPastHelpRest(start, point) || oldDelay.bitPattern != openDelay.bitPattern {
+                let moved = movedPastHelpRest(start, point)
+                let began = moved ? now : since
+                tip = .waiting(target: at, since: began, open: openDelay, at: moved ? point : start)
+                effects = now + 1e-6 < began + openDelay ? [.wakeAt(began + openDelay)] : []
+            } else {
+                effects = []
+            }
         case .help(let at):
             effects = leave(&tip, at: at, now: now)
         case .away, .nothing, .covered:
@@ -462,7 +516,7 @@ internal func stepHelpTip(
         switch tip {
         case .warm(let until) where now > until:
             tip = .idle
-        case .waiting(let target, let since) where now + 1e-6 >= since + openDelay:
+        case .waiting(let target, let since, let delay, _) where now + 1e-6 >= since + delay:
             tip = .open(target: target, since: now)
         default:
             break
@@ -496,13 +550,18 @@ internal func helpRectSubtract(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> [SIMD4<F
     return candidates.filter { $0.z > $0.x && $0.w > $0.y }
 }
 
+private enum HelpTipCap {
+    case text(ShapedText)
+    case icon(SVGIcon, size: Float)
+}
+
 private struct HelpTipRow {
     var hasWords: Bool
     var shaped: ShapedText?
     var tw: Float
     var th: Float
     var ch: Float
-    var caps: [(shaped: ShapedText, width: Float)]
+    var caps: [(HelpTipCap, Float)]
     var keysW: Float
 }
 
@@ -529,14 +588,23 @@ internal func drawHelpTooltip<State>(
     let wrap = max(1.0, look.maxW ?? (vw - 2.0 * margin - 2.0 * padX))
 
     var rows: [HelpTipRow] = []
+    var keyIndex = 0
     let rawRows = tip.text.split(separator: runeHelpRowSeparator, omittingEmptySubsequences: false)
     for rawRow in rawRows {
         let parts = rawRow.split(separator: runeHelpKeySeparator, omittingEmptySubsequences: false)
         let words = parts.first.map(String.init) ?? ""
-        var caps: [(ShapedText, Float)] = []
+        var caps: [(HelpTipCap, Float)] = []
         if parts.count > 1 {
             for part in parts.dropFirst() {
                 let rawKey = String(part)
+                let chip = tip.keycaps.indices.contains(keyIndex) ? tip.keycaps[keyIndex] : nil
+                keyIndex += 1
+                if let icon = chip?.icon ?? keyLook.iconResolver?.resolve(rawKey) {
+                    let size = chip?.iconSize ?? keyLook.iconSize ?? min(keyLook.font.size, keyLook.height)
+                    let side = size.isFinite ? max(0, size) : 0
+                    caps.append((.icon(icon, size: side), max(keyLook.height, ceil(side))))
+                    continue
+                }
                 let label = keyLook.upper ? rawKey.uppercased() : rawKey
                 let shapedKey = textSystem.shape(
                     text: label,
@@ -544,10 +612,10 @@ internal func drawHelpTooltip<State>(
                     style: keyLook.font,
                     maxWidth: nil,
                     pixelScale: s,
-                    emitGlyphs: true
+                    emitGlyphs: runtime.snapshotRecorder == nil
                 )
                 let cw = max(keyLook.height, ceil(shapedKey.size.x) + 2.0 * keyLook.padX)
-                caps.append((shapedKey, cw))
+                caps.append((.text(shapedKey), cw))
             }
         }
         let keysW: Float
@@ -572,7 +640,7 @@ internal func drawHelpTooltip<State>(
                 style: look.font,
                 maxWidth: maxTextW,
                 pixelScale: s,
-                emitGlyphs: true
+                emitGlyphs: runtime.snapshotRecorder == nil
             )
             shapedWords = shaped
             tw = ceil(shaped.size.x)
@@ -593,9 +661,21 @@ internal func drawHelpTooltip<State>(
     let rowGaps = look.rowGap * Float(max(0, rows.count - 1))
     let w = (rows.map { $0.tw + $0.keysW }.max() ?? 0.0) + 2.0 * padX
     let h = rows.reduce(Float(0)) { $0 + $1.ch } + rowGaps + 2.0 * padY
-    let below = look.gapBelow
-    let over = look.gapOver
+    let below = look.placementGapBelow + look.arrowSize
+    let over = look.gapOver + look.arrowSize
+    // Match the baseline of the surrounding line, including any extra
+    // vertical centering that the first row's keycaps introduced.
+    var drop: Float = 0
+    if let strut = look.line, let first = rows.first, let words = first.shaped?.lineBaselinesPx.first {
+        let strutLayout = textSystem.shape(text: " ", spans: nil, style: strut, maxWidth: nil,
+                                           pixelScale: s, emitGlyphs: false)
+        if let line = strutLayout.lineBaselinesPx.first {
+            let base = padY * s + ((first.ch - first.th) * 0.5 * s).rounded() + words
+            drop = max(0, (line - base) / s)
+        }
+    }
 
+    var placed: Side
     var x: Float
     var y: Float
     switch tip.side {
@@ -606,13 +686,19 @@ internal func drawHelpTooltip<State>(
         let fitsRight = right + w <= vw - margin
         let onLeft = (tip.side == .left) ? (fitsLeft || !fitsRight) : (fitsLeft && !fitsRight)
         x = onLeft ? left : right
+        placed = onLeft ? .left : .right
         y = (e.y + e.w - h) * 0.5
     case .top, .bottom, nil:
-        y = e.w + below
-        if tip.side == .top && e.y - over - h >= margin {
-            y = e.y - over - h
+        y = e.w + below + drop
+        placed = .bottom
+        if tip.side == .top {
+            if e.y - over - h >= margin || y + h > vh - margin {
+                y = e.y - over - h
+                placed = .top
+            }
         } else if y + h > vh - margin && e.y - below - h >= margin {
             y = e.y - below - h
+            placed = .top
         }
         x = (e.x + e.z - w) * 0.5
     }
@@ -650,6 +736,26 @@ internal func drawHelpTooltip<State>(
     let fullClip = SIMD4<Float>(0, 0, vw * s, vh * s)
     let cardRectPx = scaleRect(full)
     let cardRadiiPx = SIMD4<Float>(repeating: look.radius * s * k)
+    let effectiveAlpha = (look.fill.a * alpha).clamped(to: 0...1)
+    if effectiveAlpha > 0.0005, cardRectPx.z > 0, cardRectPx.w > 0 {
+        let box = MotionRect.fromXYWH(cardRectPx.x / s, cardRectPx.y / s, cardRectPx.z / s, cardRectPx.w / s)
+        let radius = min(abs(look.radius * k), min(box.width, box.height) * 0.5)
+        runtime.helpState.drawnOccluders.append(Occluder(
+            box: box, radii: Array(repeating: radius, count: 4), alpha: effectiveAlpha, color: look.fill
+        ))
+    }
+
+    if let recorder = runtime.snapshotRecorder {
+        let shape = RoundedBox(rect: cardRectPx / s, radii: cardRadiiPx / s)
+        if !look.shadowLayers.isEmpty { recorder.warn("shadow", nil) }
+        recorder.fill(owner: nil, key: nil, role: "tooltip", shape: shape, color: look.fill.scaleAlpha(alpha))
+        if let ring = look.ringSpec, ring.width > 0, ring.color.a * alpha > 0.0005 {
+            recorder.append(.border(PaintBorder(elementIndex: nil, shape: shape, widths: SIMD4(repeating: ring.width),
+                                                color: ring.color.scaleAlpha(alpha), dash: nil)))
+        }
+        if !tip.text.isEmpty { recorder.warn("tooltip", nil) }
+        return SIMD4(x, y, w, h)
+    }
 
     for sh in look.shadowLayers where !sh.inset && sh.color.a > 0.001 {
         let sc = sh.color.scaleAlpha(alpha).simd4(srgb: srgbBlend)
@@ -677,6 +783,33 @@ internal func drawHelpTooltip<State>(
         clip: fullClip
     ))
 
+    if look.arrowSize > 0 {
+        // Clamp the base to the straight section of the facing edge. The
+        // shared card edge stays hard so the arrow has no translucent seam.
+        let corner = min(look.radius * s, full.z * 0.5, full.w * 0.5)
+        let vertical = placed == .top || placed == .bottom
+        let lo = (vertical ? full.x : full.y) + corner
+        let hi = (vertical ? full.x + full.z : full.y + full.w) - corner
+        let half = min(look.arrowSize * s, (hi - lo) * 0.5)
+        if half > 0 {
+            let middle = (vertical ? e.x + e.z : e.y + e.w) * 0.5 * s
+            let c = max(lo + half, min(middle, hi - half))
+            let base: Float
+            switch placed {
+            case .left: base = full.x + full.z
+            case .right: base = full.x
+            case .top: base = full.y + full.w
+            case .bottom: base = full.y
+            }
+            let apex = base + ((placed == .left || placed == .top) ? half : -half)
+            func vertex(_ along: Float, _ outward: Float) -> SIMD2<Float> {
+                scalePoint(vertical ? SIMD2(along, outward) : SIMD2(outward, along))
+            }
+            primitives.append(.triangle(v0: vertex(c - half, base), v1: vertex(c + half, base),
+                                        v2: vertex(c, apex), aaMask: 6, color: fillCol, clip: fullClip))
+        }
+    }
+
     func emitShapedGlyphs(_ shaped: ShapedText, originPx: SIMD2<Float>, inkColor: Color) {
         let scaledOrigin = scalePoint(originPx)
         for g in shaped.glyphs {
@@ -689,17 +822,47 @@ internal func drawHelpTooltip<State>(
         }
     }
 
+    func emitKeyIcon(_ icon: SVGIcon, side: Float, inside cap: SIMD4<Float>) {
+        let exact = side * s
+        guard exact > 0.0001 && exact <= Float(GaneshIcon.maxIconPx) else { return }
+        let origin = scalePoint(SIMD2(cap.x + ((cap.z - exact) * 0.5).rounded(),
+                                      cap.y + ((cap.w - exact) * 0.5).rounded()))
+        let ink = keyLook.ink.scaleAlpha(alpha).simd4(srgb: srgbBlend)
+        if textSystem.iconKind(icon) == .color {
+            let px = max(1, Int(exact.rounded()))
+            guard let image = textSystem.colorIcon(icon, pixelSize: px, currentColor: keyLook.ink),
+                  let mip = image.mips.first else { return }
+            let atlas = RGBA8Atlas(width: Int(mip.width), height: Int(mip.height), texels: [UInt8](mip.rgba))
+            let region = runtime.imagePacker.insert(atlas)
+            let rect = SIMD4(origin.x, origin.y, exact * k, exact * k)
+            primitives.append(.image(rect: rect, uv: region.edges, tint: SIMD4(1, 1, 1, ink.w),
+                                     clip: fullClip, page: region.page))
+        } else {
+            let canvas = max(1, Int(ceil(exact - 1.0 / 64.0)))
+            guard let glyph = textSystem.iconQuadSized(icon, pixelSize: canvas, drawnSize: exact) else { return }
+            let drawn = Float(canvas) * k
+            let rect = SIMD4(origin.x, origin.y, drawn, drawn)
+            recordGlyphPage(primitives.count, glyph.atlasPage)
+            primitives.append(.glyph(rect: rect, uv: glyph.uv, color: ink, clip: fullClip,
+                                     nativeSize: k == 1, page: Int(glyph.atlasPage)))
+        }
+    }
+
     var topPx = full.y + padY * s
+    let rtl = RuneLabels.shared.isRTL
     for row in rows {
         var atPx = full.x + padX * s
+        let wordsAt = rtl ? full.x + full.z - (padX + row.tw) * s : atPx
         if row.hasWords, let shaped = row.shaped {
-            let wordOrigin = SIMD2<Float>(atPx, topPx + ((row.ch - row.th) * 0.5 * s).rounded())
+            let shift: Float = shaped.primaryIsRTL ? (max(1, wrap - row.keysW) - shaped.size.x) * s : 0
+            let wordOrigin = SIMD2<Float>(wordsAt - shift, topPx + ((row.ch - row.th) * 0.5 * s).rounded())
             emitShapedGlyphs(shaped, originPx: wordOrigin, inkColor: look.ink)
-            atPx += (row.tw + keyLook.lead) * s
+            if !rtl { atPx += (row.tw + keyLook.lead) * s }
         }
+        if rtl { atPx = wordsAt - row.keysW * s }
         let capFill = keyLook.fill.scaleAlpha(alpha).simd4(srgb: srgbBlend)
         let capRadii = SIMD4<Float>(repeating: keyLook.radius * s * k)
-        for (shapedCap, cw) in row.caps {
+        for (cap, cw) in row.caps {
             let capPx = SIMD4<Float>(
                 atPx.rounded(),
                 (topPx + ((row.ch - keyLook.height) * 0.5 * s).rounded()).rounded(),
@@ -712,13 +875,18 @@ internal func drawHelpTooltip<State>(
                 fill: capFill,
                 clip: fullClip
             ))
-            let lw = shapedCap.size.x * s
-            let lh = shapedCap.size.y * s
-            let keyOrigin = SIMD2<Float>(
-                capPx.x + ((capPx.z - lw) * 0.5).rounded(),
-                capPx.y + ((capPx.w - lh) * 0.5).rounded()
-            )
-            emitShapedGlyphs(shapedCap, originPx: keyOrigin, inkColor: keyLook.ink)
+            switch cap {
+            case .text(let shaped):
+                let lw = shaped.size.x * s
+                let lh = shaped.size.y * s
+                let keyOrigin = SIMD2<Float>(
+                    capPx.x + ((capPx.z - lw) * 0.5).rounded(),
+                    capPx.y + ((capPx.w - lh) * 0.5).rounded()
+                )
+                emitShapedGlyphs(shaped, originPx: keyOrigin, inkColor: keyLook.ink)
+            case .icon(let icon, let size):
+                emitKeyIcon(icon, side: size, inside: capPx)
+            }
             atPx += (cw + keyLook.gap) * s
         }
         topPx += (row.ch + look.rowGap) * s

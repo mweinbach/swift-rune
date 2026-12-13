@@ -305,3 +305,29 @@ func assertPrefixesNeverCrash(_ src: String, dark: Bool) {
     #expect(finalParsed != nil)
     #expect(renderScene(finalParsed!, theme: paint) != nil)
 }
+
+extension RuneMermaidCoreTests {
+    @Test func boundedKeywordsAndUnmodifiedUnicodeLabels() {
+        #expect(clean("  α<Br /> β  <BR>") == "α\nβ")
+        #expect(clean("猫\r\n  犬<BR><br />") == "猫\n犬\n")
+        #expect(clean("a<BR>\u{0301}b") == "a\n\u{0301}b")
+        #expect(clean("&#35;#59;") == "&#;")
+        #expect(mermaidPrefix("Left OF Αlice".utf8, "left of "))
+        #expect(!mermaidPrefix("Leſt OF Αlice".utf8, "left of "))
+        #expect(mermaidLowerASCII("ZERO OR ONE", limit: 16) == "zero or one")
+        #expect(mermaidLowerASCII("Ü", limit: 16) == nil)
+        #expect(mermaidLowerASCII(String(repeating: "A", count: 17), limit: 16) == nil)
+    }
+
+    @Test func boundedColorAndShapeParsing() {
+        #expect(parseColorSpec("LightCoRaL") == parseColorSpec("red"))
+        #expect(parseColorSpec("RGBA(255, 0, -1, 0.25)") == Color(r: 1, g: 0, b: 0, a: 0.25))
+        #expect(parseColorSpec("RgB(255,0,,x,0,2,99)") == Color(r: 1, g: 0, b: 0, a: 1))
+        #expect(parseColorSpec("rgb(255, 0)") == nil)
+        #expect(parseColorSpec("rGbA(255,0,0") == nil)
+        #expect(parseColorSpec(String(repeating: "Red", count: 1024)) == nil)
+        #if arch(x86_64) || arch(arm64)
+        #expect(MemoryLayout<DrawNode>.stride <= 176)
+        #endif
+    }
+}

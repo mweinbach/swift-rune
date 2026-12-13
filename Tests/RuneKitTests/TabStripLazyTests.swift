@@ -248,12 +248,18 @@ struct TabStripLazyTests {
         let spacer = try #require(findEl(tree, key: "mw-list-unbuilt-\(from)"))
         #expect(spacer.layout.width == .points(Float(59 - from) * 229 - 2))
 
-        // `.scroll` has no bound upstream (infinite); a horizontal strip takes HORIZONTAL_DEFAULT's 224.
+        // A horizontal scroll strip can request the previous fixed 224pt
+        // maximum explicitly. With default bounds it sizes to the title.
         let scrollTree: El<S> = TabStrip<S>(key: "sc")
-            .overflow(.scroll())
+            .overflow(.scroll()).tabMinWidth(224)
             .lazyTabs(Array(slots.prefix(3))) { i in StripTabItem<S>(id: "t\(i)", title: "Tab \(i)") }
             .build(S(), kit: k)
         #expect(findEl(scrollTree, key: "sc-tab-t1")?.layout.width == .points(224))
+        let content: El<S> = TabStrip<S>(key: "content").overflow(.scroll())
+            .lazyTabs(Array(slots.prefix(3))) { i in StripTabItem<S>(id: "t\(i)", title: "Tab \(i)") }
+            .build(S(), kit: k)
+        let measured = TextMeasure.measure("Tab 1", style: TabStrip<S>.titleFont(k)).x.rounded(.up)
+        #expect(findEl(content, key: "content-tab-t1")?.layout.width == .points(measured + 38))
         // `.shrink` takes its own max_width; pinned tabs take ShrinkThenScroll's pinned_width.
         let shrinkTree: El<S> = TabStrip<S>(key: "sh")
             .overflow(.shrink(minWidth: 88, maxWidth: 200))

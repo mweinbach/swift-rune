@@ -25,13 +25,13 @@ extension ShapedText {
 
     /// This layout with `widgets` (display-byte anchors, logical-point heights) opened as gaps
     /// below their visual lines at device `scale`, and the placed widgets in device px relative to
-    /// the text origin (`ParagraphLayout::line_widgets`). Gap heights round to whole device px so
-    /// glyph subpixel phases stay put. Returns `self` unchanged with no widgets.
+    /// the text origin. Fixed heights retain their device-pixel rounding.
+    /// Measured heights preserve the child's exact extent, including zero.
     public func withLineWidgetGaps(_ widgets: [LineWidgetRun], scale: Float) -> (shaped: ShapedText, placed: [PlacedLineWidget]) {
         let s = max(scale, 0.0001)
         let n = max(lineCount, lineWidgetLineStarts.count)
         let valid = widgets.enumerated()
-            .filter { $0.element.height.isFinite && $0.element.height > 0 }
+            .filter { $0.element.auto || ($0.element.height.isFinite && $0.element.height > 0) }
             .sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }
             .map(\.element)
         guard n > 0, !valid.isEmpty else { return (self, []) }
@@ -50,15 +50,16 @@ extension ShapedText {
             let bottomPx = ((lineTopPt(i) + lineBoxHeightPt(i)) * s).rounded() + accPx
             var wy = bottomPx
             for w in perLine[i] {
-                let gh = (w.height * s).rounded()
-                guard gh > 0 else { continue }
+                let scaled = w.height.isFinite && w.height > 0 ? w.height * s : 0
+                let gh = w.auto ? scaled : scaled.rounded()
+                guard gh > 0 || w.auto else { continue }
                 placed.append(PlacedLineWidget(child: w.child, y: wy, height: gh))
                 wy += gh
                 gapBelowPx[i] += gh
             }
             accPx += gapBelowPx[i]
         }
-        guard accPx > 0 else { return (self, []) }
+        guard accPx > 0 else { return (self, placed) }
 
         var out = self
         let tops = (0..<n).map { lineTopPt($0) }

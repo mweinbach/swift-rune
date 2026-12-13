@@ -117,12 +117,15 @@ extension Scene {
         guard let f = slot(from), let t = slot(to) else { return }
         if store.reducedMotion && !anim.isInstant {
             remove(from)
-            let entrance = enterAnim(t)
-            let acts = nodes[t].phaseStep(exiting: &exitingNodes, .fadeIn(entrance: entrance))
+            var entrance = enterAnim(t)
+            entrance.preservesReducedEasing = false
+            let effects = effectsEntrance(t, fallback: entrance, isOpacityOnly: false)
+            let allowBlur = !reducedMotion
+            let acts = phaseStep(t, .fadeIn(entrance: entrance, fxEntrance: effects, allowBlur: allowBlur))
             applyPhaseActs(t, acts)
             return
         }
-        let rawRadius: Corners = currentValue(f, Props.CORNERS) ?? nodes[f].radius
+        let rawRadius: Corners = currentValue(f, Props.CORNERS) ?? nodeVisual(nodes[f]).radius
         let radius: Corners
         if abs(radiusScale - 1.0) > 1e-5 {
             radius = Corners(
@@ -134,18 +137,18 @@ extension Scene {
         } else {
             radius = rawRadius
         }
-        let fill: MotionColor = currentValue(f, Props.FILL) ?? nodes[f].fill
+        let fill: MotionColor = currentValue(f, Props.FILL) ?? nodeVisual(nodes[f]).fill
         let fromRot = shownRotation(f)
-        let toRadius = nodes[t].radius
-        let toFill = nodes[t].fill
+        let toRadius = nodeVisual(nodes[t]).radius
+        let toFill = nodeVisual(nodes[t]).fill
 
         // `to` is the one surface from now on: fully present, no presence effect.
-        let acts = nodes[t].phaseStep(exiting: &exitingNodes, .appear)
+        let acts = phaseStep(t, .appear)
         applyPhaseActs(t, acts)
 
         let startRect = MotionRect.fromEdges(start.0, start.1, start.2, start.3)
         startPath(t, start: startRect, velocity: vel, anim: anim)
-        nodes[t].path?.startRotation = fromRot
+        paths[nodes[t].id]?.startRotation = fromRot
 
         trackSet(t, Props.CORNERS, radius)
         trackAnimate(
@@ -190,14 +193,14 @@ extension Scene {
     /// Where node `id`'s screen path ends in scene root space (`endLocal + parentTargetOrigin`),
     /// or `nil` when `id` is not on a screen path.
     public func pathEnd(_ id: NodeId) -> MotionRect? {
-        guard let i = slot(id), let path = nodes[i].path else { return nil }
+        guard let i = slot(id), let path = screenPath(i) else { return nil }
         return path.endLocal.translated(parentTargetOrigin(i))
     }
 
     /// Launches `id` on a straight screen-space flight from root-space rect `from` to its current frame.
     public mutating func launch(_ id: NodeId, from: MotionRect, anim: LayoutAnim) {
         guard let i = slot(id), !store.reducedMotion else { return }
-        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .appear)
+        let acts = phaseStep(i, .appear)
         applyPhaseActs(i, acts)
         startPath(i, start: from, velocity: (0, 0, 0, 0), anim: anim)
         intent(id, TraceIntent.position, anim.y.curve.logicalDuration)
@@ -218,7 +221,7 @@ extension Scene {
     /// its parent's presented origin would, and how much faster it moves it (root space).
     /// Returns `nil` without a path, or while the path still draws it at another size or rotation.
     public func pathLead(_ id: NodeId) -> [Vec2]? {
-        guard let i = slot(id), let path = nodes[i].path else { return nil }
+        guard let i = slot(id), let path = screenPath(i) else { return nil }
         let on = pathDual(i, path: path, origin: path.origin)
         let rawLaid = laidDual(i)
         let base = nodes[i].baseOffset
@@ -259,7 +262,7 @@ extension Scene {
 
     /// Ends node `id`'s screen travel at its layout: it then shows under its parent's presented origin.
     public mutating func landPath(_ id: NodeId) {
-        guard let i = slot(id), let path = nodes[i].path else { return }
+        guard let i = slot(id), let path = screenPath(i) else { return }
         endPath(i)
         trackSet(i, Props.FRAME, path.endLocal)
         markDirty(i)
@@ -276,8 +279,8 @@ extension Scene {
         let endLocal = nodes[i].frame
         let own = currentValue(i, Props.OFFSET) ?? nodes[i].baseOffset
         let endWorld = endLocal.translated(origin).translated(own)
-        let isNew = nodes[i].path == nil
-        nodes[i].path = ScreenPath(start: start, endLocal: endLocal, origin: origin, startRotation: nil)
+        let isNew = !nodes[i].hasPath
+        setScreenPath(i, ScreenPath(start: start, endLocal: endLocal, origin: origin, startRotation: nil))
         if isNew {
             travelling.append(UInt32(i))
         }
@@ -290,19 +293,19 @@ extension Scene {
         recordTrack(i, Props.TRAVEL.id, tid, changed: true)
 
         store.animateAxes2(Int(ti), targets: (1.0, 1.0), anims: (anim.x, anim.y), vels: (vProg.x, vProg.y))
-        if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] != nil {
+        if hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] != nil {
             trackSet(i, Props.FRAME, endLocal)
         }
         markDirty(i)
     }
 
     internal mutating func endPath(_ i: Int) {
-        guard nodes[i].path != nil else { return }
-        nodes[i].path = nil
+        guard nodes[i].hasPath else { return }
+        setScreenPath(i, nil)
         launchEndpoints.removeValue(forKey: nodes[i].id)
-        if let tid = nodes[i].tracks[Int(Props.TRAVEL.id.rawValue)] {
+        if let tid = hotTracks[nodes[i].hotSlot][Int(Props.TRAVEL.id.rawValue)] {
             store.remove(nodes[i].id, Props.TRAVEL)
-            nodes[i].tracks[Int(Props.TRAVEL.id.rawValue)] = nil
+            hotTracks.set(&nodes[i].hotSlot, Int(Props.TRAVEL.id.rawValue), nil)
             _ = tid
         }
         travelling.removeAll { Int($0) == i }
@@ -317,7 +320,7 @@ extension Scene {
             parentOrigin = originDual(Int(p))
         }
         let local: (SceneDual, SceneDual, SceneDual, SceneDual)
-        if let tid = nodes[i].tracks[Int(Props.FRAME.id.rawValue)], let (x, v) = sample(tid) {
+        if let tid = hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)], let (x, v) = sample(tid) {
             local = (SceneDual(x: x[0], v: v[0]), SceneDual(x: x[1], v: v[1]),
                      SceneDual(x: x[2], v: v[2]), SceneDual(x: x[3], v: v[3]))
         } else {
@@ -338,7 +341,7 @@ extension Scene {
     /// Node `i`'s presented rotation (radians) at `now`, including any active matched-flight blend.
     internal func shownRotation(_ i: Int) -> Float {
         let own = currentValue(i, Props.ROTATE) ?? nodes[i].baseRotate
-        if let path = nodes[i].path, let sr = path.startRotation {
+        if let path = screenPath(i), let sr = path.startRotation {
             let p = currentValue(i, Props.TRAVEL) ?? Vec2(1.0, 1.0)
             return blendRotation(from: sr, to: own, t: 0.5 * (p.x + p.y))
         }

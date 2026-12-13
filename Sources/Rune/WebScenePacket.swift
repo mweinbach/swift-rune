@@ -14,17 +14,25 @@ struct WebScenePacket {
     let sequence: SIMD2<UInt32>?
     let byteCount: Int
     private let glyphByteLimit: Int?
+    private let filterWords: [UInt32]
+    private let shaders: WebElementShaderPacket
+    private let prewarmBytes: [UInt8]
+    let outlines: WebOutlinePacket?
+    private let packedStops: SIMD2<UInt32>?
     let surfaces: WebSurfacePacket
 
     init?(scene: RenderFrame, sendGlyphs: Bool, sendImages: Bool,
-          surfaceCache: WebSurfacePacket.Cache = .init()) throws {
+          surfaceCache: WebSurfacePacket.Cache = .init(), prewarmShaders: [ShaderSpec] = []) throws {
         try self.init(scene: scene, glyphUpdate: sendGlyphs ? .full : .none,
-                      imageUpdate: sendImages ? .full : .none, sequence: nil, surfaceCache: surfaceCache)
+                      imageUpdate: sendImages ? .full : .none, sequence: nil, surfaceCache: surfaceCache,
+                      prewarmShaders: prewarmShaders)
     }
 
     init?(scene: RenderFrame, glyphUpdate: WebAtlasUpdate, imageUpdate: WebAtlasUpdate,
           sequence: SIMD2<UInt32>?, pageUpdates: [WebAtlasUpdate]? = nil, glyphTransfers: (pages: [R8Atlas], updates: [WebAtlasUpdate])? = nil,
-          surfaceCache: WebSurfacePacket.Cache = .init()) throws {
+          previousOutlines: WebOutlinePacket.Resident? = nil,
+          surfaceCache: WebSurfacePacket.Cache = .init(), prewarmShaders: [ShaderSpec] = []) throws {
+        let scene = scene.encodingScrollFadeStrips()
         guard MemoryLayout<RenderInstance>.stride == 128,
               scene.width > 0, scene.height > 0,
               UInt32(exactly: scene.width) != nil, UInt32(exactly: scene.height) != nil,
@@ -69,8 +77,28 @@ struct WebScenePacket {
         } else {
             glyphBytes = glyphUpdate == .none ? 0 : length(glyphUpdate, texelBytes: glyphByteLimit ?? scene.glyphs.texels.count, channels: 1)
         }
-        var size = Self.headerSize + (sequence == nil ? 0 : 8)
-        for fieldSize in [bytes, glyphBytes, imageBytes, surfaces.bytes.count] {
+        if scene.fadeStops == .zero {
+            packedStops = nil
+        } else {
+            guard let lo = UInt32(exactly: scene.fadeStops.x), let hi = UInt32(exactly: scene.fadeStops.y) else { return nil }
+            packedStops = SIMD2(lo, hi)
+        }
+        guard let shaders = WebElementShaderPacket(scene) else { return nil }
+        self.shaders = shaders
+        guard let prewarmBytes = WebElementShaderPacket.prewarmBytes(prewarmShaders) else { return nil }
+        self.prewarmBytes = prewarmBytes
+        if let snapshot = scene.outlines {
+            guard let packet = WebOutlinePacket(snapshot, previous: previousOutlines) else { return nil }
+            outlines = packet
+        } else {
+            outlines = nil
+        }
+        filterWords = scene.filters.packedWords(instances: scene.instances)
+        let records = filterWords.count / FrameFilters.recordWords
+        guard (records + 3) / 4 <= scene.instances.count, filterWords.count <= (Int.max - 4) / 4 else { return nil }
+        let filterBytes = filterWords.isEmpty ? 0 : 4 + filterWords.count * 4
+        var size = Self.headerSize + (sequence == nil ? 0 : 8) + (packedStops == nil ? 0 : 8)
+        for fieldSize in [bytes, filterBytes, shaders.bytes.count, prewarmBytes.count, outlines?.byteCount ?? 0, glyphBytes, imageBytes, surfaces.bytes.count] {
             let (sum, tooLarge) = size.addingReportingOverflow(fieldSize)
             guard !tooLarge else { return nil }
             size = sum
@@ -94,6 +122,8 @@ struct WebScenePacket {
         }
         let sceneFlags: UInt32 = (scene.srgbBlend ? 1 : 0) | flags(for: glyphUpdate, full: 2, patch: 8)
             | flags(for: imageUpdate, full: 4, patch: 16) | (sequence == nil ? 0 : 32) | (glyphTransfers == nil ? 0 : 128)
+            | (packedStops == nil ? 0 : 256) | (filterWords.isEmpty ? 0 : 512) | (shaders.bytes.isEmpty ? 0 : 1024) | (outlines == nil ? 0 : 2048)
+            | (prewarmBytes.isEmpty ? 0 : 4096) | (shaders.extended && !shaders.bytes.isEmpty ? 8192 : 0)
         let header: [UInt32] = [
             pageUpdates == nil ? Self.magic : Self.pagedMagic, UInt32(scene.width), UInt32(scene.height), sceneFlags, UInt32(scene.instances.count),
             UInt32(glyphTransfers?.pages.count ?? scene.baseGlyphAtlas.width), glyphTransfers == nil ? UInt32(scene.webGlyphHeight) : 0,
@@ -116,6 +146,14 @@ struct WebScenePacket {
             destination.storeBytes(of: Float(mark >> 16), toByteOffset: border + 4, as: Float.self)
         }
         if let sequence { withUnsafeBytes(of: sequence, append) }
+        if let packedStops { withUnsafeBytes(of: packedStops, append) }
+        if !filterWords.isEmpty {
+            withUnsafeBytes(of: UInt32(filterWords.count / FrameFilters.recordWords), append)
+            filterWords.withUnsafeBytes(append)
+        }
+        if !shaders.bytes.isEmpty { shaders.bytes.withUnsafeBytes(append) }
+        if !prewarmBytes.isEmpty { prewarmBytes.withUnsafeBytes(append) }
+        outlines?.append(to: append)
         func appendAtlas(_ update: WebAtlasUpdate, texels: [UInt8], width: Int, channels: Int, limit: Int? = nil) {
             switch update {
             case .none: break

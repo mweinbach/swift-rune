@@ -4,8 +4,9 @@ import Rune
 import Metal
 #endif
 
-public let maxGlass = 8
-public let maxGlassLights = 32
+/// Historical initial allocation sizes. Renderers now grow through the device limits.
+public let maxGlass = initialGlassCapacity
+public let maxGlassLights = initialGlassLightCapacity
 public let glassPyramidLevels: UInt32 = 7
 
 /// Thick refracting glass over a lit frame (see `RuneLightShaders.glassShader` / `GL/glass.frag` for the optics).
@@ -166,8 +167,13 @@ public final class GlassRenderer: @unchecked Sendable {
     public private(set) var mips: UInt32 = 1
 
     private let uniformBuffer: MTLBuffer
-    private let glassBuffer: MTLBuffer
-    private let lightsBuffer: MTLBuffer
+    private var glassBuffer: MTLBuffer
+    private var lightsBuffer: MTLBuffer
+    private var normalizedPyramid: MTLRenderPipelineState?
+    public let maxGlass: Int
+    public let maxLights: Int
+    public private(set) var glassCapacity: Int
+    public private(set) var lightCapacity: Int
     private let blackTexture: MTLTexture
     private var pyramidTexture: MTLTexture?
     private var pyramidLevelViews: [MTLTexture] = []
@@ -185,6 +191,15 @@ public final class GlassRenderer: @unchecked Sendable {
         guard let device else { throw LightRendererError.metalUnavailable }
         self.device = device
         self.pixelFormat = pixelFormat
+        let limit = UInt64(device.maxBufferLength)
+        let slabLimit = maxStorageItems(bufferSize: limit, bindingSize: limit, stride: MemoryLayout<Glass>.stride)
+        let lightLimit = maxStorageItems(bufferSize: limit, bindingSize: limit, stride: MemoryLayout<GlassLight>.stride)
+        let slabStart = min(initialGlassCapacity, slabLimit)
+        let lightStart = min(initialGlassLightCapacity, lightLimit)
+        self.maxGlass = slabLimit
+        self.maxLights = lightLimit
+        self.glassCapacity = slabStart
+        self.lightCapacity = lightStart
 
         let library: MTLLibrary
         do {
@@ -192,7 +207,7 @@ public final class GlassRenderer: @unchecked Sendable {
                 named: "light_glass",
                 source: RuneLightShaders.glassShader,
                 requiredFunction: "glass_vertex",
-                bundle: .module,
+                bundle: RuneLightShaders.resourceBundle,
                 on: device
             )
         } catch {
@@ -232,11 +247,11 @@ public final class GlassRenderer: @unchecked Sendable {
                   options: .storageModeShared
               ),
               let glassBuffer = device.makeBuffer(
-                  length: maxGlass * MemoryLayout<Glass>.stride,
+                  length: max(slabStart, 1) * MemoryLayout<Glass>.stride,
                   options: .storageModeShared
               ),
               let lightsBuffer = device.makeBuffer(
-                  length: maxGlassLights * MemoryLayout<GlassLight>.stride,
+                  length: max(lightStart, 1) * MemoryLayout<GlassLight>.stride,
                   options: .storageModeShared
               ) else {
             throw LightRendererError.metalUnavailable
@@ -285,6 +300,7 @@ public final class GlassRenderer: @unchecked Sendable {
 
         self.mainPipeline = newMain
         self.pyramidPipeline = newPyr
+        self.normalizedPyramid = newPyr
     }
 
     public convenience init(
@@ -303,10 +319,7 @@ public final class GlassRenderer: @unchecked Sendable {
         if pyramidTexture != nil && self.width == w && self.height == h {
             return
         }
-        let halfW = max((w + 1) / 2, 1)
-        let halfH = max((h + 1) / 2, 1)
-        let maxDim = max(halfW, halfH)
-        let mips = min(glassPyramidLevels, UInt32(32 - maxDim.leadingZeroBitCount))
+        let (halfW, halfH, mips) = glassPyramidDimensions(width: w, height: h)
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float,
@@ -342,6 +355,55 @@ public final class GlassRenderer: @unchecked Sendable {
         self.pyramidLevelViews = views
     }
 
+    private func ensureStorage(glass: Int, lights: Int) throws {
+        let plan = try GlassCapacities(glass: glassCapacity, lights: lightCapacity)
+            .accommodating(glass: glass, lights: lights, maximum: .init(glass: maxGlass, lights: maxLights))
+        var slabBuffer = glassBuffer
+        var lightBuffer = lightsBuffer
+        if plan.glass != glassCapacity {
+            guard let buffer = device.makeBuffer(length: plan.glass * MemoryLayout<Glass>.stride,
+                                                 options: .storageModeShared) else {
+                throw LightRendererError.metalUnavailable
+            }
+            slabBuffer = buffer
+        }
+        if plan.lights != lightCapacity {
+            guard let buffer = device.makeBuffer(length: plan.lights * MemoryLayout<GlassLight>.stride,
+                                                 options: .storageModeShared) else {
+                throw LightRendererError.metalUnavailable
+            }
+            lightBuffer = buffer
+        }
+        glassBuffer = slabBuffer
+        lightsBuffer = lightBuffer
+        glassCapacity = plan.glass
+        lightCapacity = plan.lights
+    }
+
+    private func preparePyramidPipeline(source: MTLTexture) throws {
+        guard normalizedPyramid == nil else { return }
+        var w = source.width, h = source.height
+        for level in pyramidLevelViews {
+            if w != 2 * level.width || h != 2 * level.height {
+                let lib = try ShaderLibraryCache.load(named: "light_glass_pyramid",
+                    source: RuneLightShaders.normalizedPyramidShader, requiredFunction: "pyramid_fragment",
+                    bundle: RuneLightShaders.resourceBundle, on: device)
+                guard let vertex = lib.makeFunction(name: "pyramid_vertex"),
+                      let fragment = lib.makeFunction(name: "pyramid_fragment") else {
+                    throw LightRendererError.shaderCompileFailed("Missing normalized glass pyramid shader")
+                }
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vertex
+                desc.fragmentFunction = fragment
+                desc.colorAttachments[0].pixelFormat = .rgba16Float
+                normalizedPyramid = try device.makeRenderPipelineState(descriptor: desc)
+                return
+            }
+            w = level.width
+            h = level.height
+        }
+    }
+
     /// Draws `backdrop` with thick refracting `glass` and optional GI `fluence` into `target`.
     public func render(
         commandBuffer: MTLCommandBuffer,
@@ -354,17 +416,17 @@ public final class GlassRenderer: @unchecked Sendable {
     ) throws {
         let w = UInt32(max(target.width, 1))
         let h = UInt32(max(target.height, 1))
+        let ng = glass.count, nl = lights.count
+        try ensureStorage(glass: ng, lights: nl)
         try ensurePyramid(width: w, height: h)
-
-        let ng = min(glass.count, maxGlass)
-        let nl = min(lights.count, maxGlassLights)
+        if ng > 0 { try preparePyramidPipeline(source: backdrop) }
         if ng > 0 {
-            _ = glass.prefix(ng).withUnsafeBytes { raw in
+            _ = glass.withUnsafeBytes { raw in
                 memcpy(glassBuffer.contents(), raw.baseAddress!, raw.count)
             }
         }
         if nl > 0 {
-            _ = lights.prefix(nl).withUnsafeBytes { raw in
+            _ = lights.withUnsafeBytes { raw in
                 memcpy(lightsBuffer.contents(), raw.baseAddress!, raw.count)
             }
         }
@@ -386,7 +448,8 @@ public final class GlassRenderer: @unchecked Sendable {
                 pyrPass.colorAttachments[0].storeAction = .store
                 if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pyrPass) {
                     enc.label = "glass pyramid"
-                    enc.setRenderPipelineState(pyramidPipeline)
+                    let exact = srcTex.width == 2 * dstTex.width && srcTex.height == 2 * dstTex.height
+                    enc.setRenderPipelineState(exact ? pyramidPipeline : (normalizedPyramid ?? pyramidPipeline))
                     enc.setFragmentTexture(srcTex, index: 0)
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                     enc.endEncoding()

@@ -430,6 +430,33 @@ struct VirtualSelectionParityTests {
         #expect(h.rt.selectionState.coordinator.phase.selection?.anchorEnd?.rowKey == "repeated#dup1")
     }
 
+    @Test("Streaming plain copy agrees with full virtual pieces and does not share memo entries across rows")
+    func streamedVirtualText() throws {
+        let h = Harness(Timeline(count: 80)) { model, _ in
+            let table: El<Timeline> = col().key("timeline").wFull().selectionGroup(true)
+                .virtualRows(model.count, Self.rowH, key: { _, i in "r\(i)" }) { _, i in
+                    let cells: El<Timeline> = memo("cells", deps: true) {
+                        row().child(text("A\(i)").selectable().copyPrefix("• "))
+                            .child(col().selectionGroup(true).child(text("inside").selectable()))
+                            .child(text("!B\(i)").selectable().uncopied(0..<1))
+                    }
+                    return col().wFull().h(Self.rowH).child(cells)
+                        .child(text("concealed").selectable().hidden())
+                        .child(text("End \(i)").selectable().copyBreaks(2, 1))
+                }
+            return col().sizeFull().scroll(stickBottom: false).child(table)
+        }
+        h.rt.update(at: h.t) { _, tx in tx.selectAllText("timeline") }
+        h.tick()
+        let plain = try #require(h.rt.selectedText())
+        let complete = try #require(h.rt.currentTextSelection())
+        #expect(plain == complete.text)
+        #expect(plain.contains("• A1\tB1\n\nEnd 1"))
+        #expect(plain.contains("• A50\tB50\n\nEnd 50"))
+        #expect(!plain.contains("concealed"))
+        #expect(!plain.contains("inside"))
+    }
+
     // MARK: - virtual_selection_tests.rs:338
 
     @Test("offscreen_collection_is_bounded_in_rows_and_bytes")

@@ -49,6 +49,11 @@ final class LinuxContextMenu<State> {
             } else if let answer = session?.takeAnswer(), let answeredRequest = request {
                 close(at: time)
                 if runtime.popupIsOpen, runtime.popupQueue.front === answeredRequest {
+                    // close() has already scheduled removal of our modal.
+                    // Revalidate the field against the tree without it.
+                    if answeredRequest.isFieldMenu, let field = answeredRequest.fieldPath,
+                       let id = answer.pickedId, runtime.activeModalPath != nil,
+                       runtime.popupFallback.deferFieldPick(id, field: field) { return }
                     try? runtime.resolvePopup(answer.pickedId)
                 }
             }
@@ -222,7 +227,20 @@ final class LinuxContextMenu<State> {
         }
         if let id = Self.shortcut(event, in: level.menu) {
             answer(id)
-        } else if case .text(let letter) = event.key, letter.count == 1, !event.mods.ctrl && !event.mods.alt && !event.mods.logo {
+        } else if case .text(let letter) = event.key, letter.count == 1, !event.mods.ctrl && !event.mods.logo {
+            for index in rows {
+                let key: Character?
+                switch level.menu.entries[index] {
+                case .item(let item): key = item.accessKeyChar
+                case .submenu(_, let submenu, _): key = submenu.accessKeyChar
+                case .separator: continue
+                }
+                if key?.lowercased() == letter.lowercased() {
+                    activate(level: depth, row: index, generation: level.token)
+                    return true
+                }
+            }
+            guard !event.mods.alt else { return true }
             let start = level.highlighted.flatMap { rows.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
             for offset in rows.indices {
                 let row = rows[(start + offset) % rows.count]

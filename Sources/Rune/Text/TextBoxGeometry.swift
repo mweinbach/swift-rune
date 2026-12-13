@@ -120,6 +120,18 @@ public enum TextBoxGeometry {
 }
 
 extension TextBoxGeometry {
+    /// Keep the unsnapped fraction until the individual glyph's pen has been added.
+    /// Rounding the run and glyph separately shifts some glyphs by a quarter pixel.
+    /// Native mask phases occupy the same atlas tile at a given whole origin.
+    static func outlineResidualX(origin: Float, pixel: Float, phase: UInt8, glide: Float) -> Int16 {
+        let delta = origin - pixel - Float(phase) / 60 + (glide * 4).rounded() / 4
+        return Int16(exactly: (delta * 1024).rounded()) ?? 0
+    }
+
+    static func outlinePenY(anchor: Float, ascent: Float, tileY: Float) -> Float {
+        (anchor - ascent).rounded() - PixelSnap.roundHalfUp(-ascent) - tileY
+    }
+
     /// Quantize a Skia pen to Parley's 1/256 px grid, then pick its nearest quarter pixel.
     /// Windows and Windfoil both round ties upward, including negative positions.
     @inline(__always)
@@ -141,7 +153,7 @@ internal struct GlyphPen {
     let font: CTFont
     let glyph: CGGlyph
     let sizePx: Float
-    let xPx: Float
+    var xPx: Float
     let glideX: Float
     let binY: UInt8
     let smoothing: FontSmoothing
@@ -197,16 +209,23 @@ extension TextBoxGeometry {
             self.source = source
             self.atlas = atlas
             self.generation = atlas.resets
-            let previous = source.lock.withLock { source.alternates }
-            self.alternates = previous.pages != 0 && atlas.retainGlyphPlacements(previous.pages, since: previous.generation)
-                ? previous : .init()
+            var previous = source.lock.withLock { source.alternates }
+            let oldPages = previous.pages
+            if previous.pages != 0 {
+                let live = atlas.retainSurvivingPages(previous.pages, since: previous.generation)
+                if live != previous.pages {
+                    previous.values = previous.values.filter { live & (1 << $0.value.entry.page) != 0 }
+                    previous.pages = live
+                }
+            }
+            self.alternates = previous
+            self.changed = oldPages != previous.pages
             #else
             return nil
             #endif
         }
 
         func finish() {
-            if reusedTexels != .zero { atlas.touchGlyphPlacements(reusedTexels) }
             if changed {
                 alternates.generation = generation
                 source.lock.withLock { source.alternates = alternates }
@@ -221,6 +240,7 @@ extension TextBoxGeometry {
         fileprivate func cached(index: Int, phase: UInt8, ppem: Float) -> GlyphAtlas.Entry? {
             guard let hit = alternates.values[index], hit.phase == phase, hit.ppem == ppem else { return nil }
             let entry = hit.entry
+            atlas.touchMask(entry)
             touch(entry.page, UInt32(entry.pixelSize.x * entry.pixelSize.y))
             return entry
         }
@@ -244,8 +264,19 @@ extension TextBoxGeometry {
         }
         let phases = TextCoreTextMatch.phases
         let delta = Float(rest.phase) + (glide * 4).rounded() * (phases / 4)
+        guard delta.isFinite else { return rest }
         let whole = floorf(delta / phases)
-        return (rest.pixel + whole, UInt8(delta - whole * phases))
+        return (rest.pixel + whole, UInt8(exactly: delta - whole * phases) ?? 0)
+    }
+
+    /// Quantize glide separately from the resting pen. A small negative pen and
+    /// a negative sub-phase glide must still produce the same bits as rest.
+    static func glyphPenY(at y: Float, glide: Float) -> (pixel: Float, phase: UInt8) {
+        let phases = Float(GlyphAtlas.glidePhases)
+        let position = y.rounded() * phases + (glide * phases).rounded() + 0
+        guard position.isFinite else { return (0, 0) }
+        let pixel = floorf(position / phases)
+        return (pixel, UInt8(exactly: position - pixel * phases) ?? 0)
     }
 
     #if canImport(CoreText) && canImport(CoreGraphics)
@@ -268,6 +299,7 @@ extension TextBoxGeometry {
         }
         let (fx, phase) = glyphPen(at: at, ppem: pen.sizePx, glide: pen.glideX, smoothing: pen.smoothing)
         if let placements, phase == pen.phase {
+            placements.atlas.touchMask(g, area: pen.maskTexels)
             placements.touch(g.atlasPage, pen.maskTexels)
             return (fx + pen.bearingX, g)
         }

@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -57,11 +58,11 @@ enum InkFlattener {
 
         func flattenOp(_ op: CanvasOp, at: Int, inks: [Color]) -> CanvasOp {
             switch op {
-            case let .stroke(points, closed, width, roundCap, color) where InkFlattener.isTranslucent(color):
+            case let .stroke(points, closed, width, cap, color) where InkFlattener.isTranslucent(color):
                 let p = closed ? InkFlattener.centroid(of: points) : InkFlattener.midpoint(of: points)
                 let own = closed ? points : nil
                 let bg = under(p, at: at, own: own)
-                return .stroke(points: points, closed: closed, width: width, roundCap: roundCap, color: InkFlattener.over(color, bg))
+                return .stroke(points: points, closed: closed, width: width, cap: cap, color: InkFlattener.over(color, bg))
             case let .fill(points, color) where inks.contains(color):
                 let bg = under(InkFlattener.centroid(of: points), at: at, own: nil)
                 return .fill(points: points, color: InkFlattener.over(color, bg))
@@ -202,3 +203,4 @@ enum InkFlattener {
         return CanvasMath.containsPolygon(points, p)
     }
 }
+#endif

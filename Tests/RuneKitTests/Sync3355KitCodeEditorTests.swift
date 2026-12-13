@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitCodeEditor
 import Foundation
 import Testing
 @testable import RuneKit
@@ -506,11 +507,7 @@ struct Sync3355KitCodeEditorTests {
             "toy", theme, "LET x = 1"
         )
         #expect(resolved.contains { $0.byteRange == 0..<3 && $0.color == theme.color(for: .keyword) })
-        // TODO(core API): Swift's runtime does not yet paint `El.spans` colours onto text-input
-        // glyphs (upstream rune paints input spans), so the glyph check is a known issue.
-        withKnownIssue("text-input span colours are not painted onto glyphs in Sources/Rune yet") {
-            #expect(hasGlyph(colored: kw, fills: fills), "custom highlightWith should colour keyword glyphs")
-        }
+        #expect(hasGlyph(colored: kw, fills: fills), "custom highlightWith should colour keyword glyphs")
     }
 
     @Test("builtin_rune_highlights_colours_rust_keywords")
@@ -526,10 +523,7 @@ struct Sync3355KitCodeEditorTests {
         let theme = SyntaxTheme.fromKit(Kit.neutral(dark: true))
         let resolved = CodeEditorHighlight.resolveSpans(nil, "rust", theme, "fn main() { let x = 42; }")
         #expect(resolved.contains { $0.color == theme.color(for: .keyword) }, "built-in RuneHighlights resolve Rust keyword spans")
-        // TODO(core API): see highlightWithCustomSyntaxHighlighterWorksWithoutBuiltinLang.
-        withKnownIssue("text-input span colours are not painted onto glyphs in Sources/Rune yet") {
-            #expect(hasGlyph(colored: kw, fills: fills), "built-in RuneHighlights should colour Rust keywords")
-        }
+        #expect(hasGlyph(colored: kw, fills: fills), "built-in RuneHighlights should colour Rust keywords")
     }
 
     @Test("wrap_toggle_switches_horizontal_scroll_viewport_and_wrapping")
@@ -566,6 +560,59 @@ struct Sync3355KitCodeEditorTests {
         #expect(find(rt, "scroll-x") == nil)
         let activeWrapped = try #require(find(rt, "active-line")).rect
         #expect(activeWrapped[3] >= 2.0 * linePx - 0.5, "wrapped long line spans multiple rows")
+    }
+
+    @Test("A submit is an edit action, after user interception and once per press")
+    func submitRespectsEditingEligibilityAndRepeat() {
+        struct S {
+            var code = TextEdit("a + b")
+            var consume = false
+            var readOnly = false
+            var disabled = false
+            var submissions = 0
+        }
+        let rt = Runtime(state: S(), viewport: Vec2(320, 220), pixelScale: 1, systemDark: false) { s, cx in
+            CodeEditor<S>(s.code)
+                .readOnly(s.readOnly)
+                .disabled(s.disabled)
+                .onEdit(\.code)
+                .onKey { s, _, _ in s.consume }
+                .onSubmit { s, _ in s.submissions += 1 }
+                .build(Kit.neutral(dark: false), cx: cx)
+        }
+        frame(rt)
+        focusInput(rt)
+        #expect(isFocused(rt))
+        pressPrimary(rt, .enter)
+        #expect(rt.state.submissions == 1)
+        #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+        let primary = Mods(cmd: true, logo: true)
+        #else
+        let primary = Mods(ctrl: true, cmd: true)
+        #endif
+        _ = rt.keyDown(KeyEvent(key: .enter, mods: primary), isRepeat: true, at: 0)
+        frame(rt)
+        #expect(rt.state.submissions == 1)
+        rt.update { s, _ in s.consume = true }
+        frame(rt)
+        pressPrimary(rt, .enter)
+        #expect(rt.state.submissions == 1)
+        rt.update { s, _ in
+            s.consume = false
+            s.readOnly = true
+        }
+        frame(rt)
+        #expect(isFocused(rt))
+        pressPrimary(rt, .enter)
+        #expect(rt.state.submissions == 1)
+        rt.update { s, _ in
+            s.readOnly = false
+            s.disabled = true
+        }
+        frame(rt)
+        pressPrimary(rt, .enter)
+        #expect(rt.state.submissions == 1)
+        #expect(rt.state.code.text == "a + b")
     }
 
     @Test("read_only_allows_selection_and_focus_traversal_without_editing")
@@ -629,3 +676,4 @@ struct Sync3355KitCodeEditorTests {
         #expect(rt.state.code.text == "abc")
     }
 }
+#endif

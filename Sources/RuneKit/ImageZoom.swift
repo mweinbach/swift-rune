@@ -164,6 +164,32 @@ public struct ImageZoomGlide: Sendable, Equatable {
         y.target = Double(view.y)
     }
 
+    /// Clamp the moving view and destination independently on a viewport resize.
+    /// Only an axis which hit a new limit loses its velocity.
+    public mutating func clamp(_ bounds: ZoomBounds) {
+        let maximum = Double(max(1, bounds.maxScale))
+        if scale.value > maximum || scale.value < 1 {
+            scale.value = min(max(1, scale.value), maximum)
+            scale.velocity = 0
+        }
+        scale.target = min(max(1, scale.target), maximum)
+        let shown = Float(scale.value)
+        let goal = Float(scale.target)
+        func clampAxis(_ axis: inout SpringAxis, size: Float, viewport: Float) {
+            let currentLimit = Double(max((size * shown - viewport) / 2, 0))
+            let targetLimit = Double(max((size * goal - viewport) / 2, 0))
+            if abs(axis.value) > currentLimit {
+                axis.value = min(max(axis.value, -currentLimit), currentLimit) + 0
+                axis.velocity = 0
+            }
+            if abs(axis.target) > targetLimit {
+                axis.target = min(max(axis.target, -targetLimit), targetLimit) + 0
+            }
+        }
+        clampAxis(&x, size: bounds.width, viewport: bounds.viewportWidth)
+        clampAxis(&y, size: bounds.height, viewport: bounds.viewportHeight)
+    }
+
     @discardableResult
     public mutating func step(dt: Double) -> Bool {
         scale.step(dt: dt)
@@ -179,6 +205,9 @@ public enum ImageZoomKeys {
     public static let close = "image-preview-close"
     public static let body = "image-preview-body"
     public static let controls = "image-preview-controls"
+    public static let backdrop = "image-preview-backdrop"
+    public static let leading = "image-preview-leading"
+    public static let trailing = "image-preview-trailing"
     public static let zoomLevel = "image-preview-zoom-level"
     public static let zoomOut = "image-preview-zoom-out"
     public static let zoomIn = "image-preview-zoom-in"
@@ -304,6 +333,76 @@ public func imageZoomStep(
     }
 }
 
+/// Measurement runs on the view's immutable snapshot. A new clamp must reach
+/// the next input event even if it precedes a rebuild. Ordinary gesture writes
+/// still detach copies of the Swift state before mutating them.
+private struct MeasuredPose<Value: Sendable>: Sendable {
+    private final class Storage: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ value: Value) { self.value = value }
+
+        func read() -> Value {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        func write(_ value: Value) {
+            lock.lock()
+            self.value = value
+            lock.unlock()
+        }
+    }
+
+    private var storage: Storage
+
+    init(_ value: Value) { storage = Storage(value) }
+
+    var value: Value {
+        get { storage.read() }
+        set {
+            if isKnownUniquelyReferenced(&storage) {
+                storage.write(newValue)
+            } else {
+                storage = Storage(newValue)
+            }
+        }
+    }
+
+    func updateFromMeasurement(_ value: Value) { storage.write(value) }
+}
+
+private struct PreviewPose: Sendable {
+    var view: ZoomView
+    var glide: ImageZoomGlide
+}
+
+private func zoomLevel(scale: Float, fit: Float) -> UInt32 {
+    let percentage = (scale * max(0, fit) * 100).rounded()
+    guard percentage > 0 else { return 0 }
+    return percentage >= Float(UInt32.max) ? .max : UInt32(percentage)
+}
+
+private func observeZoomLayout(_ rect: [Float], size: inout Vec2?, tx: inout Tx) {
+    guard rect.count >= 4 else { tx.liveOnly(); return }
+    let next = Vec2(rect[2], rect[3])
+    guard next.x.isFinite, next.y.isFinite, next.x > 0, next.y > 0 else {
+        tx.liveOnly()
+        return
+    }
+    if let size, abs(next.x - size.x) <= 0.5, abs(next.y - size.y) <= 0.5 {
+        tx.liveOnly()
+        return
+    }
+    size = next
+}
+
+private func usableZoomWheel(_ event: WheelEvent, pinch: Bool) -> Bool {
+    event.dy.isFinite && (pinch ? event.x.isFinite && event.y.isFinite : event.dx.isFinite)
+}
+
 private final class ImageZoomMeasureBox: @unchecked Sendable {
     private let lock = NSLock()
     private var _bounds: ZoomBounds
@@ -349,13 +448,21 @@ public struct ImageZoomState: Sendable, Equatable {
         case panning(onBackdrop: Bool, moved: Bool, cursor: Vec2)
     }
 
-    public var view: ZoomView
-    public var glide: ImageZoomGlide
+    private var pose: MeasuredPose<PreviewPose>
+    public var view: ZoomView {
+        get { pose.value.view }
+        set { pose.value.view = newValue }
+    }
+    public var glide: ImageZoomGlide {
+        get { pose.value.glide }
+        set { pose.value.glide = newValue }
+    }
+    public private(set) var measuredSize: Vec2?
     public var gesture: Gesture
     public var phaseState: ImageZoomMachineState
     public var isOpen: Bool
     private let measureBox: ImageZoomMeasureBox
-    internal let panLive: Live<Vec2>
+    public let panLive: Live<Vec2>
 
     public var bounds: ZoomBounds {
         get { measureBox.bounds }
@@ -375,12 +482,11 @@ public struct ImageZoomState: Sendable, Equatable {
     public init(
         view: ZoomView = .fit,
         isOpen: Bool = false,
-        bounds: ZoomBounds = ZoomBounds(),
+        bounds: ZoomBounds = ZoomBounds(maxScale: 1),
         fitRatio: Float = 1.0,
         reducedMotion: Bool = false
     ) {
-        self.view = view
-        self.glide = ImageZoomGlide(view: view)
+        self.pose = MeasuredPose(PreviewPose(view: view, glide: ImageZoomGlide(view: view)))
         self.gesture = .idle
         self.phaseState = .default
         self.isOpen = isOpen
@@ -397,6 +503,7 @@ public struct ImageZoomState: Sendable, Equatable {
             && lhs.bounds == rhs.bounds
             && lhs.fitRatio == rhs.fitRatio
             && lhs.reducedMotion == rhs.reducedMotion
+            && lhs.measuredSize == rhs.measuredSize
     }
 
     /// The view currently shown (`glide.shown`).
@@ -404,9 +511,26 @@ public struct ImageZoomState: Sendable, Equatable {
 
     /// Zoom as a whole percentage of the image's natural size (`image_zoom::ImageZoom::level`).
     public var level: UInt32 {
-        let percent = (currentView.scale * max(Float.ulpOfOne, fitRatio) * 100).rounded()
-        guard percent > 0 else { return 0 }
-        return percent >= Float(UInt32.max) ? .max : UInt32(percent)
+        // Preserve the public initializer's legacy fallback for explicitly
+        // unmeasured (zero) fits, without rounding up small positive fits.
+        let ratio = fitRatio
+        return zoomLevel(scale: currentView.scale, fit: ratio > 0 ? ratio : Float.ulpOfOne)
+    }
+
+    public var scale: Float { currentView.scale }
+    public var minScale: Float { 1 }
+    public var maxScale: Float { max(1, bounds.maxScale) }
+    public var canZoomIn: Bool { glide.goal.scale < maxScale }
+    public var canZoomOut: Bool { glide.goal.scale > 1 }
+    public var offset: Vec2 {
+        let shown = ImageZoomMath.clampView(currentView, bounds: bounds)
+        return Vec2(shown.x, shown.y)
+    }
+
+    public func setReducedMotion(_ enabled: Bool) { reducedMotion = enabled }
+
+    mutating func observeLayout(_ rect: [Float], tx: inout Tx) {
+        observeZoomLayout(rect, size: &measuredSize, tx: &tx)
     }
 
     public var isZoomed: Bool { currentView.scale > 1.0 }
@@ -489,6 +613,32 @@ public struct ImageZoomState: Sendable, Equatable {
         ease(to: .fit, tx: &tx, now: now)
     }
 
+    /// Ease toward one display point per natural image unit.
+    public mutating func actualSize(tx: inout Tx) {
+        let ratio = fitRatio
+        let target = ratio > 0 ? min(1 / ratio, maxScale) : 1
+        ease(to: ImageZoomMath.zoomAt(glide.goal, scale: target, anchor: .zero, bounds: bounds), tx: &tx)
+    }
+
+    /// Set scale immediately, anchoring the image to a point in the preview body.
+    public mutating func zoomAt(_ scale: Float, at: Vec2, tx: inout Tx) {
+        guard !scale.isNaN, at.x.isFinite, at.y.isFinite else { return }
+        let b = bounds
+        let v = ImageZoomMath.clampView(currentView, bounds: b)
+        follow(ImageZoomMath.zoomAt(v, scale: scale, anchor: centered(at), bounds: b), tx: &tx)
+    }
+
+    public mutating func panBy(_ delta: Vec2, tx: inout Tx) {
+        guard delta.x.isFinite, delta.y.isFinite else { return }
+        let wasStill = !isGliding
+        let wasDragging = isDragging
+        let b = bounds
+        let v = ImageZoomMath.clampView(currentView, bounds: b)
+        let to = ImageZoomMath.panBy(v, delta: delta, bounds: b)
+        follow(to, tx: &tx)
+        if wasStill && wasDragging == isDragging && to.scale == v.scale { tx.liveOnly() }
+    }
+
     /// Double-click at viewport-centered `at`: 100% natural scale (or 2x) / fit.
     public mutating func detail(at: Vec2, tx: inout Tx, now: Double? = nil) {
         if glide.goal.scale > 1.0 {
@@ -550,29 +700,45 @@ public struct ImageZoomState: Sendable, Equatable {
     /// Measures the preview body rect `[x, y, w, h]` and fitted image size for `window` and `natural`.
     @discardableResult
     public func measure(window: Vec2, natural: Vec2) -> (body: [Float], fitted: Vec2) {
-        let band: Float = 44.0
-        let pad: Float = 12.0
+        measure(window: window, natural: natural, band: 44)
+    }
+
+    @discardableResult
+    public func measure(window rawWindow: Vec2, natural: Vec2, band rawBand: Float) -> (body: [Float], fitted: Vec2) {
+        let window = Vec2(rawWindow.x.isFinite ? max(rawWindow.x, 0) : 0,
+                          rawWindow.y.isFinite ? max(rawWindow.y, 0) : 0)
+        let band: Float = rawBand.isFinite ? max(rawBand, 0) : 0
+        let pad: Float = 12
         let side = min(max(window.x * 0.03, 8.0), 36.0)
         let body = [side, band, max(window.x - 2.0 * side, 1.0), max(window.y - 2.0 * band, 1.0)]
-        let nw = max(natural.x, 1.0)
-        let nh = max(natural.y, 1.0)
+        let nw = natural.x.isFinite ? max(natural.x, 1) : 1
+        let nh = natural.y.isFinite ? max(natural.y, 1) : 1
         let k = min(min(max(body[2] - 2.0 * pad, 1.0) / nw, max(body[3] - 2.0 * pad, 1.0) / nh), 1.0)
         let fitted = Vec2(nw * k, nh * k)
-        measureBox.setMeasure(
-            bounds: ZoomBounds(
-                width: fitted.x,
-                height: fitted.y,
-                viewportWidth: body[2],
-                viewportHeight: body[3],
-                maxScale: ImageZoomMath.maxScale(fitRatio: k)
-            ),
-            fitRatio: k
+        let limits = ZoomBounds(
+            width: fitted.x, height: fitted.y,
+            viewportWidth: body[2], viewportHeight: body[3],
+            maxScale: ImageZoomMath.maxScale(fitRatio: k)
         )
+        measureBox.setMeasure(bounds: limits, fitRatio: k)
+        var next = pose.value
+        let followedShown = next.view == next.glide.shown
+        next.glide.clamp(limits)
+        if followedShown {
+            next.view = next.glide.shown
+        } else {
+            // Legacy direct Swift controls can set a separate preview destination.
+            var target = ImageZoomGlide(view: next.view)
+            target.clamp(limits)
+            next.view = target.shown
+        }
+        pose.updateFromMeasurement(next)
+        _ = syncPan()
         return (body, fitted)
     }
 
     /// Where the image sits inside the body at pan zero, syncing the live pan offset (`ImageZoom::image_base_rect`).
-    internal func imageBaseRect(body: [Float], fitted: Vec2) -> [Float] {
+    public func imageBaseRect(body: [Float], fitted: Vec2) -> [Float] {
         let v = syncPan()
         let w = fitted.x * v.scale
         let h = fitted.y * v.scale
@@ -649,12 +815,23 @@ public struct ImageZoomState: Sendable, Equatable {
 
     /// Handles a wheel event on the preview body (`ImageZoom::wheel`).
     @discardableResult
-    internal mutating func handleWheel(_ e: WheelEvent, tx: inout Tx) -> Bool {
+    public mutating func wheel(_ event: WheelEvent, tx: inout Tx) -> Bool {
+        handleWheel(event, tx: &tx)
+    }
+
+    @discardableResult
+    public mutating func magnify(_ event: MagnifyEvent, tx: inout Tx) -> Bool {
+        handleMagnify(event, tx: &tx)
+    }
+
+    @discardableResult
+    public mutating func handleWheel(_ e: WheelEvent, tx: inout Tx) -> Bool {
         let wasStill = !isGliding
         let wasDragging = isDragging
         let b = bounds
         let v = ImageZoomMath.clampView(currentView, bounds: b)
-        let pinch = e.mods.ctrl || e.mods.cmd
+        let pinch = (e.mods.ctrl || e.mods.cmd) && !e.mods.alt
+        guard usableZoomWheel(e, pinch: pinch) else { tx.liveOnly(); return true }
         let to: ZoomView
         if pinch {
             // Off macOS a pinch is a Ctrl + wheel; a browser's wheel runs the other way (#1431).
@@ -676,9 +853,10 @@ public struct ImageZoomState: Sendable, Equatable {
 
     /// Handles a trackpad magnify event on the preview body (`ImageZoom::magnify`).
     @discardableResult
-    internal mutating func handleMagnify(_ e: MagnifyEvent, tx: inout Tx) -> Bool {
-        let v = currentView
-        let deltaY = -100.0 * logf(max(1.0 + e.delta, 0.01))
+    public mutating func handleMagnify(_ e: MagnifyEvent, tx: inout Tx) -> Bool {
+        guard e.delta.isFinite, e.x.isFinite, e.y.isFinite else { tx.liveOnly(); return true }
+        let v = ImageZoomMath.clampView(currentView, bounds: bounds)
+        let deltaY = e.wheel ? -e.delta * 200.0 : -100.0 * logf(max(1.0 + e.delta, 0.01))
         let factor = ImageZoomMath.wheelZoomFactor(deltaY: deltaY)
         let to = ImageZoomMath.zoomAt(v, scale: v.scale * factor, anchor: centered(Vec2(e.x, e.y)), bounds: bounds)
         follow(to, tx: &tx)
@@ -687,7 +865,7 @@ public struct ImageZoomState: Sendable, Equatable {
 
     /// Handles a drag event on the preview body (`onBody == true`) or backdrop band (`ImageZoom::press`).
     /// Returns `true` when the gesture asks to close the preview.
-    internal mutating func press(_ d: Drag, onBody: Bool, tx: inout Tx) -> Bool {
+    public mutating func press(_ d: Drag, onBody: Bool, tx: inout Tx) -> Bool {
         let at = d.local
         switch d.phase {
         case .down:
@@ -718,6 +896,11 @@ public struct ImageZoomState: Sendable, Equatable {
             tx.instant()
         }
         return false
+    }
+
+    @discardableResult
+    public mutating func key(_ event: KeyEvent, tx: inout Tx) -> Bool? {
+        handleKey(event, tx: &tx)
     }
 
     public mutating func zoomIn(anchor: Vec2 = .zero) {
@@ -823,10 +1006,10 @@ extension Kit {
             .justifyBetween()
             .bg(c.layer02)
             .borderSides(bottom: 1.0, color: c.borderMuted)
-            .child(text(title ?? "Image").font(ty.smallMedium).color(c.textBase))
+            .child(Rune.text(title ?? "Image").font(ty.smallMedium).color(c.textBase))
 
         var controls: El<State> = row().gap(6).itemsCenter()
-            .child(text("\(pct)%").font(ty.small).color(c.textMuted))
+            .child(Rune.text("\(pct)%").font(ty.small).color(c.textMuted))
         if let onZoomOut {
             controls = controls.child(button(key: "\(key)-out", "−", variant: .ghost, size: .sm) { s, _ in onZoomOut(&s) })
         }
@@ -887,10 +1070,10 @@ extension Kit {
             .justifyBetween()
             .bg(c.layer01.alpha(0.92))
             .borderSides(bottom: 1.0, color: c.borderMuted)
-            .child(text(title ?? "Preview").font(ty.uiMedium).color(c.textBase))
+            .child(Rune.text(title ?? "Preview").font(ty.uiMedium).color(c.textBase))
 
         var actions: El<State> = row().gap(8).itemsCenter()
-            .child(text("\(pct)%").font(ty.small).color(c.textMuted))
+            .child(Rune.text("\(pct)%").font(ty.small).color(c.textMuted))
         if let onZoomOut {
             actions = actions.child(button(key: "\(key)-out", "−", variant: .neutral, size: .sm) { s, _ in onZoomOut(&s) })
         }
@@ -933,10 +1116,13 @@ public struct Preview<State> {
     private let image: El<State>
     private var closeHandler: ((inout State, inout Tx) -> Void)?
     private var keyHandler: ((inout State, KeyEvent, inout Tx) -> Bool)?
-    private var customIcons: (minus: SVGIcon, plus: SVGIcon)?
-    private var labelStrings: (zoomOut: String, fit: String, zoomIn: String, close: String)?
+    private var dialogLabel: String?
+    private var returnKey: String?
+    public func label(_ text: String) -> Self { var c = self; c.dialogLabel = kitNonblank(text); return c }
+    public func focusReturn(_ key: String) -> Self { var c = self; c.returnKey = kitNonblank(key); return c }
+
+    private var controls = PreviewControls<State>()
     private var levelFormatter: (UInt32) -> String = { "\($0)%" }
-    private var controlsTransitionValue: Transition?
     private var panCursorsEnabled: Bool = true
 
     public init(
@@ -962,7 +1148,25 @@ public struct Preview<State> {
 
     public func controlsTransition(_ t: Transition) -> Self {
         var copy = self
-        copy.controlsTransitionValue = t
+        copy.controls.transition = t
+        return copy
+    }
+
+    public func leading(_ accessory: El<State>) -> Self {
+        var copy = self
+        copy.controls.leading = accessory
+        return copy
+    }
+
+    public func trailing(_ accessory: El<State>) -> Self {
+        var copy = self
+        copy.controls.trailing = accessory
+        return copy
+    }
+
+    public func barFill(_ color: Color) -> Self {
+        var copy = self
+        copy.controls.barFill = color
         return copy
     }
 
@@ -981,13 +1185,14 @@ public struct Preview<State> {
 
     public func icons(minus: SVGIcon, plus: SVGIcon) -> Self {
         var copy = self
-        copy.customIcons = (minus, plus)
+        copy.controls.icons = (minus, plus)
         return copy
     }
 
     public func labels(zoomOut: String, fit: String, zoomIn: String, close: String) -> Self {
         var copy = self
-        copy.labelStrings = (zoomOut, fit, zoomIn, close)
+        copy.controls.zoomLabels = (zoomOut, fit, zoomIn)
+        copy.controls.closeLabel = close
         return copy
     }
 
@@ -1014,15 +1219,34 @@ public struct Preview<State> {
         window: Vec2,
         reducedMotion: Bool = false
     ) -> El<State> {
-        let pad: Float = 12.0
+        buildPreview(zoom, kit: k, window: window, reducedMotion: reducedMotion)
+    }
+
+    /// Fill the parent and remeasure the preview when its flex allocation changes.
+    public func buildAuto(
+        _ zoom: ImageZoomState, kit k: Kit, reducedMotion: Bool = false
+    ) -> El<State> {
+        buildPreview(zoom, kit: k, window: nil, reducedMotion: reducedMotion)
+    }
+
+    private func buildPreview(
+        _ zoom: ImageZoomState, kit k: Kit, window explicit: Vec2?, reducedMotion: Bool
+    ) -> El<State> {
+        let window = explicit ?? zoom.measuredSize ?? .zero
+        let pad = PreviewControls<State>.padding
         zoom.reducedMotion = reducedMotion
-        let (body, fitted) = zoom.measure(window: window, natural: natural)
+        let (body, fitted) = zoom.measure(window: window, natural: natural, band: PreviewControls<State>.band(k))
         let baseRect = zoom.imageBaseRect(body: body, fitted: fitted)
         let upd = update
         let close = closeHandler
         let firstKey = keyHandler
         let scale = zoom.currentView.scale
-        let bar = buildBar(zoom: zoom, kit: k)
+        let actions = PreviewZoomControls<State>(
+            level: levelFormatter(zoom.level),
+            out: { state, tx in upd(&state) { $0.zoomOut(tx: &tx) } },
+            fit: { state, tx in upd(&state) { $0.fit(tx: &tx) } },
+            into: { state, tx in upd(&state) { $0.zoomIn(tx: &tx) } }
+        )
 
         let placedImage = image
             .absolute(x: baseRect[0], y: baseRect[1])
@@ -1053,6 +1277,8 @@ public struct Preview<State> {
             }
             .child(placedImage)
 
+        if explicit == nil { bodyEl = bodyEl.instantChanges() }
+
         // Real pinch gestures arrive on every platform now (Wayland/Linux, Windows, web), so the
         // body takes magnify everywhere (upstream 9c5896382 dropped the macOS-only gate).
         bodyEl = bodyEl.onMagnify { s, ev, tx in
@@ -1070,14 +1296,14 @@ public struct Preview<State> {
             }
         }
 
-        return el()
-            .key(ImageZoomKeys.preview)
-            .absolute(x: 0.0, y: 0.0)
-            .wFull()
-            .hFull()
-            .focusable(true)
-            .noFocusRing()
-            .modalTx(clickOutside: false) { s, tx in
+        var container: El<State> = previewRoot(dialogLabel, returnKey, auto: explicit == nil)
+        if explicit == nil {
+            container = container.onLayoutTx { state, rect, tx in
+                upd(&state) { $0.observeLayout(rect, tx: &tx) }
+            }
+        }
+        return container
+            .modalTx(clickOutside: true) { s, tx in
                 var fittedInstead = false
                 upd(&s) { z in
                     if z.ownsEscape {
@@ -1118,84 +1344,7 @@ public struct Preview<State> {
                 }
             }
             .child(bodyEl)
-            .child(
-                row()
-                    .pin(right: 0, bottom: pad, left: 0)
-                    .justifyCenter()
-                    .child(bar)
-            )
-    }
-
-    private func buildBar(zoom: ImageZoomState, kit k: Kit) -> El<State> {
-        let upd = update
-        let close = closeHandler
-        let glyphs = customIcons ?? Self.defaultIcons(k)
-        let labels = labelStrings ?? (
-            zoomOut: RuneLabels.shared.label(for: .zoomOut),
-            fit: RuneLabels.shared.label(for: .zoomToFit),
-            zoomIn: RuneLabels.shared.label(for: .zoomIn),
-            close: RuneLabels.shared.label(for: .close)
-        )
-        let levelText = levelFormatter(zoom.level)
-        let tnum = k.ty.ui.features("'tnum' 1")
-
-        let levelBtn: El<State> = Button<State>(key: ImageZoomKeys.zoomLevel, labels.fit)
-            .variant(.ghostMuted)
-            .size(.small)
-            .help(labels.fit)
-            .labelWith { _, ink in
-                text(levelText).font(tnum).color(ink)
-            }
-            .onPress { s, tx in
-                upd(&s) { $0.fit(tx: &tx) }
-            }
-            .build(k)
-            .minW(58)
-
-        let outBtn: El<State> = IconButton<State>(key: ImageZoomKeys.zoomOut, svg: glyphs.minus)
-            .variant(.ghost)
-            .label(labels.zoomOut)
-            .onPress { s, tx in
-                upd(&s) { $0.zoomOut(tx: &tx) }
-            }
-            .build(k)
-
-        let inBtn: El<State> = IconButton<State>(key: ImageZoomKeys.zoomIn, svg: glyphs.plus)
-            .variant(.ghost)
-            .label(labels.zoomIn)
-            .onPress { s, tx in
-                upd(&s) { $0.zoomIn(tx: &tx) }
-            }
-            .build(k)
-
-        let closeBtn: El<State> = IconButton<State>(key: ImageZoomKeys.close, svg: k.glyph.close)
-            .variant(.ghost)
-            .label(labels.close)
-            .onPress { s, tx in
-                close?(&s, &tx)
-            }
-            .build(k)
-
-        var barRow: El<State> = row()
-            .key(ImageZoomKeys.controls)
-            .gap(2)
-            .p(2)
-            .itemsCenter()
-            .rounded(8)
-            .bg(k.c.layer01)
-            .child(outBtn)
-            .child(levelBtn)
-            .child(inBtn)
-            .child(el().key(ImageZoomKeys.divider).size(1, 16).mx(2).bg(k.c.borderBase))
-            .child(closeBtn)
-        if let controlsTransitionValue {
-            barRow = barRow.transition(controlsTransitionValue)
-        }
-
-        return k.elevate(
-            barRow,
-            k.elevation.floating
-        )
+            .child(controls.build(k, zoom: actions, close: close))
     }
 }
 
@@ -1292,8 +1441,19 @@ private final class StageZoomGeomBox: @unchecked Sendable {
 
 /// Artifact pane image zoom & pan state (`rune_kit::image_zoom::StageZoom`).
 public struct StageZoom: Sendable, Equatable {
-    public var zoom: Float
-    public var pan: Vec2
+    private var pose: MeasuredPose<ZoomView>
+    public var zoom: Float {
+        get { pose.value.scale }
+        set { pose.value.scale = newValue }
+    }
+    public var pan: Vec2 {
+        get {
+            let value = pose.value
+            return Vec2(value.x, value.y)
+        }
+        set { pose.value = ZoomView(scale: zoom, x: newValue.x, y: newValue.y) }
+    }
+    public private(set) var measuredSize: Vec2?
     public var gesture: StageGesture
     private let geomBox: StageZoomGeomBox
     internal let livePan: Live<Vec2>
@@ -1321,8 +1481,7 @@ public struct StageZoom: Sendable, Equatable {
         size: Vec2 = .zero,
         natural: Vec2 = Vec2(1, 1)
     ) {
-        self.zoom = zoom
-        self.pan = pan
+        self.pose = MeasuredPose(ZoomView(scale: zoom, x: pan.x, y: pan.y))
         self.gesture = gesture
         self.geomBox = StageZoomGeomBox(StageGeom(fit: fit, size: size, natural: natural))
         self.livePan = Live<Vec2>(pan)
@@ -1333,17 +1492,38 @@ public struct StageZoom: Sendable, Equatable {
             && lhs.pan == rhs.pan
             && lhs.gesture == rhs.gesture
             && lhs.geomBox.get() == rhs.geomBox.get()
+            && lhs.measuredSize == rhs.measuredSize
     }
 
     public var isZoomed: Bool { zoom > 1.0 }
 
-    internal var isPanning: Bool {
+    public var scale: Float { zoom }
+    public var level: UInt32 { zoomLevel(scale: zoom, fit: fit) }
+    public var offset: Vec2 { clampedPan() }
+    public var panLive: Live<Vec2> { livePan }
+    public var canZoomIn: Bool { zoom < maxZoom() }
+    public var canZoomOut: Bool { zoom > minZoom() }
+
+    mutating func observeLayout(_ rect: [Float], tx: inout Tx) {
+        observeZoomLayout(rect, size: &measuredSize, tx: &tx)
+    }
+
+    public var isPanning: Bool {
         if case .panning = gesture { return true }
         return false
     }
 
-    public func minZoom() -> Float { min(0.25, 1.0 / geomBox.get().fit) }
-    public func maxZoom() -> Float { max(8.0, 1.0 / geomBox.get().fit) }
+    private var inverseFit: Float {
+        let ratio = fit
+        return ratio > 0 ? min(1 / ratio, .greatestFiniteMagnitude) : 1
+    }
+
+    public func minZoom() -> Float { min(0.25, inverseFit) }
+
+    public func maxZoom() -> Float {
+        // A manually initialized zero fit keeps Swift's unbounded sentinel.
+        fit == 0 ? .infinity : max(8, inverseFit)
+    }
 
     private func bound(_ offset: Float, naturalAxis: Float, fitValue: Float) -> Float {
         let limit = max(naturalAxis * fitValue * (zoom - 1.0) * 0.5, 0.0)
@@ -1378,8 +1558,24 @@ public struct StageZoom: Sendable, Equatable {
         setZoom(1.0, pan: .zero, tx: &tx)
     }
 
+    public mutating func fit(tx: inout Tx) { reset(tx: &tx) }
+    public mutating func zoomIn(tx: inout Tx) { zoomBy(1.25, tx: &tx) }
+    public mutating func zoomOut(tx: inout Tx) { zoomBy(1 / 1.25, tx: &tx) }
+    public mutating func actualSize(tx: inout Tx) {
+        let viewport = size
+        zoomAt(inverseFit, at: Vec2(viewport.x / 2, viewport.y / 2), tx: &tx)
+    }
+
+    public mutating func panBy(_ delta: Vec2, tx: inout Tx) {
+        guard delta.x.isFinite, delta.y.isFinite else { return }
+        let current = clampedPan()
+        setPan(Vec2(current.x + delta.x, current.y + delta.y))
+        tx.instant()
+        tx.liveOnly()
+    }
+
     public mutating func zoomAt(_ nextZoom: Float, at: Vec2, tx: inout Tx) {
-        if nextZoom.isNaN { return }
+        guard !nextZoom.isNaN, at.x.isFinite, at.y.isFinite else { return }
         let next = min(max(nextZoom, minZoom()), maxZoom())
         let ratio = next / zoom
         let g = geomBox.get()
@@ -1411,7 +1607,7 @@ public struct StageZoom: Sendable, Equatable {
     }
 
     /// The image's pan-zero rect in the stage, `[x, y, w, h]` (`StageZoom::base_rect`).
-    internal func baseRect() -> [Float] {
+    public func baseRect() -> [Float] {
         let g = geomBox.get()
         let w = g.natural.x * g.fit * zoom
         let h = g.natural.y * g.fit * zoom
@@ -1422,16 +1618,27 @@ public struct StageZoom: Sendable, Equatable {
     @discardableResult
     internal func measureSync(fit: Float, size: Vec2, natural: Vec2) -> [Float] {
         geomBox.set(StageGeom(fit: fit, size: size, natural: natural))
-        livePan.set(clampedPan())
+        let scale = min(max(zoom, minZoom()), maxZoom())
+        let limits = Vec2(max(natural.x * fit * (scale - 1) / 2, 0),
+                          max(natural.y * fit * (scale - 1) / 2, 0))
+        let current = pan
+        let offset = Vec2(min(max(current.x, -limits.x), limits.x),
+                          min(max(current.y, -limits.y), limits.y))
+        pose.updateFromMeasurement(ZoomView(scale: scale, x: offset.x, y: offset.y))
+        livePan.set(offset)
         return baseRect()
     }
 
-    public func measure(size: Vec2, natural rawNatural: Vec2, grows: Bool) {
-        let nw = max(rawNatural.x, 1.0)
-        let nh = max(rawNatural.y, 1.0)
+    /// Measure the stage and return the fitted image rectangle before panning.
+    @discardableResult
+    public func measure(size rawSize: Vec2, natural: Vec2, grows: Bool) -> [Float] {
+        let size = Vec2(rawSize.x.isFinite ? max(rawSize.x, 0) : 0,
+                        rawSize.y.isFinite ? max(rawSize.y, 0) : 0)
+        let nw = natural.x.isFinite ? max(natural.x, 1) : 1
+        let nh = natural.y.isFinite ? max(natural.y, 1) : 1
         let cap: Float = grows ? .infinity : 1.0
         let computedFit = min(cap, min(max(size.x - 48.0, 1.0) / nw, max(size.y - 48.0, 1.0) / nh))
-        _ = measureSync(fit: computedFit, size: size, natural: Vec2(nw, nh))
+        return measureSync(fit: computedFit, size: size, natural: Vec2(nw, nh))
     }
 
     public func rect() -> [Float] {
@@ -1440,7 +1647,9 @@ public struct StageZoom: Sendable, Equatable {
         return [base[0] + p.x, base[1] + p.y, base[2], base[3]]
     }
 
-    internal mutating func handleDrag(_ d: Drag, tx: inout Tx) {
+    public mutating func drag(_ event: Drag, tx: inout Tx) { handleDrag(event, tx: &tx) }
+
+    public mutating func handleDrag(_ d: Drag, tx: inout Tx) {
         let wasZoom = zoom
         let wasPanning = isPanning
         let at: Vec2
@@ -1463,8 +1672,7 @@ public struct StageZoom: Sendable, Equatable {
                 if zoom != 1.0 {
                     reset(tx: &tx)
                 } else {
-                    let curFit = geomBox.get().fit
-                    zoomAt(1.0 / curFit, at: at, tx: &tx)
+                    zoomAt(inverseFit, at: at, tx: &tx)
                 }
             }
         }
@@ -1476,9 +1684,25 @@ public struct StageZoom: Sendable, Equatable {
     }
 
     @discardableResult
-    internal mutating func handleWheel(_ e: WheelEvent, tx: inout Tx) -> Bool {
-        let pinch = e.mods.ctrl || e.mods.cmd
-        if !pinch && zoom <= 1.0 { return false }
+    public mutating func wheel(_ event: WheelEvent, tx: inout Tx) -> Bool {
+        handleWheel(event, tx: &tx)
+    }
+
+    @discardableResult
+    public mutating func magnify(_ event: MagnifyEvent, tx: inout Tx) -> Bool {
+        handleMagnify(event, tx: &tx)
+    }
+
+    @discardableResult
+    public mutating func handleWheel(_ e: WheelEvent, tx: inout Tx) -> Bool {
+        let pinch = (e.mods.ctrl || e.mods.cmd) && !e.mods.alt
+        if !pinch && zoom <= 1 {
+            // A fitted stage still owns contact scrolling. Ordinary wheel
+            // events continue to its surrounding document.
+            if e.touch { tx.liveOnly() }
+            return e.touch
+        }
+        guard usableZoomWheel(e, pinch: pinch) else { tx.liveOnly(); return true }
         if pinch {
             // A browser's delta runs the other way (#1431) and is bounded per wheel event (r472).
             zoomAt(zoom * ImageZoomMath.wheelZoomFactor(deltaY: -e.dy), at: Vec2(e.x, e.y), tx: &tx)
@@ -1492,7 +1716,8 @@ public struct StageZoom: Sendable, Equatable {
     }
 
     @discardableResult
-    internal mutating func handleMagnify(_ e: MagnifyEvent, tx: inout Tx) -> Bool {
+    public mutating func handleMagnify(_ e: MagnifyEvent, tx: inout Tx) -> Bool {
+        guard e.delta.isFinite, e.x.isFinite, e.y.isFinite else { tx.liveOnly(); return true }
         zoomAt(zoom * max(1.0 + e.delta, 0.01), at: Vec2(e.x, e.y), tx: &tx)
         return true
     }
@@ -1500,6 +1725,9 @@ public struct StageZoom: Sendable, Equatable {
 
 /// Artifact stage view with bottom-right `PreviewControls` (`rune_kit::image_zoom::Stage`).
 public struct Stage<State> {
+    private var backdropFillValue: Color?
+    private var barFillValue: Color?
+    private var barBorderValue: (width: Float, color: Color)?
     private let update: (inout State, (inout StageZoom) -> Void) -> Void
     private let natural: Vec2
     private let image: El<State>
@@ -1528,6 +1756,12 @@ public struct Stage<State> {
         self.image = image
     }
 
+    public func backdropFill(_ color: Color) -> Self { var c = self; c.backdropFillValue = color; return c }
+    public func barFill(_ color: Color) -> Self { var c = self; c.barFillValue = color; return c }
+    public func barBorder(_ width: Float, _ color: Color) -> Self {
+        var c = self; c.barBorderValue = (kitNonNeg(width), color); return c
+    }
+
     public func grows(_ on: Bool) -> Self {
         var copy = self
         copy.growsFlag = on
@@ -1551,11 +1785,17 @@ public struct Stage<State> {
     }
 
     public func build(_ zoom: StageZoom, kit k: Kit, size: Vec2) -> El<State> {
-        let nw = max(natural.x, 1.0)
-        let nh = max(natural.y, 1.0)
-        let cap: Float = growsFlag ? .infinity : 1.0
-        let computedFit = min(cap, min(max(size.x - 48.0, 1.0) / nw, max(size.y - 48.0, 1.0) / nh))
-        let base = zoom.measureSync(fit: computedFit, size: size, natural: Vec2(nw, nh))
+        buildStage(zoom, kit: k, size: size)
+    }
+
+    /// Fill the parent and derive pan and zoom bounds from the measured stage.
+    public func buildAuto(_ zoom: StageZoom, kit k: Kit) -> El<State> {
+        buildStage(zoom, kit: k, size: nil)
+    }
+
+    private func buildStage(_ zoom: StageZoom, kit k: Kit, size explicit: Vec2?) -> El<State> {
+        let size = explicit ?? zoom.measuredSize ?? .zero
+        let base = zoom.measure(size: size, natural: natural, grows: growsFlag)
         let upd = update
 
         let cursor: Cursor = switch (zoom.isZoomed, zoom.gesture) {
@@ -1564,7 +1804,7 @@ public struct Stage<State> {
         default: .default
         }
 
-        let placedImage = image
+        var placedImage = image
             .absolute(x: base[0], y: base[1])
             .size(base[2], base[3])
             .liveOffset(zoom.livePan.binding)
@@ -1573,6 +1813,7 @@ public struct Stage<State> {
                 upd(&s) { $0.handleDrag(drag, tx: &tx) }
             }
 
+        if explicit == nil { placedImage = placedImage.instantChanges() }
         let controls = buildControls(zoom: zoom, kit: k)
 
         var stageEl: El<State> = el()
@@ -1580,7 +1821,7 @@ public struct Stage<State> {
             .wFull()
             .grow(1)
             .minH(0)
-            .bg(k.c.layer01)
+            .bg(backdropFillValue ?? k.imageZoomMetrics().stageBackdropFill ?? k.c.layer01)
             .clipSoft(0.0)
             .onWheel { s, ev, tx in
                 var handled = false
@@ -1590,6 +1831,11 @@ public struct Stage<State> {
             .child(placedImage)
             .child(controls)
 
+        if explicit == nil {
+            stageEl = stageEl.hFull().minW(0).onLayoutTx { state, rect, tx in
+                upd(&state) { $0.observeLayout(rect, tx: &tx) }
+            }
+        }
         // Magnify on every platform (upstream 9c5896382).
         stageEl = stageEl.onMagnify { s, ev, tx in
             var handled = false
@@ -1611,7 +1857,7 @@ public struct Stage<State> {
         )
 
         func divider() -> El<State> {
-            el().size(0.5, 20).mx(4).bg(k.c.borderBase).a11yHidden()
+            el().size(0.5, k.textSize(20)).mx(4).bg(k.c.borderBase).a11yHidden()
         }
 
         func btn(
@@ -1632,23 +1878,24 @@ public struct Stage<State> {
                 .build(k)
         }
 
-        return k.elevate(
-            row()
+        let metrics = k.imageZoomMetrics()
+        let width = barBorderValue?.width ?? metrics.stageBarBorderWidth
+        let ink = barBorderValue?.color ?? metrics.stageBarBorderColor ?? k.c.borderBase
+        var bar: El<State> = row()
                 .key("preview-controls")
                 .role(.group)
                 .label(labels.group)
                 .p(4)
                 .itemsCenter()
-                .rounded(8)
-                .bg(k.c.bgBase)
-                .border(0.5, k.c.borderBase)
+                .rounded(metrics.barRadius)
+                .bg(barFillValue ?? metrics.stageBarFill ?? k.c.bgBase)
                 .pin(right: 12, bottom: 12)
-                .child(btn(key: "stage-zoom-in", svg: icons.zoomIn, label: labels.zoomIn, disabled: zoom.zoom >= zoom.maxZoom()) { z, tx in z.zoomBy(1.25, tx: &tx) })
+                .child(btn(key: "stage-zoom-in", svg: icons.zoomIn, label: labels.zoomIn, disabled: !zoom.canZoomIn) { z, tx in z.zoomIn(tx: &tx) })
                 .child(divider())
-                .child(btn(key: "stage-zoom-out", svg: icons.zoomOut, label: labels.zoomOut, disabled: zoom.zoom <= zoom.minZoom()) { z, tx in z.zoomBy(1.0 / 1.25, tx: &tx) })
+                .child(btn(key: "stage-zoom-out", svg: icons.zoomOut, label: labels.zoomOut, disabled: !zoom.canZoomOut) { z, tx in z.zoomOut(tx: &tx) })
                 .child(divider())
-                .child(btn(key: "stage-fit", svg: icons.fit, label: labels.fit, disabled: false) { z, tx in z.reset(tx: &tx) }),
-            k.elevation.raised
-        )
+                .child(btn(key: "stage-fit", svg: icons.fit, label: labels.fit, disabled: false) { z, tx in z.reset(tx: &tx) })
+        if width > 0 && ink.a > 0 { bar = bar.border(width, ink) }
+        return k.elevate(bar, k.elevation.raised)
     }
 }

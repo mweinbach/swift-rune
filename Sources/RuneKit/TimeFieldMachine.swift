@@ -2,16 +2,16 @@ import Foundation
 import Rune
 
 // Explicit state machine and pure segment-editing math for `TimeField` and `DateTimeField`
-// (`crates/rune-kit/src/controls/time_field/machine.rs`, upstream 0e48b55fc).
+// (`crates/rune-headless/src/date_time/machine.rs`).
 
 /// Editable segments of a `TimeField`.
-internal enum TimeSegment: Sendable, Hashable {
+public enum TimeSegment: Sendable, Hashable {
     case hour
     case minute
     case second
     case period
 
-    var keySuffix: String {
+    public var keySuffix: String {
         switch self {
         case .hour: return "hour"
         case .minute: return "minute"
@@ -20,7 +20,7 @@ internal enum TimeSegment: Sendable, Hashable {
         }
     }
 
-    var label: String {
+    public var label: String {
         switch self {
         case .hour: return "Hour"
         case .minute: return "Minute"
@@ -31,12 +31,12 @@ internal enum TimeSegment: Sendable, Hashable {
 }
 
 /// Editable date segments of a `DateTimeField` / `DateField`.
-internal enum DateSegment: Sendable, Hashable {
+public enum DateSegment: Sendable, Hashable {
     case year
     case month
     case day
 
-    var keySuffix: String {
+    public var keySuffix: String {
         switch self {
         case .year: return "year"
         case .month: return "month"
@@ -44,7 +44,7 @@ internal enum DateSegment: Sendable, Hashable {
         }
     }
 
-    var label: String {
+    public var label: String {
         switch self {
         case .year: return "Year"
         case .month: return "Month"
@@ -54,18 +54,18 @@ internal enum DateSegment: Sendable, Hashable {
 }
 
 /// Combined segment identifier for `DateTimeField`.
-internal enum DateTimeSegment: Sendable, Hashable {
+public enum DateTimeSegment: Sendable, Hashable {
     case date(DateSegment)
     case time(TimeSegment)
 
-    var keySuffix: String {
+    public var keySuffix: String {
         switch self {
         case .date(let d): return d.keySuffix
         case .time(let t): return t.keySuffix
         }
     }
 
-    var label: String {
+    public var label: String {
         switch self {
         case .date(let d): return d.label
         case .time(let t): return t.label
@@ -77,7 +77,7 @@ internal enum DateTimeSegment: Sendable, Hashable {
 ///
 /// Only `typing` carries a digit buffer, so leaving or stepping a segment cannot leave stale
 /// partial digits behind.
-internal enum EditPhase<Seg: Hashable & Sendable>: Sendable, Hashable {
+public enum SegmentEditPhase<Seg: Hashable & Sendable>: Sendable, Hashable {
     /// No segment has keyboard focus.
     case idle
     /// `segment` is focused and ready for a fresh digit sequence or step.
@@ -85,19 +85,19 @@ internal enum EditPhase<Seg: Hashable & Sendable>: Sendable, Hashable {
     /// `segment` is mid-way through a multi-digit entry.
     case typing(segment: Seg, buffer: UInt32, digits: UInt8)
 
-    var activeSegment: Seg? {
+    public var activeSegment: Seg? {
         switch self {
         case .idle: return nil
         case .focused(let segment), .typing(let segment, _, _): return segment
         }
     }
 
-    var isFocused: Bool {
+    public var isFocused: Bool {
         if case .idle = self { return false }
         return true
     }
 
-    func typingFor(_ target: Seg) -> (UInt32, UInt8)? {
+    public func typingFor(_ target: Seg) -> (UInt32, UInt8)? {
         if case .typing(let segment, let buffer, let digits) = self, segment == target {
             return (buffer, digits)
         }
@@ -106,7 +106,7 @@ internal enum EditPhase<Seg: Hashable & Sendable>: Sendable, Hashable {
 }
 
 /// Input events for `stepEdit`.
-internal enum EditEvent<Seg: Hashable & Sendable>: Sendable, Equatable {
+public enum SegmentEditEvent<Seg: Hashable & Sendable>: Sendable, Equatable {
     /// Focus arrived on `segment`.
     case segmentFocused(Seg)
     /// Focus left `segment` (moving to another segment or outside the field).
@@ -120,7 +120,7 @@ internal enum EditEvent<Seg: Hashable & Sendable>: Sendable, Equatable {
 }
 
 /// Effects returned by `stepEdit`.
-internal enum EditEffect<Seg: Hashable & Sendable>: Sendable, Equatable {
+public enum SegmentEditEffect<Seg: Hashable & Sendable>: Sendable, Equatable {
     /// Apply `value` to `segment`, and optionally advance focus to the next segment.
     case applyDigit(segment: Seg, value: UInt32, advance: Bool)
     /// The field lost focus and should commit/normalize any out-of-range or partial draft.
@@ -141,8 +141,20 @@ private func satAdd(_ a: UInt32, _ b: UInt32) -> UInt32 {
 
 /// Transitions `phase` on `event` and returns effects without performing side effects
 /// (`machine::step`).
+internal typealias EditPhase<Seg: Hashable & Sendable> = SegmentEditPhase<Seg>
+internal typealias EditEvent<Seg: Hashable & Sendable> = SegmentEditEvent<Seg>
+internal typealias EditEffect<Seg: Hashable & Sendable> = SegmentEditEffect<Seg>
+
 @discardableResult
 internal func stepEdit<Seg>(_ phase: inout EditPhase<Seg>, _ event: EditEvent<Seg>) -> Effects<EditEffect<Seg>> {
+    stepSegmentPhase(&phase, event)
+}
+
+/// Advances one field's keyboard-entry phase and reports model effects.
+@discardableResult
+public func stepSegmentPhase<Seg>(
+    _ phase: inout SegmentEditPhase<Seg>, _ event: SegmentEditEvent<Seg>
+) -> Effects<SegmentEditEffect<Seg>> {
     switch event {
     case .segmentFocused(let seg):
         phase = .focused(segment: seg)
@@ -189,7 +201,7 @@ internal func stepEdit<Seg>(_ phase: inout EditPhase<Seg>, _ event: EditEvent<Se
 }
 
 /// Ordered visible segments for a `TimeField`.
-internal func timeSegments(_ cycle: HourCycle, showSeconds: Bool) -> [TimeSegment] {
+public func timeSegments(_ cycle: HourCycle, showSeconds: Bool) -> [TimeSegment] {
     var out: [TimeSegment] = [.hour, .minute]
     out.reserveCapacity(4)
     if showSeconds {
@@ -202,7 +214,7 @@ internal func timeSegments(_ cycle: HourCycle, showSeconds: Bool) -> [TimeSegmen
 }
 
 /// Ordered date segments for a `DateOrder`.
-internal func dateSegments(_ order: DateOrder) -> [DateSegment] {
+public func dateSegments(_ order: DateOrder) -> [DateSegment] {
     switch order {
     case .ymd: return [.year, .month, .day]
     case .mdy: return [.month, .day, .year]
@@ -211,7 +223,7 @@ internal func dateSegments(_ order: DateOrder) -> [DateSegment] {
 }
 
 /// Ordered combined segments for a `DateTimeField`.
-internal func dateTimeSegments(_ order: DateOrder, _ cycle: HourCycle, showSeconds: Bool) -> [DateTimeSegment] {
+public func dateTimeSegments(_ order: DateOrder, _ cycle: HourCycle, showSeconds: Bool) -> [DateTimeSegment] {
     var out: [DateTimeSegment] = []
     out.reserveCapacity(7)
     for d in dateSegments(order) {

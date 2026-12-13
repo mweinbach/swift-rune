@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune browser microphone recording with synthetic PCM</title>
+<style>* { margin: 0 } canvas { width: 40px; height: 40px }</style>
+<canvas width="40" height="40"></canvas>
+<pre id="result">Loading the Swift recorder fixture…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import {WASI, ConsoleStdout, OpenFile, File} from '/__rune/shim/index.js';
+
+const result = document.querySelector('#result');
+const canvas = document.querySelector('canvas');
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const logs = [], requests = [], tracks = [], urls = [];
+let app;
+function check(value, message) { if (!value) throw Error(message); }
+async function until(predicate, message) {
+    const end = performance.now() + 5000;
+    while (!predicate() && performance.now() < end) await wait(10);
+    check(predicate(), message);
+}
+function key(k) {
+    canvas.dispatchEvent(new KeyboardEvent('keydown', {key:k, code:'Key' + k.toUpperCase()}));
+}
+
+// A generated 48 kHz sine wave exercises Chromium's real MediaRecorder and Opus
+// decoder. The Swift and JS hosts cannot open a physical device in this fixture.
+function generatedTrack() {
+    const track = new MediaStreamTrackGenerator({kind:'audio'});
+    const writer = track.writable.getWriter();
+    let tick = 0;
+    const pcm = new Float32Array(960);
+    for (let i = 0; i < pcm.length; i++) pcm[i] = 0.25 * Math.sin(i * Math.PI / 24);
+    const timer = setInterval(async () => {
+        if (track.readyState === 'ended') { clearInterval(timer); return; }
+        const data = new AudioData({format:'f32', sampleRate:48000, numberOfFrames:960,
+            numberOfChannels:1, timestamp:tick++ * 20000, data:pcm});
+        try { await writer.write(data); } catch { clearInterval(timer); }
+        finally { data.close(); }
+    }, 20);
+    tracks.push(track);
+    return track;
+}
+try {
+    Object.defineProperty(navigator, 'mediaDevices', {value: {
+        async getUserMedia(options) {
+            requests.push(options.audio);
+            return new MediaStream([generatedTrack()]);
+        }
+    }});
+    Object.defineProperty(navigator, 'permissions', {value: {query: async () => ({state:'prompt'})}});
+    const stdout = ConsoleStdout.lineBuffered(line => logs.push(line));
+    const wasi = new WASI(['rune-recorder-probe'], [], [new OpenFile(new File([])), stdout, stdout]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/recorder.wasm'),
+        {wasi_snapshot_preview1: wasi.wasiImport}, {fontDirectory:null});
+    wasi.initialize(instance);
+    app = mountRuneBrowser(canvas, instance, {backend:'cpu'});
+    await app.ready;
+    for (const [index, stop] of ['a', 'q'].entries()) {
+        key('s');
+        await until(() => logs.filter(s => s === 'recorder-state recording').length === 2 * index + 1,
+            'The active take did not enter recording');
+        await wait(360);
+        key('p');
+        await until(() => logs.at(-1) === 'recorder-state paused', 'Pause failed');
+        await wait(140);
+        key('r');
+        await until(() => logs.at(-1) === 'recorder-state recording', 'Resume failed');
+        await wait(260);
+        key(stop);
+        await until(() => logs.filter(s => s.startsWith('saved blob:')).length === index + 1,
+            'Missing finalized browser take');
+        const [, url, duration] = logs.findLast(s => s.startsWith('saved ')).split(' ');
+        urls.push(url);
+        if (stop === 'a') check(logs.includes('callback ' + url), 'The callback returned another take');
+        else check(logs.some(s => s.startsWith('synchronous recording is finalizing')), 'Missing pending-stop result');
+        check(Number(duration) > 0.4, 'Missing active duration');
+        const packet = await (await fetch(url)).arrayBuffer();
+        check(packet.byteLength > 256, 'Empty MediaRecorder blob');
+        const decoded = await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(packet);
+        check(decoded.duration > 0.3 && decoded.getChannelData(0).some(v => Math.abs(v) > 0.05), 'Recorded silence');
+    }
+    check(urls[0] !== urls[1], 'Reused a stale take');
+    check(requests[0] === true && requests.filter(x => x?.deviceId?.exact === 'fixture').length === 2, 'Incorrect input selection');
+    check(tracks.every(t => t.readyState === 'ended'), 'Leaked a live recording track');
+    app.dispose();
+    app = null;
+    result.textContent = 'PASS ' + JSON.stringify({takes: urls.length, releasedTracks: tracks.length});
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack + ' ' + logs.slice(-12).join(' / ');
+} finally {
+    app?.dispose();
+    for (const track of tracks) track.stop();
+}
+</script>

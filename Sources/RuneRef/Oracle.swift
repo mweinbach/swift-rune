@@ -97,14 +97,17 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
             ? [p.turn, p.rect.x + p.rect.z * 0.5, p.rect.y + p.rect.w * 0.5]
             : nil
         let borderArr: [Float]
-        if p.params.y == Float(PrimitiveKind.image.rawValue) {
+        if p.params.y == Float(PrimitiveKind.image.rawValue) || p.layerTransform != nil {
             borderArr = [p.border.x, p.border.y, p.border.z, p.border.w]
         } else {
             borderArr = isLayer ? [0, 0, 0, 0] : premul(p.border)
         }
         var paramsArr = [p.params.x, p.params.y, p.params.z, p.params.w]
         let uvArr: [Float]
-        if p.params.y == Float(PrimitiveKind.glyph.rawValue) {
+        if isLayer {
+            paramsArr = [p.params.z, 8, p.params.w, p._pad]
+            uvArr = [p.uv.x, p.uv.y, p.uv.z, p.uv.w]
+        } else if p.params.y == Float(PrimitiveKind.glyph.rawValue) {
             let nativeSize = p.params.z == 1
             uvArr = [p.uv.x * atlasWidth, p.uv.y * atlasHeight,
                      nativeSize ? 0 : (p.uv.z - p.uv.x) * atlasWidth,
@@ -117,15 +120,16 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
             node: node,
             source: source,
             rect: [p.rect.x, p.rect.y, p.rect.z, p.rect.w],
-            radii: [p.radii.x, p.radii.y, p.radii.z, p.radii.w],
-            fill: premul(p.fill),
+            radii: isLayer ? [0, 0, 0, 0] : [p.radii.x, p.radii.y, p.radii.z, p.radii.w],
+            fill: isLayer ? [p.fill.x, p.fill.y, p.fill.z, p.params.x] : premul(p.fill),
             border: borderArr,
             params: paramsArr,
             uv: uvArr,
             clip: clipBox,
             fade: fadeArr,
             fadeOrigin: originArr,
-            turn: turnArr
+            turn: turnArr,
+            clipRadii: isLayer ? [p.radii.x, p.radii.y, p.radii.z, p.radii.w] : nil
         )
     }
 
@@ -188,7 +192,7 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
         case 8:
             // OraclePrimitive layerBegin: fill[3] = opacity, clipRadii/border = clip radii, params[0] = additive, params[2] = blur
             fillOut = .zero
-            let cr = (clipRadii?.count == 4 ? clipRadii! : border)
+            let cr = (clipRadii?.count == 4 ? clipRadii! : (layerTransform == nil ? border : [0, 0, 0, 0]))
             radiiOut = SIMD4<Float>(cr[0], cr[1], cr[2], cr[3])
             borderOut = .zero
             paramsOut = SIMD4<Float>(fill.count == 4 ? fill[3] : 1.0, 8.0, params[0], params[2])
@@ -198,7 +202,9 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
             uvOut = SIMD4<Float>(uv[2], 0.0, 0.0, 0.0)
         case 11:
             // OraclePrimitive radial: uv.xy is rect-relative center
-            uvOut = SIMD4<Float>(rect[0] + uv[0], rect[1] + uv[1], uv[2], uv[3])
+            if uv[2] > 0 {
+                uvOut = SIMD4<Float>(rect[0] + uv[0], rect[1] + uv[1], uv[2], uv[3])
+            }
         case 12:
             // OraclePrimitive kind 12 = effect slot no-op (RefScene maps 12 to backdropBlur, 13 to effectSlot)
             paramsOut.y = Float(PrimitiveKind.effectSlot.rawValue)
@@ -207,7 +213,7 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
         }
 
         // OraclePrimitive.fade encodes 4-edge LTRB ramp widths; RefScene.fade is directional [dx, dy, invSpan, minAlpha].
-        return Primitive(
+        var result = Primitive(
             rect: rectVec,
             radii: radiiOut,
             fill: fillOut,
@@ -219,64 +225,93 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
             fadeOrigin: .zero,
             turn: turnOut
         )
+        if kind == 8, let transform = layerTransform {
+            if transform.isAffine {
+                result = result.affine([border[0], border[1], border[2], border[3], uv[0], uv[1]])
+            } else {
+                result = result.perspective(transform.rows.map(Float.init))
+            }
+        }
+        return result
     }
 
     /// IEEE-754 binary32 -> binary16 -> binary32 round-to-nearest-even (matches `half::f16::from_f32`).
+    @inlinable
     public static func float32To16Bits(_ value: Float) -> UInt16 {
-        let f = value.bitPattern
-        let sign = UInt16((f >> 16) & 0x8000)
-        let exp = Int((f >> 23) & 0xFF) - 127 + 15
-        var mantissa = f & 0x007F_FFFF
-
-        if exp <= 0 {
-            if exp < -10 { return sign }
-            mantissa = (mantissa | 0x0080_0000) >> (1 - exp)
-            let roundBit = mantissa & 0x1000
-            if roundBit != 0 && ((mantissa & 0x2FFF) != 0) {
-                mantissa += 0x2000
-            }
-            return sign | UInt16(mantissa >> 13)
-        } else if exp == 0xFF - 127 + 15 {
-            if mantissa == 0 {
-                return sign | 0x7C00
-            }
-            let nanPayload = UInt16(mantissa >> 13)
-            return sign | 0x7C00 | (nanPayload == 0 ? 1 : nanPayload)
-        } else if exp > 30 {
-            return sign | 0x7C00
+        let bits = value.bitPattern
+        let sign = UInt16((bits >> 16) & 0x8000)
+        let exp = Int((bits >> 23) & 0xff)
+        let frac = bits & 0x007f_ffff
+        if exp == 0xff {
+            if frac == 0 { return sign | 0x7c00 }
+            return sign | 0x7e00 | UInt16(frac >> 13)
         }
-
-        let roundBit = mantissa & 0x1000
-        if roundBit != 0 && ((mantissa & 0x0FFF) != 0 || ((mantissa >> 13) & 1) != 0) {
-            mantissa += 0x2000
-            if (mantissa & 0x0080_0000) != 0 {
-                mantissa = 0
-                let newExp = exp + 1
-                if newExp > 30 { return sign | 0x7C00 }
-                return sign | UInt16(newExp << 10)
-            }
+        let unbiased = exp - 127
+        if unbiased > 15 {
+            return sign | 0x7c00
         }
-        return sign | UInt16(exp << 10) | UInt16(mantissa >> 13)
+        if unbiased >= -14 {
+            let hExp = UInt32(unbiased + 15)
+            let roundBit = (frac >> 12) & 1
+            let sticky = (frac & 0x0fff) != 0 ? UInt32(1) : UInt32(0)
+            var hMant = frac >> 13
+            let lsb = hMant & 1
+            if roundBit != 0 && (sticky != 0 || lsb != 0) {
+                hMant += 1
+            }
+            if hMant >= 0x0400 {
+                let nextExp = hExp + 1
+                if nextExp >= 31 {
+                    return sign | 0x7c00
+                }
+                return sign | UInt16(nextExp << 10)
+            }
+            return sign | UInt16((hExp << 10) | (hMant & 0x03ff))
+        }
+        // Values just above the 2^-25 tie round up to the first subnormal.
+        if unbiased >= -25 {
+            let mant = frac | 0x0080_0000
+            let shift = (-14 - unbiased) + 13
+            let base = mant >> shift
+            let remMask = (UInt32(1) << shift) - 1
+            let rem = mant & remMask
+            let halfWay = UInt32(1) << (shift - 1)
+            var hMant = base
+            if rem > halfWay || (rem == halfWay && (base & 1) != 0) {
+                hMant += 1
+            }
+            if hMant >= 0x0400 {
+                return sign | 0x0400
+            }
+            return sign | UInt16(hMant)
+        }
+        return sign
     }
 
-    public static func float16BitsTo32(_ h: UInt16) -> Float {
-        let sign = UInt32(h & 0x8000) << 16
-        let exp = UInt32((h >> 10) & 0x1F)
-        let frac = UInt32(h & 0x03FF)
+    @inlinable
+    public static func float16BitsTo32(_ bits: UInt16) -> Float {
+        let sign = UInt32(bits & 0x8000) << 16
+        let exp = Int((bits >> 10) & 0x1f)
+        let frac = UInt32(bits & 0x03ff)
         if exp == 0 {
-            if frac == 0 { return Float(bitPattern: sign) }
-            var e = 127 - 15 + 1
+            if frac == 0 {
+                return Float(bitPattern: sign)
+            }
             var m = frac
+            var e: Int = 127 - 14
             while (m & 0x0400) == 0 {
                 m <<= 1
                 e -= 1
             }
-            m &= 0x03FF
+            m &= 0x03ff
             return Float(bitPattern: sign | (UInt32(e) << 23) | (m << 13))
-        } else if exp == 31 {
-            return Float(bitPattern: sign | 0x7F80_0000 | (frac << 13))
         }
-        return Float(bitPattern: sign | ((exp + (127 - 15)) << 23) | (frac << 13))
+        if exp == 31 {
+            let f = frac == 0 ? 0 : ((frac << 13) | 0x0040_0000)
+            return Float(bitPattern: sign | 0x7f80_0000 | f)
+        }
+        let fExp = UInt32(exp + 127 - 15) << 23
+        return Float(bitPattern: sign | fExp | (frac << 13))
     }
 
     /// Bias added to a fade width to tag an edge as using `ScrollFade.stops` (`STOP_FADE_BIAS`, `#1329`).
@@ -327,9 +362,12 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
 
     /// Upstream `rune::render::pack_clip_radii`.
     public static func packClipRadii(clip: [Float], radii: [Float]) -> UInt32 {
-        let half = max(0.0, min(clip[2] - clip[0], clip[3] - clip[1]) * 0.5)
+        let width = clip[2] - clip[0], height = clip[3] - clip[1]
+        guard width > 0, height > 0 else { return 0 }
+        let half = min(width, height) * 0.5
         let cap = Float(bitPattern: 0x5FFF_FFFF)
         let clamped: [Float] = radii.map { radius in
+            if radius.isNaN { return 0 }
             let r = min(min(abs(radius), half), cap)
             return (radius < 0.0 && r > 0.0) ? -r : r
         }
@@ -426,10 +464,10 @@ public struct OracleAtlas: Codable, Sendable, Equatable {
 
     @inline(__always)
     func load(_ x: Int32, _ y: Int32) -> Float {
-        if x < 0 || y < 0 || x >= Int32(width) || y >= Int32(height) {
-            return 0.0
-        }
-        return Float(data[Int(UInt32(y) * width + UInt32(x))]) / 255.0
+        guard x >= 0, y >= 0, UInt32(x) < width, UInt32(y) < height else { return 0 }
+        let at = UInt64(y) * UInt64(width) + UInt64(x)
+        guard at < UInt64(data.count) else { return 0 }
+        return Float(data[Int(at)]) / 255.0
     }
 }
 
@@ -493,7 +531,7 @@ public struct OracleScene: Codable, Sendable, Equatable {
                     throw OracleValidationError.message("unsupported layer \(p.node) (\(p.source))")
                 }
                 let p0ok = p.params[0] == 0.0 || p.params[0] == 1.0
-                let p3ok = p.params[3] == 0.0 || p.params[3] == 1.0
+                let p3ok = [Float(0), 1, 3, 5].contains(p.params[3])
                 let cachedBad = p.params[3] == 1.0 && (p.radii + p.uv).contains {
                     !$0.isFinite || $0 < 0.0 || $0 > 65535.0 || $0.truncatingRemainder(dividingBy: 1.0) != 0.0
                 }
@@ -521,11 +559,12 @@ public struct OracleScene: Codable, Sendable, Equatable {
             // A negative fade width is a linear ramp.
             // Negative corner radii select Apple continuous corners (`sdContinuous`).
             // A layer's `radii` are its hole, whose centre may lie anywhere.
-            let badRadii = p.params[1] == 8.0 && p.params[3] == 0.0 && (p.radii[2] < 0.0 || p.radii[3] < p.radii[2])
+            let badRadii = p.params[1] == 8.0 && p.params[3] != 1.0 && (p.radii[2] < 0.0 || p.radii[3] < p.radii[2])
             // A glyph's params[0] is a signed turn; an inset shadow's params[0] is a signed spread.
             let badParams = (p.params[0] < 0.0 && p.params[1] != 2.0 && p.params[1] != 3.0) || p.params[2] < 0.0
+            let badFill = p.params[1] == 8 && p.params[3] == 5 ? !(0...1).contains(p.fill[3]) : !isValidColor(p.fill)
             let badBorder: Bool = if p.params[1] == 8.0 {
-                p.border.contains { $0 < 0.0 } && p.border.contains { $0 > 0.0 }
+                p.params[3] != 3 && p.params[3] != 5 && p.border.contains { $0 < 0.0 } && p.border.contains { $0 > 0.0 }
             } else if p.params[1] == 12.0 {
                 // Effect slots carry their 32-bit mark as two 16-bit floats in `border[0..2]`.
                 false
@@ -538,18 +577,18 @@ public struct OracleScene: Codable, Sendable, Equatable {
             } ?? false
             let badTurn = p.turn.map { t in
                 p.params[1] != 8.0
-                    || p.params[3] == 1.0
+                    || p.params[3] != 0.0
                     || t[0] == 0.0
                     || t.contains { !$0.isFinite || abs($0) > 1e6 }
             } ?? false
             let badKind1 = p.params[1] == 1.0 && p.uv[2] > 0.0 && p.uv[3] <= 0.0
             let badKind4 = p.params[1] == 4.0 && !isValidColor(p.uv)
             let badKind10 = p.params[1] == 10.0 && (p.uv[0] <= 0.0 || p.uv[1] <= 0.0)
-            let badKind11 = p.params[1] == 11.0 && (p.uv[2] < 0.0 || p.uv[3] < 0.0 || ((p.uv[2] > 0.0) != (p.uv[3] > 0.0)))
+            let badKind11 = p.params[1] == 11.0 && (p.uv[2] < 0.0 || (p.uv[2] > 0 && p.uv[3] <= 0))
             let badKind2 = p.params[1] == 2.0 && (p.params[3] <= 0.0 || p.uv.contains { $0 < 0.0 })
 
             if anyOutOfRange || badEmptySize || badNegativeSize || badRadii || !validKind
-                || badParams || !isValidColor(p.fill) || badBorder || badClipRadii || badTurn
+                || badParams || badFill || badBorder || badClipRadii || badTurn
                 || badKind1 || badKind4 || badKind10 || badKind11 || badKind2 {
                 throw OracleValidationError.message("invalid primitive \(p.node) (\(p.source))")
             }
@@ -598,19 +637,19 @@ public struct OracleFrame: Sendable, Equatable {
 
     public mutating func render(_ scene: OracleScene) {
         precondition(width == scene.width && height == scene.height)
-        let clear = Self.encode(scene.clear)
+        let clear = Self.encode4(scene.clear[0], scene.clear[1], scene.clear[2], scene.clear[3])
         let n = Int(width) * Int(height)
-        for i in 0..<n {
-            let base = i * 4
-            rgba[base] = clear[0]
-            rgba[base + 1] = clear[1]
-            rgba[base + 2] = clear[2]
-            rgba[base + 3] = clear[3]
-        }
-        if owners != nil {
-            owners = [Int?](repeating: nil, count: n)
+        owners?.withUnsafeMutableBufferPointer { ids in
+            ids.update(repeating: nil)
         }
         rgba.withUnsafeMutableBufferPointer { buf in
+            for i in 0..<n {
+                let base = i * 4
+                buf[base] = clear.0
+                buf[base + 1] = clear.1
+                buf[base + 2] = clear.2
+                buf[base + 3] = clear.3
+            }
             Self.renderRange(
                 target: Target(
                     origin: (0, 0),
@@ -757,19 +796,27 @@ public struct OracleFrame: Sendable, Equatable {
                             )
                         }
 
+                        let transform = p.layerTransform
+                        let inverse = transform?.inverse
                         let activeTurn: (Float, Float, Float, (Float, Float))? = p.turn.flatMap { t in
-                            t[0] != 0.0 ? (t[0], sinf(t[0]), cosf(t[0]), (t[1], t[2])) : nil
+                            guard t[0] != 0 else { return nil }
+                            let (s, c) = OracleMath.sinCos(t[0])
+                            return (t[0], s, c, (t[1], t[2]))
                         }
                         let x0: UInt32
                         let y0: UInt32
                         let x1: UInt32
                         let y1: UInt32
-                        if let (angle, _, _, pivot) = activeTurn {
-                            let quad = OracleLayer.turnedBounds(
-                                [Float(lx) - 1.0, Float(ly) - 1.0, Float(rx) + 1.0, Float(ry) + 1.0],
-                                angle: angle,
-                                pivot: pivot
-                            )
+                        if transform != nil || activeTurn != nil {
+                            let source = [Float(lx) - 1, Float(ly) - 1, Float(rx) + 1, Float(ry) + 1]
+                            let quad: [Float]
+                            if let transform {
+                                quad = transform.bounds(source) ?? [0, 0, 0, 0]
+                            } else if let (angle, _, _, pivot) = activeTurn {
+                                quad = OracleLayer.turnedBounds(source, angle: angle, pivot: pivot)
+                            } else {
+                                quad = source
+                            }
                             x0 = max(clampEdge(floorf(quad[0]), ox, tw), scissor.0)
                             y0 = max(clampEdge(floorf(quad[1]), oy, th), scissor.1)
                             x1 = min(clampEdge(ceilf(quad[2]), ox, tw), scissor.2)
@@ -791,11 +838,21 @@ public struct OracleFrame: Sendable, Equatable {
                                     let at = Int(y * tw + x)
                                     let src: (Float, Float, Float, Float)
                                     let srcOwner: Int?
-                                    if let (_, sn, cs, pivot) = activeTurn {
-                                        let qx = sx - pivot.0
-                                        let qy = sy - pivot.1
-                                        let ux = pivot.0 + cs * qx + sn * qy - Float(lx) - 0.5
-                                        let uy = pivot.1 + cs * qy - sn * qx - Float(ly) - 0.5
+                                    if activeTurn != nil || inverse != nil {
+                                        let ux: Float, uy: Float
+                                        if let inverse {
+                                            guard let pos = inverse.project(SIMD2(sx, sy)) else { continue }
+                                            ux = pos.x - Float(lx) - 0.5
+                                            uy = pos.y - Float(ly) - 0.5
+                                        } else if let (_, sn, cs, pivot) = activeTurn {
+                                            let qx = sx - pivot.0
+                                            let qy = sy - pivot.1
+                                            ux = pivot.0 + cs * qx + sn * qy - Float(lx) - 0.5
+                                            uy = pivot.1 + cs * qy - sn * qx - Float(ly) - 0.5
+                                        } else {
+                                            continue
+                                        }
+                                        guard ux >= -1, uy >= -1, ux <= Float(lw), uy <= Float(lh) else { continue }
                                         let bx = floorf(ux)
                                         let by = floorf(uy)
                                         let fx = ux - bx
@@ -926,7 +983,7 @@ public struct OracleFrame: Sendable, Equatable {
         } else if clamped <= 0.0031308 {
             encoded = clamped * 12.92
         } else {
-            encoded = 1.055 * powf(clamped, 1.0 / 2.4) - 0.055
+            encoded = 1.055 * OracleMath.unitPower(clamped, 1.0 / 2.4) - 0.055
         }
         return UInt8(roundf(encoded * 255.0))
     }
@@ -941,21 +998,20 @@ public struct OracleFrame: Sendable, Equatable {
         )
     }
 
-    @inline(__always)
-    private static func decodeChannel(_ byte: UInt8, isAlpha: Bool) -> Float {
-        let v = Float(byte) / 255.0
-        if isAlpha { return v }
+    // Resolve the 256 possible destination bytes once, before blending.
+    private static let linearRGB: [Float] = (0...255).map { byte in
+        let v = Float(byte) / 255
         if v <= 0.04045 { return v / 12.92 }
-        return powf((v + 0.055) / 1.055, 2.4)
+        return OracleMath.unitPower((v + 0.055) / 1.055, 2.4)
     }
 
     @inline(__always)
-    private static func decode4(_ r: UInt8, _ g: UInt8, _ b: UInt8, _ a: UInt8) -> (Float, Float, Float, Float) {
+    static func decode4(_ r: UInt8, _ g: UInt8, _ b: UInt8, _ a: UInt8) -> (Float, Float, Float, Float) {
         (
-            decodeChannel(r, isAlpha: false),
-            decodeChannel(g, isAlpha: false),
-            decodeChannel(b, isAlpha: false),
-            decodeChannel(a, isAlpha: true)
+            linearRGB[Int(r)],
+            linearRGB[Int(g)],
+            linearRGB[Int(b)],
+            Float(a) / 255
         )
     }
 }

@@ -50,12 +50,12 @@ public struct MermaidDrawingModel: Sendable {
     /// Serializes this laid-out diagram as a static, self-contained framed-card SVG document
     /// (surface fill, border, padding, title, fitted scale, paths, and measured `<text>` labels).
     public func toSvg() -> String {
-        MermaidSVG.render(shared.scene, paint: style, framed: true)
+        shared.svg(style, framed: true)
     }
 
     /// Like ``toSvg()``, without the surrounding surface card frame or card padding.
     public func toSvgBare() -> String {
-        MermaidSVG.render(shared.scene, paint: style, framed: false)
+        shared.svg(style, framed: false)
     }
 }
 

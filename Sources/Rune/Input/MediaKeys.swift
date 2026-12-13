@@ -23,7 +23,7 @@ public extension MediaKey {
         case "mediaplay", "play": return .play
         case "mediapause", "pause": return .pause
         case "mediatracknext", "medianext", "next": return .next
-        case "mediatrackprevious", "mediaprev", "prev", "previous": return .previous
+        case "mediatrackprevious", "mediaprevious", "mediaprev", "prev", "previous": return .previous
         case "mediastop", "stop": return .stop
         case "mediafastforward", "fastforward": return .fastForward
         case "mediarewind", "rewind": return .rewind
@@ -42,6 +42,20 @@ public extension MediaKey {
         case .stop: return "mediastop"
         case .fastForward: return "mediafastforward"
         case .rewind: return "mediarewind"
+        }
+    }
+
+    /// Canonical media transport key label for Windows and Linux chords.
+    var transportLabel: String {
+        switch self {
+        case .playPause: return "Play/Pause"
+        case .play: return "Play"
+        case .pause: return "Pause"
+        case .next: return "Next Track"
+        case .previous: return "Previous Track"
+        case .stop: return "Stop"
+        case .fastForward: return "Fast Forward"
+        case .rewind: return "Rewind"
         }
     }
 
@@ -64,7 +78,7 @@ public extension MediaKey {
     static func decodeMacOSSystemDefined(subtype: Int16, data1: Int) -> DecodedMediaKey? {
         // NX_SUBTYPE_AUX_CONTROL_BUTTONS = 8
         guard subtype == 8 else { return nil }
-        let keyCode = (data1 & 0xFFFF_0000) >> 16
+        let keyCode = (data1 >> 16) & 0xFFFF
         let flags = data1 & 0x0000_FFFF
         let keyState = (flags & 0xFF00) >> 8
         // 0x0A = key down, 0x0B = key up
@@ -74,7 +88,7 @@ public extension MediaKey {
         case 0x0B: pressed = false
         default: return nil
         }
-        let isRepeat = (flags & 0x01) != 0
+        let isRepeat = pressed && (flags & 0x01) != 0
         // NX_KEYTYPE_PLAY=16, NEXT=17, PREVIOUS=18, FAST=19, REWIND=20
         let mediaKey: MediaKey
         switch keyCode {

@@ -6,6 +6,18 @@ import RuneMotion
 
 @Suite("RuneKnobs Tests")
 struct RuneKnobsTests {
+    @Test func toolbarIconsUseFilledPhosphorPaths() {
+        for icon in [KnobIcons.target, KnobIcons.random, KnobIcons.reset, KnobIcons.undo,
+                     KnobIcons.copy, KnobIcons.caretLeft, KnobIcons.caretRight, KnobIcons.caretDown,
+                     KnobIcons.search, KnobIcons.check] {
+            let body = icon.paths.map { "<path d=\"\($0)\"/>" }.joined()
+            let filled = SVGIcon(viewBox: 256, body: body)
+            let pixels = GlyphAtlas.rasterizeIconBitmap(icon, pixelSize: 28)
+            #expect(pixels.contains(255))
+            #expect(pixels == GlyphAtlas.rasterizeIconBitmap(filled, pixelSize: 28))
+        }
+    }
+
     private static func primaryMods(shift: Bool = false) -> Mods {
         let usesCommand = KeyPlatform.current == .mac
         return Mods(shift: shift, ctrl: !usesCommand, cmd: usesCommand, logo: usesCommand)
@@ -287,6 +299,142 @@ struct RuneKnobsTests {
         )
         #expect(sideShell.keyId == "knobs-side-shell")
         #expect(sideShell.children.count == 2)
+        func filterLabel(_ item: El<TestAppState>) -> El<TestAppState>? {
+            if item.keyId == "knobs-filter-pill" { return item.children.first }
+            for child in item.children {
+                if let label = filterLabel(child) { return label }
+            }
+            return nil
+        }
+        #expect(filterLabel(sideShell)?.isTruncateFadeEnabled == true)
+    }
+
+    @Test func booleanKeepsItsKindAndSupportsKeyboardUndo() {
+        let flag = Knob.bool("dense", default: true)
+        let group = KnobGroup("Card", knobs: [flag])
+        var knobs = Knobs()
+        knobs.show()
+        knobs.pick(group.name)
+        #expect(flag.kind == .bool && flag.labels == ["Off", "On"])
+        #expect(flag.defaultKnobValue == .bool(true))
+        let openedChoice = knobs.openChoice([group], knob: flag.name)
+        #expect(!openedChoice)
+        let pressedSpace = knobs.panelKey(groups: [group], event: KeyEvent(key: .text(" ")))
+        #expect(pressedSpace)
+        #expect(!knobs.menuOpen && knobs.canReset(group))
+        #expect(knobs.getValue(flag) == .bool(false))
+        let undidPress = knobs.undo()
+        #expect(undidPress)
+        #expect(knobs.getValue(flag) == .bool(true))
+        #expect(!knobs.canReset(group))
+        let redidPress = knobs.redo()
+        #expect(redidPress)
+        #expect(knobs.getValue(flag) == .bool(false))
+        knobs.step(flag, up: true, big: false)
+        #expect(knobs.getValue(flag) == .bool(true))
+        let undidStep = knobs.undo()
+        #expect(undidStep)
+        #expect(knobs.getBool(flag) == false)
+        // Trying to step past the lower bound leaves redo available.
+        knobs.step(flag, up: false, big: true)
+        let redidStep = knobs.redo()
+        #expect(redidStep)
+        #expect(knobs.getBool(flag) == true)
+        let pressedEnter = knobs.panelKey(groups: [group], event: KeyEvent(key: .enter))
+        #expect(pressedEnter)
+        knobs.apply(group, name: RuneKnobsDefaults.defaultPresetName)
+        #expect(knobs.getValue(flag) == .bool(true))
+    }
+
+    @Test func typedCheckpointsRestoreEditsEvenWhenScalarsAreUnchanged() {
+        let accent = Knob.color("accent", default: .black)
+        let title = Knob.text("title", default: "First")
+        let count = Knob.int("count", min: 1, max: 10, default: 2)
+        var knobs = Knobs()
+        knobs.checkpoint()
+        knobs.setColor(accent, .white)
+        knobs.checkpoint()
+        knobs.setText(title, "Second")
+        let undidTitle = knobs.undo()
+        #expect(undidTitle)
+        #expect(knobs.getColor(accent) == .white && knobs.getText(title) == "First")
+        let undidColor = knobs.undo()
+        #expect(undidColor)
+        #expect(knobs.getColor(accent) == .black)
+        let redidColor = knobs.redo()
+        #expect(redidColor)
+        #expect(knobs.getColor(accent) == .white)
+        knobs.setInt(count, 3)
+        knobs.change(count, 6)
+        #expect(knobs.getInt(count) == 6)
+        let undidCount = knobs.undo()
+        #expect(undidCount)
+        #expect(knobs.getInt(count) == 3)
+        knobs.undoStack = [["count": 4]]
+        let undidLegacy = knobs.undo()
+        #expect(undidLegacy)
+        #expect(knobs.getInt(count) == 4)
+        #expect(knobs.getColor(accent) == .white)
+    }
+
+    @Test func panelControlsExposeNamesHelpAndValuesWithoutChangingKeys() throws {
+        typealias Node = El<TestAppState>
+        func find(_ key: String, in node: Node) -> Node? {
+            if node.keyId == key { return node }
+            for child in node.children {
+                if let found = find(key, in: child) { return found }
+            }
+            return nil
+        }
+
+        let gap = Knob.float("gap", min: 0, max: 24, default: 8, step: 0.5).label("Card spacing")
+        let options = [
+            gap, Knob.bool("dense", default: true).label("Compact"),
+            Knob.text("heading", default: "Sample").label("Title"),
+            Knob.color("accent", default: .black).label("Accent"),
+        ]
+        let groups = [
+            KnobGroup("Card", region: "card", knobs: options),
+            KnobGroup("Panel", region: "panel", knobs: [Knob.bool("show", default: true)]),
+        ]
+        var state = TestAppState()
+        state.knobs.show()
+        state.knobs.group = "Card"
+        state.knobs.expandedColor = "accent"
+        func panel(_ state: TestAppState) -> Node {
+            RuneKnobs.layer(knobs: state.knobs, groups: groups, style: .dark(), keyPath: \.knobs)
+        }
+
+        let initial = panel(state)
+        for (key, name) in [
+            ("target", "Pick a part"), ("undo", "Undo"), ("reset", "Reset"),
+            ("random", "Random"), ("copy", "Copy values"),
+        ] {
+            let control = try #require(find("knobs-btn-\(key)", in: initial))
+            #expect(control.a11yLabel == name)
+            #expect(control.a11yHelp == name)
+            let enabled = key != "undo" && key != "reset"
+            #expect((control.handlers.onClick != nil) == enabled)
+        }
+        let slider = try #require(find("knob-gap", in: initial))
+        #expect(slider.a11yLabel == "Card spacing")
+        #expect(slider.a11yRange?.value == 8 && slider.a11yRange?.step == 0.5)
+        #expect(slider.a11yRange?.min == 0 && slider.a11yRange?.max == 24)
+        #expect(find("knob-dense", in: initial)?.a11yChecked == .trueState)
+        #expect(find("knob-heading-input", in: initial)?.a11yLabel == "Title")
+        #expect(find("knob-accent", in: initial)?.a11yExpanded == true)
+        let swatch = try #require(find("knob-accent-preset-0", in: initial))
+        #expect(swatch.a11yLabel == "Accent \(Color.srgb(0.95, 0.32, 0.30).hexString())")
+
+        state.knobs.change(gap, 12)
+        let changed = panel(state)
+        #expect(find("knobs-btn-reset", in: changed)?.handlers.onClick != nil)
+        #expect(find("knobs-btn-undo", in: changed)?.handlers.onClick != nil)
+        state.knobs.filtering = true
+        let side: Node = RuneKnobs.side(
+            page: el().key("page"), knobs: state.knobs, groups: groups, style: .dark(),
+            seen: [0], keyPath: \.knobs, filterEditKeyPath: \.filterEdit)
+        #expect(find("knobs-filter-input", in: side)?.a11yLabel == "Filter knobs")
     }
 
     @Test func randomStaysInRangeOnStepsAndSeedsFromClock() {
@@ -357,6 +505,33 @@ struct RuneKnobsTests {
         #expect(handler(&state, KeyEvent(key: .text("]")), &txSwitch))
         #expect(state.knobs.current(in: groups)?.name == "Right")
         #expect(txSwitch.commitKind == .instant)
+    }
+
+    @Test func tabCyclesOnlyVisibleHeadersWhileBrowsingAndFiltering() {
+        let groups = [
+            KnobGroup("Left", knobs: [.float("gap", min: 0, max: 10, default: 2)]).under("Layout"),
+            KnobGroup("Right", knobs: [.float("width", min: 0, max: 10, default: 2)]),
+        ]
+        var knobs = Knobs()
+        knobs.show()
+        for name in ["Layout", "Left", "Right"] { knobs.setFolded(name, false) }
+        let tab = KeyEvent(key: .tab), back = KeyEvent(key: .tab, mods: Mods(shift: true))
+        for filtering in [false, true] {
+            if filtering { knobs.startFilter() }
+            knobs.setAt(.page("Layout"), groups: groups)
+            for expected in [KnobTreeNode.group(0), .group(1), .page("Layout")] {
+                #expect(KnobTree.handleKey(&knobs, groups: groups, event: tab))
+                #expect(knobs.treeAt == expected)
+            }
+            #expect(KnobTree.handleKey(&knobs, groups: groups, event: back))
+            #expect(knobs.treeAt == .group(1))
+            #expect(knobs.filtering == filtering)
+        }
+        knobs.filter("no such name")
+        knobs.treeAt = nil
+        #expect(KnobTree.handleKey(&knobs, groups: groups, event: tab))
+        #expect(knobs.treeAt == nil)
+        #expect(!KnobTree.handleKey(&knobs, groups: groups, event: KeyEvent(key: .arrowDown)))
     }
 
     @Test func treePlanModesKeyWalkingAndFiltering() {
@@ -598,6 +773,66 @@ struct RuneKnobsTests {
         #expect(k3.group == "Rows")
     }
 
+    @Test @MainActor func singleGroupSidePresetsAndPicker() throws {
+        let radius = Knob.float("Card radius", min: 0, max: 32, default: 8, step: 1)
+        let group = KnobGroup("Card", region: "card", knobs: [radius])
+            .presets([KnobPreset("Round", values: ["Card radius": 28])])
+        var state = TestAppState()
+        state.knobs.show()
+        let rt = Runtime(state: state, viewport: Vec2(820, 520), pixelScale: 1) { model, _ in
+            RuneKnobs.side(page: el().key("card").sizeFull(), knobs: model.knobs,
+                           groups: [group], seen: [0], keyPath: \TestAppState.knobs)
+        }
+        _ = rt.frame(at: 0)
+        let top = try #require(rt.element(byKey: "knobs-top"))
+        #expect(top.rect[3] == 118)
+        #expect(rt.element(byKey: "knobs-scroll")?.rect[1] == top.rect[3])
+        func click(_ key: String, at time: Double) throws {
+            let rect = try #require(rt.element(byKey: key)?.rect)
+            let point = Vec2(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+            rt.pointerMove(to: point, at: time)
+            rt.pointerDown(at: point, at: time + 0.01)
+            rt.pointerUp(at: point, at: time + 0.02)
+            _ = rt.frame(at: time + 0.04)
+        }
+        try click("knobs-preset-1", at: 0.1)
+        #expect(rt.state.knobs.get(radius) == 28)
+        try click("knobs-btn-undo", at: 0.4)
+        #expect(rt.state.knobs.get(radius) == 8)
+        try click("knobs-btn-target", at: 0.7)
+        #expect(rt.state.knobs.picking)
+        #expect(rt.element(byKey: "knobs-hint") != nil)
+        #expect(rt.element(byKey: "knobs-btn-copy") != nil)
+    }
+
+    @Test @MainActor func sideKeyboardRevealsRowInItsOwnGroup() {
+        let first = (0..<12).map { Knob.float("First \($0)", min: 0, max: 10, default: 2, step: 1) }
+        let second = Knob.float("Second gap", min: 0, max: 10, default: 2, step: 1)
+        let groups = [KnobGroup("First", knobs: first), KnobGroup("Second", knobs: [second])]
+        var state = TestAppState()
+        state.knobs.show()
+        for group in groups { state.knobs.setFolded(group.name, false) }
+        state.knobs.setAt(.group(1), groups: groups)
+        let rt = Runtime(state: state, viewport: Vec2(820, 380), pixelScale: 1) { model, _ in
+            RuneKnobs.side(page: el().sizeFull(), knobs: model.knobs, groups: groups,
+                           seen: [0, 1], keyPath: \TestAppState.knobs)
+        }
+        _ = rt.frame(at: 0)
+        rt.update { _, tx in tx.focus("knobs-side-panel") }
+        _ = rt.frame(at: 0.05)
+        #expect(rt.scrollOffset(forKey: "knobs-scroll").y == 0)
+        #expect(rt.keyDown(KeyEvent(key: .arrowDown), at: 0.1))
+        for i in 0..<24 { _ = rt.frame(at: 0.11 + Double(i) / 60) }
+        #expect(rt.state.knobs.treeAt == .knob(groupIndex: 1, knobIndex: 0))
+        #expect(rt.scrollOffset(forKey: "knobs-scroll").y > 200)
+        #expect(rt.keyDown(KeyEvent(key: .tab), at: 0.6))
+        for i in 0..<24 { _ = rt.frame(at: 0.61 + Double(i) / 60) }
+        #expect(rt.state.knobs.treeAt == .group(0))
+        #expect(rt.scrollOffset(forKey: "knobs-scroll").y < 50)
+        #expect(rt.keyDown(KeyEvent(key: .tab, mods: Mods(shift: true)), at: 1.1))
+        #expect(rt.state.knobs.treeAt == .group(1))
+    }
+
     @Test @MainActor func sidePanelRuntimePagePushFilterTypingAndFloatingTabClick() {
         let l = Knob.float("Left size", min: 0, max: 10, default: 5, step: 0.5)
         let c = Knob.choice("Style", labels: ["One", "Two", "Three"], default: 0).hints(["The first", "The second", ""])
@@ -772,6 +1007,14 @@ struct RuneKnobsTests {
         let six = Knob.choice("Question glyph", labels: ["Disc", "? disc", "? mark", "? square", "? ring", "Bang"], default: 0)
         let many = Knob.choice("Theme picker style", labels: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"], default: 0)
         #expect(RuneKnobs.choiceShape(few, cardWidth: 316) == .inline)
+        // Selecting a chip changes its fill, not the space that its label needs.
+        let widths = few.labels.map { TextMeasure.measure($0, style: TextStyle(size: 12, weight: 500).lh(16)).x }
+        let options = widths.reduce(Float.zero) { $0 + $1 + 14 } + 4 + 4
+        let title = TextMeasure.measure(few.title, style: TextStyle(size: 12, weight: 450).lh(16)).x
+        let minimum = options + title + 16 + 16
+        #expect(RuneKnobs.choiceShape(few, cardWidth: minimum + 0.01) == .inline)
+        #expect(RuneKnobs.choiceShape(few, cardWidth: minimum - 0.01) != .inline)
+        #expect(RuneKnobs.choiceShape(few, cardWidth: minimum + 8, showSettledDot: true) != .inline)
         #expect(RuneKnobs.choiceShape(six, cardWidth: 316) == .grid(cols: 3))
         #expect(RuneKnobs.choiceShape(six, cardWidth: 600) == .inline)
         if case .long = RuneKnobs.choiceShape(many, cardWidth: 316) {
@@ -1050,7 +1293,7 @@ struct RuneKnobsTests {
         #expect(activeRt.state.knobs.values["Left size"] == nil)
     }
 
-    @Test @MainActor func sidePanelFilterEditingFullKeyboardCaretPasteAndBlurCases() {
+    @Test @MainActor func sidePanelFilterEditingFullKeyboardCaretPasteAndBlurCases() throws {
         let l = Knob.float("Left size", min: 0, max: 10, default: 5, step: 0.5)
         let r = Knob.float("Right pad", min: 0, max: 40, default: 20, step: 1)
         let g = Knob.float("Right gap", min: 0, max: 40, default: 10, step: 1)
@@ -1081,6 +1324,20 @@ struct RuneKnobsTests {
         }
 
         // typing_filters_and_the_caret_moves_without_stepping_a_knob + select_all_then_typing_replaces_the_query (`filter_tests.rs:73,94`)
+        let (long, tickLong) = makeRt()
+        // A nonempty filter also displays a count. Keep that label
+        // constant when checking that additional text scrolls in one line.
+        let searchWord = "Padding "
+        _ = long.keyDown(KeyEvent(key: .text(searchWord)), at: 1.0)
+        tickLong()
+        let filterRect = try #require(long.element(byKey: "knobs-filter-input")?.rect)
+        #expect(filterRect[3] == 16)
+        let suffix = String(repeating: searchWord, count: 47)
+        _ = long.keyDown(KeyEvent(key: .text(suffix)), at: 1.1)
+        tickLong()
+        #expect(long.state.knobs.query == searchWord + suffix)
+        #expect(long.element(byKey: "knobs-filter-input")?.rect == filterRect)
+
         let (rt1, tick1) = makeRt()
         #expect(rt1.state.knobs.filtering && rt1.focusedKey == "knobs-filter-input")
         _ = rt1.keyDown(KeyEvent(key: .text("rigt")), at: 1.0); tick1()

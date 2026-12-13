@@ -671,7 +671,7 @@ public final class LuauVM: @unchecked Sendable {
         for _ in 0..<100 {
             if case .table(let t) = current {
                 let raw = t.rawGet(key)
-                if !raw.isNil { return raw }
+                if !raw.isNil || t.metatable == nil { return raw }
             }
             if case .vector(let v) = current, case .string(let k) = key {
                 switch k {
@@ -703,7 +703,7 @@ public final class LuauVM: @unchecked Sendable {
                 if t.isFrozen {
                     throw LuauRuntimeError(value: .string("attempt to modify a readonly table"))
                 }
-                if !t.rawGet(key).isNil {
+                if t.metatable == nil || !t.rawGet(key).isNil {
                     try t.rawSet(key, value: value)
                     return
                 }

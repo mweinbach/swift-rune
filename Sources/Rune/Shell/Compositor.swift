@@ -29,15 +29,36 @@ public struct OpenGLCompositorTarget {
     public let resolve: ProcResolver
     /// A read-only snapshot of earlier content when the effect requests a backdrop.
     public let backdropTexture: UInt32?
+
+    public init(framebuffer: UInt32, pixelSize: (width: Int, height: Int),
+                resolve: @escaping ProcResolver, backdropTexture: UInt32? = nil) {
+        self.framebuffer = framebuffer
+        self.pixelSize = pixelSize
+        self.resolve = resolve
+        self.backdropTexture = backdropTexture
+    }
 }
 
 /// An ordered effect slot in a Rune UI pass. Coordinates and painter metadata are shared by backends.
 public struct CompositorEffectPass {
-    public let site: EffectSite
+    public private(set) var site: EffectSite
     public let openGL: OpenGLCompositorTarget?
     #if canImport(Metal)
     public let metalEncoder: MTLRenderCommandEncoder?
     #endif
+
+    /// The native encoder sees a slice. The author indexes slots in the
+    /// original paint. The callback ordinal stays local to this draw.
+    func offsettingInstance(by start: UInt32) -> Self {
+        var pass = self
+        pass.site.instanceIndex += start
+        return pass
+    }
+
+    static func hook(_ hook: CompositorEffectHook?, for range: Range<UInt32>?) -> CompositorEffectHook? {
+        guard let hook, let start = range?.lowerBound, start != 0 else { return hook }
+        return { pass in try hook(pass.offsettingInstance(by: start)) }
+    }
 }
 
 public typealias CompositorEffectHook = (CompositorEffectPass) throws -> Void
@@ -67,11 +88,19 @@ public final class CompositorFrame<State> {
     public let updateMilliseconds: Double
     public let srgbBlend: Bool
     public let runtime: Runtime<State>
+    /// The window whose UI and effect slots are being drawn.
+    public var windowKey: String? { runtime.windowKey }
     public private(set) var uiDrawCount: Int = 0
 
     private var drawingUI = false
     private var drawUIImpl: (() -> Void)?
+    internal var isActiveFrame: Bool { drawUIImpl != nil }
+    #if canImport(CRuneGL)
+    internal weak var openGLRenderer: PortableGLRenderer?
+    #endif
     internal var drawUIWithEffects: ((@escaping CompositorEffectHook) throws -> Void)?
+    internal var drawScaledGL: ((ScaledPaint, UInt32, GpuTextureFormat, ScaledTargetLoad,
+                                 Range<UInt32>?, CompositorEffectHook?) throws -> Void)?
     public internal(set) var openGL: OpenGLCompositorTarget?
     /// Current frame's painted `RenderFrame`, when supplied by the host for pre-pass inspection.
     public internal(set) var renderFrame: RenderFrame?
@@ -79,13 +108,16 @@ public final class CompositorFrame<State> {
     public internal(set) var restoreDeviceCallbacksHandler: (() -> Void)?
 
     #if canImport(Metal)
+    internal var drawMetalWithBackdrop: ((@escaping EffectBackdropHook) -> Void)?
     public let device: MTLDevice?
     public let commandQueue: MTLCommandQueue?
     public let commandBuffer: MTLCommandBuffer?
     public let targetTexture: MTLTexture?
     public let pixelFormat: MTLPixelFormat
     public let renderer: MetalRenderer?
+    private var bufferWrites: CompositorBufferWrites?
     #endif
+    internal var publishPaintEdits: ((RenderFrame) -> Void)?
 
     #if canImport(Metal)
     public init(
@@ -118,14 +150,41 @@ public final class CompositorFrame<State> {
         self.drawUIImpl = drawUI
     }
 
-    /// Copies bytes into a host-visible Metal buffer at `offset` (`Frame::write_buffer`).
+    /// Records an aligned write before subsequent commands in this frame.
+    /// Call between passes for private GPU buffers. Host-visible buffers also
+    /// support byte-granular writes and frames without a command buffer.
     public func writeBuffer(
         _ buffer: MTLBuffer,
         offset: Int = 0,
         bytes: UnsafeRawPointer,
         length: Int
     ) {
-        guard length > 0, offset >= 0, offset + length <= buffer.length else { return }
+        guard drawUIImpl != nil, length > 0, offset >= 0, length <= buffer.length,
+              offset <= buffer.length - length else { return }
+        if let commandBuffer, !drawingUI, offset.isMultiple(of: 4), length.isMultiple(of: 4) {
+            guard commandBuffer.device === buffer.device,
+                  commandBuffer.status == .notEnqueued || commandBuffer.status == .enqueued else { return }
+            let writes = bufferWrites ?? CompositorBufferWrites(command: commandBuffer, uploader: renderer?.uploader)
+            writes.record(buffer, offset: offset, data: UnsafeRawBufferPointer(start: bytes, count: length))
+            if renderer == nil {
+                // Standalone contexts may submit their command buffer
+                // directly without going through a Rune host's endFrame.
+                writes.finish()
+            } else {
+                bufferWrites = writes
+            }
+            return
+        }
+        // A custom effect already has a render encoder open and cannot
+        // create a blit encoder. Preserve the native shared-buffer path.
+        #if os(macOS)
+        if buffer.storageMode == .managed {
+            memcpy(buffer.contents().advanced(by: offset), bytes, length)
+            buffer.didModifyRange(NSRange(location: offset, length: length))
+            return
+        }
+        #endif
+        guard buffer.storageMode == .shared else { return }
         memcpy(buffer.contents().advanced(by: offset), bytes, length)
     }
     #else
@@ -148,6 +207,21 @@ public final class CompositorFrame<State> {
     }
     #endif
 
+    /// Mutate the resources for a subsequent UI pass. Hosts retain their
+    /// original frame until the first edit and consume the new images on
+    /// this frame, without committing another model or layout update.
+    public func paintBuffersMut<Result>(_ body: (inout PaintBuffers) throws -> Result) throws -> Result {
+        guard isActiveFrame, var painted = renderFrame else { throw CompositorError.expiredFrame }
+        guard !drawingUI else { throw CompositorError.recursiveUIDraw }
+        drawingUI = true
+        defer {
+            drawingUI = false
+            renderFrame = painted
+            publishPaintEdits?(painted)
+        }
+        return try runtime.paintBuffersMut(in: &painted, body)
+    }
+
     /// Submits a complete Rune UI pass using the current frame and its clear color (`Frame::draw_ui`).
     public func drawUI() {
         guard let drawUIImpl, !drawingUI else { return }
@@ -159,14 +233,20 @@ public final class CompositorFrame<State> {
 
     /// Draws the UI and invokes the hook at each visible authored effect in painter order.
     public func drawUI(withEffects hook: @escaping CompositorEffectHook) throws {
+        try withEffectDraw {
+            guard let drawUIWithEffects else { throw CompositorError.effectPassUnavailable }
+            try drawUIWithEffects(hook)
+        }
+    }
+
+    private func withEffectDraw(_ body: () throws -> Void) throws {
         guard drawUIImpl != nil else { throw CompositorError.expiredFrame }
         guard !drawingUI else { throw CompositorError.recursiveUIDraw }
-        guard let drawUIWithEffects else { throw CompositorError.effectPassUnavailable }
         drawingUI = true
         defer { drawingUI = false }
         uiDrawCount += 1
         do {
-            try drawUIWithEffects(hook)
+            try body()
         } catch {
             uiDrawCount -= 1
             throw error
@@ -194,36 +274,40 @@ public final class CompositorFrame<State> {
         effectSlots().first { $0.mark == mark }
     }
 
+    internal func withScaledPass(_ draw: () throws -> Void) throws {
+        guard drawUIImpl != nil else { throw CompositorError.expiredFrame }
+        guard !drawingUI else { throw CompositorError.recursiveUIDraw }
+        drawingUI = true
+        defer { drawingUI = false }
+        try draw()
+    }
+
     internal func endFrame() {
+        #if canImport(Metal)
+        bufferWrites?.finish()
+        bufferWrites = nil
+        #endif
         openGL = nil
+        #if canImport(CRuneGL)
+        openGLRenderer = nil
+        #endif
+        #if canImport(Metal)
+        drawMetalWithBackdrop = nil
+        if commandBuffer != nil && uiDrawCount == 0 { renderer?.ageCompositorSurfaces() }
+        #endif
         renderFrame = nil
         restoreDeviceCallbacksHandler = nil
         drawUIImpl = nil
         drawUIWithEffects = nil
+        publishPaintEdits = nil
+        drawScaledGL = nil
     }
 }
 
 extension Runtime {
     /// Returns every `El.effect` slot in `frame`, in painter order (`Runtime::effect_slots`, #2571).
     public func effectSlots(in frame: RenderFrame) -> [EffectSlot] {
-        var out: [EffectSlot] = []
-        for (idx, inst) in frame.instances.enumerated() where inst.params.y == KIND_EFFECT {
-            let mark = idx < frame.marks.count && frame.marks[idx] != 0
-                ? frame.marks[idx]
-                : (inst.effectMarkValue() ?? 0)
-            guard mark != 0 else { continue }
-            out.append(EffectSlot(
-                index: UInt32(idx),
-                mark: mark,
-                data: inst.uv,
-                rect: inst.rect,
-                scale: inst.params.w,
-                opacity: inst.fill.w,
-                bleed: inst.params.z,
-                backdrop: inst.params.x != 0.0
-            ))
-        }
-        return out
+        effectSlotsIn(frame.instances, marks: frame.marks)
     }
 
     /// Returns the first `El.effect` slot tagged `mark` in `frame`, in painter order (`Runtime::effect_slot`, #2571).
@@ -234,6 +318,21 @@ extension Runtime {
 
 #if canImport(Metal)
 extension CompositorFrame {
+    /// Draw the UI with a chance to process each requested backdrop before
+    /// Metal opens the slot's draw encoder. Both phases share `instanceIndex`.
+    public func drawUIWithBackdrop(_ hook: @escaping (EffectPhase, EffectSite) throws -> Void) throws {
+        try withEffectDraw {
+            guard let drawMetalWithBackdrop else { throw CompositorError.effectPassUnavailable }
+            var failure: (any Error)?
+            drawMetalWithBackdrop { phase, site in
+                guard failure == nil else { return }
+                do { try hook(phase, site) }
+                catch { failure = error }
+            }
+            if let failure { throw failure }
+        }
+    }
+
     /// Installs the ordered hook on the frame already painted by the host.
     internal func installMetalEffects(_ encode: @escaping (@escaping EffectHook) -> Void) {
         drawUIWithEffects = { hook in
@@ -263,6 +362,14 @@ public protocol Compositor<State>: AnyObject {
 
     var features: CompositorFeatures { get }
     func render(frame: CompositorFrame<State>)
+    /// Signal that waiting platform input should be dispatched before synthetic input
+    /// on the next native app wake. Request that wake through the app handle.
+    var offscreenWorkPending: Bool { get }
+    /// Runs after queued updates, including while no drawable is available. The
+    /// compositor drives any frame it needs. Return nil when there was no work.
+    func offscreenWake(_ runtime: Runtime<State>, gpu: OffscreenGPU?) -> OffscreenUpdate?
+    /// Called once after host effects from a completed offscreen turn have settled.
+    func offscreenWakeFinished(_ runtime: Runtime<State>)
     /// Drops GPU resources owned by the compositor before device recreation (`Compositor::release_gpu`, #2110).
     func releaseGpu()
     var isAnimating: Bool { get }
@@ -278,6 +385,9 @@ public protocol Compositor<State>: AnyObject {
 
 public extension Compositor {
     var features: CompositorFeatures { [] }
+    var offscreenWorkPending: Bool { false }
+    func offscreenWake(_ runtime: Runtime<State>, gpu: OffscreenGPU?) -> OffscreenUpdate? { nil }
+    func offscreenWakeFinished(_ runtime: Runtime<State>) {}
     func releaseGpu() {}
     var isAnimating: Bool { false }
     var drawsOwnContent: Bool { true }
@@ -287,6 +397,7 @@ public extension Compositor {
 
 /// Type-erased wrapper for any `Compositor` or legacy `RuneCompositor`.
 public final class AnyCompositor<State> {
+    private let native: (any Compositor<State>)?
     private let featuresImpl: () -> CompositorFeatures
     private let renderImpl: (CompositorFrame<State>) -> Void
     private let releaseGpuImpl: () -> Void
@@ -298,6 +409,7 @@ public final class AnyCompositor<State> {
     private var redrawPending = false
 
     public init<C: Compositor>(_ compositor: C) where C.State == State {
+        native = compositor
         self.featuresImpl = { compositor.features }
         self.renderImpl = { compositor.render(frame: $0) }
         self.releaseGpuImpl = { compositor.releaseGpu() }
@@ -315,6 +427,7 @@ public final class AnyCompositor<State> {
         drawsOwnContent: @escaping () -> Bool,
         summary: @escaping () -> String?
     ) {
+        native = nil
         self.featuresImpl = features
         self.renderImpl = render
         self.releaseGpuImpl = releaseGpu
@@ -349,9 +462,26 @@ public final class AnyCompositor<State> {
     }
 
     public var features: CompositorFeatures { featuresImpl() }
+    /// Effect painters prepare against the actual display list, including
+    /// when the browser uses the reference CPU renderer for its final pass.
+    internal var requiresPaintFrame: Bool { native is StatelessCompositor<State> }
     public func render(frame: CompositorFrame<State>) {
+        frame.runtime.enterWindowTurn()
+        defer { frame.runtime.leaveWindowTurn() }
         renderImpl(frame)
         redrawPending = frame.takeRedrawRequest()
+    }
+    public var offscreenWorkPending: Bool { native?.offscreenWorkPending ?? false }
+    public func offscreenWake(_ runtime: Runtime<State>, gpu: OffscreenGPU?) -> OffscreenUpdate? {
+        runtime.enterWindowTurn()
+        defer { runtime.leaveWindowTurn() }
+        guard let gpu else { return native?.offscreenWake(runtime, gpu: nil) }
+        return gpu.withDeviceAccess { native?.offscreenWake(runtime, gpu: gpu) }
+    }
+    public func offscreenWakeFinished(_ runtime: Runtime<State>) {
+        runtime.enterWindowTurn()
+        defer { runtime.leaveWindowTurn() }
+        native?.offscreenWakeFinished(runtime)
     }
     public func releaseGpu() { releaseGpuImpl() }
     /// The compositor's own animating state, or one follow-up frame it requested.

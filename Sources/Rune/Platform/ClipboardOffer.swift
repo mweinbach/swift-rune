@@ -14,163 +14,143 @@ internal enum ClipboardSelectionKind: Sendable, Equatable {
 
 /// MIME names and helpers shared by every clipboard backend (`offer.rs` `MIME_*`, `is_plain_text_mime`,
 /// `match_mime`, `normalize_offered_types`, `uri_list_from_paths`, `parse_uri_list_paths`).
-internal enum ClipboardMIME {
-    static let textUTF8 = "text/plain;charset=utf-8"
-    static let textPlain = "text/plain"
-    static let html = "text/html"
-    static let rtf = "text/rtf"
-    static let png = "image/png"
-    static let uriList = "text/uri-list"
-    static let passwordHint = "x-kde-passwordManagerHint"
+public enum ClipboardMIME {
+    public static let textUTF8 = "text/plain;charset=utf-8"
+    public static let textPlain = "text/plain"
+    public static let html = "text/html"
+    public static let rtf = "text/rtf"
+    public static let png = "image/png"
+    public static let uriList = "text/uri-list"
+    public static let utiURL = "public.url"
+    public static let utiURLName = "public.url-name"
 
-    /// Whether `mime` represents a plain UTF-8 / text clipboard format (`is_plain_text_mime`).
-    static func isPlainText(_ mime: String) -> Bool {
-        mime.caseInsensitiveCompare(textUTF8) == .orderedSame
-            || mime.caseInsensitiveCompare(textPlain) == .orderedSame
-            || mime == "UTF8_STRING" || mime == "STRING" || mime == "TEXT"
+    /// Image types map to the PNG bytes produced by the pasteboard decoder.
+    /// Unknown UTIs remain available to callers as custom types.
+    public static func appleUTIToMIME(_ uti: String) -> String {
+        switch uti {
+        case "public.utf8-plain-text", "public.plain-text", "public.text": textUTF8
+        case "public.html": html
+        case "public.rtf": rtf
+        case "public.png", "public.jpeg", "public.heic", "com.compuserve.gif", "public.tiff": png
+        case "public.file-url", utiURL: uriList
+        default: uti
+        }
     }
 
-    /// `text/plain` with a `charset=utf-8` parameter, in any spacing or quoting (`is_utf8_text_mime`).
-    static func isUTF8Text(_ mime: String) -> Bool {
-        let parts = mime.split(separator: ";", omittingEmptySubsequences: false)
-        guard let base = parts.first,
-              base.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(textPlain) == .orderedSame else {
-            return false
-        }
-        return parts.dropFirst().contains { part in
-            guard let eq = part.firstIndex(of: "=") else { return false }
-            let key = part[..<eq].trimmingCharacters(in: .whitespaces)
-            var value = part[part.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
-                value = String(value.dropFirst().dropLast())
+    public static let passwordHint = "x-kde-passwordManagerHint"
+    public static let textAliases = [textUTF8, "UTF8_STRING", textPlain, "STRING", "TEXT"]
+
+    private static func trimmed(_ input: Substring) -> Substring {
+        var text = input
+        while let c = text.first, c.isASCII && c.isWhitespace { text.removeFirst() }
+        while let c = text.last, c.isASCII && c.isWhitespace { text.removeLast() }
+        return text
+    }
+
+    /// The media type alone, trimming ASCII whitespace around it.
+    public static func mediaType(_ mime: String) -> String {
+        String(trimmed(mime.prefix { $0 != ";" }))
+    }
+
+    /// RFC 2045 charset parameter, retaining the sender's case. The first
+    /// declaration wins, including when a later declaration contradicts it.
+    public static func charset(_ mime: String) -> String? {
+        // A semicolon in a quoted parameter belongs to that parameter,
+        // including one following an escaped quote.
+        let bytes = mime.utf8
+        guard let separator = bytes.firstIndex(of: 59) else { return nil }
+        enum ParameterState { case key, valueStart, unquoted, quoted, escaped }
+        var state = ParameterState.key
+        var start = bytes.index(after: separator)
+        var equal: String.Index?
+        var index = start
+        while true {
+            let atEnd = index == bytes.endIndex
+            let byte: UInt8 = atEnd ? 0 : bytes[index]
+            if atEnd || (byte == 59 && state != .quoted && state != .escaped) {
+                if let equal, trimmed(mime[start..<equal]).lowercased() == "charset" {
+                    var value = trimmed(mime[bytes.index(after: equal)..<index])
+                    if value.count >= 2 && value.first == "\"" && value.last == "\"" {
+                        value = value.dropFirst().dropLast()
+                    }
+                    return String(value)
+                }
+                if atEnd { break }
+                start = bytes.index(after: index)
+                equal = nil
+                state = .key
+            } else {
+                switch state {
+                case .key where byte == 61: equal = index; state = .valueStart
+                case .valueStart where byte == 34: state = .quoted
+                case .valueStart where byte != 32 && !(9...13).contains(byte): state = .unquoted
+                case .quoted where byte == 92: state = .escaped
+                case .quoted where byte == 34: state = .unquoted
+                case .escaped: state = .quoted
+                default: break
+                }
             }
-            return key.caseInsensitiveCompare("charset") == .orderedSame
-                && value.caseInsensitiveCompare("utf-8") == .orderedSame
-        }
-    }
-
-    /// Chooses the best advertised MIME type from `offered` for `requested` (`match_mime`).
-    ///
-    /// An exact match wins first. A plain text request falls back through the UTF-8 text aliases
-    /// (`text/plain;charset=utf-8`, `UTF8_STRING`, `text/plain`, `STRING`, `TEXT`).
-    static func match(_ offered: [String], _ requested: String) -> String? {
-        if let exact = offered.first(where: { $0 == requested }) { return exact }
-        guard isPlainText(requested) else { return nil }
-        if let found = offered.first(where: { $0.caseInsensitiveCompare(textUTF8) == .orderedSame || isUTF8Text($0) }) {
-            return found
-        }
-        for pref in ["UTF8_STRING", textPlain, "STRING", "TEXT"] {
-            if let found = offered.first(where: { $0.caseInsensitiveCompare(pref) == .orderedSame }) { return found }
+            bytes.formIndex(after: &index)
         }
         return nil
     }
 
-    /// Drops empty and repeated names, keeping first-seen order (`normalize_offered_types`).
-    static func normalize<S: Sequence>(_ raw: S) -> [String] where S.Element == String {
-        var out: [String] = []
-        for mime in raw where !mime.isEmpty && !out.contains(mime) { out.append(mime) }
-        return out
-    }
-
-    /// Raw primary-selection bytes as UTF-8 text (lossily if needed); `nil` when empty
-    /// (`decode_primary_text`).
-    static func decodePrimaryText(_ bytes: Data) -> String? {
-        guard !bytes.isEmpty else { return nil }
-        let text = String(decoding: bytes, as: UTF8.self)
-        return text.isEmpty ? nil : text
-    }
-
-    /// Encodes absolute file paths as an RFC 2483 `text/uri-list` (`file://...\r\n`)
-    /// (`uri_list_from_paths`). Non-file URLs and paths holding NUL are skipped.
-    static func uriList(from files: [URL]) -> Data {
-        let hex = Array("0123456789ABCDEF".utf8)
-        var out = Data()
-        for url in files where url.isFileURL {
-            var path = url.path(percentEncoded: false)
-            #if os(Windows)
-            path = path.replacingOccurrences(of: "\\", with: "/")
-            #endif
-            if !path.hasPrefix("/") { path = "/" + path }
-            let raw = Array(path.utf8)
-            if raw.isEmpty || raw.contains(0) { continue }
-            out.append(contentsOf: Array("file://".utf8))
-            for b in raw {
-                let unreserved = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
-                    || b == UInt8(ascii: "/") || b == UInt8(ascii: "-") || b == UInt8(ascii: ".")
-                    || b == UInt8(ascii: "_") || b == UInt8(ascii: "~") || b == UInt8(ascii: ":")
-                if unreserved {
-                    out.append(b)
-                } else {
-                    out.append(UInt8(ascii: "%"))
-                    out.append(hex[Int(b >> 4)])
-                    out.append(hex[Int(b & 0x0F)])
-                }
-            }
-            out.append(contentsOf: [0x0D, 0x0A])
+    /// X11 text atoms, unqualified plain text and UTF-8 all share the same
+    /// decoding path. Other explicit charsets remain separate custom forms.
+    public static func isPlainText(_ mime: String) -> Bool {
+        switch trimmed(mime[...]).lowercased() {
+        case "utf8_string", "string", "text": return true
+        default: return mediaType(mime).lowercased() == textPlain && (charset(mime)?.lowercased() ?? "utf-8") == "utf-8"
         }
-        return out
     }
 
-    /// Parses an RFC 2483 `text/uri-list` into local file URLs (`parse_uri_list_paths`): comments,
-    /// blank lines, non-`file://` and remote-host entries are skipped.
-    static func parseURIList(_ bytes: Data) -> [URL] {
-        guard let text = String(data: bytes, encoding: .utf8) else { return [] }
-        var out: [URL] = []
-        for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            guard line.hasPrefix("file://") else { continue }
-            let rest = line.dropFirst("file://".count)
-            let pathPart: Substring
-            if rest.hasPrefix("localhost/") {
-                pathPart = rest.dropFirst("localhost".count)
-            } else if rest.hasPrefix("/") {
-                pathPart = rest
+    public static func isUTF8Text(_ mime: String) -> Bool {
+        mediaType(mime).lowercased() == textPlain && charset(mime)?.lowercased() == "utf-8"
+    }
+
+    /// The exact spelling wins. For a text request prefer UTF-8, then X11's
+    /// text targets in their established order, then a charset-free fallback.
+    public static func match<S: Sequence>(_ offered: S, _ requested: String) -> String? where S.Element == String {
+        let plain = isPlainText(requested)
+        var best: String?
+        var priority = Int.max
+        for mime in offered {
+            if mime == requested { return mime }
+            guard plain else { continue }
+            let rank: Int
+            if isUTF8Text(mime) {
+                rank = 0
+            } else if let index = textAliases.indices.dropFirst().first(where: {
+                mime.caseInsensitiveCompare(textAliases[$0]) == .orderedSame
+            }) {
+                rank = index
+            } else if mediaType(mime).lowercased() == textPlain && charset(mime) == nil {
+                rank = textAliases.count
             } else {
                 continue
             }
-            let decoded = percentDecode(pathPart)
-            if decoded.contains(0) { continue }
-            #if os(Windows)
-            guard var s = String(bytes: decoded, encoding: .utf8) else { continue }
-            if s.utf8.count > 2, Array(s.utf8)[2] == UInt8(ascii: ":"), s.hasPrefix("/") { s.removeFirst() }
-            out.append(URL(fileURLWithPath: s))
-            #else
-            let path = decoded.withUnsafeBufferPointer { buffer in
-                buffer.withMemoryRebound(to: CChar.self) {
-                    FileManager.default.string(withFileSystemRepresentation: $0.baseAddress!, length: $0.count)
-                }
-            }
-            out.append(URL(fileURLWithPath: path))
-            #endif
+            if rank < priority { priority = rank; best = mime }
         }
-        return out
+        return best
     }
 
-    private static func percentDecode(_ s: Substring) -> [UInt8] {
-        let bytes = Array(s.utf8)
-        var out: [UInt8] = []
-        out.reserveCapacity(bytes.count)
-        var i = 0
-        func hexVal(_ b: UInt8) -> UInt8? {
-            switch b {
-            case 0x30...0x39: return b - 0x30
-            case 0x61...0x66: return b - 0x61 + 10
-            case 0x41...0x46: return b - 0x41 + 10
-            default: return nil
-            }
-        }
-        while i < bytes.count {
-            if bytes[i] == UInt8(ascii: "%"), i + 2 < bytes.count,
-               let hi = hexVal(bytes[i + 1]), let lo = hexVal(bytes[i + 2]) {
-                out.append((hi << 4) | lo)
-                i += 3
-                continue
-            }
-            out.append(bytes[i])
-            i += 1
-        }
-        return out
+    /// Drops empty and repeated names, keeping first-seen order.
+    public static func normalize<S: Sequence>(_ raw: S) -> [String] where S.Element == String {
+        var seen = Set<String>()
+        return raw.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// Decodes a PRIMARY text selection, replacing malformed UTF-8.
+    public static func decodePrimaryText(_ bytes: Data) -> String? {
+        bytes.isEmpty ? nil : String(decoding: bytes, as: UTF8.self)
+    }
+
+    public static func uriList(from files: [URL]) -> Data {
+        ClipboardURIList.encode(files: files)
+    }
+
+    public static func parseURIList(_ bytes: Data) -> [URL] {
+        ClipboardURIList.parseFileURLs(bytes)
     }
 }
 
@@ -264,6 +244,17 @@ public struct ClipboardOffer: Sendable, Equatable, CustomStringConvertible, Cust
     }
 
     internal private(set) var entries: [Entry] = []
+    public private(set) var urlTitle: String?
+    #if os(Linux)
+    internal var hasLazyEntries: Bool {
+        entries.contains { if case .lazy = $0.payload { return true }; return false }
+    }
+    internal var eagerOnly: ClipboardOffer {
+        var copy = self
+        copy.entries.removeAll { if case .lazy = $0.payload { return true }; return false }
+        return copy
+    }
+    #endif
     internal private(set) var lostNotice: ClipboardLostNotice?
     internal let token = ClipboardOfferToken()
 
@@ -323,15 +314,52 @@ public struct ClipboardOffer: Sendable, Equatable, CustomStringConvertible, Cust
         return bytes.isEmpty ? self : mime(ClipboardMIME.uriList, bytes)
     }
 
-    /// Packs every form in `content` (custom MIME types, files, image, HTML, RTF, and plain text)
-    /// into one offer. Explicit custom MIME types keep precedence over derived forms
-    /// (`ClipboardOffer::from_content`).
+    /// A link uses URI list bytes and offers text fallback when one has not already been supplied.
+    public func url(_ url: String) -> Self { addingURL(url, title: nil) }
+
+    public func urlWithTitle(_ url: String, title: String) -> Self { addingURL(url, title: title) }
+
+    private func addingURL(_ url: String, title: String?) -> Self {
+        guard let clean = ClipboardURIList.sanitizeURL(url), let bytes = ClipboardURIList.encodeURL(clean) else {
+            return self
+        }
+        var copy = self
+        copy.insert(ClipboardMIME.uriList, .eager(bytes))
+        copy.urlTitle = title.flatMap(ClipboardURIList.sanitizeURLTitle)
+        if !copy.entries.contains(where: { ClipboardMIME.isPlainText($0.mime) }) {
+            let text = Data(clean.utf8)
+            copy.insert(ClipboardMIME.textUTF8, .eager(text))
+            copy.insert(ClipboardMIME.textPlain, .eager(text))
+        }
+        return copy
+    }
+
+    /// Collapse parameterized built-ins to the first available native format.
+    /// Carry payloads through without evaluating lazy providers during mapping.
+    func windowsProjection() -> Self {
+        var result = Self()
+        for entry in entries {
+            let type = ClipboardMIME.nativeType(entry.mime)
+            if !result.hasMIME(type) { result.insert(type, entry.payload) }
+        }
+        result.urlTitle = urlTitle
+        result.lostNotice = lostNotice
+        return result
+    }
+
+    /// Pack all forms into one offer. Explicit custom MIME types take precedence over derived forms.
     public static func fromContent(_ content: ClipboardContent) -> ClipboardOffer {
         var offer = ClipboardOffer()
         for (mime, bytes) in content.customTypes { offer.insert(mime, .eager(bytes)) }
         if !content.files.isEmpty && !offer.hasMIME(ClipboardMIME.uriList) {
             let bytes = ClipboardMIME.uriList(from: content.files)
             if !bytes.isEmpty { offer.insert(ClipboardMIME.uriList, .eager(bytes)) }
+        }
+        if content.files.isEmpty, let url = content.url {
+            if !offer.hasMIME(ClipboardMIME.uriList), let bytes = ClipboardURIList.encodeURL(url) {
+                offer.insert(ClipboardMIME.uriList, .eager(bytes))
+            }
+            offer.urlTitle = content.urlTitle
         }
         if let image = content.image, !offer.hasMIME(ClipboardMIME.png) {
             offer.insert(ClipboardMIME.png, .eager(image.pngData))
@@ -342,8 +370,9 @@ public struct ClipboardOffer: Sendable, Equatable, CustomStringConvertible, Cust
         if let rtf = content.rtf, !offer.hasMIME(ClipboardMIME.rtf) {
             offer.insert(ClipboardMIME.rtf, .eager(Data(rtf.utf8)))
         }
-        if !content.text.isEmpty || offer.isEmpty {
-            let shared = Data(content.text.utf8)
+        let text = content.text.isEmpty ? (content.url ?? "") : content.text
+        if !text.isEmpty || offer.isEmpty {
+            let shared = Data(text.utf8)
             if !offer.hasMIME(ClipboardMIME.textUTF8) { offer.insert(ClipboardMIME.textUTF8, .eager(shared)) }
             if !offer.hasMIME(ClipboardMIME.textPlain) { offer.insert(ClipboardMIME.textPlain, .eager(shared)) }
         }
@@ -373,19 +402,12 @@ public struct ClipboardOffer: Sendable, Equatable, CustomStringConvertible, Cust
     /// falls back between `text/plain;charset=utf-8`, `text/plain`, and X11 `UTF8_STRING` / `STRING`
     /// (`ClipboardOffer::resolve`).
     public func resolve(_ mime: String) -> Data? {
-        if let entry = entries.first(where: { $0.mime == mime }) { return entry.payload.resolve() }
-        if ClipboardMIME.isPlainText(mime) {
-            for candidate in [ClipboardMIME.textUTF8, ClipboardMIME.textPlain] {
-                if let entry = entries.first(where: { $0.mime.caseInsensitiveCompare(candidate) == .orderedSame }) {
-                    return entry.payload.resolve()
-                }
-            }
-        }
-        return nil
+        guard let matched = ClipboardMIME.match(entries.lazy.map(\.mime), mime) else { return nil }
+        return entries.first(where: { $0.mime == matched })?.payload.resolve()
     }
 
     /// Plain UTF-8 text if any plain text form is present (`resolve_text`).
-    internal func resolveText() -> String? {
+    public func resolveText() -> String? {
         resolve(ClipboardMIME.textUTF8).flatMap { String(data: $0, encoding: .utf8) }
     }
 
@@ -394,14 +416,18 @@ public struct ClipboardOffer: Sendable, Equatable, CustomStringConvertible, Cust
 
     /// A `ClipboardContent` projection of this offer for platforms and memory clipboards that
     /// inspect standard forms beside custom MIME types (`to_content`).
-    internal func toContent() -> ClipboardContent {
-        var content = ClipboardContent(resolveText() ?? "")
+    public func toContent() -> ClipboardContent {
+        let text = resolveText()
+        var content = ClipboardContent(text ?? "")
         if let html = resolve(ClipboardMIME.html).flatMap({ String(data: $0, encoding: .utf8) }) { content.html = html }
         if let rtf = resolve(ClipboardMIME.rtf).flatMap({ String(data: $0, encoding: .utf8) }) { content.rtf = rtf }
         if let png = resolve(ClipboardMIME.png).flatMap(ClipboardImage.fromPNG) { content.image = png }
         if let uris = resolve(ClipboardMIME.uriList) {
             let files = ClipboardMIME.parseURIList(uris)
             if !files.isEmpty { content.files = files }
+            if let url = ClipboardURIList.parseFirstURL(uris) {
+                content = content.addingURL(url, title: urlTitle, textFallback: false)
+            }
         }
         for entry in entries {
             let standard = ClipboardMIME.isPlainText(entry.mime) || entry.mime == ClipboardMIME.html
@@ -411,6 +437,7 @@ public struct ClipboardOffer: Sendable, Equatable, CustomStringConvertible, Cust
             }
         }
         content.offeredTypes = formats
+        content.offeredOnly = text == nil && !content.isRich && !entries.isEmpty
         return content
     }
 
@@ -418,7 +445,7 @@ public struct ClipboardOffer: Sendable, Equatable, CustomStringConvertible, Cust
     public static func == (a: ClipboardOffer, b: ClipboardOffer) -> Bool {
         a.entries.count == b.entries.count
             && zip(a.entries, b.entries).allSatisfy { $0.mime == $1.mime && $0.payload == $1.payload }
-            && a.lostNotice === b.lostNotice
+            && a.lostNotice === b.lostNotice && a.urlTitle == b.urlTitle
     }
 
     public var description: String { "ClipboardOffer(formats: \(formats), hasOnLost: \(lostNotice != nil))" }

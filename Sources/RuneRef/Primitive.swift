@@ -26,7 +26,7 @@ public struct Primitive: Sendable, Equatable {
     public var radii: SIMD4<Float>
     /// Primary color `[r, g, b, a]` (straight alpha).
     public var fill: SIMD4<Float>
-    /// Secondary color, or the full source texel bounds for a cropped image.
+    /// Secondary color, source texel edges for a crop, or a wrapped image's tile rectangle.
     public var border: SIMD4<Float>
     /// `[param0, kind, param1, param2]`.
     public var params: SIMD4<Float>
@@ -196,6 +196,8 @@ public struct Primitive: Sendable, Equatable {
         )
     }
 
+    /// For wrap modes 2, 3 and 4, sourceTexelBounds is a tile [x, y, w, h]
+    /// in device pixels. Otherwise it is the image's uncropped texel edges.
     public static func image(
         rect: SIMD4<Float>,
         radii: SIMD4<Float> = .zero,
@@ -204,14 +206,16 @@ public struct Primitive: Sendable, Equatable {
         clip: SIMD4<Float>,
         turn: Float = 0,
         sourceTexelBounds: SIMD4<Float> = .zero,
-        page: Int = 0
+        page: Int = 0,
+        flags: UInt32 = 0,
+        wrap: Float = 0
     ) -> Primitive {
         Primitive(
             rect: rect,
             radii: radii,
             fill: tint,
             border: sourceTexelBounds,
-            params: SIMD4<Float>(Float(page), Float(PrimitiveKind.image.rawValue), 0, 0),
+            params: SIMD4<Float>(Float(page), Float(PrimitiveKind.image.rawValue), Float(flags), wrap),
             uv: uv,
             clip: clip,
             turn: turn
@@ -303,6 +307,21 @@ public struct Primitive: Sendable, Equatable {
         )
     }
 
+    /// One span of a multi-stop fill. Stop colors are premultiplied. The two
+    /// position lanes match KIND_RADIAL: adding two gates that end of a span.
+    /// A negative third parameter distinguishes these local, premultiplied
+    /// spans from the original two-color radial primitive in saved scenes.
+    public static func multiGradientStop(
+        rect: SIMD4<Float>, radii: SIMD4<Float>, startColor: SIMD4<Float>, endColor: SIMD4<Float>,
+        positions: SIMD2<Float>, uv: SIMD4<Float>, clip: SIMD4<Float>, turn: Float = 0
+    ) -> Primitive {
+        Primitive(
+            rect: rect, radii: radii, fill: startColor, border: endColor,
+            params: SIMD4(positions.x, Float(PrimitiveKind.multiGradient.rawValue), -1, positions.y),
+            uv: uv, clip: clip, turn: turn
+        )
+    }
+
     public static func radialGradient(
         rect: SIMD4<Float>,
         radii: SIMD4<Float> = .zero,
@@ -366,16 +385,91 @@ public struct Primitive: Sendable, Equatable {
     }
 }
 
+/// An immutable page recipe can be uploaded directly by a capable renderer.
+/// Its dense plane is only needed for software rendering or readback.
+package protocol AtlasByteSource: AnyObject, Sendable {
+    var byteCount: Int { get }
+    func makeTexels() -> [UInt8]
+}
+
+package typealias R8AtlasSource = AtlasByteSource
+
+private final class DeferredAtlasBytes: @unchecked Sendable {
+    let source: any AtlasByteSource
+    private let lock = NSLock()
+    private var cache: [UInt8]?
+
+    init(_ source: any AtlasByteSource) { self.source = source }
+
+    func texels() -> [UInt8] {
+        lock.withLock {
+            if let cache { return cache }
+            let result = source.makeTexels()
+            precondition(result.count == source.byteCount)
+            cache = result
+            return result
+        }
+    }
+
+    var cachedBytes: Int? { lock.withLock { cache?.count } }
+}
+
 /// Single-channel R8 coverage atlas for glyphs and vector icons.
 public struct R8Atlas: Sendable, Equatable {
     public var width: Int
     public var height: Int
-    public var texels: [UInt8]
+    private var bytes: [UInt8]
+    private var deferred: DeferredAtlasBytes?
+
+    public var texels: [UInt8] {
+        _read {
+            if let deferred { yield deferred.texels() }
+            else { yield bytes }
+        }
+        set {
+            deferred = nil
+            bytes = newValue
+        }
+        _modify {
+            if let deferred {
+                bytes = deferred.texels()
+                self.deferred = nil
+            }
+            yield &bytes
+        }
+    }
 
     public init(width: Int = 1, height: Int = 1, texels: [UInt8]? = nil) {
         self.width = max(1, width)
         self.height = max(1, height)
-        self.texels = texels ?? Array(repeating: 0, count: self.width * self.height)
+        self.bytes = texels ?? Array(repeating: 0, count: self.width * self.height)
+    }
+
+    package init(width: Int, height: Int, source: any R8AtlasSource) {
+        precondition(width > 0 && height > 0 && width * height == source.byteCount)
+        self.width = width
+        self.height = height
+        bytes = []
+        deferred = DeferredAtlasBytes(source)
+    }
+
+    package var deferredSource: (any R8AtlasSource)? { deferred?.source }
+    package var texelCount: Int { deferred?.source.byteCount ?? bytes.count }
+    package var materializedByteCount: Int? {
+        if let deferred { return deferred.cachedBytes }
+        return bytes.count
+    }
+
+    /// Resolve once before entering a per-pixel software sampling loop.
+    package func materialized() -> R8Atlas {
+        guard let deferred else { return self }
+        return R8Atlas(width: width, height: height, texels: deferred.texels())
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.width == rhs.width && lhs.height == rhs.height else { return false }
+        if let source = lhs.deferred, source === rhs.deferred { return true }
+        return lhs.texels == rhs.texels
     }
 }
 
@@ -383,12 +477,58 @@ public struct R8Atlas: Sendable, Equatable {
 public struct RGBA8Atlas: Sendable, Equatable {
     public var width: Int
     public var height: Int
-    public var texels: [UInt8]
+    private var bytes: [UInt8]
+    private var deferred: DeferredAtlasBytes?
+
+    public var texels: [UInt8] {
+        _read {
+            if let deferred { yield deferred.texels() }
+            else { yield bytes }
+        }
+        set {
+            deferred = nil
+            bytes = newValue
+        }
+        _modify {
+            if let deferred {
+                bytes = deferred.texels()
+                self.deferred = nil
+            }
+            yield &bytes
+        }
+    }
 
     public init(width: Int = 1, height: Int = 1, texels: [UInt8]? = nil) {
         self.width = max(1, width)
         self.height = max(1, height)
-        self.texels = texels ?? Array(repeating: 0, count: self.width * self.height * 4)
+        self.bytes = texels ?? Array(repeating: 0, count: self.width * self.height * 4)
+    }
+
+    package init(width: Int, height: Int, source: any AtlasByteSource) {
+        precondition(width > 0 && height > 0 && width * height * 4 == source.byteCount)
+        self.width = width
+        self.height = height
+        bytes = []
+        deferred = DeferredAtlasBytes(source)
+    }
+
+    package var deferredSource: (any AtlasByteSource)? { deferred?.source }
+    package var texelCount: Int { deferred?.source.byteCount ?? bytes.count }
+    package var materializedByteCount: Int? {
+        if let deferred { return deferred.cachedBytes }
+        return bytes.count
+    }
+
+    /// Resolve once before entering a per-pixel software sampling loop.
+    package func materialized() -> RGBA8Atlas {
+        guard let deferred else { return self }
+        return RGBA8Atlas(width: width, height: height, texels: deferred.texels())
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.width == rhs.width && lhs.height == rhs.height else { return false }
+        if let source = lhs.deferred, source === rhs.deferred { return true }
+        return lhs.texels == rhs.texels
     }
 }
 
@@ -449,9 +589,9 @@ public struct RefScene: Sendable, Equatable {
 
     public func glyphAtlas(forPage page: Int) -> R8Atlas {
         guard !glyphPages.isEmpty else { return glyphs }
-        if glyphPages.indices.contains(page), !glyphPages[page].texels.isEmpty { return glyphPages[page] }
+        if glyphPages.indices.contains(page), glyphPages[page].texelCount != 0 { return glyphPages[page] }
         // An unavailable mask page binds the base glyph atlas, including inside isolated layers.
-        return glyphPages[0].texels.isEmpty ? Self.transparentGlyph : glyphPages[0]
+        return glyphPages[0].texelCount == 0 ? Self.transparentGlyph : glyphPages[0]
     }
 
     public var images: RGBA8Atlas
@@ -461,7 +601,7 @@ public struct RefScene: Sendable, Equatable {
 
     public func imageAtlas(forPage page: Int) -> RGBA8Atlas {
         guard !imagePages.isEmpty else { return page == 0 ? images : Self.transparentImage }
-        guard imagePages.indices.contains(page), !imagePages[page].texels.isEmpty else { return Self.transparentImage }
+        guard imagePages.indices.contains(page), imagePages[page].texelCount != 0 else { return Self.transparentImage }
         return imagePages[page]
     }
     public var primitives: [Primitive]
@@ -502,19 +642,19 @@ public struct RefScene: Sendable, Equatable {
         }
         for atlas in glyphPages.isEmpty ? [glyphs] : glyphPages {
             try validateDimensions(atlas.width, atlas.height)
-            if !glyphPages.isEmpty && atlas.texels.isEmpty { continue }
+            if !glyphPages.isEmpty && atlas.texelCount == 0 { continue }
             let expected = atlas.width * atlas.height
-            guard atlas.texels.count == expected else {
-                throw .invalidGlyphAtlasSize(expected: expected, actual: atlas.texels.count)
+            guard atlas.texelCount == expected else {
+                throw .invalidGlyphAtlasSize(expected: expected, actual: atlas.texelCount)
             }
         }
         let atlases = imagePages.isEmpty ? [images] : imagePages
         for atlas in atlases {
             try validateDimensions(atlas.width, atlas.height)
-            if !imagePages.isEmpty && atlas.texels.isEmpty { continue }
+            if !imagePages.isEmpty && atlas.texelCount == 0 { continue }
             let expected = atlas.width * atlas.height * 4
-            guard atlas.texels.count == expected else {
-                throw .invalidImageAtlasSize(expected: expected, actual: atlas.texels.count)
+            guard atlas.texelCount == expected else {
+                throw .invalidImageAtlasSize(expected: expected, actual: atlas.texelCount)
             }
         }
         var depth = 0

@@ -3,6 +3,7 @@ import Rune
 
 // MARK: - Top-Level Mermaid Parsing & Rendering API
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 enum ParsedDiagram {
     case flowchart(FlowchartDiagram)
     case sequence(SequenceDiagram)
@@ -83,6 +84,8 @@ struct ParsedMermaid {
     var diagram: ParsedDiagram
 }
 
+#endif
+
 enum MermaidParser {
     private static let supportedKinds: Set<String> = [
         "graph", "flowchart",
@@ -117,6 +120,56 @@ enum MermaidParser {
         supportedKinds.contains(kind)
     }
 
+    /// Read only the header, even for a long streamed diagram. The web host
+    /// can reject unknown kinds without loading the optional parser.
+    private static func headerToken(_ source: String) -> Substring? {
+        var scanning = source[...]
+        var directive = false
+        var first = true
+        var frontMatter = false
+        while !scanning.isEmpty {
+            let end = scanning.firstIndex { $0 == "\n" || $0 == "\r" || $0 == "\r\n" } ?? scanning.endIndex
+            var line = scanning[..<end].drop(while: \.isWhitespace)
+            scanning = scanning[end...].dropFirst()
+            if directive || line.hasPrefix("%%{") {
+                guard let close = line.range(of: "}%%") else {
+                    directive = true
+                    continue
+                }
+                line = line[close.upperBound...].drop(while: \.isWhitespace)
+                directive = false
+            }
+            if line.isEmpty || line.hasPrefix("%%") { continue }
+            if first || frontMatter {
+                first = false
+                if line.hasPrefix("---") && line.dropFirst(3).allSatisfy(\.isWhitespace) {
+                    frontMatter.toggle()
+                    continue
+                }
+                if frontMatter { continue }
+            }
+            return line.prefix { !$0.isWhitespace && $0 != ";" }
+        }
+        return nil
+    }
+
+    static func headerError(_ source: String) -> MermaidError? {
+        guard let header = headerToken(source) else { return .empty }
+        let kind = String(header)
+        return isSupportedKind(kind) ? nil : .unsupportedDiagram(header: kind)
+    }
+
+    /// The Swift parser has always accepted classDiagram-v2. Preserve that
+    /// alias when using the upstream parser without changing label text,
+    /// source byte counts or line numbers.
+    static func guestSource(_ source: String) -> String {
+        guard let header = headerToken(source), header == "classDiagram-v2" else { return source }
+        var guest = source
+        guest.replaceSubrange(header.startIndex..<header.endIndex, with: "classDiagram   ")
+        return guest
+    }
+
+    #if !os(WASI) || !RUNE_BROWSER_ASSETS
     /// `source`'s front-matter title, and its lines with their 1-based line numbers and indents,
     /// without comments, directives and front matter (`rune_mermaid::cleaned`).
     static func cleaned(_ source: String) -> (frontTitle: String?, lines: [SourceLine]) {
@@ -268,26 +321,46 @@ enum MermaidParser {
             return .failure(fail.intoError(diagram: kind))
         }
     }
+    #endif
 }
 
 /// Whether `source` parses as a supported diagram under the default item limit (400)
 /// (`rune_mermaid::supported`).
 public func supportedMermaid(_ source: String) -> Bool {
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    MermaidParser.headerError(source) == nil && MermaidBrowser.supported(source, maxItems: MermaidLimits.maxItems)
+    #else
     MermaidParser.parseWith(source, maxItems: MermaidLimits.maxItems) != nil
+    #endif
 }
 
 /// Whether `source` parses as a supported diagram under `style`'s settings (such as
 /// `MermaidTheme.maxItems`) (`rune_mermaid::supported_with`).
 public func supportedWith(_ source: String, style: MermaidTheme) -> Bool {
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    MermaidParser.headerError(source) == nil && MermaidBrowser.supported(source, maxItems: style.maxItems)
+    #else
     MermaidParser.parseWith(source, maxItems: style.maxItems) != nil
+    #endif
 }
 
 /// Whether `source`, the complete lines of a diagram still arriving, may draw once more arrive.
 public func mayDrawMermaid(_ source: String) -> Bool {
-    let (_, lines) = MermaidParser.cleaned(source)
-    guard let header = lines.first else { return true }
-    let (headWord, _) = MermaidParser.splitHeader(header.text)
-    return MermaidParser.isSupportedKind(headWord)
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    if MermaidBrowser.isFailed { return false }
+    #endif
+    if case .unsupportedDiagram = MermaidParser.headerError(source) { return false }
+    return true
+}
+
+/// Whether this prefix can grow into a diagram, even if the header has not arrived yet.
+public func mayDraw(_ source: String) -> Bool {
+    mayDrawMermaid(source)
+}
+
+/// Whether the complete diagram parses under the default item limit.
+public func supported(_ source: String) -> Bool {
+    supportedMermaid(source)
 }
 
 /// Whether `source` parses cleanly as a supported Mermaid diagram.
@@ -362,6 +435,26 @@ public func tryRenderWithHover<State>(
     return MermaidScenes.built(source, theme: style, hover: pair, prev: nil).result.map { shared in
         shared.scene.el(paint: style, streaming: false)
     }
+}
+
+/// Render a growing diagram, keeping the existing layout stable as lines arrive.
+public func renderStreaming<State>(
+    _ source: String,
+    style: MermaidTheme,
+    hover: MermaidHover,
+    color: Color
+) -> El<State>? {
+    renderMermaidStreaming(source, theme: style, hover: (hover, color))
+}
+
+/// Settle the final streamed diagram into the same layout as a complete diagram.
+public func renderStreamed<State>(
+    _ source: String,
+    style: MermaidTheme,
+    hover: MermaidHover,
+    color: Color
+) -> El<State>? {
+    renderMermaidStreamed(source, theme: style, hover: (hover, color))
 }
 
 /// Render a Mermaid diagram while streaming in (`steady` layout holding).
@@ -455,9 +548,13 @@ public func tryRenderSvg(
     _ source: String,
     style: MermaidTheme = .neutral(dark: false)
 ) -> Result<String, MermaidError> {
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    MermaidBrowser.svg(source, style: style, framed: true)
+    #else
     MermaidScenes.built(source, theme: style, hover: nil, prev: nil).result.map { shared in
         MermaidSVG.render(shared.scene, paint: style, framed: true)
     }
+    #endif
 }
 
 /// Like ``renderSvg(_:style:)``, emitting only the title and fitted diagram without the card frame
@@ -475,11 +572,16 @@ public func tryRenderSvgBare(
     _ source: String,
     style: MermaidTheme = .neutral(dark: false)
 ) -> Result<String, MermaidError> {
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    MermaidBrowser.svg(source, style: style, framed: false)
+    #else
     MermaidScenes.built(source, theme: style, hover: nil, prev: nil).result.map { shared in
         MermaidSVG.render(shared.scene, paint: style, framed: false)
     }
+    #endif
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 func tryRenderScene(
     _ source: String,
     theme: MermaidTheme,
@@ -542,3 +644,4 @@ func renderScene(
         return C4Parser.draw(d, paint: theme, hover: hover)
     }
 }
+#endif

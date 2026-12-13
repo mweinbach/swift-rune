@@ -325,7 +325,15 @@ public final class RollingTextStore: @unchecked Sendable {
     }
 
     /// The label memory `RollingText.build()` plans against (`rolling_text/memory.rs`).
-    public let labels: RollingTextLabels
+    /// A shared builder can be created outside a window. Resolve the
+    /// window's ledger when planning, so same-key counters stay independent.
+    /// Explicit stores remain shareable for callers managing their own scope.
+    public var labels: RollingTextLabels {
+        if self === Self.shared { return runtimeSlot { RollingTextLabels() }.value }
+        return localLabels
+    }
+
+    private let localLabels: RollingTextLabels
 
     private let lock = NSLock()
     private let maxLabels: Int
@@ -338,7 +346,7 @@ public final class RollingTextStore: @unchecked Sendable {
     public init(maxLabels: Int = RollingTextLimits.maxLabels, maxBytes: Int = RollingTextLimits.maxBytes) {
         self.maxLabels = max(1, maxLabels)
         self.maxBytes = max(64, maxBytes)
-        self.labels = RollingTextLabels(maxLabels: maxLabels, maxBytes: maxBytes)
+        self.localLabels = RollingTextLabels(maxLabels: maxLabels, maxBytes: maxBytes)
     }
 
     public var count: Int {
@@ -743,12 +751,13 @@ struct RollingTextLook<State> {
             .wFull()
             .h(h)
             .frameMotion(Anim<Float>.instant)
+            .pixelSnapOffset(false)
             .offset(0, -Float(w.target - w.base) * h + dy)
             .offsetMotion(roll)
             .transition(.identity)
         for p in lo...hi {
             r = r.child(
-                text(String(RollingTextWheel.face(p)))
+                text(RollingTextWheel.faceString(p))
                     .key("\(k).\(p)")
                     .font(font)
                     .color(color)
@@ -800,26 +809,31 @@ struct RollingTextLook<State> {
                     Anim<Float>.instant
                 )
                 .enterDelay(c.delay)
+        } else {
+            riseEl = riseEl.transition(.identity)
         }
         let enter: Transition = c.enters ? slide(c).combined(with: .opacity) : .identity
         // Rune lets a child under an entering parent ride its entrance, so the rise sits under a
         // spacer that is simply there.
         let spacer: El<State> = el().key("\(key).s").h(h).transition(.identity).child(riseEl)
-        return lead(
-            el()
-                .key(key)
-                .h(h)
-                .a11yHidden()
-                .px(side)
-                .ml(-side)
-                .mr(-side)
-                .clipFadeLinear(left: 0, top: fade, right: 0, bottom: fade)
-                .transition(
-                    Transition.asymmetric(insertion: enter, removal: .opacity)
-                        .springs(SpringPair(enter: spring, exit: RollingTextWheel.spring(d * 0.65)))
-                )
-                .child(spacer)
-        )
+        var slot: El<State> = el()
+            .key(key)
+            .h(h)
+            .a11yHidden()
+            .px(side)
+            .ml(-side)
+            .mr(-side)
+            .transition(
+                Transition.asymmetric(insertion: enter, removal: .opacity)
+                    .springs(SpringPair(enter: spring, exit: RollingTextWheel.spring(d * 0.65)))
+            )
+            .child(spacer)
+        if !reduced && fade > 0 {
+            slot = slot.clipFadeLinear(left: 0, top: fade, right: 0, bottom: fade).clipFadeWhileMoving()
+        } else {
+            slot = slot.clipSoft(0)
+        }
+        return lead(slot)
     }
 
     /// A sign, currency, separator, decimal point or prose glyph: it slides and crossfades over

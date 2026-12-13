@@ -409,11 +409,11 @@ struct Sync3355KitHeadlessTests {
         #expect(list["role"] as? String == "listbox")
         #expect(list["orientation"] as? String == "vertical")
         #expect(hasState(list, "multiselectable"))
-        #expect(list["activeDescendant"] as? String == "fruits-item-0")
-        #expect(findA11y(tree, "fruits-item-0")?["role"] as? String == "option")
-        #expect(hasState(try #require(findA11y(tree, "fruits-item-1")), "disabled"))
+        #expect(list["activeDescendant"] as? String == "fruits-item-apple")
+        #expect(findA11y(tree, "fruits-item-apple")?["role"] as? String == "option")
+        #expect(hasState(try #require(findA11y(tree, "fruits-item-apricot")), "disabled"))
 
-        focus(rt, clock, "fruits-item-0")
+        focus(rt, clock, "fruits-item-apple")
 
         // ArrowDown from 0 skips disabled 1 -> 2 ("Banana").
         pressKey(rt, clock, .arrowDown)
@@ -468,8 +468,7 @@ struct Sync3355KitHeadlessTests {
         #expect(tab0["role"] as? String == "tab")
         #expect(hasState(tab0, "selected"))
         #expect(tab0["controls"] as? [String] == ["settings-panel-0"])
-        // TODO(core API): upstream reads "tab-panel"; Swift `ElementRole` has no `tabPanel` case yet.
-        #expect(findA11y(tree, "settings-panel-0") != nil)
+        #expect(findA11y(tree, "settings-panel-0")?["role"] as? String == "tabpanel")
 
         focus(autoRt, clock, "settings-tab-0")
         pressKey(autoRt, clock, .arrowRight)
@@ -606,10 +605,10 @@ struct Sync3355KitHeadlessTests {
 
         let tree = try a11yTree(rt)
         #expect(findA11y(tree, "act-content")?["role"] as? String == "menu")
-        #expect(findA11y(tree, "act-content-item-0")?["role"] as? String == "menuitem")
+        #expect(findA11y(tree, "act-content-item-edit")?["role"] as? String == "menuitem")
 
         // Focus the first item; Down skips disabled "delete" -> "share"; Enter chooses & closes.
-        focus(rt, clock, "act-content-item-0")
+        focus(rt, clock, "act-content-item-edit")
         pressKey(rt, clock, .arrowDown)
         pressKey(rt, clock, .enter)
         #expect(rt.state.chosen == "share")

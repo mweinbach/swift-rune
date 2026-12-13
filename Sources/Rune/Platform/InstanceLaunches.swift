@@ -21,6 +21,9 @@ final class InstanceLaunches: @unchecked Sendable {
     private let restart: @Sendable (InstanceHandoff) -> Void
     private var pending = [Launch]()
     private var exited = false
+    // A compositor token has a lifetime independent of the launch receipt. A
+    // URL hook may open a new window after the receiving window has served it.
+    private var handedToken: (at: TimeInterval, value: String)?
     #if os(Windows) || os(Linux)
     private let waiting = Atomic(false)
     #endif
@@ -28,7 +31,7 @@ final class InstanceLaunches: @unchecked Sendable {
     init(now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          quitting: @escaping @Sendable () -> Bool = { QuitLifecycle.isQuitting },
          restartHandoff: @escaping @Sendable (InstanceHandoff) -> Void = {
-             RelaunchController.spawnHanded(arguments: $0.lossyArguments, cwd: $0.cwd?.lossyString, token: $0.token)
+             RelaunchController.spawnHanded($0)
          }) {
         self.now = now
         self.quitting = quitting
@@ -55,6 +58,25 @@ final class InstanceLaunches: @unchecked Sendable {
         lock.withLock { exited = false }
     }
 
+    func keepToken(_ token: String?) {
+        guard let token, !token.isEmpty else { return }
+        lock.withLock { handedToken = (now(), token) }
+    }
+
+    private var unexpiredToken: String? {
+        guard let handedToken, now() < handedToken.at + 20 else { return nil }
+        return handedToken.value
+    }
+
+    var tokenWaiting: Bool { lock.withLock { unexpiredToken != nil } }
+
+    func takeToken() -> String? {
+        lock.withLock {
+            defer { handedToken = nil }
+            return unexpiredToken
+        }
+    }
+
     func receive(_ arguments: [String], deliver: ([String]) -> Bool) {
         receive(InstanceHandoff(args: arguments.map { OSString($0) })) { deliver($0.lossyArguments) }
     }
@@ -66,6 +88,7 @@ final class InstanceLaunches: @unchecked Sendable {
             if let oldest = pending.first, time - oldest.at >= 5 {
                 pending.removeAll { time - $0.at >= 5 }
             }
+            if let token = handoff.token, !token.isEmpty { handedToken = (time, token) }
             pending.append(Launch(at: time, handoff: handoff))
             #if os(Windows) || os(Linux)
             waiting.store(true, ordering: .releasing)

@@ -1,10 +1,45 @@
-import { documentTag, installDocumentSelectionStyle, applyDocumentNode, finishDocumentNode, applyScrollX, safeHref }
+import { activeElementIn } from './rune-web-focus.mjs';
+import { documentTag, isDocumentText, installDocumentSelectionStyle, applyDocumentNode, finishDocumentNode, applyScrollX, cssEscape, safeHref }
     from './rune-web-document-nodes.mjs';
+
+// Keep at most one current attempt. A canceled idle callback can still arrive
+// after a timer has already won or after the user has demanded a synchronous pull.
+export function accessibilitySchedule(flush, clock = globalThis) {
+    const idleTimeout = 250;
+    let pending = null;
+    function cancel() {
+        const task = pending;
+        pending = null;
+        if (!task) return;
+        if (task.timer != null) clock.clearTimeout(task.timer);
+        if (task.idle != null) clock.cancelIdleCallback?.(task.idle);
+    }
+    function update(command) {
+        if (command === -4 || (command === -2 && pending?.kind === -2)) return;
+        cancel();
+        if (command !== -2 && command !== -1 && !(command < -4)) return;
+        const task = pending = {kind: command};
+        function run() {
+            if (pending !== task) return;
+            cancel();
+            flush();
+        }
+        if (command === -2 && clock.requestIdleCallback) {
+            // Allow Blink to reach an idle period even under sustained WebGL work.
+            task.timer = clock.setTimeout(run, idleTimeout + 50);
+            task.idle = clock.requestIdleCallback(run, {timeout: idleTimeout});
+        } else {
+            const delay = command === -2 ? idleTimeout : command === -1 ? 150 : -command - 4;
+            task.timer = clock.setTimeout(run, delay);
+        }
+    }
+    return {cancel, update};
+}
 
 // The canvas owns pointer input. Its transparent sibling exposes Rune's controls in their
 // actual positions to keyboard users, screen readers, and touch exploration.
 const roles = {
-    'scroll-view': 'group',
+    'scroll-view': 'group', window: 'group', canvas: 'img', 'list-marker': 'presentation',
     icon: 'img', splitter: 'separator', 'menu-item-check-box': 'menuitemcheckbox', 'menu-item-radio': 'menuitemradio',
     'progress-bar': 'progressbar', 'radio-group': 'radiogroup', 'tab-list': 'tablist', 'scroll-bar': 'scrollbar',
     'alert-dialog': 'alertdialog'
@@ -77,6 +112,16 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
     const testIdAttr = safeTestIdAttr(options.testIdAttribute);
     const automation = resolveAutomation(options.automation);
     const doc = canvas.ownerDocument;
+    const languageOwner = options.embedded || options.clickThroughEmpty ? null : doc.documentElement;
+    const originalLanguage = languageOwner?.getAttribute('lang');
+    let languageFallback = originalLanguage;
+    let languageSet = false;
+    if (languageOwner && !originalLanguage?.trim()) {
+        const hint = String(doc.defaultView?.navigator?.language ?? '').trim();
+        languageFallback = /^[a-z]{2,8}(-[a-z0-9]{1,8})*$/i.test(hint) ? hint : 'en';
+        attribute(languageOwner, 'lang', languageFallback);
+        languageSet = true;
+    }
     const root = doc.createElement('div');
     root.setAttribute('data-rune-a11y', '');
     root.style.cssText = 'position:absolute;opacity:0;pointer-events:none;overflow:hidden;transform-origin:top left;contain:layout style';
@@ -87,8 +132,38 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         root.style.color = 'transparent';
     }
     canvas.after(root);
-    const live = doc.createElement('div');
-    root.append(live);
+    // Independent live regions prevent a progress update from replacing an urgent alert.
+    const liveRegions = new Map();
+    function announce({ live, text }) {
+        if (!text?.trim() || live === 'off') return;
+        const priority = live === 'assertive' ? 'assertive' : 'polite';
+        let region = liveRegions.get(priority);
+        if (!region) {
+            const node = doc.createElement('div');
+            node.setAttribute('aria-live', priority);
+            node.setAttribute('aria-atomic', 'true');
+            node.setAttribute('aria-relevant', 'additions text');
+            node.setAttribute('role', priority === 'assertive' ? 'alert' : 'status');
+            node.style.cssText = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';
+            root.append(node);
+            region = { node, pending: [], frame: null };
+            liveRegions.set(priority, region);
+        }
+        if (region.pending.length === 8) region.pending.shift();
+        region.pending.push(text);
+        if (region.frame !== null) return;
+        function speak() {
+            if (!region.pending.length || listeners.signal.aborted) {
+                region.frame = null;
+                return;
+            }
+            const value = region.pending.shift();
+            region.node.textContent = '';
+            region.node.textContent = value;
+            region.frame = doc.defaultView.requestAnimationFrame(speak);
+        }
+        speak();
+    }
     const slots = new Map();
     const recordsByKey = new Map();
     const relations = new Set();
@@ -104,6 +179,54 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
     let editor;
     let editorPath;
     let syncingFocus = false;
+    let mirrorSelection;
+
+    // Find a UTF-16 offset in a run, including split inline links. Native
+    // edit controls and selections outside our mirror keep their own state.
+    function textPoint(record, offset) {
+        if (!record || !Number.isInteger(offset) || offset < 0 || isSecureNode(record.node)) return null;
+        const walker = doc.createTreeWalker(record.box, 4); // SHOW_TEXT
+        let last;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (offset <= node.length) return [node, offset];
+            offset -= node.length;
+            last = node;
+        }
+        return last ? [last, last.length] : [record.box, 0];
+    }
+
+    function syncDocumentSelection(focused, ownsFocus) {
+        const selection = doc.getSelection?.();
+        if (!selection || editor) {
+            mirrorSelection = undefined;
+            return;
+        }
+        const node = focused?.node;
+        const paths = node?.selectionPaths;
+        const indices = node?.selectionUTF16;
+        if (ownsFocus && paths?.length === 2 && indices?.length === 2 && !isSecureNode(node)) {
+            const a = textPoint(slots.get(paths[0]), indices[0]);
+            const f = textPoint(slots.get(paths[1]), indices[1]);
+            if (a && f) {
+                if (selection.anchorNode !== a[0] || selection.anchorOffset !== a[1] ||
+                    selection.focusNode !== f[0] || selection.focusOffset !== f[1]) {
+                    if (selection.setBaseAndExtent) selection.setBaseAndExtent(...a, ...f);
+                    else {
+                        selection.collapse(...a);
+                        selection.extend(...f);
+                    }
+                }
+                mirrorSelection = [a, f];
+                return;
+            }
+        }
+        if (mirrorSelection) {
+            const [a, f] = mirrorSelection;
+            if (selection.anchorNode === a[0] && selection.anchorOffset === a[1] &&
+                selection.focusNode === f[0] && selection.focusOffset === f[1]) selection.removeAllRanges();
+            mirrorSelection = undefined;
+        }
+    }
 
     function place() {
         if (!viewport || viewport[0] <= 0 || viewport[1] <= 0) return;
@@ -128,7 +251,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         box.style.cssText = 'box-sizing:border-box;position:absolute;pointer-events:none;margin:0;padding:0;border:0';
         if (box.localName === 'button') box.type = 'button';
         if (box.localName === 'li') box.style.listStyle = 'none';
-        const text = node.role === 'text' ? doc.createTextNode('') : null;
+        const text = isDocumentText(node) ? doc.createTextNode('') : null;
         if (text) box.append(text);
         let control = box;
         if (field || range) {
@@ -173,6 +296,9 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         if (secure) {
             // Strip combobox role from secure fields (#2304).
             if (control.getAttribute('role') === 'combobox') control.removeAttribute('role');
+        } else if (role === 'description-list' || role === 'term' || role === 'definition') {
+            // Native dl, dt and dd already have description-list semantics.
+            attribute(control, 'role', null);
         } else if ((!field || role === 'combobox') && role !== 'text') {
             attribute(control, 'role', record.layoutGroup && !relatedTargets.has(record) ? 'presentation' : role);
         }
@@ -182,7 +308,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
             box.removeAttribute('start');
         }
         if (control.localName === 'button') control.disabled = states.has('disabled');
-        if (role === 'text') {
+        if (isDocumentText(node)) {
             const name = Array.isArray(node.runs) ? '' : node.name ?? '';
             if (!record.inlineFlow && (!page || node.documentText == null) && record.text.data !== name) record.text.data = name;
             applyRuns(record, node);
@@ -193,7 +319,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         attribute(box, 'dir', node.dir || (node.rtl === true ? 'rtl' : node.rtl === false ? 'ltr' : null));
         attribute(box, 'lang', node.lang || null);
         // Inline link help and node description mirror as aria-description (#1739).
-        attribute(control, 'aria-description', node.description ?? node.help ?? null);
+        attribute(control, 'aria-description', node.description ?? node.help ?? node.caretText ?? null);
         attribute(control, 'aria-roledescription', node.roleDescription ?? null);
         attribute(control, 'aria-keyshortcuts', node.shortcut ?? null);
         attribute(control, 'aria-placeholder', node.placeholder ?? null);
@@ -204,18 +330,20 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         attribute(control, 'aria-busy', (node.busy || states.has('busy')) ? 'true' : null);
         attribute(control, 'aria-sort', node.sort ?? null);
         attribute(control, 'aria-current', node.current ?? null);
-        attribute(control, 'aria-orientation', node.orientation ?? null);
+        attribute(control, 'aria-orientation', secure ? null : node.orientation ?? null);
         attribute(control, 'aria-multiselectable', (node.multiselectable || states.has('multiselectable')) ? 'true' : null);
         attribute(control, 'aria-required', (node.required || states.has('required')) ? 'true' : null);
-        attribute(control, 'aria-multiline', (node.role === 'multiline-text-input' || node.multiline) ? 'true' : null);
+        attribute(control, 'aria-multiline', !secure && (node.role === 'multiline-text-input' || node.multiline) ? 'true' : null);
         attribute(control, 'aria-level', node.level ?? (role === 'heading' ? 2 : null));
         attribute(control, 'aria-posinset', node.position ?? null);
         // A known position without a total (virtual rows, upstream 42b15002b) is `aria-setsize="-1"`.
         attribute(control, 'aria-setsize', node.setSize ?? (node.position != null ? -1 : null));
         attribute(control, 'aria-rowcount', node.rowCount ?? null);
-        attribute(control, 'aria-colcount', node.colCount ?? null);
+        attribute(control, 'aria-colcount', node.columnCount ?? node.colCount ?? null);
         attribute(control, 'aria-rowindex', node.rowIndex ?? null);
-        attribute(control, 'aria-colindex', node.colIndex ?? null);
+        attribute(control, 'aria-colindex', node.columnIndex ?? node.colIndex ?? null);
+        attribute(control, 'aria-rowspan', node.rowSpan ?? null);
+        attribute(control, 'aria-colspan', node.columnSpan ?? node.colSpan ?? null);
         attribute(control, 'aria-live', node.live ?? (states.has('live-polite') ? 'polite' : states.has('live-assertive') ? 'assertive' : null));
         if (secure) {
             // Strip combobox/popup/autocomplete/activedescendant/controls metadata from secure inputs (#2304).
@@ -226,7 +354,6 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
             attribute(control, 'aria-haspopup', node.hasPopup ?? null);
             attribute(control, 'aria-autocomplete', node.autoComplete ?? null);
             attribute(control, 'aria-expanded', states.has('expanded') ? true : states.has('collapsed') ? false : (node.expanded != null ? Boolean(node.expanded) : null));
-            attribute(control, 'aria-owns', node.owns ?? null);
         }
         const selectable = role === 'tab' || role === 'option' || states.has('selected') || states.has('unselected');
         attribute(control, 'aria-selected', selectable && selectedRoles.has(role) ? states.has('selected') : null);
@@ -327,7 +454,33 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         }
     }
 
+    const editorAttrs = ['aria-description', 'aria-roledescription', 'aria-invalid', 'aria-readonly',
+        'aria-placeholder', 'aria-required', 'aria-current', 'aria-disabled'];
+    const editorPopupAttrs = ['role', 'aria-activedescendant', 'aria-controls', 'aria-expanded',
+        'aria-haspopup', 'aria-autocomplete', 'aria-owns'];
+    function moveEditor(parent) {
+        if (editor.parentNode === parent) return;
+        // A native-view Tab can focus the proxy before the accessibility
+        // packet that creates its slot. Reparent without losing the IME,
+        // selection, or DOM focus (which would blur the Swift field).
+        if (parent.moveBefore && editor.isConnected && parent.isConnected) {
+            parent.moveBefore(editor, null);
+        } else {
+            const focused = editor === activeElementIn(canvas);
+            parent.append(editor);
+            if (focused && editor.isConnected && activeElementIn(canvas) === doc.body) {
+                editor.focus({preventScroll: true});
+            }
+        }
+    }
+
     function attachEditor(next, key) {
+        if (editor && (editor !== next || editorPath !== key)) {
+            attribute(editor, testIdAttr, null);
+            for (const name of [...editorAttrs, ...editorPopupAttrs]) attribute(editor, name, null);
+            editor.readOnly = false;
+            editor.tabIndex = -1;
+        }
         if (editorPath !== key) {
             const old = slots.get(editorPath);
             if (old?.field) {
@@ -342,7 +495,10 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         if (!slot?.field || automation) {
             // Automation keeps the mirror <input>/<textarea> mounted while focused so fill(),
             // inputValue() and toHaveValue() resolve one stable control (upstream efdfd97e1).
-            if (editor.parentNode !== doc.body) doc.body.append(editor);
+            // Single-line and password proxies remain associated with their own
+            // form even while temporarily reparented into a mirror slot.
+            const home = editor.form ?? doc.body;
+            moveEditor(home);
             editor.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px';
             editor.tabIndex = -1;
             attribute(editor, testIdAttr, null);
@@ -350,16 +506,14 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         }
         const secure = isSecureNode(slot.node);
         slot.control.hidden = true;
-        if (editor.parentNode !== slot.box) slot.box.append(editor);
+        moveEditor(slot.box);
         editor.style.cssText = 'box-sizing:border-box;position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none;margin:0;padding:0;border:0;font-size:16px';
         editor.tabIndex = 0;
-        const baseAttrs = ['aria-description', 'aria-roledescription', 'aria-invalid', 'aria-readonly',
-            'aria-placeholder', 'aria-required', 'aria-current', 'aria-disabled'];
-        const popupAttrs = ['role', 'aria-activedescendant', 'aria-controls', 'aria-expanded', 'aria-haspopup', 'aria-autocomplete', 'aria-owns'];
-        for (const name of baseAttrs) {
+        if (slot.node.name) attribute(editor, 'aria-label', slot.node.name);
+        for (const name of editorAttrs) {
             attribute(editor, name, slot.control.getAttribute(name));
         }
-        for (const name of popupAttrs) {
+        for (const name of editorPopupAttrs) {
             attribute(editor, name, secure ? null : slot.control.getAttribute(name));
         }
         // The focused text input proxy owns the selector; a mirrored combobox keeps its own (`fti`).
@@ -402,24 +556,37 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         return target;
     }
 
-    function resolveTarget(record) {
+    // Swift publishes controls and owns as ordered lists of target IDs. A
+    // browser ID is assigned when a record mounts and changes on replacement.
+    // Resolve every path after the patch has finished mounting its children.
+    function resolveIDs(record, value, targets) {
+        const ids = new Set();
+        for (const key of Array.isArray(value) ? value : [value]) {
+            const target = findKeyedTarget(record.box, key);
+            if (!target || target === record) continue;
+            ids.add(target.control.id);
+            targets.add(target);
+        }
+        return ids.size ? [...ids].join(' ') : null;
+    }
+
+    function resolveTarget(record, targets) {
         if (isSecureNode(record.node)) {
             attribute(record.control, 'aria-activedescendant', null);
             attribute(record.control, 'aria-controls', null);
-            return null;
+            attribute(record.control, 'aria-owns', null);
+            return;
         }
         const target = findKeyedTarget(record.box, record.node.activeDescendant);
         attribute(record.control, 'aria-activedescendant', target?.control.id ?? null);
-        let controlsId = null;
-        if (record.node.controls) {
-            const explicit = findKeyedTarget(record.box, record.node.controls);
-            controlsId = explicit?.control.id ?? record.node.controls;
-        } else if (record.node.role === 'combobox') {
+        if (target) targets.add(target);
+        attribute(record.control, 'aria-owns', resolveIDs(record, record.node.owns, targets));
+        let controlsId = resolveIDs(record, record.node.controls, targets);
+        if (!controlsId && record.node.role === 'combobox') {
             const popup = target?.box.closest('[role=listbox],[role=tree],[role=grid]');
             controlsId = popup?.id || null;
         }
         attribute(record.control, 'aria-controls', controlsId);
-        return target;
     }
 
     function insertAt(parent, box, anchor) {
@@ -458,10 +625,16 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         page = documentMode || (packet.document ?? page);
         if (page) installDocumentSelectionStyle(root);
         if (packet.dir !== undefined) attribute(root, 'dir', packet.dir || null);
-        if (packet.lang !== undefined) attribute(root, 'lang', packet.lang || null);
+        if (packet.lang !== undefined) {
+            attribute(root, 'lang', packet.lang || null);
+            if (languageOwner && (packet.lang || languageSet)) {
+                attribute(languageOwner, 'lang', packet.lang || languageFallback);
+                languageSet = true;
+            }
+        }
         const patch = packet.root ? flatten(packet.root) : packet;
         if (patch.bounds && !patch.nodes && !patch.children && !patch.removed &&
-            patch.rootPath == null && packet.width == null && !packet.announcement) {
+            patch.rootPath == null && packet.width == null && !packet.announcement && !packet.announcements) {
             for (const [path, bounds] of Object.entries(patch.bounds)) {
                 const record = slots.get(path);
                 if (record) {
@@ -472,7 +645,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
             return;
         }
         const previousFocus = focusPath;
-        const active = doc.activeElement;
+        const active = activeElementIn(canvas);
         const ownsFocus = active === canvas || root.contains(active);
         let relationsChanged = false, editorChanged = false;
         const positions = new Set(), parents = new Set(), textParents = new Set();
@@ -529,12 +702,13 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
                 rememberKey(record, node.key);
                 relationsChanged = true;
             }
-            if ((node.activeDescendant || node.controls) && !isSecureNode(node)) relations.add(record);
+            if ((node.activeDescendant || node.controls || node.owns) && !isSecureNode(node)) relations.add(record);
             else relations.delete(record);
             if (page && previous?.anchor !== node.anchor) relationsChanged = true;
             if (page && (previous?.inlineStart != null || node.inlineStart != null)) textParents.add(record.parent);
-            if (previous?.activeDescendant !== node.activeDescendant || previous?.controls !== node.controls) {
+            if (previous?.activeDescendant !== node.activeDescendant || previous?.controls !== node.controls || previous?.owns !== node.owns) {
                 relationsChanged = true;
+                if (!node.owns) attribute(record.control, 'aria-owns', null);
                 if (!node.activeDescendant) attribute(record.control, 'aria-activedescendant', null);
                 if (!node.controls && !node.activeDescendant) attribute(record.control, 'aria-controls', null);
             }
@@ -597,10 +771,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         }
         if (relationsChanged && (relations.size || relatedTargets.size)) {
             const targets = new Set();
-            for (const record of relations) {
-                const target = resolveTarget(record);
-                if (target) targets.add(target);
-            }
+            for (const record of relations) resolveTarget(record, targets);
             for (const target of relatedTargets) {
                 if (target.layoutGroup && !targets.has(target)) attribute(target.control, 'role', 'presentation');
             }
@@ -613,18 +784,20 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
             viewport = [packet.width, packet.height];
             place();
         }
-        if (packet.announcement) {
-            live.setAttribute('aria-live', packet.announcement.live);
-            live.textContent = packet.announcement.text;
+        if (packet.announcements) {
+            for (const message of packet.announcements) announce(message);
+        } else if (packet.announcement) {
+            announce(packet.announcement);
         }
         if (editorChanged || (editor && relationsChanged)) attachEditor(editor, editorPath);
         const focused = slots.get(focusPath);
-        const changedFocus = focusPath !== previousFocus || doc.activeElement !== active || active === canvas;
+        const changedFocus = focusPath !== previousFocus || activeElementIn(canvas) !== active || active === canvas;
         const restore = changedFocus && focused && !focused.field ? focused.control : active;
-        if (ownsFocus && restore?.isConnected && doc.activeElement !== restore) {
+        if (ownsFocus && restore?.isConnected && activeElementIn(canvas) !== restore) {
             syncingFocus = true;
             try { restore.focus({ preventScroll: true }); } finally { syncingFocus = false; }
         }
+        if (mirrorSelection || focused?.node?.selectionPaths) syncDocumentSelection(focused, ownsFocus);
     }
 
     function handle(event) {
@@ -634,7 +807,22 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         if (!record || record.node.states?.includes('disabled') || record.node.ariaDisabled) return;
         const actions = record.node.actions ?? [];
         if (page && record.box.localName === 'a' && record.box.hasAttribute('href') &&
-            (event.type === 'click' || event.type === 'keydown' && (event.key === 'Enter' || event.key === ' '))) return;
+            (event.type === 'click' || event.type === 'keydown' && (event.key === 'Enter' || event.key === ' '))) {
+            const href = record.box.getAttribute('href');
+            if (event.type === 'click' && !event.defaultPrevented && !event.button &&
+                !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+                href.startsWith('#') && href.length > 1) {
+                let id = href.slice(1);
+                try { id = decodeURIComponent(id); } catch {}
+                const destination = root.querySelector('#' + cssEscape(id));
+                if (destination && typeof destination.focus === 'function') {
+                    if (!destination.matches('a,button,input,textarea,select,[tabindex]')) destination.tabIndex = -1;
+                    // The browser still owns navigation, scrolling and history for the fragment.
+                    destination.focus({ preventScroll: false });
+                }
+            }
+            return;
+        }
         if (event.type === 'input') {
             if (record.range && actions.includes('set-value') && Number.isFinite(target.valueAsNumber)) {
                 send({kind: 'accessibility', action: 'set-value', key: record.node.path, number: target.valueAsNumber});
@@ -657,15 +845,22 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
             if (send({ kind: 'accessibility', key, action: 'press' })) event.preventDefault();
             return;
         }
-        if (event.type === 'focusin') action = actions.includes('focus') ? 'focus' : record.field ? 'press' : undefined;
+        if (event.type === 'contextmenu') {
+            // A mirrored pointer press has already passed through the canvas.
+            if (automation && event.button === 2) return;
+            action = 'context-menu';
+        } else if (event.type === 'focusin') action = actions.includes('focus') ? 'focus' : record.field ? 'press' : undefined;
         else if (event.type === 'click') action = 'press';
         else if (event.type === 'keydown') {
-            if (event.key === 'Tab' || event.isComposing) return;
+            if ((event.key === 'Tab' && !options.preserveHostFocus) || event.isComposing) return;
             // The mirror control edits its own value; its `input` event carries the replacement.
             if (automation && record.field && (isPrintableKey(event) || event.key === 'Backspace' || event.key === 'Delete')) return;
             if (event.key === 'Enter' || event.key === ' ') {
                 if (event.repeat) { event.preventDefault(); return; }
                 action = 'press';
+            } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                if (event.repeat) { event.preventDefault(); return; }
+                action = 'context-menu';
             } else if (['ArrowUp', 'ArrowRight'].includes(event.key)) action = 'increment';
             else if (['ArrowDown', 'ArrowLeft'].includes(event.key)) action = 'decrement';
         }
@@ -684,7 +879,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         }
     }
 
-    for (const type of ['focusin', 'click', 'keydown', 'input']) root.addEventListener(type, handle, { signal: listeners.signal });
+    for (const type of ['focusin', 'click', 'contextmenu', 'keydown', 'input']) root.addEventListener(type, handle, { signal: listeners.signal });
 
     // Automation mode (upstream efdfd97e1): a pointer on a mirrored control reaches Rune through the
     // canvas pipeline exactly once, so hover, press, drag and secondary menus behave as on the canvas.
@@ -740,6 +935,14 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         root, sync, syncScrollX, place, attachEditor, automation, testIdAttribute: testIdAttr,
         dispose() {
             listeners.abort();
+            for (const { frame } of liveRegions.values()) {
+                if (frame !== null) doc.defaultView.cancelAnimationFrame(frame);
+            }
+            if (languageSet) {
+                attribute(languageOwner, 'lang', originalLanguage);
+                languageSet = false;
+            }
+            liveRegions.clear();
             slots.clear();
             recordsByKey.clear();
             relations.clear();

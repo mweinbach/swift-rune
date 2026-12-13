@@ -72,7 +72,7 @@ fi
 clang -std=c11 -Wall -Wextra -Werror "$here/Probe.c" -I "$root/Sources/CRuneDesktopServices/include" \
     $(pkg-config --cflags sdl2) "$scratch/bridge.a" \
     $(pkg-config --libs sdl2 gtk+-3.0 atk-bridge-2.0 atspi-2 wayland-client xkbcommon xcb x11) \
-    -o "$scratch/session/probe"
+    -pthread -lm -o "$scratch/session/probe"
 if (( primary )); then
     cp "$here/primary-clients.sh" "$scratch/session/clients.sh"
     if [[ -n $protocol ]]; then

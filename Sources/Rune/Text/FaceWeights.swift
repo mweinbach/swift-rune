@@ -1,4 +1,7 @@
 import Foundation
+#if os(WASI) && RUNE_BROWSER_TEXT && canImport(CRuneDesktopText)
+import CRuneDesktopText
+#endif
 #if canImport(CoreText)
 import CoreText
 #endif
@@ -45,6 +48,12 @@ internal enum FaceWeightsRegistry {
         storage.lock.lock()
         storage.declared = faces
         storage.lock.unlock()
+        #if os(WASI) && RUNE_BROWSER_TEXT && canImport(CRuneDesktopText)
+        rune_browser_font_weight(nil, 0, 0, 0)
+        for face in faces where !face.family.isEmpty {
+            rune_browser_font_weight(face.family, face.weight, face.range.lowerBound, face.range.upperBound)
+        }
+        #endif
     }
 
     internal static func snapshot() -> [FaceWeights] {

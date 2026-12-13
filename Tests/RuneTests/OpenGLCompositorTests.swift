@@ -30,6 +30,32 @@ struct OpenGLCompositorTests {
         }
     }
 
+    @Test func returningCallbackOwnershipOnAnActiveFrameRestoresGlDiagnostics() throws {
+        try withTestGLTarget { renderer, capture in
+            let runtime = markedUI()
+            let scene = runtime.renderFrame(at: 0)
+            var held: CompositorFrame<Int>?
+            let device = renderer.gpuTracker
+            device.setUncapturedErrorCallback { _ in }
+            device.noteOpenGLFailure("validation: GL error 0x0502")
+            #expect(device.errorGeneration == 0)
+            let compositor = TestCompositor { context in
+                held = context
+                context.restoreDeviceCallbacks()
+                context.drawUI()
+            }
+            _ = try capture(32, 32) {
+                _ = try renderer.draw(scene, compositor: AnyCompositor(compositor), runtime: runtime, at: 0)
+            }
+            device.noteOpenGLFailure("validation: GL error 0x0502")
+            #expect(device.errorGeneration == 1)
+            device.setUncapturedErrorCallback { _ in }
+            held?.restoreDeviceCallbacks()
+            device.noteOpenGLFailure("validation: GL error 0x0502")
+            #expect(device.errorGeneration == 1)
+        }
+    }
+
     @Test("A shader samples the backdrop and draws only inside its authored slot, before later siblings")
     func orderedEffects() throws {
         try withTestGLTarget { renderer, capture in
@@ -50,6 +76,8 @@ struct OpenGLCompositorTests {
                         }
                         #expect(pass.site.mark == 70_000)
                         #expect(pass.site.index == 0)
+                        #expect(pass.site.instanceIndex > 0)
+                        #expect(pass.site.instanceIndex == frame.effectSlots().first?.index)
                         let target = try #require(pass.openGL)
                         let source = try #require(target.backdropTexture)
                         var error = [CChar](repeating: 0, count: 512)
@@ -97,8 +125,8 @@ struct OpenGLCompositorTests {
     }
 
     #if canImport(Metal)
-    @Test("The same compositor callback samples the Metal target in painter order")
-    func orderedMetalEffects() throws {
+    @Test("Metal provides the backdrop before drawing the same effect", arguments: [false, true])
+    func orderedMetalEffects(phased: Bool) throws {
         let runtime = markedUI()
         let frame = runtime.renderFrame(at: 0)
         let gpu = try OffscreenGPURenderer()
@@ -122,17 +150,39 @@ struct OpenGLCompositorTests {
                 desc.fragmentFunction = shaders.makeFunction(name: "swapRG")
                 desc.colorAttachments[0].pixelFormat = context.pixelFormat
                 let pipeline = try device.makeRenderPipelineState(descriptor: desc)
-                try context.drawUI(withEffects: { pass in
+                var prepared: UInt32?
+                func draw(_ encoder: MTLRenderCommandEncoder, _ site: EffectSite) throws {
                     #expect(throws: CompositorError.recursiveUIDraw) {
                         try context.drawUI(withEffects: { _ in })
                     }
-                    #expect(pass.site.mark == 70_000)
-                    let encoder = try #require(pass.metalEncoder)
-                    let backdrop = try #require(pass.site.backdrop)
+                    #expect(site.mark == 70_000)
+                    #expect(site.index == 0)
+                    #expect(site.instanceIndex > 0)
+                    #expect(site.instanceIndex == context.effectSlots().first?.index)
+                    if phased { #expect(prepared == site.instanceIndex) }
+                    let backdrop = try #require(site.backdrop)
                     encoder.setRenderPipelineState(pipeline)
                     encoder.setFragmentTexture(backdrop, index: 0)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                })
+                }
+                if phased {
+                    try context.drawUIWithBackdrop { phase, site in
+                        switch phase {
+                        case .backdrop(let commands):
+                            #expect(commands === context.commandBuffer)
+                            #expect(site.backdrop != nil)
+                            #expect(prepared == nil)
+                            prepared = site.instanceIndex
+                        case .draw(let encoder):
+                            try draw(encoder, site)
+                        }
+                    }
+                } else {
+                    try context.drawUI { pass in
+                        let encoder = try #require(pass.metalEncoder)
+                        try draw(encoder, pass.site)
+                    }
+                }
             } catch { caught = error }
         }
         let (pixels, draws) = try gpu.renderOffscreen(frame, compositor: AnyCompositor(compositor),

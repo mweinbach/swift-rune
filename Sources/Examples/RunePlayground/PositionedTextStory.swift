@@ -179,7 +179,7 @@ public func positionedPdfView(_ s: PositionedPdfDemo, _ cx: inout Cx<PositionedP
             .hover(on ? accent : t.hover)
             .keepsTextSelection()
             .child(text(label).font(Tok.Typography.label).color(on ? .white : t.text))
-            .onClick { state, tx in
+            .onPress { state, tx in
                 state.zoom.set(z)
                 tx.liveOnly()
             }

@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -105,23 +106,21 @@ enum XYChartParser {
         guard trimmed.hasPrefix("["), let close = trimmed.lastIndex(of: "]"), close > trimmed.startIndex else {
             return []
         }
-        let inner = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
-        if inner.trimmingCharacters(in: .whitespaces).isEmpty { return [] }
+        let inner = trimmed[trimmed.index(after: trimmed.startIndex)..<close]
+        if inner.allSatisfy(\.isWhitespace) { return [] }
+        let bytes = inner.utf8
         var out: [String] = []
-        var cur = ""
+        var start = bytes.startIndex
         var quoted = false
-        for ch in inner {
-            if ch == "\"" {
+        for index in bytes.indices {
+            if bytes[index] == UInt8(ascii: "\"") {
                 quoted.toggle()
-                cur.append(ch)
-            } else if ch == "," && !quoted {
-                out.append(cur.trimmingCharacters(in: .whitespaces))
-                cur.removeAll(keepingCapacity: true)
-            } else {
-                cur.append(ch)
+            } else if bytes[index] == UInt8(ascii: ","), !quoted {
+                out.append(inner[start..<index].trimmingCharacters(in: .whitespaces))
+                start = bytes.index(after: index)
             }
         }
-        out.append(cur.trimmingCharacters(in: .whitespaces))
+        out.append(inner[start...].trimmingCharacters(in: .whitespaces))
         return out
     }
 
@@ -135,7 +134,11 @@ enum XYChartParser {
     }
 
     static func scale(range: (Float, Float)?, series: [XYChartSeries]) -> ((Float, Float), [Float]) {
-        let (lo, hi): (Float, Float) = range ?? {
+        let lo: Float, hi: Float, step: Float
+        if let range {
+            (lo, hi) = range
+            step = nice((hi - lo) / 5)
+        } else {
             var a: Float = 0.0
             var b: Float = 0.0
             for s in series {
@@ -145,11 +148,13 @@ enum XYChartParser {
                 }
             }
             let hiAdj = (b - a < 1e-9) ? (a + 1.0) : b
-            let step = nice((hiAdj - a) / 5.0)
-            return (floorf(a / step) * step, ceilf(hiAdj / step) * step)
-        }()
-        let step = nice((hi - lo) / 5.0)
-        let first = ceilf(lo / step)
+            // Round the automatic extent to its original tick spacing.
+            // Recomputing the step from that larger extent can skip ticks.
+            step = nice((hiAdj - a) / 5)
+            lo = floorf(a / step) * step
+            hi = ceilf(hiAdj / step) * step
+        }
+        let first = ceilf(lo / step - 1e-3)
         var ticks: [Float] = []
         for k in 0..<12 {
             let t = (first + Float(k)) * step
@@ -190,7 +195,7 @@ enum XYChartParser {
 
         let valueTitle = measureText(x.yTitle, font: note)
         let bandTitle = measureText(x.xTitle, font: note)
-        let values = ticks.map { t in (t, measureText(PieParser.formatNumber(Double(t)), font: note)) }
+        var values = ticks.map { t in (t, measureText(PieParser.formatNumber(Double(t)), font: note)) }
         func v01(_ v: Float) -> Float { min(max((v - lo) / (hi - lo), 0.0), 1.0) }
         let base = v01(0.0)
 
@@ -233,8 +238,8 @@ enum XYChartParser {
         }
 
         if x.horizontal {
-            let xTicks = values.map { (t, m) in (point(0.0, v01(t)).x, m) }
-            MermaidChart.axisX(&c, ticks: xTicks, xRange: (x0, x1), yRange: (y0, y1), font: note, paint: paint)
+            for i in values.indices { values[i].0 = point(0.0, v01(values[i].0)).x }
+            MermaidChart.axisX(&c, ticks: values, xRange: (x0, x1), yRange: (y0, y1), font: note, paint: paint)
             if !valueTitle.text.isEmpty {
                 let h = values.map { $0.1.size.y }.max() ?? 0.0
                 c.label(valueTitle, center: Vec2((x0 + x1) * 0.5, y1 + h + 14.0 + valueTitle.size.y * 0.5), font: note, color: paint.muted, align: .center)
@@ -287,3 +292,4 @@ enum XYChartParser {
         return c.finishFitMutating(paint: paint)
     }
 }
+#endif

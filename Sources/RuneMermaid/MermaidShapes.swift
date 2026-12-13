@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -126,8 +127,8 @@ enum NodeShape: Equatable, Hashable {
 
 enum ShapeRenderer {
     private static let pad = Vec2(28.0, 16.0)
-    private static let glyph: Float = 32.0
-    private static let stack: Float = 5.0
+    static let glyph: Float = 32.0
+    static let stack: Float = 5.0
     private static let linedOffset: Float = 6.0
 
     static func nodeSize(_ shape: NodeShape, labelSize t: Vec2) -> Vec2 {
@@ -405,6 +406,14 @@ enum ShapeRenderer {
         }
     }
 
+    static func bolt(origin: Vec2) -> [Vec2] {
+        func p(_ x: Float, _ y: Float) -> Vec2 { Vec2(origin.x + x * glyph, origin.y + y * glyph) }
+        return [
+            p(0.6, 0.0), p(0.15, 0.58), p(0.45, 0.58), p(0.35, 1.0),
+            p(0.85, 0.4), p(0.55, 0.4), p(0.75, 0.0),
+        ]
+    }
+
     private static func lid(_ fill: Color, _ paint: MermaidTheme) -> Color {
         overColor(paint.text.alpha(0.06), fill)
     }
@@ -421,6 +430,7 @@ enum ShapeRenderer {
         let (x0, y0, x1, y1) = bounds(ctr, size)
         let h = size.y
         let (fill, border, textColor) = colors
+        let path = paint.analyticFills ? CanvasPath.nodeFill(shape, center: ctr, size: size) : nil
         var at = ctr
 
         func line(_ pts: [Vec2]) {
@@ -440,10 +450,11 @@ enum ShapeRenderer {
             c.stroke(brace(x: x0 + 6.0, y0: y0 + 2.0, y1: y1 - 2.0, side: -1.0), closed: false, width: 1.25, color: border)
             c.stroke(brace(x: x1 - 6.0, y0: y0 + 2.0, y1: y1 - 2.0, side: 1.0), closed: false, width: 1.25, color: border)
         case .filledCircle, .fork:
-            c.fill(outline(shape: shape, center: ctr, size: size), color: paint.line)
+            c.fill(outline(shape: shape, center: ctr, size: size), color: paint.line, path: path)
         case .framedCircle:
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: paint.line, width: 1.5)
-            c.fill(CanvasMath.ellipse(center: ctr, rx: 5.5, ry: 5.5), color: paint.line)
+            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: paint.line, width: 1.5, path: path)
+            let dot = paint.analyticFills ? CanvasPath.ellipse(center: ctr, rx: 5.5, ry: 5.5) : nil
+            c.fill(CanvasMath.ellipse(center: ctr, rx: 5.5, ry: 5.5), color: paint.line, path: dot)
         case .hourglass:
             let (g0, gy0, g1, gy1) = glyphBox(ctr, size)
             let mid = Vec2(ctr.x, (gy0 + gy1) * 0.5)
@@ -451,43 +462,54 @@ enum ShapeRenderer {
             at.y = gy1 + 6.0 + label.size.y * 0.5
         case .bolt:
             let (g0, gy0, _, _) = glyphBox(ctr, size)
-            func p(_ x: Float, _ y: Float) -> Vec2 { Vec2(g0 + x * glyph, gy0 + y * glyph) }
-            c.shape([p(0.6, 0.0), p(0.15, 0.58), p(0.45, 0.58), p(0.35, 1.0), p(0.85, 0.4), p(0.55, 0.4), p(0.75, 0.0)], fill: fill, border: border, width: 1.0)
+            c.shape(bolt(origin: Vec2(g0, gy0)), fill: fill, border: border, width: 1.0, path: path)
             at.y = gy0 + glyph + 6.0 + label.size.y * 0.5
         case .documents:
             for k: Float in [2.0, 1.0] {
                 let d = k * stack
                 c.shape(documentPts(x0 + d, y0 + 2.0 * stack - d, x1 - 2.0 * stack + d, y1 - d), fill: fill, border: border, width: 1.0)
             }
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0)
+            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0, path: path)
             at = Vec2(ctr.x - stack, ctr.y + stack - 3.0)
         case .stackedRect:
             for k: Float in [2.0, 1.0] {
                 let d = k * stack
-                c.shape(rectPts(x0 + d, y0 + 2.0 * stack - d, x1 - 2.0 * stack + d, y1 - d), fill: fill, border: border, width: 1.0)
+                let left = x0 + d, top = y0 + 2 * stack - d, right = x1 - 2 * stack + d, bottom = y1 - d
+                let back = paint.analyticFills
+                    ? CanvasPath.roundedRect(Vec2(left, top), right - left, bottom - top) : nil
+                c.shape(rectPts(left, top, right, bottom), fill: fill, border: border, width: 1.0, path: back)
             }
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0)
+            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0, path: path)
             at = Vec2(ctr.x - stack, ctr.y + stack)
         case .note:
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: paint.noteFill, border: paint.noteBorder, width: 1.0)
+            c.shape(outline(shape: shape, center: ctr, size: size), fill: paint.noteFill, border: paint.noteBorder, width: 1.0, path: path)
             c.stroke([Vec2(x1 - 10.0, y0), Vec2(x1 - 10.0, y0 + 10.0), Vec2(x1, y0 + 10.0)], closed: false, width: 1.0, color: paint.noteBorder)
         default:
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0)
+            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0, path: path)
             switch shape {
             case .subroutine:
                 line([Vec2(x0 + 8.0, y0), Vec2(x0 + 8.0, y1)])
                 line([Vec2(x1 - 8.0, y0), Vec2(x1 - 8.0, y1)])
             case .cylinder:
                 let ry = rim(size.x)
-                c.shape(CanvasMath.ellipse(center: Vec2(ctr.x, y0 + ry), rx: size.x * 0.5, ry: ry), fill: lid(fill, paint), border: border, width: 1.0)
+                let top = Vec2(ctr.x, y0 + ry)
+                let cap = paint.analyticFills ? CanvasPath.ellipse(center: top, rx: size.x * 0.5, ry: ry) : nil
+                c.shape(CanvasMath.ellipse(center: top, rx: size.x * 0.5, ry: ry),
+                        fill: lid(fill, paint), border: border, width: 1.0, path: cap)
                 at.y += ry * 0.5
             case .linedCylinder:
                 let ry = rim(size.x)
-                c.shape(CanvasMath.ellipse(center: Vec2(ctr.x, y0 + ry), rx: size.x * 0.5, ry: ry), fill: lid(fill, paint), border: border, width: 1.0)
+                let top = Vec2(ctr.x, y0 + ry)
+                let cap = paint.analyticFills ? CanvasPath.ellipse(center: top, rx: size.x * 0.5, ry: ry) : nil
+                c.shape(CanvasMath.ellipse(center: top, rx: size.x * 0.5, ry: ry),
+                        fill: lid(fill, paint), border: border, width: 1.0, path: cap)
                 line(CanvasMath.arc(center: Vec2(ctr.x, y0 + ry + linedOffset), rx: size.x * 0.5, ry: ry, a0: 0.0, a1: 180.0, steps: 24))
                 at.y += (ry + linedOffset) * 0.5
             case .hCylinder:
-                c.shape(CanvasMath.ellipse(center: Vec2(x1 - 8.0, ctr.y), rx: 8.0, ry: h * 0.5), fill: lid(fill, paint), border: border, width: 1.0)
+                let end = Vec2(x1 - 8, ctr.y)
+                let cap = paint.analyticFills ? CanvasPath.ellipse(center: end, rx: 8, ry: h * 0.5) : nil
+                c.shape(CanvasMath.ellipse(center: end, rx: 8, ry: h * 0.5),
+                        fill: lid(fill, paint), border: border, width: 1.0, path: cap)
                 at.x -= 4.0
             case .doubleCircle:
                 c.stroke(CanvasMath.ellipse(center: ctr, rx: size.x * 0.5 - 5.0, ry: size.y * 0.5 - 5.0), closed: true, width: 1.0, color: border)
@@ -539,3 +561,4 @@ enum ShapeRenderer {
         }
     }
 }
+#endif

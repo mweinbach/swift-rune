@@ -76,52 +76,63 @@ public enum ScrollAxisHelper: Sendable {
 /// Where a scroll viewport drew its content's vertical offset last frame, and the hold that
 /// keeps a pinned end's pixel through a sub-pixel reversal (`drawn.rs::PixelHold`).
 public enum PixelHold: Sendable, Equatable {
-    /// Nothing drawn yet.
     case unseen
-    /// Drawn at `drawn`, stepping `dir` (-1, 0 or 1), with `pinned` the mode it stepped in.
-    case stepping(drawn: Float, dir: Int8, pinned: Bool)
-    /// Held at `drawn` through a reversal at a pinned end, last stepping `dir`.
-    case holding(drawn: Float, dir: Int8)
+    case stepping(drawn: Double, dir: Int8, pinned: Bool)
+    case holding(drawn: Double, dir: Int8)
 
     public static let `default`: PixelHold = .unseen
 
-    /// The vertical offset the last frame drew at, in points.
-    public var y: Float {
+    // Existing Float callers can still use the original initializers and projection.
+    @_disfavoredOverload
+    public static func stepping(drawn: Float, dir: Int8, pinned: Bool) -> Self {
+        .stepping(drawn: Double(drawn), dir: dir, pinned: pinned)
+    }
+
+    @_disfavoredOverload
+    public static func holding(drawn: Float, dir: Int8) -> Self {
+        .holding(drawn: Double(drawn), dir: dir)
+    }
+
+    public var y: Float { Float(y64) }
+
+    public var y64: Double {
         switch self {
-        case .unseen:
-            return 0.0
-        case .stepping(let drawn, _, _), .holding(let drawn, _):
-            return drawn
+        case .unseen: 0
+        case .stepping(let drawn, _, _), .holding(let drawn, _): drawn
         }
     }
 
-    /// The offset to draw this frame's `exact` content offset at, and the hold after it.
-    /// `offset` is the viewport's layout offset, which a held step never draws away from.
-    public func draw(exact: Float, offset: Float, pinned: Bool, scale s: Float) -> (Float, PixelHold) {
-        let rounded = Snap.grid(exact, scale: s)
-        let (drawn, dir, steppedPinned): (Float, Int8, Bool)
+    /// Keep Float grid idempotence in ordinary ranges and full precision beyond 2²⁴ quanta.
+    internal static func grid(_ value: Double, _ scale: Float) -> Double {
+        let q = 64 * Double(scale)
+        guard value.isFinite, q.isFinite, q > 0 else { return value }
+        let units = (value * q).rounded()
+        if abs(units) < 16_777_216 { return Double(Float(units) / (64 * scale)) }
+        return units.isFinite ? units / q : value
+    }
+
+    public func draw(exact: Float, offset: Float, pinned: Bool, scale: Float) -> (Float, PixelHold) {
+        let (value, state) = draw(exact64: Double(exact), offset64: Double(offset), pinned: pinned, scale: scale)
+        return (Float(value), state)
+    }
+
+    /// A reversal below 1/64 device pixel only holds a step taken while pinned.
+    /// Even a held step always lands on the viewport's layout offset.
+    public func draw(exact64 exact: Double, offset64 offset: Double, pinned: Bool, scale: Float) -> (Double, PixelHold) {
+        let rounded = Self.grid(exact, scale)
+        let (drawn, dir, steppedPinned): (Double, Int8, Bool)
         switch self {
-        case .unseen:
-            (drawn, dir, steppedPinned) = (0.0, 0, false)
-        case .stepping(let d, let dr, let p):
-            (drawn, dir, steppedPinned) = (d, dr, p)
-        case .holding(let d, let dr):
-            (drawn, dir, steppedPinned) = (d, dr, true)
+        case .unseen: (drawn, dir, steppedPinned) = (0, 0, false)
+        case .stepping(let value, let direction, let pin): (drawn, dir, steppedPinned) = (value, direction, pin)
+        case .holding(let value, let direction): (drawn, dir, steppedPinned) = (value, direction, true)
         }
-        let diff = rounded - drawn
-        // Match Rust's `(rounded - drawn).signum() as i8` (0.0 -> +1, -0.0 -> -1, NaN -> 0).
-        let step: Int8 = diff.isNaN ? 0 : (diff.sign == .minus ? -1 : 1)
-        let back = pinned
-            && steppedPinned
-            && rounded != Snap.grid(offset, scale: s)
-            && step == -dir
-            && abs((exact - drawn) * s) < (1.0 / 64.0)
-        if back {
+        let step: Int8 = rounded > drawn ? 1 : (rounded < drawn ? -1 : 0)
+        if pinned, steppedPinned, rounded != Self.grid(offset, scale), Int(step) == -Int(dir),
+           abs((exact - drawn) * Double(scale)) < 1.0 / 64 {
             return (drawn, .holding(drawn: drawn, dir: dir))
         }
-        let nextDir = (rounded == drawn) ? dir : step
-        let nextSteppedPinned = (rounded == drawn) ? steppedPinned : pinned
-        return (rounded, .stepping(drawn: rounded, dir: nextDir, pinned: nextSteppedPinned))
+        return (rounded, .stepping(drawn: rounded, dir: rounded == drawn ? dir : step,
+                                    pinned: rounded == drawn ? steppedPinned : pinned))
     }
 }
 
@@ -130,10 +141,35 @@ public enum PixelHold: Sendable, Equatable {
 /// Snapshot of a scroll viewport's last paint used to detect synchronous commit reflow (`drawn.rs::SnapAnchor`).
 public struct SnapAnchor: Sendable, Equatable {
     public var commitGen: UInt64
-    public var drawn: Float
+    public var drawn: Float {
+        get { Float(drawn64) }
+        set { drawn64 = Double(newValue) }
+    }
     public var pinned: Bool
     public var tailNode: NodeId?
-    public var tailY: Float
+    public var tailY: Float {
+        get { Float(tailTop) }
+        set { tailTop = Double(newValue); tailBottom = tailTop }
+    }
+
+    internal var drawn64: Double
+    internal var exact: Double
+    internal var tailTop: Double
+    internal var tailBottom: Double
+    internal var rows: [ScrollRowEdges] = []
+    internal var rowsShift: Double = 0
+    internal var hasBaseline: Bool
+    internal var quantization: Double = 0
+    internal var integerShift: Int64 = 0
+
+    internal var edges: ScrollRowEdges? {
+        get { tailNode.map { ScrollRowEdges(id: $0, top: tailTop, bottom: tailBottom) } }
+        set {
+            tailNode = newValue?.id
+            tailTop = newValue?.top ?? 0
+            tailBottom = newValue?.bottom ?? 0
+        }
+    }
     public var settled: Bool
     public var virtualBefore: Float
 
@@ -146,11 +182,14 @@ public struct SnapAnchor: Sendable, Equatable {
         virtualBefore: Float
     ) {
         self.commitGen = commitGen
-        self.drawn = drawn
+        self.drawn64 = Double(drawn)
+        self.exact = Double(drawn)
         self.pinned = pinned
         self.tailNode = tail?.0
-        self.tailY = tail?.1 ?? 0
+        self.tailTop = Double(tail?.1 ?? 0)
+        self.tailBottom = self.tailTop
         self.settled = settled
+        self.hasBaseline = settled
         self.virtualBefore = virtualBefore
     }
 
@@ -198,21 +237,6 @@ public enum SnapPhase: Sendable, Equatable {
 
     public static let `default`: SnapPhase = .unseen
 
-    /// Wraps a device-pixel phase onto the exact 1/64 px grid in `[-0.5, 0.5)` (`wrap_phase_px`).
-    public static func wrapPhasePx(_ px: Double) -> Float {
-        guard px.isFinite else { return 0.0 }
-        let q = Int64((px * 64.0).rounded())
-        var r = q % 64
-        if r < 0 { r += 64 }
-        let centered = r >= 32 ? (r - 64) : r
-        return Float(centered) / 64.0
-    }
-
-    private static func remEuclid1(_ x: Double) -> Double {
-        let r = x.truncatingRemainder(dividingBy: 1.0)
-        return r < 0.0 ? (r + 1.0) : (r == 0.0 ? 0.0 : r)
-    }
-
     /// Whether this paint frame needs a subtree sample (`scroll_snap_sample`). Pure scroll and
     /// animation frames with unchanged `commitGen`, `pinned`, and `scale` skip the walk.
     public func needsSample(commitGen: UInt64, pinned: Bool, scale: Float) -> Bool {
@@ -232,95 +256,41 @@ public enum SnapPhase: Sendable, Equatable {
         switch event {
         case .concealed:
             self = .unseen
-            return 0.0
-
         case .anchorShift(let delta):
-            guard case .active(let scale, let phasePx, var pendingShift, var anchor) = self else {
-                return 0.0
-            }
-            if delta != 0.0 && delta.isFinite {
-                pendingShift += delta
-                if var a = anchor {
-                    a.drawn += Float(delta)
-                    if a.tailNode != nil {
-                        a.tailY += Float(delta)
-                    }
-                    anchor = a
+            if delta != 0, delta.isFinite, case let .active(scale, phase, pending, saved) = self {
+                var anchor = saved
+                anchor?.drawn64 += delta
+                anchor?.exact += delta
+                if anchor?.tailNode != nil {
+                    anchor?.tailTop += delta
+                    anchor?.tailBottom += delta
                 }
-                self = .active(scale: scale, phasePx: phasePx, pendingShift: pendingShift, anchor: anchor)
+                if anchor?.rows.isEmpty == false { anchor?.rowsShift += delta }
+                self = .active(scale: scale, phasePx: phase, pendingShift: pending + delta, anchor: anchor)
             }
-            return Self.wrapPhasePx(phasePx)
-
         case .still(let drawn):
-            guard case .active(let scale, let phasePx, let pendingShift, var anchor) = self else {
-                return 0.0
+            noteStill(drawn: Double(drawn), exact: Double(drawn))
+        case let .paint(commit, drawn, pinned, tail, settled, before, scale):
+            // The public single-edge API can describe an explicit keep shift
+            // with an unchanged tail. The pending shift already compensates
+            // that movement. Do not infer a second reflow from the synthetic
+            // bottom edge used by this adapter.
+            if let tail, case let .active(s, phase, pending, saved) = self, var anchor = saved,
+               pending != 0, anchor.tailNode == tail.0,
+               Float(anchor.tailTop - pending) == tail.1, Float(anchor.drawn64) == drawn {
+                anchor.tailY = tail.1
+                self = .active(scale: s, phasePx: phase, pendingShift: pending, anchor: anchor)
             }
-            if var a = anchor {
-                a.drawn = drawn
-                anchor = a
-                self = .active(scale: scale, phasePx: phasePx, pendingShift: pendingShift, anchor: anchor)
+            var scratch = ScrollPhaseScratch()
+            let row = tail.map {
+                ScrollRowSample(edges: ScrollRowEdges(id: $0.0, top: Double($0.1), bottom: Double($0.1)),
+                                settled: settled, heightSettled: settled)
             }
-            return Self.wrapPhasePx(phasePx)
-
-        case let .paint(commitGen, drawn, pinned, tail, tailSettled, virtualBefore, scale):
-            guard scale.isFinite && scale > 0.0 else {
-                self = .unseen
-                return 0.0
-            }
-            func nextAnchor(from prev: SnapAnchor?) -> SnapAnchor {
-                if tailSettled {
-                    return SnapAnchor(
-                        commitGen: commitGen,
-                        drawn: drawn,
-                        pinned: pinned,
-                        tail: tail,
-                        settled: true,
-                        virtualBefore: virtualBefore
-                    )
-                }
-                return SnapAnchor(
-                    commitGen: commitGen,
-                    drawn: drawn,
-                    pinned: pinned,
-                    tail: prev.flatMap { $0.settled ? $0.tail : nil },
-                    settled: false,
-                    virtualBefore: virtualBefore
-                )
-            }
-            switch self {
-            case .unseen:
-                self = .active(scale: scale, phasePx: 0.0, pendingShift: 0.0, anchor: nextAnchor(from: nil))
-                return 0.0
-            case .active(let oldScale, _, _, _) where oldScale != scale:
-                self = .active(scale: scale, phasePx: 0.0, pendingShift: 0.0, anchor: nextAnchor(from: nil))
-                return 0.0
-            case .active(_, var phasePx, let pendingShift, let anchor):
-                let s64 = Double(scale)
-                var deltaPx = pendingShift * s64
-                if let prev = anchor, prev.commitGen != commitGen {
-                    let dbefore = Double(virtualBefore) - Double(prev.virtualBefore)
-                    if dbefore != 0.0 {
-                        deltaPx -= dbefore * s64
-                    }
-                    if prev.settled && prev.pinned && pinned && tailSettled,
-                       let (prevId, prevY) = prev.tail,
-                       let (curId, curY) = tail,
-                       prevId == curId {
-                        let dy = Double(curY) - Double(prevY)
-                        let dd = Double(drawn) - Double(prev.drawn)
-                        if dy * dd > 0.0 {
-                            let sign: Double = dy >= 0.0 ? 1.0 : -1.0
-                            deltaPx += sign * min(abs(dy), abs(dd)) * s64
-                        }
-                    }
-                }
-                if deltaPx != 0.0 {
-                    phasePx = Self.remEuclid1(phasePx + deltaPx)
-                }
-                self = .active(scale: scale, phasePx: phasePx, pendingShift: 0.0, anchor: nextAnchor(from: anchor))
-                return Self.wrapPhasePx(phasePx)
-            }
+            let sample = ScrollPhaseSample(tail: row, virtualBefore: before)
+            return paint(commit: commit, drawn: Double(drawn), exact: Double(drawn), pinned: pinned,
+                         sample: sample, tracksShift: drawn > 0, scale: scale, scratch: &scratch).rigid
         }
+        return currentPhase
     }
 }
 
@@ -336,95 +306,194 @@ internal extension Runtime {
 
     /// Resets `SnapPhase` for a concealed scroll viewport (`af40644a8`).
     func concealSnapPhase(viewport: String) {
-        if var phase = snapPhases[viewport] {
-            _ = phase.step(.concealed)
-            snapPhases[viewport] = phase
-        }
+        snapPhases.removeValue(forKey: viewport)
+        slice2State.pixelHolds.removeValue(forKey: viewport)
     }
 
-    /// Samples `(tail, tailSettled, virtualBefore)` for scroll viewport `idx` on a commit frame,
-    /// descending through single-child wrapper containers (`drawn.rs::scroll_snap_sample`).
-    func scrollSnapSample(for idx: Int) -> (tail: (NodeId, Float)?, settled: Bool, virtualBefore: Float) {
-        guard idx < flatNodes.count else { return (nil, true, 0.0) }
-        let top = flatNodes[idx].targetRect.top
-        var container = idx
-        if flatNodes[container].el.growthSpec == nil {
-            while true {
-                var firstChild: Int? = nil
-                var childCount = 0
-                var j = container + 1
-                while j < flatNodes.count {
-                    guard let p = flatNodes[j].parentIndex, p >= container else { break }
-                    if p == container, !scene.isExiting(flatNodes[j].nodeId), scene.hasNode(flatNodes[j].nodeId) {
-                        if firstChild == nil { firstChild = j }
-                        childCount += 1
-                        if childCount > 1 { break }
-                    }
-                    j += 1
+    /// Sample in unprojected content coordinates. A stack's presentation can be
+    /// between two layout states while the reader remains pinned at its end.
+    private func scrollSnapSample(
+        for index: Int, pinned: Bool, scratch: inout ScrollPhaseScratch
+    ) -> ScrollPhaseSample {
+        scratch.rows.removeAll(keepingCapacity: true)
+        guard flatNodes.indices.contains(index) else { return ScrollPhaseSample() }
+        let viewport = flatNodes[index]
+        func live(_ i: Int, parent: Int) -> Bool {
+            let node = flatNodes[i]
+            return node.parentIndex == parent && node.key != "__v_top_spacer" && node.key != "__v_bot_spacer"
+                && !scene.isExiting(node.nodeId) && scene.hasNode(node.nodeId)
+        }
+        func firstChildren(_ parent: Int) -> (first: Int?, single: Bool) {
+            var first: Int?
+            var i = parent + 1
+            while i < flatNodes.count, let p = flatNodes[i].parentIndex, p >= parent {
+                if live(i, parent: parent) {
+                    if first != nil { return (first, false) }
+                    first = i
                 }
-                guard childCount == 1, let first = firstChild else { break }
-                var hasGrandchild = false
-                var k = first + 1
-                while k < flatNodes.count {
-                    guard let p = flatNodes[k].parentIndex, p >= first else { break }
-                    if p == first, !scene.isExiting(flatNodes[k].nodeId), scene.hasNode(flatNodes[k].nodeId) {
-                        hasGrandchild = true
+                i += 1
+            }
+            return (first, first != nil)
+        }
+        let stack = layoutObservers.bottomChildren[index]?.first {
+            flatNodes[$0].el.growthSpec != nil && live($0, parent: index)
+        }
+        var container = stack ?? index
+        while flatNodes[container].el.growthSpec == nil {
+            let children = firstChildren(container)
+            guard children.single, let first = children.first, firstChildren(first).first != nil else { break }
+            container = first
+        }
+
+        var base = wideScrollLayouts[viewport.path]?.origin ?? 0
+        var branch = container
+        var current = container
+        while current != index {
+            let parent = flatNodes[current]
+            base += Double(parent.localRect.top) - Double(parent.growthRowProjectionY)
+            branch = current
+            guard let next = parent.parentIndex else { break }
+            current = next
+        }
+        var ancestorShift = 0.0
+        var ancestorsSettled = true
+        func row(_ i: Int) -> ScrollRowSample {
+            let node = flatNodes[i]
+            let height = node.committedLayoutTarget.height
+            let currentHeight = growthRows[(node.el.foldGlideSpec == nil ? "growth:" : "fold:") + node.path]?.track.h
+            let heightSettled = currentHeight.map { abs($0 - height) <= 1e-4 } ?? true
+            let shift = growthSnapOffsetY(for: node)
+            let top = base + Double(node.localRect.top) - Double(node.growthRowProjectionY)
+            return ScrollRowSample(
+                edges: ScrollRowEdges(id: node.nodeId, top: top, bottom: top + Double(height)),
+                settled: ancestorsSettled && abs(shift) <= 1e-4 && heightSettled,
+                heightSettled: heightSettled, shift: ancestorShift + Double(shift)
+            )
+        }
+        func lastChild(_ parent: Int, record: Bool) -> Int? {
+            var last: Int?
+            var i = parent + 1
+            while i < flatNodes.count, let p = flatNodes[i].parentIndex, p >= parent {
+                if live(i, parent: parent) {
+                    if record { scratch.rows.append(row(i)) }
+                    last = i
+                }
+                i += 1
+            }
+            return last
+        }
+
+        var last = lastChild(container, record: pinned)
+        var tail = pinned ? scratch.rows.last : last.map(row)
+        // A fold can wrap a second stack whose tail is already stationary
+        // while the enclosing row is still opening. Include both translations
+        // on the commit frame so that the nested row keeps its original grid.
+        if !growthStacks.isEmpty && (flatNodes[container].el.growthSpec == nil || growthStacks.count > 1) {
+            while var probe = last, let entry = tail {
+                guard !flatNodes[probe].el.layout.scrollAxes.contains(.vertical) else { break }
+                base = entry.edges.top
+                ancestorShift = entry.shift
+                ancestorsSettled = entry.settled
+                var nested: Int?
+                for _ in 0..<8 {
+                    guard let child = lastChild(probe, record: false) else { break }
+                    let node = flatNodes[child]
+                    if node.el.layout.scrollAxes.contains(.vertical) { break }
+                    let sample = row(child)
+                    base = sample.edges.top
+                    ancestorShift = sample.shift
+                    ancestorsSettled = sample.settled
+                    if node.el.growthSpec != nil && growthStacks[node.path] != nil {
+                        nested = child
                         break
                     }
-                    k += 1
+                    probe = child
                 }
-                guard hasGrandchild else { break }
-                container = first
-                if flatNodes[container].el.growthSpec != nil { break }
+                guard let nested, let child = lastChild(nested, record: pinned) else { break }
+                last = child
+                tail = pinned ? scratch.rows.last : row(child)
             }
         }
-        let vPath = flatNodes[container].path
-        let vState = virtualLists[vPath] ?? virtualLists.values.first(where: { $0.scrollPath == vPath && !$0.nested })
-        let virtualBefore: Float = vState?.lastMountedSnapshot.map { snap in
-            Snap.grid(snap.topSpacerH, scale: pixelScale)
-        } ?? 0.0
-        var lastChild: Int? = nil
-        var j = container + 1
-        while j < flatNodes.count {
-            guard let p = flatNodes[j].parentIndex, p >= container else { break }
-            if p == container, !scene.isExiting(flatNodes[j].nodeId), scene.hasNode(flatNodes[j].nodeId) {
-                lastChild = j
+        // A sibling extending past this wrapper can independently control the
+        // bottom offset. In that case never subtract the wrapper's row slide.
+        var controls = true
+        if branch != index {
+            func end(_ i: Int) -> Double {
+                let node = flatNodes[i]
+                let trailing = growthStacks[node.path]?.trailingSpace ?? 0
+                return Double(node.targetRect.top - viewport.targetRect.top) + Double(node.targetRect.height - trailing)
             }
-            j += 1
+            let bottom = end(branch)
+            var i = index + 1
+            while i < flatNodes.count, let p = flatNodes[i].parentIndex, p >= index {
+                if i != branch, live(i, parent: index), end(i) > bottom + 0.5 { controls = false; break }
+                i += 1
+            }
         }
-        guard let last = lastChild else {
-            return (nil, true, virtualBefore)
-        }
-        let node = flatNodes[last]
-        let settled = abs(node.growthRowProjectionY) <= 1e-4
-        return ((node.nodeId, node.targetRect.top - top), settled, virtualBefore)
+        return ScrollPhaseSample(tail: tail, controlsScroll: controls)
     }
 
-    /// Advances `SnapPhase` for vertical scroll viewport `node` and returns its vertical device-pixel
-    /// phase in `[-0.5, 0.5)` (`af40644a8`).
-    func advanceSnapPhase(for node: FlatNode, drawnY: Float, scale: Float) -> Float {
-        guard node.el.layout.scrollAxes.contains(.vertical) else { return 0.0 }
-        let path = node.path
-        var phase = snapPhases[path] ?? .unseen
-        let commitGen = UInt64(viewCommitCount)
+    /// Preview the child's pixel-grid position without advancing its hold.
+    /// Both capture bounds and actual paint must use the same sample.
+    func childScrollSample(path: String, extraY: Float, scale: Float)
+        -> (offset: Double, exact: Double, pinned: Bool, drawn: Double, next: PixelHold) {
+        let offset = preciseScrollOffset(path: path).y
+        let exact = offset + Double(extraY)
         let pinned = wasPinnedToBottom.contains(path)
-        let out: Float
-        if phase.needsSample(commitGen: commitGen, pinned: pinned, scale: scale) {
-            let sample = scrollSnapSample(for: node.index)
-            out = phase.step(.paint(
-                commitGen: commitGen,
-                drawn: drawnY,
-                pinned: pinned,
-                tail: sample.tail,
-                tailSettled: sample.settled,
-                virtualBefore: sample.virtualBefore,
-                scale: scale
-            ))
+        let hold = slice2State.pixelHolds[path] ?? .unseen
+        let (drawn, next) = hold.draw(exact64: exact, offset64: offset, pinned: pinned, scale: scale)
+        return (offset, exact, pinned, drawn, next)
+    }
+
+    /// Swift's scene already includes the projected Float scroll displacement.
+    /// Preserve its low bits here, then restore them only in the paint calculation.
+    func inheritScroll(
+        _ node: borrowing FlatNode, extraY: Float, scale: Float, snap: inout PixelSnap.Inherit,
+        stepGlide: Bool = true
+    ) {
+        var drawnY: Double?
+        defer {
+            if stepGlide { stepNodeRigidGlide(node, scale: scale, snap: &snap, drawnY: drawnY) }
+        }
+        if stickySnap.tracking && node.el.layout.scrollAxes.contains(.vertical) {
+            stickySnap.recordViewport(node.index, snap)
+        }
+        let virtual = node.virtualWindowSnapOriginY
+        if virtual != 0 {
+            snap.grow(virtual)
+            snap.shiftPhase(by: -Double(virtual) * Double(scale))
+        }
+        snap.scroll(0, by: -node.scrollShift.x)
+        guard node.el.layout.scrollAxes.contains(.vertical) else {
+            snap.scroll(1, by: -(node.scrollShift.y + extraY))
+            return
+        }
+        let path = node.path
+        let origin = wideScrollLayouts[path]?.origin ?? 0
+        let (offset, exact, pinned, drawn, next) = childScrollSample(path: path, extraY: extraY, scale: scale)
+        slice2State.pixelHolds[path] = next
+        drawnY = drawn
+
+        var phase = snapPhases[path] ?? .unseen
+        let commit = layoutCommitGen
+        let value: SnapPhase.Value
+        if phase.needsSample(commitGen: commit, pinned: pinned, scale: scale) {
+            let sample = scrollSnapSample(for: node.index, pinned: pinned, scratch: &scrollPhaseScratch)
+            let slack = slice2State.scrollSlacks[path]?.height ?? 0
+            value = phase.paint(commit: commit, drawn: drawn, exact: exact, pinned: pinned,
+                                sample: sample, tracksShift: drawn > 0 && exact > 0 && offset > 0 && slack == 0,
+                                scale: scale, scratch: &scrollPhaseScratch)
         } else {
-            out = phase.step(.still(drawn: drawnY))
+            phase.noteStill(drawn: drawn, exact: exact)
+            value = phase.current
         }
         snapPhases[path] = phase
-        return out
+        let projected = drawn - origin
+        snap.inScroll = true
+        snap.scrollError += Double(node.scrollShift.y) + Double(extraY) - projected
+        snap.scrollWide(by: -projected)
+        snap.combinePhase(value)
+        if origin != 0 { snap.shiftPhase(by: -origin * Double(scale)) }
     }
 }
 
@@ -434,6 +503,9 @@ internal extension Runtime {
 public struct ScrollNudge: Sendable, Equatable {
     /// How long an instant scroll holds hover: two frames at 60 Hz.
     public static let nudgeHold: Double = 2.0 / 60.0
+    /// During a continuous wheel gesture, hovering a newly scrolled item
+    /// waits for 100 ms of stillness. The old item still leaves immediately.
+    public static let handHold: Double = 0.1
     private static let slack: Double = 1e-6
 
     /// Where the hold stands (`nudge.rs::Hold`).
@@ -468,10 +540,14 @@ public struct ScrollNudge: Sendable, Equatable {
 
     @discardableResult
     public static func step(seq: inout Seq, state: inout Hold, event: Event) -> Effects<Effect> {
+        step(seq: &seq, state: &state, event: event, hold: nudgeHold)
+    }
+
+    private static func step(seq: inout Seq, state: inout Hold, event: Event, hold: Double) -> Effects<Effect> {
         switch event {
         case .arm(let now):
             let attempt = seq.nextAttempt()
-            let due = now + nudgeHold
+            let due = now + hold
             state = .held(attempt: attempt, due: due)
             return .one(.wakeAt(due))
         case .due(let attempt, let now):
@@ -486,6 +562,11 @@ public struct ScrollNudge: Sendable, Equatable {
     @discardableResult
     public mutating func arm(now: Double) -> Effects<Effect> {
         Self.step(seq: &seq, state: &state, event: .arm(now: now))
+    }
+
+    @discardableResult
+    public mutating func armFor(_ now: Double, hold: Double) -> Effects<Effect> {
+        Self.step(seq: &seq, state: &state, event: .arm(now: now), hold: hold)
     }
 
     /// A frame at `now`: a hold that came due ends.
@@ -542,6 +623,8 @@ public struct ScrollHand: Sendable, Equatable {
     public var scrolling: Bool
     /// A hand or an app's instant jump moved it since `El::onScrollOffset` was last told.
     public var byHand: Bool
+    /// Highest-priority movement since the last observer delivery.
+    public var source: ScrollSource
     /// A hand scrolled while the growth stack moved: no shrink glide until it settles.
     public var shrinkCut: Bool
     /// The growth stack's layout end while its rows still move.
@@ -551,12 +634,14 @@ public struct ScrollHand: Sendable, Equatable {
         direct: Bool = false,
         scrolling: Bool = false,
         byHand: Bool = false,
+        source: ScrollSource = .none,
         shrinkCut: Bool = false,
         laid: Double? = nil
     ) {
         self.direct = direct
         self.scrolling = scrolling
         self.byHand = byHand
+        self.source = source
         self.shrinkCut = shrinkCut
         self.laid = laid
     }
@@ -575,8 +660,9 @@ public enum ScrollMode: Sendable, Equatable {
 
     public enum Event: Sendable, Equatable {
         case moved
+        case source(ScrollSource)
         case hold
-        case coast(moving: Bool)
+        case coast(moving: Bool, source: ScrollSource = .none)
         case still
         case growth(moving: Bool)
         case step(xV: Float)
@@ -589,7 +675,10 @@ public enum ScrollMode: Sendable, Equatable {
     }
 
     public enum Effect: Sendable, Equatable {
-        case tell
+        case tell(byHand: Bool, source: ScrollSource)
+
+        /// Compatibility with the original hand-only event.
+        public static var tell: Self { .tell(byHand: true, source: .none) }
     }
 
     // Task-local write counter for deterministic parity testing without cross-task races.
@@ -701,10 +790,13 @@ public enum ScrollMode: Sendable, Equatable {
         switch event {
         case .moved:
             mode.hand.direct = true
+        case .source(let source):
+            mode.hand.source = mode.hand.source.merged(with: source)
         case .hold:
             mode.hand.scrolling = true
             mode.hand.byHand = true
-        case .coast(let moving):
+        case .coast(let moving, let source):
+            mode.hand.source = mode.hand.source.merged(with: source)
             mode.hand.scrolling = moving
             mode.hand.byHand = mode.hand.byHand || moving
             mode.hand.direct = false
@@ -722,9 +814,11 @@ public enum ScrollMode: Sendable, Equatable {
         case .laid(let laid):
             mode.hand.laid = laid
         case .take:
-            let was = mode.hand.byHand
+            let byHand = mode.hand.byHand
+            let source = mode.hand.source
             mode.hand.byHand = false
-            return was ? .one(.tell) : .none
+            mode.hand.source = .none
+            return byHand || source != .none ? .one(.tell(byHand: byHand, source: source)) : .none
         case .halt:
             if !mode.pinned() {
                 mode = mode.toRest()
@@ -808,6 +902,9 @@ public enum TouchEvent: Sendable, Equatable {
     case move(id: NodeId, d: Float)
     case tick(id: NodeId, horizontal: Bool, overflow: Double, dt: Float)
     case settled(moving: Bool)
+    /// A correction to content before the current anchor keeps the same
+    /// content beneath the finger for subsequent absolute pan samples.
+    case anchorShift(id: NodeId, horizontal: Bool, delta: Double)
 
     public static func == (lhs: TouchEvent, rhs: TouchEvent) -> Bool {
         switch (lhs, rhs) {
@@ -823,6 +920,8 @@ public enum TouchEvent: Sendable, Equatable {
             return li == ri && lh == rh && lo == ro && ldt == rdt
         case (.settled(let lm), .settled(let rm)):
             return lm == rm
+        case (.anchorShift(let li, let lh, let ld), .anchorShift(let ri, let rh, let rd)):
+            return li == ri && lh == rh && ld == rd
         default:
             return false
         }
@@ -837,6 +936,19 @@ public enum TouchEffect: Sendable, Equatable {
     case pan(id: NodeId, origin: Double, horizontal: Bool, d: Float)
     case hold(id: NodeId, horizontal: Bool, overflow: Double)
     case coast(id: NodeId, horizontal: Bool, overflow: Double, dt: Float)
+}
+
+/// Only an active contact has an absolute origin to rebase. A released
+/// viewport can still be outside its extent until its edge return settles.
+public enum TouchHold: Sendable, Equatable {
+    case none, active, coasting
+}
+
+extension TouchScroll {
+    public static func holdFor(_ state: TouchScroll?, id: NodeId, horizontal: Bool) -> TouchHold {
+        guard let state, state.id == id, state.horizontal == horizontal else { return .none }
+        return state.coasting ? .coasting : .active
+    }
 }
 
 /// Pure transition & edge-return math for touch scrolling (`touch.rs::step`, `touch.rs::rebound`).
@@ -900,6 +1012,16 @@ public enum TouchScrollMachine: Sendable {
                 return .one(.hold(id: id, horizontal: horizontal, overflow: overflow))
             }
 
+        case (.held(let owner, let origin, let axis), .anchorShift(let id, let horizontal, let delta))
+            where id == owner && horizontal == axis && delta.isFinite:
+            state = .held(id: id, origin: origin + delta, horizontal: horizontal)
+            return .none
+
+        case (.dragging(let owner, let origin, let axis), .anchorShift(let id, let horizontal, let delta))
+            where id == owner && horizontal == axis && delta.isFinite:
+            state = .dragging(id: id, origin: origin + delta, horizontal: horizontal)
+            return .none
+
         case (.some(let t), .settled(moving: false)) where t.coasting:
             state = nil
             return .none
@@ -907,6 +1029,14 @@ public enum TouchScrollMachine: Sendable {
         default:
             return .none
         }
+    }
+
+    /// Maps a raw pan coordinate to its visual offset. Keep the constants in
+    /// sync with the inverse used when a held viewport changes bounds.
+    public static func rubberBand(_ to: Double, max: Double) -> Double {
+        let edge = min(Swift.max(0, to), Swift.max(0, max))
+        let pull = (to - edge) * TrackpadMomentum.rubberCoeff
+        return edge + pull / (1 + abs(pull) / TrackpadMomentum.rubberDim)
     }
 
     /// A critically damped edge return, integrated exactly for variable frame times (`touch.rs::rebound`).
@@ -926,6 +1056,19 @@ public enum TouchScrollMachine: Sendable {
 
 /// Scroll watcher state machine (`watch.rs::Watch`, `watch.rs::step`, `@TaskLocal` state).
 public enum ScrollWatch: Sendable {
+    /// A movement's source is consumed once. Clearing it on the next idle
+    /// frame must not notify the listener again or overwrite its snapshot.
+    internal static func sameGeometry(_ previous: ScrollPos?, _ current: ScrollPos) -> Bool {
+        guard var previous else { return false }
+        previous.source = current.source
+        return previous == current
+    }
+
+    internal static func moved(from previous: SIMD2<Double>?, to at: ScrollPos) -> Bool {
+        guard let old = previous else { return false }
+        return abs(old.x - at.offset64.x) > 0.01 || abs(old.y - at.offset64.y) > 0.01
+    }
+
     /// Runs `operation` with task-local `scrollWatchState()` bound to `(scrolled, instant, now)`.
     public static func withState<T>(
         scrolled: Bool,
@@ -975,8 +1118,7 @@ public enum ScrollWatch: Sendable {
         case .seen(let at, let f, let byHand):
             guard let f else { return .none }
             let prev = watch.told
-            watch.told = at
-            let changed = prev != at
+            let changed = !sameGeometry(prev, at)
             let newHandler = watch.handler !== f
             if newHandler {
                 watch.handler = f
@@ -984,9 +1126,8 @@ public enum ScrollWatch: Sendable {
             if !changed && !newHandler {
                 return .none
             }
-            let scrolled = byHand && (prev.map { old in
-                abs(old.offset.x - at.offset.x) > 0.01 || abs(old.offset.y - at.offset.y) > 0.01
-            } ?? false)
+            watch.told = at
+            let scrolled = byHand && moved(from: prev?.offset64, to: at)
             return .one(.tell(at: at, scrolled: scrolled))
         }
     }
@@ -1050,32 +1191,112 @@ public struct ScrollSlack: Sendable, Equatable {
 
     public var height: Float { track.h }
 
-    public var moving: Bool { track.h > 0.0 || stepped }
+    public var moving: Bool {
+        if case .closing = phase, height != 0 { return true }
+        return stepped
+    }
+
+    /// Animation time of the next transition out of a stationary hold.
+    public var holdWakeAt: Double? {
+        guard case .held(let grewAt) = phase, height > 0, grewAt.isFinite else { return nil }
+        return grewAt + Self.slackWait
+    }
 
     /// No slack, in a window of this size.
     public static func landed(window: (Float, Float)) -> ScrollSlack {
         ScrollSlack(window: window)
     }
 
-    /// Moves the phase on at `now` with `dt` of frame time (`bottom.rs::Slack::settle`).
-    public mutating func settle(growing: Bool, now: Double, dt: Float, spec: GrowthSpec) {
-        if growing {
-            phase = .held(grewAt: now)
-            track.v = 0.0
-        }
-        if track.h <= 1.0 / 128.0 {
+    /// Transfer slack into a scroll offset without changing the painted position.
+    /// What extends past the available content stays as unstepped space.
+    mutating func fold(into offset: Double, maximum: Double) -> Double {
+        let h = Double(height)
+        guard h != 0 else { return offset }
+        let to = h > 0 ? max(offset, min(offset + h, maximum)) : min(maximum, max(0, offset + h))
+        guard to != offset else { return offset }
+        let left = Float(offset + h - to)
+        if abs(left) <= 1.0 / 128.0 {
             track = GrowTrack()
-            if case .closing = phase {
-                phase = .waited
+            phase = .waited
+        } else {
+            track.h = left
+            track.v = 0
+            track.age = 0
+        }
+        stepped = false
+        return to
+    }
+
+    mutating func cancelNegative() -> Float {
+        guard height < 0 else { return 0 }
+        let h = height
+        track = GrowTrack()
+        phase = .waited
+        stepped = false
+        return h
+    }
+
+    /// Pinned growth uses newly freed room before creating positive slack.
+    /// When a dock borrows room from the viewport, settled rows glide up.
+    mutating func stepEdges(_ next: SIMD2<Float>, held: Bool, short: Float, limit: Float, offset: Float,
+                            grown: Float, growing: Bool, now: Double) {
+        let old = height
+        var delta: Float = 0
+        if let edges, !follow {
+            let bounded = short > 0.5 || next.y < edges.y
+            let b0 = bounded ? min(edges.y, limit) : edges.y
+            let b1 = bounded ? min(next.y, limit) : next.y
+            let d = b1 >= b0
+                ? max(0, b1 - b0 - max(0, next.x - edges.x))
+                : min(0, b1 - b0 - min(0, next.x - edges.x))
+            if held || d < 0 { delta = d }
+        }
+        let room: Float
+        if delta >= 0 {
+            let base = old + delta
+            room = base > 0 ? max(0, base - grown) : base
+        } else {
+            room = (old > 0 ? max(0, old - grown) : old) + delta
+        }
+        track.h = max(-max(0, offset), room)
+        if (old < 0 && height > 0) || (old > 0 && height < 0) {
+            track.v = 0
+            track.age = 0
+            if old < 0 { phase = growing ? .held(grewAt: now) : .waited }
+        }
+        edges = next
+    }
+
+    /// Held positive space closes after growth rests. Borrowed space closes immediately.
+    public mutating func settle(growing: Bool, now: Double, dt: Float, spec: GrowthSpec) {
+        if abs(height) <= 1.0 / 128.0 {
+            track = GrowTrack()
+            if case .closing = phase { phase = .waited }
+            return
+        }
+        if height < 0 {
+            if case .held = phase {
+                phase = .closing(acc: 0)
+                track.age = 0
+                track.v = 0
             }
-        } else if case .held(let grewAt) = phase, now - grewAt >= Self.slackWait {
-            phase = .closing(acc: 0.0)
-            track.age = 0.0
-            track.v = 0.0
+        } else {
+            if growing {
+                phase = .held(grewAt: now)
+                track.v = 0
+            }
+            if case .held(let grewAt) = phase, now + 1e-6 >= grewAt + Self.slackWait {
+                phase = .closing(acc: 0)
+                track.age = 0
+                track.v = 0
+            }
         }
         if case .closing(let acc) = phase {
+            var edge = spec.edge
+            edge.maskMax = 0
+            edge.floor = 0
             for step in GrowthSteps(duration: acc + dt) {
-                track.step(by: step, spring: spec.spring, edge: spec.edge, carryingTail: false)
+                track.step(by: step, spring: spec.spring, edge: edge, carryingTail: false)
             }
             if track.moving {
                 phase = .closing(acc: 0)

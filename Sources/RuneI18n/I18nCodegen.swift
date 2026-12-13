@@ -105,7 +105,7 @@ public enum I18nCodegen {
     /// placeholders across locales, writes each locale's blob (`<id>.txt` and `<id>.spans`) into
     /// `i18n/` beside `outputFile`, and writes deterministic Swift source code to `outputFile`.
     ///
-    /// A web/WASI build keeps only the source locale's messages in the generated source and defers
+    /// A Swift browser build keeps only the source locale's messages in the generated source and defers
     /// non-source locales to run time (`Messages.later()`), as `generateLater` does on any target.
     @discardableResult
     public static func generate(
@@ -114,7 +114,7 @@ public enum I18nCodegen {
         enumName: String = "I18nKeys",
         strict: Bool = false
     ) throws -> I18nCodegenResult {
-        #if os(WASI) || arch(wasm32)
+        #if os(WASI) && RUNE_BROWSER_TEXT
         let deferOthers = true
         #else
         let deferOthers = false
@@ -126,6 +126,26 @@ public enum I18nCodegen {
             strict: strict,
             later: deferOthers
         )
+    }
+
+    /// Cross-compile on a native host for an explicit target triple. Only
+    /// wasm32-unknown-unknown automatically defers translated locale blobs.
+    /// Swift browser apps built as WASI can use generateLater explicitly.
+    @discardableResult
+    public static func generate(
+        from directory: URL,
+        to outputFile: URL,
+        targetTriple: String,
+        enumName: String = "I18nKeys",
+        strict: Bool = false
+    ) throws -> I18nCodegenResult {
+        try writeOutputs(from: directory, to: outputFile, enumName: enumName, strict: strict,
+                         later: isBrowserTarget(targetTriple))
+    }
+
+    internal static func isBrowserTarget(_ triple: String) -> Bool {
+        let components = triple.split(separator: "-", omittingEmptySubsequences: false)
+        return components.count >= 3 && components[0] == "wasm32" && components[2] == "unknown"
     }
 
     /// As `generate(from:to:enumName:strict:)`, with only the source locale's messages embedded
@@ -291,12 +311,14 @@ public enum I18nCodegen {
         }
 
         var blobsByLocale: [String: I18nLocaleBlob] = [:]
-        for locale in manifest.locales {
+        let chains = LocaleFallback.chains(manifest.locales.map(\.tag))
+        for (index, locale) in manifest.locales.enumerated() {
             let map = messagesByLocale[locale.id] ?? [:]
-            let isolate: ((String) -> String?)? = (locale.rtl && !sourceLocale.rtl)
-                ? { key in sourceMessages[key] }
-                : nil
-            let (text, spans) = Catalog.blob(keys: keys, message: { map[$0] }, isolate: isolate)
+            let (text, spans) = Catalog.blob(keys: keys, message: { map[$0] }, isolate: { key in
+                LocaleFallback.isolatedFallback(key, plurals: plurals, chain: chains[index],
+                    isRTL: { manifest.locales[$0].rtl },
+                    message: { messagesByLocale[manifest.locales[$0].id]?[$1] })
+            })
             blobsByLocale[locale.id] = I18nLocaleBlob(text: text, spans: spans)
         }
 
@@ -305,7 +327,6 @@ public enum I18nCodegen {
             keys: keys,
             plurals: plurals,
             locales: manifest.locales,
-            messagesByLocale: messagesByLocale,
             blobsByLocale: blobsByLocale,
             later: later
         )
@@ -388,12 +409,10 @@ public enum I18nCodegen {
         keys: [String],
         plurals: [String],
         locales: [I18nManifestLocale],
-        messagesByLocale: [String: [String: String]],
         blobsByLocale: [String: I18nLocaleBlob],
         later: Bool
     ) -> String {
         let sourceLocale = locales[0]
-        let sourceMap = messagesByLocale[sourceLocale.id] ?? [:]
         let pluralSet = Set(plurals)
 
         var lines: [String] = []
@@ -483,8 +502,11 @@ public enum I18nCodegen {
                 lines.append("            Catalog(locale: LocaleInfo(id: \(swiftStringLiteral(locale.id)), tag: \(swiftStringLiteral(locale.tag)), label: \(swiftStringLiteral(locale.label)), rtl: \(locale.rtl)), entries: [:]),")
                 continue
             }
-            let map = messagesByLocale[locale.id] ?? [:]
-            let isolateRTL = locale.rtl && !sourceLocale.rtl
+            let blob = blobsByLocale[locale.id] ?? I18nLocaleBlob(text: "", spans: [])
+            let messages = Messages(text: blob.text, spans: blob.spans)
+            func translated(_ key: String) -> String? {
+                Catalog.find(keys, name: key).flatMap(messages.get)
+            }
             lines.append("            Catalog(locale: LocaleInfo(id: \(swiftStringLiteral(locale.id)), tag: \(swiftStringLiteral(locale.tag)), label: \(swiftStringLiteral(locale.label)), rtl: \(locale.rtl)), entries: [")
 
             // Emit single keys (excluding plural category keys belonging to `plurals`)
@@ -494,12 +516,8 @@ public enum I18nCodegen {
                    PluralCategory(rawValue: String(key[key.index(after: dot)...])) != nil {
                     continue
                 }
-                if let msg = map[key] {
+                if let msg = translated(key) {
                     lines.append("                \(swiftStringLiteral(key)): .single(Template(\(swiftStringLiteral(msg)))),")
-                } else if isolateRTL, let srcMsg = sourceMap[key] {
-                    // Wrap untranslated LTR fallback in LRI..PDI for RTL locales.
-                    let isolated = "\u{2066}\(srcMsg)\u{2069}"
-                    lines.append("                \(swiftStringLiteral(key)): .single(Template(\(swiftStringLiteral(isolated)))),")
                 }
             }
 
@@ -508,10 +526,8 @@ public enum I18nCodegen {
                 var formPairs: [(PluralCategory, String)] = []
                 for cat in PluralCategory.allCases {
                     let fullKey = "\(base).\(cat.rawValue)"
-                    if let msg = map[fullKey] {
+                    if let msg = translated(fullKey) {
                         formPairs.append((cat, msg))
-                    } else if isolateRTL, let srcMsg = sourceMap[fullKey] {
-                        formPairs.append((cat, "\u{2066}\(srcMsg)\u{2069}"))
                     }
                 }
                 if !formPairs.isEmpty {

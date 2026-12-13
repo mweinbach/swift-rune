@@ -139,6 +139,22 @@ struct RuneParityTests {
         #expect(failReport.unmappedFiles == ["crates/rune-motion/src/extra.rs"])
     }
 
+    @Test func recordSyncCountsProductsIncludingAliases() throws {
+        let manifest = """
+        {"products":[
+            {"name":"Rune","targets":["Rune"],"type":{"library":["automatic"]}},
+            {"name":"RuneApp","targets":["Rune"],"type":{"library":["dynamic"]}},
+            {"name":"rune","targets":["RuneCLI"],"type":{"executable":null}},
+            {"name":"rune-dev-guard","targets":["RuneCLI"],"type":{"executable":null}},
+            {"name":"Task","type":{"plugin":null}}
+        ]}
+        """
+        let counts = try SyncRecorder.productCounts(in: Data(manifest.utf8))
+        #expect(counts.libraries == 2)
+        #expect(counts.executables == 2)
+        #expect(throws: ParityError.self) { try SyncRecorder.productCounts(in: Data("{}".utf8)) }
+    }
+
     @Test("diff-commits maps git commits since temp .upstream-sync.json to Swift targets and test commands")
     func commitDiffMappingAgainstTempGitRepo() throws {
         let root = try makeTempDir("gitdiff")
@@ -212,6 +228,125 @@ struct RuneParityTests {
         #expect(report.changes[0].testCommand == expectedCommand)
         #expect(report.affectedTargets == ["RuneMotion"])
         #expect(report.testCommands == [expectedCommand])
+
+        // Quoted, non-ASCII and renamed paths must survive git's machine-readable output.
+        #if os(Windows)
+        let renamed = "crates/rune-motion/src/échantillon 1.rs"
+        #else
+        let renamed = "crates/rune-motion/src/échantillon\t1.rs"
+        #endif
+        _ = try git("mv", "crates/rune-motion/src/spring.rs", renamed)
+        _ = try git("commit", "-m", "rename spring")
+        let drift = try ParityMapper.diffCommits(
+            upstreamRoot: upstream, mapURL: mapURL, syncURL: syncURL, since: "HEAD~1"
+        )
+        #expect(drift.changes.map(\.upstreamFile) == [renamed])
+        #expect(drift.unmappedChanges == [renamed])
+        #expect(drift.affectedTargets == ["RuneMotion"])
+    }
+
+    @Test("Status and commit diffs resolve nested examples, themes, support files and tools consistently")
+    func nestedMappings() throws {
+        let root = try makeTempDir("nested")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let upstream = root.appendingPathComponent("upstream")
+        let swift = root.appendingPathComponent("swift")
+        let mapURL = root.appendingPathComponent("upstream-map.json")
+        let sources = [
+            "crates/ui/src/lib.rs", "crates/ui/src/boot.js", "crates/ui/src/kernel.metallib",
+            "crates/ui/examples/bench/main.rs", "crates/ui/examples/bench/fs.wgsl",
+            "crates/ui/tests/bench.rs", "themes/dusk/src/lib.rs", "tools/guard/src/main.rs",
+            "examples/window/src/main.rs", "examples/window/src/bare.rs",
+        ]
+        for source in sources {
+            let url = upstream.appendingPathComponent(source)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+        }
+        for dir in ["Core", "Window", "Bare", "Bench", "Guard", "Dusk", "Tests"] {
+            try FileManager.default.createDirectory(at: swift.appendingPathComponent(dir), withIntermediateDirectories: true)
+        }
+        let map = UpstreamMap(
+            version: 2, upstreamRepo: "local",
+            crates: [
+                CrateMapping(
+                    upstreamPath: "crates/ui", swiftTarget: "UI", swiftPath: "Core", testTarget: "UITests",
+                    moduleMappings: [
+                        ModuleMapping(upstream: "src/lib.rs", swift: ["Core"]),
+                        ModuleMapping(upstream: "crates/ui/src/boot.js", swift: ["Core"]),
+                        ModuleMapping(upstream: "src/kernel.metallib", swift: ["Core"]),
+                    ]
+                )
+            ],
+            themes: [
+                ThemeMapping(
+                    upstreamPath: "themes/dusk", swiftTarget: "Dusk", swiftPath: "Dusk",
+                    swiftOnly: ["Dusk/Extension.swift"],
+                    moduleMappings: [ModuleMapping(upstream: "src/lib.rs", swift: ["Dusk/Palette.swift"])]
+                )
+            ],
+            examples: [
+                ExampleMapping(
+                    upstreamName: "window", upstreamPath: "examples/window", swiftProduct: "window",
+                    swiftTarget: "Window", swiftPath: "Window"
+                )
+            ],
+            crateExamples: [
+                CrateExampleMapping(
+                    upstreamPath: "crates/ui/examples/bench", status: "ported",
+                    swiftTarget: "Bench", swiftPath: "Bench", testTarget: "ExampleTests"
+                )
+            ],
+            extraBins: [
+                CrateExampleMapping(upstreamPath: "tools/guard", status: "ported", swiftTarget: "Guard", swiftPath: "Guard"),
+                CrateExampleMapping(
+                    upstreamPath: "examples/window/src/bare.rs", status: "ported", swiftTarget: "Bare", swiftPath: "Bare"
+                )
+            ],
+            extraMappings: [
+                ModuleMapping(upstream: "crates/ui/tests/bench.rs", swift: ["Tests/Bench.swift"], testTarget: "BenchTests")
+            ]
+        )
+        try JSONEncoder().encode(map).write(to: mapURL)
+        let decoded = try ParityMapper.loadMap(at: mapURL)
+        #expect(decoded == map)
+        let initial = try ParityMapper.checkStatus(upstreamRoot: upstream, swiftRoot: swift, mapURL: mapURL)
+        #expect(!initial.passed)
+        #expect(initial.unmappedFiles.isEmpty)
+        #expect(initial.missingSwiftPaths == ["Dusk/Extension.swift", "Dusk/Palette.swift", "Tests/Bench.swift"])
+        for missing in initial.missingSwiftPaths {
+            try Data().write(to: swift.appendingPathComponent(missing))
+        }
+        let complete = try ParityMapper.checkStatus(upstreamRoot: upstream, swiftRoot: swift, mapURL: mapURL)
+        #expect(complete.passed)
+        #expect(complete.totalRustFiles == 7)
+        #expect(complete.totalWgslFiles == 1)
+
+        let example = ParityMapper.mapUpstreamFile("crates/ui/examples/bench/fs.wgsl", using: map)
+        #expect(example.swiftTarget == "Bench")
+        #expect(example.testCommand?.hasSuffix("--filter ExampleTests") == true)
+        let test = ParityMapper.mapUpstreamFile("crates/ui/tests/bench.rs", using: map)
+        #expect(test.swiftTarget == "UI")
+        #expect(test.swiftFiles == ["Tests/Bench.swift"])
+        #expect(test.testCommand?.hasSuffix("--filter BenchTests") == true)
+        #expect(ParityMapper.mapUpstreamFile("examples/window/src/bare.rs", using: map).swiftTarget == "Bare")
+        #expect(ParityMapper.mapUpstreamFile("tools/guard/src/main.rs", using: map).swiftTarget == "Guard")
+        #expect(ParityMapper.mapUpstreamFile("themes/dusk/src/lib.rs", using: map).swiftFiles == ["Dusk/Palette.swift"])
+        let added = [
+            "crates/ui/android/View.kt", "crates/ui/examples/benches.rs",
+            "crates/ui/shaders/kernel.dxbc", "crates/ui/src/App.swift",
+            "crates/ui/src/unknown.mjs", "crates/ui/vendor/grammar.wasm",
+            "themes/dusk/src/new.rs", "themes/dusk/tools/icons.py", "tools/other/src/lib.rs",
+        ]
+        for file in added {
+            let url = upstream.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+            #expect(!ParityMapper.mapUpstreamFile(file, using: map).mapped)
+        }
+        let drift = try ParityMapper.checkStatus(upstreamRoot: upstream, swiftRoot: swift, mapURL: mapURL)
+        #expect(!drift.passed)
+        #expect(drift.unmappedFiles == added)
     }
 
     @Test("compareTrees detects matching trees and reports node count and bbox deltas")

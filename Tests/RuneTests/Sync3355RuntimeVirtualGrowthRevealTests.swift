@@ -22,7 +22,7 @@ struct Sync3355RuntimeVirtualGrowthRevealTests {
 
     @Test("a tick drops the words that have finished")
     func aTickDropsTheWordsThatHaveFinished() throws {
-        var phase = WordRevealPhase.fading(shown: 12, words: [(0, 0.0), (5, 0.05), (9, 0.3)], fade: 0.1)
+        var phase = WordRevealPhase.fading(shown: 12, words: [.init(0, 0.0, 0.1), .init(5, 0.05, 0.1), .init(9, 0.3, 0.1)])
         phase.step(.tick(now: 0.2))
         let words = phase.fade?.words ?? []
         #expect(words.count == 1 && words.first?.startByte == 9 && words.first?.startTime == 0.3, "only the still-fading word is kept: \(words)")
@@ -37,7 +37,7 @@ struct Sync3355RuntimeVirtualGrowthRevealTests {
 
     @Test("a commit drops the words that finished before appending")
     func aCommitDropsTheWordsThatFinishedBeforeAppending() throws {
-        var phase = WordRevealPhase.fading(shown: 10, words: [(0, 0.0), (5, 0.05)], fade: 0.1)
+        var phase = WordRevealPhase.fading(shown: 10, words: [.init(0, 0.0, 0.1), .init(5, 0.05, 0.1)])
         phase.step(.commit(
             content: "0123456789 next",
             fade: 0.1,

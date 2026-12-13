@@ -53,6 +53,9 @@ public enum BadgeVariant: Sendable, Hashable {
     case neutral
     case accent
     case subtle
+    case warning
+    case danger
+    case success
 }
 
 /// Compact pill label (`rune_kit::Badge`).
@@ -61,9 +64,26 @@ public struct Badge: Sendable {
     public var variantValue: BadgeVariant = .neutral
     public var isStandard: Bool = false
     public var isHighContrast: Bool = false
+    public var isMono: Bool = false
+    private var leadingIcon: SVGIcon?
+    private var fillOverride: Color?
+    private var inkOverride: Color?
+    private var borderOverride: Color?
+    private static let gap: Float = 4
 
     public init(_ label: String) {
         self.labelText = label
+    }
+
+    public func fill(_ color: Color) -> Self { var c = self; c.fillOverride = color; return c }
+    public func color(_ color: Color) -> Self { var c = self; c.inkOverride = color; return c }
+    /// Transparent ink suppresses even a variant's default border.
+    public func borderColor(_ color: Color) -> Self { var c = self; c.borderOverride = color; return c }
+    public func colors(fill: Color, fg: Color, border: Color?) -> Self {
+        self.fill(fill).color(fg).borderColor(border ?? .transparent)
+    }
+    public func trailing<State>(_ element: El<State>) -> BadgeWithTrailing<State> {
+        BadgeWithTrailing(badge: self, leadingElement: nil, element: element)
     }
 
     public func variant(_ variant: BadgeVariant) -> Badge {
@@ -84,40 +104,156 @@ public struct Badge: Sendable {
         return copy
     }
 
-    public func build<State>(_ k: Kit) -> El<State> {
-        let c = k.c
-        let (h, px, radius, style): (Float, Float, Float, TextStyle) = isStandard
-            ? (18, 6, k.radius.xs, k.ty.textSmallMedium)
-            : (16, 4, 2, k.ty.smallMedium.lh(11))
-
-        let (fill, fg, borderColor): (Color, Color, Color?) = {
-            switch variantValue {
-            case .neutral where isStandard:
-                return (c.surfaceRaisedBase, c.stdText, c.borderWeak)
-            case .neutral:
-                return (c.layer02, c.textMuted, isHighContrast ? c.borderStrong : c.borderBase)
-            case .accent:
-                return (c.bgAccent, c.textContrast, nil)
-            case .subtle:
-                return (c.layer03, c.textMuted, nil)
-            }
-        }()
-
-        var badgeEl: El<State> = row()
-            .role(.group)
-            .label(labelText)
-            .liveRegion(.polite)
-            .h(h)
-            .px(px)
-            .center()
-            .rounded(radius)
-            .bg(fill)
-            .child(text(labelText).font(style).color(fg).noWrap().a11yHidden())
-        if let borderColor {
-            badgeEl = badgeEl.border(0.5, borderColor)
-        }
-        return badgeEl
+    public func icon(_ glyph: SVGIcon) -> Self {
+        var copy = self
+        copy.leadingIcon = glyph
+        return copy
     }
+
+    public func leading<State>(_ element: El<State>) -> BadgeWithLeading<State> {
+        var copy = self
+        copy.leadingIcon = nil
+        return BadgeWithLeading(badge: copy, element: element)
+    }
+
+    public func mono(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.isMono = on
+        return copy
+    }
+
+    private struct Metrics {
+        var height: Float
+        var padding: Float
+        var radius: Float
+        var font: TextStyle
+        var borderWidth: Float
+        var iconSize: Float
+    }
+
+    private func metrics(_ k: Kit) -> Metrics {
+        let base = isStandard ? k.ty.textSmallMedium : k.ty.smallMedium.lh(k.textSize(11))
+        var font = isMono ? k.ty.mono : base
+        font.size = base.size
+        font.weight = base.weight
+        font.lineHeight = base.lineHeight
+        let badge = k.badgeMetrics()
+        return Metrics(
+            height: isStandard ? k.textSize(18) : badge.height,
+            padding: isStandard ? 6 : badge.paddingX,
+            radius: badge.radius,
+            font: font,
+            borderWidth: badge.borderWidth,
+            iconSize: k.textSize(isStandard ? 14 : 12)
+        )
+    }
+
+    public func size(_ k: Kit) -> Vec2 { size(k, customLeading: false) }
+    public func measureWidth(_ k: Kit) -> Float { size(k).x }
+
+    fileprivate func size(_ k: Kit, customLeading: Bool, customTrailing: Bool = false) -> Vec2 {
+        let m = metrics(k)
+        let hasLeading = leadingIcon != nil || customLeading
+        var width = m.padding * 2 + (leadingIcon == nil ? 0 : m.iconSize)
+        let showLabel = !labelText.isEmpty || (!hasLeading && !customTrailing)
+        let slots = (hasLeading ? 1 : 0) + (showLabel ? 1 : 0) + (customTrailing ? 1 : 0)
+        width += Float(max(0, slots - 1)) * Self.gap
+        if showLabel {
+            let advance = TextMeasure.measure(labelText, style: m.font).x
+            width += advance.isFinite ? max(0, advance) : 0
+        }
+        return Vec2(width, m.height)
+    }
+
+    public func build<State>(_ k: Kit) -> El<State> { build(k, leading: nil) }
+
+    fileprivate func build<State>(_ k: Kit, leading custom: El<State>?, trailing: El<State>? = nil) -> El<State> {
+        let c = k.c
+        let m = metrics(k)
+        let defaultFill: Color, defaultInk: Color, defaultBorder: Color?
+        switch variantValue {
+        case .neutral where isStandard: (defaultFill, defaultInk, defaultBorder) = (c.surfaceRaisedBase, c.stdText, c.borderWeak)
+        case .neutral: (defaultFill, defaultInk, defaultBorder) = (c.layer02, c.textMuted, isHighContrast ? c.borderStrong : c.borderBase)
+        case .accent: (defaultFill, defaultInk, defaultBorder) = (c.bgAccent, c.textContrast, nil)
+        case .subtle: (defaultFill, defaultInk, defaultBorder) = (c.layer03, c.textMuted, nil)
+        case .warning: (defaultFill, defaultInk, defaultBorder) = (c.warning.bg, c.warning.fg, c.warning.border)
+        case .danger: (defaultFill, defaultInk, defaultBorder) = (c.danger.bg, c.danger.fg, c.danger.border)
+        case .success: (defaultFill, defaultInk, defaultBorder) = (c.success.bg, c.success.fg, c.success.border)
+        }
+
+        let fill = fillOverride ?? defaultFill
+        let fg = inkOverride ?? defaultInk
+        let border = borderOverride ?? defaultBorder
+        var badge: El<State> = row()
+            .role(.status).label(labelText).liveRegion(.polite)
+            .center().gap(Self.gap).h(m.height).px(m.padding)
+            .rounded(m.radius).bg(fill)
+        if let glyph = leadingIcon {
+            badge = badge.child(Rune.icon(glyph, size: m.iconSize).key("icon").color(fg).a11yHidden())
+        } else if let custom {
+            badge = badge.child(custom.a11yHidden())
+        }
+        if !labelText.isEmpty || (custom == nil && leadingIcon == nil && trailing == nil) {
+            badge = badge.child(text(labelText).key("label").font(m.font).color(fg).noWrap().a11yHidden())
+        }
+        if let trailing { badge = badge.child(trailing.a11yHidden()) }
+        if let border, border.a > 0, m.borderWidth > 0 { badge = badge.border(m.borderWidth, border) }
+        return badge
+    }
+}
+
+/// A badge carrying a state-typed custom leading element. The regular badge
+/// stays shareable, and the custom child keeps its original state type.
+public struct BadgeWithLeading<State> {
+    fileprivate var badge: Badge
+    fileprivate var element: El<State>
+
+    public func variant(_ variant: BadgeVariant) -> Self { badge.variant(variant).leading(element) }
+    public func standard(_ on: Bool = true) -> Self { badge.standard(on).leading(element) }
+    public func highContrast(_ on: Bool = true) -> Self { badge.highContrast(on).leading(element) }
+    public func mono(_ on: Bool = true) -> Self { badge.mono(on).leading(element) }
+    public func fill(_ color: Color) -> Self { badge.fill(color).leading(element) }
+    public func color(_ color: Color) -> Self { badge.color(color).leading(element) }
+    public func borderColor(_ color: Color) -> Self { badge.borderColor(color).leading(element) }
+    public func colors(fill: Color, fg: Color, border: Color?) -> Self {
+        badge.colors(fill: fill, fg: fg, border: border).leading(element)
+    }
+    public func trailing(_ child: El<State>) -> BadgeWithTrailing<State> {
+        BadgeWithTrailing(badge: badge, leadingElement: element, element: child)
+    }
+    public func icon(_ glyph: SVGIcon) -> Badge { badge.icon(glyph) }
+    public func leading(_ child: El<State>) -> Self { badge.leading(child) }
+    /// The width includes the label gap. Add the width of the custom child.
+    public func size(_ k: Kit) -> Vec2 { badge.size(k, customLeading: true) }
+    public func measureWidth(_ k: Kit) -> Float { size(k).x }
+    public func build(_ k: Kit) -> El<State> { badge.build(k, leading: element) }
+}
+
+/// A state-typed trailing slot, optionally combined with the built-in icon or a leading slot.
+public struct BadgeWithTrailing<State> {
+    fileprivate var badge: Badge
+    fileprivate var leadingElement: El<State>?
+    fileprivate var element: El<State>
+
+    public func variant(_ variant: BadgeVariant) -> Self { var c = self; c.badge = badge.variant(variant); return c }
+    public func standard(_ on: Bool = true) -> Self { var c = self; c.badge = badge.standard(on); return c }
+    public func highContrast(_ on: Bool = true) -> Self { var c = self; c.badge = badge.highContrast(on); return c }
+    public func mono(_ on: Bool = true) -> Self { var c = self; c.badge = badge.mono(on); return c }
+    public func fill(_ color: Color) -> Self { var c = self; c.badge = badge.fill(color); return c }
+    public func color(_ color: Color) -> Self { var c = self; c.badge = badge.color(color); return c }
+    public func borderColor(_ color: Color) -> Self { var c = self; c.badge = badge.borderColor(color); return c }
+    public func colors(fill: Color, fg: Color, border: Color?) -> Self {
+        var c = self; c.badge = badge.colors(fill: fill, fg: fg, border: border); return c
+    }
+    public func icon(_ glyph: SVGIcon) -> Self { badge.icon(glyph).trailing(element) }
+    public func leading(_ child: El<State>) -> Self { badge.leading(child).trailing(element) }
+    public func trailing(_ child: El<State>) -> Self { var c = self; c.element = child; return c }
+    /// Gaps are included. Add the measured widths of any custom children.
+    public func size(_ k: Kit) -> Vec2 {
+        badge.size(k, customLeading: leadingElement != nil, customTrailing: true)
+    }
+    public func measureWidth(_ k: Kit) -> Float { size(k).x }
+    public func build(_ k: Kit) -> El<State> { badge.build(k, leading: leadingElement, trailing: element) }
 }
 
 /// Hairline horizontal or vertical separator (`rune_kit::Divider`).
@@ -170,6 +306,7 @@ public struct Field<State> {
     public var hasInfo: Bool = false
     public var prefixText: String?
     public var suffixText: String?
+    public var errorText: String?
     public var controlEl: El<State>?
 
     public init() {}
@@ -204,60 +341,46 @@ public struct Field<State> {
         return copy
     }
 
+    public func error(_ text: String) -> Self { errorOpt(text) }
+
+    public func errorOpt(_ text: String?) -> Self {
+        var copy = self
+        copy.errorText = text.flatMap(kitNonblank)
+        return copy
+    }
+
     public func build(_ k: Kit) -> El<State> {
         let c = k.c
-        var out: El<State> = col().role(.group).gap(8).wFull().itemsStart()
+        let error = errorText.flatMap(kitNonblank)
+        let trailing = error == nil ? suffixText : (controlEl == nil ? error : nil)
+        var out = Headless.FieldGroup<State>(col().gap(8).wFull().itemsStart())
+            .labelOpt(labelText).descriptionOpt(prefixText).descriptionOpt(trailing).build()
+        let labelHeight = k.textSize(16), asideHeight = k.textSize(11)
         if let labelText {
-            out = out.label(labelText)
-        }
-        let asideDesc = [prefixText, suffixText].compactMap { $0 }
-        if !asideDesc.isEmpty {
-            out = out.description(asideDesc.joined(separator: ". "))
-        }
-        if let labelText {
-            var labelRow: El<State> = row()
-                .key("label")
-                .wFull()
-                .minH(16)
-                .gap(4)
-                .centerY()
-                .child(text(labelText).key("text").font(k.ty.uiMedium.lh(16)).color(c.textBase))
+            var labelRow: El<State> = row().key("label").wFull().minH(labelHeight).gap(4).centerY()
+                .child(text(labelText).key("text").font(k.ty.uiMedium.lh(labelHeight)).color(c.textBase))
             if hasInfo {
                 labelRow = labelRow.child(
-                    icon(Field<State>.infoIcon, size: 16)
-                        .key("info")
-                        .color(c.iconMuted)
-                        .a11yHidden()
+                    icon(Field<State>.infoIcon, size: labelHeight).key("info").color(c.iconMuted).a11yHidden()
                 )
             }
             out = out.child(labelRow.a11yHidden())
         }
-        if let prefixText {
-            out = out.child(
-                text(prefixText)
-                    .key("prefix")
-                    .wFull()
-                    .minH(11)
-                    .font(k.ty.small.lh(11))
-                    .color(c.textMuted)
-                    .wrapText()
-                    .a11yHidden()
-            )
+        func aside(_ key: String, _ value: String) -> El<State> {
+            text(value).key(key).wFull().minH(asideHeight)
+                .font(k.ty.small.lh(asideHeight)).color(c.textMuted).wrapText().a11yHidden()
         }
+        if let prefixText { out = out.child(aside("prefix", prefixText)) }
         if let controlEl {
-            out = out.child(controlEl)
+            let control = error.map { Headless.FieldGroup.attachError(controlEl, $0) } ?? controlEl
+            out = out.child(control)
         }
-        if let suffixText {
-            out = out.child(
-                text(suffixText)
-                    .key("suffix")
-                    .wFull()
-                    .minH(11)
-                    .font(k.ty.small.lh(11))
-                    .color(c.textMuted)
-                    .wrapText()
-                    .a11yHidden()
-            )
+        if let error {
+            let issue: El<State> = text(error).key("error").role("label").wFull().minH(asideHeight)
+                .font(k.ty.smallMedium.lh(asideHeight)).color(c.danger.fg).wrapText()
+            out = out.child(Headless.TextField.errorLiveRegion(issue))
+        } else if let suffixText {
+            out = out.child(aside("suffix", suffixText))
         }
         return out
     }
@@ -325,16 +448,16 @@ public struct Card<State> {
         if let titleText {
             let leading: El<State> = {
                 if let titleIcon {
-                    return icon(titleIcon, size: 14).color(accent)
+                    return icon(titleIcon, size: k.textSize(14)).color(accent)
                 }
-                return icon(k.glyph.dash, size: 14).color(c.textFaint)
+                return icon(k.glyph.dash, size: k.textSize(14)).color(c.textFaint)
             }()
             body = body.child(
                 row()
                     .key("title")
                     .gap(8)
                     .centerY()
-                    .child(row().size(16, 16).center().child(leading).a11yHidden())
+                    .child(row().size(k.textSize(16), k.textSize(16)).center().child(leading).a11yHidden())
                     .child(text(titleText).font(k.ty.bodyMedium).color(c.textBase))
             )
         }
@@ -383,11 +506,19 @@ public struct Card<State> {
 /// Single disclosure section (`rune_kit::Collapsible`).
 public struct Collapsible<State> {
     public var titleText: String
+    private var accessibleLabel: String?
     public var isOpen: Bool
     public var isGhost: Bool = false
     public var arrowAlwaysVisible: Bool = false
     public var arrowAtEnd: Bool = false
-    public var arrowIconSize: Float = 14.0
+    private var arrowSizeOverride: Float?
+    private var controlSizeValue: ControlSize?
+    private var titleRenderer: ((TextStyle, Color) -> El<State>)?
+    public var arrowIconSize: Float {
+        get { arrowSizeOverride ?? 14 }
+        set { arrowSizeOverride = kitNonNeg(newValue) }
+    }
+    public var leadingEls: [El<State>] = []
     public var trailingEls: [El<State>] = []
     public var children: [El<State>] = []
     public var visualState: ControlVisualState = .rest
@@ -408,6 +539,33 @@ public struct Collapsible<State> {
     public func ghost(_ on: Bool = true) -> Collapsible<State> {
         var copy = self
         copy.isGhost = on
+        return copy
+    }
+
+    public func controlSize(_ size: ControlSize) -> Self {
+        var copy = self
+        copy.controlSizeValue = size
+        return copy
+    }
+
+    public func leading(_ el: El<State>) -> Self {
+        var copy = self
+        copy.leadingEls.append(el)
+        return copy
+    }
+
+    /// Sets a spoken name for both the trigger and its content region.
+    /// Whitespace-only labels restore the visible title as the accessible name.
+    public func a11yLabel(_ label: String) -> Self {
+        var copy = self
+        copy.accessibleLabel = kitNonblank(label)
+        return copy
+    }
+
+    /// Draw custom title content while retaining the plain title for accessibility.
+    public func titleWith(_ render: @escaping (TextStyle, Color) -> El<State>) -> Self {
+        var copy = self
+        copy.titleRenderer = render
         return copy
     }
 
@@ -471,77 +629,55 @@ public struct Collapsible<State> {
         return copy
     }
 
+    public func onToggleTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { onToggle(f) }
+
     public func build(_ k: Kit) -> El<State> {
         let c = k.c
-        let enabled = !isDisabled
-        let showArrow = arrowAlwaysVisible || isOpen || visualState == .hover
-        let arrowBox = max(arrowIconSize, 24.0)
-        let arrowIcon: El<State> = icon(isOpen ? k.glyph.triangleDown : k.glyph.triangleRight, size: arrowIconSize)
-            .color(c.iconWeaker)
-        let arrow: El<State> = row()
-            .key("arrow")
-            .size(arrowBox, arrowBox)
-            .center()
-            .opacity(showArrow ? 1.0 : 0.0)
-            .child(arrowIcon)
-
-        let titleEl: El<State> = text(titleText)
-            .key("title")
-            .font(k.ty.textSmallMedium)
-            .color(c.stdText)
-        var labelRow: El<State> = row().gap(8).centerY().child(titleEl)
-        labelRow = arrowAtEnd
-            ? labelRow.wFull().child(spacer()).child(arrow)
-            : labelRow.child(arrow)
-
-        let headerHeight = k.disclosureHeaderHeight()
-        let hasTrailing = !trailingEls.isEmpty
-        var triggerBase: El<State> = row()
-            .key("trigger")
-            .role(.button)
-            .label(titleText)
-            .expanded(isOpen)
-            .focusable(enabled)
-            .disabled(!enabled)
-            .h(headerHeight)
-            .rounded(k.radiusSm())
-            .centerY()
-            .child(labelRow.a11yHidden())
-        triggerBase = hasTrailing ? triggerBase.grow(1).minW(0) : triggerBase.wFull()
-
-        var trigger: El<State> = k.focusRing(triggerBase, 2.0, 2.0)
-        if enabled, let onToggleHandler {
-            trigger = trigger.onClick(onToggleHandler)
+        let (gap, glyphSize, box, font): (Float, Float, Float, TextStyle) = switch controlSizeValue {
+        case .mini: (4, 10, 16, k.ty.smallMedium)
+        case .small, .sm: (6, 12, 16, k.ty.smallMedium)
+        case .regular, .md: (6, 12, 20, k.ty.textSmallMedium)
+        case .large, .lg, .extraLarge, nil: (8, 14, 24, k.ty.textSmallMedium)
         }
+        let height = controlSizeValue.map { kitNonNeg(k.buttonMetrics($0).height) } ?? k.disclosureHeaderHeight()
+        let showArrow = arrowAlwaysVisible || isOpen || visualState == .hover
+        let size = arrowSizeOverride ?? k.textSize(glyphSize)
+        let arrowBox = max(size, k.textSize(box))
+        let arrow: El<State> = row()
+            .key("arrow").size(arrowBox, arrowBox).center().opacity(showArrow ? 1 : 0)
+            .child(icon(k.glyph.triangleRight, size: size)
+                .color(c.iconWeaker)
+                .iconRotation(isOpen ? .pi / 2 : 0)
+                .mirrorInRtl()
+                .tokenMotion(k.motion.disclosure))
 
+        var labelRow: El<State> = row().gap(gap).centerY()
+        if !leadingEls.isEmpty {
+            labelRow = labelRow.child(row().key("leading").gap(gap).centerY().children(leadingEls))
+        }
+        let title = titleRenderer?(font, c.stdText) ?? text(titleText).key("title").font(font).color(c.stdText)
+        labelRow = labelRow.child(title)
+        if arrowAtEnd { labelRow = labelRow.wFull().child(spacer()) }
+        labelRow = labelRow.child(arrow)
+
+        let hasTrailing = !trailingEls.isEmpty
+        var triggerBase: El<State> = row().h(height).rounded(k.radiusSm()).centerY().child(labelRow.a11yHidden())
+        triggerBase = hasTrailing ? triggerBase.grow(1).minW(0) : triggerBase.wFull()
+        var disclosure = Headless.Disclosure<State>("", open: isOpen)
+            .triggerKey("trigger").contentKey("content").label(accessibleLabel ?? titleText).disabled(isDisabled)
+            .trigger(k.focusRing(triggerBase, 2, 2))
+            .contentWith { col().wFull().children(children) }
+        if let onToggleHandler { disclosure = disclosure.onToggleTx(onToggleHandler) }
+        let (trigger, content) = disclosure.buildParts()
         let header: El<State> = if hasTrailing {
-            row()
-                .key("header")
-                .wFull()
-                .h(headerHeight)
-                .gap(8)
-                .centerY()
+            row().key("header").wFull().h(height).gap(gap).centerY()
                 .child(trigger)
-                .child(row().key("trailing").gap(8).centerY().children(trailingEls))
+                .child(row().key("trailing").gap(gap).centerY().children(trailingEls))
         } else {
             trigger
         }
-
-        var root: El<State> = col()
-            .role(.group)
-            .wFull()
-            .rounded(k.radiusMd())
-            .child(header)
-        if isOpen {
-            root = root.child(
-                col()
-                    .key("content")
-                    .role(.region)
-                    .label(titleText)
-                    .wFull()
-                    .children(children)
-            )
-        }
+        var root: El<State> = col().role(.group).wFull().rounded(k.radiusMd()).child(header)
+        if let content { root = root.child(content) }
         return root
     }
 }
@@ -549,6 +685,7 @@ public struct Collapsible<State> {
 /// Fluent item in an `Accordion` (`rune_kit::AccordionItem`).
 public struct AccordionSection<State> {
     public var titleText: String
+    public var acceptsReturn = false
     public var isExpanded: Bool = false
     public var children: [El<State>] = []
     public var visualState: ControlVisualState = .rest
@@ -590,12 +727,24 @@ public struct AccordionSection<State> {
     }
 
     public func disabled(_ d: Bool = true) -> AccordionSection<State> {
-        d ? state(.disabled) : self
+        var copy = self
+        copy.isDisabled = d
+        return copy
+    }
+
+    /// Let Return toggle this section even when the surrounding Swift
+    /// desktop view reserves Return for its default action.
+    public func pressOnReturn(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.acceptsReturn = enabled
+        return copy
     }
 
     public func onToggle(_ f: @escaping (inout State) -> Void) -> AccordionSection<State> {
         onToggle { s, _ in f(&s) }
     }
+
+    public func onToggleTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { onToggle(f) }
 
     public func onToggle(_ f: @escaping (inout State, inout Tx) -> Void) -> AccordionSection<State> {
         var copy = self
@@ -657,13 +806,6 @@ public struct Accordion<State> {
             let bottom: Float = (i == count - 1 && !sec.isExpanded) ? k.radius.lg : 0.0
 
             var trigger: El<State> = row()
-                .key("trigger")
-                .role(.button)
-                .label(sec.titleText)
-                .expanded(sec.isExpanded)
-                .focusable(enabled)
-                .focusRing(2.0, offset: -2.0, c.borderFocus)
-                .disabled(!enabled)
                 .h(k.disclosureHeaderHeight())
                 .px(12)
                 .py(8)
@@ -678,32 +820,25 @@ public struct Accordion<State> {
             if sec.visualState == .rest {
                 trigger = k.applyHoverMotion(trigger.hover(c.hover))
             }
-            if enabled, let onToggle = sec.onToggleHandler {
-                trigger = trigger.onClick(onToggle)
-            }
-
-            var itemEl: El<State> = col().key("item\(i)").itemsStretch().child(trigger)
-            if i > 0 {
-                itemEl = itemEl.mt(-1.0)
-            }
-            if sec.isExpanded {
-                let b: Float = (i == count - 1) ? k.radius.lg : 0.0
-                let contentEl: El<State> = col()
-                    .key("content")
-                    .role(.region)
-                    .label(sec.titleText)
-                    .corners(0, 0, b, b)
-                    .bg(c.layer01)
-                    .border(1.0, c.borderBase)
-                    .mt(-1.0)
-                    .pt(1.0)
-                    .children(sec.children)
-                itemEl = itemEl.child(
-                    col()
-                        .key("content-clip")
-                        .clipSoft(0.0)
-                        .child(contentEl)
-                )
+            var disclosure = Headless.Disclosure<State>("", open: sec.isExpanded)
+                .triggerKey("trigger").contentKey("content")
+                .label(sec.titleText).disabled(!enabled)
+                .trigger(k.focusRing(trigger, 2, -2))
+                .contentWith {
+                    let radius: Float = i == count - 1 ? k.radius.lg : 0
+                    return col().corners(0, 0, radius, radius)
+                        .bg(c.layer01).border(1, c.borderBase).mt(-1).pt(1)
+                        .children(sec.children)
+                }
+            if let onToggle = sec.onToggleHandler { disclosure = disclosure.onToggleTx(onToggle) }
+            let parts = disclosure.buildParts()
+            // Sibling sections reuse "content", so the button cannot name
+            // a unique target with a global controls relation.
+            var itemEl: El<State> = col().key("item\(i)").itemsStretch()
+                .child(parts.trigger.controls("").pressOnReturn(enabled && sec.acceptsReturn))
+            if i > 0 { itemEl = itemEl.mt(-1) }
+            if let content = parts.content {
+                itemEl = itemEl.child(col().key("content-clip").clipSoft(0).child(content))
             }
             root = root.child(itemEl)
         }
@@ -829,10 +964,30 @@ private func nearestCaretOffset(
 
 private func resolvedInputKey<State>(
     explicit: String?,
-    editKeyPath: WritableKeyPath<State, TextEdit>
+    editKeyPath: WritableKeyPath<State, TextEdit>?
 ) -> String {
     if let explicit { return explicit }
+    guard let editKeyPath else { return "input" }
     return "input-\(UInt(bitPattern: editKeyPath.hashValue))"
+}
+
+/// Snapshot fields can be rebound to an optional or erased editor by EditActs.
+/// A bound path still reads from the model at dispatch time.
+private func editorSource<State>(
+    key: String, path: WritableKeyPath<State, TextEdit>?, snapshot: TextEdit?
+) -> El<State> {
+    if let path { return Rune.textInput(key: key, path) }
+    let edit = snapshot ?? TextEdit()
+    return Rune.textInput(key: key, editAccess(get: { _ in edit }, set: { _, _ in }))
+}
+
+/// The shared editor has a relative name in a portable trace. Composed
+/// controls can replace it through EditActs. Forward pointer focus and
+/// focus chrome to the actual mounted key in either case.
+private func mountedEditorKey<State>(_ field: inout El<State>, sourceKey: String) -> String {
+    let key = field.keyId ?? sourceKey
+    if key.utf8.elementsEqual(sourceKey.utf8) { field = field.traceKey("input") }
+    return key
 }
 
 internal func kitRichStyle(_ k: Kit) -> RichStyle {
@@ -891,12 +1046,17 @@ private struct InputRichModifiers {
 /// One forwarded inner-text builder (`text_input/mod.rs` `rich_forwarders!`, upstream 19d4ccfee,
 /// 226090a5e, 17b7cc5ac).
 private enum InputVisualEdit {
+    case textSubstitutions(TextSubstitutions)
+    case smartQuotes(Bool)
+    case smartDashes(Bool)
+    case textReplacement(Bool)
     case codeBlockStyle(CodeBlockStyle)
     case codeLineNumbers(Bool)
     case codePadding(Float, Float)
     case codeSpacing(Float)
     case codeLineNumberColor(Color)
     case codeGutterDivider(Color)
+    case noWrapRanges([Range<Int>])
     case conceal([Range<Int>])
     case replaceRange(Range<Int>, String)
     case replaceRanges([(Range<Int>, String)])
@@ -904,12 +1064,17 @@ private enum InputVisualEdit {
 
     func apply<State>(to e: El<State>) -> El<State> {
         switch self {
+        case .textSubstitutions(let options): e.textSubstitutions(options)
+        case .smartQuotes(let on): e.smartQuotes(on)
+        case .smartDashes(let on): e.smartDashes(on)
+        case .textReplacement(let on): e.textReplacement(on)
         case .codeBlockStyle(let s): e.codeBlockStyle(s)
         case .codeLineNumbers(let on): e.codeLineNumbers(on)
         case .codePadding(let x, let y): e.codePadding(x, y)
         case .codeSpacing(let y): e.codeSpacing(y)
         case .codeLineNumberColor(let c): e.codeLineNumberColor(c)
         case .codeGutterDivider(let c): e.codeGutterDivider(c)
+        case .noWrapRanges(let ranges): e.noWrapRanges(ranges)
         case .conceal(let ranges): e.conceal(ranges)
         case .replaceRange(let r, let s): e.replaceRange(r, s)
         case .replaceRanges(let list): e.replaceRanges(list)
@@ -949,7 +1114,9 @@ private struct InputHookModifiers<State> {
 
 public struct TextInput<State> {
     public var key: String?
-    public var editKeyPath: WritableKeyPath<State, TextEdit>
+    /// The model key path for a directly bound editor. Nil for snapshot constructors.
+    public var editKeyPath: WritableKeyPath<State, TextEdit>!
+    private var snapshot: TextEdit?
     public var placeholderText: String = ""
     public var labelText: String?
     /// The editor's accessible description (`TextInput::description`); `nil` leaves it unset.
@@ -963,7 +1130,13 @@ public struct TextInput<State> {
     public var heightOverride: Float?
     public var widthOverride: Float? = 280.0
     public var leadingIconSVG: SVGIcon?
-    public var leadingIconSizeValue: Float = 16.0
+    private var leadingSizeOverride: Float?
+    public var leadingIconSizeValue: Float {
+        get { leadingSizeOverride ?? 16 }
+        set { leadingSizeOverride = max(1, kitNonNeg(newValue)) }
+    }
+    public var leadingEl: El<State>?
+    public var clearLabel: String?
     public var isInvalid: Bool = false
     public var isReadOnly: Bool = false
     public var autoCompleteMode: AutoComplete?
@@ -981,10 +1154,17 @@ public struct TextInput<State> {
     public var onKeyHandler: ((inout State, KeyEvent, inout Tx) -> Bool)?
     private var richModifiers = InputRichModifiers()
     private var hookModifiers = InputHookModifiers<State>()
+    public var editActions = Headless.EditActs<State>()
 
     public init(key: String? = nil, _ editKeyPath: WritableKeyPath<State, TextEdit>) {
         self.key = key
         self.editKeyPath = editKeyPath
+    }
+
+    /// The current display value. Use onEdit, onEditOpt or onEditLens to mutate the owner.
+    public init(key: String? = nil, _ edit: TextEdit) {
+        self.key = key
+        self.snapshot = edit
     }
 
     public func placeholder(_ p: String) -> TextInput<State> {
@@ -1034,7 +1214,15 @@ public struct TextInput<State> {
     }
 
     public func leadingIcon(_ svg: SVGIcon) -> TextInput<State> {
-        var copy = self; copy.leadingIconSVG = svg; return copy
+        var copy = self; copy.leadingIconSVG = svg; copy.leadingEl = nil; return copy
+    }
+
+    public func leading(_ element: El<State>) -> Self {
+        var copy = self; copy.leadingEl = element; copy.leadingIconSVG = nil; return copy
+    }
+
+    public func clearButtonLabel(_ label: String) -> Self {
+        var copy = self; copy.clearLabel = kitNonblank(label); return copy
     }
 
     public func leadingIconSize(_ size: Float) -> TextInput<State> {
@@ -1222,6 +1410,30 @@ public struct TextInput<State> {
         var copy = self; copy.richModifiers.selectionStyleValue = style; return copy
     }
 
+    public func textSubstitutions(_ options: TextSubstitutions) -> TextInput<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.textSubstitutions(options))
+        return copy
+    }
+
+    public func smartQuotes(_ on: Bool = true) -> TextInput<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.smartQuotes(on))
+        return copy
+    }
+
+    public func smartDashes(_ on: Bool = true) -> TextInput<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.smartDashes(on))
+        return copy
+    }
+
+    public func textReplacement(_ on: Bool = true) -> TextInput<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.textReplacement(on))
+        return copy
+    }
+
     public func inputMode(_ mode: InputMode) -> TextInput<State> {
         var copy = self; copy.richModifiers.inputModeValue = mode; return copy
     }
@@ -1231,19 +1443,24 @@ public struct TextInput<State> {
     }
 
     public func build(_ k: Kit, cx: Cx<State>? = nil) -> El<State> {
+        build(k, state: nil, cx: cx)
+    }
+
+    /// Supplying the current state also hides copy when the model itself is secure.
+    public func build(_ k: Kit, state: State?, cx: Cx<State>? = nil) -> El<State> {
         let c = k.c
         let disabled = visualState == .disabled
         let red = isInvalid && !disabled && (k.invalidText || isPlain)
         let ink = red ? c.danger.fg : c.textBase
-        let hint = red ? c.danger.fg : c.textFaint
+        let hint = red ? c.danger.fg : k.fieldPlaceholderColor()
         let style = styleOverride ?? k.ty.uiCompact
         let m = k.fieldMetrics()
         let base: Float = isLarge ? m.largeHeight : m.height
         let linePx = style.resolvedLineHeight
         let height = heightOverride.map { max($0, linePx) } ?? max(base, linePx + 12.0)
 
-        let inputKey = resolvedInputKey(explicit: key.map { "\($0)-input" }, editKeyPath: editKeyPath)
-        var field: El<State> = Rune.textInput(key: inputKey, editKeyPath)
+        let sourceKey = resolvedInputKey(explicit: key.map { "\($0)-input" }, editKeyPath: editKeyPath)
+        var field: El<State> = editorSource(key: sourceKey, path: editKeyPath, snapshot: snapshot)
             .singleLine()
             .grow(1.0)
             .shrink(1.0)
@@ -1262,30 +1479,24 @@ public struct TextInput<State> {
             .focusRing(0, offset: 0, .transparent)
         field = richModifiers.apply(to: field, kit: k)
 
-        if let labelText, !labelText.isEmpty {
-            field = field.label(labelText)
-        } else if !placeholderText.isEmpty {
-            field = field.label(placeholderText)
-        }
-        field = field.description(descriptionText ?? "")
-        if let autoCompleteMode {
-            field = field.autoComplete(autoCompleteMode)
-        }
-        if let activeDescendantKey {
-            field = field.activeDescendant(activeDescendantKey)
-        }
+        field = Headless.TextField.wrap(field)
+            .labelOpt(labelText).placeholderText(placeholderText).descriptionOpt(descriptionText)
+            .autoCompleteOpt(autoCompleteMode).activeDescendant(activeDescendantKey)
+            .disabled(disabled).build()
         if animatesEditLayout {
             field = field.animateLayout(k.motion.control).animateEditLayout()
         }
-        if disabled {
-            field = field.disabled(true).withoutEditAccess()
-        } else {
+        if !disabled {
             if let onChangeHandler { field = field.onChange(onChangeHandler) }
             if let onSubmitHandler { field = field.onSubmit(onSubmitHandler) }
-            if let onKeyHandler { field = field.onKey(onKeyHandler) }
+            if let onKeyHandler { field = field.onInputKey(onKeyHandler) }
             field = hookModifiers.apply(to: field)
         }
 
+        field = editActions.apply(field, disabled: disabled)
+        let inputKey = mountedEditorKey(&field, sourceKey: sourceKey)
+        let editLens = field.handlers.editLens
+        let leadingSize = leadingSizeOverride ?? k.textSize(16)
         var valueRow: El<State> = row()
             .key("value")
             .grow(1.0)
@@ -1300,8 +1511,12 @@ public struct TextInput<State> {
                     .key("leading")
                     .pl(m.paddingX)
                     .center()
-                    .child(icon(leadingIconSVG, size: leadingIconSizeValue).color(c.iconMuted))
+                    .child(icon(leadingIconSVG, size: leadingSize).color(c.iconMuted))
                     .a11yHidden()
+            )
+        } else if let leadingEl {
+            valueRow = valueRow.child(
+                row().key("leading").pl(m.paddingX).alignSelf(.center).centerY().child(leadingEl)
             )
         } else {
             valueRow = valueRow.child(el().w(max(0.0, m.paddingX - 6.0)))
@@ -1313,7 +1528,6 @@ public struct TextInput<State> {
             .h(height)
             .pr(m.paddingX)
             .gap(8.0)
-            .centerY()
             .child(valueRow)
 
         if let key {
@@ -1329,13 +1543,17 @@ public struct TextInput<State> {
             e = e.child(row().key("trailing").alignSelf(.center).centerY().child(trailingEl))
         }
 
-        if (hasCopyButton && !isSecure) || hasClearButton {
-            let (glyph, side, rad): (SVGIcon, Float, Float) = hasClearButton
+        let secureModel = hasCopyButton && (snapshot?.isSecure == true || state.map { editLens?.get($0).isSecure == true } == true)
+        if (hasCopyButton && !isSecure && !secureModel) || hasClearButton {
+            let (glyph, baseSide, rad): (SVGIcon, Float, Float) = hasClearButton
                 ? (k.glyph.clear, 28.0, k.radius.md)
                 : (k.glyph.copy, 20.0, k.radius.sm)
-            let actionLabel = RuneLabels.shared.label(for: hasClearButton ? .clear : .copy)
+            let help = hasClearButton ? clearLabel.flatMap(kitNonblank) : nil
+            let actionLabel = help ?? RuneLabels.shared.label(for: hasClearButton ? .clear : .copy)
+            let glyphSize = k.textSize(16)
+            let side = baseSide + glyphSize - 16
             var btn: El<State> = row()
-                .key(key.map { "\($0)-action" } ?? "action")
+                .key(key.map { "\($0)-action" } ?? "action").traceKey("action")
                 .role(.button)
                 .label(actionLabel)
                 .size(side, side)
@@ -1344,7 +1562,8 @@ public struct TextInput<State> {
                 .rounded(rad)
                 // Inside, clear of the field's edge it sits on (`text-input.css`, opencode#64909).
                 .focusRing(2.0, offset: -2.0, c.borderFocus)
-                .child(icon(glyph, size: 16.0).color(c.iconMuted))
+                .child(icon(glyph, size: glyphSize).color(c.iconMuted))
+            if let help { btn = btn.help(help) }
             if hasClearButton {
                 btn = btn.mr(-m.paddingX)
             }
@@ -1352,7 +1571,8 @@ public struct TextInput<State> {
                 btn = btn.disabled(true)
             } else {
                 btn = k.interactive(btn.hit(true))
-                    .onClick { [onActionHandler] s, tx in
+                    .onClick { [onActionHandler, hasClearButton] s, tx in
+                        guard hasClearButton || editLens?.get(s).isSecure != true else { return }
                         onActionHandler?(&s, &tx)
                     }
                     .focusable(false)
@@ -1360,13 +1580,14 @@ public struct TextInput<State> {
             e = e.child(btn)
         }
 
-        if !disabled {
-            let kp = editKeyPath
-            let leftInset: Float = leadingIconSVG != nil ? (m.paddingX + leadingIconSizeValue + 6.0) : m.paddingX
+        if !disabled, let editLens {
+            let reader = editActions.reader
+            let leftInset: Float = leadingIconSVG != nil ? (m.paddingX + leadingSize + 6.0) : m.paddingX
             let rightInset = m.paddingX
             let fontSize = style.size
             e = e.onPointerDown { s, press, tx in
-                var edit = s[keyPath: kp]
+                if let reader, reader(s) == nil { return }
+                var edit = editLens.get(s)
                 let offset = nearestCaretOffset(
                     edit: edit,
                     local: press.local,
@@ -1376,7 +1597,7 @@ public struct TextInput<State> {
                     fontSize: fontSize
                 )
                 edit.setCursor(utf8Offset: offset, extendSelection: false)
-                s[keyPath: kp] = edit
+                editLens.set(&s, edit)
                 tx.focus(inputKey)
             }
         }
@@ -1395,9 +1616,13 @@ private enum AreaScrollBarMode: Sendable {
 /// Multi-line text area (`rune_kit::TextArea`): 80pt minimum, 17.5pt line height, 8pt padding
 /// (or `Kit.metrics.textArea` / `Kit.metrics.textAreaMinHeight`), optional `autoGrow`, `maxHeight`,
 /// `plain`, `trailing`, and `scrollBar`.
+/// Multiline layout submits on Return by default. For document editing, call
+/// `returnInsertsNewline()` to keep Return in the field.
 public struct TextArea<State> {
     public var key: String?
-    public var editKeyPath: WritableKeyPath<State, TextEdit>
+    /// The model key path for a directly bound editor. Nil for snapshot constructors.
+    public var editKeyPath: WritableKeyPath<State, TextEdit>!
+    private var snapshot: TextEdit?
     public var placeholderText: String = ""
     public var labelText: String?
     public var descriptionText: String?
@@ -1424,10 +1649,17 @@ public struct TextArea<State> {
     public var onKeyHandler: ((inout State, KeyEvent, inout Tx) -> Bool)?
     private var richModifiers = InputRichModifiers()
     private var hookModifiers = InputHookModifiers<State>()
+    public var editActions = Headless.EditActs<State>()
 
     public init(key: String? = nil, _ editKeyPath: WritableKeyPath<State, TextEdit>) {
         self.key = key
         self.editKeyPath = editKeyPath
+    }
+
+    /// The current display value. Use onEdit, onEditOpt or onEditLens to mutate the owner.
+    public init(key: String? = nil, _ edit: TextEdit) {
+        self.key = key
+        self.snapshot = edit
     }
 
     public func placeholder(_ p: String) -> TextArea<State> {
@@ -1529,6 +1761,22 @@ public struct TextArea<State> {
     }
 
     /// Use visual line start/end for plain `Home`/`End` on macOS (`TextArea::line_home_end`).
+    private var keyPreview: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    public var sticksToBottom = false
+
+    public func stickBottom(_ on: Bool = true) -> Self {
+        var copy = self; copy.sticksToBottom = on; return copy
+    }
+
+    public func returnInsertsNewline(_ on: Bool = true) -> Self {
+        var copy = self; copy.editActions.visual { $0.returnInsertsNewline(on) }; return copy
+    }
+
+    /// Capture on the outer field, before the editor or a trailing child handles the key.
+    public func onKeyPreview(_ f: @escaping (inout State, KeyEvent, inout Tx) -> Bool) -> Self {
+        var copy = self; copy.keyPreview = f; return copy
+    }
+
     public func lineHomeEnd(_ on: Bool = true) -> TextArea<State> {
         var copy = self; copy.usesLineHomeEnd = on; return copy
     }
@@ -1658,6 +1906,30 @@ public struct TextArea<State> {
         var copy = self; copy.richModifiers.selectionStyleValue = style; return copy
     }
 
+    public func textSubstitutions(_ options: TextSubstitutions) -> TextArea<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.textSubstitutions(options))
+        return copy
+    }
+
+    public func smartQuotes(_ on: Bool = true) -> TextArea<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.smartQuotes(on))
+        return copy
+    }
+
+    public func smartDashes(_ on: Bool = true) -> TextArea<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.smartDashes(on))
+        return copy
+    }
+
+    public func textReplacement(_ on: Bool = true) -> TextArea<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.textReplacement(on))
+        return copy
+    }
+
     public func inputMode(_ mode: InputMode) -> TextArea<State> {
         var copy = self; copy.richModifiers.inputModeValue = mode; return copy
     }
@@ -1676,10 +1948,10 @@ public struct TextArea<State> {
         let line = style.resolvedLineHeight
         let red = isInvalid && !disabled && (k.invalidText || isPlain)
         let ink = red ? c.danger.fg : c.textBase
-        let hint = red ? c.danger.fg : c.textFaint
+        let hint = red ? c.danger.fg : k.fieldPlaceholderColor()
 
-        let inputKey = resolvedInputKey(explicit: key.map { "\($0)-input" }, editKeyPath: editKeyPath)
-        var field: El<State> = Rune.textInput(key: inputKey, editKeyPath)
+        let sourceKey = resolvedInputKey(explicit: key.map { "\($0)-input" }, editKeyPath: editKeyPath)
+        var field: El<State> = editorSource(key: sourceKey, path: editKeyPath, snapshot: snapshot)
             .wFull()
             .font(style)
             .wrapText()
@@ -1700,24 +1972,21 @@ public struct TextArea<State> {
             field = field.wrapAnywhere()
         }
 
-        if let labelText, !labelText.isEmpty {
-            field = field.label(labelText)
-        } else if !placeholderText.isEmpty {
-            field = field.label(placeholderText)
-        }
-        field = field.description(descriptionText ?? "")
+        field = Headless.TextField.wrap(field)
+            .labelOpt(labelText).placeholderText(placeholderText).descriptionOpt(descriptionText)
+            .disabled(disabled).build()
         if animatesEditLayout {
             field = field.animateLayout(k.motion.control).animateEditLayout()
         }
-        if disabled {
-            field = field.disabled(true).withoutEditAccess()
-        } else {
+        if !disabled {
             if let onChangeHandler { field = field.onChange(onChangeHandler) }
             if let onSubmitHandler { field = field.onSubmit(onSubmitHandler) }
-            if let onKeyHandler { field = field.onKey(onKeyHandler) }
+            if let onKeyHandler { field = field.onInputKey(onKeyHandler) }
             field = hookModifiers.apply(to: field)
         }
 
+        field = editActions.apply(field, disabled: disabled)
+        let inputKey = mountedEditorKey(&field, sourceKey: sourceKey)
         func attachBar(_ viewport: El<State>) -> El<State> {
             switch scrollBarMode {
             case .none: return viewport
@@ -1731,12 +2000,12 @@ public struct TextArea<State> {
         if let (minRows, maxRows) = growBounds {
             let maxBound: Float = maxHeightValue.map { max(line, min($0, Float(maxRows) * line)) } ?? (Float(maxRows) * line)
             let viewport: El<State> = col()
-                .key(key.map { "\($0)-scroll" } ?? "scroll")
+                .key(key.map { "\($0)-scroll" } ?? "scroll").traceKey("scroll")
                 .wFull()
                 .shrink(1.0)
                 .minH(Float(minRows) * line)
                 .maxH(maxBound)
-                .scrollY()
+                .scrollY(stickBottom: sticksToBottom)
                 .animateLayout(k.motion.control)
                 .child(field.animateLayout(k.motion.control).animateEditLayout())
             content = attachBar(viewport)
@@ -1745,12 +2014,12 @@ public struct TextArea<State> {
             let maxInner = max(line, h - 2.0 * padding)
             let minInner = min(maxInner, max(Float(rowCount) * line, minHeight - 2.0 * padding))
             let viewport: El<State> = col()
-                .key(key.map { "\($0)-scroll" } ?? "scroll")
+                .key(key.map { "\($0)-scroll" } ?? "scroll").traceKey("scroll")
                 .wFull()
                 .shrink(1.0)
                 .minH(minInner)
                 .maxH(maxInner)
-                .scrollY()
+                .scrollY(stickBottom: sticksToBottom)
                 .child(field.animateLayout(k.motion.control))
             content = attachBar(viewport)
             minH = minInner + 2.0 * padding
@@ -1785,11 +2054,10 @@ public struct TextArea<State> {
             e = e.wFull()
         }
 
-        if !disabled {
-            let kp = editKeyPath
+        if !disabled, let editLens = field.handlers.editLens {
             let fontSize = style.size
             e = e.onPointerDown { s, press, tx in
-                var edit = s[keyPath: kp]
+                var edit = editLens.get(s)
                 let offset = nearestCaretOffset(
                     edit: edit,
                     local: press.local,
@@ -1802,13 +2070,15 @@ public struct TextArea<State> {
                     topPadding: padding
                 )
                 edit.setCursor(utf8Offset: offset, extendSelection: false)
-                s[keyPath: kp] = edit
+                editLens.set(&s, edit)
                 tx.focus(inputKey)
             }
         }
 
         let focused = (isFocusedOverride ?? cx?.isFocused(inputKey) ?? false) && !disabled
-        return applyFieldShell(k, e, plain: isPlain, state: visualState, invalid: isInvalid && !disabled, focused: focused)
+        e = applyFieldShell(k, e, plain: isPlain, state: visualState, invalid: isInvalid && !disabled, focused: focused)
+        if !disabled, let keyPreview { e = e.onKeyPreview(keyPreview) }
+        return e
     }
 }
 
@@ -1817,7 +2087,9 @@ public struct TextField<State> {
     public var key: String?
     public var labelText: String
     public var descriptionText: String?
-    public var editKeyPath: WritableKeyPath<State, TextEdit>
+    /// The model key path for a directly bound editor. Nil for snapshot constructors.
+    public var editKeyPath: WritableKeyPath<State, TextEdit>!
+    private var snapshot: TextEdit?
     public var placeholderText: String = ""
     public var hidesLabel: Bool = false
     public var isGhost: Bool = false
@@ -1831,11 +2103,19 @@ public struct TextField<State> {
     public var onActionHandler: ((inout State, inout Tx) -> Void)?
     private var richModifiers = InputRichModifiers()
     private var hookModifiers = InputHookModifiers<State>()
+    public var editActions = Headless.EditActs<State>()
 
     public init(key: String? = nil, _ label: String, _ editKeyPath: WritableKeyPath<State, TextEdit>) {
         self.key = key
         self.labelText = label
         self.editKeyPath = editKeyPath
+    }
+
+    /// The current display value. Use onEdit, onEditOpt or onEditLens to mutate the owner.
+    public init(key: String? = nil, _ label: String, _ edit: TextEdit) {
+        self.key = key
+        self.labelText = label
+        self.snapshot = edit
     }
 
     public func placeholder(_ p: String) -> TextField<State> {
@@ -2001,6 +2281,30 @@ public struct TextField<State> {
         var copy = self; copy.richModifiers.selectionStyleValue = style; return copy
     }
 
+    public func textSubstitutions(_ options: TextSubstitutions) -> TextField<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.textSubstitutions(options))
+        return copy
+    }
+
+    public func smartQuotes(_ on: Bool = true) -> TextField<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.smartQuotes(on))
+        return copy
+    }
+
+    public func smartDashes(_ on: Bool = true) -> TextField<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.smartDashes(on))
+        return copy
+    }
+
+    public func textReplacement(_ on: Bool = true) -> TextField<State> {
+        var copy = self
+        copy.richModifiers.visualEdits.append(.textReplacement(on))
+        return copy
+    }
+
     public func inputMode(_ mode: InputMode) -> TextField<State> {
         var copy = self; copy.richModifiers.inputModeValue = mode; return copy
     }
@@ -2012,10 +2316,10 @@ public struct TextField<State> {
     public func build(_ k: Kit) -> El<State> {
         let c = k.c
         let disabled = visualState == .disabled
-        let body = TextStyle(size: 14.0, weight: 400.0).lh(21.0)
-        let inputKey = resolvedInputKey(explicit: key.map { "\($0)-input" }, editKeyPath: editKeyPath)
+        let body = k.text(TextStyle(size: 14, weight: 400).lh(21))
+        let sourceKey = resolvedInputKey(explicit: key.map { "\($0)-input" }, editKeyPath: editKeyPath)
 
-        var field: El<State> = Rune.textInput(key: inputKey, editKeyPath)
+        var field: El<State> = editorSource(key: sourceKey, path: editKeyPath, snapshot: snapshot)
             .grow(1.0)
             .shrink(1.0)
             .font(body)
@@ -2026,47 +2330,22 @@ public struct TextField<State> {
             .focusRing(0, offset: 0, .transparent)
         field = richModifiers.apply(to: field, kit: k)
 
-        if !labelText.isEmpty {
-            field = field.label(labelText)
-        } else if !placeholderText.isEmpty {
-            field = field.label(placeholderText)
-        }
-
-        if !isMultiline {
-            field = field.singleLine().noWrap()
-        } else {
-            field = field.wrapText()
-        }
-        let nonEmptyDesc = descriptionText.flatMap { $0.isEmpty ? nil : $0 }
-        let nonEmptyErr = errorText.flatMap { $0.isEmpty ? nil : $0 }
-        let combinedDesc: String
-        switch (nonEmptyDesc, nonEmptyErr) {
-        case (let d?, let e?):
-            if d.last == "." || d.last == "!" || d.last == "?" {
-                combinedDesc = "\(d) \(e)"
-            } else {
-                combinedDesc = "\(d). \(e)"
-            }
-        case (let d?, nil):
-            combinedDesc = d
-        case (nil, let e?):
-            combinedDesc = e
-        case (nil, nil):
-            combinedDesc = ""
-        }
-        field = field.description(combinedDesc)
-        if disabled {
-            field = field.disabled(true).withoutEditAccess()
-        } else {
+        field = Headless.TextField.wrap(field).multiline(isMultiline)
+            .label(labelText).placeholderText(placeholderText)
+            .descriptionOpt(descriptionText).errorOpt(errorText).disabled(disabled).build()
+        if isMultiline { field = field.wrapText() }
+        if !disabled {
             if let onChangeHandler { field = field.onChange(onChangeHandler) }
             if let onSubmitHandler { field = field.onSubmit(onSubmitHandler) }
             field = hookModifiers.apply(to: field)
         }
 
+        field = editActions.apply(field, disabled: disabled)
+        let inputKey = mountedEditorKey(&field, sourceKey: sourceKey)
         var wrapper: El<State> = row()
-            .key(key.map { "\($0)-wrapper" } ?? "wrapper")
+            .key(key.map { "\($0)-wrapper" } ?? "wrapper").traceKey("wrapper")
             .wFull()
-            .minH(32.0)
+            .minH(k.textSize(32))
             .px(12.0)
             .py(isMultiline ? 6.0 : 0.0)
             .centerY()
@@ -2082,14 +2361,15 @@ public struct TextField<State> {
             wrapper = wrapper.child(row().key("trailing").alignSelf(.center).centerY().child(trailingEl))
         }
         if isCopyable {
+            let glyphSize = k.textSize(16)
             var copyBtn: El<State> = row()
-                .key(key.map { "\($0)-copy" } ?? "copy")
+                .key(key.map { "\($0)-copy" } ?? "copy").traceKey("copy")
                 .role(.button)
                 .label(RuneLabels.shared.label(for: .copy))
-                .size(24.0, 24.0)
+                .size(8 + glyphSize, 8 + glyphSize)
                 .center()
                 .rounded(k.radius.md)
-                .child(icon(k.glyph.copy, size: 16.0).color(c.stdIcon))
+                .child(icon(k.glyph.copy, size: glyphSize).color(c.stdIcon))
             if disabled {
                 copyBtn = copyBtn.disabled(true)
             } else {
@@ -2102,24 +2382,23 @@ public struct TextField<State> {
             wrapper = wrapper.pr(4.0).child(copyBtn)
         }
 
-        if !disabled {
-            let kp = editKeyPath
+        if !disabled, let editLens = field.handlers.editLens {
             let isMulti = isMultiline
             wrapper = wrapper.onPointerDown { s, press, tx in
-                var edit = s[keyPath: kp]
+                var edit = editLens.get(s)
                 let offset = nearestCaretOffset(
                     edit: edit,
                     local: press.local,
                     elementSize: press.elementSize,
                     leftInset: 12.0,
                     rightInset: 12.0,
-                    fontSize: 14.0,
+                    fontSize: body.size,
                     multiline: isMulti,
-                    lineHeight: 21.0,
+                    lineHeight: body.resolvedLineHeight,
                     topPadding: isMulti ? 6.0 : 0.0
                 )
                 edit.setCursor(utf8Offset: offset, extendSelection: false)
-                s[keyPath: kp] = edit
+                editLens.set(&s, edit)
                 tx.focus(inputKey)
             }
         }
@@ -2173,7 +2452,7 @@ extension Kit {
             .px(leadingIcon == nil ? 10 : 4)
             .font(ty.ui)
             .color(c.textBase)
-            .placeholder(placeholderText, color: c.textFaint)
+            .placeholder(placeholderText, color: fieldPlaceholderColor())
             .caret(c.bgAccent, selection: c.bgAccent.alpha(0.28))
             .focusRing(ringCol, offset: 1.0)
 
@@ -2215,7 +2494,7 @@ extension Kit {
             .border(1.0, borderCol)
             .font(ty.body)
             .color(c.textBase)
-            .placeholder(placeholderText, color: c.textFaint)
+            .placeholder(placeholderText, color: fieldPlaceholderColor())
             .caret(c.bgAccent, selection: c.bgAccent.alpha(0.28))
             .focusRing(invalid ? c.danger.fg : c.borderFocus, offset: 1.0)
 
@@ -2230,12 +2509,12 @@ extension Kit {
         control: El<State>
     ) -> El<State> {
         var out: El<State> = col().wFull().gap(6)
-        out = out.child(text(labelText).font(ty.uiMedium).color(c.textBase))
+        out = out.child(Rune.text(labelText).font(ty.uiMedium).color(c.textBase))
         out = out.child(control)
         if let error, !error.isEmpty {
-            out = out.child(text(error).font(ty.small).color(c.danger.fg))
+            out = out.child(Rune.text(error).font(ty.small).color(c.danger.fg))
         } else if let description, !description.isEmpty {
-            out = out.child(text(description).font(ty.small).color(c.textMuted))
+            out = out.child(Rune.text(description).font(ty.small).color(c.textMuted))
         }
         return out
     }
@@ -2260,7 +2539,7 @@ extension Kit {
             .pill()
             .bg(bgCol)
             .border(1.0, borderCol)
-            .child(text(labelText).font(ty.smallMedium).color(fgCol).noWrap())
+            .child(Rune.text(labelText).font(ty.smallMedium).color(fgCol).noWrap())
     }
 
     public func badge<State>(
@@ -2362,7 +2641,7 @@ extension Kit {
             .hover(c.hover)
             .focusRing(c.borderFocus)
             .onClick { s, _ in onToggle(&s, !isOpen) }
-            .child(text(title).font(ty.uiMedium).color(c.textBase))
+            .child(Rune.text(title).font(ty.uiMedium).color(c.textBase))
             .child(
                 icon(KitIcons.chevronRight, size: 14)
                     .key("\(key)-chevron")
@@ -2418,7 +2697,7 @@ extension Kit {
             .hover(c.hover)
             .focusRing(c.borderFocus)
             .onClick { s, _ in onToggleOpen(&s, !isOpen) }
-            .child(text(currentLabel).font(ty.ui).color(c.textBase).ellipsis())
+            .child(Rune.text(currentLabel).font(ty.ui).color(c.textBase).ellipsis())
             .child(icon(KitIcons.chevronDown, size: 14).color(c.iconMuted))
 
         var root: El<State> = col().key(key).wFull().child(trigger)
@@ -2456,7 +2735,7 @@ extension Kit {
                         onSelect(&s, opt.id)
                         onToggleOpen(&s, false)
                     }
-                    .child(text(opt.label).font(isSel ? ty.uiMedium : ty.ui).color(c.textBase))
+                    .child(Rune.text(opt.label).font(isSel ? ty.uiMedium : ty.ui).color(c.textBase))
                     .child(isSel ? icon(KitIcons.check, size: 13).color(c.textAccent) : nil)
 
                 menuList = menuList.child(item)
@@ -2503,7 +2782,7 @@ extension Kit {
             .wFull()
             .itemsCenter()
             .justifyBetween()
-            .child(text(title).font(ty.bodyMedium).size(16).semibold().color(c.textBase))
+            .child(Rune.text(title).font(ty.bodyMedium).size(16).semibold().color(c.textBase))
             .child(
                 iconButton(key: "\(key)-close", svg: KitIcons.close, label: "Close", size: .sm) { s, _ in
                     onDismiss(&s)
@@ -2512,7 +2791,7 @@ extension Kit {
         sheet = sheet.child(header)
 
         if let description {
-            sheet = sheet.child(text(description).font(ty.ui).color(c.textMuted))
+            sheet = sheet.child(Rune.text(description).font(ty.ui).color(c.textMuted))
         }
         sheet = sheet.child(body)
         if let footer {
@@ -2563,7 +2842,7 @@ extension Kit {
             let iconColor = (tone == .accent) ? c.textAccent : fgCol
             bar = bar.child(icon(leadingSvg, size: 15).color(iconColor))
         }
-        bar = bar.child(text(message).font(ty.uiMedium).color(fgCol))
+        bar = bar.child(Rune.text(message).font(ty.uiMedium).color(fgCol))
 
         if let onDismiss {
             bar = bar.child(
@@ -2613,7 +2892,7 @@ extension Kit {
             .justifyBetween()
             .bg(c.page)
             .borderSides(bottom: 1.0, color: c.borderMuted)
-            .child(text(title).font(ty.uiMedium).semibold().color(c.textBase))
+            .child(Rune.text(title).font(ty.uiMedium).semibold().color(c.textBase))
             .child(trailing)
     }
 
@@ -2679,7 +2958,7 @@ extension Kit {
             }
 
             rowEl = rowEl.child(
-                text(item.label)
+                Rune.text(item.label)
                     .font(isSel ? ty.uiMedium : ty.ui)
                     .color(isSel ? c.textAccent : c.textBase)
                     .ellipsis()
@@ -2720,7 +2999,7 @@ extension Kit {
                 hCell = hCell.grow(colSpec.grow).minW(0)
             }
             hCell = hCell.child(
-                text(colSpec.title)
+                Rune.text(colSpec.title)
                     .font(ty.smallMedium)
                     .color(c.textMuted)
                     .textAlign(colSpec.align)
@@ -2752,7 +3031,7 @@ extension Kit {
                     cEl = cEl.grow(colSpec.grow).minW(0)
                 }
                 cEl = cEl.child(
-                    text(colSpec.cell(rowData))
+                    Rune.text(colSpec.cell(rowData))
                         .font(ty.ui)
                         .color(c.textBase)
                         .textAlign(colSpec.align)
@@ -2808,6 +3087,13 @@ extension TextInput {
         var copy = self; copy.richModifiers.visualEdits.append(.codeGutterDivider(color)); return copy
     }
 
+    /// Keeps each authored UTF-8 range on one line when wrapping editable text.
+    public func noWrapRanges(_ ranges: [Range<Int>]) -> Self {
+        var copy = self; copy.richModifiers.visualEdits.append(.noWrapRanges(ranges)); return copy
+    }
+
+    public func noWrapRange(_ range: Range<Int>) -> Self { noWrapRanges([range]) }
+
     /// Hides these UTF-8 byte ranges from display while keeping them in the model (`El.conceal`, 226090a5e).
     public func conceal(_ ranges: [Range<Int>]) -> TextInput<State> {
         var copy = self; copy.richModifiers.visualEdits.append(.conceal(ranges)); return copy
@@ -2860,6 +3146,13 @@ extension TextArea {
         var copy = self; copy.richModifiers.visualEdits.append(.codeGutterDivider(color)); return copy
     }
 
+    /// Keeps each authored UTF-8 range on one line when wrapping editable text.
+    public func noWrapRanges(_ ranges: [Range<Int>]) -> Self {
+        var copy = self; copy.richModifiers.visualEdits.append(.noWrapRanges(ranges)); return copy
+    }
+
+    public func noWrapRange(_ range: Range<Int>) -> Self { noWrapRanges([range]) }
+
     /// Hides these UTF-8 byte ranges from display while keeping them in the model (`El.conceal`, 226090a5e).
     public func conceal(_ ranges: [Range<Int>]) -> TextArea<State> {
         var copy = self; copy.richModifiers.visualEdits.append(.conceal(ranges)); return copy
@@ -2911,6 +3204,13 @@ extension TextField {
     public func codeGutterDivider(_ color: Color) -> TextField<State> {
         var copy = self; copy.richModifiers.visualEdits.append(.codeGutterDivider(color)); return copy
     }
+
+    /// Keeps each authored UTF-8 range on one line when wrapping editable text.
+    public func noWrapRanges(_ ranges: [Range<Int>]) -> Self {
+        var copy = self; copy.richModifiers.visualEdits.append(.noWrapRanges(ranges)); return copy
+    }
+
+    public func noWrapRange(_ range: Range<Int>) -> Self { noWrapRanges([range]) }
 
     /// Hides these UTF-8 byte ranges from display while keeping them in the model (`El.conceal`, 226090a5e).
     public func conceal(_ ranges: [Range<Int>]) -> TextField<State> {

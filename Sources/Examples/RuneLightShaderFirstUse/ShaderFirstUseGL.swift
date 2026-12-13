@@ -34,7 +34,11 @@ extension RuneLightShaderFirstUseApp {
             }
             return result
         }
+        // A GL program is format-independent. The first use of the float
+        // layer format allocates and verifies the corresponding framebuffer.
+        let layerStart = clock.now
         var base = try target(RuneGLPassRGBA16F)
+        let layerMs = elapsedMs(layerStart)
         defer { rune_gl_pass_delete_target(pass, &base) }
         var lit = try target(RuneGLPassRGBA8)
         defer { rune_gl_pass_delete_target(pass, &lit) }
@@ -55,11 +59,16 @@ extension RuneLightShaderFirstUseApp {
         rune_gl_pass_bind_target(pass, base)
         _ = try rune.draw(host, at: 0)
         let runeMs = elapsedMs(startRune)
+        let firstUse = try rune.firstUseMs()
 
         let startFX = clock.now
         let fx = try FxGLRenderer(resolve: resolve)
         defer { fx.close() }
+        let fxMs = elapsedMs(startFX)
+        let pipelinesStart = clock.now
         try fx.warmAll()
+        let pipelinesMs = elapsedMs(pipelinesStart)
+        let fireStart = clock.now
         fx.setFireSim(true)
         // The solver compiles its six fragment programs on the first simulated fire draw.
         let fire = Fx.fire(FireParams(height: 16, embers: 0))
@@ -67,7 +76,7 @@ extension RuneLightShaderFirstUseApp {
         let viewport = SIMD2<UInt32>(UInt32(size), UInt32(size))
         let graph = fx.prepare(viewport: viewport, layers: [fire])
         try fx.encode(graph: graph, viewport: viewport, framebuffer: lit.framebuffer)
-        let fxMs = elapsedMs(startFX)
+        let fireMs = elapsedMs(fireStart)
 
         let startLight = clock.now
         let light = try LightGLRenderer(resolve: resolve)
@@ -95,7 +104,8 @@ extension RuneLightShaderFirstUseApp {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try snap.writePNG(to: url)
         }
-        report(deviceMs, runeMs, fxMs, lightMs, glassMs)
+        report(device: deviceMs, renderer: runeMs, firstUse: firstUse, fx: fxMs,
+               layer: layerMs, pipelines: pipelinesMs, fire: fireMs, light: lightMs, glass: glassMs)
     }
 }
 #endif

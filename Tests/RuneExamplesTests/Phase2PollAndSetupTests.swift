@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import RuneRef
 @testable import Rune
 @testable import RuneGlassCard
 @testable import RuneLiveValues
@@ -142,7 +143,7 @@ struct Phase2PollAndSetupTests {
     @Test("site-scenes: renders 2x metal, glass, and light PNG stills with --out/--only/--t")
     func siteScenesRendersMetalGlassLightStills() throws {
         #expect(RuneSiteScenesApp.availableScenes == ["metal", "glass", "light"])
-        #if canImport(Metal)
+        #if canImport(Metal) || canImport(CRuneOffscreenGL)
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("rune-site-scenes-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -152,6 +153,14 @@ struct Phase2PollAndSetupTests {
         for url in written {
             let data = try Data(contentsOf: url)
             #expect(data.count > 10_000, "\(url.lastPathComponent) should be a non-empty 1920x1080 PNG")
+            if url.lastPathComponent == "light.png" {
+                let image = try Frame.fromPNG(data: data)
+                #expect(image.width == 1920 && image.height == 1080)
+                // The central key is sRGB-encoded exactly once on output.
+                let pixel = image.pixel(x: 960, y: 540)
+                #expect((105...135).contains(pixel.y))
+                #expect((180...210).contains(pixel.z))
+            }
         }
 
         let snapPath = dir.appendingPathComponent("only-glass.png")

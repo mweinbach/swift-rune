@@ -386,7 +386,7 @@ struct RunePlatformIncrement4Tests {
         var answers: [Result<URL?, FileDialogError>] = []
     }
 
-    @Test("File dialog lifecycle: open/folder/save, tree JSON, busy & overlay refusal, stale ID, bounded cancel")
+    @Test("File dialog lifecycle, tree JSON, busy and hidden overlay refusal, stale ID and bounded cancel")
     func fileDialogStateMachine() throws {
         let rt = Runtime<DialogState>(
             state: DialogState(),
@@ -440,13 +440,17 @@ struct RunePlatformIncrement4Tests {
         #expect(rt.state.answers.last == .success(nil))
         #expect(rt.fileDialog == nil)
 
-        // Overlay refuses file dialogs immediately
+        // A standalone overlay can open a picker. Only the host knows whether
+        // it is hidden, so a request survives until the host takes or refuses it.
         rt.nativeOverlay = true
         rt.update(at: 0.3) { _, tx in
             tx.openFile { (s: inout DialogState, res, _) in s.answers.append(res) }
         }
         _ = rt.frame(at: 0.31)
-        #expect(rt.state.answers.last == .failure(FileDialogError("overlays cannot open file dialogs")))
+        #expect(rt.fileDialog?.kind == .open)
+        rt.refuseFileDialog(OverlayFileDialogs.hiddenReason, at: 0.32)
+        #expect(rt.state.answers.last == .failure(FileDialogError("cannot open a file dialog while the overlay is hidden")))
+        #expect(rt.fileDialog == nil)
     }
 
     // MARK: - 4. Outbound Drag-Out, DragImage, & Drop Naming (`drag_out/mod.rs`, `drag_out/macos.rs`)

@@ -290,6 +290,40 @@ struct TextSubpixelCoreTests {
 
     // MARK: - 3. DesktopOutlineTile: Preserves LCD Coverage & Packed LCD Tiles
 
+    @Test("A moving Windfoil glyph keeps its outline while the horizontal stripe order flips")
+    func movingWindfoilBGRMatchesRGBGeometry() throws {
+        let store = OutlineStore()
+        let glyph = try makeBoxOutline(in: store, x0: 0, y0: 0, x1: 6, y1: 6, upem: 6)
+        let outline = GlyphOutline(pen: SIMD2(1, 7), scale: 1, zoom: 1, record: glyph.record, coverage: 2)
+        let item = TextOutlineGlyph(rect: SIMD4(0, 0, 8, 8), outline: outline)
+        let group = TextOutlineGroup(
+            size: SIMD2(8, 8), glyphs: [item], smoothing: .windfoilRgb, generation: store.generation
+        )
+        func moved(_ layout: DisplaySubpixelLayout) throws -> RenderInstance {
+            var instances: [RenderInstance] = []
+            var marks: [UInt32] = []
+            let rendered = group.appendInstances(
+                into: &instances, marks: &marks, rect: SIMD4(4, 20, 10, 10), ink: SIMD4(repeating: 1),
+                gamma: 1, subpixelLayout: layout, lcdFilter: .fir5, clip: SIMD4(0, 0, 40, 40), fade: .zero
+            )
+            try #require(rendered && marks == [0] && instances.count == 1)
+            return instances[0]
+        }
+        let rgb = try moved(.rgb)
+        let bgr = try moved(.bgr)
+        #expect(rgb.border.w == 2 && bgr.border.w == 4)
+        #expect(rgb.uv.x == DisplaySubpixelLayout.rgb.abiCode)
+        #expect(bgr.uv.x == DisplaySubpixelLayout.bgr.abiCode)
+        #expect(bgr.uv.y == rgb.uv.y && bgr.uv.y == LcdFilterMode.fir5.abiCode)
+        #expect(bgr.rect == rgb.rect && bgr.radii == rgb.radii && bgr.fill == rgb.fill)
+        #expect(bgr.border.x == rgb.border.x && bgr.border.y == rgb.border.y && bgr.border.z == rgb.border.z)
+        #expect(try moved(.vbgr).border.w == 2)
+        #expect(try moved(.none).border.w == 0)
+        // CPU tile groups keep their separate tag space when the moving outline is cached.
+        let tile = try #require(DesktopOutlineTile(group: group, width: 8, height: 8))
+        #expect(tile.components.first?.fill.coverage == 2)
+    }
+
     @Test("DesktopOutlineTile preserves coverage == 2 and LCD modes without stripping to grayscale")
     func desktopOutlineTilePreservesLCD() throws {
         let store = OutlineStore()
@@ -491,5 +525,27 @@ struct TextSubpixelCoreTests {
         let cachedA = WindowsTextGamma.tables(gamma: 1.8, contrast: 0.5, oledMode: true)
         let cachedB = WindowsTextGamma.tables(gamma: 1.8, contrast: 0.5, oledMode: true)
         #expect(cachedA == cachedB)
+    }
+}
+
+extension TextSubpixelCoreTests {
+    @Test func negativeSubphaseMotionIsBitIdenticalAtRest() {
+        let rest = TextBoxGeometry.glyphPenY(at: -0.25, glide: 0)
+        let moving = TextBoxGeometry.glyphPenY(at: -0.25, glide: -0.05)
+        #expect(rest.pixel.bitPattern == 0 && moving.pixel.bitPattern == 0)
+        #expect(rest.phase == moving.phase && moving.phase == 0)
+        let quarter = TextBoxGeometry.glyphPenY(at: -0.25, glide: -0.25)
+        #expect(quarter.pixel == -1 && quarter.phase == 3)
+        let direct = PositionedGlyph(rect: SIMD4(0, -0.0, 8, 10), uv: .zero)
+        #expect(direct.rect.y.bitPattern == 0)
+    }
+
+    @Test func nonfiniteAndVeryLargePensDoNotTrapDuringPhaseQuantization() {
+        for x: Float in [.nan, -.infinity, .infinity, .greatestFiniteMagnitude] {
+            let classic = TextBoxGeometry.glyphPen(at: x, ppem: 16, glide: x, smoothing: .on)
+            let outline = TextBoxGeometry.glyphPen(at: x, ppem: 16, glide: x, smoothing: .directWrite)
+            #expect(classic.phase == 0 && outline.phase == 0)
+            #expect(classic.pixel.isFinite && outline.pixel.isFinite)
+        }
     }
 }

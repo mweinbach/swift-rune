@@ -108,7 +108,7 @@ extension Runtime {
             currentKeyBase = prevBase
             currentKeyRepeat = prevRepeat
         }
-        if case .key(let code, _, _, let isRepeat) = event {
+        if case .key(let code, _, _, let isRepeat, _, _) = event {
             currentPhysicalKey = code
             currentKeyBase = baseChar
             currentKeyRepeat = isRepeat

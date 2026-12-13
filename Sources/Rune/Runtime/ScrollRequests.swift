@@ -1,9 +1,31 @@
 import Foundation
+import RuneMotion
 
 // MARK: - Sticky Math (`crates/rune/src/runtime/scroll/sticky.rs`)
 
 internal enum StickyMath {
     static let shadowRamp: Float = 8.0
+
+    /// Existing scalar queries prefer the vertical displacement. Visual
+    /// ramps use the largest absolute displacement of either axis instead.
+    static func scalar(_ shift: Vec2) -> Float { shift.y != 0 ? shift.y : shift.x }
+    static func peak(_ shift: Vec2) -> Float { max(abs(shift.x), abs(shift.y)) }
+
+    static func own(_ shift: Vec2, parent: Vec2) -> Vec2 {
+        Vec2(shift.x - parent.x, shift.y - parent.y)
+    }
+
+    static func appendingShadows(to authored: [Shadow], sticky: StickyConfig?, shift: Vec2) -> [Shadow] {
+        guard let sticky, !sticky.shadows.isEmpty else { return authored }
+        let alpha = stuckShadowFactor(shift: peak(shift))
+        guard alpha > 0 else { return authored }
+        var result = authored
+        for var shadow in sticky.shadows {
+            shadow.color.a *= alpha
+            result.append(shadow)
+        }
+        return result
+    }
 
     struct FrameBounds: Sendable, Equatable {
         var bandTop: Float
@@ -41,12 +63,14 @@ internal enum StickyMath {
         switch edge {
         case .left:
             d = max(0.0, min(frame.bandLeft + effInset - elemRect.left, frame.boxRight - elemRect.right))
+        case .right:
+            d = min(0.0, max(frame.bandRight - effInset - elemRect.right, frame.boxLeft - elemRect.left))
         case .top:
             d = max(0.0, min(frame.bandTop + effInset - elemRect.top, frame.boxBottom - elemRect.bottom))
         case .bottom:
             d = min(0.0, max(frame.bandBottom - effInset - elemRect.bottom, frame.boxTop - elemRect.top))
         }
-        return d.isFinite ? d : 0.0
+        return d.isFinite && d != 0 ? d : 0.0
     }
 
     static func stuckShadowFactor(shift: Float) -> Float {
@@ -56,10 +80,7 @@ internal enum StickyMath {
     }
 
     static func stuckFadeFactor(nextSiblingTop: Float, currentDrawnTop: Float, lead: Float, span: Float) -> Float {
-        guard span > 0 else {
-            return nextSiblingTop - currentDrawnTop >= lead ? 1.0 : 0.0
-        }
-        return ((nextSiblingTop - currentDrawnTop - lead) / span).clamped(to: 0.0...1.0)
+        ((nextSiblingTop - currentDrawnTop - lead) / max(1e-3, span)).clamped(to: 0.0...1.0)
     }
 
     static func stuckRevealFactor(parentShift: Float, span: Float) -> Float {
@@ -90,18 +111,51 @@ internal enum ScrollEdgeMath {
         return (width / (1.0 - offset), offset)
     }
 
-    static func edgeRamp(style: ScrollFadeStyle, width: Float, hidden: Double, scale: Float) -> (width: Float, offset: Float) {
-        if style.feather {
-            let w = min(width, Float(max(0.0, hidden)) * scale)
-            return (style.linear ? -w : w, 0.0)
+    /// Invert the same monotone polyline the shader samples. For partial
+    /// strength the viewport edge is already part of the way up the ramp,
+    /// but the fully opaque end must still land at the authored distance.
+    static func partialStops(width: Float, strength: Float,
+                             stops: [ScrollFadeStop]) -> (width: Float, offset: Float) {
+        guard strength > 0, width > 0 else { return (0, 0) }
+        guard strength < 1 else { return (width, 0) }
+        let target = 1 - strength
+        var previous = ScrollFadeStop(0, 0)
+        var offset = target
+        for i in 0...min(3, stops.count) {
+            let next = i < 3 && i < stops.count ? stops[i] : ScrollFadeStop(1, 1)
+            if target <= next.alpha {
+                let rise = next.alpha - previous.alpha
+                offset = rise > 1e-6
+                    ? previous.t + (next.t - previous.t) * ((target - previous.alpha) / rise)
+                    : next.t
+                break
+            }
+            previous = next
         }
-        let full = style.fullAt > 0.0 ? Double(style.fullAt) : fadeInExtent
-        let strength = Float((hidden / full).clamped(to: 0.0...1.0))
+        offset = offset.clamped(to: 0...0.995)
+        return (width / (1 - offset), offset)
+    }
+
+    /// Keep widths geometric until pixel scaling and stop tagging at paint time.
+    static func edgeRamp(style: ScrollFadeStyle, width: Float, hidden: Double, scale: Float) -> (width: Float, offset: Float) {
+        let width = min(65504, max(0, width))
+        guard hidden > 0, width > 0 else { return (0, 0) }
+        if style.feather {
+            let w = min(width, Float(hidden) * scale)
+            return (style.linear && style.stops == nil ? -w : w, 0)
+        }
+        let full = style.fullAt > 0 ? Double(style.fullAt) : fadeInExtent
+        let strength = Float(min(1, hidden / full))
+        if let stops = style.stops {
+            let (w, o) = partialStops(width: width, strength: strength, stops: stops)
+            return (min(w, 65504), o)
+        }
         if !style.linear {
-            return partial(width: width, strength: strength)
+            let (w, o) = partial(width: width, strength: strength)
+            return (min(w, 65504), o)
         }
         let (w, o) = partialLinear(width: width, strength: strength)
-        return (-w, o)
+        return (-min(w, 65504), o)
     }
 
     /// Minimal scroll offset that places `[top, top + height)` in `[offset, offset + viewport)` with `margin`.
@@ -126,17 +180,48 @@ internal enum ScrollEdgeMath {
 internal struct ScrollKeepHold: Equatable, Sendable {
     var path: String
     var inset: Float
+    /// The growth track clears its share on the last step. One more
+    /// followKeeps pass must still consume that descending header.
+    var justFinishedGive = false
+}
+
+internal enum ScrollKeepResolution {
+    case mounted, virtual(Double), missing
 }
 
 internal struct ScrollKeep: Equatable, Sendable {
+    typealias VirtualRow = (listPath: String, rowKey: String, yInRow: Float)
+
+    struct Candidate: Equatable, Sendable {
+        var path: String
+        var was: Float
+        var virtualRow: VirtualRow?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.path == rhs.path && lhs.was == rhs.was
+                && lhs.virtualRow?.listPath == rhs.virtualRow?.listPath
+                && lhs.virtualRow?.rowKey == rhs.virtualRow?.rowKey
+                && lhs.virtualRow?.yInRow == rhs.virtualRow?.yInRow
+        }
+    }
+
     var path: String
     var viewport: String
     var was: Float
-    var virtualRow: (listPath: String, rowKey: String, yInRow: Float)?
+    var virtualRow: VirtualRow?
     var hold: ScrollKeepHold?
     /// An app's explicit `Tx.keepOnScreen`, rather than `El.scrollAnchor`'s automatic capture or
     /// a fold's own anchor (`Request::FoldAnchor`) (`Keep::explicit`, upstream 0fe180b4b).
     var explicit: Bool = false
+
+    var fallbacks: [Candidate] = []
+
+    mutating func promote(_ candidate: Candidate) {
+        path = candidate.path
+        was = candidate.was
+        virtualRow = candidate.virtualRow
+        fallbacks.removeAll()
+    }
 
     static func == (lhs: ScrollKeep, rhs: ScrollKeep) -> Bool {
         lhs.path == rhs.path
@@ -147,15 +232,19 @@ internal struct ScrollKeep: Equatable, Sendable {
             && lhs.virtualRow?.yInRow == rhs.virtualRow?.yInRow
             && lhs.hold == rhs.hold
             && lhs.explicit == rhs.explicit
+            && lhs.fallbacks == rhs.fallbacks
     }
 }
 
 internal struct ScrollRevealTarget: Equatable, Sendable {
     var scope: String?
     var key: String
+    var highlight: String? = nil
     var viewport: String
     var center: Bool
     var atEnd: Bool
+    var detached: Bool = false
+    var glide: GlideReveal? = nil
 }
 
 internal enum ScrollShownState: Equatable, Sendable {
@@ -176,6 +265,12 @@ internal struct ScrollRequestsState: Sendable {
 
     var isEmpty: Bool { keeps.isEmpty && reveals.isEmpty }
     var hasKeeps: Bool { !keeps.isEmpty }
+
+    /// A completed reveal selects an item. Estimates above that item may
+    /// still change, and their deltas should keep the selected item in place.
+    func ownsAnchor(_ viewportPath: String) -> Bool {
+        keeps.contains { $0.viewport == viewportPath } || activeGlide?.viewport == viewportPath
+    }
 
     func owns(_ viewportPath: String) -> Bool {
         keeps.contains(where: { $0.viewport == viewportPath })
@@ -218,6 +313,8 @@ internal struct ScrollRequestsState: Sendable {
         first: Bool,
         scope: String?,
         key: String,
+        highlight: String? = nil,
+        detached: Bool = false,
         viewport: String,
         center: Bool,
         atEnd: Bool,
@@ -225,9 +322,10 @@ internal struct ScrollRequestsState: Sendable {
         to: Double
     ) -> ScrollRequestEffect? {
         if first {
-            arriveReveal(ScrollRevealTarget(scope: scope, key: key, viewport: viewport, center: center, atEnd: atEnd))
+            arriveReveal(ScrollRevealTarget(scope: scope, key: key, highlight: highlight, viewport: viewport, center: center, atEnd: atEnd && !detached, detached: detached))
         } else if let idx = reveals.firstIndex(where: { $0.viewport == viewport }) {
-            reveals[idx].atEnd = reveals[idx].atEnd || atEnd
+            reveals[idx].detached = reveals[idx].detached || detached
+            reveals[idx].atEnd = !reveals[idx].detached && (reveals[idx].atEnd || atEnd)
         }
         if abs(to - from) < 0.5 {
             return first ? .rest : nil
@@ -240,16 +338,30 @@ internal struct ScrollRequestsState: Sendable {
         for i in reveals.indices where reveals[i].viewport == viewport && reveals[i].atEnd {
             reveals[i].scope = nil
             reveals[i].key = key
+            reveals[i].highlight = nil
         }
+    }
+
+    mutating func stepStop(viewport: String) {
+        reveals.removeAll { $0.viewport == viewport }
     }
 
     mutating func stepCancel() {
         keeps.removeAll()
-        reveals.removeAll()
+        stepDestination()
+    }
+
+    /// Caret-follow and conditional reveals supersede scroll holds only
+    /// inside the affected viewport. Reveal records own their own glide.
+    mutating func stepCancel(viewport: String) {
+        keeps.removeAll { $0.viewport == viewport }
+        reveals.removeAll { $0.viewport == viewport }
     }
 
     mutating func stepDestination() {
-        reveals.removeAll()
+        // A global cancellation clears ordinary holds. A glide in another
+        // pane lives until that specific viewport receives a new command.
+        reveals.removeAll { $0.glide == nil }
     }
 
     mutating func stepFoldOpens(viewport: String, end: Int, indexOfPath: (String) -> Int?) {
@@ -287,7 +399,7 @@ internal struct ScrollRequestsState: Sendable {
     ) {
         keeps.removeAll { !animating($0.viewport) }
         reveals.removeAll { r in
-            !(gliding(r.viewport) || (animating(r.viewport) && mounted(r)))
+            r.glide == nil && !(gliding(r.viewport) || (animating(r.viewport) && mounted(r)))
         }
     }
 }

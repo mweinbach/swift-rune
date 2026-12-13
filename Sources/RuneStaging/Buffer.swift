@@ -87,6 +87,8 @@ public struct GrowBuffer: @unchecked Sendable {
     public private(set) var capacity: Int
     /// `true` when the most recent growth requested a byte size the Metal device refused.
     public private(set) var allocationFailed: Bool = false
+    private var cooldown = BufferCooldown()
+    internal var cooldownState: BufferCooldown.State { cooldown.state }
 
     /// Allocates a buffer for `initialCapacity` items of `stride` bytes, floored to `minBytes`.
     public init(
@@ -123,28 +125,39 @@ public struct GrowBuffer: @unchecked Sendable {
     /// allocate, `allocationFailed` becomes `true` and the previous backing buffer stays intact.
     @inline(__always)
     public mutating func ensure(device: MTLDevice, count: Int) -> Bool {
-        if count <= capacity {
-            return false
+        if count > capacity {
+            return reallocate(device: device, capacity: nextPowerOfTwoCount(count))
         }
-        grow(device: device, count: count)
-        return true
+        if let target = cooldown.demand(
+            count: count, currentBytes: byteLength, stride: stride, allocationFloor: minBytes
+        ) {
+            return reallocate(device: device, capacity: target)
+        }
+        return false
     }
 
-    private mutating func grow(device: MTLDevice, count: Int) {
-        capacity = nextPowerOfTwoCount(count)
-        if let buf = Self.tryAlloc(
-            device: device,
-            label: label,
-            options: options,
-            stride: stride,
-            capacity: capacity,
-            minBytes: minBytes
-        ) {
-            buffer = buf
-            allocationFailed = false
-        } else {
+    /// Reclaim excessive capacity at a trim point. A replacement invalidates
+    /// the binding and its contents. A live buffer at roughly double demand
+    /// is instead shrunk on the next ensure after four quiet trim ticks.
+    @discardableResult
+    public mutating func shrinkIfOversized(device: MTLDevice, usedBytes: Int, minBytes: Int) -> Bool {
+        guard let target = cooldown.trim(currentBytes: byteLength, usedBytes: usedBytes, minBytes: minBytes,
+                                         allocationFloor: self.minBytes, stride: stride) else { return false }
+        return reallocate(device: device, capacity: target)
+    }
+
+    private mutating func reallocate(device: MTLDevice, capacity target: Int) -> Bool {
+        guard let buf = Self.tryAlloc(
+            device: device, label: label, options: options, stride: stride, capacity: target, minBytes: minBytes
+        ) else {
             allocationFailed = true
+            return false
         }
+        capacity = target
+        buffer = buf
+        allocationFailed = false
+        cooldown.reallocated()
+        return true
     }
 
     internal static func saturatedByteLength(capacity: Int, stride: Int, minBytes: Int) -> Int {
@@ -217,7 +230,7 @@ public struct Readback: @unchecked Sendable {
 
     /// Records a blit copy of `texture`'s mip 0 starting at `origin` into this readback buffer.
     public func copyFrom(commandBuffer: MTLCommandBuffer, texture: MTLTexture, origin: MTLOrigin) {
-        guard width > 0, height > 0, let blit = commandBuffer.makeBlitCommandEncoder() else { return }
+        guard width > 0, height > 0, let blit = commandBuffer.makeRuneBlitCommandEncoder() else { return }
         copyFrom(blitEncoder: blit, texture: texture, origin: origin)
         blit.endEncoding()
     }

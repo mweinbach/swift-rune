@@ -291,7 +291,7 @@ final class Sync3355DesktopWaylandSessionLockWireTests: XCTestCase {
         XCTAssertEqual(wire.waitForUnlockSync(timeout: 0), [], "zero budget never polls past the deadline")
     }
 
-    func testWireConnectionFailureWhileUnlockingFinishesAndDropsLocalCallback() {
+    func testWireConnectionFailureWhileUnlockingReportsLossAndDropsLocalCallback() {
         let fake = FakeSessionLockTransport(autoReplySync: false)
         let wire = SessionLockWire(transport: fake)
         let lockId = lockAndLocked(wire, fake)
@@ -301,12 +301,12 @@ final class Sync3355DesktopWaylandSessionLockWireTests: XCTestCase {
 
         fake.dispatchFails = true
         let mark = fake.requests.count
-        XCTAssertEqual(wire.dispatch(), [.active(.finished)])
+        XCTAssertEqual(wire.dispatch(), [.active(.connectionLost)])
         XCTAssertEqual(fake.since(mark), [], "connection failure sends no wire requests")
         XCTAssertEqual(fake.locallyDestroyedCallbacks, [lockId])
         XCTAssertFalse(wire.isSupported)
         XCTAssertFalse(wire.needsWaylandWake)
-        XCTAssertEqual(wire.requestLock(), [.active(.unsupported(SessionLockReason.displayFailed))])
+        XCTAssertEqual(wire.requestLock(), [.active(.connectionLost)])
     }
 
     func testWireFlushWouldBlockDefersAndReportsPendingEvents() {
@@ -318,11 +318,47 @@ final class Sync3355DesktopWaylandSessionLockWireTests: XCTestCase {
         XCTAssertTrue(wire.dispatch().isEmpty)
         XCTAssertFalse(wire.hasPendingEvents)
 
-        // A hard flush failure while locking ends the lock with Finished.
+        // A hard flush failure leaves the state of the remote lock unknown.
         let failing = FakeSessionLockTransport()
         let wire2 = SessionLockWire(transport: failing)
         failing.nextFlush = .failed
-        XCTAssertEqual(wire2.requestLock(), [.active(.finished)])
+        XCTAssertEqual(wire2.requestLock(), [.active(.connectionLost)])
+    }
+
+    func testConnectionLostDuringLockingOrHoldingStopsSurfacesWithoutUnlocking() throws {
+        for locked in [false, true] {
+            let fake = FakeSessionLockTransport()
+            let wire = SessionLockWire(transport: fake)
+            let lock = lockAndLocked(wire, fake)
+            let surface = try SessionLockSurfaceRole.attach(shared: wire.shared, transport: fake, outputId: 10).get()
+            if locked {
+                fake.queued.append(.locked(lockId: lock))
+                XCTAssertEqual(wire.dispatch(), [.active(.locked)])
+            }
+            let sent = fake.requests
+            fake.fatal = true
+            XCTAssertEqual(wire.requestUnlock(), [.active(.connectionLost)])
+            XCTAssertFalse(surface.canPresent())
+            XCTAssertFalse(wire.isSupported)
+            XCTAssertFalse(wire.isUnlocking)
+            XCTAssertEqual(wire.dispatch(), [])
+            XCTAssertEqual(wire.requestLock(), [.active(.connectionLost)])
+            XCTAssertEqual(fake.requests, sent)
+        }
+    }
+
+    func testWaitingForUnlockSyncReportsDisconnect() {
+        let fake = FakeSessionLockTransport(autoReplySync: false)
+        let wire = SessionLockWire(transport: fake)
+        let lock = lockAndLocked(wire, fake)
+        fake.queued.append(.locked(lockId: lock))
+        _ = wire.dispatch()
+        _ = wire.requestUnlock()
+        fake.onPoll = { _ in .failed }
+        XCTAssertEqual(wire.waitForUnlockSync(timeout: 0.5), [.active(.connectionLost)])
+        XCTAssertEqual(fake.locallyDestroyedCallbacks, [lock])
+        XCTAssertEqual(fake.pollCount, 1)
+        XCTAssertFalse(wire.hasPendingEvents)
     }
 
     func testDuplicateLockOnWireIsRejected() {

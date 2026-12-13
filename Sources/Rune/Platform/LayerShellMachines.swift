@@ -930,6 +930,7 @@ public enum LayerShellTextInput {
     public static func imeOps(wasEnabled: Bool, step: ImeSyncStep) -> [ImeOp] {
         var ops: [ImeOp] = []
         if step.cancel { ops.append(.cancel) }
+        guard wasEnabled || step.setAllowed == true else { return ops }
         if let allowed = step.setAllowed {
             if !allowed || wasEnabled { ops.append(.setAllowed(false)) }
             if allowed {
@@ -953,14 +954,85 @@ public enum LayerShellTextInput {
 
         public init() {}
 
+        private var parked = false
+        private var focusGeneration: UInt64?
+        private var composing = false
+        private var deadKeys = DeadKeyMachine()
+
+        internal var deadKeyPending: Bool { deadKeys.state == .pending }
+
+        @discardableResult
+        internal mutating func stepDeadKey(_ event: DeadKeyEvent) -> Bool {
+            deadKeys.step(event) == .swallowEscape
+        }
+
+        /// XKB dead-key symbols form disjoint ranges. Do not interpret
+        /// ordinary dead-key releases as cancellation or text insertion.
+        internal mutating func stepKeysym(_ symbol: UInt32, pressed: Bool, repeated: Bool) -> Bool {
+            if symbol == 0xff1b {
+                return stepDeadKey(pressed ? .escapePress(repeat: repeated) : .escapeRelease)
+            }
+            guard pressed else { return stepDeadKey(.otherRelease) }
+            switch symbol {
+            case 0xff20, 0xfe50...0xfe6f, 0xfe80...0xfe8c, 0xfe90...0xfe93:
+                return stepDeadKey(.deadKeyPress)
+            case 0xffe1...0xffee, 0xff7e, 0xff7f, 0xfe01...0xfe13:
+                return stepDeadKey(.modifierPress)
+            default: return stepDeadKey(.otherPress(repeat: repeated))
+            }
+        }
+
+        /// Pending compose keys require cancellation even when no text
+        /// context is attached. Keep that request separate from activation.
+        internal mutating func sync<State>(
+            _ runtime: Runtime<State>, area: [Float]?, focused: Bool, scale: Float,
+            keepWarm: Bool = false, nativeComposeActive: Bool = false
+        ) -> ImeSyncStep {
+            let generation = runtime.keymapState.focusGeneration
+            let moved = focusGeneration.map { $0 != generation } ?? false
+            focusGeneration = generation
+            let press = runtime.inputMachines.hostIme.deadKeyReset
+            runtime.inputMachines.hostIme.deadKeyReset = false
+            let cancelDeadKey = ((moved || press) && deadKeyPending)
+                || ((moved || press || !focused) && nativeComposeActive)
+            var reset = runtime.consumeImeReset()
+            if moved {
+                reset = reset || composing || runtime.inputMachines.hostIme.emptyPreedit
+                runtime.inputMachines.hostIme.emptyPreedit = false
+            }
+            if moved || press { deadKeys.step(.reset) }
+            var result = step(reset: reset, area: area, purpose: runtime.effectiveImePurpose,
+                              secureFocus: runtime.hasSecureFocus, focused: focused, scale: scale,
+                              keepWarm: keepWarm)
+            if cancelDeadKey { result.cancel = true }
+            if result.cancel || result.setAllowed != nil { runtime.inputMachines.hostIme.emptyPreedit = false }
+            composing = enabled && runtime.hasActiveOrQueuedImeComposition()
+            return result
+        }
         public var isEnabled: Bool { enabled }
+        public var isOsAssociated: Bool { enabled || parked }
+        public var isParked: Bool { parked }
+
+        /// Reserve an idle default input context after startup, without giving
+        /// the OS a text target or accepting composition for the window.
+        public mutating func parkFromDisabled() {
+            if !isOsAssociated { parked = true }
+        }
+
+        /// A layout switch can detach an IME before the next Rune frame.
+        public mutating func noteOsDetached() {
+            if parked { parked = false }
+        }
 
         public mutating func clear() {
-            let kept: ImePurpose? = (purpose == .normal) ? .normal : nil
             enabled = false
+            parked = false
+            focusGeneration = nil
+            composing = false
+            deadKeys.step(.reset)
             sentArea = nil
             sentScale = nil
-            purpose = kept
+            if purpose != .normal { purpose = nil }
         }
 
         public mutating func step(
@@ -969,19 +1041,25 @@ public enum LayerShellTextInput {
             purpose nextPurpose: ImePurpose = .normal,
             secureFocus: Bool,
             focused: Bool,
-            scale: Float
+            scale: Float,
+            keepWarm: Bool = false
         ) -> ImeSyncStep {
+            let associated = isOsAssociated
             let allowed = area != nil && !secureFocus && focused
-            let changed = reset || allowed != enabled
-            let setAllowed: Bool?
-            if changed {
-                enabled = allowed
+            let park = !allowed && keepWarm && !secureFocus && focused && associated
+            let activeReset = reset && (enabled || (allowed && !associated))
+            let changed = (activeReset && allowed) || (allowed || park) != associated
+            let setAllowed: Bool? = changed ? allowed || park : nil
+            let resetDeadKey = reset || enabled != allowed || changed || !focused
+            let cancelDeadKey = resetDeadKey && deadKeyPending
+            if resetDeadKey { deadKeys.step(.reset) }
+            if activeReset || !allowed { composing = false }
+            if enabled != allowed || changed {
                 sentArea = nil
                 sentScale = nil
-                setAllowed = allowed
-            } else {
-                setAllowed = nil
             }
+            enabled = allowed
+            parked = park
             let setPurpose: ImePurpose?
             if allowed && purpose != nextPurpose {
                 purpose = nextPurpose
@@ -997,7 +1075,7 @@ public enum LayerShellTextInput {
             } else {
                 cursorArea = nil
             }
-            return ImeSyncStep(setAllowed: setAllowed, cancel: reset, setPurpose: setPurpose, cursorArea: cursorArea)
+            return ImeSyncStep(setAllowed: setAllowed, cancel: activeReset || cancelDeadKey, setPurpose: setPurpose, cursorArea: cursorArea)
         }
     }
 
@@ -1222,6 +1300,10 @@ public enum LayerShellTextInput {
 
         case .sync(let sync):
             let rect = sync.cursorArea.map(CursorRect.fromLogical)
+            // Compose runs independently of text_input_v3 focus. Cancel it
+            // before mutating the wire state, even when the surface is outside.
+            var effects = Effects<Effect>.none
+            if sync.cancel { effects.push(.resetCompose) }
             switch state {
             case .outside(var desired, var purpose):
                 if let p = sync.setPurpose { purpose = p }
@@ -1233,7 +1315,7 @@ public enum LayerShellTextInput {
                     desired = .enabled(cursorRect: r)
                 }
                 state = .outside(desired: desired, purpose: purpose)
-                return .none
+                return effects
 
             case .enteredDisabled(var purpose):
                 if let p = sync.setPurpose { purpose = p }
@@ -1245,21 +1327,21 @@ public enum LayerShellTextInput {
                         pendingCommit: nil,
                         composing: false
                     )
-                    var effects = Effects<Effect>.none
                     pushEnable(&effects, purpose: purpose, rect: rect, emitIme: true)
                     return effects
                 }
                 state = .enteredDisabled(purpose: purpose)
-                return .none
+                return effects
 
             case .enteredEnabled(let sentRect, let sentPurpose, let pendingPreedit, let pendingCommit, let composing):
                 let nextPurpose = sync.setPurpose ?? sentPurpose
                 if sync.setAllowed == false {
                     state = .enteredDisabled(purpose: nextPurpose)
-                    var effects = Effects<Effect>.two(.disable, .commit)
+                    effects.push(.disable)
+                    effects.push(.commit)
                     effects.push(.ime(.disabled))
                     return effects
-                } else if sync.cancel || sync.setAllowed == true {
+                } else if sync.setAllowed == true {
                     let nextRect = rect ?? sentRect
                     state = .enteredEnabled(
                         sentRect: nextRect,
@@ -1268,11 +1350,11 @@ public enum LayerShellTextInput {
                         pendingCommit: nil,
                         composing: false
                     )
-                    var effects = Effects<Effect>.two(.disable, .commit)
+                    effects.push(.disable)
+                    effects.push(.commit)
                     pushEnable(&effects, purpose: nextPurpose, rect: nextRect, emitIme: false)
                     return effects
                 } else {
-                    var effects = Effects<Effect>.none
                     var updatedPurpose = sentPurpose
                     var updatedRect = sentRect
                     if nextPurpose != sentPurpose {
@@ -1283,7 +1365,7 @@ public enum LayerShellTextInput {
                         updatedRect = r
                         effects.push(.setCursorRectangle(r))
                     }
-                    if !effects.isEmpty {
+                    if updatedPurpose != sentPurpose || updatedRect != sentRect {
                         effects.push(.commit)
                         state = .enteredEnabled(
                             sentRect: updatedRect,
@@ -1821,13 +1903,10 @@ public enum LayerShellSurfaceOutput: Sendable, Equatable {
             if on.isEmpty {
                 return lastLeft.map { !isLive($0) } ?? false
             }
-            var i = 0
-            while i < on.count {
-                if !isLive(on[i]) {
-                    lastLeft = on.remove(at: i)
-                } else {
-                    i += 1
-                }
+            on.removeAll { id in
+                let live = isLive(id)
+                if !live { lastLeft = id }
+                return !live
             }
             self = .follow(on: on, lastLeft: lastLeft)
             return on.isEmpty

@@ -631,7 +631,7 @@ struct MermaidFullParityAuditTests {
         }
         let b = clusterBoxes.first!
         let dashes: [[Vec2]] = c.ops.compactMap {
-            guard case let .stroke(pts, _, _, roundCap, _) = $0, !roundCap else { return nil }
+            guard case let .stroke(pts, _, _, .butt, _) = $0 else { return nil }
             return pts
         }
         #expect(!dashes.isEmpty)

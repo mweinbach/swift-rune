@@ -3,12 +3,12 @@ import Testing
 
 @Suite("Compact layout style storage")
 struct CompactStyleStorageTests {
-    @Test func runeStylesFitOneCacheLine() {
+    @Test func ordinaryStylesUse48Bytes() {
         if MemoryLayout<Int>.size == 8 {
-            #expect(MemoryLayout<CompactStyle>.size == 64)
-            #expect(MemoryLayout<CompactStyle>.stride == 64)
+            #expect(MemoryLayout<CompactStyle>.size == 48)
+            #expect(MemoryLayout<CompactStyle>.stride == 48)
         } else {
-            #expect(MemoryLayout<CompactStyle>.stride <= 64)
+            #expect(MemoryLayout<CompactStyle>.stride <= 48)
         }
 
         #expect(CompactStyle.default.position == .static)
@@ -163,7 +163,7 @@ struct CompactStyleStorageTests {
                 #expect(style.alignItems == value)
                 #expect(style.alignSelf == value)
                 #expect(style.alignItems?.keyword == kw && style.alignItems?.safety == safety)
-                #expect(style.heapBytes() == 0, "hot alignItems/alignSelf with safety must fit inline in 64 bytes")
+                #expect(style.heapBytes() == 0, "hot alignItems/alignSelf with safety must fit inline in 48 bytes")
 
                 // Cold justifyItems / justifySelf preserve safety and release allocation when cleared.
                 style.justifyItems = value

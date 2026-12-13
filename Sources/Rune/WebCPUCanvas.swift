@@ -1,4 +1,5 @@
 import Foundation
+import RuneRef
 
 /// Pixel backing for a CPU-first browser window. Only damage crosses into page-owned ImageData.
 final class WebCPUCanvas {
@@ -6,6 +7,10 @@ final class WebCPUCanvas {
     private var target = CpuBootTarget(width: 0, height: 0)
     let transparent: Bool
     private(set) var rects: [[UInt32]] = []
+    private var transfer: CpuBootUploadPlan?
+    // 0...7 are always the ordinary damage rectangles. A host that
+    // successfully self-copied a scroll can request the smaller set at 8...15.
+    static let shiftedIndex = 8
     private var rasterUs: Double = 0
     private var paintUs: Double = 0
     private var fillUs: Double = 0
@@ -14,10 +19,28 @@ final class WebCPUCanvas {
     private(set) var blockedOnGPU = false
     private(set) var lastNeedsGPU: NeedsGpu? = nil
     private var logMask = WebNeedsGpuLogMask()
+    #if os(WASI)
+    private(set) var browserSurfaces: [WebCanvasSurface] = []
+    #endif
 
     init(glyphAtlas: GlyphAtlas? = nil, transparent: Bool = false) {
         self.transparent = transparent
         if let glyphAtlas { painter.attachMasks(to: glyphAtlas) }
+    }
+
+    func trim(_ effect: WindowRestMachine.Effect) -> Bool {
+        switch effect {
+        case .trimUnused:
+            painter.trimUnused()
+            return false
+        case .giveBackUnused, .giveBackAll:
+            return painter.giveBack(all: effect == .giveBackAll)
+        }
+    }
+
+    /// Acquire before runtime paint so a CPU frame can reuse resident bitmaps.
+    func registerTracker(_ tracker: ResidentLayerTracker?) {
+        painter.registerTracker(tracker)
     }
 
     /// Swizzles one little-endian premultiplied BGRA word into straight RGBA for HTML Canvas 2D
@@ -46,7 +69,9 @@ final class WebCPUCanvas {
         compositor: Bool,
         force: Bool,
         fillNs: UInt64 = 0,
-        allowDegraded: Bool = false
+        allowDegraded: Bool = false,
+        atlasResets: Int = 0,
+        referenceCanvas: ((RenderFrame) -> RefScene)? = nil
     ) throws {
         if target.width != frame.width || target.height != frame.height {
             target = CpuBootTarget(width: frame.width, height: frame.height)
@@ -55,6 +80,7 @@ final class WebCPUCanvas {
             painter.forget()
         }
         rects.removeAll(keepingCapacity: true)
+        transfer = nil
         rasterUs = 0
         paintUs = 0
         fillUs = Double(fillNs) / 1_000
@@ -62,15 +88,49 @@ final class WebCPUCanvas {
         degraded = false
         blockedOnGPU = false
         lastNeedsGPU = nil
-        var scene = CpuBootScene(frame: frame, compositor: compositor, smoothing: smoothing)
+        #if os(WASI)
+        // These images live outside WASM memory and draw directly onto the
+        // page canvas after the CPU backing is blitted. Restore the tiles
+        // beneath both the old and next placements to prevent scroll ghosts.
+        let hadExternal = !browserSurfaces.isEmpty
+        browserSurfaces.removeAll(keepingCapacity: true)
+        var backing = frame
+        if !frame.surfaces.isEmpty {
+            backing.surfaces.removeAll { draw in
+                guard let source = draw.surface.currentFrame()?.source else { return false }
+                switch source {
+                case .webExternal, .webVideo:
+                    if let item = WebCanvasSurface(draw) { browserSurfaces.append(item) }
+                    return true
+                default: return false
+                }
+            }
+        }
+        if hadExternal || !browserSurfaces.isEmpty { painter.forget() }
+        #else
+        let backing = frame
+        #endif
+        // An explicitly selected CPU backend stays on Canvas 2D. Native
+        // byte planes must be composited in painter order before the host
+        // adds any DOM-owned images. GPU startup still defers these frames.
+        if !backing.surfaces.isEmpty, let referenceCanvas {
+            let start = RuneExecutionContext.hostUptime
+            let layers = try NativeSurfaceReference.capture(backing.surfaces, srgbBlend: backing.srgbBlend)
+            let rendered = try RuneRef.render(referenceCanvas(backing), surfaces: layers)
+            painter.forget()
+            target.pixels = PixelConversion.toBGRAPremul(rendered.rgba)
+            rects = [[0, 0, UInt32(rendered.width), UInt32(rendered.height)]]
+            rasterUs = max(0, RuneExecutionContext.hostUptime - start) * 1_000_000
+            paintUs = rasterUs
+            return
+        }
+        var scene = CpuBootScene(frame: backing, compositor: compositor, smoothing: smoothing, atlasResets: atlasResets)
         if transparent {
             scene.lcd = false
         }
         do {
             let result = try painter.paint(scene, into: &target)
-            rects = result.rects
-            rasterUs = Double(result.report.rasterNs) / 1_000
-            paintUs = Double(result.report.totalNs) / 1_000
+            accept(result)
         } catch let reason as NeedsGpu {
             needsGPU = true
             lastNeedsGPU = reason
@@ -78,18 +138,8 @@ final class WebCPUCanvas {
             if allowDegraded {
                 switch WebMath.classifyCpuNeedsGpu(reason) {
                 case .paintDegraded:
-                    var fallback = frame
-                    fallback.srgbBlend = true
-                    fallback.surfaces = []
-                    fallback.instances = Self.degradeInstances(frame.instances)
-                    var degradedScene = CpuBootScene(frame: fallback, compositor: false, smoothing: smoothing)
-                    if transparent {
-                        degradedScene.lcd = false
-                    }
-                    if let result = try? painter.paint(degradedScene, into: &target) {
-                        rects = result.rects
-                        rasterUs = Double(result.report.rasterNs) / 1_000
-                        paintUs = Double(result.report.totalNs) / 1_000
+                    if let result = try? painter.paint(scene.degraded(), into: &target) {
+                        accept(result)
                         degraded = true
                     } else {
                         blockedOnGPU = true
@@ -98,28 +148,57 @@ final class WebCPUCanvas {
                     blockedOnGPU = true
                 }
             } else {
-                blockedOnGPU = !reason.isDegradable
+                // The host disallowed degraded painting. Even if a fallback is
+                // possible, no pixels were prepared for this submission.
+                blockedOnGPU = true
             }
         }
     }
 
-    /// Strips GPU-only modifiers (effects, backdrop blur, layer blur/rotation) for degraded CPU fallback (`#2611`).
-    private static func degradeInstances(_ instances: [RenderInstance]) -> [RenderInstance] {
-        var out: [RenderInstance] = []
-        out.reserveCapacity(instances.count)
-        for var inst in instances {
-            let kind = inst.params.y
-            if kind == KIND_EFFECT || kind == KIND_BACKDROP_BLUR {
-                continue
+    /// Read the committed BGRA backing, including pixels reused from previous
+    /// frames. Only dirty rectangles are sent to Canvas2D.
+    func answerCaptures<State>(_ runtime: Runtime<State>) {
+        guard !blockedOnGPU else { return }
+        if runtime.hasPendingFrameCaptures {
+            FrameCapture.captureCPUBufferData(target.pixels, size: (UInt32(target.width), UInt32(target.height)),
+                stride: target.stride, scale: max(0.5, runtime.pixelScale),
+                requests: runtime.takeFrameCaptures()) { id, data in
+                runtime.answerCapturedData(id: id, result: data)
             }
-            if kind == KIND_LAYER {
-                // Drop layer blur (`params.z`) and layer rotation (`border.y`) while preserving opacity/clip scope.
-                inst.params.z = 0
-                inst.border.y = 0
-            }
-            out.append(inst)
         }
-        return out
+        if runtime.hasPendingSubtreeCaptures {
+            runtime.fulfillPendingSubtreeCaptures(using: painter)
+        }
+    }
+
+    private func accept(_ result: CpuBootPainted) {
+        rects = result.rects
+        rasterUs = Double(result.report.rasterNs) / 1_000
+        paintUs = Double(result.report.totalNs) / 1_000
+        if !transparent && result.scrolled != nil {
+            transfer = painter.uploadPlan(result, size: (UInt32(target.width), UInt32(target.height)))
+        }
+    }
+
+    /// The optional self-copy descriptor is separate from the original
+    /// header so older pages and failed Canvas2D copies can use the full set.
+    func writeBlit(reserve: (Int) -> UnsafeMutableRawPointer?) -> Int {
+        guard let transfer, let blit = transfer.blit else { return 0 }
+        let count = transfer.uploads.count
+        let n = 28 + 16 * count
+        guard count <= Self.shiftedIndex, let output = reserve(n) else { return 0 }
+        let words = output.assumingMemoryBound(to: UInt32.self)
+        words[0] = blit.srcX.littleEndian
+        words[1] = blit.srcY.littleEndian
+        words[2] = blit.dstX.littleEndian
+        words[3] = blit.dstY.littleEndian
+        words[4] = blit.width.littleEndian
+        words[5] = blit.height.littleEndian
+        words[6] = UInt32(count).littleEndian
+        for (index, rect) in transfer.uploads.enumerated() {
+            for side in 0..<4 { words[7 + index * 4 + side] = rect[side].littleEndian }
+        }
+        return n
     }
 
     /// Row-aligned dirty-rect slices clamped to the current framebuffer (`web_math::cpu_canvas::dirty_rect_row_slice`).
@@ -152,8 +231,16 @@ final class WebCPUCanvas {
 
     /// Swizzle in bounded strips so even a full-viewport scene never retains a second frame in WASM memory.
     func copyRGBA(rect index: Int, row: Int, count: Int, reserve: (Int) -> UnsafeMutableRawPointer?) -> Int {
-        guard rects.indices.contains(index), row >= 0, count > 0 else { return 0 }
-        let rect = rects[index]
+        let rect: [UInt32]
+        guard row >= 0, count > 0 else { return 0 }
+        if index >= Self.shiftedIndex {
+            let ix = index - Self.shiftedIndex
+            guard let transfer, transfer.blit != nil, transfer.uploads.indices.contains(ix) else { return 0 }
+            rect = transfer.uploads[ix]
+        } else {
+            guard rects.indices.contains(index) else { return 0 }
+            rect = rects[index]
+        }
         let w = Int(rect[2] - rect[0]), h = Int(rect[3] - rect[1])
         guard w > 0, row < h, count <= h - row, count <= max(1, 16_384 / w) else { return 0 }
         let bytes = w * count * 4

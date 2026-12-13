@@ -9,13 +9,15 @@
 
 struct Globals {
     viewport: vec2<f32>,
-    pad: vec2<f32>,
+    folded_widths: vec2<f32>,
     flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var images: texture_2d<f32>;
+@group(0) @binding(4) var image_sampler: sampler;
+@group(0) @binding(6) var images_plain: texture_2d<f32>;
 // Zero size selects the window viewport. Layer targets keep all geometry/clip coordinates
 // absolute and change only the final projection, including GPU-spring translations.
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
@@ -52,6 +54,23 @@ fn vs(i: In) -> Out {
     return base_vs(i);
 }
 
+// One 4 KiB block selected by a dynamic binding offset per compact glyph run.
+struct CompactGlyphStyle {
+    fill: vec4f,
+    clip: vec4f,
+    fade: vec4u,
+    gamma_pad: vec4f,
+};
+@group(1) @binding(0) var<uniform> glyph_styles: array<CompactGlyphStyle, 64>;
+
+@vertex
+fn vs_glyph_compact(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f,
+                    @location(1) uv: vec2u, @location(2) style_index: u32) -> Out {
+    let style = glyph_styles[min(style_index, 63u)];
+    return base_vs(In(vi, rect, vec4f(0.0), style.fill, vec4f(0.0),
+        vec4f(0.0, 2.0, 0.0, style.gamma_pad.x), vec4f(vec2f(uv), 0.0, 0.0), style.clip, style.fade));
+}
+
 fn base_vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     let kind = i.params.y;
@@ -74,6 +93,24 @@ fn base_vs(i: In) -> Out {
     if (kind < 1.5 && i.uv.z < 0.0) {
         lo = max(lo, i.rect.xy + i.uv.xy);
         hi = max(min(hi, i.rect.xy + vec2<f32>(-i.uv.z, i.uv.w)), lo);
+    }
+    // Clip axis-aligned quads against `i.clip` with a ±1 px AA apron so clipped-out regions
+    // never rasterize. Non-rotated fragment paths derive coordinates from `i.pos.xy`, not `i.p`,
+    // and `clip_alpha_stops` is strictly 0 beyond ±0.5 px. Skip rotated glyphs and turned layers.
+    let rotated_quad = (kind > 1.5 && kind < 2.5 && i.params.x != 0.0)
+        || (kind > 7.5 && kind < 8.5 && i.border.y != 0.0);
+    let clip_finite = all((bitcast<vec4<u32>>(i.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+    let quad_finite = all((bitcast<vec4<u32>>(vec4<f32>(lo, hi)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x7F800000u));
+    if (!rotated_quad && clip_finite && quad_finite) {
+        if (i.clip.z <= i.clip.x || i.clip.w <= i.clip.y) {
+            hi = lo;
+        } else {
+            lo = max(lo, i.clip.xy - vec2<f32>(1.0));
+            hi = min(hi, i.clip.zw + vec2<f32>(1.0));
+            if (hi.x <= lo.x || hi.y <= lo.y) {
+                hi = lo;
+            }
+        }
     }
     let p = select(lo, hi, corner > vec2<f32>(0.5));
     var screen = p;
@@ -243,50 +280,141 @@ fn triangle(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, aa: u32) -> 
     return cov;
 }
 
-fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
-    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
-    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
+fn image_linear_srgb(c: vec3f, flags: u32) -> vec3f {
+    if ((flags & 40u) == 8u) { return p3_to_srgb_linear(c); }
+    if ((flags & 32u) != 0u) { return bt2020_to_srgb_linear(c); }
+    return c;
+}
+
+// External Swift compositors may author non-finite tangents.
+fn safe_slant(t: f32) -> f32 {
+    return select(0.0, t, abs(t) <= 3.402823e38);
+}
+
+fn folded_texel(t: vec2i, logical_width: i32, stride: i32) -> vec2i {
+    if (any(t < vec2i(0)) || t.x >= logical_width) { return vec2i(-1); }
+    let index = t.y * logical_width + t.x;
+    return vec2i(index % stride, index / stride);
+}
+
+fn glyph_texel(t: vec2i) -> f32 {
+    var texel = t;
+    if (g.folded_widths.x > 0.0) {
+        texel = folded_texel(t, i32(g.folded_widths.x), i32(textureDimensions(atlas).x));
+    }
+    return textureLoad(atlas, texel, 0).r;
 }
 
 /// One image texel, premultiplied (the atlas holds straight alpha) so filtering doesn't darken edges.
-fn image_texel(t: vec2<i32>, premultiplied: bool) -> vec4<f32> {
-    let c = textureLoad(images, t, 0);
+fn image_texel(t: vec2<i32>, premultiplied: bool, flags: u32) -> vec4<f32> {
+    var texel = t;
+    if (g.folded_widths.y > 0.0) {
+        texel = folded_texel(t, i32(g.folded_widths.y), i32(textureDimensions(images).x));
+    }
+    if (g.flags.x > 0.5 && (flags & 56u) == 0u) {
+        let e = textureLoad(images_plain, texel, 0);
+        if (!premultiplied) { return vec4<f32>(e.rgb * e.a, e.a); }
+        if (e.a <= 0.0) { return vec4<f32>(0.0); }
+        if (e.a >= 1.0) { return e; }
+    }
+    var c = textureLoad(images, texel, 0);
+    // The web atlas is sRGB, including decoded linear compressed pages.
+    if ((flags & 16u) != 0u) { c = vec4<f32>(srgb_encode(c.rgb), c.a); }
     if (g.flags.x > 0.5) {
         if (c.a <= 0.0) { return vec4<f32>(0.0); }
         let lin = select(c.rgb, c.rgb / c.a, premultiplied);
-        return vec4<f32>(srgb_encode(lin) * c.a, c.a);
+        return vec4<f32>(srgb_encode(image_linear_srgb(lin, flags)) * c.a, c.a);
     }
     if premultiplied { return c; }
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
-// Wraps integer texel index `k` into `[0, n)` (`n >= 1`) so wrapped images never bleed into
-// neighbouring atlas slots: 3 = Repeat, 4 = Mirror (period 2n), otherwise Extend (2, clamp).
-fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
-    if (mode == 3u) {
-        var m = k % n;
-        if (m < 0) {
-            m = m + n;
-        }
-        return m;
-    }
-    if (mode == 4u) {
-        let p = 2 * n;
-        var m = k % p;
-        if (m < 0) {
-            m = m + p;
-        }
-        if (m >= n) {
-            return p - 1 - m;
-        }
-        return m;
-    }
-    return clamp(k, 0, n - 1);
-}
-
 // Arc length to the point nearest `p` (rect-local) on the centre line of a `bw`-wide ring inside
 // the rounded rect, and the line's full length. It runs clockwise from where the top edge leaves
 // the top-left corner; corners count along their arcs.
+// Analytic 1-quad coverage for styled text-decoration lines packed into `KIND_DASHED` (`uv.w > 0.5`).
+// `uv` = [period, aux, phase, mode] in device px: mode 1 = dotted circles of diameter `thickness`,
+// mode 2 = dashed bars (`aux` = dash length), mode 3 = sine wave (`aux` = peak amplitude).
+// Strokes thinner than 1 px keep a 1 px AA footprint scaled by `thickness` (as `segment` does).
+fn deco_line_cov(local: vec2<f32>, size: vec2<f32>, thickness: f32, uv: vec4<f32>) -> f32 {
+    if (thickness <= 0.0 || size.x <= 0.0 || size.y <= 0.0) {
+        return 0.0;
+    }
+    let hx = clamp(min(size.x, local.x + 0.5) - max(0.0, local.x - 0.5), 0.0, 1.0);
+    if (hx <= 0.0) {
+        return 0.0;
+    }
+    let period = max(uv.x, 1.0);
+    let y_mid = local.y - size.y * 0.5;
+    let hw = thickness * 0.5;
+    let r = max(hw, 0.5);
+    let weight = min(thickness, 1.0);
+    if (uv.w < 1.5) {
+        let u = local.x + uv.z;
+        let dx = u - (floor(u / period) + 0.5) * period;
+        let d = length(vec2<f32>(dx, y_mid)) - r;
+        return clamp(0.5 - d, 0.0, 1.0) * weight * hx;
+    }
+    if (uv.w < 2.5) {
+        let dash = clamp(uv.y, 0.0, period);
+        let hy = clamp(min(hw, y_mid + 0.5) - max(-hw, y_mid - 0.5), 0.0, 1.0);
+        if (dash >= period) {
+            return hx * hy;
+        }
+        let a = local.x + uv.z - dash * 0.5;
+        let m = a - period * floor(a / period + 0.5);
+        let dh = dash * 0.5;
+        let cx = clamp(min(dh, m + 0.5) - max(-dh, m - 0.5), 0.0, 1.0);
+        return cx * hx * hy;
+    }
+    let amp = max(uv.y, 0.0);
+    let half_p = period * 0.5;
+    let quarter_p = period * 0.25;
+    let k = 6.2831853 / period;
+    let x = local.x + uv.z;
+    var u = x - period * floor(x / period);
+    var y = y_mid;
+    if (u >= half_p) {
+        u = u - half_p;
+        y = -y;
+    }
+    if (u > quarter_p) {
+        u = half_p - u;
+    }
+    let hm = quarter_p * 0.5;
+    var t = 0.0;
+    var best = u * u + y * y;
+    let dy1 = amp * 0.70710678 - y;
+    let d1 = (hm - u) * (hm - u) + dy1 * dy1;
+    if (d1 < best) {
+        best = d1;
+        t = hm;
+    }
+    let dy2 = amp - y;
+    let d2 = (quarter_p - u) * (quarter_p - u) + dy2 * dy2;
+    if (d2 < best) {
+        best = d2;
+        t = quarter_p;
+    }
+    let dy3 = -amp * 0.70710678 - y;
+    let d3 = (-hm - u) * (-hm - u) + dy3 * dy3;
+    if (d3 < best) {
+        t = -hm;
+    }
+    let s0 = sin(k * t);
+    let c0 = cos(k * t);
+    let f0 = amp * s0 - y;
+    let fp0 = amp * k * c0;
+    t = clamp(t - ((t - u) + f0 * fp0) / (1.0 + fp0 * fp0), -quarter_p, quarter_p);
+    let s1 = sin(k * t);
+    let c1 = cos(k * t);
+    let f1 = amp * s1 - y;
+    let fp1 = amp * k * c1;
+    t = clamp(t - ((t - u) + f1 * fp1) / (1.0 + fp1 * fp1), -quarter_p, quarter_p);
+    let dist = length(vec2<f32>(t - u, amp * sin(k * t) - y));
+    return clamp(0.5 - (dist - r), 0.0, 1.0) * weight * hx;
+}
+
 fn ring_arc(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>, bw: f32) -> vec2<f32> {
     let h = bw * 0.5;
     let half = size * 0.5;
@@ -369,13 +497,6 @@ fn box_cov(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>) -> f32 {
     return clamp(0.5 - sd_rounded(p, half, radii), 0.0, 1.0);
 }
 
-// A layer composite's round hole (`El::cutout_circle`): centre `h.xy`, clear within `h.z`, whole
-// from `h.w`, linear between and at least a pixel wide; none when `h.w` is zero.
-fn hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {
-    if (h.w <= 0.0) { return 1.0; }
-    return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
-}
-
 // A texel of a layer, clamped to [0, 1] when `clamp_unit` is set (`Blend::PlusLighter`), so
 // bilinear filtering saturates each accumulated source texel before interpolation (as
 // `layer_blur.wgsl` does before convolution).
@@ -451,7 +572,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let center = i.rect.xy + half;
     var col = vec4<f32>(0.0);
     if (kind < 0.5) {
-        let d = sd_rounded(screen - center, half, i.radii);
+        let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;
+        let d = sd_slanted(screen - center, half, i.radii, select(0.0, safe_slant(i.uv.x), slanted));
         let soft = max(i.params.z, 0.5);
         let bw = i.params.x;
         if (bw > 0.0) {
@@ -459,7 +581,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             // like; all zero is `bw` all round, and a band window (runtime/bands.rs) has a
             // negative `uv.z`.
             let w = i.uv;
-            let sides = w.z >= 0.0 && any(w != vec4<f32>(0.0));
+            let sides = !slanted && w.z >= 0.0 && any(w != vec4<f32>(0.0));
             var inner_d = d + bw;
             if (sides) {
                 let ih = max(half - vec2<f32>(w.y + w.w, w.x + w.z) * 0.5, vec2<f32>(0.0));
@@ -467,7 +589,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let cut = vec4<f32>(max(w.x, w.w), max(w.x, w.y), max(w.z, w.y), max(w.z, w.w));
                 inner_d = sd_rounded(screen - ic, ih, sign(i.radii) * max(abs(i.radii) - cut, vec4<f32>(0.0)));
             }
-            col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && any(i.radii != vec4<f32>(0.0)));
+            col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params.w, !sides && (slanted || any(i.radii != vec4<f32>(0.0))));
         } else {
             col = i.fill * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
         }
@@ -482,7 +604,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             col = col * clamp(0.5 + sd_rounded(screen - (i.rect.xy + i.uv.xy + hole), hole, vec4<f32>(i.radii.w)), 0.0, 1.0);
         }
     } else if (kind > 6.5) {
-        let d = sd_rounded(screen - center, half, i.radii);
+        let angle_slant = select(0.0, i.uv.w, kind > 10.5 && i.uv.z == 0.0);
+        let d = sd_slanted(screen - center, half, i.radii, safe_slant(angle_slant));
         if (kind > 10.5) {
             // Radial (`uv.z > 0`), conic (`uv.z < 0`) or angled linear (`uv.z == 0`) gradient
             // stop segment from `fill` at t0 (`params.x`) to `border` at t1 (`params.w`);
@@ -516,6 +639,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let u = select(clamp((t - t0) / (t1 - t0), 0.0, 1.0), select(0.0, 1.0, t >= t0), t1 <= t0 + 1e-6);
                 col = mix(i.fill, i.border, u) * cov;
             }
+        } else if (kind > 9.5 && i.uv.w > 0.5) {
+            col = i.fill * deco_line_cov(screen - i.rect.xy, i.rect.zw, i.params.x, i.uv);
         } else if (kind > 9.5) {
             // Dashed border: kind 0's ring, colour running from `fill` (top) to `border`
             // (bottom), masked by the dash pattern in `uv.xyz` along the ring's centre line.
@@ -542,16 +667,27 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let uv_pos = (screen - i.rect.xy) * i.uv.zw / i.rect.zw;
                 if (nearest) {
                     let t = clamp(lo + vec2<i32>(floor(uv_pos)), lo, hi);
-                    c = image_texel(t, premultiplied);
+                    c = image_texel(t, premultiplied, flags);
                 } else {
-                    // Bilinear, clamped to the image's own texels so neighbours in the atlas never bleed.
-                    let local = uv_pos - vec2<f32>(0.5);
-                    let base = floor(local);
-                    let f = local - base;
-                    let t0 = clamp(lo + vec2<i32>(base), lo, hi);
-                    let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
-                    c = mix(mix(image_texel(t0, premultiplied), image_texel(vec2<i32>(t1.x, t0.y), premultiplied), f.x),
-                            mix(image_texel(vec2<i32>(t0.x, t1.y), premultiplied), image_texel(t1, premultiplied), f.x), f.y);
+                    // Adjacent texels may be far apart in a folded Web texture.
+                    let opaque = (flags & 128u) != 0u;
+                    var tapped = false;
+                    if (g.flags.x > 0.5 && (flags & 56u) == 0u && g.folded_widths.y == 0.0 && (opaque || !premultiplied)) {
+                        let pixel = clamp(i.uv.xy + uv_pos, vec2<f32>(lo) + vec2<f32>(0.5), vec2<f32>(hi) + vec2<f32>(0.5));
+                        let uv = pixel / vec2<f32>(textureDimensions(images_plain));
+                        c = textureSampleLevel(images_plain, image_sampler, uv, 0.0);
+                        tapped = opaque || c.a >= 1.0;
+                    }
+                    if (!tapped) {
+                        // Bilinear, clamped to the image's own texels so neighbours in the atlas never bleed.
+                        let local = uv_pos - vec2<f32>(0.5);
+                        let base = floor(local);
+                        let f = local - base;
+                        let t0 = clamp(lo + vec2<i32>(base), lo, hi);
+                        let t1 = clamp(lo + vec2<i32>(base) + vec2<i32>(1, 1), lo, hi);
+                        c = mix(mix(image_texel(t0, premultiplied, flags), image_texel(vec2<i32>(t1.x, t0.y), premultiplied, flags), f.x),
+                                mix(image_texel(vec2<i32>(t0.x, t1.y), premultiplied, flags), image_texel(t1, premultiplied, flags), f.x), f.y);
+                    }
                 }
             } else if (i.border.z > 0.0 && i.border.w > 0.0) {
                 let dim = hi - lo + vec2<i32>(1);
@@ -570,7 +706,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 if (nearest) {
                     let b = vec2<i32>(floor(uv_pos));
                     let t = lo + vec2<i32>(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                    c = image_texel(t, premultiplied);
+                    c = image_texel(t, premultiplied, flags);
                 } else {
                     let local = uv_pos - vec2<f32>(0.5);
                     let base = floor(local);
@@ -580,8 +716,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                     let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
                     let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                     let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
-                    c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied), image_texel(vec2<i32>(tx1, ty0), premultiplied), f.x),
-                            mix(image_texel(vec2<i32>(tx0, ty1), premultiplied), image_texel(vec2<i32>(tx1, ty1), premultiplied), f.x), f.y);
+                    c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, flags), image_texel(vec2<i32>(tx1, ty0), premultiplied, flags), f.x),
+                            mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, flags), image_texel(vec2<i32>(tx1, ty1), premultiplied, flags), f.x), f.y);
                 }
             } else {
                 c = vec4<f32>(0.0);
@@ -590,6 +726,17 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             if (tinted) {
                 col = i.fill * (c.a * cov);
             } else {
+                if (g.flags.x <= 0.5) { c = vec4f(image_linear_srgb(c.rgb, flags), c.a); }
+                if ((flags & 64u) != 0u) {
+                    if (g.flags.x > 0.5) {
+                        c = vec4f(max(vec3f(c.a) - c.rgb, vec3f(0.0)), c.a);
+                    } else if (c.a > 0.0) {
+                        let inv = vec3f(1.0) - srgb_encode(c.rgb / c.a);
+                        let inv_lin = select(pow((inv + vec3f(0.055)) / 1.055, vec3f(2.4)),
+                                             inv / 12.92, inv <= vec3f(0.04045));
+                        c = vec4f(inv_lin * c.a, c.a);
+                    }
+                }
                 col = c * (i.fill.a * cov);
             }
         }
@@ -628,6 +775,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     } else {
         let rotated = i.params.x != 0.0;
         var cov: f32;
+        /* RUNE_OUTLINE_BRANCH */
         if i.uv.z > 0.0 || rotated {
             // Flying text keeps the original atlas footprint while its quad scales uniformly.
             // A turned icon samples at its unturned point, filtered: no texel lines up with a pixel.
@@ -636,11 +784,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let local = (p - i.rect.xy) * span / i.rect.zw - vec2<f32>(0.5);
             let uv = vec2<i32>(i.uv.xy + floor(local));
             let f = fract(local);
-            cov = mix(mix(textureLoad(atlas, uv, 0).r, textureLoad(atlas, uv + vec2<i32>(1, 0), 0).r, f.x),
-                      mix(textureLoad(atlas, uv + vec2<i32>(0, 1), 0).r, textureLoad(atlas, uv + vec2<i32>(1, 1), 0).r, f.x), f.y);
+            cov = mix(mix(glyph_texel(uv), glyph_texel(uv + vec2<i32>(1, 0)), f.x),
+                      mix(glyph_texel(uv + vec2<i32>(0, 1)), glyph_texel(uv + vec2<i32>(1, 1)), f.x), f.y);
         } else {
             let texel = vec2<i32>(i.uv.xy + floor(screen - i.rect.xy));
-            cov = textureLoad(atlas, texel, 0).r;
+            cov = glyph_texel(texel);
         }
         if (i.params.w < 0.0) {
             // An atlas fill (render/fill.rs): the coverage rounded to the R8 target's levels here,

@@ -32,6 +32,12 @@ struct MediaAPI {
     decltype(&MFGetStrideForBitmapInfoHeader) stride = get<decltype(&MFGetStrideForBitmapInfoHeader)>(platform, "MFGetStrideForBitmapInfoHeader");
     decltype(&MFCreateSourceReaderFromURL) open = get<decltype(&MFCreateSourceReaderFromURL)>(readwrite, "MFCreateSourceReaderFromURL");
 
+    decltype(&MFCreateSourceResolver) resolver = get<decltype(&MFCreateSourceResolver)>(platform, "MFCreateSourceResolver");
+    decltype(&MFCreateFile) file = get<decltype(&MFCreateFile)>(platform, "MFCreateFile");
+    decltype(&MFCreateAsyncResult) result = get<decltype(&MFCreateAsyncResult)>(platform, "MFCreateAsyncResult");
+    decltype(&MFInvokeCallback) invoke = get<decltype(&MFInvokeCallback)>(platform, "MFInvokeCallback");
+    decltype(&MFCreateSourceReaderFromMediaSource) reader = get<decltype(&MFCreateSourceReaderFromMediaSource)>(readwrite, "MFCreateSourceReaderFromMediaSource");
+
     decltype(&MFCreateMemoryBuffer) buffer = get<decltype(&MFCreateMemoryBuffer)>(platform, "MFCreateMemoryBuffer");
     decltype(&MFCreateSample) sample = get<decltype(&MFCreateSample)>(platform, "MFCreateSample");
     decltype(&MFCreateSinkWriterFromURL) writer = get<decltype(&MFCreateSinkWriterFromURL)>(readwrite, "MFCreateSinkWriterFromURL");

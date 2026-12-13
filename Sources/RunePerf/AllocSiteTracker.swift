@@ -391,7 +391,7 @@ public final class AllocSiteSampler: @unchecked Sendable {
     public static let liveCapacity: Int = 1 << 16
     public static let filterBits: Int = 1 << 22
     /// Fibonacci hashing multiplier at this pointer width (`GOLDEN`).
-    public static let golden: UInt = UInt.bitWidth == 64 ? 0x9E37_79B9_7F4A_7C15 : 0x9E37_79B9
+    public static let golden: UInt = UInt(truncatingIfNeeded: UInt64(0x9E37_79B9_7F4A_7C15) >> (64 - UInt.bitWidth))
 
     public struct SiteEntry: Sendable {
         public var hash: UInt64 = 0
@@ -508,6 +508,7 @@ public final class AllocSiteSampler: @unchecked Sendable {
 
     /// Returns the weight to sample a request of `size` bytes with when this thread is due a sample.
     public static func due(_ size: Int) -> Int? {
+        guard size >= 0 else { return nil }
         if size >= interval {
             return size
         }
@@ -572,6 +573,38 @@ public final class AllocSiteSampler: @unchecked Sendable {
         tableLock.unlock()
     }
 
+    /// A failed capture or visitor must never leave the sampler locked.
+    func withSamplerLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock()
+        defer { unlock() }
+        return try body()
+    }
+
+    /// Reserve outside the critical section, then retry if another thread
+    /// populated enough sites to exhaust the scratch capacity.
+    func collectLiveSites() -> [SiteEntry] {
+        guard isReady else { return [] }
+        var capacity = min(withSamplerLock { tables.usedSites } + 64, Self.sitesCapacity)
+        var output: [SiteEntry] = []
+        while true {
+            output.removeAll(keepingCapacity: true)
+            output.reserveCapacity(capacity)
+            let needed = withSamplerLock {
+                guard let sites = tables.sites else { return 0 }
+                var count = 0
+                for index in 0..<Self.sitesCapacity {
+                    let site = sites[index]
+                    guard site.hash != 0, site.liveBytes != 0 else { continue }
+                    count += 1
+                    if output.count < capacity { output.append(site) }
+                }
+                return count
+            }
+            if needed <= output.count || capacity == Self.sitesCapacity { return output }
+            capacity = min(needed + 64, Self.sitesCapacity)
+        }
+    }
+
     private func filterBitIsSet(word: Int, bit: UInt64) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -592,13 +625,15 @@ public final class AllocSiteSampler: @unchecked Sendable {
 
     /// Records a newly allocated block of `size` bytes at `pointer`.
     public func allocated<H: AllocSiteHost>(host: H, pointer ptr: UInt, size: Int) throws {
+        guard ptr > 1 else { return }
         guard let weight = Self.due(size) else { return }
         guard let _inside = AllocSiteInsideGuard.enter() else { return }
         var frames = [UInt](repeating: 0, count: Self.framesCount)
-        let depth = min(try host.capture(into: &frames), Self.framesCount)
-        lock()
-        let made = recordUnlocked(host: host, ptr: ptr, weight: weight, frames: Array(frames.prefix(depth)))
-        unlock()
+        let depth = max(0, min(try host.capture(into: &frames), Self.framesCount))
+        let captured = Array(frames.prefix(depth))
+        let made = withSamplerLock {
+            recordUnlocked(host: host, ptr: ptr, weight: weight, frames: captured)
+        }
         // After unlocking: a thread's start allocates, and the lock is not reentrant.
         if made {
             host.startDumper()
@@ -608,13 +643,12 @@ public final class AllocSiteSampler: @unchecked Sendable {
 
     /// Records that the block at `pointer` was freed.
     public func freed(pointer ptr: UInt) {
+        guard ptr > 1 else { return }
         let (word, bit) = Self.filterBit(ptr)
         if Self.isThreadInside || !filterBitIsSet(word: word, bit: bit) {
             return
         }
-        lock()
-        forgetUnlocked(ptr: ptr)
-        unlock()
+        withSamplerLock { forgetUnlocked(ptr: ptr) }
     }
 
     /// Returns all currently live sampled blocks as `(pointer, weight, siteLiveBytes)`.

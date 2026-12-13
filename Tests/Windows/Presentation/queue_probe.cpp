@@ -1,6 +1,8 @@
 #ifdef _WIN32
 #include "../../../Sources/CRuneWin32/PresentQueue.hpp"
+#include "../../../Sources/CRuneWin32/include/RuneWinAcrylic.h"
 #include <dwmapi.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,6 +84,53 @@ bool displayed(HWND parent, LONG x, LONG y, COLORREF expected, int attempts = 15
 }
 void demand(bool condition, const char *stage) {
     if (!condition) { std::fprintf(stderr, "failed: %s\n", stage); std::exit(1); }
+}
+
+void materialHandoff(HWND window, RunePresentQueue &q) {
+    // Committed pixels and the device chain must survive the UI target
+    // moving above and below a live Windows.UI.Composition target.
+    auto *chain = q.statisticsChain();
+    demand(SUCCEEDED(q.setTopmost(true)), "move UI above backdrop");
+    demand(SUCCEEDED(q.setTopmost(true)), "idempotent UI target switch");
+    const HRESULT enabled = rune_win_material_enable(window, 1);
+    if (enabled == E_INVALIDARG || enabled == E_NOTIMPL) {
+        std::puts("This Windows build does not support DWMWA_USE_HOSTBACKDROPBRUSH");
+    } else {
+        demand(SUCCEEDED(enabled), "enable HWND host backdrop");
+        RuneWinEffectsWatch *policy = rune_win_material_watch(window);
+        demand(policy && (rune_win_material_policy(policy) & ~31) == 0, "read effects policy");
+        RuneWinAcrylicTarget *target = nullptr;
+        demand(SUCCEEDED(rune_win_material_create(window, &target)) && target, "create lower WinRT target");
+        demand(FAILED(q.setTopmost(false)), "occupied target does not evict the UI root");
+        demand(SUCCEEDED(rune_win_material_insert(target, 17)), "add material visual");
+        const float matrix[20] = {
+            0.2126f, 0.2126f, 0.2126f, 0, 0.7152f, 0.7152f, 0.7152f, 0,
+            0.0722f, 0.0722f, 0.0722f, 0, 0, 0, 0, 1, 0, 0, 0, 0
+        };
+        const float luminosity[4] = {0.96f, 0.96f, 0.96f, 0.76f};
+        const float tint[4] = {0.92f, 0.95f, 1.0f, 0.14f};
+        for (int geometric = 0; geometric < 2; ++geometric) {
+            RuneWinAcrylicBrush *brush = nullptr;
+            demand(SUCCEEDED(rune_win_material_brush(target, geometric ? matrix : nullptr,
+                                                      luminosity, tint, &brush)) && brush, "compile Acrylic");
+            demand(SUCCEEDED(rune_win_material_update(target, 17, 4, 5, 64, 68, 7, 1, geometric, brush, 0)),
+                   "bind Acrylic with clip");
+            demand(SUCCEEDED(rune_win_material_commit(target)), "commit real Acrylic");
+            rune_win_material_detach_brushes(target);
+            rune_win_material_release_brush(brush);
+        }
+        demand(SUCCEEDED(rune_win_material_update(target, 17, 1, 1, 48, 48, 0, 0.8f, 0, nullptr, 0xbf222222)),
+               "bind flat tint fallback");
+        demand(SUCCEEDED(rune_win_material_hide(target, 17)), "park visual");
+        rune_win_material_remove(target, 17);
+        rune_win_material_destroy(target);
+        rune_win_material_unwatch(policy);
+        demand(SUCCEEDED(rune_win_material_enable(window, 0)), "release HWND host backdrop");
+    }
+    demand(SUCCEEDED(q.setTopmost(false)), "restore lower UI target");
+    demand(q.statisticsChain() == chain, "kept the original swap chain");
+    demand(displayed(window, 150, 120, RGB(0,0,255)) && displayed(window, 30, 30, RGB(255,0,0)),
+           "committed pixels survived Acrylic transitions");
 }
 
 struct HandoffSample {
@@ -195,6 +244,7 @@ int main(int argc, char **argv) {
         demand(displayed(window, 150, 120, RGB(0,0,255)) && displayed(window, 30, 30, RGB(255,0,0)), "resize DWM pixel colors");
         std::printf("DWM whole/dirty/resize colors verified, 27 frames, %d thread-pool slot wakes\n", wakes);
         if (composition) {
+            materialHandoff(window, q);
             q.hide();
             demand(displayed(window, 100, 70, cpuColor), "detaching GPU visual revealed the GDI surface");
             std::puts("GDI pixels verified before GPU commit and after rollback");

@@ -190,3 +190,52 @@ public enum EffectWarmMachine {
         return wanted
     }
 }
+
+public extension App {
+    func prewarmEffects(_ enabled: Bool) -> Self {
+        prewarmEffects(PrewarmEffects(enabled))
+    }
+}
+
+public extension AppWindowSpec {
+    func prewarmEffects(_ effects: PrewarmEffects) -> Self {
+        var copy = self
+        copy.prewarmEffects = effects
+        return copy
+    }
+
+    func prewarmEffects(_ enabled: Bool) -> Self {
+        prewarmEffects(PrewarmEffects(enabled))
+    }
+}
+
+/// Ignore descendants of invisible groups. The scope stack also carries
+/// the additive parent flag used by the isolation planner.
+public func neededLayerFeatures(_ instances: [RenderInstance]) -> PrewarmEffects {
+    var wanted: PrewarmEffects = []
+    var scopes: [UInt8] = []
+    for item in instances {
+        if item.params.y == KIND_LAYER_END {
+            _ = scopes.popLast()
+            continue
+        }
+        guard item.params.y == KIND_LAYER else { continue }
+        let parent = scopes.last ?? 0
+        let hidden = parent & 1 != 0 || item.fill.w <= 0
+        let additive = item.layerBlend == .plusLighter
+        scopes.append((hidden ? 1 : 0) | (additive ? 2 : 0))
+        guard !hidden else { continue }
+        let sigma = layerBlurSigma(item.params.z)
+        if additive { wanted.insert(.plusLighter) }
+        if sigma > 0 { wanted.insert(.layerBlur) }
+        let tag = item.params.w
+        let filtered = tag == layerShaderParam || tag == layerMaskParam ||
+            tag == layerMotionBlurParam || tag == layerScrollFadeBlurParam || tag == layerDropShadowParam
+        if tag == 1 || filtered || item.fill.w < 1 || additive || parent & 2 != 0 ||
+            item.layerBlendMode != .normal || sigma > 0 || item.fade.w != 0 ||
+            item.clip != NO_CLIP || item.layerTransform != nil || item.radii.w != 0 {
+            wanted.insert(.isolation)
+        }
+    }
+    return wanted
+}

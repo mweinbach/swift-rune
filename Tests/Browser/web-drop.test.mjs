@@ -57,9 +57,9 @@ test('with no Rune target the dropEffect falls back to copy over a focused field
     assert.equal(b.dataTransfer.dropEffect, 'none');
 });
 
-test('non-file drags are ignored', () => {
+test('unsupported non-file drags are ignored', () => {
     const { canvas, sent } = setup();
-    const drag = dragEvent({ types: ['text/plain'] });
+    const drag = dragEvent({ types: ['text/html'] });
     canvas.fire('dragover', drag.event);
     assert.equal(drag.prevented, false);
     assert.equal(sent.length, 0);
@@ -112,4 +112,55 @@ test('helpers: Files detection across DOMStringList shapes, meta defaults and st
     assert.equal(dragMeta({ dataTransfer: {} }).allowed, 'all');
     assert.deepEqual(decodeDropState(3 | 8), { effect: 'link', claimed: true });
     assert.deepEqual(decodeDropState(undefined), { effect: 'none', claimed: false });
+});
+
+test('plain text hovers expose modifiers and coordinates without reading the payload', () => {
+    const { canvas, sent } = setup({ state: 2 });
+    const over = dragEvent({ types: ['text/plain'], effectAllowed: 'copyMove', mods: { altKey: true } });
+    over.dataTransfer.getData = () => assert.fail('read attempted during protected mode');
+    canvas.fire('dragover', over.event);
+    assert.equal(over.prevented, true);
+    assert.equal(over.dataTransfer.dropEffect, 'move');
+    assert.deepEqual(sent, [{ kind: 'text_drag_over', shift: false, ctrl: false, alt: true, cmd: false, allowed: 'copyMove', x: 10, y: 20 }]);
+});
+
+test('unclaimed text preserves browser defaults, even over a focused field', () => {
+    const { canvas, sent, offered, fallbacks } = setup({ editor: true });
+    const drag = dragEvent({ types: ['text/plain'] });
+    canvas.fire('dragover', drag.event);
+    assert.equal(drag.prevented, false);
+    assert.equal(drag.dataTransfer.dropEffect, '');
+    const drop = dragEvent({ types: ['text/plain'] });
+    drop.dataTransfer.getData = () => 'plain';
+    canvas.fire('drop', drop.event);
+    assert.equal(drop.prevented, false);
+    assert.equal(sent.at(-1).kind, 'text_drop');
+    assert.equal(sent.at(-1).text, 'plain');
+    assert.deepEqual(offered, []);
+    assert.deepEqual(fallbacks, []);
+});
+
+test('claimed text suppresses the default and empty or blocked payloads end the drag', () => {
+    const { canvas, sent } = setup({ state: 8 });
+    const drop = dragEvent({ types: new Set(['text/plain']) });
+    drop.dataTransfer.getData = type => type === 'text/plain' ? 'a\n🙂' : '';
+    canvas.fire('drop', drop.event);
+    assert.equal(sent.at(-1).text, 'a\n🙂');
+    assert.equal(drop.prevented, true);
+    for (const reader of [() => '', () => { throw new Error('denied'); }]) {
+        const empty = dragEvent({ types: ['text/plain'] });
+        empty.dataTransfer.getData = reader;
+        canvas.fire('drop', empty.event);
+        assert.equal(sent.at(-1).kind, 'file_drag_leave');
+        assert.equal(empty.prevented, false);
+    }
+});
+
+test('browser file representations win when a drag also advertises plain text', () => {
+    const { canvas, sent } = setup({ state: 8 });
+    const mixed = dragEvent({ types: ['text/plain', 'Files'], files: [{ name: 'a.txt' }] });
+    mixed.dataTransfer.getData = () => assert.fail('unexpected file representation fallback');
+    canvas.fire('dragover', mixed.event);
+    canvas.fire('drop', mixed.event);
+    assert.deepEqual(sent.map(event => event.kind), ['file_drag_over', 'file_drop']);
 });

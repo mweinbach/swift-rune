@@ -18,18 +18,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include "CRuneWin32.h"
+#include "CRuneProcwatch.h"
 #include "Drop.h"
 #include "WindowKeyboard.h"
 #include "WindowLifecycle.h"
+#include "WindowShow.h"
+#include "WindowResize.h"
+#include "WindowIme.h"
+#include "WinIcon.h"
+#include "Touchpad.h"
 #include "WindowRedraw.h"
 #include "CustomFrame.h"
 #include "CpuDib.h"
+#include "PaintWake.h"
+#include "CpuPaceTimer.h"
 #include "WGLWorker.h"
 #include "WGLHandover.h"
 #include "PresentDXGI.h"
 
 
-static UINT taskbar_created;
+static UINT taskbar_created, explorer_restarted;
 static _Thread_local RuneWinWindow *painting_window;
 static _Thread_local unsigned input_windows_awaiting_frame;
 static _Thread_local int waiting_for_messages, dispatch_depth;
@@ -75,53 +83,90 @@ double rune_win_boot_end(const char *phase, double start_ms) {
 
 static const wchar_t class_name[] = L"RuneSwiftOpenGLWindow";
 enum { gpu_ready_message = WM_APP + 0x7b8 };
-enum { frame_timer = 1, rest_timer = 2, ready_timer = 3, overlay_timer = 0x52554f56, overlay_message = WM_APP + 0x7b4, wake_message = WM_APP + 0x103 };
+enum { frame_timer = 1, rest_timer = 2, ready_timer = 3, resize_timer = 4, modal_timer = 5, overlay_timer = 0x52554f56, presentation_timer = 0x52555043,
+       rest_wake_timer = 0x52555257, overlay_message = WM_APP + 0x7b4, wake_message = WM_APP + 0x103 };
 
 // System-managed is used by embedders with their own message pump. Stock desktop
 // windows finish every Rune turn through rune_win_end_redraw_turn.
 enum RuneRedraw { redraw_system, redraw_idle, redraw_asked, redraw_painting, redraw_again, redraw_wants };
 
+static const GUID rune_battery_saving = {0xe00958c0,0xc213,0x4ace,{0xac,0x77,0xfe,0xcc,0xed,0x2e,0xee,0xa5}};
+static const GUID rune_energy_saving = {0x550e8400,0xe29b,0x41d4,{0xa7,0x16,0x44,0x66,0x55,0x44,0x00,0x00}};
+
 struct RuneWinWindow {
     HWND hwnd;
+    HICON small_icon, big_icon;
+    void *settings;
+    HPOWERNOTIFY material_power[2];
+    int material_power_started, material_savers;
     HDC dc;
     HGLRC gl;
     HWND gl_child;
     RuneWinDib dib;
+    RunePaintWake paint_wake;
+    RuneCpuPaceTimer cpu_pace;
+    UINT dib_dpi;
     RuneWGLWorker *worker;
     RuneWGLCover *cover;
     int cpu_first, handed, gpu_failed;
     void *context;
     RuneWinDispatch dispatch;
     int32_t min_width, min_height, max_width, max_height;
+    float aspect_width, aspect_height;
+    RuneWinSizingAdjust adjust_sizing;
+    RuneWinDragHit *drag_hits;
+    size_t drag_count;
     RuneWinLifecycle lifecycle;
     enum RuneRedraw redraw;
+    int redraw_reason;
+    int painting_timer, slot_timer;
     LARGE_INTEGER first_ask;
     LONGLONG starve_ticks;
     int defer_startup_hooks;
     uint64_t input_generation, painting_input_generation;
     BOOL input_frame_pending;
     RuneDXGIPresenter *dxgi;
-    int checked_dxgi, vsync;
+    uint64_t dxgi_epoch;
+    int checked_dxgi, vsync, vsync_requested;
+    int transparent, video_transparent, dxgi_transparent, dxgi_topmost, composition_topmost;
+    int replace_visual, rebinding_visual, prefer_hwnd, direct_warp_hwnd;
     int32_t refresh_hz;
     ULONGLONG refresh_expires;
     HMONITOR last_monitor;
-    int maximize_on_show, fullscreen;
-    DWORD windowed_style;
+    int maximize_on_show, fullscreen, no_activate, skip_taskbar;
+    DWORD windowed_style, windowed_edges;
+    RECT windowed_rect;
     WINDOWPLACEMENT windowed_placement;
-    int in_size_move;
-    int click_through, overlay, overlay_keys;
-    LONG_PTR added_input_styles;
-    int context_failed, running, tracking_mouse, buttons, visible, composing, translated_key;
-    BOOL touching;
-    UINT32 touch_id;
-    POINT touch_point;
-    int ime_enabled;
-    int32_t ime_caret_x, ime_caret_y;
-    int ime_caret_valid;
+    int in_size_move, resize_sync, sizing_command;
+    int pointer_grab;
+    int click_through, overlay, overlay_keys, overlay_omit_layered;
+    RuneWinMenuQueryScope menu_query;
+    int popup;
+    RuneWinWindow *retired_next;
+    LONG_PTR added_input_styles, added_window_styles, removed_window_styles;
+    uint8_t opacity_inverse, opacity_zero;
+    int context_failed, running, tracking_mouse, buttons, visible, translated_key;
+    int managed_context, pending_context_loss, context_released;
+    int pending_activation;
+    RuneTouchpad *touchpad;
+    RuneWinEvent contacts[16];
+    size_t contact_count;
+    RuneWinIme ime;
     UINT wheel_lines, wheel_chars;
     int wheel_cached;
     HCURSOR cursor, custom_cursor;
 };
+
+// A popup can dismiss itself from its input callback. WindowProc still uses
+// its native state after emit(), so free it only after dispatch unwinds.
+static _Thread_local RuneWinWindow *retired_popups;
+static void drain_retired_popups(void) {
+    while (!dispatch_depth && retired_popups) {
+        RuneWinWindow *w = retired_popups;
+        retired_popups = w->retired_next;
+        rune_win_destroy(w);
+    }
+}
 
 static UINT redraw_flags(const RuneWinWindow *w) {
     // Internal paints carry the next frame without invalidating the retained DIB.
@@ -129,12 +174,50 @@ static UINT redraw_flags(const RuneWinWindow *w) {
     return w->cpu_first && !w->handed ? RDW_INTERNALPAINT : RDW_INVALIDATE;
 }
 
+#include "WindowImePolicy.h"
+_Static_assert(WM_IME_STARTCOMPOSITION == rune_ime_start && WM_IME_COMPOSITION == rune_ime_composition &&
+               WM_IME_NOTIFY == rune_ime_notify_message && IMN_OPENCANDIDATE == rune_ime_candidate_open &&
+               IMN_CHANGECANDIDATE == rune_ime_candidate_change &&
+               ISC_SHOWUICOMPOSITIONWINDOW == UINT32_C(0x80000000), "Win32 IME policy constants");
+
+static BOOL layout_requires_ime(HKL layout) {
+    const unsigned int primary = ((UINT_PTR)layout & 0x03ffu);
+    return primary == LANG_CHINESE || primary == LANG_JAPANESE || primary == LANG_KOREAN || ImmIsIME(layout);
+}
+
+static void cancel_focused_composition(HWND hwnd) {
+    // The default input context can be shared by windows on this thread.
+    if (GetFocus() != hwnd) return;
+    HIMC imc = ImmGetContext(hwnd);
+    if (!imc) return;
+    if (ImmGetCompositionStringW(imc, GCS_COMPSTR, NULL, 0) > 0)
+        ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    ImmReleaseContext(hwnd, imc);
+}
+
+static int tracks_cpu_paint(const RuneWinWindow *w) {
+    return w->cpu_first && !w->overlay && !w->handed;
+}
+
+static void finish_internal_paint(RuneWinWindow *w) {
+    if (!rune_paint_step(&w->paint_wake, RunePaintEnd, 0)) return;
+    if (!w->running || !tracks_cpu_paint(w) ||
+        !RedrawWindow(w->hwnd, NULL, NULL, RDW_INTERNALPAINT | RDW_NOCHILDREN))
+        rune_paint_step(&w->paint_wake, RunePaintDrop, 0);
+}
+
 static void ask_redraw(RuneWinWindow *w) {
     if (!w->hwnd) return;
+    // A paint requested while a timer is waiting for DXGI must not be
+    // swallowed as a quiet timer, even if the signal comes in later.
+    w->slot_timer = 0;
+    w->redraw_reason = 0;
     switch (w->redraw) {
     case redraw_painting:
     case redraw_again:
         w->redraw = redraw_again;
+        if (tracks_cpu_paint(w) && w->paint_wake.depth)
+            rune_paint_step(&w->paint_wake, RunePaintRequest, 0);
         return;
     case redraw_idle:
     case redraw_wants:
@@ -146,8 +229,29 @@ static void ask_redraw(RuneWinWindow *w) {
     case redraw_system:
         break;
     }
-    if (w->cpu_first) RedrawWindow(w->hwnd, NULL, NULL, redraw_flags(w) | RDW_NOCHILDREN);
+    if (tracks_cpu_paint(w)) {
+        if (rune_paint_step(&w->paint_wake, RunePaintRequest, 0) &&
+            !RedrawWindow(w->hwnd, NULL, NULL, RDW_INTERNALPAINT | RDW_NOCHILDREN)) {
+            rune_paint_step(&w->paint_wake, RunePaintDrop, 0);
+            if (w->redraw == redraw_asked) w->redraw = redraw_wants;
+        }
+    } else if (w->cpu_first) RedrawWindow(w->hwnd, NULL, NULL, redraw_flags(w) | RDW_NOCHILDREN);
     else InvalidateRect(w->hwnd, NULL, FALSE);
+}
+
+static void context_activation_failed(RuneWinWindow *w) {
+    if (w->cpu_first) w->gpu_failed = 1;
+    else if (w->managed_context) w->pending_context_loss = 1;
+    else w->context_failed = 1;
+    if (!w->context_failed && painting_window != w) ask_redraw(w);
+}
+
+// Only an independently requested timer or app update can be quiet.
+// A coalesced native redraw, including a resize, always forces a paint.
+static void ask_resting_redraw(RuneWinWindow *w, int reason) {
+    int idle = w->redraw == redraw_idle;
+    ask_redraw(w);
+    if (idle && w->redraw == redraw_asked) w->redraw_reason = reason;
 }
 
 void rune_win_enable_redraw_turns(RuneWinWindow *w) {
@@ -195,8 +299,10 @@ static int emit(RuneWinWindow *w, RuneWinEvent event) {
         switch (event.kind) {
         case RUNE_WIN_MOVE: case RUNE_WIN_DOWN: case RUNE_WIN_UP: case RUNE_WIN_WHEEL:
         case RUNE_WIN_TOUCH_DOWN: case RUNE_WIN_TOUCH_MOVE: case RUNE_WIN_TOUCH_UP: case RUNE_WIN_TOUCH_CANCEL:
+        case RUNE_WIN_PEN_HOVER:
         case RUNE_WIN_KEY_DOWN: case RUNE_WIN_KEY_UP: case RUNE_WIN_CHAR:
         case RUNE_WIN_IME_PREEDIT: case RUNE_WIN_IME_COMMIT:
+            if ((event.kind == RUNE_WIN_IME_PREEDIT || event.kind == RUNE_WIN_IME_COMMIT) && !event.length) break;
             ++w->input_generation;
             if (!w->input_frame_pending) {
                 w->input_frame_pending = TRUE;
@@ -217,47 +323,104 @@ static UINT dpi_for(HWND hwnd) {
     return dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
 }
 
-static void touch_event(RuneWinWindow *w, RuneWinEventKind kind) {
-    if (kind == RUNE_WIN_TOUCH_UP || kind == RUNE_WIN_TOUCH_CANCEL) w->touching = FALSE;
-    emit(w, (RuneWinEvent){.kind = kind, .value = w->touch_id, .x = w->touch_point.x, .y = w->touch_point.y});
+#include "WindowPointer.h"
+
+RuneWinTouchMetrics rune_win_touch_metrics(void) {
+    RuneWinTouchMetrics metrics = {
+        .max_touches = GetSystemMetrics(SM_MAXIMUMTOUCHES),
+        .slate_mode = GetSystemMetrics(SM_CONVERTIBLESLATEMODE),
+        .mouse_present = GetSystemMetrics(SM_MOUSEPRESENT),
+        .digitizer = (uint32_t)GetSystemMetrics(SM_DIGITIZER)
+    };
+    return metrics;
+}
+
+static void read_contact(RuneWinEvent *sample) {
+    if (sample->pen) {
+        POINTER_PEN_INFO pen;
+        if (!GetPointerPenInfo(sample->value, &pen)) return;
+        sample->pointer_mask = pen.penMask;
+        sample->pen_flags = pen.penFlags;
+        sample->pressure = pen.pressure;
+        sample->rotation = pen.rotation;
+        sample->tilt_x = pen.tiltX;
+        sample->tilt_y = pen.tiltY;
+    } else {
+        POINTER_TOUCH_INFO finger;
+        if (!GetPointerTouchInfo(sample->value, &finger)) return;
+        sample->pointer_mask = finger.touchMask;
+        sample->pressure = finger.pressure;
+        int64_t width = (int64_t)finger.rcContact.right - finger.rcContact.left;
+        int64_t height = (int64_t)finger.rcContact.bottom - finger.rcContact.top;
+        sample->contact_width = width > 0 && width <= INT32_MAX ? (int32_t)width : 0;
+        sample->contact_height = height > 0 && height <= INT32_MAX ? (int32_t)height : 0;
+    }
+}
+
+static void touch_event(RuneWinWindow *w, size_t index, RuneWinEventKind kind) {
+    RuneWinEvent sample = w->contacts[index];
+    sample.kind = kind;
+    // Retire the ID first. A synchronous callback may enter another window loop.
+    if (kind == RUNE_WIN_TOUCH_UP || kind == RUNE_WIN_TOUCH_CANCEL)
+        w->contacts[index] = w->contacts[--w->contact_count];
+    emit(w, sample);
     ask_redraw(w);
+}
+
+static void cancel_contacts(RuneWinWindow *w) {
+    while (w->contact_count) touch_event(w, w->contact_count - 1, RUNE_WIN_TOUCH_CANCEL);
 }
 
 static BOOL contact_message(RuneWinWindow *w, UINT msg, WPARAM wp, LPARAM lp) {
     UINT32 id = GET_POINTERID_WPARAM(wp);
-    BOOL held = w->touching && w->touch_id == id;
-    if (msg == WM_POINTERCAPTURECHANGED && held) {
-        touch_event(w, RUNE_WIN_TOUCH_CANCEL);
-        return TRUE;
-    }
+    size_t index = 0;
+    while (index < w->contact_count && w->contacts[index].value != id) ++index;
+    BOOL held = index < w->contact_count;
     POINTER_INPUT_TYPE type;
-    if (!held && (!GetPointerType(id, &type) || (type != PT_TOUCH && type != PT_PEN))) return FALSE;
-    if (IS_POINTER_CANCELED_WPARAM(wp)) {
-        if (held) touch_event(w, RUNE_WIN_TOUCH_CANCEL);
+    if (held) type = w->contacts[index].pen ? PT_PEN : PT_TOUCH;
+    else if (!GetPointerType(id, &type) || (type != PT_TOUCH && type != PT_PEN)) return FALSE;
+    if (msg == WM_POINTERCAPTURECHANGED || IS_POINTER_CANCELED_WPARAM(wp)) {
+        if (held) touch_event(w, index, RUNE_WIN_TOUCH_CANCEL);
         return TRUE;
     }
-    if (msg != WM_POINTERDOWN && msg != WM_POINTERUPDATE && msg != WM_POINTERUP) return TRUE;
-    if (msg == WM_POINTERDOWN ? w->touching : !held) return TRUE;
+    if (!held && type == PT_PEN && !w->contact_count && msg == WM_POINTERLEAVE) {
+        emit(w, (RuneWinEvent){.kind = RUNE_WIN_LEAVE});
+        ask_redraw(w);
+        return TRUE;
+    }
+    BOOL hover = !held && type == PT_PEN && !w->contact_count &&
+                 (msg == WM_POINTERUPDATE || msg == WM_POINTERENTER) && !IS_POINTER_INCONTACT_WPARAM(wp);
+    if (!hover) {
+        if (msg == WM_POINTERDOWN) {
+            if (held || index == sizeof(w->contacts) / sizeof(w->contacts[0])) return TRUE;
+        } else if (!held || (msg != WM_POINTERUPDATE && msg != WM_POINTERUP)) return TRUE;
+    }
     POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     if (!ScreenToClient(w->hwnd, &point)) {
-        if (held) touch_event(w, RUNE_WIN_TOUCH_CANCEL);
+        if (held) touch_event(w, index, RUNE_WIN_TOUCH_CANCEL);
         return TRUE;
     }
-    w->touch_point = point;
-    if (msg == WM_POINTERDOWN) {
-        w->touching = TRUE;
-        w->touch_id = id;
-        touch_event(w, RUNE_WIN_TOUCH_DOWN);
-    } else {
-        touch_event(w, msg == WM_POINTERUP ? RUNE_WIN_TOUCH_UP : RUNE_WIN_TOUCH_MOVE);
+    RuneWinEvent sample = held ? w->contacts[index] : (RuneWinEvent){.value = id, .pen = type == PT_PEN};
+    sample.x = point.x;
+    sample.y = point.y;
+    sample.mods = modifiers();
+    read_contact(&sample);
+    if (hover) {
+        sample.kind = RUNE_WIN_PEN_HOVER;
+        if (emit(w, sample)) ask_redraw(w);
+        return TRUE;
     }
+    w->contacts[index] = sample;
+    if (msg == WM_POINTERDOWN) ++w->contact_count;
+    touch_event(w, index, msg == WM_POINTERDOWN ? RUNE_WIN_TOUCH_DOWN :
+                         msg == WM_POINTERUP ? RUNE_WIN_TOUCH_UP : RUNE_WIN_TOUCH_MOVE);
     return TRUE;
 }
 
 static BOOL suppress_contact_mouse(const RuneWinWindow *w) {
     // Windows tags pen/touch compatibility mouse messages with MI_WP_SIGNATURE,
     // including the button-up which can arrive after the contact has ended.
-    return !w->overlay && (w->touching || (((uint32_t)GetMessageExtraInfo() & 0xffffff00u) == 0xff515700u));
+    return (!w->overlay || w->popup) && (w->contact_count || (((uint32_t)GetMessageExtraInfo() & 0xffffff00u) == 0xff515700u));
 }
 
 static LONG client_pixels(double points, UINT dpi, LONG borders) {
@@ -279,7 +442,7 @@ static RECT client_to_window(HWND hwnd, double w, double h, UINT dpi) {
 }
 
 static void position_event(RuneWinWindow *w) {
-    if (w->overlay || IsIconic(w->hwnd)) return;
+    if (w->popup || IsIconic(w->hwnd)) return;
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
     POINT origin = {0};
     if (ClientToScreen(w->hwnd, &origin))
@@ -300,6 +463,14 @@ static void resize_event(RuneWinWindow *w) {
     if (previous) SetThreadDpiAwarenessContext(previous);
 }
 
+int rune_win_drop_offer_event(RuneWinWindow *w, RuneWinEventKind kind, const RuneWinDropOffer *offer,
+                              uint32_t mods, int32_t x, int32_t y) {
+    if (!w) return 0;
+    int effect = emit(w, (RuneWinEvent){.kind = kind, .mods = mods, .x = x, .y = y, .drop = offer});
+    ask_redraw(w);
+    return effect;
+}
+
 int rune_win_drop_event(RuneWinWindow *w, RuneWinEventKind kind, void *files, int32_t x, int32_t y) {
     HDROP drop = (HDROP)files;
     UINT count = drop ? DragQueryFileW(drop, 0xffffffff, NULL, 0) : 0;
@@ -317,29 +488,117 @@ int rune_win_drop_event(RuneWinWindow *w, RuneWinEventKind kind, void *files, in
     return accepted != 0;
 }
 
-static int ime_text(RuneWinWindow *w, HIMC imc, DWORD flag) {
-    LONG bytes = ImmGetCompositionStringW(imc, flag, NULL, 0);
-    if (bytes < 0) return 0;
-    uint16_t *text = bytes ? malloc((size_t)bytes) : NULL;
-    if (bytes && (!text || ImmGetCompositionStringW(imc, flag, text, bytes) != bytes)) {
-        free(text);
-        return 0;
-    }
-    int is_preedit = flag == GCS_COMPSTR;
-    LONG cursor = is_preedit ? ImmGetCompositionStringW(imc, GCS_CURSORPOS, NULL, 0) : 0;
-    int handled = emit(w, (RuneWinEvent){.kind = is_preedit ? RUNE_WIN_IME_PREEDIT : RUNE_WIN_IME_COMMIT,
-                       .text = text, .length = (uint32_t)bytes / 2, .x = cursor});
-    w->composing = is_preedit && handled;
-    free(text);
-    return handled;
-}
-
 static void visibility(RuneWinWindow *w, HWND hwnd) {
     int visible = IsWindowVisible(hwnd) && !IsIconic(hwnd);
     if (w->visible != visible) {
         w->visible = visible;
         emit(w, (RuneWinEvent){.kind = RUNE_WIN_VISIBILITY, .value = (uint32_t)visible});
     }
+}
+
+/* Match WM_MOUSEACTIVATE to the triggering client press, even when
+   SetFocus synchronously dispatches other messages before the button. */
+static int down_family(UINT msg) {
+    switch (msg) {
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: return 1;
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: return 2;
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: return 3;
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: return 4;
+    default: return 0;
+    }
+}
+
+int32_t rune_win_touchpad_install(RuneWinWindow *w, void *context, RuneWinTouchpadNotify notify) {
+    if (!w || !w->hwnd || !context || !notify || w->touchpad) return 0;
+    HWND hwnd = w->hwnd;
+    RuneTouchpad *touchpad = rune_touchpad_open(hwnd, context, notify);
+    if (!touchpad) return 0;
+    if (w->hwnd != hwnd || w->touchpad) {
+        rune_touchpad_close(touchpad);
+        return 0;
+    }
+    w->touchpad = touchpad;
+    return 1;
+}
+
+uint32_t rune_win_touchpad_poll(RuneWinWindow *w, int32_t cancel) {
+    if (w && w->touchpad) rune_touchpad_poll(w->touchpad, cancel);
+    return modifiers();
+}
+
+void rune_win_touchpad_close(RuneWinWindow *w) {
+    if (!w || !w->touchpad) return;
+    RuneTouchpad *touchpad = w->touchpad;
+    w->touchpad = NULL;
+    rune_touchpad_close(touchpad);
+}
+
+int32_t rune_win_modal_timer(RuneWinWindow *w, int32_t milliseconds) {
+    if (!w || !w->hwnd) return 0;
+    if (milliseconds < 0) {
+        KillTimer(w->hwnd, modal_timer);
+        return 1;
+    }
+    return w->in_size_move && SetTimer(w->hwnd, modal_timer, (UINT)milliseconds, NULL) != 0;
+}
+
+int32_t rune_win_resize_timer(RuneWinWindow *w, int32_t milliseconds) {
+    if (!w || !w->hwnd) return 0;
+    KillTimer(w->hwnd, resize_timer);
+    if (milliseconds < 0) return 1;
+    return SetTimer(w->hwnd, resize_timer, (UINT)max(1, milliseconds), NULL) != 0;
+}
+
+int32_t rune_win_resize_sync(RuneWinWindow *w, RuneWinResizeCommand command) {
+    if (!w || !w->hwnd || w->overlay || w->popup) return 0;
+    if (command == RUNE_WIN_SYNC_ENABLE) {
+        w->resize_sync = 1;
+        return 1;
+    }
+    if (!w->resize_sync || !w->dxgi) return 0;
+    if (command == RUNE_WIN_SYNC_ELIGIBLE || command == RUNE_WIN_SYNC_BEGIN) {
+        if (!w->in_size_move || w->fullscreen || w->transparent ||
+            w->gpu_failed || w->pending_context_loss || (w->cpu_first && !w->handed) ||
+            !IsWindowVisible(w->hwnd) || IsIconic(w->hwnd) ||
+            (GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE) & WS_EX_LAYERED)) return 0;
+    }
+    return rune_dxgi_resize_sync(w->dxgi, command);
+}
+
+BOOL rune_win_preserve_client(HWND hwnd) {
+    RuneWinWindow *w = (RuneWinWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    return w && w->in_size_move && rune_win_resize_sync(w, RUNE_WIN_SYNC_ACTIVE);
+}
+
+static void refresh_taskbar(RuneWinWindow *w) {
+    if (w->skip_taskbar) rune_win_set_skip_taskbar(w->hwnd, 1);
+}
+
+int32_t rune_win_set_drag_hits(RuneWinWindow *w, const RuneWinDragHit *hits, size_t count) {
+    if (!w || !w->hwnd || count > SIZE_MAX / sizeof(*hits) || (count && !hits)) return 0;
+    size_t bytes = count * sizeof(*hits);
+    if (count == w->drag_count && (!count || !memcmp(hits, w->drag_hits, bytes))) return 1;
+    RuneWinDragHit *copy = count ? malloc(bytes) : NULL;
+    if (copy) memcpy(copy, hits, bytes);
+    // A failed refresh must never leave an old draggable rectangle over a control.
+    free(w->drag_hits);
+    w->drag_hits = copy;
+    w->drag_count = copy ? count : 0;
+    return !count || copy != NULL;
+}
+
+int rune_win_drag_hit(HWND hwnd, LONG x, LONG y) {
+    RuneWinWindow *w = (RuneWinWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!w || w->fullscreen || !w->drag_count) return HTCLIENT;
+    UINT dpi = dpi_for(hwnd);
+    if (!dpi) return HTCLIENT;
+    float px = x / (dpi / 96.0f), py = y / (dpi / 96.0f);
+    for (size_t i = 0; i < w->drag_count; ++i) {
+        const RuneWinDragHit *hit = &w->drag_hits[i];
+        if (px >= hit->left && py >= hit->top && px < hit->right && py < hit->bottom)
+            return hit->drag ? HTCAPTION : HTCLIENT;
+    }
+    return HTCLIENT;
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -351,9 +610,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (!w) return DefWindowProcW(hwnd, msg, wp, lp);
 
-    if (taskbar_created && msg == taskbar_created) {
-        emit(w, (RuneWinEvent){.kind = RUNE_WIN_TASKBAR_CREATED});
-        return 0;
+    if ((taskbar_created && msg == taskbar_created) || (explorer_restarted && msg == explorer_restarted)) {
+        LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
+        if ((RuneWinWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA) == w) {
+            if (w->skip_taskbar) refresh_taskbar(w);
+            else if (msg == taskbar_created) emit(w, (RuneWinEvent){.kind = RUNE_WIN_TASKBAR_CREATED});
+        }
+        return result;
     }
     switch (msg) {
     case rune_request_paint:
@@ -363,9 +626,42 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (w->worker && (uint32_t)wp == rune_wgl_worker_token(w->worker)) ask_redraw(w);
         return 0;
     case WM_WTSSESSION_CHANGE:
-        if (wp == 7 && w->lifecycle.registered) emit(w, (RuneWinEvent){.kind = RUNE_WIN_SESSION_LOCK});
+        if (w->lifecycle.registered) {
+            if (wp == 7) emit(w, (RuneWinEvent){.kind = RUNE_WIN_SESSION_LOCK});
+            else if (wp == 1 || wp == 2 || wp == 3 || wp == 4 || wp == 8) {
+                w->refresh_expires = 0;
+                emit(w, (RuneWinEvent){.kind = RUNE_WIN_SESSION_CHANGE, .value = (uint32_t)wp});
+            }
+        }
+        if (w->material_power_started) PostMessageW(hwnd, WM_SETTINGCHANGE, 0, 0);
+        break;
+    case WM_POWERBROADCAST:
+        if (w->material_power_started && wp == PBT_POWERSETTINGCHANGE && lp) {
+            const POWERBROADCAST_SETTING *change = (const POWERBROADCAST_SETTING *)lp;
+            int mask = IsEqualGUID(&change->PowerSetting, &rune_battery_saving) ? 1 :
+                       IsEqualGUID(&change->PowerSetting, &rune_energy_saving) ? 2 : 0;
+            if (mask && change->DataLength >= sizeof(DWORD)) {
+                DWORD enabled;
+                memcpy(&enabled, change->Data, sizeof(enabled));
+                int was = w->material_savers;
+                if (enabled) w->material_savers |= mask;
+                else w->material_savers &= ~mask;
+                if (!!was != !!w->material_savers) PostMessageW(hwnd, WM_SETTINGCHANGE, 0, 0);
+            }
+        }
         break;
     case WM_NCDESTROY:
+        rune_cpu_pace_close(&w->cpu_pace);
+        for (int i = 0; i < 2; ++i) {
+            if (w->material_power[i]) UnregisterPowerSettingNotification(w->material_power[i]);
+            w->material_power[i] = NULL;
+        }
+        rune_win_pointer_grab(w, 0);
+        rune_win_raw_motion(w, 0);
+        rune_ime_reset(&w->ime);
+        rune_win_touchpad_close(w);
+        rune_win_unfollow_settings(w->settings);
+        w->settings = NULL;
         clear_input_frame(w);
         if (w->worker) {
             rune_wgl_worker_close(w->worker);
@@ -373,12 +669,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (w->redraw != redraw_system) RemovePropW(hwnd, RUNE_REDRAW_PROPERTY);
         if (w->overlay) RemovePropW(hwnd, L"RuneOverlayWindow");
+        free(w->drag_hits);
+        w->drag_hits = NULL;
+        w->drag_count = 0;
         rune_lifecycle_destroy(hwnd, &w->lifecycle);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         w->hwnd = NULL;
         return DefWindowProcW(hwnd, msg, wp, lp);
-    case WM_MOUSEACTIVATE:
-        if (w->overlay && !w->overlay_keys) return MA_NOACTIVATE;
+    case WM_MOUSEACTIVATE: {
+        w->pending_activation = 0;
+        if (w->overlay ? !w->overlay_keys : w->no_activate) return MA_NOACTIVATE;
+        LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
+        if (result == MA_ACTIVATE && LOWORD(lp) == HTCLIENT) {
+            w->pending_activation = down_family(HIWORD(lp));
+        }
+        return result;
+    }
+    case WM_NCLBUTTONDOWN: case WM_NCRBUTTONDOWN: case WM_NCMBUTTONDOWN: case WM_NCXBUTTONDOWN:
+        emit(w, (RuneWinEvent){.kind = RUNE_WIN_NONCLIENT_PRESS});
         break;
     case WM_NCHITTEST:
         if (w->overlay) {
@@ -386,15 +694,66 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ScreenToClient(hwnd, &p);
             return emit(w, (RuneWinEvent){.kind = RUNE_WIN_OVERLAY_HIT, .x = p.x, .y = p.y}) ? HTCLIENT : HTTRANSPARENT;
         }
+        if (w->drag_count && !rune_custom_frame_installed(hwnd)) {
+            LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
+            POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (hit != HTCLIENT || !ScreenToClient(hwnd, &p)) return hit;
+            return rune_win_drag_hit(hwnd, p.x, p.y);
+        }
         break;
-    case WM_APP + 0x7b5:
-        if (rune_dxgi_ready(w->dxgi, wp)) ask_redraw(w);
+    case rune_cpu_pace_message:
+        if (rune_cpu_pace_consume(&w->cpu_pace, wp) && w->running && tracks_cpu_paint(w))
+            ask_resting_redraw(w, RUNE_WIN_DRAW_TIMER);
         return 0;
+    case WM_APP + 0x7b5: {
+        int outcome = rune_dxgi_ready(w->dxgi, wp);
+        if (!outcome) return 0; // Stale tickets have no side effects.
+        if (outcome == 2) emit(w, (RuneWinEvent){.kind = RUNE_WIN_SLOT_TIMEOUT});
+        if (!w->running) return 0;
+        // The fifth timeout after paying all earlier fallback presents means the
+        // current swap chain lost its final release. Rebind on the next acquire.
+        if (outcome == 6) rune_win_invalidate_visual(w, 0);
+        if ((outcome == 1 || outcome == 5) && w->slot_timer && !w->input_frame_pending)
+            ask_resting_redraw(w, RUNE_WIN_DRAW_TIMER);
+        else
+            ask_redraw(w);
+        return 0;
+    }
     case overlay_message:
         emit(w, (RuneWinEvent){.kind = RUNE_WIN_OVERLAY_POINTER});
         return 0;
+    case WM_NCCALCSIZE:
+        if (wp && rune_win_preserve_client(hwnd) && !rune_custom_frame_installed(hwnd)) {
+            NCCALCSIZE_PARAMS *params = (NCCALCSIZE_PARAMS *)lp;
+            RECT previous = params->rgrc[2];
+            DefWindowProcW(hwnd, msg, wp, lp);
+            return rune_win_valid_rects(params, previous);
+        }
+        break;
+    case WM_SIZING: {
+        // This WndProc owns both the client frame and its size constraints.
+        // Pull the current frame delta on every drag, including after a DPI
+        // or custom titlebar change. Ignore unrelated native size proposals.
+        if (!w->adjust_sizing || !lp || wp < WMSZ_LEFT || wp > WMSZ_BOTTOMRIGHT ||
+            w->fullscreen || IsZoomed(hwnd)) break;
+        RECT outer, client;
+        if (!GetWindowRect(hwnd, &outer) || !GetClientRect(hwnd, &client)) break;
+        int32_t dx = max(0, (outer.right - outer.left) - (client.right - client.left));
+        int32_t dy = max(0, (outer.bottom - outer.top) - (client.bottom - client.top));
+        MINMAXINFO limits = {0};
+        SendMessageW(hwnd, WM_GETMINMAXINFO, 0, (LPARAM)&limits);
+        if (!w->adjust_sizing) break;
+        POINT lower = limits.ptMinTrackSize, upper = limits.ptMaxTrackSize;
+        RECT proposed = *(const RECT *)lp;
+        int32_t edges[4] = {proposed.left, proposed.top, proposed.right, proposed.bottom};
+        w->adjust_sizing(edges, (uint32_t)wp, dx, dy, w->aspect_width, w->aspect_height,
+                         max(1, lower.x - dx), max(1, lower.y - dy),
+                         upper.x > 0 ? max(1, upper.x - dx) : 0, upper.y > 0 ? max(1, upper.y - dy) : 0);
+        *(RECT *)lp = (RECT){edges[0], edges[1], edges[2], edges[3]};
+        return TRUE;
+    }
     case WM_GETMINMAXINFO: {
-        if (w->fullscreen) break;
+        if (w->fullscreen || !lp) break;
         RECT rect = client_to_window(hwnd, w->min_width, w->min_height, dpi_for(hwnd));
         MINMAXINFO *info = (MINMAXINFO *)lp;
         if (w->min_width > 0) info->ptMinTrackSize.x = rect.right - rect.left;
@@ -425,6 +784,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOVE: {
+        refresh_pointer_clip(w);
         HMONITOR current_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if (current_monitor) {
             if (w->last_monitor && current_monitor != w->last_monitor) {
@@ -436,19 +796,47 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 w->last_monitor = current_monitor;
             }
         }
-        if (!w->overlay) {
-            position_event(w);
-            ask_redraw(w);
-        }
+        position_event(w);
+        if (!w->overlay) ask_redraw(w);
         break;
     }
+    case WM_SYSCOMMAND:
+        if (w->resize_sync && (wp & 0xfff0) == SC_SIZE) {
+            // DefWindowProc runs the modal loop synchronously, including
+            // WM_ENTERSIZEMOVE. A nested command restores its outer state.
+            int outer = w->sizing_command;
+            w->sizing_command = 1;
+            LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
+            if ((RuneWinWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA) == w) w->sizing_command = outer;
+            return result;
+        }
+        break;
     case WM_ENTERSIZEMOVE:
         w->in_size_move = 1;
+        if (w->resize_sync || w->redraw != redraw_system) {
+            RECT client = {0};
+            GetClientRect(hwnd, &client);
+            int pending = w->redraw == redraw_wants || w->redraw == redraw_again || w->redraw == redraw_asked;
+            if (emit(w, (RuneWinEvent){.kind = RUNE_WIN_RESIZE_ENTER, .value = w->sizing_command,
+                                        .count = pending, .x = client.right, .y = client.bottom}))
+                KillTimer(hwnd, frame_timer);
+            if (rune_win_preserve_client(hwnd)) {
+                ask_redraw(w);
+                if (painting_window != w) UpdateWindow(hwnd);
+            }
+        }
         break;
     case WM_EXITSIZEMOVE:
         w->in_size_move = 0;
+        if (w->resize_sync || w->redraw != redraw_system || (w->overlay && !w->popup)) {
+            int delay = emit(w, (RuneWinEvent){.kind = RUNE_WIN_RESIZE_EXIT});
+            if (delay < 0) ask_redraw(w);
+            else if (delay > 0) SetTimer(hwnd, frame_timer, (UINT)delay, NULL);
+        }
         break;
     case WM_SIZE:
+        refresh_pointer_clip(w);
+        if (w->touchpad) rune_touchpad_resize(w->touchpad);
         resize_event(w);
         visibility(w, hwnd);
         ask_redraw(w);
@@ -470,26 +858,50 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_ERASEBKGND: return 1;
     case WM_PRINTCLIENT:
-        if (w->cpu_first && !w->handed && rune_win_dib_paint(&w->dib, (HDC)wp, NULL)) return 0;
+        if (w->cpu_first && !w->overlay && !w->handed && rune_win_dib_paint(&w->dib, (HDC)wp, NULL)) return 0;
         break;
+    case RUNE_WIN_DIB_RETRY_MESSAGE:
+        if (tracks_cpu_paint(w) && rune_win_dib_collect(&w->dib)) ask_redraw(w);
+        return 0;
     case WM_PAINT: {
-        PAINTSTRUCT paint;
+        BOOL tracked = tracks_cpu_paint(w);
+        uint64_t generation = w->dib.generation;
+        BOOL retry_owed = tracked && w->dib.retry_full;
+        if (tracked) rune_paint_step(&w->paint_wake, RunePaintBeginWM, GetUpdateRect(hwnd, NULL, FALSE));
+        PAINTSTRUCT paint = {0};
         HDC paint_dc = BeginPaint(hwnd, &paint);
-        if (w->cpu_first && !w->handed && !IsRectEmpty(&paint.rcPaint))
-            rune_win_dib_paint(&w->dib, paint_dc, &paint.rcPaint);
-        EndPaint(hwnd, &paint);
+        if (tracked && !IsRectEmpty(&paint.rcPaint)) {
+            w->paint_wake.exposed = 1;
+            if (!w->dispatch || !w->running) rune_win_dib_paint(&w->dib, paint_dc, &paint.rcPaint);
+        }
+        // Keep the paint region alive until the copy-model Present returns.
+        // Nested paints and ordinary flip-model frames validate immediately.
+        BOOL sync_paint = w->redraw != redraw_painting && w->redraw != redraw_again &&
+                          w->dispatch && w->running && IsWindowVisible(hwnd) && !IsIconic(hwnd) &&
+                          rune_win_preserve_client(hwnd);
+        if (!sync_paint) EndPaint(hwnd, &paint);
         if (w->redraw == redraw_painting || w->redraw == redraw_again) {
             w->redraw = redraw_again;
+            if (tracked) {
+                rune_paint_step(&w->paint_wake, RunePaintRequest, 0);
+                finish_internal_paint(w);
+            }
             return 0;
         }
+        int reason = w->redraw == redraw_asked ? w->redraw_reason : 0;
+        if (tracked && (w->paint_wake.exposed || w->dib.retry_full)) reason = 0;
+        w->redraw_reason = 0;
         if (w->redraw != redraw_system) w->redraw = redraw_idle;
-        if (w->defer_startup_hooks && (!IsWindowVisible(hwnd) || IsIconic(hwnd))) {
+        if (!sync_paint && w->defer_startup_hooks && (!IsWindowVisible(hwnd) || IsIconic(hwnd))) {
             if (!w->lifecycle.presented && w->running && KillTimer(hwnd, ready_timer))
                 emit(w, (RuneWinEvent){.kind = RUNE_WIN_READY_WITHOUT_FRAME});
+            if (tracked) finish_internal_paint(w);
             return 0;
         }
-        if (w->dispatch && w->running && !IsIconic(hwnd)) {
+        if (sync_paint || (w->dispatch && w->running && !IsIconic(hwnd))) {
             KillTimer(hwnd, frame_timer);
+            rune_cpu_pace_disarm(&w->cpu_pace);
+            KillTimer(hwnd, rest_wake_timer);
             // Modal UI can synchronously repaint a sibling during a frame callback.
             RuneWinWindow *outer = painting_window;
             int restore_gl = outer && outer->gl;
@@ -497,26 +909,52 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HGLRC previous_gl = restore_gl ? rune_lazy_wglGetCurrentContext() : NULL;
             painting_window = w;
             if (w->redraw != redraw_system) w->redraw = redraw_painting;
-            if ((!w->cpu_first || w->handed) && !rune_win_make_current(w)) {
-                if (w->cpu_first) w->gpu_failed = 1;
-                else w->context_failed = 1;
-            }
+            if (!w->context_released && (!w->cpu_first || w->handed) && !rune_win_make_current(w))
+                context_activation_failed(w);
             uint64_t outer_input = w->painting_input_generation;
             w->painting_input_generation = w->input_generation;
-            int next = w->context_failed ? -2 : emit(w, (RuneWinEvent){.kind = RUNE_WIN_FRAME});
+            int lost = w->pending_context_loss;
+            w->pending_context_loss = 0;
+            int outer_timer = w->painting_timer;
+            w->painting_timer = reason == RUNE_WIN_DRAW_TIMER;
+            int next = w->context_failed ? -2 : emit(w, (RuneWinEvent){
+                .kind = RUNE_WIN_FRAME, .value = reason, .gpu_lost = lost
+            });
+            w->painting_timer = outer_timer;
+            if (sync_paint) EndPaint(hwnd, &paint);
+            // A quiet frame or a pending GPU may leave the CPU painter idle.
+            // BeginPaint has validated the OS-owned expose by now, so repair
+            // it from the retained front image when no submit consumed it.
+            if (tracked && (w->paint_wake.exposed || retry_owed) && tracks_cpu_paint(w) &&
+                w->dib.generation == generation && w->dib.dc && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                RECT client;
+                if (GetClientRect(hwnd, &client) && client.right == w->dib.width &&
+                    client.bottom == w->dib.height && dpi_for(hwnd) == w->dib_dpi) {
+                    HDC destination = GetDC(hwnd);
+                    BOOL copied = rune_win_dib_replay(&w->dib, destination);
+                    if (destination) ReleaseDC(hwnd, destination);
+                    if (copied) {
+                        rune_paint_step(&w->paint_wake, RunePaintAcknowledge, 0);
+                        if (rune_win_cpu_uncovered(w))
+                            emit(w, (RuneWinEvent){.kind = RUNE_WIN_CPU_REPLAY});
+                    }
+                    else { w->dib.retry_full = TRUE; ask_redraw(w); }
+                }
+            }
             w->painting_input_generation = outer_input;
             painting_window = outer;
             if (restore_gl && (rune_lazy_wglGetCurrentContext() != previous_gl || rune_lazy_wglGetCurrentDC() != previous_dc) &&
                 !rune_lazy_wglMakeCurrent(previous_dc, previous_gl)) {
                 rune_lazy_wglMakeCurrent(NULL, NULL);
-                if (outer->cpu_first) outer->gpu_failed = 1;
-                else outer->context_failed = 1;
+                context_activation_failed(outer);
             }
             if (w->context_failed || next == -2) {
                 w->running = 0;
                 PostMessageW(hwnd, WM_NULL, 0, 0);
             } else if (next == RUNE_WIN_CONTINUE_MOTION) {
-                if (w->dxgi && (!w->cpu_first || w->handed)) {
+                if (w->in_size_move) {
+                    SetTimer(hwnd, frame_timer, 8, NULL);
+                } else if (w->dxgi && (!w->cpu_first || w->handed)) {
                     if (rune_dxgi_arm_next(w->dxgi)) ask_redraw(w);
                 } else if (rune_win_present_paced(w)) {
                     ask_redraw(w);
@@ -526,12 +964,28 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (next >= 0) {
                 SetTimer(hwnd, frame_timer, (UINT)next, NULL);
             }
-            if (w->redraw == redraw_again) w->redraw = redraw_wants;
+            if (w->redraw == redraw_again) {
+                w->redraw = redraw_wants;
+                // The outer pump cannot flush a redraw queued by a frame
+                // callback until DefWindowProc leaves the modal loop.
+                if (w->in_size_move && w->running) ask_redraw(w);
+            }
             else if (w->redraw == redraw_painting) w->redraw = redraw_idle;
         }
+        if (tracked) finish_internal_paint(w);
         return 0;
     }
     case WM_TIMER:
+        if (wp == modal_timer) {
+            if (!w->in_size_move || !w->running) KillTimer(hwnd, modal_timer);
+            else if (emit(w, (RuneWinEvent){.kind = RUNE_WIN_MODAL_TICK})) ask_resting_redraw(w, RUNE_WIN_DRAW_TIMER);
+            return 0;
+        }
+        if (wp == resize_timer) {
+            KillTimer(hwnd, resize_timer);
+            if (w->running && emit(w, (RuneWinEvent){.kind = RUNE_WIN_RESIZE_TIMER})) ask_redraw(w);
+            return 0;
+        }
         if (wp == ready_timer) {
             KillTimer(hwnd, ready_timer);
             if (w->running && !w->lifecycle.presented)
@@ -543,9 +997,23 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             emit(w, (RuneWinEvent){.kind = RUNE_WIN_OVERLAY_DUE});
             return 0;
         }
+        if (wp == rest_wake_timer) {
+            if (KillTimer(hwnd, rest_wake_timer) && w->running) {
+                if (!IsIconic(hwnd) && IsWindowVisible(hwnd))
+                    ask_resting_redraw(w, RUNE_WIN_DRAW_TIMER);
+                else
+                    emit(w, (RuneWinEvent){.kind = RUNE_WIN_REST_WAKE});
+            }
+            return 0;
+        }
         if (wp == rest_timer) {
             KillTimer(hwnd, rest_timer);
             emit(w, (RuneWinEvent){.kind = RUNE_WIN_REST_TIMER});
+            return 0;
+        }
+        if (wp == presentation_timer) {
+            KillTimer(hwnd, presentation_timer);
+            emit(w, (RuneWinEvent){.kind = RUNE_WIN_PRESENTATION_TIMER});
             return 0;
         }
         if (wp == rune_cloak_timer) {
@@ -558,35 +1026,62 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp != frame_timer) break;
         KillTimer(hwnd, frame_timer);
-        ask_redraw(w);
+        ask_resting_redraw(w, RUNE_WIN_DRAW_TIMER);
         return 0;
     case wake_message:
         emit(w, (RuneWinEvent){.kind = RUNE_WIN_WAKE});
-        if (!IsIconic(hwnd) && IsWindowVisible(hwnd)) ask_redraw(w);
+        if (!IsIconic(hwnd) && IsWindowVisible(hwnd)) ask_resting_redraw(w, RUNE_WIN_DRAW_APP);
         return 0;
     case WM_CLOSE:
-        if (!w->dispatch || emit(w, (RuneWinEvent){.kind = RUNE_WIN_CLOSE})) {
+        // Our posted close uses WPARAM=1 to bypass only the user's veto hook.
+        if (!w->dispatch || emit(w, (RuneWinEvent){.kind = RUNE_WIN_CLOSE, .value = wp == 1 ? 0 : 1})) {
             w->running = 0;
             PostMessageW(hwnd, WM_NULL, 0, 0);
         } else {
             ask_redraw(w);
         }
         return 0;
-    case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case WM_DWMCOLORIZATIONCOLORCHANGED:
+    case WM_DWMCOMPOSITIONCHANGED:
+    case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case WM_DWMCOLORIZATIONCOLORCHANGED: {
         if (msg == WM_SETTINGCHANGE) w->wheel_cached = 0;
-        emit(w, (RuneWinEvent){.kind = RUNE_WIN_SETTINGS});
+        const wchar_t *area = (msg == WM_SETTINGCHANGE) ? (const wchar_t *)lp : NULL;
+        uint32_t length = area ? (uint32_t)wcsnlen(area, 256) : 0;
+        RuneWinMenuQueryScope query = msg == WM_SETTINGCHANGE ? w->menu_query : NULL;
+        int scoped = query && query(1, (const uint16_t *)area, length);
+        BOOL tablet = area && (!_wcsicmp(area, L"ConvertibleSlateMode") || !_wcsicmp(area, L"UserInteractionMode"));
+        emit(w, (RuneWinEvent){.kind = RUNE_WIN_SETTINGS, .value = tablet,
+            .text = (const uint16_t *)area, .length = length});
         ask_redraw(w);
+        if (scoped) {
+            LRESULT result = DefWindowProcW(hwnd, msg, wp, lp);
+            query(0, NULL, 0);
+            return result;
+        }
         break;
+    }
+    case WM_INPUT:
+        receive_raw_mouse(w, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
-        w->ime_caret_valid = 0;
-        if (msg == WM_KILLFOCUS && w->touching) touch_event(w, RUNE_WIN_TOUCH_CANCEL);
+        w->ime.placed = FALSE;
+        if (msg == WM_KILLFOCUS) {
+            rune_win_pointer_grab(w, 0);
+            rune_win_raw_motion(w, 0);
+            rune_ime_reset(&w->ime);
+            w->ime.owner = 0;
+            w->pending_activation = 0;
+            cancel_contacts(w);
+        }
         emit(w, (RuneWinEvent){.kind = RUNE_WIN_FOCUS, .value = msg == WM_SETFOCUS});
         ask_redraw(w);
         break;
+    case DM_POINTERHITTEST:
+        if (w->touchpad && rune_touchpad_contact(w->touchpad, GET_POINTERID_WPARAM(wp))) return 0;
+        break;
     case WM_POINTERENTER: case WM_POINTERDOWN: case WM_POINTERUPDATE: case WM_POINTERUP:
     case WM_POINTERLEAVE: case WM_POINTERCAPTURECHANGED:
-        if (!w->overlay && contact_message(w, msg, wp, lp)) return 0;
+        if ((!w->overlay || w->popup) && contact_message(w, msg, wp, lp)) return 0;
         break;
     case WM_MOUSEMOVE: {
         if (suppress_contact_mouse(w)) return 0;
@@ -594,8 +1089,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
             w->tracking_mouse = TrackMouseEvent(&track);
         }
+        BOOL pending = w->input_frame_pending;
+        uint64_t generation = w->input_generation;
         int dirty = emit(w, (RuneWinEvent){.kind = RUNE_WIN_MOVE, .x = GET_X_LPARAM(lp), .y = GET_Y_LPARAM(lp), .mods = modifiers()});
-        if (!w->overlay || dirty) ask_redraw(w);
+        if (dirty == RUNE_WIN_SKIP_POINTER_REDRAW) {
+            // An inert move must not block startup work waiting on a frame
+            // which will never be requested. Keep earlier and nested input.
+            if (w->input_generation == generation + 1) {
+                w->input_generation = generation;
+                if (!pending) clear_input_frame(w);
+            }
+        } else if (!w->overlay || dirty) ask_redraw(w);
         return 0;
     }
     case WM_MOUSELEAVE:
@@ -608,6 +1112,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
     case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_XBUTTONDBLCLK: {
+        int family = down_family(msg);
+        int activating = family != 0 && w->pending_activation == family;
+        if (family) w->pending_activation = 0;
         if (suppress_contact_mouse(w)) return msg >= WM_XBUTTONDOWN ? TRUE : 0;
         int down = msg != WM_LBUTTONUP && msg != WM_RBUTTONUP && msg != WM_MBUTTONUP && msg != WM_XBUTTONUP;
         int extra = msg >= WM_XBUTTONDOWN;
@@ -617,11 +1124,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (msg >= WM_RBUTTONDOWN) button = 1;
         else button = 0;
         if (down) {
-            if (!w->overlay || w->overlay_keys) SetFocus(hwnd);
+            if (w->overlay ? w->overlay_keys : !w->no_activate) SetFocus(hwnd);
             SetCapture(hwnd);
             w->buttons |= 1 << button;
         }
-        emit(w, (RuneWinEvent){.kind = down ? RUNE_WIN_DOWN : RUNE_WIN_UP, .value = button,
+        emit(w, (RuneWinEvent){.kind = down ? RUNE_WIN_DOWN : RUNE_WIN_UP, .value = button, .activating = activating,
                                .x = GET_X_LPARAM(lp), .y = GET_Y_LPARAM(lp), .mods = modifiers()});
         if (!down) {
             w->buttons &= ~(1 << button);
@@ -631,7 +1138,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return extra ? TRUE : 0;
     }
     case WM_CAPTURECHANGED: case WM_CANCELMODE:
-        if (msg == WM_CANCELMODE && w->touching) touch_event(w, RUNE_WIN_TOUCH_CANCEL);
+        if (msg == WM_CANCELMODE) cancel_contacts(w);
         if (w->buttons) {
             w->buttons = 0;
             emit(w, (RuneWinEvent){.kind = RUNE_WIN_CAPTURE_LOST});
@@ -666,10 +1173,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (vk == VK_CONTROL) vk = extended ? VK_RCONTROL : VK_LCONTROL;
         if (vk == VK_MENU) vk = extended ? VK_RMENU : VK_LMENU;
         HKL layout = GetKeyboardLayout(0);
+        uint32_t mods = modifiers();
+        uint32_t shortcut = down && vk != VK_PACKET ? shortcut_character(vk, scan, layout, &mods) : 0;
         int taken = emit(w, (RuneWinEvent){.kind = down ? RUNE_WIN_KEY_DOWN : RUNE_WIN_KEY_UP,
-                          .value = vk, .scan = scan | (extended << 8), .mods = modifiers(),
+                          .value = vk, .scan = scan | (extended << 8), .mods = mods,
+                          .system_key = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP,
                           .layout_char = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout),
-                          .shortcut_char = down ? shortcut_character(vk, scan, layout) : 0,
+                          .shortcut_char = shortcut,
                           .repeated = down && (((uintptr_t)lp >> 30) & 1)});
         ask_redraw(w);
         if (taken) {
@@ -687,25 +1197,61 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (taken || msg == WM_CHAR) return 0;
         break;
     }
-    case WM_IME_COMPOSITION: {
-        HIMC imc = ImmGetContext(hwnd);
-        if (!imc) break;
-        int taken = 0;
-        if (lp & GCS_RESULTSTR) taken |= ime_text(w, imc, GCS_RESULTSTR);
-        if (lp & GCS_COMPSTR) taken |= ime_text(w, imc, GCS_COMPSTR);
-        ImmReleaseContext(hwnd, imc);
-        ask_redraw(w);
-        if (taken) return 0;
-        break;
-    }
-    case WM_IME_ENDCOMPOSITION:
-        w->ime_caret_valid = 0;
-        if (w->composing) {
-            emit(w, (RuneWinEvent){.kind = RUNE_WIN_IME_PREEDIT});
-            w->composing = 0;
+    case WM_INPUTLANGCHANGE:
+        w->ime.layout = NULL;
+        if (!w->ime.hasArea) {
+            HKL layout = (HKL)lp;
+            if (layout_requires_ime(layout)) {
+                if (ImmAssociateContextEx(hwnd, NULL, IACE_CHILDREN)) w->ime.associated = FALSE;
+                w->ime.detached = TRUE;
+            }
             ask_redraw(w);
         }
         break;
+    case WM_IME_SETCONTEXT:
+        // Candidate UI remains enabled while parked. Switching to an editable
+        // field may reuse the same association and never send this message again.
+        lp = (LPARAM)rune_ime_context_mask((uintptr_t)lp);
+        break;
+    case WM_IME_REQUEST: {
+        LRESULT answer;
+        if (rune_ime_request(&w->ime, hwnd, wp, lp, &answer)) return answer;
+        break;
+    }
+    case WM_IME_NOTIFY:
+        if (rune_ime_suppress(msg, (uint32_t)wp, w->ime.hasArea)) return 0;
+        if (!w->ime.changing) rune_ime_notify(&w->ime, hwnd, wp, lp);
+        break;
+    case WM_IME_STARTCOMPOSITION:
+        if (rune_ime_suppress(msg, (uint32_t)wp, w->ime.hasArea)) {
+            cancel_focused_composition(hwnd);
+            return 0;
+        }
+        if (w->ime.enabled && !w->ime.changing) {
+            w->ime.ended = FALSE;
+            w->ime.placed = FALSE;
+            if (emit(w, (RuneWinEvent){.kind = RUNE_WIN_IME_ENABLED})) ask_redraw(w);
+        }
+        break;
+    case WM_IME_COMPOSITION:
+        if (rune_ime_suppress(msg, (uint32_t)wp, w->ime.hasArea)) return 0;
+        if (w->ime.enabled) {
+            if (rune_ime_compose(&w->ime, hwnd, w, emit, lp)) ask_redraw(w);
+            return 0;
+        }
+        break;
+    case WM_IME_ENDCOMPOSITION: {
+        w->ime.lists = 0;
+        w->ime.placed = FALSE;
+        if (w->ime.changing || !w->ime.enabled) break;
+        // Hangul input can send its result after END. Collect the final
+        // result now and suppress a second commit until the next START.
+        BOOL redraw = w->ime.composing && rune_ime_compose(&w->ime, hwnd, w, emit, GCS_RESULTSTR);
+        w->ime.composing = FALSE;
+        w->ime.ended = TRUE;
+        if (emit(w, (RuneWinEvent){.kind = RUNE_WIN_IME_DISABLED}) || redraw) ask_redraw(w);
+        break;
+    }
     case WM_DROPFILES: {
         POINT p = {0};
         HDROP drop = (HDROP)wp;
@@ -726,6 +1272,12 @@ void *rune_win_gl_proc(const char *name) {
     return (void *)p;
 }
 
+const char *rune_win_current_gl_renderer(void) {
+    typedef const unsigned char *(WINAPI *RuneGLGetString)(unsigned int);
+    RuneGLGetString getString = (RuneGLGetString)rune_win_gl_proc("glGetString");
+    return getString ? (const char *)getString(0x1F01 /* GL_RENDERER */) : NULL;
+}
+
 static RuneWinWindow *create_window(const uint16_t *title, int32_t width, int32_t height,
                                     int32_t min_width, int32_t min_height, int32_t dark,
                                     char *error, int32_t error_capacity, int cpu_first) {
@@ -735,7 +1287,9 @@ static RuneWinWindow *create_window(const uint16_t *title, int32_t width, int32_
     DPI_AWARENESS_CONTEXT previous_dpi = NULL;
     if (!w) goto fail;
     w->cpu_first = cpu_first;
+    w->vsync_requested = 1;
     if (!taskbar_created) taskbar_created = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    if (!explorer_restarted) explorer_restarted = RegisterWindowMessageW(L"TaskbarCreated");
     w->min_width = min_width;
     w->min_height = min_height;
     previous_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -756,13 +1310,14 @@ static RuneWinWindow *create_window(const uint16_t *title, int32_t width, int32_
         failed = "CreateWindowExW";
         goto fail;
     }
+    w->settings = rune_win_follow_settings(w->hwnd);
     if (dpi_for(w->hwnd) != dpi) {
         rect = client_to_window(w->hwnd, width, height, dpi_for(w->hwnd));
         SetWindowPos(w->hwnd, NULL, 0, 0, rect.right-rect.left, rect.bottom-rect.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     w->cursor = LoadCursorW(NULL, IDC_ARROW);
-    w->ime_enabled = 1;
+    w->ime.enabled = w->ime.associated = TRUE;
     rune_win_dark_title(w, dark);
     DragAcceptFiles(w->hwnd, TRUE);
     rune_win_boot_end("native_window", start);
@@ -849,10 +1404,21 @@ int32_t rune_win_make_current(RuneWinWindow *w) {
         w->gpu_failed = 1;
         return 0;
     }
-    w->vsync = rune_wgl_vsync();
+    w->vsync = rune_wgl_swap_interval(w->vsync_requested) && w->vsync_requested;
     rune_wgl_worker_close(w->worker);
     w->worker = NULL;
     return 1;
+}
+
+int32_t rune_win_has_redraw(const RuneWinWindow *w) {
+    return w->redraw != redraw_idle && w->redraw != redraw_system;
+}
+
+// An out-of-frame timer must not overwrite the ordinary paint timer, which
+// can be waiting for a resize, slot, presentation or device recovery.
+void rune_win_rest_wake(RuneWinWindow *w, int32_t delay_ms) {
+    if (delay_ms < 0) KillTimer(w->hwnd, rest_wake_timer);
+    else SetTimer(w->hwnd, rest_wake_timer, (UINT)delay_ms, NULL);
 }
 
 void rune_win_rest_timer(RuneWinWindow *w, int32_t delay_ms) {
@@ -860,21 +1426,31 @@ void rune_win_rest_timer(RuneWinWindow *w, int32_t delay_ms) {
     else SetTimer(w->hwnd, rest_timer, (UINT)delay_ms, NULL);
 }
 
+void rune_win_presentation_timer(RuneWinWindow *w, int32_t delay_ms) {
+    if (delay_ms < 0) KillTimer(w->hwnd, presentation_timer);
+    else SetTimer(w->hwnd, presentation_timer, (UINT)delay_ms, NULL);
+}
+uint64_t rune_win_dxgi_epoch(RuneWinWindow *w) { return w->dxgi ? w->dxgi_epoch : 0; }
+int32_t rune_win_present_count(RuneWinWindow *w, uint32_t *count) {
+    return rune_dxgi_present_count(w->dxgi, count);
+}
+int32_t rune_win_frame_statistics(RuneWinWindow *w, RuneWinFrameStatistics *out) {
+    return rune_dxgi_stats(w->dxgi, out);
+}
+
 void rune_win_trim_gpu(RuneWinWindow *w, int32_t all) {
-    if (w->cpu_first && !w->handed) return;
+    if (w->context_released || (w->cpu_first && !w->handed)) return;
     HGLRC previous = rune_lazy_wglGetCurrentContext();
     HDC previous_dc = rune_lazy_wglGetCurrentDC();
     if (!rune_win_make_current(w)) {
-        if (w->cpu_first) { w->gpu_failed = 1; ask_redraw(w); }
-        else w->context_failed = 1;
+        context_activation_failed(w);
         return;
     }
     emit(w, (RuneWinEvent){.kind = RUNE_WIN_TRIM_GPU, .value = (uint32_t)all});
     if (previous != w->gl && !rune_lazy_wglMakeCurrent(previous_dc, previous)) {
         rune_lazy_wglMakeCurrent(NULL, NULL);
         if (painting_window) {
-            if (painting_window->cpu_first) painting_window->gpu_failed = 1;
-            else painting_window->context_failed = 1;
+            context_activation_failed(painting_window);
         }
     }
 }
@@ -883,37 +1459,76 @@ int32_t rune_win_running(RuneWinWindow *w) { return w->context_failed ? -1 : w->
 uint32_t rune_win_thread(void) { return GetCurrentThreadId(); }
 void rune_win_wake_thread(uint32_t thread) { PostThreadMessageW(thread, WM_NULL, 0, 0); }
 
+int32_t rune_win_window_mode(RuneWinWindow *w) {
+    return w && w->hwnd ? (w->fullscreen ? 1 : 0) | (IsZoomed(w->hwnd) ? 2 : 0) : 0;
+}
+
 void rune_win_toggle_fullscreen(RuneWinWindow *w) {
     HWND hwnd = w->hwnd;
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd));
     DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+    DWORD ex = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const DWORD edges = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE;
     UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    BOOL was_fullscreen = w->fullscreen;
     if (w->fullscreen) {
+        if (style & WS_VISIBLE) rune_lifecycle_hold_transition(hwnd, &w->lifecycle, FALSE);
         w->fullscreen = 0;
         SetWindowLongPtrW(hwnd, GWL_STYLE, w->windowed_style | (style & WS_VISIBLE));
-        SetWindowPos(hwnd, NULL, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & ~edges) | w->windowed_edges);
         WINDOWPLACEMENT placement = w->windowed_placement;
-        if (!(style & WS_VISIBLE)) placement.showCmd = SW_HIDE;
-        else if (placement.showCmd == SW_HIDE) placement.showCmd = SW_SHOWNOACTIVATE;
-        SetWindowPlacement(hwnd, &placement);
+        RECT r = w->windowed_rect;
+        // Change the frame and the bounds together. Let Windows choose a valid
+        // placement when the saved monitor has since been disconnected.
+        if (placement.showCmd != SW_SHOWMAXIMIZED && placement.showCmd != SW_SHOWMINIMIZED &&
+            r.right > r.left && r.bottom > r.top && MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) {
+            SetWindowPos(hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+        } else {
+            if (!(style & WS_VISIBLE)) {
+                if (placement.showCmd == SW_SHOWMAXIMIZED) w->maximize_on_show = 1;
+                placement.showCmd = SW_HIDE;
+            } else if (placement.showCmd == SW_HIDE) placement.showCmd = SW_SHOWNOACTIVATE;
+            rune_restore_placement(hwnd, &placement);
+            SetWindowPos(hwnd, NULL, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE);
+        }
     } else {
         MONITORINFO monitor = {.cbSize = sizeof(monitor)};
         w->windowed_placement.length = sizeof(WINDOWPLACEMENT);
-        if (GetWindowPlacement(hwnd, &w->windowed_placement) &&
+        if (GetWindowPlacement(hwnd, &w->windowed_placement) && GetWindowRect(hwnd, &w->windowed_rect) &&
             GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            if (style & WS_VISIBLE) rune_lifecycle_hold_transition(hwnd, &w->lifecycle, FALSE);
             w->windowed_style = style & ~(WS_MAXIMIZE | WS_MINIMIZE | WS_VISIBLE);
+            w->windowed_edges = ex & edges;
             w->fullscreen = 1;
             SetWindowLongPtrW(hwnd, GWL_STYLE, (style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) | WS_POPUP);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~edges);
             RECT *r = &monitor.rcMonitor;
             SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, flags);
         }
     }
     if (previous) SetThreadDpiAwarenessContext(previous);
+    refresh_taskbar(w);
+    if ((style & WS_VISIBLE) && was_fullscreen != w->fullscreen) ask_redraw(w);
+}
+
+static void restore_hidden_placement(RuneWinWindow *w) {
+    // Clearing WS_MAXIMIZE alone would leave a hidden maximized HWND
+    // with its monitor-sized bounds as its new restored frame.
+    if (!IsWindowVisible(w->hwnd) && IsZoomed(w->hwnd)) {
+        WINDOWPLACEMENT saved = {.length = sizeof(saved)};
+        if (GetWindowPlacement(w->hwnd, &saved) && !IsRectEmpty(&saved.rcNormalPosition)) {
+            saved.flags &= ~WPF_RESTORETOMAXIMIZED;
+            saved.showCmd = SW_HIDE;
+            SetWindowLongPtrW(w->hwnd, GWL_STYLE, GetWindowLongPtrW(w->hwnd, GWL_STYLE) & ~(LONG_PTR)WS_MAXIMIZE);
+            SetWindowPlacement(w->hwnd, &saved);
+        }
+    }
 }
 
 void rune_win_configure(RuneWinWindow *w, RuneWinOptions options) {
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
     if (w->fullscreen) rune_win_toggle_fullscreen(w);
+    restore_hidden_placement(w);
     RECT client, outer;
     GetClientRect(w->hwnd, &client);
     GetWindowRect(w->hwnd, &outer);
@@ -925,6 +1540,17 @@ void rune_win_configure(RuneWinWindow *w, RuneWinOptions options) {
     if (!options.minimizable) style &= ~WS_MINIMIZEBOX;
     SetWindowLongPtrW(w->hwnd, GWL_STYLE, style);
     if (!options.closable) EnableMenuItem(GetSystemMenu(w->hwnd, FALSE), SC_CLOSE, MF_GRAYED | MF_BYCOMMAND);
+    w->no_activate = options.no_activate;
+    w->skip_taskbar = options.skip_taskbar;
+    // Undo only the style bits owned by the previous configuration.
+    LONG_PTR current = GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE);
+    LONG_PTR base = (current & ~w->added_window_styles) | w->removed_window_styles;
+    LONG_PTR next = options.no_activate ? base | WS_EX_NOACTIVATE : base;
+    if (options.tool_window) next = (next | WS_EX_TOOLWINDOW) & ~(LONG_PTR)WS_EX_APPWINDOW;
+    w->added_window_styles = next & ~base;
+    w->removed_window_styles = base & ~next;
+    if (current != next) SetWindowLongPtrW(w->hwnd, GWL_EXSTYLE, next);
+    if (options.capture_exclusion) rune_win_overlay_exclude(w, options.capture_exclusion > 0);
     // Preserve the requested client dimensions in the restored window placement.
     AdjustWindowRectExForDpi(&client, style, GetMenu(w->hwnd) != NULL,
                              (DWORD)GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE), dpi_for(w->hwnd));
@@ -938,6 +1564,18 @@ void rune_win_configure(RuneWinWindow *w, RuneWinOptions options) {
     if (previous) SetThreadDpiAwarenessContext(previous);
 }
 
+// A hidden window defers the request until the first actual show. Replaying
+// it after the user restores the window would maximize it on every show.
+static void show_configured_window(RuneWinWindow *w, BOOL inactive) {
+    if (!w->fullscreen && (w->maximize_on_show || IsZoomed(w->hwnd))) {
+        w->maximize_on_show = 0;
+        rune_show_maximized(w->hwnd, !inactive);
+    } else if (w->fullscreen || !rune_restore_minimized(w->hwnd, !inactive)) {
+        ShowWindow(w->hwnd, inactive ? SW_SHOWNOACTIVATE : SW_SHOW);
+    }
+    refresh_taskbar(w);
+}
+
 void rune_win_start(RuneWinWindow *w, void *context, RuneWinDispatch dispatch, int32_t inactive, int32_t visible) {
     w->context = context;
     w->dispatch = dispatch;
@@ -947,23 +1585,11 @@ void rune_win_start(RuneWinWindow *w, void *context, RuneWinDispatch dispatch, i
     if (w->defer_startup_hooks && !SetTimer(w->hwnd, ready_timer, 1000, NULL))
         PostMessageW(w->hwnd, WM_TIMER, ready_timer, 0);
     resize_event(w);
-    if (visible) rune_lifecycle_hold(w->hwnd, &w->lifecycle, !inactive);
+    inactive = inactive || w->no_activate;
+    if (visible && w->fullscreen) rune_lifecycle_hold_transition(w->hwnd, &w->lifecycle, !inactive);
+    else if (visible) rune_lifecycle_hold(w->hwnd, &w->lifecycle, !inactive);
     position_event(w);
-    BOOL show_inactive = inactive || w->lifecycle.cloaked;
-    if (visible && w->maximize_on_show && show_inactive) {
-        WINDOWPLACEMENT p = {.length = sizeof(p)};
-        if (GetWindowPlacement(w->hwnd, &p)) {
-            p.flags = WPF_ASYNCWINDOWPLACEMENT;
-            p.showCmd = SW_SHOWMAXIMIZED;
-            // Preserve open-inactive process launches even when the app asks to maximize.
-            LONG_PTR ext = GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(w->hwnd, GWL_EXSTYLE, ext | WS_EX_NOACTIVATE);
-            SetWindowPlacement(w->hwnd, &p);
-            SetWindowLongPtrW(w->hwnd, GWL_EXSTYLE, ext);
-        }
-    } else if (visible) {
-        ShowWindow(w->hwnd, w->maximize_on_show ? SW_SHOWMAXIMIZED : show_inactive ? SW_SHOWNOACTIVATE : SW_SHOW);
-    }
+    if (visible) show_configured_window(w, inactive || w->lifecycle.cloaked);
     emit(w, (RuneWinEvent){.kind = RUNE_WIN_FOCUS, .value = GetFocus() == w->hwnd});
     UpdateWindow(w->hwnd);
 }
@@ -995,6 +1621,7 @@ static _Thread_local int32_t last_turn_timer;
 int32_t rune_win_turn_timer(void) { return last_turn_timer; }
 
 int32_t rune_win_pump_turn(int32_t idle_work_owed, int32_t *painted) {
+    drain_retired_popups();
     MSG msg;
     last_turn_timer = 0;
     if (painted) *painted = 0;
@@ -1039,9 +1666,10 @@ int32_t rune_win_run(RuneWinWindow *w, void *context, RuneWinDispatch dispatch, 
     return result < 0 || w->context_failed ? -1 : 0;
 }
 
-void rune_win_request_close(RuneWinWindow *w) { PostMessageW(w->hwnd, WM_CLOSE, 0, 0); }
+void rune_win_request_close(RuneWinWindow *w) { PostMessageW(w->hwnd, WM_CLOSE, 1, 0); }
 void rune_win_topmost(RuneWinWindow *w, int32_t on) {
     SetWindowPos(w->hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    refresh_taskbar(w);
 }
 void rune_win_center(RuneWinWindow *w) {
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
@@ -1055,15 +1683,30 @@ void rune_win_center(RuneWinWindow *w) {
     if (previous) SetThreadDpiAwarenessContext(previous);
 }
 void rune_win_flash(RuneWinWindow *w, int32_t on) {
-    if (on) {
+    rune_win_request_attention(w, on ? FLASHW_TRAY : FLASHW_STOP, on ? 2 : 0);
+}
+void rune_win_request_attention(RuneWinWindow *w, uint32_t flags, uint32_t count) {
+    if (!w || !w->hwnd) return;
+    if (flags != FLASHW_STOP) {
+        if (w->lifecycle.concealed || !IsWindowVisible(w->hwnd)) return;
         QUERY_USER_NOTIFICATION_STATE state;
         if (GetForegroundWindow() == w->hwnd || FAILED(SHQueryUserNotificationState(&state)) ||
             state != QUNS_ACCEPTS_NOTIFICATIONS) return;
     }
-    FLASHWINFO info = {sizeof(info), w->hwnd, on ? FLASHW_TRAY : FLASHW_STOP, on ? 2 : 0, 0};
+    FLASHWINFO info = {sizeof(info), w->hwnd, flags, count, 0};
     FlashWindowEx(&info);
 }
 void *rune_win_hwnd(RuneWinWindow *w) { return w->hwnd; }
+int32_t rune_win_drag_target_visible(RuneWinWindow *w) {
+    return w && w->hwnd && !w->lifecycle.concealed && !w->click_through && !w->opacity_zero &&
+           IsWindowVisible(w->hwnd) && !IsIconic(w->hwnd);
+}
+uint64_t rune_win_drag_top_window_at(int32_t x, int32_t y) {
+    POINT point = {x, y};
+    HWND child = WindowFromPoint(point);
+    HWND root = child ? GetAncestor(child, GA_ROOT) : NULL;
+    return (uint64_t)(uintptr_t)(root ? root : child);
+}
 int32_t rune_win_refresh_hz(RuneWinWindow *w) {
     const ULONGLONG now = GetTickCount64();
     if (now < w->refresh_expires) return w->refresh_hz;
@@ -1085,25 +1728,92 @@ void rune_win_exit(RuneWinWindow *w) {
     PostMessageW(w->hwnd, WM_NULL, 0, 0);
 }
 int32_t rune_win_present_paced(RuneWinWindow *w) {
-    return (!w->cpu_first || w->handed) && (w->dxgi != NULL || w->vsync);
+    return (!w->cpu_first || w->handed) && (w->dxgi ? w->vsync_requested : w->vsync);
 }
 
-static void first_presentation(RuneWinWindow *w) {
+void rune_win_set_vsync(RuneWinWindow *w, int32_t enabled) {
+    w->vsync_requested = enabled != 0;
+    if (w->gl && wglGetCurrentContext() == w->gl && rune_wgl_swap_interval(w->vsync_requested)) {
+        w->vsync = w->vsync_requested;
+    }
+}
+
+void rune_win_set_surface_limit(RuneWinWindow *w, uint32_t limit) {
+    if (w) w->lifecycle.max_surface_dimension = limit;
+}
+
+void rune_win_set_menu_query(RuneWinWindow *w, RuneWinMenuQueryScope query) {
+    if (w) w->menu_query = query;
+}
+
+static void finish_presentation(RuneWinWindow *w, int width, int height) {
     if (w->painting_input_generation == w->input_generation) clear_input_frame(w);
-    if (w->lifecycle.presented) return;
+    BOOL first = !w->lifecycle.presented;
+    rune_lifecycle_presented(w->hwnd, &w->lifecycle, width, height);
+    if (!first) return;
     if (w->defer_startup_hooks) KillTimer(w->hwnd, ready_timer);
-    rune_lifecycle_presented(w->hwnd, &w->lifecycle);
     if (!w->defer_startup_hooks) rune_lifecycle_install_session_lock(w->hwnd, &w->lifecycle);
+}
+
+int32_t rune_win_cpu_paint_owed(RuneWinWindow *w) {
+    return w && tracks_cpu_paint(w) && (w->paint_wake.exposed || w->dib.retry_full);
+}
+
+int32_t rune_win_cpu_pace(RuneWinWindow *w, int32_t delay_us) {
+    if (!w) return 0;
+    if (delay_us <= 0 || !tracks_cpu_paint(w)) {
+        rune_cpu_pace_disarm(&w->cpu_pace);
+        return 0;
+    }
+    return rune_cpu_pace_arm(&w->cpu_pace, w->hwnd, delay_us);
+}
+
+int32_t rune_win_cpu_uncovered(RuneWinWindow *w) {
+    return w && w->hwnd && tracks_cpu_paint(w) &&
+        rune_dib_window_uncovered(IsWindowVisible(w->hwnd), IsIconic(w->hwnd),
+                                  w->lifecycle.concealed, w->lifecycle.cloaked);
+}
+
+int32_t rune_win_cpu_submit(RuneWinWindow *w, const uint8_t *pixels, size_t length,
+                            int32_t width, int32_t height, int32_t stride_bytes,
+                            const int32_t *damage, int32_t count, int32_t full,
+                            const int32_t *scroll, const int32_t *uploads, int32_t upload_count,
+                            int32_t allow_async) {
+    if (!w || !tracks_cpu_paint(w) || !IsWindowVisible(w->hwnd) || IsIconic(w->hwnd)) return 0;
+    BOOL region = GetUpdateRect(w->hwnd, NULL, FALSE);
+    BOOL scoped = !w->paint_wake.depth;
+    if (scoped) rune_paint_step(&w->paint_wake, RunePaintBeginScoped, region);
+    UINT dpi = dpi_for(w->hwnd);
+    rune_win_dib_collect(&w->dib);
+    RuneBlitDecision decision = rune_dib_decide(rune_paint_owed(&w->paint_wake, region),
+        full || width != w->dib.width || height != w->dib.height, dpi != w->dib_dpi,
+        !w->dib.pixels || w->dib.retry_full, count > 0);
+    uint64_t generation = w->dib.generation;
+    int32_t result = rune_win_dib_submit(&w->dib, w->hwnd, pixels, length, width, height, stride_bytes,
+        damage, count, decision == RuneBlitAll, scroll, uploads, upload_count,
+        allow_async && !w->in_size_move && decision == RuneBlitDirty);
+    if (result > 0 && generation == w->dib.generation) {
+        result = 3;
+    } else if (result > 0) {
+        w->dib_dpi = dpi;
+        if (decision == RuneBlitAll) rune_paint_step(&w->paint_wake, RunePaintAcknowledge, 0);
+        finish_presentation(w, width, height);
+    } else if (result < 0) {
+        // Keep the previous picture visible and repair synchronously on the
+        // next paint, even if the CPU painter reports no additional damage.
+        ask_redraw(w);
+    }
+    if (scoped) finish_internal_paint(w);
+    return result;
 }
 
 int32_t rune_win_cpu_present(RuneWinWindow *w, const uint8_t *pixels, int32_t width,
                              int32_t height, int32_t stride_bytes, const int32_t *rects,
                              int32_t count, int32_t full) {
-    if (!w || !w->cpu_first || w->handed || !IsWindowVisible(w->hwnd) || IsIconic(w->hwnd)) return 0;
-    if (!rune_win_dib_present(&w->dib, w->hwnd, pixels, width, height, stride_bytes, rects, count, full))
-        return 0;
-    first_presentation(w);
-    return 1;
+    size_t length = height > 0 && stride_bytes > 0 && (uint64_t)height * stride_bytes <= SIZE_MAX ?
+        (size_t)height * stride_bytes : 0;
+    return rune_win_cpu_submit(w, pixels, length, width, height, stride_bytes, rects, count,
+                               full, NULL, rects, count, 0) > 0;
 }
 
 static int prepare_wgl_visual(RuneWinWindow *w) {
@@ -1132,39 +1842,136 @@ static int prepare_wgl_visual(RuneWinWindow *w) {
     return 1;
 }
 
+const char *rune_win_whole_frames_reason(RuneWinWindow *w) {
+    return w ? rune_dxgi_whole_frames_reason(w->dxgi) : NULL;
+}
+
+RuneWinSurfaceCheck rune_win_check_surface(RuneWinWindow *w) {
+    RuneWinSurfaceCheck check = {0};
+    RECT client;
+    if (!w || !w->hwnd || !GetClientRect(w->hwnd, &client)) return check;
+    check.width = (uint32_t)max(0, client.right);
+    check.height = (uint32_t)max(0, client.bottom);
+    check.minimized = IsIconic(w->hwnd);
+    check.visual = rune_dxgi_uses_visual(w->dxgi);
+    check.transparent = w->transparent || w->video_transparent;
+    check.topmost = w->dxgi_topmost;
+    check.desired_topmost = w->transparent && w->composition_topmost;
+    check.generation = w->dxgi_epoch;
+    check.warp = rune_dxgi_is_warp(w->dxgi);
+    // This probe must leave a healthy composition target and its identity
+    // intact, including during a resize drag when another chain is active.
+    check.handover_valid = !w->replace_visual && !w->gpu_failed &&
+        (w->dxgi ? rune_dxgi_valid(w->dxgi) : !w->handed || IsWindow(w->gl_child));
+    return check;
+}
+
+void rune_win_direct_warp_hwnd(RuneWinWindow *w, int32_t direct) {
+    if (w && w->cpu_first && !w->handed) w->direct_warp_hwnd = direct != 0;
+}
+
+void rune_win_invalidate_visual(RuneWinWindow *w, int32_t prefer_hwnd) {
+    if (!w) return;
+    w->replace_visual = 1;
+    if (!w->rebinding_visual) w->prefer_hwnd = prefer_hwnd;
+    w->rebinding_visual = 1;
+}
+
+int32_t rune_win_rebinding_visual(RuneWinWindow *w) {
+    return w && w->rebinding_visual;
+}
+
 int32_t rune_win_take_frame_slot(RuneWinWindow *w) {
+    return rune_win_take_frame_slot_configuring(w, NULL);
+}
+
+int32_t rune_win_take_frame_slot_configuring(RuneWinWindow *w, int32_t *configuration) {
+    if (configuration) *configuration = S_FALSE;
+    if (w->pending_context_loss) return -1;
+    // The final CPU frame must be visible before any GPU visual can cover
+    // it. WGL may also allocate its cover directly from the retained DIB.
+    if (tracks_cpu_paint(w)) rune_win_dib_drain(&w->dib);
     int layered = (GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
     if (w->cpu_first && (!w->gl || w->gpu_failed)) return -1;
-    if (w->dxgi && !w->cpu_first && (layered || w->overlay)) {
-        // Click-through and overlay can be enabled after an ordinary window has presented.
+    const int alpha = w->transparent || w->video_transparent;
+    const int topmost = w->transparent && w->composition_topmost;
+    // Wait for acquisition with the WGL context current to retire the
+    // interop resources. A WTS callback can arrive during another draw.
+    if (w->replace_visual) {
+        w->replace_visual = 0;
+        if (w->dxgi) rune_dxgi_close(w->dxgi, 1);
+        w->dxgi = NULL;
+        w->checked_dxgi = 0;
+    }
+    if (w->dxgi && ((alpha || rune_dxgi_video_vrr_guard(w->dxgi)) != w->dxgi_transparent ||
+                    topmost != w->dxgi_topmost || layered || w->overlay)) {
+        // The alpha mode of a composition swap chain is immutable. Retire its
+        // latency wait and shared GL resources only with this context current.
         rune_dxgi_close(w->dxgi, 1);
         w->dxgi = NULL;
         w->checked_dxgi = 0;
     }
     if (!w->checked_dxgi && !w->overlay && !layered) {
         w->checked_dxgi = 1;
-        w->dxgi = w->cpu_first ? rune_dxgi_open_cpu(w->hwnd, WM_APP + 0x7b5)
-                               : rune_dxgi_open(w->hwnd, WM_APP + 0x7b5);
+        w->dxgi_transparent = alpha;
+        w->dxgi_topmost = topmost;
+        // Open a switchable visual on systems with DWMWA_SYSTEMBACKDROP_TYPE.
+        // An ordinary opaque GPU window can fall back to the HWND swap chain.
+        if (w->rebinding_visual && w->prefer_hwnd && !alpha)
+            w->dxgi = rune_dxgi_open(w->hwnd, WM_APP + 0x7b5);
+        else if (w->cpu_first && w->direct_warp_hwnd && !alpha && !w->rebinding_visual)
+            w->dxgi = rune_dxgi_open_warp_handover(w->hwnd, WM_APP + 0x7b5);
+        else if (w->cpu_first || alpha || rune_win_os_build() >= 22621)
+            w->dxgi = rune_dxgi_open_visual(w->hwnd, WM_APP + 0x7b5, w->cpu_first, alpha,
+                                            w->transparent && w->composition_topmost);
+        if (!w->dxgi && w->video_transparent && !w->transparent) {
+            // An optional video promotion must never cost the window its working GPU surface.
+            w->video_transparent = 0;
+            w->dxgi_transparent = 0;
+            w->dxgi = rune_dxgi_open_visual(w->hwnd, WM_APP + 0x7b5, w->cpu_first, 0, 0);
+        }
+        if (rune_dxgi_video_vrr_guard(w->dxgi)) w->dxgi_transparent = 1;
+        if (!w->dxgi && !w->cpu_first && !w->transparent)
+            w->dxgi = rune_dxgi_open(w->hwnd, WM_APP + 0x7b5);
+        if (w->dxgi && ++w->dxgi_epoch == 0) ++w->dxgi_epoch;
     }
+    if (w->rebinding_visual && !w->dxgi) return -1;
     if (w->dxgi) {
-        int ready = rune_dxgi_prepare(w->dxgi);
+        int ready = rune_dxgi_prepare(w->dxgi, configuration);
+        w->slot_timer = ready == 0 && w->painting_timer && !w->input_frame_pending &&
+                        w->redraw != redraw_again && !w->in_size_move;
         if (ready >= 0) return ready;
+        if (w->rebinding_visual) return -1;
         if (w->cpu_first) { w->gpu_failed = 1; return -1; }
         rune_dxgi_close(w->dxgi, 1);
         w->dxgi = NULL;
     }
-    if (!w->cpu_first || w->handed) return 1;
+    if (!w->cpu_first) return 1;
+    // A handed-over window may switch from a DXGI visual to WGL when
+    // layering is requested or a replacement visual cannot be created.
+    if (w->handed && w->gl_child && IsWindowVisible(w->gl_child)) return 1;
     int ready = prepare_wgl_visual(w);
     if (ready < 0) w->gpu_failed = 1;
     return ready;
 }
 
+int32_t rune_win_copy_buffers(RuneWinWindow *w, int width, int height) {
+    return w && w->dxgi ? rune_dxgi_copy_buffers(w->dxgi, width, height) : 0;
+}
+
 int32_t rune_win_swap_damage(RuneWinWindow *w, int width, int height, const int32_t *rects, int count) {
+    return rune_win_swap_damage_copy(w, width, height, rects, count, NULL, 0);
+}
+
+int32_t rune_win_swap_damage_copy(RuneWinWindow *w, int width, int height, const int32_t *rects, int count,
+                                  const int32_t *copies, int copy_count) {
+    if (w->pending_context_loss) return 0;
     if (w->cpu_first && (!w->gl || w->gpu_failed)) return 0;
     int presented = 0;
     if (w->dxgi) {
-        presented = rune_dxgi_present(w->dxgi, width, height, rects, count);
+        presented = rune_dxgi_present_copy(w->dxgi, width, height, rects, count, w->vsync_requested, copies, copy_count);
         if (!presented) {
+            if (w->rebinding_visual) return 0;
             if (w->cpu_first) { w->gpu_failed = 1; return 0; }
             rune_dxgi_close(w->dxgi, 1);
             w->dxgi = NULL;
@@ -1185,17 +1992,26 @@ int32_t rune_win_swap_damage(RuneWinWindow *w, int width, int height, const int3
             w->cover = NULL;
         }
     }
+    w->rebinding_visual = w->prefer_hwnd = 0;
+    if (w->cpu_first && w->dxgi && w->gl_child && IsWindowVisible(w->gl_child))
+        ShowWindow(w->gl_child, SW_HIDE);
     if (w->cpu_first && !w->handed) {
         w->handed = 1;
+        rune_paint_step(&w->paint_wake, RunePaintDrop, 0);
+        rune_paint_step(&w->paint_wake, RunePaintAcknowledge, 0);
         rune_win_dib_dispose(&w->dib);
     }
-    first_presentation(w);
+    finish_presentation(w, width, height);
     return 1;
 }
 void rune_win_defer_startup_hooks(RuneWinWindow *w) { w->defer_startup_hooks = 1; }
 
+int32_t rune_win_session_lock_result(RuneWinWindow *w) {
+    return w ? rune_lifecycle_install_session_lock(w->hwnd, &w->lifecycle) : -2;
+}
+
 void rune_win_install_session_lock(RuneWinWindow *w) {
-    rune_lifecycle_install_session_lock(w->hwnd, &w->lifecycle);
+    (void)rune_win_session_lock_result(w);
 }
 
 int32_t rune_win_swap(RuneWinWindow *w) { return rune_win_swap_damage(w, 0, 0, NULL, -1); }
@@ -1222,54 +2038,228 @@ void rune_win_overlay_restore(RuneOverlayGLBinding previous) {
     if (!rune_lazy_wglMakeCurrent(previous.dc, previous.gl)) {
         rune_lazy_wglMakeCurrent(NULL, NULL);
         if (painting_window) {
-            if (painting_window->cpu_first) painting_window->gpu_failed = 1;
-            else painting_window->context_failed = 1;
+            context_activation_failed(painting_window);
         }
     }
 }
+
+void rune_win_panel_save_context(RuneOverlayGLBinding *previous) {
+    previous->dc = rune_lazy_wglGetCurrentDC();
+    previous->gl = rune_lazy_wglGetCurrentContext();
+}
+
+void rune_win_panel_ime_caret(RuneWinWindow *w, RuneWinWindow *root, int32_t x, int32_t y) {
+    if (!w || !root || !w->hwnd || !root->hwnd) return;
+    POINT point = {x, y};
+    MapWindowPoints(w->hwnd, root->hwnd, &point, 1);
+    rune_win_ime_caret(root, point.x, point.y);
+}
+
+int rune_win_panel_origin(RuneWinWindow *owner, int32_t *x, int32_t *y, uint32_t *dpi) {
+    HWND hwnd = owner ? owner->hwnd : NULL;
+    if (!hwnd || GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId() ||
+        !IsWindowVisible(hwnd) || IsIconic(hwnd)) return 0;
+    POINT point = {0};
+    if (!ClientToScreen(hwnd, &point)) return 0;
+    *x = point.x;
+    *y = point.y;
+    *dpi = dpi_for(hwnd);
+    return 1;
+}
+
+int rune_win_panel_work_area(int32_t x, int32_t y, RuneWinPopupWorkArea *area) {
+    HMONITOR monitor = MonitorFromPoint((POINT){x, y}, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {.cbSize = sizeof(info)};
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return 0;
+    RECT rect = info.rcWork;
+    if (IsRectEmpty(&rect)) rect = info.rcMonitor;
+    *area = (RuneWinPopupWorkArea){rect.left, rect.top, rect.right, rect.bottom};
+    return !IsRectEmpty(&rect);
+}
+
+int rune_win_panel_setup(RuneWinWindow *w, RuneWinWindow *owner, int passive) {
+    if (!w || !owner || !owner->hwnd || !w->hwnd || owner == w) return 0;
+    rune_win_configure(w, (RuneWinOptions){.borderless = 1});
+    if (!rune_win_overlay_setup(w, 0)) return 0;
+    SetLastError(0);
+    if (!SetWindowLongPtrW(w->hwnd, GWLP_HWNDPARENT, (LONG_PTR)owner->hwnd) && GetLastError()) return 0;
+    w->popup = 1;
+    if (passive && !rune_win_click_through(w, 1)) return 0;
+    // Keep a square RGBA surface for custom Rune corners and shadows on Windows 11.
+    DWORD corner = 1;  // DWMWCP_DONOTROUND
+    COLORREF border = 0xfffffffe; // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(w->hwnd, 33, &corner, sizeof(corner));
+    DwmSetWindowAttribute(w->hwnd, 34, &border, sizeof(border));
+    return 1;
+}
+
+int rune_win_panel_place(RuneWinWindow *w, int32_t x, int32_t y, int32_t width, int32_t height, int reveal) {
+    if (!w || !w->hwnd || width <= 0 || height <= 0) return 0;
+    DPI_AWARENESS_CONTEXT old = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
+    UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | (reveal ? SWP_SHOWWINDOW : SWP_NOZORDER);
+    BOOL ok = SetWindowPos(w->hwnd, HWND_TOP, x, y, width, height, flags);
+    if (old) SetThreadDpiAwarenessContext(old);
+    return !!ok;
+}
+
+void rune_win_panel_close(RuneWinWindow *w) {
+    if (!w) return;
+    w->dispatch = NULL;
+    w->context = NULL;
+    w->running = 0;
+    if (w->hwnd) {
+        rune_win_overlay_release_pointer(w);
+        ShowWindow(w->hwnd, SW_HIDE);
+    }
+    if (!dispatch_depth) { rune_win_destroy(w); return; }
+    w->retired_next = retired_popups;
+    retired_popups = w;
+    PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
+}
 void rune_win_overlay_place(RuneWinWindow *w, int32_t x, int32_t y, int32_t width, int32_t height) {
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
-    SetWindowPos(w->hwnd, NULL, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(w->hwnd, NULL, x, y, width > 0 ? width : 1, height > 0 ? height : 1,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
     if (previous) SetThreadDpiAwarenessContext(previous);
 }
-static int apply_overlay_styles(HWND hwnd, int can_take_keys) {
+static int apply_overlay_styles(RuneWinWindow *w, int can_take_keys) {
+    HWND hwnd = w->hwnd;
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     LONG_PTR no_activate = can_take_keys ? 0 : WS_EX_NOACTIVATE;
-    LONG_PTR next = (style & ~(WS_EX_APPWINDOW | WS_EX_NOACTIVATE))
-        | WS_EX_LAYERED | WS_EX_TOOLWINDOW | no_activate;
+    LONG_PTR layered = w->cpu_first || !w->overlay_omit_layered ? WS_EX_LAYERED : 0;
+    LONG_PTR next = (style & ~(WS_EX_APPWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED))
+        | layered | WS_EX_TOOLWINDOW | no_activate;
     SetLastError(0);
     if (next != style && !SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next) && GetLastError()) return 0;
     return 1;
 }
-int rune_win_overlay_setup(RuneWinWindow *w, int can_take_keys) {
+uint32_t rune_win_os_build(void) {
+    uint32_t build = 0;
+    return rune_procwatch_windows_version(NULL, NULL, &build) ? build : 0;
+}
+
+void rune_win_composition_topmost(RuneWinWindow *w, int enabled) {
+    if (w && !w->checked_dxgi) w->composition_topmost = enabled != 0;
+}
+
+int32_t rune_win_material_available(RuneWinWindow *w) {
+    // The first DXGI frame may still be over the CPU handover. Checking
+    // the prepared visual directly lets that first frame use Acrylic.
+    return w && w->hwnd && w->transparent && !w->composition_topmost && !w->overlay &&
+           !w->gpu_failed && w->dxgi_transparent && rune_dxgi_hardware_visual(w->dxgi);
+}
+
+int32_t rune_win_material_saver(RuneWinWindow *w) {
+    if (!w || !w->hwnd) return 0;
+    if (!w->material_power_started) {
+        w->material_power_started = 1;
+        w->material_power[0] = RegisterPowerSettingNotification(w->hwnd, &rune_battery_saving, DEVICE_NOTIFY_WINDOW_HANDLE);
+        w->material_power[1] = RegisterPowerSettingNotification(w->hwnd, &rune_energy_saving, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
+    return w->material_savers != 0;
+}
+
+int32_t rune_win_material_topmost(RuneWinWindow *w, int32_t topmost) {
+    if (!w || (topmost && !rune_win_material_available(w))) return E_NOINTERFACE;
+    return rune_dxgi_set_topmost(w->dxgi, topmost);
+}
+
+int32_t rune_win_backdrop_surface(RuneWinWindow *w) {
+    if (!w || !w->hwnd || w->gpu_failed || w->overlay ||
+        (GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE) & WS_EX_LAYERED)) return 0;
+    if (!w->checked_dxgi || (w->cpu_first && !w->handed)) return 1;
+    if (!rune_dxgi_hardware_visual(w->dxgi)) return 0;
+    return w->dxgi_transparent ? 3 : 2;
+}
+
+RuneWinVideoTree rune_win_video_tree(RuneWinWindow *w) {
+    if (!w || rune_win_backdrop_surface(w) != 3) return (RuneWinVideoTree){0};
+    return rune_dxgi_video_tree(w->dxgi);
+}
+
+int32_t rune_win_video_alpha_held(RuneWinWindow *w) {
+    return w && (w->transparent || rune_dxgi_video_vrr_guard(w->dxgi));
+}
+
+int32_t rune_win_video_alpha(RuneWinWindow *w, int32_t premultiplied) {
+    if (!w || rune_win_backdrop_surface(w) < 2 || rune_win_video_alpha_held(w)) return 0;
+    w->video_transparent = premultiplied != 0;
+    return 1;
+}
+
+int32_t rune_win_set_composition_attribute(void *hwnd, uint32_t which, int32_t value) {
+    if (!hwnd || (which != 2 && which != 20 && which != 38)) return (int32_t)E_INVALIDARG;
+    return (int32_t)DwmSetWindowAttribute((HWND)hwnd, which, &value, sizeof(value));
+}
+
+// WGL windows already have an RGBA backbuffer. Switch the composition
+// policy without replacing the HWND or the caller's GL context.
+int rune_win_surface_transparent(RuneWinWindow *w, int transparent) {
+    if (!w || !w->hwnd) return 0;
+    DWM_BLURBEHIND blur = {.dwFlags = DWM_BB_ENABLE, .fEnable = transparent != 0};
+    if (transparent) {
+        blur.hRgnBlur = CreateRectRgn(0, 0, -1, -1);
+        if (!blur.hRgnBlur) return 0;
+        blur.dwFlags |= DWM_BB_BLURREGION;
+    }
+    HRESULT result = DwmEnableBlurBehindWindow(w->hwnd, &blur);
+    if (blur.hRgnBlur) DeleteObject(blur.hRgnBlur);
+    if (SUCCEEDED(result)) {
+        w->transparent = transparent != 0;
+        if (!w->dxgi && w->dxgi_transparent != w->transparent) w->checked_dxgi = 0;
+    }
+    return SUCCEEDED(result);
+}
+
+int rune_win_overlay_setup_mode(RuneWinWindow *w, int can_take_keys, int omit_layered) {
+    if (!w || !w->hwnd) return 0;
+    w->overlay_omit_layered = omit_layered != 0;
     HWND hwnd = w->hwnd;
-    if (!apply_overlay_styles(hwnd, can_take_keys)) return 0;
-    if (!SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) return 0;
-    // Give DWM the RGBA backbuffer, including the transparent pixels around the UI.
-    HRGN region = CreateRectRgn(0, 0, -1, -1);
-    if (!region) return 0;
-    DWM_BLURBEHIND blur = {.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION, .fEnable = TRUE, .hRgnBlur = region};
-    HRESULT result = DwmEnableBlurBehindWindow(hwnd, &blur);
-    DeleteObject(region);
-    if (FAILED(result)) return 0;
+    if (!apply_overlay_styles(w, can_take_keys)) return 0;
+    // SetLayeredWindowAttributes disables UpdateLayeredWindowIndirect until
+    // WS_EX_LAYERED is toggled. CPU overlays use the latter for every frame.
+    if (!w->cpu_first) {
+        if (!w->overlay_omit_layered && !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) return 0;
+        if (!rune_win_surface_transparent(w, 1)) return 0;
+    }
     w->overlay = 1;
     w->overlay_keys = can_take_keys != 0;
     SetPropW(hwnd, L"RuneOverlayWindow", (HANDLE)1);
     return 1;
 }
+int rune_win_overlay_setup(RuneWinWindow *w, int can_take_keys) {
+    return rune_win_overlay_setup_mode(w, can_take_keys, 0);
+}
+int32_t rune_win_overlay_layered(RuneWinWindow *w, const uint8_t *pixels,
+                                 int32_t width, int32_t height, int32_t stride_bytes,
+                                 int32_t x, int32_t y, uint8_t alpha, const int32_t *dirty) {
+    if (!w || !w->hwnd || !w->overlay || !w->cpu_first) return 0;
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
+    int32_t copied = rune_win_dib_layered(&w->dib, w->hwnd, pixels, width, height, stride_bytes, x, y, alpha, dirty);
+    if (previous) SetThreadDpiAwarenessContext(previous);
+    return copied;
+}
+void rune_win_overlay_discard(RuneWinWindow *w) {
+    if (w && w->overlay && w->cpu_first) rune_win_dib_dispose(&w->dib);
+}
+int rune_win_overlay_promote(RuneWinWindow *w) {
+    if (!w || !w->hwnd || !w->cpu_first || !w->overlay || w->gl) return 0;
+    rune_win_overlay_discard(w);
+    w->dc = GetDC(w->hwnd);
+    if (!w->dc || rune_wgl_configure(w->dc, &w->gl, &w->vsync)) return 0;
+    w->cpu_first = 0;
+    return rune_win_overlay_setup_mode(w, w->overlay_keys, w->overlay_omit_layered);
+}
 int rune_win_overlay_set_keys(RuneWinWindow *w, int can_take_keys) {
     if (!w || !w->hwnd || !w->overlay) return 0;
     w->overlay_keys = can_take_keys != 0;
-    return apply_overlay_styles(w->hwnd, w->overlay_keys);
+    return apply_overlay_styles(w, w->overlay_keys);
 }
 int rune_win_overlay_request_keys(RuneWinWindow *w) {
     if (!w || !w->hwnd || !w->overlay || !w->overlay_keys || !IsWindowVisible(w->hwnd)) return 0;
     if (!AllowSetForegroundWindow(GetCurrentProcessId())) return 0;
     SetForegroundWindow(w->hwnd);
     return 1;
-}
-int rune_win_is_overlay_hwnd(void *hwnd) {
-    return hwnd && GetPropW((HWND)hwnd, L"RuneOverlayWindow") != NULL;
 }
 int rune_win_overlay_work_area(int32_t x, int32_t y, int32_t *top, int32_t *bottom) {
     POINT p = {x,y};
@@ -1279,7 +2269,9 @@ int rune_win_overlay_work_area(int32_t x, int32_t y, int32_t *top, int32_t *bott
     return 1;
 }
 int rune_win_overlay_exclude(RuneWinWindow *w, int on) { return SetWindowDisplayAffinity(w->hwnd, on ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE); }
-void rune_win_overlay_alpha(RuneWinWindow *w, uint8_t alpha) { SetLayeredWindowAttributes(w->hwnd, 0, alpha, LWA_ALPHA); }
+void rune_win_overlay_alpha(RuneWinWindow *w, uint8_t alpha) {
+    if (!w->cpu_first && !w->overlay_omit_layered) SetLayeredWindowAttributes(w->hwnd, 0, alpha, LWA_ALPHA);
+}
 void rune_win_overlay_raise(RuneWinWindow *w) { SetWindowPos(w->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
 void rune_win_overlay_due(RuneWinWindow *w, uint32_t after_ms) {
     KillTimer(w->hwnd, overlay_timer);
@@ -1290,28 +2282,117 @@ void rune_win_dark_title(RuneWinWindow *w, int32_t dark) {
     BOOL dark_value = dark != 0;
     DwmSetWindowAttribute(w->hwnd, 20, &dark_value, sizeof(dark_value));
 }
+void rune_win_set_app_icon(RuneWinWindow *w, uint16_t resource, const uint8_t *small, const uint8_t *big) {
+    if (!w || !w->hwnd) return;
+    HICON next[2] = {NULL, NULL};
+    if (small && big) {
+        next[0] = rune_win_icon_rgba(small, 32, 32);
+        next[1] = rune_win_icon_rgba(big, 256, 256);
+    } else if (resource) {
+        HINSTANCE instance = GetModuleHandleW(NULL);
+        next[0] = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(resource), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+        next[1] = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(resource), IMAGE_ICON, 128, 128, LR_DEFAULTCOLOR);
+    }
+    HICON *owned[] = {&w->small_icon, &w->big_icon};
+    for (int i = 0; i < 2; ++i) {
+        if (!next[i]) continue;
+        SendMessageW(w->hwnd, WM_SETICON, i ? ICON_BIG : ICON_SMALL, (LPARAM)next[i]);
+        if (*owned[i]) DestroyIcon(*owned[i]);
+        *owned[i] = next[i];
+    }
+}
+
 void rune_win_set_title(RuneWinWindow *w, const uint16_t *title) { SetWindowTextW(w->hwnd, (const wchar_t *)title); }
 void rune_win_show(RuneWinWindow *w, int32_t show) {
-    if (show && !w->overlay && !IsWindowVisible(w->hwnd)) rune_lifecycle_hold(w->hwnd, &w->lifecycle, FALSE);
-    ShowWindow(w->hwnd, show ? SW_SHOWNOACTIVATE : SW_HIDE);
-    if (!show) rune_lifecycle_lift(w->hwnd, &w->lifecycle, FALSE);
+    if (show) {
+        if (IsWindowVisible(w->hwnd) && !IsIconic(w->hwnd)) return;
+        if (!w->overlay && w->fullscreen && !w->lifecycle.presented)
+            rune_lifecycle_hold_transition(w->hwnd, &w->lifecycle, FALSE);
+        else if (!w->overlay) rune_lifecycle_hold(w->hwnd, &w->lifecycle, FALSE);
+        show_configured_window(w, TRUE);
+    } else {
+        ShowWindow(w->hwnd, SW_HIDE);
+        rune_lifecycle_lift(w->hwnd, &w->lifecycle, FALSE);
+        if (w->lifecycle.concealed) rune_win_set_concealed(w, FALSE);
+    }
 }
 void rune_win_minimize(RuneWinWindow *w) {
     DWORD style = w->fullscreen ? w->windowed_style : (DWORD)GetWindowLongPtrW(w->hwnd, GWL_STYLE);
-    if (IsWindowVisible(w->hwnd) && !IsIconic(w->hwnd) && !(style & WS_POPUP) && (style & WS_MINIMIZEBOX))
-        ShowWindow(w->hwnd, SW_MINIMIZE);
+    // The Swift host checks the configured button and resize policy.
+    // A borderless WS_POPUP has no native caption style to test.
+    if (IsWindowVisible(w->hwnd) && !IsIconic(w->hwnd) && !w->click_through && !w->overlay &&
+        (style & (WS_POPUP | WS_MINIMIZEBOX))) ShowWindow(w->hwnd, SW_MINIMIZE);
 }
-void rune_win_focus(RuneWinWindow *w) { SetForegroundWindow(w->hwnd); SetFocus(w->hwnd); }
+int32_t rune_win_focus_shown(RuneWinWindow *w) {
+    if (!w || w->no_activate || !IsWindowVisible(w->hwnd)) return 0;
+    rune_restore_minimized(w->hwnd, TRUE);
+    rune_win_focus(w);
+    return 1;
+}
+void rune_win_focus(RuneWinWindow *w) {
+    if (w->no_activate) return;
+    SetForegroundWindow(w->hwnd);
+    SetFocus(w->hwnd);
+}
+
+/* Restoring through ShowWindow can reveal a hidden window, take focus
+   or flash its normal frame. Clear just WS_MAXIMIZE, then recompute the
+   non-client area at the target frame in the same SetWindowPos. */
+static UINT window_position_flags(HWND hwnd) {
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (IsZoomed(hwnd)) {
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~(LONG_PTR)WS_MAXIMIZE);
+        flags |= SWP_FRAMECHANGED;
+    }
+    return flags;
+}
+
+static void apply_window_position(HWND hwnd, UINT flags, int move, int x, int y,
+                                  int resize, int width, int height) {
+    if (!move) flags |= SWP_NOMOVE;
+    if (!resize) flags |= SWP_NOSIZE;
+    if (move || resize || (flags & SWP_FRAMECHANGED))
+        SetWindowPos(hwnd, NULL, x, y, width, height, flags);
+}
 
 void rune_win_place_frame(RuneWinWindow *w, int32_t move, int32_t x, int32_t y,
                           int32_t resize, double width, double height) {
+    if (!w || !w->hwnd || (!move && !resize)) return;
+    w->maximize_on_show = 0;
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
-    if (resize && rune_custom_frame_installed(w->hwnd) && IsZoomed(w->hwnd)) ShowWindow(w->hwnd, SW_RESTORE);
+    UINT flags = window_position_flags(w->hwnd);
     UINT dpi = dpi_for(w->hwnd);
     RECT rect = client_to_window(w->hwnd, width, height, dpi);
-    SetWindowPos(w->hwnd, NULL, x, y,
-                 rect.right-rect.left, rect.bottom-rect.top, SWP_NOZORDER | SWP_NOACTIVATE |
-                 (move ? 0 : SWP_NOMOVE) | (resize ? 0 : SWP_NOSIZE));
+    apply_window_position(w->hwnd, flags, move, x, y, resize, rect.right-rect.left, rect.bottom-rect.top);
+    if (previous) SetThreadDpiAwarenessContext(previous);
+}
+
+void rune_win_set_aspect_ratio(RuneWinWindow *w, float width, float height, RuneWinSizingAdjust adjust) {
+    if (!w) return;
+    w->aspect_width = width;
+    w->aspect_height = height;
+    w->adjust_sizing = width > 0 && height > 0 ? adjust : NULL;
+}
+
+void rune_win_set_size_limits(RuneWinWindow *w, int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h) {
+    w->min_width = min_w;
+    w->min_height = min_h;
+    w->max_width = max_w;
+    w->max_height = max_h;
+}
+
+void rune_win_set_outer_frame(RuneWinWindow *w, int32_t x, int32_t y, int32_t width, int32_t height) {
+    if (!w || !w->hwnd || width < 1 || height < 1) return;
+    w->maximize_on_show = 0;
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w->hwnd));
+    RECT current;
+    if (GetWindowRect(w->hwnd, &current)) {
+        UINT flags = window_position_flags(w->hwnd);
+        int move = x != current.left || y != current.top;
+        int resize = width != current.right - current.left || height != current.bottom - current.top;
+        apply_window_position(w->hwnd, flags, move, x, y, resize, width, height);
+    }
     if (previous) SetThreadDpiAwarenessContext(previous);
 }
 
@@ -1381,27 +2462,77 @@ int rune_win_placement(RuneWinWindow *w, RuneWinPlacement *out) {
     return rune_win_frame_geometry(w, out, NULL, NULL);
 }
 
-int rune_win_click_through(RuneWinWindow *w, int on) {
+// Track ownership of the two extended styles together. Removing either
+// reason for layering must leave the other, and any application styles, intact.
+static int set_window_alpha_and_input(RuneWinWindow *w, int pass, uint8_t alpha, int zero) {
     if (!w || !w->hwnd) return 0;
-    on = on != 0;
-    if (w->click_through == on) return 1;
-    const LONG_PTR input_styles = WS_EX_TRANSPARENT | WS_EX_LAYERED;
     HWND hwnd = w->hwnd;
     SetLastError(ERROR_SUCCESS);
     LONG_PTR old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (!old && GetLastError() != ERROR_SUCCESS) return 0;
-    LONG_PTR style = on ? old | input_styles : old & ~w->added_input_styles;
-    SetLastError(ERROR_SUCCESS);
-    if (!SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) && GetLastError() != ERROR_SUCCESS) return 0;
-    if (on && !(old & WS_EX_LAYERED) && !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old);
-        return 0;
+    LONG_PTR base = old & ~w->added_input_styles;
+    LONG_PTR style = base;
+    BOOL pass_input = pass || zero || w->lifecycle.concealed;
+    if (pass_input) style |= WS_EX_TRANSPARENT;
+    if (w->overlay && !w->cpu_first && w->overlay_omit_layered)
+        style &= ~WS_EX_LAYERED;
+    else if (pass_input || alpha < 255 || ((base & WS_EX_TRANSPARENT) && (old & WS_EX_LAYERED)))
+        style |= WS_EX_LAYERED;
+    if (style != old) {
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) && GetLastError() != ERROR_SUCCESS) return 0;
     }
-    if (on && GetCapture() == hwnd) ReleaseCapture();
-    w->added_input_styles = on ? input_styles & ~old : 0;
-    w->click_through = on;
-    ask_redraw(w);
+    if (style & WS_EX_LAYERED) {
+        if (!(old & WS_EX_LAYERED) || alpha < 255 || w->opacity_inverse) {
+            if (!SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)) {
+                if (style != old) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old);
+                return 0;
+            }
+        }
+    }
+    w->added_input_styles = style & ~base;
+    w->click_through = pass;
+    w->opacity_zero = zero;
+    w->opacity_inverse = 255 - alpha;
+    if ((pass || zero) && !w->lifecycle.concealed && GetCapture() == hwnd) ReleaseCapture();
+    if (style != old) ask_redraw(w);
     return 1;
+}
+
+int rune_win_click_through(RuneWinWindow *w, int on) {
+    if (!w || !w->hwnd) return 0;
+    int result = set_window_alpha_and_input(w, on != 0, 255 - w->opacity_inverse, w->opacity_zero);
+    if (result) refresh_taskbar(w);
+    return result;
+}
+
+int rune_win_window_opacity(RuneWinWindow *w, uint8_t alpha, int zero) {
+    return w && set_window_alpha_and_input(w, w->click_through, alpha, zero != 0);
+}
+
+int rune_win_is_concealed(RuneWinWindow *w) {
+    return w && w->hwnd && w->lifecycle.concealed;
+}
+
+int rune_win_raise_without_focus(RuneWinWindow *w) {
+    return w && w->hwnd && IsWindowVisible(w->hwnd) &&
+        SetWindowPos(w->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+int rune_win_set_concealed(RuneWinWindow *w, int on) {
+    if (!w || !w->hwnd || w->overlay) return 0;
+    BOOL was = w->lifecycle.concealed, next = on != 0;
+    if (!IsWindowVisible(w->hwnd) && !(was && !next)) return 0;
+    if (was == next) return 1;
+    // Temporary startup/full-screen cloaks and user concealment independently
+    // own DWM visibility. Changing one must leave the other in force.
+    if (!w->lifecycle.cloaked &&
+        FAILED(DwmSetWindowAttribute(w->hwnd, DWMWA_CLOAK, &next, sizeof(next)))) return 0;
+    w->lifecycle.concealed = next;
+    if (set_window_alpha_and_input(w, w->click_through, 255 - w->opacity_inverse, w->opacity_zero)) return 1;
+    w->lifecycle.concealed = was;
+    if (!w->lifecycle.cloaked) DwmSetWindowAttribute(w->hwnd, DWMWA_CLOAK, &was, sizeof(was));
+    return 0;
 }
 
 static void replace_cursor(RuneWinWindow *w, HCURSOR next, int owned) {
@@ -1427,14 +2558,20 @@ void rune_win_cursor(RuneWinWindow *w, RuneWinCursor kind) {
     case RUNE_CURSOR_ROW: id = IDC_SIZENS; break;
     case RUNE_CURSOR_CROSS: id = IDC_CROSS; break;
     case RUNE_CURSOR_HIDDEN: id = NULL; break;
+    case RUNE_CURSOR_NWSE: id = IDC_SIZENWSE; break;
+    case RUNE_CURSOR_NESW: id = IDC_SIZENESW; break;
+    case RUNE_CURSOR_PROGRESS: id = IDC_APPSTARTING; break;
+    case RUNE_CURSOR_WAIT: id = IDC_WAIT; break;
+    case RUNE_CURSOR_HELP: id = IDC_HELP; break;
     }
     replace_cursor(w, id ? LoadCursorW(NULL, id) : NULL, 0);
 }
 
 int rune_win_cursor_image(RuneWinWindow *w, const uint8_t *rgba, int32_t width, int32_t height,
                           int32_t tw, int32_t th, int32_t x_hot, int32_t y_hot, int32_t crisp) {
-    if (!rgba || width < 1 || height < 1 || width > 256 || height > 256 ||
-        tw < 1 || th < 1 || tw > 1024 || th > 1024) return 0;
+    if (!rgba || width < 1 || height < 1 || width > 1024 || height > 1024 ||
+        tw < 1 || th < 1 || tw > 1024 || th > 1024 ||
+        x_hot < 0 || y_hot < 0 || x_hot >= tw || y_hot >= th) return 0;
     BITMAPINFO info = {0};
     info.bmiHeader = (BITMAPINFOHEADER){.biSize=sizeof(BITMAPINFOHEADER), .biWidth=width,
         .biHeight=-height, .biPlanes=1, .biBitCount=32, .biCompression=BI_RGB};
@@ -1487,44 +2624,108 @@ int rune_win_cursor_image(RuneWinWindow *w, const uint8_t *rgba, int32_t width, 
     return 1;
 }
 
+int32_t rune_win_drag_resize(RuneWinWindow *w, int32_t hit) {
+    if (hit < HTLEFT || hit > HTBOTTOMRIGHT || w->fullscreen || IsZoomed(w->hwnd)
+        || !(GetWindowLongPtrW(w->hwnd, GWL_STYLE) & WS_THICKFRAME)) return 0;
+    if (GetCapture() == w->hwnd) ReleaseCapture();
+    return PostMessageW(w->hwnd, WM_NCLBUTTONDOWN, hit, GetMessagePos()) != FALSE;
+}
+
 void rune_win_titlebar(RuneWinWindow *w, int32_t double_click) {
     if (double_click) {
-        if (IsZoomed(w->hwnd) || (GetWindowLongPtrW(w->hwnd, GWL_STYLE) & WS_MAXIMIZEBOX))
-            ShowWindow(w->hwnd, IsZoomed(w->hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        if (IsZoomed(w->hwnd) || (GetWindowLongPtrW(w->hwnd, GWL_STYLE) & WS_MAXIMIZEBOX)) {
+            if (!IsWindowVisible(w->hwnd)) {
+                w->maximize_on_show = !w->maximize_on_show && !IsZoomed(w->hwnd);
+                if (!w->maximize_on_show) restore_hidden_placement(w);
+                return;
+            }
+            if (IsZoomed(w->hwnd)) ShowWindow(w->hwnd, w->no_activate ? SW_SHOWNOACTIVATE : SW_RESTORE);
+            else rune_show_maximized(w->hwnd, !w->no_activate);
+            refresh_taskbar(w);
+            if (w->click_through || w->opacity_inverse || w->opacity_zero)
+                set_window_alpha_and_input(w, w->click_through, 255 - w->opacity_inverse, w->opacity_zero);
+        }
     } else {
         if (GetCapture() == w->hwnd) ReleaseCapture();
         PostMessageW(w->hwnd, WM_NCLBUTTONDOWN, HTCAPTION, GetMessagePos());
     }
 }
 
-void rune_win_ime_state(RuneWinWindow *w, int32_t enabled, int32_t reset) {
-    if (reset || !enabled || w->ime_enabled != enabled) w->ime_caret_valid = 0;
-    if (w->ime_enabled && (reset || !enabled)) {
-        HIMC imc = ImmGetContext(w->hwnd);
-        if (imc) {
-            ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-            ImmReleaseContext(w->hwnd, imc);
-        }
-        w->composing = 0;
+RuneWinImeLayout rune_win_ime_layout(RuneWinWindow *w) {
+    RuneWinImeLayout layout = {0};
+    if (!w || !w->hwnd) return layout;
+    HKL hkl = GetKeyboardLayout(0);
+    if (hkl != w->ime.layout) {
+        w->ime.layout = hkl;
+        w->ime.usesIme = ImmIsIME(hkl);
     }
-    if (w->ime_enabled != enabled && ImmAssociateContextEx(w->hwnd, NULL, enabled ? IACE_DEFAULT : 0))
-        w->ime_enabled = enabled;
+    layout.hkl = (uint64_t)(UINT_PTR)hkl;
+    layout.ime = w->ime.usesIme;
+    layout.detached = w->ime.detached;
+    w->ime.detached = FALSE;
+    return layout;
+}
+
+static int32_t sync_ime(RuneWinWindow *w, RuneWinWindow *source, uint64_t owner, BOOL enabled,
+                        BOOL associate, BOOL reset, BOOL update_area, const float *area, double scale) {
+    if (!w || !w->hwnd) return 0;
+    RuneWinIme *ime = &w->ime;
+    if (ime->changing) return 0;
+    BOOL changed = reset || ime->enabled != enabled || ime->owner != owner;
+    if (!changed && ime->associated == associate && !update_area) return 0;
+    ime->changing = TRUE;
+    if (changed) {
+        if (ime->enabled) cancel_focused_composition(w->hwnd);
+        rune_ime_reset(ime);
+        ime->owner = owner;
+        ime->enabled = enabled;
+    }
+
+    // ImmAssociateContextEx can synchronously ask for the candidate position.
+    // Publish the new caret and owner first, including on a switch from a popup.
+    HWND source_hwnd = source ? source->hwnd : w->hwnd;
+    if (update_area) rune_ime_area(ime, w->hwnd, source_hwnd, enabled ? area : NULL, scale);
+    if (ime->associated != associate && ImmAssociateContextEx(w->hwnd, NULL, associate ? IACE_DEFAULT : 0)) {
+        ime->associated = associate;
+        if (enabled && update_area) rune_ime_area(ime, w->hwnd, source_hwnd, area, scale);
+    }
+    ime->changing = FALSE;
+    return changed;
+}
+
+int32_t rune_win_ime_target(RuneWinWindow *w, uint64_t owner, int32_t enabled, int32_t reset) {
+    return sync_ime(w, NULL, owner, enabled != 0, enabled != 0, reset != 0, FALSE, NULL, 1.0);
+}
+
+int32_t rune_win_ime_sync(RuneWinWindow *w, RuneWinWindow *source, uint64_t owner, int32_t enabled,
+                          int32_t associate, int32_t reset, const float *area, double scale) {
+    if (!w || !w->hwnd) return 0;
+    // A parked input context is permitted only on this HWND's foreground thread.
+    if (associate && !enabled && GetFocus() != w->hwnd) associate = 0;
+    return sync_ime(w, source, owner, enabled != 0, associate != 0, reset != 0, TRUE, area, scale);
+}
+
+void rune_win_ime_state(RuneWinWindow *w, int32_t enabled, int32_t reset) {
+    if (w) rune_win_ime_target(w, w->ime.owner, enabled, reset);
+}
+
+void rune_win_ime_area(RuneWinWindow *w, RuneWinWindow *source, const float *area, double scale) {
+    if (w) rune_ime_area(&w->ime, w->hwnd, source ? source->hwnd : w->hwnd, area, scale);
+}
+
+void rune_win_ime_document(RuneWinWindow *w, const uint16_t *text, uint32_t length,
+                           uint32_t feed, uint32_t word, uint32_t count) {
+    if (w) rune_ime_document(&w->ime, text, length, feed, word, count);
 }
 
 void rune_win_ime_caret(RuneWinWindow *w, int32_t x, int32_t y) {
-    if (w->ime_caret_valid && w->ime_caret_x == x && w->ime_caret_y == y) return;
-    HIMC imc = ImmGetContext(w->hwnd);
-    if (!imc) return;
-    CANDIDATEFORM form = {.dwStyle = CFS_CANDIDATEPOS, .ptCurrentPos = {x,y}};
-    if (ImmSetCandidateWindow(imc, &form)) {
-        w->ime_caret_x = x;
-        w->ime_caret_y = y;
-        w->ime_caret_valid = 1;
-    }
-    ImmReleaseContext(w->hwnd, imc);
+    if (!w || !w->hwnd) return;
+    const double scale = dpi_for(w->hwnd) / 96.0;
+    const float area[4] = {(float)(x / scale), (float)(y / scale), 0, 0};
+    rune_win_ime_area(w, NULL, area, scale);
 }
 
-static void release_gpu(RuneWinWindow *w) {
+static void release_presenter(RuneWinWindow *w) {
     rune_wgl_worker_close(w->worker);
     w->worker = NULL;
     if (w->hwnd && w->gl_child) ShowWindow(w->gl_child, SW_HIDE);
@@ -1537,6 +2738,18 @@ static void release_gpu(RuneWinWindow *w) {
         w->dxgi = NULL;
         if (previous != w->gl) rune_lazy_wglMakeCurrent(previous_dc, previous);
     }
+    w->replace_visual = w->rebinding_visual = w->prefer_hwnd = 0;
+    w->checked_dxgi = 0;
+}
+
+void rune_win_park_gl(RuneWinWindow *w) {
+    if (!w || w->overlay || !w->hwnd || !w->gl) return;
+    release_presenter(w);
+    rune_win_dib_dispose(&w->dib);
+}
+
+static void release_gpu(RuneWinWindow *w) {
+    release_presenter(w);
     if (w->gl) {
         if (rune_lazy_wglGetCurrentContext() == w->gl) rune_lazy_wglMakeCurrent(NULL, NULL);
         rune_lazy_wglDeleteContext(w->gl);
@@ -1546,7 +2759,18 @@ static void release_gpu(RuneWinWindow *w) {
     w->dc = NULL;
     if (w->gl_child && w->hwnd) DestroyWindow(w->gl_child);
     w->gl_child = NULL;
+    w->replace_visual = w->rebinding_visual = w->prefer_hwnd = 0;
     w->vsync = w->checked_dxgi = w->handed = w->gpu_failed = 0;
+}
+
+void rune_win_release_gl(RuneWinWindow *w) {
+    if (!w || w->overlay || !w->hwnd) return;
+    /* WM_PAINT can arrive before Swift has re-opened a direct WGL window.
+     * A cleanly released context is never signalled as a lost device. */
+    w->context_released = !w->cpu_first;
+    w->pending_context_loss = 0;
+    release_gpu(w);
+    rune_win_dib_dispose(&w->dib);
 }
 
 void rune_win_gpu_abandon(RuneWinWindow *w) {
@@ -1559,14 +2783,45 @@ void rune_win_gpu_abandon(RuneWinWindow *w) {
     }
 }
 
+void rune_win_manage_context_loss(RuneWinWindow *w) {
+    if (w && !w->cpu_first && !w->overlay) w->managed_context = 1;
+}
+
+int32_t rune_win_recreate_gl(RuneWinWindow *w, char *error, int32_t capacity) {
+    if (!w || !w->managed_context || w->cpu_first || !w->hwnd) return 0;
+    /* Surface and presentation observations belong to the old context.
+     * Never issue GL deletes against a failed or unrelated context. */
+    if (w->dxgi) {
+        rune_dxgi_close(w->dxgi, 0);
+        w->dxgi = NULL;
+    }
+    release_gpu(w);
+    w->dc = GetDC(w->hwnd);
+    const char *failed = w->dc ? rune_wgl_configure(w->dc, &w->gl, NULL) : "GetDC";
+    if (failed) {
+        if (error && capacity > 0)
+            snprintf(error, (size_t)capacity, "%s failed (Win32 error %lu)", failed, (unsigned long)GetLastError());
+        return 0;
+    }
+    w->pending_context_loss = 0;
+    w->context_released = 0;
+    w->vsync = rune_wgl_swap_interval(w->vsync_requested) && w->vsync_requested;
+    return 1;
+}
+
 void rune_win_destroy(RuneWinWindow *w) {
     if (!w) return;
+    if (!w->popup) drain_retired_popups();
     clear_input_frame(w);
+    rune_cpu_pace_close(&w->cpu_pace);
     w->dispatch = NULL;
     release_gpu(w);
     rune_win_dib_dispose(&w->dib);
     if (w->hwnd) DestroyWindow(w->hwnd);
     if (w->custom_cursor) DestroyCursor(w->custom_cursor);
+    if (w->small_icon) DestroyIcon(w->small_icon);
+    if (w->big_icon) DestroyIcon(w->big_icon);
+    rune_ime_reset(&w->ime);
     free(w);
 }
 #endif

@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI direct outline negotiation</title>
+<style>*{margin:0} #host{width:120px;height:80px} canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const reader = new OffscreenCanvas(2,1).getContext('2d', {willReadFrequently:true});
+const backend = new URL(location.href).searchParams.get('backend') ?? 'webgl2';
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'outlines'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    // This diagram-only fixture measures append-only uploads without a late
+    // webfont completion forcing an unrelated full atlas refresh.
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory: null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    if (!api.rune_web_outlines) throw Error('Missing outline export');
+    const uploads = [], levels = [];
+    let record, color;
+    const observed = {...api,
+        rune_web_outlines(value) {
+            if (levels.at(-1) !== value) levels.push(value);
+            return api.rune_web_outlines(value);
+        },
+        rune_web_scene(now, force) {
+            const length = api.rune_web_scene(now,force);
+            record = undefined;
+            if (length >= 56) {
+                const ptr = api.rune_web_buffer(0);
+                const h = new Uint32Array(api.memory.buffer,ptr,14);
+                if (h[0] === 0x32475352 || h[0] === 0x33475352) {
+                    const flags = h[3];
+                    if ((flags & 2048) && !(flags & (512|1024))) {
+                        const extra = (flags & 32 ? 8 : 0) + (flags & 256 ? 8 : 0);
+                        const block = new Uint32Array(api.memory.buffer,ptr+56+h[4]*128+extra,8);
+                        record = [block[6], block[7], force];
+                    }
+                }
+            }
+            return length;
+        },
+        rune_web_scene_result(success) {
+            if (success && record) {
+                for (let i=0; i<2; ++i) reader.drawImage(canvas,
+                    canvas.width*(i ? 0.75 : 0.25),canvas.height/2,1,1,i,0,1,1);
+                color = reader.getImageData(0,0,2,1).data.join(',');
+                uploads.push(record);
+            }
+            api.rune_web_scene_result(success);
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports:observed}, {backend});
+    await app.ready;
+    const deadline = performance.now() + 60000;
+    while ((!uploads.length || !levels.includes(1)) && performance.now() < deadline && levels.at(-1) !== -1) await frame();
+    if (color !== '255,0,0,255,0,0,0,255' || uploads[0]?.[0] !== 0 || !uploads[0][1])
+        throw Error('First draw '+JSON.stringify({backend,levels,uploads,color}));
+    const box = canvas.getBoundingClientRect();
+    for (const type of ['pointerdown', 'pointerup']) canvas.dispatchEvent(new PointerEvent(type, {
+        pointerId:1, isPrimary:true, pointerType:'mouse', button:0, buttons:type === 'pointerdown' ? 1 : 0,
+        bubbles:true, cancelable:true, clientX:box.left+box.width*0.75, clientY:box.top+box.height/2
+    }));
+    const green = '255,0,0,255,0,255,0,255';
+    while (color !== green && performance.now() < deadline) await frame();
+    if (color !== green || !uploads.some(([first,used]) => first === uploads[0][1] && used > first))
+        throw Error('Incremental draw '+JSON.stringify({backend,levels,uploads,color}));
+    result.textContent = 'PASS '+JSON.stringify({backend,levels,uploads});
+} catch (error) { result.textContent = 'FAIL '+error.stack; }
+finally { app?.dispose(); }
+</script>

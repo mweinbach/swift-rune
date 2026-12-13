@@ -55,6 +55,25 @@ struct CpuBootOutlineTests {
         }
     }
 
+    @Test("Direct BGR coverage swaps once alongside existing layout metadata")
+    func directBGR() throws {
+        func render(_ mode: Float, _ layout: Float, lcd: Bool = true, layer: Bool = false) throws -> [UInt8] {
+            var frame = try Self.frame(mode: mode, lcd: lcd, layer: layer)
+            let index = layer ? 1 : 0
+            frame.instances[index].uv.x = layout
+            #expect(frame.instances[index].isLCDGlyph == (mode == 2 || mode == 4))
+            var target = CpuBootTarget(width: frame.width, height: frame.height)
+            _ = try CpuBoot.paint(CpuBootScene(frame: frame), into: &target, threads: 1)
+            return target.toRGBA8Tight()
+        }
+        let bgr = try render(4, 0)
+        #expect(try render(2, 2) == bgr)
+        #expect(try render(4, 2) == bgr)
+        #expect(try render(2, 1) != bgr)
+        #expect(try render(4, 2, lcd: false) == render(0, 0, lcd: false))
+        #expect(try render(4, 2, layer: true) == render(0, 0, layer: true))
+    }
+
     @Test("Slug requires the GPU and an adapter can disable subpixel blending")
     func unsupportedCoverageAndLCDOverride() throws {
         let frame = try Self.frame(mode: 1, lcd: true, layer: false)

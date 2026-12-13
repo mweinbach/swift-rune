@@ -7,7 +7,7 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ('RuneVideoPicture-' + [guid]::NewG
 [void][IO.Directory]::CreateDirectory($work)
 Push-Location $work
 try {
-    $sources = @("$PSScriptRoot/Picture.cpp", "$media/WindowsMedia.cpp", "$media/WindowsVideoGPU.cpp", "$media/WindowsVideoClock.cpp")
+    $sources = @("$PSScriptRoot/Picture.cpp", "$media/WindowsMedia.cpp", "$media/WindowsMediaSource.cpp", "$media/WindowsVideoGPU.cpp", "$media/WindowsVideoClock.cpp")
     $libraries = @('mfuuid.lib','mfplat.lib','mfreadwrite.lib','mfplay.lib','ole32.lib','runtimeobject.lib','d3d11.lib','dxgi.lib','dxguid.lib','propsys.lib','user32.lib','uuid.lib','dwmapi.lib')
     & cl.exe /nologo /std:c++17 /EHsc /W4 "/I$media/include" @sources /Fe:Picture.exe /link @libraries
     if ($LASTEXITCODE) { throw "Picture fixture failed to compile ($LASTEXITCODE)" }

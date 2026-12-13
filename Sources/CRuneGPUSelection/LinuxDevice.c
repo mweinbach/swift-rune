@@ -5,11 +5,14 @@
 #include <EGL/eglext.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include "LinuxDRI3.h"
 
 /* Both tokens are used only after the runtime driver advertises their extension. */
 #ifndef EGL_RENDERER_EXT
@@ -36,7 +39,12 @@ static int pci_for_dev(const void *bytes, size_t size, char pci[13]) {
     return rune_gpu_pci_link(link, pci);
 }
 
-struct Feedback { struct wl_proxy *manager; int done; char pci[13]; };
+struct Feedback {
+    struct wl_proxy *manager;
+    int done, has_device;
+    char pci[13];
+    uint32_t major_number, minor_number;
+};
 static void global(void *data, struct wl_registry *registry, uint32_t name, const char *type, uint32_t version) {
     struct Feedback *f = data;
     if (!f->manager && version >= 4 && !strcmp(type, "zwp_linux_dmabuf_v1"))
@@ -53,13 +61,20 @@ static int feedback_event(const void *implementation, void *target, uint32_t opc
     switch (opcode) {
         case 0: f->done = 1; break;
         case 1: close(args[0].h); break; /* format_table transfers an FD, even when ignored */
-        case 2: if (args[0].a) pci_for_dev(args[0].a->data, args[0].a->size, f->pci); break;
+        case 2:
+            if (args[0].a) {
+                f->has_device = rune_gpu_dev_numbers(args[0].a->data, args[0].a->size,
+                                                     &f->major_number, &f->minor_number);
+                pci_for_dev(args[0].a->data, args[0].a->size, f->pci);
+            }
+            break;
     }
     return 0;
 }
 
 static pthread_once_t compositor_once = PTHREAD_ONCE_INIT;
 static char compositor_pci[13];
+static struct { int present; uint32_t major_number, minor_number; } compositor_device;
 static void find_compositor(void) {
     if (!getenv("WAYLAND_DISPLAY")) return;
     struct wl_display *display = wl_display_connect(NULL);
@@ -74,6 +89,9 @@ static void find_compositor(void) {
             wl_proxy_add_dispatcher(feedback, feedback_event, NULL, &f);
             for (int i = 0; !f.done && i < 4; i++) if (wl_display_roundtrip(display) < 0) break;
             memcpy(compositor_pci, f.pci, sizeof f.pci);
+            compositor_device.present = f.has_device;
+            compositor_device.major_number = f.major_number;
+            compositor_device.minor_number = f.minor_number;
             wl_proxy_destroy(feedback);
         }
     }
@@ -84,6 +102,33 @@ static void find_compositor(void) {
 static const char *compositor(void) {
     pthread_once(&compositor_once, find_compositor);
     return *compositor_pci ? compositor_pci : NULL;
+}
+
+int rune_gpu_compositor_device(unsigned *major_number, unsigned *minor_number) {
+    pthread_once(&compositor_once, find_compositor);
+    if (!compositor_device.present || !major_number || !minor_number) return 0;
+    *major_number = compositor_device.major_number;
+    *minor_number = compositor_device.minor_number;
+    return 1;
+}
+
+/* X11 lookup is independent of Wayland feedback. An unavailable DRI3
+ * extension leaves adapter selection and the user's driver overrides intact. */
+static pthread_once_t x11_device_once = PTHREAD_ONCE_INIT;
+static uint64_t x11_device_number;
+static int x11_device_known;
+static void find_x11_device(void) {
+    const char *wayland = getenv("WAYLAND_DISPLAY"), *socket = getenv("WAYLAND_SOCKET");
+    const char *display = getenv("DISPLAY");
+    if ((wayland && *wayland) || (socket && *socket) || !display || !*display) return;
+    x11_device_known = rune_x11_probe_device(&x11_device_number);
+}
+
+int rune_gpu_x11_device(uint64_t *device_number) {
+    if (!device_number) return 0;
+    pthread_once(&x11_device_once, find_x11_device);
+    if (x11_device_known) *device_number = x11_device_number;
+    return x11_device_known;
 }
 
 static int extension(const char *list, const char *name) {
@@ -139,8 +184,21 @@ static char *probe_renderer(EGLDisplay d) {
     return name;
 }
 
+static atomic_uint rune_gpu_power_preference;
+
+void rune_gpu_set_power_preference(unsigned value) {
+    atomic_store_explicit(&rune_gpu_power_preference, value <= 2 ? value : 0, memory_order_release);
+}
+
 EGLDisplay rune_gpu_offscreen_display(void) {
     const char *pci = compositor(), *name = getenv("WGPU_ADAPTER_NAME"), *power = getenv("WGPU_POWER_PREF");
+    if (power && !strcasecmp(power, "high")) power = "high";
+    else if (power && !strcasecmp(power, "low")) power = "low";
+    else if (power && !strcasecmp(power, "none")) power = "none";
+    else {
+        unsigned app = atomic_load_explicit(&rune_gpu_power_preference, memory_order_acquire);
+        power = app == 1 ? "low" : app == 2 ? "high" : NULL;
+    }
     /* With no concrete selector, leave the native default (including DRI_PRIME) intact. */
     if (!pci && !name && !power) return EGL_NO_DISPLAY;
     const char *ext = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
@@ -168,11 +226,11 @@ EGLDisplay rune_gpu_offscreen_display(void) {
         int index = rune_gpu_by_name(infos, n, name);
         /* EGL has no portable device power class. Let the WSI choose when two
          * unclassified physical devices would otherwise be guessed from enumeration order. */
-        if (index < 0 && power && (!strcmp(power, "high") || !strcmp(power, "low") || !strcmp(power, "none"))) {
+        if (!name && power) {
             int hardware = 0;
             for (int i = 0; i < n; i++) hardware += infos[i].power != RuneGPUCPU;
             if (hardware <= 1) index = rune_gpu_by_power(infos, n, !strcmp(power, "high"));
-        } else if (index < 0) index = rune_gpu_by_pci(infos, n, pci);
+        } else if (!name) index = rune_gpu_by_pci(infos, n, pci);
         if (index >= 0) {
             EGLDisplay d = platform(EGL_PLATFORM_DEVICE_EXT, devices[index], NULL);
             EGLConfig config;

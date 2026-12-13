@@ -134,39 +134,27 @@ public enum LinuxTitlebar {
         /// Parses GNOME `org.gnome.desktop.wm.preferences` `button-layout` strings
         /// (e.g. `"appmenu:close"`, `"close,minimize,maximize:"`).
         public static func parse(_ layout: String) -> ButtonLayout {
-            func parseSide(_ names: Substring) -> [CaptionButton] {
-                names.split(separator: ",").compactMap { raw in
-                    switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    case "minimize": return .minimize
-                    case "maximize": return .maximize
-                    case "close": return .close
-                    default: return nil
-                    }
+            let halves = layout.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            let left = halves.first?.split(separator: ",").map(String.init) ?? []
+            let right = halves.count == 2 ? halves[1].split(separator: ",").map(String.init) : []
+            return fromSides(leading: left, trailing: right)
+        }
+
+        /// Both the XDG tuple and GNOME layout place a button at most once.
+        /// Deduplicate across sides before choosing the side with Close.
+        public static func fromSides(leading: [String], trailing: [String]) -> ButtonLayout {
+            var seen: Set<CaptionButton> = []
+            func parse(_ names: [String]) -> [CaptionButton] {
+                names.compactMap { raw in
+                    guard let button = CaptionButton(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                          seen.insert(button).inserted else { return nil }
+                    return button
                 }
             }
-
-            let left: [CaptionButton]
-            let right: [CaptionButton]
-            if let colon = layout.firstIndex(of: ":") {
-                left = parseSide(layout[..<colon])
-                right = parseSide(layout[layout.index(after: colon)...])
-            } else {
-                left = parseSide(layout[...])
-                right = []
-            }
-
-            let leftHasClose = left.contains(.close)
-            let rightHasClose = right.contains(.close)
-            let leading = leftHasClose || (!rightHasClose && left.count > right.count)
-            let ordered: [CaptionButton] = leading ? left.reversed() : right
-
-            var buttons: [CaptionButton?] = [nil, nil, nil]
-            var n = 0
-            for button in ordered where !buttons.contains(button) && n < 3 {
-                buttons[n] = button
-                n += 1
-            }
-            return ButtonLayout(buttons: buttons, leading: leading)
+            let left = parse(leading)
+            let right = parse(trailing)
+            let useLeft = left.contains(.close) || (!right.contains(.close) && left.count > right.count)
+            return ButtonLayout(buttons: useLeft ? Array(left.reversed()) : right, leading: useLeft)
         }
     }
 
@@ -225,28 +213,47 @@ public enum LinuxTitlebar {
         }
     }
 
-    private static let layoutLock = NSLock()
-    nonisolated(unsafe) private static var desktopLayoutStorage: ButtonLayout?
+    enum LayoutSource: Int, Sendable {
+        case none, fallback, portalGnome, portalPlacement
+    }
 
-    /// Updates the desktop's button layout; returns `true` when it changed from the previous value.
-    @discardableResult
-    public static func setDesktopLayout(_ layout: String) -> Bool {
-        let parsed = ButtonLayout.parse(layout)
-        return layoutLock.withLock {
-            let changed = desktopLayoutStorage != parsed
-            desktopLayoutStorage = parsed
-            return changed
+    struct LayoutSlot: Sendable {
+        private(set) var layout: ButtonLayout = .default
+        private(set) var source: LayoutSource = .none
+        private(set) var generation: UInt64 = 0
+
+        var hasPortal: Bool { source.rawValue >= LayoutSource.portalGnome.rawValue }
+
+        mutating func record(_ layout: ButtonLayout, source: LayoutSource) -> Bool {
+            guard source.rawValue >= self.source.rawValue else { return false }
+            self.source = source
+            guard self.layout != layout else { return false }
+            self.layout = layout
+            generation &+= 1
+            return true
         }
     }
 
-    /// Returns the desktop's button layout, or `.default` if unset.
-    public static var desktopLayout: ButtonLayout {
-        layoutLock.withLock { desktopLayoutStorage ?? .default }
+    private static let layoutLock = NSLock()
+    nonisolated(unsafe) private static var desktop = LayoutSlot()
+
+    @discardableResult
+    static func recordLayout(_ layout: ButtonLayout, source: LayoutSource) -> Bool {
+        layoutLock.withLock { desktop.record(layout, source: source) }
     }
 
-    /// Resets the stored desktop layout (for deterministic unit tests).
+    /// Updates the desktop's GNOME button layout. The XDG tuple has priority.
+    @discardableResult
+    public static func setDesktopLayout(_ layout: String) -> Bool {
+        recordLayout(.parse(layout), source: .portalGnome)
+    }
+
+    public static var desktopLayout: ButtonLayout { layoutLock.withLock { desktop.layout } }
+    public static var desktopLayoutGeneration: UInt64 { layoutLock.withLock { desktop.generation } }
+    public static var hasPortalDesktopLayout: Bool { layoutLock.withLock { desktop.hasPortal } }
+
     internal static func resetDesktopLayoutForTesting() {
-        layoutLock.withLock { desktopLayoutStorage = nil }
+        layoutLock.withLock { desktop = LayoutSlot() }
     }
 }
 
@@ -333,6 +340,7 @@ public enum LinuxCpuHandover {
     public enum PickEvent: Sendable, Equatable {
         case needsGpu
         case adapterFound(software: Bool)
+        case noHardwareAdapter
         case ready
     }
 
@@ -355,6 +363,13 @@ public enum LinuxCpuHandover {
             return .none
         case (.warmed, .needsGpu):
             return .none
+        case (.pending(let deferSoftware), .noHardwareAdapter):
+            // A GPU-only frame may race a worker restricted to hardware.
+            // It needs a fresh warmup allowing software, not a cold attach.
+            state = .deferred(needsGpuArrived: !deferSoftware)
+            return .none
+        case (.deferred, .noHardwareAdapter), (.warmed, .noHardwareAdapter):
+            return .none
         case (.pending(deferSoftware: true), .adapterFound(software: true)):
             state = .deferred(needsGpuArrived: false)
             return .one(.skipWarmFrame)
@@ -372,6 +387,11 @@ public enum LinuxCpuHandover {
         case (.warmed, .ready), (.pending, .ready):
             return .one(.switchToGpu)
         }
+    }
+
+    /// A real exposure repays a visible buffer, never a hidden window.
+    static func frameCovered(_ life: WindowLife, minimized: Bool, owed: Bool) -> Bool {
+        !life.isShown || minimized || (!owed && !life.isUncovered)
     }
 
     /// Whether an idle handover defers a software GPU (`CpuFirst.auto` + automatic adapter).
@@ -407,6 +427,43 @@ public enum LinuxCpuHandover {
         case failed
         case handing(tries: UInt8)
         case gpu
+
+        public var cpuDraws: Bool {
+            switch self {
+            case .handing, .gpu: return false
+            case .waiting, .building, .softwareDeferred, .failed: return true
+            }
+        }
+
+        /// Retire CPU submissions once, before the first device-owned
+        /// surface is created, even if attaching the surface then fails.
+        @discardableResult
+        public mutating func switchToGPU() -> UInt8? {
+            guard case .building(let tries, _, _) = self else { return nil }
+            self = .handing(tries: tries)
+            return tries
+        }
+    }
+
+    /// A reached deadline is handled at the beginning of a turn. Returning
+    /// it again at the end would keep an otherwise idle event loop awake.
+    public static func handoverDeadline(phase: JobPhase, now: Double) -> Double? {
+        let deadline: Double
+        switch phase {
+        case .building(_, let since, slowLogged: false): deadline = since + buildSlowTimeout
+        case .waiting(_, let retry?): deadline = retry
+        default: return nil
+        }
+        return deadline > now ? deadline : nil
+    }
+
+    public enum NextCpuFrame: Sendable, Equatable {
+        case idle, requestRedraw, backoff
+    }
+
+    public static func nextCpuFrame(idle: Bool, paced: Bool) -> NextCpuFrame {
+        if idle { return .idle }
+        return paced ? .requestRedraw : .backoff
     }
 
     public static func watchStep(
@@ -422,7 +479,7 @@ public enum LinuxCpuHandover {
             }
             return .none
         case .building(let tries, let since, slowLogged: false):
-            if now - since >= buildSlowTimeout {
+            if now >= since + buildSlowTimeout {
                 phase = .building(tries: tries, since: since, slowLogged: true)
                 return .markBuildSlow
             }

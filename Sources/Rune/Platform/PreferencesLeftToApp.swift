@@ -48,6 +48,10 @@ public enum PortalSettingsKey: Sendable, Equatable, CaseIterable {
     case colorScheme
     case contrast
     case reducedMotion
+    case reducedTransparency
+    case accentColor
+    case buttonPlacement
+    case overlayScrolling
     case enableAnimations
     case textScalingFactor
     case cursorBlink
@@ -57,6 +61,10 @@ public enum PortalSettingsKey: Sendable, Equatable, CaseIterable {
 
     public static let appearanceNamespace = "org.freedesktop.appearance"
     public static let colorSchemeKey = "color-scheme"
+    public static let reducedTransparencyKey = "reduced-transparency"
+    public static let accentColorKey = "accent-color"
+    public static let buttonPlacementKey = "button-placement"
+    public static let overlayScrollingKey = "overlay-scrolling"
     public static let contrastKey = "contrast"
     public static let reducedMotionKey = "reduced-motion"
     public static let gnomeInterfaceNamespace = "org.gnome.desktop.interface"
@@ -74,6 +82,10 @@ public enum PortalSettingsKey: Sendable, Equatable, CaseIterable {
         switch self {
         case .colorScheme: return (Self.appearanceNamespace, Self.colorSchemeKey)
         case .contrast: return (Self.appearanceNamespace, Self.contrastKey)
+        case .reducedTransparency: return (Self.appearanceNamespace, Self.reducedTransparencyKey)
+        case .accentColor: return (Self.appearanceNamespace, Self.accentColorKey)
+        case .buttonPlacement: return (Self.appearanceNamespace, Self.buttonPlacementKey)
+        case .overlayScrolling: return (Self.gnomeInterfaceNamespace, Self.overlayScrollingKey)
         case .reducedMotion: return (Self.appearanceNamespace, Self.reducedMotionKey)
         case .enableAnimations: return (Self.gnomeInterfaceNamespace, Self.enableAnimationsKey)
         case .textScalingFactor: return (Self.gnomeInterfaceNamespace, Self.textScalingFactorKey)

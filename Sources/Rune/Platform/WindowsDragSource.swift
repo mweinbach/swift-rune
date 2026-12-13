@@ -17,9 +17,82 @@ private func completeWin32Drag(_ pointer: UnsafeMutableRawPointer?, _ effect: UI
         case 1: .copied
         case 2: .moved
         case 4: .linked
+        case 0x100: .notAccepted
+        case 0x200: .escaped
         default: .cancelled
         }
         completion.deliver(outcome)
+    }
+}
+
+/// OLE retains this bridge while a target may still request the drag data.
+/// The callbacks capture no UI objects, including when Explorer fetches a
+/// promised file asynchronously after the originating window is gone.
+private final class Win32DragTransfer: Sendable {
+    let formats: WindowsDragFormats
+    let writer: Win32PromiseWriter
+
+    init(_ item: DragItem) {
+        formats = WindowsDragFormats(item)
+        writer = Win32PromiseWriter(item.promises)
+    }
+
+    private static func copy(_ value: String, into output: UnsafeMutablePointer<UInt16>?,
+                             capacity: UInt32) -> Bool {
+        guard let output, value.utf16.count < capacity, !value.utf8.contains(0) else { return false }
+        let units = Array(value.utf16) + [0]
+        output.update(from: units, count: units.count)
+        return true
+    }
+
+    var provider: RuneWinDragProvider {
+        var result = RuneWinDragProvider()
+        result.context = Unmanaged.passUnretained(self).toOpaque()
+        result.retain = { pointer in
+            if let pointer { _ = Unmanaged<Win32DragTransfer>.fromOpaque(pointer).retain() }
+        }
+        result.release = { pointer in
+            if let pointer { Unmanaged<Win32DragTransfer>.fromOpaque(pointer).release() }
+        }
+        result.count = UInt32(exactly: writer.promises.count) ?? 0
+        result.custom = { pointer, object in
+            guard let pointer, let object else { return 0 }
+            let transfer = Unmanaged<Win32DragTransfer>.fromOpaque(pointer).takeUnretainedValue()
+            var offered = false
+            for (mime, data) in transfer.formats.registered {
+                let name = Array(mime.utf16) + [0]
+                let ok = data.withUnsafeBytes { bytes in
+                    rune_win_drag_offer_custom(object, name, bytes.bindMemory(to: UInt8.self).baseAddress,
+                                               bytes.count) != 0
+                }
+                offered = offered || ok
+            }
+            return offered ? 1 : 0
+        }
+        result.descriptor = { pointer, index, name, capacity, size in
+            guard let pointer else { return -1 }
+            let writer = Unmanaged<Win32DragTransfer>.fromOpaque(pointer).takeUnretainedValue().writer
+            guard writer.names.indices.contains(Int(index)),
+                  Win32DragTransfer.copy(writer.names[Int(index)], into: name, capacity: capacity)
+            else { return -1 }
+            guard let bytes = writer.promises[Int(index)].size else { return 0 }
+            size?.pointee = bytes
+            return 1
+        }
+        result.materialize = { pointer, index, output, capacity in
+            guard let pointer else { return 0 }
+            let writer = Unmanaged<Win32DragTransfer>.fromOpaque(pointer).takeUnretainedValue().writer
+            guard let url = try? writer.materialize(Int(index)),
+                  let path = url.withUnsafeFileSystemRepresentation({ $0.map(String.init(cString:)) })
+            else { return 0 }
+            return Win32DragTransfer.copy(path.replacingOccurrences(of: "/", with: "\\"),
+                                          into: output, capacity: capacity) ? 1 : 0
+        }
+        result.cleanup = { pointer in
+            guard let pointer else { return }
+            Unmanaged<Win32DragTransfer>.fromOpaque(pointer).takeUnretainedValue().writer.cleanup()
+        }
+        return result
     }
 }
 
@@ -41,13 +114,15 @@ final class Win32DragSource {
         if !fileList.isEmpty { fileList.append(0) }
 
         guard !pending, item.text?.utf8.contains(0) != true else { done(.cancelled); return }
-        let text = item.text.map { Array($0.utf16) + [0] } ?? []
+        let transfer = Win32DragTransfer(item)
+        let text = transfer.formats.text.map { Array($0.utf16) + [0] } ?? []
         let png = item.pngData ?? Data()
         let pixels = picture?.rgba ?? Data()
+        defer { withExtendedLifetime(transfer) {} }
         var payload = RuneWinDragPayload()
+        payload.provider = transfer.provider
         payload.within_app = item.withinApp ? 1 : 0
-        let allowed = item.operations.intersection([.copy, .move, .link])
-        payload.operations = UInt32((allowed.isEmpty ? DragOperation.copy : allowed).rawValue)
+        payload.operations = WindowsDragFormats.effects(item)
         if let picture, let width = Int32(exactly: picture.width), let height = Int32(exactly: picture.height),
            width > 0, height > 0 {
             payload.width = width

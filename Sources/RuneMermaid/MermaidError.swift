@@ -24,6 +24,8 @@ public enum MermaidError: Error, Equatable, Hashable, Sendable, CustomStringConv
     case noItems(diagram: String, line: Int?, statement: String?)
     /// An unexpected internal failure occurred while laying out the diagram.
     case internalError
+    /// The optional web parser has yet to load or could not be loaded.
+    case moduleUnavailable
 
     public var description: String {
         switch self {
@@ -43,6 +45,8 @@ public enum MermaidError: Error, Equatable, Hashable, Sendable, CustomStringConv
             return "\(diagram) diagram has no valid items (first unrecognized statement: `\(stmt)`)"
         case let .noItems(diagram, _, _):
             return "\(diagram) diagram has no valid items"
+        case .moduleUnavailable:
+            return "mermaid wasm module is not ready"
         case .internalError:
             return "internal layout error"
         }
@@ -51,6 +55,7 @@ public enum MermaidError: Error, Equatable, Hashable, Sendable, CustomStringConv
     public var errorDescription: String? { description }
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 /// A cleaned line of diagram source together with its original 1-based line number and leading
 /// indentation (`error::SourceLine`).
 struct SourceLine: Equatable, Sendable {
@@ -133,3 +138,4 @@ func saturatingMul(_ a: Int, _ b: Int) -> Int {
     let (res, overflow) = a.multipliedReportingOverflow(by: b)
     return overflow ? Int.max : res
 }
+#endif

@@ -513,7 +513,7 @@ struct Sync3086PlatformA11yTests {
                 supported: [.opaque],
                 backend: .webGPU,
                 transparent: true
-            ) == WebSurfaceAlpha(mode: .opaque, transparent: false)
+            ) == WebSurfaceAlpha(mode: .preMultiplied, transparent: true)
         )
         // WebGL2 keeps defaultMode (.opaque) for wgpu-hal GLES validation while enabling runtime transparency.
         #expect(

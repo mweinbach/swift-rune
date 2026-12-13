@@ -242,6 +242,8 @@ public struct NodeSpec: Sendable, Equatable {
     public var opacity: Float
     public var scale: Vec2
     public var rotate: Float
+    public var rotateY: Float
+    public var rotateX: Float
     public var offset: Vec2
     public var corners: Corners
     public var blur: Float
@@ -258,11 +260,14 @@ public struct NodeSpec: Sendable, Equatable {
     public var opacityAnim: Anim<Float>?
     public var scaleAnim: Anim<Vec2>?
     public var rotateAnim: Anim<Float>?
+    public var rotateYAnim: Anim<Float>?
+    public var rotateXAnim: Anim<Float>?
     package var blurMotion: BlurMotion?
     public var iconTurn: Float
     public var transition: Transition?
     public var snapMount: Bool
     public var enterDelay: Float
+    public var exitDelay: Float
 
     /// Layout frame in parent space when used with `Scene.insert` (alias for `rect`).
     public var frame: MotionRect {
@@ -278,6 +283,8 @@ public struct NodeSpec: Sendable, Equatable {
         self.opacity = 1.0
         self.scale = Vec2(1, 1)
         self.rotate = 0
+        self.rotateY = 0
+        self.rotateX = 0
         self.offset = .zero
         self.corners = .all(0)
         self.blur = 0
@@ -292,10 +299,13 @@ public struct NodeSpec: Sendable, Equatable {
         self.opacityAnim = nil
         self.scaleAnim = nil
         self.rotateAnim = nil
+        self.rotateYAnim = nil
+        self.rotateXAnim = nil
         self.iconTurn = 0
         self.transition = .opacity
         self.snapMount = false
         self.enterDelay = 0
+        self.exitDelay = 0
     }
 
     public init(
@@ -305,6 +315,8 @@ public struct NodeSpec: Sendable, Equatable {
         opacity: Float = 1.0,
         scale: Vec2 = Vec2(1, 1),
         rotate: Float = 0,
+        rotateY: Float = 0,
+        rotateX: Float = 0,
         offset: Vec2 = .zero,
         corners: Corners = .all(0),
         blur: Float = 0,
@@ -319,10 +331,13 @@ public struct NodeSpec: Sendable, Equatable {
         opacityAnim: Anim<Float>? = nil,
         scaleAnim: Anim<Vec2>? = nil,
         rotateAnim: Anim<Float>? = nil,
+        rotateYAnim: Anim<Float>? = nil,
+        rotateXAnim: Anim<Float>? = nil,
         iconTurn: Float = 0,
         transition: Transition? = nil,
         snapMount: Bool = false,
-        enterDelay: Float = 0
+        enterDelay: Float = 0,
+        exitDelay: Float = 0
     ) {
         self.id = id
         self.parent = parent
@@ -330,6 +345,8 @@ public struct NodeSpec: Sendable, Equatable {
         self.opacity = opacity
         self.scale = scale
         self.rotate = rotate
+        self.rotateY = rotateY
+        self.rotateX = rotateX
         self.offset = offset
         self.corners = corners
         self.blur = blur
@@ -344,10 +361,13 @@ public struct NodeSpec: Sendable, Equatable {
         self.opacityAnim = opacityAnim
         self.scaleAnim = scaleAnim
         self.rotateAnim = rotateAnim
+        self.rotateYAnim = rotateYAnim
+        self.rotateXAnim = rotateXAnim
         self.iconTurn = iconTurn
         self.transition = transition
         self.snapMount = snapMount
         self.enterDelay = enterDelay
+        self.exitDelay = exitDelay
     }
 
     public func parent(_ parent: NodeId) -> NodeSpec {
@@ -400,6 +420,8 @@ public struct Presented: Sendable, Equatable {
     public var revealClip: MotionRect?
     public var opacity: Float
     public var transform: Transform2D
+    public var rotateY: Float
+    public var rotateX: Float
     public var anchor: Vec2
     public var blur: Float
     public var corners: Corners
@@ -435,6 +457,8 @@ public struct Presented: Sendable, Equatable {
         revealClip: MotionRect?,
         opacity: Float,
         transform: Transform2D,
+        rotateY: Float = 0,
+        rotateX: Float = 0,
         anchor: Vec2,
         blur: Float,
         corners: Corners,
@@ -455,6 +479,8 @@ public struct Presented: Sendable, Equatable {
         self.revealClip = revealClip
         self.opacity = opacity
         self.transform = transform
+        self.rotateY = rotateY
+        self.rotateX = rotateX
         self.anchor = anchor
         self.blur = blur
         self.corners = corners
@@ -478,6 +504,8 @@ public struct Presented: Sendable, Equatable {
         opacity: Float,
         scale: Vec2,
         rotate: Float,
+        rotateY: Float = 0,
+        rotateX: Float = 0,
         corners: Corners,
         blur: Float,
         fill: MotionColor?,
@@ -494,6 +522,8 @@ public struct Presented: Sendable, Equatable {
             revealClip: revealClip,
             opacity: opacity,
             transform: Transform2D(tx: 0, ty: 0, sx: scale.x, sy: scale.y, rot: rotate),
+            rotateY: rotateY,
+            rotateX: rotateX,
             anchor: Vec2(0.5, 0.5),
             blur: blur,
             corners: corners,
@@ -515,6 +545,9 @@ public struct MatchedFlightStart: Sendable {
     public var fromId: NodeId?
     public var startRect: MotionRect
     package var startVelocity: (Float, Float, Float, Float) = (0, 0, 0, 0)
+    /// A transaction or matched motion may carry a delayed tween instead
+    /// of a spring. Keep the original spring initializer source compatible.
+    package var motion: Anim<Float>?
     public var startCorners: Corners?
     public var startFill: MotionColor?
     public var startOpacity: Float?
@@ -548,6 +581,10 @@ private final class OrderedScenePoses: @unchecked Sendable {
     init(nodes: [Presented], positions: [NodeId: UInt32]) {
         self.nodes = nodes
         self.positions = positions
+    }
+
+    var materializedBytes: Int {
+        dictionaryLock.withLock { materialized.map { motionStorage($0) } ?? 0 }
     }
 
     func dictionary() -> [NodeId: Presented] {
@@ -702,10 +739,55 @@ internal struct SceneDual: Sendable {
     func mul(_ o: SceneDual) -> SceneDual { SceneDual(x: x * o.x, v: v * o.x + x * o.v) }
 }
 
+/// Accumulate ancestor translations before rounding to Float. Equal opposite offsets
+/// must cancel even when one side crosses a floating-point exponent boundary.
+internal struct ScenePoint64: Sendable {
+    var x: Double = 0
+    var y: Double = 0
+
+    static let zero = ScenePoint64()
+
+    @inline(__always)
+    func translated(_ p: Vec2) -> Self {
+        Self(x: x + Double(p.x), y: y + Double(p.y))
+    }
+
+    @inline(__always)
+    func coincides(with other: Self) -> Bool {
+        x.bitPattern == other.x.bitPattern && y.bitPattern == other.y.bitPattern
+    }
+
+    @inline(__always)
+    func placing(_ local: MotionRect) -> MotionRect {
+        // MotionRect keeps edges. Translate the local extents in Double so an early
+        // rounding of the origin cannot change a stationary child's right edge.
+        MotionRect(left: Float(x), top: Float(y),
+                   right: Float(x + (Double(local.right) - Double(local.left))),
+                   bottom: Float(y + (Double(local.bottom) - Double(local.top))))
+    }
+}
+
 internal struct SceneRest: Sendable {
-    var rect: MotionRect = .zero
-    var origin: Vec2 = .zero
+    var shownOrigin = ScenePoint64.zero
+    var restOrigin = ScenePoint64.zero
+    var right: Float = 0
+    var bottom: Float = 0
     var moving: Bool = false
+    // The hot Node carries layout bounds. Keep exact Swift edge coordinates
+    // beside the 64-bit origins to avoid rounding the width a second time.
+    var shownRight: Float = 0
+    var shownBottom: Float = 0
+    var target = MotionRect.zero
+
+    var exactShown: MotionRect {
+        MotionRect(left: Float(shownOrigin.x), top: Float(shownOrigin.y),
+                   right: shownRight, bottom: shownBottom)
+    }
+
+    var rect: MotionRect {
+        MotionRect(left: Float(restOrigin.x), top: Float(restOrigin.y), right: right, bottom: bottom)
+    }
+    var isStationary: Bool { shownOrigin.coincides(with: restOrigin) }
 }
 
 /// The render thread's animated retained-mode scene tree, with a declarative `commit` adapter.
@@ -713,81 +795,122 @@ public struct Scene: Sendable {
     internal static let noneIdx: UInt32 = UInt32.max
     internal static let maxTrackSlots: Int = 21
 
-    /// Most mounted nodes never animate. Allocate property slots on the first track.
-    internal struct NodeTracks: Sendable {
-        private(set) var entries: [TrackId?] = []
-
-        subscript(_ property: Int) -> TrackId? {
-            get { property < entries.count ? entries[property] : nil }
-            set {
-                guard property < Scene.maxTrackSlots else { return }
-                if entries.isEmpty {
-                    guard newValue != nil else { return }
-                    entries = Array(repeating: nil, count: Scene.maxTrackSlots)
-                }
-                entries[property] = newValue
-            }
-        }
-
-        mutating func remap(_ trackRemap: [UInt32]) {
-            guard !entries.isEmpty else { return }
-            for k in entries.indices {
-                if var id = entries[k] {
-                    let oldIdx = id.indexInt
-                    if oldIdx < trackRemap.count, trackRemap[oldIdx] != Scene.noneIdx {
-                        id.index = trackRemap[oldIdx]
-                        entries[k] = id
-                    } else {
-                        entries[k] = nil
-                    }
-                }
-            }
-        }
-    }
-
+    /// Compact hot node. Link fields follow the dense track cache and small flags fill
+    /// alignment gaps. Snapshot, transition and path payloads live outside this array.
     internal struct Node: Sendable {
         var id: NodeId
+        var authored: AuthoredVisuals?
+        var hotSlot = Scene.noneIdx
         var parent: UInt32
-        var firstChild: UInt32
-        var lastChild: UInt32
-        var nextSibling: UInt32
-        var prevSibling: UInt32
-        var alive: Bool
+        var firstChild = Scene.noneIdx
+        var lastChild = Scene.noneIdx
+        var nextSibling = Scene.noneIdx
+        var prevSibling = Scene.noneIdx
         var frame: MotionRect
         var opacity: Float
-        var baseScale2D: Vec2
-        var baseRotate: Float
-        var baseOffset: Vec2
-        var baseBlur: Float
-        var radius: Corners
-        var fill: MotionColor
-        var border: MotionColor
-        var hasFill: Bool
-        var hasBorder: Bool
-        var transition: Transition
-        var compatHadTransition: Bool
-        var presence: PresenceState
-        var generation: UInt32
-        var anchor: Vec2
-        var reveal: Reveal?
-        var path: ScreenPath?
-        var rideTrailing: Bool
-        /// `setRideVertical`: y is kept against the parent's anchored vertical edge (`0.0` top,
-        /// `0.5` centre, `1.0` bottom) while its height moves.
-        var rideVertical: Float
-        var tracks: NodeTracks
-        /// Presents again next frame, with its subtree: what places it, sizes it or draws its
-        /// children changed.
-        var dirty: Bool
-        /// Presents again next frame, alone: only what it draws itself changed (`isSelfOnly`).
-        var paintDirty: Bool
-        /// Its subtree presents again in the walk under way. Written for each node before its
-        /// children read it, so it is never stale where it's read.
-        var cascades: Bool
-        var world: MotionRect
-        var origin: Vec2
-        var exactShown: MotionRect = .zero
-        var last: Presented?
+        var world = MotionRect.zero
+        var generation: UInt32 = 0
+        var presence = PresenceSlot.landed
+        private var flags: NodeFlags = [.alive]
+        var transition: UInt16
+        var visual: UInt16
+        var last = LastPose()
+
+
+        init(id: NodeId, parent: UInt32, spec: borrowing NodeSpec, transition: UInt16, visual: UInt16) {
+            self.id = id
+            self.parent = parent
+            self.transition = transition
+            frame = spec.rect
+            opacity = spec.opacity
+            self.visual = visual
+            compatHadTransition = spec.transition != nil
+            authored = AuthoredVisuals(VisualFields(
+                scale: spec.scale, offset: spec.offset, rotation: spec.rotate, rotationY: spec.rotateY, rotationX: spec.rotateX,
+                blur: spec.blur, border: spec.border ?? .zeroValue, exitDelay: spec.exitDelay
+            ))
+            hasFill = spec.fill != nil
+            hasBorder = spec.border != nil
+        }
+
+        var baseScale2D: Vec2 { authored?.fields.scale ?? Vec2(1, 1) }
+        var baseRotate: Float { authored?.fields.rotation ?? 0 }
+        var baseRotateY: Float { authored?.fields.rotationY ?? 0 }
+        var baseRotateX: Float { authored?.fields.rotationX ?? 0 }
+        var baseOffset: Vec2 { authored?.fields.offset ?? .zero }
+        var baseBlur: Float { authored?.fields.blur ?? 0 }
+        var border: MotionColor { authored?.fields.border ?? .zeroValue }
+
+        var exitDelay: Float {
+            get { authored?.fields.exitDelay ?? 0 }
+            set {
+                guard exitDelay.bitPattern != newValue.bitPattern else { return }
+                var fields = authored?.fields ?? VisualFields()
+                fields.exitDelay = newValue
+                authored = AuthoredVisuals(fields)
+            }
+        }
+
+        var compatHadTransition: Bool {
+            get { flags[.compatHadTransition] }
+            set { flags[.compatHadTransition] = newValue }
+        }
+
+        var retiring: Bool {
+            get { flags[.retiring] }
+            set { flags[.retiring] = newValue }
+        }
+
+        var hasAnchor: Bool {
+            get { flags[.hasAnchor] }
+            set { flags[.hasAnchor] = newValue }
+        }
+
+        var hasReveal: Bool {
+            get { flags[.hasReveal] }
+            set { flags[.hasReveal] = newValue }
+        }
+
+        var hasVerticalRide: Bool {
+            get { flags[.hasVerticalRide] }
+            set { flags[.hasVerticalRide] = newValue }
+        }
+
+        var alive: Bool {
+            get { flags[.alive] }
+            set { flags[.alive] = newValue }
+        }
+        var hasFill: Bool {
+            get { flags[.hasFill] }
+            set { flags[.hasFill] = newValue }
+        }
+        var hasBorder: Bool {
+            get { flags[.hasBorder] }
+            set { flags[.hasBorder] = newValue }
+        }
+        var hasPath: Bool {
+            get { flags[.hasPath] }
+            set { flags[.hasPath] = newValue }
+        }
+        var rideTrailing: Bool {
+            get { flags[.rideTrailing] }
+            set { flags[.rideTrailing] = newValue }
+        }
+        /// A change to what places, sizes or draws children must present the subtree.
+        var dirty: Bool {
+            get { flags[.dirty] }
+            set { flags[.dirty] = newValue }
+        }
+        /// A change to this node's own paint presents only the node.
+        var paintDirty: Bool {
+            get { flags[.paintDirty] }
+            set { flags[.paintDirty] = newValue }
+        }
+        /// Set before each child reads its parent's propagation flag.
+        var cascades: Bool {
+            get { flags[.cascades] }
+            set { flags[.cascades] = newValue }
+        }
 
         /// A change to `p` shows on its node alone: the fill and corner radius a node draws are
         /// read by no descendant.
@@ -796,24 +919,18 @@ public struct Scene: Sendable {
             p == Props.FILL.id || p == Props.CORNERS.id
         }
 
-        /// Moves this node's presence one event on, updating `exiting`, and asks for what the
-        /// scene should do about it.
-        mutating func phaseStep(exiting: inout [NodeId], _ event: PhaseEvent) -> [PhaseAct] {
-            let wasExiting = presence.isExiting
-            let acts = stepPhase(state: &presence, generation: &generation, event: event)
-            let nowExiting = presence.isExiting
-            if !wasExiting && nowExiting {
-                exiting.append(id)
-            } else if wasExiting && !nowExiting, let k = exiting.firstIndex(of: id) {
-                let last = exiting.count - 1
-                if k != last {
-                    exiting[k] = exiting[last]
-                }
-                exiting.removeLast()
-            }
-            return acts
-        }
     }
+
+    internal var transitions = TransitionTable()
+    internal var visuals = VisualTable()
+    internal var hotTracks = HotTrackSlab()
+    internal var sparse = SparseProperties()
+    internal var presences = PresenceSlab()
+    internal var paths: [NodeId: ScreenPath] = [:]
+    internal var presentedExtras: [NodeId: PresentedExtra] = [:]
+    internal var presentedScale: Float = 1
+    /// Structural changes, including a repeated keyed insertion or revived exit.
+    public internal(set) var mutationGen: UInt64 = 0
 
     public var store: AnimationStore
     internal var nodes: [Node] = []
@@ -826,13 +943,50 @@ public struct Scene: Sendable {
     internal var orderPos: [UInt32] = []
     internal var orderDirty: Bool = false
     internal var dirtySlots: [UInt32] = []
+
+    /// Reuse the preorder walk and membership tables between commits. After
+    /// a commit only capacity survives. Scene copies retain Array's value semantics.
+    internal struct CommitBuffers: Sendable {
+        var ancestors: [(id: NodeId, origin: Vec2)] = []
+        var children: [(parent: UInt32, slot: UInt32)] = []
+        var committed: [Bool] = []
+        var previous: [UInt32] = []
+
+        mutating func clear() {
+            ancestors.removeAll(keepingCapacity: true)
+            children.removeAll(keepingCapacity: true)
+            committed.removeAll(keepingCapacity: true)
+            previous.removeAll(keepingCapacity: true)
+        }
+
+        mutating func shrink(live: Int) {
+            shrinkArray(&ancestors, floor: max(16, min(256, live)))
+            let floor = max(64, live * 2)
+            shrinkArray(&children, floor: floor)
+            shrinkArray(&committed, floor: floor)
+            shrinkArray(&previous, floor: floor + 1)
+        }
+
+        var estimatedBytes: Int {
+            motionStorage(ancestors) + motionStorage(children) + motionStorage(committed) + motionStorage(previous)
+        }
+    }
+    internal var commitBuffers = CommitBuffers()
+
     internal var dirtyAll: Bool = false
     internal var forceFullPresent: Bool = false
     // One actual exit proves that live ID lookups may succeed. A frame replaces a retired witness.
     internal var exitingSlot = Scene.noneIdx
     fileprivate var snapshot: OrderedScenePoses?
     internal var snapshotPositions: [NodeId: UInt32]?
+    internal var snapshotStorageBytes: Int {
+        let indexBytes = snapshotPositions.map { motionStorage($0) } ?? 0
+        guard let snapshot else { return indexBytes }
+        return indexBytes + motionStorage(snapshot.nodes) + snapshot.materializedBytes
+    }
     internal var out: [Presented] = []
+    /// Nodes with changed paint, excluding bit-identical descendants of a resized ancestor.
+    public internal(set) var paintChanged: [NodeId] = []
     internal var late: [Presented] = []
     /// Nodes currently in `ScenePhase.exiting`, in no fixed order.
     internal var exitingNodes: [NodeId] = []
@@ -845,6 +999,7 @@ public struct Scene: Sendable {
     /// Matched-geometry handovers completed since the last `takeHandovers()`.
     internal var handovers: [Handover] = []
     /// Per-node enter/exit curves overriding `Transition.springs` (`setTransitionMotion`).
+    internal var transitionOpacityMotion: [UInt64: (enter: Anim<Float>, exit: Anim<Float>)] = [:]
     internal var transitionMotion: [UInt64: (enter: Anim<Float>, exit: Anim<Float>)] = [:]
     internal var keep: Bool = false
     private var hasCommittedOnce: Bool = false
@@ -994,7 +1149,7 @@ public struct Scene: Sendable {
 
     public func phase(_ id: NodeId) -> ScenePhase? {
         guard let i = slot(id) else { return nil }
-        return nodes[i].presence.public(nodes[i].generation)
+        return presence(i).public(nodes[i].generation)
     }
 
     /// Nodes presented during the most recent `frame()` (plus any subsequent `present()`).
@@ -1009,20 +1164,67 @@ public struct Scene: Sendable {
 
     public func presented(_ id: NodeId) -> Presented? {
         guard let i = slot(id) else { return nil }
-        return nodes[i].last
+        return presentedSlot(i)
     }
 
     /// The last presented rect in root-space points before 1/64 device-px snapping
     /// (for subtrees opting out of pixel snapping). Returns `nil` before the first present.
     public func exactRect(_ id: NodeId) -> MotionRect? {
-        guard let i = slot(id), nodes[i].last != nil else { return nil }
-        return nodes[i].exactShown
+        guard let i = slot(id), nodes[i].last.isPresented else { return nil }
+        return rests[i].exactShown
+    }
+
+    /// Root-space horizontal origin before Float conversion or device-pixel snapping.
+    public func exactXF64(_ id: NodeId) -> Double? {
+        guard let i = slot(id), nodes[i].last.isPresented else { return nil }
+        return rests[i].shownOrigin.x
+    }
+
+    /// Root-space vertical origin before Float conversion or device-pixel snapping.
+    public func exactYF64(_ id: NodeId) -> Double? {
+        guard let i = slot(id), nodes[i].last.isPresented else { return nil }
+        return rests[i].shownOrigin.y
+    }
+
+    /// The unrounded presentation, precise vertical origin and anchor for
+    /// one scroll pose. All three values come from the same scene slot.
+    public func exactScrollPose(_ id: NodeId) -> (MotionRect, Double, Float)? {
+        guard let i = slot(id), nodes[i].last.isPresented else { return nil }
+        return (rests[i].exactShown, rests[i].shownOrigin.y, nodeAnchor(i).y)
+    }
+
+    /// The unrounded target and its full-precision vertical origin for a
+    /// moving node. A stationary node has no separate resting pose.
+    public func exactRestWithYF64(_ id: NodeId) -> (MotionRect, Double)? {
+        guard let i = slot(id), rests[i].moving else { return nil }
+        return (rests[i].rect, rests[i].restOrigin.y)
+    }
+
+    public func exactRestYF64(_ id: NodeId) -> Double? {
+        guard let i = slot(id), rests[i].moving else { return nil }
+        return rests[i].restOrigin.y
+    }
+
+    public func anchorFrac(_ id: NodeId) -> Vec2? {
+        guard let i = slot(id) else { return nil }
+        return nodeAnchor(i)
+    }
+
+    public func presenceScales(_ id: NodeId) -> Bool {
+        guard !store.reducedMotion, let i = slot(id) else { return false }
+        let (from, to) = presence(i).pair
+        return abs(from.1 - 1) > 1e-5 || abs(to.1 - 1) > 1e-5
     }
 
     public func rest(_ id: NodeId) -> MotionRect? {
         guard let i = slot(id) else { return nil }
         let r = rests[i]
-        return r.moving ? snapRect(r.rect, pixelScale: store.pixelScale) : nil
+        guard r.moving else { return nil }
+        let shown = r.exactShown
+        // A host can change its scale between frames. Compare on the grid
+        // the user has actually seen, leaving exactRest unquantized.
+        let target = snapRect(r.rect, pixelScale: presentedScale)
+        return target == snapRect(shown, pixelScale: presentedScale) ? nil : target
     }
 
     /// Unquantized resting rect matching ``rest(_:)`` (before 1/64 device-px snapping),
@@ -1045,7 +1247,7 @@ public struct Scene: Sendable {
 
     public func isExiting(_ id: NodeId) -> Bool {
         guard !exitingNodes.isEmpty, let i = slot(id), nodes[i].alive else { return false }
-        return nodes[i].presence.isExiting
+        return isExiting(i)
     }
 
     public func currentRect(_ id: NodeId) -> MotionRect? {
@@ -1062,11 +1264,11 @@ public struct Scene: Sendable {
 
     public func isEdgeAnimating(_ id: NodeId) -> Bool {
         guard let i = slot(id), nodes[i].alive else { return false }
-        if nodes[i].path != nil { return true }
-        if let tid = nodes[i].tracks[Int(Props.FRAME.id.rawValue)], store.isActive(tid) {
+        if nodes[i].hasPath { return true }
+        if let tid = hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)], store.isActive(tid) {
             return true
         }
-        if let tid = nodes[i].tracks[Int(Props.TRAVEL.id.rawValue)], store.isActive(tid) {
+        if let tid = hotTracks[nodes[i].hotSlot][Int(Props.TRAVEL.id.rawValue)], store.isActive(tid) {
             return true
         }
         return false
@@ -1103,7 +1305,7 @@ public struct Scene: Sendable {
     ) {
         guard let i = slot(id) else { return }
         let old = nodes[i].frame
-        if old == frame && nodes[i].path == nil && nodes[i].tracks[Int(Props.FRAME.id.rawValue)] == nil {
+        if old == frame && !nodes[i].hasPath && hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] == nil {
             return
         }
         if frame.width != old.width {
@@ -1112,14 +1314,14 @@ public struct Scene: Sendable {
         if frame.height != old.height {
             rebaseVertical(i, dh: frame.height - old.height)
         }
-        let hadPath = nodes[i].path != nil
+        let hadPath = nodes[i].hasPath
         if anim == .instant && !hadPath && inFlightTo(id, Props.FRAME, frame) {
             return
         }
         if anim == .instant && (hadPath || store.isAnimating(id, Props.FRAME)) {
             endPath(i)
             nodes[i].frame = frame
-            if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] != nil || store.has(id, Props.FRAME) {
+            if hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] != nil || store.has(id, Props.FRAME) {
                 trackSet(i, Props.FRAME, frame)
             }
             markDirty(i)
@@ -1133,7 +1335,7 @@ public struct Scene: Sendable {
 
         if anim.travel == .screen && !store.reducedMotion {
             let destOrigin = parentTargetOrigin(i)
-            if !forceScreenRetarget, let path = nodes[i].path,
+            if !forceScreenRetarget, let path = screenPath(i),
                nodes[i].frame == frame,
                path.endLocal == frame,
                abs(path.origin.x - destOrigin.x) < 1e-4,
@@ -1142,7 +1344,7 @@ public struct Scene: Sendable {
             }
             let curPos: (Float, Float, Float, Float)
             let curVel: (Float, Float, Float, Float)
-            if let path = nodes[i].path {
+            if let path = screenPath(i) {
                 let e = pathDual(i, path: path, origin: path.origin)
                 curPos = (e.0.x, e.1.x, e.2.x, e.3.x)
                 if forceScreenRetarget, let motion = launchEndpoints[id], let travel = get(id, Props.TRAVEL) {
@@ -1196,7 +1398,7 @@ public struct Scene: Sendable {
             let lv = MotionLanes(wv.0 - pvx, wv.1 - pvy, wv.2 - pvx, wv.3 - pvy)
             endPath(i)
             trackSet(i, Props.FRAME, local)
-            if let tid = nodes[i].tracks[Int(Props.FRAME.id.rawValue)] {
+            if let tid = hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] {
                 let smooth = Anim<MotionRect>(curve: .spring(MotionTokens.SMOOTH))
                 store.animateRaw(
                     tid.indexInt,
@@ -1210,18 +1412,21 @@ public struct Scene: Sendable {
                     laneVelocities: lv
                 )
             }
-        } else if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] == nil {
+        } else if hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] == nil {
             trackSet(i, Props.FRAME, old)
         }
 
         nodes[i].frame = frame
-        guard let tid = nodes[i].tracks[Int(Props.FRAME.id.rawValue)] else { return }
+        guard let tid = hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] else { return }
         let ti = tid.indexInt
         let cur = store.laneTargets4(ti)
         let e = frame.edges
         let eArr = [e.0, e.1, e.2, e.3]
         var curArr = [cur.0, cur.1, cur.2, cur.3]
 
+        // One frame track owns all four edges. Attach its completion only
+        // after scheduling the last lane so earlier lanes cannot cancel it.
+        let token = anim.y.token != 0 ? anim.y.token : anim.x.token
         if let (lead, trail) = anim.lead {
             for axis in 0..<2 {
                 let a = axis
@@ -1231,7 +1436,7 @@ public struct Scene: Sendable {
                 tgA[a] = eArr[a]
                 _ = store.animateRaw(
                     ti, targets: tgA, count: 4, curve: sa.curve, blend: sa.blend,
-                    delay: sa.delay, velocityRule: sa.velocityRule, token: sa.token, laneVelocities: nil
+                    delay: sa.delay, velocityRule: sa.velocityRule, token: 0, laneVelocities: nil, restWithin: sa.restWithin
                 )
                 curArr[a] = eArr[a]
 
@@ -1239,7 +1444,7 @@ public struct Scene: Sendable {
                 tgB[b] = eArr[b]
                 _ = store.animateRaw(
                     ti, targets: tgB, count: 4, curve: sb.curve, blend: sb.blend,
-                    delay: sb.delay, velocityRule: sb.velocityRule, token: sb.token, laneVelocities: nil
+                    delay: sb.delay, velocityRule: sb.velocityRule, token: axis == 1 ? token : 0, laneVelocities: nil, restWithin: sb.restWithin
                 )
                 curArr[b] = eArr[b]
             }
@@ -1249,14 +1454,17 @@ public struct Scene: Sendable {
             let tgX = MotionLanes(e.0, cur.1, e.2, cur.3)
             _ = store.animateRaw(
                 ti, targets: tgX, count: 4, curve: anim.x.curve, blend: anim.x.blend,
-                delay: anim.x.delay, velocityRule: anim.x.velocityRule, token: anim.x.token, laneVelocities: nil
+                delay: anim.x.delay, velocityRule: anim.x.velocityRule, token: 0, laneVelocities: nil, restWithin: anim.x.restWithin
             )
             let tgY = MotionLanes(e.0, e.1, e.2, e.3)
             _ = store.animateRaw(
                 ti, targets: tgY, count: 4, curve: anim.y.curve, blend: anim.y.blend,
-                delay: anim.y.delay, velocityRule: anim.y.velocityRule, token: anim.y.token, laneVelocities: nil
+                delay: anim.y.delay, velocityRule: anim.y.velocityRule, token: token, laneVelocities: nil, restWithin: anim.y.restWithin
             )
         }
+        // Both edge animations operate on the same scene-owned frame track.
+        // Raw writes also serve store clients and clear ownership by default.
+        store.tMeta[ti].sceneOwned = true
         markDirty(i)
     }
 
@@ -1294,7 +1502,7 @@ public struct Scene: Sendable {
         var error: Float = 0
         for slot in order {
             let i = Int(slot)
-            guard nodes[i].alive, let p = nodes[i].last else { continue }
+            guard nodes[i].alive, let p = presentedSlot(i) else { continue }
             let w = worldDual(i)
             let o = originDual(i)
             let ideal = (o.0.x, o.1.x, o.0.x + w.2.x - w.0.x, o.1.x + w.3.x - w.1.x)
@@ -1317,7 +1525,7 @@ public struct Scene: Sendable {
 
     internal func lanesDual(_ i: Int, _ p: PropId, into out: inout [SceneDual]) {
         let pid = Int(p.rawValue)
-        guard let tid = nodes[i].tracks[pid], let (x, v) = sample(tid) else {
+        guard let tid = hotTracks[nodes[i].hotSlot][pid], let (x, v) = sample(tid) else {
             return
         }
         for k in 0..<out.count {
@@ -1326,7 +1534,7 @@ public struct Scene: Sendable {
     }
 
     internal func worldDual(_ i: Int) -> (SceneDual, SceneDual, SceneDual, SceneDual) {
-        if let path = nodes[i].path {
+        if let path = screenPath(i) {
             return pathDual(i, path: path, origin: parentTargetOrigin(i))
         }
         return laidDual(i)
@@ -1359,14 +1567,14 @@ public struct Scene: Sendable {
     internal func originDual(_ i: Int) -> (SceneDual, SceneDual) {
         let w = worldDual(i)
         var off = [SceneDual.c(0), SceneDual.c(0)]
-        if nodes[i].path == nil {
+        if !nodes[i].hasPath {
             let base = nodes[i].baseOffset
             off = [SceneDual.c(base.x), SceneDual.c(base.y)]
             lanesDual(i, Props.OFFSET.id, into: &off)
         }
         var p = [SceneDual.c(1.0)]
         lanesDual(i, Props.PRESENCE.id, into: &p)
-        let (at0, at1) = nodes[i].presence.pair
+        let (at0, at1) = presence(i).pair
         let oneMinusP = SceneDual.c(1.0).sub(p[0])
         @inline(__always) func fx(_ k: Int) -> SceneDual {
             SceneDual.c(fxAt(at0, k)).mul(oneMinusP).add(SceneDual.c(fxAt(at1, k)).mul(p[0]))
@@ -1414,37 +1622,43 @@ public struct Scene: Sendable {
         toRemove.removeAll(keepingCapacity: true)
 
         for ev in store.events {
-            if case let .settled(_, node, p) = ev, p == Props.PRESENCE.id {
-                guard let i = slot(node) else { continue }
-                let acts = nodes[i].phaseStep(exiting: &exitingNodes, .settle)
-                for act in acts {
-                    if case .retire = act {
-                        toRemove.append(UInt32(i))
-                    }
-                }
-            }
-        }
-
-        var retire = toRemove
-        toRemove.removeAll(keepingCapacity: true)
-        for (tid, node, p) in store.touchedTracks() where p == Props.PRESENCE.id {
-            guard let ui = index[node.rawValue] else { continue }
-            let i = Int(ui)
-            if !nodes[i].presence.isExiting || retire.contains(ui) { continue }
-            guard let vals = store.valuesOf(tid), let pv = vals.first else { continue }
-            let acts = nodes[i].phaseStep(exiting: &exitingNodes, .faded(p: pv))
+            guard case let .settled(_, node, p) = ev,
+                  p == Props.PRESENCE.id || p == Props.PRESENCE_OPACITY.id,
+                  let i = slot(node),
+                  store.isSettled(node, Props.PRESENCE.id),
+                  store.isSettled(node, Props.PRESENCE_OPACITY.id) else { continue }
+            let acts = phaseStep(i, .settle)
             for act in acts {
-                if case .retire = act {
-                    retire.append(ui)
+                if case .retire = act, !nodes[i].retiring {
+                    nodes[i].retiring = true
+                    toRemove.append(UInt32(i))
                 }
             }
         }
-        toRemove = retire
 
-        for (tid, node, p) in store.touchedTracks() {
-            guard let i = slot(node) else { continue }
+        // Retire an invisible tail as soon as its fade drops below one byte.
+        // With independent timing only the effects track determines visibility.
+        for tid in store.touchedBuffer {
+            guard let (node, p) = store.owner(tid),
+                  p == Props.PRESENCE.id || p == Props.PRESENCE_OPACITY.id,
+                  let ui = index[node.rawValue] else { continue }
+            let i = Int(ui)
+            if !isExiting(i) || nodes[i].retiring { continue }
+            if p == Props.PRESENCE.id, hasTrack(i, Props.PRESENCE_OPACITY) { continue }
+            guard let pv = store.valuesOf(tid)?.first else { continue }
+            let acts = phaseStep(i, .faded(p: pv))
+            for act in acts {
+                if case .retire = act, !nodes[i].retiring {
+                    nodes[i].retiring = true
+                    toRemove.append(ui)
+                }
+            }
+        }
+
+        for tid in store.touchedBuffer {
+            guard let (node, p) = store.owner(tid), let i = slot(node) else { continue }
             let pid = Int(p.rawValue)
-            nodes[i].tracks[pid] = tid
+            hotTracks.set(&nodes[i].hotSlot, pid, tid)
             markChanged(i, p)
         }
 
@@ -1452,17 +1666,17 @@ public struct Scene: Sendable {
         var k = 0
         while k < travelling.count {
             let i = Int(travelling[k])
-            let travelTid = nodes[i].tracks[Int(Props.TRAVEL.id.rawValue)]
+            let travelTid = hotTracks[nodes[i].hotSlot][Int(Props.TRAVEL.id.rawValue)]
             let arrived = travelTid.map { !store.isActive($0) } ?? true
             if arrived && !ancestorMoving(i) {
-                let endLocal = nodes[i].path?.endLocal ?? nodes[i].frame
+                let endLocal = screenPath(i)?.endLocal ?? nodes[i].frame
                 endPath(i)
                 trackSet(i, Props.FRAME, endLocal)
                 continue
             }
             let po = parentTargetOrigin(i)
-            nodes[i].path?.origin = po
-            if !launchEndpoints.isEmpty, let path = nodes[i].path {
+            paths[nodes[i].id]?.origin = po
+            if !launchEndpoints.isEmpty, let path = screenPath(i) {
                 launchEndpoints[nodes[i].id]?.sample(at: store.now, rect: path.endLocal.translated(po))
             }
             k += 1
@@ -1473,7 +1687,9 @@ public struct Scene: Sendable {
         }
 
         out.removeAll(keepingCapacity: true)
+        paintChanged.removeAll(keepingCapacity: true)
         if !late.isEmpty {
+            paintChanged.append(contentsOf: late.lazy.map(\.id))
             out.append(contentsOf: late)
             late.removeAll(keepingCapacity: true)
         }
@@ -1491,11 +1707,15 @@ public struct Scene: Sendable {
         }
         if exitingSlot != Self.noneIdx {
             let i = Int(exitingSlot)
-            if !nodes[i].alive || !nodes[i].presence.isExiting {
-                exitingSlot = index.values.first { nodes[Int($0)].presence.isExiting } ?? Self.noneIdx
+            if !nodes[i].alive || !isExiting(i) {
+                exitingSlot = index.values.first { isExiting(Int($0)) } ?? Self.noneIdx
             }
         }
+        toRemove.removeAll(keepingCapacity: true)
         exitedCarry.end()
+        // Retiring a subtree can complete or cancel a token after tick. Include those
+        // events in this frame and seal them so they are not emitted a second time.
+        store.eventCarry.end()
 
         let animating = store.running
         if let trace {
@@ -1520,7 +1740,7 @@ public struct Scene: Sendable {
             snapshotNodes.reserveCapacity(order.count)
             for ui in order {
                 let i = Int(ui)
-                guard nodes[i].alive, let last = nodes[i].last else { continue }
+                guard nodes[i].alive, let last = presentedSlot(i) else { continue }
                 snapshotNodes.append(last)
             }
             let positions: [NodeId: UInt32]
@@ -1558,11 +1778,13 @@ public struct Scene: Sendable {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree again;
     /// one only `paintDirty` presents alone.
     private mutating func presentDirty() {
+        let scale = store.pixelScale
+        if scale != presentedScale { markAllDirty() }
+        defer { presentedScale = scale }
         if !forceFullPresent && !dirtyAll && dirtySlots.isEmpty {
             return
         }
         let firstChange = out.count
-        let scale = store.pixelScale
         let reduced = store.reducedMotion
         let cap = max(order.count / 2, 8)
         if !forceFullPresent && !dirtyAll && dirtySlots.count <= cap {
@@ -1630,7 +1852,7 @@ public struct Scene: Sendable {
                         targetOrigin = parentTargetOrigin(i)
                         lastParent = parent
                     }
-                    let p = computePresented(
+                    presentNode(
                         i,
                         scale: scale,
                         reduced: reduced,
@@ -1638,8 +1860,6 @@ public struct Scene: Sendable {
                         parentDirty: parentDirty,
                         targetOrigin: targetOrigin
                     )
-                    nodes[i].last = p
-                    out.append(p)
                 }
             }
             dirtySlots.removeAll(keepingCapacity: true)
@@ -1672,7 +1892,7 @@ public struct Scene: Sendable {
                     targetOrigin = parentTargetOrigin(i)
                     lastParent = parent
                 }
-                let p = computePresented(
+                presentNode(
                     i,
                     scale: scale,
                     reduced: reduced,
@@ -1680,8 +1900,6 @@ public struct Scene: Sendable {
                     parentDirty: parentDirty,
                     targetOrigin: targetOrigin
                 )
-                nodes[i].last = p
-                out.append(p)
             }
         }
         for slotIdx in order {
@@ -1695,18 +1913,20 @@ public struct Scene: Sendable {
     private func ancestorMoving(_ i: Int) -> Bool {
         var p = nodes[i].parent
         while p != Self.noneIdx {
-            let entries = nodes[Int(p)].tracks.entries
-            if !entries.isEmpty {
+            let tracks = hotTracks[nodes[Int(p)].hotSlot]
+            if !tracks.isEmpty {
                 @inline(__always)
                 func isPropActive(_ prop: PropId) -> Bool {
-                    let idx = Int(prop.rawValue)
-                    guard idx < entries.count, let tid = entries[idx] else { return false }
+                    guard let tid = tracks[Int(prop.rawValue)] else { return false }
                     return store.isActive(tid)
                 }
                 if isPropActive(Props.FRAME.id)
                     || isPropActive(Props.TRAVEL.id)
                     || isPropActive(Props.OFFSET.id)
                     || isPropActive(Props.PRESENCE.id)
+                    || isPropActive(Props.PRESENCE_OPACITY.id)
+                    || isPropActive(Props.ROTATE_Y.id)
+                    || isPropActive(Props.ROTATE_X.id)
                     || isPropActive(Props.UNIFORM_SCALE.id)
                     || isPropActive(Props.OPACITY.id)
                     || isPropActive(Props.BLUR_SCALAR.id) {
@@ -1720,41 +1940,38 @@ public struct Scene: Sendable {
 
     internal func values(_ i: Int, _ p: PropId) -> ArraySlice<Float>? {
         let pid = Int(p.rawValue)
-        guard let tid = nodes[i].tracks[pid] else { return nil }
+        guard let tid = hotTracks[nodes[i].hotSlot][pid] else { return nil }
         return store.valuesOf(tid)
     }
 
     private func targets4(_ i: Int, _ p: PropId) -> (Float, Float, Float, Float)? {
         let pid = Int(p.rawValue)
-        guard let tid = nodes[i].tracks[pid] else { return nil }
-        var buf = [Float](repeating: 0, count: 4)
-        guard store.targetsOf(tid, into: &buf) else { return nil }
-        return (buf[0], buf[1], buf[2], buf[3])
+        guard let tid = hotTracks[nodes[i].hotSlot][pid] else { return nil }
+        guard let buf = store.targetLanes(tid) else { return nil }
+        return (buf.l0, buf.l1, buf.l2, buf.l3)
     }
 
     private func target1(_ i: Int, _ p: PropId) -> Float? {
         let pid = Int(p.rawValue)
-        guard let tid = nodes[i].tracks[pid] else { return nil }
-        var buf = [Float](repeating: 0, count: 1)
-        guard store.targetsOf(tid, into: &buf) else { return nil }
-        return buf[0]
+        guard let tid = hotTracks[nodes[i].hotSlot][pid] else { return nil }
+        return store.targetLanes(tid)?.l0
     }
 
-    private func restOf(_ i: Int, reduced: Bool, targetOrigin: Vec2) -> MotionRect {
+    private func restOf(_ i: Int, reduced: Bool, targetOrigin: Vec2) -> (MotionRect, ScenePoint64) {
         let n = nodes[i]
         let parent = n.parent
         let own: Vec2
-        if let tid = n.tracks[Int(Props.OFFSET.id.rawValue)] {
-            var buf = [Float](repeating: 0, count: 2)
-            own = store.targetsOf(tid, into: &buf) ? Vec2(buf[0], buf[1]) : n.baseOffset
+        if let tid = hotTracks[n.hotSlot][Int(Props.OFFSET.id.rawValue)], let target = store.targetLanes(tid) {
+            own = Vec2(target.l0, target.l1)
         } else {
             own = n.baseOffset
         }
         let world: MotionRect
-        if let path = n.path {
-            var tp = [Float](repeating: 1.0, count: 2)
-            if let tid = n.tracks[Int(Props.TRAVEL.id.rawValue)] {
-                _ = store.targetsOf(tid, into: &tp)
+        let worldOrigin: ScenePoint64
+        if let path = screenPath(i) {
+            var tp = MotionLanes(1, 1)
+            if let tid = hotTracks[n.hotSlot][Int(Props.TRAVEL.id.rawValue)], let target = store.targetLanes(tid) {
+                tp = target
             }
             let s = path.start.edges
             let e = path.endLocal.translated(targetOrigin).translated(own).edges
@@ -1764,20 +1981,42 @@ public struct Scene: Sendable {
                 s.2 + (e.2 - s.2) * tp[0],
                 s.3 + (e.3 - s.3) * tp[1]
             )
+            worldOrigin = ScenePoint64.zero.translated(world.origin)
         } else {
-            let origin = (parent == Self.noneIdx) ? Vec2.zero : rests[Int(parent)].origin
+            let origin = (parent == Self.noneIdx) ? ScenePoint64.zero : rests[Int(parent)].restOrigin
             let local: MotionRect
             if let t4 = targets4(i, Props.FRAME.id) {
                 local = MotionRect.fromEdges(t4.0, t4.1, t4.2, t4.3)
             } else {
                 local = n.frame
             }
-            world = local.translated(origin).translated(own)
+            world = local
+            worldOrigin = origin.translated(local.origin).translated(own)
         }
         let p = target1(i, Props.PRESENCE.id) ?? 1.0
-        let (at0, at1) = n.presence.pair
-        let s = sampleFx(at0, at1, p, reduced: reduced)
-        return world.translated(Vec2(s.2 + s.4 * world.width, s.3 + s.5 * world.height))
+        let (at0, at1) = presence(i).pair
+        let effects = target1(i, Props.PRESENCE_OPACITY.id) ?? p
+        let s = sampleFxSplit(at0, at1, p, effects, reduced: reduced)
+        let rest = worldOrigin.translated(Vec2(s.2 + s.4 * world.width, s.3 + s.5 * world.height))
+        return (rest.placing(world), rest)
+    }
+
+    private mutating func presentNode(
+        _ i: Int, scale: Float, reduced: Bool, ownDirty: Bool, parentDirty: Bool, targetOrigin: Vec2
+    ) {
+        let previous = ownDirty ? nil : presentedSlot(i)
+        let world = nodes[i].world
+        let exact = rests[i].exactShown
+        let rest = rests[i]
+        let p = computePresented(
+            i, scale: scale, reduced: reduced, ownDirty: ownDirty,
+            parentDirty: parentDirty, targetOrigin: targetOrigin
+        )
+        storeLastPose(i, p)
+        out.append(p)
+        if let previous, samePaintPose(previous, p, world, nodes[i].world,
+                                      exact, rests[i].exactShown, rest, rests[i]) { return }
+        paintChanged.append(p.id)
     }
 
     private mutating func computePresented(
@@ -1789,27 +2028,29 @@ public struct Scene: Sendable {
         targetOrigin: Vec2
     ) -> Presented {
         let parent = nodes[i].parent
-        let parentOrigin = (parent == Self.noneIdx) ? Vec2.zero : nodes[Int(parent)].origin
-        let hasTracks = !nodes[i].tracks.entries.isEmpty
+        let parentOrigin = (parent == Self.noneIdx) ? ScenePoint64.zero : rests[Int(parent)].shownOrigin
+        let hasTracks = !hotTracks[nodes[i].hotSlot].isEmpty
 
         // Resting fast path: a still, track-less node with identity presence. It must produce exactly
         // what the full path below would (ride offsets, `exactShown`, rest bookkeeping).
-        if !hasTracks && nodes[i].path == nil && nodes[i].presence.isResting
-            && !nodes[i].rideTrailing && nodes[i].rideVertical == 0.0 && nodes[i].reveal == nil {
-            let at1 = nodes[i].presence.pair.1
+        if !hasTracks && !nodes[i].hasPath && isResting(i)
+            && !nodes[i].rideTrailing && nodeRideVertical(i) == 0.0 && nodeReveal(i) == nil {
+            let at1 = presence(i).pair.1
             if at1.0 == 1.0 && at1.1 == 1.0 && at1.2 == 0.0 && at1.3 == 0.0
                 && at1.4 == 0.0 && at1.5 == 0.0 && at1.6 == 0.0 && at1.7 == 0.0 && at1.8 == 1.0 {
-                let world = nodes[i].frame.translated(parentOrigin)
-                let shown = world.translated(nodes[i].baseOffset)
+                let position = parentOrigin.translated(nodes[i].frame.origin)
+                let world = position.placing(nodes[i].frame)
+                let shownOrigin = position.translated(nodes[i].baseOffset)
+                let shown = shownOrigin.placing(nodes[i].frame)
                 let sx = max(0, nodes[i].baseScale2D.x)
                 let sy = max(0, nodes[i].baseScale2D.y)
                 let blur = nodes[i].baseBlur < 1.0 / 64.0 ? 0.0 : max(0, nodes[i].baseBlur)
-                let anchor = Vec2(shown.left + nodes[i].anchor.x * shown.width, shown.top + nodes[i].anchor.y * shown.height)
+                let anchor = Vec2(shown.left + nodeAnchor(i).x * shown.width, shown.top + nodeAnchor(i).y * shown.height)
                 var fl: UInt32 = 0
                 if ownDirty && !parentDirty { fl |= TraceFlags.animated }
                 if parentDirty {
                     fl |= TraceFlags.ancestorAnimated
-                    let pb = nodes[Int(parent)].last.map { ($0.flags >> 8) & 0xff | ($0.flags >> 16) & 0xff } ?? 0
+                    let pb = nodes[Int(parent)].last.parentIntent
                     fl |= pb << 16
                 }
                 if blur > 0 { fl |= TraceFlags.filtered }
@@ -1822,25 +2063,27 @@ public struct Scene: Sendable {
                     revealClip: nil,
                     opacity: nodes[i].opacity.clamped(to: 0...1),
                     transform: Transform2D(tx: 0, ty: 0, sx: sx, sy: sy, rot: nodes[i].baseRotate),
+                    rotateY: nodes[i].baseRotateY,
+                    rotateX: nodes[i].baseRotateX,
                     anchor: anchor,
                     blur: blur,
-                    corners: nodes[i].radius,
-                    fill: nodes[i].hasFill ? nodes[i].fill : nil,
+                    corners: nodeVisual(nodes[i]).radius,
+                    fill: nodes[i].hasFill ? nodeVisual(nodes[i]).fill : nil,
                     border: nodes[i].hasBorder ? nodes[i].border : nil,
                     mask: Mask(inset: .zeroValue, feather: .zeroValue),
-                    phase: nodes[i].presence.public(nodes[i].generation),
-                    inFlow: !nodes[i].presence.isExiting || !nodes[i].transition.popLayout,
+                    phase: presence(i).public(nodes[i].generation),
+                    inFlow: !isExiting(i) || !nodeTransition(i).popLayout,
                     flags: fl,
                     draw: 1.0,
                     presence: 1.0,
                     isMoving: false
                 )
-                let parentStill = parent == Self.noneIdx || rests[Int(parent)].origin == nodes[Int(parent)].origin
-                let restRect = parentStill ? shown : restOf(i, reduced: reduced, targetOrigin: targetOrigin)
+                let parentStill = parent == Self.noneIdx || rests[Int(parent)].isStationary
+                let (restRect, restOrigin) = parentStill ? (shown, shownOrigin) : restOf(i, reduced: reduced, targetOrigin: targetOrigin)
                 nodes[i].world = world
-                nodes[i].origin = Vec2(shown.left, shown.top)
-                nodes[i].exactShown = shown
-                rests[i] = SceneRest(rect: restRect, origin: Vec2(restRect.left, restRect.top), moving: restRect != shown)
+                rests[i] = SceneRest(shownOrigin: shownOrigin, restOrigin: restOrigin,
+                                     right: restRect.right, bottom: restRect.bottom, moving: restRect != shown,
+                                     shownRight: shown.right, shownBottom: shown.bottom, target: outPresented.targetRect)
                 return outPresented
             }
         }
@@ -1856,7 +2099,9 @@ public struct Scene: Sendable {
         }
 
         let world: MotionRect
-        if let path = n.path {
+        let worldOrigin: ScenePoint64
+        let extents: MotionRect
+        if let path = screenPath(i) {
             let tp: (Float, Float)
             if let vals = values(i, Props.TRAVEL.id), vals.count >= 2 {
                 let b = vals.startIndex
@@ -1872,6 +2117,8 @@ public struct Scene: Sendable {
                 s.2 + (e.2 - s.2) * tp.0,
                 s.3 + (e.3 - s.3) * tp.1
             )
+            worldOrigin = ScenePoint64.zero.translated(world.origin)
+            extents = world
         } else {
             let local: MotionRect
             if let vals = values(i, Props.FRAME.id), vals.count >= 4 {
@@ -1880,23 +2127,26 @@ public struct Scene: Sendable {
             } else {
                 local = n.frame
             }
-            var w = local.translated(parentOrigin)
+            var position = parentOrigin.translated(local.origin)
             if n.rideTrailing && parent != Self.noneIdx {
                 let pn = nodes[Int(parent)]
-                let newX = local.left + parentOrigin.x + (pn.world.width - pn.frame.width)
-                w = MotionRect.fromXYWH(newX, w.top, local.width, local.height)
+                position.x += Double(pn.world.width) - Double(pn.frame.width)
             }
-            if n.rideVertical != 0.0 && parent != Self.noneIdx {
+            if nodeRideVertical(i) != 0.0 && parent != Self.noneIdx {
                 let pn = nodes[Int(parent)]
-                let newY = local.top + ((parentOrigin.y + pn.world.height * n.rideVertical) - pn.frame.height * n.rideVertical)
-                w = MotionRect.fromXYWH(w.left, newY, local.width, local.height)
+                let fraction = Double(nodeRideVertical(i))
+                position.y = Double(local.top)
+                    + ((parentOrigin.y + Double(pn.world.height) * fraction) - Double(pn.frame.height) * fraction)
             }
-            world = w
+            worldOrigin = position
+            extents = local
+            world = position.placing(local)
         }
 
         let p = values(i, Props.PRESENCE.id)?.first ?? 1.0
-        let (at0, at1) = n.presence.pair
-        let s = sampleFx(at0, at1, p, reduced: reduced)
+        let (at0, at1) = presence(i).pair
+        let effects = values(i, Props.PRESENCE_OPACITY.id)?.first ?? p
+        let s = sampleFxSplit(at0, at1, p, effects, reduced: reduced)
 
         let ownOpacity = values(i, Props.OPACITY.id)?.first ?? n.opacity
         let ownUniformScale = values(i, Props.UNIFORM_SCALE.id)?.first ?? 1.0
@@ -1909,7 +2159,7 @@ public struct Scene: Sendable {
         }
         let ownRotation = values(i, Props.ROTATE.id)?.first ?? n.baseRotate
         let rotation: Float
-        if let path = n.path, let sr = path.startRotation {
+        if let path = screenPath(i), let sr = path.startRotation {
             let tp: (Float, Float)
             if let vals = values(i, Props.TRAVEL.id), vals.count >= 2 {
                 let b = vals.startIndex
@@ -1927,7 +2177,7 @@ public struct Scene: Sendable {
             let b = rv.startIndex
             radius = Corners(rv[b], rv[b + 1], rv[b + 2], rv[b + 3])
         } else {
-            radius = n.radius
+            radius = nodeVisual(n).radius
         }
         let fill: MotionColor?
         if n.hasFill {
@@ -1935,9 +2185,9 @@ public struct Scene: Sendable {
                 let b = fv.startIndex
                 fill = MotionColor.fromLanes(MotionLanes(fv[b], fv[b + 1], fv[b + 2], fv[b + 3]))
             } else {
-                fill = n.fill
+                fill = nodeVisual(n).fill
             }
-        } else if let tid = n.tracks[Int(Props.FILL.id.rawValue)], let fv = store.valuesOf(tid), fv.count >= 4 {
+        } else if let tid = hotTracks[n.hotSlot][Int(Props.FILL.id.rawValue)], let fv = store.valuesOf(tid), fv.count >= 4 {
             let b = fv.startIndex
             fill = MotionColor.fromLanes(MotionLanes(fv[b], fv[b + 1], fv[b + 2], fv[b + 3]))
         } else {
@@ -1963,12 +2213,10 @@ public struct Scene: Sendable {
             ownMask = .zeroValue
         }
 
-        let appliedOwn = (n.path != nil) ? Vec2.zero : ownOffset
-        let offset = Vec2(
-            appliedOwn.x + s.2 + s.4 * world.width,
-            appliedOwn.y + s.3 + s.5 * world.height
-        )
-        let shown = world.translated(offset)
+        let appliedOwn = (n.hasPath) ? Vec2.zero : ownOffset
+        let transitionOffset = Vec2(s.2 + s.4 * extents.width, s.3 + s.5 * extents.height)
+        let shownOrigin = worldOrigin.translated(appliedOwn).translated(transitionOffset)
+        let shown = shownOrigin.placing(extents)
         let sx = max(0, ownUniformScale * ownScale2D.x * s.1)
         let sy = max(0, ownUniformScale * ownScale2D.y * s.1)
         var blur = max(0, ownBlur + s.6)
@@ -1978,7 +2226,7 @@ public struct Scene: Sendable {
 
         var mask = Mask(inset: ownMask, feather: .zeroValue)
         var revealClip: MotionRect? = nil
-        if let rv = n.reveal {
+        if let rv = nodeReveal(i) {
             let hidden = s.7.clamped(to: 0...1)
             if hidden > 0 {
                 switch rv.edge {
@@ -2003,16 +2251,14 @@ public struct Scene: Sendable {
             }
         }
 
-        let anchor = Vec2(shown.left + n.anchor.x * shown.width, shown.top + n.anchor.y * shown.height)
+        let anchor = Vec2(shown.left + nodeAnchor(i).x * shown.width, shown.top + nodeAnchor(i).y * shown.height)
 
         var fl: UInt32 = 0
         var ownBits: UInt32 = 0
-        for (k, entry) in n.tracks.entries.enumerated() {
-            if let tid = entry, store.isActive(tid) {
-                ownBits |= TraceIntent.forProp(PropId(UInt16(k)))
-            }
+        hotTracks[n.hotSlot].forEach { prop, tid in
+            if store.isActive(tid) { ownBits |= TraceIntent.forProp(prop) }
         }
-        if n.path != nil {
+        if n.hasPath {
             ownBits |= TraceIntent.position | TraceIntent.size
         }
         if ownBits != 0 || (ownDirty && !parentDirty) {
@@ -2020,14 +2266,14 @@ public struct Scene: Sendable {
         }
         if parentDirty {
             fl |= TraceFlags.ancestorAnimated
-            let pb = nodes[Int(parent)].last.map { ($0.flags >> 8) & 0xff | ($0.flags >> 16) & 0xff } ?? 0
+            let pb = nodes[Int(parent)].last.parentIntent
             fl |= pb << 16
         }
         fl |= ownBits << 8
         if !mask.isNone { fl |= TraceFlags.clipped }
         if blur > 0 { fl |= TraceFlags.filtered }
 
-        let inFlow = !n.presence.isExiting || !n.transition.popLayout
+        let inFlow = !isExiting(i) || !nodeTransition(i).popLayout
         let snapped = snapRect(shown, pixelScale: scale)
         let outPresented = Presented(
             id: n.id,
@@ -2037,13 +2283,15 @@ public struct Scene: Sendable {
             revealClip: revealClip,
             opacity: (ownOpacity * s.0).clamped(to: 0...1),
             transform: Transform2D(tx: 0, ty: 0, sx: sx, sy: sy, rot: rotation),
+            rotateY: values(i, Props.ROTATE_Y.id)?.first ?? n.baseRotateY,
+            rotateX: values(i, Props.ROTATE_X.id)?.first ?? n.baseRotateX,
             anchor: anchor,
             blur: blur,
             corners: radius,
             fill: fill,
             border: border,
             mask: mask,
-            phase: n.presence.public(n.generation),
+            phase: presence(i).public(n.generation),
             inFlow: inFlow,
             flags: fl,
             draw: s.8.clamped(to: 0...1),
@@ -2051,79 +2299,49 @@ public struct Scene: Sendable {
             isMoving: ownBits != 0
         )
 
-        let parentStill = parent == Self.noneIdx || rests[Int(parent)].origin == nodes[Int(parent)].origin
+        let parentStill = parent == Self.noneIdx || rests[Int(parent)].isStationary
         let ownStill: Bool
         if !hasTracks {
             ownStill = true
         } else {
             @inline(__always)
             func isPropSettled(_ pid: PropId) -> Bool {
-                guard let tid = nodes[i].tracks[Int(pid.rawValue)] else { return true }
+                guard let tid = hotTracks[nodes[i].hotSlot][Int(pid.rawValue)] else { return true }
                 return store.isSettled(tid)
             }
             ownStill = isPropSettled(Props.TRAVEL.id)
                 && isPropSettled(Props.FRAME.id)
                 && isPropSettled(Props.PRESENCE.id)
+                && isPropSettled(Props.PRESENCE_OPACITY.id)
                 && isPropSettled(Props.OFFSET.id)
         }
-        let restRect = (!nodes[i].rideTrailing && nodes[i].rideVertical == 0.0 && parentStill && ownStill) ? shown : restOf(i, reduced: reduced, targetOrigin: targetOrigin)
+        let still = !nodes[i].rideTrailing && nodeRideVertical(i) == 0 && parentStill && ownStill
+        let (restRect, restOrigin) = still ? (shown, shownOrigin) : restOf(i, reduced: reduced, targetOrigin: targetOrigin)
         // `exactShown` equals unquantized `shown` and backs `Scene.exactRect(_:)`.
         nodes[i].world = world
-        nodes[i].origin = Vec2(shown.left, shown.top)
-        nodes[i].exactShown = shown
-        rests[i] = SceneRest(rect: restRect, origin: Vec2(restRect.left, restRect.top), moving: restRect != shown)
+        rests[i] = SceneRest(shownOrigin: shownOrigin, restOrigin: restOrigin,
+                             right: restRect.right, bottom: restRect.bottom, moving: restRect != shown,
+                             shownRight: shown.right, shownBottom: shown.bottom, target: outPresented.targetRect)
         return outPresented
     }
 
     // MARK: - Slot & Intrusive Tree Management
 
     internal mutating func allocNodeSlot(id: NodeId, parent: UInt32, spec: NodeSpec) -> Int {
+        let node = Node(
+            id: id, parent: parent, spec: spec, transition: transitions.intern(id, spec.transition ?? .none),
+            visual: visuals.intern(id, spec.corners, spec.fill ?? .zeroValue)
+        )
         let idx: Int
         if let freeSlot = free.popLast() {
             idx = Int(freeSlot)
+            nodes[idx] = node
+            rests[idx] = SceneRest()
         } else {
             idx = nodes.count
-            nodes.append(Node(
-                id: id, parent: parent,
-                firstChild: Self.noneIdx, lastChild: Self.noneIdx,
-                nextSibling: Self.noneIdx, prevSibling: Self.noneIdx,
-                alive: true, frame: spec.rect, opacity: spec.opacity,
-                baseScale2D: spec.scale, baseRotate: spec.rotate, baseOffset: spec.offset,
-                baseBlur: spec.blur, radius: spec.corners,
-                fill: spec.fill ?? .zeroValue, border: spec.border ?? .zeroValue,
-                hasFill: spec.fill != nil, hasBorder: spec.border != nil,
-                transition: spec.transition ?? .none,
-                compatHadTransition: spec.transition != nil,
-                presence: .present(at0: fxIdentity, at1: fxIdentity),
-                generation: 0, anchor: Vec2(0.5, 0.5), reveal: nil, path: nil,
-                rideTrailing: false, rideVertical: 0.0,
-                tracks: NodeTracks(),
-                dirty: false, paintDirty: false, cascades: false, world: .zero, origin: .zero, last: nil
-            ))
+            nodes.append(node)
             rests.append(SceneRest())
-            index[id.rawValue] = UInt32(idx)
-            orderDirty = true
-            markDirty(idx)
-            return idx
         }
-        nodes[idx] = Node(
-            id: id, parent: parent,
-            firstChild: Self.noneIdx, lastChild: Self.noneIdx,
-            nextSibling: Self.noneIdx, prevSibling: Self.noneIdx,
-            alive: true, frame: spec.rect, opacity: spec.opacity,
-            baseScale2D: spec.scale, baseRotate: spec.rotate, baseOffset: spec.offset,
-            baseBlur: spec.blur, radius: spec.corners,
-            fill: spec.fill ?? .zeroValue, border: spec.border ?? .zeroValue,
-            hasFill: spec.fill != nil, hasBorder: spec.border != nil,
-            transition: spec.transition ?? .none,
-            compatHadTransition: spec.transition != nil,
-            presence: .present(at0: fxIdentity, at1: fxIdentity),
-            generation: 0, anchor: Vec2(0.5, 0.5), reveal: nil, path: nil,
-            rideTrailing: false, rideVertical: 0.0,
-            tracks: NodeTracks(),
-            dirty: false, paintDirty: false, cascades: false, world: .zero, origin: .zero, last: nil
-        )
-        rests[idx] = SceneRest()
         index[id.rawValue] = UInt32(idx)
         orderDirty = true
         markDirty(idx)
@@ -2132,6 +2350,7 @@ public struct Scene: Sendable {
 
     internal mutating func linkNodeSlot(_ i: Int, parent: UInt32) {
         let ui = UInt32(i)
+        if nodes[i].parent != parent { snapshotVisuals(i) }
         nodes[i].parent = parent
         if parent == Self.noneIdx {
             let tail = rootTail
@@ -2216,23 +2435,21 @@ public struct Scene: Sendable {
 
     /// Most commits retain sibling order even when leading virtual rows disappear.
     /// Check the intrusive links first and collect a child array only for a reordered parent.
-    private mutating func syncCommittedOrder(
-        _ children: [(parent: UInt32, slot: UInt32)], committed: [Bool]
-    ) {
-        var previous = [UInt32](repeating: Self.noneIdx, count: nodes.count + 1)
+    private mutating func syncCommittedOrder(_ work: inout CommitBuffers) {
+        work.previous.append(contentsOf: repeatElement(Self.noneIdx, count: nodes.count + 1))
         var reordered: [UInt32: [Int]] = [:]
-        for (parent, slot) in children {
+        for (parent, slot) in work.children {
             let owner = parent == Self.noneIdx ? nodes.count : Int(parent)
-            let expected = previous[owner]
+            let expected = work.previous[owner]
             var prior = nodes[Int(slot)].prevSibling
-            while prior != expected, prior != Self.noneIdx, !committed[Int(prior)] {
+            while prior != expected, prior != Self.noneIdx, !work.committed[Int(prior)] {
                 prior = nodes[Int(prior)].prevSibling
             }
             if prior != expected { reordered[parent] = [] }
-            previous[owner] = slot
+            work.previous[owner] = slot
         }
         if reordered.isEmpty { return }
-        for (parent, slot) in children {
+        for (parent, slot) in work.children {
             if let index = reordered.index(forKey: parent) {
                 reordered.values[index].append(Int(slot))
             }
@@ -2243,6 +2460,7 @@ public struct Scene: Sendable {
     }
 
     internal mutating func removeNow(_ i: Int) {
+        mutationGen &+= 1
         var c = nodes[i].firstChild
         while c != Self.noneIdx {
             let next = nodes[Int(c)].nextSibling
@@ -2251,7 +2469,7 @@ public struct Scene: Sendable {
         }
         let id = nodes[i].id
         unlinkNodeSlot(i)
-        if nodes[i].presence.isExiting, let k = exitingNodes.firstIndex(of: id) {
+        if isExiting(i), let k = exitingNodes.firstIndex(of: id) {
             let last = exitingNodes.count - 1
             if k != last {
                 exitingNodes[k] = exitingNodes[last]
@@ -2264,15 +2482,24 @@ public struct Scene: Sendable {
         if !transitionMotion.isEmpty {
             transitionMotion.removeValue(forKey: id.rawValue)
         }
+        clearTransitionOpacityMotion(id)
         index.removeValue(forKey: id.rawValue)
+        transitions.release(nodes[i].transition, id)
+        presences.release(nodes[i].presence)
         nodes[i].presence = .landed
+        if nodes[i].hasPath { setScreenPath(i, nil) }
+        hotTracks.release(&nodes[i].hotSlot)
+        visuals.release(nodes[i].visual, id)
+        sparse.remove(nodes[i], UInt32(i))
         nodes[i].alive = false
         nodes[i].dirty = false
         nodes[i].paintDirty = false
         nodes[i].cascades = false
         nodes[i].firstChild = Self.noneIdx
         nodes[i].lastChild = Self.noneIdx
-        nodes[i].last = nil
+        if nodes[i].last.hasExtra { presentedExtras.removeValue(forKey: id) }
+        nodes[i].last = LastPose()
+        nodes[i].authored = nil
         free.append(UInt32(i))
         exitedCarry.push(id)
         orderDirty = true
@@ -2315,24 +2542,33 @@ public struct Scene: Sendable {
 
     private mutating func applyMatchedFlight(_ i: Int, spec: NodeSpec, match m: MatchedFlightStart) {
         if store.reducedMotion {
-            let entrance = transitionMotion[nodes[i].id.rawValue]?.enter
+            var entrance = transitionMotion[nodes[i].id.rawValue]?.enter
                 ?? Anim(curve: Curve.from((spec.transition ?? .opacity).enterSpring))
-            let acts = nodes[i].phaseStep(exiting: &exitingNodes, .fadeIn(entrance: entrance))
+            entrance.preservesReducedEasing = false
+            let effects = effectsEntrance(i, fallback: entrance, isOpacityOnly: false)
+            let allowBlur = !reducedMotion
+            let acts = phaseStep(i, .fadeIn(entrance: entrance, fxEntrance: effects, allowBlur: allowBlur))
             applyPhaseActs(i, acts)
             return
         }
-        startPath(i, start: m.startRect, velocity: m.startVelocity, anim: LayoutAnim(spring: m.spring, travel: .screen))
+        let motion = m.motion ?? Anim<Float>(curve: .from(m.spring))
+        func restyle<T: Animatable>() -> Anim<T> {
+            var typed = Anim<T>(curve: motion.curve, blend: motion.blend, delay: motion.delay, velocityRule: motion.velocityRule)
+            if let position = motion.restWithin { typed = typed.restWithin(position) }
+            return typed
+        }
+        startPath(i, start: m.startRect, velocity: m.startVelocity, anim: LayoutAnim(x: motion, travel: .screen))
         if let sc = m.startCorners {
             trackSet(i, Props.CORNERS, sc)
-            trackAnimate(i, Props.CORNERS, spec.corners, Anim<Corners>(curve: Curve.from(m.spring)))
+            trackAnimate(i, Props.CORNERS, spec.corners, restyle())
         }
         if let sf = m.startFill, let tf = spec.fill {
             trackSet(i, Props.FILL, sf)
-            trackAnimate(i, Props.FILL, tf, Anim<MotionColor>(curve: Curve.from(m.spring)))
+            trackAnimate(i, Props.FILL, tf, restyle())
         }
         if let so = m.startOpacity {
             trackSet(i, Props.OPACITY, so)
-            trackAnimate(i, Props.OPACITY, spec.opacity, Anim<Float>(curve: Curve.from(m.spring)))
+            trackAnimate(i, Props.OPACITY, spec.opacity, restyle())
         }
         if let from = m.fromId, from != nodes[i].id {
             let own = currentValue(i, Props.OFFSET) ?? nodes[i].baseOffset
@@ -2363,20 +2599,22 @@ public struct Scene: Sendable {
     /// A commit may reuse a fully settled slot. Compare the live scene so that
     /// imperative property tracks, reparenting, and in-flight transitions are honored.
     /// Borrow the mounted nodes and tracks for this per-node check during commit and offscreen landing.
-    private static func matchesRestingSpec(
-        _ index: Int, _ spec: borrowing NodeSpec, localFrame: MotionRect, nodes: borrowing [Node], store: borrowing AnimationStore
+    private func matchesRestingSpec(
+        _ index: Int, _ spec: borrowing NodeSpec, localFrame: MotionRect
     ) -> Bool {
-        guard nodes[index].presence.isPresent, nodes[index].path == nil, spec.launchLayout == nil,
+        guard isResting(index), !nodes[index].hasPath, spec.launchLayout == nil,
               nodes[index].frame == localFrame,
               (store.trackLen == 0 || !store.hasTracks(nodes[index].id)),
-              nodes[index].tracks.entries.allSatisfy({ $0 == nil }),
+              hotTracks[nodes[index].hotSlot].isEmpty,
               nodes[index].opacity == spec.opacity, nodes[index].baseScale2D == spec.scale,
               nodes[index].baseOffset == spec.offset, nodes[index].baseBlur == spec.blur, nodes[index].baseRotate == spec.rotate,
-              nodes[index].radius == spec.corners, spec.iconTurn == 0,
+              nodes[index].baseRotateY == spec.rotateY, nodes[index].baseRotateX == spec.rotateX,
+              nodes[index].exitDelay == spec.exitDelay,
+              nodeVisual(nodes[index]).radius == spec.corners, spec.iconTurn == 0,
               nodes[index].hasFill == (spec.fill != nil), nodes[index].hasBorder == (spec.border != nil),
-              spec.fill.map({ $0 == nodes[index].fill }) ?? true, spec.border.map({ $0 == nodes[index].border }) ?? true,
+              spec.fill.map({ $0 == nodeVisual(nodes[index]).fill }) ?? true, spec.border.map({ $0 == nodes[index].border }) ?? true,
               nodes[index].compatHadTransition == (spec.transition != nil),
-              nodes[index].transition == (spec.transition ?? .none) else { return false }
+              nodeTransition(index) == (spec.transition ?? .none) else { return false }
         let parent = nodes[index].parent == Self.noneIdx ? nil : nodes[Int(nodes[index].parent)].id
         return parent == spec.parent
     }
@@ -2386,7 +2624,7 @@ public struct Scene: Sendable {
     /// the normal property reconciliation.
     package mutating func landUnseen(_ spec: borrowing NodeSpec, localFrame: MotionRect) {
         guard let index = slot(spec.id),
-              !Self.matchesRestingSpec(index, spec, localFrame: localFrame, nodes: nodes, store: store) else { return }
+              !matchesRestingSpec(index, spec, localFrame: localFrame) else { return }
         landFrame(spec.id, localFrame)
         if let fill = spec.fill { set(spec.id, Props.FILL, fill) }
         if let border = spec.border { set(spec.id, Props.BORDER, border) }
@@ -2396,6 +2634,8 @@ public struct Scene: Sendable {
         set(spec.id, Props.OFFSET, spec.offset)
         set(spec.id, Props.SCALE, spec.scale)
         set(spec.id, Props.ROTATE, spec.rotate)
+        set(spec.id, Props.ROTATE_Y, spec.rotateY)
+        set(spec.id, Props.ROTATE_X, spec.rotateX)
     }
 
     package mutating func commit(
@@ -2409,6 +2649,7 @@ public struct Scene: Sendable {
         animatedExitParents: Set<NodeId> = [],
         landWaitingNodes: Bool = false,
         snapNewMounts: Bool = false,
+        instantOmissions: Set<NodeId> = [],
         retainingUnchanged: Bool
     ) {
         setTime(now)
@@ -2432,13 +2673,17 @@ public struct Scene: Sendable {
 
         // Runtime commits in preorder, so an ancestor stack resolves parent origins without
         // allocating a full `[NodeId: Vec2]` map. Out-of-order callers build it lazily once.
-        var ancestorStack: [(id: NodeId, origin: Vec2)] = []
-        ancestorStack.reserveCapacity(16)
+        var work = CommitBuffers()
+        swap(&work, &commitBuffers)
+        defer {
+            work.clear()
+            swap(&work, &commitBuffers)
+        }
+        work.ancestors.reserveCapacity(16)
         var worldOrigins: [NodeId: Vec2]? = nil
 
         let canRetain = !cut && trace == nil
-        var children: [(parent: UInt32, slot: UInt32)] = []
-        children.reserveCapacity(specs.count)
+        work.children.reserveCapacity(specs.count)
         for spec in specs {
             let parentOrigin: Vec2
             if let pid = spec.parent {
@@ -2446,19 +2691,19 @@ public struct Scene: Sendable {
                     parentOrigin = map[pid] ?? .zero
                 } else {
                     var found: Int? = nil
-                    var k = ancestorStack.count - 1
+                    var k = work.ancestors.count - 1
                     while k >= 0 {
-                        if ancestorStack[k].id == pid {
+                        if work.ancestors[k].id == pid {
                             found = k
                             break
                         }
                         k -= 1
                     }
                     if let k = found {
-                        if k + 1 < ancestorStack.count {
-                            ancestorStack.removeLast(ancestorStack.count - 1 - k)
+                        if k + 1 < work.ancestors.count {
+                            work.ancestors.removeLast(work.ancestors.count - 1 - k)
                         }
-                        parentOrigin = ancestorStack[k].origin
+                        parentOrigin = work.ancestors[k].origin
                     } else {
                         var map = Dictionary<NodeId, Vec2>(minimumCapacity: specs.count)
                         for s in specs { map[s.id] = s.rect.origin }
@@ -2467,11 +2712,11 @@ public struct Scene: Sendable {
                     }
                 }
             } else {
-                if worldOrigins == nil { ancestorStack.removeAll(keepingCapacity: true) }
+                if worldOrigins == nil { work.ancestors.removeAll(keepingCapacity: true) }
                 parentOrigin = .zero
             }
             if worldOrigins == nil {
-                ancestorStack.append((spec.id, spec.rect.origin))
+                work.ancestors.append((spec.id, spec.rect.origin))
             }
             let localFrame = MotionRect.fromEdges(
                 spec.rect.left - parentOrigin.x,
@@ -2481,17 +2726,17 @@ public struct Scene: Sendable {
             )
             let existing = slot(spec.id)
             if let existing, canRetain, matchedStarts[spec.id] == nil,
-               Self.matchesRestingSpec(existing, spec, localFrame: localFrame, nodes: nodes, store: store) {
+               matchesRestingSpec(existing, spec, localFrame: localFrame) {
                 // Ordinary commits publish unchanged nodes too. Virtual remounts only
                 // present these nodes when their parent moves.
                 if !retainingUnchanged { markDirty(existing) }
-                children.append((nodes[existing].parent, UInt32(existing)))
+                work.children.append((nodes[existing].parent, UInt32(existing)))
                 continue
             }
             var localSpec = spec
             localSpec.rect = localFrame
             if let existingIdx = existing {
-                let wasExiting = nodes[existingIdx].presence.isExiting
+                let wasExiting = isExiting(existingIdx)
                 let wasScreenChange = spec.layoutAnim?.travel == .screen
                     && (nodes[existingIdx].parent != (spec.parent.flatMap { slot($0) }.map(UInt32.init) ?? Self.noneIdx))
                 let preWorld = wasScreenChange ? exactWorld(existingIdx) : nil
@@ -2528,12 +2773,12 @@ public struct Scene: Sendable {
                             velocity: curVel,
                             anim: la
                         )
-                    } else if !cut, spec.launchLayout == .projectEndpoint, var path = nodes[existingIdx].path {
+                    } else if !cut, spec.launchLayout == .projectEndpoint, var path = screenPath(existingIdx) {
                         // Scroll and growth can move the destination while the takeoff stays in window space.
                         nodes[existingIdx].frame = localFrame
                         path.endLocal = localFrame
                         path.origin = parentTargetOrigin(existingIdx)
-                        nodes[existingIdx].path = path
+                        setScreenPath(existingIdx, path)
                     } else if cut || spec.layoutAnim == nil {
                         landFrame(spec.id, localFrame)
                     } else if let la = spec.layoutAnim {
@@ -2543,6 +2788,10 @@ public struct Scene: Sendable {
                 }
 
                 // Update visual properties smoothly or immediately
+                if nodes[existingIdx].hasFill != (spec.fill != nil) ||
+                    nodes[existingIdx].hasBorder != (spec.border != nil) {
+                    snapshotVisuals(existingIdx)
+                }
                 nodes[existingIdx].hasFill = (spec.fill != nil)
                 nodes[existingIdx].hasBorder = (spec.border != nil)
                 let matchedExiting = wasExiting && !cut && matchedStarts[spec.id] != nil && !store.reducedMotion
@@ -2558,7 +2807,7 @@ public struct Scene: Sendable {
                         set(spec.id, Props.OPACITY, spec.opacity)
                     }
 
-                    if !cut && !store.reducedMotion, let scAnim = spec.scaleAnim {
+                    if !cut, let scAnim = spec.scaleAnim, !store.reducedMotion || scAnim.token != 0 {
                         let rest = store.target(spec.id, Props.SCALE) ?? get(spec.id, Props.SCALE)
                         if rest != spec.scale {
                             animate(spec.id, Props.SCALE, to: spec.scale, anim: scAnim)
@@ -2573,7 +2822,7 @@ public struct Scene: Sendable {
                         set(spec.id, Props.SCALE, spec.scale)
                     }
 
-                    if !cut && !store.reducedMotion, let rotAnim = spec.rotateAnim {
+                    if !cut, let rotAnim = spec.rotateAnim, !store.reducedMotion || rotAnim.token != 0 {
                         let rest = store.target(spec.id, Props.ROTATE) ?? get(spec.id, Props.ROTATE)
                         if rest != spec.rotate {
                             animate(spec.id, Props.ROTATE, to: spec.rotate, anim: rotAnim)
@@ -2584,7 +2833,29 @@ public struct Scene: Sendable {
                         set(spec.id, Props.ROTATE, spec.rotate)
                     }
 
-                    if !cut && !store.reducedMotion, let offAnim = spec.offsetAnim {
+                    if !cut, let rotAnim = spec.rotateYAnim, !store.reducedMotion || rotAnim.token != 0 {
+                        let rest = store.target(spec.id, Props.ROTATE_Y) ?? get(spec.id, Props.ROTATE_Y)
+                        if rest != spec.rotateY {
+                            animate(spec.id, Props.ROTATE_Y, to: spec.rotateY, anim: rotAnim)
+                        }
+                    } else if !cut && !store.reducedMotion, let sp = spec.styleSpring {
+                        animate(spec.id, Props.ROTATE_Y, to: spec.rotateY, anim: Anim<Float>(curve: Curve.from(sp)))
+                    } else {
+                        set(spec.id, Props.ROTATE_Y, spec.rotateY)
+                    }
+
+                    if !cut, let rotAnim = spec.rotateXAnim, !store.reducedMotion || rotAnim.token != 0 {
+                        let rest = store.target(spec.id, Props.ROTATE_X) ?? get(spec.id, Props.ROTATE_X)
+                        if rest != spec.rotateX {
+                            animate(spec.id, Props.ROTATE_X, to: spec.rotateX, anim: rotAnim)
+                        }
+                    } else if !cut && !store.reducedMotion, let sp = spec.styleSpring {
+                        animate(spec.id, Props.ROTATE_X, to: spec.rotateX, anim: Anim<Float>(curve: Curve.from(sp)))
+                    } else {
+                        set(spec.id, Props.ROTATE_X, spec.rotateX)
+                    }
+
+                    if !cut, let offAnim = spec.offsetAnim, !store.reducedMotion || offAnim.token != 0 {
                         let rest = store.target(spec.id, Props.OFFSET) ?? get(spec.id, Props.OFFSET)
                         if rest != spec.offset {
                             animate(spec.id, Props.OFFSET, to: spec.offset, anim: offAnim)
@@ -2607,7 +2878,10 @@ public struct Scene: Sendable {
                         set(spec.id, Props.CORNERS, spec.corners)
                     }
                     if !cut, let blur = spec.blurMotion {
-                        animate(spec.id, Props.BLUR, to: Blur(spec.blur), anim: blur.animation)
+                        let desired = Blur(spec.blur)
+                        if (store.target(spec.id, Props.BLUR) ?? get(spec.id, Props.BLUR)) != desired {
+                            animate(spec.id, Props.BLUR, to: desired, anim: blur.animation)
+                        }
                     } else if !cut, let sp = spec.styleSpring {
                         animate(spec.id, Props.BLUR, to: Blur(spec.blur), anim: Anim(curve: Curve.from(sp)))
                     } else {
@@ -2627,6 +2901,8 @@ public struct Scene: Sendable {
                     // Matched start animates opacity/corners/fill from the source snapshot.
                     set(spec.id, Props.SCALE, spec.scale)
                     set(spec.id, Props.ROTATE, spec.rotate)
+                    set(spec.id, Props.ROTATE_Y, spec.rotateY)
+                    set(spec.id, Props.ROTATE_X, spec.rotateX)
                     set(spec.id, Props.OFFSET, spec.offset)
                     set(spec.id, Props.BLUR, Blur(spec.blur))
                     if matchedStarts[spec.id]?.startCorners == nil {
@@ -2665,12 +2941,7 @@ public struct Scene: Sendable {
                 insert(spec.id, localSpec, .initial)
                 if let i = slot(spec.id) {
                     nodes[i].compatHadTransition = (spec.transition != nil)
-                    if spec.scale != Vec2(1, 1) { nodes[i].baseScale2D = spec.scale }
-                    if spec.rotate != 0 { nodes[i].baseRotate = spec.rotate }
-                    if spec.offset != .zero { nodes[i].baseOffset = spec.offset }
-                    if spec.blur != 0 { nodes[i].baseBlur = spec.blur }
                     if spec.iconTurn != 0 { set(spec.id, Props.ICON_TURN, spec.iconTurn) }
-                    if let border = spec.border { nodes[i].border = border; nodes[i].hasBorder = true }
                     applyMatchedFlight(i, spec: spec, match: m)
                 }
             } else {
@@ -2678,38 +2949,34 @@ public struct Scene: Sendable {
                 insertDelayed(spec.id, localSpec, mount, delay: spec.enterDelay)
                 if let i = slot(spec.id) {
                     nodes[i].compatHadTransition = (spec.transition != nil)
-                    if spec.scale != Vec2(1, 1) { nodes[i].baseScale2D = spec.scale }
-                    if spec.rotate != 0 { nodes[i].baseRotate = spec.rotate }
-                    if spec.offset != .zero { nodes[i].baseOffset = spec.offset }
-                    if spec.blur != 0 { nodes[i].baseBlur = spec.blur }
                     if spec.iconTurn != 0 { set(spec.id, Props.ICON_TURN, spec.iconTurn) }
-                    if let border = spec.border { nodes[i].border = border; nodes[i].hasBorder = true }
                 }
             }
             if let committedSlot = slot(spec.id) {
-                if spec.launchLayout != nil, let path = nodes[committedSlot].path,
+                nodes[committedSlot].exitDelay = spec.exitDelay
+                if spec.launchLayout != nil, let path = screenPath(committedSlot),
                    spec.launchLayout == .reaim || launchEndpoints[spec.id] == nil {
                     launchEndpoints[spec.id] = LaunchEndpoint(at: now, rect: path.endLocal.translated(path.origin))
                 }
-                children.append((nodes[committedSlot].parent, UInt32(committedSlot)))
+                work.children.append((nodes[committedSlot].parent, UInt32(committedSlot)))
             }
         }
 
-        var committed = [Bool](repeating: false, count: nodes.count)
+        work.committed.append(contentsOf: repeatElement(false, count: nodes.count))
         var uniqueCommitted = 0
-        for child in children {
+        for child in work.children {
             let s = Int(child.slot)
-            if !committed[s] {
-                committed[s] = true
+            if !work.committed[s] {
+                work.committed[s] = true
                 uniqueCommitted += 1
             }
         }
         let allPresent = uniqueCommitted == index.count
-        syncCommittedOrder(children, committed: committed)
+        syncCommittedOrder(&work)
         if allPresent { return }
 
         // Removing an omitted parent can recursively retire other omitted slots.
-        let omitted = index.values.filter { !committed[Int($0)] }
+        let omitted = index.values.filter { !work.committed[Int($0)] }
         for slot in omitted {
             let i = Int(slot)
             guard nodes[i].alive else { continue }
@@ -2720,11 +2987,15 @@ public struct Scene: Sendable {
             }
             // Keep descendants of an omitted/exiting ancestor mounted in place while the ancestor fades out (upstream apply.rs:748).
             let pIdx = nodes[i].parent
-            let parentRemainedPresent = (pIdx == Self.noneIdx) || committed[Int(pIdx)]
+            let parentRemainedPresent = (pIdx == Self.noneIdx) || work.committed[Int(pIdx)]
             guard parentRemainedPresent else { continue }
             let ridesParent = pIdx != Self.noneIdx && animatedExitParents.contains(nodes[Int(pIdx)].id)
-            if !nodes[i].compatHadTransition || ((snapOmittedNonExiting || unmountNewOmissions) && !ridesParent && !nodes[i].presence.isExiting) {
-                if !nodes[i].compatHadTransition && !snapOmittedNonExiting && !unmountNewOmissions {
+            // A surviving parent can turn instant changes on or off in this
+            // commit. It owns the omission, even when its child was mounted
+            // under a different policy. An existing exit keeps its motion.
+            let snapOmission = snapOmittedNonExiting || unmountNewOmissions || instantOmissions.contains(nid)
+            if !nodes[i].compatHadTransition || (snapOmission && !ridesParent && !isExiting(i)) {
+                if !nodes[i].compatHadTransition && !snapOmission {
                     // Detach any active transitioning flights under an un-transitioned parent so they fade out rather than popping.
                     var queue: [UInt32] = []
                     var c = nodes[i].firstChild
@@ -2737,17 +3008,17 @@ public struct Scene: Sendable {
                         let di = Int(queue[qIdx])
                         qIdx += 1
                         guard nodes[di].alive else { continue }
-                        if !committed[di] && !matchedRemovedIds.contains(nodes[di].id),
-                           nodes[di].path != nil && nodes[di].compatHadTransition {
+                        if !work.committed[di] && !matchedRemovedIds.contains(nodes[di].id),
+                           nodes[di].hasPath && nodes[di].compatHadTransition {
                             let pw = parentTargetOrigin(di)
-                            if var sp = nodes[di].path {
+                            if var sp = screenPath(di) {
                                 sp.endLocal = sp.endLocal.translated(pw)
                                 sp.origin = .zero
-                                nodes[di].path = sp
+                                setScreenPath(di, sp)
                             }
                             nodes[di].frame = nodes[di].frame.translated(pw)
                             reparentSlot(di, to: nil)
-                            remove(nodes[di].id)
+                            removeDelayed(nodes[di].id, delay: nodes[di].exitDelay)
                             continue
                         }
                         var dc = nodes[di].firstChild
@@ -2758,8 +3029,8 @@ public struct Scene: Sendable {
                     }
                 }
                 unmount(nid)
-            } else if !nodes[i].presence.isExiting {
-                remove(nid)
+            } else if !isExiting(i) {
+                removeDelayed(nid, delay: nodes[i].exitDelay)
             }
         }
     }
@@ -2783,7 +3054,7 @@ public struct Scene: Sendable {
         for ui in order {
             let i = Int(ui)
             let n = nodes[i]
-            guard n.alive, !n.presence.isExiting else { continue }
+            guard n.alive, !isExiting(i) else { continue }
             let parentId = (n.parent == Self.noneIdx) ? nil : nodes[Int(n.parent)].id
             let worldRect = n.frame.translated(parentTargetOrigin(i))
             liveSpecs.append(NodeSpec(
@@ -2793,15 +3064,24 @@ public struct Scene: Sendable {
                 opacity: n.opacity,
                 scale: n.baseScale2D,
                 rotate: n.baseRotate,
+                rotateY: n.baseRotateY,
+                rotateX: n.baseRotateX,
                 offset: n.baseOffset,
-                corners: n.radius,
+                corners: nodeVisual(n).radius,
                 blur: n.baseBlur,
-                fill: n.hasFill ? n.fill : nil,
+                fill: n.hasFill ? nodeVisual(n).fill : nil,
                 border: n.hasBorder ? n.border : nil,
-                transition: n.compatHadTransition ? n.transition : nil
+                transition: n.compatHadTransition ? nodeTransition(i) : nil
             ))
         }
         nodes.removeAll(keepingCapacity: true)
+        hotTracks = HotTrackSlab()
+        sparse = SparseProperties()
+        presences = PresenceSlab()
+        transitions = TransitionTable()
+        visuals = VisualTable()
+        paths.removeAll(keepingCapacity: true)
+        presentedExtras.removeAll(keepingCapacity: true)
         rests.removeAll(keepingCapacity: true)
         free.removeAll(keepingCapacity: true)
         index.removeAll(keepingCapacity: true)
@@ -2809,6 +3089,7 @@ public struct Scene: Sendable {
         exitingNodes.removeAll(keepingCapacity: true)
         handovers.removeAll(keepingCapacity: true)
         transitionMotion.removeAll(keepingCapacity: true)
+        transitionOpacityMotion.removeAll(keepingCapacity: true)
         rootHead = Self.noneIdx
         rootTail = Self.noneIdx
         order.removeAll(keepingCapacity: true)

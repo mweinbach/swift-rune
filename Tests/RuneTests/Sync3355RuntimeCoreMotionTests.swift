@@ -49,10 +49,6 @@ struct Sync3355RuntimeCoreMotionTests {
         let clipped = offsets(clip: true)
         // Without a clip the row rises through intermediate offsets.
         #expect(plain.contains { $0 > 0.5 && $0 < 17.5 })
-        // With a clip it must animate too, not land when its delay ends. Pre-existing Swift gap
-        // (reported by the S5 RollingText port of 0fe180b4b); upstream lets it rise.
-        withKnownIssue("enterDelay'd entrance under a clipping ancestor lands at its delay end") {
-            #expect(clipped.contains { $0 > 0.5 && $0 < 17.5 }, "clipped offsets: \(clipped)")
-        }
+        #expect(clipped.contains { $0 > 0.5 && $0 < 17.5 }, "clipped offsets: \(clipped)")
     }
 }

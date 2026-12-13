@@ -115,11 +115,60 @@ public struct SpanStyle: Sendable, Hashable {
     public private(set) var end: Int
     private var family: SpanFamily?
     private var features: [FontFeature]
+    public private(set) var spanBaselineOffset: Float?
+    public private(set) var spanExpandLineHeight: Bool?
+    public private(set) var spanLineHeightMode: LineHeightMode?
+    public private(set) var spanLetterSpacing: Float?
+
+    /// Layout overrides that are safe for an editor's shared line box.
+    public func forTextInput() -> Self? {
+        var style = self
+        style.spanBaselineOffset = nil
+        style.spanExpandLineHeight = nil
+        style.spanLineHeightMode = nil
+        return style.hasEffect ? style : nil
+    }
+
+    internal var heapBytes: Int {
+        var bytes = features.capacity * MemoryLayout<FontFeature>.stride
+        if case .named(let name) = family { bytes += name.utf8.count }
+        return bytes
+    }
+
+    public var expandsLineHeight: Bool { spanExpandLineHeight ?? false }
+
+    /// A positive offset raises glyphs. A zero value explicitly resets an
+    /// earlier shift, while a non-finite value leaves the style unchanged.
+    public func baselineOffset(_ points: Float) -> Self {
+        guard points.isFinite else { return self }
+        var copy = self
+        copy.spanBaselineOffset = points == 0 ? 0 : points
+        return copy
+    }
+
+    public func expandLineHeight(_ expand: Bool = true) -> Self {
+        var copy = self
+        copy.spanExpandLineHeight = expand
+        return copy
+    }
+
+    public func lineHeightMode(_ mode: LineHeightMode) -> Self {
+        var copy = self
+        copy.spanLineHeightMode = mode
+        return copy
+    }
+
+    public func letterSpacing(_ points: Float) -> Self {
+        guard points.isFinite else { return self }
+        var copy = self
+        copy.spanLetterSpacing = points == 0 ? 0 : points
+        return copy
+    }
 
     /// Creates an empty style override for UTF-8 byte range `start..<end` (`SpanStyle::new`).
     public init(_ start: Int, _ end: Int) {
-        self.start = max(0, min(start, Int(UInt32.max)))
-        self.end = max(0, min(end, Int(UInt32.max)))
+        self.start = max(0, min(start, Int(clamping: UInt32.max)))
+        self.end = max(0, min(end, Int(clamping: UInt32.max)))
         self.family = nil
         self.features = []
     }
@@ -140,9 +189,27 @@ public struct SpanStyle: Sendable, Hashable {
         return copy
     }
 
+    @_disfavoredOverload
+    public func family(_ family: FontFamily) -> Self {
+        self.family(SpanFamily(family))
+    }
+
+    public func family(_ name: some StringProtocol) -> Self {
+        family(SpanFamily.named(String(name)))
+    }
+
     /// Alias for `family(_:)` (`SpanStyle::font_family`).
     public func fontFamily(_ family: SpanFamily) -> SpanStyle {
         self.family(family)
+    }
+
+    @_disfavoredOverload
+    public func fontFamily(_ family: FontFamily) -> Self {
+        self.family(SpanFamily(family))
+    }
+
+    public func fontFamily(_ name: some StringProtocol) -> Self {
+        family(SpanFamily.named(String(name)))
     }
 
     /// Adds or overrides one OpenType feature (`SpanStyle::feature`), for example `("tnum", 1)`
@@ -184,7 +251,8 @@ public struct SpanStyle: Sendable, Hashable {
     /// Whether this range sets either a font family or at least one OpenType feature
     /// (`SpanStyle::has_effect`).
     public var hasEffect: Bool {
-        start < end && (family != nil || !features.isEmpty)
+        start < end && (family != nil || !features.isEmpty || spanBaselineOffset != nil ||
+                        spanExpandLineHeight != nil || spanLineHeightMode != nil || spanLetterSpacing != nil)
     }
 
     /// A copy of this override with its byte range replaced by `start..<end` (`SpanStyle::with_range`).
@@ -302,9 +370,13 @@ extension SpanStyle {
             for i in active {
                 let s = styles[i]
                 if s.family != nil { merged.family = s.family }
+                if let value = s.spanBaselineOffset { merged.spanBaselineOffset = value }
+                if let value = s.spanExpandLineHeight { merged.spanExpandLineHeight = value }
+                if let value = s.spanLineHeightMode { merged.spanLineHeightMode = value }
+                if let value = s.spanLetterSpacing { merged.spanLetterSpacing = value }
                 for f in s.features { pushFeature(&merged.features, f) }
             }
-            if let last = out.last, last.end == merged.start, last.family == merged.family, last.features == merged.features {
+            if let last = out.last, last.end == merged.start, last.withRange(a, b) == merged {
                 out[out.count - 1].end = merged.end
             } else {
                 out.append(merged)
@@ -392,7 +464,30 @@ extension SpanStyle {
             case .named(let n)?: fnv(&h, 4); fnv(&h, n)
             }
             fnv(&h, s.features)
+            if let offset = s.spanBaselineOffset { fnv(&h, 0x01_0000_0000 | UInt64(offset.bitPattern)) }
+            if let expand = s.spanExpandLineHeight { fnv(&h, expand ? 0x02_0000_0001 : 0x02_0000_0000) }
+            if let mode = s.spanLineHeightMode { fnv(&h, 0x03_0000_0000 | UInt64(mode.rawValue)) }
+            if let tracking = s.spanLetterSpacing { fnv(&h, 0x04_0000_0000 | UInt64(tracking.bitPattern)) }
         }
+        return h
+    }
+
+    public static func mixMonoTabColumns(_ key: UInt64, _ columns: Int) -> UInt64 {
+        let count = min(255, max(1, columns))
+        guard count != defaultMonoTabColumns else { return key }
+        var h: UInt64 = 0xCBF2_9CE4_8422_2325
+        fnv(&h, key)
+        fnv(&h, 0x7461_6263_6f6c_7301)
+        fnv(&h, UInt64(count))
+        return h
+    }
+
+    public static func mixLineHeightMode(_ key: UInt64, _ mode: LineHeightMode) -> UInt64 {
+        guard mode != .relative else { return key }
+        var h: UInt64 = 0xCBF2_9CE4_8422_2325
+        fnv(&h, key)
+        fnv(&h, 0x6c69_6e65_686d_6f64)
+        fnv(&h, UInt64(mode.rawValue))
         return h
     }
 
@@ -413,24 +508,57 @@ extension SpanStyle {
 extension SpanStyle {
     /// Inline CSS for the span styles covering bytes `a..<b`: the last covering family as
     /// `font-family` and the layered features as `font-feature-settings` (`css.rs` span export).
-    static func css(_ styles: [SpanStyle], _ a: Int, _ b: Int) -> String {
-        guard !styles.isEmpty else { return "" }
-        var family: SpanFamily? = nil
-        var features: [FontFeature] = []
+    static func css(_ styles: [SpanStyle], _ a: Int, _ b: Int, span: TextSpan? = nil,
+                    paragraph: TextStyle = TextStyle(), hasStyle: Bool = false) -> String {
+        var family = span?.fontFamily
+        var features: [FontFeature] = span?.fontFeatures ?? []
+        var baseline: Float?, spacing: Float?, mode: LineHeightMode?
+        var expand = false
         for s in styles where s.start <= a && b <= s.end {
             if let f = s.spanFamily { family = f }
             for f in s.spanFeatures { pushFeature(&features, f) }
+            baseline = s.spanBaselineOffset ?? baseline
+            expand = s.spanExpandLineHeight ?? expand
+            spacing = s.spanLetterSpacing ?? spacing
+            mode = s.spanLineHeightMode ?? mode
         }
         var out = ""
+        switch mode {
+        case .relative:
+            let ratio = paragraph.size > 0 ? paragraph.linePx() / paragraph.size : 1.25
+            out += "line-height:\(HTMLCSSExporter.num(ratio));"
+        case .absolute:
+            out += "line-height:\(HTMLCSSExporter.px(paragraph.linePx()));"
+        case .fontMetrics:
+            out += "line-height:normal;"
+        case .topAligned:
+            out += "line-height:\(HTMLCSSExporter.px(paragraph.linePx()));vertical-align:top;"
+        case nil:
+            if paragraph.lineHeightMode == .topAligned && hasStyle {
+                out += "vertical-align:top;"
+            }
+        }
         switch family {
         case .sans?: out += "font-family:var(--rune-sans);"
         case .mono?: out += "font-family:var(--rune-mono);"
         case .systemMono?: out += "font-family:ui-monospace,monospace;"
-        case .named(let list)?: out += "font-family:\(ToolingHTML.escape(list)),var(--rune-sans);"
+        case .named(let list)?:
+            let safe = list.split(separator: ",").map {
+                HTMLCSSExporter.safeFamily(String($0)).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            }.joined(separator: ",")
+            if !safe.isEmpty { out += "font-family:\(ToolingHTML.escape(safe)),var(--rune-sans);" }
         case nil: break
+        }
+        features.removeAll { feature in
+            !feature.isValid || feature.tag.contains { "\"'\\;{}<>&".contains($0) }
         }
         if !features.isEmpty {
             out += "font-feature-settings:" + features.map { "'\($0.tag)' \($0.value)" }.joined(separator: ",") + ";"
+        }
+        if let spacing { out += "letter-spacing:\(HTMLCSSExporter.px(spacing));" }
+        if let baseline, baseline != 0 {
+            out += "vertical-align:\(HTMLCSSExporter.px(baseline));"
+            if !expand { out += "line-height:0;" }
         }
         return out
     }
@@ -490,6 +618,15 @@ public extension TextSpan {
         return copy
     }
 
+    @_disfavoredOverload
+    func family(_ family: FontFamily) -> Self {
+        self.family(SpanFamily(family))
+    }
+
+    func family(_ name: some StringProtocol) -> Self {
+        family(SpanFamily.named(String(name)))
+    }
+
     /// Adds or overrides one OpenType feature on this span (`El::span_feature`).
     func feature(_ tag: String, _ value: UInt16 = 1) -> TextSpan {
         var copy = self
@@ -536,6 +673,15 @@ public extension RichSpan {
         if case .named(let s) = family, s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return copy }
         copy.fontFamily = family
         return copy
+    }
+
+    @_disfavoredOverload
+    func family(_ family: FontFamily) -> Self {
+        self.family(SpanFamily(family))
+    }
+
+    func family(_ name: some StringProtocol) -> Self {
+        family(SpanFamily.named(String(name)))
     }
 
     /// Adds or overrides one OpenType feature over this byte range (`El::span_feature`).

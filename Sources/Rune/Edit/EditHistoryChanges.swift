@@ -16,7 +16,7 @@ extension TextEdit {
         var secondary: [Caret] = []
         var marks: [TextMark]
         var richMarks: [RichMarkRange]
-        var blocks: [Block]
+        var blocks: SparseBlocks
         var softBreaks: [Int]
 
         static func of(_ s: Snapshot) -> HistoryMeta {
@@ -31,18 +31,50 @@ extension TextEdit {
             )
         }
 
-        /// `size_of::<(usize, usize)>()`, `size_of::<MarkRange>()`, `size_of::<Block>()` and
-        /// `size_of::<u32>()` upstream (64-bit).
+        // Keep these estimates in sync with the on-device Rust history budget.
         static let secondaryBytes = 16
         static let markRangeBytes = 40
-        static let blockBytes = 2
+        static let blockRunBytes = 12
         static let softBreakBytes = 4
 
-        /// `Meta::bytes`: secondary carets, marks, blocks and soft breaks at upstream's sizes.
-        var byteCost: Int {
+        /// Addresses are only compared while the arrays are alive. Empty arrays
+        /// have no cost. The histories themselves retain the copy-on-write buffers.
+        private static func storageID<Element>(_ array: [Element]) -> UInt {
+            guard !array.isEmpty else { return 0 }
+            return array.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        }
+
+        func unsharedCost(with other: Self?) -> Int {
+            func cost<Element>(_ values: [Element], _ previous: [Element]?, _ size: Int) -> Int {
+                guard !values.isEmpty else { return 0 }
+                if let previous, Self.storageID(values) == Self.storageID(previous) { return 0 }
+                return values.count * size
+            }
+            return cost(secondary, other?.secondary, Self.secondaryBytes)
+                + cost(richMarks, other?.richMarks, Self.markRangeBytes)
+                + cost(blocks.runs, other?.blocks.runs, Self.blockRunBytes)
+                + cost(softBreaks, other?.softBreaks, Self.softBreakBytes)
+        }
+
+        func uniqueCost(_ seen: inout Set<UInt>) -> Int {
+            func cost<Element>(_ values: [Element], _ size: Int) -> Int {
+                guard !values.isEmpty, seen.insert(Self.storageID(values)).inserted else { return 0 }
+                return values.count * size
+            }
+            return cost(secondary, Self.secondaryBytes)
+                + cost(richMarks, Self.markRangeBytes)
+                + cost(blocks.runs, Self.blockRunBytes)
+                + cost(softBreaks, Self.softBreakBytes)
+        }
+
+        var byteCost: Int { unsharedCost(with: nil) }
+
+        /// JSON has no shared storage, and styled lines expand back out to
+        /// at least four bytes per line. Plain documents encode an empty list.
+        var jsonByteCost: Int {
             secondary.count * Self.secondaryBytes
                 + richMarks.count * Self.markRangeBytes
-                + blocks.count * Self.blockBytes
+                + (blocks.isPlain ? 0 : blocks.count * 4)
                 + softBreaks.count * Self.softBreakBytes
         }
     }
@@ -67,9 +99,14 @@ extension TextEdit {
                 && l.lens == r.lens && l.before == r.before && l.after == r.after
         }
 
-        var byteCost: Int {
-            removed.utf8.count + inserted.utf8.count + before.byteCost + after.byteCost
-                + shifts.count * 24
+        var textByteCost: Int { removed.utf8.count + inserted.utf8.count + shifts.count * 24 }
+        var byteCost: Int { textByteCost + before.byteCost + after.unsharedCost(with: before) }
+        var jsonByteCost: Int {
+            removed.utf8.count + inserted.utf8.count + before.jsonByteCost + after.jsonByteCost
+        }
+
+        func uniqueCost(_ seen: inout Set<UInt>) -> Int {
+            textByteCost + before.uniqueCost(&seen) + after.uniqueCost(&seen)
         }
 
         /// The step from `before` to `after` (`Change::between`).
@@ -236,7 +273,8 @@ extension TextEdit {
                 && m.secondary.allSatisfy { at($0.anchor) && at($0.focus) }
                 && m.richMarks.allSatisfy { at($0.start) && at($0.end) && $0.start < $0.end }
                 && m.marks.allSatisfy { at($0.utf8Range.lowerBound) && at($0.utf8Range.upperBound) }
-                && (m.blocks.isEmpty || m.blocks.count == lines)
+                && (m.blocks.count == 0 || m.blocks.count == lines)
+                && (m.blocks.runs.last?.end ?? 0) <= lines
                 && m.softBreaks.allSatisfy { $0 > 0 && $0 < lines }
         }
     }
@@ -268,7 +306,7 @@ extension TextEdit {
             }
             return [r.start, r.end, kind]
         }
-        let blocksJSON: [Any] = m.blocks.map { b in
+        let blocksJSON: [Any] = m.blocks.isPlain ? [] : m.blocks.dense().map { b in
             switch b {
             case .paragraph: return "p"
             case .quote: return "q"
@@ -351,11 +389,12 @@ extension TextEdit {
                 }
             } else if let pair = item as? [Any], pair.count >= 2,
                       let tag = pair[0] as? String, let lvl = historyInt(pair[1]) {
-                let clamped = UInt8(min(lvl, Int(Block.maxListLevel)))
+                let byte = UInt8(truncatingIfNeeded: lvl)
+                let clamped = min(byte, Block.maxListLevel)
                 switch tag {
                 case "b": blocks.append(.bullet(clamped))
                 case "n": blocks.append(.numbered(clamped))
-                case "h": blocks.append(.heading(UInt8(min(max(lvl, 1), Int(Block.maxHeadingLevel)))))
+                case "h": blocks.append(.heading(min(max(byte, 1), Block.maxHeadingLevel)))
                 default: return nil
                 }
             } else {
@@ -365,7 +404,7 @@ extension TextEdit {
         var softBreaks: [Int] = []
         softBreaks.reserveCapacity(rawSoft.count)
         for item in rawSoft {
-            guard let n = historyInt(item), n <= Int(UInt32.max) else { return nil }
+            guard let n = historyInt(item), UInt32(exactly: n) != nil else { return nil }
             softBreaks.append(n)
         }
         var secondary: [Caret] = []
@@ -379,7 +418,7 @@ extension TextEdit {
                 secondary.append(Caret(anchor: a, focus: f))
             }
         }
-        return HistoryMeta(anchor: anchor, cursor: focus, secondary: secondary, marks: [], richMarks: richMarks, blocks: blocks, softBreaks: softBreaks)
+        return HistoryMeta(anchor: anchor, cursor: focus, secondary: secondary, marks: [], richMarks: richMarks, blocks: SparseBlocks(blocks), softBreaks: softBreaks)
     }
 
     /// A version-1 snapshot, when every offset in it is on a character boundary of its text
@@ -434,6 +473,10 @@ extension TextEdit {
         #else
         if type(of: num) == type(of: NSNumber(value: true)) { return nil }
         #endif
+        // serde_json's as_u64 rejects 1.0 and 1e0 even when the value is
+        // numerically integral. Preserve that distinction for byte offsets.
+        let kind = String(cString: num.objCType)
+        guard kind != "d" && kind != "f" else { return nil }
         let d = num.doubleValue
         guard d.isFinite, d >= 0, d.rounded(.towardZero) == d else { return nil }
         // `Double(Int.max)` rounds up to 2^63 in IEEE 754, so reject values >= 2^63 cleanly

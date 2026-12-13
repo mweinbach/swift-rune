@@ -13,8 +13,8 @@ import Foundation
 // commit pending for a poll or a state change outside input (`CommitWhy` `POLL`/`DIRTY`, see
 // `fileStepTreeStale`); a covered window's steps already wait in
 // `pendingHiddenDrops` for the build that uncovers it. A held step joins them: the frame replays
-// them once its commit has built the new tree (`flushHiddenDropSteps` after the main commit, or
-// at the start of the next frame when nothing is pending), through the `perform…` paths, which
+// them after paint publishes hit geometry for the new tree, or at the start of the next
+// frame when nothing is pending. Replay goes through the `perform…` paths, which
 // don't hold again (`waited`). While any step waits, every later file step, a leave included,
 // waits behind it, as upstream partitions all of the queue's file steps together.
 

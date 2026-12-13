@@ -10,10 +10,7 @@ import AppKit
 /// Multi-window + non-activating quick panel + Unix control socket probe
 /// mirroring `crates/rune/examples/window-panel.rs`.
 ///
-/// NOTE: `Sources/Rune` `WindowHandle` exposes `windowNumber` rather than `withRawHandle`,
-/// `AppWindowSpec.init(app:)` does not propagate `app.isWindowless` to `options.visible = false`,
-/// and `RuneHostedMetalView.requestRender()` does not observe `runtime.closeWindowRequested`.
-/// This port configures explicit `WindowOptions(visible: false)` / `WindowOptions.launcherPanel()`,
+/// This Swift probe configures explicit `WindowOptions(visible: false)` / `WindowOptions.launcherPanel()`,
 /// binds `"quick"` + `"main"` `WindowHandle`s, runs the `WINDOW_PANEL_SOCKET` control server,
 /// and inspects the live `NSWindow` via `NSApplication.shared.window(withWindowNumber:)`.
 @main

@@ -62,7 +62,7 @@ public func anchorDemoView(_ s: AnchorDemo, _ cx: inout Cx<AnchorDemo>) -> El<An
             .focusable(true)
             .role(.button)
             .label(label)
-            .onClick(f)
+            .onPress(f)
     }
 
     let listLabel = s.listNoAnchor ? "List anchor: off" : "List anchor: on"

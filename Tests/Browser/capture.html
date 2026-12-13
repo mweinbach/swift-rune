@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canvas readback orientation and channel order</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import {readRuneCanvas} from '../../Sources/Rune/Resources/Web/rune-web-capture.mjs';
+const result = document.querySelector('#result');
+const width = 19, height = 17;
+function canvas() {
+    const c = document.createElement('canvas');
+    c.width = width;
+    c.height = height;
+    return c;
+}
+function verify({data,format}, name) {
+    if (data.length !== 4 * 13 * 5) throw Error(name + ' wrong byte count');
+    for (let y = 0; y < 5; ++y) for (let x = 0; x < 13; ++x) {
+        const offset = 4 * (x + y * 13);
+        const expected = y < 2 ? [255,0,0,255] : [0,0,255,255];
+        const actual = Array.from(data.subarray(offset,offset+4));
+        if (format) [actual[0],actual[2]] = [actual[2],actual[0]];
+        if (!actual.every((v,i) => v === expected[i])) throw Error(name + ' mismatch at ' + [x,y] + ': ' + actual);
+    }
+}
+let device, gl;
+try {
+    const seen = [];
+    gl = canvas().getContext('webgl2', {antialias:false});
+    gl.viewport(0,0,width,height);
+    gl.clearColor(1,0,0,1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0,0,width,height-7);
+    gl.clearColor(0,0,1,1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.pixelStorei(gl.PACK_ROW_LENGTH, 25);
+    gl.pixelStorei(gl.PACK_SKIP_ROWS, 2);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);
+    verify(await readRuneCanvas({gl}, 3, 5, 13, 5), 'WebGL2');
+    if (gl.getParameter(gl.PACK_ROW_LENGTH) !== 25 || gl.getParameter(gl.PACK_SKIP_ROWS) !== 2 ||
+        gl.getParameter(gl.READ_FRAMEBUFFER_BINDING) !== fbo) throw Error('Leaked GL state');
+    gl.deleteFramebuffer(fbo);
+    seen.push('WebGL2');
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (adapter) {
+        device = await adapter.requestDevice();
+        const context = canvas().getContext('webgpu');
+        for (const format of ['rgba8unorm','bgra8unorm']) {
+            context.configure({device,format, usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT});
+            const bytes = new Uint8Array(width * height * 4);
+            for (let y = 0; y < height; ++y) for (let x = 0; x < width; ++x) {
+                const red = (y < 7) !== format.startsWith('bgra');
+                bytes.set(red ? [255,0,0,255] : [0,0,255,255], 4 * (x + width * y));
+            }
+            device.queue.writeTexture({texture:context.getCurrentTexture()}, bytes, {bytesPerRow:width * 4}, [width,height]);
+            verify(await readRuneCanvas({device,context},3,5,13,5), 'WebGPU ' + format);
+            context.unconfigure();
+            seen.push(format);
+        }
+    }
+    result.textContent = 'PASS cropped strip and orientation on ' + seen.join(', ');
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { device?.destroy(); gl?.getExtension('WEBGL_lose_context')?.loseContext(); }
+</script>

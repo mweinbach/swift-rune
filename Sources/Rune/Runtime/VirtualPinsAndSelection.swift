@@ -164,7 +164,8 @@ public struct VirtualListBookkeeping: Sendable {
     }
 
     public mutating func mountsQuietly(index i: Int, commit: UInt64) -> Bool {
-        let quiet = born[i] < commit && !(keysFresh && !shown.contains(keys[i]))
+        guard born.indices.contains(i) else { return true }
+        let quiet = born[i] < commit && !(replacedView() && !shown.contains(keys[i]))
         if !quiet {
             entering.insert(keys[i])
         }

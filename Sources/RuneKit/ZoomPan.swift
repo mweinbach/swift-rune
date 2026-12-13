@@ -4,7 +4,7 @@ import Rune
 // MARK: - ZoomPan Gesture Machine (`zoom_pan/gesture.rs`)
 
 /// How far a press moves before it pans rather than clicks (`zoom_pan::gesture::DRAG_THRESHOLD`).
-private let zoomPanDragThreshold: Float = 3.0
+public let zoomPanDragThreshold: Float = 3.0
 
 /// What a `ZoomPan` pane holds (`rune_kit::zoom_pan::View`).
 public enum ZoomPanView: Sendable, Equatable {
@@ -44,13 +44,19 @@ public enum ZoomPanEffect: Sendable, Equatable {
 
 /// Pure transition function for `ZoomPanGesture` (`zoom_pan::gesture::step`).
 public func zoomPanStep(_ state: inout ZoomPanGesture, _ event: ZoomPanEvent) -> [ZoomPanEffect] {
+    zoomPanStep(&state, event, threshold: zoomPanDragThreshold)
+}
+
+public func zoomPanStep(
+    _ state: inout ZoomPanGesture, _ event: ZoomPanEvent, threshold: Float
+) -> [ZoomPanEffect] {
     switch (state, event) {
     case (_, .down(let view)):
         state = .pressed(travel: .zero, moved: false, before: view)
         return []
     case (.pressed(let travel, let moved, let before), .moved(let to)):
         let delta = Vec2(to.x - travel.x, to.y - travel.y)
-        if (delta.x == 0.0 && delta.y == 0.0) || (!moved && hypotf(to.x, to.y) < zoomPanDragThreshold) {
+        if (delta.x == 0.0 && delta.y == 0.0) || (!moved && hypotf(to.x, to.y) < threshold) {
             return []
         }
         state = .pressed(travel: to, moved: true, before: before)
@@ -68,39 +74,149 @@ public func zoomPanStep(_ state: inout ZoomPanGesture, _ event: ZoomPanEvent) ->
 
 // MARK: - ZoomPan State & Geometry (`zoom_pan/mod.rs`)
 
-/// The content, the pane and the limits the last build measured (`rune_kit::zoom_pan::Geom`).
-internal struct ZoomPanGeom: Sendable, Equatable {
-    var content: Vec2 = Vec2(1.0, 1.0)
-    var viewport: Vec2 = .zero
-    var padding: Float = 0.0
-    var minScale: Float = 0.25
-    var maxScale: Float = 8.0
-    var grows: Bool = false
+public enum CanvasBounds: Sendable, Hashable {
+    case bounded
+    case unbounded
+}
 
-    func room() -> Vec2 {
-        Vec2(
-            max(viewport.x - 2.0 * padding, 1.0),
-            max(viewport.y - 2.0 * padding, 1.0)
-        )
+/// Geometry shared by bounded content and unbounded graph editors.
+/// Pan is the displacement of the content center in viewport points.
+public struct ZoomPanGeom: Sendable, Equatable {
+    public var content: Vec2
+    public var viewport: Vec2
+    public var padding: Float
+    public var minScale: Float
+    public var maxScale: Float
+    public var grows: Bool
+    public var bounds: CanvasBounds
+
+    public init(
+        content: Vec2 = Vec2(1, 1), viewport: Vec2 = .zero, padding: Float = 0,
+        minScale: Float = ZoomPan.defaultMinScale, maxScale: Float = ZoomPan.defaultMaxScale,
+        grows: Bool = false, bounds: CanvasBounds = .bounded
+    ) {
+        self.content = content
+        self.viewport = viewport
+        self.padding = padding
+        self.minScale = minScale
+        self.maxScale = maxScale
+        self.grows = grows
+        self.bounds = bounds
     }
 
-    func clampScale(_ scale: Float) -> Float {
+    public static func unbounded(_ viewport: Vec2) -> Self { Self(viewport: viewport, bounds: .unbounded) }
+
+    public func room() -> Vec2 {
+        Vec2(max(viewport.x - 2 * padding, 1), max(viewport.y - 2 * padding, 1))
+    }
+
+    public func clampScale(_ scale: Float) -> Float {
         min(max(scale, minScale), max(maxScale, minScale))
     }
 
-    func fitScale() -> Float {
+    private func fitting(width: Float, height: Float) -> Float {
         let r = room()
-        let raw = min(r.x / max(content.x, 1.0), r.y / max(content.y, 1.0))
-        let fitted = grows ? raw : min(raw, 1.0)
-        return clampScale(fitted)
+        let raw = min(r.x / max(width, 1), r.y / max(height, 1))
+        return clampScale(grows ? raw : min(raw, 1))
     }
 
-    func clampPan(scale: Float, pan: Vec2) -> Vec2 {
+    public func fitScale() -> Float { fitting(width: content.x, height: content.y) }
+
+    /// Fit and center a world-space rectangle, respecting padding and scale limits.
+    public func fitRect(_ worldRect: [Float]) -> (scale: Float, pan: Vec2) {
+        guard worldRect.count == 4, worldRect.allSatisfy(\.isFinite) else { return (fitScale(), .zero) }
+        let scale = fitting(width: worldRect[2], height: worldRect[3])
+        let cx = worldRect[0] + worldRect[2] * 0.5
+        let cy = worldRect[1] + worldRect[3] * 0.5
+        let pan = Vec2((content.x * 0.5 - cx) * scale, (content.y * 0.5 - cy) * scale)
+        return (scale, clampPan(scale: scale, pan: pan))
+    }
+
+    public func clampPan(scale: Float, pan: Vec2) -> Vec2 {
+        if bounds == .unbounded { return Vec2(pan.x + 0, pan.y + 0) }
         let r = room()
         return Vec2(
-            ImageZoomMath.clampAxis(offset: pan.x, size: content.x * scale, viewport: r.x),
-            ImageZoomMath.clampAxis(offset: pan.y, size: content.y * scale, viewport: r.y)
+            clampAxis(offset: pan.x, size: content.x * scale, viewport: r.x),
+            clampAxis(offset: pan.y, size: content.y * scale, viewport: r.y)
         )
+    }
+
+    public func resolve(_ view: ZoomPanView) -> (scale: Float, pan: Vec2) {
+        switch view {
+        case .fit: return (fitScale(), .zero)
+        case .held(let raw, let pan):
+            let scale = clampScale(raw)
+            return (scale, clampPan(scale: scale, pan: pan))
+        }
+    }
+
+    public func contentOrigin(scale: Float) -> Vec2 {
+        Vec2((viewport.x - content.x * scale) * 0.5, (viewport.y - content.y * scale) * 0.5)
+    }
+
+    private func origin(scale: Float, pan: Vec2) -> Vec2 {
+        Vec2(viewport.x * 0.5 + pan.x - content.x * scale * 0.5,
+             viewport.y * 0.5 + pan.y - content.y * scale * 0.5)
+    }
+
+    public func contentRect(scale: Float, pan: Vec2) -> [Float] {
+        let at = origin(scale: scale, pan: pan)
+        return [at.x, at.y, content.x * scale, content.y * scale]
+    }
+
+    public func screenToWorld(scale: Float, pan: Vec2, at: Vec2) -> Vec2 {
+        let start = origin(scale: scale, pan: pan)
+        let denom = abs(scale) < Float.ulpOfOne ? Float.ulpOfOne : scale
+        return Vec2((at.x - start.x) / denom, (at.y - start.y) / denom)
+    }
+
+    public func worldToScreen(scale: Float, pan: Vec2, at: Vec2) -> Vec2 {
+        let start = origin(scale: scale, pan: pan)
+        return Vec2(start.x + at.x * scale, start.y + at.y * scale)
+    }
+
+    public func zoomAbout(
+        fromScale: Float, fromPan: Vec2, targetScale: Float, anchor: Vec2
+    ) -> (scale: Float, pan: Vec2)? {
+        guard !targetScale.isNaN else { return nil }
+        let next = clampScale(targetScale)
+        let ratio = next / (abs(fromScale) < Float.ulpOfOne ? Float.ulpOfOne : fromScale)
+        let ax = anchor.x - viewport.x * 0.5
+        let ay = anchor.y - viewport.y * 0.5
+        let raw = Vec2(ax - (ax - fromPan.x) * ratio, ay - (ay - fromPan.y) * ratio)
+        return (next, clampPan(scale: next, pan: raw))
+    }
+
+    public func overflows(scale: Float) -> Bool {
+        if bounds == .unbounded { return true }
+        let r = room()
+        return content.x * scale > r.x + 0.5 || content.y * scale > r.y + 0.5
+    }
+}
+
+public func wheelZoomFactor(deltaY: Float) -> Float { ImageZoomMath.wheelZoomFactor(deltaY: deltaY) }
+public func magnifyZoomFactor(delta: Float) -> Float { max(0.01, 1 + delta) }
+public func clampAxis(offset: Float, size: Float, viewport: Float) -> Float {
+    ImageZoomMath.clampAxis(offset: offset, size: size, viewport: viewport)
+}
+
+public enum ZoomPanKeyAction: Sendable, Hashable { case zoomIn, zoomOut, fit }
+
+public func decodeZoomPanKey(_ event: KeyEvent) -> ZoomPanKeyAction? {
+    let mods = event.mods
+    guard !mods.alt else { return nil }
+    let ch: Character
+    switch event.key {
+    case .text(let s) where !mods.cmd && !mods.ctrl && !mods.logo && s.count == 1:
+        ch = s[s.startIndex]
+    case .command(let c): ch = c
+    default: return nil
+    }
+    switch ch {
+    case "=", "+": return .zoomIn
+    case "-", "_": return .zoomOut
+    case "0": return .fit
+    default: return nil
     }
 }
 
@@ -127,7 +243,11 @@ private final class ZoomPanGeomBox: @unchecked Sendable {
 
 /// One pane's zoom and pan. The app owns it and hands `Canvas` a lens to it (`rune_kit::zoom_pan::ZoomPan`).
 public struct ZoomPan: Sendable, Equatable {
-    internal var view: ZoomPanView
+    public static let defaultMinScale: Float = 0.25
+    public static let defaultMaxScale: Float = 8
+    public static let step = ImageZoomMath.step
+
+    public internal(set) var view: ZoomPanView
     internal var gesture: ZoomPanGesture
     private let geomBox: ZoomPanGeomBox
     internal let panLiveSource: Live<Vec2>
@@ -137,6 +257,22 @@ public struct ZoomPan: Sendable, Equatable {
         self.gesture = .idle
         self.geomBox = ZoomPanGeomBox()
         self.panLiveSource = Live<Vec2>(.zero)
+    }
+
+    public static func unbounded() -> Self {
+        var zoom = Self()
+        zoom.view = .held(scale: 1, pan: .zero)
+        zoom.geomBox.set(.unbounded(.zero))
+        return zoom
+    }
+
+    public var geom: ZoomPanGeom { geomBox.get() }
+    public var panLiveBinding: Live<Vec2> { panLiveSource }
+
+    public mutating func setView(_ view: ZoomPanView, tx: inout Tx) {
+        self.view = view
+        panLiveSource.set(resolved().1)
+        tx.instant()
     }
 
     public static func == (lhs: ZoomPan, rhs: ZoomPan) -> Bool {
@@ -163,28 +299,31 @@ public struct ZoomPan: Sendable, Equatable {
 
     /// Where the content draws in the pane, `[x, y, w, h]` in the pane's points (`ZoomPan::content_rect`).
     public func contentRect() -> [Float] {
-        let g = geomBox.get()
-        let (sc, pan) = resolved()
-        let w = g.content.x * sc
-        let h = g.content.y * sc
-        return [g.viewport.x * 0.5 + pan.x - w * 0.5, g.viewport.y * 0.5 + pan.y - h * 0.5, w, h]
+        let g = geom
+        let (scale, pan) = g.resolve(view)
+        return g.contentRect(scale: scale, pan: pan)
     }
 
-    /// A point in the pane's points (from its top-left) in the content's own layout points (`ZoomPan::to_content`).
-    public func toContent(_ at: Vec2) -> Vec2 {
-        let r = contentRect()
-        let sc = scale
-        return Vec2((at.x - r[0]) / sc, (at.y - r[1]) / sc)
+    public func toContent(_ at: Vec2) -> Vec2 { screenToWorld(at) }
+    public func toViewport(_ at: Vec2) -> Vec2 { worldToScreen(at) }
+
+    public func screenToWorld(_ at: Vec2) -> Vec2 {
+        let g = geom
+        let (scale, pan) = g.resolve(view)
+        return g.screenToWorld(scale: scale, pan: pan, at: at)
     }
 
-    /// A point in the content's layout points in the pane's points (`ZoomPan::to_viewport`).
-    public func toViewport(_ at: Vec2) -> Vec2 {
-        let r = contentRect()
-        let sc = scale
-        return Vec2(r[0] + at.x * sc, r[1] + at.y * sc)
+    public func worldToScreen(_ at: Vec2) -> Vec2 {
+        let g = geom
+        let (scale, pan) = g.resolve(view)
+        return g.worldToScreen(scale: scale, pan: pan, at: at)
     }
 
-    /// Fit the content to the pane, and keep fitting it on resize until a hand touches it again (`ZoomPan::fit`).
+    public mutating func fitRect(_ worldRect: [Float], tx: inout Tx) {
+        let (scale, pan) = geom.fitRect(worldRect)
+        setView(.held(scale: scale, pan: pan), tx: &tx)
+    }
+
     public mutating func fit(tx: inout Tx) {
         view = .fit
         panLiveSource.set(.zero)
@@ -194,21 +333,13 @@ public struct ZoomPan: Sendable, Equatable {
     /// Zoom to `scale` (clamped to the limits) keeping the content point under `at` (pane points
     /// from its top-left) where it is (`ZoomPan::zoom_at`).
     public mutating func zoomAt(_ nextScale: Float, at: Vec2, tx: inout Tx) {
-        if nextScale.isNaN { return }
-        let g = geomBox.get()
-        let (from, pan) = resolved()
-        let next = g.clampScale(nextScale)
-        let ratio = next / from
-        let ax = at.x - g.viewport.x * 0.5
-        let ay = at.y - g.viewport.y * 0.5
-        _ = hold(
-            scale: next,
-            pan: Vec2(ax - (ax - pan.x) * ratio, ay - (ay - pan.y) * ratio),
-            tx: &tx
-        )
+        let g = geom
+        let (from, pan) = g.resolve(view)
+        if let next = g.zoomAbout(fromScale: from, fromPan: pan, targetScale: nextScale, anchor: at) {
+            hold(scale: next.scale, pan: next.pan, tx: &tx)
+        }
     }
 
-    /// Zoom by `factor` about the pane's middle (`ZoomPan::zoom_by`).
     public mutating func zoomBy(_ factor: Float, tx: inout Tx) {
         let v = geomBox.get().viewport
         zoomAt(scale * factor, at: Vec2(v.x * 0.5, v.y * 0.5), tx: &tx)
@@ -221,16 +352,7 @@ public struct ZoomPan: Sendable, Equatable {
         return hold(scale: sc, pan: Vec2(pan.x + delta.x, pan.y + delta.y), tx: &tx)
     }
 
-    internal func resolved() -> (Float, Vec2) {
-        let g = geomBox.get()
-        switch view {
-        case .fit:
-            return (g.fitScale(), .zero)
-        case .held(let sc, let pan):
-            let clamped = g.clampScale(sc)
-            return (clamped, g.clampPan(scale: clamped, pan: pan))
-        }
-    }
+    public func resolved() -> (scale: Float, pan: Vec2) { geom.resolve(view) }
 
     @discardableResult
     private mutating func hold(scale nextScale: Float, pan rawPan: Vec2, tx: inout Tx) -> Bool {
@@ -249,7 +371,7 @@ public struct ZoomPan: Sendable, Equatable {
     /// `panBy` from a hand. Panning a held view moves only the live offset (scale,
     /// `fitted` and the content's layout stay), so the view needn't build again.
     @discardableResult
-    internal mutating func panLive(_ delta: Vec2, tx: inout Tx) -> Bool {
+    public mutating func panLive(_ delta: Vec2, tx: inout Tx) -> Bool {
         let isHeld: Bool
         if case .held = view { isHeld = true } else { isHeld = false }
         let moved = panBy(delta, tx: &tx)
@@ -262,25 +384,20 @@ public struct ZoomPan: Sendable, Equatable {
     /// Takes the build's measures, and returns the scale and the content's top-left before the
     /// pan, which it draws offset by from here on (`ZoomPan::measure`).
     @discardableResult
-    internal func measure(_ geom: ZoomPanGeom) -> (scale: Float, origin: Vec2) {
+    public func measure(_ geom: ZoomPanGeom) -> (scale: Float, origin: Vec2) {
         geomBox.set(geom)
-        let (sc, pan) = resolved()
+        let (sc, pan) = geom.resolve(view)
         panLiveSource.set(pan)
-        return (
-            sc,
-            Vec2(
-                (geom.viewport.x - geom.content.x * sc) * 0.5,
-                (geom.viewport.y - geom.content.y * sc) * 0.5
-            )
-        )
+        return (sc, geom.contentOrigin(scale: sc))
     }
 
-    /// True when the content overflows the pane on either axis, so a drag can pan it (`ZoomPan::overflows`).
-    internal var overflows: Bool {
-        let g = geomBox.get()
-        let (sc, _) = resolved()
-        let r = g.room()
-        return g.content.x * sc > r.x + 0.5 || g.content.y * sc > r.y + 0.5
+    public var overflows: Bool {
+        let g = geom
+        return g.overflows(scale: g.resolve(view).scale)
+    }
+
+    public mutating func stepEvent(_ event: ZoomPanEvent, tx: inout Tx) {
+        run(event, tx: &tx)
     }
 
     internal mutating func run(_ event: ZoomPanEvent, tx: inout Tx) {
@@ -302,7 +419,7 @@ public struct ZoomPan: Sendable, Equatable {
         }
     }
 
-    internal mutating func handleDrag(_ d: Drag, tx: inout Tx) {
+    public mutating func handleDrag(_ d: Drag, tx: inout Tx) {
         switch d.phase {
         case .down:
             run(.down(view: view), tx: &tx)
@@ -317,51 +434,80 @@ public struct ZoomPan: Sendable, Equatable {
 
     /// Ctrl or Cmd + wheel zooms about the pointer; a plain wheel pans content that overflows.
     /// False leaves the wheel to a scroll view around the pane (`ZoomPan::wheel`).
-    internal mutating func handleWheel(_ e: WheelEvent, tx: inout Tx) -> Bool {
-        if e.mods.ctrl || e.mods.cmd {
+    public mutating func handleWheel(_ e: WheelEvent, tx: inout Tx) -> Bool {
+        if (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
             // A browser's wheel runs the other way (#1431).
             zoomAt(scale * ImageZoomMath.wheelZoomFactor(deltaY: -e.dy), at: Vec2(e.x, e.y), tx: &tx)
             return true
         }
-        return panLive(Vec2(e.dx, e.dy), tx: &tx)
+        if panLive(Vec2(e.dx, e.dy), tx: &tx) { return true }
+        // Retain touch ownership from the initial zero-delta event through a
+        // clamped edge. A mouse wheel can still bubble into a parent scroll.
+        if e.touch {
+            tx.liveOnly()
+            return true
+        }
+        return false
     }
 
-    internal mutating func handleMagnify(_ e: MagnifyEvent, tx: inout Tx) -> Bool {
-        zoomAt(scale * max(1.0 + e.delta, 0.01), at: Vec2(e.x, e.y), tx: &tx)
+    public mutating func handleMagnify(_ e: MagnifyEvent, tx: inout Tx) -> Bool {
+        zoomAt(scale * magnifyZoomFactor(delta: e.delta), at: Vec2(e.x, e.y), tx: &tx)
         return true
     }
 
     /// `+`/`=` and `-`/`_` step by sqrt(2) about the middle, `0` fits; bare or with Cmd/Ctrl (`ZoomPan::key`).
-    internal mutating func handleKey(_ ev: KeyEvent, tx: inout Tx) -> Bool {
-        let m = ev.mods
-        if m.alt { return false }
-        let ch: Character?
-        switch ev.key {
-        case .text(let t) where !m.cmd && !m.ctrl && !m.logo && t.count == 1:
-            ch = t.first
-        case .text(let t) where (m.cmd || m.ctrl) && t.count == 1:
-            ch = t.first
-        case .command(let c):
-            ch = c
-        default:
-            ch = nil
+    public mutating func handleKey(_ ev: KeyEvent, tx: inout Tx) -> Bool {
+        // Some Swift hosts send a modified text key instead of a command.
+        var event = ev
+        if case .text(let key) = ev.key, key.count == 1, ev.mods.cmd || ev.mods.ctrl {
+            event = KeyEvent(key: .command(key[key.startIndex]), mods: ev.mods)
         }
-        switch ch {
-        case "=", "+":
-            zoomBy(ImageZoomMath.step, tx: &tx)
-        case "-", "_":
-            zoomBy(1.0 / ImageZoomMath.step, tx: &tx)
-        case "0":
-            fit(tx: &tx)
-        default:
-            return false
+        switch decodeZoomPanKey(event) {
+        case .zoomIn: zoomBy(Self.step, tx: &tx)
+        case .zoomOut: zoomBy(1 / Self.step, tx: &tx)
+        case .fit: fit(tx: &tx)
+        case nil: return false
         }
         return true
     }
 }
 
+public func bindCanvas<State>(
+    _ pane: El<State>, _ path: WritableKeyPath<State, ZoomPan>, focusKey: String
+) -> El<State> {
+    bindCanvas(pane, lens: Headless.Lens(path), focusKey: focusKey)
+}
+
+public func bindCanvas<State>(
+    _ pane: El<State>, lens: Headless.Lens<ZoomPan>, focusKey: String
+) -> El<State> {
+    bindCanvas(pane, update: { app, body in lens.update(&app, body) }, focusKey: focusKey)
+}
+
+private func bindCanvas<State>(
+    _ pane: El<State>, update: @escaping (inout State, (inout ZoomPan) -> Void) -> Void, focusKey: String
+) -> El<State> {
+    pane.onDrag { app, event, tx in
+        if event.phase == .down { tx.focus(focusKey, focusVisible: false) }
+        update(&app) { $0.handleDrag(event, tx: &tx) }
+    }.onWheel { app, event, tx in
+        var handled = false
+        update(&app) { handled = $0.handleWheel(event, tx: &tx) }
+        return handled
+    }.onKey { app, event, tx in
+        var handled = false
+        update(&app) { handled = $0.handleKey(event, tx: &tx) }
+        return handled
+    }.onMagnify { app, event, tx in
+        var handled = false
+        update(&app) { handled = $0.handleMagnify(event, tx: &tx) }
+        return handled
+    }
+}
+
 // MARK: - Canvas Pane (`zoom_pan/canvas.rs`)
 
+#if !RuneKitCoreOnly || RuneKitZoomPan
 /// A pane of the size the app measured, clipping `content` (laid out at `contentSize` points)
 /// drawn at the `ZoomPan`'s view, with drag, wheel, pinch, double-click and keys wired (`rune_kit::zoom_pan::Canvas`).
 public struct Canvas<State> {
@@ -509,7 +655,6 @@ public struct Canvas<State> {
         default: .default
         }
 
-        let upd = update
         let key = paneKey
         var pane: El<State> = el()
             .key(key)
@@ -520,33 +665,11 @@ public struct Canvas<State> {
             .clipSoft(0.0)
             .focusable(true)
             .cursor(cursor)
-            .onDrag { s, drag, tx in
-                if drag.phase == .down {
-                    tx.focus(key, focusVisible: false)
-                }
-                upd(&s) { $0.handleDrag(drag, tx: &tx) }
-            }
-            .onWheel { s, ev, tx in
-                var handled = false
-                upd(&s) { handled = $0.handleWheel(ev, tx: &tx) }
-                return handled
-            }
-            .onKey { s, ev, tx in
-                var handled = false
-                upd(&s) { handled = $0.handleKey(ev, tx: &tx) }
-                return handled
-            }
-
-        // Magnify on every platform (upstream 9c5896382 dropped the macOS-only gate).
-        pane = pane.onMagnify { s, ev, tx in
-            var handled = false
-            upd(&s) { handled = $0.handleMagnify(ev, tx: &tx) }
-            return handled
-        }
 
         if let a11yLabel {
             pane = pane.label(a11yLabel)
         }
-        return pane.child(placedContent)
+        return bindCanvas(pane, update: update, focusKey: key).child(placedContent)
     }
 }
+#endif

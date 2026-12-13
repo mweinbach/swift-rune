@@ -73,6 +73,26 @@ struct MermaidParityTests {
         #expect(elStreamed != nil)
     }
 
+    @Test("Stream prefixes and completed diagrams use the same explicit style and hover policy")
+    func streamedPrefixAndFinalDrawing() throws {
+        let prefix = "%% drawing\n"
+        #expect(mayDraw(prefix))
+        #expect(!supported(prefix))
+        #expect(!mayDraw(prefix + "unsupportedChart\n"))
+        let input = prefix + "flowchart TD\nA --> B"
+        #expect(supported(input))
+        let growing: El<Int>? = renderStreaming(input, style: dark, hover: .off, color: .white)
+        let final: El<Int>? = renderStreamed(input, style: dark, hover: .edges, color: .white)
+        let explicitGrowing: El<Int>? = renderMermaidStreaming(input, theme: dark, hover: (.off, .white))
+        let explicitFinal: El<Int>? = renderMermaidStreamed(input, theme: dark, hover: (.edges, .white))
+        let grown = try #require(growing)
+        let settled = try #require(final)
+        #expect(grown.children.count == explicitGrowing?.children.count)
+        #expect(settled.children.count == explicitFinal?.children.count)
+        let unknown: El<Int>? = renderStreaming("unknownChart", style: dark, hover: .off, color: .white)
+        #expect(unknown == nil)
+    }
+
     // MARK: - State Notes, Regions & Parsing Parity
 
     @Test("state notes sit beside their state on a dotted line")
@@ -428,7 +448,7 @@ struct MermaidParityTests {
                 (min($0.0, $1.x), min($0.1, $1.y), max($0.2, $1.x), max($0.3, $1.y))
             }
             let dashes: [[Vec2]] = borderCanvas.ops.compactMap {
-                if case let .stroke(p, _, _, roundCap, _) = $0, !roundCap { return p }
+                if case let .stroke(p, _, _, .butt, _) = $0 { return p }
                 return nil
             }
             #expect(!dashes.isEmpty)
@@ -623,15 +643,19 @@ struct MermaidParityTests {
             }
             return odd ? 1 : 0
         }
-        func covers(_ a: Vec2, _ b: Vec2, width: Float, roundCap: Bool, p: Vec2) -> Bool {
+        func covers(_ a: Vec2, _ b: Vec2, width: Float, cap: LineCap, p: Vec2) -> Bool {
             let len = max(CanvasMath.dist(a, b), 1e-6)
             let d = Vec2((b.x - a.x) / len, (b.y - a.y) / len)
             let t = (p.x - a.x) * d.x + (p.y - a.y) * d.y
             let n = abs((p.x - a.x) * -d.y + (p.y - a.y) * d.x)
-            if roundCap {
+            switch cap {
+            case .round:
                 return CanvasMath.dist(p, CanvasMath.lerp(a, b, min(max(t / len, 0.0), 1.0))) <= width / 2.0
+            case .butt:
+                return t >= 0.0 && t <= len && n <= width / 2.0
+            case .square:
+                return t >= -width / 2 && t <= len + width / 2 && n <= width / 2
             }
-            return t >= 0.0 && t <= len && n <= width / 2.0
         }
         func painted(_ ops: [CanvasOp], surface: Color, p: Vec2) -> Color {
             ops.reduce(surface) { under, op in
@@ -639,12 +663,12 @@ struct MermaidParityTests {
                 case let .fill(pts, col):
                     let count = insideCount(pts, p)
                     return (0..<count).reduce(under) { u, _ in InkFlattener.over(col, u) }
-                case let .stroke(pts, closed, width, roundCap, col):
+                case let .stroke(pts, closed, width, cap, col):
                     var segs: [(Vec2, Vec2)] = (0..<max(0, pts.count - 1)).map { (pts[$0], pts[$0 + 1]) }
                     if closed && pts.count > 2 {
                         segs.append((pts.last!, pts.first!))
                     }
-                    return segs.filter { covers($0.0, $0.1, width: width, roundCap: roundCap, p: p) }
+                    return segs.filter { covers($0.0, $0.1, width: width, cap: cap, p: p) }
                         .reduce(under) { u, _ in InkFlattener.over(col, u) }
                 }
             }

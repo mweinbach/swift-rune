@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -70,7 +71,7 @@ enum RequirementParser {
                 let closes = l.hasSuffix("}")
                 let line = closes ? String(l.dropLast()).trimmingCharacters(in: .whitespaces) : l
                 if let colon = line.firstIndex(of: ":") {
-                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let k = mermaidLowerASCII(line[..<colon].trimmingCharacters(in: .whitespaces), limit: 12)
                     let v = cleanQuoted(String(line[line.index(after: colon)...]))
                     switch k {
                     case "id": d.nodes[i].fields.append("ID: \(v)")
@@ -201,3 +202,4 @@ enum RequirementParser {
         return LayeredDrawer.drawLayered(dir: d.dir, nodes: nodes, edges: d.edges, clusters: [], spacing: spacing, paint: paint, hover: hover)
     }
 }
+#endif

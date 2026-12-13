@@ -12,6 +12,66 @@
 #include "RuneWinOverlay.h"
 #include "WindowKeyboard.h"
 
+/* TrackPopupMenu runs a nested pump. Deliver the owning desktop's idle turn
+   while tracking without recursively entering application code. Each guard
+   owns its own timer so closing a nested guard cannot disarm the outer one. */
+typedef struct MenuTimer {
+    HWND hwnd;
+    UINT_PTR id;
+    struct MenuTimer *next;
+} MenuTimer;
+static _Thread_local MenuTimer *menu_timers;
+static _Thread_local UINT_PTR next_turn = 0x52550000;
+static _Thread_local RuneWinMenuTurn idle_turn;
+static _Thread_local void *turn_context;
+static _Thread_local int turning;
+
+static void CALLBACK menu_turn(HWND hwnd, UINT message, UINT_PTR id, DWORD tick) {
+    (void)message; (void)tick;
+    if (turning || !idle_turn || !IsWindow(hwnd)) return;
+    MenuTimer *active = menu_timers;
+    while (active && (active->id != id || active->hwnd != hwnd)) active = active->next;
+    if (!active) return; // a previously queued WM_TIMER after KillTimer
+    turning = 1;
+    idle_turn(turn_context);
+    turning = 0;
+}
+
+void rune_win_set_menu_turn(void *context, RuneWinMenuTurn callback) {
+    idle_turn = callback;
+    turn_context = context;
+    while (!callback && menu_timers) rune_win_stop_menu_turns(menu_timers->hwnd, menu_timers->id);
+}
+
+uintptr_t rune_win_start_menu_turns(void *window) {
+    HWND hwnd = window;
+    if (!idle_turn || !hwnd || GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return 0;
+    MenuTimer *timer = malloc(sizeof(*timer));
+    if (!timer) return 0;
+    if (!++next_turn) next_turn = 0x52550001;
+    timer->id = SetTimer(hwnd, next_turn, 16, menu_turn);
+    if (!timer->id) { free(timer); return 0; }
+    timer->hwnd = hwnd;
+    timer->next = menu_timers;
+    menu_timers = timer;
+    return timer->id;
+}
+
+void rune_win_stop_menu_turns(void *window, uintptr_t token) {
+    if (!token) return;
+    MenuTimer **entry = &menu_timers;
+    while (*entry) {
+        MenuTimer *timer = *entry;
+        if (timer->id == token && timer->hwnd == window) {
+            if (IsWindow(timer->hwnd)) KillTimer(timer->hwnd, timer->id);
+            *entry = timer->next;
+            free(timer);
+            return;
+        }
+        entry = &timer->next;
+    }
+}
+
 typedef struct Popup {
     HWND hwnd;
     HMENU menu;
@@ -22,6 +82,8 @@ typedef struct Popup {
     void *context;
     RuneWinPopupKey key;
     RuneWinPopupDone done;
+    int dark;
+    RuneWinMenuThemeScope theme;
     struct Popup *next;
 } Popup;
 
@@ -44,10 +106,10 @@ RuneWinPopupMenu *rune_win_popup_create(void) {
     return (RuneWinPopupMenu *)CreatePopupMenu();
 }
 
-static BOOL append_label(HMENU parent, UINT flags, UINT_PTR value, const uint16_t *label) {
+static BOOL append_label(HMENU parent, UINT flags, UINT_PTR value, const uint16_t *label, BOOL formatted) {
     if (!parent || !label) return FALSE;
     const WCHAR *text = (const WCHAR *)label;
-    if (!wcschr(text, L'&')) return AppendMenuW(parent, flags, value, text);
+    if (formatted || !wcschr(text, L'&')) return AppendMenuW(parent, flags, value, text);
     size_t length = wcslen(text);
     if (length > (SIZE_MAX / sizeof(WCHAR) - 1) / 2) return FALSE;
     WCHAR *escaped = malloc((2 * length + 1) * sizeof(*escaped));
@@ -63,20 +125,37 @@ static BOOL append_label(HMENU parent, UINT flags, UINT_PTR value, const uint16_
     return ok;
 }
 
-RuneWinPopupMenu *rune_win_popup_submenu(RuneWinPopupMenu *parent, const uint16_t *title, int enabled) {
+static RuneWinPopupMenu *append_submenu(RuneWinPopupMenu *parent, const uint16_t *title, int enabled, BOOL formatted) {
     HMENU child = CreatePopupMenu();
     if (!child) return NULL;
-    if (!append_label((HMENU)parent, MF_POPUP | (enabled ? MF_ENABLED : MF_GRAYED), (UINT_PTR)child, title)) {
+    if (!append_label((HMENU)parent, MF_POPUP | (enabled ? MF_ENABLED : MF_GRAYED), (UINT_PTR)child, title, formatted)) {
         DestroyMenu(child);
         return NULL;
     }
     return (RuneWinPopupMenu *)child;
 }
 
-int rune_win_popup_item(RuneWinPopupMenu *parent, uint32_t command, const uint16_t *label, int enabled, int checked) {
+RuneWinPopupMenu *rune_win_popup_submenu(RuneWinPopupMenu *parent, const uint16_t *title, int enabled) {
+    return append_submenu(parent, title, enabled, FALSE);
+}
+
+RuneWinPopupMenu *rune_win_popup_submenu_formatted(RuneWinPopupMenu *parent, const uint16_t *title, int enabled) {
+    return append_submenu(parent, title, enabled, TRUE);
+}
+
+static int append_item(RuneWinPopupMenu *parent, uint32_t command, const uint16_t *label,
+                       int enabled, int checked, BOOL formatted) {
     if (!command) return AppendMenuW((HMENU)parent, MF_SEPARATOR, 0, NULL);
     UINT flags = MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED) | (checked ? MF_CHECKED : MF_UNCHECKED);
-    return append_label((HMENU)parent, flags, command, label);
+    return append_label((HMENU)parent, flags, command, label, formatted);
+}
+
+int rune_win_popup_item(RuneWinPopupMenu *parent, uint32_t command, const uint16_t *label, int enabled, int checked) {
+    return append_item(parent, command, label, enabled, checked, FALSE);
+}
+
+int rune_win_popup_item_formatted(RuneWinPopupMenu *parent, uint32_t command, const uint16_t *label, int enabled, int checked) {
+    return append_item(parent, command, label, enabled, checked, TRUE);
 }
 
 void rune_win_popup_dispose(RuneWinPopupMenu *root) {
@@ -130,7 +209,7 @@ static LRESULT CALLBACK menu_filter(int code, WPARAM wp, LPARAM lp) {
             uint32_t mods = modifiers();
             UINT vk = (UINT)msg->wParam;
             UINT scan = ((UINT_PTR)msg->lParam >> 16) & 0xff;
-            uint32_t scalar = shortcut_character(vk, scan, GetKeyboardLayout(0));
+            uint32_t scalar = shortcut_character(vk, scan, GetKeyboardLayout(0), &mods);
             uint32_t command = s->key(s->context, vk, mods, scalar);
             if (command && s->done && EndMenu()) {
                 s->shortcut_pick = command;
@@ -158,6 +237,10 @@ static LONG selected_offset(Popup *s, UINT dpi) {
 // Whether the menu's owner gives the foreground back to previous once the menu closes:
 // an overlay, whatever its KeyPolicy, that took the foreground only for the menu and still
 // has it. One that had the foreground before (an OnDemand overlay the user clicked) keeps it.
+int rune_win_is_overlay_hwnd(void *hwnd) {
+    return hwnd && GetPropW((HWND)hwnd, L"RuneOverlayWindow") != NULL;
+}
+
 static int hands_back(int is_overlay, HWND previous, HWND owner, HWND foreground) {
     return is_overlay && previous != NULL && previous != owner && foreground == owner;
 }
@@ -188,13 +271,21 @@ static uint32_t track(Popup *s) {
     // after (`hands_back`, #1240).
     HWND previous = GetForegroundWindow();
     if (previous != hwnd) SetForegroundWindow(hwnd);
-    UINT flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_VERTICAL | TPM_WORKAREA |
+    // TPM_WORKAREA makes some shells cancel immediately. Only request
+    // vertical exclusion when TrackPopupMenuEx receives an anchor rectangle.
+    int exclude = s->rect_anchor && selected < 0;
+    UINT flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | (exclude ? TPM_VERTICAL : 0) |
                  (rtl ? TPM_RIGHTALIGN | TPM_LAYOUTRTL : TPM_LEFTALIGN);
     HHOOK hook = s->key ? SetWindowsHookExW(WH_MSGFILTER, menu_filter, NULL, GetCurrentThreadId()) : NULL;
+    uintptr_t turns = rune_win_start_menu_turns(hwnd);
+    RuneWinMenuThemeScope theme = s->theme;
+    int32_t previous_theme = theme ? theme(1, s->dark) : -1;
     s->inside_menu = 1;
-    uint32_t command = (uint32_t)TrackPopupMenuEx(s->menu, flags, x, y, hwnd,
-                                                  s->rect_anchor && selected < 0 ? &params : NULL);
+    uint32_t command = s->done ? (uint32_t)TrackPopupMenuEx(s->menu, flags, x, y, hwnd,
+                                                            exclude ? &params : NULL) : 0;
     s->inside_menu = 0;
+    if (theme) theme(0, previous_theme);
+    rune_win_stop_menu_turns(hwnd, turns);
     if (hook) UnhookWindowsHookEx(hook);
     if (IsWindow(hwnd)) {
         // The menu's loop lets go of the foreground state once the owner gets a message.
@@ -272,6 +363,13 @@ static LRESULT CALLBACK popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
 int rune_win_popup_show(void *window, RuneWinPopupMenu *root, double x, double y, double width, double height,
                         int rect_anchor, int rtl, uint32_t positioned, void *context,
                         RuneWinPopupKey key, RuneWinPopupDone done) {
+    return rune_win_popup_show_scoped(window, root, x, y, width, height, rect_anchor, rtl, positioned,
+                                      context, key, done, 0, NULL);
+}
+
+int rune_win_popup_show_scoped(void *window, RuneWinPopupMenu *root, double x, double y, double width, double height,
+                               int rect_anchor, int rtl, uint32_t positioned, void *context,
+                               RuneWinPopupKey key, RuneWinPopupDone done, int dark, RuneWinMenuThemeScope scope) {
     HWND hwnd = (HWND)window;
     DWORD_PTR existing;
     for (DestroyingOwner *owner = destroying; owner; owner = owner->previous) {
@@ -284,13 +382,28 @@ int rune_win_popup_show(void *window, RuneWinPopupMenu *root, double x, double y
     if (!s) return 0;
     *s = (Popup){.hwnd = hwnd, .menu = (HMENU)root, .token = ++next_token, .x = x, .y = y,
                  .width = width, .height = height, .rect_anchor = rect_anchor, .rtl = rtl,
-                 .positioned = positioned, .context = context, .key = key, .done = done};
+                 .positioned = positioned, .context = context, .key = key, .done = done,
+                 .dark = dark, .theme = scope};
     if (SetWindowSubclass(hwnd, popup_proc, popup_subclass, (DWORD_PTR)s)) {
         if (PostMessageW(hwnd, popup_message, s->token, 0)) return 1;
         RemoveWindowSubclass(hwnd, popup_proc, popup_subclass);
     }
     free(s);
     return 0;
+}
+
+int rune_win_popup_pointer(void *window, float *x, float *y) {
+    HWND hwnd = (HWND)window;
+    POINT point;
+    RECT rect;
+    if (!hwnd || !x || !y || !IsWindowVisible(hwnd) || !GetCursorPos(&point) ||
+        WindowFromPoint(point) != hwnd || !ScreenToClient(hwnd, &point) ||
+        !GetClientRect(hwnd, &rect) || !PtInRect(&rect, point)) return 0;
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (!dpi) return 0;
+    *x = (float)point.x * 96.0f / (float)dpi;
+    *y = (float)point.y * 96.0f / (float)dpi;
+    return 1;
 }
 
 void rune_win_popup_cancel(void *window) {

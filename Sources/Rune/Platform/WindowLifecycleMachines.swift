@@ -96,6 +96,17 @@ public enum WindowLife: Equatable, Sendable {
         return true
     }
 
+    /// An activation request cannot cancel an explicit compositor suspension.
+    /// Speculative surface failures and stale platform visibility probes are
+    /// discarded as they would be on a normal reveal.
+    @discardableResult
+    public mutating func showPreservingSystemCover() -> Bool {
+        guard !isFinished else { return false }
+        let suspended = isCoveredBy(.system)
+        self = .shown(sight: suspended ? WindowSight.seen.step(.system, on: true) : .seen)
+        return true
+    }
+
     public mutating func hide(_ stamp: () -> UInt64) {
         if isShown {
             self = .hidden(at: stamp())
@@ -113,6 +124,13 @@ public enum WindowLife: Equatable, Sendable {
 
     public mutating func finish() {
         self = .finished
+    }
+
+    @discardableResult
+    public mutating func failCreate(keepRunning: Bool, shown: Bool) -> Bool {
+        guard !keepRunning, !shown else { return false }
+        finish()
+        return true
     }
 
     public func closes(keepRunning: Bool, exists: Bool) -> Bool {
@@ -141,17 +159,43 @@ public enum WindowFound: Equatable, Sendable {
     case missing
     case hidden(minimized: Bool)
     case shown(covered: Bool, minimized: Bool)
+    case shownSuspended
+
+    public static func forWindow(_ life: WindowLife, minimized: Bool, wayland: Bool) -> Self {
+        guard case .shown(let sight) = life else { return .hidden(minimized: minimized) }
+        if wayland && sight.has(.system) { return .shownSuspended }
+        return .shown(covered: sight.isCovered, minimized: minimized)
+    }
+}
+
+/// Whether first resume constructs a native surface. An initially hidden
+/// Wayland window must wait until its first show or open to map a toplevel.
+public enum WindowResumeAction: Equatable, Sendable {
+    case launcher(reveal: Bool)
+    case open
+    case `defer`
+
+    public static func resolve(launcher: Bool, openAtStart: Bool, visible: Bool, wayland: Bool) -> Self {
+        if launcher { return .launcher(reveal: openAtStart && visible) }
+        return openAtStart && (visible || !wayland) ? .open : .defer
+    }
+
+    public static func createVisible(launcher: Bool, started: Bool, optionVisible: Bool) -> Bool {
+        !launcher && (started || optionVisible)
+    }
 }
 
 public enum RevealEffect: Equatable, Sendable {
     case readSystem
     case build
+    case applyFrame
     case place
     case create
     case orderIn(focus: Bool)
     case unminimize
     case settle
     case shown(live: Bool)
+    case keepSystemCover
     case cancelTimerFrame
     case number
     case focus
@@ -179,6 +223,13 @@ extension WindowReveal {
                 out.append(contentsOf: [.readSystem, .create])
             }
             return out
+        case .shownSuspended:
+            if self == .cached {
+                return [.orderIn(focus: true), .shown(live: true), .cancelTimerFrame, .number, .redrawIfMoving]
+            }
+            out = [.readSystem, .place, .keepSystemCover, .cancelTimerFrame, .number]
+            if self == .open { out.append(.focus) }
+            return out
         case .hidden(let min):
             hidden = true
             covered = false
@@ -189,7 +240,9 @@ extension WindowReveal {
             minimized = min
         }
         if self == .cached {
-            return [.orderIn(focus: true), .shown(live: true), .cancelTimerFrame, .number, .redrawIfMoving]
+            if hidden { out = [.applyFrame, .place] }
+            out.append(contentsOf: [.orderIn(focus: true), .shown(live: true), .cancelTimerFrame, .number, .redrawIfMoving])
+            return out
         }
         let restores = (self == .open) && minimized
         out.append(.readSystem)
@@ -345,7 +398,33 @@ public enum MinimizeEffect: Equatable, Sendable {
     case minimize
 }
 
-/// Guards a hidden poll's minimize ask across its shell in a show turn (`window/minimize.rs::HiddenPoll`).
+extension AppDrainedRequests {
+    var showsWindow: Bool { window == .show || window == .open }
+}
+
+extension Runtime {
+    /// A show request must see the state produced by the hidden poll. Keep
+    /// that poll's minimize request for the shown window, but allow a popup
+    /// dismissal or another shell callback to submit its own request now.
+    /// Return false if the shell closed the window or began termination.
+    func pollHiddenBeforeShow(at now: Double, applyShell: () -> Bool) -> Bool {
+        _ = pollHidden(at: now)
+        _ = takeHoldFrame()
+        let poll = WindowHiddenPoll(shows: true)
+        poll.enter(self)
+        defer { poll.leave(self) }
+        var dismissed = 0
+        while applyShell() {
+            guard hasPopup, dismissed < 64 else { return true }
+            clearPopupFallback()
+            guard (try? resolvePopup(nil)) != nil else { return true }
+            dismissed += 1
+        }
+        return false
+    }
+}
+
+/// Guards a hidden poll's minimize ask across its shell in a show turn (`window/state/minimize.rs::HiddenPoll`).
 public struct WindowHiddenPoll: Sendable {
     public let shows: Bool
 
@@ -423,6 +502,7 @@ public enum BackoffEvent: Equatable, Sendable {
     case lapsed
     case uncovered
     case revealed
+    case overlayUncovered(immediateWake: Double?)
     case presented
 }
 
@@ -432,6 +512,7 @@ public enum BackoffEffect: Equatable, Sendable {
 
 public struct WindowBackoff: Equatable, Sendable {
     public private(set) var at: Double?
+    private var occlusionDeadline = false
     public private(set) var occluded: Double
     public private(set) var hidden: Double
 
@@ -460,33 +541,52 @@ public struct WindowBackoff: Equatable, Sendable {
         switch event {
         case .missed(let missed, let paced, let now):
             at = missed.retry(paced: paced, now: now, occludedWait: &occluded)
+            occlusionDeadline = missed == .occluded && at != nil
             return at != nil ? [.stopPacing] : []
         case .hiddenMissed(let preparing, let now):
+            occlusionDeadline = false
             at = preparing ? nil : (now + hidden)
             if !preparing {
                 hidden = min(hidden * 2.0, WindowPacingConstants.occludedMax)
             }
             return []
         case .at(let target):
+            occlusionDeadline = false
             at = target
             return []
         case .lapsed:
+            occlusionDeadline = false
             at = nil
             return []
         case .uncovered:
+            occlusionDeadline = false
             at = nil
             occluded = WindowPacingConstants.occludedRetry
             return []
         case .revealed:
             occluded = WindowPacingConstants.occludedRetry
             return []
+        case .overlayUncovered(let wake):
+            occluded = WindowPacingConstants.occludedRetry
+            if occlusionDeadline, let deadline = at {
+                at = wake.map { min(deadline, $0) }
+                occlusionDeadline = at != nil
+            }
+            return []
         case .presented:
+            occlusionDeadline = false
             at = nil
             occluded = WindowPacingConstants.occludedRetry
             hidden = WindowPacingConstants.timeoutRetry
             return []
         }
     }
+}
+
+/// A timer owns a deadline debt. A quiet app wake can compare pixels
+/// once, independently of that debt.
+public enum QuietOrigin: Equatable, Sendable {
+    case timer, app
 }
 
 /// Unified timer-frame state machine (`window/surface/pacing.rs::TimerFrame`, `r492`).
@@ -496,6 +596,7 @@ public struct WindowTimerFrame: Equatable, Sendable {
         case quietPending(asked: Double)
         case owed(asked: Double)
         case quietLatched
+        case quietApp
     }
 
     public private(set) var phase: Phase
@@ -503,13 +604,13 @@ public struct WindowTimerFrame: Equatable, Sendable {
     public var owed: Double? {
         switch phase {
         case .quietPending(let asked), .owed(let asked): return asked
-        case .idle, .quietLatched: return nil
+        case .idle, .quietLatched, .quietApp: return nil
         }
     }
 
     public var isQuiet: Bool {
         switch phase {
-        case .quietPending, .quietLatched: return true
+        case .quietPending, .quietLatched, .quietApp: return true
         case .idle, .owed: return false
         }
     }
@@ -523,18 +624,33 @@ public struct WindowTimerFrame: Equatable, Sendable {
         }
     }
 
+    public var isIdle: Bool { phase == .idle }
+
     public mutating func askedQuiet(now: Double) {
         switch phase {
         case .idle, .quietLatched:
             phase = .quietPending(asked: now)
         case .quietPending(let asked), .owed(let asked):
             phase = .quietPending(asked: asked)
+        case .quietApp:
+            phase = .owed(asked: now)
+        }
+    }
+
+    public mutating func askedQuietApp() {
+        switch phase {
+        case .idle:
+            phase = .quietApp
+        case .quietPending(let asked), .owed(let asked):
+            phase = .owed(asked: asked)
+        case .quietLatched, .quietApp:
+            phase = .idle
         }
     }
 
     public mutating func stalledAgain(now: Double) {
         switch phase {
-        case .idle, .owed:
+        case .idle, .owed, .quietApp:
             phase = .owed(asked: now)
         case .quietPending, .quietLatched:
             phase = .quietPending(asked: now)
@@ -547,12 +663,14 @@ public struct WindowTimerFrame: Equatable, Sendable {
             phase = .idle
         case .quietPending, .quietLatched:
             phase = .quietLatched
+        case .quietApp:
+            break
         }
     }
 
     public mutating func noLongerQuiet() {
         switch phase {
-        case .idle, .quietLatched:
+        case .idle, .quietLatched, .quietApp:
             phase = .idle
         case .quietPending(let asked), .owed(let asked):
             phase = .owed(asked: asked)
@@ -561,17 +679,22 @@ public struct WindowTimerFrame: Equatable, Sendable {
 
     /// Reaches the frame's draw decision: returns `true` if only a timer asked (`TimerFrameEvent::Decide`).
     public mutating func decide() -> Bool {
+        takeQuietOrigin() != nil
+    }
+
+    public mutating func takeQuietOrigin() -> QuietOrigin? {
         switch phase {
-        case .idle:
-            return false
-        case .owed:
-            return false
+        case .idle, .owed:
+            return nil
         case .quietLatched:
             phase = .idle
-            return true
+            return .timer
         case .quietPending(let asked):
             phase = .owed(asked: asked)
-            return true
+            return .timer
+        case .quietApp:
+            phase = .idle
+            return .app
         }
     }
 
@@ -600,6 +723,15 @@ public enum WindowPrime: Equatable, Sendable {
     case steady
 
     public static func launching() -> WindowPrime { .launching(left: 2) }
+
+    /// A panel ordered back in can report its old occluded state until
+    /// the current AppKit transaction commits.
+    public mutating func arm() { self = .launching() }
+
+    mutating func occluded(reported: Bool) -> Bool {
+        if !reported { stop() }
+        return reported && !presumes
+    }
 
     public var presumes: Bool {
         if case .launching = self { return true }
@@ -1044,6 +1176,11 @@ public func envAllowsHeapTrim(_ raw: String?) -> Bool {
 
 /// Process-wide configuration flags for rest heap trimming (`App.trimHeapAtRest`, `App.trimCHeapAtRest`).
 public enum HeapTrimSettings {
+    #if os(Linux) && canImport(Glibc)
+    static let platformDefault = true
+    #else
+    static let platformDefault = false
+    #endif
     private static let lock = NSLock()
     nonisolated(unsafe) private static var enabledFlag: Bool = true
     nonisolated(unsafe) private static var cHeapFlag: Bool = false
@@ -1063,6 +1200,34 @@ public enum HeapTrimSettings {
     public static func isTrimEnabled(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         let flag = lock.withLock { enabledFlag }
         return flag && envAllowsHeapTrim(env["RUNE_MALLOC_TRIM"])
+    }
+}
+
+/// Explicit window hides can arrive from a shell request during a frame,
+/// including a nested AppKit/Win32 event loop. Release the surface once, at
+/// the outer draw boundary, after the last frame has relinquished it.
+struct HiddenWindowGraphics {
+    private var drawing = 0
+    private var pending = false
+    private(set) var released = false
+
+    mutating func beginFrame() { drawing += 1 }
+
+    mutating func endFrame() -> Bool {
+        drawing -= 1
+        return pending && drawing == 0
+    }
+
+    mutating func hide() -> Bool {
+        guard !released else { return false }
+        pending = drawing != 0
+        if !pending { released = true }
+        return released
+    }
+
+    mutating func show() {
+        pending = false
+        released = false
     }
 }
 
@@ -1141,7 +1306,7 @@ public enum PollPaceConstants {
     /// Snaps `after` onto the next vblank grid tick strictly beyond `after + judderGuard`.
     public static func nextTick(after: Double, grid: VSyncGrid) -> Double {
         guard isValidPeriod(grid.interval) else { return after + WindowPacingConstants.timerFrame }
-        let target = after + judderGuard
+        let target = after + min(judderGuard, grid.interval / 4)
         if target < grid.timebase {
             let steps = floor((grid.timebase - target) / grid.interval)
             let candidate = grid.timebase - steps * grid.interval
@@ -1710,6 +1875,21 @@ public func clearSurfaceCoverOnResize(
     return false
 }
 
+public enum SurfaceTimeoutCause: Equatable, Sendable {
+    case slotBusy, nextDrawableNil, other
+}
+
+/// Counts an occupied Metal slot as a skipped acquisition. A failed
+/// nextDrawable call means the driver timed out after admission.
+func recordSurfaceMiss(_ missed: WindowMissed, meter: SurfaceMeter, skipOccludedFailure: Bool,
+                       timeout: SurfaceTimeoutCause = .other) {
+    if missed == .occluded && skipOccludedFailure || missed == .timeout && timeout == .slotBusy {
+        _ = meter.skipped()
+    } else {
+        _ = meter.failed(missed.surfaceMissed)
+    }
+}
+
 /// Acquires a drawable with device-loss, zero-size, occlusion, and bounded reconfigure retry guards
 /// (`window/surface/pacing.rs::acquire_checked_with`, `#2971`).
 public func acquireSurfaceCheckedWith<T>(
@@ -1720,6 +1900,9 @@ public func acquireSurfaceCheckedWith<T>(
     reconfigures: UInt32,
     meter: SurfaceMeter,
     occluded: Bool,
+    skipOccludedFailure: Bool = false,
+    classifyTimeout: () -> SurfaceTimeoutCause = { .other },
+    onTimeout: (SurfaceTimeoutCause) -> Void = { _ in },
     getTexture: () -> Result<T, WindowMissed>,
     reconfigure: () -> Result<Void, SurfaceConfigureError>
 ) -> Result<T, WindowMissed> {
@@ -1741,20 +1924,25 @@ public func acquireSurfaceCheckedWith<T>(
     while true {
         let status = getTexture()
         if case .failure(let missed) = status {
-            _ = meter.failed(missed.surfaceMissed)
+            let cause: SurfaceTimeoutCause = missed == .timeout ? classifyTimeout() : .other
+            if missed == .timeout { onTimeout(cause) }
+            recordSurfaceMiss(missed, meter: meter, skipOccludedFailure: skipOccludedFailure, timeout: cause)
         }
         switch status {
         case .success(let texture):
+            if remaining < reconfigures { LiveFrameLog.current?.reconfigured() }
             return .success(texture)
         case .failure(.outdated) where remaining > 0:
             if case .failure = reconfigure() {
                 return .failure(.unconfigured)
             }
+            meter.configured()
             remaining -= 1
         case .failure(.outdated):
             if case .failure = reconfigure() {
                 return .failure(.unconfigured)
             }
+            meter.configured()
             return .failure(.outdated)
         case .failure(let other):
             return .failure(other)

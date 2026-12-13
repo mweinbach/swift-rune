@@ -6,7 +6,7 @@ import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs'
 const canvas = document.querySelector('canvas'), result = document.querySelector('#result');
 const memory = new WebAssembly.Memory({initial:1}), encoder = new TextEncoder(), decoder = new TextDecoder();
 let app, title, lastTitle, resize, full, fit, documentMode, heightRequest, field;
-const windowFocus = [];
+const windowFocus = [], visualBands = [], largeHeights = [];
 function write(text) {
     const bytes = encoder.encode(text);
     new Uint8Array(memory.buffer, 0, bytes.length).set(bytes);
@@ -34,6 +34,10 @@ const instance = {exports:{memory, rune_web_enable(){}, __main_void:()=>0, rune_
     rune_web_event(size) {
         const event = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, 0, size)));
         if (event.kind === 'focus' || event.kind === 'focuslost') windowFocus.push(event);
+        if (event.kind === 'visualViewport') {
+            visualBands.push(event.x == null ? null : [event.x, event.y, event.dy, ...(event.scale ? [event.scale] : [])]);
+            largeHeights.push(event.h);
+        }
         if (event.kind === 'resize') resize = event;
         if (event.kind === 'key') title = '';
         return 1;
@@ -58,14 +62,43 @@ try {
     check(initial.width === visualViewport.width && initial.height === visualViewport.height, 'initial viewport');
     result.textContent = 'Apply system safe area';
     await until(() => JSON.stringify(resize?.insets) === '[31,11,17,7]');
-    result.textContent = 'Zoom visual viewport';
-    await until(() => visualViewport.width < initial.width && Math.abs(resize.x - visualViewport.width) < 0.1);
-    check(Math.abs(resize.y - visualViewport.height) < 0.1, 'visible height');
-    // Mobile OSK panning also moves the visual viewport without changing its size.
+    // #2301. The visual band belongs to the keyboard/scroll logic. Neither a soft
+    // keyboard nor a pinch gesture may reflow the scene or move its fixed canvas.
+    const layout = resize;
+    const verifyLayout = () => {
+        const rect = canvas.getBoundingClientRect();
+        check(rect.x === initial.x && rect.y === initial.y && rect.width === initial.width &&
+            rect.height === initial.height && resize === layout, 'stable layout viewport');
+    };
+    check(JSON.stringify(visualBands.at(-1)) === JSON.stringify([0, initial.height, initial.height]), 'initial visual band');
+    check(largeHeights.at(-1) === initial.height, 'largest CSS viewport');
+    const keyboard = Math.floor(initial.height / 2);
+    Object.defineProperties(visualViewport, {
+        height:{configurable:true,value:keyboard},
+        scale:{configurable:true,value:1.01}
+    });
+    visualViewport.dispatchEvent(new Event('resize'));
+    check(JSON.stringify(visualBands.at(-1)) === JSON.stringify([0, keyboard, initial.height]), 'keyboard at zoom threshold');
+    verifyLayout();
     Object.defineProperties(visualViewport, {offsetLeft:{configurable:true,value:6}, offsetTop:{configurable:true,value:9}});
     visualViewport.dispatchEvent(new Event('scroll'));
-    check(canvas.style.left === '6px' && canvas.style.top === '9px', 'panned origin');
+    check(JSON.stringify(visualBands.at(-1)) === JSON.stringify([9, keyboard + 9, initial.height]), 'panned keyboard band');
+    verifyLayout();
+    check(largeHeights.at(-1) === initial.height, 'keyboard preserves largest CSS viewport');
+    Object.defineProperties(visualViewport, {
+        scale: {configurable:true,value:2}, offsetTop:{configurable:true,value:initial.height - 5},
+        height: {configurable:true,value:120}
+    });
+    visualViewport.dispatchEvent(new Event('resize'));
+    check(JSON.stringify(visualBands.at(-1)) === JSON.stringify([initial.height - 5, initial.height + 115, initial.height, 2]),
+        'pinch and keyboard preserve unclamped height');
     delete visualViewport.offsetLeft; delete visualViewport.offsetTop;
+    delete visualViewport.height; delete visualViewport.scale;
+    visualViewport.dispatchEvent(new Event('resize'));
+    check(JSON.stringify(visualBands.at(-1)) === JSON.stringify([0, initial.height, initial.height]), 'keyboard retraction');
+    result.textContent = 'Zoom visual viewport';
+    await until(() => visualViewport.width < initial.width && visualViewport.height < initial.height && visualBands.at(-1)?.[3] > 1.01);
+    verifyLayout();
     canvas.dispatchEvent(new KeyboardEvent('keydown', {key:'a',code:'KeyA'}));
     await until(() => document.title === '');
     app.dispose();
@@ -91,7 +124,7 @@ try {
     fit = true; full = true; lastTitle = undefined; heightRequest = 117.5;
     app = mountRuneBrowser(null, instance, {backend:'cpu'});
     await app.ready;
-    check(canvas.style.touchAction === 'pan-y' && !canvas.style.position && document.title === 'Original page' &&
+    check(canvas.style.touchAction === 'pan-y pinch-zoom' && !canvas.style.position && document.title === 'Original page' &&
         resize.y === 117.5, 'fit height wins for named fullViewport canvas before first presentation');
     const fitWidth = resize.x;
     heightRequest = 68;

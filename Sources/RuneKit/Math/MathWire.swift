@@ -8,6 +8,11 @@ internal struct MathRGBA8: Sendable, Equatable, Hashable {
     var a: UInt8
 
     static let opaqueBlack = MathRGBA8(r: 0, g: 0, b: 0, a: 255)
+
+    static func channel(_ component: Float) -> UInt8 {
+        guard !component.isNaN else { return 0 }
+        return UInt8((min(max(component, 0), 1) * 255).rounded())
+    }
 }
 
 /// Strict, zero-trust host decoder for the `RM01` binary display list emitted by the sandboxed

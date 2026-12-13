@@ -3,18 +3,18 @@ import RuneRef
 
 // MARK: - Core Render ABI Constants (upstream `crates/rune/src/render.rs`)
 
-public let KIND_RECT: Float = 0
-public let KIND_SHADOW: Float = 1
-public let KIND_GLYPH: Float = 2
-public let KIND_INSET: Float = 3
-public let KIND_GRADIENT: Float = 4
-public let KIND_SEGMENT: Float = 5
-public let KIND_TRIANGLE: Float = 6
-public let KIND_IMAGE: Float = 7
-public let KIND_LAYER: Float = 8
-public let KIND_LAYER_END: Float = 9
-public let KIND_DASHED: Float = 10
-public let KIND_RADIAL: Float = 11
+public let KIND_RECT: Float = Float(ShaderConstants.KIND_RECT_U8)
+public let KIND_SHADOW: Float = Float(ShaderConstants.KIND_SHADOW_U8)
+public let KIND_GLYPH: Float = Float(ShaderConstants.KIND_GLYPH_U8)
+public let KIND_INSET: Float = Float(ShaderConstants.KIND_INSET_U8)
+public let KIND_GRADIENT: Float = Float(ShaderConstants.KIND_GRADIENT_U8)
+public let KIND_SEGMENT: Float = Float(ShaderConstants.KIND_SEGMENT_U8)
+public let KIND_TRIANGLE: Float = Float(ShaderConstants.KIND_TRIANGLE_U8)
+public let KIND_IMAGE: Float = Float(ShaderConstants.KIND_IMAGE_U8)
+public let KIND_LAYER: Float = Float(ShaderConstants.KIND_LAYER_U8)
+public let KIND_LAYER_END: Float = Float(ShaderConstants.KIND_LAYER_END_U8)
+public let KIND_DASHED: Float = Float(ShaderConstants.KIND_DASHED_U8)
+public let KIND_RADIAL: Float = Float(ShaderConstants.KIND_RADIAL_U8)
 public let KIND_EFFECT: Float = 12
 public let KIND_BACKDROP_BLUR: Float = 13
 
@@ -81,6 +81,22 @@ public struct InstanceOpacityFields: Sendable, Equatable, Hashable {
     }
 }
 
+/// Thirty-two 32-bit words in one renderer instance, also used by spring and damage updates.
+public enum InstanceWord {
+    public static let rect = 0
+    public static let rectY = rect + 1
+    public static let radii = 4
+    public static let fill = 8..<12
+    public static let border = 12..<16
+    public static let params = 16
+    public static let paramsW = params + 3
+    public static let uv = 20
+    public static let clip = 24
+    public static let clipY0 = clip + 1
+    public static let clipY1 = clip + 3
+    public static let fade = 28
+}
+
 /// Device-pixel point pairs stored in a `RenderInstance` besides `rect.xy` and closed `clip` edges (`render/instance/place.rs`).
 public struct InstancePoints: Sendable, Equatable, Hashable {
     public var radiiXY: Bool
@@ -110,35 +126,53 @@ public struct InstancePoints: Sendable, Equatable, Hashable {
     @inlinable
     public func yWordsMask() -> UInt32 {
         var mask: UInt32 = 0
-        if radiiXY { mask |= 1 << (4 + 1) }
-        if radiiZW { mask |= 1 << (4 + 3) }
-        if borderXY { mask |= 1 << (12 + 1) }
-        if borderZW { mask |= 1 << (12 + 3) }
-        if uvXY { mask |= 1 << (20 + 1) }
+        if radiiXY { mask |= 1 << (InstanceWord.radii + 1) }
+        if radiiZW { mask |= 1 << (InstanceWord.radii + 3) }
+        if borderXY { mask |= 1 << (InstanceWord.border.lowerBound + 1) }
+        if borderZW { mask |= 1 << (InstanceWord.border.lowerBound + 3) }
+        if uvXY { mask |= 1 << (InstanceWord.uv + 1) }
         return mask
     }
 }
 
 /// Image sampling / tint bitmask stored in `RenderInstance.params.z` for `KIND_IMAGE` (`shader_consts`).
-public let IMAGE_FLAG_PREMULTIPLIED: UInt32 = 1
-public let IMAGE_FLAG_TINT: UInt32 = 2
-public let IMAGE_FLAG_NEAREST: UInt32 = 4
+public let IMAGE_FLAG_PREMULTIPLIED: UInt32 = ShaderConstants.IMAGE_FLAG_PREMULTIPLIED
+public let IMAGE_FLAG_TINT: UInt32 = ShaderConstants.IMAGE_FLAG_TINT
+public let IMAGE_FLAG_NEAREST: UInt32 = ShaderConstants.IMAGE_FLAG_NEAREST
+public let IMAGE_FLAG_DISPLAY_P3: UInt32 = ShaderConstants.IMAGE_FLAG_DISPLAY_P3
+public let IMAGE_FLAG_LINEAR: UInt32 = ShaderConstants.IMAGE_FLAG_LINEAR
+public let IMAGE_FLAG_BT2020: UInt32 = ShaderConstants.IMAGE_FLAG_BT2020
+/// Counteract system Smart Invert in display space for exempt media.
+/// Bit 5 remains reserved for Swift's BT.2020 image primaries.
+public let IMAGE_FLAG_INVERT: UInt32 = ShaderConstants.IMAGE_FLAG_INVERT
+/// Every texel in this image slot has alpha 1.
+public let IMAGE_FLAG_OPAQUE: UInt32 = ShaderConstants.IMAGE_FLAG_OPAQUE
+
+extension ColorGamut {
+    var renderImageFlag: UInt32 {
+        switch self {
+        case .srgb: 0
+        case .displayP3: IMAGE_FLAG_DISPLAY_P3
+        case .bt2020: IMAGE_FLAG_BT2020
+        }
+    }
+}
 
 /// Image wrap modes stored in `RenderInstance.params.w` for `KIND_IMAGE` (`shader_consts`, `#2091`).
-public let IMAGE_WRAP_EXTEND: UInt32 = 2
-public let IMAGE_WRAP_REPEAT: UInt32 = 3
-public let IMAGE_WRAP_MIRROR: UInt32 = 4
+public let IMAGE_WRAP_EXTEND: UInt32 = ShaderConstants.IMAGE_WRAP_EXTEND
+public let IMAGE_WRAP_REPEAT: UInt32 = ShaderConstants.IMAGE_WRAP_REPEAT
+public let IMAGE_WRAP_MIRROR: UInt32 = ShaderConstants.IMAGE_WRAP_MIRROR
 
 /// Bias added to a fade width to tag an edge as using `ScrollFade.stops` (`render::STOP_FADE_BIAS`, `#1329`).
 public let STOP_FADE_BIAS: Float = 131_072.0
 
 /// Exact interior shadow plateau of the 4-tap Gaussian shadow integral (`shader_consts::SHADOW_INSIDE`).
-public let SHADOW_INSIDE: Float = 0.99863125
+public let SHADOW_INSIDE: Float = ShaderConstants.SHADOW_INSIDE
 
-public let CONTINUOUS_K: Float = 1.52866483
+public let CONTINUOUS_K: Float = ShaderConstants.CONTINUOUS_K
 public let NO_CLIP = SIMD4<Float>(-1e6, -1e6, 1e6, 1e6)
 public let MAX_BACKDROP_BLURS: Int = BackdropPyramid.maxRecords
-public let DEFAULT_LAYER_CACHE_BUDGET: UInt64 = 64 * 1024 * 1024
+public let DEFAULT_LAYER_CACHE_BUDGET: UInt64 = LayerPolicy.defaultBudget
 
 /// How far a corner of `radius` reaches along each edge (`render::corner_extent`).
 /// Negative radii draw Apple's continuous corner, reaching `|radius| * CONTINUOUS_K`.
@@ -147,8 +181,8 @@ public func cornerExtent(_ radius: Float) -> Float {
     radius < 0 ? -radius * CONTINUOUS_K : radius
 }
 
-/// Monotonic high-32-bit revision seed so multiple `Runtime` instances sharing one
-/// `MetalRenderer` cannot collide on `(width, height, revision)` in `ImageAtlas`.
+/// Reserve a high-word namespace per image or glyph atlas. GPU and web
+/// upload receipts may outlive the runtime that produced them.
 internal enum ImageAtlasRevisionSeed {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var nextSeed: UInt64 = 1
@@ -168,10 +202,21 @@ public enum RenderBlend: UInt8, Sendable, Equatable {
     case plusLighter = 1
 }
 
+public enum ClipCurve: UInt8, Hashable, Sendable {
+    case circular, continuous
+}
+
+public let maxLayerBlurSigma: Float = 64
+
+public func layerBlurSigma(_ value: Float) -> Float {
+    value > 0 ? min(value, maxLayerBlurSigma) : 0
+}
+
 /// Specification for an isolated rendering scope (`render::LayerSpec`).
 public struct LayerSpec: Sendable, Equatable {
     public var opacity: Float
     public var blend: RenderBlend
+    public var clipCurve: ClipCurve
     public var blur: Float
     public var clipRadius: Float
 
@@ -179,12 +224,14 @@ public struct LayerSpec: Sendable, Equatable {
         opacity: Float = 1.0,
         blend: RenderBlend = .sourceOver,
         blur: Float = 0.0,
-        clipRadius: Float = 0.0
+        clipRadius: Float = 0.0,
+        clipCurve: ClipCurve = .circular
     ) {
         self.opacity = opacity
         self.blend = blend
         self.blur = blur
         self.clipRadius = clipRadius
+        self.clipCurve = clipCurve
     }
 }
 
@@ -223,12 +270,30 @@ public struct LayerStats: Sendable, Equatable {
     }
 }
 
-/// 48-byte uniform block passed to `vs`, `vs_springs`, and `fs` (`render::Globals`).
-public struct RenderGlobals: Sendable, Equatable {
+/// The common 32-byte shader payload. Swift's production pipelines append a projection vector.
+@frozen public struct PaintGlobals: Sendable, Equatable, BitwiseCopyable {
+    public var viewport: SIMD2<Float>
+    public var pad: SIMD2<Float>
+    public var flags: SIMD4<Float>
+
+    public init(viewport: SIMD2<Float> = .zero, pad: SIMD2<Float> = .zero, flags: SIMD4<Float> = .zero) {
+        self.viewport = viewport
+        self.pad = pad
+        self.flags = flags
+    }
+}
+
+/// Native 48-byte uniform block extending PaintGlobals with the current projection.
+public struct RenderGlobals: Sendable, Equatable, BitwiseCopyable {
     public var viewport: SIMD2<Float>
     public var pad: SIMD2<Float>
     public var flags: SIMD4<Float>
     public var projection: SIMD4<Float>
+
+    public var paintGlobals: PaintGlobals {
+        get { PaintGlobals(viewport: viewport, pad: pad, flags: flags) }
+        set { viewport = newValue.viewport; pad = newValue.pad; flags = newValue.flags }
+    }
 
     public init(
         viewport: SIMD2<Float> = .zero,
@@ -280,7 +345,7 @@ public struct RenderSubpixelGeometry: Sendable, Equatable, Hashable {
 // MARK: - 128-byte Upstream Instance ABI (`render::Instance`)
 
 /// One instance in device pixels, matching upstream `render::Instance` (128 bytes, 8 x 16-byte vectors).
-public struct RenderInstance: Sendable, Equatable {
+public struct RenderInstance: Sendable, Equatable, BitwiseCopyable {
     public var rect: SIMD4<Float>
     public var radii: SIMD4<Float>
     public var fill: SIMD4<Float>
@@ -323,6 +388,11 @@ public struct RenderInstance: Sendable, Equatable {
         roundClipCorners(SIMD4<Float>(repeating: radius))
     }
 
+    public mutating func roundClip(_ radius: Float, curve: ClipCurve) {
+        let r: Float = radius.isFinite && radius > 0 ? radius : 0
+        roundClip(curve == .continuous ? -r : r)
+    }
+
     /// Packs per-corner signed clip radii `[tl, tr, br, bl]` into `fade[3]`.
     public mutating func roundClipCorners(_ radii: SIMD4<Float>) {
         fade.w = packClipRadii(clip: clip, radii: radii)
@@ -342,14 +412,14 @@ public struct RenderInstance: Sendable, Equatable {
             params: SIMD4<Float>(
                 spec.blend == .plusLighter ? 1.0 : 0.0,
                 KIND_LAYER,
-                min(max(spec.blur, 0), 64.0),
+                layerBlurSigma(spec.blur),
                 0.0
             ),
             uv: .zero,
             clip: clip,
             fade: .zero
         )
-        inst.roundClip(spec.clipRadius)
+        inst.roundClip(spec.clipRadius, curve: spec.clipCurve)
         return inst
     }
 
@@ -387,13 +457,23 @@ public struct RenderInstance: Sendable, Equatable {
         return effectMark(self)
     }
 
+    public var isLCDGlyph: Bool {
+        guard params.y == KIND_GLYPH else { return false }
+        if radii.w > 0 {
+            // A negative gamma is an atlas job, where mode 4 denotes a grouped tile.
+            return (1.5..<2.5).contains(border.w) || (params.w >= 0 && (3.5..<4.5).contains(border.w))
+        }
+        return radii.x > 0.5 && !(uv.z > 0) && params.x == 0
+    }
+
     /// Scales only the colour and opacity fields of this instance by `opacity`, leaving non-colour payloads untouched
     /// (`Instance::scale_opacity`, `#2148`). Mirrors `springs.wgsl`.
     public mutating func scaleOpacity(_ opacity: Float) {
         if opacity == 1.0 { return }
         guard let kind = primitiveKind else { return }
         let f = kind.opacityFields
-        if f.fill { fill *= opacity }
+        if isPerspectiveLayer || layerFadeStops != nil { fill.w *= opacity }
+        else if f.fill { fill *= opacity }
         if f.border { border *= opacity }
         if f.uv { uv *= opacity }
         if f.paramsW { params.w *= opacity }
@@ -412,7 +492,7 @@ public struct RenderInstance: Sendable, Equatable {
         case .image:
             return InstancePoints(borderXY: params.w > 1.5)
         case .layer:
-            return InstancePoints(radiiXY: params.w != 1.0 && radii.w > 0.0, borderZW: border.y != 0.0)
+            return InstancePoints(radiiXY: params.w != 1.0 && radii.w > 0.0, borderZW: !isAffineLayer && !isPerspectiveLayer && border.y != 0.0)
         case .rect, .shadow, .inset, .gradient, .dashed, .radial, .layerEnd, .effect, .backdropBlur:
             return .none
         }
@@ -443,6 +523,14 @@ public struct RenderInstance: Sendable, Equatable {
             if dx != 0 { uv.x += dx }
             if dy != 0 { uv.y += dy }
         }
+        if dx != 0 || dy != 0 {
+            if isAffineLayer {
+                uv.x += dx - (border.x * dx + border.y * dy)
+                uv.y += dy - (border.z * dx + border.w * dy)
+            } else if isPerspectiveLayer, case let .perspective(h) = layerTransform {
+                self = perspective(translateHomography3x3(h, dx: dx, dy: dy))
+            }
+        }
     }
 
     /// Moves every point this instance places by `(dx, dy)` device pixels, including closed `clip` edges (`Instance::translate`).
@@ -457,7 +545,14 @@ public struct RenderInstance: Sendable, Equatable {
 
     /// Hashes this instance relative to `origin` so translated instances produce identical hashes (`Instance::hash_relative`).
     public func hashRelative(origin: SIMD2<Float>, into hasher: inout Hasher) {
-        @inline(__always) func q(_ v: Float) -> Int64 { Int64((v * 64.0).rounded()) }
+        // Match Rust's saturating as-i64 casts even for overflowing projections.
+        @inline(__always) func quantize(_ value: Double) -> Int64 {
+            if value.isNaN { return 0 }
+            if value >= Double(Int64.max) { return .max }
+            if value <= Double(Int64.min) { return .min }
+            return Int64(value.rounded())
+        }
+        @inline(__always) func q(_ v: Float) -> Int64 { quantize(Double(v * 64)) }
         let p = points()
         hasher.combine(q(rect.x - origin.x))
         hasher.combine(q(rect.y - origin.y))
@@ -480,10 +575,32 @@ public struct RenderInstance: Sendable, Equatable {
             }
         }
         combineField(radii, xy: p.radiiXY, zw: p.radiiZW)
-        combineField(fill, xy: false, zw: false)
-        combineField(border, xy: p.borderXY, zw: p.borderZW)
-        combineField(params, xy: false, zw: false)
-        combineField(uv, xy: p.uvXY, zw: false)
+        if isPerspectiveLayer, case let .perspective(h) = layerTransform {
+            let relative = translateHomography3x3(h, dx: -origin.x, dy: -origin.y)
+            func small(_ v: Float) -> Int64 { quantize(Double(v) * 1024) }
+            hasher.combine(relative[6] == 0 ? UInt32(0) : relative[6].bitPattern)
+            hasher.combine(relative[7] == 0 ? UInt32(0) : relative[7].bitPattern)
+            hasher.combine(small(relative[8]))
+            hasher.combine(fill.w.bitPattern)
+            for index in [0, 1, 3, 4] { hasher.combine(small(relative[index])) }
+            combineField(params, xy: false, zw: false)
+            hasher.combine(q(relative[2]))
+            hasher.combine(q(relative[5]))
+            hasher.combine(uv.z.bitPattern)
+            hasher.combine(uv.w.bitPattern)
+        } else {
+            combineField(fill, xy: false, zw: false)
+            combineField(border, xy: p.borderXY, zw: p.borderZW)
+            combineField(params, xy: false, zw: false)
+            if isAffineLayer {
+                hasher.combine(q(uv.x + (border.x * origin.x + border.y * origin.y - origin.x)))
+                hasher.combine(q(uv.y + (border.z * origin.x + border.w * origin.y - origin.y)))
+                hasher.combine(uv.z.bitPattern)
+                hasher.combine(uv.w.bitPattern)
+            } else {
+                combineField(uv, xy: p.uvXY, zw: false)
+            }
+        }
         let openEdge: Float = 1e6
         let clipVals = [clip.x, clip.y, clip.z, clip.w]
         for (k, edge) in clipVals.enumerated() {
@@ -546,8 +663,8 @@ public struct RenderInstance: Sendable, Equatable {
 
     private func boundsCore(damage: Bool, glyphRotPad: Float) -> SIMD4<Float>? {
         let kind = params.y
-        if kind < 0.5 && kind >= -0.5 {
-            let grow = 1.0 + params.z * 2.0
+        if kind == KIND_RECT {
+            let grow = ShaderConstants.GROW_RECT_PAD + params.z * ShaderConstants.GROW_RECT_SOFT
             let lo = SIMD2<Float>(rect.x - grow, rect.y - grow)
             let hi = damage
                 ? SIMD2<Float>(rect.x + rect.z + grow, rect.y + rect.w + grow)
@@ -561,25 +678,24 @@ public struct RenderInstance: Sendable, Equatable {
             }
             return SIMD4<Float>(rect.x, rect.y, rect.x + rect.z, rect.y + rect.w)
         }
-        if !damage && (kind > 11.5 || kind == KIND_LAYER_END) { return nil }
-        if damage && (kind == KIND_LAYER_END || kind > 13.5) { return nil }
-        let kInt = Int(kind.rounded())
+        if kind == KIND_LAYER_END { return nil }
+        if kind > ShaderConstants.UBER_MAX_KIND_THRESHOLD && (!damage || (kind != KIND_EFFECT && kind != KIND_BACKDROP_BLUR)) { return nil }
         let grow: Float
-        switch kInt {
-        case 1: grow = params.z * 3.0 + 1.0
-        case 3, 5...9, 13: grow = 1.0
-        case 12: grow = max(params.z, 0.0) + 1.0
-        default: grow = 1.0 + params.z * 2.0
+        switch primitiveKind {
+        case .shadow: grow = params.z * ShaderConstants.GROW_SHADOW_SIGMA + ShaderConstants.GROW_SHADOW_PAD
+        case .inset, .segment, .triangle, .image, .layer, .backdropBlur: grow = ShaderConstants.GROW_FLAT
+        case .effect: grow = max(0.0, params.z) + 1.0
+        default: grow = ShaderConstants.GROW_RECT_PAD + params.z * ShaderConstants.GROW_RECT_SOFT
         }
         let lo = SIMD2<Float>(rect.x - grow, rect.y - grow)
         let hi = damage
             ? SIMD2<Float>(rect.x + rect.z + grow, rect.y + rect.w + grow)
             : SIMD2<Float>(lo.x + rect.z + 2.0 * grow, lo.y + rect.w + 2.0 * grow)
-        if kInt == 1 && uv.z < 0.0 {
+        if kind == KIND_SHADOW && uv.z < 0.0 {
             return Self.clampBand(rect: rect, uv: uv, lo: lo, hi: hi)
         }
-        if kInt == 8 && border.y != 0.0 {
-            return Self.turnedBounds(SIMD4<Float>(lo.x, lo.y, hi.x, hi.y), angle: border.y, pivot: SIMD2<Float>(border.z, border.w))
+        if kind == KIND_LAYER, let transform = layerTransform {
+            return transform.bounds(SIMD4(lo.x, lo.y, hi.x, hi.y))
         }
         return SIMD4<Float>(lo.x, lo.y, hi.x, hi.y)
     }
@@ -597,23 +713,28 @@ public struct RenderInstance: Sendable, Equatable {
     /// Device-pixel bounds `[x0, y0, x1, y1]` this instance contributes to an enclosing isolated layer,
     /// intersected with `clip` (`Instance::layer_bounds`, `#1224`).
     public func layerBounds() -> SIMD4<Float> {
+        if params.y == KIND_LAYER || params.y == KIND_LAYER_END { return .zero }
+        return layerBoundsNonScope()
+    }
+
+    /// Faster path for callers that have already handled both layer markers.
+    public func layerBoundsNonScope() -> SIMD4<Float> {
         let kind = params.y
-        if kind == KIND_LAYER || kind == KIND_LAYER_END { return .zero }
         let raw: SIMD4<Float>
         if kind == KIND_GLYPH && params.x != 0.0 {
             raw = Self.turnedGlyphBounds(rect, angle: params.x)
         } else {
             let grow: Float
             if kind == KIND_GLYPH {
-                grow = 0.0
+                grow = ShaderConstants.GROW_GLYPH
             } else if kind == KIND_SHADOW {
-                grow = params.z * 3.0 + 1.0
+                grow = params.z * ShaderConstants.GROW_SHADOW_SIGMA + ShaderConstants.GROW_SHADOW_PAD
             } else if kind == KIND_EFFECT {
-                grow = max(params.z, 0.0) + 1.0
+                grow = params.z + 1.0
             } else if kind == KIND_RECT || kind == KIND_GRADIENT || kind == KIND_DASHED || kind == KIND_RADIAL {
-                grow = 1.0 + params.z * 2.0
+                grow = ShaderConstants.GROW_RECT_PAD + params.z * ShaderConstants.GROW_RECT_SOFT
             } else {
-                grow = 1.0
+                grow = ShaderConstants.GROW_FLAT
             }
             let lo = SIMD2<Float>(rect.x - grow, rect.y - grow)
             let hi = SIMD2<Float>(rect.x + rect.z + grow, rect.y + rect.w + grow)
@@ -633,14 +754,17 @@ public struct RenderInstance: Sendable, Equatable {
 
     /// Rasterized pixel bounds `[x0, y0, x1, y1)` within a `width × height` target (`Instance::pixel_bounds`, `#1224`).
     public func pixelBounds(width w: Int32, height h: Int32) -> SIMD4<Int32> {
-        guard let b = boundsCore(damage: false, glyphRotPad: 1.0) else { return .zero }
+        guard clip.z > clip.x, clip.w > clip.y,
+              let b = boundsCore(damage: false, glyphRotPad: 1.0) else { return .zero }
         func first(_ v: Float) -> Float { ceilf(v - 0.5) }
         let x0 = max(0.0, max(first(b.x), floorf(clip.x - 0.5)))
         let y0 = max(0.0, max(first(b.y), floorf(clip.y - 0.5)))
         let x1 = min(Float(w), min(first(b.z), ceilf(clip.z + 0.5)))
         let y1 = min(Float(h), min(first(b.w), ceilf(clip.w + 0.5)))
         guard x1 > x0 && y1 > y0 else { return .zero }
-        return SIMD4<Int32>(Int32(x0), Int32(y0), Int32(x1), Int32(y1))
+        // Float(Int32.max) rounds up to 2^31. Clamp before the
+        // narrow conversion, even on a very large synthetic viewport.
+        return SIMD4<Int32>(Int32(x0), Int32(y0), Int32(exactly: x1) ?? w, Int32(exactly: y1) ?? h)
     }
 }
 
@@ -670,53 +794,125 @@ public func unpackFloat4ToU64(_ v: SIMD4<Float>) -> UInt64 {
 public final class ResidentLayerTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [UInt64: UInt64] = [:]
+    private var tiles: [UInt64: ResidentTileEntry] = [:]
     private weak var publisher: AnyObject?
+    private var nestedElision = true
+
+    /// CPU offscreen subscenes are rasterized independently. Their inner
+    /// cache scopes must include the original drawing commands.
+    var supportsNestedElision: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return nestedElision
+    }
     private var available: (@Sendable () -> Bool)?
+    private var residencyRevision: UInt64 = 0
+
+    /// Finishing a GPU upload may make an unchanged paint eligible for
+    /// elision. Eviction requires the opposite, a fresh command stream with
+    /// the previously elided children. A pending Metal submission may also
+    /// change usability without publishing a different set of layers.
+    func idleResidency() -> (revision: UInt64, available: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (residencyRevision, available?() != false)
+    }
+
+    private func insertLocked(nodeId: UInt64, signature: UInt64) {
+        let changed = entries.updateValue(signature, forKey: nodeId) != signature
+        if tiles.removeValue(forKey: nodeId) != nil || changed { residencyRevision &+= 1 }
+    }
+
+    private func removeLocked(nodeId: UInt64) {
+        if entries.removeValue(forKey: nodeId) != nil {
+            tiles.removeValue(forKey: nodeId)
+            residencyRevision &+= 1
+        }
+    }
 
     public init() {}
 
     public func isResident(nodeId: UInt64, signature: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return entries[nodeId] == signature && available?() != false
+        return entries[nodeId] == signature && tiles[nodeId] == nil && available?() != false
+    }
+
+    /// A tiled cache is only resident for a specific viewport. Check both
+    /// the snapped layer extent and each intersecting coordinate together
+    /// under the owner lock, so an eviction cannot split the two reads.
+    enum Coverage { case missing, monolithic, tiled }
+
+    func coverage(nodeId: UInt64, signature: UInt64, edges: SIMD4<Float>,
+                  visible: SIMD4<Float>, allowTiles: Bool) -> Coverage {
+        lock.lock()
+        defer { lock.unlock() }
+        guard entries[nodeId] == signature, available?() != false else { return .missing }
+        if let tile = tiles[nodeId] {
+            guard allowTiles, tile.covers(signature: signature, edges: edges, visible: visible) else {
+                return .missing
+            }
+            return .tiled
+        }
+        guard edges.z - edges.x <= 4096 && edges.w - edges.y <= 4096 else { return .missing }
+        return .monolithic
     }
 
     public func markResident(nodeId: UInt64, signature: UInt64) {
         lock.lock()
         defer { lock.unlock() }
-        entries[nodeId] = signature
+        insertLocked(nodeId: nodeId, signature: signature)
     }
 
     public func evict(nodeId: UInt64) {
         lock.lock()
         defer { lock.unlock() }
-        entries.removeValue(forKey: nodeId)
+        removeLocked(nodeId: nodeId)
     }
 
     public func replaceAll(with active: [UInt64: UInt64]) {
         lock.lock()
         defer { lock.unlock() }
+        if publisher != nil || !nestedElision || entries != active || !tiles.isEmpty { residencyRevision &+= 1 }
         publisher = nil
+        nestedElision = true
         available = nil
         entries = active
+        tiles.removeAll()
     }
 
     /// A viewport may migrate between devices. Only its current cache owner can
     /// publish residency or clear entries during context teardown.
     func acquire(for owner: AnyObject) -> Bool {
+        acquire(for: owner, supportsNestedElision: true)
+    }
+
+    func acquire(for owner: AnyObject, supportsNestedElision: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if publisher === owner { return false }
+        residencyRevision &+= 1
         publisher = owner
+        nestedElision = supportsNestedElision
         available = nil
         entries.removeAll(keepingCapacity: true)
+        tiles.removeAll(keepingCapacity: true)
         return true
     }
 
     func publish(_ active: [UInt64: UInt64], from owner: AnyObject) {
+        publish(active, tiles: [:], from: owner)
+    }
+
+    func publish(_ active: [UInt64: UInt64], tiles tiled: [UInt64: ResidentTileEntry], from owner: AnyObject) {
         lock.lock()
         defer { lock.unlock() }
-        if publisher === owner { entries = active }
+        guard publisher === owner else { return }
+        var next = active
+        for (node, entry) in tiled where next[node] != entry.signature { next[node] = entry.signature }
+        if entries != next || tiles != tiled { residencyRevision &+= 1 }
+        entries = next
+        tiles = tiled
     }
 
     func setAvailability(_ check: (@Sendable () -> Bool)?, from owner: AnyObject) {
@@ -728,29 +924,34 @@ public final class ResidentLayerTracker: @unchecked Sendable {
     func markResident(nodeId: UInt64, signature: UInt64, from owner: AnyObject) {
         lock.lock()
         defer { lock.unlock() }
-        if publisher === owner { entries[nodeId] = signature }
+        if publisher === owner { insertLocked(nodeId: nodeId, signature: signature) }
     }
 
     func evict(nodeId: UInt64, from owner: AnyObject) {
         lock.lock()
         defer { lock.unlock() }
-        if publisher === owner { entries.removeValue(forKey: nodeId) }
+        if publisher === owner { removeLocked(nodeId: nodeId) }
     }
 
     func release(_ owner: AnyObject) {
         lock.lock()
         defer { lock.unlock() }
         if publisher === owner {
+            residencyRevision &+= 1
             publisher = nil
+            nestedElision = true
             available = nil
             entries.removeAll()
+            tiles.removeAll()
         }
     }
 
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
+        if !entries.isEmpty { residencyRevision &+= 1 }
         entries.removeAll()
+        tiles.removeAll()
     }
 
     public var count: Int {
@@ -766,80 +967,12 @@ public final class ResidentLayerTracker: @unchecked Sendable {
 
 @inline(__always)
 public func f32ToF16Bits(_ value: Float) -> UInt16 {
-    let bits = value.bitPattern
-    let sign = UInt16((bits >> 16) & 0x8000)
-    let exp = Int((bits >> 23) & 0xff)
-    let frac = bits & 0x007f_ffff
-    if exp == 0xff {
-        if frac == 0 { return sign | 0x7c00 }
-        let payload = UInt16(max(1, frac >> 13))
-        return sign | 0x7e00 | (payload & 0x03ff)
-    }
-    let unbiased = exp - 127
-    if unbiased > 15 {
-        return sign | 0x7c00
-    }
-    if unbiased >= -14 {
-        let hExp = UInt32(unbiased + 15)
-        let roundBit = (frac >> 12) & 1
-        let sticky = (frac & 0x0fff) != 0 ? UInt32(1) : UInt32(0)
-        var hMant = frac >> 13
-        let lsb = hMant & 1
-        if roundBit != 0 && (sticky != 0 || lsb != 0) {
-            hMant += 1
-        }
-        if hMant >= 0x0400 {
-            let nextExp = hExp + 1
-            if nextExp >= 31 {
-                return sign | 0x7c00
-            }
-            return sign | UInt16(nextExp << 10)
-        }
-        return sign | UInt16((hExp << 10) | (hMant & 0x03ff))
-    }
-    if unbiased >= -24 {
-        let mant = frac | 0x0080_0000
-        let shift = (-14 - unbiased) + 13
-        let base = mant >> shift
-        let remMask = (UInt32(1) << shift) - 1
-        let rem = mant & remMask
-        let halfWay = UInt32(1) << (shift - 1)
-        var hMant = base
-        if rem > halfWay || (rem == halfWay && (base & 1) != 0) {
-            hMant += 1
-        }
-        if hMant >= 0x0400 {
-            return sign | 0x0400
-        }
-        return sign | UInt16(hMant)
-    }
-    return sign
+    OraclePrimitive.float32To16Bits(value)
 }
 
 @inline(__always)
 public func f16BitsToF32(_ bits: UInt16) -> Float {
-    let sign = UInt32(bits & 0x8000) << 16
-    let exp = Int((bits >> 10) & 0x1f)
-    let frac = UInt32(bits & 0x03ff)
-    if exp == 0 {
-        if frac == 0 {
-            return Float(bitPattern: sign)
-        }
-        var m = frac
-        var e: Int = 127 - 14
-        while (m & 0x0400) == 0 {
-            m <<= 1
-            e -= 1
-        }
-        m &= 0x03ff
-        return Float(bitPattern: sign | (UInt32(e) << 23) | (m << 13))
-    }
-    if exp == 31 {
-        let f = frac == 0 ? 0 : ((frac << 13) | 0x0040_0000)
-        return Float(bitPattern: sign | 0x7f80_0000 | f)
-    }
-    let fExp = UInt32(exp + 127 - 15) << 23
-    return Float(bitPattern: sign | fExp | (frac << 13))
+    OraclePrimitive.float16BitsTo32(bits)
 }
 
 /// Bit-exact pure-u32 IEEE-754 binary16 decoder matching `unpack_f16` in `clip.wgsl` (`#1564`, `#1778`).
@@ -946,18 +1079,15 @@ public func packFade(
     origin: SIMD4<Float>,
     clip: SIMD4<Float>
 ) -> SIMD4<UInt32> {
-    let widths = [width.x, width.y, width.z, width.w]
-    let origins = [origin.x, origin.y, origin.z, origin.w]
-    let clips = [clip.x, clip.y, clip.z, clip.w]
-    var halves: [UInt32] = [0, 0, 0, 0]
+    var halves = SIMD4<UInt32>.zero
     var offsets: UInt32 = 0
     for edge in 0..<4 {
-        let isStops = widths[edge] > STOP_FADE_BIAS
-        let rawW = isStops ? (widths[edge] - STOP_FADE_BIAS) : widths[edge]
+        let isStops = width[edge] > STOP_FADE_BIAS
+        let rawW = isStops ? (width[edge] - STOP_FADE_BIAS) : width[edge]
         halves[edge] = UInt32(f32ToF16Bits(min(max(rawW, -65504.0), 65504.0)))
-        let distance = edge < 2 ? (clips[edge] - origins[edge]) : (origins[edge] - clips[edge])
+        let distance = edge < 2 ? (clip[edge] - origin[edge]) : (origin[edge] - clip[edge])
         let w = abs(rawW)
-        let offset: Float = w > 0 ? min(max(distance / w, 0.0), 1.0) : 0.0
+        let offset: Float = w > 0 ? min(max(0.0, distance / w), 1.0) : 0.0
         let byte = min(UInt32(offset * 127.0 + 0.5), 127) | (isStops ? 0x80 : 0)
         offsets |= byte << (edge * 8)
     }
@@ -983,42 +1113,46 @@ public func unpackFade(_ fade: SIMD4<UInt32>) -> (width: SIMD4<Float>, offset: S
 
 /// Packs per-corner signed clip radii `[tl, tr, br, bl]` into `RenderInstance.fade.w` (`render::pack_clip_radii`).
 public func packClipRadii(clip: SIMD4<Float>, radii: SIMD4<Float>) -> UInt32 {
-    let half = max(min(clip.z - clip.x, clip.w - clip.y) * 0.5, 0.0)
-    let maxUniform = Float(bitPattern: 0x5fff_ffff)
-    let raw = [radii.x, radii.y, radii.z, radii.w]
-    let clamped = raw.map { radius -> Float in
-        let r = min(abs(radius), min(half, maxUniform))
-        return (radius < 0 && r > 0) ? -r : r
+    typealias ABI = ShaderConstants
+    let width = clip.z - clip.x, height = clip.w - clip.y
+    guard width > 0, height > 0 else { return 0 }
+    let half = min(width, height) * 0.5
+    let maxUniform = Float(bitPattern: ABI.CLIP_RADII_MIXED_TAG - 1)
+    let limit = min(half, maxUniform)
+    var clamped = SIMD4<Float>.zero
+    for edge in 0..<4 where !radii[edge].isNaN {
+        let r = min(abs(radii[edge]), limit)
+        clamped[edge] = radii[edge] < 0 && r > 0 ? -r : r
     }
     if clamped[0] == clamped[1] && clamped[1] == clamped[2] && clamped[2] == clamped[3] {
         return clamped[0] == 0.0 ? 0 : clamped[0].bitPattern
     }
-    let continuous = clamped.contains { $0 < 0.0 }
-    let maxR = clamped.reduce(0.0 as Float) { max($0, abs($1)) }
-    let coarse = maxR > 63.5
-    let invStep: Float = coarse ? 0.5 : 2.0
-    var bits: UInt32 = 0x6000_0000
-        | (continuous ? 0x8000_0000 : 0)
-        | (coarse ? 0x1000_0000 : 0)
-    for (idx, r) in clamped.enumerated() {
-        let q = UInt32(min(max((abs(r) * invStep).rounded(), 0.0), 127.0))
-        bits |= q << (idx * 7)
+    let continuous = clamped.min() < 0
+    let coarse = max(-clamped.min(), clamped.max()) > Float(ABI.CLIP_RADII_LANE_MASK) * ABI.CLIP_RADII_FINE_STEP
+    let invStep: Float = 1 / (coarse ? ABI.CLIP_RADII_COARSE_STEP : ABI.CLIP_RADII_FINE_STEP)
+    var bits: UInt32 = ABI.CLIP_RADII_MIXED_TAG
+        | (continuous ? ABI.CLIP_RADII_CONTINUOUS_BIT : 0)
+        | (coarse ? ABI.CLIP_RADII_COARSE_BIT : 0)
+    for idx in 0..<4 {
+        let q = UInt32(min((abs(clamped[idx]) * invStep).rounded(), Float(ABI.CLIP_RADII_LANE_MASK)))
+        bits |= q << (idx * Int(ABI.CLIP_RADII_LANE_BITS))
     }
     return bits
 }
 
 /// Decodes `RenderInstance.fade.w` into four signed corner radii `[tl, tr, br, bl]`.
 public func unpackClipRadii(_ w: UInt32) -> SIMD4<Float> {
+    typealias ABI = ShaderConstants
     if w == 0 {
         return .zero
     }
-    if (w & 0x6000_0000) != 0x6000_0000 {
+    if (w & ABI.CLIP_RADII_MIXED_TAG) != ABI.CLIP_RADII_MIXED_TAG {
         return SIMD4<Float>(repeating: Float(bitPattern: w))
     }
-    let step: Float = (w & 0x1000_0000) != 0 ? 2.0 : 0.5
-    let sign: Float = (w & 0x8000_0000) != 0 ? -1.0 : 1.0
+    let step: Float = (w & ABI.CLIP_RADII_COARSE_BIT) != 0 ? ABI.CLIP_RADII_COARSE_STEP : ABI.CLIP_RADII_FINE_STEP
+    let sign: Float = (w & ABI.CLIP_RADII_CONTINUOUS_BIT) != 0 ? -1.0 : 1.0
     func corner(_ idx: Int) -> Float {
-        let q = (w >> (idx * 7)) & 0x7f
+        let q = (w >> (idx * Int(ABI.CLIP_RADII_LANE_BITS))) & ABI.CLIP_RADII_LANE_MASK
         return q == 0 ? 0.0 : Float(q) * step * sign
     }
     return SIMD4<Float>(corner(0), corner(1), corner(2), corner(3))
@@ -1026,7 +1160,14 @@ public func unpackClipRadii(_ w: UInt32) -> SIMD4<Float> {
 
 @inlinable
 public func effectMark(_ instance: RenderInstance) -> UInt32 {
-    (UInt32(instance.border.x) & 0xFFFF) | ((UInt32(instance.border.y) & 0xFFFF) << 16)
+    // A supplied frame may carry malformed floats. Match the saturating
+    // Rust float-to-unsigned cast before combining the two packed halves.
+    func half(_ value: Float) -> UInt32 {
+        if !(value > 0) { return 0 }
+        if value >= Float(UInt32.max) { return 0xffff }
+        return UInt32(value) & 0xffff
+    }
+    return half(instance.border.x) | (half(instance.border.y) << 16)
 }
 
 @inlinable
@@ -1075,7 +1216,7 @@ public func foldEndLayer(
         && (primitives + videos == 0 || (scope.border.y == 0 && scope.radii == .zero))
         && scope.params.x == 0
         && scope.params.z == 0
-        && scope.params.w == 0
+        && (scope.params.w == 0 || (primitives + videos == 0 && (scope.isAffineLayer || scope.isPerspectiveLayer || scope.layerFadeStops != nil)))
         && (transferClip || (scope.clip == NO_CLIP && scope.fade == .zero))
     {
         let opacity = scope.fill.w
@@ -1118,13 +1259,21 @@ import Metal
 
 /// Where a compositor is asked to draw an effect slot (`MetalRenderer.drawRangeWith` / `drawWith*`).
 public struct EffectSite {
+    public var slant: Float { instance.effectSlant }
+    /// Swift compositor callbacks number effects in order, starting at zero.
     public let index: UInt32
+    /// Position in the frame's full instance stream, including non-effect draws.
+    /// Use this to match an authored `EffectSlot.index` (Rust `EffectSite::index`).
+    public internal(set) var instanceIndex: UInt32
     public let instance: RenderInstance
     public let mark: UInt32
     public let data: SIMD4<Float>
     public let scale: Float
     public let pixelSize: (width: Int, height: Int)
     public let origin: SIMD2<Float>
+    /// Storage of the color attachment sampled and blended by the hook.
+    /// Both the root and an isolated group may use the same format.
+    public internal(set) var format: GpuTextureFormat
     public let inLayer: Bool
     public let opacity: Float
     public let turn: Float
@@ -1157,11 +1306,25 @@ public struct EffectSite {
         fadeStops: SIMD2<Float> = .zero
     ) {
         self.index = index
+        self.instanceIndex = index
         self.instance = instance
         self.mark = mark
         self.data = data
         self.scale = scale
         self.pixelFormat = pixelFormat
+        switch pixelFormat {
+        case .bgra8Unorm: format = .bgra8Unorm
+        case .bgra8Unorm_srgb: format = .bgra8UnormSrgb
+        case .rgba8Unorm: format = .rgba8Unorm
+        case .rgba8Unorm_srgb: format = .rgba8UnormSrgb
+        case .rgb10a2Unorm: format = .rgb10a2Unorm
+        case .rgba16Float: format = .rgba16Float
+        case _ where pixelFormat.compactWideColor != nil: format = .rgba16Float
+        case .rgba32Float: format = .rgba32Float
+        default:
+            format = GpuTextureFormat.allCases.first { $0.metalPixelFormat == pixelFormat }
+                ?? (srgbBlend ? .rgba8Unorm : .rgba8UnormSrgb)
+        }
         self.origin = origin
         self.pixelSize = pixelSize
         self.inLayer = inLayer
@@ -1184,9 +1347,12 @@ public struct EffectSite {
         opacity: Float = 1.0,
         turn: Float = 0.0,
         srgbBlend: Bool,
-        fadeStops: SIMD2<Float> = .zero
+        fadeStops: SIMD2<Float> = .zero,
+        format: GpuTextureFormat? = nil
     ) {
+        self.format = format ?? (srgbBlend ? .rgba8Unorm : .rgba8UnormSrgb)
         self.index = index
+        self.instanceIndex = index
         self.instance = instance
         self.mark = mark
         self.data = data
@@ -1222,7 +1388,7 @@ internal struct ImageAtlasPatch: Sendable {
     var edges: SIMD4<Int>
 
     mutating func include(_ rect: SIMD4<Int>) {
-        edges = SIMD4(min(edges.x, rect.x), min(edges.y, rect.y), max(edges.z, rect.z), max(edges.w, rect.w))
+        edges = RuntimeRect.union(edges, rect)
     }
 }
 
@@ -1242,14 +1408,26 @@ public struct RenderFrame: Sendable {
     internal private(set) var baseGlyphPages: [R8Atlas] = []
     internal var glyphPageFills: [OutlineMaskPlan?] = []
     internal var glyphPageRevisions: [UInt64] = []
+    // Separate appends from invalidations. Public atlas mutation clears
+    // this evidence along with the incremental texture upload receipts.
+    internal var glyphGlobalClock: UInt64?
+    internal var glyphPageEpochs: [UInt64] = []
+    internal var glyphOverwriteEpochs: [UInt64] = []
+    internal var glyphRasterized: UInt64 = 0
     internal var rawGlyphPageRevisions: [UInt64] = []
     internal var rawGlyphPagePatches: [GlyphAtlasPatch?] = []
     internal var glyphPagePatches: [GlyphAtlasPatch?] = []
     internal var baseGlyphUsedRows: Int?
+    internal var glyphPageRows: [GlyphPageRows] = []
 
     private mutating func invalidateGlyphReceipts() {
         baseGlyphUsedRows = nil
+        glyphPageRows = []
         glyphPageRevisions = []
+        glyphGlobalClock = nil
+        glyphPageEpochs = []
+        glyphOverwriteEpochs = []
+        glyphRasterized = 0
         rawGlyphPageRevisions = []
         rawGlyphPagePatches = []
         glyphPagePatches = []
@@ -1290,10 +1468,18 @@ public struct RenderFrame: Sendable {
     // Only the runtime can vouch for a partial upload. Editing a public frame invalidates its receipts.
     internal var imagePageRevisions: [UInt64] = []
     internal var imagePagePatches: [ImageAtlasPatch?] = []
+    // Exact dirty subregions of each atlas allocation. A frame edited through
+    // its public image properties cannot vouch for either its slots or bytes.
+    internal var imageDamage: DirtyImages = .whole
+    // The atlas owner and its residency scope travel with value copies. Replay and
+    // overlay submissions must keep head textures pinned until command handoff.
+    internal var imageAtlasID: UInt64?
+    internal var imageBudgetScope: UInt64?
     private mutating func invalidateImagePatches() {
         imagePatch = nil
         imagePageRevisions = []
         imagePagePatches = []
+        imageDamage = .whole
     }
 
     public var images: RGBA8Atlas {
@@ -1314,11 +1500,7 @@ public struct RenderFrame: Sendable {
     /// True when any bitmap glyph instance requests LCD subpixel sampling (`radii.x` in `1...4`, `radii.w == 0`).
     internal var hasBitmapLCDGlyphs: Bool {
         instances.contains { inst in
-            inst.params.y == KIND_GLYPH
-                && inst.radii.w == 0
-                && inst.radii.x >= 0.5
-                && inst.uv.z == 0
-                && inst.params.x == 0
+            !(inst.radii.w > 0) && inst.isLCDGlyph
         }
     }
     /// True when any direct outline glyph instance requests 2D subpixel geometry compositing (`radii.w > 0`, `border.w == 2`, `uv.x == 5`).
@@ -1334,10 +1516,13 @@ public struct RenderFrame: Sendable {
     internal var requestsLCD: Bool {
         outlines?.requestsLCD == true || hasDirect2DSubpixelOutlines || hasBitmapLCDGlyphs
     }
+    internal var instanceStream: InstanceStream?
     public var instances: [RenderInstance] {
         didSet {
+            instanceStream = nil
             knownGlyphMaskUse = nil
             baseGlyphUsedRows = nil
+            glyphPageRows = []
         }
     }
     public var marks: [UInt32]
@@ -1352,6 +1537,7 @@ public struct RenderFrame: Sendable {
     public var subpixelGeometry: RenderSubpixelGeometry
     /// Custom `El.shader` passes for this frame's layer markers (`Runtime::element_shaders`).
     public var elementShaders: [ElementShaderDraw] = []
+    public var filters = FrameFilters()
 
     public init(
         width: Int,

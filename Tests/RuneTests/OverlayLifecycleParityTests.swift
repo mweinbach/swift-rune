@@ -157,6 +157,9 @@ struct OverlayLifecycleParityTests {
                 _ = backoff.step(.missed(.occluded, paced: false, now: now))
             }
             return (true, recheck, backoff.deadline)
+        case .awaitingFrame:
+            Issue.record("The legacy gate never waits for a compositor frame")
+            return (true, false, backoff.deadline)
         case .rest, .backedOff:
             return (true, false, backoff.deadline)
         case .draw:
@@ -866,8 +869,9 @@ struct OverlayLifecycleParityTests {
                     if let d = drag {
                         drag = nil
                         expect.append(.up(released))
-                        expect.append(.press)
-                        if d.moved { run = nil }
+                        // lost_release_tests.rs: a completed drag still releases,
+                        // but only a gesture within click slop fires a press.
+                        if d.moved { run = nil } else { expect.append(.press) }
                     }
                     let stillHolding = queue.contains { !$0.forgotten && $0.down }
                     holding = stillHolding

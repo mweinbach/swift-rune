@@ -17,29 +17,48 @@ extension WebAppHost {
         applyFieldEvent(key: key, base: base, expected: expected, text: text, anchor: anchor, focus: focus, at: now)
     }
 
+    /// Apply a browser replacement expressed in UTF-16 units relative to a
+    /// committed context. Composition updates never invoke a change callback.
+    @discardableResult
+    internal func handleFieldReplacement(
+        key: String, base: Int, expected: String, start: Int, end: Int, text: String,
+        preedit: Bool, anchor: Int?, focus: Int?, at now: Double
+    ) -> Bool {
+        defer {
+            if !preedit { invalidateFieldMirror() }
+            syncField(activate: false)
+        }
+        guard let mirror = fieldMirror, !mirror.appIme, !mirror.secure, mirror.key == key,
+              base >= mirror.base, base - mirror.base <= mirror.text.utf8.count,
+              Runtime<State>.containsWindow(expected, in: mirror.text, at: base - mirror.base) else { return false }
+        return runtime.applyWebFieldReplacement(key: key, base: base, expected: expected,
+            start: start, end: end, text: text, preedit: preedit, anchor: anchor, focus: focus, at: now)
+    }
+
     /// Password fields send only committed keystrokes. Their model value never enters the browser mirror.
     @discardableResult
     public func handleSecureFieldInsert(key: String, text: String, at now: Double) -> Bool {
         defer { invalidateFieldMirror(); syncField(activate: false) }
         guard runtime.focusedPath == key, fieldMirror?.key == key, fieldMirror?.secure == true,
-              let el = runtime.focusedInputElement(at: key), el.hasEditAccess, !el.a11yReadOnly,
-              let lens = el.handlers.editLens, el.isSecure || lens.get(runtime.state).isSecure else { return false }
+              runtime.isEditableTextFieldFocused(), runtime.hasSecureFocus else { return false }
         return runtime.keyDown(KeyEvent(key: .text(text), mods: .none), at: now)
     }
 
     /// Replaces the focused secure field's whole text as one edit (browser autofill / password manager, `#1607`).
     @discardableResult
     public func handleSecureFieldReplace(key: String, text: String, at now: Double) -> Bool {
+        runtime.enterWindowTurn()
+        defer { runtime.leaveWindowTurn() }
         defer { invalidateFieldMirror(); syncField(activate: false) }
         guard runtime.focusedPath == key,
-              let el = runtime.focusedInputElement(at: key), el.hasEditAccess, !el.a11yReadOnly,
-              let lens = el.handlers.editLens else { return false }
+              runtime.isEditableTextFieldFocused(), runtime.hasSecureFocus,
+              let el = runtime.focusedInputElement(at: key),
+              let lens = el.handlers.activeEditLens(in: runtime.state) else { return false }
         let previous = lens.get(runtime.state)
-        guard el.isSecure || previous.isSecure else { return false }
         var edit = previous
         edit.cancelPreedit()
         edit.setSelectionRaw(anchor: 0, cursor: edit.text.utf8.count)
-        edit.insert(text)
+        edit.insertUser(text)
         if !edit.text.utf8.elementsEqual(previous.text.utf8) || edit.cursor != previous.cursor || edit.anchor != previous.anchor {
             runtime.deliverInputEdit(el: el, previousEdit: previous, newEdit: edit, editLens: lens, at: now)
             return true
@@ -50,17 +69,20 @@ extension WebAppHost {
     /// Applies a browser password-manager autofill targeting the paired credential peer (`#2572`).
     @discardableResult
     public func handleCredentialPeerAutofill(key: String, text: String, secure: Bool, at now: Double) -> Bool {
+        runtime.enterWindowTurn()
+        defer { runtime.leaveWindowTurn() }
         defer { invalidateFieldMirror(); syncField(activate: false) }
         guard !key.isEmpty,
               let peer = fieldMirror?.peer, peer.key == key, peer.secure == secure,
-              let peerEl = runtime.focusedInputElement(at: key), peerEl.hasEditAccess, !peerEl.a11yReadOnly,
-              let lens = peerEl.handlers.editLens else { return false }
+              runtime.isEditableTextField(at: key), let index = runtime.currentNodeIndex(key),
+              runtime.isInSecureTextQuerySubtree(index) == secure,
+              let peerEl = runtime.focusedInputElement(at: key),
+              let lens = peerEl.handlers.activeEditLens(in: runtime.state) else { return false }
         let previous = lens.get(runtime.state)
-        guard (peerEl.isSecure || previous.isSecure) == secure else { return false }
         var edit = previous
         edit.cancelPreedit()
         edit.setSelectionRaw(anchor: 0, cursor: edit.text.utf8.count)
-        edit.insert(text)
+        edit.insertUser(text)
         if !edit.text.utf8.elementsEqual(previous.text.utf8) {
             runtime.deliverInputEdit(el: peerEl, previousEdit: previous, newEdit: edit, editLens: lens, at: now)
             return true
@@ -72,11 +94,19 @@ extension WebAppHost {
     /// Ignores stale blur events whose `key` no longer matches `runtime.focusedPath`.
     @discardableResult
     public func handleFieldBlur(key: String, at now: Double) -> Bool {
+        handleFieldBlur(key: key, escape: false, at: now)
+    }
+
+    func handleFieldBlur(key: String, escape: Bool, at now: Double) -> Bool {
         guard !key.isEmpty, runtime.focusedPath == key,
               runtime.focusedInputElement(at: key) != nil else { return false }
-        var tx = runtime.makeTx(at: now)
-        tx.blur()
-        runtime.applyTx(tx, at: now)
+        if config.preserveHostFocus {
+            runtime.releaseHostFocus(escape ? .escape : nil, at: now)
+        } else {
+            var tx = runtime.makeTx(at: now)
+            tx.blur()
+            runtime.applyTx(tx, at: now)
+        }
         invalidateFieldMirror()
         syncField(activate: false)
         return true
@@ -97,6 +127,56 @@ extension WebAppHost {
 }
 
 extension Runtime {
+    fileprivate func applyWebFieldReplacement(
+        key: String, base: Int, expected: String, start: Int, end: Int, text: String,
+        preedit: Bool, anchor: Int?, focus: Int?, at now: Double
+    ) -> Bool {
+        InputTime.noteDispatched()
+        let dispatch = noteInput(at: now)
+        defer { endInputDispatch(dispatch) }
+        guard focusedPath == key, isEditableTextFieldFocused(), !hasSecureFocus,
+              let el = focusedInputElement(at: key), let lens = el.handlers.activeEditLens(in: state),
+              start >= 0, start <= end, end <= expected.utf8.count,
+              let lower = Self.byteOffset(in: expected, utf16: start),
+              let upper = Self.byteOffset(in: expected, utf16: end) else { return false }
+        let previous = lens.get(state)
+        guard Self.containsWindow(expected, in: previous.text, at: base) else { return false }
+
+        var edit = previous
+        edit.cancelPreedit()
+        edit.setSelectionRaw(anchor: base + lower, cursor: base + upper)
+        edit.snapToPills()
+        let snapped = edit.anchor != base + lower || edit.cursor != base + upper
+        if previous.preedit != nil || preedit { inputMachines.keyReleases.imeTookKey() }
+        if preedit {
+            let caret = text.utf8.count
+            edit.setPreedit(text, cursor: caret..<caret)
+        } else {
+            edit.insertUser(text)
+            // A length cap can reject an equal-byte replacement, or accept only a
+            // prefix. Only adopt the browser's optimistic caret for the exact edit.
+            let applied = edit.text.utf8.count == previous.text.utf8.count - (upper - lower) + text.utf8.count
+                && Self.containsWindow(text, in: edit.text, at: base + lower)
+            if !snapped, applied, let anchor, let focus,
+               let a = Self.byteOffset(in: edit.text, utf16: anchor, from: base),
+               let f = Self.byteOffset(in: edit.text, utf16: focus, from: base) {
+                edit.setSelectionRaw(anchor: a, cursor: f)
+                edit.snapToPills()
+            }
+        }
+        if !preedit && !edit.text.utf8.elementsEqual(previous.text.utf8) {
+            var committed = previous
+            committed.cancelPreedit()
+            deliverInputEdit(el: el, previousEdit: committed, newEdit: edit, editLens: lens, at: now)
+            return lens.get(state).text.utf8.elementsEqual(edit.text.utf8)
+        }
+        writeEdit(edit, through: lens, path: focusedPath)
+        pendingCaretFollow = true
+        selectionState.pendingFollowCaret = true
+        dirtyCommit(at: now, why: CommitWhy.input)
+        return true
+    }
+
     /// Apply a UTF-16 selection or text edit from a host input connection to its
     /// original UTF-8 model window. Reject edits to stale, read-only, disabled, or secure fields.
     /// Preserves existing CRLF line breaks when browsers normalize `<textarea>` newlines to LF (`#1542`).
@@ -107,8 +187,8 @@ extension Runtime {
         let dispatch = noteInput(at: now)
         defer { endInputDispatch(dispatch) }
         guard mirrorMatches, focusedPath == key, let el = focusedInputElement(at: key),
-              el.hasEditAccess, !el.a11yReadOnly, !el.a11yDisabled, !el.isSecure,
-              let lens = el.handlers.editLens else { return false }
+              isEditableTextFieldFocused(), !hasSecureFocus,
+              let lens = el.handlers.activeEditLens(in: state) else { return false }
 
         let previous = lens.get(state)
         let proposedRaw = text ?? expected
@@ -139,6 +219,10 @@ extension Runtime {
         else { return false }
 
         var edit = previous
+        if previous.preedit != nil {
+            edit.cancelPreedit()
+            inputMachines.keyReleases.imeTookKey()
+        }
         let replacing = text != nil && !modelWindow.utf8.elementsEqual(proposed.utf8)
         if replacing {
             // Limit the edit to its changed scalars, keeping surrounding rich spans, pills and undo history.
@@ -146,7 +230,7 @@ extension Runtime {
             edit.cancelPreedit()
             edit.setSelectionRaw(anchor: base + change.oldRange.lowerBound, cursor: base + change.oldRange.upperBound)
             edit.snapToPills()
-            edit.insert(change.inserted)
+            edit.insertUser(change.inserted)
         }
         // A single-line editor may filter a pasted newline, or a pill may enlarge a replacement.
         // In that case Rune's resulting caret and model value must go back to the DOM.
@@ -160,17 +244,19 @@ extension Runtime {
             deliverInputEdit(el: el, previousEdit: previous, newEdit: edit, editLens: lens, at: now)
             return matches && lens.get(state).text.utf8.elementsEqual(edit.text.utf8)
         }
-        if edit.cursor != previous.cursor || edit.anchor != previous.anchor {
-            lens.set(&state, edit)
+        if edit.cursor != previous.cursor || edit.anchor != previous.anchor || previous.preedit != nil {
+            writeEdit(edit, through: lens, path: focusedPath)
             pendingCaretFollow = true
             dirtyCommit(at: now, why: CommitWhy.input)
         }
         return matches
     }
 
-    private static func byteOffset(in text: String, utf16 offset: Int) -> Int? {
+    private static func byteOffset(in text: String, utf16 offset: Int, from base: Int = 0) -> Int? {
         let units = text.utf16
-        guard offset >= 0, let index = units.index(units.startIndex, offsetBy: offset, limitedBy: units.endIndex),
+        guard base >= 0, base <= text.utf8.count, offset >= 0, offset <= text.utf8.count - base,
+              let start = text.utf8.index(text.startIndex, offsetBy: base).samePosition(in: units),
+              let index = units.index(start, offsetBy: offset, limitedBy: units.endIndex),
               let scalar = index.samePosition(in: text.unicodeScalars) else { return nil }
         return text.utf8.distance(from: text.startIndex, to: scalar)
     }
@@ -243,7 +329,7 @@ extension Runtime {
         return out
     }
 
-    private static func containsWindow(_ window: String, in value: String, at base: Int) -> Bool {
+    fileprivate static func containsWindow(_ window: String, in value: String, at base: Int) -> Bool {
         let bytes = value.utf8
         guard base >= 0, let start = bytes.index(bytes.startIndex, offsetBy: base, limitedBy: bytes.endIndex),
               start.samePosition(in: value.unicodeScalars) != nil else {

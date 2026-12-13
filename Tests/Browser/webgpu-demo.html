@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune composite demo passes, effects, fire, and lighting</title>
+<canvas></canvas><pre id="result">Running…</pre>
+<script type="module">
+import { RuneWebGPU } from '../../Sources/Rune/Resources/Web/rune-webgpu.mjs';
+import { createDemo } from '../../Sources/Rune/Resources/Web/rune-webgpu-demo.mjs';
+import { pagedPacket } from './image-page-scene.mjs';
+import { instance } from './surface-scenes.mjs';
+
+const result = document.querySelector('#result');
+const width = 64, height = 32, clip = [0, 0, width, height];
+const words = floats => [...new Uint32Array(Float32Array.from(floats).buffer)];
+const record = (op, data) => [op, data.length, ...data];
+const clear = (plane, color, ...rects) => record(1, [plane, 1, ...words(color), ...rects.flatMap(words)]);
+const combine = (op, src, dst, out, area = clip) => record(2, [op, src, dst, out, ...words([1, ...area])]);
+const glow = new Float32Array(64);
+glow.set([22, 9, 20, 14, 4, 1, 1, 0, ...clip, 0.1, 0.8, 1, 1]);
+glow.set([5, 1, 1, 0.2, 0, 2, 1, 0, 0, 1, 3, 0], 24);
+glow.set(clip, 56);
+let renderer;
+function draw(sequence, commands, markers = []) {
+    const scene = pagedPacket({width, height, instances: markers, glyphs: [255],
+        pages: [{width: 1, height: 1, data: new Uint8Array(4)}], sequence, previous: sequence - 1});
+    const plan = [5 + commands.length, 0x314d4452, Number(!!markers.length), width, height, ...commands];
+    const pointer = (scene.byteLength + 3) & ~3;
+    const memory = new ArrayBuffer(pointer + plan.length * 4);
+    new Uint8Array(memory).set(scene);
+    new Uint32Array(memory, pointer).set(plan);
+    renderer.draw(memory, 0, scene.byteLength, 0, pointer);
+}
+
+async function pixels() {
+    const {device, context, format} = renderer;
+    const buffer = device.createBuffer({size: width * height * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({texture: context.getCurrentTexture()}, {buffer, bytesPerRow: 256}, [width, height]);
+    device.queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const data = new Uint8Array(buffer.getMappedRange()).slice();
+    buffer.unmap();
+    buffer.destroy();
+    return (x, y) => {
+        const [a, g, b] = data.subarray((y * width + x) * 4);
+        return format.startsWith('bgra') ? [b, g, a] : [a, g, b];
+    };
+}
+
+try {
+    renderer = await RuneWebGPU.create(document.querySelector('canvas'), {createDemo});
+    const {device, demo} = renderer;
+    device.pushErrorScope('validation');
+    // Instantiate every effect family, including those which only appear
+    // after navigating away from the introductory scene.
+    for (let kind = 0; kind < 8; ++kind) demo.fx.pipeline(kind, 'rgba16float', false);
+
+    const black = [0, 0, 0, 1];
+    const red = instance(0, [0, 0, 10, 32], [1, 0, 0, 1], clip);
+    const blue = instance(0, [54, 0, 10, 32], [0, 0, 1, 1], clip);
+    draw(1, [
+        ...clear(0, black, red),
+        ...clear(1, [0.5, 0.4, 0.3, 1]), ...clear(2, [0, 0, 0, 0]),
+        // Frame with one raised, emissive rectangle and one point light.
+        ...record(3, [1, 2, 3, ...words([64,32,32,16, 16,16,0.5,0.125, 0.05,0.05,0.05,1]),
+            1,1,5,1, ...words([6,0,0,0, 0.1,1,1,0, 1,0.2,0.3,0.1, 0.1,0.5,0,0, 0,1,1,0,
+            18,8,24,16, 2,2,2,2, 0,6,2,2, 0.1,0.6,0,3, 0.25,0.1,0.05,0, 0.5,0.4,0.3,0,
+            32,8,32,4, 1,0.8,0.5,120, 0,0,-1,1, 0,0,0,0])]),
+        ...combine(4, 3, 3, 0, [12,0,52,32]),
+        ...record(4, [7,1,14, ...words([16,16,1,1/60, 0,0,0,1, 8,8,6,4, 2,1,4,2, 1,1,0.2,1, 1,1,0.5,1, 0.1])]),
+        ...record(5, [1,3,0,1,7, ...words(glow)]),
+        ...record(6, [0,0,0,1,0, ...words([4])]),
+        ...record(1, [0,0,0,0,0,0, ...words(blue)]),
+        ...combine(5, 0, 0, 5)
+    ]);
+    const first = await pixels();
+    const marker = instance(12, [10, 4, 44, 24], [0,0,0,1], clip);
+    marker[19] = 1;
+    const group = instance(8, [8, 4, 48, 24], [0,0,0,1], clip);
+    draw(2, [...record(5, [1,12,0,0, ...words(glow)]), ...record(6, [2,0,0,0,0,0])],
+        [red, group, marker, instance(9, clip, [], clip)]);
+    const second = await pixels();
+    for (const [name, module] of demo.modules) {
+        const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error');
+        if (errors.length) throw Error(name + ' ' + errors.map(m => m.lineNum + ' ' + m.message).join('\n'));
+    }
+    const validation = await device.popErrorScope();
+    if (validation) throw Error(validation.message);
+    if (first(3,16)[0] < 252 || first(58,16)[2] < 252 || first(22,16)[1] < 20 || second(22,16)[1] < 20)
+        throw Error('Unexpected demo pixels ' + JSON.stringify([first(3,16), first(58,16), first(22,16), second(22,16)]));
+    if (demo.fx.grids.size) throw Error('Retired fire grid survived the frame');
+    result.textContent = 'PASS Rune WebGPU demo passes';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.message + '\n' + error.stack;
+} finally {
+    renderer?.dispose();
+}
+</script>

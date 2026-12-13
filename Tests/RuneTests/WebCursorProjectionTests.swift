@@ -4,7 +4,7 @@ import Testing
 
 struct WebCursorProjectionTests {
     @Test func cursorUpdatesCarryImagesOnlyWhenTheyEnterTheCache() throws {
-        var projection = WebCursorProjection()
+        let projection = WebCursorProjection()
         func update(_ cursor: Cursor) throws -> [String: Any] {
             let packet = projection.update(cursor)
             let data = try #require(packet)

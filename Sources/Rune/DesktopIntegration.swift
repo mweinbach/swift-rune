@@ -12,6 +12,8 @@ import RuneRef
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif os(WASI)
+import WASILibc
 #endif
 
 #if os(macOS)
@@ -123,8 +125,7 @@ public struct ClipboardImage: Sendable, Equatable {
 
     static func decodeImageDataToRGBA(_ data: Data) -> (width: Int, height: Int, rgba: Data)? {
         #if canImport(ImageIO)
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let cgImage = AppleClipboardRaster.image(data, limit: AppleClipboardRaster.tiffLimit) else {
             return nil
         }
         let w = cgImage.width
@@ -147,6 +148,16 @@ public struct ClipboardImage: Sendable, Equatable {
                 return false
             }
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            // CGContext emits premultiplied channels. Clipboard pixels and
+            // PNG encoders use straight alpha, including Swift drag images.
+            let bytes = ptr.bindMemory(to: UInt8.self)
+            for index in stride(from: 0, to: bytes.count, by: 4) {
+                let alpha = Int(bytes[index + 3])
+                if alpha == 0 || alpha == 255 { continue }
+                for channel in index..<(index + 3) {
+                    bytes[channel] = UInt8(clamping: (Int(bytes[channel]) * 255 + alpha / 2) / alpha)
+                }
+            }
             return true
         }
         return ok ? (w, h, out) : nil
@@ -182,6 +193,18 @@ public struct RichClipboardPayload: Sendable, Equatable {
         self.offer = offer
     }
 
+    /// Delay MIME callbacks until the receiving backend actually needs bytes.
+    /// Only the standard eager forms are needed for the transaction preview.
+    internal init(copying offer: ClipboardOffer) {
+        #if os(Linux)
+        self.init(offer: offer.eagerOnly)
+        self.content.offeredTypes = offer.formats
+        self.offer = offer
+        #else
+        self.init(offer: offer)
+        #endif
+    }
+
     public init(
         text: String = "",
         html: String? = nil,
@@ -215,34 +238,16 @@ public struct RichClipboardPayload: Sendable, Equatable {
     }
 
     public var isRich: Bool {
-        content.html != nil || content.rtf != nil || image != nil || !files.isEmpty || !customPayloads.isEmpty
+        content.isRich || image != nil || !files.isEmpty || !customPayloads.isEmpty
     }
 
     public var isEmpty: Bool {
         content.text.isEmpty && !isRich
     }
 
-    /// Strips `<script>`, `<iframe>`, `<object>`, `<embed>`, and `on*` event attributes from untrusted HTML.
+    /// Applies the shared bounded sanitizer to HTML from any clipboard backend.
     public static func sanitizeHTML(_ html: String) -> String {
-        var result = html
-        let dangerousTags = ["script", "iframe", "object", "embed", "style"]
-        for tag in dangerousTags {
-            let pattern = "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>"
-            result = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
-            let selfClosing = "(?is)<\(tag)\\b[^>]*/>"
-            result = result.replacingOccurrences(of: selfClosing, with: "", options: .regularExpression)
-        }
-        result = result.replacingOccurrences(
-            of: "(?is)\\s+on[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)",
-            with: "",
-            options: .regularExpression
-        )
-        result = result.replacingOccurrences(
-            of: "(?is)javascript\\s*:",
-            with: "",
-            options: .regularExpression
-        )
-        return result
+        ClipboardHTMLSanitizer.sanitize(html)
     }
 }
 
@@ -256,11 +261,12 @@ public enum SecretState: Sendable, Equatable {
 }
 
 /// Handle to a concealed/secret clipboard item that can auto-expire or be cleared explicitly.
-public final class SecretClipboardHandle: @unchecked Sendable {
+public final class SecretClipboardHandle: SecretClipboardRoute, @unchecked Sendable {
     private let lock = NSLock()
     private var _state: SecretState
     private weak var clipboard: Clipboard?
     private let writtenChangeCount: Int
+    private weak var slot: SecretSlot?
 
     init(state: SecretState, clipboard: Clipboard?, changeCount: Int) {
         self._state = state
@@ -279,19 +285,36 @@ public final class SecretClipboardHandle: @unchecked Sendable {
         return _state
     }
 
-    func markCleared() {
-        lock.lock()
-        _state = .cleared
-        lock.unlock()
+    /// Publish terminal states immediately, even while the originating
+    /// window is hidden or another runtime clears a shared clipboard.
+    func bind(_ target: SecretSlot) {
+        target.bindOnce(self)
+        lock.withLock {
+            guard _state == .holding else {
+                target.report(_state)
+                return
+            }
+            slot = target
+            target.markHeld()
+        }
+        if target.isCancelled { _ = clearNow() }
     }
 
-    func markReplaced() {
-        lock.lock()
-        if _state == .holding || _state == .pending {
-            _state = .replaced
+    private func finish(_ next: SecretState, refused: Bool = false) {
+        lock.withLock {
+            guard _state == .holding || _state == .pending else { return }
+            _state = next
+            slot?.markReleased(next, wipeRefused: refused)
+            slot = nil
         }
-        lock.unlock()
     }
+
+    func markCleared() { finish(.cleared) }
+    func markReplaced() { finish(.replaced) }
+    public func requestClear(slot: SecretSlot) {
+        if lock.withLock({ self.slot === slot }) { _ = clearNow() }
+    }
+    deinit { markReplaced() }
 
     /// Clears the clipboard immediately if it still holds this secret item.
     @discardableResult
@@ -303,6 +326,7 @@ public final class SecretClipboardHandle: @unchecked Sendable {
         guard let cb = clipboard else { return false }
         if cb.clear(expected: writtenChangeCount) { return true }
         if cb.changeCount != writtenChangeCount { markReplaced() }
+        else { finish(.failed(SecretSlot.refusedWipeMessage), refused: true) }
         return false
     }
 }
@@ -343,11 +367,18 @@ public final class Clipboard: @unchecked Sendable {
     }
 
     /// The OS clipboard's current change counter when exposed without reading contents (`rune::clipboard::revision()`).
-    /// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`) and Windows/Linux when exposed; `nil` on iOS/WASI.
+    /// On Linux the counter is available while the change listener is active.
+    /// Compare with inequality because some platforms use wrapping counters.
     public static func revision() -> UInt64? {
         #if os(macOS)
         return UInt64(bitPattern: Int64(NSPasteboard.general.changeCount))
-        #elseif os(Windows) || os(Linux)
+        #elseif os(Android)
+        return AndroidSystemClipboard.shared.revision()
+        #elseif os(Linux)
+        return DesktopServices.watchedClipboardRevision
+        #elseif os(iOS)
+        return UInt64(exactly: shared.changeCount)
+        #elseif os(Windows)
         let rev = DesktopServices.clipboardRevision
         return rev >= 0 ? UInt64(rev) : nil
         #else
@@ -356,6 +387,7 @@ public final class Clipboard: @unchecked Sendable {
     }
 
     public let kind: BackendKind
+    let changes = ClipboardWatchHub()
     private let lock = NSLock()
     private let writes = NSLock()
     private var memoryPayload = RichClipboardPayload()
@@ -363,7 +395,21 @@ public final class Clipboard: @unchecked Sendable {
     private var writeGeneration: UInt64 = 0
     private var lastOwnRevision: UInt64? = nil
     private var injectedWriteFailure: String? = nil
-    private var activeSecret: SecretClipboardHandle?
+    private var activeSecret: SecretClipboardHandle? {
+        didSet {
+            #if os(Linux) || os(Windows) || os(macOS)
+            if kind == .system && self === Self.shared {
+                let armed = lock.withLock {
+                    watchedSecret = activeSecret
+                    return ownedOffer?.notice != nil
+                }
+                ClipboardWorker.shared.setSecretHold(activeSecret != nil)
+                updateLostWatch(armed: armed)
+            }
+            #endif
+        }
+    }
+    private weak var watchedSecret: SecretClipboardHandle?
     /// The offer whose `onLost` notice the clipboard holds now, with the revision its write owns
     /// (`Core`'s owned offer, `LostNotice`).
     private var ownedOffer: (token: ClipboardOfferToken, notice: ClipboardLostNotice?, revision: Int)?
@@ -418,6 +464,7 @@ public final class Clipboard: @unchecked Sendable {
 
     /// Captures a write stamp for an async clipboard write (`#2323`).
     public func beginAsyncWrite() -> ClipboardWriteStamp {
+        if forwardTarget !== self { return forwardTarget.beginAsyncWrite() }
         let revBefore: UInt64? = {
             let c = changeCount
             return c >= 0 ? UInt64(c) : nil
@@ -444,7 +491,7 @@ public final class Clipboard: @unchecked Sendable {
         #endif
         var lost: ClipboardLostNotice?
         defer { lost?.fire() }
-        return mutate {
+        return mutate(onTimeout: { .failure(.failed("clipboard write timed out")) }) {
             let (latestGen, lastOwn, failMsg) = lock.withLock { (writeGeneration, lastOwnRevision, injectedWriteFailure) }
             let curRev: UInt64? = {
                 let c = changeCount
@@ -493,6 +540,8 @@ public final class Clipboard: @unchecked Sendable {
             return macPasteboard()?.changeCount ?? -1
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             return UIPasteboard.general.changeCount
+            #elseif os(Android)
+            return AndroidSystemClipboard.shared.revision().flatMap(Int.init(exactly:)) ?? -1
             #elseif os(Windows) || os(Linux)
             return DesktopServices.clipboardRevision
             #elseif os(WASI)
@@ -509,48 +558,64 @@ public final class Clipboard: @unchecked Sendable {
         writeRich(RichClipboardPayload(text: text))
     }
 
-    private func mutate<T>(_ body: () -> T) -> T {
+    private func mutate<T>(
+        directWrite: Bool = false, clearing: Bool = false, onTimeout: () -> T, _ body: () -> T
+    ) -> T {
         func locked() -> T {
             writes.lock()
-            defer { writes.unlock() }
-            return body()
+            let before = kind == .memory ? memoryChangeCount : 0
+            let result = body()
+            let changed = kind == .memory && before != memoryChangeCount
+            writes.unlock()
+            if changed { changes.memoryChanged() }
+            return result
         }
         #if os(Linux)
-        if kind == .system { return DesktopServices.onLinuxHost(locked) }
+        if kind == .system {
+            return DesktopServices.onLinuxHost(locked, onTimeout: onTimeout, directWrite: directWrite, clearing: clearing)
+        }
+        #elseif os(Windows)
+        if kind == .system { return ClipboardWorker.shared.performSync(locked) }
         #endif
         return locked()
     }
 
     public func writeRich(_ payload: RichClipboardPayload) {
-        #if os(macOS)
-        if kind == .system && namedPasteboardName == nil && self !== Self.shared {
-            return Self.shared.writeRich(payload)
-        }
-        #else
-        if kind == .system && self !== Self.shared { return Self.shared.writeRich(payload) }
-        #endif
+        _ = writeRichResult(payload)
+    }
+
+    internal func writeRichResult(_ payload: RichClipboardPayload) -> Result<Void, CopyError> {
+        if forwardTarget !== self { return forwardTarget.writeRichResult(payload) }
         var lost: ClipboardLostNotice?
-        mutate {
-            lock.withLock { writeGeneration &+= 1 }
-            if let rev = replace(with: payload) {
-                lock.withLock {
-                    if rev >= 0 { lastOwnRevision = UInt64(rev) }
-                }
-                activeSecret?.markReplaced()
-                activeSecret = nil
-                lost = takeOwnership(payload.offer, revision: rev)
-                if let offer = payload.offer { lock.withLock { lastOfferWrite = (offer.token, .success(())) } }
-            } else if let offer = payload.offer {
-                // A write that fails to take ownership fires the failing offer's notice (`on_lost`).
-                let message = lock.withLock { injectedWriteFailure } ?? "the clipboard refused the offer"
+        func rejected(_ message: String) -> Result<Void, CopyError> {
+            if let offer = payload.offer {
                 lock.withLock { lastOfferWrite = (offer.token, .failure(.failed(message))) }
                 lost = offer.lostNotice
             }
+            return .failure(.failed(message))
+        }
+        let result: Result<Void, CopyError> = mutate(
+            directWrite: !payload.isConcealed && !payload.content.hasOwnPills,
+            onTimeout: { rejected("clipboard write timed out") }
+        ) {
+            lock.withLock { writeGeneration &+= 1 }
+            guard let rev = replace(with: payload) else {
+                return rejected(lock.withLock { injectedWriteFailure } ?? "the clipboard refused the offer")
+            }
+            lock.withLock {
+                if rev >= 0 { lastOwnRevision = UInt64(rev) }
+                if let offer = payload.offer { lastOfferWrite = (offer.token, .success(())) }
+            }
+            activeSecret?.markReplaced()
+            activeSecret = nil
+            lost = takeOwnership(payload.offer, revision: rev)
+            return .success(())
         }
         lost?.fire()
+        return result
     }
 
-    private func replace(with payload: RichClipboardPayload) -> Int? {
+    private func replace(with payload: RichClipboardPayload, clearAfter: Double? = nil) -> Int? {
         switch kind {
         case .memory:
             lock.lock()
@@ -565,48 +630,12 @@ public final class Clipboard: @unchecked Sendable {
                 guard Self.writeOffer(offer, to: pb) else { return nil }
                 return changeCount
             }
-            pb.clearContents()
-            var types: [NSPasteboard.PasteboardType] = []
-            if !payload.content.text.isEmpty || !payload.isRich {
-                types.append(.string)
-            }
-            if payload.content.html != nil { types.append(.html) }
-            if payload.content.rtf != nil { types.append(.rtf) }
-            if payload.image != nil { types.append(.png) }
-            if !payload.files.isEmpty { types.append(.fileURL) }
-            for customType in payload.customPayloads.keys {
-                types.append(NSPasteboard.PasteboardType(customType))
-            }
-            if payload.isConcealed {
-                types.append(NSPasteboard.PasteboardType(Self.concealedPasteboardType))
-            }
-            pb.declareTypes(types, owner: nil)
-            if !payload.content.text.isEmpty || !payload.isRich {
-                pb.setString(payload.content.text, forType: .string)
-            }
-            if let html = payload.content.html {
-                pb.setString(html, forType: .html)
-            }
-            if let rtf = payload.content.rtf {
-                pb.setString(rtf, forType: .rtf)
-            }
-            if let img = payload.image {
-                pb.setData(img.pngData, forType: .png)
-            }
-            if !payload.files.isEmpty {
-                pb.writeObjects(payload.files as [NSURL])
-            }
-            for (customType, data) in payload.customPayloads {
-                pb.setData(data, forType: NSPasteboard.PasteboardType(customType))
-            }
-            if payload.isConcealed {
-                pb.setData(Data(), forType: NSPasteboard.PasteboardType(Self.concealedPasteboardType))
-            }
+            guard Self.macWrite(payload, to: pb) else { return nil }
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             #if os(iOS)
             // Upstream 7cc1a5736 `clipboard/ios.rs`: one atomic item; secrets are plain text only with
             // localOnly (+ the concealed marker Swift reads back); files-only writes are refused.
-            guard case .success(var plan) = Self.iosWritePlan(payload) else { return nil }
+            guard case .success(var plan) = Self.iosWritePlan(payload, clearAfter: clearAfter) else { return nil }
             if payload.isConcealed { plan.entries.append((Self.concealedPasteboardType, .data(Data()))) }
             IOSPasteboardBackend.write(plan)
             #else
@@ -635,6 +664,8 @@ public final class Clipboard: @unchecked Sendable {
             }
             pb.items = item.isEmpty ? [] : [item]
             #endif
+            #elseif os(Android)
+            return AndroidSystemClipboard.shared.replace(payload)
             #elseif os(Windows) || os(Linux)
             if let offer = payload.offer, !payload.isConcealed { return DesktopServices.writeOffer(offer) }
             return DesktopServices.write(payload)
@@ -663,9 +694,11 @@ public final class Clipboard: @unchecked Sendable {
         #endif
         let payload = RichClipboardPayload(text: text, isConcealed: true)
         var lost: ClipboardLostNotice?
-        let handle = mutate {
+        let handle = mutate(onTimeout: {
+            SecretClipboardHandle(state: .failed("clipboard write timed out"), clipboard: self, changeCount: -1)
+        }) {
             lock.withLock { writeGeneration &+= 1 }
-            guard let revision = replace(with: payload) else {
+            guard let revision = replace(with: payload, clearAfter: ttlSeconds) else {
                 return SecretClipboardHandle(state: .failed("the clipboard could not own a concealed item"), clipboard: self, changeCount: -1)
             }
             lock.withLock {
@@ -678,7 +711,9 @@ public final class Clipboard: @unchecked Sendable {
             return handle
         }
         lost?.fire()
-        if let ttl = ttlSeconds, ttl > 0 {
+        if let ttl = ttlSeconds, ttl.isFinite, ttl <= 0 {
+            _ = handle.clearNow()
+        } else if let ttl = ttlSeconds, ttl.isFinite, ttl < Double(Int64.max) / 1e9 {
             #if os(WASI)
             WASIEventLoop.schedule(after: ttl) { _ = handle.clearNow() }
             #elseif canImport(Dispatch)
@@ -691,20 +726,29 @@ public final class Clipboard: @unchecked Sendable {
     }
 
     public func readRich(sanitizeUntrustedHTML: Bool = true) -> RichClipboardPayload {
+        readRich(sanitizeUntrustedHTML: sanitizeUntrustedHTML, all: true)
+    }
+
+    internal func readRich(sanitizeUntrustedHTML: Bool, all: Bool) -> RichClipboardPayload {
         checkOwnership()
-        var payload = readRichRaw(sanitizeUntrustedHTML: sanitizeUntrustedHTML)
+        var payload = readRichRaw(sanitizeUntrustedHTML: sanitizeUntrustedHTML, all: all)
         if payload.content.offeredTypes.isEmpty && kind == .memory && !payload.pasteIsEmpty {
             payload.content.offeredTypes = payload.offer?.formats ?? ClipboardOffer.fromContent(payload.content).formats
         }
         return payload
     }
 
-    private func readRichRaw(sanitizeUntrustedHTML: Bool) -> RichClipboardPayload {
+    private func readRichRaw(sanitizeUntrustedHTML: Bool, all: Bool) -> RichClipboardPayload {
         switch kind {
         case .memory:
             lock.lock()
             var p = memoryPayload
             lock.unlock()
+            #if os(Linux)
+            if let offer = p.offer, offer.hasLazyEntries {
+                p = RichClipboardPayload(offer: offer)
+            }
+            #endif
             if sanitizeUntrustedHTML, let html = p.content.html {
                 p.content.html = RichClipboardPayload.sanitizeHTML(html)
             }
@@ -712,50 +756,15 @@ public final class Clipboard: @unchecked Sendable {
         case .system:
             #if os(macOS)
             guard let pb = macPasteboard() else { return RichClipboardPayload() }
-            let text = pb.string(forType: .string) ?? ""
-            var html = pb.string(forType: .html)
-            if sanitizeUntrustedHTML, let h = html {
-                html = RichClipboardPayload.sanitizeHTML(h)
-            }
-            let rtf = pb.string(forType: .rtf)
-            var image: ClipboardImage? = nil
-            if let png = pb.data(forType: .png) ?? pb.data(forType: .tiff),
-               let decoded = ClipboardImage.decodeImageDataToRGBA(png),
-               let normalizedPNG = ClipboardImage.encodeRGBAAsPNG(width: decoded.width, height: decoded.height, rgba: decoded.rgba) {
-                image = ClipboardImage(width: UInt32(decoded.width), height: UInt32(decoded.height), pngData: normalizedPNG)
-            }
-            let urls = (pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]) ?? []
-            let concealed = pb.types?.contains(NSPasteboard.PasteboardType(Self.concealedPasteboardType)) ?? false
-            var customs: [String: Data] = [:]
-            if let types = pb.types {
-                let standard: Set<String> = [
-                    NSPasteboard.PasteboardType.string.rawValue,
-                    NSPasteboard.PasteboardType.html.rawValue,
-                    NSPasteboard.PasteboardType.rtf.rawValue,
-                    NSPasteboard.PasteboardType.png.rawValue,
-                    NSPasteboard.PasteboardType.tiff.rawValue,
-                    NSPasteboard.PasteboardType.fileURL.rawValue,
-                    Self.concealedPasteboardType,
-                ]
-                for t in types where !standard.contains(t.rawValue) {
-                    if let d = pb.data(forType: t) {
-                        customs[t.rawValue] = d
-                    }
-                }
-            }
-            var payload = RichClipboardPayload(
-                text: text,
-                html: html,
-                rtf: rtf,
-                image: image,
-                files: urls,
-                customPayloads: customs,
-                isConcealed: concealed
+            return Self.macRead(pb, sanitizeHTML: sanitizeUntrustedHTML, all: all)
+            #elseif os(iOS)
+            let pb = UIPasteboard.general
+            let read = IOSPasteboardBackend.content(pb, all: all)
+            let content = (sanitizeUntrustedHTML ? read?.untrusted() : read)?.content ?? ClipboardContent()
+            return RichClipboardPayload(
+                content: content, files: all ? (pb.urls ?? []) : [],
+                isConcealed: pb.contains(pasteboardTypes: [Self.concealedPasteboardType])
             )
-            // As upstream's `macos::read`, the pasteboard's forms are listed, not copied into
-            // `customTypes`; `readFormat(_:)` reads one.
-            payload.content.offeredTypes = Self.macAvailableFormats(pb)
-            return payload
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             let pb = UIPasteboard.general
             let text = pb.string ?? ""
@@ -786,6 +795,8 @@ public final class Clipboard: @unchecked Sendable {
                 customPayloads: [:],
                 isConcealed: concealed
             )
+            #elseif os(Android)
+            return AndroidSystemClipboard.shared.read(sanitizeHTML: sanitizeUntrustedHTML) ?? RichClipboardPayload()
             #elseif os(Windows) || os(Linux)
             return DesktopServices.read(sanitizeHTML: sanitizeUntrustedHTML)
             #elseif os(WASI)
@@ -835,7 +846,7 @@ public final class Clipboard: @unchecked Sendable {
         if kind == .system && self !== Self.shared { return Self.shared.clearCurrentSecret() }
         #endif
         // clearNow checks the revision under the host clipboard lock even if another writer races us.
-        let secret = mutate { activeSecret }
+        let secret = writes.withLock { activeSecret }
         return secret?.clearNow() ?? false
     }
 
@@ -848,7 +859,7 @@ public final class Clipboard: @unchecked Sendable {
         if kind == .system && self !== Self.shared { return Self.shared.clear(expected: expected) }
         #endif
         var lost: ClipboardLostNotice?
-        let cleared = mutate { () -> Bool in
+        let cleared = mutate(clearing: true, onTimeout: { false }) { () -> Bool in
             let ok = clearOwned(expected: expected)
             if ok { lost = takeOwnership(nil, revision: changeCount) }
             return ok
@@ -871,6 +882,8 @@ public final class Clipboard: @unchecked Sendable {
             macPasteboard()?.clearContents()
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             UIPasteboard.general.items = []
+            #elseif os(Android)
+            guard AndroidSystemClipboard.shared.clear(expected: expected) else { return false }
             #elseif os(Windows) || os(Linux)
             guard DesktopServices.clear(expected: expected) else { return false }
             #elseif os(WASI)
@@ -898,7 +911,7 @@ public final class Clipboard: @unchecked Sendable {
 
 extension Clipboard {
     /// The instance a system clipboard forwards to (`Clipboard.shared`, unless a test-named pasteboard).
-    private var forwardTarget: Clipboard {
+    var forwardTarget: Clipboard {
         #if os(macOS)
         if kind == .system && namedPasteboardName == nil && self !== Self.shared { return Self.shared }
         #else
@@ -929,6 +942,9 @@ extension Clipboard {
     /// Fires the held offer's notice once the clipboard's change counter moves past the revision
     /// its write owns: another app took the clipboard (`Core::tick`'s ownership watch).
     internal func checkOwnership() {
+        if let tracked = lock.withLock({ watchedSecret }), tracked.state != .holding {
+            writes.withLock { if activeSecret === tracked { activeSecret = nil } }
+        }
         guard let owned = lock.withLock({ ownedOffer }), owned.revision >= 0 else { return }
         let now = changeCount
         guard now >= 0, now != owned.revision else { return }
@@ -946,6 +962,7 @@ extension Clipboard {
         #if canImport(Dispatch) && !os(WASI)
         guard kind == .system else { return }
         lock.withLock {
+            let armed = armed || watchedSecret != nil
             if armed, lostWatch == nil {
                 let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
                 timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
@@ -961,6 +978,39 @@ extension Clipboard {
     }
 
     /// What became of the last write of `offer`, if it was the last offer written (`Tx.copyFormatsThen`).
+    #if os(Linux) || os(Windows) || os(macOS)
+    /// Cooperatively retire before the host disconnects. A timed clear can
+    /// no longer use a focused seat after the last window has gone away.
+    internal static func shutdownNative() {
+        let worker = ClipboardWorker.shared
+        #if os(Linux)
+        let ownedByWorker = LinuxSelectionWorker.detached
+        #elseif os(Windows)
+        let ownedByWorker = true
+        #else
+        let ownedByWorker = false
+        #endif
+        if ownedByWorker && worker.running {
+            worker.submit { Self.releaseForShutdown() }
+        } else {
+            releaseForShutdown()
+        }
+        worker.shutdown()
+    }
+
+    private static func releaseForShutdown() {
+        let board = Self.shared
+        if let held = board.lock.withLock({ board.watchedSecret }) {
+            _ = held.clearNow()
+            board.writes.withLock {
+                if board.activeSecret === held { board.activeSecret = nil }
+            }
+        }
+        let notice = board.takeOwnership(nil, revision: -1)
+        notice?.fire()
+    }
+    #endif
+
     internal func offerWriteResult(_ offer: ClipboardOffer) -> Result<Void, CopyError>? {
         let target = forwardTarget
         return target.lock.withLock {
@@ -980,8 +1030,11 @@ extension Clipboard {
     /// Prefer `Tx.copyFormats` inside handlers. A failed write fires the offer's `onLost`.
     @discardableResult
     public func writeFormats(_ offer: ClipboardOffer) -> Result<Void, CopyError> {
-        writeRich(RichClipboardPayload(offer: offer))
-        return offerWriteResult(offer) ?? .failure(.failed("clipboard write failed"))
+        guard !offer.isEmpty else {
+            offer.fireLost()
+            return .failure(.failed("clipboard offer is empty"))
+        }
+        return writeRichResult(RichClipboardPayload(copying: offer))
     }
 
     /// Changes the clipboard as another app would (`MemoryClipboard::set_text`).
@@ -992,7 +1045,7 @@ extension Clipboard {
 
     /// Puts a multi-format offer on the clipboard as another app would (`MemoryClipboard::set_offer`):
     /// its `onLost` notice is not tracked.
-    public func setOffer(_ offer: ClipboardOffer) { writeRich(RichClipboardPayload(offer: offer.withoutLostNotice())) }
+    public func setOffer(_ offer: ClipboardOffer) { writeRich(RichClipboardPayload(copying: offer.withoutLostNotice())) }
 
     /// MIME formats the clipboard currently offers, standard AppKit/Windows names mapped to MIME
     /// (`rune::clipboard_available_formats`, `MemoryClipboard::available_formats`).
@@ -1007,6 +1060,8 @@ extension Clipboard {
         case .system:
             #if os(macOS)
             return macPasteboard().map(Self.macAvailableFormats) ?? []
+            #elseif os(iOS)
+            return IOSPasteboardBackend.availableFormats()
             #elseif os(Windows) || os(Linux)
             return DesktopServices.availableFormats()
             #else
@@ -1019,6 +1074,7 @@ extension Clipboard {
     /// Raw bytes for `mime` on the clipboard, `nil` when it isn't offered
     /// (`rune::clipboard_read_format`, `MemoryClipboard::read_format`).
     public func readFormat(_ mime: String) -> Data? {
+        guard ClipboardOffer.isValidMIME(mime) else { return nil }
         let target = forwardTarget
         if target !== self { return target.readFormat(mime) }
         checkOwnership()
@@ -1029,6 +1085,8 @@ extension Clipboard {
         case .system:
             #if os(macOS)
             return macPasteboard().flatMap { Self.macReadFormat($0, mime) }
+            #elseif os(iOS)
+            return IOSPasteboardBackend.readFormat(mime)
             #elseif os(Windows) || os(Linux)
             return DesktopServices.readFormat(mime)
             #else
@@ -1073,7 +1131,11 @@ extension Clipboard {
             lock.withLock { memoryPrimary = offer.isEmpty ? nil : offer }
         case .system:
             #if os(Linux)
-            if let text = offer.resolveText(), !text.isEmpty { DesktopServices.writePrimarySelection(text) }
+            if LinuxSelectionWorker.workerWrites {
+                _ = LinuxSelectionWorker.write(offer, primary: true)
+            } else if let text = offer.resolveText(), !text.isEmpty {
+                DesktopServices.writePrimarySelection(text)
+            }
             #endif
         }
     }
@@ -1157,9 +1219,11 @@ extension Clipboard {
     /// transaction: standard MIME types map onto AppKit's UTI types, files become one item each,
     /// custom MIME names are stored verbatim as custom pasteboard types (`macos::write_offer`).
     static func writeOffer(_ offer: ClipboardOffer, to pb: NSPasteboard) -> Bool {
-        let files = offer.resolve(ClipboardMIME.uriList).map(ClipboardMIME.parseURIList) ?? []
+        let uriType = offer.formats.first { ClipboardMIME.nativeType($0) == ClipboardMIME.uriList }
+        let files = uriType.flatMap { offer.resolve($0) }.map(ClipboardMIME.parseURIList) ?? []
         let items = (0..<max(files.count, 1)).map { _ in NSPasteboardItem() }
         let first = items[0]
+        var fallbackURL: String?
         var wroteText = false
         var wroteAny = false
         // AppKit's items take only UTIs; MIME-named forms go on the pasteboard itself once the
@@ -1167,8 +1231,8 @@ extension Clipboard {
         var pasteboardForms: [(type: NSPasteboard.PasteboardType, bytes: Data, required: Bool)] = []
         for mime in offer.formats {
             guard let bytes = offer.resolve(mime) else { continue }
-            let lower = mime.lowercased()
-            if lower == ClipboardMIME.textUTF8 || lower == ClipboardMIME.textPlain {
+            let lower = ClipboardMIME.nativeType(mime)
+            if lower == ClipboardMIME.textUTF8 {
                 if !wroteText, let text = String(data: bytes, encoding: .utf8) {
                     guard first.setString(text, forType: .string) else { return false }
                     wroteText = true
@@ -1176,7 +1240,7 @@ extension Clipboard {
                 }
             } else if lower == ClipboardMIME.html {
                 if let html = String(data: bytes, encoding: .utf8) {
-                    guard first.setString(html, forType: .html) else { return false }
+                    guard first.setString(IOSPasteboard.declareUTF8(html), forType: .html) else { return false }
                     wroteAny = true
                 }
             } else if lower == ClipboardMIME.rtf || lower == "application/rtf" {
@@ -1184,7 +1248,7 @@ extension Clipboard {
                 wroteAny = true
             } else if lower == ClipboardMIME.png {
                 guard first.setData(bytes, forType: .png) else { return false }
-                if let tiff = NSBitmapImageRep(data: bytes)?.tiffRepresentation {
+                if let tiff = AppleClipboardRaster.tiff(bytes) {
                     _ = first.setData(tiff, forType: .tiff)
                 }
                 wroteAny = true
@@ -1192,8 +1256,15 @@ extension Clipboard {
                 for (item, url) in zip(items, files) where item.setString(url.absoluteString, forType: .fileURL) {
                     wroteAny = true
                 }
-                let uriType = NSPasteboard.PasteboardType(ClipboardMIME.uriList)
-                pasteboardForms.append((uriType, bytes, false))
+                if files.isEmpty, let raw = ClipboardURIList.parseFirstURL(bytes),
+                   let webURL = ClipboardURIList.appleURLString(raw) {
+                    guard first.setString(webURL, forType: .init(ClipboardMIME.utiURL)) else { return false }
+                    fallbackURL = raw
+                    if let title = offer.urlTitle {
+                        _ = first.setString(title, forType: .init(ClipboardMIME.utiURLName))
+                    }
+                    wroteAny = true
+                }
             } else {
                 let type = NSPasteboard.PasteboardType(mime)
                 // A MIME name (with a `/`) is never a UTI: skip the item's refusal and its log line.
@@ -1201,30 +1272,14 @@ extension Clipboard {
                 wroteAny = true
             }
         }
+        if !wroteText, let fallbackURL, !first.setString(fallbackURL, forType: .string) { return false }
         guard wroteAny else { return false }
-        pb.clearContents()
-        guard pb.writeObjects(items) else { return false }
-        if !pasteboardForms.isEmpty {
-            pb.addTypes(pasteboardForms.map(\.type), owner: nil)
-            for form in pasteboardForms where !pb.setData(form.bytes, forType: form.type) && form.required {
-                return false
-            }
-        }
-        return true
+        return macCommit(items, direct: pasteboardForms, to: pb)
     }
 
     /// Every pasteboard type offered, standard UTIs mapped to MIME names (`macos::available_formats`).
     static func macAvailableFormats(_ pb: NSPasteboard) -> [String] {
-        let mapped = (pb.types ?? []).map { type -> String in
-            switch type.rawValue {
-            case "public.utf8-plain-text": return ClipboardMIME.textUTF8
-            case "public.html": return ClipboardMIME.html
-            case "public.rtf": return ClipboardMIME.rtf
-            case "public.png", "public.tiff": return ClipboardMIME.png
-            case "public.file-url": return ClipboardMIME.uriList
-            default: return type.rawValue
-            }
-        }
+        let mapped = (pb.types ?? []).map { ClipboardMIME.appleUTIToMIME($0.rawValue) }
         return ClipboardMIME.normalize(mapped)
     }
 
@@ -1233,8 +1288,8 @@ extension Clipboard {
         if let data = pb.data(forType: NSPasteboard.PasteboardType(mime)), data.count <= ClipboardOffer.maxFormatBytes {
             return data
         }
-        let lower = mime.lowercased()
-        if lower == ClipboardMIME.textUTF8 || lower == ClipboardMIME.textPlain {
+        let lower = ClipboardMIME.nativeType(mime)
+        if lower == ClipboardMIME.textUTF8 {
             return pb.string(forType: .string).map { Data($0.utf8) }
         }
         if lower == ClipboardMIME.html {
@@ -1243,16 +1298,11 @@ extension Clipboard {
         if lower == ClipboardMIME.rtf || lower == "application/rtf" {
             return pb.data(forType: .rtf).flatMap { $0.count <= ClipboardOffer.maxFormatBytes ? $0 : nil }
         }
-        if lower == ClipboardMIME.png {
-            if let png = pb.data(forType: .png), ClipboardImage.fromPNG(png) != nil { return png }
-            guard let raw = pb.data(forType: .png) ?? pb.data(forType: .tiff),
-                  let decoded = ClipboardImage.decodeImageDataToRGBA(raw) else { return nil }
-            return ClipboardImage.encodeRGBAAsPNG(width: decoded.width, height: decoded.height, rgba: decoded.rgba)
-        }
+        if lower == ClipboardMIME.png { return macImage(pb)?.pngData }
         if lower == ClipboardMIME.uriList {
-            let urls = (pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]) ?? []
-            let bytes = ClipboardMIME.uriList(from: urls)
-            return bytes.isEmpty ? nil : bytes
+            let bytes = ClipboardMIME.uriList(from: macFiles(pb))
+            if !bytes.isEmpty { return bytes }
+            return pb.string(forType: .init(ClipboardMIME.utiURL)).flatMap(ClipboardURIList.encodeURL)
         }
         return nil
     }
@@ -1291,6 +1341,11 @@ public enum DragOutcome: Sendable, Equatable {
     case copied
     case moved
     case linked
+    /// The drag was released where no destination accepted it.
+    case notAccepted
+    /// The platform reports an explicit Escape cancellation.
+    case escaped
+    /// The source aborted or the platform cannot distinguish the reason.
     case cancelled
 }
 
@@ -1409,13 +1464,21 @@ public struct DragImage: Sendable, Equatable {
 
 /// Payload carried by an outbound OS drag session (`rune::drag_out::DragItem`).
 public struct DragItem: Sendable, Equatable {
+    #if os(Linux) || os(FreeBSD)
+    public static let defaultThreshold: Float = 8.0
+    #else
     public static let defaultThreshold: Float = 4.0
-    public static let maxCustomDataEntries: Int = 32
-    public static let maxCustomDataBytes: Int = 4 * 1024 * 1024
+    #endif
+    public static let maxCustomDataEntries = 64
+    public static let maxCustomDataBytes = 32 * 1024 * 1024
 
     public var files: [URL] = []
+    public var promises: [PromisedFile] = []
     public var pngData: Data? = nil
     public var text: String? = nil
+    /// A web or application link. File transfers continue to use paths.
+    public private(set) var urlStr: String?
+    public private(set) var urlTitle: String?
     public var customData: [(mime: String, data: Data)] = []
     public var image: DragImage? = nil
     public var operations: DragOperation = .copy
@@ -1427,8 +1490,10 @@ public struct DragItem: Sendable, Equatable {
 
     public static func == (lhs: DragItem, rhs: DragItem) -> Bool {
         lhs.files == rhs.files
+            && lhs.promises == rhs.promises
             && lhs.pngData == rhs.pngData
             && lhs.text == rhs.text
+            && lhs.urlStr == rhs.urlStr && lhs.urlTitle == rhs.urlTitle
             && lhs.customData.count == rhs.customData.count
             && zip(lhs.customData, rhs.customData).allSatisfy { $0.mime == $1.mime && $0.data == $1.data }
             && lhs.image == rhs.image
@@ -1437,23 +1502,14 @@ public struct DragItem: Sendable, Equatable {
             && lhs.withinApp == rhs.withinApp
     }
 
-    /// Validates an RFC 6838 MIME type (`type/subtype` without control chars/whitespace, `drag_out/mod.rs::valid_mime`).
+    /// Drag formats may be parameterized MIME types or registered native names.
+    /// Each name must fit a Windows clipboard atom and a NUL-terminated
+    /// platform string without truncation or surrounding whitespace.
     public static func isValidMime(_ mime: String) -> Bool {
-        let parts = mime.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return false }
-        func validToken(_ s: Substring) -> Bool {
-            guard !s.isEmpty, s.count <= 127 else { return false }
-            return s.utf8.allSatisfy { b in
-                (b >= 0x41 && b <= 0x5A) // A-Z
-                    || (b >= 0x61 && b <= 0x7A) // a-z
-                    || (b >= 0x30 && b <= 0x39) // 0-9
-                    || b == UInt8(ascii: "-")
-                    || b == UInt8(ascii: ".")
-                    || b == UInt8(ascii: "+")
-                    || b == UInt8(ascii: "_")
-            }
-        }
-        return validToken(parts[0]) && validToken(parts[1])
+        let bytes = mime.utf8
+        return (1...255).contains(bytes.count)
+            && bytes.first != 0x20 && bytes.last != 0x20
+            && bytes.allSatisfy { (0x20...0x7E).contains($0) }
     }
 
     public func file(_ url: URL) -> DragItem {
@@ -1479,6 +1535,33 @@ public struct DragItem: Sendable, Equatable {
         return png(img.pngData)
     }
 
+    public func url(_ raw: String) -> Self {
+        guard let clean = ClipboardURIList.sanitizeURL(raw) else { return self }
+        var copy = self
+        copy.urlStr = clean
+        copy.urlTitle = nil
+        return copy
+    }
+
+    public func urlWithTitle(_ raw: String, title: String) -> Self {
+        guard let clean = ClipboardURIList.sanitizeURL(raw) else { return self }
+        var copy = self
+        copy.urlStr = clean
+        copy.urlTitle = ClipboardURIList.sanitizeURLTitle(title)
+        return copy
+    }
+
+    /// Explicit links win over the first transferable non-file URI. Giving a
+    /// path precedence avoids replacing shell file items with browser links.
+    var nativeWebURL: String? {
+        guard files.isEmpty else { return nil }
+        if let urlStr { return urlStr }
+        for entry in customData where ClipboardMIME.nativeType(entry.mime) == ClipboardMIME.uriList {
+            if let url = ClipboardURIList.parseFirstURL(entry.data) { return url }
+        }
+        return nil
+    }
+
     public func text(_ value: String) -> DragItem {
         var copy = self
         copy.text = value
@@ -1486,20 +1569,23 @@ public struct DragItem: Sendable, Equatable {
     }
 
     /// Attaches custom MIME data (e.g. `"text/uri-list"`, `"application/x-example"`) bounded to
-    /// 32 entries and 4 MiB total (`DragItem::data`, `#2393`).
+    /// 64 entries and 32 MiB total (`DragItem::data`, `#2393`).
     public func data(_ mime: String, _ bytes: Data) -> DragItem {
-        guard Self.isValidMime(mime) else { return self }
-        var copy = self
-        let currentTotal = copy.customData.reduce(0) { $0 + $1.data.count }
-        if let idx = copy.customData.firstIndex(where: { $0.mime == mime }) {
-            let base = currentTotal - copy.customData[idx].data.count
-            if base + bytes.count <= Self.maxCustomDataBytes {
-                copy.customData[idx].data = bytes
-            }
-            return copy
+        guard Self.isValidMime(mime), bytes.count <= Self.maxCustomDataBytes else { return self }
+        let same = customData.firstIndex { $0.mime == mime }
+        guard same != nil || customData.count < Self.maxCustomDataEntries else { return self }
+
+        // Account only the entries which survive replacement, avoiding a
+        // sum over user-supplied Data sizes that might overflow Int.
+        var available = Self.maxCustomDataBytes - bytes.count
+        for (index, entry) in customData.enumerated() where index != same {
+            guard entry.data.count <= available else { return self }
+            available -= entry.data.count
         }
-        guard copy.customData.count < Self.maxCustomDataEntries else { return copy }
-        if currentTotal + bytes.count <= Self.maxCustomDataBytes {
+        var copy = self
+        if let same {
+            copy.customData[same].data = bytes
+        } else {
             copy.customData.append((mime: mime, data: bytes))
         }
         return copy
@@ -1572,7 +1658,7 @@ public struct DragItem: Sendable, Equatable {
     public var allowsMove: Bool { operations.contains(.move) }
     public var dropsWithinApp: Bool { withinApp }
     public var backing: Color? { backingColor }
-    public var isEmpty: Bool { files.isEmpty && pngData == nil && text == nil && customData.isEmpty }
+    public var isEmpty: Bool { files.isEmpty && promises.isEmpty && pngData == nil && text == nil && urlStr == nil && customData.isEmpty }
 
     public func offers(_ op: DragOperation) -> Bool {
         operations.contains(op)
@@ -1686,6 +1772,17 @@ public struct FileDialogOptions: Sendable, Equatable {
     public var fileName: String?
     public var filters: [FileDialogFilter]
     public var allowsMultipleSelection: Bool
+    /// Permit a mixed file and directory selection on backends that support it.
+    public var allowDirectories: Bool
+    /// Label for the format selector in save dialogs.
+    public var filterLabel: String?
+    /// The primary button label on macOS, Windows and Linux.
+    /// Leave this unset or blank to use the system translation.
+    public var confirmLabel: String?
+    /// The file name field label on Windows and in macOS save panels.
+    public var nameFieldLabel: String?
+    /// Additional instructions for macOS open, folder and save panels.
+    public var message: String?
     /// Whether the OS may record chosen files in Recent files / Quick Access
     /// (`FileDialogOptions::add_to_recent`, bf6dd2573). Defaults to `true`; `false` sets
     /// `FOS_DONTADDTORECENT` on Windows. A no-op on macOS and on Linux's XDG desktop portal,
@@ -1698,7 +1795,12 @@ public struct FileDialogOptions: Sendable, Equatable {
         fileName: String? = nil,
         filters: [FileDialogFilter] = [],
         allowsMultipleSelection: Bool = false,
-        addToRecent: Bool = true
+        addToRecent: Bool = true,
+        allowDirectories: Bool = false,
+        filterLabel: String? = nil,
+        confirmLabel: String? = nil,
+        nameFieldLabel: String? = nil,
+        message: String? = nil
     ) {
         self.title = title
         self.directory = directory
@@ -1706,6 +1808,41 @@ public struct FileDialogOptions: Sendable, Equatable {
         self.filters = filters
         self.allowsMultipleSelection = allowsMultipleSelection
         self.addToRecent = addToRecent
+        self.allowDirectories = allowDirectories
+        self.filterLabel = filterLabel
+        self.confirmLabel = confirmLabel
+        self.nameFieldLabel = nameFieldLabel
+        self.message = message
+    }
+
+    public func allowDirectories(_ allow: Bool) -> Self {
+        var copy = self
+        copy.allowDirectories = allow
+        return copy
+    }
+
+    public func filterLabel(_ label: String) -> Self {
+        var copy = self
+        copy.filterLabel = label
+        return copy
+    }
+
+    public func confirmLabel(_ label: String) -> Self {
+        var copy = self
+        copy.confirmLabel = label
+        return copy
+    }
+
+    public func nameFieldLabel(_ label: String) -> Self {
+        var copy = self
+        copy.nameFieldLabel = label
+        return copy
+    }
+
+    public func message(_ message: String) -> Self {
+        var copy = self
+        copy.message = message
+        return copy
     }
 
     public func filter(_ name: String, extensions: [String]) -> FileDialogOptions {
@@ -1732,21 +1869,24 @@ public struct FileDialogError: Error, Sendable, Equatable, CustomStringConvertib
 public struct ScriptedFileDialog: Sendable, Equatable {
     public let kind: FileDialogKind
     public let urls: [URL]?
+    public let filterIndex: Int?
 
-    public init(kind: FileDialogKind, url: URL?) {
+    public init(kind: FileDialogKind, url: URL?, filterIndex: Int? = nil) {
         self.kind = kind
         self.urls = url.map { [$0] }
+        self.filterIndex = filterIndex
     }
 
     public init(kind: FileDialogKind, urls: [URL]?) {
         self.kind = kind
         self.urls = urls
+        self.filterIndex = nil
     }
 }
 
 /// Shared in-memory buffer backing `RuneFileHandle.fromBytes(name:bytes:)` (`file_dialog/handle.rs`).
 /// Clones of the handle share this provider so writes through one clone are visible to reads from another.
-public final class MemoryFileHandleProvider: FileHandleProvider, @unchecked Sendable {
+public final class MemoryFileHandleProvider: StreamingFileHandleProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: Data
 
@@ -1761,6 +1901,13 @@ public final class MemoryFileHandleProvider: FileHandleProvider, @unchecked Send
     public func writeData(_ data: Data) throws {
         lock.withLock { storage = data }
     }
+
+    public func reader() throws -> RuneFileReader { try RuneFileReader(bytes: readData()) }
+
+    public func writer() throws -> RuneFileWriter {
+        lock.withLock { storage = Data() }
+        return RuneFileWriter(write: { [self] chunk in lock.withLock { storage.append(chunk) } })
+    }
 }
 
 /// Security-scoped URL provider for sandboxed Apple file picker results (`file_dialog/handle.rs`).
@@ -1774,8 +1921,10 @@ public final class SecurityScopedFileHandleProvider: FileHandleProvider, @unchec
     }
 
     public func readData() throws -> Data {
+        #if canImport(Darwin)
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        #endif
         return try Data(contentsOf: url)
     }
 
@@ -1783,9 +1932,16 @@ public final class SecurityScopedFileHandleProvider: FileHandleProvider, @unchec
         if readOnly {
             throw NSError(domain: "RuneFileHandle", code: 1, userInfo: [NSLocalizedDescriptionKey: "this file handle is read-only"])
         }
+        #if canImport(Darwin)
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        #endif
+        #if os(WASI)
+        // Preview 1 only exposes preopened directories and has no temporary directory.
+        try data.write(to: url)
+        #else
         try data.write(to: url, options: .atomic)
+        #endif
     }
 }
 
@@ -1825,6 +1981,10 @@ extension RuneFileHandle {
 
     /// Asynchronously reads the entire file off the UI thread (`FileHandle::read`).
     public func read() async throws -> Data {
+        if let web = webProvider, let transport = web.transport {
+            defer { withExtendedLifetime(web) {} }
+            return try await transport.read(web.id, maxBytes: web.maxReadBytes)
+        }
         let copy = self
         return try await Task.detached(priority: .userInitiated) {
             try copy.readData()
@@ -1833,6 +1993,11 @@ extension RuneFileHandle {
 
     /// Asynchronously replaces the file's entire contents off the UI thread (`FileHandle::write`).
     public func write(_ data: Data) async throws {
+        if let web = webProvider, let transport = web.transport {
+            defer { withExtendedLifetime(web) {} }
+            try await transport.write(web.id, data: data)
+            return
+        }
         let copy = self
         try await Task.detached(priority: .userInitiated) {
             try copy.writeData(data)
@@ -1851,7 +2016,12 @@ public final class FileDialog: @unchecked Sendable {
     private let lock = NSLock()
     private let isNative: Bool
     private var queue: [ScriptedFileDialog]
-    private var handleQueue: [FileHandlesResult] = []
+    private struct HandleFixture {
+        let kind: FileDialogKind?
+        let multiple: Bool?
+        let answer: FileHandlesResult
+    }
+    private var handleQueue: [HandleFixture] = []
 
     public static func native() -> FileDialog {
         FileDialog(isNative: true, queue: [])
@@ -1859,6 +2029,24 @@ public final class FileDialog: @unchecked Sendable {
 
     public static func scripted(_ responses: [ScriptedFileDialog]) -> FileDialog {
         FileDialog(isNative: false, queue: responses)
+    }
+
+    public static func scriptedFiles(_ responses: [[URL]?]) -> FileDialog {
+        scripted(responses.map { ScriptedFileDialog(kind: .open, urls: $0) })
+    }
+
+    public static func scriptedSaves(_ responses: [SaveFileChoice?]) -> FileDialog {
+        scripted(responses.map { ScriptedFileDialog(kind: .save, url: $0?.path, filterIndex: $0?.filterIndex) })
+    }
+
+    public static func scriptedHandles(
+        _ responses: [(kind: FileDialogKind, multiple: Bool, handles: [RuneFileHandle]?)]
+    ) -> FileDialog {
+        let dialog = scripted([])
+        dialog.handleQueue = responses.map {
+            HandleFixture(kind: $0.kind, multiple: $0.multiple, answer: .success($0.handles))
+        }
+        return dialog
     }
 
     private init(isNative: Bool, queue: [ScriptedFileDialog]) {
@@ -1875,7 +2063,7 @@ public final class FileDialog: @unchecked Sendable {
     /// Queues a scripted `RuneFileHandle` batch response for `pickFile` / `pickFiles` / `pickSaveFile` tests.
     public func enqueueHandles(_ response: FileHandlesResult) {
         lock.lock()
-        handleQueue.append(response)
+        handleQueue.append(HandleFixture(kind: nil, multiple: nil, answer: response))
         lock.unlock()
     }
 
@@ -1894,8 +2082,12 @@ public final class FileDialog: @unchecked Sendable {
 
     @MainActor
     public func save(_ options: FileDialogOptions = FileDialogOptions()) async throws -> URL? {
-        let urls = try await show(kind: .save, options: options)
-        return urls?.first
+        try await saveWithFilter(options)?.path
+    }
+
+    @MainActor
+    public func saveWithFilter(_ options: FileDialogOptions = FileDialogOptions()) async throws -> SaveFileChoice? {
+        try await showAnswer(kind: .save, options: options).saveChoice
     }
 
     @MainActor
@@ -1907,9 +2099,12 @@ public final class FileDialog: @unchecked Sendable {
     /// Opens a single file picker returning a platform-neutral `RuneFileHandle` (`FileDialogs::pick_file`, `#2635`).
     @MainActor
     public func pickFile(_ options: FileDialogOptions = FileDialogOptions()) async throws -> RuneFileHandle? {
-        if let queued = takeScriptedHandles() {
+        if let queued = takeScriptedHandles(kind: .open, multiple: false) {
             return try queued.get()?.first
         }
+        #if os(WASI)
+        if isNative { return try await browserPick(.open, options: options, multiple: false)?.first }
+        #endif
         var opts = options
         opts.allowsMultipleSelection = false
         guard let url = try await open(opts)?.first else { return nil }
@@ -1919,9 +2114,12 @@ public final class FileDialog: @unchecked Sendable {
     /// Opens a multi-file picker returning `[RuneFileHandle]` (`FileDialogs::pick_files`, `#2635`).
     @MainActor
     public func pickFiles(_ options: FileDialogOptions = FileDialogOptions()) async throws -> [RuneFileHandle]? {
-        if let queued = takeScriptedHandles() {
+        if let queued = takeScriptedHandles(kind: .open, multiple: true) {
             return try queued.get()
         }
+        #if os(WASI)
+        if isNative { return try await browserPick(.open, options: options, multiple: true) }
+        #endif
         guard let urls = try await openFiles(options) else { return nil }
         return urls.map { .fromPath($0) }
     }
@@ -1929,76 +2127,95 @@ public final class FileDialog: @unchecked Sendable {
     /// Opens a save-file picker returning a writable `RuneFileHandle` (`FileDialogs::pick_save_file`, `#2635`).
     @MainActor
     public func pickSaveFile(_ options: FileDialogOptions = FileDialogOptions()) async throws -> RuneFileHandle? {
-        if let queued = takeScriptedHandles() {
+        if let queued = takeScriptedHandles(kind: .save, multiple: false) {
             return try queued.get()?.first
         }
+        #if os(WASI)
+        if isNative { return try await browserPick(.save, options: options, multiple: false)?.first }
+        #endif
         guard let url = try await save(options) else { return nil }
         return .fromPath(url)
     }
 
-    private func takeScriptedHandles() -> FileHandlesResult? {
+    #if os(WASI)
+    @MainActor
+    private func browserPick(
+        _ kind: FileDialogKind, options: FileDialogOptions, multiple: Bool
+    ) async throws -> [RuneFileHandle]? {
+        guard let bridge = RuneWebReactor.session?.fileDialogBridge else {
+            throw FileDialogError(WebFileDialogBridge.unsupportedMessage)
+        }
+        return try await withCheckedThrowingContinuation { task in
+            bridge.requestHandles(kind: kind, multiple: multiple, options: options) { answer in
+                task.resume(with: answer)
+            }
+            WASIEventLoop.wakeApp()
+        }
+    }
+    #endif
+
+    private func takeScriptedHandles(kind: FileDialogKind, multiple: Bool) -> FileHandlesResult? {
         guard !isNative else { return nil }
         return lock.withLock {
-            handleQueue.isEmpty ? nil : handleQueue.removeFirst()
+            guard let first = handleQueue.first else { return nil }
+            if let expected = first.kind, expected != kind {
+                return .failure(FileDialogError("expected \(expected.rawValue) dialog, received \(kind.rawValue)"))
+            }
+            if let expected = first.multiple, expected != multiple {
+                return .failure(FileDialogError("file dialog multiplicity does not match the scripted answer"))
+            }
+            return handleQueue.removeFirst().answer
         }
     }
 
     /// Synchronous scripted-only helper for deterministic unit tests without async suspension.
     public func runScripted(kind: FileDialogKind, options: FileDialogOptions = FileDialogOptions()) throws -> [URL]? {
+        try takeScriptedAnswer(kind: kind, options: options).urls
+    }
+
+    private func takeScriptedAnswer(kind: FileDialogKind, options: FileDialogOptions) throws -> RuntimeFileDialogAnswer {
         lock.lock()
         defer { lock.unlock() }
-        guard !queue.isEmpty else {
-            throw FileDialogError("file dialog fixture exhausted")
-        }
-        let next = queue[0]
+        guard let next = queue.first else { throw FileDialogError("file dialog fixture exhausted") }
         guard next.kind == kind else {
             let exp = next.kind.rawValue.prefix(1).uppercased() + next.kind.rawValue.dropFirst()
             let got = kind.rawValue.prefix(1).uppercased() + kind.rawValue.dropFirst()
             throw FileDialogError("expected \(exp) dialog, received \(got)")
         }
         queue.removeFirst()
-        return next.urls
+        if kind == .save, let path = next.urls?.first {
+            let choice = SaveFileChoice(path: path, filterIndex: next.filterIndex)
+            return .saved(choice.normalized(for: options))
+        }
+        return .urls(next.urls)
     }
 
     @MainActor
     private func show(kind: FileDialogKind, options: FileDialogOptions) async throws -> [URL]? {
-        if !isNative {
-            return try runScripted(kind: kind, options: options)
-        }
+        try await showAnswer(kind: kind, options: options).urls
+    }
+
+    @MainActor
+    private func showAnswer(
+        kind: FileDialogKind, options: FileDialogOptions
+    ) async throws -> RuntimeFileDialogAnswer {
+        if !isNative { return try takeScriptedAnswer(kind: kind, options: options) }
         #if os(macOS)
-        switch kind {
-        case .open, .folder:
-            let panel = NSOpenPanel()
-            panel.title = options.title
-            panel.directoryURL = options.directory
-            panel.canChooseFiles = (kind == .open)
-            panel.canChooseDirectories = (kind == .folder)
-            panel.allowsMultipleSelection = (kind == .open) && options.allowsMultipleSelection
-            if kind == .open && !options.filters.isEmpty {
-                let exts = options.filters.flatMap(\.extensions)
-                panel.allowedContentTypes = exts.compactMap { UTType(filenameExtension: $0) }
-            }
-            let response = panel.runModal()
-            return response == .OK ? panel.urls : nil
-        case .save:
-            let panel = NSSavePanel()
-            panel.title = options.title
-            panel.directoryURL = options.directory
-            if let name = options.fileName {
-                panel.nameFieldStringValue = name
-            }
-            if !options.filters.isEmpty {
-                let exts = options.filters.flatMap(\.extensions)
-                panel.allowedContentTypes = exts.compactMap { UTType(filenameExtension: $0) }
-            }
-            let response = panel.runModal()
-            if response == .OK, let url = panel.url {
-                return [url]
-            }
-            return nil
-        }
+        guard !Task.isCancelled else { return .urls(nil) }
+        return await MacOSFileDialogPanel(kind: kind, options: options).runStandalone()
         #elseif os(Windows) || os(Linux)
-        return try DesktopServices.choose(kind: kind, options: options)
+        #if os(Linux)
+        let portal = LinuxPortalParents.capture()
+        #else
+        let portal = DesktopFilePortal()
+        #endif
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try DesktopServices.chooseAnswer(kind: kind, options: options, portal: portal)
+            }.value
+        } onCancel: {
+            portal.cancel()
+        }
         #else
         throw FileDialogError("native file dialogs are unsupported on this platform")
         #endif
@@ -2023,22 +2240,57 @@ public enum OpenUrlError: Error, Sendable, Equatable, CustomStringConvertible {
     }
 }
 
-public struct OpenUrlRequest: Sendable, Equatable {
+public struct OpenUrlRequest: Sendable, Equatable, CustomDebugStringConvertible {
     public let url: String
     public let sameTab: Bool
+    public let redactLogs: Bool
 
-    public init(url: String, sameTab: Bool = false) {
+    public init(url: String, sameTab: Bool = false, redactLogs: Bool = false) {
         self.url = url
         self.sameTab = sameTab
+        self.redactLogs = redactLogs
+    }
+
+    internal var logURL: String {
+        redactLogs ? "<redacted>" : UrlOpener.redactURLForLog(url)
+    }
+
+    public var debugDescription: String {
+        "OpenUrlRequest(url: \(logURL), sameTab: \(sameTab), redactLogs: \(redactLogs))"
     }
 }
 
 public final class UrlOpener: @unchecked Sendable {
     public static let maxLength = 8192
 
+    /// Retain only a validated HTTP origin. Never log credentials, paths or mail recipients.
+    internal static func redactURLForLog(_ raw: String) -> String {
+        guard let url = try? validate(raw) else { return "<redacted>" }
+        if url.hasPrefix("mailto:") { return "mailto:<redacted>" }
+        guard let start = url.range(of: "://")?.upperBound else { return "<redacted>" }
+        let end = url[start...].firstIndex(where: { "/?#".contains($0) }) ?? url.endIndex
+        let authority = url[start..<end]
+        let tail = url[end...]
+        let hostPort = authority.lastIndex(of: "@").map { authority[authority.index(after: $0)...] } ?? authority
+        if hostPort == authority && (tail.isEmpty || tail == "/") { return url }
+        return "\(url[..<start])\(hostPort)/<redacted>"
+    }
+
     private let lock = NSLock()
     private var recordedRequests: [OpenUrlRequest] = []
     public var headless: Bool
+    private var recordedSchemes: [String] = []
+
+    internal func recordScheme(_ name: String) {
+        lock.withLock { recordedSchemes.append(name) }
+    }
+
+    internal func takeSchemes() -> [String] {
+        lock.withLock {
+            defer { recordedSchemes = [] }
+            return recordedSchemes
+        }
+    }
 
     public init(headless: Bool = false) {
         self.headless = headless
@@ -2263,7 +2515,12 @@ public final class UrlOpener: @unchecked Sendable {
     @discardableResult
     public func open(_ raw: String, sameTab: Bool = false) throws -> String {
         let normalized = sameTab ? try Self.checkSameTab(raw) : try Self.validate(raw)
-        let req = OpenUrlRequest(url: normalized, sameTab: sameTab)
+        return try openValidated(OpenUrlRequest(url: normalized, sameTab: sameTab))
+    }
+
+    internal func openValidated(_ req: OpenUrlRequest) throws -> String {
+        guard !OffscreenScope.dialogsSuppressed else { throw OffscreenRequests.linkError }
+        let normalized = req.url
         if headless {
             lock.lock()
             recordedRequests.append(req)
@@ -2282,19 +2539,19 @@ public final class UrlOpener: @unchecked Sendable {
         #if os(iOS)
         // iOS links (upstream 5d631b188 `links::native::open_url`): encode + UIApplication.open on main.
         if Thread.isMainThread {
-            if case .failure(let err) = IOSLinks.openURL(normalized) { throw err }
+            if case .failure(let err) = IOSLinks.openURL(normalized, redactLogs: req.redactLogs) { throw err }
             return normalized
         }
         #endif
         guard let nsUrl = Self.buildMacOSURL(normalized) ?? URL(string: normalized) else {
-            throw OpenUrlError.failed("Invalid URL \(normalized)")
+            throw OpenUrlError.invalid
         }
         Task { @MainActor in
             UIApplication.shared.open(nsUrl, options: [:], completionHandler: nil)
         }
         return normalized
         #elseif os(Windows) || os(Linux)
-        try DesktopServices.openURL(normalized)
+        try DesktopServices.openURL(req)
         return normalized
         #else
         lock.lock()
@@ -2338,7 +2595,7 @@ public enum UrlSchemeRegistry {
         return .success(scheme.lowercased())
     }
 
-    /// Takes schemes recorded during headless runs/tests (`Runtime::take_url_scheme_requests`).
+    /// Schemes recorded explicitly via this standalone registry. App requests belong to their runtime.
     public static func takeHeadlessRequests() -> [String] {
         lock.withLock {
             let out = recordedHeadlessSchemes
@@ -2365,7 +2622,7 @@ public enum UrlSchemeRegistry {
         }
     }
 
-    private static func registerNative(scheme: String, handle: RegisterUrlScheme) {
+    internal static func registerNative(scheme: String, handle: RegisterUrlScheme) {
         #if os(macOS)
         let bundle = Bundle.main
         let bundlePath = bundle.bundlePath
@@ -2390,6 +2647,8 @@ public enum UrlSchemeRegistry {
         } else {
             DispatchQueue.main.async(execute: work)
         }
+        #elseif os(Windows)
+        registerWindows(scheme, handle: handle)
         #else
         handle.resolve(.failure(.unsupported("this platform has no per-app default URL scheme handler Rune can set")))
         #endif
@@ -2404,20 +2663,23 @@ extension RegisterUrlScheme {
 
     /// Resolves this registration handle once (subsequent calls are ignored).
     public func resolve(_ result: Result<Void, UrlSchemeError>) {
+        var pending: [CheckedContinuation<Result<Void, UrlSchemeError>, Never>] = []
         lock.withLock {
-            if outcomeStorage == nil {
-                outcomeStorage = result
-            }
+            guard outcomeStorage == nil else { return }
+            outcomeStorage = result
+            swap(&waiters, &pending)
         }
+        for waiter in pending { waiter.resume(returning: result) }
     }
 
-    /// Awaits settlement of this registration handle (`Future` parity for `RegisterUrlScheme`).
-    public func wait(pollIntervalNanoseconds: UInt64 = 5_000_000) async -> Result<Void, UrlSchemeError> {
-        while true {
-            if let settled = outcome {
-                return settled
+    /// Suspend until the host replies. The interval parameter remains for source compatibility.
+    public func wait(pollIntervalNanoseconds _: UInt64 = 5_000_000) async -> Result<Void, UrlSchemeError> {
+        await withCheckedContinuation { continuation in
+            let settled = lock.withLock {
+                if outcomeStorage == nil { waiters.append(continuation) }
+                return outcomeStorage
             }
-            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+            if let settled { continuation.resume(returning: settled) }
         }
     }
 }
@@ -2429,14 +2691,33 @@ public struct PopupMenuItem: Sendable, Equatable {
     public var title: String
     public var enabled: Bool
     public var checked: Bool
+    public private(set) var isDestructive: Bool
+
+    /// Requests the platform's destructive-action style, where supported.
+    public func destructive(_ flag: Bool = true) -> Self {
+        var item = self
+        item.isDestructive = flag
+        return item
+    }
+
     public var keyEquivalent: String?
     public var symbolName: String?
+
+    /// Explicit mnemonic for Windows menu navigation. The title stays unchanged.
+    public private(set) var accessKeyChar: Character?
+
+    public func accessKey(_ key: Character) -> Self {
+        var copy = self
+        copy.accessKeyChar = NativeMenuValidator.accessKey(key)
+        return copy
+    }
 
     public init(
         id: String,
         title: String,
         enabled: Bool = true,
         checked: Bool = false,
+        destructive: Bool = false,
         keyEquivalent: String? = nil,
         symbolName: String? = nil
     ) {
@@ -2444,6 +2725,7 @@ public struct PopupMenuItem: Sendable, Equatable {
         self.title = title
         self.enabled = enabled
         self.checked = checked
+        self.isDestructive = destructive
         self.keyEquivalent = keyEquivalent
         self.symbolName = symbolName
     }
@@ -2503,6 +2785,15 @@ public struct PopupMenu: Sendable, Equatable {
     public var selectedId: String?
     public var menuStyle: PopupMenuStyle?
 
+    /// Explicit mnemonic for Windows menu navigation. The title stays unchanged.
+    public private(set) var accessKeyChar: Character?
+
+    public func accessKey(_ key: Character) -> Self {
+        var copy = self
+        copy.accessKeyChar = NativeMenuValidator.accessKey(key)
+        return copy
+    }
+
     public init(entries: [PopupMenuEntry] = [], selectedId: String? = nil, menuStyle: PopupMenuStyle? = nil) {
         self.entries = entries
         self.selectedId = selectedId
@@ -2551,6 +2842,7 @@ public struct PopupMenu: Sendable, Equatable {
         _ title: String,
         enabled: Bool = true,
         checked: Bool = false,
+        destructive: Bool = false,
         keyEquivalent: String? = nil,
         symbolName: String? = nil
     ) -> PopupMenu {
@@ -2559,6 +2851,7 @@ public struct PopupMenu: Sendable, Equatable {
             title: title,
             enabled: enabled,
             checked: checked,
+            destructive: destructive,
             keyEquivalent: keyEquivalent,
             symbolName: symbolName
         ))
@@ -2657,6 +2950,7 @@ public struct PopupMenu: Sendable, Equatable {
                 ]
                 if let eq = item.keyEquivalent { d["keyEquivalent"] = eq }
                 if let sym = item.symbolName { d["symbol"] = sym }
+                if let key = item.accessKeyChar { d["accessKey"] = String(key) }
                 return d
             case .separator:
                 return ["separator": true]
@@ -2665,6 +2959,7 @@ public struct PopupMenu: Sendable, Equatable {
                     "submenu": title,
                     "menu": sub.toJSONObject(),
                 ]
+                if let key = sub.accessKeyChar { d["accessKey"] = String(key) }
                 if !enabled {
                     d["enabled"] = false
                 }
@@ -2737,10 +3032,35 @@ public struct NativeMenuItem<State> {
     public var title: String
     public var location: NativeMenuLocation
     public var afterId: String?
+
+    /// Explicit mnemonic for Windows menu navigation. The title stays unchanged.
+    public private(set) var accessKeyChar: Character?
+
+    public func accessKey(_ key: Character) -> Self {
+        var copy = self
+        copy.accessKeyChar = NativeMenuValidator.accessKey(key)
+        return copy
+    }
+
+    /// Mnemonic for this item's named top-level menu. Its first valid declaration wins.
+    public private(set) var menuAccessKeyChar: Character?
+
+    public func menuAccessKey(_ key: Character) -> Self {
+        var copy = self
+        copy.menuAccessKeyChar = NativeMenuValidator.accessKey(key)
+        return copy
+    }
+
     public var keyEquivalent: String?
     public var keysFirst: Bool
     public var enabled: Bool
-    public var checked: Bool
+    /// A plain command has no check state. A toggle can be explicitly off.
+    public var checkedState: Bool?
+    /// The existing Boolean API keeps treating ordinary commands as unchecked.
+    public var checked: Bool {
+        get { checkedState ?? false }
+        set { checkedState = newValue }
+    }
     public var isSeparator: Bool
     /// Shown on macOS in place of the item before it while its extra modifier is held (`MenuItem::alternate`, `#1424`).
     public var isAlternate: Bool
@@ -2758,7 +3078,7 @@ public struct NativeMenuItem<State> {
         keyEquivalent: String? = nil,
         keysFirst: Bool = false,
         enabled: Bool = true,
-        checked: Bool = false,
+        checked: Bool? = nil,
         isAlternate: Bool = false,
         replacesAbout: Bool = false,
         submenuItems: [NativeMenuItem<State>]? = nil,
@@ -2771,7 +3091,7 @@ public struct NativeMenuItem<State> {
         self.keyEquivalent = keyEquivalent
         self.keysFirst = keysFirst
         self.enabled = enabled
-        self.checked = checked
+        self.checkedState = checked
         self.isSeparator = false
         self.isAlternate = isAlternate
         self.replacesAbout = replacesAbout
@@ -2788,7 +3108,7 @@ public struct NativeMenuItem<State> {
         keyEquivalent: String? = nil,
         keysFirst: Bool = false,
         enabled: Bool = true,
-        checked: Bool = false,
+        checked: Bool? = nil,
         action: @escaping (inout State, inout Tx) -> Void
     ) -> NativeMenuItem<State> {
         NativeMenuItem(
@@ -2947,46 +3267,6 @@ public final class NativeMenuBar<State> {
 
 // MARK: - 6. System Tray
 
-public struct TrayIcon: Sendable, Equatable {
-    public let width: UInt32
-    public let height: UInt32
-    public let rgba: Data
-    /// macOS template image mode adapting monochrome icons to menu-bar light/dark appearance (`TrayIcon::template`, `#1938`).
-    public var isTemplate: Bool
-
-    public init(width: UInt32, height: UInt32, rgba: Data, isTemplate: Bool = false) {
-        self.width = width
-        self.height = height
-        self.rgba = rgba
-        self.isTemplate = isTemplate
-    }
-
-    /// Marks this icon as a macOS template image (`TrayIcon::template`, `#1938`).
-    public func template(_ on: Bool = true) -> TrayIcon {
-        var copy = self
-        copy.isTemplate = on
-        return copy
-    }
-
-    /// Validates dimensions and RGBA byte length using overflow-checked multiplication (`#1481`).
-    public var isValid: Bool {
-        guard width > 0, height > 0, width <= 4096, height <= 4096 else { return false }
-        let (pixels, pOverflow) = UInt64(width).multipliedReportingOverflow(by: UInt64(height))
-        guard !pOverflow else { return false }
-        let (expectedBytes, bOverflow) = pixels.multipliedReportingOverflow(by: 4)
-        guard !bOverflow else { return false }
-        return UInt64(rgba.count) == expectedBytes
-    }
-
-    public func validated() throws -> TrayIcon {
-        guard isValid else {
-            throw TrayError.backend("invalid tray icon dimensions or RGBA length (\(width)x\(height), \(rgba.count) bytes)")
-        }
-        return self
-    }
-}
-
-/// Tray label escaping and UTF-16 tooltip truncation (`tray.rs`, `#1222`).
 public enum TrayLabelFormatting {
     /// Escapes a tray menu label so Win32 `AppendMenuW` displays it literally (`&` -> `&&`, `\t` -> ` `, strips NUL).
     public static func win32MenuLabel(_ label: String) -> String {
@@ -3033,33 +3313,6 @@ public enum TrayLabelFormatting {
     }
 }
 
-public enum TrayItem: Sendable, Equatable {
-    case action(id: String, label: String, enabled: Bool)
-    case check(id: String, label: String, checked: Bool, enabled: Bool)
-    case separator
-
-    public static func action(id: String, label: String) -> TrayItem {
-        .action(id: id, label: label, enabled: true)
-    }
-
-    /// Checkable tray menu entry (`TrayItem::check`, `#1959`).
-    public static func check(id: String, label: String, checked: Bool) -> TrayItem {
-        .check(id: id, label: label, checked: checked, enabled: true)
-    }
-
-    public func enabled(_ value: Bool) -> TrayItem {
-        switch self {
-        case .separator:
-            return .separator
-        case let .action(id, label, _):
-            return .action(id: id, label: label, enabled: value)
-        case let .check(id, label, checked, _):
-            return .check(id: id, label: label, checked: checked, enabled: value)
-        }
-    }
-}
-
-/// Cross-platform macOS tray geometry, click classification, and RGBA premultiplication (`tray.rs` / `tray/macos.rs`).
 public enum MacOSTrayLogic {
     public enum ClickAction: Sendable, Equatable {
         case activate
@@ -3088,16 +3341,15 @@ public enum MacOSTrayLogic {
         scale: Double
     ) -> [Int32]? {
         guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
-              primaryHeight.isFinite, scale.isFinite, scale > 0, width > 0, height > 0 else {
+              primaryHeight.isFinite, primaryHeight > 0, scale.isFinite, scale > 0, width > 0, height > 0 else {
             return nil
         }
         let topY = primaryHeight - (y + height)
-        return [
-            Int32((x * scale).rounded()),
-            Int32((topY * scale).rounded()),
-            Int32((width * scale).rounded()),
-            Int32((height * scale).rounded()),
-        ]
+        guard let left = Int32(exactly: (x * scale).rounded()),
+              let top = Int32(exactly: (topY * scale).rounded()),
+              let w = Int32(exactly: (width * scale).rounded()), w > 0,
+              let h = Int32(exactly: (height * scale).rounded()), h > 0 else { return nil }
+        return [left, top, w, h]
     }
 
     /// Premultiplies straight RGBA8 row bytes for AppKit `NSBitmapImageRep` (`premultiply_rgba`).
@@ -3125,107 +3377,12 @@ public enum MacOSTrayLogic {
 }
 
 /// Stable-ID Linux `com.canonical.dbusmenu` model matching upstream `tray.rs::DbusMenu` (`#1460`, `#1959`).
-public struct DbusMenuModel: Sendable {
-    public enum PropertyValue: Sendable, Equatable {
-        case string(String)
-        case bool(Bool)
-        case int(Int32)
-    }
-
-    private enum Key: Hashable {
-        case action(String, Int)
-        case check(String, Int)
-        case separator(Int)
-    }
-
-    private struct Entry {
-        let id: Int32
-        let key: Key
-        let item: TrayItem
-    }
-
-    private var nextId: Int32 = 1
-    private var entries: [Entry] = []
-
-    public init(items: [TrayItem] = []) {
-        update(items)
-    }
-
-    public var ids: [Int32] { entries.map(\.id) }
-
-    public mutating func update(_ items: [TrayItem]) {
-        var existingByKey: [Key: Int32] = [:]
-        for entry in entries {
-            existingByKey[entry.key] = entry.id
-        }
-        var actionCounts: [String: Int] = [:]
-        var checkCounts: [String: Int] = [:]
-        var sepCount = 0
-        var nextEntries: [Entry] = []
-        nextEntries.reserveCapacity(items.count)
-
-        for item in items {
-            let key: Key
-            switch item {
-            case .action(let id, _, _):
-                let occ = actionCounts[id, default: 0]
-                actionCounts[id] = occ + 1
-                key = .action(id, occ)
-            case .check(let id, _, _, _):
-                let occ = checkCounts[id, default: 0]
-                checkCounts[id] = occ + 1
-                key = .check(id, occ)
-            case .separator:
-                key = .separator(sepCount)
-                sepCount += 1
-            }
-            let assignedId: Int32
-            if let existing = existingByKey.removeValue(forKey: key) {
-                assignedId = existing
-            } else {
-                assignedId = nextId
-                nextId += 1
-            }
-            nextEntries.append(Entry(id: assignedId, key: key, item: item))
-        }
-        entries = nextEntries
-    }
-
-    public func properties(for id: Int32) -> [(String, PropertyValue)] {
-        guard let entry = entries.first(where: { $0.id == id }) else { return [] }
-        switch entry.item {
-        case .separator:
-            return [("type", .string("separator"))]
-        case .action(_, let label, let enabled):
-            return [
-                ("type", .string("standard")),
-                ("label", .string(TrayLabelFormatting.dbusMenuLabel(label))),
-                ("enabled", .bool(enabled)),
-            ]
-        case .check(_, let label, let checked, let enabled):
-            return [
-                ("type", .string("standard")),
-                ("label", .string(TrayLabelFormatting.dbusMenuLabel(label))),
-                ("enabled", .bool(enabled)),
-                ("toggle-type", .string("checkmark")),
-                ("toggle-state", .int(checked ? 1 : 0)),
-            ]
-        }
-    }
-
-    public func actionId(for id: Int32) -> String? {
-        guard let entry = entries.first(where: { $0.id == id }) else { return nil }
-        switch entry.item {
-        case .separator: return nil
-        case .action(let actionId, _, let enabled): return enabled ? actionId : nil
-        case .check(let actionId, _, _, let enabled): return enabled ? actionId : nil
-        }
-    }
-}
-
 public enum TrayEvent: Sendable, Equatable {
     case activate(token: String?)
+    case menuOpened
     case menu(String)
+    case hostChanged(Bool)
+    case filesDropped([URL])
 }
 
 public struct TraySpec: Sendable, Equatable {
@@ -3235,6 +3392,9 @@ public struct TraySpec: Sendable, Equatable {
     public var iconName: String
     public var icon: TrayIcon?
     public var menu: [TrayItem]
+    public var menuOnPrimaryClick: Bool
+    public var acceptFileDrops: Bool
+    public var accessibilityLabel: String
 
     public init(
         id: String,
@@ -3242,7 +3402,10 @@ public struct TraySpec: Sendable, Equatable {
         tooltip: String = "",
         iconName: String = "",
         icon: TrayIcon? = nil,
-        menu: [TrayItem] = []
+        menu: [TrayItem] = [],
+        menuOnPrimaryClick: Bool = false,
+        acceptFileDrops: Bool = false,
+        accessibilityLabel: String = ""
     ) {
         self.id = id
         self.title = title
@@ -3250,8 +3413,26 @@ public struct TraySpec: Sendable, Equatable {
         self.iconName = iconName
         self.icon = icon
         self.menu = menu
+        self.menuOnPrimaryClick = menuOnPrimaryClick
+        self.acceptFileDrops = acceptFileDrops
+        self.accessibilityLabel = accessibilityLabel
     }
+
+    public func tooltip(_ tooltip: String) -> Self { var s = self; s.tooltip = tooltip; return s }
+    public func iconName(_ name: String) -> Self { var s = self; s.iconName = name; return s }
+    public func menu(_ menu: [TrayItem]) -> Self { var s = self; s.menu = menu; return s }
+    public func menuOnPrimaryClick(_ on: Bool = true) -> Self {
+        var s = self; s.menuOnPrimaryClick = on; return s
+    }
+    public func acceptFileDrops(_ on: Bool = true) -> Self {
+        var s = self; s.acceptFileDrops = on; return s
+    }
+    var primaryOpensMenu: Bool { menuOnPrimaryClick && !menu.isEmpty }
+    var resolvedTip: String { tooltip.isEmpty ? accessibilityLabel : tooltip }
 }
+
+/// Upstream spelling. The existing Swift initializer keeps explicit show/remove control.
+public typealias Tray = SystemTray
 
 public enum TrayError: Error, Sendable, Equatable {
     case unsupported
@@ -3266,6 +3447,7 @@ public final class SystemTray: @unchecked Sendable {
     private var visible = false
     private var highlightedFlag = false
     private var cachedRect: [Int32]? = nil
+    private var hostIsShowing: Bool?
     public var spec: TraySpec {
         lock.lock()
         defer { lock.unlock() }
@@ -3305,12 +3487,52 @@ public final class SystemTray: @unchecked Sendable {
     }
 
     @MainActor
-    private final class TrayTarget: NSObject {
+    final class TrayTarget: NSObject, NSMenuDelegate {
         weak var owner: SystemTray?
         var showingMenu = false
         var lastMenu: NSMenu?
+        var attachedMenu: NSMenu?
+        var enrollment: NSStatusItem?
+        var dropView: TrayDropView?
 
         init(owner: SystemTray) { self.owner = owner }
+
+        isolated deinit {
+            // NSMenuItem and NSControl keep weak targets. Clear selectors too,
+            // so old AppKit objects cannot send an orphaned action up the chain.
+            if let lastMenu { Self.clearTargets(in: lastMenu) }
+            detachMenu()
+            dropView?.detach()
+            if let enrollment {
+                enrollment.button?.target = nil
+                enrollment.button?.action = nil
+                NSStatusBar.system.removeStatusItem(enrollment)
+            }
+        }
+
+        func detachMenu() {
+            guard let menu = attachedMenu else { return }
+            attachedMenu = nil
+            menu.delegate = nil
+            Self.clearTargets(in: menu)
+            if enrollment?.menu === menu { enrollment?.menu = nil }
+        }
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            guard !showingMenu, attachedMenu === menu, let owner else { return }
+            showingMenu = true
+            defer { showingMenu = false }
+            owner.refreshMacOSRect()
+            owner.simulateEvent(.menuOpened)
+            Self.clearTargets(in: menu)
+            menu.removeAllItems()
+            guard attachedMenu === menu, owner.isVisible else { return }
+            owner.fillMacOSMenu(menu, items: owner.spec.menu, target: self)
+        }
+
+        func menuDidClose(_ menu: NSMenu) {
+            DispatchQueue.main.async { [weak owner] in owner?.reapplyMacOSHighlight() }
+        }
 
         @objc func onMenuItem(_ sender: NSMenuItem) {
             // AppKit's item target does not retain `self`; keep both `self` and `owner` alive
@@ -3324,28 +3546,32 @@ public final class SystemTray: @unchecked Sendable {
         }
 
         @objc func onButtonClick(_ sender: Any?) {
+            let event = NSApp?.currentEvent
+            let right = event?.type == .rightMouseUp || event?.type == .rightMouseDown
+            let control = event?.modifierFlags.contains(.control) ?? false
+            click(MacOSTrayLogic.classifyClick(isRight: right, control: control))
+        }
+
+        func click(_ action: MacOSTrayLogic.ClickAction) {
             withExtendedLifetime(self) {
                 guard !showingMenu, let owner else { return }
                 withExtendedLifetime(owner) {
-                    let event = NSApp.currentEvent
-                    let isRight = event?.type == .rightMouseUp || event?.type == .rightMouseDown
-                    let ctrl = event?.modifierFlags.contains(.control) ?? false
-                    let action = MacOSTrayLogic.classifyClick(isRight: isRight, control: ctrl)
                     switch action {
                     case .activate:
                         owner.refreshMacOSRect()
                         owner.simulateEvent(.activate(token: nil))
                     case .showMenu:
+                        showingMenu = true
+                        defer { showingMenu = false }
+                        owner.refreshMacOSRect()
+                        owner.simulateEvent(.menuOpened)
                         let items = owner.spec.menu
                         if !items.isEmpty, let statusItem = owner.statusItem, let button = statusItem.button {
-                            let menu = owner.buildMacOSMenu(items: items, target: self)
+                            let menu = NSMenu()
+                            owner.fillMacOSMenu(menu, items: items, target: self)
                             if let old = lastMenu { Self.clearTargets(in: old) }
                             lastMenu = menu
-                            showingMenu = true
-                            defer {
-                                statusItem.menu = nil
-                                showingMenu = false
-                            }
+                            defer { if owner.statusItem === statusItem { statusItem.menu = attachedMenu } }
                             statusItem.menu = menu
                             button.performClick(nil)
                         }
@@ -3360,18 +3586,20 @@ public final class SystemTray: @unchecked Sendable {
         }
 
         static func clearTargets(in menu: NSMenu) {
-            for item in menu.items {
-                item.target = nil
-                item.action = nil
-                if let sub = item.submenu {
-                    clearTargets(in: sub)
+            // Menus can also contain submenus added by AppKit itself.
+            var stack = [menu]
+            while let current = stack.popLast() {
+                for item in current.items {
+                    item.target = nil
+                    item.action = nil
+                    if let submenu = item.submenu { stack.append(submenu) }
                 }
             }
         }
     }
 
-    @MainActor private var statusItem: NSStatusItem?
-    @MainActor private var trayTarget: TrayTarget?
+    @MainActor private(set) var statusItem: NSStatusItem?
+    @MainActor private(set) var trayTarget: TrayTarget?
     #endif
 
     public init(spec: TraySpec, onEvent: (@Sendable (TrayEvent) -> Void)? = nil) {
@@ -3381,6 +3609,21 @@ public final class SystemTray: @unchecked Sendable {
 
     public func update(_ newSpec: TraySpec) {
         updateSpec { $0 = newSpec }
+    }
+
+    public func setAccessibilityLabel(_ label: String) {
+        updateSpec { $0.accessibilityLabel = label }
+    }
+
+    public func hostShown() -> Bool? {
+        lock.withLock {
+            #if os(Windows)
+            if let desktopTray { return desktopTray.hostShown }
+            #elseif os(macOS)
+            if visible { return hostIsShowing ?? true }
+            #endif
+            return hostIsShowing
+        }
     }
 
     public func setMenu(_ menu: [TrayItem]) {
@@ -3430,6 +3673,9 @@ public final class SystemTray: @unchecked Sendable {
 
     /// Returns the tray item's physical top-left screen rect `[x, y, width, height]` when known (`Tray::rect`, `#1959`).
     public func rect() -> [Int32]? {
+        #if os(Windows)
+        if let tray = lock.withLock({ desktopTray }) { return tray.rect() }
+        #endif
         #if os(macOS)
         if Thread.isMainThread {
             return MainActor.assumeIsolated {
@@ -3467,9 +3713,8 @@ public final class SystemTray: @unchecked Sendable {
         lock.unlock()
         #if os(macOS)
         if wasVisible {
-            Task { @MainActor in
-                self.syncStatusItem()
-            }
+            if Thread.isMainThread { MainActor.assumeIsolated { syncStatusItem() } }
+            else { Task { @MainActor [weak self] in self?.syncStatusItem() } }
         }
         #endif
     }
@@ -3481,7 +3726,23 @@ public final class SystemTray: @unchecked Sendable {
     }
 
     public func simulateEvent(_ event: TrayEvent) {
-        handler?(event)
+        if case let .hostChanged(shown) = event {
+            let changed = lock.withLock {
+                guard hostIsShowing != shown else { return false }
+                hostIsShowing = shown
+                return true
+            }
+            guard changed else { return }
+        }
+        if case .filesDropped(let files) = event, files.isEmpty { return }
+        guard let handler else { return }
+        // A callback can replace the menu or remove the tray. Hold no model
+        // lock across the call and keep its panic local to this dispatch.
+        let sink = PanicSink()
+        PanicScope.$current.withValue(sink) { handler(event) }
+        #if !os(WASI)
+        if sink.hasPanic { FileHandle.standardError.write(Data("rune: tray callback panicked\n".utf8)) }
+        #endif
     }
 
     #if os(Windows) || os(Linux)
@@ -3508,6 +3769,7 @@ public final class SystemTray: @unchecked Sendable {
         lock.lock()
         let old = desktopTray
         desktopTray = nil
+        hostIsShowing = nil
         visible = false
         lock.unlock()
         // Closing joins the event thread, which can call back into this controller.
@@ -3552,6 +3814,11 @@ public final class SystemTray: @unchecked Sendable {
             TrayTarget.clearTargets(in: oldMenu)
             target.lastMenu = nil
         }
+        trayTarget?.detachMenu()
+        trayTarget?.dropView?.detach()
+        trayTarget?.dropView = nil
+        trayTarget?.enrollment = nil
+        trayTarget = nil
         if let item = statusItem {
             item.button?.target = nil
             item.button?.action = nil
@@ -3588,73 +3855,60 @@ public final class SystemTray: @unchecked Sendable {
     }
 
     @MainActor
-    private func buildMacOSMenu(items: [TrayItem], target: TrayTarget) -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        RuneDefaultMacMenus.setLayoutDirection(menu)
-        for entry in items {
-            switch entry {
-            case .separator:
-                menu.addItem(.separator())
-            case .action(let id, let label, let enabled):
-                let mi = NSMenuItem(title: label, action: #selector(TrayTarget.onMenuItem(_:)), keyEquivalent: "")
-                mi.target = target
-                mi.representedObject = id
-                mi.isEnabled = enabled
-                menu.addItem(mi)
-            case .check(let id, let label, let checked, let enabled):
-                let mi = NSMenuItem(title: label, action: #selector(TrayTarget.onMenuItem(_:)), keyEquivalent: "")
-                mi.target = target
-                mi.representedObject = id
-                mi.isEnabled = enabled
-                mi.state = checked ? .on : .off
-                menu.addItem(mi)
+    func fillMacOSMenu(_ root: NSMenu, items: [TrayItem], target: TrayTarget) {
+        let model = DbusMenuModel(items: items)
+        func populate(_ menu: NSMenu, parent: Int32) {
+            menu.autoenablesItems = false
+            RuneDefaultMacMenus.setLayoutDirection(menu)
+            for id in model.children(of: parent) {
+                guard let node = model.node(id) else { continue }
+                guard let label = node.label else { menu.addItem(.separator()); continue }
+                let key = node.shortcut.flatMap { MenuKeyEquivalent(parsing: $0.description) }
+                let entry = NSMenuItem(title: label, action: nil, keyEquivalent: key?.key ?? "")
+                entry.isEnabled = node.enabled
+                if let key { entry.keyEquivalentModifierMask = NSEvent.ModifierFlags(rawValue: key.modifierMask) }
+                if let checked = node.checked { entry.state = checked ? .on : .off }
+                if node.submenu {
+                    let branch = NSMenu(title: label)
+                    populate(branch, parent: id)
+                    entry.submenu = branch
+                } else if let action = model.actionId(for: id) {
+                    entry.action = #selector(TrayTarget.onMenuItem(_:))
+                    entry.target = target
+                    entry.representedObject = action
+                }
+                menu.addItem(entry)
             }
         }
-        return menu
+        populate(root, parent: 0)
     }
 
     @MainActor
-    private static func makeMacOSImage(from icon: TrayIcon, thickness: Double, description: String) -> NSImage? {
-        guard icon.isValid,
-              let (ptW, ptH) = MacOSTrayLogic.iconPointSize(width: icon.width, height: icon.height, thickness: thickness) else {
-            return nil
-        }
-        let w = Int(icon.width)
-        let h = Int(icon.height)
-        let premul = MacOSTrayLogic.premultiplyRGBA(Array(icon.rgba))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: w,
-            pixelsHigh: h,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bitmapFormat: [],
-            bytesPerRow: w * 4,
-            bitsPerPixel: 32
-        ), let dst = rep.bitmapData else {
-            return nil
-        }
-        let stride = rep.bytesPerRow
-        let srcRow = w * 4
-        premul.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            for y in 0..<h {
-                memcpy(dst.advanced(by: y * stride), base.advanced(by: y * srcRow), srcRow)
+    static func makeMacOSImage(from icon: TrayIcon, thickness: Double, description: String) -> NSImage? {
+        guard icon.isValid, let (w, h) = icon.resolvedPointSize(thickness: thickness) else { return nil }
+        let size = NSSize(width: w, height: h)
+        let image = NSImage(size: size)
+        for strike in icon.bitmaps {
+            let width = Int(strike.width)
+            let height = Int(strike.height)
+            let premul = MacOSTrayLogic.premultiplyRGBA(Array(strike.rgba))
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bitmapFormat: [], bytesPerRow: width * 4, bitsPerPixel: 32
+            ), let dst = rep.bitmapData else { return nil }
+            premul.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                for y in 0..<height {
+                    memcpy(dst.advanced(by: y * rep.bytesPerRow), base.advanced(by: y * width * 4), width * 4)
+                }
             }
+            let tagged = rep.retagging(with: .sRGB) ?? rep
+            tagged.size = size
+            image.addRepresentation(tagged)
         }
-        let tagged = rep.retagging(with: .sRGB) ?? rep
-        let ptSize = NSSize(width: ptW, height: ptH)
-        tagged.size = ptSize
-        let image = NSImage(size: ptSize)
-        image.addRepresentation(tagged)
         image.isTemplate = icon.isTemplate
-        if !description.isEmpty {
-            image.accessibilityDescription = description
-        }
+        if !description.isEmpty { image.accessibilityDescription = description }
         return image
     }
 
@@ -3667,7 +3921,10 @@ public final class SystemTray: @unchecked Sendable {
         let current = spec
         let thickness = Double(NSStatusBar.system.thickness)
         let validThickness = (thickness.isFinite && thickness > 0) ? thickness : 22.0
-        let a11yDesc = current.title.isEmpty ? current.tooltip : current.title
+        let a11yDesc = current.accessibilityLabel.isEmpty
+            ? (current.title.isEmpty ? current.tooltip : current.title) : current.accessibilityLabel
+        button.setAccessibilityIdentifier(current.id.isEmpty ? nil : current.id)
+        button.setAccessibilityLabel(a11yDesc.isEmpty ? nil : a11yDesc)
 
         if let icon = current.icon,
            let img = Self.makeMacOSImage(from: icon, thickness: validThickness, description: a11yDesc) {
@@ -3676,6 +3933,8 @@ public final class SystemTray: @unchecked Sendable {
             let img = NSImage(systemSymbolName: current.iconName, accessibilityDescription: a11yDesc)
             img?.isTemplate = current.icon?.isTemplate ?? true
             button.image = img
+        } else {
+            button.image = nil
         }
 
         if current.title.isEmpty {
@@ -3688,7 +3947,26 @@ public final class SystemTray: @unchecked Sendable {
         button.toolTip = current.tooltip.isEmpty ? nil : current.tooltip
         button.target = trayTarget
         button.action = #selector(TrayTarget.onButtonClick(_:))
-        item.menu = nil
+        if let target = trayTarget {
+            target.enrollment = item
+            if current.primaryOpensMenu {
+                if target.attachedMenu == nil {
+                    let menu = NSMenu()
+                    fillMacOSMenu(menu, items: current.menu, target: target)
+                    target.attachedMenu = menu
+                    menu.delegate = target
+                    item.menu = menu
+                }
+            } else {
+                target.detachMenu()
+            }
+            if current.acceptFileDrops {
+                if target.dropView == nil { target.dropView = TrayDropView(button: button, owner: self) }
+            } else {
+                target.dropView?.detach()
+                target.dropView = nil
+            }
+        }
         reapplyMacOSHighlight()
         refreshMacOSRect()
     }
@@ -3721,6 +3999,14 @@ public enum MaterialBlendingMode: String, Sendable, Equatable, Hashable {
 }
 
 public struct MaterialDraw: Sendable, Equatable {
+    /// A translucent Windows material can request a backdrop on the
+    /// first frame, before the compositor has a target for the window.
+    internal var windowsBackdrop = false
+    #if os(Linux)
+    /// Set only for visible, translucent material fills. Coordinates are
+    /// physical pixels, just like the material's rectangle and corner radius.
+    var waylandBlurClip: SIMD4<Float>?
+    #endif
     public var id: UInt64
     public var material: SystemMaterial
     public var blending: MaterialBlendingMode
@@ -3923,7 +4209,13 @@ public struct AppDirs: Sendable, Equatable {
     public let cache: URL
     public let state: URL
     public let logs: URL
-    public let downloads: URL
+    /// The user's download directory, when the host exposed one.
+    public let downloadsDirectory: URL?
+    /// Swift convenience for callers requiring a destination. A process
+    /// without a user download directory gets an app-private fallback.
+    public var downloads: URL {
+        downloadsDirectory ?? state.appendingPathComponent("Downloads", isDirectory: true)
+    }
     public let isRooted: Bool
 
     public init(
@@ -3934,7 +4226,7 @@ public struct AppDirs: Sendable, Equatable {
         cache: URL,
         state: URL,
         logs: URL,
-        downloads: URL,
+        downloads: URL?,
         isRooted: Bool = false
     ) {
         self.id = id
@@ -3944,7 +4236,7 @@ public struct AppDirs: Sendable, Equatable {
         self.cache = cache
         self.state = state
         self.logs = logs
-        self.downloads = downloads
+        self.downloadsDirectory = downloads
         self.isRooted = isRooted
     }
 
@@ -4002,18 +4294,56 @@ public struct AppDirs: Sendable, Equatable {
         #endif
     }
 
-    /// Resolves standard directories via `lookup`, returning `nil` if no home folder is available (`AppDirs::from_env`).
+    /// Resolve the platform roots independently. A complete XDG or
+    /// Windows directory set works without an available home folder.
     public static func fromEnv(appId: String, lookup: (String) -> String?) -> AppDirs? {
-        func nonEmpty(_ k: String) -> String? {
-            guard let v = lookup(k), !v.isEmpty else { return nil }
-            return v
+        fromEnv(appId: appId, platform: .current, lookup: lookup)
+    }
+
+    enum Convention: Sendable {
+        case apple, windows, xdg, browser, android
+
+        static var current: Self {
+            #if os(macOS) || os(iOS)
+            return .apple
+            #elseif os(Windows)
+            return .windows
+            #elseif os(Android)
+            return .android
+            #elseif os(WASI) && RUNE_BROWSER_TEXT
+            return .browser
+            #else
+            return .xdg
+            #endif
         }
-        let homeURL = nonEmpty("HOME").map { URL(fileURLWithPath: $0, isDirectory: true) }
-        if let root = nonEmpty(rootEnv) {
-            return rooted(at: URL(fileURLWithPath: root, isDirectory: true), appId: appId, home: homeURL)
+    }
+
+    private var convention: Convention = .current
+
+    static func fromEnv(
+        appId: String, platform: Convention, lookup: (String) -> String?
+    ) -> AppDirs? {
+        func value(_ key: String) -> String? {
+            guard let raw = lookup(key), !raw.isEmpty else { return nil }
+            return raw
         }
-        guard let homeURL else { return nil }
-        return resolveWithHome(appId: appId, homeURL: homeURL, lookup: nonEmpty, isRooted: false)
+        func set(_ key: String) -> URL? {
+            value(key).map { URL(fileURLWithPath: $0, isDirectory: true) }
+        }
+        let home: URL?
+        if platform == .windows {
+            if let user = set("USERPROFILE") {
+                home = user
+            } else if let drive = value("HOMEDRIVE"), let path = value("HOMEPATH") {
+                home = URL(fileURLWithPath: drive + path, isDirectory: true)
+            } else {
+                home = nil
+            }
+        } else {
+            home = set("HOME")
+        }
+        if let root = set(rootEnv) { return rooted(at: root, appId: appId, home: home) }
+        return resolvePlatform(appId: appId, platform: platform, home: home, lookup: value)
     }
 
     /// An absolute `XDG_CONFIG_HOME` from `lookup`, ignoring empty or relative values as the XDG spec requires (`rune_core::dirs::xdg_config_home`).
@@ -4027,73 +4357,91 @@ public struct AppDirs: Sendable, Equatable {
     /// Resolves the `config` base directory (`crate::dirs::config_base`), honoring `RUNE_DIRS_ROOT` even without `HOME`,
     /// and falling back to an absolute `XDG_CONFIG_HOME` on Linux/BSD when `HOME` is unset.
     internal static func configBase(lookup: (String) -> String?) -> URL? {
-        if let dir = fromEnv(appId: "app", lookup: lookup)?.config.deletingLastPathComponent() {
-            return dir
+        configBase(platform: .current, lookup: lookup)
+    }
+
+    static func configBase(platform: Convention, lookup: (String) -> String?) -> URL? {
+        if let dir = fromEnv(appId: "app", platform: platform, lookup: lookup)?.config {
+            return dir.deletingLastPathComponent()
         }
-        #if !os(macOS) && !os(iOS) && !os(Windows) && !os(WASI)
-        return xdgConfigHome(lookup: lookup)
-        #else
-        return nil
-        #endif
+        switch platform {
+        case .windows:
+            guard let roaming = lookup("APPDATA"), !roaming.isEmpty else { return nil }
+            return URL(fileURLWithPath: roaming, isDirectory: true)
+        case .android:
+            // Preferences work as soon as filesDir is known, even if the
+            // host has not yet supplied cacheDir.
+            return AndroidApp.filesDir?.appendingPathComponent("config", isDirectory: true)
+        case .xdg:
+            return xdgConfigHome(lookup: lookup)
+        case .apple, .browser:
+            return nil
+        }
     }
 
     public static func resolve(appId: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> AppDirs {
         if let resolved = fromEnv(appId: appId, lookup: { environment[$0] }) {
             return resolved
         }
-        return resolveWithHome(appId: appId, homeURL: defaultHomeURL, lookup: {
-            guard let v = environment[$0], !v.isEmpty else { return nil }
-            return v
-        }, isRooted: false)
+        // Swift's nonoptional convenience API falls back to the system home.
+        let platform: Convention = switch Convention.current {
+        case .browser, .android: .xdg
+        default: .current
+        }
+        return resolvePlatform(appId: appId, platform: platform, home: defaultHomeURL) {
+            guard let value = environment[$0], !value.isEmpty else { return nil }
+            return value
+        }!
     }
 
-    private static func resolveWithHome(
-        appId: String,
-        homeURL: URL,
-        lookup: (String) -> String?,
-        isRooted: Bool
-    ) -> AppDirs {
-        let cleanId = sanitize(appId)
-        #if os(macOS) || os(iOS)
-        let appSupport = homeURL.appendingPathComponent("Library/Application Support/\(cleanId)", isDirectory: true)
-        let caches = homeURL.appendingPathComponent("Library/Caches/\(cleanId)", isDirectory: true)
-        let logsDir = homeURL.appendingPathComponent("Library/Logs/\(cleanId)", isDirectory: true)
-        let downloadsDir = homeURL.appendingPathComponent("Downloads", isDirectory: true)
-        return AppDirs(
-            id: cleanId,
-            home: homeURL,
-            config: appSupport,
-            data: appSupport,
-            cache: caches,
-            state: appSupport,
-            logs: logsDir,
-            downloads: downloadsDir,
-            isRooted: isRooted
-        )
-        #else
-        func absXdg(_ key: String, _ fallbackRel: String) -> URL {
-            if let v = lookup(key), v.hasPrefix("/") {
-                return URL(fileURLWithPath: v, isDirectory: true)
-            }
-            return homeURL.appendingPathComponent(fallbackRel, isDirectory: true)
+    private static func resolvePlatform(
+        appId: String, platform: Convention, home: URL?, lookup: (String) -> String?
+    ) -> AppDirs? {
+        let id = sanitize(appId)
+        func relative(_ name: String) -> URL? {
+            home?.appendingPathComponent(name, isDirectory: true)
         }
-        let xdgConfig = absXdg("XDG_CONFIG_HOME", ".config")
-        let xdgData = absXdg("XDG_DATA_HOME", ".local/share")
-        let xdgCache = absXdg("XDG_CACHE_HOME", ".cache")
-        let xdgState = absXdg("XDG_STATE_HOME", ".local/state")
-        let xdgDownload = absXdg("XDG_DOWNLOAD_DIR", "Downloads")
-        return AppDirs(
-            id: cleanId,
-            home: homeURL,
-            config: xdgConfig.appendingPathComponent(cleanId, isDirectory: true),
-            data: xdgData.appendingPathComponent(cleanId, isDirectory: true),
-            cache: xdgCache.appendingPathComponent(cleanId, isDirectory: true),
-            state: xdgState.appendingPathComponent(cleanId, isDirectory: true),
-            logs: xdgState.appendingPathComponent("\(cleanId)/logs", isDirectory: true),
-            downloads: xdgDownload,
-            isRooted: isRooted
-        )
-        #endif
+        func directory(_ key: String, _ fallback: String, absolute: Bool = true) -> URL? {
+            if let raw = lookup(key), !raw.isEmpty, !absolute || raw.hasPrefix("/") {
+                return URL(fileURLWithPath: raw, isDirectory: true)
+            }
+            return relative(fallback)
+        }
+        func app(_ base: URL) -> URL { base.appendingPathComponent(id, isDirectory: true) }
+        var dirs: AppDirs
+        switch platform {
+        case .browser: return nil
+        case .android:
+            let paths = AndroidApp.directories.snapshot
+            guard let files = paths.files, let cache = paths.cache else { return nil }
+            func folder(_ name: String) -> URL {
+                app(files.appendingPathComponent(name, isDirectory: true))
+            }
+            dirs = AppDirs(id: id, home: home, config: folder("config"), data: folder("data"),
+                           cache: app(cache), state: folder("state"), logs: folder("logs"), downloads: nil)
+        case .apple:
+            guard let library = relative("Library") else { return nil }
+            let support = app(library.appendingPathComponent("Application Support", isDirectory: true))
+            dirs = AppDirs(id: id, home: home, config: support, data: support,
+                cache: app(library.appendingPathComponent("Caches", isDirectory: true)), state: support,
+                logs: app(library.appendingPathComponent("Logs", isDirectory: true)), downloads: relative("Downloads"))
+        case .windows:
+            guard let roaming = directory("APPDATA", "AppData/Roaming", absolute: false),
+                  let local = directory("LOCALAPPDATA", "AppData/Local", absolute: false) else { return nil }
+            dirs = AppDirs(id: id, home: home, config: app(roaming), data: app(roaming),
+                cache: app(local).appendingPathComponent("Cache", isDirectory: true), state: app(local),
+                logs: app(local).appendingPathComponent("Logs", isDirectory: true), downloads: relative("Downloads"))
+        case .xdg:
+            guard let config = directory("XDG_CONFIG_HOME", ".config"),
+                  let data = directory("XDG_DATA_HOME", ".local/share"),
+                  let cache = directory("XDG_CACHE_HOME", ".cache"),
+                  let state = directory("XDG_STATE_HOME", ".local/state") else { return nil }
+            dirs = AppDirs(id: id, home: home, config: app(config), data: app(data),
+                cache: app(cache), state: app(state), logs: app(state).appendingPathComponent("logs", isDirectory: true),
+                downloads: directory("XDG_DOWNLOAD_DIR", "Downloads"))
+        }
+        dirs.convention = platform
+        return dirs
     }
 
     public static func rooted(at root: URL, appId: String, home: URL? = nil) -> AppDirs {
@@ -4113,41 +4461,47 @@ public struct AppDirs: Sendable, Equatable {
 
     public func sibling(_ appId: String) -> AppDirs {
         let cleanId = Self.sanitize(appId)
-        #if os(macOS) || os(iOS) || os(Windows)
-        let siblingLogs = logs.deletingLastPathComponent().appendingPathComponent(cleanId, isDirectory: true)
-        #else
-        let siblingLogs: URL = isRooted
-            ? logs.deletingLastPathComponent().appendingPathComponent(cleanId, isDirectory: true)
-            : logs.deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("\(cleanId)/logs", isDirectory: true)
-        #endif
-        return AppDirs(
-            id: cleanId,
-            home: home,
-            config: config.deletingLastPathComponent().appendingPathComponent(cleanId, isDirectory: true),
-            data: data.deletingLastPathComponent().appendingPathComponent(cleanId, isDirectory: true),
-            cache: cache.deletingLastPathComponent().appendingPathComponent(cleanId, isDirectory: true),
-            state: state.deletingLastPathComponent().appendingPathComponent(cleanId, isDirectory: true),
-            logs: siblingLogs,
-            downloads: downloads,
-            isRooted: isRooted
-        )
+        func beside(_ directory: URL, nested: Bool = false) -> URL {
+            let parent = directory.deletingLastPathComponent()
+            if nested && !isRooted {
+                return parent.deletingLastPathComponent()
+                    .appendingPathComponent(cleanId, isDirectory: true)
+                    .appendingPathComponent(directory.lastPathComponent, isDirectory: true)
+            }
+            return parent.appendingPathComponent(cleanId, isDirectory: true)
+        }
+        var dirs = AppDirs(id: cleanId, home: home, config: beside(config), data: beside(data),
+            cache: beside(cache, nested: convention == .windows), state: beside(state),
+            logs: beside(logs, nested: convention == .xdg || convention == .windows || convention == .browser), downloads: downloadsDirectory, isRooted: isRooted)
+        dirs.convention = convention
+        return dirs
     }
 }
 
-public enum PrefsError: Error, Sendable {
+public enum PrefsError: Error, Sendable, Equatable {
     case serialize(String)
+    case quotaExceeded(String)
+    case storageBlocked(String)
     case io(String)
 }
 
 /// Atomic JSON-backed key-value preferences store (`rune::prefs::Prefs`).
 public final class Prefs: @unchecked Sendable {
     private let lock = NSLock()
+    // Serialize writers through the backend so an earlier snapshot cannot
+    // land after a later one. Reading a key never waits for filesystem I/O.
+    private let writers = NSRecursiveLock()
     private var values: [String: Data] = [:]
     public let path: URL?
     private let keyedStore: KeyedStringStore?
 
-    public var isPersistent: Bool { path != nil || keyedStore != nil }
+    private var blocked = false
+    private var saved = true
+
+    /// A blocked storage backend can recover after a successful reload or write.
+    public var isPersistent: Bool { lock.withLock { (path != nil || keyedStore != nil) && !blocked } }
+    public var lastSaveOK: Bool { lock.withLock { saved } }
+    public var lastSaveOk: Bool { lastSaveOK }
 
     /// Key used by `StringStore`-backed `Prefs` (`rune.prefs.<sanitized app id>`).
     public static func storeKey(forAppId appId: String) -> String {
@@ -4163,7 +4517,7 @@ public final class Prefs: @unchecked Sendable {
     }
 
     public static func open(appId: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> Prefs {
-        #if os(WASI)
+        #if os(WASI) && RUNE_BROWSER_TEXT
         if let storage = LocalStorage.available() {
             return inStore(storage, appId: appId)
         }
@@ -4178,13 +4532,19 @@ public final class Prefs: @unchecked Sendable {
     public static func inStore(_ store: any StringStore, appId: String) -> Prefs {
         let keyed = KeyedStringStore(store: store, appId: appId)
         let prefs = Prefs(path: nil, keyedStore: keyed)
-        prefs.values = keyed.load()
+        do { prefs.values = try keyed.load() }
+        catch {
+            if case .storageBlocked = PrefsError.ioError(error) {
+                prefs.blocked = true
+                prefs.saved = false
+            }
+        }
         return prefs
     }
 
     public static func at(_ url: URL) -> Prefs {
         let prefs = Prefs(path: url, keyedStore: nil)
-        prefs.loadFromDisk()
+        prefs.values = (try? PrefsPersistence.load(url)) ?? [:]
         return prefs
     }
 
@@ -4197,19 +4557,25 @@ public final class Prefs: @unchecked Sendable {
         self.keyedStore = keyedStore
     }
 
-    private func loadFromDisk() {
-        guard let path, FileManager.default.fileExists(atPath: path.path) else { return }
-        guard let raw = try? Data(contentsOf: path),
-              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
-            let bad = path.appendingPathExtension("bad")
-            try? FileManager.default.removeItem(at: bad)
-            try? FileManager.default.moveItem(at: path, to: bad)
-            return
-        }
-        for (k, v) in obj {
-            if let encoded = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed]) {
-                values[k] = encoded
+    /// Re-read the backing store. Failed reads leave this session's values intact.
+    @discardableResult
+    public func reload() -> Bool {
+        writers.lock()
+        defer { writers.unlock() }
+        do {
+            let current: [String: Data]
+            if let keyedStore { current = try keyedStore.load() }
+            else if let path { current = try PrefsPersistence.load(path) }
+            else { return false }
+            return lock.withLock {
+                blocked = false
+                let changed = current != values
+                values = current
+                return changed
             }
+        } catch {
+            if case .storageBlocked = PrefsError.ioError(error) { lock.withLock { blocked = true } }
+            return false
         }
     }
 
@@ -4224,26 +4590,48 @@ public final class Prefs: @unchecked Sendable {
     public func set<T: Encodable>(_ key: String, value: T) throws {
         let encoded: Data
         do {
-            encoded = try JSONEncoder().encode(value)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoded = try encoder.encode(value)
         } catch {
+            lock.withLock { saved = false }
             throw PrefsError.serialize(error.localizedDescription)
         }
-        lock.lock()
-        values[key] = encoded
-        let snapshot = values
-        lock.unlock()
-        try persist(snapshot)
+        try mutate(.set(key, encoded))
     }
 
-    public func remove(_ key: String) throws {
-        lock.lock()
-        guard values.removeValue(forKey: key) != nil else {
-            lock.unlock()
-            return
+    public func remove(_ key: String) throws { try mutate(.remove(key)) }
+    public func clear() throws { try mutate(.clear) }
+
+    private func mutate(_ mutation: PrefsMutation) throws {
+        writers.lock()
+        defer { writers.unlock() }
+        do {
+            let next: [String: Data]?
+            if let keyedStore {
+                next = try keyedStore.mutate(mutation)
+            } else if let path {
+                next = try PrefsPersistence.mutate(path, mutation, empty: lock.withLock { values.isEmpty })
+            } else {
+                next = nil
+            }
+            lock.withLock {
+                if let next { values = next }
+                else { mutation.apply(to: &values) }
+                blocked = false
+                saved = true
+            }
+        } catch {
+            let reason = PrefsError.ioError(error)
+            lock.withLock {
+                // A failed write still applies the caller's change to this
+                // session. Never publish an uncommitted snapshot from a peer.
+                mutation.apply(to: &values)
+                saved = false
+                if case .storageBlocked = reason { blocked = true }
+            }
+            throw reason
         }
-        let snapshot = values
-        lock.unlock()
-        try persist(snapshot)
     }
 
     public func contains(_ key: String) -> Bool {
@@ -4285,7 +4673,7 @@ public final class Prefs: @unchecked Sendable {
         return attempt()
     }
 
-    private static func renameReplace(from tmp: URL, to path: URL) throws {
+    internal static func renameReplace(from tmp: URL, to path: URL) throws {
         #if os(Windows)
         // On Windows, renaming over an existing file fails transiently with ERROR_ACCESS_DENIED
         // while a concurrent rename's replaced target is delete-pending or another reader holds
@@ -4306,36 +4694,6 @@ public final class Prefs: @unchecked Sendable {
         #endif
     }
 
-    private func persist(_ snapshot: [String: Data]) throws {
-        if let keyedStore {
-            try keyedStore.save(snapshot)
-            return
-        }
-        #if os(WASI)
-        guard path == nil else { throw PrefsError.io("prefs files are unsupported on web") }
-        #else
-        guard let path else { return }
-        let dir = path.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            var dict: [String: Any] = [:]
-            for (k, d) in snapshot {
-                dict[k] = try JSONSerialization.jsonObject(with: d, options: [.fragmentsAllowed])
-            }
-            let out = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
-            let tmp = dir.appendingPathComponent(".prefs.\(UUID().uuidString).tmp")
-            do {
-                try out.write(to: tmp, options: .runeOutput)
-                try Self.renameReplace(from: tmp, to: path)
-            } catch {
-                try? FileManager.default.removeItem(at: tmp)
-                throw error
-            }
-        } catch {
-            throw PrefsError.io(error.localizedDescription)
-        }
-        #endif
-    }
 }
 
 public enum QuitHooks: Sendable, Equatable {
@@ -4493,21 +4851,12 @@ public enum RuneTask {
 
     @discardableResult
     public static func spawn(name: String, work: @escaping @Sendable () -> Void) -> Task<Void, Never> {
-        Task.detached(priority: .userInitiated) {
-            work()
-        }
+        PooledTaskCompletion.start(name: name, work: work)
     }
 
     @discardableResult
     public static func spawnAfter(name: String, delaySeconds: Double, work: @escaping @Sendable () -> Void) -> Task<Void, Never> {
-        Task.detached(priority: .userInitiated) {
-            if delaySeconds > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            }
-            if !Task.isCancelled {
-                work()
-            }
-        }
+        PooledTaskCompletion.start(name: name, delay: delaySeconds < 0 ? 0 : delaySeconds, work: work)
     }
 
     private final class IdleWatcher: @unchecked Sendable {
@@ -4566,9 +4915,18 @@ public enum RuneTask {
             let watcher = IdleWatcher()
             defer { watcher.stop() }
             for await msg in stream {
-                if Task.isCancelled || !each(msg) {
-                    break
+                if Task.isCancelled { break }
+                #if os(WASI)
+                let continuing = await withCheckedContinuation { reply in
+                    WebTaskPool.shared.serve {
+                        reply.resume(returning: each(msg))
+                        return .done
+                    }
                 }
+                #else
+                let continuing = each(msg)
+                #endif
+                if !continuing { break }
                 watcher.didWork()
             }
         }
@@ -4576,8 +4934,14 @@ public enum RuneTask {
 
     /// Suspends the current task for `seconds` (`task::sleep`).
     public static func sleep(seconds: Double) async {
-        guard seconds > 0 else { return }
-        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        guard seconds > 0, seconds.isFinite else { return }
+        var remaining = seconds
+        while remaining > 0 && !Task.isCancelled {
+            // Bound conversions and browser timer delays for long sleeps.
+            let chunk = min(remaining, 86_400)
+            try? await Task.sleep(nanoseconds: UInt64(chunk * 1_000_000_000))
+            remaining -= chunk
+        }
     }
 }
 
@@ -4625,13 +4989,7 @@ public struct TaskbarState: Sendable, Equatable {
     #if os(macOS)
     @MainActor
     public static func applyDockBadge(totalCount: UInt32) {
-        if totalCount == 0 {
-            NSApp.dockTile.badgeLabel = nil
-        } else if totalCount > 9 {
-            NSApp.dockTile.badgeLabel = "9+"
-        } else {
-            NSApp.dockTile.badgeLabel = "\(totalCount)"
-        }
+        NSApp?.dockTile.badgeLabel = DockBadgeState.label(for: totalCount)
     }
     #endif
 }
@@ -4645,6 +5003,24 @@ public struct JumpItem: Sendable, Equatable, Hashable {
         self.title = title
         self.argument = argument
         self.description = description
+    }
+
+    public func description(_ value: String) -> Self {
+        var copy = self
+        copy.description = value
+        return copy
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        TextUTF8Key.equalBytes(lhs.title, rhs.title) &&
+        TextUTF8Key.equalBytes(lhs.argument, rhs.argument) &&
+        TextUTF8Key.equalBytes(lhs.description, rhs.description)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(TextUTF8Key(title))
+        hasher.combine(TextUTF8Key(argument))
+        hasher.combine(TextUTF8Key(description))
     }
 }
 
@@ -4676,16 +5052,18 @@ public struct JumpList: Sendable, Equatable, Hashable {
 
     public static func == (lhs: JumpList, rhs: JumpList) -> Bool {
         lhs.tasks == rhs.tasks &&
-        lhs.lead == rhs.lead &&
+        lhs.lead.map(TextUTF8Key.init) == rhs.lead.map(TextUTF8Key.init) &&
         lhs.categories.count == rhs.categories.count &&
-        zip(lhs.categories, rhs.categories).allSatisfy { $0.name == $1.name && $0.items == $1.items }
+        zip(lhs.categories, rhs.categories).allSatisfy {
+            TextUTF8Key.equalBytes($0.name, $1.name) && $0.items == $1.items
+        }
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(tasks)
-        hasher.combine(lead)
+        hasher.combine(lead.map(TextUTF8Key.init))
         for cat in categories {
-            hasher.combine(cat.name)
+            hasher.combine(TextUTF8Key(cat.name))
             hasher.combine(cat.items)
         }
     }
@@ -4725,7 +5103,7 @@ extension Tx {
         enqueuePlaygroundRequest(.toggle)
     }
 
-    /// Closes the playground while keeping the active scene's edits (`Tx::keep_playground`).
+    /// Copies the active scene's edits back into the app, leaving it open (`Tx::keep_playground`).
     public mutating func keepPlayground() {
         enqueuePlaygroundRequest(.keep)
     }
@@ -4737,7 +5115,7 @@ extension Tx {
 
     /// Fires a Playground trigger by key on the open story (`Tx::playground_trigger`).
     public mutating func playgroundTrigger(_ key: Character) {
-        let lower = Character(key.lowercased())
+        let lower = playgroundLetter(key)
         enqueuePlaygroundRequest(lower == "r" ? .replay : .trigger(lower))
     }
 
@@ -4748,6 +5126,7 @@ extension Tx {
     }
     /// Copies a rich clipboard payload (text, HTML, RTF, image, files, concealed).
     public mutating func copyRich(_ payload: RichClipboardPayload) {
+        supersedeCopy()
         clipboardWrite = payload.content
         runtimeActions["richClipboardWrite"] = payload
         runtimeActions[txSecretCopyKey] = nil
@@ -4760,10 +5139,22 @@ extension Tx {
 
     /// Requests opening an `http:`, `https:`, or `mailto:` URL.
     public mutating func openUrl(_ url: String, sameTab: Bool = false) throws {
+        try enqueueURL(url, sameTab: sameTab, redactLogs: false)
+    }
+
+    /// Open a sensitive link, omitting even its host from diagnostics.
+    public mutating func openUrlRedacted(_ url: String, sameTab: Bool = false) throws {
+        try enqueueURL(url, sameTab: sameTab, redactLogs: true)
+    }
+
+    public mutating func openUrlSameTabRedacted(_ url: String) throws {
+        try openUrlRedacted(url, sameTab: true)
+    }
+
+    private mutating func enqueueURL(_ url: String, sameTab: Bool, redactLogs: Bool) throws {
         let normalized = sameTab ? try UrlOpener.checkSameTab(url) : try UrlOpener.validate(url)
-        var list = (runtimeActions["openUrlRequests"] as? [OpenUrlRequest]) ?? []
-        list.append(OpenUrlRequest(url: normalized, sameTab: sameTab))
-        runtimeActions["openUrlRequests"] = list
+        let request = OpenUrlRequest(url: normalized, sameTab: sameTab, redactLogs: redactLogs)
+        openUrlThenRequests.append(TxOpenUrlThenRequest(link: request))
     }
 
     /// Requests opening a URL in the same tab on web (allows relative paths on web; rejects on native).
@@ -4849,18 +5240,10 @@ extension Tx {
         options: FileDialogOptions,
         _ onAnswer: @escaping (inout State, FileDialogResult, inout Tx) -> Void
     ) {
-        let req = ErasedFileDialogRequest(
-            kind: kind,
-            options: options,
-            onAnswer: { anyState, result, tx in
-                guard var typed = anyState as? State else { return }
-                onAnswer(&typed, result, &tx)
-                anyState = typed
-            }
-        )
-        var list = (runtimeActions["erasedActions"] as? [ErasedRuntimeAction]) ?? []
-        list.append(.fileDialog(req))
-        runtimeActions["erasedActions"] = list
+        enqueuePicker(kind: kind, options: options, multiple: kind == .open && options.allowsMultipleSelection) {
+            (state: inout State, result: RuntimeFileDialogResult, tx: inout Tx) in
+            onAnswer(&state, result.map { $0.urls?.first }, &tx)
+        }
     }
 
     /// Cursor position inside the element during `onDropFiles`, `onDropMove`, or `onDropRejected`
@@ -4917,6 +5300,23 @@ public enum OverlayPlacement: Sendable, Equatable {
     /// (`OverlayPlacement::AtPointer`, `68ec9b5e6`).
     case atPointer(offset: Vec2)
 
+    /// Move with the pointer without repainting a static overlay. Leaving
+    /// the selected display clamps to its edge unless display migration
+    /// is also enabled. Wayland and web place once, like atPointer.
+    case followPointer(offset: Vec2)
+
+    public var isFollowPointer: Bool {
+        if case .followPointer = self { return true }
+        return false
+    }
+
+    public var pointerOffset: Vec2? {
+        switch self {
+        case .atPointer(let offset), .followPointer(let offset): offset
+        default: nil
+        }
+    }
+
     public static func edge(
         _ edge: ScreenEdge,
         margin: Float,
@@ -4936,9 +5336,11 @@ public enum WindowSizeSpec: Sendable, Equatable {
         let s = (scale > 0 && scale.isFinite) ? scale : 1.0
         switch self {
         case let .logical(w, h):
-            let pw = UInt32(max(0.0, (w * s).rounded()))
-            let ph = UInt32(max(0.0, (h * s).rounded()))
-            return (pw, ph)
+            func pixels(_ value: Double) -> UInt32 {
+                guard value > 0 else { return 0 }
+                return UInt32(min(Double(UInt32.max), (value * s).rounded()))
+            }
+            return (pixels(w), pixels(h))
         case let .physical(w, h):
             return (w, h)
         }
@@ -5085,7 +5487,10 @@ public enum WindowPlacementPolicy {
             visible: visible,
             anchor: .topLeft
         )
-        return (Int32(rect[0].rounded()), Int32(rect[1].rounded()))
+        func position(_ value: Float) -> Int32 {
+            Int32(max(Double(Int32.min), min(Double(Int32.max), Double(value).rounded())))
+        }
+        return (position(rect[0]), position(rect[1]))
     }
 }
 
@@ -5123,8 +5528,13 @@ public struct OverlayOptions: Sendable, Equatable {
     public var placement: OverlayPlacement { didSet { legacyPlacement = placement } }
     public var legacyPlacement: OverlayPlacement?
     public var display: DisplayTarget
+    /// Migrate a panel using `.underPointer` when the pointer crosses displays.
+    /// Use `.followPointer(offset:)` for continuous tracking within a display.
     public var followPointer: Bool
     public var xwaylandInput = false
+    public var inhibitIdle = false
+    public var inhibitShortcuts = false
+    public var releaseKeysOnStall = true
     public var level: OverlayLevel
     public var excludeFromCapture: Bool
     public var keyPolicy: OverlayKeyPolicy
@@ -5145,11 +5555,14 @@ public struct OverlayOptions: Sendable, Equatable {
     public var fontSmoothing: FontSmoothing? = nil
     public var wheelGlide: Bool? = nil
     public var wheelCurve: WheelCurve? = nil
+    public var trackpadMomentum: Bool? = nil
     public var wheelLine: Float? = nil
     public var macosColorSpace: MacColorSpace = .srgb
     public var windowBackdrop: WindowBackdrop = .none
     public var frameLatency: UInt32? = nil
     public var wideColor: Bool = false
+    public var wideColorBlend: WideColorBlend = .linear
+    public var wideColorDepth: WideColorDepth = .float16
     public var vsync: Bool = true
     public var keyboardDispatch: KeyboardDispatch = .default
     public var pointerDispatch: PointerDispatch = .default
@@ -5160,6 +5573,9 @@ public struct OverlayOptions: Sendable, Equatable {
     public var waylandLayer = WaylandLayerConfig()
     /// Outside-press catcher namespace from `ConfiguredOverlay.outside` (`1c21eea40`).
     public var outsideNamespace: String? = nil
+    public var outsideAllOutputs = false
+    public var outsideLayer: WaylandLayer?
+    public var outsideHoleFrame: OutsideHoleFrame = .catcher
     /// Latest `OverlayHandle.setOutside` area, retained across hide/show (`1c21eea40`).
     public var outsideArea: OutsideArea? = nil
 
@@ -5194,6 +5610,9 @@ public struct OverlayOptions: Sendable, Equatable {
         display: DisplayTarget = .primary,
         followPointer: Bool = false,
         xwaylandInput: Bool = false,
+        inhibitIdle: Bool = false,
+        inhibitShortcuts: Bool = false,
+        releaseKeysOnStall: Bool = true,
         level: OverlayLevel = .status,
         excludeFromCapture: Bool = false,
         keyPolicy: OverlayKeyPolicy = .nonActivating,
@@ -5214,6 +5633,9 @@ public struct OverlayOptions: Sendable, Equatable {
         self.display = display
         self.followPointer = followPointer
         self.xwaylandInput = xwaylandInput
+        self.inhibitIdle = inhibitIdle
+        self.inhibitShortcuts = inhibitShortcuts
+        self.releaseKeysOnStall = releaseKeysOnStall
         self.level = level
         self.excludeFromCapture = excludeFromCapture
         self.keyPolicy = keyPolicy
@@ -5244,7 +5666,21 @@ public struct OverlayOptions: Sendable, Equatable {
 }
 
 public struct OverlaySpec<State> {
+    var pointerEdgePolicy: PointerEdgePolicy = .clamp
+    var suspendForFileDialog = false
     public var name: String
+    public internal(set) var prewarmShaderSpecs: [ShaderSpec]?
+    var sceneRegistry = SceneRegistry<State>()
+    /// Swift dictionary view of the named presets. Use `scene(_:_:)` and
+    /// `sceneOrder` for names with distinct but canonically equivalent UTF-8.
+    public var scenes: [String: (inout State, inout Tx) -> Void] {
+        get { sceneRegistry.dictionary }
+        set { sceneRegistry.dictionary = newValue }
+    }
+    public var sceneOrder: [String] {
+        get { sceneRegistry.order }
+        set { sceneRegistry.order = newValue }
+    }
     public var size: Vec2
     public var edge: ScreenEdge
     public var margin: Float
@@ -5289,20 +5725,75 @@ public struct OverlaySpec<State> {
         return copy
     }
 
+    public func onClockChange(_ handler: @escaping (inout State, ClockChangeKind, inout Tx) -> Void) -> ConfiguredOverlay<State> {
+        ConfiguredOverlay(spec: self).onClockChange(handler)
+    }
+
+    public func trackpadMomentum(_ on: Bool) -> ConfiguredOverlay<State> {
+        ConfiguredOverlay(spec: self).trackpadMomentum(on)
+    }
+
+    /// Convert logical window points to view coordinates for pointer, wheel,
+    /// and touch input. Return nil outside the presented surface. The map
+    /// replaces the normal zoom conversion for positions, not wheel deltas.
+    public func mapPointer(_ transform: @escaping PointerMap<State>) -> ConfiguredOverlay<State> {
+        ConfiguredOverlay(spec: self).mapPointer(transform)
+    }
+
     public func configured(_ options: OverlayOptions) -> ConfiguredOverlay<State> {
         var copy = options
         if interactive { copy.interactive = true }
         return ConfiguredOverlay(spec: self, options: copy)
+    }
+
+    public func scene(_ name: String, _ apply: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.sceneRegistry.register(name, apply)
+        return copy
+    }
+
+    public func scene(_ name: String, _ apply: @escaping (inout State) -> Void) -> Self {
+        scene(name) { state, _ in apply(&state) }
+    }
+
+    public func scenes(_ choices: [(String, (inout State) -> Void)]) -> Self {
+        choices.reduce(self) { $0.scene($1.0, $1.1) }
     }
 }
 
 /// Builder wrapper preserving source compatibility on `OverlaySpec` (`overlay/options.rs`).
 public struct ConfiguredOverlay<State> {
     public var spec: OverlaySpec<State>
+    internal var turnHooks: WindowTurnHooks<State>?
+    public func scene(_ name: String, _ apply: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.spec = spec.scene(name, apply)
+        return copy
+    }
+
+    public func scene(_ name: String, _ apply: @escaping (inout State) -> Void) -> Self {
+        scene(name) { state, _ in apply(&state) }
+    }
+
+    public func scenes(_ choices: [(String, (inout State) -> Void)]) -> Self {
+        var copy = self
+        copy.spec = spec.scenes(choices)
+        return copy
+    }
+
     public var options: OverlayOptions
     public var onKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onFocus: ((inout State, Bool, inout Tx) -> Void)?
     public var onAvailability: ((inout State, OverlayAvailability, inout Tx) -> Void)?
+    public var onClockChange: ((inout State, ClockChangeKind, inout Tx) -> Void)?
+    public var pointerMap: PointerMap<State>?
+    internal var menuFallbackOverride: Bool?
+    internal var inheritedResources: OverlayResources?
+    internal var initialKeymap: Keymap?
+    public var inWindowPopupMenusEnabled: Bool {
+        get { menuFallbackOverride ?? false }
+        set { menuFallbackOverride = newValue }
+    }
     public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)?
     public var onFieldMenu: ((inout State, FieldMenuRequest, inout Tx) -> Void)?
     public var onMaterials: (([MaterialDraw], Float) -> Void)?
@@ -5322,12 +5813,27 @@ public struct ConfiguredOverlay<State> {
         self.options = resolved
     }
 
+    /// Convert logical window points to view coordinates for pointer, wheel,
+    /// and touch input. Return nil outside the presented surface. The map
+    /// replaces the normal zoom conversion for positions, not wheel deltas.
+    public func mapPointer(_ transform: @escaping PointerMap<State>) -> Self {
+        var copy = self
+        copy.pointerMap = transform
+        return copy
+    }
+
     public func onKey(_ handler: @escaping (inout State, KeyEvent, inout Tx) -> Bool) -> Self {
         var copy = self; copy.onKey = handler; return copy
     }
 
     public func onFocus(_ handler: @escaping (inout State, Bool, inout Tx) -> Void) -> Self {
         var copy = self; copy.onFocus = handler; return copy
+    }
+
+    public func onClockChange(_ handler: @escaping (inout State, ClockChangeKind, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.onClockChange = handler
+        return copy
     }
 
     public func onAvailability(_ handler: @escaping (inout State, OverlayAvailability, inout Tx) -> Void) -> Self {
@@ -5388,12 +5894,23 @@ public struct ConfiguredOverlay<State> {
         var copy = self; copy.options.wideColor = enabled; return copy
     }
 
+    public func wideColorBlend(_ blend: WideColorBlend) -> Self {
+        var copy = self; copy.options.wideColorBlend = blend; return copy
+    }
+
     public func vsync(_ enabled: Bool) -> Self {
         var copy = self; copy.options.vsync = enabled; return copy
     }
 
     public func fontSmoothing(_ mode: FontSmoothing) -> Self {
         var copy = self; copy.options.fontSmoothing = mode; return copy
+    }
+
+    /// Override the parent app's trackpad policy for this overlay.
+    public func trackpadMomentum(_ on: Bool) -> Self {
+        var copy = self
+        copy.options.trackpadMomentum = on
+        return copy
     }
 
     public func wheelGlide(_ on: Bool) -> Self {
@@ -5440,7 +5957,8 @@ public struct ConfiguredOverlay<State> {
 
     public func revealFps(_ fps: Float) -> Self {
         var copy = self
-        copy.options.revealFps = (fps.isFinite && fps > 0) ? max(1.0, fps) : nil
+        let rate = normalizeFpsCap(fps)
+        copy.options.revealFps = rate > 0 ? rate : nil
         return copy
     }
 
@@ -5482,17 +6000,152 @@ public struct ConfiguredOverlay<State> {
 /// A floating overlay with its own runtime and a native presentation surface on desktop platforms.
 public final class OverlayHandle<State>: @unchecked Sendable {
     private let lock = NSRecursiveLock()
-    public let name: String
+    let fileDialogs = OverlayFileDialogs()
+    private var headless: HeadlessOverlayState<State>?
+    private var clockRegistration: NativeOverlayClock.Registration?
+    private let gpuLoss = TerminalLoss(policy: .recover)
+    private weak var attachedGpu: GpuDeviceTracker?
+    private var gpuRegistration: GpuLossRegistration?
+    private var inCanvas = false
+    private var canvasAnnounced = false
+    private var canvasKeyRequest: OverlayKeyRequest?
+    private var canvasReposition = true
+    // Size and cursor-edge updates re-place on the same output. Explicit
+    // targeting and a fresh show can choose an entirely different output.
+    private var retargetDisplay = true
+    private var requestedPointerEdge: PointerEdgePolicy?
+    private var appliedPointerEdge: PointerEdgePolicy = .clamp
+    public private(set) var name = ""
     public private(set) var isVisible: Bool = false
-    public private(set) var size: Vec2
-    public private(set) var options: OverlayOptions
-    public private(set) var placementSpec: OverlayGeometry.Placement
+    public private(set) var size = Vec2(1, 1)
+    public private(set) var options = OverlayOptions()
+    internal private(set) var waylandSurface: WaylandSurface = .layer
+    private var unavailableLockRole = false
+    public private(set) var placementSpec = OverlayGeometry.Placement(size: Vec2(1, 1))
+    private var nativeSizing: NativeOverlaySizing?
+    private var didPollForFrame = false
     public private(set) var availability: OverlayAvailability = .pending
     public private(set) var failure: String? = nil
     public private(set) var surfaceDescription: String? = nil
     public private(set) var surfaceStats: OverlaySurfaceSnapshot = OverlaySurfaceSnapshot()
     public private(set) var overlayPresence: OverlayPresence = .initial
-    public private(set) var releasePolicy: OverlayGpuRelease
+    private var layerConfigure = OverlayLayerConfigure.idle
+
+    var configuringLayer: Bool { lock.withLock { layerConfigure.pending } }
+
+    @discardableResult
+    func stepLayerConfigure(_ event: OverlayLayerConfigure.Event) -> OverlayLayerConfigure.Effect? {
+        lock.withLock {
+            guard !isClosed && !gpuLoss.isFailed else { return nil }
+            if case .start = event, !overlayPresence.isShown { return nil }
+            let effect = layerConfigure.step(event)
+            isFrameless = layerConfigure.pending || overlayPresence.isFrameless
+            return effect
+        }
+    }
+    private var overlayRest = WindowRestMachine()
+    private var hiddenPace = HiddenPace()
+
+    /// Owned overlays share the application's failure reason. Their device
+    /// registrations and wakes are local to each surface and may be removed
+    /// without muting a sibling or the main window.
+    var gpuLossLatch: GpuLossLatch? { gpuLoss.latch }
+
+    func attachOverlayGpu(_ gpu: GpuDeviceTracker?) {
+        gpu?.installSurfaceErrorPolicy()
+        lock.withLock {
+            // A layered CPU presenter and a released weak tracker both
+            // compare equal to nil but can still have a published tier.
+            if gpu == nil { started?.setRenderTier(nil) }
+            guard gpu == nil || gpu !== attachedGpu else { return }
+            // Completions belong to this device only, even under a recovering
+            // policy where no terminal latch has been installed.
+            started?.resetShaderStatuses()
+            gpuRegistration?.cancel()
+            gpuRegistration = nil
+            attachedGpu = gpu
+            if !isClosed, let owner = gpuLoss.latch {
+                gpuRegistration = gpu?.attachTerminalLatch(owner)
+            }
+        }
+    }
+
+    func overlayTextureAcquired() {
+        if gpuLoss.isTerminal { gpuLoss.noteTextureAcquired() }
+    }
+
+    func overlayTextureReleased() {
+        if gpuLoss.isTerminal {
+            _ = gpuLoss.textureReleased()
+            _ = pollTerminalGpuLoss()
+        }
+    }
+
+    @discardableResult
+    func recordOverlayGpuFailure(_ kind: GpuFailureKind, _ reason: String) -> Bool {
+        guard gpuLoss.isTerminal else { return false }
+        return lock.withLock {
+            guard !isClosed else { return true }
+            gpuLoss.record(tracker: attachedGpu, kind: kind, reason: reason)
+            return pollTerminalGpuLoss()
+        }
+    }
+
+    @discardableResult
+    func pollTerminalGpuLoss() -> Bool {
+        guard gpuLoss.isTerminal else { return false }
+        return lock.withLock {
+            guard !isClosed, let runtime = started, gpuLoss.sample(tracker: attachedGpu) else { return false }
+            guard gpuLoss.lossNoticed(), !gpuLoss.enter() else { return true }
+            assert(!gpuLoss.hasLiveTexture)
+            gpuRegistration?.cancel()
+            gpuRegistration = nil
+            attachedGpu = nil
+            failure = gpuLoss.reason ?? "the GPU device was lost"
+            fileDialogs.watch = nil
+            _ = fileDialogs.suspension.step(.explicitHide)
+            isVisible = false
+            fileDialogs.cancel(on: runtime)
+            isFrameless = true
+            overlayPresence = .initial
+            layerConfigure = .idle
+            hiddenPace.reset()
+            wakeDeadline = nil
+            _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .cancel)
+            afterHiddenCallbacks.removeAll()
+            keyHold.step(.release)
+            injectedPointers.clear()
+            _ = pointerOwnership.step(.reset)
+            screenTransformStorage = nil
+            cachedWindowNumber = nil
+            cachedCapabilities = OverlayCapabilities()
+            surfaceDescription = nil
+            runtime.nativeMaterials = false
+            runtime.setLiveVisible(false)
+            runtime.discardPresentations()
+            runtime.cancelFrameCaptures(.deviceLost)
+            runtime.cancelPendingSubtreeCaptures("GPU device lost")
+            runtime.resetShaderStatuses()
+            runtime.setRenderTier(nil)
+            compositor?.releaseGpu()
+            _ = setAvailabilityLocked(.unavailable)
+            isDirty = false
+            isIdle = true
+            if !inCanvas {
+                #if os(macOS)
+                // Run after returning the acquired drawable to AppKit.
+                DispatchQueue.main.async { [weak self] in
+                    self?.macHost?.releasePanel()
+                    self?.macHost = nil
+                }
+                #elseif os(Linux) || os(Windows)
+                DesktopOverlayRegistry.shared.remove(desktopID)
+                #endif
+            }
+            return true
+        }
+    }
+    public private(set) var releasePolicy: OverlayGpuRelease = .keep
     public private(set) var isDirty: Bool = true
     public private(set) var isIdle: Bool = true
     public private(set) var isFrameless: Bool = true
@@ -5506,28 +6159,86 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private var screenTransformStorage: ((Int32, Int32), Float)? = nil
     private var activationTokenStorage: String? = nil
     private var injectedPointers = OverlayPointerQueue()
+    private var injectedScratch = [OverlayPointerInput]()
     private var pointerOwnership = OverlayPointerOwnership.idle
+    private var positionOwner: OverlayPositionOwner = .managed
+    #if os(Linux) || os(Windows)
+    private var desktopPollPace = OverlayPollPace()
+    private var desktopQuiet = OverlayQuiet<SettledWindowFrame>()
+    private weak var quietRenderer: PortableGLRenderer?
+    private var pendingQuietFrame: SettledWindowFrame?
+
+    /// Only a successfully submitted drawable can be the reference for a
+    /// later timer frame. In particular, discard a failed or parked swap.
+    private func forgetDesktopFrame() {
+        desktopQuiet.step(.forget)
+        quietRenderer = nil
+        pendingQuietFrame = nil
+    }
+    #endif
     private var afterHiddenPhase: OverlayAfterHiddenPhase = .idle
+    // A reply to a previous unmap cannot release a subsequently shown panel.
+    private var afterHiddenEpoch: UInt64 = 0
     private var afterHiddenCallbacks: [@Sendable () -> Void] = []
     private var cachedWindowNumber: UInt32? = nil
     private var cachedCapabilities = OverlayCapabilities()
 
-    public let runtime: Runtime<State>
-    private let compositor: AnyCompositor<State>?
-    private let pollHandler: ((inout State, Double, inout Tx) -> Bool)?
-    private let focusHandler: ((inout State, Bool, inout Tx) -> Void)?
-    private let availabilityHandler: ((inout State, OverlayAvailability, inout Tx) -> Void)?
-    private let materialsHandler: (([MaterialDraw], Float) -> Void)?
-    private let onCreatedHandler: ((OverlayCreated) -> Void)?
+    private var started: Runtime<State>?
+    private var queued: [(OverlayHandle<State>) -> Void]? = []
+    /// A deferred overlay receives its state on the first UI turn, after the
+    /// builder runs. Use this property before inspecting a new handle.
+    public var isConnected: Bool { lock.withLock { started != nil && !isClosed } }
+
+    /// Synchronous access for connected overlays. A new AppHandle.overlay
+    /// should use update or readStateIfReady until the UI turn starts it.
+    public var runtime: Runtime<State> {
+        guard let runtime = started else { preconditionFailure("The overlay has not started") }
+        return runtime
+    }
+
+    /// A callback can hold exclusive access to the model. During that
+    /// turn use the callback's state argument directly.
+    public func readStateIfReady<Result>(_ body: (State) -> Result) -> Result? {
+        lock.withLock {
+            guard let started, !isClosed, queued == nil else { return nil }
+            return started.withTurnRead(body)
+        }
+    }
+
+    /// Called with the recursive handle lock held. Detach this batch first
+    /// so a command that dispatches input gets its own, independent turn.
+    private func finishCommands() {
+        let commands = queued ?? []
+        queued = nil
+        for command in commands where !isClosed { command(self) }
+    }
+
+    /// This lock serializes startup and model turns with handle commands. Using
+    /// the handle as a parameter avoids a retained self-reference in the queue.
+    private func enqueueUntilReady(_ command: @escaping (OverlayHandle<State>) -> Void) -> Bool {
+        lock.withLock {
+            guard queued != nil else { return false }
+            if !isClosed { queued?.append(command) }
+            return true
+        }
+    }
+
+    private var compositor: AnyCompositor<State>?
+    private var pollHandler: ((inout State, Double, inout Tx) -> Bool)?
+    private var focusHandler: ((inout State, Bool, inout Tx) -> Void)?
+    private var availabilityHandler: ((inout State, OverlayAvailability, inout Tx) -> Void)?
+    private var materialsHandler: (([MaterialDraw], Float) -> Void)?
+    private var onCreatedHandler: ((OverlayCreated) -> Void)?
     private var didRunSetup: Bool = false
-    private let setupHandler: ((inout State, Waker) -> Void)?
-    private let outsidePressHandler: ((inout State, PointerButton, inout Tx) -> Void)?
+    private var setupHandler: ((inout State, Waker) -> Void)?
+    private var outsidePressHandler: ((inout State, PointerButton, inout Tx) -> Void)?
 
     #if os(Linux) || os(Windows)
-    private let desktopID = UUID()
-    deinit { DesktopOverlayRegistry.shared.remove(desktopID) }
+    let desktopID = UUID()
+    deinit { if !inCanvas && started != nil { DesktopOverlayRegistry.shared.remove(desktopID) } }
 
     private func sendDesktop(_ command: DesktopOverlayCommand) {
+        guard !inCanvas else { return }
         DesktopOverlayRegistry.shared.send(command, handle: self, id: desktopID)
     }
     #endif
@@ -5538,7 +6249,6 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private var macFrameRequested = false
     private let macClockOrigin = CACurrentMediaTime()
     private var macPollDeadline: Double?
-    private var didPollForFrame = false
     @MainActor private var macHost: RuneOverlayMacOSHost<State>?
     @MainActor private lazy var overlayPopupPresenter = MacOSPopupMenuPresenter()
     @MainActor private lazy var overlayDragOutCoordinator = MacOSDragOutCoordinator()
@@ -5548,12 +6258,50 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         self.init(configured: ConfiguredOverlay(spec: spec))
     }
 
-    public init(configured: ConfiguredOverlay<State>) {
+    public convenience init(configured: ConfiguredOverlay<State>) {
+        self.init(configured: configured, inCanvas: false)
+    }
+
+    internal init(pending: Void) {}
+
+    internal convenience init(configured: ConfiguredOverlay<State>, inCanvas: Bool, gpuLossLatch: GpuLossLatch? = nil) {
+        self.init(pending: ())
+        connect(configured, to: inCanvas ? .canvas : .desktop, gpuLossLatch: gpuLossLatch)
+    }
+
+    internal func connect(_ configured: ConfiguredOverlay<State>, to target: HostedOverlayTarget, gpuLossLatch: GpuLossLatch? = nil) {
+        lock.lock()
+        var connectionFailure: String?
+        defer {
+            lock.unlock()
+            if let connectionFailure { reportUnavailable(connectionFailure) }
+        }
+        guard started == nil, !isClosed else { return }
+        defer {
+            started?.overlayTurn = { [weak self] entering in
+                guard let self else { return }
+                lock.withLock {
+                    if entering { queued = [] }
+                    else { finishCommands() }
+                }
+            }
+            finishCommands()
+        }
+        inCanvas = target != .desktop
+        if target == .headlessPool { headless = HeadlessOverlayState(configured) }
         let spec = configured.spec
         let opts = configured.options
+        if fileDialogs.policy == nil { fileDialogs.policy = spec.suspendForFileDialog }
+        appliedPointerEdge = spec.pointerEdgePolicy
         self.name = spec.name
         self.size = Vec2(max(1, spec.size.x), max(1, spec.size.y))
         self.options = opts
+        self.waylandSurface = configured.waylandSurface
+        #if os(Linux)
+        unavailableLockRole = waylandSurface == .sessionLock && target == .canvas
+        #else
+        unavailableLockRole = waylandSurface == .sessionLock && target != .headlessPool
+        #endif
         self.placementSpec = OverlayGeometry.Placement(
             size: self.size,
             edge: spec.edge,
@@ -5579,7 +6327,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         let prefs = SystemPreferences.current()
         let dark = prefs.darkMode ?? true
         self.systemDark = dark
-        self.systemContrast = prefs.contrast != nil
+        self.systemContrast = SystemPreferences.increasedContrast()
 
         let initialState = spec.makeState()
         let onKey = configured.onKey
@@ -5594,32 +6342,110 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             },
             view: spec.view
         )
+        rt.turnHooks = configured.turnHooks
+        if target != .desktop { rt.setWindowKey(spec.name) }
         rt.recordEvents = false
         rt.nativeOverlay = true
+        #if os(macOS)
+        rt.takesDragOutAfterFrame = target == .desktop
+        #endif
+        if opts.legacyPlacement != .fullDisplay { rt.setOverlaySizing(opts.sizingConfig) }
+        rt.setTransparent(true)
+        configured.inheritedResources?.install(rt)
+        if let specs = spec.prewarmShaderSpecs { rt.sharedWindowSettings.prewarmShaders = specs }
+        if let keymap = configured.initialKeymap { rt.setKeymap(keymap) }
+        if target == .desktop { rt.useClipboard(.shared) }
+        if target == .headlessPool { rt.motionNeedsCause = true }
+        rt.onPopupMenu = configured.onPopupMenu
+        rt.setOnClockChange(configured.onClockChange)
+        rt.installPointerMap(configured.pointerMap)
+        rt.setConfiguredFieldMenu(configured.onFieldMenu)
+        rt.setInWindowPopupMenus(configured.inWindowPopupMenusEnabled)
         rt.nonactivatingOverlay = !opts.keyPolicy.takesKeys
         rt.modifierKeysEnabled = opts.modifierKeys
+        rt.setMediaKeys(opts.mediaKeys)
+        rt.setInputDispatch(keyboard: opts.keyboardDispatch, pointer: opts.pointerDispatch)
         rt.srgbBlend = opts.srgbBlend
+        rt.sharedWindowSettings.wideColorDepth = opts.wideColorDepth
+        rt.setMaxNativeMaterials(opts.maxNativeMaterials)
+        #if os(macOS)
+        rt.srgbBlend = WindowSurfaceFormat.metal(wideColor: opts.wideColor,
+            blend: opts.wideColorBlend, srgbBlend: opts.srgbBlend).effectiveSrgbBlend(opts.srgbBlend)
+        #endif
         if let smoothing = opts.fontSmoothing {
             rt.fontSmoothing = smoothing
         }
+        if let line = opts.wheelLine { rt.setWheelLine(line) }
         if let glide = opts.wheelGlide { rt.setWheelGlide(glide) }
         if let curve = opts.wheelCurve { rt.setWheelCurve(curve) }
+        rt.setRevealFps(opts.revealFps ?? 0)
+        rt.setTrackpadMomentum(opts.trackpadMomentum ?? (target == .desktop && TrackpadMomentum.nativeDefault))
         rt.clearColor = Color.transparent
         rt.setSystemContrast(prefs.contrast)
+        rt.setSystemIncreasedContrast(systemContrast)
+        rt.setSystemReducedTransparency(SystemPreferences.reducedTransparency())
+        rt.setSystemTextScale(SystemTextScale.current())
+        rt.setFullKeyboardAccess(prefs.fullKeyboardAccess)
+        rt.doubleClickInterval = prefs.doubleClickInterval
+        _ = rt.refreshSystemCaretBlink()
+        rt.setSystemAccent(prefs.accent)
+        rt.setSystemScrollBars(systemScrollBars.bars)
+        rt.setSystemScrollerOverlay(systemScrollBars.scrollerOverlay)
+        rt.setSystemScrollerJumps(systemScrollBars.jumpToClick)
         rt.setLiveVisible(false)
-        self.runtime = rt
+        self.started = rt
+        if target == .desktop {
+            _ = rt.syncOSHourCycle()
+            clockRegistration = NativeOverlayClock.register { [weak self] kind in
+                guard let self else { return }
+                lock.withLock {
+                    guard !isClosed, !pollTerminalGpuLoss(), let rt = started else { return }
+                    rt.notifyClockChange(kind)
+                    isDirty = true
+                    if isVisible { rt.waker.wake() }
+                }
+            }
+        }
+        if let gpuLossLatch {
+            gpuLoss.setLatch(gpuLossLatch)
+            rt.gpuLossPolicy = .terminal
+            gpuLoss.connectWake { [wake = rt.waker] _ in wake.wake() }
+        }
 
-        if let setupHandler {
+        if !inCanvas {
+            #if os(macOS)
+            rt.waker.setCallback { [weak self] in self?.enqueueMacWake(draw: true) }
+            #elseif os(Linux) || os(Windows)
+            rt.waker.setCallback { [weak self] in self?.sendDesktop(.wake) }
+            #endif
+            watchFileDialogsLocked()
+            #if os(macOS) || os(Windows) || os(Linux)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { attachOverlayInspectionIfNeeded() }
+            }
+            #endif
+        }
+        if let setupHandler, headless == nil {
             didRunSetup = true
-            var st = rt.state
-            setupHandler(&st, rt.waker)
-            rt.state = st
+            rt.runInitialSetup(setupHandler, then: nil, waker: rt.waker)
             rt.markNeedsCommit(settle: true)
         }
 
+        if pollTerminalGpuLoss() { return }
+        if unavailableLockRole {
+            failure = "Session lock overlays require Wayland"
+            connectionFailure = failure
+            setAvailabilityLocked(.unavailable)
+            return
+        }
+        if inCanvas {
+            if headless == nil { self.availability = .available }
+            self.surfaceDescription = target == .canvas ? "Web canvas overlay" : "Software headless overlay"
+            return
+        }
+
         #if os(macOS)
-        rt.waker.setCallback { [weak self] in self?.enqueueMacWake(draw: true) }
-        if opts.prewarm {
+        if opts.prewarm && releasePolicy == .keep {
             runOnMainActor {
                 let host = self.makeMacHostIfNeeded()
                 host.prewarm()
@@ -5631,8 +6457,13 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             }
         }
         #elseif os(Linux) || os(Windows)
-        rt.waker.setCallback { [weak self] in self?.sendDesktop(.wake) }
+        // A released overlay creates a backing window early only on X11.
+        // LinuxOverlayHost checks the active SDL backend before realization.
+        #if os(Linux)
         if opts.prewarm { sendDesktop(.prewarm) }
+        #else
+        if opts.prewarm && releasePolicy == .keep { sendDesktop(.prewarm) }
+        #endif
         #else
         lock.lock()
         self.availability = .available
@@ -5641,15 +6472,77 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         #endif
     }
 
+    #if os(macOS) || os(Linux) || os(Windows)
+    private var retainsHiddenFrame: Bool {
+        !inCanvas && !isClosed && !fileDialogs.suspended && options.prewarm &&
+            releasePolicy == .keep && !overlayPresence.isDrawing
+    }
+
+    /// Keep the retained view within one hidden refresh of the latest state.
+    /// A reveal still builds and submits its final frame before ordering in.
+    private func refreshRetainedOverlayLocked(at now: Double) {
+        guard retainsHiddenFrame else { hiddenPace.reset(); return }
+        let due = hiddenPace.takeDue(now)
+        let immediate = runtime.hiddenFrameUrgent
+        guard immediate || runtime.hasPendingHiddenWork else { return }
+        guard immediate || due || hiddenPace.changed(now) else { return }
+        let before = runtime.viewCommitCount
+        _ = runtime.frameSplit(catchUp: max(0, now - runtime.currentTime), dt: 0)
+        if before != runtime.viewCommitCount {
+            hiddenPace.rendered(now)
+            isDirty = true
+        }
+    }
+
+    #endif
+
+    #if os(Linux) || os(Windows)
+    /// A producer can wake an overlay before a window exists, or after its
+    /// surface has been released. Poll on the owning loop, outside a draw.
+    /// A cold view waits for reveal unless a pending handler needs its tree.
+    @MainActor
+    func serviceFramelessWake(at now: Double, woken: Bool) -> Double? {
+        lock.withLock {
+            guard !inCanvas, !isClosed, !gpuLoss.isFailed, !fileDialogs.suspended, let runtime = started,
+                  overlayPresence.isFrameless || layerConfigure.pending else { return nil }
+            let due = runtime.windowWakeDeadline(covered: true)
+            let poll = woken || (wakeDeadline ?? .infinity) <= now || (due ?? .infinity) <= now
+            if poll {
+                _ = runtime.pollAlone(at: now)
+                wakeDeadline = nil
+                _ = pollDesktopFrame(at: now)
+                _ = runtime.takeHoldFrame()
+            }
+            if runtime.hiddenFrameUrgent || runtime.dragEndsPending {
+                runtime.hiddenTimerFrame(at: now)
+            } else {
+                refreshRetainedOverlayLocked(at: now)
+            }
+            drainPanelRequestsLocked()
+            if runtime.hasPendingHiddenWork { isDirty = true }
+            let next = min(hiddenPace.deadline ?? .infinity, wakeDeadline ?? .infinity,
+                           runtime.windowWakeDeadline(covered: true) ?? .infinity)
+            return next.isFinite ? next : nil
+        }
+    }
+    #endif
+
     #if os(macOS)
     private func enqueueMacWake(draw: Bool) {
+        if gpuLoss.isFailed {
+            DispatchQueue.main.async { [weak self] in _ = self?.pollTerminalGpuLoss() }
+            return
+        }
+        guard !inCanvas else { return }
         let shouldPost = lock.withLock {
             if draw, pollHandler != nil, !overlayPresence.isDrawing || overlayPresence.isOccluded {
                 // A setup waker may carry new state to a hidden or covered panel.
                 let now = CACurrentMediaTime() - macClockOrigin
                 macPollDeadline = min(macPollDeadline ?? .infinity, now)
             }
-            guard overlayPresence.isDrawing || macPollDeadline != nil else { return false }
+            guard overlayPresence.isDrawing || macPollDeadline != nil || fileDialogs.needsService ||
+                runtime.fileDialog != nil || runtime.hasOpenFilesDialog() ||
+                (retainsHiddenFrame && (runtime.hasPendingHiddenWork || runtime.hiddenFrameUrgent)) else { return false }
             macFrameRequested = macFrameRequested || draw
             if macWakeQueued { return false }
             macWakeQueued = true
@@ -5658,11 +6551,17 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         guard shouldPost else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.serviceOverlayFileDialogs(at: CACurrentMediaTime() - self.macClockOrigin)
             let needsFrame = self.lock.withLock {
                 self.macWakeQueued = false
                 defer { self.macFrameRequested = false }
+                if self.retainsHiddenFrame {
+                    self.refreshRetainedOverlayLocked(at: CACurrentMediaTime() - self.macClockOrigin)
+                }
                 return self.macFrameRequested
             }
+            guard self.lock.withLock({ !self.isClosed && !self.fileDialogs.suspended }) else { return }
+            _ = self.drainShownPointers(at: CACurrentMediaTime() - self.macClockOrigin)
             let host = self.makeMacHostIfNeeded()
             if host.presence.isOrdered && (needsFrame || host.shouldKeepDrawing?() == true) { host.requestFrame() }
             else { host.scheduleNextFrame() }
@@ -5686,6 +6585,8 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             releaseWhenHidden: release
         )
         host.clockOrigin = macClockOrigin
+        host.sizingOwner = self
+        host.frameHoldDelay = { [weak self] in self?.overlayHoldDelay() }
         host.onCreated = { [weak self] created in
             guard let self else { return }
             self.lock.lock()
@@ -5706,40 +6607,25 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         host.onFadeCompleted = { [weak self] _, ordered in
             guard let self, !ordered else { return }
             self.overlayPopupPresenter.cancel()
-            self.lock.lock()
-            self.runtime.cancelPopups()
-            self.lock.unlock()
-            self.lock.lock()
-            let now: Double
-            if let fadeEnd = self.overlayPresence.fadeEnd {
-                now = max(Date().timeIntervalSinceReferenceDate, fadeEnd)
-            } else {
-                now = Date().timeIntervalSinceReferenceDate
+            let now = self.lock.withLock {
+                self.runtime.cancelPopups()
+                return max(Date().timeIntervalSinceReferenceDate, self.overlayPresence.fadeEnd ?? 0)
             }
-            let effects = self.overlayPresence.step(.due(now: now), release: self.releasePolicy)
-            self.isVisible = false
-            if !self.overlayPresence.isDrawing {
-                self.isFrameless = true
-                self.isIdle = true
-                self.isDirty = false
-                self.wakeDeadline = self.overlayPresence.deadline
-            }
-            self.lock.unlock()
-            if effects.contains(.releaseGpu) {
-                self.macHost?.releasePanel()
-                self.releaseHiddenMasksIfDue()
-            }
+            self.advanceDue(at: now)
         }
         host.onFailure = { [weak self] msg in
             guard let self else { return }
+            let kind: GpuFailureKind = msg.hasPrefix("overlay MetalRenderer init failed") ? .initFailed : .surfaceFailed
+            guard !self.recordOverlayGpuFailure(kind, msg) else { return }
             self.lock.lock()
             self.failure = msg
             let changed = self.setAvailabilityLocked(.unavailable)
             self.lock.unlock()
+            self.reportUnavailable(msg)
             if changed { self.enqueueMacWake(draw: false) }
         }
         host.onFocusChanged = { [weak self] focused in
-            self?.deliverFocus(focused)
+            self?.deliverNativeFocus(focused)
         }
         host.onScreenTransformChanged = { [weak self] transform in
             self?.publishScreenTransform(transform)
@@ -5754,10 +6640,11 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             return self.lock.withLock { self.overlayPresence.isDrawing && !self.overlayPresence.isOccluded }
         }
         host.onOcclusion = { [weak self] covered in
-            guard let self else { return false }
+            guard let self else { return nil }
             return self.lock.withLock {
-                guard self.overlayPresence.isOccluded != covered else { return false }
-                return self.setOccludedLocked(covered)
+                let prior = self.overlayPresence
+                guard prior.isDrawing, prior.isOccluded != covered, self.setOccludedLocked(covered) else { return nil }
+                return prior
             }
         }
         host.shouldKeepDrawing = { [weak self] in
@@ -5778,16 +6665,19 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         host.pollFrameless = { [weak self] now in
             guard let self else { return }
             self.lock.withLock {
+                guard !self.fileDialogs.suspended else { return }
                 if let deadline = self.macPollDeadline, deadline <= now { _ = self.pollDesktopFrame(at: now) }
                 if let deadline = self.runtime.windowWakeDeadline(covered: true), deadline <= now {
                     _ = self.runtime.pollAlone(at: now)
                 }
                 if self.runtime.hasPendingCommit { self.isDirty = true }
+                self.refreshRetainedOverlayLocked(at: now)
             }
         }
         host.pollResting = { [weak self] now in
             guard let self else { return false }
             return self.lock.withLock {
+                guard !self.fileDialogs.suspended else { return false }
                 // A due runtime timer can affect paint independently of the user's poll
                 // (for example caret blink). Only a plain overlay poll can skip the GPU.
                 if self.compositor != nil || self.runtime.hasPendingInput ||
@@ -5813,6 +6703,11 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         }
         host.configureView = { [weak self] view in
             guard let self else { return }
+            view.owner = self
+            if let name = view.deviceName {
+                self.lock.withLock { self.runtime.installGpuTier(DisplayGpuAdapter(backend: .metal, device: name)) }
+            }
+            self.attachOverlayGpu(view.overlayGpu)
             view.onWindowOrigin = { [weak self] origin in
                 guard let self else { return }
                 let needsDraw = self.lock.withLock {
@@ -5823,88 +6718,155 @@ public final class OverlayHandle<State>: @unchecked Sendable {
                 }
                 if needsDraw { self.enqueueMacWake(draw: true) }
             }
-            view.onEvaluateFrame = { [weak self] now, settle, renderer, nativeMaterials in
-                self?.evaluateMetalFrame(at: now, settle: settle, renderer: renderer, nativeMaterials: nativeMaterials)
+            view.nativeCursor = { [weak self] in
+                guard let self else { return nil }
+                return self.lock.withLock {
+                    guard !self.isClosed else { return nil }
+                    return (cursor: self.runtime.currentCursor(), injected: self.pointerOwnership.isInjected)
+                }
+            }
+            view.onEvaluateFrame = { [weak self, weak view] now, settle, renderer, nativeMaterials in
+                self?.evaluateMetalFrame(at: now, settle: settle, renderer: renderer, nativeMaterials: nativeMaterials,
+                                         holdShapes: view?.holdingPassiveShapes == true)
+            }
+            view.onPromoteShapes = { [weak self] renderer in
+                self?.withLockedRuntime { $0.promotePassiveShapes(renderer) }
+            }
+            view.drawableReadDemand = { [weak self] in
+                guard let self else { return nil }
+                return self.withLockedRuntime { DrawableReadDemand($0, compositor: self.compositor) }
+            }
+            view.onFlushHaptics = { [weak self] play in
+                self?.withLockedRuntime { $0.flushWindowHaptics(play: play) }
             }
             view.onPresentFrame = { [weak self] frame, drawable, renderer, time, updateMs, synchronized in
                 guard let self else { return false }
                 return self.lock.withLock {
                     let dt = Float(max(0, time - (self.lastCompositorTime ?? time)))
                     self.lastCompositorTime = time
-                    return renderer.present(frame: frame, drawable: drawable, compositor: self.compositor, runtime: self.runtime,
-                                            dt: dt, updateMilliseconds: updateMs, synchronized: synchronized) != nil
+                    let token = self.runtime.watchPresentation(drawable, reports: nil)
+                    let success = renderer.present(frame: frame, drawable: drawable,
+                                                   compositor: self.compositor, runtime: self.runtime,
+                                                   dt: dt, updateMilliseconds: updateMs, synchronized: synchronized) != nil
+                    let submitted = success && !self.pollTerminalGpuLoss()
+                    if submitted {
+                        self.runtime.submittedDrawable(token, frameSeq: nil)
+                    } else {
+                        self.runtime.discardPresentations()
+                        self.recordOverlayGpuFailure(.surfaceFailed, "The overlay frame could not be presented")
+                    }
+                    return submitted
                 }
             }
             view.onPointerMove = { [weak self] pt, mods, now in
+                guard self?.acceptNativePointer(.move(.native)) == true else { return }
                 // Idle pointer moves present nothing (`overlay/input.rs` `observe_pointer`).
                 let dirty = self?.withLockedRuntime { rt in
-                    rt.overlayObservePointer(at: rt.inputPoint(fromWindow: pt), mods: mods, at: now)
+                    rt.overlayObserveWindowPointer(at: pt, mods: mods, at: now)
                 } ?? false
                 if dirty {
                     self?.macHost?.requestFrame()
                 }
             }
             view.onPointerExit = { [weak self] now in
-                self?.withLockedRuntime { rt in rt.pointerExit(at: now) }
+                guard self?.acceptNativePointer(.leave(.native)) == true else { return }
+                self?.withLockedRuntime { rt in
+                    if rt.hasPointerMap() { _ = rt.observePointerLeave(at: now) }
+                    else { rt.pointerExit(at: now) }
+                }
                 self?.macHost?.requestFrame()
             }
             view.onPointerDown = { [weak self] pt, btn, mods, now in
-                self?.withLockedRuntime { rt in rt.pointerDown(at: rt.inputPoint(fromWindow: pt), button: btn, mods: mods, at: now) }
+                guard self?.acceptNativePointer(.down(source: .native, button: btn)) == true else { return }
+                self?.withLockedRuntime { rt in
+                    _ = rt.dispatchMappedHostButton(at: rt.mapWindowPoint(pt), button: btn, pressed: true,
+                                                    mods: mods, controlClickIsSecondary: true, at: now)
+                }
+                self?.dispatchOverlayInput(.pointer, at: now)
                 self?.macHost?.requestFrame()
             }
             view.onPointerUp = { [weak self] pt, btn, mods, now in
-                self?.withLockedRuntime { rt in rt.pointerUp(at: rt.inputPoint(fromWindow: pt), button: btn, mods: mods, at: now) }
+                guard self?.acceptNativePointer(.up(source: .native, button: btn)) == true else { return }
+                self?.withLockedRuntime { rt in
+                    _ = rt.dispatchMappedHostButton(at: rt.mapWindowPoint(pt), button: btn, pressed: false,
+                                                    mods: mods, at: now)
+                }
+                self?.dispatchOverlayInput(.pointer, at: now)
                 self?.applyInput()
                 self?.macHost?.requestFrame()
             }
             view.onPointerReleaseLost = { [weak self] pt, now in
-                self?.withLockedRuntime { rt in rt.pointerReleaseLost(at: rt.inputPoint(fromWindow: pt), at: now) }
+                guard self?.acceptNativePointer(.cancel(.native)) == true else { return }
+                self?.withLockedRuntime { rt in rt.windowReleaseLost(at: pt, at: now) }
+                self?.dispatchOverlayInput(.pointer, at: now)
                 self?.applyInput()
                 self?.macHost?.requestFrame()
             }
             view.onWheel = { [weak self] wev, pt, now in
-                self?.withLockedRuntime { rt in rt.wheelFromWindow(wev, at: rt.inputPoint(fromWindow: pt), now: now) }
+                guard self?.acceptNativePointer(.wheel(.native)) == true else { return }
+                self?.withLockedRuntime { rt in
+                    guard let mapped = rt.mapWindowPoint(pt) else { return }
+                    rt.appKitWheel(wev, at: mapped, now: now)
+                }
                 self?.macHost?.requestFrame()
             }
             view.onMagnify = { [weak self] delta, pt, phase, now in
                 self?.withLockedRuntime { rt in
-                    let p = rt.inputPoint(fromWindow: pt)
+                    guard let p = rt.mapWindowPoint(pt) else { return }
                     _ = rt.magnify(MagnifyEvent(delta: delta, x: p.x, y: p.y, phase: phase), at: p, now: now)
                 }
                 self?.macHost?.requestFrame()
             }
             view.onRotate = { [weak self] degrees, pt, phase, now in
                 self?.withLockedRuntime { rt in
-                    let p = rt.inputPoint(fromWindow: pt)
+                    guard let p = rt.mapWindowPoint(pt) else { return }
                     _ = rt.rotate(RotateEvent(degrees: degrees, x: p.x, y: p.y, phase: phase), at: p, now: now)
                 }
                 self?.macHost?.requestFrame()
             }
             view.onSmartMagnify = { [weak self] pt, now in
                 self?.withLockedRuntime { rt in
-                    _ = rt.smartMagnify(at: rt.inputPoint(fromWindow: pt), now: now)
+                    guard let mapped = rt.mapWindowPoint(pt) else { return }
+                    _ = rt.smartMagnify(at: mapped, now: now)
                 }
                 self?.macHost?.requestFrame()
             }
-            view.onKeyDown = { [weak self] kev, now in
-                guard let self else { return false }
-                let handled = self.withLockedRuntime { rt in rt.keyDown(kev, at: now) }
-                if handled {
+            view.mediaKeysEnabled = { [weak self] in
+                self?.withLockedRuntime { $0.mediaKeysEnabled } ?? false
+            }
+            view.onMediaKey = { [weak self] key, mods, now in
+                guard let self, self.acceptNativeKey() else { return }
+                if self.withLockedRuntime({ $0.dispatchMediaKey(key, mods: mods, at: now) }) {
+                    self.dispatchOverlayInput(.keyboard, at: now)
                     self.macHost?.requestFrame()
                 }
+            }
+            view.onKeyDown = { [weak self] kev, now in
+                guard let self, self.acceptNativeKey() else { return false }
+                let handled = self.withLockedRuntime { rt in
+                    rt.hostInput(.keyPress) { rt.keyDown(kev, at: now) }
+                }
+                if self.dispatchOverlayInput(.keyboard, at: now) || handled { self.macHost?.requestFrame() }
+                return handled
+            }
+            view.onKeyUp = { [weak self] kev, now in
+                guard let self, self.acceptNativeKey() else { return false }
+                let handled = self.withLockedRuntime { rt in
+                    rt.hostInput(.keyRelease) { rt.keyUp(kev, at: now) }
+                }
+                if self.dispatchOverlayInput(.keyboard, at: now) || handled { self.macHost?.requestFrame() }
                 return handled
             }
             view.onAppearanceChanged = { [weak self] dark in
-                self?.setThemeDark(dark)
+                _ = self?.applySystemAppearance(.current(dark: dark))
             }
             view.onAfterFrame = { [weak self] metalView in
                 guard let self else { return }
-                let dragStart = self.withLockedRuntime { rt in rt.takeDragOutStart() }
+                let dragStart = self.withLockedRuntime { rt in rt.takeDragOut() }
                 if let dragStart {
                     self.overlayDragOutCoordinator.start(dragStart, in: metalView) { [weak self] outcome in
                         guard let self else { return }
-                        let now = metalView.nowSeconds()
-                        self.withLockedRuntime { rt in rt.finishDragOut(outcome, at: now) }
+                        self.withLockedRuntime { rt in rt.queueDragEnd(path: dragStart.path, outcome) }
                         self.macHost?.requestFrame()
                     }
                 }
@@ -5967,24 +6929,40 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func fadeIn(_ durationSeconds: Double) {
-        let dur = max(0.0, durationSeconds)
+        if enqueueUntilReady({ $0.fadeIn(durationSeconds) }) { return }
+        guard !unavailableLockRole else { return }
+        guard !gpuLoss.isFailed else { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if enqueueHeadlessVisibility(.show(durationSeconds)) { return }
+        if inCanvas { lock.withLock { canvasReposition = true } }
+        let dur = inCanvas ? 0.0 : max(0.0, durationSeconds)
         lock.lock()
         guard !isClosed else { lock.unlock(); return }
+        if !inCanvas && fileDialogs.suspension.step(.explicitShow(
+            active: fileDialogs.activity.isActive, policy: fileDialogs.policy == true)) == nil {
+            if overlayPresence.isDrawing { hidePanel(0, now: runtime.currentTime, suspending: true) }
+            lock.unlock()
+            return
+        }
+        if !overlayPresence.isShown { retargetDisplay = true }
         let wasFading = overlayPresence.isFading
+        hiddenPace.reset()
         _ = overlayPresence.step(.show, release: releasePolicy)
+        afterHiddenEpoch &+= 1
         _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .shown)
         isVisible = true
-        isFrameless = false
-        let settle = !wasFading && !options.animateReveal
+        isFrameless = layerConfigure.pending || overlayPresence.isFrameless
+        let settle = !wasFading && !isFrameless && !options.animateReveal
         if settle {
             runtime.settleReveal()
         }
-        resumeLiveLocked()
+        if !isFrameless { resumeLiveLocked() }
         isDirty = true
-        isIdle = false
+        isIdle = isFrameless
         lock.unlock()
 
         #if os(macOS)
+        guard !inCanvas else { return }
         runOnMainActor {
             let host = self.makeMacHostIfNeeded()
             host.show(fadeSeconds: dur, settleBeforeReveal: settle)
@@ -6000,21 +6978,44 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func fadeOut(_ durationSeconds: Double, now: Double = Date().timeIntervalSinceReferenceDate) {
-        let dur = max(0.0, durationSeconds)
+        hidePanel(durationSeconds, now: now, suspending: false)
+    }
+
+    private func hidePanel(_ durationSeconds: Double, now: Double, suspending: Bool) {
+        if enqueueUntilReady({ $0.fadeOut(durationSeconds, now: now) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if enqueueHeadlessVisibility(.hide(durationSeconds)) { return }
         lock.lock()
+        // A layer still awaiting its initial configure owns no pixels to fade.
+        let dur = inCanvas || layerConfigure.pending ? 0.0 : max(0.0, durationSeconds)
+        layerConfigure.step(.cancel)
+        let wasDrawing = overlayPresence.isDrawing
         let effects = overlayPresence.step(.hide(fadeSeconds: dur, now: now), release: releasePolicy)
+        if wasDrawing { hiddenPace.reset() }
+        overlayRest.step(.unseen)
+        #if os(Linux) || os(Windows)
+        forgetDesktopFrame()
+        #endif
         isVisible = false
+        if !suspending {
+            _ = fileDialogs.suspension.step(.explicitHide)
+            fileDialogs.cancel(on: runtime)
+        }
         keyHold.step(.release)
         screenTransformStorage = nil
+        injectedPointers.clear()
+        runtime.releaseInputHold()
         _ = pointerOwnership.step(.reset)
         if effects.contains(.stopDrawing) || !overlayPresence.isShown {
-            runtime.releaseHeldModifiers(at: now)
+            stopOverlayInput(at: runtime.currentTime)
         }
         var shouldFlushAfterHidden = false
         for effect in effects {
             switch effect {
             case .stopDrawing:
+                if wasDrawing { runtime.discardPresentations() }
                 runtime.setLiveVisible(false)
+                trimHiddenOverlay()
                 isFrameless = true
                 isIdle = true
                 wakeDeadline = nil
@@ -6031,35 +7032,44 @@ public final class OverlayHandle<State>: @unchecked Sendable {
                 break
             }
         }
+        let epoch = afterHiddenEpoch
         lock.unlock()
-        if shouldFlushAfterHidden {
-            #if os(macOS)
-            DispatchQueue.main.async { [weak self] in self?.flushAfterHiddenTurn() }
-            #else
-            flushAfterHiddenTurn()
-            #endif
-        }
 
         #if os(macOS)
+        let releaseMasks = effects.contains(.releaseGpu)
         runOnMainActor {
+            if releaseMasks { self.releaseOverlayCompositor() }
             self.macHost?.hide(fadeSeconds: dur)
+            if releaseMasks { self.releaseHiddenMasksIfDue() }
         }
         #elseif os(Linux) || os(Windows)
         sendDesktop(.hide(dur))
-        if effects.contains(.releaseGpu) { sendDesktop(.release) }
+        if effects.contains(.releaseGpu) {
+            sendDesktop(.release)
+            releaseHiddenMasksIfDue()
+        }
         #endif
+        if shouldFlushAfterHidden { scheduleAfterHidden(epoch: epoch) }
     }
 
     public func advanceDue(at now: Double) {
         lock.lock()
         let effects = overlayPresence.step(.due(now: now), release: releasePolicy)
+        var shouldFlush = false
+        let epoch = afterHiddenEpoch
         for effect in effects {
             switch effect {
             case .stopDrawing:
+                runtime.discardPresentations()
                 runtime.setLiveVisible(false)
+                trimHiddenOverlay()
                 isFrameless = true
                 isIdle = true
-                wakeDeadline = nil
+                isDirty = false
+                wakeDeadline = overlayPresence.deadline
+                let hidden = stepOverlayAfterHidden(phase: &afterHiddenPhase,
+                    event: .hidden(usesSync: false, surfaceDestroyed: false))
+                shouldFlush = hidden.contains(.wake)
             case .hideWindow:
                 break
             case .releaseGpu:
@@ -6070,6 +7080,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         #if os(macOS)
         if effects.contains(.releaseGpu) {
             runOnMainActor {
+                self.releaseOverlayCompositor()
                 self.macHost?.releasePanel()
                 self.releaseHiddenMasksIfDue()
             }
@@ -6080,6 +7091,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             releaseHiddenMasksIfDue()
         }
         #endif
+        if shouldFlush { scheduleAfterHidden(epoch: epoch) }
     }
 
     /// Drops the hidden overlay's glyph masks (atlas pages, glyph cache, shaped runs) together
@@ -6087,37 +7099,52 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private func releaseHiddenMasksIfDue() {
         lock.withLock {
             guard overlayPresence.masksReleased(releasePolicy, prewarm: options.prewarm) else { return }
-            runtime.textSystem.releaseMasks()
+            runtime.dropHiddenMasks()
         }
+    }
+
+    /// Called on the native owner, before destroying a released renderer.
+    func releaseOverlayCompositor() {
+        lock.withLock { compositor?.releaseGpu() }
     }
 
     @discardableResult
     public func setOccluded(_ covered: Bool) -> Bool {
-        let accepted = lock.withLock { setOccludedLocked(covered) }
+        if enqueueUntilReady({ _ = $0.setOccluded(covered) }) { return !isClosed }
+        let (accepted, changed) = lock.withLock {
+            let prior = overlayPresence
+            let accepted = setOccludedLocked(covered)
+            return (accepted, accepted && overlayPresence != prior)
+        }
+        guard changed else { return accepted }
+        if inCanvas { runtime.waker.wake() }
         #if os(macOS)
-        if accepted { enqueueMacWake(draw: !covered) }
+        enqueueMacWake(draw: !covered)
         #endif
         return accepted
     }
 
     private func setOccludedLocked(_ covered: Bool) -> Bool {
-        #if os(macOS)
         let wasCovered = overlayPresence.isOccluded
-        #endif
+        guard !isClosed else { return false }
         guard overlayPresence.setOccluded(covered) else { return false }
-        #if os(macOS)
-        if wasCovered != covered {
-            isIdle = true
-            runtime.setLiveVisible(!covered)
-            if !covered { isDirty = true }
-        }
-        #endif
+        // Notifications can arrive after hide or repeat during space changes.
+        // Neither case changes visibility, nor should it release an input hold.
+        guard overlayPresence.isDrawing, wasCovered != covered else { return true }
+        runtime.releaseInputHold()
+        isIdle = true
+        isFrameless = covered || layerConfigure.pending
+        runtime.setLiveVisible(!covered)
+        if !covered { isDirty = true }
         return true
     }
 
     public func requestKeys() {
+        if enqueueUntilReady({ $0.requestKeys() }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
         lock.withLock {
             guard !isClosed else { return }
+            if inCanvas { canvasKeyRequest = .take }
             keyHold = OverlayKeys.nextKeyHold(
                 wasHeld: keyHold.isHeld,
                 willShow: overlayPresence.isShown,
@@ -6136,13 +7163,18 @@ public final class OverlayHandle<State>: @unchecked Sendable {
 
     /// Releases keyboard focus on a key-taking overlay (`OverlayHandle::release_keys`, `#2210`).
     public func releaseKeys() {
+        if enqueueUntilReady({ $0.releaseKeys() }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
         lock.withLock {
+            if inCanvas { canvasKeyRequest = .release }
             keyHold.step(.release)
         }
         #if os(macOS)
         runOnMainActor {
             self.macHost?.releaseKeys()
         }
+        #elseif os(Linux)
+        sendDesktop(.releaseKeys)
         #endif
     }
 
@@ -6150,12 +7182,47 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     /// `afterHidden` callbacks, and rejecting future updates (`OverlayHandle::close`, `#2618`, `#2800`).
     public func close() {
         lock.lock()
+        if started == nil {
+            let cancelled = queued
+            queued = []
+            isClosed = true
+            isDirty = false
+            availability = .unavailable
+            lock.unlock()
+            withExtendedLifetime(cancelled) {}
+            return
+        }
+        if queued != nil {
+            if !isClosed { queued?.append { $0.close() } }
+            lock.unlock()
+            return
+        }
+        defer { if inCanvas { runtime.waker.wake() } }
         guard !isClosed else {
             lock.unlock()
             return
         }
         isClosed = true
+        clockRegistration = nil
+        fileDialogs.watch = nil
+        _ = fileDialogs.suspension.step(.explicitHide)
         isVisible = false
+        overlayPresence = .initial
+        layerConfigure = .idle
+        activationTokenStorage = nil
+        runtime.releaseInputHold()
+        runtime.setLiveVisible(false)
+        runtime.cancelPopups()
+        fileDialogs.cancel(on: runtime)
+        runtime.closeFrameCaptureHost()
+        gpuRegistration?.cancel()
+        gpuRegistration = nil
+        attachedGpu = nil
+        runtime.setRenderTier(nil)
+        runtime.resetShaderStatuses()
+        gpuLoss.disconnectWake()
+        runtime.cancelShares()
+        runtime.discardPresentations()
         isFrameless = true
         isIdle = true
         isDirty = false
@@ -6173,43 +7240,72 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             self.macHost = nil
         }
         #elseif os(Linux) || os(Windows)
-        DesktopOverlayRegistry.shared.remove(desktopID)
+        if !inCanvas { DesktopOverlayRegistry.shared.remove(desktopID) }
         #endif
     }
 
     /// Registers a one-shot callback to run once this overlay has finished hiding (`OverlayHandle::after_hidden`, `#2508`).
     /// Callbacks are dropped unrun if the overlay closes before hiding completes.
     public func afterHidden(_ callback: @escaping @Sendable () -> Void) {
-        let shouldRunNow: Bool = lock.withLock {
-            guard !isClosed else { return false }
+        if enqueueUntilReady({ $0.afterHidden(callback) }) { return }
+        let epoch: UInt64? = lock.withLock {
+            guard !isClosed else { return nil }
             afterHiddenCallbacks.append(callback)
             let effects = stepOverlayAfterHidden(
                 phase: &afterHiddenPhase,
-                event: .queued(hidden: !overlayPresence.isDrawing, usesSync: false)
+                event: .queued(hidden: !(headless?.presence.drawing ?? overlayPresence.isDrawing), usesSync: false)
             )
-            return effects.contains(.wake)
+            return effects.contains(.wake) ? afterHiddenEpoch : nil
         }
-        if shouldRunNow {
-            let flush = { [weak self] in
-                self?.flushAfterHiddenTurn()
-            }
-            #if os(macOS)
-            DispatchQueue.main.async { flush() }
-            #else
-            flush()
-            #endif
+        if headless != nil { runtime.waker.wake(); return }
+        if let epoch { scheduleAfterHidden(epoch: epoch) }
+    }
+
+    private func scheduleAfterHidden(epoch: UInt64) {
+        #if os(macOS)
+        DispatchQueue.main.async { [weak self] in self?.finishAfterHidden(epoch: epoch) }
+        #else
+        #if os(Linux) || os(Windows)
+        if !inCanvas && DesktopOverlayRegistry.shared.afterHidden(self, epoch: epoch) { return }
+        #endif
+        finishAfterHidden(epoch: epoch)
+        #endif
+    }
+
+    #if os(Linux)
+    func waitForHiddenSync(epoch: UInt64) -> Bool {
+        lock.withLock {
+            guard !isClosed, epoch == afterHiddenEpoch, !overlayPresence.isDrawing else { return false }
+            return stepOverlayAfterHidden(phase: &afterHiddenPhase,
+                event: .hidden(usesSync: true, surfaceDestroyed: true)).contains(.startSync)
         }
+    }
+    #endif
+
+    /// Runs a state update after the surface has finished hiding.
+    public func afterHidden(_ body: @escaping @Sendable (inout State, inout Tx) -> Void) {
+        afterHidden { [weak self] in self?.updateTx(body) }
     }
 
     /// Advances the `afterHidden` state machine across a turn boundary and runs ready callbacks.
     public func flushAfterHiddenTurn() {
+        finishAfterHidden(epoch: nil)
+    }
+
+    func finishAfterHidden(epoch: UInt64?, sync: Bool? = nil) {
         let callbacks: [@Sendable () -> Void] = lock.withLock {
             guard !isClosed else {
                 afterHiddenCallbacks.removeAll()
                 return []
             }
-            _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .newTurn)
-            let effects = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .aboutToWaitHidden)
+            if let epoch, epoch != afterHiddenEpoch || overlayPresence.isDrawing { return [] }
+            let effects: [OverlayAfterHiddenEffect]
+            if let sync {
+                effects = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: sync ? .syncAnswered : .syncFailed)
+            } else {
+                _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .newTurn)
+                effects = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .aboutToWaitHidden)
+            }
             if effects.contains(.runCallbacks) {
                 let out = afterHiddenCallbacks
                 afterHiddenCallbacks.removeAll()
@@ -6226,11 +7322,18 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     /// Injects a cross-thread pointer event into this overlay (`OverlayHandle::send_pointer`, `#2325`).
     @discardableResult
     public func sendPointer(_ input: OverlayPointerInput) -> Bool {
-        let woke: Bool = lock.withLock {
+        guard input.isFinite else { return false }
+        let woke: Bool? = lock.withLock {
             guard !isClosed else { return false }
+            if queued != nil {
+                queued?.append { _ = $0.sendPointer(input) }
+                return nil
+            }
             return injectedPointers.push(input)
         }
+        guard let woke else { return true }
         if woke {
+            if inCanvas { runtime.waker.wake(); return true }
             #if os(macOS)
             enqueueMacWake(draw: true)
             #elseif os(Linux) || os(Windows)
@@ -6243,51 +7346,128 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     /// Drains queued injected pointer events and applies ownership filtering into `runtime`.
     @discardableResult
     public func drainInjectedPointers(at now: Double = Date().timeIntervalSinceReferenceDate) -> Int {
-        let batch: [OverlayPointerInput] = lock.withLock {
-            guard !isClosed else { return [] }
-            return injectedPointers.drain()
+        var batch: [OverlayPointerInput] = []
+        lock.withLock {
+            guard !isClosed && !injectedPointers.isEmpty else { return }
+            swap(&batch, &injectedScratch)
+            if batch.capacity == 0 { batch.reserveCapacity(OverlayPointerQueue.maxQueued) }
+            injectedPointers.drain(into: &batch)
+        }
+        guard !batch.isEmpty else { return 0 }
+        defer {
+            batch.removeAll(keepingCapacity: true)
+            lock.withLock { swap(&batch, &injectedScratch) }
         }
         var dispatched = 0
         for event in batch {
-            let ownEvent: OverlayOwnershipEvent
-            switch event {
-            case .move: ownEvent = .move(.injected)
-            case .down(_, _, let btn, _): ownEvent = .down(source: .injected, button: btn)
-            case .up(_, _, let btn, _): ownEvent = .up(source: .injected, button: btn)
-            case .wheel: ownEvent = .wheel(.injected)
-            case .leave: ownEvent = .leave(.injected)
-            case .cancel: ownEvent = .cancel(.injected)
-            }
-            let effects = lock.withLock { pointerOwnership.step(ownEvent) }
-            if effects.contains(.dispatch) {
+            lock.withLock {
+                guard !isClosed else { return }
+                let ownEvent = event.injectedOwnership
+                guard !pointerOwnership.step(ownEvent).isEmpty else { return }
                 dispatched += 1
-                withLockedRuntime { rt in
-                    switch event {
-                    case .move(let x, let y, let mods):
-                        rt.pointerMove(to: Vec2(x, y), mods: mods, at: now)
-                    case .down(let x, let y, let btn, let mods):
-                        rt.pointerDown(at: Vec2(x, y), button: btn, mods: mods, at: now)
-                    case .up(let x, let y, let btn, let mods):
-                        rt.pointerUp(at: Vec2(x, y), button: btn, mods: mods, at: now)
-                    case .wheel(let x, let y, let dx, let dy, let mods):
-                        rt.wheelFromWindow(WheelEvent(dx: dx, dy: dy, mods: mods, x: x, y: y), at: Vec2(x, y), now: now)
-                    case .leave:
-                        rt.pointerExit(at: now)
-                    case .cancel:
-                        break
-                    }
-                    isDirty = true
-                }
-            }
-            if effects.contains(.cancelCapture) {
-                dispatched += 1
-                withLockedRuntime { rt in
-                    rt.pointerExit(at: now)
-                    isDirty = true
-                }
+                runtime.beginNativeInput()
+                runtime.injectOverlayPointer(event, bounds: size, at: now)
+                isDirty = true
+                if ownEvent.isEdge { dispatchOverlayInput(.injectedPointer, at: now) }
             }
         }
         return dispatched
+    }
+
+    /// Native hosts discard input queued across a visibility boundary.
+    /// Explicit headless drains still accept a caller-provided timeline.
+    @discardableResult
+    func drainShownPointers(at now: Double) -> Int {
+        lock.withLock {
+            guard !isClosed, overlayPresence.isShown else {
+                injectedPointers.clear()
+                return 0
+            }
+            return injectedPointers.isEmpty ? 0 : drainInjectedPointers(at: now)
+        }
+    }
+
+    var overlayPositionManaged: Bool { lock.withLock { positionOwner == .managed } }
+
+    func updateOverlayPosition(_ event: OverlayPositionOwner.Event) {
+        lock.withLock { positionOwner.step(event) }
+    }
+
+    /// Only a primary pointer event in a native host may start a window
+    /// move. Resize and titlebar double-click are unsupported for overlays.
+    func takeOverlayDragRequest(canMove: Bool) -> Bool {
+        lock.withLock {
+            _ = runtime.takeResizeAction()
+            guard runtime.takeTitlebarAction() == .drag else { return false }
+            runtime.armedDragOut = nil
+            guard canMove, !isClosed else { return false }
+            positionOwner.step(.dragStarted)
+            return true
+        }
+    }
+
+    /// A native event cannot steal a held injected pointer, or vice versa.
+    func acceptNativePointer(_ event: OverlayOwnershipEvent) -> Bool {
+        lock.withLock {
+            guard !isClosed, !pointerOwnership.step(event).isEmpty else { return false }
+            runtime.beginNativeInput()
+            return true
+        }
+    }
+
+    func acceptNativeKey() -> Bool {
+        lock.withLock {
+            guard !isClosed, OverlayKeys.canTakeKeys(options.keyPolicy) else { return false }
+            runtime.beginNativeInput()
+            return true
+        }
+    }
+
+    @discardableResult
+    func dispatchOverlayInput(_ edge: NativeInputEdge, at now: Double) -> Bool {
+        lock.withLock {
+            guard !isClosed else { return false }
+            switch edge {
+            case .keyboard:
+                guard OverlayKeys.canTakeKeys(options.keyPolicy) else { return false }
+            case .pointer:
+                guard options.input.resolved(interactive: options.interactive) != .none else { return false }
+            case .injectedPointer:
+                break
+            }
+            guard runtime.dispatchImmediate(edge, at: now, compositing: compositor?.isAnimating == true,
+                                            canHold: canHoldOverlayFrame) else { return false }
+            isDirty = true
+            isIdle = false
+            if !inCanvas {
+                drainPanelRequestsLocked()
+            } else if runtime.closeWindowRequested {
+                runtime.closeWindowRequested = false
+                hide()
+            }
+            return true
+        }
+    }
+
+    private var canHoldOverlayFrame: Bool {
+        !inCanvas && !isClosed && !gpuLoss.isFailed && overlayPresence.isDrawing &&
+            !overlayPresence.isOccluded && !overlayPresence.isFading &&
+            (isIdle || runtime.sync2921.inputDispatch.hold.isHolding) &&
+            !runtime.isAnimating && compositor?.isAnimating != true
+    }
+
+    func overlayHoldDelay() -> Double? {
+        lock.withLock {
+            guard !isClosed, let started else { return nil }
+            if started.livePending || !canHoldOverlayFrame { started.releaseInputHold() }
+            return started.inputHoldRemaining(at: RuneExecutionContext.hostUptime)
+        }
+    }
+
+    func releaseOverlayHold() {
+        lock.withLock {
+            if started?.releaseInputHold() == true { isDirty = true }
+        }
     }
 
     /// Publishes the overlay's current physical origin and backing scale (`publish_screen_transform`).
@@ -6301,25 +7481,69 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         return overlayScreenToLocal(transform: transform, screenPx: screenPx)
     }
 
-    /// Updates this overlay's whole-window backdrop material (`OverlayHandle::set_window_backdrop`).
-    public func setWindowBackdrop(_ backdrop: WindowBackdrop) {
-        lock.withLock { options.windowBackdrop = backdrop }
+    /// Keep the most recent request across release, reparent and reveal.
+    /// The active material is reported separately by the native host.
+    func requestedOverlayBackdrop() -> WindowBackdrop {
+        lock.withLock {
+            if let latest = started?.takeWindowBackdrop() { options.windowBackdrop = latest }
+            return options.windowBackdrop
+        }
     }
 
-    /// Returns a Wayland/X11 activation token exported from this overlay's last input, if any (`#2235`).
+    /// Updates this overlay's whole-window backdrop material (`OverlayHandle::set_window_backdrop`).
+    public func setWindowBackdrop(_ backdrop: WindowBackdrop) {
+        if enqueueUntilReady({ $0.setWindowBackdrop(backdrop) }) { return }
+        lock.withLock {
+            guard !isClosed else { return }
+            options.windowBackdrop = backdrop
+            // An earlier Tx must not override a newer handle request.
+            _ = started?.takeWindowBackdrop()
+            started?.releaseInputHold()
+            isDirty = true
+            isIdle = false
+        }
+        #if os(Linux) || os(Windows)
+        sendDesktop(.wake)
+        #elseif os(macOS)
+        enqueueMacWake(draw: true)
+        #endif
+    }
+
+    /// Requests a Wayland activation token using the overlay's last input.
+    /// Replies once, including cancellation during startup and unsupported hosts.
+    public func activationToken(_ reply: @escaping @Sendable (String?) -> Void) {
+        requestActivation(OverlayActivationReply(reply))
+    }
+
+    private func requestActivation(_ reply: OverlayActivationReply) {
+        if enqueueUntilReady({ $0.requestActivation(reply) }) { return }
+        let (token, native) = lock.withLock {
+            (isClosed ? nil : activationTokenStorage, !isClosed && !inCanvas && overlayPresence.isShown)
+        }
+        #if os(Linux)
+        if token == nil && native {
+            sendDesktop(.activationToken(reply))
+            return
+        }
+        #endif
+        reply.finish(token)
+    }
+
     public func activationToken() -> String? {
         lock.withLock { activationTokenStorage }
     }
 
     /// Sets the overlay's exported activation token (for host/test integration).
     public func setActivationToken(_ token: String?) {
+        if enqueueUntilReady({ $0.setActivationToken(token) }) { return }
         lock.withLock { activationTokenStorage = token }
     }
 
     /// Updates `availability` and invokes `onAvailability` only when the value actually changed (`#1978`).
     @discardableResult
     public func setAvailability(_ next: OverlayAvailability) -> Bool {
-        lock.withLock { setAvailabilityLocked(next) }
+        if enqueueUntilReady({ _ = $0.setAvailability(next) }) { return !isClosed }
+        return lock.withLock { setAvailabilityLocked(next) }
     }
 
     @discardableResult
@@ -6327,18 +7551,20 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         guard availability != next else { return false }
         availability = next
         if let handler = availabilityHandler {
+            runtime.enterWindowTurn()
+            defer { runtime.leaveWindowTurn() }
             var s = runtime.state
-            var tx = Tx()
+            var tx = runtime.makeTx(at: runtime.currentTime)
             handler(&s, next, &tx)
             runtime.state = s
-            runtime.markNeedsCommit(settle: tx.settleRequested)
-            isDirty = true
+            _ = applyOverlayTxLocked(tx, at: runtime.currentTime, changed: true)
         }
         return true
     }
 
     /// Resumes `Live`/`Pixels` wake sampling and marks dirty when pending publications exist (`overlay/lifetime.rs::resume_live`).
     public func resumeLive() {
+        if enqueueUntilReady({ $0.resumeLive() }) { return }
         lock.lock()
         resumeLiveLocked()
         lock.unlock()
@@ -6353,6 +7579,8 @@ public final class OverlayHandle<State>: @unchecked Sendable {
 
     /// Defers input-mode changes while a pointer drag/press is captured, applying on release (`overlay/input.rs::apply_input`).
     public func setInput(_ input: OverlayInput) {
+        if enqueueUntilReady({ $0.setInput(input) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
         lock.lock()
         pendingInput = input
         let applied = applyInputLocked()
@@ -6406,9 +7634,71 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         return (placementSpec, options)
     }
 
+    /// The latest requested policy is observable even before the next UI turn.
+    public func pointerEdge() -> PointerEdgePolicy {
+        lock.withLock { requestedPointerEdge ?? appliedPointerEdge }
+    }
+
+    /// Change edge handling without claiming a manual position or changing
+    /// the overlay's display. Calls before a deferred builder runs take priority.
+    public func setPointerEdge(_ policy: PointerEdgePolicy) {
+        lock.lock()
+        guard !isClosed else { lock.unlock(); return }
+        requestedPointerEdge = policy
+        if queued != nil {
+            queued?.append { $0.applyPointerEdge() }
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        applyPointerEdge()
+    }
+
+    var overlayPointerEdge: PointerEdgePolicy { lock.withLock { appliedPointerEdge } }
+
+    func takeDisplayRetarget() -> Bool {
+        lock.withLock {
+            defer { retargetDisplay = false }
+            return retargetDisplay
+        }
+    }
+
+    private func applyPointerEdge() {
+        lock.lock()
+        guard !isClosed, let policy = requestedPointerEdge, appliedPointerEdge != policy else {
+            lock.unlock()
+            return
+        }
+        appliedPointerEdge = policy
+        guard positionOwner == .managed, options.resolvedPlacement?.pointerOffset != nil else {
+            lock.unlock()
+            return
+        }
+        if inCanvas {
+            canvasReposition = true
+            let wake = runtime.waker
+            lock.unlock()
+            wake.wake()
+            return
+        }
+        lock.unlock()
+        #if os(macOS)
+        runOnMainActor { self.macHost?.placePanel() }
+        #elseif os(Linux) || os(Windows)
+        sendDesktop(.pointerEdge)
+        #endif
+    }
+
     public func setFollowPointer(_ follow: Bool) {
+        if enqueueUntilReady({ $0.setFollowPointer(follow) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock { canvasReposition = true } }
         lock.lock()
         options.followPointer = follow
+        if follow {
+            retargetDisplay = true
+            positionOwner.step(.placementRequested)
+        }
         let currentPlacement = placementSpec
         let opts = options
         lock.unlock()
@@ -6422,6 +7712,8 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func setXwaylandInput(_ enabled: Bool) {
+        if enqueueUntilReady({ $0.setXwaylandInput(enabled) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
         lock.withLock { options.xwaylandInput = enabled }
         #if os(Linux)
         sendDesktop(.configure)
@@ -6429,9 +7721,16 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func refollowPointer() {
+        if enqueueUntilReady({ $0.refollowPointer() }) { return }
+        updateOverlayPosition(.placementRequested)
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock {
+            canvasReposition = true
+            retargetDisplay = true
+        } }
         #if os(macOS)
         runOnMainActor {
-            self.macHost?.placePanel()
+            self.macHost?.refollowPointer()
         }
         #elseif os(Linux) || os(Windows)
         sendDesktop(.refollow)
@@ -6439,7 +7738,12 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func setPlacement(_ placement: OverlayPlacement?) {
+        if enqueueUntilReady({ $0.setPlacement(placement) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock { canvasReposition = true } }
         lock.lock()
+        retargetDisplay = true
+        positionOwner.step(.placementRequested)
         options.legacyPlacement = placement
         if let placement {
             options.placement = placement
@@ -6458,7 +7762,12 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func setDisplay(_ display: DisplayTarget) {
+        if enqueueUntilReady({ $0.setDisplay(display) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock { canvasReposition = true } }
         lock.lock()
+        retargetDisplay = true
+        positionOwner.step(.placementRequested)
         options.display = display
         let currentPlacement = placementSpec
         let opts = options
@@ -6473,7 +7782,11 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func setEdge(_ edge: ScreenEdge) {
+        if enqueueUntilReady({ $0.setEdge(edge) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock { canvasReposition = true } }
         lock.lock()
+        positionOwner.step(.placementRequested)
         placementSpec.edge = edge
         options.legacyPlacement = nil
         let currentPlacement = placementSpec
@@ -6489,7 +7802,11 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func place(edge: ScreenEdge, margin: Float) {
+        if enqueueUntilReady({ $0.place(edge: edge, margin: margin) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock { canvasReposition = true } }
         lock.lock()
+        positionOwner.step(.placementRequested)
         placementSpec.edge = edge
         placementSpec.margin = margin
         options.legacyPlacement = nil
@@ -6506,7 +7823,11 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func setAlign(_ align: OverlayAlign, inset: Float) {
+        if enqueueUntilReady({ $0.setAlign(align, inset: inset) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock { canvasReposition = true } }
         lock.lock()
+        positionOwner.step(.placementRequested)
         placementSpec.align = align
         placementSpec.inset = inset
         options.legacyPlacement = nil
@@ -6523,11 +7844,19 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func resize(_ newSize: Vec2) {
-        let clamped = Vec2(max(1, newSize.x), max(1, newSize.y))
+        if enqueueUntilReady({ $0.resize(newSize) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
+        if inCanvas { lock.withLock { canvasReposition = true } }
+        var clamped = Vec2(max(1, newSize.x), max(1, newSize.y))
         lock.lock()
+        if let sizing = nativeSizing {
+            if sizing.config.mode.fitsWidth || sizing.stretched.width { clamped.x = size.x }
+            if sizing.config.mode.fitsHeight || sizing.stretched.height { clamped.y = size.y }
+        }
         size = clamped
         placementSpec.size = clamped
-        runtime.viewport = clamped
+        if nativeSizing == nil { runtime.viewport = clamped }
+        else { runtime.setViewport(clamped) }
         isDirty = true
         let currentPlacement = placementSpec
         let opts = options
@@ -6542,6 +7871,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func setMacosLevel(_ level: Int) {
+        if enqueueUntilReady({ $0.setMacosLevel(level) }) { return }
         lock.lock()
         options.macosLevel = level
         lock.unlock()
@@ -6553,6 +7883,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func setExcludeFromCapture(_ exclude: Bool) {
+        if enqueueUntilReady({ $0.setExcludeFromCapture(exclude) }) { return }
         lock.lock()
         options.excludeFromCapture = exclude
         lock.unlock()
@@ -6565,15 +7896,32 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         #endif
     }
 
-    public func update(_ body: (inout State) -> Void) {
+    public func update(_ body: @escaping (inout State, inout Tx) -> Void) {
+        updateTx(body)
+    }
+
+    public func updateUrgent(_ body: @escaping (inout State, inout Tx) -> Void) {
+        updateTx { state, tx in
+            body(&state, &tx)
+            tx.requestUrgentFrame()
+        }
+        lock.withLock { started?.waker }?.wake()
+    }
+
+    public func update(_ body: @escaping (inout State) -> Void) {
+        if enqueueUntilReady({ $0.update(body) }) { return }
+        defer { if inCanvas { runtime.waker.wake() } }
         lock.lock()
         guard !isClosed else { lock.unlock(); return }
+        runtime.enterWindowTurn()
         var s = runtime.state
         body(&s)
         runtime.state = s
         runtime.markNeedsCommit(settle: false)
+        runtime.releaseInputHold()
         isDirty = true
         isIdle = false
+        runtime.leaveWindowTurn()
         lock.unlock()
         #if os(macOS)
         enqueueMacWake(draw: false)
@@ -6582,38 +7930,108 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         #endif
     }
 
-    public func updateTx(_ body: (inout State, inout Tx) -> Void) {
+    /// Wait for the next shown frame, including a show requested this turn.
+    /// Requests made while hidden remain queued until the next show.
+    public func afterPresented(_ body: @escaping @Sendable (inout State, PresentedOutcome, inout Tx) -> Void) {
+        _ = updateIf { _, tx in
+            tx.afterPresented(body)
+            return false
+        }
+    }
+
+    public func updateTx(_ body: @escaping (inout State, inout Tx) -> Void) {
         _ = updateIf { state, tx in
             body(&state, &tx)
             return true
         }
     }
 
-    @discardableResult
-    public func updateIf(_ body: (inout State, inout Tx) -> Bool) -> Bool {
-        lock.lock()
-        guard !isClosed else { lock.unlock(); return false }
-        var s = runtime.state
-        var tx = Tx()
-        let changed = body(&s, &tx)
-        runtime.state = s
-        if changed {
-            runtime.markNeedsCommit(settle: tx.settleRequested)
+    /// Native panels have no window owner for frame, opacity, sizing limits or
+    /// minimize requests. Leave fitted-content measurements for the placement
+    /// pass, and take close/quit only once even when an input callback hides us.
+    private func drainPanelRequestsLocked(discardClose: Bool = false, discardShell: Bool = false) {
+        let close = runtime.closeWindowRequested
+        let quit: Shell? = runtime.relaunchRequested ? .relaunch : runtime.quitRequested ? .quit : nil
+        let shell = runtime.takeShellRequest() ?? quit ?? (close ? .close : nil)
+        _ = runtime.takeUserCloseRequest()
+        runtime.ignoreMinimize("an overlay")
+        _ = runtime.takeWindowFrameRequest()
+        _ = runtime.takeWindowOpacityRequest()
+        _ = runtime.takeWindowSizeLimits()
+        guard !discardShell, !isClosed, let shell else { return }
+        if shell == .close {
+            if !discardClose { hide() }
+        } else if !inCanvas {
+            #if os(macOS)
+            runOnMainActor { MacOSWindowLifecycle.requestQuit(shell == .relaunch ? .relaunch : .exit) }
+            #elseif os(Windows) || os(Linux)
+            DesktopOverlayRegistry.shared.requestQuit(shell)
+            #endif
+        }
+    }
+
+    /// Overlay handlers have the same transaction semantics as their
+    /// owning window. A false change result still delivers side effects.
+    private func applyOverlayTxLocked(_ tx: Tx, at now: Double, changed: Bool,
+                                      discardClose: Bool = false) -> Bool {
+        let pending = runtime.isStale
+        runtime.applyTx(tx, at: now, markDirtyIfNotLiveOnly: changed,
+                        why: changed ? CommitWhy.dirty : 0, countAsInput: false)
+        runtime.schedulePendingWakes(from: now)
+        let frame = changed || tx.windowBackdropRequest != nil || tx.isForceCommitRequested || runtime.hasPendingAfterPresented ||
+            runtime.hasPendingShaderPrewarm ||
+            (!pending && runtime.isStale) || tx.liveOnlyRequested || tx.requestUrgentFrameRequested ||
+            tx.requestPollRequested || !tx.scrollOffsetRequests.isEmpty || !tx.scrollRevealRequests.isEmpty
+        if frame {
+            if tx.settleRequested { runtime.markNeedsCommit(settle: true) }
             isDirty = true
             isIdle = false
         }
+        if !inCanvas {
+            drainPanelRequestsLocked(discardClose: discardClose)
+        } else if runtime.closeWindowRequested {
+            runtime.closeWindowRequested = false
+            if runtime.slice2State.lastShellRequest == .close { runtime.slice2State.lastShellRequest = nil }
+            if !isClosed && !discardClose { hide() }
+        }
+        return frame
+    }
+
+    @discardableResult
+    public func updateIf(_ body: @escaping (inout State, inout Tx) -> Bool) -> Bool {
+        if enqueueUntilReady({ _ = $0.updateIf(body) }) { return !isClosed }
+        defer { if inCanvas { runtime.waker.wake() } }
+        lock.lock()
+        guard !isClosed else { lock.unlock(); return false }
+        runtime.enterWindowTurn()
+        var s = runtime.state
+        // A stopped panel's last paint clock may be arbitrarily old. An
+        // update starts its timer when submitted, independently of reveal.
+        var now = runtime.currentTime
+        #if os(Linux) || os(Windows)
+        if !inCanvas && DesktopOverlayRegistry.shared.hasOwner { now = Date().timeIntervalSinceReferenceDate }
+        #endif
+        var tx = runtime.makeTx(at: now)
+        let changed = body(&s, &tx)
+        runtime.state = s
+        let canHold = canHoldOverlayFrame
+        _ = runtime.takeHoldFrame()
+        let needsFrame = applyOverlayTxLocked(tx, at: now, changed: changed)
+        if needsFrame { runtime.armInputHold(canHold: canHold && overlayPresence.isDrawing) }
         if let wake = tx.runtimeActions["wakeAfter"] as? Double {
-            wakeDeadline = runtime.currentTime + wake
+            wakeDeadline = now + wake
             #if os(macOS)
             macPollDeadline = CACurrentMediaTime() - macClockOrigin + wake
             #endif
             isIdle = false
         }
+        runtime.leaveWindowTurn()
         lock.unlock()
         #if os(macOS)
-        if changed || tx.runtimeActions["wakeAfter"] != nil { enqueueMacWake(draw: false) }
+        if needsFrame || tx.runtimeActions["wakeAfter"] != nil { enqueueMacWake(draw: false) }
         #elseif os(Linux) || os(Windows)
-        if changed || tx.runtimeActions["wakeAfter"] != nil { sendDesktop(.wake) }
+        if needsFrame { sendDesktop(.wake) }
+        else if tx.runtimeActions["wakeAfter"] != nil { sendDesktop(.armTimer) }
         #endif
         return changed
     }
@@ -6621,90 +8039,159 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     public func readState<R>(_ body: (State) -> R) -> R {
         lock.lock()
         defer { lock.unlock() }
-        return body(runtime.state)
+        return runtime.withTurnRead(body)
+    }
+
+    /// The host can publish all appearance changes at once. Avoid waking
+    /// the compositor for repeated settings notifications with the same values.
+    @discardableResult
+    func applySystemAppearance(_ appearance: OverlayAppearance) -> Bool {
+        let changed = lock.withLock {
+            guard !isClosed, let runtime = started else { return false }
+            var dirty = false
+            if let dark = appearance.dark, systemDark != dark || runtime.systemDark != dark {
+                systemDark = dark
+                runtime.systemDark = dark
+                dirty = true
+            }
+            if let prefs = appearance.bars,
+               systemScrollBars != prefs || runtime.systemScrollBars() != prefs.bars ||
+                runtime.systemScrollerOverlay() != prefs.scrollerOverlay || runtime.systemScrollerJumps() != prefs.jumpToClick {
+                systemScrollBars = prefs
+                runtime.setSystemScrollBars(prefs.bars)
+                runtime.setSystemScrollerOverlay(prefs.scrollerOverlay)
+                runtime.setSystemScrollerJumps(prefs.jumpToClick)
+                dirty = true
+            }
+            if let prefs = appearance.preferences {
+                let motion = appearance.forceReducedMotion || prefs.reducedMotion
+                if runtime.systemReducedMotion() != motion || runtime.systemContrast() != prefs.contrast ||
+                    runtime.fullKeyboardAccess() != prefs.fullKeyboardAccess {
+                    runtime.setSystemReducedMotion(motion)
+                    runtime.setSystemContrast(prefs.contrast)
+                    runtime.setFullKeyboardAccess(prefs.fullKeyboardAccess)
+                    dirty = true
+                }
+                runtime.doubleClickInterval = prefs.doubleClickInterval
+                if runtime.refreshSystemCaretBlink() { dirty = true }
+                if runtime.readAccessibilityVisualTraits() { dirty = true }
+                #if os(Windows)
+                if runtime.syncWindowsHourCycleIfChanged() { dirty = true }
+                #else
+                if runtime.syncOSHourCycle() { dirty = true }
+                #endif
+            }
+            if let transparency = appearance.reducedTransparency, runtime.systemReducedTransparency() != transparency {
+                runtime.setSystemReducedTransparency(transparency)
+                dirty = true
+            }
+            if let scale = appearance.textScale, runtime.systemTextScale() != scale {
+                runtime.setSystemTextScale(scale)
+                dirty = true
+            }
+            if let high = appearance.highContrast, systemContrast != high || runtime.systemIncreasedContrast() != high {
+                systemContrast = high
+                runtime.setSystemIncreasedContrast(high)
+                dirty = true
+            }
+            if let accent = appearance.accent, runtime.systemAccent() != accent {
+                runtime.setSystemAccent(accent)
+                dirty = true
+            }
+            guard dirty else { return false }
+            runtime.markNeedsCommit(settle: false)
+            runtime.releaseInputHold()
+            isDirty = true
+            isIdle = false
+            return true
+        }
+        guard changed else { return false }
+        if inCanvas { runtime.waker.wake() }
+        #if os(macOS)
+        enqueueMacWake(draw: false)
+        #elseif os(Linux) || os(Windows)
+        sendDesktop(.wake)
+        #endif
+        return true
     }
 
     public func setThemeDark(_ dark: Bool) {
-        lock.lock()
-        if systemDark != dark || runtime.systemDark != dark {
-            systemDark = dark
-            runtime.systemDark = dark
-            isDirty = true
-            isIdle = false
-        }
-        lock.unlock()
-        #if os(macOS)
-        enqueueMacWake(draw: false)
-        #elseif os(Linux) || os(Windows)
-        sendDesktop(.wake)
-        #endif
+        if enqueueUntilReady({ $0.setThemeDark(dark) }) { return }
+        applySystemAppearance(.init(dark: dark))
     }
 
     public func setScrollBars(_ prefs: SystemScrollBars) {
-        lock.lock()
-        if systemScrollBars != prefs {
-            systemScrollBars = prefs
-            runtime.markNeedsCommit(settle: false)
-            isDirty = true
-            isIdle = false
-        }
-        lock.unlock()
-        #if os(macOS)
-        enqueueMacWake(draw: false)
-        #elseif os(Linux) || os(Windows)
-        sendDesktop(.wake)
-        #endif
+        if enqueueUntilReady({ $0.setScrollBars(prefs) }) { return }
+        applySystemAppearance(.init(bars: prefs))
     }
 
     public func setContrast(_ highContrast: Bool) {
-        lock.lock()
-        if systemContrast != highContrast {
-            systemContrast = highContrast
-            runtime.markNeedsCommit(settle: false)
-            isDirty = true
-            isIdle = false
-        }
-        lock.unlock()
-        #if os(macOS)
-        enqueueMacWake(draw: false)
-        #elseif os(Linux) || os(Windows)
-        sendDesktop(.wake)
-        #endif
+        if enqueueUntilReady({ $0.setContrast(highContrast) }) { return }
+        applySystemAppearance(.init(highContrast: highContrast))
     }
 
     public func setAccent(_ accent: SystemAccent) {
-        lock.lock()
-        if runtime.systemAccent() != accent {
-            runtime.setSystemAccent(accent)
-            runtime.markNeedsCommit(settle: false)
-            isDirty = true
-            isIdle = false
+        if enqueueUntilReady({ $0.setAccent(accent) }) { return }
+        applySystemAppearance(.init(accent: accent))
+    }
+
+    private func stopOverlayInput(at now: Double) {
+        // A fade still draws, but owns neither the keyboard nor the pointer.
+        // A close from the blur handler refers to the hide already under way.
+        _ = deliverNativeFocus(false, at: now, hiding: true)
+        // An exclusive key grab can end without a native focus edge. Drain
+        // queued key and IME state before the next show in that case too.
+        if options.keyPolicy.takesKeys { runtime.keysLost(at: now) }
+        runtime.releaseHeldModifiers(at: now)
+        runtime.cancelPointer(at: now)
+        runtime.cancelPopups()
+        runtime.cancelFrameCaptures(.windowClosed)
+    }
+
+    /// Native hosts can send a late blur after unmapping. Treat the active
+    /// caret's default paint state separately from real keyboard ownership.
+    @discardableResult
+    internal func deliverNativeFocus(_ focused: Bool, at time: Double? = nil, hiding: Bool = false) -> Bool {
+        let changed = lock.withLock {
+            guard !isClosed, options.keyPolicy.takesKeys, !focused || overlayPresence.isShown,
+                  (runtime.explicitWindowFocusForBlink == true) != focused else { return false }
+            let now = time ?? runtime.currentTime
+            runtime.dispatchFocus(focused, at: now)
+            deliverFocusLocked(focused, at: now, discardClose: hiding)
+            if !inCanvas { drainPanelRequestsLocked(discardClose: hiding) }
+            return true
         }
-        lock.unlock()
+        #if os(macOS)
+        if changed && !hiding && !inCanvas { enqueueMacWake(draw: false) }
+        #endif
+        return changed
+    }
+
+    /// Direct handler dispatch remains available to synthetic hosts, including
+    /// those reporting an edge before the first native panel is shown.
+    public func deliverFocus(_ focused: Bool) {
+        lock.withLock {
+            deliverFocusLocked(focused, at: runtime.currentTime, discardClose: false)
+        }
         #if os(macOS)
         enqueueMacWake(draw: false)
-        #elseif os(Linux) || os(Windows)
-        sendDesktop(.wake)
         #endif
     }
 
-    public func deliverFocus(_ focused: Bool) {
-        lock.lock()
-        if !focused {
-            runtime.releaseHeldModifiers(at: runtime.currentTime)
-        }
+    private func deliverFocusLocked(_ focused: Bool, at now: Double, discardClose: Bool) {
+        if !focused { runtime.releaseHeldModifiers(at: now) }
         if let focusHandler {
-            var s = runtime.state
-            var tx = Tx()
-            focusHandler(&s, focused, &tx)
-            runtime.state = s
-            runtime.markNeedsCommit(settle: tx.settleRequested)
-            isDirty = true
+            runtime.enterWindowTurn()
+            defer { runtime.leaveWindowTurn() }
+            var state = runtime.state
+            var tx = runtime.makeTx(at: now)
+            focusHandler(&state, focused, &tx)
+            runtime.state = state
+            _ = applyOverlayTxLocked(tx, at: now, changed: true, discardClose: discardClose)
+        } else if discardClose {
+            runtime.closeWindowRequested = false
+            if runtime.slice2State.lastShellRequest == .close { runtime.slice2State.lastShellRequest = nil }
         }
-        lock.unlock()
-        #if os(macOS)
-        enqueueMacWake(draw: false)
-        #endif
     }
 
     /// Runs the `outside` callback for a caught outside press; hides when it requests `Shell.close`
@@ -6713,40 +8200,82 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     public func deliverOutsidePress(_ button: PointerButton) -> Bool {
         lock.lock()
         guard let outsidePressHandler else { lock.unlock(); return false }
+        runtime.enterWindowTurn()
         var s = runtime.state
-        var tx = Tx()
+        var tx = runtime.makeTx(at: runtime.currentTime, button: button)
         outsidePressHandler(&s, button, &tx)
         runtime.state = s
-        runtime.markNeedsCommit(settle: tx.settleRequested)
-        isDirty = true
+        _ = applyOverlayTxLocked(tx, at: runtime.currentTime, changed: true)
+        runtime.leaveWindowTurn()
         lock.unlock()
-        if tx.shellRequest == .close { hide() }
         #if os(macOS)
         enqueueMacWake(draw: false)
         #endif
         return true
     }
 
-    /// Mutates layer-shell `options` under the handle lock and reconfigures the native host
-    /// (`set_wayland_layer` / `set_exclusive_zone` / `set_span_edge` / `set_outside`, `ae992b12f`).
-    func updateLayerShellOptions(_ body: (inout OverlayOptions) -> Void) {
+    var layerShellOptions: OverlayOptions { lock.withLock { options } }
+
+    /// Expose queued layer settings immediately, including calls made
+    /// before a deferred overlay has had its state constructed.
+    func updateLayerShellOptions(outside: Bool = false, _ body: @escaping (inout OverlayOptions) -> Void) {
         lock.lock()
+        guard !isClosed else { lock.unlock(); return }
         body(&options)
-        isDirty = true
+        if queued != nil {
+            queued?.append { $0.updateLayerShellOptions(outside: outside, body) }
+            lock.unlock()
+            return
+        }
+        if !outside { isDirty = true }
         lock.unlock()
         #if os(Linux)
-        sendDesktop(.configure)
+        sendDesktop(outside ? .outside : .configure)
         #endif
     }
+
+    public func setInhibitIdle(_ inhibit: Bool) {
+        updateInhibition(idle: inhibit, shortcuts: nil)
+    }
+
+    public func setInhibitShortcuts(_ inhibit: Bool) {
+        updateInhibition(idle: nil, shortcuts: inhibit)
+    }
+
+    public func inhibitsIdle() -> Bool { lock.withLock { options.inhibitIdle } }
+
+    public func inhibitsShortcuts() -> Bool { lock.withLock { options.inhibitShortcuts } }
+
+    private func updateInhibition(idle: Bool?, shortcuts: Bool?) {
+        lock.lock()
+        guard !isClosed else { lock.unlock(); return }
+        if let idle { options.inhibitIdle = idle }
+        if let shortcuts { options.inhibitShortcuts = shortcuts }
+        if queued != nil {
+            queued?.append { $0.updateInhibition(idle: idle, shortcuts: shortcuts) }
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        #if os(Linux)
+        sendDesktop(.inhibition)
+        #endif
+    }
+
+    #if os(Linux)
+    func desktopKeysHeld() -> Bool { lock.withLock { keyHold.isHeld } }
+    func wakeForLayerKeyRelease() { sendDesktop(.wake) }
+    #endif
 
     /// Evaluates a single frame deterministically at `now` (used both live and in headless tests).
     @discardableResult
     public func present(at now: Double) -> RefScene? {
-        lock.lock()
-        if let deadline = overlayPresence.deadline, deadline <= now {
-            _ = overlayPresence.step(.due(now: now), release: releasePolicy)
+        guard !pollTerminalGpuLoss() else { return nil }
+        if lock.withLock({ overlayPresence.deadline.map { $0 <= now } == true }) {
+            advanceDue(at: now)
         }
-        guard overlayPresence.isDrawing else {
+        lock.lock()
+        guard !isClosed, !overlayPresence.isFrameless else {
             isFrameless = true
             isIdle = true
             lock.unlock()
@@ -6754,26 +8283,101 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         }
         isFrameless = false
         let (scene, _, _, _) = evaluateStateAndFrameLocked(at: now, forceSettle: false)
+        runtime.submittedWithoutClock()
+        if runtime.hasAfterPresentedAnswers { isIdle = false }
         lock.unlock()
         return scene
+    }
+
+    #if os(macOS) || os(Linux) || os(Windows)
+    /// Sample under the handle lock before painting, including a queued
+    /// producer wake that may have arrived since the last registry drain.
+    private func overlayLoopGate(prewarm: Bool, awaitingFrame: Bool, nativeMaterials: Bool) -> OverlayLoopGate {
+        #if os(macOS)
+        let pending = macFrameRequested
+        #else
+        let pending = DesktopOverlayRegistry.shared.hasPendingWake(desktopID)
+        #endif
+        let materialSync = nativeMaterials && runtime.paintCommands?.hostFrame?.materials.isEmpty == false
+        return OverlayLoopGate(
+            dirty: isDirty,
+            inputWaiting: runtime.hasPendingInput,
+            hidden: !overlayPresence.isShown || overlayPresence.isOccluded,
+            prewarm: prewarm,
+            firstSurfaceFrame: surfaceStats.frameCount == 0 || !surfaceStats.isVisible,
+            awaitingFrame: awaitingFrame,
+            hasCompositor: compositor != nil,
+            appWakePending: pending,
+            nativeBlocking: materialSync || runtime.nativeViewState != nil
+        )
+    }
+    #endif
+
+    /// Called with the overlay lock held only after the last fade frame.
+    /// No app callbacks run under this lock.
+    private func trimHiddenOverlay() {
+        if releasePolicy == .now {
+            overlayRest = WindowRestMachine()
+            runtime.dropImages()
+            runtime.trimRestCaches()
+            return
+        }
+        let budgeted = ImageResidency.gpuBudgetActive()
+        if !budgeted { runtime.dropImages() }
+        if overlayRest.step(.unseen).contains(.giveBackAll) {
+            runtime.trimRestCaches(unseenBudgeted: budgeted)
+        }
+    }
+
+    private func trimActiveOverlay(_ trimRenderer: (WindowRestMachine.Effect) -> Void) {
+        // Overlay clocks can be virtual. Expiration and memory pressure use
+        // the same monotonic host clock as a desktop window.
+        let now = ProcessInfo.processInfo.systemUptime
+        let effect = overlayRest.step(.woke(now: now)).first
+        overlayRest.step(.drew(now: now, lowMemory: MemoryPressureWatch.shared.lowMemory))
+        guard let effect else { return }
+        if effect == .trimUnused { runtime.trimUnused() }
+        else { runtime.trimRestCaches() }
+        trimRenderer(effect)
+        runtime.scheduleHeapTrimIfRequested()
     }
 
     #if os(macOS)
     private func nextMacWake(covered: Bool) -> Double? {
         lock.withLock {
-            let due = min(macPollDeadline ?? .infinity, runtime.windowWakeDeadline(covered: covered) ?? .infinity)
+            guard !fileDialogs.suspended else { return nil }
+            let refresh = retainsHiddenFrame ? hiddenPace.deadline : nil
+            let due = min(macPollDeadline ?? .infinity, runtime.windowWakeDeadline(covered: covered) ?? .infinity,
+                          refresh ?? .infinity)
             return due.isFinite ? due : nil
         }
     }
 
-    private func evaluateMetalFrame(at now: Double, settle: Bool, renderer: MetalRenderer, nativeMaterials: Bool)
+    private func evaluateMetalFrame(at now: Double, settle: Bool, renderer: MetalRenderer, nativeMaterials: Bool,
+                                    holdShapes: Bool)
         -> (frame: RenderFrame, regions: [MotionRect], isAnimating: Bool) {
         lock.withLock {
             if settle { runtime.settleReveal() }
+            else {
+                trimActiveOverlay { effect in
+                    if effect == .trimUnused { renderer.trimUnused() }
+                    else { renderer.giveBackForWindowRest(all: false) }
+                }
+            }
+            runtime.enterWindowTurn()
+            defer { runtime.leaveWindowTurn() }
             let polling = didPollForFrame ? wakeDeadline != nil : pollDesktopFrame(at: now)
             didPollForFrame = false
             runtime.nativeMaterials = nativeMaterials
-            let frame = renderer.frame(runtime, at: now)
+            renderer.setFrameWake(runtime.waker)
+            runtime.offscreenExtentLimit = Int(clamping: renderer.gpuHandle()?.limits.maxTextureDimension2D
+                                               ?? OverlaySizing.defaultMaxPhysDim)
+            let gate = overlayLoopGate(prewarm: settle, awaitingFrame: holdShapes, nativeMaterials: nativeMaterials)
+            let frame = runtime.overlayHostFrame(renderer, at: now, gate: gate) {
+                holdShapes && runtime.canHoldPassiveShapes
+                    ? runtime.holdPassiveShapes { renderer.frame(runtime, at: now) }
+                    : renderer.frame(runtime, at: now)
+            }
             materialsHandler?(frame.materials, runtime.pixelScale)
             finishOverlayEvaluation(polling: polling)
             return (frame, runtime.overlayInteractiveRegions(), runtime.isAnimating || compositor?.isAnimating == true)
@@ -6788,6 +8392,8 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         if forceSettle {
             runtime.settleReveal()
         }
+        runtime.enterWindowTurn()
+        defer { runtime.leaveWindowTurn() }
         let pollAskedNextFrame = pollDesktopFrame(at: now)
 
         let scene = runtime.frame(at: now)
@@ -6806,6 +8412,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     private func finishOverlayEvaluation(polling: Bool) {
+        if !inCanvas { drainPanelRequestsLocked() }
         isDirty = false
         isIdle = !(runtime.isAnimating || compositor?.isAnimating == true || polling)
     }
@@ -6813,13 +8420,13 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private func pollDesktopFrame(at now: Double) -> Bool {
         var pollAskedNextFrame = false
         if let pollHandler {
+            runtime.enterWindowTurn()
+            defer { runtime.leaveWindowTurn() }
             var s = runtime.state
-            var tx = Tx()
+            var tx = runtime.makeTx(at: now)
             let changed = pollHandler(&s, now, &tx)
             runtime.state = s
-            if changed {
-                runtime.markNeedsCommit(settle: tx.settleRequested)
-            }
+            _ = applyOverlayTxLocked(tx, at: now, changed: changed)
             let deadline = (tx.runtimeActions["wakeAfter"] as? Double).map { now + $0 }
             #if os(macOS)
             macPollDeadline = deadline
@@ -6832,6 +8439,133 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         return pollAskedNextFrame
     }
 
+    internal func canvasChanges(canvas: Vec2, pointer: Vec2?, scale: Float, at now: Double) -> InCanvas.OverlayChange {
+        lock.withLock {
+            let changed = applyInputLocked() != nil || canvasReposition || canvasKeyRequest != nil
+            if isVisible && !canvasAnnounced {
+                canvasAnnounced = true
+                if let availabilityHandler {
+                    runtime.update(at: now) { state, tx in availabilityHandler(&state, .available, &tx) }
+                }
+            }
+            let bounds = OverlayGeometry.localRectWithPointer(at: placementSpec, placement: options.legacyPlacement,
+                area: canvas, pointer: pointer.map { ($0.x, $0.y) }, policy: appliedPointerEdge)
+            let requested = canvasKeyRequest
+            canvasKeyRequest = nil
+            let reposition = canvasReposition
+            canvasReposition = false
+            return InCanvas.OverlayChange(rect: .fromXYWH(bounds[0], bounds[1], bounds[2], bounds[3]),
+                visible: isVisible, closed: isClosed, keys: requested, acceptsFocus: options.keyPolicy.takesKeys,
+                changed: changed, band: .overlay(options.level), reposition: reposition)
+        }
+    }
+
+    internal func canvasFrame(at now: Double, _ draw: () throws -> RenderFrame) rethrows -> RenderFrame {
+        try lock.withLock {
+            runtime.enterWindowTurn()
+            defer { runtime.leaveWindowTurn() }
+            let polling = pollDesktopFrame(at: now)
+            let frame = try draw()
+            finishOverlayEvaluation(polling: polling)
+            surfaceStats = OverlaySurfaceSnapshot(frameCount: surfaceStats.frameCount &+ 1,
+                pixelWidth: frame.width, pixelHeight: frame.height, backingScale: runtime.pixelScale,
+                srgbBlend: frame.srgbBlend, isVisible: isVisible, isDrawing: isVisible, isAnimating: runtime.isAnimating)
+            return frame
+        }
+    }
+
+    internal func connectCanvas(wake: Waker) {
+        let caps = lock.withLock {
+            var caps = OverlayCapabilities(captureExclusion: .unsupported,
+                nonactivatingKeys: options.keyPolicy.takesKeys ? .supported : .unsupported,
+                globalPointer: .unsupported)
+            caps.placement = .supported
+            caps.alwaysOnTop = .supported
+            caps.clickThrough = .supported
+            caps.idleInhibit = .unsupported
+            caps.shortcutsInhibit = .unsupported
+            cachedCapabilities = caps
+            runtime.waker.setCallback { wake.wake() }
+            return caps
+        }
+        onCreatedHandler?(OverlayCreated(capabilities: caps))
+    }
+
+    /// Prepare the client constraints before creating or moving the native
+    /// surface. Measurement leaves the committed scene untouched.
+    func prepareNativeFit(_ sizing: NativeOverlaySizing, liveSize: Vec2? = nil) -> OverlayGeometry.Placement {
+        lock.withLock {
+            let mode = sizing.config.mode
+            let changed = nativeSizing != sizing
+            nativeSizing = sizing
+            runtime.setOverlaySizing(sizing.config, workArea: mode.fitsAny ? sizing.workArea : nil,
+                                     maxPhysDim: sizing.maxPhysDim)
+            guard mode.fitsAny else { return placementSpec }
+            let base = sizing.base(placementSpec, options: options, liveSize: liveSize)
+            if runtime.windowViewport() != base || runtime.windowScale() != sizing.scale {
+                runtime.setViewport(base, pixelScale: sizing.scale)
+            }
+            let measured = changed || runtime.commitCount == 0 || runtime.isStale
+                ? runtime.measureContentSize(fitWidth: mode.fitsWidth, fitHeight: mode.fitsHeight)
+                : size
+            let fitted = sizing.resolved(base: base, measured: measured)
+            size = sizing.clientSize(current: size, fitted: fitted)
+            placementSpec.size = size
+            if runtime.windowViewport() != fitted {
+                runtime.setViewport(fitted, pixelScale: sizing.scale)
+            }
+            var resolved = placementSpec
+            resolved.size = fitted
+            return resolved
+        }
+    }
+
+    /// Poll before acquiring a drawable. If app work changed fitted content,
+    /// update the native extent before evaluating the frame at that size.
+    /// A GTK configure can span turns, so remember the poll until painting.
+    func prepareLiveFit(at now: Double, viewport: Vec2, scale: Float) -> OverlayGeometry.Placement? {
+        lock.withLock {
+            guard let sizing = nativeSizing, sizing.config.mode.fitsAny else { return nil }
+            if runtime.windowViewport() != viewport || runtime.windowScale() != scale {
+                runtime.setViewport(viewport, pixelScale: scale)
+            }
+            if !didPollForFrame {
+                didPollForFrame = true
+                _ = pollDesktopFrame(at: now)
+            }
+            guard runtime.isStale || runtime.livePending else { return nil }
+            let mode = sizing.config.mode
+            let measured = runtime.measureContentSize(fitWidth: mode.fitsWidth, fitHeight: mode.fitsHeight)
+            let next = sizing.resolved(base: viewport, measured: measured)
+            return recordNativeFit(sizing, next: next)
+        }
+    }
+
+    private func recordNativeFit(_ sizing: NativeOverlaySizing, next: Vec2) -> OverlayGeometry.Placement? {
+        let current = runtime.windowViewport()
+        size = sizing.clientSize(current: size, fitted: next)
+        placementSpec.size = size
+        guard OverlaySizing.sizeChanged(current: (current.x, current.y), next: (next.x, next.y),
+                                         scale: runtime.windowScale()) else { return nil }
+        isDirty = true
+        isIdle = false
+        var resolved = placementSpec
+        resolved.size = next
+        return resolved
+    }
+
+    /// A live layout may change independently of explicit handle requests.
+    /// Consume it once and never send the same rounded pixel size back to a
+    /// compositor that's already configured the requested bounds.
+    func takeNativeFit() -> OverlayGeometry.Placement? {
+        lock.withLock {
+            guard let raw = runtime.takeOverlayFit(), let sizing = nativeSizing,
+                  sizing.config.mode.fitsAny else { return nil }
+            let next = sizing.resolved(base: runtime.windowViewport(), measured: raw)
+            return recordNativeFit(sizing, next: next)
+        }
+    }
+
     #if os(Windows) || os(Linux)
     func desktopPresence() -> OverlayPresence { lock.withLock { overlayPresence } }
 
@@ -6839,29 +8573,144 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         lock.withLock { (placementSpec, options, isVisible) }
     }
 
-    func desktopRenderFrame(at now: Double, viewport: Vec2, scale: Float, renderer: PortableGLRenderer, prewarm: Bool = false)
-        -> (frame: RenderFrame, regions: [MotionRect], isAnimating: Bool, nextWake: Double?)? {
+    func desktopBackend(windows: Bool, layeredFailed: Bool = false) -> OverlayBackendChoice {
         lock.withLock {
-            guard prewarm || overlayPresence.isDrawing && !overlayPresence.isOccluded else { return nil }
+            OverlayBackendChoice.select(windows: windows, requested: options.renderer,
+                                        hasCompositor: compositor != nil, layeredFailed: layeredFailed)
+        }
+    }
+
+    func desktopSurface(_ description: String) {
+        lock.withLock { surfaceDescription = description }
+    }
+
+    func desktopRenderFrame(at now: Double, viewport: Vec2, scale: Float, renderer: PortableGLRenderer?,
+                            window: OpaquePointer? = nil, prewarm: Bool = false,
+                            layered: LayeredOverlayPainter? = nil, refreshMilliHz: UInt32? = nil,
+                            timer: Bool = false)
+        -> (frame: RenderFrame, regions: [MotionRect], isAnimating: Bool, nextWake: Double?, unchanged: Bool)? {
+        lock.withLock {
+            defer { runtime.flushWindowHaptics(play: false) }
+            guard !pollTerminalGpuLoss(), !layerConfigure.pending, prewarm || overlayPresence.isDrawing && !overlayPresence.isOccluded else { return nil }
+            guard renderer != nil || layered != nil else { return nil }
+            renderer?.setFrameWake(runtime.waker)
+            runtime.offscreenExtentLimit = renderer.map { Int(clamping: $0.gpuLimits.maxTextureDimension2D) }
             if prewarm { runtime.settleReveal() }
+            else {
+                trimActiveOverlay { effect in
+                    if effect == .trimUnused {
+                        renderer?.trimUnused()
+                        layered?.painter.trimUnused()
+                    } else {
+                        renderer?.giveBackForWindowRest(all: false)
+                        layered?.painter.giveBack(all: false)
+                    }
+                }
+            }
+            let resized = runtime.windowViewport() != viewport || runtime.windowScale() != scale
+            let eligible = !prewarm && renderer != nil && layered == nil && compositor == nil &&
+                overlayPresence.isShown && !overlayPresence.isOccluded
+            let resting = eligible && !resized && !isDirty && renderer === quietRenderer &&
+                runtime.canSettleComposite && !DesktopOverlayRegistry.shared.hasPendingWake(desktopID)
+            if timer { desktopQuiet.step(.timerDue(resting: resting)) }
+            let compare = desktopQuiet.step(.frameStarts).contains(.timerFrame)
+            let prior = compare ? desktopQuiet.presented : nil
+            forgetDesktopFrame()
             runtime.setViewport(viewport, pixelScale: scale)
-            let polling = pollDesktopFrame(at: now)
-            let frame = renderer.frame(runtime, at: now)
+            runtime.enterWindowTurn()
+            defer { runtime.leaveWindowTurn() }
+            let polling = didPollForFrame ? wakeDeadline != nil : pollDesktopFrame(at: now)
+            didPollForFrame = false
+            let backdrop = requestedOverlayBackdrop()
+            if let window {
+                runtime.syncOverlayBackdrop(window: window, requested: backdrop, viewport: viewport)
+            }
+            var frame: RenderFrame
+            let holdShapes = compare && runtime.canHoldPassiveShapes
+            if let layered {
+                layered.painter.registerTracker(runtime.residentCacheTracker)
+                layered.painter.attachMasks(to: runtime.textSystem.glyphAtlas)
+                frame = runtime.renderFrame(at: now, gpuSubtrees: true)
+            } else if let renderer {
+                let gate = overlayLoopGate(prewarm: prewarm, awaitingFrame: resized, nativeMaterials: runtime.nativeMaterials)
+                frame = runtime.overlayHostFrame(renderer, at: now, gate: gate) {
+                    runtime.withPassiveShapeMode(holdShapes ? .hold : .live) {
+                        renderer.frame(runtime, at: now)
+                    }
+                }
+            } else { return nil }
+            // Build before comparing: a timer may move a caret, change a
+            // surface revision, or queue a read without changing app state.
+            var candidate = compare ? runtime.desktopRestingFrame(frame, surface: .init()) : nil
+            let unchanged = candidate != nil && prior == candidate && frame.materials.isEmpty
+            if !unchanged {
+                if holdShapes, let promoted = renderer?.promotePassiveShapes(runtime) {
+                    frame = promoted
+                    candidate = nil
+                }
+                #if os(Linux)
+                if window != nil { runtime.windowEffects.wayland.preparePresent(frame, scale: scale, overlay: true) }
+                #endif
+            }
             materialsHandler?(frame.materials, runtime.pixelScale)
             finishOverlayEvaluation(polling: polling)
-            let next = [wakeDeadline, runtime.nextWakeDeadline(after: now)].compactMap { $0 }.min()
-            return (frame, runtime.overlayInteractiveRegions(), runtime.isAnimating || compositor?.isAnimating == true || runtime.hasPendingCommit || runtime.livePending, next)
+            let applicationPoll = pollHandler == nil ? nil : wakeDeadline
+            var other = runtime.nextWakeDeadline(after: now)
+            if applicationPoll != nil && other == applicationPoll {
+                other = runtime.nextWakeDeadline(after: now, includePaint: true, includePoll: false)
+                if other == applicationPoll { other = nil }
+            }
+            if pollHandler == nil, let wakeDeadline { other = min(other ?? wakeDeadline, wakeDeadline) }
+            let next = desktopPollPace.next(now: now, due: applicationPoll, other: other,
+                                             active: overlayPresence.isShown && !prewarm) { previous, anchor in
+                #if os(Windows)
+                return .desktop(now: now, refreshHz: Int32(clamping: (refreshMilliHz ?? 0) / 1000),
+                                previous: previous, polled: anchor)
+                #else
+                return .resolve(dwm: nil, monitorMillisHz: refreshMilliHz, previous: previous, anchor: anchor)
+                #endif
+            }
+            if eligible, next?.isFinite == true, frame.materials.isEmpty {
+                let snapshot = candidate ?? runtime.desktopRestingFrame(frame, surface: .init())
+                if unchanged {
+                    desktopQuiet.step(.presented(snapshot))
+                    quietRenderer = renderer
+                } else {
+                    pendingQuietFrame = snapshot
+                }
+            }
+            return (frame, runtime.overlayInteractiveRegions(), runtime.isAnimating || compositor?.isAnimating == true || runtime.hasPendingCommit || runtime.livePending, next, unchanged)
         }
     }
 
-    func desktopDraw(_ frame: RenderFrame, at time: Double, renderer: PortableGLRenderer) throws {
+    @discardableResult
+    func desktopDraw(_ frame: RenderFrame, at time: Double, renderer: PortableGLRenderer) throws -> CompositorActivity {
         try lock.withLock {
-            _ = try renderer.draw(frame, compositor: compositor, runtime: runtime, at: time)
+            let activity = frame.compositorActivity(compositor)
+            try renderer.draw(frame, compositor: compositor, runtime: runtime, at: time, activity: activity)
+            return activity
         }
     }
 
-    func desktopSubmitted(_ frame: RenderFrame, scale: Float) {
+    func desktopSubmitted(_ frame: RenderFrame, scale: Float, renderer: PortableGLRenderer?,
+                          activity: CompositorActivity? = nil, feedback: AfterPresentedTracker.Wait? = nil) {
         lock.withLock {
+            LaunchMarks.overlayPresented(prewarm: !overlayPresence.isDrawing)
+            if let feedback, let clock = runtime.presentationClock {
+                clock.submitted(feedback, frameSeq: nil)
+            } else {
+                runtime.submittedWithoutClock()
+            }
+            if let renderer {
+                desktopQuiet.step(.presented(pendingQuietFrame))
+                pendingQuietFrame = nil
+                quietRenderer = renderer
+                let submitted = activity ?? frame.compositorActivity(compositor)
+                runtime.recordPresentedDamage(submitted.presentedDamage(renderer.presentedDamageRects()))
+            }
+            #if os(Linux)
+            runtime.windowEffects.wayland.didPresent()
+            #endif
             surfaceStats = OverlaySurfaceSnapshot(frameCount: surfaceStats.frameCount &+ 1,
                 pixelWidth: frame.width, pixelHeight: frame.height, backingScale: scale, srgbBlend: runtime.srgbBlend,
                 isVisible: isVisible, isDrawing: overlayPresence.isDrawing,
@@ -6883,28 +8732,77 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     func desktopCreated(windowNumber: UInt32?, capabilities: OverlayCapabilities, description: String) {
+        guard !pollTerminalGpuLoss() else { return }
         lock.withLock {
-            availability = .available
             failure = nil
             cachedWindowNumber = windowNumber
             cachedCapabilities = capabilities
             surfaceDescription = description
+            setAvailabilityLocked(.available)
         }
-        onCreatedHandler?(OverlayCreated(windowNumber: windowNumber, capabilities: capabilities))
+        if !isClosed { onCreatedHandler?(OverlayCreated(windowNumber: windowNumber, capabilities: capabilities)) }
     }
 
     func desktopClosed() {
-        lock.withLock { cachedWindowNumber = nil; cachedCapabilities = OverlayCapabilities(); surfaceDescription = nil }
+        lock.withLock {
+            positionOwner.step(.windowReleased)
+            layerConfigure.step(.cancel)
+            isFrameless = overlayPresence.isFrameless
+            desktopPollPace.reset()
+            forgetDesktopFrame()
+            cachedWindowNumber = nil
+            cachedCapabilities = OverlayCapabilities()
+            surfaceDescription = nil
+        }
     }
 
     func desktopCapabilities(_ capabilities: OverlayCapabilities) {
         lock.withLock { cachedCapabilities = capabilities }
     }
 
+    /// A nonterminal configuration failure drops this native owner, not
+    /// the handle. Release after returning from the GTK/Win32 draw callback.
+    func desktopSurfaceRefused(_ message: String) {
+        let refused = lock.withLock {
+            guard !isClosed else { return false }
+            drainPanelRequestsLocked(discardShell: true)
+            _ = runtime.takeOverlayFit()
+            runtime.discardPresentations()
+            didPollForFrame = false
+            hide()
+            sendDesktop(.discardSurface)
+            failure = message
+            setAvailabilityLocked(.unavailable)
+            return true
+        }
+        if refused { reportUnavailable(message) }
+    }
+
     func desktopFailure(_ message: String) {
-        lock.withLock { availability = .unavailable; failure = message }
+        lock.withLock {
+            failure = message
+            setAvailabilityLocked(.unavailable)
+        }
+        reportUnavailable(message)
     }
     #endif
+
+    // A diagnostic listener may inspect the handle or ask it to close. The
+    // availability change must be complete before calling application code.
+    private func reportUnavailable(_ reason: String) {
+        Diagnostic.emit(.overlay, .error, .overlayUnavailable, window: name,
+                        message: "overlay \(name) can't show: \(reason)")
+    }
+
+    func reportFeatureFallback(_ reason: String) {
+        RuneStandardIO.error("rune: \(reason)\n")
+        Diagnostic.emit(.overlay, .degraded, .overlayFeatureFallback, window: name, message: reason)
+    }
+
+    func reportPresentFailure(_ reason: String) {
+        RuneStandardIO.error("rune: \(reason)\n")
+        Diagnostic.emit(.overlay, .error, .overlayPresentFailed, window: name, message: reason)
+    }
 
     func withLockedRuntime<R>(_ body: (Runtime<State>) -> R) -> R {
         lock.lock()
@@ -6914,6 +8812,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
 
     #if os(macOS)
     private func runOnMainActor(_ work: @escaping @MainActor () -> Void) {
+        guard !inCanvas else { return }
         if Thread.isMainThread {
             MainActor.assumeIsolated { work() }
         } else {
@@ -6959,5 +8858,274 @@ public enum WebSceneExporter {
         </body>
         </html>
         """
+    }
+}
+
+// MARK: - Overlay handle commands on a virtual clock
+
+extension OverlayHandle {
+    private func enqueueHeadlessVisibility(_ event: HeadlessOverlayPresence.Event) -> Bool {
+        lock.withLock {
+            guard let headless else { return false }
+            if !isClosed { headless.request = event }
+            return true
+        }
+    }
+
+    internal var headlessConfig: ConfiguredOverlay<State>? { lock.withLock { headless?.configured } }
+
+    internal func headlessStatus() -> (drawing: Bool, accepting: Bool, opacity: Float, pending: Bool, fading: Bool) {
+        lock.withLock {
+            guard let headless, !isClosed else { return (false, false, 0, false, false) }
+            let p = headless.presence
+            let pending = headless.request != nil || canvasReposition || canvasKeyRequest != nil
+                || pendingInput != nil || !injectedPointers.isEmpty || runtime.closeWindowRequested
+            return (p.drawing, p.acceptsInput, p.alpha(at: headless.virtualTime), pending, p.fading)
+        }
+    }
+
+    internal func headlessGeometry() -> (OverlayGeometry.Placement, OverlayOptions) {
+        lock.withLock { (placementSpec, options) }
+    }
+
+    /// Initial resolution can precede the first request drain. Consume the
+    /// pending placement with its geometry so the next pointer sample keeps
+    /// the display chosen at creation unless a new request arrives.
+    internal func takeHeadlessPlacement() -> (
+        OverlayGeometry.Placement, OverlayOptions, PointerEdgePolicy, dirty: Bool, retarget: Bool
+    ) {
+        lock.withLock {
+            defer {
+                canvasReposition = false
+                retargetDisplay = false
+            }
+            return (placementSpec, options, appliedPointerEdge, canvasReposition, retargetDisplay)
+        }
+    }
+
+    internal func prepareHeadless(startShown: Bool, wake: Waker) {
+        lock.withLock {
+            guard let headless, !isClosed, !headless.prepared else { return }
+            headless.prepared = true
+            runtime.waker.setCallback { wake.wake() }
+            if !didRunSetup, let setupHandler {
+                didRunSetup = true
+                runtime.runInitialSetup(setupHandler, then: nil, waker: runtime.waker)
+                runtime.markNeedsCommit(settle: true)
+            }
+            var caps = OverlayCapabilities(
+                captureExclusion: options.excludeFromCapture ? .requested : .unsupported,
+                nonactivatingKeys: options.keyPolicy.takesKeys ? .supported : .unsupported,
+                globalPointer: .unsupported
+            )
+            caps.placement = .supported
+            caps.alwaysOnTop = .supported
+            caps.clickThrough = .supported
+            cachedCapabilities = caps
+            setAvailabilityLocked(.available)
+            if case .hide = headless.request {
+                headless.presence = .hidden
+            } else if startShown && !isClosed {
+                headless.presence = .shown
+                overlayPresence = .shown(occluded: false)
+                isVisible = true
+                isFrameless = false
+            }
+            runtime.setLiveVisible(headless.presence.acceptsInput)
+            if isVisible || options.prewarm { notifyHeadlessCreated(headless) }
+        }
+    }
+
+    private func notifyHeadlessCreated(_ host: HeadlessOverlayState<State>) {
+        guard !host.created, !isClosed else { return }
+        host.created = true
+        onCreatedHandler?(OverlayCreated(capabilities: cachedCapabilities))
+    }
+
+    private func stepHeadlessPresence(_ event: HeadlessOverlayPresence.Event,
+                                      _ host: HeadlessOverlayState<State>, at now: Double) {
+        host.virtualTime = now
+        let effects = host.presence.step(event, at: now)
+        for effect in effects {
+            switch effect {
+            case .revealed:
+                _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .shown)
+                if !options.animateReveal { runtime.settleReveal() }
+                canvasReposition = true
+                retargetDisplay = true
+                resumeLiveLocked()
+                isDirty = true
+            case .inputStopped:
+                keyHold.step(.release)
+                stopOverlayInput(at: now)
+                runtime.refuseFileDialog(OverlayFileDialogs.hiddenReason, at: now)
+                runtime.cancelShares(at: now)
+                runtime.cancelUserPresence()
+                injectedPointers.clear()
+                _ = pointerOwnership.step(.reset)
+            case .hidden:
+                runtime.discardPresentations()
+                runtime.setLiveVisible(false)
+                screenTransformStorage = nil
+                _ = stepOverlayAfterHidden(phase: &afterHiddenPhase,
+                    event: .hidden(usesSync: false, surfaceDestroyed: false))
+            }
+        }
+        isVisible = host.presence.acceptsInput
+        isFrameless = !host.presence.drawing
+        if case let .fadingOut(start, duration, _) = host.presence {
+            overlayPresence = .fadingOut(until: start + duration, length: duration, occluded: false)
+        } else {
+            overlayPresence = isVisible ? .shown(occluded: false) : .hidden(releaseAt: nil)
+        }
+        if isVisible { notifyHeadlessCreated(host) }
+    }
+
+    internal func tickHeadlessPresence(at now: Double) {
+        let hidden = lock.withLock {
+            guard let headless, !isClosed else { return false }
+            stepHeadlessPresence(.tick, headless, at: now)
+            return !headless.presence.drawing
+        }
+        if hidden { flushAfterHiddenTurn() }
+    }
+
+    internal func drainHeadlessRequests(at now: Double) -> HeadlessOverlayChanges {
+        let result = lock.withLock {
+            var changes = HeadlessOverlayChanges()
+            guard let headless, !isClosed else {
+                changes.releaseKeys = true
+                return changes
+            }
+            headless.virtualTime = now
+            _ = applyInputLocked()
+            if let request = headless.request {
+                headless.request = nil
+                stepHeadlessPresence(request, headless, at: now)
+                switch request {
+                case .show: changes.front = true
+                case .hide: changes.releaseKeys = true
+                case .tick: break
+                }
+            }
+            switch canvasKeyRequest {
+            case .take where options.keyPolicy.takesKeys && headless.presence.acceptsInput:
+                changes.front = true
+                changes.keys = true
+            case .release: changes.releaseKeys = true
+            default: break
+            }
+            canvasKeyRequest = nil
+            if runtime.closeWindowRequested {
+                runtime.clearShellRequests()
+                stepHeadlessPresence(.hide(0), headless, at: now)
+                changes.releaseKeys = true
+            }
+            changes.placementDirty = canvasReposition
+            changes.reposition = changes.placementDirty ||
+                (positionOwner == .managed && FollowMode(options).isActive && headless.presence.drawing)
+            return changes
+        }
+        if !headlessStatus().drawing { flushAfterHiddenTurn() }
+        return result
+    }
+
+    internal func rejectHeadless(_ reason: String) {
+        lock.withLock { failure = reason }
+        close()
+        reportUnavailable(reason)
+    }
+}
+
+extension OverlayHandle {
+    /// A handle override is observable immediately, including before a deferred
+    /// builder has connected its spec. The host reconciles visibility on wake.
+    public func setSuspendDuringFileDialog(_ enabled: Bool) {
+        let wake: Waker? = lock.withLock {
+            guard !isClosed, fileDialogs.policy != enabled else { return nil }
+            fileDialogs.policy = enabled
+            watchFileDialogsLocked()
+            return started?.waker
+        }
+        wake?.wake()
+    }
+
+    public func suspendsDuringFileDialog() -> Bool {
+        lock.withLock { fileDialogs.policy == true }
+    }
+
+    private func watchFileDialogsLocked() {
+        guard !inCanvas, fileDialogs.policy == true, let runtime = started else {
+            fileDialogs.watch = nil
+            return
+        }
+        if fileDialogs.watch == nil {
+            #if os(macOS)
+            // A presenter can announce a change while its own panel is locked.
+            // Post to AppKit before acquiring any sibling's overlay lock.
+            let wake = Waker { [target = runtime.waker] in
+                DispatchQueue.main.async { target.wake() }
+            }
+            #else
+            let wake = runtime.waker
+            #endif
+            fileDialogs.watch = .init(fileDialogs.activity, wake: wake)
+        }
+    }
+
+    private func reconcileDialogVisibility(at now: Double) {
+        let effect = fileDialogs.suspension.step(.sync(active: fileDialogs.activity.isActive,
+            policy: fileDialogs.policy == true, shown: isVisible))
+        switch effect {
+        case .suspendHide: hidePanel(0, now: now, suspending: true)
+        case .restoreShow, .showNow: show()
+        case nil: break
+        }
+    }
+
+    /// Called by the owning event loop, including while no panel is mapped.
+    /// Process completion before the next runtime poll so an answer callback
+    /// observes the restored visibility, even for the legacy openFiles API.
+    @MainActor
+    func serviceOverlayFileDialogs(at now: Double, present: OverlayFileDialogs.Present? = nil) {
+        lock.withLock {
+            guard !isClosed, !gpuLoss.isFailed, let runtime = started else { return }
+            #if os(macOS) || os(Linux) || os(Windows)
+            if !inCanvas { attachOverlayInspectionIfNeeded() }
+            let inspecting = fileDialogs.inspector?.closed == false
+            #else
+            let inspecting = false
+            #endif
+            if runtime.closeWindowRequested && !inCanvas { drainPanelRequestsLocked() }
+            if let answer = fileDialogs.takeAnswer() { fileDialogs.awaitingDelivery = answer }
+            let requested = runtime.fileDialog != nil || runtime.hasOpenFilesDialog()
+            if !isVisible && !fileDialogs.suspended {
+                fileDialogs.virtual(false)
+                if requested {
+                    runtime.refuseFileDialog(OverlayFileDialogs.hiddenReason, at: now)
+                    runtime.releaseInputHold()
+                    isDirty = true
+                }
+            } else if inspecting && runtime.fileDialog?.photos == nil {
+                // Expose the untouched request to the inspector instead of
+                // launching an OS picker from a scripted inspection session.
+                fileDialogs.virtual(requested && fileDialogs.awaitingDelivery == nil)
+            } else if !fileDialogs.active, fileDialogs.awaitingDelivery == nil,
+                      let pending = runtime.takeHostedFileDialog(at: now) {
+                runtime.releaseInputHold()
+                isDirty = true
+                isIdle = false
+                fileDialogs.open(pending, wake: runtime.waker, present: present ?? OverlayFileDialogs.present)
+                if let answer = fileDialogs.takeAnswer() { fileDialogs.awaitingDelivery = answer }
+            }
+            reconcileDialogVisibility(at: now)
+            if !fileDialogs.suspended, let (pending, result) = fileDialogs.awaitingDelivery {
+                fileDialogs.awaitingDelivery = nil
+                runtime.answerHostedFileDialog(pending, result, at: now)
+                runtime.releaseInputHold()
+                isDirty = true
+                isIdle = false
+            }
+        }
     }
 }

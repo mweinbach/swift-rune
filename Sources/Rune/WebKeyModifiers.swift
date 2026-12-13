@@ -55,12 +55,10 @@ public struct WebKeyModifierState: Sendable, Equatable, Hashable {
     /// Command / Windows key) does. With AltGraph held, the Ctrl+Alt a Windows European layout
     /// reports is the AltGr shift, not a chord (`#1226`).
     public var mods: Mods {
-        var mods = Mods(shift: shift, ctrl: ctrl, alt: alt, cmd: meta, logo: meta)
-        if altGraph {
-            mods.ctrl = false
-            mods.alt = false
-        }
-        return mods
+        // web_mods publishes the shortcut bit as well as the physical
+        // modifier. Chord resolution still distinguishes Control from Meta.
+        let control = ctrl && !altGraph
+        return Mods(shift: shift, ctrl: control, alt: alt && !altGraph, cmd: meta || control, logo: meta)
     }
 
     /// Whether any lock key is latched.

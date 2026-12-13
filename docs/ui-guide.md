@@ -274,6 +274,12 @@ text("Build succeeded")
 
 Shorthand helpers are also available directly on `text(...)`: `.size(18)`, `.semibold()`, `.mono()`, `.color(...)`.
 
+### Paragraph justification
+
+Use `TextStyle().wrapped().justifyTotalFit()` when you want line breaks chosen across a whole paragraph. Rune can tighten or loosen spaces to fit the measure. Ordinary `.justify()` keeps the existing line breaks. Total fit applies to proportional, left-to-right paragraphs. Text with tabs, hanging indents, or block insets uses ordinary layout.
+
+For a custom typesetter, import `RuneJustify` and pass measured words to `Paragraph`. The solver takes a list of line widths and repeats the last width for subsequent lines. The resulting line ranges use word indices.
+
 ### Vector Icons (`SVGIcon`)
 
 Render crisp, resolution-independent vector icons at any scale:
@@ -337,6 +343,24 @@ if let pixels = handle.pixels {
 ```
 
 Rune automatically triggers a repaint when decoding finishes and supports animated GIF and WebP/APNG playback.
+
+### Video streams and frame timing
+
+Use `MediaInfo.probe` to read a file or stream's duration, frame interval, dimensions, audio presence, and color gamut. Run the probe off the UI thread because it can block on I/O.
+
+```swift
+let stream = MediaStream.fromBytes(data, mime: "video/mp4", ext: "mp4")
+let source = MediaSource.stream(stream)
+let info = try MediaInfo.probe(source)
+```
+
+For random-access data, implement `ByteStream` and wrap the provider in `MediaStream`. Apple's decoder reads requested ranges. Linux and web playback currently buffer the whole stream. Windows playback requires a file or URL.
+
+`HttpRangeStream` accepts a `RangeFetcher` supplied by the app. Use a transport that returns redirects to Rune and checks the resolved network destination against your access policy. The stream validates responses and keeps recent chunks in memory. Call `notifySeek` after a seek to cancel stale work.
+
+For audio review, `WaveformMipmap` builds successively coarser levels from PCM samples. `ShuttleTransport` handles J, K, and L for reverse, pause, and forward playback. Feed its rendered samples to your audio output.
+
+`MediaFrameClock` maps audio time to frame indices using an exact `FrameRate`. Use `.stepped(.ntsc29_97)` for frame-by-frame review. `FrameRingCache` limits memory and concurrent decoding while scrubbing. Both use 128-bit arithmetic and require macOS 15, iOS 18, tvOS 18, watchOS 11, or visionOS 2 on Apple platforms.
 
 ---
 

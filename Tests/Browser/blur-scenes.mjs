@@ -79,3 +79,29 @@ const cases = [
 ];
 
 export { width, height, scene, nestedScene, sigmas, cases, draw };
+
+// At each depth the colors are distinct, so a tile reading the next tile,
+// swapping its origin or sampling the wrong page fails even at full alpha.
+export function packedScene() {
+    const items = [], probes = [], rgb = [];
+    const end = () => instance([0, 0, 0, 0], [], [0, 9, 0, 0]);
+    for (let i = 0; i < 12; ++i) {
+        const x = 9 + 32 * (i % 4), y = 8 + 30 * Math.floor(i / 4);
+        const box = [x, y, 20, 20], color = [Number(i % 3 === 0), Number(i % 3 === 1), Number(i % 3 === 2)];
+        items.push(instance(box, [0, 0, 0, 1], [0, 8, i % 2 ? 2 : 0.9, 0]));
+        if (i % 4 === 0) items.push(instance(box, [0, 0, 0, 1], [0, 8, 1, 0]));
+        items.push(instance(box, [...color, 1], [0, 0, 0, 0]), end());
+        if (i % 4 === 0) items.push(end());
+        probes.push([x + 10, y + 10]);
+        rgb.push(...color.map(c => 255 * c));
+    }
+    return {items, probes, rgb};
+}
+
+export function checkAtlas(renderer, tiles, pages, passes, reusedPages = 0) {
+    const {blurAtlasStats: stats} = renderer.frameRenderer;
+    if (stats?.tiles !== tiles || stats.pages !== pages || stats.passes !== passes ||
+        stats.reusedPages !== reusedPages) {
+        throw new Error('unexpected blur batch ' + JSON.stringify(stats ?? renderer.info));
+    }
+}

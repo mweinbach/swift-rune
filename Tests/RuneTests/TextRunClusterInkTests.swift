@@ -23,9 +23,24 @@ struct TextRunClusterInkTests {
         try #require(DefaultFonts.registerIfNeeded())
         let sample = "漢字、かな。 漢字"
         let style = TextStyle(size: 13, lineHeight: 20, family: .monospace, wrap: .wrap)
-        let shaped = TextSystem().shape(text: sample, style: style, maxWidth: 72, pixelScale: 1)
-        #expect(shaped.lineCount == 1)
-        #expect(shaped.size.x == 71.90625)
+        let system = TextSystem()
+        // No ui-monospace face is installed here. The sans fallback (Inter)
+        // supplies the primary digit (1292 units) and space (576). Quantize
+        // wide clusters to two digit cells, but keep the ASCII space natural.
+        // Use the design advances before the final 1/64 px layout rounding.
+        func checkWidths(digit: Float, space: Float) {
+            let shaped = system.shape(text: sample, style: style, maxWidth: nil, pixelScale: 1)
+            #expect(shaped.lineCount == 1)
+            #expect(abs(shaped.size.x - (16 * digit + space)) < 0.01)
+            let wrapped = system.shape(text: sample, style: style, maxWidth: 72, pixelScale: 1)
+            // Both faces fit four wide graphemes on each line. The second
+            // line also includes the single space.
+            #expect(wrapped.lineCount == 2)
+            #expect(abs(wrapped.size.x - (8 * digit + space)) < 0.01)
+        }
+        checkWidths(digit: 13 * 1292 / 2048, space: 13 * 576 / 2048)
+        #expect(system.setFamilies(sans: "Inter", mono: "IBM Plex Mono"))
+        checkWidths(digit: 13 * 600 / 1000, space: 13 * 600 / 1000)
 
         // Inter's glyph zero advances 1344 design units at 2048 units per em.
         // Four-byte Han scalars exercise both the native and indexed caret paths.

@@ -6,6 +6,7 @@ import Foundation
 internal extension Runtime {
     /// Which way the selection runs: focus before anchor (`toolbar.rs` `Runtime::selection_backward`).
     func virtualSelectionBackward() -> Bool {
+        if selectionState.coordinator.phase.selection?.hostOwned == true { return virtualSelection()?.backward ?? false }
         guard let h = selectionHolderEnd(), let f = focusHolderEnd(h) else { return false }
         if f != h { return selectionTreeOrder(of: f) < selectionTreeOrder(of: h) }
         guard let sel = selectionState.coordinator.phase.selection else { return false }
@@ -13,7 +14,7 @@ internal extension Runtime {
     }
 
     /// `path` relative to `base`'s: empty for `base` itself, else the rest past `base/`, else whole.
-    private func pathRelative(_ path: String, to base: String?) -> String {
+    func pathRelative(_ path: String, to base: String?) -> String {
         guard let base else { return path }
         if path == base { return "" }
         return path.hasPrefix(base + "/") ? String(path.dropFirst(base.count + 1)) : path
@@ -38,7 +39,7 @@ internal extension Runtime {
     }
 
     /// Mounted text `j` as a piece with `range` selected (`Runtime::selected_piece`).
-    private func mountedPiece(_ j: Int, _ range: Range<Int>, base: String?) -> SelectedText {
+    func mountedPiece(_ j: Int, _ range: Range<Int>, base: String?) -> SelectedText {
         let n = flatNodes[j]
         let content = selectionAllowed(j) ? n.el.selectableContent : nil
         return selectionPiece(path: n.path, key: n.key, content: content?.displayed ?? "", uncopied: content?.uncopied ?? [],
@@ -46,7 +47,7 @@ internal extension Runtime {
     }
 
     /// Offscreen text `t` as a piece with `range` selected (`offscreen_piece`).
-    private func offscreenPiece(_ t: OffscreenSelectable, _ range: Range<Int>, base: String?) -> SelectedText {
+    func offscreenPiece(_ t: OffscreenSelectable, _ range: Range<Int>, base: String?) -> SelectedText {
         selectionPiece(path: t.path, key: t.key, content: t.text, uncopied: t.uncopied, source: t.source, range: range, base: base)
     }
 
@@ -61,13 +62,26 @@ internal extension Runtime {
     }
 
     /// Where mounted text `j` was drawn, as copying reads it to tell cells side by side.
-    private func copyBox(_ j: Int) -> MotionRect {
+    func copyBox(_ j: Int) -> MotionRect {
         presentedRectByPath[flatNodes[j].path] ?? flatNodes[j].targetRect
     }
 
     /// What copying a selection that reaches unmounted virtual rows puts on the clipboard:
     /// text and HTML (`Runtime::copy_virtual_content`, `f90d09d0e` + `7b5713bd4`).
     func copyVirtualContent() -> (text: String, html: String?)? {
+        if let (a, b) = activeHostEndpoints() {
+            guard let pair = resolveHostPair(a, b) else { return nil }
+            let provider = selectionCopyOwner(pair.0.mounted ?? pair.0.list, pair.1.mounted ?? pair.1.list)
+            guard let selection = collectHostSelection(a, b, base: provider),
+                  !selection.text.isEmpty || selection.truncated() else { return nil }
+            if let provider {
+                let el = flatNodes[provider].el
+                if let text = el.invokeSelectionCopy(selection) {
+                    return (text, el.hasSelectionCopyHtmlHandler ? el.invokeSelectionCopyHtml(selection) : copySelectionHTML())
+                }
+            }
+            return (selection.text, copySelectionHTML())
+        }
         guard let h = selectionHolderEnd(), let f = focusHolderEnd(h) else { return nil }
         // An offscreen end counts as its live list.
         guard let n0 = h.mountedIdx ?? h.listIdx, let n1 = f.mountedIdx ?? f.listIdx,
@@ -106,7 +120,16 @@ internal extension Runtime {
     /// pinned row from what it keeps), then the group's mounted texts after the list. Building
     /// stops past `VirtualCopyLimits.maxRows` unbuilt rows or `VirtualCopyLimits.maxBytes` of
     /// text, and the text collected so far is cut on a character boundary at the byte bound.
-    func collectVirtualSelection(base: Int?) -> TextSelection? {
+    func collectVirtualSelection(base: Int?, mountedOnly: Bool = false) -> TextSelection? {
+        collectVirtualSelection(base: base, mountedOnly: mountedOnly, textOnly: false)
+    }
+
+    func collectVirtualSelection(base: Int?, mountedOnly: Bool, textOnly: Bool) -> TextSelection? {
+        if let (a, b) = activeHostEndpoints() {
+            guard let selection = collectHostSelection(a, b, base: base, mountedOnly: mountedOnly),
+                  !selection.text.isEmpty || selection.truncated() else { return nil }
+            return selection
+        }
         guard let h = selectionHolderEnd(), let f = focusHolderEnd(h),
               let sel = selectionState.coordinator.phase.selection else { return nil }
         let basePath = base.flatMap { $0 < flatNodes.count ? flatNodes[$0].path : nil }
@@ -138,6 +161,7 @@ internal extension Runtime {
            let src = virtualSelectionSources[flatNodes[l0].path] {
             var texts: [SelectedText] = []
             var out = CopyJoin.Builder()
+            var hitCap = false
             for t in offscreenRowSelectables(listPath: src.listPath, src: src, row: firstEnd.rowIndex) where t.group == gPath {
                 let ord = VirtualTreeOrder(slot: l0 * 2 + 1, row: firstEnd.rowIndex, sub: t.orderInRow)
                 if ord < firstOrd || ord > lastOrd { continue }
@@ -146,7 +170,7 @@ internal extension Runtime {
                 let b = ord == lastOrd ? min(lastByte, len) : len
                 if a >= b { continue }
                 let piece = offscreenPiece(t, a..<b, base: basePath)
-                let hitCap = out.push(
+                hitCap = out.push(
                     piece.text,
                     fromStart: CopyJoin.fromStart(range: a..<b, len: len, uncopied: t.uncopied),
                     copyBreakBefore: t.copyBreakBefore, copyBreakAfter: t.copyBreakAfter, copyPrefix: t.copyPrefix,
@@ -156,7 +180,7 @@ internal extension Runtime {
                 if hitCap { break }
             }
             let text = out.finish()
-            return text.isEmpty ? nil : TextSelection(texts: texts, text: text, backward: backward)
+            return text.isEmpty ? nil : TextSelection(texts: texts, text: text, backward: backward, truncated: hitCap)
         }
 
         // General group selection spanning a virtual list.
@@ -178,6 +202,7 @@ internal extension Runtime {
         var unbuiltRows = 0
         var prevMounted: Int? = nil
         var hitCap = false
+        var skippedUnbuilt = false
 
         func appendMounted(_ j: Int) -> Bool {
             let ord = selectionTreeOrder(mountedIdx: j)
@@ -223,8 +248,37 @@ internal extension Runtime {
             let pinned = virtualSelectionPinnedRows(listPath)
 
             if rowStart <= rowEnd {
-                rows: for r in rowStart...rowEnd {
-                    if src.mounted.contains(r) {
+                // Implicit snapshots of a sparse selection must not walk the gap
+                // between endpoints. Visit just the window, sticky header and pins.
+                let bounds = rowStart..<(rowEnd + 1)
+                let header = virtualLists[listPath]?.pinnedHeader
+                var candidates: [Int] = []
+                if mountedOnly {
+                    var rows = Set(src.mounted.clamped(to: bounds))
+                    if let header, bounds.contains(header) { rows.insert(header) }
+                    for key in pinned {
+                        if let i = src.places.index(of: key), bounds.contains(i) { rows.insert(i) }
+                    }
+                    candidates = rows.sorted()
+                    skippedUnbuilt = candidates.count < bounds.count
+                }
+                var compact = candidates.makeIterator()
+                var all = bounds.makeIterator()
+                // Plain copy does not expose per-piece keys or paths. A
+                // complete interior row can therefore be streamed directly
+                // into the output, including its table separators. Endpoint
+                // rows, pins and frozen text still use the identity-aware path.
+                let stream = textOnly && !mountedOnly && frozenSelectionTexts.isEmpty
+                    && !flatNodes[listNode].effectiveInert && selectionGroupPath(atOrAbove: listNode) == gPath
+                let scope = stream && src.isIndexed
+                    ? MemoBuildScope(cache: MemoCache(), envHash: lastViewMemoEnvHash,
+                                     geometry: MemoGeometry(), pass: 1) : nil
+                let recording = stream && TrackedRecorder.isRecording
+                var previousRow: Int?
+                rows: while let r = mountedOnly ? compact.next() : all.next() {
+                    if let previousRow, previousRow + 1 != r { prevMounted = nil }
+                    previousRow = r
+                    if src.mounted.contains(r) || header == r {
                         let rowPath = "\(listPath)/@\(src.keys[r])"
                         guard let rowNode = nodeByPath[rowPath], rowNode > listNode, rowNode <= listEnd,
                               flatNodes[rowNode].path == rowPath, flatNodes[rowNode].parentIndex == listNode else { continue }
@@ -238,8 +292,24 @@ internal extension Runtime {
                         prevMounted = nil
                         // A pinned row is read from what it keeps; any other is built, within the bounds.
                         if !pinned.contains(src.keys[r]) {
+                            if mountedOnly { skippedUnbuilt = true; continue }
                             if unbuiltRows >= VirtualCopyLimits.maxRows || out.byteCount >= cap { hitCap = true; break rows }
                             unbuiltRows += 1
+                            if stream && r > rowStart && r < rowEnd {
+                                let row: El<State>
+                                if let scope, let builder = src.source {
+                                    scope.resetForVirtualRow()
+                                    if scope.cache.len > 0 { scope.cache.invalidateAll() }
+                                    row = MemoScope.$current.withValue(scope) {
+                                        if recording { return trackedReads { builder.build(state, r) }.0 }
+                                        return builder.build(state, r)
+                                    }
+                                } else if src.storedChildren.indices.contains(r) {
+                                    row = src.storedChildren[r]
+                                } else { continue }
+                                if out.appendInteriorRow(row, cap: cap) { hitCap = true; break rows }
+                                continue
+                            }
                         }
                         var firstInRow = true
                         for t in offscreenRowSelectables(listPath: listPath, src: src, row: r) where t.group == gPath {
@@ -268,21 +338,75 @@ internal extension Runtime {
             if !hitCap {
                 var j = listEnd + 1
                 while j < flatNodes.count, insideG(j) {
-                    if selectionMember(j, group: gPath), appendMounted(j) { break }
+                    if selectionMember(j, group: gPath), appendMounted(j) { hitCap = true; break }
                     j += 1
                 }
             }
         }
 
         let text = out.finish()
-        return text.isEmpty ? nil : TextSelection(texts: texts, text: text, backward: backward)
+        return text.isEmpty ? nil : TextSelection(texts: texts, text: text, backward: backward, truncated: hitCap || skippedUnbuilt)
     }
 
     /// The offscreen text an unmounted end names, from its row built on demand.
-    private func offscreenText(of end: SelectionEndRef) -> OffscreenSelectable? {
+    func offscreenText(of end: SelectionEndRef) -> OffscreenSelectable? {
         guard end.mountedIdx == nil, let l = end.listIdx, l < flatNodes.count,
               let src = virtualSelectionSources[flatNodes[l].path] else { return nil }
         return offscreenRowSelectables(listPath: src.listPath, src: src, row: end.rowIndex)
             .first { $0.orderInRow == end.orderInRow && $0.path == end.path }
+    }
+}
+
+private extension CopyJoin.Builder {
+    /// Stream an unmounted row without materializing an OffscreenSelectable,
+    /// SelectedText, path prefix and sibling-key dictionary for each leaf.
+    mutating func appendInteriorRow<State>(_ row: borrowing El<State>, cap: Int) -> Bool {
+        var first = true
+        var truncated = false
+        _ = appendInterior(row, cap: cap, beside: false, first: &first, truncated: &truncated)
+        return truncated
+    }
+
+    private func containsSelectable<State>(_ el: borrowing El<State>) -> Bool {
+        if el.layout.displayNone || el.isInert { return false }
+        if el.selectableAuthoredText != nil { return true }
+        for child in el.children.indices where containsSelectable(el.children[child]) { return true }
+        return false
+    }
+
+    private mutating func appendInterior<State>(
+        _ el: borrowing El<State>, cap: Int, beside: Bool, first: inout Bool, truncated: inout Bool
+    ) -> Bool {
+        guard !el.layout.displayNone, !el.isInert else { return false }
+        // Nested groups own their text. Their presence still marks a
+        // side-by-side predecessor when computing the next cell's join.
+        if el.isSelectionGroup { return containsSelectable(el) }
+        var hadMember = false
+        if let content = el.selectableContent {
+            hadMember = true
+            let length = content.displayed.utf8.count
+            if length > 0 {
+                let breaks = el.copyBreaksPair
+                let copied = CopyJoin.copySlice(in: content.displayed, range: 0..<length,
+                                                uncopied: content.uncopied, source: content.source)
+                truncated = push(copied, fromStart: true, copyBreakBefore: breaks.before,
+                                 copyBreakAfter: breaks.after, copyPrefix: el.copyPrefixString,
+                                 beside: !first && beside, cap: cap)
+                first = false
+                if truncated { return true }
+            }
+        }
+        if !el.children.isEmpty {
+            let horizontal = el.layout.displayMode == .flex
+                && (el.layout.direction == .row || el.layout.direction == .rowReverse)
+            for child in el.children.indices {
+                if appendInterior(el.children[child], cap: cap, beside: hadMember ? horizontal : beside,
+                                  first: &first, truncated: &truncated) {
+                    hadMember = true
+                    if truncated { break }
+                }
+            }
+        }
+        return hadMember
     }
 }

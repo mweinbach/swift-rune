@@ -1,5 +1,6 @@
 import Foundation
 import RuneMotion
+import RunePreview
 import RuneRef
 import RuneTaffy
 
@@ -161,17 +162,9 @@ public extension El {
         return copy
     }
 
-    /// Records proportional radial gradient geometry & stops for static HTML CSS export.
+    /// Point radii and normalized center are shared by HTML and painted gradients.
     func radialGradient(center: Vec2, radius: Vec2, stops: [(Float, Color)]) -> Self {
-        var copy = self
-        copy.runtimeExtras["htmlRadialSpec"] = HTMLGradientSpec(
-            geometry: .radial(center: center, radius: radius),
-            stops: stops
-        )
-        if let first = stops.first?.1, let last = stops.last?.1 {
-            copy.gradient = .radial(inner: first, outer: last)
-        }
-        return copy
+        radialGradient(center: center, radius: .xy(radius.x, radius.y), stops: stops)
     }
 
     /// Records external image `src` / `srcset` / `object-fit` metadata for `<img>` export.
@@ -196,13 +189,14 @@ public enum ToolingHTML {
     public static func escape(_ s: String) -> String {
         var out = ""
         out.reserveCapacity(s.utf8.count)
-        for ch in s {
+        for ch in s.unicodeScalars {
             switch ch {
             case "&": out.append("&amp;")
             case "<": out.append("&lt;")
             case ">": out.append("&gt;")
             case "\"": out.append("&quot;")
-            default: out.append(ch)
+            case "'": out.append("&#39;")
+            default: out.unicodeScalars.append(ch)
             }
         }
         return out
@@ -211,7 +205,7 @@ public enum ToolingHTML {
     /// Places `css` and `body` into `template` at `<!-- rune:css -->` and `<!-- rune:body -->`,
     /// or before `</head>` and immediately after `<body...>` when markers are absent.
     public static func fill(template: String, css: String, body: String) -> String {
-        let style = "<style data-rune-static>\(css)</style>"
+        let style = "<style data-rune-static>\(escapeStaticCSS(css))</style>"
         let withCSS: String
         if let r = template.range(of: cssMarker) {
             var copy = template
@@ -273,9 +267,18 @@ public enum ToolingHTML {
         document: Bool = false,
         template: String? = nil,
         sceneName: String? = nil,
-        testIdAttribute: String? = nil
+        testIdAttribute: String? = nil,
+        playgroundHost: PlaygroundHost<State>? = nil,
+        tooling: ToolingArgs? = nil,
+        windowKey: String? = nil,
+        configure: ((Runtime<State>, Waker) -> Void)? = nil
     ) throws -> (html: String, elementCount: Int, widths: [Float]) {
-        var resolvedWidths = widths.isEmpty ? [spec.size.x] : widths
+        let baseSize = tooling?.stageSize ?? tooling?.viewportOverride ?? spec.size
+        let stageOnly = tooling?.hasPlayground == true
+        if stageOnly && playgroundHost?.isEnabled != true {
+            throw ToolingError.invalidArgument("--playground requires an enabled App.playground")
+        }
+        var resolvedWidths = widths.isEmpty ? [baseSize.x] : widths
         resolvedWidths.sort()
         var deduped: [Float] = []
         for w in resolvedWidths where deduped.last != w {
@@ -284,15 +287,20 @@ public enum ToolingHTML {
         guard let firstWidth = deduped.first else {
             return ("", 0, [])
         }
-        let targetHeight = height ?? spec.size.y
+        let targetHeight = height ?? baseSize.y
         let resolvedScale = max(0.5, scale)
-        var state = spec.makeState()
+        Credentials.noteHeadlessRuntime()
         var initTx = Tx()
-        if let sceneName, !sceneName.isEmpty {
-            guard let applyScene = spec.scenes[sceneName] else {
-                throw ExportError.unknownScene(sceneName)
+        if let sceneName, !sceneName.isEmpty,
+           spec.sceneRegistry[sceneName] == nil {
+            throw ExportError.unknownScene(sceneName)
+        }
+        let (state, sceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0, dt: 0)) {
+                var initial = spec.makeState()
+                if let sceneName, !sceneName.isEmpty { spec.sceneRegistry[sceneName]?(&initial, &initTx) }
+                return initial
             }
-            applyScene(&state, &initTx)
         }
 
         let runtime = Runtime<State>(
@@ -300,27 +308,53 @@ public enum ToolingHTML {
             viewport: Vec2(firstWidth, targetHeight),
             pixelScale: resolvedScale,
             systemDark: dark,
+            reducedMotion: tooling?.reducedMotion ?? false,
             onKey: spec.onKey,
             view: spec.view
         )
+        runtime.prepareForHeadlessFrames()
+        runtime.turnHooks = spec.turnHooks
+        runtime.poll = spec.poll
+        runtime.setOnClockChange(spec.onClockChange)
+        runtime.registeredScenes = spec.sceneRegistry
+        runtime.seedWindowAppearance(spec.colorScheme, override: tooling?.darkOverride)
+        if let windowKey { runtime.setWindowKey(windowKey) }
+        if let strictKeys = spec.strictKeys { runtime.setStrictKeys(strictKeys) }
         // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`) as `tooling::runtime_for` applies them (#981).
         runtime.applyCapturePresets()
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
+        runtime.mergeSceneSetup(sceneSetup)
+        configure?(runtime, runtime.waker)
+        tooling?.initialPreferences.apply(to: runtime)
+        if let smoothing = tooling?.fontSmoothing { runtime.fontSmoothing = smoothing }
+        if let tooling { runtime.textDisplayPolicy = tooling.applyingTextDisplayOverrides(to: runtime.textDisplayPolicy) }
+        let ((), hostSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0, dt: 0)) {
+                runtime.runInitialSetup(spec.setupState, then: spec.setup, waker: runtime.waker)
+            }
+        }
+        runtime.mergeSceneSetup(hostSetup)
         runtime.fitHeight = fitHeight
-        runtime.setTestIdAttribute(testIdAttribute)
+        if let testIdAttribute { runtime.setTestIdAttribute(testIdAttribute) }
         if document { runtime.setPageMode(true) }
+        if stageOnly {
+            try PlaygroundAttach.attach(
+                runtime: runtime, host: playgroundHost, registry: spec.sceneRegistry,
+                makeState: spec.makePlaygroundState, open: tooling?.playgroundName, openRequested: true,
+                variant: tooling?.playgroundVariant, stageSize: Vec2(firstWidth, targetHeight), queueLaunch: true)
+        }
 
         var taken: [(Float, [ExportNode])] = []
         taken.reserveCapacity(deduped.count)
         for w in deduped {
-            runtime.viewport = Vec2(w, targetHeight)
-            runtime.pixelScale = resolvedScale
+            let size = Vec2(w, targetHeight)
+            runtime.setViewport(stageOnly ? runtime.windowSizeForStage(size) ?? size : size, pixelScale: resolvedScale)
             settle(runtime)
-            taken.append((w, runtime.exportHTMLNodes()))
+            taken.append((w, runtime.exportHTMLSnapshot(stageOnly: stageOnly).nodes))
         }
-        let (body, css) = HTMLPageExporter.page(taken)
+        let (body, css, count) = HTMLPageExporter.pageWithCount(taken)
         let html = fill(template: template ?? defaultTemplate, css: css, body: body)
-        return (html, taken.first?.1.count ?? 0, deduped)
+        return (html, count, deduped)
     }
 
     /// Exports static HTML directly to `outputPath` (supporting CLI `--html`, `--html-widths`, `--html-template`).
@@ -335,7 +369,11 @@ public enum ToolingHTML {
         document: Bool = false,
         templatePath: String? = nil,
         sceneName: String? = nil,
-        testIdAttribute: String? = nil
+        testIdAttribute: String? = nil,
+        playgroundHost: PlaygroundHost<State>? = nil,
+        tooling: ToolingArgs? = nil,
+        windowKey: String? = nil,
+        configure: ((Runtime<State>, Waker) -> Void)? = nil
     ) throws -> (elementCount: Int, widths: [Float]) {
         let tpl: String?
         if let templatePath {
@@ -353,7 +391,11 @@ public enum ToolingHTML {
             document: document,
             template: tpl,
             sceneName: sceneName,
-            testIdAttribute: testIdAttribute
+            testIdAttribute: testIdAttribute,
+            playgroundHost: playgroundHost,
+            tooling: tooling,
+            windowKey: windowKey,
+            configure: configure
         )
         let url = URL(fileURLWithPath: outputPath)
         let dir = url.deletingLastPathComponent()
@@ -370,7 +412,7 @@ public enum ToolingHTML {
 /// Multi-width CSS deduplication and responsive `@media (min-width:...)` generator.
 public enum HTMLPageExporter {
     public static let baseCSS =
-        "[data-rune-static],[data-rune-static] *{box-sizing:border-box;display:flex;position:relative;margin:0;padding:0;min-width:0;border:0 solid transparent}[data-rune-static] a{color:inherit;text-decoration:none}[data-rune-static] .t>*{display:inline;position:static}[data-rune-static] img{display:block}:where([data-rune-static]) img{height:auto}[data-rune-static] svg{display:block;position:absolute;inset:0}"
+        "[data-rune-static],[data-rune-static] *{box-sizing:border-box;display:flex;position:relative;margin:0;padding:0;min-width:0;border:0 solid transparent}[data-rune-static] a{color:inherit;text-decoration:none}[data-rune-static] .t *{display:inline;position:static}[data-rune-static] :where(img){display:block}:where([data-rune-static]) img{height:auto}[data-rune-static] svg{display:block;position:absolute;inset:0}"
 
     private static let rangePrefix = ["a", "b", "c", "d", "e", "f"]
 
@@ -391,9 +433,9 @@ public enum HTMLPageExporter {
         return sign + decimal.description
     }
 
-    private static func initialValue(for prop: String) -> String {
+    private static func initialValue(for prop: String, tag: String) -> String {
         switch prop {
-        case "display": return "flex"
+        case "display": return tag == "img" ? "block" : "flex"
         case "position": return "relative"
         case "min-width": return "0"
         case "border-width": return "0"
@@ -402,7 +444,7 @@ public enum HTMLPageExporter {
         case "flex-wrap": return "nowrap"
         case "flex-grow", "row-gap", "column-gap", "border-radius": return "0"
         case "flex-shrink", "opacity": return "1"
-        case "background", "box-shadow", "filter", "backdrop-filter": return "none"
+        case "background", "box-shadow", "filter", "backdrop-filter", "clip-path": return "none"
         default: return "unset"
         }
     }
@@ -418,119 +460,107 @@ public enum HTMLPageExporter {
         return String(out.reversed())
     }
 
-    /// Folds snapshots taken at one or more ascending widths into `(body, css)`.
+    /// Folds snapshots taken at one or more ascending widths into HTML and CSS.
     public static func page(_ widths: [(Float, [ExportNode])]) -> (body: String, css: String) {
-        guard let (_, primary) = widths.first else { return ("", "") }
-        let capped = Array(widths.prefix(rangePrefix.count))
+        let result = pageWithCount(widths)
+        return (result.body, result.css)
+    }
 
-        var byPath: [[String: ExportNode]] = []
-        byPath.reserveCapacity(capped.count)
-        for (_, nodes) in capped {
-            var map: [String: ExportNode] = [:]
-            map.reserveCapacity(nodes.count)
-            for node in nodes { map[node.path] = node }
-            byPath.append(map)
-        }
+    public static func pageWithCount(
+        _ widths: [(Float, [ExportNode])]
+    ) -> (body: String, css: String, elementCount: Int) {
+        pageWithCount(widths, budget: nil)
+    }
 
-        var classes: [[String: String]] = Array(repeating: [:], count: capped.count)
-        var nodeClasses: [[String]] = []
-        nodeClasses.reserveCapacity(primary.count)
-
-        for node in primary {
-            let found: [ExportNode?] = byPath.map { $0[node.path] }
+    static func pageWithCount(
+        _ widths: [(Float, [ExportNode])], budget: HTMLSnapshotBudget?
+    ) -> (body: String, css: String, elementCount: Int) {
+        guard !widths.isEmpty else { return ("", "", 0) }
+        let flat = mergeSnapshots(widths)
+        var classes: [[String: String]] = Array(repeating: [:], count: widths.count)
+        var body = ""
+        var open: [String] = []
+        var seenIDs: Set<String> = []
+        for item in flat {
+            let node = item.node
+            let rep = node.representative
+            let found = node.found.enumerated().map { k, index in index.map { widths[k].1[$0] } }
             var props: [String] = []
             for case let n? in found {
-                for decl in n.decls where !props.contains(decl.property) {
-                    props.append(decl.property)
-                }
+                for decl in n.decls where !props.contains(decl.property) { props.append(decl.property) }
             }
-            if found.contains(where: { $0 == nil }) && !props.contains("display") {
-                props.append("display")
-            }
+            if found.contains(where: { $0 == nil }) && !props.contains("display") { props.append("display") }
 
-            var mine: [String] = []
-            var lastText: String? = nil
+            var names = rep.text ? ["t"] : []
+            var previous: String?
             for (k, maybeNode) in found.enumerated() {
                 let text: String
                 if let n = maybeNode {
                     text = props.map { prop in
-                        let v = n.decls.last(where: { $0.property == prop })?.value ?? initialValue(for: prop)
-                        return "\(prop):\(v)"
+                        let value = n.decls.last(where: { $0.property == prop })?.value
+                            ?? initialValue(for: prop, tag: rep.tag)
+                        return "\(prop):\(value)"
                     }.joined(separator: ";")
                 } else {
                     text = "display:none"
                 }
-
-                // Only the base width writes a rule that sets nothing.
-                if lastText != text && !(k == 0 && text.isEmpty) {
+                // Preserve the explicit image breakpoint used by Swift's
+                // fractional viewport API even when the value is the reset.
+                let explicitImageDisplay = rep.tag == "img" && k > 0 &&
+                    maybeNode?.decls.contains { $0.property == "display" } == true &&
+                    found[k - 1]?.decls.contains { $0.property == "display" } == false
+                if (previous != text || explicitImageDisplay) && !(k == 0 && text.isEmpty) {
                     if let existing = classes[k][text] {
-                        mine.append(existing)
+                        names.append(existing)
                     } else {
-                        let name = "\(rangePrefix[k])\(base36(classes[k].count))"
+                        let prefix = k < rangePrefix.count ? rangePrefix[k] : "r\(base36(k))_"
+                        let name = prefix + base36(classes[k].count)
                         classes[k][text] = name
-                        mine.append(name)
+                        budget?.addRule(name: name, text: text)
+                        names.append(name)
                     }
                 }
-                lastText = text
+                previous = text
             }
-            nodeClasses.append(mine)
+            while open.count > item.depth, let tag = open.popLast() { body += "</\(tag)>" }
+            body += "<\(rep.tag)"
+            if item.depth == 0 { body += " data-rune-static" + (budget?.scrollAttribute ?? "") }
+            if !names.isEmpty { body += " class=\"\(names.joined(separator: " "))\"" }
+            let attrs = emittedAttributes(node, widths: widths, seenIDs: &seenIDs)
+            body += attrs.text
+            if attrs.hasSrcSet { body += sizes(found, widths: widths) }
+            body += ">"
+            if rep.tag != "img" {
+                body += rep.inner
+                open.append(rep.tag)
+            }
+            if budget?.checkPage(body: body) == false { return ("", "", 0) }
         }
+        while let tag = open.popLast() { body += "</\(tag)>" }
 
+        if budget?.checkPage(body: body) == false { return ("", "", 0) }
         var css = baseCSS
-        for (k, rules) in classes.enumerated() {
-            var block = ""
+        for (k, rules) in classes.enumerated() where !rules.isEmpty {
+            if k > 0 { css += "@media (min-width:\(responsiveNumber(widths[k].0))px){" }
             let sorted = rules.sorted {
                 if $0.value.count != $1.value.count { return $0.value.count < $1.value.count }
                 return $0.value < $1.value
             }
-            for (decls, name) in sorted {
-                block += ".\(name){\(decls)}"
-            }
-            if k == 0 {
-                css += block
-            } else if !block.isEmpty {
-                css += "@media (min-width:\(responsiveNumber(capped[k].0))px){\(block)}"
-            }
+            for (decls, name) in sorted { css += ".\(name){\(decls)}" }
+            if k > 0 { css += "}" }
         }
-
-        var body = ""
-        var openTags: [String] = []
-        for (node, cls) in zip(primary, nodeClasses) {
-            while openTags.count > node.depth, let closing = openTags.popLast() {
-                body += "</\(closing)>"
-            }
-            var names: [String] = []
-            if node.text { names.append("t") }
-            names.append(contentsOf: cls)
-            let classAttr = names.isEmpty ? "" : " class=\"\(names.joined(separator: " "))\""
-            let rootAttr = node.depth == 0 ? " data-rune-static" : ""
-            let sizesAttr = node.attrs.contains(" srcset=") ? sizes(for: node, widths: capped, byPath: byPath) : ""
-            body += "<\(node.tag)\(rootAttr)\(classAttr)\(node.attrs)\(sizesAttr)>"
-            if node.tag == "img" { continue }
-            body += node.inner
-            openTags.append(node.tag)
-        }
-        while let closing = openTags.popLast() {
-            body += "</\(closing)>"
-        }
-        return (body, css)
+        return (body, css, flat.count)
     }
 
-    private static func sizes(
-        for node: ExportNode,
-        widths: [(Float, [ExportNode])],
-        byPath: [[String: ExportNode]]
-    ) -> String {
+    private static func sizes(_ found: [ExportNode?], widths: [(Float, [ExportNode])]) -> String {
         func vw(_ k: Int) -> Float? {
-            guard let found = byPath[k][node.path] else { return nil }
-            return ceilf((found.width / widths[k].0) * 100.0)
+            guard let node = found[k] else { return nil }
+            return ceilf((node.width / widths[k].0) * 100.0)
         }
         var parts: [String] = []
-        if widths.count > 1 {
-            for k in (1..<widths.count).reversed() {
-                if let v = vw(k) {
-                    parts.append("(min-width:\(responsiveNumber(widths[k].0))px) \(responsiveNumber(v))vw")
-                }
+        for k in (1..<widths.count).reversed() {
+            if let v = vw(k) {
+                parts.append("(min-width:\(responsiveNumber(widths[k].0))px) \(responsiveNumber(v))vw")
             }
         }
         parts.append("\(responsiveNumber(vw(0) ?? 100.0))vw")
@@ -575,12 +605,62 @@ public enum HTMLCSSExporter {
     }
 
     public static func layout(_ style: LayoutStyle, root: Bool) -> [Decl] {
+        layout(style, root: root, viewportHeight: nil)
+    }
+
+    /// A visible input contributes its authored public box, including a
+    /// one-line fallback height. Never size its paint from measured content,
+    /// the current edit value, placeholder text, selection or IME preedit.
+    static func inputPlaceholder<State>(
+        _ el: El<State>, path: String, depth: Int, inline: Bool, root: Bool, viewportHeight: Float?,
+        reducedTransparency: Bool = false
+    ) -> ExportNode {
+        let style = el.layout
+        var declarations = layout(style, root: root, viewportHeight: viewportHeight)
+        func fixed(_ dimension: Dimension) -> Float? {
+            guard case .points(let value) = dimension, value.isFinite else { return nil }
+            return max(0, value)
+        }
+        func publicSize(_ dimension: Dimension, _ minimum: Dimension, _ maximum: Dimension) -> Float {
+            max(fixed(minimum) ?? 0, min(fixed(dimension) ?? 0, fixed(maximum) ?? .infinity))
+        }
+        var fallback: Float = 0
+        if !root, !style.displayNone, style.aspectRatio == nil,
+           style.height == .auto || style.height == .fitContent, style.minHeight == .auto,
+           !style.isAbsolute || style.insetTop == .auto || style.insetBottom == .auto {
+            let line = el.textStyle.linePx()
+            let insets = [style.padding.top, style.padding.bottom, style.border.top, style.border.bottom]
+                .filter { $0.isFinite && $0 > 0 }.reduce(0, +)
+            let height = min(line + insets, fixed(style.maxHeight) ?? .infinity)
+            if line.isFinite && line > 0 && height.isFinite && height > 0 {
+                fallback = height
+                var value = px(height)
+                if case .fraction = style.maxHeight, let cap = dimCSS(style.maxHeight) {
+                    value = "min(\(value),\(cap))"
+                }
+                declarations.append(Decl("min-height", value))
+            }
+        }
+        let width = publicSize(style.width, style.minWidth, style.maxWidth)
+        let height = max(fallback, publicSize(style.height, style.minHeight, style.maxHeight))
+        paint(el, size: (width, height), reducedTransparency: reducedTransparency, into: &declarations)
+        return ExportNode(path: path, depth: depth, tag: inline ? "span" : "div", attrs: " aria-hidden=\"true\"",
+                          decls: declarations, width: 0, text: false)
+    }
+
+    /// Window roots need a definite containing block for percentage-height children.
+    /// Documents and fit-height canvases keep their natural content height.
+    static func layout(_ style: LayoutStyle, root: Bool, viewportHeight: Float?) -> [Decl] {
         var d: [Decl] = []
         func pushDim(_ prop: String, _ dim: Dimension, default def: String) {
             if let v = dimCSS(dim), v != def { d.append(Decl(prop, v)) }
         }
-        func pushOptPx(_ prop: String, _ val: Float?) {
-            if let val { d.append(Decl(prop, px(val))) }
+        func pushInset(_ prop: String, _ val: LengthPercentageAuto) {
+            switch val {
+            case .length(let points): d.append(Decl(prop, px(points)))
+            case .percent(let amount): d.append(Decl(prop, "\(num(amount * 100))%"))
+            case .auto: break
+            }
         }
 
         if style.displayNone {
@@ -608,14 +688,24 @@ public enum HTMLCSSExporter {
 
         func alignString(_ a: AlignItems) -> String {
             switch a {
+            case .normal: return "normal"
+            case .flexStart: return "flex-start"
+            case .flexEnd: return "flex-end"
+            case .selfStart: return "self-start"
+            case .selfEnd: return "self-end"
             case .start: return "flex-start"
             case .center: return "center"
             case .end: return "flex-end"
             case .stretch: return "stretch"
+            case .baseline: return "baseline"
             }
         }
         func justifyString(_ j: JustifyContent) -> String {
             switch j {
+            case .normal: return "normal"
+            case .flexStart: return "flex-start"
+            case .flexEnd: return "flex-end"
+            case .stretch: return "stretch"
             case .start: return "flex-start"
             case .center: return "center"
             case .end: return "flex-end"
@@ -638,22 +728,37 @@ public enum HTMLCSSExporter {
             d.append(Decl("align-content", justifyString(ac)))
         }
 
+        gridCSS(style, into: &d)
         if style.rowGap != 0 { d.append(Decl("row-gap", px(style.rowGap))) }
         if style.columnGap != 0 { d.append(Decl("column-gap", px(style.columnGap))) }
-        if style.flexGrow != 0 { d.append(Decl("flex-grow", num(style.flexGrow))) }
-        if style.flexShrink != 1 { d.append(Decl("flex-shrink", num(style.flexShrink))) }
+        func flex(_ value: Float) -> String { value > 0 && value < 0.01 ? String(value) : num(value) }
+        if style.flexGrow != 0 { d.append(Decl("flex-grow", flex(style.flexGrow))) }
+        if style.flexShrink != 1 { d.append(Decl("flex-shrink", flex(style.flexShrink))) }
         pushDim("flex-basis", style.flexBasis, default: "auto")
 
         if style.isAbsolute {
             d.append(Decl("position", "absolute"))
-            pushOptPx("left", style.pinLeft)
-            pushOptPx("right", style.pinRight)
-            pushOptPx("top", style.pinTop)
-            pushOptPx("bottom", style.pinBottom)
+            pushInset("left", style.insetLeft)
+            pushInset("right", style.insetRight)
+            pushInset("top", style.insetTop)
+            pushInset("bottom", style.insetBottom)
         }
 
         if root {
             d.append(Decl("width", "100%"))
+            if let height = viewportHeight, height.isFinite && height > 0 {
+                func resolved(_ dim: Dimension) -> String? {
+                    switch dim {
+                    case .points(let value) where value.isFinite: return px(max(0, value))
+                    case .fraction(let value) where (value * height).isFinite: return px(max(0, value * height))
+                    case .fitContent: return "fit-content"
+                    default: return nil
+                    }
+                }
+                d.append(Decl("height", resolved(style.height) ?? px(height)))
+                if let min = resolved(style.minHeight) { d.append(Decl("min-height", min)) }
+                if let max = resolved(style.maxHeight) { d.append(Decl("max-height", max)) }
+            }
         } else {
             pushDim("width", style.width, default: "auto")
             pushDim("height", style.height, default: "auto")
@@ -696,19 +801,28 @@ public enum HTMLCSSExporter {
         return d
     }
 
-    public static func paint<State>(_ el: El<State>, size: (Float, Float), into d: inout [Decl]) {
+    public static func paint<State>(_ el: El<State>, size: (Float, Float), reducedTransparency: Bool = false, into d: inout [Decl]) {
         var layers: [String] = []
-        if let spec = el.runtimeExtras["htmlRadialSpec"] as? HTMLGradientSpec {
-            layers.append(gradientCSS(spec, size: size))
-        } else if let conic = el.runtimeExtras[RenderExtrasKey.radialGradient] as? RenderRadialGradientSpec,
-                  let fromAngle = conic.conicFromAngle {
+        if let image = tiledImage(el) {
+            layers.append(image)
+            if el._cold?.imageFilter == .nearest { d.append(Decl("image-rendering", "pixelated")) }
+        }
+        if let radial = el.runtimeExtra(RenderExtrasKey.radialGradient) as? RenderRadialGradientSpec {
+            let center = radial.center
+            let positions = radial.stops.map { ($0.offset, $0.color) }
+            if let angle = radial.conicFromAngle {
+                layers.append(gradientCSS(
+                    .init(geometry: .conic(center: center, fromAngle: angle), stops: positions), size: size))
+            } else if let radii = resolveRadialRadii(radial.radius,
+                    centerLocal: Vec2(center.x * size.0, center.y * size.1), size: Vec2(size.0, size.1)) {
+                layers.append(gradientCSS(
+                    .init(geometry: .radial(center: center, radius: Vec2(radii.rx, radii.ry)), stops: positions),
+                    size: size))
+            }
+        } else if let linear = el.runtimeExtra(RenderExtrasKey.linearGradient) as? RenderLinearGradientSpec {
             layers.append(gradientCSS(
-                HTMLGradientSpec(
-                    geometry: .conic(center: conic.center, fromAngle: fromAngle),
-                    stops: conic.stops.map { ($0.offset, $0.color) }
-                ),
-                size: size
-            ))
+                .init(geometry: .linear(angleRadians: linear.angleRadians),
+                      stops: linear.stops.map { ($0.offset, $0.color) }), size: size))
         } else if let grad = el.gradient {
             switch grad {
             case let .radial(inner, outer):
@@ -735,8 +849,14 @@ public enum HTMLCSSExporter {
             d.append(Decl("background", layers.joined(separator: ",")))
         }
 
-        if let fade = el.clipFade {
-            maskCSS(fade, into: &d)
+        let axes: ClipAxes = el.clipRadius != nil || el.clipCorners != nil ? .both : el.childClipAxes
+        if var fade = el.clipFade, !el.clipFadeOnlyWhileMoving {
+            switch el.clipAxes {
+            case .both: break
+            case .x: fade.y = 0; fade.w = 0
+            case .y: fade.x = 0; fade.z = 0
+            }
+            maskCSS(fade, axes: axes, into: &d)
         }
 
         let r = [el.corners.topLeft, el.corners.topRight, el.corners.bottomRight, el.corners.bottomLeft]
@@ -766,7 +886,7 @@ public enum HTMLCSSExporter {
             }
         }
 
-        for s in el.shadows {
+        for s in el.shadows where !s.isAlphaCast {
             let inset = s.inset ? "inset " : ""
             shadows.append("\(inset)\(px(s.x)) \(px(s.y)) \(px(s.blur)) \(px(s.spread)) \(color(s.color))")
         }
@@ -779,14 +899,25 @@ public enum HTMLCSSExporter {
         }
         if el.clipFade != nil || el.clipRadius != nil || el.clipCorners != nil {
             if !d.contains(where: { $0.property.hasPrefix("overflow") }) {
-                d.append(Decl("overflow", "hidden"))
+                if axes == .both {
+                    d.append(Decl("overflow", "hidden"))
+                } else {
+                    d.append(Decl("overflow-x", axes == .x ? "clip" : "visible"))
+                    d.append(Decl("overflow-y", axes == .y ? "clip" : "visible"))
+                }
             }
         }
-        if el.backdropBlur > 0 {
+        if el.backdropBlur > 0 && !reducedTransparency {
             d.append(Decl("backdrop-filter", "blur(\(px(el.backdropBlur)))"))
         }
-        if el.blur > 0 {
-            d.append(Decl("filter", "blur(\(px(el.blur)))"))
+        var filters: [String] = []
+        if el.blur > 0 { filters.append("blur(\(px(el.blur)))") }
+        for s in el.shadows where s.isAlphaCast {
+            filters.append("drop-shadow(\(px(s.x)) \(px(s.y)) \(px(s.blur * 0.5)) \(color(s.color)))")
+        }
+        if !filters.isEmpty { d.append(Decl("filter", filters.joined(separator: " "))) }
+        if let polygon = slantCSS(el.slant, size: size) {
+            d.append(Decl("clip-path", polygon))
         }
     }
 
@@ -806,7 +937,7 @@ public enum HTMLCSSExporter {
         }
     }
 
-    private static func maskCSS(_ fade: SIMD4<Float>, into d: inout [Decl]) {
+    private static func maskCSS(_ fade: SIMD4<Float>, axes: ClipAxes, into d: inout [Decl]) {
         func ramp(to dir: String, _ a: Float, _ z: Float) -> String? {
             if a == 0 && z == 0 { return nil }
             func side(_ w: Float, fromEnd: Bool) -> [String] {
@@ -825,6 +956,7 @@ public enum HTMLCSSExporter {
         let image = layers.joined(separator: ",")
         d.append(Decl("-webkit-mask-image", image))
         d.append(Decl("mask-image", image))
+        if axes != .both { d.append(Decl("mask-clip", "no-clip")) }
         if layers.count == 2 {
             d.append(Decl("-webkit-mask-composite", "source-in"))
             d.append(Decl("mask-composite", "intersect"))
@@ -835,7 +967,7 @@ public enum HTMLCSSExporter {
         switch family {
         case .systemUI: return "var(--rune-sans)"
         case .monospace, .systemMono: return "var(--rune-mono)"
-        case .custom(let name): return "\"\(ToolingHTML.escape(name))\""
+        case .custom(let name): return safeFamily(name)
         }
     }
 
@@ -847,13 +979,16 @@ public enum HTMLCSSExporter {
         d.append(Decl("font-family", familyCSS(s.family)))
         d.append(Decl("font-size", px(s.size)))
         d.append(Decl("font-weight", num(s.weight)))
-        let lh = s.lineHeight ?? (s.size * 1.25)
-        d.append(Decl("line-height", px(lh)))
+        d.append(Decl("line-height", s.lineHeightMode == .fontMetrics ? "normal" : px(s.linePx())))
         if s.letterSpacing != 0 {
             d.append(Decl("letter-spacing", px(s.letterSpacing)))
         }
         if s.italic {
             d.append(Decl("font-style", "italic"))
+        }
+        if let mode = el.textCaseValue { d.append(Decl("text-transform", mode.rawValue)) }
+        if let align = el._cold?.textAlignY, align != .start {
+            d.append(Decl("align-content", align == .center ? "center" : "end"))
         }
         let resolvedColor = el.textColor ?? Tok.theme(dark: systemDark).text
         d.append(Decl("color", color(resolvedColor)))
@@ -880,37 +1015,59 @@ public enum HTMLCSSExporter {
             d.append(Decl("text-overflow", "ellipsis"))
         } else {
             d.append(Decl("white-space", s.wrap == .wrap ? "pre-wrap" : "pre"))
-            if (el.runtimeExtras["htmlWrapAnywhere"] as? Bool) == true {
+            if s.wrapAnywhere || (el.runtimeExtras["htmlWrapAnywhere"] as? Bool) == true {
                 d.append(Decl("overflow-wrap", "anywhere"))
             }
+            if (s.pretty ?? TextSystem.prettyWrap) && !el.isWrapGreedy && !el.isSecure &&
+                s.align != .justified && el.runtimeExtras["htmlTextJustify"] as? Bool != true {
+                d.append(Decl("text-wrap-style", "pretty"))
+            }
+        }
+        if s.monoTabColumns != defaultMonoTabColumns,
+           s.family == .monospace || s.family == .systemMono || el.richSpans?.contains(where: \.monospace) == true {
+            d.append(Decl("tab-size", String(s.monoTabColumns)))
         }
     }
 
     public static func textHTML<State>(_ el: El<State>) -> String {
-        let links = (el.runtimeExtras["htmlLinks"] as? [HTMLLink]) ?? []
-        let spanStyles = el.textStyle.spanStyles
-        if let spans = el.richSpans {
-            let full = spans.map(\.text).joined()
-            if links.isEmpty && spanStyles.isEmpty {
-                var out = ""
-                for sp in spans {
-                    let piece = ToolingHTML.escape(sp.text)
-                    var style = ""
-                    if let w = sp.weight { style += "font-weight:\(num(w));" }
-                    if sp.monospace { style += "font-family:var(--rune-mono);" }
-                    if let c = sp.color { style += "color:\(color(c));" }
-                    if let bg = sp.background { style += "background:\(color(bg));border-radius:3px;padding:0 3px;" }
-                    if sp.underline { style += "text-decoration:underline;" }
-                    if sp.italic { style += "font-style:italic;" }
-                    if style.isEmpty {
-                        out += piece
-                    } else {
-                        let trimmed = style.hasSuffix(";") ? String(style.dropLast()) : style
-                        out += "<span style=\"\(trimmed)\">\(piece)</span>"
-                    }
-                }
-                return out
+        textHTML(el, budget: nil)
+    }
+
+    static func textHTML<State>(_ el: El<State>, budget: HTMLSnapshotBudget?) -> String {
+        let authored = el.runtimeExtras["htmlLinks"] as? [HTMLLink] ?? []
+        var links = authored.compactMap { link -> HTMLLink? in
+            guard link.startUTF8 < link.endUTF8, let href = WebURLSecurity.checkHref(link.url) else { return nil }
+            return HTMLLink(link.startUTF8..<link.endUTF8, url: href)
+        }
+        for link in el.textLinks {
+            if let href = A11ySpokenText.resolvedLinkHref(id: link.id, href: link.href, policy: .relative)
+                .flatMap(WebURLSecurity.checkHref) {
+                links.append(HTMLLink(link.byteRange, url: href))
             }
+        }
+        let spanStyles = el.textStyle.spanStyles
+        let cases = el.caseRangeOverrides
+        let decorations = el.textDecorations
+        let nowrap = el.textStyle.noWrapRanges
+        let uncopied = el.uncopiedRanges
+        let images = el.pillChips.filter { $0.inlineImage != nil && $0.replacedImageLabel != nil }
+        func render(_ content: String, _ spans: [(start: Int, end: Int, span: TextSpan)]) -> String {
+            renderContentWithLinks(content, spanRanges: spans, links: links, spanStyles: spanStyles,
+                                   defaultCase: el.textCaseValue, caseRanges: cases, decorations: decorations,
+                                   nowrap: nowrap, uncopied: uncopied, images: images, paragraph: el.textStyle, budget: budget)
+        }
+        if let colors = el.compactColors, let text = el.plainText {
+            return render(text, colors.map { ($0.start, $0.end, TextSpan("", color: $0.color)) })
+        }
+        if let spans = el.richSpans {
+            if let budget, uncopied.isEmpty && images.isEmpty {
+                var count = 0
+                for span in spans {
+                    count += span.text.utf8.count
+                    guard budget.fits(count) else { return "" }
+                }
+            }
+            let full = spans.map(\.text).joined()
             // Flatten spans into UTF-8 ranges so links split cleanly across spans too.
             var spanRanges: [(start: Int, end: Int, span: TextSpan)] = []
             var cursor = 0
@@ -919,202 +1076,158 @@ public enum HTMLCSSExporter {
                 spanRanges.append((cursor, cursor + len, sp))
                 cursor += len
             }
-            return renderContentWithLinks(full, spanRanges: spanRanges, links: links, spanStyles: spanStyles)
+            return render(full, spanRanges)
         }
         let plain = el.plainText ?? el.liveText?.get() ?? ""
-        return renderContentWithLinks(plain, spanRanges: [], links: links, spanStyles: spanStyles)
+        return render(plain, [])
     }
 
     private static func renderContentWithLinks(
         _ content: String,
         spanRanges: [(start: Int, end: Int, span: TextSpan)],
         links: [HTMLLink],
-        spanStyles: [SpanStyle] = []
+        spanStyles: [SpanStyle] = [],
+        defaultCase: TextCase? = nil,
+        caseRanges: [(Range<Int>, TextCase)] = [],
+        decorations: [TextDecoration] = [],
+        nowrap: [Range<Int>] = [],
+        uncopied: [Range<Int>] = [],
+        images: [PillChip] = [],
+        paragraph: TextStyle, budget: HTMLSnapshotBudget?
     ) -> String {
-        if links.isEmpty && spanRanges.isEmpty && spanStyles.isEmpty {
+        if uncopied.isEmpty && images.isEmpty && budget?.fits(content.utf8.count) == false { return "" }
+        if links.isEmpty && spanRanges.isEmpty && spanStyles.isEmpty && caseRanges.isEmpty && decorations.isEmpty &&
+            nowrap.isEmpty && uncopied.isEmpty && images.isEmpty {
             return ToolingHTML.escape(content)
         }
         let utf8 = Array(content.utf8)
         let total = utf8.count
+        let runs = TextCaseMapping.caseRuns(content, defaultCase: defaultCase, ranges: caseRanges)
         var cuts: [Int] = [0, total]
+        for run in runs { cuts.append(run.range.lowerBound); cuts.append(run.range.upperBound) }
         for s in spanRanges { cuts.append(s.start); cuts.append(s.end) }
         for l in links { cuts.append(l.startUTF8); cuts.append(l.endUTF8) }
         for s in spanStyles { cuts.append(s.start); cuts.append(s.end) }
+        for d in decorations { cuts.append(d.start); cuts.append(d.end) }
+        for range in nowrap { cuts.append(range.lowerBound); cuts.append(range.upperBound) }
+        for image in images { cuts.append(image.range.lowerBound); cuts.append(image.range.upperBound) }
 
         let validBounds: Set<Int> = {
             var set: Set<Int> = [0, total]
-            var idx = content.startIndex
-            while idx < content.endIndex {
-                let off = content.utf8.distance(from: content.startIndex, to: idx)
-                set.insert(off)
-                idx = content.index(after: idx)
+            var offset = 0
+            for scalar in content.unicodeScalars {
+                offset += scalar.utf8.count
+                set.insert(offset)
             }
             return set
         }()
-        cuts = Array(Set(cuts.filter { $0 >= 0 && $0 <= total && validBounds.contains($0) })).sorted()
+        cuts = Array(Set(cuts.filter { offset in
+            validBounds.contains(offset) &&
+                !images.contains { $0.range.lowerBound < offset && offset < $0.range.upperBound }
+        })).sorted()
 
         var out = ""
         var openLink: Int? = nil
+        var openNowrap: Int? = nil
+        var runIndex = 0
         for k in 0..<max(0, cuts.count - 1) {
             let a = cuts[k]
             let b = cuts[k + 1]
             if a == b { continue }
             let linkIdx = links.firstIndex(where: { $0.startUTF8 <= a && b <= $0.endUTF8 })
             if linkIdx != openLink {
+                if openNowrap != nil { out += "</span>"; openNowrap = nil }
                 if openLink != nil { out += "</a>" }
                 if let li = linkIdx {
                     out += "<a href=\"\(ToolingHTML.escape(links[li].url))\">"
                 }
                 openLink = linkIdx
             }
-            let slice = String(decoding: utf8[a..<b], as: UTF8.self)
+            let nowrapIndex = nowrap.firstIndex { $0.lowerBound <= a && b <= $0.upperBound }
+            if nowrapIndex != openNowrap {
+                if openNowrap != nil { out += "</span>" }
+                if nowrapIndex != nil { out += "<span style=\"white-space:pre\">" }
+                openNowrap = nowrapIndex
+            }
+            let slice: String
+            if uncopied.isEmpty && images.isEmpty {
+                slice = String(decoding: utf8[a..<b], as: UTF8.self)
+            } else {
+                guard let extracted = A11ySpokenText.extractSlice(content: content, range: a..<b,
+                                                                 uncopied: uncopied, pills: images, mode: .export),
+                      !extracted.isEmpty else { continue }
+                slice = extracted
+            }
             let piece = ToolingHTML.escape(slice)
             var style = ""
-            if let s = spanRanges.last(where: { $0.start <= a && b <= $0.end })?.span {
+            let span = spanRanges.last(where: { $0.start <= a && b <= $0.end })?.span
+            if let s = span {
                 if let w = s.weight { style += "font-weight:\(num(w));" }
                 if s.monospace { style += "font-family:var(--rune-mono);" }
+                if let size = s.size { style += "font-size:\(px(size));" }
                 if let c = s.color { style += "color:\(color(c));" }
-                if let bg = s.background { style += "background:\(color(bg));border-radius:3px;padding:0 3px;" }
-                if s.underline { style += "text-decoration:underline;" }
+                if let bg = s.background { style += "background:\(color(bg));border-radius:3px;padding:0 \(px(s.pad));" }
                 if s.italic { style += "font-style:italic;" }
             }
-            style += SpanStyle.css(spanStyles, a, b)
+            style += decorationCSS(decorations, start: a, end: b, span: span)
+            style += SpanStyle.css(spanStyles, a, b, span: span, paragraph: paragraph, hasStyle: !style.isEmpty)
+            while runIndex < runs.count && runs[runIndex].range.upperBound <= a { runIndex += 1 }
+            if runIndex < runs.count, let mode = runs[runIndex].mode, mode != defaultCase {
+                style += "text-transform:\(mode.rawValue);"
+            }
             if style.isEmpty {
                 out += piece
             } else {
                 let trimmed = style.hasSuffix(";") ? String(style.dropLast()) : style
-                out += "<span style=\"\(trimmed)\">\(piece)</span>"
+                out += "<span style=\"\(ToolingHTML.escape(trimmed))\">\(piece)</span>"
             }
+            if budget?.fits(out.utf8.count) == false { return "" }
         }
+        if openNowrap != nil { out += "</span>" }
         if openLink != nil { out += "</a>" }
         return out
     }
 
-    public static func svg(_ shape: Shape, size: (Float, Float)) -> String {
-        let vb = shape.viewBox ?? Vec2(size.0, size.1)
-        var out =
-            "<svg viewBox=\"0 0 \(num(vb.x)) \(num(vb.y))\" preserveAspectRatio=\"none\" width=\"100%\" height=\"100%\" aria-hidden=\"true\" focusable=\"false\" shape-rendering=\"crispEdges\">"
-
-        func pointsStr(_ pts: [Vec2]) -> String {
-            pts.map { "\(num($0.x)),\(num($0.y))" }.joined(separator: " ")
+    private static func decorationCSS(
+        _ decorations: [TextDecoration], start: Int, end: Int, span: TextSpan?
+    ) -> String {
+        var lines: Set<DecorationLine> = []
+        if span?.underline == true { lines.insert(.underline) }
+        if span?.overline == true { lines.insert(.overline) }
+        if span?.strikethrough == true { lines.insert(.strikethrough) }
+        var selected: DecorationStyle?
+        var tint = span?.underline == true ? span?.underlineColor : nil
+        var thickness: Float?
+        var offset: Float?
+        for d in decorations where d.start <= start && end <= d.end {
+            lines.insert(d.line)
+            selected = d.style
+            if let c = d.color { tint = c }
+            if let t = d.thickness { thickness = t }
+            if d.line == .underline, let value = d.offset { offset = value }
         }
-
-        var currentFill: (Color, String)? = nil
-        var gradientDefs: [String] = []
-        func flushFill() {
-            if let (c, d) = currentFill {
-                out += "<path fill=\"\(color(c))\" d=\"\(d)\"/>"
-                currentFill = nil
-            }
+        guard !lines.isEmpty else { return "" }
+        var names: [String] = []
+        if lines.contains(.underline) { names.append("underline") }
+        if lines.contains(.overline) { names.append("overline") }
+        if lines.contains(.strikethrough) { names.append("line-through") }
+        guard let selected else {
+            let colors = tint.map { " " + color($0) } ?? ""
+            return "text-decoration:\(names.joined(separator: " "))\(colors);"
         }
-
-        for op in shape.ops {
-            switch op {
-            case let .fill(pts, c):
-                if let existing = currentFill, existing.0 != c {
-                    flushFill()
-                }
-                let pathSeg = "M" + pointsStr(pts).replacingOccurrences(of: " ", with: "L") + "Z"
-                if var existing = currentFill {
-                    existing.1 += pathSeg
-                    currentFill = existing
-                } else {
-                    currentFill = (c, pathSeg)
-                }
-            case let .stroke(pts, closed, width, cap, c):
-                flushFill()
-                let tag = closed ? "polygon" : "polyline"
-                let capName = (cap == .round) ? "round" : "butt"
-                out +=
-                    "<\(tag) fill=\"none\" stroke=\"\(color(c))\" stroke-width=\"\(num(width))\" stroke-linecap=\"\(capName)\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"\(pointsStr(pts))\"/>"
-            case let .fillCompound(contours, rule, c):
-                flushFill()
-                let ruleAttr = rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
-                let d = contours.map { "M" + pointsStr($0).replacingOccurrences(of: " ", with: "L") + "Z" }.joined()
-                out += "<path fill=\"\(color(c))\"\(ruleAttr) d=\"\(d)\"/>"
-            case let .fillArea(area, c):
-                flushFill()
-                let ruleAttr = area.rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
-                let d = area.contours.map { "M" + pointsStr($0).replacingOccurrences(of: " ", with: "L") + "Z" }.joined()
-                out += "<path fill=\"\(color(c))\"\(ruleAttr) d=\"\(d)\"/>"
-            case let .rect(r, radii, c):
-                flushFill()
-                if r.count >= 4 {
-                    let rx = radii.first ?? 0
-                    let rAttr = rx > 0 ? " rx=\"\(num(rx))\"" : ""
-                    out += "<rect x=\"\(num(r[0]))\" y=\"\(num(r[1]))\" width=\"\(num(r[2]))\" height=\"\(num(r[3]))\"\(rAttr) fill=\"\(color(c))\"/>"
-                }
-            case let .tris(pts, colors):
-                flushFill()
-                let count = pts.count / 3
-                for t in 0..<count {
-                    let c = colors[min(t, colors.count - 1)]
-                    let triPts = [pts[t * 3], pts[t * 3 + 1], pts[t * 3 + 2]]
-                    out += "<polygon fill=\"\(color(c))\" points=\"\(pointsStr(triPts))\"/>"
-                }
-            case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
-                // Shape gradient fills export as `<defs>` gradients referenced by `url(#sgN)` (`8fd139591`).
-                flushFill()
-                out += svgGradientFill(op, defs: &gradientDefs, pointsStr: pointsStr)
-            }
+        var css = "text-decoration-line:\(names.joined(separator: " "));"
+        let kind: String = switch selected {
+        case .solid: "solid"
+        case .double: "double"
+        case .dotted: "dotted"
+        case .dashed: "dashed"
+        case .wavy: "wavy"
         }
-        flushFill()
-        if !gradientDefs.isEmpty, let open = out.range(of: ">") {
-            out.insert(contentsOf: "<defs>" + gradientDefs.joined() + "</defs>", at: open.upperBound)
-        }
-        out += "</svg>"
-        return out
-    }
-
-    /// One gradient-filled shape op as SVG, appending its `<linearGradient>` / `<radialGradient>`
-    /// (id `sg<index>`) to `defs` (`runtime/web/export/css.rs` shape gradients).
-    private static func svgGradientFill(_ op: Shape.Op, defs: inout [String], pointsStr: ([Vec2]) -> String) -> String {
-        func gradientDef(_ g: ShapeGradient) -> String {
-            let id = "sg\(defs.count)"
-            let stops = g.stops.map { s in
-                "<stop offset=\"\(num(s.offset))\" stop-color=\"\(color(s.color))\"/>"
-            }.joined()
-            switch g.kind {
-            case let .linear(start, end):
-                defs.append("<linearGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" x1=\"\(num(start.x))\" y1=\"\(num(start.y))\" x2=\"\(num(end.x))\" y2=\"\(num(end.y))\">\(stops)</linearGradient>")
-            case let .linearAngle(angle):
-                let (dx, dy) = (sinf(angle) * 0.5, -cosf(angle) * 0.5)
-                defs.append("<linearGradient id=\"\(id)\" x1=\"\(num(0.5 - dx))\" y1=\"\(num(0.5 - dy))\" x2=\"\(num(0.5 + dx))\" y2=\"\(num(0.5 + dy))\">\(stops)</linearGradient>")
-            case let .radial(center, radius, rotation):
-                var transform = ""
-                if abs(rotation) > 1e-6 || abs(radius.x - radius.y) > 1e-6 {
-                    let deg = rotation * 180 / Float.pi
-                    let sy = radius.x > 0 ? radius.y / radius.x : 1
-                    transform = " gradientTransform=\"translate(\(num(center.x)) \(num(center.y))) rotate(\(num(deg))) scale(1 \(num(sy))) translate(\(num(-center.x)) \(num(-center.y)))\""
-                }
-                defs.append("<radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"\(num(center.x))\" cy=\"\(num(center.y))\" r=\"\(num(radius.x))\"\(transform)>\(stops)</radialGradient>")
-            }
-            return "url(#\(id))"
-        }
-        func contoursD(_ contours: [[Vec2]]) -> String {
-            contours.map { "M" + pointsStr($0).replacingOccurrences(of: " ", with: "L") + "Z" }.joined()
-        }
-        switch op {
-        case let .fillGradient(pts, g):
-            return "<path fill=\"\(gradientDef(g))\" d=\"\(contoursD([pts]))\"/>"
-        case let .fillCompoundGradient(contours, rule, g):
-            let ruleAttr = rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
-            return "<path fill=\"\(gradientDef(g))\"\(ruleAttr) d=\"\(contoursD(contours))\"/>"
-        case let .fillAreaGradient(area, g):
-            let ruleAttr = area.rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
-            return "<path fill=\"\(gradientDef(g))\"\(ruleAttr) d=\"\(contoursD(area.contours))\"/>"
-        case let .rectGradient(r, radii, g):
-            guard r.count >= 4 else { return "" }
-            let fill = gradientDef(g)
-            if Set(radii).count <= 1 {
-                let rx = radii.first ?? 0
-                let rAttr = rx > 0 ? " rx=\"\(num(rx))\"" : ""
-                return "<rect x=\"\(num(r[0]))\" y=\"\(num(r[1]))\" width=\"\(num(r[2]))\" height=\"\(num(r[3]))\"\(rAttr) fill=\"\(fill)\"/>"
-            }
-            return "<path fill=\"\(fill)\" d=\"\(contoursD([Shape.roundedRectPoints(r, radii: radii)]))\"/>"
-        default:
-            return ""
-        }
+        css += "text-decoration-style:\(kind);"
+        if let tint { css += "text-decoration-color:\(color(tint));" }
+        if let thickness { css += "text-decoration-thickness:\(px(thickness));" }
+        if let offset { css += "text-underline-offset:\(px(offset));" }
+        return css
     }
 }
 
@@ -1122,7 +1235,8 @@ public enum HTMLCSSExporter {
 
 private struct HTMLWalkEntry<State> {
     let el: El<State>
-    let solved: LayoutEngine.ResultNode
+    let solved: LayoutEngine.ResultNode?
+    var index: Int? = nil
     let path: String
     let origin: Vec2
     let parentSelects: Bool
@@ -1135,6 +1249,17 @@ public extension Runtime {
 
     /// Exports the visible laid-out scene as static HTML `ExportNode`s at the runtime's current viewport.
     func exportHTMLNodes() -> [ExportNode] {
+        exportHTMLSnapshot().nodes
+    }
+
+    /// Gather redaction counts and nodes in the same traversal. A secure
+    /// subtree disappears entirely, an ordinary edit keeps only its box.
+    func exportHTMLSnapshot(stageOnly: Bool = false) -> (nodes: [ExportNode], omittedInputNodes: Int, omittedSecureNodes: Int) {
+        exportHTMLSnapshot(stageOnly: stageOnly, budget: nil)
+    }
+
+    internal func exportHTMLSnapshot(stageOnly: Bool, budget: HTMLSnapshotBudget?)
+        -> (nodes: [ExportNode], omittedInputNodes: Int, omittedSecureNodes: Int) {
         let committed = elements()
         var committedByPath: [String: ElementInfo] = [:]
         committedByPath.reserveCapacity(committed.count)
@@ -1142,87 +1267,131 @@ public extension Runtime {
             committedByPath[item.path] = item
         }
 
-        let cx = Cx<State>(
-            viewport: viewport,
-            pixelScale: pixelScale,
-            systemDark: systemDark,
-            reducedMotion: reducedMotion,
-            windowFocused: windowFocused,
-            layoutRectLookup: { key in
-                if let match = committed.first(where: { !$0.exiting && selectsElementSelector(key, path: $0.path, key: $0.key) }) {
-                    return MotionRect.fromXYWH(match.rect[0], match.rect[1], match.rect[2], match.rect[3])
-                }
-                return nil
-            }
-        )
-        var mutableCx = cx
-        let rootEl = view(state, &mutableCx)
+        // Capture the committed story tree, including its scoped state and environment.
+        // Calling the app's root view again would lose owned stories and triggered variants.
+        let rootIndex = stageOnly ? playgroundLive?.appRootIndex ?? 0 : 0
+        let mounted = flatNodes.indices.contains(rootIndex) ? flatNodes[rootIndex] : nil
+        let rootEl: El<State>
+        if let mounted {
+            rootEl = mounted.el
+        } else {
+            var cx = makeViewCx(focusedCaret: nil, collector: LayoutReadCollector(), layoutSource: self).cx
+            rootEl = view(state, &cx)
+        }
+        let scrollStage = stageOnly && mounted?.parentIndex.map { flatNodes[$0].key == "playground-margin" } == true
+        let contentSize = stageOnly ? mounted?.localSize ?? viewport : viewport
         let layoutCoord = RetainedLayoutCoordinator()
-        let solvedRoot = layoutCoord.compute(
+        // Runtime captures walk the mounted nodes in place. The CLI can
+        // still request a separate responsive width or a standalone stage.
+        let solvedRoot = budget != nil ? nil : layoutCoord.compute(
             root: rootEl,
             state: state,
-            viewport: viewport,
+            viewport: contentSize,
             pixelScale: pixelScale,
             textSystem: textSystem,
-            fitHeight: fitHeight
+            fitHeight: fitHeight || scrollStage
         )
 
         var out: [ExportNode] = []
         var stack: [(endDepth: Int, tag: String)] = []
+        var omittedInputs = 0
+        var omittedSecure = 0
         let pageMode = isPageMode
 
         func effectiveRole(_ el: El<State>) -> String {
-            (el.runtimeExtras["htmlRole"] as? String) ?? el.role.rawValue
+            (el.runtimeExtras["htmlRole"] as? String) ?? el.a11yRawRole ?? AccessibilityRoleSpec.name(of: el.role)
         }
 
         func containerTag(role: String) -> String? {
-            switch role {
-            case "main": return "main"
-            case "navigation": return "nav"
-            case "banner": return "header"
-            case "contentinfo": return "footer"
-            case "region": return "section"
-            case "article": return "article"
-            case "complementary": return "aside"
-            case "list": return "ul"
-            case "listitem": return "li"
-            case "figure": return "figure"
-            case "table", "row", "cell", "columnheader", "rowheader", "gridcell", "listbox", "dialog", "alertdialog": return "div"
-            default: return nil
-            }
+            if role == "note" || role == "document" { return "div" }
+            return AccessibilityRoleSpec.byName[role]?.tag
         }
 
         func ariaRole(role: String) -> String? {
-            switch role {
-            case "table", "row", "cell", "columnheader", "rowheader", "listbox", "dialog", "alertdialog": return role
-            case "gridcell": return "cell"
-            default: return nil
-            }
+            if role == "note" || role == "document" { return role }
+            return AccessibilityRoleSpec.byName[role]?.containerARIA
         }
 
-        func visit(_ entry: HTMLWalkEntry<State>, depth: Int) {
+        // Inspect an inert subtree once. Never export a placeholder for hidden content, a
+        // field, a semantic control or a drawing that happens to occupy layout space.
+        func layoutOnly(_ el: El<State>) -> Bool {
+            guard !el.isSecure, el.handlers.editLens == nil,
+                  el.plainText == nil, el.richSpans == nil, el.liveText == nil,
+                  ["group", "none", "presentation"].contains(effectiveRole(el)),
+                  el.a11yLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                  el.a11yHref == nil, !el.focusable, el.handlers.onClick == nil,
+                  el.pixelsPayload == nil, el.iconPayload == nil, el.surfacePayload == nil,
+                  el.terminalGridPayload == nil, el.shapes.isEmpty, el._cold?.shapeBuilder == nil,
+                  el._cold?.webImageUrl == nil, el.runtimeExtras["htmlImageUrl"] == nil else { return false }
+            return el.children.allSatisfy { $0.layout.displayNone || $0.opacity <= 0.01 || layoutOnly($0) }
+        }
+
+        func visit(_ entry: HTMLWalkEntry<State>, depth: Int, inSpacer: Bool = false) {
             let el = entry.el
             let info = committedByPath[entry.path]
-            if info?.exiting == true || info?.inert == true || el.isInert { return }
+            if info?.exiting == true || el.layout.displayNone { return }
             let opacity = info?.opacity ?? el.opacity
-            if opacity <= 0.01 || el.handlers.editLens != nil { return }
+            if opacity <= 0.01 { return }
+            let spacer = inSpacer || info?.inert == true || el.isInert
+            if budget?.failure != nil { return }
+            if let i = entry.index, flatNodes[i].isHidden || subtreeExiting(i) { return }
+            let secure = el.isSecure || info?.secure == true || el.handlers.activeEditLens(in: state)?.get(state).isSecure == true
+            if secure {
+                if !spacer || budget != nil { omittedSecure += 1 }
+                guard budget?.options.excludeSecure == false else { return }
+            }
+            let inline = stack.contains { ["a", "h1", "h2", "h3", "h4", "h5", "h6", "span", "p"].contains($0.tag) }
+            let rootHeight = fitHeight || pageMode || scrollStage ? nil : viewport.y
+            if secure || el.hasEditLens {
+                if !spacer || secure {
+                    if !secure { omittedInputs += 1 }
+                    if budget?.reserve(5) == false { return }
+                    out.append(HTMLCSSExporter.inputPlaceholder(
+                        el, path: entry.path, depth: depth, inline: inline, root: entry.isRoot, viewportHeight: rootHeight,
+                        reducedTransparency: cxSettings.systemReducedTransparency
+                    ))
+                }
+                return
+            }
 
-            let rect = entry.solved.layout.localRect
+            guard let rect = entry.solved?.layout.localRect ?? entry.index.map({ flatNodes[$0].localRect }) else { return }
             let worldX = entry.origin.x + rect.x
             let worldY = entry.origin.y + rect.y
             let width = rect.width
             let height = rect.height
+            if spacer {
+                let m = el.layout.margin
+                let hasMargin = [m.top, m.right, m.bottom, m.left].contains { $0.isFinite && $0 > 0 }
+                guard !el.layout.displayNone, !el.layout.isAbsolute, el.opacity > 0.01,
+                      width > 0 || height > 0 || hasMargin, inSpacer || layoutOnly(el) else { return }
+            }
 
+            if budget?.reserve(depth == 0 ? 22 : 5) == false { return }
+            if let budget, pageMode, el.layout.scrollAxes == [.horizontal],
+               a11yModalMember(entry.path) != false, let x = scrollOffsets[entry.path]?.x, x.isFinite, x > 0 {
+                budget.scrollX.append((entry.path, x))
+            }
             let roleStr = effectiveRole(el)
-            let inline = stack.contains { ["a", "h1", "h2", "h3", "h4", "h5", "h6", "span", "p"].contains($0.tag) }
             let hasText = el.plainText != nil || el.richSpans != nil || el.liveText != nil
-            let isLeaf = el.children.isEmpty
-            let imageURL = isLeaf ? (el.runtimeExtras["htmlImageUrl"] as? String) : nil
+            let isLeaf = entry.index.map { i in
+                i + 1 == flatNodes.count || flatNodes[i + 1].parentIndex != i
+            } ?? el.children.isEmpty
+            let imageURL: String?
+            if isLeaf, el._cold?.pixelsWrap == nil {
+                let source = (el.runtimeExtras["htmlImageUrl"] as? String) ?? el.pixelsPayload?.sourceURLString
+                imageURL = source.flatMap(WebURLSecurity.checkImageURL) ?? el.validatedWebImageURL
+            } else {
+                imageURL = nil
+            }
+            let href = el.a11yHref.flatMap(WebURLSecurity.checkHref)
+            let listStart = roleStr == "list" ? el._cold?.a11yListStart : nil
 
             let tag: String
-            if let ct = containerTag(role: roleStr) {
+            if listStart != nil {
+                tag = "ol"
+            } else if let ct = containerTag(role: roleStr) {
                 tag = ct
-            } else if el.a11yHref != nil {
+            } else if href != nil {
                 tag = "a"
             } else if roleStr == "heading" {
                 let lv = max(1, min(6, el.a11yLevel ?? 2))
@@ -1243,18 +1412,25 @@ public extension Runtime {
                     attrs += " id=\"\(id)\""
                 }
             }
+            if let start = listStart, start != 1 {
+                attrs += " start=\"\(start)\""
+            }
+            var hasRole = false
             if let aria = ariaRole(role: roleStr) {
                 attrs += " role=\"\(aria)\""
+                hasRole = true
             }
-            if let href = el.a11yHref {
+            if let href {
                 attrs += " href=\"\(ToolingHTML.escape(href))\""
             }
             let trimmedLabel = el.a11yLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let nonEmptyLabel = (trimmedLabel?.isEmpty == false) ? el.a11yLabel : nil
+            let nonEmptyLabel = (trimmedLabel?.isEmpty == false) ? el.a11yLabel : el.a11yHelp.flatMap { $0.isEmpty ? nil : $0 }
             if let url = imageURL {
+                let imageWidth = HTMLCSSExporter.num(max(0, width.rounded()))
+                let imageHeight = HTMLCSSExporter.num(max(0, height.rounded()))
                 attrs +=
-                    " src=\"\(ToolingHTML.escape(url))\" alt=\"\(ToolingHTML.escape(nonEmptyLabel ?? ""))\" width=\"\(Int(width.rounded()))\" height=\"\(Int(height.rounded()))\" decoding=\"async\""
-                if let srcset = el.runtimeExtras["htmlImageSrcSet"] as? String {
+                    " src=\"\(ToolingHTML.escape(url))\" alt=\"\(ToolingHTML.escape(nonEmptyLabel ?? ""))\" width=\"\(imageWidth)\" height=\"\(imageHeight)\" decoding=\"async\""
+                if let srcset = (el.runtimeExtras["htmlImageSrcSet"] as? String) ?? el.pixelsPayload?.sourceSetString {
                     attrs += " srcset=\"\(ToolingHTML.escape(srcset))\""
                 }
                 if worldY > 900.0 {
@@ -1263,6 +1439,27 @@ public extension Runtime {
             } else if let l = nonEmptyLabel, !hasText, tag != "a" {
                 let roleAttr = (roleStr == "image" || roleStr == "img") ? " role=\"img\"" : ""
                 attrs += "\(roleAttr) aria-label=\"\(ToolingHTML.escape(l))\""
+                hasRole = hasRole || !roleAttr.isEmpty
+            }
+            if !el.isA11yHidden, let description = el.a11yRoleDescription, !description.isEmpty {
+                if tag != "div" && tag != "span" { hasRole = true }
+                if !hasRole {
+                    let control = roleStr == "button" || roleStr == "progressbar"
+                        || AccessibilityRoleSpec.byName[roleStr]?.controlARIA != nil
+                    if roleStr == "image" || roleStr == "img" {
+                        attrs += " role=\"img\""
+                        hasRole = true
+                    } else if control || (roleStr == "group" && el.a11yExplicitGroup) {
+                        attrs += " role=\"\(roleStr)\""
+                        hasRole = true
+                    }
+                }
+                if hasRole {
+                    attrs += " aria-roledescription=\"\(ToolingHTML.escape(description))\""
+                }
+            }
+            if !el.isA11yHidden, let current = el._cold?.a11yCurrent {
+                attrs += " aria-current=\"\(current.rawValue)\""
             }
             // `El.testId` under `App.testIdAttribute` (`runtime/web/export.rs`, 320e59160).
             if !el.isA11yHidden, let ti = el.a11yTestId {
@@ -1272,23 +1469,34 @@ public extension Runtime {
                 attrs += " aria-hidden=\"true\""
             }
 
-            var decls = HTMLCSSExporter.layout(el.layout, root: entry.isRoot)
-            HTMLCSSExporter.paint(el, size: (width, height), into: &decls)
+            var decls = HTMLCSSExporter.layout(el.layout, root: entry.isRoot, viewportHeight: rootHeight)
+            HTMLCSSExporter.paint(el, size: (width, height), reducedTransparency: cxSettings.systemReducedTransparency, into: &decls)
+            if spacer {
+                attrs = " aria-hidden=\"true\""
+                decls.append(ExportNode.Declaration("pointer-events", "none"))
+            }
             var inner = ""
-            if hasText {
-                HTMLCSSExporter.text(el, systemDark: systemDark, into: &decls)
-                inner = HTMLCSSExporter.textHTML(el)
-            } else if let firstShape = el.shapes.first {
-                inner = HTMLCSSExporter.svg(firstShape, size: (width, height))
+            if tag != "img" {
+                if hasText {
+                    HTMLCSSExporter.text(el, systemDark: systemDark, into: &decls)
+                    inner = HTMLCSSExporter.textHTML(el, budget: budget)
+                } else if let firstShape = el.shapes.first {
+                    inner = HTMLCSSExporter.svg(firstShape, size: (width, height))
+                }
+                if budget?.reserve(inner.utf8.count) == false { return }
             }
             if tag == "img" {
-                let fit = (el.runtimeExtras["htmlImageFit"] as? HTMLObjectFit) ?? .fill
-                decls.append(ExportNode.Declaration("object-fit", fit.rawValue))
+                let fit = (el.runtimeExtras["htmlImageFit"] as? HTMLObjectFit)?.rawValue ??
+                    WebImage.cssFit(fit: el.pixelsFitMode, unscaled: el.surfacePlace.unscaled)
+                decls.append(ExportNode.Declaration("object-fit", fit))
+                let position = WebImage.cssPosition(anchor: el.surfacePlace.anchor)
+                if position != "50% 50%" { decls.append(ExportNode.Declaration("object-position", position)) }
+                if el._cold?.imageFilter == .nearest { decls.append(ExportNode.Declaration("image-rendering", "pixelated")) }
             }
 
             let explicitSelectable = el.isSelectable
             let mySelects: Bool
-            if pageMode {
+            if pageMode && !spacer {
                 mySelects = (entry.parentSelects && webPageTextSelects(el)) || explicitSelectable
                 if !mySelects && entry.parentSelects {
                     decls.append(ExportNode.Declaration("-webkit-user-select", "none"))
@@ -1308,7 +1516,7 @@ public extension Runtime {
                 attrs: attrs,
                 inner: inner,
                 decls: decls,
-                width: width,
+                width: spacer ? 0 : width,
                 text: hasText
             ))
 
@@ -1317,9 +1525,21 @@ public extension Runtime {
             stack.append((depth, tag))
             defer { _ = stack.popLast() }
 
+            if let index = entry.index {
+                var child = index + 1
+                while child < flatNodes.count, flatNodes[child].parentIndex == index, budget?.failure == nil {
+                    let node = flatNodes[child]
+                    visit(HTMLWalkEntry(el: node.el, solved: nil, index: child, path: node.path,
+                                        origin: Vec2(worldX, worldY), parentSelects: mySelects, isRoot: false),
+                          depth: depth + 1, inSpacer: spacer)
+                    child = retainedSubtreeEnd(child)
+                }
+                return
+            }
+            guard let solved = entry.solved else { return }
             for (idx, childEl) in el.children.enumerated() {
-                guard idx < entry.solved.children.count else { continue }
-                let childSolved = entry.solved.children[idx]
+                guard idx < solved.children.count else { continue }
+                let childSolved = solved.children[idx]
                 let childPath = childEl.storageKeyId.map { "\(entry.path)/@\($0)" } ?? "\(entry.path)/\(idx)"
                 visit(
                     HTMLWalkEntry(
@@ -1330,16 +1550,18 @@ public extension Runtime {
                         parentSelects: mySelects,
                         isRoot: false
                     ),
-                    depth: depth + 1
+                    depth: depth + 1,
+                    inSpacer: spacer
                 )
             }
         }
 
-        let rootPath = rootEl.storageKeyId.map { "/@\($0)" } ?? "/0"
+        let rootPath = mounted?.path ?? rootEl.storageKeyId.map { "/@\($0)" } ?? "/0"
         visit(
             HTMLWalkEntry(
                 el: rootEl,
                 solved: solvedRoot,
+                index: budget == nil ? nil : rootIndex,
                 path: rootPath,
                 origin: .zero,
                 parentSelects: true,
@@ -1347,6 +1569,6 @@ public extension Runtime {
             ),
             depth: 0
         )
-        return out
+        return (out, omittedInputs, omittedSecure)
     }
 }

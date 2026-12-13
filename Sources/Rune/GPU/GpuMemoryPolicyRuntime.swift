@@ -10,19 +10,25 @@ public enum GpuMemoryHints: Sendable, Equatable, Hashable {
 }
 
 public extension GpuMemoryPolicy {
-    /// Clamps `range` so its lower bound is at least 1 byte and `end >= start`, preventing empty
-    /// zero-byte or inverted bounds from panicking suballocators.
+    /// Default suballocation range for the memory-saving startup policy.
+    static let memoryUsageBlockSize: Range<UInt64> = (4 << 20)..<(8 << 20)
+
+    /// Validate raw input before constructing a Swift range, including
+    /// inverted endpoints and the largest representable block size.
+    static func normalizeBlockSize(start: UInt64, end: UInt64) -> Range<UInt64> {
+        let lower = max(start, 1)
+        return lower..<max(end, lower)
+    }
+
     static func normalizeBlockSize(_ range: Range<UInt64>) -> Range<UInt64> {
-        let start = max(range.lowerBound, 1)
-        let end = max(range.upperBound, start)
-        return start..<end
+        normalizeBlockSize(start: range.lowerBound, end: range.upperBound)
     }
 
     /// Returns the normalized policy with clamped `manual` bounds.
     var normalized: GpuMemoryPolicy {
         switch self {
         case .memoryUsage:
-            return .memoryUsage
+            return .manual(blockSize: Self.memoryUsageBlockSize)
         case .performance:
             return .performance
         case let .manual(blockSize):
@@ -34,7 +40,7 @@ public extension GpuMemoryPolicy {
     var hints: GpuMemoryHints {
         switch self {
         case .memoryUsage:
-            return .memoryUsage
+            return .manual(suballocatedDeviceMemoryBlockSize: Self.memoryUsageBlockSize)
         case .performance:
             return .performance
         case let .manual(blockSize):
@@ -74,14 +80,16 @@ public final class GpuMemoryPolicyStore: @unchecked Sendable {
 
     /// Returns the clamped hints for the currently configured startup policy.
     public func hints() -> GpuMemoryHints {
-        current().hints
+        lock.withLock { policy.hints }
     }
 }
 
 /// Sets the process-wide startup GPU memory suballocation policy (`rune::set_gpu_memory_policy`).
 @discardableResult
 public func setGpuMemoryPolicy(_ policy: GpuMemoryPolicy) -> Bool {
-    GpuMemoryPolicyStore.shared.choose(policy)
+    guard GpuMemoryPolicyStore.shared.choose(policy) else { return false }
+    invalidatePrewarmForPolicy()
+    return true
 }
 
 /// Returns the currently configured process-wide startup GPU memory policy.

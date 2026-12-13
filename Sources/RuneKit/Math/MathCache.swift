@@ -1,33 +1,36 @@
 import Foundation
 import Rune
+import RunePerf
 
 // MARK: - Cache Key & Limits (`crates/rune-kit/src/math/cache.rs`)
 
 internal enum MathCacheLimits: Sendable {
     internal static let maxCacheEntries = 256
-    internal static let maxCacheBytes = 32 * 1024 * 1024
+    internal static let maxCacheBytes = 8 * 1024 * 1024
     internal static let keepCommits: UInt64 = 16
     internal static let maxFinished = 4096
-    internal static let maxFinishedBytes = 4 * 1024 * 1024
+    internal static let maxFinishedBytes = 1 * 1024 * 1024
     internal static let finishedOverhead = 64
     internal static let maxRows = 4096
+    static let gauge = MemoryGauge.heap("rune.kit.math")
 }
 
 /// Exact cache key (no keyless `UInt64` hash collisions).
 internal struct MathKey: Sendable, Equatable, Hashable {
-    internal let src: String
+    internal let source: TextUTF8Key
+    internal var src: String { source.source }
     internal let emBits: UInt32
     internal let ink: MathRGBA8
     internal let scaleBits: UInt32
 
     internal init(src: String, bodyPt: Float, ink: Color, scale: Float) {
-        self.src = src
+        self.source = TextUTF8Key(src)
         self.emBits = min(max(bodyPt, 8.0), 72.0).bitPattern
         self.ink = MathRGBA8(
-            r: UInt8((min(max(ink.r, 0.0), 1.0) * 255.0).rounded()),
-            g: UInt8((min(max(ink.g, 0.0), 1.0) * 255.0).rounded()),
-            b: UInt8((min(max(ink.b, 0.0), 1.0) * 255.0).rounded()),
-            a: UInt8((min(max(ink.a, 0.0), 1.0) * 255.0).rounded())
+            r: MathRGBA8.channel(ink.r),
+            g: MathRGBA8.channel(ink.g),
+            b: MathRGBA8.channel(ink.b),
+            a: MathRGBA8.channel(ink.a)
         )
         self.scaleBits = min(max(scale, 0.5), 3.0).bitPattern
     }
@@ -176,6 +179,12 @@ internal struct OrderedTickMap<Value: Sendable>: Sendable {
         return nil
     }
 
+    internal mutating func trim() {
+        if nodes.capacity > max(8, 2 * nodes.count) {
+            nodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.key, $0.value) })
+        }
+    }
+
     internal func allValues() -> [Value] {
         var out: [Value] = []
         out.reserveCapacity(nodes.count)
@@ -217,7 +226,7 @@ internal struct MathCachedItem: Sendable {
 }
 
 /// A render the worker queue had no room for, sent when it has.
-internal struct MathWaitingJob: Sendable {
+internal struct MathWaitingJob: Sendable, Equatable {
     internal var key: MathKey
     internal var emPt: Float
     internal var ink: Color
@@ -229,7 +238,16 @@ internal struct MathCache: Sendable {
     internal var entries: [MathKey: MathCachedItem] = [:]
     private var order = OrderedTickMap<MathKey>()
     private var tick: UInt64 = 0
-    internal var renderedSrcs: [String: Int] = [:]
+    internal var renderedSrcs: [TextUTF8Key: Int] = [:]
+    private var lease = MemoryLease.empty(gauge: MathCacheLimits.gauge)
+    internal var gaugeBytes: Int { Int(lease.bytes) }
+
+    private mutating func syncGauge() {
+        if !isKnownUniquelyReferenced(&lease) {
+            lease = MemoryLease.empty(gauge: MathCacheLimits.gauge)
+        }
+        lease.set(Int64(totalBytes))
+    }
     internal var totalBytes: Int = 0
     /// The latest commit a view drew math in.
     internal var commit: UInt64 = 0
@@ -237,6 +255,20 @@ internal struct MathCache: Sendable {
     internal var waiting = MathDeque<MathWaitingJob>()
 
     internal init() {}
+
+    /// A Swift String lookup shares the request's UTF-8 storage. Only hits
+    /// with an available bitmap move to the back of the LRU.
+    internal mutating func hit(_ key: MathKey, commit: UInt64) -> MathStatus? {
+        guard let index = entries.index(forKey: key) else { return nil }
+        entries.values[index].used = commit
+        switch entries.values[index].entry {
+        case .ready(let value):
+            touch(key)
+            return .ready(value)
+        case .pending: return .pending
+        case .failed: return .failed
+        }
+    }
 
     /// Marks `key` most recently used.
     internal mutating func touch(_ key: MathKey) {
@@ -249,18 +281,24 @@ internal struct MathCache: Sendable {
     }
 
     internal mutating func removeEntry(_ key: MathKey) {
-        guard let c = entries.removeValue(forKey: key) else { return }
+        if takeEntry(key) != nil { syncGauge() }
+    }
+
+    private mutating func takeEntry(_ key: MathKey) -> RenderedMath? {
+        guard let c = entries.removeValue(forKey: key) else { return nil }
         _ = order.remove(tick: c.tick)
         if case .ready(let r) = c.entry {
             totalBytes = max(0, totalBytes - r.byteLen)
-            if let count = renderedSrcs[key.src] {
+            if let count = renderedSrcs[key.source] {
                 if count <= 1 {
-                    renderedSrcs.removeValue(forKey: key.src)
+                    renderedSrcs.removeValue(forKey: key.source)
                 } else {
-                    renderedSrcs[key.src] = count - 1
+                    renderedSrcs[key.source] = count - 1
                 }
             }
+            return r
         }
+        return nil
     }
 
     private func evictable(_ key: MathKey) -> Bool {
@@ -272,30 +310,60 @@ internal struct MathCache: Sendable {
     }
 
     internal mutating func insert(_ key: MathKey, entry: MathCacheEntry) {
+        _ = insertReturningEvicted(key, entry: entry)
+    }
+
+    /// Return the displaced textures so callers can drop their final
+    /// references after releasing the process cache lock.
+    internal mutating func insertReturningEvicted(_ key: MathKey, entry: MathCacheEntry) -> [RenderedMath] {
         let used = commit
-        removeEntry(key)
+        var evicted: [RenderedMath] = []
+        if let previous = takeEntry(key) { evicted.append(previous) }
         if case .ready(let r) = entry {
             let (sum, ov) = totalBytes.addingReportingOverflow(r.byteLen)
             totalBytes = ov ? Int.max : sum
-            renderedSrcs[key.src, default: 0] += 1
+            renderedSrcs[key.source, default: 0] += 1
         }
         tick &+= 1
         order.append(tick: tick, value: key)
         entries[key] = MathCachedItem(entry: entry, used: used, tick: tick)
         while entries.count > MathCacheLimits.maxCacheEntries || totalBytes > MathCacheLimits.maxCacheBytes {
             guard let oldest = order.firstValue(where: { $0 != key && evictable($0) }) else { break }
-            removeEntry(oldest)
+            if let old = takeEntry(oldest) { evicted.append(old) }
         }
+        syncGauge()
+        return evicted
     }
 
-    internal mutating func clearBitmaps() {
+    /// A new browser URL may recover jobs that failed against the old assets.
+    /// Keep valid bitmaps and pending jobs in their current LRU positions.
+    @discardableResult
+    mutating func clearFailed() -> Bool {
+        let failed = entries.compactMap { key, item -> MathKey? in
+            if case .failed = item.entry { return key }
+            return nil
+        }
+        for key in failed { removeEntry(key) }
+        return !failed.isEmpty
+    }
+
+    internal mutating func clearBitmaps() { _ = takeBitmaps() }
+
+    internal mutating func takeBitmaps() -> [RenderedMath] {
         let readyKeys: [MathKey] = entries.compactMap { key, item in
             if case .ready = item.entry { return key }
             return nil
         }
-        for k in readyKeys {
-            removeEntry(k)
+        let dropped = readyKeys.compactMap { takeEntry($0) }
+        syncGauge()
+        if entries.capacity > max(8, 2 * entries.count) {
+            entries = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value) })
         }
+        if renderedSrcs.capacity > max(8, 2 * renderedSrcs.count) {
+            renderedSrcs = Dictionary(uniqueKeysWithValues: renderedSrcs.map { ($0.key, $0.value) })
+        }
+        order.trim()
+        return dropped
     }
 
     internal func lruKeys() -> [MathKey] {
@@ -308,7 +376,7 @@ internal struct MathCache: Sendable {
 /// The finish count each source last finished at, bounded in sources and bytes, the oldest
 /// finish dropped first (`cache.rs::Finished`).
 internal struct MathFinished: Sendable {
-    private var bySrc: [String: UInt64] = [:]
+    private var bySrc: [TextUTF8Key: UInt64] = [:]
     private var order = OrderedTickMap<String>()
     private var count: UInt64 = 0
     /// The newest count dropped: a source no longer listed reads as it, so a row that waited on
@@ -330,14 +398,14 @@ internal struct MathFinished: Sendable {
 
     /// The count `src` last finished at, or the floor when it isn't listed.
     internal func get(_ src: String) -> UInt64 {
-        bySrc[src] ?? floor
+        bySrc[TextUTF8Key(src)] ?? floor
     }
 
     /// `src` finished: it gets the next count, and the oldest go past the bounds.
     internal mutating func record(_ src: String) {
         count &+= 1
         let n = count
-        if let old = bySrc.updateValue(n, forKey: src) {
+        if let old = bySrc.updateValue(n, forKey: TextUTF8Key(src)) {
             _ = order.remove(tick: old)
         } else {
             bytes += src.utf8.count + MathCacheLimits.finishedOverhead
@@ -359,7 +427,7 @@ internal struct MathFinished: Sendable {
     }
 
     private mutating func dropSrc(at: UInt64, src: String) {
-        bySrc.removeValue(forKey: src)
+        bySrc.removeValue(forKey: TextUTF8Key(src))
         bytes = max(0, bytes - (src.utf8.count + MathCacheLimits.finishedOverhead))
         floor = max(floor, at)
     }
@@ -388,8 +456,10 @@ internal struct MathRows: Sendable {
         var tick: UInt64
     }
 
-    private var rows: [String: Row] = [:]
-    private var order = OrderedTickMap<String>()
+    private typealias RowKey = (runtime: UInt64, key: TextUTF8Key)
+    private var rows: [UInt64: [TextUTF8Key: Row]] = [:]
+    private var count = 0
+    private var order = OrderedTickMap<RowKey>()
     private var tick: UInt64 = 0
     private let max: Int
 
@@ -397,52 +467,53 @@ internal struct MathRows: Sendable {
         self.max = Swift.max(limit, 1)
     }
 
-    internal var len: Int { rows.count }
+    internal var len: Int { count }
+    internal var runtimeBuckets: Int { rows.count }
 
-    internal func contains(_ key: String) -> Bool {
-        rows[key] != nil
+    internal func contains(_ key: String, runtimeID: UInt64 = 0) -> Bool {
+        rows[runtimeID]?[TextUTF8Key(key)] != nil
     }
 
-    /// Row `key` built again, drawing `waiting` while it rendered.
-    internal mutating func setWaiting(_ key: String, _ waiting: [(String, UInt64)]) {
+    /// Build this row in its own window, evicting across runtime buckets
+    /// only when the overall bound is reached.
+    internal mutating func setWaiting(
+        _ key: String, _ waiting: [(String, UInt64)], runtimeID: UInt64 = 0
+    ) {
+        let lookup = TextUTF8Key(key)
         tick &+= 1
-        if var row = rows[key] {
+        if var row = rows[runtimeID]?[lookup] {
             row.waiting = waiting
             moveTo(&row, tick: tick)
-            rows[key] = row
+            rows[runtimeID]?[lookup] = row
             return
         }
-        while rows.count >= max {
+        while count >= max {
             guard let (_, oldest) = order.popFirst() else { break }
-            rows.removeValue(forKey: oldest)
+            if rows[oldest.runtime]?.removeValue(forKey: oldest.key) != nil { count -= 1 }
+            if rows[oldest.runtime]?.isEmpty == true { rows.removeValue(forKey: oldest.runtime) }
         }
-        order.append(tick: tick, value: key)
-        rows[key] = Row(waiting: waiting, version: 0, tick: tick)
+        order.append(tick: tick, value: (runtimeID, lookup))
+        rows[runtimeID, default: [:]][lookup] = Row(waiting: waiting, version: 0, tick: tick)
+        count += 1
     }
 
-    /// Row `key`'s version, moved when `advance` says a source it waits on finished. A row still
-    /// waiting counts as used, so it isn't dropped before the finish it waits for.
+    /// A waiting row stays live while its host memo checks its version.
     internal mutating func version(
-        _ key: String,
+        _ key: String, runtimeID: UInt64 = 0,
         advance: (inout [(String, UInt64)]) -> Bool
     ) -> UInt64 {
-        guard var row = rows[key] else { return 0 }
-        if row.waiting.isEmpty {
-            return row.version
-        }
+        let lookup = TextUTF8Key(key)
+        guard var row = rows[runtimeID]?[lookup] else { return 0 }
+        guard !row.waiting.isEmpty else { return row.version }
         tick &+= 1
         moveTo(&row, tick: tick)
-        if advance(&row.waiting) {
-            row.version &+= 1
-        }
-        rows[key] = row
+        if advance(&row.waiting) { row.version &+= 1 }
+        rows[runtimeID]?[lookup] = row
         return row.version
     }
 
     private mutating func moveTo(_ row: inout Row, tick newTick: UInt64) {
-        if let k = order.remove(tick: row.tick) {
-            order.append(tick: newTick, value: k)
-        }
+        if let k = order.remove(tick: row.tick) { order.append(tick: newTick, value: k) }
         row.tick = newTick
     }
 }

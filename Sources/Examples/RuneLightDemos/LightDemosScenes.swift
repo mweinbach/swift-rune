@@ -869,7 +869,8 @@ final class RaisedDemo: LightDemo {
         let u = min(max(t / seconds, 0), 1)
         let e = u * u * (3 - 2 * u)
         let lx = 40 + e * 1200
-        let ly = 560 - 300 * (1 - powf(2 * e - 1, 2))
+        let k = 2 * e - 1
+        let ly = 560 - 300 * (1 - k * k)
         let keyL = Light.point(lx * scale, ly * scale, 150 * scale)
             .color(demoLinear(1.0, 0.93, 0.85)).intensity(3.4).radius(26 * scale).range(2200 * scale).specular(2.4)
         let fill = Light.point(1400 * scale, 900 * scale, 700 * scale)

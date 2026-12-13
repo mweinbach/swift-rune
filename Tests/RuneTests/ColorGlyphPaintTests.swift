@@ -6,7 +6,10 @@ import Testing
 struct ColorGlyphPaintTests {
     @Test func glyphsKeepTheirPixelsWhenTheImageAtlasGrows() {
         var packer = Runtime<Int>.ImageAtlasPacker()
-        let width = 36
+        // Two glyphs wider than half the page must use separate shelves.
+        // Measure the backing before and after the second placement to catch
+        // growth bugs independently of the atlas's initial allocation policy.
+        let width = Int(IMAGE_ATLAS_SIZE) / 2 + 1
         let height = 42
         let center = (height / 2 * width + width / 2) * 4
         func bitmap(_ color: [UInt8]) -> GlyphAtlas.ColorGlyphEntry {
@@ -17,7 +20,12 @@ struct ColorGlyphPaintTests {
         let red = bitmap([128, 0, 0, 128])
         let blue = bitmap([0, 0, 128, 128])
         let r = packer.insert(red)
+        let before = packer.atlas.height
+        #expect(before == 64)
         let b = packer.insert(blue)
+        #expect(packer.atlas.height > before)
+        #expect(r.page == b.page)
+        #expect(r.edges.w <= b.edges.y)
         #expect(packer.atlas.height > 64)
         #expect(r != b)
         #expect(packer.insert(red) == r)

@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitChart
 import Foundation
 import Rune
 
@@ -29,6 +30,7 @@ public struct LineChart<State> {
     public var key: String
     internal var labelText: String?
     internal var xLabels: [String] = []
+    internal var maxXLabels: Int?
     internal var seriesList: [ChartSeries] = []
     internal var rangeValue: (Float, Float)?
     internal var heightValue: Float = 160.0
@@ -50,6 +52,14 @@ public struct LineChart<State> {
     /// The accessible name (what the chart shows).
     public func label(_ l: String) -> LineChart<State> {
         var copy = self; copy.labelText = kitNonblank(l); return copy
+    }
+
+    /// Limit the number of x-axis labels. The default is 12, reduced as needed to
+    /// fit the plot. Zero hides the axis and leaves every data point interactive.
+    public func maxXLabels(_ limit: Int) -> Self {
+        var copy = self
+        copy.maxXLabels = max(0, limit)
+        return copy
     }
 
     /// The x labels, one per value; the series' longest sets how many bands there are.
@@ -129,7 +139,7 @@ public struct LineChart<State> {
         // The readout replaces the legend while hovered, so the plot doesn't move.
         let header = seriesList.count > 1 || hoverFn != nil || hovered != nil
         if header {
-            var head: El<State> = row().key("readout").h(16.0).gap(12.0).centerY().minW(0.0)
+            var head: El<State> = row().key("readout").h(k.textSize(16)).gap(12.0).centerY().minW(0.0)
             if let i = hovered, i < xLabels.count {
                 head = head.child(text(xLabels[i]).font(chartLabelFont(k)).color(k.c.textWeak).singleLine())
             }
@@ -154,7 +164,9 @@ public struct LineChart<State> {
             bands: n,
             height: heightValue,
             format: formatFn,
-            hover: hoverFn
+            hover: hoverFn,
+            maxXLabels: maxXLabels,
+            autoFitX: true
         )
         return root.child(frame.build(k, marks: marks))
     }
@@ -166,9 +178,16 @@ public struct LineChart<State> {
 
     /// What assistive technology reads for band `i`: `Tue: CPU 30%, Memory 42%`.
     internal func item(_ i: Int) -> String {
-        let values = seriesList.map { "\($0.name) \(value($0, i))" }
-        let label = i < xLabels.count ? xLabels[i] : String(i + 1)
-        return "\(label): \(values.joined(separator: ", "))"
+        var item = i < xLabels.count ? xLabels[i] : String(i + 1)
+        item.reserveCapacity(32 + seriesList.count * 16)
+        item += ": "
+        for (index, series) in seriesList.enumerated() {
+            if index > 0 { item += ", " }
+            item += series.name
+            item += " "
+            item += value(series, i)
+        }
+        return item
     }
 }
 
@@ -192,3 +211,4 @@ internal func chartRuns(_ values: [Float]) -> [[(Int, Float)]] {
     if !cur.isEmpty { out.append(cur) }
     return out
 }
+#endif

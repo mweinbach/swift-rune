@@ -4,6 +4,9 @@ import Rune
 import Metal
 #endif
 
+// One field candidate per thread, with a barrier before reusing the tile.
+let lightFieldTile = 16
+
 public let maxLights = 8
 public let flagOccluder: UInt32 = 1
 public let flagEmissive: UInt32 = 2
@@ -414,16 +417,32 @@ public struct LightFrameUniforms: Sendable, Equatable {
 }
 
 extension LightFrameUniforms {
+    // Half resolution shadow field, 1/8-resolution GI rounded up for
+    // the coarsest cascade. Sizes are in output pixels.
+    static func sizes(_ w: UInt32, _ h: UInt32) -> (field: (UInt32, UInt32), gi: (UInt32, UInt32)) {
+        func half(_ n: UInt32) -> UInt32 { n / 2 + n % 2 }
+        func probes(_ n: UInt32) -> UInt32 { ((max(1, n) - 1) / 128 + 1) * 16 }
+        return ((half(w), half(h)), (probes(w), probes(h)))
+    }
+
+    package static func make(scene: LightScene, viewport: SIMD2<UInt32>, format: LightOutputFormat) -> Self {
+        let sizes = sizes(viewport.x, viewport.y)
+        return make(scene: scene, width: viewport.x, height: viewport.y,
+                    fieldSize: sizes.field, giSize: sizes.gi,
+                    resolve: packFrameResolve(format: format, resolve: .sdrOpaque), extraEmission: false)
+    }
+
     static func make(
         scene: LightScene, width: UInt32, height: UInt32,
         fieldSize: (UInt32, UInt32), giSize: (UInt32, UInt32),
-        encode: Bool, extraEmission: Bool
+        resolve: PackedResolve, extraEmission: Bool
     ) -> Self {
         let s = scene.settings
         let nl = min(scene.lights.count, maxLights)
-        let zmax = scene.prims
-            .filter { ($0.flags & flagOccluder) != 0 }
-            .reduce(Float(0.0)) { max($0, $1.z.y) }
+        var zmax: Float = 0
+        for prim in scene.prims where prim.flags & flagOccluder != 0 {
+            zmax = max(zmax, prim.z.y)
+        }
         let shafts = scene.lights.prefix(nl).contains { $0.extra.x > 0.0 }
         let anyEmit = scene.prims.contains { ($0.flags & flagEmissive) != 0 } || extraEmission
         let giActive: GIParams? = s.gi.flatMap { g in
@@ -433,7 +452,7 @@ extension LightFrameUniforms {
         let flags: UInt32 =
             (giActive != nil ? 1 : 0) |
             (shafts ? 2 : 0) |
-            (encode ? 4 : 0) |
+            resolve.flags |
             (s.contactAO > 0.0 ? 8 : 0) |
             (extra ? 16 : 0)
         let g = giActive ?? GIParams(strength: 0, air: 0, bounce: 0, absorption: 0, emission: 0)
@@ -447,7 +466,7 @@ extension LightFrameUniforms {
         u.text = SIMD4<Float>(s.text.floor, s.text.ceiling, s.text.lit, s.text.specular)
         u.gi = SIMD4<Float>(g.strength, g.air, g.bounce, g.absorption)
         u.bg = SIMD4<Float>(s.backgroundGloss, s.backgroundRoughness, s.contactAO, s.rim)
-        u.ext = SIMD4<Float>(s.albedoFloor, g.emission, 0.0, 0.0)
+        u.ext = SIMD4<Float>(s.albedoFloor, g.emission, resolve.headroom, 0.0)
         return u
     }
 }

@@ -59,12 +59,14 @@ struct Slice4InputWave1CTests {
         #expect(rt.state.wheels.count == 3)
         rt.wheel(WheelEvent(dx: 0, dy: 0, phase: .ended), at: Vec2(40, 25), now: 0.07)
 
-        // 3. Only the WheelLock decides momentum (`gesture.rs` `wheel_event` sets
-        // `momentum: self.wheel_lock.momentum()`): a phaseless delta after the gesture ended
-        // restarts an unphased gesture, so the caller's `momentum: true` is overridden to false.
+        // 3. wheel_event preserves platform momentum in addition to inferred wheel-lock
+        // momentum. A later phaseless delta past idle starts a fresh unphased run.
         rt.wheel(WheelEvent(dx: 0, dy: -5, phase: .changed, momentum: true), at: Vec2(40, 25), now: 0.09)
         #expect(rt.state.wheels.count == 5)
-        #expect(rt.state.wheels[4].2 == false)
+        #expect(rt.state.wheels[4].2 == true)
+        rt.wheel(WheelEvent(dx: 0, dy: -5, phase: .changed, momentum: false), at: Vec2(40, 25), now: 0.195)
+        #expect(rt.state.wheels.count == 6)
+        #expect(rt.state.wheels[5].2 == false)
 
         // 4. pinchWheel synthesizes Magnify gesture when handler exists (#1431/#1779: positive dy zooms in).
         let consumed = rt.pinchWheel(dy: 20.0, at: Vec2(40, 25), now: 0.20)

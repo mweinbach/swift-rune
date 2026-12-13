@@ -14,15 +14,17 @@ struct A11yActiveDescendantTests {
                     callback.update = nil
                     update?()
                     return TextEdit("draft")
-                }, set: { _, _ in })),
+                }, set: { _, _ in })).label("Entry"),
+                // Tx.focus requires a shown, nonzero target.
                 col().key("files").role(.tree).focusable().activeDescendant(form.selected)
-                    .child(el().key("old").role(.treeItem).label("Old"))
-                    .child(el().key("new").role(.treeItem).label("New")),
+                    .child(el().key("old").role(.treeItem).label("Old").size(160, 24))
+                    .child(el().key("new").role(.treeItem).label("New").size(160, 24)),
             ])
         }
         _ = runtime.renderFrame(at: 0)
         runtime.update(at: 0.1) { _, tx in tx.focus("files") }
         _ = runtime.renderFrame(at: 0.1)
+        #expect(runtime.focusedKey == "files")
         let before = runtime.nativeAccessibilitySnapshot()
         callback.update = {
             runtime.update(at: 1) { form, _ in form.selected = "new" }

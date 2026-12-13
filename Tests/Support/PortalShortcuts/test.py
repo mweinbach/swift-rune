@@ -27,6 +27,8 @@ IFACE = "org.freedesktop.portal.GlobalShortcuts"
 SESSION = "org.freedesktop.portal.Session"
 REQUEST = "org.freedesktop.portal.Request"
 SINK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p)
+SIGNAL = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+                         ctypes.c_uint8, ctypes.c_char_p)
 OK, UNKNOWN_ID, UNSUPPORTED, DENIED = 0, 3, 4, 5
 
 API = Gio.DBusNodeInfo.new_for_xml(f"""
@@ -37,6 +39,7 @@ API = Gio.DBusNodeInfo.new_for_xml(f"""
     <method name="BindShortcuts"><arg type="o" direction="in"/><arg type="a(sa{{sv}})" direction="in"/>
       <arg type="s" direction="in"/><arg type="a{{sv}}" direction="in"/><arg type="o" direction="out"/></method>
     <signal name="Activated"><arg type="o"/><arg type="s"/><arg type="t"/><arg type="a{{sv}}"/></signal>
+    <signal name="Deactivated"><arg type="o"/><arg type="s"/><arg type="t"/><arg type="a{{sv}}"/></signal>
   </interface>
   <interface name="{SESSION}"><method name="Close"/><signal name="Closed"><arg type="a{{sv}}"/></signal></interface>
 </node>""")
@@ -53,6 +56,10 @@ class Portal:
         self.closed = queue.Queue()
         self.created = 0
         self.trigger = {}
+        self.labels = {}
+        self.binds = []
+        self.failure = None
+        self.close_failure = None
         self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
                            GLib.Variant("(su)", (NAME, 0)), GLib.VariantType.new("(u)"),
                            Gio.DBusCallFlags.NONE, 3000, None)
@@ -62,6 +69,12 @@ class Portal:
 
     def method(self, bus, sender, path, interface, method, args, invocation):
         if method == "Close":
+            if self.close_failure == "disappear":
+                bus.close_sync(None)
+                return
+            if self.close_failure:
+                invocation.return_dbus_error(self.close_failure, "Could not close this session")
+                return
             self.closed.put(path)
             invocation.return_value(GLib.Variant("()", ()))
             return
@@ -78,11 +91,19 @@ class Portal:
             results = {"session_handle": GLib.Variant("s" if self.created % 2 else "o", session)}
         else:
             session, shortcuts, _, _ = args.unpack()
-            [(shortcut, details)] = shortcuts
-            self.paths[shortcut] = (sender, session)
-            self.trigger[shortcut] = details["preferred_trigger"]
-            status = 1 if shortcut == "43" else 0
-            returned = [] if shortcut == "44" else [(shortcut, {})]
+            self.binds.append((session, [shortcut for shortcut, _ in shortcuts]))
+            if self.failure:
+                invocation.return_dbus_error(self.failure, "Portal rejected this shortcut batch")
+                return
+            returned = []
+            for shortcut, details in shortcuts:
+                self.paths[shortcut] = (sender, session)
+                self.trigger[shortcut] = details["preferred_trigger"]
+                self.labels[shortcut] = details["description"]
+                if shortcut == "43":
+                    status = 1
+                if shortcut != "44":
+                    returned.append((shortcut, {}))
             results = {"shortcuts": GLib.Variant("a(sa{sv})", returned)}
 
         # A fast portal can signal acceptance or cancellation before replying to the method.
@@ -94,10 +115,85 @@ class Portal:
         self.bus.emit_signal(sender, PATH, IFACE, "Activated", GLib.Variant(
             "(osta{sv})", (session, str(shortcut), 123, {"activation_token": GLib.Variant("s", token)})))
 
+    def deactivate(self, shortcut):
+        sender, session = self.paths[str(shortcut)]
+        self.bus.emit_signal(sender, PATH, IFACE, "Deactivated", GLib.Variant(
+            "(osta{sv})", (session, str(shortcut), 124, {})))
+
     def revoke(self, shortcut):
         sender, session = self.paths[str(shortcut)]
         self.bus.emit_signal(sender, session, SESSION, "Closed", GLib.Variant("(a{sv})", ({},)))
         self.bus.unregister_object(self.registrations.pop(session))
+
+
+class ShortcutItem(ctypes.Structure):
+    _fields_ = [("key", ctypes.c_char_p), ("description", ctypes.c_char_p),
+                ("preferred_trigger", ctypes.c_char_p), ("bound", ctypes.c_uint8)]
+
+
+def check_named(native, portal):
+    open_ = native.rune_portal_hotkeys_open_set
+    open_.argtypes = [SIGNAL, ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    open_.restype = ctypes.c_void_p
+    bind = native.rune_portal_hotkeys_bind_set
+    bind.argtypes = [ctypes.c_void_p, ctypes.POINTER(ShortcutItem), ctypes.c_size_t,
+                     ctypes.POINTER(ctypes.c_char_p)]
+    end = native.rune_portal_hotkeys_close_set
+    end.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    end.restype = None
+    free = native.rune_portal_hotkeys_free
+    free.argtypes = [ctypes.c_char_p]
+    free.restype = None
+    received = queue.Queue()
+
+    @SIGNAL
+    def receive(context, session, key, phase, token):
+        received.put((context, session, key, phase, token))
+
+    status = ctypes.c_int()
+    manager = open_(receive, 112, None, ctypes.byref(status))
+    assert manager and status.value == OK
+    try:
+        names = ["résumé", "44", "re\u0301sume\u0301"]
+        batch = (ShortcutItem * 3)(ShortcutItem(names[0].encode(), b"Record voice", b"CTRL+k"),
+                                    ShortcutItem(b"44", b"Omitted", b"CTRL+Return"),
+                                    ShortcutItem(names[2].encode(), b"Read selection", b"ALT+F9"))
+        path = ctypes.c_char_p()
+        count = len(portal.binds)
+        assert bind(manager, batch, len(batch), ctypes.byref(path)) == OK
+        session = path.value
+        free(path)
+        assert portal.binds[count:] == [(session.decode(), names)]
+        assert [item.bound for item in batch] == [1, 0, 1]
+        assert portal.labels[names[0]] == "Record voice" and portal.trigger[names[2]] == "ALT+F9"
+        portal.activate(names[0], names[0], "consent")
+        portal.deactivate(names[0])
+        portal.revoke(names[0])
+        assert received.get(timeout=3) == (112, session, names[0].encode(), 0, b"consent")
+        assert received.get(timeout=3) == (112, session, names[0].encode(), 1, None)
+        assert received.get(timeout=3) == (112, session, None, 0, None)
+        assert bind(manager, batch, 1, ctypes.byref(path)) == OK
+        assert path.value != session
+        end(manager, path)
+        assert portal.closed.get(timeout=3) == path.value.decode()
+        free(path)
+        rejected = (ShortcutItem * 1)(ShortcutItem(b"43", b"Denied", b"CTRL+F3"))
+        assert bind(manager, rejected, 1, ctypes.byref(path)) == DENIED
+        assert portal.closed.get(timeout=3) == portal.paths["43"][1]
+        for name, code in [("DBus.Error.ServiceUnknown", UNSUPPORTED),
+                           ("DBus.Error.UnknownMethod", UNSUPPORTED),
+                           ("DBus.Error.Spawn.ChildExited", UNSUPPORTED),
+                           ("portal.Error.Exist", 1),
+                           ("portal.Error.NotAllowed", DENIED),
+                           ("DBus.Error.Failed", 6)]:
+            portal.failure = "org.freedesktop." + name
+            actual = bind(manager, batch, len(batch), ctypes.byref(path))
+            assert actual == code, (name, code, actual)
+            assert not path.value
+            assert portal.closed.get(timeout=3) == portal.binds[-1][0]
+    finally:
+        portal.failure = None
+        native.rune_portal_hotkeys_close(manager)
 
 
 def check_native(library):
@@ -133,6 +229,12 @@ def check_native(library):
         assert portal.trigger["41"] == "CTRL+SHIFT+F8"
         assert portal.trigger["42"].lower() == "ctrl+j"
         assert portal.paths["41"][1] != portal.paths["42"][1]
+        for index, (mods, trigger) in enumerate(((0, "Print"), (1, "CTRL+Print"), (2, "ALT+Print"),
+                                                  (4, "SHIFT+Print"), (8, "LOGO+Print")), start=50):
+            assert register(manager, index, mods, b"printscreen") == OK
+            assert portal.trigger[str(index)] == trigger
+            assert unregister(manager, index) == OK
+            assert portal.closed.get(timeout=3) == portal.paths[str(index)][1]
         for rejected in (43, 44):
             assert register(manager, rejected, 1, b"k") == DENIED
             assert portal.closed.get(timeout=3) == portal.paths[str(rejected)][1]
@@ -156,8 +258,27 @@ def check_native(library):
     finally:
         close(manager)
     assert portal.closed.get(timeout=3) == portal.paths["42"][1]
+    check_named(native, portal)
+
+    # A failed close while the same unique owner is alive must keep the binding.
+    manager = open_(sink, salt, ctypes.byref(status))
+    assert manager and status.value == OK
+    try:
+        assert register(manager, 47, 1, b"v") == OK
+        portal.close_failure = "org.freedesktop.DBus.Error.NoReply"
+        assert unregister(manager, 47) != OK
+        portal.close_failure = None
+        assert unregister(manager, 47) == OK
+        assert portal.closed.get(timeout=3) == portal.paths["47"][1]
+        # Simulate the owner terminating after the bus forwards Close.
+        assert register(manager, 48, 1, b"w") == OK
+        portal.close_failure = "disappear"
+        assert unregister(manager, 48) == OK, "A closing portal left a binding stuck"
+    finally:
+        close(manager)
 
     # The application must be able to release local bindings after the portal restarts.
+    portal = Portal()
     manager = open_(sink, salt, ctypes.byref(status))
     assert manager and status.value == OK
     try:
@@ -199,12 +320,16 @@ def check_app(binary, directory):
                     ids = {chord: key for key, chord in service.trigger.items()}
                     assert set(ids) == {"CTRL+ALT+SHIFT+LOGO+k", "CTRL+ALT+SHIFT+F11"}, ids
                     primary, secondary = ids["CTRL+ALT+SHIFT+LOGO+k"], ids["CTRL+ALT+SHIFT+F11"]
-                    assert service.closed.get(timeout=3) == service.paths[secondary][1]
+                    assert primary == "ctrl+alt+shift+super+k"
+                    assert service.labels[primary] == "Shortcut " + primary
+                    assert [keys for _, keys in service.binds] == [[primary], [primary, secondary], [primary]]
+                    assert service.closed.get(timeout=3) == service.binds[0][0]
+                    assert service.closed.get(timeout=3) == service.paths[secondary][1] == service.binds[1][0]
                     service.activate(primary, primary, "rune-wayland-test")
                     expect_line(app.stdout, b"FIRED 1")
                     app.stdin.close()
                     assert app.wait(timeout=15) == 0
-                    assert service.closed.get(timeout=3) == service.paths[primary][1]
+                    assert service.closed.get(timeout=3) == service.paths[primary][1] == service.binds[2][0]
                 finally:
                     if app.poll() is None:
                         app.kill()
@@ -220,7 +345,7 @@ def check_app(binary, directory):
             except subprocess.TimeoutExpired:
                 weston.kill()
                 weston.wait()
-    print("Swift Wayland app registered two shortcuts, handled a portal activation, and closed both sessions.")
+    print("Swift Wayland app rebound its shortcut set, handled an activation and closed each session.")
 
 
 def expect_line(stream, expected):
@@ -240,6 +365,7 @@ def run(app):
         flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True))
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-fPIC", "-shared", "-pthread", "-Werror",
                         "-Wall", "-Wextra", "-I", str(source / "include"), str(source / "PortalHotkeys.c"),
+                        str(source / "portal_request.c"),
                         "-o", str(library), *flags], check=True)
 
         # No service directories: even the absent-service check cannot auto-start a desktop portal.

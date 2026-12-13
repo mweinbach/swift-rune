@@ -55,7 +55,7 @@ internal extension El {
     static var copyPrefixExtraKey: String { "rune.text.copyPrefix" }
 
     var hasCopyableTextStorage: Bool {
-        plainText != nil || richSpans != nil || liveText != nil
+        plainText != nil || richSpans != nil || liveText != nil || _cold?.positionedTextPayload != nil
     }
 
     var uncopiedRanges: [Range<Int>] {

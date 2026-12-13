@@ -36,7 +36,7 @@ public struct MenuKeyEquivalent: Sendable, Equatable {
         case .pageDown: scalar = 0xf72d
         case .f(let n) where (1...24).contains(n):
             scalar = 0xf704 + UInt32(n - 1)
-        case .command, .text, .f, .contextMenu, .printScreen, .capsLock, .numLock, .scrollLock, .modeChange, .groupNext, .pause, .modifier:
+        case .command, .text, .f, .contextMenu, .printScreen, .capsLock, .numLock, .scrollLock, .modeChange, .groupNext, .media, .browserBack, .browserForward, .pause, .modifier:
             scalar = 0
         }
 
@@ -345,32 +345,77 @@ public struct MenuBarWait: Sendable, Equatable {
 
 /// Platform-agnostic validation and lookup for native menu items (`native_menu/mod.rs`).
 public enum NativeMenuValidator {
+    /// Orders entries within one menu by `afterId`, matching macOS's anchor semantics: items naming
+    /// the same anchor chain in the order given, and an anchor not in this menu appends at the end
+    /// (`win32::order_entries`).
+    package static func orderEntries<State>(_ entries: [NativeMenuItem<State>]) -> [NativeMenuItem<State>] {
+        var ordered: [Int] = []
+        // The last item placed after each anchor, so chained items keep their order.
+        var chained: [(anchor: String, offset: Int)] = []
+        for (offset, entry) in entries.enumerated() {
+            var insertAt: (anchor: String, index: Int)?
+            if let anchor = entry.afterId {
+                let position = chained.first(where: { $0.anchor == anchor })
+                    .flatMap { link in ordered.firstIndex(of: link.offset) }
+                    ?? ordered.firstIndex { !entries[$0].isSeparator && entries[$0].id == anchor }
+                insertAt = position.map { (anchor, $0 + 1) }
+            }
+            if let insertAt {
+                ordered.insert(offset, at: insertAt.index)
+                chained.removeAll { $0.anchor == insertAt.anchor }
+                chained.append((insertAt.anchor, offset))
+            } else {
+                ordered.append(offset)
+            }
+        }
+        return ordered.map { entries[$0] }
+    }
+
+    package static func accessKey(_ key: Character) -> Character? {
+        guard key.unicodeScalars.count == 1, let scalar = key.unicodeScalars.first,
+              !scalar.properties.isWhitespace, scalar.properties.generalCategory != .control, key != "&" else { return nil }
+        return key
+    }
+
     public static func validate<State>(_ items: [NativeMenuItem<State>]) throws {
         var ids = Set<String>()
         var aboutCount = 0
-        try validateList(items, topLevel: true, ids: &ids, aboutCount: &aboutCount)
+        try validateList(items, parent: nil, ids: &ids, aboutCount: &aboutCount)
     }
 
     private static func validateList<State>(
         _ items: [NativeMenuItem<State>],
-        topLevel: Bool,
+        parent: NativeMenuLocation?,
         ids: inout Set<String>,
         aboutCount: inout Int
     ) throws {
         for item in items {
-            if topLevel, case .named(let title) = item.location,
+            // Older Swift declarations may restate the same parent section on a leaf.
+            if let parent, item.location != .app, item.location != parent || item.location == .dock {
+                throw MenuError.invalid("submenu item cannot set menu or dock")
+            }
+            if parent == nil, case .named(let title) = item.location,
                title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw MenuError.invalid("empty menu title")
             }
             if item.isSeparator { continue }
             if item.replacesAbout {
-                if !topLevel || item.location != .app {
+                if parent != nil || item.location != .app {
                     throw MenuError.invalid("MenuItem.about must live in the app menu")
                 }
+                if item.afterId != nil { throw MenuError.invalid("about item cannot use after") }
+                if item.isAlternate { throw MenuError.invalid("about item cannot be an alternate") }
                 aboutCount += 1
                 if aboutCount > 1 {
                     throw MenuError.invalid("at most one MenuItem.about item is allowed")
                 }
+            }
+            if let children = item.submenuItems {
+                guard !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw MenuError.invalid("empty submenu title")
+                }
+                try validateList(children, parent: parent ?? item.location, ids: &ids, aboutCount: &aboutCount)
+                continue
             }
             if item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -378,9 +423,6 @@ public enum NativeMenuValidator {
             }
             if !ids.insert(item.id).inserted {
                 throw MenuError.invalid("duplicate id \(item.id)")
-            }
-            if let children = item.submenuItems {
-                try validateList(children, topLevel: false, ids: &ids, aboutCount: &aboutCount)
             }
         }
     }
@@ -485,6 +527,9 @@ extension Chord {
         case .scrollLock: keyString = "Scroll Lock"
         case .modeChange: keyString = "Mode Change"
         case .groupNext: keyString = "Group Next"
+        case .media(let key): keyString = key.keycapLabel
+        case .browserBack: keyString = "Back"
+        case .browserForward: keyString = "Forward"
         case .pause: keyString = "Pause"
         }
         caps.append(keyString)

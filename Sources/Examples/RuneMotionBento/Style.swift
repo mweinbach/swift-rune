@@ -17,7 +17,7 @@ public func bentoFont(_ size: Float, _ weight: Float) -> TextStyle {
 
 /// Tabular figures styling helper (`bentoNums`).
 public func bentoNums(_ size: Float, _ weight: Float) -> TextStyle {
-    bentoFont(size, weight)
+    bentoFont(size, weight).features("'tnum' 1")
 }
 
 public func bentoTitle(_ s: String) -> El<MotionBentoState> {

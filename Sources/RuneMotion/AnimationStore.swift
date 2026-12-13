@@ -62,6 +62,7 @@ public struct AnimationStore: Sendable {
         var velocity: Float
         var curve: Curve
         var blend: Blend
+        var restWithin: Float? = nil
         var next: UInt32
     }
 
@@ -71,6 +72,9 @@ public struct AnimationStore: Sendable {
         var propClass: PropClass
         var generation: UInt32
         var alive: Bool
+        /// A store client can be waiting to start a later choreography step on this
+        /// dormant track. Explicit seeds must also survive a fully idle sweep.
+        var sceneOwned: Bool = false
         var epoch: UInt32
         var token: UInt64
         var logicalAt: Double
@@ -95,6 +99,7 @@ public struct AnimationStore: Sendable {
 
     // Per-lane SoA arrays
     internal var lTarget: [Float] = []
+    internal var lOrigin: [Float] = []
     internal var lValue: [Float] = []
     internal var lVel: [Float] = []
     internal var lLayer: [Layer] = []
@@ -165,6 +170,7 @@ public struct AnimationStore: Sendable {
         var s = AnimationStore()
         let lanes = max(0, tracks * lanesPerTrack)
         s.lTarget.reserveCapacity(lanes)
+        s.lOrigin.reserveCapacity(lanes)
         s.lValue.reserveCapacity(lanes)
         s.lVel.reserveCapacity(lanes)
         s.lLayer.reserveCapacity(lanes)
@@ -418,6 +424,16 @@ public struct AnimationStore: Sendable {
         return lValue[l0..<(l0 + Int(tN[t]))]
     }
 
+    /// Inline form for the common one- to four-lane layout targets.
+    internal func targetLanes(_ id: TrackId) -> MotionLanes? {
+        guard contains(id) else { return nil }
+        let t = id.indexInt
+        let l0 = Int(tLane0[t])
+        var targets = MotionLanes.zero
+        for lane in 0..<Int(tN[t]) { targets[lane] = finalTarget(l0 + lane) }
+        return targets
+    }
+
     internal func targetsOf(_ id: TrackId, into out: inout [Float]) -> Bool {
         guard contains(id) else { return false }
         let t = id.indexInt
@@ -475,7 +491,10 @@ public struct AnimationStore: Sendable {
     /// Sets `prop` on `node` immediately with zero velocity, cancelling any running motion.
     @discardableResult
     public mutating func set<T: Animatable>(_ node: NodeId, _ prop: Prop<T>, _ value: T) -> TrackId {
-        setChanged(node, prop, value).0
+        let id = setChanged(node, prop, value).0
+        // Reasserting the current value still claims it as a direct seed.
+        tMeta[id.indexInt].sceneOwned = false
+        return id
     }
 
     @discardableResult
@@ -495,6 +514,36 @@ public struct AnimationStore: Sendable {
         let t = ensure(node, prop.id, prop.propClass, initLanes: lanes, count: n)
         setRaw(t, lanes: lanes, count: n)
         return (idOf(Int(t)), true)
+    }
+
+    /// Only tracks that would reproduce the exact authored bits can be discarded. For
+    /// instance, dropping a minus zero in a lane is observable to callers of valuesOf.
+    internal func isTrackAtRestOnBits(_ id: TrackId, lanes: MotionLanes, count: Int) -> Bool {
+        guard contains(id), tN[id.indexInt] == count else { return false }
+        let t = id.indexInt
+        guard tSlot[t] == Self.none && tMeta[t].token == 0 else { return false }
+        let l0 = Int(tLane0[t])
+        for i in 0..<count {
+            let l = l0 + i
+            guard lTarget[l].bitPattern == lanes[i].bitPattern,
+                  lValue[l].bitPattern == lanes[i].bitPattern,
+                  lVel[l] == 0, lPending[l] == Self.none,
+                  lMore[l] == Self.none, lLayer[l].kind == .rest else { return false }
+        }
+        return true
+    }
+
+    /// A set is waiting to be published by the next tick.
+    public var hasPendingSets: Bool { !setTouched.isEmpty }
+
+    internal var hasLivePendingSets: Bool {
+        setTouched.contains(where: contains)
+    }
+
+    internal mutating func removeTrack(_ id: TrackId) {
+        guard contains(id) else { return }
+        unlinkNode(tMeta[id.indexInt].node, t: id.index)
+        freeTrack(id.indexInt)
     }
 
     private func atRestOn(_ t: Int, lanes: MotionLanes, count: Int) -> Bool {
@@ -519,7 +568,9 @@ public struct AnimationStore: Sendable {
         to target: T,
         anim: Anim<T>
     ) -> TrackId {
-        animateChanged(node, prop, to: target, anim: anim).0
+        let id = animateChanged(node, prop, to: target, anim: anim).0
+        tMeta[id.indexInt].sceneOwned = false
+        return id
     }
 
     internal mutating func animateChanged<T: Animatable>(
@@ -544,7 +595,9 @@ public struct AnimationStore: Sendable {
             delay: anim.delay,
             velocityRule: anim.velocityRule,
             token: anim.token,
-            laneVelocities: velLanes
+            laneVelocities: velLanes,
+            restWithin: anim.restWithin,
+            preserveReducedEasing: anim.preservesReducedEasing
         )
         return (idOf(ti), changed)
     }
@@ -559,8 +612,9 @@ public struct AnimationStore: Sendable {
     ) -> TrackId {
         let targetLanes = target.toLanes()
         let velLanes = velocity.toLanes()
-        let t = Int(ensure(node, prop.id, prop.propClass, initLanes: targetLanes, count: T.laneCount))
-        _ = animateRaw(
+        let track = ensureWithCreation(node, prop.id, prop.propClass, initLanes: targetLanes, count: T.laneCount)
+        let t = Int(track.index)
+        let changed = animateRaw(
             t,
             targets: targetLanes,
             count: T.laneCount,
@@ -569,9 +623,11 @@ public struct AnimationStore: Sendable {
             delay: anim.delay,
             velocityRule: anim.velocityRule,
             token: anim.token,
-            laneVelocities: velLanes
+            laneVelocities: velLanes,
+            restWithin: anim.restWithin,
+            preserveReducedEasing: anim.preservesReducedEasing
         )
-        return idOf(t)
+        return finishDirectWrite(t, created: track.created, changed: changed)
     }
 
     /// Compatibility overload advancing store time if `now != self.now` before animating.
@@ -747,6 +803,38 @@ public struct AnimationStore: Sendable {
         return T.fromLanes(lanes)
     }
 
+    /// Predict the next sample without ticking clocks or consuming events. A pending
+    /// segment boundary, settle, frozen clock, or absent track needs a full tick instead.
+    public func sampleIfMovingAt<T: Animatable>(
+        _ node: NodeId, _ prop: Prop<T>, _ storeNow: Double
+    ) -> T? {
+        guard let slot = index[Key(node: node.rawValue, prop: prop.id.rawValue)] else { return nil }
+        let t = Int(slot)
+        guard tSlot[t] != Self.none, !frozen(t), tN[t] == T.laneCount else { return nil }
+        let clock = tClock[t]
+        let time = clock == 0 ? storeNow : timeOf(t) + (storeNow - now) * Double(clockScale(clock))
+        guard time.isFinite, time < tNextDue[t], time < tSettleAt[t] else { return nil }
+        let start = Int(tLane0[t])
+        var values = MotionLanes.zero
+        for lane in 0..<T.laneCount {
+            let l = start + lane
+            var value = lTarget[l] + lLayer[l].sample(at: time).0
+            var m = lMore[l]
+            if m != Self.none {
+                // Match tick's addition order exactly, including the separate stacked sum.
+                var stacked: Float = 0
+                while m != Self.none {
+                    let item = extra[Int(m)]
+                    if time < item.layer.end { stacked += item.layer.sample(at: time).0 }
+                    m = item.next
+                }
+                value += stacked
+            }
+            values[lane] = value
+        }
+        return T.fromLanes(values)
+    }
+
     /// The velocity at the last `tick`, in units per second.
     public func velocity<T: Animatable>(_ node: NodeId, _ prop: Prop<T>) -> T? {
         guard let t = index[Key(node: node.rawValue, prop: prop.id.rawValue)] else { return nil }
@@ -789,6 +877,18 @@ public struct AnimationStore: Sendable {
         for i in 0..<T.laneCount {
             lanes[i] = sampleLane(l0 + i, at: trackNow).1
         }
+        return T.fromLanes(lanes)
+    }
+
+    /// The value where the current animation segment began. A delayed
+    /// retarget changes the destination without changing this origin.
+    public func origin<T: Animatable>(_ node: NodeId, _ prop: Prop<T>) -> T? {
+        guard let slot = index[Key(node: node.rawValue, prop: prop.id.rawValue)] else { return nil }
+        let t = Int(slot)
+        guard Int(tN[t]) == T.laneCount else { return nil }
+        let base = Int(tLane0[t])
+        var lanes = MotionLanes.zero
+        for i in 0..<T.laneCount { lanes[i] = lOrigin[base + i] }
         return T.fromLanes(lanes)
     }
 
@@ -887,6 +987,12 @@ public struct AnimationStore: Sendable {
         return i < tMeta.count && tMeta[i].alive && tMeta[i].generation == id.generation
     }
 
+    internal func isWaitingToStart(_ id: TrackId) -> Bool {
+        guard contains(id) else { return false }
+        let i = id.indexInt
+        return tSettleAt[i] <= timeOf(i) && tNextDue[i].isFinite
+    }
+
     public func isSettled(_ id: TrackId) -> Bool {
         !contains(id) || tSlot[id.indexInt] == Self.none
     }
@@ -949,6 +1055,7 @@ public struct AnimationStore: Sendable {
 
     public mutating func clear() {
         lTarget.removeAll(keepingCapacity: true)
+        lOrigin.removeAll(keepingCapacity: true)
         lValue.removeAll(keepingCapacity: true)
         lVel.removeAll(keepingCapacity: true)
         lLayer.removeAll(keepingCapacity: true)
@@ -1024,6 +1131,7 @@ public struct AnimationStore: Sendable {
             anyNonZero = true
             let l = l0 + i
             lTarget[l] += d
+            lOrigin[l] += d
             lValue[l] += d
             var p = lPending[l]
             while p != Self.none {
@@ -1047,6 +1155,7 @@ public struct AnimationStore: Sendable {
             anyNonZero = true
             let l = l0 + i
             lTarget[l] += d
+            lOrigin[l] += d
             lValue[l] += d
             var p = lPending[l]
             while p != Self.none {
@@ -1124,20 +1233,56 @@ public struct AnimationStore: Sendable {
         initLanes: MotionLanes,
         count n: Int
     ) -> UInt32 {
+        ensureWithCreation(node, prop, propClass, initLanes: initLanes, count: n).index
+    }
+
+    /// Creating a dormant track is itself an observable change even when
+    /// its initial lanes already equal the requested target.
+    internal mutating func finishDirectWrite(_ track: Int, created: Bool, changed: Bool) -> TrackId {
+        let id = idOf(track)
+        if created && !changed { setTouched.append(id) }
+        tMeta[track].sceneOwned = false
+        return id
+    }
+
+    internal mutating func ensureWithCreation(
+        _ node: NodeId,
+        _ prop: PropId,
+        _ propClass: PropClass,
+        initLanes: MotionLanes,
+        count n: Int
+    ) -> (index: UInt32, created: Bool) {
         let key = Key(node: node.rawValue, prop: prop.rawValue)
         if let existing = index[key] {
             checkLanes(Int(existing), expected: n)
-            return existing
+            return (existing, false)
         }
         precondition(n > 0 && n <= MotionLanes.maxLanes)
         let l0: UInt32
         if let freeL0 = laneFree[n].popLast() {
             l0 = freeL0
+            let l0i = Int(l0)
+            for i in 0..<n {
+                let l = l0i + i
+                let x = initLanes[i]
+                lTarget[l] = x
+                lOrigin[l] = x
+                lValue[l] = x
+                lVel[l] = 0.0
+                lLayer[l] = .rest
+                lMore[l] = Self.none
+                lPending[l] = Self.none
+                lCurve[l] = .instant
+            }
         } else {
             let start = lTarget.count
             let end = start + n
-            lTarget.append(contentsOf: repeatElement(Float(0), count: n))
-            lValue.append(contentsOf: repeatElement(Float(0), count: n))
+            for i in 0..<n {
+                let x = initLanes[i]
+                lTarget.append(x)
+                lOrigin.append(x)
+                lValue.append(x)
+            }
             lVel.append(contentsOf: repeatElement(Float(0), count: n))
             lLayer.append(contentsOf: repeatElement(Layer.rest, count: n))
             lMore.append(contentsOf: repeatElement(Self.none, count: n))
@@ -1146,24 +1291,12 @@ public struct AnimationStore: Sendable {
             assert(lTarget.count == end)
             l0 = UInt32(start)
         }
-        let l0i = Int(l0)
-        for i in 0..<n {
-            let l = l0i + i
-            let x = initLanes[i]
-            lTarget[l] = x
-            lValue[l] = x
-            lVel[l] = 0.0
-            lLayer[l] = .rest
-            lMore[l] = Self.none
-            lPending[l] = Self.none
-            lCurve[l] = .instant
-        }
         let head = nodeHead[node.rawValue] ?? Self.none
         let clock: UInt32 = nodeClock.isEmpty ? 0 : (nodeClock[node.rawValue] ?? 0)
         let t: UInt32
         if let freeT = trackFree.popLast() {
             let ti = Int(freeT)
-            let gen = tMeta[ti].generation &+ 1
+            let gen = max(tMeta[ti].generation &+ 1, 1)
             tMeta[ti] = Meta(
                 node: node,
                 prop: prop,
@@ -1188,7 +1321,7 @@ public struct AnimationStore: Sendable {
                 node: node,
                 prop: prop,
                 propClass: propClass,
-                generation: 0,
+                generation: 1,
                 alive: true,
                 epoch: 0,
                 token: 0,
@@ -1207,7 +1340,7 @@ public struct AnimationStore: Sendable {
         index[key] = t
         countsByProperty[prop, default: 0] += 1
         nodeHead[node.rawValue] = t
-        return t
+        return (t, true)
     }
 
     @inline(__always)
@@ -1229,6 +1362,7 @@ public struct AnimationStore: Sendable {
 
     internal mutating func setRaw(_ t: UInt32, lanes: MotionLanes, count n: Int) {
         let ti = Int(t)
+        tMeta[ti].sceneOwned = false
         let l0 = Int(tLane0[ti])
         for i in 0..<n {
             let l = l0 + i
@@ -1237,6 +1371,7 @@ public struct AnimationStore: Sendable {
             freeExtra(l)
             lLayer[l] = .rest
             lTarget[l] = x
+            lOrigin[l] = x
             lValue[l] = x
             lVel[l] = 0.0
             lCurve[l] = .instant
@@ -1262,15 +1397,25 @@ public struct AnimationStore: Sendable {
         delay authoredDelay: Float,
         velocityRule: VelocityRule,
         token: UInt64,
-        laneVelocities: MotionLanes?
+        laneVelocities: MotionLanes?,
+        restWithin: Float? = nil,
+        preserveReducedEasing: Bool = false
     ) -> Bool {
+        tMeta[t].sceneOwned = false
         let trackNow = timeOf(t)
         if tNextDue[t] <= trackNow {
             applyDue(t, now: trackNow)
         }
         let propClass = tMeta[t].propClass
-        let curve = reducedMotion ? propClass.forReducedMotion(authoredCurve) : authoredCurve
-        let eps = propClass.eps(pixelScale: _pixelScale)
+        let curve: Curve
+        if reducedMotion {
+            curve = preserveReducedEasing ? propClass.reducePreservingEasing(authoredCurve)
+                : propClass.forReducedMotion(authoredCurve)
+        } else {
+            curve = authoredCurve
+        }
+        let eps = restWithin.map(Eps.init(position:)) ?? propClass.eps(pixelScale: _pixelScale)
+        var maxDuration: Float = 0
         let blend: Blend = (authoredBlend == .auto) ? curve.defaultBlend : authoredBlend
         let delay = max(0, authoredDelay)
         let isDecay: Bool
@@ -1296,7 +1441,8 @@ public struct AnimationStore: Sendable {
                 case .uniform(let u): vel = u
                 }
             }
-            if vel == nil && !isDecay && finalTarget(l) == target {
+            let impulse = laneVelocities != nil ? vel != nil : velocityRule != .zero && vel != nil
+            if !impulse && !isDecay && finalTarget(l) == target {
                 continue
             }
             changed = true
@@ -1310,9 +1456,11 @@ public struct AnimationStore: Sendable {
                         velocity: vel ?? .nan,
                         curve: curve,
                         blend: blend,
+                        restWithin: restWithin,
                         next: Self.none
                     )
                 )
+                maxDuration = curve.logicalDuration
             } else {
                 let recordAudit: Float?
                 let shouldAudit: Bool
@@ -1322,7 +1470,8 @@ public struct AnimationStore: Sendable {
                 case .allSprings: shouldAudit = isSpring && vel == nil && lLayer[l].end > trackNow
                 }
                 recordAudit = shouldAudit ? sampleLane(l, at: trackNow).1 : nil
-                startLane(l, at: trackNow, target: target, curve: curve, blend: blend, vel: vel, eps: eps)
+                let duration = startLane(l, at: trackNow, target: target, curve: curve, blend: blend, vel: vel, eps: eps)
+                maxDuration = max(maxDuration, duration)
                 if let before = recordAudit {
                     let error = abs(sampleLane(l, at: trackNow).1 - before)
                     audit.lanes += 1
@@ -1331,7 +1480,7 @@ public struct AnimationStore: Sendable {
             }
         }
         if changed {
-            let end = trackNow + Double(delay) + Double(curve.logicalDuration)
+            let end = trackNow + Double(delay) + Double(maxDuration)
             commitScheduled(t, logicalAt: end, token: token)
         } else if token != 0 {
             if tSlot[t] == Self.none {
@@ -1359,7 +1508,6 @@ public struct AnimationStore: Sendable {
             applyDue(t, now: trackNow)
         }
         let propClass = tMeta[t].propClass
-        let eps = propClass.eps(pixelScale: _pixelScale)
         let l0 = Int(tLane0[t])
         var end = trackNow
         let targetArr = [targets.0, targets.1]
@@ -1371,6 +1519,8 @@ public struct AnimationStore: Sendable {
                 anim.curve = propClass.forReducedMotion(anim.curve)
             }
             let blend = anim.resolvedBlend
+            let eps = anim.restWithin.map(Eps.init(position:)) ?? propClass.eps(pixelScale: _pixelScale)
+            var duration = anim.curve.logicalDuration
             let l = l0 + i
             let delay = max(0, anim.delay)
             cancelPending(l)
@@ -1383,18 +1533,20 @@ public struct AnimationStore: Sendable {
                         velocity: velArr[i],
                         curve: anim.curve,
                         blend: blend,
+                        restWithin: anim.restWithin,
                         next: Self.none
                     )
                 )
             } else {
-                startLane(l, at: trackNow, target: targetArr[i], curve: anim.curve, blend: blend, vel: velArr[i], eps: eps)
+                duration = startLane(l, at: trackNow, target: targetArr[i], curve: anim.curve, blend: blend, vel: velArr[i], eps: eps)
             }
-            end = max(end, trackNow + Double(delay) + Double(anim.curve.logicalDuration))
+            end = max(end, trackNow + Double(delay) + Double(duration))
         }
         let token = anims.1.token != 0 ? anims.1.token : anims.0.token
         commitScheduled(t, logicalAt: end, token: token)
     }
 
+    @discardableResult
     internal mutating func startLane(
         _ l: Int,
         at: Double,
@@ -1403,30 +1555,49 @@ public struct AnimationStore: Sendable {
         blend: Blend,
         vel: Float?,
         eps: Eps
-    ) {
+    ) -> Float {
         let (x, v) = sampleLane(l, at: at)
         lCurve[l] = curve
         if case .snap = blend {
             freeExtra(l)
             lLayer[l] = .rest
             lTarget[l] = target
-            return
+            lOrigin[l] = target
+            return 0
         }
         switch curve {
         case .instant:
             freeExtra(l)
             lLayer[l] = .rest
             lTarget[l] = target
+            lOrigin[l] = target
+
+        case let .tween(duration, easing) where blend == .proportional:
+            var active = lLayer[l].end > at
+            var m = lMore[l]
+            while !active && m != Self.none {
+                active = extra[Int(m)].layer.end > at
+                m = extra[Int(m)].next
+            }
+            let segment = Layer.proportionalTween(duration: duration, inFlight: active,
+                                                  origin: lOrigin[l], oldTarget: lTarget[l], x: x, target: target)
+            freeExtra(l)
+            lOrigin[l] = segment.origin
+            lTarget[l] = target
+            lLayer[l] = Layer.tween(duration: segment.duration, easing: easing, at: at, offset: x - target, velocity: vel ?? v)
+            return lLayer[l].kind == .rest ? 0 : segment.duration
 
         case .decay(let d):
             let v0 = vel ?? v
             freeExtra(l)
+            lOrigin[l] = x
             lTarget[l] = x + v0 / d.rate
             lLayer[l] = Layer.decay(rate: d.rate, at: at, velocity: v0, eps: eps)
 
         default:
             if blend == .additive {
                 let old = lTarget[l]
+                lOrigin[l] = old
                 lTarget[l] = target
                 let layer = Layer.start(
                     curve: curve,
@@ -1438,6 +1609,7 @@ public struct AnimationStore: Sendable {
                 pushLayer(l, layer: layer, at: at, eps: eps)
             } else {
                 freeExtra(l)
+                lOrigin[l] = x
                 lTarget[l] = target
                 lLayer[l] = Layer.start(
                     curve: curve,
@@ -1448,6 +1620,7 @@ public struct AnimationStore: Sendable {
                 )
             }
         }
+        return curve.logicalDuration
     }
 
     private mutating func pushLayer(_ l: Int, layer: Layer, at: Double, eps: Eps) {
@@ -1547,7 +1720,8 @@ public struct AnimationStore: Sendable {
                 pending[pi].next = pendingFree
                 pendingFree = p
                 let vel: Float? = ev.velocity.isNaN ? nil : ev.velocity
-                startLane(l, at: ev.at, target: ev.target, curve: ev.curve, blend: ev.blend, vel: vel, eps: eps)
+                let threshold = ev.restWithin.map(Eps.init(position:)) ?? eps
+                startLane(l, at: ev.at, target: ev.target, curve: ev.curve, blend: ev.blend, vel: vel, eps: threshold)
             }
         }
         recompute(t)
@@ -1585,6 +1759,7 @@ public struct AnimationStore: Sendable {
             freeExtra(l)
             lLayer[l] = .rest
             lValue[l] = lTarget[l]
+            lOrigin[l] = lTarget[l]
             lVel[l] = 0.0
         }
         let m = tMeta[t]

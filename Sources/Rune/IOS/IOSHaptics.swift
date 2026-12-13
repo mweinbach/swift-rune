@@ -44,8 +44,6 @@ public enum IOSHaptics {
 
     /// Maps a semantic `Haptic` to its UIKit generator family and raw enum value (`map_haptic`).
     ///
-    /// Swift's `ImpactStrength` has no distinct Soft/Rigid members (`.soft`/`.rigid` alias Light/Heavy),
-    /// so the Soft/Rigid styles are reachable only through `IOSHapticKind.impact` directly.
     /// `levelChange` plays as selection and `alignment` as a light impact, matching `AppleHaptics`.
     public static func map(_ haptic: Haptic) -> IOSHapticKind {
         switch haptic {
@@ -55,6 +53,8 @@ public enum IOSHaptics {
             case .light: return .impact(impactLight)
             case .medium: return .impact(impactMedium)
             case .heavy: return .impact(impactHeavy)
+            case .soft: return .impact(impactSoft)
+            case .rigid: return .impact(impactRigid)
             }
         case .alignment: return .impact(impactLight)
         case .success: return .notification(notificationSuccess)

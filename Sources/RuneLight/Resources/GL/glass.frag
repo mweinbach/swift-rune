@@ -15,11 +15,25 @@ struct GLight {
 
 layout(std140) uniform RunePass {
     vec4 size, misc, shadow;
-    Glass glass[8];
-    GLight glights[32];
 } u;
 uniform sampler2D uTex0, uTex1, uTex2, uTex3, uTex4, uTex5, uTex6, uTex7, uTex8;
+uniform sampler2D uTex9, uTex10;
 out vec4 result;
+
+Glass glassAt(int index) {
+    int columns = max(textureSize(uTex9, 0).x / 6, 1);
+    ivec2 base = ivec2((index % columns) * 6, index / columns);
+    return Glass(texelFetch(uTex9, base, 0), texelFetch(uTex9, base + ivec2(1, 0), 0),
+                 texelFetch(uTex9, base + ivec2(2, 0), 0), texelFetch(uTex9, base + ivec2(3, 0), 0),
+                 texelFetch(uTex9, base + ivec2(4, 0), 0), texelFetch(uTex9, base + ivec2(5, 0), 0));
+}
+
+GLight lightAt(int index) {
+    int columns = max(textureSize(uTex10, 0).x / 2, 1);
+    ivec2 base = ivec2((index % columns) * 2, index / columns);
+    return GLight(texelFetch(uTex10, base, 0), texelFetch(uTex10, base + ivec2(1, 0), 0));
+}
+
 float choose(float a, float b, bool c) { return c ? b : a; }
 vec4 pyramidSample(vec2 topUV, int level) {
     vec2 uv = vec2(topUV.x, 1.0 - topUV.y);
@@ -343,7 +357,7 @@ vec4 g_shade(
     vec3 spec = vec3(0.0);
     int nl = int(u.size.w);
     for (int i = 0; i < nl; i += 1) {
-        GLight L = u.glights[i];
+        GLight L = lightAt(i);
         vec3 D = L.pos.xyz - P;
         float dist = length(D);
         vec3 l = D / max(dist, 1e-3);
@@ -385,7 +399,7 @@ void main() {
     float reach = u.shadow.z * 2.5 + length(u.shadow.xy) + 12.0;
     vec3 col = base;
     for (int gk = 0; gk < ng; gk += 1) {
-        Glass g = u.glass[gk];
+        Glass g = glassAt(gk);
         float d = g_sdf(g, p);
         vec3 nv;
         vec2 q0;

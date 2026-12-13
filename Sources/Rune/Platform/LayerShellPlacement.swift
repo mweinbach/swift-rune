@@ -58,7 +58,7 @@ public enum ExclusiveZone: Sendable, Hashable {
         case .auto:
             switch placement {
             case .fullDisplay: return -1
-            case .edge, .edgeAligned, .rect, .atPointer, nil: return 0
+            case .edge, .edgeAligned, .rect, .atPointer, .followPointer, nil: return 0
             }
         case .none: return 0
         case let .reserve(points): return points > UInt32(Int32.max) ? Int32.max : Int32(points)
@@ -73,11 +73,26 @@ public struct WaylandLayerConfig: Sendable, Hashable {
     public var layer: WaylandLayer
     public var exclusiveZone: ExclusiveZone
     public var spanEdge: Bool
+    private var insets: SIMD2<Float>?
 
-    public init(layer: WaylandLayer = .overlay, exclusiveZone: ExclusiveZone = .auto, spanEdge: Bool = false) {
+    /// Start and end along a spanned edge. Negative margins are valid for
+    /// compositor geometry. Invalid input leaves the previous pair intact.
+    public var spanInsets: (Float, Float)? {
+        get { insets.map { ($0.x, $0.y) } }
+        set {
+            guard let pair = newValue else { insets = nil; return }
+            if let value = WaylandLayerSizing.sanitizeSpanInsets(pair.0, pair.1) {
+                insets = SIMD2(value.0, value.1)
+            }
+        }
+    }
+
+    public init(layer: WaylandLayer = .overlay, exclusiveZone: ExclusiveZone = .auto,
+                spanEdge: Bool = false, spanInsets: (Float, Float)? = nil) {
         self.layer = layer
         self.exclusiveZone = exclusiveZone
         self.spanEdge = spanEdge
+        self.spanInsets = spanInsets
     }
 }
 
@@ -109,7 +124,7 @@ public struct CompositorSizedAxes: Sendable, Hashable {
         }
         switch placement {
         case .fullDisplay: return .both
-        case .rect, .atPointer: return .none
+        case .rect, .atPointer, .followPointer: return .none
         case let .edge(e, _), let .edgeAligned(e, _, _, _): return spanEdge ? along(e) : .none
         case nil: return spanEdge ? along(edge) : .none
         }
@@ -137,42 +152,60 @@ public enum WaylandLayerSizing {
         case let .edgeAligned(_, _, _, inset): return inset
         case .edge: return at.inset
         case nil: return at.inset
-        case .rect, .fullDisplay, .atPointer: return 0
+        case .rect, .fullDisplay, .atPointer, .followPointer: return 0
         }
     }
 
     /// Base logical size before content measurement: stretched axes take `liveSize` once
     /// configured, else the output span `area - 2 * inset` (`stretched_base_size`).
-    public static func stretchedBaseSize(
-        stretched: CompositorSizedAxes,
-        canvasSize: (Float, Float),
-        liveSize: (Float, Float)?,
-        area: (Float, Float)?,
-        inset rawInset: Float
-    ) -> (Float, Float) {
-        let inset = rawInset.isFinite ? rawInset : 0
-        let w: Float
-        if stretched.width {
-            if let live = liveSize { w = max(live.0, 1) }
-            else if let area { w = max(area.0 - 2 * inset, 1) }
-            else { w = max(canvasSize.0, 1) }
-        } else {
-            w = max(canvasSize.0, 1)
-        }
-        let h: Float
-        if stretched.height {
-            if let live = liveSize { h = max(live.1, 1) }
-            else if let area { h = max(area.1 - 2 * inset, 1) }
-            else { h = max(canvasSize.1, 1) }
-        } else {
-            h = max(canvasSize.1, 1)
-        }
-        return (w, h)
+    public static func sanitizeSpanInsets(_ start: Float, _ end: Float) -> (Float, Float)? {
+        guard start.isFinite, end.isFinite else { return nil }
+        return (start == 0 ? 0 : start, end == 0 ? 0 : end)
     }
 
-    /// Whether a live layer surface must be destroyed and recreated: changing the target display,
-    /// or changing `WaylandLayer` on a v1 compositor without `set_layer`
-    /// (`overlay/input::should_recreate_layer`).
+    public static func resolveSpanInsets(fallbackInset: Float, spanInsets: (Float, Float)?) -> (Float, Float) {
+        if let pair = spanInsets, let clean = sanitizeSpanInsets(pair.0, pair.1) { return clean }
+        let fallback = fallbackInset.isFinite ? fallbackInset : 0
+        return (fallback, fallback)
+    }
+
+    public static func spanInsetsForPlacement(at: OverlayGeometry.Placement, placement: OverlayPlacement?,
+                                              spanInsets: (Float, Float)?) -> (Float, Float) {
+        switch placement {
+        case .rect, .fullDisplay, .atPointer, .followPointer: return (0, 0)
+        case .edge, .edgeAligned, nil:
+            return resolveSpanInsets(fallbackInset: insetForPlacement(at: at, placement: placement),
+                                     spanInsets: spanInsets)
+        }
+    }
+
+    /// Symmetric inset overload retained for existing callers.
+    public static func stretchedBaseSize(
+        stretched: CompositorSizedAxes, canvasSize: (Float, Float),
+        liveSize: (Float, Float)?, area: (Float, Float)?, inset: Float
+    ) -> (Float, Float) {
+        stretchedBaseSize(stretched: stretched, canvasSize: canvasSize, liveSize: liveSize,
+                          area: area, insets: (inset, inset))
+    }
+
+    public static func stretchedBaseSize(
+        stretched: CompositorSizedAxes, canvasSize: (Float, Float),
+        liveSize: (Float, Float)?, area: (Float, Float)?, insets: (Float, Float)
+    ) -> (Float, Float) {
+        let start = insets.0.isFinite ? Double(insets.0) : 0
+        let end = insets.1.isFinite ? Double(insets.1) : 0
+        let sum = max(start + end, 0)
+        func axis(_ enabled: Bool, base: Float, live: Float?, length: Float?) -> Float {
+            let fallback = base.isFinite ? max(base, 1) : 1
+            guard enabled else { return fallback }
+            if let live, live.isFinite, live > 0 { return max(live, 1) }
+            guard let length, length.isFinite else { return fallback }
+            return min(max(length, 1), Float(max(1, Double(length) - sum)))
+        }
+        return (axis(stretched.width, base: canvasSize.0, live: liveSize?.0, length: area?.0),
+                axis(stretched.height, base: canvasSize.1, live: liveSize?.1, length: area?.1))
+    }
+
     public static func shouldRecreateLayer(
         currentDisplay: DisplayTarget,
         currentLayer: WaylandLayer,
@@ -194,6 +227,15 @@ extension OverlayGeometry {
     /// Clamps an overlay of logical `size` anchored at `pointer + offset` inside logical `area`;
     /// centers when `pointer` is absent or non-finite (`clamp_at_pointer`).
     public static func clampAtPointer(size: (Float, Float), offset: Vec2, pointer: (Float, Float)?, area: (Float, Float)) -> (Float, Float) {
+        placeAtPointer(size: size, offset: offset, pointer: pointer, area: area, policy: .clamp)
+    }
+
+    /// Resolve a logical origin on each axis independently. With no valid
+    /// pointer, all policies center the overlay in the usable rectangle.
+    public static func placeAtPointer(
+        size: (Float, Float), offset: Vec2, pointer: (Float, Float)?,
+        area: (Float, Float), policy: PointerEdgePolicy
+    ) -> (Float, Float) {
         let w: Float = size.0.isFinite ? max(size.0, 1) : 1
         let h: Float = size.1.isFinite ? max(size.1, 1) : 1
         let aw: Float = area.0.isFinite && area.0 > 0 ? area.0 : 0
@@ -204,7 +246,8 @@ extension OverlayGeometry {
             let (px, py) = p
             let dx: Float = offset.x.isFinite ? offset.x : 0
             let dy: Float = offset.y.isFinite ? offset.y : 0
-            return (min(max(px + dx, 0), maxX), min(max(py + dy, 0), maxY))
+            return (policy.position(px, by: dx, length: w, extent: aw),
+                    policy.position(py, by: dy, length: h, extent: ah))
         }
         return (maxX / 2, maxY / 2)
     }
@@ -212,9 +255,16 @@ extension OverlayGeometry {
     /// Display-local `[x, y, w, h]` using `pointer` (same local logical space) for
     /// `.atPointer` (`local_rect_with_pointer`).
     public static func localRectWithPointer(at: Placement, placement: OverlayPlacement?, area: Vec2, pointer: (Float, Float)?) -> [Float] {
-        if case let .atPointer(offset) = placement {
+        localRectWithPointer(at: at, placement: placement, area: area, pointer: pointer, policy: .clamp)
+    }
+
+    public static func localRectWithPointer(
+        at: Placement, placement: OverlayPlacement?, area: Vec2,
+        pointer: (Float, Float)?, policy: PointerEdgePolicy
+    ) -> [Float] {
+        if let offset = placement?.pointerOffset {
             let w = max(at.size.x, 1), h = max(at.size.y, 1)
-            let (x, y) = clampAtPointer(size: (w, h), offset: offset, pointer: pointer, area: (area.x, area.y))
+            let (x, y) = placeAtPointer(size: (w, h), offset: offset, pointer: pointer, area: (area.x, area.y), policy: policy)
             return [x, y, w, h]
         }
         return localRect(at: at, placement: placement, area: area)
@@ -228,8 +278,15 @@ extension OverlayGeometry {
         sizing: ContentSizing,
         pointer: (Float, Float)?
     ) -> [Float] {
-        if case .atPointer = placement {
-            return localRectWithPointer(at: at, placement: placement, area: area, pointer: pointer)
+        localRectForPointer(at: at, placement: placement, area: area, sizing: sizing, pointer: pointer, policy: .clamp)
+    }
+
+    public static func localRectForPointer(
+        at: Placement, placement: OverlayPlacement?, area: Vec2, sizing: ContentSizing,
+        pointer: (Float, Float)?, policy: PointerEdgePolicy
+    ) -> [Float] {
+        if placement?.pointerOffset != nil {
+            return localRectWithPointer(at: at, placement: placement, area: area, pointer: pointer, policy: policy)
         }
         return OverlaySizing.localRectFor(at: at, placement: placement, area: area, sizing: sizing)
     }
@@ -250,6 +307,17 @@ extension OverlayGeometry {
             || Int64(px) >= Int64(dx) + Int64(dw) || Int64(py) >= Int64(dy) + Int64(dh) {
             return nil
         }
+        return projectPointerToWorkArea(workArea: workArea, scale: rawScale, pointer: p)
+    }
+
+    /// Keep off-monitor positions so clamping pins a live follower to
+    /// the nearest edge instead of moving it back to the center.
+    public static func projectPointerToWorkArea(
+        workArea: (origin: (Int32, Int32), size: (UInt32, UInt32)),
+        scale rawScale: Double,
+        pointer: (Int32, Int32)?
+    ) -> (Float, Float)? {
+        guard let (px, py) = pointer else { return nil }
         let scale = rawScale.isFinite && rawScale > 0 ? rawScale : 1
         let (wx, wy) = workArea.origin
         return (Float((Double(px) - Double(wx)) / scale), Float((Double(py) - Double(wy)) / scale))
@@ -263,14 +331,32 @@ extension OverlayGeometry {
         scale rawScale: Double,
         size: (Float, Float),
         offset: Vec2,
-        pointer: (Int32, Int32)?
+        pointer: (Int32, Int32)?,
+        projectOutside: Bool = false
     ) -> (Int32, Int32) {
+        atPointerPosition(display: display, workArea: workArea, scale: rawScale, size: size,
+                          offset: offset, pointer: pointer, projectOutside: projectOutside, policy: .clamp)
+    }
+
+    public static func atPointerPosition(
+        display: (origin: (Int32, Int32), size: (UInt32, UInt32)),
+        workArea: (origin: (Int32, Int32), size: (UInt32, UInt32)),
+        scale rawScale: Double,
+        size: (Float, Float),
+        offset: Vec2,
+        pointer: (Int32, Int32)?,
+        projectOutside: Bool = false, policy: PointerEdgePolicy
+    ) -> (Int32, Int32) {
+        // Overflow tracks a cursor over the taskbar up to the true monitor edge.
+        let bounds = policy == .allowOverflow ? display : workArea
         let scale = rawScale.isFinite && rawScale > 0 ? rawScale : 1
-        let area = (Float(Double(workArea.size.0) / scale), Float(Double(workArea.size.1) / scale))
-        let local = pointerInWorkArea(display: display, workArea: workArea, scale: scale, pointer: pointer)
-        let (lx, ly) = clampAtPointer(size: size, offset: offset, pointer: local, area: area)
-        let x = Double(workArea.origin.0) + (Double(lx) * scale).rounded()
-        let y = Double(workArea.origin.1) + (Double(ly) * scale).rounded()
+        let area = (Float(Double(bounds.size.0) / scale), Float(Double(bounds.size.1) / scale))
+        let local = projectOutside
+            ? projectPointerToWorkArea(workArea: bounds, scale: scale, pointer: pointer)
+            : pointerInWorkArea(display: display, workArea: bounds, scale: scale, pointer: pointer)
+        let (lx, ly) = placeAtPointer(size: size, offset: offset, pointer: local, area: area, policy: policy)
+        let x = Double(bounds.origin.0) + (Double(lx) * scale).rounded()
+        let y = Double(bounds.origin.1) + (Double(ly) * scale).rounded()
         return (Int32(max(Double(Int32.min), min(Double(Int32.max), x))),
                 Int32(max(Double(Int32.min), min(Double(Int32.max), y))))
     }
@@ -384,6 +470,18 @@ public enum LayerShellPlacement {
         outputArea: (Float, Float)?,
         pointerAnchor: (Float, Float)?
     ) -> Geometry {
+        computeWith(at: at, placement: placement, layer: layer, outputArea: outputArea,
+                    pointerAnchor: pointerAnchor, policy: .clamp)
+    }
+
+    public static func computeWith(
+        at: OverlayGeometry.Placement,
+        placement: OverlayPlacement?,
+        layer: WaylandLayerConfig,
+        outputArea: (Float, Float)?,
+        pointerAnchor: (Float, Float)?,
+        policy: PointerEdgePolicy
+    ) -> Geometry {
         let zone = layer.exclusiveZone.resolve(placement)
         switch placement {
         case .fullDisplay:
@@ -392,7 +490,7 @@ public enum LayerShellPlacement {
             let left = roundMargin(rect.x), top = roundMargin(rect.y)
             return Geometry(width: nonZeroDim(at.size.x), height: nonZeroDim(at.size.y), anchor: .topLeft,
                             margins: Margins(top, 0, 0, left), exclusiveZone: zone, origin: Vec2(Float(left), Float(top)))
-        case let .atPointer(offset):
+        case let .atPointer(offset), let .followPointer(offset):
             let w: Float = at.size.x.isFinite ? max(at.size.x, 1) : 1
             let h: Float = at.size.y.isFinite ? max(at.size.y, 1) : 1
             let sw = UInt32(min(Double(w).rounded(.up), Double(UInt32.max)))
@@ -401,11 +499,12 @@ public enum LayerShellPlacement {
                 let (px, py) = p
                 let local: (Float, Float)
                 if let area = outputArea {
-                    local = OverlayGeometry.clampAtPointer(size: (w, h), offset: offset, pointer: (px, py), area: area)
+                    local = OverlayGeometry.placeAtPointer(size: (w, h), offset: offset, pointer: (px, py), area: area, policy: policy)
                 } else {
                     let dx: Float = offset.x.isFinite ? offset.x : 0
                     let dy: Float = offset.y.isFinite ? offset.y : 0
-                    local = (max(px + dx, 0), max(py + dy, 0))
+                    local = (policy.position(px, by: dx, length: w, extent: nil),
+                             policy.position(py, by: dy, length: h, extent: nil))
                 }
                 let left = roundMargin(local.0), top = roundMargin(local.1)
                 return Geometry(width: sw, height: sh, anchor: .topLeft, margins: Margins(top, 0, 0, left),
@@ -421,41 +520,47 @@ public enum LayerShellPlacement {
             var eff = at
             eff.edge = edge
             eff.margin = margin
-            return edgeGeometry(eff, spanEdge: layer.spanEdge, outputArea: outputArea, exclusiveZone: zone)
+            return edgeGeometry(eff, spanEdge: layer.spanEdge, spanInsets: layer.spanInsets,
+                                outputArea: outputArea, exclusiveZone: zone)
         case let .edgeAligned(edge, margin, align, inset):
             let eff = OverlayGeometry.Placement(size: at.size, edge: edge, margin: margin, align: align, inset: inset)
-            return edgeGeometry(eff, spanEdge: layer.spanEdge, outputArea: outputArea, exclusiveZone: zone)
+            return edgeGeometry(eff, spanEdge: layer.spanEdge, spanInsets: layer.spanInsets,
+                                outputArea: outputArea, exclusiveZone: zone)
         case nil:
-            return edgeGeometry(at, spanEdge: layer.spanEdge, outputArea: outputArea, exclusiveZone: zone)
+            return edgeGeometry(at, spanEdge: layer.spanEdge, spanInsets: layer.spanInsets,
+                                outputArea: outputArea, exclusiveZone: zone)
         }
     }
 
     static func edgeGeometry(
         _ at: OverlayGeometry.Placement,
         spanEdge: Bool,
+        spanInsets: (Float, Float)? = nil,
         outputArea: (Float, Float)?,
         exclusiveZone zone: Int32
     ) -> Geometry {
         let margin = roundMargin(at.margin), inset = roundMargin(at.inset)
         let w = nonZeroDim(at.size.x), h = nonZeroDim(at.size.y)
         if spanEdge {
+            let pair = WaylandLayerSizing.resolveSpanInsets(fallbackInset: at.inset, spanInsets: spanInsets)
+            let first = roundMargin(pair.0), last = roundMargin(pair.1)
             switch at.edge {
             case .top:
                 return Geometry(width: 0, height: h, anchor: Anchor(top: true, bottom: false, left: true, right: true),
-                                margins: Margins(margin, inset, 0, inset), exclusiveZone: zone,
-                                origin: Vec2(Float(inset), Float(margin)))
+                                margins: Margins(margin, last, 0, first), exclusiveZone: zone,
+                                origin: Vec2(Float(first), Float(margin)))
             case .bottom:
                 return Geometry(width: 0, height: h, anchor: Anchor(top: false, bottom: true, left: true, right: true),
-                                margins: Margins(0, inset, margin, inset), exclusiveZone: zone,
-                                origin: outputArea.map { Vec2(Float(inset), ($0.1 - max(at.size.y, 1) - Float(margin)).rounded()) })
+                                margins: Margins(0, last, margin, first), exclusiveZone: zone,
+                                origin: outputArea.map { Vec2(Float(first), ($0.1 - max(at.size.y, 1) - Float(margin)).rounded()) })
             case .left:
                 return Geometry(width: w, height: 0, anchor: Anchor(top: true, bottom: true, left: true, right: false),
-                                margins: Margins(inset, 0, inset, margin), exclusiveZone: zone,
-                                origin: Vec2(Float(margin), Float(inset)))
+                                margins: Margins(first, 0, last, margin), exclusiveZone: zone,
+                                origin: Vec2(Float(margin), Float(first)))
             case .right:
                 return Geometry(width: w, height: 0, anchor: Anchor(top: true, bottom: true, left: false, right: true),
-                                margins: Margins(inset, margin, inset, 0), exclusiveZone: zone,
-                                origin: outputArea.map { Vec2(($0.0 - max(at.size.x, 1) - Float(margin)).rounded(), Float(inset)) })
+                                margins: Margins(first, margin, last, 0), exclusiveZone: zone,
+                                origin: outputArea.map { Vec2(($0.0 - max(at.size.x, 1) - Float(margin)).rounded(), Float(first)) })
             }
         }
         let anchor: Anchor
@@ -662,7 +767,75 @@ public enum WaylandPointerTrackers {
 
 // MARK: - Builder & handle API (`ConfiguredOverlay::{wayland_layer, exclusive_zone, span_edge}`)
 
+extension OverlaySpec {
+    public func inhibitIdle(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.options.inhibitIdle = enabled
+        return copy
+    }
+
+    public func inhibitShortcuts(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.options.inhibitShortcuts = enabled
+        return copy
+    }
+
+    public func releaseKeysOnStall(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.options.releaseKeysOnStall = enabled
+        return copy
+    }
+
+    public func waylandLayer(_ layer: WaylandLayer) -> Self {
+        var copy = self
+        copy.options.waylandLayer.layer = layer
+        return copy
+    }
+
+    public func exclusiveZone(_ zone: ExclusiveZone) -> Self {
+        var copy = self
+        copy.options.waylandLayer.exclusiveZone = zone
+        return copy
+    }
+
+    public func spanEdge(_ span: Bool = true) -> Self {
+        var copy = self
+        copy.options.waylandLayer.spanEdge = span
+        return copy
+    }
+
+    public func spanInsets(_ start: Float, _ end: Float) -> Self {
+        var copy = self
+        copy.options.waylandLayer.spanInsets = (start, end)
+        return copy
+    }
+}
+
 extension ConfiguredOverlay {
+    public func inhibitIdle(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.options.inhibitIdle = enabled
+        return copy
+    }
+
+    public func inhibitShortcuts(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.options.inhibitShortcuts = enabled
+        return copy
+    }
+
+    public func releaseKeysOnStall(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.options.releaseKeysOnStall = enabled
+        return copy
+    }
+
+    public func spanInsets(_ start: Float, _ end: Float) -> Self {
+        var copy = self
+        copy.options.waylandLayer.spanInsets = (start, end)
+        return copy
+    }
+
     /// Selects the Wayland layer-shell layer (default `.overlay`). Use `.top` for bars and docks.
     public func waylandLayer(_ layer: WaylandLayer) -> Self {
         var copy = self; copy.options.waylandLayer.layer = layer; return copy
@@ -709,5 +882,94 @@ extension OverlayHandle {
     }
 
     /// Current layer-shell bar/dock configuration.
-    public var waylandLayerConfig: WaylandLayerConfig { options.waylandLayer }
+    public func setSpanInsets(_ insets: (Float, Float)?) {
+        if let insets, WaylandLayerSizing.sanitizeSpanInsets(insets.0, insets.1) == nil { return }
+        updateLayerShellOptions { $0.waylandLayer.spanInsets = insets }
+    }
+
+    public func setSpanInsets(_ start: Float, _ end: Float) {
+        setSpanInsets((start, end))
+    }
+
+    public var waylandLayerConfig: WaylandLayerConfig { layerShellOptions.waylandLayer }
+}
+
+extension LayerShellPlacement {
+    /// Convert left, top, right and bottom to a Wayland input region.
+    /// Clip each endpoint before subtraction so a signed span can safely
+    /// cover both extremes of the protocol's 32-bit coordinate space.
+    public static func inputRect(_ bounds: SIMD4<Float>) -> SIMD4<Int32>? {
+        guard !bounds.x.isNaN, !bounds.y.isNaN, !bounds.z.isNaN, !bounds.w.isNaN else { return nil }
+        func coordinate(_ value: Float) -> Int64 {
+            Int64(min(max(Double(value), Double(Int32.min)), Double(Int32.max)))
+        }
+        let x = coordinate(bounds.x.rounded(.down))
+        let y = coordinate(bounds.y.rounded(.down))
+        let width = coordinate(bounds.z.rounded(.up)) - x
+        let height = coordinate(bounds.w.rounded(.up)) - y
+        guard width > 0, height > 0 else { return nil }
+        return SIMD4(Int32(x), Int32(y), Int32(clamping: width), Int32(clamping: height))
+    }
+}
+
+extension OverlayGeometry {
+    /// Positions a Windows overlay in physical desktop pixels. Edge alignment
+    /// rounds margins and dimensions before subtracting them, so adjacent
+    /// panels stay flush at fractional DPI. Rects and full-screen panels may
+    /// cover the taskbar. Edge and cursor panels use the entire work area.
+    internal static func physicalFrame(
+        display: (origin: (Int32, Int32), size: (UInt32, UInt32)),
+        workArea: (origin: (Int32, Int32), size: (UInt32, UInt32)),
+        scale rawScale: Double,
+        at: Placement,
+        placement: OverlayPlacement?,
+        pointer: (Int32, Int32)?, policy: PointerEdgePolicy = .clamp
+    ) -> (x: Int32, y: Int32, width: Int32, height: Int32) {
+        let scale = rawScale.isFinite && rawScale > 0 ? rawScale : 1
+        func pixels(_ value: Float) -> Int64 {
+            let v = (Double(value) * scale).rounded()
+            // Promote to Int64 for signed desktop arithmetic, even when an
+            // application supplies out-of-range dimensions or offsets.
+            if v.isNaN { return 0 }
+            let limit = Double(Int64.max / 8)
+            return Int64(max(-limit, min(v, limit)))
+        }
+        let width = max(1, pixels(max(1, at.size.x)))
+        let height = max(1, pixels(max(1, at.size.y)))
+        let (edge, margin, align, inset): (ScreenEdge, Float, OverlayAlign, Float)
+        switch placement {
+        case .fullDisplay:
+            return (display.origin.0, display.origin.1,
+                    max(1, Int32(clamping: display.size.0)), max(1, Int32(clamping: display.size.1)))
+        case let .rect(r):
+            return (Int32(clamping: Int64(display.origin.0) + pixels(r.x)),
+                    Int32(clamping: Int64(display.origin.1) + pixels(r.y)),
+                    Int32(clamping: max(1, pixels(max(1, r.width)))), Int32(clamping: max(1, pixels(max(1, r.height)))))
+        case let .atPointer(offset), let .followPointer(offset):
+            let origin = atPointerPosition(display: display, workArea: workArea, scale: scale,
+                size: (at.size.x, at.size.y), offset: offset, pointer: pointer,
+                projectOutside: placement?.isFollowPointer == true, policy: policy)
+            return (origin.0, origin.1, Int32(clamping: width), Int32(clamping: height))
+        case let .edge(e, m): (edge, margin, align, inset) = (e, m, at.align, at.inset)
+        case let .edgeAligned(e, m, a, i): (edge, margin, align, inset) = (e, m, a, i)
+        case nil: (edge, margin, align, inset) = (at.edge, at.margin, at.align, at.inset)
+        }
+        let x = Int64(workArea.origin.0), y = Int64(workArea.origin.1)
+        let dx = Int64(workArea.size.0) - width, dy = Int64(workArea.size.1) - height
+        func along(_ space: Int64) -> Int64 {
+            switch align {
+            case .start: pixels(inset)
+            case .center: space / 2
+            case .end: space - pixels(inset)
+            }
+        }
+        let (left, top): (Int64, Int64)
+        switch edge {
+        case .left: (left, top) = (x + pixels(margin), y + along(dy))
+        case .right: (left, top) = (x + dx - pixels(margin), y + along(dy))
+        case .top: (left, top) = (x + along(dx), y + pixels(margin))
+        case .bottom: (left, top) = (x + along(dx), y + dy - pixels(margin))
+        }
+        return (Int32(clamping: left), Int32(clamping: top), Int32(clamping: width), Int32(clamping: height))
+    }
 }

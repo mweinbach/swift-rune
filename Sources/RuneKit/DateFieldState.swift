@@ -2,7 +2,7 @@ import Foundation
 import Rune
 
 // State container and segment-editing operations for `DateField`
-// (`crates/rune-kit/src/controls/date_picker/field_state.rs`, upstream 0f417b4a3).
+// (`crates/rune-headless/src/date_time/date_state.rs`).
 
 /// Default reference year used when stepping an empty year segment with `Up`/`Down`.
 private let dateFieldDefaultStepYear: Int32 = 2026
@@ -18,13 +18,13 @@ internal struct DateSpec {
 /// incomplete), partial segment drafts, the active segment / digit-entry state machine, and the
 /// calendar popover phase (`rune_kit::DateFieldState`).
 public struct DateFieldState: Sendable, Hashable {
-    internal let id: UInt64
+    public let id: UInt64
     /// The last accepted valid `DateValue` (`nil` when empty or incomplete).
     public private(set) var value: DateValue?
     internal var year: Int32?
     internal var month: UInt8?
     internal var day: UInt8?
-    internal var phase: EditPhase<DateSegment>
+    public internal(set) var phase: SegmentEditPhase<DateSegment>
     internal var popover: DatePopoverPhase
     private var outOfRange: Bool
 
@@ -277,42 +277,8 @@ public struct DateFieldState: Sendable, Hashable {
         return (changed, value)
     }
 
-    internal func formatSegment(_ seg: DateSegment) -> FormattedSegment {
-        let typing = phase.typingFor(seg)
-        switch seg {
-        case .year:
-            let lo = Double(dateValueMinYear)
-            let hi = Double(dateValueMaxYear)
-            if let (buf, _) = typing {
-                let disp = timeFieldPad4(buf)
-                return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(buf), lo, hi, 1.0), a11yValue: disp)
-            }
-            guard let y = year else {
-                return FormattedSegment(display: "----", placeholder: true, range: SegmentRange(Double(dateFieldDefaultStepYear), lo, hi, 1.0), a11yValue: "empty")
-            }
-            let disp = timeFieldPad4(y)
-            return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(y), lo, hi, 1.0), a11yValue: disp)
-        case .month:
-            if let (buf, _) = typing {
-                let disp = timeFieldPad2(buf)
-                return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(buf), 1.0, 12.0, 1.0), a11yValue: disp)
-            }
-            guard let m = month else {
-                return FormattedSegment(display: "--", placeholder: true, range: SegmentRange(1.0, 1.0, 12.0, 1.0), a11yValue: "empty")
-            }
-            let disp = timeFieldPad2(m)
-            return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(m), 1.0, 12.0, 1.0), a11yValue: disp)
-        case .day:
-            let maxD = Double(maxDayForCurrent())
-            if let (buf, _) = typing {
-                let disp = timeFieldPad2(buf)
-                return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(buf), 1.0, maxD, 1.0), a11yValue: disp)
-            }
-            guard let d = day else {
-                return FormattedSegment(display: "--", placeholder: true, range: SegmentRange(1.0, 1.0, maxD, 1.0), a11yValue: "empty")
-            }
-            let disp = timeFieldPad2(d)
-            return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(d), 1.0, maxD, 1.0), a11yValue: disp)
-        }
+    internal func formatSegment(_ seg: DateSegment, labels: DateLabels? = nil) -> FormattedSegment {
+        .date(seg, year: year, month: month, day: day, maxDay: maxDayForCurrent(),
+              typing: phase.typingFor(seg), labels: labels)
     }
 }

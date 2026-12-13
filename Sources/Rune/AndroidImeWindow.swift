@@ -1,8 +1,8 @@
 import Foundation
 
-// MARK: - Android InputConnection Paragraph Window & UTF-16 Planning (`platform/android/ime_window.rs`)
+// MARK: - Android InputConnection Multiline Window & UTF-16 Planning (`platform/android/ime_window.rs`)
 
-/// UTF-16 selection and composing-region offsets in the active paragraph window, matching
+/// UTF-16 selection and composing-region offsets in the active text window, matching
 /// `InputMethodManager.updateSelection(view, selStart, selEnd, candidatesStart, candidatesEnd)`.
 /// `composingStart` and `composingEnd` are `-1` when no composition is open.
 public struct AndroidImeSelectionState: Sendable, Equatable, Hashable {
@@ -25,8 +25,8 @@ public struct AndroidImeSelectionState: Sendable, Equatable, Hashable {
 
 /// Post-frame synchronization instructions emitted by `AndroidImeWindow.syncAfterFrame`.
 public struct AndroidImeWindowSync: Sendable, Equatable {
-    /// True when the paragraph window's byte origin (`ImeText.startUTF8`) moved while IME stayed
-    /// enabled (e.g. caret crossed a newline or slid past the 1 KiB window edge), so Android
+    /// True when the text window's byte origin (`ImeText.startUTF8`) moved while IME stayed
+    /// enabled (the caret moved near the edge of its 4 KiB context), so Android
     /// must call `InputMethodManager.restartInput(view)` to reset its UTF-16 offset origin.
     public var restartInput: Bool
     /// Updated selection/composing offsets to deliver via `InputMethodManager.updateSelection`.
@@ -159,7 +159,7 @@ public enum AndroidImeUtf16 {
         let hi = max(lo, clampScalarBoundary(s, byte: range.upperBound))
         let start = s.utf8.index(s.utf8.startIndex, offsetBy: lo)
         let end = s.utf8.index(s.utf8.startIndex, offsetBy: hi)
-        s.replaceSubrange(start..<end, with: replacement)
+        s.unicodeScalars.replaceSubrange(start..<end, with: replacement.unicodeScalars)
     }
 
     fileprivate static func toInt32(_ offset: Int) -> Int32 {
@@ -174,10 +174,10 @@ public enum AndroidImeUtf16 {
     }
 }
 
-/// Host-side Android IME paragraph-window state machine (`crates/rune/src/platform/android/ime_window.rs`).
+/// Host-side Android IME multiline window state machine (`crates/rune/src/platform/android/ime_window.rs`).
 ///
-/// Tracks the focused field's current paragraph window (`ImeText`, up to 1 KiB either side of the
-/// selection), preserves the pre-composition window while a composition is open, applies
+/// Tracks the focused field's 4 KiB UTF-8 window around the selection, keeps its origin
+/// stable across newlines, preserves the pre-composition window while a composition is open, applies
 /// optimistic shadow updates across synchronous `InputConnection` batch edits, and re-anchors to
 /// `Runtime` after every drawn frame.
 public struct AndroidImeWindow: Sendable, Equatable {
@@ -208,6 +208,14 @@ public struct AndroidImeWindow: Sendable, Equatable {
     public mutating func clear() {
         phase = .inactive
         lastReported = nil
+    }
+
+    /// Byte offset of the committed window in the complete model.
+    public var origin: Int? {
+        switch phase {
+        case .inactive: nil
+        case .committed(let base), .composing(let base, _): base.startUTF8
+        }
     }
 
     public var isActive: Bool {
@@ -244,7 +252,7 @@ public struct AndroidImeWindow: Sendable, Equatable {
         }
     }
 
-    /// Full visible text of the active paragraph window (including any open preedit), or `nil`
+    /// Full visible text of the active text window (including any open preedit), or `nil`
     /// when no readable text field is focused.
     public func windowText() -> String? {
         visible()?.text
@@ -284,7 +292,7 @@ public struct AndroidImeWindow: Sendable, Equatable {
         return AndroidImeUtf16.sliceUTF8(v.text, v.selection)
     }
 
-    /// Current UTF-16 selection and composing-region offsets in the active paragraph window, or
+    /// Current UTF-16 selection and composing-region offsets in the active text window, or
     /// `nil` when inactive.
     public func selectionState() -> AndroidImeSelectionState? {
         guard let v = visible() else { return nil }
@@ -320,14 +328,7 @@ public struct AndroidImeWindow: Sendable, Equatable {
             return .none
         }
 
-        let prevStart: Int?
-        switch phase {
-        case .inactive:
-            prevStart = nil
-        case .committed(let base), .composing(let base, _):
-            prevStart = base.startUTF8
-        }
-
+        let prevStart = origin
         let originChanged: Bool
         if let next = imeText {
             originChanged = prevStart.map { $0 != next.startUTF8 } ?? false
@@ -396,7 +397,7 @@ public struct AndroidImeWindow: Sendable, Equatable {
     }
 
     /// Translates one Android `InputConnection` edit into ordered `AndroidTextInputAction`s while
-    /// keeping the optimistic paragraph shadow in sync for subsequent queries in the same batch.
+    /// keeping the optimistic text window in sync for subsequent queries in the same batch.
     public mutating func applyEdit(_ edit: AndroidImeEdit) -> [AndroidTextInputAction] {
         switch edit {
         case .commitText(let text):
@@ -680,8 +681,9 @@ public struct AndroidImeWindow: Sendable, Equatable {
         from runtime: Runtime<State>,
         editor: AndroidEditorSnapshot
     ) -> AndroidImeWindowSync {
-        let imeAllowed = editor.config != nil && !runtime.hasSecureFocus
-        let imeText = imeAllowed ? runtime.focusedImeSnapshot() : nil
+        let field = runtime.mobileEditableField()
+        let imeAllowed = editor.config != nil && field?.secure != true
+        let imeText = imeAllowed ? field?.edit.imeTextWindow(previousStart: editor.reset ? nil : origin) : nil
         let preedit: (text: String, cursor: Range<Int>?)?
         if imeAllowed, let raw = runtime.focusedPreedit() {
             let range: Range<Int>? = raw.cursor.flatMap { c in

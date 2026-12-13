@@ -29,7 +29,7 @@ public struct WebVideoBridgeHost: WebMediaHost {
     /// The element id the page keys its `<video>` / `<audio>` by.
     public let id: UInt32
     /// Whether this browser has `HTMLVideoElement.requestVideoFrameCallback` (audio never uses it).
-    public let rvfcSupported: Bool
+    public internal(set) var rvfcSupported: Bool
     /// Pushes a frame to the clip's `NativeSurface` (`push_web_video`); nil while driving without
     /// a surface (audio, DOM events, `apply`).
     var surfacePush: ((WebVideoFrame, UInt64) -> Result<Void, PhaseErrorMessage>)? = nil
@@ -250,6 +250,7 @@ public final class WebVideoClip: @unchecked Sendable {
     private let headers: [(name: String, value: String)]
     private var control: VideoPhases.PhaseControl
     private var host: WebVideoBridgeHost
+    private var streamViaBlob = false
     /// Called after a DOM event or rVFC callback drove a video clip, so windows drawing it redraw
     /// (`shared.wake_windows()`).
     public var onWake: (@Sendable () -> Void)?
@@ -263,7 +264,28 @@ public final class WebVideoClip: @unchecked Sendable {
         self.host = WebVideoBridgeHost(id: id, rvfcSupported: rvfcSupported)
     }
 
-    public var id: UInt32 { host.id }
+    public var id: UInt32 { lock.withLock { host.id } }
+
+    internal var hasElement: Bool { lock.withLock { host.hasElement } }
+
+    /// A mounted browser host transfers byte streams in chunks directly
+    /// into Blob parts. Standalone command clients retain data URL support.
+    internal func configureDOM(rvfcSupported: Bool) {
+        lock.withLock {
+            streamViaBlob = true
+            if !host.hasElement { host.rvfcSupported = rvfcSupported }
+        }
+    }
+
+    private func driveLocked(now: Double, pushVideo: Bool) -> Bool {
+        if streamViaBlob, case .stream = source {
+            let source = self.source, headers = self.headers
+            return WebVideo.runWebTurn(&control, validate: { WebVideo.validateSource(source, headers: headers) },
+                                       host: &host, now: now, pushVideo: pushVideo)
+        }
+        return WebVideo.runWebTurn(&control, source: source, headers: headers,
+                                   host: &host, now: now, pushVideo: pushVideo)
+    }
 
     /// Validates the source up front so a header-carrying request fails before any element
     /// exists (`created`). Returns whether the clip is still viable.
@@ -307,7 +329,7 @@ public final class WebVideoClip: @unchecked Sendable {
     public func drive(now: Double) -> Bool {
         lock.withLock {
             host.surfacePush = nil
-            return WebVideo.runWebTurn(&control, source: source, headers: headers, host: &host, now: now, pushVideo: false)
+            return driveLocked(now: now, pushVideo: false)
         }
     }
 
@@ -325,7 +347,7 @@ public final class WebVideoClip: @unchecked Sendable {
         lock.withLock {
             host.surfacePush = push
             defer { host.surfacePush = nil }
-            return WebVideo.runWebTurn(&control, source: source, headers: headers, host: &host, now: now, pushVideo: true)
+            return driveLocked(now: now, pushVideo: true)
         }
     }
 

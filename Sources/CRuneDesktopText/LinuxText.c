@@ -1,5 +1,6 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "RuneDesktopText.h"
+#include "MarkOffsets.h"
 #include <pango/pangocairo.h>
 #include <pango/pangofc-fontmap.h>
 #include <fontconfig/fontconfig.h>
@@ -13,8 +14,20 @@
 #include <math.h>
 #include <string.h>
 
+int32_t rune_fontconfig_rgba(void) {
+    FcPattern *pattern = FcPatternCreate();
+    if (!pattern) return FC_RGBA_UNKNOWN;
+    FcConfigSubstitute(NULL, pattern, FcMatchPattern);
+    FcDefaultSubstitute(pattern);
+    FcConfigSubstitute(NULL, pattern, FcMatchFont);
+    int rgba = FC_RGBA_UNKNOWN;
+    FcResult status = FcPatternGetInteger(pattern, FC_RGBA, 0, &rgba);
+    FcPatternDestroy(pattern);
+    return status == FcResultMatch ? rgba : FC_RGBA_UNKNOWN;
+}
+
 typedef struct {
-    int leading, previous_trailing;
+    double leading, previous_trailing;
     // The sign records the first grapheme's visual direction, including zero-width
     // RTL glyphs. The magnitude bounds all ranges whose endpoints share this run.
     int signed_run_end;
@@ -25,6 +38,7 @@ typedef struct {
     int owner, visual, x, baseline, first, count;
     PangoFont *font;
     PangoGlyphString *glyphs;
+    float outline_x;
 } InkCluster;
 
 struct RuneDesktopLine {
@@ -36,7 +50,7 @@ struct RuneDesktopLine {
     PangoLayout *layout;
     RuneDesktopLineMetrics metrics;
     int32_t length;
-    guint8 mono, has_color;
+    guint8 mono, has_color, has_tracking;
 };
 
 // The default PangoCairo font map is thread-local. Invalidate each map lazily when
@@ -53,15 +67,43 @@ int32_t rune_desktop_register_font_file(const char *path) {
     return ok != FcFalse;
 }
 
+// Pango stores each unhinted glyph advance and kern separately in 1/1024 px.
+// For a static face both originated as integer design units. When a design
+// unit spans more than two Pango units there is only one possible value even
+// after those two roundings. Keep it through layout and quarter-pixel paint.
+static double design_unit(PangoFont *font) {
+#if PANGO_VERSION_CHECK(1, 44, 0)
+    if (!font) return 0;
+    hb_font_t *scaled = pango_font_get_hb_font(font);
+    hb_face_t *face = hb_font_get_face(scaled);
+    unsigned upem = hb_face_get_upem(face);
+    int scale = 0;
+    hb_font_get_scale(scaled, &scale, NULL);
+    if (!upem || scale <= 0 || (unsigned)scale % upem == 0 ||
+        (double)scale / upem <= 2 || hb_ot_var_has_data(face)) return 0;
+    return (double)scale / upem;
+#else
+    return 0;
+#endif
+}
+
+static double advance_correction(const PangoGlyphInfo *info, double unit) {
+    if (!unit || info->glyph == PANGO_GLYPH_EMPTY || (info->glyph & PANGO_GLYPH_UNKNOWN_FLAG)) return 0;
+    double width = info->geometry.width;
+    double delta = round(width / unit) * unit - width;
+    return fabs(delta) <= 1.0 ? delta : 0;
+}
+
 // Keep Pango's two edges at each Unicode cursor boundary. They can differ at
 // changes of embedding level and for combining marks drawn by a fallback font.
-static void index_grapheme_edges(RuneDesktopLine *line) {
+static double index_grapheme_edges(RuneDesktopLine *line) {
     g_clear_pointer(&line->grapheme_edges, g_free);
     // Even short ASCII code lines query both caret edges and the cell of each glyph.
     // Building their Pango cluster boundaries once avoids three layout walks per byte.
-    if (line->length < 2 || (line->length < 128 && !g_str_is_ascii(pango_layout_get_text(line->layout)))) return;
+    if (!line->length || (line->length < 128 && !g_str_is_ascii(pango_layout_get_text(line->layout)))) return 0;
     line->grapheme_edges = g_try_new0(RuneGraphemeEdge, (gsize)line->length + 1);
-    if (!line->grapheme_edges) return;
+    if (!line->grapheme_edges) return 0;
+    double correction = 0;
 
     const PangoLogAttr *attrs = pango_layout_get_log_attrs_readonly(line->layout, NULL);
     const char *text = pango_layout_get_text(line->layout);
@@ -75,6 +117,9 @@ static void index_grapheme_edges(RuneDesktopLine *line) {
         pango_layout_iter_get_run_extents(iter, NULL, &rect);
         const int level = run->item->analysis.level;
         const gboolean rtl = level % 2;
+        // In a mixed line Pango owns the run origins and both bidi edges.
+        double unit = level == 0 && run->item->length == line->length
+            ? design_unit(run->item->analysis.font) : 0;
         int pen = rect.x + (rtl ? rect.width : 0);
         const char *run_start = text + run->item->offset;
         run_char += run_start >= last_run ? g_utf8_pointer_to_offset(last_run, run_start)
@@ -92,8 +137,15 @@ static void index_grapheme_edges(RuneDesktopLine *line) {
             }
             int first = rtl ? cluster.end_glyph + 1 : cluster.start_glyph;
             int width = 0;
-            for (int i = 0; i < count; ++i) width += run->glyphs->glyphs[first + i].geometry.width;
-            const int left = rtl ? pen - width : pen;
+            double delta = 0;
+            for (int i = 0; i < count; ++i) {
+                const PangoGlyphInfo *info = &run->glyphs->glyphs[first + i];
+                width += info->geometry.width;
+                delta += advance_correction(info, unit);
+            }
+            const double left = (rtl ? pen - width : pen) + correction;
+            correction += delta;
+            const double stretch = width && delta ? 1 + delta / width : 1;
             pen += rtl ? -width : width;
             const PangoLogAttr *boundaries = attrs + run_char + cluster.start_char;
             const char *start = text + cluster.start_index;
@@ -125,7 +177,7 @@ static void index_grapheme_edges(RuneDesktopLine *line) {
                             (PangoLogAttr *)boundaries, (int)(ch - start), FALSE, &leading);
 #endif
                     RuneGraphemeEdge *edge = line->grapheme_edges + offset;
-                    edge->leading = left + leading;
+                    edge->leading = left + leading * stretch;
                     edge->level = level + 1;
                     grapheme_start = offset;
                 }
@@ -141,7 +193,7 @@ static void index_grapheme_edges(RuneDesktopLine *line) {
 #endif
                     int end = (int)(g_utf8_next_char(ch) - text);
                     RuneGraphemeEdge *edge = line->grapheme_edges + end;
-                    edge->previous_trailing = left + trailing;
+                    edge->previous_trailing = left + trailing * stretch;
                     edge->previous_level = level + 1;
                     if (grapheme_start >= 0) {
                         RuneGraphemeEdge *begin = line->grapheme_edges + grapheme_start;
@@ -156,6 +208,7 @@ static void index_grapheme_edges(RuneDesktopLine *line) {
         }
     } while (pango_layout_iter_next_run(iter));
     pango_layout_iter_free(iter);
+    return correction;
 }
 
 static void measure_face(PangoFont *font, RuneDesktopLineMetrics *metrics) {
@@ -208,11 +261,114 @@ static void apply_missing_cjk_glyphs(PangoLayout *layout) {
     }
 }
 
+// HarfBuzz normally selects tracking with Pango's DPI-dependent point size.
+// Swift uses the authored point size, independently of DPI and view scale.
+// Keep the negative lookup with the native face, including for system fallbacks.
+static gboolean has_tracking(hb_face_t *face) {
+    static hb_user_data_key_t key;
+    static const char supported, absent;
+    const void *cached = hb_face_get_user_data(face, &key);
+    if (cached) return cached == &supported;
+    hb_blob_t *table = hb_face_reference_table(face, HB_TAG('t','r','a','k'));
+    gboolean valid = hb_blob_get_length(table) != 0;
+    hb_blob_destroy(table);
+    if (valid) {
+        table = hb_face_reference_table(face, HB_TAG('S','T','A','T'));
+        valid = hb_blob_get_length(table) != 0;
+        hb_blob_destroy(table);
+    }
+    hb_face_set_user_data(face, &key, (void *)(valid ? &supported : &absent), NULL, FALSE);
+    return valid;
+}
+
+static void visit_tracks(const RuneDesktopLine *line, RuneLinuxTrackVisitor visitor,
+    RuneLinuxFamilyTrackVisitor family_visitor, void *context) {
+    if (!line || !line->has_tracking || (!visitor && !family_visitor)) return;
+    PangoLayoutLine *shaped = pango_layout_get_line_readonly(line->layout, 0);
+    for (GSList *entry = shaped ? shaped->runs : NULL; entry; entry = entry->next) {
+        const PangoLayoutRun *run = entry->data;
+        if (!run->item->analysis.font) continue;
+        hb_face_t *face = hb_font_get_face(pango_font_get_hb_font(run->item->analysis.font));
+        unsigned int upem = hb_face_get_upem(face);
+        if (upem == 0 || upem > UINT16_MAX || !has_tracking(face)) continue;
+        hb_blob_t *table = hb_face_reference_table(face, HB_TAG('t','r','a','k'));
+        unsigned int length;
+        const char *data = hb_blob_get_data(table, &length);
+        if (data && length > 0) {
+            if (family_visitor) {
+                PangoFontDescription *description = pango_font_describe(run->item->analysis.font);
+                family_visitor(context, run->item->offset, run->item->length, (const uint8_t *)data, length,
+                    (uint16_t)upem, description ? pango_font_description_get_family(description) : NULL);
+                if (description) pango_font_description_free(description);
+            } else {
+                visitor(context, run->item->offset, run->item->length,
+                    (const uint8_t *)data, length, (uint16_t)upem);
+            }
+        }
+        hb_blob_destroy(table);
+    }
+}
+
+void rune_linux_line_visit_tracks(const RuneDesktopLine *line,
+    RuneLinuxTrackVisitor visitor, void *context) {
+    visit_tracks(line, visitor, NULL, context);
+}
+
+void rune_linux_line_visit_family_tracks(const RuneDesktopLine *line,
+    RuneLinuxFamilyTrackVisitor visitor, void *context) {
+    visit_tracks(line, NULL, visitor, context);
+}
+
+// A font without mkmk anchors can place two above marks on the same
+// baseline. Pango retains the shaped glyph array, so the adjusted y
+// offsets are shared by the outline, mask, colour and quality paths.
+static void separate_stacked_marks(PangoLayout *layout) {
+    if (g_str_is_ascii(pango_layout_get_text(layout))) return;
+    PangoLayoutLine *line = pango_layout_get_line_readonly(layout, 0);
+    gboolean writable = FALSE;
+    for (GSList *entry = line ? line->runs : NULL; entry; entry = entry->next) {
+        PangoLayoutRun *run = entry->data;
+        PangoFont *font = run->item->analysis.font;
+        const int count = run->glyphs->num_glyphs;
+        if (!font || count < 2) continue;
+        int first = 0;
+        while (first < count && run->glyphs->glyphs[first].geometry.width != 0) ++first;
+        if (first == count) continue;
+        hb_font_t *hb = pango_font_get_hb_font(font);
+        int sy = 0;
+        hb_font_get_scale(hb, NULL, &sy);
+        const float font_px = sy / (float)PANGO_SCALE;
+        if (!(font_px > 0)) continue;
+        RuneMarkEnvelope env = {0, 0, 0};
+        const gboolean rtl = run->item->analysis.level & 1;
+        for (int step = 0; step < count; ++step) {
+            const int i = rtl ? count - step - 1 : step;
+            PangoGlyphInfo *glyph = &run->glyphs->glyphs[i];
+            hb_glyph_extents_t b;
+            const gboolean base = glyph->geometry.width > 0;
+            if (glyph->glyph == PANGO_GLYPH_EMPTY || (glyph->glyph & PANGO_GLYPH_UNKNOWN_FLAG) ||
+                !hb_font_get_glyph_extents(hb, glyph->glyph, &b) || b.height == 0) {
+                if (base) env.active = FALSE;
+                continue;
+            }
+            const float top = ((float)glyph->geometry.y_offset - b.y_bearing) / PANGO_SCALE;
+            const float bottom = top - b.height / (float)PANGO_SCALE;
+            const float shift = rune_mark_shift(&env, top, bottom, font_px, base);
+            if (shift == 0) continue;
+            const double y = glyph->geometry.y_offset + round((double)shift * PANGO_SCALE);
+            if (y < G_MININT || y > G_MAXINT || !isfinite(y)) continue;
+            if (!writable) { pango_layout_get_line(layout, 0); writable = TRUE; }
+            glyph->geometry.y_offset = (int)y;
+        }
+    }
+}
+
 static void measure_line(RuneDesktopLine *result) {
     g_clear_pointer(&result->cluster_index, g_array_unref);
     g_clear_pointer(&result->indexed_runs, g_ptr_array_unref);
     apply_missing_cjk_glyphs(result->layout);
-    index_grapheme_edges(result);
+    separate_stacked_marks(result->layout);
+    const double correction = index_grapheme_edges(result);
     PangoRectangle ink, logical;
     pango_layout_get_pixel_extents(result->layout, &ink, NULL);
     pango_layout_get_extents(result->layout, NULL, &logical);
@@ -226,14 +382,21 @@ static void measure_line(RuneDesktopLine *result) {
     }
     float ascent = pango_layout_get_baseline(result->layout) / (float)PANGO_SCALE;
     result->metrics = (RuneDesktopLineMetrics) {
-        logical.width / (float)PANGO_SCALE, ascent, logical.height / (float)PANGO_SCALE - ascent,
+        (float)((logical.width + correction) / PANGO_SCALE), ascent, logical.height / (float)PANGO_SCALE - ascent,
         ink.x, ink.y, ink.width, ink.height, 0, 0, 0
     };
     result->has_color = FALSE;
+    result->has_tracking = FALSE;
     PangoLayoutLine *line = pango_layout_get_line_readonly(result->layout, 0);
     for (GSList *entry = line ? line->runs : NULL; entry; entry = entry->next) {
         PangoLayoutRun *run = entry->data;
-        if (run->item->analysis.font) measure_face(run->item->analysis.font, &result->metrics);
+        if (run->item->analysis.font) {
+            PangoFont *font = run->item->analysis.font;
+            measure_face(font, &result->metrics);
+            if (!result->has_tracking) {
+                result->has_tracking = has_tracking(hb_font_get_face(pango_font_get_hb_font(font)));
+            }
+        }
 #if PANGO_VERSION_CHECK(1, 50, 0)
         for (int i = 0; !result->has_color && i < run->glyphs->num_glyphs; ++i)
             result->has_color = run->glyphs->glyphs[i].attr.is_color;
@@ -496,6 +659,72 @@ void rune_desktop_line_configure(RuneDesktopLine *line, const char *language,
     g_mutex_unlock(&line->index_lock);
 }
 
+void rune_desktop_line_family_at(RuneDesktopLine *line, int32_t byte,
+    RuneDesktopFamilyVisitor visit, void *context) {
+    if (!line || !line->layout || !visit || byte < 0 || byte >= line->length) return;
+    g_mutex_lock(&line->index_lock);
+    PangoLayoutLine *shaped = pango_layout_get_line_readonly(line->layout, 0);
+    PangoFontDescription *font = NULL;
+    for (GSList *entry = shaped ? shaped->runs : NULL; entry; entry = entry->next) {
+        const PangoLayoutRun *run = entry->data;
+        const PangoItem *item = run->item;
+        if (item->offset >= 0 && item->offset <= byte && byte - item->offset < item->length) {
+            if (item->analysis.font) font = pango_font_describe(item->analysis.font);
+            break;
+        }
+    }
+    g_mutex_unlock(&line->index_lock);
+    if (!font) return;
+    const char *family = pango_font_description_get_family(font);
+    if (family && *family) visit(context, family);
+    pango_font_description_free(font);
+}
+
+// Resolve feature settings after itemization. Fallback fonts can share one
+// paragraph with the requested face, but must never inherit its defaults.
+void rune_desktop_line_apply_families(RuneDesktopLine *line,
+    RuneDesktopFamilyResolver resolve, void *context) {
+    if (!line || !line->layout || !resolve) return;
+    g_mutex_lock(&line->index_lock);
+    PangoLayoutLine *shaped = pango_layout_get_line_readonly(line->layout, 0);
+    PangoAttrList *changes = NULL;
+    for (GSList *entry = shaped ? shaped->runs : NULL; entry; entry = entry->next) {
+        const PangoLayoutRun *run = entry->data;
+        PangoItem *item = run->item;
+        if (!item->analysis.font || item->offset < 0 || item->length <= 0 ||
+            item->length > line->length || item->offset > line->length - item->length) continue;
+        PangoFontDescription *font = pango_font_describe_with_absolute_size(item->analysis.font);
+        if (!font) continue;
+        const char *family = pango_font_description_get_family(font);
+        float scale = 1;
+        const char *features = family ? resolve(context, family, &scale) : NULL;
+        const double size = pango_font_description_get_size(font) * (double)scale;
+        pango_font_description_free(font);
+        const gboolean resize = isfinite(scale) && scale != 1 && size >= 1 && size < G_MAXINT;
+        if ((!features || !*features) && !resize) continue;
+        if (!changes) {
+            PangoAttrList *existing = pango_layout_get_attributes(line->layout);
+            changes = existing ? pango_attr_list_copy(existing) : pango_attr_list_new();
+        }
+        PangoAttribute *overrides[] = {
+            features && *features ? pango_attr_font_features_new(features) : NULL,
+            resize ? pango_attr_size_new_absolute((int)llround(size)) : NULL
+        };
+        for (size_t i = 0; i < G_N_ELEMENTS(overrides); ++i) {
+            if (!overrides[i]) continue;
+            overrides[i]->start_index = (guint)item->offset;
+            overrides[i]->end_index = (guint)(item->offset + item->length);
+            pango_attr_list_change(changes, overrides[i]);
+        }
+    }
+    if (changes) {
+        pango_layout_set_attributes(line->layout, changes);
+        pango_attr_list_unref(changes);
+        measure_line(line);
+    }
+    g_mutex_unlock(&line->index_lock);
+}
+
 void rune_desktop_line_destroy(RuneDesktopLine *line) {
     if (!line) return;
     if (line->layout) g_mutex_clear(&line->index_lock);
@@ -517,6 +746,9 @@ float rune_desktop_line_caret(const RuneDesktopLine *line, int32_t byte_offset) 
     const char *utf8 = pango_layout_get_text(line->layout);
     while (byte_offset > 0 && byte_offset < line->length &&
            ((unsigned char)utf8[byte_offset] & 0xc0) == 0x80) --byte_offset;
+    if (byte_offset == line->length && line->grapheme_edges &&
+        line->grapheme_edges[byte_offset].previous_level == 1 &&
+        line->grapheme_edges[0].signed_run_end == line->length) return line->metrics.advance;
     if (line->grapheme_edges && byte_offset > 0 && byte_offset < line->length) {
         const RuneGraphemeEdge *edge = line->grapheme_edges + byte_offset;
         if (edge->previous_level && edge->level) {
@@ -547,9 +779,9 @@ int32_t rune_desktop_line_cell(const RuneDesktopLine *line, int32_t byte_offset,
         // Swift can join several Pango graphemes into one Character (Indic conjuncts).
         // Within one run, Pango resolves a selection using just its two outer edges.
         if (last->previous_level && byte_end <= ABS(first->signed_run_end)) {
-            const int leading = first->leading, trailing = last->previous_trailing;
+            const double leading = first->leading, trailing = last->previous_trailing;
             *left = MIN(leading, trailing) / (float)PANGO_SCALE;
-            *advance = ABS(trailing - leading) / (float)PANGO_SCALE;
+            *advance = (float)(fabs(trailing - leading) / PANGO_SCALE);
             return first->signed_run_end < 0 ? -1 : 1;
         }
     }
@@ -575,6 +807,29 @@ static gint cluster_order(gconstpointer a, gconstpointer b) {
     return lhs->owner != rhs->owner ? lhs->owner - rhs->owner : lhs->visual - rhs->visual;
 }
 
+// For variable faces and very small sizes, only recover nominal advances
+// whose difference is within one rounding step of the shaped result.
+static hb_font_t *outline_advances(PangoFont *font, double *units) {
+#if PANGO_VERSION_CHECK(1, 44, 0)
+    hb_font_t *scaled = pango_font_get_hb_font(font);
+    hb_face_t *face = hb_font_get_face(scaled);
+    unsigned upem = hb_face_get_upem(face);
+    int x_scale = 0;
+    hb_font_get_scale(scaled, &x_scale, NULL);
+    if (!upem || x_scale <= 0 || (unsigned)x_scale % upem == 0) return NULL;
+    hb_font_t *design = hb_font_create(face);
+    hb_ot_font_set_funcs(design);
+    hb_font_set_scale(design, (int)upem, (int)upem);
+    unsigned count = 0;
+    const int *coords = hb_font_get_var_coords_normalized(scaled, &count);
+    if (count && coords) hb_font_set_var_coords_normalized(design, coords, count);
+    *units = (double)x_scale / upem;
+    return design;
+#else
+    return NULL;
+#endif
+}
+
 // log_clusters maps visual glyph order back to the first UTF-8 byte of each
 // shaping cluster. Index once, since callers can request each grapheme separately.
 static GArray *index_clusters(RuneDesktopLine *line) {
@@ -597,17 +852,30 @@ static GArray *index_clusters(RuneDesktopLine *line) {
         g_ptr_array_add(line->indexed_runs, run);
         PangoGlyphString *glyphs = run->glyphs;
         int pen = logical.x;
+        double units = 0, correction = 0;
+        const double unit = design_unit(run->item->analysis.font);
+        hb_font_t *design = !unit && glyphs->num_glyphs > 1 ? outline_advances(run->item->analysis.font, &units) : NULL;
         for (int first = 0; first < glyphs->num_glyphs;) {
             const int offset = glyphs->log_clusters[first];
             const int x = pen;
             int end = first;
-            do { pen += glyphs->glyphs[end++].geometry.width; }
-            while (end < glyphs->num_glyphs && glyphs->log_clusters[end] == offset);
+            const float outline_x = (float)((x + correction) / PANGO_SCALE);
+            do {
+                const PangoGlyphInfo *info = &glyphs->glyphs[end++];
+                pen += info->geometry.width;
+                if (unit) correction += advance_correction(info, unit);
+                else if (design && info->glyph != PANGO_GLYPH_EMPTY && !(info->glyph & PANGO_GLYPH_UNKNOWN_FLAG)) {
+                    double exact = hb_font_get_glyph_h_advance(design, info->glyph) * units;
+                    double delta = exact - info->geometry.width;
+                    if (fabs(delta) <= 0.5) correction += delta;
+                }
+            } while (end < glyphs->num_glyphs && glyphs->log_clusters[end] == offset);
             InkCluster cluster = {run->item->offset + offset, (int)index->len,
-                x, baseline, first, end - first, run->item->analysis.font, glyphs};
+                x, baseline, first, end - first, run->item->analysis.font, glyphs, outline_x};
             g_array_append_val(index, cluster);
             first = end;
         }
+        if (design) hb_font_destroy(design);
     } while (pango_layout_iter_next_run(iter));
     pango_layout_iter_free(iter);
     g_array_sort(index, cluster_order);
@@ -731,7 +999,7 @@ int32_t rune_desktop_line_outline_single(const RuneDesktopLine *source, int32_t 
         *font_id = entry.id;
         result = entry.cjk ? 3 : 1;
         *glyph = info->glyph;
-        *pen_x = (c->x + info->geometry.x_offset) / (float)PANGO_SCALE;
+        *pen_x = c->outline_x + info->geometry.x_offset / (float)PANGO_SCALE;
         *pen_y = (c->baseline + info->geometry.y_offset) / (float)PANGO_SCALE;
     }
     g_mutex_unlock(&line->index_lock);
@@ -1126,6 +1394,31 @@ int32_t rune_desktop_line_apple_hint_metrics(const RuneDesktopLine *source, int3
     g_mutex_unlock(&f->lock);
     g_object_unref(font);
     return valid;
+}
+
+int32_t rune_linux_symbol_bounds(const RuneDesktopLine *source, int32_t start, int32_t end,
+                                 float *left, float *right) {
+    if (!source || !source->layout || !left || !right || start < 0 || end <= start || end > source->length) return 0;
+    RuneDesktopLine *line = (RuneDesktopLine *)source;
+    g_mutex_lock(&line->index_lock);
+    if (!line->cluster_index) line->cluster_index = index_clusters(line);
+    GArray *index = line->cluster_index;
+    int found = 0;
+    for (guint i = first_cluster_at_or_after(index, start); i < index->len; ++i) {
+        const InkCluster *c = &g_array_index(index, InkCluster, i);
+        if (c->owner >= end) break;
+        PangoGlyphString glyphs = cluster_glyphs(c);
+        PangoRectangle bounds;
+        pango_glyph_string_extents(&glyphs, c->font, &bounds, NULL);
+        if (bounds.width <= 0 || bounds.height <= 0) continue;
+        const float x = ((float)bounds.x + c->x) / PANGO_SCALE;
+        const float stop = x + bounds.width / (float)PANGO_SCALE;
+        if (!found || x < *left) *left = x;
+        if (!found || stop > *right) *right = stop;
+        found = 1;
+    }
+    g_mutex_unlock(&line->index_lock);
+    return found;
 }
 
 RuneDesktopLine *rune_desktop_line_extract_ink(const RuneDesktopLine *source, int32_t start, int32_t end) {

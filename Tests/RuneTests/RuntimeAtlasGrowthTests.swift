@@ -86,7 +86,7 @@ struct RuntimeAtlasGrowthTests {
             }
             #expect(center(frame.images, instance: sprites[0]) == [226, 196, 21, 47])
             #expect(center(frame.images, instance: sprites[1]) == [phase, 196, 21, 47])
-            #expect(frame.images.width == 1024 && frame.images.height == 128)
+            #expect(frame.images.width == 1024 && frame.images.height == 64)
         }
         // A submitted frame holds the atlas bytes and positions it was built with.
         #expect(center(first.images, instance: firstSprites[1]) == [0, 196, 21, 47])

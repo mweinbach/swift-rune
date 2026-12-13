@@ -186,10 +186,12 @@ public enum RuneVideoPlayerApp {
         } else {
             switch source {
             case .file(let p):
-                clip = Player.file(p, playing: true, looping: true, muted: true, volume: 1.0, rate: 1.0)
+                clip = Player.new(.file(URL(fileURLWithPath: p, isDirectory: false)))
             case .url(let u):
-                clip = Player.url(u, playing: true, looping: true, muted: true, volume: 1.0, rate: 1.0)
+                clip = Player.new(.url(URL(string: u) ?? URL(fileURLWithPath: u, isDirectory: false)))
             }
+            clip.setLooping(true)
+            clip.play()
         }
         if let uid = outputDevice {
             clip.setOutputDevice(uid)
@@ -539,21 +541,16 @@ public enum RuneVideoPlayerApp {
         if !s.clip.isAudio {
             let (natW, natH) = s.clip.size ?? (16, 9)
             let viewH = VideoPlayerState.width * Float(natH) / Float(max(1, natW))
-            var frame: El<VideoPlayerState> = el()
+            let frame: El<VideoPlayerState> = el()
                 .key("video")
+                .label(s.clip.isPlaying ? "Pause" : "Play")
                 .w(VideoPlayerState.width)
                 .h(viewH)
                 .rounded(10)
-                .clip(true)
-                .bg(t.card)
                 .onClick { state in
                     state.clip.toggle()
                 }
-            if !s.hidden {
-                let videoLayer: El<VideoPlayerState> = el().video(s.clip, .fit).sizeFull()
-                frame = frame.child(videoLayer)
-            }
-            root = root.child(frame)
+            root = root.child(s.hidden ? frame.bg(t.card) : frame.video(s.clip, .fit))
             root = root.child(scrubBar(s, t))
         } else {
             // Preserve `"progress"` wrapper key alongside upstream `"scrub"` bar for audio parity tests.
@@ -656,6 +653,10 @@ public enum RuneVideoPlayerApp {
         .scene("hidden") { state in
             state.hidden = true
             state.clip.pause()
+            // The hidden preview has no mounted surface to pull its paused frame.
+            if !MediaPlaybackGate.isEnabled && state.source.isFile {
+                _ = state.clip.pull(clock: 0, wake: nil)
+            }
         }
     }
 
@@ -691,6 +692,10 @@ public enum RuneVideoPlayerApp {
         .scene("hidden") { state, _ in
             state.hidden = true
             state.clip.pause()
+            // The hidden preview has no mounted surface to pull its paused frame.
+            if !MediaPlaybackGate.isEnabled && state.source.isFile {
+                _ = state.clip.pull(clock: 0, wake: nil)
+            }
         }
     }
 

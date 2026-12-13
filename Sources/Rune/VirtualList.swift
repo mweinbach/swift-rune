@@ -26,9 +26,9 @@ public struct StreamEdge: Sendable, Hashable {
     /// Disable when `clip` is true and you want slow-streaming lines full-height once opened
     /// rather than clipped through their descenders while filling left-to-right.
     public var lineLag: Bool = true
-    /// Optional override for `pace::TRAIL` (half the steady trailing cushion in points; 0 = default).
+    /// Optional override for `pace::C_BASE` (steady trailing cushion in points; 0 = default).
     public var trail: Float = 0
-    /// Optional acceleration cap while streaming (pt/s^2; 0 = `pace::ACCEL`). Bounds velocity
+    /// Optional acceleration cap while streaming (pt/s^2; 0 = `pace::A_UP`). Bounds velocity
     /// lurches when a tall block (table row, code card) mounts in one frame.
     public var accel: Float = 0
 
@@ -280,13 +280,21 @@ internal enum VirtualRowKeyEncoding {
     }
 
     static func encodedKey(_ id: String, byteExact: Bool) -> String? {
-        if byteExact {
-            guard id.utf8.contains(where: { $0 >= 0x80 || $0 == 0x7e }) else { return nil }
-        } else if !id.utf8.contains(0x7e) {
-            return nil
+        // Every unversioned row ID is checked on a fresh view. Scan contiguous
+        // bytes once, without building components for ordinary unescaped IDs.
+        var spelling = id
+        let needsEncoding = spelling.withUTF8 { bytes in
+            var index = 0
+            while index < bytes.count {
+                let byte = bytes[index]
+                if byte == 0x7e || (byteExact && byte >= 0x80) { return true }
+                index += 1
+            }
+            return false
         }
+        guard needsEncoding else { return nil }
         var encoded = false
-        let stored = components(id, omittingEmpty: false).map { part in
+        let stored = components(spelling, omittingEmpty: false).map { part in
             guard part.hasPrefix(marker) || (byteExact && part.utf8.contains(where: { $0 >= 0x80 })) else { return String(part) }
             encoded = true
             var bytes = Array(marker.utf8)
@@ -335,7 +343,7 @@ internal enum VirtualRowKeyEncoding {
 /// The ordered keys own their storage. Most reverse lookups need only a hash and an index.
 /// Full keys are kept in the secondary table only when two different keys share a hash.
 internal struct VirtualRowPlaces<Key: Hashable & Sendable>: Sendable {
-    let keys: [Key]
+    private(set) var keys: [Key]
     let byteExactKeys: Bool
     private var firstByHash: [Int: Int]
     private var collisions: [Key: Int] = [:]
@@ -345,19 +353,37 @@ internal struct VirtualRowPlaces<Key: Hashable & Sendable>: Sendable {
         self.keys = keys
         self.byteExactKeys = byteExactKeys
         firstByHash = Dictionary(minimumCapacity: keys.count)
-        for (index, key) in keys.enumerated() {
-            let hash = key.hashValue
-            if let first = firstByHash[hash] {
-                if keys[first] == key {
-                    hasDuplicates = true
-                    firstByHash[hash] = index
-                } else if collisions.updateValue(index, forKey: key) != nil {
-                    hasDuplicates = true
-                }
-            } else {
+        for index in keys.indices { record(index) }
+    }
+
+    private mutating func record(_ index: Int) {
+        let key = keys[index]
+        let hash = key.hashValue
+        if let first = firstByHash[hash] {
+            if keys[first] == key {
+                hasDuplicates = true
                 firstByHash[hash] = index
+            } else if collisions.updateValue(index, forKey: key) != nil {
+                hasDuplicates = true
             }
+        } else {
+            firstByHash[hash] = index
         }
+    }
+
+    /// Appending reuses the reverse index. Preserve the original snapshot if
+    /// a candidate collides with any earlier key or repeats in the suffix.
+    func appendingUnique(_ suffix: [Key]) -> Self? {
+        guard !hasDuplicates else { return nil }
+        var next = self
+        next.keys.reserveCapacity(keys.count + suffix.count)
+        next.firstByHash.reserveCapacity(keys.count + suffix.count)
+        for key in suffix {
+            next.keys.append(key)
+            next.record(next.keys.count - 1)
+            if next.hasDuplicates { return nil }
+        }
+        return next
     }
 
     func index(of key: Key) -> Int? {
@@ -390,6 +416,17 @@ internal struct VirtualRowPlaces<Key: Hashable & Sendable>: Sendable {
 }
 
 internal extension VirtualRowPlaces where Key == String {
+    var estimatedBytes: Int {
+        // Ordinary short Swift strings are inline. Longer UTF-8 payloads
+        // need backing storage in addition to the key array.
+        var bytes = keys.capacity * MemoryLayout<String>.stride
+        bytes += firstByHash.capacity * (MemoryLayout<(Int, Int)>.stride + 1)
+        bytes += collisions.capacity * (MemoryLayout<(String, Int)>.stride + 1)
+        let inlineLimit = MemoryLayout<String>.stride - 1
+        for key in keys where key.utf8.count > inlineLimit { bytes += key.utf8.count }
+        return bytes
+    }
+
     func index(ofAuthoredKey key: String) -> Int? {
         index(of: VirtualRowKeyEncoding.storageKey(key, byteExact: byteExactKeys))
     }
@@ -412,12 +449,33 @@ internal extension VirtualRowPlaces where Key == String {
     }
 }
 
+/// NaN is outside the range of a valid layout extent. Use it for an empty
+/// slot so a populated height page takes exactly four bytes per row.
+internal struct PackedRowExtent: Sendable {
+    private let raw: Float
+
+    init(_ value: Float?) { raw = value.flatMap { $0.isFinite ? $0 : nil } ?? .nan }
+    var value: Float? { raw.isNaN ? nil : raw }
+}
+
 /// A retained layout snapshot can share untouched height pages with the next scroll window.
 internal struct VirtualRowHeights: RandomAccessCollection, Sendable {
     private static let pageSize = 256
-    private var pages: [[Float?]]
-    let endIndex: Int
+    private var pages: [[PackedRowExtent]]
+    private(set) var endIndex: Int
     var startIndex: Int { 0 }
+
+    mutating func appendEmpty(_ count: Int) {
+        guard count > 0 else { return }
+        let tail = endIndex % Self.pageSize
+        if tail > 0, !pages[pages.count - 1].isEmpty {
+            let added = Swift.min(Self.pageSize - tail, count)
+            pages[pages.count - 1].append(contentsOf: repeatElement(PackedRowExtent(nil), count: added))
+        }
+        endIndex += count
+        let newPages = (endIndex - 1) / Self.pageSize + 1 - pages.count
+        pages.append(contentsOf: repeatElement([], count: newPages))
+    }
 
     init(count: Int = 0) {
         endIndex = count
@@ -429,18 +487,23 @@ internal struct VirtualRowHeights: RandomAccessCollection, Sendable {
         get {
             precondition(indices.contains(index))
             let page = pages[index / Self.pageSize]
-            return page.isEmpty ? nil : page[index % Self.pageSize]
+            return page.isEmpty ? nil : page[index % Self.pageSize].value
         }
         set {
             precondition(indices.contains(index))
             let page = index / Self.pageSize
             if pages[page].isEmpty {
-                guard newValue != nil else { return }
+                guard newValue?.isFinite == true else { return }
                 let length = Swift.min(Self.pageSize, endIndex - page * Self.pageSize)
-                pages[page] = Array(repeating: nil, count: length)
+                pages[page] = Array(repeating: PackedRowExtent(nil), count: length)
             }
-            pages[page][index % Self.pageSize] = newValue
+            pages[page][index % Self.pageSize] = PackedRowExtent(newValue)
         }
+    }
+
+    var estimatedBytes: Int {
+        pages.capacity * MemoryLayout<[PackedRowExtent]>.stride
+            + pages.reduce(0) { $0 + $1.capacity * MemoryLayout<PackedRowExtent>.stride }
     }
 
     func remapped<Key>(from previous: VirtualRowPlaces<Key>, to next: VirtualRowPlaces<Key>) -> Self {
@@ -450,7 +513,7 @@ internal struct VirtualRowHeights: RandomAccessCollection, Sendable {
             for (pageIndex, page) in pages.enumerated() where !page.isEmpty {
                 let start = pageIndex * Self.pageSize
                 for (offset, height) in page.enumerated() {
-                    if let height, let index = next.index(of: previous.keys[start + offset]) {
+                    if let height = height.value, let index = next.index(of: previous.keys[start + offset]) {
                         result[index] = height
                     }
                 }
@@ -462,8 +525,8 @@ internal struct VirtualRowHeights: RandomAccessCollection, Sendable {
         for pageIndex in result.pages.indices {
             let start = pageIndex * Self.pageSize
             let end = Swift.min(start + Self.pageSize, next.keys.count)
-            let page = matches[start..<end].map { $0 >= 0 ? self[$0] : nil }
-            if page.contains(where: { $0 != nil }) { result.pages[pageIndex] = page }
+            let page = matches[start..<end].map { PackedRowExtent($0 >= 0 ? self[$0] : nil) }
+            if page.contains(where: { $0.value != nil }) { result.pages[pageIndex] = page }
         }
         return result
     }
@@ -473,7 +536,7 @@ internal struct VirtualRowHeights: RandomAccessCollection, Sendable {
         guard pages.count <= nextCount else { return false }
         var remaining = nextCount / 4
         for page in pages {
-            for height in page where height != nil {
+            for height in page where height.value != nil {
                 if remaining == 0 { return false }
                 remaining -= 1
             }
@@ -486,56 +549,138 @@ internal struct VirtualRowHeights: RandomAccessCollection, Sendable {
 internal struct VirtualRowMeasurements: Sendable {
     var places = VirtualRowPlaces<String>([])
     private(set) var heights = VirtualRowHeights()
-    private var cachedOffsets: (estimate: Float, gap: Float, prefix: [Float], dirtyFrom: Int)?
+    private var known: VirtualRowHeights?
+    private var estimates: VirtualRowHeights?
+    private var extents = RowExtentIndex(defaultExtent: 0)
 
     mutating func replacePlaces(_ next: VirtualRowPlaces<String>) {
-        heights = heights.remapped(from: places, to: next)
+        let previous = places
         places = next
-        cachedOffsets = nil
+        if !previous.hasDuplicates, !next.hasDuplicates, next.keys.starts(with: previous.keys) {
+            let added = next.keys.count - previous.keys.count
+            guard added > 0 else { return }
+            heights.appendEmpty(added)
+            known?.appendEmpty(added)
+            estimates?.appendEmpty(added)
+            extents.appendDefault(added)
+            return
+        }
+        heights = heights.remapped(from: previous, to: next)
+        known = known?.remapped(from: previous, to: next)
+        estimates = estimates?.remapped(from: previous, to: next)
+        rebuildExtents()
     }
 
-    func offsets(estimated: Float, gap: Float) -> [Float] {
-        let count = heights.count
-        if let cachedOffsets, cachedOffsets.estimate == estimated, cachedOffsets.gap == gap,
-           cachedOffsets.prefix.count == count + 1 {
-            if cachedOffsets.dirtyFrom >= count {
-                return cachedOffsets.prefix
-            }
-            var sums = cachedOffsets.prefix
-            var y = sums[cachedOffsets.dirtyFrom]
-            for i in cachedOffsets.dirtyFrom..<count {
-                y += (heights[i] ?? estimated) + (i + 1 < count ? gap : 0)
-                sums[i + 1] = y
-            }
-            return sums
-        }
-        var sums: [Float] = []
-        sums.reserveCapacity(count + 1)
-        sums.append(0)
-        var y: Float = 0
-        for i in heights.indices {
-            y += (heights[i] ?? estimated) + (i + 1 < count ? gap : 0)
-            sums.append(y)
-        }
-        return sums
+    private mutating func rebuildExtents() {
+        let previous = extents.mutationGeneration
+        let current = self
+        extents = RowExtentIndex(
+            extents: heights.indices.lazy.map { current.resolved(at: $0).map(Double.init) },
+            defaultExtent: extents.defaultExtent, gap: extents.gap
+        )
+        extents.advanceGeneration(from: previous)
+    }
+
+    func offsets(estimated: Float, gap: Float) -> VirtualOffsets {
+        var index = extents
+        index.setDefaultExtent(Double(estimated))
+        index.setGap(Double(gap))
+        return VirtualOffsets(extents: index)
     }
 
     mutating func prepareOffsets(estimated: Float, gap: Float) {
-        let count = heights.count
-        if var cached = cachedOffsets, cached.estimate == estimated, cached.gap == gap,
-           cached.prefix.count == count + 1 {
-            guard cached.dirtyFrom < count else { return }
-            cachedOffsets = nil
-            var y = cached.prefix[cached.dirtyFrom]
-            for i in cached.dirtyFrom..<count {
-                y += (heights[i] ?? estimated) + (i + 1 < count ? gap : 0)
-                cached.prefix[i + 1] = y
-            }
-            cached.dirtyFrom = count
-            cachedOffsets = cached
+        extents.setDefaultExtent(Double(estimated))
+        extents.setGap(Double(gap))
+    }
+
+    var hasStaleExtents: Bool { extents.hasStale }
+
+    func hasSource(_ layer: VirtualHeightInput) -> Bool {
+        layer == .known ? known != nil : estimates != nil
+    }
+
+    mutating func discardStaleGeneration() {
+        if extents.hasStale { rebuildExtents() }
+    }
+
+    var estimatedBytes: Int {
+        heights.estimatedBytes + (known?.estimatedBytes ?? 0) + (estimates?.estimatedBytes ?? 0)
+            + extents.estimatedBytes
+    }
+
+    var resolvedCount: Int { extents.explicitCount }
+
+    mutating func invalidateExtents() -> UInt32 { extents.invalidateGeneration() }
+
+    func firstStale(in bounds: Range<Int>, fromEnd: Bool) -> Range<Int>? {
+        fromEnd ? extents.lastStale(in: bounds) : extents.firstStale(in: bounds)
+    }
+
+    mutating func invalidateAllMeasurements() {
+        guard !heights.isEmpty else { return }
+        heights = VirtualRowHeights(count: heights.count)
+        if known == nil && estimates == nil {
+            extents.resetAllToDefault()
         } else {
-            cachedOffsets = (estimated, gap, offsets(estimated: estimated, gap: gap), count)
+            rebuildExtents()
         }
+    }
+
+    mutating func clearObsoleteMeasurements(before cutoff: UInt32) {
+        for row in heights.indices where heights[row] != nil && extents.runGeneration(at: row) < cutoff {
+            setHeight(nil, at: row)
+        }
+    }
+
+    /// Refresh just the old-generation entries in a requested block. A newer
+    /// measured value survives even if a later estimate change has invalidated
+    /// the run it now belongs to.
+    mutating func reconcile(
+        _ rows: Range<Int>, layers: Set<VirtualHeightInput>, measuredCutoff: UInt32?,
+        height: (VirtualHeightInput, Int) -> Float?
+    ) -> Int {
+        guard let first = extents.firstStale(in: rows),
+              let last = extents.lastStale(in: rows) else { return 0 }
+        if layers.contains(.known), known == nil { known = VirtualRowHeights(count: heights.count) }
+        if layers.contains(.estimate), estimates == nil { estimates = VirtualRowHeights(count: heights.count) }
+        let range = first.lowerBound..<last.upperBound
+        var visited = 0
+        var cursor = range.lowerBound
+        while cursor < range.upperBound,
+              let (run, generation) = extents.firstStaleWithGeneration(in: cursor..<range.upperBound) {
+            for row in run {
+                if let cutoff = measuredCutoff, generation < cutoff, heights[row] != nil {
+                    heights[row] = nil
+                }
+                var lostKnown = false
+                if layers.contains(.known) {
+                    let value = height(.known, row)
+                    if known?[row] != value {
+                        known?[row] = value
+                        if value != nil {
+                            heights[row] = nil
+                        } else {
+                            lostKnown = true
+                        }
+                    }
+                }
+                if layers.contains(.estimate) || (lostKnown && estimates?[row] == nil && estimates != nil) {
+                    let value = heights[row] == nil ? height(.estimate, row) : nil
+                    if estimates?[row] != value { estimates?[row] = value }
+                }
+                visited += 1
+            }
+            cursor = run.upperBound
+        }
+        let current = self
+        extents.splice(range, with: range.lazy.map { current.resolved(at: $0).map(Double.init) })
+        return visited
+    }
+
+    func hasKnownHeight(at index: Int) -> Bool { known?[index] != nil }
+
+    func resolved(at index: Int) -> Float? {
+        heights[index] ?? known?[index] ?? estimates?[index]
     }
 
     subscript(_ key: String) -> Float? {
@@ -545,14 +690,65 @@ internal struct VirtualRowMeasurements: Sendable {
         }
     }
 
+    /// Seed only the sparse break rows. Keep these below measured and
+    /// authoritative heights so mounting a header can correct its estimate.
+    mutating func seedGridEstimates(_ map: GridRowMap) {
+        for entry in map.breaks {
+            guard let height = entry.height, heights.indices.contains(entry.row),
+                  estimates?[entry.row] != height else { continue }
+            if estimates == nil { estimates = VirtualRowHeights(count: heights.count) }
+            estimates?[entry.row] = height
+            extents.setExtent(resolved(at: entry.row).map(Double.init), at: entry.row)
+        }
+    }
+
     mutating func setHeight(_ height: Float?, at index: Int) {
-        guard heights[index] != height else { return }
-        if let cached = cachedOffsets, (heights[index] ?? cached.estimate) != (height ?? cached.estimate) {
-            if index < cached.dirtyFrom {
-                cachedOffsets?.dirtyFrom = index
+        let value = PackedRowExtent(height).value
+        guard heights[index] != value || extents.isStale(index) else { return }
+        heights[index] = value
+        extents.setExtent(resolved(at: index).map(Double.init), at: index)
+    }
+
+    /// Only a new, non-nil known height supersedes a measured extent. Estimates
+    /// and removing a known height both preserve the measured layout.
+    @discardableResult
+    mutating func applySource(_ input: VirtualHeightInput, values: VirtualRowHeights, start: Int) -> Bool {
+        var previous = (input == .known ? known : estimates) ?? VirtualRowHeights(count: heights.count)
+        if input == .known { known = nil } else { estimates = nil }
+        var changed = false
+        var needsEstimate = false
+        for row in start..<heights.count {
+            let value = values[row]
+            guard previous[row] != value else { continue }
+            changed = true
+            if input == .known {
+                if value != nil {
+                    heights[row] = nil
+                } else if heights[row] == nil && estimates?[row] == nil {
+                    needsEstimate = true
+                }
+            }
+            if start != 0 { previous[row] = value }
+        }
+        let result = start == 0 ? values : previous
+        if input == .known { known = result } else { estimates = result }
+        if changed {
+            if start == 0 {
+                rebuildExtents()
+            } else {
+                let current = self
+                extents.splice(start..<heights.count, with:
+                    (start..<heights.count).lazy.map { current.resolved(at: $0).map(Double.init) })
             }
         }
-        heights[index] = height
+        return needsEstimate
+    }
+
+    @discardableResult
+    mutating func clearSource(_ input: VirtualHeightInput) -> Bool {
+        let needsEstimate = applySource(input, values: VirtualRowHeights(count: heights.count), start: 0)
+        if input == .known { known = nil } else { estimates = nil }
+        return needsEstimate
     }
 }
 
@@ -677,7 +873,7 @@ public final class VirtualListState: @unchecked Sendable {
         defer { lock.unlock() }
         guard index >= 0 && index < keys.count else { return true }
         let key = keys[index]
-        let quiet = born[index] < commit && !(keysFresh && !shownKeys.contains(key))
+        let quiet = born[index] < commit && !(keysFresh && !heldKeys && !shownKeys.contains(key))
         if !quiet {
             enteringKeys.insert(key)
         }

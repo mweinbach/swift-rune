@@ -259,7 +259,8 @@ internal extension Runtime {
             return 1.0
         }
         let rest = (sampledRest() ?? restTarget).clamped(to: 0...1)
-        let focused = isNodeKeyboardFocusWithin(nodePath)
+        let focused = nodeIndexById[nodeId].map { groupFocused(flatNodes[$0]) }
+            ?? isNodeKeyboardFocusWithin(nodePath)
         let hovered: Float
         if let idx = nodeIndexById[nodeId], flatNodes[idx].el._cold?.groupMotionAnims != nil {
             hovered = (scene.get(nodeId, Props.GROUP_LIT) ?? (focused ? 1.0 : inheritedGroupFrac)).clamped(to: 0...1)
@@ -294,6 +295,19 @@ internal extension Runtime {
                                          isAnimated: animating || (anchored && inherited == .moving), animNow: now,
                                          trackIdentity: anchored || live)
         guard observed.moving else { return inherited }
+        // Geometry treats a scale within this tolerance as identity. A
+        // presence track can keep fading after the box has already landed.
+        // Switch to the resting glyph phase with the box, not at the end
+        // of the fade. An outgoing scale or a live zoom still needs its raster.
+        if !live, !anchored, inherited == .still, abs(local - 1) <= 1e-5, abs(world - 1) <= 1e-5 {
+            let store = scene.store
+            if store.isAnimating(node, Props.PRESS_SCALE)
+                || store.isAnimating(node, Props.HOVER_SCALE)
+                || store.isAnimating(node, Props.GROUP_SCALE)
+                || (store.isAnimating(node, Props.PRESENCE) && store.target(node, Props.PRESENCE) == 1) {
+                return .still
+            }
+        }
         return max(inherited, live || (anchored && inherited == .live) ? .live : .moving)
     }
 
@@ -415,72 +429,83 @@ internal extension Runtime {
                 pressScaleTrackOwners.remove(nid)
             }
         }
+        let snap = cut || reduce
         for i in layoutObservers.pressScales {
             let node = flatNodes[i]
-            let nid = node.nodeId
-            guard let k = node.el.pressScaleFactor, scene.contains(nid) else { continue }
-            let isDown = !cut && !reduce && isNodePressedVisually(node, restingContains: pressRestingContains(path: node.path, at: pointerPosition))
-            let target: Float = isDown ? k : 1.0
-            if abs(target - 1.0) > 1e-5 {
-                hoverHold.trackActive(nid)
-            }
-            if cut || reduce {
-                if scene.store.has(nid, Props.PRESS_SCALE) {
-                    scene.set(nid, Props.PRESS_SCALE, 1.0)
-                }
-                continue
-            }
-            if !scene.store.has(nid, Props.PRESS_SCALE) {
-                if abs(target - 1.0) > 1e-5 {
-                    scene.set(nid, Props.PRESS_SCALE, 1.0)
-                    pressScaleTrackOwners.insert(nid)
-                    if let pm = node.el._cold?.pressMotionAnims {
-                        scene.store.set(nid, Props.PRESS_SCALE, to: target, anim: pm.down, at: scene.now)
-                    } else {
-                        scene.animate(nid, Props.PRESS_SCALE, to: target, spring: MotionTokens.INSTANT)
-                    }
-                }
-            } else {
-                let curTarget = scene.store.target(nid, Props.PRESS_SCALE)
-                if curTarget == nil || abs(curTarget! - target) > 1e-5 {
-                    if let pm = node.el._cold?.pressMotionAnims {
-                        scene.store.set(nid, Props.PRESS_SCALE, to: target, anim: isDown ? pm.down : pm.up, at: scene.now)
-                    } else {
-                        let sp = isDown ? MotionTokens.INSTANT : MotionTokens.POP
-                        scene.animate(nid, Props.PRESS_SCALE, to: target, spring: sp)
-                    }
-                }
-            }
+            guard scene.contains(node.nodeId) else { continue }
+            let down = !snap && isNodePressedVisually(path: node.path, effectiveInert: node.effectiveInert)
+            applyPressScale(node, isDown: down, snap: snap)
         }
         for i in layoutObservers.pressOffsets {
             let node = flatNodes[i]
-            let nid = node.nodeId
-            guard let off = node.el._cold?.pressOffset, scene.contains(nid) else { continue }
-            let isDown = !cut && !reduce && isNodePressedVisually(node, restingContains: pressRestingContains(path: node.path, at: pointerPosition))
-            let wantX: Float = isDown ? off.x : 0.0
-            let wantY: Float = isDown ? off.y : 0.0
-            if wantX != 0.0 || wantY != 0.0 {
-                hoverHold.trackActive(nid)
+            guard scene.contains(node.nodeId) else { continue }
+            let down = !snap && isNodePressedVisually(path: node.path, effectiveInert: node.effectiveInert)
+            applyPressOffset(node, isDown: down, snap: snap)
+        }
+    }
+
+    func applyPressScale(_ node: FlatNode, isDown: Bool, snap: Bool) {
+        guard let k = node.el.pressScaleFactor else { return }
+        let nid = node.nodeId
+        let target: Float = isDown ? k : 1.0
+        if abs(target - 1.0) > 1e-5 {
+            hoverHold.trackActive(nid)
+        }
+        if snap {
+            if scene.store.has(nid, Props.PRESS_SCALE) {
+                scene.set(nid, Props.PRESS_SCALE, 1.0)
             }
-            let anim: Anim<Float>
-            if let pm = node.el._cold?.pressMotionAnims {
-                anim = isDown ? pm.down : pm.up
-            } else {
-                anim = Anim<Float>(curve: Curve.from(isDown ? MotionTokens.INSTANT : MotionTokens.POP))
+            return
+        }
+        if !scene.store.has(nid, Props.PRESS_SCALE) {
+            if abs(target - 1.0) > 1e-5 {
+                scene.set(nid, Props.PRESS_SCALE, 1.0)
+                pressScaleTrackOwners.insert(nid)
+                if let pm = node.el._cold?.pressMotionAnims {
+                    scene.store.set(nid, Props.PRESS_SCALE, to: target, anim: pm.down, at: scene.now)
+                } else {
+                    scene.animate(nid, Props.PRESS_SCALE, to: target, spring: MotionTokens.INSTANT)
+                }
             }
-            for (prop, want) in [(Props.PRESS_OX, wantX), (Props.PRESS_OY, wantY)] {
-                if cut || reduce {
-                    if scene.store.has(nid, prop) {
-                        scene.set(nid, prop, 0.0)
-                    }
-                } else if !scene.store.has(nid, prop) {
-                    if want != 0.0 {
-                        scene.set(nid, prop, 0.0)
-                        scene.store.set(nid, prop, to: want, anim: anim, at: scene.now)
-                    }
-                } else if scene.store.target(nid, prop) != want {
+        } else {
+            let curTarget = scene.store.target(nid, Props.PRESS_SCALE)
+            if curTarget == nil || abs(curTarget! - target) > 1e-5 {
+                if let pm = node.el._cold?.pressMotionAnims {
+                    scene.store.set(nid, Props.PRESS_SCALE, to: target, anim: isDown ? pm.down : pm.up, at: scene.now)
+                } else {
+                    let sp = isDown ? MotionTokens.INSTANT : MotionTokens.POP
+                    scene.animate(nid, Props.PRESS_SCALE, to: target, spring: sp)
+                }
+            }
+        }
+    }
+
+    func applyPressOffset(_ node: FlatNode, isDown: Bool, snap: Bool) {
+        guard let off = node.el._cold?.pressOffset else { return }
+        let nid = node.nodeId
+        let wantX: Float = isDown ? off.x : 0.0
+        let wantY: Float = isDown ? off.y : 0.0
+        if wantX != 0.0 || wantY != 0.0 {
+            hoverHold.trackActive(nid)
+        }
+        let anim: Anim<Float>
+        if let pm = node.el._cold?.pressMotionAnims {
+            anim = isDown ? pm.down : pm.up
+        } else {
+            anim = Anim<Float>(curve: Curve.from(isDown ? MotionTokens.INSTANT : MotionTokens.POP))
+        }
+        for (prop, want) in [(Props.PRESS_OX, wantX), (Props.PRESS_OY, wantY)] {
+            if snap {
+                if scene.store.has(nid, prop) {
+                    scene.set(nid, prop, 0.0)
+                }
+            } else if !scene.store.has(nid, prop) {
+                if want != 0.0 {
+                    scene.set(nid, prop, 0.0)
                     scene.store.set(nid, prop, to: want, anim: anim, at: scene.now)
                 }
+            } else if scene.store.target(nid, prop) != want {
+                scene.store.set(nid, prop, to: want, anim: anim, at: scene.now)
             }
         }
     }
@@ -522,6 +547,12 @@ internal extension Runtime {
 
         func subscribeNode(_ node: FlatNode, exiting: Bool) {
             if node.el.liveText != nil || (!exiting && !node.el.liveBindings.isEmpty) { sampled = true }
+            if let source = node.el._cold?.shapeBuilder?.source {
+                sampled = true
+                if seenTokens.insert(ObjectIdentifier(source)).inserted {
+                    newSubscriptions.append(source.subscribe(liveLane.waker))
+                }
+            }
             if let lt = node.el.liveText {
                 let oid = ObjectIdentifier(lt)
                 if seenTokens.insert(oid).inserted {
@@ -543,6 +574,18 @@ internal extension Runtime {
                     newSubscriptions.append(px.subscribe(liveLane.waker))
                 }
             }
+            // Inline pictures wake paint like a standalone Pixels source.
+            // Their reserved advances do not depend on image availability.
+            for pill in node.el.pillChips {
+                guard let pixels = pill.inlineImage?.pixels ?? pill.pillPixels,
+                      seenTokens.insert(ObjectIdentifier(pixels)).inserted else { continue }
+                newSubscriptions.append(pixels.subscribe(liveLane.waker))
+            }
+            if let shader = node.el.elementShader, shader.hasTextures {
+                for input in shader.textures where seenTokens.insert(ObjectIdentifier(input.pixels)).inserted {
+                    newSubscriptions.append(input.pixels.subscribe(liveLane.waker))
+                }
+            }
             if !exiting, let shader = node.el.elementShader, shader.hasLive {
                 // `El::shader` Live uniforms wake the live lane (`live_latch.rs`, 06df7e80e).
                 sampled = true
@@ -559,6 +602,7 @@ internal extension Runtime {
             }
             if !exiting, let rangeSrc = node.el._cold?.liveRangeValueBinding?.live.source {
                 sampled = true
+                if rangeSrc.linearSpec != nil { attachLiveTween(rangeSrc) }
                 let oid = ObjectIdentifier(rangeSrc)
                 if seenTokens.insert(oid).inserted {
                     newSubscriptions.append(rangeSrc.subscribe(liveLane.waker))
@@ -569,11 +613,6 @@ internal extension Runtime {
         for index in layoutObservers.liveSources {
             subscribeNode(flatNodes[index], exiting: false)
         }
-        for i in flatNodes.indices {
-            if flatNodes[i].el._cold?.liveRotationBinding != nil || flatNodes[i].el._cold?.liveRangeValueBinding != nil {
-                subscribeNode(flatNodes[i], exiting: false)
-            }
-        }
         for (nid, snap) in exitingSnapshots where nodeIndexById[nid] == nil && scene.contains(nid) {
             subscribeNode(snap, exiting: true)
         }
@@ -581,17 +620,27 @@ internal extension Runtime {
         for old in liveSubscriptions where !retained.contains(ObjectIdentifier(old)) { old.isActive = false }
         liveSubscriptions = newSubscriptions
         pruneLiveBindingTracks(keeping: bindings)
+        retainedLayout.retainMountedSizes(in: self)
         liveLane.subscribed(sampled)
-        if liveSubscriptions.isEmpty { _ = liveLane.take() }
+        if liveSubscriptions.isEmpty {
+            liveLane.waker.discardUnsubscribed(preserving: textSystem.asyncFallbacksReady || fieldSpelling.arrival.pending)
+        }
     }
 
     // MARK: - Shimmer / LoopClock / `frameSplit` / `wakeDeadline` (`shimmer.rs`)
 
     func syncLoopOffsetsToScene(animNow _: Double) {
         for (id, track) in loopRuntime.tracks {
+            let mounted = mountedNode(id)
+            if mounted?.isHidden == true { continue }
             let nodeTime = scene.store.nodeTime(id)
+            if case .sequence = track.spec.kind, let node = mounted {
+                elSliceRenderState.loopOffsetSyncedIds.remove(id)
+                stepSequenceMotion(track, node: node, at: nodeTime)
+                continue
+            }
             if let frac = track.offset(at: nodeTime, reduced: reducedMotion) {
-                let node = mountedNode(id) ?? exitingSnapshots[id]
+                let node = mounted ?? exitingSnapshots[id]
                 let size = node?.targetRect.size ?? .zero
                 let baseOffset = node?.el.offset ?? .zero
                 let off = Vec2(baseOffset.x + frac.x * size.x, baseOffset.y + frac.y * size.y)

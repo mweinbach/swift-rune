@@ -321,9 +321,7 @@ struct Sync3355RuntimeScrollTrackpadTests {
             #expect(!app.frame())
         }
         #expect(abs(app.offset("list").0 - 160) < 1e-3)
-        withKnownIssue("ScrollPos.source is a stub in Swift (Core/Wave1BStubs.swift): always .none") {
-            #expect(log.sources.contains(.direct))
-        }
+        #expect(log.sources.contains(.direct))
 
         app.pad(0, 0, .ended)
         #expect(app.frame(), "lift with velocity must start momentum coast")
@@ -333,9 +331,7 @@ struct Sync3355RuntimeScrollTrackpadTests {
         let frames = app.settle(400)
         let finalY = app.offset("list").0
         #expect(frames > 10 && finalY > 1000 && finalY < 1800, "expected natural coast ~1400 pt, got \(finalY) in \(frames) frames")
-        withKnownIssue("ScrollPos.source is a stub in Swift (Core/Wave1BStubs.swift): always .none") {
-            #expect(log.sources.contains(.momentum))
-        }
+        #expect(log.sources.contains(.momentum))
         #expect(!app.frame(), "must stay idle after settling")
     }
 
@@ -373,9 +369,7 @@ struct Sync3355RuntimeScrollTrackpadTests {
         #expect(mid > pulled && mid < 0, "expected partial rebound in (\(pulled), 0), got \(mid)")
         app.settle(120)
         #expect(app.offset("list").0 == 0)
-        withKnownIssue("ScrollPos.source is a stub in Swift (Core/Wave1BStubs.swift): always .none") {
-            #expect(log.sources.contains(.edgeReturn))
-        }
+        #expect(log.sources.contains(.edgeReturn))
 
         // Scroll to bottom and pull past bottom end: rubber-bands past max and rebounds to max.
         app.scrollTo("list", y: 600)
@@ -476,8 +470,12 @@ struct Sync3355RuntimeScrollTrackpadTests {
         let atClick = app.offset("list").0
         app.rt.pointerDown(at: Vec2(150, 150), at: app.now)
         app.rt.pointerUp(at: Vec2(150, 150), at: app.now)
-        #expect(!app.frame(), "pointer press must stop coasting immediately")
-        #expect(abs(app.offset("list").0 - atClick) < 1e-3)
+        // Input halts physical scrolling on the first frame. The independent
+        // pixel-alignment correction may still ease to rest for up to eight.
+        let correcting = app.frame()
+        #expect(abs(app.offset("list").0 - atClick) < 1e-6)
+        if correcting { #expect(app.settle(9) <= 7) }
+        #expect(abs(app.offset("list").0 - atClick) < 1e-6)
 
         // 2. Next trackpad began catches coast without jumping, and ended releases cleanly.
         app = Self.trackpadApp()
@@ -485,9 +483,10 @@ struct Sync3355RuntimeScrollTrackpadTests {
         let atCatch = app.offset("list").0
         app.pad(0, 0, .began)
         #expect(!app.frame(), "began must catch and hold coasting")
-        #expect(abs(app.offset("list").0 - atCatch) < 1e-3)
+        #expect(abs(app.offset("list").0 - atCatch) < 1e-6)
         app.pad(0, 0, .ended)
-        #expect(!app.frame())
+        #expect(app.settle(10) <= 8)
+        #expect(abs(app.offset("list").0 - atCatch) < 1e-6)
 
         // 3. Mouse wheel notch mid-coast cancels coast and hands off cleanly to the wheel curve.
         app = Self.trackpadApp()
@@ -748,5 +747,63 @@ struct Sync3355RuntimeScrollTrackpadTests {
         plain.pad(0, 0, .ended)
         #expect(!plain.frame())
         #expect(plain.offset("list").0 == 100)
+    }
+}
+
+extension Sync3355RuntimeScrollTrackpadTests {
+    @Test("trackpad_tests.rs tx_set_trackpad_momentum_toggles_at_runtime_and_halts_in_flight_bounce_or_coast")
+    func togglesMomentumWithoutWakingIdleWindowsAndClampsActiveGestures() {
+        let app = Self.trackpadApp()
+        let rt = app.rt
+        #expect(!rt.updateIf { _, tx in tx.setTrackpadMomentum(false); return false })
+        #expect(!rt.trackpadMomentum)
+        #expect(!rt.updateIf { _, tx in tx.setTrackpadMomentum(true); return false })
+        #expect(rt.trackpadMomentum)
+
+        app.pad(0, -50, .began)
+        app.frame()
+        app.pad(0, -50, .changed)
+        app.frame()
+        app.pad(0, 0, .ended)
+        #expect(app.frame())
+        let midCoast = app.offset("list").0
+        #expect(midCoast > 100)
+        let changed = rt.updateIf { _, tx in tx.setTrackpadMomentum(false); return false }
+        #expect(changed)
+        #expect(!app.frame())
+        #expect(app.offset("list").0 == midCoast)
+        #expect(!rt.hasActiveTrackpadScroll)
+
+        rt.update { _, tx in
+            tx.scrollToInstant("list", x: 0, y: 0)
+            tx.setTrackpadMomentum(true)
+        }
+        app.frame()
+        app.pad(0, 120, .began)
+        #expect(app.offset("list").0 < -20)
+        let bounced = rt.updateIf { _, tx in tx.setTrackpadMomentum(false); return false }
+        #expect(bounced)
+        #expect(!app.frame())
+        #expect(app.offset("list").0 == 0)
+        #expect(!rt.hasActiveTrackpadScroll)
+    }
+
+    @Test func decliningWheelHandlerCanDisableMomentumForTheSameGesture() {
+        let app = App((), view: { (_: Void, _: inout Cx<Void>) -> El<Void> in
+            col().size(300, 300).child(
+                col().key("list").size(300, 300)
+                    .scroll(ScrollSpec(stickBottom: false))
+                    .onWheel { (_: inout Void, _: WheelEvent, tx: inout Tx) -> Bool in
+                        tx.setTrackpadMomentum(false)
+                        return false
+                    }
+                    .child(el().wFull().h(3000))
+            )
+        })
+        app.pad(0, 100, .began)
+        app.pad(0, 0, .ended)
+        #expect(!app.rt.trackpadMomentum)
+        #expect(!app.frame())
+        #expect(app.offset("list").0 == 0)
     }
 }

@@ -115,8 +115,50 @@ public enum LinuxNotificationFormat {
             body: combinedBody.isEmpty ? nil : combinedBody,
             defaultAction: defaultAction,
             buttons: buttons,
-            sound: portalSound(version: version, sound: notification.sound)
+            sound: portalSound(version: version, sound: notification.urgency == .passive ? .none : notification.sound),
+            priority: portalPriority(notification.urgency),
+            category: version >= portalV2 ? notification.group : nil
         )
+    }
+
+    public static func fdoUrgency(_ urgency: NotificationUrgency) -> UInt8 {
+        switch urgency {
+        case .passive: 0
+        case .active: 1
+        case .timeSensitive, .critical: 2
+        }
+    }
+
+    public static func fdoExpireTimeout(_ duration: Duration?) -> Int32 {
+        NotificationExpiry.milliseconds32(duration) ?? -1
+    }
+
+    public static func portalPriority(_ urgency: NotificationUrgency) -> String {
+        switch urgency {
+        case .passive: "low"
+        case .active: "normal"
+        case .timeSensitive: "high"
+        case .critical: "urgent"
+        }
+    }
+
+    public static func fdoSound(for sound: NotificationSound, urgency: NotificationUrgency) -> LinuxFdoSound {
+        urgency == .passive ? .suppress : fdoSound(for: sound)
+    }
+
+    static func imageHint(for notification: Notification) -> (key: String, value: LinuxDBusValue)? {
+        guard let image = notification.image ?? notification.avatar else { return nil }
+        if case let .rgba(w, h, bytes) = image {
+            guard (1...NotificationImage.maxDimension).contains(w),
+                  (1...NotificationImage.maxDimension).contains(h),
+                  bytes.count == w * h * 4, bytes.count <= NotificationImage.maxBytes else { return nil }
+            return ("image-data", .imageData(width: w, height: h, rowStride: w * 4,
+                                             alpha: true, bitsPerSample: 8, channels: 4, pixels: bytes))
+        }
+        #if !os(WASI)
+        if let file = image.localFile() { return ("image-path", .string(file.path)) }
+        #endif
+        return nil
     }
 
     /// Builds the FDO `Notify` hints dictionary for `notification` (matching `linux::fdo_hints`).
@@ -124,8 +166,15 @@ public enum LinuxNotificationFormat {
         for notification: Notification,
         desktopEntry: String?
     ) -> [String: LinuxDBusValue] {
-        var hints: [String: LinuxDBusValue] = [:]
-        switch fdoSound(for: notification.sound) {
+        var hints: [String: LinuxDBusValue] = ["urgency": .byte(fdoUrgency(notification.urgency))]
+        if let group = notification.group {
+            hints["category"] = .string(group)
+            hints["x-canonical-private-synchronous"] = .string(group)
+        } else if let category = notification.categoryIdentifier, !category.isEmpty {
+            hints["category"] = .string(category)
+        }
+        if let image = imageHint(for: notification) { hints[image.key] = image.value }
+        switch fdoSound(for: notification.sound, urgency: notification.urgency) {
         case .suppress:
             hints["suppress-sound"] = .bool(true)
         case .name(let name):
@@ -147,8 +196,10 @@ public enum LinuxNotificationFormat {
         let payload = portalPayload(for: notification, version: version)
         var map: [String: LinuxDBusValue] = [
             "title": .string(payload.title),
+            "priority": .string(payload.priority),
             "default-action": .string(payload.defaultAction),
         ]
+        if let category = payload.category { map["category"] = .string(category) }
         if let body = payload.body {
             map["body"] = .string(body)
         }
@@ -276,6 +327,8 @@ public struct LinuxPortalPayload: Sendable, Equatable, Hashable {
     public var defaultAction: String
     public var buttons: [LinuxPortalButton]
     public var sound: String?
+    public var priority: String
+    public var category: String?
 
     public init(
         id: String,
@@ -283,7 +336,9 @@ public struct LinuxPortalPayload: Sendable, Equatable, Hashable {
         body: String?,
         defaultAction: String,
         buttons: [LinuxPortalButton],
-        sound: String?
+        sound: String?,
+        priority: String = "normal",
+        category: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -291,12 +346,17 @@ public struct LinuxPortalPayload: Sendable, Equatable, Hashable {
         self.defaultAction = defaultAction
         self.buttons = buttons
         self.sound = sound
+        self.priority = priority
+        self.category = category
     }
 }
 
 /// Platform-independent D-Bus variant value model for testing FDO hints and portal vardicts.
 public enum LinuxDBusValue: Sendable, Equatable, Hashable {
     case bool(Bool)
+    case byte(UInt8)
+    case imageData(width: Int, height: Int, rowStride: Int, alpha: Bool,
+                   bitsPerSample: Int, channels: Int, pixels: [UInt8])
     case string(String)
     case dict([String: LinuxDBusValue])
     case array([LinuxDBusValue])
@@ -306,7 +366,7 @@ public enum LinuxDBusValue: Sendable, Equatable, Hashable {
 ///
 /// The portal has no `NotificationClosed` signal, so entries are capped to prevent unbounded growth.
 public struct LinuxPortalShown: Sendable {
-    private var entries: [(id: String, info: [(String, String)])] = []
+    private var entries: [(summary: DeliveredNotification, info: [(String, String)])] = []
     public let capacity: Int
 
     public init(capacity: Int = LinuxNotificationFormat.portalKeep) {
@@ -314,19 +374,32 @@ public struct LinuxPortalShown: Sendable {
     }
 
     public mutating func record(id: String, info: [(String, String)]) {
+        record(id: id, group: nil, title: "", info: info)
+    }
+
+    public func delivered() -> [DeliveredNotification] { entries.map(\.summary) }
+
+    public func groupIDs(_ group: String) -> [String] {
+        guard !group.isEmpty else { return [] }
+        return entries.compactMap {
+            $0.summary.group?.utf8.elementsEqual(group.utf8) == true ? $0.summary.id : nil
+        }
+    }
+
+    public mutating func record(id: String, group: String?, title: String, info: [(String, String)]) {
         guard capacity > 0 else { return }
-        entries.removeAll { $0.id == id }
+        entries.removeAll { $0.summary.id.utf8.elementsEqual(id.utf8) }
         if entries.count >= capacity {
             entries.removeFirst()
         }
-        entries.append((id: id, info: info))
+        entries.append((DeliveredNotification(id: id, group: group, title: title), info))
     }
 
     public mutating func remove(id: String) {
-        entries.removeAll { $0.id == id }
+        entries.removeAll { $0.summary.id.utf8.elementsEqual(id.utf8) }
     }
 
     public func info(for id: String) -> [(String, String)] {
-        entries.reversed().first(where: { $0.id == id })?.info ?? []
+        entries.reversed().first(where: { $0.summary.id.utf8.elementsEqual(id.utf8) })?.info ?? []
     }
 }

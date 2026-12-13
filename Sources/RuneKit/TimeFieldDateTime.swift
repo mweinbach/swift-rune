@@ -3,8 +3,7 @@ import Rune
 
 // Combined segmented local date and time field (`DateTimeField`), composing date segments with
 // `TimeFieldState` in one field shell and exposing a trailing calendar trigger hook so a
-// date-picker popover plugs straight in (`crates/rune-kit/src/controls/time_field/date_time.rs`,
-// upstream 0e48b55fc + 0f417b4a3).
+// date-picker popover plugs straight in (`crates/rune-kit-core/src/controls/time_field/date_time.rs`).
 
 /// Combined segmented local date and time field (`role="group"` containing `role="spinbutton"`
 /// date and time parts), styled with `Kit.fieldMetrics()` (`rune_kit::DateTimeField`).
@@ -17,9 +16,17 @@ import Rune
 public struct DateTimeField<State> {
     public var key: String?
     public var snapshot: DateTimeFieldState
-    public var stateKeyPath: WritableKeyPath<State, DateTimeFieldState>?
+    public var stateKeyPath: WritableKeyPath<State, DateTimeFieldState>? {
+        didSet { customLens = nil }
+    }
+    private var customLens: Headless.Lens<DateTimeFieldState>?
+    private var slots = SegmentSlots<State, DateTimeSegment>()
     public var order: DateOrder = .ymd
-    public var cycle: HourCycle = .h24
+    private var cycleOverride: HourCycle?
+    public var cycle: HourCycle {
+        get { cycleOverride ?? .h24 }
+        set { cycleOverride = newValue }
+    }
     public var showsSeconds: Bool = false
     public var minuteStepValue: UInt8 = 1
     public var secondStepValue: UInt8 = 1
@@ -35,6 +42,10 @@ public struct DateTimeField<State> {
     public var isDateDisabledHandler: DisabledDateFn?
     public var placementValue: Placement = .bottomStart
     public var labelText: String?
+    public private(set) var labelsRef: DateLabels?
+
+    /// Localizes segment labels, placeholders and calendar controls.
+    public func labels(_ strings: DateLabels) -> Self { with { $0.labelsRef = strings } }
     public var descriptionText: String?
     public var isLarge: Bool = false
     public var styleOverride: TextStyle?
@@ -101,7 +112,7 @@ public struct DateTimeField<State> {
     /// Placement of `buildWithPicker`'s calendar popover (default `.bottomStart`).
     public func placement(_ placement: Placement) -> DateTimeField<State> { with { $0.placementValue = placement } }
 
-    /// Sets the 12-hour or 24-hour time cycle (default `.h24`).
+    /// Sets the 12-hour or 24-hour time cycle (defaults to the kit clock).
     public func hourCycle(_ cycle: HourCycle) -> DateTimeField<State> { with { $0.cycle = cycle } }
 
     /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) time mode.
@@ -181,7 +192,7 @@ public struct DateTimeField<State> {
 
     /// Disables the field, dimming it and stripping all input and assistive handlers.
     public func disabled(_ d: Bool = true) -> DateTimeField<State> {
-        with { if d { $0.visualState = .disabled } }
+        with { if d { $0.visualState = .disabled } else if $0.visualState == .disabled { $0.visualState = .rest } }
     }
 
     /// Binds this field to its `DateTimeFieldState` in the application state.
@@ -219,195 +230,108 @@ public struct DateTimeField<State> {
         with { $0.onKeyHandler = f }
     }
 
-    /// Builds the combined date-time field element using semantic tokens from `k`.
-    public func build(_ k: Kit) -> El<State> {
-        var unused: [El<State>] = []
-        return buildInner(k, layer: &unused, hasLayer: false)
+    public var stateRef: DateTimeFieldState { snapshot }
+    public var isMarkedInvalid: Bool { isInvalid }
+    public func onEditLens(_ lens: Headless.Lens<DateTimeFieldState>) -> Self {
+        var c = self
+        c.stateKeyPath = nil
+        c.customLens = lens
+        return c
+    }
+    public func onChangeHandler(_ f: Headless.Notify<DateTimeValue?>) -> Self { onChangeTx(f.call) }
+    public func onCommitHandler(_ f: Headless.Notify<DateTimeValue?>) -> Self { onCommitTx(f.call) }
+    public func onFocusChangeHandler(_ f: BoolHandler) -> Self { onFocusChange(f.call) }
+    public func onKeyHandler(_ f: KeyHandler) -> Self { onKey(f.call) }
+    public func container(_ frame: El<State>) -> Self { var c = self; c.slots.container = frame; return c }
+    public func segmentsContainer(_ frame: El<State>) -> Self { var c = self; c.slots.segments = frame; return c }
+    public func leading(_ visual: El<State>) -> Self { var c = self; c.slots.leading = visual; return c }
+    public func renderSegment(_ f: @escaping (SegmentState<DateTimeSegment>) -> El<State>) -> Self {
+        var c = self; c.slots.render = f; return c
+    }
+    public func renderPickerButton(_ f: @escaping (PickerButtonState) -> El<State>) -> Self {
+        var c = self; c.slots.pickerButton = f; return c
+    }
+    public var hasCustomPickerToggle: Bool { onDatePickerToggleHandler != nil }
+    public func onDatePickerToggleHandler(_ f: TxHandler) -> Self { onDatePickerToggle(f.call) }
+    public func sectionDivider(_ visual: El<State>) -> Self { var c = self; c.slots.divider = visual; return c }
+    public func renderDateSeparator(_ f: @escaping (String) -> El<State>) -> Self {
+        var c = self; c.slots.dateSeparator = f; return c
+    }
+    public func renderTimeSeparator(_ f: @escaping (TimeSeparator) -> El<State>) -> Self {
+        var c = self; c.slots.timeSeparator = f; return c
     }
 
-    /// Builds the date-time field with a built-in `DatePicker` calendar `Popover` pushed into
-    /// `layer` when open, updating the date while preserving entered time.
-    public func buildWithPicker(_ k: Kit, layer: inout [El<State>]) -> El<State> {
-        buildInner(k, layer: &layer, hasLayer: true)
+    public func build() -> El<State> { buildParts(withPicker: false).0 }
+    public func build(_ kit: Kit) -> El<State> { buildParts(kit, withPicker: false).0 }
+    public func buildParts(withPicker: Bool) -> (El<State>, DatePickerPopover<State>?) {
+        buildParts(nil, withPicker: withPicker)
+    }
+    public func buildWithPicker(layer: inout [El<State>]) -> El<State> {
+        let (field, popover) = buildParts(withPicker: true)
+        return popover?.buildPopover(field, layer: &layer) ?? field
+    }
+    public func buildWithPicker(_ kit: Kit, layer: inout [El<State>]) -> El<State> {
+        let (field, popover) = buildParts(kit, withPicker: true)
+        return popover?.styled(kit, field, fullWidth: widthOverride == nil, layer: &layer) ?? field
     }
 
-    private func buildInner(_ k: Kit, layer: inout [El<State>], hasLayer: Bool) -> El<State> {
+    private func buildParts(_ kit: Kit?, withPicker: Bool) -> (El<State>, DatePickerPopover<State>?) {
+        let time = TimeSpec.normalized(cycleOverride ?? kit?.hourCycle() ?? .h24,
+                                       showSeconds: showsSeconds, minuteStep: minuteStepValue,
+                                       secondStep: secondStepValue, min: nil, max: nil, allowEmpty: allowsEmpty)
+        let spec = DateTimeSpec.normalized(order, time: time, min: minValue, max: maxValue)
+        let builtInPicker = withPicker && !hasCustomPickerToggle
+        let hasPicker = builtInPicker || hasCustomPickerToggle
+        let leading = (leadingIconOverride ?? !hasPicker) ? KitIcons.calendar : nil
         let disabled = visualState == .disabled
-        let timeSpec = TimeSpec.normalized(
-            cycle,
-            showSeconds: showsSeconds,
-            minuteStep: minuteStepValue,
-            secondStep: secondStepValue,
-            min: nil,
-            max: nil,
-            allowEmpty: allowsEmpty
-        )
-        let spec = DateTimeSpec.normalized(order, time: timeSpec, min: minValue, max: maxValue)
         let showInvalid = (isInvalid || snapshot.isInvalid) && !disabled
-        let (style, height, ink, hint) = segmentFieldColorsAndHeight(
-            k,
-            large: isLarge,
-            style: styleOverride,
-            height: heightOverride,
-            plain: isPlain,
-            visualState: visualState,
-            showInvalid: showInvalid
-        )
-        let m = k.fieldMetrics()
         let prefix = key ?? "datetime-\(snapshot.id)"
-        let builtInPicker = hasLayer && onDatePickerToggleHandler == nil
-        let hasPicker = builtInPicker || onDatePickerToggleHandler != nil
-        let showLeading = leadingIconOverride ?? !hasPicker
-        let popoverKey = "\(prefix)-popover"
-        let calendarKey = "\(prefix)-calendar"
-        let pickerBtnKey = segKey(prefix, "picker")
-        let pickerOpen: Bool
-        if builtInPicker {
-            pickerOpen = !disabled && !isReadOnly && snapshot.isPickerOpen
-        } else {
-            pickerOpen = datePickerOpenValue
-        }
-
-        var wire: DateTimeWiring<State>?
-        if !disabled, let kp = stateKeyPath {
-            wire = DateTimeWiring(
-                lens: kp,
-                onChange: onChangeHandler,
-                onCommit: onCommitHandler,
-                onKey: onKeyHandler,
-                spec: spec,
-                prefix: prefix,
-                readOnly: isReadOnly
-            )
-        }
-
-        func makeSeg(_ seg: DateTimeSegment, _ minWidth: Float) -> El<State> {
-            let fmt = snapshot.formatSegment(seg, spec)
-            let active = !disabled && snapshot.phase.activeSegment == seg
-            let segEl: El<State> = buildSegment(
-                k,
-                SegmentProps(
-                    key: segKey(prefix, seg.keySuffix),
-                    label: seg.label,
-                    display: fmt.display,
-                    placeholder: fmt.placeholder,
-                    active: active,
-                    invalid: showInvalid,
-                    readOnly: isReadOnly,
-                    disabled: disabled,
-                    minWidth: minWidth,
-                    range: fmt.range,
-                    a11yValue: fmt.a11yValue,
-                    style: style,
-                    ink: ink,
-                    hint: hint
-                )
-            )
-            if let w = wire {
-                return w.bindSegment(segEl, seg)
-            }
-            return segEl
-        }
-
-        var segRow: El<State> = row().key("segments").grow(1.0).shrink(1.0).minW(0.0).centerY().gap(1.0)
-        for (idx, dseg) in dateSegments(spec.order).enumerated() {
-            if idx > 0 {
-                segRow = segRow.child(segmentSeparator(k, spec.order.separator, style, disabled: disabled))
-            }
-            let minWidth: Float = dseg == .year ? 36.0 : 22.0
-            segRow = segRow.child(makeSeg(.date(dseg), minWidth))
-        }
-        segRow = segRow.child(segmentSectionDivider(k))
-        for (idx, tseg) in timeSegments(spec.time.cycle, showSeconds: spec.time.showSeconds).enumerated() {
-            if idx > 0 {
-                switch tseg {
-                case .minute, .second:
-                    segRow = segRow.child(segmentSeparator(k, ":", style, disabled: disabled))
-                case .period:
-                    segRow = segRow.child(el().w(4.0).a11yHidden())
-                case .hour:
-                    break
+        var slots = self.slots
+        if let kit {
+            slots.style(kit, large: isLarge, textStyle: styleOverride, height: heightOverride, width: widthOverride,
+                        plain: isPlain, state: visualState, invalid: showInvalid, picker: hasPicker, date: true,
+                        icon: leading) { segment in
+                switch segment {
+                case .date(.year): 36
+                case .time(.period): 28
+                default: 22
                 }
             }
-            let minWidth: Float = tseg == .period ? 28.0 : 22.0
-            segRow = segRow.child(makeSeg(.time(tseg), minWidth))
         }
-
-        let pr: Float = hasPicker ? 4.0 : m.paddingX
-        var boxEl: El<State> = row()
-            .role(.group)
-            .h(height)
-            .pl(m.paddingX)
-            .pr(pr)
-            .gap(6.0)
-            .centerY()
-            .invalid(showInvalid)
-            .disabled(disabled)
-        if let key {
-            boxEl = boxEl.key(key)
+        let lens = disabled ? nil : customLens ?? stateKeyPath.map { Headless.Lens($0) }
+        let wire = lens.map {
+            SegmentFieldWiring<State, DateTimeFieldState>(lens: $0, onChange: onChangeHandler,
+                onCommit: onCommitHandler, onKey: onKeyHandler, spec: spec, prefix: prefix, readOnly: isReadOnly)
         }
-        if let labelText, !labelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            boxEl = boxEl.label(labelText)
+        let calendar = CalendarBinding<State, DateTimeFieldState>(prefix: prefix, today: todayValue,
+            min: spec.min?.date, max: spec.max?.date, lens: lens, labels: labelsRef)
+        let parts = SegmentFieldParts(slots: slots, prefix: prefix, active: snapshot.phase.activeSegment,
+            invalid: showInvalid, readOnly: isReadOnly, disabled: disabled, onKey: onKeyHandler, wire: wire, labels: labelsRef)
+        var strip = slots.rowElement()
+        for (index, segment) in dateSegments(spec.order).enumerated() {
+            if index > 0 { strip = strip.child(slots.dateSep(spec.order.separator)) }
+            let part = DateTimeSegment.date(segment)
+            strip = strip.child(parts.segment(part, snapshot.formatSegment(part, spec, labels: labelsRef)))
         }
-        if let descriptionText, !descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            boxEl = boxEl.description(descriptionText)
+        strip = strip.child(slots.divider ?? el().key("divider").a11yHidden())
+        for (index, segment) in timeSegments(spec.time.cycle, showSeconds: spec.time.showSeconds).enumerated() {
+            if index > 0 { strip = strip.child(slots.timeSep(segment)) }
+            let part = DateTimeSegment.time(segment)
+            strip = strip.child(parts.segment(part, snapshot.formatSegment(part, spec, labels: labelsRef)))
         }
-        if let widthOverride {
-            boxEl = boxEl.w(widthOverride)
-        } else {
-            boxEl = boxEl.wFull()
+        let open = builtInPicker ? !disabled && !isReadOnly && snapshot.isPickerOpen : datePickerOpenValue
+        let controls = builtInPicker ? calendar.controlsKey : datePickerControlsKey
+        let trailing = hasPicker ? calendar.button(open: open, controls: controls, disabled: disabled || isReadOnly,
+            render: slots.pickerButton, customToggle: onDatePickerToggleHandler) : nil
+        var field = parts.finish(strip, key: key, label: labelText, description: descriptionText,
+                                 trailing: trailing, onFocus: onFocusChangeHandler)
+        if let kit {
+            field = applyFieldShell(kit, field, plain: isPlain, state: visualState, invalid: showInvalid, focused: snapshot.isFocused)
         }
-        if showLeading {
-            boxEl = boxEl.child(segmentLeadingIcon(k, KitIcons.calendar, size: 14.0))
-        }
-        boxEl = boxEl.child(segRow)
-
-        if hasPicker {
-            var toggle = onDatePickerToggleHandler
-            if toggle == nil, let w = wire {
-                toggle = dtMakeToggleHandler(
-                    lens: w.lens,
-                    calendarKey: calendarKey,
-                    pickerBtnKey: pickerBtnKey,
-                    today: todayValue,
-                    minDate: spec.min?.date,
-                    maxDate: spec.max?.date
-                )
-            }
-            let controls = builtInPicker ? "\(popoverKey)-content" : datePickerControlsKey
-            boxEl = boxEl.child(dtBuildPickerButton(
-                k,
-                key: pickerBtnKey,
-                height: height,
-                open: pickerOpen,
-                controls: controls,
-                disabled: disabled || isReadOnly,
-                toggle: toggle
-            ))
-        }
-
-        if let w = wire {
-            boxEl = w.bindContainer(boxEl, onFocusChange: onFocusChangeHandler)
-        }
-
-        let fieldEl = applyFieldShell(k, boxEl, plain: isPlain, state: visualState, invalid: showInvalid, focused: snapshot.isFocused)
-        if hasLayer && builtInPicker {
-            let hooks = wire.map { DtPickerHooks(lens: $0.lens, onChange: $0.onChange, onCommit: $0.onCommit) }
-            let cfg = DtPickerConfig(
-                popoverKey: popoverKey,
-                calendarKey: calendarKey,
-                pickerBtnKey: pickerBtnKey,
-                label: labelText,
-                placement: placementValue,
-                today: todayValue,
-                firstDayOfWeek: firstDayOfWeekValue,
-                isDateDisabled: isDateDisabledHandler,
-                spec: spec,
-                open: pickerOpen,
-                fullWidth: widthOverride == nil
-            )
-            return dtWrapWithPickerPopover(k, fieldEl, snapshot, cfg, hooks, layer: &layer)
-        }
-        return fieldEl
+        guard builtInPicker else { return (field, nil) }
+        let popover = calendar.popover(snapshot, wire, open: open, label: labelText,
+            placement: placementValue, firstDay: firstDayOfWeekValue, isDisabled: isDateDisabledHandler,
+            typedOwner: customLens == nil)
+        return (field, popover)
     }
 }

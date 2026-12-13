@@ -15,6 +15,8 @@ enum { RuneGLTimerMaxIntervals = 32 };
  * the driver only supports those. Returns NULL when neither counter works.
  * On GLES use one recorder per context: reading GPU_DISJOINT_EXT resets it. */
 RuneGLTimer *rune_gl_timer_open(RuneGLResolve resolve);
+/* Four in-flight frames, one interval each, no per-draw timestamps. */
+RuneGLTimer *rune_gl_frame_timer_open(RuneGLResolve resolve);
 void rune_gl_timer_close(RuneGLTimer *timer);
 void rune_gl_timer_abandon(RuneGLTimer *timer);
 
@@ -30,6 +32,9 @@ void rune_gl_timer_cancel(RuneGLTimer *timer);
  * nothing is ready, or -1 on disjoint/invalid data or insufficient capacity.
  * Pass wait=0 to poll. A short output buffer leaves the sample queued. */
 int rune_gl_timer_read(RuneGLTimer *timer, int wait, RuneGLTimerInterval *intervals, int capacity);
+/* Synchronous single-pass read for headless stepping. Elapsed queries use
+ * a zero origin. A failed/disjoint read must be followed by a fresh timer. */
+int rune_gl_timer_read_ticks(RuneGLTimer *timer, uint64_t *begin_ns, uint64_t *end_ns);
 
 #ifdef __cplusplus
 }

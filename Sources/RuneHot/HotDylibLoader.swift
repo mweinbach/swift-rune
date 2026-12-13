@@ -318,10 +318,12 @@ public final class HotDylibCompiler: @unchecked Sendable {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = args
-        let stderrPipe = Pipe()
-        let stdoutPipe = Pipe()
-        proc.standardError = stderrPipe
-        proc.standardOutput = stdoutPipe
+        // swiftc and its linker can both produce diagnostics larger than
+        // one pipe buffer. Drain the combined stream while the child runs.
+        let diagnostics = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = diagnostics
+        proc.standardOutput = diagnostics
 
         do {
             try proc.run()
@@ -329,16 +331,14 @@ public final class HotDylibCompiler: @unchecked Sendable {
             return .failure(CompileFailure([HotBuildError(source: "swift", message: "Failed to launch swiftc: \(error.localizedDescription)")]))
         }
 
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = diagnostics.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
 
         let stderrText = String(decoding: errData, as: UTF8.self)
-        let stdoutText = String(decoding: outData, as: UTF8.self)
 
         guard proc.terminationStatus == 0 else {
             try? FileManager.default.removeItem(at: tempURL)
-            let parsed = Self.parseSwiftErrors(stderrText.isEmpty ? stdoutText : stderrText)
+            let parsed = Self.parseSwiftErrors(stderrText)
             return .failure(CompileFailure(parsed.isEmpty
                 ? [HotBuildError(source: "swift", message: "swiftc exited with status \(proc.terminationStatus)\n\(stderrText)")]
                 : parsed))

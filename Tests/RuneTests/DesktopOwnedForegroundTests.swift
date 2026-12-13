@@ -113,6 +113,54 @@ struct DesktopOwnedForegroundTests {
         }
     }
 
+    @Test func adjacentOutlineGlyphsKeepIndependentCoverageAtTheirSharedEdge() throws {
+        let system = TextSystem()
+        // The two crossbars in Inter overlap at this weight and size. Each
+        // must carry its own coverage into the renderer's contrast correction.
+        let style = TextStyle(size: 26, weight: 600, family: .custom("Inter"),
+                              fontSmoothing: .windfoilChromium, features: "liga=0")
+        let shaped = system.shape(text: "Lights off", style: style, maxWidth: nil, pixelScale: 1)
+        let resting = try #require(shaped.desktopRestingText)
+        var sharedEdge = false
+        for pen: Float in [0, 0.25, 0.5, 0.75] {
+            var placed = shaped
+            _ = resting.place(&placed, at: pen, atlas: system.glyphAtlas)
+            let first = try coverage(placed.glyphs.filter { $0.utf8Offset == 8 }, at: pen, in: system.glyphAtlas)
+            let second = try coverage(placed.glyphs.filter { $0.utf8Offset == 9 }, at: pen, in: system.glyphAtlas)
+            #expect(!first.isEmpty && !second.isEmpty)
+            sharedEdge = sharedEdge || first.keys.contains { point in
+                guard let a = first[point], let b = second[point] else { return false }
+                return a < 255 && b < 255
+            }
+        }
+        #expect(sharedEdge)
+    }
+
+    @Test func classicCoverageTracksTheSystemPipelineAcrossCachedPlacements() throws {
+        let system = TextSystem()
+        system.setRespectUserFontSmoothing(false)
+        system.setFontSmoothing(.off)
+        let style = TextStyle(size: 19, family: .custom("DejaVu Sans"), features: "liga=0")
+        func sample(_ label: String) throws -> Coverage {
+            let layout = system.layoutKeyed(text: label, style: style, maxWidth: nil, pixelScale: 1, emitGlyphs: true)
+            var placed = layout.shaped
+            let line = try #require(placed.desktopRestingText)
+            _ = line.place(&placed, at: 0.25, atlas: system.glyphAtlas)
+            return try coverage(placed.glyphs, at: 0.25, in: system.glyphAtlas)
+        }
+        let plain = try sample("Ag")
+        #expect(!plain.isEmpty)
+        #expect(try sample("Ag") == plain)
+        system.setApplePipeline(.smoothed)
+        let smoothed = try sample("Ag")
+        #expect(smoothed != plain)
+        #expect(smoothed.values.reduce(0) { $0 + Int($1) } > plain.values.reduce(0) { $0 + Int($1) })
+        system.setFontSmoothing(.off)
+        #expect(try sample("Ag") == plain)
+        // Stacked accents may produce more than one native glyph per owner.
+        #expect(try sample("a\u{301}\u{308}") != sample("á"))
+    }
+
     @Test func recoversAnOwnedMaskAfterOnlyItsAtlasPageWasReused() throws {
         let atlas = GlyphAtlas(width: 48, height: 36)
         let system = TextSystem(glyphAtlas: atlas)

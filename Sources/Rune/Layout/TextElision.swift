@@ -1,6 +1,6 @@
 import Foundation
 
-/// Where truncation cut a text: it draws `content[..<head]`, `"…"`, then `content[tail...]`
+/// Truncation draws the prefix, a configurable marker and the kept suffix
 /// (`crates/rune/src/runtime/commit/text_layout.rs::Elision`).
 public struct TextElision: Sendable, Equatable, Hashable {
     public static let ellipsis = "…"
@@ -10,13 +10,27 @@ public struct TextElision: Sendable, Equatable, Hashable {
     /// UTF-8 byte offset in original text where the kept suffix begins.
     public var tail: Int
 
-    public init(head: Int, tail: Int) {
+    /// The inserted text, including an explicitly empty marker.
+    public let marker: String
+
+    public init(head: Int, tail: Int, ellipsis: String = Self.ellipsis) {
         self.head = max(0, head)
         self.tail = max(self.head, tail)
+        self.marker = ellipsis
     }
 
-    /// Drawn UTF-8 byte index immediately past the inserted `"…"`.
-    public var afterEllipsis: Int { head + Self.ellipsis.utf8.count }
+    public static func == (a: Self, b: Self) -> Bool {
+        a.head == b.head && a.tail == b.tail && a.marker.utf8.elementsEqual(b.marker.utf8)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(head)
+        hasher.combine(tail)
+        hasher.combine(TextUTF8Key(marker))
+    }
+
+    /// Drawn UTF-8 byte index immediately after the marker.
+    public var afterEllipsis: Int { head + marker.utf8.count }
 
     /// Content byte offset corresponding to drawn byte `drawnIndex`.
     public func contentOffset(forDrawn drawnIndex: Int) -> Int {
@@ -71,7 +85,12 @@ public struct TextElision: Sendable, Equatable, Hashable {
         let t = max(h, min(tail, len))
         let hIdx = utf8.index(utf8.startIndex, offsetBy: h)
         let tIdx = utf8.index(utf8.startIndex, offsetBy: t)
-        return String(content[..<hIdx]) + Self.ellipsis + String(content[tIdx...])
+        var result = String()
+        result.reserveCapacity(h + marker.utf8.count + len - t)
+        result.append(contentsOf: content[..<hIdx])
+        result.append(marker)
+        result.append(contentsOf: content[tIdx...])
+        return result
     }
 
     /// Maps contiguous `TextSpan` segments onto `drawn` (keeping only visible spans, dropping empty ones).
@@ -161,9 +180,13 @@ public struct TextElision: Sendable, Equatable, Hashable {
     /// Returns grapheme-cluster UTF-8 byte boundary offsets in `slice` relative to `baseOffset`
     /// (`[baseOffset, ..., baseOffset + slice.utf8.count]`).
     internal static func graphemeByteBounds<S: StringProtocol>(in slice: S, baseOffset: Int = 0) -> [Int] {
+        // Every ASCII byte except a CR followed by LF starts a grapheme.
+        if slice.utf8.allSatisfy({ $0 < 128 && $0 != 13 }) {
+            return Array(baseOffset...(baseOffset + slice.utf8.count))
+        }
         var bounds: [Int] = []
         var pos = baseOffset
-        bounds.reserveCapacity(slice.count + 1)
+        bounds.reserveCapacity(min(slice.utf8.count + 1, 4096))
         bounds.append(pos)
         for ch in slice {
             pos += ch.utf8.count
@@ -176,6 +199,6 @@ public struct TextElision: Sendable, Equatable, Hashable {
         let utf8 = content.utf8
         let s = utf8.index(utf8.startIndex, offsetBy: byteRange.lowerBound)
         let e = utf8.index(utf8.startIndex, offsetBy: byteRange.upperBound)
-        return content[s..<e].unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+        return content[s..<e].unicodeScalars.allSatisfy { $0.properties.isWhitespace }
     }
 }

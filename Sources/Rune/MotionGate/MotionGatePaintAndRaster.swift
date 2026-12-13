@@ -17,6 +17,9 @@ public struct MotionIntent: OptionSet, Sendable, Hashable {
         self.rawValue = rawValue
     }
 
+    public func bits() -> UInt16 { rawValue }
+    public static func fromBits(_ bits: UInt16) -> Self { Self(rawValue: bits) }
+
     public static let none = MotionIntent([])
     public static let overshoot = MotionIntent(rawValue: 1 << 0)
     public static let recoil = MotionIntent(rawValue: 1 << 1)
@@ -46,10 +49,11 @@ public enum CommitWhy {
     public static let virtual: UInt16 = 128
     public static let route: UInt16 = 256
     public static let instant: UInt16 = 512
+    public static let retained: UInt16 = 1024
 
     public static let namesList: [String] = [
         "poll", "input", "layout", "read", "dirty",
-        "relayout", "settle", "virtual", "route", "instant"
+        "relayout", "settle", "virtual", "route", "instant", "retained"
     ]
 
     public static func names(_ bits: UInt16) -> [String] {
@@ -108,6 +112,10 @@ public struct MotionGatePaint: Sendable, Equatable {
     public var instant: Bool
     public var atOnce: UInt16
     public var pointer: SIMD2<Float>
+    /// Unrounded and painted edge coordinates in device pixels (left, top, right, bottom).
+    public var exactPx: SIMD4<Float>?
+    public var boxPx: SIMD4<Float>?
+    public var glyphPx: MotionGateGlyphProbe?
 
     public init(
         colors: [Color] = Array(repeating: .transparent, count: MotionGatePaint.colorCount),
@@ -120,7 +128,10 @@ public struct MotionGatePaint: Sendable, Equatable {
         intent: UInt16 = 0,
         instant: Bool = false,
         atOnce: UInt16 = 0,
-        pointer: SIMD2<Float> = .zero
+        pointer: SIMD2<Float> = .zero,
+        exactPx: SIMD4<Float>? = nil,
+        boxPx: SIMD4<Float>? = nil,
+        glyphPx: MotionGateGlyphProbe? = nil
     ) {
         self.colors = colors.count == Self.colorCount ? colors : Array((colors + Array(repeating: .transparent, count: Self.colorCount)).prefix(Self.colorCount))
         let normSizes = sizes.count == Self.sizeCount ? sizes : Array((sizes + Array(repeating: 0, count: Self.sizeCount)).prefix(Self.sizeCount))
@@ -141,6 +152,9 @@ public struct MotionGatePaint: Sendable, Equatable {
         self.instant = instant
         self.atOnce = atOnce
         self.pointer = pointer
+        self.exactPx = exactPx
+        self.boxPx = boxPx
+        self.glyphPx = glyphPx
     }
 
     public static func == (lhs: MotionGatePaint, rhs: MotionGatePaint) -> Bool {
@@ -155,7 +169,10 @@ public struct MotionGatePaint: Sendable, Equatable {
         lhs.intent == rhs.intent &&
         lhs.instant == rhs.instant &&
         lhs.atOnce == rhs.atOnce &&
-        lhs.pointer == rhs.pointer
+        lhs.pointer == rhs.pointer &&
+        lhs.exactPx == rhs.exactPx &&
+        lhs.boxPx == rhs.boxPx &&
+        lhs.glyphPx == rhs.glyphPx
     }
 
     public func isAtOnce(_ channelIndex: Int) -> Bool {

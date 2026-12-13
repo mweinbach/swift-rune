@@ -4,12 +4,18 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 #include "../CRuneGPUSelection/include/RuneGPUSelection.h"
 
 namespace RuneAdapterPicker {
 using Microsoft::WRL::ComPtr;
+
+inline std::atomic<unsigned> &appPowerPreference() {
+    static std::atomic<unsigned> preference{0};
+    return preference;
+}
 
 inline std::string lowerUTF8(std::wstring value) {
     if (value.empty()) return {};
@@ -96,7 +102,11 @@ inline HRESULT choose(IDXGIFactory1 *factory, const LUID *required, bool present
     if (choices.empty()) return DXGI_ERROR_NOT_FOUND;
     std::vector<RuneGPUAdapter> infos;
     for (const auto &c : choices) infos.push_back({c.name.c_str(), "", c.desc.VendorId, c.desc.DeviceId, RuneGPUOther, true, false});
-    bool power = environment(L"WGPU_POWER_PREF", value) && (value == "high" || value == "low" || value == "none");
+    const bool envPower = environment(L"WGPU_POWER_PREF", value) &&
+                          (value == "high" || value == "low" || value == "none");
+    const auto appPower = appPowerPreference().load(std::memory_order_acquire);
+    if (!envPower && appPower) value = appPower == 2 ? "high" : "low";
+    const bool power = envPower || appPower;
     if (!power) {
         // The current WGL DC already belongs to a window. Preserve the actual
         // monitor's adapter for a secondary display when the driver omitted its LUID.
@@ -130,7 +140,11 @@ inline HRESULT choose(IDXGIFactory1 *factory, const LUID *required, bool present
             if (FAILED(modern->EnumAdapterByGpuPreference(i, preference, IID_PPV_ARGS(&a)))) break;
             DXGI_ADAPTER_DESC1 desc{};
             if (SUCCEEDED(a->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-                selected = a; reason = power ? "WGPU_POWER_PREF" : "lowest power"; return S_OK;
+                selected = a;
+                reason = envPower ? "WGPU_POWER_PREF" :
+                    appPower == 2 ? "app power preference (HighPerformance)" :
+                    appPower == 1 ? "app power preference (LowPower)" : "lowest power";
+                return S_OK;
             }
         }
     }

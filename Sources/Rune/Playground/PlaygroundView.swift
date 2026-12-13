@@ -2,7 +2,7 @@ import Foundation
 import RuneMotion
 import RuneRef
 
-internal struct PlaygroundSizePopupTarget: Sendable {}
+internal struct PlaygroundChromePopupTarget: Sendable {}
 
 internal enum PlaygroundViewTokens {
     static func selectedFill(_ t: ThemeTokens, dark: Bool) -> Color {
@@ -17,14 +17,6 @@ internal enum PlaygroundViewTokens {
         accent.alpha(0.2)
     }
 
-    static var popupMenuSupported: Bool {
-        #if os(macOS)
-        return true
-        #else
-        return false
-        #endif
-    }
-
     static func keycapsString(_ chord: Chord) -> String {
         #if os(macOS)
         return chord.keycaps(on: .mac).joined()
@@ -35,7 +27,8 @@ internal enum PlaygroundViewTokens {
 
     static func triggerCap(_ key: Character) -> String {
         if key == " " { return "Space" }
-        return String(key).uppercased()
+        guard let byte = key.asciiValue, (97...122).contains(byte) else { return String(key) }
+        return String(Unicode.Scalar(byte - 32))
     }
 
     static func formatDimension(_ value: Float) -> String {
@@ -44,6 +37,19 @@ internal enum PlaygroundViewTokens {
         }
         return String(value)
     }
+
+    static let pause = SVGIcon(
+        viewBox: 16,
+        body: #"<path d="M5.75 3.75V12.25M10.25 3.75V12.25" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/>"#
+    )
+    static let play = SVGIcon(
+        viewBox: 16,
+        body: #"<path d="M5.25 3.75L12 8L5.25 12.25Z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/>"#
+    )
+    static let step = SVGIcon(
+        viewBox: 16,
+        body: #"<path d="M4 4L9.25 8L4 12Z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/><path d="M12 4V12" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/>"#
+    )
 
     static let chevronLeft = SVGIcon(
         viewBox: 16.0,
@@ -107,6 +113,7 @@ extension PlaygroundLive {
 
         let (sidebarW, sideW) = widths(viewportW: viewport.x)
         let stageW = max(0.0, viewport.x - sidebarW - sideW - 2.0)
+        cx.timeScale(time.storyScale)
         var stageEl = buildStage(
             appState: appState,
             appView: appView,
@@ -124,6 +131,8 @@ extension PlaygroundLive {
             )
         }
         let sideEl = buildSide(appState: appState, cx: &cx, t: t, dark: dark, sideW: sideW, height: viewport.y)
+        time.setStoryScale(cx.envState.timeScale)
+        cx.timeScale(time.composedScale)
         return row()
             .key("playground")
             .w(viewport.x)
@@ -161,7 +170,7 @@ extension PlaygroundLive {
             .child(text("Playground").font(Tok.Typography.label).color(t.textSecondary))
             .role(.button)
             .label("Open the playground")
-            .onClick { _, tx in
+            .onPress { _, tx in
                 tx.openPlayground()
             }
 
@@ -183,6 +192,8 @@ extension PlaygroundLive {
 
     // MARK: - Sidebar (`playground/list.rs`)
 
+    // List and stage toolbar buttons are reached by their column commands. The
+    // filter is the first Tab stop, followed by the stage and side controls.
     private func buildSidebar(
         t: ThemeTokens,
         dark: Bool,
@@ -203,9 +214,9 @@ extension PlaygroundLive {
             .press(t.press)
             .child(icon(PlaygroundViewTokens.chevronLeft, size: 16.0).color(t.textSecondary))
             .child(text("Back").font(Tok.Typography.label).color(t.text))
-            .role(.button)
+            .role(.button).tabIndex(-1)
             .label("Back to the app")
-            .onClick { _, tx in
+            .onPress { _, tx in
                 tx.closePlayground()
             }
 
@@ -220,12 +231,15 @@ extension PlaygroundLive {
         let onFill = (region == .list) ? PlaygroundViewTokens.focusedFill(accent) : PlaygroundViewTokens.selectedFill(t, dark: dark)
 
         var listContent: El<State> = col().key("playground-rows").wFull()
-        let currentRows = rows()
+        let (currentRows, counts) = rowsWithCounts()
         for (idx, entry) in currentRows.enumerated() {
             switch entry {
             case .header(let group, let first, let depth):
                 listContent = listContent.child(
-                    buildHeaderRow(t: t, onFill: onFill, group: group, first: first, depth: depth, isTopRow: idx == 0)
+                    buildHeaderRow(
+                        t: t, onFill: onFill, group: group, count: counts[group] ?? 0,
+                        first: first, depth: depth, isTopRow: idx == 0
+                    )
                 )
             case .story(let storyIdx, let depth):
                 listContent = listContent.child(
@@ -268,6 +282,7 @@ extension PlaygroundLive {
             .focusable(true)
             .clip(true)
             .font(Tok.Typography.label)
+            .singleLine()
             .noWrap()
             .color(t.text)
             .caret(t.text, selection: t.text.alpha(0.2))
@@ -295,7 +310,7 @@ extension PlaygroundLive {
                     .centerY()
                     .rounded(Tok.Radius.md)
                     .bg(t.card)
-                    .border(1.0, t.cardBorder)
+                    .outline(width: 1, offset: 0, color: t.cardBorder)
                     .child(field)
             )
     }
@@ -323,9 +338,9 @@ extension PlaygroundLive {
             .bg(on ? onFill : .transparent)
             .hover(on ? onFill : t.hover)
             .child(titleEl)
-            .role(.button)
+            .role(.button).tabIndex(-1)
             .label(storyName)
-            .onClick { [weak self] _, tx in
+            .onPress { [weak self] _, tx in
                 self?.enqueue(.select(i))
                 tx.commit()
             }
@@ -347,6 +362,7 @@ extension PlaygroundLive {
         t: ThemeTokens,
         onFill: Color,
         group: String,
+        count: Int,
         first: Int,
         depth: Int,
         isTopRow: Bool
@@ -361,7 +377,7 @@ extension PlaygroundLive {
         }()
         let ink = (on || depth == 0) ? t.text : t.textSecondary
         let headerKey = PlaygroundTreeRow.headerKey(first: first, depth: depth)
-        let countKey = headerKey.replacingOccurrences(of: "group", with: "count")
+        let countKey = PlaygroundTreeRow.countKey(first: first, depth: depth)
 
         let r: El<State> = row()
             .key(headerKey)
@@ -389,15 +405,15 @@ extension PlaygroundLive {
             .child(text(displayName).font(Tok.Typography.section).ellipsis().color(ink))
             .child(spacer())
             .child(
-                text(String(countIn(group)))
+                text(String(count))
                     .key(countKey)
                     .font(Tok.Typography.label)
                     .color(PlaygroundViewTokens.tertiary(t))
                     .ml(6.0)
             )
-            .role(.button)
+            .role(.button).tabIndex(-1)
             .label(folded ? "Show \(displayName)" : "Hide \(displayName)")
-            .onClick { [weak self] _, tx in
+            .onPress { [weak self] _, tx in
                 self?.enqueue([.header(group), .fold(group, nil)])
                 tx.commit()
             }
@@ -430,10 +446,10 @@ extension PlaygroundLive {
             .hover(on ? PlaygroundViewTokens.selectedFill(t, dark: dark) : t.hover)
             .press(t.press)
             .child(icon(glyph, size: 16.0).color(on ? t.text : t.textSecondary))
-            .role(.button)
+            .role(.button).tabIndex(-1)
             .label(label)
             .help(label)
-            .onClick { [weak self] _, tx in
+            .onPress { [weak self] _, tx in
                 self?.enqueue(request)
                 tx.commit()
             }
@@ -465,6 +481,9 @@ extension PlaygroundLive {
 
         var footer: El<State> = row()
             .key("playground-stage-controls")
+            // Inserting Step shifts Pause into a new slot while the story
+            // clock is frozen. Its hit area must move on this commit.
+            .instantChanges()
             .w(sidebarW)
             .h(PlaygroundConst.header)
             .px(8.0)
@@ -473,10 +492,54 @@ extension PlaygroundLive {
         if !sizes.isEmpty {
             footer = footer.child(buildSizeMenu(t: t))
         }
+        let paused = time.paused
+        footer = footer.child(spacer()).child(playgroundIconButton(
+            t: t, key: "playground-time-pause", glyph: paused ? PlaygroundViewTokens.play : PlaygroundViewTokens.pause,
+            label: paused ? "Resume animations" : "Pause animations", on: paused, dark: windowDark,
+            request: .paused(!paused)
+        ))
+        if paused {
+            footer = footer.child(playgroundIconButton(
+                t: t, key: "playground-time-step", glyph: PlaygroundViewTokens.step, label: "Step one frame (.)",
+                on: false, dark: windowDark, request: .stepFrame
+            ))
+        }
         return footer
-            .child(spacer())
+            .child(buildSpeedMenu(t: t, dark: windowDark))
             .child(reduceBtn)
             .child(themeBtn)
+    }
+
+    private func buildSpeedMenu(t: ThemeTokens, dark: Bool) -> El<State> {
+        let index = time.scale
+        let label = time.label
+        let selected = PlaygroundViewTokens.selectedFill(t, dark: dark)
+        let choices = PlaygroundStageTime.presets.enumerated().map { (String($0.offset), $0.element.title) }
+        return row().key("playground-time-scale").minW(PlaygroundConst.control).h(PlaygroundConst.control)
+            .px(5).center().rounded(Tok.Radius.sm)
+            .bg(index == 0 ? .transparent : selected)
+            .hover(index == 0 ? t.hover : selected).press(t.press)
+            .child(text(label).key("playground-time-scale-label").font(Tok.Typography.label)
+                .color(index == 0 ? t.textSecondary : t.text))
+            .role(.button).tabIndex(-1).label("Animation speed").help("Animation speed (\(label))")
+            .onPress { [weak self] _, tx in
+                guard let self else { return }
+                if !popupMenuSupported() {
+                    self.enqueue(.timeScale((index + 1) % choices.count))
+                    tx.commit()
+                    return
+                }
+                var menu = PopupMenu.picker(choices, selected: String(index))
+                if !self.time.isDefault {
+                    menu = menu.separator().item(.init(id: "reset", title: "Reset to 1×"))
+                }
+                tx.popupMenu(menu, at: "playground-time-scale") { (_: inout PlaygroundChromePopupTarget, picked: String?, tx: inout Tx) in
+                    guard let picked else { return }
+                    if picked == "reset" { self.enqueue(.resetTime) }
+                    else if let index = Int(picked) { self.enqueue(.timeScale(index)) }
+                    tx.commit()
+                }
+            }
     }
 
     private func buildSizeMenu(t: ThemeTokens) -> El<State> {
@@ -492,6 +555,7 @@ extension PlaygroundLive {
 
         return row()
             .key("playground-size")
+            .shrink()
             .h(PlaygroundConst.control)
             .pl(8.0)
             .pr(4.0)
@@ -500,19 +564,19 @@ extension PlaygroundLive {
             .rounded(Tok.Radius.sm)
             .hover(t.hover)
             .press(t.press)
-            .child(text(currentName).font(Tok.Typography.label).color(t.text))
+            .child(text(currentName).font(Tok.Typography.label).color(t.text).ellipsis().shrink())
             .child(icon(PlaygroundViewTokens.chevronDown, size: 16.0).color(t.textSecondary))
-            .role(.button)
+            .role(.button).tabIndex(-1)
             .label("Stage size")
-            .onClick { [weak self] _, tx in
+            .onPress { [weak self] _, tx in
                 guard let self else { return }
-                if !PlaygroundViewTokens.popupMenuSupported {
+                if !popupMenuSupported() {
                     self.enqueue(.size((curIndex + 1) % totalCount))
                     tx.commit()
                     return
                 }
                 let menu = PopupMenu.picker(options, selected: String(curIndex))
-                tx.popupMenu(menu, at: "playground-size") { (_: inout PlaygroundSizePopupTarget, picked: String?, pickTx: inout Tx) in
+                tx.popupMenu(menu, at: "playground-size") { (_: inout PlaygroundChromePopupTarget, picked: String?, pickTx: inout Tx) in
                     if let picked, let idx = Int(picked) {
                         self.enqueue(.size(idx))
                         pickTx.commit()
@@ -594,7 +658,7 @@ extension PlaygroundLive {
                 .gap(2.0)
                 .rounded(Tok.Radius.lg)
                 .bg(t.card)
-                .border(1.0, t.cardBorder)
+                .outline(width: 1, offset: 0, color: t.cardBorder)
             for (n, vName) in variantList.prefix(9).enumerated() {
                 let on = (n == at)
                 let vRow: El<State> = row()
@@ -613,7 +677,7 @@ extension PlaygroundLive {
                     .child(text(vName).font(Tok.Typography.body).ellipsis().color(on ? t.text : t.textSecondary))
                     .role(.button)
                     .label(vName)
-                    .onClick { [weak self] _, tx in
+                    .onPress { [weak self] _, tx in
                         self?.enqueue(.variant(n))
                         tx.commit()
                     }
@@ -631,9 +695,9 @@ extension PlaygroundLive {
                 .gap(2.0)
                 .rounded(Tok.Radius.lg)
                 .bg(t.card)
-                .border(1.0, t.cardBorder)
+                .outline(width: 1, offset: 0, color: t.cardBorder)
             for (k, label) in triggerList {
-                let lower = Character(k.lowercased())
+                let lower = playgroundLetter(k)
                 let req: PlaygroundRequest = (lower == "r") ? .replay : .trigger(lower)
                 let tRow: El<State> = row()
                     .key("playground-trigger-\(k)")
@@ -650,7 +714,7 @@ extension PlaygroundLive {
                     .child(text(label).font(Tok.Typography.body).ellipsis().color(t.text))
                     .role(.button)
                     .label(label)
-                    .onClick { [weak self] _, tx in
+                    .onPress { [weak self] _, tx in
                         self?.enqueue(req)
                         tx.commit()
                     }
@@ -894,7 +958,7 @@ extension PlaygroundLive {
             if isOverlay {
                 presentedStage = stage.dashedBorder(1.0, t.textSecondary.alpha(0.35), dash: 4.0, gap: 3.0)
             } else if frame != nil || preset != nil {
-                presentedStage = stage.border(1.0, inner.separator)
+                presentedStage = stage.outline(width: 1, offset: 0, color: inner.separator)
             }
         }
 
@@ -1330,6 +1394,7 @@ extension PlaygroundLive {
                     }
                 )
                 let field = textInput(key: "pg-knob-\(id)-field", access)
+                    .label(label)
                     .wFull()
                     .h(24)
                     .px(6)

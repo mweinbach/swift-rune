@@ -62,30 +62,33 @@ public enum WebDrop {
     }
 }
 
-/// One decoded `file_drag_over` / `file_drag_leave` / `file_drop` page event.
+/// Decoded DOM drop or drag event. Text is available only for a confirmed drop.
 public struct WebDropEvent: Sendable, Equatable {
-    public enum Kind: String, Sendable { case over = "file_drag_over", leave = "file_drag_leave", drop = "file_drop" }
+    public enum Kind: String, Sendable {
+        case over = "file_drag_over", leave = "file_drag_leave", drop = "file_drop"
+        case textOver = "text_drag_over", textDrop = "text_drop"
+    }
     public var kind: Kind
     /// Canvas-local CSS point (`nil` when the browser gave no finite client coordinates).
     public var point: Vec2?
     public var mods: Mods
     public var allowed: DragOperations
     public var files: [WebFileDescriptor]
+    public var text: String?
 
     public init(kind: Kind, point: Vec2? = nil, mods: Mods = .none, allowed: DragOperations = [.copy, .move, .link],
-                files: [WebFileDescriptor] = []) {
+                files: [WebFileDescriptor] = [], text: String? = nil) {
         self.kind = kind
         self.point = point
         self.mods = mods
         self.allowed = allowed
         self.files = files
+        self.text = text
     }
 }
 
-/// Runtime entry points the drop bridge drives. The default implementation uses the runtime's
-/// URL-based file drag API for hover/leave (an opaque, name-less drag while the browser hides
-/// names) and leaves the drop unclaimed until handle-based `El.onDropFileHandles` routing is
-/// available, so the page's focused-field paste fallback still runs.
+/// Custom destination for browser file transfers. Plain text uses the runtime's
+/// hit-tested text handlers, independent of the files exposed by the page.
 @MainActor
 public protocol WebDropRouting: AnyObject {
     /// A file drag moved over the canvas. Returns whether hover state changed.
@@ -103,21 +106,55 @@ extension WebAppHost {
     /// (`Running::handle_file_drop`). Returns whether a frame should follow.
     @discardableResult
     public func handleFileDrop(_ event: WebDropEvent, at now: Double) -> Bool {
+        let point = event.point.map { point in
+            let view = runtime.inputPoint(fromWindow: point)
+            return Vec2(view.x, view.y + runtime.pageWindow.start)
+        }
         let routing: any WebDropRouting = dropRouting ?? WebRuntimeDropRouting(runtime)
         switch event.kind {
         case .over:
-            let changed = routing.webDragOver(at: event.point, mods: event.mods, allowed: event.allowed, now: now)
+            let changed = routing.webDragOver(at: point, mods: event.mods, allowed: event.allowed, now: now)
+            if changed && dropRouting == nil { commitDropFrame(at: now) }
             dropState = WebDrop.stateCode(effect: WebDrop.formatDropEffect(routing.webDropOperation), claimed: false)
+            return changed
+        case .textOver:
+            runtime.dispatchModifiers(event.mods, at: now)
+            let changed = runtime.dragText(at: point, mods: event.mods, allowed: event.allowed, at: now)
+            if changed { commitDropFrame(at: now) }
+            let effect = WebDrop.formatDropEffect(runtime.dropFeedback?.resolvedOperation(event.mods))
+            dropState = WebDrop.stateCode(effect: effect, claimed: false)
             return changed
         case .leave:
             guard runtime.webFileDragActive else { return false }
-            routing.webDragLeave(now: now)
+            if runtime.draggingText { runtime.dragFilesLeave(at: now) }
+            else { routing.webDragLeave(now: now) }
+            commitDropFrame(at: now)
             dropState = 0
             return true
         case .drop:
             let handles = WebDrop.claimHandles(event.files)
-            let claimed = routing.webDrop(handles, at: event.point, mods: event.mods, allowed: event.allowed, now: now)
+            let claimed: Bool
+            if let dropRouting {
+                claimed = dropRouting.webDrop(handles, at: point, mods: event.mods, allowed: event.allowed, now: now)
+            } else {
+                runtime.dropFileHandles(handles, at: point, mods: event.mods, allowed: event.allowed, at: now)
+                commitDropFrame(at: now)
+                claimed = runtime.takeLastDropClaimed()
+            }
             dropState = WebDrop.stateCode(effect: "none", claimed: claimed)
+            return true
+        case .textDrop:
+            guard let text = event.text, !text.isEmpty else {
+                if runtime.webFileDragActive {
+                    runtime.dragFilesLeave(at: now)
+                    commitDropFrame(at: now)
+                }
+                dropState = 0
+                return false
+            }
+            runtime.dropText(text, at: point, mods: event.mods, allowed: event.allowed, at: now)
+            commitDropFrame(at: now)
+            dropState = WebDrop.stateCode(effect: "none", claimed: runtime.takeLastDropClaimed())
             return true
         }
     }
@@ -133,12 +170,8 @@ final class WebRuntimeDropRouting<State>: WebDropRouting {
         // `handle_file_drag_over`: an in-progress drag follows the pointer; otherwise the
         // browser's opaque handle drag enters (`drag_file_handles_with`).
         runtime.dispatchModifiers(mods, at: now)
-        if runtime.draggingFiles() {
-            guard let point else { return false }
-            return runtime.dragFilesTo(point, mods: mods, allowed: allowed, at: now)
-        }
-        runtime.dragFileHandles(at: point, mods: mods, allowed: allowed, at: now)
-        return true
+        return runtime.dragPayload(.opaqueHandles, at: point,
+                                   meta: FileDragMeta(mods: mods, allowed: allowed), at: now)
     }
 
     func webDragLeave(now: Double) {
@@ -157,10 +190,6 @@ final class WebRuntimeDropRouting<State>: WebDropRouting {
 }
 
 extension Runtime {
-    /// Whether a file drag is over the window, paths or the browser's opaque handles
-    /// (upstream `dragging_files` = `file_drag.over.is_some()`): `draggingFiles()` only sees path
-    /// drags, so a handle drag's `dragleave` would otherwise be dropped.
-    var webFileDragActive: Bool {
-        draggingFiles() || fileDragSession.overId != nil
-    }
+    /// A drag still waiting for a rebuild also needs a matching leave event.
+    var webFileDragActive: Bool { draggingFiles() || fileStepsHeld }
 }

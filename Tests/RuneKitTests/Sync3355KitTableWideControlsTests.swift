@@ -353,13 +353,8 @@ struct Sync3355KitTableWideControlsTests {
         _ = rt.frame(at: clock.next())
         let clip = rt.clipboard
         #expect(clip.text.contains("\t"), "cells in a row join with tab: \(clip.text)")
-        // Upstream also asserts `<table>`/`<td>` HTML for `gridcell` cells; that needs the core
-        // `copy_html.rs` change from `21eaf61c6` (`gridcell`/`grid` roles) in Sources/Rune, which
-        // this kit-only port does not touch.
-        withKnownIssue("Rune core copy-HTML does not yet treat gridcell/grid as table cells (upstream copy_html.rs, 21eaf61c6)", isIntermittent: true) {
-            let html = try #require(clip.html, "HTML clipboard populated")
-            #expect(html.contains("<table>") && html.contains("<td>"), "HTML uses table/td for gridcell: \(html)")
-        }
+        let html = try #require(clip.html, "HTML clipboard populated")
+        #expect(html.contains("<table>") && html.contains("<td>"), "HTML uses table/td for gridcell: \(html)")
     }
 
     @Test("TableCol.label sets the accessible name in the element tree and the accessibility tree")

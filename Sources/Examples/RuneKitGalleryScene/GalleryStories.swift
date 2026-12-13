@@ -4,7 +4,7 @@ import Rune
 import RuneKit
 
 func galleryCaption(_ k: Kit, _ label: String) -> El<GalleryState> {
-    text(label).font(TextStyle(size: 12, weight: 440, lineHeight: 24)).color(k.c.textMuted)
+    text(label).font(TextStyle(size: 12, weight: 440, lineHeight: 24)).color(k.c.textWeak)
 }
 
 func galleryBodyText(_ k: Kit, _ s: String) -> El<GalleryState> {
@@ -138,20 +138,24 @@ func motionFocusModal(_ s: GalleryState, _ k: Kit, _ overlays: inout [El<Gallery
     }
     return col().gap(16)
         .child(k.button(key: "opener", "Open dialog", variant: .neutral) { st, _ in st.toggleOpen("motion-dialog") })
-        .child(k.switchControl(key: "switch", isOn: s.is("switch"), label: "Sync") { st, _ in st.flip("switch") })
-        .child(k.checkbox(key: "check", checked: s.is("check"), label: "Remember") { st, _ in st.flip("check") })
         .child(
-            k.segmentedControl(
-                key: "focus-seg",
-                options: [(id: "First", label: "First"), (id: "Second", label: "Second")],
-                selected: s.is("second") ? "Second" : "First"
-            ) { st, picked in
-                if picked == "Second" {
-                    st.on.insert("second")
-                } else {
-                    st.on.remove("second")
+            Switch<GalleryState>(checked: s.is("switch"))
+                .label("Sync")
+                .onToggle { $0.flip("switch") }
+                .build(k, key: "switch")
+        )
+        .child(
+            Checkbox<GalleryState>(checked: s.is("check"))
+                .label("Remember")
+                .onToggle { $0.flip("check") }
+                .build(k, key: "check")
+        )
+        .child(
+            SegmentedControl<GalleryState>(labels: ["First", "Second"], selected: s.is("second") ? 1 : 0)
+                .onPick { state, index, _ in
+                    if state.is("second") != (index == 1) { state.flip("second") }
                 }
-            }
+                .build(k, key: "focus-seg").traceByPosition()
         )
 }
 
@@ -159,7 +163,8 @@ func motionStaggerList(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>])
     let labels = ["Inbox", "Drafts", "Sent", "Archive", "Trash"]
     var listCol: El<GalleryState> = col().key("rows").gap(4)
     if s.is("rows") {
-        for label in labels {
+        let stagger = Stagger(gap: 0.05)
+        for (index, label) in labels.enumerated() {
             let r: El<GalleryState> = row()
                 .key(label)
                 .w(240)
@@ -168,7 +173,8 @@ func motionStaggerList(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>])
                 .itemsCenter()
                 .bg(k.c.surfaceBase)
                 .rounded(k.radius.md)
-                .transition(Transition.push(from: .bottom).combined(with: .opacity))
+                .transition(Transition.offset(y: 12).combined(with: .opacity))
+                .enterDelay(stagger, index: index, count: labels.count)
                 .child(text(label).font(k.ty.ui).color(k.c.textBase))
             listCol = listCol.child(r)
         }
@@ -179,51 +185,39 @@ func motionStaggerList(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>])
 }
 
 func popupListComposer(_ s: GalleryState, _ k: Kit, _ overlays: inout [El<GalleryState>]) -> El<GalleryState> {
-    let entries: [PopupListItem] = [
-        PopupListItem(id: "review", label: "/review", description: "Review branch changes", shortcut: "⏎"),
-        PopupListItem(id: "compact", label: "/compact", description: "Summarize the conversation", shortcut: "⌘K"),
-        PopupListItem(id: "search", label: "/search", description: "Search workspace files", shortcut: "⌘P"),
-        PopupListItem(id: "share", label: "/share", description: "Create a read-only link", shortcut: nil, disabled: true),
+    let commands: [(String, String, String, SVGIcon, String, Bool)] = [
+        ("review", "/review", "Review branch changes", KitIcons.sparkle, "⏎", false),
+        ("compact", "/compact", "Summarize the conversation", KitIcons.fileText, "⌘K", false),
+        ("search", "/search", "Search workspace files", k.glyph.search, "⌘P", false),
+        ("share", "/share", "Create a read-only link", k.glyph.lock, "", true),
     ]
-    let raw = s.edits[7].text
-    let q = (raw.hasPrefix("/") ? String(raw.dropFirst()) : raw).lowercased()
-    let filtered = entries.filter { item in
-        q.isEmpty || item.label.lowercased().contains(q) || (item.description?.lowercased().contains(q) ?? false)
+    let query = s.edits[7].text.drop(while: { $0 == "/" }).lowercased()
+    var items: [PopupItem<GalleryState>] = []
+    for (id, label, detail, glyph, hint, disabled) in commands {
+        guard query.isEmpty || label.lowercased().contains(query) || detail.lowercased().contains(query) else { continue }
+        var item = PopupItem<GalleryState>(id, label).description(detail)
+            .leading(icon(glyph, size: 14).color(k.c.iconMuted)).disabled(disabled)
+        if !hint.isEmpty { item = item.trailing(text(hint).font(k.ty.smallMedium).color(k.c.textFaint)) }
+        items.append(item)
     }
-    let active = min(Int(s.picked("popup-list", "0")) ?? 0, max(0, filtered.count - 1))
-
-    if s.isOpen("popup-list") {
-        overlays.append(
-            el()
-                .absolute(x: 24, y: 66)
-                .z(60)
-                .child(
-                    k.popupList(
-                        key: "popup-list",
-                        items: filtered,
-                        activeIndex: filtered.isEmpty ? nil : active,
-                        emptyText: "No commands",
-                        width: 320,
-                        maxHeight: 240
-                    ) { st, chosen in
-                        st.edits[7] = TextEdit("/\(chosen.id) ")
-                        st.open = nil
-                    }
-                )
-        )
-    }
-
-    return row().key("composer").w(320).child(
-        k.textInputField(
-            key: "composer-input",
-            \.edits[7],
-            placeholder: "Type / for commands or @ to mention…",
-            onChange: { st, _, _ in
-                st.open = "popup-list"
-                st.pick["popup-list"] = "0"
-            }
-        )
-    )
+    let active = max(0, min(Int(s.picked("popup-list", "0")) ?? 0, items.count - 1))
+    PopupList<GalleryState>("popup-list", anchor: "composer")
+        .open(s.isOpen("popup-list")).width(320).items(items).active(items.isEmpty ? nil : active)
+        .onActive { state, index in state.pick["popup-list"] = String(index) }
+        .onChoose { state, id, _ in
+            state.edits[7] = TextEdit("/\(id) ")
+            state.edits[7].focused = true
+            state.open = nil
+        }
+        .build(kit: k, layer: &overlays)
+    return TextInput<GalleryState>(key: "composer", \.edits[7])
+        .width(320).label("Command").placeholder("Type / for commands or @ to mention…")
+        .animateEditLayout()
+        .onChange { state, _, _ in
+            state.open = "popup-list"
+            state.pick["popup-list"] = "0"
+        }
+        .build(k, state: s).key("composer")
 }
 
 func textSelectableHelp(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {

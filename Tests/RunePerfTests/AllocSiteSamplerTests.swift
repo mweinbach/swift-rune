@@ -74,6 +74,35 @@ struct AllocSiteSamplerTests {
         }
     }
 
+    @Test func samplerGuardUnlocksOnThrowAndReportsOnlyLiveSites() throws {
+        let sampler = AllocSiteSampler()
+        let host = FakeHost(sampler: sampler)
+        let tracker = AllocTracker()
+        tracker.contribute("example") { "bytes 42\n" }
+        let heap = ProcessHeapStats(liveBytes: 80, peakBytes: 100)
+        func report() -> String {
+            sampler.report(heap: heap, tracker: tracker, modules: [
+                .init(base: 0xa0, size: 255, path: "example program.exe")
+            ]) { "ntheap f busy 80 blocks 1\n" }
+        }
+        let prefix = "interval 32768\ndropped 0\nheap 80 100\nmodule a0 ff example program.exe\n"
+        #expect(report() == prefix)
+        #expect(throws: CaptureError.self) {
+            try sampler.withSamplerLock {
+                #expect(sampler.isLocked)
+                throw CaptureError.failed
+            }
+        }
+        #expect(!sampler.isLocked)
+        try sampler.allocated(host: host, pointer: Self.outer, size: AllocSiteSampler.interval)
+        let sections = "section nt-heaps\nntheap f busy 80 blocks 1\nsection example\nbytes 42\n"
+        #expect(report() == prefix + "site 32768 1 32768 10 20 30\n" + sections)
+        sampler.freed(pointer: Self.outer)
+        #expect(sampler.collectLiveSites().isEmpty)
+        #expect(report() == prefix + sections)
+        withExtendedLifetime(host) {}
+    }
+
     @Test func aRequestMadeWhileSamplingPassesThroughWithoutTakingTheLock() throws {
         let sampler = AllocSiteSampler()
         let host = FakeHost(sampler: sampler)

@@ -1,198 +1,134 @@
 import Foundation
 
-/// Pure-Swift NV12/BGRA to upright opaque sRGB RGBA8 conversion for video thumbnails
-/// (`crates/rune-media/src/video/nv12.rs`).
-///
-/// Colour equations (limited/full range, BT.601/BT.709 matrix, BT.709-to-sRGB transfer) and
-/// orientation mapping match `video.wgsl` / `SurfaceRenderer.mslSource`.
+/// Converts decoded NV12, P010, packed byte and half-float pictures into upright
+/// opaque sRGB thumbnails. The orientation always maps output to coded pixels.
 public enum VideoNV12Converter {
-    private static let lutSteps: Int = 4096
-
-    /// Precomputed 4097-entry BT.709 optical transfer -> sRGB 8-bit encoding LUT (matches `video.wgsl`,
-    /// delegating to `ByteFrame.bt709ToSRGB` per `video/nv12.rs`, `f73a2eaa6`).
-    private static let bt709ToSRGB: [UInt8] = {
-        var lut = [UInt8](repeating: 0, count: lutSteps + 1)
-        for i in 0...lutSteps {
-            let x = Float(i) / Float(lutSteps)
-            let srgb = ByteFrame.bt709ToSRGB(x)
-            lut[i] = UInt8((min(max(srgb, 0.0), 1.0) * 255.0).rounded())
-        }
-        return lut
-    }()
-
-    @inline(__always)
-    private static func linearToSRGB(_ v: Float) -> Float {
-        if v <= 0.003_130_8 {
-            return v * 12.92
-        }
-        return 1.055 * powf(v, 1.0 / 2.4) - 0.055
+    private static let lutSteps = 4096
+    private static let bt709ToSRGB: [UInt8] = (0...lutSteps).map {
+        let x = Float($0) / Float(lutSteps)
+        return quantize(ByteFrame.bt709ToSRGB(x))
     }
 
     @inline(__always)
-    private static func encodeChannel(_ v: Float, transfer: SurfaceTransfer) -> UInt8 {
-        let x = min(max(v, 0.0), 1.0)
-        switch transfer {
-        case .srgb:
-            return UInt8((x * 255.0).rounded())
-        case .bt709:
-            return bt709ToSRGB[Int((x * Float(lutSteps)).rounded())]
-        case .linear:
-            return UInt8((min(max(linearToSRGB(x), 0.0), 1.0) * 255.0).rounded())
+    private static func quantize(_ x: Float) -> UInt8 {
+        guard x > 0 else { return 0 }
+        return x >= 1 ? 255 : UInt8((x * 255).rounded())
+    }
+
+    @inline(__always)
+    private static func lookup(_ x: Float) -> UInt8 {
+        bt709ToSRGB[Int((min(1, max(0, x)) * Float(lutSteps)).rounded())]
+    }
+
+    @inline(__always)
+    private static func encode(_ rgb: SIMD3<Float>, color: SurfaceColorInfo, hdr: SIMD4<Float>) -> SIMD4<UInt8> {
+        if color.transfer == .bt709 && color.gamut == .srgb {
+            return SIMD4(lookup(rgb.x), lookup(rgb.y), lookup(rgb.z), 255)
         }
+        let result = color.convert(rgb, hdr: hdr, srgbBlend: true)
+        return SIMD4(quantize(result.x), quantize(result.y), quantize(result.z), 255)
     }
 
     @inline(__always)
     private static func sourceCoord(orient: Orient, bw: Int, bh: Int, x: Int, y: Int) -> (Int, Int) {
-        let m0 = Int(orient.m00.rounded())
-        let m1 = Int(orient.m01.rounded())
-        let m2 = Int(orient.m10.rounded())
-        let m3 = Int(orient.m11.rounded())
-        let sx: Int
-        switch (m0, m1) {
-        case (1, 0): sx = x
-        case (-1, 0): sx = bw - 1 - x
-        case (0, 1): sx = y
-        case (0, -1): sx = bw - 1 - y
-        default: sx = min(x, bw - 1)
-        }
-        let sy: Int
-        switch (m2, m3) {
-        case (1, 0): sy = x
-        case (-1, 0): sy = bh - 1 - x
-        case (0, 1): sy = y
-        case (0, -1): sy = bh - 1 - y
-        default: sy = min(y, bh - 1)
-        }
-        return (sx, sy)
+        let (column, row) = orient.swaps ? (y, x) : (x, y)
+        return (orient.m00 + orient.m01 < 0 ? bw - 1 - column : column,
+                orient.m10 + orient.m11 < 0 ? bh - 1 - row : row)
     }
 
-    /// Converts `frame` (NV12 limited/full, BGRA, or RGBA) into upright opaque sRGB RGBA8, applying `orient`
-    /// in one pass (`byte_frame_to_rgba`).
     public static func byteFrameToRGBA(
         _ frame: ByteFrame,
         orient: Orient = .up
     ) -> Result<(width: UInt32, height: UInt32, rgba: [UInt8]), NativeSurfaceError> {
-        guard frame.width > 0, frame.height > 0 else {
+        bytePlanesToRGBA(width: frame.width, height: frame.height, format: frame.format,
+                         color: frame.color, planes: frame.planes, orient: orient)
+    }
+
+    /// Thumbnail decoders may return odd apertures with rounded-up chroma sizes.
+    /// Native surface imports keep their stricter even-dimension contract.
+    public static func bytePlanesToRGBA(
+        width: UInt32, height: UInt32, format: SurfacePixelFormat, color: SurfaceColorInfo,
+        planes: [Data], orient: Orient = .up, hdrPeakNits: Float? = nil
+    ) -> Result<(width: UInt32, height: UInt32, rgba: [UInt8]), NativeSurfaceError> {
+        guard width > 0, height > 0 else {
             return .failure(.importFailed("decoded an empty frame"))
         }
-        let bw = Int(frame.width)
-        let bh = Int(frame.height)
-        let (uwU32, uhU32) = orient.upright(width: frame.width, height: frame.height)
-        let uw = Int(uwU32)
-        let uh = Int(uhU32)
-        let transfer = frame.color.transfer
-
-        switch frame.format {
-        case .nv12Video, .nv12Full:
-            guard frame.planes.count >= 2 else {
-                return .failure(.importFailed("decoded NV12 buffer is missing chroma plane"))
-            }
-            let luma = frame.planes[0]
-            let chroma = frame.planes[1]
-            let chromaW = (bw + 1) / 2
-            let chromaH = (bh + 1) / 2
-            let chromaStride = chromaW * 2
-            guard luma.count >= bw * bh, chroma.count >= chromaStride * chromaH else {
-                return .failure(.importFailed("decoded NV12 buffer is truncated"))
-            }
-            let limited = frame.format == .nv12Video
-            let (kr, kb): (Float, Float) = frame.color.matrix == .bt601 ? (0.299, 0.114) : (0.2126, 0.0722)
-            let kg = 1.0 - kr - kb
-            let rCr = 2.0 * (1.0 - kr)
-            let bCb = 2.0 * (1.0 - kb)
-
-            var out = [UInt8](repeating: 0, count: uw * uh * 4)
-            luma.withUnsafeBytes { lumaRaw in
-                chroma.withUnsafeBytes { chromaRaw in
-                    let yPtr = lumaRaw.bindMemory(to: UInt8.self)
-                    let uvPtr = chromaRaw.bindMemory(to: UInt8.self)
-                    for y in 0..<uh {
-                        let rowOff = y * uw * 4
-                        for x in 0..<uw {
-                            let (sx, sy) = sourceCoord(orient: orient, bw: bw, bh: bh, x: x, y: y)
-                            var yv = Float(yPtr[sy * bw + sx]) / 255.0
-                            let ci = (sy / 2) * chromaStride + (sx / 2) * 2
-                            var cb = Float(uvPtr[ci]) / 255.0 - 128.0 / 255.0
-                            var cr = Float(uvPtr[ci + 1]) / 255.0 - 128.0 / 255.0
-                            if limited {
-                                yv = (yv - 16.0 / 255.0) * (255.0 / 219.0)
-                                cb *= 255.0 / 224.0
-                                cr *= 255.0 / 224.0
-                            }
-                            let r = yv + rCr * cr
-                            let b = yv + bCb * cb
-                            let g = (yv - kr * r - kb * b) / kg
-                            let dst = rowOff + x * 4
-                            out[dst] = encodeChannel(r, transfer: transfer)
-                            out[dst + 1] = encodeChannel(g, transfer: transfer)
-                            out[dst + 2] = encodeChannel(b, transfer: transfer)
-                            out[dst + 3] = 255
-                        }
-                    }
-                }
-            }
-            return .success((uwU32, uhU32, out))
-
-        case .bgra:
-            guard let src = frame.planes.first, src.count >= bw * bh * 4 else {
-                return .failure(.importFailed("decoded BGRA buffer is truncated"))
-            }
-            var out = [UInt8](repeating: 0, count: uw * uh * 4)
-            src.withUnsafeBytes { srcRaw in
-                let ptr = srcRaw.bindMemory(to: UInt8.self)
-                for y in 0..<uh {
-                    let rowOff = y * uw * 4
-                    for x in 0..<uw {
-                        let (sx, sy) = sourceCoord(orient: orient, bw: bw, bh: bh, x: x, y: y)
-                        let si = (sy * bw + sx) * 4
-                        let dst = rowOff + x * 4
-                        switch transfer {
-                        case .srgb:
-                            out[dst] = ptr[si + 2]
-                            out[dst + 1] = ptr[si + 1]
-                            out[dst + 2] = ptr[si]
-                            out[dst + 3] = 255
-                        case .bt709, .linear:
-                            out[dst] = encodeChannel(Float(ptr[si + 2]) / 255.0, transfer: transfer)
-                            out[dst + 1] = encodeChannel(Float(ptr[si + 1]) / 255.0, transfer: transfer)
-                            out[dst + 2] = encodeChannel(Float(ptr[si]) / 255.0, transfer: transfer)
-                            out[dst + 3] = 255
-                        }
-                    }
-                }
-            }
-            return .success((uwU32, uhU32, out))
-
-        case .rgba:
-            guard let src = frame.planes.first, src.count >= bw * bh * 4 else {
-                return .failure(.importFailed("decoded RGBA buffer is truncated"))
-            }
-            var out = [UInt8](repeating: 0, count: uw * uh * 4)
-            src.withUnsafeBytes { srcRaw in
-                let ptr = srcRaw.bindMemory(to: UInt8.self)
-                for y in 0..<uh {
-                    let rowOff = y * uw * 4
-                    for x in 0..<uw {
-                        let (sx, sy) = sourceCoord(orient: orient, bw: bw, bh: bh, x: x, y: y)
-                        let si = (sy * bw + sx) * 4
-                        let dst = rowOff + x * 4
-                        switch transfer {
-                        case .srgb:
-                            out[dst] = ptr[si]
-                            out[dst + 1] = ptr[si + 1]
-                            out[dst + 2] = ptr[si + 2]
-                            out[dst + 3] = 255
-                        case .bt709, .linear:
-                            out[dst] = encodeChannel(Float(ptr[si]) / 255.0, transfer: transfer)
-                            out[dst + 1] = encodeChannel(Float(ptr[si + 1]) / 255.0, transfer: transfer)
-                            out[dst + 2] = encodeChannel(Float(ptr[si + 2]) / 255.0, transfer: transfer)
-                            out[dst + 3] = 255
-                        }
-                    }
-                }
-            }
-            return .success((uwU32, uhU32, out))
+        guard width <= MAX_FRAME_DIMENSION, height <= MAX_FRAME_DIMENSION else {
+            return .failure(.dimensionsOutOfRange(width: width, height: height))
         }
+        guard orient.isValid else { return .failure(.importFailed("invalid thumbnail orientation")) }
+        let bw = Int(width), bh = Int(height)
+        let (displayWidth, displayHeight) = orient.upright(width: width, height: height)
+        let uw = Int(displayWidth), uh = Int(displayHeight)
+        let planar = format.isBiplanar
+        let stride = format.rowBytesPerPixel
+        let chromaSamples = ((bw + 1) / 2) * 2
+        let primaryCount = UInt64(bw) * UInt64(bh) * UInt64(stride)
+        guard let primary = planes.first, UInt64(primary.count) >= primaryCount else {
+            return .failure(.importFailed("decoded \(format) buffer is truncated"))
+        }
+        if planar {
+            guard planes.count > 1 else {
+                return .failure(.importFailed("decoded \(format) buffer is missing chroma plane"))
+            }
+            guard planes[1].count >= chromaSamples * ((bh + 1) / 2) * stride else {
+                return .failure(.importFailed("decoded \(format) buffer is truncated"))
+            }
+        }
+        let chroma = planar ? planes[1] : Data()
+        let hdr = SurfaceHDR.uniform(transfer: color.transfer, peakNits: hdrPeakNits, headroom: 1)
+        var output = [UInt8](repeating: 0, count: uw * uh * 4)
+        output.withUnsafeMutableBytes { dst in
+            primary.withUnsafeBytes { (a: UnsafeRawBufferPointer) in
+                chroma.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+                    @inline(__always)
+                    func word(_ plane: UnsafeRawBufferPointer, _ offset: Int) -> UInt32 {
+                        UInt32(plane[offset]) | (UInt32(plane[offset + 1]) << 8)
+                    }
+                    @inline(__always)
+                    func pixel(_ sx: Int, _ sy: Int) -> SIMD4<UInt8> {
+                        let i = (sy * bw + sx) * stride
+                        let rgb: SIMD3<Float>
+                        if planar {
+                            let j = ((sy / 2) * chromaSamples + (sx / 2) * 2) * stride
+                            if stride == 2 {
+                                rgb = color.ycbcr(y: Float(word(a, i)), cb: Float(word(b, j)),
+                                                  cr: Float(word(b, j + 2)), format: format)
+                            } else {
+                                rgb = color.ycbcr(y: Float(a[i]), cb: Float(b[j]), cr: Float(b[j + 1]), format: format)
+                            }
+                        } else if format == .rgba16Float {
+                            rgb = SIMD3(unpackSurfaceF16(word(a, i)), unpackSurfaceF16(word(a, i + 2)),
+                                        unpackSurfaceF16(word(a, i + 4)))
+                        } else {
+                            let red = a[format == .bgra ? i + 2 : i]
+                            let blue = a[format == .bgra ? i : i + 2]
+                            if color.transfer == .srgb && color.gamut == .srgb {
+                                return SIMD4(red, a[i + 1], blue, 255)
+                            }
+                            rgb = SIMD3(Float(red), Float(a[i + 1]), Float(blue)) / 255
+                        }
+                        return encode(rgb, color: color, hdr: hdr)
+                    }
+                    if orient == .up {
+                        for y in 0..<bh {
+                            for x in 0..<bw {
+                                dst.storeBytes(of: pixel(x, y), toByteOffset: (y * bw + x) * 4, as: SIMD4<UInt8>.self)
+                            }
+                        }
+                    } else {
+                        for y in 0..<uh {
+                            for x in 0..<uw {
+                                let source = sourceCoord(orient: orient, bw: bw, bh: bh, x: x, y: y)
+                                dst.storeBytes(of: pixel(source.0, source.1),
+                                               toByteOffset: (y * uw + x) * 4, as: SIMD4<UInt8>.self)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .success((displayWidth, displayHeight, output))
     }
 }
 

@@ -11,6 +11,11 @@ import UIKit
 // device or simulator; the UIKit glue is gated behind `canImport(UIKit) && os(iOS)`.
 
 public enum IOSLinks {
+    static func formatOpenFailure(_ url: String, redactLogs: Bool) -> String {
+        let request = OpenUrlRequest(url: url, redactLogs: redactLogs)
+        return "rune: open_url(\(request.logURL)): UIApplication failed to open URL"
+    }
+
     /// Upper bound (UTF-8 bytes) on an incoming URL forwarded to `App.onOpenUrl`
     /// (`MAX_INCOMING_URL_LEN`; 16 KiB accommodates OAuth callbacks with long tokens while
     /// rejecting unbounded payloads).
@@ -105,8 +110,6 @@ public enum IOSLinks {
         switch object {
         case let s as String: return handleOpenURL(s, inbox: inbox)
         case let u as URL: return handleOpenURL(u.absoluteString, inbox: inbox)
-        case let s as NSString: return handleOpenURL(s as String, inbox: inbox)
-        case let u as NSURL: return u.absoluteString.map { handleOpenURL($0, inbox: inbox) } ?? false
         default: return false
         }
     }
@@ -155,6 +158,14 @@ extension IOSLinks {
         _ url: String,
         completion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) -> Result<Void, OpenUrlError> {
+        openURL(url, redactLogs: false, completion: completion)
+    }
+
+    @discardableResult
+    public static func openURL(
+        _ url: String, redactLogs: Bool,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) -> Result<Void, OpenUrlError> {
         let encoded: String
         switch prepareOutgoingURL(url) {
         case .failure(let err): return .failure(err)
@@ -164,10 +175,11 @@ extension IOSLinks {
             return .failure(.failed("UIApplication.openURL must be called on the main thread"))
         }
         guard let nsURL = buildURL(encoded) else { return .failure(.invalid) }
+        let failure = formatOpenFailure(url, redactLogs: redactLogs)
         MainActor.assumeIsolated {
             UIApplication.shared.open(nsURL, options: [:]) { success in
                 if !success {
-                    print("rune: open_url(\(encoded)): UIApplication failed to open URL")
+                    FileHandle.standardError.write(Data((failure + "\n").utf8))
                 }
                 completion?(success)
             }

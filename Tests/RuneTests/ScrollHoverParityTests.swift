@@ -49,6 +49,12 @@ struct ScrollHoverParityTests {
         let path = try #require(rt.flatNodes.first(where: { $0.key == "scroll" })?.path)
         var slack = ScrollSlack.landed(window: (200, 200))
         slack.track.h = 12
+        slack.phase = .held(grewAt: t)
+        rt.slice2State.scrollSlacks[path] = slack
+        // A stationary held gap arms a wake, but does not carry hover.
+        #expect(!rt.scrollCarries(path: path, at: t))
+        #expect(!rt.anyScrollCarries(at: t))
+        slack.phase = .closing(acc: 0)
         rt.slice2State.scrollSlacks[path] = slack
         #expect(rt.scrollCarries(path: path, at: t))
         #expect(rt.anyScrollCarries(at: t))
@@ -109,20 +115,33 @@ struct ScrollHoverParityTests {
                 "the moved pointer hovers near row \(under): \(rows)")
     }
 
-    /// `scroll_hover.rs:59` `a_wheel_scroll_still_hovers_each_row_it_brings_under_the_pointer`.
-    @Test("a wheel scroll still hovers each row it brings under the pointer")
-    func aWheelScrollStillHoversEachRowItBringsUnderThePointer() {
+    /// `scroll_hover.rs` `a_wheel_scroll_leaves_carried_row_and_holds_entry_until_settled`.
+    @Test("A wheel scroll fades the departing row and holds new entries until it settles")
+    func wheelScrollHoldsEntryUntilSettled() throws {
         var (rt, t) = Self.hovering()
-        rt.wheel(WheelEvent(dx: 0.0, dy: -40.0), at: Vec2(100.0, 110.0), now: t)
-        // Hover retargets from the frame's drawn rows and paints on the next.
+        let row = try #require(rt.flatNodes.first { $0.key == "r5" }?.nodeId)
+        let track = Runtime<Int>.hoverTrackId(row)
+        let until = t + ScrollNudge.handHold
+        rt.wheel(WheelEvent(dy: -40), at: Vec2(100, 110), now: t)
         t += Self.dt
-        _ = rt.frame(at: t)
-        t += Self.dt
-        _ = rt.frame(at: t)
-        let offset = Self.offset(rt)
-        #expect(offset > 0.0)
-        let under = "a\(Int((offset + 110.0) / 20.0))"
-        #expect(Self.shown(rt).contains(under), "\(under): \(Self.shown(rt))")
+        rt.frame(at: t)
+        #expect(Self.offset(rt) == 40)
+        #expect(rt.liveStore.target(track, Runtime<Int>.hoverProp) == 0)
+        #expect(rt.liveStore.isAnimating(track, Runtime<Int>.hoverProp))
+        #expect(Self.shown(rt).allSatisfy { $0 == "a5" })
+        while t + Self.dt < until - 1e-6 {
+            t += Self.dt
+            rt.frame(at: t)
+            #expect(Self.shown(rt).allSatisfy { $0 == "a5" })
+        }
+        let wake = try #require(rt.motionWakeDeadline())
+        #expect(abs(wake - until) < 1e-6)
+        rt.frame(at: wake)
+        #expect(Self.shown(rt).contains("a7"))
+        for i in 1...3 { rt.frame(at: wake + Double(i) * Self.dt) }
+        #expect(Self.shown(rt) == ["a7"])
+        #expect(!rt.hoverHold.held)
+        #expect(rt.motionWakeDeadline() == nil)
     }
 
     /// `scroll_hover.rs:72` `a_hover_a_glide_carried_out_of_view_lets_go_at_once`.
@@ -245,9 +264,9 @@ struct ScrollHoverParityTests {
         return nil
     }
 
-    /// `scroll_hover.rs:151` `a_hand_scroll_anywhere_lets_go_of_the_hold`.
-    @Test("a hand scroll anywhere lets go of the hold")
-    func aHandScrollAnywhereLetsGoOfTheHold() {
+    /// `scroll_hover.rs` `a_wheel_over_another_viewport_keeps_an_app_glides_hold`.
+    @Test("A wheel over a different viewport keeps the app glide’s hold")
+    func wheelOverAnotherViewportKeepsTheHold() {
         guard let pair = Self.glidingPair() else { return }
         let rt = pair.0
         var t = pair.1
@@ -255,8 +274,8 @@ struct ScrollHoverParityTests {
         t += Self.dt
         _ = rt.frame(at: t)
         #expect(!Self.noGlide(rt), "the viewport under the pointer still glides")
-        #expect(rt.hoverHold.released && !rt.hoverHold.held,
-                "a wheel over the other viewport lets hover follow the pointer again")
+        #expect(rt.hoverHold.held && !rt.hoverHold.released)
+        #expect(Self.shown(rt).filter { $0.hasPrefix("al") } == ["al5"])
     }
 
     /// `scroll_hover.rs:160` `a_viewport_under_a_modal_holds_no_hover`.
@@ -369,6 +388,9 @@ struct ScrollHoverParityTests {
         rt.pointerMove(to: point, at: t)
         paint()
         rt.wheel(WheelEvent(dy: -40), at: point, now: t)
+        // Draw at the hand-scroll deadline. This exercises the painted
+        // transition before the next key or click without an intermediate frame.
+        t += ScrollNudge.handHold - Self.dt
         paint()
         #expect(rt.hoveredKey == "r7" && events == ["0 5 true"])
         #expect(rt.hasPendingActions && rt.isAnimating)
@@ -392,10 +414,11 @@ struct ScrollHoverParityTests {
         #expect(rt.viewCommitCount == commits && !rt.hasPendingActions)
     }
 
-    @Test("A previously queued key can mount the painted row’s first primary handler", arguments: [false, true])
+    @Test("A key queued past the follow-up limit can mount the painted row’s first primary handler", arguments: [false, true])
     func newlyAuthoredHandlerOnlyRunsAfterAnEarlierRoutedKey(earlierKey: Bool) {
         struct Model {
             var active = false
+            var followUps = requestedPollMaxRounds
             var events: [String] = []
         }
         let rt = Runtime(state: Model(), viewport: Vec2(200, 200)) { s, _ -> El<Model> in
@@ -414,7 +437,11 @@ struct ScrollHoverParityTests {
         rt.globalOnKey = { state, ev, tx in
             if ev.key == .text("seed") {
                 state.events.append("seed")
-                tx.sendKey(KeyEvent(key: .text("barrier")))
+                tx.sendKey(KeyEvent(key: .text("next")))
+            }
+            if ev.key == .text("next") {
+                state.followUps -= 1
+                tx.sendKey(KeyEvent(key: .text(state.followUps > 0 ? "next" : "barrier")))
             }
             if ev.key == .text("barrier") { state.events.append("barrier") }
             tx.liveOnly()
@@ -425,16 +452,18 @@ struct ScrollHoverParityTests {
         rt.pointerMove(to: point, at: 0.01)
         _ = rt.renderFrame(at: 0.02)
         if earlierKey {
-            // A key produced during this frame's sent-key drain queues its child before the paint observer.
+            // The frame drains child keys in bounded follow-up rounds. Leave one
+            // key ahead of the new paint observer, after the last round ran.
             _ = rt.updateIf(at: 0.03) { _, tx in tx.sendKey(KeyEvent(key: .text("seed"))); return false }
         }
         rt.wheel(WheelEvent(dy: -40), at: point, now: 0.03)
-        _ = rt.renderFrame(at: 0.04)
+        let settled = 0.03 + ScrollNudge.handHold
+        _ = rt.renderFrame(at: settled)
         #expect(rt.hoveredKey == "r7")
         #expect(rt.hasPendingActions == earlierKey)
-        rt.update(at: 0.05) { state, tx in state.active = true; tx.instant() }
-        if !earlierKey { _ = rt.keyDown(KeyEvent(key: .text("barrier")), at: 0.055) }
-        for i in 6...9 { _ = rt.renderFrame(at: Double(i) / 100) }
+        rt.update(at: settled + 0.01) { state, tx in state.active = true; tx.instant() }
+        if !earlierKey { _ = rt.keyDown(KeyEvent(key: .text("barrier")), at: settled + 0.015) }
+        for i in 2...5 { _ = rt.renderFrame(at: settled + Double(i) / 100) }
         #expect(rt.state.events == (earlierKey ? ["seed", "barrier", "new7"] : ["barrier"]))
     }
 
@@ -719,5 +748,325 @@ struct ScrollHoverParityTests {
         _ = rt.frame(at: t)
         #expect(rt.scrollOffsets[path] == Vec2(0.0, 200.0))
         #expect(rt.scrollNudges[path] == nil, "x stood at 0 already: nothing moved, nothing holds")
+    }
+}
+
+extension ScrollHoverParityTests {
+    private struct GridState {
+        var changes: [LoggedHover] = []
+        var enters: [Int] = []
+        var clicks: [Int] = []
+    }
+
+    private static func grid(trackpad: Bool = false) -> Runtime<GridState> {
+        let rt = Runtime(state: GridState(), viewport: Vec2(200, 200)) { _, _ in
+            let rows: [El<GridState>] = (0..<40).map { k in
+                row().key("r\(k)").wFull().h(20).hoverGroup().hoverScale(1.02)
+                    .onHoverChange { s, inside, _ in s.changes.append(LoggedHover(row: k, inside: inside)) }
+                    .onHover { s, entered, _ in if entered { s.enters.append(k) } }
+                    .onClick { $0.clicks.append(k) }
+                    .child(el().key("a\(k)").size(10, 10).bg(.white).groupOpacity(0, 1))
+            }
+            return col().sizeFull().child(
+                col().key("scroll").size(200, 200).scroll(ScrollSpec(stickBottom: false))
+                    .child(col().key("rows").wFull().children(rows)))
+        }
+        rt.setTrackpadMomentum(trackpad)
+        rt.frame(at: 0)
+        rt.pointerMove(to: Vec2(100, 110), at: 0)
+        let step = trackpad ? 1.0 / 60 : dt
+        rt.frame(at: step)
+        rt.frame(at: 2 * step)
+        #expect(rt.state.changes == [LoggedHover(row: 5, inside: true)])
+        #expect(rt.state.enters == [5])
+        return rt
+    }
+
+    @Test func wheelDeltasSkipIntermediateHoverHandlersAndScaleTracks() throws {
+        let rt = Self.grid()
+        let leave = [LoggedHover(row: 5, inside: true), LoggedHover(row: 5, inside: false)]
+        for _ in 0..<10 {
+            rt.wheel(WheelEvent(dy: -10), at: Vec2(100, 110), now: rt.currentTime)
+            rt.frame(at: rt.currentTime + Self.dt)
+        }
+        #expect(rt.state.changes == leave)
+        #expect(rt.state.enters == [5])
+        for row in 6...10 {
+            let id = try #require(rt.flatNodes.first { $0.key == "r\(row)" }?.nodeId)
+            #expect(!rt.scene.store.has(id, Props.HOVER_SCALE))
+        }
+        let due = try #require(rt.motionWakeDeadline())
+        rt.frame(at: due)
+        rt.frame(at: due + Self.dt)
+        #expect(rt.state.changes == leave + [LoggedHover(row: 10, inside: true)])
+        #expect(rt.state.enters == [5, 10])
+        for row in 6...9 {
+            let id = try #require(rt.flatNodes.first { $0.key == "r\(row)" }?.nodeId)
+            #expect(!rt.scene.store.has(id, Props.HOVER_SCALE))
+        }
+        let finalID = try #require(rt.flatNodes.first { $0.key == "r10" }?.nodeId)
+        #expect(rt.scene.store.target(finalID, Props.HOVER_SCALE) == 1.02)
+        for _ in 0..<30 { rt.frame(at: rt.currentTime + 1.0 / 60) }
+        #expect(!rt.hoverHold.held && rt.motionWakeDeadline() == nil)
+    }
+
+    @Test func smallWheelWithinOneRowWakesOnceWithoutDrawing() throws {
+        let (rt, t) = Self.hovering()
+        rt.wheel(WheelEvent(dy: -5), at: Vec2(100, 110), now: t)
+        rt.frame(at: t + Self.dt)
+        #expect(!rt.isAnimating)
+        let due = try #require(rt.motionWakeDeadline())
+        #expect(abs(due - t - ScrollNudge.handHold) < 1e-6)
+        #expect(Self.shown(rt) == ["a5"])
+        rt.frame(at: due)
+        #expect(!rt.isAnimating)
+        #expect(rt.motionWakeDeadline() == nil)
+        #expect(!rt.hoverHold.held)
+        #expect(Self.shown(rt) == ["a5"])
+    }
+
+    @Test func flingDelaysEntryThroughCoastAndHandHold() {
+        let (rt, t) = Self.hovering()
+        rt.fling(vy: -1500, at: Vec2(100, 110), now: t)
+        var offset = Self.offset(rt)
+        var lastStep = t
+        var coasted = 0
+        for _ in 0..<480 {
+            rt.frame(at: rt.currentTime + Self.dt)
+            let current = Self.offset(rt)
+            if abs(current - offset) > 1e-6 {
+                offset = current
+                lastStep = rt.currentTime
+                coasted += 1
+            }
+            let coasting = rt.slice2State.scrollModes.values.contains { abs($0.coast()) > 1 }
+            if coasting || rt.currentTime < lastStep + ScrollNudge.handHold - 1e-5 {
+                #expect(Self.shown(rt).allSatisfy { $0 == "a5" })
+            } else if rt.currentTime >= lastStep + ScrollNudge.handHold + 1e-5 {
+                break
+            }
+        }
+        #expect(coasted > 10)
+        let expected = "a\(Int((offset + 110) / 20))"
+        #expect(Self.shown(rt).contains(expected))
+        for _ in 0..<30 { rt.frame(at: rt.currentTime + 1.0 / 60) }
+        #expect(rt.motionWakeDeadline() == nil)
+    }
+
+    @Test func trackpadPanAndCoastDelayEntryUntilSettled() {
+        let rt = Self.grid(trackpad: true)
+        for step in 0..<4 {
+            rt.wheelEvent(WheelEvent(dy: -35, precise: true, phase: step == 0 ? .began : .changed, x: 100, y: 110),
+                          now: rt.currentTime)
+            rt.frame(at: rt.currentTime + 1.0 / 60)
+            #expect(rt.state.enters == [5])
+        }
+        rt.wheelEvent(WheelEvent(precise: true, phase: .ended, x: 100, y: 110), now: rt.currentTime)
+        for _ in 0..<300 {
+            rt.frame(at: rt.currentTime + 1.0 / 60)
+            guard rt.slice2State.touchScroll != nil else { break }
+            #expect(rt.state.enters == [5])
+        }
+        for _ in 0..<30 { rt.frame(at: rt.currentTime + 1.0 / 60) }
+        let finalRow = Int((Self.offset(rt) + 110) / 20)
+        #expect(rt.state.changes == [LoggedHover(row: 5, inside: true), LoggedHover(row: 5, inside: false),
+                                     LoggedHover(row: finalRow, inside: true)])
+        #expect(rt.motionWakeDeadline() == nil)
+    }
+
+    @Test func movingThePointerDuringHandScrollImmediatelyReleasesHold() throws {
+        let (rt, t) = Self.hovering()
+        rt.wheel(WheelEvent(dy: -40), at: Vec2(100, 110), now: t)
+        rt.frame(at: t + Self.dt)
+        #expect(rt.hoverHold.held)
+        #expect(Self.shown(rt).allSatisfy { $0 == "a5" })
+        rt.pointerMove(to: Vec2(100, 111), at: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(rt.hoverHold.released)
+        #expect(Self.shown(rt).contains("a7"))
+        let r7 = try #require(rt.flatNodes.first { $0.key == "r7" }?.nodeId)
+        let wheelTime = rt.currentTime
+        rt.wheel(WheelEvent(dy: -40), at: Vec2(100, 111), now: wheelTime)
+        rt.frame(at: wheelTime + Self.dt)
+        #expect(rt.hoverHold.held && !rt.hoverHold.released)
+        #expect(rt.liveStore.target(Runtime<Int>.hoverTrackId(r7), Runtime<Int>.hoverProp) == 0)
+        #expect(rt.liveStore.isAnimating(Runtime<Int>.hoverTrackId(r7), Runtime<Int>.hoverProp))
+        #expect(!Self.shown(rt).contains("a9"))
+        let due = try #require(rt.motionWakeDeadline())
+        #expect(abs(due - wheelTime - ScrollNudge.handHold) < 1e-6)
+        rt.frame(at: due)
+        #expect(Self.shown(rt).contains("a9"))
+        for _ in 0..<30 { rt.frame(at: rt.currentTime + 1.0 / 60) }
+        #expect(Self.shown(rt) == ["a9"])
+        #expect(!rt.hoverHold.released && !rt.hoverHold.held)
+        #expect(rt.motionWakeDeadline() == nil)
+    }
+
+    @Test func clickDuringHandHoldHitsVisibleRow() {
+        let rt = Self.grid()
+        let point = Vec2(100, 110)
+        rt.wheel(WheelEvent(dy: -40), at: point, now: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(rt.hoverHold.held)
+        rt.pointerDown(at: point, at: rt.currentTime)
+        rt.pointerUp(at: point, at: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(rt.state.clicks == [7])
+    }
+
+    @Test func leavingTheWindowDropsHandWake() {
+        let (rt, t) = Self.hovering()
+        rt.wheel(WheelEvent(dy: -5), at: Vec2(100, 110), now: t)
+        rt.frame(at: t + Self.dt)
+        #expect(rt.motionWakeDeadline() != nil)
+        rt.pointerLeave(at: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(rt.motionWakeDeadline() == nil)
+    }
+}
+
+extension ScrollHoverParityTests {
+    @Test func nextHandScrollStepRearmsHoverAfterMidScrollMove() throws {
+        let rt = Self.grid()
+        func id(_ row: Int) throws -> NodeId {
+            try #require(rt.flatNodes.first { $0.key == "r\(row)" }?.nodeId)
+        }
+        let leave = [LoggedHover(row: 5, inside: true), LoggedHover(row: 5, inside: false)]
+        let moved = leave + [LoggedHover(row: 7, inside: true)]
+        let rearmed = moved + [LoggedHover(row: 7, inside: false)]
+        rt.wheel(WheelEvent(dy: -40), at: Vec2(100, 110), now: rt.currentTime)
+        for _ in 0..<2 { rt.frame(at: rt.currentTime + Self.dt) }
+        #expect(rt.hoverHold.held)
+        #expect(rt.state.changes == leave && rt.state.enters == [5])
+        #expect(try !rt.scene.store.has(id(7), Props.HOVER_SCALE))
+
+        let movedPointer = Vec2(100, 111)
+        rt.pointerMove(to: movedPointer, at: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(rt.hoverHold.released)
+        #expect(rt.state.changes == moved && rt.state.enters == [5, 7])
+        #expect(try rt.scene.store.target(id(7), Props.HOVER_SCALE) == 1.02)
+        rt.wheel(WheelEvent(dy: -40), at: movedPointer, now: rt.currentTime)
+        for _ in 0..<2 { rt.frame(at: rt.currentTime + Self.dt) }
+        #expect(rt.hoverHold.held && !rt.hoverHold.released)
+        #expect(rt.state.changes == rearmed && rt.state.enters == [5, 7])
+        #expect(try rt.scene.store.target(id(7), Props.HOVER_SCALE) == 1)
+        #expect(try !rt.scene.store.has(id(9), Props.HOVER_SCALE))
+
+        let wheelTime = rt.currentTime
+        rt.wheel(WheelEvent(dy: -40), at: movedPointer, now: wheelTime)
+        rt.frame(at: wheelTime + Self.dt)
+        #expect(rt.hoverHold.held)
+        #expect(rt.state.changes == rearmed && rt.state.enters == [5, 7])
+        #expect(try !rt.scene.store.has(id(9), Props.HOVER_SCALE))
+        #expect(try !rt.scene.store.has(id(11), Props.HOVER_SCALE))
+        let due = try #require(rt.motionWakeDeadline())
+        #expect(abs(due - wheelTime - ScrollNudge.handHold) < 1e-6)
+        rt.frame(at: due)
+        rt.frame(at: due + Self.dt)
+        #expect(rt.state.changes == rearmed + [LoggedHover(row: 11, inside: true)])
+        #expect(rt.state.enters == [5, 7, 11])
+        #expect(try !rt.scene.store.has(id(9), Props.HOVER_SCALE))
+        #expect(try rt.scene.store.target(id(11), Props.HOVER_SCALE) == 1.02)
+        for _ in 0..<30 { rt.frame(at: rt.currentTime + 1.0 / 60) }
+        #expect(!rt.hoverHold.held && !rt.hoverHold.released && rt.motionWakeDeadline() == nil)
+    }
+
+    @Test func nextCoastFrameRearmsHoverAfterMidFlingMove() throws {
+        let rt = Self.grid()
+        func id(_ row: Int) throws -> NodeId {
+            try #require(rt.flatNodes.first { $0.key == "r\(row)" }?.nodeId)
+        }
+        func step() { rt.frame(at: rt.currentTime + 1.0 / 60) }
+        rt.fling(vy: -1000, at: Vec2(100, 110), now: rt.currentTime)
+        for _ in 0..<3 { step() }
+        #expect(rt.hoverHold.held)
+        #expect(rt.state.changes == [LoggedHover(row: 5, inside: true), LoggedHover(row: 5, inside: false)])
+        #expect(rt.state.enters == [5])
+        rt.pointerMove(to: Vec2(100, 111), at: rt.currentTime)
+        step()
+        #expect(rt.hoverHold.released)
+        #expect(try rt.scene.store.target(id(8), Props.HOVER_SCALE) == 1.02)
+        step()
+        #expect(rt.hoverHold.held && !rt.hoverHold.released)
+        #expect(try rt.scene.store.target(id(8), Props.HOVER_SCALE) == 1)
+        #expect(try !rt.scene.store.has(id(9), Props.HOVER_SCALE))
+        let enters = rt.state.enters
+        var lastStep = rt.currentTime, coasted = 0
+        var offset = Self.offset(rt)
+        for _ in 0..<480 {
+            step()
+            let next = Self.offset(rt)
+            if abs(next - offset) > 1e-6 {
+                offset = next
+                lastStep = rt.currentTime
+                coasted += 1
+            }
+            let coasting = rt.slice2State.scrollModes.values.contains { abs($0.coast()) > 1 }
+            if coasting || rt.currentTime < lastStep + ScrollNudge.handHold - 1e-5 {
+                #expect(rt.state.enters == enters && !rt.hoverHold.released)
+            } else if rt.currentTime >= lastStep + ScrollNudge.handHold + 1e-5 {
+                break
+            }
+        }
+        step()
+        #expect(coasted > 10)
+        let finalRow = Int((offset + 111) / 20)
+        try #require(finalRow > 9)
+        #expect(rt.state.enters == enters + [finalRow])
+        for skipped in 9..<finalRow {
+            #expect(try !rt.scene.store.has(id(skipped), Props.HOVER_SCALE))
+        }
+        #expect(try rt.scene.store.target(id(finalRow), Props.HOVER_SCALE) == 1.02)
+        for _ in 0..<30 { step() }
+        #expect(!rt.hoverHold.held && !rt.hoverHold.released && rt.motionWakeDeadline() == nil)
+    }
+
+    @Test func latchedBackgroundScrollDoesNotRearmHoverOverOverlappingForegroundViewport() {
+        func list(_ name: String) -> El<Void> {
+            let rows: [El<Void>] = (0..<40).map { index in
+                row().key("\(name)\(index)").wFull().h(20).hoverGroup()
+                    .child(el().key("a\(name)\(index)").size(10, 10).bg(.white).groupOpacity(0, 1))
+            }
+            return col().key(name).scroll(ScrollSpec(stickBottom: false)).child(col().wFull().children(rows))
+        }
+        let rt = Runtime(state: (), viewport: Vec2(200, 200)) { _, _ in
+            col().size(200, 200).child(list("bg").size(200, 200))
+                .child(list("fg").absolute(x: 40, y: 0).size(160, 200))
+        }
+        func step() { rt.frame(at: rt.currentTime + 1.0 / 60) }
+        rt.frame(at: 0)
+        rt.pointerMove(to: Vec2(100, 110), at: 0)
+        rt.frame(at: Self.dt)
+        rt.wheelBegan()
+        rt.wheel(WheelEvent(dy: -40), at: Vec2(20, 110), now: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(Self.offset(rt, "bg") == 40 && Self.offset(rt, "fg") == 0)
+        rt.pointerMove(to: Vec2(100, 111), at: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(rt.hoverHold.released)
+        rt.wheel(WheelEvent(dy: -40), at: Vec2(100, 111), now: rt.currentTime)
+        rt.frame(at: rt.currentTime + Self.dt)
+        #expect(Self.offset(rt, "bg") == 80 && Self.offset(rt, "fg") == 0)
+        #expect(rt.hoverHold.released)
+        rt.wheelEnded()
+        rt.fling(vy: -1500, at: Vec2(20, 110), now: rt.currentTime)
+        step()
+        rt.pointerMove(to: Vec2(100, 112), at: rt.currentTime)
+        step()
+        #expect(rt.hoverHold.released)
+        var last = Self.offset(rt, "bg")
+        for _ in 0..<3 {
+            step()
+            let next = Self.offset(rt, "bg")
+            #expect(next > last)
+            #expect(rt.hoverHold.released)
+            last = next
+        }
+        rt.wheelBegan()
+        rt.wheel(WheelEvent(dy: -40), at: Vec2(100, 112), now: rt.currentTime)
+        step()
+        #expect(Self.offset(rt, "fg") == 40)
+        #expect(rt.hoverHold.held && !rt.hoverHold.released)
     }
 }

@@ -1,0 +1,57 @@
+<!doctype html>
+<canvas width="64" height="96"></canvas><pre id="result">Starting</pre>
+<script type="module">
+import { makeCPUFrameTransfer } from '../../Sources/Rune/Resources/Web/rune-web-cpu-start.mjs';
+const result = document.getElementById('result');
+const context = document.querySelector('canvas').getContext('2d', {alpha: false, willReadFrequently: true});
+try {
+    const memory = new WebAssembly.Memory({initial: 1});
+    let step = 0;
+    const indices = [];
+    const wasm = {
+        memory,
+        rune_web_buffer: () => 0,
+        rune_web_cpu_blit() {
+            if (!step) return 0;
+            memory.grow(1);
+            const sy = step === 1 ? 8 : 17, dy = step === 1 ? 17 : 8;
+            const y = step === 1 ? 8 : 79;
+            new Uint32Array(memory.buffer).set([4, sy, 4, dy, 56, 71, 1, 4, y, 60, y + 9]);
+            return 44;
+        },
+        rune_web_cpu_rect(index, row, rows) {
+            indices.push(index);
+            const w = index === 8 ? 56 : 64;
+            const image = new Uint8Array(memory.buffer);
+            for (let i = 0; i < rows; ++i) {
+                for (let x = 0; x < w; ++x) {
+                    const rgba = index === 8 ? [200 + step, i, 0, 255] : [x, i, 23, 255];
+                    image.set(rgba, 4 * (w * i + x));
+                }
+            }
+            return 4 * rows * w;
+        }
+    };
+    const draw = makeCPUFrameTransfer(wasm);
+    globalThis.__runeCpuFrames = [];
+    for (; step <= 2; ++step) {
+        new Uint32Array(memory.buffer).set([64, 96, 1, 0, 0, 0, 0, 0, 0, 0, 64, 96]);
+        if (!draw(context, 0, 48)) throw Error('No draw');
+        const bytes = context.getImageData(0, 0, 64, 96).data;
+        for (let y = 0; y < 96; ++y) {
+            for (let x = 0; x < 64; ++x) {
+                const moving = x >= 4 && x < 60 && y >= 8 && y < 88;
+                let expected = [x, y, 23, 255];
+                if (moving && step === 1) expected = y >= 17 ? [x, y - 9, 23, 255] : [201, y - 8, 0, 255];
+                if (moving && step === 2 && y >= 79) expected = [202, y - 79, 0, 255];
+                const i = 4 * (y * 64 + x);
+                if (expected.some((byte, j) => bytes[i + j] !== byte)) throw Error('Invalid pixel ' + [step, x, y, ...bytes.slice(i, i + 4)]);
+            }
+        }
+    }
+    const pixels = globalThis.__runeCpuFrames.map(row => row[5]);
+    if (pixels.join(',') !== '6144,504,504' || indices.join(',') !== '0,8,8') throw Error('Transfers ' + [pixels, indices]);
+    result.textContent = 'PASS ' + JSON.stringify({pixels, indices});
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { delete globalThis.__runeCpuFrames; }
+</script>

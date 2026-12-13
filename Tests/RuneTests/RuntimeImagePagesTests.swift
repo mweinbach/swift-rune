@@ -1,8 +1,73 @@
+import Foundation
+import RuneRef
 import Testing
 @testable import Rune
 
 @Suite("Image pages from ordinary Rune views")
 struct RuntimeImagePagesTests {
+    @MainActor @Test func pagesCanInterleaveWithNativeVideo() throws {
+        let background = Pixels.fromRGBA(width: 8, height: 8, rgba:
+            bitmap(side: 8, color: [255, 0, 0, 255]).texels)
+        let overlay = Pixels.fromRGBA(width: 2, height: 2, rgba:
+            bitmap(side: 2, color: [0, 255, 0, 255]).texels)
+        let separate = Pixels.fromRGBA(width: 1024, height: 1024, rgba:
+            [UInt8](repeating: 255, count: 1024 * 1024 * 4))
+        let surface = NativeSurface()
+        let blue = try ByteFrame(width: 6, height: 6, format: .bgra, color: .srgb,
+                                 planes: [Data(bitmap(side: 6, color: [255, 0, 0, 255]).texels)])
+        try surface.pushBytes(blue, frameId: 1)
+        let runtime = Runtime<Void>(state: (), viewport: Vec2(8, 8), pixelScale: 1) { _, _ in
+            el().size(8, 8).pixels(background).child(
+                el().size(6, 6).pin(top: 1, left: 1).nativeSurface(surface, .fill)
+                    .child(el().size(2, 2).pin(top: 1, left: 1).pixels(overlay))
+                    .child(el().size(1, 1).pin(top: 4, left: 4).pixels(separate))
+            )
+        }
+        let frame = runtime.renderFrame(at: 0)
+        #expect(frame.imagePages.count == 2)
+        #expect(frame.surfaces.count == 1)
+        let pages = frame.instances.filter { $0.params.y == KIND_IMAGE }.map { Int($0.params.x) }
+        #expect(pages == [0, 0, 1])
+        let renderer: OffscreenGPURenderer
+        do { renderer = try OffscreenGPURenderer() }
+        catch OffscreenRenderError.unavailable { return }
+        let result = try renderer.renderOffscreen(frame)
+        for y in 0..<8 {
+            for x in 0..<8 {
+                var expected: SIMD4<UInt8> = [255, 0, 0, 255]
+                if (1..<7).contains(x), (1..<7).contains(y) { expected = [0, 0, 255, 255] }
+                if (2..<4).contains(x), (2..<4).contains(y) { expected = [0, 255, 0, 255] }
+                if x == 5, y == 5 { expected = [255, 255, 255, 255] }
+                #expect(result.pixel(x: x, y: y) == expected, "at \(x),\(y)")
+            }
+        }
+    }
+
+    @MainActor @Test func keyedCacheHitAndLimitedDecodeReachRuntime() throws {
+        let pixels = Array(repeating: [UInt8](arrayLiteral: 10, 200, 40, 255), count: 32).flatMap { $0 }
+        let png = try PortablePNG.encode(width: 8, height: 4, rgba: pixels)
+        let cache = ImageCache()
+        let key = ImageId(bytes: [UInt8](repeating: 0x5a, count: 32))
+        let first = cache.loadKeyed(key, bytes: png)
+        let size = try first.wait().get()
+        #expect(size.0 == 8 && size.1 == 4)
+        let hit = cache.loadKeyedWithLimits(key, bytes: Data(), limits: .new())
+        #expect(first === hit)
+        let limited = cache.loadKeyedWithLimits(key, bytes: png, limits: .new().withMaxSide(4))
+        #expect(throws: ImageLoadError.self) { _ = try limited.wait().get() }
+        let runtime = Runtime(state: hit.pixels, viewport: Vec2(16, 16), pixelScale: 1) { pixels, _ in
+            el().size(8, 4).pixels(pixels)
+        }
+        let frame = runtime.renderFrame(at: 0)
+        let image = try #require(frame.instances.first { $0.params.y == KIND_IMAGE })
+        #expect(image.uv.z == 8 && image.uv.w == 4)
+        let renderer: OffscreenGPURenderer
+        do { renderer = try OffscreenGPURenderer() }
+        catch OffscreenRenderError.unavailable { return }
+        let output = try renderer.renderOffscreen(frame)
+        #expect(output.pixel(x: 2, y: 2) == [10, 200, 40, 255])
+    }
+
     private func pixel(_ index: Int) -> SIMD4<UInt8> {
         SIMD4(UInt8(index + 3), UInt8(250 - index), UInt8(index ^ 83), 255)
     }

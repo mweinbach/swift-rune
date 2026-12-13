@@ -4,7 +4,7 @@ import Rune
 /// Port of `examples/web-hello`: a mobile-proportioned Messages app with safe-area insets,
 /// toolbar header, scrollable stick-to-bottom message list with scroll-edge fade, `TextEdit`
 /// composer, disabled-when-empty Send button, Copy-last action, `App.onFrameDrawn`, and the
-/// 10 browser regression proof fixtures (`--proof <name>`).
+/// browser regression proof fixtures (`--proof <name>`).
 public struct WebHelloState: Sendable {
     public var messages: [String] = (1...24).map { "Message \($0): Hello from Rune." }
     public var draft = TextEdit("")
@@ -24,6 +24,7 @@ public func webHelloView(_ s: WebHelloState, _ cx: inout Cx<WebHelloState>) -> E
     let dark = cx.systemDark
     let t = Tok.theme(dark: dark)
     let accent = Tok.accent(0, dark: dark)
+    let cardBorder: Float = cx.systemIncreasedContrast() ? 1 : 0
     let safe = cx.safeArea()
     let top = safe.count > 0 ? safe[0] : 0
     let right = safe.count > 1 ? safe[1] : 0
@@ -44,7 +45,7 @@ public func webHelloView(_ s: WebHelloState, _ cx: inout Cx<WebHelloState>) -> E
                 .p(16)
                 .rounded(12)
                 .bg(t.card)
-                .border(1, t.cardBorder)
+                .border(cardBorder, t.cardBorder)
         )
     }
 
@@ -60,7 +61,7 @@ public func webHelloView(_ s: WebHelloState, _ cx: inout Cx<WebHelloState>) -> E
         .p(12)
         .rounded(12)
         .bg(t.card)
-        .border(1, t.cardBorder)
+        .border(cardBorder, t.cardBorder)
         .onSubmit { state, _, tx in
             state.send(tx: &tx)
         }
@@ -99,10 +100,14 @@ public func webHelloView(_ s: WebHelloState, _ cx: inout Cx<WebHelloState>) -> E
         }
         .child(text("Copy last").font(Tok.Typography.label).color(t.textSecondary))
 
-    let title: El<WebHelloState> = text("Messages")
+    var title: El<WebHelloState> = text("Messages")
         .font(Tok.Typography.title)
         .color(t.text)
         .grow(1)
+
+    #if os(WASI)
+    title = title.onPress { _, tx in try? tx.openUrl("https://www.rust-lang.org/") }
+    #endif
 
     let header: El<WebHelloState> = row()
         .key("header")
@@ -172,7 +177,9 @@ func makeWebHelloApp(arguments: [String] = Array(CommandLine.arguments.dropFirst
         s.messages.append("Just shipped the Swift port!")
     }
     .onFrameDrawn { rt in
-        recorder.record(messages: rt.state.messages.count, elements: rt.elements().count)
+        let messages = rt.state.messages.count, elements = rt.elements().count
+        recorder.record(messages: messages, elements: elements)
+        WebHelloReports.frame(messages: messages, elements: elements)
     }
 }
 
@@ -186,6 +193,6 @@ if let proofIdx = rawArgs.firstIndex(of: "--proof"), proofIdx + 1 < rawArgs.coun
     for name in WebHelloProofs.allNames {
         print(name)
     }
-} else {
+} else if try !WebHelloProofs.runFromURL() {
     try makeWebHelloApp(arguments: rawArgs).run()
 }

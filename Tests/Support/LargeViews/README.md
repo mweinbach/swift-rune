@@ -21,6 +21,8 @@ node Tests/Browser/run.mjs --fixture diff-scroll-wasi --webgpu \
 
 For Metal on macOS, add `--angle metal` to the Node command. Use `--wheel-delta 17` for a scroll slightly shorter than one row, or `--wheel-delta 1 --steps 1200` for a sustained one-pixel scroll. The default fling moves 20 rows per wheel. Each distance uses the same input, WebGPU and visible-row checks.
 
+Chromium can run the same fixture on a CPU with `--angle swiftshader`. For a short correctness check use `--steps 12`. To allow a long software run to finish, set the per-fixture time limit in milliseconds with `--timeout-ms`. The default for the diff is 300,000 ms. The limit does not change the measured intervals or row checks.
+
 The Chrome diff defaults to 2× device scale. Add `--device-scale 1` for a 1200 × 900 backing surface or `--device-scale 1.25` for 1500 × 1125. The logical viewport and wheel distances stay the same. The output records the actual device scale and backing dimensions.
 
 Use `--steps 60` for a short run with checkpoints at 0, 1, 24 and 60 wheels. Pass the same `--steps 60` to `presentations.py` when scoring its Metal CSV. Both commands default to 600 wheels. Window runs accept `--frame-samples file.json` to export the initial frame, each wheel’s host update and encode timings, and the intervals between frame reports. Compare a 60-wheel Rust window capture with `compare.py --native-window diff --native-steps 60`.

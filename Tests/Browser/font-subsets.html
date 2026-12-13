@@ -50,6 +50,15 @@ try {
     } else {
         source = fixtureReactor;
     }
+    function demand(memory, doc, text, family, size = 16, mono = false, explicit = -1) {
+        const bridge = createRuneTextImports(() => memory, doc, [], undefined, true);
+        const bytes = new Uint8Array(memory.buffer);
+        const input = utf8.encode(text), stack = utf8.encode(family);
+        bytes.set(input, 256); bytes.set(stack, 1024);
+        const id = bridge.create(256, input.length, 1024, stack.length, size, 400, 0, +mono, 1, 0, 40, 0, explicit);
+        check(id, 'Shaping the demand probe failed');
+        bridge.release(id);
+    }
     const { instance } = await instantiateRuneBrowser(source, imports);
     const api = instance.exports;
     let wakes = 0, frames = 0;
@@ -65,9 +74,18 @@ try {
         check(frames > 0, 'Swift did not present the first frame');
     } else {
         app = mountRuneTextFonts(api.memory, document, () => ++wakes);
-        app.presented();
+        demand(api.memory, document, 'Hello', 'IBM Plex Mono');
+        demand(api.memory, document, '你好世界', 'MissingSans');
+        demand(api.memory, document, 'hidden', 'Inter', 0.001);
+        demand(api.memory, document, 'Geist', 'Reference Inter, Inter', 16, false, 0);
+        await app.presented();
+        check(requests.length === 4 && !ready.length, 'An unused or hidden face started the full batch');
+        // Another island on the same page can be the first to shape through the cut.
+        const sibling = (await instantiateRuneBrowser(fixtureReactor, {})).instance;
+        demand(sibling.exports.memory, document, 'Hello', 'MissingSans');
+        demand(api.memory, document, 'Hello', 'Inter');
     }
-    check(ready.length === 3, 'Present did not start exactly three full faces');
+    check(ready.length === 3, 'Visible text did not start exactly three full faces');
     const measureMemory = new WebAssembly.Memory({ initial: 8 });
     const bridge = createRuneTextImports(() => measureMemory);
     const data = new DataView(measureMemory.buffer), bytes = new Uint8Array(measureMemory.buffer);
@@ -154,6 +172,10 @@ try {
                 check(host.font(0, own.length), 'App Inter registration failed');
                 await runeTextFontsReady(memory);
             }
+            demand(memory, doc, 'ế', 'IBM Plex Mono, "iNtEr"');
+            check(loads.length === 4, 'Demand fetched before first presentation');
+            await lifecycle.presented();
+            demand(memory, doc, 'abc', 'Inter');
             await lifecycle.presented();
             const inter = [...doc.fonts].filter(face => face.family === 'Inter');
             if (ownInter) {

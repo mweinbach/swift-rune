@@ -1,0 +1,108 @@
+<!doctype html><meta charset="utf-8">
+<title>App-drawn editor IME</title>
+<canvas id="scene" width="320" height="180" tabindex="0"></canvas><pre id="result">Running</pre>
+<script type="module">
+import { mountRuneFields } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const canvas = document.querySelector('canvas');
+const result = document.querySelector('#result');
+const events = [];
+const fields = mountRuneFields(canvas, event => (events.push(event), true));
+const cursor = { key: '', text: '', appIme: true, base: 0, anchor: 0, focus: 0, secure: false, caret: [42,12,2,18] };
+const check = (ok, note) => { if (!ok) throw Error(note + ' ' + JSON.stringify(events)); };
+const take = (phase, text, start, end) => {
+    const item = events.shift();
+    check(item?.kind === 'ime' && item.phase === phase && item.text === text &&
+        item.start === start && item.end === end, 'expected ' + phase + ', got ' + JSON.stringify(item));
+};
+try {
+    fields.sync(cursor, true);
+    const field = document.activeElement;
+    const compose = (type, data) => field.dispatchEvent(new CompositionEvent('composition' + type, {data}));
+    const input = (inputType, data, isComposing = false) => field.dispatchEvent(
+        new InputEvent('input', {inputType, data, isComposing}));
+    const before = (inputType, data) => field.dispatchEvent(new InputEvent('beforeinput',
+        {inputType, data, cancelable: true}));
+    check(field.tagName === 'TEXTAREA' && field.value === '', 'empty text proxy');
+    take('enabled');
+    fields.sync(cursor, true);
+    fields.activate();
+    check(events.length === 0, 'no repeated enable');
+    const bounds = canvas.getBoundingClientRect();
+    check(field.getBoundingClientRect().left === bounds.left + 42, 'caret follows canvas');
+    compose('start', '');
+    compose('update', 'a😀b');
+    field.value = 'a😀b';
+    field.setSelectionRange(1, 3);
+    input('insertCompositionText', field.value, true);
+    await Promise.resolve();
+    take('preedit', 'a😀b', 1, 3);
+    compose('update', 'a😀b');
+    await Promise.resolve();
+    check(events.length === 0, 'no duplicate preedit');
+    fields.sync({...cursor, caret: [56,10,2,18]});
+    check(field.value === 'a😀b' && field.getBoundingClientRect().left === bounds.left + 56, 'move while composing');
+    compose('end', '愛');
+    field.value = '愛';
+    input('insertFromComposition', '愛');
+    take('commit', '愛');
+    check(field.value === '' && !events.length, 'one commit');
+    await Promise.resolve();
+    compose('start', '');
+    compose('update', 'かな');
+    await Promise.resolve();
+    take('preedit', 'かな', 2, 2);
+    compose('end', '');
+    take('preedit', '');
+    check(!before('insertText', ' '), 'prevent ordinary input');
+    take('commit', ' ');
+    check(!before('insertReplacementText', '👨‍👩‍👧‍👦'), 'handle replacement');
+    take('commit', '👨‍👩‍👧‍👦');
+    field.value = '字';
+    input('insertText', '字');
+    take('commit', '字');
+    for (const [type, key] of [['deleteContentBackward', 'Backspace'], ['deleteContentForward', 'Delete'], ['insertLineBreak', 'Enter']]) {
+        check(!before(type) && events.shift()?.key === key, type + ' reaches host');
+    }
+    compose('start', '');
+    compose('update', 'pending');
+    fields.sync({...cursor, appIme: false, key: '/name', text: 'field'});
+    await Promise.resolve();
+    take('disabled');
+    check(!events.length && field.value === 'field', 'stale queued preedit discarded on handoff');
+
+    const model = { ...cursor, appIme: false, key: '/name', text: '📕\r\nhello ', base: 23, anchor: 4, focus: 10 };
+    fields.sync(model);
+    compose('start', '');
+    compose('update', 'hello');
+    field.value = '📕\nhello';
+    field.setSelectionRange(8, 8);
+    input('insertCompositionText', 'hello', true);
+    await Promise.resolve();
+    const marked = events.shift();
+    check(marked?.kind === 'preedit' && marked.start === 4 && marked.end === 10 &&
+        marked.text === 'hello' && marked.focus === 9 && marked.base === 23 && !events.length,
+        'reconversion replaces the full marked word at raw CRLF offsets');
+    compose('update', 'help');
+    field.value = '📕\nhelp';
+    field.setSelectionRange(7, 7);
+    await Promise.resolve();
+    const second = events.shift();
+    check(second?.kind === 'preedit' && second.start === 4 && second.end === 10 &&
+        second.text === 'help' && second.focus === 8 && !events.length, 'composition-only update');
+    compose('end', 'help');
+    const committed = events.shift();
+    check(committed?.kind === 'edit' && committed.start === 7 && committed.end === 10 &&
+        committed.text === 'p' && committed.expected === model.text && !events.length,
+        'commit uses committed context and its smallest changed range');
+    fields.sync(cursor, true);
+    take('enabled');
+    field.blur();
+    take('disabled');
+    fields.activate();
+    take('enabled');
+    fields.dispose();
+    take('disabled');
+    check(!events.length && !field.isConnected, 'proxy released');
+    result.textContent = 'PASS app-drawn IME composition, UTF-16 range, focus handoff and mobile keyboard edits';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+</script>

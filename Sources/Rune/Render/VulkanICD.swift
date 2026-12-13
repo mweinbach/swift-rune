@@ -1,8 +1,78 @@
 import Foundation
+#if os(Linux) && canImport(CRuneLinux)
+import CRuneLinux
+#endif
 
 // MARK: - Linux Vulkan ICD Manifest Discovery & Direct-Driver Loading (`crates/rune/src/render/vulkan_icd.rs`)
 
 public enum VulkanICD {
+    public enum DisplaySession: Sendable, Equatable {
+        case wayland, x11, none
+    }
+
+    /// Match the host's display choice without opening an Xwayland socket
+    /// while the main compositor is known to be Wayland.
+    public static func selectDisplaySession(_ lookup: (String) -> String?) -> DisplaySession {
+        if lookup("WAYLAND_DISPLAY")?.isEmpty == false || lookup("WAYLAND_SOCKET")?.isEmpty == false {
+            return .wayland
+        }
+        return lookup("DISPLAY")?.isEmpty == false ? .x11 : .none
+    }
+
+    public static func resolveDisplayDevice<D>(_ session: DisplaySession,
+                                               probeWayland: () -> D?, probeX11: () -> D?) -> D? {
+        switch session {
+        case .wayland: probeWayland()
+        case .x11: probeX11()
+        case .none: nil
+        }
+    }
+
+    public static func dri3ReplyRdev(majorVersion: UInt32, nfd: UInt8,
+                                      isCharDevice: Bool, rdev: UInt64) -> UInt64? {
+        majorVersion >= 1 && nfd == 1 && isCharDevice ? rdev : nil
+    }
+
+    public static let displayServerDevice: GpuCompositorDevice? = {
+        #if os(Linux) && canImport(CRuneLinux)
+        let environment = ProcessInfo.processInfo.environment
+        return resolveDisplayDevice(selectDisplaySession { environment[$0] },
+                                    probeWayland: { GpuCompositorDevice.current },
+                                    probeX11: {
+            var number: UInt64 = 0
+            guard rune_gpu_x11_device(&number) != 0 else { return nil }
+            return GpuCompositorDevice.fromDeviceNumber(number)
+        })
+        #else
+        return nil
+        #endif
+    }()
+
+    /// Build the input lazily. Pinned selection, validation and a failed
+    /// prior attempt bypass both the display query and manifest I/O.
+    public static func directDriverInput(
+        vulkanBackend: Bool, debugOrValidation: Bool = false, previouslyFailed: Bool = false,
+        halHookAvailable: Bool, loaderExtensionSupported: Bool = true,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        appPowerPreference: Bool = GpuPower.preferred() != nil,
+        display: () -> GpuCompositorDevice? = { displayServerDevice },
+        discover: (String) -> [String]
+    ) -> DirectDriverInput {
+        var input = DirectDriverInput(
+            vulkanBackend: vulkanBackend, debugOrValidation: debugOrValidation,
+            previouslyFailed: previouslyFailed, envOverride: hasOverrideEnv { environment[$0] },
+            appPowerPreference: appPowerPreference, halHookAvailable: halHookAvailable,
+            loaderExtensionSupported: loaderExtensionSupported, compositorDriver: nil,
+            candidateLibraries: []
+        )
+        if decide(input) == .default(.unknownDriver),
+           let driver = display()?.driver, icdPrefixes(for: driver) != nil {
+            input.compositorDriver = driver
+            input.candidateLibraries = discover(driver)
+        }
+        return input
+    }
+
     public static let maxManifestDirs: Int = 32
     public static let maxDirEntriesPerDir: Int = 256
     public static let maxManifestFiles: Int = 32
@@ -52,6 +122,7 @@ public enum VulkanICD {
         public var debugOrValidation: Bool
         public var previouslyFailed: Bool
         public var envOverride: Bool
+        public var appPowerPreference: Bool
         public var halHookAvailable: Bool
         public var loaderExtensionSupported: Bool
         public var compositorDriver: String?
@@ -62,6 +133,7 @@ public enum VulkanICD {
             debugOrValidation: Bool = false,
             previouslyFailed: Bool = false,
             envOverride: Bool = false,
+            appPowerPreference: Bool = false,
             halHookAvailable: Bool = true,
             loaderExtensionSupported: Bool = true,
             compositorDriver: String?,
@@ -71,6 +143,7 @@ public enum VulkanICD {
             self.debugOrValidation = debugOrValidation
             self.previouslyFailed = previouslyFailed
             self.envOverride = envOverride
+            self.appPowerPreference = appPowerPreference
             self.halHookAvailable = halHookAvailable
             self.loaderExtensionSupported = loaderExtensionSupported
             self.compositorDriver = compositorDriver
@@ -83,6 +156,7 @@ public enum VulkanICD {
         case debugOrValidation
         case previouslyFailed
         case envOverride
+        case appPowerPreference
         case unpatchedHal
         case extensionAbsent
         case unknownDriver
@@ -100,6 +174,7 @@ public enum VulkanICD {
         if input.debugOrValidation { return .default(.debugOrValidation) }
         if input.previouslyFailed { return .default(.previouslyFailed) }
         if input.envOverride { return .default(.envOverride) }
+        if input.appPowerPreference { return .default(.appPowerPreference) }
         if !input.halHookAvailable { return .default(.unpatchedHal) }
         if !input.loaderExtensionSupported { return .default(.extensionAbsent) }
         guard let driver = input.compositorDriver, icdPrefixes(for: driver) != nil else {
@@ -356,5 +431,38 @@ public enum VulkanICD {
             }
             return (buildDefault(), false)
         }
+    }
+}
+
+extension VulkanICD {
+    /// Native driver clients provide the actual instance factory. A nil
+    /// path list requests the ordinary loader. Never relax adapter rules if
+    /// a conformant adapter is visible or if relaxation would add none.
+    public static func createLinuxInstance<Instance>(
+        plan: DirectDriverPlan,
+        compositorPci: String?,
+        allowNonconformant: Bool = GpuAdapterPicker.allowsNonConformantVulkanFallback(),
+        build: (_ libraries: [String]?, _ allowNonconformant: Bool) -> Instance,
+        hasVulkan: (Instance) -> Bool, isDirect: (Instance) -> Bool,
+        enumerate: (Instance) -> [GpuFallbackCandidate]
+    ) -> (instance: Instance, usedDirect: Bool) {
+        func select(_ paths: [String]?) -> (instance: Instance, adapters: [GpuFallbackCandidate]) {
+            let first = build(paths, false)
+            guard hasVulkan(first) else { return (first, []) }
+            let adapters = enumerate(first)
+            if !adapters.isEmpty || !allowNonconformant { return (first, adapters) }
+            let fallback = build(paths, true)
+            let alternatives = hasVulkan(fallback) ? enumerate(fallback) : []
+            return alternatives.isEmpty ? (first, []) : (fallback, alternatives)
+        }
+
+        if plan == .default(.noVulkanBackend) { return (build(nil, false), false) }
+        let selected = selectDirectOrDefault(
+            plan: plan, buildDirect: { select($0) },
+            matches: { candidate in
+                isDirect(candidate.instance)
+                    && directAdaptersMatch(compositorPci: compositorPci, adapters: candidate.adapters)
+            }, buildDefault: { select(nil) })
+        return (selected.instance.instance, selected.usedDirect)
     }
 }

@@ -598,12 +598,16 @@ public enum RuneKitLayoutTextCostApp {
     private static func sampleFrame(
         rt: Runtime<State>,
         counter: AtomicCounter,
-        at now: Double
+        at now: Double,
+        input: () -> Void = {}
     ) -> FrameSample {
         _ = takeFramePhases()
         let viewsBefore = counter.get()
+        let shapedBefore = rt.textSystem.shapedCount
+        let rebrokenBefore = rt.textSystem.rebrokenCount
         let heapBefore = liveHeapStats()
         let cpuBefore = threadCpuMs()
+        input()
         _ = rt.frame(at: now)
         let cpuMs = max(0, threadCpuMs() - cpuBefore)
         let heapAfter = liveHeapStats()
@@ -624,9 +628,9 @@ public enum RuneKitLayoutTextCostApp {
             applyMs: phase(11),
             allocs: Double(max(0, heapAfter.blocks - heapBefore.blocks)),
             allocBytes: Double(max(0, heapAfter.bytes - heapBefore.bytes)),
-            shaped: 0.0,
-            rebroken: 0.0,
-            nodes: Double(rt.elements().count),
+            shaped: Double(rt.textSystem.shapedCount - shapedBefore),
+            rebroken: Double(rt.textSystem.rebrokenCount - rebrokenBefore),
+            nodes: Double(rt.stats.layoutNodes),
             viewRuns: Double(viewsAfter - viewsBefore)
         )
     }
@@ -672,7 +676,7 @@ public enum RuneKitLayoutTextCostApp {
                     if rep == 0 && iter == 9 {
                         let elems = rt.elements()
                         lastCensus = Census(
-                            nodes: elems.count,
+                            nodes: rt.stats.layoutNodes,
                             texts: elems.reduce(0) { $0 + ($1.text != nil ? 1 : 0) },
                             heapBytes: UInt64(max(0, heapAfter.bytes - heapBefore.bytes))
                         )
@@ -701,41 +705,42 @@ public enum RuneKitLayoutTextCostApp {
             var streamOffset = note.startIndex
             for i in 0..<iterations {
                 now += dt
-                switch name {
-                case "stack", "list", "md-virtual", "tree":
-                    rt.wheel(WheelEvent(dx: 0, dy: -60), at: Vec2(480, 400), now: now)
-                case "stack-same", "md-same":
-                    rt.invalidate()
-                case "edit":
-                    rt.update(at: now) { s, _ in
-                        let idx = s.note.index(s.note.startIndex, offsetBy: min(s.editCursor, s.note.count))
-                        s.note.insert("x", at: idx)
-                        s.editCursor += 1
+                let sample = sampleFrame(rt: rt, counter: counter, at: now) {
+                    switch name {
+                    case "stack", "list", "md-virtual", "tree":
+                        rt.wheel(WheelEvent(dx: 0, dy: -60), at: Vec2(480, 400), now: now)
+                    case "stack-same", "md-same":
+                        rt.invalidate()
+                    case "edit":
+                        rt.update(at: now) { s, _ in
+                            let idx = s.note.index(s.note.startIndex, offsetBy: min(s.editCursor, s.note.count))
+                            s.note.insert("x", at: idx)
+                            s.editCursor += 1
+                        }
+                    case "md-resize", "md-resize-live", "md-beside", "vlist-resize", "vlist-resize-live":
+                        let w: Float = 960.0 - Float((i % 15) * 20)
+                        rt.setViewport(Vec2(w, defaultViewport.y))
+                    case "memo-chat":
+                        rt.update(at: now) { s, _ in
+                            s.activeRow = (s.activeRow + 1) % 80
+                            s.version += 1
+                        }
+                    case "md-stream":
+                        let utf8 = note.utf8
+                        let rawEnd = utf8.index(streamOffset, offsetBy: 12, limitedBy: utf8.endIndex) ?? utf8.endIndex
+                        var endIdx = rawEnd
+                        while endIdx < note.endIndex && endIdx.samePosition(in: note) == nil {
+                            endIdx = utf8.index(after: endIdx)
+                        }
+                        let piece = String(decoding: utf8[streamOffset..<endIdx], as: UTF8.self)
+                        streamOffset = endIdx
+                        rt.update(at: now) { s, _ in
+                            s.reply = (s.reply ?? "") + piece
+                        }
+                    default:
+                        rt.invalidate()
                     }
-                case "md-resize", "md-resize-live", "md-beside", "vlist-resize", "vlist-resize-live":
-                    let w: Float = 960.0 - Float((i % 15) * 20)
-                    rt.setViewport(Vec2(w, defaultViewport.y))
-                case "memo-chat":
-                    rt.update(at: now) { s, _ in
-                        s.activeRow = (s.activeRow + 1) % 80
-                        s.version += 1
-                    }
-                case "md-stream":
-                    let utf8 = note.utf8
-                    let rawEnd = utf8.index(streamOffset, offsetBy: 12, limitedBy: utf8.endIndex) ?? utf8.endIndex
-                    var endIdx = rawEnd
-                    while endIdx < note.endIndex && endIdx.samePosition(in: note) == nil {
-                        endIdx = utf8.index(after: endIdx)
-                    }
-                    let piece = String(decoding: utf8[streamOffset..<endIdx], as: UTF8.self)
-                    streamOffset = endIdx
-                    rt.update(at: now) { s, _ in
-                        s.reply = (s.reply ?? "") + piece
-                    }
-                default:
-                    rt.invalidate()
                 }
-                let sample = sampleFrame(rt: rt, counter: counter, at: now)
                 samples.append(sample)
             }
 
@@ -743,7 +748,7 @@ public enum RuneKitLayoutTextCostApp {
                 let elems = rt.elements()
                 let heapAfter = liveHeapStats()
                 lastCensus = Census(
-                    nodes: elems.count,
+                    nodes: rt.stats.layoutNodes,
                     texts: elems.reduce(0) { $0 + ($1.text != nil ? 1 : 0) },
                     heapBytes: UInt64(max(0, heapAfter.bytes - heapBefore.bytes))
                 )
@@ -758,10 +763,8 @@ public enum RuneKitLayoutTextCostApp {
         guard !values.isEmpty else { return (0, 0, 0) }
         let sorted = values.sorted()
         let n = sorted.count
-        let median: Double = n % 2 == 1
-            ? sorted[n / 2]
-            : (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
-        let p95Idx = min(n - 1, Int(Double(n - 1) * 0.95))
+        let median = sorted[n / 2]
+        let p95Idx = Int((Double(n - 1) * 0.95).rounded())
         let mean = values.reduce(0, +) / Double(n)
         return (median, sorted[p95Idx], mean)
     }
@@ -974,13 +977,13 @@ public enum RuneKitLayoutTextCostApp {
     public static func main() {
         let cli = parseArgs(Array(CommandLine.arguments.dropFirst()))
 
-        FileHandle.standardError.write(Data(
-            "layout_text_cost note: TextSystem.shaped/rebroken, Runtime.layoutNodes, and Rust GlobalAlloc/x29 sampler probe are not exposed by Rune; reporting 0 for shaped/rebroken, elements().count for nodes, and malloc_zone_statistics live deltas for allocs/alloc_bytes.\n".utf8
-        ))
+        #if canImport(Darwin)
+        FileHandle.standardError.write(Data("Allocation metrics track changes in live Darwin malloc blocks and bytes.\n".utf8))
+        #else
+        FileHandle.standardError.write(Data("Heap and allocation metrics are unavailable on this platform and report zero.\n".utf8))
+        #endif
         if cli.mode == "sample" || cli.mode == "heap" {
-            FileHandle.standardError.write(Data(
-                "layout_text_cost warning: --mode \(cli.mode) cannot capture per-alloc x29 stack traces or async thread_get_state(ARM_THREAD_STATE64) without a C/GlobalAlloc shim; writing Darwin malloc_zone_statistics probe records.\n".utf8
-            ))
+            FileHandle.standardError.write(Data("The \(cli.mode) probe records live heap snapshots where supported. Stack traces are unavailable.\n".utf8))
         }
 
         let res = runParity(mode: cli.mode, repeatCount: cli.repeatCount, kb: cli.kb, cases: cli.cases)

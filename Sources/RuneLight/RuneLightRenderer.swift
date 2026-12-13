@@ -33,6 +33,14 @@ public final class LightRenderer: @unchecked Sendable {
     public private(set) var fieldSize: (UInt32, UInt32)
     public private(set) var giSize: (UInt32, UInt32)
     public let outputFormat: MTLPixelFormat
+    public private(set) var outputResolve: OutputResolve = .sdrOpaque
+    public var effectiveOutputResolve: OutputResolve {
+        outputResolve.effective(for: LightOutputFormat(outputFormat))
+    }
+
+    public func setOutputResolve(_ value: OutputResolve) {
+        outputResolve = value.sanitized()
+    }
 
     /// When enabled, also traces each GI cascade's own interval without merging for `inspect().own`.
     public var inspectCascades: Bool = false
@@ -47,6 +55,9 @@ public final class LightRenderer: @unchecked Sendable {
     public internal(set) var giFluencePipeline: MTLComputePipelineState
     public internal(set) var compositePipeline: MTLRenderPipelineState
     public let linearSampler: MTLSamplerState
+    private var streamedField: MTLComputePipelineState?
+    private var resolvingComposite: MTLRenderPipelineState?
+    public private(set) var lastRenderError: Error?
 
     public enum LightShaderPass: String, Sendable, Equatable, CaseIterable {
         case gbuffer
@@ -81,6 +92,7 @@ public final class LightRenderer: @unchecked Sendable {
                 throw LightRendererError.shaderCompileFailed("Missing field_kernel")
             }
             self.fieldPipeline = try device.makeComputePipelineState(function: fn)
+            streamedField = fieldPipeline
         case .shadow:
             guard let fn = lib.makeFunction(name: "shadow_kernel") else {
                 throw LightRendererError.shaderCompileFailed("Missing shadow_kernel")
@@ -111,6 +123,7 @@ public final class LightRenderer: @unchecked Sendable {
             desc.fragmentFunction = fs
             desc.colorAttachments[0].pixelFormat = outputFormat
             self.compositePipeline = try device.makeRenderPipelineState(descriptor: desc)
+            resolvingComposite = compositePipeline
         }
     }
 
@@ -162,7 +175,8 @@ public final class LightRenderer: @unchecked Sendable {
     }
 
     /// `width`×`height` device px output in `outputFormat`. Float targets (`.rgba16Float`, `.rgba32Float`)
-    /// receive linear light; other non-sRGB targets receive a manual sRGB encode plus ±1 LSB dither.
+    /// use the requested resolve mode. Normalized targets use the SDR shoulder,
+    /// with manual sRGB encoding and ±1 LSB dither for ordinary UNORM attachments.
     /// Pass times are recorded only once timing is on (`setTiming(_:)`) and the device supports timestamps.
     public init(
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
@@ -178,10 +192,9 @@ public final class LightRenderer: @unchecked Sendable {
         self.width = max(width, 1)
         self.height = max(height, 1)
         self.outputFormat = outputFormat
-        self.fieldSize = ((self.width + 1) / 2, (self.height + 1) / 2)
-        let gw = max((((self.width + 7) / 8) + 15) / 16 * 16, 16)
-        let gh = max((((self.height + 7) / 8) + 15) / 16 * 16, 16)
-        self.giSize = (gw, gh)
+        let sizes = LightFrameUniforms.sizes(self.width, self.height)
+        self.fieldSize = sizes.field
+        self.giSize = sizes.gi
 
         func makeLib(_ source: String, _ name: String, requiredFunction: String) throws -> MTLLibrary {
             do {
@@ -189,7 +202,7 @@ public final class LightRenderer: @unchecked Sendable {
                     named: "light_\(name)",
                     source: source,
                     requiredFunction: requiredFunction,
-                    bundle: .module,
+                    bundle: RuneLightShaders.resourceBundle,
                     on: device
                 )
             } catch {
@@ -312,6 +325,31 @@ public final class LightRenderer: @unchecked Sendable {
         self.counterSampleBuffer = nil
     }
 
+    /// Only viewport-owned textures change on resize. Cached pipelines
+    /// (including live replacements), uniform buffers and timing stay valid.
+    package func resize(width: UInt32, height: UInt32) throws {
+        let w = max(width, 1), h = max(height, 1)
+        guard w != self.width || h != self.height else { return }
+        let sizes = LightFrameUniforms.sizes(w, h)
+        let next = try Self.makeTargets(device: device, width: w, height: h, fieldSize: sizes.field)
+        self.width = w
+        self.height = h
+        fieldSize = sizes.field
+        gb0Tex = next.gb0
+        gb1Tex = next.gb1
+        fieldTex = next.field
+        visTex = next.vis
+        airTex = next.air
+        if giSize != sizes.gi {
+            giSize = sizes.gi
+            giEmitTex = nil
+            giOccTex = nil
+            giFluenceTex = nil
+            giMergedTexs.removeAll()
+            giOwnTexs.removeAll()
+        }
+    }
+
     private static func makePrimBuffer(device: MTLDevice, capacity: Int) -> MTLBuffer? {
         device.makeBuffer(
             length: max(capacity, 1) * MemoryLayout<Prim>.stride,
@@ -381,16 +419,43 @@ public final class LightRenderer: @unchecked Sendable {
     }
 
     public func buildFrameUniforms(scene: LightScene) -> LightFrameUniforms {
-        let isFloat = outputFormat == .rgba16Float || outputFormat == .rgba32Float
-        let isSRGB = outputFormat == .bgra8Unorm_srgb || outputFormat == .rgba8Unorm_srgb
+        let packed = packFrameResolve(format: LightOutputFormat(outputFormat), resolve: outputResolve)
         return LightFrameUniforms.make(scene: scene, width: width, height: height,
                                        fieldSize: fieldSize, giSize: giSize,
-                                       encode: !isFloat && !isSRGB, extraEmission: scene.emission != nil)
+                                       resolve: packed, extraEmission: scene.emission != nil)
     }
 
     public func hasActiveLighting(_ scene: LightScene) -> Bool {
         let anyEmit = scene.prims.contains { ($0.flags & flagEmissive) != 0 } || scene.emission != nil
         return !(scene.lights.isEmpty && !(anyEmit && scene.settings.gi != nil))
+    }
+
+    // Keep the shipped libraries hot for ordinary SDR and one-tile batches.
+    // Compile the extra kernels on their first use, before recording any passes.
+    private func preparePipelines(streamed: Bool, resolve: Bool) throws {
+        if streamed && streamedField == nil {
+            let lib = try ShaderLibraryCache.load(named: "light_field_streamed",
+                source: RuneLightShaders.streamedFieldShader, requiredFunction: "field_kernel",
+                bundle: RuneLightShaders.resourceBundle, on: device)
+            guard let kernel = lib.makeFunction(name: "field_kernel") else {
+                throw LightRendererError.shaderCompileFailed("Missing streamed field kernel")
+            }
+            streamedField = try device.makeComputePipelineState(function: kernel)
+        }
+        if resolve && resolvingComposite == nil {
+            let lib = try ShaderLibraryCache.load(named: "light_composite_resolve",
+                source: RuneLightShaders.resolvingCompositeShader, requiredFunction: "composite_fragment",
+                bundle: RuneLightShaders.resourceBundle, on: device)
+            guard let vertex = lib.makeFunction(name: "composite_vertex"),
+                  let fragment = lib.makeFunction(name: "composite_fragment") else {
+                throw LightRendererError.shaderCompileFailed("Missing output resolve shader")
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertex
+            desc.fragmentFunction = fragment
+            desc.colorAttachments[0].pixelFormat = outputFormat
+            resolvingComposite = try device.makeRenderPipelineState(descriptor: desc)
+        }
     }
 
     /// Records the lighting passes into `commandBuffer`. Returns `false` if there are no lights and no GI emitters.
@@ -402,19 +467,32 @@ public final class LightRenderer: @unchecked Sendable {
         textTexture: MTLTexture,
         targetTexture: MTLTexture
     ) -> Bool {
+        lastRenderError = nil
         guard hasActiveLighting(scene) else {
             computePasses = 0
             lastFrameTimed = false
             return false
         }
 
-        if scene.prims.count > primCapacity {
-            var nextCap = max(primCapacity, 1)
-            while nextCap < scene.prims.count { nextCap *= 2 }
-            if let resized = Self.makePrimBuffer(device: device, capacity: nextCap) {
+        let streamed = scene.prims.count > lightFieldTile * lightFieldTile
+        let resolve = effectiveOutputResolve != .sdrOpaque
+        do {
+            if scene.prims.count > primCapacity {
+                let limit = min(device.maxBufferLength / MemoryLayout<Prim>.stride, Int(UInt32.max))
+                guard let nextCap = nextStorageCapacity(current: primCapacity, needed: scene.prims.count,
+                                                        maxCapacity: limit),
+                      let resized = Self.makePrimBuffer(device: device, capacity: nextCap) else {
+                    throw LightRendererError.metalUnavailable
+                }
                 primBuffer = resized
                 primCapacity = nextCap
             }
+            try preparePipelines(streamed: streamed, resolve: resolve)
+        } catch {
+            lastRenderError = error
+            computePasses = 0
+            lastFrameTimed = false
+            return false
         }
 
         if !scene.prims.isEmpty {
@@ -438,6 +516,9 @@ public final class LightRenderer: @unchecked Sendable {
                     try ensureOwnTargets()
                 }
             } catch {
+                lastRenderError = error
+                computePasses = 0
+                lastFrameTimed = false
                 return false
             }
         }
@@ -495,14 +576,14 @@ public final class LightRenderer: @unchecked Sendable {
         attachComputeTimestamps(fPassDesc, start: 2, end: 3)
         if let fEnc = commandBuffer.makeComputeCommandEncoder(descriptor: fPassDesc) {
             fEnc.label = "light field"
-            fEnc.setComputePipelineState(fieldPipeline)
+            fEnc.setComputePipelineState(streamed ? (streamedField ?? fieldPipeline) : fieldPipeline)
             fEnc.setBuffer(frameBuffer, offset: 0, index: 0)
             fEnc.setBuffer(primBuffer, offset: 0, index: 1)
             fEnc.setTexture(fieldTex, index: 0)
-            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            let tg = MTLSize(width: lightFieldTile, height: lightFieldTile, depth: 1)
             let ng = MTLSize(
-                width: max((Int(fieldSize.0) + 15) / 16, 1),
-                height: max((Int(fieldSize.1) + 15) / 16, 1),
+                width: max((Int(fieldSize.0) + lightFieldTile - 1) / lightFieldTile, 1),
+                height: max((Int(fieldSize.1) + lightFieldTile - 1) / lightFieldTile, 1),
                 depth: 1
             )
             fEnc.dispatchThreadgroups(ng, threadsPerThreadgroup: tg)
@@ -638,7 +719,7 @@ public final class LightRenderer: @unchecked Sendable {
         attachRenderTimestamps(cPassDesc, start: 20, end: 21)
         if let cEnc = commandBuffer.makeRenderCommandEncoder(descriptor: cPassDesc) {
             cEnc.label = "light composite"
-            cEnc.setRenderPipelineState(compositePipeline)
+            cEnc.setRenderPipelineState(resolve ? (resolvingComposite ?? compositePipeline) : compositePipeline)
             cEnc.setFragmentBuffer(frameBuffer, offset: 0, index: 0)
             cEnc.setFragmentBuffer(primBuffer, offset: 0, index: 1)
             cEnc.setFragmentBuffer(lightBuffer, offset: 0, index: 2)

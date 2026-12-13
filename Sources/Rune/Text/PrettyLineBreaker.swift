@@ -20,6 +20,78 @@ internal import _FoundationICU
 /// `#1023`: a paragraph with a line that holds no text, only an inline box, keeps its greedy
 /// breaks (nothing can slice such a line).
 public enum PrettyLineBreaker {
+    /// Parley's Chromium override. Ordinary ASCII punctuation is decided
+    /// by a pair of characters. Unicode and control characters still use
+    /// the platform segmenter. Hard breaks and protected ranges are handled
+    /// by the caller before applying a soft opportunity.
+    @inline(__always)
+    internal static func asciiPairBreak(
+        previous: UInt16?, before: UInt16, after: UInt16
+    ) -> Bool? {
+        // Keep a run of spaces together, including before closing marks.
+        if before == 32 && after != 32 { return true }
+        guard (33...127).contains(before), (33...127).contains(after) else { return nil }
+        if before == 45 && (48...57).contains(after) { // a-1 may wrap, -1 may not
+            guard let p = previous else { return false }
+            return (48...57).contains(p) || (65...90).contains(p) || (97...122).contains(p)
+        }
+        switch before {
+        case 45, 63: // hyphen or question mark
+            switch after {
+            case 33, 41, 44, 46, 47, 58, 59, 63, 93, 125: return false
+            case 36: return before != 45
+            case 34, 39: return before != 63
+            default: return true
+            }
+        case 36, 39, 40, 47, 48...57, 60, 64, 65...90, 91, 94...96, 97...122, 123, 127:
+            return false
+        default:
+            return after == 40 || after == 60 || after == 91 || after == 123
+        }
+    }
+
+    /// A system typesetter may choose a slash in an identifier or skip an
+    /// opportunity after spaces. Reconsider ASCII pairs up to the last
+    /// fitting cluster, keeping the system decision for Unicode boundaries.
+    /// Counts and protection ranges use the same UTF-16 document positions.
+    internal static func adjustedBreak(
+        _ text: NSString, paragraphStart: Int, cursor: Int, hardEnd: Int,
+        suggested: Int, fitting: Int, protected: [Range<Int>]
+    ) -> Int {
+        let system = cursor + suggested
+        if system >= hardEnd || fitting <= 0 { return suggested }
+        var bound = min(hardEnd, cursor + max(suggested, fitting))
+        while bound < hardEnd && text.character(at: bound) == 32 { bound += 1 }
+        if bound == hardEnd { return bound - cursor }
+        while bound > cursor {
+            if let range = TextNoWrap.enclosingRange(at: bound, in: protected) {
+                bound = range.lowerBound
+                continue
+            }
+            if pairBreak(text, at: bound, start: paragraphStart) ?? (bound == system) {
+                return bound - cursor
+            }
+            bound -= 1
+        }
+        // The caller chooses whether an overlong word may break between
+        // clusters or must overflow to its next regular opportunity.
+        return min(fitting, hardEnd - cursor)
+    }
+
+    @inline(__always)
+    private static func pairBreak(_ units: [UInt16], at boundary: Int) -> Bool? {
+        guard boundary > 0 && boundary < units.count else { return nil }
+        return asciiPairBreak(previous: boundary > 1 ? units[boundary - 2] : nil,
+                              before: units[boundary - 1], after: units[boundary])
+    }
+
+    @inline(__always)
+    internal static func pairBreak(_ text: NSString, at boundary: Int, start: Int) -> Bool? {
+        guard boundary > start && boundary < text.length else { return nil }
+        return asciiPairBreak(previous: boundary > start + 1 ? text.character(at: boundary - 2) : nil,
+                              before: text.character(at: boundary - 1), after: text.character(at: boundary))
+    }
+
     /// Maximum trailing lines of a paragraph considered by `ScoreLineBreaker::Optimize`.
     private static let maxLines = 4
     /// `kOrphansPenalty` on a break immediately before the last word (CSS px^2).
@@ -62,6 +134,7 @@ public enum PrettyLineBreaker {
         fontSizePt: Float,
         scale: Float,
         maxWidthPx: Float,
+        firstIndentPx: Float = 0, continuationIndentPx: Float = 0,
         boxU16: Set<Int> = [],
         noWrapU16: [Range<Int>] = [],
         advanceAtUTF16: ((Int) -> Float)? = nil
@@ -81,7 +154,8 @@ public enum PrettyLineBreaker {
 
         let last = lines[n - 1]
         // `ShouldOptimize`: last line shorter than a third of the line width.
-        guard (last.widthPx - last.trailingWsPx) < (maxWidthPx / 3.0) else { return nil }
+        let lastRoom = maxWidthPx - continuationIndentPx
+        guard lastRoom > 0, (last.widthPx - last.trailingWsPx) < lastRoom / 3 else { return nil }
 
         // Nor when the last line holds a bidi isolate (`\u{2066}`..`\u{2069}`, `#919`).
         let lastRange = NSRange(location: last.u16Start, length: max(0, last.u16End - last.u16Start))
@@ -161,7 +235,10 @@ public enum PrettyLineBreaker {
         let widthCss = maxWidthPx * invScale
         let fitCss = widthCss + epsilon
         let linePenalty = widthCss * fontSizePt * 4.0
-        let chosen = optimal(cands: cands, fit: fitCss, linePenalty: linePenalty)
+        let firstRoom = first == 0 ? firstIndentPx : continuationIndentPx
+        guard firstRoom < maxWidthPx else { return nil }
+        let chosen = optimal(cands: cands, fit: fitCss, firstIndent: firstRoom * invScale,
+                             continuationIndent: continuationIndentPx * invScale, linePenalty: linePenalty)
         guard chosen.count == window.count else { return nil }
 
         let greedyStarts = window.dropFirst().map(\.u16Start)
@@ -262,6 +339,7 @@ public enum PrettyLineBreaker {
         allBreaks: [Int],
         fontSizePt: Float,
         maxWidthPx: Float,
+        firstIndentPx: Float, continuationIndentPx: Float, pixel: Float,
         advanceAtUTF16: (Int) -> Float
     ) -> [Int: CGFloat]? {
         let n = lines.count
@@ -270,7 +348,8 @@ public enum PrettyLineBreaker {
             guard line.u16Start >= 0, line.u16Start <= line.u16End, line.u16End <= units.count else { return nil }
         }
         let last = lines[n - 1]
-        guard (last.widthPx - last.trailingWsPx) < (maxWidthPx / 3.0) else { return nil }
+        let lastRoom = maxWidthPx - continuationIndentPx
+        guard lastRoom > 0, (last.widthPx - last.trailingWsPx) < lastRoom / 3 else { return nil }
         if last.u16End > last.u16Start {
             for i in last.u16Start..<last.u16End {
                 let ch = units[i]
@@ -327,7 +406,10 @@ public enum PrettyLineBreaker {
 
         let fitCss = maxWidthPx + epsilon
         let linePenalty = maxWidthPx * fontSizePt * 4.0
-        let chosen = optimal(cands: cands, fit: fitCss, linePenalty: linePenalty)
+        let firstRoom = first == 0 ? firstIndentPx : continuationIndentPx
+        guard firstRoom < maxWidthPx else { return nil }
+        let chosen = optimal(cands: cands, fit: fitCss, firstIndent: firstRoom,
+                             continuationIndent: continuationIndentPx, linePenalty: linePenalty)
         guard chosen.count == windowCount else { return nil }
 
         var changed = false
@@ -343,8 +425,8 @@ public enum PrettyLineBreaker {
         var from = 0
         for k in 0..<(windowCount - 1) {
             let bIdx = chosen[k]
-            let roomPx = (cands[bIdx].ifBreakCss - cands[from].noBreakCss) + 0.5
-            caps[first + k] = CGFloat(max(1.0, roomPx))
+            let room = (cands[bIdx].ifBreakCss - cands[from].noBreakCss) + 0.5 * pixel
+            caps[first + k] = CGFloat(max(pixel, room))
             from = bIdx
         }
         return caps.isEmpty ? nil : caps
@@ -355,7 +437,9 @@ public enum PrettyLineBreaker {
     /// boxes are in logical points. Emergency breaks may only fall between graphemes.
     internal static func wrap(
         _ text: String, width: Float, fontSize: Float, wrapAnywhere: Bool, pretty: Bool,
-        utf8Start: Int = 0, pillRanges: [Range<Int>] = [], noWrapRanges: [Range<Int>] = [],
+        utf8Start: Int = 0, pillRanges: [Range<Int>] = [], barePillStarts: Set<Int> = [],
+        noWrapRanges: [Range<Int>] = [],
+        firstIndent: Float = 0, continuationIndent: Float = 0, pixel: Float = 1,
         measure: (Character, Int) -> (advance: Float, leadingBox: Float, trailingBox: Float)
     ) -> [(start: Int, text: String, width: Float)] {
         struct Edge {
@@ -422,25 +506,26 @@ public enum PrettyLineBreaker {
         let standard = Set(lineBreakOpportunities(in: ns, from: 0, to: ns.length))
         let natural = BrowserSegmentation.dictionaryBreaks(standard, in: text, words: false)
         func canBreak(_ boundary: Int) -> Bool {
-            boundary == end || (!isSuppressed(boundary) && natural.contains(edges[boundary].utf16))
-        }
-        #elseif !canImport(CoreText) && canImport(_FoundationICU)
-        let utf16 = utf16Units(of: text)
-        let sortedBreaks = lineBreakOpportunities(inUTF16: utf16)
-        func canBreak(_ boundary: Int) -> Bool {
             if boundary == end { return true }
             if isSuppressed(boundary) { return false }
-            let target = edges[boundary].utf16
-            let idx = partitionPoint(sortedBreaks) { $0 < target }
-            return idx < sortedBreaks.count && sortedBreaks[idx] == target
+            let at = edges[boundary].utf16
+            return pairBreak(ns, at: at, start: 0) ?? natural.contains(at)
         }
+        #else
+        #if !canImport(CoreText) && canImport(_FoundationICU)
+        let utf16 = utf16Units(of: text)
+        let sortedBreaks = lineBreakOpportunities(inUTF16: utf16)
+        func pair(at offset: Int) -> Bool? { pairBreak(utf16, at: offset) }
         #else
         let ns = text as NSString
         let sortedBreaks = lineBreakOpportunities(in: ns, from: 0, to: ns.length)
+        func pair(at offset: Int) -> Bool? { pairBreak(ns, at: offset, start: 0) }
+        #endif
         func canBreak(_ boundary: Int) -> Bool {
             if boundary == end { return true }
             if isSuppressed(boundary) { return false }
             let target = edges[boundary].utf16
+            if let forced = pair(at: target) { return forced }
             let idx = partitionPoint(sortedBreaks) { $0 < target }
             return idx < sortedBreaks.count && sortedBreaks[idx] == target
         }
@@ -450,7 +535,8 @@ public enum PrettyLineBreaker {
             var ranges: [Range<Int>] = []
             var lo = 0
             while lo < end {
-                let available = caps[ranges.count].map(Float.init) ?? width
+                let room = ranges.isEmpty ? width : max(pixel, width + firstIndent - continuationIndent)
+                let available = caps[ranges.count].map(Float.init) ?? room
                 var hi = lo
                 var regularBreak: Int?
                 var emergencyBreak: Int?
@@ -469,7 +555,7 @@ public enum PrettyLineBreaker {
                         while breakCursor < sortedBreaks.count && sortedBreaks[breakCursor] < u16 {
                             breakCursor += 1
                         }
-                        let isNatural = breakCursor < sortedBreaks.count && sortedBreaks[breakCursor] == u16
+                        let isNatural = pair(at: u16) ?? (breakCursor < sortedBreaks.count && sortedBreaks[breakCursor] == u16)
                         #endif
                         if isNatural { regularBreak = hi }
                         else if wrapAnywhere { emergencyBreak = hi }
@@ -488,11 +574,31 @@ public enum PrettyLineBreaker {
                     let proposed = utf8Start + edges[hi].utf8
                     let index = partitionPoint(pillRanges) { $0.upperBound <= proposed }
                     if index < pillRanges.count {
-                        let start = pillRanges[index].lowerBound - utf8Start
-                        if edges[lo].utf8 < start && start < edges[hi].utf8 {
+                        let range = pillRanges[index]
+                        let start = range.lowerBound - utf8Start
+                        if edges[lo].utf8 <= start && start <= edges[hi].utf8 {
                             let pillEdge = partitionPoint(edges) { $0.utf8 < start }
-                            if !isSuppressed(pillEdge) {
-                                hi = pillEdge
+                            // A lead box belongs with its first visible cluster.
+                            // Directional isolates alone do not count as a label.
+                            var label = pillEdge
+                            while label < end, utf8Start + edges[label].utf8 < range.upperBound,
+                                  text[edges[label].index].unicodeScalars.allSatisfy({ $0.properties.isDefaultIgnorableCodePoint }) {
+                                label += 1
+                            }
+                            if label >= hi || !barePillStarts.contains(range.lowerBound) {
+                                // Keep adjacent punctuation (for example an opening
+                                // parenthesis before a URL) with the box in logical
+                                // order. Stop at whitespace or the preceding chip.
+                                let floor = index > 0 ? pillRanges[index - 1].upperBound - utf8Start : 0
+                                var lead = pillEdge
+                                while lead > lo, edges[lead - 1].utf8 >= floor,
+                                      !text[edges[lead - 1].index].isWhitespace { lead -= 1 }
+                                if lead > lo && !isSuppressed(lead) {
+                                    hi = lead
+                                } else if label >= hi && label < end {
+                                    hi = label + 1
+                                    while hi < end && isSuppressed(hi) { hi += 1 }
+                                }
                             }
                         }
                     }
@@ -520,18 +626,27 @@ public enum PrettyLineBreaker {
                 return (idx <= end && edges[idx].utf16 == u16) ? edges[idx].x : 0
             }
             #if !canImport(CoreText) && canImport(_FoundationICU)
+            #if os(WASI) && RUNE_BROWSER_TEXT
+            // The browser dictionary can add breaks for scripts without spaces.
+            // Reuse those boundaries when rebalancing the final lines.
+            let utf16 = utf16Units(of: text)
+            let sortedBreaks = natural.sorted()
+            #endif
             let prettyBreaks = localNoWrapU16.isEmpty
                 ? sortedBreaks
                 : sortedBreaks.filter { !TextNoWrap.isBreakSuppressed(at: $0, in: localNoWrapU16) }
             if let caps = prettyLineCapsUTF16(lines: info, units: utf16, allBreaks: prettyBreaks,
-                                              fontSizePt: fontSize, maxWidthPx: width,
-                                              advanceAtUTF16: xForU16) {
+                                              fontSizePt: fontSize, maxWidthPx: width + firstIndent,
+                                              firstIndentPx: firstIndent, continuationIndentPx: continuationIndent,
+                                              pixel: pixel, advanceAtUTF16: xForU16) {
                 let revised = wrapLines(caps: caps)
                 if revised.count == ranges.count { ranges = revised }
             }
             #else
             if let caps = prettyLineCaps(lines: info, in: ns, fontSizePt: fontSize, scale: 1,
-                                         maxWidthPx: width, noWrapU16: localNoWrapU16,
+                                         maxWidthPx: width + firstIndent,
+                                         firstIndentPx: firstIndent, continuationIndentPx: continuationIndent,
+                                         noWrapU16: localNoWrapU16,
                                          advanceAtUTF16: xForU16) {
                 let revised = wrapLines(caps: caps)
                 if revised.count == ranges.count { ranges = revised }
@@ -556,16 +671,23 @@ public enum PrettyLineBreaker {
     }
 
     /// Optimal line breaks using Blink's DP (`ComputeScores` / `ComputeBreakPoints`).
-    private static func optimal(cands: [Candidate], fit: Float, linePenalty: Float) -> [Int] {
+    private static func optimal(cands: [Candidate], fit: Float, firstIndent: Float,
+                                continuationIndent: Float, linePenalty: Float) -> [Int] {
         var scores: [(score: Float, prev: Int, lines: Int)] = [(0, 0, 0)]
         scores.reserveCapacity(cands.count)
-        var active = 0
+        // Keep start zero separate: its usable width can be larger or
+        // smaller than every subsequent line. The monotone active window
+        // and its pruning bound apply only to the equal-width continuations.
+        var active = 1
+        let continuationFit = fit - continuationIndent
         for end in 1..<cands.count {
             let isLast = (end == cands.count - 1)
-            var best = Float.greatestFiniteMagnitude
+            let firstDelta = fit - firstIndent - cands[end].ifBreakCss
+            var best = firstDelta < 0 ? overfull
+                : (isLast ? lastLinePenaltyMultiplier * cands[0].penalty : firstDelta * firstDelta)
             var bestPrev = 0
             var bestHope: Float = 0
-            let startEdge = cands[end].ifBreakCss - fit
+            let startEdge = cands[end].ifBreakCss - continuationFit
             for start in active..<end {
                 let startScore = scores[start].score
                 if startScore + bestHope >= best {
@@ -595,6 +717,8 @@ public enum PrettyLineBreaker {
             scores.append((best + cands[end].penalty + linePenalty, bestPrev, scores[bestPrev].lines + 1))
         }
         var out: [Int] = []
+        // The final score already knows how many predecessors we will visit.
+        out.reserveCapacity(scores.last?.lines ?? 0)
         var i = cands.count - 1
         while i > 0 {
             out.append(i)

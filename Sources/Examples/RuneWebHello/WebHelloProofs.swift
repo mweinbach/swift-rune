@@ -1,7 +1,7 @@
 import Foundation
 import Rune
 
-/// Port of all 10 browser regression proof modules in `examples/web-hello/src/`:
+/// Upstream regression fixtures from `examples/web-hello/src/` and additional Swift host checks.
 /// - `a11y-proof` (`a11y_proof.rs`)
 /// - `aria-proof` (`aria_proof.rs`)
 /// - `auto-complete-proof` (`auto_complete_proof.rs`)
@@ -25,6 +25,19 @@ enum WebHelloProofs {
         "keyboard-resize",
         "pointer-lock-proof",
         "popup-modal-proof",
+        "pose-proof",
+        "retained-scroll",
+        "in-canvas",
+        "islands",
+        "turns",
+        "share",
+        "capture",
+        "clipboard",
+        "outlines",
+        "live-wake",
+        "loop-only",
+        "browser-host",
+        "dev-state",
         "rtl-proof",
         "textbox-mirror-proof",
     ]
@@ -54,6 +67,33 @@ enum WebHelloProofs {
             try makePointerLockProofApp(arguments: arguments).run()
         case "popup-modal-proof":
             try makePopupModalProofApp(arguments: arguments).run()
+        case "share":
+            try makeShareProofApp(arguments: arguments).run()
+        case "capture":
+            try makeCaptureProofApp(arguments: arguments).run()
+        case "clipboard":
+            try makeClipboardProofApp(arguments: arguments).run()
+        case "outlines":
+            try makeOutlinesProofApp(arguments: arguments).run()
+        case "browser-host":
+            try makeBrowserHostProofApp(arguments: arguments).run()
+        case "loop-only":
+            try makeLoopProofApp(arguments: arguments).run()
+        case "live-wake":
+            try makeLiveWakeProofApp(arguments: arguments).run()
+        case "dev-state":
+            try makeDevStateProofApp(arguments: arguments).run()
+        case "turns":
+            try runWebTurns(arguments: arguments)
+        case "islands":
+            try makeIslandsProofApp(arguments: arguments).run()
+        case "in-canvas":
+            try makeInCanvasProofApp(arguments: arguments).run()
+        case "pose-proof":
+            try makePoseProofApp(retained: !arguments.contains("--plain"), gpuFirst: arguments.contains("--gpu-first"),
+                                 arguments: arguments.filter { $0 != "--plain" && $0 != "--gpu-first" }).run()
+        case "retained-scroll":
+            try makeRetainedScrollProofApp(arguments: arguments).run()
         case "rtl-proof":
             try makeRtlProofApp(arguments: arguments).run()
         case "textbox-mirror-proof":
@@ -62,6 +102,247 @@ enum WebHelloProofs {
             RuneStandardIO.error("unknown web-hello proof '\(name)'; available: \(allNames.joined(separator: ", "))\n")
             Foundation.exit(2)
         }
+    }
+
+    /// A browser test drives the two halves independently and verifies the
+    /// resulting colors after the asynchronous host answers.
+    static func makeShareProofApp(arguments: [String] = []) -> App<Color> {
+        func answer(_ color: inout Color, _ result: ShareResult, _ tx: inout Tx) {
+            switch result {
+            case .success("navigator.share"): color = Color(r: 0, g: 1, b: 0)
+            case .success(nil): color = Color(r: 0, g: 0, b: 1)
+            case .failure(.failed): color = Color(r: 1, g: 0, b: 0)
+            case .failure(.unsupported): color = Color(r: 1, g: 0, b: 1)
+            case .failure, .success: color = .white
+            }
+        }
+        let link = Share().title("Notes").text("Read this").url("https://example.com/notes/42")
+        return App(title: "Share", size: Vec2(120, 80), state: Color.black) { color, _ in
+            el().sizeFull().bg(color)
+                .child(el().absolute(x: 0, y: 0).size(60, 80).key("share").onPress { _, tx in
+                    tx.share(link, at: "share", answer)
+                })
+                .child(el().absolute(x: 60, y: 0).size(60, 80).onPress { _, tx in
+                    tx.share(link.file("notes.pdf"), at: Vec2(90, 40), answer)
+                })
+        }.args(arguments)
+    }
+
+    /// A reload restores the byte before setup. A fresh or release launch
+    /// starts at zero. A duplicate restore or wrong order is visible in red.
+    static func makeDevStateProofApp(arguments: [String] = []) -> App<UInt8> {
+        App(title: "Reload", size: Vec2(96, 48), state: UInt8(0)) { phase, _ in
+            let color = phase == 3 ? Color(r: 0, g: 1, b: 0)
+                : phase == 1 ? Color(r: 0, g: 0, b: 1) : Color(r: 1, g: 0, b: 0)
+            return el().sizeFull().bg(color)
+        }
+        .setup { phase, _ in phase = phase == 2 ? 3 : phase == 0 ? 1 : 255 }
+        .devState(save: { [$0] }, restore: { phase, bytes in
+            phase = phase == 0 && bytes == [1] ? 2 : 255
+        })
+        .args(arguments)
+    }
+
+    /// Live opacity changes the painted instance in place. The static
+    /// siblings make the sparse transfer measurable.
+    static func makeLoopProofApp(arguments: [String]) -> App<Void> {
+        let alpha = Tween<Float>.linear(from: 0.15, to: 0.95, duration: 30)
+        return App(title: "Loop updates", size: Vec2(160, 80), state: ()) { _, _ in
+            var view: El<Void> = el().sizeFull().bg(.black)
+            for index in 0..<12 {
+                view = view.child(el().absolute(x: Float(index * 12), y: 56).size(8, 8).bg(.white))
+            }
+            return view.child(el().absolute(x: 15, y: 12).size(100, 24).bg(.black).clipSoft(0)
+                .child(el().key("strip").absolute(x: 10, y: 4).size(40, 16).bg(.white)
+                    .liveOpacity(alpha.binding)))
+        }
+        .cpuFirst(.off).args(arguments)
+    }
+
+    struct LiveWakeProof {
+        let offset = Live<Vec2>(.zero)
+        var nextStep: Int?
+    }
+
+    /// A poll publishes paint-only geometry and asks for a later timer.
+    /// Its own live publication must not hurry that timer into the next RAF.
+    static func makeLiveWakeProofApp(arguments: [String] = []) -> App<LiveWakeProof> {
+        App(title: "Live wake", size: Vec2(160, 40), state: LiveWakeProof()) { state, _ in
+            el().sizeFull().bg(.black)
+                .child(el().key("bar").size(12, 8).bg(.white).liveOffset(state.offset.binding))
+                .onPress { state, _ in state.nextStep = 1 }
+        }
+        .poll { state, _, tx in
+            // Pointer activation runs a synchronous DOM commit before the
+            // first visible draw. Drive the timer from drawable frames.
+            guard !tx.inputWaiting(), let step = state.nextStep else { return false }
+            state.offset.set(Vec2(Float(step * 8), 0))
+            if step < 5 {
+                state.nextStep = step + 1
+                tx.wakeAfter(0.08)
+            } else {
+                state.nextStep = nil
+            }
+            return false
+        }
+        .cpuFirst(.off).args(arguments)
+    }
+
+    /// Diagram paths use the same Windfoil records as glyphs. This fixture
+    /// exercises real records even on browsers that supply only font bitmaps.
+    static func makeOutlinesProofApp(arguments: [String] = []) -> App<Bool> {
+        let ellipse = DiagramPathSpec.ellipse(center: Vec2(20, 20), rx: 18, ry: 18)
+        let pill = DiagramPathSpec.roundedRect([0, 0, 40, 32], radius: 8)
+        return App(title: "Outline store", size: Vec2(120, 80), state: false) { expanded, _ in
+            var paths = Shape().fillDiagramPath(ellipse, color: Color(r: 1, g: 0, b: 0))
+            if expanded {
+                paths = paths.fillDiagramPathAt(pill, offset: Vec2(60, 4), color: Color(r: 0, g: 1, b: 0))
+            }
+            return el().sizeFull().bg(.black)
+                .child(canvas(paths).key("shapes").absolute(x: 10, y: 20).size(100, 40))
+                .onPress { expanded, _ in expanded.toggle() }
+        }.cpuFirst(.off).args(arguments)
+    }
+
+    /// The page supplies an isolated clipboard endpoint. Green requires both
+    /// a successful image write and a correctly reported text denial.
+    static func makeClipboardProofApp(arguments: [String] = []) -> App<Int> {
+        App(title: "Clipboard", size: Vec2(120, 80), state: 0) { mask, _ in
+            let background = mask == 3 ? Color(r: 0, g: 1, b: 0)
+                : mask >= 4 ? Color(r: 1, g: 0, b: 0) : Color.black
+            return el().sizeFull().bg(background)
+                .child(el().absolute(x: 0, y: 0).size(60, 80).onPress { _, tx in
+                    let pixels = Pixels.fromRGBA(width: 2, height: 1, rgba: [255, 0, 0, 255, 0, 255, 0, 255])
+                    tx.copyImageThen(pixels) { (mask: inout Int, result, _) in
+                        if case .success = result { mask |= 1 } else { mask |= 4 }
+                    }
+                })
+                .child(el().absolute(x: 60, y: 0).size(60, 80).onPress { _, tx in
+                    tx.copyThen("denied") { (mask: inout Int, result, _) in
+                        if case .failure(.failed) = result { mask |= 2 } else { mask |= 8 }
+                    }
+                })
+        }.cpuFirst(.off).args(arguments)
+    }
+
+    /// A red card is partially covered by a blue sibling. Its isolated subtree
+    /// must stay red while a capture from the same part of the screen is blue.
+    static func makeCaptureProofApp(arguments: [String] = []) -> App<Int> {
+        App(title: "Capture", size: Vec2(120, 80), state: 0) { mask, _ in
+            let red = Color(r: 1, g: 0, b: 0)
+            let blue = Color(r: 0, g: 0, b: 1)
+            let status = mask == 31 ? Color(r: 0, g: 1, b: 0) : (mask >= 32 ? red : Color.black)
+            return el().sizeFull().bg(status)
+                .child(el().key("behind").absolute(x: 2, y: 2).size(60, 24).bg(red))
+                .child(el().absolute(x: 2, y: 2).size(30, 24).bg(blue))
+                .onPress { state, tx in
+                    state = 0
+                    tx.captureFrameRect(x: 4, y: 5, width: 13, height: 7) { (mask: inout Int, result, _) in
+                        guard case .success(let frame) = result,
+                              frame.rgba.prefix(4).elementsEqual([0, 0, 255, 255]) else { mask |= 32; return }
+                        mask |= 1
+                    }
+                    tx.captureFrameRectLinear(x: 36, y: 6, width: 8, height: 3) { (mask: inout Int, result, _) in
+                        guard case .success(let frame) = result, let pixel = frame.rgba.first,
+                              pixel.x > 0.98, pixel.y < 0.02, pixel.z < 0.02, pixel.w > 0.98 else { mask |= 64; return }
+                        mask |= 2
+                    }
+                    tx.captureSubtree("behind") { (mask: inout Int, result, _) in
+                        guard case .success(let pixels) = result, let image = pixels.toRGBA(),
+                              image.width >= 30, image.height >= 12,
+                              image.rgba.prefix(4).elementsEqual([255, 0, 0, 255]) else { mask |= 128; return }
+                        mask |= 4
+                    }
+                    tx.captureFrameRect(x: -32, y: -40, width: 5, height: 7) { (mask: inout Int, result, _) in
+                        if case .failure(.emptyRect) = result { mask |= 8 } else { mask |= 256 }
+                    }
+                    tx.captureSubtree("absent") { (mask: inout Int, result, _) in
+                        if case .failure = result { mask |= 16 } else { mask |= 512 }
+                    }
+                }
+        }.cpuFirst(.off).args(arguments)
+    }
+
+    final class IslandControls {
+        var handle: IslandHandle?
+        var owner: AppHandle<Bool>?
+
+        static func shared() -> WebIsland<Bool> {
+            WebIsland("shared") { active, _ in
+                el().sizeFull().bg(active ? Color(r: 0, g: 1, b: 0) : Color(r: 1, g: 0, b: 0))
+                    .onPress { value, _ in value.toggle() }
+            }.size(Vec2(100, 72))
+        }
+
+        func toggleMount() {
+            if let handle {
+                handle.unmount()
+                self.handle = nil
+            } else {
+                handle = owner?.mountWebIsland(Self.shared())
+            }
+        }
+    }
+
+    /// The white right edge mounts or retires the shared-state canvas. The
+    /// third canvas is an independently started app in the same WASI module.
+    static func makeIslandsProofApp(arguments: [String] = []) -> App<Bool> {
+        let controls = IslandControls()
+        var root = App(title: "Shared", size: Vec2(100, 72), state: false) { active, _ in
+            el().sizeFull().bg(active ? Color(r: 0, g: 1, b: 0) : Color(r: 1, g: 0, b: 0))
+                .child(el().absolute(x: 0, y: 0).size(70, 72).onPress { value, _ in value.toggle() })
+                .child(el().absolute(x: 70, y: 0).size(30, 72).bg(.white)
+                    .onPress { _, _ in controls.toggleMount() })
+        }.canvasId("primary").args(arguments)
+        controls.handle = root.webIslandWith(IslandControls.shared())
+        controls.owner = root.handle()
+        let independent = App(title: "Independent", size: Vec2(100, 72), state: false) { active, _ in
+            el().sizeFull().bg(active ? Color(r: 1, g: 1, b: 0) : Color(r: 0, g: 0, b: 1))
+                .onPress { value, _ in value.toggle() }
+        }.canvasId("other")
+        _ = root.window(AppWindowSpec.fromApp("independent", independent))
+        return root
+    }
+
+    /// One independently hosted child and a click-through HUD share this canvas.
+    /// Each color is a readback target in the browser interaction test.
+    static func makeInCanvasProofApp(arguments: [String] = []) -> App<Bool> {
+        var main = App(title: "One canvas", size: Vec2(320, 240), state: false) { state, _ in
+            el().sizeFull().bg(state ? Color(r: 1, g: 0, b: 0) : Color(r: 0, g: 0, b: 1))
+                .onPress { pressed, _ in pressed.toggle() }
+        }.args(arguments)
+        let child = App(title: "Child", size: Vec2(196, 132), state: 0) { state, _ in
+            let pressed = Color(r: 0, g: 1, b: 0)
+            let typed = Color(r: 1, g: 0, b: 1)
+            return el().sizeFull().bg(state == 0 ? .white : state == 1 ? pressed : typed)
+                .onPress { count, _ in count += 1 }
+        }.onKey { value, _, _ in value = 2; return true }
+        _ = main.window(AppWindowSpec.fromApp("child", child).logicalPosition((24, 32)))
+        let hud = OverlaySpec(name: "Swatch", size: Vec2(72, 26), edge: .bottom, margin: 10,
+                              makeState: { false }) { _, _ in
+            el().sizeFull().bg(Color(r: 1, g: 1, b: 0))
+        }
+        return main.overlay(hud) { $0.show() }
+    }
+
+    /// Browser retained-scroll fixture with static siblings on either side
+    /// of the moving paint range. The top stripe changes after a row press.
+    static func makeRetainedScrollProofApp(arguments: [String] = []) -> App<Int> {
+        App(title: "Rune retained wheel", size: Vec2(320, 240), state: 0) { state, _ in
+            let rows: [El<Int>] = (0..<24).map { i in
+                let color = i % 2 == 0 ? Color(r: 0.75, g: 0.2, b: 0.2) : Color(r: 0.2, g: 0.5, b: 0.9)
+                return el().key("row-\(i)").size(200, 36).bg(color).clipX().clipY()
+                    .onPress { value, _ in value = i + 1 }
+                    .child(el().absolute(x: 8, y: 4).size(10, 28).bg(.white))
+            }
+            let spec = RetainedLayerSpec(id: 1).withScroll(.vertical(.vertical(0, 960), initialY: 0))
+            let scroller: El<Int> = col().key("scroller").absolute(x: 20, y: 40).size(200, 160)
+                .scroll().gap(4).children(rows).retainedLayer(spec)
+            return el().sizeFull().bg(.black)
+                .child(el().absolute(x: 0, y: 0).size(320, 24).bg(state == 0 ? .white : .black))
+                .child(scroller)
+                .child(el().absolute(x: 140, y: 80).size(120, 60).bg(Color(r: 0.9, g: 0.75, b: 0.2)))
+        }.args(arguments)
     }
 
     // MARK: - 1. a11y_proof.rs
@@ -463,15 +744,10 @@ enum WebHelloProofs {
 
     private static let smallSVG = Data(##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#2060a0"/></svg>"##.utf8)
     private static let wideSVG = Data(##"<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="1"><rect width="5000" height="1" fill="#2060a0"/></svg>"##.utf8)
-    // Minimal 1x1 blue PNG for cursor & decode fixture.
-    private static let tinyPNG: [UInt8] = [
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
-        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
-        0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x20, 0x60, 0xF8, 0xCF,
-        0x00, 0x00, 0x01, 0x22, 0x00, 0xC3, 0xC4, 0x52, 0xC7, 0xD2, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ]
+    // Embedded 12 × 6 fixtures from examples/web-hello/assets so the WASI
+    // reactor can render the custom cursor and test real raster downsampling.
+    private static let proofPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAGAQMAAADNIO3CAAAAA1BMVEXQcDAjFUGwAAAAC0lEQVQI12NgQAcAABIAAe+JVKQAAAAASUVORK5CYII=")!
+    private static let proofJPEG = Data(base64Encoded: "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAGAAwDAREAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAcI/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8An7TqKAP/2Q==")!
 
     struct ImageProofState: Sendable {
         var cache: ImageCache? = nil
@@ -479,7 +755,7 @@ enum WebHelloProofs {
     }
 
     static func makeImageProofApp(scaled: Bool, arguments: [String] = []) -> App<ImageProofState> {
-        let cursorImg = CursorImage(png: tinyPNG, hot: SIMD2<Float>(1.0, 2.0))
+        let cursorImg = CursorImage(png: Array(proofPNG), hot: SIMD2<Float>(1.0, 2.0))
         let app = App<ImageProofState>(
             title: scaled ? "Image scaled proof" : "Image proof",
             size: Vec2(390, 760),
@@ -525,17 +801,24 @@ enum WebHelloProofs {
                     s.cache = cache
                     if scaled {
                         s.images = [
-                            ("png_scaled", cache.loadScaled(Data(tinyPNG), sizePt: 3.0, scale: 2.0)),
+                            ("jpeg_scaled", cache.loadScaled(proofJPEG, sizePt: 3.0, scale: 2.0)),
+                            ("jpeg_no_upscale", cache.loadScaled(proofJPEG, sizePt: 32.0, scale: 2.0)),
+                            ("png_scaled", cache.loadScaled(proofPNG, sizePt: 3.0, scale: 2.0)),
                             ("svg_load", cache.load(smallSVG)),
                             ("svg_wide", cache.load(wideSVG)),
                             ("svg_scaled", cache.loadScaled(smallSVG, sizePt: 32.0, scale: 2.0)),
                         ]
                     } else {
                         s.images = [
-                            ("png", cache.load(Data(tinyPNG))),
+                            ("jpeg", cache.load(proofJPEG)),
+                            ("png", cache.load(proofPNG)),
                         ]
                     }
                 }
+            }
+            .poll { s, _, _ in
+                for (name, image) in s.images { WebHelloReports.image(name, image, scaled: scaled) }
+                return false
             }
             .args(arguments)
     }
@@ -556,7 +839,7 @@ enum WebHelloProofs {
     }
 
     static func makeInputProofApp(arguments: [String] = []) -> App<InputProofState> {
-        App<InputProofState>(
+        let app = App<InputProofState>(
             title: "Input proof",
             size: Vec2(390, 760),
             state: InputProofState(),
@@ -569,12 +852,12 @@ enum WebHelloProofs {
                             .onSubmit { s, _, _ in s.submits += 1 }
                     )
                     .child(
-                        textInput(key: "single", \.single).label("Single line").nowrap()
+                        textInput(key: "single", \.single).label("Single line").singleLine()
                             .font(Tok.Typography.body).wFull().h(48)
                             .onSubmit { s, _, _ in s.submits += 1 }
                     )
                     .child(
-                        textInput(key: "secret", \.secret).label("Secret").nowrap()
+                        textInput(key: "secret", \.secret).label("Secret").singleLine()
                             .font(Tok.Typography.body).wFull().h(48)
                             .onSubmit { s, _, _ in s.submits += 1 }
                     )
@@ -586,8 +869,10 @@ enum WebHelloProofs {
                     )
             }
         )
-        .poll { s, _, tx in
+        let handle = app.handle()
+        return app.poll { s, _, tx in
             s.lastWindowVisible = tx.windowVisible()
+            WebHelloReports.input(s, visible: handle.isVisible)
             return false
         }
         .onKey { s, ev, _ in
@@ -604,26 +889,38 @@ enum WebHelloProofs {
         var zoom: Float = 1.0
         var secondary: UInt32 = 0
         var middle: UInt32 = 0
-        var wheelCount: Int = 0
+        var clicks: [(String, Mods)] = []
+        var wheels: [WheelEvent] = []
+        var keys: [WebHelloReports.KeyDown] = []
+        var keyUps: [Key] = []
+        var physicalMods: [Mods] = []
+        var visible = false
+        var drags: [(DragPhase, Bool)] = []
+        let scroll = WebHelloReports.Scroll()
         var pinches: [Float] = []
         var focusLost: UInt32 = 0
         var hovered: Bool = false
         var edit = TextEdit("")
     }
 
-    static func makeInputAuditApp(mediaKeys: Bool, arguments: [String] = []) -> App<InputAuditState> {
+    static func makeInputAuditApp(mediaKeys: Bool, zoom: Float = 1, arguments: [String] = []) -> App<InputAuditState> {
         var app = App<InputAuditState>(
             title: "Input audit",
             size: Vec2(450, 600),
-            state: InputAuditState(),
+            state: InputAuditState(zoom: zoom),
             view: { s, cx in
                 cx.zoom(s.zoom)
+                WebHelloReports.audit(s, visible: s.visible)
+                func button(_ name: String) -> El<InputAuditState> {
+                    el().key(name).size(120, 60).onPress { st, tx in st.clicks.append((name, tx.mods)) }
+                }
                 return col()
                     .wFull().hFull()
+                    .onKeyUp { st, ev, _ in st.keyUps.append(ev.key); return true }
                     .child(
                         row().h(60)
-                            .child(el().key("left").size(120, 60).onClick { _ in })
-                            .child(el().key("right").size(120, 60).onClick { _ in })
+                            .child(button("left"))
+                            .child(button("right"))
                     )
                     .child(
                         row().h(60)
@@ -631,22 +928,28 @@ enum WebHelloProofs {
                                 el()
                                     .key("drag").size(120, 60).focusable(true)
                                     .onHoverChange { st, h, _ in st.hovered = h }
+                                    .onDrag { st, d, _ in st.drags.append((d.phase, d.cancelled())) }
                                     .onSecondaryPressLocal { st, _, _ in st.secondary += 1 }
                                     .onMiddlePress { st, _ in st.middle += 1 }
                                     .onPhysicalInput { st, ev, _ in
-                                        if case .focusLost = ev { st.focusLost += 1; return true }
-                                        return false
+                                        switch ev {
+                                        case .modifiers(let mods): st.physicalMods.append(mods)
+                                        case .focusLost: st.focusLost += 1
+                                        case .key: return false
+                                        }
+                                        return true
                                     }
                             )
                             .child(
                                 el()
                                     .key("wheel").size(120, 60).hit()
-                                    .onWheel { st, _, _ in st.wheelCount += 1; return true }
+                                    .onWheel { st, ev, _ in st.wheels.append(ev); return true }
                                     .onMagnify { st, ev, _ in st.pinches.append(ev.delta); return true }
                             )
                     )
                     .child(
                         el().key("scroller").size(240, 100).scrollXY()
+                            .onScrollOffset(s.scroll.record)
                             .child(el().size(1200, 1200))
                     )
                     .child(
@@ -655,11 +958,18 @@ enum WebHelloProofs {
                     )
             }
         )
-        .args(arguments)
-        if mediaKeys {
-            app = app.mediaKeys(true)
+        .onKey { s, ev, tx in
+            s.keys.append(WebHelloReports.KeyDown(ev, tx))
+            return true
         }
-        return app
+        .args(arguments)
+        if mediaKeys { app = app.mediaKeys(true) }
+        let handle = app.handle()
+        return app.poll { s, _, _ in
+            s.visible = handle.isVisible
+            WebHelloReports.audit(s, visible: s.visible)
+            return false
+        }
     }
 
     struct KeyboardResizeState: Sendable {
@@ -681,7 +991,8 @@ enum WebHelloProofs {
             title: "Keyboard resize proof",
             size: Vec2(390, 699),
             state: KeyboardResizeState(),
-            view: { _, _ in
+            view: { s, _ in
+                WebHelloReports.keyboard(s)
                 let header: El<KeyboardResizeState> = row().wFull().h(56).p(8).gap(8)
                     .child(
                         el()
@@ -694,7 +1005,7 @@ enum WebHelloProofs {
                             .font(Tok.Typography.body).size(220, 40).readOnly(true)
                     )
                 let secretInput: El<KeyboardResizeState> = textInput(key: "secret", \.secret)
-                    .label("Secret").nowrap()
+                    .label("Secret").singleLine()
                     .font(Tok.Typography.body).wFull().h(48).shrink(1).minH(0)
                     .onFocusChange { s, focused, _ in if !focused { s.secretBlurs += 1 } }
                 let shiftedBtn: El<KeyboardResizeState> = el()
@@ -707,7 +1018,7 @@ enum WebHelloProofs {
                     .child(el().wFull().grow(1).minH(0))
                     .child(shiftedBtn)
                 let bottomInput: El<KeyboardResizeState> = textInput(key: "bottom", \.bottom)
-                    .label("Bottom").nowrap()
+                    .label("Bottom").singleLine()
                     .font(Tok.Typography.body).wFull().h(48)
                     .onFocusChange { s, focused, _ in if !focused { s.bottomBlurs += 1 } }
                 let footer: El<KeyboardResizeState> = col().wFull().h(200).p(16)
@@ -715,6 +1026,10 @@ enum WebHelloProofs {
                 return col().wFull().hFull().child(header).child(middle).child(footer)
             }
         )
+        .poll { s, _, _ in
+            WebHelloReports.keyboard(s)
+            return false
+        }
         .args(arguments)
     }
 
@@ -1047,7 +1362,7 @@ enum WebHelloProofs {
                 return col()
                     .role(.main).wFull().hFull().p(16).gap(8)
                     .child(
-                        textInput(key: "name", \.name).nowrap().label("Name")
+                        textInput(key: "name", \.name).singleLine().label("Name")
                             .placeholder("Your name", color: phColor).required(true)
                             .font(Tok.Typography.body).w(320).h(40)
                     )
@@ -1057,27 +1372,27 @@ enum WebHelloProofs {
                             .font(Tok.Typography.body).w(320).h(72)
                     )
                     .child(
-                        textInput(key: "secret", \.secret).nowrap().label("Password")
+                        textInput(key: "secret", \.secret).singleLine().label("Password")
                             .placeholder("Enter password", color: phColor).required(true)
                             .font(Tok.Typography.body).w(320).h(40)
                     )
                     .child(
-                        textInput(key: "query", \.query).nowrap()
+                        textInput(key: "query", \.query).singleLine()
                             .placeholder("Search query", color: phColor)
                             .font(Tok.Typography.body).w(320).h(40)
                     )
                     .child(
-                        textInput(key: "readonly", \.readonly).nowrap().label("Token")
+                        textInput(key: "readonly", \.readonly).singleLine().label("Token")
                             .readOnly(true)
                             .font(Tok.Typography.body).w(320).h(40)
                     )
                     .child(
-                        textInput(key: "disabled", \.disabled).nowrap().label("Locked")
+                        textInput(key: "disabled", \.disabled).singleLine().label("Locked")
                             .disabled(true)
                             .font(Tok.Typography.body).w(320).h(40)
                     )
                     .child(
-                        textInput(key: "invalid", \.invalid).nowrap().label("Email")
+                        textInput(key: "invalid", \.invalid).singleLine().label("Email")
                             .invalid(true)
                             .font(Tok.Typography.body).w(320).h(40)
                     )
@@ -1089,6 +1404,10 @@ enum WebHelloProofs {
                     )
             }
         )
+        .poll { s, _, _ in
+            WebHelloReports.mirror(s)
+            return false
+        }
         .args(arguments)
     }
 }

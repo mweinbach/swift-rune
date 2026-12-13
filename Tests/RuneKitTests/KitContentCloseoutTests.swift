@@ -11,6 +11,23 @@ import CoreGraphics
 struct KitContentCloseoutTests {
     // MARK: - Kit.root (S2#400)
 
+    @Test("The free root helper fills the base and preserves stable overlay z-order")
+    @MainActor
+    func freeRootMatchesKitRoot() {
+        struct S {}
+        let curve = Anim<Float>(curve: .spring(Spring(duration: 0.3, bounce: 0)))
+        let base: El<S> = el().key("base").size(12, 20).hoverMotionWithin(curve, curve)
+        let root = RuneKit.root(base, [
+            el().key("top").z(2), el().key("first").z(1), el().key("second").z(1),
+        ])
+        #expect(root.keyId == "kit-root")
+        #expect(root.hoverWithinCurves() != nil)
+        #expect(root.children.map(\.keyId) == ["base", "first", "second", "top"])
+        let runtime = Runtime(state: S(), viewport: Vec2(400, 300)) { _, _ in root }
+        _ = runtime.frame(at: 0)
+        #expect(runtime.element(byKey: "base")?.rect == [0, 0, 400, 300])
+    }
+
     @Test("Kit.root wraps base + overlays and forwards hoverMotionWithin curves")
     @MainActor
     func kitRootHoverCurvesAndOverlays() {
@@ -297,7 +314,7 @@ struct KitContentCloseoutTests {
 
     // MARK: - Glyphs reference rasteriser check (#187)
 
-    @Test("tests/glyphs.rs #187: All 28 built-in glyphs match independent CoreGraphics reference coverage")
+    @Test("tests/glyphs.rs #187: All 35 built-in glyphs match independent CoreGraphics reference coverage")
     func builtInGlyphsMatchReferenceRasteriser() {
         #if canImport(CoreGraphics)
         let points = [16, 20, 32]

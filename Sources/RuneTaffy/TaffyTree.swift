@@ -37,6 +37,7 @@ private struct TreeNodeData: Sendable {
 /// Flexbox / CSS Grid / Block layout computation.
 public struct TaffyTree: Sendable {
     private var nodes: [TreeNodeData] = []
+    private var gridDetails: [Int: DetailedGridInfo] = [:]
     private var freeIndices: [Int] = []
     private var liveNodeCount: Int = 0
     private var roundedCount = 0
@@ -148,6 +149,7 @@ public struct TaffyTree: Sendable {
         if nodes[idx].roundedLayout != nil { roundedCount -= 1 }
         // Vacated generational slots must release the former node's cold style,
         // children, measurement closure and cache overflow while retaining capacity.
+        if !gridDetails.isEmpty { gridDetails.removeValue(forKey: idx) }
         nodes[idx] = TreeNodeData(generation: nodes[idx].generation &+ 1)
         freeIndices.append(idx)
         liveNodeCount -= 1
@@ -157,6 +159,7 @@ public struct TaffyTree: Sendable {
     public mutating func clear() {
         nodes.removeAll(keepingCapacity: true)
         freeIndices.removeAll(keepingCapacity: true)
+        gridDetails.removeAll(keepingCapacity: true)
         liveNodeCount = 0
         roundedCount = 0
     }
@@ -312,6 +315,7 @@ public struct TaffyTree: Sendable {
     private mutating func markDirtyInternal(_ startIdx: Int) {
         var current: Int? = startIdx
         while let idx = current {
+            if !gridDetails.isEmpty { gridDetails.removeValue(forKey: idx) }
             let state = nodes[idx].cache.clear()
             if state == .alreadyEmpty {
                 break
@@ -340,6 +344,7 @@ public struct TaffyTree: Sendable {
         guard validIndex(root) != nil else { throw TaffyError.invalidInputNode(root) }
         let adapter = TaffyTreeAdapter(measureLeaf: measureLeaf)
         swap(&nodes, &adapter.nodes)
+        swap(&gridDetails, &adapter.gridDetails)
         adapter.roundedCount = roundedCount
         computeRootLayout(tree: adapter, root: root, availableSpace: availableSpace)
         if roundingEnabled {
@@ -349,6 +354,7 @@ public struct TaffyTree: Sendable {
         }
         roundedCount = adapter.roundedCount
         swap(&nodes, &adapter.nodes)
+        swap(&gridDetails, &adapter.gridDetails)
     }
 
     private func clearRounding(adapter: TaffyTreeAdapter, node: NodeId) {
@@ -358,6 +364,14 @@ public struct TaffyTree: Sendable {
                 adapter.roundedCount -= 1
             }
         }
+    }
+
+    public func detailedGridInfo(_ node: NodeId) -> DetailedGridInfo? {
+        validIndex(node).flatMap { gridDetails[$0] }
+    }
+
+    public func firstBaseline(_ node: NodeId) -> Float? {
+        validIndex(node).flatMap { nodes[$0].cache.finalFirstBaseline }
     }
 
     public func layout(_ node: NodeId) throws -> Layout {
@@ -392,6 +406,7 @@ public struct TaffyTree: Sendable {
 private final class TaffyTreeAdapter: LayoutTree {
     var containerDepth: Int = 0
     var nodes: [TreeNodeData] = []
+    var gridDetails: [Int: DetailedGridInfo] = [:]
     var roundedCount = 0
     let measureLeaf: (@Sendable (NodeId, LayoutInput, TaffyStyle) -> LayoutOutput)?
 
@@ -431,7 +446,10 @@ private final class TaffyTreeAdapter: LayoutTree {
     }
 
     @inline(__always)
+    func setDetailedGridInfo(_ node: NodeId, _ info: DetailedGridInfo) { gridDetails[node.index] = info }
+
     func cacheClear(_ node: NodeId) {
+        if !gridDetails.isEmpty { gridDetails.removeValue(forKey: node.index) }
         nodes[node.index].cache.clear()
     }
 
@@ -470,8 +488,11 @@ extension TaffyTree {
             styles += node.style.heapBytes()
             caches += node.cache.heapBytes()
         }
+        let gridBytes = gridDetails.capacity * (MemoryLayout<Int>.stride + MemoryLayout<DetailedGridInfo>.stride)
+            + gridDetails.values.reduce(0) { $0 + $1.retainedBytes }
         return StorageStats(liveNodes: liveNodeCount, slotCapacity: nodes.capacity, sparseCapacity: nodes.capacity,
             bytesPerSlot: stride, inlineBufferBytes: buffer, childHeapBytes: children,
-            coldStyleBytes: styles, coldCacheBytes: caches, totalRetainedBytes: buffer + children + styles + caches)
+            coldStyleBytes: styles, coldCacheBytes: caches, coldAuxBytes: gridBytes,
+            totalRetainedBytes: buffer + children + styles + caches + gridBytes)
     }
 }

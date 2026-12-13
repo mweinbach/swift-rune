@@ -155,6 +155,24 @@ struct TextEditInputParityTests {
         #expect(node?.value == nil)
     }
 
+    @Test("Backspace uses a UTF-8 scalar prefix and keeps emoji sequences together")
+    func backspaceBoundaries() {
+        let accents = "a\u{301}\u{323}"
+        #expect(prevBackspace(in: accents, before: 5) == 3)
+        #expect(prevBackspace(in: accents, before: 3) == 1)
+        #expect(prevBackspace(in: accents, before: 1) == 0)
+        #expect(prevChar(in: accents, before: 5) == 0)
+        for cluster in ["\r\n", "🇯🇵", "👩🏾‍💻", "1\u{fe0f}\u{20e3}", "✈️"] {
+            let text = "é" + cluster + "!"
+            #expect(prevBackspace(in: text, before: text.utf8.count - 1) == 2)
+        }
+        #expect(prevBackspace(in: "xé", before: .max) == 1)
+        #expect(prevBackspace(in: "xé", before: 2) == 0)
+        #expect(prevBackspace(in: "é", before: 1) == 0)
+        #expect(prevBackspace(in: "é", before: -1) == 0)
+        #expect(prevBackspace(in: "", before: 1) == 0)
+    }
+
     @Test("TextEdit multi-line Enter submits, Shift/Alt+Enter inserts newline, prev_backspace & Ctrl bindings")
     func multilineEnterBackspaceAndCtrlBindings() {
         var ed = TextEdit("hello", multiline: true)

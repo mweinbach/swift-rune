@@ -9,29 +9,29 @@ import RuneRef
 
 // MARK: - URLProtocol Stub for HTTP/HTTPS ImageFromURL Tests
 
-private final class MockImageURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
-
+private final class MockImageURLProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let handler = Self.handler else {
-            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+        guard let url = request.url, url.absoluteString == "https://cdn.example.com/avatar.svg",
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                             headerFields: ["Content-Type": "image/svg+xml"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
-        do {
-            let (resp, data) = try handler(request)
-            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
-        }
+        let svg = ##"<svg width="12" height="12" viewBox="0 0 12 12"><rect x="0" y="0" width="12" height="12" fill="#3366ff"/></svg>"##
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(svg.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
 
     override func stopLoading() {}
 }
+
+#if !canImport(FoundationNetworking)
+extension MockImageURLProtocol: @unchecked Sendable {}
+#endif
 
 /// Let the executor run the image loader while a test waits for its result or wake.
 func imageUpdateArrived(_ condition: () -> Bool) async throws -> Bool {
@@ -115,14 +115,6 @@ struct TextUnblockAllTests {
         #expect(bad.error?.message.hasPrefix("https://example.com/a.svg: ") == true)
 
         let woke = DispatchSemaphore(value: 0)
-        MockImageURLProtocol.handler = { req in
-            let url = req.url!
-            let svg = ##"<svg width="12" height="12" viewBox="0 0 12 12"><rect x="0" y="0" width="12" height="12" fill="#3366ff"/></svg>"##
-            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/svg+xml"])!
-            return (resp, Data(svg.utf8))
-        }
-        defer { MockImageURLProtocol.handler = nil }
-
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockImageURLProtocol.self]
         let session = URLSession(configuration: cfg)

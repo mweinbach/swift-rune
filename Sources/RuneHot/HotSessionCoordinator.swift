@@ -177,16 +177,7 @@ public final class HotSessionCoordinator: @unchecked Sendable {
                 let gen = output.generation
                 let elapsed = output.elapsedMs
                 onLog?(String(format: "[rune-hot] Swapped %@ gen%llu in %.1f ms", compiler.config.moduleName, gen, elapsed))
-                handle.updateUrgent { box, tx in
-                    box.swap(to: nextPlugin, generation: gen, elapsedMs: elapsed)
-                    tx.setTitle(nextPlugin.windowTitle)
-                }
-                handle.hotSwap(
-                    view: { box, cx in box.plugin.buildView(cx: &cx) },
-                    globalOnKey: { box, ev, tx in box.plugin.onKey(ev, tx: &tx) },
-                    poll: { box, now, tx in box.plugin.poll(now: now, tx: &tx) },
-                    options: HotSwapOptions(settleMode: .keepScroll, reset: .standardDesignSwap)
-                )
+                handle.installPlugin(nextPlugin, generation: gen, elapsedMs: elapsed)
             }
         }
     }

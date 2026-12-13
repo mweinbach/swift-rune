@@ -331,6 +331,10 @@ internal struct MarkdownPairHasher {
             writeFloat(v)
         }
         writeOptionalString(ts.direction?.rawValue)
+        // Include Swift-specific layout extensions such as line layouts, indents and total fit.
+        let extra = memoDigest128(ts)
+        writeUInt64(extra.0)
+        writeUInt64(extra.1)
     }
 
     mutating func writeShadow(_ sh: Shadow) {
@@ -378,6 +382,8 @@ internal struct MarkdownPairHasher {
         writeColor(s.linkUnderline)
         writeColor(s.codeBg)
         writeOptionalColor(s.inlineCodeText)
+        writeBool(s.shortcutKeycaps)
+        writeOptionalColor(s.shortcutBorder)
         writeColor(s.codeBlockFill)
         writeColor(s.codeBlockBorder)
         writeColor(s.quoteRule)
@@ -515,6 +521,7 @@ internal struct MarkdownPairHasher {
         writeInt(s.diffHues.count)
         for c in s.diffHues { writeColor(c) }
         writeColor(s.diffHunk)
+        writeFloat(s.textFloor)
         writeSyntaxTheme(s.syntax)
         writeBool(s.highlight)
         writeColor(s.selection)
@@ -681,18 +688,42 @@ internal struct MarkdownPairHasher {
         }
     }
 
-    mutating func writeLinkStyle(_ style: MarkdownLinkStyle?) {
-        guard let style else {
-            writeByte(0)
-            return
-        }
+    /// Table width keys depend on metrics even when the URL and source
+    /// stay unchanged. Pure paint changes keep the same measured columns.
+    mutating func writeLinkMetrics(_ style: MarkdownLinkStyle?) {
+        guard let span = style?.span else { writeByte(0); return }
         writeByte(1)
+        writeOptionalFloat(span.weight)
+        writeOptionalFloat(span.size)
+        writeBool(span.monospace)
+        writeBool(span.italic)
+        switch span.fontFamily {
+        case .none: writeByte(0)
+        case .sans: writeByte(1)
+        case .mono: writeByte(2)
+        case .systemMono: writeByte(3)
+        case .named(let name): writeByte(4); writeString(name)
+        }
+        writeString(FontFeature.cssList(span.fontFeatures))
+    }
+
+    mutating func writeLinkStyle(_ style: MarkdownLinkStyle?) {
+        writeLinkMetrics(style)
+        guard let style else { return }
+        writeBool(style.usesStyleDefaults)
         writeOptionalColor(style.color)
         writeBool(style.underline)
-        writeOptionalFloat(style.weight)
+        writeOptionalColor(style.span.underlineColor)
+        writeBool(style.span.strikethrough)
+        writeBool(style.span.overline)
         writeOptionalColor(style.bg)
+        writeFloat(style.span.pad)
         writeOptionalColor(style.hoverColor)
         writeOptionalColor(style.hoverBg)
+        writeByte(style.hover.underline.map { $0 ? 2 : 1 } ?? 0)
+        writeOptionalColor(style.hover.underlineColor)
+        writeOptionalColor(style.hover.ring?.color)
+        writeOptionalFloat(style.hover.ring?.width)
     }
 
     mutating func writeRGBA8Atlas(_ atlas: RGBA8Atlas?) {
@@ -742,40 +773,142 @@ internal struct MarkdownPreRow: Sendable {
 
 internal struct MarkdownPreTable: Sendable {
     let head: MarkdownPreRow
-    let rows: [MarkdownPreRow]
+    var rows: [MarkdownPreRow]
+}
+
+/// Common source counts fit next to the flags and direction in eight bytes.
+/// The sentinel includes 65,535 itself. A single spill preserves all counts.
+private struct MarkdownPreHeader: Sendable {
+    private final class Overflow: Sendable {
+        let src, diff, task: UInt32
+        init(_ src: UInt32, _ diff: UInt32, _ task: UInt32) {
+            self.src = src
+            self.diff = diff
+            self.task = task
+        }
+    }
+
+    final class Table: Sendable {
+        let value: MarkdownPreTable
+        init(_ table: MarkdownPreTable) { value = table }
+    }
+
+    enum Children: Sendable {
+        case none, list([MarkdownPreItem]), quote([MarkdownPreBlock]), table(Table)
+    }
+
+    /// The payload belongs to a single immutable block or immutable copies
+    /// of a list item. Children detach only when the owner is destroyed.
+    private final class Cold: @unchecked Sendable {
+        let links: [String]
+        let overflow: Overflow?
+        var children: Children
+        init(_ links: [String], _ overflow: Overflow?, _ children: Children) {
+            self.links = links
+            self.overflow = overflow
+            self.children = children
+        }
+    }
+
+    private let cold: Cold?
+    private let src, diff, task: UInt16
+    let flags: UInt8
+    let dir: MarkdownDirection?
+
+    init(srcN: UInt32, diffN: UInt32, taskN: UInt32, flags: UInt8, dir: MarkdownDirection?,
+         links: [String], children: Children = .none) {
+        src = UInt16(clamping: srcN)
+        diff = UInt16(clamping: diffN)
+        task = UInt16(clamping: taskN)
+        self.flags = flags
+        self.dir = dir
+        let spill = src == .max || diff == .max || task == .max
+        if case .none = children, links.isEmpty && !spill {
+            cold = nil
+        } else {
+            cold = Cold(links, spill ? Overflow(srcN, diffN, taskN) : nil, children)
+        }
+    }
+
+    var children: Children { cold?.children ?? .none }
+    func detachChildren() { cold?.children = .none }
+    var links: [String] { cold?.links ?? [] }
+    var srcN: UInt32 { src == .max ? cold!.overflow!.src : UInt32(src) }
+    var diffN: UInt32 { diff == .max ? cold!.overflow!.diff : UInt32(diff) }
+    var taskN: UInt32 { task == .max ? cold!.overflow!.task : UInt32(task) }
+    var plain: Bool { cold == nil }
+    static let classHeader = 2 * MemoryLayout<UInt>.size
+
+    /// Link strings projected from descendants share their UTF-8 storage.
+    func heapBytes(ownsLinks: Bool) -> Int {
+        guard let cold else { return 0 }
+        typealias Payload = ([String], Overflow?, Children)
+        var total = Self.classHeader + MemoryLayout<Payload>.stride
+        if cold.overflow != nil {
+            total += Self.classHeader + MemoryLayout<(UInt32, UInt32, UInt32)>.stride
+        }
+        total += cold.links.capacity * MemoryLayout<String>.stride
+        if ownsLinks {
+            for link in cold.links { total += Self.classHeader + link.utf8.count }
+        }
+        return total
+    }
 }
 
 internal struct MarkdownPreItem: Sendable {
     let digest: MarkdownDigest128
-    let flags: UInt8
-    let links: [String]
-    let srcN: UInt32
-    let taskN: UInt32
-    let dir: MarkdownDirection?
     let inner: [MarkdownPreBlock]
+    private let header: MarkdownPreHeader
+
+    init(digest: MarkdownDigest128, flags: UInt8, links: [String], srcN: UInt32, diffN: UInt32,
+         taskN: UInt32, dir: MarkdownDirection?, inner: [MarkdownPreBlock]) {
+        self.digest = digest
+        self.inner = inner
+        header = MarkdownPreHeader(srcN: srcN, diffN: diffN, taskN: taskN, flags: flags, dir: dir, links: links)
+    }
+
+    var flags: UInt8 { header.flags }
+    var dir: MarkdownDirection? { header.dir }
+    var links: [String] { header.links }
+    var srcN: UInt32 { header.srcN }
+    var diffN: UInt32 { header.diffN }
+    var taskN: UInt32 { header.taskN }
+    var coldBytes: Int { header.heapBytes(ownsLinks: false) }
 }
 
-/// Reference-counted precomputed 128-bit digest + direction metadata for one `MarkdownDocBlock`,
-/// shared across incremental stream extensions without copying settled subtrees (`PreBlock`).
-internal final class MarkdownPreBlock: @unchecked Sendable {
+/// Reference-counted digest and direction metadata shared across stream
+/// extensions. Plain leaves have no child allocation.
+internal final class MarkdownPreBlock: Sendable {
     let digest: MarkdownDigest128
-    let flags: UInt8
-    let links: [String]
-    let srcN: UInt32
-    let taskN: UInt32
-    let dir: MarkdownDirection?
-    private var _items: [MarkdownPreItem]
-    private var _inner: [MarkdownPreBlock]
-    let table: MarkdownPreTable?
+    private let header: MarkdownPreHeader
+    static let inlineBytes = MemoryLayout<(MarkdownDigest128, MarkdownPreHeader)>.stride
+    static let allocationBytes = MarkdownPreHeader.classHeader + inlineBytes
 
-    var items: [MarkdownPreItem] { _items }
-    var inner: [MarkdownPreBlock] { _inner }
+    var flags: UInt8 { header.flags }
+    var dir: MarkdownDirection? { header.dir }
+    var links: [String] { header.links }
+    var srcN: UInt32 { header.srcN }
+    var diffN: UInt32 { header.diffN }
+    var taskN: UInt32 { header.taskN }
+    var items: [MarkdownPreItem] {
+        if case .list(let items) = header.children { return items }
+        return []
+    }
+    var inner: [MarkdownPreBlock] {
+        if case .quote(let children) = header.children { return children }
+        return []
+    }
+    var table: MarkdownPreTable? {
+        if case .table(let table) = header.children { return table.value }
+        return nil
+    }
 
     init(
         digest: MarkdownDigest128,
         flags: UInt8,
         links: [String],
         srcN: UInt32,
+        diffN: UInt32 = 0,
         taskN: UInt32,
         dir: MarkdownDirection?,
         items: [MarkdownPreItem] = [],
@@ -783,66 +916,63 @@ internal final class MarkdownPreBlock: @unchecked Sendable {
         table: MarkdownPreTable? = nil
     ) {
         self.digest = digest
-        self.flags = flags
-        self.links = links
-        self.srcN = srcN
-        self.taskN = taskN
-        self.dir = dir
-        self._items = items
-        self._inner = inner
-        self.table = table
+        let children: MarkdownPreHeader.Children
+        if let table { children = .table(.init(table)) }
+        else if !items.isEmpty { children = .list(items) }
+        else if !inner.isEmpty { children = .quote(inner) }
+        else { children = .none }
+        header = MarkdownPreHeader(srcN: srcN, diffN: diffN, taskN: taskN,
+                                   flags: flags, dir: dir, links: links, children: children)
     }
 
     deinit {
-        // Drain deep quote/list chains iteratively so releasing a 510-deep tree uses O(1) stack.
-        guard !_inner.isEmpty || !_items.isEmpty else { return }
-        var nodes = _inner
-        var pendingItems = _items
-        _inner = []
-        _items = []
+        // Drain deep quote/list chains iteratively. Other caches can still
+        // hold descendants, so detach only uniquely referenced children.
+        guard !header.plain else { return }
+        var nodes = inner
+        var pendingItems = items
+        header.detachChildren()
         while !nodes.isEmpty || !pendingItems.isEmpty {
             while let item = pendingItems.popLast() {
                 nodes.append(contentsOf: item.inner)
             }
             while var node = nodes.popLast() {
                 if isKnownUniquelyReferenced(&node) {
-                    if !node._inner.isEmpty {
-                        nodes.append(contentsOf: node._inner)
-                        node._inner = []
+                    switch node.header.children {
+                    case .quote(let inner): nodes.append(contentsOf: inner)
+                    case .list(let items): pendingItems.append(contentsOf: items)
+                    case .table, .none: continue
                     }
-                    if !node._items.isEmpty {
-                        pendingItems.append(contentsOf: node._items)
-                        node._items = []
-                    }
+                    node.header.detachChildren()
                 }
             }
         }
     }
 
-    /// Iteratively counts heap bytes owned beneath this block (`O(1)` call stack) for the parse
-    /// cache byte budget (`PreBlock::heap_bytes`).
+    /// Iteratively counts heap bytes beneath this block for the parse cache.
     func heapBytes() -> Int {
-        let blockSize = 112
-        let itemSize = MemoryLayout<MarkdownPreItem>.stride
-        let rowSize = MemoryLayout<MarkdownPreRow>.stride
-        let strSize = MemoryLayout<String>.stride
+        guard !header.plain else { return 0 }
+        let blockBytes = Self.allocationBytes + MemoryLayout<MarkdownPreBlock>.stride
         var total = 0
-        var stack: [(MarkdownPreBlock, Bool)] = [(self, false)]
-        while let (pb, countRef) = stack.popLast() {
-            if countRef { total += blockSize }
-            let ownUrls = pb.items.isEmpty && pb.inner.isEmpty && pb.table == nil
-            total += pb.links.count * strSize
-            if ownUrls {
-                for u in pb.links { total += u.utf8.count }
-            }
-            for it in pb.items {
-                total += itemSize + it.links.count * strSize
-                for c in it.inner { stack.append((c, true)) }
-            }
-            for c in pb.inner { stack.append((c, true)) }
-            if let t = pb.table {
-                total += MemoryLayout<MarkdownPreTable>.stride + t.head.heapBytes() + t.rows.count * rowSize
-                for r in t.rows { total += r.heapBytes() }
+        var stack: [MarkdownPreBlock] = [self]
+        while let pb = stack.popLast() {
+            switch pb.header.children {
+            case .none:
+                total += pb.header.heapBytes(ownsLinks: true)
+            case .quote(let inner):
+                total += pb.header.heapBytes(ownsLinks: false) + inner.count * blockBytes
+                stack.append(contentsOf: inner)
+            case .list(let items):
+                total += pb.header.heapBytes(ownsLinks: false) + items.capacity * MemoryLayout<MarkdownPreItem>.stride
+                for item in items {
+                    total += item.coldBytes + item.inner.count * blockBytes
+                    stack.append(contentsOf: item.inner)
+                }
+            case .table(let box):
+                let table = box.value
+                total += pb.header.heapBytes(ownsLinks: false) + MarkdownPreHeader.classHeader + MemoryLayout<MarkdownPreTable>.stride
+                total += table.head.heapBytes() + table.rows.capacity * MemoryLayout<MarkdownPreRow>.stride
+                for row in table.rows { total += row.heapBytes() }
             }
         }
         return total
@@ -850,13 +980,49 @@ internal final class MarkdownPreBlock: @unchecked Sendable {
 }
 
 internal enum MarkdownMemoMeta {
-    static func sourceCount(_ root: MarkdownDocBlock) -> Int {
+    /// The table digest includes row count and open state. Fold retained row
+    /// digests again after an append, but visit cells only for the changed rows.
+    static func tableMeta(
+        _ table: MarkdownTableAST, previous: consuming MarkdownPreTable? = nil,
+        settled: Int = 0, shrink: Bool = false
+    ) -> MarkdownPreBlock {
+        var data = previous ?? MarkdownPreTable(head: precomputeRow(table.head), rows: [])
+        data.rows.removeSubrange(settled...)
+        data.rows.reserveCapacity(table.rows.count)
+        for row in table.rows.dropFirst(settled) { data.rows.append(precomputeRow(row)) }
+        // Rebuilding from a full slice can retain the former table's storage.
+        if shrink, data.rows.capacity > data.rows.count { data.rows = data.rows.map { $0 } }
+
+        var hash = MarkdownPairHasher()
+        hash.writeByte(10)
+        hash.writeBool(table.open)
+        hash.writeInt(table.align.count)
+        hash.writeInt(table.head.count)
+        hash.writeInt(table.rows.count)
+        for a in table.align { hash.writeAlign(a) }
+        hash.writeDigest(data.head.digest)
+        var flags = data.head.flags | (table.open ? MarkdownPreFlags.hasOpenTable : 0)
+        var links = data.head.links
+        for row in data.rows {
+            hash.writeDigest(row.digest)
+            flags |= row.flags
+            links.append(contentsOf: row.links)
+        }
+        return MarkdownPreBlock(
+            digest: hash.finish128(), flags: flags, links: links, srcN: 0, taskN: 0,
+            dir: MarkdownBidi.tableDirection(table), table: data
+        )
+    }
+
+    static func sourceCount(_ root: MarkdownDocBlock, diffs: Bool = false) -> Int {
         var n = 0
         var stack: [MarkdownDocBlock] = [root]
         while let b = stack.popLast() {
             switch b {
             case .code, .mermaid:
-                n += 1
+                if !diffs { n += 1 }
+            case .diff:
+                if diffs { n += 1 }
             case let .list(_, items):
                 for item in items { stack.append(contentsOf: item) }
             case let .quote(inner):
@@ -893,6 +1059,14 @@ internal enum MarkdownMemoMeta {
     ) {
         h.writeByte(0)
         h.writeInline(inl)
+        if !inl.imageRanges.isEmpty {
+            h.writeByte(1)
+            h.writeInt(inl.imageRanges.count)
+            for image in inl.imageRanges {
+                h.writeInt(image.lowerBound)
+                h.writeInt(image.upperBound)
+            }
+        }
         if inl.spans.contains(where: { $0.style == .code }) {
             flags |= MarkdownPreFlags.hasInlineCode
         }
@@ -904,7 +1078,7 @@ internal enum MarkdownMemoMeta {
         }
     }
 
-    private static func precomputeRow(_ cells: [MarkdownInline]) -> MarkdownPreRow {
+    static func precomputeRow(_ cells: [MarkdownInline]) -> MarkdownPreRow {
         var h = MarkdownPairHasher()
         h.writeInt(cells.count)
         var flags: UInt8 = 0
@@ -922,6 +1096,7 @@ internal enum MarkdownMemoMeta {
         var flags: UInt8 = MarkdownPreFlags.hasQuote
         var links: [String] = []
         var srcN: UInt32 = 0
+        var diffN: UInt32 = 0
         var taskN: UInt32 = 0
         var dir: MarkdownDirection? = nil
         for cp in inner {
@@ -929,6 +1104,7 @@ internal enum MarkdownMemoMeta {
             flags |= cp.flags
             links.append(contentsOf: cp.links)
             srcN &+= cp.srcN
+            diffN &+= cp.diffN
             taskN &+= cp.taskN
             if dir == nil { dir = cp.dir }
         }
@@ -937,6 +1113,7 @@ internal enum MarkdownMemoMeta {
             flags: flags,
             links: links,
             srcN: srcN,
+            diffN: diffN,
             taskN: taskN,
             dir: dir,
             inner: inner
@@ -949,6 +1126,7 @@ internal enum MarkdownMemoMeta {
         var flags: UInt8 = 0
         var links: [String] = []
         var srcN: UInt32 = 0
+        var diffN: UInt32 = 0
         var taskN: UInt32 = 0
         var dir: MarkdownDirection? = nil
         for cp in children {
@@ -956,6 +1134,7 @@ internal enum MarkdownMemoMeta {
             flags |= cp.flags
             links.append(contentsOf: cp.links)
             srcN &+= cp.srcN
+            diffN &+= cp.diffN
             taskN &+= cp.taskN
             if dir == nil { dir = cp.dir }
         }
@@ -964,6 +1143,7 @@ internal enum MarkdownMemoMeta {
             flags: flags,
             links: links,
             srcN: srcN,
+            diffN: diffN,
             taskN: taskN,
             dir: dir,
             inner: children
@@ -983,6 +1163,7 @@ internal enum MarkdownMemoMeta {
         var flags: UInt8 = 0
         var links: [String] = []
         var srcN: UInt32 = 0
+        var diffN: UInt32 = 0
         var taskN: UInt32 = UInt32(items.count)
         var dir: MarkdownDirection? = nil
         for it in items {
@@ -990,6 +1171,7 @@ internal enum MarkdownMemoMeta {
             flags |= it.flags
             links.append(contentsOf: it.links)
             srcN &+= it.srcN
+            diffN &+= it.diffN
             taskN &+= it.taskN
             if dir == nil { dir = it.dir }
         }
@@ -998,6 +1180,7 @@ internal enum MarkdownMemoMeta {
             flags: flags,
             links: links,
             srcN: srcN,
+            diffN: diffN,
             taskN: taskN,
             dir: dir,
             items: items
@@ -1042,8 +1225,8 @@ internal enum MarkdownMemoMeta {
                     var h = MarkdownPairHasher()
                     var flags: UInt8 = 0
                     var links: [String] = []
-                    var table: MarkdownPreTable? = nil
                     var srcN: UInt32 = 0
+                    var diffN: UInt32 = 0
                     var dir: MarkdownDirection? = nil
 
                     switch (b, mapOpt) {
@@ -1068,6 +1251,7 @@ internal enum MarkdownMemoMeta {
                         h.writeString(code)
                     case let (.diff(src), mapVal):
                         flags |= MarkdownPreFlags.hasDiff
+                        diffN = 1
                         let isOpen: Bool = if case let .diff(open, _) = mapVal { open } else { false }
                         h.writeByte(4)
                         h.writeBool(isOpen)
@@ -1086,28 +1270,8 @@ internal enum MarkdownMemoMeta {
                         h.writeString(alt)
                         h.writeString(title)
                     case let (.table(t), _):
-                        if t.open { flags |= MarkdownPreFlags.hasOpenTable }
-                        h.writeByte(10)
-                        h.writeBool(t.open)
-                        h.writeInt(t.align.count)
-                        h.writeInt(t.head.count)
-                        h.writeInt(t.rows.count)
-                        for a in t.align { h.writeAlign(a) }
-                        let head = precomputeRow(t.head)
-                        h.writeDigest(head.digest)
-                        flags |= head.flags
-                        links.append(contentsOf: head.links)
-                        var rows: [MarkdownPreRow] = []
-                        rows.reserveCapacity(t.rows.count)
-                        for r in t.rows {
-                            let pr = precomputeRow(r)
-                            h.writeDigest(pr.digest)
-                            flags |= pr.flags
-                            links.append(contentsOf: pr.links)
-                            rows.append(pr)
-                        }
-                        table = MarkdownPreTable(head: head, rows: rows)
-                        dir = MarkdownBidi.tableDirection(t)
+                        vals.append(tableMeta(t))
+                        continue
                     case (.quote, _), (.list, _):
                         preconditionFailure("Containers handled above")
                     }
@@ -1117,9 +1281,9 @@ internal enum MarkdownMemoMeta {
                         flags: flags,
                         links: links,
                         srcN: srcN,
+                        diffN: diffN,
                         taskN: 0,
-                        dir: dir,
-                        table: table
+                        dir: dir
                     ))
                 }
             case .finishQuote(let n):
@@ -1163,37 +1327,26 @@ internal struct MarkdownTableRowWidths: Sendable {
 }
 
 internal final class MarkdownTableWidthCaches: @unchecked Sendable {
-    private static let widthsBytes: Int = 1 << 20
-    private static let rowWidthsBytes: Int = 512 << 10
-
-    private final class RestHookFlag: @unchecked Sendable {
-        var registered = false
-    }
-
     static var shared: MarkdownTableWidthCaches {
-        let flag = runeExecutionLocal(forKey: "rune.kit.markdownTableWidthsRestRegistered", create: RestHookFlag.init)
-        let caches = runeExecutionLocal(forKey: "rune.kit.markdownTableWidths", create: MarkdownTableWidthCaches.init)
-        if !flag.registered {
-            flag.registered = true
-            RuntimeRestHooks.register {
-                MarkdownTableWidthCaches.shared.rest()
+        runtimeSlotWithTrim(
+            MarkdownTableWidthCaches.init,
+            rest: { cache, generation in
+                cache.widths.rest(at: generation)
+                cache.rowWidths.rest(at: generation)
+            },
+            trim: { cache, generation in
+                cache.widths.trimUnused(at: generation)
+                cache.rowWidths.trimUnused(at: generation)
             }
-        }
-        return caches
+        ).value
     }
 
-    let widths: BudgetCache<MarkdownDigest128, MarkdownTableColumns>
-    let rowWidths: BudgetCache<MarkdownDigest128, MarkdownTableRowWidths>
-
-    init() {
-        widths = BudgetCache(limitBytes: Self.widthsBytes)
-        rowWidths = BudgetCache(limitBytes: Self.rowWidthsBytes)
-    }
-
-    func rest() {
-        widths.rest()
-        rowWidths.rest()
-    }
+    let widths = BudgetCache<MarkdownDigest128, MarkdownTableColumns>.perRuntime(
+        limitBytes: 512 << 10, gauge: MarkdownDocCache.gauge
+    )
+    let rowWidths = BudgetCache<MarkdownDigest128, MarkdownTableRowWidths>.perRuntime(
+        limitBytes: 256 << 10, gauge: MarkdownDocCache.gauge
+    )
 
     func reset() {
         widths.clear()
@@ -1211,12 +1364,20 @@ private final class MarkdownBuildCounters: @unchecked Sendable {
     private let lock = NSLock()
     private var _blockBuilds: Int = 0
     private var _tableRowMeasurements: Int = 0
-
-    func noteBlockBuild() {
-        lock.lock()
-        _blockBuilds += 1
-        lock.unlock()
+    private var _tableSample: (bodyRows: Int, tailScanned: Bool) = (0, false)
+    var tableSample: (bodyRows: Int, tailScanned: Bool) { lock.withLock { _tableSample } }
+    func noteTableSample(_ count: Int, scanned: Bool) {
+        lock.withLock { _tableSample = (count, scanned) }
     }
+
+    private var _memoLookups = 0
+
+    func noteBlockBuild(_ count: Int) {
+        lock.withLock { _blockBuilds += count }
+    }
+    func noteMemoLookup() { lock.withLock { _memoLookups += 1 } }
+    func resetMemoLookups() { lock.withLock { _memoLookups = 0 } }
+    var memoLookups: Int { lock.withLock { _memoLookups } }
 
     func blockBuilds() -> Int {
         lock.lock()
@@ -1245,6 +1406,7 @@ private final class MarkdownBuildCounters: @unchecked Sendable {
     func resetTableRowMeasurements() {
         lock.lock()
         _tableRowMeasurements = 0
+        _tableSample = (0, false)
         lock.unlock()
     }
 }
@@ -1273,11 +1435,77 @@ extension Markdown {
         MarkdownTableWidthCaches.shared.reset()
     }
 
-    internal static func noteBlockBuild() {
-        MarkdownBuildCounters.shared.noteBlockBuild()
+    internal static func noteBlockBuild(_ count: Int = 1) {
+        MarkdownBuildCounters.shared.noteBlockBuild(count)
+    }
+
+    /// One lookup per settled group, leaf, or fallback block, independent of its descendants.
+    internal static var memoLookups: Int { MarkdownBuildCounters.shared.memoLookups }
+    internal static func noteMemoLookup() { MarkdownBuildCounters.shared.noteMemoLookup() }
+    internal static func resetMemoLookups() { MarkdownBuildCounters.shared.resetMemoLookups() }
+
+    internal static var lastTableSample: (bodyRows: Int, tailScanned: Bool) {
+        MarkdownBuildCounters.shared.tableSample
+    }
+
+    internal static func noteTableSample(_ count: Int, scanned: Bool) {
+        MarkdownBuildCounters.shared.noteTableSample(count, scanned: scanned)
     }
 
     internal static func noteTableRowMeasurement() {
         MarkdownBuildCounters.shared.noteTableRowMeasurement()
+    }
+}
+
+/// A resumable SipHash lane for the recent Markdown sources. The regular
+/// cache stores only the final digest and always confirms the complete bytes.
+internal struct MarkdownSourceHash {
+    private var lane = SipHash13Lane(k0: MarkdownHashSeeds.keys.0, k1: MarkdownHashSeeds.keys.1)
+    private(set) var length = 0
+
+    mutating func finish(_ source: String) -> MarkdownCacheSourceKey {
+        var text = source
+        text.withUTF8 { bytes in
+            lane.writeBytes(.init(rebasing: bytes[length...]))
+            length = bytes.count
+        }
+        return MarkdownCacheSourceKey(source: text, digest: lane.finalize())
+    }
+}
+
+internal struct MarkdownCacheSourceKey: Hashable, Sendable {
+    let source: String
+    fileprivate let digest: UInt64
+
+    fileprivate init(source: String, digest: UInt64) {
+        self.source = source
+        self.digest = digest
+    }
+
+    init(_ source: String) {
+        var hash = MarkdownSourceHash()
+        self = hash.finish(source)
+    }
+
+    func hash(into hasher: inout Hasher) { hasher.combine(digest) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.digest == rhs.digest && KitSourceKey.equalBytes(lhs.source, rhs.source)
+    }
+
+    /// Reject unrelated strings with a few probes before comparing a long
+    /// shared prefix. The caller may only reuse the hash on a full match.
+    func isPrefix(of text: String) -> Bool {
+        var input = text
+        var old = source
+        return input.withUTF8 { bytes in
+            old.withUTF8 { prefix in
+                let n = prefix.count
+                guard n < bytes.count else { return false }
+                guard n > 0, let left = bytes.baseAddress, let right = prefix.baseAddress else { return true }
+                return bytes[n - 1] == prefix[n - 1] && bytes[0] == prefix[0] &&
+                    bytes[n / 2] == prefix[n / 2] && (left == right || memcmp(left, right, n) == 0)
+            }
+        }
     }
 }

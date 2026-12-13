@@ -46,11 +46,49 @@ struct HostRuntimeApiParityTests {
         return rt
     }
 
+    @Test @MainActor func hostedKeyDeliverySupportsBothCommandForms() {
+        let app = App(title: "Key", size: Vec2(80, 80), state: 0) { _, _ in
+            el().keyLayer { state, _, _ in state += 1; return true }
+        }
+        let host: any HostedWindowEntry = TypedHostedWindowEntry(
+            spec: AppWindowSpec(app: app), handle: WindowHandle(title: "Key"), secondary: false)
+        let rt = Runtime(state: 0, viewport: Vec2(80, 80), pixelScale: 1) { _, _ in
+            el().keyLayer { state, _, _ in state += 1; return true }
+        }
+        _ = rt.frame(at: 0)
+        let event = KeyEvent(key: .arrowDown)
+        let legacy = host.keyDownWithClipboardSync(runtimeObj: rt, event: event, editingCommands: [event], isRepeat: false, at: 0.1)
+        let current = host.keyDownWithClipboardSync(runtimeObj: rt, event: event, raw: nil, editingCommands: KeyCommands(), isRepeat: false, at: 0.2)
+        #expect(legacy && current)
+        #expect(rt.state == 2)
+    }
+
+    @Test func hostedSwiftDragCallbacksRemainSynchronous() throws {
+        let app = App(title: "Drag", size: Vec2(200, 200), state: DragOutState(offer: true), view: Self.dragOutView)
+        let host: any HostedWindowEntry = TypedHostedWindowEntry(
+            spec: AppWindowSpec(app: app), handle: WindowHandle(title: "Drag"), secondary: false)
+        let rt = Self.dragOutRt(offer: true)
+        rt.pointerMove(to: Vec2(12 + DragItem.defaultThreshold, 10), at: 0.01)
+        let start = try #require(host.takeDragOutStart(runtimeObj: rt))
+        #expect(start.key == "file")
+        #expect(rt.state.starts == 1 && rt.state.dragging)
+        #expect(host.takeDragOut(runtimeObj: rt) == nil)
+        host.finishDragOut(runtimeObj: rt, outcome: .copied, at: 0.02)
+        #expect(rt.state.ended == [.copied])
+        #expect(!rt.state.dragging)
+        _ = rt.frame(at: 0.03)
+        #expect(rt.state.starts == 1 && rt.state.ended.count == 1)
+    }
+
     /// `pointer_drag.rs:171` `crossing_the_threshold_hands_a_drag_out_to_the_host_and_releases_the_pointer`.
     @Test func crossingTheThresholdHandsADragOutToTheHostAndReleasesThePointer() throws {
         let rt = Self.dragOutRt(offer: true)
         let t = DragItem.defaultThreshold
-        #expect(t == 4.0, "DRAG_THRESHOLD on Apple platforms")
+        #if os(Linux) || os(FreeBSD)
+        #expect(t == 8.0, "DRAG_THRESHOLD on Unix desktops")
+        #else
+        #expect(t == 4.0, "DRAG_THRESHOLD on Apple and Windows platforms")
+        #endif
         rt.pointerMove(to: Vec2(10 + t, 10), at: 0.0)
         #expect(rt.takeDragOutStart() == nil, "at the threshold it's still a press")
         #expect(rt.pointerCaptured)

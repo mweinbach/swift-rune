@@ -4,11 +4,13 @@ internal enum RecorderBackendHolder: @unchecked Sendable {
     case macos(RecorderBackendSession)
 }
 
-internal struct FakeSession: @unchecked Sendable {
+/// Keep the fake microphone and its evolving meter out of the common transport event payload.
+internal final class FakeSession: @unchecked Sendable {
+    private let lock = NSLock()
     let input: FakeInput
     let url: URL
-    var meter: RecorderMeter
-    var metered: UInt64
+    private var meter: RecorderMeter
+    private var metered: UInt64
     let unplug: Double?
 
     init(input: FakeInput, url: URL, unplug: Double?) {
@@ -32,7 +34,9 @@ internal struct FakeSession: @unchecked Sendable {
         }
     }
 
-    mutating func meterTo(elapsed: Double) -> Level {
+    func meterTo(elapsed: Double) -> Level {
+        lock.lock()
+        defer { lock.unlock() }
         let inp = self.input
         let rate = inp.rate
         let target = RecorderControl.framesAt(seconds: elapsed, rate: rate)
@@ -75,13 +79,14 @@ internal enum RecorderEvent {
     case deviceOpened(attempt: UInt64, opened: Result<RecorderBackendSession, RecorderError>)
     case began(attempt: UInt64)
     case failed(attempt: UInt64, error: String)
-    case interrupted(attempt: UInt64, reason: String, duration: Double)
+    // Keep the uncommon device-loss report off the meter and clock path.
+    indirect case interrupted(attempt: UInt64, reason: String, duration: Double, url: URL? = nil)
     case metered(attempt: UInt64, level: Level)
     case tick
     case pause
     case resume
     case stop
-    case stopped(attempt: UInt64, result: Result<Double, RecorderError>)
+    case stopped(attempt: UInt64, result: Result<Double, RecorderError>, url: URL? = nil)
     case cancel
 }
 
@@ -110,6 +115,8 @@ internal struct RecorderControl: @unchecked Sendable {
     var elapsed: Double = 0.0
     var virtualClock: Bool = false
     var url: URL
+    var lastRecording: Recording?
+    static let finalizingMessage = "recording is finalizing asynchronously. Wait for .stopped and read recording() or use stopAsync"
 
     init(url: URL) {
         self.url = url
@@ -178,6 +185,7 @@ internal struct RecorderControl: @unchecked Sendable {
         case let (_, .start(newURL, vc)):
             let attempt = seq.next()
             elapsed = 0.0
+            lastRecording = nil
             url = newURL
             virtualClock = vc
             phase = .asking(attempt: attempt)
@@ -231,16 +239,16 @@ internal struct RecorderControl: @unchecked Sendable {
             phase = .failed(err)
             return .one(.silence)
 
-        case let (.recording(attempt, _, anchorInit), .interrupted(a, reason, duration)) where a == attempt:
+        case let (.recording(attempt, _, anchorInit), .interrupted(a, reason, duration, savedURL)) where a == attempt:
             var anchor = anchorInit
             Self.advance(elapsed: &elapsed, anchor: &anchor, now: now)
-            let saved = Recording(url: url, duration: duration)
+            let saved = Recording(url: savedURL ?? url, duration: duration)
             phase = .interrupted(attempt: attempt, reason: reason, saved: saved)
             return .one(.silence)
 
-        case let (.paused(attempt, _), .interrupted(a, reason, duration)) where a == attempt,
-             let (.stopping(attempt, _), .interrupted(a, reason, duration)) where a == attempt:
-            let saved = Recording(url: url, duration: duration)
+        case let (.paused(attempt, _), .interrupted(a, reason, duration, savedURL)) where a == attempt,
+             let (.stopping(attempt, _), .interrupted(a, reason, duration, savedURL)) where a == attempt:
+            let saved = Recording(url: savedURL ?? url, duration: duration)
             phase = .interrupted(attempt: attempt, reason: reason, saved: saved)
             return .one(.silence)
 
@@ -284,17 +292,19 @@ internal struct RecorderControl: @unchecked Sendable {
         case (_, .stop):
             return stopCurrentPhase()
 
-        case let (.stopping(attempt, _), .stopped(a, res)) where a == attempt:
-            let mapped = res.map { Recording(url: url, duration: $0) }
+        case let (.stopping(attempt, _), .stopped(a, res, savedURL)) where a == attempt:
+            let mapped = res.map { Recording(url: savedURL ?? url, duration: $0) }
             switch mapped {
-            case .success:
+            case .success(let recording):
+                lastRecording = recording
                 phase = .stopped
             case .failure(let err):
                 phase = .failed(err.message)
             }
             return .two(.silence, .reply(mapped))
 
-        case let (.interrupted(attempt, _, saved), .stopped(a, _)) where a == attempt:
+        case let (.interrupted(attempt, _, saved), .stopped(a, _, _)) where a == attempt:
+            lastRecording = saved
             phase = .stopped
             return .two(.silence, .reply(.success(saved)))
 
@@ -334,6 +344,7 @@ internal struct RecorderControl: @unchecked Sendable {
         case let .paused(a, s):
             attempt = a; source = s; paused = true
         case let .interrupted(_, _, saved):
+            lastRecording = saved
             phase = .stopped
             return .one(.reply(.success(saved)))
         case .asking:
@@ -352,7 +363,8 @@ internal struct RecorderControl: @unchecked Sendable {
         case .fake(let fake):
             let res = fake.write(seconds: elapsed)
             switch res {
-            case .success:
+            case .success(let recording):
+                lastRecording = recording
                 phase = .stopped
             case .failure(let err):
                 phase = .failed(err.message)
@@ -373,7 +385,7 @@ internal struct RecorderControl: @unchecked Sendable {
         case .device:
             phase = .recording(attempt: attempt, source: source, anchor: anchor)
             return .none
-        case var .fake(fake):
+        case .fake(let fake):
             if let unplug = fake.unplugged(at: elapsed) {
                 elapsed = unplug
                 switch fake.write(seconds: unplug) {

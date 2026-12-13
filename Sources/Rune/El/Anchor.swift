@@ -30,6 +30,16 @@ public struct Anchor: Sendable, Equatable, Codable {
     public var round: Bool
     /// `El.anchoredIn`: optional boundary container key to keep the overlay inside instead of the full window.
     public var boundaryKey: String?
+    public var margin: Float
+    public var backdrop: Bool
+
+    public static let defaultMargin: Float = 8
+
+    static func sanitize(_ margin: Float) -> Float {
+        margin.isFinite ? (margin > 0 ? margin : 0) : Self.defaultMargin
+    }
+
+    var effectiveMargin: Float { Self.sanitize(margin) }
 
     public init(
         key: String,
@@ -39,7 +49,9 @@ public struct Anchor: Sendable, Equatable, Codable {
         fit: Bool = false,
         unscaled: Bool = false,
         round: Bool = false,
-        boundaryKey: String? = nil
+        boundaryKey: String? = nil,
+        margin: Float = Anchor.defaultMargin,
+        backdrop: Bool = false
     ) {
         self.key = key
         self.side = side
@@ -49,10 +61,21 @@ public struct Anchor: Sendable, Equatable, Codable {
         self.unscaled = unscaled
         self.round = round
         self.boundaryKey = boundaryKey
+        self.margin = Self.sanitize(margin)
+        self.backdrop = backdrop
+    }
+
+    /// Legacy Swift captures predate backdrop and margin.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(key: values.decode(String.self, forKey: .key), side: values.decode(Side.self, forKey: .side),
+                      align: values.decode(Align.self, forKey: .align), gap: values.decode(Float.self, forKey: .gap),
+                      fit: values.decode(Bool.self, forKey: .fit), unscaled: values.decode(Bool.self, forKey: .unscaled),
+                      round: values.decode(Bool.self, forKey: .round), boundaryKey: values.decodeIfPresent(String.self, forKey: .boundaryKey),
+                      margin: values.decodeIfPresent(Float.self, forKey: .margin) ?? Anchor.defaultMargin,
+                      backdrop: values.decodeIfPresent(Bool.self, forKey: .backdrop) ?? false)
     }
 }
-
-private let anchorMargin: Float = 8.0
 
 /// Computes `[x, y]` for an anchored overlay of `size` beside `trigger` (`[x0, y0, x1, y1]`)
 /// inside `viewport` (`(w, h)`), flipping sides/alignment when overflowing and keeping 8 pt margin.
@@ -64,78 +87,9 @@ public func anchorPosition(
     viewport vp: (Float, Float)
 ) -> (Float, Float) {
     precondition(t.count >= 4, "anchor trigger rect must have 4 components [x0, y0, x1, y1]")
-    let (w, h) = size
-    let margin = anchorMargin
-
-    func along(_ lo: Float, _ hi: Float, _ len: Float) -> Float {
-        switch anchor.align {
-        case .start: return lo
-        case .center: return (lo + hi - len) * 0.5
-        case .end: return hi - len
-        }
-    }
-
-    var x: Float
-    var y: Float
-    switch anchor.side {
-    case .top:
-        x = along(t[0], t[2], w)
-        y = t[1] - h - anchor.gap
-    case .bottom:
-        x = along(t[0], t[2], w)
-        y = t[3] + anchor.gap
-    case .left:
-        x = t[0] - w - anchor.gap
-        y = along(t[1], t[3], h)
-    case .right:
-        x = t[2] + anchor.gap
-        y = along(t[1], t[3], h)
-    }
-
-    // Flip side when opposite side fits.
-    switch anchor.side {
-    case .bottom where y + h > vp.1 - margin && t[1] - h - anchor.gap >= margin:
-        y = t[1] - h - anchor.gap
-    case .top where y < margin && t[3] + anchor.gap + h <= vp.1 - margin:
-        y = t[3] + anchor.gap
-    case .right where x + w > vp.0 - margin && t[0] - w - anchor.gap >= margin:
-        x = t[0] - w - anchor.gap
-    case .left where x < margin && t[2] + anchor.gap + w <= vp.0 - margin:
-        x = t[2] + anchor.gap
-    default:
-        break
-    }
-
-    // Flip cross-axis alignment when it overflows and the opposite alignment fits, then clamp inside margin.
-    let vertical = (anchor.side == .top || anchor.side == .bottom)
-    let lo = vertical ? t[0] : t[1]
-    let hi = vertical ? t[2] : t[3]
-    let len = vertical ? w : h
-    let room = vertical ? vp.0 : vp.1
-    var pos = vertical ? x : y
-
-    switch anchor.align {
-    case .end where pos < margin && lo + len <= room - margin:
-        pos = lo
-    case .start where pos + len > room - margin && hi - len >= margin:
-        pos = hi - len
-    default:
-        break
-    }
-    pos = min(max(pos, margin), max(margin, room - len - margin))
-
-    if vertical {
-        x = pos
-        y = max(y, margin)
-    } else {
-        y = pos
-        x = max(x, margin)
-    }
-
-    if anchor.round {
-        return ((x + 0.5).rounded(.down), (y + 0.5).rounded(.down))
-    }
-    return (x, y)
+    let placed = AnchorLayoutHelper.anchorPositionInBounds(
+        anchor, trigger: t, size: size, bounds: [0, 0, vp.0, vp.1])
+    return (placed.x, placed.y)
 }
 
 /// Computes the longest length allowed for an `anchoredFit` overlay `length` long beside `trigger`
@@ -148,22 +102,8 @@ public func anchorFitBound(
     viewport vp: (Float, Float)
 ) -> Float? {
     precondition(t.count >= 4, "anchor trigger rect must have 4 components [x0, y0, x1, y1]")
-    let before: Float
-    let after: Float
-    switch anchor.side {
-    case .top, .bottom:
-        before = t[1] - anchor.gap - anchorMargin
-        after = vp.1 - anchorMargin - (t[3] + anchor.gap)
-    case .left, .right:
-        before = t[0] - anchor.gap - anchorMargin
-        after = vp.0 - anchorMargin - (t[2] + anchor.gap)
-    }
-    let own = (anchor.side == .top || anchor.side == .left) ? before : after
-    let other = (anchor.side == .top || anchor.side == .left) ? after : before
-    if length <= own || length <= other {
-        return nil
-    }
-    return max(0, (max(own, other) - 0.5).rounded(.down))
+    return AnchorLayoutHelper.fitBoundInBounds(
+        anchor, trigger: t, length: length, bounds: [0, 0, vp.0, vp.1])
 }
 
 /// Pure anchor placement helper returning `[x0, y0, x1, y1]` (`crates/rune/src/el/anchor.rs:92-96`).

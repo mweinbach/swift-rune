@@ -67,9 +67,11 @@ struct LineClampParityTests {
             rawText: el.liveText?.get() ?? el.plainText,
             isSecure: el.isSecure
         )
-        let shaped = resolved.shape(
+        // Read the committed label, as line_clamp_tests::drawn does. If
+        // layout wasn't retained, shape with the same subpixel fit slack.
+        let shaped = rt.nodeTextLayouts[n.nodeId]?.box.shaped ?? resolved.shape(
             using: rt.textSystem,
-            maxWidth: innerW,
+            maxWidth: resolved.style.layoutWrapWidth(innerW, scale: rt.pixelScale),
             pixelScale: rt.pixelScale,
             emitGlyphs: false
         )
@@ -281,6 +283,7 @@ struct LineClampParityTests {
     @Test("clamped_elision_cache_reuses_cut_across_commits")
     func clampedElisionCacheReusesCutAcrossCommits() {
         let rt = makeClamp(Self.title, lines: 2, mark: 9..<25, width: 180.0)
+        #expect(rt.textSystem.cachedElisionCount == 1)
         let d0 = drawnDetails(rt)
         #expect(d0.lineCount == 2)
         #expect(d0.elided != nil)
@@ -290,5 +293,6 @@ struct LineClampParityTests {
         _ = rt.frame(at: 1.0 / 60.0)
         #expect(rt.textSystem.shapeMissCount == shapedBefore, "repeat commit reuses cached clamped cut")
         #expect(drawnDetails(rt).elided == d0.elided)
+        #expect(rt.textSystem.cachedElisionCount == 1)
     }
 }

@@ -1,6 +1,7 @@
 import Foundation
+import RuneMotion
 
-/// A single generated mipmap step metadata (`crates/rune/src/image/mips.rs`).
+/// A single generated mipmap step metadata (`crates/rune-image/src/mips.rs`).
 public struct MipStep: Sendable, Equatable {
     public let level: Int
     public let width: UInt32
@@ -30,7 +31,7 @@ public struct MipChainResult: Sendable, Equatable {
     }
 }
 
-/// Incremental linear-light mipmap generator (`crates/rune/src/image/mips.rs`, `MipSteps`).
+/// Incremental linear-light mipmap generator (`crates/rune-image/src/mips.rs`, `MipSteps`).
 /// Converts straight RGBA8 to linear-light premultiplied RGBA8 without intermediate `[Float]` image buffers,
 /// downsamples odd and even edges with exact area overlap, and caps encoded RGB to quantized alpha.
 public final class MipStepper {
@@ -39,15 +40,16 @@ public final class MipStepper {
     public private(set) var currentHeight: UInt32
     public private(set) var mips: [ImageMipLevel]
 
-    private let source: Data
+    internal let hasTransparency: Bool
+    private var straightSource: Data?
     private var nextBytes: [UInt8] = []
     private var nextRow: Int = 0
     private var emittedCount: Int = 0
 
     public init?(width: UInt32, height: UInt32, straightRGBA: Data) {
         guard width > 0, height > 0,
-              Int(width) <= LinearMipGenerator.maxDecodeDimension,
-              Int(height) <= LinearMipGenerator.maxDecodeDimension else {
+              width <= UInt32(LinearMipGenerator.maxDecodeDimension),
+              height <= UInt32(LinearMipGenerator.maxDecodeDimension) else {
             return nil
         }
         let pixelCount = Int(width) * Int(height)
@@ -55,33 +57,37 @@ public final class MipStepper {
 
         self.currentWidth = width
         self.currentHeight = height
-        self.source = straightRGBA
-
-        // Mip 0: source with RGB premultiplied in linear light; opaque pixels pass through unchanged.
-        var top = [UInt8](straightRGBA)
-        top.withUnsafeMutableBufferPointer { buf in
-            var i = 0
-            while i < buf.count {
-                let aByte = buf[i + 3]
-                if aByte == 255 {
-                    i += 4
-                    continue
-                }
-                if aByte == 0 {
-                    buf[i] = 0
-                    buf[i + 1] = 0
-                    buf[i + 2] = 0
-                    i += 4
-                    continue
-                }
-                let a = Float(aByte) / 255.0
-                buf[i] = LinearMipGenerator.encodePremulLinearToSRGB(LinearMipGenerator.srgbToLinear(buf[i]) * a, alphaByte: aByte)
-                buf[i + 1] = LinearMipGenerator.encodePremulLinearToSRGB(LinearMipGenerator.srgbToLinear(buf[i + 1]) * a, alphaByte: aByte)
-                buf[i + 2] = LinearMipGenerator.encodePremulLinearToSRGB(LinearMipGenerator.srgbToLinear(buf[i + 2]) * a, alphaByte: aByte)
-                i += 4
-            }
+        // Keep the unquantized source only until its first reduction.
+        // Opaque mip 0 is already usable as the input for every reduction.
+        let transparent = straightRGBA.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for i in stride(from: 3, to: bytes.count, by: 4) where bytes[i] != 255 { return true }
+            return false
         }
-        self.mips = [ImageMipLevel(width: width, height: height, rgba: Data(top))]
+        hasTransparency = transparent
+        var top = Data(straightRGBA)
+        if transparent {
+            let srgb = LinearMipGenerator.linear16
+            top.withUnsafeMutableBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                for i in stride(from: 0, to: bytes.count, by: 4) {
+                    let alpha = Int(bytes[i + 3])
+                    if alpha == 255 { continue }
+                    if alpha == 0 {
+                        bytes[i] = 0
+                        bytes[i + 1] = 0
+                        bytes[i + 2] = 0
+                        continue
+                    }
+                    for channel in i..<(i + 3) {
+                        let linear = (srgb.decode[Int(bytes[channel])] * alpha + 127) / 255
+                        bytes[channel] = srgb.encode(linear, alpha: alpha)
+                    }
+                }
+            }
+            if pixelCount > 1 { straightSource = straightRGBA }
+        }
+        self.mips = [ImageMipLevel(width: width, height: height, rgba: top)]
     }
 
     /// Generates up to about `budgetPixels` more target pixels (at least one whole row per call);
@@ -106,35 +112,17 @@ public final class MipStepper {
             let rows = max(1, min(rowsLeft, remaining / nw))
             let rowRange = nextRow..<(nextRow + rows)
 
-            if mips.count == 1 {
-                source.withUnsafeBytes { raw in
-                    let src = raw.bindMemory(to: UInt8.self)
-                    LinearMipGenerator.downsampleRows(
-                        w: w,
-                        h: h,
-                        src: src,
-                        rows: rowRange,
-                        straightAlphaSource: true,
-                        out: &nextBytes
-                    )
-                }
-            } else {
-                last.rgba.withUnsafeBytes { raw in
-                    let src = raw.bindMemory(to: UInt8.self)
-                    LinearMipGenerator.downsampleRows(
-                        w: w,
-                        h: h,
-                        src: src,
-                        rows: rowRange,
-                        straightAlphaSource: false,
-                        out: &nextBytes
-                    )
-                }
+            let straight = straightSource != nil
+            (straightSource ?? last.rgba).withUnsafeBytes { raw in
+                LinearMipGenerator.downsampleRows(
+                    w: w, h: h, src: raw.bindMemory(to: UInt8.self), rows: rowRange,
+                    straightAlphaSource: straight, out: &nextBytes
+                )
             }
-
             nextRow += rows
             remaining = remaining > rows * nw ? (remaining - rows * nw) : 0
             if nextRow == nh {
+                straightSource = nil
                 let completed = Data(nextBytes)
                 nextBytes.removeAll(keepingCapacity: true)
                 mips.append(ImageMipLevel(width: UInt32(nw), height: UInt32(nh), rgba: completed))
@@ -168,7 +156,7 @@ public final class MipStepper {
     }
 }
 
-/// Linear-light premultiplied mipmap chain generator and decode bounds (`crates/rune/src/image/mips.rs`).
+/// Linear-light premultiplied mipmap chain generator and decode bounds (`crates/rune-image/src/mips.rs`).
 public enum LinearMipGenerator: Sendable {
     /// Maximum single dimension allowed during image decode (matching upstream 8192px cap).
     public static let maxDecodeDimension: Int = 8192
@@ -182,7 +170,7 @@ public enum LinearMipGenerator: Sendable {
     internal static let srgbToLinearTable: [Float] = {
         var table = [Float](repeating: 0, count: 256)
         for i in 0..<256 {
-            table[i] = srgbDecodeExact(Double(i) / 255.0)
+            table[i] = MotionColor.srgbDecode(Float(i) / 255)
         }
         return table
     }()
@@ -192,7 +180,7 @@ public enum LinearMipGenerator: Sendable {
     internal static let upThresholds: [Float] = {
         var up = [Float](repeating: 0, count: 256)
         for k in 0..<255 {
-            up[k] = srgbDecodeExact((Double(k) + 0.5) / 255.0)
+            up[k] = MotionColor.srgbDecode((Float(k) + 0.5) / 255)
         }
         up[255] = .infinity
         return up
@@ -214,11 +202,45 @@ public enum LinearMipGenerator: Sendable {
         return coarse
     }()
 
-    private static func srgbDecodeExact(_ c: Double) -> Float {
-        let clamped = max(0.0, c)
-        let lin = clamped <= 0.04045 ? (clamped / 12.92) : pow((clamped + 0.055) / 1.055, 2.4)
-        return Float(lin)
+    /// Integer linear-light samples for mip 0 and regular 2 × 2 reductions.
+    /// Every bin spans sixteen values, so at most one sRGB threshold lies
+    /// above the low edge. Reserve index 255 for the final increment.
+    internal struct Linear16: Sendable {
+        let decode: [Int]
+        private let up: [UInt16]
+        private let coarse: [UInt8]
+
+        init() {
+            decode = srgbToLinearTable.map { Int(($0 * 65_535).rounded()) }
+            var thresholds = [UInt16](repeating: .max, count: 256)
+            for k in 0..<255 {
+                var value = Int(upThresholds[k] * 65_535)
+                // Refine the inverse transfer boundary using the exact
+                // forward curve to account for f32 rounding at half bytes.
+                while value < 65_535, quantizeByte(MotionColor.srgbEncode(Float(value) / 65_535)) <= k {
+                    value += 1
+                }
+                thresholds[k] = UInt16(value)
+            }
+            up = thresholds
+            var table = [UInt8](repeating: 0, count: encodingSteps)
+            var byte = 0
+            for bin in table.indices {
+                while byte < 254 && thresholds[byte] <= bin << 4 { byte += 1 }
+                table[bin] = UInt8(byte)
+            }
+            coarse = table
+        }
+
+        @inline(__always)
+        func encode(_ linear: Int, alpha: Int) -> UInt8 {
+            let value = min(linear, alpha * 257)
+            let byte = coarse[value >> 4]
+            return value >= up[Int(byte)] ? byte &+ 1 : byte
+        }
     }
+
+    internal static let linear16 = Linear16()
 
     @inlinable
     public static func srgbToLinear(_ byte: UInt8) -> Float {
@@ -292,16 +314,29 @@ public enum LinearMipGenerator: Sendable {
         targetWidth nw: UInt32,
         targetHeight nh: UInt32
     ) throws -> (UInt32, UInt32, [UInt8]) {
+        try downsampleRGBATo(
+            width: w, height: h, bytes: bytes, targetWidth: nw, targetHeight: nh, maxSourceSide: IMAGE_MAX_SIDE
+        )
+    }
+
+    internal static func downsampleRGBATo(
+        width w: UInt32,
+        height h: UInt32,
+        bytes: [UInt8],
+        targetWidth nw: UInt32,
+        targetHeight nh: UInt32,
+        maxSourceSide: UInt32
+    ) throws -> (UInt32, UInt32, [UInt8]) {
         guard w > 0, h > 0, nw > 0, nh > 0,
-              w <= IMAGE_MAX_SIDE, h <= IMAGE_MAX_SIDE,
+              w <= maxSourceSide, h <= maxSourceSide,
               nw <= IMAGE_MAX_SIDE, nh <= IMAGE_MAX_SIDE,
-              bytes.count == Int(w) * Int(h) * 4 else {
+              bytes.count.isMultiple(of: 4), UInt64(bytes.count / 4) == UInt64(w) * UInt64(h) else {
             throw ImageLoadError("RGBA image dimensions or byte length are invalid")
         }
         if nw == w && nh == h {
             return (w, h, bytes)
         }
-        return (nw, nh, downsampleArea(width: Int(w), height: Int(h), src: bytes, channels: 4, targetWidth: Int(nw), targetHeight: Int(nh)))
+        return (nw, nh, try downsampleArea(width: Int(w), height: Int(h), src: bytes, channels: 4, targetWidth: Int(nw), targetHeight: Int(nh)))
     }
 
     /// Validates opaque sRGB RGB8 `bytes` and resamples them in linear light directly into opaque
@@ -313,10 +348,23 @@ public enum LinearMipGenerator: Sendable {
         targetWidth nw: UInt32,
         targetHeight nh: UInt32
     ) throws -> (UInt32, UInt32, [UInt8]) {
+        try downsampleRGBToRGBA(
+            width: w, height: h, bytes: bytes, targetWidth: nw, targetHeight: nh, maxSourceSide: IMAGE_MAX_SIDE
+        )
+    }
+
+    internal static func downsampleRGBToRGBA(
+        width w: UInt32,
+        height h: UInt32,
+        bytes: [UInt8],
+        targetWidth nw: UInt32,
+        targetHeight nh: UInt32,
+        maxSourceSide: UInt32
+    ) throws -> (UInt32, UInt32, [UInt8]) {
         guard w > 0, h > 0, nw > 0, nh > 0,
-              w <= IMAGE_MAX_SIDE, h <= IMAGE_MAX_SIDE,
+              w <= maxSourceSide, h <= maxSourceSide,
               nw <= IMAGE_MAX_SIDE, nh <= IMAGE_MAX_SIDE,
-              bytes.count == Int(w) * Int(h) * 3 else {
+              bytes.count.isMultiple(of: 3), UInt64(bytes.count / 3) == UInt64(w) * UInt64(h) else {
             throw ImageLoadError("RGB image dimensions or byte length are invalid")
         }
         if nw == w && nh == h {
@@ -332,7 +380,7 @@ public enum LinearMipGenerator: Sendable {
             }
             return (w, h, out)
         }
-        return (nw, nh, downsampleArea(width: Int(w), height: Int(h), src: bytes, channels: 3, targetWidth: Int(nw), targetHeight: Int(nh)))
+        return (nw, nh, try downsampleArea(width: Int(w), height: Int(h), src: bytes, channels: 3, targetWidth: Int(nw), targetHeight: Int(nh)))
     }
 
     /// Downsamples straight-alpha RGBA8 `bytes` to fit `maxPx` if smaller than longest side (`mips::maybe_downsample_rgba`).
@@ -353,80 +401,12 @@ public enum LinearMipGenerator: Sendable {
         channels: Int,
         targetWidth nw: Int,
         targetHeight nh: Int
-    ) -> [UInt8] {
-        let decode = srgbToLinearTable
-        let opaque = (channels == 3)
-        let wf = Float(w), hf = Float(h)
-        let nwf = Float(nw), nhf = Float(nh)
-
-        struct ColSpan { let x0, x1: Float; let sxStart, sxEnd: Int }
-        var spans: [ColSpan] = []
-        spans.reserveCapacity(nw)
-        for x in 0..<nw {
-            let x0 = min(Float(x) * wf / nwf, wf)
-            let x1 = min(Float(x + 1) * wf / nwf, wf)
-            spans.append(ColSpan(x0: x0, x1: x1, sxStart: Int(floorf(x0)), sxEnd: min(Int(ceilf(x1)), w)))
-        }
-
-        var out: [UInt8] = []
-        out.reserveCapacity(nw * nh * 4)
-        var rowR = [Float](repeating: 0, count: nw)
-        var rowG = [Float](repeating: 0, count: nw)
-        var rowB = [Float](repeating: 0, count: nw)
-        var rowA = [Float](repeating: 0, count: nw)
-
-        src.withUnsafeBufferPointer { buf in
-            for y in 0..<nh {
-                for x in 0..<nw { rowR[x] = 0; rowG[x] = 0; rowB[x] = 0; rowA[x] = 0 }
-                let y0 = min(Float(y) * hf / nhf, hf)
-                let y1 = min(Float(y + 1) * hf / nhf, hf)
-                let syStart = Int(floorf(y0))
-                let syEnd = min(Int(ceilf(y1)), h)
-                for sy in syStart..<syEnd {
-                    let wy = max(min(Float(sy + 1), y1) - max(Float(sy), y0), 0.0)
-                    if wy == 0.0 { continue }
-                    let rowBase = sy * w * channels
-                    for x in 0..<nw {
-                        let span = spans[x]
-                        var r = rowR[x], g = rowG[x], b = rowB[x], aSum = rowA[x]
-                        for sx in span.sxStart..<span.sxEnd {
-                            let wx = max(min(Float(sx + 1), span.x1) - max(Float(sx), span.x0), 0.0)
-                            let weight = wx * wy
-                            let off = rowBase + sx * channels
-                            let aw = opaque ? weight : (Float(buf[off + 3]) / 255.0) * weight
-                            r += decode[Int(buf[off])] * aw
-                            g += decode[Int(buf[off + 1])] * aw
-                            b += decode[Int(buf[off + 2])] * aw
-                            aSum += aw
-                        }
-                        rowR[x] = r; rowG[x] = g; rowB[x] = b; rowA[x] = aSum
-                    }
-                }
-                let ySpan = max(y1 - y0, Float.ulpOfOne)
-                for x in 0..<nw {
-                    if opaque {
-                        let invW = rowA[x] > 0.0 ? (1.0 / rowA[x]) : 0.0
-                        out.append(encodePremulLinearToSRGB(rowR[x] * invW, alphaByte: 255))
-                        out.append(encodePremulLinearToSRGB(rowG[x] * invW, alphaByte: 255))
-                        out.append(encodePremulLinearToSRGB(rowB[x] * invW, alphaByte: 255))
-                        out.append(255)
-                    } else {
-                        let area = max(spans[x].x1 - spans[x].x0, Float.ulpOfOne) * ySpan
-                        let aByte = quantizeByte(rowA[x] / area)
-                        if aByte == 0 || rowA[x] <= 0.0 {
-                            out.append(0); out.append(0); out.append(0); out.append(0)
-                        } else {
-                            let invA = 1.0 / rowA[x]
-                            out.append(encodePremulLinearToSRGB(rowR[x] * invA, alphaByte: 255))
-                            out.append(encodePremulLinearToSRGB(rowG[x] * invA, alphaByte: 255))
-                            out.append(encodePremulLinearToSRGB(rowB[x] * invA, alphaByte: 255))
-                            out.append(aByte)
-                        }
-                    }
-                }
-            }
-        }
-        return out
+    ) throws -> [UInt8] {
+        let filter = try ImageRowDownsampler(
+            width: UInt32(w), height: UInt32(h), targetWidth: UInt32(nw), targetHeight: UInt32(nh),
+            opaque: channels == 3
+        )
+        return try src.withUnsafeBufferPointer { try filter.resample($0) }
     }
 
     /// Generates all mip levels from `width`x`height` down to `1x1` in linear-light premultiplied space.
@@ -487,55 +467,39 @@ public enum LinearMipGenerator: Sendable {
     ) {
         let nw = max(1, w / 2)
         let nh = max(1, h / 2)
-        let decode = srgbToLinearTable
-
-        @inline(__always)
-        func emit(r: Float, g: Float, b: Float, a: Float, area: Float) {
-            let inv = 1.0 / area
-            let aByte = quantizeByte(a * inv)
-            out.append(encodePremulLinearToSRGB(r * inv, alphaByte: aByte))
-            out.append(encodePremulLinearToSRGB(g * inv, alphaByte: aByte))
-            out.append(encodePremulLinearToSRGB(b * inv, alphaByte: aByte))
-            out.append(aByte)
-        }
-
-        if (w & 1) == 0 && (h & 1) == 0 {
+        if w.isMultiple(of: 2), h.isMultiple(of: 2) {
+            let srgb = linear16
+            let decode = srgb.decode
             for y in rows {
-                let row0 = 2 * y * w
-                let row1 = row0 + w
+                let row = 2 * y * w * 4
                 for x in 0..<nw {
-                    let i0 = (row0 + 2 * x) * 4
+                    let i0 = row + x * 8
                     let i1 = i0 + 4
-                    let i2 = (row1 + 2 * x) * 4
+                    let i2 = i0 + w * 4
                     let i3 = i2 + 4
-
-                    var sumR: Float = 0
-                    var sumG: Float = 0
-                    var sumB: Float = 0
-                    var sumA: Float = 0
-
-                    if straightAlphaSource {
-                        for off in [i0, i1, i2, i3] {
-                            let a = Float(src[off + 3]) / 255.0
-                            sumR += decode[Int(src[off])] * a
-                            sumG += decode[Int(src[off + 1])] * a
-                            sumB += decode[Int(src[off + 2])] * a
-                            sumA += a
-                        }
-                    } else {
-                        for off in [i0, i1, i2, i3] {
-                            sumR += decode[Int(src[off])]
-                            sumG += decode[Int(src[off + 1])]
-                            sumB += decode[Int(src[off + 2])]
-                            sumA += Float(src[off + 3]) / 255.0
-                        }
+                    let a0 = Int(src[i0 + 3]), a1 = Int(src[i1 + 3])
+                    let a2 = Int(src[i2 + 3]), a3 = Int(src[i3 + 3])
+                    let totalAlpha = a0 + a1 + a2 + a3
+                    let alpha = (totalAlpha + 2) >> 2
+                    if alpha == 0 {
+                        out.append(contentsOf: [0, 0, 0, 0])
+                        continue
                     }
-                    emit(r: sumR, g: sumG, b: sumB, a: sumA, area: 4.0)
+                    let applyAlpha = straightAlphaSource && totalAlpha != 1_020
+                    for channel in 0..<3 {
+                        let c0 = decode[Int(src[i0 + channel])], c1 = decode[Int(src[i1 + channel])]
+                        let c2 = decode[Int(src[i2 + channel])], c3 = decode[Int(src[i3 + channel])]
+                        let average = applyAlpha
+                            ? (c0 * a0 + c1 * a1 + c2 * a2 + c3 * a3 + 510) / 1_020
+                            : (c0 + c1 + c2 + c3 + 2) >> 2
+                        out.append(srgb.encode(average, alpha: alpha))
+                    }
+                    out.append(UInt8(alpha))
                 }
             }
             return
         }
-
+        let decode = srgbToLinearTable
         let wf = Float(w)
         let hf = Float(h)
         let nwf = Float(nw)
@@ -565,11 +529,10 @@ public enum LinearMipGenerator: Sendable {
                         let off = (rowOff + sx) * 4
                         let a = Float(src[off + 3]) / 255.0
                         if straightAlphaSource {
-                            let wa = a * weight
-                            sumR += decode[Int(src[off])] * wa
-                            sumG += decode[Int(src[off + 1])] * wa
-                            sumB += decode[Int(src[off + 2])] * wa
-                            sumA += wa
+                            sumR += decode[Int(src[off])] * a * weight
+                            sumG += decode[Int(src[off + 1])] * a * weight
+                            sumB += decode[Int(src[off + 2])] * a * weight
+                            sumA += a * weight
                         } else {
                             sumR += decode[Int(src[off])] * weight
                             sumG += decode[Int(src[off + 1])] * weight
@@ -578,7 +541,12 @@ public enum LinearMipGenerator: Sendable {
                         }
                     }
                 }
-                emit(r: sumR, g: sumG, b: sumB, a: sumA, area: (x1 - x0) * (y1 - y0))
+                let area = (x1 - x0) * (y1 - y0)
+                let alpha = quantizeByte(sumA / area)
+                out.append(encodePremulLinearToSRGB(sumR / area, alphaByte: alpha))
+                out.append(encodePremulLinearToSRGB(sumG / area, alphaByte: alpha))
+                out.append(encodePremulLinearToSRGB(sumB / area, alphaByte: alpha))
+                out.append(alpha)
             }
         }
     }

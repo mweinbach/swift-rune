@@ -1,4 +1,7 @@
 import Foundation
+#if os(Windows)
+import WinSDK
+#endif
 
 /// Persisted Windfoil mask cache format (`RUNEMSK1`, format v2), bounded LRU-by-recency encode/decode,
 /// font-identity hashing, and background save cadence machine (`rune::text::mask_cache`).
@@ -69,8 +72,12 @@ public struct MaskCache: Sendable, Equatable {
         }
 
         /// Stable cross-launch key for a monochrome `SVGIcon` at packed `size` word (canvas, shortfall,
-        /// facing, stroke scale) matching `StableKey::icon` (upstream #1685).
+        /// facing) and a separate quantized stroke scale.
         public static func icon(_ icon: SVGIcon, size: UInt32) -> StableKey {
+            self.icon(icon, size: size, strokeScaleQ: SVGStrokeScale.defaultQ)
+        }
+
+        public static func icon(_ icon: SVGIcon, size: UInt32, strokeScaleQ: UInt16) -> StableKey {
             var h: UInt64 = 0xcbf2_9ce4_8422_2325
             @inline(__always) func mix(_ byte: UInt8) {
                 h ^= UInt64(byte)
@@ -94,7 +101,7 @@ public struct MaskCache: Sendable, Equatable {
             withUnsafeBytes(of: &vbBits) { for b in $0 { mix(b) } }
             return StableKey(
                 font: MaskCache.iconFont,
-                index: 0,
+                index: UInt32(strokeScaleQ),
                 glyph: UInt32(truncatingIfNeeded: h >> 32),
                 size: size,
                 coords: h,
@@ -107,6 +114,20 @@ public struct MaskCache: Sendable, Equatable {
                 color: false,
                 displayProfileBits: 0
             )
+        }
+
+        // Format 2 kept the full symbol digest in the glyph field. The
+        // packed runtime key only needs 24 bits, and the other eight can
+        // always be recovered from coords. Reject inconsistent records so
+        // narrowing an untrusted key can never alias a valid cache entry.
+        internal static let glyphMask: UInt32 = 0x00ff_ffff
+
+        internal var isRepresentable: Bool {
+            guard index <= UInt32(UInt16.max), subpx < 64, subpy < 4, skew < 64 else { return false }
+            if font == MaskCache.iconFont {
+                return glyph == UInt32(truncatingIfNeeded: coords >> 32)
+            }
+            return glyph <= Self.glyphMask
         }
 
         internal func encode(into out: inout [UInt8]) {
@@ -129,7 +150,7 @@ public struct MaskCache: Sendable, Equatable {
         internal static func decode(from slice: ArraySlice<UInt8>) -> StableKey? {
             guard slice.count >= keyBytes else { return nil }
             let base = slice.startIndex
-            return StableKey(
+            let key = StableKey(
                 font: readU64LE(slice, at: base),
                 index: readU32LE(slice, at: base + 16),
                 glyph: readU32LE(slice, at: base + 20),
@@ -144,6 +165,7 @@ public struct MaskCache: Sendable, Equatable {
                 color: slice[base + 37] != 0,
                 displayProfileBits: UInt16(slice[base + 38]) | (UInt16(slice[base + 39]) << 8)
             )
+            return key.isRepresentable ? key : nil
         }
     }
 
@@ -184,7 +206,8 @@ public struct MaskCache: Sendable, Equatable {
         /// store packed atlas texel dimensions (already 3× on the subpixel axis for LCD entries),
         /// the R8 payload size is `width * height`, and RGBA color payload size is `width * height * 4`.
         public var byteCount: Int {
-            let (texels, of1) = Int(width).multipliedReportingOverflow(by: Int(height))
+            guard let w = Int(exactly: width), let h = Int(exactly: height) else { return Int.max }
+            let (texels, of1) = w.multipliedReportingOverflow(by: h)
             if of1 { return Int.max }
             let (total, of2) = texels.multipliedReportingOverflow(by: color ? 4 : 1)
             return of2 ? Int.max : total
@@ -304,37 +327,49 @@ public struct MaskCache: Sendable, Equatable {
         }
     }
 
-    public private(set) var entries: [StableKey: Entry]
-    public private(set) var order: [StableKey]
-    public private(set) var data: [UInt8]
+    private let table: PackedTable
+    public let data: [UInt8]
     public let hasColor: Bool
 
+    /// Materialize the public collection views on demand. The renderer and
+    /// the next save use the packed table directly.
+    public var entries: [StableKey: Entry] {
+        Dictionary(uniqueKeysWithValues: table.rows.lazy.map { ($0.stable, $0.value.entry) })
+    }
+    public var order: [StableKey] { table.rows.map { $0.stable } }
+
     public init() {
-        self.entries = [:]
-        self.order = []
-        self.data = []
-        self.hasColor = false
+        self.init(table: PackedTable(), data: [], hasColor: false)
     }
 
-    private init(entries: [StableKey: Entry], order: [StableKey], data: [UInt8], hasColor: Bool) {
-        self.entries = entries
-        self.order = order
+    private init(table: PackedTable, data: [UInt8], hasColor: Bool) {
+        self.table = table
         self.data = data
         self.hasColor = hasColor
     }
 
-    /// Number of stored masks.
-    public var count: Int { entries.count }
+    public var count: Int { table.rows.count }
+    public var isEmpty: Bool { table.rows.isEmpty }
+    internal var retainedBytes: Int { table.retainedBytes + data.capacity }
+    internal func lookup(_ key: StableKey) -> Entry? { table.lookup(key) }
 
-    /// Whether the cache has no entries.
-    public var isEmpty: Bool { entries.isEmpty }
-
-    /// Raw bytes for `key`, if stored.
     public func bytes(for key: StableKey) -> ArraySlice<UInt8>? {
-        guard let e = entries[key] else { return nil }
-        let end = e.offset + e.byteCount
-        guard e.offset >= 0, end <= data.count else { return nil }
-        return data[e.offset..<end]
+        guard let e = table.lookup(key) else { return nil }
+        return bytes(for: e)
+    }
+
+    /// Whitespace has an empty rectangle. Nonempty alpha, LCD and RGBA
+    /// rectangles containing only zeros came from a missing outline and
+    /// cannot be reused as a successful rasterization.
+    static func hasInk(width: UInt32, height: UInt32, bytes: ArraySlice<UInt8>) -> Bool {
+        width == 0 || height == 0 || bytes.contains { $0 != 0 }
+    }
+
+    internal func bytes(for e: Entry) -> ArraySlice<UInt8>? {
+        let (end, overflow) = e.offset.addingReportingOverflow(e.byteCount)
+        guard !overflow, e.offset >= 0, end <= data.count else { return nil }
+        let bytes = data[e.offset..<end]
+        return Self.hasInk(width: e.width, height: e.height, bytes: bytes) ? bytes : nil
     }
 
     /// Decodes `bytes` against `buildStamp()` (returns an empty cache when disabled or mismatched).
@@ -351,7 +386,7 @@ public struct MaskCache: Sendable, Equatable {
         let restOffset = magic.count
         guard readU32LE(bytes[...], at: restOffset) == format else { return nil }
         guard readU64LE(bytes[...], at: restOffset + 4) == stamp else { return nil }
-        let count = Int(readU32LE(bytes[...], at: restOffset + 12))
+        guard let count = Int(exactly: readU32LE(bytes[...], at: restOffset + 12)) else { return nil }
         let tableStart = headerSize
         // A count or an entry larger than the bytes that hold it is no cache: checked arithmetic
         // prevents corrupt files from overflowing table or mask sizes (`46dfcd834`).
@@ -360,16 +395,12 @@ public struct MaskCache: Sendable, Equatable {
         let (tableEnd, tableAddOF) = tableStart.addingReportingOverflow(tableLen)
         guard !tableAddOF, tableEnd <= bytes.count else { return nil }
 
-        var entries: [StableKey: Entry] = Dictionary(minimumCapacity: count)
-        var order: [StableKey] = []
-        order.reserveCapacity(count)
+        var table = PackedTable(capacity: count)
+        var hasColor = false
 
         var offset = 0
         for idx in 0..<count {
             let recStart = tableStart + idx * entryBytes
-            guard let key = StableKey.decode(from: bytes[recStart..<(recStart + keyBytes)]) else {
-                return nil
-            }
             let metaBase = recStart + keyBytes
             let wl = readU32LE(bytes[...], at: metaBase)
             let hl = readU32LE(bytes[...], at: metaBase + 4)
@@ -400,20 +431,22 @@ public struct MaskCache: Sendable, Equatable {
             )
             let byteCount = entry.byteCount
             guard byteCount >= 0 else { return nil }
-            if entries[key] != nil {
-                return nil
-            }
-            entries[key] = entry
-            order.append(key)
             let (nextOffset, offsetOF) = offset.addingReportingOverflow(byteCount)
-            guard !offsetOF else { return nil }
+            guard !offsetOF, nextOffset <= bytes.count - tableEnd else { return nil }
+            // A stale key or bearing from an older build only invalidates
+            // that mask. Advance its payload offset even when skipping it.
+            if hasInk(width: w, height: h, bytes: bytes[(tableEnd + offset)..<(tableEnd + nextOffset)]),
+               let stable = StableKey.decode(from: bytes[recStart..<(recStart + keyBytes)]),
+               let key = PackedKey(stable), let value = PackedEntry(entry, profile: stable.displayProfileBits) {
+                guard table.insert(key, value) else { return nil }
+                hasColor = hasColor || color
+            }
             offset = nextOffset
         }
 
         let payload = Array(bytes[tableEnd...])
         guard offset == payload.count else { return nil }
-        let hasColor = entries.values.contains { $0.color }
-        return MaskCache(entries: entries, order: order, data: payload, hasColor: hasColor)
+        return MaskCache(table: table, data: payload, hasColor: hasColor)
     }
 
     /// Encodes `items` followed by unseen `earlier` entries up to `budget`.
@@ -440,8 +473,12 @@ public struct MaskCache: Sendable, Equatable {
         ) {
             guard !(verticalLcd && !lcd), !(lcd && color) else { return }
             guard width <= UInt32(GlyphAtlas.atlasSize), height <= UInt32(GlyphAtlas.atlasSize) else { return }
-            guard table.count + Self.entryBytes + data.count + bytes.count <= budget else { return }
-            guard seen.insert(key).inserted else { return }
+            guard key.isRepresentable, Int16(exactly: left) != nil, Int16(exactly: top) != nil,
+                  UInt32(exactly: data.count) != nil, table.count / entryBytes < UInt32.max,
+                  table.count <= budget, Self.entryBytes <= budget - table.count,
+                  data.count <= budget - table.count - Self.entryBytes,
+                  bytes.count <= budget - table.count - Self.entryBytes - data.count else { return }
+            guard hasInk(width: width, height: height, bytes: bytes), seen.insert(key).inserted else { return }
             key.encode(into: &table)
             let wFlags = (width & 0x3FFF_FFFF)
                 | (lcd ? (UInt32(1) << 31) : 0)
@@ -480,10 +517,11 @@ public struct MaskCache: Sendable, Equatable {
         }
 
         if let earlier {
-            for key in earlier.order {
-                guard let e = earlier.entries[key], let slice = earlier.bytes(for: key) else { continue }
+            for row in earlier.table.rows {
+                let e = row.value.entry
+                guard let slice = earlier.bytes(for: e) else { continue }
                 add(
-                    key: key,
+                    key: row.stable,
                     width: e.width,
                     height: e.height,
                     left: e.left,
@@ -512,7 +550,6 @@ public struct MaskCache: Sendable, Equatable {
 
     private final class GlobalStorage: @unchecked Sendable {
         let lock = NSLock()
-        var offered: MaskCache?
         var sink: (@Sendable ([UInt8]) -> Void)?
     }
 
@@ -520,17 +557,12 @@ public struct MaskCache: Sendable, Equatable {
 
     /// Offers serialized mask bytes saved by an earlier launch.
     public static func offer(_ bytes: [UInt8]) {
-        let decoded = decode(bytes)
-        global.lock.lock()
-        global.offered = decoded
-        global.lock.unlock()
+        OfferedMaskSlot.shared.set(decode(bytes))
     }
 
     /// Returns the most recently offered cache, if any.
     public static func currentOffered() -> MaskCache? {
-        global.lock.lock()
-        defer { global.lock.unlock() }
-        return global.offered
+        OfferedMaskSlot.shared.get()?.cache
     }
 
     /// Registers the sink that receives serialized caches when a write triggers (first registration wins).
@@ -551,11 +583,28 @@ public struct MaskCache: Sendable, Equatable {
     /// This build's link timestamp on Windows PE binaries; `nil` on platforms without an embedded PE stamp.
     public static func buildStamp() -> UInt64? {
         #if os(Windows)
-        // PE COFF TimeDateStamp could be read on Windows; Swift target keeps nil unless PE stamp is available.
-        return nil
+        return runningImageStamp
         #else
         return nil
         #endif
+    }
+
+    #if os(Windows)
+    private static let runningImageStamp: UInt64? = {
+        // GetModuleHandleW(nil) returns the mapped executable's DOS header.
+        // The PE header and COFF timestamp belong to the same live mapping.
+        guard let module = GetModuleHandleW(nil) else { return nil }
+        let base = UnsafeRawPointer(module)
+        return imageStamp { base.loadUnaligned(fromByteOffset: $0, as: UInt32.self) }
+    }()
+    #endif
+
+    internal static func imageStamp(readWord: (Int) -> UInt32?) -> UInt64? {
+        guard let magic = readWord(0), magic & 0xffff == 0x5a4d,
+              let pe = readWord(0x3c), pe >= 0x40, pe < 0x7fff_fff0,
+              readWord(Int(pe)) == 0x0000_4550,
+              let stamp = readWord(Int(pe) + 8), stamp != 0 else { return nil }
+        return UInt64(stamp)
     }
 
     /// Stable cross-launch font identity over length, leading/trailing 64 KiB, and `head` table when SFNT.
@@ -606,6 +655,7 @@ public enum MaskCacheSaving: Sendable {
     public enum Event: Sendable, Equatable {
         case frame(now: TimeInterval, placed: UInt64)
         case poll(now: TimeInterval, placed: UInt64)
+        case settle(now: TimeInterval)
     }
 
     public enum Effect: Sendable, Equatable {
@@ -623,6 +673,11 @@ public enum MaskCacheSaving: Sendable {
         let placed: UInt64
         let isFrame: Bool
         switch event {
+        case .settle(let t):
+            if case .writing(let done, let count) = self, done.load() {
+                self = .written(at: t, placed: count)
+            }
+            return []
         case .frame(let t, let p):
             now = t
             placed = p

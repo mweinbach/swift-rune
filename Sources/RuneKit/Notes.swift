@@ -1,6 +1,10 @@
 import Foundation
 import Rune
 
+private func noteTag<S: StringProtocol>(_ source: S, _ tags: [String]) -> Bool {
+    tags.contains { kitASCIIEqual(source, $0) }
+}
+
 /// One `{status} Title · note` row inside a ```` ```steps ```` fence (`rune_kit::notes::StepRow`).
 public struct NoteStepRow: Sendable, Equatable {
     public var status: String
@@ -66,25 +70,27 @@ public enum NotePiece: Sendable, Equatable {
 /// Parser for structured Markdown notes (`facts`, `compare`, `steps`, `size`, titled/marked code fences, `> [!note]` callouts).
 public enum NoteParser {
     public static func parse(_ source: String) -> [NotePiece] {
-        let lines = source.replacingOccurrences(of: "\r\n", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
+        // Borrow plain lines from the input. Only the final piece owns the
+        // joined source. A CRLF is a single Swift Character.
+        let lines = source.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
         var out: [NotePiece] = []
-        var md: [String] = []
+        var md: [Substring] = []
 
         func flushMD() {
-            let joined = md.joined(separator: "\n").trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
-            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                out.append(.markdown(joined))
+            defer { md.removeAll(keepingCapacity: true) }
+            guard let first = md.firstIndex(where: { !$0.isEmpty }),
+                  let last = md.lastIndex(where: { !$0.isEmpty }) else { return }
+            let content = md[first...last]
+            if content.contains(where: { !$0.allSatisfy(\.isWhitespace) }) {
+                out.append(.markdown(content.joined(separator: "\n")))
             }
-            md.removeAll(keepingCapacity: true)
         }
 
         var i = 0
         while i < lines.count {
             let line = lines[i]
             let trimmed = line.drop(while: \.isWhitespace)
-            let indent = line.count - trimmed.count
+            let indent = line.utf8.count - trimmed.utf8.count
 
             // Callout: `> [!note]` / `> [!warning]` / `> [!tip]`
             if indent < 4, trimmed.hasPrefix(">") {
@@ -92,17 +98,18 @@ public enum NoteParser {
                 if afterGT.hasPrefix("[!"), let close = afterGT.firstIndex(of: "]") {
                     let rawLabel = String(afterGT[afterGT.index(afterGT.startIndex, offsetBy: 2)..<close])
                         .trimmingCharacters(in: .whitespaces)
-                    let label = (!rawLabel.isEmpty && rawLabel.lowercased() != "note") ? rawLabel : nil
-                    var bodyLines: [String] = []
-                    let tail = String(afterGT[afterGT.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-                    if !tail.isEmpty { bodyLines.append(tail) }
+                    let label = (!rawLabel.isEmpty && !kitASCIIEqual(rawLabel, "note")) ? rawLabel : nil
+                    var bodyLines: [Substring] = []
+                    let tail = afterGT[afterGT.index(after: close)...].drop(while: \.isWhitespace)
+                    if let end = tail.lastIndex(where: { !$0.isWhitespace }) {
+                        bodyLines.append(tail[...end])
+                    }
                     i += 1
                     while i < lines.count {
                         let next = lines[i].drop(while: \.isWhitespace)
                         if next.hasPrefix(">") {
-                            var content = String(next.dropFirst())
-                            if content.hasPrefix(" ") { content.removeFirst() }
-                            bodyLines.append(content)
+                            let content = next.dropFirst()
+                            bodyLines.append(content.first == " " ? content.dropFirst() : content)
                             i += 1
                         } else {
                             break
@@ -119,28 +126,25 @@ public enum NoteParser {
                 let ch = trimmed.first!
                 let ticks = trimmed.prefix(while: { $0 == ch }).count
                 let infoRaw = String(trimmed.dropFirst(ticks)).trimmingCharacters(in: .whitespaces)
-                let tag = infoRaw.split(whereSeparator: \.isWhitespace).first.map { $0.lowercased() } ?? ""
+                let tag = infoRaw.prefix { !$0.isWhitespace }
                 let closingFence = String(repeating: ch, count: ticks)
                 if let end = ((i + 1)..<lines.count).first(where: { j in
                     let u = lines[j].drop(while: \.isWhitespace)
-                    return u.hasPrefix(closingFence) && u.dropFirst(ticks).allSatisfy({ $0 == ch || $0.isWhitespace })
+                    return u.hasPrefix(closingFence) && u.drop(while: { $0 == ch }).allSatisfy(\.isWhitespace)
                 }) {
-                    let body = Array(lines[(i + 1)..<end])
+                    let body = lines[(i + 1)..<end].map(String.init)
                     var special: NotePiece?
-                    switch tag {
-                    case "facts", "kv", "stats", "stat":
+                    if noteTag(tag, ["facts", "kv", "stats", "stat"]) {
                         special = .facts(parsePairs(body))
-                    case "compare", "before-after":
+                    } else if noteTag(tag, ["compare", "before-after"]) {
                         special = .compare(parsePairs(body))
-                    case "steps", "status":
+                    } else if noteTag(tag, ["steps", "status"]) {
                         special = .steps(parseSteps(body))
-                    case "size":
+                    } else if kitASCIIEqual(tag, "size") {
                         special = .size(parseSize(body))
-                    default:
-                        if infoRaw.contains("title=") || infoRaw.contains("{") {
-                            let (title, marks) = parseCodeMeta(infoRaw)
-                            special = .codeFence(title: title, marks: marks, lines: body)
-                        }
+                    } else if infoRaw.contains("title=") || infoRaw.contains("{") {
+                        let (title, marks) = parseCodeMeta(infoRaw)
+                        special = .codeFence(title: title, marks: marks, lines: body)
                     }
                     if let special {
                         flushMD()
@@ -214,20 +218,25 @@ public enum NoteParser {
                 files = trimmed
                 continue
             }
-            let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            let tokens = trimmed.split(whereSeparator: \.isWhitespace)
             guard let name = tokens.first else { continue }
             var adds = 0
             var dels = 0
             for tok in tokens.dropFirst() {
                 if tok.hasPrefix("+") {
-                    adds = Int(tok.dropFirst().replacingOccurrences(of: ",", with: "")) ?? 0
+                    adds = parseGrouped(tok.dropFirst())
                 } else if tok.hasPrefix("−") || tok.hasPrefix("-") {
-                    dels = Int(tok.dropFirst().replacingOccurrences(of: ",", with: "")) ?? 0
+                    dels = parseGrouped(tok.dropFirst())
                 }
             }
-            parts.append((name: name, additions: adds, deletions: dels))
+            parts.append((name: String(name), additions: adds, deletions: dels))
         }
         return NoteSizeBar(parts: parts, files: files)
+    }
+
+    private static func parseGrouped(_ digits: Substring) -> Int {
+        if !digits.utf8.contains(44) { return Int(digits) ?? 0 }
+        return Int(digits.filter { $0 != "," }) ?? 0
     }
 
     private static func parseCodeMeta(_ info: String) -> (String?, [ClosedRange<Int>]) {
@@ -264,6 +273,7 @@ public struct Note: Sendable, Equatable {
     public var key: String
     public var source: String
     public var gap: Float
+    public var isCompact: Bool = false
 
     public init(_ source: String) {
         self.key = "note"
@@ -283,13 +293,22 @@ public struct Note: Sendable, Equatable {
         return copy
     }
 
+    /// Use the original Swift presentation with prefixed row keys,
+    /// syntax-highlighted code blocks and an aggregate additions/deletions bar.
+    public func compact(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.isCompact = enabled
+        return copy
+    }
+
     public func build<State>(_ k: Kit) -> El<State> {
-        k.note(source, key: key, gap: gap)
+        if isCompact { return k.note(source, key: key, gap: gap) }
+        return k.renderNote(source, key: key, gap: gap)
     }
 }
 
 extension Kit {
-    /// Renders a structured Markdown note (`facts`, `compare`, `steps`, `size`, titled/marked code fences, `> [!note]` callouts).
+    /// Renders the compact Swift presentation of a structured Markdown note (`facts`, `compare`, `steps`, `size`, titled/marked code fences, `> [!note]` callouts).
     public func note<State>(
         _ source: String,
         key: String = "note",
@@ -319,22 +338,15 @@ extension Kit {
         return root
     }
 
-    private func noteStatusColor(_ status: String) -> Color {
-        switch status.lowercased() {
-        case "built", "done", "shipped", "merged", "verified", "green", "good":
-            return c.success.fg
-        case "risk", "blocked", "failed", "red", "bad", "error":
-            return c.danger.fg
-        case "proposal", "proposed", "warn", "warning", "hold":
-            return c.warning.fg
-        case "working", "on a branch", "in flight":
-            return c.info.fg
-        default:
-            return c.textMuted
-        }
+    internal func noteStatusColor(_ status: String) -> Color {
+        if noteTag(status, ["built", "done", "shipped", "merged", "verified", "green", "good"]) { return c.success.fg }
+        if noteTag(status, ["risk", "blocked", "failed", "red", "bad", "error"]) { return c.danger.fg }
+        if noteTag(status, ["proposal", "proposed", "warn", "warning", "hold"]) { return c.warning.fg }
+        if noteTag(status, ["working", "on a branch", "in flight"]) { return c.info.fg }
+        return c.textMuted
     }
 
-    private func splitLeadingStatus(_ value: String) -> (String?, String) {
+    internal func splitLeadingStatus(_ value: String) -> (String?, String) {
         let s = value.trimmingCharacters(in: .whitespaces)
         if s.hasPrefix("{"), let end = s.firstIndex(of: "}") {
             let st = String(s[s.index(after: s.startIndex)..<end]).trimmingCharacters(in: .whitespaces)
@@ -366,10 +378,10 @@ extension Kit {
                 let tone = noteStatusColor(st)
                 right = right
                     .child(el().size(7).rounded(3.5).bg(tone))
-                    .child(text(st).font(ty.smallMedium).color(tone))
+                    .child(Rune.text(st).font(ty.smallMedium).color(tone))
             }
             if !rest.isEmpty {
-                right = right.child(text(rest).font(ty.textSmall).color(c.textBase))
+                right = right.child(Rune.text(rest).font(ty.textSmall).color(c.textBase))
             }
             let valueSummary = [st, rest.isEmpty ? nil : rest].compactMap { $0 }.joined(separator: " ")
             let rowLabel = valueSummary.isEmpty ? item.label : "\(item.label): \(valueSummary)"
@@ -384,7 +396,7 @@ extension Kit {
                     .itemsCenter()
                     .justifyBetween()
                     .gap(16)
-                    .child(text(item.label.uppercased()).font(ty.smallMedium).color(c.textMuted).a11yHidden())
+                    .child(Rune.text(item.label.uppercased()).font(ty.smallMedium).color(c.textMuted).a11yHidden())
                     .child(right.a11yHidden())
             )
         }
@@ -404,8 +416,8 @@ extension Kit {
                     .rounded(8)
                     .bg(c.layer02)
                     .border(1.0, c.borderWeak)
-                    .child(text(side.label.uppercased()).font(ty.smallMedium).color(c.textMuted))
-                    .child(text(side.value).font(ty.body).color(c.textBase))
+                    .child(Rune.text(side.label.uppercased()).font(ty.smallMedium).color(c.textMuted))
+                    .child(Rune.text(side.value).font(ty.body).color(c.textBase))
             )
         }
         return container
@@ -413,7 +425,7 @@ extension Kit {
 
     private func drawNoteSteps<State>(key: String, steps: [NoteStepRow]) -> El<State> {
         let doneCount = steps.filter {
-            ["built", "done", "shipped", "merged", "verified"].contains($0.status.lowercased())
+            noteTag($0.status, ["built", "done", "shipped", "merged", "verified"])
         }.count
         var list: El<State> = col()
             .key(key)
@@ -433,9 +445,9 @@ extension Kit {
             let tone = noteStatusColor(step.status)
             var left: El<State> = row().gap(8).itemsCenter().grow(1).minW(0)
                 .child(el().size(7).rounded(3.5).bg(tone))
-                .child(text(step.title).font(ty.uiMedium).color(c.textBase).a11yHidden())
+                .child(Rune.text(step.title).font(ty.uiMedium).color(c.textBase).a11yHidden())
             if let note = step.note {
-                left = left.child(text(note).font(ty.small).color(c.textMuted).a11yHidden())
+                left = left.child(Rune.text(note).font(ty.small).color(c.textMuted).a11yHidden())
             }
             let stepLabel = [step.title, step.status, step.note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
             list = list.child(
@@ -450,23 +462,24 @@ extension Kit {
                     .justifyBetween()
                     .gap(12)
                     .child(left)
-                    .child(text(step.status).font(ty.smallMedium).color(tone).a11yHidden())
+                    .child(Rune.text(step.status).font(ty.smallMedium).color(tone).a11yHidden())
             )
         }
         return list
     }
 
     private func drawNoteSize<State>(key: String, sizeBar: NoteSizeBar) -> El<State> {
-        let totalAdds = sizeBar.parts.reduce(0) { $0 + max(0, $1.additions) }
-        let totalDels = sizeBar.parts.reduce(0) { $0 + max(0, $1.deletions) }
-        let total = max(1, totalAdds + totalDels)
-        let addFrac = Float(totalAdds) / Float(total)
-        let delFrac = Float(totalDels) / Float(total)
+        func sum(_ total: Int, _ value: Int) -> Int { total + min(Int.max - total, max(0, value)) }
+        let totalAdds = sizeBar.parts.reduce(0) { sum($0, $1.additions) }
+        let totalDels = sizeBar.parts.reduce(0) { sum($0, $1.deletions) }
+        let total = max(1, Float(totalAdds) + Float(totalDels))
+        let addFrac = Float(totalAdds) / total
+        let delFrac = Float(totalDels) / total
 
         var header: El<State> = row().wFull().justifyBetween().itemsCenter()
-            .child(text("+\(totalAdds)  -\(totalDels)").font(ty.smallMedium).color(c.textBase))
+            .child(Rune.text("+\(totalAdds)  -\(totalDels)").font(ty.smallMedium).color(c.textBase))
         if let files = sizeBar.files {
-            header = header.child(text(files).font(ty.small).color(c.textMuted))
+            header = header.child(Rune.text(files).font(ty.small).color(c.textMuted))
         }
 
         let bar: El<State> = row()
@@ -496,10 +509,7 @@ extension Kit {
         marks: [ClosedRange<Int>],
         lines: [String]
     ) -> El<State> {
-        var selection = LineSelection()
-        for r in marks {
-            for line in r { selection.toggle(line) }
-        }
+        let selection = LineSelection(ranges: marks)
         return codeBlock(
             key: key,
             code: lines.joined(separator: "\n"),
@@ -512,7 +522,7 @@ extension Kit {
     private func drawNoteCallout<State>(key: String, label: String?, body: String) -> El<State> {
         var content: El<State> = col().wFull().gap(4)
         if let label {
-            content = content.child(text(label.uppercased()).font(ty.smallMedium).color(c.info.fg).a11yHidden())
+            content = content.child(Rune.text(label.uppercased()).font(ty.smallMedium).color(c.info.fg).a11yHidden())
         }
         content = content.child(markdown(body, key: "\(key)-md"))
         return row()

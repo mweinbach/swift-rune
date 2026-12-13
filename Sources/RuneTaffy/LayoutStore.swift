@@ -79,6 +79,24 @@ private let unmountedIdx: UInt32 = UInt32.max
 
 /// Flat open-addressed `UInt64 -> UInt32` map using Fibonacci hashing and backward-shift
 /// deletion (zero tombstones, single cache-line probe per entry, no SipHash overhead).
+private func trimArray<T>(_ items: inout [T], to requested: Int) {
+    let cap = max(requested, items.count)
+    guard items.capacity > cap else { return }
+    var next: [T] = []
+    next.reserveCapacity(cap)
+    next.append(contentsOf: items)
+    items = next
+}
+
+private func trimSideTable<T>(_ items: inout [UInt32: T], minimum: Int, idleRest: Bool) {
+    let limit = idleRest ? items.count : max(minimum, items.count * 2)
+    guard items.capacity > limit else { return }
+    var next: [UInt32: T] = [:]
+    next.reserveCapacity(idleRest ? items.count : max(minimum / 2, items.count + items.count / 2))
+    for (key, value) in items { next[key] = value }
+    items = next
+}
+
 private struct SlotIndexEntry: Sendable {
     var key: UInt64 = 0
     var val: UInt32 = unmountedIdx
@@ -96,9 +114,19 @@ private struct SlotIndexMap: Sendable {
     }
 
     var capacity: Int { entries.count }
+    var heapBytes: Int { entries.capacity * MemoryLayout<SlotIndexEntry>.stride }
+
+    mutating func trim(idleRest: Bool) {
+        let limit = idleRest ? count : max(64, count * 2)
+        guard capacity > Self.tableSize(forElements: limit) else { return }
+        var next = SlotIndexMap(minimumCapacity: idleRest ? count : max(32, count + count / 2))
+        forEach { next.set($0, $1) }
+        self = next
+    }
 
     @inline(__always)
     private static func tableSize(forElements n: Int) -> Int {
+        if n == 0 { return 0 }
         let needed = Swift.max(32, (n * 10 + 6) / 7)
         var cap = 32
         while cap < needed { cap &<<= 1 }
@@ -112,6 +140,7 @@ private struct SlotIndexMap: Sendable {
 
     @inline(__always)
     func get(_ key: UInt64) -> UInt32? {
+        guard count != 0 else { return nil }
         let mask = entries.count - 1
         var idx = bucket(key)
         return entries.withUnsafeBufferPointer { buf in
@@ -125,7 +154,7 @@ private struct SlotIndexMap: Sendable {
     }
 
     private mutating func grow() {
-        let newCap = entries.count &<< 1
+        let newCap = max(32, entries.count &<< 1)
         let newShift = UInt32(64 - newCap.trailingZeroBitCount)
         let mask = newCap - 1
         var newEntries = Array(repeating: SlotIndexEntry(), count: newCap)
@@ -174,6 +203,7 @@ private struct SlotIndexMap: Sendable {
 
     @discardableResult
     mutating func remove(_ key: UInt64) -> UInt32? {
+        guard count != 0 else { return nil }
         let mask = entries.count - 1
         var idx = bucket(key)
         while true {
@@ -237,8 +267,34 @@ private struct RetainedSlot: Sendable {
     private static let coldAuxMask: UInt32 = 0xA000_0000 // contentMode == 2 || edgesMode == 2
 
     var style: TaffyStyle = .default
-    var cache: Cache = Cache()
-    var measure: UInt64 = 0
+    var cache = RetainedCache()
+    var overflow: UInt32 = NO_OVERFLOW
+
+    @inline(__always)
+    mutating func invalidateForStyleRestore(_ pool: inout CacheOverflowPool) {
+        cache.invalidateForStyleRestore(overflow: &overflow, pool: &pool)
+    }
+
+    @discardableResult
+    @inline(__always)
+    mutating func clearCache(_ pool: inout CacheOverflowPool) -> ClearState {
+        cache.clear(overflow: &overflow, pool: &pool)
+    }
+
+    @inline(__always)
+    mutating func store(_ input: LayoutInput, _ output: LayoutOutput, pool: inout CacheOverflowPool) {
+        cache.store(input, output: output, overflow: &overflow, pool: &pool)
+    }
+
+    @inline(__always)
+    mutating func cached(_ input: LayoutInput, pool: borrowing CacheOverflowPool) -> LayoutOutput? {
+        cache.get(input, overflow: overflow, pool: pool)
+    }
+
+    mutating func stripOverflowMeasures(_ pool: inout CacheOverflowPool) {
+        cache.stripOverflowMeasures(overflow: &overflow, pool: &pool)
+    }
+
     var location: Point<Float> = .zero
     var size: Size<Float> = .zero
     var order: UInt32 = 0
@@ -419,6 +475,9 @@ private struct RetainedSlot: Sendable {
 /// (mirroring `rune_taffy::LayoutStore`).
 public struct LayoutStore: Sendable {
     private var slots: [RetainedSlot] = []
+    private var measures: [UInt32: UInt64] = [:]
+    private var cacheOverflows = CacheOverflowPool()
+    private var flattening = false
     private var nodeIdx: [UInt32] = []
     private var byKey: SlotIndexMap
     private var free: [UInt32] = []
@@ -429,6 +488,7 @@ public struct LayoutStore: Sendable {
     private var coldAux: [UInt32: ColdLayoutAux] = [:]
     // Rune presents unrounded geometry; allocate overrides only for callers requesting pixel rounding.
     private var roundedLayouts: [UInt32: Layout] = [:]
+    private var gridDetails: [UInt32: DetailedGridInfo] = [:]
     private var prevLive: Int = 0
     private var visitedExisting: Int = 0
 
@@ -438,7 +498,7 @@ public struct LayoutStore: Sendable {
         byKey = SlotIndexMap(minimumCapacity: capacity)
         prevChildren.reserveCapacity(capacity)
         currChildren.reserveCapacity(capacity)
-        childScratch.reserveCapacity(64)
+        if capacity > 0 { childScratch.reserveCapacity(64) }
     }
 
     public var liveCount: Int {
@@ -446,6 +506,7 @@ public struct LayoutStore: Sendable {
     }
 
     public mutating func beginCommit() {
+        flattening = true
         swap(&prevChildren, &currChildren)
         currChildren.removeAll(keepingCapacity: true)
         childScratch.removeAll(keepingCapacity: true)
@@ -509,6 +570,7 @@ public struct LayoutStore: Sendable {
             if let stale = byKey.remove(newKey) {
                 roundedLayouts.removeValue(forKey: stale)
                 coldAux.removeValue(forKey: stale)
+                if !gridDetails.isEmpty { gridDetails.removeValue(forKey: stale) }
                 slots[Int(stale)] = RetainedSlot()
                 free.append(stale)
                 if prevLive > 0 {
@@ -591,17 +653,20 @@ public struct LayoutStore: Sendable {
                 let hadMeasure = slotBuf[idx].hasContext
                 let hasMeasure = measure != nil
                 let newM = measure ?? 0
-                let measureChanged = hadMeasure != hasMeasure || (hasMeasure && (forceMeasureDirty || slotBuf[idx].measure != newM))
+                let measureChanged = hadMeasure != hasMeasure || (hasMeasure && (forceMeasureDirty || measures[s] != newM))
 
                 let wasMutated = slotBuf[idx].mutated
                 let nowMutated = wasMutated || styleChanged || kidsChanged || measureChanged
                 if hadMeasure != hasMeasure { slotBuf[idx].hasContext = hasMeasure }
                 if wasMutated != nowMutated { slotBuf[idx].mutated = nowMutated }
-                if hasMeasure { slotBuf[idx].measure = newM } else if hadMeasure { slotBuf[idx].measure = 0 }
+                if measureChanged {
+                    if hasMeasure { measures[s] = newM } else { measures.removeValue(forKey: s) }
+                }
 
                 dirty = styleChanged || kidsChanged || measureChanged || childrenDirty
                 if dirty {
-                    slotBuf[idx].cache.clear()
+                    slotBuf[idx].clearCache(&cacheOverflows)
+                    if !gridDetails.isEmpty { gridDetails.removeValue(forKey: s) }
                 }
                 markMutated = nowMutated && !wasMutated
             }
@@ -618,7 +683,6 @@ public struct LayoutStore: Sendable {
             }
             var slot = RetainedSlot()
             slot.style = style
-            slot.measure = measure ?? 0
             slot.childStart = UInt32(childStart)
             slot.childLen = childLen
             slot.hasContext = measure != nil
@@ -638,6 +702,7 @@ public struct LayoutStore: Sendable {
                 slots.append(slot)
                 nodeIdx.append(nodeIndex)
             }
+            if let measure { measures[s] = measure }
             mutatedSlots.append(s)
             byKey.set(key, s)
             return (SlotId(s), true)
@@ -645,12 +710,16 @@ public struct LayoutStore: Sendable {
     }
 
     public mutating func finishFlatten() {
+        flattening = false
         if visitedExisting == prevLive { return }
         var toRemove: [UInt64] = []
         byKey.forEach { k, s in
             if nodeIdx[Int(s)] == unmountedIdx {
                 roundedLayouts.removeValue(forKey: s)
                 coldAux.removeValue(forKey: s)
+                if !gridDetails.isEmpty { gridDetails.removeValue(forKey: s) }
+                if slots[Int(s)].hasContext { measures.removeValue(forKey: s) }
+                cacheOverflows.release(&slots[Int(s)].overflow)
                 slots[Int(s)] = RetainedSlot()
                 free.append(s)
                 toRemove.append(k)
@@ -659,6 +728,22 @@ public struct LayoutStore: Sendable {
         for k in toRemove {
             byKey.remove(k)
         }
+    }
+
+    private func hasInteriorHoles(live: Int) -> Bool {
+        guard slots.count - live >= 256 else { return false }
+        var end = nodeIdx.count
+        while end > 0 && nodeIdx[end - 1] == unmountedIdx { end -= 1 }
+        let interior = end - live
+        return interior >= 256 && interior > end / 4
+    }
+
+    /// Remapping is useful for sustained sparse occupancy and for large
+    /// gaps between live slots. A dead suffix alone can be trimmed in place.
+    public func needsCompact() -> Bool {
+        guard !flattening else { return false }
+        let live = byKey.count
+        return slots.capacity > max(live * 2, 64) || hasInteriorHoles(live: live)
     }
 
     /// Shrinks storage when live occupancy drops below 25% of capacity (D-T1).
@@ -680,71 +765,162 @@ public struct LayoutStore: Sendable {
             return
         }
 
-        let cap = Swift.max(live * 2, 32)
-        var remapTable = Array(repeating: unmountedIdx, count: slots.count)
-        var newSlots: [RetainedSlot] = []
-        newSlots.reserveCapacity(cap)
-        var newNodeIdx: [UInt32] = []
-        newNodeIdx.reserveCapacity(cap)
-        var newByKey = SlotIndexMap(minimumCapacity: cap)
-
-        byKey.forEach { key, oldRaw in
-            let oldS = Int(oldRaw)
-            let newS = UInt32(newSlots.count)
-            remapTable[oldS] = newS
-            var slot = slots[oldS]
-            slots[oldS] = RetainedSlot()
-            _ = slot.cache.clear()
-            let me = nodeIdx[oldS]
-            remap(me, SlotId(newS))
-            newByKey.set(key, newS)
-            newSlots.append(slot)
-            newNodeIdx.append(me)
-        }
-
-        if !coldAux.isEmpty {
-            var nextAux: [UInt32: ColdLayoutAux] = [:]
-            nextAux.reserveCapacity(coldAux.count)
-            for (oldKey, aux) in coldAux {
-                let mapped = remapTable[Int(oldKey)]
-                if mapped != unmountedIdx {
-                    nextAux[mapped] = aux
-                }
-            }
-            coldAux = nextAux
-        }
-
-        if !roundedLayouts.isEmpty {
-            roundedLayouts = Dictionary(uniqueKeysWithValues: roundedLayouts.map { (remapTable[Int($0.key)], $0.value) })
-        }
-
-        let rootIdx = Int(root.rawValue)
-        if rootIdx < remapTable.count {
-            let mapped = remapTable[rootIdx]
-            if mapped != unmountedIdx {
-                root = SlotId(mapped)
-            }
-        }
-
-        for i in currChildren.indices {
-            currChildren[i] = remapTable[Int(currChildren[i])]
-        }
-
-        var shrunkCurr: [UInt32] = []
-        shrunkCurr.reserveCapacity(Swift.max(currChildren.count, cap))
-        shrunkCurr.append(contentsOf: currChildren)
-
-        var shrunkPrev: [UInt32] = []
-        shrunkPrev.reserveCapacity(cap)
-
-        slots = newSlots
-        nodeIdx = newNodeIdx
-        byKey = newByKey
-        free = []
-        currChildren = shrunkCurr
-        prevChildren = shrunkPrev
+        let capacity = max(live * 2, 32)
+        repack(capacity: capacity, idleRest: false, root: &root, remap: remap)
+        trimArray(&currChildren, to: max(capacity, currChildren.count))
+        prevChildren = []
+        prevChildren.reserveCapacity(capacity)
         childScratch = []
         childScratch.reserveCapacity(64)
+    }
+
+    /// Repack the surviving nodes without discarding valid layout outputs.
+    /// Slot identifiers are private to the store except for the indices
+    /// explicitly repaired by the caller. Child ranges refer to currChildren.
+    private mutating func repack(
+        capacity: Int, idleRest: Bool, root: inout SlotId, remap: (UInt32, SlotId) -> Void
+    ) {
+        var mapping = Array(repeating: unmountedIdx, count: slots.count)
+        var nextSlots: [RetainedSlot] = []
+        nextSlots.reserveCapacity(capacity)
+        var nextNodeIdx: [UInt32] = []
+        nextNodeIdx.reserveCapacity(capacity)
+        var nextKeys = SlotIndexMap(minimumCapacity: capacity)
+        byKey.forEach { key, old in
+            let dest = UInt32(nextSlots.count)
+            let index = Int(old)
+            mapping[index] = dest
+            var slot = slots[index]
+            if idleRest { slot.stripOverflowMeasures(&cacheOverflows) }
+            let node = nodeIdx[index]
+            remap(node, SlotId(dest))
+            nextKeys.set(key, dest)
+            nextSlots.append(slot)
+            nextNodeIdx.append(node)
+        }
+        if Int(root.rawValue) < mapping.count {
+            let current = mapping[Int(root.rawValue)]
+            if current != unmountedIdx { root = SlotId(current) }
+        }
+        for i in currChildren.indices {
+            let old = Int(currChildren[i])
+            currChildren[i] = old < mapping.count ? mapping[old] : unmountedIdx
+        }
+        if !mutatedSlots.isEmpty {
+            mutatedSlots = mutatedSlots.compactMap { old in
+                guard Int(old) < mapping.count else { return nil }
+                let current = mapping[Int(old)]
+                return current == unmountedIdx ? nil : current
+            }
+        }
+        func remapped<Value>(_ entries: [UInt32: Value]) -> [UInt32: Value] {
+            guard !entries.isEmpty else { return [:] }
+            var result: [UInt32: Value] = [:]
+            result.reserveCapacity(entries.count)
+            for (old, value) in entries where Int(old) < mapping.count {
+                let current = mapping[Int(old)]
+                if current != unmountedIdx { result[current] = value }
+            }
+            return result
+        }
+        measures = remapped(measures)
+        gridDetails = remapped(gridDetails)
+        roundedLayouts = remapped(roundedLayouts)
+        coldAux = remapped(coldAux)
+        cacheOverflows.compactHandles(&nextSlots, key: \.overflow, idleRest: idleRest)
+        slots = nextSlots
+        nodeIdx = nextNodeIdx
+        byKey = nextKeys
+        free = []
+    }
+
+    /// Reclaim excess capacity between commits, notifying the caller of each
+    /// remapped node and updating its root when slot occupancy falls below half.
+    /// Idle trimming also releases overflow measurements, retaining cold final
+    /// outputs so a later dirty child still invalidates all cached ancestors.
+    public mutating func trim(
+        idleRest: Bool, root: inout SlotId, remap: (UInt32, SlotId) -> Void
+    ) {
+        guard !flattening else { return }
+        let live = byKey.count
+        if live == 0 {
+            slots.removeAll(keepingCapacity: !idleRest)
+            nodeIdx.removeAll(keepingCapacity: !idleRest)
+            free.removeAll(keepingCapacity: !idleRest)
+            if !idleRest {
+                trimArray(&slots, to: 64)
+                trimArray(&nodeIdx, to: 64)
+            }
+            mutatedSlots.removeAll(keepingCapacity: !idleRest)
+            currChildren.removeAll(keepingCapacity: !idleRest)
+            trimAuxiliary(idleRest: idleRest, remapped: false)
+            return
+        }
+        let compact = needsCompact()
+        if compact {
+            let capacity = idleRest ? live : max(32, live + live / 4)
+            repack(capacity: capacity, idleRest: idleRest, root: &root, remap: remap)
+        } else {
+            trimSlotsInPlace(idleRest: idleRest)
+        }
+        trimAuxiliary(idleRest: idleRest, remapped: compact)
+    }
+
+    public mutating func trim(idleRest: Bool, remap: (UInt32, SlotId) -> Void) {
+        var unused = SlotId(unmountedIdx)
+        trim(idleRest: idleRest, root: &unused, remap: remap)
+    }
+
+    /// Shrink unused trailing slots and side tables without moving any mounted
+    /// slot. Runtime-owned layout snapshots can keep their slot identifiers.
+    public mutating func trimInPlace(idleRest: Bool) {
+        guard !flattening else { return }
+        if byKey.count == 0 {
+            trim(idleRest: idleRest) { _, _ in }
+            return
+        }
+        trimSlotsInPlace(idleRest: idleRest)
+        trimAuxiliary(idleRest: idleRest, remapped: false)
+    }
+
+    private mutating func trimSlotsInPlace(idleRest: Bool) {
+        let before = slots.count
+        while nodeIdx.last == unmountedIdx {
+            slots.removeLast()
+            nodeIdx.removeLast()
+        }
+        if slots.count < before {
+            let end = UInt32(slots.count)
+            free.removeAll { $0 >= end }
+            mutatedSlots.removeAll { $0 >= end }
+        }
+        let cap = idleRest ? slots.count : max(64, slots.count * 2)
+        trimArray(&slots, to: cap)
+        trimArray(&nodeIdx, to: cap)
+    }
+
+    private mutating func trimAuxiliary(idleRest: Bool, remapped: Bool) {
+        byKey.trim(idleRest: idleRest)
+        if !remapped {
+            trimSideTable(&measures, minimum: 16, idleRest: idleRest)
+            trimSideTable(&gridDetails, minimum: 8, idleRest: idleRest)
+            trimSideTable(&roundedLayouts, minimum: 8, idleRest: idleRest)
+            trimSideTable(&coldAux, minimum: 8, idleRest: idleRest)
+            if idleRest {
+                byKey.forEachValue { slot in slots[Int(slot)].stripOverflowMeasures(&cacheOverflows) }
+            }
+            cacheOverflows.compactHandles(&slots, key: \.overflow, idleRest: idleRest)
+        }
+        childScratch.removeAll(keepingCapacity: !idleRest)
+        prevChildren.removeAll(keepingCapacity: !idleRest)
+        if !idleRest {
+            let prev = max(currChildren.count, 64)
+            if prevChildren.capacity > prev * 2 { trimArray(&prevChildren, to: prev) }
+            trimArray(&childScratch, to: 64)
+        }
+        trimArray(&currChildren, to: idleRest ? currChildren.count : max(currChildren.count * 2, 64))
+        trimArray(&mutatedSlots, to: idleRest ? mutatedSlots.count : max(mutatedSlots.count * 2, 64))
+        trimArray(&free, to: idleRest ? free.count : max(free.count * 2, 32))
     }
 
     public mutating func endCommit(root: inout SlotId, remap: (UInt32, SlotId) -> Void) {
@@ -761,6 +937,13 @@ public struct LayoutStore: Sendable {
         return SlotChildIter(currChildren[start..<end])
     }
 
+    public func mountedStyle(key: UInt64, slot: SlotId) -> TaffyStyle? {
+        guard byKey.get(key) == slot.rawValue else { return nil }
+        let i = Int(slot.rawValue)
+        guard nodeIdx.indices.contains(i), nodeIdx[i] != unmountedIdx else { return nil }
+        return slots[i].style
+    }
+
     public func style(_ id: SlotId) -> TaffyStyle {
         slots[Int(id.rawValue)].style
     }
@@ -768,6 +951,28 @@ public struct LayoutStore: Sendable {
     public func boxLayout(_ id: SlotId) -> BoxLayout {
         let idx = Int(id.rawValue)
         return slots[idx].reconstructBoxLayout(slotRaw: id.rawValue, coldAux: coldAux)
+    }
+
+    public func detailedGridInfo(_ id: SlotId) -> DetailedGridInfo? { gridDetails[id.rawValue] }
+
+    public func firstBaseline(_ id: SlotId) -> Float? {
+        let i = Int(id.rawValue)
+        return slots.indices.contains(i) ? slots[i].cache.firstBaseline(overflow: slots[i].overflow, pool: cacheOverflows) : nil
+    }
+
+    /// Updates only a mounted, already-solved slot. A measure-only cache
+    /// remains cold until its next full layout.
+    public mutating func setFirstBaseline(_ id: SlotId, _ value: Float?) {
+        let i = Int(id.rawValue)
+        guard slots.indices.contains(i), nodeIdx[i] != unmountedIdx else { return }
+        var handle = slots[i].overflow
+        slots[i].cache.setFinalFirstBaseline(value, overflow: &handle, pool: &cacheOverflows)
+        slots[i].overflow = handle
+    }
+
+    public func hasCachedLayout(_ id: SlotId) -> Bool {
+        let i = Int(id.rawValue)
+        return slots.indices.contains(i) && !slots[i].cache.isEmpty
     }
 
     public func layout(_ id: SlotId) -> Layout {
@@ -784,8 +989,7 @@ public struct LayoutStore: Sendable {
 
     public func measureHash(key: UInt64) -> UInt64?? {
         guard let s = byKey.get(key) else { return nil }
-        let idx = Int(s)
-        return .some(slots[idx].hasContext ? slots[idx].measure : nil)
+        return .some(measures[s])
     }
 
     public mutating func setStyleAndMarkAncestors(
@@ -800,18 +1004,32 @@ public struct LayoutStore: Sendable {
         }
         slots[idx].preserveStylePaddingIfNeeded(newStyle: style, slotRaw: id.rawValue, coldAux: &coldAux)
         slots[idx].style = style
-        slots[idx].cache.clear()
+        if !gridDetails.isEmpty { gridDetails.removeValue(forKey: id.rawValue) }
+        slots[idx].clearCache(&cacheOverflows)
         for anc in ancestors {
-            if slots[Int(anc.rawValue)].cache.clear() == .alreadyEmpty {
+            if slots[Int(anc.rawValue)].clearCache(&cacheOverflows) == .alreadyEmpty {
                 break
             }
         }
     }
 
+    /// Restore the authored style after a temporary fixed-size subtree
+    /// solve. Keep this solve's geometry and baseline but discard every
+    /// input key from the temporary style.
+    public mutating func restoreStyleAfterSubtree(_ id: SlotId, style: TaffyStyle) {
+        let index = Int(id.rawValue)
+        slots[index].preserveStylePaddingIfNeeded(newStyle: style, slotRaw: id.rawValue, coldAux: &coldAux)
+        slots[index].style = style
+        if !gridDetails.isEmpty && style.display != .grid {
+            gridDetails.removeValue(forKey: id.rawValue)
+        }
+        slots[index].invalidateForStyleRestore(&cacheOverflows)
+    }
+
     public mutating func markDirtyAndAncestors(_ id: SlotId, ancestors: [SlotId]) {
-        slots[Int(id.rawValue)].cache.clear()
+        slots[Int(id.rawValue)].clearCache(&cacheOverflows)
         for anc in ancestors {
-            if slots[Int(anc.rawValue)].cache.clear() == .alreadyEmpty {
+            if slots[Int(anc.rawValue)].clearCache(&cacheOverflows) == .alreadyEmpty {
                 break
             }
         }
@@ -819,7 +1037,31 @@ public struct LayoutStore: Sendable {
 
     public mutating func markAllDirty() {
         byKey.forEachValue { s in
-            slots[Int(s)].cache.clear()
+            slots[Int(s)].clearCache(&cacheOverflows)
+        }
+    }
+
+    /// Counts cache misses in the last solve, including size-only probes.
+    public private(set) var lastComputedNodes: Int = 0
+    public private(set) var totalComputedNodes: Int = 0
+    public mutating func resetComputedNodes() { totalComputedNodes = 0 }
+    public var supportsSubtreeLayout: Bool { true }
+
+    /// Solve an independently sized subtree without changing its existing
+    /// position in the parent. Preserve both unrounded and rounded origins.
+    public mutating func computeSubtreeLayout(
+        subroot: SlotId,
+        availableSpace: Size<AvailableSpace>,
+        rounding: Bool = false,
+        measureLeaf: @escaping @Sendable (LayoutInput, Int?, TaffyStyle) -> LayoutOutput
+    ) {
+        let index = Int(subroot.rawValue)
+        let location = slots[index].location
+        let rounded = roundedLayouts[subroot.rawValue]?.location
+        computeLayout(root: subroot, availableSpace: availableSpace, rounding: rounding, measureLeaf: measureLeaf)
+        slots[index].location = location
+        if roundedLayouts[subroot.rawValue] != nil {
+            roundedLayouts[subroot.rawValue]?.location = rounded ?? location
         }
     }
 
@@ -836,18 +1078,24 @@ public struct LayoutStore: Sendable {
         )
         // Give the layout pass unique storage while it writes caches and solved rectangles.
         swap(&slots, &adapter.slots)
+        swap(&cacheOverflows, &adapter.cacheOverflows)
         swap(&coldAux, &adapter.coldAux)
         swap(&roundedLayouts, &adapter.roundedLayouts)
+        swap(&gridDetails, &adapter.gridDetails)
         let rootNode = root.toNodeId
         computeRootLayout(tree: adapter, root: rootNode, availableSpace: availableSpace)
+        lastComputedNodes = adapter.computedNodes
+        totalComputedNodes += min(Int.max - totalComputedNodes, lastComputedNodes)
         if rounding {
             roundLayout(tree: adapter, root: rootNode)
         } else if !adapter.roundedLayouts.isEmpty {
             clearRounding(adapter: adapter, node: rootNode)
         }
         swap(&roundedLayouts, &adapter.roundedLayouts)
+        swap(&gridDetails, &adapter.gridDetails)
         swap(&coldAux, &adapter.coldAux)
         swap(&slots, &adapter.slots)
+        swap(&cacheOverflows, &adapter.cacheOverflows)
     }
 
     private func clearRounding(adapter: LayoutStoreAdapter, node: NodeId) {
@@ -859,18 +1107,21 @@ public struct LayoutStore: Sendable {
     public func storageStats() -> StorageStats {
         let slotCapacity = slots.capacity
         let bytesPerSlot = MemoryLayout<RetainedSlot>.stride + MemoryLayout<UInt32>.stride
-        let inlineBufferBytes = slotCapacity * bytesPerSlot
-            + (prevChildren.capacity + currChildren.capacity + childScratch.capacity + free.capacity)
-                * MemoryLayout<UInt32>.stride
+        let indexCapacity = nodeIdx.capacity + prevChildren.capacity + currChildren.capacity +
+            childScratch.capacity + free.capacity + mutatedSlots.capacity
+        let inlineBufferBytes = slotCapacity * MemoryLayout<RetainedSlot>.stride +
+            indexCapacity * MemoryLayout<UInt32>.stride + byKey.heapBytes
+        var seenStyles: Set<UnsafeRawPointer> = []
         var coldStyleBytes = 0
-        var coldCacheBytes = 0
         byKey.forEachValue { s in
-            let idx = Int(s)
-            coldStyleBytes += slots[idx].style.heapBytes()
-            coldCacheBytes += slots[idx].cache.heapBytes()
+            coldStyleBytes += slots[Int(s)].style.heapBytes(seen: &seenStyles)
         }
-        let coldAuxBytes = roundedLayouts.capacity * (MemoryLayout<UInt32>.stride + MemoryLayout<Layout>.stride)
+        let coldCacheBytes = cacheOverflows.heapBytes()
+        let coldAuxBytes = measures.capacity * (MemoryLayout<UInt32>.stride + MemoryLayout<UInt64>.stride)
+            + roundedLayouts.capacity * (MemoryLayout<UInt32>.stride + MemoryLayout<Layout>.stride)
             + coldAux.capacity * (MemoryLayout<UInt32>.stride + MemoryLayout<ColdLayoutAux>.stride)
+            + gridDetails.capacity * (MemoryLayout<UInt32>.stride + MemoryLayout<DetailedGridInfo>.stride)
+            + gridDetails.values.reduce(0) { $0 + $1.retainedBytes }
         let total = inlineBufferBytes + coldStyleBytes + coldCacheBytes + coldAuxBytes
         return StorageStats(
             liveNodes: byKey.count,
@@ -931,9 +1182,12 @@ extension LayoutEngine {
 
 private final class LayoutStoreAdapter: LayoutTree {
     var containerDepth: Int = 0
+    var computedNodes = 0
     var slots: [RetainedSlot] = []
+    var cacheOverflows = CacheOverflowPool()
     var coldAux: [UInt32: ColdLayoutAux] = [:]
     var roundedLayouts: [UInt32: Layout] = [:]
+    var gridDetails: [UInt32: DetailedGridInfo] = [:]
     let nodeIdx: [UInt32]
     let currChildren: [UInt32]
     let measureLeaf: @Sendable (LayoutInput, Int?, TaffyStyle) -> LayoutOutput
@@ -982,18 +1236,26 @@ private final class LayoutStoreAdapter: LayoutTree {
     }
 
     @inline(__always)
+    func setDetailedGridInfo(_ node: NodeId, _ info: DetailedGridInfo) {
+        gridDetails[UInt32(node.index)] = info
+    }
+
+    @inline(__always)
     func cacheClear(_ node: NodeId) {
-        slots[node.index].cache.clear()
+        if !gridDetails.isEmpty { gridDetails.removeValue(forKey: UInt32(node.index)) }
+        slots[node.index].clearCache(&cacheOverflows)
     }
 
     @inline(__always)
     func cacheGet(_ node: NodeId, _ input: LayoutInput) -> LayoutOutput? {
-        slots[node.index].cache.get(input)
+        let result = slots[node.index].cached(input, pool: cacheOverflows)
+        if result == nil { computedNodes += 1 }
+        return result
     }
 
     @inline(__always)
     func cacheStore(_ node: NodeId, _ input: LayoutInput, _ output: LayoutOutput) {
-        slots[node.index].cache.store(input, output: output)
+        slots[node.index].store(input, output, pool: &cacheOverflows)
     }
 
     @inline(__always)

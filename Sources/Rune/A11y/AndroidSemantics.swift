@@ -18,27 +18,46 @@ final class AndroidSemanticTree {
         let busy: Bool
         let invalid: Bool
         let expanded: Bool?
-        let heading: Bool
-        let screenReaderFocusable: Bool
+        var metadata: AndroidNodeSemantics?
+        var heading: Bool { ((metadata?.flags ?? 0) & AndroidA11yFlags.heading) != 0 }
+        var screenReaderFocusable: Bool { ((metadata?.flags ?? 0) & AndroidA11yFlags.screenReaderFocusable) != 0 }
     }
 
     private var ids: [AccessibilityIdentity: Int32] = [:]
     private var nextID: Int32 = 1
+    private var index = AndroidA11yTreeIndex()
+    private(set) var paneEvents: [AndroidPaneEvent] = []
+
+    func customAction(_ virtualViewID: Int32, androidID: Int32) -> Int32? {
+        guard targets[virtualViewID] != nil else { return nil }
+        return index.resolveCustomAction(virtualViewID, androidID: androidID)?.actionID
+    }
     private(set) var targets: [Int32: String] = [:]
+
+    /// Retire virtual view IDs when TalkBack disconnects. Keep the sequence so
+    /// callbacks from an earlier attachment cannot address a newly mounted node.
+    func deactivate() {
+        ids.removeAll(keepingCapacity: true)
+        index = AndroidA11yTreeIndex()
+        paneEvents.removeAll(keepingCapacity: true)
+        targets.removeAll(keepingCapacity: true)
+    }
 
     func project(_ root: AccessibilityNode, viewport: MotionRect, scale: Float) -> [Node] {
         var updated: [AccessibilityIdentity: Int32] = [:]
         var paths: [Int32: String] = [:]
         var result: [Node] = []
+        var descriptors: [(UInt64, AndroidA11yNodeData)] = []
+        var inputFocus: UInt64?
         func pixel(_ point: Float) -> Int32 {
             let value = (Double(point) * Double(scale)).rounded()
             return value.isFinite ? Int32(min(Double(Int32.max), max(Double(Int32.min), value))) : 0
         }
-        func add(_ node: AccessibilityNode, identity: AccessibilityIdentity, parent: Int32, clip: MotionRect, inGroup: Bool) {
+        func add(_ node: AccessibilityNode, identity: AccessibilityIdentity, parent: Int32, clip: MotionRect) -> UInt64? {
             let id: Int32
             if let existing = ids[identity] { id = existing }
             else {
-                guard nextID < Int32.max else { return }
+                guard nextID < Int32.max else { return nil }
                 id = nextID
                 nextID += 1
             }
@@ -53,54 +72,47 @@ final class AndroidSemanticTree {
                let range = node.textSelection, range.count == 4 {
                 selection = [range[1], range[3]].map { ImeUTF16Bridge.utf16Offset(in: value, fromUTF8Offset: $0) }
             }
-            let a11yRole = AndroidA11yRole(elementRole: node.role)
-            let isRootNode = parent == -1
             let resolvedName = AccessibilityDump.resolvedName(for: node) ?? ""
-            let isActionable = node.isFocusable
-                || node.actions.contains(.press)
-                || node.actions.contains(.increment)
-                || node.actions.contains(.decrement)
-                || AndroidA11yTreeIndex.isTextInput(a11yRole)
-            let isHeading = a11yRole == .heading
-            let hasSpoken = !resolvedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || (!node.isSecure && !(node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            let srf: Bool
-            if isRootNode || a11yRole == .window {
-                srf = false
-            } else if AndroidA11yTreeIndex.isGroupingRole(a11yRole) {
-                srf = !isActionable && (hasSpoken || !node.children.isEmpty)
-            } else if a11yRole == .label {
-                srf = !inGroup && !isActionable && hasSpoken
-            } else if a11yRole == .image {
-                srf = !inGroup && !isActionable && node.children.isEmpty && hasSpoken
-            } else {
-                srf = false
-            }
-            result.append(Node(id: id, parent: parent, role: node.role.rawValue,
+            result.append(Node(id: id, parent: parent, role: node.nativeRoleName,
                                name: resolvedName, value: node.isSecure ? nil : node.value,
-                               help: node.help ?? node.placeholder, rect: [pixel(rect.left), pixel(rect.top), pixel(rect.right), pixel(rect.bottom)],
-                               focused: node.isFocused, focusable: node.isFocusable, disabled: node.isDisabled,
-                               selected: node.isSelected, secure: node.isSecure, readOnly: node.isReadOnly,
-                               checked: checked, range: node.range, selection: selection,
-                               liveRegion: node.liveRegion, actions: node.actions,
-                               busy: node.isBusy, invalid: node.isInvalid, expanded: node.isExpanded,
-                               heading: isHeading, screenReaderFocusable: srf))
-            let childInGroup: Bool
-            if isRootNode || AndroidA11yTreeIndex.resetsGroupingScope(a11yRole) {
-                childInGroup = false
-            } else if AndroidA11yTreeIndex.isGroupingRole(a11yRole) || AndroidA11yTreeIndex.isLeafControl(a11yRole) {
-                childInGroup = true
-            } else {
-                childInGroup = inGroup
-            }
-            var occurrences: [String: Int] = [:]
+                               help: node.help ?? node.placeholder,
+                               rect: [pixel(rect.left), pixel(rect.top), pixel(rect.right), pixel(rect.bottom)],
+                               focused: node.isFocused, focusable: node.acceptsAccessibilityFocus,
+                               disabled: node.isDisabled, selected: node.isSelected, secure: node.isSecure,
+                               readOnly: node.isReadOnly, checked: checked, range: node.nativeRange,
+                               selection: selection, liveRegion: node.liveRegion, actions: node.actions,
+                               busy: node.isBusy, invalid: node.isInvalid, expanded: node.isExpanded))
+
+            let nativeID = UInt64(id)
+            index.bindVirtualView(id, nodeID: nativeID)
+            if node.isFocused { inputFocus = nativeID }
+            var children: [UInt64] = []
+            children.reserveCapacity(node.children.count)
+            var occurrences: [TextUTF8Key: Int] = [:]
             for child in node.children {
-                add(child, identity: AccessibilityIdentity(child, parent: identity, occurrences: &occurrences),
-                    parent: id, clip: node.clipsChildren ? rect : clip, inGroup: childInGroup)
+                if let childID = add(child, identity: AccessibilityIdentity(child, parent: identity, occurrences: &occurrences),
+                                     parent: id, clip: node.clipsNativeChildren ? rect : clip) {
+                    children.append(childID)
+                }
             }
+            let data = AndroidA11yNodeData(node, label: resolvedName, children: children)
+            descriptors.append((nativeID, data))
+            return nativeID
         }
-        var occurrences: [String: Int] = [:]
-        add(root, identity: AccessibilityIdentity(root, parent: nil, occurrences: &occurrences), parent: -1, clip: viewport, inGroup: false)
+
+        var occurrences: [TextUTF8Key: Int] = [:]
+        let identity = AccessibilityIdentity(root, parent: nil, occurrences: &occurrences)
+        if let rootID = add(root, identity: identity, parent: -1, clip: viewport) {
+            paneEvents = index.applyUpdateAndPaneEvents(.init(root: rootID, focus: inputFocus ?? rootID, nodes: descriptors))
+            for i in result.indices {
+                let metadata = index.semanticsForNode(UInt64(result[i].id))
+                if !metadata.isEmpty { result[i].metadata = metadata }
+            }
+        } else {
+            index = AndroidA11yTreeIndex()
+            paneEvents = []
+        }
+        for id in targets.keys where paths[id] == nil { index.forgetVirtualView(id) }
         ids = updated
         targets = paths
         return result
@@ -146,68 +158,224 @@ extension TextEdit {
 #if os(Android)
 import CRuneAndroid
 
+/// Exactly one JNI peer belongs to a View. Keep that peer for the whole
+/// Activity while switching the typed runtime underneath it. System pickers
+/// may reply after the owning page has been covered or closed.
 @MainActor
-private final class AndroidSemanticActions {
-    var perform: ((String, Int32, Data) -> Bool)?
+final class AndroidSemanticChannel {
+    let pages: AndroidPageStack?
+    private(set) var peer: OpaquePointer?
+    private var receiver: ((String, Int32, Data) -> Bool)?
+    private var preferences: Data?
+    let imeInsets = AndroidImeInsetSession()
+    var back: ((BackGestureEvent) -> Bool)?
+    var trim: ((AndroidTrimMemoryAction) -> Bool)?
+    var inspect: ((String) -> Bool)?
+    private var hostOptions: Int32?
+    private var embeddedSecure = false
+
+    func setEmbeddedSecure(_ secure: Bool) {
+        embeddedSecure = secure
+    }
+
+    func syncCapture() {
+        guard let flags = hostOptions else { return }
+        publishOptions(back: flags & 1 != 0, network: flags & 2 != 0, cursor: flags >> 8)
+    }
+
+    func publishOptions(back: Bool, network: Bool, cursor: Int32) {
+        let secure = pages?.excludeFromCapture ?? embeddedSecure
+        let flags: Int32 = (back ? 1 : 0) | (network ? 2 : 0) | (secure ? 4 : 0) | (cursor << 8)
+        guard let peer, hostOptions != flags else { return }
+        if rune_android_semantics_options(peer, flags) != 0 { hostOptions = flags }
+    }
+    var saveState: (() -> [UInt8]?)?
+    var restoreState: (([UInt8]) -> Bool)?
+
+    init(activity: UnsafeMutableRawPointer, pages: AndroidPageStack? = nil) {
+        self.pages = pages
+        peer = rune_android_semantics_open(activity, Unmanaged.passUnretained(self).toOpaque()) { box, name, id, bytes, size in
+            guard let box, let name else { return 0 }
+            let owner = Unmanaged<AndroidSemanticChannel>.fromOpaque(box).takeUnretainedValue()
+            let data = bytes.map { Data(bytes: $0, count: Int(size)) } ?? Data()
+            return MainActor.assumeIsolated { owner.perform(String(cString: name), id: id, data: data) ? 1 : 0 }
+        }
+    }
+
+    func bind(_ handler: @escaping (String, Int32, Data) -> Bool) {
+        receiver = handler
+        if let preferences { _ = handler("systemSettings", -1, preferences) }
+    }
+
+    func unbind() { receiver = nil }
+
+    private func perform(_ op: String, id: Int32, data: Data) -> Bool {
+        if op == "inspectSocket" {
+            guard MobileInspectionController.toolingEnabled, !data.isEmpty,
+                  let endpoint = String(data: data, encoding: .utf8) else { return false }
+            return inspect?(endpoint) ?? false
+        }
+        if op == "systemSettings" { preferences = data }
+        if op == "clockChanged", let pages, let kind = AndroidMachine.clockChangeKind(id) {
+            pages.notifyClockChange(kind)
+            return true
+        }
+        if op == "trimMemory" {
+            guard let action = AndroidTrimMemoryAction.classify(id) else { return false }
+            return trim?(action) ?? false
+        }
+        if op == "saveState" {
+            guard let bytes = pages?.saveState() ?? saveState?(), !bytes.isEmpty,
+                  bytes.count <= maxSavedStateBytes else { return false }
+            return bytes.withUnsafeBufferPointer {
+                rune_android_publish_saved_state(peer, $0.baseAddress, Int32($0.count)) != 0
+            }
+        }
+        if op == "restoreState" {
+            guard !data.isEmpty && data.count <= maxSavedStateBytes else { return false }
+            return pages?.restoreSavedState(Array(data)) ?? restoreState?(Array(data)) ?? false
+        }
+        if let pages {
+            switch op {
+            case "incomingShare": return pages.links.receiveShare(data)
+            case "incomingUrl": return pages.links.receive(data)
+            case "filePick":
+                guard let (id, result) = AndroidPicker.answer(data) else { return false }
+                return pages.deliverDocumentPick(id, result)
+            case "presence":
+                guard let reply = AndroidUserPresence.answer(data) else { return false }
+                return pages.deliverUserPresence(reply.id, reply.result)
+            default: break
+            }
+        }
+        return receiver?(op, id, data) == true
+    }
+
+    func close() {
+        receiver = nil
+        back = nil
+        trim = nil
+        saveState = nil
+        restoreState = nil
+        rune_android_semantics_close(peer)
+        peer = nil
+    }
 }
 
 @MainActor
 final class AndroidSemanticBridge<State> {
-    // Android IMEs address the full document in UTF-16. Passwords publish no model context.
-    private struct Mirror: Encodable, Equatable {
-        let key, text: String
-        let secure: Bool
-        let anchor, focus: Int
-        static func == (a: Self, b: Self) -> Bool {
-            a.key == b.key && a.secure == b.secure && a.anchor == b.anchor && a.focus == b.focus
-                && a.text.utf8.elementsEqual(b.text.utf8)
-        }
-    }
-    private struct Field: Encodable, Equatable {
-        var mirror: Mirror?
-        var multiline = false
-    }
     private struct Snapshot: Encodable, Equatable {
         let nodes: [AndroidSemanticTree.Node]
+        var paneEvents: [AndroidPaneEvent]?
         let announcement: String?
         let announcementCount: UInt32
     }
-    private struct Edit: Decodable {
-        var key: String?
-        var text: String?
-        var expected: String?
-        var base: Int?
-        var anchor: Int?
-        var focus: Int?
-        var number: Double?
-        var before, after: Int?
-        var points: Bool?
+    private let runtime: Runtime<State>
+    private let channel: AndroidSemanticChannel
+    private let tree = AndroidSemanticTree()
+    private var peer: OpaquePointer? { channel.peer }
+    private var previousTree: Snapshot?
+    private var lastFrame: AccessibilityFrameStamp?
+    private var previousField: AndroidNativeField?
+    private var wasObserved = false
+    private let selection = AndroidSelectionHost()
+    private let documents = AndroidDocumentHost()
+    private let performance = AndroidPerfHint()
+    private let settings: AndroidHostSettings
+    private let links = AndroidLinks()
+    private var incomingShares: IncomingShareInbox.Listening?
+    private var incomingURLs: IncomingURLInbox.Listening?
+
+    func bindMemoryWarning(_ hook: @escaping (AndroidTrimMemoryAction) -> Bool) {
+        channel.trim = hook
     }
 
-    private let runtime: Runtime<State>
-    private let receiver = AndroidSemanticActions()
-    private let tree = AndroidSemanticTree()
-    private var peer: OpaquePointer?
-    private var previousTree: Snapshot?
-    private var previousField: Field?
-    private var wasObserved = false
+    func bindSavedState(save: @escaping () -> [UInt8]?, restore: @escaping ([UInt8]) -> Bool) {
+        channel.saveState = save
+        channel.restoreState = restore
+    }
 
-    init(activity: UnsafeMutableRawPointer, runtime: Runtime<State>) {
-        self.runtime = runtime
-        receiver.perform = { [weak self] in self?.perform($0, id: $1, data: $2) ?? false }
-        peer = rune_android_semantics_open(activity, Unmanaged.passUnretained(receiver).toOpaque()) { box, name, id, bytes, size in
-            guard let box, let name else { return 0 }
-            let owner = Unmanaged<AndroidSemanticActions>.fromOpaque(box).takeUnretainedValue()
-            let data = bytes.map { Data(bytes: $0, count: Int(size)) } ?? Data()
-            return MainActor.assumeIsolated { owner.perform?(String(cString: name), id, data) == true ? 1 : 0 }
+    func startWork(at now: Double) {
+        performance.start(at: now) { rune_android_semantics_display_hz(peer) }
+    }
+
+    func reportWork(since start: Double) { performance.complete(since: start) }
+    private var backGestureActive = false
+
+    func suspendWork() {
+        performance.suspend()
+        if backGestureActive {
+            backGestureActive = false
+            _ = runtime.handleBackGesture(.cancelled)
         }
+    }
+
+    private func syncHostOptions() {
+        channel.publishOptions(back: channel.pages?.hasBackGestureHandler() ?? runtime.hasBackGestureHandler(),
+                               network: runtime.wantsNetworkWatch(), cursor: AndroidTouch.pointerIcon(for: runtime.currentCursor()))
+    }
+
+    private var previousSelection: AndroidSelectionPacket?
+    private var selectionFocused = true
+    private var selectionVisible = true
+    private var selectionAttached = true
+    private struct SelectionSnapshot: Encodable {
+        let selection: AndroidSelectionPacket
+    }
+
+    convenience init(activity: UnsafeMutableRawPointer, runtime: Runtime<State>, shared: AppShared<State>,
+                     excludeFromCapture: Bool = false) {
+        let channel = AndroidSemanticChannel(activity: activity)
+        channel.setEmbeddedSecure(excludeFromCapture)
+        self.init(channel: channel, runtime: runtime, shared: shared)
+    }
+
+    init(channel: AndroidSemanticChannel, runtime: Runtime<State>, shared: AppShared<State>) {
+        self.channel = channel
+        self.runtime = runtime
+        self.settings = AndroidHostSettings(forceReducedMotion: channel.pages == nil && runtime.systemReducedMotion(),
+                                            ime: channel.imeInsets)
+        if channel.pages == nil {
+            links.prepare()
+            incomingShares = links.shares.listen(shared: shared, hook: runtime.onShare)
+            incomingURLs = links.listen(shared: shared, hook: runtime.onOpenUrl)
+            links.settle()
+        }
+        activate()
+    }
+
+    func activate() {
+        previousField = nil
+        previousSelection = nil
+        previousTree = nil
+        lastFrame = nil
+        wasObserved = false
+        runtime.textMenus = peer != nil
+        channel.bind { [weak self] in self?.perform($0, id: $1, data: $2) ?? false }
+        syncHostOptions()
     }
 
     var isAttached: Bool { peer != nil }
 
+    func deactivate() {
+        suspendWork()
+        setSelectionExposure(attached: false)
+        selection.reset()
+        runtime.textMenus = false
+        runtime.setAccessibilityActive(false)
+        tree.deactivate()
+        channel.unbind()
+    }
+
     func close() {
-        rune_android_semantics_close(peer)
-        peer = nil
+        incomingShares?.cancel()
+        incomingShares = nil
+        incomingURLs?.cancel()
+        incomingURLs = nil
+        deactivate()
+        runtime.cancelUserPresence()
+        runtime.cancelFileDialogs(at: selectionNow)
+        channel.close()
     }
 
     private func publish<T: Encodable>(_ value: T, tree: Bool) {
@@ -215,89 +383,202 @@ final class AndroidSemanticBridge<State> {
         bytes.withUnsafeBytes { raw in rune_android_semantics_publish(peer, tree ? 1 : 0, raw.bindMemory(to: UInt8.self).baseAddress, count) }
     }
 
-    private func field() -> Field {
-        guard let key = runtime.focusedPath, let el = runtime.focusedInputElement(at: key), el.hasEditAccess,
-              let lens = el.handlers.editLens else { return Field() }
-        let edit = lens.get(runtime.state)
-        let secure = el.isSecure || edit.isSecure
-        let mirror = Mirror(key: key, text: secure ? "" : edit.text, secure: secure,
-                            anchor: secure ? 0 : ImeUTF16Bridge.utf16Offset(in: edit.text, fromUTF8Offset: edit.anchor),
-                            focus: secure ? 0 : ImeUTF16Bridge.utf16Offset(in: edit.text, fromUTF8Offset: edit.cursor))
-        return Field(mirror: mirror, multiline: edit.multiline)
+    // Use the host clock here. The system selection UI should still time
+    // out when the guest animation clock has been paused or slowed down.
+    private var selectionNow: Double { ProcessInfo.processInfo.systemUptime }
+
+    func delayWithSelection(_ delay: Double) -> Double {
+        guard delay.isFinite, delay != 0,
+              let wake = selection.state.wakeAfterSeconds(now: selectionNow) else { return delay }
+        return delay < 0 ? wake : min(delay, wake)
+    }
+
+    private func publishSelection() {
+        guard peer != nil else { return }
+        let packet = AndroidSelectionPacket(selection.presentation, scale: runtime.windowScale())
+        if previousSelection != packet {
+            previousSelection = packet
+            publish(SelectionSnapshot(selection: packet), tree: false)
+        }
+    }
+
+    func setSelectionExposure(focused: Bool? = nil, visible: Bool? = nil, attached: Bool? = nil) {
+        if let focused { selectionFocused = focused }
+        if let visible { selectionVisible = visible }
+        if let attached { selectionAttached = attached }
+        let active = selectionFocused && selectionVisible && selectionAttached
+        guard isAttached, selection.state.suspended == active else { return }
+        selection.handle(active ? .resume : .suspend, target: runtime, now: selectionNow)
+        if active {
+            previousSelection = nil
+            runtime.waker.wake()
+        } else {
+            publishSelection()
+        }
+    }
+
+    func playHaptics(_ haptics: [Haptic]) {
+        guard !haptics.isEmpty else { return }
+        AndroidHaptics.flushWith(haptics, apiLevel: AndroidHaptics.sdkInt(), play: true) { constant in
+            if rune_android_semantics_haptic(peer, constant) == 0 {
+                AndroidHaptics.performNative(constant: constant)
+            }
+        }
     }
 
     func refresh() {
+        syncHostOptions()
+        let prompt: AndroidPresenceRequest?
+        if let pages = channel.pages {
+            if case .start(let request) = pages.takeDocumentPick(),
+               !AndroidDocumentHost.start(request, peer: peer) {
+                pages.deliverDocumentPick(request.id, .error(AndroidPicker.errNoLauncher))
+            }
+            prompt = pages.takeUserPresence()
+        } else {
+            documents.launch(from: runtime, peer: peer)
+            prompt = runtime.takeUserPresence().map { AndroidPresenceRequest(id: $0.id, options: $0.options) }
+        }
+        if let request = prompt {
+            var options: [String: Any] = ["reason": request.reason, "allowDeviceCredential": request.allowDeviceCredential]
+            options["cancel"] = request.cancel
+            let data = try? JSONSerialization.data(withJSONObject: options)
+            var failure = RuneAndroidPromptError()
+            defer { rune_android_prompt_error_clear(&failure) }
+            let status: Int32 = data.map { data -> Int32 in
+                guard let count = Int32(exactly: data.count) else { return 5 }
+                return data.withUnsafeBytes { raw in
+                    rune_android_presence_submit(peer, request.id,
+                        raw.bindMemory(to: UInt8.self).baseAddress, count, &failure)
+                }
+            } ?? 5
+            if status != 0 {
+                let message = failure.message.map {
+                    String(decoding: UnsafeBufferPointer(start: $0, count: Int(failure.length)), as: UTF16.self)
+                } ?? "Android JNI exception launching user-presence prompt"
+                let result = AndroidUserPresence.decode(status: status, message: message)
+                if let pages = channel.pages { pages.deliverUserPresence(request.id, result) }
+                else { runtime.answerUserPresence(request.id, result) }
+            }
+        }
         guard peer != nil else { return }
-        let field = field()
-        if field != previousField {
-            previousField = field
+        if !selection.state.suspended {
+            if selection.synchronize(runtime, now: selectionNow) { runtime.waker.wake() }
+            publishSelection()
+        }
+        let field = AndroidNativeField.sample(runtime)
+        if field.fieldTap || field.restart || field != previousField {
+            previousField = field.persistent()
             publish(field, tree: false)
         }
         let observed = rune_android_semantics_reader(peer) != 0
+        runtime.setAccessibilityActive(observed)
         defer { wasObserved = observed }
-        guard observed else { previousTree = nil; return }
+        guard observed else {
+            if wasObserved { tree.deactivate() }
+            runtime.announcementConsumerActive = false
+            previousTree = nil
+            lastFrame = nil
+            return
+        }
+        guard !runtime.accessibilityActivity.viewChanged else { return }
+        let announcement = runtime.nextNativeAnnouncement()
+        let stamp = runtime.accessibilityFrameStamp(title: runtime.windowTitle, announcement: announcement)
+        if let stamp, stamp == lastFrame {
+            runtime.finishNativeAnnouncement()
+            return
+        }
         let root = runtime.nativeAccessibilitySnapshot()
         let nodes = tree.project(root, viewport: .fromXYWH(0, 0, runtime.viewport.x, runtime.viewport.y), scale: runtime.pixelScale)
-        let announcement = runtime.a11yAnnouncement
-        let snapshot = Snapshot(nodes: nodes, announcement: announcement.spokenText, announcementCount: announcement.count)
-        if !wasObserved || previousTree != snapshot {
+        lastFrame = stamp
+        var snapshot = Snapshot(nodes: nodes, announcement: announcement.spokenText, announcementCount: announcement.count)
+        if !wasObserved || previousTree != snapshot || !tree.paneEvents.isEmpty {
             previousTree = snapshot
+            if !tree.paneEvents.isEmpty { snapshot.paneEvents = tree.paneEvents }
             publish(snapshot, tree: true)
         }
+        runtime.finishNativeAnnouncement()
     }
 
     private func perform(_ operation: String, id: Int32, data: Data) -> Bool {
+        if operation == "imeContent" {
+            guard let (mime, image, link) = AndroidCommitContent.unpack(id, data) else { return false }
+            let consumed = AndroidCommitContent.dispatch(to: runtime, mime: mime, bytes: image, linkURI: link)
+            if consumed { runtime.waker.wake() }
+            return consumed
+        }
+        if let raw = AndroidRawBackGesture.fromView(operation, edge: id, data: data) {
+            guard let event = AndroidMachine.translateRawBackGesture(raw, scale: runtime.windowScale()) else {
+                return false
+            }
+            backGestureActive = !event.isCommit && event != .cancelled
+            if let dispatch = channel.back { return dispatch(event) }
+            let handled = runtime.handleBackGesture(event)
+            let consumed = handled || (event.isCommit && AndroidMachine.dispatchBackEscape(to: runtime, at: selectionNow))
+            if consumed { runtime.waker.wake() }
+            return consumed
+        }
+        if operation == "clockChanged", let kind = AndroidMachine.clockChangeKind(id) {
+            runtime.notifyClockChange(kind)
+            runtime.waker.wake()
+            return true
+        }
+        if operation == "network", let status = AndroidNetwork.fromView(kind: id, data: data) {
+            let changed = channel.pages?.setNetworkStatus(status) ?? runtime.setNetworkStatus(status)
+            if changed { runtime.waker.wake() }
+            return changed
+        }
+        if operation == "incomingShare" { return links.receiveShare(data) }
+        if operation == "incomingUrl" { return links.receive(data) }
+        if let changed = settings.apply(operation, data: data, to: runtime, pages: channel.pages) {
+            if changed { runtime.waker.wake() }
+            return changed
+        }
+        if operation == "filePick" {
+            guard let (requestID, answer) = AndroidPicker.answer(data) else { return false }
+            return documents.deliver(to: runtime, id: requestID, answer: answer, at: selectionNow)
+        }
+        if operation == "presence" { return AndroidUserPresence.deliver(to: runtime, data: data) }
         if operation == "refresh" {
             previousField = nil
+            previousSelection = nil
             refresh()
             return true
         }
-        guard let edit = data.isEmpty ? Edit() : try? JSONDecoder().decode(Edit.self, from: data) else { return false }
+        if let event = AndroidSelectionEvent.fromView(operation, id: id, data: data,
+                                                      scale: runtime.windowScale(), now: selectionNow) {
+            let wake = selection.handle(event, target: runtime, now: selectionNow)
+            publishSelection()
+            if wake { runtime.waker.wake() }
+            return wake
+        }
+        guard let edit = data.isEmpty ? AndroidNativeEdit() : try? JSONDecoder().decode(AndroidNativeEdit.self, from: data) else { return false }
         let t = runtime.currentTime
         defer { runtime.waker.wake() }
         if let target = tree.targets[id] {
+            guard rune_android_semantics_reader(peer) != 0, !runtime.accessibilityActivity.viewChanged else { return false }
+            if operation == "customAction" {
+                guard let number = edit.number, let nativeID = Int32(exactly: number),
+                      let actionID = tree.customAction(id, androidID: nativeID) else { return false }
+                return runtime.accessibilityCustomAction(target, actionID: actionID, at: t)
+            }
             if let action = AccessibilityAction(rawValue: operation) {
                 let value = edit.number.map(AccessibilityActionValue.number) ?? edit.text.map(AccessibilityActionValue.text)
                 return runtime.accessibilityAction(target, action, value: value, at: t)
             }
             if operation == "selectText", let el = runtime.a11yTargetIndex(target).map({ runtime.flatNodes[$0].el }),
                el.hasEditAccess, let value = el.handlers.editLens?.get(runtime.state), !value.isSecure, !el.isSecure,
-               let anchor = edit.anchor, let focus = edit.focus, anchor >= 0, focus >= 0,
-               max(anchor, focus) <= value.text.utf16.count {
-                let lo = ImeUTF16Bridge.utf8Offset(in: value.text, fromUTF16Offset: min(anchor, focus))
-                let hi = ImeUTF16Bridge.utf8Offset(in: value.text, fromUTF16Offset: max(anchor, focus))
-                return runtime.accessibilitySelectText(target, range: lo..<hi, at: t)
+               let anchor = edit.anchor, let focus = edit.focus, anchor >= 0, focus >= 0 {
+                let visible = el.withEditDisplayOverrides(value).a11yExposedText
+                guard max(anchor, focus) <= visible.utf16.count else { return false }
+                return runtime.accessibilitySelectText(target,
+                    anchor: ImeUTF16Bridge.utf8Offset(in: visible, fromUTF16Offset: anchor),
+                    focus: ImeUTF16Bridge.utf8Offset(in: visible, fromUTF16Offset: focus), at: t)
             }
             return false
         }
-        guard id == -1, let key = edit.key, key == runtime.focusedPath,
-              let el = runtime.focusedInputElement(at: key), el.hasEditAccess,
-              let value = el.handlers.editLens?.get(runtime.state) else { return false }
-        let secure = el.isSecure || value.isSecure
-        switch operation {
-        case "return": return runtime.keyDown(KeyEvent(key: .enter), at: t)
-        case "secureInsert" where secure:
-            guard let text = edit.text, !text.isEmpty else { return false }
-            return runtime.keyDown(KeyEvent(key: .text(text)), at: t)
-        case "secureDelete" where secure:
-            guard let lens = el.handlers.editLens, let before = edit.before, let after = edit.after,
-                  before >= 0, after >= 0 else { return false }
-            var changed = value
-            changed.deleteAndroidSurrounding(before: before, after: after, codePoints: edit.points == true)
-            if value != changed { runtime.deliverInputEdit(el: el, previousEdit: value, newEdit: changed, editLens: lens, at: t) }
-            return true
-        case "preedit" where !secure:
-            let text = edit.text ?? ""
-            let cursor = ImeUTF16Bridge.utf8Offset(in: text, fromUTF16Offset: edit.focus ?? text.utf16.count)
-            return runtime.dispatchImeEvent(.preedit(text, cursorUTF8: cursor..<cursor, clauses: []), at: t)
-        case "edit", "selection":
-            guard !secure, let expected = edit.expected, let base = edit.base,
-                  let anchor = edit.anchor, let focus = edit.focus else { return false }
-            if value.preedit != nil { _ = runtime.dispatchImeEvent(.preedit("", cursorUTF8: nil, clauses: []), at: t) }
-            return runtime.applyNativeFieldChange(key: key, base: base, expected: expected,
-                text: operation == "edit" ? edit.text : nil, anchor: anchor, focus: focus, at: t)
-        default: return false
-        }
+        guard id == -1 else { return false }
+        return runtime.hostInput(.keyPress) { runtime.androidNativeEdit(operation, edit: edit, at: t) }
     }
 }
 #endif
@@ -387,6 +668,8 @@ public enum AndroidA11yRole: Hashable, Sendable {
     case grid
     case table
     case treeGrid
+    case tree, treeItem, log, feed, pane, menu, menuBar, term
+    case row, rowGroup, cell, gridCell, columnHeader, rowHeader
     case descriptionList
     case list
     case rootWebArea
@@ -400,7 +683,7 @@ public enum AndroidA11yRole: Hashable, Sendable {
         case .presentation: self = .genericContainer
         case .group: self = .group
         case .scrollView: self = .scrollView
-        case .text, .mark, .code, .blockquote: self = .label
+        case .text, .mark, .code, .note, .blockquote: self = .label
         case .button: self = .button
         case .checkbox: self = .checkBox
         case .switchControl: self = .switchControl
@@ -430,7 +713,23 @@ public enum AndroidA11yRole: Hashable, Sendable {
         case .tabList: self = .tabList
         case .link: self = .link
         case .list: self = .list
+        case .descriptionList: self = .descriptionList
         case .article: self = .article
+        case .window: self = .window
+        case .canvas: self = .canvas
+        case .meter: self = .meter
+        case .document, .tabPanel: self = .group
+        case .menu: self = .menu
+        case .menuBar: self = .menuBar
+        case .tree: self = .tree
+        case .treeItem: self = .treeItem
+        case .term: self = .term
+        case .row: self = .row
+        case .rowGroup: self = .rowGroup
+        case .cell: self = .cell
+        case .gridCell: self = .gridCell
+        case .columnHeader: self = .columnHeader
+        case .rowHeader: self = .rowHeader
         case .region, .main, .navigation, .banner, .complementary, .form, .search, .contentInfo:
             self = .region
         default:
@@ -441,6 +740,7 @@ public enum AndroidA11yRole: Hashable, Sendable {
 
 /// Supported AccessKit actions relevant to Android focusability classification.
 public enum AndroidA11yAction: Hashable, Sendable {
+    case customAction
     case focus
     case click
     case increment
@@ -526,6 +826,20 @@ public struct AndroidA11yNodeData: Equatable, Sendable {
     public var isHidden: Bool
     public var toggled: Bool?
     public var actions: Set<AndroidA11yAction>
+    public var customActions: [AccessibilityCustomAction]
+    public var isDisabled: Bool
+    public var isSelected: Bool
+    public var isMultiselectable: Bool
+    public var orientation: Orientation?
+    /// Zero based. The runtime bridge converts Rune’s one-based set positions.
+    public var positionInSet: Int?
+    public var sizeOfSet: Int?
+    public var rowCount: Int?
+    public var columnCount: Int?
+    public var rowIndex: Int?
+    public var columnIndex: Int?
+    public var rowSpan: Int?
+    public var columnSpan: Int?
 
     public init(
         role: AndroidA11yRole,
@@ -537,7 +851,20 @@ public struct AndroidA11yNodeData: Equatable, Sendable {
         transform: AndroidA11yAffine? = nil,
         isHidden: Bool = false,
         toggled: Bool? = nil,
-        actions: Set<AndroidA11yAction> = []
+        actions: Set<AndroidA11yAction> = [],
+        customActions: [AccessibilityCustomAction] = [],
+        isDisabled: Bool = false,
+        isSelected: Bool = false,
+        isMultiselectable: Bool = false,
+        orientation: Orientation? = nil,
+        positionInSet: Int? = nil,
+        sizeOfSet: Int? = nil,
+        rowCount: Int? = nil,
+        columnCount: Int? = nil,
+        rowIndex: Int? = nil,
+        columnIndex: Int? = nil,
+        rowSpan: Int? = nil,
+        columnSpan: Int? = nil
     ) {
         self.role = role
         self.label = label
@@ -549,6 +876,19 @@ public struct AndroidA11yNodeData: Equatable, Sendable {
         self.isHidden = isHidden
         self.toggled = toggled
         self.actions = actions
+        self.customActions = customActions
+        self.isDisabled = isDisabled
+        self.isSelected = isSelected
+        self.isMultiselectable = isMultiselectable
+        self.orientation = orientation
+        self.positionInSet = positionInSet
+        self.sizeOfSet = sizeOfSet
+        self.rowCount = rowCount
+        self.columnCount = columnCount
+        self.rowIndex = rowIndex
+        self.columnIndex = columnIndex
+        self.rowSpan = rowSpan
+        self.columnSpan = columnSpan
     }
 }
 
@@ -625,6 +965,13 @@ public struct AndroidA11yTreeIndex: Sendable {
     private var dirty: Bool = false
     private var propsById: [UInt64: AndroidA11yNodeProps] = [:]
     private var entries: [IndexedNode] = []
+    private var semantics: [UInt64: AndroidNodeSemantics] = [:]
+    private var customIDs = AndroidCustomActionIDMap()
+    private var activePanes: [AndroidPane]?
+    private var nextPanes: [AndroidPane] = []
+    private var viewToNode: [Int32: UInt64] = [:]
+    private var nodeToView: [UInt64: Int32] = [:]
+    public var accessibilityFocus: Int32?
 
     public init() {}
 
@@ -763,6 +1110,99 @@ public struct AndroidA11yTreeIndex: Sendable {
         return index.propsById
     }
 
+    public mutating func applyUpdateAndPaneEvents(_ update: AndroidA11yTreeUpdate) -> [AndroidPaneEvent] {
+        applyUpdate(update)
+        ensureIndexed()
+        defer { activePanes = nextPanes }
+        guard let previous = activePanes else { return [] }
+        var result = [AndroidPaneEvent]()
+        func append(_ pane: AndroidPane, _ change: Int32) {
+            let id = pane.isRoot ? -1 : nodeToView[pane.id] ?? -1
+            result.append(.init(virtualViewID: id, changeType: change, title: pane.title, className: pane.className))
+        }
+        for pane in nextPanes {
+            if let before = previous.first(where: { $0.id == pane.id }) {
+                if !TextUTF8Key.equalBytes(before.title, pane.title) { append(pane, AndroidPaneEvent.titleChanged) }
+            } else if !pane.isRoot {
+                append(pane, AndroidPaneEvent.appeared)
+            }
+        }
+        for pane in previous where !pane.isRoot && !nextPanes.contains(where: { $0.id == pane.id }) {
+            append(pane, AndroidPaneEvent.disappeared)
+        }
+        return result
+    }
+
+    public mutating func semanticsForNode(_ id: UInt64) -> AndroidNodeSemantics {
+        ensureIndexed()
+        return semantics[id] ?? .init()
+    }
+
+    public mutating func bindVirtualView(_ virtualViewID: Int32, nodeID: UInt64) {
+        guard virtualViewID >= 0 else { return }
+        if let previous = viewToNode.updateValue(nodeID, forKey: virtualViewID), previous != nodeID {
+            nodeToView.removeValue(forKey: previous)
+        }
+        if let previous = nodeToView.updateValue(virtualViewID, forKey: nodeID), previous != virtualViewID {
+            viewToNode.removeValue(forKey: previous)
+        }
+    }
+
+    mutating func forgetVirtualView(_ virtualViewID: Int32) {
+        guard let node = viewToNode.removeValue(forKey: virtualViewID) else { return }
+        nodeToView.removeValue(forKey: node)
+        if accessibilityFocus == virtualViewID { accessibilityFocus = nil }
+    }
+
+    public mutating func semanticsForQuery(_ query: AndroidA11yNodeQuery,
+                                            virtualViewID: Int32? = nil, focusType: Int32 = 0) -> AndroidNodeSemantics {
+        ensureIndexed()
+        if focusType == 1 {
+            guard let focus, focus != root else { return .init() }
+            return semantics[focus] ?? .init()
+        }
+        let id = focusType == 2 ? accessibilityFocus : virtualViewID
+        if let id {
+            if id == -1 { return root.flatMap { semantics[$0] } ?? .init() }
+            if let bound = viewToNode[id], let value = semantics[bound] { return value }
+        }
+        func same(_ a: String?, _ b: String?) -> Bool {
+            guard let a, let b else { return a == nil && b == nil }
+            return TextUTF8Key.equalBytes(a, b)
+        }
+        // A guessed match can send a custom action to a different row.
+        // Require a single exact match, then try without child count.
+        for exact in [true, false] {
+            var matched: UInt64?
+            for entry in entries {
+                if let id, let existing = nodeToView[entry.id], existing != id { continue }
+                guard (!exact || entry.childCount == query.childCount), entry.className == query.className,
+                      entry.focusable == query.focusable, entry.clickable == query.clickable,
+                      same(entry.contentDescription, query.contentDescription), same(entry.text, query.text),
+                      Self.boundsMatch(entry.boundsPx, query.boundsPx) else { continue }
+                if matched != nil { return .init() }
+                matched = entry.id
+            }
+            if let matched {
+                if let id { bindVirtualView(id, nodeID: matched) }
+                return semantics[matched] ?? .init()
+            }
+        }
+        return .init()
+    }
+
+    public mutating func resolveCustomActionForNode(_ nodeID: UInt64, androidID: Int32) -> AndroidCustomActionRequest? {
+        ensureIndexed()
+        guard let actionID = customIDs.actionID(androidID),
+              semantics[nodeID]?.customActions.contains(where: { $0.actionID == actionID }) == true else { return nil }
+        return .init(nodeID: nodeID, actionID: actionID)
+    }
+
+    public mutating func resolveCustomAction(_ virtualViewID: Int32, androidID: Int32) -> AndroidCustomActionRequest? {
+        guard let id = virtualViewID == -1 ? root : viewToNode[virtualViewID] else { return nil }
+        return resolveCustomActionForNode(id, androidID: androidID)
+    }
+
     private func lookupProps(_ query: AndroidA11yNodeQuery) -> AndroidA11yNodeProps {
         var exact: AndroidA11yNodeProps? = nil
         for entry in entries {
@@ -808,9 +1248,13 @@ public struct AndroidA11yTreeIndex: Sendable {
         dirty = false
         propsById.removeAll(keepingCapacity: true)
         entries.removeAll(keepingCapacity: true)
+        semantics.removeAll(keepingCapacity: true)
+        nextPanes.removeAll(keepingCapacity: true)
         guard let root else { return }
         var visited = Set<UInt64>()
-        walk(id: root, parentTransform: .identity, inGroup: false, isRoot: true, visited: &visited)
+        var ordinal: Int32 = 0
+        walk(id: root, parentTransform: .identity, inGroup: false, isRoot: true,
+             collection: nil, ordinal: &ordinal, visited: &visited)
     }
 
     private mutating func walk(
@@ -818,6 +1262,8 @@ public struct AndroidA11yTreeIndex: Sendable {
         parentTransform: AndroidA11yAffine,
         inGroup: Bool,
         isRoot: Bool,
+        collection: AndroidCollectionContext?,
+        ordinal: inout Int32,
         visited: inout Set<UInt64>
     ) {
         guard visited.insert(id).inserted else { return }
@@ -831,7 +1277,8 @@ public struct AndroidA11yTreeIndex: Sendable {
         let role = node.role
         if !isRoot && (role == .genericContainer || role == .textRun) {
             for child in node.children {
-                walk(id: child, parentTransform: transform, inGroup: inGroup, isRoot: false, visited: &visited)
+                walk(id: child, parentTransform: transform, inGroup: inGroup, isRoot: false,
+                     collection: collection, ordinal: &ordinal, visited: &visited)
             }
             return
         }
@@ -886,7 +1333,17 @@ public struct AndroidA11yTreeIndex: Sendable {
         propsById[id] = props
 
         let className = Self.androidClassName(for: node)
-        if !isRoot && Self.needsFlagLookup(className) {
+        var metadata = AndroidNodeSemantics(flags: props.toFlags(), paneTitle: node.titleForPane(nodes),
+                                            customActions: node.customActions(using: &customIDs))
+        let projection = AndroidCollectionProjection(nodes: nodes, focus: focus)
+        let next = projection.resolve(node, children: filteredChildren, parent: collection, ordinal: &ordinal, into: &metadata)
+        semantics[id] = metadata
+        if let title = metadata.paneTitle {
+            let dialog = role == .dialog || role == .alertDialog
+            nextPanes.append(.init(id: id, isRoot: isRoot, title: title,
+                                   className: dialog ? "android.app.Dialog" : "android.view.View"))
+        }
+        if !isRoot {
             let boundsPx = node.bounds.map { transform.transformRectPx($0) }
             let androidClickable = clickable || (focusable && !isFocused && !rangeControl)
             entries.append(IndexedNode(
@@ -911,9 +1368,12 @@ public struct AndroidA11yTreeIndex: Sendable {
             childInGroup = inGroup
         }
 
+        var childOrdinal: Int32 = next.restart ? 0 : ordinal
         for child in node.children {
-            walk(id: child, parentTransform: transform, inGroup: childInGroup, isRoot: false, visited: &visited)
+            walk(id: child, parentTransform: transform, inGroup: childInGroup, isRoot: false,
+                 collection: next.context, ordinal: &childOrdinal, visited: &visited)
         }
+        if !next.restart { ordinal = childOrdinal }
     }
 
     private func filteredChildren(of node: AndroidA11yNodeData) -> [UInt64] {

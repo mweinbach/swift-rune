@@ -334,9 +334,24 @@ try {
     check(stacked('I\\6e ter') === stacked('Inter'), 'Escaped font family lost its CSS spelling');
     for (const mono of [false, true, false]) {
         const implicit = shape('0AV', 0, '', 'Missing Rune Family', false, mono);
-        check(implicit.mask.join() === stacked(mono ? 'monospace' : 'sans-serif'), 'Reused a different generic fallback');
+        // The browser fallback chain includes the platform UI family before
+        // its generic tail, matching rune-text's web_slot_families.
+        const fallback = mono ? 'ui-monospace, monospace' : 'system-ui, sans-serif';
+        const explicit = shape('0AV', 0, '', fallback);
+        check(implicit.mask.join() === explicit.mask.join() && implicit.advance === explicit.advance,
+            'Reused a different generic fallback for ' + fallback);
+        const generic = mono ? 'monospace' : 'sans-serif';
+        check(stacked(generic + ', Inter') === stacked(generic), 'Displaced authored generic ' + generic);
     }
     check(stacked('Missing, IBM Plex Mono, Inter') === stacked('"IBM Plex Mono"'), 'Multi-word stack fallback');
+    const interZero = '\u001f' + JSON.stringify({ '': '', inter: 'zero=1' });
+    check(stacked('Missing, Inter', interZero) === stacked('Inter', 'zero=1'), 'Selected face lost its per-family defaults');
+    check(stacked('IBM Plex Mono, Inter', interZero) === stacked('IBM Plex Mono'),
+        'Fallback defaults leaked into Plex Mono');
+    const explicit = '\u001f' + JSON.stringify({ '': 'zero=1', inter: 'zero=0' });
+    check(stacked('IBM Plex Mono, Inter', explicit) === stacked('IBM Plex Mono', 'zero=1'),
+        'Unlisted family lost explicit element features');
+    check(stacked('Inter', explicit) === stacked('Inter', 'zero=0'), 'Per-family feature override was ignored');
     check(stacked('Inter','zero=1') !== stacked('Inter'), 'Fixture face lacks the slashed-zero alternate');
     check(stacked('Missing, Inter', 'zero=1') === stacked('Inter', 'zero=1'), 'Fallback lost its feature alias');
     check(stacked('monospace, Inter', 'zero=1') === stacked('monospace'), 'Feature alias displaced generic monospace');

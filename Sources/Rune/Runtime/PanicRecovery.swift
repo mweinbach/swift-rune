@@ -24,7 +24,7 @@ import Foundation
 // |---|---|
 // | `runePanic(_:)` / `runePanicAny(_:)` / `cx.reportPanic(_:)` inside `view`, a memo closure, a virtual row builder, or a custom fallback | `PanicPhase.view` |
 // | `runePanic(_:)` or `tx.reportPanic(_:)` inside `poll` | `PanicPhase.poll` |
-// | `tx.reportPanic(_:)` / `tx.catchingPanic { try … }` inside any element or window handler | `PanicPhase.handler` |
+// | `runePanic(_:)`, `tx.reportPanic(_:)` or `tx.catchingPanic { try … }` in a guarded input, layout, or window handler | `PanicPhase.handler` |
 // | `runePanic(_:)`, `tx.reportPanic(_:)`, or a Swift `throw` from `Runtime.tryUpdate` / `tryUpdateIf` | `PanicPhase.update` |
 // | `Runtime.reportPanic(_:message:)` from host or app code (e.g. a caught error elsewhere) | the phase passed |
 //
@@ -54,23 +54,48 @@ public enum PanicPhase: String, Sendable, Hashable, CaseIterable, CustomStringCo
 
 /// Details of a panic caught in a window with opt-in panic recovery enabled (`PanicReport`).
 public struct PanicReport: Sendable, Equatable, CustomStringConvertible {
-    /// Which phase of the window's turn panicked.
-    public let phase: PanicPhase
     /// Message carried by the panic payload (a `String`, an `Error`'s description, or
     /// `"<non-string panic>"` for other payloads).
-    public let message: String
+    public var message: String { detailsStorage.message }
+    /// Source of a recoverable signal. Available when capture was requested.
+    public var location: String? { detailsStorage.location }
+    /// Receiver and window where the failure occurred, if known.
+    public var context: String? { detailsStorage.context }
+
+    // The report sits in window state and crosses hooks by value. Keep it under
+    // 32 bytes even when the optional call site and element strings are included.
+    private final class Details: Sendable, Equatable {
+        let message: String
+        let location: String?
+        let context: String?
+
+        init(_ message: String, _ location: String?, _ context: String?) {
+            self.message = message
+            self.location = location?.isEmpty == false ? location : nil
+            self.context = context?.isEmpty == false ? context : nil
+        }
+
+        static func == (lhs: Details, rhs: Details) -> Bool {
+            lhs === rhs || (lhs.message == rhs.message && lhs.location == rhs.location && lhs.context == rhs.context)
+        }
+    }
+
+    private let detailsStorage: Details
+    /// Runtime clock (seconds) when the panic was caught.
+    public let clock: Double
     /// Number of panics caught in this recovery episode (1 on the first panic, incrementing on
     /// rapid repeat panics within the repeat window).
     public let count: UInt32
+    /// Which phase of the window's turn panicked.
+    public let phase: PanicPhase
     /// `true` when a second panic happened soon after reloading, indicating a persistent error
     /// where the fallback should stay visible instead of auto-retrying.
     public let isRepeat: Bool
-    /// Runtime clock (seconds) when the panic was caught.
-    public let clock: Double
 
-    internal init(phase: PanicPhase, message: String, count: UInt32, isRepeat: Bool, clock: Double) {
+    internal init(phase: PanicPhase, message: String, count: UInt32, isRepeat: Bool, clock: Double,
+                  location: String? = nil, context: String? = nil) {
+        self.detailsStorage = Details(message, location, context)
         self.phase = phase
-        self.message = message
         self.count = count
         self.isRepeat = isRepeat
         self.clock = clock
@@ -78,7 +103,11 @@ public struct PanicReport: Sendable, Equatable, CustomStringConvertible {
 
     /// Human-readable one-line summary suitable for display or copying to the clipboard.
     public var details: String {
-        count > 1 ? "[\(phase)] \(message) (repeated \(count)x)" : "[\(phase)] \(message)"
+        var summary = "[\(phase)] \(message)"
+        if let context { summary += " (\(context))" }
+        if let location { summary += " at \(location)" }
+        if count > 1 { summary += " (repeated \(count)x)" }
+        return summary
     }
 
     public var description: String { details }
@@ -108,7 +137,7 @@ public enum PanicRecovery {
         /// Normal rendering with no recent panic.
         case healthy
         /// A panic was caught and this window is rendering its fallback UI until recovered.
-        case panicked(report: PanicReport)
+        indirect case panicked(report: PanicReport)
         /// Recovery was requested at `recoveredAt` after `priorCount` panics; a second panic before
         /// `recoveredAt + repeatWindowSecs` marks `PanicReport.isRepeat`.
         case recovering(recoveredAt: Double, priorCount: UInt32)
@@ -116,7 +145,8 @@ public enum PanicRecovery {
 
     /// Events driving `step` (`RecoveryEvent`).
     internal enum Event: Equatable, Sendable {
-        case panicked(phase: PanicPhase, message: String, now: Double)
+        case panicked(phase: PanicPhase, message: String, now: Double,
+                      location: String? = nil, context: String? = nil)
         case recover(now: Double)
         case healthyBuild(now: Double)
     }
@@ -132,17 +162,17 @@ public enum PanicRecovery {
     /// Pure transition function for per-window panic recovery (`step`).
     internal static func step(_ state: inout State, _ event: Event) -> [Effect] {
         switch (state, event) {
-        case let (.healthy, .panicked(phase, message, now)):
-            state = .panicked(report: PanicReport(phase: phase, message: message, count: 1, isRepeat: false, clock: now))
+        case let (.healthy, .panicked(phase, message, now, location, context)):
+            state = .panicked(report: PanicReport(phase: phase, message: message, count: 1, isRepeat: false, clock: now, location: location, context: context))
             return [.notifyApp, .rebuild]
-        case let (.recovering(recoveredAt, priorCount), .panicked(phase, message, now)):
+        case let (.recovering(recoveredAt, priorCount), .panicked(phase, message, now, location, context)):
             let withinWindow = now - recoveredAt < repeatWindowSecs
             let (count, repeated): (UInt32, Bool) = withinWindow ? (priorCount.addingReportingOverflow(1).overflow ? .max : priorCount + 1, true) : (1, false)
-            state = .panicked(report: PanicReport(phase: phase, message: message, count: count, isRepeat: repeated, clock: now))
+            state = .panicked(report: PanicReport(phase: phase, message: message, count: count, isRepeat: repeated, clock: now, location: location, context: context))
             return [.notifyApp, .rebuild]
-        case let (.panicked(report), .panicked(phase, message, now)):
+        case let (.panicked(report), .panicked(phase, message, now, location, context)):
             let count = report.count == .max ? .max : report.count + 1
-            state = .panicked(report: PanicReport(phase: phase, message: message, count: count, isRepeat: true, clock: now))
+            state = .panicked(report: PanicReport(phase: phase, message: message, count: count, isRepeat: true, clock: now, location: location, context: context))
             return [.notifyApp, .rebuild]
         case let (.panicked(report), .recover(now)):
             state = .recovering(recoveredAt: now, priorCount: report.count)
@@ -163,11 +193,27 @@ public enum PanicRecovery {
 /// in Rust the first panic ends the closure, so nothing after it could panic again.
 internal final class PanicSink: @unchecked Sendable {
     private let lock = NSLock()
-    private var stored: String?
+    private var stored: (message: String, location: String?)?
+    private var failedPlan: String?
+    private var captureLocation = false
 
-    func record(_ message: String) {
+    func setCaptureLocation(_ enabled: Bool) {
         lock.lock()
-        if stored == nil { stored = message }
+        captureLocation = enabled
+        lock.unlock()
+    }
+
+    func source(_ file: StaticString, _ line: UInt, _ column: UInt) -> String? {
+        lock.lock()
+        let enabled = captureLocation
+        lock.unlock()
+        guard enabled && file.utf8CodeUnitCount > 0 else { return nil }
+        return "\(file):\(line):\(column)"
+    }
+
+    func record(_ message: String, location: String? = nil) {
+        lock.lock()
+        if stored == nil { stored = (message, location) }
         lock.unlock()
     }
 
@@ -177,12 +223,27 @@ internal final class PanicSink: @unchecked Sendable {
         return stored != nil
     }
 
-    func take() -> String? {
+    /// A nested list reports its own failure before an outer list
+    /// returns. Keep the first path and discard it with the signal.
+    func attributeViewFailure(to path: String) {
         lock.lock()
         defer { lock.unlock() }
-        let message = stored
+        if stored != nil && failedPlan == nil { failedPlan = path }
+    }
+
+    func takeViewFailure() -> (message: String, location: String?, element: String?)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let signal = stored else { return nil }
+        let element = failedPlan
         stored = nil
-        return message
+        failedPlan = nil
+        return (signal.message, signal.location, element)
+    }
+
+    func take() -> (message: String, location: String?)? {
+        guard let signal = takeViewFailure() else { return nil }
+        return (signal.message, signal.location)
     }
 }
 
@@ -198,19 +259,22 @@ internal enum PanicScope {
 /// then discards that build or transaction and shows the fallback UI. Return right after calling
 /// it (Swift cannot unwind). Outside such a scope (recovery disabled, or no Rune turn active) it
 /// traps with `fatalError`, matching upstream where a panic unwinds out of the runtime.
-public func runePanic(_ message: @autoclosure () -> String, file: StaticString = #file, line: UInt = #line) {
+public func runePanic(_ message: @autoclosure () -> String, file: StaticString = #file, line: UInt = #line, column: UInt = #column) {
     let text = message()
     if let sink = PanicScope.current {
-        sink.record(text)
+        sink.record(text, location: sink.source(file, line, column))
         return
     }
+    #if os(WASI) && RUNE_BROWSER_TEXT
+    WebApp.notePanic(text, location: "\(file):\(line)")
+    #endif
     fatalError(text, file: file, line: line)
 }
 
 /// `std::panic::panic_any` counterpart of `runePanic(_:)`: `String`s and `Error`s keep their text,
 /// other payloads report `"<non-string panic>"`.
-public func runePanicAny(_ payload: Any, file: StaticString = #file, line: UInt = #line) {
-    runePanic(panicMessage(payload), file: file, line: line)
+public func runePanicAny(_ payload: Any, file: StaticString = #file, line: UInt = #line, column: UInt = #column) {
+    runePanic(panicMessage(payload), file: file, line: line, column: column)
 }
 
 /// Whether a recoverable-panic scope is bound on the current turn (i.e. `runePanic` would be
@@ -228,6 +292,14 @@ public struct PanicRecoveryConfig<State> {
 
     /// Whether panics in this window are caught (`recover_panics`).
     public var recoverPanics: Bool = false
+    public var capturePanicLocation = false
+
+    /// Includes call-site file, line and column on recoverable signals. Independent of recovery.
+    public func capturePanicLocation(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.capturePanicLocation = enabled
+        return copy
+    }
     /// Custom fallback view rendered while panicked (`panic_fallback`).
     public var panicFallback: Fallback? = nil
     /// Callback invoked whenever a panic is caught (`on_panic`).
@@ -259,16 +331,87 @@ public struct PanicRecoveryConfig<State> {
     }
 }
 
-/// Per-window panic recovery state owned by a `Runtime` (`PanicRecovery` in `CommitState`).
-internal final class PanicRecoveryStore<S> {
-    var enabled = false
+/// Per-window recovery keeps the state machine inline. The ordinary disabled
+/// case allocates neither callback storage nor a synchronization primitive.
+internal struct PanicRecoveryStore<S> {
+    private final class Hooks {
+        var fallback: PanicRecoveryConfig<S>.Fallback?
+        var onPanic: PanicRecoveryConfig<S>.Hook?
+        var pendingNotify: PanicReport?
+        let sink = PanicSink()
+    }
+
+    private enum Flag: UInt8 {
+        case enabled = 1, inHook = 2, caughtInFrame = 4, captureLocation = 8
+    }
+
     var state: PanicRecovery.State = .healthy
-    var pendingNotify: PanicReport?
-    var inHook = false
-    var caughtInFrame = false
-    var fallback: PanicRecoveryConfig<S>.Fallback?
-    var onPanic: PanicRecoveryConfig<S>.Hook?
-    let sink = PanicSink()
+    private var flags: UInt8 = 0
+    private var hooks: Hooks?
+
+    private mutating func set(_ flag: Flag, _ value: Bool) {
+        if value { flags |= flag.rawValue } else { flags &= ~flag.rawValue }
+    }
+
+    private mutating func ensureHooks() {
+        if hooks == nil {
+            hooks = Hooks()
+            if captureLocation { hooks?.sink.setCaptureLocation(true) }
+        }
+    }
+
+    var captureLocation: Bool {
+        get { flags & Flag.captureLocation.rawValue != 0 }
+        set {
+            guard newValue != captureLocation else { return }
+            set(.captureLocation, newValue)
+            hooks?.sink.setCaptureLocation(newValue)
+        }
+    }
+
+    var enabled: Bool {
+        get { flags & Flag.enabled.rawValue != 0 }
+        set {
+            if newValue { ensureHooks() }
+            set(.enabled, newValue)
+        }
+    }
+
+    var inHook: Bool {
+        get { flags & Flag.inHook.rawValue != 0 }
+        set { set(.inHook, newValue) }
+    }
+
+    var caughtInFrame: Bool {
+        get { flags & Flag.caughtInFrame.rawValue != 0 }
+        set { set(.caughtInFrame, newValue) }
+    }
+
+    var pendingNotify: PanicReport? {
+        get { hooks?.pendingNotify }
+        set { hooks?.pendingNotify = newValue }
+    }
+
+    var fallback: PanicRecoveryConfig<S>.Fallback? {
+        get { hooks?.fallback }
+        set {
+            if newValue != nil { ensureHooks() }
+            hooks?.fallback = newValue
+        }
+    }
+
+    var onPanic: PanicRecoveryConfig<S>.Hook? {
+        get { hooks?.onPanic }
+        set {
+            if newValue != nil { ensureHooks() }
+            hooks?.onPanic = newValue
+        }
+    }
+
+    var sink: PanicSink {
+        guard let hooks else { preconditionFailure("Recovery scope entered before registration") }
+        return hooks.sink
+    }
 
     var isPanicked: Bool {
         if case .panicked = state { return true }
@@ -284,6 +427,7 @@ internal final class PanicRecoveryStore<S> {
     var scopeSink: PanicSink? { enabled ? sink : nil }
 }
 
+private let txPanicLocationKey = "rune.panicRecovery.location"
 private let txPanicMessageKey = "rune.panicRecovery.message"
 private let txPanicDiscardKey = "rune.panicRecovery.discard"
 private let txRecoverPanicKey = "rune.panicRecovery.recover"
@@ -307,10 +451,19 @@ public extension Tx {
     /// of a `panic!` inside a handler caught by upstream's `run_guarded_handler`. Only the first
     /// report on a transaction is kept. Without panic recovery enabled the runtime traps with
     /// `fatalError` when it applies this transaction, as an uncaught panic would.
-    mutating func reportPanic(_ message: String) {
+    mutating func reportPanic(_ message: String, file: StaticString = #file, line: UInt = #line, column: UInt = #column) {
         if runtimeActions[txPanicMessageKey] == nil {
             runtimeActions[txPanicMessageKey] = message
+            if let location = PanicScope.current?.source(file, line, column) {
+                runtimeActions[txPanicLocationKey] = location
+            }
         }
+    }
+
+    // A caught Swift Error carries no originating source position. Do not
+    // substitute the catch site in this library for the thrower's location.
+    fileprivate mutating func recordCaughtError(_ error: any Error) {
+        if runtimeActions[txPanicMessageKey] == nil { runtimeActions[txPanicMessageKey] = panicMessage(error) }
     }
 
     /// Runs `body`; a thrown Swift error becomes `reportPanic(String(describing: error))` and
@@ -321,7 +474,7 @@ public extension Tx {
         do {
             return try body()
         } catch {
-            reportPanic(panicMessage(error))
+            recordCaughtError(error)
             return nil
         }
     }
@@ -335,6 +488,10 @@ public extension Tx {
         runtimeActions[txPanicDiscardKey] = true
     }
 
+    internal var discardedForPanic: Bool {
+        !runtimeActions.isEmpty && runtimeActions[txPanicDiscardKey] != nil
+    }
+
     internal var carriesPanicSignal: Bool {
         !runtimeActions.isEmpty
             && (runtimeActions[txPanicMessageKey] != nil || runtimeActions[txRecoverPanicKey] != nil
@@ -344,8 +501,8 @@ public extension Tx {
 
 public extension Cx {
     /// Raises a recoverable panic from a view (`PanicPhase.view`); see `runePanic(_:)`.
-    func reportPanic(_ message: String, file: StaticString = #file, line: UInt = #line) {
-        runePanic(message, file: file, line: line)
+    func reportPanic(_ message: String, file: StaticString = #file, line: UInt = #line, column: UInt = #column) {
+        runePanic(message, file: file, line: line, column: column)
     }
 }
 
@@ -381,6 +538,7 @@ extension Runtime {
 
     /// Applies an `App` / `WindowSpec` panic recovery configuration (`configure_runtime`).
     public func configurePanicRecovery(_ config: PanicRecoveryConfig<State>) {
+        panicRecovery.captureLocation = config.capturePanicLocation
         panicRecovery.enabled = config.recoverPanics
         panicRecovery.fallback = config.panicFallback
         panicRecovery.onPanic = config.onPanic
@@ -388,6 +546,10 @@ extension Runtime {
 
     /// Whether this window catches recoverable panics.
     public var recoversPanics: Bool { panicRecovery.enabled }
+
+    public func capturePanicLocation(_ enabled: Bool) {
+        panicRecovery.captureLocation = enabled
+    }
 
     /// Whether this window is currently rendering its panic-recovery fallback UI.
     public var isPanicked: Bool { panicRecovery.isPanicked }
@@ -424,7 +586,7 @@ extension Runtime {
                 try body(&s, &tx)
             } catch {
                 thrown = error
-                if recovering { tx.reportPanic(panicMessage(error)) } else { tx.discardForPanic() }
+                if recovering { tx.recordCaughtError(error) } else { tx.discardForPanic() }
             }
         }
         if let thrown, !recovering { throw thrown }
@@ -440,7 +602,7 @@ extension Runtime {
                 return try body(&s, &tx)
             } catch {
                 thrown = error
-                if recovering { tx.reportPanic(panicMessage(error)) } else { tx.discardForPanic() }
+                if recovering { tx.recordCaughtError(error) } else { tx.discardForPanic() }
                 return false
             }
         }
@@ -460,13 +622,66 @@ extension Runtime {
 
     /// After app code ran on `tx` inside `withPanicScope`: if it panicked (scope or
     /// `tx.reportPanic`), drops `tx`, handles the panic in `phase`, and returns `true`.
-    internal func absorbPanic(_ tx: inout Tx, phase: PanicPhase, at now: Double) -> Bool {
+    internal func absorbPanic(
+        _ tx: inout Tx, phase: PanicPhase, at now: Double, restoring saved: Tx? = nil, element: String? = nil
+    ) -> Bool {
         guard panicRecovery.enabled else { return false }
-        let message = panicRecovery.sink.take() ?? tx.reportedPanic
+        let signal = panicRecovery.sink.take()
+        let message = signal?.message ?? tx.reportedPanic
+        let location = signal?.location ?? (tx.runtimeActions[txPanicLocationKey] as? String)
         guard let message else { return false }
-        tx = Tx()
-        handleCaughtPanic(phase, message: message, at: now)
+        publishPanickedMutation(tx, restoring: saved != nil)
+        tx = saved ?? Tx()
+        handleCaughtPanic(phase, message: message, at: now, location: location, element: element)
         return true
+    }
+
+    /// An aborted transaction can already have changed app state, including
+    /// shared references. Its liveOnly or localOnly flags no longer apply.
+    private func publishPanickedMutation(_ tx: Tx, restoring: Bool) {
+        guard let mutation = sharedMutation(tx) else { return }
+        mutation.sharedRead = true
+        if !restoring { mutation.finish(changed: true, staysLocal: false) }
+    }
+
+    /// In a chain of reads, callbacks see changes requested by every previous
+    /// successful read. Restore that exact transaction if this callback fails.
+    internal func runGuardedHandler<R>(
+        _ tx: inout Tx, at now: Double, preservingOuter: Bool = true,
+        element: @autoclosure () -> String? = nil, _ callback: (inout Tx) -> R
+    ) -> R? {
+        guard panicRecovery.enabled else { return withPanicScope { callback(&tx) } }
+        guard !panicRecovery.sink.hasPanic else { return nil }
+        let receiver = element()
+        let saved = preservingOuter ? tx : nil
+        let result = withPanicScope { callback(&tx) }
+        guard !absorbPanic(&tx, phase: .handler, at: now, restoring: saved, element: receiver) else { return nil }
+        return result
+    }
+
+    /// Input callbacks own fresh transactions. A failed callback consumes its
+    /// action so it cannot fall through to an ancestor or a default action.
+    internal func invokeInputHandler<R>(
+        _ tx: inout Tx, element: @autoclosure () -> String? = nil, onFailure: R,
+        _ callback: (inout State, inout Tx) -> R
+    ) -> R {
+        guard panicRecovery.enabled else { return withPanicScope { callback(&turnState, &tx) } }
+        if tx.discardedForPanic || panicRecovery.sink.hasPanic { return onFailure }
+        let receiver = element()
+        let result = withPanicScope { callback(&turnState, &tx) }
+        let now = tx.clock
+        if absorbPanic(&tx, phase: .handler, at: now, element: receiver) {
+            tx.discardForPanic()
+            return onFailure
+        }
+        return result
+    }
+
+    internal func invokeInputHandler(
+        _ tx: inout Tx, element: @autoclosure () -> String? = nil,
+        _ callback: (inout State, inout Tx) -> Void
+    ) {
+        invokeInputHandler(&tx, element: element(), onFailure: (), callback)
     }
 
     /// Called first thing by `applyTx`: a transaction carrying a reported panic is dropped and
@@ -475,12 +690,16 @@ extension Runtime {
     @inline(__always)
     internal func interceptPanicTx(_ tx: Tx, at now: Double) -> Bool {
         guard tx.carriesPanicSignal else { return false }
-        if tx.runtimeActions[txPanicDiscardKey] != nil { return true }
+        if tx.discardedForPanic { return true }
         if let message = tx.reportedPanic {
             guard panicRecovery.enabled else {
+                #if os(WASI) && RUNE_BROWSER_TEXT
+                WebApp.notePanic(message, phase: .handler)
+                #endif
                 fatalError(message)
             }
-            handleCaughtPanic(.handler, message: message, at: now)
+            publishPanickedMutation(tx, restoring: false)
+            handleCaughtPanic(.handler, message: message, at: now, location: tx.runtimeActions[txPanicLocationKey] as? String)
             return true
         }
         if tx.recoverPanicRequested {
@@ -495,14 +714,23 @@ extension Runtime {
         // spinning in an automatic retry loop when a repeat panic has already happened.
         if panicRecovery.inHook, panicRecovery.report?.isRepeat == true { return }
         let effects = PanicRecovery.step(&panicRecovery.state, .recover(now: now))
-        if effects.contains(.rebuild) { panicRebuild(at: now) }
+        if effects.contains(.rebuild) {
+            panicRebuild(at: now)
+            inputPollCapped = false
+        }
     }
 
     /// `handle_caught_panic`: advances the state machine, clears the memo cache, marks dirty, and
     /// notifies `onPanic` inside its own recovery scope.
-    internal func handleCaughtPanic(_ phase: PanicPhase, message: String, at now: Double) {
+    internal func handleCaughtPanic(_ phase: PanicPhase, message: String, at now: Double,
+                                    location: String? = nil, element: String? = nil) {
         panicRecovery.caughtInFrame = true
-        let effects = PanicRecovery.step(&panicRecovery.state, .panicked(phase: phase, message: message, now: now))
+        inputMachines.focusMachine.suppressedRepeatKey = nil
+        inputMachines.focusMachine.suppressedRepeatPhysicalKeys.removeAll(keepingCapacity: true)
+        discardStageInput(at: now)
+        let effects = PanicRecovery.step(&panicRecovery.state, .panicked(
+            phase: phase, message: message, now: now, location: location,
+            context: formatPanicContext(windowKey: windowKey, element: element)))
         if effects.contains(.rebuild) { panicRebuild(at: now) }
         if effects.contains(.notifyApp), let report = panicRecovery.report {
             invokeOnPanic(report, at: now)
@@ -514,25 +742,32 @@ extension Runtime {
     private func panicRebuild(at now: Double) {
         memo.invalidateAll()
         cachedResizeBuild = nil
+        settleReveal()
         dirtyCommit(at: now, why: CommitWhy.dirty)
     }
 
     /// `invoke_on_panic`: runs the app's hook on a fresh `Tx`, dropping it if the hook panics.
     internal func invokeOnPanic(_ report: PanicReport, at now: Double) {
+        if webPage.live && !panicRecovery.inHook { webPage.panic = WebPanicInfo(report) }
         guard let hook = panicRecovery.onPanic, !panicRecovery.inHook else { return }
         panicRecovery.inHook = true
         defer { panicRecovery.inHook = false }
         var tx = makeTx(at: now)
         let hookSink = PanicSink()
-        PanicScope.$current.withValue(hookSink) { hook(&state, report, &tx) }
+        PanicScope.$current.withValue(hookSink) { hook(&turnState, report, &tx) }
         guard !hookSink.hasPanic, tx.reportedPanic == nil else { return }
         applyTx(tx, at: now, markDirtyIfNotLiveOnly: true, why: CommitWhy.dirty, countAsInput: false)
     }
 
-    /// Wraps a commit's view/measure passes (`measure_view` + `catch_unwind`): a view-phase panic
-    /// (view, memo, virtual rows) recorded during `body` latches the fallback and re-runs `body`
-    /// so this same commit mounts the fallback UI; `onPanic` is delivered afterwards
-    /// (`flush_pending_panic_hook`). A clean build notes `HealthyBuild`.
+    /// Only attribute new failures to the current remount or splice.
+    internal func beginViewPlan() -> PanicSink? {
+        guard panicRecovery.enabled else { return nil }
+        let sink = panicRecovery.sink
+        return sink.hasPanic ? nil : sink
+    }
+
+    /// Run a guarded commit, rerunning it with the fallback UI in case of
+    /// failure and flushing the application notification after mounting it.
     internal func guardViewPanics(at commitAt: Double, _ body: () -> Void) {
         guard panicRecovery.enabled else {
             body()
@@ -544,9 +779,11 @@ extension Runtime {
         let sink = panicRecovery.sink
         _ = sink.take()
         PanicScope.$current.withValue(sink) { body() }
-        if let message = sink.take() {
+        if let signal = sink.takeViewFailure() {
             panicRecovery.caughtInFrame = true
-            let effects = PanicRecovery.step(&panicRecovery.state, .panicked(phase: .view, message: message, now: now))
+            let effects = PanicRecovery.step(&panicRecovery.state, .panicked(
+                phase: .view, message: signal.message, now: now, location: signal.location,
+                context: formatPanicContext(windowKey: windowKey, element: signal.element)))
             if effects.contains(.notifyApp) { panicRecovery.pendingNotify = panicRecovery.report }
             if effects.contains(.rebuild) {
                 memo.invalidateAll()
@@ -580,6 +817,8 @@ extension Runtime {
     }
 
     private func buildPanicFallback(_ report: PanicReport, cx: inout Cx<State>) -> El<State> {
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
         if let fallback = panicRecovery.fallback {
             let fallbackSink = PanicSink()
             let root = PanicScope.$current.withValue(fallbackSink) { fallback(state, report, &cx) }
@@ -650,7 +889,20 @@ extension Runtime {
 
 // MARK: - App / WindowSpec builders (`app/hooks.rs`, `window/spec.rs`)
 
+internal func formatPanicContext(windowKey: String?, element: String?) -> String? {
+    let window = windowKey.flatMap { $0.isEmpty || $0 == "main" ? nil : "window=\($0)" }
+    guard let element, !element.isEmpty else { return window }
+    return (window.map { $0 + ", " } ?? "") + "element=\(element)"
+}
+
 extension App {
+    /// Opt in to recording recoverable signal locations in reports.
+    public func capturePanicLocation(_ enabled: Bool) -> App<State> {
+        var copy = self
+        copy.panicRecoveryConfig.capturePanicLocation = enabled
+        return copy
+    }
+
     /// Opts this window into catching recoverable panics in its view, virtual row builders,
     /// `poll`, event handlers, and update callbacks (off by default; `App::recover_panics`).
     /// See `Runtime.recoverPanics(_:)` and the Swift failure mapping in `PanicRecovery.swift`.
@@ -677,39 +929,24 @@ extension App {
 }
 
 extension AppWindowSpec {
+    public func capturePanicLocation(_ enabled: Bool) -> AppWindowSpec<State> {
+        mapApp { $0.capturePanicLocation(enabled) }
+    }
+
     /// Opts this window into panic recovery, like `App.recoverPanics(_:)` (`WindowSpec::recover_panics`).
     public func recoverPanics(_ enabled: Bool) -> AppWindowSpec<State> {
-        mapPanicRecovery({ $0.recoverPanics(enabled) }, runtime: { $0.recoverPanics(enabled) })
+        mapApp { $0.recoverPanics(enabled) }
     }
 
     /// Opts this window into panic recovery with a custom fallback view, like
     /// `App.recoverPanicsWith(_:)` (`WindowSpec::recover_panics_with`).
     public func recoverPanicsWith(_ fallback: @escaping PanicRecoveryConfig<State>.Fallback) -> AppWindowSpec<State> {
-        mapPanicRecovery({ $0.recoverPanicsWith(fallback) }, runtime: { $0.recoverPanicsWith(fallback) })
+        mapApp { $0.recoverPanicsWith(fallback) }
     }
 
     /// Registers a callback when this window catches a panic, like `App.onPanic(_:)`
     /// (`WindowSpec::on_panic`).
     public func onPanic(_ hook: @escaping PanicRecoveryConfig<State>.Hook) -> AppWindowSpec<State> {
-        mapPanicRecovery({ $0.onPanic(hook) }, runtime: { $0.onPanic(hook) })
-    }
-
-    private func mapPanicRecovery(
-        _ config: (PanicRecoveryConfig<State>) -> PanicRecoveryConfig<State>,
-        runtime apply: @escaping (Runtime<State>) -> Void
-    ) -> AppWindowSpec<State> {
-        var copy = self
-        #if os(Windows) || os(Linux) || os(macOS)
-        if var builder = copy.desktopBuilder {
-            builder.panicRecoveryConfig = config(builder.panicRecoveryConfig)
-            copy.desktopBuilder = builder
-        }
-        #endif
-        let prior = copy.configureRuntime
-        copy.configureRuntime = { rtObj in
-            prior?(rtObj)
-            if let rt = rtObj as? Runtime<State> { apply(rt) }
-        }
-        return copy
+        mapApp { $0.onPanic(hook) }
     }
 }

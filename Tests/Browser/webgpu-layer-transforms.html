@@ -1,0 +1,230 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune WebGL / WebGPU projected layers and parent blend modes</title>
+<canvas id="gl"></canvas><canvas id="gpu"></canvas><pre id="result">Running…</pre>
+<script type="module">
+import { RuneWebGL, loadRuneShaders } from '../../Sources/Rune/Resources/Web/rune-webgl.mjs';
+import { RuneWebGPU } from '../../Sources/Rune/Resources/Web/rune-webgpu.mjs';
+import { pagedPacket } from './image-page-scene.mjs';
+
+const width = 60, height = 12;
+const red = [1,0,0,1], green = [0,1,0,1], blue = [0,0,1,1], yellow = [1,1,0,1], black = [0,0,0,1];
+function primitive(kind, rect, color = black) {
+    const p = new Float32Array(32);
+    p.set(rect); p.set(color, 8); p[17] = kind; p[19] = kind === 0 ? 1 : 0;
+    p.set([-1e6,-1e6,1e6,1e6], 24);
+    return p;
+}
+const end = primitive(9,[0,0,0,0]);
+function transformed(rect, matrix, color) {
+    const marker = primitive(8, rect);
+    marker[19] = matrix.length === 6 ? 3 : 5;
+    marker.set(matrix.slice(0, 4), 12);
+    marker.set(matrix.slice(4, 6), 20);
+    marker.set(matrix.slice(6), 8);
+    return [marker, primitive(0, rect, color), end];
+}
+
+const projected = [
+    ...transformed([-10,2,4,6], [2,0,0,1,24,0], red),
+    ...transformed([0,0,10,10], [1,0,0,1,20,1,0.01,0,1], green),
+    ...transformed([34,2,6,6], [1,2,2,4,0,0], red),
+    ...transformed([0,0,4,4], [1,0,0,1,40,2], blue)
+];
+const colors = [green, yellow, black, yellow, black, yellow, red, green, black, black];
+const mixed = [primitive(0, [0,0,width,height], red)];
+for (let i=0; i<10; ++i) {
+    const rect = [6*i + 1,2,4,8], marker = primitive(8, rect);
+    marker[16] = 2*i;
+    mixed.push(marker, primitive(0, rect, green), end);
+}
+const lean = primitive(0,[1,1,14,10], red);
+lean.set([0.6,0,0,-1], 20);
+const gradient = primitive(11,[18,1,14,10], blue);
+gradient.set(green, 12);
+gradient.set([0,0,0,0.6], 20);
+gradient[19] = 1;
+const image = (x, flags) => {
+    const p = primitive(7,[x,1,6,10],red);
+    p[18] = flags;
+    p[19] = 1;
+    p.set([0,0,1,1], 20);
+    return p;
+};
+const gamut = [lean,gradient,image(34,0),image(42,8),image(50,32),image(56,16)];
+const gamutProbes = [[3,2,black],[10,2,red],[3,9,red],[13,9,black],
+    [20,2,black],[26,2,[0,0.5,0.5]],[25,9,[0,0.5,0.5]],[30,9,black],
+    [36,5,[128/255,80/255,48/255]], [44,5,[136/255,77/255,41/255]], [52,5,[151/255,71/255,40/255]], [58,5,[188/255,152/255,120/255]]];
+
+const rect = [4,1,16,10], moving = [28,1,8,10];
+const mask = primitive(8, rect), shutter = primitive(8, moving);
+mask[19] = 4;
+shutter[19] = 6;
+const masked = [mask, primitive(0,rect,red), primitive(0,rect,red), end, shutter, primitive(0,moving,blue), end];
+const maskDraw = [0,4,[12,6,1/16,0, 2,0,0,0, 0,0,1,1]];
+const motionDraw = [4,6,[32,6,8,0, 0,0,0,0, 4,0,8,0]];
+const backdrop = primitive(13, [4,1,16,10]);
+backdrop.set([3,13,1,1],16);
+const backdropDraw = [1,1,[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,1]];
+const scroll = primitive(8, [4,0,28,12]);
+scroll[19] = 7;
+const scrollDraw = [0,7,[4,0,32,12,0,8,0,0,0,4,0,0,4,8,32,12]];
+const scrollPixels = [scroll, primitive(0,[4,0,28,12]), primitive(0,[15,0,2,12], [1,1,1,1]), end];
+const strip = scroll.slice();
+strip[8] = 2;
+strip.set([4,0,32,12], 24);
+const stripFilter = [1,7,[...scrollDraw[2],4,0,32,8,4,0,32,8,4,0,32,12,2,0,0,0]];
+function partitioned(color) {
+    return [
+        primitive(0,[4,8,28,4],red),
+        strip, primitive(0,[4,0,28,12]), primitive(0,[15,0,2,12], color), end,
+        primitive(0,[4,0,1,4],blue)
+    ];
+}
+function stripe(x, y) {
+    const sigma = 4 * Math.max(0, 1 - (y + 0.5)/8)**2;
+    if (sigma <= 0.05) return Array(3).fill(x === 15 || x === 16 ? 1 : 0);
+    const radius = Math.ceil(3*sigma);
+    let total = 0, weight = 0;
+    for (let i = -radius; i <= radius; i++) {
+        const w = Math.exp(-0.5*(i/sigma)**2);
+        if (x+i === 15 || x+i === 16) total += w;
+        weight += w;
+    }
+    return Array(3).fill(total/weight);
+}
+
+function patterned(y, h, color, thickness, pattern) {
+    const p = primitive(10, [0,y,48,h], color);
+    p[16] = thickness;
+    p[19] = 1;
+    p.set(pattern, 20);
+    return p;
+}
+const lines = [
+    patterned(1, 1, red, 1, [2,0,0.5,1]),
+    patterned(4, 1, green, 1, [5,3,0,2]),
+    patterned(7, 3, blue, 1, [6,1,0,3]),
+    patterned(11, 0.5, red, 0.5, [3.5,2,0,2])
+];
+const linePixels = [[0,1,red],[1,1,black],[2,1,red],[2,4,green],[3,4,black],[5,4,green],
+    [1,9,blue],[1,7,black],[4,7,blue],[4,9,black],[0,11,[0.5,0,0]],[2,11,black],[48,8,black]];
+
+function cast(offset, sigmas, expectHits) {
+    const rect = [2 + offset, 1, 10, 10], marker = primitive(8, rect), disc = primitive(0, rect, green);
+    marker[19] = 8;
+    disc.set([5,5,5,5],4);
+    const filters = [];
+    for (let i = 0; i < sigmas.length; i += 4) {
+        const n = Math.min(4, sigmas.length-i), rows = [24,24,39,24,i,n,sigmas.length,0];
+        for (let j = 0; j < n; ++j) rows.push(15,0,sigmas[i+j],0,1,0,0,1);
+        filters.push([0,8,rows]);
+    }
+    const probes = [[7+offset,6,green],[22+offset,6,red]];
+    if (sigmas[0] === 0) probes.push([17+offset,1,black]);
+    return [[marker,disc,end],probes,filters,undefined,expectHits];
+}
+
+// A flying item still uses the curve of an unmounted scrollport.
+// The neighboring group must keep the new frame-wide curve.
+function packedStops(a, b, c) {
+    return [50 | (a << 8) | (100 << 16), b | (150 << 8) | (c << 16)];
+}
+function flightCurve(x, color, stops) {
+    const rect = [x, 0, 30, 12];
+    const marker = primitive(8, rect);
+    marker.set([x, 0, x + 30, 12], 24);
+    const bits = new Uint32Array(marker.buffer);
+    bits[28] = 0x49000000; // top fade width 10 (binary16)
+    bits[30] = 0x8000; // explicit stop curve on the top edge
+    if (stops) {
+        marker[19] = 9;
+        marker.set(stops, 8);
+    }
+    return [marker, primitive(0, rect, color), end];
+}
+
+const frames = [
+    [lines, linePixels],
+    [projected, [[2,5,black],[5,5,red],[10,5,red],[14,5,black],[22,5,green],[29,5,black],[36,4,black],[41,3,blue]]],
+    [mixed, colors.map((color, i) => [6*i+3,5,color]).concat([[20,5,yellow],[55,0,red]])],
+    [gamut, gamutProbes],
+    [[image(2,64), image(12,80), image(24,66), image(36,72), image(46,96)], [
+        [4,5,[127/255,175/255,207/255]], [14,5,[67/255,103/255,135/255]], [26,5,red],
+        [38,5,[119/255,178/255,214/255]], [48,5,[104/255,184/255,215/255]]
+    ]],
+    [masked, [[4,6,[1/32,0,0]],[12,6,[17/32,0,0]],[19,6,[31/32,0,0]],
+        [24,6,[0,0,1/16]],[27,6,[0,0,7/16]],[32,6,[0,0,15/16]],[39,6,[0,0,1/16]],[40,6,black]], [maskDraw,motionDraw]],
+    [[primitive(0,[0,0,width,height],red),backdrop], [[12,6,green],[26,6,red]], [backdropDraw]],
+    [scrollPixels, [[13,0],[15,0],[15,4],[13,9],[15,10]].map(([x,y])=>[x,y,stripe(x,y)]), [scrollDraw]],
+    ...[[1,1,1,1],[1,1,1,1],green].map((color,i) => [partitioned(color), [
+        [4,0,blue],[13,0,stripe(13,0).map((v,c)=>v*color[c])],
+        [15,4,stripe(15,4).map((v,c)=>v*color[c])],[15,9,red]],
+        [stripFilter], i === 1 ? 0 : 2]),
+    [[primitive(0,[0,0,width,height],green)], [[16,2,green]], [], -1],
+    cast(0,[0],0), cast(0,[1,2,3,4,5],0), cast(6,[1,2,3,4,5],5),
+    cast(8,[1,2,3,4,5,6,7,8,1,1,2,2,3,3,4,4],10),
+    [[...flightCurve(0,red,packedStops(0,10,190)), ...flightCurve(30,green)],
+        [[10,4,[0.04,0,0]],[10,8,[0.97,0,0]],[45,4,[0,0.94,0]]],
+        [], undefined, undefined, packedStops(180,190,196)]
+];
+
+async function sample(renderer) {
+    if (renderer.gl) {
+        const gl = renderer.gl, bytes = new Uint8Array(width*height*4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,bytes);
+        return (x, y) => bytes.slice(((height - 1 - y)*width + x)*4, ((height - 1 - y)*width + x)*4+4);
+    }
+    const device = renderer.device, texture = renderer.context.getCurrentTexture();
+    const buffer = device.createBuffer({size:256*height,usage:GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+    try {
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow:256},[width,height]);
+        device.queue.submit([encoder.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const bytes = new Uint8Array(buffer.getMappedRange()).slice();
+        const bgra = renderer.format.startsWith('bgra');
+        return (x, y) => {
+            const i = y*256+4*x;
+            return [bytes[i+(bgra ? 2 : 0)], bytes[i+1], bytes[i+(bgra ? 0 : 2)], bytes[i+3]];
+        };
+    } finally { buffer.destroy(); }
+}
+async function check(renderer) {
+    try {
+        for (const [i, [instances, probes, filters, stripPasses, shadowHits, fadeStops]] of frames.entries()) {
+            const page = i === 0 ? {width:1,height:1,data:[128,80,48,255]} : {width:1,height:1};
+            const bytes = pagedPacket({width,height,instances,filters,fadeStops,pages:[page],previous:i,sequence:i+1,glyphs:i ? null : [0]});
+            renderer.draw(bytes.buffer,0,bytes.length);
+            const pixel = await sample(renderer);
+            if (shadowHits !== undefined) {
+                const stats = renderer.frameRenderer.cache.shadows;
+                if (stats.hits !== shadowHits)
+                    throw new Error(renderer.info.api+' shadow cache hits '+stats.hits+' expected '+shadowHits);
+            }
+            if (stripPasses !== undefined) {
+                const cache = renderer.frameRenderer.cache;
+                const entry = cache.strips.get(1);
+                if (stripPasses === -1 ? cache.strips.size || cache.stripBytes :
+                    cache.stripPasses !== stripPasses || entry?.target.width !== 28 || entry?.target.height !== 8) {
+                    throw new Error(renderer.info.api+' progressive strip frame '+i+
+                        ' passes '+cache.stripPasses+' bytes '+cache.stripBytes+' height '+entry?.target.height);
+                }
+            }
+            for (const [x,y,expected] of probes) {
+                const got = pixel(x,y);
+                if (got.slice(0,3).some((v,c)=>Math.abs(v-255*expected[c])>2)) {
+                    throw new Error(renderer.info.api+' frame '+i+' at '+[x,y]+' got '+got+' expected '+expected);
+                }
+            }
+        }
+    } finally { renderer.dispose(); }
+}
+const result = document.getElementById('result');
+try {
+    await check(new RuneWebGL(document.getElementById('gl'),await loadRuneShaders()));
+    await check(await RuneWebGPU.create(document.getElementById('gpu')));
+    result.textContent = 'PASS projected and singular transforms, ten blend modes, slanted fills, P3/BT.2020 and image inversion, masks, motion, independent fade curves, backdrop filters, progressive blur and alpha-cast shadows on WebGL and WebGPU';
+} catch (error) { result.textContent = 'FAIL '+error.stack; }
+</script>

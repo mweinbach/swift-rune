@@ -1,6 +1,6 @@
 #if defined(__linux__)
 
-#include "gl_api.h"
+#include "gl_surface.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <dlfcn.h>
@@ -18,7 +18,7 @@ typedef struct Completion {
 } Completion;
 
 struct RuneGLCompletion {
-    RuneGL *renderer;
+    const RuneGLAPI *api;
     EGLDisplay display;
     PFNEGLCREATESYNCKHRPROC create_khr;
     PFNEGLCLIENTWAITSYNCKHRPROC wait_khr;
@@ -121,11 +121,11 @@ static void *receive(void *raw) {
     return NULL;
 }
 
-RuneGLCompletion *rune_gl_completion_create(RuneGL *renderer) {
-    if (!rune_gl_current_api(renderer)) return NULL;
+static RuneGLCompletion *create_queue(const RuneGLAPI *api) {
+    if (!api) return NULL;
     RuneGLCompletion *q = calloc(1, sizeof(*q));
     if (!q) return NULL;
-    q->renderer = renderer;
+    q->api = api;
     configure_egl(q);
     if (pthread_mutex_init(&q->lock, NULL)) { free(q); return NULL; }
     if (pthread_cond_init(&q->changed, NULL)) {
@@ -135,6 +135,14 @@ RuneGLCompletion *rune_gl_completion_create(RuneGL *renderer) {
     }
     if (pthread_create(&q->receiver, NULL, receive, q)) { dispose(q); return NULL; }
     return q;
+}
+
+RuneGLCompletion *rune_gl_completion_create(RuneGL *renderer) {
+    return create_queue(rune_gl_current_api(renderer));
+}
+
+RuneGLCompletion *rune_gl_planes_completion_create(RuneGLPlaneContext *context) {
+    return create_queue(rune_gl_plane_api(context));
 }
 
 int rune_gl_completion_submit(RuneGLCompletion *q, void *user, void (*finished)(void *, int)) {
@@ -151,15 +159,15 @@ int rune_gl_completion_submit(RuneGLCompletion *q, void *user, void (*finished)(
     }
     if (q->create_khr) job->egl = q->create_khr(q->display, EGL_SYNC_FENCE_KHR, NULL);
     else if (q->create_core) job->egl = q->create_core(q->display, EGL_SYNC_FENCE, NULL);
-    if (job->egl) rune_gl_current_api(q->renderer)->Flush();
-    else {
-        job->gl = rune_gl_submit_fence(q->renderer);
+    if (!job->egl) {
+        job->gl = q->api->FenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0);
         if (!job->gl) {
             pthread_mutex_unlock(&q->lock);
             free(job);
             return 0;
         }
     }
+    q->api->Flush();
     if (job->gl) {
         if (q->origin_tail) q->origin_tail->next_origin = job;
         else q->origin_head = job;
@@ -179,9 +187,9 @@ static int poll_origin(RuneGLCompletion *q, int wait, int lost) {
     while (q->origin_head) {
         Completion *job = q->origin_head;
         if (!lost) {
-            int result = rune_gl_surface_wait(q->renderer, job->gl, wait);
+            int result = rune_gl_sync_wait(q->api, job->gl, wait);
             if (!result) break;
-            rune_gl_surface_fence_free(q->renderer, job->gl);
+            q->api->DeleteSync(job->gl);
             job->result = result > 0;
         }
         job->gl = NULL;

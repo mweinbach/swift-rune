@@ -89,7 +89,7 @@ public struct Switch<State> {
     private var hidesLabel: Bool = false
     private var descriptionText: String?
     private var visualState: ControlVisualState = .rest
-    private var onPress: ((inout State, inout Tx) -> Void)?
+    private var acts = Acts<State>()
 
     public init(checked: Bool) {
         self.checked = checked
@@ -111,12 +111,12 @@ public struct Switch<State> {
     }
     public func onToggle(_ f: @escaping (inout State) -> Void) -> Self {
         var c = self
-        c.onPress = { st, _ in f(&st) }
+        c.acts.press(f)
         return c
     }
     public func onToggleTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
         var c = self
-        c.onPress = f
+        c.acts.pressTx(f)
         return c
     }
 
@@ -130,43 +130,36 @@ public struct Switch<State> {
         case (false, false): compactControl(k, key: key)
         }
         control = k.disabledDim(control, disabled && !isStandard)
-        control = k.focusRingState(control, 2.0, 2.0, visualState == .focus)
+        control = k.controlFocusRing(control, forced: visualState == .focus)
 
         var root: El<State> = row()
             .key(key)
-            .role(.switchControl)
-            .checked(checked)
             .gap(8)
             .itemsCenter()
 
-        if let labelText {
-            root = root.label(labelText)
-            if !hidesLabel {
-                let font = isStandard ? k.ty.textSmall.lh(16) : k.ty.small.lh(16)
-                let col = isStandard ? c.stdText : c.textFaint
-                root = root.child(text(labelText).key("\(key)-label").font(font).color(col).a11yHidden())
-            }
+        if let labelText, !hidesLabel {
+            let font = (isStandard ? k.ty.textSmall : k.ty.small).lh(k.textSize(16))
+            let ink = isStandard ? c.stdText : c.textFaint
+            root = root.child(text(labelText).key("\(key)-label").traceKey("label").font(font).color(ink).a11yHidden())
         }
         if let descriptionText {
-            root = root
-                .description(descriptionText)
-                .child(
-                    text(descriptionText)
-                        .key("\(key)-description")
-                        .font(k.ty.textXsmall.lh(15.6))
-                        .color(c.stdText)
-                        .wrapText()
-                        .shrink(1)
-                        .a11yHidden()
-                )
+            root = root.child(
+                text(descriptionText)
+                    .key("\(key)-description").traceKey("description")
+                    .font(k.ty.textXsmall.lh(k.textSize(15.6)))
+                    .color(c.stdText)
+                    .wrapText()
+                    .shrink(1)
+                    .a11yHidden()
+            )
         }
 
-        control = control.key("\(key)-control")
-        root = root.child(control.a11yHidden()).focusable(!disabled).disabled(disabled)
-        if !disabled, let onPress {
-            root = root.onClick(onPress)
-        }
-        return root
+        control = control.key("\(key)-control").traceKey("control")
+        var toggle = Headless.Switch(checked, root.child(control.a11yHidden()))
+            .disabled(disabled).withActs(acts)
+        if let labelText { toggle = toggle.label(labelText) }
+        if let descriptionText { toggle = toggle.description(descriptionText) }
+        return toggle.build()
     }
 
     private func raisedSwitch(
@@ -183,7 +176,7 @@ public struct Switch<State> {
         let overlay = checked ? k.on(c.contrastHover, backdrop: c.bgAccent) : c.hover
 
         var thumb: El<State> = el()
-            .key("\(key)-thumb")
+            .key("\(key)-thumb").traceKey("thumb")
             .size(thumbBox.w, thumbBox.h)
             .absolute(x: thumbBox.x, y: thumbBox.y)
             .rounded(thumbBox.r)
@@ -262,7 +255,7 @@ public struct Switch<State> {
         let m = k.standardSwitchMetrics()
         let (tw, th, thumbSize, inset) = (m.trackWidth, m.trackHeight, m.thumb, m.inset)
         let thumbFill = disabled ? c.stdIcon : c.stdIconInvert
-        var thumb: El<State> = el().key("\(key)-thumb").bg(thumbFill)
+        var thumb: El<State> = el().key("\(key)-thumb").traceKey("thumb").bg(thumbFill)
         if checked {
             let maxStretch = max(0.0, tw - 2.0 * inset - thumbSize)
             let stretch: Float = (visualState == .pressed) ? min(4.0, maxStretch) : 0.0
@@ -301,7 +294,7 @@ public struct Checkbox<State> {
     private var descriptionText: String?
     private var customIcon: SVGIcon?
     private var visualState: ControlVisualState = .rest
-    private var onPress: ((inout State, inout Tx) -> Void)?
+    private var acts = Acts<State>()
 
     public init(checked: Bool) {
         self.checked = checked
@@ -320,31 +313,36 @@ public struct Checkbox<State> {
     }
     public func onToggle(_ f: @escaping (inout State) -> Void) -> Self {
         var c = self
-        c.onPress = { st, _ in f(&st) }
+        c.acts.press(f)
         return c
     }
     public func onToggleTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
         var c = self
-        c.onPress = f
+        c.acts.pressTx(f)
         return c
     }
 
     public func build(_ k: Kit, key: String = "checkbox") -> El<State> {
         let c = k.c
         let on = checked || isIndeterminate
-        let custom = on && k.metrics.checkbox != nil
         let checkedColors = k.checkboxColors()
+        let uncheckedFill = checkedColors.uncheckedFill ?? .transparent
+        let uncheckedBorder = checkedColors.uncheckedBorder ?? c.borderWeak
+        let customChecked = on && k.metrics.checkbox != nil
+        let customUnchecked = !on && (checkedColors.uncheckedFill != nil || checkedColors.uncheckedBorder != nil)
         let (fill, border, ink): (Color, Color, Color) = switch visualState {
         case .disabled:
             (c.surfaceDisabled, c.borderDisabled, c.stdIcon)
-        case .hover where custom:
+        case .hover where customChecked:
             (kitOver(c.hover, checkedColors.fill), checkedColors.border, checkedColors.mark)
+        case .hover where customUnchecked:
+            (kitOver(c.hover, uncheckedFill), uncheckedBorder, c.stdIcon)
         case .hover:
             (c.surfaceHover, c.borderHover, c.stdIcon)
         default:
             on
                 ? (checkedColors.fill, checkedColors.border, checkedColors.mark)
-                : (.transparent, c.borderWeak, c.stdIcon)
+                : (uncheckedFill, uncheckedBorder, c.stdIcon)
         }
         let glyphEl: El<State> = if let customIcon {
             Rune.icon(customIcon, size: 14)
@@ -354,43 +352,34 @@ public struct Checkbox<State> {
             Rune.icon(k.glyph.check, size: 10)
         }
         var control: El<State> = el()
-            .key("\(key)-control")
-            .size(16, 16)
+            .key("\(key)-control").traceKey("control")
+            .size(checkedColors.size, checkedColors.size)
             .center()
-            .rounded(k.radius.sm)
+            .rounded(checkedColors.radius)
             .bg(fill)
-            .border(1.0, border)
             .animate(k.motion.control)
-            .child(glyphEl.key("\(key)-mark").color(ink).opacity(on ? 1.0 : 0.0))
+            .child(glyphEl.key("\(key)-mark").traceKey("mark").color(ink).opacity(on ? 1.0 : 0.0))
+        if checkedColors.borderWidth > 0 { control = control.border(checkedColors.borderWidth, border) }
         if visualState == .rest {
-            control = k.applyHoverMotion(control.hover(custom ? c.hover : c.surfaceHover))
+            control = k.applyHoverMotion(control.hover(customChecked || customUnchecked ? c.hover : c.surfaceHover))
         }
 
         let disabled = visualState == .disabled
         var root: El<State> = row()
             .key(key)
-            .role(.checkbox)
             .gap(12)
             .itemsCenter()
-            .child(k.focusRingState(control, 2.0, 2.0, visualState == .focus).a11yHidden())
-            .focusable(!disabled)
-            .disabled(disabled)
-        root = isIndeterminate ? root.checkedMixed() : root.checked(checked)
-
-        if let descriptionText {
-            root = root.description(descriptionText)
-        }
+            .child(k.controlFocusRing(control, forced: visualState == .focus).a11yHidden())
         if let labelText {
-            root = root.label(labelText)
-            var content: El<State> = col().key("\(key)-content").shrink(1).a11yHidden()
+            var content: El<State> = col().key("\(key)-content").traceKey("content").shrink(1).a11yHidden()
             if !hidesLabel {
-                content = content.child(text(labelText).key("\(key)-label").font(k.ty.textSmall.lh(24)).color(c.stdText))
+                content = content.child(text(labelText).key("\(key)-label").traceKey("label").font(k.ty.textSmall.lh(k.textSize(24))).color(c.stdText))
             }
             if let descriptionText {
                 content = content.child(
                     text(descriptionText)
-                        .key("\(key)-description")
-                        .font(k.ty.textXsmall.lh(15.6))
+                        .key("\(key)-description").traceKey("description")
+                        .font(k.ty.textXsmall.lh(k.textSize(15.6)))
                         .color(c.stdText)
                         .wrapText()
                 )
@@ -399,10 +388,11 @@ public struct Checkbox<State> {
                 root = root.child(content)
             }
         }
-        if !disabled, let onPress {
-            root = root.onClick(onPress)
-        }
-        return root
+        var toggle = Headless.Checkbox(checked, root)
+            .indeterminate(isIndeterminate).disabled(disabled).withActs(acts)
+        if let labelText { toggle = toggle.label(labelText) }
+        if let descriptionText { toggle = toggle.description(descriptionText) }
+        return toggle.build()
     }
 }
 
@@ -422,7 +412,7 @@ public struct RadioItem<State> {
     public var visualState: ControlVisualState = .rest
     public var isInvalid: Bool = false
     public var surfaceValue: RadioSurface = .base
-    private var onPress: ((inout State, inout Tx) -> Void)?
+    private var acts = Acts<State>()
 
     public init(label: String, checked: Bool) {
         self.labelText = label
@@ -439,98 +429,95 @@ public struct RadioItem<State> {
     }
     public func onSelect(_ f: @escaping (inout State) -> Void) -> Self {
         var c = self
-        c.onPress = { st, _ in f(&st) }
+        c.acts.press(f)
         return c
     }
     public func onSelectTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
         var c = self
-        c.onPress = f
+        c.acts.pressTx(f)
         return c
     }
 
     public func build(_ k: Kit, key: String = "radio-item") -> El<State> {
+        asChoice(k, key: key).build()
+    }
+
+    fileprivate func asChoice(_ k: Kit, key: String) -> Headless.RadioItem<State> {
         let c = k.c
         let disabled = visualState == .disabled
         let hover = visualState == .hover
-        // Only a selected control has the top light; an unselected one is flat on its surface
-        // (or danger background when invalid, with a ring in danger foreground; radio.css).
+        let look = k.radioLook()
+        let checkedFill = look.checkedFill ?? c.bgAccent
         let (base, sheen): (Color, Color) = if checked {
-            (c.bgAccent, k.lightOn(0.2, backdrop: c.bgAccent))
+            (checkedFill, k.lightOn(0.2, backdrop: checkedFill))
         } else if isInvalid {
             (c.danger.bg, k.light(0.0))
         } else {
-            ((surfaceValue == .layer1) ? c.layer01 : c.bgBase, k.light(0.0))
+            (look.uncheckedFill ?? (surfaceValue == .layer1 ? c.layer01 : c.bgBase), k.light(0.0))
         }
-        let overlay = checked ? k.on(c.contrastHover, backdrop: c.bgAccent) : c.hover
-        let ring = (isInvalid && !checked) ? c.danger.fg : c.borderStrong
-        var control: El<State> = k.hoverSurface(
-            el()
-                .key("\(key)-control")
-                .size(16, 16)
-                .absolute(x: 0, y: 2)
-                .rounded(8)
-                .linearGradient(top: sheen, bottom: k.light(0.0))
-                .shadows([Shadow(x: 0, y: 0, blur: 0, spread: 0.5, color: ring, inset: true)])
-                .animate(k.motion.control),
-            base: base,
-            hover: overlay,
-            forcedHover: hover,
-            liveHover: visualState == .rest && !checked
+        let overlay = checked ? k.on(c.contrastHover, backdrop: checkedFill) : c.hover
+        let ring = if isInvalid && !checked {
+            c.danger.fg
+        } else if checked {
+            look.checkedBorder ?? c.borderStrong
+        } else {
+            look.uncheckedBorder ?? c.borderStrong
+        }
+        let stackHeight = max(k.textSize(20), look.size)
+        let top = max(0, (20 - look.size) / 2)
+        var raw: El<State> = el().key("\(key)-control").traceKey("control").size(look.size, look.size)
+            .absolute(x: 0, y: top).rounded(look.size / 2)
+        if look.sheen { raw = raw.linearGradient(top: sheen, bottom: k.light(0)) }
+        if look.borderWidth > 0 {
+            raw = raw.shadows([Shadow(x: 0, y: 0, blur: 0, spread: look.borderWidth, color: ring, inset: true)])
+        }
+        var control = k.hoverSurface(
+            raw.animate(k.motion.control), base: base, hover: overlay,
+            forcedHover: hover, liveHover: visualState == .rest && !checked
         )
-        control = k.focusRingState(control, 2.0, 2.0, visualState == .focus)
+        control = k.controlFocusRing(control, forced: visualState == .focus)
         if checked {
-            let dot = c.knobOn
-            let dotShadows = [Shadow(x: 0, y: 0, blur: 0, spread: 0.5, color: c.iconContrast, inset: true)]
-                + k.shadowLayers(k.elevation.elements)
-            control = control.child(
-                el()
-                    .key("\(key)-dot")
-                    .size(6, 6)
-                    .absolute(x: 5, y: 5)
-                    .rounded(3)
-                    .bg(dot)
+            let dot = look.dotFill ?? c.knobOn
+            let inset = (look.size - look.dotSize) / 2
+            var indicator: El<State> = el().key("\(key)-dot").traceKey("dot")
+                .size(look.dotSize, look.dotSize).absolute(x: inset, y: inset).rounded(look.dotSize / 2).bg(dot)
+            if look.dotDepth {
+                let rim = Shadow(x: 0, y: 0, blur: 0, spread: 0.5, color: c.iconContrast, inset: true)
+                indicator = indicator
                     .linearGradient(top: k.on(c.depthTop, backdrop: dot), bottom: k.on(c.depthBottom, backdrop: dot))
-                    .shadows(dotShadows)
-            )
+                    .shadows([rim] + k.shadowLayers(k.elevation.elements))
+            }
+            control = control.child(indicator)
         }
         control = k.disabledDim(control, disabled)
 
         let labelColor = disabled ? c.textMuted : c.textBase
         var words: El<State> = col()
-            .key("\(key)-text")
+            .key("\(key)-text").traceKey("text")
             .gap(6)
             .shrink(1)
-            .child(text(labelText).key("\(key)-label").font(k.ty.ui.lh(20)).color(labelColor))
+            .child(text(labelText).key("\(key)-label").traceKey("label").font(k.ty.ui.lh(k.textSize(20))).color(labelColor))
         if let descriptionText {
             let descColor = disabled ? c.textFaint : c.textMuted
             words = words.child(
                 text(descriptionText)
-                    .key("\(key)-description")
-                    .font(k.ty.small.lh(11))
+                    .key("\(key)-description").traceKey("description")
+                    .font(k.ty.small.lh(k.textSize(11)))
                     .color(descColor)
                     .wrapText()
             )
         }
 
-        var root: El<State> = row()
+        let visual: El<State> = row()
             .key(key)
-            .role(.radio)
-            .label(labelText)
-            .checked(checked)
-            .focusSelected(checked)
             .gap(8)
             .itemsStart()
-            .child(el().key("\(key)-stack").size(16, 20).child(control).a11yHidden())
+            .child(el().key("\(key)-stack").traceKey("stack").size(look.size, stackHeight).child(control).a11yHidden())
             .child(words.a11yHidden())
-            .focusable(!disabled)
-            .disabled(disabled)
-        if let descriptionText {
-            root = root.description(descriptionText)
-        }
-        if !disabled, let onPress {
-            root = root.onClick(onPress)
-        }
-        return root
+        var item = Headless.RadioItem<State>(key, labelText).checked(checked)
+            .disabled(disabled).visual(visual).withActs(acts)
+        if let descriptionText { item = item.description(descriptionText) }
+        return item
     }
 }
 
@@ -557,35 +544,31 @@ public struct RadioGroup<State> {
         let c = k.c
         var root: El<State> = col()
             .key(key)
-            .role(.radiogroup)
-            .focusGroup(true)
             .gap(8)
-            .disabled(isDisabled)
         if let labelText {
-            root = root
-                .label(labelText)
-                .child(text(labelText).key("\(key)-label").font(k.ty.small.lh(11)).color(c.textFaint).a11yHidden())
+            root = root.child(text(labelText).key("\(key)-label").traceKey("label").font(k.ty.small.lh(k.textSize(11))).color(c.textFaint).a11yHidden())
         }
         if let descriptionText {
-            root = root
-                .description(descriptionText)
-                .child(
-                    text(descriptionText)
-                        .key("\(key)-description")
-                        .font(k.ty.small.lh(13.2))
-                        .color(c.textFaint)
-                        .wrapText()
-                        .a11yHidden()
-                )
+            root = root.child(
+                text(descriptionText)
+                    .key("\(key)-description").traceKey("description")
+                    .font(k.ty.small.lh(k.textSize(13.2)))
+                    .color(c.textFaint)
+                    .wrapText()
+                    .a11yHidden()
+            )
         }
-        var itemsCol: El<State> = col().key("\(key)-items").gap(12)
-        for (idx, var item) in radioItems.enumerated() {
-            if isDisabled { item = item.disabled(true) }
+        let items = radioItems.enumerated().map { index, value in
+            var item = isDisabled ? value.disabled(true) : value
             item.isInvalid = isInvalid
             item.surfaceValue = surfaceValue
-            itemsCol = itemsCol.child(item.build(k, key: "\(key)-item\(idx)").positionInSet(idx + 1, size: radioItems.count))
+            return item.asChoice(k, key: "\(key)-item\(index)")
         }
-        return root.child(itemsCol)
+        var group = Headless.RadioGroup<State>(key).disabled(isDisabled)
+            .container(root).itemsContainer(col().key("\(key)-items").traceKey("items").gap(12)).items(items)
+        if let labelText { group = group.label(labelText) }
+        if let descriptionText { group = group.description(descriptionText) }
+        return group.build()
     }
 }
 
@@ -593,6 +576,7 @@ public struct RadioGroup<State> {
 public struct SegmentedControl<State> {
     private enum WidthMode: Equatable {
         case points(Float)
+        case segment(Float)
         case fill
         case fit
     }
@@ -608,7 +592,11 @@ public struct SegmentedControl<State> {
 
     private var labels: [String]
     private var selectedIndex: Int?
-    private var widthMode: WidthMode = .points(232)
+    private var widthMode: WidthMode?
+    private var explicitHeight: Float?
+    private var glyphSize: Float?
+    private var iconsOnly = false
+    private var scrollOverride: Bool?
     private var states: [ControlVisualState] = []
     private var extras: [SegmentExtras] = []
     private var isTabs: Bool = false
@@ -618,6 +606,42 @@ public struct SegmentedControl<State> {
     public init(labels: [String], selected: Int?) {
         self.labels = labels
         self.selectedIndex = selected
+    }
+
+    /// Uses the labels as accessible names and default help for the icon buttons.
+    public static func iconsOnly(_ items: [(String, SVGIcon)], selected: Int?) -> Self {
+        Self(labels: items.map { $0.0 }, selected: selected).icons(items.map { $0.1 }).iconOnly()
+    }
+
+    public func iconOnly(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.iconsOnly = enabled
+        return copy
+    }
+
+    private static func dimension(_ value: Float) -> Float { value.isFinite ? max(1, value) : 1 }
+
+    /// Fixes each segment's width and the total control height.
+    public func segmentSize(_ width: Float, _ height: Float) -> Self {
+        var copy = self
+        copy.widthMode = .segment(Self.dimension(width))
+        copy.explicitHeight = Self.dimension(height)
+        return copy
+    }
+
+    public func segmentSize(width: Float, height: Float) -> Self { segmentSize(width, height) }
+
+    public func iconSize(_ points: Float) -> Self {
+        var copy = self
+        copy.glyphSize = Self.dimension(points)
+        return copy
+    }
+
+    /// Fit-to-content tab strips scroll by default.
+    public func scrolls(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.scrollOverride = enabled
+        return copy
     }
 
     private mutating func ensureExtras(_ index: Int) -> Bool {
@@ -705,18 +729,44 @@ public struct SegmentedControl<State> {
     }
 
     private static func labelFont(_ k: Kit) -> TextStyle {
-        k.ty.ui.lh(13)
+        k.ty.ui.lh(k.textSize(13))
+    }
+
+    private func hasIcon(_ index: Int) -> Bool { index < extras.count && extras[index].icon != nil }
+
+    private var allIcons: Bool { labels.indices.allSatisfy { labels[$0].isEmpty || hasIcon($0) } }
+
+    private func inset(_ k: Kit) -> Float {
+        let metrics = k.segmentedMetrics()
+        return min(metrics.inset, (explicitHeight ?? metrics.height) / 2)
+    }
+
+    private func resolvedWidth(_ k: Kit) -> WidthMode {
+        if let widthMode { return widthMode }
+        let metrics = k.segmentedMetrics()
+        if iconsOnly {
+            if !allIcons || extras.contains(where: { $0.trailing != nil }) { return .fit }
+            return .segment(max(0, (explicitHeight ?? metrics.height) - 2 * inset(k)))
+        }
+        let scaled = k.textSize(232)
+        guard scaled > 232, let widths = needs(k) else { return .points(scaled) }
+        let n = Float(max(1, labels.count))
+        let fit = (widths.max() ?? 0) * n + 2 * inset(k) + metrics.gap * (n - 1)
+        return .points(min(scaled, max(232, fit)))
     }
 
     /// Whether every label reads whole at this width, in equal or label-sized segments
     /// (`SegmentedControl::labels_fit`); when not, labels truncate with an ellipsis. Always true
     /// for `.fit`, for `.fill` (`width(nil)`), and when any segment has a trailing element.
     public func labelsFit(_ k: Kit) -> Bool {
-        switch widthMode {
+        if iconsOnly && allIcons { return true }
+        switch resolvedWidth(k) {
+        case .segment(let w):
+            return needs(k)?.allSatisfy { $0 <= w + 0.01 } ?? true
         case .points(let w):
             guard let need = needs(k) else { return true }
             let avail = room(k, width: w)
-            if k.segmentsFitLabels {
+            if k.segmentsFitLabels && !iconsOnly {
                 return need.reduce(0.0, +) <= avail + 0.01
             } else {
                 let share = avail / Float(max(1, labels.count))
@@ -730,7 +780,7 @@ public struct SegmentedControl<State> {
     /// The room a width in points leaves the segments, inside the groove and between the gaps.
     private func room(_ k: Kit, width w: Float) -> Float {
         let m = k.segmentedMetrics()
-        return max(0.0, w - 2.0 * m.inset - m.gap * Float(max(1, labels.count) - 1))
+        return max(0.0, w - 2.0 * inset(k) - m.gap * Float(max(1, labels.count) - 1))
     }
 
     /// The width each segment needs for its icon and label, or `nil` when one has a trailing element.
@@ -740,17 +790,19 @@ public struct SegmentedControl<State> {
         }
         let m = k.segmentedMetrics()
         let font = Self.labelFont(k)
+        let iconSize = glyphSize ?? k.textSize(14)
         return labels.enumerated().map { i, l in
-            let glyph = i < extras.count && extras[i].icon != nil
+            let glyph = hasIcon(i)
+            if iconsOnly && glyph { return iconSize }
             let labelW: Float = l.isEmpty ? 0.0 : TextMeasure.measure(l, style: font).x
-            return 2.0 * m.paddingX + (glyph ? 14.0 : 0.0) + (glyph && !l.isEmpty ? 6.0 : 0.0) + labelW
+            return 2.0 * m.paddingX + (glyph ? iconSize : 0.0) + (glyph && !l.isEmpty ? 6.0 : 0.0) + labelW
         }
     }
 
     /// Label-sized segments for a width in points, when `k.segmentsFitLabels` is on, an equal share
     /// would cut a label, and the labels together still fit; `nil` for equal segments.
     private func sized(_ k: Kit, width w: Float) -> [Float]? {
-        guard k.segmentsFitLabels else { return nil }
+        guard k.segmentsFitLabels && !iconsOnly else { return nil }
         let avail = room(k, width: w)
         let n = Float(max(1, labels.count))
         guard let need = needs(k) else { return nil }
@@ -763,41 +815,54 @@ public struct SegmentedControl<State> {
     }
 
     public func build(_ k: Kit, key: String = "segmented") -> El<State> {
+        let radius = k.segmentedMetrics().radius
+        var body = control(k, key: key)
+        if scrollOverride ?? (isTabs && widthMode == .fit) {
+            let viewport: El<State> = row().scrollX().clipRounded(radius).child(body)
+            body = ScrollOverflow("\(key)-scroll", viewport).fill(k.c.layer01).build(k)
+                .shrink(1).minW(0).clipRounded(radius)
+        }
+        return body.rounded(radius).bg(k.c.layer01)
+            .shadows([Shadow(x: 0, y: 0, blur: 0, spread: 0.5, color: k.c.borderBase)])
+    }
+
+    private func control(_ k: Kit, key: String) -> El<State> {
+        let widthMode = resolvedWidth(k)
+        let iconSize = glyphSize ?? k.textSize(14)
         let sized: [Float]? = if case .points(let w) = widthMode { self.sized(k, width: w) } else { nil }
         let c = k.c
         let m = k.segmentedMetrics()
-        let (height, radius, paddingX) = (m.height, m.radius, m.paddingX)
-        let (inset, gap) = (m.inset, m.gap)
+        let (height, paddingX) = (explicitHeight ?? m.height, m.paddingX)
+        let (inset, gap) = (self.inset(k), m.gap)
         let innerH = height - 2.0 * inset
-        let innerR = max(0.0, radius - inset)
+        let innerR = max(0.0, m.radius - inset)
         let n = max(1, labels.count)
         let font = Self.labelFont(k)
         var root: El<State> = row()
             .key(key)
-            .role(isTabs ? .tabList : .radiogroup)
-            .focusGroup(true)
             .h(height)
             .itemsCenter()
-            .rounded(radius)
-            .bg(c.layer01)
             .p(inset)
             .gap(gap)
-            .shadows([Shadow(x: 0, y: 0, blur: 0, spread: 0.5, color: c.borderBase)])
 
-        if isTabs {
-            root = root.orientation(.horizontal)
-        }
-        if let labelText {
-            root = root.label(labelText)
-        }
+        let grid: Bool
         switch widthMode {
-        case .points(let w): root = root.w(w)
-        case .fill: root = root.wFull()
-        case .fit: root = root.equalColumns(n)
+        case .points(let w):
+            grid = iconsOnly
+            root = root.w(w)
+        case .segment(let w):
+            grid = true
+            root = root.w(Float(labels.count) * w + 2 * inset + Float(n - 1) * gap)
+        case .fill:
+            grid = false
+            root = root.wFull()
+        case .fit:
+            grid = true
         }
+        if grid { root = root.equalColumns(n) }
 
         let indicator: El<State> = el()
-            .key("\(key)-indicator")
+            .key("\(key)-indicator").traceKey("indicator")
             .h(innerH)
             .rounded(innerR)
             .bg(c.bgBase)
@@ -805,9 +870,10 @@ public struct SegmentedControl<State> {
             .animateLayout(k.motion.control)
             .a11yHidden()
 
-        if let sel = selectedIndex {
-            switch widthMode {
-            case .points(let w):
+        if let sel = selectedIndex, sel >= 0 {
+            if grid && sel < labels.count {
+                root = root.child(indicator.gridCell(column: sel))
+            } else if case .points(let w) = widthMode, !grid {
                 let (x, seg): (Float, Float)
                 if let ws = sized, sel >= 0, sel < ws.count {
                     let prefix = ws[..<sel].reduce(0.0, +)
@@ -819,13 +885,11 @@ public struct SegmentedControl<State> {
                     seg = s
                 }
                 root = root.child(indicator.w(seg).absolute(x: x, y: inset))
-            case .fit:
-                root = root.child(indicator.gridCell(column: sel))
-            case .fill:
-                break
             }
         }
 
+        var items: [Headless.SegmentedItem<State>] = []
+        items.reserveCapacity(labels.count)
         for (i, l) in labels.enumerated() {
             let extra = i < extras.count ? extras[i] : SegmentExtras()
             let st = i < states.count ? states[i] : .rest
@@ -834,66 +898,48 @@ public struct SegmentedControl<State> {
             let hovers = (st == .rest && !on && onPickHandler != nil)
             let trimmedLabel = l.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasLabel = !trimmedLabel.isEmpty
+            let hideLabel = iconsOnly && extra.icon != nil
             let helpText = extra.help.flatMap { $0.isEmpty ? nil : $0 }
+            let effectiveHelp = hideLabel && extra.help == nil && hasLabel ? l : helpText
             let shortcutRaw = extra.shortcut.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
             let (tip, formattedShortcut) = composeActionHelp(
-                help: helpText,
+                help: effectiveHelp,
                 label: hasLabel ? l : "",
                 shortcut: shortcutRaw
             )
-            let a11yName: String? = hasLabel ? l : helpText
-
+            let a11yName = hasLabel ? l : helpText ?? ""
+            let pad: Float
+            if hideLabel {
+                pad = widthMode == .fit && extra.trailing != nil ? max(4, (innerH - iconSize) / 2) : 0
+            } else {
+                pad = paddingX
+            }
+            let segmentKey = "\(key)-segment\(i)"
             var seg: El<State> = row()
-                .key("\(key)-segment\(i)")
-                .role(isTabs ? .tab : .radio)
-                .focusable(st != .disabled)
-                .focusSelected(on)
-                .positionInSet(i + 1, size: n)
-                .disabled(st == .disabled)
+                .key(segmentKey).traceKey("segment\(i)")
                 .shrink(1)
                 .h(innerH)
-                .px(paddingX)
+                .px(pad)
                 .gap(6.0)
                 .center()
                 .rounded(innerR)
             if let ws = sized {
                 seg = seg.w(ws[i])
+            } else if case .segment(let w) = widthMode {
+                seg = seg.w(w)
             } else {
+                if widthMode == .fit && hideLabel { seg = seg.minW(innerH) }
                 seg = seg.grow(1)
             }
-            seg = isTabs ? seg.itemSelected(on) : seg.checked(on)
-
-            if let a11yName {
-                seg = seg.label(a11yName)
-            }
-            if let tip {
-                seg = seg.help(tip)
-            }
-            if let explicitDesc = extra.description {
-                seg = seg.description(explicitDesc)
-            } else if let h = helpText {
-                if hasLabel && h.trimmingCharacters(in: .whitespacesAndNewlines) != trimmedLabel {
-                    seg = seg.description(h)
-                } else {
-                    seg = seg.description("")
-                }
-            } else if !formattedShortcut.isEmpty {
-                seg = seg.description("")
-            }
-            if !formattedShortcut.isEmpty {
-                seg = seg.shortcutHint(formattedShortcut)
-            }
-            if let ctrl = extra.controls, !ctrl.isEmpty {
-                seg = seg.controls(ctrl)
-            }
+            if let tip { seg = seg.help(tip) }
             if let svg = extra.icon {
-                var glyph: El<State> = Rune.icon(svg, size: 14.0).key("\(key)-icon\(i)").color(ink).a11yHidden()
+                var glyph: El<State> = Rune.icon(svg, size: iconSize).key("\(key)-icon\(i)").traceKey("icon").color(ink).a11yHidden()
                 if hovers { glyph = glyph.groupColor(c.textBase) }
                 seg = seg.child(glyph)
             }
-            if !l.isEmpty {
+            if !hideLabel && !l.isEmpty {
                 var labelEl: El<State> = text(l)
-                    .key("\(key)-label\(i)")
+                    .key("\(key)-label\(i)").traceKey("label")
                     .font(font)
                     .color(ink)
                     .ellipsis()
@@ -906,7 +952,7 @@ public struct SegmentedControl<State> {
             }
 
             seg = k.focusRingState(seg, 2.0, -2.0, st == .focus)
-            if widthMode == .fit {
+            if grid {
                 seg = seg.gridCell(column: i)
             }
             if widthMode == .fill && on {
@@ -914,20 +960,31 @@ public struct SegmentedControl<State> {
                     .bg(c.bgBase)
                     .shadows([Shadow(x: 0, y: 0, blur: 0, spread: 0.5, color: c.borderStrong)])
             }
-            switch st {
-            case .disabled: seg = seg.layerOpacity(0.45)
-            case .hover where !on: seg = seg.bg(c.hover)
-            default: break
+            seg = k.disabledDimAlpha(seg, st == .disabled, alpha: 0.45)
+            if st == .hover && !on { seg = seg.bg(c.hover) }
+            if hovers { seg = k.interactive(seg) }
+
+            var item = Headless.SegmentedItem<State>(segmentKey, a11yName)
+                .disabled(st == .disabled).visual(seg)
+            if let description = extra.description {
+                item = item.description(description)
+            } else if let help = effectiveHelp {
+                let differs = help.trimmingCharacters(in: .whitespacesAndNewlines) != trimmedLabel
+                item = item.description(hasLabel && differs ? help : "")
+            } else if !formattedShortcut.isEmpty {
+                item = item.description("")
             }
-            if hovers {
-                seg = k.interactive(seg)
+            if let shortcutRaw { item = item.shortcut(shortcutRaw) }
+            if let controls = extra.controls { item = item.controls(controls) }
+            if let pick = onPickHandler {
+                item = item.onSelectTx { state, tx in pick(&state, i, &tx) }
             }
-            if st != .disabled, let pick = onPickHandler {
-                seg = seg.onClick { state, tx in pick(&state, i, &tx) }
-            }
-            root = root.child(seg)
+            items.append(item)
         }
-        return root
+        var group = Headless.Segmented<State>(key).selectedOpt(selectedIndex).container(root).items(items)
+        if isTabs { group = group.asTabs() }
+        if let labelText { group = group.label(labelText) }
+        return group.build()
     }
 }
 
@@ -941,6 +998,7 @@ public enum ButtonVariant: Sendable, Hashable {
     case warning
     case outline
     case ghostFaint
+    case ghostDanger
     case loading
 
     public static var contrast: Self { .primary }
@@ -981,16 +1039,45 @@ extension Kit {
         omitHelp: Bool = false,
         onClick: ((inout State, inout Tx) -> Void)?
     ) -> El<State> {
+        iconButtonContent(
+            key: key, glyph: .icon(svg), label: labelText, size: size, variant: variant,
+            disabled: disabled, visualState: visualState, expanded: expanded, pressed: pressed,
+            omitHelp: omitHelp, onClick: onClick
+        )
+    }
+
+    func iconButtonContent<State>(
+        key: String, glyph: IconButtonContent<State>, label labelText: String,
+        size: ControlSize, width: Float? = nil, height: Float? = nil, mirror: Bool = false,
+        variant: ButtonVariant, disabled: Bool = false, visualState: ControlVisualState,
+        ariaDisabled: Bool = false, pressOnReturn: Bool = false,
+        expanded: Bool?, pressed: Bool?, omitHelp: Bool, onClick: ((inout State, inout Tx) -> Void)?
+    ) -> El<State> {
         let state: ControlVisualState = disabled ? .disabled : visualState
+        let active = expanded == true || pressed == true
         var skin = buttonSkin(variant == .primary ? .accent : variant)
         if variant == .primary || variant == .accent {
             skin.icon = c.submitIcon
-        } else if variant == .ghostMuted && (state == .pressed || expanded == true || pressed == true) {
+        } else if variant == .danger {
+            skin = buttonSkin(.ghost)
+            skin.fill = c.danger.bg
+            skin.ring = (1, c.danger.border)
+            skin.icon = c.danger.fg
+        } else if variant == .ghostMuted && (state == .pressed || active || (state == .hover && skin.hover.a > 0)) {
             skin.icon = c.iconBase
+        } else if variant == .ghostDanger && (state == .pressed || state == .hover || active) {
+            skin.icon = c.danger.fg
         }
-        if (expanded == true || pressed == true) && variant.isGhost {
-            skin.fill = skin.pressed
+        if active && (variant.isGhost || variant == .outline) {
+            let look = iconButtonLook()
+            skin.fill = look.activeFill ?? skin.pressed
+            if variant == .ghostDanger { skin.hover = c.hover; skin.pressed = c.pressed }
+            if let hover = look.activeHover { skin.hover = hover }
+            if let ink = look.activeInk { skin.icon = ink }
         }
+        let live = state == .rest && !ariaDisabled && !active
+        let danger = live && variant == .ghostDanger
+        let muted = live && variant == .ghostMuted && skin.hover.a > 0 && skin.icon != c.iconBase
 
         let (side, cornerRadius, glyphSize): (Float, Float, Float) = {
             if metrics.iconButton != nil {
@@ -1021,12 +1108,35 @@ extension Kit {
         if let pressed {
             node = node.checked(pressed)
         }
-        node = node
-            .square(side)
-            .center()
-            .rounded(cornerRadius)
-            .child(icon(svg, size: glyphSize).key("icon").color(skin.icon).a11yHidden())
-        return paintButton(node, skin: skin, state: state, variant: variant, onClick: onClick)
+        node = node.size(width.map(kitNonNeg) ?? side, height.map(kitNonNeg) ?? side)
+            .center().rounded(cornerRadius)
+        func directional(_ child: El<State>) -> El<State> {
+            mirror ? child.mirrorInRtl() : child
+        }
+        switch glyph {
+        case let .icon(svg):
+            var child: El<State> = icon(svg, size: glyphSize).key("icon").color(skin.icon).a11yHidden()
+            if danger || muted {
+                let color = danger ? c.danger.fg : c.iconBase
+                node = node.hoverGroupPointer().pressColor(color)
+                child = child.groupColor(color)
+            }
+            node = node.child(directional(child))
+        case let .element(child):
+            node = node.child(directional(child).a11yHidden())
+        case let .tinted(build) where danger && skin.icon != c.danger.fg:
+            func layer(_ key: String, _ color: Color, _ rest: Float, _ hover: Float) -> El<State> {
+                row().key(key).pin(top: 0, right: 0, bottom: 0, left: 0).center()
+                    .groupOpacity(rest, hover).a11yHidden().child(directional(build(color)))
+            }
+            node = node.hoverGroupPointer()
+                .child(layer("glyph-rest", skin.icon, 1, 0))
+                .child(layer("glyph-hover", c.danger.fg, 0, 1))
+        case let .tinted(build):
+            node = node.child(directional(build(skin.icon)).a11yHidden())
+        }
+        return paintButton(node, skin: skin, state: state, variant: variant,
+                           ariaDisabled: ariaDisabled, pressOnReturn: pressOnReturn, onClick: onClick)
     }
 
     /// Animated toggle switch (`Kit::switch`).
@@ -1125,7 +1235,7 @@ extension Kit {
         if let labelText {
             wrapper = wrapper
                 .label(labelText)
-                .child(text(labelText).font(ty.ui).color(c.textBase).a11yHidden())
+                .child(Rune.text(labelText).font(ty.ui).color(c.textBase).a11yHidden())
         }
 
         if disabled {
@@ -1180,7 +1290,7 @@ extension Kit {
                 .itemsCenter()
                 .gap(8)
                 .child(circle.a11yHidden())
-                .child(text(opt.label).font(ty.ui).color(c.textBase).a11yHidden())
+                .child(Rune.text(opt.label).font(ty.ui).color(c.textBase).a11yHidden())
                 .focusable(true)
                 .focusRing(c.borderFocus)
                 .onClick { state, _ in onSelect(&state, opt.id) }
@@ -1238,7 +1348,7 @@ extension Kit {
 
             seg = seg
                 .child(
-                    text(opt.label)
+                    Rune.text(opt.label)
                         .font(isSel ? ty.uiMedium : ty.ui)
                         .color(isSel ? c.textBase : c.textMuted)
                         .noWrap()

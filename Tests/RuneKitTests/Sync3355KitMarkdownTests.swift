@@ -4,8 +4,8 @@ import Testing
 @testable import RuneKit
 
 /// Upstream 21eaf61c6 `tests/markdown/markdown_missing_image.rs`: `Markdown::missing_image`
-/// (`MissingImage::{Glyph, AltText, Hidden}`). swift-rune's Markdown has no picture loader
-/// (`Markdown::images`), so the "ready picture still renders" halves are not portable.
+/// (`MissingImage::{Glyph, AltText, Hidden}`). The matching ready-image cases are
+/// exercised in `MarkdownPictureTests`.
 @Suite("Sync3355 Kit Markdown MissingImage Tests")
 @MainActor
 struct Sync3355KitMarkdownMissingImageTests {
@@ -124,7 +124,7 @@ struct Sync3355KitMarkdownMissingImageTests {
             #expect(glyphChildren(rt, imgG.path).count == 1)
 
             rt.update(at: 0.2) { s, tx in
-                _ = tx.instant()
+                tx.instant()
                 s.mode = .altText
             }
             _ = rt.frame(at: 0.21)
@@ -132,7 +132,7 @@ struct Sync3355KitMarkdownMissingImageTests {
             #expect(glyphChildren(rt, imgA.path).isEmpty, "streaming=\(streaming): Glyph -> AltText must invalidate memo")
 
             rt.update(at: 0.3) { s, tx in
-                _ = tx.instant()
+                tx.instant()
                 s.mode = .hidden
             }
             _ = rt.frame(at: 0.31)

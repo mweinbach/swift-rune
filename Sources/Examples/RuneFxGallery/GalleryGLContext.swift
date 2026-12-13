@@ -158,6 +158,7 @@ final class GalleryGLContext: GalleryRendering {
         for (name, layer) in timingLayers() {
             let graph = fx.prepare(viewport: viewport, layers: [layer], scale: galleryS, hasBackdrop: true)
             var samples: [Double] = []
+            samples.reserveCapacity(12)
             // Match the Metal benchmark's four warm-up and twelve measured batches.
             for batch in 0..<16 {
                 rune_gl_pass_clear(device, scene, 0, 0, 0, 1)
@@ -178,7 +179,8 @@ final class GalleryGLContext: GalleryRendering {
                 if batch >= 4, let elapsed { samples.append(elapsed / Double(timingDraws)) }
             }
             let cost = layer.fx.cost
-            let measured = samples.isEmpty ? "unavailable" : String(format: "%.3f", samples.sorted()[samples.count / 2])
+            samples.sort()
+            let measured = samples.isEmpty ? "unavailable" : String(format: "%.3f", samples[samples.count / 2])
             out += "| \(name) | \(graph.stats.pixels) | \(cost.samples) | \(cost.alu) | \(cost.backdrop ? "yes" : "") | \(measured) |\n"
         }
         return out

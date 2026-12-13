@@ -236,67 +236,12 @@ public enum ParityMapper {
         let unmappedThemes = scan.themes.filter { !mappedThemePaths.contains($0) }
         let unmappedExamples = scan.examples.filter { !mappedExamplePaths.contains($0) }
 
-        var missingSwiftPaths: [String] = []
-        var unmappedFiles: [String] = []
-
-        for crate in map.crates {
-            if let swiftPath = crate.swiftPath {
-                let swiftDir = swiftRoot.appendingPathComponent(swiftPath)
-                if !fm.fileExists(atPath: swiftDir.path) {
-                    missingSwiftPaths.append(swiftPath)
-                }
-            }
-            for swiftFile in crate.swiftOnly ?? [] {
-                let full = swiftRoot.appendingPathComponent(swiftFile)
-                if !fm.fileExists(atPath: full.path) {
-                    missingSwiftPaths.append(swiftFile)
-                }
-            }
-            for mod in crate.moduleMappings ?? [] {
-                for swiftFile in mod.swift {
-                    let full = swiftRoot.appendingPathComponent(swiftFile)
-                    if !fm.fileExists(atPath: full.path) {
-                        missingSwiftPaths.append(swiftFile)
-                    }
-                }
-            }
+        let index = ParityIndex(map)
+        let missingSwiftPaths = index.swiftPaths.filter {
+            !fm.fileExists(atPath: swiftRoot.appendingPathComponent($0).path)
         }
-
-        for theme in map.themes ?? [] {
-            let swiftDir = swiftRoot.appendingPathComponent(theme.swiftPath)
-            if !fm.fileExists(atPath: swiftDir.path) {
-                missingSwiftPaths.append(theme.swiftPath)
-            }
-        }
-
-        for example in map.examples {
-            let swiftDir = swiftRoot.appendingPathComponent(example.swiftPath)
-            if !fm.fileExists(atPath: swiftDir.path) {
-                missingSwiftPaths.append(example.swiftPath)
-            }
-        }
-
-        // Verify every discovered .rs and .wgsl file is covered.
-        let allSourceFiles = (scan.rustFiles + scan.wgslFiles).sorted()
-        for file in allSourceFiles {
-            if let crate = map.crates.first(where: { file.hasPrefix($0.upstreamPath + "/") }) {
-                if let modules = crate.moduleMappings, !modules.isEmpty {
-                    let relToCrate = String(file.dropFirst(crate.upstreamPath.count + 1))
-                    // moduleMappings cover crate library sources under src/ (not tests/, examples/, benches/, build.rs).
-                    guard relToCrate.hasPrefix("src/") else { continue }
-                    let covered = modules.contains { $0.upstream == relToCrate || $0.upstream == file }
-                    if !covered {
-                        unmappedFiles.append(file)
-                    }
-                }
-            } else if map.themes?.contains(where: { file.hasPrefix($0.upstreamPath + "/") }) == true {
-                continue
-            } else if map.examples.contains(where: { file.hasPrefix($0.upstreamPath + "/") }) {
-                continue
-            } else {
-                unmappedFiles.append(file)
-            }
-        }
+        let allSourceFiles = scan.rustFiles + scan.wgslFiles + (scan.supportingFiles ?? [])
+        let unmappedFiles = allSourceFiles.filter { !index.resolve($0).mapped }
 
         let structs = scan.symbols.filter { $0.kind == .struct }.count
         let enums = scan.symbols.filter { $0.kind == .enum }.count
@@ -304,8 +249,8 @@ public enum ParityMapper {
         let fns = scan.symbols.filter { $0.kind == .fn }.count
         let summary = SymbolSummary(structs: structs, enums: enums, traits: traits, functions: fns)
 
-        let uniqueMissing = Array(Set(missingSwiftPaths)).sorted()
-        let uniqueUnmappedFiles = Array(Set(unmappedFiles)).sorted()
+        let uniqueMissing = missingSwiftPaths.sorted()
+        let uniqueUnmappedFiles = unmappedFiles.sorted()
         let passed = unmappedCrates.isEmpty
             && unmappedThemes.isEmpty
             && unmappedExamples.isEmpty
@@ -358,7 +303,7 @@ public enum ParityMapper {
 
         let diffOut = try ProcessRunner.runChecked(
             executable: "git",
-            arguments: ["-C", upstreamRoot.path, "diff", "--name-status", range]
+            arguments: ["-C", upstreamRoot.path, "diff", "--name-status", "-z", range]
         )
 
         var changes: [MappedCommitChange] = []
@@ -366,29 +311,30 @@ public enum ParityMapper {
         var testCmdSet: Set<String> = []
         var unmappedChanges: [String] = []
 
-        for rawLine in diffOut.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { continue }
-            let parts = line.split(separator: "\t", omittingEmptySubsequences: true).map(String.init)
-            guard parts.count >= 2 else { continue }
-            let status = parts[0]
-            // For renames (R100\told\tnew), take the destination path.
-            let filePath = parts.last!
-
-            let mapped = mapUpstreamFile(filePath, using: map)
+        let index = ParityIndex(map)
+        // -z leaves non-ASCII names and embedded tabs/newlines intact. Renames
+        // and copies have a second path, which is the destination to look up.
+        var fields = diffOut.split(separator: "\0").makeIterator()
+        while let statusField = fields.next(), let firstPath = fields.next() {
+            let status = String(statusField)
+            let destination = (status.hasPrefix("R") || status.hasPrefix("C")) ? fields.next() : firstPath
+            guard let destination else { break }
+            let filePath = String(destination)
+            let mapped = index.resolve(filePath)
+            let test = mapped.tests.map(testCommand)
             changes.append(MappedCommitChange(
                 gitStatus: status,
                 upstreamFile: filePath,
-                swiftTarget: mapped.swiftTarget,
-                swiftFiles: mapped.swiftFiles,
-                testCommand: mapped.testCommand,
+                swiftTarget: mapped.target,
+                swiftFiles: mapped.files,
+                testCommand: test,
                 mapped: mapped.mapped
             ))
 
-            if let target = mapped.swiftTarget {
+            if let target = mapped.target {
                 targetSet.insert(target)
             }
-            if let cmd = mapped.testCommand {
+            if let cmd = test {
                 testCmdSet.insert(cmd)
             }
             if !mapped.mapped && isTrackableFile(filePath) {
@@ -412,25 +358,8 @@ public enum ParityMapper {
         _ filePath: String,
         using map: UpstreamMap
     ) -> (swiftTarget: String?, swiftFiles: [String], testCommand: String?, mapped: Bool) {
-        if let crate = map.crates.first(where: { filePath.hasPrefix($0.upstreamPath + "/") }) {
-            let rel = String(filePath.dropFirst(crate.upstreamPath.count + 1))
-            let testCmd = crate.testTarget.map(testCommand)
-            if let mod = crate.moduleMappings?.first(where: { $0.upstream == rel || $0.upstream == filePath }) {
-                return (crate.swiftTarget, mod.swift, testCmd, true)
-            }
-            return (crate.swiftTarget, crate.swiftPath.map { [$0] } ?? [], testCmd, true)
-        }
-
-        if let theme = map.themes?.first(where: { filePath.hasPrefix($0.upstreamPath + "/") }) {
-            let testCmd = theme.testTarget.map(testCommand)
-            return (theme.swiftTarget, [theme.swiftPath], testCmd, true)
-        }
-
-        if let example = map.examples.first(where: { filePath.hasPrefix($0.upstreamPath + "/") }) {
-            return (example.swiftTarget, [example.swiftPath], nil, true)
-        }
-
-        return (nil, [], nil, false)
+        let result = ParityIndex(map).resolve(filePath)
+        return (result.target, result.files, result.tests.map(testCommand), result.mapped)
     }
 
     private static func testCommand(_ target: String) -> String {
@@ -443,8 +372,7 @@ public enum ParityMapper {
 
     private static func isTrackableFile(_ path: String) -> Bool {
         let lower = path.lowercased()
-        return lower.hasSuffix(".rs")
-            || lower.hasSuffix(".wgsl")
+        return RustScanner.isSourceFile(lower)
             || lower.hasPrefix("crates/")
             || lower.hasPrefix("themes/")
             || lower.hasPrefix("examples/")

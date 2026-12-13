@@ -66,7 +66,7 @@ final class CpuBootCapture {
             }
             let scrolled: Any
             if let rect = p.scrolledRect, let (dy, _) = p.scrolled {
-                scrolled = [rect, dy] as [Any]
+                scrolled = [rect, [p.scrollDX, dy]] as [Any]
             } else {
                 scrolled = NSNull()
             }
@@ -77,7 +77,7 @@ final class CpuBootCapture {
                             "rects": p.rects, "span_px": r.spanPx, "shaded_px": r.shadedPx,
                             "glyph_px": r.glyphPx, "dirty_px": dirtyPixels] as [String: Any]
         } catch let reason as NeedsGpu {
-            row["needs_gpu"] = Self.reasonName(reason)
+            row["needs_gpu"] = reason.name
         }
         row["cpu_ns"] = (RuneExecutionContext.uptimeNanoseconds - start) &+ fillNs
         var line = try JSONSerialization.data(withJSONObject: row, options: .sortedKeys)
@@ -111,21 +111,5 @@ final class CpuBootCapture {
         RuneStandardIO.output("rune-cpu-boot \(String(decoding: encoded, as: UTF8.self))\n")
     }
 
-    private static func reasonName(_ reason: NeedsGpu) -> String {
-        switch reason {
-        case .target: return "Target"
-        case .linearBlend: return "LinearBlend"
-        case .nativeSurfaces: return "NativeSurface"
-        case .slugText: return "SlugText"
-        case .compositor: return "Compositor"
-        case .atlasResets: return "AtlasResets"
-        case .effect: return "Effect"
-        case .rotatedLayer: return "TurnedLayer"
-        case .filteredLayer, .layerBlurUnsupported: return "LayerBlur"
-        case .backdropInLayer: return "BackdropBlur"
-        case .outlineGlyph: return "OutlineGlyph"
-        case .unbalancedLayer: return "UnbalancedLayer"
-        case .unknownKind: return "UnknownKind"
-        }
-    }
+
 }

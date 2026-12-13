@@ -56,14 +56,20 @@ internal enum PropTraceName {
         case Int(Props.PRESS.id.rawValue), 0x5052: return "press"
         case Int(Props.BORDER_BOTTOM.id.rawValue): return "border-bottom-color"
         case Int(Props.ICON_TURN.id.rawValue): return "icon-turn"
+        case Int(Props.CONIC_ANGLE.id.rawValue): return "conic-angle"
+        case Int(Props.DASH_PHASE.id.rawValue): return "dash-phase"
         case 64..<80: return raw % 2 == 0 ? "shadow" : "shadow-color"
         case Int(Props.GROUP_REST.id.rawValue): return "group-rest"
         case 80..<96: return "radial-color"
         case Int(Props.PRESS_SCALE.id.rawValue): return "press-scale"
+        case Int(Props.HOVER_SCALE.id.rawValue): return "hover-scale"
+        case Int(Props.GROUP_SCALE.id.rawValue): return "group-scale"
         case Int(Props.PRESS_OX.id.rawValue): return "press-offset-x"
         case Int(Props.PRESS_OY.id.rawValue): return "press-offset-y"
         case 120..<128: return "shadow-color"
         case Int(brightnessProp.id.rawValue): return "brightness"
+        case Int(motionBlurProp.id.rawValue): return "motion-blur"
+        case Int(motionBlurAffineProp.id.rawValue): return "motion-blur-affine"
         default: return "custom"
         }
     }
@@ -73,6 +79,15 @@ internal enum PropTraceName {
         switch target {
         case .opacity: return "opacity"
         case .scale: return "scale"
+        case .rotation: return "rotation"
+        case .rotateY: return "rotate-y"
+        case .rotateX: return "rotate-x"
+        case .motionBlur: return "motion-blur"
+        case .motionBlurAffine: return "motion-blur-affine"
+        case .width: return "live-width"
+        case .height: return "live-height"
+        case .widthFrac: return "width-frac"
+        case .heightFrac: return "height-frac"
         case .blur: return "blur"
         case .offset: return "offset"
         case .trim: return "trim"
@@ -82,6 +97,9 @@ internal enum PropTraceName {
         case .borderColor: return "border-color"
         case .shadowColor: return "shadow-color"
         case .gradientTop, .gradientBottom: return "gradient-color"
+        case .conicAngle: return "conic-angle"
+        case .dashPhase: return "dash-phase"
+        case .iconProgress: return "icon-progress"
         }
     }
 }

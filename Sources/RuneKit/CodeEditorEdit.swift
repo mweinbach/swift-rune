@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitCodeEditor
 import Foundation
 import Rune
 
@@ -369,3 +370,4 @@ private func leadingOutdentBytes(_ line: [UInt8], _ maxSpaces: Int) -> Int {
     }
     return n
 }
+#endif

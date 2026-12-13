@@ -7,6 +7,9 @@
 #include <new>
 #include <stdint.h>
 #include "RuneDragSource.h"
+#include "DragDataObject.hpp"
+
+IDataObject *rune_win_promised_files(IDataObject *, const RuneWinDragProvider &);
 
 namespace {
 
@@ -21,14 +24,14 @@ UINT beginMessage() {
 
 bool setBytes(IDataObject *data, CLIPFORMAT format, const void *bytes, size_t count,
               const void *prefix = nullptr, size_t prefixSize = 0) {
-    if (!format || !bytes || !count || count > SIZE_MAX - prefixSize) return false;
+    if (!format || (!bytes && count) || count > SIZE_MAX - prefixSize) return false;
     HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, prefixSize + count);
     if (!block) return false;
     auto output = static_cast<uint8_t *>(GlobalLock(block));
-    if (!output) { GlobalFree(block); return false; }
+    if (!output && (prefixSize || count)) { GlobalFree(block); return false; }
     if (prefixSize) memcpy(output, prefix, prefixSize);
-    memcpy(output + prefixSize, bytes, count);
-    GlobalUnlock(block);
+    if (count) memcpy(output + prefixSize, bytes, count);
+    if (output) GlobalUnlock(block);
     FORMATETC fmt = {format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
     STGMEDIUM storage = {};
     storage.tymed = TYMED_HGLOBAL;
@@ -87,7 +90,8 @@ IDataObject *makeData(const RuneWinDragPayload &p) {
     IDataObject *data = shellFiles(paths, fileCount);
     FORMATETC fileFormat = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
     bool shellHasPaths = data && data->QueryGetData(&fileFormat) == S_OK;
-    if (!data && FAILED(SHCreateDataObject(nullptr, 0, nullptr, nullptr, IID_PPV_ARGS(&data)))) return nullptr;
+    if (!data) data = rune_drag::emptySource();
+    if (!data) return nullptr;
     bool ok = true;
     if (fileCount && !shellHasPaths) {
         DROPFILES header = {};
@@ -99,7 +103,13 @@ IDataObject *makeData(const RuneWinDragPayload &p) {
     if (ok && text) ok = setBytes(data, CF_UNICODETEXT, text, (wcslen(text) + 1) * sizeof(wchar_t));
     if (ok && p.png_size)
         ok = setBytes(data, static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"PNG")), p.png, p.png_size);
-    if (ok && (text || p.png_size)) return data;
+    bool custom = ok && p.provider.context && p.provider.custom && p.provider.custom(p.provider.context, data);
+    if (ok && p.provider.count) {
+        IDataObject *wrapped = rune_win_promised_files(data, p.provider);
+        data->Release();
+        return wrapped;
+    }
+    if (ok && (text || p.png_size || custom || fileCount)) return data;
     data->Release();
     return nullptr;
 }
@@ -107,6 +117,11 @@ IDataObject *makeData(const RuneWinDragPayload &p) {
 void installPicture(IDataObject *data, const RuneWinDragPayload &p) {
     IDragSourceHelper *helper = nullptr;
     if (FAILED(CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&helper)))) return;
+    IDragSourceHelper2 *descriptions = nullptr;
+    if (SUCCEEDED(helper->QueryInterface(IID_PPV_ARGS(&descriptions)))) {
+        descriptions->SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT);
+        descriptions->Release();
+    }
     if (p.rgba && p.width > 0 && p.height > 0 &&
         static_cast<uint64_t>(p.width) * p.height <= p.rgba_size / 4) {
         BITMAPINFO info = {};
@@ -148,6 +163,8 @@ struct Session final : IDropSource {
     LONG references = 1;
     bool active = false;
     bool cancelled = false;
+    bool released = false;
+    bool escaped = false;
 
     Session(HWND hwnd, IDataObject *object, const RuneWinDragPayload &p, RuneWinDragDone fn, void *ctx)
         : window(hwnd), data(object), operations(p.operations & 7), withinApp(p.within_app != 0), done(fn), context(ctx) {}
@@ -167,8 +184,10 @@ struct Session final : IDropSource {
         return left;
     }
     HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
-        if (escape || cancelled) return DRAGDROP_S_CANCEL;
-        return (keys & MK_LBUTTON) ? S_OK : DRAGDROP_S_DROP;
+        if (cancelled) return DRAGDROP_S_CANCEL;
+        if (escape) { escaped = true; return DRAGDROP_S_CANCEL; }
+        if (!(keys & MK_LBUTTON)) { released = true; return DRAGDROP_S_DROP; }
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
     void complete(DWORD effect) {
@@ -194,6 +213,10 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR i
             effect = (hr == DRAGDROP_S_DROP && !session->cancelled) ? effect & session->operations : DROPEFFECT_NONE;
             if (effect & DROPEFFECT_COPY) effect = DROPEFFECT_COPY;
             else if (effect & DROPEFFECT_MOVE) effect = DROPEFFECT_MOVE;
+            else if (!session->cancelled && !effect) {
+                if (hr == DRAGDROP_S_CANCEL && session->escaped) effect = 0x200;
+                else if (hr == DRAGDROP_S_DROP || (hr == DRAGDROP_S_CANCEL && session->released)) effect = 0x100;
+            }
             muteLocalDrops = false;
             inDrag = false;
         }
@@ -210,6 +233,40 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR i
 }
 
 } // namespace
+
+extern "C" int32_t rune_win_drag_offer_custom(void *object, const uint16_t *type,
+                                               const uint8_t *bytes, size_t length) {
+    if (!object || !type || !*type || (length && !bytes)) return 0;
+    const auto *mime = reinterpret_cast<const wchar_t *>(type);
+    if (wcslen(mime) > 255) return 0;
+    // The source may exhaust its custom name allowance during a long app
+    // session. Link, HTML, RTF and PNG are fixed native formats and remain
+    // available independently, including when supplied through DragItem.data.
+    if (!_wcsicmp(mime, L"UniformResourceLocatorW") || !_wcsicmp(mime, L"UniformResourceLocator") ||
+        !_wcsicmp(mime, L"HTML Format") || !_wcsicmp(mime, L"Rich Text Format") || !_wcsicmp(mime, L"PNG")) {
+        auto format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(mime));
+        return format && setBytes(static_cast<IDataObject *>(object), format, bytes, length);
+    }
+    // Registered formats are process-global. Bound registrations, coalescing
+    // Windows' case-insensitive aliases across every source HWND.
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static struct { wchar_t name[256]; CLIPFORMAT format; } formats[256];
+    static size_t count = 0;
+    CLIPFORMAT format = 0;
+    AcquireSRWLockExclusive(&lock);
+    for (size_t i = 0; i < count; ++i) {
+        if (!_wcsicmp(formats[i].name, mime)) { format = formats[i].format; break; }
+    }
+    if (!format && count < 256) {
+        format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(mime));
+        if (format) {
+            lstrcpynW(formats[count].name, mime, 256);
+            formats[count++].format = format;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return format && setBytes(static_cast<IDataObject *>(object), format, bytes, length);
+}
 
 extern "C" int rune_win_drag_mutes_local_targets(void) { return muteLocalDrops; }
 

@@ -139,10 +139,11 @@ public func parseLaunchFloorMemoryPolicy(_ raw: String) -> GpuMemoryPolicy? {
     }
 }
 
-/// Parses `LAUNCH_FLOOR_CPU_FIRST`: `auto`, `only`, or `off` (`0`) (`parse_cpu_first`).
+/// Parses `LAUNCH_FLOOR_CPU_FIRST`: `auto`, `gpu`, `only`, or `off` (`0`) (`parse_cpu_first`).
 public func parseLaunchFloorCpuFirst(_ raw: String) -> CpuFirst? {
     switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
     case "auto": return .auto
+    case "gpu", "prefer-gpu": return .gpu
     case "only": return .only
     case "off", "0": return .off
     default: return nil

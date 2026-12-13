@@ -164,6 +164,32 @@ public struct WheelEase: Sendable, Equatable {
         }
     }
 
+    /// Preview and regular paint advance from the same precise offset. At
+    /// fractional display scales the Float projection of an applied pixel
+    /// can be a few ulps away, which must not retarget an easing curve.
+    mutating func sampledOffset(from offset: Double, limit: Double, scale: Double,
+                               followsBottom: Bool = false, dt: Double, catchUp: Bool) -> Double {
+        follow(offset: offset)
+        if target > limit || (followsBottom && limit > target) {
+            _ = retarget(to: limit, scale: scale)
+            aimedAtEnd(followsBottom)
+        }
+        advance(dt: dt, catchUp: catchUp)
+        // Keep the Double curve continuous while moving. RigidGlide applies
+        // the presentation shift, so quantize the offset only at rest.
+        let raw = min(max(0, value), limit)
+        let next: Double
+        if followsBottom && (limit - raw) * scale <= 1.0 / 64.0 {
+            next = limit
+        } else if isDone {
+            next = Self.onGridOrEnd(raw, max: limit, scale: scale)
+        } else {
+            next = raw
+        }
+        applied(next)
+        return next
+    }
+
     /// Records the offset this curve just applied to the viewport.
     public mutating func applied(_ offset: Double) {
         appliedOffset = offset
@@ -398,28 +424,28 @@ extension Runtime {
         !wheelCurvesY.isEmpty || !wheelCurvesX.isEmpty
     }
 
-    /// `scroll_input_begins` after a notch entered (or retargeted) its ease on viewport `path`.
+    /// A wheel carries content beneath a stationary pointer. Keep entries
+    /// deferred until the last hand-scroll sample has settled. Explicit
+    /// hand-driven app glides retain their separate release behavior.
     internal func wheelEaseBegan(path: String, at now: Double) {
-        releaseHoverHold()
-        dismissHelp(at: now)
+        scrollRequestsState.stepCancel()
+        dismissHelpOnScroll(at: now)
         if let scrollIdx = nodeByPath[path] {
             cancelPressedOnScrollIfNeeded(scrollNodeIndex: scrollIdx, at: now)
         }
     }
 
-    internal func wheelTargetY(for path: String) -> Float {
-        if let curve = wheelCurvesY[path] {
-            return Float(curve.target)
-        }
-        return scrollOffsets[path]?.y ?? 0
+    internal func wheelTargetY64(for path: String) -> Double {
+        wheelCurvesY[path]?.target ?? preciseScrollOffset(path: path).y
     }
 
-    internal func wheelTargetX(for path: String) -> Float {
-        if let curve = wheelCurvesX[path] {
-            return Float(curve.target)
-        }
-        return scrollOffsets[path]?.x ?? 0
+    internal func wheelTargetX64(for path: String) -> Double {
+        wheelCurvesX[path]?.target ?? preciseScrollOffset(path: path).x
     }
+
+    internal func wheelTargetY(for path: String) -> Float { Float(wheelTargetY64(for: path)) }
+
+    internal func wheelTargetX(for path: String) -> Float { Float(wheelTargetX64(for: path)) }
 
     internal func cancelWheelGlides(for path: String, vertical: Bool = true, horizontal: Bool = true) {
         if vertical { wheelCurvesY.removeValue(forKey: path) }
@@ -428,20 +454,14 @@ extension Runtime {
 
     internal func landAllWheelCurves() {
         for (path, curve) in wheelCurvesY {
-            let maxExt = scrollMaxExtents[path] ?? .zero
-            let cur = scrollOffsets[path] ?? .zero
-            let nextY = Float(min(max(0.0, curve.target), Double(maxExt.y)))
-            let next = Vec2(cur.x, nextY)
-            scrollOffsets[path] = next
-            scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: next)
+            var next = preciseScrollOffset(path: path)
+            next.y = min(max(0, curve.target), preciseScrollMax(path: path).y)
+            storePreciseScrollOffset(next, path: path)
         }
         for (path, curve) in wheelCurvesX {
-            let maxExt = scrollMaxExtents[path] ?? .zero
-            let cur = scrollOffsets[path] ?? .zero
-            let nextX = Float(min(max(0.0, curve.target), Double(maxExt.x)))
-            let next = Vec2(nextX, cur.y)
-            scrollOffsets[path] = next
-            scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: next)
+            var next = preciseScrollOffset(path: path)
+            next.x = min(max(0, curve.target), preciseScrollMax(path: path).x)
+            storePreciseScrollOffset(next, path: path)
         }
         wheelCurvesY.removeAll(keepingCapacity: true)
         wheelCurvesX.removeAll(keepingCapacity: true)
@@ -449,16 +469,21 @@ extension Runtime {
 
     @discardableResult
     internal func startOrRetargetWheelNotchY(path: String, dy: Float, at now: Double) -> Bool {
-        guard let limit = scrollMaxExtents[path]?.y else { return false }
-        let limitD = Double(limit)
-        let curOffset = Double(scrollOffsets[path]?.y ?? 0)
+        startOrRetargetWheelNotchY(path: path, dy: dy, at: now, scheduleWake: true)
+    }
+
+    internal func startOrRetargetWheelNotchY(path: String, dy: Float, at now: Double, scheduleWake: Bool) -> Bool {
+        guard scrollMaxExtents[path] != nil else { return false }
+        let limitD = preciseScrollMax(path: path).y
+        let curOffset = preciseScrollOffset(path: path).y
         let scale = Double(inputScale())
         let curveCfg = wheelCurveSetting
         var curve = wheelCurvesY[path] ?? WheelEase.still(at: curOffset, curve: curveCfg)
         curve.follow(offset: curOffset)
         let rawTarget = curve.target - Double(dy)
         let clamped = min(max(0.0, rawTarget), limitD)
-        let target = WheelEase.onGridOrEnd(clamped, max: limitD, scale: scale)
+        let raw = WheelEase.onGridOrEnd(clamped, max: limitD, scale: scale)
+        let target = snapOffset(path: path, horizontal: false, raw: raw, start: curve.target, direction: -Double(dy))
         let sticks = nodeByPath[path].map { flatNodes[$0].el.layout.stickBottom } ?? false
         let moving = curve.retarget(to: target, scale: scale, curve: curveCfg)
         curve.aimedAtEnd(sticks && limitD > 0.5 && (limitD - target) * scale < 1.0)
@@ -470,30 +495,30 @@ extension Runtime {
         }
         if !wheelGlides {
             wheelCurvesY.removeValue(forKey: path)
-            let cur = scrollOffsets[path] ?? .zero
-            let next = Vec2(cur.x, Float(target))
-            if next != cur {
-                applyManualScroll(path: path, to: next, at: now)
+            var next = preciseScrollOffset(path: path)
+            if target != curOffset {
+                next.y = target
+                scrollCommands.store(next, path: path)
+                applyManualScroll(path: path, to: Vec2(Float(next.x), Float(next.y)), at: now)
             }
-            if curve.toEnd { wasPinnedToBottom.insert(path) } else { wasPinnedToBottom.remove(path) }
-            return next != cur
+            if sticks && dy > 0 && target >= limitD - 0.5 { detachAtShrinkingEnd(path) }
+            else if curve.toEnd { armAtScrollEnd(path) }
+            else { wasPinnedToBottom.remove(path) }
+            return target != curOffset
         }
         wheelCurvesY[path] = curve
         scrollGlidingPaths.remove(path)
         if !curve.toEnd { wasPinnedToBottom.remove(path) }
-        // a32871137: run after entering the wheel ease so `releaseHoverHold` sees layout moving
-        // and hover follows rows carried under a still pointer; a moving notch cancels a held
-        // press inside the viewport (`scroll_input_begins` + `scroll_cancels_press`).
         wheelEaseBegan(path: path, at: now)
-        wakeAt(now)
+        if scheduleWake { wakeAt(now) }
         return true
     }
 
     @discardableResult
     internal func startOrRetargetWheelNotchX(path: String, dx: Float, at now: Double) -> Bool {
-        guard let limit = scrollMaxExtents[path]?.x else { return false }
-        let limitD = Double(limit)
-        let curOffset = Double(scrollOffsets[path]?.x ?? 0)
+        guard scrollMaxExtents[path] != nil else { return false }
+        let limitD = preciseScrollMax(path: path).x
+        let curOffset = preciseScrollOffset(path: path).x
         let isRtl = nodeByPath[path].map { flatNodes[$0].flow == .rtl } ?? false
         let signDx = isRtl ? -Double(dx) : Double(dx)
         let scale = Double(inputScale())
@@ -502,7 +527,8 @@ extension Runtime {
         curve.follow(offset: curOffset)
         let rawTarget = curve.target - signDx
         let clamped = min(max(0.0, rawTarget), limitD)
-        let target = WheelEase.onGridOrEnd(clamped, max: limitD, scale: scale)
+        let raw = WheelEase.onGridOrEnd(clamped, max: limitD, scale: scale)
+        let target = snapOffset(path: path, horizontal: true, raw: raw, start: curve.target, direction: -signDx)
         let moving = curve.retarget(to: target, scale: scale, curve: curveCfg)
         if !moving {
             wheelCurvesX.removeValue(forKey: path)
@@ -510,12 +536,13 @@ extension Runtime {
         }
         if !wheelGlides {
             wheelCurvesX.removeValue(forKey: path)
-            let cur = scrollOffsets[path] ?? .zero
-            let next = Vec2(Float(target), cur.y)
-            if next != cur {
-                applyManualScroll(path: path, to: next, at: now)
+            var next = preciseScrollOffset(path: path)
+            if target != curOffset {
+                next.x = target
+                scrollCommands.store(next, path: path)
+                applyManualScroll(path: path, to: Vec2(Float(next.x), Float(next.y)), at: now)
             }
-            return next != cur
+            return target != curOffset
         }
         wheelCurvesX[path] = curve
         slice2State.scrollHorizontalVelocities.removeValue(forKey: path)
@@ -528,7 +555,7 @@ extension Runtime {
     /// Advances all active notched wheel glide curves on the device pixel grid (`#1150`).
     /// Returns `true` when any viewport offset changed.
     @discardableResult
-    internal func stepWheelGlides(dt: Double, catchUp: Bool = false, at now: Double) -> Bool {
+    internal func stepWheelGlides(dt: Double, catchUp: Bool = false, at now: Double, reposition: Bool = true) -> Bool {
         guard !wheelCurvesY.isEmpty || !wheelCurvesX.isEmpty else { return false }
         let scale = Double(inputScale())
         let stepDt = wheelGlides ? dt : Double.infinity
@@ -537,35 +564,34 @@ extension Runtime {
         if !wheelCurvesY.isEmpty {
             let paths = Array(wheelCurvesY.keys)
             for path in paths {
-                guard var curve = wheelCurvesY[path], let limit = scrollMaxExtents[path]?.y else {
+                guard var curve = wheelCurvesY[path], scrollMaxExtents[path] != nil else {
                     wheelCurvesY.removeValue(forKey: path)
                     continue
                 }
-                let limitD = Double(limit)
-                let cur = scrollOffsets[path] ?? .zero
-                curve.follow(offset: Double(cur.y))
+                let limitD = preciseScrollMax(path: path).y
+                var cur = preciseScrollOffset(path: path)
                 let sticks = nodeByPath[path].map { flatNodes[$0].el.layout.stickBottom } ?? false
-                if sticks && curve.toEnd && limitD > curve.target {
-                    _ = curve.retarget(to: limitD, scale: scale)
-                    curve.aimedAtEnd(true)
-                }
-                curve.advance(dt: stepDt, catchUp: catchUp)
-                let raw = curve.isDone ? curve.target : curve.value
-                let nextY = Float(WheelEase.onGridOrEnd(raw, max: limitD, scale: scale))
-                curve.applied(Double(nextY))
-                if abs(nextY - cur.y) > 1e-6 {
-                    let next = Vec2(cur.x, nextY)
-                    scrollOffsets[path] = next
-                    scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: next)
+                let followsBottom = sticks && curve.toEnd
+                let beforeY = cur.y
+                let nextY = curve.sampledOffset(from: cur.y, limit: limitD, scale: scale,
+                                                followsBottom: followsBottom, dt: stepDt, catchUp: catchUp)
+                if nextY != cur.y {
+                    cur.y = nextY
+                    storePreciseScrollOffset(cur, path: path)
                     frameMovedScrollPaths.insert(path)
-                    markScrollMovedByHand(path: path)
+                    markScrollMovedByHand(path: path, trackHover: false)
                     movedAny = true
                 }
-                let reachedEnd = sticks && curve.toEnd && (limitD - Double(nextY)) * scale < 1.0
+                let reachedEnd = sticks && curve.toEnd && nextY == limitD
+                if stepDt > 0 && (!curve.isDone && !reachedEnd || abs(nextY - beforeY) > 1e-6) {
+                    armHandScroll(path: path, at: now, fromFrame: true)
+                }
                 if curve.isDone || reachedEnd {
                     wheelCurvesY.removeValue(forKey: path)
-                    if reachedEnd || (sticks && limitD > 0.5 && (limitD - Double(nextY)) <= 1.0) {
-                        wasPinnedToBottom.insert(path)
+                    if sticks && !curve.toEnd && nextY <= beforeY && nextY >= limitD - 0.5 {
+                        detachAtShrinkingEnd(path)
+                    } else if reachedEnd || (sticks && nextY >= limitD - 0.5) {
+                        armAtScrollEnd(path)
                     }
                 } else {
                     wheelCurvesY[path] = curve
@@ -576,24 +602,24 @@ extension Runtime {
         if !wheelCurvesX.isEmpty {
             let paths = Array(wheelCurvesX.keys)
             for path in paths {
-                guard var curve = wheelCurvesX[path], let limit = scrollMaxExtents[path]?.x else {
+                guard var curve = wheelCurvesX[path], scrollMaxExtents[path] != nil else {
                     wheelCurvesX.removeValue(forKey: path)
                     continue
                 }
-                let limitD = Double(limit)
-                let cur = scrollOffsets[path] ?? .zero
-                curve.follow(offset: Double(cur.x))
-                curve.advance(dt: stepDt, catchUp: catchUp)
-                let raw = curve.isDone ? curve.target : curve.value
-                let nextX = Float(WheelEase.onGridOrEnd(raw, max: limitD, scale: scale))
-                curve.applied(Double(nextX))
-                if abs(nextX - cur.x) > 1e-6 {
-                    let next = Vec2(nextX, cur.y)
-                    scrollOffsets[path] = next
-                    scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: next)
+                let limitD = preciseScrollMax(path: path).x
+                var cur = preciseScrollOffset(path: path)
+                let beforeX = cur.x
+                let nextX = curve.sampledOffset(from: cur.x, limit: limitD, scale: scale,
+                                                dt: stepDt, catchUp: catchUp)
+                if nextX != cur.x {
+                    cur.x = nextX
+                    storePreciseScrollOffset(cur, path: path)
                     frameMovedScrollPaths.insert(path)
-                    markScrollMovedByHand(path: path)
+                    markScrollMovedByHand(path: path, trackHover: false)
                     movedAny = true
+                }
+                if stepDt > 0 && (!curve.isDone || abs(nextX - beforeX) > 1e-6) {
+                    armHandScroll(path: path, at: now, fromFrame: true)
                 }
                 if curve.isDone {
                     wheelCurvesX.removeValue(forKey: path)
@@ -607,7 +633,7 @@ extension Runtime {
             scrollMovedSinceLastFrame = true
             if scrollRequiresCommit {
                 commitFor(why: scrollCommitWhy, at: now, cut: false)
-            } else {
+            } else if reposition {
                 updateScrollPositions(at: now)
             }
         }

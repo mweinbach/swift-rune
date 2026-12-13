@@ -1,13 +1,16 @@
 import Foundation
 import RuneRef
+#if os(WASI) && RUNE_BROWSER_TEXT && DEBUG
+import CRuneDesktopText
+#endif
 
 /// The web half of `App.devState` (upstream `2f975a394`, `app/dev_state.rs` +
 /// `platform/web/dev_state.rs`): an app-scoped `sessionStorage` key and a bounded,
 /// strictly-validated base64 payload that carries developer-chosen state across a dev reload.
 ///
-/// `rune-web-dev-state.mjs` asks the host for the key once the reactor starts
-/// (`rune_web_dev_state_key`), restores and clears any stored snapshot before the first frame
-/// (`rune_web_dev_state_restore`), and registers `window.__runeDevSave` plus a `pagehide`
+/// Debug reactors take a stored snapshot while constructing the host, before
+/// app setup. Older reactors restore through `rune_web_dev_state_restore`.
+/// `rune-web-dev-state.mjs` registers `window.__runeDevSave` plus a `pagehide`
 /// listener that saves the current state (`rune_web_dev_state_save`). Storage, quota and decode
 /// failures are ignored: a missing, corrupt or oversized snapshot never reaches the app.
 public enum WebDevState {
@@ -33,6 +36,22 @@ public enum WebDevState {
         let hex = Blake3.hashHex(input)
         return storageKeyPrefix + String(hex.prefix(32))
     }
+
+    #if os(WASI) && RUNE_BROWSER_TEXT && DEBUG
+    static func takeStartupPayload(title: String, canvasId: String?) -> String? {
+        func read(_ length: Int32) -> String? {
+            guard length >= 0, length <= maxEncodedBytes else { return nil }
+            var bytes = [UInt8](repeating: 0, count: Int(length))
+            let ok = bytes.withUnsafeMutableBufferPointer {
+                rune_browser_dev_state_read($0.baseAddress, $0.count)
+            }
+            return ok != 0 ? String(validating: bytes, as: UTF8.self) : nil
+        }
+        guard let path = read(rune_browser_dev_state_length(nil, 0)) else { return nil }
+        let key = storageKey(title: title, canvasId: canvasId, pathname: path)
+        return read(rune_browser_dev_state_length(key, key.utf8.count))
+    }
+    #endif
 
     private static func appendLengthPrefixed(_ out: inout [UInt8], _ bytes: [UInt8]) {
         var len = UInt64(bytes.count).littleEndian
@@ -115,6 +134,13 @@ public enum WebDevState {
 /// Shared with the desktop dev-restart handoff (`Platform/DevStateHandoff.swift`).
 public typealias WebDevStateHooks<State> = DevStateHooks<State>
 
+/// The primary canvas and its siblings share one model. A synchronous reload
+/// callback can run inside an update, enter/leave hook or another snapshot.
+/// Mirror SharedWebApp::save_dev_state's try_borrow_mut across all canvases.
+final class WebModelAccess {
+    var depth = 0
+}
+
 extension WebAppHost {
     /// The `sessionStorage` key for this app on `pathname`, or `nil` when no dev state is
     /// configured (the page then installs no save hook).
@@ -127,16 +153,18 @@ extension WebAppHost {
     /// payload is ignored. Returns whether `restore` ran.
     @discardableResult
     public func restoreDevState(encoded: String) -> Bool {
-        guard let devState, let bytes = WebDevState.decodePayload(encoded) else { return false }
-        devState.restore(&runtime.state, bytes)
+        guard let devState, runtime.webModelAccess?.depth == 0,
+              let bytes = WebDevState.decodePayload(encoded) else { return false }
+        devState.restore(&runtime.turnState, bytes)
         runtime.markNeedsCommit()
         return true
     }
 
     /// The encoded snapshot to store, or `nil` when it exceeds the size cap and any stale entry
-    /// should be cleared (`store_bytes`). Also `nil` without dev state.
+    /// should be cleared (`store_bytes`). Also `nil` without dev state or while
+    /// a canvas is using the model.
     public func saveDevState() -> String? {
-        guard let devState else { return nil }
-        return WebDevState.encodePayload(devState.save(runtime.state))
+        guard let devState, runtime.webModelAccess?.depth == 0 else { return nil }
+        return WebDevState.encodePayload(runtime.withTurnRead(devState.save))
     }
 }

@@ -34,4 +34,5 @@ layout(std140) uniform RunePass {
     Inst fxInstance;
     Globals fxGlobals;
     BackdropEncoding fxBackdrop;
+    vec4 fxTarget; // window-space origin and dimensions of the active attachment
 };

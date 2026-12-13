@@ -57,14 +57,8 @@ struct Sync3355RuntimeScrollFrameTests {
         t += 0.016
     }
 
-    /// Upstream also asserts `pos.source == ScrollSource::Direct`. Swift's `ScrollPos.source`
-    /// is not populated by the scroll observer yet (it stays `.none`; the source plumbing comes
-    /// with the scroll slice's momentum/elastic port, 93b148549), so that half is a known issue
-    /// until it lands: intermittent, so it passes once the observer reports `.direct`.
     private static func expectDirectSource(_ offsets: [(Float, ScrollSource)], above y: Float) {
-        withKnownIssue("ScrollPos.source not yet populated by the Swift scroll observer", isIntermittent: true) {
-            #expect(offsets.contains { $0.0 > y && $0.1 == .direct }, "\(offsets)")
-        }
+        #expect(offsets.contains { $0.0 > y && $0.1 == .direct }, "\(offsets)")
     }
 
     private static func physical(_ code: PhysicalKeyCode, shift: Bool) -> PhysicalInput {

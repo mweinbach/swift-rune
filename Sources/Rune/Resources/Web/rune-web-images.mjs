@@ -1,5 +1,6 @@
 // Browser codecs produce composited, upright sRGB canvases. Swift owns cache entries,
 // frame timing, mip generation and atlas uploads on every platform.
+import { fetchBytes } from './rune-web-fetch.mjs';
 import { browserImageAnimation } from './rune-web-image-animation.mjs';
 import { createBrowserImagePixels } from './rune-web-image-pixels.mjs';
 
@@ -73,7 +74,7 @@ function hasPNGAnimation(bytes) {
     return false;
 }
 
-function checkSize(width, height) {
+function checkSize(width, height, maxSide = 8192) {
     if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
         width > maxSide || height > maxSide) throw Error(`Invalid image dimensions ${width}×${height} (limit ${maxSide})`);
 }
@@ -222,7 +223,7 @@ function resolveSVGImageResources(svg) {
 
 // Assign the raster box explicitly so viewBox-only SVGs use their own aspect ratio,
 // including in browsers that give unsized HTML images a 300×150 default viewport.
-function svgImage(bytes, limit) {
+function svgImage(bytes, limit, plan) {
     const parser = new DOMParser();
     let svg = parser.parseFromString(utf8.decode(bytes), 'image/svg+xml').documentElement;
     if (svg.localName === 'svg' && !svg.namespaceURI) {
@@ -242,7 +243,8 @@ function svgImage(bytes, limit) {
     const height = intrinsicHeight ?? width / ratio;
     const extent = Math.max(width, height);
     const side = limit || Math.min(4096, Math.ceil(extent * 2));
-    const w = Math.max(1, Math.round(width / extent * side)), h = Math.max(1, Math.round(height / extent * side));
+    const w = plan?.resizeWidth || Math.max(1, Math.round(width / extent * side));
+    const h = plan?.resizeHeight || Math.max(1, Math.round(height / extent * side));
     checkSize(w, h);
     svg.setAttribute('width', w);
     svg.setAttribute('height', h);
@@ -251,7 +253,7 @@ function svgImage(bytes, limit) {
 }
 
 // HTML image loading provides natural dimensions without requesting full pixel decoding.
-async function loadImage(blob, signal) {
+async function loadImage(blob, signal, sourceLimit = maxSide) {
     const image = new Image();
     const url = URL.createObjectURL(blob);
     try {
@@ -263,12 +265,12 @@ async function loadImage(blob, signal) {
             image.onerror = () => { signal.removeEventListener('abort', abort); reject(Error('Browser could not read the encoded image')); };
             image.src = url;
         });
-        checkSize(image.naturalWidth, image.naturalHeight);
+        checkSize(image.naturalWidth, image.naturalHeight, sourceLimit);
         return image;
     } finally { URL.revokeObjectURL(url); }
 }
 
-async function decode(bytes, mediaType, limit, sourceMode, signal, pixels, emit) {
+async function decode(bytes, mediaType, limit, sourceMode, signal, pixels, emit, plan) {
     if (bytes[0] === 31 && bytes[1] === 139) {
         let expanded = 0;
         const bounded = new TransformStream({ transform(chunk, output) {
@@ -280,13 +282,41 @@ async function decode(bytes, mediaType, limit, sourceMode, signal, pixels, emit)
         bytes = new Uint8Array(await new Response(stream).arrayBuffer());
     }
     const [type, sourceWidth, sourceHeight] = identify(bytes, mediaType);
-    if (sourceWidth !== undefined) checkSize(sourceWidth, sourceHeight);
-    const vector = type === 'image/svg+xml';
+    const sourceLimit = plan?.maxSourceSide ?? maxSide;
+    const outputLimit = plan?.maxSide ?? maxSide;
+    const budget = plan ? Math.min(maxBytes, plan.budget) : maxBytes;
+    const load = (blob, signal) => loadImage(blob, signal, sourceLimit);
+    if (sourceWidth !== undefined) checkSize(sourceWidth, sourceHeight, sourceLimit);
+    if (type === 'image/svg+xml') {
+        // The Swift plan and DOM sanitizer determine the viewport and allowed
+        // resources. Keep native SVG rasterization isolated in a Blob image.
+        const svg = svgImage(bytes, limit, plan);
+        const [w, h, rgba] = await loadSvgImage(svg, DEFAULT_SVG_DECODE_TIMEOUT_MS, img => {
+            const width = plan?.resizeWidth || img.naturalWidth;
+            const height = plan?.resizeHeight || img.naturalHeight;
+            checkSize(width, height, outputLimit);
+            return drawSvgToRgba(img, width, height);
+        }, signal);
+        await nextTask();
+        signal.throwIfAborted();
+        if (emit(rgba, w, h, 0)) return 1;
+        return;
+    }
+    // For scaled stills request the upright dimensions during decode. Large
+    // sources must never pass through an unbounded full-size canvas first.
+    if (plan && !plan.animate && typeof createImageBitmap === 'function') {
+        const [w, h, rgba] = await decodeImage(bytes, type, outputLimit, sourceLimit, plan.maxRasterPx,
+                                              plan.resizeWidth, plan.resizeHeight);
+        signal.throwIfAborted();
+        if (emit(rgba, w, h, 0)) return 1;
+        return;
+    }
     const image = sourceWidth === undefined
-        ? await loadImage(vector ? svgImage(bytes, limit) : new Blob([bytes], { type }), signal) : null;
+        ? await load(new Blob([bytes], { type }), signal) : null;
     let surface, context;
     function draw(source, width, height, duration) {
         signal.throwIfAborted();
+        checkSize(width, height, outputLimit);
         if (!surface || surface.width !== width || surface.height !== height) {
             surface = document.createElement('canvas');
             surface.width = width; surface.height = height;
@@ -300,12 +330,12 @@ async function decode(bytes, mediaType, limit, sourceMode, signal, pixels, emit)
         context.drawImage(source, 0, 0, width, height);
         return emit(context.getImageData(0, 0, width, height).data, width, height, duration);
     }
-    const rasterLimit = sourceMode === 1 || vector ? 0 : limit;
+    const rasterLimit = sourceMode === 1 ? 0 : (plan?.maxRasterPx ?? limit);
     const Decoder = globalThis.ImageDecoder;
     // Some native decoders ignore WebP EXIF. The container fallback applies its
     // orientation once to the still image or each fully composited animation frame.
     const webpExif = type === 'image/webp' && bytes[15] === 88 && (bytes[20] & 8) !== 0;
-    if (!vector && !webpExif && type && Decoder && await Decoder.isTypeSupported(type) &&
+    if (!webpExif && type && Decoder && await Decoder.isTypeSupported(type) &&
         (type === 'image/jpeg' || await nativeAlphaAndAnimation(Decoder))) {
         signal.throwIfAborted();
         const options = { data: bytes, type, preferAnimation: true, transfer: [bytes.buffer] };
@@ -319,14 +349,15 @@ async function decode(bytes, mediaType, limit, sourceMode, signal, pixels, emit)
             await decoder.tracks.ready;
             const track = decoder.tracks.selectedTrack;
             if (!track?.frameCount) throw Error('Image has no frames');
-            let count = track.animated ? track.frameCount : 1;
+            let count = track.animated && plan?.animate !== false ? track.frameCount : 1;
             for (let i = 0; i < count; i++) {
                 const { image: frame } = await decoder.decode({ frameIndex: i });
                 try {
-                    checkSize(frame.codedWidth, frame.codedHeight);
-                    checkSize(frame.displayWidth, frame.displayHeight);
+                    checkSize(frame.codedWidth, frame.codedHeight, sourceLimit);
+                    checkSize(frame.displayWidth, frame.displayHeight, sourceLimit);
                     const [w, h] = thumbnail(frame.displayWidth, frame.displayHeight, rasterLimit);
-                    if (i === 0 && count > Math.floor(maxBytes / frameCost(w, h))) count = 1;
+                    checkSize(w, h, outputLimit);
+                    if (i === 0 && count > Math.floor(budget / frameCost(w, h))) count = 1;
                     const duration = (frame.duration ?? 0) / 1e6;
                     const color = frame.colorSpace;
                     if ((frame.format === 'BGRA' || frame.format === 'RGBA') && frame.rotation === 0 && frame.flip === false &&
@@ -358,54 +389,232 @@ async function decode(bytes, mediaType, limit, sourceMode, signal, pixels, emit)
         }
     }
     const useCanvasColor = needsCanvasColor(bytes, type);
-    const animation = browserImageAnimation(bytes, type);
-    if (animation) return pixels.compose(animation, rasterLimit, loadImage, emit, signal, useCanvasColor);
-    const source = image || await loadImage(new Blob([bytes], { type }), signal);
+    const animation = browserImageAnimation(bytes, type, sourceLimit);
+    if (animation) {
+        const [w, h] = thumbnail(animation.width, animation.height, rasterLimit);
+        checkSize(w, h, outputLimit);
+        return pixels.compose(animation, rasterLimit, load, emit, signal, useCanvasColor, plan?.animate === false ? 0 : budget);
+    }
+    const source = image || await load(new Blob([bytes], { type }), signal);
     const [w, h] = thumbnail(source.naturalWidth, source.naturalHeight, rasterLimit);
+    checkSize(w, h, outputLimit);
     signal.throwIfAborted();
-    if (!vector && w === source.naturalWidth && h === source.naturalHeight) {
+    if (w === source.naturalWidth && h === source.naturalHeight) {
         if (emit(pixels.read(source, w, h, useCanvasColor), w, h, 0)) return 1;
         return;
     }
     if (draw(source, w, h, 0)) return 1;
 }
 
-function nextTask() {
-    return new Promise(resolve => setTimeout(resolve, 0));
+export function nextTask() {
+    return globalThis.scheduler?.yield ? globalThis.scheduler.yield() : new Promise(resolve => setTimeout(resolve, 0));
 }
 
-function createScratchCanvas(width, height) {
-    return typeof OffscreenCanvas === 'function'
-        ? new OffscreenCanvas(width, height)
-        : Object.assign(document.createElement('canvas'), { width, height });
+// Canvas and SVG helpers from rune-image/src/from_url.js (MIT, Copyright (c) 2026 Anomaly).
+export const DEFAULT_SVG_DECODE_TIMEOUT_MS = 15_000;
+
+function createCanvas2d(width, height) {
+    if (typeof OffscreenCanvas === 'function') {
+        try {
+            const canvas = new OffscreenCanvas(width, height);
+            const context = canvas.getContext('2d', { willReadFrequently: true });
+            if (context) return { canvas, context };
+        } catch {}
+    }
+    if (typeof globalThis.document?.createElement === 'function') {
+        const canvas = globalThis.document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        if (context) return { canvas, context };
+    }
+    throw new Error('2d canvas context unavailable');
+}
+
+function validateMaxSide(maxSide) {
+    if (typeof maxSide !== 'number' || !Number.isFinite(maxSide)) {
+        throw new Error('invalid SVG maxSide');
+    }
+    const maxSideInt = Math.trunc(maxSide);
+    if (maxSideInt <= 0) {
+        throw new Error('invalid SVG maxSide');
+    }
+    return maxSideInt;
+}
+
+async function loadSvgImage(copy, timeoutMs, render, signal) {
+    if (typeof globalThis.Image !== 'function') {
+        throw new Error('SVG Image decoding is unavailable in this environment');
+    }
+    const timeout = timeoutMs == null ? DEFAULT_SVG_DECODE_TIMEOUT_MS : timeoutMs;
+    if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
+        throw new RangeError(`invalid timeoutMs: ${timeout}`);
+    }
+    signal?.throwIfAborted();
+    const blob = copy instanceof Blob ? copy : new Blob([copy], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+        const img = new globalThis.Image();
+        img.decoding = 'async';
+        let timer = null;
+        try {
+            await new Promise((resolve, reject) => {
+                let settled = false;
+                const abort = () => finish(reject, signal.reason);
+                const finish = (fn, arg) => {
+                    if (settled) return;
+                    settled = true;
+                    signal?.removeEventListener('abort', abort);
+                    if (timer !== null) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+                    fn(arg);
+                };
+                signal?.addEventListener('abort', abort, { once: true });
+                timer = setTimeout(() => {
+                    const err = new Error(`SVG decode timed out after ${timeout}ms`);
+                    err.name = 'TimeoutError';
+                    finish(reject, err);
+                }, timeout);
+                img.onload = () => finish(resolve);
+                img.onerror = () => finish(reject, new Error('SVG failed to decode'));
+                try { img.src = url; } catch (error) { finish(reject, error); }
+            });
+            signal?.throwIfAborted();
+            if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) {
+                throw new Error('SVG has zero natural dimensions');
+            }
+            return render(img);
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+            img.onload = null;
+            img.onerror = null;
+            img.src = '';
+        }
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+function drawSvgToRgba(img, outW, outH) {
+    const { context } = createCanvas2d(outW, outH);
+    context.clearRect(0, 0, outW, outH);
+    context.drawImage(img, 0, 0, outW, outH);
+    const data = context.getImageData(0, 0, outW, outH).data;
+    return [outW, outH, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+}
+
+// Rasterizes validated SVG bytes natively through an isolated browser `<img>` + offscreen 2D
+// canvas at `(targetWidth, targetHeight)`, returning `[width, height, rgba]` (straight-alpha sRGB
+// RGBA8). Loading through `<img>` enforces strict SVG-as-image isolation (zero script execution
+// and zero external subresource fetches) while rasterizing vectors natively at the requested DPI.
+export async function decodeSvg(
+    bytes,
+    targetWidth,
+    targetHeight,
+    maxSide,
+    timeoutMs = DEFAULT_SVG_DECODE_TIMEOUT_MS,
+) {
+    // Copy synchronously out of wasm linear memory before any `await`, since wasm memory growth
+    // or returning from the extern call invalidates the borrowed `Uint8Array` view.
+    const copy = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes).slice();
+    const maxSideInt = validateMaxSide(maxSide);
+    if (!Number.isFinite(targetWidth) || !Number.isFinite(targetHeight)) {
+        throw new Error('invalid SVG target dimensions');
+    }
+    const outW = Math.trunc(targetWidth);
+    const outH = Math.trunc(targetHeight);
+    if (outW <= 0 || outH <= 0) {
+        throw new Error('invalid SVG target dimensions');
+    }
+    if (outW > maxSideInt || outH > maxSideInt) {
+        throw new Error(`${outW}×${outH} is over ${maxSideInt} pixels a side`);
+    }
+    const reply = await loadSvgImage(copy, timeoutMs, (img) => drawSvgToRgba(img, outW, outH));
+    await nextTask();
+    return reply;
+}
+
+async function decodeSvgNatural(
+    bytes,
+    maxSide,
+    maxRasterPx = 0,
+    timeoutMs = DEFAULT_SVG_DECODE_TIMEOUT_MS,
+) {
+    const copy = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes).slice();
+    const maxSideInt = validateMaxSide(maxSide);
+    const rasterCap = Number.isFinite(maxRasterPx) && Math.trunc(maxRasterPx) > 0
+        ? Math.min(Math.trunc(maxRasterPx), maxSideInt)
+        : maxSideInt;
+    const reply = await loadSvgImage(copy, timeoutMs, (img) => {
+        const natW = Math.max(1, Math.round(img.naturalWidth));
+        const natH = Math.max(1, Math.round(img.naturalHeight));
+        const [outW, outH] = thumbnail(natW, natH, rasterCap);
+        return drawSvgToRgba(img, outW, outH);
+    });
+    await nextTask();
+    return reply;
 }
 
 // Decodes a still image Blob/bytes via `createImageBitmap` into straight-alpha sRGB RGBA8:
 // `[width, height, rgba]` (`crates/rune-image/src/from_url.js`, #3028).
-export async function decodeImage(bytes, mime, maxSide) {
-    const copy = new Uint8Array(bytes);
-    const blob = new Blob([copy], mime ? { type: mime } : undefined);
-    const bitmap = await createImageBitmap(blob, {
-        imageOrientation: 'from-image',
-        colorSpaceConversion: 'default',
-    });
-    let reply;
+export async function decodeImage(
+    bytes,
+    mime,
+    maxSide,
+    maxSourceSide = maxSide,
+    maxRasterPx = 0,
+    resizeWidth = 0,
+    resizeHeight = 0,
+) {
+    if (mime === 'image/svg+xml') {
+        return resizeWidth > 0 && resizeHeight > 0
+            ? decodeSvg(bytes, resizeWidth, resizeHeight, maxSide)
+            : decodeSvgNatural(bytes, maxSide, maxRasterPx);
+    }
+    // The source may alias the reactor's reusable WebAssembly buffer.
+    const blob = new Blob([new Uint8Array(bytes)], mime ? { type: mime } : undefined);
+    const reply = await blobRgba(blob, maxSide, maxSourceSide, maxRasterPx, resizeWidth, resizeHeight);
+    await nextTask();
+    return reply;
+}
+
+async function blobRgba(
+    blob,
+    maxSide,
+    maxSourceSide = maxSide,
+    maxRasterPx = 0,
+    resizeWidth = 0,
+    resizeHeight = 0,
+) {
+    const opts = { imageOrientation: 'from-image', colorSpaceConversion: 'default' };
+    const useResize = resizeWidth > 0 && resizeHeight > 0;
+    if (useResize) {
+        opts.resizeWidth = resizeWidth;
+        opts.resizeHeight = resizeHeight;
+        opts.resizeQuality = 'high';
+    }
+    const bitmap = await createImageBitmap(blob, opts);
     try {
         const { width, height } = bitmap;
-        if (width > maxSide || height > maxSide) {
-            throw new Error(`${width}×${height} is over ${maxSide} pixels a side`);
+        const limit = !useResize && maxRasterPx > 0 ? maxSourceSide : maxSide;
+        if (width <= 0 || height <= 0 || width > limit || height > limit) throw new Error(`${width}×${height} is over ${limit} pixels a side`);
+        const [outW, outH] = !useResize && maxRasterPx > 0
+            ? thumbnail(width, height, maxRasterPx)
+            : [width, height];
+        if (outW > maxSide || outH > maxSide) throw new Error(`${outW}×${outH} is over ${maxSide} pixels a side`);
+        const { context } = createCanvas2d(outW, outH);
+        if (outW !== width || outH !== height) {
+            context.drawImage(bitmap, 0, 0, outW, outH);
+        } else {
+            context.drawImage(bitmap, 0, 0);
         }
-        const canvas = createScratchCanvas(width, height);
-        const context = canvas.getContext('2d', { willReadFrequently: true });
-        if (!context) throw new Error('2d canvas context unavailable');
-        context.drawImage(bitmap, 0, 0);
-        const data = context.getImageData(0, 0, width, height).data;
-        reply = [width, height, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+        const data = context.getImageData(0, 0, outW, outH).data;
+        return [outW, outH, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
     } finally {
         bitmap.close();
     }
-    await nextTask();
-    return reply;
 }
 
 // Opens a WebCodecs `ImageDecoder` session for an animated GIF/WebP/APNG when supported and
@@ -469,9 +678,9 @@ export async function decodeAnimatedFrame(session, frameIndex, maxSide) {
             throw err;
         }
         if (!session.canvas || session.width !== width || session.height !== height) {
-            session.canvas = createScratchCanvas(width, height);
-            session.context = session.canvas.getContext('2d', { willReadFrequently: true });
-            if (!session.context) throw new Error('2d canvas context unavailable');
+            const { canvas, context } = createCanvas2d(width, height);
+            session.canvas = canvas;
+            session.context = context;
             session.width = width;
             session.height = height;
         }
@@ -513,6 +722,10 @@ export function createRuneImageDecoder(getExports) {
         start(id, pointer, length, maxDimension, sourceMode) {
             if (disposed) return;
             pending.get(id)?.abort();
+            if (sourceMode === 3) {
+                pending.delete(id);
+                return;
+            }
             const controller = new AbortController();
             const { signal } = controller;
             pending.set(id, controller);
@@ -522,11 +735,27 @@ export function createRuneImageDecoder(getExports) {
                 let bytes, type;
                 // The reactor can resize or overwrite the shared buffer as soon as start returns.
                 if (sourceMode) {
-                    const response = await fetch(utf8.decode(input), { signal });
-                    if (!response.ok) throw Error(`Image request failed (HTTP ${response.status})`);
-                    type = response.headers.get('Content-Type');
-                    bytes = new Uint8Array(await response.arrayBuffer());
+                    const [isSVG, mime, encoded] = await fetchBytes(utf8.decode(input), maxBytes, undefined, 0, signal);
+                    type = isSVG ? 'image/svg+xml' : mime;
+                    bytes = encoded;
                 } else { bytes = input.slice(); }
+                let plan;
+                if (wasm.rune_web_image_preflight) {
+                    signal.throwIfAborted();
+                    write(wasm, bytes);
+                    const size = wasm.rune_web_image_preflight(id, bytes.length, type === 'image/svg+xml' ? 1 : 0);
+                    if (!size) return; // Swift completed KTX2, rejected or abandoned the request.
+                    const address = wasm.rune_web_buffer(0) >>> 0;
+                    if (size < 32 || address + size > wasm.memory.buffer.byteLength) throw Error('Invalid image response plan');
+                    const [maxSide, maxSourceSide, maxRasterPx, resizeWidth, resizeHeight, animate, budget, svgBytes]
+                        = new Uint32Array(wasm.memory.buffer, address, 8);
+                    if (svgBytes !== size - 32) throw Error('Invalid SVG response length');
+                    plan = { maxSide, maxSourceSide, maxRasterPx, resizeWidth, resizeHeight, animate: !!animate, budget };
+                    if (svgBytes) {
+                        bytes = new Uint8Array(wasm.memory.buffer, address + 32, svgBytes).slice();
+                        type = 'image/svg+xml';
+                    }
+                }
                 // URL fetches land here before Swift has seen the bytes. Its APNG reader also
                 // retains animation when the browser's ImageDecoder cannot preserve transparency.
                 if (wasm.rune_web_image_apng && hasPNGAnimation(bytes)) {
@@ -537,7 +766,7 @@ export function createRuneImageDecoder(getExports) {
                 const plays = await decode(bytes, type, maxDimension, sourceMode, signal, pixels, (rgba, width, height, duration) => {
                     write(wasm, rgba);
                     return wasm.rune_web_image_frame(id, width, height, duration);
-                });
+                }, plan);
                 if (!signal.aborted && plays !== undefined) wasm.rune_web_image_finish(id, plays, 0);
             }
             run().catch(error => {

@@ -26,12 +26,11 @@ public enum IOSTextInputBridge {
     public static func snapshot<State>(of runtime: Runtime<State>) -> Snapshot? {
         guard let fp = runtime.focusedPath,
               let idx = runtime.nodeByPath[fp],
-              let lens = runtime.flatNodes[idx].el.handlers.editLens else {
+              let lens = runtime.flatNodes[idx].el.handlers.activeEditLens(in: runtime.state) else {
             return nil
         }
-        let el = runtime.flatNodes[idx].el
         let edit = lens.get(runtime.state)
-        let secure = el.isSecure || edit.isSecure
+        let secure = runtime.isInSecureTextQuerySubtree(idx) || edit.isSecure
         if secure {
             return Snapshot(
                 displayText: "",
@@ -85,216 +84,73 @@ public enum IOSTextInputBridge {
         )
     }
 
-    /// Reads the substring at `utf16Range` from the focused non-secure editor.
+    /// Reads the substring at the requested UTF-16 range in a non-secure editor.
     public static func text<State>(in runtime: Runtime<State>, utf16Range: Range<Int>) -> String? {
         guard let snap = snapshot(of: runtime), !snap.isSecure else { return nil }
-        let lo = max(0, min(utf16Range.lowerBound, snap.utf16Length))
-        let hi = max(lo, min(utf16Range.upperBound, snap.utf16Length))
-        let u16 = snap.displayText.utf16
-        let start = u16.index(u16.startIndex, offsetBy: lo)
-        let end = u16.index(u16.startIndex, offsetBy: hi)
-        return String(snap.displayText[start..<end])
+        let lo = ImeUTF16Bridge.utf8Offset(in: snap.displayText, fromUTF16Offset: utf16Range.lowerBound)
+        let hi = ImeUTF16Bridge.utf8OffsetCeiling(in: snap.displayText, fromUTF16Offset: utf16Range.upperBound)
+        let bytes = snap.displayText.utf8
+        let start = bytes.index(bytes.startIndex, offsetBy: lo)
+        let end = bytes.index(start, offsetBy: hi - lo)
+        return String(decoding: bytes[start..<end], as: UTF8.self)
     }
 
-    /// Updates the focused editor's selection to `utf16Range` (committed document coordinates).
+    /// Direct Swift callers use whole-document positions. UIKit sessions
+    /// use the same operations on their own synchronously updated window.
+    @discardableResult
+    private static func perform<State>(
+        in runtime: Runtime<State>, at now: Double, allowSecure: Bool = false,
+        _ operation: (inout IOSTextDocument) -> [IOSTextDocument.Edit]
+    ) -> Bool {
+        runtime.flushPendingCommitIfNeeded(at: now)
+        guard let sample = runtime.iosKeyboardSample(fullDocument: true),
+              allowSecure || !sample.traits.secure else { return false }
+        var doc = sample.document()
+        let delivery = IOSKeyboardSession.Delivery(target: sample.target, secure: sample.traits.secure,
+                                                    edits: operation(&doc), reload: nil)
+        return runtime.deliverIOSKeyboard(delivery, at: now)
+    }
+
+    /// Inserts a key, dictation result, or final marked text as one edit.
+    @discardableResult
+    public static func insertText<State>(in runtime: Runtime<State>, _ text: String, at now: Double) -> Bool {
+        perform(in: runtime, at: now, allowSecure: true) { $0.insert(text) }
+    }
+
+    /// Edits a live composition locally before deleting committed text.
+    @discardableResult
+    public static func deleteBackward<State>(in runtime: Runtime<State>, at now: Double) -> Bool {
+        perform(in: runtime, at: now, allowSecure: true) { $0.deleteBackward() }
+    }
+
+    /// Updates the selection in the displayed document, including marked text.
     @discardableResult
     public static func setSelection<State>(
-        in runtime: Runtime<State>,
-        utf16Range: Range<Int>,
-        at now: Double
+        in runtime: Runtime<State>, utf16Range: Range<Int>, at now: Double
     ) -> Bool {
-        guard let fp = runtime.focusedPath,
-              let idx = runtime.nodeByPath[fp],
-              let lens = runtime.flatNodes[idx].el.handlers.editLens else {
-            return false
-        }
-        let el = runtime.flatNodes[idx].el
-        let edit = lens.get(runtime.state)
-        guard !el.isSecure && !edit.isSecure else { return false }
-        if edit.preedit != nil {
-            _ = runtime.finishComposition(at: now)
-        }
-        let fresh = lens.get(runtime.state)
-        let lo = ImeUTF16Bridge.utf8Offset(in: fresh.text, fromUTF16Offset: max(0, utf16Range.lowerBound))
-        let hi = ImeUTF16Bridge.utf8Offset(in: fresh.text, fromUTF16Offset: max(utf16Range.lowerBound, utf16Range.upperBound))
-        return runtime.accessibilitySelectText(fp, range: min(lo, hi)..<max(lo, hi), at: now)
+        perform(in: runtime, at: now) { $0.select(utf16Range) }
     }
 
-    /// Replaces `utf16Range` with `replacement` in the focused editor.
+    /// Replaces a displayed range. A partial overlap with a composition
+    /// commits the marked text before selecting the replacement's bytes.
     @discardableResult
     public static func replace<State>(
-        in runtime: Runtime<State>,
-        utf16Range: Range<Int>,
-        with replacement: String,
-        at now: Double
+        in runtime: Runtime<State>, utf16Range: Range<Int>, with replacement: String, at now: Double
     ) -> Bool {
-        guard let fp = runtime.focusedPath,
-              let idx = runtime.nodeByPath[fp],
-              let lens = runtime.flatNodes[idx].el.handlers.editLens else {
-            return false
-        }
-        let el = runtime.flatNodes[idx].el
-        let edit = lens.get(runtime.state)
-        guard !el.isSecure && !edit.isSecure else { return false }
-        if edit.preedit != nil {
-            _ = runtime.dispatchImeEvent(.preedit("", cursorUTF8: nil, clauses: []), at: now)
-        }
-        let fresh = lens.get(runtime.state)
-        let lo = ImeUTF16Bridge.utf8Offset(in: fresh.text, fromUTF16Offset: max(0, utf16Range.lowerBound))
-        let hi = ImeUTF16Bridge.utf8Offset(in: fresh.text, fromUTF16Offset: max(utf16Range.lowerBound, utf16Range.upperBound))
-        let targetRange = min(lo, hi)..<max(lo, hi)
-        if !runtime.accessibilitySelectText(fp, range: targetRange, at: now) && targetRange != fresh.selectedUTF8Range {
-            return false
-        }
-        if replacement.isEmpty {
-            if !targetRange.isEmpty {
-                return runtime.keyDown(KeyEvent(key: .backspace), at: now)
-            }
-            return true
-        }
-        return runtime.dispatchImeEvent(.commit(replacement), at: now)
+        perform(in: runtime, at: now) { $0.replace(utf16Range, with: replacement) }
     }
 
-    /// Sets active IME marked/preedit text with a UTF-16 `selectedRange` relative to `markedText`.
+    /// Sets preedit text with a UTF-16 selection relative to the marked text.
     @discardableResult
     public static func setMarkedText<State>(
-        in runtime: Runtime<State>,
-        _ markedText: String?,
-        selectedUTF16Range: NSRange,
-        at now: Double
+        in runtime: Runtime<State>, _ markedText: String?, selectedUTF16Range: NSRange, at now: Double
     ) -> Bool {
-        guard !runtime.hasSecureFocus else { return false }
-        let text = markedText ?? ""
-        if text.isEmpty {
-            return runtime.dispatchImeEvent(.preedit("", cursorUTF8: nil, clauses: []), at: now)
-        }
-        let cursorUTF8: Range<Int>?
-        if selectedUTF16Range.location != NSNotFound {
-            let lo = ImeUTF16Bridge.utf8Offset(in: text, fromUTF16Offset: max(0, selectedUTF16Range.location))
-            let hi = ImeUTF16Bridge.utf8Offset(
-                in: text,
-                fromUTF16Offset: max(0, selectedUTF16Range.location) + max(0, selectedUTF16Range.length)
-            )
-            cursorUTF8 = min(lo, hi)..<max(lo, hi)
-        } else {
-            let end = text.utf8.count
-            cursorUTF8 = end..<end
-        }
-        return runtime.dispatchImeEvent(.preedit(text, cursorUTF8: cursorUTF8, clauses: []), at: now)
+        perform(in: runtime, at: now) { $0.setMarked(markedText ?? "", selectionUTF16: selectedUTF16Range) }
     }
 
-    /// Commits any active marked/preedit text into the focused editor.
+    /// Commits any active marked text into the focused editor.
     @discardableResult
     public static func unmarkText<State>(in runtime: Runtime<State>, at now: Double) -> Bool {
-        guard !runtime.hasSecureFocus else { return false }
-        return runtime.finishComposition(at: now)
-    }
-
-    /// Returns the logical window-point caret rectangle at `utf16Offset` (falling back to the focused caret rect).
-    public static func caretRect<State>(
-        in runtime: Runtime<State>,
-        atUTF16Offset offset: Int
-    ) -> MotionRect {
-        let viewport = MotionRect.fromXYWH(0, 0, runtime.viewport.x, runtime.viewport.y)
-        if let fp = runtime.focusedPath,
-           let layout = runtime.accessibilityTextLayout(target: fp, clip: viewport),
-           let cells = layout.cells(unit: .utf16, pixelScale: 1),
-           !cells.isEmpty {
-            let target = Int32(clamping: max(0, offset))
-            if let cell = cells.first(where: { target >= $0.start && target < $0.end }) {
-                let x = cell.rtl ? (cell.x + cell.width) : cell.x
-                return MotionRect.fromXYWH(Float(x), Float(cell.y), 2, Float(max(1, cell.height)))
-            }
-            if let prev = cells.last(where: { $0.end <= target }) {
-                let x = prev.rtl ? prev.x : (prev.x + prev.width)
-                return MotionRect.fromXYWH(Float(x), Float(prev.y), 2, Float(max(1, prev.height)))
-            }
-            if let first = cells.first {
-                return MotionRect.fromXYWH(Float(first.x), Float(first.y), 2, Float(max(1, first.height)))
-            }
-        }
-        return runtime.focusedCaretRect() ?? MotionRect.fromXYWH(0, 0, 2, 18)
-    }
-
-    /// Returns logical window-point selection rectangles for `utf16Range`, merged per visual line.
-    public static func selectionRects<State>(
-        in runtime: Runtime<State>,
-        forUTF16Range range: Range<Int>
-    ) -> [MotionRect] {
-        guard !range.isEmpty else {
-            return [caretRect(in: runtime, atUTF16Offset: range.lowerBound)]
-        }
-        let viewport = MotionRect.fromXYWH(0, 0, runtime.viewport.x, runtime.viewport.y)
-        guard let fp = runtime.focusedPath,
-              let layout = runtime.accessibilityTextLayout(target: fp, clip: viewport),
-              let cells = layout.cells(unit: .utf16, pixelScale: 1) else {
-            return [caretRect(in: runtime, atUTF16Offset: range.lowerBound)]
-        }
-        let lo = Int32(clamping: range.lowerBound)
-        let hi = Int32(clamping: range.upperBound)
-        var byLine: [(line: Int32, rect: MotionRect)] = []
-        for cell in cells where cell.end > lo && cell.start < hi {
-            guard cell.height > 0 else { continue }
-            let r = MotionRect.fromXYWH(Float(cell.x), Float(cell.y), Float(max(1, cell.width)), Float(cell.height))
-            if let lastIdx = byLine.indices.last, byLine[lastIdx].line == cell.line {
-                let old = byLine[lastIdx].rect
-                byLine[lastIdx].rect = MotionRect(
-                    left: min(old.left, r.left),
-                    top: min(old.top, r.top),
-                    right: max(old.right, r.right),
-                    bottom: max(old.bottom, r.bottom)
-                )
-            } else {
-                byLine.append((cell.line, r))
-            }
-        }
-        return byLine.isEmpty ? [caretRect(in: runtime, atUTF16Offset: range.lowerBound)] : byLine.map(\.rect)
-    }
-
-    /// Hit-tests `point` (in logical window points) to the closest UTF-16 offset in the focused editor.
-    public static func closestUTF16Offset<State>(
-        in runtime: Runtime<State>,
-        to point: Vec2
-    ) -> Int {
-        guard let snap = snapshot(of: runtime), !snap.isSecure else { return 0 }
-        let viewport = MotionRect.fromXYWH(0, 0, runtime.viewport.x, runtime.viewport.y)
-        guard let fp = runtime.focusedPath,
-              let layout = runtime.accessibilityTextLayout(target: fp, clip: viewport),
-              let cells = layout.cells(unit: .utf16, pixelScale: 1),
-              !cells.isEmpty else {
-            return snap.selectedUTF16.upperBound
-        }
-        let px = Double(point.x)
-        let py = Double(point.y)
-        // Pick the closest visual line vertically, then the closest cell edge horizontally.
-        var bestLine: Int32 = cells[0].line
-        var bestLineDist = Double.infinity
-        for cell in cells {
-            let cy = cell.y + cell.height * 0.5
-            let dy = py < cell.y ? (cell.y - py) : (py > cell.y + cell.height ? (py - (cell.y + cell.height)) : 0)
-            let score = dy > 0 ? (dy + 10_000) : abs(py - cy)
-            if score < bestLineDist {
-                bestLineDist = score
-                bestLine = cell.line
-            }
-        }
-        let lineCells = cells.filter { $0.line == bestLine }
-        var bestOffset = Int(lineCells[0].start)
-        var bestDist = Double.infinity
-        for cell in lineCells {
-            let leadingX = cell.rtl ? (cell.x + cell.width) : cell.x
-            let trailingX = cell.rtl ? cell.x : (cell.x + cell.width)
-            let dLead = abs(px - leadingX)
-            if dLead < bestDist {
-                bestDist = dLead
-                bestOffset = Int(cell.start)
-            }
-            let dTrail = abs(px - trailingX)
-            if dTrail < bestDist {
-                bestDist = dTrail
-                bestOffset = Int(cell.end)
-            }
-        }
-        return max(0, min(bestOffset, snap.utf16Length))
+        perform(in: runtime, at: now) { $0.unmark() }
     }
 }

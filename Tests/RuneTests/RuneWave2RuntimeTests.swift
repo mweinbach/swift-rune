@@ -91,7 +91,8 @@ final class RuneWave2RuntimeTests: XCTestCase {
         XCTAssertEqual(item.files.count, 1)
         XCTAssertEqual(item.text, "a.png")
         XCTAssertTrue(item.withinApp)
-        XCTAssertTrue(DragItem.pastThreshold(from: .zero, to: Vec2(5, 0)))
+        XCTAssertTrue(DragItem.pastThreshold(from: .zero, to: Vec2(5, 0), threshold: 4))
+        XCTAssertTrue(DragItem.pastThreshold(from: .zero, to: Vec2(DragItem.defaultThreshold + 1, 0)))
         XCTAssertFalse(DragItem.pastThreshold(from: .zero, to: Vec2(2, 2)))
 
         struct State {

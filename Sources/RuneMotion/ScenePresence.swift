@@ -1,17 +1,30 @@
 import Foundation
 
 extension Scene {
+    /// Presence effects remain enabled at any population. Kept for source compatibility.
+    @available(*, deprecated, message: "Presence blur no longer has a concurrent limit")
+    public static let maxConcurrentPresenceBlurs = Int.max
+
+    /// Count only live nodes, without bookkeeping on every phase transition.
+    public func activePresenceBlurs() -> Int {
+        guard !reducedMotion else { return 0 }
+        return nodes.indices.reduce(into: 0) { count, i in
+            if nodes[i].alive && presence(i).hasActiveBlur { count += 1 }
+        }
+    }
+
     // MARK: - Presence & Tree Lifecycle
 
     /// Keyed node enters, lands (`Mount.initial`), or revives if exiting.
-    /// When `spec.parent` sits inside a newly entering subtree (`opacity < 0.5`), the child
-    /// rides that parent unless a `delay` was requested (via `insertDelayed`).
+    /// Only a plain default fade rides an entering ancestor. Explicit child motion
+    /// and stagger delays survive when both nodes mount in the same commit.
     public mutating func insert(_ id: NodeId, _ spec: NodeSpec, _ mount: Mount) {
         insertDelayed(id, spec, mount, delay: 0.0)
     }
 
     /// Inserts with a delayed start (held at the insertion effect for `delay` seconds before moving).
     public mutating func insertDelayed(_ id: NodeId, _ spec: NodeSpec, _ mount: Mount, delay: Float) {
+        mutationGen &+= 1
         let transition = spec.transition ?? .none
         if let existing = slot(id) {
             // Ensure parent linkage stays up-to-date if reparented in compat commit or callers.
@@ -19,17 +32,22 @@ extension Scene {
             if oldParentId != spec.parent {
                 reparentSlot(existing, to: spec.parent)
             }
-            nodes[existing].transition = transition
-            let exiting = nodes[existing].presence.isExiting
+            setNodeTransition(existing, transition)
+            nodes[existing].exitDelay = spec.exitDelay
+            let exiting = isExiting(existing)
             if exiting && mount == .initial {
                 triggerPresentNow(existing)
                 setFrame(id, spec.frame, LayoutAnim.instant)
                 return
             }
             if exiting {
-                revive(existing)
+                if exitWaiting(existing) {
+                    triggerPresentNow(existing)
+                } else {
+                    revive(existing)
+                }
             }
-            if nodes[existing].frame != spec.frame && nodes[existing].path == nil {
+            if nodes[existing].frame != spec.frame && !nodes[existing].hasPath {
                 setFrame(id, spec.frame, LayoutAnim(MotionTokens.REFLOW))
             }
             return
@@ -47,27 +65,60 @@ extension Scene {
         } else {
             baseEnter = Anim(curve: Curve.from(transition.enterSpring))
         }
-        let baseDelay: Float = baseEnter.delay.isFinite ? max(0.0, baseEnter.delay) : 0.0
+        var fxEntrance = transitionOpacityMotion[id.rawValue]?.enter
+        let fxDelay = Self.safeDelay(fxEntrance?.delay ?? 0)
+        let baseDelay = Self.safeDelay(baseEnter.delay)
         let extraDelay: Float = delay.isFinite ? max(0.0, delay) : 0.0
         let totalDelay = baseDelay + extraDelay
-        let plain = totalDelay <= 0.0 && transition.insertion == Transition.opacity.insertion
-        let ridesParent = hasEnteringAncestorBelowHalf(parentIdx, plain: plain)
-        let ins = transition.insertion.kitRules(removal: false)
+        var ins = transition.insertion.kitRules(removal: false)
+        let hasDelay = totalDelay > 0 || fxDelay > 0
+        let plain = !hasDelay && ins.isOpacityOnly && ins.zeroOpacity == 0 && ins.opacityWindow == (0, 1)
+        var ridesParent = false
+        var ancestorFading = false
+        var ancestor = parentIdx
+        ancestors: while ancestor != Self.noneIdx {
+            let parent = nodes[Int(ancestor)]
+            switch presence(Int(ancestor)) {
+            case .present: break
+            case .entering(let from, let to):
+                let progress = presenceNow(parent.id)
+                let effects = presenceOpacityNow(Int(ancestor), progress)
+                if plain {
+                    ridesParent = min(progress, effects) < 0.5
+                    break ancestors
+                }
+                if effects < 0.5, from.0 < 1, from.0 <= (ins.zeroOpacity ?? 1),
+                   sampleFxSplit(from, to, progress, effects, reduced: reducedMotion).0 < 0.5 {
+                    ancestorFading = true
+                }
+            case .exiting:
+                ridesParent = true
+                break ancestors
+            }
+            ancestor = parent.parent
+        }
+        // Preserve the child's movement without multiplying two simultaneous fades.
+        if !plain, !ridesParent, ancestorFading, !hasDelay, fxEntrance == nil,
+           (ins.zeroOpacity ?? 1) < 1, ins.opacityWindow == (0, 1) {
+            ins.zeroOpacity = 1
+            ridesParent = reducedMotion
+        }
         let shouldAnimate = (mount == .animated) && !ridesParent && !ins.showsNothing
 
         var entrance = baseEnter
+        if !ins.isOpacityOnly { entrance.preservesReducedEasing = false }
         entrance.delay = totalDelay
-        let acts = nodes[i].phaseStep(
-            exiting: &exitingNodes,
-            .mount(ins: ins, animate: shouldAnimate, entrance: entrance)
+        fxEntrance?.delay = fxDelay + extraDelay
+        if !ins.isOpacityOnly { fxEntrance?.preservesReducedEasing = false }
+        let acts = phaseStep(i, .mount(ins: ins, animate: shouldAnimate, entrance: entrance, fxEntrance: fxEntrance)
         )
         applyPhaseActs(i, acts)
     }
 
     public mutating func setTransition(_ id: NodeId, _ transition: Transition) {
         guard let i = slot(id) else { return }
-        if !nodes[i].presence.isExiting {
-            nodes[i].transition = transition
+        if !isExiting(i) {
+            setNodeTransition(i, transition)
             nodes[i].compatHadTransition = true
         }
     }
@@ -117,33 +168,115 @@ extension Scene {
         }
     }
 
+    /// Override just the opacity and blur curves of a transition. Scale,
+    /// offset, reveal and path drawing keep their authored spatial timing.
+    public mutating func setTransitionOpacityMotion(_ id: NodeId, enter: Anim<Float>, exit: Anim<Float>) {
+        transitionOpacityMotion[id.rawValue] = (enter: enter, exit: exit)
+    }
+
+    /// Convenience overload accepting `AnimConvertible` values (`Curve`, `Spring`, `SpringPair`).
+    public mutating func setTransitionOpacityMotion<E: AnimConvertible, X: AnimConvertible>(
+        _ id: NodeId,
+        enter: E,
+        exit: X
+    ) {
+        transitionOpacityMotion[id.rawValue] = (enter: enter.intoAnim(Float.self), exit: exit.intoAnim(Float.self))
+    }
+
+    /// Convenience overload accepting `Anim<Float>` for enter and `AnimConvertible` for exit.
+    public mutating func setTransitionOpacityMotion<X: AnimConvertible>(
+        _ id: NodeId,
+        enter: Anim<Float>,
+        exit: X
+    ) {
+        transitionOpacityMotion[id.rawValue] = (enter: enter, exit: exit.intoAnim(Float.self))
+    }
+
+    /// Convenience overload accepting `AnimConvertible` for enter and `Anim<Float>` for exit.
+    public mutating func setTransitionOpacityMotion<E: AnimConvertible>(
+        _ id: NodeId,
+        enter: E,
+        exit: Anim<Float>
+    ) {
+        transitionOpacityMotion[id.rawValue] = (enter: enter.intoAnim(Float.self), exit: exit)
+    }
+
+    /// Removes any curve override installed by `setTransitionOpacityMotion` for `id`, falling back to
+    /// `Transition.springs`.
+    public mutating func clearTransitionOpacityMotion(_ id: NodeId) {
+        if !transitionOpacityMotion.isEmpty {
+            transitionOpacityMotion.removeValue(forKey: id.rawValue)
+        }
+    }
+
+    @inline(__always)
+    private static func safeDelay(_ delay: Float) -> Float {
+        delay.isFinite ? max(0, delay) : 0
+    }
+
+    @inline(__always)
+    internal func presenceOpacityNow(_ i: Int, _ progress: Float) -> Float {
+        currentValue(i, Props.PRESENCE_OPACITY) ?? progress
+    }
+
+    internal func effectsEntrance(_ i: Int, fallback: Anim<Float>, isOpacityOnly: Bool) -> Anim<Float>? {
+        var anim = transitionOpacityMotion[nodes[i].id.rawValue]?.enter
+        if anim == nil, hasTrack(i, Props.PRESENCE_OPACITY) { anim = fallback }
+        if !isOpacityOnly { anim?.preservesReducedEasing = false }
+        return anim
+    }
+
     internal func enterAnim(_ i: Int) -> Anim<Float> {
         if !transitionMotion.isEmpty, let pair = transitionMotion[nodes[i].id.rawValue] {
             return pair.enter
         }
-        return Anim(curve: Curve.from(nodes[i].transition.enterSpring))
+        return Anim(curve: Curve.from(nodeTransition(i).enterSpring))
     }
 
     internal func exitAnim(_ i: Int) -> Anim<Float> {
         if !transitionMotion.isEmpty, let pair = transitionMotion[nodes[i].id.rawValue] {
             return pair.exit
         }
-        return Anim(curve: Curve.from(nodes[i].transition.exitSpring))
+        return Anim(curve: Curve.from(nodeTransition(i).exitSpring))
     }
 
     /// Keyed node leaves; stays mounted and drawn until its exit settles (or fades invisible).
     public mutating func remove(_ id: NodeId) {
-        guard let i = slot(id) else { return }
-        if !nodes[i].alive || nodes[i].presence.isExiting { return }
+        removeDelayed(id, delay: 0)
+    }
+
+    /// Start an exit after the requested stagger. An interrupted entrance
+    /// reverses immediately. A reinsert during the delay cancels it cleanly.
+    public mutating func removeDelayed(_ id: NodeId, delay: Float) {
+        guard let i = slot(id), nodes[i].alive, !isExiting(i) else { return }
+        mutationGen &+= 1
         let p = presenceNow(id)
-        let rem = nodes[i].transition.removal.kitRules(removal: true)
-        let exit = exitAnim(i)
-        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .exit(rem: rem, exit: exit, p: p))
-        if nodes[i].presence.isExiting { exitingSlot = UInt32(i) }
+        let effects = presenceOpacityNow(i, p)
+        let rem = nodeTransition(i).removal.kitRules(removal: true)
+        let extra = presence(i).isEntering ? 0 : Self.safeDelay(delay)
+        var exit = exitAnim(i)
+        exit.delay = Self.safeDelay(exit.delay) + extra
+        exit.preservesReducedEasing = false
+        var fxExit = transitionOpacityMotion[id.rawValue]?.exit
+        if let delay = fxExit?.delay {
+            fxExit?.delay = Self.safeDelay(delay) + extra
+            fxExit?.preservesReducedEasing = false
+        } else if hasTrack(i, Props.PRESENCE_OPACITY) {
+            fxExit = exit
+        }
+        let event = PhaseEvent.exit(rem: rem, exit: exit, p: p, effects: effects, fxExit: fxExit)
+        let acts = phaseStep(i, event)
+        if isExiting(i) { exitingSlot = UInt32(i) }
         applyPhaseActs(i, acts)
     }
 
-    /// Removes a node and its subtree immediately without running an exit transition, reporting them in `exited`.
+    private func exitWaiting(_ i: Int) -> Bool {
+        guard let spatial = hotTracks[nodes[i].hotSlot][Int(Props.PRESENCE.id.rawValue)],
+              store.isWaitingToStart(spatial) else { return false }
+        guard let effects = hotTracks[nodes[i].hotSlot][Int(Props.PRESENCE_OPACITY.id.rawValue)] else { return true }
+        return store.isWaitingToStart(effects)
+    }
+
     public mutating func unmount(_ id: NodeId) {
         guard let i = slot(id), nodes[i].alive else { return }
         removeNow(i)
@@ -151,76 +284,52 @@ extension Scene {
 
     /// Lands an entering node at rest immediately (`enter_now`).
     public mutating func enterNow(_ id: NodeId) {
-        guard let i = slot(id), nodes[i].presence.isEntering else { return }
+        guard let i = slot(id), presence(i).isEntering else { return }
         triggerPresentNow(i)
     }
 
     /// Lands an entrance only if it is still waiting at the start (`p < 1e-3`).
     public mutating func landWaiting(_ id: NodeId) {
-        guard let i = slot(id), nodes[i].presence.isEntering else { return }
+        guard let i = slot(id), presence(i).isEntering else { return }
         let p = presenceNow(id)
-        guard p < 1e-3 else { return }
+        guard p < 1e-3, presenceOpacityNow(i, p) < 1e-3 else { return }
         triggerPresentNow(i)
     }
 
     /// Re-runs an already present node's entrance from `0 -> 1`.
     public mutating func reenter(_ id: NodeId) {
-        guard let i = slot(id), nodes[i].alive, nodes[i].presence.isPresent else { return }
-        trackSet(i, Props.PRESENCE, 0.0)
-        let ins = nodes[i].transition.insertion.kitRules(removal: false)
-        let entrance = enterAnim(i)
-        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .revive(ins: ins, entrance: entrance, p: 0.0))
-        applyPhaseActs(i, acts)
+        guard let i = slot(id), nodes[i].alive, isResting(i) else { return }
+        mutationGen &+= 1
+        trackSet(i, Props.PRESENCE, 0)
+        if transitionOpacityMotion[id.rawValue] != nil || hasTrack(i, Props.PRESENCE_OPACITY) {
+            trackSet(i, Props.PRESENCE_OPACITY, 0)
+        }
+        revive(i)
     }
-
-    // MARK: - Internal Presence Helpers
 
     internal mutating func revive(_ i: Int) {
         let p = presenceNow(nodes[i].id)
-        let ins = nodes[i].transition.insertion.kitRules(removal: false)
-        let entrance = enterAnim(i)
-        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .revive(ins: ins, entrance: entrance, p: p))
+        let effects = presenceOpacityNow(i, p)
+        let ins = nodeTransition(i).insertion.kitRules(removal: false)
+        var entrance = enterAnim(i)
+        if !ins.isOpacityOnly { entrance.preservesReducedEasing = false }
+        let fx = effectsEntrance(i, fallback: entrance, isOpacityOnly: ins.isOpacityOnly)
+        let event = PhaseEvent.revive(ins: ins, entrance: entrance, p: p, effects: effects, fxEntrance: fx)
+        let acts = phaseStep(i, event)
         applyPhaseActs(i, acts)
     }
 
     internal mutating func triggerPresentNow(_ i: Int) {
-        let ins = nodes[i].transition.insertion.kitRules(removal: false)
-        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .land(ins: ins))
+        let ins = nodeTransition(i).insertion.kitRules(removal: false)
+        let acts = phaseStep(i, .land(ins: ins))
         applyPhaseActs(i, acts)
     }
 
     internal func presenceNow(_ id: NodeId) -> Float {
-        guard let i = slot(id), let tid = nodes[i].tracks[Int(Props.PRESENCE.id.rawValue)] else {
+        guard let i = slot(id), let tid = hotTracks[nodes[i].hotSlot][Int(Props.PRESENCE.id.rawValue)] else {
             return 1.0
         }
         return sample(tid)?.0.first ?? 1.0
-    }
-
-    private func hasEnteringAncestorBelowHalf(_ startParent: UInt32, plain: Bool) -> Bool {
-        var p = startParent
-        while p != Self.noneIdx {
-            let pi = Int(p)
-            switch nodes[pi].presence {
-            case .present:
-                if plain {
-                    p = nodes[pi].parent
-                } else {
-                    return false
-                }
-            case .entering:
-                let pv: Float
-                if let tid = nodes[pi].tracks[Int(Props.PRESENCE.id.rawValue)],
-                   let (vals, _) = sample(tid), let first = vals.first {
-                    pv = first
-                } else {
-                    pv = 1.0
-                }
-                return pv < 0.5
-            case .exiting:
-                return true
-            }
-        }
-        return false
     }
 
     /// Returns whether any ancestor of `id` currently has an active entering presence transition.
@@ -229,8 +338,10 @@ extension Scene {
         var p = nodes[i].parent
         while p != Self.noneIdx {
             let pi = Int(p)
-            if nodes[pi].presence.isEntering {
-                if let tid = nodes[pi].tracks[Int(Props.PRESENCE.id.rawValue)] {
+            if presence(pi).isEntering {
+                if let fx = hotTracks[nodes[pi].hotSlot][Int(Props.PRESENCE_OPACITY.id.rawValue)],
+                   store.isActive(fx) || (sample(fx)?.0.first ?? 1) < 0.999 { return true }
+                if let tid = hotTracks[nodes[pi].hotSlot][Int(Props.PRESENCE.id.rawValue)] {
                     if store.isActive(tid) {
                         return true
                     }
@@ -251,21 +362,30 @@ extension Scene {
         for act in acts {
             switch act {
             case let .anchor(a):
-                nodes[i].anchor = a
+                if !equalLaneBits(a, nodeAnchor(i)) { snapshotVisuals(i) }
+                setNodeAnchor(i, a)
             case let .reveal(rv):
-                nodes[i].reveal = rv
+                setNodeReveal(i, rv)
             case let .land(v):
                 trackSet(i, Props.PRESENCE, v)
             case let .landIfNeeded(v):
-                if hasTrack(i, Props.PRESENCE) || nodes[i].tracks[Int(Props.PRESENCE.id.rawValue)] != nil {
+                if hasTrack(i, Props.PRESENCE) || hotTracks[nodes[i].hotSlot][Int(Props.PRESENCE.id.rawValue)] != nil {
                     trackSet(i, Props.PRESENCE, v)
                 }
             case .ensure:
-                if !hasTrack(i, Props.PRESENCE) && nodes[i].tracks[Int(Props.PRESENCE.id.rawValue)] == nil {
+                if !hasTrack(i, Props.PRESENCE) && hotTracks[nodes[i].hotSlot][Int(Props.PRESENCE.id.rawValue)] == nil {
                     trackSet(i, Props.PRESENCE, 1.0)
                 }
             case let .run(target, anim):
                 trackAnimate(i, Props.PRESENCE, target, anim)
+            case let .landFx(value):
+                trackSet(i, Props.PRESENCE_OPACITY, value)
+            case let .landFxIfTracked(value):
+                if hasTrack(i, Props.PRESENCE_OPACITY) { trackSet(i, Props.PRESENCE_OPACITY, value) }
+            case let .ensureFx(value):
+                if !hasTrack(i, Props.PRESENCE_OPACITY) { trackSet(i, Props.PRESENCE_OPACITY, value) }
+            case let .runFx(target, anim):
+                trackAnimate(i, Props.PRESENCE_OPACITY, target, anim)
             case .dirty:
                 markDirty(i)
             case .retire:

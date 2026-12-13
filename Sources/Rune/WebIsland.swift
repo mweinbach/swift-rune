@@ -33,6 +33,7 @@ internal final class IslandControl: @unchecked Sendable {
     let canvasId: String
     private let lock = NSLock()
     private var mounted = false
+    private var failure: String?
     private var unmountRequestedFlag = false
     private var redrawRequestedFlag = false
     private var wake: (@Sendable () -> Void)?
@@ -59,8 +60,22 @@ internal final class IslandControl: @unchecked Sendable {
 
     func markMounted(_ mounted: Bool) {
         lock.lock()
+        if mounted { failure = nil }
         self.mounted = mounted
         lock.unlock()
+    }
+
+    func fail(_ reason: String) {
+        lock.lock()
+        failure = reason
+        mounted = false
+        lock.unlock()
+    }
+
+    var mountError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failure
     }
 
     var isMounted: Bool {
@@ -105,6 +120,15 @@ internal final class IslandControl: @unchecked Sendable {
         if first { notify() }
     }
 
+    func disconnect() {
+        lock.lock()
+        mounted = false
+        wake = nil
+        redrawRequestedFlag = false
+        unmountRequestedFlag = true
+        lock.unlock()
+    }
+
     func notify() {
         lock.lock()
         let w = wake
@@ -131,6 +155,9 @@ public struct IslandHandle: Sendable, Hashable, CustomDebugStringConvertible {
 
     /// Whether this island is currently mounted and has not been asked to unmount.
     public var isMounted: Bool { inner.isMounted }
+
+    /// A startup or mount failure. A pending or normally unmounted island has no error.
+    public var mountError: String? { inner.mountError }
 
     /// Schedules a redraw on this island's canvas without disturbing sibling islands.
     public func requestRedraw() { inner.requestRedraw() }
@@ -161,6 +188,10 @@ public struct WebIsland<State> {
     public internal(set) var fallbackSize: Vec2 = Vec2(640, 480)
     public internal(set) var isFitContentHeight: Bool = false
     public internal(set) var isTransparent: Bool = false
+    public internal(set) var isClickThroughEmpty: Bool = false
+    public internal(set) var preservesHostFocus: Bool = false
+    internal var onFrameDrawnHandler: ((Runtime<State>) -> Void)?
+    internal var onFocusExitHandler: ((inout State, FocusExit, inout Tx) -> Void)?
     public internal(set) var onKeyHandler: Runtime<State>.KeyHandlerFn? = nil
     public internal(set) var onFocusHandler: ((inout State, Bool, inout Tx) -> Void)? = nil
     public internal(set) var onReadyHandler: ((WindowHandle) -> Void)? = nil
@@ -193,6 +224,34 @@ public struct WebIsland<State> {
         return copy
     }
 
+    /// Pass clicks and wheel events through empty areas of this island to the host page.
+    public func clickThroughEmpty(_ enabled: Bool = true) -> WebIsland<State> {
+        var copy = self
+        copy.isClickThroughEmpty = enabled
+        return copy
+    }
+
+    /// Keep the surrounding page's keyboard focus until a control on this island needs it.
+    public func preserveHostFocus(_ enabled: Bool = true) -> WebIsland<State> {
+        var copy = self
+        copy.preservesHostFocus = enabled
+        return copy
+    }
+
+    /// Observes a keyboard exit under `preserveHostFocus()`. Requesting focus
+    /// in the callback redirects the handoff to another control on this island.
+    public func onFocusExit(_ handler: @escaping (inout State, FocusExit, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.onFocusExitHandler = handler
+        return copy
+    }
+
+    /// Browser mounting configuration for this canvas, independent of sibling islands.
+    public var webAppConfig: WebAppConfig {
+        WebAppConfig(canvasId: canvasId, fitContentHeight: isFitContentHeight,
+                     transparent: isTransparent, clickThroughEmpty: isClickThroughEmpty, preserveHostFocus: preservesHostFocus)
+    }
+
     /// Unhandled key callback scoped to this island's canvas focus.
     public func onKey(_ f: @escaping Runtime<State>.KeyHandlerFn) -> WebIsland<State> {
         var copy = self
@@ -204,6 +263,14 @@ public struct WebIsland<State> {
     public func onFocus(_ f: @escaping (inout State, Bool, inout Tx) -> Void) -> WebIsland<State> {
         var copy = self
         copy.onFocusHandler = f
+        return copy
+    }
+
+    /// Inspect this canvas's retained tree and the shared state after drawing.
+    /// The primary app and each sibling have independent inspectors.
+    public func onFrameDrawn(_ f: @escaping (Runtime<State>) -> Void) -> Self {
+        var copy = self
+        copy.onFrameDrawnHandler = f
         return copy
     }
 
@@ -287,7 +354,7 @@ extension App {
     /// sibling island sharing `State` dirty and schedules its redraw. Returns an `IslandHandle`
     /// whose `unmount()` tears down only this island without affecting siblings. Use
     /// `webIslandWith(_:)` to configure size, `fitContentHeight`, transparency, or per-island
-    /// key/focus/ready hooks. Ignored on native.
+    /// key, focus, frame, and ready hooks. Ignored on native.
     @discardableResult
     public mutating func webIsland(_ canvasId: String, view: @escaping Runtime<State>.ViewFn) -> IslandHandle {
         webIslandWith(WebIsland(canvasId, view: view))

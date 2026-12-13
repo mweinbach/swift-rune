@@ -81,6 +81,15 @@ public struct FrameSample: Sendable, Equatable, Codable {
         return false
     }
 
+    func sanitized() -> Self {
+        var copy = self
+        copy.updateMs = Self.sanitize(copy.updateMs)
+        copy.renderMs = Self.sanitize(copy.renderMs)
+        copy.inputToFrameMs = Self.sanitize(copy.inputToFrameMs)
+        copy.gpuMs = Self.sanitize(copy.gpuMs)
+        return copy
+    }
+
     private static func sanitize(_ value: Double?) -> Double? {
         guard let value, value.isFinite, value >= 0 else { return nil }
         return value
@@ -116,8 +125,13 @@ public struct PercentileStats: Sendable, Equatable, Codable {
     }
 
     public static func compute(from values: [Double]) -> PercentileStats? {
-        guard !values.isEmpty else { return nil }
-        let sorted = values.sorted()
+        var scratch = values
+        return computeInPlace(&scratch)
+    }
+
+    static func computeInPlace(_ sorted: inout [Double]) -> PercentileStats? {
+        guard !sorted.isEmpty else { return nil }
+        sorted.sort { !$1.isTotallyOrdered(belowOrEqualTo: $0) }
         let n = sorted.count
         func percentile(_ q: Double) -> Double {
             let index = Swift.max(0, Swift.min(n - 1, Int(ceil(Double(n) * q)) - 1))
@@ -219,7 +233,7 @@ public final class PerfRecorder: @unchecked Sendable {
     public static let anomalyLogsPerSecondLimit: Int = 10
 
     private struct State {
-        var recentFrames: [FrameSample] = []
+        var recentFrames: FrameSampleWindow
         var totalFrames: UInt64 = 0
         var anomalyCount: UInt64 = 0
         var logSuppressedCount: UInt64 = 0
@@ -246,7 +260,8 @@ public final class PerfRecorder: @unchecked Sendable {
         self.windowMs = windowMs
         self.maxSpans = max(1, maxSpans)
         self.lock = PortableLock(
-            initialState: State(baseTimeNanos: Self.uptimeNanoseconds)
+            initialState: State(recentFrames: FrameSampleWindow(capacity: capacity),
+                                baseTimeNanos: Self.uptimeNanoseconds)
         )
     }
 
@@ -259,7 +274,8 @@ public final class PerfRecorder: @unchecked Sendable {
     /// Matches upstream `rune_perf::stats::Stats::accept`.
     @discardableResult
     public func accept(_ frame: FrameSample) -> Bool {
-        lock.withLock { state in
+        let frame = frame.sanitized()
+        return lock.withLock { state in
             state.totalFrames += 1
             if let work = frame.workMs {
                 state.lifetimeMaxWorkMs = state.lifetimeMaxWorkMs.map { max($0, work) } ?? work
@@ -268,13 +284,10 @@ public final class PerfRecorder: @unchecked Sendable {
                 state.lifetimeMaxAllocatedBytes = state.lifetimeMaxAllocatedBytes.map { max($0, alloc) } ?? alloc
             }
 
-            if state.recentFrames.count >= capacity {
-                state.recentFrames.removeFirst(state.recentFrames.count - capacity + 1)
-            }
             state.recentFrames.append(frame)
 
             let cutoff = frame.timestampMs > windowMs ? frame.timestampMs - windowMs : 0
-            state.recentFrames.removeAll { $0.timestampMs < cutoff }
+            state.recentFrames.prune(before: cutoff)
 
             guard frame.isAnomaly else { return false }
             state.anomalyCount += 1
@@ -296,7 +309,7 @@ public final class PerfRecorder: @unchecked Sendable {
     public func prune(nowMs: UInt64) {
         lock.withLock { state in
             let cutoff = nowMs > windowMs ? nowMs - windowMs : 0
-            state.recentFrames.removeAll { $0.timestampMs < cutoff }
+            state.recentFrames.prune(before: cutoff)
         }
     }
 
@@ -389,18 +402,22 @@ public final class PerfRecorder: @unchecked Sendable {
     }
 
     public var recentFrames: [FrameSample] {
+        Array(frameWindow)
+    }
+
+    var frameWindow: FrameSampleWindow {
         lock.withLock { $0.recentFrames }
     }
 
     public var recentAnomalies: [FrameSample] {
         lock.withLock { state in
-            Array(state.recentFrames.reversed().filter(\.isAnomaly).prefix(20))
+            state.recentFrames.latestAnomalies
         }
     }
 
     public var timedCount: Int {
         lock.withLock { state in
-            state.recentFrames.filter { $0.workMs != nil }.count
+            state.recentFrames.reduce(0) { $0 + ($1.workMs == nil ? 0 : 1) }
         }
     }
 
@@ -439,7 +456,7 @@ public final class PerfRecorder: @unchecked Sendable {
 
     public var allocatedBytesStats: PercentileStats? {
         let values = lock.withLock { state in
-            state.recentFrames.compactMap { $0.allocatedBytes.map(Double.init) }
+            state.recentFrames.compactMap { $0.allocatedBytes.map { Double($0) } }
         }
         return PercentileStats.compute(from: values)
     }

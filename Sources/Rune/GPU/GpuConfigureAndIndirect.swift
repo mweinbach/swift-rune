@@ -78,6 +78,45 @@ public enum LazyTextureInit {
             self.layers = layers
         }
 
+        private var endMip: UInt32 { baseMip + min(mips, .max - baseMip) }
+        private var endLayer: UInt32 { baseLayer + min(layers, .max - baseLayer) }
+
+        public func contains(_ sub: Subresource) -> Bool {
+            sub.mip >= baseMip && sub.mip < endMip && sub.layer >= baseLayer && sub.layer < endLayer
+        }
+
+        func covers(_ range: Self) -> Bool {
+            baseMip <= range.baseMip && baseLayer <= range.baseLayer
+                && endMip >= range.endMip && endLayer >= range.endLayer
+        }
+
+        func forEachSubresource(_ body: (Subresource) throws -> Void) rethrows {
+            for layer in baseLayer..<endLayer {
+                for mip in baseMip..<endMip { try body(.init(mip: mip, layer: layer)) }
+            }
+        }
+
+        /// Remove exactly one cell from a rectangular mip/layer range, keeping
+        /// at most two full-width slabs and the two residual strips on its row.
+        public func without(_ sub: Subresource) -> [Self] {
+            guard contains(sub) else { return [self] }
+            var parts = [Self]()
+            if sub.layer > baseLayer {
+                parts.append(.init(baseMip: baseMip, mips: mips, baseLayer: baseLayer, layers: sub.layer - baseLayer))
+            }
+            if sub.layer + 1 < endLayer {
+                parts.append(.init(baseMip: baseMip, mips: mips, baseLayer: sub.layer + 1,
+                                   layers: endLayer - (sub.layer + 1)))
+            }
+            if sub.mip > baseMip {
+                parts.append(.init(baseMip: baseMip, mips: sub.mip - baseMip, baseLayer: sub.layer, layers: 1))
+            }
+            if sub.mip + 1 < endMip {
+                parts.append(.init(baseMip: sub.mip + 1, mips: endMip - (sub.mip + 1), baseLayer: sub.layer, layers: 1))
+            }
+            return parts
+        }
+
         public static func single(mip: UInt32, layer: UInt32) -> SubresourceRange {
             SubresourceRange(baseMip: mip, mips: 1, baseLayer: layer, layers: 1)
         }
@@ -108,13 +147,32 @@ public enum LazyTextureInit {
                 let mask: UInt64 = count == 64 ? UInt64.max : ((1 << UInt64(count)) - 1)
                 return .inline(mask)
             }
-            let words = (count + 63) / 64
+            let words = (count - 1) / 64 + 1
             var bits = [UInt64](repeating: UInt64.max, count: words)
             let rem = count % 64
             if rem != 0 {
                 bits[words - 1] = (1 << UInt64(rem)) - 1
             }
             return .heap(bits)
+        }
+
+        static func empty(count: Int) -> UninitBits {
+            guard count > 64 else { return .inline(0) }
+            return .heap([UInt64](repeating: 0, count: (count - 1) / 64 + 1))
+        }
+
+        mutating func set(_ index: Int) {
+            guard index >= 0 else { return }
+            let bit = UInt64(1) << (index % 64)
+            switch self {
+            case .inline(let mask):
+                if index < 64 { self = .inline(mask | bit) }
+            case .heap(var words):
+                guard index / 64 < words.count else { return }
+                self = .inline(0)
+                words[index / 64] |= bit
+                self = .heap(words)
+            }
         }
 
         public func get(_ index: Int) -> Bool {
@@ -140,6 +198,7 @@ public enum LazyTextureInit {
             case var .heap(words):
                 let word = index / 64
                 if word < words.count {
+                    self = .inline(0)
                     words[word] &= ~(1 << UInt64(index % 64))
                     self = .heap(words)
                 }
@@ -235,32 +294,152 @@ public enum LazyTextureInit {
 
     /// Thread-safe lazy-initialization tracker with a fast path once fully initialized.
     public final class Tracker: @unchecked Sendable {
-        private let lock = NSLock()
-        private var anyUninit: Bool
-        private var state: State
+        private final class Storage {
+            let lock = NSLock()
+            let shape: Shape
+            var state: State
 
-        public init(mips: UInt32, layers: UInt32) {
-            let initial = State.new(shape: Shape(mips: mips, layers: layers))
-            self.state = initial
-            if case .initialized = initial {
-                self.anyUninit = false
-            } else {
-                self.anyUninit = true
+            init(shape: Shape, initialized: Bool) {
+                self.shape = shape
+                state = initialized ? .initialized : State.new(shape: shape)
             }
         }
 
+        private let storage: Storage
+        private let range: SubresourceRange
+
+        public convenience init(mips: UInt32, layers: UInt32) {
+            self.init(shape: Shape(mips: mips, layers: layers), initialized: false)
+        }
+
+        private init(shape: Shape, initialized: Bool) {
+            storage = Storage(shape: shape, initialized: initialized)
+            range = .init(baseMip: 0, mips: shape.mips, baseLayer: 0, layers: shape.layers)
+        }
+
+        private init(storage: Storage, range: SubresourceRange) {
+            self.storage = storage
+            self.range = range
+        }
+
+        /// A CPU-zeroed shared texture starts readable but remains discardable.
+        public static func initialized(mips: UInt32, layers: UInt32) -> Tracker {
+            Tracker(shape: Shape(mips: mips, layers: layers), initialized: true)
+        }
+
+        /// Translate texture-view operations to the backing texture's bitset.
+        /// Overlapping slices observe the same writes and discards.
+        public func view(_ local: SubresourceRange) -> Tracker? {
+            guard let absolute = bounded(local), absolute.layers == local.layers,
+                  absolute.mips == local.mips else { return nil }
+            if absolute == range { return self }
+            return Tracker(storage: storage, range: absolute)
+        }
+
+        private func bounded(_ local: SubresourceRange) -> SubresourceRange? {
+            guard local.baseMip < range.mips, local.baseLayer < range.layers,
+                  local.mips > 0, local.layers > 0 else { return nil }
+            return .init(baseMip: range.baseMip + local.baseMip, mips: min(local.mips, range.mips - local.baseMip),
+                         baseLayer: range.baseLayer + local.baseLayer, layers: min(local.layers, range.layers - local.baseLayer))
+        }
+
+        private func absolute(_ sub: Subresource) -> Subresource? {
+            guard sub.mip < range.mips, sub.layer < range.layers else { return nil }
+            return .init(mip: range.baseMip + sub.mip, layer: range.baseLayer + sub.layer)
+        }
+
+        /// Call after a pass that actually stored with discard. A subsequent
+        /// partial write, read or load must expose zeroes in this slice only.
+        public func markDiscarded(_ sub: Subresource) {
+            guard let sub = absolute(sub), let index = storage.shape.index(of: sub) else { return }
+            storage.lock.withLock {
+                var bits: UninitBits
+                switch storage.state {
+                case .initialized: bits = .empty(count: storage.shape.count)
+                case .uninitialized(_, let old): bits = old
+                }
+                storage.state = .initialized
+                bits.set(index)
+                storage.state = .uninitialized(shape: storage.shape, uninit: bits)
+            }
+        }
+
+        public func isUninit(_ sub: Subresource) -> Bool {
+            guard let sub = absolute(sub) else { return false }
+            return storage.lock.withLock { storage.state.isUninit(sub) }
+        }
+
         public var hasUninit: Bool {
-            lock.withLock { anyUninit }
+            storage.lock.withLock {
+                guard case .uninitialized = storage.state else { return false }
+                if range.mips == storage.shape.mips && range.layers == storage.shape.layers { return true }
+                for layer in range.baseLayer..<(range.baseLayer + range.layers) {
+                    for mip in range.baseMip..<(range.baseMip + range.mips) {
+                        if storage.state.isUninit(.init(mip: mip, layer: layer)) { return true }
+                    }
+                }
+                return false
+            }
+        }
+
+        func rootRange(_ local: SubresourceRange) -> SubresourceRange? { bounded(local) }
+
+        func rootSubresource(_ sub: Subresource) -> Subresource? { absolute(sub) }
+
+        var trackedRange: SubresourceRange { range }
+
+        public func uninitialized(in local: SubresourceRange) -> [Subresource] {
+            guard let bounds = bounded(local) else { return [] }
+            return storage.lock.withLock {
+                guard case .uninitialized = storage.state else { return [] }
+                var result: [Subresource] = []
+                bounds.forEachSubresource { sub in
+                    if storage.state.isUninit(sub) {
+                        result.append(.init(mip: sub.mip - range.baseMip, layer: sub.layer - range.baseLayer))
+                    }
+                }
+                return result
+            }
         }
 
         public func step(_ event: Event) -> [Effect] {
-            lock.withLock {
-                guard anyUninit else { return [] }
-                let effects = LazyTextureInit.step(state: &state, event: event)
-                if case .initialized = state {
-                    anyUninit = false
+            stepWith(event) { $0 }
+        }
+
+        /// Run zeroing and the first write under the same lock that publishes
+        /// initialization. The callback must not re-enter this tracker or a view.
+        func stepWith<Value>(_ event: Event, perform: ([Effect]) throws -> Value) rethrows -> Value {
+            let mapped: Event
+            switch event {
+            case let .attach(sub, load, store):
+                guard let sub = absolute(sub) else { return try perform([]) }
+                mapped = .attach(sub: sub, load: load, store: store)
+            case let .read(local):
+                guard let local = bounded(local) else { return try perform([]) }
+                mapped = .read(local)
+            case let .writeFull(local):
+                guard let local = bounded(local) else { return try perform([]) }
+                mapped = .writeFull(local)
+            case let .writePartial(local):
+                guard let local = bounded(local) else { return try perform([]) }
+                mapped = .writePartial(local)
+            }
+            return try storage.lock.withLock {
+                let prior = storage.state
+                var effects = LazyTextureInit.step(state: &storage.state, event: mapped)
+                if range.baseMip != 0 || range.baseLayer != 0 {
+                    for i in effects.indices {
+                        if case .clearSubresource(let sub) = effects[i] {
+                            effects[i] = .clearSubresource(.init(mip: sub.mip - range.baseMip,
+                                                                 layer: sub.layer - range.baseLayer))
+                        }
+                    }
                 }
-                return effects
+                do { return try perform(effects) }
+                catch {
+                    storage.state = prior
+                    throw error
+                }
             }
         }
     }
@@ -285,16 +464,34 @@ public struct GpuBufferUsage: OptionSet, Sendable, Equatable, Hashable {
     public static let queryResolve = GpuBufferUsage(rawValue: 1 << 9)
 }
 
-/// Validation for indirect compute dispatch arguments (`crates/rune-gpu/src/indirect.rs`).
+/// The Metal and WebGPU indirect draw layouts are four or five contiguous words.
+public enum IndirectDrawKind: Sendable, Equatable, Hashable {
+    case draw
+    case drawIndexed
+
+    public var stride: UInt64 {
+        self == .draw ? IndirectDispatchValidator.drawArgsSize : IndirectDispatchValidator.drawIndexedArgsSize
+    }
+
+    fileprivate var argumentName: String { self == .draw ? "DrawIndirectArgs" : "DrawIndexedIndirectArgs" }
+}
+
+/// Shared range checks for indirect compute and render commands.
 public enum IndirectDispatchValidator {
     /// Required byte alignment for `dispatch_workgroups_indirect` offsets in WebGPU and Metal.
-    public static let dispatchOffsetAlignment: UInt64 = 4
+    public static let indirectOffsetAlignment: UInt64 = 4
+    public static let dispatchOffsetAlignment = indirectOffsetAlignment
+    public static let drawArgsSize: UInt64 = 16
+    public static let drawIndexedArgsSize: UInt64 = 20
     /// Byte size of `DispatchIndirectArgs` (`[UInt32; 3]`, matching `MTLDispatchThreadgroupsIndirectArguments`).
     public static let dispatchArgsSize: UInt64 = 12
 
     public struct ValidationError: Error, Sendable, Equatable, CustomStringConvertible {
         public let message: String
         public init(_ message: String) { self.message = message }
+
+        // Keep interpolation and string construction outside successful command encoding.
+        @inline(never) init(reporting message: @autoclosure () -> String) { self.message = message() }
         public var description: String { message }
     }
 
@@ -305,23 +502,44 @@ public enum IndirectDispatchValidator {
         offset: UInt64,
         bufferSize: UInt64
     ) -> Result<Int, ValidationError> {
-        guard usage.contains(.indirect) else {
-            return .failure(ValidationError("dispatch_workgroups_indirect buffer is missing BufferUsages::INDIRECT"))
-        }
-        guard offset % dispatchOffsetAlignment == 0 else {
-            return .failure(ValidationError("dispatch_workgroups_indirect offset \(offset) must be a multiple of \(dispatchOffsetAlignment) bytes"))
-        }
-        let (end, overflow) = offset.addingReportingOverflow(dispatchArgsSize)
+        validateRange(call: "dispatch_workgroups_indirect", arguments: "DispatchIndirectArgs",
+                      usage: usage, offset: offset, bytes: dispatchArgsSize, bufferSize: bufferSize)
+    }
+
+    /// Checks every record, including the end pointer, before a single- or multi-draw.
+    public static func validateDraw(
+        callName: String, kind: IndirectDrawKind, usage: GpuBufferUsage,
+        offset: UInt64, count: UInt32, bufferSize: UInt64
+    ) -> Result<Int, ValidationError> {
+        let (bytes, overflow) = kind.stride.multipliedReportingOverflow(by: UInt64(count))
         guard !overflow else {
-            return .failure(ValidationError("dispatch_workgroups_indirect offset \(offset) overflows \(dispatchArgsSize)-byte DispatchIndirectArgs"))
+            return .failure(ValidationError(reporting: "\(callName) count \(count) overflows \(kind.stride)-byte \(kind.argumentName)"))
+        }
+        return validateRange(call: callName, arguments: kind.argumentName, usage: usage,
+                             offset: offset, bytes: bytes, bufferSize: bufferSize)
+    }
+
+    private static func validateRange(
+        call: String, arguments: String, usage: GpuBufferUsage,
+        offset: UInt64, bytes: UInt64, bufferSize: UInt64
+    ) -> Result<Int, ValidationError> {
+        guard usage.contains(.indirect) else {
+            return .failure(ValidationError(reporting: "\(call) buffer is missing BufferUsages::INDIRECT"))
+        }
+        guard offset % indirectOffsetAlignment == 0 else {
+            return .failure(ValidationError(reporting: "\(call) offset \(offset) must be a multiple of \(indirectOffsetAlignment) bytes"))
+        }
+        let (end, overflow) = offset.addingReportingOverflow(bytes)
+        guard !overflow else {
+            return .failure(ValidationError(reporting: "\(call) offset \(offset) overflows \(bytes)-byte \(arguments)"))
         }
         guard end <= bufferSize else {
-            return .failure(ValidationError("dispatch_workgroups_indirect range \(offset)..\(end) exceeds buffer size \(bufferSize)"))
+            return .failure(ValidationError(reporting: "\(call) range \(offset)..\(end) exceeds buffer size \(bufferSize)"))
         }
-        guard let intOffset = Int(exactly: offset) else {
-            return .failure(ValidationError("dispatch_workgroups_indirect offset \(offset) exceeds platform pointer width"))
+        guard Int(exactly: end) != nil, let start = Int(exactly: offset) else {
+            return .failure(ValidationError(reporting: "\(call) range \(offset)..\(end) exceeds platform pointer width"))
         }
-        return .success(intOffset)
+        return .success(start)
     }
 }
 
@@ -384,21 +602,16 @@ public enum D3d11InteropPolicy {
     /// Validates a bare Windows System32 DLL filename (non-empty, no path separators, drive prefixes,
     /// or embedded NULs) and returns its ASCII-lowercased cache key (`system_dll_cache_key`).
     public static func systemDllCacheKey(_ name: String) -> String? {
-        guard !name.isEmpty else { return nil }
-        for scalar in name.unicodeScalars {
-            if scalar == "\\" || scalar == "/" || scalar == ":" || scalar == "\0" {
-                return nil
-            }
-        }
-        return String(decoding: name.utf8.map { b in
-            (b >= 65 && b <= 90) ? (b + 32) : b
-        }, as: UTF8.self)
+        guard isValidSystemDllName(name) else { return nil }
+        guard name.utf8.contains(where: { (65...90).contains($0) }) else { return name }
+        return String(decoding: name.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
     }
 
-    /// Rejects empty DLL names or names containing path separators, drive prefixes, or embedded NULs
-    /// so System32-only loading never resolves from CWD or an attacker-controlled path.
+    /// Validate a bare filename directly in UTF-8 without allocating a cache key.
     public static func isValidSystemDllName(_ name: String) -> Bool {
-        systemDllCacheKey(name) != nil
+        !name.isEmpty && !name.utf8.contains { byte in
+            byte == 0 || byte == 0x2f || byte == 0x3a || byte == 0x5c
+        }
     }
 
     /// Validates dimensions for a shared D3D12/D3D11 render-target texture.

@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 
 // MARK: - CSS Color 4 `color(display-p3 ...)` Preprocessor (`crates/rune-image/src/svg/color.rs`)
 
@@ -407,82 +410,93 @@ public enum ImageSVGSecurity: Sendable {
         return false
     }
 
-    /// Preprocesses and validates raw or gzipped SVG/SVGZ bytes at `subDepth`, returning UTF-8
-    /// SVG text with `color(display-p3 ...)` rewritten to sRGB and nested `data:` image URLs validated.
+    /// Preflight the complete XML and resource graph before exposing a
+    /// document to either the native rasterizer or the browser.
     public static func prepareSVGText(
-        _ bytes: Data,
-        maxBytes: Int = maxSVGBytes,
-        subDepth: Int = 0,
-        subCount: inout Int
+        _ bytes: Data, maxBytes: Int = maxSVGBytes, subDepth: Int = 0, subCount: inout Int
     ) throws -> String {
-        guard bytes.count <= maxBytes else {
-            throw ImageLoadError("SVG is too large")
-        }
-        let raw: Data
-        if bytes.starts(with: [0x1f, 0x8b]) {
-            raw = try ImageGzip.decompress(bytes, maxBytes: maxBytes)
-        } else {
-            raw = bytes
-        }
-        guard let utf8 = String(data: raw, encoding: .utf8) else {
-            throw ImageLoadError("SVG is not UTF-8")
-        }
-        let maxXMLDepth = subDepth == 0 ? maxSVGDepth : maxSubSVGXMLDepth
-        if svgExceedsDepth(utf8, maxNested: maxXMLDepth, maxBytes: maxBytes) {
-            throw ImageLoadError("SVG exceeds maximum nesting depth of \(maxXMLDepth)")
-        }
-        try validateDataURLs(in: utf8, subDepth: subDepth, subCount: &subCount)
-        return ImageSVGColor.rewriteDisplayP3(utf8)
+        try prepareDocument(bytes, maxBytes: maxBytes, subDepth: subDepth, subCount: &subCount).markup
     }
 
-    /// Validates any `data:` image URIs inside `<image>` / `<feImage>` tags against header limits
-    /// and nested `data:image/svg+xml` depth/count/size caps.
+    internal static func prepareDocument(
+        _ bytes: Data, maxBytes: Int = maxSVGBytes, subDepth: Int = 0, subCount: inout Int
+    ) throws -> SVGDocument {
+        guard bytes.count <= maxBytes else { throw ImageLoadError("SVG is too large") }
+        let raw = bytes.starts(with: [0x1f, 0x8b]) ? try ImageGzip.decompress(bytes, maxBytes: maxBytes) : bytes
+        guard let text = String(data: raw, encoding: .utf8) else { throw ImageLoadError("SVG is not UTF-8") }
+        let depth = subDepth == 0 ? maxSVGDepth : maxSubSVGXMLDepth
+        if svgExceedsDepth(text, maxNested: depth, maxBytes: maxBytes) {
+            throw ImageLoadError("SVG exceeds maximum nesting depth of \(depth)")
+        }
+        let expanded = try expandDeclarations(text, maxBytes: maxBytes)
+        let normalized = ImageSVGColor.rewriteDisplayP3(expanded)
+        do {
+            let document = try SVGDocument(
+                normalized, maxDepth: depth, maxBytes: maxBytes, subDepth: subDepth, subCount: &subCount
+            )
+            try document.checkBudget(maxDepth: depth, maxBytes: maxBytes)
+            return document
+        } catch let error as SVGDiagnostic {
+            throw ImageLoadError(error.message)
+        }
+    }
+
+    /// Validates all image and filter image references with the same XML,
+    /// expansion and nested document limits as rasterization.
     public static func validateDataURLs(in text: String, subDepth: Int, subCount: inout Int) throws {
-        var searchStart = text.startIndex
-        while let dataRange = text.range(of: "data:", options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-            searchStart = dataRange.upperBound
-            // Locate end of attribute value (quote or whitespace).
-            let endIdx = text[dataRange.upperBound...].firstIndex { $0 == "\"" || $0 == "'" || $0 == ")" || $0 == ">" } ?? text.endIndex
-            let uriBody = String(text[dataRange.upperBound..<endIdx])
-            guard let comma = uriBody.firstIndex(of: ",") else { continue }
-            let meta = String(uriBody[..<comma])
-            let payloadStr = String(uriBody[uriBody.index(after: comma)...])
-            let parts = meta.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            let mime = parts.first ?? "text/plain"
-            let isBase64 = parts.contains("base64")
-            let decodedData: Data?
-            if isBase64 {
-                let compact = payloadStr.filter { !$0.isWhitespace }
-                decodedData = Data(base64Encoded: compact)
-            } else {
-                decodedData = payloadStr.removingPercentEncoding?.data(using: .utf8) ?? payloadStr.data(using: .utf8)
+        _ = try prepareDocument(
+            Data(text.utf8), maxBytes: subDepth == 0 ? maxSVGBytes : maxSubSVGBytes,
+            subDepth: subDepth, subCount: &subCount
+        )
+    }
+
+    /// Strip a leading DTD and expand only literal, local definitions. The
+    /// depth scanner has already checked nested expansion and attribute costs.
+    private static func expandDeclarations(_ text: String, maxBytes: Int) throws -> String {
+        guard text.contains("<!DOCTYPE") else { return text }
+        let input = Array(text.utf8)
+        var start = 0
+        var entities: [[UInt8]: [UInt8]] = [:]
+        while start < input.count {
+            if isAsciiWS(input[start]) { start += 1; continue }
+            if start == 0, input.starts(with: [0xef, 0xbb, 0xbf]) { start += 3; continue }
+            if startsWith(input, at: start, pattern: [60, 63]),
+               let end = findBytes(input, from: start + 2, pattern: [63, 62]) {
+                start = end + 2
+                continue
             }
-            guard let data = decodedData else { continue }
-            switch mime {
-            case "image/png", "image/jpg", "image/jpeg", "image/gif", "image/webp":
-                try ImageHeaderValidator.check(data, limits: .new())
-            case "image/svg+xml":
-                if subDepth >= maxSubSVGDepth {
-                    continue
+            if startsWith(input, at: start, pattern: [60, 33, 45, 45]),
+               let end = findBytes(input, from: start + 4, pattern: [45, 45, 62]) {
+                start = end + 3
+                continue
+            }
+            guard startsWith(input, at: start, pattern: Array("<!DOCTYPE".utf8)) else { return text }
+            start = scanDoctype(input, start: start + 9, entities: &entities)
+            break
+        }
+        guard !entities.isEmpty else { return String(decoding: input.dropFirst(start), as: UTF8.self) }
+        var frames: [([UInt8], Int)] = [(input, start)]
+        var out: [UInt8] = []
+        var available = maxBytes
+        let builtin = Set(["amp", "lt", "gt", "quot", "apos"].map { Array($0.utf8) })
+        while let (source, offset) = frames.popLast() {
+            var index = offset
+            while index < source.count {
+                if source[index] == 38, let (name, next) = parseEntityRef(source, start: index),
+                   !builtin.contains(name), let value = entities[name] {
+                    guard frames.count < 10, value.count <= available else {
+                        throw ImageLoadError("SVG entity expansion exceeds maximum byte budget")
+                    }
+                    available -= value.count
+                    frames.append((source, next))
+                    frames.append((value, 0))
+                    break
                 }
-                subCount += 1
-                if subCount > maxSubSVGCount {
-                    throw ImageLoadError("SVG exceeds maximum embedded SVG count of \(maxSubSVGCount)")
-                }
-                _ = try prepareSVGText(data, maxBytes: maxSubSVGBytes, subDepth: subDepth + 1, subCount: &subCount)
-            case "text/plain":
-                // Raster sniff only; never allow text/plain SVG fall-through.
-                if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-                    || data.starts(with: [0xff, 0xd8, 0xff])
-                    || data.starts(with: Array("GIF87a".utf8))
-                    || data.starts(with: Array("GIF89a".utf8))
-                    || (data.count >= 12 && data.prefix(4).elementsEqual(Array("RIFF".utf8)) && data.dropFirst(8).prefix(4).elementsEqual(Array("WEBP".utf8))) {
-                    try ImageHeaderValidator.check(data, limits: .new())
-                }
-            default:
-                break
+                out.append(source[index])
+                index += 1
             }
         }
+        return String(decoding: out, as: UTF8.self)
     }
 
     private static func isAsciiWS(_ b: UInt8) -> Bool {

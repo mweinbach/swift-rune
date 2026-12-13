@@ -8,6 +8,7 @@
 // linearly without re-segmenting the page.
 
 import Foundation
+import RuneMotion
 
 /// Affine scale + translation mapping `PositionedText` source coordinates onto window points
 /// (`runtime::selection::positioned::PositionedTransform`).
@@ -21,12 +22,8 @@ internal struct PositionedTransform: Sendable, Equatable {
     /// (`[x0, y0, x1, y1]`) with padding-plus-border `inset` (`[left, top, right, bottom]`) drawn at
     /// scale `z` (pass `1` for layout-space queries) (`PositionedTransform::from_window_box`).
     static func fromWindowBox(_ pt: PositionedText, inset: [Float], rect: [Float], z: Float) -> PositionedTransform {
-        let ox = rect[0] + inset[0] * z
-        let oy = rect[1] + inset[1] * z
-        let cw = max(rect[2] - rect[0] - (inset[0] + inset[2]) * z, 0)
-        let ch = max(rect[3] - rect[1] - (inset[1] + inset[3]) * z, 0)
-        let s: [Float] = pt.viewBoxSize != nil ? pt.scaleFor(contentW: cw, contentH: ch) : [z, z]
-        return PositionedTransform(ox: ox, oy: oy, sx: s[0], sy: s[1])
+        pageBox(pt, inset: Sides(top: inset[1], right: inset[2], bottom: inset[3], left: inset[0]),
+                rect: .fromXYWH(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]), scale: Vec2(z, z))
     }
 
     /// Maps a point in target space back into `PositionedText` source coordinates (`to_source`).
@@ -42,7 +39,7 @@ internal struct PositionedTransform: Sendable, Equatable {
 }
 
 /// One AccessKit `Role::TextRun` line of a `PositionedText` in window points (`a11y::text::runs::Line`).
-internal struct PositionedA11yRun: Sendable, Equatable {
+internal struct PositionedA11yRun: Sendable, Hashable {
     var range: Range<Int>
     var rect: [Float]
     var lengths: [UInt8]
@@ -50,6 +47,8 @@ internal struct PositionedA11yRun: Sendable, Equatable {
     var widths: [Float]
     var wordStarts: [UInt8]
     var continuesLine: Bool
+    var rtl: Bool = false
+    var spellingError: Bool = false
 }
 
 /// Flat, immutable per-chunk word-start indices for one `PositionedText` (`WordStarts`).
@@ -298,44 +297,28 @@ extension AccessibilityTreeBuilder {
         _ element: El<State>,
         nodeId: String,
         rect: MotionRect,
-        scale z: Float = 1
+        scale z: Float = 1,
+        liveScale: Vec2? = nil,
+        inset: Sides? = nil
     ) -> [AccessibilityNode]? {
         guard let pt = element._cold?.positionedTextPayload, positionedTextExposesRuns(element) else { return nil }
-        let pad = element.layout.padding
-        let bw = element.borderWidth
-        let inset = [pad.left + bw, pad.top + bw, pad.right + bw, pad.bottom + bw]
         let zz = max(z.isFinite ? z : 1, 1e-4)
-        let tf = PositionedTransform.fromWindowBox(pt, inset: inset, rect: [rect.left, rect.top, rect.right, rect.bottom], z: zz)
+        let tf = PositionedTransform.pageBox(pt, inset: inset ?? element.textContentInsets(scale: 1),
+                                             rect: rect, scale: liveScale ?? Vec2(zz, zz))
         guard let runs = A11yPositionedText.positionedLines(pt, tf) else { return nil }
-        let bytes = Array(pt.text.utf8)
-        return runs.enumerated().map { k, run in
-            let lo = min(run.range.lowerBound, bytes.count), hi = min(max(run.range.upperBound, lo), bytes.count)
-            var node = AccessibilityNode(
-                id: "\(nodeId)/run:\(k)",
-                role: .text,
-                value: String(decoding: bytes[lo..<hi], as: UTF8.self),
-                frame: MotionRect.fromXYWH(run.rect[0], run.rect[1], run.rect[2], run.rect[3]),
-                characterLengths: run.lengths,
-                characterPositions: run.positions,
-                characterWidths: run.widths,
-                wordStarts: run.wordStarts
-            )
-            node.roleNameOverride = "text-run"
-            return node
-        }
+        return AccessibilityTextProjection(pt.text, element: element).readerNodes(for: runs, nodeID: nodeId)
     }
 
     /// Whether a `positionedText` element publishes text runs: not secure and not
     /// `selectable(false)` (positioned text is selectable by default).
     internal static func positionedTextExposesRuns<State>(_ element: El<State>) -> Bool {
-        guard !element.isSecure else { return false }
-        return (element.runtimeExtras[El<State>.selectableExtraKey] as? Bool) ?? true
+        element.isSelectable
     }
 
     /// The text a `positionedText` element reads as its value (`a11y_drawn_text`), `nil` when secure.
     internal static func positionedTextValue<State>(_ element: El<State>) -> String? {
         guard !element.isSecure, let pt = element._cold?.positionedTextPayload else { return nil }
-        let text = pt.text
+        let text = AccessibilityTextProjection(pt.text, element: element).text
         return text.isEmpty ? nil : text
     }
 }

@@ -15,7 +15,7 @@ internal enum DesktopServicesHeadless {
         memoryEnv: String?,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        if CredentialsHeadlessFlag.shared.isHeadlessRuntimeNoted { return true }
+        if Credentials.isHeadlessRuntimeNoted { return true }
         if let memoryEnv, environment[memoryEnv] == "memory" { return true }
         if isRunningUnderTests(environment: environment) { return true }
         if HeadlessRun.current != nil { return true }
@@ -46,22 +46,45 @@ internal enum DesktopServicesHeadless {
     }
 }
 
-/// Process-wide default app id used by desktop services when options leave it unset
-/// (upstream `rune::set_app_id` / `tooling::app_id()`).
-///
-/// Set once early (for example from `App.appId(_:)` in `onReady`) so login items, Spotlight
-/// domains, and similar per-app registrations share one identifier.
+/// Own the winning identifier so a temporary substring may go out of scope.
+/// Conversion runs once, even if multiple threads race to register a default.
+internal final class AppIdSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    var id: String? { lock.withLock { value } }
+
+    func register(_ id: @autoclosure () -> String) {
+        lock.withLock {
+            if value == nil { value = id() }
+        }
+    }
+
+    func replace(with id: String?) {
+        lock.withLock { value = id }
+    }
+}
+
+/// Register a process-wide desktop application identifier before starting Rune.
+/// The first registration wins. Each window may override it using `App.appId(_:)`
+/// or `AppWindowSpec.appId(_:)`.
+public func setAppId(_ id: some StringProtocol) {
+    RuneAppIdentity.process.register(String(id))
+}
+
+/// Default application identity for desktop windows and system services.
 public enum RuneAppIdentity {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var value: String?
+    fileprivate static let process = AppIdSlot()
 
     /// The registered default app id, if any.
     public static var appId: String? {
-        lock.withLock { value }
+        process.id
     }
 
-    /// Registers the default app id used when service options do not override it.
+    /// Explicitly replace or clear the host's default. Existing Swift hosts can
+    /// continue to reconfigure this value. Use the free `setAppId(_:)` function
+    /// for one-time registration during startup.
     public static func setAppId(_ id: String?) {
-        lock.withLock { value = id }
+        process.replace(with: id)
     }
 }

@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 import RuneRef
 
 // MARK: - Linear text gradients (`rune_core::gradient`, upstream 3d3438bcd)

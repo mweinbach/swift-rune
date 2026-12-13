@@ -27,6 +27,30 @@ public struct Area: Sendable, Equatable {
 
     private let storage: Storage
 
+    internal var retainedBytes: Int {
+        var size = VisualFootprint()
+        size.add(VisualFootprint.objectHeader)
+        size.add(MemoryLayout<([[Vec2]], FillRule, [Float]?, [Vec2], [ShapeTriangulate.Triangle])>.stride)
+        size.contours(storage.contours)
+        if let bounds = storage.bounds { size.buffer(bounds) }
+        size.buffer(storage.vertices)
+        size.buffer(storage.triangles)
+        for face in storage.triangles { size.buffer(face.indices) }
+        return size.bytes
+    }
+    public private(set) var antiAliased = true
+
+    /// Keep the same geometry, but turn off coverage ramps on external edges.
+    internal func crisp() -> Area {
+        guard antiAliased else { return self }
+        var result = Area(storage: Storage(
+            contours: storage.contours, rule: storage.rule, bounds: storage.bounds,
+            vertices: storage.vertices, triangles: storage.triangles.map { ($0.indices, 0) }
+        ))
+        result.antiAliased = false
+        return result
+    }
+
     /// Triangulates the subpaths of `path` together under `rule`. Subpaths of fewer than 3 points add nothing.
     public init(_ path: Path, rule: FillRule = .nonZero) {
         let contours: [[Vec2]] = path.subpaths
@@ -114,7 +138,33 @@ public struct Area: Sendable, Equatable {
         guard !isEmpty, ShapeGradient.rotationApplies(radians, pivot) else { return self }
         let (sin, cos) = (sinf(radians), cosf(radians))
         let rot = { (p: Vec2) in ShapeGradient.rotatePoint(p, pivot: pivot, sin: sin, cos: cos) }
-        let contours = storage.contours.map { $0.map(rot) }
+        return mapGeometry(rot, triangles: storage.triangles)
+    }
+
+    /// Reuse the triangulation, reversing winding and its edge coverage mask
+    /// when the coordinate system is reflected.
+    public func transformed(_ matrix: Affine2) -> Area {
+        if isEmpty || matrix.isIdentity { return self }
+        let det = matrix.determinant
+        guard matrix.isFinite, det.isFinite, abs(det) > 1e-12 else { return Area(Path(), rule: rule) }
+        var triangles = storage.triangles
+        if det < 0 {
+            for index in triangles.indices {
+                let mask = triangles[index].aaMask
+                triangles[index].indices.swapAt(1, 2)
+                triangles[index].aaMask = (mask & 2) | ((mask & 1) << 2) | ((mask & 4) >> 2)
+            }
+        }
+        return mapGeometry(matrix.transformPoint, triangles: triangles)
+    }
+
+    public func transformed(_ values: [Float]) -> Area {
+        guard values.count == 6 else { return Area(Path(), rule: rule) }
+        return transformed(Affine2(values[0], values[1], values[2], values[3], values[4], values[5]))
+    }
+
+    private func mapGeometry(_ transform: (Vec2) -> Vec2, triangles: [ShapeTriangulate.Triangle]) -> Area {
+        let contours = storage.contours.map { $0.map(transform) }
         var bounds: [Float]? = nil
         for p in contours.joined() where p.x.isFinite && p.y.isFinite {
             if let b = bounds {
@@ -123,13 +173,15 @@ public struct Area: Sendable, Equatable {
                 bounds = [p.x, p.y, p.x, p.y]
             }
         }
-        return Area(storage: Storage(
+        var result = Area(storage: Storage(
             contours: contours,
             rule: storage.rule,
             bounds: bounds,
-            vertices: storage.vertices.map(rot),
-            triangles: storage.triangles
+            vertices: storage.vertices.map(transform),
+            triangles: triangles
         ))
+        result.antiAliased = antiAliased
+        return result
     }
 
     public func rotated(_ radians: Float, pivot: [Float]) -> Area {
@@ -146,6 +198,6 @@ public struct Area: Sendable, Equatable {
     }
 
     public static func == (lhs: Area, rhs: Area) -> Bool {
-        lhs.shares(rhs) || (lhs.storage.rule == rhs.storage.rule && lhs.storage.contours == rhs.storage.contours)
+        lhs.shares(rhs) || (lhs.antiAliased == rhs.antiAliased && lhs.storage.rule == rhs.storage.rule && lhs.storage.contours == rhs.storage.contours)
     }
 }

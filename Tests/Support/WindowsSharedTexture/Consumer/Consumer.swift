@@ -121,6 +121,10 @@ private enum Consumer {
         try publish(texture, 2)
         try producer.expect("value", "0")
         try verify(draw(renderer), firstImage, "first frame")
+        NativeSurface.releaseRemovedDevice()
+        guard let healthy = SharedTexture.adapterLUID, healthy == adapter else {
+            throw Failure("Device recovery discarded the live adapter")
+        }
         try producer.expect("wait 2", "2")
         try producer.expect("overwrite", "overwritten")
         try verify(draw(renderer), firstImage, "redraw after release")
@@ -186,7 +190,21 @@ private enum Consumer {
         try verify(HeadlessRunner.run(spec, args: referenceArgs).finalFrame, secondImage, "headless recovery")
         try producer.expect("wait 9", "9")
         try require(surface.lastError == nil, "Headless recovery did not clear the import error")
+
+        try producer.expect("reset", "reset")
+        let pending = try ProducerFence.fromD3D12NamedFence(fence, value: 10).withWaitMode(.deferUntilSignaled)
+        try publish(texture.withProducerFence(pending), 11)
+        try verify(draw(renderer), secondImage, "deferred import holds previous frame")
+        try producer.expect("value", "9")
+        try producer.expect("signal 10", "signaled")
+        try producer.expect("wait 10", "10")
+        try verify(draw(renderer), firstImage, "ready acquire fence")
+        try producer.expect("wait 11", "11")
+        try publish(texture.acquireFence(fence, value: 11), 12)
+        try verify(draw(renderer), firstImage, "named acquire and release")
+        try producer.expect("wait 12", "12")
         try producer.finish()
+        try validateSharedArrays(adapter: adapter)
         try validateWGLCompletions()
         try validateWGLAbandonment()
         let family = ProcessInfo.processInfo.environment["RUNE_TEST_D3D12_PRODUCER"] == nil ? "D3D11" : "D3D12"

@@ -1,6 +1,27 @@
 import Foundation
 import RuneMotion
 
+extension Runtime {
+    func webMirrorIndex(_ path: String) -> Int? {
+        guard let index = currentNodeIndex(path), TextUTF8Key.equalBytes(flatNodes[index].path, path) else { return nil }
+        return index
+    }
+
+    /// Apply the same visibility, modal and secure-subtree rules to actions
+    /// as to the controls reachable from the document.
+    func webMirrorActionAllowed(_ index: Int) -> Bool {
+        guard a11yAllowed(index), !flatNodes[index].el.a11yDisabled else { return false }
+        var cursor: Int? = index
+        while let i = cursor {
+            guard flatNodes.indices.contains(i) else { return false }
+            let node = flatNodes[i]
+            if node.el.isA11yHidden || node.el.opacity <= 0.01 || (i != index && node.el.isSecure) { return false }
+            cursor = node.parentIndex
+        }
+        return true
+    }
+}
+
 private enum WebAccessibilityJSONError: Error {
     case nonFiniteNumber
 }
@@ -474,6 +495,20 @@ final class WebAccessibilityProjection {
     private var lastFocus: String?
     private var lastLink: Int?
     private var lastScroll: [String: Vec2] = [:]
+    private struct Frame {
+        let commit, nonVirtual, scroll, layout, spatial: UInt64
+        let positioned: Int
+        let zoom: Float
+        let size: Vec2
+        let direction: String
+        let language: String?
+        let moving, reset, changed: Bool
+    }
+    private let inputs = WebMirrorInputs()
+    private var lastFrame: Frame?
+    private var publishedFrame: Frame?
+    private var schedule: WebA11yScheduleState = .clean
+    private var attempts = Seq()
     private var moving = false
     private var lastBuild: Double = 0
     private var lastZoom: Float = 1.0
@@ -492,6 +527,9 @@ final class WebAccessibilityProjection {
         patches = true
         legacyPrevious = nil
         lastCommit = nil
+        lastFrame = nil
+        publishedFrame = nil
+        schedule = .clean
     }
 
     /// Marks an immediate consumer-demanded flush (`ScheduleEvent::ConsumerDemand`, `#1803`).
@@ -507,13 +545,14 @@ final class WebAccessibilityProjection {
         in runtime: Runtime<State>,
         at now: Double
     ) -> Bool {
-        guard let index = runtime.nodeByPath[path] else { return false }
+        guard let index = runtime.webMirrorIndex(path), runtime.webMirrorActionAllowed(index) else { return false }
         let model = runtime.flatNodes[index]
         let el = model.el
-        guard !model.effectiveInert, !el.a11yDisabled, !el.isA11yHidden, el.opacity > 0.01 else { return false }
-        guard let entry = el.handlers.onA11yActions.first(where: { $0.name == actionID }) else { return false }
-        var tx = runtime.makeTx(at: now)
-        entry.handler(&runtime.state, &tx)
+        guard let entry = el.resolvedCustomA11yActions.first(where: {
+            TextUTF8Key.equalBytes($0.action.name, actionID)
+        }) else { return false }
+        var tx = runtime.makeTx(at: now, source: index)
+        runtime.invokeInputHandler(&tx, entry.handler)
         runtime.applyTx(tx, at: now)
         runtime.dirtyCommit(at: now, why: CommitWhy.input)
         return true
@@ -531,32 +570,23 @@ final class WebAccessibilityProjection {
         if let handled = WebAccessibilityDocument(runtime)?.performLinkAction(path, action: action, at: now) {
             return handled
         }
-        guard runtime.nodeByPath[path] == nil, let marker = path.range(of: "#link-", options: .backwards),
-              let k = Int(path[marker.upperBound...]), let index = runtime.nodeByPath[String(path[..<marker.lowerBound])]
+        guard runtime.webMirrorIndex(path) == nil, let marker = path.range(of: "#link-", options: .backwards),
+              let k = Int(path[marker.upperBound...]), let index = runtime.webMirrorIndex(String(path[..<marker.lowerBound]))
         else { return nil }
         let model = runtime.flatNodes[index]
         let el = model.el
         guard let pt = el._cold?.positionedTextPayload, !pt.isEmpty else { return nil }
-        guard el.textLinks.indices.contains(k), !el.isSecure, runtime.a11yAllowed(index), !el.a11yDisabled,
-              !model.effectiveInert else { return false }
-        var ancestor: Int? = index
-        while let i = ancestor {
-            let n = runtime.flatNodes[i]
-            if n.el.isA11yHidden || n.el.opacity <= 0.01 { return false }
-            ancestor = n.parentIndex
-        }
+        guard el.textLinks.indices.contains(k), !el.isSecure, runtime.webMirrorActionAllowed(index) else { return false }
         let link = el.textLinks[k]
-        guard !WebA11yPositionedRuns.slice(pt.text, link.byteRange).isEmpty else { return false }
+        guard !A11ySpokenText.spokenSlice(for: el, range: link.byteRange).isEmpty else { return false }
         switch action {
         case .focus where el.focusable && runtime.canFocusIndex(index):
-            runtime.setFocus(path: model.path, keyboard: true, at: now)
-            runtime.focusedLinkIndex = k
-            runtime.focusedKey = link.id
+            runtime.setFocus(path: model.path, keyboard: true, at: now, linkIndex: k)
             runtime.dirtyCommit(at: now)
         case .press:
             guard let onLink = el.handlers.onLink else { return false }
-            var tx = runtime.makeTx(at: now)
-            onLink(&runtime.state, link.id, &tx)
+            var tx = runtime.makeTx(at: now, source: index)
+            onLink(&runtime.turnState, link.id, &tx)
             runtime.applyTx(tx, at: now)
             runtime.dirtyCommit(at: now, why: CommitWhy.input)
         default: return false
@@ -577,80 +607,187 @@ final class WebAccessibilityProjection {
         }
     }
 
-    /// An app defers initial DOM creation until idle. During continuous scrolling, geometry-only
-    /// updates follow at most every 150 ms. The host makes one final pull after scrolling stops.
-    func deferredPull<State>(_ runtime: Runtime<State>) -> Int {
-        guard !flushDemanded else { return 0 }
-        guard patches, !runtime.isPageMode, runtime.focusedPath == lastFocus, runtime.focusedLinkIndex == lastLink,
-              runtime.a11yAnnouncement.count == (spokenCount ?? 0) else { return 0 }
-        guard let lastCommit else { return -2 }
-        let elapsed = runtime.currentTime - lastBuild
-        if lastCommit == runtime.commitCount, lastLive == runtime.accessibilityLiveRevision,
-           viewport == runtime.viewport, lastZoom == runtime.zoom(), lastScroll != runtime.scrollOffsets,
-           elapsed >= 0, elapsed < 0.15 { return -1 }
-        return 0
+    private func frame<State>(_ runtime: Runtime<State>) -> Frame {
+        inputs.refresh(runtime)
+        let zoom = max(1e-3, runtime.zoom())
+        let page = runtime.isPageMode
+        let size = Vec2(runtime.viewport.x * zoom, (page ? runtime.pageHeight : runtime.viewport.y) * zoom)
+        let dir = runtime.flatNodes.first?.flow == .rtl ? "rtl" : "ltr"
+        let language = runtime.systemLanguages().first.flatMap { $0.isEmpty ? nil : $0 }
+        let reset = lastCommit == nil || viewport != size || documentMode != page || lastZoom != zoom
+        let scroll = runtime.webScrollDigest()
+        let position = inputs.positionedDigest(runtime)
+        let spatial = WebMirrorInputs.spatialMotion(runtime)
+        let now = runtime.currentTime
+        let follow = spatial != moving || (spatial && (now < lastBuild || now - lastBuild >= 0.1)) ||
+            publishedFrame?.spatial != inputs.spatialRevision
+        let changed = reset || lastCommit != runtime.commitCount || lastLive != runtime.accessibilityLiveRevision ||
+            publishedFrame?.layout != runtime.liveLayoutGeneration || lastFocus != runtime.focusedPath ||
+            lastLink != runtime.focusedLinkIndex || publishedFrame?.scroll != scroll ||
+            (page && lastScroll != runtime.scrollOffsets) || follow || lastRootDir != dir ||
+            lastRootLang != language || positionedDigest != position
+        return Frame(commit: runtime.commitCount, nonVirtual: runtime.nonVirtualCommitCount,
+                     scroll: scroll, layout: runtime.liveLayoutGeneration, spatial: inputs.spatialRevision,
+                     positioned: position, zoom: zoom, size: size, direction: dir, language: language,
+                     moving: spatial, reset: reset, changed: changed)
     }
 
-    /// Strips combobox, popup, autocomplete, expanded, range and active-descendant metadata from
-    /// secure inputs in the web mirror (`#2304`).
-    private static func sanitizeSecureSubtree(_ node: inout AccessibilityNode, ancestorSecure: Bool = false) {
+    /// Preserve the original reactor's -1 (settle) and -2 (idle) commands.
+    /// -3 cancels the pending callback, -4 keeps it, and -(4 + ms) arms
+    /// a shorter or longer settle timer. Only zero authorizes a synchronous pull.
+    private func step(_ event: WebA11yScheduleEvent) -> Int {
+        var result = -4
+        for effect in WebA11yScheduler.step(seq: &attempts, state: &schedule, event: event) {
+            switch effect {
+            case .cancelTimers: result = -3
+            case .flushNow: result = 0
+            case .scheduleIdle: result = -2
+            case .scheduleSettle(_, let delay):
+                result = delay == WebA11yScheduleState.scrollSettleSeconds ? -1 : -4 - max(1, Int((delay * 1_000).rounded(.up)))
+            }
+        }
+        return result
+    }
+
+    func deferredPull<State>(_ runtime: Runtime<State>) -> Int {
+        deferredPull(runtime, at: runtime.currentTime)
+    }
+
+    func deferredPull<State>(_ runtime: Runtime<State>, at clock: Double) -> Int {
+        let current = frame(runtime)
+        let previous = lastFrame
+        lastFrame = current
+        if flushDemanded || !patches || runtime.focusedPath != lastFocus || runtime.focusedLinkIndex != lastLink ||
+            runtime.a11yAnnouncement.count != (spokenCount ?? 0) || runtime.a11yAnnouncement.hasQueued ||
+            (lastCommit != nil && current.reset) {
+            return step(.consumerDemand)
+        }
+        let moved = previous.map {
+            $0.scroll != current.scroll || ($0.commit != current.commit && $0.nonVirtual == current.nonVirtual)
+        } ?? false
+        return step(.frame(now: clock, document: runtime.isPageMode, dirty: current.changed,
+                           scrolling: runtime.a11yScrollActive || moved,
+                           nonVirtualCommit: current.nonVirtual != (publishedFrame?.nonVirtual ?? 0)))
+    }
+
+    /// Browser callbacks carry their own generation. The matching Swift attempt
+    /// can rearm a timer if a newer frame extended its deadline.
+    func scheduledPull<State>(_ runtime: Runtime<State>, at now: Double) -> Int {
+        if flushDemanded { return step(.consumerDemand) }
+        switch schedule {
+        case .idlePending(let token, _, _):
+            return step(.idleDue(attempt: token, now: now, scrolling: runtime.a11yScrollActive))
+        case .scrollDefer(let token, _, _), .commitDefer(let token, _, _):
+            return step(.settleDue(attempt: token, now: now, scrolling: runtime.a11yScrollActive))
+        case .clean, .cooldown:
+            return -4
+        }
+    }
+
+    // runtime/web/a11y/tree/mirror.rs. Native containers can carry their
+    // children's set size. ARIA exposes it on each ordered-set item instead.
+    private static func prepareMirror<State>(
+        _ node: inout AccessibilityNode, runtime: Runtime<State>, active: String?,
+        ancestorSecure: Bool = false, parent: ElementRole = .group, parentRole: String? = nil,
+        table: ElementRole? = nil
+    ) {
+        // A cell in an ordinary table stays a cell. A grid owns gridcells.
+        // Headers keep their own roles in both kinds of container.
+        if node.role == .cell, table == .grid || table == .treeGrid {
+            node.role = .gridCell
+        }
+        if node.positionInSet != nil || node.sizeOfSet != nil,
+           !AccessibilityRoleRules.orderedSetItem(role: node.role, inContainer: parent, containerRawRole: parentRole) {
+            node.positionInSet = nil
+            node.sizeOfSet = nil
+        }
         let secure = ancestorSecure || node.isSecure
         if secure {
             node.value = nil
             node.textSelection = nil
+            node.documentSelection = nil
             node.activeDescendant = nil
+            node.orientation = nil
+            node.hasPopup = nil
+            node.autoComplete = nil
+            node.controls = []
+            node.owns = []
             node.isExpanded = nil
             node.range = nil
         }
+        let role = node.role, raw = node.roleNameOverride
+        if !secure, node.positionInSet == nil,
+           node.isFocused || active.map({ value in TextUTF8Key.equalBytes(node.id, value) ||
+               node.runtimePath.map { path in TextUTF8Key.equalBytes(path, value) } == true }) == true,
+           AccessibilityRoleRules.orderedSetItem(role: role, inContainer: parent, containerRawRole: parentRole),
+           let path = node.runtimePath, let index = runtime.webMirrorIndex(path),
+           let inferred = runtime.webFocusSetPosition(index) {
+            node.positionInSet = inferred.position
+            node.sizeOfSet = inferred.size
+        }
+        let owner: ElementRole?
+        switch role {
+        case .grid, .table, .treeGrid: owner = role
+        case .dialog, .alertDialog, .document, .window: owner = nil
+        default: owner = table
+        }
         for i in node.children.indices {
-            sanitizeSecureSubtree(&node.children[i], ancestorSecure: secure)
+            prepareMirror(&node.children[i], runtime: runtime, active: active, ancestorSecure: secure,
+                          parent: role, parentRole: raw, table: owner)
         }
     }
 
     func update<State>(_ runtime: Runtime<State>) -> Data? {
         flushDemanded = false
         let doc = WebAccessibilityDocument(runtime)
-        let zoom = max(1e-3, runtime.zoom())
-        let size = doc.map { Vec2($0.width * zoom, $0.height * zoom) } ?? Vec2(runtime.viewport.x * zoom, runtime.viewport.y * zoom)
-        let rootDir: String = (runtime.flatNodes.first?.flow == .rtl) ? "rtl" : "ltr"
-        let rootLang: String? = runtime.systemLanguages().first.flatMap { $0.isEmpty ? nil : $0 }
-        let reset = lastCommit == nil || viewport != size || documentMode != (doc != nil) || lastZoom != zoom
-        let positioned = Self.positionedText(runtime, zoom: zoom)
-        let positionedChanged = positioned.digest != positionedDigest
-        let commit = runtime.commitCount
+        let current = frame(runtime)
+        if !schedule.isClean { schedule = .clean }
+        lastFrame = current
+        let zoom = current.zoom, size = current.size, reset = current.reset
+        let rootDir = current.direction, rootLang = current.language
+        let positionedChanged = current.positioned != positionedDigest
+        let commit = current.commit
         let live = runtime.accessibilityLiveRevision
         let focused = runtime.focusedPath
         let link = runtime.focusedLinkIndex
-        let animating = runtime.isAnimating
-        let now = runtime.currentTime
-        // Follow ongoing motion at the upstream 100 ms cadence, including its final settled pose.
-        let follow = animating != moving || (animating && (now < lastBuild || now - lastBuild >= 0.1))
         let rootMetaChanged = lastRootDir != rootDir || lastRootLang != rootLang
-        let changed = reset || lastCommit != commit || lastLive != live || lastFocus != focused || lastLink != link ||
-            lastScroll != runtime.scrollOffsets || follow || rootMetaChanged || positionedChanged
-        let spoken = runtime.a11yAnnouncement
+        let changed = current.changed
+        runtime.setAccessibilityActive(true)
+        runtime.announcementConsumerActive = true
+        var spoken = runtime.a11yAnnouncement
+        var cursor = spokenCount ?? 0
+        let pending = spoken.drainPending(for: &cursor)
+        func sent() {
+            spokenCount = cursor
+            if !pending.isEmpty { runtime.a11yAnnouncement = spoken }
+        }
         var packet: [String: Any] = [:]
         var patch = WebAccessibilityPatch()
-        if spoken.count != spokenCount, let words = spoken.words {
-            packet["announcement"] = ["text": words.text, "live": words.politeness.rawValue]
+        if !pending.isEmpty {
+            let messages = pending.map { ["text": $0.text, "live": $0.politeness.rawValue] }
+            // Older hosts consume the highest-priority message. Newer mirrors consume the full batch.
+            packet["announcement"] = messages[0]
+            if messages.count > 1 { packet["announcements"] = messages }
         }
         guard changed || !packet.isEmpty else { return nil }
 
         if !changed && patches {
-            spokenCount = spoken.count
-            return try? JSONSerialization.data(withJSONObject: packet)
+            guard let data = try? JSONSerialization.data(withJSONObject: packet) else { return nil }
+            sent()
+            return data
         }
         let geometryOnly = patches && !reset && !rootMetaChanged && !positionedChanged && lastCommit == commit && lastLive == live &&
-            lastFocus == focused && lastLink == link && doc == nil && canUpdateGeometry &&
+            publishedFrame?.layout == current.layout && lastFocus == focused && lastLink == link &&
+            doc == nil && canUpdateGeometry &&
             flatCount == runtime.flatNodes.count && geometryDelta(runtime, zoom: zoom, patch: &patch)
         if !geometryOnly {
-            positionedRuns = positioned.runs
+            positionedRuns = Self.positionedText(runtime, indices: inputs.positioned, zoom: zoom)
             deferred.removeAll(keepingCapacity: true)
             let reuse = patches && !reset && doc == nil && lastFocus == focused && lastLink == link &&
                 uniqueMirrorPaths && !geometry.isEmpty && !runtime.virtualLists.isEmpty && runtime.linkBoxesByPath.isEmpty &&
                 lastWebRead != nil &&
                 lastWebRead == runtime.accessibilityProjectionCache?.completedRead
-            var root = runtime.accessibilitySnapshot(securePaths: [], deferredBranch: reuse ? { path, base, previousRoot, offsets in
+            var root = runtime.accessibilitySnapshot(securePaths: [], webPortalControls: true, deferredBranch: reuse ? { path, base, previousRoot, offsets in
                 guard let bounds = self.entries[path]?.geometryRange, bounds.count == offsets.count,
                       bounds.upperBound <= self.geometry.count else { return false }
                 // A presentational ancestor can promote or omit part of a subtree. Only
@@ -670,21 +807,25 @@ final class WebAccessibilityProjection {
             let path = root.runtimePath ?? root.id
             if path != rootPath && !deferred.isEmpty {
                 deferred.removeAll(keepingCapacity: true)
-                root = runtime.accessibilitySnapshot()
+                root = runtime.accessibilitySnapshot(securePaths: [], webPortalControls: true, deferredBranch: nil)
             }
             doc?.project(&root)
-            if !positionedRuns.isEmpty { Self.stripPositionedRuns(&root, runs: positionedRuns) }
-            Self.sanitizeSecureSubtree(&root)
+            Self.stripPositionedRuns(&root, runs: positionedRuns)
+            // Keep DOM focus on the owner of an active descendant.
+            let active = focused.flatMap(runtime.webMirrorIndex).flatMap {
+                runtime.flatNodes[$0].el.a11yActiveDescendant == nil ? nil : root.webActiveDescendant()
+            }
+            Self.prepareMirror(&root, runtime: runtime, active: active)
             if abs(zoom - 1.0) > 1e-4 {
                 Self.scaleSubtree(&root, by: zoom)
             }
             lastWebRead = runtime.accessibilityProjectionCache?.completedRead
             if !patches {
-                if reset || root != legacyPrevious || !packet.isEmpty || rootMetaChanged || positioned.runs != legacyRuns {
+                if reset || root != legacyPrevious || !packet.isEmpty || rootMetaChanged || positionedRuns != legacyRuns {
                     packet["root"] = rootDictionary(root)
                 }
                 legacyPrevious = root
-                legacyRuns = positioned.runs
+                legacyRuns = positionedRuns
             } else if reset || rootPath != path {
                 delta(root, runtime: runtime, zoom: zoom, replace: true, patch: &patch)
                 packet["root"] = rootDictionary(root)
@@ -712,14 +853,17 @@ final class WebAccessibilityProjection {
         lastLive = live
         lastFocus = focused
         lastLink = link
-        lastScroll = runtime.scrollOffsets
-        positionedDigest = positioned.digest
-        moving = animating
-        lastBuild = now
-        spokenCount = spoken.count
+        if documentMode { lastScroll = runtime.scrollOffsets }
+        else if !lastScroll.isEmpty { lastScroll = [:] }
+        publishedFrame = current
+        positionedDigest = current.positioned
+        moving = current.moving
+        lastBuild = runtime.currentTime
         guard !packet.isEmpty || patch.local != nil else { return nil }
         do {
-            return try patch.encodePacket(packet)
+            let data = try patch.encodePacket(packet)
+            sent()
+            return data
         } catch {
             // The next pull must start from a complete snapshot after a failed transfer.
             lastCommit = nil
@@ -735,6 +879,11 @@ final class WebAccessibilityProjection {
             node.label = nil
             node.value = nil
             return
+        }
+        // The DOM already exposes the owner's text, field or inline links.
+        // Reader runs are native geometry and would duplicate that content.
+        if node.children.contains(where: { $0.runMap != nil }) {
+            node.children.removeAll { $0.runMap != nil }
         }
         for i in node.children.indices { stripPositionedRuns(&node.children[i], runs: runs) }
     }
@@ -758,24 +907,25 @@ final class WebAccessibilityProjection {
 
     /// Mirror runs for every visible, non-secure `positionedText` (`tree.rs` positioned branch):
     /// a view box scales source coordinates to the drawn box, otherwise drawn scale times zoom.
-    static func positionedText<State>(_ runtime: Runtime<State>, zoom: Float) -> (runs: [String: [WebA11yRun]], digest: Int) {
+    private static func positionedText<State>(
+        _ runtime: Runtime<State>, indices: [Int], zoom: Float
+    ) -> [String: [WebA11yRun]] {
         var runs: [String: [WebA11yRun]] = [:]
-        var hasher: Hasher? = nil
         let presented = runtime.presentedRectByPath
-        for model in runtime.flatNodes {
+        for i in indices {
+            let model = runtime.flatNodes[i]
             guard let pt = model.el._cold?.positionedTextPayload, !pt.isEmpty else { continue }
             let el = model.el
             if el.isSecure || el.isA11yHidden { continue }
             let path = model.path
             let z = runtime.presentedScales[path] ?? Vec2(1, 1)
             let frame = presented[path] ?? model.targetRect
-            let pad = el.layout.padding
-            let w = max(0, frame.width - (pad.left + pad.right) * z.x) * zoom
-            let h = max(0, frame.height - (pad.top + pad.bottom) * z.y) * zoom
-            let scale: [Float] = pt.viewBox != nil
-                ? pt.scaleFor(contentW: w, contentH: h)
-                : [z.x * zoom, z.y * zoom]
-            var list = WebA11yPositionedRuns.runs(path: path, text: pt, links: el.textLinks, scale: scale)
+            let pad = runtime.textInsets(model)
+            let tf = PositionedTransform.pageBox(pt, inset: pad, rect: frame, scale: z)
+            let scale = [tf.sx * zoom, tf.sy * zoom]
+            let projection = AccessibilityTextProjection(pt.text, element: el)
+            var list = WebA11yPositionedRuns.runs(path: path, text: pt, links: el.textLinks, scale: scale,
+                                                  projection: projection)
             if pad.left != 0 || pad.top != 0 {
                 let dx = pad.left * z.x * zoom, dy = pad.top * z.y * zoom
                 for i in list.indices {
@@ -783,15 +933,9 @@ final class WebAccessibilityProjection {
                     list[i].rect = [((r[0] + dx) * 10).rounded() / 10, ((r[1] + dy) * 10).rounded() / 10, r[2], r[3]]
                 }
             }
-            if hasher == nil { hasher = Hasher() }
-            hasher?.combine(path)
-            hasher?.combine(pt.id)
-            hasher?.combine(scale)
-            hasher?.combine(w)
-            hasher?.combine(h)
             if !list.isEmpty { runs[path] = list }
         }
-        return (runs, hasher?.finalize() ?? 0)
+        return runs
     }
 
     private static func scaleSubtree(_ node: inout AccessibilityNode, by zoom: Float) {
@@ -846,11 +990,18 @@ final class WebAccessibilityProjection {
                 geometry[index].bounds = local
                 record.entry?.bounds = local
             }
-            if record.scrolls, let entry = record.entry {
+            if record.scrolls, let entry = record.entry, entry.semantic.viewportScroll != nil {
                 let offset = runtime.scrollOffsets[path] ?? .zero
                 let maximum = runtime.scrollMaxExtents[path]?.y
-                if entry.semantic.scrollX != offset.x || entry.semantic.scrollY != offset.y ||
-                    entry.semantic.scrollYMax != maximum {
+                let shift = runtime.scrollInWindow(runtime.flatNodes[indexInMount].scrollShift,
+                                                   scale: runtime.presentedScales[path] ?? Vec2(1, 1),
+                                                   turn: runtime.hitGeometryByPath[path]?.turn)
+                let metrics = AccessibilityViewportScroll(offset: runtime.preciseScrollOffset(path: path),
+                                                          maximum: runtime.preciseScrollMax(path: path),
+                                                          contentShift: shift)
+                if entry.semantic.viewportScroll != metrics || entry.semantic.scrollX != offset.x ||
+                    entry.semantic.scrollY != offset.y || entry.semantic.scrollYMax != maximum {
+                    entry.semantic.viewportScroll = metrics
                     entry.semantic.scrollX = offset.x
                     entry.semantic.scrollY = offset.y
                     entry.semantic.scrollYMax = maximum
@@ -920,7 +1071,7 @@ final class WebAccessibilityProjection {
                 return
             }
             visitedCount += 1
-            let flat = node.runtimePath.flatMap { runtime.nodeByPath[$0] }
+            let flat = node.runtimePath.flatMap(runtime.webMirrorIndex)
             // If a newly named parent promotes a reused group's children into its
             // own semantic order, the children still carry this frame's actual bounds.
             let rect: SIMD4<Float>
@@ -1008,149 +1159,6 @@ final class WebAccessibilityProjection {
 
 // MARK: - Web Accessibility Mirror Scheduler (`runtime/web/a11y/schedule.rs`, `#1803`, `#1864`)
 
-/// Explicit scheduling state machine for deferred / off-rAF web accessibility mirror updates.
-public enum WebA11yScheduleState: Sendable, Equatable, Hashable {
-    case clean
-    case scrollDefer(attempt: AttemptToken, since: Double, due: Double)
-    case idlePending(attempt: AttemptToken, forced: Bool)
-
-    public static let scrollSettleSeconds: Double = 0.150
-    public static let idleTimeoutSeconds: Double = 0.100
-    public static let scrollMaxDeferSeconds: Double = 0.750
-}
-
-public enum WebA11yScheduleEvent: Sendable, Equatable, Hashable {
-    case frame(now: Double, document: Bool, dirty: Bool, scrolling: Bool, nonVirtualCommit: Bool)
-    case settleDue(attempt: AttemptToken, now: Double, scrolling: Bool)
-    case idleDue(attempt: AttemptToken, now: Double, scrolling: Bool)
-    case consumerDemand
-}
-
-public enum WebA11yScheduleEffect: Sendable, Equatable, Hashable {
-    case flushNow
-    case scheduleSettle(attempt: AttemptToken, delaySeconds: Double)
-    case scheduleIdle(attempt: AttemptToken, timeoutSeconds: Double)
-    case cancelTimers
-}
-
-public enum WebA11yScheduler {
-    public static func step(
-        seq: inout Seq,
-        state: inout WebA11yScheduleState,
-        event: WebA11yScheduleEvent
-    ) -> Effects<WebA11yScheduleEffect> {
-        let settle = WebA11yScheduleState.scrollSettleSeconds
-        let idleTimeout = WebA11yScheduleState.idleTimeoutSeconds
-        let maxDefer = WebA11yScheduleState.scrollMaxDeferSeconds
-
-        switch event {
-        case .consumerDemand:
-            if state == .clean {
-                return .one(.flushNow)
-            }
-            state = .clean
-            return .two(.cancelTimers, .flushNow)
-
-        case .frame(_, document: true, let dirty, _, _):
-            let wasPending = state != .clean
-            state = .clean
-            switch (wasPending, dirty) {
-            case (false, false): return .none
-            case (true, false): return .one(.cancelTimers)
-            case (false, true): return .one(.flushNow)
-            case (true, true): return .two(.cancelTimers, .flushNow)
-            }
-
-        case .frame(let now, document: false, let dirty, let scrolling, let nonVirtualCommit):
-            if scrolling {
-                if !dirty && state == .clean { return .none }
-                if case .idlePending(_, forced: true) = state { return .none }
-                if case .scrollDefer(let attempt, let since, let due) = state {
-                    let cap = since + maxDefer
-                    if now >= cap {
-                        let next = seq.nextAttempt()
-                        state = .idlePending(attempt: next, forced: true)
-                        return .one(.scheduleIdle(attempt: next, timeoutSeconds: idleTimeout))
-                    }
-                    let nextDue = min(now + settle, cap)
-                    if now < due {
-                        state = .scrollDefer(attempt: attempt, since: since, due: nextDue)
-                        return .none
-                    }
-                    let next = seq.nextAttempt()
-                    state = .scrollDefer(attempt: next, since: since, due: nextDue)
-                    return .one(.scheduleSettle(attempt: next, delaySeconds: max(0, nextDue - now)))
-                }
-                let attempt = seq.nextAttempt()
-                state = .scrollDefer(attempt: attempt, since: now, due: now + settle)
-                return .one(.scheduleSettle(attempt: attempt, delaySeconds: settle))
-            }
-            if !dirty {
-                if state == .clean { return .none }
-                state = .clean
-                return .one(.cancelTimers)
-            }
-            switch state {
-            case .clean:
-                let attempt = seq.nextAttempt()
-                state = .idlePending(attempt: attempt, forced: false)
-                return .one(.scheduleIdle(attempt: attempt, timeoutSeconds: idleTimeout))
-            case .idlePending:
-                return .none
-            case .scrollDefer(_, let since, let due):
-                let cap = since + maxDefer
-                if now >= cap {
-                    let attempt = seq.nextAttempt()
-                    state = .idlePending(attempt: attempt, forced: true)
-                    return .one(.scheduleIdle(attempt: attempt, timeoutSeconds: idleTimeout))
-                } else if nonVirtualCommit || now >= due {
-                    let attempt = seq.nextAttempt()
-                    state = .idlePending(attempt: attempt, forced: false)
-                    return .one(.scheduleIdle(attempt: attempt, timeoutSeconds: idleTimeout))
-                } else {
-                    return .none
-                }
-            }
-
-        case .settleDue(let attempt, let now, let scrolling):
-            guard case .scrollDefer(let expected, let since, let due) = state, attempt == expected else {
-                return .none
-            }
-            let cap = since + maxDefer
-            if now >= cap {
-                let next = seq.nextAttempt()
-                state = .idlePending(attempt: next, forced: true)
-                return .one(.scheduleIdle(attempt: next, timeoutSeconds: idleTimeout))
-            } else if scrolling {
-                let nextDue = min(now + settle, cap)
-                let next = seq.nextAttempt()
-                state = .scrollDefer(attempt: next, since: since, due: nextDue)
-                return .one(.scheduleSettle(attempt: next, delaySeconds: max(0, nextDue - now)))
-            } else if now < due {
-                let next = seq.nextAttempt()
-                state = .scrollDefer(attempt: next, since: since, due: due)
-                return .one(.scheduleSettle(attempt: next, delaySeconds: max(0, due - now)))
-            } else {
-                let next = seq.nextAttempt()
-                state = .idlePending(attempt: next, forced: false)
-                return .one(.scheduleIdle(attempt: next, timeoutSeconds: idleTimeout))
-            }
-
-        case .idleDue(let attempt, let now, let scrolling):
-            guard case .idlePending(let expected, let forced) = state, attempt == expected else {
-                return .none
-            }
-            if scrolling && !forced {
-                let next = seq.nextAttempt()
-                state = .scrollDefer(attempt: next, since: now, due: now + settle)
-                return .one(.scheduleSettle(attempt: next, delaySeconds: settle))
-            }
-            state = .clean
-            return .one(.flushNow)
-        }
-    }
-}
-
 // MARK: - Keyed Incremental Mirror Patcher (`runtime/web/a11y/patch.rs`)
 
 /// WAI-ARIA metadata mirrored on web accessibility items (`#1982`, `#2089`, `#2404`, `#2580`, `#2586`).
@@ -1168,6 +1176,10 @@ public struct WebA11yMirrorAria: Sendable, Equatable, Hashable {
     public var current: Current? = nil
     public var controls: String? = nil
     public var owns: String? = nil
+    public var sorted: Bool? = nil
+    public var shortcut: String? = nil
+    public var rowSpan: Int? = nil
+    public var columnSpan: Int? = nil
     public var rowCount: Int? = nil
     public var columnCount: Int? = nil
     public var rowIndex: Int? = nil
@@ -1207,6 +1219,7 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
     public var path: String
     public var rect: [Float]
     public var fontSize: Float = 0
+    public var font: WebA11yMirrorFont? = nil
     public var level: UInt32? = nil
     public var expanded: Bool? = nil
     public var text: String = ""
@@ -1265,7 +1278,7 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
 
     public static func == (lhs: WebA11yMirrorItem, rhs: WebA11yMirrorItem) -> Bool {
         lhs.kind == rhs.kind && lhs.path == rhs.path && lhs.rect == rhs.rect
-            && lhs.fontSize == rhs.fontSize && lhs.level == rhs.level && lhs.expanded == rhs.expanded
+            && lhs.fontSize == rhs.fontSize && lhs.font == rhs.font && lhs.level == rhs.level && lhs.expanded == rhs.expanded
             && lhs.text == rhs.text && lhs.runs == rhs.runs && lhs.tag == rhs.tag && lhs.role == rhs.role
             && lhs.parent == rhs.parent && lhs.id == rhs.id && lhs.href == rhs.href
             && lhs.selectable == rhs.selectable && lhs.description == rhs.description && lhs.value == rhs.value
@@ -1280,8 +1293,32 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
 
 /// Keyed incremental patch state (`runtime/web/a11y/patch.rs::PatchState`).
 public struct WebA11yPatchState: Sendable {
+    private struct Order: Sendable {
+        var children: [String] = []
+        var initialized = false
+        var indices: [Int] = []
+        var seen: UInt64 = 0
+
+        mutating func add(_ index: Int, epoch: UInt64, final: Bool) {
+            if seen != epoch {
+                indices.removeAll(keepingCapacity: true)
+                seen = epoch
+            }
+            if final { indices.append(index) }
+        }
+
+        func matches(_ keys: [String]) -> Bool {
+            if !initialized || children.count != indices.count { return false }
+            for i in indices.indices where children[i] != keys[indices[i]] { return false }
+            return true
+        }
+    }
     private var sent: [String: WebA11yMirrorItem] = [:]
-    private var orders: [String: [String]] = [:]
+    private var orders: [String: Order] = [:]
+    private var epoch: UInt64 = 0
+    private var keys: [String] = []
+    private var firstSeen: [Int] = []
+    private var lastByKey: [String: Int] = [:]
     private var rootDir: String?
     private var rootLang: String?
 
@@ -1299,23 +1336,44 @@ public struct WebA11yPatchState: Sendable {
         rootDir nextRootDir: String? = nil,
         rootLang nextRootLang: String?? = nil
     ) -> [String: Any]? {
-        let keys = items.map(\.domKey)
-        var newSent: [String: WebA11yMirrorItem] = [:]
-        newSent.reserveCapacity(items.count)
-        var newOrders: [String: [String]] = [:]
-        var keyParent: [String: String] = [:]
-        var upsertOrder: [String] = []
-        upsertOrder.reserveCapacity(items.count)
+        epoch &+= 1
+        if epoch == 0 {
+            for key in orders.keys { orders[key]?.seen = 0 }
+            epoch = 1
+        }
+        keys.removeAll(keepingCapacity: true)
+        keys.reserveCapacity(items.count)
+        firstSeen.removeAll(keepingCapacity: true)
+        lastByKey.removeAll(keepingCapacity: true)
+        lastByKey.reserveCapacity(items.count)
+        for i in items.indices {
+            let key = items[i].domKey
+            keys.append(key)
+            if lastByKey.updateValue(i, forKey: key) == nil { firstSeen.append(i) }
+        }
 
-        for (idx, raw) in items.enumerated() {
-            let key = keys[idx]
-            let parentKey = raw.parent.map { keys[$0] } ?? ""
+        // Preserve first occurrence order for upserts, final occurrence order
+        // for siblings. An earlier duplicate must never dirty the sent value.
+        for i in items.indices {
+            let parent = items[i].parent.map { keys[$0] } ?? ""
+            orders[parent, default: Order()].add(i, epoch: epoch, final: lastByKey[keys[i]] == i)
+        }
+        let removed = sent.keys.filter { lastByKey[$0] == nil }.sorted()
+        for key in removed { sent.removeValue(forKey: key) }
+        var upserts: [[String: Any]] = []
+        for i in firstSeen {
+            let key = keys[i]
+            guard let index = lastByKey[key] else { continue }
+            let raw = items[index]
             let parentOrigin: (Float, Float) = raw.parent.map { p in
                 let r = items[p].rect
                 return (r.count > 0 ? r[0] : 0, r.count > 1 ? r[1] : 0)
             } ?? (0, 0)
             var normalized = raw
             normalized.parent = nil
+            normalized.aria.shortcut = raw.aria.shortcut.flatMap(WebAccessibilityShortcuts.normalize)
+            normalized.aria.rowSpan = raw.aria.rowSpan.flatMap { $0 > 1 ? $0 : nil }
+            normalized.aria.columnSpan = raw.aria.columnSpan.flatMap { $0 > 1 ? $0 : nil }
             if raw.rect.count == 4 {
                 normalized.rect = [
                     Self.cleanZero(Self.round1(raw.rect[0] - parentOrigin.0)),
@@ -1324,28 +1382,22 @@ public struct WebA11yPatchState: Sendable {
                     Self.cleanZero(raw.rect[3]),
                 ]
             }
-            if let oldParent = keyParent.updateValue(parentKey, forKey: key) {
-                newOrders[oldParent]?.removeAll { $0 == key }
-            } else {
-                upsertOrder.append(key)
+            if sent[key] != normalized {
+                sent[key] = normalized
+                upserts.append(Self.serialize(normalized))
             }
-            newSent[key] = normalized
-            newOrders[parentKey, default: []].append(key)
-        }
-
-        let removed = sent.keys.filter { newSent[$0] == nil }.sorted()
-        var upserts: [[String: Any]] = []
-        for key in upsertOrder {
-            guard let next = newSent[key], sent[key] != next else { continue }
-            upserts.append(Self.serialize(next))
         }
         var changedOrders: [String: [String]] = [:]
-        for (parentKey, children) in newOrders where orders[parentKey] != children {
-            changedOrders[parentKey] = children
+        for (parent, order) in orders {
+            if order.seen != epoch {
+                orders.removeValue(forKey: parent)
+            } else if !order.matches(keys) {
+                let children = order.indices.map { keys[$0] }
+                orders[parent]?.children = children
+                orders[parent]?.initialized = true
+                changedOrders[parent] = children
+            }
         }
-
-        sent = newSent
-        orders = newOrders
 
         let dirChanged = nextRootDir != nil && rootDir != nextRootDir
         if let nextRootDir { rootDir = nextRootDir }
@@ -1369,13 +1421,15 @@ public struct WebA11yPatchState: Sendable {
         return patch
     }
 
-    private static func serialize(_ item: WebA11yMirrorItem) -> [String: Any] {
+    static func serialize(_ item: WebA11yMirrorItem) -> [String: Any] {
         var obj: [String: Any] = [
             "k": item.kind,
             "p": item.path,
             "r": item.rect,
         ]
         if item.fontSize != 0 { obj["s"] = item.fontSize }
+        if let parent = item.parent { obj["a"] = parent }
+        if let font = item.font { obj["f"] = font.fields }
         if let l = item.level { obj["l"] = l }
         if let x = item.expanded { obj["x"] = x }
         if !item.text.isEmpty { obj["t"] = item.text }
@@ -1386,7 +1440,7 @@ public struct WebA11yPatchState: Sendable {
         if let c = item.checked { obj["c"] = c }
         if let n = item.setPosition { obj["n"] = [n.0, n.1 ?? -1] }
         if let lv = item.live { obj["lv"] = lv }
-        if let rg = item.range { obj["rg"] = rg }
+        if let rg = item.range, rg.allSatisfy(\.isFinite) { obj["rg"] = rg }
         if !item.valueText.isEmpty { obj["vt"] = item.valueText }
         if item.disabled { obj["dis"] = true }
         if item.busy { obj["b"] = true }
@@ -1403,6 +1457,8 @@ public struct WebA11yPatchState: Sendable {
         if item.aria.invalid { obj["inv"] = true }
         if let rd = item.aria.roleDescription { obj["rd"] = rd }
         if let ph = item.aria.placeholder { obj["ph"] = ph }
+        if let sorted = item.aria.sorted { obj["so"] = sorted ? "ascending" : "descending" }
+        if let shortcut = item.aria.shortcut { obj["ks"] = shortcut }
         if let hp = item.aria.hasPopup { obj["hp"] = hp.rawValue }
         if let or = item.aria.orientation { obj["or"] = or.rawValue }
         if let ac = item.aria.autoComplete { obj["ac"] = ac.rawValue }
@@ -1413,6 +1469,8 @@ public struct WebA11yPatchState: Sendable {
         if let cc = item.aria.columnCount { obj["cc"] = cc }
         if let ri = item.aria.rowIndex { obj["ri"] = ri }
         if let ci = item.aria.columnIndex { obj["ci"] = ci }
+        if let rs = item.aria.rowSpan { obj["rs"] = rs }
+        if let cs = item.aria.columnSpan { obj["cs"] = cs }
         if let st = item.aria.listStart { obj["st"] = st }
         if let dir = item.dir { obj["dir"] = dir }
         if let ca = item.customAction { obj["ca"] = ca }
@@ -1440,11 +1498,16 @@ func runeWebEnableAccessibilityPatches() { RuneWebReactor.session?.enableAccessi
 @MainActor @_cdecl("rune_web_accessibility")
 func runeWebAccessibility() -> Int {
     let delay = RuneWebReactor.session?.deferredAccessibility() ?? 0
-    return delay == 0 ? runeWebFlushAccessibility() : delay
+    return delay == 0 ? runeWebTakeAccessibility() : delay
 }
 
 @MainActor @_cdecl("rune_web_flush_accessibility")
 func runeWebFlushAccessibility() -> Int {
+    let delay = RuneWebReactor.session?.dueAccessibility() ?? -4
+    return delay == 0 ? runeWebTakeAccessibility() : delay
+}
+
+@MainActor private func runeWebTakeAccessibility() -> Int {
     guard let data = RuneWebReactor.session?.takeAccessibility(),
           let bytes = RuneWebReactor.reserve(data.count) else { return 0 }
     data.copyBytes(to: bytes.assumingMemoryBound(to: UInt8.self), count: data.count)

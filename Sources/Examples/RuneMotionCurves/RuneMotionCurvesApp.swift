@@ -173,6 +173,7 @@ public enum RuneMotionCurvesGenerator {
 
         // 1. Kit tokens + SwiftUI presets
         var tokenPanels: [Panel] = []
+        tokenPanels.reserveCapacity(MotionTokens.ALL.count * 2)
         for (name, pair) in MotionTokens.ALL {
             tokenPanels.append(springPanel(name: name, spring: pair.enter, tMax: 1.2))
             tokenPanels.append(springPanel(name: "\(name) exit", spring: pair.exit, tMax: 1.2))
@@ -363,6 +364,7 @@ public enum RuneMotionCurvesGenerator {
                 NodeSpec(id: c, parent: p, rect: MotionRect(left: 100, top: 200, right: 150, bottom: 250), layoutAnim: la),
             ], at: 0.0)
             var pts: [(Float, Float)] = []
+            pts.reserveCapacity(361)
             for i in 0...360 {
                 let out = s.frame(at: Double(i) / 120.0)
                 if let q = out.byId[c] {

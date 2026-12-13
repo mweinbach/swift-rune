@@ -6,6 +6,12 @@ import Foundation
 ///
 /// Kept free of Win32 / Media Foundation imports so every transition runs in tests on all hosts.
 public enum WindowsVideoState {
+    /// Media Foundation's SDR NV12 pictures are display-referred. Match the G22
+    /// DirectComposition layer when the same picture goes through a shader or CPU reader.
+    public static func mfPictureColor(matrix: SurfaceMatrix) -> SurfaceColorInfo {
+        SurfaceColorInfo(matrix: matrix, transfer: .srgb)
+    }
+
     public static let layerLeadSeconds: Double = 0.002
     public static let soundBurst: UInt32 = 8
     public static let muteMarginSeconds: Double = 0.1
@@ -84,10 +90,9 @@ public enum WindowsVideoState {
     ) -> Int? {
         guard pitch > 0, avail >= 0 else { return nil }
         let p = Int(pitch)
-        let x = Int(crop.0)
-        let y = Int(crop.1)
-        let w = Int(crop.2)
-        let h = Int(crop.3)
+        guard let x = Int(exactly: crop.0), let y = Int(exactly: crop.1),
+              let w = Int(exactly: crop.2), let h = Int(exactly: crop.3),
+              let coded = Int(exactly: codedHeight) else { return nil }
         if w < 2 || h < 2 || ((x | y | w | h) & 1) != 0 {
             return nil
         }
@@ -107,7 +112,7 @@ public enum WindowsVideoState {
         } else {
             inferred = Int(min(avail2 / pitch3, UInt64(Int.max)))
         }
-        let rows: Int = (inferred == 0) ? max(Int(codedHeight), yEnd) : max(inferred, yEnd)
+        let rows: Int = (inferred == 0) ? max(coded, yEnd) : max(inferred, yEnd)
         let (totalRows, trOv) = rows.addingReportingOverflow(yEnd / 2)
         if trOv { return nil }
         let (neededBytes, nbOv) = totalRows.multipliedReportingOverflow(by: p)
@@ -541,6 +546,14 @@ public enum WindowsVideoState {
         return candidates.max()
     }
 
+    /// Re-read the current anchor before presenting. A different playback
+    /// rate invalidates the previous due time, while a drift nudge shifts it.
+    public static func layerDue(initial: Anchor, current: Anchor?, pts: Double) -> Double? {
+        guard let current, current.rate == initial.rate else { return nil }
+        let due = current.when(pts)
+        return due >= layerLeadSeconds ? due - layerLeadSeconds : due
+    }
+
     public static func superseded(pos: Double, pts: Double, frame: Double, sinceLastPresentSeconds: Double?) -> Bool {
         guard pos >= pts + frame, let since = sinceLastPresentSeconds else { return false }
         return since < layerStarvedSeconds
@@ -664,6 +677,24 @@ public enum WindowsVideoState {
         }
 
         /// Lands pending seeks strictly off the inbox lock so UI frames never stall behind seeks (`#1563`).
+        /// Examine the condition under the same lock used by the producer.
+        /// Return false on timeout so polling a stalled decoder remains bounded.
+        @discardableResult
+        public func wait(patience: TimeInterval, while waiting: (Inbox<Payload, SurfaceHandle>) -> Bool) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            #if os(WASI)
+            return !waiting(inbox)
+            #else
+            let delay = patience.isFinite ? max(0, patience) : 0
+            let deadline = Date(timeIntervalSinceNow: delay)
+            while waiting(inbox) {
+                if !condition.wait(until: deadline) { return !waiting(inbox) }
+            }
+            return true
+            #endif
+        }
+
         public func landSeeks(_ seekFn: (SeekAsk) throws -> Void) rethrows {
             while true {
                 let ask: SeekAsk? = {

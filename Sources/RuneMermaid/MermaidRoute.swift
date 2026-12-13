@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -28,7 +29,6 @@ struct RouteCtx {
     var ends: [(Int, Int)]
     var centers: [Vec2]
     var outlines: [[Vec2]]
-    var titles: [(Float, Float, Float, Float)] = []
     var slots: [[Float?]] = []
     var homes: [[Int]] = []
     var stops: [Int] = []
@@ -138,14 +138,13 @@ struct RouteCtx {
 
     func withTitles(_ titleBoxes: [(Float, Float, Float, Float)]) -> RouteCtx {
         var copy = self
-        copy.titles = titleBoxes.map { r in
-            let a = screen(Vec2(r.0, r.1))
-            let b = screen(Vec2(r.2, r.3))
-            return (a.x, a.y, b.x, b.y)
+        let count = copy.labelRects.count
+        copy.labelRects.removeAll { $0.0 == Int.max }
+        for box in titleBoxes {
+            let r = across ? (box.1, box.0, box.3, box.2) : box
+            copy.labelRects.append((Int.max, r))
         }
-        if !copy.titles.isEmpty {
-            copy.labelRects.removeAll { $0.0 == Int.max }
-            copy.labelRects.append(contentsOf: copy.titles.map { (Int.max, $0) })
+        if !titleBoxes.isEmpty || count != copy.labelRects.count {
             copy.labelGrid = SpatialGrid(items: copy.labelRects) { $0.1 }
         }
         return copy
@@ -153,53 +152,61 @@ struct RouteCtx {
 
     func fanned(flip: Bool) -> RouteCtx {
         var copy = self
-        struct EndEntry {
-            let node: Int
-            let side: Int
-            let portX: Float
-            let otherX: Float
-            let edge: Int
-            let which: Int
-        }
-        var list: [EndEntry] = []
+        var natural = Array(repeating: Vec2.zero, count: ends.count)
+        var sides = Array(repeating: (0, 0), count: ends.count)
         var cachedRoutes: [CachedRoute?] = Array(repeating: nil, count: ends.count)
-        for i in 0..<ends.count {
-            let (from, to) = ends[i]
-            if from == to || i >= placed.paths.count || placed.paths[i].count < 2 { continue }
-            let (anchors, at) = routeAnchors(i, flip: flip)
-            let n = anchors.count
-            let s0 = ieeeSign(anchors[1].y - anchors[0].y)
-            let s1 = ieeeSign(anchors[n - 1].y - anchors[n - 2].y)
-            let a = anchors[0]
-            let b = anchors[n - 1]
-            func side(_ dy: Float) -> Int { dy > 0 ? -1 : 1 }
-            list.append(EndEntry(node: from, side: side(-s0), portX: a.x, otherX: b.x, edge: i, which: 0))
-            list.append(EndEntry(node: to, side: side(s1), portX: b.x, otherX: a.x, edge: i, which: 1))
-            cachedRoutes[i] = (anchors, at)
-        }
-        list.sort {
-            if $0.node != $1.node { return $0.node < $1.node }
-            if $0.side != $1.side { return $0.side < $1.side }
-            return $0.portX < $1.portX
-        }
         copy.slots = Array(repeating: [nil, nil], count: ends.count)
-        var start = 0
-        while start < list.count {
-            var end = start + 1
-            while end < list.count && list[end].node == list[start].node && list[end].side == list[start].side {
-                end += 1
-            }
-            let group = Array(list[start..<end])
-            let c = centers[group[0].node].x
-            let reach = fanReach(group[0].node)
-            let xs = RouteMath.spread(group: group.map { ($0.portX, $0.otherX, $0.edge) }, center: c, reach: reach)
-            for (xVal, item) in zip(xs, group) {
-                if abs(xVal - item.portX) > 0.5 {
-                    copy.slots[item.edge][item.which] = xVal
-                    cachedRoutes[item.edge] = nil
+        // Fanning one end may change the departure lane at the other.
+        // Use the original ports as the run centers on both passes.
+        for pass in 0..<2 {
+            var list: [MermaidFan.Endpoint] = []
+            list.reserveCapacity(2 * ends.count)
+            for (i, pair) in ends.enumerated() {
+                let (from, to) = pair
+                if from == to || i >= placed.paths.count || placed.paths[i].count < 2 { continue }
+                let route = cachedRoutes[i] ?? copy.routeAnchors(i, flip: flip)
+                cachedRoutes[i] = route
+                let anchors = route.0
+                let n = anchors.count
+                if pass == 0 {
+                    let s0 = ieeeSign(anchors[1].y - anchors[0].y)
+                    let s1 = ieeeSign(anchors[n - 1].y - anchors[n - 2].y)
+                    sides[i] = (-s0 > 0 ? -1 : 1, s1 > 0 ? -1 : 1)
+                    natural[i] = Vec2(anchors[0].x, anchors[n - 1].x)
                 }
+                list.append(.init(node: from, side: sides[i].0, portX: natural[i].x,
+                                  departure: MermaidFan.departure(anchors, fromStart: true), edge: i, which: 0))
+                list.append(.init(node: to, side: sides[i].1, portX: natural[i].y,
+                                  departure: MermaidFan.departure(anchors, fromStart: false), edge: i, which: 1))
             }
-            start = end
+            list.sort {
+                if $0.node != $1.node { return $0.node < $1.node }
+                if $0.side != $1.side { return $0.side < $1.side }
+                return $0.portX < $1.portX
+            }
+            var changed = false
+            var start = 0
+            while start < list.count {
+                var end = start + 1
+                let node = list[start].node
+                while end < list.count && list[end].node == node && list[end].side == list[start].side {
+                    end += 1
+                }
+                let group = Array(list[start..<end])
+                let xs = MermaidFan.spread(group: group, center: centers[node].x, reach: fanReach(node))
+                for (x, item) in zip(xs, group) {
+                    let previous = copy.slots[item.edge][item.which] ?? item.portX
+                    if group.count > 1 || abs(x - item.portX) > 0.5 {
+                        copy.slots[item.edge][item.which] = x
+                    }
+                    if abs(x - previous) > 0.5 {
+                        cachedRoutes[item.edge] = nil
+                        changed = true
+                    }
+                }
+                start = end
+            }
+            if !changed { break }
         }
         copy.cachedFlip = flip
         copy.cached = cachedRoutes
@@ -219,13 +226,16 @@ struct RouteCtx {
         screen(sizes[v])
     }
 
-    private func portReach(_ v: Int) -> Float {
-        let half = size(v).x * 0.5
-        let flat: Bool = switch shapes[v] {
+    private func flatSide(_ v: Int) -> Bool {
+        switch shapes[v] {
         case .cylinder, .linedCylinder: !across
         default: shapes[v].isFlat
         }
-        if flat { return max(half - 10.0, half * 0.5) }
+    }
+
+    private func shapeReach(_ v: Int) -> Float {
+        let half = size(v).x * 0.5
+        if flatSide(v) { return max(half - 10.0, half * 0.5) }
         switch shapes[v] {
         case .stadium where !across: return max(half - size(v).y * 0.5 - 2.0, half * 0.4)
         case .hexagon where !across: return max(half - size(v).y * 0.25 - 6.0, half * 0.4)
@@ -234,13 +244,15 @@ struct RouteCtx {
         }
     }
 
+    /// LR and RL arrows use the central side point of ordinary nodes. The
+    /// fan is still free to separate several ends sharing this face.
+    private func portReach(_ v: Int) -> Float {
+        across && v < sizes.count - stops.count ? 0 : shapeReach(v)
+    }
+
     private func fanReach(_ v: Int) -> Float {
-        let flat: Bool = switch shapes[v] {
-        case .cylinder, .linedCylinder: !across
-        default: shapes[v].isFlat
-        }
-        let reach = portReach(v)
-        return flat ? max(reach, size(v).x * 0.5 - 6.0) : reach
+        let reach = shapeReach(v)
+        return flatSide(v) ? max(reach, size(v).x * 0.5 - 6.0) : reach
     }
 
     private func port(_ v: Int, x: Float, s: Float) -> Vec2 {
@@ -293,7 +305,9 @@ struct RouteCtx {
         return true
     }
 
-    private func isClear(edge: Int, a: Vec2, b: Vec2, ends: (Int, Int)) -> Bool {
+    private func isClear(
+        edge: Int, a: Vec2, b: Vec2, ends: (Int, Int), startSlope: Float = 0, endSlope: Float = 0
+    ) -> Bool {
         let q = (min(a.x, b.x) - 1e-3, min(a.y, b.y) - 1e-3, max(a.x, b.x) + 1e-3, max(a.y, b.y) + 1e-3)
         var nodes: [Int] = []
         nodeGrid.query(q) { v in
@@ -328,7 +342,7 @@ struct RouteCtx {
         if nodes.isEmpty && boxes.isEmpty && foreignBoxes.isEmpty {
             return true
         }
-        return RouteMath.cubicSamplesOk(a, b) { p in
+        return RouteMath.cubicSamplesOk(a, b, startSlope: startSlope, endSlope: endSlope) { p in
             for v in nodes {
                 if !clearOf(v, p: p, gap: RouteConstants.nodeGap) { return false }
             }
@@ -366,13 +380,25 @@ struct RouteCtx {
             anchors[n - 1].y -= s1 * insets.1
         }
         return EdgeRoute(
-            curve: RouteMath.curve(anchors).map { screen($0) },
+            curve: curve(for: i, anchors: anchors).map { screen($0) },
             tipStart: screen(tipStart),
             tipEnd: screen(tipEnd),
             dirStart: screen(Vec2(0, -s0)),
             dirEnd: screen(Vec2(0, s1)),
             label: at.map { screen($0) }
         )
+    }
+
+    private func curve(for edge: Int, anchors: [Vec2]) -> [Vec2] {
+        var slopes = RouteMath.anchorSlopes(anchors)
+        for k in anchors.indices.dropLast() where slopes[k] != 0 || slopes[k + 1] != 0 {
+            if !isClear(edge: edge, a: anchors[k], b: anchors[k + 1], ends: ends[edge],
+                        startSlope: slopes[k], endSlope: slopes[k + 1]) {
+                slopes[k] = 0
+                slopes[k + 1] = 0
+            }
+        }
+        return RouteMath.curve(anchors, slopes: slopes)
     }
 
     private func routeAnchors(_ i: Int, flip: Bool) -> ([Vec2], Vec2?) {
@@ -385,7 +411,7 @@ struct RouteCtx {
         var at = label
 
         if let l = label, let sz = labels[i], !twin {
-            let line = RouteMath.curve(anchors)
+            let line = curve(for: i, anchors: anchors)
             func upright(_ p: Vec2) -> Bool {
                 if let a = RouteMath.along(line, y: p.y - sz.y * 0.5),
                    let b = RouteMath.along(line, y: p.y + sz.y * 0.5) {
@@ -400,8 +426,20 @@ struct RouteCtx {
             } else {
                 anchors = computeAnchors(i, path: path, all: false, at: labelAt)
                 if let k = anchors.firstIndex(of: l), k > 0, k + 1 < anchors.count {
-                    let h = sz.y * 0.5 * ieeeSign(anchors[k + 1].y - anchors[k - 1].y)
-                    anchors.replaceSubrange(k...k, with: [Vec2(l.x, l.y - h), Vec2(l.x, l.y + h)])
+                    let previous = anchors[k - 1], next = anchors[k + 1]
+                    let s = ieeeSign(next.y - previous.y)
+                    let h = sz.y * 0.5 * s
+                    let outside = l.x < min(previous.x, next.x) - 0.5 || l.x > max(previous.x, next.x) + 0.5
+                    func fits(_ x: Float) -> Bool {
+                        (abs(l.x - x) <= 8 || outside) &&
+                            (l.y - h - previous.y) * s > 4 && (next.y - l.y - h) * s > 4 &&
+                            labelFits(i, p: Vec2(x, l.y), size: sz) &&
+                            isClear(edge: i, a: previous, b: Vec2(x, l.y - h), ends: ends[i]) &&
+                            isClear(edge: i, a: Vec2(x, l.y + h), b: next, ends: ends[i])
+                    }
+                    let x = [next.x, previous.x].first(where: fits) ?? l.x
+                    at = Vec2(x, l.y)
+                    anchors.replaceSubrange(k...k, with: [Vec2(x, l.y - h), Vec2(x, l.y + h)])
                 }
             }
         }
@@ -418,9 +456,15 @@ struct RouteCtx {
         if !all && at == nil, let pair = direct(i, path: path, s0: s0, s1: s1) {
             return pair
         }
+        let sl = slot(i)
+        let start = sl.0.map { portWithin(from, x: $0, s: s0) } ?? port(from, x: path[1].x, s: s0)
+        let end = sl.1.map { portWithin(to, x: $0, s: -s1) } ?? port(to, x: path[n - 2].x, s: -s1)
+        if !all && at == nil && s0 == s1, let lane = singleLane(i, path: path, a: start, b: end, s: s0) {
+            return lane
+        }
         var pts = path
-        pts[0] = port(from, x: path[1].x, s: s0)
-        pts[n - 1] = port(to, x: path[n - 2].x, s: -s1)
+        pts[0] = start
+        pts[n - 1] = end
 
         var kept = [0]
         var k = 0
@@ -432,53 +476,94 @@ struct RouteCtx {
         }
         var out = kept.map { pts[$0] }
         let m = out.count
-        let c0 = centers[from].x, c1 = centers[to].x
-        let r0 = portReach(from), r1 = portReach(to)
-        let lo = max(c0 - r0, c1 - r1), hi = min(c0 + r0, c1 + r1)
-        let wanted: (Float, Float)
-        if m == 2 && lo <= hi {
-            let midSum = path.dropFirst().dropLast().reduce(Float(0)) { $0 + $1.x }
-            let mid = midSum / Float(max(n - 2, 1))
-            let x = n > 2 ? min(max(mid, lo), hi) : min(max((c0 + c1) * 0.5, lo), hi)
-            wanted = (x, x)
-        } else {
-            wanted = (out[1].x, out[m - 2].x)
-        }
-
-        let sl = slot(i)
-        if m == 2 {
-            let facing = (out[m - 1].x, out[0].x)
-            let fanned = (sl.0 ?? wanted.0, sl.1 ?? wanted.1)
-            for (x0, x1) in [fanned, wanted, facing] {
-                let a = portWithin(from, x: x0, s: s0)
-                let b = portWithin(to, x: x1, s: -s1)
-                if isClear(edge: i, a: a, b: b, ends: endsPair) {
-                    out[0] = a
-                    out[m - 1] = b
-                    break
-                }
+        func near(_ node: Int, toward: Vec2, sign: Float, slot: Float?) -> Vec2? {
+            let center = centers[node].x
+            let reach = portReach(node)
+            let span = reach > 0 ? reach : shapeReach(node)
+            let aim = reach > 0 ? toward.x : center
+            var xs = (0...8).map { k in center - span + 2 * span * Float(k) / 8 }
+            xs.append(min(max(aim, center - span), center + span))
+            xs.sort {
+                let lhs = abs($0 - aim), rhs = abs($1 - aim)
+                return lhs == rhs ? $0 < $1 : lhs < rhs
             }
-        } else {
-            func near(_ v: Int, toward: Vec2, s: Float, first: Bool) -> Vec2? {
-                let c = centers[v].x, r = portReach(v)
-                var xs = (0...8).map { k in c - r + 2.0 * r * Float(k) / 8.0 }
-                xs.append(min(max(toward.x, c - r), c + r))
-                xs.sort { abs($0 - toward.x) < abs($1 - toward.x) }
-                if let x = (first ? sl.0 : sl.1) {
-                    xs.insert(x, at: 0)
-                }
-                for x in xs {
-                    let p = portWithin(v, x: x, s: s)
-                    if first ? isClear(edge: i, a: p, b: toward, ends: endsPair) : isClear(edge: i, a: toward, b: p, ends: endsPair) {
-                        return p
-                    }
-                }
-                return nil
+            if let slot { xs.insert(slot, at: 0) }
+            for x in xs {
+                let p = portWithin(node, x: x, s: sign)
+                if isClear(edge: i, a: p, b: toward, ends: endsPair) { return p }
             }
-            if let a = near(from, toward: out[1], s: s0, first: true) { out[0] = a }
-            if let b = near(to, toward: out[m - 2], s: -s1, first: false) { out[m - 1] = b }
+            return nil
         }
+        if let p = near(from, toward: out[1], sign: s0, slot: sl.0) { out[0] = p }
+        if let q = near(to, toward: out[m - 2], sign: -s1, slot: sl.1) { out[m - 1] = q }
         return out
+    }
+
+    /// Route a long bypass on a single lane with gentle entry and exit ramps.
+    /// Both the tip and the inset stroke must clear the intervening obstacles.
+    private func singleLane(_ i: Int, path: [Vec2], a: Vec2, b: Vec2, s: Float) -> [Vec2]? {
+        let span = (b.y - a.y) * s
+        guard span >= 24, path.count >= 3 else { return nil }
+        let pair = ends[i]
+        func clear(_ p: Vec2, _ q: Vec2) -> Bool {
+            isClear(edge: i, a: p, b: q, ends: pair)
+        }
+        func clearRamp(_ p: Vec2, _ direction: Float, _ q: Vec2) -> Bool {
+            clear(p, q) && clear(Vec2(p.x, p.y + direction * 6), q)
+        }
+        func ramp(_ p: Vec2, _ x: Float, _ direction: Float, _ cap: Float) -> Float? {
+            let dx = abs(x - p.x)
+            let low = min(max(0.75 * dx, 20), cap), high = min(max(2.8 * dx, 52), cap)
+            guard high >= low - 0.001 else { return nil }
+            for k in (0..<12).reversed() {
+                let distance = low + (high - low) * Float(k) / 11
+                guard clearRamp(p, direction, Vec2(x, p.y + direction * distance)) else { continue }
+                let eased = max(distance * 0.92, low)
+                if k < 11, clearRamp(p, direction, Vec2(x, p.y + direction * eased)) { return eased }
+                return distance
+            }
+            return nil
+        }
+        if abs(b.x - a.x) >= 0.5 {
+            var best: (distance: Float, bend: Vec2)?
+            if let d = ramp(b, a.x, -s, span - 4) {
+                let p = Vec2(a.x, b.y - s * d)
+                if clear(a, p) { best = (d, p) }
+            }
+            if let d = ramp(a, b.x, s, span - 4), d >= best?.distance ?? 0 {
+                let p = Vec2(b.x, a.y + s * d)
+                if clear(p, b) { best = (d, p) }
+            }
+            if let best { return [a, best.bend, b] }
+        }
+        let interior = path.dropFirst().dropLast()
+        func cost(_ x: Float) -> Float { abs(x - a.x) + abs(x - b.x) }
+        let lanes = interior.map(\.x).sorted { cost($0) < cost($1) }
+        var previous: Float?
+        for x in lanes {
+            if let previous, abs(previous - x) < 1 { continue }
+            previous = x
+            guard abs(x - a.x) >= 0.5 && abs(x - b.x) >= 0.5 else { continue }
+            var low = Float.infinity, high = -Float.infinity
+            for p in interior where abs(p.x - x) < 2 {
+                let u = min(span, max(0, (p.y - a.y) * s))
+                low = min(low, u)
+                high = max(high, u)
+            }
+            let mid = low <= high ? (low + high) * 0.5 : span * 0.5
+            guard var d1 = ramp(a, x, s, min(max(mid, 24), span * 0.8)),
+                  var d2 = ramp(b, x, -s, min(max(span - mid, 24), span * 0.8)) else { continue }
+            if d1 + d2 > span {
+                let ratio = span / (d1 + d2)
+                d1 *= ratio
+                d2 *= ratio
+            }
+            let first = Vec2(x, a.y + s * d1), last = Vec2(x, b.y - s * d2)
+            if clearRamp(a, s, first) && clearRamp(b, -s, last) && clear(first, last) {
+                return abs(last.y - first.y) < 1 ? [a, first, b] : [a, first, last, b]
+            }
+        }
+        return nil
     }
 
     private func direct(_ i: Int, path: [Vec2], s0: Float, s1: Float) -> [Vec2]? {
@@ -534,9 +619,7 @@ struct RouteCtx {
         }
         let sl = slot(i)
         if sl.0 != nil || sl.1 != nil {
-            if let res = best(pairs.map { (sl.0 ?? $0.0, sl.1 ?? $0.1) }) {
-                return res
-            }
+            return best(pairs.map { (sl.0 ?? $0.0, sl.1 ?? $0.1) })
         }
         return best(pairs)
     }
@@ -602,19 +685,27 @@ enum RouteMath {
 
     /// The controls of the cubic from `a` to `b` that leaves and arrives along the rank axis, and
     /// how many samples flatten it; `nil` when the pair is straight down the rank axis.
-    private static func cubicControls(_ a: Vec2, _ b: Vec2) -> (Vec2, Vec2, Int)? {
-        if abs(b.x - a.x) < 0.25 {
-            return nil
-        }
+    private static func cubicControls(
+        _ a: Vec2, _ b: Vec2, _ m0: Float, _ m1: Float
+    ) -> (Vec2, Vec2, Int)? {
         let dy = b.y - a.y
-        let c1 = Vec2(a.x, a.y + dy * 0.5)
-        let c2 = Vec2(b.x, b.y - dy * 0.5)
+        let c1: Vec2, c2: Vec2
+        if m0 == 0 && m1 == 0 {
+            if abs(b.x - a.x) < 0.25 { return nil }
+            c1 = Vec2(a.x, a.y + dy * 0.5)
+            c2 = Vec2(b.x, b.y - dy * 0.5)
+        } else {
+            c1 = Vec2(a.x + m0 * dy / 3, a.y + dy / 3)
+            c2 = Vec2(b.x - m1 * dy / 3, b.y - dy / 3)
+        }
         let len = CanvasMath.dist(a, c1) + CanvasMath.dist(c1, c2) + CanvasMath.dist(c2, b)
         let steps = Int(min(max(ceilf(len / 3.0), 8.0), 96.0))
         return (c1, c2, steps)
     }
 
-    static func cubicSamplesOk(_ a: Vec2, _ b: Vec2, ok: (Vec2) -> Bool) -> Bool {
+    static func cubicSamplesOk(
+        _ a: Vec2, _ b: Vec2, startSlope: Float = 0, endSlope: Float = 0, ok: (Vec2) -> Bool
+    ) -> Bool {
         func segOk(_ w0: Vec2, _ w1: Vec2) -> Bool {
             let steps = Int(max(ceilf(CanvasMath.dist(w0, w1) / 3.0), 1.0))
             for k in 0..<steps {
@@ -624,7 +715,7 @@ enum RouteMath {
             }
             return true
         }
-        guard let (c1, c2, steps) = cubicControls(a, b) else {
+        guard let (c1, c2, steps) = cubicControls(a, b, startSlope, endSlope) else {
             return segOk(a, b) && ok(b)
         }
         var prev = a
@@ -638,62 +729,42 @@ enum RouteMath {
         return ok(b)
     }
     static func cubic(_ a: Vec2, _ b: Vec2) -> [Vec2] {
-        guard let (c1, c2, steps) = cubicControls(a, b) else { return [a, b] }
-        return (0...steps).map { s in
-            CanvasMath.bezier(a, c1, c2, b, Float(s) / Float(steps))
-        }
+        curve([a, b], slopes: [0, 0])
     }
 
-    static func curve(_ anchors: [Vec2]) -> [Vec2] {
-        guard !anchors.isEmpty else { return [] }
-        var out = [anchors[0]]
-        for i in 0..<(anchors.count - 1) {
-            out.append(contentsOf: cubic(anchors[i], anchors[i + 1]).dropFirst())
+    /// Monotone cubic Hermite slopes join bends smoothly without overshooting
+    /// their x range. The endpoints and turning points remain upright.
+    static func anchorSlopes(_ anchors: [Vec2]) -> [Float] {
+        var slopes = [Float](repeating: 0, count: anchors.count)
+        func segment(_ i: Int) -> (Float, Float) {
+            let d = anchors[i + 1] - anchors[i]
+            return (d.y, abs(d.x) < 0.25 || abs(d.y) < 1e-4 ? 0 : d.x / d.y)
         }
-        return out
+        for k in anchors.indices.dropFirst().dropLast() {
+            let (dy0, d0) = segment(k - 1)
+            let (dy1, d1) = segment(k)
+            if dy0 * dy1 > 0 && d0 * d1 > 0 {
+                let h0 = abs(dy0), h1 = abs(dy1)
+                let w1 = 2 * h1 + h0, w2 = h1 + 2 * h0
+                slopes[k] = (w1 + w2) / (w1 / d0 + w2 / d1)
+            }
+        }
+        return slopes
     }
 
-    static func spread(group: [(portX: Float, otherX: Float, edge: Int)], center c: Float, reach: Float) -> [Float] {
-        guard !group.isEmpty else { return [] }
-        var order = Array(0..<group.count)
-        var runs: [Range<Int>] = []
-        for k in 0..<group.count {
-            if let last = runs.last, group[k].portX - group[k - 1].portX < RouteConstants.portGap {
-                runs[runs.count - 1] = last.lowerBound..<(k + 1)
-            } else {
-                runs.append(k..<(k + 1))
+    static func curve(_ anchors: [Vec2], slopes: [Float]? = nil) -> [Vec2] {
+        guard let first = anchors.first else { return [] }
+        var out = [first]
+        let slopes = slopes ?? anchorSlopes(anchors)
+        for i in anchors.indices.dropLast() {
+            let a = anchors[i], b = anchors[i + 1]
+            guard let (c1, c2, steps) = cubicControls(a, b, slopes[i], slopes[i + 1]) else {
+                out.append(b)
+                continue
             }
-        }
-        var xs = Array(repeating: Float(0), count: group.count)
-        for r in runs {
-            order[r].sort { a, b in
-                if group[a].otherX != group[b].otherX { return group[a].otherX < group[b].otherX }
-                return group[a].edge < group[b].edge
+            for k in 1...steps {
+                out.append(CanvasMath.bezier(a, c1, c2, b, Float(k) / Float(steps)))
             }
-            let mid = group[r].reduce(Float(0)) { $0 + $1.portX } / Float(r.count)
-            for (n, k) in r.enumerated() {
-                xs[k] = mid + (Float(n) - Float(r.count - 1) * 0.5) * RouteConstants.portGap
-            }
-        }
-        for k in 1..<xs.count {
-            xs[k] = max(xs[k], xs[k - 1] + RouteConstants.portGap)
-        }
-        let lo = c - reach, hi = c + reach
-        let span = xs[xs.count - 1] - xs[0]
-        if span > hi - lo {
-            let n = Float(max(xs.count - 1, 1))
-            for k in 0..<xs.count {
-                xs[k] = lo + (hi - lo) * Float(k) / n
-            }
-        } else {
-            let shift = max(lo - xs[0], 0.0) + min(hi - xs[xs.count - 1], 0.0)
-            for k in 0..<xs.count {
-                xs[k] += shift
-            }
-        }
-        var out = Array(repeating: Float(0), count: group.count)
-        for (k, g) in order.enumerated() {
-            out[g] = xs[k]
         }
         return out
     }
@@ -725,3 +796,4 @@ enum RouteMath {
         return CanvasMath.dist(p, Vec2(a.x + dx * t, a.y + dy * t))
     }
 }
+#endif

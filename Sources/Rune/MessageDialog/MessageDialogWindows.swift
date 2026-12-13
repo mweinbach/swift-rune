@@ -1,14 +1,15 @@
 import Foundation
 #if os(Windows) && canImport(WinSDK)
 import WinSDK
+#if canImport(CRuneWin32)
+import CRuneWin32
+#endif
 #endif
 
 // MARK: - Windows message dialogs (`crates/rune/src/message_dialog/windows.rs`)
 //
-// Upstream drives `TaskDialogIndirect` (loaded from `comctl32.dll`) and falls back to
-// `MessageBoxW`. The configuration, button-ID, UTF-16 encoding, and `MessageBoxW` mapping helpers
-// are pure and compile everywhere for unit tests. The live Swift backend presents `MessageBoxW`
-// (always available in `user32`), which is upstream's fallback path.
+// Resolve TaskDialogIndirect at run time so custom labels work where Common Controls
+// supports them. Keep the stock MessageBoxW mapping for older or unavailable controls.
 
 internal enum MessageDialogWindows {
     /// Base Win32 button ID for custom `TASKDIALOG_BUTTON` entries (clear of `IDOK`..`IDCONTINUE`).
@@ -108,10 +109,10 @@ internal enum MessageDialogWindows {
         var title: String
         var body: String
         var flags: UInt32
-        var okIndex: Int?
-        var yesIndex: Int?
-        var noIndex: Int?
-        var cancelIndex: Int?
+        @DialogButtonIndex var okIndex: Int?
+        @DialogButtonIndex var yesIndex: Int?
+        @DialogButtonIndex var noIndex: Int?
+        @DialogButtonIndex var cancelIndex: Int?
 
         init(_ dialog: MessageDialog) {
             let effective = dialog.effectiveButtons
@@ -178,9 +179,64 @@ internal enum MessageDialogWindows {
         }
     }
 
+    /// Owns every pointer passed to TaskDialogIndirect for the duration of its modal loop.
+    struct PreparedTaskDialog {
+        let plan: TaskDialogPlan
+        let text: [UInt16]
+        let fields: UInt32
+        let buttonIds: [Int32]
+        let icon: Int32
+
+        init(_ dialog: MessageDialog) {
+            let plan = TaskDialogPlan(dialog)
+            var text: [UInt16] = []
+            var fields: UInt32 = 0
+            for (index, field) in [plan.windowTitle, plan.mainInstruction, plan.content].enumerated() {
+                guard let field else { continue }
+                fields |= 1 << index
+                text.append(contentsOf: encodeWide(field))
+            }
+            for button in plan.buttons {
+                text.append(contentsOf: encodeWide(button.label))
+            }
+            self.plan = plan
+            self.text = text
+            self.fields = fields
+            self.buttonIds = plan.buttons.map(\.id)
+            self.icon = switch plan.kind {
+            case .info: 0
+            case .warning: 1
+            case .error: 2
+            }
+        }
+
+        /// A failed call can use MessageBoxW. A successful dismissal must never show a second dialog.
+        func present(_ show: (
+            UnsafePointer<UInt16>, UInt32, UInt32, UnsafePointer<Int32>, UInt32,
+            Int32, Int32, Int32, UnsafeMutablePointer<Int32>
+        ) -> Int32) -> MessageResult? {
+            guard let length = UInt32(exactly: text.count),
+                  let count = UInt32(exactly: buttonIds.count) else { return nil }
+            return text.withUnsafeBufferPointer { words in
+                buttonIds.withUnsafeBufferPointer { ids in
+                    guard let words = words.baseAddress, let ids = ids.baseAddress else { return nil }
+                    var pressed: Int32 = 0
+                    guard show(words, length, fields, ids, count, plan.defaultButtonId,
+                               icon, plan.allowCancellation ? 1 : 0, &pressed) != 0
+                    else { return nil }
+                    return plan.mapPressed(pressed)
+                }
+            }
+        }
+    }
+
     #if os(Windows) && canImport(WinSDK)
     enum Live {
         static func show(_ dialog: MessageDialog) -> MessageResult {
+            #if canImport(CRuneWin32)
+            let prepared = PreparedTaskDialog(dialog)
+            if let result = prepared.present(rune_win_task_dialog) { return result }
+            #endif
             let plan = MessageBoxPlan(dialog)
             let title = encodeWide(plan.title)
             let body = encodeWide(plan.body)

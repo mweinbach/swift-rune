@@ -45,23 +45,33 @@ public func unpackSurfaceFade(_ fade: SIMD4<UInt32>) -> (width: SIMD4<Float>, of
     return (widths, offsets)
 }
 
-/// Computes `video.wgsl` `u.color.z` transfer code (`0` sRGB->lin, `1` BT.709->lin, `2` pass-through, `3` BT.709->sRGB, `#1927`).
+/// Transfer codes 0...3 retain the sRGB and BT.709 ABI. Linear, PQ and HLG
+/// each have a pair of modes for linear and sRGB blend targets.
 public func surfaceTransferCode(transfer: SurfaceTransfer, srgbBlend: Bool) -> Float {
-    if srgbBlend {
-        return transfer == .bt709 ? 3.0 : 2.0
-    }
     switch transfer {
-    case .srgb: return 0.0
-    case .bt709: return 1.0
-    case .linear: return 2.0
+    case .srgb: srgbBlend ? 2 : 0
+    case .bt709: srgbBlend ? 3 : 1
+    case .linear: srgbBlend ? 5 : 4
+    case .pq: srgbBlend ? 7 : 6
+    case .hlg: srgbBlend ? 9 : 8
     }
 }
 
+/// Native-surface color flag shared by GL, Metal and WebGPU.
+public let SURFACE_FLAG_INVERT: UInt32 = 64
+
 extension SurfaceDraw {
+    internal func colorUniform(formatCode: Float, color: SurfaceColorInfo, srgbBlend: Bool) -> SIMD4<Float> {
+        let flags = color.flags | (invertColors() ? SURFACE_FLAG_INVERT : 0)
+        let mode = surfaceTransferCode(transfer: color.transfer, srgbBlend: srgbBlend)
+        return SIMD4(formatCode, Float(flags), mode, abs(opacity))
+    }
+
     internal func imageGeometry(frame: NativeSurfaceVideoFrame) -> (rect: SIMD4<Float>, exact: Bool) {
-        let upright = frame.orient.upright(width: frame.size.0, height: frame.size.1)
+        let upright = frame.displaySize
         let image = surface.place.imageRect(forNode: rect, imageSize: upright, fit: fit)
-        let exact = abs(image.z - Float(upright.0)) < 0.001 && abs(image.w - Float(upright.1)) < 0.001
+        let exact = (frame.handle?.display.sampleAspect ?? .square) == .square
+            && abs(image.z - Float(upright.0)) < 0.001 && abs(image.w - Float(upright.1)) < 0.001
             && abs(image.x - image.x.rounded()) < 0.001 && abs(image.y - image.y.rounded()) < 0.001
         return (image, exact)
     }
@@ -71,14 +81,14 @@ extension SurfaceDraw {
                              width: Int, height: Int) -> [SIMD4<Float>] {
         let (image, exact) = imageGeometry(frame: frame)
         let (widths, offsets) = unpackSurfaceFade(clipFade)
-        let transferCode = surfaceTransferCode(transfer: frame.color.transfer, srgbBlend: srgbBlend)
-        // Zero source dims under `.nearest` keep GLSL's tap count at 1x1 (`#2826`).
-        let sampleW: Float = surface.imageFilter == .nearest ? 0 : Float(frame.size.0)
-        let sampleH: Float = surface.imageFilter == .nearest ? 0 : Float(frame.size.1)
+        // Reuse the two reserved fade-origin lanes for the crop origin. Negative
+        // dimensions signal a cropped single tap, preserving the 13-vector GL ABI.
+        let crop = frame.crop.pixelRect
+        let sign: Float = surface.imageFilter != .nearest ? 1 : (frame.handle?.display.isCropped == true ? -1 : 0)
         return [
-            SIMD4(Float(width), Float(height), 0, 0), rect, image, radii, clip, fade, SIMD4(fadeOrigin.x, fadeOrigin.y, 0, 0),
-            SIMD4(Float(frame.format.rawValue), Float(frame.color.matrix.rawValue), transferCode, opacity),
-            SIMD4(exact ? 1 : 0, sampleW, sampleH, mirrored ? 1 : 0),
+            SIMD4(Float(width), Float(height), 0, 0), rect, image, radii, clip, fade, SIMD4(fadeOrigin.x, fadeOrigin.y, crop.x, crop.y),
+            colorUniform(formatCode: Float(frame.format.rawValue), color: frame.color, srgbBlend: srgbBlend),
+            SIMD4(exact ? 1 : 0, sign * crop.z, sign * crop.w, mirrored ? 1 : 0),
             SIMD4(frame.orient.m00, frame.orient.m01, frame.orient.m10, frame.orient.m11),
             widths, offsets, unpackClipRadii(clipFade.w)
         ]

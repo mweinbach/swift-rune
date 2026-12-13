@@ -38,7 +38,7 @@ extension Runtime {
         scrollMovedSinceLastFrame = true
         if scrollRequiresCommit {
             directScrolledPaths.insert(path)
-            pendingCommitKind = pendingCommitKind.instant()
+            requestInstantGeometryCommit()
             dirtyCommit(at: now, external: false, why: scrollCommitWhy)
         } else {
             directScrolledPaths.remove(path)
@@ -50,6 +50,61 @@ extension Runtime {
 /// Upper bound on same-frame follow-up polls a `Tx.requestPoll` chain runs
 /// (`frame/drain.rs::MAX_POLL_ROUNDS` = `mount::MAX_MOUNT_ROUNDS` = 4).
 internal let requestedPollMaxRounds = 4
+
+/// Shared by visible and hidden turns. Exhausting the last round is harmless
+/// when it actually cleared the queue. Only work still due earns another wake.
+internal enum TurnDrain {
+    enum State: Equatable {
+        case active
+        case draining(rounds: Int)
+        case done(capped: Bool)
+
+        mutating func step(more: Bool) -> Effect? {
+            let ran: Int
+            switch self {
+            case .active: ran = 0
+            case .draining(let rounds): ran = rounds
+            case .done: return nil
+            }
+            if !more {
+                self = .done(capped: false)
+                return nil
+            }
+            guard ran < requestedPollMaxRounds else {
+                self = .done(capped: true)
+                return .capped
+            }
+            self = .draining(rounds: ran + 1)
+            return .followUp(round: ran + 1)
+        }
+    }
+
+    enum Effect: Equatable {
+        case followUp(round: Int)
+        case capped
+    }
+
+    struct Outcome: Equatable {
+        var rounds = 0
+        var capped = false
+    }
+
+    static func run(hasMore: () -> Bool, followUp: (Int) -> Void) -> Outcome {
+        var state = State.active
+        var result = Outcome()
+        while let effect = state.step(more: hasMore()) {
+            switch effect {
+            case .followUp(let round):
+                result.rounds = round
+                followUp(round)
+            case .capped:
+                result.capped = true
+                return result
+            }
+        }
+        return result
+    }
+}
 
 extension Runtime {
     /// A handler asked for a follow-up `poll` (`Tx::request_poll`). That is a poll, not a
@@ -64,28 +119,50 @@ extension Runtime {
         waker.wake()
     }
 
-    /// Runs bounded same-frame follow-up polls for `Tx.requestPoll` asks made after the frame's
-    /// own poll (`frame/drain.rs::run_poll_follow_ups`, at most `requestedPollMaxRounds`). A
-    /// follow-up poll that reports a change dirties the commit as `POLL`, which drops a pending
-    /// `Tx.liveOnly` check (`ran_other = true`): the view it built is the poll's, not stale.
-    /// One that reports none leaves the check to compare the view the commit builds.
+    private var followUpActionsPending: Bool {
+        !pendingSentKeys.isEmpty || pasteDeliveryReady || !clipboardRouting.replies.isEmpty
+            || accessibilityActivity.hasPendingActions || !pendingTouches.isEmpty
+            || gestureBridge.hasPending || hasQueuedAppDragActions
+    }
+
+    /// Handle sent keys, paste replies and explicit poll requests at the same
+    /// clock. Work queued by the last bounded round remains for the next wake.
     internal func runRequestedPollFollowUps(at now: Double) {
-        guard poll != nil else {
+        let outcome = TurnDrain.run {
+            guard !panicRecovery.caughtInFrame else { return false }
+            let pollAgain = (inputHandlerRan || sync2921.pendingPollRequested) && poll != nil && !isPanicked
+            return pollAgain || followUpActionsPending
+        } followUp: { _ in
+            let pollAgain = (inputHandlerRan || sync2921.pendingPollRequested) && poll != nil && !isPanicked
+            inputHandlerRan = false
             sync2921.pendingPollRequested = false
-            return
-        }
-        var rounds = 0
-        while sync2921.pendingPollRequested {
-            guard rounds < requestedPollMaxRounds else {
-                PerfWarn.pollRoundCap(rounds: rounds)
-                // Leave the ask for the next frame, as upstream schedules a zero wake.
-                waker.wake()
-                return
-            }
-            rounds += 1
-            sync2921.pendingPollRequested = false
-            _ = runPoll(at: now)
+            if pollAgain, runPoll(at: now) { framePollChanged() }
+            guard !panicRecovery.caughtInFrame else { return }
+            // A poll may fill or consume the queue. Attribute only the actions
+            // left to dispatch, including work sent by a previous handler.
+            let inputStage = FrameStageEmitter.isActive && followUpActionsPending
+            if inputStage { FrameStageEmitter.emit(.input, .begin) }
+            defer { if inputStage { FrameStageEmitter.emit(.input, .end) } }
+            if accessibilityActivity.hasPendingActions { drainSemanticActions(at: now) }
+            if !pendingTouches.isEmpty { dispatchPendingTouches() }
+            if gestureBridge.hasPending { dispatchPendingArena(at: now) }
+            if hasQueuedAppDragActions { flushAppDragFrameWork(at: now) }
+            guard !panicRecovery.caughtInFrame else { return }
+            if pasteDeliveryReady || !clipboardRouting.replies.isEmpty { flushPendingPasteRequests(at: now) }
             flushPendingSentKeys(at: now)
         }
+        if outcome.capped {
+            deferInputContinuation(at: now)
+        } else if !panicRecovery.caughtInFrame {
+            inputHandlerRan = false
+            sync2921.pendingPollRequested = false
+        }
+    }
+
+    internal func deferInputContinuation(at now: Double) {
+        inputPollCapped = true
+        PerfWarn.pollRoundCap(rounds: requestedPollMaxRounds)
+        scheduleWakes(from: now, delays: [0])
+        waker.wake()
     }
 }

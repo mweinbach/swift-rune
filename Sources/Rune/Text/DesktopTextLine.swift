@@ -26,6 +26,9 @@ struct DesktopFont: Hashable {
     let family: String
     #endif
     let mono: Bool
+    #if os(WASI) && RUNE_BROWSER_TEXT
+    let explicitlyNamesInter: Bool
+    #endif
     let sizePx: Float
     let weight: Int32
     let italic: Bool
@@ -33,6 +36,8 @@ struct DesktopFont: Hashable {
     let language: String
     let features: String
     let variations: String
+    let familySettings: ResolvedFamilySettings?
+    let explicitTracking: Bool?
     // A newly registered font can change the fallback and its palette for the same family name.
     let settingsEpoch: UInt64
 
@@ -41,8 +46,12 @@ struct DesktopFont: Hashable {
     /// The key contains only descriptor inputs, so syntax colors and the text itself can vary.
     private struct Request: Hashable {
         let stack: TextUTF8Key
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        var browserLocalCandidates: [TextUTF8Key]? = nil
+        var explicitlyNamesInter = false
+        #endif
         let monospace: Bool
-        let sizePx, weight: Float
+        let sizePx, logicalSize, weight: Float
         let italic: Bool
         let direction: TextFlow?
         let language, features, variations: TextUTF8Key
@@ -60,6 +69,14 @@ struct DesktopFont: Hashable {
     private final class ResolvedFonts: @unchecked Sendable {
         private let lock = NSLock()
         private var fonts: [Request: DesktopFont] = [:]
+        private let lease = TextMemory.shaper.track(0)
+
+        func clear() {
+            lock.withLock {
+                fonts = [:]
+                lease.set(0)
+            }
+        }
 
         func get(_ key: Request) -> DesktopFont? { lock.withLock { fonts[key] } }
 
@@ -67,21 +84,52 @@ struct DesktopFont: Hashable {
             lock.withLock {
                 if fonts.count >= 64 { fonts.removeAll(keepingCapacity: true) }
                 fonts[key] = descriptor
+                lease.set(Int64(TextLayoutLease.mapBytes(fonts)))
             }
         }
     }
 
     private static let resolved = ResolvedFonts()
+    static func trimShapingDescriptors() { resolved.clear() }
+    #if os(Linux)
+    // Pango treats listing a color face as an explicit emoji request for
+    // ASCII keycap bases too. Emoji clusters have their own routing below.
+    private static let symbolStack = SystemFontFallbackRules.linuxSymbolFallbacks
+        .filter { !$0.contains("Emoji") }.joined(separator: ", ")
+    #endif
     #endif
 
     init(style: TextStyle, span: TextSpan?, families: (sans: String, mono: String), language: String?, scale: Float,
+         selection: LocalFontSelection? = nil, includePUA: Bool = false, scriptFamilies: [String] = [],
          displayContext: ResolvedTextContext = .headlessDefault) {
-        let epoch = FontFamiliesRegistry.settingsEpoch
+        let epoch = mixFamilyFeaturesHash(FontFamiliesRegistry.settingsEpoch, selection?.familyFeatureStamp ?? 0)
         let requested = span?.monospace == true ? FontFamily.monospace : style.family
-        let stack = requested.stack(sans: families.sans, mono: families.mono)
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        var source = requested.browserStack(sans: families.sans, mono: families.mono)
+        #else
+        var source = requested.stack(sans: families.sans, mono: families.mono)
+        #endif
+        if !scriptFamilies.isEmpty { source += ", " + scriptFamilies.joined(separator: ", ") }
+        #if os(Linux)
+        // Explicitly rank Rune's symbol families before Fontconfig's system
+        // substitutions. A generic fallback can otherwise choose a mono face
+        // for symbols supported by the proportional stack.
+        if selection?.system ?? systemFontsEnabled() {
+            source += ", " + Self.symbolStack
+        }
+        #endif
         let requestedWeight = span?.weight ?? style.weight
-        let size = (span?.size ?? style.size) * scale
+        let logicalSize = span?.size ?? style.size
+        let size = logicalSize * scale
         let slanted = span?.italic == true || style.italic
+        let local = selection?.nativeCandidates(source, weight: requestedWeight, italic: slanted, includePUA: includePUA)
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        // Keep the authored stack in the cache key. Joining unquoted family
+        // names loses the distinction between one name with a comma and two.
+        let stack = source
+        #else
+        let stack = local?.joined(separator: ", ") ?? source
+        #endif
         #if os(Windows)
         let ctSubpixel = displayContext.effectiveSubpixel(for: style.fontSmoothing, dualSourceSupported: true)
         let wantsClearType = ctSubpixel.isHorizontal
@@ -96,7 +144,7 @@ struct DesktopFont: Hashable {
         #if os(Linux) || os(Windows) || (os(WASI) && RUNE_BROWSER_TEXT)
         #if os(Windows)
         let key = Request(stack: TextUTF8Key(stack), monospace: requested.isMonospace,
-                          sizePx: size, weight: requestedWeight, italic: slanted,
+                          sizePx: size, logicalSize: logicalSize, weight: requestedWeight, italic: slanted,
                           direction: style.direction, language: TextUTF8Key(language ?? ""),
                           features: TextUTF8Key(style.features), variations: TextUTF8Key(style.variations),
                           opticalSize: style.opticalSize, epoch: epoch,
@@ -104,11 +152,18 @@ struct DesktopFont: Hashable {
                           pixelGeometry: wantsPixelGeometry, textGamma: wantsTextGamma,
                           enhancedContrast: wantsEnhancedContrast)
         #else
-        let key = Request(stack: TextUTF8Key(stack), monospace: requested.isMonospace,
-                          sizePx: size, weight: requestedWeight, italic: slanted,
+        let request = Request(stack: TextUTF8Key(stack), monospace: requested.isMonospace,
+                          sizePx: size, logicalSize: logicalSize, weight: requestedWeight, italic: slanted,
                           direction: style.direction, language: TextUTF8Key(language ?? ""),
                           features: TextUTF8Key(style.features), variations: TextUTF8Key(style.variations),
                           opticalSize: style.opticalSize, epoch: epoch)
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        var key = request
+        key.browserLocalCandidates = local?.map { TextUTF8Key($0) }
+        key.explicitlyNamesInter = requested.browserNamesInter(sans: families.sans, mono: families.mono)
+        #else
+        let key = request
+        #endif
         #endif
         if let cached = Self.resolved.get(key) { self = cached; return }
         #endif
@@ -121,15 +176,21 @@ struct DesktopFont: Hashable {
         #endif
         settingsEpoch = epoch
         mono = requested.isMonospace
-        let candidates = FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
-        let resolvedStack = candidates.joined(separator: ", ")
-        #if os(Linux)
+        let candidates = local ?? FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        explicitlyNamesInter = key.explicitlyNamesInter
+        let browserCandidates = candidates.isEmpty ? FontFamily.candidates(in: stack) : candidates
+        familyName = TextUTF8Key(FontFamily.browserCSSStack(stack, resolved: browserCandidates))
+        #elseif os(Linux)
         // Pango separates families on every comma. Skip an unrepresentable literal
         // name so its fragments cannot match unrelated installed faces.
-        familyName = TextUTF8Key(candidates.filter { !$0.contains(",") }.joined(separator: ", "))
-        #elseif os(Windows) || (os(WASI) && RUNE_BROWSER_TEXT)
+        let native = DesktopAppFonts.shared.variableCandidates(candidates, weight: requestedWeight, italic: slanted)
+        familyName = TextUTF8Key(native.filter { !$0.contains(",") }.joined(separator: ", "))
+        #elseif os(Windows)
+        let resolvedStack = candidates.joined(separator: ", ")
         familyName = TextUTF8Key(resolvedStack.isEmpty ? stack : resolvedStack)
         #else
+        let resolvedStack = candidates.joined(separator: ", ")
         family = resolvedStack.isEmpty ? stack : resolvedStack
         #endif
         sizePx = size
@@ -137,7 +198,11 @@ struct DesktopFont: Hashable {
             FaceWeightsRegistry.declaredFace(in: TextSystem.faceWeights, family: $0, requestedWeight: requestedWeight)
         }
         let matchedWeight = declared?.weight ?? requestedWeight
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        let cssWeight = matchedWeight.isFinite ? min(1000, max(1, matchedWeight)) : 400
+        #else
         let cssWeight = matchedWeight.isFinite ? min(900, max(100, matchedWeight)) : 400
+        #endif
         #if os(Linux)
         // Pango's face selector accepts integer weights. Preserve which side of
         // an available static cut CSS searches first (Fontique's 400/500 rule).
@@ -161,7 +226,28 @@ struct DesktopFont: Hashable {
             }
         }
         let rawFeatures = style.shapingFeatures(monospace: mono)
-        features = rawFeatures.isEmpty ? "" : settings(rawFeatures).joined(separator: ",")
+        let parsed = rawFeatures.isEmpty ? [] : settings(rawFeatures)
+        explicitTracking = parsed.last(where: { $0.hasPrefix("trak=") }).map { $0 != "trak=0" }
+        let normalized = parsed.filter { !$0.hasPrefix("trak=") }.joined(separator: ",")
+        #if os(Linux)
+        // Pango normally lets HarfBuzz apply tracking at DPI-dependent ptem
+        // even on a face without STAT. Apply the authored optical size once,
+        // on the actual selected fonts reported by the shaped line.
+        features = normalized.isEmpty ? "trak=0" : normalized + ",trak=0"
+        familySettings = ResolvedFamilySettings(selection: selection, stack: source, base: features,
+                                                scales: OpticalFontScale.snapshot)
+        #else
+        let resolved = ResolvedFamilySettings(selection: selection, stack: source, base: normalized,
+                                              scales: OpticalFontScale.snapshot)
+        familySettings = resolved
+        #if os(WASI)
+        features = resolved?.browserSettings(base: normalized) ?? normalized
+        #elseif os(Android)
+        features = candidates.first.flatMap { resolved?.settings(for: $0).0 } ?? normalized
+        #else
+        features = normalized
+        #endif
+        #endif
         var axes = style.variations.isEmpty ? [] : settings(style.variations)
         #if os(Linux)
         // A variable face can represent the exact weight; an authored axis wins.
@@ -169,8 +255,18 @@ struct DesktopFont: Hashable {
             axes.append("wght=\(cssWeight)")
         }
         #endif
-        if case .fixed(let points) = style.opticalSize, points.isFinite,
-           !axes.contains(where: { $0.hasPrefix("opsz=") }) { axes.append("opsz=\(points)") }
+        if case .fixed = style.opticalSize { axes.removeAll { $0.hasPrefix("opsz=") } }
+        if let points = style.opticalSize.points(for: logicalSize, hasExplicitAxis: axes.contains { $0.hasPrefix("opsz=") }) {
+            axes.append("opsz=\(points)")
+        }
+        if let selection, let first = candidates.first,
+           let face = selection.faces.values.lazy.flatMap({ $0 })
+               .first(where: { $0.variable && $0.nativeName == first }), let source = face.source {
+            for (tag, value) in source.hiddenAxes(weight: cssWeight) {
+                let name = withUnsafeBytes(of: tag.bigEndian) { String(decoding: $0, as: UTF8.self) }
+                if !axes.contains(where: { $0.hasPrefix(name + "=") }) { axes.append("\(name)=\(value)") }
+            }
+        }
         variations = axes.isEmpty ? "" : axes.joined(separator: ",")
         #if os(Linux) || os(Windows) || (os(WASI) && RUNE_BROWSER_TEXT)
         Self.resolved.put(self, for: key)
@@ -187,7 +283,30 @@ struct DesktopMaskKey: Hashable {
     var sourceColumns: Range<Int>? = nil
     var inkOwner: Range<Int32>? = nil
     var outlineMode: FontSmoothing? = nil
+    #if os(Linux)
+    var classicPipeline: ApplePipeline? = nil
+    #endif
+    /// Run origin left over after rounding to a quarter pixel, in Pango units.
+    var outlineResidualX: Int16 = 0
     var inkBucket: UInt8 = 0
+    #if os(Linux)
+    /// Translation already included in the run phase, in sixtieths of a pixel.
+    var classicGlideX: UInt8 = 0
+
+    /// Place a glyph at its resting pen before adding the quarter-pixel
+    /// glide (glyph_emit.rs::place). The run's whole-pixel carry has already
+    /// moved the quad, so the mask must only carry the glyph's difference.
+    func classicPen(anchorX: Float, ppem: Float) -> (pixel: Float, phase: UInt8) {
+        let phases = Int(TextCoreTextMatch.phases)
+        let motion = Int(classicGlideX)
+        let runCarry = phase.x < motion ? 1 : 0
+        let restingPhase = phase.x - motion + runCarry * phases
+        let x = anchorX + Float(restingPhase) / TextCoreTextMatch.phases + Float(outlineResidualX) / 1024
+        let rest = TextCoreTextMatch.glyphX(x, ppem: ppem)
+        let moved = Int(rest.phase) + motion
+        return (rest.pixel + Float(moved / phases - runCarry), UInt8(moved % phases))
+    }
+    #endif
     var displayProfileBits: UInt16 = 0
     var subpixelMode: UInt8 = 0
     var lcdFilterMode: UInt8 = 0
@@ -259,20 +378,21 @@ struct DesktopTabStops {
     fileprivate let columns: [Int: Int]
     var isEmpty: Bool { columns.isEmpty }
 
-    init(_ text: String, start: Int = 0, monospace: (Int) -> Bool) {
+    init(_ text: String, start: Int = 0, tabColumns: Int = defaultMonoTabColumns, monospace: (Int) -> Bool) {
+        let columnsPerTab = max(1, min(tabColumns, 255))
         var widths: [Int: Int] = [:]
         if text.utf8.contains(9) {
             var column = 0, byte = start
-            for scalar in text.unicodeScalars {
+            for cluster in text {
                 let mono = monospace(byte)
-                if scalar == "\t" {
-                    let width = mono ? 4 - column % 4 : 1
+                if cluster == "\t" {
+                    let width = mono ? columnsPerTab - column % columnsPerTab : 1
                     widths[byte] = width
                     column = mono ? column + width : 0
                 } else {
-                    column = mono && !CharacterSet.newlines.contains(scalar) ? column + 1 : 0
+                    column = mono && !cluster.isNewline ? column + MonoCells.tabColumns(cluster) : 0
                 }
-                byte += scalar.utf8.count
+                byte += cluster.utf8.count
             }
         }
         columns = widths
@@ -294,6 +414,10 @@ struct DesktopOutlineCoverageCache {
     private var keys: [Key] = []
     private var oldest = 0
     private var bytes = 0
+
+    mutating func clear() {
+        self = Self()
+    }
 
     mutating func pixels(_ key: Key, generation: UInt64, fill: () -> [UInt8]) -> [UInt8] {
         if generation != self.generation {
@@ -399,6 +523,9 @@ private final class DesktopOutlineIndex {
         return nextID
     }
     let regions: [Region]
+    #if os(Linux)
+    let hasOverlappingInk: Bool
+    #endif
 
     init(_ run: DesktopTextRun) {
         var regions: [Region]
@@ -421,11 +548,22 @@ private final class DesktopOutlineIndex {
         }
         regions.sort { $0.left < $1.left }
         var right = -Float.infinity
+        #if os(Linux)
+        var overlapping = false
+        #endif
         for i in regions.indices {
+            #if os(Linux)
+            // LinuxText.c pads each native ink bound by two pixels on each side.
+            // Adjacent glyphs can share that gutter without sharing any ink.
+            if regions[i].left + 2 < right - 2 { overlapping = true }
+            #endif
             right = max(right, regions[i].right)
             regions[i].maxRight = right
         }
         self.regions = regions
+        #if os(Linux)
+        hasOverlappingInk = overlapping
+        #endif
     }
 }
 
@@ -509,6 +647,7 @@ private final class DesktopTextRun {
     #if os(Linux) || os(Windows) || os(Android)
     private var outlineIndex: DesktopOutlineIndex?
     #endif
+    let authoredEnd: Int
     private let tabPadding: [(offset: Int, cumulative: Int)]
     private typealias ColorTile = (rect: SIMD4<Int>, phase: SIMD2<Int>, sourceColumns: Range<Int>?, planes: InkPlanes)
     // Mixed text can use one shifted grayscale tile and one whole-pixel emoji tile
@@ -522,7 +661,8 @@ private final class DesktopTextRun {
     }
 
     init?(text authored: String, font: DesktopFont, start: Int = 0,
-          marked: TextSystem.MarkedPillText? = nil, tabs: DesktopTabStops? = nil) {
+          marked: TextSystem.MarkedPillText? = nil, tabs: DesktopTabStops? = nil,
+          byteOrder: Bool = false) {
         var text = marked?.text ?? authored
         var padding: [(offset: Int, cumulative: Int)] = []
         if let tabs, !tabs.columns.isEmpty, authored.utf8.contains(9) {
@@ -548,29 +688,48 @@ private final class DesktopTextRun {
             expanded.append(contentsOf: source[cursor...])
             text = String(decoding: expanded, as: UTF8.self)
         }
+        if byteOrder && text.utf8.contains(where: { $0 >= 0x80 }) {
+            // The paragraph base direction alone leaves strong RTL runs reversed. Override
+            // the run, neutralize nested embeddings and hide both controls from callers.
+            // Each neutralized control has the same UTF-8 and UTF-16 length as its source.
+            text = "\u{202D}" + TextByteOrder.neutralizingBidiControls(text) + "\u{202C}"
+            padding = [(-1, 3)] + padding.map { ($0.offset, $0.cumulative + 3) }
+        }
         renderLock = NSLock()
         inkOwner = nil
+        authoredEnd = start + authored.utf8.count
         tabPadding = padding
         guard let length = Int32(exactly: text.utf8.count), font.sizePx.isFinite else { return nil }
+        // A zero-size padding span still needs native bidi and caret edges.
+        // Native APIs reject zero or silently substitute their default size.
+        // Use a tiny probe then suppress its ink, advance and line metrics.
+        let probeSize = font.sizePx > 0 ? font.sizePx : Float(1.0 / 1024)
         #if os(Windows)
-        let result = rune_windows_line_create_display(text, length, font.family, font.sizePx,
+        let result = rune_windows_line_create_display(text, length, font.family, probeSize,
             font.weight, font.italic ? 1 : 0, font.mono ? 1 : 0, font.direction, font.chromiumMask ? 1 : 0,
             font.pixelGeometry, font.textGamma, font.enhancedContrast,
             font.language, font.features, font.variations)
         #elseif os(Linux)
-        let result = rune_linux_line_create_configured(text, length, font.family, font.sizePx,
+        let result = rune_linux_line_create_configured(text, length, font.family, probeSize,
             font.weight, font.italic ? 1 : 0, font.mono ? 1 : 0, font.direction, font.language, font.features, font.variations)
+        #elseif os(WASI) && RUNE_BROWSER_TEXT
+        let result = rune_browser_line_create_for_stack(text, length, font.family, probeSize,
+            font.weight, font.italic ? 1 : 0, font.mono ? 1 : 0, font.direction, font.language, font.features, font.variations,
+            font.explicitlyNamesInter ? 1 : 0)
         #elseif os(WASI)
-        let result = rune_browser_line_create_configured(text, length, font.family, font.sizePx,
+        let result = rune_browser_line_create_configured(text, length, font.family, probeSize,
             font.weight, font.italic ? 1 : 0, font.mono ? 1 : 0, font.direction, font.language, font.features, font.variations)
         #else
-        let result = rune_desktop_line_create(text, length, font.family, font.sizePx,
+        let result = rune_desktop_line_create(text, length, font.family, probeSize,
             font.weight, font.italic ? 1 : 0, font.mono ? 1 : 0, font.direction)
         #endif
         guard let line = result else { return nil }
         self.textKey = TextUTF8Key(text)
         self.font = font
         native = line
+        #if os(Linux) || os(Windows)
+        font.familySettings?.apply(to: line)
+        #endif
         #if !os(Linux) && !os(Windows) && !os(WASI)
         if !font.language.isEmpty || !font.features.isEmpty || !font.variations.isEmpty {
             rune_desktop_line_configure(line, font.language, font.features, font.variations)
@@ -600,6 +759,7 @@ private final class DesktopTextRun {
         renderLock = source.renderLock
         textKey = source.textKey
         font = source.font
+        authoredEnd = source.authoredEnd
         tabPadding = []
         inkOwner = owner
         let m = rune_desktop_line_metrics(native)
@@ -609,6 +769,28 @@ private final class DesktopTextRun {
         inkState = (m, rune_desktop_line_has_color(native) != 0)
         #else
         hasColor = rune_desktop_line_has_color(native) != 0
+        #endif
+    }
+
+    /// Ink is measured only for adjacent pairs involving guarded symbols.
+    /// Cluster views preserve fallback, combining marks and colour strikes.
+    func symbolBounds(_ bytes: Range<Int32>) -> (left: Float, right: Float)? {
+        guard !bytes.isEmpty else { return nil }
+        #if os(Linux)
+        var left: Float = 0, right: Float = 0
+        guard rune_linux_symbol_bounds(native, bytes.lowerBound, bytes.upperBound, &left, &right) != 0
+            else { return nil }
+        return (left, right)
+        #else
+        guard let ink = ownedInk(bytes) else { return nil }
+        let m = ink.metrics
+        #if os(Windows)
+        let pad: Float = 0
+        #else
+        let pad: Float = 1
+        #endif
+        guard Float(m.ink_width) > pad * 2 else { return nil }
+        return (Float(m.ink_x) + pad, Float(m.ink_x) + Float(m.ink_width) - pad)
         #endif
     }
 
@@ -672,8 +854,18 @@ private final class DesktopTextRun {
         }
     }
 
-    private func vectorPath(anchor: SIMD2<Float>, look: Int32, intrinsicOwner: Int32? = nil) -> BuiltOutline? {
+    private func vectorPath(anchor: SIMD2<Float>, look: Int32, intrinsicOwner: Int32? = nil) -> NativeOutlinePath? {
+        OutlineExtractionScratch.borrow { commands, _ in
+            vectorPath(anchor: anchor, look: look, intrinsicOwner: intrinsicOwner, commands: &commands)
+        }
+    }
+
+    private func vectorPath(
+        anchor: SIMD2<Float>, look: Int32, intrinsicOwner: Int32? = nil, commands: inout [OutlinePathCommand]
+    ) -> NativeOutlinePath? {
         let path = DesktopOutlineCommands(anchor: anchor)
+        swap(&path.commands, &commands)
+        defer { swap(&path.commands, &commands) }
         let emit: RuneOutlineEmit = { context, command, x1, y1, x2, y2, x3, y3 in
             guard let context else { return }
             let path = Unmanaged<DesktopOutlineCommands>.fromOpaque(context).takeUnretainedValue()
@@ -698,14 +890,17 @@ private final class DesktopTextRun {
             #endif
         }
         guard exported != 0 else { return nil }
-        return OutlineBuilder.build(commands: path.commands, upem: 1)
+        return NativeOutlinePath(commands: path.commands, upem: 1)
     }
 
-    func outlineTile(x: Int, y: Int, width: Int, height: Int, phase: SIMD2<Int>,
-                     owner: Range<Int32>?, smoothing: FontSmoothing, inkBucket: UInt8 = 0, atlas: GlyphAtlas) -> DesktopOutlineTile? {
-        let bounds = SIMD4(Float(x) - Float(phase.x) / 60, Float(y) - Float(phase.y) / Float(GlyphAtlas.glidePhases),
+    func outlineTile(x: Int, y: Int, width: Int, height: Int, phase: SIMD2<Int>, residualX: Int16,
+                     owner: Range<Int32>?, smoothing: FontSmoothing, inkBucket: UInt8 = 0, atlas: GlyphAtlas,
+                     displayContext: ResolvedTextContext) -> DesktopOutlineTile? {
+        let bounds = SIMD4(Float(x) - Float(phase.x) / 60 - Float(residualX) / 1024,
+                           Float(y) - Float(phase.y) / Float(GlyphAtlas.glidePhases),
                            Float(width), Float(height))
-        guard let group = outlines(in: bounds, only: owner, smoothing: smoothing, inkBucket: inkBucket, atlas: atlas) else { return nil }
+        guard let group = outlines(in: bounds, only: owner, smoothing: smoothing, inkBucket: inkBucket, atlas: atlas,
+                                   displayContext: displayContext) else { return nil }
         return DesktopOutlineTile(group: group, width: width, height: height)
     }
 
@@ -750,8 +945,19 @@ private final class DesktopTextRun {
         }
     }
 
+    func indexedOutlines() -> DesktopOutlineIndex {
+        if let existing = renderLock.withLock({ outlineIndex }) { return existing }
+        // Indexing snapshots shaped clusters, which also acquire the run lock.
+        let candidate = DesktopOutlineIndex(self)
+        return renderLock.withLock {
+            if let outlineIndex { return outlineIndex }
+            outlineIndex = candidate
+            return candidate
+        }
+    }
+
     func outlines(in tile: SIMD4<Float>, only owner: Range<Int32>?, smoothing: FontSmoothing,
-                  inkBucket: UInt8 = 0, atlas: GlyphAtlas) -> TextOutlineGroup? {
+                  inkBucket: UInt8 = 0, atlas: GlyphAtlas, displayContext ctx: ResolvedTextContext) -> TextOutlineGroup? {
         #if os(Android)
         guard rune_android_text_outlines_available() != 0 else { return nil }
         #endif
@@ -763,18 +969,7 @@ private final class DesktopTextRun {
         // A color cluster inside this tile refuses its outline below. Monochrome
         // clusters remain eligible even when the same shaped line contains emoji.
         guard tile.z > 0, tile.w > 0 else { return nil }
-        let index: DesktopOutlineIndex
-        if let existing = renderLock.withLock({ outlineIndex }) {
-            index = existing
-        } else {
-            // Indexing snapshots shaped clusters, which also acquire the run lock.
-            let candidate = DesktopOutlineIndex(self)
-            index = renderLock.withLock {
-                if let outlineIndex { return outlineIndex }
-                outlineIndex = candidate
-                return candidate
-            }
-        }
+        let index = indexedOutlines()
         let look: Int32
         #if os(Linux)
         switch smoothing {
@@ -785,7 +980,6 @@ private final class DesktopTextRun {
         #else
         look = 0
         #endif
-        let ctx = atlas.displayContext
         let profile = ctx.profile
         let effectiveSubpixel = ctx.effectiveSubpixel(for: smoothing, dualSourceSupported: true)
         let lcdFilter = ctx.effectiveLcdFilter
@@ -816,11 +1010,11 @@ private final class DesktopTextRun {
                 #endif
                 var key = source.key
                 key.hinted = UInt64(look)
-                let found = store.glyph(key) {
+                let found = store.nativeGlyph(key) { commands in
                     if source.intrinsic {
-                        return vectorPath(anchor: .zero, look: look, intrinsicOwner: region.bytes.lowerBound)
+                        return vectorPath(anchor: .zero, look: look, intrinsicOwner: region.bytes.lowerBound, commands: &commands)
                     }
-                    return ownedInk(region.bytes)?.vectorPath(anchor: source.anchor, look: look)
+                    return ownedInk(region.bytes)?.vectorPath(anchor: source.anchor, look: look, commands: &commands)
                 }
                 // Spaces have no region. A nonempty native mask without a vector
                 // path (e.g. a bitmap-only face) must continue using the whole tile.
@@ -828,7 +1022,16 @@ private final class DesktopTextRun {
                 var pen = source.anchor - SIMD2(tile.x, tile.y)
                 if source.intrinsic {
                     let whole = smoothing == .hinted || (source.cjk && font.sizePx <= 24 && smoothing != .hintedGpu)
-                    pen.x = whole ? pen.x.rounded() : (pen.x * 4).rounded() / 4
+                    let (pixel, quarter) = TextBoxGeometry.quarterPen(pen.x)
+                    pen.x = whole ? pen.x.rounded() : pixel + Float(quarter) / 4
+                    #if os(Linux)
+                    // The quad top is snapped relative to the baseline in glyphTop.
+                    // Cancel that snap inside the tile or Pango's fractional ascent
+                    // moves every outline. Preserve the tile's own glide phase.
+                    if !profile.disableHardYSnapping {
+                        pen.y = TextBoxGeometry.outlinePenY(anchor: source.anchor.y, ascent: layoutMetrics.ascent, tileY: tile.y)
+                    }
+                    #endif
                 }
                 let radius: Double
                 if smoothing == .windfoil {
@@ -869,22 +1072,71 @@ private final class DesktopTextRun {
 
     deinit { rune_desktop_line_destroy(native) }
 
+    #if os(Linux)
+    /// Linux uses the portable classic pipeline for unhinted monochrome text.
+    /// Keep the native mask fallback for color glyphs and multi-glyph clusters.
+    private func classicMask(key: DesktopMaskKey, pipeline: ApplePipeline, size: SIMD2<Int>, owner: Range<Int32>?,
+                             display: ResolvedTextContext) -> [UInt8]? {
+        // A grapheme can contain multiple native clusters (e.g. combining
+        // marks). Only take the intrinsic path if it covers the entire owner.
+        guard let owner, !owner.isEmpty,
+              owner.count == 1 || rune_desktop_line_cluster_owner(native, owner.upperBound - 1) == owner.lowerBound,
+              let source = singleOutline(at: owner.lowerBound),
+              let path = vectorPath(anchor: .zero, look: Int32(RUNE_LINUX_HINT_DESIGN), intrinsicOwner: owner.lowerBound)
+        else { return nil }
+        let ppem = font.sizePx
+        let (pixel, phase) = key.classicPen(anchorX: source.anchor.x, ppem: ppem)
+        let metrics = MacOSHinter.eligible(ppem: Double(ppem)) ? hintMetrics(at: owner.lowerBound) : nil
+        let shift = Float(key.phase.y) / Float(GlyphAtlas.glidePhases)
+        guard let glyph = AppleClassicGlyph.mask(commands: path.commands, phase: Double(phase) / 60,
+            metrics: metrics, ppem: ppem, shiftY: shift, pipeline: pipeline, bucket: key.inkBucket, maximumSide: 4096,
+            smoothingLevel: display.profile.appleFontSmoothingLevel ?? AppleFontSmoothingPreference.defaultLevel,
+            oledHalationCompensation: display.profile.halationCompensationEnabled,
+            disableHardYSnapping: display.profile.disableHardYSnapping, displayScale: display.scale)
+        else { return nil }
+        let left = Int(pixel + glyph.bearing.x) - key.x
+        let base = TextBoxGeometry.outlinePenY(anchor: source.anchor.y, ascent: layoutMetrics.ascent, tileY: Float(key.y))
+        let top = Int(base + glyph.bearing.y)
+        var bytes = Array(repeating: UInt8(0), count: size.x * size.y)
+        let first = max(0, -left), end = min(glyph.width, size.x - left)
+        if first < end {
+            for y in 0..<glyph.height where y + top >= 0 && y + top < size.y {
+                let destination = (y + top) * size.x + left
+                let start = y * glyph.width
+                bytes[(destination + first)..<(destination + end)] = glyph.bytes[(start + first)..<(start + end)]
+            }
+        }
+        return bytes
+    }
+    #endif
+
     func maskEntry(key: DesktopMaskKey, size: SIMD2<Int>, owner: Range<Int32>?, cache: Bool, atlas: GlyphAtlas,
-                   shareBrowserCoverage: Bool = false, fallback: () -> [UInt8]?) -> GlyphAtlas.Entry? {
+                   displayContext: ResolvedTextContext, shareBrowserCoverage: Bool = false,
+                   fallback: () -> [UInt8]?) -> GlyphAtlas.Entry? {
+        // desktopMask holds the atlas lock while it calls tile(). Use the context snapshot
+        // that produced the key so the outline lookup never re-enters that lock.
         var prepared: DesktopOutlineTile?
         func tile() -> DesktopOutlineTile? {
             #if os(Linux) || os(Windows) || os(Android)
-            guard let mode = key.outlineMode else { return nil }
+            guard let mode = key.outlineMode, mode.isOutlineMode else { return nil }
             if prepared == nil {
                 prepared = outlineTile(x: key.x, y: key.y, width: size.x, height: size.y, phase: key.phase,
-                                       owner: owner, smoothing: mode, inkBucket: key.inkBucket, atlas: atlas)
+                                       residualX: key.outlineResidualX, owner: owner, smoothing: mode,
+                                       inkBucket: key.inkBucket, atlas: atlas,
+                                       displayContext: displayContext)
             }
             #endif
             return prepared
         }
         return atlas.desktopMask(key: cache ? key : nil, width: size.x, height: size.y,
-                                 shareBrowserCoverage: shareBrowserCoverage, deferredTile: tile) {
+                                 shareBrowserCoverage: shareBrowserCoverage, deferredTile: { cache ? tile() : nil }) {
             #if os(Linux) || os(Windows) || os(Android)
+            #if os(Linux)
+            if let pipeline = key.classicPipeline,
+               let data = classicMask(key: key, pipeline: pipeline, size: size, owner: owner, display: displayContext) {
+                return data
+            }
+            #endif
             if let tile = tile(), let bytes = vectorMask(tile: tile, width: size.x, height: size.y, atlas: atlas) { return bytes }
             #endif
             return fallback()
@@ -1148,7 +1400,8 @@ final class DesktopGlyphInk: @unchecked Sendable {
         variant.subpixelMode = disc.subpixelMode
         variant.lcdFilterMode = disc.lcdFilterMode
         variant.geometryHash = disc.geometryHash
-        guard let entry = run.maskEntry(key: variant, size: size, owner: owner, cache: true, atlas: atlas, fallback: { nil }),
+        guard let entry = run.maskEntry(key: variant, size: size, owner: owner, cache: true, atlas: atlas,
+                                        displayContext: displayCtx, fallback: { nil }),
               let covered = atlas.desktopCoveredRows(of: entry, columns: columns) else { return (source, rect) }
         var glyph = source
         let du = (entry.uv.z - entry.uv.x) / Float(size.x)
@@ -1156,10 +1409,14 @@ final class DesktopGlyphInk: @unchecked Sendable {
         glyph.uv = SIMD4(entry.uv.x + Float(columns.lowerBound) * du, entry.uv.y + Float(covered.lowerBound) * dv,
                          entry.uv.x + Float(columns.upperBound) * du, entry.uv.y + Float(covered.upperBound) * dv)
         glyph.atlasPage = entry.page
-        let clipped = SIMD4(Float(key.x + columns.lowerBound) - Float(key.phase.x) / 60,
+        glyph.recordMaskSlot(entry)
+        let clipped = SIMD4(Float(key.x + columns.lowerBound) - Float(key.phase.x) / 60 - Float(key.outlineResidualX) / 1024,
                             Float(key.y + covered.lowerBound) - Float(key.phase.y) / Float(GlyphAtlas.glidePhases),
                             Float(columns.count), Float(covered.count))
-        glyph.outlineGroup = run.outlines(in: clipped, only: owner, smoothing: key.outlineMode ?? .windfoil, inkBucket: targetBucket, atlas: atlas)
+        if let mode = key.outlineMode, mode.isOutlineMode {
+            glyph.outlineGroup = run.outlines(in: clipped, only: owner, smoothing: mode, inkBucket: targetBucket,
+                                              atlas: atlas, displayContext: displayCtx)
+        }
         let pixel = rect.w / Float(rows.count)
         let offset = Float(covered.lowerBound - rows.lowerBound)
         return (glyph, SIMD4(rect.x, rect.y + offset * pixel, rect.z, Float(covered.count) * pixel))
@@ -1167,9 +1424,142 @@ final class DesktopGlyphInk: @unchecked Sendable {
 }
 #endif
 
+
+/// Effective tracking belongs to the selected font run. On Linux the native
+/// shaper identifies fallback faces. Other portable engines expose registered
+/// faces by their content-specific names, resolved below in fallback order.
+private struct DesktopTracking {
+    #if os(Linux)
+    private var segments: [(bytes: Range<Int32>, px: Float)] = []
+    private var sizePx: Float = 0
+    private var points: Float = 0
+    private var disabledFamilies: Set<String> = []
+    #else
+    private var candidates: [(face: InstalledFontFace, px: Float)] = []
+    #endif
+
+    init(run: DesktopTextRun, style: TextStyle, scale: Float, tracked: Bool,
+         selection: LocalFontSelection?, faceBoxes: DesktopFaceBoxes) {
+        let size = run.font.sizePx
+        guard run.font.explicitTracking ?? tracked, size > 0 else { return }
+        let lookup = Trak.points(size: size / scale, style: style)
+        #if os(Linux)
+        self.points = lookup
+        self.sizePx = size
+        if run.font.explicitTracking == nil {
+            disabledFamilies = run.font.familySettings?.trackingDisabled ?? []
+        }
+        withUnsafeMutablePointer(to: &self) { context in
+            rune_linux_line_visit_family_tracks(run.native, { ctx, byte, length, ptr, count, upem, family in
+                guard let ctx, let ptr, byte >= 0, length > 0, length <= Int32.max - byte,
+                      let bytes = Int(exactly: count) else { return }
+                // Native buffers are borrowed until this call returns. Parsing copies
+                // only the few entries surrounding track zero.
+                let table = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: bytes, deallocator: .none)
+                guard let curve = Trak.parse(table, unitsPerEm: upem) else { return }
+                let plan = ctx.assumingMemoryBound(to: DesktopTracking.self)
+                if !plan.pointee.disabledFamilies.isEmpty, let family,
+                   plan.pointee.disabledFamilies.contains(String(cString: family).lowercased()) { return }
+                let delta = curve.desiredPx(pixelSize: plan.pointee.sizePx, points: plan.pointee.points)
+                if delta != 0 {
+                    plan.pointee.segments.append((byte..<(byte + length), delta))
+                }
+            }, context)
+        }
+        if segments.count > 1 { segments.sort { $0.bytes.lowerBound < $1.bytes.lowerBound } }
+        #else
+        guard let selection else { return }
+        let sources = faceBoxes.trackingFaces(for: run.font, selection: selection)
+        for (face, curve) in sources {
+            candidates.append((face, curve?.desiredPx(pixelSize: size, points: lookup) ?? 0))
+        }
+        #endif
+    }
+
+    var isEmpty: Bool {
+        #if os(Linux)
+        segments.isEmpty
+        #else
+        candidates.isEmpty
+        #endif
+    }
+
+    @inline(__always)
+    func spacingPx(_ character: Character, at index: Int32) -> Float {
+        guard !isEmpty, let scalar = character.unicodeScalars.first else { return 0 }
+        if !character.isASCII && RunTypography.isFormatControl(scalar) { return 0 }
+        #if os(Linux)
+        let i = partitionPoint(segments) { $0.bytes.upperBound <= index }
+        return i < segments.count && segments[i].bytes.contains(index) ? segments[i].px : 0
+        #else
+        for selected in candidates where selected.face.countMapped([scalar]) == 1 { return selected.px }
+        return 0
+        #endif
+    }
+}
+
 final class DesktopFaceBoxes {
+    #if !os(Linux)
+    fileprivate typealias TrackFaces = [(face: InstalledFontFace, curve: Trak?)]
+    private var trackingCache: [DesktopFont: TrackFaces] = [:]
+    private let trackingLease = TextMemory.fonts.track(0)
+    private var trackingBytes = 0
+
+    fileprivate func trackingFaces(for font: DesktopFont, selection: LocalFontSelection) -> TrackFaces {
+        #if os(Windows) || os(WASI)
+        lock.lock()
+        defer { lock.unlock() }
+        #endif
+        if let hit = trackingCache[font] { return hit }
+        var sources = TrackFaces()
+        for name in FontFamily.candidates(in: font.family) {
+            if let source = selection.faces.values.lazy.flatMap({ $0 })
+                .first(where: { $0.nativeName == name })?.source {
+                let disabled = font.explicitTracking == nil
+                    && font.familySettings?.trackingDisabled.contains(name.lowercased()) == true
+                sources.append((source, disabled ? nil : source.tracking))
+            }
+        }
+        if !sources.contains(where: { $0.curve != nil }) { sources = [] }
+        if trackingCache.count >= 128 {
+            trackingCache.removeAll(keepingCapacity: true)
+            trackingBytes = 0
+        }
+        trackingCache[font] = sources
+        // Selection owners already report the face directories. This cache
+        // owns its array of references and the parsed tracking curves.
+        trackingBytes += TextMemory.arrayBytes(sources)
+        for source in sources {
+            if let curve = source.curve { trackingBytes += TextMemory.arrayBytes(curve.sizes) }
+        }
+        trackingLease.set(Int64(TextLayoutLease.mapBytes(trackingCache) + trackingBytes))
+        return sources
+    }
+    #endif
+
+
     typealias Box = (ascentPx: Float, descentPx: Float)
     private var measured: [DesktopFont: Box] = [:]
+    private var measuredCells: [DesktopFont: Float] = [:]
+
+    // Ask the primary face, not the selected fallback, for one ASCII
+    // cell. Values live only for the current font epoch, like struts.
+    fileprivate func monoCell(for font: DesktopFont) -> Float? {
+        #if os(Windows) || os(Linux) || os(WASI)
+        lock.lock()
+        defer { lock.unlock() }
+        #endif
+        if let cached = measuredCells[font] { return cached }
+        for sample in ["0", " ", "M", "A"] {
+            guard let run = DesktopTextRun(text: sample, font: font) else { continue }
+            let width = run.layoutMetrics.advance
+            guard width.isFinite, width > 0 else { continue }
+            if measuredCells.count >= 64 { measuredCells.removeAll(keepingCapacity: true) }
+            measuredCells[font] = width
+            return width
+        }
+        return nil
+    }
     #if os(WASI)
     // A TextSystem replaces this cache at each font epoch. The host token identifies
     // its registered face, CSS pixel size and DPR within this reactor and document.
@@ -1227,10 +1617,12 @@ final class DesktopTextLine {
         // registered face in the original run even when a bidi reference supplies the sign.
         fileprivate let direction: Int8
         var isRTL: Bool { direction < 0 }
+        var fontBoxPx: (ascentPx: Float, descentPx: Float) { run.boxMetrics }
         let endCaret: Float
         fileprivate let run: DesktopTextRun
         fileprivate let nativeBytes: Range<Int32>
         fileprivate let localLeft, localRight: Float
+        var inkShiftPx: Float = 0
         #if os(Linux) || os(Windows)
         var qualityGlyphSource: (handle: OpaquePointer, bytes: Range<Int32>, ascent: Float) {
             (run.native, nativeBytes, run.layoutMetrics.ascent)
@@ -1360,11 +1752,27 @@ final class DesktopTextLine {
     }
 
     let cells: Cells
+    #if os(Linux) || os(Windows)
+    /// The native run at the first visual cell may be a fallback for only
+    /// part of the label. Inspection must follow that run's actual face.
+    var firstFamily: String? {
+        guard let cell = cells.values.first else { return nil }
+        var result: String?
+        withUnsafeMutablePointer(to: &result) { pointer in
+            rune_desktop_line_family_at(cell.run.native, cell.nativeBytes.lowerBound, { context, name in
+                guard let context, let name else { return }
+                context.assumingMemoryBound(to: String?.self).pointee = String(cString: name)
+            }, pointer)
+        }
+        return result
+    }
+    #endif
     let leadingMarkers: [Int: MarkerPosition]
     let trailingMarkers: [Int: MarkerPosition]
     let width: Float
     let baseline: Float
     let strutBaselinePx: Float
+    let runBaselines: [RunBaseline]
     /// Vertical extents relative to the baseline, taken from the native rasterizer's
     /// run metrics without allocating a mask. A line of spaces has an empty interval.
     #if os(Windows)
@@ -1402,13 +1810,31 @@ final class DesktopTextLine {
     private var transientTiles: [DesktopMaskKey: GlyphAtlas.Entry] = [:]
     private let scale: Float
     private let smoothing: FontSmoothing
+    #if os(Linux)
+    // Keep a single geometry as syntax colors or ellipsis inks change. Own each
+    // cluster's overhang from the neutral layout onward, even on uncolored lines.
+    fileprivate let ownsClusterInk: Bool
+    private let drawsClassic: Bool
+
+    /// Contrast correction applies to each glyph before blending. Combining
+    /// two masks at a shared pixel first would darken the intersecting ink.
+    fileprivate func ownsInk(_ cell: Cell) -> Bool {
+        ownsClusterInk || (!cell.run.hasColor &&
+            (drawsClassic || (smoothing.isOutlineMode && cell.run.indexedOutlines().hasOverlappingInk)))
+    }
+    #endif
 
     init?(text: String, start: Int, style: TextStyle, families: (sans: String, mono: String), language: String?, scale: Float,
+          selection: LocalFontSelection? = nil, scriptFamilies: ScriptFallbackMap = [:],
           faceBoxes: DesktopFaceBoxes = DesktopFaceBoxes(), cutsCodePadding: Bool = false,
-          pillRanges: [Range<Int>] = [], tabs: DesktopTabStops? = nil, span: ((Int) -> TextSpan?)? = nil,
+          pillRanges: [Range<Int>] = [], tabs: DesktopTabStops? = nil,
+          typography resolved: RunTypography? = nil, span: ((Int) -> TextSpan?)? = nil,
           stretch requestedStretch: ((Character, Int) -> Float)? = nil,
           extra: ((Int, Int) -> (leading: Float, trailing: Float))? = nil,
-          displayContext: ResolvedTextContext = .headlessDefault) {
+          replaced: ((Int, Int) -> Bool)? = nil,
+          displayContext: ResolvedTextContext = .headlessDefault,
+          isolateOrder: Cells? = nil, scratch: TextShapeScratch? = nil,
+          systemSmoothing: FontSmoothing = .platformDefault) {
         guard !text.isEmpty else { return nil }
         let stretch = requestedStretch ?? { _, _ in 0 }
         #if os(WASI)
@@ -1416,16 +1842,52 @@ final class DesktopTextLine {
         #endif
         self.scale = scale
         self.smoothing = style.fontSmoothing
+        let needsSymbolSpacing = SymbolSpacing.needed(text)
+        #if os(Linux)
+        // Preserve Pango masks for local span/style overrides on an outline
+        // renderer. Only a classic TextSystem requests the classic rasterizer.
+        drawsClassic = smoothing == systemSmoothing && !smoothing.isOutlineMode && smoothing != .systemDefault
+        if GlyphAtlas.ownsElidedInk || needsSymbolSpacing {
+            ownsClusterInk = true
+        } else if case .custom(let name) = style.family {
+            ownsClusterInk = (!families.mono.isEmpty && name == families.mono) || name == DefaultFonts.monoFamily
+        } else {
+            ownsClusterInk = style.family.isMonospace
+        }
+        #endif
         DefaultFonts.registerIfNeeded()
         // Keep spans with equal font settings together. Decoration and color boundaries
         // can then divide the same shaped ligature without changing its advance.
-        var groups: [(start: Int, font: DesktopFont, text: String, inlineHeightPx: Float?)] = []
-        let baseFont = DesktopFont(style: style, span: nil, families: families, language: language, scale: scale, displayContext: displayContext)
-        let tabs = tabs ?? DesktopTabStops(text, start: start) { style.family.isMonospace || span?($0)?.monospace == true }
+        var groups = [TextShapeScratch.Group]()
+        if let scratch { swap(&groups, &scratch.groups) }
+        defer {
+            if let scratch {
+                groups.removeAll(keepingCapacity: groups.capacity <= 256)
+                swap(&groups, &scratch.groups)
+            }
+        }
+        let hasPUA = selection?.pua.isEmpty == false && containsPUA(text)
+        let hasKeyboard = KeyboardSymbols.mayRoute(text, family: style.family)
+        let hasEmoji = selection?.preferredEmoji != nil && text.utf8.contains { $0 >= 0x80 }
+        let runs = scriptFamilies.isEmpty ? [] : scriptRuns(text, registered: scriptFamilies)
+        let baseFont = DesktopFont(style: style, span: nil, families: families, language: language, scale: scale,
+                                   selection: selection, displayContext: displayContext)
+        let typography = resolved ?? RunTypography(text: text, spans: nil, style: style)
+        let tabs = tabs ?? DesktopTabStops(text, start: start, tabColumns: style.monoTabColumns) { byte in
+            if let family = typography.at(byte)?.spanFamily { return family.isMono }
+            return style.family.isMonospace || span?(byte)?.monospace == true
+        }
         let lineHeightPx = style.resolvedLineHeight * scale
-        if let span {
+        if span != nil || typography.adjustsFont || !runs.isEmpty || hasPUA || hasKeyboard || hasEmoji {
+            var priorEmoji = false
+            var keyboardStack: String?
+            var priorKeyboard = false
+            var run = 0
+            var priorScript: ScriptTag?
+            var priorPUA = false
             var byte = start
             var lastSpan: TextSpan?
+            var lastStyle: SpanStyle?
             var font = baseFont
             var inlineHeightPx: Float?
             var groupStartIdx = text.startIndex
@@ -1436,14 +1898,60 @@ final class DesktopTextLine {
             while idx < text.endIndex {
                 let nextIdx = text.index(after: idx)
                 let ch = text[idx]
-                let nextSpan = span(byte)
-                if nextSpan != lastSpan {
-                    font = DesktopFont(style: style, span: nextSpan, families: families, language: language, scale: scale, displayContext: displayContext)
+                let nextSpan = span?(byte)
+                let rangeStyle = typography.adjustsFont ? typography.at(byte) : nil
+                let local = byte - start
+                while run < runs.count && runs[run].range.upperBound <= local { run += 1 }
+                let tag = run < runs.count && runs[run].range.contains(local) ? runs[run].tag : nil
+                let includePUA = hasPUA && ch.unicodeScalars.contains(where: isPUA)
+                let emoji = hasEmoji && isEmojiCluster(ch)
+                let keyboard = !emoji && hasKeyboard && KeyboardSymbols.route(ch, override: rangeStyle?.spanFamily)
+                if nextSpan != lastSpan || lastStyle != rangeStyle || tag != priorScript || includePUA != priorPUA
+                    || keyboard != priorKeyboard || emoji != priorEmoji {
+                    priorEmoji = emoji
+                    priorKeyboard = keyboard
+                    priorScript = tag
+                    priorPUA = includePUA
+                    var sub = style
+                    var fontSpan = nextSpan
+                    if let family = rangeStyle?.spanFamily {
+                        sub.family = family.fontFamily
+                        fontSpan?.monospace = false
+                    }
+                    // Inline code begins with its own family defaults. Prose
+                    // feature tags may mean something else in the mono face.
+                    if !style.family.isMonospace && (fontSpan?.monospace == true || sub.family.isMonospace) {
+                        sub.features = ""
+                    }
+                    if emoji, let preferred = selection?.preferredEmoji {
+                        let base = fontSpan?.monospace == true ? FontFamily.monospace : sub.family
+                        sub.family = .custom(preferred + ", " + base.stack(sans: families.sans, mono: families.mono))
+                        fontSpan?.monospace = false
+                    } else if keyboard {
+                        if keyboardStack == nil {
+                            keyboardStack = KeyboardSymbols.candidates(sans: families.sans, selection: selection)
+                                .joined(separator: ", ")
+                        }
+                        if let stack = keyboardStack, !stack.isEmpty {
+                            // Keep the original span face at the end. It may
+                            // contain an otherwise unavailable key glyph.
+                            let base = fontSpan?.monospace == true ? FontFamily.monospace : sub.family
+                            sub.family = .custom(stack + ", " + base.stack(sans: families.sans, mono: families.mono))
+                            fontSpan?.monospace = false
+                        }
+                    }
+                    if let features = rangeStyle?.spanFeatures, !features.isEmpty {
+                        sub.features = FontFeature.cssList(normalizeFeatureList(
+                            SpanStyle.parseCSSFeatures(sub.features) + features))
+                    }
+                    lastStyle = rangeStyle
+                    font = DesktopFont(style: sub, span: fontSpan, families: families, language: language, scale: scale,
+                                       selection: selection, includePUA: includePUA,
+                                       scriptFamilies: tag.flatMap { scriptFamilies[$0] } ?? [],
+                                       displayContext: displayContext)
                     inlineHeightPx = nil
                     if let nextSpan, nextSpan.monospace || nextSpan.size != nil {
-                        let isPadding = cutsCodePadding && !nextSpan.monospace
-                            && (nextSpan.size ?? style.size) < style.size
-                            && nextSpan.text.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+                        let isPadding = cutsCodePadding && InlineCodeBox.isPadding(nextSpan, in: style)
                         if !isPadding {
                             // Resolve relative line height at the authored point size, before the
                             // device scale can round the span size across a quantization boundary.
@@ -1482,20 +1990,24 @@ final class DesktopTextLine {
         // must not turn those two styled runs into independent LTR paragraphs.
         // Pure-ASCII LTR text without pill markers never reorders across font groups,
         // so it skips the extra whole-line bidi DirectWrite layout and O(N log N) sort.
-        let isolateLabels = style.byParagraphStart != nil
+        let isolateLabels = style.byParagraphStart != nil && !style.isByteOrder
         let marked = TextSystem.MarkedPillText(text, start: start, ranges: pillRanges, isolateLabels: isolateLabels, padding: extra ?? { _, _ in (0, 0) })
         let hasMarkers = !(marked?.markers.isEmpty ?? true)
         let isPureASCII = text.utf8.allSatisfy { $0 < 0x80 && $0 != 13 }
-        let needsBidi = hasMarkers || (groups.count > 1 && (style.direction == .rtl || !isPureASCII))
-        let bidi = needsBidi ? DesktopTextRun(text: text, font: baseFont, start: start, marked: marked, tabs: tabs) : nil
+        let needsBidi = hasMarkers || (!style.isByteOrder && groups.count > 1 && (style.direction == .rtl || !isPureASCII))
+        let bidi = needsBidi ? DesktopTextRun(text: text, font: baseFont, start: start, marked: marked, tabs: tabs, byteOrder: style.isByteOrder) : nil
         if hasMarkers && bidi == nil { return nil }
         struct PlacedCell {
             let character: Character
             let byte, end: Int
             let nativeBytes: Range<Int32>
-            let left, right, advance, refLeft, refWidth, caret, endCaret: Float
+            let left, right: Float
+            var advance: Float
+            let refLeft, refWidth, caret, endCaret: Float
             let run: DesktopTextRun
             let direction: Int8
+            var inkShiftPx: Float = 0
+            var fixedCell = false
             var isRTL: Bool { direction < 0 }
         }
         #if os(WASI)
@@ -1510,6 +2022,7 @@ final class DesktopTextLine {
         var inkTop = Float.infinity, inkBottom = -Float.infinity
         #endif
         var boxes: [(ascentPx: Float, descentPx: Float, lineHeightPx: Float)] = []
+        var lineMetrics = LineTypography(style: style, scale: scale)
         var ltrGroupOffset: Float = 0
         for group in groups {
             let groupIsolates: TextSystem.MarkedPillText?
@@ -1519,24 +2032,34 @@ final class DesktopTextLine {
             } else {
                 groupIsolates = nil
             }
-            guard let run = DesktopTextRun(text: group.text, font: group.font, start: group.start, marked: groupIsolates, tabs: tabs) else { return nil }
+            guard let run = DesktopTextRun(text: group.text, font: group.font, start: group.start, marked: groupIsolates,
+                                           tabs: tabs, byteOrder: style.isByteOrder) else { return nil }
+            let zeroSize = group.font.sizePx <= 0
+            let tracking = DesktopTracking(run: run, style: style, scale: scale, tracked: typography.tracked,
+                                           selection: selection, faceBoxes: faceBoxes)
             #if os(Windows)
-            collectedRuns.append(run)
+            if !zeroSize { collectedRuns.append(run) }
             #else
             let m = run.metrics
-            if m.ink_height > 0, m.ink_width > 0 {
+            if !zeroSize, m.ink_height > 0, m.ink_width > 0 {
                 let top = Float(m.ink_y) - m.ascent
                 inkTop = min(inkTop, top)
                 inkBottom = max(inkBottom, top + Float(m.ink_height))
             }
             #endif
-            if let inlineHeightPx = group.inlineHeightPx {
+            if !zeroSize && typography.adjustsHeight {
+                let metrics = faceBoxes.box(for: group.font) ?? run.boxMetrics
+                lineMetrics.add(range: group.start..<(group.start + group.text.utf8.count),
+                    ascent: metrics.ascentPx, descent: metrics.descentPx,
+                    relativePx: group.inlineHeightPx, overrides: typography)
+            } else if !zeroSize, let inlineHeightPx = group.inlineHeightPx {
                 let metrics = faceBoxes.box(for: group.font) ?? run.boxMetrics
                 boxes.append((metrics.ascentPx, metrics.descentPx, inlineHeightPx))
             }
             #if os(WASI)
-            let ordinary = groups.count == 1 && bidi == nil && groupIsolates == nil && extra == nil
-                && requestedStretch == nil && style.letterSpacing == 0
+            let ordinary = isolateOrder == nil && !zeroSize && tracking.isEmpty && groups.count == 1 && bidi == nil && groupIsolates == nil && extra == nil
+                && (!style.isByteOrder || isPureASCII)
+                && requestedStretch == nil && style.letterSpacing == 0 && !typography.adjustsSpacing
             var geometryKey: DesktopFaceBoxes.GeometryKey?
             if ordinary, let bytes = run.fixedPitchBytes {
                 let token = run.geometryStyle
@@ -1563,7 +2086,7 @@ final class DesktopTextLine {
             let offsetShift = bidi == nil ? ltrGroupOffset : 0
             var lastGroupEndCaret: Float = 0
             #if os(Windows)
-            if isPureASCII && groupIsolates == nil && tabs.columns.isEmpty {
+            if !zeroSize && tracking.isEmpty && isPureASCII && groupIsolates == nil && tabs.columns.isEmpty {
                 let utf8Bytes = Array(group.text.utf8)
                 for index in 0..<utf8Bytes.count {
                     let b = utf8Bytes[index]
@@ -1586,6 +2109,7 @@ final class DesktopTextLine {
             }
             #endif
             var local = 0
+            var primaryCell: Float?
             for (index, ch) in group.text.enumerated() {
                 let end = local + ch.utf8.count
                 let byte = group.start + local
@@ -1629,12 +2153,69 @@ final class DesktopTextLine {
                 let endCaret = rawEndCaret + offsetShift
                 lastGroupEndCaret = rawEndCaret
                 #endif
+                let automatic = tracking.spacingPx(ch, at: nativeBytes.lowerBound)
+                advance = zeroSize ? 0 : advance + automatic
                 if ch == "\t", let count = tabs.columns[byte] {
-                    advance += Float(count - 1) * style.letterSpacing * scale
+                    let spacing = typography.spacing(byte, ch, default: style.letterSpacing) * scale
+                    // A native shaper may attach the spaces to an adjacent
+                    // fallback run. A tab still occupies primary-face cells.
+                    if !zeroSize, group.font.mono, let cell = primaryCell ?? faceBoxes.monoCell(for: group.font) {
+                        primaryCell = cell
+                        advance = Float(count) * cell + Float(count - 1) * spacing
+                    } else if !zeroSize {
+                        advance += Float(count - 1) * (automatic + spacing)
+                    }
                 }
-                visual.append(PlacedCell(character: ch, byte: byte, end: group.start + end, nativeBytes: nativeBytes,
-                    left: left, right: right, advance: advance, refLeft: refLeft, refWidth: refWidth,
-                    caret: caret, endCaret: endCaret, run: run, direction: direction < 0 ? -magnitude : magnitude))
+                var inkShiftPx: Float = 0
+                var fixedCell = false
+                if !ch.isASCII, !zeroSize, advance > 0 {
+                    let requested = typography.at(byte)?.spanFamily?.fontFamily
+                        ?? (span?(byte)?.monospace == true ? .monospace : style.family)
+                    if requested.isMonospace {
+                        if primaryCell == nil {
+                            if group.font.mono {
+                                primaryCell = faceBoxes.monoCell(for: group.font)
+                            } else {
+                                // Explicit emoji and keyboard routing have already
+                                // changed the native run's family.
+                                var source = style
+                                source.family = requested
+                                var authored = span?(byte)
+                                authored?.monospace = false
+                                let primary = DesktopFont(style: source, span: authored, families: families,
+                                    language: language, scale: scale, selection: selection, displayContext: displayContext)
+                                primaryCell = faceBoxes.monoCell(for: primary)
+                            }
+                        }
+                        if let cellPx = primaryCell {
+                            let trackingPx = typography.spacing(byte, ch, default: style.letterSpacing) * scale
+                            fixedCell = needsSymbolSpacing && MonoCells.count(ch) != nil
+                            if let fit = MonoCells.fit(ch, fontPx: group.font.sizePx, cellPx: cellPx,
+                                advancePx: advance + trackingPx, spacingPx: automatic + trackingPx,
+                                trackingPx: trackingPx) {
+                                // The pen loop charges tracking after the natural advance.
+                                advance = fit.advance - trackingPx
+                                inkShiftPx = fit.shift
+                            }
+                        }
+                    }
+                }
+                let inkBytes = zeroSize ? nativeBytes.lowerBound..<nativeBytes.lowerBound : nativeBytes
+                // Retain this fragment's shaped glyphs and advances. Reuse only the
+                // visual ordering of a directional isolate crossing the line boundary.
+                if let reference = isolateOrder?[byte], reference.character == ch, reference.byteEnd == group.start + end {
+                    let a = reference.left * scale, b = reference.right * scale
+                    visual.append(PlacedCell(character: ch, byte: byte, end: group.start + end, nativeBytes: inkBytes,
+                        left: left, right: right, advance: advance, refLeft: a, refWidth: b - a,
+                        caret: reference.isRTL ? b : a, endCaret: reference.isRTL ? a : b, run: run,
+                        direction: reference.isRTL ? -magnitude : magnitude,
+                        inkShiftPx: inkShiftPx, fixedCell: fixedCell))
+                } else {
+                    visual.append(PlacedCell(character: ch, byte: byte, end: group.start + end, nativeBytes: inkBytes,
+                        left: left, right: right, advance: advance, refLeft: refLeft, refWidth: refWidth,
+                        caret: caret, endCaret: endCaret, run: run, direction: direction < 0 ? -magnitude : magnitude,
+                        inkShiftPx: inkShiftPx, fixedCell: fixedCell))
+                }
                 local = end
             }
             if bidi == nil { ltrGroupOffset += lastGroupEndCaret }
@@ -1650,7 +2231,14 @@ final class DesktopTextLine {
         strutFontHeightPt = (strut.ascentPx + strut.descentPx) / scale
         strutBaselinePx = InlineCodeBox.quantizedBox(ascentPx: strut.ascentPx,
             descentPx: strut.descentPx, lineHeightPx: lineHeightPx).over
-        growth = InlineCodeBox.lineGrowth(strut: strut, code: boxes, lineHeightPx: lineHeightPx)
+        if typography.adjustsHeight {
+            let placed = lineMetrics.place(strutOver: strutBaselinePx)
+            growth = placed.growth
+            runBaselines = placed.baselines
+        } else {
+            growth = InlineCodeBox.lineGrowth(strut: strut, code: boxes, lineHeightPx: lineHeightPx)
+            runBaselines = []
+        }
         baseline = (strutBaselinePx + growth.over) / scale
         #if os(WASI)
         if let compact {
@@ -1662,10 +2250,64 @@ final class DesktopTextLine {
             return
         }
         #endif
+        if needsSymbolSpacing && visual.count > 1 {
+            if !style.isByteOrder || hasMarkers {
+                visual.sort { $0.refLeft == $1.refLeft ? $0.byte < $1.byte : $0.refLeft < $1.refLeft }
+            }
+            // Measure in visual order, across adjacent font runs. East
+            // Asian cell quantization takes precedence over this spacing.
+            var previous: (index: Int, right: Float, guarded: Bool)?
+            for i in visual.indices {
+                let cell = visual[i]
+                if cell.character.isWhitespace {
+                    previous = nil
+                    continue
+                }
+                let guarded = cell.character.unicodeScalars.contains(where: SymbolSpacing.guarded)
+                let nextGuarded = i + 1 < visual.count
+                    && visual[i + 1].character.unicodeScalars.contains(where: SymbolSpacing.guarded)
+                if !guarded && previous?.guarded != true && !nextGuarded {
+                    previous = nil
+                    continue
+                }
+                guard let ink = cell.run.symbolBounds(cell.nativeBytes) else { continue }
+                let origin = cell.inkShiftPx - cell.left
+                if let prior = previous, guarded || prior.guarded, !visual[prior.index].fixedCell {
+                    let first = visual[prior.index]
+                    let user = typography.spacing(first.byte, first.character, default: style.letterSpacing) * scale
+                    let next = first.advance + user + origin + ink.left
+                    visual[prior.index].advance += SymbolSpacing.extra(leftEnd: prior.right, rightStart: next,
+                        smallerFont: min(first.run.font.sizePx, cell.run.font.sizePx))
+                }
+                previous = (i, origin + ink.right, guarded)
+            }
+        }
         func edge(_ x: Float) -> Int64 { Int64((Double(x) * 1024).rounded()) }
         // In an ordinary LTR run each strong caret lands at the next selection's
         // leading edge. The trailing selection edge may overshoot that caret by
         // a fraction of a pixel. Keep both native values for ink and hit testing.
+        if style.isByteOrder && !hasMarkers {
+            // Keep source order even when a fallback shaper reports an RTL caret or a
+            // zero-width formatting control shares a visual edge with its neighbor.
+            var result: [Cell] = []
+            result.reserveCapacity(visual.count)
+            var pen: Float = 0
+            for cell in visual {
+                let padding = extra?(cell.byte, cell.end) ?? (0, 0)
+                pen += padding.0
+                let left = pen, advance = cell.advance / scale
+                pen += advance + typography.spacing(cell.byte, cell.character, default: style.letterSpacing) + stretch(cell.character, cell.byte) + padding.1
+                result.append(Cell(character: cell.character, byte: cell.byte, byteEnd: cell.end,
+                    advance: advance, left: left, right: pen, caret: left, direction: abs(cell.direction), endCaret: pen,
+                    run: cell.run, nativeBytes: cell.nativeBytes, localLeft: cell.left, localRight: cell.right, inkShiftPx: cell.inkShiftPx))
+            }
+            leadingMarkers = [:]
+            trailingMarkers = [:]
+            cells = Cells(result, start: start)
+            width = pen
+            glyphEndPt = pen
+            return
+        }
         if bidi == nil, extra == nil, let last = visual.last {
             var ordered = true
             var previousEnd = visual[0].caret
@@ -1685,12 +2327,12 @@ final class DesktopTextLine {
                 let terminalCaretAtRight = edge(last.endCaret) == edge(last.refLeft + last.refWidth)
                 for cell in visual {
                     let left = pen, advance = cell.advance / scale
-                    pen += advance + style.letterSpacing + stretch(cell.character, cell.byte)
+                    pen += advance + typography.spacing(cell.byte, cell.character, default: style.letterSpacing) + stretch(cell.character, cell.byte)
                     glyphEnd = max(glyphEnd, pen)
                     let endCaret = cell.byte == last.byte && !terminalCaretAtRight ? left + advance : pen
                     result.append(Cell(character: cell.character, byte: cell.byte, byteEnd: cell.end,
                         advance: advance, left: left, right: pen, caret: left, direction: cell.direction, endCaret: endCaret,
-                        run: cell.run, nativeBytes: cell.nativeBytes, localLeft: cell.left, localRight: cell.right))
+                        run: cell.run, nativeBytes: cell.nativeBytes, localLeft: cell.left, localRight: cell.right, inkShiftPx: cell.inkShiftPx))
                 }
                 leadingMarkers = [:]
                 trailingMarkers = [:]
@@ -1700,7 +2342,9 @@ final class DesktopTextLine {
                 return
             }
         }
-        visual.sort { $0.refLeft == $1.refLeft ? $0.byte < $1.byte : $0.refLeft < $1.refLeft }
+        if !needsSymbolSpacing {
+            visual.sort { $0.refLeft == $1.refLeft ? $0.byte < $1.byte : $0.refLeft < $1.refLeft }
+        }
         // The native strong caret can lie on the opposite edge of a mixed-direction run.
         // Preserve that visual edge as the actual font widths and inline spacing are applied.
         var edges: [Int64: Float] = [:]
@@ -1732,10 +2376,17 @@ final class DesktopTextLine {
             }
         }
         var lastGlyphEdge: Float = 0
+        // Only the marker's own edge was consumed by placeMarks. Additional span-box
+        // padding elsewhere on the line must still shift both ink and caret positions.
+        let markedLeads = Set(marks.compactMap { $0.marker.isLeading ? $0.marker.authoredByte : nil })
+        let markedTrails = Set(marks.compactMap { !$0.marker.isLeading ? $0.marker.authoredByte : nil })
         for cell in visual {
             placeMarks(before: cell.refLeft + cell.refWidth / 2)
-            let padding: (leading: Float, trailing: Float) = hasMarkers ? (0, 0) : (extra?(cell.byte, cell.end) ?? (0, 0))
-            let advance = cell.advance / scale + style.letterSpacing + stretch(cell.character, cell.byte)
+            var padding: (leading: Float, trailing: Float) = extra?(cell.byte, cell.end) ?? (0, 0)
+            if markedLeads.contains(cell.byte) { padding.leading = 0 }
+            if markedTrails.contains(cell.end) { padding.trailing = 0 }
+            let advance: Float = replaced?(cell.byte, cell.end) == true
+                ? 0 : cell.advance / scale + typography.spacing(cell.byte, cell.character, default: style.letterSpacing) + stretch(cell.character, cell.byte)
             widthPt += cell.isRTL ? padding.trailing : padding.leading
             let left = widthPt
             lastGlyphEdge = max(lastGlyphEdge, left + advance)
@@ -1751,10 +2402,13 @@ final class DesktopTextLine {
         result.reserveCapacity(visual.count)
         for (index, cell) in visual.enumerated() {
             let (left, right) = intervals[index]
+            let hidden = replaced?(cell.byte, cell.end) == true
+            let inkBytes = hidden ? cell.nativeBytes.lowerBound..<cell.nativeBytes.lowerBound : cell.nativeBytes
+            let advance = hidden ? 0 : cell.advance / scale
             result.append(Cell(character: cell.character, byte: cell.byte, byteEnd: cell.end,
-                advance: cell.advance / scale, left: left, right: right, caret: edges[edge(cell.caret)] ?? left, direction: cell.direction,
-                endCaret: edges[edge(cell.endCaret)] ?? (left + cell.advance / scale),
-                run: cell.run, nativeBytes: cell.nativeBytes, localLeft: cell.left, localRight: cell.right))
+                advance: advance, left: left, right: right, caret: edges[edge(cell.caret)] ?? left, direction: cell.direction,
+                endCaret: edges[edge(cell.endCaret)] ?? (left + advance),
+                run: cell.run, nativeBytes: inkBytes, localLeft: cell.left, localRight: cell.right, inkShiftPx: cell.inkShiftPx))
         }
         cells = Cells(result, start: start)
         width = widthPt
@@ -1774,9 +2428,7 @@ final class DesktopTextLine {
             let entry = spans[i]
             let span = entry.span
             if span.monospace || span.size != nil {
-                let isPadding = cutsCodePadding && !span.monospace
-                    && (span.size ?? style.size) < style.size
-                    && span.text.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+                let isPadding = cutsCodePadding && InlineCodeBox.isPadding(span, in: style)
                 if !isPadding {
                     let overlapStart = max(byteRange.lowerBound, entry.utf8Range.lowerBound)
                     if let cell = cells[overlapStart] {
@@ -1795,19 +2447,38 @@ final class DesktopTextLine {
     }
 
     /// Projects relative UTF-8 caret offsets for an LTR wrapped slice of this paragraph.
-    func sliceCharOffsets(for text: String, utf8Start: Int) -> [Float] {
+    func sliceCharOffsets(
+        for text: String, utf8Start: Int, typography: RunTypography, letterSpacing: Float
+    ) -> [Float] {
         let len = text.utf8.count
         guard len > 0 else { return [0] }
         let originCaret = cells[utf8Start]?.caret ?? 0
+        // Local accumulation reproduces the independently shaped fragment.
+        // Subtracting two long paragraph positions loses low-order bits at
+        // fractional scale and shifts selection and accessibility geometry.
+        // Preserve explicit native edges for gaps and non-linear placements.
+        var previousEnd = originCaret
+        var pen: Float = 0
+        @inline(__always) func advance(_ cell: Cell) -> Float {
+            let step = cell.advance + typography.spacing(cell.byte, cell.character, default: letterSpacing)
+            let start = cell.caret == previousEnd ? pen : cell.caret - originCaret
+            if cell.left == cell.caret, cell.right == cell.endCaret, cell.right == cell.left + step {
+                pen = start + step
+            } else {
+                pen = cell.endCaret - originCaret
+            }
+            previousEnd = cell.endCaret
+            return start
+        }
         if cells.isUnitByte, let firstCell = cells[utf8Start] {
             let values = cells.values
             let base = utf8Start - (values.first?.byte ?? utf8Start)
             if base >= 0, base + len <= values.count, values[base].byte == firstCell.byte {
                 return Array<Float>(unsafeUninitializedCapacity: len + 1) { buf, count in
                     for i in 0..<len {
-                        buf[i] = values[base + i].caret - originCaret
+                        buf[i] = advance(values[base + i])
                     }
-                    buf[len] = values[base + len - 1].endCaret - originCaret
+                    buf[len] = pen
                     count = len + 1
                 }
             }
@@ -1818,24 +2489,58 @@ final class DesktopTextLine {
         for ch in text {
             let chLen = ch.utf8.count
             if let cell = cells[byte] {
-                let rel = cell.caret - originCaret
+                let rel = advance(cell)
                 let first = byte - utf8Start
                 for b in first..<(first + chLen) { offsets[b] = rel }
-                if byte + chLen == lineEnd { offsets[first + chLen] = cell.endCaret - originCaret }
+                if byte + chLen == lineEnd { offsets[first + chLen] = pen }
             }
             byte += chLen
         }
         return offsets
     }
 
+    /// Jump directly over a group shaped with one font. This is one
+    /// lookup per line in the common case, including deferred fragments.
+    func appendHighlightFaces(in range: Range<Int>, to runs: inout [HighlightFaceRange]) {
+        var byte = range.lowerBound
+        while byte < range.upperBound, let cell = cells[byte] {
+            let run = cell.run
+            let end = min(range.upperBound, max(run.authoredEnd, cell.byteEnd))
+            guard end > byte else { break }
+            if run.font.sizePx > 0 {
+                let metrics = run.boxMetrics
+                HighlightFaceRange.append(byte..<end, ascent: metrics.ascentPx,
+                                          descent: abs(metrics.descentPx), to: &runs)
+            }
+            byte = end
+        }
+    }
+
+    /// Resolve the dominant font by visual overlap, including RTL and fallback runs.
+    func decorationMetrics(bytes: Range<Int>, left: Float, right: Float) -> (size: Float, ascent: Float)? {
+        var widths: [ObjectIdentifier: Float] = [:]
+        var widest: Float = 0
+        var best: DesktopTextRun?
+        for cell in cells.values where cell.byte < bytes.upperBound && cell.byteEnd > bytes.lowerBound {
+            let w = min(cell.right, right) - max(cell.left, left)
+            guard w > 0 else { continue }
+            let id = ObjectIdentifier(cell.run)
+            let width = widths[id, default: 0] + w
+            widths[id] = width
+            if width > widest { widest = width; best = cell.run }
+        }
+        return best.map { ($0.font.sizePx, $0.boxMetrics.ascentPx) }
+    }
+
     /// Join the visual cells of each decorated run before adding its CSS padding. This keeps
     /// decorations aligned to native clusters and lets the widest run determine the merged box.
     func appendDecorations(spans: [(utf8Range: Range<Int>, span: TextSpan)], index: (Int) -> Int?,
-                           originX: Float, baselinePx: Float, style: TextStyle,
+                           line: Range<Int>, rtl: Bool, originX: Float, baselinePx: Float, style: TextStyle,
                            backgrounds: inout [(SIMD4<Float>, Color)], underlines: inout [SIMD4<Float>],
                            strikethroughs: inout [SIMD4<Float>], underlineEnds: inout [Float]) {
         struct Fragment {
             let spanIndex: Int
+            let baselineDelta: Float
             let run: DesktopTextRun
             let left: Float
             var right: Float
@@ -1845,18 +2550,20 @@ final class DesktopTextLine {
             guard let i = index(cell.byte) else { continue }
             let span = spans[i].span
             guard span.background != nil || span.underline || span.strikethrough else { continue }
-            if let last = fragments.last, last.spanIndex == i, last.run === cell.run,
+            let delta = RunBaseline.offset(runBaselines, at: cell.byte)
+            if let last = fragments.last, last.spanIndex == i, last.run === cell.run, last.baselineDelta == delta,
                abs(last.right - cell.left) < 0.01 {
                 fragments[fragments.count - 1].right = max(last.right, cell.right)
             } else {
-                fragments.append(Fragment(spanIndex: i, run: cell.run, left: cell.left, right: cell.right))
+                fragments.append(Fragment(spanIndex: i, baselineDelta: delta, run: cell.run, left: cell.left, right: cell.right))
             }
         }
-        var merged: [InlineCodeBox.RunBackground] = []
-        var previous: Int?
+        var merged = InlineCodeBox.BackgroundLine()
+        var edges: [TextEdgeRun]?
         let thickness = max(1, style.size * 0.07)
         for f in fragments where f.right - f.left > 0.01 {
             let span = spans[f.spanIndex].span, metrics = f.run.boxMetrics
+            let baselinePx = baselinePx + f.baselineDelta
             if span.underline {
                 let y = baselinePx / scale + max(1, style.size * 0.12)
                 underlines.append(SIMD4(originX + f.left, y, f.right - f.left, thickness))
@@ -1871,13 +2578,22 @@ final class DesktopTextLine {
             let v = InlineCodeBox.backgroundVertical(baselinePx: baselinePx, mono: span.monospace,
                 ascentPx: metrics.ascentPx, descentPx: metrics.descentPx, capHeightPx: cap > 0 ? cap : nil,
                 fontSizePx: f.run.font.sizePx)
-            let pad = span.pad * scale
-            let left = ((originX + f.left) * scale - pad).rounded()
-            let right = ((originX + f.right) * scale + pad).rounded()
+            let pads = WrappedTextEdges.pads(span.pad * scale, for: spans[f.spanIndex].utf8Range,
+                                             line: line, rtl: rtl) {
+                if let edges { return edges }
+                let runs = cells.values.map { cell in
+                    TextEdgeRun(range: cell.byte..<cell.byteEnd, left: cell.left * scale,
+                                right: cell.right * scale, rtl: cell.isRTL)
+                }
+                edges = runs
+                return runs
+            }
+            let x0 = (originX + f.left) * scale, x1 = (originX + f.right) * scale
+            let left = (x0 - pads.x).rounded(), right = (x1 + pads.y).rounded()
             let rect = SIMD4(left, v.top, right - left, v.bottom - v.top)
-            InlineCodeBox.appendMerging(.init(rect: rect, color: color), pad: pad, into: &merged, last: &previous)
+            merged.append(.init(rect: rect, color: color), start: x0, end: x1, baseline: baselinePx)
         }
-        backgrounds.append(contentsOf: merged.map { ($0.rect / scale, $0.color) })
+        backgrounds.append(contentsOf: merged.boxes.map { ($0.rect / scale, $0.color) })
     }
 
     private struct Tile {
@@ -1896,10 +2612,23 @@ final class DesktopTextLine {
         let nativeRight = Int(m.ink_x) + Int(m.ink_width) + outset
         let inkRight = nativeRight + (phase.x == 0 ? 0 : 1)
         let inkBottom = Int(m.ink_y) + Int(m.ink_height) + outset + (phase.y == 0 ? 0 : 1)
-        let x0 = owned != nil || cell.localLeft < 0.01 ? inkLeft : max(inkLeft, Int(cell.localLeft.rounded()))
+        var x0 = owned != nil || cell.localLeft < 0.01 ? inkLeft : max(inkLeft, Int(cell.localLeft.rounded()))
         let end = endCell?.localRight ?? cell.localRight
         let lastCell = owned != nil || end > m.advance - 0.01
         var x1 = lastCell ? inkRight : min(inkRight, Int(end.rounded()))
+        #if os(Linux)
+        // Fractional horizontal filtering adds one trailing column. At an interword
+        // boundary this is still ink from the preceding letter. Keep that column
+        // with its source on both sides of the split, avoiding a stray space mask.
+        if phase.x != 0, !isolateCell, endCell == nil, !cell.isRTL, !run.hasColor, cells.isUnitByte {
+            if cell.character == " ", let prior = cells[cell.byte - 1], prior.run === run, !prior.isRTL {
+                x0 = max(inkLeft, Int(cell.localLeft.rounded()) + 1)
+            }
+            if !lastCell, let next = cells[cell.byteEnd], next.character == " ", next.run === run, !next.isRTL {
+                x1 = min(inkRight, Int(end.rounded()) + 1)
+            }
+        }
+        #endif
         var sourceColumns: Range<Int>?
         if isolateCell && owned == nil && phase.x != 0 {
             let right = lastCell ? nativeRight : min(nativeRight, Int(end.rounded()))
@@ -1968,13 +2697,18 @@ final class DesktopTextLine {
         #else
         let topPx = inkTopPx, bottomPx = inkBottomPx
         #endif
-        let top = (baselinePx + topPx + Float(phase.whole.y)) / scale
-        let bottom = (baselinePx + bottomPx + Float(phase.whole.y + (phase.phase.y == 0 ? 0 : 1))) / scale
+        var minShift: Float = 0, maxShift: Float = 0
+        for run in runBaselines {
+            minShift = min(minShift, run.deltaPx)
+            maxShift = max(maxShift, run.deltaPx)
+        }
+        let top = (baselinePx + minShift + topPx + Float(phase.whole.y)) / scale
+        let bottom = (baselinePx + maxShift + bottomPx + Float(phase.whole.y + (phase.phase.y == 0 ? 0 : 1))) / scale
         return topPx < bottomPx && window.intersects(top, bottom)
     }
 
     func runOriginPx(for cell: Cell, originX: Float) -> Float {
-        (originX + cell.left) * scale - cell.localLeft
+        (originX + cell.left) * scale - cell.localLeft + cell.inkShiftPx
     }
 
     /// A native ligature can cover several editing cells. All its slices share its first
@@ -2004,8 +2738,9 @@ final class DesktopTextLine {
         let rect = glyph.rect * scale
         let run = cell.run
         let tile = SIMD4(rect.x - runOriginPx(for: cell, originX: originX) - glide.x,
-            rect.y - baselineY * scale + run.layoutMetrics.ascent - glide.y, rect.z, rect.w)
-        return run.outlines(in: tile, only: isolated ? cell.nativeBytes : nil, smoothing: smoothing, atlas: atlas)
+            rect.y - baselineY * scale - RunBaseline.offset(runBaselines, at: cell.byte) + run.layoutMetrics.ascent - glide.y, rect.z, rect.w)
+        return run.outlines(in: tile, only: isolated ? cell.nativeBytes : nil, smoothing: smoothing, atlas: atlas,
+                            displayContext: atlas.displayContext)
     }
     #endif
 
@@ -2021,6 +2756,11 @@ final class DesktopTextLine {
         fileprivate var sourceColumns: Range<Int>? = nil
         fileprivate var inkOwner: Range<Int32>? = nil
         fileprivate var outlineMode: FontSmoothing? = nil
+        #if os(Linux)
+        fileprivate var classicPipeline: ApplePipeline? = nil
+        fileprivate var classicGlideX: UInt8 = 0
+        #endif
+        fileprivate var outlineResidualX: Int16 = 0
         fileprivate var displayProfileBits: UInt16 = 0
         fileprivate var subpixelMode: UInt8 = 0
         fileprivate var lcdFilterMode: UInt8 = 0
@@ -2058,7 +2798,14 @@ final class DesktopTextLine {
                       restingXPx: Float? = nil, utf8Offset: Int? = nil, isolateCell: Bool = false,
                       rasterWindow: TextRasterWindow? = nil, tileCache: UnsafeMutablePointer<LineTileCache>? = nil,
                       into quads: inout [PositionedGlyph]) {
+        guard !cell.nativeBytes.isEmpty else { return }
+        #if os(Linux)
+        let isolateCell = isolateCell || (endCell == nil && ownsInk(cell))
+        #endif
         let owned = isolateCell ? cell.run.ownedInk(cell.nativeBytes) : nil
+        #if os(Linux)
+        if let owned, owned.metrics.ink_width <= 0 || owned.metrics.ink_height <= 0 { return }
+        #endif
         appendGlyphs(for: cell, through: endCell, owned: owned, originX: originX, baselineY: baselineY,
                      color: color, atlas: atlas, cache: cache, glidePx: glidePx, restingXPx: restingXPx,
                      utf8Offset: utf8Offset, isolateCell: isolateCell, rasterWindow: rasterWindow,
@@ -2071,7 +2818,7 @@ final class DesktopTextLine {
     func ownedGlyphs(originX: Float, baselineY: Float, atlas: GlyphAtlas, cache: Bool, glide: Vec2,
                      restingXPx: Float?, rasterWindow: TextRasterWindow?) -> [PositionedGlyph]? {
         var result: [PositionedGlyph] = []
-        for cell in cells.values {
+        for cell in cells.values where !cell.nativeBytes.isEmpty {
             guard let owned = cell.run.ownedInk(cell.nativeBytes) else { return nil }
             guard owned.metrics.ink_width > 0, owned.metrics.ink_height > 0 else { continue }
             appendGlyphs(for: cell, through: nil, owned: owned, originX: originX, baselineY: baselineY,
@@ -2090,13 +2837,23 @@ final class DesktopTextLine {
                               into quads: inout [PositionedGlyph]) {
         let run = owned ?? cell.run
         let cluster = utf8Offset ?? (isolateCell ? cell.byte : clusterByte(for: cell))
+        let baselineY = baselineY + RunBaseline.offset(runBaselines, at: cluster) / scale
         let localX = runOriginPx(for: cell, originX: originX)
         var maskX = localX, colorX = localX
+        var residualX: Int16 = 0
+        #if os(Linux)
+        let ownsClassic = drawsClassic && owned != nil && !run.hasColor
+        #else
+        let ownsClassic = false
+        #endif
         let colorGlide = DesktopGlyphGlide(glidePx)
         var maskGlide = colorGlide
         if let restingXPx {
             let absolute = restingXPx + localX
             let (pixel, phase) = TextBoxGeometry.glyphPen(at: absolute, ppem: run.font.sizePx, glide: glidePx.x, smoothing: smoothing)
+            if smoothing.isOutlineMode || ownsClassic {
+                residualX = TextBoxGeometry.outlineResidualX(origin: absolute, pixel: pixel, phase: phase, glide: glidePx.x)
+            }
             maskX = pixel - restingXPx
             maskGlide = DesktopGlyphGlide(Vec2(0, glidePx.y), horizontalPhase: phase)
             colorX = absolute.rounded() - restingXPx
@@ -2126,8 +2883,17 @@ final class DesktopTextLine {
                 key.lcdFilterMode = keyDisc.lcdFilterMode
                 key.geometryHash = keyDisc.geometryHash
                 #if os(Linux) || os(Windows) || os(Android)
-                if cache && smoothing.isOutlineMode {
+                // A cache bypass changes retention only. The same face, phase
+                // and display mode must produce identical coverage and bounds.
+                if smoothing.isOutlineMode || ownsClassic {
                     key.outlineMode = smoothing
+                    #if os(Linux)
+                    if ownsClassic {
+                        key.classicPipeline = atlas.effectivePipeline(for: smoothing)
+                        key.classicGlideX = UInt8(colorGlide.phase.x)
+                    }
+                    #endif
+                    key.outlineResidualX = residualX
                 }
                 #elseif os(WASI)
                 key.browserRGB = baseRGB
@@ -2135,7 +2901,11 @@ final class DesktopTextLine {
                 let rect = SIMD4((x + Float(tile.left + glide.whole.x)) / scale,
                     baselineY + (Float(key.y + glide.whole.y) - runAscent) / scale,
                     Float(tile.right - tile.left) / scale, Float(tile.height) / scale)
-                if let rasterWindow, !rasterWindow.intersects(rect.y, rect.y + rect.w) { return }
+                // The caller selects intersecting lines. Warm each line's coverage in run
+                // order before clipping its quads. Skipping a descender or punctuation tile
+                // here makes the mask coordinates depend on how far each wheel event moved.
+                let intersectsTile = rasterWindow?.intersects(rect.y, rect.y + rect.w) ?? true
+                if !mask && !intersectsTile { return }
                 let planes = run.inkPlanes(x: key.x, y: key.y, width: tile.width, height: tile.height,
                                                 phase: glide.phase, sourceColumns: key.sourceColumns)
                 let columns = (tile.left - key.x)..<(tile.right - key.x)
@@ -2150,16 +2920,19 @@ final class DesktopTextLine {
                     if let tc = tileCache {
                         let c = tc.pointee
                         #if os(WASI)
-                        let sameWasi = c.browserRGB == key.browserRGB && c.browserCell == key.browserCell
+                        let samePlatform = c.browserRGB == key.browserRGB && c.browserCell == key.browserCell
+                        #elseif os(Linux)
+                        let samePlatform = c.classicPipeline == key.classicPipeline && c.classicGlideX == key.classicGlideX
                         #else
-                        let sameWasi = true
+                        let samePlatform = true
                         #endif
                         if let cachedEntry = c.entry, c.run === run, c.x == key.x, c.y == key.y,
                            c.width == tile.width, c.height == tile.height, c.phase == glide.phase,
                            c.sourceColumns == key.sourceColumns, c.inkOwner == key.inkOwner,
-                           c.outlineMode == key.outlineMode, c.displayProfileBits == key.displayProfileBits,
+                           c.outlineMode == key.outlineMode, c.outlineResidualX == key.outlineResidualX,
+                           c.displayProfileBits == key.displayProfileBits,
                            c.subpixelMode == key.subpixelMode, c.lcdFilterMode == key.lcdFilterMode,
-                           c.geometryHash == key.geometryHash, sameWasi {
+                           c.geometryHash == key.geometryHash, samePlatform {
                             hitCache = true
                             resolvedEntry = cachedEntry
                             #if os(Windows)
@@ -2170,7 +2943,8 @@ final class DesktopTextLine {
                     if !hitCache {
                         let existing = cache ? nil : transientTiles[key]
                         resolvedEntry = existing ?? cell.run.maskEntry(key: key, size: dimensions, owner: owned?.inkOwner,
-                                                                       cache: cache, atlas: atlas, shareBrowserCoverage: usesBrowserInk, fallback: {
+                                                                       cache: cache, atlas: atlas, displayContext: displayCtx,
+                                                                       shareBrowserCoverage: usesBrowserInk, fallback: {
                             #if os(WASI)
                             return planes?.mask ?? run.mask(x: key.x, y: key.y, width: tile.width, height: tile.height,
                                                            phase: glide.phase, sourceColumns: key.sourceColumns, browserRGB: baseRGB)
@@ -2198,6 +2972,11 @@ final class DesktopTextLine {
                                 tc.pointee.sourceColumns = key.sourceColumns
                                 tc.pointee.inkOwner = key.inkOwner
                                 tc.pointee.outlineMode = key.outlineMode
+                                #if os(Linux)
+                                tc.pointee.classicPipeline = key.classicPipeline
+                                tc.pointee.classicGlideX = key.classicGlideX
+                                #endif
+                                tc.pointee.outlineResidualX = key.outlineResidualX
                                 tc.pointee.displayProfileBits = key.displayProfileBits
                                 tc.pointee.subpixelMode = key.subpixelMode
                                 tc.pointee.lcdFilterMode = key.lcdFilterMode
@@ -2234,7 +3013,8 @@ final class DesktopTextLine {
                                 covered = atlas.desktopCoveredRows(of: entry, columns: columns)
                             } else {
                                 let whiteEntry = run.maskEntry(key: white, size: dimensions, owner: nil, cache: true,
-                                                               atlas: atlas, shareBrowserCoverage: true, fallback: browser.whiteMask)
+                                                               atlas: atlas, displayContext: displayCtx,
+                                                               shareBrowserCoverage: true, fallback: browser.whiteMask)
                                 covered = whiteEntry.flatMap { atlas.desktopCoveredRows(of: $0, columns: columns) }
                                     ?? atlas.desktopCoveredRows(of: entry, columns: columns)
                             }
@@ -2282,10 +3062,11 @@ final class DesktopTextLine {
                             ink.y += Float(rows.lowerBound) / scale
                             ink.w = Float(rows.count) / scale
                             var glyph = PositionedGlyph(rect: ink, uv: uv, color: color, atlasPage: entry.page, utf8Offset: cluster)
+                            glyph.recordMaskSlot(entry)
                             glyph.maskShiftY = Float(glide.phase.y) / Float(GlyphAtlas.glidePhases)
                             #if os(Linux) || os(Windows) || os(Android)
                             if !isolateCell { glyph.desktopCellOffset = Int32(cell.byte - cluster) }
-                            let usesDesktopInk = key.outlineMode == .windfoil
+                            let usesDesktopInk = key.outlineMode == .windfoil || key.outlineMode == .on
                                 || (displayProfile.oledMode && displayProfile.stemDarkeningEnabled && key.outlineMode?.isOutlineMode == true)
                             if usesDesktopInk {
                                 glyph.desktopInk = DesktopGlyphInk(run: cell.run, key: key, size: dimensions, owner: owned?.inkOwner,
@@ -2312,7 +3093,7 @@ final class DesktopTextLine {
                         }
                     }
                 }
-                if colorInk, let planes {
+                if colorInk, intersectsTile, let planes {
                     let cropKey = DesktopMaskKey(text: key.text, font: key.font, x: tile.left, y: key.y,
                                                  phase: glide.phase, sourceColumns: key.sourceColumns, inkOwner: key.inkOwner)
                     if let bitmap = atlas.desktopColor(key: cache ? cropKey : nil, width: columns.count, height: tile.height,
@@ -2351,14 +3132,16 @@ final class DesktopTextLine {
     /// Byte positions remain in the measured line for selection and accessibility.
     func browserLabelGlyphs(_ text: String, spans: [TextSpan]?, inks: TextSpanInkMap, originX: Float, baselineY: Float,
                             restingXPx: Float, atlas: GlyphAtlas) -> (glyphs: [PositionedGlyph], origin: LabelOrigin)? {
-        guard !text.isEmpty, spans?.isEmpty != true, cells.values.count == text.utf8.count, restingXPx.isFinite,
+        guard runBaselines.isEmpty, !text.isEmpty, spans?.isEmpty != true, cells.values.count == text.utf8.count, restingXPx.isFinite,
               scale == 1 || scale == 2 || scale == 4 else { return nil }
         let bytes = text.utf8.count
         // DesktopRestingText.place keeps the original run when every pen is already integral.
         var hasFractionalRun = false
         var minX = Float.infinity, maxX = -Float.infinity
         for cell in cells.values {
-            guard cell.direction == 2, cell.byteEnd == cell.byte + 1, !cell.run.hasColor else { return nil }
+            // Both ordinary white masks (1) and face-specific ink (2) can
+            // share a quad. Keep their atlas keys and sampling paths apart.
+            guard cell.direction > 0, cell.byteEnd == cell.byte + 1, !cell.run.hasColor else { return nil }
             let x = runOriginPx(for: cell, originX: originX)
             minX = min(minX, x)
             maxX = max(maxX, x)
@@ -2397,7 +3180,7 @@ final class DesktopTextLine {
             var last = first
             let placement = pen(first)
             var next = offset + 1
-            while next < end, let cell = cells[next], cell.run === first.run,
+            while next < end, let cell = cells[next], cell.run === first.run, cell.direction == first.direction,
                   last.localRight.rounded() == cell.localLeft.rounded(), pen(cell) == placement {
                 last = cell
                 next += 1
@@ -2425,7 +3208,7 @@ final class DesktopTextLine {
                     lastKey = key
                 }
                 guard !coverage.isEmpty else { return }
-                let xOrigin = cell.left * scale - cell.localLeft
+                let xOrigin = runOriginPx(for: cell, originX: 0)
                 let yOrigin = originYPx + baseline * scale - cell.run.layoutMetrics.ascent + Float(key.y)
                 for y in 0..<tile.height {
                     for x in tile.left..<tile.right {
@@ -2535,7 +3318,8 @@ final class DesktopRestingText {
     }
 
     private var lines: [Int: Line] = [:]
-    #if os(Linux) || os(Windows)
+    var pathLine: Line? { lines[0] }
+    #if os(Linux) || os(Windows) || os(Android)
     func qualityLine(at index: Int) -> Line? { lines[index] }
     #endif
     private var hasFractionalRun = false
@@ -2601,12 +3385,13 @@ final class DesktopRestingText {
         for (index, line) in lines where line.sourceByteOffset == nil {
             let record = shaped.portableLines[index]
             let start = byteOffset + record.utf8Start
-            guard inks.varies(in: start..<(start + record.text.utf8.count)) else { continue }
+            guard !line.native.ownsClusterInk,
+                  inks.varies(in: start..<(start + record.text.utf8.count)) else { continue }
             let owned = lock.withLock { () -> [PositionedGlyph]? in
-                if let entry = ownedGeometry[index], atlas.retainPages(entry.pages, since: entry.resets) { return entry.glyphs }
+                if let entry = ownedGeometry[index], atlas.retainPages(entry.pages, since: entry.resets, glyphs: entry.glyphs) { return entry.glyphs }
                 guard let glyphs = line.native.ownedGlyphs(originX: line.originX, baselineY: line.baselineY, atlas: atlas,
                     cache: cache, glide: glide, restingXPx: nil, rasterWindow: rasterWindow) else { return nil }
-                if cache {
+                if cache && !atlas.missedThisFrame {
                     let pages = Set(glyphs.filter { $0.uv != .zero }.map(\.atlasPage))
                     ownedGeometry[index] = (glyphs, pages, atlas.resets)
                 }
@@ -2630,6 +3415,23 @@ final class DesktopRestingText {
     }
     #endif
 
+    /// Reuse immutable native lines with their final column-relative
+    /// origins. Keep cached pens in the base layout unchanged.
+    func placingColumns(_ shifts: [Vec2]) -> DesktopRestingText {
+        let result = DesktopRestingText(glide: glide, cache: cache, inkAtByte: inkAtByte)
+        #if os(Linux)
+        result.atlas = atlas
+        result.ownedLines = ownedLines
+        result.ownedPages = ownedPages
+        #endif
+        for (i, line) in lines where i < shifts.count {
+            result.add(Line(native: line.native, originX: line.originX + shifts[i].x,
+                            baselineY: line.baselineY + shifts[i].y, colors: line.colors,
+                            sourceByteOffset: line.sourceByteOffset), at: i)
+        }
+        return result
+    }
+
     func add(_ line: Line, at index: Int) {
         lines[index] = line
         func record(_ cell: DesktopTextLine.Cell) {
@@ -2652,7 +3454,7 @@ final class DesktopRestingText {
               let cell = line.native.cells[glyph.utf8Offset + Int(glyph.desktopCellOffset) + (line.sourceByteOffset ?? 0)] else { return nil }
         var isolated = line.sourceByteOffset != nil
         #if os(Linux)
-        isolated = isolated || ownedLines.contains(index)
+        isolated = isolated || line.native.ownsInk(cell) || ownedLines.contains(index)
         #endif
         return line.native.outlineGroup(for: glyph, cell: cell, originX: line.originX, baselineY: line.baselineY,
             glide: glide, isolated: isolated, atlas: atlas)
@@ -2672,7 +3474,7 @@ final class DesktopRestingText {
         // sign of every pen for ties, which Rune rounds away from zero.
         let x = Self.relativeOrigin(origin, minRunX: minRunX, maxRunX: maxRunX)
         return lock.withLock {
-            if let last, last.x == x, atlas.retainPages(last.pages, since: last.resets) {
+            if let last, last.x == x, atlas.retainPages(last.pages, since: last.resets, glyphs: last.glyphs) {
                 shaped.glyphs = last.glyphs
                 shaped.lineGlyphRanges = last.ranges
                 return true
@@ -2717,7 +3519,7 @@ final class DesktopRestingText {
                 }
                 ranges.append(start..<glyphs.count)
             }
-            if cache {
+            if cache && !atlas.missedThisFrame {
                 let pages = Set(glyphs.filter { $0.uv != .zero }.map(\.atlasPage))
                 last = (x, glyphs, ranges, pages, atlas.resets)
             }

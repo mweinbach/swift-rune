@@ -94,11 +94,15 @@ public struct AppDragId: Hashable, Comparable, Sendable, CustomStringConvertible
     public var description: String { "AppDragId(\(raw))" }
 }
 
+/// Default opacity of the lifted source when no explicit preview is configured.
+public let defaultDragPreviewOpacity: Float = 0.85
+
 /// Optional preview metadata attached to an in-app drag source (`El.dragPreviewLabel`,
 /// `El.dragGhostOffset`) (`rune::AppDragPreview`).
 public struct AppDragPreview: Equatable, Sendable {
     internal var labelText: String?
     internal var ghost: Vec2
+    internal var opacityOverride: Float?
 
     /// An empty preview with no label and zero ghost offset (`AppDragPreview::new`).
     public init() {
@@ -120,6 +124,16 @@ public struct AppDragPreview: Equatable, Sendable {
         return copy
     }
 
+    /// Explicit opacity of the ghost layer. Ignore non-finite values and clamp to the unit interval.
+    public func opacity(_ alpha: Float) -> AppDragPreview {
+        guard alpha.isFinite else { return self }
+        var copy = self
+        copy.opacityOverride = alpha.clamped(to: 0...1)
+        return copy
+    }
+
+    public func previewOpacity() -> Float? { opacityOverride }
+
     /// Preview label text, if set (`AppDragPreview::text`).
     @inline(__always)
     public func text() -> String? { labelText }
@@ -133,10 +147,42 @@ public struct AppDragPreview: Equatable, Sendable {
 public enum PayloadDragOutcome: Equatable, Hashable, Sendable {
     /// An accepting target received the drop via `El.onPayloadDrop`.
     case dropped
-    /// The drag ended without an accepting drop target (released outside, rejected, or cancelled).
+    /// Released outside all visible Rune windows. Coordinates, when available,
+    /// are physical desktop pixels and can be negative on a secondary display.
+    case releasedOutside(screen: (Int32, Int32)?)
+    /// The system drag owns further delivery. Its result arrives via onDragOutEnd.
+    case handedOff
+    /// The drag was cancelled or released inside a window with no accepting target.
     case cancelled
     /// The user pressed Escape to cancel the drag.
     case escaped
+
+    public func screenPoint() -> (Int32, Int32)? {
+        if case .releasedOutside(let screen) = self { return screen }
+        return nil
+    }
+
+    public func handedOff() -> Bool { self == .handedOff }
+
+    private var tag: UInt8 {
+        switch self {
+        case .dropped: 0
+        case .cancelled: 1
+        case .escaped: 2
+        case .releasedOutside: 3
+        case .handedOff: 4
+        }
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        let a = lhs.screenPoint(), b = rhs.screenPoint()
+        return lhs.tag == rhs.tag && a?.0 == b?.0 && a?.1 == b?.1
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tag)
+        if let point = screenPoint() { hasher.combine(point.0); hasher.combine(point.1) }
+    }
 }
 
 /// Lifecycle phase of a dragged `DragPayload` hovering over an accepting drop target
@@ -197,12 +243,22 @@ public struct ActiveAppDragInfo: Sendable {
     private let dragPayload: DragPayload
     private let dragPreview: AppDragPreview
     private let source: String
+    private let position: Vec2?
+    private let grab: Vec2
+    private let size: Vec2
+    private let exports: Bool
 
-    internal init(id: AppDragId, payload: DragPayload, preview: AppDragPreview, sourcePath: String) {
+    internal init(id: AppDragId, payload: DragPayload, preview: AppDragPreview, sourcePath: String,
+                  pointer: Vec2? = nil, grabOffset: Vec2 = .zero, sourceSize: Vec2 = .zero,
+                  canDragOut: Bool = false) {
         self.dragId = id
         self.dragPayload = payload
         self.dragPreview = preview
         self.source = sourcePath
+        self.position = pointer
+        self.grab = grabOffset
+        self.size = sourceSize
+        self.exports = canDragOut
     }
 
     /// Monotonic identifier of the active drag session (`ActiveAppDragInfo::id`).
@@ -215,6 +271,14 @@ public struct ActiveAppDragInfo: Sendable {
     @inline(__always) public func previewLabel() -> String? { dragPreview.text() }
     /// Ghost offset configured on the source element, in logical points (`ActiveAppDragInfo::ghost_offset`).
     @inline(__always) public func ghostOffset() -> Vec2 { dragPreview.offset() }
+    /// Position in logical points inside the querying window, or nil after leaving it.
+    public func pointer() -> Vec2? { position }
+    /// Press position relative to the source in logical points.
+    public func grabOffset() -> Vec2 { grab }
+    public func sourceSize() -> Vec2 { size }
+    /// The source can offer a system drag when it leaves all Rune windows.
+    public func canDragOut() -> Bool { exports }
+    public func previewOpacity() -> Float? { dragPreview.previewOpacity() }
     /// Tree path of the source element that started the drag (`ActiveAppDragInfo::source_path`).
     @inline(__always) public func sourcePath() -> String { source }
 }
@@ -227,6 +291,7 @@ internal struct AppDragSourceSpec<State> {
 
     var payload: ((State) -> DragPayload?)?
     var preview = AppDragPreview()
+    var previewBuilder: ((State) -> El<State>)?
     var onStart: ((inout State, DragPayload, inout Tx) -> Void)?
     var onEnd: ((inout State, PayloadDragOutcome, inout Tx) -> Void)?
 }
@@ -235,26 +300,25 @@ internal struct AppDragSourceSpec<State> {
 internal struct AppDropSpec<State> {
     static var extraKey: String { "rune.appDropTarget" }
 
-    var requiredType: ObjectIdentifier?
+    var drops = PayloadDropSlot.none
     var accepts: ((State, DragPayload) -> Bool)?
     var onHover: ((inout State, PayloadHover, inout Tx) -> Void)?
-    var onDrop: ((inout State, DragPayload, PointerEvent, inout Tx) -> Void)?
 
     /// `AppDropSpec::accepts_for_hover`.
     @inline(__always)
     func acceptsForHover(_ state: State, _ payload: DragPayload) -> Bool {
-        (onDrop != nil || onHover != nil) && matches(state, payload)
+        (drops.hasDrop || onHover != nil) && matches(state, payload)
     }
 
     /// `AppDropSpec::accepts_for_drop`.
     @inline(__always)
     func acceptsForDrop(_ state: State, _ payload: DragPayload) -> Bool {
-        onDrop != nil && matches(state, payload)
+        drops.hasDrop && matches(state, payload)
     }
 
     @inline(__always)
     private func matches(_ state: State, _ payload: DragPayload) -> Bool {
-        if let ty = requiredType, payload.typeId != ty { return false }
+        if drops.hasDrop && drops.handler(for: payload.typeId) == nil { return false }
         return accepts.map { $0(state, payload) } ?? true
     }
 }
@@ -275,8 +339,14 @@ internal struct ActiveAppDrag: Sendable {
     var sourceWindow: AppDragWindowId
     var sourcePath: String
 
-    func info() -> ActiveAppDragInfo {
-        ActiveAppDragInfo(id: id, payload: payload, preview: preview, sourcePath: sourcePath)
+    var prepared: PreparedDragPreview?
+    var grabOffset: Vec2 = .zero
+    var sourceSize: Vec2 = .zero
+    var canDragOut = false
+
+    func info(at pointer: Vec2? = nil) -> ActiveAppDragInfo {
+        ActiveAppDragInfo(id: id, payload: payload, preview: preview, sourcePath: sourcePath,
+                          pointer: pointer, grabOffset: grabOffset, sourceSize: sourceSize, canDragOut: canDragOut)
     }
 }
 
@@ -291,6 +361,29 @@ internal struct ActiveAppDrag: Sendable {
 internal final class AppDragSessionStore: @unchecked Sendable {
     private let lock = NSLock()
     private var active: ActiveAppDrag?
+
+    /// Weak because a host may capture the runtime from its wake callback.
+    /// No observer or preview destructor runs while the session lock is held.
+    private struct Listener {
+        weak var waker: Waker?
+    }
+    private var listeners: [AppDragWindowId: Listener] = [:]
+
+    func observe(window: AppDragWindowId, waker: Waker) {
+        locked { listeners[window] = Listener(waker: waker) }
+    }
+
+    func close(window: AppDragWindowId) {
+        locked {
+            listeners[window] = nil
+            pendingEnds.removeAll { $0.window == window }
+        }
+    }
+
+    private func wakeWindows() {
+        let wakers = locked { listeners.values.compactMap(\.waker) }
+        for waker in wakers { waker.wake() }
+    }
     private var pendingEnds: [(window: AppDragWindowId, id: AppDragId, outcome: PayloadDragOutcome)] = []
 
     // MARK: Per-thread lookup
@@ -353,41 +446,58 @@ internal final class AppDragSessionStore: @unchecked Sendable {
     /// Cross-window end outcomes await delivery to their source window (`has_pending_ends`).
     var hasPendingEnds: Bool { locked { !pendingEnds.isEmpty } }
 
-    func publish(_ drag: ActiveAppDrag) { locked { active = drag } }
+    func publish(_ drag: ActiveAppDrag) {
+        let previous = locked { let previous = active; active = drag; return previous }
+        wakeWindows()
+        withExtendedLifetime(previous) {}
+    }
 
     func peek() -> ActiveAppDrag? { locked { active } }
 
-    func activeInfo() -> ActiveAppDragInfo? { peek()?.info() }
+    func activeInfo(at pointer: Vec2? = nil) -> ActiveAppDragInfo? { peek()?.info(at: pointer) }
+
+    /// Release the retired preview outside the session lock. Its private scene
+    /// shares the window atlas and may drop runtime-owned resources.
+    func replacePreview(id: AppDragId, with prepared: PreparedDragPreview) {
+        let previous: PreparedDragPreview? = locked {
+            guard active?.id == id else { return nil }
+            let old = active?.prepared
+            active?.prepared = prepared
+            return old
+        }
+        withExtendedLifetime(previous) {}
+    }
 
     func isActive(id: AppDragId) -> Bool { locked { active?.id == id } }
 
-    func take() -> ActiveAppDrag? {
-        locked {
-            let prev = active
+    private func take(matching matches: (ActiveAppDrag) -> Bool) -> ActiveAppDrag? {
+        let retired: ActiveAppDrag? = locked {
+            guard let current = active, matches(current) else { return nil }
             active = nil
-            return prev
+            return current
         }
+        if retired != nil { wakeWindows() }
+        return retired
     }
 
-    func take(ifId id: AppDragId) -> ActiveAppDrag? {
-        locked {
-            guard let cur = active, cur.id == id else { return nil }
-            active = nil
-            return cur
-        }
-    }
+    func take() -> ActiveAppDrag? { take { _ in true } }
+
+    func take(ifId id: AppDragId) -> ActiveAppDrag? { take { $0.id == id } }
 
     @discardableResult
     func clear(ifOwner window: AppDragWindowId, id: AppDragId) -> Bool {
-        locked {
-            guard let cur = active, cur.sourceWindow == window, cur.id == id else { return false }
-            active = nil
-            return true
-        }
+        take { $0.sourceWindow == window && $0.id == id } != nil
     }
 
     func pushPendingEnd(window: AppDragWindowId, id: AppDragId, outcome: PayloadDragOutcome) {
-        locked { pendingEnds.append((window, id, outcome)) }
+        // Resolving the drop can take a frame in the target window. The
+        // source may already be idle (or closed) by the time it completes.
+        let source: Waker? = locked {
+            guard let waker = listeners[window]?.waker else { return nil }
+            pendingEnds.append((window, id, outcome))
+            return waker
+        }
+        source?.wake()
     }
 
     func drainPendingEnds(for window: AppDragWindowId) -> [(id: AppDragId, outcome: PayloadDragOutcome)] {
@@ -412,10 +522,13 @@ internal final class AppDragSessionStore: @unchecked Sendable {
 
     /// `reset_global_for_test`.
     func resetForTest() {
-        locked {
+        let retired: ActiveAppDrag? = locked {
             pendingEnds.removeAll()
+            let previous = active
             active = nil
+            return previous
         }
+        withExtendedLifetime(retired) {}
     }
 }
 

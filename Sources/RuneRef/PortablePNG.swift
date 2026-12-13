@@ -1,6 +1,6 @@
 import Foundation
 
-/// Pure-Swift RFC-2083 PNG encoder and decoder (8-bit RGBA, zlib/DEFLATE, scanline filters 0..4).
+/// Pure-Swift RFC-2083 PNG encoder and decoder (8- or 16-bit RGBA, zlib/DEFLATE, scanline filters 0..4).
 ///
 /// Used as the cross-platform PNG backend on Linux, Windows, Android, and WebAssembly/WASI,
 /// and exposed publicly so tests on Apple platforms can also verify pure-Swift round-tripping
@@ -68,17 +68,40 @@ public enum PortablePNG {
 
     /// Encodes an 8-bit RGBA8 buffer as a valid RFC-2083 PNG.
     public static func encode(width: Int, height: Int, rgba: [UInt8]) throws -> Data {
+        try encode(width: width, height: height, bytes: rgba, bytesPerPixel: 4, markSRGB: false)
+    }
+
+    /// The capture pipe uses tightly packed little-endian RGBA16. PNG stores
+    /// samples in network byte order and applies its predictors byte by byte.
+    package static func encodeRGBA16LE(width: Int, height: Int, bytes: [UInt8], hdr: Bool) throws -> Data {
+        try encode(width: width, height: height, bytes: bytes, bytesPerPixel: 8, markSRGB: !hdr)
+    }
+
+    /// PNG Third Edition color metadata. Keep the Boolean overload for
+    /// callers with an unknown HDR transfer function.
+    package static func encodeRGBA16LE(
+        width: Int, height: Int, bytes: [UInt8], cicp: SIMD4<UInt8>?
+    ) throws -> Data {
+        try encode(width: width, height: height, bytes: bytes, bytesPerPixel: 8,
+                   markSRGB: cicp == nil, cicp: cicp)
+    }
+
+    private static func encode(
+        width: Int, height: Int, bytes rgba: [UInt8], bytesPerPixel bpp: Int, markSRGB: Bool,
+        cicp: SIMD4<UInt8>? = nil
+    ) throws -> Data {
         guard width > 0, height > 0,
               UInt32(exactly: width) != nil, UInt32(exactly: height) != nil,
-              width <= (Int.max / height - 1) / 4 else {
+              width <= (Int.max / height - 1) / bpp else {
             throw Error.invalidDimensions(width: width, height: height)
         }
-        let expected = width * height * 4
+        let expected = width * height * bpp
         guard rgba.count == expected else {
             throw Error.invalidPixelBufferCount(expected: expected, actual: rgba.count)
         }
 
-        let rowBytes = width * 4
+        let rowBytes = width * bpp
+        let byteSwap = bpp == 8 ? 1 : 0
         var scanlines = [UInt8]()
         scanlines.reserveCapacity(height * (1 + rowBytes))
         for y in 0..<height {
@@ -86,8 +109,9 @@ public enum PortablePNG {
             // Sub filtering stores the difference from the previous pixel.
             scanlines.append(1)
             for x in 0..<rowBytes {
-                let raw = rgba[rowStart + x]
-                let left: UInt8 = x >= 4 ? rgba[rowStart + x - 4] : 0
+                let source = rowStart + (x ^ byteSwap)
+                let raw = rgba[source]
+                let left: UInt8 = x >= bpp ? rgba[source - bpp] : 0
                 scanlines.append(raw &- left)
             }
         }
@@ -103,12 +127,17 @@ public enum PortablePNG {
         ihdr.reserveCapacity(13)
         appendUInt32BE(UInt32(width), to: &ihdr)
         appendUInt32BE(UInt32(height), to: &ihdr)
-        ihdr.append(8) // bit depth: 8
+        ihdr.append(bpp == 8 ? 16 : 8)
         ihdr.append(6) // color type: RGBA
         ihdr.append(0) // compression method: deflate
         ihdr.append(0) // filter method: adaptive
         ihdr.append(0) // interlace method: none
         appendChunk(type: "IHDR", payload: ihdr, to: &out)
+        if let cicp {
+            appendChunk(type: "cICP", payload: [cicp.x, cicp.y, cicp.z, cicp.w], to: &out)
+        } else if markSRGB {
+            appendChunk(type: "sRGB", payload: [0], to: &out)
+        }
 
         // IDAT
         appendChunk(type: "IDAT", payload: zlibPayload, to: &out)
@@ -126,6 +155,49 @@ public enum PortablePNG {
 
     /// Rejects an oversized image from its header before inflating the pixel data.
     public static func decode(_ data: Data, maxDimension: Int) throws -> DecodedImage {
+        try decode(data, maxDimension: maxDimension, keep16: false)
+    }
+
+    /// Read a 16-bit RGBA capture without losing the low sample bits.
+    package static func decodeRGBA16LE(_ data: Data, maxDimension: Int = Int.max) throws -> DecodedImage {
+        try decode(data, maxDimension: maxDimension, keep16: true)
+    }
+
+    /// Decode unassociated RGBA8 scanlines without allocating a source-size
+    /// canvas. Callers must discard partial output on an error, including a
+    /// trailer checksum failure. The dimensions must match a checked header.
+    package static func decodeRows(
+        _ data: Data, width: Int, height: Int, maxRowBytes: Int,
+        _ consume: (UnsafeBufferPointer<UInt8>) throws -> Void
+    ) throws {
+        try decodeRows(data, width: width, height: height, maxRowBytes: maxRowBytes,
+                       columns: 0..<max(0, width), rgbWhenOpaque: false, consume)
+    }
+
+    /// Unfilter each complete scanline for the next row's predictors. Expand
+    /// only the columns the caller needs, optionally omitting opaque alpha.
+    package static func decodeRows(
+        _ data: Data, width: Int, height: Int, maxRowBytes: Int,
+        columns: Range<Int>, rgbWhenOpaque: Bool,
+        _ consume: (UnsafeBufferPointer<UInt8>) throws -> Void
+    ) throws {
+        try withoutActuallyEscaping(consume) { consume in
+            let rows = Rows(width: width, height: height, limit: maxRowBytes,
+                            columns: columns, rgbWhenOpaque: rgbWhenOpaque, consume: consume)
+            _ = try decode(data, maxDimension: max(width, height), keep16: false, rows: rows)
+        }
+    }
+
+    private struct Rows {
+        let width, height, limit: Int
+        let columns: Range<Int>
+        let rgbWhenOpaque: Bool
+        let consume: (UnsafeBufferPointer<UInt8>) throws -> Void
+    }
+
+    private static func decode(
+        _ data: Data, maxDimension: Int, keep16: Bool, rows: Rows? = nil
+    ) throws -> DecodedImage {
         let bytes = [UInt8](data)
         guard bytes.count >= 8, Array(bytes[0..<8]) == signature else {
             throw Error.invalidSignature
@@ -177,11 +249,12 @@ public enum PortablePNG {
                 let filter = payload[11]
                 let interlace = payload[12]
                 guard width > 0, height > 0, width <= maxDimension, height <= maxDimension,
-                      width <= (Int.max / height - 1) / 4 else {
+                      width <= (Int.max / height - 1) / (bitDepth == 16 ? 8 : 4) else {
                     throw Error.invalidDimensions(width: width, height: height)
                 }
-                guard compression == 0, filter == 0, interlace == 0, bitDepth == 8,
-                      colorType == 0 || colorType == 2 || colorType == 3 || colorType == 4 || colorType == 6
+                let rgba16 = bitDepth == 16 && colorType == 6
+                let supported8 = bitDepth == 8 && [0, 2, 3, 4, 6].contains(colorType)
+                guard compression == 0, filter == 0, interlace == 0, rgba16 || (!keep16 && supported8)
                 else {
                     throw Error.unsupportedFormat(bitDepth: bitDepth, colorType: colorType, interlace: interlace)
                 }
@@ -207,30 +280,44 @@ public enum PortablePNG {
         case 2: 3
         case 3: 1
         case 4: 2
-        case 6: 4
+        case 6: bitDepth == 16 ? 8 : 4
         default: 4
         }
 
         let rowBytes = width * bpp
         let expectedScanlineBytes = height * (1 + rowBytes)
-        let decompressed = try zlibDecompress(idatData, maximumSize: expectedScanlineBytes)
-        guard decompressed.count >= expectedScanlineBytes else {
-            throw Error.truncatedData
-        }
-
-        var prevRow = [UInt8](repeating: 0, count: rowBytes)
-        var rgba = [UInt8]()
-        rgba.reserveCapacity(width * height * 4)
         // PNG stores the transparent grayscale/RGB key in big-endian 16-bit
         // fields, even when the actual samples have eight bits.
         let hasGrayKey = transparency.count == 2 && transparency[0] == 0
         let hasRGBKey = transparency.count == 6 &&
             transparency[0] == 0 && transparency[2] == 0 && transparency[4] == 0
 
-        for y in 0..<height {
-            let scanlineStart = y * (1 + rowBytes)
-            let filterType = decompressed[scanlineStart]
-            let rawSlice = decompressed[(scanlineStart + 1)..<(scanlineStart + 1 + rowBytes)]
+        let columns = rows?.columns ?? 0..<width
+        let decodedChannels: Int = switch colorType {
+        case 0: hasGrayKey ? 2 : 1
+        case 2: hasRGBKey ? 4 : 3
+        case 3: transparency.isEmpty ? 3 : 4
+        case 4: 2
+        default: 4
+        }
+        let opaque = rows?.rgbWhenOpaque == true && (decodedChannels == 1 || decodedChannels == 3)
+        let outputChannels = keep16 ? 8 : (opaque ? 3 : 4)
+        if let rows {
+            guard width == rows.width, height == rows.height, !columns.isEmpty,
+                  columns.lowerBound >= 0, columns.upperBound <= width,
+                  rowBytes <= rows.limit, width <= rows.limit / decodedChannels,
+                  columns.count <= rows.limit / outputChannels else {
+                throw Error.invalidDimensions(width: width, height: height)
+            }
+        }
+
+        var prevRow = [UInt8](repeating: 0, count: rowBytes)
+        var rgba = [UInt8]()
+        rgba.reserveCapacity(columns.count * (rows == nil ? height : 1) * outputChannels)
+
+        func reconstruct(_ scanline: ArraySlice<UInt8>) throws {
+            let filterType = scanline[scanline.startIndex]
+            let rawSlice = scanline.dropFirst()
             let recon = try unfilterScanline(
                 filterType: filterType,
                 raw: rawSlice,
@@ -239,28 +326,38 @@ public enum PortablePNG {
             )
 
             switch colorType {
+            case 6 where bitDepth == 16:
+                for i in stride(from: columns.lowerBound * 8, to: columns.upperBound * 8, by: 2) {
+                    if keep16 {
+                        rgba.append(recon[i + 1])
+                        rgba.append(recon[i])
+                    } else {
+                        let sample = (UInt32(recon[i]) << 8) | UInt32(recon[i + 1])
+                        rgba.append(UInt8((sample * 255 + 32_768) / 65_535))
+                    }
+                }
             case 6: // RGBA
-                rgba.append(contentsOf: recon)
+                rgba.append(contentsOf: recon[(columns.lowerBound * 4)..<(columns.upperBound * 4)])
             case 2: // RGB
-                for x in 0..<width {
+                for x in columns {
                     let i = x * 3
                     rgba.append(recon[i])
                     rgba.append(recon[i + 1])
                     rgba.append(recon[i + 2])
                     let transparent = hasRGBKey && recon[i] == transparency[1] &&
                         recon[i + 1] == transparency[3] && recon[i + 2] == transparency[5]
-                    rgba.append(transparent ? 0 : 255)
+                    if !opaque { rgba.append(transparent ? 0 : 255) }
                 }
             case 0: // Grayscale
-                for x in 0..<width {
+                for x in columns {
                     let g = recon[x]
                     rgba.append(g)
                     rgba.append(g)
                     rgba.append(g)
-                    rgba.append(hasGrayKey && g == transparency[1] ? 0 : 255)
+                    if !opaque { rgba.append(hasGrayKey && g == transparency[1] ? 0 : 255) }
                 }
             case 4: // Grayscale + Alpha
-                for x in 0..<width {
+                for x in columns {
                     let g = recon[x * 2]
                     let a = recon[x * 2 + 1]
                     rgba.append(g)
@@ -269,7 +366,7 @@ public enum PortablePNG {
                     rgba.append(a)
                 }
             case 3: // Indexed palette
-                for x in 0..<width {
+                for x in columns {
                     let idx = Int(recon[x])
                     let pIdx = idx * 3
                     if pIdx + 2 < palette.count {
@@ -279,14 +376,20 @@ public enum PortablePNG {
                     } else {
                         rgba.append(contentsOf: [0, 0, 0])
                     }
-                    rgba.append(idx < transparency.count ? transparency[idx] : 255)
+                    if !opaque { rgba.append(idx < transparency.count ? transparency[idx] : 255) }
                 }
             default:
                 break
             }
 
             prevRow = recon
+            if let rows {
+                try rgba.withUnsafeBufferPointer(rows.consume)
+                rgba.removeAll(keepingCapacity: true)
+            }
         }
+
+        try zlibRows(idatData, maximumSize: expectedScanlineBytes, stride: rowBytes + 1, consume: reconstruct)
 
         return DecodedImage(width: width, height: height, rgba: rgba)
     }
@@ -451,7 +554,9 @@ public enum PortablePNG {
 
     // MARK: - Zlib, gzip, and DEFLATE (RFC 1950–1952)
 
-    private static func zlibDecompress(_ bytes: [UInt8], maximumSize: Int) throws -> [UInt8] {
+    private static func zlibRows(
+        _ bytes: [UInt8], maximumSize: Int, stride: Int, consume: @escaping (ArraySlice<UInt8>) throws -> Void
+    ) throws {
         guard bytes.count >= 6 else {
             throw Error.invalidZlibHeader
         }
@@ -465,12 +570,22 @@ public enum PortablePNG {
         }
 
         var reader = BitReader(bytes: bytes, byteOffset: 2)
-        let output = try inflate(reader: &reader, maximumSize: maximumSize,
-                                 sizeError: .invalidDeflateStream("pixel data exceeds PNG dimensions"))
+        var a: UInt32 = 1, b: UInt32 = 0
+        var rows = InflateBuffer(stride: stride) { row in
+            for byte in row {
+                a = (a + UInt32(byte)) % 65521
+                b = (b + a) % 65521
+            }
+            try consume(row)
+        }
+        try inflate(reader: &reader, maximumSize: maximumSize,
+                    sizeError: .invalidDeflateStream("pixel data exceeds PNG dimensions"),
+                    output: &rows)
+        guard rows.count == maximumSize else { throw Error.truncatedData }
+        try rows.flush(finishing: true)
         guard bytes.count - reader.byteOffset >= 4 else { throw Error.invalidZlibChecksum }
         let expectedAdler = readUInt32BE(bytes, at: bytes.count - 4)
-        guard expectedAdler == adler32(output) else { throw Error.invalidZlibChecksum }
-        return output
+        guard expectedAdler == (b << 16) | a else { throw Error.invalidZlibChecksum }
     }
 
     /// Expands all RFC 1952 members, bounding the combined output as DEFLATE emits bytes.
@@ -518,9 +633,46 @@ public enum PortablePNG {
         return result
     }
 
-    private static func inflate(reader: inout BitReader, maximumSize: Int, sizeError: Error) throws -> [UInt8] {
-        var output = [UInt8]()
+    /// RFC 1951 back-references can reach up to 32 KiB. Flush complete
+    /// scanlines in batches past that history window. Ordinary gzip callers
+    /// keep a contiguous buffer and pay no per-byte callback cost.
+    private struct InflateBuffer {
+        var bytes: [UInt8] = []
+        private var emitted = 0
+        let stride: Int
+        let sink: ((ArraySlice<UInt8>) throws -> Void)?
 
+        init(stride: Int = 0, sink: ((ArraySlice<UInt8>) throws -> Void)? = nil) {
+            self.stride = stride
+            self.sink = sink
+        }
+
+        var count: Int { emitted + bytes.count }
+
+        mutating func flush(finishing: Bool = false) throws {
+            guard let sink else { return }
+            let eligible = bytes.count - (finishing ? 0 : 32_768)
+            guard eligible >= stride, finishing || eligible >= 32_768 else { return }
+            let end = eligible - eligible % stride
+            var start = 0
+            while start < end {
+                try sink(bytes[start..<(start + stride)])
+                start += stride
+            }
+            bytes.removeFirst(end)
+            emitted += end
+        }
+    }
+
+    private static func inflate(reader: inout BitReader, maximumSize: Int, sizeError: Error) throws -> [UInt8] {
+        var output = InflateBuffer()
+        try inflate(reader: &reader, maximumSize: maximumSize, sizeError: sizeError, output: &output)
+        return output.bytes
+    }
+
+    private static func inflate(
+        reader: inout BitReader, maximumSize: Int, sizeError: Error, output: inout InflateBuffer
+    ) throws {
         var bfinal = false
         while !bfinal {
             bfinal = try reader.readBits(1) == 1
@@ -537,7 +689,8 @@ public enum PortablePNG {
                     throw sizeError
                 }
                 let slice = try reader.readBytes(Int(len))
-                output.append(contentsOf: slice)
+                output.bytes.append(contentsOf: slice)
+                try output.flush()
             case 1: // Fixed Huffman
                 try inflateBlock(
                     reader: &reader,
@@ -563,7 +716,6 @@ public enum PortablePNG {
         }
 
         reader.alignToByte()
-        return output
     }
 
     private struct BitReader {
@@ -762,7 +914,7 @@ public enum PortablePNG {
         distTree: HuffmanTree,
         maximumSize: Int,
         sizeError: Error,
-        output: inout [UInt8]
+        output: inout InflateBuffer
     ) throws {
         while true {
             let sym = try litTree.decode(&reader)
@@ -770,7 +922,7 @@ public enum PortablePNG {
                 guard output.count < maximumSize else {
                     throw sizeError
                 }
-                output.append(UInt8(sym))
+                output.bytes.append(UInt8(sym))
             } else if sym == 256 {
                 return
             } else {
@@ -787,13 +939,14 @@ public enum PortablePNG {
                     throw Error.invalidDeflateStream("invalid distance symbol \(distSym)")
                 }
                 let distance = distBases[distSym] + (try reader.readBits(distExtra[distSym]))
-                guard distance <= output.count else {
+                guard distance <= output.bytes.count else {
                     throw Error.invalidDeflateStream("distance \(distance) exceeds output size \(output.count)")
                 }
                 for _ in 0..<length {
-                    output.append(output[output.count - distance])
+                    output.bytes.append(output.bytes[output.bytes.count - distance])
                 }
             }
+            if output.bytes.count >= 65_536 && output.sink != nil { try output.flush() }
         }
     }
 }

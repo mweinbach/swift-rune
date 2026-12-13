@@ -101,48 +101,10 @@ public enum IOSPicker {
 
     // MARK: Filter classification (`file_dialog/filter.rs`)
 
-    /// One normalized entry from a `FileDialogOptions.filters` list (`filter::FilterPattern`).
-    public enum FilterPattern: Equatable, Sendable {
-        /// Matches any file (`"*"`, `"*.*"`, `"*/*"`).
-        case wildcard
-        /// A validated lowercase MIME type or media range without parameters (`"image/*"`, `"image/png"`).
-        case mime(String)
-        /// A file extension stripped of leading wildcards and dots (`"png"`).
-        case fileExtension(String)
-    }
+    public typealias FilterPattern = FileDialogFilter.Pattern
 
-    /// Parses one raw filter entry (`filter::parse_filter_pattern`), returning `nil` for empty
-    /// entries, entries containing interior NULs, or malformed slash strings that are not valid MIME
-    /// patterns.
     public static func parseFilterPattern(_ raw: String) -> FilterPattern? {
-        if raw.unicodeScalars.contains("\0") { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return nil }
-        if trimmed == "*" || trimmed == "*.*" || trimmed == "*/*" { return .wildcard }
-        if trimmed.contains("/") {
-            return parseMimePattern(trimmed).map(FilterPattern.mime)
-        }
-        var ext = Substring(trimmed)
-        while ext.first == "*" { ext = ext.dropFirst() }
-        while ext.first == "." { ext = ext.dropFirst() }
-        let cleaned = String(ext).trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.isEmpty || cleaned == "*" { return .wildcard }
-        return .fileExtension(cleaned)
-    }
-
-    private static func parseMimePattern(_ trimmed: String) -> String? {
-        guard let slash = trimmed.firstIndex(of: "/") else { return nil }
-        let ty = trimmed[..<slash]
-        let sub = trimmed[trimmed.index(after: slash)...]
-        if ty.isEmpty || sub.isEmpty || ty == "*" || sub.contains("/") { return nil }
-        func isToken(_ s: Substring) -> Bool {
-            s.utf8.allSatisfy { b in
-                (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
-                    || "!#$%&'+-.^_`|~".utf8.contains(b)
-            }
-        }
-        if !isToken(ty) || (sub != "*" && !isToken(sub)) { return nil }
-        return asciiLowercased(trimmed)
+        FileDialogFilter.parsePattern(raw)
     }
 
     private static func asciiLowercased(_ s: String) -> String {
@@ -182,10 +144,10 @@ public enum IOSPicker {
         if let pending = runtime.takeFileDialog() {
             return buildRequest(
                 id: pending.id,
-                source: .fileDialog,
+                source: pending.handles ? .handles : .fileDialog,
                 kind: pending.kind,
-                multiple: pending.options.allowsMultipleSelection,
-                handles: false,
+                multiple: pending.multiple,
+                handles: pending.handles,
                 options: pending.options
             )
         }
@@ -218,7 +180,10 @@ public enum IOSPicker {
         at now: Double? = nil
     ) -> Bool {
         switch request.source {
-        case .fileDialog, .handles:
+        case .handles:
+            runtime.answerFileDialogHandles(request.id, handlesResult(outcome))
+            return true
+        case .fileDialog:
             runtime.answerFileDialog(request.id, singleResult(outcome))
             return true
         case .openFiles:

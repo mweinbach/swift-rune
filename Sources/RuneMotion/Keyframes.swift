@@ -140,7 +140,9 @@ public struct Stagger: Sendable, Hashable {
         case .index(let origin):
             clampedOrigin = Float(max(0, min(origin, effectiveCount - 1)))
             dist = abs(Float(index) - clampedOrigin)
-            maxDist = Float(max(Int(clampedOrigin), effectiveCount - 1 - Int(clampedOrigin)))
+            // An endpoint is always farthest. Stay in Float so a rounded-up
+            // Int.max index never needs converting back to Int.
+            maxDist = max(clampedOrigin, Float(effectiveCount - 1) - clampedOrigin)
         }
         let shaped = (ease != nil && maxDist > 0) ? (ease!.sample(dist / maxDist) * maxDist) : dist
         let rawTotal = step * maxDist
@@ -305,7 +307,8 @@ extension AnimationStore {
         let first = kf.frames[0].value
         let start = sample(node, prop) ?? first
         let initLanes = start.toLanes()
-        let t = Int(ensure(node, prop.id, prop.propClass, initLanes: initLanes, count: T.laneCount))
+        let track = ensureWithCreation(node, prop.id, prop.propClass, initLanes: initLanes, count: T.laneCount)
+        let t = Int(track.index)
         let n = T.laneCount
         if reducedMotion && prop.propClass.forReducedMotion(.spring(MotionTokens.SMOOTH)) != .spring(MotionTokens.SMOOTH) {
             let targetLanes = last.toLanes()
@@ -330,7 +333,7 @@ extension AnimationStore {
                 let total = timed * Float(kf.repeatCount)
                 curve = total > 0.0 ? .easeInOut(total) : .instant
             }
-            _ = animateRaw(
+            let changed = animateRaw(
                 t,
                 targets: targetLanes,
                 count: n,
@@ -341,7 +344,7 @@ extension AnimationStore {
                 token: 0,
                 laneVelocities: nil
             )
-            return idOf(t)
+            return finishDirectWrite(t, created: track.created, changed: changed)
         }
         cancelTrackPending(t)
         var at = timeOf(t) + Double(max(0, kf.delaySeconds))
@@ -352,6 +355,15 @@ extension AnimationStore {
                 let frame = frames[k]
                 let v = frame.value.toLanes()
                 let dur = frame.duration
+                // Adjacent cubics share a Catmull-Rom tangent. Resolve a
+                // neighbor's lanes once, including the wrap of a repeat.
+                let nextCubic: (MotionLanes, Float)?
+                if case .cubic = frame {
+                    let next = k + 1 < frames.count ? frames[k + 1] : kf.repeatCount > 1 ? frames.first : nil
+                    if case let .cubic(value, duration)? = next {
+                        nextCubic = (value.toLanes(), duration)
+                    } else { nextCubic = nil }
+                } else { nextCubic = nil }
                 for i in 0..<n {
                     let curve: Curve
                     let vel: Float?
@@ -366,17 +378,8 @@ extension AnimationStore {
                         curve = .instant
                         vel = nil
                     case let .cubic(_, duration):
-                        let next: KeyframeStep<T>?
-                        if k + 1 < frames.count {
-                            next = frames[k + 1]
-                        } else if kf.repeatCount > 1 {
-                            next = frames.first
-                        } else {
-                            next = nil
-                        }
                         let m: Float
-                        if case let .cubic(nextVal, d2)? = next {
-                            let nv = nextVal.toLanes()
+                        if let (nv, d2) = nextCubic {
                             m = (nv[i] - prev[i]) / max(duration + d2, 1e-6)
                         } else {
                             m = 0.0
@@ -391,6 +394,7 @@ extension AnimationStore {
             }
         }
         commitScheduled(t, logicalAt: at, token: 0)
+        tMeta[t].sceneOwned = false
         return idOf(t)
     }
 }

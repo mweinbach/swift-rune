@@ -8,6 +8,7 @@ extension Runtime {
     /// Arms a pending in-app drag on primary press-down over an app-drag source (`arm_app_drag`).
     internal func armAppDrag(path: String, origin: Vec2, threshold: Float) {
         let s = appDragState
+        s.preview.armedRect = nodeByPath[path].flatMap(sourceDragRect)
         for effect in stepAppDrag(&s.phase, .arm(path: path, origin: origin, threshold: threshold)) {
             if case .finish(let id, let sourcePath, let outcome) = effect {
                 s.store.clear(ifOwner: s.windowId, id: id)
@@ -30,17 +31,34 @@ extension Runtime {
         return started
     }
 
+    /// A touch hold can lift the payload before any movement. Declining
+    /// sources leave the explicit ancestor hold or context menu eligible.
+    internal func liftTouchAppDrag(at point: Vec2, now: Double) -> Bool {
+        guard case .pending(let path, _, _) = appDragState.phase,
+              pressedPath != nil, !pointerPositionLocked else { return false }
+        pointerPosition = point
+        guard tryStartAppDrag(path: path, at: point, now: now) else { return false }
+        sync2921.pendingHaptics.push(.impact(.medium), at: now)
+        return true
+    }
+
     private func tryStartAppDrag(path: String, at: Vec2, now: Double) -> Bool {
         let s = appDragState
-        guard let i = nodeByPath[path], !subtreeExiting(i),
+        guard let i = nodeByPath[path], !subtreeExiting(i), !isNodeDisabled(i),
               let spec = flatNodes[i].el.appDragSource,
-              let payload = spec.payload?(state) else {
+              let payload = withTurnRead({ spec.payload?($0) }) else {
             _ = stepAppDrag(&s.phase, .declined)
             return false
         }
         let id = AppDragSessionStore.allocDragId()
         let sourceWindow = s.windowId
-        s.store.publish(ActiveAppDrag(id: id, payload: payload, preview: spec.preview, sourceWindow: sourceWindow, sourcePath: path))
+        let prepared = prepareAppDragPreview(index: i, at: at, spec: spec)
+        s.handoff = captureAppDragHandoff(i, at: at, grab: s.preview.grab)
+        s.observe(waker)
+        s.store.publish(ActiveAppDrag(id: id, payload: payload, preview: spec.preview,
+                                      sourceWindow: sourceWindow, sourcePath: path, prepared: prepared,
+                                      grabOffset: s.preview.grab, sourceSize: s.preview.sourceSize,
+                                      canDragOut: s.handoff?.canDragOut == true))
         s.endHandler = spec.onEnd
         let effects = stepAppDrag(&s.phase, .started(id: id, payload: payload, sourceWindow: sourceWindow))
         dropPressForAppDrag(at: now)
@@ -70,6 +88,8 @@ extension Runtime {
     /// same window or cross-window (`app_drag_pointer_move`).
     internal func appDragPointerMove(to at: Vec2) {
         guard let active = appDragState.store.peek() else { return }
+        appDragState.observe(waker)
+        appDragState.preview.pointerLeft = false
         queueAppDragHoverMove(id: active.id, payload: active.payload, at: at)
     }
 
@@ -86,6 +106,7 @@ extension Runtime {
     /// active cross-window drag session (`app_drag_pointer_leave`).
     internal func appDragPointerLeave() {
         let s = appDragState
+        s.preview.pointerLeft = true
         s.queue.removeAll { $0.isHoverMove }
         if s.hasHover, !(s.queue.last?.isHoverLeave ?? false) {
             queueAppDrag(.hoverLeave)
@@ -96,23 +117,28 @@ extension Runtime {
     /// thread. Returns `true` if the release was consumed by an active drag, preventing the
     /// ordinary press (`finish_app_drag_on_up`).
     internal func finishAppDragOnUp(at pos: Vec2) -> Bool {
+        dragEdge.stop()
         let s = appDragState
         if s.isPending {
             _ = stepAppDrag(&s.phase, .release)
             return false
         }
+        let outside = !appDragInViewport(pos)
         if let ids = s.phase.draggingIds {
             if s.store.take(ifId: ids.id) != nil {
+                s.handoff = nil
                 for effect in stepAppDrag(&s.phase, .release) {
                     if case .resolveLocalDrop(let id, let sourcePath, let payload) = effect {
-                        queueAppDrag(.drop(id: id, payload: payload, at: pos, sourceWindow: s.windowId, sourcePath: sourcePath))
+                        queueAppDrag(.drop(id: id, payload: payload, at: pos, outside: outside,
+                                           screen: screenPixels(at: pos), sourceWindow: s.windowId, sourcePath: sourcePath))
                     }
                 }
             }
             return true
         }
         if let active = s.store.take() {
-            queueAppDrag(.drop(id: active.id, payload: active.payload, at: pos, sourceWindow: active.sourceWindow, sourcePath: active.sourcePath))
+            queueAppDrag(.drop(id: active.id, payload: active.payload, at: pos, outside: outside,
+                               screen: screenPixels(at: pos), sourceWindow: active.sourceWindow, sourcePath: active.sourcePath))
             return true
         }
         return false
@@ -124,6 +150,7 @@ extension Runtime {
     /// Returns `true` if an active drag was cancelled, consuming Escape (`cancel_app_drag_with`).
     @discardableResult
     internal func cancelAppDragWith(escaped: Bool) -> Bool {
+        dragEdge.stop()
         let s = appDragState
         if s.isPending {
             if !escaped { _ = stepAppDrag(&s.phase, .cancel) }
@@ -176,6 +203,7 @@ extension Runtime {
         let actions = s.queue
         s.queue.removeAll(keepingCapacity: true)
         for action in actions {
+            if insideFramePollOrInput && panicRecovery.caughtInFrame { break }
             _ = runAppDrag(action, at: now)
         }
     }
@@ -190,6 +218,9 @@ extension Runtime {
         for (id, outcome) in s.store.drainPendingEnds(for: s.windowId) {
             for effect in stepAppDrag(&s.phase, .remoteFinished(id: id, outcome: outcome)) {
                 if case .finish(_, let sourcePath, let outcome) = effect {
+                    // On a compositor-managed drag the source may never see
+                    // the physical release delivered to its target surface.
+                    if primaryPointerHeld { releaseRemoteAppDragPointer(at: currentTime) }
                     queueAppDrag(.end(path: sourcePath, outcome: outcome))
                 }
             }
@@ -200,6 +231,8 @@ extension Runtime {
     /// already ended in another window (`has_app_drag_pending`).
     internal var hasAppDragPending: Bool {
         let s = appDragState
+        if let drawn = s.preview.drawnId, !s.store.isActive(id: drawn) { return true }
+        if appDragViewDirty { return true }
         if s.isIdle && !s.hasHover { return false }
         if let hovered = s.hovered, !s.store.isActive(id: hovered.id) { return true }
         return s.store.hasPendingEnds(for: s.windowId)
@@ -208,7 +241,7 @@ extension Runtime {
     /// Whether this window has in-app drag actions waiting for the next frame.
     internal var hasQueuedAppDragActions: Bool { !appDragState.queue.isEmpty }
 
-    private func queueAppDrag(_ action: AppDragAction) {
+    internal func queueAppDrag(_ action: AppDragAction) {
         appDragState.queue.append(action)
     }
 
@@ -223,7 +256,7 @@ extension Runtime {
     /// Read-only snapshot of the currently active in-app payload drag session, if any
     /// (`Runtime::active_app_drag`).
     public func activeAppDrag() -> ActiveAppDragInfo? {
-        appDragState.store.activeInfo()
+        appDragState.store.activeInfo(at: appDragWindowPointer)
     }
 
     /// Key (or path when unkeyed) of the currently hovered in-app drop target in this window
@@ -282,14 +315,14 @@ extension Runtime {
             }
             return true
         }
-        if hasAppDragHover {
+        if hasAppDragHover || appDragPreviewRect() != nil {
             pointerLeave(at: now)
         }
         return false
     }
 
     /// `in_viewport`.
-    private func appDragInViewport(_ p: Vec2) -> Bool {
+    internal func appDragInViewport(_ p: Vec2) -> Bool {
         p.x >= 0 && p.y >= 0 && p.x < viewport.x && p.y < viewport.y
     }
 
@@ -301,8 +334,8 @@ extension Runtime {
         case .start(let path, let payload):
             logEvent("app-drag-start \(path)")
             guard let f = nodeByPath[path].flatMap({ flatNodes[$0].el.appDragSource?.onStart }) else { return false }
-            var tx = makeTx(at: now)
-            f(&state, payload, &tx)
+            var tx = makeTx(at: now, sourcePath: path)
+            invokeInputHandler(&tx) { state, tx in f(&state, payload, &tx) }
             applyTx(tx, at: now, liveOnlyLabel: "onPayloadDragStart")
             return true
         case .hoverMove(let id, let payload, let at):
@@ -310,22 +343,28 @@ extension Runtime {
             return updateAppDragHover(id: id, payload: payload, at: at, now: now)
         case .hoverLeave:
             return clearAppDragHover(at: now)
-        case .drop(let id, let payload, let at, let sourceWindow, let sourcePath):
-            let chain = appDropHitChain(at: at)
+        case .drop(let id, let payload, let at, let outside, let screen, let sourceWindow, let sourcePath):
+            let chain = outside ? [] : appDropHitChain(at: at)
             let target = appDropTargetInChain(chain, payload: payload, forDrop: true)
-            var ran = clearAppDragHover(at: now)
+            // The drop handler may inspect the last hover state to determine
+            // an insertion slot. Send the terminal leave after the drop.
+            var ran = false
             let outcome: PayloadDragOutcome
-            if let ti = target, let dropFn = flatNodes[ti].el.appDropTarget?.onDrop {
+            if outside {
+                logEvent("app-drag-release-outside")
+                outcome = .releasedOutside(screen: screen)
+            } else if let ti = target, let dropFn = flatNodes[ti].el.appDropTarget?.drops.handler(for: payload.typeId) {
                 let point = appDragPointerEvent(ti, at)
                 logEvent("app-drag-drop \(flatNodes[ti].path)")
-                var tx = makeTx(at: now)
-                dropFn(&state, payload, point, &tx)
+                var tx = makeTx(at: now, source: ti)
+                invokeInputHandler(&tx) { state, tx in dropFn.call(&state, payload, point, &tx) }
                 applyTx(tx, at: now, liveOnlyLabel: "onPayloadDrop")
                 ran = true
                 outcome = .dropped
             } else {
                 outcome = .cancelled
             }
+            ran = clearAppDragHover(at: now) || ran
             if sourceWindow == appDragState.windowId {
                 ran = deliverAppDragEnd(path: sourcePath, outcome: outcome, at: now) || ran
             } else {
@@ -378,8 +417,10 @@ extension Runtime {
 
     private func appDropTargetInChain(_ chain: [Int], payload: DragPayload, forDrop: Bool) -> Int? {
         chain.first { i in
-            guard let spec = flatNodes[i].el.appDropTarget else { return false }
-            return forDrop ? spec.acceptsForDrop(state, payload) : spec.acceptsForHover(state, payload)
+            guard !isNodeDisabled(i), let spec = flatNodes[i].el.appDropTarget else { return false }
+            return withTurnRead { model in
+                forDrop ? spec.acceptsForDrop(model, payload) : spec.acceptsForHover(model, payload)
+            }
         }
     }
 
@@ -421,8 +462,8 @@ extension Runtime {
             s.hovered?.onHover = onHover
             guard let f = onHover else { return false }
             let ev = PayloadHover(id: id, phase: .over, point: appDragPointerEvent(ti, at), payload: payload)
-            var tx = makeTx(at: now)
-            f(&state, ev, &tx)
+            var tx = makeTx(at: now, source: ti)
+            invokeInputHandler(&tx) { state, tx in f(&state, ev, &tx) }
             applyTx(tx, at: now, liveOnlyLabel: "onPayloadHover")
             return true
         }
@@ -433,8 +474,8 @@ extension Runtime {
         s.hovered = AppDragState<State>.Hovered(path: flatNodes[ti].path, id: id, payload: payload, onHover: onHover)
         if let f = onHover {
             let ev = PayloadHover(id: id, phase: .enter, point: appDragPointerEvent(ti, at), payload: payload)
-            var tx = makeTx(at: now)
-            f(&state, ev, &tx)
+            var tx = makeTx(at: now, source: ti)
+            invokeInputHandler(&tx) { state, tx in f(&state, ev, &tx) }
             applyTx(tx, at: now, liveOnlyLabel: "onPayloadHover")
             ran = true
         }
@@ -448,8 +489,8 @@ extension Runtime {
         let live = nodeByPath[old.path].flatMap { flatNodes[$0].el.appDropTarget?.onHover }
         guard let f = live ?? old.onHover else { return false }
         let ev = PayloadHover(id: old.id, phase: .leave, point: nil, payload: old.payload)
-        var tx = makeTx(at: now)
-        f(&state, ev, &tx)
+        var tx = makeTx(at: now, sourcePath: old.path)
+        invokeInputHandler(&tx) { state, tx in f(&state, ev, &tx) }
         applyTx(tx, at: now, liveOnlyLabel: "onPayloadHover")
         return true
     }
@@ -457,12 +498,16 @@ extension Runtime {
     private func deliverAppDragEnd(path: String, outcome: PayloadDragOutcome, at now: Double) -> Bool {
         logEvent("app-drag-end \(outcome) \(path)")
         let s = appDragState
+        if s.isIdle {
+            s.preview.clearSession()
+            s.handoff = nil
+        }
         let fallback = s.endHandler
         s.endHandler = nil
         let live = nodeByPath[path].flatMap { flatNodes[$0].el.appDragSource?.onEnd }
         guard let f = live ?? fallback else { return false }
-        var tx = makeTx(at: now)
-        f(&state, outcome, &tx)
+        var tx = makeTx(at: now, sourcePath: path)
+        invokeInputHandler(&tx) { state, tx in f(&state, outcome, &tx) }
         applyTx(tx, at: now, liveOnlyLabel: "onPayloadDragEnd")
         return true
     }

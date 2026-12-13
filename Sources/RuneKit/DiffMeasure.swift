@@ -97,13 +97,13 @@ enum DiffMeasure {
     }
 
     /// Widest rendered unwrapped code line of every file of `files` in points (`measure::file_max_width`).
-    static func fileMaxWidth(_ file: FileDiff, font: TextStyle, ascii: AsciiMetrics?, tabSize: Int = 4) -> Float {
+    static func fileMaxWidth(_ file: FileDiff, font: TextStyle, ascii: AsciiMetrics?, tabSize: Int = 4, includeZeroHunk: Bool = false) -> Float {
         let monoFamily = font.family == .monospace || font.family == .systemMono
         var bestAscii: (cols: Int, line: String)?
         var bestTabbed: (cols: Int, line: String)?
         var candidates: [(ub: Float, line: String)] = []
 
-        file.forEachLine { line in
+        file.forEachLine(includeZeroHunk: includeZeroHunk) { line in
             if line.isEmpty { return }
             let bytes = line.utf8
             if let ascii, ascii.fixedPitch {
@@ -226,14 +226,15 @@ final class DiffMeasuredWidths: @unchecked Sendable {
         let font: TextStyle
         let epoch: UInt64
         let tabSize: Int
+        let editing: Int?
     }
 
     private let lock = NSLock()
     private var key: Key?
     private var widths: [Float] = []
 
-    func width(file: Int, files: [FileDiff], font: TextStyle, tabSize: Int) -> Float {
-        let k = Key(font: font, epoch: fontEpoch(), tabSize: tabSize)
+    func width(file: Int, files: [FileDiff], attached: [Int: DiffSourceLines], font: TextStyle, tabSize: Int, editing: Int?) -> Float {
+        let k = Key(font: font, epoch: fontEpoch(), tabSize: tabSize, editing: editing)
         lock.lock()
         if key == k {
             defer { lock.unlock() }
@@ -241,7 +242,15 @@ final class DiffMeasuredWidths: @unchecked Sendable {
         }
         lock.unlock()
         let ascii = DiffMeasure.asciiMetrics(font)
-        let measured = files.map { DiffMeasure.fileMaxWidth($0, font: font, ascii: ascii, tabSize: tabSize) }
+        let measured = files.enumerated().map { index, file in
+            var candidate = file
+            if file.source == nil, let lines = attached[index] {
+                var source = DiffSource(old: "", new: "")
+                source.new = lines
+                candidate.source = source
+            }
+            return DiffMeasure.fileMaxWidth(candidate, font: font, ascii: ascii, tabSize: tabSize, includeZeroHunk: editing == index)
+        }
         lock.lock()
         key = k
         widths = measured
@@ -250,26 +259,10 @@ final class DiffMeasuredWidths: @unchecked Sendable {
     }
 }
 
-extension FileDiff {
-    /// Calls `body` with every code line this file can display (its hunk lines and, when expandable,
-    /// its stored old and new texts). Files with no hunks display only a note row, so `body` is not
-    /// called for them (`FileDiff::for_each_line`).
-    func forEachLine(_ body: (String) -> Void) {
-        guard !hunks.isEmpty else { return }
-        for hunk in hunks {
-            for line in hunk.lines { body(line.text) }
-        }
-        if let source {
-            for line in source.oldLines { body(line) }
-            for line in source.newLines { body(line) }
-        }
-    }
-}
-
 extension DiffState {
     /// Widest rendered unwrapped code line of `file` in points for `font`, cached on
     /// `(font, fontEpoch())` so unchanged frames do an O(1) lookup (`DiffState::file_code_width`).
     func fileCodeWidth(file: Int, font: TextStyle, tabSize: Int = 4) -> Float {
-        measuredWidths.width(file: file, files: files, font: font, tabSize: tabSize)
+        measuredWidths.width(file: file, files: files, attached: attachedLines, font: font, tabSize: tabSize, editing: editing)
     }
 }

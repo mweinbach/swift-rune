@@ -32,7 +32,7 @@ public enum Growth {
         public static let approachMin: Float = 3.0
     }
 
-    /// A streaming row's C^2 jerk-limited climb (`El.streaming`, `growth::pace`, upstream 0fe180b4b):
+    /// A streaming row's C^2 jerk-limited climb (`El.streaming`, `growth::pace`):
     /// a 3-state (h, v, a) plant with a 2-pole arrival rate estimator, rate-adaptive cushion
     /// C_0(r) (C_0(0) = 0 on pauses and 1-line replies), and a lookahead jerk-limited
     /// zero-overshoot braking barrier v_stop(d_stop).
@@ -40,37 +40,46 @@ public enum Growth {
         /// 1st-pole arrival-rate time constant (s); unit DC gain into `rawRate`.
         public static let tauRate: Float = 0.50
         /// 2nd-pole smoothing time constant (s) from `rawRate` into `rate`.
-        public static let tauSmooth: Float = 0.12
+        public static let tauSmooth: Float = 0.14
         /// Legacy alias kept for external readers.
         public static let window: Float = tauRate
         /// Base rate-adaptive cushion (pt) at moderate-to-high token rates.
-        public static let cBase: Float = 6.0
+        public static let cBase: Float = 7.5
         /// Scale on the braking stopping-envelope cushion term.
-        public static let kEnv: Float = 0.52
+        public static let kEnv: Float = 0.48
         /// Half-saturation rate (pt/s) for the C_0(r) cushion (ensures C_0(0) = 0).
         public static let r0: Float = 6.0
         /// Maximum steady-state cushion (pt).
         public static let cCap: Float = 28.8
         /// Proportional cushion gain while streaming (1/s).
-        public static let kPStream: Float = 6.0
+        public static let kPStream: Float = 4.8
+        /// Proportional gain with a trailing cushion (1/s).
+        public static let kPTrail: Float = 3.2
         /// Proportional landing gain once the stream ends (1/s).
-        public static let kPLand: Float = 90.0
+        public static let kPLand: Float = 60.0
         /// Smoothstep blend duration into landing gain once streaming ends (s).
-        public static let landRamp: Float = 0.02
+        public static let landRamp: Float = 0.03
         /// Velocity-to-acceleration feedback gain (1/s).
-        public static let kV: Float = 25.0
+        public static let kV: Float = 40.0
         /// Acceleration limits (pt/s^2): upward pickup and downward braking.
-        public static let aUp: Float = 6000.0
-        public static let aBrake: Float = 8000.0
+        public static let aUp: Float = 5200.0
+        public static let aBrake: Float = 7200.0
         /// Jerk limits (pt/s^3): C^2 smooth pickup and responsive braking.
-        public static let jUp: Float = 300_000.0
-        public static let jBrake: Float = 400_000.0
+        public static let jUp: Float = 180_000.0
+        public static let jBrake: Float = 320_000.0
         /// Streaming velocity ceiling (pt/s; covers ~450 tok/s without saturation).
         public static let vMax: Float = 960.0
         /// Seconds without a new word that make the next one a restart rather than a steady creep.
         public static let restartAfter: Float = 0.4
         /// Legacy alias kept for internal restart bookkeeping.
         public static let restartDecay: Float = 0.25
+
+        /// Smoothly hand acceleration back to the configured cap after mount.
+        public static func mountBoost(_ height: Float, _ boost: Float) -> Float {
+            let u = Swift.min(1, Swift.max(0, (height - 24) / 24))
+            return boost * (1 - u * u * (3 - 2 * u))
+        }
+
         /// Legacy aliases kept for compatibility.
         public static let trail: Float = 5.2
         public static let min: Float = 10.0
@@ -127,23 +136,23 @@ public struct GrowTrack: Sendable, Equatable {
         /// Climbing on the arrival rate: from a row's first streaming frame until it rests off the
         /// stream. `ended` counts the seconds since the stream stopped feeding it, and `restart`
         /// says this climb is the first word after a pause (see `Growth.Pace.restartAfter`).
-        case climbing(ended: Float, restart: Float)
+        case climbing(ended: Float, restart: Float, active: Float, superseded: Bool)
     }
 
     enum Stage: Sendable, Equatable {
         case free
         case stopAt(Float)
+        case rideTo(Float)
 
         func aim(_ target: Float) -> Float {
             switch self {
             case .free: return target
-            case .stopAt(let at): return at
+            case .stopAt(let at), .rideTo(let at): return at
             }
         }
 
         var isSet: Bool {
-            if case .stopAt = self { return true }
-            return false
+            self != .free
         }
     }
 
@@ -178,6 +187,25 @@ public struct GrowTrack: Sendable, Equatable {
     var a: Float = 0
     /// Whether this track was moving on the previous frame (`El.onGrowthSettled` edge detection).
     public var wasMoving: Bool = false
+    /// Elapsed time at the target. Time spent actively climbing is excluded.
+    internal private(set) var restAge: Float = 0
+    /// Runtime clock of the most recent resting frame, for 0-Hz sleep.
+    public var restedAt: Double?
+    private var quietAge: Float = 0
+    private var preciseHeight: Double
+
+    /// Respect direct writes to h while retaining spring increments smaller
+    /// than the Float spacing between adjacent layout coordinates.
+    internal var exactH: Double {
+        Float(preciseHeight) == h ? preciseHeight : Double(h)
+    }
+
+    private mutating func setExactH(_ height: Double) {
+        preciseHeight = height
+        h = Float(height)
+    }
+
+    public func arrivalRates() -> (rawRate: Float, rate: Float) { (rawRate, rate) }
 
     public init(
         h: Float = 0,
@@ -190,6 +218,7 @@ public struct GrowTrack: Sendable, Equatable {
         duration: Float = 0
     ) {
         self.h = h
+        self.preciseHeight = Double(h)
         self.v = v
         self.target = target
         self.age = age
@@ -212,7 +241,7 @@ public struct GrowTrack: Sendable, Equatable {
     }
 
     public var moving: Bool {
-        !atRest(remaining: target - h) || mask > 0.01
+        !atRest(remaining: Float(Double(target) - exactH)) || mask > 0.01
     }
 
     func atRest(remaining: Float) -> Bool {
@@ -230,20 +259,23 @@ public struct GrowTrack: Sendable, Equatable {
     public mutating func retarget(_ newTarget: Float) {
         guard abs(newTarget - target) > 1e-4 else { return }
         let prevLift = currentLift()
-        // `age` here is how long a resting row has waited: a word after a real pause gets
-        // the higher floor; one in a steady slow stream keeps creeping.
         let wasMovingNow = moving
-        let restart = streaming && !wasMovingNow && age > Growth.Pace.restartAfter
+        let restart = streaming && !wasMovingNow && restAge > Growth.Pace.restartAfter
+        restAge = 0
+        restedAt = nil
         if !wasMovingNow {
             age = 0.0
         }
         if streaming {
             let dtH = Swift.max(0.0, newTarget - target)
             if dtH > 1e-4 {
+                let freshMount = h <= 1e-4 && rate <= 1e-4
                 rawRate += dtH / Growth.Pace.tauRate
+                if freshMount { rate = min(rawRate, 220) }
+                quietAge = 0
             }
-            if restart, case .climbing(let ended, _) = pace {
-                pace = .climbing(ended: ended, restart: Growth.Pace.restartDecay)
+            if restart, case .climbing(let ended, _, _, let waiting) = pace {
+                pace = .climbing(ended: ended, restart: Growth.Pace.restartDecay, active: 0, superseded: waiting)
             }
         }
         target = newTarget
@@ -253,7 +285,7 @@ public struct GrowTrack: Sendable, Equatable {
         if case .fold(let spring, let feather, let limit, _) = motion {
             let newShut = target < h
             if target < h && h > limit {
-                h = Swift.max(limit, target)
+                setExactH(Double(Swift.max(limit, target)))
             } else if target > h && target > limit {
                 stage = .stopAt(Swift.max(limit, h))
             }
@@ -282,9 +314,20 @@ public struct GrowTrack: Sendable, Equatable {
     public mutating func hideAbove(_ above: Float) -> Float {
         let pinned = currentLift() + h
         let cut = Swift.max(0.0, Swift.min(above, h - target))
-        h -= cut
+        setExactH(exactH - Double(cut))
         span = abs(target - h)
         lift = .riding(pinned: pinned)
+        return cut
+    }
+
+    /// Shorten a shutting fold when an inner fold has already hidden and
+    /// lifted its contents above a held header. The same lift applies once.
+    @discardableResult
+    public mutating func cutNestedAbove(_ points: Float) -> Float {
+        let cut = Swift.max(0, Swift.min(points, h - target))
+        setExactH(Swift.max(Double(target), exactH - Double(cut)))
+        span = abs(target - h)
+        lift = .none
         return cut
     }
 
@@ -292,22 +335,31 @@ public struct GrowTrack: Sendable, Equatable {
         rideUpWithin(rise, sweep: .infinity)
     }
 
-    /// `rideUp`, with the spring's travel capped at `sweep` points: the rest lands at once out
-    /// of view (`Stage.stopAt`), so opening a very tall fold at a pinned end never drags
-    /// thousands of points of it across the viewport (`ride_up_within`, upstream 0fe180b4b).
-    public mutating func rideUpWithin(_ rise: Float, sweep: Float) {
+    /// Animate the visible sweep and fill spare room below the fold before
+    /// starting to lift its contents. A fold reopened in flight has no spare.
+    public mutating func rideUpWithin(_ rise: Float, sweep: Float, spare: Float = 0) {
         let from = currentLift()
-        let curH = h
-        let full = Swift.max(0.0, rise)
-        let capped = full > Swift.max(0.0, sweep)
-        let travel = capped ? Swift.max(0.0, sweep) : full
-        let stageAt = Swift.min(target, curH + travel)
-        let d = stageAt - curH
+        let sweep = max(0, sweep)
+        let spare: Float = from > 1.0 / 64.0 || sweep <= 1.0 / 64.0 ? 0 : max(0, spare)
+        let travel = min(max(0, rise), spare + sweep)
+        let stageAt = min(target, h + travel)
+        let d = stageAt - h
         let end = target - stageAt
-        let b: Float = d > 1.0 / 64.0 ? (end - from) / d : 0.0
-        lift = .easing(a: d > 1.0 / 64.0 ? (from - b * curH) : end, b: b)
-        stage = .stopAt(stageAt)
+        let start = h + min(spare, max(0, d))
+        let distance = stageAt - start
+        let b: Float = distance > 1.0 / 64.0 ? (end - from) / distance : 0
+        lift = .easing(a: distance > 1.0 / 64.0 ? from - b * start : end, b: b)
+        stage = from <= 1.0 / 64.0 && sweep.isFinite ? .rideTo(stageAt) : .stopAt(stageAt)
         span = d
+    }
+
+    /// Whether the contents lift now or before the current glide lands.
+    public var hasLift: Bool {
+        switch lift {
+        case .none: false
+        case .riding(let pinned): pinned > min(h, target) + 1e-4
+        case .easing(let a, let b): max(a + b * h, a + b * stage.aim(target)) > 1e-4
+        }
     }
 
     public var isShuttingFold: Bool {
@@ -334,6 +386,18 @@ public struct GrowTrack: Sendable, Equatable {
         return false
     }
 
+    /// A finished stream accelerates its landing to reveal the waiting row below.
+    public var superseded: Bool {
+        if case .climbing(_, _, _, let waiting) = pace { return waiting }
+        return false
+    }
+
+    public mutating func setSuperseded(_ waiting: Bool) {
+        if case .climbing(let ended, let restart, let active, _) = pace {
+            pace = .climbing(ended: ended, restart: restart, active: active, superseded: !streaming && waiting)
+        }
+    }
+
     public mutating func forgetFolded() {
         lift = .none
         if case .fold(let spring, let feather, let limit, _) = motion {
@@ -357,8 +421,7 @@ public struct GrowTrack: Sendable, Equatable {
 
     /// Where the glide stops when it stops short of its target (`Stage::StopAt`, `stop_at`).
     public var stopAt: Float? {
-        if case .stopAt(let at) = stage { return at }
-        return nil
+        stage.isSet ? stage.aim(target) : nil
     }
 
     public func restarted(at newH: Float) -> GrowTrack {
@@ -376,8 +439,14 @@ public struct GrowTrack: Sendable, Equatable {
     public mutating func setKind(streaming: Bool, whole: Bool, glide: (FoldGlide, Float)?) {
         self.streaming = streaming
         self.whole = whole
-        if streaming && pace == .rest {
-            pace = .climbing(ended: 0.0, restart: 0.0)
+        if streaming {
+            if pace == .rest {
+                quietAge = 0
+                let restart: Float = h <= 1e-4 ? Growth.Pace.restartDecay : 0
+                pace = .climbing(ended: 0, restart: restart, active: 0, superseded: false)
+            } else {
+                setSuperseded(false)
+            }
         }
         let filteredGlide = streaming ? nil : glide
         let shut = isShut
@@ -394,57 +463,59 @@ public struct GrowTrack: Sendable, Equatable {
         step(by: Growth.substep, spring: baseSpring, edge: edge, carryingTail: carryingTail)
     }
 
-    internal mutating func step(by dt: Float, spring baseSpring: Spring, edge: StreamEdge, carryingTail: Bool) {
+    public mutating func step(
+        by dt: Float, spring baseSpring: Spring, edge: StreamEdge, carryingTail: Bool, superseded: Bool = false
+    ) {
+        guard dt.isFinite && dt > 0 else { return }
         let prevH = h
+        setSuperseded(superseded)
         let activeSpring = baseSpring.withDuration(
             Swift.max(baseSpring.duration, duration) * Swift.max(edge.duration, 0.05)
         )
         let aim = stage.aim(target)
-        let rem = aim - h
+        let h64 = exactH, aim64 = Double(aim), target64 = Double(target)
+        let rem64 = aim64 - h64
+        let rem = Float(rem64)
 
-        if stage.isSet && abs(rem) < 1.0 {
+        // The last visual step includes both the spring and the lift carried
+        // by it. A steep lift needs a proportionally finer landing threshold.
+        var stageThreshold: Float = abs(target - aim) <= 1e-4 ? Growth.settle : 1
+        if case .rideTo = stage, case .easing(_, let b) = lift {
+            let base: Float = abs(target - aim) <= 1e-4 ? Growth.settle : 0.5
+            stageThreshold = max(base / (1 + abs(b)), 1.0 / 128.0)
+        }
+        if stage.isSet && abs(rem) < stageThreshold {
             restore += currentLift()
             lift = .none
-            h = target
-            v = 0.0
-            a = 0.0
+            setExactH(target64)
+            v = 0
+            a = 0
+            restAge = 0
             stage = .free
-        } else if atRest(remaining: rem) {
-            h = target
-            v = 0.0
-            a = 0.0
-            // Time still passes while a paced row rests, so a word after a pause can tell the
-            // pause from a steady stream's next word; a retarget at rest clears it.
-            if isPaced { age += dt }
-        } else if case .climbing = pace, rem > 0.0 {
-            climb(dt: dt)
-        } else if case .climbing = pace, rem <= 0.0 {
-            // Window-wider rewrap shrank target below h: reset streaming acceleration and fall through.
-            a = 0.0
-            let (x, _) = activeSpring.sample(from: h, velocity: v, target: target, at: dt)
-            let lim = Growth.Caps.max * dt
-            let d = Swift.min(Swift.max(x - h, -lim), lim)
-            let landed = d <= rem
-            h = landed ? target : h + d
-            v = landed ? 0.0 : d / dt
-            age += dt
+        } else if !stage.isSet && atRest(remaining: rem) {
+            setExactH(target64)
+            v = 0
+            a = 0
+            decayRestStep(dt)
+        } else if case .climbing = pace, rem > 0 {
+            restAge = 0
+            climb(dt: dt, edge: edge, superseded: superseded)
+        } else if case .climbing = pace, rem <= 0 {
+            brakeRewrap(dt: dt, spring: activeSpring, height: h64, target: target64)
         } else if !streaming, case .fold(let own, _, _, _) = motion {
-            let (x, nextV) = own.sample(from: h, velocity: v, target: aim, at: dt)
-            let landed = (rem >= 0.0 && x >= aim) || (rem <= 0.0 && x <= aim)
-            h = landed ? aim : x
-            v = landed ? 0.0 : nextV
-            age += dt
+            var own = own
+            if case .rideTo = stage {
+                own = own.withDuration(max(own.duration, Growth.spring.duration * sqrtf(span / Growth.wholeReach)))
+            }
+            sampleDisplacement(dt: dt, spring: own, remaining: rem64, aim: aim64)
         } else if whole {
             let scaled = activeSpring.withDuration(
                 activeSpring.duration * Float.maximum(sqrtf(span / Growth.wholeReach), 1.0)
             )
-            let (x, nextV) = scaled.sample(from: h, velocity: v, target: target, at: dt)
-            let landed = (rem >= 0.0 && x >= target) || (rem <= 0.0 && x <= target)
-            h = landed ? target : x
-            v = landed ? 0.0 : nextV
-            age += dt
+            sampleDisplacement(dt: dt, spring: scaled, remaining: target64 - h64, aim: target64)
         } else {
-            let (x, _) = activeSpring.sample(from: h, velocity: v, target: target, at: dt)
+            let remaining = target64 - h64
+            let (offset, _) = activeSpring.sample(from: Float(-remaining), velocity: v, target: 0, at: dt)
             var cap = abs(rem) > Growth.Caps.longDistance ? Growth.Caps.maxLong : Growth.Caps.max
             if carryingTail {
                 cap = Swift.min(cap, Growth.Caps.carryingTail)
@@ -457,15 +528,12 @@ public struct GrowTrack: Sendable, Equatable {
             cap = Swift.max(cap, Swift.min(abs(v) - Growth.Caps.maxDecel * dt, braking))
             cap = Swift.min(cap, Growth.Caps.approach * abs(rem) + Growth.Caps.approachMin)
 
-            var d = x - h
-            let lim = cap * dt
-            d = Swift.min(Swift.max(d, -lim), lim)
-            let landed = (rem >= 0.0 && d >= rem) || (rem <= 0.0 && d <= rem)
-            if landed {
-                d = rem
-            }
-            h += d
-            v = landed ? 0.0 : (d / dt)
+            let lim = Double(cap * dt)
+            let d = min(max(target64 + Double(offset) - h64, -lim), lim)
+            let landed = (remaining >= 0 && d >= remaining) || (remaining <= 0 && d <= remaining)
+            restAge = 0
+            setExactH(landed ? target64 : h64 + d)
+            v = landed ? 0 : Float(d / Double(dt))
             age += dt
         }
 
@@ -504,7 +572,8 @@ public struct GrowTrack: Sendable, Equatable {
                 mask = linearEdge ? aimMask : Swift.min(mask + Growth.Caps.maskGrow * dt, aimMask)
             }
         } else {
-            mask = Swift.max(mask - edge.shrink * dt, aimMask)
+            let shrink = streaming && left > 0.5 ? edge.shrink * 0.4 : edge.shrink
+            mask = Swift.max(mask - shrink * dt, aimMask)
         }
 
         if case .climbing = pace {} else {
@@ -512,69 +581,162 @@ public struct GrowTrack: Sendable, Equatable {
             rate += (rawRate - rate) * (1.0 - expf(-dt / Growth.Pace.tauSmooth))
         }
         if !moving {
-            if !stage.isSet {
-                h = target
-                v = 0.0
-                a = 0.0
+            if stage.isSet {
+                restore += currentLift()
+                lift = .none
+                stage = .free
             }
+            setExactH(target64)
+            v = 0
+            a = 0
             if !isShut { lift = .none }
             if !streaming {
                 pace = .rest
                 rate = 0.0
-                rawRate = 0.0
-                a = 0.0
+                rawRate = 0
+                a = 0
+                restAge = 0
+                quietAge = 0
+                restedAt = nil
             }
         }
     }
 
+    private mutating func sampleDisplacement(dt: Float, spring: Spring, remaining: Double, aim: Double) {
+        let (offset, nextV) = spring.sample(from: Float(-remaining), velocity: v, target: 0, at: dt)
+        let next = aim + Double(offset)
+        let landed = (remaining >= 0 && next >= aim) || (remaining <= 0 && next <= aim)
+        restAge = 0
+        setExactH(landed ? aim : next)
+        v = landed ? 0 : nextV
+        age += dt
+    }
+
+    private mutating func decayRestStep(_ dt: Float) {
+        guard case .climbing(_, _, let active, _) = pace else { return }
+        restAge += dt
+        quietAge = min(10, quietAge + dt)
+        rawRate *= expf(-dt / Growth.Pace.tauRate)
+        let bias = 1 - expf(-(active + 0.14) / Growth.Pace.tauRate)
+        let unbiased = rawRate / max(0.24, bias)
+        rate += (unbiased - rate) * (1 - expf(-dt / Growth.Pace.tauSmooth))
+    }
+
+    /// Apply the same fixed-rate decay after a sleeping window wakes. Bound
+    /// the work for long suspensions to four seconds and one final sample.
+    public mutating func advanceRest(_ idleSeconds: Float) {
+        guard isPaced, !moving, idleSeconds.isFinite, idleSeconds > 0 else { return }
+        let stepped = min(idleSeconds, 4)
+        let whole = Int(floorf(stepped / Growth.substep + 1e-4))
+        let remaining = stepped - Float(whole) * Growth.substep
+        for _ in 0..<whole { decayRestStep(Growth.substep) }
+        if remaining > 1e-6 { decayRestStep(remaining) }
+        if idleSeconds > 4 { decayRestStep(idleSeconds - 4) }
+    }
+
+    /// Ease the existing acceleration back toward zero as a wider viewport
+    /// lowers the target, avoiding a visible velocity corner during rewrap.
+    private mutating func brakeRewrap(dt: Float, spring: Spring, height: Double, target: Double) {
+        restAge = 0
+        let remaining = target - height
+        let (offset, _) = spring.sample(from: Float(-remaining), velocity: v, target: 0, at: dt)
+        let limit = Double(Growth.Caps.max * dt)
+        let delta = min(max(target + Double(offset) - height, -limit), limit)
+        let landed = delta <= remaining
+        setExactH(landed ? target : height + delta)
+        v = landed ? 0 : Float(delta / Double(dt))
+        let brake = Growth.Pace.jBrake * dt
+        a = landed ? 0 : a + min(brake, max(-a, -brake))
+        age += dt
+    }
+
     /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`, `climb`).
-    private mutating func climb(dt: Float) {
-        guard case .climbing(var ended, var restart) = pace else { return }
+    private mutating func climb(dt: Float, edge: StreamEdge, superseded: Bool) {
+        guard case .climbing(let oldEnded, let restart, let oldActive, _) = pace else { return }
         typealias P = Growth.Pace
-        // 1. 2-pole arrival rate filter (unit DC gain, 0 pt/s step on retarget).
+        // Correct the startup bias in the two-pole arrival-rate estimate.
+        let active = streaming ? min(oldActive + dt, 10) : oldActive
+        if streaming { quietAge = min(quietAge + dt, 10) }
+        let bias = 1 - expf(-(active + 0.14) / P.tauRate)
         rawRate *= expf(-dt / P.tauRate)
-        rate += (rawRate - rate) * (1.0 - expf(-dt / P.tauSmooth))
-        // 2. C^1 smoothstep landing blend once streaming finishes.
-        ended = streaming ? 0.0 : (ended + dt)
-        let boost = Swift.min(Swift.max(restart / P.restartDecay, 0.0), 1.0)
-        restart = Swift.max(restart - dt, 0.0)
-        pace = .climbing(ended: ended, restart: restart)
-        let u = Swift.min(Swift.max(ended / P.landRamp, 0.0), 1.0)
-        let lambda = u * u * (3.0 - 2.0 * u)
-        // 3. Global jerk-limited stopping envelope s_env(v) & inverse v_stop(d).
-        let beta = (P.aBrake * P.aBrake) / P.jBrake
-        let rc = Swift.min(rate, P.vMax)
-        let sEnv = (rc * rc) / (2.0 * P.aBrake) + (rc * P.aBrake) / (2.0 * P.jBrake)
-        // 4. Rate-adaptive cushion C_eff(r, lambda); C_0(0) = 0 on pauses & 1-line replies.
-        let c0 = Swift.min(P.cBase * (rc / (rc + P.r0)) + P.kEnv * sEnv, P.cCap)
-        let cEff = c0 * (1.0 - lambda)
-        let vFF = rc * (1.0 - lambda)
-        // 5. Lookahead zero-overshoot velocity reference.
-        let hZ: Float
-        if a > 0.0 {
-            let t0 = a / P.jBrake
-            hZ = h + v * t0 + (a * a * a) / (6.0 * P.jBrake * P.jBrake)
+        let unbiased = rawRate / max(bias, 0.24)
+        rate += (unbiased - rate) * (1 - expf(-dt / P.tauSmooth))
+        let ended = streaming ? 0 : oldEnded + dt
+        let boost = min(1, max(0, restart / P.restartDecay))
+        let waiting = !streaming && superseded
+        pace = .climbing(ended: ended, restart: max(restart - dt, 0), active: active, superseded: waiting)
+
+        // Ease from reading speed into landing speed. A mounted successor
+        // waits behind this row only while a significant part is still hidden.
+        let ramp: Float = waiting ? 0.016 : P.landRamp
+        let u = min(1, max(0, ended / ramp))
+        let blend = u * u * (3 - 2 * u)
+        let fullLine = !edge.lineLag && edge.clip && edge.maskMax > 0
+        let trail = edge.trail > 0 ? edge.trail : (fullLine ? min(24, max(7.5, edge.maskMax * 0.75)) : 0)
+        let accel = edge.accel > 0 ? edge.accel : (fullLine ? 1100 : 0)
+        let mount = P.mountBoost(h, boost)
+        let limited = !waiting && accel > 0
+        let aUp = limited ? accel + max(3200 - accel, 0) * mount : P.aUp
+        let aBrake = limited ? max(aUp * 1.6, 2200) : P.aBrake
+        let jUp = limited ? min(aUp * 24, P.jUp) : P.jUp
+        let jBrake = limited ? min(aBrake * 36, P.jBrake) : P.jBrake
+        let aStop = aBrake * 0.72
+        let beta = (aStop * aStop) / jBrake
+
+        // Reserve enough distance for jerk-limited braking. A short reply
+        // still reveals its first line before holding back a trailing cushion.
+        let rc = min(rate, P.vMax)
+        let envelope = (rc * rc) / (2 * aStop) + (rc * aStop) / (2 * jBrake)
+        let base = trail > 0 ? trail : P.cBase
+        let cap = max(P.cCap, base * 1.6)
+        // With a default edge, let slow streams creep between arrivals.
+        // Ease into the short-reply landing law after 305 ms without growth.
+        let pause = min(1, max(0, (quietAge - 0.305) / 0.04))
+        let useShort: Float = trail > 0 ? 1 : pause
+        let shortCap = max(target - 16, target * 0.25)
+        let rawCushion = min(base * (rc / (rc + P.r0)) + P.kEnv * envelope, cap)
+        let c0 = rawCushion + (min(rawCushion, shortCap) - rawCushion) * useShort
+        let cushion = c0 * (1 - blend)
+        let feed = rc * (1 - blend)
+        let brakingHeight: Float
+        if a > 0 {
+            let t0 = a / jBrake
+            brakingHeight = h + v * t0 + (a * a * a) / (6 * jBrake * jBrake)
         } else {
-            hZ = h
+            brakingHeight = h
         }
-        let rem = Swift.max(0.0, target - h)
-        let dStop = Swift.max(0.0, target - hZ)
-        let vStop = (sqrtf(beta * beta + 8.0 * P.aBrake * dStop) - beta) * 0.5
-        let kFloor = 2.0 + (P.kPStream - 2.0) * boost
-        let kStream = Swift.min(Swift.max(rc / 3.0, kFloor), P.kPStream)
-        let vTrack: Float
-        if rem >= cEff {
-            let kP = kStream + (P.kPLand - kStream) * lambda
-            vTrack = vFF + kP * (rem - cEff)
+        let left = Float(max(Double(target) - exactH, 0))
+        let distance = max(target - brakingHeight, 0)
+        let parabola = (sqrtf(beta * beta + 8 * aStop * distance) - beta) * 0.5
+        let approach: Float = waiting ? 20 : (accel > 0 ? 13.5 : 16 + 24 * blend)
+        let stop = distance < 2 * aStop / (approach * approach)
+            ? min(parabola, approach * distance + 0.5) : parabola
+
+        // Both branches meet at the same speed at left == cushion, avoiding
+        // chatter as a steady stream traverses the cushion boundary.
+        let shortPull = (1 - min(1, max(0, (target - 22) / 18))) * useShort
+        let maxGain = trail > 0 ? P.kPTrail : P.kPStream
+        let gainFloor = 2 + (maxGain - 2) * max(boost, shortPull)
+        let idlePull = (1 - min(1, max(0, rc / 18))) * useShort
+        let shortGain: Float = trail > 0 ? 3 : 14
+        let creep = (1.45 + (maxGain - 1.45) * boost) + 4.2 * idlePull * idlePull + shortGain * shortPull
+        let gain = min(maxGain, max(gainFloor, rc / 5))
+        let boundary = max(feed, creep * cushion)
+        let whileReading = left >= cushion
+            ? boundary + gain * (left - cushion)
+            : (cushion > 1e-5 ? boundary * (left / cushion) : 0)
+        let landing: Float
+        if waiting {
+            landing = max(26 * left, max(rc, v))
+        } else if accel > 0 {
+            landing = min(15 * left, max(max(rc, v), 9.5 * left))
         } else {
-            let creep = Swift.min(Swift.max(vFF / Swift.max(cEff, 1e-3), kFloor), Swift.max(kFloor, 3.6))
-            let kP = creep + (P.kPLand - creep) * lambda
-            vTrack = kP * rem
+            landing = P.kPLand * left
         }
-        let vRef = Swift.min(Swift.min(vTrack, vStop), P.vMax)
-        // 6. Jerk-limited C^2 integration (no post-integration velocity corners).
-        let aCmd = Swift.min(Swift.max(P.kV * (vRef - v), -P.aBrake), P.aUp)
-        a += Swift.min(Swift.max(aCmd - a, -P.jBrake * dt), P.jUp * dt)
+        let desired = whileReading * (1 - blend) + landing * blend
+        let reference = min(min(desired, stop), P.vMax)
+        let command = min(aUp, max(-aBrake, P.kV * (reference - v)))
+        a += min(jUp * dt, max(-jBrake * dt, command - a))
         let vNext = v + a * dt
         if vNext <= 0.0 {
             v = 0.0
@@ -582,13 +744,13 @@ public struct GrowTrack: Sendable, Equatable {
         } else {
             v = vNext
         }
-        let nextH = h + v * dt
-        if nextH >= target {
-            h = target
-            v = 0.0
-            a = 0.0
+        let nextH = exactH + Double(v) * Double(dt)
+        if nextH >= Double(target) {
+            setExactH(Double(target))
+            v = 0
+            a = 0
         } else {
-            h = nextH
+            setExactH(nextH)
         }
         age += dt
     }

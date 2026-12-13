@@ -115,8 +115,13 @@ public enum RetainedKeptDraw: Sendable, Equatable {
 }
 
 /// Pure retained-damage eligibility and culling helpers (`damaged.rs`, `#2264`, `#2687`).
-public enum RetainedDamagePolicy {
-    public static let maxRects: Int = 4
+public enum RetainedDamagePolicy: Sendable, Equatable {
+    case standard
+    case appleTbdr
+    case mobileTbdr
+    case lowFillRateUma
+
+    public static let maxRects: Int = FrameDamage.maxRects
 
     /// Translucent clear colors (`alpha != 1.0`) cannot use a blending clear quad over a retained
     /// frame (`#2264`).
@@ -143,10 +148,15 @@ public enum RetainedDamagePolicy {
         guard x0.isFinite, y0.isFinite, x1.isFinite, y1.isFinite, x1 > x0, y1 > y0 else {
             return .zero
         }
-        let ix0 = max(Int32(0), min(width, Int32(floor(x0))))
-        let iy0 = max(Int32(0), min(height, Int32(floor(y0))))
-        let ix1 = max(ix0, min(width, Int32(ceil(x1))))
-        let iy1 = max(iy0, min(height, Int32(ceil(y1))))
+        func pixel(_ v: Float, _ limit: Int32) -> Int32 {
+            if v <= 0 || limit <= 0 { return 0 }
+            if v >= Float(limit) { return limit }
+            return Int32(v)
+        }
+        let ix0 = pixel(floorf(x0), width)
+        let iy0 = pixel(floorf(y0), height)
+        let ix1 = max(ix0, pixel(ceilf(x1), width))
+        let iy1 = max(iy0, pixel(ceilf(y1), height))
         return SIMD4(ix0, iy0, ix1, iy1)
     }
 
@@ -156,35 +166,18 @@ public enum RetainedDamagePolicy {
         width: Int32,
         height: Int32
     ) -> [SIMD4<Int32>] {
-        func isEmpty(_ b: SIMD4<Int32>) -> Bool { b.z <= b.x || b.w <= b.y }
-        func union(_ a: SIMD4<Int32>, _ b: SIMD4<Int32>) -> SIMD4<Int32> {
-            if isEmpty(a) { return b }
-            if isEmpty(b) { return a }
-            return SIMD4(min(a.x, b.x), min(a.y, b.y), max(a.z, b.z), max(a.w, b.w))
-        }
-        func near(_ a: SIMD4<Int32>, _ b: SIMD4<Int32>) -> Bool {
-            a.x <= b.z + 8 && b.x <= a.z + 8 && a.y <= b.w + 8 && b.y <= a.w + 8
-        }
-        var rects: [SIMD4<Int32>] = []
+        guard width > 0, height > 0 else { return [] }
+        var rects: [SIMD4<UInt32>] = []
         for q in instances {
             let raw = pixelBounds(of: q, width: width, height: height)
-            if isEmpty(raw) { continue }
-            var b = SIMD4(
-                max(Int32(0), raw.x - 2),
-                max(Int32(0), raw.y - 2),
-                min(width, raw.z + 2),
-                min(height, raw.w + 2)
+            guard raw.z > raw.x, raw.w > raw.y else { continue }
+            let r = SIMD4<UInt32>(
+                UInt32(max(0, raw.x - 2)), UInt32(max(0, raw.y - 2)),
+                min(UInt32(width), UInt32(raw.z) + 2), min(UInt32(height), UInt32(raw.w) + 2)
             )
-            while let idx = rects.firstIndex(where: { near($0, b) }) {
-                b = union(b, rects.remove(at: idx))
-            }
-            rects.append(b)
+            FrameDamage.insertMerged(r, into: &rects, margin: 8)
+            FrameDamage.limitRects(&rects, margin: 8)
         }
-        while rects.count > maxRects {
-            let a = rects.removeLast()
-            let b = rects.removeLast()
-            rects.append(union(a, b))
-        }
-        return rects
+        return rects.map { SIMD4<Int32>(clamping: $0) }
     }
 }

@@ -140,7 +140,9 @@ struct HeadlessGestureParityTests {
             backdropRGBA: Array(repeating: 0, count: 80 * 40 * 4), width: 80, height: 40
         )
         #expect(left.wheels.isEmpty && left.rotations.isEmpty)
-        #expect(right.wheels == [WheelEvent(dy: -2, precise: false, phase: .began, x: 18, y: 23)])
+        // With no explicit hardware timestamp, the first frame at or after 0.02 s stamps the event.
+        let dispatchTime = 2.0 / args.fps
+        #expect(right.wheels == [WheelEvent(dy: -2, precise: false, phase: .began, x: 18, y: 23, time: dispatchTime)])
         #expect(right.rotations == [RotateEvent(degrees: -14, x: 18, y: 23, phase: .ended)])
     }
 }

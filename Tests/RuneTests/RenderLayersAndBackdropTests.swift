@@ -108,6 +108,32 @@ struct RenderLayersAndBackdropTests {
 
     // MARK: - render/layers/plan_frame_tests.rs (7 tests)
 
+    @Test func integratedSparesRespectCountByteAndWarmLimits() throws {
+        let renderer = try Self.makeRenderer()
+        let pool = renderer.layersPool
+        pool.sparePolicy = .integratedGpu
+        func recycle(_ side: Int) throws {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: pool.layerFormat, width: side, height: side, mipmapped: false)
+            descriptor.usage = [.shaderRead, .renderTarget]
+            descriptor.storageMode = .private
+            let texture = try #require(renderer.device.makeTexture(descriptor: descriptor))
+            pool.recycleTarget(texture)
+        }
+        for _ in 0..<8 { try recycle(64) }
+        #expect(pool.spareCount == 6)
+        for _ in 0..<15 { pool.advanceLayerAge() }
+        #expect(pool.spareCount == 6)
+        pool.advanceLayerAge()
+        #expect(pool.spareCount == 4)
+        try recycle(1024)
+        #expect(pool.spareCount == 4)
+        try recycle(64)
+        #expect(pool.trimSpareToWarm())
+        #expect(pool.spareCount == 4)
+        #expect(!pool.trimSpareToWarm())
+    }
+
     @Test("a_layerless_frame_plans_nothing")
     func aLayerlessFramePlansNothing() throws {
         let renderer = try Self.makeRenderer()
@@ -143,7 +169,7 @@ struct RenderLayersAndBackdropTests {
             _ = try renderer.renderOffscreen(
                 RenderFrame(width: 256, height: 256, glyphs: emptyAtlas, instances: oneLayer)
             )
-            #expect(renderer.layersPool.spareCount == 1023)
+            #expect(renderer.layersPool.spareCount == renderer.layersPool.sparePolicy.maxTargets)
             #expect(renderer.layersPool.planner.parked.visits == visits)
             #expect(Self.isWarmSized(renderer))
         }
@@ -223,7 +249,7 @@ struct RenderLayersAndBackdropTests {
             _ = try renderer.renderOffscreen(
                 RenderFrame(width: 256, height: 256, glyphs: emptyAtlas, instances: [])
             )
-            #expect(renderer.layersPool.spareCount == 1024)
+            #expect(renderer.layersPool.spareCount == renderer.layersPool.sparePolicy.maxTargets)
             #expect(renderer.layersPool.planner.capacities() == warm)
             _ = try renderer.renderOffscreen(
                 RenderFrame(width: 256, height: 256, glyphs: emptyAtlas, instances: menu)

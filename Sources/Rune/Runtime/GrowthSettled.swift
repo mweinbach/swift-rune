@@ -91,8 +91,8 @@ extension Runtime {
             guard let idx = nodeByPath[path], flatNodes.indices.contains(idx),
                   let handler = flatNodes[idx].el.onGrowthSettledHandler else { continue }
             _ = asInputObserver {
-                var tx = makeTx(at: now)
-                handler(&state, &tx)
+                var tx = makeTx(at: now, source: idx)
+                invokeInputHandler(&tx, handler)
                 applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: CommitWhy.dirty)
                 return true
             }

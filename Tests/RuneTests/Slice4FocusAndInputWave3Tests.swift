@@ -443,7 +443,10 @@ struct Slice4FocusAndInputWave3Tests {
         #expect(rt.state.pane == 1)
         pressKey(rt, .tab, at: 0.04)
         pressKey(rt, .arrowDown, at: 0.05)
-        #expect(rt.state.seen == [nil, nil, "switch", "#2"])
+        // focus_routing_tests.rs identifies the unkeyed destination by
+        // its sibling index, independent of the root's flat node index.
+        #expect(rt.state.seen == [nil, nil, "switch", "#1"])
+        #expect(rt.focusedPath?.split(separator: "/").last == "1")
 
         // Default focus ring appears on keyboard focus only and skips noFocusRing / textInput / menu item (`focus.rs:1136`).
         let ringRt = Runtime(state: TextEdit(""), viewport: Vec2(200, 300), pixelScale: 1.0) { (_: TextEdit, _: inout Cx<TextEdit>) -> El<TextEdit> in
@@ -790,7 +793,7 @@ struct Slice4FocusAndInputWave3Tests {
                         el().key("go").size(40, 30).focusable().role(.button)
                             .onClick { st, _ in st.modal = true }
                             .onPhysicalInput { st, e, _ in
-                                if case .key(_, _, _, true) = e { st.goRepeats += 1 }
+                                if case .key(_, _, _, true, _, _) = e { st.goRepeats += 1 }
                                 return false
                             }
                     )
@@ -801,7 +804,7 @@ struct Slice4FocusAndInputWave3Tests {
                             .child(
                                 el().key("sink").size(40, 30).focusable()
                                     .onPhysicalInput { st, e, _ in
-                                        if case .key(_, _, true, _) = e { st.sink += 1 }
+                                        if case .key(_, _, true, _, _, _) = e { st.sink += 1 }
                                         return true
                                     }
                             )

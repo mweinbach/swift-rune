@@ -1,0 +1,109 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune Markdown math</title>
+<style>* { margin:0 } #host { width:640px; height:760px } canvas { width:100%; height:100% }</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Loading the Swift math reactor…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+
+const result = document.getElementById('result');
+const check = (condition, message) => { if (!condition) throw Error(message); };
+const decoder = new TextDecoder();
+const assets = [], pending = new Map(), rendered = [], diagnostics = [], requests = [], events = [];
+let app, error, workers = 0, frames = 0, framesBeforeFirstAnswer = 0, broken = false, disposed = false;
+window.addEventListener('error', event => { error = event.error || Error(event.message); });
+window.addEventListener('unhandledrejection', event => { error = event.reason; });
+try {
+    globalThis.RUNE_CPU_FIRST = 'only';
+    const stdout = ConsoleStdout.lineBuffered(line => diagnostics.push(line));
+    const wasi = new WASI(['rune-kit-markdown-math'], [], [new OpenFile(new File([])), stdout, stdout]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/math.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory:null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    check(api.rune_web_math_enable && api.rune_web_math_next && api.rune_web_math_event, 'Missing math service');
+    const canvas = document.querySelector('canvas');
+    const exports = {
+        ...api,
+        rune_web_math_next() {
+            const size = api.rune_web_math_next();
+            if (size >= 24) {
+                const start = api.rune_web_buffer(0) >>> 0;
+                const command = new DataView(api.memory.buffer, start, size);
+                const kind = command.getUint32(0, true);
+                requests.push([kind, command.getUint32(20, true), Math.floor(performance.now())]);
+                if (kind === 1) workers++;
+                if (kind === 5) {
+                    assets.push(decoder.decode(new Uint8Array(api.memory.buffer, start + 24, size - 24)));
+                }
+                if (kind === 3) {
+                    const token = command.getBigUint64(12, true);
+                    pending.set(token, decoder.decode(new Uint8Array(api.memory.buffer, start + 24, size - 24)));
+                }
+            }
+            return size;
+        },
+        rune_web_math_event(code, token, size) {
+            events.push([code, size, Math.floor(performance.now())]);
+            if (code === 6) {
+                const source = pending.get(token);
+                check(source, 'Unexpected result token');
+                pending.delete(token);
+                if (source.includes('notacommand')) {
+                    broken = true;
+                } else {
+                    check(size > 20, 'No display list for ' + source);
+                    const start = api.rune_web_buffer(0) >>> 0;
+                    check(decoder.decode(new Uint8Array(api.memory.buffer, start, 4)) === 'RM01', 'Bad display list');
+                    if (rendered.length === 0) framesBeforeFirstAnswer = frames;
+                    rendered.push(source);
+                }
+            } else if ([2, 3, 4, 5].includes(code)) {
+                throw Error('Worker failure ' + code);
+            }
+            return api.rune_web_math_event(code, token, size);
+        },
+        rune_web_cpu_frame(...args) {
+            const size = api.rune_web_cpu_frame(...args);
+            if (size > 0) frames++;
+            return size;
+        },
+        rune_web_frame(...args) {
+            const size = api.rune_web_frame(...args);
+            if (size > 0) frames++;
+            return size;
+        },
+        rune_web_math_dispose() {
+            disposed = true;
+            api.rune_web_math_dispose();
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports}, {backend:'cpu'});
+    await app.ready;
+    for (let i = 0; i < 600; i++) {
+        if (error) throw error;
+        if (rendered.length >= 8 && broken && !pending.size && frames > framesBeforeFirstAnswer) break;
+        result.textContent = JSON.stringify({workers, frames, count:rendered.length, pending:[...pending.values()], broken});
+        await new Promise(requestAnimationFrame);
+    }
+    check(assets.join() === 'math/ratex-math.wasm.deflate,math/katex-fonts.pack.deflate', 'Expected one lazy math bundle');
+    check(events.filter(([code, size]) => (code === 8 || code === 9) && size > 0).length === 2,
+        'Both bounded asset downloads should reach Swift');
+    check(workers === 1, 'The entire document must share one worker');
+    check(broken, 'The malformed TeX sample was never returned');
+    check(rendered.some(source => source.includes('\\int')), 'Missing display integral');
+    check(rendered.some(source => source.includes('\\textstyle') && source.includes('pi')), 'Missing inline math');
+    check(!pending.size && frames > framesBeforeFirstAnswer && framesBeforeFirstAnswer > 0,
+        'Rendering failed to wake and repaint the first frame');
+    app.dispose();
+    app = null;
+    check(disposed, 'Browser did not release its worker');
+    result.textContent = 'PASS ' + JSON.stringify({workers, frames, replies:rendered.length});
+} catch (reason) {
+    result.textContent = 'FAIL ' + (reason.stack || reason) + '\n' + diagnostics.slice(-10).join('\n') + '\n' + JSON.stringify({rendered,requests,events,pending:[...pending.values()],workers,frames});
+} finally {
+    app?.dispose();
+}
+</script>

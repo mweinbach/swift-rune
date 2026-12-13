@@ -10,6 +10,8 @@ public struct Language: Sendable, Equatable, Hashable {
 
     /// Plain text without a lexer (produces no tokens).
     public static let plain = Language(rawValue: 0)
+    /// A universal lexer for code whose language has no dedicated grammar.
+    public static let auto = Language(rawValue: 255)
     public static let angularHTML = Language(rawValue: 1)
     public static let asm = Language(rawValue: 2)
     public static let astro = Language(rawValue: 3)
@@ -94,9 +96,21 @@ public struct Language: Sendable, Equatable, Hashable {
 
     /// Canonical name for this language.
     public var name: String {
+        if self == .auto { return "auto" }
         let index = Int(rawValue)
         guard index < Self.names.count else { return "plain" }
         return Self.names[index]
+    }
+
+    /// Resolve a fenced-code tag. Explicit plain-text formats stay uncolored.
+    /// Dedicated lexer names and aliases take precedence over the fallback.
+    public static func fromNameOrAuto(_ name: String) -> Language {
+        let trimmed = name.utf8.drop(while: { $0.autoWhitespace })
+        guard let last = trimmed.lastIndex(where: { !$0.autoWhitespace }) else { return .plain }
+        let value = String(decoding: trimmed[...last], as: UTF8.self)
+        if let known = fromName(value) { return known }
+        guard value.utf8.allSatisfy({ $0 < 128 }) else { return .auto }
+        return AutoLexicon.plainTags.contains(value.lowercased()) ? .plain : .auto
     }
 
     /// Looks up a language by canonical name or alias, ignoring ASCII case.

@@ -9,7 +9,7 @@ import AppKit
 /// Physical parentage remains available for geometry and labelled-by references. During
 /// projection a presentational container passes its descendants to the semantic parent,
 /// while skipping a hidden container discards its entire subtree.
-private struct AccessibilityTreeEdges {
+internal struct AccessibilityTreeEdges {
     enum Projection {
         case node(ElementRole)
         case descendants(scrolls: Bool)
@@ -54,6 +54,22 @@ private struct AccessibilityTreeEdges {
         }
     }
 
+    var estimatedBytes: Int {
+        PaintKeep.bytes(roots) + PaintKeep.bytes(childOffsets) + PaintKeep.bytes(childSlots)
+    }
+
+    mutating func rest(valid: Bool) {
+        if valid {
+            PaintKeep.shrinkArray(&roots, maxCapacity: 64)
+            PaintKeep.shrinkArray(&childOffsets, maxCapacity: 64)
+            PaintKeep.shrinkArray(&childSlots, maxCapacity: 64)
+        } else {
+            roots = []
+            childOffsets = []
+            childSlots = []
+        }
+    }
+
     @inline(__always)
     func children(of index: Int) -> ArraySlice<Int> {
         childSlots[childOffsets[index]..<childOffsets[index + 1]]
@@ -93,14 +109,43 @@ private struct AccessibilityTreeEdges {
     }
 }
 
-// The arrays are allocated on the first accessibility read. A mutation of the authored
-// tree invalidates every entry except descendants certified by the last applied memo pass.
+/// Counts actual work rather than elapsed time when testing incremental projections.
+struct AccessibilityProjectionStats {
+    var nodesBuilt = 0
+    var nodesReused = 0
+    var subtreesReused = 0
+    var fingerprintsReused = 0
+}
+
+// Allocate arrays on the first accessibility read. Across commits only move
+// complete spans with unchanged authoring, topology and inherited state.
 final class AccessibilityProjectionCache {
+    var stats: AccessibilityProjectionStats { current.stats }
+    let frameIndex = AccessibilityFrameIndex()
     private var current = AccessibilityProjectionRead()
     fileprivate private(set) var generation: UInt64 = 0
 
+    private(set) var memory = RuntimeCacheGauge()
+    var estimatedBytes: Int { frameIndex.estimatedBytes + current.estimatedBytes }
+
+    func syncGauge() {
+        guard !current.inUse else { return }
+        memory.set(RuntimeCacheGauge.accessibility, estimatedBytes)
+    }
+
+    func rest() {
+        guard !current.inUse else { return }
+        current.rest()
+        frameIndex.rest()
+        syncGauge()
+    }
+
+    // A mirror's last stamp should never keep the old projection alive
+    // after deactivation or a synchronous editor-triggered replacement.
+    fileprivate final class ReadIdentity {}
+
     struct ReadStamp: Equatable {
-        fileprivate let storage: AccessibilityProjectionRead
+        fileprivate let storage: ReadIdentity
         fileprivate let snapshot: UInt64
 
         static func == (lhs: Self, rhs: Self) -> Bool {
@@ -110,7 +155,37 @@ final class AccessibilityProjectionCache {
 
     /// A mirror may reuse semantic work only if it observed the immediately preceding read.
     var completedRead: ReadStamp? {
-        current.inUse ? nil : ReadStamp(storage: current, snapshot: current.snapshot)
+        current.inUse ? nil : ReadStamp(storage: current.identity, snapshot: current.snapshot)
+    }
+
+    /// A focus-only publication must not mutate the projection cache. Another
+    /// reader may still use that snapshot or hold its child arrays.
+    func focusLeaf(at index: Int, path: TextUTF8Key) -> AccessibilityNode? {
+        guard !current.inUse, current.slots.indices.contains(index),
+              let template = current.slots[index].template, template.snapshot == current.snapshot,
+              template.node.children.isEmpty, template.node.isFocusable,
+              template.node.activeDescendant == nil, template.node.proxyFlags.isEmpty,
+              let source = template.node.runtimePath, TextUTF8Key.equalBytes(source, path.source)
+        else { return nil }
+        return template.node
+    }
+
+    /// The mounted template owns the semantic fields. Paint can update its
+    /// bounds or focus without invalidating its authoring. The diff compares
+    /// geometry and child order separately, and only the root uses the title.
+    func contentFingerprint(at index: Int, path: String, focused: Bool, build: () -> UInt64) -> UInt64 {
+        guard !current.inUse, current.slots.indices.contains(index),
+              let template = current.slots[index].template, template.snapshot == current.snapshot,
+              !template.dependsOnChildren, template.node.isFocused == focused,
+              let source = template.node.runtimePath, TextUTF8Key.equalBytes(source, path)
+        else { return build() }
+        if let saved = template.fingerprint, saved.focused == focused {
+            current.stats.fingerprintsReused += 1
+            return saved.value
+        }
+        let value = build()
+        template.fingerprint = (focused, value)
+        return value
     }
 
     fileprivate func beginRead() -> AccessibilityProjectionRead {
@@ -119,28 +194,69 @@ final class AccessibilityProjectionCache {
         return read
     }
 
-    func committed(reusing ranges: [(current: Range<Int>, previous: Range<Int>)]) {
+    fileprivate func finishRead(_ read: AccessibilityProjectionRead) {
+        read.inUse = false
+        guard current === read else { return }
+        read.finishRead()
+        syncGauge()
+    }
+
+    func committed<State>(from old: [Runtime<State>.FlatNode], to new: [Runtime<State>.FlatNode],
+                          byID: [NodeId: Int], reusing memo: [AccessibilitySubtreeReuse.Span]) {
         generation &+= 1
         if current.inUse {
             // A field getter may commit or query the runtime while a read is in progress.
             current = AccessibilityProjectionRead()
+        } else if !current.hasSnapshot(count: old.count) {
+            current.committed(reusing: [])
         } else {
-            current.committed(reusing: ranges)
+            current.committed(reusing: AccessibilitySubtreeReuse.ranges(from: old, to: new, byID: byID, memo: memo))
         }
+        syncGauge()
+    }
+}
+
+extension Runtime {
+    func trimAccessibilityStorage() {
+        accessibilityActivity.session?.tree.rest()
+        accessibilityProjectionCache?.rest()
     }
 }
 
 private final class AccessibilityProjectionRead {
+    lazy var identity = AccessibilityProjectionCache.ReadIdentity()
     var inUse = false
+    var stats = AccessibilityProjectionStats()
+
+    func hasSnapshot(count: Int) -> Bool {
+        pending == nil && !slots.isEmpty && slots.count == count && edgesValid
+    }
 
     fileprivate final class Template {
         var node: AccessibilityNode
         var snapshot: UInt64
         let controlName: String?
         let insideScroll: Bool
+        let dependsOnChildren: Bool
         var branch: Branch?
+        var fingerprint: (focused: Bool, value: UInt64)?
 
-        init(node: AccessibilityNode, controlName: String?, insideScroll: Bool, snapshot: UInt64) {
+        var estimatedBytes: Int {
+            // Children are values in a shared sibling array. Their own
+            // templates account for deeper arrays, so never recurse here.
+            typealias Fields = (AccessibilityNode, UInt64, String?, Bool, Bool, Branch?, (Bool, UInt64)?)
+            var bytes = MemoryLayout<Fields>.stride + PaintKeep.bytes(node.children)
+            bytes += PaintKeep.bytes(node.actions) + PaintKeep.bytes(node.customActions)
+            bytes += PaintKeep.bytes(node.extraActions)
+            if let branch { bytes += PaintKeep.bytes(branch.semanticOffsets) }
+            // Labels and values usually share the element's backing strings.
+            // The template holds their inline references, not a second copy.
+            return bytes
+        }
+
+        init(node: AccessibilityNode, controlName: String?, insideScroll: Bool,
+             dependsOnChildren: Bool, snapshot: UInt64) {
+            self.dependsOnChildren = dependsOnChildren
             self.node = node
             self.snapshot = snapshot
             self.controlName = controlName
@@ -197,25 +313,64 @@ private final class AccessibilityProjectionRead {
         var projection: AccessibilityTreeEdges.Projection?
         var inert = false
         var template: Template?
+        var textRuns: AccessibilityRunCache?
     }
 
     fileprivate var slots: [Slot] = []
     fileprivate var retainedRanges: [(current: Range<Int>, previous: Range<Int>)] = []
     fileprivate var snapshot: UInt64 = 0
+    fileprivate var relations: AccessibilityKeyIndex?
     private var edgesValid = false
     private var edges = AccessibilityTreeEdges(count: 0) { _ in nil }
     private var previousWebFocus: Bool?
     private var pending: [(current: Range<Int>, previous: Range<Int>)]?
 
+    // Recount retained payloads on structural changes only. A geometry-
+    // or focus-only pass can keep the entire semantic tree unchanged.
+    fileprivate var payloadsChanged = false
+    private var payloadBytes = 0
+
+    var estimatedBytes: Int {
+        var bytes = PaintKeep.bytes(mounts) + PaintKeep.bytes(slots) + edges.estimatedBytes
+        bytes += PaintKeep.bytes(retainedRanges) + payloadBytes + (relations?.estimatedBytes ?? 0)
+        if let pending { bytes += PaintKeep.bytes(pending) }
+        return bytes
+    }
+
+    func finishRead() {
+        guard payloadsChanged else { return }
+        var bytes = 0
+        for slot in slots {
+            bytes += slot.template?.estimatedBytes ?? 0
+            bytes += slot.textRuns?.estimatedBytes ?? 0
+        }
+        payloadBytes = bytes
+        payloadsChanged = false
+    }
+
+    func rest() {
+        if !edgesValid { mounts = [] }
+        else { PaintKeep.shrinkArray(&mounts, maxCapacity: 64) }
+        edges.rest(valid: edgesValid)
+        PaintKeep.shrinkArray(&slots, maxCapacity: 64)
+        PaintKeep.shrinkArray(&retainedRanges, maxCapacity: 16)
+        if pending != nil { PaintKeep.shrinkArray(&pending!, maxCapacity: 16) }
+    }
+
     func committed(reusing ranges: [(current: Range<Int>, previous: Range<Int>)]) {
         // Multiple commits may occur between accessibility reads, including memo settles.
-        if pending != nil || ranges.isEmpty { slots = [] }
+        if pending != nil || ranges.isEmpty {
+            slots = []
+            payloadBytes = 0
+        }
         pending = ranges
+        relations = nil
         edgesValid = false
     }
 
     fileprivate func prepare(count: Int, webFocus: Bool, mount: (Int) -> Mount) -> AccessibilityTreeEdges {
         if pending != nil || slots.count != count || previousWebFocus != webFocus {
+            payloadsChanged = true
             var next = [Slot](repeating: Slot(), count: count)
             retainedRanges = []
             if let pending, previousWebFocus == webFocus, !slots.isEmpty {
@@ -228,7 +383,12 @@ private final class AccessibilityProjectionRead {
             pending = nil
             previousWebFocus = webFocus
         }
-        if edgesValid { return edges }
+        if edgesValid {
+            // Focus, live text, scrolling or an independent adapter can read
+            // the same layout again, including trees without any memo spans.
+            retainedRanges = [(0..<count, 0..<count)]
+            return edges
+        }
         mounts.removeAll(keepingCapacity: true)
         mounts.reserveCapacity(count)
         for i in 0..<count { mounts.append(mount(i)) }
@@ -248,6 +408,15 @@ public extension AccessibilityTreeBuilder {
         securePaths: Set<String> = []
     ) -> AccessibilityNode {
         let edges = AccessibilityTreeEdges(count: elements.count) { elements[$0].parentIndex }
+        var keyIndex: AccessibilityKeyIndex?
+        func relations() -> AccessibilityKeyIndex {
+            if let keyIndex { return keyIndex }
+            let built = AccessibilityKeyIndex(count: elements.count, roots: edges.roots, children: edges.children) {
+                (elements[$0].parentIndex, elements[$0].key, elements[$0].path)
+            }
+            keyIndex = built
+            return built
+        }
         func isElementSecure(_ i: Int) -> Bool {
             let info = elements[i]
             return info.secure || securePaths.contains(info.path) || (info.a11yInput?.isInput == true && info.text == nil)
@@ -287,7 +456,7 @@ public extension AccessibilityTreeBuilder {
         }
         func projection(_ i: Int) -> AccessibilityTreeEdges.Projection {
             let info = elements[i]
-            if info.a11yHidden || info.exiting || info.opacity <= 0.01 || hasSecureAncestor(i) { return .hidden }
+            if info.a11yHidden || info.a11yInput?.hidden == true || info.exiting || info.opacity <= 0.01 || hasSecureAncestor(i) { return .hidden }
             if info.a11yInput?.modalMember == false && !info.modalAncestor { return .hidden }
             let input = info.a11yInput
             let takesFocus = info.focusable && !isElementHardDisabled(i)
@@ -295,7 +464,7 @@ public extension AccessibilityTreeBuilder {
                 (info.role != .presentation || input?.explicitFocus == true)
             let role = AccessibilityRoleRules.projectedRole(
                 info.role,
-                keyed: info.key != nil || info.testId != nil,
+                keyed: info.key != nil || info.testId != nil || (info.role == .group && input?.proxy?.viewport == true),
                 labelled: AccessibilityNameSource.nonblank(info.label) != nil,
                 pressable: input?.rolePressable == true,
                 takesFocus: takesFocus,
@@ -331,7 +500,7 @@ public extension AccessibilityTreeBuilder {
             var walk: Int? = j
             while let cur = walk, elements.indices.contains(cur) {
                 let info = elements[cur]
-                if info.a11yHidden || info.exiting || info.opacity <= 0.01 { return false }
+                if info.a11yHidden || info.a11yInput?.hidden == true || info.exiting || info.opacity <= 0.01 { return false }
                 if cur != j && isElementSecure(cur) { return false }
                 if info.a11yInput?.modalMember == false && !info.modalAncestor { return false }
                 walk = info.parentIndex
@@ -388,12 +557,12 @@ public extension AccessibilityTreeBuilder {
             }
             if enabled {
                 let delegated = hasDelegatedAncestor(idx) && AccessibilityRoleRules.compositeItem(resolvedRole)
-                if [.button, .checkbox, .switchControl, .radio, .tab, .menuItem, .menuItemCheckbox, .menuItemRadio].contains(info.role) ||
+                if Self.roleActivation(info.role, focusable: info.focusable) ||
                     input?.pressable == true || input?.isInput == true || delegated {
                     AccessibilityTreeBuilder.appendAction(.press, to: &actions)
                 }
                 if input?.hasSecondaryPress == true {
-                    extraActions.append("context-menu")
+                    AccessibilityTreeBuilder.appendAction(.showContextMenu, to: &actions)
                 }
                 if let custom = input?.customActions, !custom.isEmpty {
                     extraActions.append("custom-action")
@@ -438,22 +607,19 @@ public extension AccessibilityTreeBuilder {
             let projectedValue: String? = isSecure ? nil : info.text
             func relatedWords(_ key: String?) -> String? {
                 guard let key else { return nil }
-                return AccessibilityNameSource.relatedIndex(key, from: idx, parent: { elements[$0].parentIndex },
-                    children: { edges.children(of: $0) }, keyAt: { elements[$0].key }).flatMap(words)
+                return relations().resolve(key, from: idx, as: .label) { i in
+                    !AccessibilityTreeEdges.hasAncestorOrSelf(
+                        i, count: elements.count, parent: { elements[$0].parentIndex },
+                        matching: { elements[$0].exiting || elements[$0].a11yInput?.hidden == true })
+                }.flatMap(words)
             }
             func relatedTarget(_ key: String?) -> [String] {
-                guard !isSecure, let key, !key.isEmpty else { return [] }
-                guard let targetIdx = AccessibilityNameSource.relatedTargetIndex(
-                    key,
-                    from: idx,
-                    roots: edges.roots,
-                    parent: { elements[$0].parentIndex },
-                    children: { edges.children(of: $0) },
-                    keyAt: { elements[$0].key },
-                    isUsable: inTree
-                ) else { return [] }
-                return [elements[targetIdx].key ?? elements[targetIdx].path]
+                guard !isSecure, let key, !key.isEmpty,
+                      let target = relations().resolve(key, from: idx, as: .target, usable: inTree)
+                else { return [] }
+                return [relations().targetID(target)]
             }
+
             let givenName = AccessibilityNameSource.nonblank(info.label) ?? relatedWords(input?.labelledBy)
             let isFocusableNode = focusAllowed && info.focusable
             let controlName = AccessibilityRoleRules.controlName(
@@ -560,6 +726,10 @@ public extension AccessibilityTreeBuilder {
             projected.runtimePath = info.path
             projected.testId = info.testId
             projected.keepsControlContent = input?.keepsControlContent == true
+            if let proxy = input?.proxy {
+                projected.applyProxy(proxy, allowed: allowed, delegated: hasDelegatedAncestor(idx),
+                                     scrolls: input?.scrolls == true)
+            }
             return projected
         }
 
@@ -569,7 +739,7 @@ public extension AccessibilityTreeBuilder {
             let implicitWindow = edges.roots.count == 1 && edges.roots.first.map {
                 elements[$0].role == .group && elements[$0].path != root.runtimePath
             } == true
-            if !implicitWindow { return root }
+            if !implicitWindow { return root.resolvingProxies() }
         }
         return AccessibilityNode(
             id: "root",
@@ -578,7 +748,7 @@ public extension AccessibilityTreeBuilder {
             value: nil,
             frame: MotionRect.fromXYWH(0, 0, viewport.x, viewport.y),
             children: builtRoots
-        )
+        ).resolvingProxies()
     }
 
     /// Computes live-region and modal/dialog announcements when transitioning between snapshots.
@@ -621,6 +791,86 @@ private struct A11yParentContext {
 }
 
 public extension Runtime {
+    /// Visibility shared by host accessibility snapshots and element role queries.
+    internal func a11yVisibleMask(isExiting: (NodeId) -> Bool) -> [Bool]? {
+        guard a11yModalGateActive, !flatNodes.isEmpty else { return nil }
+        let flatNodes = self.flatNodes
+        let webFocus = cxSettings.viewDefaults.webFocus
+        let modalMemberPaths = a11yModalMemberPaths
+        // Compute anchored popup modal visibility mask (`a11y/node.rs::a11y_modal_mask`, commit 31a075f99).
+        // Modal dialogs keep only their members and ancestors; anchored popup modals (`menu`,
+        // `listbox`, `tree`, `grid`, `treegrid`) also keep their anchor trigger subtrees and
+        // enclosing outer modals readable (inert to actions).
+        let n = flatNodes.count
+        var included = [Bool](repeating: false, count: n)
+        for i in 0..<n where modalMemberPaths.contains(flatNodes[i].path) {
+            included[i] = true
+        }
+        let modalIndices = ([self.activeModalPath].compactMap { $0 } + modalScopeState.layers.map(\.modalPath))
+            .compactMap { nodeByPath[$0] }
+        if !modalIndices.isEmpty {
+            func isAnchoredPopupModal(_ idx: Int) -> Bool {
+                let el = flatNodes[idx].el
+                guard el.anchor != nil || enclosingPortalOwnerIndex(idx) != nil else { return false }
+                let takesFocus = nodeTakesFocus(el, webFocus: webFocus)
+                let keyboardTarget = takesFocus && !flatNodes[idx].effectiveInert && (el.role != .presentation || el.explicitlyFocusable)
+                guard let role = AccessibilityRoleRules.projectedRole(for: el, takesFocus: takesFocus, keyboardTarget: keyboardTarget) else {
+                    return false
+                }
+                return AccessibilityRoleRules.popupModal(role)
+            }
+            var queue = modalIndices.filter(isAnchoredPopupModal)
+            if !queue.isEmpty {
+                var followed = [Bool](repeating: false, count: n)
+                var steps = 0
+                let maxAnchorChain = 16
+                while let overlay = queue.popLast() {
+                    if followed[overlay] || steps >= maxAnchorChain { continue }
+                    followed[overlay] = true
+                    steps += 1
+                    let anchor = flatNodes[overlay].el.anchor.flatMap { anchor in
+                        flatNodes.firstIndex {
+                            selectsElementSelector(anchor.key, path: $0.path, key: $0.key) && !isExiting($0.nodeId)
+                        }
+                    }
+                    guard let anchorIdx = anchor ?? enclosingPortalOwnerIndex(overlay) else { continue }
+                    included[anchorIdx] = true
+                    var j = anchorIdx + 1
+                    while j < n {
+                        if AccessibilityTreeEdges.hasAncestorOrSelf(
+                            j, count: n, parent: { flatNodes[$0].parentIndex }, matching: { $0 == anchorIdx }
+                        ) {
+                            included[j] = true
+                            j += 1
+                        } else {
+                            break
+                        }
+                    }
+                    // Walk anchor's strict ancestors to keep enclosing outer modals & follow chained anchored popups.
+                    var p = flatNodes[anchorIdx].parentIndex
+                    while let anc = p, anc >= 0, anc < n {
+                        let anEl = flatNodes[anc].el
+                        if (anEl.anchor != nil || anEl.portalMeta != nil) && !followed[anc] && (!anEl.isModal || isAnchoredPopupModal(anc)) {
+                            queue.append(anc)
+                        }
+                        p = flatNodes[anc].parentIndex
+                    }
+                }
+            }
+        }
+        var ancestor = [Bool](repeating: false, count: n)
+        for i in 0..<n where included[i] {
+            var p = flatNodes[i].parentIndex
+            while let anc = p, anc >= 0, anc < n, !ancestor[anc] {
+                ancestor[anc] = true
+                p = flatNodes[anc].parentIndex
+            }
+        }
+        var vis = [Bool](repeating: false, count: n)
+        for i in 0..<n { vis[i] = included[i] || ancestor[i] }
+        return vis
+    }
+
     /// Returns the current accessibility tree snapshot built from live runtime nodes.
     func accessibilitySnapshot(securePaths: Set<String> = []) -> AccessibilityNode {
         accessibilitySnapshot(securePaths: securePaths, deferredBranch: nil)
@@ -629,6 +879,7 @@ public extension Runtime {
     /// An incremental web mirror can sample the exact current geometry of a certified
     /// subtree directly. Native snapshots always materialize their complete node frames.
     internal func accessibilitySnapshot(securePaths: Set<String>,
+                                       webPortalControls: Bool = false,
                                        deferredBranch: ((String, Int, Int, [Int]) -> Bool)?) -> AccessibilityNode {
         let flatNodes = self.flatNodes
         if flatNodes.isEmpty {
@@ -643,23 +894,27 @@ public extension Runtime {
         let cache = accessibilityProjectionCache ?? AccessibilityProjectionCache()
         accessibilityProjectionCache = cache
         let storage = cache.beginRead()
-        defer { storage.inUse = false }
+        let generation = cache.generation
+        storage.stats = AccessibilityProjectionStats()
+        defer { cache.finishRead(storage) }
 
         // Keep one mounted frame, including its geometry and focus, through synchronous
         // editor reads. A callback can publish another frame before this traversal returns.
         let presentedRectByPath = self.presentedRectByPath
         let presentedSlots = presentedRectByPath.indexedValues(at: layoutCommitGen)
         let focusedPath = self.focusedPath, focusedLinkIndex = self.focusedLinkIndex
+        let documentSelection = mountedCaretSelection(securePaths: securePaths)
         // `El.modalScope` layers gate a11y like a window modal (e8ce021c5).
         let activeModalPath = self.a11yModalGatePath
         let modalMemberPaths = self.a11yModalMemberPaths, modalAncestorPaths = self.modalAncestorPaths
         let scrollOffsets = self.scrollOffsets, scrollMaxExtents = self.scrollMaxExtents
+        let scrollCommands = self.scrollCommands, wideScrollLayouts = self.wideScrollLayouts
         let linkBoxesByPath = self.linkBoxesByPath, viewport = self.viewport
         let nodeTextLayouts = self.nodeTextLayouts
-        #if os(macOS) && canImport(AppKit)
         let presentedScales = self.presentedScales
+        let presentedHits = self.hitGeometryByPath
         let inputScroll = self.inputScroll
-        #endif
+        let readPixelScale = self.pixelScale
         let webFocus = cxSettings.viewDefaults.webFocus
         let edges = flatNodes.withUnsafeBufferPointer { nodes in
             storage.prepare(count: nodes.count, webFocus: webFocus) { i in
@@ -695,9 +950,16 @@ public extension Runtime {
         let isExiting: (NodeId) -> Bool
         let hasEditors = layoutObservers.authored.contains { $0.contains(.secureOrEditable) }
         let inputState: State? = hasEditors ? .some(state) : nil
+        // A field getter can publish a different layout while we build this
+        // tree. Capture conditional tooltips from the same drawn frame.
+        var capturedHelp: [Int: String] = [:]
+        if hasEditors {
+            for index in flatNodes.indices where flatNodes[index].el.isHelpWhenTruncated {
+                capturedHelp[index] = nodeHelpText(index, geometry: presentedHits)
+            }
+        }
         let initialPresence = scene.isExiting
         if hasEditors {
-            let generation = cache.generation
             isExiting = { id in
                 cache.generation == generation ? self.scene.isExiting(id) : initialPresence(id)
             }
@@ -705,80 +967,7 @@ public extension Runtime {
             isExiting = initialPresence
         }
 
-        // Compute anchored popup modal visibility mask (`a11y/node.rs::a11y_modal_mask`, commit 31a075f99).
-        // Modal dialogs keep only their members and ancestors; anchored popup modals (`menu`,
-        // `listbox`, `tree`, `grid`, `treegrid`) also keep their anchor trigger subtrees and
-        // enclosing outer modals readable (inert to actions).
-        let modalVisible: [Bool]? = {
-            guard let activeModalPath, !flatNodes.isEmpty else { return nil }
-            let n = flatNodes.count
-            var included = [Bool](repeating: false, count: n)
-            for i in 0..<n where modalMemberPaths.contains(mounts[i].path) {
-                included[i] = true
-            }
-            if let activeIdx = nodeByPath[activeModalPath] {
-                func isAnchoredPopupModal(_ idx: Int) -> Bool {
-                    let el = flatNodes[idx].el
-                    guard el.anchor != nil else { return false }
-                    let takesFocus = nodeTakesFocus(el, webFocus: webFocus)
-                    let keyboardTarget = takesFocus && !flatNodes[idx].effectiveInert && (el.role != .presentation || el.explicitlyFocusable)
-                    guard let role = AccessibilityRoleRules.projectedRole(for: el, takesFocus: takesFocus, keyboardTarget: keyboardTarget) else {
-                        return false
-                    }
-                    return AccessibilityRoleRules.popupModal(role)
-                }
-                if isAnchoredPopupModal(activeIdx) {
-                    var queue = [activeIdx]
-                    var followed = [Bool](repeating: false, count: n)
-                    var steps = 0
-                    let maxAnchorChain = 16
-                    while let overlay = queue.popLast() {
-                        if followed[overlay] || steps >= maxAnchorChain { continue }
-                        followed[overlay] = true
-                        steps += 1
-                        guard let anchorKey = flatNodes[overlay].el.anchor?.key,
-                              let anchorIdx = flatNodes.firstIndex(where: {
-                                  matchesAuthoredKey($0.key, anchorKey) && !isExiting($0.nodeId)
-                              }) else {
-                            continue
-                        }
-                        // Mark anchor's entire subtree `included` (flatNodes is in preorder).
-                        included[anchorIdx] = true
-                        var j = anchorIdx + 1
-                        while j < n {
-                            if AccessibilityTreeEdges.hasAncestorOrSelf(
-                                j, count: n, parent: { mounts[$0].parent }, matching: { $0 == anchorIdx }
-                            ) {
-                                included[j] = true
-                                j += 1
-                            } else {
-                                break
-                            }
-                        }
-                        // Walk anchor's strict ancestors to keep enclosing outer modals & follow chained anchored popups.
-                        var p = mounts[anchorIdx].parent
-                        while let anc = p, anc >= 0, anc < n {
-                            let anEl = flatNodes[anc].el
-                            if anEl.anchor != nil && !followed[anc] && (!anEl.isModal || isAnchoredPopupModal(anc)) {
-                                queue.append(anc)
-                            }
-                            p = mounts[anc].parent
-                        }
-                    }
-                }
-            }
-            var ancestor = [Bool](repeating: false, count: n)
-            for i in 0..<n where included[i] {
-                var p = mounts[i].parent
-                while let anc = p, anc >= 0, anc < n, !ancestor[anc] {
-                    ancestor[anc] = true
-                    p = mounts[anc].parent
-                }
-            }
-            var vis = [Bool](repeating: false, count: n)
-            for i in 0..<n { vis[i] = included[i] || ancestor[i] }
-            return vis
-        }()
+        let modalVisible = a11yVisibleMask(isExiting: isExiting)
 
         // Precompute nodes inside a secure ancestor so secure containers never leak descendants (commit 23f83d636).
         // Do not call `editLens.get` here: an authored edit getter must be invoked at most once per snapshot.
@@ -789,7 +978,7 @@ public extension Runtime {
             for i in 0..<n {
                 let p = mounts[i].parent
                 let parentSec = p.map { selfSecure[$0] || under[$0] } ?? false
-                under[i] = parentSec
+                under[i] = parentSec || flatNodes[i].el.inheritsSecureText
                 let el = flatNodes[i].el
                 selfSecure[i] = el.isSecure || securePaths.contains(mounts[i].path)
             }
@@ -830,7 +1019,7 @@ public extension Runtime {
         @inline(never) func authoredProjection(_ i: Int) -> AccessibilityTreeEdges.Projection {
             let result: AccessibilityTreeEdges.Projection
             let el = flatNodes[i].el
-            if el.isA11yHidden || el.opacity <= 0.01 || flatNodes[i].key == "__v_top_spacer" || flatNodes[i].key == "__v_bot_spacer" {
+            if flatNodes[i].isHidden || el.isA11yHidden || el.opacity <= 0.01 || flatNodes[i].key == "__v_top_spacer" || flatNodes[i].key == "__v_bot_spacer" {
                 result = .hidden
             } else {
                 let takesFocus = nodeTakesFocus(el, webFocus: webFocus) && !nodeHardDisabled[i]
@@ -844,26 +1033,30 @@ public extension Runtime {
             changes += 1
             // LiveText / liveRangeValue updates the flat element in place and can change role/value.
             if reuseSemantic, !nodeHardDisabled[i], el.liveText == nil, el._cold?.liveRangeValueBinding == nil {
+                if storage.slots[i].template != nil || storage.slots[i].textRuns != nil {
+                    storage.payloadsChanged = true
+                }
                 storage.slots[i] = .init(projection: result, inert: flatNodes[i].effectiveInert)
             }
             return result
         }
 
+        func relations() -> AccessibilityKeyIndex {
+            if let keys = storage.relations { return keys }
+            let keys = AccessibilityKeyIndex(count: flatNodes.count, roots: edges.roots, children: edges.children) {
+                (mounts[$0].parent, flatNodes[$0].key, mounts[$0].path)
+            }
+            storage.relations = keys
+            storage.payloadsChanged = true
+            return keys
+        }
+
         func a11yKeyed(from idx: Int, key: String) -> Int? {
-            AccessibilityNameSource.relatedIndex(
-                key,
-                from: idx,
-                parent: { flatNodes[$0].parentIndex },
-                children: { edges.children(of: $0) },
-                keyAt: { flatNodes[$0].key },
-                isExcluded: { candidate in
-                    AccessibilityTreeEdges.hasAncestorOrSelf(
-                        candidate, count: flatNodes.count,
-                        parent: { flatNodes[$0].parentIndex },
-                        matching: { isExiting(flatNodes[$0].nodeId) }
-                    )
-                }
-            )
+            relations().resolve(key, from: idx, as: .label) { index in
+                !AccessibilityTreeEdges.hasAncestorOrSelf(
+                    index, count: mounts.count, parent: { mounts[$0].parent },
+                    matching: { isExiting(mounts[$0].id) || flatNodes[$0].isHidden })
+            }
         }
 
         func a11yWords(_ idx: Int) -> String? {
@@ -882,7 +1075,7 @@ public extension Runtime {
             var walk: Int? = j
             while let cur = walk, flatNodes.indices.contains(cur) {
                 let fn = flatNodes[cur]
-                if fn.el.isA11yHidden || fn.el.opacity <= 0.01 || isExiting(fn.nodeId) || fn.key == "__v_top_spacer" || fn.key == "__v_bot_spacer" {
+                if fn.isHidden || fn.el.isA11yHidden || fn.el.opacity <= 0.01 || isExiting(fn.nodeId) || fn.key == "__v_top_spacer" || fn.key == "__v_bot_spacer" {
                     return false
                 }
                 if cur != j && (fn.el.isSecure || securePaths.contains(fn.path)) {
@@ -897,16 +1090,37 @@ public extension Runtime {
 
         func a11yRelatedTarget(from idx: Int, key: String?) -> [String] {
             guard let key, !key.isEmpty else { return [] }
-            guard let targetIdx = AccessibilityNameSource.relatedTargetIndex(
-                key,
-                from: idx,
-                roots: edges.roots,
-                parent: { flatNodes[$0].parentIndex },
-                children: { edges.children(of: $0) },
-                keyAt: { flatNodes[$0].key },
-                isUsable: a11yInTree
-            ) else { return [] }
-            return [flatNodes[targetIdx].key ?? flatNodes[targetIdx].path]
+            guard let target = relations().resolve(key, from: idx, as: .target, usable: a11yInTree)
+            else { return [] }
+            return [relations().targetID(target)]
+        }
+
+        // A portal may have a transparent layout root. Export the first
+        // accessible item on each visible branch, never a parent or a child
+        // already connected to the owner by the ordinary tree.
+        let rootsByOwner = Dictionary(grouping: portalRoots) { i in
+            flatNodes[i].el.portalMeta.map { TextUTF8Key($0.ownerPath) }
+        }
+        func appendPortals(of owner: Int, to targets: inout [String]) {
+            guard let roots = rootsByOwner[TextUTF8Key(mounts[owner].path)] else { return }
+            func visit(_ index: Int) {
+                switch projection(index) {
+                case .hidden: return
+                case .descendants:
+                    for child in edges.children(of: index) { visit(child) }
+                case .node:
+                    guard a11yInTree(index),
+                          !AccessibilityTreeEdges.hasAncestorOrSelf(index, count: mounts.count,
+                             parent: { mounts[$0].parent }, matching: { $0 == owner }),
+                          !AccessibilityTreeEdges.hasAncestorOrSelf(owner, count: mounts.count,
+                             parent: { mounts[$0].parent }, matching: { $0 == index }) else { return }
+                    let id = relations().targetID(index)
+                    if !targets.contains(where: { TextUTF8Key.equalBytes($0, id) }) {
+                        targets.append(id)
+                    }
+                }
+            }
+            for root in roots where root != owner { visit(root) }
         }
 
         // Collect live regions hidden solely by an active modal (`a11y/tree.rs::modal_hidden_live`, commit 41316d519).
@@ -921,7 +1135,7 @@ public extension Runtime {
                 var walk: Int? = i
                 while let cur = walk, flatNodes.indices.contains(cur) {
                     let cn = flatNodes[cur]
-                    if cn.el.isA11yHidden || cn.el.opacity <= 0.01 || isExiting(cn.nodeId) {
+                    if cn.isHidden || cn.el.isA11yHidden || cn.el.opacity <= 0.01 || isExiting(cn.nodeId) {
                         nonModalHidden = true
                         break
                     }
@@ -978,8 +1192,7 @@ public extension Runtime {
         }
 
         let selectableRoles: Set<ElementRole> = [.listItem, .option, .tab, .treeItem, .gridCell, .row]
-        let canReuseBranches = reuseSemantic && !hasEditors && !virtualAt.isEmpty &&
-            nodeByPath.count == flatNodes.count
+        let canReuseBranches = reuseSemantic && nodeByPath.count == flatNodes.count
         var retainedIndex = 0
         func staticBranch(_ root: Int, through limit: Int, cached: AccessibilityProjectionRead.Template)
             -> AccessibilityProjectionRead.Branch? {
@@ -1020,7 +1233,8 @@ public extension Runtime {
         }
 
         func refreshStaticBranch(_ cached: AccessibilityProjectionRead.Template, at root: Int) -> AccessibilityNode? {
-            guard canReuseBranches, cached.snapshot == previousSnapshot, !cached.node.children.isEmpty else { return nil }
+            guard canReuseBranches, generation == cache.generation,
+                  cached.snapshot == previousSnapshot, !cached.node.children.isEmpty else { return nil }
             let ranges = storage.retainedRanges
             while retainedIndex < ranges.count, ranges[retainedIndex].current.upperBound <= root { retainedIndex += 1 }
             guard retainedIndex < ranges.count, ranges[retainedIndex].current.contains(root) else { return nil }
@@ -1030,6 +1244,7 @@ public extension Runtime {
                   root + branch.rawCount <= limit else {
                 return nil
             }
+            if cached.branch == nil { storage.payloadsChanged = true }
             let covered = root..<(root + branch.rawCount)
             for i in covered {
                 let slot = storage.slots[i]
@@ -1037,31 +1252,49 @@ public extension Runtime {
                     return nil
                 }
             }
+            storage.stats.subtreesReused += 1
+            storage.stats.nodesReused += branch.rawCount
             // The span certifies immutable authoring and topology. Read each current
             // presented frame independently, including sticky, clipped and animated descendants.
             let span = ranges[retainedIndex]
             let previousRoot = span.previous.lowerBound + (root - span.current.lowerBound)
-            if deferredBranch?(mounts[root].path, root, previousRoot, branch.semanticOffsets) == true {
+            if !hasEditors, deferredBranch?(mounts[root].path, root, previousRoot, branch.semanticOffsets) == true {
                 cached.snapshot = currentSnapshot
                 cached.branch = branch
                 changes += 1
                 return cached.node
             }
             var cursor = 0
-            func update(_ node: inout AccessibilityNode) {
+            // Only write a path whose frame or focus actually changed. Taking
+            // every child inout would copy all the published sibling arrays.
+            func updated(_ node: AccessibilityNode) -> AccessibilityNode? {
                 let index = root + branch.semanticOffsets[cursor]
                 let mount = mounts[index]
                 cursor += 1
                 let frame = currentRect(index)
-                let focused = mount.path == focusedPath
+                let focused = !mount.inert && !nodeHardDisabled[index] && mount.path == focusedPath
+                var result: AccessibilityNode?
                 if node.frame != frame || node.isFocused != focused {
-                    node.frame = frame
-                    node.isFocused = focused
+                    result = node
+                    result?.frame = frame
+                    result?.isFocused = focused
                     changes += 1
                 }
-                for i in node.children.indices { update(&node.children[i]) }
+                for i in node.children.indices {
+                    if let child = updated(node.children[i]) {
+                        if result == nil { result = node }
+                        result?.children[i] = child
+                    }
+                }
+                // Keep the individual templates current too. A later focus
+                // move or a split of this retained span may start at a child.
+                if index != root, let child = storage.slots[index].template {
+                    if result != nil || child.snapshot != previousSnapshot { child.node = result ?? node }
+                    child.snapshot = currentSnapshot
+                }
+                return result
             }
-            update(&cached.node)
+            if let next = updated(cached.node) { cached.node = next }
             cached.snapshot = currentSnapshot
             cached.branch = branch
             return cached.node
@@ -1076,16 +1309,23 @@ public extension Runtime {
                cached.node.isDisabled == (nodeDisabled[idx] || mounted.inert) {
                 if !nodeDisabled[idx], let branch = refreshStaticBranch(cached, at: idx) { return branch }
                 // A normal projection may filter or promote children in this subtree.
+                if cached.branch != nil { storage.payloadsChanged = true }
                 cached.branch = nil
+                if cached.dependsOnChildren {
+                    return authoredNode(idx, insideScroll: insideScroll, semanticRole: semanticRole,
+                                        rect: rect, virtualOwner: virtualOwner, parentList: parentList)
+                }
+                storage.stats.nodesReused += 1
                 let wasPublished = cached.snapshot == previousSnapshot
                 let childRevision = changes
                 if !edges.children(of: idx).isEmpty {
                     let children = edges.project(edges.children(of: idx), insideScroll: insideScroll, projection: projection, build: build)
                     if !wasPublished || changes != childRevision {
                         cached.node.children = AccessibilityTreeBuilder.controlChildren(children, role: cached.node.role, name: cached.controlName)
+                        cached.node.refreshProxyChildren()
                     }
                 }
-                let focused = mounted.path == focusedPath
+                let focused = !mounted.inert && !nodeHardDisabled[idx] && mounted.path == focusedPath
                 if !wasPublished || changes != childRevision || cached.node.frame != rect || cached.node.isFocused != focused {
                     cached.node.frame = rect
                     cached.node.isFocused = focused
@@ -1103,12 +1343,13 @@ public extension Runtime {
         @inline(never) func authoredNode(_ idx: Int, insideScroll: Bool, semanticRole: ElementRole,
                                          rect: MotionRect, virtualOwner: AccessibilityProjectionRead.VirtualIndex?,
                                          parentList: AccessibilityProjectionRead.VirtualIndex?) -> AccessibilityNode {
+            storage.stats.nodesBuilt += 1
             let node = flatNodes[idx]
             let el = node.el
             let hasScroll = !el.layout.scrollAxes.isEmpty
             let editLens = el.hasEditLens ? el.handlers.editLens : nil
             let editSnapshot: TextEdit? = editLens.map { el.withEditDisplayOverrides($0.get(inputState ?? state)) }
-            let isSecure = el.isSecure || (editSnapshot?.isSecure == true) || securePaths.contains(node.path)
+            let isSecure = el.isSecure || el.inheritsSecureText || (editSnapshot?.isSecure == true) || securePaths.contains(node.path)
             let childNodes: [AccessibilityNode] = isSecure ? [] : edges.project(
                 edges.children(of: idx),
                 insideScroll: insideScroll || hasScroll,
@@ -1153,7 +1394,7 @@ public extension Runtime {
                     } else {
                         editText = edit.a11yExposedText
                     }
-                    editChars = edit.text.count
+                    editChars = editText?.count
                     editSel = edit.a11yExposedSelection
                 } else {
                     editText = nil
@@ -1179,7 +1420,7 @@ public extension Runtime {
                 if flatNodes[cur].el.a11yReadOnly { nodeReadOnly = true; break }
                 roWalk = mounts[cur].parent
             }
-            let isReadOnly = nodeReadOnly || (editLens != nil && !el.hasEditAccess)
+            let isReadOnly = nodeReadOnly || el.isCaretBrowsingHost || (editLens != nil && !el.hasEditAccess)
 
             let isTextField = editLens != nil
                 || (isSecure && (el.role == .textInput || el.role == .searchbox || el.role == .combobox || el.role == .spinbutton))
@@ -1194,7 +1435,11 @@ public extension Runtime {
             )
 
             var actions = a11yNodeActions(node, resolvedRole: resolvedRole, allowed: allowed, delegatedA11y: parentCtx.delegatedA11y, readOnly: nodeReadOnly)
-            let extraActions = a11yNodeExtraActions(node, allowed: allowed, isSecure: isSecure, readOnly: nodeReadOnly)
+            let extraActions = a11yNodeExtraActions(node, allowed: allowed, isSecure: isSecure,
+                                                    readOnly: nodeReadOnly, xTravel: scrollMaxExtents[node.path]?.x)
+            for name in extraActions {
+                if let action = AccessibilityAction(rawValue: name), action.isViewportScroll { actions.append(action) }
+            }
             if !outsideModal && insideScroll { AccessibilityTreeBuilder.appendAction(.scrollIntoView, to: &actions) }
 
             // Field selection indices refer to the editor's model, including when the element
@@ -1226,13 +1471,15 @@ public extension Runtime {
             let effectiveControlName = controlName ?? helpAsName
             let isTextInputRole = (el.role == .textInput || el.role == .searchbox || editLens != nil)
             let resolvedLabel = effectiveControlName ?? (isSecure ? nil : (isTextInputRole ? nil : spokenPlain))
-            let textWasCut = nodeTextLayouts[node.nodeId]?.box.shaped.wasTruncated == true
+            let help = el.isHelpWhenTruncated
+                ? (hasEditors ? capturedHelp[idx] : nodeHelpText(idx, geometry: presentedHits))
+                : el.a11yHelp
             let helpDescription = helpAsName != nil
                 ? nil
                 : AccessibilityNameSource.helpDescription(
-                    help: el.a11yHelp,
+                    help: help,
                     helpWhenTruncated: el.isHelpWhenTruncated,
-                    textCut: textWasCut,
+                    textCut: help != nil,
                     name: existingName
                 )
             let resolvedHelp: String? = AccessibilityNameSource.nonblank(el.a11yDescription) ?? describedByText ?? helpDescription
@@ -1266,6 +1513,7 @@ public extension Runtime {
             let sOff = hasScroll ? (scrollOffsets[node.path] ?? .zero) : nil
             let sMax = hasScroll ? scrollMaxExtents[node.path] : nil
 
+            var drawnLines: [PositionedA11yRun]?
             var builtChildren: [AccessibilityNode] = initialChildren
             if !isSecure, el.a11yRawRole != "list-marker", let grid = el.terminalGridPayload {
                 let projected = AccessibilityTreeBuilder.projectTerminalGrid(grid, nodeId: nodeId, bounds: rect)
@@ -1275,8 +1523,33 @@ public extension Runtime {
                 }
             }
             // `positionedText` text runs (`a11y/text/positioned.rs`, 4713dca96).
-            if !isSecure, let runs = AccessibilityTreeBuilder.projectPositionedText(el, nodeId: nodeId, rect: rect) {
+            if !isSecure, el._cold?.positionedTextPayload != nil,
+               let runs = AccessibilityTreeBuilder.projectPositionedText(
+                   el, nodeId: nodeId, rect: rect, liveScale: presentedScales[node.path],
+                   inset: Self.textInsets(node, box: nodeTextLayouts[node.nodeId]?.box, pixelScale: readPixelScale)) {
                 builtChildren.append(contentsOf: runs)
+            } else if !isSecure, editSnapshot != nil || el.isSelectable {
+                let layout = nodeTextLayouts[node.nodeId]?.box
+                let scale = presentedScales[node.path] ?? Vec2(1, 1)
+                // Layout ranges retained by a memo certify immutable authoring.
+                // Editors and live bindings have their own mutable text.
+                let cacheable = reuseSemantic && editSnapshot == nil && el.liveText == nil
+                if cacheable, let layout,
+                   let runs = storage.slots[idx].textRuns?.translated(
+                       box: layout, nodeID: nodeId, to: rect, scale: scale, pixelScale: readPixelScale) {
+                    builtChildren.append(contentsOf: runs)
+                } else {
+                    let runs = self.accessibilityReaderRuns(
+                        node, id: nodeId, rect: rect, field: editSnapshot, layout: layout, scale: scale,
+                        pixelScale: readPixelScale, scrollX: inputScroll[node.path] ?? 0,
+                        readOnly: isReadOnly, drawn: &drawnLines)
+                    if cacheable, let layout, !runs.isEmpty {
+                        storage.payloadsChanged = true
+                        storage.slots[idx].textRuns = AccessibilityRunCache(
+                            box: layout, nodeID: nodeId, frame: rect, scale: scale, pixelScale: readPixelScale, nodes: runs)
+                    }
+                    builtChildren.append(contentsOf: runs)
+                }
             }
             if hasLinks, let boxes = linkBoxesByPath[node.path], !boxes.isEmpty {
                 let parentFocused = (node.path == focusedPath) && !node.el.isA11yHidden
@@ -1285,13 +1558,14 @@ public extension Runtime {
                     let linkFocusable = focusAllowed && el.focusable && el.opacity > 0.001 && box.windowUnion.z > 0 && box.windowUnion.w > 0
                     let linkFocused = parentFocused && (activeIdx == box.linkIndex)
                     var linkActions: [AccessibilityAction] = enabled ? [.press] : []
+                    if enabled, supportsLinkSecondary(node, link: box.link) { linkActions.append(.showContextMenu) }
                     if linkFocusable {
                         linkActions.append(.focus)
                     }
                     let spokenLinkSlice = A11ySpokenText.spokenSlice(for: el, range: box.link.byteRange)
-                    let linkLabel = box.link.label ?? (spokenLinkSlice.isEmpty ? box.sliceText : spokenLinkSlice)
+                    let linkLabel = box.link.label ?? spokenLinkSlice
                     let linkURL = box.link.role == .link
-                        ? A11ySpokenText.resolvedLinkHref(id: box.link.id, href: nil, redacted: isSecure, policy: .relative)
+                        ? A11ySpokenText.resolvedLinkHref(id: box.link.id, href: box.link.href, redacted: isSecure, policy: .relative)
                         : nil
                     var link = AccessibilityNode(
                         id: box.link.id,
@@ -1315,7 +1589,8 @@ public extension Runtime {
                 let padL = el.layout.padding.left
                 let padT = el.layout.padding.top
                 for (k, chip) in el.pillChips.enumerated() where chip.isBare && chip.inlineImage == nil {
-                    guard let iconLabel = AccessibilityNameSource.nonblank(chip.label) else { continue }
+                    guard !el.a11yReplacements.contains(where: { $0.range.overlaps(chip.range) }),
+                          let iconLabel = AccessibilityNameSource.nonblank(chip.label) else { continue }
                     let iconHelp = AccessibilityNameSource.nonblank(chip.help).flatMap { $0 == iconLabel ? nil : $0 }
                     let iconRect: MotionRect
                     if let q = iconQuads.first(where: { $0.pillIndex == k }) {
@@ -1417,8 +1692,18 @@ public extension Runtime {
 
             let effLive = el.effectiveA11yLiveRegion
             let effectiveRange = el.effectiveA11yRange
-            let resolvedControls = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yControls)
-            let resolvedOwns = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yOwns)
+            var resolvedControls = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yControls)
+            var resolvedOwns = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yOwns)
+            if !isSecure && el.ownsPortal {
+                // A web portal is already mounted under its overlay target.
+                // Keep authored ownership but avoid reparenting its DOM controls.
+                if webPortalControls { appendPortals(of: idx, to: &resolvedControls) }
+                else { appendPortals(of: idx, to: &resolvedOwns) }
+            }
+            let activeID: String? = isSecure ? nil : el.a11yActiveDescendant.flatMap { key in
+                relations().resolve(key, from: idx, as: .activeDescendant, usable: a11yInTree)
+                    .map(relations().targetID)
+            }
             let exposedModal = el.isModal && !isScopedModalPath(node.path) && (resolvedRole == .dialog || resolvedRole == .alertDialog)
             let customActionList = enabled ? el.resolvedCustomA11yActions.map(\.action) : []
 
@@ -1451,7 +1736,7 @@ public extension Runtime {
                 columnSpan: el.a11yColumnSpanValue,
                 keyboardShortcut: el.a11yShortcutHint,
                 url: el.a11yHref,
-                activeDescendant: isSecure ? nil : el.a11yActiveDescendant,
+                activeDescendant: activeID,
                 controls: resolvedControls,
                 owns: resolvedOwns,
                 hasPopup: isSecure ? nil : el._cold?.a11yHasPopup,
@@ -1471,7 +1756,7 @@ public extension Runtime {
                 toggled: resolvedToggled,
                 liveRegion: effLive?.politeness,
                 liveRegionOff: effLive == .off,
-                clipsChildren: el.layout.clipOverflow,
+                clipsChildren: hasScroll || el.layout.clipOverflow,
                 scrollX: sOff?.x,
                 scrollY: sOff?.y,
                 scrollYMax: sMax?.y,
@@ -1484,6 +1769,7 @@ public extension Runtime {
                 extraActions: extraActions,
                 children: AccessibilityTreeBuilder.controlChildren(builtChildren, role: resolvedRole, name: isSecure ? nil : effectiveControlName)
             )
+            projected.drawnLines = drawnLines
             #if os(macOS) && canImport(AppKit)
             if !isSecure, editLens != nil, let value = resolvedValue,
                let box = nodeTextLayouts[node.nodeId]?.box {
@@ -1500,23 +1786,50 @@ public extension Runtime {
                                                         origin: origin, scale: scale, visibleClip: visibleClip)
             }
             #endif
+            if let sOff {
+                let maxExtent = sMax ?? .zero
+                let logical = scrollCommands.offset(sOff, path: node.path)
+                let maximum = wideScrollLayouts[node.path]?.maximum
+                let y = maximum.flatMap { Float($0) == maxExtent.y ? $0 : nil } ?? Double(maxExtent.y)
+                let shift = scrollInWindow(node.scrollShift, scale: presentedScales[node.path] ?? Vec2(1, 1),
+                                           turn: presentedHits[node.path]?.turn)
+                projected.viewportScroll = .init(offset: logical, maximum: SIMD2(Double(maxExtent.x), y),
+                                                  contentShift: shift)
+            }
             projected.runtimePath = node.path
+            if !isSecure, enabled, let selection = documentSelection, selection.host == idx,
+               projected.documentDescendantID(selection.payload.anchor.path) != nil,
+               let target = projected.documentDescendantID(selection.payload.focus.path) {
+                projected.documentSelection = selection.payload
+                projected.textSelection = selection.positions
+                if projected.activeDescendant == nil, let rowPath = selection.rowPath {
+                    projected.activeDescendant = projected.documentDescendantID(rowPath) ?? target
+                }
+            }
             projected.testId = el.a11yTestId
             projected.keepsControlContent = el.keepsControlContent
+            if let proxy = el._cold?.a11yProxy {
+                projected.applyProxy(proxy, allowed: allowed, delegated: parentCtx.delegatedA11y,
+                                     scrolls: hasScroll, checked: rawChecked)
+            }
             // Bounds and focus are sampled from the current frame on every read. Fields,
             // links, grids, live bindings, relations, and custom/delegated actions depend on live state.
             changes += 1
             if reuseSemantic, el.liveText == nil, el._cold?.liveRangeValueBinding == nil,
-               !hasScroll, !hasLinks, editLens == nil, el.terminalGridPayload == nil,
-               el._cold?.positionedTextPayload == nil,
+               !hasScroll, !hasLinks, editLens == nil, !el.isCaretBrowsingHost, el.terminalGridPayload == nil,
+               el._cold?.positionedTextPayload == nil, !el.isSelectable,
                el.a11yLabelledBy == nil, el.a11yDescribedBy == nil,
                el._cold?.a11yControls == nil, el._cold?.a11yOwns == nil,
+               el.a11yActiveDescendant == nil, !el.ownsPortal,
                el.a11yActionDelegate == nil, !parentCtx.delegatedA11y,
                el.pillChips.isEmpty, !el.isHelpWhenTruncated,
-               virtualOwner == nil, parentList == nil,
-               edges.children(of: idx).isEmpty || resolvedRole == .group || givenName != nil {
+               virtualOwner == nil, parentList == nil, !nodeHardDisabled[idx] {
+                let dependsOnChildren = !edges.children(of: idx).isEmpty &&
+                    ((resolvedRole != .group && givenName == nil) || isOrderedSetContainer)
+                storage.payloadsChanged = true
                 storage.slots[idx].template = .init(node: projected,
-                    controlName: isSecure ? nil : effectiveControlName, insideScroll: insideScroll, snapshot: currentSnapshot)
+                    controlName: isSecure ? nil : effectiveControlName, insideScroll: insideScroll,
+                    dependsOnChildren: dependsOnChildren, snapshot: currentSnapshot)
             }
             return projected
         }
@@ -1529,7 +1842,7 @@ public extension Runtime {
             } == true
             if !implicitWindow {
                 root.modalHiddenLiveRegions = modalHiddenLive
-                return root
+                return root.resolvingProxies()
             }
         }
         var wrapper = AccessibilityNode(
@@ -1541,12 +1854,20 @@ public extension Runtime {
             children: builtRoots
         )
         wrapper.modalHiddenLiveRegions = modalHiddenLive
-        return wrapper
+        return wrapper.resolvingProxies()
+    }
+
+    /// Full semantic tree, including the window's live region. Platform adapters
+    /// use accessibilitySnapshot() and manage their own delivery timing.
+    func accessibilityTree(securePaths: Set<String> = []) -> AccessibilityNode {
+        var tree = accessibilitySnapshot(securePaths: securePaths)
+        tree.children.append(AccessibilityTreeState.announcerNode(a11yAnnouncement, holdWords: false))
+        return tree
     }
 
     /// Returns the accessibility tree serialized as deterministic JSON (`Runtime::a11y_json` / `a11y::dump`).
     func accessibilityJSON(pretty: Bool = false, securePaths: Set<String> = []) -> String {
-        AccessibilityDump.jsonString(from: accessibilitySnapshot(securePaths: securePaths), pretty: pretty)
+        AccessibilityDump.jsonString(from: accessibilityTree(securePaths: securePaths), pretty: pretty)
     }
 
     /// Dispatches an accessibility action by key/path (`Runtime::a11y_action` convenience).
@@ -1556,7 +1877,7 @@ public extension Runtime {
         _ action: AccessibilityAction,
         at now: Double = 0
     ) -> Bool {
-        performAccessibilityAction(id, action: action, at: now)
+        accessibilityAction(id, action, value: nil, at: now)
     }
 
     /// Dispatches an accessibility action onto an element identified by `id` (`key` or `path`).
@@ -1566,9 +1887,18 @@ public extension Runtime {
         action: AccessibilityAction,
         at now: Double
     ) -> Bool {
+        let flatIdx = a11yTargetIndex(id)
+        if let flatIdx, let actions = flatNodes[flatIdx].el._cold?.a11yProxy?.actions {
+            guard actions.permits(action), !accessibilityActivity.viewChanged,
+                  a11yAllowed(flatIdx), !isNodeDisabled(flatIdx), a11yProxyReachable(flatIdx) else { return false }
+            return dispatchDelegatedA11yAction(for: flatIdx, action: action, at: now)
+        }
+        if action.isViewportScroll {
+            return performAccessibilityScroll(id, action: action, value: nil, at: now)
+        }
         if action == .scrollIntoView {
-            guard let index = a11yTargetIndex(id), a11yAllowed(index) else { return false }
-            var tx = makeTx(at: now)
+            guard let index = flatIdx, a11yAllowed(index) else { return false }
+            var tx = makeTx(at: now, source: index)
             tx.scrollIntoView(flatNodes[index].path)
             applyTx(tx, at: now)
             dirtyCommit(at: now, why: CommitWhy.input)
@@ -1580,7 +1910,6 @@ public extension Runtime {
         }
         // `a11y_action`: only an allowed node that can do what is asked (`actions.rs`);
         // unhandled actions fall back to ancestor `El.onA11yAction` delegation (commit 793c9eb0f).
-        let flatIdx = a11yTargetIndex(id)
         if let flatIdx {
             let flat = flatNodes[flatIdx]
             guard a11yAllowed(flatIdx) else { return false }
@@ -1595,6 +1924,20 @@ public extension Runtime {
                 focusedLinkIndex = nil
                 dirtyCommit(at: now)
                 return true
+            }
+            if action == .showContextMenu {
+                let rect = presentedRectByPath[flat.path] ?? flat.targetRect
+                let position = Vec2(rect.x, rect.y + rect.height)
+                if let handler = flat.el.handlers.onSecondaryClick {
+                    let press = PointerPress(window: position, local: Vec2(0, rect.height),
+                                             elementSize: Vec2(rect.width, rect.height), button: .secondary,
+                                             mods: .none, clicks: 1)
+                    var tx = makeTx(at: now, button: .secondary, source: flatIdx)
+                    invokeInputHandler(&tx, element: flatNodes[flatIdx].path) { state, tx in handler(&state, press, &tx) }
+                    applyTx(tx, at: now)
+                    return true
+                }
+                return openImageMenu(on: flatIdx, at: position, at: now)
             }
             if action == .press || action == .expand || action == .collapse {
                 // Assistive clients address the node directly, including when it is clipped or covered.
@@ -1615,15 +1958,15 @@ public extension Runtime {
                   }) else { return false }
             let text = flatNodes[owner]
             switch action {
+            case .showContextMenu:
+                return activateLinkSecondary(at: owner, linkIndex: box.linkIndex, at: now)
             case .focus where target.focusable:
-                setFocus(path: text.path, keyboard: true, at: now)
-                focusedLinkIndex = box.linkIndex
-                focusedKey = box.link.id
+                setFocus(path: text.path, keyboard: true, at: now, linkIndex: box.linkIndex)
                 dirtyCommit(at: now)
             case .press:
                 guard !isNodeDisabled(owner), let onLink = text.el.handlers.onLink else { return false }
-                var tx = makeTx(at: now)
-                onLink(&state, box.link.id, &tx)
+                var tx = makeTx(at: now, source: owner)
+                invokeInputHandler(&tx, element: text.path) { state, tx in onLink(&state, box.link.id, &tx) }
                 applyTx(tx, at: now)
                 dirtyCommit(at: now, why: CommitWhy.input)
             default:
@@ -1632,7 +1975,8 @@ public extension Runtime {
             return true
         }
         switch action {
-        case .focus, .press, .expand, .collapse, .setValue, .scrollIntoView:
+        case .focus, .press, .expand, .collapse, .setValue, .scrollIntoView, .showContextMenu,
+             .scrollUp, .scrollDown, .scrollLeft, .scrollRight, .setScrollOffset:
             return false
         case .increment, .decrement:
             guard let flatIdx, !isNodeDisabled(flatIdx),
@@ -1644,8 +1988,8 @@ public extension Runtime {
                 updatedRange.value = min(max(updatedRange.value + Double(delta) * step, updatedRange.min), updatedRange.max)
                 flatNodes[flatIdx].el.a11yRange = updatedRange
             }
-            var tx = makeTx(at: now)
-            onStep(&state, delta, &tx)
+            var tx = makeTx(at: now, source: flatIdx)
+            invokeInputHandler(&tx) { state, tx in onStep(&state, delta, &tx) }
             applyTx(tx, at: now)
             dirtyCommit(at: now, why: CommitWhy.input)
             return true
@@ -1703,6 +2047,8 @@ private extension AccessibilityNode {
     func hasSameAppKitProperties(as old: Self) -> Bool {
         role == old.role && roleNameOverride == old.roleNameOverride &&
         roleDescription == old.roleDescription && isSecure == old.isSecure &&
+        proxyFlags == old.proxyFlags && verticalScroll == old.verticalScroll &&
+        horizontalScroll == old.horizontalScroll &&
         isModal == old.isModal && isDisabled == old.isDisabled &&
         isAriaDisabled == old.isAriaDisabled && isReadOnly == old.isReadOnly &&
         isRequired == old.isRequired && isMultiselectable == old.isMultiselectable &&
@@ -1716,7 +2062,8 @@ private extension AccessibilityNode {
         rowCount == old.rowCount && columnCount == old.columnCount &&
         rowIndex == old.rowIndex && columnIndex == old.columnIndex &&
         rowSpan == old.rowSpan && columnSpan == old.columnSpan &&
-        controls == old.controls && owns == old.owns &&
+        controls.elementsEqual(old.controls, by: TextUTF8Key.equalBytes) &&
+        owns.elementsEqual(old.owns, by: TextUTF8Key.equalBytes) &&
         Self.sameBytes(id, old.id) && Self.sameBytes(label, old.label) &&
         Self.sameBytes(value, old.value) && Self.sameBytes(help, old.help)
     }
@@ -1752,19 +2099,7 @@ public final class MacOSAccessibilityHost {
     /// Live regions hidden behind an open modal or muted on unchanged return (commit 41316d519).
     private var liveModal: [AccessibilityIdentity: AccessibilityTreeState.ModalLiveState] = [:]
     private var sentLiveSigs: [AccessibilityIdentity: UInt64] = [:]
-    private struct RuntimeStamp: Equatable {
-        var runtime: ObjectIdentifier
-        var commit: UInt64
-        var live: UInt64
-        var liveRange: UInt64
-        var focused: String?
-        var focusedLink: Int?
-        var viewport: Vec2
-        var count: Int
-    }
-    private var runtimeStamp: RuntimeStamp?
-    private var lastScroll: [String: Vec2] = [:]
-    private var wasAnimating = false
+    private var runtimeStamp: AccessibilityFrameStamp?
     private var refreshedFrames = false
     private var geometryRecords: [(entry: AppKitAccessibilityEntry, index: Int)]?
     private var lastCallbacks: MacOSAccessibilityCallbacks?
@@ -1786,6 +2121,12 @@ public final class MacOSAccessibilityHost {
     public private(set) var isActivated = false
     /// Called synchronously on the first reader query so a native host can supply its current tree.
     public var onActivate: (@MainActor () -> Void)?
+    internal var onDeactivate: (@MainActor () -> Void)?
+    private var applicationWindow: ApplicationAXRegistry.Window?
+    private var directViewActive = false
+    private var lease = DirectViewLease.inactive
+    private let queryClock = AccessibilityQueryClock()
+    internal var onReaderDeadlineChanged: (@MainActor () -> Void)?
     /// What the last update asked VoiceOver to say (`announcementRequested`), in order.
     public private(set) var lastSpoken: [(text: String, politeness: LiveRegionPoliteness)] = []
     /// How many times the announcer had been told to speak at the last update (the `Stamp`'s
@@ -1808,38 +2149,42 @@ public final class MacOSAccessibilityHost {
 
     public var watchesDisplayOptions: Bool { displayOptions?.isWatching ?? false }
 
-    /// Samples live range value bindings (`El.liveRangeValue`) without a view commit (commit 71ac99355).
-    private static func liveRangeFingerprint<State>(_ runtime: Runtime<State>) -> UInt64 {
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        for node in runtime.flatNodes {
-            if let binding = node.el._cold?.liveRangeValueBinding, let v = binding.peekF32() {
-                h ^= UInt64(v.bitPattern)
-                h = h &* 0x0000_0100_0000_01b3
-            }
-        }
-        return h
-    }
-
     /// AppKit requests screen rectangles, while the runtime paints in window coordinates.
     /// A pure scroll or moving window changes those rectangles between authored commits.
     @discardableResult
     internal func synchronize<State>(_ runtime: Runtime<State>, in view: NSView, force: Bool,
                                      callbacks: MacOSAccessibilityCallbacks) -> Bool {
-        let stamp = RuntimeStamp(runtime: ObjectIdentifier(runtime), commit: runtime.commitCount,
-                                 live: runtime.accessibilityLiveRevision,
-                                 liveRange: Self.liveRangeFingerprint(runtime),
-                                 focused: runtime.focusedPath, focusedLink: runtime.focusedLinkIndex,
-                                 viewport: runtime.viewport, count: runtime.flatNodes.count)
+        if directViewActive, let window = applicationWindow {
+            let now = ProcessInfo.processInfo.systemUptime
+            lease.activate(at: now)
+            let expired = lease.expired(at: now, workspaceActive: AppKitAccessibilityActivation.workspaceActive,
+                                        elapsed: queryClock.elapsed(at: now))
+            runtime.accessibilityActivity.scheduleReaderIdle(lease.deadline, hostTime: now,
+                                                             runtimeTime: runtime.currentTime)
+            if expired {
+                directViewActive = false
+                if AppKitAccessibilityActivation.registry.expireDirectView(window) {
+                    endDemand()
+                    return false
+                }
+            }
+        }
+        guard runtime.shouldSyncDesktopAccessibility(heldWords: heldWords) else { return false }
+        let announcement = runtime.nextNativeAnnouncement(held: heldWords)
+        let stamp = runtime.accessibilityFrameStamp(title: runtime.windowTitle, announcement: announcement)
         let transform = RuneAXTextField.viewToScreen(view)
-        let moved = viewTransform != transform || lastScroll != runtime.scrollOffsets || wasAnimating || runtime.isAnimating
-        lastScroll = runtime.scrollOffsets
-        wasAnimating = runtime.isAnimating
-        if !force, !heldWords, runtimeStamp == stamp, callbacks === lastCallbacks,
-           !announcementChanged(runtime.a11yAnnouncement) {
-            if !moved || refreshGeometry(runtime, transform: transform) { return false }
+        if !force, !heldWords, let stamp, let previous = runtimeStamp, stamp.sameContent(as: previous),
+           callbacks === lastCallbacks, !announcementChanged(announcement) {
+            let moved = viewTransform != transform || previous.presentation != stamp.presentation
+            if !moved || refreshGeometry(runtime, transform: transform) {
+                runtimeStamp = stamp
+                runtime.finishNativeAnnouncement()
+                return false
+            }
         }
         let tree = runtime.nativeAccessibilitySnapshot()
-        let held = update(tree: tree, announcement: runtime.a11yAnnouncement, parentView: view, callbacks: callbacks, transform: transform)
+        let held = update(tree: tree, announcement: announcement, parentView: view, callbacks: callbacks, transform: transform)
+        runtime.finishNativeAnnouncement(held: held)
         runtimeStamp = stamp
         return held
     }
@@ -1849,6 +2194,7 @@ public final class MacOSAccessibilityHost {
             var records: [(entry: AppKitAccessibilityEntry, index: Int)] = []
             records.reserveCapacity(entries.count)
             for entry in entries.values {
+                if entry.node.proxyFlags.contains(.geometryInSubtree) { return false }
                 guard let path = entry.node.runtimePath else {
                     // Only the window's invisible announcement has fixed geometry.
                     if entry.node.id == AccessibilityTreeState.announcerID { continue }
@@ -1909,6 +2255,7 @@ public final class MacOSAccessibilityHost {
                 entry.parent?.element?.cacheChildren(nil)
             }
             entry.element = element
+            element.trackAccessibilityReads(using: queryClock)
             if !node.actions.isEmpty || !node.customActions.isEmpty {
                 var ancestor: AppKitAccessibilityEntry? = entry
                 while let current = ancestor, !current.usesCallbacks {
@@ -2027,7 +2374,7 @@ public final class MacOSAccessibilityHost {
         func syncChildren(_ nodes: [AccessibilityNode], parent: AppKitAccessibilityEntry?, scope: AccessibilityIdentity?,
                           previous: [AppKitAccessibilityEntry], focused: inout AccessibilityIdentity?,
                           windowAnnouncer: Bool = false) -> (children: [AppKitAccessibilityEntry], changed: Bool) {
-            var occurrences: [String: Int] = [:]
+            var occurrences: [TextUTF8Key: Int] = [:]
             // Copy the prefix only when identity, order, or native proxy actually changes.
             var changed: [AppKitAccessibilityEntry]?
             for (index, node) in nodes.enumerated() {
@@ -2112,7 +2459,7 @@ public final class MacOSAccessibilityHost {
         let windowGroup = tree.id == "root" && tree.role == .group && tree.label == nil &&
             !tree.isFocusable && !tree.isFocused && !tree.isDisabled && tree.actions.isEmpty
         if windowGroup {
-            var rootOcc: [String: Int] = [:]
+            var rootOcc: [TextUTF8Key: Int] = [:]
             recordLive(previousTree, tree, AccessibilityIdentity(tree, parent: nil, occurrences: &rootOcc))
         }
         var visibleRoots = windowGroup ? tree.children : [tree]
@@ -2179,10 +2526,69 @@ public final class MacOSAccessibilityHost {
     /// An assistive client asked for the tree. The first time (AccessKit's activation), the next
     /// update holds the whole tree that client starts from.
     public func activate() {
+        let now = ProcessInfo.processInfo.systemUptime
+        queryClock.note(at: now)
+        if !directViewActive && (applicationWindow.map { AppKitAccessibilityActivation.registry.pinDirectView($0) } ?? true) {
+            directViewActive = true
+            lease.activate(at: now)
+            onReaderDeadlineChanged?()
+        }
+        beginDemand()
+    }
+
+    /// Install after the hosting view has configured its callbacks. The
+    /// application may already be active when a new overlay is created.
+    internal func registerApplicationAccessibility() {
+        guard applicationWindow == nil else { return }
+        AppKitAccessibilityActivation.install(on: NSApplication.shared)
+        let window = ApplicationAXRegistry.Window { [weak self] demand in
+            if demand { self?.beginDemand() }
+            else { self?.endDemand() }
+        }
+        applicationWindow = window
+        window.workspaceChanged = { [weak self] in
+            guard let self, case .heldByWorkspace = self.lease else { return }
+            self.lease.workspaceChanged(at: ProcessInfo.processInfo.systemUptime)
+            self.onReaderDeadlineChanged?()
+        }
+        if directViewActive && !AppKitAccessibilityActivation.registry.pinDirectView(window) {
+            directViewActive = false
+            lease = .inactive
+        }
+        AppKitAccessibilityActivation.registry.register(window)
+    }
+
+    private func beginDemand() {
         guard !isActivated else { return }
         isActivated = true
         if previousTree != nil { fullAnnouncement = true }
         onActivate?()
+    }
+
+    private func endDemand() {
+        guard isActivated && !directViewActive else { return }
+        isActivated = false
+        lease = .inactive
+        for entry in entries.values { entry.element?.invalidate() }
+        entries.removeAll()
+        roots.removeAll()
+        previousTree = nil
+        lastFocusedId = nil
+        lastCallbacks = nil
+        runtimeStamp = nil
+        geometryRecords = nil
+        viewTransform = nil
+        liveModal.removeAll()
+        sentLiveSigs.removeAll()
+        fullAnnouncement = true
+        heldWords = false
+        announcerLabel = nil
+        sentAnnouncementCount = 0
+        lastSpoken.removeAll()
+        #if DEBUG
+        materializedCount = 0
+        #endif
+        onDeactivate?()
     }
 
     // MARK: - Native Child NSView Exposure (`vendor/accesskit_macos.patch`, commit 80f235400)

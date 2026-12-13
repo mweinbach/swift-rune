@@ -34,7 +34,19 @@ public struct PointerIntRect: Sendable, Equatable {
 }
 
 /// Thread-safe pointer mailbox (`crates/rune/src/input/pointer_observer.rs`).
-/// Global movement outside the canvas wakes the owner only on exit or a followed-display change,
+/// Crossing displays and following every pointer sample have different
+/// costs. Only the former requires a display bounds snapshot.
+public enum FollowMode: Equatable, Sendable {
+    case none, displayChange, continuous
+    public init(_ options: OverlayOptions) {
+        if options.resolvedPlacement?.isFollowPointer == true { self = .continuous }
+        else { self = options.followPointer ? .displayChange : .none }
+    }
+    public var isActive: Bool { self != .none }
+    public var needsDisplays: Bool { self == .displayChange }
+}
+
+/// Global movement outside the canvas is filtered according to FollowMode,
 /// and `wake` is always invoked outside the internal lock.
 public final class PointerObserver: @unchecked Sendable {
     public enum Presence: Sendable, Equatable {
@@ -62,11 +74,11 @@ public final class PointerObserver: @unchecked Sendable {
             point: (Int32, Int32),
             canvas: PointerIntRect,
             displays: [PointerIntRect],
-            follow: Bool
+            follow: FollowMode
         ) -> (next: Presence, interested: Bool) {
             let onCanvas = canvas.contains(point)
             let hitDisplay = displays.firstIndex { $0.contains(point) } ?? self.display
-            let changed = follow && hitDisplay != self.display
+            let changed = follow == .continuous || (follow.needsDisplays && hitDisplay != self.display)
             let next: Presence
             if onCanvas {
                 next = .onCanvas(display: hitDisplay)
@@ -82,7 +94,7 @@ public final class PointerObserver: @unchecked Sendable {
     private struct SampleState {
         var canvas: PointerIntRect = PointerIntRect(0, 0, 0, 0)
         var displays: [PointerIntRect] = []
-        var follow: Bool = false
+        var follow: FollowMode = .none
         var presence: Presence = .outside
         var last: (Int32, Int32)? = nil
         var pending: (Int32, Int32)? = nil
@@ -105,6 +117,10 @@ public final class PointerObserver: @unchecked Sendable {
 
     /// Returns `true` when canvas bounds or `follow` differ from the configured observer geometry.
     public func needsGeometry(canvas: PointerIntRect, follow: Bool) -> Bool {
+        needsGeometry(canvas: canvas, follow: follow ? .displayChange : .none)
+    }
+
+    public func needsGeometry(canvas: PointerIntRect, follow: FollowMode) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return sample.canvas != canvas || sample.follow != follow
@@ -112,6 +128,10 @@ public final class PointerObserver: @unchecked Sendable {
 
     /// Updates canvas/display rectangles and follow mode, clearing the last deduplicated sample if geometry changed.
     public func configure(canvas: PointerIntRect, displays: [PointerIntRect], follow: Bool) {
+        configure(canvas: canvas, displays: displays, follow: follow ? .displayChange : .none)
+    }
+
+    public func configure(canvas: PointerIntRect, displays: [PointerIntRect], follow: FollowMode) {
         lock.lock()
         if sample.canvas != canvas || sample.displays != displays || sample.follow != follow {
             sample.last = nil
@@ -120,6 +140,16 @@ public final class PointerObserver: @unchecked Sendable {
         sample.displays = displays
         sample.follow = follow
         lock.unlock()
+    }
+
+    /// End a watch without losing its configured geometry. A later watch must
+    /// report an initial hit even if the cursor did not move while hidden.
+    internal func resetSamples() {
+        lock.withLock {
+            sample.pending = nil
+            sample.last = nil
+            sample.presence = .outside
+        }
     }
 
     /// Consumes and clears the latest pending pointer observation.
@@ -144,8 +174,8 @@ public final class PointerObserver: @unchecked Sendable {
         sample.presence = nextPresence
         if interested && sample.last.map({ $0.0 != point.0 || $0.1 != point.1 }) ?? true {
             sample.last = point
+            shouldWake = sample.pending == nil
             sample.pending = point
-            shouldWake = true
         } else {
             shouldWake = false
         }
@@ -235,8 +265,9 @@ public enum KeyDiagnostics {
         el.virtualEstimate == nil
     }
 
-    /// Returns `true` when no parent in `root` has two sibling children sharing a key (`key_diagnostics::clean`).
-    public static func clean<State>(_ root: borrowing El<State>) -> Bool {
+    /// Swift's path tables need byte-distinct aliases even for equivalent
+    /// spellings which are valid authored siblings.
+    static func storageIsClean<State>(_ root: borrowing El<State>) -> Bool {
         if let owner = root.memoLayoutChildren, owner.matches(root.children) {
             return !owner.traits.contains(.duplicateKeys) && !(checksSiblings(root) && owner.duplicateSiblings)
         }
@@ -264,6 +295,12 @@ public enum KeyDiagnostics {
         }
     }
 
+    /// Returns `true` when siblings have unique authored UTF-8 key bytes.
+    public static func clean<State>(_ root: borrowing El<State>) -> Bool {
+        if storageIsClean(root) { return true }
+        return find(in: copy root).isEmpty
+    }
+
     /// Alias for `clean(_:)`.
     public static func isClean<State>(_ root: El<State>) -> Bool {
         clean(root)
@@ -271,19 +308,29 @@ public enum KeyDiagnostics {
 
     /// Collects per-parent duplicate sibling key diagnostics under `root` (`key_diagnostics::find` / `warnings`).
     public static func find<State>(in root: El<State>, path: String? = nil) -> [DuplicateKeyWarning] {
-        guard !clean(root) else { return [] }
+        find(in: root, path: path, onDuplicate: { _ in })
+    }
+
+    private static func find<State>(
+        in root: El<State>, path: String?, onDuplicate: (DuplicateKey) -> Void
+    ) -> [DuplicateKeyWarning] {
+        guard !storageIsClean(root) else { return [] }
         var out: [DuplicateKeyWarning] = []
         var pending = [(root, path ?? root.keyId ?? "#0")]
         while let (el, path) = pending.popLast() {
             if checksSiblings(el) {
-                var firstIdx: [String: Int] = [:]
-                var dupPaths: [String: [String]] = [:]
-                var order: [String] = []
+                var firstIdx: [TextUTF8Key: Int] = [:]
+                var dupPaths: [TextUTF8Key: [String]] = [:]
+                var order: [TextUTF8Key] = []
                 for (idx, child) in el.children.enumerated() {
-                    guard let k = child.storageKeyId else { continue }
-                    let authored = child.keyId ?? k
+                    guard let authored = child.keyId else { continue }
+                    let k = TextUTF8Key(authored)
                     let childPath = "\(path)/\(authored)"
                     if let first = firstIdx[k] {
+                        onDuplicate(DuplicateKey(
+                            key: authored, parentPath: path, siblingCount: el.children.count,
+                            message: "duplicate sibling key \"\(authored)\" under \"\(path)\": first at #\(first), again at #\(idx)"
+                        ))
                         if dupPaths[k] == nil {
                             order.append(k)
                             dupPaths[k] = ["\(path)/\(authored)#\(first)"]
@@ -295,14 +342,14 @@ public enum KeyDiagnostics {
                 }
                 for k in order {
                     let paths = dupPaths[k] ?? []
-                    let authored = firstIdx[k].flatMap { el.children[$0].keyId } ?? k
+                    let authored = k.source
                     let msg = "duplicate sibling key \"\(authored)\" under \"\(path)\": give siblings unique keys"
                     out.append(DuplicateKeyWarning(key: authored, count: paths.count, paths: paths, message: msg))
                 }
             }
             for idx in el.children.indices.reversed() {
                 let child = el.children[idx]
-                if !clean(child) {
+                if !storageIsClean(child) {
                     let segment = child.keyId ?? "#\(idx)"
                     pending.append((child, "\(path)/\(segment)"))
                 }
@@ -364,12 +411,40 @@ public enum KeyDiagnostics {
         let warning: String
     }
 
-    static func repair<State>(_ root: El<State>, at mountedPath: String?, onRename: (Rename) -> Void)
+    static func repair<State>(_ root: El<State>, at mountedPath: String?,
+                              onDuplicate: (DuplicateKey) -> Void = { _ in }, onRename: (Rename) -> Void)
         -> (tree: El<State>, warnings: [DuplicateKeyWarning]) {
-        let warns = find(in: root, path: mountedPath)
-        guard !warns.isEmpty else { return (root, []) }
+        guard !storageIsClean(root) else { return (root, []) }
+        let warns = find(in: root, path: mountedPath, onDuplicate: onDuplicate)
         func repairChildren(_ copy: inout El<State>, path: String) {
             if checksSiblings(copy) && !uniqueSiblings(copy.children) {
+                // Swift String dictionaries equate canonically equivalent
+                // Unicode. Reserve distinct internal paths for just those
+                // siblings, leaving ordinary Unicode keys and IDs untouched.
+                var firstSpelling: [String: String] = [:]
+                var collisions = Set<String>()
+                for child in copy.children {
+                    guard let key = child.storageKeyId, key.utf8.contains(where: { $0 >= 0x80 }) else { continue }
+                    if let first = firstSpelling[key] {
+                        if !first.utf8.elementsEqual(key.utf8) { collisions.insert(key) }
+                    } else {
+                        firstSpelling[key] = key
+                    }
+                }
+                if !collisions.isEmpty {
+                    for index in copy.children.indices {
+                        guard let key = copy.children[index].storageKeyId,
+                              let authored = copy.children[index].keyId else { continue }
+                        // Reservations such as “é#dup1” must live in the
+                        // same key space as generated duplicate suffixes.
+                        if !collisions.contains(key) {
+                            guard let marker = key.range(of: "#dup", options: .backwards),
+                                  collisions.contains(String(key[..<marker.lowerBound])),
+                                  Int(key[marker.upperBound...]) != nil else { continue }
+                        }
+                        copy.children[index].assignStoredKey(VirtualRowKeyEncoding.storageKey(authored), authored: authored)
+                    }
+                }
                 var keyedIndices: [Int] = []
                 var keyedStrings: [String] = []
                 var authoredByStorage: [String: String] = [:]
@@ -408,7 +483,7 @@ public enum KeyDiagnostics {
         var parents: [(node: El<State>, path: String, child: Int)] = []
         while true {
             if nextChild == 0 { repairChildren(&node, path: path) }
-            if let i = (nextChild..<node.children.count).first(where: { !clean(node.children[$0]) }) {
+            if let i = (nextChild..<node.children.count).first(where: { !storageIsClean(node.children[$0]) }) {
                 parents.append((node, path, i))
                 node = node.children[i]
                 path += "/" + (node.storageKeyId.map { "@\($0)" } ?? String(i))

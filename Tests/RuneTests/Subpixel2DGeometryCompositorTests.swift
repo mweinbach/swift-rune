@@ -632,13 +632,13 @@ struct Subpixel2DGeometryCompositorTests {
         )
 
         func cpuCompositeReference(_ geom: RenderSubpixelGeometry) throws -> [UInt8] {
-            let tileInst = RenderInstance(
-                rect: SIMD4(0, 0, Float(logicalW * 3), Float(logicalH)),
-                radii: SIMD4(0, 0, 1, 1),
-                fill: SIMD4(1, 1, 1, 1),
-                border: SIMD4(Float(baseFill.record), 0, 0, 4),
-                params: SIMD4(0, KIND_GLYPH, 0, 1)
-            )
+            // Mode 4 is also used for direct BGR glyphs. A queued atlas
+            // fill selects the composite tile path and rounds to R8.
+            let tileInst = QueuedOutlineFill(
+                rect: SIMD4(0, 0, UInt32(logicalW * 3), UInt32(logicalH)),
+                fill: fillJob.fill
+            ).instance
+            #expect(tileInst.params.w < 0)
             let tileScene = CpuBootScene(
                 instances: [tileInst],
                 size: (logicalW * 3, logicalH),

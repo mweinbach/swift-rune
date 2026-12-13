@@ -1,21 +1,65 @@
 #ifndef RUNE_DESKTOP_TEXT_H
 #define RUNE_DESKTOP_TEXT_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if !defined(__wasi__) && (defined(_WIN32) || defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__))
+#define RUNE_FONT_NATIVE_WORKER 1
+// Nonzero transfers context to one detached thread. Failure leaves it with the caller.
+int32_t rune_font_start_worker(void (*run)(void *), void *context);
+#endif
+
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
+// The visitor runs synchronously. UTF-8 name and path pointers are borrowed for
+// the call. The path may be absent on hosts with non-file-backed font faces.
+typedef void (*RuneDesktopFontVisitor)(void *context, const char *family, const char *path,
+    uint32_t face_index, float weight, float minimum_weight, float maximum_weight,
+    int32_t italic, int32_t monospace);
+void rune_desktop_visit_installed_fonts(void *context, RuneDesktopFontVisitor visit);
+// Writes a NUL-terminated family name when the host maps this character to an
+// available non-.notdef face. Returns the UTF-8 length or zero on a miss.
+int32_t rune_desktop_fallback_family(uint32_t scalar, const char *locale, int32_t mono,
+    char *family, int32_t capacity);
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__)
+// Fontconfig's FC_RGBA value after applying pattern and font defaults.
+int32_t rune_fontconfig_rgba(void);
 #endif
 
 // A single styled line. Lengths and cursor indices are UTF-8 byte offsets.
 // All coordinates are device pixels, x increases right and y increases down.
 // The logical origin of the line is its top left, including for RTL text.
 typedef struct RuneDesktopLine RuneDesktopLine;
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+// Returns a borrowed feature string valid until the next callback or return
+// from apply_families. A null pointer preserves the explicit line features.
+typedef const char *(*RuneDesktopFamilyResolver)(void *context, const char *family, float *scale);
+void rune_desktop_line_apply_families(RuneDesktopLine *line,
+    RuneDesktopFamilyResolver resolve, void *context);
+// Synchronously visits the actual fallback family at a UTF-8 offset. The name
+// is borrowed for the call only. Missing or empty runs produce no callback.
+typedef void (*RuneDesktopFamilyVisitor)(void *context, const char *family);
+void rune_desktop_line_family_at(RuneDesktopLine *line, int32_t byte,
+    RuneDesktopFamilyVisitor visit, void *context);
+#endif
 #if defined(_WIN32)
-// Windows' system ICU dictionaries load off the frame thread. Word ends are
-// UTF-16 offsets. A negative count leaves the caller's rule-based fallback active.
-void rune_windows_segmenter_start(void);
-void rune_windows_segmenter_presented(void);
-int32_t rune_windows_word_ends(const uint16_t *text, int32_t units, int32_t *ends);
-int32_t rune_windows_visual_word_breaks(const uint16_t *text, int32_t units, uint8_t *flags);
+int32_t rune_windows_fallback_family_with_scale(uint32_t scalar, const char *locale, int32_t mono,
+    char *family, int32_t capacity, float *scale);
+#endif
+#if defined(_WIN32)
+// Active (0) and idle (1) keep up to 64 warm faces. Hidden (2) always
+// retires the loader, preserving registrations and previously shaped lines.
+void rune_windows_trim_text_cache(int32_t mode);
+uint32_t rune_windows_loader_file_count(void);
+int32_t rune_windows_direct_write_available(void);
+// UTF-16 offsets into one script run. The caller warms each requested
+// language off the frame thread before its first synchronous use.
+int32_t rune_windows_dictionary_word_ends(int32_t language, const uint16_t *text,
+    int32_t units, int32_t *ends, int32_t reuse);
 enum {
     RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT = 0,
     RUNE_WINDOWS_PIXEL_GEOMETRY_RGB = 1,
@@ -74,10 +118,48 @@ int32_t rune_browser_line_mask_ink(const RuneDesktopLine *line, int32_t x, int32
     int32_t width, int32_t height, uint32_t rgb, uint8_t *pixels);
 void rune_browser_host_wake(double delay_seconds);
 #if defined(RUNE_BROWSER_TEXT)
+// Guest operations use signed 32-bit arguments and bounded memory copies.
+int32_t rune_browser_highlights(int32_t instance, int32_t op, int32_t a, int32_t b,
+                                int32_t c, uint8_t *buffer, int32_t length);
+
+int32_t rune_browser_mermaid(int32_t op, uint64_t argument,
+                            const uint8_t *source, int32_t source_length,
+                            const uint8_t *style, int32_t style_length,
+                            uint8_t *out, int32_t capacity);
+
+// Returns the required UTF-8 length or -1 when the browser lacks the locale.
+// Writes no partial output when capacity is too small.
+int32_t rune_browser_intl(int32_t op, const uint8_t *tag, size_t tag_len,
+                          const uint8_t *input, size_t input_len, int32_t digits,
+                          uint8_t *output, size_t capacity);
+// Set the browser app badge, or clear it on zero. Returns zero if the operation is unsupported.
+int32_t rune_browser_app_badge(uint32_t count);
+// Offset east of UTC in seconds at the given instant, or NaN outside Date's range.
+double rune_browser_timezone_offset(double epoch_milliseconds);
+// Compare UTF-8 names. Return -1, 0, 1 or 2 if the browser declines the locale.
+int32_t rune_browser_compare_names(const char *a, size_t a_len, const char *b, size_t b_len,
+                                    const char *language, size_t language_len);
+// A NULL key selects the page pathname. A missing reload snapshot returns -1.
+int32_t rune_browser_dev_state_length(const char *key, size_t length);
+int32_t rune_browser_dev_state_read(uint8_t *output, size_t length);
+int32_t rune_browser_storage_op(int32_t op, const char *key, size_t key_len,
+                                const char *value, size_t value_len, uint32_t *size);
+int32_t rune_browser_storage_read(uint8_t *output, size_t length);
+int32_t rune_browser_storage_request(int32_t op, uint32_t token);
+// Synchronously draws a checked color-icon plan into straight RGBA8 pixels.
+int32_t rune_browser_color_icon_rgba(const uint8_t *plan, int32_t length, int32_t px, uint8_t *output);
 // Synchronous browser spell request. READ consumes the sized response.
 int32_t rune_browser_spell_request(int32_t op, const uint8_t *input, int32_t length);
 void rune_browser_spell_read(uint8_t *output, int32_t length);
+// A null family clears previous weight declarations for this reactor.
+void rune_browser_font_weight(const char *family, float weight, float low, float high);
+// Modes 0/1 select eager and post-presentation loads. Modes 2/3 select demand and additive demand.
 void rune_browser_font_url(const char *url, int32_t late);
+void rune_browser_note_panic(const char *message, size_t message_len, const char *location, size_t location_len,
+                             const char *phase, size_t phase_len);
+uint32_t rune_browser_native_view(uint32_t operation, uint64_t id, const char *element, size_t length);
+void rune_browser_document_color_scheme(int32_t dark);
+int32_t rune_browser_history(int32_t op, const char *url, size_t length, uint8_t *output, size_t capacity);
 // Browser dictionary segmentation. Text is UTF-8, the query and its result use UTF-16.
 void rune_browser_word_range(const uint8_t *text, int32_t length, int32_t position, int32_t bounds[2]);
 // Refines the UAX #14 break flags (one per UTF-16 boundary) inside dictionary-script runs.
@@ -121,11 +203,29 @@ RuneDesktopLine *rune_desktop_line_create(const char *utf8, int32_t length,
     const char *family, float size_px, int32_t weight, int32_t italic,
     int32_t mono, int32_t direction);
 #if defined(__linux__) && !defined(__ANDROID__)
+// Visit actual shaped font runs that support point-size tracking. Table bytes are
+// borrowed and valid only for the duration of the synchronous visitor call.
+typedef void (*RuneLinuxTrackVisitor)(void *context, int32_t offset, int32_t length,
+    const uint8_t *table, uint32_t bytes, uint16_t units_per_em);
+void rune_linux_line_visit_tracks(const RuneDesktopLine *line,
+    RuneLinuxTrackVisitor visitor, void *context);
+typedef void (*RuneLinuxFamilyTrackVisitor)(void *context, int32_t offset, int32_t length,
+    const uint8_t *table, uint32_t bytes, uint16_t units_per_em, const char *family);
+void rune_linux_line_visit_family_tracks(const RuneDesktopLine *line,
+    RuneLinuxFamilyTrackVisitor visitor, void *context);
+// Tight horizontal ink bounds, without a raster tile or antialias guard.
+int32_t rune_linux_symbol_bounds(const RuneDesktopLine *line, int32_t start, int32_t end,
+    float *left, float *right);
+
 RuneDesktopLine *rune_linux_line_create_configured(const char *utf8, int32_t length,
     const char *family, float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction,
     const char *language, const char *features, const char *variations);
 #endif
 #if defined(__wasi__)
+// explicit_inter is derived before appending or resolving fallback families.
+RuneDesktopLine *rune_browser_line_create_for_stack(const char *utf8, int32_t length,
+    const char *family, float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction,
+    const char *language, const char *features, const char *variations, int32_t explicit_inter);
 RuneDesktopLine *rune_browser_line_create_configured(const char *utf8, int32_t length,
     const char *family, float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction,
     const char *language, const char *features, const char *variations);

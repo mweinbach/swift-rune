@@ -6,6 +6,16 @@
 // and mapping widget anchors through `TextEdit.displayMap()` (`el/text/pills.rs`). The `El`
 // modifier, child placement, and pointer routing are runtime (S1) work built on these.
 
+/// Height of a block attached to a line in a multiline text field.
+public enum LineWidgetHeight: Sendable, Hashable {
+    /// Reserve this many logical points and force the child to that height.
+    case fixed(Float)
+    /// Measure the child at the field's content width with unconstrained height.
+    case auto
+
+    public init(_ height: Float) { self = .fixed(height) }
+}
+
 /// A full-width block widget reserved below the visual line holding UTF-8 byte offset `at` of a
 /// text field, bound to direct child ordinal `child` (`rune_text::LineWidgetRun`).
 public struct LineWidgetRun: Sendable, Hashable {
@@ -13,12 +23,15 @@ public struct LineWidgetRun: Sendable, Hashable {
     public var at: Int
     /// Gap height in logical points.
     public var height: Float
+    /// Recompute the gap from the child's laid-out height on each layout pass.
+    public var auto: Bool
     /// Direct child ordinal on the text element.
     public var child: Int
 
-    public init(at: Int, height: Float, child: Int) {
+    public init(at: Int, height: Float, child: Int, auto: Bool = false) {
         self.at = at
         self.height = height
+        self.auto = auto
         self.child = child
     }
 }
@@ -90,7 +103,7 @@ public enum LineWidgetLayout {
     public static func place(lines: [LineWidgetLine], widgets: [LineWidgetRun], scale: Float) -> LineWidgetPlacement {
         guard !lines.isEmpty else { return .empty }
         let valid = widgets.enumerated()
-            .filter { $0.element.height.isFinite && $0.element.height > 0 }
+            .filter { $0.element.auto || ($0.element.height.isFinite && $0.element.height > 0) }
             .sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }
             .map(\.element)
         guard !valid.isEmpty else {
@@ -109,7 +122,7 @@ public enum LineWidgetLayout {
             shift.append(acc)
             var wy = line.bottom + acc
             for w in gapsBelow[i] {
-                let gh = w.height * scale
+                let gh = w.height.isFinite && w.height > 0 ? w.height * scale : 0
                 placed.append(PlacedLineWidget(child: w.child, y: wy, height: gh))
                 wy += gh
                 acc += gh
@@ -148,7 +161,10 @@ public enum LineWidgetLayout {
         }
         for w in widgets {
             mix(UInt64(truncatingIfNeeded: w.at))
-            mix(UInt64(w.height.bitPattern))
+            // A fixed gap snaps to the device grid. An automatic one
+            // preserves the child's exact height. Keep fixed hashes stable.
+            let height = UInt64(w.height.bitPattern)
+            mix(w.auto ? height | (1 << 32) : height)
         }
         return h
     }
@@ -168,7 +184,7 @@ extension TextEdit {
             let modelAt = min(max(0, w.at), text.utf8.count)
             let disp = map?.modelToDisplay(modelAt) ?? modelAt
             let at = DisplayTransforms.floorCharBoundary(content, min(disp, contentLen))
-            return LineWidgetRun(at: at, height: w.height, child: w.child)
+            return LineWidgetRun(at: at, height: w.height, child: w.child, auto: w.auto)
         }
     }
 }

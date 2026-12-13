@@ -36,26 +36,53 @@ extension Runtime {
         fromPointer: Bool,
         at now: Double
     ) -> Bool {
-        guard let editLens = node.el.handlers.editLens else { return false }
-        var edit = editLens.get(state)
-        let isSecure = node.el.isSecure || edit.isSecure
+        guard !node.effectiveInert, !node.isHidden, !isNodeDisabled(node.index),
+              let editLens = node.el.handlers.activeEditLens(in: state) else { return false }
+        fillTextNearNode(node.index)
+        let focusChanged = focusedPath != node.path
+        let previous = editLens.get(state)
+        var edit = previous
+        let isSecure = isInSecureTextQuerySubtree(node.index) || edit.isSecure
+        let readOnly = isNodeReadOnly(node.index)
         if isSecure {
             edit.isSecure = true
             if node.el.isRevealed { edit.isRevealed = true }
         }
 
-        let spellEnabled = (node.el.spellcheck || node.el.isSpellcheck) && !isSecure
-
-        if fromPointer {
-            let hit = textCaretHit(node: node, windowPos: windowPos, edit: edit)
+        let spellEnabled = (node.el.spellcheck || edit.spellcheckEnabled) && !isSecure && !readOnly && edit.preedit == nil
+        let exclusions = node.el.spellExclusions(for: edit)
+        let checker = fieldSpelling.checker ?? .shared
+        func suggestionsForHit(in value: TextEdit, at offset: Int) -> (range: Range<Int>, word: String, suggestions: [String])? {
+            guard spellEnabled, !exclusions.fullyCovers(0..<value.textByteCount) else { return nil }
+            let ranges = checker.misspelledUTF8Ranges(in: value.text)
+            guard let range = ranges.first(where: {
+                $0.lowerBound >= 0 && $0.upperBound <= value.textByteCount &&
+                    $0.lowerBound <= offset && offset <= $0.upperBound && !exclusions.overlaps($0)
+            }) else { return nil }
+            let word = String(decoding: value.text.utf8.dropFirst(range.lowerBound).prefix(range.count), as: UTF8.self)
+            return (range, word, checker.suggestions(for: word))
+        }
+        var hitOffset: Int?
+        if fromPointer && edit.preedit == nil {
+            let result = inputHit(node: node, windowPos: windowPos, edit: edit, glyph: textMenus && !isSecure)
+            let hit = result.hit
+            if !isSecure { hitOffset = hit.utf8Offset }
             let offset = hit.utf8Offset
             let sel = edit.selectedUTF8Range
             if !edit.hasSelection || offset < sel.lowerBound || offset > sel.upperBound {
                 var hitWordRange: Range<Int>? = nil
                 if spellEnabled {
-                    var spellProbe = edit
-                    spellProbe.spellcheckEnabled = true
-                    hitWordRange = spellProbe.spellingSuggestions(atUTF8Offset: offset)?.range
+                    hitWordRange = suggestionsForHit(in: edit, at: offset)?.range
+                }
+                // A tap in blank space can resolve to the end of a word.
+                // Select a word only when the painted glyph itself was hit.
+                if textMenus, hitWordRange == nil, let glyph = result.glyph, !isSecure {
+                    let displayEdit = node.el.withEditDisplayOverrides(edit)
+                    let (lo, hi) = inputWordUnit(displayEdit, model: glyph, display: result.display)
+                    if lo < hi, hi <= edit.text.utf8.count {
+                        let word = String(decoding: edit.text.utf8.dropFirst(lo).prefix(hi - lo), as: UTF8.self)
+                        if word.contains(where: { !$0.isWhitespace }) { hitWordRange = lo..<hi }
+                    }
                 }
                 if let range = hitWordRange {
                     edit.setCursor(utf8Offset: range.lowerBound, extendSelection: false)
@@ -63,28 +90,38 @@ extension Runtime {
                 } else {
                     edit.setCursor(hit)
                 }
-                editLens.set(&state, edit)
+                writeEdit(edit, through: editLens, source: node.index)
             }
-            if focusedPath != node.path {
-                let prevNode = focusedPath.flatMap { nodeByPath[$0] }.map { flatNodes[$0] }
-                handleKitFocusTransition(prevNode: prevNode, newPath: node.path, at: now)
-                assignFocusPath(node.path, keyboard: false)
-                focusedKey = node.key
+        }
+        if fromPointer {
+            if focusChanged {
+                setFocus(path: node.path, keyboard: false, at: now)
                 focusedLinkIndex = nil
-                imeReset = true
             }
             focusVisible = false
             hoveredHighlightActive = false
         }
 
-        let spellToggle = resolveNearestOnSpellcheck(from: node.index)
-        let languagesHook = resolveNearestOnSpellcheckLanguages(from: node.index)
+        let selectionChanged = previous.anchor != edit.anchor || previous.cursor != edit.cursor
+        if selectionChanged {
+            notifyInputSelectionChange(node.el, at: now)
+            guard node.el.handlers.editIsAvailable?(state) != false else { return true }
+        }
+        if node.el.fieldMenuDisabled {
+            if textMenus && selectionChanged { selectionState.coordinator.touchSelectionRevision &+= 1 }
+            if focusChanged || selectionChanged {
+                pendingCommitKind = pendingCommitKind.instant()
+                dirtyCommit(at: now, why: CommitWhy.input)
+                return true
+            }
+            return false
+        }
+        let spellToggle = readOnly ? nil : resolveNearestOnSpellcheck(from: node.index)
+        let languagesHook = spellToggle == nil ? nil : resolveNearestOnSpellcheckLanguages(from: node.index)
 
-        var checkEdit = edit
-        checkEdit.spellcheckEnabled = spellEnabled
         let spellingHit: (range: Range<Int>, word: String, suggestions: [String])? = spellEnabled
             ? {
-                guard let hit = checkEdit.spellingSuggestions(atUTF8Offset: edit.cursor) else { return nil }
+                guard let hit = suggestionsForHit(in: edit, at: edit.cursor) else { return nil }
                 if edit.hasSelection && edit.selectedUTF8Range != hit.range { return nil }
                 return hit
             }()
@@ -105,14 +142,10 @@ extension Runtime {
                 .separator()
         }
 
-        let readOnly = isReadOnlyField(node.el)
-        let canCopy = edit.hasSelection && !isSecure
+        let canCopy = edit.hasAnySelection && !isSecure
         let canCut = canCopy && !readOnly
-        let pasteContent = boundClipboard?.readRich(sanitizeUntrustedHTML: true).content ?? clipboard
-        let canPaste = !readOnly && (!pasteContent.text.isEmpty
-            || !(pasteContent.html ?? "").isEmpty
-            || !(pasteContent.rtf ?? "").isEmpty
-            || pasteContent.image != nil)
+        // Query the OS clipboard only after a user chooses Paste.
+        let canPaste = !readOnly
         menu = menu
             .item("cut", RuneLabels.shared.label(for: .cut), enabled: canCut, keyEquivalent: "mod+x")
             .item("copy", RuneLabels.shared.label(for: .copy), enabled: canCopy, keyEquivalent: "mod+c")
@@ -127,22 +160,29 @@ extension Runtime {
                 .separator()
                 .item("spellcheck", RuneLabels.shared.label(for: .spellcheck), checked: toggle.enabled)
         }
-        let availableLanguages = SpellChecker.shared.availableLanguages()
-        if languagesHook != nil && !availableLanguages.isEmpty {
-            if spellToggle == nil {
-                menu = menu.separator()
-            }
+        let availableLanguages = languagesHook == nil ? [] : SpellChecker.shared.availableLanguages()
+        if !availableLanguages.isEmpty {
             let current = SpellChecker.shared.languages()
             capturedLanguages = current
             let localeId = RuneLabels.shared.locale
-            let named = availableLanguages.map { tag -> (tag: String, title: String) in
-                let labelTitle = RuneLabels.shared.label(for: .language(tag))
-                let custom = (labelTitle != tag) ? labelTitle : nil
-                let localized = localeId.flatMap { Locale(identifier: $0).localizedString(forIdentifier: tag) }
+            var named = availableLanguages.map { tag -> (tag: String, title: String) in
+                let custom = RuneLabels.shared.named(.language(tag))
+                let localized = localeId.flatMap {
+                    SpellChecker.shared.languageName(for: tag, in: $0) ?? Locale(identifier: $0).localizedString(forIdentifier: tag)
+                }
                 return (tag, custom ?? localized ?? SpellChecker.shared.languageName(for: tag))
-            }.sorted {
-                $0.title.localizedStandardCompare($1.title) == .orderedAscending
             }
+            #if os(Windows)
+            if let localeId {
+                var pairs = named.map { ($0.title, $0.tag) }
+                SpellChecker.shared.sortNames(&pairs, in: localeId)
+                named = pairs.map { (tag: $0.1, title: $0.0) }
+            } else {
+                named.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            }
+            #else
+            named.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            #endif
             var sub = PopupMenu()
             for entry in named {
                 let isChecked = current.contains { $0.caseInsensitiveCompare(entry.tag) == .orderedSame }
@@ -177,7 +217,7 @@ extension Runtime {
         )
         let fieldCtx = FieldMenuContext(
             point: menuPress,
-            hitOffset: fromPointer ? textCaretHit(node: node, windowPos: windowPos, edit: edit).utf8Offset : edit.cursor,
+            hitOffset: hitOffset,
             caret: edit.cursor,
             selection: edit.selectedUTF8Range,
             misspelledWord: targetWordRange
@@ -185,90 +225,73 @@ extension Runtime {
 
         // Element-level `El.fieldMenu` customization (`86df731b7`).
         if let custom = node.el.handlers.onFieldMenu {
-            menu = custom.build(&state, fieldCtx, menu)
+            menu = custom.build(&turnState, fieldCtx, menu)
+            if menu.entries.isEmpty {
+                // A custom builder can decline the menu after updating the model.
+                // Do not dispatch an empty menu to native or application fallbacks.
+                dirtyCommit(at: now, why: CommitWhy.input)
+                return true
+            }
         }
 
-        let pendingIntercept = PendingFieldMenuIntercept(
-            targetPath: targetPath,
-            context: fieldCtx,
-            menu: menu,
-            windowPos: windowPos,
-            wordRange: targetWordRange,
-            word: targetWord,
-            suggestions: targetSuggestions,
-            spellToggleEnabled: spellToggle?.enabled,
-            capturedLanguages: capturedLanguages
-        )
-
-        // App-level `App.onFieldMenu` interception (`00af793d2`).
-        if let interceptor = sync2921.fieldMenuInterceptor {
-            sync2921.activeFieldMenuIntercept = pendingIntercept
-            let request = FieldMenuRequest(
-                fieldKey: node.key,
-                fieldPath: targetPath,
-                point: menuPress,
-                menu: menu
-            )
-            var tx = makeTx(at: now, button: .secondary)
-            interceptor(&state, request, &tx)
-            applyTx(tx, at: now)
-            return true
-        }
-
-        enqueuePopupRequest(ErasedPopupRequest(
+        let custom = node.el.handlers.onFieldMenu
+        let request = ErasedPopupRequest(
             menu: menu,
             anchor: .point(windowPos.x, windowPos.y),
             onPick: { [weak self] _, pickedId, tx in
-                guard let self, let pickedId else { return }
-                let builtins: Set<String> = ["cut", "copy", "paste", "select-all", "learn-spelling", "spellcheck"]
+                guard let self, let pickedId, self.menuFieldIsLive(targetPath) else { return }
+                if self.focusedPath != targetPath {
+                    self.setFocus(path: targetPath, keyboard: false, at: self.currentTime)
+                }
+                let builtins: Set<String> = ["cut", "copy", "paste", "select-all", "learn-spelling", "spellcheck", "no-guesses"]
                 let isBuiltin = builtins.contains(pickedId) || pickedId.hasPrefix("suggestion-") || pickedId.hasPrefix("language-")
-                if !isBuiltin, let nIdx = self.nodeByPath[targetPath],
-                   let custom = self.flatNodes[nIdx].el.handlers.onFieldMenu {
-                    custom.onPick(&self.state, pickedId, fieldCtx, &tx)
+                if !isBuiltin {
+                    custom?.onPick(&self.turnState, pickedId, fieldCtx, &tx)
                     return
                 }
                 self.handleFieldMenuPick(
-                    targetPath: targetPath,
-                    pickedId: pickedId,
-                    wordRange: targetWordRange,
-                    word: targetWord,
-                    suggestions: targetSuggestions,
-                    spellToggle: spellToggle,
-                    capturedLanguages: capturedLanguages,
-                    languagesHook: languagesHook,
-                    tx: &tx
+                    targetPath: targetPath, pickedId: pickedId, wordRange: targetWordRange, word: targetWord,
+                    suggestions: targetSuggestions, spellToggle: spellToggle, capturedLanguages: capturedLanguages,
+                    languagesHook: languagesHook, tx: &tx, at: self.currentTime
                 )
             },
-            isFieldMenu: true
-        ))
-        popupNeedsLayout = true
+            isFieldMenu: true,
+            fieldPath: targetPath
+        )
+        if textMenus { selectionState.coordinator.touchSelectionRevision &+= 1 }
+        // Swift also exposes an explicit interceptor on desktops with native
+        // popups. Mobile text menus retain their dedicated host presenter.
+        if !textMenus, let interceptor = sync2921.fieldMenuInterceptor,
+           sync2921.forceFieldMenuFallback || inWindowPopupMenus() || !popupMenuSupported() {
+            sync2921.activeFieldMenuIntercept = PendingFieldMenuIntercept(request: request)
+            logInputEvent("field-menu:open")
+            let presentation = FieldMenuRequest(fieldKey: node.key, fieldPath: targetPath, point: menuPress, menu: menu)
+            var tx = makeTx(at: now, button: .secondary, sourcePath: targetPath)
+            tx.runtimeActions["fieldMenu.opened"] = true
+            tx.instant()
+            invokeInputHandler(&tx) { state, tx in interceptor(&state, presentation, &tx) }
+            applyTx(tx, at: now)
+            return true
+        }
+        enqueuePopupRequest(request, needsLayout: false)
+        pendingCommitKind = pendingCommitKind.instant()
         dirtyCommit(at: now, why: CommitWhy.input)
         return true
     }
 
+    /// Reuse the same edit / clipboard route for a native field menu
+    /// selection delivered outside the popup request's callback.
     internal func applyBuiltinFieldMenuPick(
-        targetPath: String,
-        pickedId: String,
-        wordRange: Range<Int>?,
-        word: String?,
-        suggestions: [String],
-        capturedLanguages: [String],
-        tx: inout Tx,
-        at now: Double
+        targetPath: String, pickedId: String, wordRange: Range<Int>?, word: String?,
+        suggestions: [String], capturedLanguages: [String], tx: inout Tx, at now: Double
     ) {
-        let spellToggle = nodeByPath[targetPath].flatMap { resolveNearestOnSpellcheck(from: $0) }
-        let languagesHook = nodeByPath[targetPath].flatMap { resolveNearestOnSpellcheckLanguages(from: $0) }
-        _ = now
+        guard menuFieldIsLive(targetPath), let index = nodeByPath[targetPath] else { return }
+        if focusedPath != targetPath { setFocus(path: targetPath, keyboard: false, at: now) }
         handleFieldMenuPick(
-            targetPath: targetPath,
-            pickedId: pickedId,
-            wordRange: wordRange,
-            word: word,
-            suggestions: suggestions,
-            spellToggle: spellToggle,
-            capturedLanguages: capturedLanguages,
-            languagesHook: languagesHook,
-            tx: &tx
+            targetPath: targetPath, pickedId: pickedId, wordRange: wordRange, word: word,
+            suggestions: suggestions, spellToggle: resolveNearestOnSpellcheck(from: index),
+            capturedLanguages: capturedLanguages, languagesHook: resolveNearestOnSpellcheckLanguages(from: index),
+            tx: &tx, at: now
         )
     }
 
@@ -281,39 +304,36 @@ extension Runtime {
         spellToggle: (enabled: Bool, handler: (inout State, Bool, inout Tx) -> Void)?,
         capturedLanguages: [String],
         languagesHook: ((inout State, [String], inout Tx) -> Void)?,
-        tx: inout Tx
+        tx: inout Tx,
+        at now: Double
     ) {
-        let now = currentTime
         let node = nodeByPath[targetPath].map { flatNodes[$0] }
-        #if os(macOS)
-        let mods = Mods(cmd: true)
-        #else
-        let mods = Mods(ctrl: true)
-        #endif
-
+        if pickedId == "learn-spelling" || pickedId.hasPrefix("suggestion-") {
+            // A native menu can outlive the text it was built for. Never
+            // learn or overwrite bytes after a password toggle or a stale pick.
+            guard let node, let word, let range = wordRange,
+                  !isNodeDisabled(node.index), !isNodeReadOnly(node.index),
+                  !isInSecureTextQuerySubtree(node.index),
+                  let edit = node.el.handlers.activeEditLens(in: state)?.get(state),
+                  (node.el.spellcheck || edit.spellcheckEnabled), !edit.isSecure, edit.preedit == nil,
+                  range.lowerBound >= 0, range.upperBound <= edit.textByteCount,
+                  !node.el.spellExclusions(for: edit).overlaps(range),
+                  edit.text.utf8.dropFirst(range.lowerBound).prefix(range.count).elementsEqual(word.utf8)
+            else { return }
+        }
         switch pickedId {
-        case "cut":
-            if let node { _ = applyFocusedTextEditKey(KeyEvent(key: .command("x"), mods: mods), el: node.el, layout: nil, at: now) }
-        case "copy":
-            if let node { _ = applyFocusedTextEditKey(KeyEvent(key: .command("c"), mods: mods), el: node.el, layout: nil, at: now) }
-        case "paste":
-            if let node, focusedPath == node.path || nodeByPath[targetPath] != nil {
-                if focusedPath != targetPath {
-                    assignFocusPath(targetPath, keyboard: false)
-                    focusedKey = node.key
-                }
-                _ = pasteClipboardNow(at: now)
-            }
-        case "select-all":
-            if let node { _ = applyFocusedTextEditKey(KeyEvent(key: .command("a"), mods: mods), el: node.el, layout: nil, at: now) }
+        case "cut": _ = performEditAction(.cut, at: now)
+        case "copy": _ = performEditAction(.copy, at: now)
+        case "paste": _ = performEditAction(.paste, at: now)
+        case "select-all": _ = performEditAction(.selectAll, at: now)
         case "learn-spelling":
             if let word, !word.isEmpty {
-                SpellChecker.shared.learnWord(word)
+                (fieldSpelling.checker ?? .shared).learnWord(word)
                 dirtyCommit(at: now, why: CommitWhy.input)
             }
         case "spellcheck":
             if let spellToggle {
-                spellToggle.handler(&state, !spellToggle.enabled, &tx)
+                invokeInputHandler(&tx) { state, tx in spellToggle.handler(&state, !spellToggle.enabled, &tx) }
             }
         default:
             if pickedId.hasPrefix("language-"), let hook = languagesHook {
@@ -325,13 +345,13 @@ extension Runtime {
                     updated.append(tag)
                 }
                 SpellChecker.shared.setLanguages(updated)
-                hook(&state, updated, &tx)
+                invokeInputHandler(&tx) { state, tx in hook(&state, updated, &tx) }
             } else if pickedId.hasPrefix("suggestion-"),
                       let n = Int(pickedId.dropFirst("suggestion-".count)),
                       n >= 0, n < suggestions.count,
                       let wordRange,
-                      let node,
-                      let editLens = node.el.handlers.editLens {
+                      let node, !isNodeReadOnly(node.index), !isInSecureTextQuerySubtree(node.index),
+                      let editLens = node.el.handlers.activeEditLens(in: state) {
                 let prevEdit = editLens.get(state)
                 var nextEdit = prevEdit
                 nextEdit.replaceUTF8Range(wordRange, with: suggestions[n])

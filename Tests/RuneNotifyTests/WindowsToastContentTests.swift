@@ -3,6 +3,39 @@ import Testing
 @testable import RuneNotify
 
 struct WindowsToastContentTests {
+    @Test func groupsCannotCollideWithDefaultsAndHonorTheWinRTStringLimit() {
+        let encode = WindowsToastContent.group(for:)
+        #expect(encode(nil) == "rune")
+        #expect(encode("") == "rune")
+        #expect(encode("rune") == "g:rune")
+        #expect(encode("g:chat") == "g:g:chat")
+        #expect(WindowsToastContent.groupFromToast("rune") == nil)
+        #expect(WindowsToastContent.groupFromToast("g:") == nil)
+        #expect(WindowsToastContent.groupFromToast("g:rune") == "rune")
+        #expect(WindowsToastContent.groupFromToast("legacy") == "legacy")
+        let limit = String(repeating: "🦦", count: 31)
+        #expect(encode(limit).utf16.count == 64)
+        let oversized = limit + "x"
+        let digest = String(format: "%016llx", WindowsToastContent.rustDefaultHash(oversized))
+        #expect(encode(oversized) == "g:" + digest)
+        #expect(WindowsToastContent.groupFromToast(encode(oversized)) == digest)
+    }
+
+    @Test func urgencyControlsToastScenarioAndEscapedHeroAndAvatarPlacement() {
+        let note = Notification(id: "message", title: "One").sound(.default)
+        for (urgency, urgent, silent) in [(NotificationUrgency.passive, false, true),
+                                          (.active, false, false),
+                                          (.timeSensitive, true, false),
+                                          (.critical, true, false)] {
+            let xml = WindowsToastContent.xml(note.urgency(urgency), scheme: nil, background: false,
+                avatarURI: "file:///a\"b.png", imageURI: "file:///hero&clip.jpg")
+            #expect(xml.contains("scenario=\"urgent\"") == urgent)
+            #expect(xml.contains("<audio silent=\"true\"/>") == silent)
+            #expect(xml.contains("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///a&quot;b.png\"/>"))
+            #expect(xml.contains("<image placement=\"hero\" src=\"file:///hero&amp;clip.jpg\"/></binding>"))
+        }
+    }
+
     @Test func actionsAndProtocolLinksRetainUnicodeAndEscapeXML() throws {
         let identity = "n/🦦"
         let note = Notification(id: identity, title: "Title <1>\u{1}", subtitle: "Hint", body: "🍎 & ⬆")

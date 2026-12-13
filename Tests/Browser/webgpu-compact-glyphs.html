@@ -1,0 +1,132 @@
+<!doctype html>
+<meta charset="utf-8"><title>Rune compact glyphs and one-tap images</title><pre id="result">Running…</pre>
+<script type="module">
+import { RuneWebGL, loadRuneShaders } from '../../Sources/Rune/Resources/Web/rune-webgl.mjs';
+import { RuneWebGPU } from '../../Sources/Rune/Resources/Web/rune-webgpu.mjs';
+import { pagedPacket } from './image-page-scene.mjs';
+
+const width = 104, height = 24;
+
+function glyph(i) {
+    const a = new Float32Array(32);
+    a.set([4 + i%20*5 + 0.25, 1 + Math.floor(i/20)*5, 4, 4]);
+    a.set([i/128,0.5,0.25,0.875],8);
+    a.set([0,2,Number(i>=36),0.85],16);
+    a.set([0,0,0,0],20);
+    a.set([4.25,0,width-1.75,height],24);
+    // All compact styles retain clip-fade widths and packed corner radii.
+    new Uint32Array(a.buffer).set([0x48004c00, 0x00004400, 0, 0x10101010], 28);
+    return a;
+}
+
+function image(y) {
+    const a = new Float32Array(32);
+    a.set([0,y,2,2]);
+    a.set([1,1,1,1],8);
+    a.set([0,7,0,1],16);
+    a.set([0,0,2,2],20);
+    a.set([0,0,width,height],24);
+    return a;
+}
+
+function observe(driver) {
+    const writes = {wide:0, vertices:0, styles:0, promoted:0};
+    const record = (buffer,source,index,count) => {
+        const bytes = source.BYTES_PER_ELEMENT * (count ?? source.length);
+        if (buffer === driver.instances) {
+            writes.wide += bytes;
+            if (source[index+17] === 7 && source[index+18] === 4) writes.promoted++;
+        }
+        if (buffer === driver.compactVertices) writes.vertices += bytes;
+        if (buffer === driver.compactStyles) writes.styles += bytes;
+    };
+    if (driver.gl) {
+        const gl = driver.gl;
+        const write = gl.bufferSubData.bind(gl);
+        gl.bufferSubData = (target,offset,source,index,count) => {
+            const buffer = gl.getParameter(target===gl.UNIFORM_BUFFER ? gl.UNIFORM_BUFFER_BINDING : gl.ARRAY_BUFFER_BINDING);
+            record(buffer,source,index,count);
+            return write(target,offset,source,index,count);
+        };
+    } else {
+        const queue = driver.device.queue;
+        const write = queue.writeBuffer.bind(queue);
+        queue.writeBuffer = (buffer,offset,source,index,count) => {
+            record(buffer,source,index,count);
+            return write(buffer,offset,source,index,count);
+        };
+    }
+    return writes;
+}
+
+async function check(api) {
+    const shaders = api==='WebGL' ? await loadRuneShaders() : null;
+    const page = {};
+    const create = (canvas,compactGlyphs) => shaders ? new RuneWebGL(canvas,shaders) :
+        RuneWebGPU.create(canvas,{page,compactGlyphs});
+    const canvas = document.createElement('canvas'), reference = document.createElement('canvas');
+    const oracle = await create(reference,false), driver = await create(canvas,true);
+    if (!shaders) {
+        if (driver.styleLayout !== oracle.styleLayout || driver.pipelines !== oracle.pipelines) {
+            throw Error('Islands failed to share prepared compact resources');
+        }
+        driver.device.createRenderPipeline = () => { throw Error('Synchronous glyph pipeline during draw'); };
+    }
+    oracle.compactGlyphsEnabled = false;
+    oracle.promoteUnitImages = false;
+    const writes = observe(driver);
+    const reader = new OffscreenCanvas(width,height).getContext('2d',{willReadFrequently:true});
+    const pages = [{width:2,height:2,data:[255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255]}];
+    const glyphPages = [0,1].map(page => ({
+        width:4,height:4,data:Array.from({length:16},(_,i)=>page ? (255-i*11) : (64+i*11))
+    }));
+    const instances = [image(1),...Array.from({length:80},(_,i)=>glyph(i)),image(11)];
+    const results = {};
+    const read = (d,c,p) => {
+        d.draw(p.buffer,0,p.length);
+        reader.drawImage(c,0,0);
+        return reader.getImageData(0,0,width,height).data;
+    };
+    const report = async (name, expected, linear=false) => {
+        for (const key of Object.keys(writes)) writes[key] = 0;
+        const packet = pagedPacket({width,height,instances,pages,glyphPages});
+        if (linear) packet[12] &= ~1;
+        driver.device?.pushErrorScope('validation');
+        const actual = read(driver,canvas,packet), target = read(oracle,reference,packet);
+        const error = driver.gl ? driver.gl.getError() : (await driver.device.popErrorScope())?.message;
+        if (error) throw Error(api+' '+name+' graphics error '+error);
+        const mismatch = actual.findIndex((v,i)=>v!==target[i]);
+        if (mismatch!==-1) throw Error(api+' '+name+' byte '+mismatch+' got '+actual[mismatch]+' expected '+target[mismatch]);
+        if (actual[width*4] !== 255 || actual[(width*2+6)*4+1] === 0) throw Error(api+' '+name+' missing image or glyph');
+        for (const [key,value] of Object.entries(expected)) {
+            if (writes[key]!==value) throw Error(api+' '+name+' expected '+value+' '+key+', got '+
+                JSON.stringify(writes)+' '+(driver.info.compactGlyphError??''));
+        }
+        results[name] = {...writes};
+        return actual;
+    };
+    try {
+        const initial = await report('initial',{wide:256,vertices:1920,styles:5120,promoted:2});
+        await report('repeated',{wide:0,vertices:0,styles:0});
+        instances[38][0] += 1;
+        const moved = await report('one glyph',{wide:0,vertices:24,styles:0});
+        if (!moved.some((v,i)=>v!==initial[i])) throw Error(api+' unchanged moved glyph');
+        instances[70][8] = 0.125;
+        await report('one style',{wide:0,vertices:0,styles:64});
+        await report('linear',{wide:0,vertices:0,styles:0},true);
+        instances[4][20] = 0.125;
+        await report('repair short prefix',{wide:512});
+        instances[4][20] = 0;
+        await report('repack',{wide:0});
+        driver.compactGlyphsEnabled = false;
+        await report('disabled',{wide:80*128,vertices:0,styles:0});
+        driver.compactGlyphsEnabled = true;
+        await report('enabled',{wide:0,vertices:1920,styles:5120});
+        return results;
+    } finally { driver.dispose(); oracle.dispose(); }
+}
+try {
+    const gl = await check('WebGL'), gpu = await check('WebGPU');
+    document.getElementById('result').textContent = 'PASS '+JSON.stringify({gl,gpu});
+} catch (e) { document.getElementById('result').textContent = 'FAIL '+e.stack; }
+</script>

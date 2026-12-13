@@ -137,12 +137,20 @@ public enum RollingTextMemory {
         var paired: [Int: String] = [:]
         var literals: [[(String, UInt64)]] = []
         literals.reserveCapacity(split.segments.count)
-        let litIndex = toks.indices.filter { toks[$0].kind.isLiteral }
+        var litIndex: [Int] = []
+        litIndex.reserveCapacity(split.segments.reduce(0) { $0 + $1.count })
+        for i in toks.indices where toks[i].kind.isLiteral { litIndex.append(i) }
+        var oStr: [String] = []
+        var nStr: [String] = []
         var cursor = 0
         for (s, seg) in split.segments.enumerated() {
             let old: [(String, UInt64)] = s < previous.literals.count ? previous.literals[s] : []
-            let oStr = old.map(\.0)
-            let nStr = seg.map(\.text)
+            oStr.removeAll(keepingCapacity: true)
+            nStr.removeAll(keepingCapacity: true)
+            oStr.reserveCapacity(old.count)
+            nStr.reserveCapacity(seg.count)
+            for pair in old { oStr.append(pair.0) }
+            for token in seg { nStr.append(token.text) }
             let matched = diff(old: oStr, new: nStr, trailing: o.trailing)
             let pairs = pairRuns(oldLen: old.count, matched: matched, trailing: o.trailing)
             var ids: [(String, UInt64)] = []
@@ -172,9 +180,11 @@ public enum RollingTextMemory {
         var xs: [Float] = []
         xs.reserveCapacity(toks.count)
         var total: Float = 0
+        let cache = advances
+        let epoch = fontEpoch()
         for t in toks {
             xs.append(total)
-            total += advance(t.text, font)
+            total += advance(t.text, font, cache: cache, epoch: epoch)
         }
         func anchor(_ x: Float, _ total: Float) -> Float { o.trailing ? x - total : x }
         next.total = total
@@ -287,12 +297,16 @@ public enum RollingTextMemory {
         var fonts: [(font: TextStyle, epoch: UInt64, map: [String: Float])] = []
     }
 
-    private static let advances = AdvanceCache()
+    private static var advances: AdvanceCache {
+        runtimeSlot(AdvanceCache.init, rest: { cache, _ in
+            cache.lock.lock()
+            cache.fonts.removeAll()
+            cache.lock.unlock()
+        }).value
+    }
 
-    /// A grapheme's advance in `font`, remembered for the fonts in use (16 fonts, 4096 graphemes each).
-    static func advance(_ g: String, _ font: TextStyle) -> Float {
-        let epoch = fontEpoch()
-        let cache = advances
+    /// Bound each runtime to 16 fonts and 4096 graphemes per font.
+    private static func advance(_ g: String, _ font: TextStyle, cache: AdvanceCache, epoch: UInt64) -> Float {
         cache.lock.lock()
         let i: Int
         if let found = cache.fonts.firstIndex(where: { $0.font == font && $0.epoch == epoch }) {
@@ -329,26 +343,26 @@ public enum RollingTextMemory {
         let n = min(old.count, new.count)
         var suf = 0
         func suffix(_ pre: Int) {
-            while suf < n - pre && old[old.count - 1 - suf] == new[new.count - 1 - suf] {
+            while suf < n - pre && old[old.count - 1 - suf].utf8.elementsEqual(new[new.count - 1 - suf].utf8) {
                 out[new.count - 1 - suf] = old.count - 1 - suf
                 suf += 1
             }
         }
         if trailing { suffix(0) }
         var pre = 0
-        while pre < n - suf && old[pre] == new[pre] {
+        while pre < n - suf && old[pre].utf8.elementsEqual(new[pre].utf8) {
             out[pre] = pre
             pre += 1
         }
         if !trailing { suffix(pre) }
         let a = Array(old[pre..<(old.count - suf)])
         let b = Array(new[pre..<(new.count - suf)])
-        if a.isEmpty || b.isEmpty || a.count * b.count > lcsBudget {
+        if a.isEmpty || b.isEmpty || a.count > lcsBudget / b.count {
             return out
         }
         func shift(_ i: Int, _ j: Int) -> Int {
             let end = abs((a.count - i) - (b.count - j))
-            return trailing ? end : min(abs(i - j), end)
+            return trailing ? end : abs(i - j)
         }
         // A weighted LCS (suffix table): each match scores more the less it slides, so among
         // equally long subsequences the one that stays in place wins.
@@ -358,14 +372,14 @@ public enum RollingTextMemory {
         for i in stride(from: a.count - 1, through: 0, by: -1) {
             for j in stride(from: b.count - 1, through: 0, by: -1) {
                 let skip = max(t[(i + 1) * w + j], t[i * w + j + 1])
-                t[i * w + j] = a[i] == b[j] ? max(skip, t[(i + 1) * w + j + 1] + weight(i, j)) : skip
+                t[i * w + j] = a[i].utf8.elementsEqual(b[j].utf8) ? max(skip, t[(i + 1) * w + j + 1] + weight(i, j)) : skip
             }
         }
         var pairs: [(Int, Int)] = []
         var i = 0
         var j = 0
         while i < a.count && j < b.count {
-            if a[i] == b[j] && t[i * w + j] == t[(i + 1) * w + j + 1] + weight(i, j) {
+            if a[i].utf8.elementsEqual(b[j].utf8) && t[i * w + j] == t[(i + 1) * w + j + 1] + weight(i, j) {
                 pairs.append((i, j))
                 i += 1
                 j += 1
@@ -452,7 +466,8 @@ public final class RollingTextLabels: @unchecked Sendable {
         if labels.count <= maxLabels && bytes <= maxBytes { return }
         let order = labels.filter { $0.key != keep }.map { ($0.value.used, $0.key) }.sorted { $0.0 < $1.0 }
         // Down to three quarters, so the sort isn't paid on every new label.
-        let (labelCap, byteCap) = (maxLabels * 3 / 4, maxBytes * 3 / 4)
+        func target(_ limit: Int) -> Int { limit - limit / 4 - (limit % 4 == 0 ? 0 : 1) }
+        let (labelCap, byteCap) = (target(maxLabels), target(maxBytes))
         for (_, k) in order {
             if labels.count <= labelCap && bytes <= byteCap { break }
             if let m = labels.removeValue(forKey: k) {
@@ -476,16 +491,16 @@ public final class RollingTextLabels: @unchecked Sendable {
         var next = previous
         next.used = tick
         let plan: RollingTextMemory.Plan
-        if previous.seen && previous.text == text && previous.font == font {
+        if previous.seen && previous.text.utf8.elementsEqual(text.utf8) && previous.font == font {
             plan = RollingTextMemory.Plan(cols: previous.cols, kiss: false)
         } else {
             plan = RollingTextMemory.change(previous: previous, next: &next, text: text, font: font, o: o)
+            next.seen = true
+            next.text = text
+            next.font = font
+            // The last roll stays (a smear keeps playing through rebuilds). Entrances are spent.
+            next.cols = plan.cols.map(\.spent)
         }
-        next.seen = true
-        next.text = text
-        next.font = font
-        // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
-        next.cols = plan.cols.map(\.spent)
         labels[key] = next
         bytes += next.bytes(key)
         evict(keep: key)

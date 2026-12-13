@@ -67,12 +67,8 @@ extension MaterialParams {
     /// Returns a copy with all fields validated and clamped according to upstream `MaterialParams` rules
     /// (`tintOpacity` / `luminosityOpacity` in `0...1`, `saturation` in `0...4`, non-finite -> `nil`).
     public func normalized() -> MaterialParams {
-        MaterialParams(
-            tint: tint,
-            tintOpacity: tintOpacity.flatMap { Self.clampParam($0, max: 1.0) },
-            luminosityOpacity: luminosityOpacity.flatMap { Self.clampParam($0, max: 1.0) },
-            saturation: saturation.flatMap { Self.clampParam($0, max: Self.maxSaturation) }
-        )
+        MaterialParams(tint: tint, tintOpacity: tintOpacity,
+                       luminosityOpacity: luminosityOpacity, saturation: saturation)
     }
 }
 
@@ -129,20 +125,46 @@ public enum PresentFlag: Sendable, Equatable {
     case skipped
 }
 
-/// Three-reason `CAMetalLayer.presentsWithTransaction` gate (`system_material::PresentFlag`).
+/// Shared `CAMetalLayer.presentsWithTransaction` gate (`system_material::PresentFlag`).
 public struct PresentSyncFlag: Sendable, Equatable {
     public var moving: Bool
     public var materials: Bool
     public var live: Bool
+    public var dotCycles: Bool
+    public var nativeViews: Bool
+    public var launch: Bool
 
-    public init(moving: Bool = false, materials: Bool = false, live: Bool = false) {
+    public init(moving: Bool = false, materials: Bool = false, live: Bool = false, dotCycles: Bool = false,
+                nativeViews: Bool = false, launch: Bool = false) {
         self.moving = moving
         self.materials = materials
         self.live = live
+        self.dotCycles = dotCycles
+        self.nativeViews = nativeViews
+        self.launch = launch
     }
 
     public var isSynced: Bool {
-        moving || materials || live
+        moving || materials || live || dotCycles || nativeViews || launch
+    }
+
+    public mutating func setLaunch(_ active: Bool) -> Bool? {
+        let before = isSynced
+        launch = active
+        return isSynced == before ? nil : isSynced
+    }
+
+    public mutating func setNativeViews(_ active: Bool) -> Bool? {
+        let before = isSynced
+        nativeViews = active
+        return isSynced == before ? nil : isSynced
+    }
+
+    public mutating func setDotCycles(_ active: Bool) -> Bool? {
+        let before = isSynced
+        dotCycles = active
+        let after = isSynced
+        return after == before ? nil : after
     }
 
     public mutating func setMoving(_ active: Bool) -> Bool? {
@@ -413,6 +435,9 @@ public final class RuneMaterialHost: NSView {
 
     private var slots: [SlotEntry?] = Array(repeating: nil, count: MAX_NATIVE_MATERIALS)
     private var spares: [SystemMaterial: NSView] = [:]
+    private var settlement = MaterialSettlement()
+    private var presenting = false
+    private var preparedDrawable = false
     private var isLiveResizing: Bool = false
     private weak var observedWindow: NSWindow?
     private weak var attachedMetalLayer: CAMetalLayer?
@@ -482,6 +507,92 @@ public final class RuneMaterialHost: NSView {
         if layer.presentsWithTransaction != synced { layer.presentsWithTransaction = synced }
     }
 
+    private var shown: Bool { slots.contains { $0?.draw != nil } }
+
+    private func matches(_ draws: [MaterialDraw], scale: CGFloat, mode: MaterialMode) -> Bool {
+        guard superview != nil else { return false }
+        let glass = Self.hasGlassClass
+        return MaterialSettlement.matches(slotCount: slots.count, slotAt: { slots[$0]?.draw },
+                                          draws: draws, scale: Float(scale), limit: maxNativeMaterials,
+                                          resolve: { mode.resolveWith($0, hasGlass: glass) })
+    }
+
+    func requiresSync(mode: MaterialMode) -> Bool {
+        settlement.requiresSync(mode: mode, hasHost: superview != nil, shown: shown,
+                                flag: syncWatcher.flag)
+    }
+
+    func canRest(draws: [MaterialDraw], scale: CGFloat, mode: MaterialMode) -> Bool {
+        !requiresSync(mode: mode) && matches(draws, scale: scale, mode: mode)
+    }
+
+    /// Metal can read the transaction flag during nextDrawable. Preview
+    /// the exact slot transition before waiting, then advance the actual
+    /// settlement count only when the frame is presented.
+    static func prepareForDrawable(host: inout RuneMaterialHost?, draws: [MaterialDraw], in view: NSView,
+                                   layer: CAMetalLayer, scale: CGFloat, mode: MaterialMode, limit: Int,
+                                   moving: Bool = false, launch: Bool = false) -> Bool {
+        let inherited = layer.presentsWithTransaction
+        let enabled = view.window?.isOpaque == false && mode != .fallback && limit > 0
+        if host == nil && enabled && !draws.isEmpty { host = RuneMaterialHost(frame: view.bounds) }
+        var needed = inherited || launch
+        if let host {
+            host.preparedDrawable = true
+            host.maxNativeMaterials = limit
+            host.syncWatcher.flag.launch = launch
+            host.syncWatcher.flag.moving = moving
+            host.syncWatcher.flag.live = view.inLiveResize
+            var flag = host.syncWatcher.flag
+            var preview = host.settlement
+            let same = host.matches(draws, scale: scale, mode: mode)
+            preview.step(mode: mode, visible: enabled && !draws.isEmpty, shown: host.shown,
+                         matches: same, flag: &flag)
+            needed = mode == .unsynced ? launch : flag.isSynced
+        }
+        if needed != inherited { layer.presentsWithTransaction = needed }
+        return inherited
+    }
+
+    static func finishDrawable(host: RuneMaterialHost?, layer: CAMetalLayer,
+                               mode: MaterialMode, inherited: Bool) {
+        host?.preparedDrawable = false
+        host?.syncWatcher.flag.launch = false
+        let needed = host.map { mode != .unsynced && $0.syncWatcher.flag.isSynced } ?? inherited
+        if needed != layer.presentsWithTransaction { layer.presentsWithTransaction = needed }
+    }
+
+    private func finishHiding() {
+        if let value = settlement.finishHide(flag: &syncWatcher.flag) {
+            attachedMetalLayer?.presentsWithTransaction = value
+        }
+    }
+
+    /// A CPU layer uses the same sibling host and native slots as the GPU.
+    /// Retain a hidden host for reuse. First use does not need a Metal device.
+    static func forCPU(_ host: inout RuneMaterialHost?, active: Bool, in view: NSView) -> RuneMaterialHost? {
+        if host == nil && active { host = RuneMaterialHost(frame: view.bounds) }
+        return host
+    }
+
+    func presentCPU<T>(draws: [MaterialDraw], in view: NSView, layer: CALayer, scale: CGFloat,
+                       mode: MaterialMode, limit: Int, _ submit: () -> T) -> T {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        maxNativeMaterials = limit
+        syncWatcher.metalLayer = nil
+        attachedMetalLayer = nil
+        setLiveResizing(view.inLiveResize, mode: mode)
+        if let window = view.window, !window.isOpaque, !draws.isEmpty, mode != .fallback, limit > 0 {
+            attach(to: window, below: view)
+            if layer.zPosition != 1 { layer.zPosition = 1 }
+            apply(draws, scale: scale, mode: mode)
+        } else {
+            hideAll(mode: mode)
+        }
+        return submit()
+    }
+
     /// AppKit geometry and the corresponding Metal drawable become visible in one transaction.
     internal static func present<T>(
         host: inout RuneMaterialHost?, draws: [MaterialDraw], in view: NSView,
@@ -493,8 +604,15 @@ public final class RuneMaterialHost: NSView {
         guard let host else { return draw(layer.presentsWithTransaction && mode != .unsynced) }
         if mode == .unsynced {
             host.update(draws: draws, in: view, layer: layer, scale: scale, mode: mode)
-            return draw(false)
+            return draw(host.syncWatcher.flag.launch)
         }
+        if native && host.canRest(draws: draws, scale: scale, mode: mode) {
+            return draw(layer.presentsWithTransaction)
+        }
+        // A direct update without a prepared drawable retains its immediate
+        // hide behavior. Native hosts keep the transaction through submission.
+        host.presenting = host.preparedDrawable
+        defer { host.presenting = false; host.finishHiding() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -571,10 +689,15 @@ public final class RuneMaterialHost: NSView {
             materials: slots.map { $0?.material },
             maxSlots: cap
         )
-        let unsynced = (mode == .unsynced)
-        _ = syncWatcher.setMaterials(!assignment.nativeSlots.isEmpty, unsynced: unsynced)
+        let same = matches(draws, scale: scale, mode: mode)
+        if let value = settlement.step(mode: mode, visible: !assignment.nativeSlots.isEmpty,
+                                       shown: shown, matches: same, flag: &syncWatcher.flag),
+           mode != .unsynced {
+            attachedMetalLayer?.presentsWithTransaction = value
+        }
+        defer { if !presenting { finishHiding() } }
 
-        guard assignment.presentFlag != .skipped else {
+        guard assignment.presentFlag != .skipped, !same || assignment.nativeSlots.isEmpty else {
             return assignment
         }
 

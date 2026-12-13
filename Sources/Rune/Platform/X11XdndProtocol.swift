@@ -16,6 +16,7 @@ public enum X11Xdnd {
     public static let xdndVersion: UInt32 = 5
 
     /// X11 `UTF8_STRING` target name offered alongside `text/plain;charset=utf-8` for X11 apps.
+    public static let targetXDS = "XdndDirectSave0"
     public static let targetUTF8String = "UTF8_STRING"
 
     // MARK: Atoms
@@ -217,7 +218,7 @@ public enum X11Xdnd {
 
         /// Resolves the final `DragOutcome` when `XdndFinished` arrives.
         ///
-        /// Under XDND v5 `accepted == false` always cancels. Otherwise the v5 finished action
+        /// Under XDND v5 `accepted == false` indicates a rejected drop. Otherwise the v5 finished action
         /// wins, falling back to the last `XdndStatus` action; `Private`/`None`/`Ask` (winit's
         /// `XdndActionPrivate`) resolve to the first offered concrete operation.
         public static func finishedOutcome(
@@ -227,7 +228,7 @@ public enum X11Xdnd {
             offered: Operations,
             targetVersion: UInt32
         ) -> DragOutcome {
-            if targetVersion >= 5 && !accepted { return .cancelled }
+            if targetVersion >= 5 && !accepted { return .notAccepted }
             let chosen = (targetVersion >= 5 && finishedAction != .none) ? finishedAction : statusAction
             switch chosen {
             case .copy: return .copied
@@ -365,18 +366,28 @@ public enum X11Xdnd {
 
     // MARK: Offers
 
-    /// Assembles X11 XDND offered MIME/target entries from a `DragItem`.
-    ///
-    /// Reuses the shared RFC 2483 `text/uri-list` and custom-MIME-precedence assembly from the
-    /// Wayland drag source and appends X11's `UTF8_STRING` target whenever plain text is offered
-    /// (unless already supplied explicitly via custom data).
+    /// XDS destinations must designate a single local file. Validate bytes
+    /// before URL construction can collapse traversal or truncate at a NUL.
+    public static func parseXdsDestination(_ bytes: [UInt8]) -> URL? {
+        guard !bytes.isEmpty, !bytes.contains(0), let uri = String(bytes: bytes, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !uri.isEmpty, !uri.hasSuffix("/"), !uri.utf8.contains(where: { [10, 13, 63, 35].contains($0) })
+        else { return nil }
+        let paths = ClipboardURIList.parseBytes(Data(uri.utf8))
+        guard paths.count == 1, let path = paths.first, path.first == 47, path.last != 47,
+              !path.split(separator: 47).contains(where: { $0.elementsEqual([46, 46]) }),
+              let leaf = path.split(separator: 47).last, !leaf.elementsEqual([46])
+        else { return nil }
+        return ClipboardURIList.fileURL(from: uri)
+    }
+
+    /// XDS is offered only for a single promise, ahead of the URI fallback.
     public static func offers(from item: DragItem) -> [WaylandDragMime.OfferedMime] {
-        var offers = WaylandDragMime.assembleOffers(
-            custom: item.customData.map { ($0.mime, Array($0.data)) },
-            paths: item.files.map { $0.path },
-            png: item.pngData.map { Array($0) },
-            plainText: item.text
-        )
+        var offers = WaylandDragMime.offers(from: item)
+        if item.promises.count == 1, item.files.isEmpty, !offers.contains(where: { $0.mime == targetXDS }) {
+            let count = Set(item.customData.map { $0.mime }).count
+            offers.insert(.init(mime: targetXDS, bytes: []), at: min(count, offers.count))
+        }
         appendUTF8String(&offers)
         return offers
     }

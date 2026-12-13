@@ -1,4 +1,5 @@
 import Foundation
+import RuneMotion
 
 /// Identifies a specific UTF-8 link range within a text element by path and index.
 internal struct TextLinkTarget: Sendable, Equatable {
@@ -6,6 +7,7 @@ internal struct TextLinkTarget: Sendable, Equatable {
     var key: String?
     var linkIndex: Int
     var button: PointerButton = .primary
+    var fieldID: String? = nil
 }
 
 /// Cached window/target hit boxes and sliced text for one `TextLink` attached to a text node.
@@ -57,6 +59,47 @@ internal extension Runtime {
         !el.textLinks.isEmpty && !el.isSecure && el.handlers.editLens == nil
     }
 
+    /// Document owners paint their own ink. Keep one hit box per run here
+    /// so the inter-column gap of a page never becomes a tappable link.
+    func recordPositionedLinks(_ page: PositionedText, node: FlatNode, inset: Sides,
+                               transform: PositionedTransform, clip: SIMD4<Float>, px: Float,
+                               links: inout [String: [TextLinkBox]],
+                               recordHit: (TextLink, Int, SIMD4<Float>) -> Void) {
+        let target = PositionedTransform.pageBox(page, inset: inset, rect: node.targetRect, scale: Vec2(1, 1))
+        let visible = MotionRect.fromXYWH(clip.x / px, clip.y / px, clip.z / px, clip.w / px)
+        let bytes = page.text.utf8
+        for (index, link) in node.el.textLinks.enumerated() {
+            let range = link.byteRange.clamped(to: 0..<page.len)
+            guard !range.isEmpty else { continue }
+            var winRects = [SIMD4<Float>]()
+            var winUnion: SIMD4<Float>?
+            var tgtUnion: SIMD4<Float>?
+            var visUnion: SIMD4<Float>?
+            page.forEachRangeBox(range) { r in
+                let w = transform.rectXYWH(r)
+                let rect = SIMD4(w[0], w[1], w[2], w[3]) / px
+                guard rect.z > 0, rect.w > 0 else { return }
+                winRects.append(rect)
+                winUnion = unionXYWH(winUnion, rect)
+                let t = target.rectXYWH(r)
+                tgtUnion = unionXYWH(tgtUnion, SIMD4(t[0], t[1], t[2], t[3]))
+                let vis = intersectRects(visible, .fromXYWH(rect.x, rect.y, rect.z, rect.w))
+                if vis.width > 0, vis.height > 0 {
+                    visUnion = unionXYWH(visUnion, SIMD4(vis.x, vis.y, vis.width, vis.height))
+                    if !node.effectiveInert, node.el.opacity > 0.001 {
+                        recordHit(link, index, SIMD4(vis.x, vis.y, vis.right, vis.bottom))
+                    }
+                }
+            }
+            guard let winUnion, let tgtUnion else { continue }
+            let slice = bytes.dropFirst(range.lowerBound).prefix(range.count)
+            links[node.path, default: []].append(TextLinkBox(
+                linkIndex: index, link: link, windowRects: winRects, targetUnion: tgtUnion,
+                windowUnion: winUnion, visibleUnion: visUnion ?? .zero,
+                sliceText: String(decoding: slice, as: UTF8.self)))
+        }
+    }
+
     /// Computes per-link geometry, records help hits and hit boxes, and emits `LinkPaint`
     /// backgrounds, underlines, and rings in the same shaped coordinates as the glyphs.
     func recordAndEmitTextLinks(
@@ -65,8 +108,8 @@ internal extension Runtime {
         text: String,
         authoredText: String? = nil,
         caseMap: TextCaseMapping? = nil,
-        shaped: ShapedText,
-        elided: TextElision? = nil,
+        shaped: inout ShapedText,
+        pills: [PillChip] = [],
         textOriginX: Float,
         textOriginY: Float,
         scaleVec: Vec2,
@@ -80,16 +123,19 @@ internal extension Runtime {
         visClip: MotionRect,
         linkBoxes: inout [String: [TextLinkBox]],
         recordHit: (_ link: TextLink, _ index: Int, _ edges: SIMD4<Float>) -> Void = { _, _, _ in },
-        emitRect: (_ rect: SIMD4<Float>, _ radius: Float, _ fill: Color, _ border: Color, _ width: Float) -> Void
+        decorations: inout LinkDecorations
     ) -> [TextLinkInkRange] {
         guard hasActiveTextLinks(el), !isExiting else { return [] }
+        let elided = shaped.elided
+        let chips = shaped.pillChips.isEmpty ? [] : (elided?.pills(pills) ?? pills)
         let rawString = authoredText ?? text
         let utf8Bytes = Array(rawString.utf8)
         let len = utf8Bytes.count
         guard len > 0 else { return [] }
 
-        let targetOriginX = snap.targetRect.x + el.layout.padding.left
-        let targetOriginY = snap.targetRect.y + el.layout.padding.top
+        let inset = textInsets(snap)
+        let targetOriginX = snap.targetRect.x + inset.left
+        let targetOriginY = snap.targetRect.y + inset.top
 
         var nodeBoxes: [TextLinkBox] = []
         var inkRanges: [TextLinkInkRange] = []
@@ -113,7 +159,16 @@ internal extension Runtime {
             let b = max(a, min(link.byteRange.upperBound, drawnLen))
             guard a < b else { continue }
             let shapeRange = (elided != nil) ? (a..<b) : (caseMap?.displayedRange(forSourceUTF8Range: a..<b) ?? (a..<b))
-            let localBoxes = textSystem.selectionRects(in: shaped, utf8Range: shapeRange, pixelScale: shapeScale)
+            // The leading thumbnail and both pads belong to a link covering
+            // the whole chip. Use each wrapped visual box, never the union
+            // across lines, so clicks in the gap do not activate the link.
+            var matching = [Int]()
+            for (index, chip) in shaped.pillChips.enumerated() where chips.indices.contains(chip.pillIndex) {
+                if chips[chip.pillIndex].range == shapeRange { matching.append(index) }
+            }
+            let localBoxes = matching.isEmpty
+                ? textSystem.selectionRects(in: shaped, utf8Range: shapeRange, pixelScale: shapeScale)
+                : matching.map { shaped.pillChips[$0].rect }
             guard !localBoxes.isEmpty else { continue }
 
             var winRects: [SIMD4<Float>] = []
@@ -163,11 +218,7 @@ internal extension Runtime {
                 && hoveredPath == snap.path
                 && hoveredLink?.path == snap.path
                 && hoveredLink?.linkIndex == k
-            let isLinkPressed = isLinkHovered
-                && pressedLink?.path == snap.path
-                && pressedLink?.linkIndex == k
-                && pressedLink?.button == .primary
-                && linkIndex(atPath: snap.path, at: pointerPosition) == k
+            let isLinkPressed = !snap.effectiveInert && activeLinkPress(on: snap.path) == k
             let isLinkFocused = isFocused
                 && activeLinkIdx == k
                 && focusVisible
@@ -197,26 +248,27 @@ internal extension Runtime {
                 paint.underline = true
             }
 
-            if let bg = paint.background {
-                for rect in winRects {
-                    emitRect(rect * pxScale, 3 * pxScale, bg, .transparent, 0)
+            if !matching.isEmpty {
+                // Repaint the chip in place. A second background rectangle
+                // would flatten the rounded corners and cover the thumbnail.
+                for i in matching {
+                    if let bg = paint.background { shaped.pillChips[i].background = bg }
+                    if let ring = paint.ring { shaped.pillChips[i].ring = ring }
+                    if let fg = paint.color { shaped.pillChips[i].iconColor = fg }
                 }
+                paint.background = nil
+                paint.ring = nil
             }
-            if paint.underline == true {
-                let color = paint.color ?? fallbackUnderlineColor ?? defaultTextColor
-                let width = max(1, scaleVec.y * pxScale)
-                for rect in winRects {
-                    let bounds = rect * pxScale
-                    let line = SIMD4(bounds.x, bounds.y + bounds.w - 1.5 * width, bounds.z, width)
-                    emitRect(line, 0, color, .transparent, 0)
-                }
+            let underline: Color? = paint.underline == true
+                ? (paint.underlineColor ?? paint.color ?? fallbackUnderlineColor ?? defaultTextColor)
+                : nil
+            if paint.background != nil || paint.ring != nil || underline != nil {
+                decorations.effects.append(LinkDecorations.Effect(
+                    range: shapeRange, boxes: localBoxes, paint: paint, underline: underline))
             }
-            if let ring = paint.ring {
-                let pad = 1.5 * pxScale
-                for rect in winRects {
-                    let bounds = rect * pxScale + SIMD4(-pad, -pad, 2 * pad, 2 * pad)
-                    emitRect(bounds, 3 * pxScale, .transparent, ring.color, max(1, ring.width * pxScale))
-                }
+            if let recorder = snapshotRecorder {
+                recorder.linkEffects.append((shapeRange, paint))
+                continue
             }
 
             if let ink = paint.color {
@@ -277,6 +329,9 @@ internal extension Runtime {
         for parentIdx in 0..<baseCount {
             guard let boxes = linkBoxesByPath[path(parentIdx)], !boxes.isEmpty else { continue }
             var parent = report(parentIdx)
+            // Keep the owner’s real hit boxes for input, but never expose a
+            // count, range or synthetic focus child from protected content.
+            guard !parent.secure else { continue }
             let parentFocused = (focusedPath == parent.path) && !parent.exiting
             let parentFocusable = parent.focusable
             parent.focusable = false
@@ -292,12 +347,13 @@ internal extension Runtime {
                     && hoveredPath == parent.path
                     && hoveredLink?.path == parent.path
                     && hoveredLink?.linkIndex == box.linkIndex
-                let isLinkPressed = isLinkHovered
-                    && pressedLink?.path == parent.path
-                    && pressedLink?.linkIndex == box.linkIndex
-                    && pressedLink?.button == .primary
-                    && linkIndex(atPath: parent.path, at: pointerPosition) == box.linkIndex
-                let words = parent.secure ? nil : box.sliceText
+                let isLinkPressed = !parent.inert && !parent.exiting && activeLinkPress(on: parent.path) == box.linkIndex
+                let words = box.sliceText
+                let name = currentNodeIndex(parent.path).flatMap { index -> String? in
+                    let el = flatNodes[index].el
+                    guard !parent.secure, !el.isSecure, !el.inheritsSecureText else { return nil }
+                    return box.link.label ?? A11ySpokenText.spokenSlice(for: el, range: box.link.byteRange)
+                }
 
                 appendChild(ElementInfo(
                     path: "\(parent.path)#link-\(box.linkIndex)",
@@ -318,6 +374,7 @@ internal extension Runtime {
                     textColor: parent.textColor,
                     text: words,
                     label: box.link.label ?? words,
+                    accessibleName: name,
                     help: box.link.help.map(runeHelpWords),
                     selected: nil,
                     expanded: nil,
@@ -343,6 +400,27 @@ internal extension Runtime {
                 ))
             }
         }
+    }
+
+    /// Touch presses have no hover. A pending contact can leave a narrow link
+    /// inside the pan threshold even though the mouse pointer never moved.
+    func activeLinkPress(on path: String) -> Int? {
+        guard let press = pressedLink, press.path == path, press.button == .primary,
+              let index = nodeByPath[path], !flatNodes[index].effectiveInert, !subtreeExiting(index)
+        else { return nil }
+        let point: Vec2
+        if let finger = slice2State.touchFinger {
+            guard case .pending = finger.mode, !scopedModalBlocksHit(at: finger.position) else { return nil }
+            if let geometry = hitGeometryByPath[path] {
+                if geometry.isExiting || geometry.opacity <= 0.001 { return nil }
+            } else if nativeOverlay { return nil }
+            point = finger.position
+        } else {
+            guard hoveredPath == path, hoveredLink?.path == path, hoveredLink?.linkIndex == press.linkIndex,
+                  inputMachines.currentDoubleClickPair?.moved != true else { return nil }
+            point = pointerPosition
+        }
+        return linkIndex(atPath: path, at: point) == press.linkIndex ? press.linkIndex : nil
     }
 
     /// Returns the `linkIndex` under `pos` for `path`, or `nil` when outside all link line boxes.
@@ -374,28 +452,19 @@ internal extension Runtime {
         guard let idx = nodeByPath[path], !flatNodes[idx].effectiveInert else { return nil }
         let el = flatNodes[idx].el
         guard hasActiveTextLinks(el), linkIndex(atPath: path, at: pos) != nil else { return nil }
-        if let explicit = el._cold?.linkCursor {
-            return explicit
-        }
-        if let c = el.attachedCursor, c != .text {
-            return c
-        }
-        return .pointer
+        if !el.isSelectable, let cursor = el.attachedCursor { return cursor }
+        return el._cold?.linkCursor ?? .pointer
     }
 
     /// First drawn line box `[x, y, w, h]` of link `linkIdx` on `path` (`Tx::link_rect`, #2097).
     func firstLinkLineRect(atPath path: String, linkIndex: Int) -> [Float]? {
-        guard let box = linkBoxesByPath[path]?.first(where: { $0.linkIndex == linkIndex }) else { return nil }
-        if let first = box.windowRects.first {
-            return [first.x, first.y, first.z, first.w]
-        }
-        return [box.visibleUnion.x, box.visibleUnion.y, box.visibleUnion.z, box.visibleUnion.w]
+        drawnLinkRect(atPath: path, linkIndex: linkIndex, point: nil)
     }
 
     /// Keeps `focusedLinkIndex` and `focusedKey` synchronized with `focusedPath`.
     func syncFocusedLinkIndex() {
         guard let fPath = focusedPath,
-              let idx = nodeByPath[fPath],
+              let idx = currentNodeIndex(fPath),
               !flatNodes[idx].effectiveInert,
               hasActiveTextLinks(flatNodes[idx].el) else {
             focusedLinkIndex = nil
@@ -448,20 +517,22 @@ internal extension Runtime {
         let prevLinkRect = sync2921.activeLinkRectForTx
         sync2921.activeLinkRectForTx = firstLinkLineRect(atPath: fPath, linkIndex: k)
         defer { sync2921.activeLinkRectForTx = prevLinkRect }
-        var tx = makeTx(at: now)
-        onLink(&state, links[k].id, &tx)
+        var tx = makeTx(at: now, source: idx)
+        let traceTiming = beginInteraction("on_link", 3, flatNodes[idx].path)
+        defer { endInteraction(traceTiming) }
+        invokeInputHandler(&tx, element: flatNodes[idx].path) { state, tx in onLink(&state, links[k].id, &tx) }
         applyTx(tx, at: now)
         return true
     }
 
     /// Opens the secondary menu for the currently focused text link (`Key.contextMenu` -> bottom-left of link).
-    private func resolveOnLinkSecondary(from startIdx: Int) -> ((inout State, String, PointerPress, inout Tx) -> Void)? {
+    func resolveOnLinkSecondary(from startIdx: Int) -> ((inout State, String, PointerPress, inout Tx) -> Void)? {
         var cur: Int? = startIdx
         while let i = cur, i < flatNodes.count {
             if let fn = flatNodes[i].el.handlers.onLinkSecondary {
                 return fn
             }
-            cur = flatNodes[i].parentIndex
+            cur = flatNodes[i].ancestorIndex
         }
         return nil
     }
@@ -475,12 +546,35 @@ internal extension Runtime {
         }
         let links = flatNodes[idx].el.textLinks
         let k = min(max(0, focusedLinkIndex ?? 0), links.count - 1)
-        guard let onSec = resolveOnLinkSecondary(from: idx),
-              let box = linkBoxesByPath[fPath]?.first(where: { $0.linkIndex == k }) else {
-            return false
+        return activateLinkSecondary(at: idx, linkIndex: k, at: now)
+    }
+
+    private func linkMenuURL(_ node: FlatNode, link: TextLink) -> String? {
+        guard node.el._cold?.linkMenuEnabled != false, !node.el.isSecure else { return nil }
+        // An explicit invalid href must never fall through to an unrelated identifier.
+        return try? UrlOpener.validate(link.href ?? node.el.a11yHref ?? link.id)
+    }
+
+    func supportsLinkSecondary(_ node: FlatNode, link: TextLink) -> Bool {
+        guard !node.effectiveInert, !isNodeDisabled(node.index), !node.el.isSecure else { return false }
+        return resolveOnLinkSecondary(from: node.index) != nil || linkMenuURL(node, link: link) != nil
+    }
+
+    func activateLinkSecondary(at idx: Int, linkIndex k: Int, at now: Double) -> Bool {
+        guard flatNodes.indices.contains(idx) else { return false }
+        let node = flatNodes[idx]
+        let links = node.el.textLinks
+        guard links.indices.contains(k), supportsLinkSecondary(node, link: links[k]),
+              let box = firstLinkLineRect(atPath: node.path, linkIndex: k) else { return false }
+        let rect = presentedRectByPath[node.path] ?? node.targetRect
+        let winPos = Vec2(box[0], box[1] + box[3])
+        guard let onSec = resolveOnLinkSecondary(from: idx) else {
+            guard let href = linkMenuURL(node, link: links[k]) else { return false }
+            return openDefaultLinkMenuIfApplicable(node: node, href: href, at: winPos, at: now)
         }
-        let rect = presentedRectByPath[fPath] ?? flatNodes[idx].targetRect
-        let winPos = Vec2(box.windowUnion.x, box.windowUnion.y + box.windowUnion.w)
+        let previous = sync2921.activeLinkRectForTx
+        sync2921.activeLinkRectForTx = box
+        defer { sync2921.activeLinkRectForTx = previous }
         let press = PointerPress(
             window: winPos,
             local: Vec2(winPos.x - rect.x, winPos.y - rect.y),
@@ -488,9 +582,11 @@ internal extension Runtime {
             button: .secondary,
             mods: .none,
             clicks: 1
-        )
-        var tx = makeTx(at: now, button: .secondary)
-        onSec(&state, links[k].id, press, &tx)
+        ).withTelemetry(currentPointerTelemetry)
+        var tx = makeTx(at: now, button: .secondary, source: idx)
+        let traceTiming = beginInteraction("on_link_secondary", 3, flatNodes[idx].path)
+        defer { endInteraction(traceTiming) }
+        invokeInputHandler(&tx, element: flatNodes[idx].path) { state, tx in onSec(&state, links[k].id, press, &tx) }
         applyTx(tx, at: now)
         return true
     }
@@ -504,19 +600,16 @@ internal extension Runtime {
         mods: Mods,
         at now: Double
     ) -> Bool {
+        if node.el.hasEditLens {
+            return captureFieldLink(node, at: pos, button: button, mods: mods, clicks: 1)
+        }
         guard hasActiveTextLinks(node.el),
               linkBoxesByPath[node.path]?.contains(where: { $0.linkIndex == linkIdx }) == true else {
             return false
         }
         if button == .secondary {
-            let hasCustom = resolveOnLinkSecondary(from: node.index) != nil
-            let hasDefaultMenu: Bool = {
-                guard node.el._cold?.linkMenuEnabled != false,
-                      let box = linkBoxesByPath[node.path]?.first(where: { $0.linkIndex == linkIdx }),
-                      let href = node.el.a11yHref ?? (box.link.id.contains("://") ? box.link.id : nil) else { return false }
-                return (try? UrlOpener.validate(href)) != nil
-            }()
-            guard hasCustom || hasDefaultMenu else { return false }
+            guard node.el.textLinks.indices.contains(linkIdx),
+                  supportsLinkSecondary(node, link: node.el.textLinks[linkIdx]) else { return false }
             pressedLink = TextLinkTarget(path: node.path, key: node.key, linkIndex: linkIdx, button: .secondary)
             dirtyCommit(at: now, why: CommitWhy.input)
             return true
@@ -533,12 +626,17 @@ internal extension Runtime {
         guard let pl = pressedLink, button == pl.button else { return false }
         pressedLink = nil
         dirtyCommit(at: now, why: CommitWhy.input)
-        guard !suppressed,
-              linkIndex(atPath: pl.path, at: pos) == pl.linkIndex,
-              let idx = nodeByPath[pl.path],
-              !flatNodes[idx].effectiveInert,
-              let box = linkBoxesByPath[pl.path]?.first(where: { $0.linkIndex == pl.linkIndex }) else {
-            return true
+        guard !suppressed, let idx = currentNodeIndex(pl.path),
+              !flatNodes[idx].effectiveInert, !isNodeDisabled(idx), !subtreeExiting(idx) else { return true }
+        let link: TextLink
+        if let id = pl.fieldID {
+            guard let field = fieldLink(flatNodes[idx], at: pos),
+                  field.index == pl.linkIndex, field.link.id == id else { return true }
+            link = field.link
+        } else {
+            guard linkIndex(atPath: pl.path, at: pos) == pl.linkIndex,
+                  let box = linkBoxesByPath[pl.path]?.first(where: { $0.linkIndex == pl.linkIndex }) else { return true }
+            link = box.link
         }
         let prevLinkRect = sync2921.activeLinkRectForTx
         sync2921.activeLinkRectForTx = firstLinkLineRect(atPath: pl.path, linkIndex: pl.linkIndex)
@@ -554,16 +652,20 @@ internal extension Runtime {
                     button: .secondary,
                     mods: mods,
                     clicks: clickCount
-                )
-                var tx = makeTx(at: now, button: .secondary)
-                onSec(&state, box.link.id, press, &tx)
+                ).withTelemetry(currentPointerTelemetry)
+                var tx = makePressTx(at: now, button: .secondary, source: idx)
+                let traceTiming = beginInteraction("on_link_secondary", 3, flatNodes[idx].path)
+                defer { endInteraction(traceTiming) }
+                invokeInputHandler(&tx, element: flatNodes[idx].path) { state, tx in onSec(&state, link.id, press, &tx) }
                 applyTx(tx, at: now)
-            } else if let href = flatNodes[idx].el.a11yHref ?? (box.link.id.contains("://") ? box.link.id : nil) {
+            } else if let href = linkMenuURL(flatNodes[idx], link: link) {
                 _ = openDefaultLinkMenuIfApplicable(node: flatNodes[idx], href: href, at: pos, at: now)
             }
         } else if (button == .primary || button == .middle), let onLink = flatNodes[idx].el.handlers.onLink {
-            var tx = makeTx(at: now, button: button, mods: mods)
-            onLink(&state, box.link.id, &tx)
+            var tx = makePressTx(at: now, button: button, mods: mods, source: idx)
+            let traceTiming = beginInteraction("on_link", 3, flatNodes[idx].path)
+            defer { endInteraction(traceTiming) }
+            invokeInputHandler(&tx, element: flatNodes[idx].path) { state, tx in onLink(&state, link.id, &tx) }
             applyTx(tx, at: now)
         }
         return true

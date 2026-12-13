@@ -19,6 +19,12 @@ int main(void) {
     EGLDisplay originalDisplay = eglGetCurrentDisplay();
     char *renderer = strdup((const char *)glGetString(GL_RENDERER));
     assert(renderer && *renderer);
+    for (unsigned power = 1; power <= 2; ++power) {
+        rune_gpu_set_power_preference(power);
+        EGLDisplay by_power = rune_gpu_offscreen_display();
+        if (strstr(renderer, "llvmpipe")) assert(by_power != EGL_NO_DISPLAY);
+        assert(eglGetCurrentContext() == original && eglGetCurrentDisplay() == originalDisplay);
+    }
     setenv("WGPU_ADAPTER_NAME", renderer, 1);
     EGLDisplay chosen = rune_gpu_offscreen_display();
     assert(chosen != EGL_NO_DISPLAY);
@@ -33,6 +39,7 @@ int main(void) {
     assert(eglGetCurrentContext() == original && rune_offscreen_gl_read(first, pixels, sizeof pixels) && pixels[0] == 0 && pixels[1] == 255);
     setenv("WGPU_ADAPTER_NAME", "no-such-rune-gpu", 1);
     assert(rune_gpu_offscreen_display() == EGL_NO_DISPLAY);
+    rune_gpu_set_power_preference(0);
     assert(eglGetCurrentContext() == original);
     printf("EGL_PLATFORM_DEVICE_EXT named %s; red + restored green surfaces read back; unmatched name fell through\n", renderer);
     free(renderer); rune_offscreen_gl_close(first);

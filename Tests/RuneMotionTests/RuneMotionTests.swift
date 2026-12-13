@@ -619,8 +619,8 @@ struct RuneMotionTests {
             #expect(cycTrack.sampleAt(now: 4.0, wall: wall, reduced: false) == cyc.sample(at: wall))
             #expect(cycTrack.sampleAt(now: 4.0, wall: wall, reduced: true) == cyc.still)
         }
-        // looping.rs:324 — `Some(f64::from(1.0 / 30.0_f32))`: the interval is divided in `f32`.
-        #expect(cycTrack.frameInterval() == Double(Float(1.0) / Float(30.0)))
+        // Cycle timers use the same f64 division as all other paced loops.
+        #expect(cycTrack.frameInterval() == 1.0 / 30.0)
 
         // #965 (cycle.rs:17-22): a display-rate cycle arms no timer and follows host frames;
         // a positive rate keeps its stepped cadence, clamped to at least 1 fps.

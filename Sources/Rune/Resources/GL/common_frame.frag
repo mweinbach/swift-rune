@@ -7,6 +7,7 @@ uniform vec2 uOrigin;
 uniform int uSRGBBlend;
 uniform int uInLayer;
 uniform sampler2D uGlyphAtlas;
+uniform ivec4 uFoldedAtlas;
 in vec2 vPoint;
 flat in vec4 vRect;
 flat in vec4 vRadii;
@@ -33,8 +34,13 @@ void main() {
         byteBlend = vFill.a > 0.0 && vFill.a < 1.0;
     } else {
         if (any(lessThan(screen, vRect.xy)) || any(greaterThanEqual(screen, vRect.xy + vRect.zw))) discard;
-        ivec2 limit = textureSize(uGlyphAtlas, 0) - 1;
+        ivec2 size = textureSize(uGlyphAtlas, 0);
+        ivec2 limit = (uFoldedAtlas.x > 0 ? uFoldedAtlas.xy : size) - 1;
         ivec2 uv = clamp(ivec2(vUV.xy + floor(screen - vRect.xy)), ivec2(0), limit);
+        if (uFoldedAtlas.x > 0) {
+            int index = uv.y * uFoldedAtlas.x + uv.x;
+            uv = ivec2(index % size.x, index / size.x);
+        }
         float coverage = texelFetch(uGlyphAtlas, uv, 0).r;
         byteBlend = vParams.w >= 0.0;
         color = byteBlend ? vFill * pow(coverage, vParams.w) : vec4(roundEven(coverage * 255.0) / 255.0);

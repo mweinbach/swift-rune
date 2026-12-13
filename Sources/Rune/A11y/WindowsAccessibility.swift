@@ -4,29 +4,13 @@ import Foundation
 
 /// UI Automation reads copies of the semantic tree. Only the window thread acts on the runtime.
 internal final class WindowsAccessibilityHost {
-    private struct UpdateFingerprint: Equatable {
-        var runtime: ObjectIdentifier
-        var commitCount: UInt64
-        var layoutCommitGen: UInt64
-        var liveRevision: UInt64
-        var focusedPath: String?
-        var focusedLinkIndex: Int?
-        var announcementCount: UInt32
-        var windowTitle: String?
-        var viewport: Vec2
-        var pixelScale: Float
-        var flatNodeCount: Int
-        var scrollOffsets: [String: Vec2]
-        var focusedEditAnchor: Int?
-        var focusedEditCursor: Int?
-        var focusedEditText: String?
-    }
-
     private var host: OpaquePointer?
     private var identifiers: [AccessibilityIdentity: Int32] = [:]
     private var targets: [Int32: String] = [:]
     private var nextID: Int32 = 1
-    private var lastFingerprint: UpdateFingerprint?
+    private var requested: UInt64 = 0
+    private var idle = WindowsReaderProbe.inactive
+    private var lastFingerprint: AccessibilityFrameStamp?
     private let publishOnDemand: (WindowsAccessibilityHost) -> Void
 
     init(window: UnsafeMutableRawPointer?, publishOnDemand: @escaping (WindowsAccessibilityHost) -> Void) {
@@ -61,22 +45,38 @@ internal final class WindowsAccessibilityHost {
 
     @discardableResult
     func drainActions<State>(_ runtime: Runtime<State>, at time: Double) -> Bool {
-        guard let host else { return false }
+        guard let host, rune_uia_active(host) != 0, !runtime.accessibilityActivity.viewChanged else { return false }
         var id: Int32 = 0, kind: Int32 = 0, number: Double = 0
         var text: UnsafeMutablePointer<CChar>?
         var handled = false
         while true {
+            var scroll = RuneUiaScrollRequest()
+            if rune_uia_pop_scroll(host, &scroll) != 0 {
+                guard let target = targets[scroll.id] else { continue }
+                if scroll.set_x != 0 || scroll.set_y != 0 {
+                    let offsets = AccessibilityViewportOffsets(x: scroll.set_x != 0 ? scroll.x : nil,
+                                                               y: scroll.set_y != 0 ? scroll.y : nil)
+                    if runtime.performAccessibilityOffset(target, offsets: offsets, at: time) { handled = true }
+                } else if runtime.performAccessibilitySteps(target, x: Int(scroll.x_steps),
+                                                            y: Int(scroll.y_steps), at: time) {
+                    handled = true
+                }
+                continue
+            }
             var start: Int32 = 0, end: Int32 = 0, length: Int32 = 0
             if rune_uia_pop_text_selection(host, &id, &start, &end, &text, &length) != 0 {
                 defer { rune_uia_free_text(text) }
                 guard let target = targets[id], let text, let index = runtime.a11yTargetIndex(target),
                       let lens = runtime.flatNodes[index].el.handlers.editLens else { continue }
-                let editor = lens.get(runtime.state)
+                let el = runtime.flatNodes[index].el
+                let editor = el.withEditDisplayOverrides(lens.get(runtime.state))
+                guard !el.isSecure, !editor.isSecure, length >= 0 else { continue }
                 let expected = UnsafeRawBufferPointer(start: text, count: Int(length))
-                guard !editor.isSecure, editor.text.utf8.elementsEqual(expected) else { continue }
-                let low = ImeUTF16Bridge.utf8Offset(in: editor.text, fromUTF16Offset: Int(start))
-                let high = ImeUTF16Bridge.utf8Offset(in: editor.text, fromUTF16Offset: Int(end))
-                if runtime.accessibilitySelectText(target, range: min(low, high)..<max(low, high), at: time) { handled = true }
+                let visible = editor.a11yExposedText
+                guard visible.utf8.elementsEqual(expected) else { continue }
+                let anchor = ImeUTF16Bridge.utf8Offset(in: visible, fromUTF16Offset: Int(start))
+                let focus = ImeUTF16Bridge.utf8Offset(in: visible, fromUTF16Offset: Int(end))
+                if runtime.accessibilitySelectText(target, anchor: anchor, focus: focus, at: time) { handled = true }
                 continue
             }
             guard rune_uia_pop(host, &id, &kind, &text, &number) != 0 else { break }
@@ -86,6 +86,7 @@ internal final class WindowsAccessibilityHost {
             let value: AccessibilityActionValue?
             switch kind {
             case Int32(RUNE_UIA_PRESS.rawValue): action = .press; value = nil
+            case Int32(RUNE_UIA_SHOW_CONTEXT_MENU.rawValue): action = .showContextMenu; value = nil
             case Int32(RUNE_UIA_FOCUS.rawValue): action = .focus; value = nil
             case Int32(RUNE_UIA_SCROLL_INTO_VIEW.rawValue): action = .scrollIntoView; value = nil
             case Int32(RUNE_UIA_SET_TEXT.rawValue):
@@ -97,14 +98,7 @@ internal final class WindowsAccessibilityHost {
             case Int32(RUNE_UIA_SELECT.rawValue):
                 guard let index = runtime.a11yTargetIndex(target) else { continue }
                 let item = runtime.flatNodes[index].el
-                let selected = item.itemSelected || item.isFocusSelected
-                let current: Bool
-                switch item.role {
-                case .radio: current = item.a11yChecked.map { $0 == .trueState } ?? selected
-                case .menuItemRadio: current = item.a11yChecked == .trueState
-                default: current = selected
-                }
-                guard current != (number != 0) else { continue }
+                guard item.currentAccessibilitySelection != (number != 0) else { continue }
                 action = .press; value = nil
             default: continue
             }
@@ -117,43 +111,45 @@ internal final class WindowsAccessibilityHost {
         // The HWND answers discovery synchronously at rest. An active reader continues to
         // receive fresh geometry on scroll and animation frames between authored commits.
         guard let host else { return }
-        guard rune_uia_active(host) != 0 else {
+        let now = ProcessInfo.processInfo.systemUptime
+        let generation = rune_uia_request_generation(host)
+        if requested != generation {
+            requested = generation
+            idle.requested(at: now)
+        }
+        if idle.isDue(at: now) {
+            _ = rune_uia_try_deactivate_idle(host, generation)
+            // The system can synchronously reacquire a provider while
+            // disconnecting its predecessor. Preserve that newer request.
+            requested = rune_uia_request_generation(host)
+            if generation == requested {
+                idle.probed(at: now, remainsActive: rune_uia_active(host) != 0)
+            } else {
+                idle.requested(at: now)
+            }
+        }
+        let active = rune_uia_active(host) != 0
+        runtime.setAccessibilityActive(active)
+        runtime.accessibilityActivity.scheduleReaderIdle(idle.deadline, hostTime: now,
+                                                          runtimeTime: runtime.currentTime)
+        guard active else {
+            runtime.announcementConsumerActive = false
+            identifiers.removeAll(keepingCapacity: true)
+            targets.removeAll(keepingCapacity: true)
             lastFingerprint = nil
             return
         }
-        guard runtime.commitCount != 0 else { return }
-        let announcement = runtime.a11yAnnouncement
-        var editAnchor: Int?
-        var editCursor: Int?
-        var editText: String?
-        if let focusedPath = runtime.focusedPath,
-           let index = runtime.nodeByPath[focusedPath],
-           let lens = runtime.flatNodes[index].el.handlers.editLens {
-            let edit = lens.get(runtime.state)
-            if !edit.isSecure {
-                editAnchor = edit.anchor
-                editCursor = edit.cursor
-                editText = edit.text
-            }
+        guard runtime.commitCount != 0, runtime.shouldSyncDesktopAccessibility() else {
+            rune_uia_commit(host)
+            return
         }
-        let fingerprint = UpdateFingerprint(
-            runtime: ObjectIdentifier(runtime),
-            commitCount: runtime.commitCount,
-            layoutCommitGen: runtime.layoutCommitGen,
-            liveRevision: runtime.accessibilityLiveRevision,
-            focusedPath: runtime.focusedPath,
-            focusedLinkIndex: runtime.focusedLinkIndex,
-            announcementCount: announcement.count,
-            windowTitle: runtime.windowTitle,
-            viewport: runtime.viewport,
-            pixelScale: runtime.pixelScale,
-            flatNodeCount: runtime.flatNodes.count,
-            scrollOffsets: runtime.scrollOffsets,
-            focusedEditAnchor: editAnchor,
-            focusedEditCursor: editCursor,
-            focusedEditText: editText
-        )
-        if lastFingerprint == fingerprint { return }
+        let announcement = runtime.nextNativeAnnouncement()
+        let fingerprint = runtime.accessibilityFrameStamp(title: runtime.windowTitle, announcement: announcement)
+        if let fingerprint, fingerprint == lastFingerprint {
+            runtime.finishNativeAnnouncement()
+            rune_uia_commit(host)
+            return
+        }
         var tree = runtime.nativeAccessibilitySnapshot()
         tree.children.append(AccessibilityTreeState.announcerNode(announcement, holdWords: false))
         let scale = Double(runtime.pixelScale)
@@ -192,12 +188,13 @@ internal final class WindowsAccessibilityHost {
             native.width = Double(rect.width) * scale
             native.height = Double(rect.height) * scale
             native.focused = node.isFocused ? 1 : 0
-            native.focusable = node.isFocusable ? 1 : 0
+            native.focusable = node.acceptsAccessibilityFocus ? 1 : 0
             native.disabled = node.isDisabled ? 1 : 0
             let secure = node.isSecure || node.role == .passwordInput
             native.secure = secure ? 1 : 0
             native.read_only = node.isReadOnly ? 1 : 0
             native.pressable = node.actions.contains(.press) ? 1 : 0
+            native.context_menu = node.actions.contains(.showContextMenu) ? 1 : 0
             native.settable = node.actions.contains(.setValue) ? 1 : 0
             native.scroll_item = node.actions.contains(.scrollIntoView) ? 1 : 0
             native.modal = node.isModal ? 1 : 0
@@ -210,6 +207,8 @@ internal final class WindowsAccessibilityHost {
                     let selected = item.el.itemSelected || item.el.isFocusSelected
                     if native.toggle < 0 { native.toggle = selected ? 1 : 0 }
                 }
+            case .button:
+                if let sel = node.selectedState { native.selected = sel ? 1 : 0 }
             case .listItem, .option, .tab, .treeItem, .gridCell, .row:
                 if let sel = node.selectedState {
                     native.selected = sel ? 1 : 0
@@ -239,7 +238,7 @@ internal final class WindowsAccessibilityHost {
             case .assertive: native.live = 2
             case nil: native.live = 0
             }
-            if let range = node.range {
+            if let range = node.nativeRange {
                 native.has_range = 1
                 native.minimum = range.min
                 native.maximum = range.max
@@ -247,8 +246,24 @@ internal final class WindowsAccessibilityHost {
                 native.step = range.step ?? 0
             }
             let name = AccessibilityDump.resolvedName(for: node) ?? ""
-            rune_uia_add(host, native, node.id, node.role.rawValue, name, node.help ?? node.placeholder ?? "",
+            rune_uia_add(host, native, node.id, node.nativeRoleName, name, node.help ?? node.placeholder ?? "",
                          secure ? "" : node.value ?? "", node.keyboardShortcut ?? "")
+            if node.viewportScroll != nil {
+                func axis(_ range: AccessibilityScrollRange?, horizontal: Bool) -> RuneUiaScrollAxis {
+                    var axis = RuneUiaScrollAxis()
+                    guard let range else { return axis }
+                    axis.offset = range.offset
+                    axis.minimum = range.min
+                    axis.maximum = range.max
+                    axis.viewport = Double(horizontal ? node.frame.width : node.frame.height)
+                    axis.decrement = node.actions.contains(horizontal ? .scrollLeft : .scrollUp) ? 1 : 0
+                    axis.increment = node.actions.contains(horizontal ? .scrollRight : .scrollDown) ? 1 : 0
+                    axis.settable = node.actions.contains(.setScrollOffset) ? 1 : 0
+                    return axis
+                }
+                rune_uia_set_scroll(host, number, axis(node.horizontalScroll, horizontal: true),
+                                    axis(node.verticalScroll, horizontal: false))
+            }
             if !secure, node.role == .textInput || node.role == .multilineTextInput || node.role == .searchbox,
                let selection = node.textSelection, selection.count == 4, let value = node.value,
                let target = node.runtimePath {
@@ -256,7 +271,8 @@ internal final class WindowsAccessibilityHost {
                 if utf16.count < Int(Int32.max) {
                     let anchor = Int32(clamping: ImeUTF16Bridge.utf16Offset(in: value, fromUTF8Offset: selection[1]))
                     let focus = Int32(clamping: ImeUTF16Bridge.utf16Offset(in: value, fromUTF8Offset: selection[3]))
-                    if let cells = runtime.windowsTextGeometry(target: target, clip: rect) {
+                    let geometry = runtime.windowsTextGeometry(target: target, clip: rect)
+                    if geometry?.windowed == false {
                         var offsets: [Int32] = [0]
                         var offset: Int32 = 0
                         for character in value {
@@ -264,24 +280,31 @@ internal final class WindowsAccessibilityHost {
                             offsets.append(offset)
                         }
                         rune_uia_text_model(host, number, anchor, focus, utf16, Int32(utf16.count), offsets, Int32(offsets.count))
-                        rune_uia_text_geometry(host, number, cells, Int32(cells.count), windowsAccessibilityWordBreaks)
                     } else {
                         rune_uia_text_model(host, number, anchor, focus, utf16, Int32(utf16.count), nil, 0)
                     }
+                    let spelling = node.nativeSpellingOffsets(.utf16)
+                    if !spelling.isEmpty {
+                        rune_uia_text_spelling(host, number, spelling, Int32(spelling.count / 2))
+                    }
+                    if let cells = geometry?.cells {
+                        rune_uia_text_geometry(host, number, cells, Int32(cells.count), windowsAccessibilityWordBreaks)
+                    }
                 }
             }
-            var occurrences: [String: Int] = [:]
+            var occurrences: [TextUTF8Key: Int] = [:]
             for child in node.children {
                 let childID = AccessibilityIdentity(child, parent: id, occurrences: &occurrences)
-                publish(child, id: childID, under: number, clippedTo: node.clipsChildren ? rect : clip)
+                publish(child, id: childID, under: number, clippedTo: node.clipsNativeChildren ? rect : clip)
             }
         }
-        var roots: [String: Int] = [:]
+        var roots: [TextUTF8Key: Int] = [:]
         let rootID = AccessibilityIdentity(tree, parent: nil, occurrences: &roots)
         publish(tree, id: rootID, under: 0, clippedTo: viewport)
         identifiers = updatedIDs
         targets = updatedTargets
         lastFingerprint = fingerprint
+        runtime.finishNativeAnnouncement()
         rune_uia_commit(host)
     }
 

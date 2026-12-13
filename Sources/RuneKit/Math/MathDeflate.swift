@@ -341,12 +341,11 @@ internal enum MathDeflate: Sendable {
                 guard dist > 0 && dist <= out.count else { throw InflateError.malformed }
                 try reserveCapped(&out, add: length, maxBytes: maxBytes)
                 let start = out.count - dist
-                if dist >= length {
-                    out.append(contentsOf: out[start..<(start + length)])
-                } else {
-                    for i in 0..<length {
-                        out.append(out[start + i])
-                    }
+                // A slice of out would keep its backing buffer alive while
+                // appending and copy the entire prefix for every match.
+                // Reading one byte at a time also handles overlaps (RFC 1951).
+                for i in 0..<length {
+                    out.append(out[start + i])
                 }
             } else {
                 throw InflateError.malformed

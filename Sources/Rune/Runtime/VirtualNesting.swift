@@ -26,6 +26,7 @@ internal struct ScrollKeyLandings: Equatable, Sendable {
 
     /// Whether a landing re-commit is due.
     var awaiting: Bool { !pending.isEmpty }
+    var refining: Bool { !landed.isEmpty && landed.allSatisfy { $0.round > 0 } }
 
     /// Takes the jumps queued for this commit, ahead of the commit's own requests.
     mutating func take(_ requests: [ScrollOffsetRequest]) -> [ScrollKeyLanding] {
@@ -85,7 +86,7 @@ extension Runtime {
     }
 
     /// Try the literal selector first, then a mark anywhere under the named row.
-    internal func mountedScrollAnchor(key: String) -> (index: Int, top: Float)? {
+    internal func mountedScrollAnchor(key: String, center: Bool = false) -> (index: Int, top: Float)? {
         func find(scope: String?, mark: String) -> (Int, Float)? {
             func inside(_ index: Int) -> Bool {
                 guard let scope else { return true }
@@ -101,40 +102,58 @@ extension Runtime {
                 let n = flatNodes[i]
                 return selectsElementSelector(mark, path: n.path, key: n.key) && inside(i) && !subtreeExiting(i)
             }) {
-                return (i, flatNodes[i].targetRect.top)
+                let rect = flatNodes[i].targetRect
+                return (i, center ? rect.top + rect.height * 0.5 : rect.top)
             }
-            return highlightTargetWithNode(selector: mark, including: { inside($0) && !self.subtreeExiting($0) })
-                .map { ($0.nodeIndex, $0.rect.top) }
+            return highlightTargetWithNode(selector: mark, inlineMetrics: center, including: {
+                inside($0) && !self.subtreeExiting($0)
+            }).map { ($0.nodeIndex, center ? ($0.rect.top + $0.rect.bottom) * 0.5 : $0.rect.top) }
         }
         if let target = find(scope: nil, mark: key) { return target }
-        guard let slash = key.firstIndex(of: "/") else { return nil }
-        return find(scope: String(key[..<slash]), mark: String(key[key.index(after: slash)...]))
-    }
-
-    /// `anchor_offset`'s fallback for a virtual row not mounted yet: it stands where its list's
-    /// estimates put it, `top + pad_top + prefix(index)` in its viewport's content. Returns the
-    /// viewport and the offset that puts the row's top `at` points below the viewport's top,
-    /// before clamping. The jump there mounts it, and it's placed again from its laid-out top
-    /// once it has (`ScrollKeyLandings`).
-    internal func virtualRowAnchorOffset(key: String, at: Float) -> (viewport: Int, offset: Float)? {
-        for node in flatNodes {
-            guard let list = virtualLists[node.path], !list.axis.horizontal,
-                  let index = list.axis.gridRow(revealing: key, path: node.path) ?? Self.virtualRevealRow(key, in: list.rowPlaces, path: node.path),
-                  let v = nodeByPath[list.scrollPath] else { continue }
-            let est = node.el.effectiveVirtualEstimate
-            return (v, max(0, list.top + list.padTop + list.prefix(index, estimated: est) - at))
+        let decoded = VirtualRowSelector.decodedPath(key)
+        if !key.utf8.elementsEqual(decoded.utf8), let target = find(scope: nil, mark: decoded) { return target }
+        for slash in decoded.utf8.indices.reversed() where decoded.utf8[slash] == 0x2F {
+            let scope = String(decoded[..<slash])
+            let mark = String(decoded[decoded.utf8.index(after: slash)...])
+            if let target = find(scope: scope, mark: mark) { return target }
         }
         return nil
+    }
+
+    /// Resolve an element or text mark using its mounted geometry. Before
+    /// mounting we can only estimate the containing row. Its actual mark
+    /// is positioned by the next landing after the window changes.
+    internal func anchoredScrollOffset(_ request: ScrollOffsetRequest) -> (viewport: Int, offset: Double)? {
+        let center = request.centerAnchor
+        let at = request.y64 ?? 0
+        if let target = mountedScrollAnchor(key: request.key, center: center) {
+            var owner: Int? = target.index
+            while let index = owner, !flatNodes[index].el.layout.scrollAxes.contains(.vertical) {
+                owner = flatNodes[index].parentIndex
+            }
+            guard let owner else { return nil }
+            let viewport = flatNodes[owner]
+            let rect = MotionRect.fromXYWH(0, target.top, 0, 0)
+            let top = revealContentTop(node: target.index, rect: rect, viewport: owner,
+                                       offset: scrollOffsets[viewport.path]?.y ?? 0)
+            let raw = max(0, top - at)
+            let scale = Double(max(1, pixelScale))
+            return (owner, center ? (raw * scale).rounded() / scale : raw)
+        }
+        guard let row = resolveVirtualRowBounds(forKey: request.key, scope: nil) else { return nil }
+        return (row.vIdx, max(0, row.itemTop + (center ? row.itemH * 0.5 : 0) - at))
     }
 
     /// After a commit: while the anchored jumps it landed moved a virtual window, the next commit
     /// (at once, so the rows the jump mounts show without fading in) places them again.
     internal func finishScrollKeyLandings(anyVirtualList: Bool) {
         guard !scrollKeyLandings.landed.isEmpty else { return }
-        let moved = anyVirtualList && anyVirtualListNeedsWindow()
+        // The first landing shifts the window. Subsequent passes close a
+        // visible gap only. Overscan has a separate, bounded frame budget.
+        let moved = anyVirtualList && anyVirtualListNeedsWindow(visibleOnly: scrollKeyLandings.refining)
         if scrollKeyLandings.finish(windowsMoved: moved) {
             // A jump is at once, and so are the rows it mounts: none fades in where it lands.
-            pendingCommitKind = pendingCommitKind.instant()
+            requestInstantGeometryCommit()
             needsCommit = true
             // The jump moved a virtual window (`virtual_window_changed`, frame.rs:672): `VIRTUAL`.
             commitWhyPending |= CommitWhy.virtual

@@ -1,0 +1,8 @@
+[
+  {"t":0.0, "type":"move", "key":"pad"},
+  {"t":0.0, "type":"mark", "name":"hover"},
+  {"t":0.05, "type":"tap", "key":"pad"},
+  {"t":0.20, "type":"wheel", "dy":-8},
+  {"t":0.45, "type":"wheel", "dy":-4, "momentum":true},
+  {"t":0.60, "type":"key", "name":"Enter"}
+]

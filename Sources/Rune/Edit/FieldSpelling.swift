@@ -4,6 +4,7 @@ import Foundation
 final class FieldSpelling {
     var watch: SpellPauseWatch?
     var checker: SpellChecker?
+    let arrival = SpellArrival()
 
     #if os(macOS)
     static let color = Color(r: 1, g: 0.0437, b: 0.0296)
@@ -13,10 +14,13 @@ final class FieldSpelling {
 
     /// `clip` is left/top/right/bottom in device pixels. Paragraph positions and baselines
     /// are in layout pixels, while the selection boxes and text origin are in points.
-    func paint(edit: TextEdit, focusedPath: String?, now: Double, box: TextLayoutBox, system: TextSystem,
+    func paint(edit: TextEdit, exclusions: SpellExclusions? = nil, focusedPath: String?, now: Double, box: TextLayoutBox, system: TextSystem,
                origin: Vec2, scale: Vec2, pixels: Float, clip: SIMD4<Float>, rotated: Bool,
                emit: (SIMD4<Float>, Float) -> Void) {
         guard !edit.isSecure, edit.preedit == nil, scale.x > 0, scale.y > 0, pixels > 0 else { return }
+        // An empty or inverted clip must leave the pause watch alone. A query
+        // at one y coordinate can still intersect a paragraph's inclusive edge.
+        guard rotated || (clip.x < clip.z && clip.y < clip.w) else { return }
         if edit.text.isEmpty {
             // A user can focus an empty composer before its first keystroke.
             if let path = focusedPath {
@@ -28,12 +32,21 @@ final class FieldSpelling {
         let length = edit.text.utf8.count
         let pieces: [ParagraphPiece]
         var shown = 0..<length
+        var shownDisplay = 0..<(edit.hasDisplayTransforms ? edit.display().text.utf8.count : length)
         if let paragraphs = box.paragraphs {
             let top = rotated ? -Float.infinity : (clip.y / pixels - origin.y) * paragraphs.scale / scale.y
             let bottom = rotated ? Float.infinity : (clip.w / pixels - origin.y) * paragraphs.scale / scale.y
             pieces = paragraphs.pieces(top: top, bottom: bottom)
-            guard let first = pieces.first, let last = pieces.last, first.start < length else { return }
-            shown = first.start..<min(length, last.end + 1)
+            guard let first = pieces.first, let last = pieces.last else { return }
+            let displayEnd = min(shownDisplay.upperBound, last.end + 1)
+            guard first.start < displayEnd else { return }
+            shownDisplay = first.start..<displayEnd
+            // The layout counts displayed bytes. The dictionary and caret
+            // count model bytes, including replacements and concealed text.
+            let from = edit.hasDisplayTransforms ? edit.modelIndexStart(first.start) : first.start
+            let to = edit.hasDisplayTransforms ? edit.modelIndex(displayEnd) : displayEnd
+            guard from >= 0, from < to, to <= length else { return }
+            shown = from..<to
         } else {
             pieces = []
         }
@@ -53,9 +66,11 @@ final class FieldSpelling {
             if watch?.path != path { watch = SpellPauseWatch(path: path, text: visibleText) }
             waiting = watch?.observe(path: path, text: visibleText, selection: edit.selectedUTF8Range, now: now)
         }
+        let exclusions = exclusions ?? SpellExclusions(edit: edit, ranges: [])
+        guard !exclusions.fullyCovers(shown) else { return }
         let checker = checker ?? .shared
-        #if os(WASI) || os(Windows)
-        let found = checker.misspelledUTF8Ranges(in: visibleText)
+        #if os(WASI) || os(Windows) || os(Linux)
+        let found = checker.misspelledUTF8Ranges(in: visibleText, wake: arrival)
         let base = shown.lowerBound
         #else
         let found = checker.misspelledUTF8Ranges(in: edit.text)
@@ -64,7 +79,7 @@ final class FieldSpelling {
         let left = rotated ? -Float.infinity : clip.x
         let right = rotated ? Float.infinity : clip.z
 
-        func paintRange(_ range: Range<Int>, in layout: TextLayoutBox, offsetY: Float) {
+        func paintRange(_ range: Range<Int>, in layout: TextLayoutBox, offsetX: Float = 0, offsetY: Float) {
             let shape = layout.shaped
             let count = shape.lineBaselinesPx.count
             guard count > 0 else { return }
@@ -92,7 +107,7 @@ final class FieldSpelling {
                                                   utf8Range: range, pixelScale: layout.pixelScale)
                     #endif
                     for bounds in boxes {
-                        let x = (origin.x + bounds.x * scale.x) * pixels
+                        let x = (origin.x + (offsetX / layout.pixelScale + bounds.x) * scale.x) * pixels
                         Self.marker(from: x, to: x + bounds.z * scale.x * pixels, top: y,
                                     pixels: scale.x * pixels, left: left, right: right, emit: emit)
                     }
@@ -101,17 +116,25 @@ final class FieldSpelling {
             }
         }
         for result in found {
-            let range = (result.lowerBound + base)..<(result.upperBound + base)
-            guard range.overlaps(shown) else { continue }
-            if let waiting, range.lowerBound <= waiting && waiting <= range.upperBound { continue }
-            if box.paragraphs == nil {
+            guard result.lowerBound >= 0, result.upperBound <= length - base else { continue }
+            let model = (result.lowerBound + base)..<(result.upperBound + base)
+            guard model.overlaps(shown), !exclusions.overlaps(model) else { continue }
+            if let waiting, model.lowerBound <= waiting && waiting <= model.upperBound { continue }
+            let (start, end) = edit.displaySelectionRange(model.lowerBound, model.upperBound)
+            guard start < end, start < shownDisplay.upperBound, end > shownDisplay.lowerBound else { continue }
+            let range = start..<end
+            if let cut = box.shaped.elided {
+                for visible in cut.visibleSpellingParts(range) {
+                    paintRange(visible, in: box, offsetY: 0)
+                }
+            } else if box.paragraphs == nil {
                 paintRange(range, in: box, offsetY: 0)
             } else {
                 let index = partitionPoint(pieces) { $0.end <= range.lowerBound }
                 for piece in pieces[index...].prefix(while: { $0.start < range.upperBound }) {
                     let start = max(range.lowerBound, piece.start), end = min(range.upperBound, piece.end)
                     if start < end {
-                        paintRange((start - piece.start)..<(end - piece.start), in: piece.layout, offsetY: piece.y)
+                        paintRange((start - piece.start)..<(end - piece.start), in: piece.layout, offsetX: piece.x, offsetY: piece.y)
                     }
                 }
             }

@@ -79,10 +79,10 @@ public final class IncidentDetector: @unchecked Sendable {
         var severity: Double
     }
 
-    private struct MinuteFloor {
+    struct MinuteFloor {
         var minute: UInt64
         var memory: UInt64?
-        var fds: UInt64?
+        var fds: UInt32?
     }
 
     private let lock = NSLock()
@@ -102,17 +102,33 @@ public final class IncidentDetector: @unchecked Sendable {
         slowThresholdMs: Double = IncidentDetector.defaultSlowFrameMs,
         stallThresholdMs: Double = IncidentDetector.defaultStallMs
     ) -> Incident? {
+        detectRecentFrame(sample: sample, recent: recent, windowId: windowId, sourceId: sourceId,
+                          slowThresholdMs: slowThresholdMs, stallThresholdMs: stallThresholdMs)
+    }
+
+    func detectRecentFrame<C: BidirectionalCollection>(
+        sample: FrameSample,
+        recent: C,
+        windowId: UInt64,
+        sourceId: UInt64?,
+        slowThresholdMs: Double = IncidentDetector.defaultSlowFrameMs,
+        stallThresholdMs: Double = IncidentDetector.defaultStallMs
+    ) -> Incident? where C.Element == FrameSample {
         guard let work = sample.workMs else { return nil }
         let kind: IncidentKind
         if work >= stallThresholdMs {
             kind = .stall
         } else if work >= slowThresholdMs {
-            let matching = recent.reversed()
-                .prefix(while: { sample.timestampMs >= $0.timestampMs && sample.timestampMs - $0.timestampMs <= 1_000 })
-                .filter { $0.window == windowId && $0.source == sourceId && ($0.workMs ?? -1.0) >= slowThresholdMs }
-            let alreadyIncluded = recent.last == sample
-            let baseCount = matching.prefix(3).count
-            let slowCount = alreadyIncluded ? baseCount : min(3, baseCount + 1)
+            var slowCount = recent.last == sample ? 0 : 1
+            for previous in recent.reversed() {
+                if sample.timestampMs >= previous.timestampMs,
+                   sample.timestampMs - previous.timestampMs > 1_000 { break }
+                if previous.window == windowId && previous.source == sourceId,
+                   let work = previous.workMs, work >= slowThresholdMs {
+                    slowCount += 1
+                    if slowCount == 3 { break }
+                }
+            }
             guard slowCount >= 3 else { return nil }
             kind = .longFrames
         } else {
@@ -141,7 +157,7 @@ public final class IncidentDetector: @unchecked Sendable {
 
         let minute = nowMs / 60_000
         let footprint = usage.footprintBytes
-        let fds = usage.openFDs.map { UInt64($0) }
+        let fds = usage.openFDs
 
         if let last = floors.last, minute > last.minute + 1 {
             floors.removeAll()
@@ -168,51 +184,33 @@ public final class IncidentDetector: @unchecked Sendable {
         guard floors.count >= 6 else { return [] }
 
         var out: [Incident] = []
-        let completed = floors.prefix(5)
-
-        let memValues = completed.compactMap(\.memory)
-        if memValues.count == 5,
-           zip(memValues, memValues.dropFirst()).allSatisfy({ $0.1 > $0.0 }) {
-            let delta = memValues[4] - memValues[0]
-            if delta >= (64 << 20) && Double(delta) >= Double(memValues[0]) * 0.2 {
-                out.append(Incident(
-                    kind: .memoryGrowth,
-                    window: 0,
-                    source: nil,
-                    severity: Double(memValues[4]),
-                    timestampMs: nowMs,
-                    message: "memory-growth: +\(delta) bytes over 5m",
-                    evidence: [
-                        "minute_floors": memValues.map(String.init).joined(separator: ","),
-                        "growth_bytes": "\(delta)",
-                        "confidence": "suspected growth, not a proven leak",
-                        "next_measurement": "repeat view open/close cycles; check whether footprint and descriptors plateau",
-                    ]
-                ))
+        func growth(_ kind: IncidentKind, minimum: UInt64, unit: String, key: String) {
+            var values = SIMD8<UInt64>.zero
+            for i in 0..<5 {
+                let floor = floors[i]
+                let reading = kind == .memoryGrowth ? floor.memory : floor.fds.map(UInt64.init)
+                guard let value = reading, i == 0 || value > values[i - 1] else { return }
+                values[i] = value
             }
+            let delta = values[4] - values[0]
+            guard delta >= minimum && Double(delta) >= Double(values[0]) * 0.2 else { return }
+            out.append(Incident(
+                kind: kind,
+                window: 0,
+                source: nil,
+                severity: Double(values[4]),
+                timestampMs: nowMs,
+                message: "\(kind.rawValue): +\(delta) \(unit) over 5m",
+                evidence: [
+                    "minute_floors": (0..<5).map { String(values[$0]) }.joined(separator: ","),
+                    key: "\(delta)",
+                    "confidence": "suspected growth, not a proven leak",
+                    "next_measurement": "repeat view open/close cycles; check whether footprint and descriptors plateau",
+                ]
+            ))
         }
-
-        let fdValues = completed.compactMap(\.fds)
-        if fdValues.count == 5,
-           zip(fdValues, fdValues.dropFirst()).allSatisfy({ $0.1 > $0.0 }) {
-            let delta = fdValues[4] - fdValues[0]
-            if delta >= 32 && Double(delta) >= Double(fdValues[0]) * 0.2 {
-                out.append(Incident(
-                    kind: .fdGrowth,
-                    window: 0,
-                    source: nil,
-                    severity: Double(fdValues[4]),
-                    timestampMs: nowMs,
-                    message: "fd-growth: +\(delta) fds over 5m",
-                    evidence: [
-                        "minute_floors": fdValues.map(String.init).joined(separator: ","),
-                        "growth_fds": "\(delta)",
-                        "confidence": "suspected growth, not a proven leak",
-                        "next_measurement": "repeat view open/close cycles; check whether footprint and descriptors plateau",
-                    ]
-                ))
-            }
-        }
+        growth(.memoryGrowth, minimum: 64 << 20, unit: "bytes", key: "growth_bytes")
+        growth(.fdGrowth, minimum: 32, unit: "fds", key: "growth_fds")
 
         return out
     }
@@ -224,7 +222,7 @@ public final class IncidentDetector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let old = sent.first {
+        let oldIndex = sent.firstIndex {
             $0.kind == incident.kind && $0.window == incident.window && $0.source == incident.source
         }
         if let last = lastSentMs {
@@ -234,7 +232,8 @@ public final class IncidentDetector: @unchecked Sendable {
                 return false
             }
         }
-        if let old {
+        if let oldIndex {
+            let old = sent[oldIndex]
             let keyElapsed = nowMs >= old.atMs ? (nowMs - old.atMs) : 0
             let withinCooldown = keyElapsed < Self.sameKeyCooldownMs
             let notEscalated = incident.severity < old.severity * Self.severityEscalationFactor
@@ -242,11 +241,9 @@ public final class IncidentDetector: @unchecked Sendable {
                 suppressedCount += 1
                 return false
             }
+            sent.remove(at: oldIndex)
         }
 
-        sent.removeAll {
-            $0.kind == incident.kind && $0.window == incident.window && $0.source == incident.source
-        }
         if sent.count == 64 {
             sent.removeFirst()
         }
@@ -337,7 +334,9 @@ public final class PerfIncidentStore: @unchecked Sendable {
         }
 
         if !FileManager.default.fileExists(atPath: logFileURL.path) {
-            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+            guard FileManager.default.createFile(atPath: logFileURL.path, contents: nil) else {
+                throw PerfRecorderError.io("could not create performance log at \(logFileURL.path)")
+            }
         }
         let handle = try FileHandle(forWritingTo: logFileURL)
         defer { try? handle.close() }

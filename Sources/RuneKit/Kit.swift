@@ -126,7 +126,13 @@ public struct KitElevation: Sendable, Equatable {
     public var switchOn: [Shadow] = []
     public var md: [Shadow] = []
     public var knob: [Shadow] = []
-    public var input: [Shadow] = []
+    /// An absent override inherits the button shadow. Assigning an empty
+    /// array explicitly removes all shadows from input controls.
+    public var inputOverride: [Shadow]?
+    public var input: [Shadow] {
+        get { inputOverride ?? [] }
+        set { inputOverride = newValue }
+    }
 
     public init(
         raised: [Shadow] = [],
@@ -139,7 +145,7 @@ public struct KitElevation: Sendable, Equatable {
         switchOn: [Shadow] = [],
         md: [Shadow] = [],
         knob: [Shadow] = [],
-        input: [Shadow] = []
+        input: [Shadow]? = nil
     ) {
         self.raised = raised
         self.floating = floating
@@ -151,7 +157,7 @@ public struct KitElevation: Sendable, Equatable {
         self.switchOn = switchOn
         self.md = md
         self.knob = knob
-        self.input = input
+        self.inputOverride = input
     }
 
     /// Sets text fields' and field selects' own shadow (`--v2-elevation-input`).
@@ -163,7 +169,7 @@ public struct KitElevation: Sendable, Equatable {
 
     /// The shadow text fields and field selects draw (`input`, falling back to `buttonNeutral`).
     public func effectiveInput() -> [Shadow] {
-        input.isEmpty ? buttonNeutral : input
+        inputOverride ?? buttonNeutral
     }
 }
 
@@ -258,18 +264,21 @@ public struct KitTypography: Sendable, Equatable, Hashable {
     private static let defaultMono = TextStyle(size: 12).mono().lh(18)
     private static let defaultDiffCode = TextStyle(size: 13).mono().lh(20)
     internal var customMono: TextStyle?
+    internal var appliedScale: Float = 1
 
     public var mono: TextStyle {
-        get { customMono ?? Self.defaultMono }
+        get { customMono ?? Self.defaultMono.kitScaled(from: 1, to: appliedScale) }
         set { customMono = newValue }
     }
 
     /// An explicit monospace style applies to both the code and the line numbers.
-    internal var diffCodeFont: TextStyle { customMono ?? Self.defaultDiffCode }
+    internal var diffCodeFont: TextStyle {
+        customMono ?? Self.defaultDiffCode.kitScaled(from: 1, to: appliedScale)
+    }
 
     /// Secondary text under a control or row (`small` on a 16pt line).
     public func caption() -> TextStyle {
-        small.lh(16.0)
+        small.lh(16.0 * appliedScale)
     }
 }
 
@@ -279,6 +288,16 @@ public struct KitRadius: Sendable, Equatable, Hashable {
     public var md: Float
     public var lg: Float
     public var xl: Float
+
+    public init(xs: Float, sm: Float, md: Float, lg: Float, xl: Float) {
+        self.xs = xs
+        self.sm = sm
+        self.md = md
+        self.lg = lg
+        self.xl = xl
+    }
+
+    public static func square() -> KitRadius { KitRadius(xs: 0, sm: 0, md: 0, lg: 0, xl: 0) }
 }
 
 public struct KitMotion: Sendable, Equatable, Hashable {
@@ -403,7 +422,7 @@ public enum KitIcons {
     public static let chevronUp = SVGIcon(viewBox: 16, paths: ["M11 9.5L8 6.5L5 9.5"], strokeWidth: 1.0)
     public static let caretRight = SVGIcon(viewBox: 16, paths: ["M6 4L10 8L6 12V4Z"], strokeWidth: nil)
     public static let triangleDown = SVGIcon(viewBox: 16, paths: ["M4 6H12L8 10.5L4 6Z"], strokeWidth: nil)
-    public static let triangleRight = SVGIcon(viewBox: 16, paths: ["M6.75194 10.62376C6.41861 10.81816 6 10.57776 6 10.19186V5.8079C6 5.422 6.41861 5.1816 6.75194 5.376L10.5096 7.56797C10.8404 7.76091 10.8404 8.23881 10.5096 8.43175L6.75194 10.62376Z"], strokeWidth: nil)
+    public static let triangleRight = SVGIcon(name: "kit-triangle-right", viewBox: 16, paths: ["M6.75194 10.62376C6.41861 10.81816 6 10.57776 6 10.19186V5.8079C6 5.422 6.41861 5.1816 6.75194 5.376L10.5096 7.56797C10.8404 7.76091 10.8404 8.23881 10.5096 8.43175L6.75194 10.62376Z"], strokeWidth: nil)
     public static let copy = SVGIcon(viewBox: 16, paths: ["M4.5 4.5V2.5H13.5V11.5H11.5M2.5 4.5H11.5V13.5H2.5V4.5Z"], strokeWidth: 1.0)
     public static let search = SVGIcon(viewBox: 16, paths: ["M14 14L10.3454 10.3454M6.88889 11.7778C9.58889 11.7778 11.7778 9.58889 11.7778 6.88889C11.7778 4.18889 9.58889 2 6.88889 2C4.18889 2 2 4.18889 2 6.88889C2 9.58889 4.18889 11.7778 6.88889 11.7778Z"], strokeWidth: 1.0)
     public static let circleX = SVGIcon(viewBox: 16, paths: ["M6 6L10 10M10 6L6 10M14.5 8C14.5 11.5899 11.5899 14.5 8 14.5C4.41015 14.5 1.5 11.5899 1.5 8C1.5 4.41015 4.41015 1.5 8 1.5C11.5899 1.5 14.5 4.41015 14.5 8Z"], strokeWidth: 1.0)
@@ -440,6 +459,7 @@ public struct Kit: Sendable, Equatable {
         var popoverEscape: Bool
         var forced: Color?
         var metrics: Metrics
+        var roles: TextRoles
 
         init(
             dark: Bool,
@@ -455,7 +475,8 @@ public struct Kit: Sendable, Equatable {
             segmentsFitLabels: Bool,
             popoverEscape: Bool,
             forced: Color?,
-            metrics: Metrics
+            metrics: Metrics,
+            roles: TextRoles
         ) {
             self.dark = dark
             self.c = c
@@ -471,6 +492,7 @@ public struct Kit: Sendable, Equatable {
             self.popoverEscape = popoverEscape
             self.forced = forced
             self.metrics = metrics
+            self.roles = roles
         }
 
         func copy() -> Storage {
@@ -488,7 +510,8 @@ public struct Kit: Sendable, Equatable {
                 segmentsFitLabels: segmentsFitLabels,
                 popoverEscape: popoverEscape,
                 forced: forced,
-                metrics: metrics
+                metrics: metrics,
+                roles: roles
             )
         }
 
@@ -508,6 +531,7 @@ public struct Kit: Sendable, Equatable {
                 && lhs.popoverEscape == rhs.popoverEscape
                 && lhs.forced == rhs.forced
                 && lhs.metrics == rhs.metrics
+                && lhs.roles == rhs.roles
         }
     }
 
@@ -583,7 +607,24 @@ public struct Kit: Sendable, Equatable {
         get { _s.forced }
         set { ensureUnique(); _s.forced = newValue }
     }
-    /// Component metric overrides (`Kit::metrics`); default keeps all built-in metrics.
+    /// Per-role token overrides, resolved against the current palette.
+    public var roles: TextRoles {
+        get { _s.roles }
+        set { ensureUnique(); _s.roles = newValue }
+        _modify { ensureUnique(); yield &_s.roles }
+    }
+
+    /// Time controls inherit the window preference through Cx.kit(). A
+    /// standalone neutral kit displays a 24-hour clock by default.
+    public func hourCycle() -> HourCycle { metrics.hourCycle ?? .h24 }
+
+    public func withHourCycle(_ cycle: HourCycle) -> Kit {
+        var copy = self
+        copy.metrics.hourCycle = cycle
+        return copy
+    }
+
+    /// Component metric overrides. The default keeps all built-in metrics.
     public var metrics: Metrics {
         get { _s.metrics }
         set { ensureUnique(); _s.metrics = newValue }
@@ -604,7 +645,8 @@ public struct Kit: Sendable, Equatable {
         segmentsFitLabels: Bool = false,
         popoverEscape: Bool = false,
         forced: Color? = nil,
-        metrics: Metrics = Metrics()
+        metrics: Metrics = Metrics(),
+        roles: TextRoles = TextRoles()
     ) {
         self._s = Storage(
             dark: dark,
@@ -620,7 +662,8 @@ public struct Kit: Sendable, Equatable {
             segmentsFitLabels: segmentsFitLabels,
             popoverEscape: popoverEscape,
             forced: forced,
-            metrics: metrics
+            metrics: metrics,
+            roles: roles
         )
     }
 
@@ -781,6 +824,10 @@ public struct Kit: Sendable, Equatable {
 
     /// Derives a complete accessible semantic `Kit` from three colors `(bg, fg, accent)`,
     /// matching `rune_kit::Kit::from_palette`!
+    public static func fromPaletteFocus(_ seed: PaletteSeed, _ focus: PaletteFocus) -> Kit {
+        fromPalette(seed, focus: focus)
+    }
+
     public static func fromPalette(_ seed: PaletteSeed, focus: PaletteFocus = .blue) -> Kit {
         let bg = seed.bg
         let fg = seed.fg
@@ -817,29 +864,9 @@ public struct Kit: Sendable, Equatable {
         }
 
         func secondary(amount: Float, minContrast: Float) -> Color {
-            let lb = labBg[0]
-            let lf = labFg[0]
-            func mixL(_ t: Float) -> Color {
-                Color.fromOKLab([lb + (lf - lb) * t, tintA, tintB, 1.0])
-            }
-            let cand = mixL(amount)
-            if bg.contrastRatio(with: cand) >= minContrast {
-                return cand
-            }
-            if bg.contrastRatio(with: fg) < minContrast {
-                return fg
-            }
-            var low = amount
-            var high: Float = 1.0
-            for _ in 0..<24 {
-                let mid = (low + high) * 0.5
-                if bg.contrastRatio(with: mixL(mid)) >= minContrast {
-                    high = mid
-                } else {
-                    low = mid
-                }
-            }
-            return mixL(high)
+            let l = labBg[0] + (labFg[0] - labBg[0]) * amount
+            let candidate = Color.fromOKLab([l, tintA, tintB, 1])
+            return legibleOnAll(candidate, [bg, bg, l1], min: minContrast)
         }
 
         func mixOKLab(_ a: Color, _ b: Color, _ t: Float) -> Color {
@@ -971,7 +998,7 @@ public struct Kit: Sendable, Equatable {
             switchOn: adaptShadows(kit.elevation.switchOn),
             md: adaptShadows(kit.elevation.md),
             knob: adaptShadows(kit.elevation.knob),
-            input: adaptShadows(kit.elevation.input)
+            input: kit.elevation.inputOverride.map(adaptShadows)
         )
         return kit
     }
@@ -1022,6 +1049,8 @@ public struct Kit: Sendable, Equatable {
     }
 
     /// Black at opacity `a`.
+    public func darkA(_ a: Float) -> Color { darkAlpha(a) }
+
     public func darkAlpha(_ a: Float) -> Color {
         alpha(c.black, a)
     }

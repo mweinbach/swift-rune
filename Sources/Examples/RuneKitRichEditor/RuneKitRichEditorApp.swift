@@ -212,6 +212,7 @@ public func richEditorView(_ s: RichEditorState, _ cx: inout Cx<RichEditorState>
         .child(
             TextArea<RichEditorState>(key: "composer-input", \.edit)
                 .rows(11)
+                .returnInsertsNewline()
                 .decorations(spans)
                 .pillStyle(makePillStyleResolver(k, agents: s.agents))
                 .build(k, cx: cx)

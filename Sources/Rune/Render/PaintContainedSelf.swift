@@ -1,4 +1,5 @@
 import Foundation
+import RuneMotion
 
 // `El::paint_contained_self` (`crates/rune/src/el/pixel_snap.rs`, upstream `98a4aa3a1`).
 
@@ -55,6 +56,7 @@ extension Runtime {
     /// `inheritedOffset` the inherited paint translation (`pinh.dx, pinh.dy`).
     internal func paintNodeRigid(
         el: borrowing El<State>,
+        path: String,
         snap: inout PixelSnap.Inherit,
         inheritedUnitScale: Bool,
         inheritedOffset: SIMD2<Float>,
@@ -69,24 +71,44 @@ extension Runtime {
         offsetNow: Vec2?,
         offsetTarget: Vec2?,
         offsetAnimating: Bool,
-        scale: Float
+        scale: Float,
+        marquee: Bool = false
     ) -> PixelSnap.NodeRigid {
         // A static `El.offset` the scene holds no track for yet still lands where its track would
         // (`prop::OFFSET` carries every `El::offset` upstream).
-        let offsetNow = offsetNow ?? (el.offset != .zero ? el.offset : nil)
+        var offsetNow = offsetNow ?? (el.offset != .zero ? el.offset : nil)
+        var offsetTarget = offsetTarget
+        var offsetAnimating = offsetAnimating
+        // Live offsets are stored independently of the authored scene pose.
+        // Snap their sum once and pass that same correction down to glyphs.
+        if let binding = el.liveBindings.first(where: { $0.target == .offset }) {
+            let id = NodeId.hash("live:\(path):\(binding.target)")
+            if let live = liveStore.get(id, Props.OFFSET) {
+                let base = offsetNow ?? .zero
+                offsetNow = Vec2(base.x + live.x, base.y + live.y)
+                let moving = liveStore.isAnimating(id, Props.OFFSET)
+                if moving || offsetAnimating {
+                    let to = offsetTarget ?? base
+                    let end = moving ? liveStore.target(id, Props.OFFSET) ?? live : live
+                    offsetTarget = Vec2(to.x + end.x, to.y + end.y)
+                    offsetAnimating = true
+                }
+            }
+        }
         // Nothing above or here snaps rigidly: the common case pays nothing more.
         if snap.offsetSnap == .zero, snap.offsetSnapNow == nil, snap.selfOrigin == .zero, snap.selfDelta == .zero,
-           offsetNow == nil || offsetNow == .zero, !el.paintContainsSelf {
+           offsetNow == nil || offsetNow == .zero, el.pixelSnapOffsetEnabled, !el.paintContainsSelf, !marquee {
             return PixelSnap.NodeRigid()
         }
         var input = PixelSnap.NodeRigidInput(canSnap: canSnap)
         input.snapDisabled = snapDisabled
+        input.snapOffset = el.pixelSnapOffsetEnabled
         input.isFlight = inFlight
         input.anchored = el.anchor != nil
         input.unscaled = unscaled
         input.inheritedUnitScale = inheritedUnitScale
         input.containSelf = el.paintContainsSelf
-        input.looping = el.loopingSpec != nil
+        input.looping = el.loopingSpec != nil && !marquee
         input.animating = moving
         input.steps = steps
         input.restOrigin = rest.map { SIMD2<Float>($0.left, $0.top) + inheritedOffset }

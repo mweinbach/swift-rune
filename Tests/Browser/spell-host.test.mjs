@@ -56,6 +56,12 @@ test('per-reactor dictionary selection, late loads, scoped learning and teardown
     assert.deepEqual(first.preferred(), ['de-AT', 'en-US']);
     assert.deepEqual(first.available(), ['de', 'en-US']);
     first.select(['de', 'en-US', 'failed']);
+    for (const skipped of ['', '  ', 'a x', 'a\0z', 'É 7 . 界', '123 … 42']) {
+        assert.deepEqual(first.ranges(skipped), []);
+        assert.deepEqual(first.suggest(skipped), []);
+    }
+    first.learn('   ');
+    first.ignore('   ');
     assert.equal(requests.length, 0);
     const sample = '🐾 cafés walking Kinder teh grüßen\nuser@thing foo_bar HTTP /file qqqzz';
     assert.deepEqual(first.ranges(sample), []);
@@ -100,4 +106,56 @@ test('per-reactor dictionary selection, late loads, scoped learning and teardown
     close();
     first.dispose();
     assert.equal(requests.filter(url => url.includes('/app/spell/failed.')).length, 2);
+});
+
+test('spelling URL changes supersede an in-flight guest and recover after failure on demand', async t => {
+    const memory = new WebAssembly.Memory({initial: 1});
+    const doc = {baseURI: 'https://rune.test/app/'};
+    const api = createRuneSpellImports(() => memory, doc, ['en-US']);
+    const guest = await readFile(new URL('../../Sources/Rune/Resources/Web/rune-spellbook.wasm', import.meta.url));
+    const urls = [];
+    let cancelled = false;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (url.pathname.endsWith('.wasm')) {
+            urls.push(url.pathname);
+            if (url.pathname.endsWith('bad.wasm')) return new Response(null, { status: 404 });
+            if (url.pathname.endsWith('old.wasm')) {
+                return new Promise((_, reject) => options.signal.addEventListener('abort', () => {
+                    cancelled = true;
+                    reject(options.signal.reason);
+                }));
+            }
+            return new Response(guest);
+        }
+        return new Response(await readFile(new URL('./spell/' + url.pathname.split('/').pop(), import.meta.url)));
+    });
+    t.mock.method(console, 'warn', () => {});
+    let wakes = 0;
+    const dispose = mountRuneSpelling(memory, doc, () => ++wakes);
+    t.after(dispose);
+    function call(op, value) {
+        const data = new TextEncoder().encode(value);
+        new Uint8Array(memory.buffer).set(data);
+        return api.spell_request(op, 0, data.length);
+    }
+    async function waitFor(predicate) {
+        for (let step = 0; step < 200 && !predicate(); ++step)
+            await new Promise(resolve => setTimeout(resolve, 5));
+        assert.ok(predicate());
+    }
+    call(2, '["en-US"]');
+    call(8, 'old.wasm');
+    call(3, 'qqqzz');
+    await waitFor(() => urls.length === 1);
+    call(8, '   ');
+    call(8, ' old.wasm ');
+    assert.equal(cancelled, false);
+    call(8, 'bad.wasm');
+    await waitFor(() => cancelled && urls.length === 2 && wakes >= 2);
+    assert.equal(call(3, 'qqqzz'), 0);
+    call(8, '/fixed.wasm');
+    assert.equal(urls.length, 2);
+    call(3, 'qqqzz');
+    await waitFor(() => call(3, 'qqqzz') === 8);
+    assert.deepEqual(urls, ['/app/old.wasm', '/app/bad.wasm', '/fixed.wasm']);
 });

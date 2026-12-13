@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 
 // Linear and radial colour gradients and 2D rotation helpers for `Shape`
 // (upstream `crates/rune-core/src/shape/gradient.rs`, `8fd139591`).
@@ -97,7 +100,9 @@ public struct ShapeGradient: Sendable, Hashable {
     /// A vertical linear gradient from `top` to `bottom` across the filled geometry's height
     /// (CSS `linear-gradient(180deg, top, bottom)`, matching `El.gradient`; `Gradient::vertical`).
     public static func vertical(_ top: Color, _ bottom: Color) -> ShapeGradient {
-        linearAngle(Float.pi, [(0, top), (1, bottom)])
+        // Round π to nearest, matching the f32 constant used to derive
+        // projection cuts and rounded corners in the shared geometry.
+        linearAngle(Float(Double.pi), [(0, top), (1, bottom)])
     }
 
     /// A radial gradient from `center` (`0`) to `radii` `[rx, ry]` (`1`) in shape coordinates
@@ -154,12 +159,7 @@ public struct ShapeGradient: Sendable, Hashable {
             let (t1, c1) = (stops[i + 1].offset, stops[i + 1].color)
             if t <= t1 {
                 let u: Float = t1 <= t0 + 1e-6 ? 1 : min(max((t - t0) / (t1 - t0), 0), 1)
-                let a = c0.a + (c1.a - c0.a) * u
-                if a <= 1e-6 { return .transparent }
-                let r = (c0.r * c0.a + (c1.r * c1.a - c0.r * c0.a) * u) / a
-                let g = (c0.g * c0.a + (c1.g * c1.a - c0.g * c0.a) * u) / a
-                let b = (c0.b * c0.a + (c1.b * c1.a - c0.b * c0.a) * u) / a
-                return Color(r: r, g: g, b: b, a: a)
+                return c0.mixPremul(with: c1, t: u)
             }
         }
         return last.color
@@ -257,7 +257,7 @@ extension Shape {
         if r == [0, 0, 0, 0] {
             return [Vec2(x, y), Vec2(x + w, y), Vec2(x + w, y + h), Vec2(x, y + h)]
         }
-        let pi = Float.pi
+        let pi = Float(Double.pi)
         let corners: [(Vec2, Float, Float, Float)] = [
             (Vec2(x + r[0], y + r[0]), r[0], pi, 1.5 * pi),
             (Vec2(x + w - r[1], y + r[1]), r[1], 1.5 * pi, 2 * pi),
@@ -360,12 +360,21 @@ extension Shape {
         let rot = { (p: Vec2) in ShapeGradient.rotatePoint(p, pivot: pivot, sin: sin, cos: cos) }
         let turned: [Op] = ops.map { op in
             switch op {
+            case .hidden: return .hidden
+            case let .segment(a, b, width, cap, color):
+                return .segment(a: rot(a), b: rot(b), width: width, cap: cap, color: color)
+            case let .strokeStyled(points, closed, width, style, color):
+                return .strokeStyled(points: points.map(rot), closed: closed, width: width, style: style, color: color)
             case let .stroke(points, closed, width, cap, color):
                 return .stroke(points: points.map(rot), closed: closed, width: width, cap: cap, color: color)
             case let .fill(points, color):
                 return .fill(points: points.map(rot), color: color)
             case let .fillCompound(contours, rule, color):
                 return .fillCompound(contours: contours.map { $0.map(rot) }, rule: rule, color: color)
+            case let .fillDiagram(spec, offset, color, budget):
+                let localPivot = Vec2(pivot.x - offset.x, pivot.y - offset.y)
+                return .fillDiagram(spec: spec.rotated(radians, pivot: localPivot), offset: offset,
+                                    color: color, budget: budget)
             case let .fillArea(area, color):
                 return .fillArea(area: area.rotated(radians, pivot: pivot), color: color)
             case let .rect(rect, radii, color):
@@ -384,7 +393,7 @@ extension Shape {
                                      gradient: gradient.rotated(radians, pivot: pivot))
             }
         }
-        return Shape(ops: turned, viewBox: viewBox)
+        return Shape(ops: turned, viewBox: viewBox, fixedArity: fixedArity)
     }
 
     public func rotated(_ radians: Float, pivot: [Float]) -> Shape {
@@ -404,5 +413,41 @@ extension Path {
 
     public func rotated(_ radians: Float, pivot: [Float]) -> Path {
         rotated(radians, pivot: Vec2(pivot.count > 0 ? pivot[0] : .nan, pivot.count > 1 ? pivot[1] : .nan))
+    }
+}
+
+extension ShapeGradient {
+    static func fromKindAndStops(_ kind: ShapeGradientKind, _ stops: [(Float, Color)]) -> Self {
+        Self(kind: kind, stops: normalize(stops))
+    }
+
+    /// Transforms together with the vector geometry painted by this ramp.
+    public func transformed(_ matrix: Affine2) -> Self {
+        guard !isEmpty, matrix.isFinite, !matrix.isIdentity else { return self }
+        let angle = atan2(matrix.b, matrix.a)
+        let transformed: ShapeGradientKind
+        switch kind {
+        case let .linear(start, end):
+            let p = matrix.transformPoint(start), q = matrix.transformPoint(end)
+            guard p.x.isFinite, p.y.isFinite, q.x.isFinite, q.y.isFinite else {
+                return Self(kind: kind, stops: [])
+            }
+            transformed = .linear(start: p, end: q)
+        case .linearAngle(let radians):
+            transformed = .linearAngle(angle: radians + angle)
+        case let .radial(center, radius, rotation):
+            let p = matrix.transformPoint(center)
+            let rx = radius.x * hypot(matrix.a, matrix.b), ry = radius.y * hypot(matrix.c, matrix.d)
+            guard p.x.isFinite, p.y.isFinite, rx.isFinite, ry.isFinite, rx > 0, ry > 0 else {
+                return Self(kind: kind, stops: [])
+            }
+            transformed = .radial(center: p, radius: Vec2(rx, ry), rotation: rotation + angle)
+        }
+        return Self(kind: transformed, stops: stops)
+    }
+
+    public func transformed(_ values: [Float]) -> Self {
+        guard values.count == 6 else { return self }
+        return transformed(Affine2(values[0], values[1], values[2], values[3], values[4], values[5]))
     }
 }

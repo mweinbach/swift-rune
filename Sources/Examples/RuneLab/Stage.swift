@@ -61,7 +61,7 @@ func lensRect(_ c: Vec2) -> FxRect {
     FxRect(x: c.x - lensSize.x * 0.5, y: c.y - lensSize.y * 0.5, w: lensSize.x, h: lensSize.y)
 }
 
-private func inside(_ r: FxRect, _ p: Vec2, pad: Float = 0) -> Bool {
+func inside(_ r: FxRect, _ p: Vec2, pad: Float = 0) -> Bool {
     p.x >= r.x - pad && p.x <= r.x + r.w + pad && p.y >= r.y - pad && p.y <= r.y + r.h + pad
 }
 
@@ -88,8 +88,14 @@ func onStageDrag(_ s: inout LabState, _ d: Drag, _ tx: inout Tx) {
     let now = s.now
     let t = Float(now)
 
-    // Detect start vs move by comparing delta
-    if d.delta == .zero && s.grab == nil {
+    if d.phase == .up {
+        let start = Vec2(d.startLocal.x - (d.size.x - canvasWidth) * 0.5,
+                         d.startLocal.y - (d.size.y - canvasHeight) * 0.5)
+        endStageDrag(&s, start: start, cancelled: d.isCancelled, &tx)
+        return
+    }
+    if d.phase == .down {
+        s.grab = nil
         switch s.scene {
         case .lamp:
             if near(s.lamp, p, radius: 30) {
@@ -119,33 +125,33 @@ func onStageDrag(_ s: inout LabState, _ d: Drag, _ tx: inout Tx) {
             } else {
                 shot = LabShot(kind: .ripple, at: p, t0: t)
             }
-            s.shots.append(shot)
-            if s.shots.count > 8 { s.shots.removeFirst() }
+            s.shots.prune(at: t, life: 3)
+            s.shots.trigger(at: t, data: shot)
         case .motion:
             let c = s.card.sample(at: now)
             if inside(FxRect(x: c.x, y: c.y, w: cardSize.x, h: cardSize.y), p, pad: 6) {
                 s.grab = .card(Vec2(p.x - c.x, p.y - c.y))
                 s.card.set(c)
-                s.lastDragPos = p
-                s.cardVelocity = .zero
-                tx.settle()
+                s.cardVelocity.reset()
+                s.cardVelocity.add(at: now, value: c)
+                tx.instant()
             }
         case .electric:
             if !inside(chargedRect, p) {
-                s.shots.append(LabShot(kind: .zap, at: p, t0: t))
-                if s.shots.count > 8 { s.shots.removeFirst() }
+                s.shots.prune(at: t, life: 3)
+                s.shots.trigger(at: t, data: LabShot(kind: .zap, at: p, t0: t))
             }
         case .extras:
             if inside(proRect, p, pad: 8) {
-                s.shots.append(LabShot(kind: .sparkles, at: p, t0: t))
-                if s.shots.count > 8 { s.shots.removeFirst() }
+                s.shots.prune(at: t, life: 3)
+                s.shots.trigger(at: t, data: LabShot(kind: .sparkles, at: p, t0: t))
             }
         case .lens:
             if inside(lensRect(s.lens), p, pad: 4) {
                 s.grab = .lens(Vec2(p.x - s.lens.x, p.y - s.lens.y))
             } else {
-                s.shots.append(LabShot(kind: .shockwave, at: p, t0: t))
-                if s.shots.count > 8 { s.shots.removeFirst() }
+                s.shots.prune(at: t, life: 3)
+                s.shots.trigger(at: t, data: LabShot(kind: .shockwave, at: p, t0: t))
             }
         default:
             break
@@ -159,50 +165,58 @@ func onStageDrag(_ s: inout LabState, _ d: Drag, _ tx: inout Tx) {
             min(max(p.x - o.x, 0), canvasWidth),
             min(max(p.y - o.y, 0), canvasHeight)
         )
-        tx.settle()
+        tx.instant()
     case .card(let o):
-        let c = Vec2(
-            min(max(p.x - o.x, 0), canvasWidth - cardSize.x),
-            min(max(p.y - o.y, 0), canvasHeight - cardSize.y)
-        )
-        let prev = s.lastDragPos ?? p
-        s.cardVelocity = Vec2((p.x - prev.x) * 60, (p.y - prev.y) * 60)
-        s.lastDragPos = p
+        let c = Vec2(p.x - o.x, p.y - o.y)
         s.card.set(c)
-        tx.settle()
+        s.cardVelocity.add(at: now, value: c)
+        tx.instant()
     case .lens(let o):
         s.lens = Vec2(
             min(max(p.x - o.x, 0), canvasWidth),
             min(max(p.y - o.y, 0), canvasHeight)
         )
-        tx.settle()
+        tx.instant()
     default:
         break
     }
 }
 
-func onStageDragEnd(_ s: inout LabState, _ cancelled: Bool, _ tx: inout Tx) {
+private func endStageDrag(_ s: inout LabState, start: Vec2, cancelled: Bool, _ tx: inout Tx) {
     let now = s.now
+    defer { s.grab = nil }
+    if cancelled {
+        switch s.grab {
+        case .lamp(let offset): s.lamp = Vec2(start.x - offset.x, start.y - offset.y)
+        case .lens(let offset): s.lens = Vec2(start.x - offset.x, start.y - offset.y)
+        case .card(let offset):
+            s.card.set(Vec2(start.x - offset.x, start.y - offset.y))
+            s.cardVelocity.reset()
+        case .key(let i):
+            s.keys[i].animateTo(0, anim: .spring(Spring(duration: 0.25, bounce: 0)), at: now)
+        case nil: break
+        }
+        return
+    }
     switch s.grab {
     case .key(let i):
         s.keys[i].animateTo(0.0, anim: .spring(Spring(duration: 0.25, bounce: 0)), at: now)
     case .card:
         let c = s.card.sample(at: now)
         let glide = s.k(.motion, "glide")
-        let targetX = min(max(c.x + s.cardVelocity.x * 0.18, 0), canvasWidth - cardSize.x)
-        let targetY = min(max(c.y + s.cardVelocity.y * 0.18, 0), canvasHeight - cardSize.y)
+        let v = s.cardVelocity.velocity()
+        let targetX = min(max(Gesture.project(x: c.x, velocity: v.x), 0), canvasWidth - cardSize.x)
+        let targetY = min(max(Gesture.project(x: c.y, velocity: v.y), 0), canvasHeight - cardSize.y)
         s.card.release(
-            velocity: s.cardVelocity,
+            velocity: v,
             target: Vec2(targetX, targetY),
             curve: .spring(Spring(duration: glide, bounce: 0)),
             at: now
         )
-        tx.settle()
+        tx.instant()
     default:
         break
     }
-    s.grab = nil
-    s.lastDragPos = nil
 }
 
 // MARK: - Stage View Helpers
@@ -272,7 +286,7 @@ func stageCanvas(_ s: LabState, scene: LabScene) -> El<LabState> {
     case .lamp: lampCanvas(s, p)
     case .flashlight: flashlightCanvas(p)
     case .gi: giCanvas(s, p)
-    case .keys: keysCanvas(s, p)
+    case .keys: keysCanvas(p)
     case .godRays: godraysCanvas(p)
     case .glow: glowCanvas(s, p)
     case .pulses: pulsesCanvas(s, p)
@@ -285,6 +299,7 @@ func stageCanvas(_ s: LabState, scene: LabScene) -> El<LabState> {
 
     return el()
         .key("canvas-\(scene.id)")
+        .mark(LabMark.canvas)
         .size(canvasWidth, canvasHeight)
         .children(kids)
 }
@@ -293,22 +308,13 @@ private func lampCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     let user = oklch(0.3, 0.045, 258)
     let userHair = oklcha(1, 0, 0, 0.08)
     func card(_ rc: FxRect, _ c: Color, _ h: Color) -> El<LabState> {
-        rcEl(rc).rounded(16).bg(c).border(1, h)
+        rcEl(rc).rounded(16).bg(c).border(1, h).mark(LabMark.material(.card))
     }
     func body(_ x: Float, _ y: Float, _ lines: [String]) -> [El<LabState>] {
         lines.enumerated().map { lbl(x, y + Float($0.offset) * 21, $0.element, 14, 400, p.txt) }
     }
 
-    let colorIdx = Int(s.k(.lamp, "color").rounded())
-    let lampCol = hx(lampColors[min(max(colorIdx, 0), lampColors.count - 1)])
-    let intensity = s.k(.lamp, "intensity")
-    let lampRadius = s.k(.lamp, "radius")
-
     var v: [El<LabState>] = [
-        // Ambient lamp glow halo
-        circleEl(s.lamp.x, s.lamp.y, lampRadius * 8.0)
-            .bg(lampCol.alpha(min(0.22, intensity * 0.05)))
-            .shadow(Shadow(blur: 80, color: lampCol.alpha(min(0.45, intensity * 0.12)))),
         card(FxRect(x: 400, y: 20, w: 360, h: 64), user, userHair),
         card(FxRect(x: 20, y: 106, w: 500, h: 150), p.card, p.hair),
         card(FxRect(x: 500, y: 280, w: 260, h: 44), user, userHair),
@@ -324,12 +330,12 @@ private func lampCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     let chipX: [Float] = [40, 176, 276]
     let chipW: [Float] = [124, 88, 84]
     for (i, chip) in chips.enumerated() {
-        v.append(bx(chipX[i], 212, chipW[i], 26).rounded(13).bg(oklch(0.27, 0.008, 265)).border(1, p.hair))
+        v.append(bx(chipX[i], 212, chipW[i], 26).rounded(13).bg(oklch(0.27, 0.008, 265)).border(1, p.hair).mark(LabMark.material(.chip)))
         v.append(lbl(chipX[i] + 11, 217, chip, 12, 500, p.txt2))
     }
     v += body(520, 292, ["MAKE THIS SOOO GOOOD"])
     v += body(40, 364, ["Lights are springs like everything else."])
-    v.append(bx(36, 396, 508, 96).rounded(10).bg(oklch(0.195, 0.008, 265)).border(1, p.hair))
+    v.append(bx(36, 396, 508, 96).rounded(10).bg(oklch(0.195, 0.008, 265)).border(1, p.hair).mark(LabMark.material(.onCard)))
     let code = oklch(0.8, 0.06, 200)
     let codeLines = [
         "let lamp = Light::point(x, y, 40.0)",
@@ -339,18 +345,16 @@ private func lampCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     for (i, line) in codeLines.enumerated() {
         v.append(monoLbl(54, 412 + Float(i) * 22, line, 12.5, code))
     }
-    v.append(rcEl(FxRect(x: 20, y: 532, w: 740, h: 56)).rounded(18).bg(p.card).border(1, oklcha(1, 0, 0, 0.09)))
+    v.append(rcEl(FxRect(x: 20, y: 532, w: 740, h: 56)).rounded(18).bg(p.card).border(1, oklcha(1, 0, 0, 0.09)).mark(LabMark.material(.composer)))
     v.append(lbl(42, 550, "Ask anything…", 14, 400, p.txt3))
-    v.append(circleEl(728, 560, 16).bg(oklch(0.72, 0.15, 255)))
+    v.append(circleEl(728, 560, 16).bg(oklch(0.72, 0.15, 255)).mark(LabMark.material(.button)))
     v.append(bx(723, 559, 10, 2).rounded(1).bg(oklch(0.2, 0.02, 255)))
 
     let held: Bool = if case .lamp = s.grab { true } else { false }
     v.append(
         circleEl(s.lamp.x, s.lamp.y, 15)
             .key("lamp")
-            .bg(lampCol.alpha(0.35))
-            .border(1.5, oklcha(1, 0, 0, held ? 0.7 : 0.32))
-            .shadow(Shadow(blur: 18, color: lampCol.alpha(0.85)))
+            .border(1, oklcha(1, 0, 0, held ? 0.5 : 0.22))
             .animateLayout(Spring(duration: 0.2, bounce: 0))
     )
     return v
@@ -376,7 +380,7 @@ private func flashlightCanvas(_ p: StagePalette) -> [El<LabState>] {
     for g in 0..<3 {
         let x: Float = 20 + Float(g) * 253
         let y: Float = 84
-        v.append(bx(x, y, 233, 156).rounded(14).bg(p.card).border(1, p.hair))
+        v.append(bx(x, y, 233, 156).rounded(14).bg(p.card).border(1, p.hair).mark(LabMark.material(.card)))
         for ri in 0..<3 {
             let (name, value, kind) = rows[g * 3 + ri]
             let ry = y + Float(ri) * 52
@@ -388,38 +392,38 @@ private func flashlightCanvas(_ p: StagePalette) -> [El<LabState>] {
             switch kind {
             case 0, 1:
                 let on = kind == 1
-                v.append(bx(rx - 40, ry + 15, 40, 22).rounded(11).bg(on ? accent : oklch(0.33, 0.006, 265)))
+                v.append(bx(rx - 40, ry + 15, 40, 22).rounded(11).bg(on ? accent : oklch(0.33, 0.006, 265)).mark(LabMark.material(.onCard)))
                 let kx = on ? rx - 20 : rx - 38
-                v.append(bx(kx, ry + 17, 18, 18).rounded(9).bg(oklch(0.96, 0, 0)))
+                v.append(bx(kx, ry + 17, 18, 18).rounded(9).bg(oklch(0.96, 0, 0)).mark(LabMark.material(.thumb)))
             case 2:
                 let w: Float = 14 + Float(value.count) * 7.4
-                v.append(bx(rx - w, ry + 13, w, 26).rounded(8).bg(oklch(0.3, 0.006, 265)).border(1, p.hair))
+                v.append(bx(rx - w, ry + 13, w, 26).rounded(8).bg(oklch(0.3, 0.006, 265)).border(1, p.hair).mark(LabMark.material(.pill)))
                 v.append(lbl(rx - w + 8, ry + 18, value, 12, 500, p.txt))
             case 3:
                 let hues: [Float] = [255, 300, 350, 40, 150]
                 for (k, h) in hues.enumerated() {
                     let cx = rx - 16 - Float(k) * 24
-                    v.append(bx(cx, ry + 18, 16, 16).rounded(8).bg(oklch(0.68, 0.15, h)))
+                    v.append(bx(cx, ry + 18, 16, 16).rounded(8).bg(oklch(0.68, 0.15, h)).mark(LabMark.material(.thumb)))
                 }
             default:
-                v.append(bx(rx - 110, ry + 25, 110, 4).rounded(2).bg(oklch(0.33, 0.006, 265)))
-                v.append(bx(rx - 110, ry + 25, 70, 4).rounded(2).bg(accent))
-                v.append(bx(rx - 49, ry + 18, 18, 18).rounded(9).bg(oklch(0.96, 0, 0)))
+                v.append(bx(rx - 110, ry + 25, 110, 4).rounded(2).bg(oklch(0.33, 0.006, 265)).mark(LabMark.material(.onCard)))
+                v.append(bx(rx - 110, ry + 25, 70, 4).rounded(2).bg(accent).mark(LabMark.material(.onCard)))
+                v.append(bx(rx - 49, ry + 18, 18, 18).rounded(9).bg(oklch(0.96, 0, 0)).mark(LabMark.material(.thumb)))
             }
         }
     }
     let by: Float = 266
-    v.append(bx(20, by, 739, 132).rounded(14).bg(p.card).border(1, p.hair))
+    v.append(bx(20, by, 739, 132).rounded(14).bg(p.card).border(1, p.hair).mark(LabMark.material(.card)))
     v.append(lbl(40, by + 18, "Keyboard shortcuts", 15, 600, p.txt))
     v.append(lbl(40, by + 42, "Press a key combination to record a new shortcut.", 13, 400, p.txt2))
     for (i, k) in ["⌘", "⇧", "K"].enumerated() {
         let x: Float = 40 + Float(i) * 52
-        v.append(bx(x, by + 72, 44, 44).rounded(10).bg(oklch(0.3, 0.006, 265)).border(1, p.hair))
+        v.append(bx(x, by + 72, 44, 44).rounded(10).bg(oklch(0.3, 0.006, 265)).border(1, p.hair).mark(LabMark.material(.pill)))
         v.append(lbl(x + 15, by + 84, k, 15, 600, p.txt))
     }
-    v.append(bx(589, by + 78, 150, 36).rounded(10).bg(accent))
+    v.append(bx(589, by + 78, 150, 36).rounded(10).bg(accent).mark(LabMark.material(.pill)))
     v.append(lbl(611, by + 87, "Record shortcut", 13, 600, oklch(0.18, 0.03, 255)))
-    v.append(bx(459, by + 78, 116, 36).rounded(10).bg(oklch(0.3, 0.006, 265)).border(1, p.hair))
+    v.append(bx(459, by + 78, 116, 36).rounded(10).bg(oklch(0.3, 0.006, 265)).border(1, p.hair).mark(LabMark.material(.pill)))
     v.append(lbl(498, by + 87, "Reset", 13, 600, p.txt))
 
     let names = ["Microphone", "Speakers", "Camera", "Battery"]
@@ -427,12 +431,12 @@ private func flashlightCanvas(_ p: StagePalette) -> [El<LabState>] {
     let fills: [Float] = [0.7, 0.45, 0.0, 0.92]
     for i in 0..<4 {
         let x: Float = 20 + Float(i) * 189.5
-        v.append(bx(x, 424, 172, 116).rounded(14).bg(p.card).border(1, p.hair))
+        v.append(bx(x, 424, 172, 116).rounded(14).bg(p.card).border(1, p.hair).mark(LabMark.material(.card)))
         v.append(lbl(x + 16, 440, names[i], 13, 600, p.txt))
         v.append(lbl(x + 16, 462, subs[i], 12, 400, p.txt2))
-        v.append(bx(x + 16, 502, 140, 16).rounded(8).bg(oklch(0.27, 0.006, 265)))
+        v.append(bx(x + 16, 502, 140, 16).rounded(8).bg(oklch(0.27, 0.006, 265)).mark(LabMark.material(.onCard)))
         if fills[i] > 0 {
-            v.append(bx(x + 16, 502, 140 * fills[i], 16).rounded(8).bg(accent))
+            v.append(bx(x + 16, 502, 140 * fills[i], 16).rounded(8).bg(accent).mark(LabMark.material(.pill)))
         }
     }
     return v
@@ -444,7 +448,7 @@ private func giCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
         lbl(20, 40, "Recording · Studio Display microphone", 13, 400, p.txt2),
     ]
     func card(_ rc: FxRect, _ radius: Float) -> El<LabState> {
-        rcEl(rc).rounded(radius).bg(p.card).border(1, p.hair)
+        rcEl(rc).rounded(radius).bg(p.card).border(1, p.hair).mark(LabMark.material(.card))
     }
     let leftCards = [("Transcript", "Live, 2 speakers"), ("Markers", "3 added"), ("Noise", "Voice isolation on")]
     for (i, item) in leftCards.enumerated() {
@@ -458,15 +462,13 @@ private func giCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     v.append(lbl(262, 140, s.recording ? "Recording" : "Paused", 13, 500, oklch(0.75, 0.12, 25)))
     for k in 0..<30 {
         let h: Float = 8 + 40 * abs(0.5 + 0.5 * (sinf(Float(k) * 0.7) * cosf(Float(k) * 0.23 + 1.0)))
-        v.append(bx(262 + Float(k) * 8.6, 206 - h * 0.5, 4.4, h).rounded(2.2).bg(oklch(0.5, 0.01, 265)))
+        v.append(bx(262 + Float(k) * 8.6, 206 - h * 0.5, 4.4, h).rounded(2.2).bg(oklch(0.5, 0.01, 265)).mark(LabMark.material(.bar)))
     }
-    let emission = s.k(.gi, "emission")
-    v.append(circleEl(recCenter.x, recCenter.y, 50).bg(oklch(0.27, 0.008, 265)).border(1, p.hair))
-    let recCol = s.recording ? oklch(0.66, 0.2, 25) : oklch(0.35, 0.04, 25)
+    v.append(circleEl(recCenter.x, recCenter.y, 50).bg(oklch(0.27, 0.008, 265)).border(1, p.hair).mark(LabMark.material(.dial)))
+    let recCol = oklch(0.66, 0.2, 25)
     v.append(
-        circleEl(recCenter.x, recCenter.y, recCenter.r)
+        circleEl(recCenter.x, recCenter.y, recCenter.r).mark(LabMark.material(.record))
             .bg(recCol)
-            .shadow(Shadow(blur: s.recording ? 28 * emission : 0, color: recCol.alpha(0.75)))
     )
 
     let rightCards = [("Agent finished", "Demos rendered"), ("Build passed", "ci · 1m 12s"), ("Review", "No blockers")]
@@ -476,15 +478,14 @@ private func giCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
         v.append(lbl(598, y + 18, item.0, 14, 600, p.txt))
         v.append(lbl(598, y + 42, item.1, 13, 400, p.txt2))
         let c = i == 0 ? oklch(0.78, 0.17, 150) : oklch(0.45, 0.01, 265)
-        v.append(bx(578, y + 22, 10, 10).rounded(5).bg(c).shadow(Shadow(blur: i == 0 ? 12 : 0, color: c.alpha(0.7))))
+        v.append(bx(578, y + 22, 10, 10).rounded(5).bg(c).mark(LabMark.material(.status, node: i)))
     }
-    v.append(rcEl(progressRect).rounded(5).bg(oklch(0.24, 0.006, 265)))
+    v.append(rcEl(progressRect).rounded(5).bg(oklch(0.24, 0.006, 265)).mark(LabMark.material(.flat)))
     let progCol = oklch(0.78, 0.13, 210)
     v.append(
-        rcEl(FxRect(x: progressRect.x, y: progressRect.y, w: progressRect.w * (s.uploading ? 0.62 : 0.28), h: progressRect.h))
+        rcEl(FxRect(x: progressRect.x, y: progressRect.y, w: progressRect.w * 0.62, h: progressRect.h)).mark(LabMark.material(.progress))
             .rounded(5)
             .bg(progCol)
-            .shadow(Shadow(blur: s.uploading ? 16 : 4, color: progCol.alpha(0.6)))
     )
     v.append(lbl(20, 452, "Uploading to OpenCode · 3 of 5 files", 12, 500, p.txt2))
     let actions = ["Pause", "Marker", "Trim", "Share", "Export"]
@@ -496,10 +497,10 @@ private func giCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     return v
 }
 
-private func keysCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
+private func keysCanvas(_ p: StagePalette) -> [El<LabState>] {
     let keyCol = oklch(0.29, 0.004, 265)
     var v: [El<LabState>] = [
-        rcEl(FxRect(x: 0, y: 0, w: canvasWidth, h: canvasHeight))
+        rcEl(FxRect(x: 0, y: 0, w: canvasWidth, h: canvasHeight)).mark(LabMark.material(.body))
             .rounded(32)
             .bg(oklch(0.255, 0.004, 265))
             .border(1, oklcha(1, 0, 0, 0.05)),
@@ -509,25 +510,21 @@ private func keysCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     let hues: [Float] = [255, 150, 60, 25]
     for (i, h) in hues.enumerated() {
         let cx: Float = 90 + Float(i) * 116
-        v.append(circleEl(cx, 170, 42).bg(keyCol).shadow(Shadow(y: 4, blur: 10, color: oklcha(0, 0, 0, 0.45))))
-        v.append(circleEl(cx, 140, 5).bg(oklch(0.7, 0.14, h)))
+        v.append(circleEl(cx, 170, 42).bg(keyCol).mark(LabMark.material(.knob)))
+        v.append(circleEl(cx, 140, 5).bg(oklch(0.7, 0.14, h)).mark(LabMark.material(.flat)))
     }
-    v.append(bx(530, 100, 210, 140).rounded(18).bg(oklch(0.14, 0.01, 265)))
+    v.append(bx(530, 100, 210, 140).rounded(18).bg(oklch(0.14, 0.01, 265)).mark(LabMark.material(.screen)))
     v.append(lbl(554, 124, "128 BPM", 26, 600, oklch(0.85, 0.12, 150)))
     v.append(lbl(554, 166, "Pattern A · bar 12", 13, 400, oklch(0.6, 0.06, 150)))
     let names = ["C", "D", "E", "F", "G", "A", "B", "C", "D", "E"]
     for i in 0..<keyCount {
         let rc = keyRect(i)
         let accent = accentKey(i)
-        let press = s.keys[i].sample(at: s.now)
-        let fill = accent ? oklch(0.62 - 0.08 * press, 0.17, 35) : oklch(0.29 - 0.05 * press, 0.004, 265)
-        v.append(
-            rcEl(FxRect(x: rc.x, y: rc.y + press * 3, w: rc.w, h: rc.h))
-                .rounded(14)
-                .bg(fill)
-                .shadow(Shadow(y: 4 - press * 3, blur: 8 - press * 5, color: oklcha(0, 0, 0, 0.4)))
-        )
-        v.append(lbl(rc.x + 12, rc.y + 12 + press * 3, names[i % keyCols], 12, 600, accent ? oklch(0.2, 0.03, 35) : p.txt2))
+        // The lighting primitive supplies the key travel and its contact shadow.
+        let fill = accent ? oklch(0.62, 0.17, 35) : keyCol
+        v.append(rcEl(rc).rounded(14).bg(fill).mark(LabMark.material(.key, node: i)))
+        v.append(lbl(rc.x + 12, rc.y + 12, names[i % keyCols], 12, 600,
+                     accent ? oklch(0.2, 0.03, 35) : p.txt2))
     }
     return v
 }
@@ -538,7 +535,6 @@ private func godraysCanvas(_ p: StagePalette) -> [El<LabState>] {
         "Books", "Home", "Wallet", "Health", "Code", "Notes", "Rune",
     ]
     var v: [El<LabState>] = [
-        circleEl(374, 304, 180).bg(oklch(0.55, 0.14, 240).alpha(0.16)).shadow(Shadow(blur: 100, color: oklch(0.65, 0.15, 240).alpha(0.35))),
         lbl(28, 70, "Good evening", 30, 600, p.txt),
         lbl(28, 114, "18 apps · light from behind the grid", 14, 400, p.txt2),
     ]
@@ -547,30 +543,24 @@ private func godraysCanvas(_ p: StagePalette) -> [El<LabState>] {
         let c = i % 6
         let x: Float = 28 + Float(c) * 124
         let y: Float = 190 + Float(rw) * 124
-        v.append(bx(x, y, 104, 104).rounded(22).bg(oklch(0.21, 0.008, 265)).border(1, p.hair))
-        v.append(bx(x + 16, y + 16, 36, 36).rounded(11).bg(oklch(0.62, 0.12, Float((i * 47) % 360))))
+        v.append(bx(x, y, 104, 104).rounded(22).bg(oklch(0.21, 0.008, 265)).border(1, p.hair).mark(LabMark.material(.tile)))
+        v.append(bx(x + 16, y + 16, 36, 36).rounded(11).bg(oklch(0.62, 0.12, Float((i * 47) % 360))).mark(LabMark.material(.flat)))
         v.append(lbl(x + 16, y + 70, names[i], 13, 600, p.txt))
     }
     return v
 }
 
 private func glowCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
-    let colorIdx = Int(s.k(.glow, "color").rounded())
-    let glowCol = hx(fxColors[min(max(colorIdx, 0), fxColors.count - 1)])
-    let intensity = s.k(.glow, "intensity")
-    let radius = s.k(.glow, "radius")
-
     var v: [El<LabState>] = [
         rcEl(glowBtnRect)
             .rounded(glowBtnRect.h * 0.5)
             .bg(hx(0x7a5cf6))
             .border(0.5, oklcha(1, 0, 0, 0.16))
-            .shadow(Shadow(y: 4, blur: 10 + radius * 0.6, color: hx(0x7a5cf6).alpha(min(0.8, intensity * 0.45)))),
+            .shadow(Shadow(y: 4, blur: 10, color: oklcha(0, 0, 0, 0.4)))
+            .mark(LabNode.glowButton.mark),
         lbl(glowBtnRect.x + 52, glowBtnRect.y + 16, "Generate", 15, 600, .white),
         cap(p, glowBtnRect.x, glowBtnRect.y + 80, "Soft · breathing"),
-        fxCard(p, neonRect, 16)
-            .border(s.neonOn ? 1.5 : 0.5, s.neonOn ? glowCol : p.hair)
-            .shadow(Shadow(blur: s.neonOn ? radius * 0.9 : 0, color: glowCol.alpha(s.neonOn ? min(0.85, intensity * 0.5) : 0))),
+        fxCard(p, neonRect, 16).mark(LabNode.neon.mark),
         lbl(neonRect.x + 18, neonRect.y + 20, "Neon", 15, 600, hx(0xe6f9ff)),
     ]
     v += skeletonLines(neonRect.x + 18, neonRect.y + 50, 120, 3)
@@ -578,7 +568,7 @@ private func glowCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     v.append(
         circleEl(hotDotCenter.x, hotDotCenter.y, hotDotCenter.r)
             .bg(hx(0xfff3dc))
-            .shadow(Shadow(blur: 18, color: hx(0xff9a4d).alpha(0.85)))
+            .mark(LabNode.hotDot.mark)
     )
     v.append(lbl(hotDotCenter.x + 18, hotDotCenter.y - 9, "Recording", 13, 500, oklch(0.88, 0.005, 265)))
     v.append(cap(p, hotDotCenter.x - 10, neonRect.y + neonRect.h + 24, "Hot core"))
@@ -586,46 +576,41 @@ private func glowCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
         rcEl(auraRect)
             .rounded(auraRect.h * 0.5)
             .bg(oklch(0.2, 0.008, 265))
-            .border(1, glowCol.alpha(0.45))
-            .shadow(Shadow(y: 6, blur: 20, color: glowCol.alpha(0.35)))
+            .border(0.5, oklcha(1, 0, 0, 0.08))
+            .shadow(Shadow(y: 6, blur: 14, color: oklcha(0, 0, 0, 0.5)))
+            .mark(LabNode.aura.mark)
     )
     v.append(lbl(auraRect.x + 26, auraRect.y + 18, "Ask anything…", 15, 400, oklch(0.62, 0.01, 265)))
     v.append(cap(p, auraRect.x, auraRect.y + auraRect.h + 24, "Aura · flowing spectrum"))
     v.append(
         text("Rune")
+            .mark(LabMark.mask)
             .absolute(x: glowTextRect.x, y: glowTextRect.y)
             .font(TextStyle(size: 76, weight: 600))
             .color(hx(0xfff4e6))
-            .shadow(Shadow(blur: 24, color: glowCol.alpha(0.45)))
     )
     v.append(cap(p, glowTextRect.x, auraRect.y + auraRect.h + 24, "Mask · text bloom"))
     return v
 }
 
 private func pulsesCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
-    let colorIdx = Int(s.k(.pulses, "color").rounded())
-    let pulseCol = hx(fxColors[min(max(colorIdx, 0), fxColors.count - 1)])
-
     var v: [El<LabState>] = [
-        circleEl(radarCenter.x, radarCenter.y, radarCenter.r + 22).border(1.5, hx(0xf04e5e).alpha(0.3)),
-        circleEl(radarCenter.x, radarCenter.y, radarCenter.r + 42).border(1.0, hx(0xf04e5e).alpha(0.14)),
-        circleEl(radarCenter.x, radarCenter.y, radarCenter.r).bg(hx(0xf04e5e)).border(0.5, oklcha(1, 0, 0, 0.2)),
+        circleEl(radarCenter.x, radarCenter.y, radarCenter.r).bg(hx(0xf04e5e)).border(0.5, oklcha(1, 0, 0, 0.2)).mark(LabNode.radar.mark),
         bx(radarCenter.x - 6, radarCenter.y - 6, 12, 12).rounded(3).bg(oklcha(1, 0, 0, 0.95)),
         cap(p, radarCenter.x - 18, radarCenter.y + 70, "Radar"),
-        circleEl(avatarCenter.x, avatarCenter.y, avatarCenter.r + 8).border(2, hx(0x34d399).alpha(0.35)),
-        circleEl(avatarCenter.x, avatarCenter.y, avatarCenter.r).bg(oklch(0.33, 0.012, 265)).border(1, hx(0x34d399)),
+        circleEl(avatarCenter.x, avatarCenter.y, avatarCenter.r).bg(oklch(0.33, 0.012, 265)).border(1, hx(0x34d399)).mark(LabNode.avatar.mark),
         lbl(avatarCenter.x - 10, avatarCenter.y - 9, "KL", 14, 600, oklch(0.95, 0.003, 265)),
         cap(p, avatarCenter.x - 40, avatarCenter.y + 70, "Breathing halo"),
-        rcEl(liveRect).rounded(liveRect.h * 0.5).bg(hx(0xe8315a)).border(0.5, oklcha(1, 0, 0, 0.2)),
+        rcEl(liveRect).rounded(liveRect.h * 0.5).bg(hx(0xe8315a)).border(0.5, oklcha(1, 0, 0, 0.2)).mark(LabNode.live.mark),
         lbl(liveRect.x + 28, liveRect.y + 8, "LIVE", 12, 600, .white),
         cap(p, liveRect.x + 10, avatarCenter.y + 70, "Heartbeat"),
-        fxCard(p, inboxRect, 16),
+        fxCard(p, inboxRect, 16).mark(LabNode.inbox.mark),
         lbl(inboxRect.x + 18, inboxRect.y + 20, "Inbox", 15, 600, p.txt),
     ]
     v += skeletonLines(inboxRect.x + 18, inboxRect.y + 50, 120, 3)
     v.append(
         circleEl(sendCenter.x, sendCenter.y, sendCenter.r)
-            .key("send")
+            .key("send").mark(LabNode.send.mark)
             .bg(hx(0x3d7ff5))
             .border(0.5, oklcha(1, 0, 0, 0.16))
             .shadow(Shadow(y: 4, blur: 10, color: oklcha(0, 0, 0, 0.4)))
@@ -634,23 +619,17 @@ private func pulsesCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     v.append(cap(p, sendCenter.x - 30, sendCenter.y + 46, "Send · ping → ripple"))
     v.append(cap(p, 250, 560, "Click anywhere for a ripple"))
 
-    for shot in s.shots {
-        v.append(circleEl(shot.at.x, shot.at.y, 48).border(2, pulseCol.alpha(0.65)))
-    }
     return v
 }
 
 private func electricCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
-    let colorIdx = Int(s.k(.electric, "color").rounded())
-    let elecCol = hx(fxColors[min(max(colorIdx, 0), fxColors.count - 1)])
-
     var v: [El<LabState>] = []
     for term in [arcA, arcB] {
-        v.append(circleEl(term.x, term.y, 9).bg(oklch(0.72, 0.01, 265)).border(0.5, oklcha(1, 0, 0, 0.3)))
+        v.append(circleEl(term.x, term.y, 9).bg(oklch(0.72, 0.01, 265))
+            .border(0.5, oklcha(1, 0, 0, 0.3)).mark(LabNode.terminals.mark))
     }
-    v.append(bx(arcA.x + 9, arcA.y - 1, arcB.x - arcA.x - 18, 2).bg(elecCol.alpha(0.55)).shadow(Shadow(blur: 10, color: elecCol.alpha(0.8))))
     v.append(cap(p, arcA.x, arcA.y + 40, "Arc · click to zap"))
-    v.append(fxCard(p, overloadRect, 18).border(1, elecCol.alpha(0.65)).shadow(Shadow(blur: 18, color: elecCol.alpha(0.35))))
+    v.append(fxCard(p, overloadRect, 18).mark(LabNode.overload.mark))
     v.append(lbl(overloadRect.x + 22, overloadRect.y + 22, "Overload", 16, 600, p.txt))
     v += skeletonLines(overloadRect.x + 22, overloadRect.y + 56, 200, 4)
     v.append(cap(p, overloadRect.x, overloadRect.y + overloadRect.h + 26, "Border current"))
@@ -659,8 +638,9 @@ private func electricCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] 
             .key("charged")
             .rounded(chargedRect.h * 0.5)
             .bg(hx(0x1b2740))
-            .border(1, elecCol.alpha(0.5))
-            .shadow(Shadow(y: 4, blur: 16, color: elecCol.alpha(0.45)))
+            .border(0.5, oklcha(1, 0, 0, 0.14))
+            .shadow(Shadow(y: 4, blur: 10, color: oklcha(0, 0, 0, 0.4)))
+            .mark(LabNode.charged.mark)
     )
     v.append(lbl(chargedRect.x + 86, chargedRect.y + 19, "Charged", 16, 600, hx(0xdbe8ff)))
     v.append(cap(p, chargedRect.x, chargedRect.y + chargedRect.h + 26, "Hover to charge"))
@@ -668,12 +648,9 @@ private func electricCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] 
 }
 
 private func fireCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
-    let fireCol = hx(0xff7a2a)
-    let plasmaCol = hx(0x8b5cf6)
     var v: [El<LabState>] = [
         fxCard(p, flamesRect, 18)
-            .border(1, fireCol.alpha(0.55))
-            .shadow(Shadow(y: -8, blur: 28, color: fireCol.alpha(0.45))),
+            .mark(LabNode.flames.mark),
         lbl(flamesRect.x + 22, flamesRect.y + 24, "Hot take", 16, 600, hx(0xfff1e6)),
     ]
     v += skeletonLines(flamesRect.x + 22, flamesRect.y + 58, 190, 4)
@@ -682,8 +659,8 @@ private func fireCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
         rcEl(plasmaRect)
             .rounded(plasmaRect.h * 0.5)
             .bg(hx(0x15122a))
-            .border(1.5, plasmaCol.alpha(0.6))
-            .shadow(Shadow(blur: 20, color: plasmaCol.alpha(0.45)))
+            .border(0.5, hx(0xb9a8ff).alpha(0.25))
+            .mark(LabNode.plasma.mark)
     )
     v.append(lbl(plasmaRect.x + 106, plasmaRect.y + 22, "Plasma", 16, 600, hx(0xe9e4ff)))
     v.append(cap(p, plasmaRect.x, plasmaRect.y + plasmaRect.h + 28, "Plasma border"))
@@ -692,7 +669,8 @@ private func fireCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
             .rounded(deployRect.h * 0.5)
             .bg(hx(0xf2702a))
             .border(0.5, oklcha(1, 0, 0, 0.16))
-            .shadow(Shadow(y: 4, blur: 18, color: hx(0xf2702a).alpha(0.55)))
+            .shadow(Shadow(y: 4, blur: 10, color: oklcha(0, 0, 0, 0.4)))
+            .mark(LabNode.deploy.mark)
     )
     v.append(lbl(deployRect.x + 62, deployRect.y + 16, "Deploy", 15, 600, .white))
     v.append(cap(p, deployRect.x, deployRect.y + deployRect.h + 28, "Heat + haze"))
@@ -706,17 +684,19 @@ private func motionCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
             v.append(bx(30 + Float(gx) * 55, 26 + Float(gy) * 55, 2, 2).rounded(1).bg(oklcha(1, 0, 0, 0.07)))
         }
     }
-    let c = s.card.sample(at: s.now)
+    // Layout and hit-test geometry stay at the target. The compositor samples
+    // the track once per frame, with or without motion blur.
+    let c = s.card.target
     let w = cardSize.x
     let h = cardSize.y
     v.append(
         bx(c.x, c.y, w, h)
             .key("card")
+            .mark(LabMark.card)
             .rounded(14)
             .bg(oklch(0.25, 0.008, 265))
             .border(0.5, oklcha(1, 0, 0, 0.1))
             .shadow(Shadow(y: 4, blur: 8, color: oklcha(0, 0, 0, 0.35)))
-            .animateLayout(Spring(duration: s.k(.motion, "glide"), bounce: 0))
             .child(bx(12, 12, 28, 28).rounded(14).bg(hx(0x8462fa)))
             .child(lbl(50, 13, "Flight 204", 13, 600, oklch(0.96, 0.003, 265)))
             .child(lbl(50, 31, "Departing 9:41", 11, 400, oklch(0.7, 0.01, 265)))
@@ -743,35 +723,19 @@ private func lensCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     for (i, line) in lines.enumerated() {
         v.append(lbl(40, 176 + Float(i) * 24, line, 15, 400, oklch(0.78, 0.01, 265)))
     }
-    v.append(rcEl(crtRect).rounded(14).bg(hx(0x0c1910)))
+    v.append(rcEl(crtRect).rounded(14).bg(hx(0x0c1910)).mark(LabNode.crt.mark))
     v.append(monoLbl(crtRect.x + 18, crtRect.y + 22, "> rune build --release", 13, hx(0x4ade80)))
     v.append(monoLbl(crtRect.x + 18, crtRect.y + 44, "  compiling rune-fx", 13, hx(0x86efac).alpha(0.8)))
     v.append(monoLbl(crtRect.x + 18, crtRect.y + 66, "  finished in 1.84 s", 13, hx(0x86efac).alpha(0.8)))
-    v.append(bx(crtRect.x + 18, crtRect.y + 96, 132, 14).rounded(3).bg(hx(0x22c55e)))
+    v.append(bx(crtRect.x + 18, crtRect.y + 96, 132, 14).rounded(3).bg(hx(0x22c55e)).mark(LabNode.crt.mark))
     v.append(
         text("Chromatic")
             .absolute(x: chromaRect.x + 8, y: chromaRect.y + 6)
             .font(TextStyle(size: 52, weight: 600))
-            .color(oklch(0.96, 0.003, 265))
+            .color(oklch(0.96, 0.003, 265)).mark(LabNode.chroma.mark)
     )
     v.append(cap(p, 270, 560, "Drag the glass · click for a shockwave"))
 
-    // Liquid glass lens pill
-    let lr = lensRect(s.lens)
-    let params = labLensParams(s)
-    let blurPt = max(2.0, params.frostBlurPt())
-    let bodyFill = params.veil > 0.0
-        ? hx(0x18181b).alpha(0.08 + params.veil * 0.62)
-        : Color.white.alpha(0.08 + params.frost * 0.14)
-    v.append(
-        rcEl(lr)
-            .key("lens")
-            .rounded(lr.h * 0.5)
-            .backdropBlur(blurPt)
-            .bg(bodyFill)
-            .border(1.2, Color.white.alpha(0.32))
-            .shadow(Shadow(y: 8, blur: 24, color: Color.black.alpha(0.45)))
-    )
     return v
 }
 
@@ -796,27 +760,22 @@ private func extrasCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
     let bar = oklch(0.27, 0.006, 265)
     for i in 0..<3 {
         let y = skeletonRect.y + 24 + Float(i) * 62
-        v.append(bx(skeletonRect.x + 22, y, 36, 36).rounded(18).bg(bar))
-        v.append(bx(skeletonRect.x + 72, y + 5, 190 - Float(i) * 28, 11).rounded(5.5).bg(bar))
-        v.append(bx(skeletonRect.x + 72, y + 23, 120, 9).rounded(4.5).bg(bar))
+        v.append(bx(skeletonRect.x + 22, y, 36, 36).rounded(18).bg(bar).mark(LabNode.skeleton.mark))
+        v.append(bx(skeletonRect.x + 72, y + 5, 190 - Float(i) * 28, 11).rounded(5.5).bg(bar).mark(LabNode.skeleton.mark))
+        v.append(bx(skeletonRect.x + 72, y + 23, 120, 9).rounded(4.5).bg(bar).mark(LabNode.skeleton.mark))
     }
     v.append(cap(p, skeletonRect.x, skeletonRect.y + skeletonRect.h + 24, "Skeleton shimmer"))
     v.append(
         text("Thinking…")
             .absolute(x: thinkingRect.x + 6, y: thinkingRect.y + 8)
             .font(TextStyle(size: 22, weight: 500))
-            .color(oklch(0.62, 0.01, 265))
+            .color(oklch(0.62, 0.01, 265)).mark(LabNode.thinking.mark)
     )
     v.append(cap(p, thinkingRect.x + 6, thinkingRect.y + thinkingRect.h + 16, "Text sheen"))
-    let auroraOn = s.on(.extras, "aurora")
-    v.append(
-        fxCard(p, auroraRect, 18)
-            .bg(auroraOn ? oklch(0.24, 0.08, 285) : p.card)
-            .shadow(Shadow(blur: auroraOn ? 32 : 0, color: oklch(0.6, 0.16, 190).alpha(auroraOn ? 0.35 : 0)))
-    )
+    v.append(fxCard(p, auroraRect, 18).mark(LabNode.aurora.mark))
     v.append(lbl(auroraRect.x + 22, auroraRect.y + auroraRect.h - 40, "Aurora", 19, 600, oklch(0.97, 0.003, 265)))
     v.append(cap(p, auroraRect.x, auroraRect.y + auroraRect.h + 24, "Aurora + static grain"))
-    v.append(rcEl(proRect).rounded(proRect.h * 0.5).bg(hx(0xe9c46a)).border(0.5, oklcha(1, 0, 0, 0.4)))
+    v.append(rcEl(proRect).rounded(proRect.h * 0.5).bg(hx(0xe9c46a)).border(0.5, oklcha(1, 0, 0, 0.4)).mark(LabNode.pro.mark))
     v.append(lbl(proRect.x + 36, proRect.y + 11, "PRO", 14, 600, hx(0x3b2a06)))
     v.append(cap(p, proRect.x, proRect.y + proRect.h + 26, "Sparkles · click for a burst"))
     return v

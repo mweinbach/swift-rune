@@ -309,8 +309,8 @@ struct Sync3355RuntimeScrollWheelTests {
         }
     }
 
-    @Test("wheel_tests: wheel_notch_from_rest_releases_hover_hold_immediately")
-    func wheelNotchFromRestReleasesHoverHoldImmediately() {
+    @Test("wheel_tests: wheel_notch_from_rest_holds_entries_until_ease_settles")
+    func wheelNotchFromRestHoldsEntriesUntilEaseSettles() throws {
         let rt = Self.makeHandRuntime()
         let clock = Clock()
         _ = rt.frame(at: 0)
@@ -319,24 +319,28 @@ struct Sync3355RuntimeScrollWheelTests {
         clock.frame(rt, Self.dt120)
         #expect(rt.state.hoverChanges == [HoverChange(row: 5, inside: true)], "hovering r5 at rest")
 
-        // A single mouse-wheel notch from rest must release the hover hold after entering the
-        // wheel ease, so hover updates while the ease is still in flight.
         rt.wheelEvent(Self.notch(0, -200, at: 100, 110), now: clock.t)
-        #expect(rt.hoverHold.released, "wheel notch must transition HoverHold to released from rest")
-
-        var changedMidEase = false
+        #expect(!rt.hoverHold.released)
+        var easeFrames = 0
         for _ in 0..<120 {
-            let animating = clock.frame(rt, Self.dt120)
-            if animating && rt.state.hoverChanges.count > 1 { changedMidEase = true }
-            if !animating { break }
+            clock.frame(rt, Self.dt120)
+            guard rt.hasActiveWheelGlides else { break }
+            easeFrames += 1
+            #expect(!rt.state.hoverChanges.contains { $0.inside && $0.row != 5 })
         }
-        #expect(changedMidEase, "hover must follow rows under the pointer during wheel notch ease: \(rt.state.hoverChanges)")
-        #expect(rt.state.hoverChanges.last == HoverChange(row: 15, inside: true))
+        #expect(easeFrames > 3)
+        let changes = [HoverChange(row: 5, inside: true), HoverChange(row: 5, inside: false)]
+        #expect(rt.state.hoverChanges == changes)
+        let due = try #require(rt.motionWakeDeadline())
+        clock.frame(rt, max(0, due - clock.t))
+        clock.frame(rt, Self.dt120)
+        #expect(rt.state.hoverChanges == changes + [HoverChange(row: 15, inside: true)])
         #expect(!rt.hoverHold.held)
+        #expect(rt.motionWakeDeadline() == nil)
     }
 
-    @Test("wheel_tests: horizontal_wheel_notch_from_rest_releases_hover_hold_immediately")
-    func horizontalWheelNotchFromRestReleasesHoverHoldImmediately() {
+    @Test("wheel_tests: horizontal_wheel_notch_from_rest_holds_entries_until_ease_settles")
+    func horizontalWheelNotchFromRestHoldsEntriesUntilEaseSettles() throws {
         let rt = Runtime<[HoverChange]>(state: [], viewport: Vec2(200, 100), pixelScale: 1.0, systemDark: true) { _, _ in
             let strip: El<[HoverChange]> = row().hFull().children((0..<30).map { k in
                 el().key("t\(k)").size(40, 100)
@@ -352,16 +356,23 @@ struct Sync3355RuntimeScrollWheelTests {
         #expect(rt.state == [HoverChange(row: 2, inside: true)])
 
         rt.wheelEvent(Self.notch(-200, 0, at: 100, 50), now: clock.t)
-        #expect(rt.hoverHold.released, "horizontal wheel notch must release HoverHold from rest")
-
-        var changedMidEase = false
+        #expect(!rt.hoverHold.released)
+        var easeFrames = 0
         for _ in 0..<120 {
-            let animating = clock.frame(rt, Self.dt120)
-            if animating && rt.state.count > 1 { changedMidEase = true }
-            if !animating { break }
+            clock.frame(rt, Self.dt120)
+            guard rt.hasActiveWheelGlides else { break }
+            easeFrames += 1
+            #expect(!rt.state.contains { $0.inside && $0.row != 2 })
         }
-        #expect(changedMidEase, "hover must track tiles moving under pointer during horizontal wheel ease: \(rt.state)")
-        #expect(rt.state.last == HoverChange(row: 7, inside: true))
+        #expect(easeFrames > 3)
+        let changes = [HoverChange(row: 2, inside: true), HoverChange(row: 2, inside: false)]
+        #expect(rt.state == changes)
+        let due = try #require(rt.motionWakeDeadline())
+        clock.frame(rt, max(0, due - clock.t))
+        clock.frame(rt, Self.dt120)
+        #expect(rt.state == changes + [HoverChange(row: 7, inside: true)])
+        #expect(!rt.hoverHold.held)
+        #expect(rt.motionWakeDeadline() == nil)
     }
 
     @Test("wheel_tests: scroll_to_with_hand_releases_hover_cancels_press_and_reports_direct")

@@ -13,6 +13,7 @@ import CRuneWin32
 /// Stable display diff key mirroring upstream `DisplayKey` (`window/displays/watch.rs`).
 private enum DisplayDiffKey: Hashable {
     case native(NativeDisplayId)
+    case synthetic(UInt64)
     case fallback(name: String?, ordinal: Int)
 }
 
@@ -21,6 +22,9 @@ private func buildDisplayDiffKeys(_ displays: [DisplayInfo]) -> [DisplayDiffKey]
     return displays.map { display in
         if let native = display.nativeId {
             return .native(native)
+        }
+        if let raw = display.id?.raw {
+            return .synthetic(raw)
         }
         let ordinal = seenFallback[display.name, default: 0]
         seenFallback[display.name] = ordinal + 1
@@ -78,7 +82,11 @@ public struct DisplayWatch: Sendable {
     public private(set) var last: [DisplayInfo] = []
     public private(set) var isStarted: Bool = false
 
-    public init() {}
+    private let registry: DisplayQueueRegistry
+
+    public init() { registry = .shared }
+
+    internal init(queue: DisplayQueueRegistry) { registry = queue }
 
     /// Seeds `last` from `initial` (when the launch factory already gave the app a display list)
     /// and diffs it against `firstRead` so outputs unplugged, changed, or plugged in between
@@ -93,7 +101,7 @@ public struct DisplayWatch: Sendable {
             last = initial
             return applySnapshot(firstRead)
         } else {
-            DisplayQueueRegistry.shared.setCachedDisplays(firstRead)
+            registry.setCachedDisplays(firstRead)
             last = firstRead
             return []
         }
@@ -108,7 +116,7 @@ public struct DisplayWatch: Sendable {
         if firstRead.isEmpty {
             isStarted = true
             let base = initial ?? fallback()
-            DisplayQueueRegistry.shared.setCachedDisplays(base)
+            registry.setCachedDisplays(base)
             last = base
             return []
         }
@@ -118,7 +126,7 @@ public struct DisplayWatch: Sendable {
     /// Compares `current` against the last snapshot, updates the snapshot & cached displays,
     /// and returns ordered change events (empty when unchanged).
     public mutating func applySnapshot(_ current: [DisplayInfo]) -> [DisplayEvent] {
-        DisplayQueueRegistry.shared.setCachedDisplays(current)
+        registry.setCachedDisplays(current)
         let events = diffDisplays(previous: last, current: current)
         last = current
         return events
@@ -190,8 +198,48 @@ enum DesktopDisplays {
         var displays: [DisplayInfo] = []
         let success = withUnsafeMutablePointer(to: &displays) { buffer in
             #if os(Linux)
-            rune_linux_displays(buffer, { buffer, id, name, x, y, w, h, scale, primary in
-                DesktopDisplays.record(buffer, UInt64(id), name, x, y, w, h, scale, primary)
+            rune_linux_native_displays(buffer, { buffer, raw in
+                guard let raw, let buffer else { return }
+                let d = raw.pointee
+                let ordinal = NativeDisplayId.other(UInt64(d.index))
+                var aliases = [NativeDisplayId]()
+                var native = ordinal
+                if d.crtc != 0 {
+                    native = .x11Crtc(d.crtc)
+                    aliases.append(ordinal)
+                    if let outputs = d.outputs, d.output_count > 0 {
+                        for index in 0..<Int(d.output_count) { aliases.append(.x11Output(outputs[index])) }
+                    }
+                } else if d.wayland_global != 0 {
+                    native = .wayland(d.wayland_global)
+                    aliases.append(ordinal)
+                    if let name = d.connector { aliases.append(.wayland(String(cString: name))) }
+                }
+                var geometry = WaylandOutput.ResolvedOutput(position: (d.x, d.y), size: (d.width, d.height), scale: d.scale)
+                if d.wayland_global != 0 {
+                    let transform: WaylandOutput.Transform = switch d.transform {
+                    case 1: .rotate90
+                    case 2: .rotate180
+                    case 3: .rotate270
+                    case 4: .flipped
+                    case 5: .flipped90
+                    case 6: .flipped180
+                    case 7: .flipped270
+                    default: .normal
+                    }
+                    geometry = WaylandOutput.resolve(raw: .init(
+                        mode: (d.mode_width, d.mode_height), transform: transform,
+                        geometryPosition: d.has_geometry != 0 ? (d.geometry_x, d.geometry_y) : nil,
+                        integerScale: d.integer_scale,
+                        logicalPosition: d.has_logical_position != 0 ? (d.logical_x, d.logical_y) : nil,
+                        logicalSize: (d.logical_width, d.logical_height)
+                    ), fallback: geometry)
+                }
+                var display = DisplayInfo(id: DisplayId(native: native), name: d.name.map { String(cString: $0) },
+                                          position: geometry.position, size: geometry.size,
+                                          scale: geometry.scale, primary: d.primary != 0)
+                display.alternateNativeIds = aliases
+                buffer.assumingMemoryBound(to: [DisplayInfo].self).pointee.append(display)
             }) >= 0
             #else
             rune_win_displays(buffer, { buffer, id, name, x, y, w, h, scale, primary in
@@ -447,11 +495,13 @@ enum DesktopDisplays {
     }
     #endif
 
-    #if os(Linux) || os(Windows)
+    #if os(Windows)
     private static func record(_ buffer: UnsafeMutableRawPointer?, _ id: UInt64, _ name: UnsafePointer<CChar>?,
                                _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt32, _ scale: Double, _ primary: Int32) {
-        let info = DisplayInfo(id: RuneDisplayId(native: .other(id)), name: name.map { String(cString: $0) },
+        let native = NativeDisplayId.windows(Int(bitPattern: UInt(truncatingIfNeeded: id)))
+        var info = DisplayInfo(id: RuneDisplayId(native: native), name: name.map { String(cString: $0) },
                                position: (x, y), size: (w, h), scale: scale, primary: primary != 0)
+        info.alternateNativeIds = [.other(id)]
         buffer?.assumingMemoryBound(to: [DisplayInfo].self).pointee.append(info)
     }
     #endif
@@ -471,7 +521,7 @@ public extension DisplayInfo {
             return DesktopDisplays.renderingInfoOffMain(forDisplayId: displayId)
         }
         #elseif os(Windows)
-        if case .other(let rawMonitor) = nativeId, rawMonitor != 0 {
+        if let rawMonitor = windowsMonitor, rawMonitor != 0 {
             return DesktopDisplays.windowsRenderingInfo(
                 forMonitor: rawMonitor,
                 fallbackScale: scale,
@@ -485,3 +535,58 @@ public extension DisplayInfo {
         )
     }
 }
+
+
+extension DisplayInfo {
+    /// A RECT can span the full signed coordinate range. A reversed edge
+    /// describes an empty extent, without changing the monitor origin.
+    static func rectToWorkArea(left: Int32, top: Int32, right: Int32, bottom: Int32)
+        -> ((Int32, Int32), (UInt32, UInt32)) {
+        ((left, top), (UInt32(clamping: Int64(right) - Int64(left)),
+                       UInt32(clamping: Int64(bottom) - Int64(top))))
+    }
+}
+
+#if os(Windows)
+extension DisplayInfo {
+    private var windowsMonitor: UInt64? {
+        switch nativeId {
+        case .windows, .other: return nativeId?.raw
+        default: return nil
+        }
+    }
+
+    internal func windowsWorkArea() -> ((Int32, Int32), (UInt32, UInt32))? {
+        guard let monitor = windowsMonitor, monitor != 0 else { return nil }
+        var area = RuneWinPopupWorkArea()
+        guard rune_win_monitor_work_area(monitor, &area) != 0 else { return nil }
+        return Self.rectToWorkArea(left: area.left, top: area.top, right: area.right, bottom: area.bottom)
+    }
+}
+#endif
+
+
+#if os(Linux)
+extension DisplayInfo {
+    internal func x11WorkArea() -> ((Int32, Int32), (UInt32, UInt32))? {
+        switch nativeId {
+        case .x11Crtc, .x11Output: break
+        default: return nil
+        }
+        var values = [UInt32](repeating: 0, count: 4)
+        guard rune_linux_x11_work_area(&values) != 0 else { return nil }
+        let frame = X11WmState.PixelRect(x: position.0, y: position.1, width: size.0, height: size.1)
+        guard let work = X11WmState.resolveWorkArea(netWorkarea: values, currentDesktop: nil, monitor: frame) else { return nil }
+        return ((work.x, work.y), (work.width, work.height))
+    }
+
+    /// Match a GTK monitor by its XRandR output before falling back to the
+    /// SDL ordinal. The two toolkits may list the primary monitor differently.
+    internal var linuxDisplayIndex: Int32? {
+        for id in alternateNativeIds {
+            if case .other(let value) = id { return Int32(exactly: value) }
+        }
+        return nil
+    }
+}
+#endif

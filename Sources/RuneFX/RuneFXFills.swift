@@ -2,23 +2,45 @@ import Foundation
 
 public let maxStops = 6
 
-public struct Stops: Sendable, Equatable, Hashable {
-    public private(set) var colors: [Rgb]
+/// Up to six colors stored inline on every deployment target. Iteration
+/// and hex conversion need no intermediate heap-allocated color list.
+public struct Stops: Sendable, Equatable, Hashable, RandomAccessCollection {
+    private let c0, c1, c2, c3, c4, c5: Rgb
+    public let count: Int
+
+    private init(count: Int, get: (Int) -> Rgb) {
+        let black = Rgb(0, 0, 0)
+        self.count = Swift.max(1, Swift.min(count, maxStops))
+        c0 = count > 0 ? get(0) : black
+        c1 = count > 1 ? get(1) : black
+        c2 = count > 2 ? get(2) : black
+        c3 = count > 3 ? get(3) : black
+        c4 = count > 4 ? get(4) : black
+        c5 = count > 5 ? get(5) : black
+    }
 
     public init(_ colors: [Rgb]) {
-        if colors.isEmpty {
-            self.colors = [Rgb(0, 0, 0)]
-        } else {
-            self.colors = Array(colors.prefix(maxStops))
-        }
+        self.init(count: colors.count) { colors[$0] }
     }
 
     public static func hex(_ values: [UInt32]) -> Stops {
-        Stops(values.map { rgb($0) })
+        Stops(count: values.count) { rgb(values[$0]) }
     }
 
-    public var count: Int { colors.count }
-    public var isEmpty: Bool { colors.isEmpty }
+    public var colors: [Rgb] { Array(self) }
+    public var startIndex: Int { 0 }
+    public var endIndex: Int { count }
+    public subscript(index: Int) -> Rgb {
+        precondition(index >= 0 && index < count)
+        switch index {
+        case 0: return c0
+        case 1: return c1
+        case 2: return c2
+        case 3: return c3
+        case 4: return c4
+        default: return c5
+        }
+    }
 }
 
 /// Linear sRGB to OKLab.
@@ -632,8 +654,9 @@ public struct FillParams: Sendable, Equatable {
     internal func fillTables(into i: inout FxInstRaw, shape: FxShape, time: Float, seed: UInt32, reducedMotion: Bool, data: inout [SIMD4<Float>]) {
         func pushStops(_ s: Stops, points: [SIMD2<Float>]?) -> (Float, Float) {
             let first = Float(data.count)
-            for (k, c) in s.colors.enumerated() {
-                let pt = (points != nil && k < points!.count) ? points![k] : .zero
+            data.reserveCapacity(data.count + s.count * 2)
+            for (k, c) in s.enumerated() {
+                let pt = points.flatMap { $0.indices.contains(k) ? $0[k] : nil } ?? .zero
                 let l = oklab(c)
                 data.append(SIMD4<Float>(c.r, c.g, c.b, pt.x))
                 data.append(SIMD4<Float>(l.x, l.y, l.z, pt.y))

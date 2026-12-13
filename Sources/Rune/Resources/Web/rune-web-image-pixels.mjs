@@ -90,7 +90,7 @@ export function createBrowserImagePixels({ thumbnail, frameCost, maxBytes }) {
         return fallback.getImageData(0, 0, width, height).data;
     }
 
-    async function compose(animation, limit, load, emit, signal, useCanvasColor = false) {
+    async function compose(animation, limit, load, emit, signal, useCanvasColor = false, budget = maxBytes) {
         const { width, height, frameCount } = animation;
         const [w, h] = thumbnail(width, height, limit);
         // Animation rectangles are encoded in source coordinates. Orient each completed
@@ -103,7 +103,7 @@ export function createBrowserImagePixels({ thumbnail, frameCost, maxBytes }) {
             5: [0, h, 1], 6: [h - 1, h, -1], 7: [w * h - 1, -h, -1], 8: [(w - 1) * h, -h, 1]
         }[orientation];
         const upright = transform ? new Uint8Array(w * h * 4) : null;
-        const count = frameCount > Math.floor(maxBytes / frameCost(w, h)) ? 1 : frameCount;
+        const count = frameCount > Math.floor(budget / frameCost(w, h)) ? 1 : frameCount;
         let rgba, source2D, scaled2D, presented = 0;
         try {
             for (const frame of animation.frames()) {

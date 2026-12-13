@@ -1,6 +1,6 @@
 import Foundation
 
-internal let wasmKeepPages = 128
+internal let wasmKeepPages = 32
 internal let wasmInputOffset = wasmPageSize
 private let wasmSlack = 96
 private let wasmRecordsMode: UInt8 = 3
@@ -12,12 +12,19 @@ public struct Highlighter: Sendable {
 
     public init() {}
 
+    /// Capacity of the retained lexer memory, in bytes.
+    public var heapBytes: Int { pool.heapBytes }
+
+    /// Return idle lexer memory. A subsequent call reinitializes it on demand.
+    public func shrinkIdle() { pool.shrinkIdle() }
+
     /// Highlights `source` using the lexer for `language`.
     /// Returns ordered, non-overlapping UTF-8 byte-range spans. Empty for `.plain` or empty input.
     public func highlight(_ source: String, language: Language) -> [HighlightSpan] {
         guard language != .plain, !source.isEmpty else {
             return []
         }
+        if language == .auto { return AutoScanner.highlight(source) }
         if language == .msl {
             var scanner = LexerScanner(source)
             if let spec = LanguageGrammarSpecs.spec(for: .msl) {
@@ -74,13 +81,20 @@ public struct StreamRuns: Sendable, Equatable {
 /// full `Highlighter.highlight` output while only lexing newly completed lines plus the active line.
 public struct HighlightStream: Sendable {
     public let language: Language
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    private var browser: HighlightSession?
+    private var browserSettledLines = 0
+    private var browserGeneration: UInt64 = 0
+    #else
     private var storage: StreamStorage?
+    #endif
     /// The lines lexed so far, each with its line end.
     private var committedText: String = ""
     /// `committedText`'s runs, then those of the last call's unfinished line.
     private var runs: [HighlightSpan] = []
     /// How many of `runs` are `committedText`'s.
     private var settledCount: Int = 0
+    private var autoState = AutoLineState.normal
 
     public init(language: Language) {
         self.language = language
@@ -92,11 +106,19 @@ public struct HighlightStream: Sendable {
     }
 
     internal var wasmMemoryByteCount: Int? {
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        browser?.wasm?.mem.count
+        #else
         storage?.wasm.mem.count
+        #endif
     }
 
     internal var tailMemoryByteCount: Int? {
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        nil
+        #else
         storage?.tail?.mem.count
+        #endif
     }
 
     /// Returns `true` when `source` extends the previously settled lines, so `highlight` /
@@ -113,11 +135,15 @@ public struct HighlightStream: Sendable {
             return StreamRuns(runs: [], kept: 0, settled: 0, reset: true)
         }
 
+        if language == .auto { return lexAuto(source) }
         if language == .msl {
             let (kept, reset) = lexMSLFallback(source)
             return StreamRuns(runs: runs, kept: kept, settled: settledCount, reset: reset)
         }
 
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        return lexBrowser(source)
+        #else
         let reset = !continues(source) || storage == nil
         if reset {
             committedText = ""
@@ -141,6 +167,7 @@ public struct HighlightStream: Sendable {
             storage = nil
             return StreamRuns(runs: [], kept: 0, settled: 0, reset: true)
         }
+        #endif
     }
 
     /// Highlights `source`, carrying lexer state over completed lines when `source` extends them.
@@ -148,6 +175,55 @@ public struct HighlightStream: Sendable {
         highlightRuns(source).all
     }
 
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    // Use the document scanner to replace just the uncommitted tail. This
+    // does not require cloning a browser instance's unexported globals.
+    private mutating func lexBrowser(_ source: String) -> StreamRuns {
+        let latest = webReadyGeneration()
+        var reset = browser == nil || latest != browserGeneration || !continues(source)
+        if !reset, let length = browser?.byteLen {
+            let base = settledBytes
+            let tail = String(decoding: source.utf8.dropFirst(base), as: UTF8.self)
+            do { try browser?.applyByteEdit(base..<length, tail) }
+            catch { reset = true }
+        }
+        if reset {
+            committedText = ""
+            settledCount = 0
+            browserSettledLines = 0
+            browserGeneration = latest
+            browser = HighlightSession(language, source, config: .init(maxLineBytes: nil))
+        }
+        browser?.flush()
+        guard let browser, browser.phase == .ready else {
+            self.browser = nil
+            committedText = ""
+            settledCount = 0
+            return StreamRuns(runs: [], kept: 0, settled: 0, reset: true)
+        }
+        let kept = settledCount, previous = settledBytes
+        runs.removeLast(runs.count - kept)
+        var offset = previous, committed = previous
+        var line: [HighlightSpan] = []
+        for index in browserSettledLines..<browser.lineCount {
+            browser.lineTokensInto(index, &line)
+            for run in line {
+                let lo = run.utf8Range.lowerBound + offset
+                let hi = run.utf8Range.upperBound + offset
+                runs.append(.init(utf8Range: lo..<hi, token: run.token))
+            }
+            let ending = browser.lineEnding(index) ?? .none
+            offset += (browser.lineByteLen(index) ?? 0) + ending.lenBytes
+            if ending == .lf || ending == .crlf {
+                browserSettledLines = index + 1
+                settledCount = runs.count
+                committed = offset
+            }
+        }
+        committedText.append(utf8Slice(source, from: previous, to: committed))
+        return StreamRuns(runs: runs, kept: kept, settled: settledCount, reset: reset)
+    }
+    #else
     private mutating func lexWasm(_ source: String, storage: StreamStorage) throws -> Int {
         let kept = settledCount
         if runs.count > settledCount {
@@ -166,8 +242,8 @@ public struct HighlightStream: Sendable {
                 source: chunk,
                 stream: committedBytes == 0
             )
-            trimWasm(storage.wasm)
             pushSpans(into: &runs, source: chunk, records: records, offset: committedBytes)
+            trimWasm(storage.wasm)
             settledCount = runs.count
             committedText.append(chunk)
         }
@@ -190,10 +266,42 @@ public struct HighlightStream: Sendable {
                 source: chunk,
                 stream: linesByte == 0
             )
-            trimWasm(tailWasm)
             pushSpans(into: &runs, source: chunk, records: records, offset: linesByte)
+            trimWasm(tailWasm)
         }
         return kept
+    }
+
+    #endif
+
+    private mutating func lexAuto(_ source: String) -> StreamRuns {
+        let reset = !continues(source)
+        if reset {
+            committedText = ""
+            autoState = .normal
+            settledCount = 0
+        }
+        let kept = settledCount
+        runs.removeLast(runs.count - kept)
+        let previous = settledBytes
+        let bytes = Array(source.utf8.dropFirst(previous))
+        var state = autoState, start = 0, committed = 0
+        while start < bytes.count {
+            let (end, next, ending) = AutoScanner.line(in: bytes, from: start)
+            var scanner = AutoScanner(Array(bytes[start..<end]), initial: state)
+            scanner.scan()
+            for run in scanner.runs { runs.append(run.span(at: previous + start)) }
+            state = scanner.state.finished
+            // A trailing CR can become part of a CRLF in the next chunk.
+            if ending == .lf || ending == .crlf {
+                settledCount = runs.count
+                autoState = state
+                committed = next
+            }
+            start = next
+        }
+        committedText.append(String(decoding: bytes[..<committed], as: UTF8.self))
+        return StreamRuns(runs: runs, kept: kept, settled: settledCount, reset: reset)
     }
 
     private mutating func lexMSLFallback(_ source: String) -> (kept: Int, reset: Bool) {
@@ -246,7 +354,10 @@ public struct HighlightStream: Sendable {
 /// so the lexers' state (their globals and the first page) carries over.
 private func trimWasm(_ wasm: WasmHighlightsModule) {
     let cap = wasmKeepPages * wasmPageSize
-    if wasm.mem.count > cap {
+    // Allocators can round the requested byte count up by a few words.
+    // Do not rebuild an already compact buffer on every streaming append.
+    if wasm.mem.count > cap || (wasm.mem.capacity > cap &&
+        wasm.mem.capacity - wasm.mem.count >= wasmPageSize) {
         wasm.mem = Array(wasm.mem.prefix(cap))
     }
 }
@@ -255,14 +366,21 @@ private final class WasmPool: @unchecked Sendable {
     private let lock = NSLock()
     private var wasm: WasmHighlightsModule?
 
+    var heapBytes: Int { lock.withLock { wasm?.mem.capacity ?? 0 } }
+    func shrinkIdle() { lock.withLock { wasm = nil } }
+
     func highlight(_ source: String, language: Language) -> [HighlightSpan] {
         lock.lock()
         defer { lock.unlock() }
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        guard let module = wasm ?? WasmHighlightsModule() else { return AutoScanner.highlight(source) }
+        #else
         let module = wasm ?? WasmHighlightsModule()
+        #endif
         wasm = nil
         do {
             let records = try wasmRecords(module, language: language, source: source, stream: nil)
-            if module.mem.count <= wasmKeepPages * wasmPageSize {
+            if module.mem.capacity <= wasmKeepPages * wasmPageSize {
                 wasm = module
             }
             var out: [HighlightSpan] = []
@@ -270,11 +388,16 @@ private final class WasmPool: @unchecked Sendable {
             return out
         } catch {
             wasm = nil
+            #if os(WASI) && RUNE_BROWSER_ASSETS
+            return AutoScanner.highlight(source)
+            #else
             return []
+            #endif
         }
     }
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 private final class StreamStorage: @unchecked Sendable {
     var wasm: WasmHighlightsModule
     var tail: WasmHighlightsModule?
@@ -290,7 +413,9 @@ private final class StreamStorage: @unchecked Sendable {
     }
 }
 
-private func readU32LE(_ mem: [UInt8], _ at: Int) -> UInt32 {
+#endif
+
+internal func readU32LE(_ mem: [UInt8], _ at: Int) -> UInt32 {
     UInt32(mem[at])
         | (UInt32(mem[at + 1]) << 8)
         | (UInt32(mem[at + 2]) << 16)
@@ -309,14 +434,13 @@ internal func wasmRecords(
     language: Language,
     source: String,
     stream: Bool?
-) throws -> [UInt32] {
+) throws -> ArraySlice<UInt8> {
     var copy = source
     let len = copy.utf8.count
+    guard let ulen = UInt32(exactly: len), len <= Int.max - wasmSlack - wasmPageSize else { try trap() }
     let pagesNeeded = 1 + (len + wasmSlack + wasmPageSize - 1) / wasmPageSize
-    let need = pagesNeeded * wasmPageSize
-    if wasm.mem.count < need {
-        wasm.mem.append(contentsOf: repeatElement(0 as UInt8, count: need - wasm.mem.count))
-    }
+    let extra = pagesNeeded - wasm.mem.count / wasmPageSize
+    if extra > 0, wasm.grow(Int32(extra)) < 0 { try trap() }
     copy.withUTF8 { srcBuf in
         wasm.mem.withUnsafeMutableBytes { dstRaw in
             guard let dstBase = dstRaw.baseAddress else { return }
@@ -328,7 +452,6 @@ internal func wasmRecords(
     }
     wasm.mem[0] = language.rawValue
     wasm.mem[1] = wasmRecordsMode
-    let ulen = UInt32(truncatingIfNeeded: len)
     wasm.mem[2] = UInt8(truncatingIfNeeded: ulen)
     wasm.mem[3] = UInt8(truncatingIfNeeded: ulen >> 8)
     wasm.mem[4] = UInt8(truncatingIfNeeded: ulen >> 16)
@@ -341,28 +464,15 @@ internal func wasmRecords(
         try wasm.highlightStream(first ? 1 : 0)
     }
 
-    let at = Int(readU32LE(wasm.mem, 6))
-    let byteLen = Int(readU32LE(wasm.mem, 10))
-    guard at + byteLen <= wasm.mem.count else {
-        try trap()
-    }
-    let count = byteLen / 4
-    var out: [UInt32] = []
-    out.reserveCapacity(count)
-    wasm.mem.withUnsafeBytes { raw in
-        for i in 0..<count {
-            let p = at + i * 4
-            let val = UInt32(raw[p])
-                | (UInt32(raw[p &+ 1]) << 8)
-                | (UInt32(raw[p &+ 2]) << 16)
-                | (UInt32(raw[p &+ 3]) << 24)
-            out.append(val)
-        }
-    }
-    return out
+    guard let at = Int(exactly: readU32LE(wasm.mem, 6)),
+          let byteLen = Int(exactly: readU32LE(wasm.mem, 10)),
+          byteLen <= wasm.mem.count, at <= wasm.mem.count - byteLen else { try trap() }
+    // The lexer has already written these records in little-endian order.
+    // Share the storage until the spans have been decoded.
+    return wasm.mem[at..<(at + byteLen)]
 }
 
-private struct Utf16Cursor {
+internal struct Utf16Cursor {
     private let scalars: String.UnicodeScalarView
     private var index: String.UnicodeScalarView.Index
     private var byteOffset: Int = 0
@@ -392,32 +502,29 @@ private struct Utf16Cursor {
 private func pushSpans(
     into out: inout [HighlightSpan],
     source: String,
-    records: [UInt32],
+    records: ArraySlice<UInt8>,
     offset: Int
 ) {
-    out.reserveCapacity(out.count + records.count / 2)
+    let count = records.count / 8
+    out.reserveCapacity(out.count + count)
     var cursor = Utf16Cursor(source)
     var start = 0
-    var i = 0
-    while i + 1 < records.count {
-        let endUnit = Int(records[i])
-        let ty = records[i + 1]
-        i += 2
-        if ty == UInt32.max {
-            start = cursor.byteAt(endUnit)
-            continue
-        }
-        let endByte = cursor.byteAt(endUnit)
-        if ty != 0, endByte > start, ty < UInt32(HighlightToken.count),
-           let kind = HighlightToken.Kind(rawValue: UInt8(ty))
-        {
-            out.append(
-                HighlightSpan(
+    records.withUnsafeBytes { raw in
+        for i in 0..<count {
+            let base = i * 8
+            let unit = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: base, as: UInt32.self))
+            let type = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: base + 4, as: UInt32.self))
+            guard let endUnit = Int(exactly: unit) else { return }
+            let endByte = cursor.byteAt(endUnit)
+            if type != 0, endByte > start, type < UInt32(HighlightToken.count),
+               let kind = HighlightToken.Kind(rawValue: UInt8(type)) {
+                out.append(HighlightSpan(
                     utf8Range: (start + offset)..<(endByte + offset),
                     token: HighlightToken(kind)
-                )
-            )
+                ))
+            }
+            // Zero and UINT32_MAX records advance the start without emitting ink.
+            start = endByte
         }
-        start = endByte
     }
 }

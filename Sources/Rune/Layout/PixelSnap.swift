@@ -45,14 +45,47 @@ public enum PixelSnap {
         public var left: SIMD4<Float>
     }
 
+    struct RigidAxes: Sendable, Equatable {
+        var x: Bool
+        var y: Bool
+
+        init(_ x: Bool = false, _ y: Bool = false) { self.x = x; self.y = y }
+        subscript(_ i: Int) -> Bool {
+            get { i == 0 ? x : y }
+            set { if i == 0 { x = newValue } else { y = newValue } }
+        }
+        var any: Bool { x || y }
+    }
+
+    @inline(__always)
+    static func rigidShiftPx(_ rigid: SIMD2<Float>, correction: SIMD2<Float>, gliding: RigidAxes) -> SIMD2<Float> {
+        SIMD2(gliding.x ? rigid.x + correction.x : roundHalfUp(rigid.x),
+              gliding.y ? rigid.y + correction.y : roundHalfUp(rigid.y))
+    }
+
     public struct Inherit: Sendable, Equatable {
         /// `El.pixelSnap(false)` above, or a turn: this subtree draws at exact edges.
         public var off: Bool = false
         /// Translation in points from scrolls, sticky shifts, and growth rows above, which snaps as a whole.
         public var rigid: SIMD2<Float> = .zero
+        var rigidCorr: SIMD2<Float> = .zero
+        var rigidGliding = RigidAxes()
+        @inline(__always)
+        func shiftPixels(_ rigidPx: SIMD2<Float>) -> SIMD2<Float> {
+            PixelSnap.rigidShiftPx(rigidPx, correction: rigidCorr, gliding: rigidGliding)
+        }
         /// Vertical device-pixel phase in `[-0.5, 0.5)` absorbed from synchronous reflow and virtual-window
         /// shifts above stationary rows (`af40644a8`). Added to `rigid.y * scale` without mutating `rigid.y`.
         public var snapPhasePx: Float = 0
+        // The rounded translation and exact local edges share one integer carry.
+        // Do not reconstruct either one from the other at a half-pixel boundary.
+        internal var phaseError: Double = 0
+        internal var exactPhase: Double = 0
+        internal var phaseShift: Int64 = 0
+        internal var scrollRigidError: Double = 0
+        internal var scrollError: Double = 0
+        internal var inScroll = false
+        internal var exactAnchor: SIMD2<Double>? = nil
         /// Translation for exact text layout from paint containments. Scrolling, sticky
         /// shifts and growth windows carry the laid-out text with its snapped box.
         public var steady: SIMD2<Float> = .zero
@@ -85,7 +118,17 @@ public enum PixelSnap {
         /// Device-pixel rigid translation (`rigid * scale + SIMD2(0, snapPhasePx)`).
         @inline(__always)
         public func rigidPixels(scale: Float) -> SIMD2<Float> {
-            SIMD2<Float>(rigid.x * scale, rigid.y * scale + snapPhasePx)
+            if !inScroll && phaseError == 0 && scrollRigidError == 0 {
+                let x = rigid.x * scale
+                // Containment and replay must resolve the same half-quantum
+                // boundary, including a horizontal scroll crossing zero.
+                let quantized = rigidGliding.x || contain.x != 0
+                return SIMD2<Float>(quantized ? PixelSnap.quantizePx(x) : x, rigid.y * scale + snapPhasePx)
+            }
+            let y = phaseError == 0 && scrollRigidError == 0
+                ? PixelSnap.quantizePx(rigid.y * scale + snapPhasePx)
+                : PixelSnap.quantizeWide((Double(rigid.y) + scrollRigidError) * Double(scale) + Double(snapPhasePx) + phaseError)
+            return SIMD2(PixelSnap.quantizePx(rigid.x * scale), y)
         }
 
         /// A paint-only offset snap or `El.paintContainedSelf` origin reaches this subtree.
@@ -94,15 +137,24 @@ public enum PixelSnap {
         }
 
         mutating func scroll(_ axis: Int, by distance: Float) {
+            guard distance != 0 else { return }
+            let old = rigid[axis]
             rigid[axis] += distance
+            if axis == 1 && inScroll {
+                scrollRigidError += (Double(old) + Double(distance)) - Double(rigid.y)
+            }
         }
 
         mutating func grow(_ dy: Float) {
-            rigid.y += dy
+            scroll(1, by: dy)
         }
 
         mutating func containAt(_ origin: SIMD2<Float>) {
+            let old = rigid.y
             rigid = rigid - contain + origin
+            if inScroll {
+                scrollRigidError += (Double(old) - Double(contain.y) + Double(origin.y)) - Double(rigid.y)
+            }
             steady = steady - contain + origin
             contain = origin
         }
@@ -116,7 +168,7 @@ public enum PixelSnap {
             contain = o
             offsetSnap = .zero
             offsetSnapNow = nil
-            snapPhasePx = 0
+            resetScrollOrigin()
             parent = nil
         }
 
@@ -126,7 +178,7 @@ public enum PixelSnap {
         /// settle and re-commits.
         mutating func placeAtAnchor(origin: SIMD2<Float>? = nil) {
             rigid = .zero
-            snapPhasePx = 0
+            resetScrollOrigin()
             steady = .zero
             contain = .zero
             offsetSnap = .zero
@@ -177,19 +229,21 @@ public enum PixelSnap {
 
     struct Layer: Sendable, Equatable {
         var rect: SIMD4<Float>
+        var scale: Float
         var seen: UInt32
         var phase: LayerPhase
-        var out0: (rect: SIMD4<Float>, weight: Float)
-        var out1: (rect: SIMD4<Float>, weight: Float)
+        var out0: (rect: SIMD4<Float>, weight: Float, scale: Float)
+        var out1: (rect: SIMD4<Float>, weight: Float, scale: Float)
 
         static func == (lhs: Layer, rhs: Layer) -> Bool {
-            lhs.rect == rhs.rect && lhs.seen == rhs.seen && lhs.phase == rhs.phase
+            lhs.rect == rhs.rect && lhs.seen == rhs.seen && lhs.phase == rhs.phase && lhs.scale == rhs.scale
+                && lhs.out0.scale == rhs.out0.scale && lhs.out1.scale == rhs.out1.scale
                 && lhs.out0.rect == rhs.out0.rect && lhs.out0.weight == rhs.out0.weight
                 && lhs.out1.rect == rhs.out1.rect && lhs.out1.weight == rhs.out1.weight
         }
     }
 
-    struct LayerSnap: Sendable {
+    struct LayerSnap: Sendable, Equatable {
         var to: Float
         var near: Float
         var map0: SIMD4<Float>
@@ -197,6 +251,8 @@ public enum PixelSnap {
         var map1: SIMD4<Float>
         var w1: Float
         var rigid: SIMD2<Float>
+        var shift: SIMD2<Float> = .zero
+        var shiftY: Float = 0
 
         static let none = LayerSnap(
             to: 0,
@@ -212,7 +268,14 @@ public enum PixelSnap {
     public struct Glides: Sendable {
         var glides: [NodeId: Glide] = [:]
         var layers: [NodeId: Layer] = [:]
+        var rigidTracks: [NodeId: RigidTrack] = [:]
+        var settled = false
+        var reducedMotion = false
+        var cpuIntegerRigid = false
+        var snappedY = false
+        var retrying = false
         var now: [LayerSnap] = []
+        var previousNow: [LayerSnap] = []
         var frame: UInt32 = 0
         var t: Double = 0
         var size: SIMD2<Float> = .zero
@@ -225,15 +288,33 @@ public enum PixelSnap {
         public mutating func remove(id: NodeId) {
             glides.removeValue(forKey: id)
             layers.removeValue(forKey: id)
+            rigidTracks.removeValue(forKey: id)
+        }
+
+        /// A repeated paint consumes the same wheel impulse. Preserve its
+        /// snapped origins as well as the tracks observed on the first pass.
+        mutating func resetPass() {
+            now.removeAll(keepingCapacity: true)
+            easing = false
         }
 
         public mutating func beginFrame(t: Double, size: SIMD2<Float>) {
+            if retrying && self.t == t && self.size == size {
+                resetPass()
+                return
+            }
             frame = frame &+ 1
+            snappedY = false
             self.t = t
             self.size = size
+            swap(&now, &previousNow)
             now.removeAll(keepingCapacity: true)
             easing = false
             let curFrame = frame
+            settled = false
+            if rigidTracks.count > 64 {
+                rigidTracks = rigidTracks.filter { (curFrame &- $0.value.seen) < PixelSnap.keepFrames }
+            }
             if !glides.isEmpty {
                 glides = glides.filter { (curFrame &- $0.value.seen) < PixelSnap.keepFrames }
             }
@@ -242,39 +323,58 @@ public enum PixelSnap {
             }
         }
 
+        func layerRigidY(_ layer: UInt32) -> Float? {
+            layer > 0 && Int(layer) <= now.count ? now[Int(layer) - 1].rigid.y : nil
+        }
+
         public mutating func layer(
             id: NodeId,
             r: SIMD4<Float>,
             unscaled: SIMD4<Float>,
             rigid: SIMD2<Float>,
-            cached: Bool
+            cached: Bool,
+            scale: Float = 1,
+            shiftIntY: Int64 = 0,
+            shift: SIMD2<Float>? = nil
         ) -> UInt32 {
-            let cur = SIMD4<Float>(r[0] - rigid[0], r[1] - rigid[1], r[2] - rigid[0], r[3] - rigid[1])
+            let cur = SIMD4<Float>(
+                r.x - rigid.x, Float(Double(r.y) - Double(rigid.y) - Double(shiftIntY)),
+                r.z - rigid.x, Float(Double(r.w) - Double(rigid.y) - Double(shiftIntY))
+            )
             let tNow = self.t
             let curFrame = self.frame
             var l = layers[id] ?? Layer(
-                rect: cur,
+                rect: cur, scale: scale,
                 seen: curFrame,
                 phase: .rest(since: -.infinity),
-                out0: (cur, 0),
-                out1: (cur, 0)
+                out0: (cur, 0, scale),
+                out1: (cur, 0, scale)
             )
             func eased(_ since: Double) -> Float {
                 let x: Float = cached ? 1.0 : Float(((tNow - since) / PixelSnap.settleDuration).clamped(to: 0.0...1.0))
                 return x * x * (3.0 - 2.0 * x)
             }
             let to: Float
-            if reach(affine(from: l.rect, to: cur), size: size) > 1.0 / 256.0 {
+            if settled {
+                l.rect = cur
+                l.scale = scale
+                l.phase = .rest(since: -.infinity)
+                l.out0 = (cur, 0, scale)
+                l.out1 = (cur, 0, scale)
+                to = 1
+            } else if reach(affine(from: l.rect, to: cur, fromScale: l.scale, toScale: scale), size: size) > 1.0 / 256.0
+                || (l.scale <= 1e-6) != (scale <= 1e-6) {
                 if case .rest(let since) = l.phase {
                     let f = eased(since)
-                    let a = (l.out0.rect, l.out0.weight * (1.0 - f))
-                    let b = (l.out1.rect, l.out1.weight * (1.0 - f))
-                    var outs = [(l.rect, f), a, b]
+                    let a = (l.out0.rect, l.out0.weight * (1.0 - f), l.out0.scale)
+                    let b = (l.out1.rect, l.out1.weight * (1.0 - f), l.out1.scale)
+                    var outs = [(l.rect, f, l.scale), a, b]
                     outs.sort { $0.1 > $1.1 }
                     l.out0 = outs[0]
                     l.out1 = outs[1]
                 }
                 l.rect = cur
+                l.scale = scale
                 l.phase = .moving(last: tNow)
                 to = 0.0
             } else {
@@ -286,18 +386,24 @@ public enum PixelSnap {
                 l.phase = .rest(since: since)
                 to = eased(since)
                 if to == 1.0 {
-                    l.out0 = (cur, 0)
-                    l.out1 = (cur, 0)
+                    l.out0 = (cur, 0, scale)
+                    l.out1 = (cur, 0, scale)
                 }
             }
             l.seen = curFrame
             layers[id] = l
-            let m0 = l.out0.weight > 0 ? affine(from: cur, to: l.out0.rect) : PixelSnap.identityMap
-            let w0 = l.out0.weight > 0 ? l.out0.weight * (1.0 - to) : 0
-            let m1 = l.out1.weight > 0 ? affine(from: cur, to: l.out1.rect) : PixelSnap.identityMap
-            let w1 = l.out1.weight > 0 ? l.out1.weight * (1.0 - to) : 0
-            let near = ((1.0 - far(r, unscaled)) / (1.0 - 1.0 / 16.0)).clamped(to: 0.0...1.0)
-            now.append(LayerSnap(to: to, near: near, map0: m0, w0: w0, map1: m1, w1: w1, rigid: rigid))
+            func outgoing(_ old: (rect: SIMD4<Float>, weight: Float, scale: Float)) -> (SIMD4<Float>, Float) {
+                guard old.weight > 0, scale > 1e-6 else { return (PixelSnap.identityMap, 0) }
+                return (affine(from: cur, to: old.rect, fromScale: scale, toScale: old.scale), old.weight * (1 - to))
+            }
+            let (m0, w0) = outgoing(l.out0)
+            let (m1, w1) = outgoing(l.out1)
+            let moved = max(far(r, unscaled), reach(scaleMap(from: unscaled, to: r, scale: scale), size: size))
+            let near: Float = size.x <= 0 && size.y <= 0 && abs(scale - 1) > 1e-5 ? 0
+                : ((1.0 - moved) / (1.0 - 1.0 / 16.0)).clamped(to: 0.0...1.0)
+            now.append(LayerSnap(to: to, near: near, map0: m0, w0: w0, map1: m1, w1: w1,
+                                 rigid: rigid, shift: shift ?? PixelSnap.roundedRigid(rigid),
+                                 shiftY: Float(shiftIntY)))
             return UInt32(now.count)
         }
 
@@ -305,20 +411,23 @@ public enum PixelSnap {
             id: NodeId,
             r: SIMD4<Float>,
             rigid: SIMD2<Float>,
-            parent: Parent?
+            parent: Parent?,
+            capThin: Bool = false,
+            shift: SIMD2<Float>? = nil
         ) -> (SIMD4<Float>, Parent?) {
+            let effective = shift ?? PixelSnap.roundedRigid(rigid)
             if let p = parent,
                p.left != .zero,
                (0..<2).contains(where: { a in
                    resting(p.rest, axis: a, range: (r[a] - rigid[a], r[a + 2] - rigid[a])) != nil
                }) {
-                let (out, newParent) = glide(id: id, motion: Motion(by: .zero, rest: r, k: 1.0), r: r, snap: .rigidOnly(rigid), parent: p)
+                let (out, newParent) = glide(id: id, motion: Motion(by: .zero, rest: r, k: 1.0), r: r, snap: .rigidOnly(rigid, capThin: capThin, shift: effective), parent: p)
                 return (out, newParent)
             }
             if !glides.isEmpty {
                 glides.removeValue(forKey: id)
             }
-            let (out, rest) = PixelSnap.snap(r, motion: .zero, rigid: rigid, parent: parent?.rest) { _, c in c }
+            let (out, rest) = PixelSnap.snapWithShiftCap(r, motion: .zero, rigid: rigid, shift: effective, parent: parent?.rest, capThin: capThin) { _, c in c }
             return (out, Parent(rest: rest, now: rest, left: .zero))
         }
 
@@ -352,28 +461,27 @@ public enum PixelSnap {
                 ? ((1.0 - far(r, unscaled)) / (1.0 - 1.0 / 16.0)).clamped(to: 0.0...1.0)
                 : l.near
             var out = r
-            let plain = (layer == 0) && (weight >= 1.0)
-            let plainParent = plain ? parent : nil
+            let plainParent = weight > 0 ? parent : nil
             var rest: Parent? = nil
-            if weight > 0 && l.to < 1.0 {
+            if weight > 0 {
                 let snappedRect: SIMD4<Float>
                 let atParent: Parent?
                 switch motion {
                 case nil:
-                    (snappedRect, atParent) = atRest(id: id, r: unscaled, rigid: rigid, parent: plainParent)
-                case .some(let m) where l.to == 0.0:
+                    (snappedRect, atParent) = atRest(id: id, r: unscaled, rigid: rigid, parent: plainParent, capThin: snapCtx.capThin, shift: snapCtx.shift)
+                case .some(let m) where l.to == 0.0 || weight >= 1:
                     let (gOut, gAt) = glide(id: id, motion: m, r: unscaled, snap: snapCtx, parent: plainParent)
                     (snappedRect, atParent) = (gOut, gAt)
                 case .some(let m):
-                    (snappedRect, _) = PixelSnap.snap(unscaled, motion: m.by, rigid: rigid, parent: nil) { _, c in c }
+                    (snappedRect, _) = PixelSnap.snapWithShiftCap(unscaled, motion: m.by, rigid: rigid, shift: snapCtx.shift, parent: nil, capThin: snapCtx.capThin) { _, c in c }
                     atParent = nil
                 }
-                rest = plain ? atParent : nil
+                rest = atParent
                 for k in 0..<4 {
-                    out[k] += (snappedRect[k] - r[k]) * weight * (1.0 - l.to)
+                    out[k] += (snappedRect[k] - r[k]) * weight
                 }
             }
-            if layer == 0 {
+            if layer == 0 || weight >= 1 {
                 return (out, rest)
             }
 
@@ -382,16 +490,24 @@ public enum PixelSnap {
                 lr[0] + (rigid[0] - lr[0]) * sc,
                 lr[1] + (rigid[1] - lr[1]) * sc
             )
+            var layerShift = PixelSnap.roundedRigid(layerRigid)
+            for axis in 0..<2 {
+                if abs(l.shift[axis] - PixelSnap.roundHalfUp(lr[axis])) > PixelSnap.rigidEpsilon ||
+                    abs(snapCtx.shift[axis] - PixelSnap.roundHalfUp(rigid[axis])) > PixelSnap.rigidEpsilon {
+                    layerShift[axis] = l.shift[axis] + (snapCtx.shift[axis] - l.shift[axis]) * sc
+                }
+            }
             var leftAmt: Float = 0
             for (map, w) in [(l.map0, l.w0), (l.map1, l.w1)] {
                 if w <= 0 || weight >= 1.0 { continue }
                 var m = SIMD4<Float>.zero
                 for k in 0..<4 {
                     let a = k % 2
-                    m[k] = (r[k] - lr[a]) * map[a * 2] + map[a * 2 + 1] + lr[a]
+                    let base = lr[a] + (a == 1 ? l.shiftY : 0)
+                    m[k] = (r[k] - base) * map[a * 2] + map[a * 2 + 1] + base
                 }
                 let localW = w * (1.0 - weight) * (1.0 - far(r, m)).clamped(to: 0.0...1.0)
-                let (at, _) = PixelSnap.snap(m, motion: .zero, rigid: layerRigid, parent: nil) { _, c in c }
+                let (at, _) = PixelSnap.snapWithShiftCap(m, motion: .zero, rigid: layerRigid, shift: layerShift, parent: nil, capThin: snapCtx.capThin) { _, c in c }
                 for k in 0..<4 {
                     let c = (at[k] - m[k]) * localW
                     out[k] += c
@@ -403,21 +519,21 @@ public enum PixelSnap {
             switch motion {
             case .some(let m) where l.to > 0:
                 let scaledMotion = Motion(by: m.by * sc, rest: m.rest, k: sc)
-                at = glide(id: id, motion: scaledMotion, r: r, snap: .rigidOnly(layerRigid), parent: nil).0
+                at = glide(id: id, motion: scaledMotion, r: r, snap: .rigidOnly(layerRigid, capThin: snapCtx.capThin, shift: layerShift), parent: nil).0
             case nil where l.to > 0:
-                at = atRest(id: id, r: r, rigid: layerRigid, parent: nil).0
+                at = atRest(id: id, r: r, rigid: layerRigid, parent: nil, capThin: snapCtx.capThin, shift: layerShift).0
             default:
-                at = PixelSnap.snap(r, motion: .zero, rigid: layerRigid, parent: nil) { _, c in c }.0
+                at = PixelSnap.snapWithShiftCap(r, motion: .zero, rigid: layerRigid, shift: layerShift, parent: nil, capThin: snapCtx.capThin) { _, c in c }.0
             }
-            if l.to == 1.0 {
+            if l.to == 1.0 && weight == 0 {
                 return (at, nil)
             }
             for k in 0..<4 {
-                out[k] += (at[k] - r[k]) * l.to
-                leftAmt = max(leftAmt, abs(at[k] - r[k]) * (1.0 - l.to))
+                out[k] += (at[k] - r[k]) * (l.to * (1 - weight))
+                leftAmt = max(leftAmt, abs(at[k] - r[k]) * (1.0 - l.to) * (1 - weight))
             }
             easing = easing || (leftAmt > 1.0 / 128.0)
-            return (out, nil)
+            return (out, rest)
         }
 
         private mutating func glide(
@@ -478,18 +594,22 @@ public enum PixelSnap {
                         PixelSnap.quantizePx(snapCtx.parentOffShift[0]),
                         PixelSnap.quantizePx(snapCtx.parentOffShift[1])
                     )
-                    let rStart = offShift == .zero ? r : SIMD4<Float>(r[0] + offShift[0], r[1] + offShift[1], r[2] + offShift[0], r[3] + offShift[1])
+                    let originShift = offShift - SIMD2(PixelSnap.quantizePx(snapCtx.offTravel.x),
+                                                       PixelSnap.quantizePx(snapCtx.offTravel.y))
+                    let parentTravel = SIMD2(PixelSnap.quantizePx(snapCtx.parentOffTravel.x),
+                                             PixelSnap.quantizePx(snapCtx.parentOffTravel.y))
+                    let rStart = originShift == .zero ? r : r + SIMD4(originShift.x, originShift.y, originShift.x, originShift.y)
                     let pNow: Rest? = parent.map { p in
-                        if rPrev == rigid && pOffShift == .zero { return p.now }
+                        if rPrev == rigid && pOffShift == .zero && parentTravel == .zero { return p.now }
                         var shifted = p.now
                         for k in 0..<4 {
                             let a = k % 2
-                            shifted.exact[k] = p.now.exact[k] + (rigid[a] - rPrev[a]) + pOffShift[a]
-                            shifted.at[k] = p.now.at[k] + (PixelSnap.roundHalfUp(rigid[a]) - PixelSnap.roundHalfUp(rPrev[a]))
+                            shifted.exact[k] = p.now.exact[k] + (rigid[a] - rPrev[a]) + pOffShift[a] - parentTravel[a]
+                            shifted.at[k] = p.now.at[k] + (PixelSnap.roundHalfUp(rigid[a]) - PixelSnap.roundHalfUp(rPrev[a])) - parentTravel[a]
                         }
                         return shifted
                     }
-                    let c = PixelSnap.start(r: rStart, rigid: rPrev, parent: pNow)
+                    let c = PixelSnap.start(r: rStart, rigid: rPrev, parent: pNow, capThin: snapCtx.capThin)
                     for k in 0..<4 {
                         from[k] = c[k] + shift[k % 2] + offShift[k % 2]
                     }
@@ -510,7 +630,7 @@ public enum PixelSnap {
                 )
             }
 
-            let (out, rest) = PixelSnap.snap(r, motion: m.by, rigid: rigid, parent: parent?.rest) { k, c in
+            let (out, rest) = PixelSnap.snapWithShiftCap(r, motion: m.by, rigid: rigid, shift: snapCtx.shift, parent: parent?.rest, capThin: snapCtx.capThin) { k, c in
                 g.to[k] = c
                 return g.at(edge: k, to: c, m: m.by[k], follow: follow[k])
             }
@@ -518,8 +638,8 @@ public enum PixelSnap {
             g.follow = follow
             g.parent = parentRest
             glides[id] = g
-            let shiftX = PixelSnap.roundHalfUp(rigid[0])
-            let shiftY = PixelSnap.roundHalfUp(rigid[1])
+            let shiftX = snapCtx.shift.x
+            let shiftY = snapCtx.shift.y
             let now = Rest(
                 exact: free,
                 at: SIMD4<Float>(out[0] - shiftX, out[1] - shiftY, out[2] - shiftX, out[3] - shiftY)
@@ -588,6 +708,25 @@ public enum PixelSnap {
         return abs(g) < 1.0 / 64.0 ? 0.0 : g
     }
 
+    /// Snap the unscaled edge first, then halve the rule around the true midpoint.
+    /// The distance field overestimates coverage of a subpixel box, so at 1× paint
+    /// one whole pixel at half opacity. The original layout and hit box stay intact.
+    public static func hairline(_ edges: SIMD4<Float>, exact: SIMD4<Float>) -> (SIMD4<Float>, Float) {
+        let width = max(0, exact.z - exact.x)
+        let height = max(0, exact.w - exact.y)
+        let axis = height <= width ? 1 : 0
+        let extent = quantizePx(min(width, height))
+        let half = 0.5 * max(1, roundHalfUp(extent))
+        var rule = edges
+        if half < 1 {
+            rule[axis + 2] = rule[axis] + 1
+            return (rule, half)
+        }
+        rule[axis] += quantizePx(0.25 * extent)
+        rule[axis + 2] = rule[axis] + half
+        return (rule, 1)
+    }
+
     /// Chromium CSS border/outline snapping (`pixel_snap::line_width`):
     /// under 1 px -> 1 px; above 1 px -> `(abs(w) + 1/64).floor().max(1)`, preserving sign and 0.
     @inline(__always)
@@ -637,7 +776,15 @@ public enum PixelSnap {
 
     /// Rigid pixel-snap context (device px) passed to ``Glides/snapped(id:motion:r:unscaled:snap:layer:scale:parent:)``
     /// (`pixel_snap::RigidSnap`).
+    @inline(__always)
+    static func roundedRigid(_ value: SIMD2<Float>) -> SIMD2<Float> {
+        SIMD2(roundHalfUp(value.x), roundHalfUp(value.y))
+    }
+
     public struct RigidSnap: Sendable, Equatable {
+        public var shift: SIMD2<Float>
+        public var offTravel: SIMD2<Float>
+        public var parentOffTravel: SIMD2<Float>
         public var rigid: SIMD2<Float>
         /// `El.paintContainedSelf` resting origin (device px), zero outside such a subtree.
         public var selfOrigin: SIMD2<Float>
@@ -649,6 +796,9 @@ public enum PixelSnap {
         public var offDNow: SIMD2<Float>
         /// What an animating offset above shifts this node's paint by (device px).
         public var parentOffShift: SIMD2<Float>
+        /// Only out-of-flow bars may cap a 0.5…1.5 pixel extent. In-flow
+        /// siblings need identical rounded edges to meet without a seam.
+        public var capThin: Bool
 
         public init(
             rigid: SIMD2<Float>,
@@ -656,8 +806,16 @@ public enum PixelSnap {
             selfDelta: SIMD2<Float> = .zero,
             offDRest: SIMD2<Float> = .zero,
             offDNow: SIMD2<Float> = .zero,
-            parentOffShift: SIMD2<Float> = .zero
+            parentOffShift: SIMD2<Float> = .zero,
+            capThin: Bool = false,
+            shift: SIMD2<Float>? = nil,
+            offTravel: SIMD2<Float> = .zero,
+            parentOffTravel: SIMD2<Float> = .zero
         ) {
+            self.shift = shift ?? PixelSnap.roundedRigid(rigid)
+            self.offTravel = offTravel
+            self.parentOffTravel = parentOffTravel
+            self.capThin = capThin
             self.rigid = rigid
             self.selfOrigin = selfOrigin
             self.selfDelta = selfDelta
@@ -667,8 +825,8 @@ public enum PixelSnap {
         }
 
         /// `RigidSnap::rigid_only`.
-        public static func rigidOnly(_ rigid: SIMD2<Float>) -> RigidSnap {
-            RigidSnap(rigid: rigid)
+        public static func rigidOnly(_ rigid: SIMD2<Float>, capThin: Bool = false, shift: SIMD2<Float>? = nil) -> RigidSnap {
+            RigidSnap(rigid: rigid, capThin: capThin, shift: shift)
         }
     }
 
@@ -723,6 +881,8 @@ public enum PixelSnap {
         public var canSnap: Bool
         /// `El.pixelSnap(false)` here or above.
         public var snapDisabled: Bool = false
+        /// Disable independent rounding for a local offset.
+        public var snapOffset: Bool = true
         /// A flight (shared-element transition) paints this node.
         public var isFlight: Bool = false
         /// The node is anchored above another (`El.anchored`).
@@ -764,9 +924,14 @@ public enum PixelSnap {
         public var offDRest: SIMD2<Float> = .zero
         public var offDNow: SIMD2<Float> = .zero
         public var parentOffShift: SIMD2<Float> = .zero
+        public var offTravel: SIMD2<Float> = .zero
+        public var parentOffTravel: SIMD2<Float> = .zero
         /// Its own offset (or containment) already sits on whole device pixels, so its text keeps
         /// `exact_off` rather than moving with the box (`own_offset_snapped`).
         public var ownOffsetSnapped: Bool = false
+        /// Preserve the authored offset but still use ordinary text snapping
+        /// for descendants on an untransformed grid.
+        public var preservesOffset: Bool = false
         /// `El.paintContainedSelf` established the containment here.
         public var selfContained: Bool = false
 
@@ -774,14 +939,18 @@ public enum PixelSnap {
 
         /// The rigid context for ``Glides/snapped(id:motion:r:unscaled:snap:layer:scale:parent:)``
         /// with `rigid` the device-px rigid translation (`Inherit.rigidPixels`).
-        public func context(rigid: SIMD2<Float>, scale s: Float) -> RigidSnap {
+        public func context(rigid: SIMD2<Float>, scale s: Float, capThin: Bool = false, shift: SIMD2<Float>? = nil) -> RigidSnap {
             RigidSnap(
                 rigid: rigid,
                 selfOrigin: selfOrigin * s,
                 selfDelta: selfDelta * s,
                 offDRest: offDRest,
                 offDNow: offDNow,
-                parentOffShift: parentOffShift
+                parentOffShift: parentOffShift,
+                capThin: capThin,
+                shift: shift,
+                offTravel: offTravel,
+                parentOffTravel: parentOffTravel
             )
         }
 
@@ -805,7 +974,7 @@ public enum PixelSnap {
         /// An `El.offset` here that does not snap (press offset, or in a scaled/rotated/opted-out
         /// subtree): its text moves with its box (`un_snapped_offset`).
         public func unSnappedOffset(hasOffset: Bool) -> Bool {
-            hasOffset && !ownOffsetSnapped
+            hasOffset && !ownOffsetSnapped && !preservesOffset
         }
 
         /// What this node hands its children (`next_cold.snap_offset`, `offset_snap_now[i]`,
@@ -835,7 +1004,7 @@ public enum PixelSnap {
         out.offDRest = offGuard ? .zero : snap.offsetSnap
         out.offDNow = offGuard ? .zero : (snap.offsetSnapNow ?? out.offDRest)
         out.parentOffShift = out.offDNow - out.offDRest
-        let plainGrid = input.canSnap && !input.isFlight && snap.layer == 0 && input.inheritedUnitScale
+        let plainGrid = input.canSnap && !input.snapDisabled && !input.isFlight && snap.layer == 0 && input.inheritedUnitScale
         if plainGrid && !input.anchored && input.containSelf {
             let pressBy = input.steps ? SIMD2<Float>.zero : input.pressBy
             let restOrigin = (input.animating && !input.steps) ? input.restOrigin : nil
@@ -853,7 +1022,8 @@ public enum PixelSnap {
                 out.selfContained = true
             }
         }
-        if !out.selfContained && plainGrid && input.unscaled && !input.looping, let offNow = input.offsetNow {
+        out.preservesOffset = !input.snapOffset && plainGrid && input.unscaled
+        if !out.selfContained && input.snapOffset && plainGrid && input.unscaled && !input.looping, let offNow = input.offsetNow {
             let offTarget = input.offsetAnimating ? (input.offsetTarget ?? offNow) : offNow
             let dNow = SIMD2<Float>(offsetDeltaPx(offNow.x, scale: s), offsetDeltaPx(offNow.y, scale: s))
             let dRest = (input.anchored && input.offsetAnimating)
@@ -888,7 +1058,24 @@ public enum PixelSnap {
         motion: SIMD4<Float>,
         rigid: SIMD2<Float>,
         parent: Rest?,
+        capThin: Bool = false,
         ease: (Int, Float) -> Float
+    ) -> (SIMD4<Float>, Rest) {
+        snapWithShiftCap(r, motion: motion, rigid: rigid, shift: SIMD2(roundHalfUp(rigid.x), roundHalfUp(rigid.y)),
+                         parent: parent, capThin: capThin, ease: ease)
+    }
+
+    /// Snap local geometry once, then apply the common translation of the moving subtree.
+    public static func snapWithShift(
+        _ r: SIMD4<Float>, motion: SIMD4<Float>, rigid: SIMD2<Float>, shift: SIMD2<Float>,
+        parent: Rest?, ease: (Int, Float) -> Float
+    ) -> (SIMD4<Float>, Rest) {
+        snapWithShiftCap(r, motion: motion, rigid: rigid, shift: shift, parent: parent, capThin: false, ease: ease)
+    }
+
+    static func snapWithShiftCap(
+        _ r: SIMD4<Float>, motion: SIMD4<Float>, rigid: SIMD2<Float>, shift: SIMD2<Float>,
+        parent: Rest?, capThin: Bool, ease: (Int, Float) -> Float
     ) -> (SIMD4<Float>, Rest) {
         var out = r
         var rest = Rest.zero
@@ -904,29 +1091,29 @@ public enum PixelSnap {
             if restB - restA < 0.5 {
                 continue
             }
-            let shift = roundHalfUp(rigid[axis])
+            let translated = shift[axis]
             let lo: Float
             let hi: Float
             if let parent, let centred = resting(parent, axis: axis, range: (restA, restB)) {
                 (lo, hi) = centred
             } else {
                 lo = roundHalfUp(restA)
-                hi = max(roundHalfUp(restB), lo + 1.0)
+                hi = capThin && restB - restA <= 1.5 ? lo + 1 : max(roundHalfUp(restB), lo + 1)
             }
             rest.at[a] = lo
             rest.at[b] = hi
             for (k, rEdge, atEdge) in [(a, restA, lo), (b, restB, hi)] {
                 let c = atEdge - rEdge
                 let eased = ease(k, c)
-                out[k] = (eased == c ? atEdge : rEdge + eased) + shift + motion[k]
+                out[k] = (eased == c ? atEdge : rEdge + eased) + translated + motion[k]
             }
         }
         return (out, rest)
     }
 
-    private static func start(r: SIMD4<Float>, rigid: SIMD2<Float>, parent: Rest?) -> SIMD4<Float> {
+    private static func start(r: SIMD4<Float>, rigid: SIMD2<Float>, parent: Rest?, capThin: Bool) -> SIMD4<Float> {
         var now = SIMD4<Float>.zero
-        _ = snap(r, motion: .zero, rigid: rigid, parent: nil) { k, c in
+        _ = snap(r, motion: .zero, rigid: rigid, parent: nil, capThin: capThin) { k, c in
             now[k] = c
             return c
         }
@@ -980,14 +1167,21 @@ public enum PixelSnap {
         )
     }
 
-    private static func affine(from: SIMD4<Float>, to: SIMD4<Float>) -> SIMD4<Float> {
+    private static func scaleMap(from: SIMD4<Float>, to: SIMD4<Float>, scale: Float) -> SIMD4<Float> {
+        guard scale.isFinite else { return identityMap }
+        func mid(_ e: SIMD4<Float>, _ a: Int) -> Double { 0.5 * (Double(e[a]) + Double(e[a + 2])) }
+        return SIMD4(scale, Float(mid(to, 0) - mid(from, 0) * Double(scale)),
+                     scale, Float(mid(to, 1) - mid(from, 1) * Double(scale)))
+    }
+
+    private static func affine(from: SIMD4<Float>, to: SIMD4<Float>, fromScale: Float, toScale: Float) -> SIMD4<Float> {
         var map = identityMap
         for a in 0..<2 {
             let w = from[a + 2] - from[a]
             let toW = to[a + 2] - to[a]
-            let k: Float = abs(w) > 1e-3 ? (toW / w) : 1.0
+            let k: Float = abs(w) > 1e-3 ? toW / w : (fromScale > 1e-6 && toScale.isFinite ? toScale / fromScale : 1)
             map[a * 2] = k
-            map[a * 2 + 1] = to[a] - from[a] * k
+            map[a * 2 + 1] = Float(Double(to[a]) - Double(from[a]) * Double(k))
         }
         return map
     }

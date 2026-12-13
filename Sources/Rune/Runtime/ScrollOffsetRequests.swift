@@ -23,6 +23,7 @@ extension Runtime {
     /// cut) the scroll track springs there, otherwise the offset lands at once. `animNow` is the
     /// animation clock the spring starts on.
     internal func setScrollOffset(path: String, next: Vec2, glide: Spring?, cut: Bool, animNow: Double) {
+        scrollCommands.bottomGlides.remove(path)
         let maxExt = scrollMaxExtents[path] ?? .zero
         let clamped = Vec2(
             max(0, min(maxExt.x, next.x)),
@@ -41,9 +42,9 @@ extension Runtime {
             scrollStore.snap(nid, Props.SCROLL, to: clamped)
             scrollOffsets[path] = clamped
             scrollGlidingPaths.remove(path)
-            frameInstantScrollKey = path
         }
-        if maxExt.y > 0.5 && abs(clamped.y - maxExt.y) <= 1.0 {
+        if !scrollCommands.released.contains(path) && !scrollGlidingPaths.contains(path)
+            && abs(clamped.y - maxExt.y) <= 1.0 && nodeByPath[path].map({ flatNodes[$0].el.layout.stickBottom }) == true {
             wasPinnedToBottom.insert(path)
         } else {
             wasPinnedToBottom.remove(path)
@@ -62,13 +63,14 @@ extension Runtime {
     /// own motion only. App requests arm the viewport's hover hold after a jump of more than
     /// 1e-3 (`st.nudge.arm(now)`). Keyboard paging releases that hold. Returns whether a jump moved it.
     @discardableResult
-    internal func applyScrollOffsetRequest(path: String, x reqX: Float?, y reqY: Float?, glide: Spring?, cut: Bool, animNow: Double, holdHover: Bool = true, recordJump: Bool = false, hand: Bool = false) -> Bool {
+    internal func applyScrollOffsetRequest(path: String, x reqX: Float?, y reqY: Float?, glide: Spring?, cut: Bool, animNow: Double, holdHover: Bool = true, recordJump: Bool = false, hand: Bool = false, preJump: Bool = true, initialVelocity: Float? = nil) -> Bool {
         let axes = nodeByPath[path].map { flatNodes[$0].el.layout.scrollAxes } ?? .both
         let want: [Float?] = [
             axes.contains(.horizontal) ? reqX : nil,
             axes.contains(.vertical) ? reqY : nil,
         ]
         guard want.contains(where: { $0 != nil }) else { return false }
+        if want[1] != nil { scrollCommands.bottomGlides.remove(path) }
         // 93b148549: an offset request on an axis interrupts touch/trackpad coasting on it.
         interruptScrollCoastForOffsetRequest(path: path, x: want[0] != nil, y: want[1] != nil)
         let nid = NodeId.hash("scroll:\(path)")
@@ -108,11 +110,14 @@ extension Runtime {
             if let spring, abs(end - was) > 0.5 {
                 // A long trip cuts to a couple of viewports out first (`offset.rs:49-53,63-66`).
                 let reach = Float(ScrollSlack.glideReach) * comp(view, a)
-                let start = min(max(was, end - reach), end + reach)
-                let v0 = gliding && laneMoving(a) ? comp(velocity, a) : 0
+                let start = preJump ? min(max(was, end - reach), end + reach) : was
+                let v0 = initialVelocity ?? (gliding && laneMoving(a) ? comp(velocity, a) : 0)
                 land[a] = start
                 glides[a] = (end, ScrollAxisHelper.retargetV(spring: spring, offset: Double(start), v: v0, to: Double(end)), to)
             } else {
+                if a == 1, slice2State.scrollSlacks[path]?.cancelNegative() ?? 0 < 0 {
+                    slice2State.scrollExtraYByPath[path] = 0
+                }
                 land[a] = end
                 jumped = true
                 // `apply_jumps`: a jump that moved its axis more than 1e-3 arms the hold.
@@ -145,11 +150,10 @@ extension Runtime {
             )
             var aims = scrollOffsetAims[path] ?? ScrollOffsetAims(spring: spring)
             aims.spring = spring
-            // `ScrollMode::Glide { direct }` / `XMotion::Glide { direct }` (a32871137): a hand
-            // glide's steps are the hand's moves; a later programmatic request makes it the app's.
-            aims.hand = hand
+            // A request can replace one lane while the other is still
+            // moving under a different owner.
             for a in 0..<2 where want[a] != nil {
-                aims.lanes[a] = glides[a].map { ScrollOffsetAims.Lane(aim: $0.aim, set: $0.end) }
+                aims.lanes[a] = glides[a].map { ScrollOffsetAims.Lane(aim: $0.aim, set: $0.end, hand: hand) }
             }
             scrollOffsetAims[path] = aims
             scrollGlidingPaths.insert(path)
@@ -165,21 +169,26 @@ extension Runtime {
                 scrollGlidingPaths.remove(path)
                 scrollOffsetAims.removeValue(forKey: path)
             }
-            frameInstantScrollKey = path
         }
         var cur = before
         if let lx = land[0] { cur.x = lx }
         if let ly = land[1] { cur.y = ly }
         scrollOffsets[path] = cur
         let finalY = scrollStore.target(nid, Props.SCROLL)?.y ?? cur.y
-        if maxExt.y > 0.5 && abs(finalY - maxExt.y) <= 1.0 {
+        if !scrollCommands.released.contains(path) && glides[1] == nil
+            && abs(finalY - maxExt.y) <= 1.0 && nodeByPath[path].map({ flatNodes[$0].el.layout.stickBottom }) == true {
             wasPinnedToBottom.insert(path)
         } else {
             wasPinnedToBottom.remove(path)
         }
+        if jumped || (hand && glides.contains(where: { $0 != nil })) {
+            slice2State.userDirectScrolls.insert(path)
+        }
+        if jumped, let index = nodeByPath[path] { pixelSnapGlides.snapRigid(flatNodes[index].nodeId) }
         if recordJump && jumped {
             if moved {
-                markScrollMovedByHand(path: path)
+                // Jump reporting is independent of the action's source.
+                scrollMovedByHand.insert(path)
             } else {
                 // A stationary jump on one axis can accompany a glide on the other. Rust
                 // consumes the jump's direct-movement latch during the next scroll step.
@@ -204,10 +213,10 @@ extension Runtime {
         let gliding = scrollGlidingPaths.contains(path) && scrollOffsetAims[path]?.hand == true
             && scrollStore.isMoving(nid, Props.SCROLL)
         if gliding || moved {
-            markScrollMovedByHand(path: path)
+            markScrollMovedByHand(path: path, trackHover: false)
         }
         releaseHoverHold()
-        dismissHelp(at: now)
+        dismissHelpOnScroll(at: now)
         if (gliding || moved), let scrollIdx = nodeByPath[path] {
             cancelPressedOnScrollIfNeeded(scrollNodeIndex: scrollIdx, at: now)
         }
@@ -244,6 +253,7 @@ extension Runtime {
     /// A reader above a shrinking list glides to its new layout end while its rows close.
     /// A hand, a keep, an explicit glide, or rows growing back past the reader take it over.
     internal func followShrinkingScrollEnds(at now: Double) {
+        slice2State.stepScrollInput()
         for (path, previous) in slice2State.scrollModes {
             guard let offset = scrollOffsets[path], let extent = scrollMaxExtents[path],
                   nodeByPath[path] != nil else { continue }
@@ -320,7 +330,9 @@ extension Runtime {
                     aims.lanes[a] = nil
                     continue
                 }
-                let to = min(lane.aim, max(0, a == 0 ? maxExt.x : maxExt.y))
+                let to = a == 1 && scrollCommands.bottomGlides.contains(path)
+                    ? max(0, maxExt.y)
+                    : min(lane.aim, max(0, a == 0 ? maxExt.x : maxExt.y))
                 if to != lane.set {
                     if a == 0 { targets.x = to } else { targets.y = to }
                     aims.lanes[a]?.set = to
@@ -381,18 +393,22 @@ internal struct ScrollOffsetAims: Sendable, Equatable {
         var aim: Float
         /// The end the track's lane was last sent to: the aim clamped to the extent then.
         var set: Float
+        var hand: Bool = false
     }
     var lanes: [Lane?] = [nil, nil]
     var spring: Spring
-    /// Driven as a hand scroll (`Tx.scrollToWithHand`): its steps mark the viewport scrolled by
-    /// hand (`ScrollSource::Direct`, `st.moved()`), as a wheel's ease does.
-    var hand: Bool = false
+    var hand: Bool { lanes[0]?.hand == true || lanes[1]?.hand == true }
+
+    func movedByHand(from previous: Vec2, to next: Vec2) -> Bool {
+        (lanes[0]?.hand == true && abs(next.x - previous.x) > 1e-6)
+            || (lanes[1]?.hand == true && abs(next.y - previous.y) > 1e-6)
+    }
 
     init(spring: Spring) { self.spring = spring }
 }
 
 /// `offset.rs`'s free functions for a glide on one axis.
-internal enum ScrollGlide {
+extension ScrollGlide {
     /// How near its end a glide lands, in points: its speed, in points a second, under 40 times
     /// that (`LAND`).
     static let land: Float = 0.1

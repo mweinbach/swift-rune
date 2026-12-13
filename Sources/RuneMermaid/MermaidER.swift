@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -316,7 +317,8 @@ enum ErParser {
     }
 
     private static func card(_ s: String) -> EdgeHead? {
-        switch s.lowercased() {
+        guard let lower = mermaidLowerASCII(s, limit: 16) else { return nil }
+        return switch lower {
         case "only one", "1", "one", "exactly one": .onlyOne
         case "zero or one", "one or zero": .zeroOrOne
         case "one or more", "one or many", "many(1)", "1+": .oneOrMore
@@ -464,3 +466,4 @@ enum ErDrawer {
         )
     }
 }
+#endif

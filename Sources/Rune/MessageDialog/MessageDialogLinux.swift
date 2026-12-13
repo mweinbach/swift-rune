@@ -15,7 +15,7 @@ internal enum MessageDialogLinux {
     struct ZenityPlan: Sendable, Equatable {
         var args: [String]
         var okIndex: Int
-        var cancelIndex: Int?
+        @DialogButtonIndex var cancelIndex: Int?
         var extraButtons: [(label: String, index: Int)]
 
         static func == (lhs: ZenityPlan, rhs: ZenityPlan) -> Bool {
@@ -96,8 +96,8 @@ internal enum MessageDialogLinux {
     struct KdialogPlan: Sendable, Equatable {
         var args: [String]
         var yesIndex: Int
-        var noIndex: Int?
-        var cancelIndex: Int?
+        @DialogButtonIndex var noIndex: Int?
+        @DialogButtonIndex var cancelIndex: Int?
     }
 
     /// Builds a `kdialog` plan.
@@ -153,35 +153,41 @@ internal enum MessageDialogLinux {
 
     #if os(Linux)
     enum Live {
-        private static func env(_ key: String) -> String? {
-            ProcessInfo.processInfo.environment[key]
-        }
+        private static let hasDisplay: Bool = {
+            let env = ProcessInfo.processInfo.environment
+            return hasDisplayEnv(display: env["DISPLAY"], waylandDisplay: env["WAYLAND_DISPLAY"])
+        }()
 
-        private static func hasDisplay() -> Bool {
-            hasDisplayEnv(display: env("DISPLAY"), waylandDisplay: env("WAYLAND_DISPLAY"))
-        }
+        private static let pathDirectories = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map { URL(fileURLWithPath: String($0), isDirectory: true) }
 
-        private static func programPath(_ name: String) -> String? {
-            guard let path = env("PATH") else { return nil }
-            for dir in path.split(separator: ":") where !dir.isEmpty {
-                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent(name).path
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir), !isDir.boolValue,
-                   FileManager.default.isExecutableFile(atPath: candidate) {
-                    return candidate
-                }
+        /// The directory list is stable. The executables themselves may be installed,
+        /// removed or replaced while this process is running.
+        static func programPath(_ name: String, in directories: [URL] = pathDirectories) -> String? {
+            for dir in directories {
+                let file = dir.appendingPathComponent(name)
+                guard (try? file.resolvingSymlinksInPath()
+                    .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                    FileManager.default.isExecutableFile(atPath: file.path) else { continue }
+                return file.path
             }
             return nil
         }
 
         static func isSupported() -> Bool {
-            hasDisplay() && (programPath("zenity") != nil || programPath("kdialog") != nil)
+            hasDisplay && (programPath("zenity") != nil || programPath("kdialog") != nil)
         }
 
-        /// Runs `program` with `args`, returning `(exitCode, stdout)` or `nil` if it could not
-        /// launch (not found).
-        private static func run(_ program: String, _ args: [String]) -> (Int32?, String)? {
-            guard let path = programPath(program) else { return nil }
+        enum Output {
+            case missing
+            case failed
+            case exited(Int32?, String)
+        }
+
+        private static func run(_ program: String, _ args: [String]) -> Output {
+            guard let path = programPath(program) else { return .missing }
+            guard !args.contains(where: { $0.utf8.contains(0) }) else { return .failed }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: path)
             process.arguments = args
@@ -190,23 +196,34 @@ internal enum MessageDialogLinux {
             process.standardError = FileHandle.nullDevice
             do {
                 try process.run()
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                return .missing
             } catch {
-                return nil
+                return .failed
             }
             let data = out.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             let code: Int32? = process.terminationReason == .exit ? process.terminationStatus : nil
-            return (code, String(decoding: data, as: UTF8.self))
+            return .exited(code, String(decoding: data, as: UTF8.self))
         }
 
         static func show(_ dialog: MessageDialog) -> MessageResult {
-            if !hasDisplay() { return .unsupported }
+            guard hasDisplay else { return .unsupported }
+            return show(dialog, using: run)
+        }
+
+        static func show(_ dialog: MessageDialog, using run: (String, [String]) -> Output) -> MessageResult {
             let zenity = buildZenityPlan(dialog)
-            if let (code, stdout) = run("zenity", zenity.args) {
+            switch run("zenity", zenity.args) {
+            case let .exited(code, stdout):
                 return parseZenityOutput(exitCode: code, stdout: stdout, plan: zenity)
+            case .failed:
+                return .unsupported
+            case .missing:
+                break
             }
             let kdialog = buildKdialogPlan(dialog)
-            if let (code, _) = run("kdialog", kdialog.args) {
+            if case let .exited(code, _) = run("kdialog", kdialog.args) {
                 return parseKdialogOutput(exitCode: code, plan: kdialog)
             }
             return .unsupported

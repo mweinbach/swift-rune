@@ -211,11 +211,13 @@ public enum MacOSDropReader {
         q.maxConcurrentOperationCount = 4
         return q
     }()
-    private static var batchCounter: UInt64 = 0
 
     public static var draggedTypes: [NSPasteboard.PasteboardType] {
         var types: [NSPasteboard.PasteboardType] = [
             .fileURL,
+            NSPasteboard.PasteboardType("NSFilenamesPboardType"),
+            .string,
+            NSPasteboard.PasteboardType(MacDragPasteboard.plain),
             .png,
             .tiff,
             NSPasteboard.PasteboardType("public.jpeg"),
@@ -235,25 +237,11 @@ public enum MacOSDropReader {
     /// Reads hover URLs synchronously (real file URLs, or stand-in `File.<ext>` / `Image.<ext>`).
     public static func hoverURLs(from info: NSDraggingInfo) -> [URL] {
         let pb = info.draggingPasteboard
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            return urls
-        }
-        if let promises = pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
-           !promises.isEmpty {
-            return promises.map { receiver in
-                let ext = receiver.fileTypes.compactMap { UTType($0)?.preferredFilenameExtension }.first ?? ""
-                return DropTempNaming.hoverStandInURL(prefix: "File", extension: ext)
-            }
-        }
-        if let imgInfo = firstPasteboardImageType(in: pb) {
-            return [DropTempNaming.hoverStandInURL(prefix: "Image", extension: imgInfo.ext)]
-        }
-        return []
+        let items = inspectItems(in: pb)
+        if !items.isEmpty { return items.map { URL(fileURLWithPath: $0.1.hoverPath) } }
+        return pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
     }
 
-    /// Counts expected promised-file callbacks, preferring non-empty `fileNames` over `fileTypes`
-    /// so a single file advertised under multiple UTIs expects one callback (`platform/macos/drop.rs`, `r574`).
     public static func expectedPromiseFiles(namesCount: Int, typesCount: Int) -> Int {
         namesCount > 0 ? namesCount : max(typesCount, 1)
     }
@@ -279,191 +267,76 @@ public enum MacOSDropReader {
     }
 
     /// Extracts dropped file URLs, materialized `NSFilePromiseReceiver` files, or pasteboard image bytes.
+    /// Keep promised receivers alive until the last promised file has been
+    /// delivered, including callbacks that race registration of the next item.
+    private final class PromiseDropSession: @unchecked Sendable {
+        let lock = NSLock()
+        var join = PendingDropJoin.registering()
+        var heldReceivers: MainThreadReleaseBox<NSFilePromiseReceiver>?
+        let deliver: @MainActor ([URL]) -> Void
+
+        init(receivers: [NSFilePromiseReceiver], deliver: @escaping @MainActor ([URL]) -> Void) {
+            heldReceivers = MainThreadReleaseBox(receivers)
+            self.deliver = deliver
+        }
+
+        func finish(_ step: (inout PendingDropJoin) -> [URL]?) {
+            guard let urls = lock.withLock({ step(&join) }) else { return }
+            DispatchQueue.main.async { [self] in
+                deliver(urls)
+                heldReceivers = nil
+            }
+        }
+    }
+
     public static func dropURLs(from info: NSDraggingInfo, completion: @escaping @MainActor ([URL]) -> Void) {
         let pb = info.draggingPasteboard
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            completion(urls)
+        let items = inspectItems(in: pb)
+        if items.isEmpty {
+            completion(pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
             return
         }
-
-        if let promises = pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
-           !promises.isEmpty {
-            guard let destDir = makeTempDropDirectory() else {
-                completion([])
-                return
-            }
-            // Keep receivers alive until delivery and guarantee main-thread deallocation even on
-            // early off-main drops (`platform/macos/drop.rs`, `0d6f2445a`, `r574`).
-            final class PromiseDropSession: @unchecked Sendable {
-                let lock = NSLock()
-                var join = PendingDropJoin.registering()
-                var heldReceivers: MainThreadReleaseBox<NSFilePromiseReceiver>?
-                init(receivers: [NSFilePromiseReceiver]) {
-                    self.heldReceivers = MainThreadReleaseBox(receivers)
+        var leading: [MacDropEntry] = []
+        var hasImages = false
+        var hasPromises = false
+        for (item, form) in items {
+            switch form {
+            case .file(let path): leading.append(.file(URL(fileURLWithPath: path)))
+            case .image(let uti, _):
+                if let image = stageImage(item, uti: uti) {
+                    leading.append(image)
+                    hasImages = true
                 }
+            case .promise: hasPromises = true
             }
-            let session = PromiseDropSession(receivers: promises)
-            let deliverOnMain: @Sendable ([URL]) -> Void = { urls in
-                let receivers: MainThreadReleaseBox<NSFilePromiseReceiver>? = session.lock.withLock {
-                    let held = session.heldReceivers
-                    session.heldReceivers = nil
-                    return held
-                }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        completion(urls)
-                    }
-                    _ = receivers
-                }
-            }
-            for receiver in promises {
-                receiver.receivePromisedFiles(atDestination: destDir, options: [:], operationQueue: dropQueue) { url, error in
-                    let delivered: [URL]? = session.lock.withLock {
-                        session.join.finishPromise(error == nil ? url : nil)
-                    }
-                    if let urls = delivered {
-                        deliverOnMain(urls)
-                    }
-                }
-                // `fileNames` is populated once `receivePromisedFiles(atDestination:)` is called
-                // and matches the actual promised files even when `fileTypes` advertises multiple UTIs.
-                let fileCount = expectedPromiseFiles(
-                    namesCount: receiver.fileNames.count,
-                    typesCount: receiver.fileTypes.count
-                )
-                session.lock.withLock {
-                    session.join.addExpected(fileCount)
-                }
-            }
-            let immediate: [URL]? = session.lock.withLock {
-                session.join.finishRegistering()
-            }
-            if let urls = immediate {
-                deliverOnMain(urls)
-            }
+        }
+        if !hasImages, !hasPromises {
+            completion(leading.compactMap { $0.fileURL })
             return
         }
-
-        // Offload pasteboard image decoding and temp-file write off the UI thread (`df15a546d`).
-        if let info = firstPasteboardImageType(in: pb),
-           let rawData = pb.data(forType: info.type) {
-            let stem = urlStemFromPasteboard(pb) ?? "Image"
-            let ext = info.ext
-            let needsPNG = info.needsPNG
-            guard let destDir = makeTempDropDirectory() else {
-                completion([])
-                return
+        let promises: [NSFilePromiseReceiver] = hasPromises
+            ? (pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver] ?? [])
+            : []
+        let session = PromiseDropSession(receivers: promises, deliver: completion)
+        session.lock.withLock { session.join.addExpected(1) }
+        if hasImages {
+            dropQueue.addOperation { [leading] in
+                let materialized = MacDropEntry.materialize(leading) { try? TransferStaging.create(.inbound) }
+                session.finish { $0.finishLeading(materialized) }
             }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let finalData: Data?
-                if needsPNG {
-                    if let rep = NSBitmapImageRep(data: rawData) {
-                        finalData = rep.representation(using: .png, properties: [:])
-                    } else {
-                        finalData = nil
-                    }
-                } else {
-                    finalData = rawData
-                }
-                guard let payload = finalData else {
-                    DispatchQueue.main.async { completion([]) }
-                    return
-                }
-                let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: destDir.path)) ?? [])
-                let filename = DropTempNaming.freeName(stem: stem, ext: ext, existing: existing)
-                let targetURL = destDir.appendingPathComponent(filename)
-                let written: [URL]
-                do {
-                    try payload.write(to: targetURL, options: .atomic)
-                    written = [targetURL]
-                } catch {
-                    written = []
-                }
-                DispatchQueue.main.async { completion(written) }
-            }
-            return
-        }
-
-        completion([])
-    }
-
-    private static func firstPasteboardImageType(in pb: NSPasteboard) -> (type: NSPasteboard.PasteboardType, ext: String, needsPNG: Bool)? {
-        for entry in DropTempNaming.imageTypeExtensions {
-            let pt = NSPasteboard.PasteboardType(entry.uti)
-            if pb.availableType(from: [pt]) != nil {
-                return (pt, entry.ext, entry.needsPNGConversion)
-            }
-        }
-        return nil
-    }
-
-    private static func writePasteboardImageToTemp(from pb: NSPasteboard) -> URL? {
-        guard let info = firstPasteboardImageType(in: pb),
-              let rawData = pb.data(forType: info.type) else {
-            return nil
-        }
-        let finalData: Data
-        if info.needsPNG {
-            guard let rep = NSBitmapImageRep(data: rawData),
-                  let png = rep.representation(using: .png, properties: [:]) else {
-                return nil
-            }
-            finalData = png
         } else {
-            finalData = rawData
+            session.finish { $0.finishLeading(leading.compactMap { $0.fileURL }) }
         }
-        guard let destDir = makeTempDropDirectory() else { return nil }
-        let stem = urlStemFromPasteboard(pb) ?? "Image"
-        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: destDir.path)) ?? [])
-        let filename = DropTempNaming.freeName(stem: stem, ext: info.ext, existing: existing)
-        let targetURL = destDir.appendingPathComponent(filename)
-        do {
-            try finalData.write(to: targetURL, options: .atomic)
-            return targetURL
-        } catch {
-            return nil
+        if !promises.isEmpty, let destination = try? TransferStaging.create(.inbound) {
+            for receiver in promises {
+                receiver.receivePromisedFiles(atDestination: destination, options: [:], operationQueue: dropQueue) { url, error in
+                    session.finish { $0.finishPromise(error == nil ? url : nil) }
+                }
+                let count = expectedPromiseFiles(namesCount: receiver.fileNames.count, typesCount: receiver.fileTypes.count)
+                session.lock.withLock { session.join.addExpected(count) }
+            }
         }
-    }
-
-    private static func urlStemFromPasteboard(_ pb: NSPasteboard) -> String? {
-        guard let urlStr = pb.string(forType: .URL), let url = URL(string: urlStr) else {
-            return nil
-        }
-        let stem = url.deletingPathExtension().lastPathComponent
-        return stem.isEmpty ? nil : DropTempNaming.safeFileStem(stem, fallback: "Image")
-    }
-
-    private static func makeTempDropDirectory() -> URL? {
-        batchCounter &+= 1
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let stamp = UInt64(Date().timeIntervalSinceReferenceDate * 1000.0)
-        let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("rune-drops", isDirectory: true)
-            .appendingPathComponent("\(pid)-\(stamp)-\(batchCounter)", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            return root
-        } catch {
-            return nil
-        }
-    }
-}
-
-private final class URLCollectorBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var urls: [URL] = []
-
-    func append(_ url: URL) {
-        lock.lock()
-        urls.append(url)
-        lock.unlock()
-    }
-
-    func takeAll() -> [URL] {
-        lock.lock()
-        defer { lock.unlock() }
-        return urls
+        session.finish { $0.finishRegistering() }
     }
 }
 
@@ -473,6 +346,7 @@ private final class URLCollectorBox: @unchecked Sendable {
 public final class MacOSPopupMenuPresenter: NSObject {
     private var activeMenu: NSMenu?
     private var activeSession: PopupSession?
+    private var lastWindowNumber: Int?
     private var pendingPickedId: String?
     private var tagToId: [Int: String] = [:]
 
@@ -489,11 +363,13 @@ public final class MacOSPopupMenuPresenter: NSObject {
 
         var nextTag = 1
         var map: [Int: String] = [:]
-        let placement = show.placement(isRTL: view.userInterfaceLayoutDirection == .rightToLeft)
+        let isRTL = RuneLabels.shared.isRTL || view.userInterfaceLayoutDirection == .rightToLeft
+        let placement = show.placement(isRTL: isRTL)
         var positioningItem: NSMenuItem?
 
-        func build(_ popupMenu: PopupMenu) -> NSMenu {
+        func build(_ popupMenu: PopupMenu, root: Bool = false) -> NSMenu {
             let nsMenu = NSMenu()
+            nsMenu.userInterfaceLayoutDirection = isRTL ? .rightToLeft : .leftToRight
             nsMenu.autoenablesItems = false
             for entry in popupMenu.entries {
                 switch entry {
@@ -518,8 +394,11 @@ public final class MacOSPopupMenuPresenter: NSObject {
                     nsItem.state = item.checked ? .on : .off
                     if let sym = item.symbolName {
                         nsItem.image = NSImage(systemSymbolName: sym, accessibilityDescription: item.title)
+                        if nsItem.image != nil && nsItem.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
+                            nsItem.setValue(1, forKey: "preferredImageVisibility")
+                        }
                     }
-                    if placement.positionedId == item.id && positioningItem == nil {
+                    if root && placement.positionedId == item.id && positioningItem == nil {
                         positioningItem = nsItem
                     }
                     nsMenu.addItem(nsItem)
@@ -527,13 +406,14 @@ public final class MacOSPopupMenuPresenter: NSObject {
                     let nsItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                     nsItem.isEnabled = enabled
                     nsItem.submenu = build(sub)
+                    nsItem.submenu?.title = title
                     nsMenu.addItem(nsItem)
                 }
             }
             return nsMenu
         }
 
-        let nsMenu = build(show.menu)
+        let nsMenu = build(show.menu, root: true)
         nsMenu.minimumWidth = CGFloat(max(0, placement.minWidth))
         self.tagToId = map
         self.pendingPickedId = nil
@@ -550,36 +430,42 @@ public final class MacOSPopupMenuPresenter: NSObject {
         let runLoop = CFRunLoopGetMain()
         CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self, weak view] in
             MainActor.assumeIsolated {
-                guard let self else {
+                guard let self, !session.isResolved, self.activeSession === session else {
                     Self.clearMenuTargets(in: nsMenu)
+                    session.cancel()
                     return
                 }
-                guard let view, !session.isResolved, self.activeSession === session else {
-                    Self.clearMenuTargets(in: nsMenu)
-                    return
-                }
-                let chosen: String?
-                if view.window?.isVisible == true {
-                    let pt = NSPoint(x: CGFloat(placement.at.x), y: CGFloat(placement.at.y))
-                    nsMenu.popUp(positioning: positioningItem, at: pt, in: view)
-                    chosen = self.pendingPickedId
-                } else {
-                    chosen = nil
+                var dismissed: PopupDismissal.Anchor?
+                if let view, let window = view.window, window.isVisible {
+                    self.lastWindowNumber = window.windowNumber
+                    MacPopupDismissal.clear()
+                    let opened = PopupDismissal.Press(NSApp.currentEvent)
+                    let x = CGFloat(placement.at.x) - (isRTL ? nsMenu.size.width : 0)
+                    let point = NSPoint(x: x, y: CGFloat(placement.at.y))
+                    session.tracking(nsMenu)
+                    let chose = nsMenu.popUp(positioning: positioningItem, at: point, in: view)
+                    session.tracking(nil)
+                    if !chose && self.pendingPickedId == nil {
+                        dismissed = PopupDismissal.Anchor(view: view, anchor: show.anchor, opened: opened)
+                    }
                 }
                 Self.clearMenuTargets(in: nsMenu)
+                // The nested tracking loop may have cancelled this session and installed a successor.
+                guard self.activeSession === session else { return }
+                let chosen = self.pendingPickedId
                 self.pendingPickedId = nil
                 self.activeMenu = nil
                 self.tagToId = [:]
-                if self.activeSession === session {
-                    self.activeSession = nil
-                }
-                session.resolve(chosen)
+                self.activeSession = nil
+                if session.resolve(chosen), let dismissed { MacPopupDismissal.suppressRepost(dismissed) }
             }
         }
         CFRunLoopWakeUp(runLoop)
     }
 
     public func cancel() {
+        if let lastWindowNumber { MacPopupDismissal.clear(for: lastWindowNumber) }
+        lastWindowNumber = nil
         if let menu = activeMenu {
             menu.cancelTrackingWithoutAnimation()
             Self.clearMenuTargets(in: menu)
@@ -609,6 +495,9 @@ public final class MacOSPopupMenuPresenter: NSObject {
 
     private static func parseKeyEquivalent(_ raw: String?) -> (String, NSEvent.ModifierFlags) {
         guard let raw, !raw.isEmpty else { return ("", []) }
+        if let key = MenuKeyEquivalent(parsing: raw) {
+            return (key.key, NSEvent.ModifierFlags(rawValue: key.modifierMask))
+        }
         let parts = raw.split(separator: "+").map { String($0).lowercased() }
         guard let last = parts.last else { return ("", []) }
         var mask: NSEvent.ModifierFlags = []
@@ -630,85 +519,167 @@ public final class MacOSPopupMenuPresenter: NSObject {
 
 // MARK: - macOS File Dialog Presenter (`file_dialog.rs`)
 
+/// Shares panel configuration between the direct picker and a window sheet.
+/// Retain the accessory target until the dialog has produced its final answer.
+@MainActor
+final class MacOSFileDialogPanel: NSObject {
+    let panel: NSSavePanel
+    private let formats: [FileDialogOptions.MacFormat]
+    private var selector: NSPopUpButton?
+    private var continuation: CheckedContinuation<RuntimeFileDialogAnswer, Never>?
+
+    init(kind: FileDialogKind, options: FileDialogOptions) {
+        formats = kind == .save ? options.macFormats : []
+        if kind == .save {
+            panel = NSSavePanel()
+        } else {
+            let open = NSOpenPanel()
+            open.canChooseFiles = kind == .open
+            open.canChooseDirectories = kind == .folder || (kind == .open && options.allowDirectories)
+            open.allowsMultipleSelection = kind == .open && options.allowsMultipleSelection
+            if kind == .open, let extensions = options.macOpenExtensions {
+                open.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
+            }
+            panel = open
+        }
+        super.init()
+        if !options.title.isEmpty { panel.title = options.title }
+        if let prompt = options.nativeConfirmLabel { panel.prompt = prompt }
+        if let message = options.nativeMessage {
+            panel.message = message
+        } else if options.message == nil, !options.title.isEmpty {
+            // Swift has historically shown the title in the sheet itself.
+            // Supplying a blank message explicitly opts out of that copy.
+            panel.message = options.title
+        }
+        if kind == .save, let label = options.nativeNameFieldLabel { panel.nameFieldLabel = label }
+        panel.directoryURL = options.directory
+        if kind != .folder, let name = options.fileName, !name.isEmpty { panel.nameFieldStringValue = name }
+        if !formats.isEmpty {
+            let label = NSTextField(labelWithString: options.macFilterLabel)
+            let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+            for format in formats {
+                // NSMenu keeps equal labels as distinct selectable formats.
+                popup.menu?.addItem(NSMenuItem(title: format.label, action: nil, keyEquivalent: ""))
+            }
+            popup.selectItem(at: 0)
+            popup.target = self
+            popup.action = #selector(formatChanged(_:))
+            selector = popup
+            formatChanged(popup)
+            let row = NSStackView(views: [label, popup])
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+            row.setFrameSize(row.fittingSize)
+            panel.accessoryView = row
+            panel.isAccessoryViewDisclosed = true
+        }
+    }
+
+    @objc private func formatChanged(_ sender: NSPopUpButton) {
+        guard formats.indices.contains(sender.indexOfSelectedItem) else { return }
+        let extensions = formats[sender.indexOfSelectedItem].allowedExtensions
+        panel.allowedContentTypes = extensions?.compactMap { UTType(filenameExtension: $0) } ?? []
+        panel.allowsOtherFileTypes = extensions == nil
+    }
+
+    func answer(_ response: NSApplication.ModalResponse) -> RuntimeFileDialogAnswer {
+        guard response == .OK else { return .urls(nil) }
+        if let open = panel as? NSOpenPanel { return .urls(open.urls) }
+        let selected = selector?.indexOfSelectedItem ?? -1
+        let index = formats.indices.contains(selected) ? formats[selected].index : nil
+        return .saved(panel.url.map { SaveFileChoice(path: $0, filterIndex: index) })
+    }
+
+    /// A direct FileDialog.native() call has no window host to cancel the
+    /// picker for it. Let AppKit run its normal event loop while the task waits.
+    func runStandalone() async -> RuntimeFileDialogAnswer {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: .urls(nil))
+                    return
+                }
+                self.continuation = continuation
+                let complete: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] in
+                    self?.finish($0)
+                }
+                panel.begin(completionHandler: complete)
+            }
+        } onCancel: {
+            Task { @MainActor [self] in
+                guard continuation != nil else { return }
+                panel.cancel(nil)
+                // Cancellation can run before the panel becomes visible.
+                // A synchronous or delayed AppKit reply is safe either way.
+                finish(.cancel)
+            }
+        }
+    }
+
+    private func finish(_ response: NSApplication.ModalResponse) {
+        guard let continuation else { return }
+        self.continuation = nil
+        continuation.resume(returning: answer(response))
+    }
+}
+
 @MainActor
 public final class MacOSFileDialogPresenter {
     private var activeId: UInt64?
-    private weak var activePanel: NSSavePanel?
+    private var activePanel: NSSavePanel?
     private weak var hostWindow: NSWindow?
+    private var ticket: DesktopDialogActivity.Ticket?
 
-    public var isPresenting: Bool {
-        activeId != nil
-    }
+    isolated deinit { cancel() }
+
+    public var isPresenting: Bool { activeId != nil }
 
     public func present(
         _ pending: FileDialogPending,
         in window: NSWindow?,
         onAnswer: @escaping @MainActor (UInt64, FileDialogResult) -> Void
     ) {
-        guard activeId == nil else { return }
-        guard let window else {
-            onAnswer(pending.id, .failure(FileDialogError("no window available for file dialog")))
-            return
-        }
-
-        let panel: NSSavePanel
-        switch pending.kind {
-        case .open, .folder:
-            let openPanel = NSOpenPanel()
-            openPanel.canChooseFiles = (pending.kind == .open)
-            openPanel.canChooseDirectories = (pending.kind == .folder)
-            openPanel.allowsMultipleSelection = (pending.kind == .open) && pending.options.allowsMultipleSelection
-            panel = openPanel
-        case .save:
-            let savePanel = NSSavePanel()
-            if let fileName = pending.options.fileName, !fileName.isEmpty {
-                savePanel.nameFieldStringValue = fileName
-            }
-            panel = savePanel
-        }
-
-        if !pending.options.title.isEmpty {
-            panel.title = pending.options.title
-            panel.message = pending.options.title
-        }
-        panel.directoryURL = pending.options.directory
-        if pending.kind != .folder && !pending.options.filters.isEmpty {
-            let exts = pending.options.filters.flatMap(\.extensions)
-            let types = exts.compactMap { ext -> UTType? in
-                let trimmed = ext.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                return trimmed.isEmpty ? nil : UTType(filenameExtension: trimmed)
-            }
-            if !types.isEmpty {
-                panel.allowedContentTypes = types
-            }
-        }
-
-        activeId = pending.id
-        activePanel = panel
-        hostWindow = window
-
-        let dialogId = pending.id
-        panel.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                guard let self else { return }
-                let matchesActive = (self.activeId == dialogId)
-                if matchesActive {
-                    self.activeId = nil
-                    self.activePanel = nil
-                    self.hostWindow = nil
-                }
-                guard matchesActive else { return }
-                if response == .OK {
-                    let chosen: URL? = (panel as? NSOpenPanel)?.urls.first ?? panel.url
-                    onAnswer(dialogId, .success(chosen))
-                } else {
-                    onAnswer(dialogId, .success(nil))
-                }
-            }
+        presentHosted(pending, in: window) { result in
+            onAnswer(pending.id, result.map { $0.urls?.first })
         }
     }
 
+    internal func presentHosted(
+        _ pending: FileDialogPending,
+        in window: NSWindow?,
+        standalone: Bool = false,
+        onAnswer: @escaping @MainActor (RuntimeFileDialogResult) -> Void
+    ) {
+        guard activeId == nil else { return }
+        guard standalone || window != nil else {
+            onAnswer(.failure(FileDialogError("no window available for file dialog")))
+            return
+        }
+        let request = MacOSFileDialogPanel(kind: pending.kind, options: pending.options)
+        activeId = pending.id
+        activePanel = request.panel
+        hostWindow = standalone ? nil : window
+        // OverlayFileDialogs owns its own ticket and releases it before
+        // delivering the answer. An ordinary window uses the sheet's lifetime.
+        if !standalone { ticket = .init() }
+        let answer: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            Task { @MainActor in
+                guard let self, self.activeId == pending.id, self.activePanel === request.panel else { return }
+                self.activeId = nil
+                self.activePanel = nil
+                self.hostWindow = nil
+                self.ticket = nil
+                onAnswer(.success(request.answer(response)))
+            }
+        }
+        if let hostWindow { request.panel.beginSheetModal(for: hostWindow, completionHandler: answer) }
+        else { request.panel.begin(completionHandler: answer) }
+    }
+
     public func cancel() {
+        defer { ticket = nil }
         guard let panel = activePanel else {
             activeId = nil
             hostWindow = nil
@@ -718,36 +689,83 @@ public final class MacOSFileDialogPresenter {
         activeId = nil
         activePanel = nil
         hostWindow = nil
-        win?.endSheet(panel, returnCode: .cancel)
+        if let win { win.endSheet(panel, returnCode: .cancel) }
+        else { panel.cancel(nil) }
     }
 }
 
 // MARK: - macOS Outbound Drag-Out Host (`drag_out/macos.rs`)
 
+/// AppKit calls the writer after the drag can already have ended, on its operation queue.
+private final class MacOSPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
+    private let file: PromisedFile
+    private let state: MacOSDragSessionState
+    private let queue: OperationQueue
+
+    init(_ file: PromisedFile, state: MacOSDragSessionState, queue: OperationQueue) {
+        self.file = file
+        self.state = state
+        self.queue = queue
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { queue }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        file.name
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL,
+                             completionHandler: @escaping ((any Error)?) -> Void) {
+        do {
+            try state.fulfill(file, to: url)
+            completionHandler(nil)
+        } catch let error as CocoaError where error.code == .userCancelled {
+            completionHandler(error)
+        } catch {
+            let cause = error as NSError
+            let code = cause.domain == NSPOSIXErrorDomain ? cause.code : 5
+            completionHandler(NSError(domain: NSPOSIXErrorDomain, code: code,
+                                      userInfo: [NSLocalizedDescriptionKey: cause.localizedDescription]))
+        }
+    }
+}
+
 @MainActor
 public final class MacOSDragOutCoordinator {
     private var activeSession: Session?
+    private static weak var owner: MacOSDragOutCoordinator?
+    private static var escapeFilter = MacOSDragEscapeFilter()
+
+    private static func retireStale() {
+        guard let owner,
+              escapeFilter.retireIfStale(owner.activeSession?.state, primaryDown: NSEvent.pressedMouseButtons & 1 != 0)
+        else { return }
+        owner.cancelActive()
+    }
+
+    func consumeEscape(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 53 else { return false }
+        Self.retireStale()
+        return Self.escapeFilter.consume(Self.owner?.activeSession?.state, pressed: event.type == .keyDown,
+                                         repeating: event.isARepeat, timestamp: event.timestamp)
+    }
 
     public func start(
         _ start: DragOutStart,
         in view: NSView,
+        snapshot: DragImage? = nil,
         onComplete: @escaping @MainActor (DragOutcome) -> Void
     ) {
-        // Finalize any prior unended session synchronously first so its muted types are restored
-        // before muting for the replacement session (`drag_out/macos.rs`).
-        if let previous = activeSession {
-            activeSession = nil
-            previous.cancelAndUnmute()
-        }
-
-        let draggingItems = buildDraggingItems(start: start, in: view)
-        guard !draggingItems.isEmpty else {
+        Self.owner?.cancelActive()
+        Self.escapeFilter = MacOSDragEscapeFilter()
+        guard let dragEvent = makeDragEvent(in: view, press: start.press) else {
             onComplete(.cancelled)
             return
         }
-        start.item.notifyImageShown(start.item.dragImage)
-
-        guard let dragEvent = makeDragEvent(in: view, press: start.press) else {
+        let state = MacOSDragSessionState()
+        let picture = start.preparePicture(snapshot)
+        let draggingItems = buildDraggingItems(start: start, picture: picture, state: state)
+        guard !draggingItems.isEmpty else {
             onComplete(.cancelled)
             return
         }
@@ -778,22 +796,40 @@ public final class MacOSDragOutCoordinator {
         }
 
         let session = Session(
+            state: state,
             operationMask: NSDragOperation(rawValue: MacOSDragOutLogic.dragOperationMask(for: start.item)),
             dropsWithinApp: start.item.dropsWithinApp,
             ignoreModifiers: MacOSDragOutLogic.ignoreModifierKeys(for: start.item),
             mutedWindows: mutedWindows,
             mutedViews: mutedViews
         ) { [weak self] outcome in
-            self?.activeSession = nil
+            if let self, self.activeSession?.state === state {
+                self.activeSession = nil
+                if Self.owner === self { Self.owner = nil }
+            }
             onComplete(outcome)
         }
         self.activeSession = session
-        _ = view.beginDraggingSession(with: draggingItems, event: dragEvent, source: session)
+        Self.owner = self
+        session.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, !event.isARepeat {
+                let timestamp = event.timestamp
+                MainActor.assumeIsolated {
+                    Self.retireStale()
+                    if self?.activeSession?.state === state { Self.escapeFilter.monitor(state, timestamp: timestamp) }
+                }
+            }
+            return event
+        }
+        let native = view.beginDraggingSession(with: draggingItems, event: dragEvent, source: session)
+        native.animatesToStartingPositionsOnCancelOrFail = true
+        native.draggingFormation = .none
     }
 
     public func cancelActive() {
         guard let session = activeSession else { return }
         activeSession = nil
+        if Self.owner === self { Self.owner = nil }
         session.cancelAndUnmute()
     }
 
@@ -831,87 +867,51 @@ public final class MacOSDragOutCoordinator {
         )
     }
 
-    private func buildDraggingItems(start: DragOutStart, in view: NSView) -> [NSDraggingItem] {
-        var out: [NSDraggingItem] = []
-        let item = start.item
-
-        let previewImage: NSImage?
-        let naturalSize: Vec2
-        if var img = item.dragImage {
-            if let backing = item.backingColor, let composited = img.over(backing) {
-                img = composited
+    internal func buildDraggingItems(
+        start: DragOutStart, picture: DragImage?, state: MacOSDragSessionState
+    ) -> [NSDraggingItem] {
+        var writers: [any NSPasteboardWriting] = Self.pasteboardItems(start.item).map { $0 }
+        if !start.item.promises.isEmpty {
+            let queue = OperationQueue()
+            queue.name = "rune.macos.filePromiseWrite"
+            for file in start.item.promises {
+                let delegate = MacOSPromiseDelegate(file, state: state, queue: queue)
+                let provider = NSFilePromiseProvider(fileType: Self.type(for: file).identifier, delegate: delegate)
+                // AppKit holds a weak delegate, while successful writes may outlive the drag.
+                provider.userInfo = delegate
+                writers.append(provider)
             }
-            if let png = img.resolvedPNGData(), let nsImg = NSImage(data: png) {
-                previewImage = nsImg
-                let nsSz = nsImg.size
-                naturalSize = Vec2(Float(max(1, nsSz.width)), Float(max(1, nsSz.height)))
+        }
+        let rect: NSRect
+        let contents: NSImage
+        if let picture, let bytes = picture.resolvedPNGData(), let preview = NSImage(data: bytes) {
+            let natural = Vec2(Float(max(1, preview.size.width)), Float(max(1, preview.size.height)))
+            let frame = picture.frame(bounds: start.bounds, press: start.press, natural: natural)
+            rect = NSRect(x: CGFloat(frame.left), y: CGFloat(frame.top),
+                          width: CGFloat(max(1, frame.width)), height: CGFloat(max(1, frame.height)))
+            preview.size = rect.size
+            contents = preview
+        } else if let file = start.item.files.first {
+            rect = NSRect(x: CGFloat(start.press.x) - 32, y: CGFloat(start.press.y) - 32, width: 64, height: 64)
+            contents = NSWorkspace.shared.icon(forFile: file.path)
+            contents.size = rect.size
+        } else {
+            rect = NSRect(x: CGFloat(start.rect.left), y: CGFloat(start.rect.top),
+                          width: CGFloat(max(1, start.rect.width)), height: CGFloat(max(1, start.rect.height)))
+            if let file = start.item.promises.first {
+                contents = NSWorkspace.shared.icon(for: Self.type(for: file))
             } else {
-                previewImage = nil
-                naturalSize = Vec2(max(24, start.bounds.width), max(24, start.bounds.height))
+                contents = fallbackBoxImage(size: rect.size)
             }
-            let baseFrame = img.frame(bounds: start.bounds, press: start.press, natural: naturalSize)
-            if !item.files.isEmpty {
-                for (i, url) in item.files.enumerated() {
-                    let dragging = NSDraggingItem(pasteboardWriter: url as NSURL)
-                    let off = MacOSDragOutLogic.stackOffset(index: i)
-                    let rect = NSRect(
-                        x: CGFloat(baseFrame.left + off.x),
-                        y: CGFloat(baseFrame.top + off.y),
-                        width: CGFloat(max(1, baseFrame.width)),
-                        height: CGFloat(max(1, baseFrame.height))
-                    )
-                    dragging.setDraggingFrame(rect, contents: previewImage ?? fallbackIconImage(for: url))
-                    out.append(dragging)
-                }
-                return out
-            }
-            if let pbItem = makeNonFilePasteboardItem(item) {
-                let dragging = NSDraggingItem(pasteboardWriter: pbItem)
-                let rect = NSRect(
-                    x: CGFloat(baseFrame.left),
-                    y: CGFloat(baseFrame.top),
-                    width: CGFloat(max(1, baseFrame.width)),
-                    height: CGFloat(max(1, baseFrame.height))
-                )
-                dragging.setDraggingFrame(rect, contents: previewImage ?? fallbackBoxImage(size: rect.size))
-                out.append(dragging)
-            }
-            return out
         }
-
-        // No explicit DragImage: file icons or translucent bounds box
-        if !item.files.isEmpty {
-            for (i, url) in item.files.enumerated() {
-                let dragging = NSDraggingItem(pasteboardWriter: url as NSURL)
-                let off = MacOSDragOutLogic.stackOffset(index: i)
-                let sz: CGFloat = 48
-                let rect = NSRect(
-                    x: CGFloat(start.press.x - 24 + off.x),
-                    y: CGFloat(start.press.y - 24 + off.y),
-                    width: sz,
-                    height: sz
-                )
-                dragging.setDraggingFrame(rect, contents: fallbackIconImage(for: url))
-                out.append(dragging)
-            }
-            return out
+        return writers.enumerated().map { index, writer in
+            let dragging = NSDraggingItem(pasteboardWriter: writer)
+            let offset = MacOSDragOutLogic.stackOffset(index: index)
+            dragging.setDraggingFrame(rect.offsetBy(dx: CGFloat(offset.x), dy: CGFloat(offset.y)), contents: contents)
+            return dragging
         }
-
-        if let pbItem = makeNonFilePasteboardItem(item) {
-            let dragging = NSDraggingItem(pasteboardWriter: pbItem)
-            let rect = NSRect(
-                x: CGFloat(start.rect.left),
-                y: CGFloat(start.rect.top),
-                width: CGFloat(max(16, start.rect.width)),
-                height: CGFloat(max(16, start.rect.height))
-            )
-            dragging.setDraggingFrame(rect, contents: fallbackBoxImage(size: rect.size))
-            out.append(dragging)
-        }
-        return out
     }
 
-    /// Maps a MIME type to a macOS UTI conforming to `public.data` (`drag_out/macos.rs::mime_to_uti`, `#2393`).
     public static func pasteboardType(forMime mime: String) -> NSPasteboard.PasteboardType? {
         if let ut = UTType(mimeType: mime, conformingTo: .data), !ut.identifier.isEmpty {
             return NSPasteboard.PasteboardType(ut.identifier)
@@ -920,30 +920,6 @@ public final class MacOSDragOutCoordinator {
             return NSPasteboard.PasteboardType(ut.identifier)
         }
         return nil
-    }
-
-    private func makeNonFilePasteboardItem(_ item: DragItem) -> NSPasteboardItem? {
-        guard item.pngData != nil || item.text != nil || !item.customData.isEmpty else { return nil }
-        let pb = NSPasteboardItem()
-        let customEntries: [(NSPasteboard.PasteboardType, Data)] = item.customData.compactMap { entry in
-            guard let pt = Self.pasteboardType(forMime: entry.mime) else { return nil }
-            return (pt, entry.data)
-        }
-        let customTypes = Set(customEntries.map(\.0))
-        if let png = item.pngData, !customTypes.contains(.png) {
-            pb.setData(png, forType: .png)
-        }
-        if let text = item.text, !customTypes.contains(.string) {
-            pb.setString(text, forType: .string)
-        }
-        for (pt, data) in customEntries {
-            pb.setData(data, forType: pt)
-        }
-        return pb
-    }
-
-    private func fallbackIconImage(for url: URL) -> NSImage {
-        NSWorkspace.shared.icon(forFile: url.path)
     }
 
     private func fallbackBoxImage(size: CGSize) -> NSImage {
@@ -959,7 +935,10 @@ public final class MacOSDragOutCoordinator {
         return img
     }
 
+    @MainActor
     internal final class Session: NSObject, NSDraggingSource {
+        let state: MacOSDragSessionState
+        var monitor: Any?
         private let operationMask: NSDragOperation
         private let dropsWithinApp: Bool
         private let ignoreModifiers: Bool
@@ -968,6 +947,7 @@ public final class MacOSDragOutCoordinator {
         private var completion: (@MainActor (DragOutcome) -> Void)?
 
         init(
+            state: MacOSDragSessionState = MacOSDragSessionState(),
             operationMask: NSDragOperation,
             dropsWithinApp: Bool,
             ignoreModifiers: Bool,
@@ -975,6 +955,7 @@ public final class MacOSDragOutCoordinator {
             mutedViews: [(NSView, [NSPasteboard.PasteboardType])],
             completion: @escaping @MainActor (DragOutcome) -> Void
         ) {
+            self.state = state
             self.operationMask = operationMask
             self.dropsWithinApp = dropsWithinApp
             self.ignoreModifiers = ignoreModifiers
@@ -984,23 +965,10 @@ public final class MacOSDragOutCoordinator {
             super.init()
         }
 
-        deinit {
-            let windows = mutedWindows
-            let views = mutedViews
-            let cb = completion
-            mutedWindows = []
-            mutedViews = []
-            completion = nil
-            if !windows.isEmpty || !views.isEmpty || cb != nil {
-                MainActor.assumeIsolated {
-                    for (w, types) in windows { w.registerForDraggedTypes(types) }
-                    for (v, types) in views { v.registerForDraggedTypes(types) }
-                    cb?(.cancelled)
-                }
-            }
+        isolated deinit {
+            finish(with: .cancelled)
         }
 
-        @MainActor
         func cancelAndUnmute() {
             finish(with: .cancelled)
         }
@@ -1015,6 +983,8 @@ public final class MacOSDragOutCoordinator {
 
         @MainActor
         internal func finish(with outcome: DragOutcome) {
+            guard let outcome = state.finish(outcome) else { return }
+            if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
             unmuteAll()
             let cb = completion
             completion = nil
@@ -1022,6 +992,7 @@ public final class MacOSDragOutCoordinator {
         }
 
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+            guard !state.isCancelled else { return [] }
             let masked = MacOSDragOutLogic.operationMask(
                 for: operationMask.rawValue,
                 withinApplication: context == .withinApplication,
@@ -1036,9 +1007,7 @@ public final class MacOSDragOutCoordinator {
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
             let resolved = MacOSDragOutLogic.outcome(from: operation.rawValue, ended: true)
-            MainActor.assumeIsolated {
-                finish(with: resolved)
-            }
+            finish(with: resolved)
         }
     }
 }
@@ -1053,6 +1022,32 @@ public enum MacOSClipboardSync {
         isRepeat: Bool = false,
         at now: Double
     ) -> Bool {
+        dispatchKeyWithSync(event, runtime: runtime, editingCommands: KeyCommands(), isRepeat: isRepeat, at: now)
+    }
+
+    static func dispatchKeyWithSync<State>(
+        _ event: KeyEvent, runtime: Runtime<State>, editingCommands: [KeyEvent], isRepeat: Bool, at now: Double
+    ) -> Bool {
+        withClipboard(event, runtime: runtime) {
+            runtime.keyDown(event, editingCommands: editingCommands, isRepeat: isRepeat, at: now)
+        }
+    }
+
+    static func dispatchKeyWithSync<State>(
+        _ event: KeyEvent, runtime: Runtime<State>, raw: RawKeyEvent? = nil, editingCommands: KeyCommands, isRepeat: Bool, at now: Double
+    ) -> Bool {
+        withClipboard(event, runtime: runtime) {
+            if let raw, let physical = raw.physicalInput {
+                return runtime.physicalInput(physical, fallbackKey: event, baseChar: raw.baseCharacter,
+                                             editingCommands: editingCommands, at: now)
+            }
+            return runtime.keyDown(event, editingCommands: editingCommands, isRepeat: isRepeat, at: now)
+        }
+    }
+
+    private static func withClipboard<State>(
+        _ event: KeyEvent, runtime: Runtime<State>, dispatch: () -> Bool
+    ) -> Bool {
         if event.mods.cmd, (event.key == .command("v") || event.key == .text("v") || event.key == .text("V")) {
             let rich = Clipboard.shared.readRich()
             if !rich.content.text.isEmpty || rich.content.html != nil || rich.content.rtf != nil || rich.image != nil {
@@ -1062,7 +1057,7 @@ public enum MacOSClipboardSync {
         }
         let prevClip = runtime.clipboard
         let prevRich = runtime.richClipboard
-        let handled = runtime.keyDown(event, isRepeat: isRepeat, at: now)
+        let handled = runtime.withKeyFallback(KeyFallback.native, dispatch)
         if runtime.richClipboard != prevRich {
             Clipboard.shared.writeRich(runtime.richClipboard)
         } else if runtime.clipboard != prevClip,
@@ -1163,7 +1158,9 @@ extension DropTempNaming {
         let last = url.lastPathComponent
         guard !last.isEmpty, last != "/" else { return nil }
         let stem = url.deletingPathExtension().lastPathComponent
-        return stem.isEmpty ? nil : safeFileStem(stem, fallback: "Image")
+        guard stem != ".", stem != "..", !stem.isEmpty, stem.utf8.count <= 80,
+              stem.utf8.allSatisfy({ $0 > 31 && $0 < 127 && $0 != 58 && $0 != 92 && $0 != 47 }) else { return nil }
+        return stem
     }
 }
 
@@ -1207,30 +1204,8 @@ extension MacOSDropReader {
         extension ext: String,
         directory: URL
     ) -> URL? {
-        guard let rawData = item.data(forType: NSPasteboard.PasteboardType(uti)) else {
-            return nil
-        }
-        let finalData: Data
-        if uti == "public.tiff" {
-            guard let rep = NSBitmapImageRep(data: rawData),
-                  let png = rep.representation(using: .png, properties: [:]) else {
-                return nil
-            }
-            finalData = png
-        } else {
-            finalData = rawData
-        }
-        let stem = item.string(forType: NSPasteboard.PasteboardType("public.url"))
-            .flatMap(DropTempNaming.urlStem(fromURLString:)) ?? "Image"
-        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-        let name = DropTempNaming.freeName(stem: stem, ext: ext, existing: existing)
-        let dest = directory.appendingPathComponent(name)
-        do {
-            try finalData.write(to: dest, options: .atomic)
-            return dest
-        } catch {
-            return nil
-        }
+        guard let type = DropTempNaming.imageExtension(forUTI: uti), type.ext == ext else { return nil }
+        return stageImage(item, uti: uti)?.writeImage(in: directory)
     }
 }
 #endif

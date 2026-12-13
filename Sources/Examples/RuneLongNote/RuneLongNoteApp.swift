@@ -362,10 +362,10 @@ public enum RuneLongNoteApp {
             let p = takeFramePhases()
             let encode = drawer?.draw(scene: scene) ?? 0.0
             let q = FRAME_PHASES
-            let glyphs = Double(scene.primitives.count(where: { $0.kind == .glyph }))
-            // `TextSystem` does not currently expose a `shaped` counter in Swift; reported as 0.
-            let shaped = 0.0
-            return [cpu, p[q], p[q + 1], p[q + 2], p[q + 3], p[q + 4], shaped, glyphs, allocations, encode]
+            // The editor also shapes paragraphs outside the shared layout cache.
+            let frame = rt.stats
+            return [cpu, p[q], p[q + 1], p[q + 2], p[q + 3], p[q + 4],
+                    Double(frame.shaped), Double(frame.glyphs), allocations, encode]
         }
 
         func settle(_ rt: Runtime<State>, now: inout Double) {
@@ -458,7 +458,7 @@ public enum RuneLongNoteApp {
                 if caretInView(p.rt) == nil {
                     hiddenCarets += 1
                     FileHandle.standardError.write(Data(
-                        "long_note warning: \(name) size=\(kb)k caret left viewport (blocked on Runtime follow_caret auto-scroll).\n".utf8
+                        "long_note warning: \(name) size=\(kb)k caret left viewport.\n".utf8
                     ))
                 }
                 recordCase(kb, name, rows)
@@ -586,7 +586,7 @@ public enum RuneLongNoteApp {
                 if !visible {
                     hiddenCarets += 1
                     FileHandle.standardError.write(Data(
-                        "long_note warning: cmd_down size=\(kb)k caret outside viewport (blocked on Runtime follow_caret auto-scroll).\n".utf8
+                        "long_note warning: cmd_down size=\(kb)k caret outside viewport.\n".utf8
                     ))
                 }
                 recordCase(kb, "cmd_down", rows)

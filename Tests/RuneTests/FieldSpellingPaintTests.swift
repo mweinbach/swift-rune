@@ -24,6 +24,34 @@ struct FieldSpellingPaintTests {
         fill.x > 0.9 && fill.y < 0.5 && fill.z < 0.5 && fill.w > 0.9
     }
 
+    @Test("dictionary changes repaint idle underlines only for spell-checked fields", arguments: [false, true])
+    func dictionaryRevision(native: Bool) {
+        let checked = runtime(text: "typpoo")
+        let plain = runtime(text: "typpoo")
+        plain.update { state, _ in state.enabled = false }
+        func marked(_ rt: Runtime<State>, at time: Double) -> Bool {
+            if native { return rt.renderFrame(at: time).instances.contains { marker($0.fill) } }
+            return rt.frame(at: time).primitives.contains { marker($0.fill) }
+        }
+
+        Spell.withTestMisspelled({ [0..<$0.utf8.count] }) {
+            let first = marked(checked, at: 0)
+            let firstPlain = marked(plain, at: 0)
+            #expect(first)
+            #expect(!firstPlain)
+            let skips = plain.idleBuildSkips
+            Spell.withTestMisspelled({ _ in [] }) {
+                let after = marked(checked, at: 0.1)
+                let afterPlain = marked(plain, at: 0.1)
+                #expect(!after)
+                #expect(!afterPlain)
+                #expect(plain.idleBuildSkips == skips + 1)
+            }
+            let restored = marked(checked, at: 0.2)
+            #expect(restored)
+        }
+    }
+
     @Test("both painters align marks to shaped baselines, including multiple lines and multibyte prose")
     func pixelsAndGeometry() throws {
         let rt = runtime(text: "école typpoo\nécole otherr")

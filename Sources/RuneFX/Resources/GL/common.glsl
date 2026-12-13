@@ -18,22 +18,6 @@ vec4 sampleTopLeft(sampler2D tex, vec2 uv, float lod) {
     return textureLod(tex, vec2(uv.x, 1.0 - uv.y), lod);
 }
 
-// Pure-u32 IEEE-754 binary16 decoder matching clip.wgsl (works on GLSL 3.30 and GLSL ES 3.00).
-float unpack_f16(uint h) {
-    uint s = (h & 0x8000u) << 16u;
-    uint e = (h >> 10u) & 0x1Fu;
-    uint m = h & 0x03FFu;
-    uint sub = s | floatBitsToUint(float(m) * (1.0 / 16777216.0));
-    uint norm = s | ((e + 112u) << 23u) | (m << 13u);
-    uint inf_nan = s | 0x7F800000u | (m << 13u) | (m != 0u ? 0x00400000u : 0u);
-    uint bits = (e == 0u) ? sub : ((e == 31u) ? inf_nan : norm);
-    return uintBitsToFloat(bits);
-}
-
-vec2 unpack_f16x2(uint packed) {
-    return vec2(unpack_f16(packed & 0xFFFFu), unpack_f16(packed >> 16u));
-}
-
 float dat1(uint base, uint i) {
     return tableEntry(base + (i >> 2u))[i & 3u];
 }
@@ -296,11 +280,12 @@ vec2 shape_normal(Inst i, vec2 p) {
     return len > 1e-5 ? g / len : vec2(0.0, -1.0);
 }
 
+// Rune clip begin. Keep this block identical in Rune and RuneFX.
 const float CONTINUOUS_K = 1.52866483;
 
-float sd_continuous(vec2 p, vec2 half_size, float r) {
+float sd_continuous(vec2 p, vec2 halfSize, float r) {
     float e = CONTINUOUS_K * r;
-    vec2 q = half_size - abs(p);
+    vec2 q = halfSize - abs(p);
     vec2 v = vec2(e) - q;
     if (v.x <= 0.0 || v.y <= 0.0) { return max(-q.x, -q.y); }
     float u = atan(v.y, v.x) * (4.0 / 3.14159265) - 1.0;
@@ -308,20 +293,33 @@ float sd_continuous(vec2 p, vec2 half_size, float r) {
     return length(v) - e * (1.14602295 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2)));
 }
 
-float sd_rounded(vec2 p, vec2 half_size, vec4 radii) {
+float sd_rounded(vec2 p, vec2 halfSize, vec4 radii) {
     float r = radii.x;
     if (p.x > 0.0) {
         r = (p.y > 0.0 ? radii.z : radii.y);
     } else {
         r = (p.y > 0.0 ? radii.w : radii.x);
     }
-    if (r < 0.0) { return sd_continuous(p, half_size, min(-r, min(half_size.x, half_size.y))); }
-    r = min(r, min(half_size.x, half_size.y));
-    vec2 q = abs(p) - half_size + vec2(r);
+    if (r < 0.0) {
+        return sd_continuous(p, halfSize, min(-r, min(halfSize.x, halfSize.y)));
+    }
+    r = min(r, min(halfSize.x, halfSize.y));
+    vec2 q = abs(p) - halfSize + vec2(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
 }
 
-float ramp(float d, float fade) {
+float sd_slanted(vec2 p, vec2 halfSize, vec4 corners, float tangent) {
+    if (halfSize.y <= 0.0 || tangent == 0.0 || isnan(tangent) || isinf(tangent)) {
+        return sd_rounded(p, halfSize, corners);
+    }
+    float limit = halfSize.x / halfSize.y;
+    float t = clamp(tangent, -limit, limit);
+    float inv = inversesqrt(1.0 + t*t);
+    float x = max(0.0, halfSize.x - abs(t)*halfSize.y);
+    return sd_rounded(vec2((p.x + t*p.y)*inv, p.y), vec2(x*inv, halfSize.y), corners);
+}
+
+float clip_ramp(float d, float fade) {
     if (fade == 0.0) {
         return clamp(d + 0.5, 0.0, 1.0);
     }
@@ -373,28 +371,49 @@ vec4 unpack_clip_radii(uint w) {
     ) * (step * sgn);
 }
 
-float clip_alpha_stops(vec2 p, vec4 c, uvec4 packedFade, vec2 stops) {
-    vec4 f = vec4(0.0);
+// Pure-u32 IEEE-754 binary16 decoder matching clip.wgsl (works on GLSL 3.30 and GLSL ES 3.00).
+float unpack_f16(uint h) {
+    uint s = (h & 0x8000u) << 16u;
+    uint e = (h >> 10u) & 0x1Fu;
+    uint m = h & 0x03FFu;
+    uint sub = s | floatBitsToUint(float(m) * (1.0 / 16777216.0));
+    uint norm = s | ((e + 112u) << 23u) | (m << 13u);
+    uint inf_nan = s | 0x7F800000u | (m << 13u) | (m != 0u ? 0x00400000u : 0u);
+    uint bits = (e == 0u) ? sub : ((e == 31u) ? inf_nan : norm);
+    return uintBitsToFloat(bits);
+}
+
+vec2 unpack_f16x2(uint packedBits) {
+    return vec2(unpack_f16(packedBits & 0xFFFFu), unpack_f16(packedBits >> 16u));
+}
+
+float clip_alpha_stops(vec2 p, vec4 bounds, uvec4 packedFade, vec2 stops) {
+    if (!(bounds.z > bounds.x && bounds.w > bounds.y)) return 0.0;
+    vec4 widths = vec4(0.0);
     if ((packedFade.x | packedFade.y) != 0u) {
-        f = vec4(unpack_f16x2(packedFade.x), unpack_f16x2(packedFade.y));
+        widths = vec4(unpack_f16x2(packedFade.x), unpack_f16x2(packedFade.y));
     }
-    vec4 hard = vec4(p - c.xy, c.zw - p);
+    vec4 distances = vec4(p - bounds.xy, bounds.zw - p);
     float alpha = 1.0;
     if (packedFade.z == 0u) {
-        alpha = ramp(hard.x, f.x) * ramp(hard.y, f.y) * ramp(hard.z, f.z) * ramp(hard.w, f.w);
+        alpha = clip_ramp(distances.x, widths.x)
+              * clip_ramp(distances.y, widths.y)
+              * clip_ramp(distances.z, widths.z)
+              * clip_ramp(distances.w, widths.w);
     } else if ((packedFade.z & 0x80808080u) == 0u) {
         for (int edge = 0; edge < 4; ++edge) {
             uint off_u = (packedFade.z >> uint(8 * edge)) & 0x7Fu;
-            float a;
+            float value;
             if (off_u >= 127u) {
-                a = ramp(hard[edge], 0.0);
+                value = clip_ramp(distances[edge], 0.0);
             } else if (off_u > 0u) {
                 float offset = float(off_u) * (1.0 / 127.0);
-                a = min(ramp(hard[edge], 0.0), ramp(hard[edge] + offset * abs(f[edge]), f[edge]));
+                value = min(clip_ramp(distances[edge], 0.0),
+                            clip_ramp(distances[edge] + offset * abs(widths[edge]), widths[edge]));
             } else {
-                a = ramp(hard[edge], f[edge]);
+                value = clip_ramp(distances[edge], widths[edge]);
             }
-            alpha *= a;
+            alpha *= value;
         }
     } else {
         uint lo = uint(stops.x + 0.5);
@@ -415,31 +434,36 @@ float clip_alpha_stops(vec2 p, vec4 c, uvec4 packedFade, vec2 stops) {
             uint raw_off = (packedFade.z >> uint(8 * edge)) & 0xFFu;
             bool is_stops = (raw_off & 0x80u) != 0u;
             uint off_u = raw_off & 0x7Fu;
-            float a;
+            float value;
             if (off_u >= 127u) {
-                a = ramp(hard[edge], 0.0);
+                value = clip_ramp(distances[edge], 0.0);
             } else if (off_u > 0u) {
-                float shifted = hard[edge] + (float(off_u) * (1.0 / 127.0)) * abs(f[edge]);
-                float r = is_stops ? ramp_stops(shifted, f[edge], ts, ys) : ramp(shifted, f[edge]);
-                a = min(ramp(hard[edge], 0.0), r);
+                float shifted = distances[edge] + (float(off_u) * (1.0 / 127.0)) * abs(widths[edge]);
+                float r = is_stops ? ramp_stops(shifted, widths[edge], ts, ys) : clip_ramp(shifted, widths[edge]);
+                value = min(clip_ramp(distances[edge], 0.0), r);
             } else if (is_stops) {
-                a = ramp_stops(hard[edge], f[edge], ts, ys);
+                value = ramp_stops(distances[edge], widths[edge], ts, ys);
             } else {
-                a = ramp(hard[edge], f[edge]);
+                value = clip_ramp(distances[edge], widths[edge]);
             }
-            alpha *= a;
+            alpha *= value;
         }
     }
     if (packedFade.w != 0u) {
-        vec2 half_size = (c.zw - c.xy) * 0.5;
-        alpha *= clamp(0.5 - sd_rounded(p - c.xy - half_size, half_size, unpack_clip_radii(packedFade.w)), 0.0, 1.0);
+        vec2 halfSize = (bounds.zw - bounds.xy) * 0.5;
+        alpha *= clamp(0.5 - sd_rounded(p - bounds.xy - halfSize, halfSize,
+                                       unpack_clip_radii(packedFade.w)), 0.0, 1.0);
     }
     return alpha;
 }
 
-float clip_alpha(vec2 p, vec4 c, uvec4 packedFade) {
-    return clip_alpha_stops(p, c, packedFade, vec2(0.0));
+float clip_alpha(vec2 p, vec4 bounds, uvec4 packedFade) {
+    return clip_alpha_stops(p, bounds, packedFade, vec2(0.0));
 }
+// Rune clip end.
+
+// Preserve the original helper for application-defined fragment overrides.
+float ramp(float d, float fade) { return clip_ramp(d, fade); }
 
 uint effective_blend_mode(Inst i, BackdropEncoding enc) {
     uint m = (uint(i.t.w) >> 1u) & 7u;

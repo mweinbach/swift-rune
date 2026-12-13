@@ -19,6 +19,11 @@ extension El {
 
 /// Paragraph backgrounds, quote bars and list markers shared by both field paint paths.
 internal enum RichTextFieldRender {
+    /// Semantic export receives the right-aligned marker origin and baseline in device pixels.
+    /// The raster path keeps its native bullet primitive and glyph atlas behavior.
+    typealias Marker = (_ label: String, _ font: TextStyle, _ color: Color, _ line: Int,
+                        _ right: Float, _ baseline: Float) -> Void
+
     static func emitBlockDecorations(
         blocks: [Block],
         softBreaks: [Int],
@@ -35,7 +40,8 @@ internal enum RichTextFieldRender {
         pxScale: Float,
         shapingScale: Float,
         rect: (SIMD4<Float>, Float, Color) -> Void,
-        glyph: (SIMD4<Float>, PositionedGlyph, Color) -> Void
+        glyph: (SIMD4<Float>, PositionedGlyph, Color) -> Void,
+        snapshotMarker: Marker? = nil
     ) {
         guard blocks.contains(where: { $0 != .paragraph }) else { return }
 
@@ -51,7 +57,7 @@ internal enum RichTextFieldRender {
         // Code runs' gutter numbers (`19d4ccfee`): each paragraph's first-line baseline.
         let codeStyle = font.codeBlockStyle
         var codeCount = 0
-        var codeNums: [(baseline: Float, number: Int)] = []
+        var codeNums: [(baseline: Float, number: Int, line: Int)] = []
         var gutterRuns: [CodeBlockGutter.Run] = []
         func flushRun() {
             defer { codeCount = 0; codeNums = [] }
@@ -84,7 +90,7 @@ internal enum RichTextFieldRender {
         var para = 0
         var previousPara: Int?
         var counts = Array(repeating: 0, count: Int(Block.maxListLevel) + 1)
-        var markers: [(block: Block, number: Int, baseline: Float)] = []
+        var markers: [(block: Block, number: Int, baseline: Float, line: Int)] = []
         let lines = displayText.isEmpty ? [] : textSystem.visualLines(in: shaped)
         func lineBaselinePt(_ index: Int, _ topPt: Float) -> Float {
             if lines.isEmpty {
@@ -118,7 +124,7 @@ internal enum RichTextFieldRender {
             if block == .code, para != previousPara {
                 codeCount += 1
                 if codeStyle.hasLineNumbers {
-                    codeNums.append((originY + lineBaselinePt(index, topPt) * sy, codeCount))
+                    codeNums.append((originY + lineBaselinePt(index, topPt) * sy, codeCount, index))
                 }
             }
 
@@ -135,12 +141,12 @@ internal enum RichTextFieldRender {
             guard !isSoft else { continue }
             if case .numbered = block { counts[depth] += 1 }
             let baselinePt = lineBaselinePt(index, topPt)
-            markers.append((block, counts[depth], originY + baselinePt * sy))
+            markers.append((block, counts[depth], originY + baselinePt * sy, index))
         }
         flushRun()
         CodeBlockGutter.paint(runs: gutterRuns, style: codeStyle, richStyle: richStyle, font: font, textColor: textColor,
                               textSystem: textSystem, originX: originX, scaleVec: scaleVec, pxScale: pxScale,
-                              shapingScale: shapingScale, rect: rect, glyph: glyph)
+                              shapingScale: shapingScale, rect: rect, glyph: glyph, snapshotMarker: snapshotMarker)
 
         let ink = richStyle.marker ?? textColor.alpha(0.68)
         var labelFont = font
@@ -152,6 +158,13 @@ internal enum RichTextFieldRender {
             let indent = (marker.block.indentPt(fontSize: font.size) * pxScale).rounded()
             switch marker.block {
             case let .bullet(level):
+                if let snapshotMarker {
+                    let symbol = level == 0 ? "•" : level == 1 ? "◦" : "▪"
+                    let right = originX + (indent - (7 * pxScale).rounded()) * scaleVec.x
+                    snapshotMarker(symbol, labelFont, level == 1 ? ink.scaleAlpha(0.65) : ink,
+                                   marker.line, right, marker.baseline)
+                    continue
+                }
                 let width = scaleVec.x == 1 ? max(3, (4.5 * sx).rounded()) : max(3 * scaleVec.x, 4.5 * sx)
                 let height = scaleVec.y == 1 ? max(3, (4.5 * sy).rounded()) : max(3 * scaleVec.y, 4.5 * sy)
                 let x = originX + (indent - (7 * pxScale).rounded()) * scaleVec.x - width
@@ -159,6 +172,11 @@ internal enum RichTextFieldRender {
                 rect(SIMD4(scaleVec.x == 1 ? x.rounded() : x, scaleVec.y == 1 ? y.rounded() : y, width, height),
                      level >= 2 ? sx : width * 0.5, level == 1 ? ink.scaleAlpha(0.65) : ink)
             case .numbered:
+                if let snapshotMarker {
+                    let right = originX + (indent - (5 * pxScale).rounded()) * scaleVec.x
+                    snapshotMarker("\(marker.number).", labelFont, ink, marker.line, right, marker.baseline)
+                    continue
+                }
                 let label = textSystem.shape(text: "\(marker.number).", style: labelFont, maxWidth: nil, pixelScale: shapingScale)
                 let baseline = label.lineBaselinesPx.first.map { $0 / shapingScale } ?? label.lineHeight * 0.78
                 let width = label.lastLineWidthPx / shapingScale

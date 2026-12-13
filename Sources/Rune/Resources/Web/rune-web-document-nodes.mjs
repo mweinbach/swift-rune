@@ -3,7 +3,8 @@
 const tags = new Map(Object.entries({
     main: 'main', navigation: 'nav', banner: 'header', contentinfo: 'footer',
     region: 'section', article: 'article', complementary: 'aside', list: 'ul', listitem: 'li',
-    figure: 'figure', text: 'p', link: 'a', button: 'button'
+    'description-list': 'dl', term: 'dt', definition: 'dd',
+    figure: 'figure', text: 'p', paragraph: 'p', link: 'a', button: 'button'
 }));
 
 const GENERIC_FAMILIES = new Set([
@@ -99,6 +100,10 @@ export function cssEscape(value) {
         }
     }
     return out;
+}
+
+export function isDocumentText(node) {
+    return node.role === 'text' || node.role === 'paragraph';
 }
 
 export function documentTag(node) {
@@ -291,20 +296,30 @@ export function applyDocumentNode(record, node, send) {
     if (record.defaultID === undefined) record.defaultID = box.id;
     const id = validHtmlId(node.anchor) ? node.anchor : record.defaultID;
     if (box.id !== id) box.id = id;
+    if (box.localName === 'main' || node.role === 'main') {
+        if (validHtmlId(node.anchor)) {
+            if (box.getAttribute('tabindex') !== '-1') box.tabIndex = -1;
+        } else if (box.getAttribute('tabindex') === '-1') {
+            box.removeAttribute('tabindex');
+        }
+    }
     if (box.localName === 'ol' && node.listStart != null) {
         const start = String(Math.trunc(node.listStart));
         if (box.getAttribute('start') !== start) box.setAttribute('start', start);
     } else if (box.hasAttribute('start')) {
         box.removeAttribute('start');
     }
-    const text = node.role === 'text' || node.role === 'heading';
+    const text = isDocumentText(node) || node.role === 'heading';
     const link = box.localName === 'a';
     const button = box.localName === 'button';
     const inline = link && Number.isInteger(node.inlineStart) && Number.isInteger(node.inlineEnd);
     if (button) box.type = 'button';
     if (link) {
         // Internal link actions also have a Rune ID. Only safe navigable URLs get an href (#1548).
-        const href = !node.states?.includes('disabled') ? safeHref(node.url) : null;
+        const target = !node.states?.includes('disabled') ? safeHref(node.url) : null;
+        // Older hosts also set url for opaque inline action IDs. Preserve
+        // explicit relative hrefs, including bare file names, in new packets.
+        const href = inline && !node.inlineHref && target && !/[./:?#]/.test(target) ? null : target;
         if (href) {
             if (box.getAttribute('href') !== href) box.setAttribute('href', href);
         } else {
@@ -342,7 +357,7 @@ export function applyDocumentNode(record, node, send) {
         box.style.userSelect = box.style.webkitUserSelect = inline ? 'inherit' : node.selectable ? 'text' : 'none';
         box.style.cursor = link && !node.states?.includes('disabled') ? 'pointer' : node.selectable ? 'text' : '';
     }
-    if (node.role === 'text') {
+    if (isDocumentText(node)) {
         if (node.documentText != null && node.name && node.documentText !== node.name) {
             if (box.getAttribute('aria-label') !== node.name) box.setAttribute('aria-label', node.name);
         } else box.removeAttribute('aria-label');
@@ -407,8 +422,8 @@ export function finishDocumentNode(record, slots) {
         pageScroll.seen = readScrollX(box);
     }
     const content = node.documentText ?? node.name ?? '';
-    if ((node.role === 'heading' || node.role === 'text') && layoutInlineLinks(record, slots, content)) return;
-    if (node.role === 'text') {
+    if ((node.role === 'heading' || isDocumentText(node)) && layoutInlineLinks(record, slots, content)) return;
+    if (isDocumentText(node)) {
         if (record.text.data !== content) record.text.data = content;
         return;
     }

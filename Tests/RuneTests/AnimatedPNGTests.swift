@@ -29,6 +29,7 @@ struct AnimatedPNGTests {
         let bytes = try #require(Data(base64Encoded: posterAnimation, options: .ignoreUnknownCharacters))
         let image = try #require(try AnimatedPNG.decodeIfAnimated(bytes, id: "poster", maxDimension: nil))
         #expect(image.id == "poster")
+        #expect(try rasterRGBACover(bytes, px: 1) == [255, 0, 0, 255])
         #expect(image.width == 3 && image.height == 1)
         #expect(image.loopCount == 2)
         #expect(image.frames.map { Int(($0.durationSeconds * 1000).rounded()) } == [80, 120, 170, 250])
@@ -42,6 +43,22 @@ struct AnimatedPNGTests {
         let expected = [red + red + red, red + purple + red, red + red + green, yellow + red + clear]
         #expect(image.frames.map { Array($0.rgba) } == expected)
         #expect(image.mips.first?.rgba == Data(expected[0]))
+    }
+
+    @Test func scaledCanvasesFilterAfterRestoreAndDisposal() throws {
+        let bytes = try #require(Data(base64Encoded: posterAnimation, options: .ignoreUnknownCharacters))
+        let eager = try #require(try AnimatedPNG.decodeIfAnimated(bytes, id: "small", maxDimension: 1))
+        let expected: [[UInt8]] = [
+            [255, 0, 0, 255], [223, 0, 76, 255], [213, 156, 0, 255], [255, 156, 0, 128],
+        ]
+        #expect(eager.frames.map { Array($0.rgba) } == expected)
+        #if !os(WASI)
+        let streamed = try DecodedImage.decode(
+            data: bytes, maxDimension: 1, limits: .new().withStreamAnimationsOver(1)
+        )
+        #expect(streamed.streamMotion != nil)
+        for i in expected.indices { #expect(streamed.frameRGBA(i)?.rgba == expected[i]) }
+        #endif
     }
 
     @Test func defaultImageParticipatesAndAllFramesResize() throws {
@@ -144,5 +161,30 @@ struct AnimatedPNGTests {
         #expect(throws: (any Error).self) {
             _ = try AnimatedPNG.decodeIfAnimated(outOfBounds, id: "outside", maxDimension: nil)
         }
+    }
+}
+
+extension AnimatedPNGTests {
+    @Test func incrementalCursorAndFirstOnlyRespectPosterExclusion() throws {
+        let bytes = try #require(Data(base64Encoded: posterAnimation, options: .ignoreUnknownCharacters))
+        let eager = try #require(try AnimatedPNG.decodeIfAnimated(bytes, id: "eager", maxDimension: nil))
+        let cursor = AnimatedPNG.Cursor(bytes, maxDimension: nil, limits: .new())
+        for frame in eager.frames {
+            #expect(try cursor.nextFrame() == frame)
+        }
+        #expect(try cursor.nextFrame() == nil)
+        #expect(cursor.loopCount == eager.loopCount)
+        #if !canImport(ImageIO)
+        let limits = ImageLimits.new().withStreamAnimationsOver(1)
+        let poster = try DecodedImage.decode(data: bytes, limits: limits.withFirstFrameOnly(true))
+        #expect(!poster.isAnimated)
+        #expect(poster.frames.first == eager.frames.first)
+        #if !os(WASI)
+        let streamed = try DecodedImage.decode(data: bytes, limits: limits)
+        #expect(streamed.streamMotion?.ends.count == eager.frames.count)
+        #expect(streamed.frames.count == 1)
+        #expect(streamed.frames.first == eager.frames.first)
+        #endif
+        #endif
     }
 }

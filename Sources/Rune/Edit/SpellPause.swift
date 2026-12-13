@@ -55,6 +55,18 @@ public enum SpellPause {
         return nil
     }
 
+    /// Read the paused caret for this field without advancing its timer.
+    public static func waitingFor(_ watch: SpellPauseWatch?, path: String, range: Range<Int>) -> Int? {
+        guard range.isEmpty, let watch, watch.path.utf8.elementsEqual(path.utf8) else { return nil }
+        return waitingCaret(in: watch.state)
+    }
+
+    /// A stable accessibility invalidation stamp. Settled fields have no suppression.
+    public static func stateSig(_ watch: SpellPauseWatch?) -> UInt64 {
+        guard let watch, let caret = waitingCaret(in: watch.state) else { return 0 }
+        return max(1, InteractionHash.of(watch.path, appendingCaret: caret))
+    }
+
     /// Returns the word byte range around `caret` in `text`, or `nil` when not inside a word.
     public static func wordRange(at caret: Int, in text: String) -> Range<Int>? {
         guard !text.isEmpty else { return nil }
@@ -101,8 +113,8 @@ public struct SpellPauseWatch: Sendable, Equatable {
     public var wakeAt: Double? = nil
 
     public static func == (lhs: SpellPauseWatch, rhs: SpellPauseWatch) -> Bool {
-        lhs.path == rhs.path
-            && lhs.lastText == rhs.lastText
+        lhs.path.utf8.elementsEqual(rhs.path.utf8)
+            && lhs.lastText.utf8.elementsEqual(rhs.lastText.utf8)
             && lhs.selection == rhs.selection
             && lhs.state == rhs.state
             && lhs.wakeAt == rhs.wakeAt
@@ -122,7 +134,7 @@ public struct SpellPauseWatch: Sendable, Equatable {
     }
 
     internal mutating func observe(path: String, text: String, selection range: Range<Int>, now: Double) -> Int? {
-        if self.path != path {
+        if !self.path.utf8.elementsEqual(path.utf8) {
             self = SpellPauseWatch(path: path, text: text)
             selection = range
             return nil

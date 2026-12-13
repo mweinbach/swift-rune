@@ -15,9 +15,13 @@ public struct KnobAction<State> {
     }
 }
 
-private enum PanelTypography {
+enum PanelTypography {
+    static let numberKeys = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
     static let label = TextStyle(size: 12.0, weight: 450.0).lh(16.0)
-    static let value = TextStyle(size: 11.5, weight: 450.0).lh(16.0)
+    static let value = TextStyle(size: 11.5, weight: 450.0).lh(16.0).features("'tnum' 1")
+    static let group = TextStyle(size: 12, weight: 550).lh(16)
+    static let page = TextStyle(size: 13, weight: 600).lh(18)
+    static let sectionCaption = TextStyle(size: 11, weight: 600).lh(14).letterSpacing(0.3)
     static let title = TextStyle(size: 13.0, weight: 600.0).lh(18.0).letterSpacing(-0.13)
     static let chip = TextStyle(size: 12.0, weight: 500.0).lh(16.0)
     static let chipOn = TextStyle(size: 12.0, weight: 600.0).lh(16.0)
@@ -48,14 +52,14 @@ public extension RuneKnobs {
         guard n > 0 else { return .inline }
         let dotW: Float = showSettledDot ? 9 : 0
         let inlineOptions = knob.labels.reduce(Float(0)) { acc, l in
-            acc + PanelTypography.textWidth(l, style: PanelTypography.chipOn) + 2 * optPad
+            acc + PanelTypography.textWidth(l, style: PanelTypography.chip) + 2 * optPad
         }
         let inlineNeed = inlineOptions + optGap * Float(max(0, n - 1)) + 2 * well + dotW
-        let labelNeed = PanelTypography.textWidth(knob.title, style: PanelTypography.label) + 2 * pad + 16
+        let labelNeed = PanelTypography.textWidth(knob.title, style: PanelTypography.label) + (2 * pad - 4) + 16
         if inlineNeed + labelNeed <= cardWidth {
             return .inline
         }
-        let cellW = (knob.labels.map { PanelTypography.textWidth($0, style: PanelTypography.chipOn) }.max() ?? 24)
+        let cellW = (knob.labels.map { PanelTypography.textWidth($0, style: PanelTypography.chip) }.max() ?? 24)
             + 2 * optPad + dotW
         let room = max(40, cardWidth - 2 * (pad - 6))
         let fit = max(1, min(n, Int(floor((room - 2 * well + optGap) / (cellW + optGap)))))
@@ -70,92 +74,129 @@ public extension RuneKnobs {
         style: KnobStyle = .dark(),
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
-        guard knobs.open else {
-            return El<State>(direction: .row).key("knobs-layer")
-        }
+        // Keep the overlay in window space while closed as well. Otherwise
+        // reopening animates it from the host's former in-flow position.
+        var root = El<State>(direction: .row).key("knobs-layer")
+            .absolute(x: 0, y: 0).wFull().hFull().unmirrored().dir(.ltr)
+            .hoverMotionWithin(.instant, .instant)
+        guard knobs.open else { return root }
 
+        let layer = windowLayoutWith("knobs-layer") { Vec2($0[2], $0[3]) }
+        let size = windowLayoutWith("knobs-floating-panel") { Vec2($0[2], $0[3]) }
+        let bounds = layer.flatMap { window in size.map { KnobPanelBounds(layer: window, panel: $0) } }
+        let pin = KnobPanelBounds.clamped(knobs.storedPanelOffset, to: bounds)
+        knobs.panelDrag.syncLayout(pin: pin, bounds: bounds)
         let current = knobs.current(in: groups)
-        let card: El<State> = col()
+        var panel: El<State> = col()
             .key("knobs-floating-panel")
-            .w(300)
-            .bg(style.bg)
-            .border(1, style.border)
-            .rounded(12)
-            .p(10)
-            .gap(8)
+            .pin(top: KnobPanelBounds.margin + pin.y, right: KnobPanelBounds.margin - pin.x)
+            .w(300).pb(10)
+            .liveOffset(knobs.panelDrag.live.binding)
+            .bg(style.bg).border(1, style.border).rounded(12)
             .shadows([Shadow(x: 0, y: 12, blur: 32, spread: 0, color: style.shadow)])
-            .focusable(true)
-            .noFocusRing()
+            .focusable(true).focusOnPress().noFocusRing()
             .onClick { state, tx in
                 tx.instant()
                 state[keyPath: keyPath].kbd = true
             }
-            .onKey { state, ev, tx in
-                if RuneKnobs.key(&state[keyPath: keyPath], event: ev) {
-                    tx.instant()
+            .onKey { state, event, tx in
+                if RuneKnobs.keyGroups(&state[keyPath: keyPath], groups: groups, event: event, tx: &tx) {
                     return true
                 }
-                if state[keyPath: keyPath].panelKey(groups: groups, event: ev) {
-                    tx.instant()
-                    return true
-                }
-                return false
+                let consumed = state[keyPath: keyPath].panelKeyWithFocus(groups: groups, event: event, tx: &tx)
+                if consumed { tx.instant() }
+                return consumed
             }
-            .child(headerBar(knobs: knobs, groups: groups, current: current, style: style, keyPath: keyPath))
-            .child(groupTabs(knobs: knobs, groups: groups, current: current, style: style, keyPath: keyPath))
-
-        var body = card
+        if knobs.picking {
+            panel = panel.onHoverChange { state, inside, tx in
+                if inside && state[keyPath: keyPath].hoverGroup != nil {
+                    state[keyPath: keyPath].hoverGroup = nil
+                    tx.instant()
+                } else {
+                    tx.liveOnly()
+                }
+            }
+        }
+        let header = headerBar(knobs: knobs, groups: groups, current: current, style: style, keyPath: keyPath,
+                               pin: pin, bounds: bounds)
+        var content: El<State> = col().key("knobs-content").wFull().px(10).pt(4).gap(8)
+        let quickTabs = (2...3).contains(groups.count)
+        if groups.count > 1 {
+            content = content.child(groupPicker(knobs: knobs, groups: groups, style: style, steppers: true, keyPath: keyPath))
+            // Preserve Swift's direct tabs for small collections. Larger collections
+            // use the searchable selector without overflowing the panel.
+            if quickTabs {
+                content = content.child(groupTabs(knobs: knobs, groups: groups, current: current, style: style, keyPath: keyPath))
+            }
+        }
         if let group = current {
             let gi = groups.firstIndex(where: { $0.name == group.name }) ?? 0
-            body = body
+            let chrome: Float = 76 + (groups.count > 1 ? 36 : 0) + (quickTabs ? 36 : 0)
+            let bodyHeight = min(520, max(36, (layer?.y ?? (520 + chrome)) - chrome))
+            var body: El<State> = col().key("knobs-body").wFull().maxH(bodyHeight).gap(8).scroll()
                 .child(presetTray(knobs: knobs, group: group, style: style, keyPath: keyPath))
                 .child(knobCard(
-                    knobs: knobs,
-                    group: group,
-                    groupIndex: gi,
-                    knobIndices: Array(0..<group.knobs.count),
-                    markedIndex: knobs.kbd ? knobs.cursor : nil,
-                    cardWidth: 280,
-                    style: style,
-                    keyPath: keyPath
+                    knobs: knobs, group: group, groupIndex: gi,
+                    knobIndices: Array(group.knobs.indices), markedIndex: knobs.kbd ? knobs.cursor : nil,
+                    cardWidth: 280, style: style, keyPath: keyPath
                 ))
-            if let hotName = knobs.hot,
-               let hotKnob = group.knobs.first(where: { $0.name == hotName }),
-               !hotKnob.describe.isEmpty {
-                body = body.child(
-                    text(hotKnob.describe)
-                        .font(PanelTypography.caption)
-                        .color(style.fg3)
-                        .px(4)
-                )
+            if let hotName = knobs.hot, let hot = group.knobs.first(where: { $0.name == hotName }),
+               !hot.describe.isEmpty {
+                body = body.child(text(hot.describe).font(PanelTypography.caption).color(style.fg3).px(4))
             }
+            content = content.child(body)
         } else if knobs.picking {
-            body = body.child(
-                row()
-                    .wFull()
-                    .p(12)
-                    .rounded(8)
-                    .bg(style.inset)
-                    .center()
+            content = content.child(
+                row().key("knobs-hint").wFull().p(12).rounded(8).bg(style.inset).center()
                     .child(text("Click a region in the window to inspect its knobs").font(PanelTypography.label).color(style.fg2))
             )
         }
+        panel = panel.child(col().key("knobs-panel").wFull().child(header).child(content))
+        root = root.child(panel.z(KnobMenuHost.floatingPanelZ))
+        root = appendOverlayChildren(to: root, knobs: knobs, groups: groups, style: style,
+                                     keyPath: keyPath, containerKey: "knobs-layer")
+        return menuOverlays(root, knobs: knobs, groups: groups, style: style, keyPath: keyPath, host: .layer)
+    }
 
-        var root = El<State>(direction: .row)
-            .key("knobs-layer")
-            .absolute(x: 0, y: 0)
-            .wFull()
-            .hFull()
-            .child(body.absolute(x: 16, y: 16))
-        root = appendOverlayChildren(
-            to: root,
-            knobs: knobs,
-            groups: groups,
-            style: style,
-            keyPath: keyPath,
-            containerKey: "knobs-layer"
-        )
-        return root
+    private static func dragHandle<State>(
+        _ knobs: Knobs, pin: Vec2, bounds: KnobPanelBounds?, keyPath: WritableKeyPath<State, Knobs>
+    ) -> El<State> {
+        let controller = knobs.panelDrag
+        let before = knobs.storedPanelOffset
+        let menuOpen = knobs.menuOpen
+        return el().key("knobs-head-drag").role(.presentation).a11yHidden().focusable(false)
+            .pin(top: 0, right: 0, bottom: 0, left: 0)
+            .cursor(knobs.isDraggingPanel ? .grabbing : .grab)
+            .help("Drag to move. Double-click to reset position.")
+            .onDrag { state, drag, tx in
+                let event: KnobPanelDragEvent = switch drag.phase {
+                case .down: .down(clamped: pin, before: before, bounds: bounds, menuOpen: menuOpen)
+                case .move: .move(delta: drag.delta, pin: pin, bounds: bounds)
+                case .up: .up(delta: drag.delta, bounds: bounds, cancelled: drag.isCancelled)
+                }
+                switch controller.step(event) {
+                case .liveOnly: tx.liveOnly()
+                case .promote:
+                    if state[keyPath: keyPath].menuOpen { state[keyPath: keyPath].closeMenu() }
+                    tx.instant()
+                case .commit(let offset):
+                    state[keyPath: keyPath].storedPanelOffset = offset
+                    tx.instant()
+                }
+            }
+            .onDoubleClick { state, tx in
+                let stored: Vec2
+                if case .idle(.some(let value)) = controller.state { stored = value }
+                else { stored = before }
+                guard stored != .zero else { tx.liveOnly(); return }
+                if state[keyPath: keyPath].storedPanelOffset != .zero {
+                    tx.motion(state[keyPath: keyPath].slide())
+                    state[keyPath: keyPath].resetPanelOffset()
+                } else {
+                    controller.reset()
+                    tx.liveOnly()
+                }
+            }
     }
 
     private static func regionAt(_ rects: [(String, [Float])], x: Float, y: Float) -> String? {
@@ -201,6 +242,7 @@ public extension RuneKnobs {
             out = out.child(
                 el()
                     .key("knobs-pick")
+                    .label("Pick a part")
                     .absolute(x: 0, y: 0)
                     .wFull()
                     .hFull()
@@ -305,8 +347,8 @@ public extension RuneKnobs {
             .hFull()
             .minH(0)
             .child(page)
+        var over: El<State> = el().key("knobs-over").absolute(x: 0, y: 0).wFull().hFull()
         if knobs.open {
-            var over: El<State> = el().key("knobs-over").absolute(x: 0, y: 0).wFull().hFull()
             over = appendOverlayChildren(
                 to: over,
                 knobs: knobs,
@@ -315,8 +357,8 @@ public extension RuneKnobs {
                 keyPath: keyPath,
                 containerKey: "knobs-over"
             )
-            pageBox = pageBox.child(over)
         }
+        pageBox = pageBox.child(over)
 
         var sideBox: El<State> = el()
             .key("knobs-side")
@@ -324,6 +366,7 @@ public extension RuneKnobs {
             .hFull()
             .clip(true)
             .clipSoft(0.0)
+            .hoverMotionWithin(.instant, .instant)
             .motion(slide)
 
         if knobs.open {
@@ -346,6 +389,7 @@ public extension RuneKnobs {
                 .w(6)
                 .hFull()
                 .cursor(.resizeColumn)
+                .help("Drag to resize; double-click for the default width")
                 .onDrag { state, drag, tx in
                     tx.instant()
                     switch drag.phase {
@@ -377,13 +421,17 @@ public extension RuneKnobs {
             sideBox = sideBox.child(sidePanel).child(edge)
         }
 
-        return El<State>(direction: .row)
-            .key("knobs-side-shell")
+        let shell = El<State>(direction: .row)
+            .key("knobs-side-shell").traceKey("knobs-frame")
             .wFull()
             .hFull()
             .minH(0)
             .child(pageBox)
             .child(sideBox)
+        guard knobs.open, knobs.menuOpen else { return shell }
+        let visible = seen ?? RuneKnobs.seen(knobs: knobs, groups: groups)
+        let plan = KnobTree.plan(knobs: knobs, groups: groups, seen: visible)
+        return menuOverlays(shell, knobs: knobs, groups: groups, style: style, keyPath: keyPath, host: .side(plan))
     }
 
     /// Inline panel suitable for embedding inside a playground column (`rune_knobs::inline`).
@@ -407,7 +455,7 @@ public extension RuneKnobs {
             root = root.child(headerBar(knobs: knobs, groups: groups, current: current, style: style, keyPath: keyPath))
         }
         if groups.count > 1 {
-            root = root.child(groupTabs(knobs: knobs, groups: groups, current: current, style: style, keyPath: keyPath))
+            root = root.child(groupPicker(knobs: knobs, groups: groups, style: style, steppers: false, keyPath: keyPath))
         }
         if let group = current {
             let gi = groups.firstIndex(where: { $0.name == group.name }) ?? 0
@@ -419,12 +467,13 @@ public extension RuneKnobs {
                     groupIndex: gi,
                     knobIndices: Array(0..<group.knobs.count),
                     markedIndex: knobs.kbd ? knobs.cursor : nil,
-                    cardWidth: 280,
+                    cardWidth: 220,
+                    inline: true,
                     style: style,
                     keyPath: keyPath
                 ))
         }
-        return root
+        return menuOverlays(root, knobs: knobs, groups: groups, style: style, keyPath: keyPath, host: .inline)
     }
 
     /// Action pill bar (`rune_knobs::actions`).
@@ -435,6 +484,7 @@ public extension RuneKnobs {
                 El<State>(direction: .row)
                     .key("knobs-action-\(idx)")
                     .role(.button)
+                    .label(item.label)
                     .px(8)
                     .py(4)
                     .gap(6)
@@ -452,6 +502,26 @@ public extension RuneKnobs {
 
     // MARK: - Side Panel Builder
 
+    private static var sideInset: Float { 12 }
+    private static var sidePad: Float { 10 }
+
+    private static func revealSideRow(_ knobs: Knobs, plan: KnobTreePlan, tx: inout Tx) {
+        guard knobs.open, let row = knobs.treeAt else { return }
+        // A knob's index is local to its group. Include the section in the selector
+        // so scrolling to the second group's first control never finds the first group.
+        let key: String
+        switch row {
+        case .page(let name):
+            guard let i = plan.sections.firstIndex(where: { $0.head == .page(name) }) else { return }
+            key = "knobs-sec-page-\(i)"
+        case .group(let group):
+            key = "knobs-sub-head-\(group)"
+        case .knob(let group, let knob):
+            key = "knobs-sec-\(group)/body/knobs-card/knobs-knob-\(knob)"
+        }
+        tx.scrollIntoViewIn("knobs-scroll", key)
+    }
+
     private static func sidePanelContent<State>(
         knobs: Knobs,
         groups: [KnobGroup],
@@ -465,40 +535,34 @@ public extension RuneKnobs {
 
         let effectiveEditKP = filterEditKeyPath ?? keyPath.appending(path: \.edit)
 
-        var panel: El<State> = col()
-            .key("knobs-side-panel")
+        let panel: El<State> = col()
+            .key("knobs-side-panel").traceKey("knobs-panel")
             .absolute(x: 0, y: 0)
             .w(w)
             .hFull()
             .minH(0)
             .bg(style.bg)
-            .border(1, style.border)
-            .p(10)
-            .gap(8)
             .focusable(true)
+            .noFocusRing()
             .onKey { state, ev, tx in
-                let isToggleShortcut: Bool = {
-                    switch ev.key {
-                    case .command(let ch) where (ch == "k" || ch == "K") && ev.mods.shift:
-                        return true
-                    case .text(let s) where (s == "k" || s == "K") && ev.mods.primaryCommand && ev.mods.shift:
-                        return true
-                    default:
-                        return false
-                    }
-                }()
-                if isToggleShortcut {
-                    state[keyPath: keyPath].toggle()
-                    tx.instant()
+                guard state[keyPath: keyPath].open else { return false }
+                state[keyPath: keyPath].pruneMenu(groups, allowGroups: false, plan: plan)
+                if state[keyPath: keyPath].menuOpen {
+                    return state[keyPath: keyPath].handleMenuKey(groups, event: ev, tx: &tx)
+                }
+                if ev.key != .escape,
+                   RuneKnobs.keyGroups(&state[keyPath: keyPath], groups: groups, event: ev, tx: &tx) {
                     return true
                 }
                 if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl {
                     return false
                 }
-                if state[keyPath: keyPath].filtering {
-                    state[keyPath: keyPath].filtering = false
+                if state[keyPath: keyPath].filtering && tx.focused() != "knobs-filter-input" {
+                    state[keyPath: keyPath].stopFilter()
                 }
                 let wasFiltering = state[keyPath: keyPath].filtering
+                let folded = state[keyPath: keyPath].folded
+                let unfolded = state[keyPath: keyPath].unfolded
                 if KnobTree.handleKey(&state[keyPath: keyPath], groups: groups, seen: seen, event: ev) {
                     if !wasFiltering && state[keyPath: keyPath].filtering {
                         if let customKP = filterEditKeyPath {
@@ -507,9 +571,14 @@ public extension RuneKnobs {
                         }
                         tx.focus("knobs-filter-input")
                         tx.instant()
-                    } else {
+                    } else if !state[keyPath: keyPath].open {
+                        tx.motion(state[keyPath: keyPath].slide())
+                    } else if folded != state[keyPath: keyPath].folded || unfolded != state[keyPath: keyPath].unfolded {
                         tx.motion(state[keyPath: keyPath].foldSpring())
+                    } else {
+                        tx.instant()
                     }
+                    revealSideRow(state[keyPath: keyPath], plan: plan, tx: &tx)
                     return true
                 }
                 return false
@@ -523,64 +592,38 @@ public extension RuneKnobs {
                 }
             }
 
-        panel = panel.child(
-            headerBar(
-                knobs: knobs,
-                groups: groups,
-                current: knobs.current(in: groups),
-                style: style,
-                keyPath: keyPath
-            )
-        )
-
-        panel = panel.child(
-            sideFilterBar(
-                knobs: knobs,
-                groups: groups,
-                plan: plan,
-                style: style,
-                keyPath: keyPath,
-                effectiveEditKP: effectiveEditKP,
-                customEditKP: filterEditKeyPath
-            )
-        )
-
-        if !plan.tabs.isEmpty {
-            panel = panel.child(sideTabsBar(plan: plan, style: style, keyPath: keyPath))
-        }
-
-        var scrollCol: El<State> = col()
-            .key("knobs-scroll")
-            .wFull()
-            .grow(1)
-            .minH(0)
-            .gap(6)
-            .scroll()
-
-        let sectionEls = sideSections(
-            knobs: knobs,
-            groups: groups,
-            plan: plan,
-            cardWidth: max(120, w - 20),
-            style: style,
-            keyPath: keyPath
-        )
-        if sectionEls.isEmpty {
-            scrollCol = scrollCol.child(
-                text("Nothing matches")
-                    .key("knobs-none")
-                    .font(PanelTypography.chip)
-                    .color(style.fg3)
-                    .px(10)
-            )
+        let current = knobs.current(in: groups)
+        var top: El<State> = col()
+            .key("knobs-top").wFull().px(sideInset).pt(sideInset).pb(8).gap(sidePad)
+            .child(headerBar(knobs: knobs, groups: groups, current: current, style: style,
+                             keyPath: keyPath, side: true).pl(sidePad))
+        if let current {
+            top = top.child(presetTray(knobs: knobs, group: current, style: style, keyPath: keyPath))
         } else {
-            for secEl in sectionEls {
-                scrollCol = scrollCol.child(secEl)
-            }
+            top = top.child(text("Click a part of the window to tune it.").key("knobs-hint")
+                .font(PanelTypography.label).color(style.fg3).px(sidePad).h(28))
         }
+        top = top.child(sideFilterBar(knobs: knobs, groups: groups, plan: plan, style: style,
+                                     keyPath: keyPath, effectiveEditKP: effectiveEditKP, customEditKP: filterEditKeyPath))
+        if !plan.tabs.isEmpty && knobs.query.isEmpty {
+            top = top.child(sideTabsBar(plan: plan, style: style, keyPath: keyPath))
+        }
+
+        let sections = sideSections(knobs: knobs, groups: groups, plan: plan,
+                                    cardWidth: max(120, w - 2 * sideInset), style: style, keyPath: keyPath)
+        var list: El<State> = col().key("knobs-sections").wFull().px(sideInset).pb(sideInset)
+        for section in sections { list = list.child(section) }
+        if plan.sections.allSatisfy({ $0.subs.isEmpty }) {
+            list = list.child(text("Nothing matches").key("knobs-none")
+                .font(PanelTypography.group).color(style.fg3).px(sidePad).h(30))
+        }
+        let scroll: El<State> = col().key("knobs-scroll").wFull().grow(1).minH(0)
+            .scroll().scrollEdgeFade(24).child(list)
 
         return panel
-            .child(scrollCol)
+            .child(el().key("knobs-rim").absolute(x: 0, y: 0).w(0.5).hFull().bg(style.border))
+            .child(top)
+            .child(scroll)
             .child(sideAboutFooter(knobs: knobs, groups: groups, style: style))
     }
 
@@ -593,37 +636,43 @@ public extension RuneKnobs {
         effectiveEditKP: WritableKeyPath<State, TextEdit>,
         customEditKP: WritableKeyPath<State, TextEdit>?
     ) -> El<State> {
-        let matchCount = plan.sections.reduce(0) { acc, s in
-            acc + s.subs.reduce(0) { $0 + $1.knobs.count }
+        var countLabel: String {
+            let matchCount = plan.sections.reduce(0) { acc, s in
+                acc + s.subs.reduce(0) { $0 + $1.knobs.count }
+            }
+            return matchCount == 1 ? "1 knob" : "\(matchCount) knobs"
         }
-        let countLabel = matchCount == 1 ? "1 knob" : "\(matchCount) knobs"
 
         if knobs.filtering {
             var r: El<State> = El<State>(direction: .row)
-                .key("knobs-filter-row")
+                .key("knobs-filter-row").traceKey("knobs-filter")
                 .wFull()
                 .h(28)
-                .px(8)
+                .px(sidePad)
                 .gap(8)
-                .rounded(6)
+                .rounded(7)
                 .bg(style.inset)
-                .border(1, style.outline)
-                .center()
+                .centerY()
                 .child(
                     el()
                         .key("knobs-filter-field")
                         .grow(1)
                         .minW(0)
                         .hFull()
-                        .center()
+                        .centerY()
                         .focusReturn("knobs-side-panel")
                         .child(
                             textInput(key: "knobs-filter-input", effectiveEditKP)
-                                .wFull()
+                                .label("Filter knobs")
+                                .grow(1)
+                                .minW(0)
                                 .font(PanelTypography.label)
+                                .singleLine()
                                 .color(style.fg)
+                                .caret(style.fg2, selection: style.fg.alpha(0.22))
                                 .onInputKey { state, ev, tx in
                                     if KnobTree.filterKey(&state[keyPath: keyPath], groups: groups, plan: plan, event: ev) {
+                                        revealSideRow(state[keyPath: keyPath], plan: plan, tx: &tx)
                                         tx.instant()
                                         return true
                                     }
@@ -646,14 +695,14 @@ public extension RuneKnobs {
             return r
         }
         var pill: El<State> = El<State>(direction: .row)
-            .key("knobs-filter-pill")
+            .key("knobs-filter-pill").traceKey("knobs-filter")
             .wFull()
-            .h(26)
-            .px(8)
+            .h(28)
+            .px(sidePad)
             .gap(8)
-            .rounded(6)
+            .rounded(7)
             .bg(style.inset)
-            .center()
+            .centerY()
             .onClick { state, tx in
                 tx.instant()
                 state[keyPath: keyPath].kbd = true
@@ -664,10 +713,11 @@ public extension RuneKnobs {
                 }
                 tx.focus("knobs-filter-input")
             }
-            .child(text(knobs.query.isEmpty ? "Press / to filter" : knobs.query).font(PanelTypography.label).color(knobs.query.isEmpty ? style.fg3 : style.fg))
-            .child(spacer())
+            .child(text(knobs.query.isEmpty ? "Press / to filter" : knobs.query)
+                .font(PanelTypography.label).color(knobs.query.isEmpty ? style.fg3 : style.fg)
+                .truncateFade().shrink(1))
         if !knobs.query.isEmpty {
-            pill = pill.child(text(countLabel).font(PanelTypography.value).color(style.fg3))
+            pill = pill.child(spacer()).child(text(countLabel).font(PanelTypography.value).color(style.fg3))
         }
         return pill
     }
@@ -677,27 +727,23 @@ public extension RuneKnobs {
         style: KnobStyle,
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
-        var tabRow: El<State> = row().key("knobs-side-tabs").wFull().gap(4).p(2).rounded(8).bg(style.inset)
+        var tabRow: El<State> = row().key("knobs-side-tabs").traceKey("knobs-tabs").wFull().flexWrap().gap(14).px(sidePad)
         for (i, (tabName, isOnScreen)) in plan.tabs.enumerated() {
             let selected = plan.tab == tabName
-            tabRow = tabRow.child(
-                El<State>(direction: .row)
-                    .key("knobs-side-tab-\(i)")
-                    .role(.tab)
-                    .grow(1)
-                    .h(24)
-                    .px(8)
-                    .gap(4)
-                    .rounded(6)
-                    .bg(selected ? style.raised : .transparent)
-                    .center()
-                    .onClick { state, tx in
-                        tx.settle()
-                        state[keyPath: keyPath].tab = tabName
-                    }
-                    .child(text(tabName).font(selected ? PanelTypography.chipOn : PanelTypography.chip).color(selected ? style.fg : style.fg2))
-                    .child(isOnScreen ? el().size(4, 4).rounded(2).bg(style.fg3) : el())
-            )
+            let color = selected ? style.fg : (isOnScreen ? style.fg2 : style.fg3)
+            let tab: El<State> = col()
+                .key("knobs-side-tab-\(i)").traceKey("knobs-tab-\(i)").role(.tab).label(tabName).itemSelected(selected)
+                .h(26)
+                .onClick { state, tx in
+                    tx.instant()
+                    state[keyPath: keyPath].tab = tabName
+                    state[keyPath: keyPath].treeAt = nil
+                }
+                .child(spacer())
+                .child(text(tabName).font(PanelTypography.chip).color(color))
+                .child(spacer())
+                .child(el().key("bar").wFull().h(1.5).rounded(1).bg(selected ? style.handle : .transparent))
+            tabRow = tabRow.child(tab)
         }
         return tabRow
     }
@@ -712,52 +758,59 @@ public extension RuneKnobs {
     ) -> [El<State>] {
         var out: [El<State>] = []
         for (si, sec) in plan.sections.enumerated() {
+            // Keep the complete subtree mounted under the clip as it rolls shut.
+            func groupsColumn(_ column: El<State>, sticky: Float) -> El<State> {
+                var box = column
+                for sub in sec.subs {
+                    box = box.child(sideGroupSection(knobs: knobs, groups: groups, sub: sub,
+                        sticky: sticky, cardWidth: cardWidth, style: style, keyPath: keyPath))
+                }
+                return box
+            }
             switch sec.head {
             case .page(let pageName):
-                out.append(
-                    El<State>(direction: .row)
-                        .key("knobs-sec-page-\(si)")
-                        .role(.button)
-                        .wFull()
-                        .px(4)
-                        .py(4)
-                        .gap(6)
-                        .onClick { state, tx in
-                            tx.motion(state[keyPath: keyPath].foldSpring())
-                            state[keyPath: keyPath].setFolded(pageName, sec.open)
-                            state[keyPath: keyPath].treeAt = .page(pageName)
-                            state[keyPath: keyPath].kbd = true
-                        }
-                        .child(text(sec.open ? "▾" : "▸").font(PanelTypography.caption).color(style.fg3))
-                        .child(text(pageName).font(PanelTypography.title).color(style.fg))
-                )
+                let on = knobs.kbd && knobs.treeAt == .page(pageName)
+                let count = sec.subs.reduce(0) { $0 + groups[$1.groupIndex].knobs.count }
+                var header: El<State> = row()
+                    .key("knobs-sec-page-\(si)").role(.button).label(pageName).expanded(sec.open)
+                    .wFull().h(34).px(sidePad).gap(7).centerY()
+                    .rounded(7).bg(on ? style.fillHover : style.bg).stickyTop()
+                    .onClick { state, tx in
+                        tx.motion(state[keyPath: keyPath].foldSpring())
+                        state[keyPath: keyPath].setFolded(pageName, sec.open)
+                        state[keyPath: keyPath].treeAt = .page(pageName)
+                        state[keyPath: keyPath].kbd = true
+                    }
+                    .child(text(pageName).font(PanelTypography.page).color(sec.seen ? style.fg : style.fg2)
+                        .truncateFade().shrink(1))
+                if sec.seen { header = header.child(sideSeenMark(style)) }
+                header = header.child(spacer())
+                    .child(text(String(count)).font(PanelTypography.value).color(sec.open ? style.fg3 : style.fg2))
+                var body: El<State> = col().key("body").wFull().clipSoft(0)
+                if !sec.open { body = body.h(0) }
+                let index = groups.firstIndex { $0.page == pageName } ?? si
+                out.append(col().key("knobs-page-\(index)").wFull()
+                    .child(header).child(groupsColumn(body, sticky: 34)))
             case .caption(let cap):
-                out.append(text(cap.uppercased()).font(PanelTypography.caption).color(style.fg3).px(4))
+                let title: El<State> = row().key("cap").wFull().h(28).px(sidePad).itemsEnd().pb(6)
+                    .child(text(cap.uppercased()).font(PanelTypography.sectionCaption).color(style.fg3))
+                out.append(groupsColumn(col().key("knobs-cap-\(cap)").wFull().child(title), sticky: 0))
             case .bare:
-                break
-            }
-
-            guard sec.open else { continue }
-            for sub in sec.subs {
-                out.append(
-                    sideGroupSection(
-                        knobs: knobs,
-                        groups: groups,
-                        sub: sub,
-                        cardWidth: cardWidth,
-                        style: style,
-                        keyPath: keyPath
-                    )
-                )
+                out.append(groupsColumn(col().key("knobs-bare").wFull(), sticky: 0))
             }
         }
         return out
+    }
+
+    private static func sideSeenMark<State>(_ style: KnobStyle) -> El<State> {
+        el().key("seen").size(5, 5).rounded(2.5).bg(style.fg3)
     }
 
     private static func sideGroupSection<State>(
         knobs: Knobs,
         groups: [KnobGroup],
         sub: KnobTreeSub,
+        sticky: Float,
         cardWidth: Float,
         style: KnobStyle,
         keyPath: WritableKeyPath<State, Knobs>
@@ -770,13 +823,17 @@ public extension RuneKnobs {
         let mark: Int? = if knobs.kbd, case .knob(let atG, let atI) = knobs.treeAt, atG == gi { atI } else { nil }
 
         var header: El<State> = El<State>(direction: .row)
-            .key("knobs-sub-head-\(gi)")
+            .key("knobs-sub-head-\(gi)").traceKey("head")
             .role(.button)
+            .label(titleText).expanded(sub.open)
             .wFull()
-            .h(28)
-            .px(4)
-            .gap(6)
-            .center()
+            .h(30)
+            .pl(sidePad + (sticky > 0 ? 12 : 0)).pr(sidePad)
+            .gap(7)
+            .centerY()
+            .rounded(7)
+            .bg(knobs.kbd && knobs.treeAt == .group(gi) ? style.fillHover : style.bg)
+            .stickyTop(sticky)
             .onHover { state, inside, tx in
                 tx.instant()
                 if inside {
@@ -798,17 +855,17 @@ public extension RuneKnobs {
                 tx.instant()
                 state[keyPath: keyPath].reset(g)
             }
-            .child(text(sub.open ? "▾" : "▸").font(PanelTypography.caption).color(style.fg3))
-            .child(text(titleText).font(PanelTypography.chipOn).color(lit ? style.fg : style.fg2))
-            .child(spacer())
+            .child(text(titleText).font(PanelTypography.group).color(lit ? style.fg : style.fg2)
+                .truncateFade().shrink(1))
+        if sub.seen && !sub.full { header = header.child(sideSeenMark(style)) }
+        header = header.child(spacer())
 
         if hovered {
-            header = header
+            header = header.gap(2).pr(sidePad - 6)
                 .child(
                     iconButton(
                         key: "knobs-sec-\(gi)-random",
-                        svg: KnobIcons.random,
-                        active: true,
+                        label: "Random", svg: KnobIcons.random,
                         style: style
                     ) { state, tx in
                         tx.instant()
@@ -818,8 +875,8 @@ public extension RuneKnobs {
                 .child(
                     iconButton(
                         key: "knobs-sec-\(gi)-reset",
-                        svg: KnobIcons.reset,
-                        active: knobs.canReset(g),
+                        label: "Reset", svg: KnobIcons.reset,
+                        enabled: knobs.canReset(g),
                         style: style
                     ) { state, tx in
                         tx.instant()
@@ -835,9 +892,9 @@ public extension RuneKnobs {
         }
 
         var body: El<State> = col()
-            .key("knobs-sec-\(gi)-body")
+            .key("knobs-sec-\(gi)-body").traceKey("body")
             .wFull()
-            .clip(true)
+            .clipSoft(0)
             .child(
                 knobCard(
                     knobs: knobs,
@@ -848,7 +905,7 @@ public extension RuneKnobs {
                     cardWidth: cardWidth,
                     style: style,
                     keyPath: keyPath
-                )
+                ).mb(sideInset)
             )
         if !sub.open {
             body = body.h(0)
@@ -885,24 +942,24 @@ public extension RuneKnobs {
             .key("knobs-about")
             .wFull()
             .h(64)
-            .px(4)
-            .pt(6)
+            .px(sideInset + sidePad)
+            .pt(8)
             .gap(2)
 
         guard let d = describedKnob(knobs: knobs, groups: groups) else {
             return box.child(
                 text("↑↓ move   ←→ fold, open or change   1–9 pick   / filter")
-                    .font(PanelTypography.caption)
+                    .font(PanelTypography.label).wrap()
                     .color(style.fg3)
             )
         }
 
-        box = box.child(text(d.title).font(PanelTypography.title).color(style.fg2))
+        box = box.child(text(d.title).font(PanelTypography.chipOn).color(style.fg2).truncateFade())
         if !d.describe.isEmpty {
             box = box.child(
                 text(d.describe)
                     .key("knobs-about-line")
-                    .font(PanelTypography.caption)
+                    .font(PanelTypography.label).wrap()
                     .color(style.fg3)
             )
         }
@@ -919,8 +976,9 @@ public extension RuneKnobs {
                 box = box.child(
                     text("\(d.labels[j]): \(hint)")
                         .key("knobs-about-option")
-                        .font(PanelTypography.caption)
+                        .font(PanelTypography.label)
                         .color(style.fg2)
+                        .truncateFade()
                 )
             }
         }
@@ -934,25 +992,27 @@ public extension RuneKnobs {
         groups: [KnobGroup],
         current: KnobGroup?,
         style: KnobStyle,
-        keyPath: WritableKeyPath<State, Knobs>
+        keyPath: WritableKeyPath<State, Knobs>,
+        pin: Vec2? = nil,
+        bounds: KnobPanelBounds? = nil,
+        side: Bool = false
     ) -> El<State> {
         let canUndo = knobs.canUndo
         let canReset = current.map { knobs.canReset($0) } ?? false
-
-        var bar: El<State> = row()
-            .key("knobs-header")
-            .wFull()
-            .h(26)
-            .gap(4)
-            .center()
-            .child(text(current?.name ?? "Knobs").font(PanelTypography.title).color(style.fg))
+        var bar: El<State> = row().key("knobs-header").traceKey("knobs-head").wFull().h(22).gap(2).centerY()
+        if let pin {
+            bar = bar.h(KnobPanelBounds.headerHeight).pt(10).pb(4).pl(12).pr(10).gap(2)
+                .child(dragHandle(knobs, pin: pin, bounds: bounds, keyPath: keyPath))
+        }
+        let title = pin != nil && groups.count != 1 ? "Knobs" : (current?.name ?? (side ? "Pick a part" : "Knobs"))
+        bar = bar.child(text(title).font(PanelTypography.title).color(style.fg).truncateFade().shrink(1).minW(0))
             .child(spacer())
 
-        if groups.count > 1 {
+        if side || groups.count > 1 {
             bar = bar.child(iconButton(
-                key: "knobs-btn-target",
-                svg: KnobIcons.target,
-                active: knobs.picking,
+                key: "knobs-btn-target", traceKey: "knobs-repick",
+                label: "Pick a part", svg: KnobIcons.target,
+                highlighted: knobs.picking,
                 style: style
             ) { state, tx in
                 tx.settle()
@@ -964,10 +1024,23 @@ public extension RuneKnobs {
             })
         }
 
+        if let g = current {
+            bar = bar
+                .child(iconButton(key: "knobs-btn-random", traceKey: "knobs-random", label: "Random", svg: KnobIcons.random, style: style) { state, tx in
+                    tx.instant()
+                    state[keyPath: keyPath].random(g)
+                })
+                .child(iconButton(key: "knobs-btn-reset", traceKey: "knobs-reset", label: "Reset", svg: KnobIcons.reset, enabled: canReset, style: style) { state, tx in
+                    guard state[keyPath: keyPath].canReset(g) else { return }
+                    tx.instant()
+                    state[keyPath: keyPath].reset(g)
+                })
+        }
+
         bar = bar.child(iconButton(
-            key: "knobs-btn-undo",
-            svg: KnobIcons.undo,
-            active: canUndo,
+            key: "knobs-btn-undo", traceKey: "knobs-undo",
+            label: "Undo", svg: KnobIcons.undo,
+            enabled: canUndo,
             style: style
         ) { state, tx in
             guard state[keyPath: keyPath].canUndo else { return }
@@ -975,22 +1048,11 @@ public extension RuneKnobs {
             state[keyPath: keyPath].undo()
         })
 
-        if let g = current {
-            bar = bar
-                .child(iconButton(key: "knobs-btn-random", svg: KnobIcons.random, active: true, style: style) { state, tx in
-                    tx.instant()
-                    state[keyPath: keyPath].random(g)
-                })
-                .child(iconButton(key: "knobs-btn-reset", svg: KnobIcons.reset, active: canReset, style: style) { state, tx in
-                    guard state[keyPath: keyPath].canReset(g) else { return }
-                    tx.instant()
-                    state[keyPath: keyPath].reset(g)
-                })
-                .child(iconButton(key: "knobs-btn-copy", svg: KnobIcons.copy, active: true, style: style) { state, tx in
-                    let snippet = state[keyPath: keyPath].code(g)
-                    tx.copyText(snippet)
-                })
-        }
+        bar = bar.child(iconButton(key: "knobs-btn-copy", traceKey: "knobs-copy", label: "Copy values", svg: KnobIcons.copy, style: style) { state, tx in
+            let k = state[keyPath: keyPath]
+            let selected = k.current(in: groups).map { [$0] } ?? groups
+            tx.copyText(selected.map { k.code($0) }.joined(separator: "\n"))
+        })
 
         if let diskURL = knobs.diskURL {
             bar = bar
@@ -1052,6 +1114,7 @@ public extension RuneKnobs {
                 El<State>(direction: .row)
                     .key("knobs-group-tab-\(i)")
                     .role(.tab)
+                    .label(g.name).itemSelected(selected)
                     .grow(1)
                     .h(24)
                     .px(8)
@@ -1089,6 +1152,7 @@ public extension RuneKnobs {
         var tray: El<State> = row()
             .key("knobs-presets")
             .wFull()
+            .flexWrap()
             .gap(2)
             .p(2)
             .rounded(8)
@@ -1101,8 +1165,9 @@ public extension RuneKnobs {
             var chip: El<State> = row()
                 .key("knobs-preset-\(i)")
                 .role(.button)
+                .label(shown)
                 .grow(1)
-                .minW(48)
+                .minW(52)
                 .h(24)
                 .px(8)
                 .gap(5)
@@ -1114,12 +1179,12 @@ public extension RuneKnobs {
                     tx.settle()
                     state[keyPath: keyPath].apply(group, name: entry.name)
                 }
-                .child(text(shown).font(on ? PanelTypography.chipOn : PanelTypography.chip).color(on ? style.fg : style.fg2))
+                .child(text(shown).font(PanelTypography.chip).color(on ? style.fg : style.fg2))
             if drifted {
                 chip = chip.child(el().key("drift").size(4, 4).rounded(2).bg(style.fg3))
             }
             if entry.saved {
-                chip = chip.onSecondaryClick { state, _, tx in
+                chip = chip.help("Right-click to delete").onSecondaryClick { state, _, tx in
                     tx.settle()
                     state[keyPath: keyPath].deletePreset(group, name: entry.name)
                 }
@@ -1131,6 +1196,7 @@ public extension RuneKnobs {
             El<State>(direction: .row)
                 .key("knobs-save")
                 .role(.button)
+                .label("Save preset").help("Save preset")
                 .w(28)
                 .h(24)
                 .center()
@@ -1140,7 +1206,7 @@ public extension RuneKnobs {
                     tx.settle()
                     state[keyPath: keyPath].savePreset(group)
                 }
-                .child(text("+").font(PanelTypography.chipOn).color(style.fg2))
+                .child(text("+").font(PanelTypography.title).color(style.fg3))
         )
         return tray
     }
@@ -1152,6 +1218,7 @@ public extension RuneKnobs {
         knobIndices: [Int],
         markedIndex: Int?,
         cardWidth: Float = 280,
+        inline: Bool = false,
         style: KnobStyle,
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
@@ -1169,7 +1236,7 @@ public extension RuneKnobs {
             case .bool:
                 boolRow(knobs: knobs, group: group, groupIndex: groupIndex, index: idx, knob: d, style: style, keyPath: keyPath)
             case .select:
-                choiceRow(knobs: knobs, group: group, groupIndex: groupIndex, index: idx, knob: d, cardWidth: measuredCardW, style: style, keyPath: keyPath)
+                choiceRow(knobs: knobs, group: group, groupIndex: groupIndex, index: idx, knob: d, cardWidth: measuredCardW, inline: inline, style: style, keyPath: keyPath)
             case .color:
                 colorRow(knobs: knobs, group: group, groupIndex: groupIndex, index: idx, knob: d, style: style, keyPath: keyPath)
             case .text:
@@ -1186,9 +1253,10 @@ public extension RuneKnobs {
                 r = r.bg(style.fillHover)
             }
             if n > 0 {
-                r = r.child(el().key("rule-\(n)").absolute(x: 0, y: 0).wFull().h(0.5).bg(style.rule))
+                r = r.child(el().key("rule-\(n)").traceKey("rule").absolute(x: 0, y: 0).wFull().h(0.5).bg(style.rule))
             }
-            card = card.child(r)
+            // One control, with its Swift name and the portable per-group index.
+            card = card.child(r.traceKey("knobs-knob-\(idx)"))
         }
         return card
     }
@@ -1219,9 +1287,15 @@ public extension RuneKnobs {
         let trackFill = isDragging ? style.sliderActive : (isHot ? style.sliderHover : style.slider)
         let formatted = knob.kind == .int ? "\(Int(val.rounded()))" : trimFloat(val)
 
-        return el()
+        var slider: El<State> = el()
             .key("knob-\(knob.name)")
             .role(.slider)
+            .label(knob.title).a11yValue(formatted)
+        if knob.min.isFinite, knob.max.isFinite, knob.min <= knob.max, val.isFinite {
+            slider = slider.rangeValue(val, min: knob.min, max: knob.max)
+            if knob.step.isFinite, knob.step > 0 { slider = slider.rangeStep(knob.step) }
+        }
+        return slider
             .wFull()
             .h(32)
             .bg(isHot || isDragging ? style.fillHover : .transparent)
@@ -1285,7 +1359,7 @@ public extension RuneKnobs {
                     .px(10)
                     .gap(8)
                     .center()
-                    .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
+                    .child(text(knob.title).font(PanelTypography.label).color(style.fg2).truncateFade().shrink(1))
                     .child(spacer())
                     .child(text(formatted).font(PanelTypography.value).color(isHot || isDragging || changed ? style.fg : style.fg2))
             )
@@ -1308,8 +1382,9 @@ public extension RuneKnobs {
     ) -> El<State> {
         let on = optIdx == selectedIdx
         var opt: El<State> = El<State>(direction: .row)
-            .key("knob-\(knob.name)-opt-\(optIdx)")
+            .key("knob-\(knob.name)-opt-\(optIdx)").traceKey("opt-\(optIdx)")
             .role(.button)
+            .label(optLabel).itemSelected(on)
             .h(22)
             .px(7)
             .gap(5)
@@ -1331,13 +1406,14 @@ public extension RuneKnobs {
                 state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
                 state[keyPath: keyPath].change(knob, Float(optIdx))
             }
-            .child(text(optLabel).font(on ? PanelTypography.chipOn : PanelTypography.chip).color(on ? style.fg : style.fg2))
+            .child(text(optLabel).font(PanelTypography.chip).color(on ? style.fg : style.fg2)
+                .truncateFade().shrink(1))
         if settledIdx == optIdx {
             opt = opt.child(el().key("current").size(4, 4).rounded(2).bg(style.fg3))
         }
-        if keyed && optIdx < 9 {
+        if keyed && PanelTypography.numberKeys.indices.contains(optIdx) {
             opt = opt.child(
-                text("\(optIdx + 1)")
+                text(PanelTypography.numberKeys[optIdx])
                     .key("digit")
                     .font(PanelTypography.digit)
                     .color(style.fg3)
@@ -1357,12 +1433,18 @@ public extension RuneKnobs {
         index: Int,
         knob: Knob,
         cardWidth: Float,
+        inline: Bool,
         style: KnobStyle,
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
         let selectedIdx = Int(knobs.get(knob).rounded())
         let settledIdx = knobs.settled?[knob.name].map { Int(knob.clamp($0).rounded()) }
         let shape = RuneKnobs.choiceShape(knob, cardWidth: cardWidth, showSettledDot: settledIdx != nil)
+        let menuOpen = knobs.choiceOpen(group: group.name, knob: knob.name)
+        let trigger = choiceTrigger(knobs: knobs, group: group, groupIndex: groupIndex, index: index, knob: knob,
+                                    cardWidth: cardWidth, selected: selectedIdx, settled: settledIdx, style: style,
+                                    keyPath: keyPath)
+        let dropdown = (shape != .inline || knob.labels.count > 4) && !inline
         let keyed: Bool = if case .knob(let atG, let atI) = knobs.treeAt, atG == groupIndex, atI == index { true } else { false }
 
         func buildGrid(cols: Int) -> El<State> {
@@ -1394,133 +1476,149 @@ public extension RuneKnobs {
             return grid
         }
 
-        let inner: El<State> = switch shape {
-        case .inline:
-            {
-                var seg: El<State> = row().key("seg").h(26).p(2).gap(2).rounded(7).bg(style.inset)
-                for (optIdx, optLabel) in knob.labels.enumerated() {
-                    seg = seg.child(
-                        choiceOptionCell(
-                            knobs: knobs, group: group, groupIndex: groupIndex, index: index,
-                            knob: knob, optIdx: optIdx, optLabel: optLabel, cellWidth: nil,
-                            keyed: keyed, settledIdx: settledIdx, selectedIdx: selectedIdx,
-                            style: style, keyPath: keyPath
+        let inner: El<State>
+        if dropdown {
+            inner = row().key("knob-\(knob.name)").wFull().h(36).pl(10).pr(6).gap(8).centerY()
+                .child(text(knob.title).font(PanelTypography.label).color(style.fg2).truncateFade().shrink(1).minW(0))
+                .child(spacer()).child(trigger)
+        } else {
+            inner = switch shape {
+            case .inline:
+                {
+                    let anchor = menuOpen ? choiceAnchor(groupIndex, index) : "seg"
+                    var seg: El<State> = row().key(anchor).h(26).p(2).gap(2).rounded(7).bg(style.inset)
+                    for (optIdx, optLabel) in knob.labels.enumerated() {
+                        seg = seg.child(
+                            choiceOptionCell(
+                                knobs: knobs, group: group, groupIndex: groupIndex, index: index,
+                                knob: knob, optIdx: optIdx, optLabel: optLabel, cellWidth: nil,
+                                keyed: keyed, settledIdx: settledIdx, selectedIdx: selectedIdx,
+                                style: style, keyPath: keyPath
+                            )
                         )
-                    )
-                }
-                return El<State>(direction: .row)
+                    }
+                    return El<State>(direction: .row)
+                        .key("knob-\(knob.name)")
+                        .wFull()
+                        .h(36)
+                        .pl(10)
+                        .pr(6)
+                        .gap(8)
+                        .centerY()
+                        .child(text(knob.title).font(PanelTypography.label).color(style.fg2)
+                            .truncateFade().shrink(1).minW(0))
+                        .child(spacer())
+                        .child(seg)
+                }()
+            case .grid(let cols):
+                col()
                     .key("knob-\(knob.name)")
                     .wFull()
-                    .h(36)
-                    .pl(10)
-                    .pr(6)
-                    .gap(8)
-                    .center()
-                    .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
-                    .child(spacer())
-                    .child(seg)
-            }()
-        case .grid(let cols):
-            col()
-                .key("knob-\(knob.name)")
-                .wFull()
-                .px(4)
-                .pb(6)
-                .child(
-                    El<State>(direction: .row)
+                    .px(4)
+                    .pb(6)
+                    .child(
+                        El<State>(direction: .row)
+                            .key("head")
+                            .wFull()
+                            .h(30)
+                            .px(6)
+                            .center()
+                            .child(text(knob.title).font(PanelTypography.label).color(style.fg2).truncateFade().shrink(1).minW(0))
+                            .child(spacer()).child(trigger)
+                    )
+                    .child(buildGrid(cols: cols))
+            case .long(let cols):
+                {
+                    let open = knobs.expanded == knob.name
+                    let n = max(1, knob.labels.count)
+                    let curLabel = knob.labels.indices.contains(selectedIdx) ? knob.labels[selectedIdx] : ""
+                    let stepper: El<State> = row()
+                        .key("stepper")
+                        .h(26)
+                        .p(2)
+                        .gap(2)
+                        .center()
+                        .rounded(7)
+                        .bg(style.inset)
+                        .child(
+                            El<State>(direction: .row)
+                                .key("prev")
+                                .role(.button)
+                                .label("Previous \(knob.title)")
+                                .size(22, 22)
+                                .center()
+                                .rounded(5)
+                                .hover(style.fillHover)
+                                .onClick { state, tx in
+                                    tx.instant()
+                                    state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+                                    let cur = Int(state[keyPath: keyPath].get(knob).rounded())
+                                    let next = ((cur - 1) % n + n) % n
+                                    state[keyPath: keyPath].change(knob, Float(next))
+                                }
+                                .child(text("‹").font(PanelTypography.chip).color(style.fg2))
+                        )
+                        .child(
+                            El<State>(direction: .row)
+                                .key(choiceAnchor(groupIndex, index))
+                                .role(.button)
+                                .label("\(knob.title): \(curLabel)").expanded(open)
+                                .h(22)
+                                .px(8)
+                                .gap(6)
+                                .center()
+                                .rounded(5)
+                                .bg(menuOpen || open ? style.raised : .transparent)
+                                .hover(style.fillHover)
+                                .onClick { state, tx in
+                                    tx.instant()
+                                    state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+                                    state[keyPath: keyPath].toggleChoice(group: group.name, knob: knob)
+                                }
+                                .child(text(curLabel).font(PanelTypography.chip).color(style.fg))
+                                .child(text("\(selectedIdx + 1)/\(n)").font(PanelTypography.value).color(style.fg3))
+                        )
+                        .child(
+                            El<State>(direction: .row)
+                                .key("next")
+                                .role(.button)
+                                .label("Next \(knob.title)")
+                                .size(22, 22)
+                                .center()
+                                .rounded(5)
+                                .hover(style.fillHover)
+                                .onClick { state, tx in
+                                    tx.instant()
+                                    state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+                                    let cur = Int(state[keyPath: keyPath].get(knob).rounded())
+                                    let next = (cur + 1) % n
+                                    state[keyPath: keyPath].change(knob, Float(next))
+                                }
+                                .child(text("›").font(PanelTypography.chip).color(style.fg2))
+                        )
+                    let head: El<State> = El<State>(direction: .row)
                         .key("head")
                         .wFull()
-                        .h(28)
-                        .px(6)
+                        .h(36)
+                        .pl(6)
+                        .gap(8)
                         .center()
                         .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
                         .child(spacer())
-                )
-                .child(buildGrid(cols: cols))
-        case .long(let cols):
-            {
-                let open = knobs.expanded == knob.name
-                let n = max(1, knob.labels.count)
-                let curLabel = knob.labels.indices.contains(selectedIdx) ? knob.labels[selectedIdx] : ""
-                let stepper: El<State> = row()
-                    .key("stepper")
-                    .h(26)
-                    .p(2)
-                    .gap(2)
-                    .center()
-                    .rounded(7)
-                    .bg(style.inset)
-                    .child(
-                        El<State>(direction: .row)
-                            .key("prev")
-                            .role(.button)
-                            .size(22, 22)
-                            .center()
-                            .rounded(5)
-                            .hover(style.fillHover)
-                            .onClick { state, tx in
-                                tx.instant()
-                                state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
-                                let cur = Int(state[keyPath: keyPath].get(knob).rounded())
-                                let next = ((cur - 1) % n + n) % n
-                                state[keyPath: keyPath].change(knob, Float(next))
-                            }
-                            .child(text("‹").font(PanelTypography.chip).color(style.fg2))
-                    )
-                    .child(
-                        El<State>(direction: .row)
-                            .key("current")
-                            .role(.button)
-                            .h(22)
-                            .px(8)
-                            .gap(6)
-                            .center()
-                            .rounded(5)
-                            .bg(open ? style.raised : .transparent)
-                            .hover(style.fillHover)
-                            .onClick { state, tx in
-                                tx.instant()
-                                state[keyPath: keyPath].expanded = (state[keyPath: keyPath].expanded == knob.name) ? nil : knob.name
-                            }
-                            .child(text(curLabel).font(PanelTypography.chip).color(style.fg))
-                            .child(text("\(selectedIdx + 1)/\(n)").font(PanelTypography.value).color(style.fg3))
-                    )
-                    .child(
-                        El<State>(direction: .row)
-                            .key("next")
-                            .role(.button)
-                            .size(22, 22)
-                            .center()
-                            .rounded(5)
-                            .hover(style.fillHover)
-                            .onClick { state, tx in
-                                tx.instant()
-                                state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
-                                let cur = Int(state[keyPath: keyPath].get(knob).rounded())
-                                let next = (cur + 1) % n
-                                state[keyPath: keyPath].change(knob, Float(next))
-                            }
-                            .child(text("›").font(PanelTypography.chip).color(style.fg2))
-                    )
-                let head: El<State> = El<State>(direction: .row)
-                    .key("head")
-                    .wFull()
-                    .h(36)
-                    .pl(6)
-                    .gap(8)
-                    .center()
-                    .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
-                    .child(spacer())
-                    .child(stepper)
-                var box: El<State> = col().key("knob-\(knob.name)").wFull().px(4).child(head)
-                if open {
-                    box = box.pb(6).child(buildGrid(cols: cols))
-                }
-                return box
-            }()
+                        .child(stepper)
+                    var box: El<State> = col().key("knob-\(knob.name)").wFull().px(4).child(head)
+                    if open {
+                        box = box.pb(6).child(buildGrid(cols: cols))
+                    }
+                    return box
+                }()
+            }
         }
-
         return inner
+            .onClick { state, tx in
+                tx.instant()
+                state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+            }
             .onHover { state, inside, tx in
                 tx.instant()
                 if inside {
@@ -1553,6 +1651,7 @@ public extension RuneKnobs {
         return El<State>(direction: .row)
             .key("knob-\(knob.name)")
             .role(.checkbox)
+            .label(knob.title).checked(on)
             .wFull()
             .h(32)
             .px(10)
@@ -1607,6 +1706,7 @@ public extension RuneKnobs {
 
         let header = El<State>(direction: .row)
             .key("knob-\(knob.name)")
+            .role(.button).label(knob.title).a11yValue(c.hexString()).expanded(isOpen)
             .wFull()
             .h(32)
             .px(10)
@@ -1644,6 +1744,7 @@ public extension RuneKnobs {
             swatchBar = swatchBar.child(
                 el()
                     .key("knob-\(knob.name)-preset-\(pi)")
+                    .role(.button).label("\(knob.title) \(preset.hexString())")
                     .size(16, 16)
                     .rounded(3)
                     .bg(preset)
@@ -1651,6 +1752,7 @@ public extension RuneKnobs {
                     .onClick { state, tx in
                         tx.instant()
                         state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+                        state[keyPath: keyPath].checkpoint()
                         state[keyPath: keyPath].setColor(knob, preset)
                     }
             )
@@ -1669,6 +1771,8 @@ public extension RuneKnobs {
                 .child(
                     row()
                         .key("knob-\(knob.name)-track-\(chLabel)")
+                        .role(.slider).label("\(knob.title) \(chLabel)")
+                        .rangeValue(pct, min: 0, max: 1)
                         .w(trackW)
                         .h(8)
                         .rounded(4)
@@ -1727,7 +1831,8 @@ public extension RuneKnobs {
         let knobName = knob.name
         let editAccess = EditAccessor<State>(
             get: { state in
-                if let existing = state[keyPath: keyPath].textEdits[knobName] {
+                if let existing = state[keyPath: keyPath].textEdits[knobName],
+                   existing.text == state[keyPath: keyPath].getText(knob) {
                     return existing
                 }
                 return TextEdit(state[keyPath: keyPath].getText(knob))
@@ -1759,6 +1864,7 @@ public extension RuneKnobs {
             .child(spacer())
             .child(
                 textInput(key: "knob-\(knob.name)-input", editAccess)
+                    .label(knob.title)
                     .w(120)
                     .h(24)
                     .px(6)
@@ -1790,6 +1896,7 @@ public extension RuneKnobs {
 
         let dragPad: El<State> = el()
             .key("knob-\(knob.name)-pad")
+            .label(knob.title).a11yValue("(\(trimFloat(v.x)), \(trimFloat(v.y)))")
             .size(padSize, padSize)
             .rounded(6)
             .bg(style.inset)
@@ -1861,6 +1968,7 @@ public extension RuneKnobs {
             presetRow = presetRow.child(
                 row()
                     .key("knob-\(knob.name)-sp-\(label)")
+                    .role(.button).label("\(knob.title) \(label)")
                     .px(6)
                     .py(2)
                     .rounded(4)
@@ -1869,6 +1977,7 @@ public extension RuneKnobs {
                     .onClick { state, tx in
                         tx.instant()
                         state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+                        state[keyPath: keyPath].checkpoint()
                         state[keyPath: keyPath].setSpring(knob, Spring(duration: d, bounce: b))
                     }
                     .child(text(label).font(PanelTypography.value).color(style.fg2))
@@ -1908,6 +2017,8 @@ public extension RuneKnobs {
                     .child(
                         row()
                             .key("knob-\(knob.name)-dur")
+                            .role(.slider).label("\(knob.title) duration")
+                            .rangeValue(s.duration, min: 0.05, max: 1.5)
                             .w(trackW)
                             .h(8)
                             .rounded(4)
@@ -1930,6 +2041,8 @@ public extension RuneKnobs {
                     .child(
                         row()
                             .key("knob-\(knob.name)-bnc")
+                            .role(.slider).label("\(knob.title) bounce")
+                            .rangeValue(s.bounce, min: -0.5, max: 0.9)
                             .w(trackW)
                             .h(8)
                             .rounded(4)
@@ -1948,20 +2061,30 @@ public extension RuneKnobs {
 
     private static func iconButton<State>(
         key: String,
+        traceKey: String? = nil,
+        label: String,
         svg: SVGIcon,
-        active: Bool,
+        enabled: Bool = true,
+        highlighted: Bool = false,
         style: KnobStyle,
         action: @escaping (inout State, inout Tx) -> Void
     ) -> El<State> {
-        row()
+        let active = enabled && highlighted
+        var tool: El<State> = row()
             .key(key)
             .role(.button)
-            .size(24, 24)
+            .label(label)
+            .help(label)
+            .ariaDisabled(!enabled)
+            .hit()
+            .size(22, 22)
             .rounded(6)
             .center()
+            .opacity(enabled ? 1 : 0.3)
             .bg(active ? style.fill : .transparent)
-            .hover(style.fillHover)
-            .onClick(action)
-            .child(icon(svg, size: 13).color(active ? style.fg : style.fg3))
+            .child(icon(svg, size: 14).color(active ? style.fg : style.fg2))
+        if let traceKey { tool = tool.traceKey(traceKey) }
+        // Consume hits on disabled tools so presses never reach the drag handle.
+        return enabled ? tool.hover(style.fillHover).onClick(action) : tool
     }
 }

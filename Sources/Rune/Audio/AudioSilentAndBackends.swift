@@ -18,12 +18,15 @@ public func defaultAudioMonotonicNow() -> Double {
 /// Sink-level write/poll failure returned by a `AudioSinkDevice` (`rune_media::audio::SinkError`).
 internal enum AudioSinkError: Error, Sendable, Equatable {
     case underrun
+    case rebind(String)
     case lost(String)
 }
 
 /// Platform or virtual audio output sink driven exclusively by the worker thread (`rune_media::audio::SinkDevice`).
 internal protocol AudioSinkDevice: AnyObject, Sendable {
     var backend: AudioBackend { get }
+    var deviceFormat: (sampleRate: UInt32, channels: UInt16)? { get }
+    func availableFrames() -> Result<Int?, AudioSinkError>
     func write(_ pcm: UnsafeBufferPointer<UInt8>) -> Result<Int, AudioSinkError>
     func latencyFrames() -> Result<UInt64, AudioSinkError>
     func flush() -> Result<Void, AudioSinkError>
@@ -31,6 +34,8 @@ internal protocol AudioSinkDevice: AnyObject, Sendable {
 }
 
 extension AudioSinkDevice {
+    var deviceFormat: (sampleRate: UInt32, channels: UInt16)? { nil }
+    func availableFrames() -> Result<Int?, AudioSinkError> { .success(nil) }
     var paceSeconds: Double { 0.0 }
 }
 
@@ -38,22 +43,22 @@ extension AudioSinkDevice {
 ///
 /// Models a ~60 ms virtual hardware FIFO draining at `sampleRate` Hz against an injected clock.
 internal final class SilentAudioDevice: AudioSinkDevice, @unchecked Sendable {
-    private static let virtualBufferMs: UInt64 = 60
 
     private let sampleRate: UInt32
     private let frameBytes: Int
     private let maxBufferedFrames: UInt64
+    private let paceDelay: Double
     private let clock: AudioClock
+    private var fractionalNanos: UInt64 = 0
     private var bufferedFrames: UInt64 = 0
     private var lastUpdateAt: Double?
 
     init(spec: ValidatedAudioSpec, clock: @escaping AudioClock = defaultAudioMonotonicNow) {
         self.sampleRate = spec.sampleRate
         self.frameBytes = spec.frameBytes
-        self.maxBufferedFrames = max(
-            UInt64(spec.quantumFrames),
-            (UInt64(spec.sampleRate) * Self.virtualBufferMs) / 1000
-        )
+        let bufferMS = UInt64((spec.targetLatencySeconds ?? 0.040) * 1000)
+        self.maxBufferedFrames = max(64, UInt64(spec.sampleRate) * bufferMS / 1000)
+        self.paceDelay = Double(min(10, max(1, bufferMS / 2))) / 1000
         self.clock = clock
     }
 
@@ -61,15 +66,23 @@ internal final class SilentAudioDevice: AudioSinkDevice, @unchecked Sendable {
 
     private func advanceClock() {
         let now = clock()
+        guard now.isFinite else { return }
         defer { lastUpdateAt = now }
-        guard let prev = lastUpdateAt, bufferedFrames > 0 else { return }
-        let dt = max(0.0, now - prev)
-        let played = AudioMachine.secondsToFrames(dt, sampleRate: sampleRate)
-        if played >= bufferedFrames {
-            bufferedFrames = 0
-        } else {
-            bufferedFrames -= played
+        guard let previous = lastUpdateAt, bufferedFrames > 0 else {
+            fractionalNanos = 0
+            return
         }
+        // Preserve sub-frame time across closely spaced write, latency and availability queries.
+        // A second is longer than any configured virtual buffer, even at the minimum sample rate.
+        let nanoseconds = UInt64((min(1, max(0, now - previous)) * 1_000_000_000).rounded())
+        let total = nanoseconds * UInt64(sampleRate) + fractionalNanos
+        bufferedFrames -= min(bufferedFrames, total / 1_000_000_000)
+        fractionalNanos = bufferedFrames > 0 ? total % 1_000_000_000 : 0
+    }
+
+    func availableFrames() -> Result<Int?, AudioSinkError> {
+        advanceClock()
+        return .success(Int(clamping: maxBufferedFrames - min(bufferedFrames, maxBufferedFrames)))
     }
 
     func write(_ pcm: UnsafeBufferPointer<UInt8>) -> Result<Int, AudioSinkError> {
@@ -92,23 +105,27 @@ internal final class SilentAudioDevice: AudioSinkDevice, @unchecked Sendable {
 
     func flush() -> Result<Void, AudioSinkError> {
         bufferedFrames = 0
-        lastUpdateAt = clock()
+        fractionalNanos = 0
+        lastUpdateAt = nil
         return .success(())
     }
 
     var paceSeconds: Double {
-        if bufferedFrames >= maxBufferedFrames {
-            return 0.005
-        }
-        return 0.0
+        bufferedFrames < maxBufferedFrames ? 0 : paceDelay
     }
 }
 
-/// Platform audio backend opener matching upstream `crates/rune-media/src/audio/{linux,unsupported}.rs`.
+/// Opens and owns hardware on the audio worker, including after a default-device change.
 internal enum AudioPlatformBackend {
     static func open(spec: ValidatedAudioSpec) -> Result<any AudioSinkDevice, AudioOutputError> {
         #if os(Linux)
         return LinuxAudioBackend.open(spec: spec)
+        #elseif os(macOS) && canImport(CoreAudio) && canImport(AudioToolbox)
+        do { return .success(try CoreAudioSink(spec)) }
+        catch { return .failure(error) }
+        #elseif os(Windows) && canImport(CRuneMedia)
+        do { return .success(try WindowsAudioSink(spec)) }
+        catch { return .failure(error) }
         #else
         return .failure(.unsupported)
         #endif
@@ -118,18 +135,21 @@ internal enum AudioPlatformBackend {
 #if os(Linux)
 /// Linux runtime-`dlopen` PulseAudio (`libpulse-simple.so.0`) + ALSA (`libasound.so.2`) backend.
 internal enum LinuxAudioBackend {
-    static func open(spec: ValidatedAudioSpec) -> Result<any AudioSinkDevice, AudioOutputError> {
-        let pulseResult = PulseAudioSink.open(spec: spec)
-        if case .success(let dev) = pulseResult {
-            return .success(dev)
+    static func open(spec: ValidatedAudioSpec, pulse: PulseAudioSink.Api? = nil, alsa: AlsaAudioSink.Api? = nil)
+        -> Result<any AudioSinkDevice, AudioOutputError> {
+        do {
+            return .success(try PulseAudioSink.open(spec: spec, api: pulse).get())
+        } catch let pulseError {
+            do {
+                return .success(try AlsaAudioSink.open(spec: spec, api: alsa).get())
+            } catch {
+                return .failure(.openFailed("PulseAudio: \(pulseError.message); ALSA: \(error.message)"))
+            }
         }
-        let alsaResult = AlsaAudioSink.open(spec: spec)
-        if case .success(let dev) = alsaResult {
-            return .success(dev)
-        }
-        let pulseErr = (try? pulseResult.get()) == nil ? (pulseResult.errorMessage ?? "unavailable") : ""
-        let alsaErr = (try? alsaResult.get()) == nil ? (alsaResult.errorMessage ?? "unavailable") : ""
-        return .failure(.openFailed("PulseAudio: \(pulseErr); ALSA: \(alsaErr)"))
+    }
+
+    struct OpenFailure: Error {
+        let message: String
     }
 
     static func sanitizeCString(_ input: String, fallback: String) -> String {
@@ -137,32 +157,31 @@ internal enum LinuxAudioBackend {
         return cleaned.isEmpty ? fallback.replacingOccurrences(of: "\0", with: "") : cleaned
     }
 
-    static func dlopenLibrary(_ soname: String) -> Result<UnsafeMutableRawPointer, String> {
+    static func requiredSymbol(_ library: UnsafeMutableRawPointer, _ name: String)
+        throws(OpenFailure) -> UnsafeMutableRawPointer {
+        guard let symbol = dlsym(library, name) else {
+            throw OpenFailure(message: "missing required audio symbol \(name)")
+        }
+        return symbol
+    }
+
+    static func dlopenLibrary(_ soname: String) -> Result<UnsafeMutableRawPointer, OpenFailure> {
         if let handle = dlopen(soname, RTLD_LAZY | RTLD_LOCAL) {
             return .success(handle)
         }
         let msg = dlerror().map { String(cString: $0) } ?? "unknown dynamic loader error"
-        return .failure("could not load \(soname): \(msg)")
-    }
-}
-
-private extension Result {
-    var errorMessage: String? {
-        if case .failure(let err) = self {
-            return "\(err)"
-        }
-        return nil
+        return .failure(.init(message: "could not load \(soname): \(msg)"))
     }
 }
 
 internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
-    private struct PaSampleSpec {
+    struct PaSampleSpec {
         var format: Int32
         var rate: UInt32
         var channels: UInt8
     }
 
-    private struct PaBufferAttr {
+    struct PaBufferAttr {
         var maxlength: UInt32
         var tlength: UInt32
         var prebuf: UInt32
@@ -170,24 +189,24 @@ internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
         var fragsize: UInt32
     }
 
-    private typealias PaSimpleNew = @convention(c) (
+    typealias PaSimpleNew = @convention(c) (
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, Int32, UnsafePointer<CChar>?,
-        UnsafePointer<CChar>?, UnsafePointer<PaSampleSpec>?, UnsafeRawPointer?,
-        UnsafePointer<PaBufferAttr>?, UnsafeMutablePointer<Int32>?
+        UnsafePointer<CChar>?, UnsafeRawPointer?, UnsafeRawPointer?,
+        UnsafeRawPointer?, UnsafeMutablePointer<Int32>?
     ) -> UnsafeMutableRawPointer?
-    private typealias PaSimpleWrite = @convention(c) (
+    typealias PaSimpleWrite = @convention(c) (
         UnsafeMutableRawPointer?, UnsafeRawPointer?, Int, UnsafeMutablePointer<Int32>?
     ) -> Int32
-    private typealias PaSimpleGetLatency = @convention(c) (
+    typealias PaSimpleGetLatency = @convention(c) (
         UnsafeMutableRawPointer?, UnsafeMutablePointer<Int32>?
     ) -> UInt64
-    private typealias PaSimpleFlush = @convention(c) (
+    typealias PaSimpleFlush = @convention(c) (
         UnsafeMutableRawPointer?, UnsafeMutablePointer<Int32>?
     ) -> Int32
-    private typealias PaSimpleFree = @convention(c) (UnsafeMutableRawPointer?) -> Void
-    private typealias PaStrerror = @convention(c) (Int32) -> UnsafePointer<CChar>?
+    typealias PaSimpleFree = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    typealias PaStrerror = @convention(c) (Int32) -> UnsafePointer<CChar>?
 
-    private struct Api: @unchecked Sendable {
+    struct Api: @unchecked Sendable {
         let newFn: PaSimpleNew
         let writeFn: PaSimpleWrite
         let getLatencyFn: PaSimpleGetLatency
@@ -196,26 +215,26 @@ internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
         let strerrorFn: PaStrerror?
     }
 
-    private static let loadedApi: Result<Api, String> = {
-        guard case .success(let h) = LinuxAudioBackend.dlopenLibrary("libpulse-simple.so.0") else {
-            return .failure("libpulse-simple.so.0 not available")
+    private static let loadedApi: Result<Api, LinuxAudioBackend.OpenFailure> = {
+        let h: UnsafeMutableRawPointer
+        do throws(LinuxAudioBackend.OpenFailure) {
+            h = try LinuxAudioBackend.dlopenLibrary("libpulse-simple.so.0").get()
+        } catch {
+            return .failure(error)
         }
-        guard let pNew = dlsym(h, "pa_simple_new"),
-              let pWrite = dlsym(h, "pa_simple_write"),
-              let pLat = dlsym(h, "pa_simple_get_latency"),
-              let pFlush = dlsym(h, "pa_simple_flush"),
-              let pFree = dlsym(h, "pa_simple_free") else {
-            return .failure("missing required PulseAudio symbols")
+        do throws(LinuxAudioBackend.OpenFailure) {
+            return .success(Api(
+                newFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "pa_simple_new"), to: PaSimpleNew.self),
+                writeFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "pa_simple_write"), to: PaSimpleWrite.self),
+                getLatencyFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "pa_simple_get_latency"), to: PaSimpleGetLatency.self),
+                flushFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "pa_simple_flush"), to: PaSimpleFlush.self),
+                freeFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "pa_simple_free"), to: PaSimpleFree.self),
+                strerrorFn: dlsym(h, "pa_strerror").map { unsafeBitCast($0, to: PaStrerror.self) }
+            ))
+        } catch {
+            dlclose(h)
+            return .failure(error)
         }
-        let pStr = dlsym(h, "pa_strerror")
-        return .success(Api(
-            newFn: unsafeBitCast(pNew, to: PaSimpleNew.self),
-            writeFn: unsafeBitCast(pWrite, to: PaSimpleWrite.self),
-            getLatencyFn: unsafeBitCast(pLat, to: PaSimpleGetLatency.self),
-            flushFn: unsafeBitCast(pFlush, to: PaSimpleFlush.self),
-            freeFn: unsafeBitCast(pFree, to: PaSimpleFree.self),
-            strerrorFn: pStr.map { unsafeBitCast($0, to: PaStrerror.self) }
-        ))
     }()
 
     private let api: Api
@@ -237,8 +256,23 @@ internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
         }
     }
 
-    static func open(spec: ValidatedAudioSpec) -> Result<PulseAudioSink, String> {
-        switch loadedApi {
+    static func bufferAttributes(sampleRate: UInt32, frameBytes: Int, targetMS: UInt64) -> PaBufferAttr {
+        let rate = UInt128(sampleRate)
+        let frameSize = UInt128(max(1, frameBytes))
+        let limit = UInt128(UInt32.max - 1)
+        let totalFrames = min(limit, max(1, rate * UInt128(max(1, targetMS)) / 1000))
+        let requestFrames = min(totalFrames, max(1, rate * UInt128(min(10, max(1, targetMS / 2))) / 1000))
+        let total = UInt32(min(totalFrames * frameSize, limit))
+        let request = UInt32(min(requestFrames * frameSize, UInt128(total)))
+        return PaBufferAttr(maxlength: .max, tlength: total, prebuf: .max, minreq: request, fragsize: .max)
+    }
+
+    static func frames(microseconds: UInt64, sampleRate: UInt32) -> UInt64 {
+        UInt64(clamping: UInt128(microseconds) * UInt128(sampleRate) / 1_000_000)
+    }
+
+    static func open(spec: ValidatedAudioSpec, api: Api? = nil) -> Result<PulseAudioSink, LinuxAudioBackend.OpenFailure> {
+        switch api.map(Result.success) ?? loadedApi {
         case .failure(let err):
             return .failure(err)
         case .success(let api):
@@ -249,18 +283,8 @@ internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
                 rate: spec.sampleRate,
                 channels: UInt8(spec.channels)
             )
-            let fb = UInt64(max(1, spec.frameBytes))
-            let tlengthFrames = max(UInt64(1), (UInt64(spec.sampleRate) * 60) / 1000)
-            let minreqFrames = min(tlengthFrames, max(UInt64(1), (UInt64(spec.sampleRate) * 10) / 1000))
-            let tlength = UInt32(min(tlengthFrames &* fb, UInt64(UInt32.max - 1)))
-            let minreq = UInt32(min(minreqFrames &* fb, UInt64(tlength)))
-            var attr = PaBufferAttr(
-                maxlength: UInt32.max,
-                tlength: tlength,
-                prebuf: UInt32.max,
-                minreq: minreq,
-                fragsize: UInt32.max
-            )
+            var attr = bufferAttributes(sampleRate: spec.sampleRate, frameBytes: spec.frameBytes,
+                                        targetMS: spec.latencyMS)
             var err: Int32 = 0
             let h = app.withCString { appPtr in
                 stream.withCString { streamPtr in
@@ -268,7 +292,7 @@ internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
                 }
             }
             guard let h else {
-                return .failure(Self.formatError(api, err))
+                return .failure(.init(message: Self.formatError(api, err)))
             }
             return .success(PulseAudioSink(api: api, handle: h, sampleRate: spec.sampleRate, frameBytes: spec.frameBytes))
         }
@@ -301,8 +325,7 @@ internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
         if usec == UInt64.max {
             return .failure(.lost(Self.formatError(api, err)))
         }
-        let frames = UInt64((Double(usec) * Double(sampleRate) / 1_000_000.0).rounded(.towardZero))
-        return .success(frames)
+        return .success(Self.frames(microseconds: usec, sampleRate: sampleRate))
     }
 
     func flush() -> Result<Void, AudioSinkError> {
@@ -317,25 +340,25 @@ internal final class PulseAudioSink: AudioSinkDevice, @unchecked Sendable {
 }
 
 internal final class AlsaAudioSink: AudioSinkDevice, @unchecked Sendable {
-    private typealias SndPcmOpen = @convention(c) (
+    typealias SndPcmOpen = @convention(c) (
         UnsafeMutablePointer<UnsafeMutableRawPointer?>?, UnsafePointer<CChar>?, Int32, Int32
     ) -> Int32
-    private typealias SndPcmClose = @convention(c) (UnsafeMutableRawPointer?) -> Int32
-    private typealias SndPcmSetParams = @convention(c) (
+    typealias SndPcmClose = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+    typealias SndPcmSetParams = @convention(c) (
         UnsafeMutableRawPointer?, Int32, Int32, UInt32, UInt32, Int32, UInt32
     ) -> Int32
-    private typealias SndPcmWritei = @convention(c) (
+    typealias SndPcmWritei = @convention(c) (
         UnsafeMutableRawPointer?, UnsafeRawPointer?, UInt
     ) -> Int
-    private typealias SndPcmDelay = @convention(c) (
+    typealias SndPcmDelay = @convention(c) (
         UnsafeMutableRawPointer?, UnsafeMutablePointer<Int>?
     ) -> Int32
-    private typealias SndPcmDrop = @convention(c) (UnsafeMutableRawPointer?) -> Int32
-    private typealias SndPcmPrepare = @convention(c) (UnsafeMutableRawPointer?) -> Int32
-    private typealias SndPcmRecover = @convention(c) (UnsafeMutableRawPointer?, Int32, Int32) -> Int32
-    private typealias SndStrerror = @convention(c) (Int32) -> UnsafePointer<CChar>?
+    typealias SndPcmDrop = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+    typealias SndPcmPrepare = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+    typealias SndPcmRecover = @convention(c) (UnsafeMutableRawPointer?, Int32, Int32) -> Int32
+    typealias SndStrerror = @convention(c) (Int32) -> UnsafePointer<CChar>?
 
-    private struct Api: @unchecked Sendable {
+    struct Api: @unchecked Sendable {
         let openFn: SndPcmOpen
         let closeFn: SndPcmClose
         let setParamsFn: SndPcmSetParams
@@ -347,32 +370,29 @@ internal final class AlsaAudioSink: AudioSinkDevice, @unchecked Sendable {
         let strerrorFn: SndStrerror?
     }
 
-    private static let loadedApi: Result<Api, String> = {
-        guard case .success(let h) = LinuxAudioBackend.dlopenLibrary("libasound.so.2") else {
-            return .failure("libasound.so.2 not available")
+    private static let loadedApi: Result<Api, LinuxAudioBackend.OpenFailure> = {
+        let h: UnsafeMutableRawPointer
+        do throws(LinuxAudioBackend.OpenFailure) {
+            h = try LinuxAudioBackend.dlopenLibrary("libasound.so.2").get()
+        } catch {
+            return .failure(error)
         }
-        guard let pOpen = dlsym(h, "snd_pcm_open"),
-              let pClose = dlsym(h, "snd_pcm_close"),
-              let pSet = dlsym(h, "snd_pcm_set_params"),
-              let pWrite = dlsym(h, "snd_pcm_writei"),
-              let pDelay = dlsym(h, "snd_pcm_delay"),
-              let pDrop = dlsym(h, "snd_pcm_drop"),
-              let pPrep = dlsym(h, "snd_pcm_prepare"),
-              let pRec = dlsym(h, "snd_pcm_recover") else {
-            return .failure("missing required ALSA symbols")
+        do throws(LinuxAudioBackend.OpenFailure) {
+            return .success(Api(
+                openFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_open"), to: SndPcmOpen.self),
+                closeFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_close"), to: SndPcmClose.self),
+                setParamsFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_set_params"), to: SndPcmSetParams.self),
+                writeiFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_writei"), to: SndPcmWritei.self),
+                delayFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_delay"), to: SndPcmDelay.self),
+                dropFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_drop"), to: SndPcmDrop.self),
+                prepareFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_prepare"), to: SndPcmPrepare.self),
+                recoverFn: unsafeBitCast(try LinuxAudioBackend.requiredSymbol(h, "snd_pcm_recover"), to: SndPcmRecover.self),
+                strerrorFn: dlsym(h, "snd_strerror").map { unsafeBitCast($0, to: SndStrerror.self) }
+            ))
+        } catch {
+            dlclose(h)
+            return .failure(error)
         }
-        let pStr = dlsym(h, "snd_strerror")
-        return .success(Api(
-            openFn: unsafeBitCast(pOpen, to: SndPcmOpen.self),
-            closeFn: unsafeBitCast(pClose, to: SndPcmClose.self),
-            setParamsFn: unsafeBitCast(pSet, to: SndPcmSetParams.self),
-            writeiFn: unsafeBitCast(pWrite, to: SndPcmWritei.self),
-            delayFn: unsafeBitCast(pDelay, to: SndPcmDelay.self),
-            dropFn: unsafeBitCast(pDrop, to: SndPcmDrop.self),
-            prepareFn: unsafeBitCast(pPrep, to: SndPcmPrepare.self),
-            recoverFn: unsafeBitCast(pRec, to: SndPcmRecover.self),
-            strerrorFn: pStr.map { unsafeBitCast($0, to: SndStrerror.self) }
-        ))
     }()
 
     private let api: Api
@@ -393,21 +413,22 @@ internal final class AlsaAudioSink: AudioSinkDevice, @unchecked Sendable {
         }
     }
 
-    static func open(spec: ValidatedAudioSpec) -> Result<AlsaAudioSink, String> {
-        switch loadedApi {
+    static func open(spec: ValidatedAudioSpec, api: Api? = nil) -> Result<AlsaAudioSink, LinuxAudioBackend.OpenFailure> {
+        switch api.map(Result.success) ?? loadedApi {
         case .failure(let err):
             return .failure(err)
         case .success(let api):
             var h: UnsafeMutableRawPointer?
             let rc = "default".withCString { api.openFn(&h, $0, 0, 0) }
             guard rc >= 0, let pcm = h else {
-                return .failure(Self.formatError(api, rc))
+                return .failure(.init(message: Self.formatError(api, rc)))
             }
             let fmt: Int32 = spec.format == .i16 ? 2 : 14
-            let setRc = api.setParamsFn(pcm, fmt, 3, UInt32(spec.channels), spec.sampleRate, 1, 60_000)
+            let setRc = api.setParamsFn(pcm, fmt, 3, UInt32(spec.channels), spec.sampleRate, 1,
+                                        UInt32((spec.targetLatencySeconds ?? 0.060) * 1_000_000))
             if setRc < 0 {
                 _ = api.closeFn(pcm)
-                return .failure(Self.formatError(api, setRc))
+                return .failure(.init(message: Self.formatError(api, setRc)))
             }
             return .success(AlsaAudioSink(api: api, handle: pcm, frameBytes: spec.frameBytes))
         }
@@ -430,7 +451,7 @@ internal final class AlsaAudioSink: AudioSinkDevice, @unchecked Sendable {
         if rc >= 0 {
             return .success(min(rc, frames))
         }
-        let err = Int32(rc)
+        let err = Int32(truncatingIfNeeded: rc)
         if err == -EPIPE {
             let prep = api.prepareFn(h)
             if prep < 0 { return .failure(.lost(Self.formatError(api, prep))) }

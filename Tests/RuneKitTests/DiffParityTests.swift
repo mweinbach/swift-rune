@@ -2082,6 +2082,13 @@ struct DiffParityTests {
         #expect(rt.liveOnlyEvents > initialSkips)
         #expect(rt.liveOnlyWarnings.isEmpty)
 
+        // A live-only probe is eligible only with no other commit pending.
+        // Let the indexed list finish its paced overscan first.
+        for _ in 0..<16 where rt.hasPendingCommit {
+            t += 1.0 / 60.0
+            _ = rt.frame(at: t)
+        }
+        #expect(!rt.hasPendingCommit)
         // Probe catches silent mode mutation under tx.liveOnly() after >= 0.25s
         rt.checkLiveOnly(true)
         rt.state.mutateMode = true
@@ -2127,7 +2134,8 @@ struct DiffParityTests {
             for _ in 0..<5 { t += 1.0 / 120; _ = rt.renderFrame(at: t) }
         }
         func rect(_ key: String) throws -> [Float] {
-            try #require(rt.element(byKey: "wrap-\(key)")).rect
+            let frame = rt.element(byKey: "wrap-\(key)")?.rect
+            return try #require(frame, "Missing wrapped row \(key)")
         }
         settle()
         let unwrapped = try rect("df0.c2")[3]
@@ -2153,16 +2161,24 @@ struct DiffParityTests {
             state.setMode(.split)
         }
         settle()
+        let splitLine = try rect("df0.c2")
+        #expect(splitLine[3] > narrow[3])
+        // A tall wrapped context line can put the following pair outside
+        // DiffView’s 0.6-viewport overscan. Bring that pair into view.
+        rt.update(at: t) { _, tx in
+            tx.scrollToInstant("wrap-body", x: 0, y: splitLine[1] + splitLine[3])
+        }
+        settle()
         let old = try rect("scode-o-2")
         let new = try rect("scode-n-2")
-        #expect(try rect("df0.c2")[3] > narrow[3])
         // Each half grows to (row - 1-point divider) / 2, less the bar, one number column and code insets.
         #expect(try abs(rect("scode-o-2-text")[2] - ((275 - 1) / 2 - 3 - numberW - 36)) < 0.1)
         #expect(old[0] + old[2] <= rt.viewport.x / 2 + 1)
         #expect(new[0] >= rt.viewport.x / 2)
         #expect(new[0] + new[2] <= rt.viewport.x + 1)
 
-        rt.update(at: t) { state, _ in
+        rt.update(at: t) { state, tx in
+            tx.scrollToInstant("wrap-body", x: 0, y: 0)
             state.wrap = false
             state.setMode(.unified)
         }
@@ -2214,13 +2230,14 @@ struct DiffParityTests {
 
         rt.update(at: t) { s, tx in s.diff.scrollToLine(0, at: .init(side: .new, line: 130), keyPrefix: "df", tx: &tx) }
         var mounted: [Int] = []
-        for _ in 0..<5 {
+        for _ in 0..<10 {
             t += 1.0 / 120
             _ = rt.renderFrame(at: t)
             mounted.append(rt.elements().filter { !$0.exiting && $0.key?.hasPrefix("df-df0.") == true }.count)
         }
-        // The 16-row viewport lands immediately and fills one viewport of overscan per frame.
-        #expect(mounted == [32, 48, 64, 80, 80])
+        // Half a viewport on each side of 16 visible rows clears the
+        // DiffView refill threshold of 0.3. The window then stays still.
+        #expect(mounted == Array(repeating: 32, count: 10))
         let target = try #require(rt.element(byKey: "df-df0.c130"))
         let clearance = ceil(sticky.rect[3] / DiffLayout.lineHeight) * DiffLayout.lineHeight
         #expect(target.rect[1] == clearance)
@@ -2545,6 +2562,12 @@ struct DiffParityTests {
         #expect(copy.highlights(file: 0, side: .new, line: 2, using: custom) == colored)
         #expect(st.highlights(file: 0, side: .old, line: 2) == [comment])
         copy.files[0].newPath = "unknown.ext"
+        #expect(copy.files[0].language == "auto")
+        #expect(copy.highlights(file: 0, side: .old, line: 2) == [
+            SyntaxHighlight(range: 4..<7, paint: .kind(.number))
+        ])
+        copy.files[0].newPath = "plain.txt"
+        #expect(copy.files[0].language == nil)
         #expect(copy.highlights(file: 0, side: .old, line: 2).isEmpty)
 
         let insertion = DiffHunk(oldStart: 1, oldCount: 0, newStart: 2, newCount: 1, lines: [

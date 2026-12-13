@@ -174,20 +174,22 @@ public enum OracleGPU: Sendable {
     ) -> UInt32 {
         guard atlasWidth > 0 else { return 0 }
         let copyRows = min(Int(source.height), 32)
-        let copyCols = min(Int(source.width), 32)
+        let stride = Int(source.width)
+        let copyCols = min(stride, 32)
+        guard offsetX >= 0, offsetY >= 0, offsetY <= Int.max / atlasWidth - copyRows else {
+            return UInt32(clamping: atlasBytes.count / atlasWidth)
+        }
         let needBytes = (offsetY + copyRows) * atlasWidth
         if atlasBytes.count < needBytes {
             atlasBytes.append(contentsOf: repeatElement(UInt8(0), count: needBytes - atlasBytes.count))
         }
-        if copyCols > 0 && offsetX + copyCols <= atlasWidth {
+        if copyCols > 0 && offsetX <= atlasWidth - copyCols {
             for y in 0..<copyRows {
                 let dstStart = (offsetY + y) * atlasWidth + offsetX
-                let srcStart = y * Int(source.width)
+                let srcStart = y * stride
                 guard srcStart + copyCols <= source.data.count,
                       dstStart + copyCols <= atlasBytes.count else { continue }
-                for x in 0..<copyCols {
-                    atlasBytes[dstStart + x] = source.data[srcStart + x]
-                }
+                atlasBytes[dstStart..<(dstStart + copyCols)] = source.data[srcStart..<(srcStart + copyCols)]
             }
         }
         return UInt32(atlasBytes.count / atlasWidth)

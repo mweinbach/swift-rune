@@ -149,14 +149,16 @@ struct Sync3355MobileIOSInputPasteboardTests {
 struct Sync3355MobileIOSInputEditActionsTests {
     static let style = TextStyle(size: 14, weight: 400)
 
-    @Test("selector_names_map_only_standard_clipboard_and_select_all_actions")
+    @Test("selector_names_map_clipboard_select_all_and_history_actions")
     func selectorNames() {
         #expect(IOSEditAction.fromSelector("copy:") == .copy)
         #expect(IOSEditAction.fromSelector("cut:") == .cut)
         #expect(IOSEditAction.fromSelector("paste:") == .paste)
         #expect(IOSEditAction.fromSelector("selectAll:") == .selectAll)
-        #expect(IOSEditAction.fromSelector("undo:") == nil)
-        #expect(IOSEditAction.fromSelector("redo:") == nil)
+        #expect(IOSEditAction.fromSelector("undo:") == .undo)
+        #expect(IOSEditAction.fromSelector("redo:") == .redo)
+        #expect(IOSEditAction.fromSelector("undo") == nil)
+        #expect(IOSEditAction.fromSelector("redo::") == nil)
         #expect(IOSEditAction.fromSelector("delete:") == nil)
         #expect(IOSEditAction.fromSelector("") == nil)
         for action in IOSEditAction.allCases {

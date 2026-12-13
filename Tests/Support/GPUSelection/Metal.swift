@@ -10,7 +10,12 @@ import QuartzCore
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 32, height: 32),
                               styleMask: .borderless, backing: .buffered, defer: false)
         let screen = window.screen
-        if CommandLine.arguments.contains("--named"), let candidate = MTLCopyAllDevices().first {
+        if CommandLine.arguments.contains("--no-match") {
+            precondition(ProcessInfo.processInfo.environment["WGPU_ADAPTER_NAME"] == "no-such-rune-gpu")
+            precondition(MetalAdapterPicker.forScreen(screen) == nil)
+            return
+        }
+        if CommandLine.arguments.contains("--named"), let candidate = MTLCopyAllDevices().first(where: { !$0.isHeadless }) {
             setenv("WGPU_ADAPTER_NAME", candidate.name.uppercased(), 1)
         }
         guard let device = MetalAdapterPicker.forScreen(screen), let queue = device.makeCommandQueue() else { fatalError("missing device") }

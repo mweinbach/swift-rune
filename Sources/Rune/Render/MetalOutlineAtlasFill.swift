@@ -5,9 +5,11 @@ import Foundation
 /// Retains the mask placements already filled in one glyph texture. The immutable
 /// plan lets another renderer, a recycled atlas or an abandoned command recover.
 internal final class MetalOutlineAtlasFill {
+    var frameDraws: FrameDrawCounters?
     private final class Page {
         weak var texture: MTLTexture?
         var sourceID: UUID?
+        var sourceGeneration: UInt64 = 0
         var baseGeneration: UInt64 = 0
         var epoch: UInt64 = 0
         var subpixelGeometry: RenderSubpixelGeometry = .none
@@ -15,7 +17,7 @@ internal final class MetalOutlineAtlasFill {
         var encoded: FillCommand?
     }
     /// Keep the completion outcome, without retaining all the resources of an old frame.
-    private final class FillCommand: @unchecked Sendable {
+    final class FillCommand: @unchecked Sendable {
         private weak var command: MTLCommandBuffer?
         private let lock = NSLock()
         private var succeeded = false
@@ -26,6 +28,11 @@ internal final class MetalOutlineAtlasFill {
                 guard let self else { return }
                 lock.withLock { succeeded = buffer.status == .completed }
             }
+        }
+
+        var completed: Bool {
+            if let command { return command.status == .completed }
+            return lock.withLock { succeeded }
         }
 
         func precedes(_ next: MTLCommandBuffer) -> Bool {
@@ -49,11 +56,18 @@ internal final class MetalOutlineAtlasFill {
         let page = pages[index] ?? Page()
         let ordered = page.encoded?.precedes(command) == true
         let resident = ordered && page.texture === target && page.sourceID == plan.curves.storeID
+            && page.sourceGeneration == plan.curves.generation
             && page.epoch == plan.epoch && page.subpixelGeometry == subpixelGeometry
         let prefix = min(page.resident, plan.fills.count)
         let jobs: [RenderInstance]
-        if resident, page.baseGeneration == plan.baseGeneration {
-            guard prefix < plan.fills.count else { return }
+        if resident, page.baseGeneration == plan.baseGeneration || plan.base.sparseMasks != nil {
+            // Packed writes touch only reserved CPU slots and their gutters.
+            // A reset replaces the texture, making resident false.
+            if prefix == plan.fills.count {
+                page.baseGeneration = plan.baseGeneration
+                page.resident = prefix
+                return
+            }
             jobs = plan.fills[prefix...].map(\.instance)
         } else if resident, let baseChange, baseChange.from == page.baseGeneration, baseChange.to == plan.baseGeneration {
             // A CPU bitmap can update a rectangle on the same shelf as GPU-filled text.
@@ -87,6 +101,7 @@ internal final class MetalOutlineAtlasFill {
         pass.colorAttachments[0].loadAction = .load
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { throw MetalRenderer.RendererError.metalUnavailable }
+        frameDraws?.addPass()
         encoder.label = "Rune Windfoil glyph atlas fill"
         encoder.setRenderPipelineState(pipeline)
         var globals = RenderGlobals(viewport: SIMD2(Float(target.width), Float(target.height)))
@@ -102,10 +117,12 @@ internal final class MetalOutlineAtlasFill {
         encoder.setFragmentTexture(standIn, index: 0)
         encoder.setFragmentTexture(standIn, index: 1)
         encoder.setFragmentTexture(curves, index: 2)
+        frameDraws?.addDraws()
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: jobs.count)
         encoder.endEncoding()
         page.texture = target
         page.sourceID = plan.curves.storeID
+        page.sourceGeneration = plan.curves.generation
         page.baseGeneration = plan.baseGeneration
         page.epoch = plan.epoch
         page.subpixelGeometry = subpixelGeometry

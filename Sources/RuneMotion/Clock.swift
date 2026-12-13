@@ -131,15 +131,20 @@ public struct Clock: Sendable {
     @discardableResult
     internal mutating func stepManual() -> Double {
         guard case let .manual(hz) = mode else {
-            preconditionFailure(
-                "Clock.step called on a display clock; use Clock.frame(host:) for display clocks or ManualClock(hz:) for manual stepping"
-            )
+            Self.stepOnDisplayClock()
         }
         frameCount &+= 1
         if !isPaused {
             currentAnimTime += scale / hz
         }
         return currentAnimTime
+    }
+
+    @inline(never)
+    private static func stepOnDisplayClock() -> Never {
+        preconditionFailure(
+            "Clock.step called on a display clock; use Clock.frame(host:) for display clocks or ManualClock(hz:) for manual stepping"
+        )
     }
 
     /// Advances animation time directly by `dt * scale` seconds.

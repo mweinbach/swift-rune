@@ -6,6 +6,46 @@ import RuneRef
 
 @Suite("El & Runtime Parity Closeout Tests")
 struct ElCloseoutParityTests {
+    @Test func staticPillsAreIsolatedOnceAndExplicitDirectionWins() throws {
+        let original: El<Void> = text("AאB!").pill(3..<4).pill(0..<1).pill(1..<3)
+            .isolate(1..<3, .rtl)
+            .textDecoration(.overline(3..<4))
+        let marked = original.applyingIsolates()
+        #expect(original.plainText == "AאB!")
+        #expect(marked.plainText == "\u{2068}A\u{2069}\u{2067}א\u{2069}\u{2068}B\u{2069}!")
+        #expect(marked.pillChips.map(\.range) == [3..<4, 10..<12, 18..<19])
+        #expect(marked.textDecorations.first?.range == 18..<19)
+        let again = marked.applyingIsolates()
+        #expect(again.plainText == marked.plainText)
+        #expect(again.pillChips == marked.pillChips)
+        let reused = marked.setContent("B")
+        #expect(reused.inspectionText == "B")
+        #expect(reused.pillChips.isEmpty)
+        #expect(!reused.needsTextIsolates)
+        let bare: El<Void> = text("X").pills([PillChip(0..<1, isBare: true)])
+        #expect(bare.applyingIsolates().plainText == "X")
+    }
+
+    @Test func mountedPillRetainsItsTextDirectionAcrossMeasurementAndPaint() throws {
+        let rt = Runtime(state: (), viewport: Vec2(320, 160), pixelScale: 2) { _, _ in
+            text("Here אב.").key("caption").pill(5..<9).wFull()
+        }
+        for t in [0.0, 0.1] {
+            _ = rt.renderFrame(at: t)
+            let path = try #require(rt.element(byKey: "caption")?.path)
+            let i = try #require(rt.nodeByPath[path])
+            let node = rt.flatNodes[i]
+            let layout = try #require(rt.nodeTextLayouts[node.nodeId]?.box)
+            #expect(layout.authText == "Here \u{2068}אב\u{2069}.")
+            #expect(node.el.plainText == layout.authText)
+            #expect(rt.element(byKey: "caption")?.text == "Here אב.")
+            let dump = try JSONSerialization.jsonObject(with: rt.headlessTreeJSONData()) as? [String: Any]
+            let rows = try #require(dump?["elements"] as? [[String: Any]])
+            #expect(rows.first?["text"] as? String == layout.authText)
+            #expect(node.el.pillChips.first?.range == 8..<12)
+        }
+    }
+
     private static let red = Color(r: 0.95, g: 0.15, b: 0.15, a: 1.0)
     private static let blue = Color(r: 0.1, g: 0.25, b: 0.95, a: 1.0)
     private static let green = Color(r: 0.1, g: 0.75, b: 0.35, a: 1.0)

@@ -38,16 +38,14 @@ final class FxGLFireSimulation {
     private var grids: [UInt64: Grid] = [:]
     private var programs: [OpaquePointer] = []
 
-    private func makePrograms(using renderer: FxGLRenderer) throws {
+    func makePrograms(using renderer: FxGLRenderer) throws {
         guard programs.isEmpty else { return }
         let vertex = try renderer.shader("quad.vert")
         let source = try renderer.shader("fire-sim.frag")
         do {
             for pass in Pass.allCases {
                 let shader = "#define FS_PASS \(pass.rawValue)\n" + source
-                programs.append(try FxGLRenderer.checkedPointer {
-                    rune_gl_pass_program(renderer.device, vertex, shader, $0, $1)
-                })
+                programs.append(try renderer.compileProgram(vertex: vertex, fragment: shader))
             }
         } catch {
             releasePrograms(using: renderer)
@@ -56,23 +54,19 @@ final class FxGLFireSimulation {
     }
 
     func step(using renderer: FxGLRenderer) throws {
-        let ids = Set((0..<planner.gridCount).map { planner.gridID(at: $0) })
+        let ids = planner.activeGridIDs
         for id in Array(grids.keys) where !ids.contains(id) {
             grids.removeValue(forKey: id)?.close(using: renderer)
         }
         guard planner.pending else { return }
         try makePrograms(using: renderer)
-        for index in 0..<planner.gridCount {
-            guard case let .planned(plan) = planner.phase(at: index) else { continue }
-            let id = planner.gridID(at: index)
+        try planner.recordPlans { id, plan in
             let grid = try grids[id] ?? Grid(size: plan.gridSize, renderer: renderer)
             grids[id] = grid
             do {
                 try encode(plan, grid: grid, using: renderer)
-                planner.complete(plan, at: index)
             } catch {
                 grids.removeValue(forKey: id)?.close(using: renderer)
-                planner.restart(plan, at: index)
                 throw error
             }
         }
@@ -87,7 +81,7 @@ final class FxGLFireSimulation {
                               textures: textures, uniforms: uniform, blend: RuneGLPassReplace)
         }
         for k in 0..<plan.steps {
-            uniform.origin.z = plan.start.t0 + Float(k + 1) * FireSim.dt
+            uniform.origin.z = plan.time(atStep: k)
             uniform.origin.w = plan.start.isReset && k == 0 ? 1 : 0
             let x = grid.state[grid.current], y = grid.state[grid.current ^ 1]
             try pass(.curl, curl, [x.texture])

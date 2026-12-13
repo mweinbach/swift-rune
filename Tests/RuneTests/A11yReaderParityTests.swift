@@ -87,6 +87,12 @@ struct A11yReaderParityTests {
 
         #if os(macOS)
         let action = NSAccessibility.Action(rawValue: "AXScrollToVisible")
+        let scrollArea = AppKitAccessibilityMapper.buildElement(from: tree)
+        let names = scrollArea.accessibilityActionNames()
+        #expect(names.contains(NSAccessibility.Action(rawValue: "AXScrollDownByPage")))
+        #expect(names.contains(NSAccessibility.Action(rawValue: "AXScrollUpByPage")))
+        #expect(!names.contains(NSAccessibility.Action(rawValue: "AXScrollLeftByPage")))
+        #expect(!names.contains(action))
         let runtime = MacOSUnsafeSendableBox(rt)
         let element = AppKitAccessibilityMapper.buildElement(from: row, onAction: { id, action in
             MainActor.assumeIsolated { _ = runtime.value.accessibilityAction(id, action, at: 0.1) }
@@ -170,12 +176,23 @@ struct A11yReaderParityTests {
                                  view: { _, _ in textInput(key: "prompt", \State.edit).w(120) })
         let host = WebAppHost(spec: app)
         var activated: WebFieldMirror?
-        host.onFieldChange = { field, activate in if activate { activated = field } }
+        var activations = 0
+        host.onFieldChange = { field, activate in
+            if activate {
+                activated = field
+                activations += 1
+            }
+        }
         _ = try host.renderFrame(at: 0)
         #expect(host.runtime.accessibilityAction("prompt", .press, at: 0.1))
         _ = host.handleKeyDown(code: "ArrowLeft", key: "ArrowLeft", at: 0.2)
         #expect(activated?.text == "prompt")
         #expect(activated?.wrap == "off")
+        #expect(activations == 1)
+        _ = host.handleKeyDown(code: "ArrowLeft", key: "ArrowLeft", at: 0.3)
+        _ = host.handleKeyDown(code: "ArrowRight", key: "ArrowRight", mods: .none, fromField: true, at: 0.4)
+        #expect(activations == 1)
+        #expect(host.fieldMirror?.key == host.runtime.focusedPath)
     }
 
     #if os(macOS)

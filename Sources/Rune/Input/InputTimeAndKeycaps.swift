@@ -9,16 +9,71 @@ import Carbon
 public enum InputTime {
     private final class State {
         var currentScopeTime: Double?
+        var virtualInput = false
         var lastTimestamp: Double = 0
     }
 
     private static let threadKey = "rune.input.time"
+    /// Runs headless input with a simulation clock. A supplied event time
+    /// still drives drag and wheel movement. `Tx.inputTime()` reports only
+    /// an actual host arrival inside this scope. Script playback enters
+    /// it automatically. Outside it, direct Swift calls retain their
+    /// explicit `at:` timestamps.
+    public static func withVirtualInput<R>(_ enabled: Bool = true, _ body: () throws -> R) rethrows -> R {
+        guard enabled else { return try body() }
+        let local = state
+        let previous = local.virtualInput
+        local.virtualInput = true
+        defer { local.virtualInput = previous }
+        return try body()
+    }
+
+    static var isVirtualInput: Bool { state.virtualInput }
+
     private static var state: State {
         let dictionary = RuneExecutionContext.locals
         if let existing = dictionary[threadKey] as? State { return existing }
         let created = State()
         dictionary[threadKey] = created
         return created
+    }
+
+    /// User action distinct from passive motion, release, IME updates,
+    /// modifier synchronization and synthetic commands.
+    enum PersonInput: String {
+        case key, press, touch, wheel, gesture, drop, touchpad
+
+        func arrived() { LaunchMarks.firstInput(rawValue) }
+    }
+
+    static func isWebDOMInput(_ kind: String) -> Bool {
+        switch kind {
+        case "edit", "preedit", "selection", "ime", "secure", "secure_replace", "autofill",
+             "key", "tab_enter", "paste", "a11y_press", "a11y_link", "a11y_custom", "a11y_value", "leave",
+             "wheel_page", "hover", "pointer_motion", "file_drag_over", "file_drag_leave", "file_drop":
+            true
+        // Names and events specific to Swift's browser adapter.
+        case "secureReplace", "insert", "keyup", "mods", "a11yPress", "a11yLink", "a11yCustom", "a11yValue",
+             "pointerMotion", "text_drag_over", "text_drop", "pointerdown", "pointerup", "pointermove",
+             "pointercancel", "wheel": true
+        default: false
+        }
+    }
+
+    /// Dispatch the browser event under its own arrival stamp. A hold
+    /// timer gets its scope separately, only if the contact still owns it.
+    @discardableResult
+    static func withWebDOMInput<R>(_ kind: String, _ body: () throws -> R) rethrows -> R {
+        guard isWebDOMInput(kind) else { return try body() }
+        let stamp = RuneExecutionContext.hostUptime
+        state.lastTimestamp = stamp
+        switch kind {
+        case "key": PersonInput.key.arrived()
+        case "wheel", "wheel_page": PersonInput.wheel.arrived()
+        case "file_drop", "text_drop": PersonInput.drop.arrived()
+        default: break
+        }
+        return try withArrival(stamp, body)
     }
 
     /// Most recent user input timestamp on this thread (`last_input`).
@@ -28,7 +83,7 @@ public enum InputTime {
 
     /// Time of the input event currently being dispatched (`input::time::current`).
     public static func current() -> Double {
-        arrival() ?? ProcessInfo.processInfo.systemUptime
+        arrival() ?? RuneExecutionContext.hostUptime
     }
 
     /// The arrival time of the input being dispatched now, `nil` outside every `scope`: work no
@@ -60,8 +115,7 @@ public enum InputTime {
     /// The arrival time of a platform event stamped `timestamp` (seconds since boot, as
     /// `NSEvent`/`UIEvent` stamp them), or now when it has none or is stamped after now
     /// (`input::time::arrived` with `native`/`since_boot`).
-    internal static func arrival(ofEventStamped timestamp: Double?) -> Double {
-        let uptime = ProcessInfo.processInfo.systemUptime
+    internal static func arrival(ofEventStamped timestamp: Double?, at uptime: Double = RuneExecutionContext.hostUptime) -> Double {
         guard let timestamp, timestamp.isFinite, uptime - timestamp > 0 else { return uptime }
         return sinceBoot(now: uptime, uptime: uptime, timestamp: timestamp)
     }
@@ -69,8 +123,8 @@ public enum InputTime {
     /// A window took an input event from the platform now: `lastInput` is the moment it was
     /// dispatched, not its arrival stamp, so input dispatched after a frame is always later than
     /// that frame (`input::time::arrived` setting `LAST` to `Instant::now()`).
-    internal static func noteDispatched() {
-        state.lastTimestamp = ProcessInfo.processInfo.systemUptime
+    internal static func noteDispatched(at now: Double = RuneExecutionContext.hostUptime) {
+        state.lastTimestamp = now
     }
 
     /// Runs `body` with the current event timestamp bound to `timestamp` (`input::time::scope`).
@@ -121,11 +175,12 @@ public struct Keycap: Equatable, Sendable {
     /// Rendered pill text (appends ` ×N` on repeated chords, `"␣"` on space-only bursts, and leading `…` on long typing bursts).
     public var label: String {
         if typing {
-            if text.trimmingCharacters(in: .whitespaces).isEmpty {
-                return String(repeating: "␣", count: min(text.count, Keycaps.maxTypedChars))
+            let scalars = text.unicodeScalars
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return String(repeating: "␣", count: scalars.prefix(Keycaps.maxTypedChars).count)
             }
-            if text.count > Keycaps.maxTypedChars {
-                let suffix = String(text.suffix(Keycaps.maxTypedChars - 1))
+            if scalars.prefix(Keycaps.maxTypedChars + 1).count > Keycaps.maxTypedChars {
+                let suffix = String(scalars.suffix(Keycaps.maxTypedChars - 1))
                 return "…" + suffix
             }
             return text
@@ -145,7 +200,7 @@ public struct Keycaps: Sendable {
     public static let maxTypedChars: Int = 24
 
     private var caps: [Keycap] = []
-    private var nextID: UInt64 = 1
+    private var nextID: UInt64 = 0
 
     public init() {}
 
@@ -160,6 +215,10 @@ public struct Keycaps: Sendable {
     public mutating func chord(at t: Double, spec: String) {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if let shortcut = Chord(parsing: trimmed) {
+            chord(at: t, shortcut: shortcut)
+            return
+        }
         let parts = trimmed.lowercased().split(separator: "+").map(String.init)
         var mods = Mods()
         var keyName = ""
@@ -168,22 +227,45 @@ public struct Keycaps: Sendable {
             case "ctrl", "control": mods.ctrl = true
             case "alt", "option", "opt": mods.alt = true
             case "shift": mods.shift = true
-            case "cmd", "mod", "primary":
+            case "mod", "primary":
                 #if os(macOS)
                 mods.cmd = true
                 mods.logo = true
                 #else
                 mods.ctrl = true
                 #endif
-            case "super", "win", "logo", "meta", "command":
+            case "super", "win", "logo", "meta", "command", "cmd":
                 mods.logo = true
-                mods.cmd = true
             default:
                 keyName = p
             }
         }
-        let glyphs = Self.modGlyphs(mods) + Self.namedGlyph(keyName)
+        var glyphs = Self.modGlyphs(mods)
+        glyphs.append(Self.namedGlyph(keyName))
         push(at: t, label: glyphs, typing: false)
+    }
+
+    public mutating func chord(at t: Double, shortcut: Chord) {
+        var glyphs = Self.modGlyphs(shortcut.mods)
+        glyphs.append(Self.glyph(shortcut.chordKey))
+        push(at: t, label: glyphs, typing: false)
+    }
+
+    /// A hardware press produces a shortcut badge, including unmodified
+    /// letters. Only logical text input participates in typing bursts.
+    mutating func chord(at t: Double, physical: ParsedShortcut) {
+        guard let key = ChordTable.chordKey(named: physical.keyName) else { return }
+        var glyphs = Self.modGlyphs(physical.modifiers())
+        glyphs.append(Self.glyph(key))
+        push(at: t, label: glyphs, typing: false)
+    }
+
+    private static func glyph(_ key: ChordKey) -> String {
+        switch key {
+        case .char(" "): "␣"
+        case .char(let c): titleCase(String(c))
+        default: keyLabel(KeyEvent(key: ChordTable.key(from: key, hasPrimary: false))).label
+        }
     }
 
     private mutating func push(at t: Double, label: String, typing: Bool) {
@@ -193,8 +275,8 @@ public struct Keycaps: Sendable {
                 caps[lastIdx].lastTime = t
                 return
             }
-            if !typing && !caps[lastIdx].typing && caps[lastIdx].text == label && (t - caps[lastIdx].lastTime) <= Self.holdSeconds {
-                caps[lastIdx].count += 1
+            if !typing && !caps[lastIdx].typing && caps[lastIdx].text == label && (t - caps[lastIdx].lastTime) <= Self.burstGapSeconds {
+                if caps[lastIdx].count < .max { caps[lastIdx].count += 1 }
                 caps[lastIdx].lastTime = t
                 return
             }
@@ -223,17 +305,7 @@ public struct Keycaps: Sendable {
 
     /// Apple glyph order `⌃⌥⇧⌘`.
     public static func modGlyphs(_ m: Mods) -> String {
-        #if os(macOS)
-        let isMac = true
-        #else
-        let isMac = false
-        #endif
-        var out = ""
-        if m.ctrl || (!isMac && m.cmd) { out += "⌃" }
-        if m.alt { out += "⌥" }
-        if m.shift { out += "⇧" }
-        if m.logo || (isMac && m.cmd) { out += "⌘" }
-        return out
+        ChordMod.held(m, on: .current).map { $0.keycap(on: .mac) }.joined()
     }
 
     public static func keyLabel(_ ev: KeyEvent) -> (label: String, typing: Bool) {
@@ -273,6 +345,9 @@ public struct Keycaps: Sendable {
         case .scrollLock: return (modGlyphs(m) + "ScrLk", false)
         case .modeChange: return (modGlyphs(m) + "Mode", false)
         case .groupNext: return (modGlyphs(m) + "Grp", false)
+        case .media(let key): return (modGlyphs(m) + key.keycapLabel, false)
+        case .browserBack: return (modGlyphs(m) + "Back", false)
+        case .browserForward: return (modGlyphs(m) + "Forward", false)
         case .pause: return (modGlyphs(m) + "Pause", false)
         case .modifier(let mod, _):
             // Fn, AltGr, Hyper and XKB Meta have no `Mods` glyph of their own (`keycaps.rs`).
@@ -287,6 +362,7 @@ public struct Keycaps: Sendable {
     }
 
     public static func namedGlyph(_ name: String) -> String {
+        if let chord = Chord(parsing: name) { return glyph(chord.chordKey) }
         switch name.lowercased() {
         case "space": return "␣"
         case "enter", "return": return "↩"

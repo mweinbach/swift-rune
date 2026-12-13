@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune worker font fallback</title>
+<pre id="result">Running…</pre>
+<script type="module">
+const result = document.querySelector('#result');
+const worker = new Worker('./worker-text.mjs', { type: 'module' });
+worker.onmessage = ({ data }) => {
+    result.textContent = data;
+    worker.terminate();
+};
+worker.onerror = error => {
+    result.textContent = 'FAIL ' + error.message;
+    worker.terminate();
+};
+</script>

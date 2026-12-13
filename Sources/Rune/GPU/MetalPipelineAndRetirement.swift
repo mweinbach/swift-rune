@@ -156,12 +156,15 @@ public enum GpuStagingMath {
     ) -> Int? {
         guard width > 0, height > 0 else { return nil }
         guard let block = format.blockCopySize(aspect: .all) else { return nil }
-        let (row, rowOv) = width.multipliedReportingOverflow(by: block)
-        guard !rowOv, row > 0 else { return nil }
+        let (bw, bh) = format.blockDimensions
+        guard x.isMultiple(of: bw), y.isMultiple(of: bh),
+              width.isMultiple(of: bw), height.isMultiple(of: bh),
+              let row = Int(exactly: UInt64(width / bw) * UInt64(block)),
+              let rows = Int(exactly: height / bh) else { return nil }
         let (xEnd, xOv) = x.addingReportingOverflow(width)
         let (yEnd, yOv) = y.addingReportingOverflow(height)
         guard !xOv, xEnd <= textureWidth, !yOv, yEnd <= textureHeight else { return nil }
-        let (byteLen, lenOv) = Int(row).multipliedReportingOverflow(by: Int(height))
+        let (byteLen, lenOv) = row.multipliedReportingOverflow(by: rows)
         guard !lenOv, dataLength >= byteLen else { return nil }
         return byteLen
     }
@@ -175,11 +178,12 @@ public enum GpuStagingMath {
         dataLength: Int
     ) -> (rowBytes: Int, rowCount: UInt32, byteLength: Int)? {
         guard let block = format.blockCopySize(aspect: .all) else { return nil }
-        let (row, rowOv) = textureWidth.multipliedReportingOverflow(by: block)
-        guard !rowOv, row > 0 else { return nil }
-        let rawCount = dataLength / Int(row)
-        guard rawCount > 0 else { return nil }
-        let count = UInt32(min(rawCount, Int(UInt32.max)))
+        let (bw, bh) = format.blockDimensions
+        guard textureWidth > 0, textureWidth.isMultiple(of: bw),
+              let row = Int(exactly: UInt64(textureWidth / bw) * UInt64(block)),
+              let rawCount = UInt32(exactly: dataLength / row), rawCount > 0 else { return nil }
+        let (count, overflow) = rawCount.multipliedReportingOverflow(by: bh)
+        guard !overflow else { return nil }
         guard let byteLen = validateTextureRect(
             format: format,
             textureWidth: textureWidth,
@@ -226,23 +230,86 @@ public final class MetalResourceUseCounter: @unchecked Sendable {
     }
 }
 
-/// Models Metal command-buffer retirement with separated `reap()` and `retire()` phases (`ed8e5d46b`).
-///
-/// - `reap()` frees completed command buffers and releases their keep lists without running
-///   map/work-done callbacks, so `Queue.writeBuffer` / `Queue.writeTexture` / in-place staging
-///   writes never re-enter caller-held locks.
-/// - `retire()` (used by `Device.poll` and `Queue.submit`) reaps completed command buffers AND
-///   dispatches all ready callbacks one at a time outside the lock.
+/// Retains objects and texture usage counters through a command's completion.
+/// Keep small allocations hot and release an unusually large spike even when
+/// Metal reports the same number of live frames each time.
+final class MetalSubmissionKeep {
+    private var objects: [AnyObject] = []
+    private var counters: [MetalResourceUseCounter] = []
+    private var smallObjectRuns: UInt8 = 0
+    private var smallCounterRuns: UInt8 = 0
+
+    var capacity: Int { max(objects.capacity, counters.capacity) }
+
+    var objectCount: Int { objects.count }
+    var counterCount: Int { counters.count }
+
+    // The array's last eight retained entries are the recent pointer ring.
+    // A repeated bind in that working set takes neither a retain nor a use.
+    func append(_ object: AnyObject) {
+        guard !objects.suffix(8).contains(where: { $0 === object }) else { return }
+        objects.append(object)
+    }
+
+    func append(contentsOf source: MetalSubmissionKeep) {
+        precondition(source !== self)
+        objects.append(contentsOf: source.objects)
+        counters.append(contentsOf: source.counters)
+        source.objects.removeAll(keepingCapacity: true)
+        source.counters.removeAll(keepingCapacity: true)
+    }
+
+    func use(_ counter: MetalResourceUseCounter) {
+        guard !counters.suffix(8).contains(where: { $0 === counter }) else { return }
+        counter.increment()
+        counters.append(counter)
+    }
+
+    func useCount(_ counter: MetalResourceUseCounter) -> Int {
+        counters.reduce(0) { $0 + ($1 === counter ? 1 : 0) }
+    }
+
+    private static func clear<Item>(_ entries: inout [Item], smallRuns: inout UInt8) {
+        let small = entries.count <= entries.capacity / 4
+        if entries.capacity > 512 && small {
+            smallRuns &+= 1
+            if entries.capacity > 2_048 || smallRuns >= 4 {
+                entries.removeAll(keepingCapacity: false)
+                entries.reserveCapacity(128)
+                smallRuns = 0
+                return
+            }
+        } else {
+            smallRuns = 0
+        }
+        entries.removeAll(keepingCapacity: true)
+    }
+
+    func clearForReuse() {
+        for counter in counters { counter.decrement() }
+        Self.clear(&counters, smallRuns: &smallCounterRuns)
+        Self.clear(&objects, smallRuns: &smallObjectRuns)
+    }
+
+    deinit { for counter in counters { counter.decrement() } }
+}
+
 public final class MetalCommandRetirementQueue: @unchecked Sendable {
     private struct PendingSubmission {
         let serial: UInt64
         var completed: Bool
-        var keep: [MetalResourceUseCounter]
+        let keep: MetalSubmissionKeep?
+        let externalWait: Bool
     }
 
     private struct QueuedCallback {
         let afterSerial: UInt64
-        let body: @Sendable () -> Void
+        let body: @Sendable (Bool) -> Void
+    }
+
+    private struct Frame {
+        let surfaceID: UInt64
+        let serial: UInt64
     }
 
     private let lock = NSLock()
@@ -250,124 +317,328 @@ public final class MetalCommandRetirementQueue: @unchecked Sendable {
     private var retiredSerial: UInt64 = 0
     private var pending: [PendingSubmission] = []
     private var callbacks: [QueuedCallback] = []
+    private var dispatching = false
+    private var frames: [Frame] = []
+    private var spareKeeps: [MetalSubmissionKeep] = []
+    private var failure: String?
+    private var lossReason = GpuDeviceLostReason.unknown
+    private var lossCallback: (@Sendable (GpuDeviceLostReason, String) -> Void)?
+    private let spareStores = MetalSpareStoreList()
+    #if !os(WASI)
+    private let waiter = GpuPaceWaiter()
+    #endif
 
     public init() {}
 
-    public var pendingCount: Int {
-        lock.withLock { pending.count }
+    deinit {
+        #if !os(WASI)
+        waiter.close()
+        #endif
     }
 
-    public var queuedCallbackCount: Int {
-        lock.withLock { callbacks.count }
-    }
+    func registerSpareStore(_ store: MetalBufferStore) { spareStores.register(store) }
 
-    /// Submits a command buffer that keeps `resources` alive until retired.
-    /// Dispatches any callbacks ready from earlier completed work, matching `Queue::submit`.
     @discardableResult
-    public func submit(keep resources: [MetalResourceUseCounter] = []) -> UInt64 {
-        _ = retire()
-        for r in resources {
-            r.increment()
+    public func trimIdleSpareStores(now: Double? = nil, force: Bool = false) -> Int {
+        spareStores.trim(now: now, force: force)
+    }
+
+    public var pendingCount: Int { lock.withLock { pending.count } }
+    public var queuedCallbackCount: Int { lock.withLock { callbacks.count } }
+    public var lostReason: String? { lock.withLock { failure } }
+    public var isEmpty: Bool {
+        lock.withLock { pending.isEmpty && callbacks.isEmpty && !dispatching }
+    }
+    var pooledKeepCount: Int { lock.withLock { spareKeeps.count } }
+
+    /// Dispatch callbacks ready from earlier work before exposing this submission.
+    @discardableResult
+    public func submit(keep resources: [MetalResourceUseCounter] = [], surfaceID: UInt64? = nil) -> UInt64 {
+        retire()
+        trimIdleSpareStores()
+        return recordSubmission(keep: resources, surfaceID: surfaceID)
+    }
+
+    /// Reserve a real Metal command's serial before committing it. The caller
+    /// dispatches callbacks once the complete batch has reached the queue.
+    func recordSubmission(
+        keep resources: [MetalResourceUseCounter] = [], retaining object: AnyObject? = nil,
+        surfaceID: UInt64? = nil, externalWait: Bool = false
+    ) -> UInt64 {
+        var keep: MetalSubmissionKeep?
+        if !resources.isEmpty || object != nil {
+            let list = lock.withLock { spareKeeps.popLast() } ?? MetalSubmissionKeep()
+            for counter in resources { list.use(counter) }
+            if let object { list.append(object) }
+            keep = list
         }
         return lock.withLock {
             let serial = nextSerial
             nextSerial &+= 1
-            pending.append(PendingSubmission(serial: serial, completed: false, keep: resources))
+            pending.append(PendingSubmission(serial: serial, completed: false, keep: keep, externalWait: externalWait))
+            if let surfaceID, failure == nil { frames.append(Frame(surfaceID: surfaceID, serial: serial)) }
             return serial
         }
     }
 
-    /// Marks `serial` completed on the GPU without retiring it yet.
-    public func markCompleted(_ serial: UInt64) {
-        lock.withLock {
-            if let idx = pending.firstIndex(where: { $0.serial == serial }) {
-                pending[idx].completed = true
+    /// Install a one-shot callback. A new registration after loss receives
+    /// the original reason immediately, including destruction by the owner.
+    public func setDeviceLostCallback(_ callback: @escaping @Sendable (GpuDeviceLostReason, String) -> Void) {
+        var retired: (@Sendable (GpuDeviceLostReason, String) -> Void)?
+        let lost = lock.withLock {
+            if let failure {
+                let reason = lossReason
+                callbacks.insert(.init(afterSerial: 0, body: { _ in callback(reason, failure) }), at: 0)
+                return true
             }
-        }
-    }
-
-    /// Marks all currently submitted command buffers completed without retiring them yet.
-    public func markAllCompleted() {
-        lock.withLock {
-            for idx in pending.indices {
-                pending[idx].completed = true
-            }
-        }
-    }
-
-    /// Enqueues a work-done or buffer-map callback waiting on the most recently submitted serial.
-    public func onSubmittedWorkDone(_ callback: @escaping @Sendable () -> Void) {
-        lock.withLock {
-            let target = nextSerial > 1 ? (nextSerial - 1) : 0
-            callbacks.append(QueuedCallback(afterSerial: target, body: callback))
-        }
-    }
-
-    /// Releases completed command buffers and their keep lists WITHOUT running callbacks (`ed8e5d46b`).
-    @discardableResult
-    public func reap() -> UInt64 {
-        retireInner(runCallbacks: false)
-    }
-
-    /// Releases completed command buffers and runs ready callbacks one at a time outside the lock (`ed8e5d46b`).
-    @discardableResult
-    public func retire() -> UInt64 {
-        retireInner(runCallbacks: true)
-    }
-
-    /// Alias for `Device.poll`: retires completed work and dispatches ready callbacks.
-    @discardableResult
-    public func poll() -> UInt64 {
-        retire()
-    }
-
-    /// Attempts an in-place write (such as `Queue.writeBuffer` or `Queue.writeTexture`):
-    /// reaps completed command buffers without running callbacks if `resource` appears busy,
-    /// then invokes `write` if idle (`ed8e5d46b`).
-    @discardableResult
-    public func writeIdle(resource: MetalResourceUseCounter, _ write: () -> Void) -> Bool {
-        if !resource.isIdle(reaping: self) {
+            retired = lossCallback
+            lossCallback = callback
             return false
         }
+        withExtendedLifetime(retired) {}
+        if lost { dispatchReadyCallbacks() }
+    }
+
+    /// Called with the state lock. Notify loss before invalid mappings or
+    /// completion callbacks, while retaining submitted resources until their
+    /// actual driver completion.
+    private func recordLoss(reason: GpuDeviceLostReason, message: String) {
+        guard failure == nil else { return }
+        failure = message
+        lossReason = reason
+        frames.removeAll()
+        if let callback = lossCallback {
+            callbacks.insert(.init(afterSerial: 0, body: { _ in callback(reason, message) }), at: 0)
+            lossCallback = nil
+        }
+    }
+
+    public func destroy() {
+        lock.withLock { recordLoss(reason: .destroyed, message: "Device was destroyed.") }
+        #if !os(WASI)
+        waiter.notify()
+        #endif
+        dispatchReadyCallbacks()
+    }
+
+    /// Mark a completion from a driver callback. Leave application callbacks
+    /// on the poll/submit path, off the driver's completion thread.
+    public func markCompleted(_ serial: UInt64, error: String? = nil) {
+        lock.withLock {
+            guard let idx = pending.firstIndex(where: { $0.serial == serial }) else { return }
+            pending[idx].completed = true
+            if let error { recordLoss(reason: .unknown, message: error) }
+        }
+        #if !os(WASI)
+        waiter.notify()
+        #endif
+    }
+
+    public func markAllCompleted() {
+        lock.withLock {
+            for idx in pending.indices { pending[idx].completed = true }
+        }
+        #if !os(WASI)
+        waiter.notify()
+        #endif
+    }
+
+    private func after(_ callback: @escaping @Sendable (Bool) -> Void) {
+        let lost = lock.withLock {
+            callbacks.append(QueuedCallback(afterSerial: nextSerial &- 1, body: callback))
+            return failure != nil
+        }
+        if lost { dispatchReadyCallbacks() }
+    }
+
+    public func onSubmittedWorkDone(_ callback: @escaping @Sendable () -> Void) {
+        after { _ in callback() }
+    }
+
+    /// Returns false if a failed command made the requested mapping invalid.
+    public func mapAfterWork(_ callback: @escaping @Sendable (Bool) -> Void) {
+        after { lost in callback(!lost) }
+    }
+
+    /// Release completed keeps without invoking client code on the write path.
+    @discardableResult
+    public func reap() -> UInt64 { retireInner(runCallbacks: false) }
+
+    @discardableResult
+    public func retire() -> UInt64 { retireInner(runCallbacks: true) }
+
+    @discardableResult
+    public func poll() -> UInt64 {
+        let done = retire()
+        trimIdleSpareStores()
+        return done
+    }
+
+    @discardableResult
+    public func writeIdle(resource: MetalResourceUseCounter, _ write: () -> Void) -> Bool {
+        guard resource.isIdle(reaping: self) else { return false }
         write()
         return true
     }
 
     private func retireInner(runCallbacks: Bool) -> UInt64 {
-        var releasedKeeps: [[MetalResourceUseCounter]] = []
+        var released: [MetalSubmissionKeep] = []
         let done: UInt64 = lock.withLock {
-            while let first = pending.first, first.completed {
-                let removed = pending.removeFirst()
-                retiredSerial = max(retiredSerial, removed.serial)
-                if !removed.keep.isEmpty {
-                    releasedKeeps.append(removed.keep)
+            let count = pending.prefix(while: { $0.completed }).count
+            if count > 0 {
+                retiredSerial = pending[count - 1].serial
+                for command in pending.prefix(count) {
+                    if let keep = command.keep { released.append(keep) }
                 }
+                pending.removeFirst(count)
+                let retired = frames.prefix(while: { $0.serial <= retiredSerial }).count
+                if retired > 0 { frames.removeFirst(retired) }
             }
             return retiredSerial
         }
-        for keep in releasedKeeps {
-            for r in keep {
-                r.decrement()
-            }
+        // Releasing application objects may enter the queue again.
+        for keep in released { keep.clearForReuse() }
+        if !released.isEmpty {
+            lock.withLock { spareKeeps.append(contentsOf: released.prefix(8 - spareKeeps.count)) }
         }
-        if runCallbacks {
-            dispatchReadyCallbacks()
-        }
+        if runCallbacks { dispatchReadyCallbacks() }
         return done
     }
 
+    /// Reentrant poll calls can reap more serials, but may never dispatch a
+    /// second callback inside one already running on this or another thread.
     private func dispatchReadyCallbacks() {
+        guard lock.withLock({
+            if dispatching { return false }
+            dispatching = true
+            return true
+        }) else { return }
         while true {
-            let next: (@Sendable () -> Void)? = lock.withLock {
-                guard let idx = callbacks.firstIndex(where: { $0.afterSerial <= retiredSerial }) else {
+            let next: (QueuedCallback, Bool)? = lock.withLock {
+                let lost = failure != nil
+                guard let first = callbacks.first, lost || first.afterSerial <= retiredSerial else {
+                    dispatching = false
                     return nil
                 }
-                return callbacks.remove(at: idx).body
+                return (callbacks.removeFirst(), lost)
             }
-            guard let next else { return }
-            next()
+            guard let (item, lost) = next else { return }
+            item.body(lost)
         }
     }
+
+    #if !os(WASI)
+    public enum WaitStatus: Equatable, Sendable {
+        case queueEmpty
+        case waitSucceeded
+    }
+
+    public enum WaitError: Error, Equatable, Sendable {
+        case wrongSubmissionIndex(requested: UInt64, last: UInt64)
+        case timeout
+    }
+
+    @discardableResult
+    public func wait(for submission: UInt64? = nil, timeout: TimeInterval? = nil) throws -> WaitStatus {
+        let last = lock.withLock { nextSerial &- 1 }
+        let target = submission ?? last
+        guard target <= last else { throw WaitError.wrongSubmissionIndex(requested: target, last: last) }
+        let completed = waiter.wait(for: target, timeout: timeout, reap: {
+            let done = self.reap()
+            return self.lostReason == nil ? done : target
+        })
+        let done = retire()
+        trimIdleSpareStores(force: submission == nil && done >= target)
+        guard completed || done >= target else { throw WaitError.timeout }
+        return isEmpty ? .queueEmpty : .waitSucceeded
+    }
+
+    /// Never block a write on an open encoder or on a command that waits
+    /// for an external producer. Either can require this same owner thread.
+    /// A CPU zero at submit can precede later recordings which merely hold a
+    /// reference. Only already submitted work can race it. Never block a client
+    /// waiting for an external event that they have not signaled yet.
+    func waitForCommittedUses(_ uses: MetalResourceUseCounter) -> Bool {
+        let target: UInt64? = lock.withLock {
+            var last: UInt64 = 0
+            var blocked = false
+            for command in pending where !command.completed {
+                blocked = blocked || command.externalWait
+                if let keep = command.keep, keep.useCount(uses) > 0 {
+                    if blocked { return nil }
+                    last = command.serial
+                }
+            }
+            return last
+        }
+        guard let target else { return false }
+        if target == 0 { return true }
+        return waiter.wait(for: target, timeout: nil, reap: { self.paceProgress() })
+    }
+
+    public func waitTextureIdle(_ uses: MetalResourceUseCounter) -> Bool {
+        if uses.isIdle(reaping: self) { return true }
+        let target: UInt64? = lock.withLock {
+            let active = uses.activeCount
+            if active == 0 { return 0 }
+            var submitted = 0
+            var last: UInt64?
+            var blocked = false
+            for command in pending {
+                if command.externalWait && !command.completed { blocked = true }
+                let count = command.keep?.useCount(uses) ?? 0
+                if count != 0 {
+                    if blocked { return nil }
+                    last = command.serial
+                    submitted += count
+                }
+            }
+            return submitted >= active ? last : nil
+        }
+        guard let target else { return false }
+        _ = waiter.wait(for: target, timeout: nil, reap: { self.reap() })
+        return uses.activeCount == 0
+    }
+
+    private func paceProgress() -> UInt64 {
+        let done = reap()
+        return lock.withLock { failure == nil ? done : .max }
+    }
+
+    /// Returns the oldest outstanding serial if the given surface has no
+    /// free slots. Passing nil counts frames across the entire queue.
+    public func tryPace(surfaceID: UInt64? = nil, maxInFlight: Int = 2) -> UInt64? {
+        reap()
+        return lock.withLock {
+            var oldest: UInt64?
+            var count = 0
+            for frame in frames where surfaceID == nil || surfaceID == frame.surfaceID {
+                if oldest == nil { oldest = frame.serial }
+                count += 1
+                if count >= max(1, maxInFlight) { return oldest }
+            }
+            return nil
+        }
+    }
+
+    public func oldestInFlight(surfaceID: UInt64) -> UInt64? {
+        tryPace(surfaceID: surfaceID, maxInFlight: 1)
+    }
+
+    public func pace(surfaceID: UInt64? = nil, maxInFlight: Int = 2) {
+        if let target = tryPace(surfaceID: surfaceID, maxInFlight: maxInFlight) {
+            _ = waiter.wait(for: target, timeout: 1, reap: { self.paceProgress() })
+        }
+    }
+
+    public func armPaceWake(surfaceID: UInt64, target: UInt64, wake: GpuPaceWake?) {
+        waiter.arm(surfaceID: surfaceID, target: target, wake: wake) { [weak self] in
+            self?.paceProgress() ?? .max
+        }
+    }
+
+    public func cancelPaceWake(surfaceID: UInt64) { waiter.cancel(surfaceID: surfaceID) }
+    #endif
 }
 
 // MARK: - Shader IR, Derived Layout & Pipeline Scopes (`ed8e5d46b`, `c0111a857`, `c9a418d3e`)
@@ -384,10 +655,19 @@ public struct MetalShaderEntryPoint: Sendable, Equatable, Hashable {
     public let bindGroups: [UInt32]
     public let immediateSize: UInt32
 
-    public init(name: String, stage: MetalShaderStage, bindGroups: [UInt32] = [], immediateSize: UInt32 = 0) {
+    public let resources: [MetalShaderBinding]
+    public let workgroupSize: SIMD3<UInt32>?
+    public let workgroupMemory: [UInt32]
+
+    public init(name: String, stage: MetalShaderStage, bindGroups: [UInt32] = [], immediateSize: UInt32 = 0,
+                resources: [MetalShaderBinding] = [], workgroupSize: SIMD3<UInt32>? = nil,
+                workgroupMemory: [UInt32] = []) {
         self.name = name
         self.stage = stage
-        self.bindGroups = bindGroups
+        self.resources = resources
+        self.workgroupSize = workgroupSize
+        self.workgroupMemory = workgroupMemory
+        self.bindGroups = resources.isEmpty ? bindGroups : Set(bindGroups + resources.map(\.group)).sorted()
         self.immediateSize = immediateSize
     }
 }
@@ -395,49 +675,118 @@ public struct MetalShaderEntryPoint: Sendable, Equatable, Hashable {
 /// Error payload for Metal shader parsing, layout derivation, and pipeline creation (`c0111a857`).
 public struct MetalShaderError: Error, Sendable, Equatable, CustomStringConvertible, ExpressibleByStringLiteral {
     public let message: String
+    public let kind: Kind
 
-    public init(_ message: String) {
+    public enum Kind: Sendable, Equatable { case validation, compiler }
+
+    @inline(never) init(reporting message: @autoclosure () -> String) {
+        self.init(message())
+    }
+
+    public init(_ message: String, kind: Kind = .validation) {
         self.message = message
+        self.kind = kind
     }
 
     public init(stringLiteral value: String) {
-        self.message = value
+        self.init(value)
     }
 
     public var description: String { message }
 }
 
-/// Parsed or failed shader module IR (`metal::shader::Ir`, `c0111a857`).
+/// Validated shader metadata. A known bundled shader defers reflection until
+/// a pipeline needs its layout. Copies share both success and failure.
 public struct MetalShaderIR: Sendable, Equatable {
+    private typealias Parsed = Result<[MetalShaderEntryPoint], MetalShaderError>
+
+    private final class Deferred: @unchecked Sendable {
+        private let lock = NSLock()
+        private var output: Parsed?
+        private var parse: (@Sendable () -> Parsed)?
+
+        init(parse: @escaping @Sendable () -> Parsed) { self.parse = parse }
+
+        var result: Parsed {
+            lock.withLock {
+                if let output { return output }
+                guard let parse else { return .failure("Missing shader source") }
+                let output = parse()
+                self.output = output
+                self.parse = nil
+                return output
+            }
+        }
+
+        var current: Parsed? { lock.withLock { output } }
+    }
+
+    private enum Storage: Sendable {
+        case parsed(Parsed)
+        case deferred(Deferred)
+    }
+
     public let label: String
-    public let parsed: Result<[MetalShaderEntryPoint], MetalShaderError>
+    public let sourceID: MetalShaderSourceID?
+    private let storage: Storage
+
+    public var parsed: Result<[MetalShaderEntryPoint], MetalShaderError> {
+        switch storage {
+        case let .parsed(value): value
+        case let .deferred(task): task.result
+        }
+    }
+
+    public var wasParsed: Bool {
+        if case let .deferred(task) = storage { return task.current != nil }
+        return true
+    }
+
+    public var ready: Bool {
+        if !wasParsed { return true }
+        if case .success = parsed { return true }
+        return false
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.label == rhs.label && lhs.parsed == rhs.parsed
+    }
 
     public init(label: String, entryPoints: [MetalShaderEntryPoint]) {
         self.label = label
-        self.parsed = .success(entryPoints)
+        self.sourceID = nil
+        self.storage = .parsed(.success(entryPoints))
     }
 
     public init(label: String, parseError: String) {
         self.label = label
-        self.parsed = .failure(MetalShaderError(parseError))
+        self.sourceID = nil
+        self.storage = .parsed(.failure(MetalShaderError(parseError)))
+    }
+
+    init(label: String, sourceID: MetalShaderSourceID, deferred: Bool,
+         parse: @escaping @Sendable () -> Result<[MetalShaderEntryPoint], MetalShaderError>) {
+        self.label = label
+        self.sourceID = sourceID
+        self.storage = deferred ? .deferred(Deferred(parse: parse)) : .parsed(parse())
     }
 
     public func resolveEntry(stage: MetalShaderStage, named entry: String?) -> Result<MetalShaderEntryPoint, MetalShaderError> {
         switch parsed {
         case .failure(let err):
-            return .failure(MetalShaderError("\(label): \(err.message)"))
+            return .failure(MetalShaderError(reporting: "\(label): \(err.message)"))
         case .success(let points):
             if let entry {
                 if let match = points.first(where: { $0.stage == stage && $0.name == entry }) {
                     return .success(match)
                 }
-                return .failure(MetalShaderError("\(label): entry point '\(entry)' not found for stage \(stage.rawValue)"))
+                return .failure(MetalShaderError(reporting: "\(label): entry point '\(entry)' not found for stage \(stage.rawValue)"))
             }
             let matching = points.filter { $0.stage == stage }
             if matching.count == 1, let only = matching.first {
                 return .success(only)
             }
-            return .failure(MetalShaderError("\(label): no unique entry point for stage \(stage.rawValue)"))
+            return .failure(MetalShaderError(reporting: "\(label): no unique entry point for stage \(stage.rawValue)"))
         }
     }
 }
@@ -447,11 +796,25 @@ public struct MetalPipelineLayoutDesc: Sendable, Equatable {
     public let groupCount: Int
     public let immediateSize: UInt32
 
+    public let bindings: MetalBindingLayout?
+
     public static let empty = MetalPipelineLayoutDesc(groupCount: 0, immediateSize: 0)
 
     public init(groupCount: Int, immediateSize: UInt32 = 0) {
         self.groupCount = max(groupCount, 0)
         self.immediateSize = immediateSize
+        self.bindings = nil
+    }
+
+    public init(bindings: MetalBindingLayout) {
+        self.groupCount = bindings.groups.count
+        self.immediateSize = bindings.immediateSize
+        self.bindings = bindings
+    }
+
+    public func bindGroupLayout(_ index: Int) -> [GpuBindGroupLayoutEntry]? {
+        guard (0..<groupCount).contains(index) else { return nil }
+        return bindings?.groups[index] ?? []
     }
 }
 
@@ -469,21 +832,19 @@ public enum MetalDerivedLayout {
         }
     }
 
-    public static func derive(label: String, uses: [StageUse]) -> Result<MetalPipelineLayoutDesc, MetalShaderError> {
-        var maxGroup: Int = -1
-        var immediates: UInt32 = 0
-        for use in uses {
-            switch use.module.resolveEntry(stage: use.stage, named: use.entry) {
-            case .failure(let err):
-                return .failure(MetalShaderError("\(label): \(err.message)"))
-            case .success(let ep):
-                for g in ep.bindGroups {
-                    maxGroup = max(maxGroup, Int(g))
-                }
-                immediates = max(immediates, ep.immediateSize)
+    public static func derive(
+        label: String, uses: [StageUse], features: GpuRequiredFeatures = .metal, limits: GpuDeviceLimits = .defaults
+    ) -> Result<MetalPipelineLayoutDesc, MetalShaderError> {
+        do {
+            let active = try bindingLayout(label: label, uses: uses, features: features, limits: limits)
+            if active.groups.allSatisfy({ $0.isEmpty }) {
+                return .success(.init(groupCount: active.groups.count, immediateSize: active.immediateSize))
             }
+            return .success(.init(bindings: active))
+        } catch {
+            let message = String(describing: error)
+            return .failure(MetalShaderError(message.hasPrefix("\(label):") ? message : "\(label): \(message)"))
         }
-        return .success(MetalPipelineLayoutDesc(groupCount: maxGroup + 1, immediateSize: immediates))
     }
 }
 
@@ -587,7 +948,7 @@ public final class MetalPipelineFactory: @unchecked Sendable {
             ))
         case .failure(let error):
             let msg = error.message.hasPrefix("\(label):") ? error.message : "\(label): \(error.message)"
-            if scopes.capture(.internal, message: msg) || scopes.capture(.validation, message: msg) {
+            if (error.kind == .compiler && scopes.capture(.internal, message: msg)) || scopes.report(.validation, message: msg) {
                 return .success(MetalComputePipelineHandle(
                     id: allocateId(),
                     label: label,
@@ -595,7 +956,7 @@ public final class MetalPipelineFactory: @unchecked Sendable {
                     layout: .empty
                 ))
             }
-            return .failure(MetalShaderError(msg))
+            return .failure(MetalShaderError(msg, kind: error.kind))
         }
     }
 
@@ -646,7 +1007,7 @@ public final class MetalPipelineFactory: @unchecked Sendable {
             ))
         case .failure(let error):
             let msg = error.message.hasPrefix("\(label):") ? error.message : "\(label): \(error.message)"
-            if scopes.capture(.internal, message: msg) || scopes.capture(.validation, message: msg) {
+            if (error.kind == .compiler && scopes.capture(.internal, message: msg)) || scopes.report(.validation, message: msg) {
                 return .success(MetalRenderPipelineHandle(
                     id: allocateId(),
                     label: label,
@@ -656,7 +1017,7 @@ public final class MetalPipelineFactory: @unchecked Sendable {
                     depthClip: .clip
                 ))
             }
-            return .failure(MetalShaderError(msg))
+            return .failure(MetalShaderError(msg, kind: error.kind))
         }
     }
 }

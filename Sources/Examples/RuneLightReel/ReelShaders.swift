@@ -419,12 +419,14 @@ enum ReelShaders {
 
     struct BOut {
         float4 pos [[position]];
+        float2 uv;
     };
 
     vertex BOut vs_b(uint vi [[vertex_id]]) {
         float2 uv = float2(float((vi << 1u) & 2u), float(vi & 2u));
         BOut o;
         o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+        o.uv = float2(uv.x, 1.0 - uv.y);
         return o;
     }
 
@@ -439,7 +441,7 @@ enum ReelShaders {
         sampler bsamp [[sampler(0)]]
     ) {
         float2 sz = float2(bsrc.get_width(), bsrc.get_height());
-        float2 uv = in.pos.xy * 2.0 / sz;
+        float2 uv = in.uv;
         float2 t = 1.0 / sz;
         const float2 s[13] = {
             float2(-2.0, -2.0), float2(0.0, -2.0), float2(2.0, -2.0),
@@ -473,7 +475,7 @@ enum ReelShaders {
         sampler bsamp [[sampler(0)]]
     ) {
         float2 sz = float2(bsrc.get_width(), bsrc.get_height());
-        float2 uv = in.pos.xy * 0.5 / sz;
+        float2 uv = in.uv;
         float2 t = bu.p.y / sz;
         float3 o = bsrc.sample(bsamp, uv, level(0.0)).rgb * 4.0;
         o = o + (bsrc.sample(bsamp, uv + float2(-t.x, 0.0), level(0.0)).rgb

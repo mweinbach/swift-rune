@@ -35,9 +35,11 @@ public enum GpuEvents {
 
     /// Removes a previously registered listener.
     public static func removeListener(_ token: GpuEventListenerToken) {
-        state.lock.lock()
-        state.listeners.removeAll { $0.id == token.id }
-        state.lock.unlock()
+        let removed = state.lock.withLock {
+            state.listeners.firstIndex { $0.id == token.id }.map { state.listeners.remove(at: $0) }
+        }
+        // A captured owner can unregister another listener in deinit.
+        withExtendedLifetime(removed) {}
     }
 
     /// Signals that GPU initialization / warm-up is starting and marks the next present as the first draw.
@@ -65,10 +67,13 @@ public enum GpuEvents {
 
     /// Clears pending flag and registered listeners (for deterministic unit tests).
     public static func resetForTesting() {
-        state.lock.lock()
-        state.pending = false
-        state.listeners.removeAll()
-        state.lock.unlock()
+        let removed = state.lock.withLock {
+            state.pending = false
+            let all = state.listeners
+            state.listeners = []
+            return all
+        }
+        withExtendedLifetime(removed) {}
     }
 }
 
@@ -77,3 +82,39 @@ public enum GpuEvents {
 public func onGpu(_ listener: @escaping @Sendable (GpuEvent) -> Void) -> GpuEventListenerToken {
     GpuEvents.onGpu(listener)
 }
+
+/// Separate from first presentation. A headless render or a CPU-only
+/// launch must leave this slot empty, even if it draws successfully.
+final class GpuReadyInstant: @unchecked Sendable {
+    private let lock = NSLock()
+    private var instant: Double?
+
+    var value: Double? { lock.withLock { instant } }
+
+    @discardableResult
+    func record(drawsSurfaces: Bool, backend: GpuBackend, now: () -> Double) -> Bool {
+        // A software adapter with a real presentation backend (for example
+        // DX12 WARP) has that backend here. A CPU-only renderer has none.
+        guard drawsSurfaces, backend != .software, backend != .auto else { return false }
+        return lock.withLock {
+            guard instant == nil else { return false }
+            instant = now()
+            return true
+        }
+    }
+}
+
+private let firstSurfaceGPU = GpuReadyInstant()
+
+extension GpuEvents {
+    static func recordReady(drawsSurfaces: Bool = true, backend: GpuBackend) {
+        firstSurfaceGPU.record(drawsSurfaces: drawsSurfaces, backend: backend) {
+            RuneExecutionContext.hostUptime
+        }
+    }
+}
+
+/// Monotonic host uptime, in seconds, of the first GPU device opened for
+/// presentation or surface warm-up. Returns nil during CPU-only startup and
+/// headless rendering. Device loss and recreation leave the value intact.
+public func gpuReadyInstant() -> Double? { firstSurfaceGPU.value }

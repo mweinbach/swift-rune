@@ -30,6 +30,14 @@ struct TxSlice2ParityTests {
                 )
                 motion = Spring(duration: max(0.01, anim.curve.logicalDuration), bounce: 0.0)
                 motionCurve = anim
+            case 5:
+                motion = Spring(duration: 0.2, bounce: 0)
+                motionCurve = Anim(curve: .linear(0.2))
+            case 6:
+                liveOnly = true
+            case 7:
+                motion = Spring(duration: 0.2, bounce: 0)
+                motionCurve = nil
             default:
                 break
             }
@@ -49,7 +57,6 @@ struct TxSlice2ParityTests {
         var layoutSpring: Spring { motion ?? Spring(duration: 0.4, bounce: 0.1) }
         var layoutAnim: Anim<Float> { motionCurve ?? Anim(curve: .spring(layoutSpring)) }
         var flight: Spring { motion ?? Spring(duration: 0.2, bounce: 0.0) }
-        var window: Spring? { snaps ? nil : (motion ?? MotionTokens.REFLOW) }
     }
 
     private func applyWalkOp(_ tx: inout Tx, op: Int) {
@@ -65,6 +72,9 @@ struct TxSlice2ParityTests {
                     delay: 0.05
                 )
             )
+        case 5: tx.motionCurve(Curve.linear(0.2))
+        case 6: tx.liveOnly()
+        case 7: tx.motion(Spring(duration: 0.2, bounce: 0))
         default: break
         }
     }
@@ -72,33 +82,36 @@ struct TxSlice2ParityTests {
     private struct SeenKey: Hashable {
         var snaps: Bool
         var lands: Bool
+        var growthScale: Float
         var layoutSpring: Spring
         var layoutAnim: Anim<Float>
         var flight: Spring
         var window: Spring?
     }
 
-    private func seen(_ tx: Tx) -> SeenKey {
+    private func seen(_ tx: Tx, windowMotion: Spring) -> SeenKey {
         let node = Spring(duration: 0.4, bounce: 0.1)
         let matched = Spring(duration: 0.2, bounce: 0.0)
         return SeenKey(
             snaps: tx.commitKind.snaps,
             lands: tx.commitKind.lands,
+            growthScale: (tx.motionSource?.spring.duration ?? 0) * 1.15,
             layoutSpring: tx.motionSource?.spring ?? node,
             layoutAnim: tx.motionSource?.anim ?? Anim(curve: .spring(node)),
             flight: tx.motionSource?.spring ?? matched,
-            window: tx.commitKind.snaps ? nil : (tx.motionSource?.spring ?? MotionTokens.REFLOW)
+            window: tx.commitKind.snaps ? nil : (tx.motionSource?.spring ?? windowMotion)
         )
     }
 
-    private func seen(_ dev: WalkDev) -> SeenKey {
+    private func seen(_ dev: WalkDev, windowMotion: Spring) -> SeenKey {
         SeenKey(
             snaps: dev.snaps,
             lands: dev.lands,
+            growthScale: (dev.motion?.duration ?? 0) * 1.15,
             layoutSpring: dev.layoutSpring,
             layoutAnim: dev.layoutAnim,
             flight: dev.flight,
-            window: dev.window
+            window: dev.snaps ? nil : dev.motion ?? windowMotion
         )
     }
 
@@ -106,19 +119,31 @@ struct TxSlice2ParityTests {
 
     @Test("tx/tests.rs: exhaustive 5-op commit intent walk & all-pair merge matches Dev")
     func exhaustiveFiveOpWalkAndMergeMatrix() {
+        checkCommitIntent(operations: [0, 1, 2, 3, 4], expectedStates: 12, windowMotion: MotionTokens.REFLOW)
+    }
+
+    @Test func liveOnlyAndBothMotionCurvesComposeInEveryOrder() {
+        checkCommitIntent(operations: [0, 1, 2, 7, 5, 4, 6], expectedStates: 16, windowMotion: MotionTokens.DEFAULT)
+    }
+
+    private func checkCommitIntent(operations: [Int], expectedStates: Int, windowMotion: Spring) {
         var reachable: [(seq: [Int], dev: WalkDev, tx: Tx)] = [([], WalkDev(), Tx())]
-        var seenStates: Set<SeenKey> = [seen(WalkDev())]
+        var seenStates: Set<SeenKey> = [seen(WalkDev(), windowMotion: windowMotion)]
 
         func walk(depth: Int, dev: WalkDev, tx: Tx, seq: [Int]) {
             if depth == 5 { return }
-            for op in 0..<5 {
+            for op in operations {
                 var nextDev = dev
                 var nextTx = tx
                 nextDev.apply(op)
                 applyWalkOp(&nextTx, op: op)
-                #expect(seen(nextTx) == seen(nextDev))
-                let key = seen(nextDev)
-                if seenStates.insert(key).inserted {
+                let key = seen(nextDev, windowMotion: windowMotion)
+                #expect(seen(nextTx, windowMotion: windowMotion) == key)
+                #expect(nextTx.liveOnlyRequested == nextDev.liveOnly)
+                let newState = seenStates.insert(key).inserted
+                // Keep all input histories up to two operations, including
+                // paths with identical motion but different handler flags.
+                if newState || depth < 2 {
                     reachable.append((seq + [op], nextDev, nextTx))
                 }
                 walk(depth: depth + 1, dev: nextDev, tx: nextTx, seq: seq + [op])
@@ -126,7 +151,8 @@ struct TxSlice2ParityTests {
         }
 
         walk(depth: 0, dev: WalkDev(), tx: Tx(), seq: [])
-        #expect(seenStates.count == 12)
+        #expect(seenStates.count == expectedStates)
+        #expect(reachable.filter { $0.seq.count <= 2 }.count == 1 + operations.count + operations.count * operations.count)
 
         for a in reachable {
             for b in reachable {
@@ -134,8 +160,60 @@ struct TxSlice2ParityTests {
                 var txMerged = a.tx
                 devMerged.merge(b.dev)
                 txMerged.merge(b.tx)
-                #expect(seen(txMerged) == seen(devMerged))
+                #expect(seen(txMerged, windowMotion: windowMotion) == seen(devMerged, windowMotion: windowMotion))
             }
+        }
+    }
+
+    @Test func intentWritesDeclinesAndWindowDefaults() {
+        for start in [TxCommit.animate, .instant, .settle, .settleAnimated] {
+            for animated in [false, true] {
+                var tx = Tx()
+                tx.commitKind = start
+                tx.commitKind = tx.commitKind.snap(!animated)
+                #expect(tx.commitKind.snaps != animated)
+                #expect(tx.commitKind.lands == start.lands)
+                tx.commitKind = .animate
+                #expect(!tx.commitKind.snaps && !tx.commitKind.lands)
+            }
+        }
+        for took in [false, true] {
+            for settle in [false, true] {
+                var tx = Tx()
+                if settle { tx.settle() } else { tx.instant() }
+                tx.liveOnly()
+                let taken = Tx.took(took, &tx)
+                #expect(taken == took && tx.liveOnlyRequested == took)
+                #expect(tx.commitKind.snaps && tx.commitKind.lands == settle)
+            }
+            var local = Tx()
+            local.localOnly()
+            let taken = Tx.took(took, &local)
+            #expect(taken == took && local.localOnlyRequested == took && local.staysLocal == took)
+        }
+        var tx = Tx()
+        #expect(tx.scale() == 1 && tx.windowVisible() && !tx.windowMaximized() && tx.windowKey == nil)
+        for valid: Float in [0.5, 1, 1.25, 2, 3, 100] {
+            tx.scaleValue = valid
+            #expect(tx.scale() == valid)
+        }
+        for invalid: Float in [0, -0.0, -2, .nan, .infinity, -.infinity] {
+            tx.scaleValue = invalid
+            #expect(tx.scale() == 1)
+        }
+        tx.settleKeepScroll()
+        #expect(tx.commitKind == .settleKeepScroll)
+        tx.instant()
+        #expect(tx.commitKind == .settleKeepScroll)
+        #expect(tx.commitKind.snaps && tx.commitKind.lands && !tx.commitKind.pinsBottom)
+        for other in [TxCommit.animate, .instant, .settleKeepScroll, .settle] {
+            var right = Tx()
+            right.commitKind = other
+            var left = tx
+            left.merge(right)
+            right.merge(tx)
+            let expected = other == .settle ? TxCommit.settle : .settleKeepScroll
+            #expect(left.commitKind == expected && right.commitKind == expected)
         }
     }
 

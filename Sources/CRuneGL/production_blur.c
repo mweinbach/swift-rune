@@ -19,11 +19,14 @@ typedef struct {
 struct RuneGLBlur {
     const RuneGLAPI *gl;
     GLuint program, vao;
-    GLint mode, additive, domain, dest, map, region, axis, count, taps, blend;
+    GLint mode, byte_pyramid, additive, domain, dest, map, region, axis, count, taps, tap_base, blend;
+    float kernel_sigma, kernel_sx, kernel_sy;
+    int tap_counts[2], tap_offset, packed, layer_passes;
+    uint64_t kernel_writes;
     BlurTarget scratch[2], down[MIP_COUNT], up[MIP_COUNT-1], output;
     BlurTarget pool[BLUR_POOL_MAX];
     size_t pool_count;
-    uint64_t pool_bytes;
+    uint64_t pool_bytes, epoch;
 };
 
 static int fail(char *error, size_t capacity, const char *message) {
@@ -46,6 +49,7 @@ RuneGLBlur *rune_gl_blur_create(const RuneGLAPI *gl, int es, const char *fullscr
     gl->Uniform1i(gl->GetUniformLocation(b->program, "uSource"), 0);
     gl->Uniform1i(gl->GetUniformLocation(b->program, "uFine"), 1);
     b->mode = gl->GetUniformLocation(b->program, "uMode");
+    b->byte_pyramid = gl->GetUniformLocation(b->program, "uBytePyramid");
     b->additive = gl->GetUniformLocation(b->program, "uAdditive");
     b->domain = gl->GetUniformLocation(b->program, "uDomain");
     b->dest = gl->GetUniformLocation(b->program, "uDest");
@@ -54,6 +58,7 @@ RuneGLBlur *rune_gl_blur_create(const RuneGLAPI *gl, int es, const char *fullscr
     b->axis = gl->GetUniformLocation(b->program, "uAxis");
     b->count = gl->GetUniformLocation(b->program, "uCount");
     b->taps = gl->GetUniformLocation(b->program, "uTaps[0]");
+    b->tap_base = gl->GetUniformLocation(b->program, "uTapBase");
     b->blend = gl->GetUniformLocation(b->program, "uBlend");
     return b;
 }
@@ -100,6 +105,26 @@ static void park_target(RuneGLBlur *b, BlurTarget *t) {
     *t = (BlurTarget){0};
 }
 
+void rune_gl_blur_resources(const RuneGLBlur *b, RuneGLResources *out) {
+    if (!b) return;
+    for (size_t i = 0; i < b->pool_count; ++i)
+        rune_gl_add_resource(&out->blur, target_bytes(b->pool[i]));
+    for (int i = 0; i < 2; ++i) rune_gl_add_resource(&out->blur, target_bytes(b->scratch[i]));
+    rune_gl_add_resource(&out->pyramid, target_bytes(b->output));
+    for (int i = 0; i < MIP_COUNT; ++i) rune_gl_add_resource(&out->pyramid, target_bytes(b->down[i]));
+    for (int i = 0; i < MIP_COUNT - 1; ++i) rune_gl_add_resource(&out->pyramid, target_bytes(b->up[i]));
+}
+
+int rune_gl_layer_blur_passes(const RuneGLBlur *b) {
+    return b ? b->layer_passes : 0;
+}
+
+RuneGLLayerBlurStats rune_gl_blur_stats(const RuneGLBlur *b) {
+    if (!b) return (RuneGLLayerBlurStats){0};
+    return (RuneGLLayerBlurStats){(uint32_t)b->scratch[1].width, (uint32_t)b->scratch[1].height,
+        (uint32_t)b->scratch[0].width, (uint32_t)b->scratch[0].height, b->kernel_writes};
+}
+
 uint64_t rune_gl_blur_bytes(const RuneGLBlur *b) {
     if (!b) return 0;
     uint64_t bytes = b->pool_bytes + target_bytes(b->output) + target_bytes(b->scratch[0]) + target_bytes(b->scratch[1]);
@@ -108,13 +133,30 @@ uint64_t rune_gl_blur_bytes(const RuneGLBlur *b) {
     return bytes;
 }
 
-void rune_gl_blur_rest(RuneGLBlur *b) {
+uint64_t rune_gl_blur_epoch(const RuneGLBlur *b) { return b ? b->epoch : 0; }
+
+static void invalidate_pyramid(RuneGLBlur *b) {
+    if (++b->epoch == 0) ++b->epoch;
+}
+
+void rune_gl_blur_drop_pyramid(RuneGLBlur *b) {
     if (!b) return;
-    for (int i = 0; i < 2; ++i) release_target(b->gl, &b->scratch[i]);
+    invalidate_pyramid(b);
+    b->packed = 0;
     for (int i = 0; i < MIP_COUNT; ++i) release_target(b->gl, &b->down[i]);
     for (int i = 0; i < MIP_COUNT-1; ++i) release_target(b->gl, &b->up[i]);
     release_target(b->gl, &b->output);
+}
+
+void rune_gl_blur_drop_scratch(RuneGLBlur *b) {
+    if (!b) return;
+    for (int i = 0; i < 2; ++i) release_target(b->gl, &b->scratch[i]);
     trim_pool(b, 0);
+}
+
+void rune_gl_blur_rest(RuneGLBlur *b) {
+    rune_gl_blur_drop_pyramid(b);
+    rune_gl_blur_drop_scratch(b);
 }
 
 void rune_gl_blur_destroy(RuneGLBlur *b) {
@@ -171,14 +213,16 @@ static void draw(RuneGLBlur *b, int mode, const BlurTarget *dst, GLuint src, GLu
     gl->ActiveTexture(GL_TEXTURE1);
     gl->BindTexture(GL_TEXTURE_2D, fine ? fine : src);
     gl->Uniform1i(b->mode, mode);
+    if (mode == DOWN || mode == UP) gl->Uniform1i(b->byte_pyramid, dst->format == GL_RGBA8);
+    rune_gl_note_render_pass(gl);
+    rune_gl_note_draw(gl);
     gl->DrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-static void set_kernel(RuneGLBlur *b, float sigma, float scale, int vertical) {
+static int make_kernel(float pairs[][4], float sigma, float scale) {
     float variance = (scale*scale - 1.0f)*0.25f;
     float effective = sqrtf(fmaxf(1e-6f, sigma*sigma - variance))/scale;
     float weights[MAX_TAPS*2] = {1};
-    float pairs[MAX_TAPS][4] = {{0, 1, 0, 0}};
     int radius = (int)fminf(MAX_TAPS*2-2, ceilf(3.0f*effective));
     float sum = 1;
     for (int k = 1; k <= radius; ++k) {
@@ -194,12 +238,78 @@ static void set_kernel(RuneGLBlur *b, float sigma, float scale, int vertical) {
         pairs[count][1] = combined/sum;
         ++count;
     }
+    return count;
+}
+
+// Adjacent passes use the same program. Pack both axes when they fit in
+// its existing 128 vec4 table and keep that table through subsequent frames.
+// A host-provided legacy shader can still use a single set at offset zero.
+static void prepare_kernels(RuneGLBlur *b, float sigma, float sx, float sy) {
+    if (b->packed && b->kernel_sigma == sigma && b->kernel_sx == sx && b->kernel_sy == sy) return;
+    b->packed = 0;
+    if (b->tap_base < 0) return;
+    float pairs[2 * MAX_TAPS][4] = {{0}};
+    int horizontal = make_kernel(pairs, sigma, sx);
+    int offset = sx == sy ? 0 : horizontal;
+    int vertical = offset ? make_kernel(pairs + offset, sigma, sy) : horizontal;
+    if (offset + vertical > MAX_TAPS) return;
+    b->gl->Uniform4fv(b->taps, offset + vertical, &pairs[0][0]);
+    b->kernel_writes++;
+    b->kernel_sigma = sigma;
+    b->kernel_sx = sx;
+    b->kernel_sy = sy;
+    b->tap_counts[0] = horizontal;
+    b->tap_counts[1] = vertical;
+    b->tap_offset = offset;
+    b->packed = 1;
+}
+
+static void set_kernel(RuneGLBlur *b, float sigma, float scale, int vertical) {
     b->gl->Uniform2f(b->axis, vertical ? 0 : 1, vertical ? 1 : 0);
-    b->gl->Uniform1i(b->count, count);
-    b->gl->Uniform4fv(b->taps, count, &pairs[0][0]);
+    if (b->packed) {
+        b->gl->Uniform1i(b->tap_base, vertical ? b->tap_offset : 0);
+        b->gl->Uniform1i(b->count, b->tap_counts[vertical]);
+    } else {
+        float pairs[MAX_TAPS][4] = {{0}};
+        int count = make_kernel(pairs, sigma, scale);
+        b->gl->Uniform1i(b->tap_base, 0);
+        b->gl->Uniform1i(b->count, count);
+        b->gl->Uniform4fv(b->taps, count, &pairs[0][0]);
+        b->kernel_writes++;
+    }
 }
 
 static int bucket(int n) { return ((n + BUCKET-1) / BUCKET) * BUCKET; }
+
+// Sizes are bounded by the maximum source texture plus its 3-sigma
+// margin. Keep a fitting allocation up to four times the requested area.
+static void work_target_size(const BlurTarget *held, int rw, int rh, int cw, int ch,
+                             int *allocated_width, int *allocated_height) {
+    int w = bucket(rw), h = bucket(rh);
+    if (w > cw) w = cw;
+    if (h > ch) h = ch;
+    int64_t limit = (int64_t)w * h * 4;
+    int x = held->width, y = held->height;
+    if (x > 0 && y > 0 && (int64_t)x * y <= limit) {
+        if (x < w) x = 2*x > w ? 2*x : w;
+        if (y < h) y = 2*y > h ? 2*y : h;
+        if (x > cw) x = cw;
+        if (y > ch) y = ch;
+        if ((int64_t)x * y <= limit) { w = x; h = y; }
+    }
+    *allocated_width = w;
+    *allocated_height = h;
+}
+
+// Intermediates can be larger than the logical work extent. Keep the
+// rendered tile at the top left for the same texture orientation as UI.
+static void draw_work(RuneGLBlur *b, int mode, const BlurTarget *dst, GLuint source, int rw, int rh) {
+    const RuneGLAPI *gl = b->gl;
+    gl->Enable(GL_SCISSOR_TEST);
+    gl->Scissor(0, dst->height - rh, rw, rh);
+    draw(b, mode, dst, source, 0);
+    gl->Disable(GL_SCISSOR_TEST);
+}
 
 /* Only reconstruct the region that the compositor will sample. Clearing before
  * applying the scissor prevents prior contents from leaking into a rotated group. */
@@ -236,39 +346,51 @@ static int layer_blur(RuneGLBlur *b, GLenum format, const BlurTarget *dst, GLuin
         gl->Clear(GL_COLOR_BUFFER_BIT);
         return 1;
     }
-    int w = bucket((int)(right-x)), h = bucket((int)(bottom-y));
+    int w = (int)(right-x), h = (int)(bottom-y);
     float reduction = fminf(8.0f, fmaxf(sigma/3.0f, 1.0f));
     int rw = (int)ceilf(w/reduction), rh = (int)ceilf(h/reduction);
     float sx = (float)w/rw, sy = (float)h/rh;
     // At full resolution the horizontal pass finishes reading the layer.
     // Write the vertical pass back to that surface, keeping one scratch texture.
-    int in_place = rw == width && rh == height && sx == 1 && sy == 1 && x == 0 && y == 0;
-    if (!resize_target(b, &b->scratch[1], rw, rh, format, error, capacity)) return 0;
-    if (!in_place && !resize_target(b, &b->scratch[0], rw, rh, format, error, capacity)) return 0;
+    int reduced = rw != w || rh != h;
+    int in_place = !reduced && x == 0 && y == 0;
+    b->layer_passes = in_place ? 2 : reduced ? 4 : 3;
+    int aw, ah;
+    work_target_size(&b->scratch[1], rw, rh, width > rw ? width : rw, height > rh ? height : rh, &aw, &ah);
+    if (!resize_target(b, &b->scratch[1], aw, ah, format, error, capacity)) return 0;
+    if (in_place) {
+        if (b->scratch[0].texture) release_target(gl, &b->scratch[0]);
+    } else if (!resize_target(b, &b->scratch[0], aw, ah, format, error, capacity)) return 0;
+    prepare_kernels(b, sigma, sx, sy);
     gl->Uniform1i(b->additive, additive);
     gl->Uniform4f(b->domain, x, y, (float)w, (float)h);
-    if (rw != w || rh != h) {
+    if (reduced) {
         gl->Uniform4f(b->map, sx, sy, 0, 0);
-        draw(b, PREFILTER, &b->scratch[0], source, 0);
+        draw_work(b, PREFILTER, &b->scratch[0], source, rw, rh);
         source = b->scratch[0].texture;
         gl->Uniform4f(b->domain, 0, 0, (float)rw, (float)rh);
+        gl->Uniform1i(b->additive, 0);
     }
     set_kernel(b, sigma, sx, 0);
-    draw(b, GAUSSIAN, &b->scratch[1], source, 0);
+    draw_work(b, GAUSSIAN, &b->scratch[1], source, rw, rh);
     set_kernel(b, sigma, sy, 1);
+    gl->Uniform1i(b->additive, 0);
     gl->Uniform4f(b->domain, 0, 0, (float)rw, (float)rh);
     if (in_place) {
         resolve(b, dst, GAUSSIAN, b->scratch[1].texture, x, y, right, bottom);
         return 1;
     }
-    draw(b, GAUSSIAN, &b->scratch[0], b->scratch[1].texture, 0);
+    draw_work(b, GAUSSIAN, &b->scratch[0], b->scratch[1].texture, rw, rh);
     gl->Uniform4f(b->map, 1/sx, 1/sy, -x/sx, -y/sy);
     resolve(b, dst, RESAMPLE, b->scratch[0].texture, x, y, right, bottom);
     return 1;
 }
 
+#include "blur_batch.inc"
+
 static int backdrop_blur(RuneGLBlur *b, GLenum format, int width, int height, GLuint source,
                          const float *rect, float sigma, char *error, size_t capacity) {
+    invalidate_pyramid(b);
     static const float sigmas[MIP_COUNT] = {1.58f, 4.53f, 9.62f, 19.51f, 39.15f, 78.36f, 156.2f};
     float s = fminf(sigmas[MIP_COUNT-1], fmaxf(sigmas[0], sigma));
     int n = 1;
@@ -314,6 +436,7 @@ int rune_gl_blur_draw(RuneGLBlur *b, GLenum format, int width, int height, GLuin
     if (!b || !rect || !result || width < 1 || height < 1 || width > 16384 || height > 16384)
         return fail(error, capacity, "Invalid Rune production blur target");
     *result = source;
+    b->layer_passes = 0;
     if (sigma <= (backdrop ? 0.0f : 0.05f)) return 1;
     if (backdrop && (rect[0]+rect[2] <= 0 || rect[1]+rect[3] <= 0 ||
                      rect[0] >= width || rect[1] >= height)) return 1;

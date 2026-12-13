@@ -44,6 +44,12 @@ async function verify(api) {
     const canvas = document.createElement('canvas'), reference = document.createElement('canvas');
     const driver = await create(canvas), oracle = await create(reference);
     const writes = trackWrites(driver), summary = [];
+    // Independent whole-stream oracle, including covered items.
+    const prepare = oracle.instanceUploads.prepare.bind(oracle.instanceUploads);
+    oracle.instanceUploads.prepare = (...args) => {
+        prepare(...args);
+        oracle.instanceUploads.occludedBy = null;
+    };
     const reader = new OffscreenCanvas(width,height).getContext('2d',{willReadFrequently:true});
     const read = (d, view, packet) => {
         d.draw(packet.buffer,0,packet.length);
@@ -87,6 +93,16 @@ async function verify(api) {
         report('growth',[[0,1030]],true);
         cells.length = 512;
         report('shrink',[],true);
+        const cover = new Float32Array(32);
+        cover.set([0,0,128,128]); cover.set([1,0,0,1],8);
+        cover.set([0,0,0,1],16); cover.set([0,0,128,128],24);
+        cells.push(cover);
+        const modal = report('opaque modal',[[512,513]],true);
+        if (!driver.instanceUploads.occludedBy || driver.instanceUploads.occludedBy[100] !== 512 ||
+            at(modal,17,13) !== '255,0,0,255') throw Error(api+' missing visibility map');
+        cover[8] = cover[11] = 0.5;
+        const faded = report('transparent modal',[[512,513]],false);
+        if (driver.instanceUploads.occludedBy || at(faded,17,13) === '255,0,0,255') throw Error(api+' stale occlusion');
         return {renderer:driver.info.renderer,instanceBytes:summary};
     } finally { driver.dispose(); oracle.dispose(); }
 }

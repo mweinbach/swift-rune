@@ -19,6 +19,8 @@ public struct MermaidTheme: Hashable, Sendable {
     public internal(set) var minScale: Float
     /// Maximum parsed items (400 by default, clamped to `1...1_500`).
     public internal(set) var maxItems: Int
+    public private(set) var analyticFills = false
+    public private(set) var pathBudget = PathBudget.default
 
     public init(
         text: Color,
@@ -90,6 +92,21 @@ public struct MermaidTheme: Hashable, Sendable {
         return copy
     }
 
+    /// Preserve Bézier curves for supported node fills. Defaults to sampled fills.
+    /// Oversized or unsupported paths still render with triangulated geometry.
+    public func analyticFills(_ enabled: Bool) -> MermaidTheme {
+        var copy = self
+        copy.analyticFills = enabled
+        return copy
+    }
+
+    /// Limit curve complexity and projected area when analytic fills are enabled.
+    public func pathBudget(_ budget: PathBudget) -> MermaidTheme {
+        var copy = self
+        copy.pathBudget = budget
+        return copy
+    }
+
     public func hash(into hasher: inout Hasher) {
         hasher.combine(text)
         hasher.combine(muted)
@@ -106,6 +123,8 @@ public struct MermaidTheme: Hashable, Sendable {
         hasher.combine(bits)
         hasher.combine(minScale.bitPattern)
         hasher.combine(maxItems)
+        hasher.combine(analyticFills)
+        hasher.combine(pathBudget)
     }
 }
 
@@ -156,13 +175,13 @@ public struct MermaidDrawing<State> {
     /// measured `<text>` labels) as a static, self-contained framed-card SVG document.
     public func toSvg() -> String {
         guard let shared, let style else { return "" }
-        return MermaidSVG.render(shared.scene, paint: style, framed: true)
+        return shared.svg(style, framed: true)
     }
 
     /// Like `toSvg()`, without the surrounding surface card frame or card padding.
     public func toSvgBare() -> String {
         guard let shared, let style else { return "" }
-        return MermaidSVG.render(shared.scene, paint: style, framed: false)
+        return shared.svg(style, framed: false)
     }
 }
 
@@ -180,6 +199,7 @@ enum MermaidLimits {
     static let maxDepth = 8
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 /// Strips one pair of surrounding `"..."` quotes (unescaping `\"`), then runs `clean`.
 func cleanQuoted(_ s: String) -> String {
     let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -205,81 +225,83 @@ func parseTitleRest(_ s: String) -> String? {
     return t.isEmpty ? nil : t
 }
 
-/// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.
+/// The grammar's keywords are ASCII. Never case-fold the identifier or label
+/// following a keyword, even when it is long or contains non-ASCII text.
+func mermaidPrefix<Bytes: Collection>(_ bytes: Bytes, _ lowercase: String) -> Bool where Bytes.Element == UInt8 {
+    bytes.starts(with: lowercase.utf8) { byte, expected in
+        (byte >= 65 && byte <= 90 ? byte + 32 : byte) == expected
+    }
+}
+
+func mermaidLowerASCII(_ text: String, limit: Int) -> String? {
+    guard text.utf8.count <= limit else { return nil }
+    var uppercase = false
+    for byte in text.utf8 {
+        guard byte < 128 else { return nil }
+        if byte >= 65 && byte <= 90 { uppercase = true }
+    }
+    return uppercase ? text.lowercased() : text
+}
+
+/// Mermaid label markup to plain text, including HTML breaks, escaped
+/// newlines, entity codes and markdown-string backticks.
 func clean(_ s: String) -> String {
-    var str = s.trimmingCharacters(in: .whitespacesAndNewlines)
-    // A markdown string's wrapping pair; backticks inside it mark code (`MermaidCode`).
-    if str.count >= 2, str.hasPrefix("`"), str.hasSuffix("`") {
-        let inner = str.dropFirst().dropLast()
-        if !inner.contains("`") {
-            str = String(inner)
-        }
+    let text = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    var bytes = text.utf8[...]
+    if bytes.count >= 2, bytes.first == UInt8(ascii: "`"), bytes.last == UInt8(ascii: "`") {
+        let inner = bytes.dropFirst().dropLast()
+        if !inner.contains(UInt8(ascii: "`")) { bytes = inner }
     }
-    var out = ""
-    out.reserveCapacity(str.count)
-    var idx = str.startIndex
-    while idx < str.endIndex {
-        let ch = str[idx]
-        if ch == "<" || ch == "#" || ch == "&" || ch == "\\" {
-            let rest = str[idx...]
-            let lower = rest.prefix(6).lowercased()
-            if lower.hasPrefix("<br>") {
-                out.append("\n")
-                idx = str.index(idx, offsetBy: 4)
-                continue
-            } else if lower.hasPrefix("<br/>") {
-                out.append("\n")
-                idx = str.index(idx, offsetBy: 5)
-                continue
-            } else if lower.hasPrefix("<br />") {
-                out.append("\n")
-                idx = str.index(idx, offsetBy: 6)
-                continue
-            } else if rest.hasPrefix("\\n") {
-                out.append("\n")
-                idx = str.index(idx, offsetBy: 2)
-                continue
-            } else if rest.hasPrefix("#quot;") {
-                out.append("\"")
-                idx = str.index(idx, offsetBy: 6)
-                continue
-            } else if rest.hasPrefix("#59;") {
-                out.append(";")
-                idx = str.index(idx, offsetBy: 4)
-                continue
-            } else if rest.hasPrefix("#35;") {
-                out.append("#")
-                idx = str.index(idx, offsetBy: 4)
-                continue
-            } else if rest.hasPrefix("&amp;") {
-                out.append("&")
-                idx = str.index(idx, offsetBy: 5)
-                continue
-            } else if rest.hasPrefix("&lt;") {
-                out.append("<")
-                idx = str.index(idx, offsetBy: 4)
-                continue
-            } else if rest.hasPrefix("&gt;") {
-                out.append(">")
-                idx = str.index(idx, offsetBy: 4)
-                continue
-            } else if rest.hasPrefix("&quot;") {
-                out.append("\"")
-                idx = str.index(idx, offsetBy: 6)
-                continue
-            } else if rest.hasPrefix("&apos;") || rest.hasPrefix("#apos;") {
-                out.append("'")
-                idx = str.index(idx, offsetBy: 6)
-                continue
-            }
+    var plain: [UInt8] = []
+    plain.reserveCapacity(bytes.count)
+    while let i = bytes.firstIndex(where: {
+        $0 == UInt8(ascii: "<") || $0 == UInt8(ascii: "#") ||
+        $0 == UInt8(ascii: "&") || $0 == UInt8(ascii: "\\")
+    }) {
+        plain.append(contentsOf: bytes[..<i])
+        bytes = bytes[i...]
+        let (value, count): (UInt8, Int)
+        if mermaidPrefix(bytes, "<br>") {
+            (value, count) = (UInt8(ascii: "\n"), 4)
+        } else if mermaidPrefix(bytes, "<br/>") {
+            (value, count) = (UInt8(ascii: "\n"), 5)
+        } else if mermaidPrefix(bytes, "<br />") {
+            (value, count) = (UInt8(ascii: "\n"), 6)
+        } else if bytes.starts(with: "\\n".utf8) {
+            (value, count) = (UInt8(ascii: "\n"), 2)
+        } else if bytes.starts(with: "#quot;".utf8) || bytes.starts(with: "&quot;".utf8) {
+            (value, count) = (UInt8(ascii: "\""), 6)
+        } else if bytes.starts(with: "#59;".utf8) {
+            (value, count) = (UInt8(ascii: ";"), 4)
+        } else if bytes.starts(with: "#35;".utf8) {
+            (value, count) = (UInt8(ascii: "#"), 4)
+        } else if bytes.starts(with: "&amp;".utf8) {
+            (value, count) = (UInt8(ascii: "&"), 5)
+        } else if bytes.starts(with: "&lt;".utf8) {
+            (value, count) = (UInt8(ascii: "<"), 4)
+        } else if bytes.starts(with: "&gt;".utf8) {
+            (value, count) = (UInt8(ascii: ">"), 4)
+        } else if bytes.starts(with: "&apos;".utf8) || bytes.starts(with: "#apos;".utf8) {
+            (value, count) = (UInt8(ascii: "'"), 6)
+        } else {
+            (value, count) = (bytes[i], 1)
         }
-        out.append(ch)
-        idx = str.index(after: idx)
+        plain.append(value)
+        bytes = bytes.dropFirst(count)
     }
-    return out
-        .split(separator: "\n", omittingEmptySubsequences: false)
-        .map { $0.trimmingCharacters(in: .whitespaces) }
-        .joined(separator: "\n")
+    plain.append(contentsOf: bytes)
+
+    // Rust lines() omits the single empty line after the last newline.
+    var result = ""
+    result.reserveCapacity(plain.count)
+    var start = 0
+    while start < plain.count {
+        let end = plain[start...].firstIndex(of: UInt8(ascii: "\n")) ?? plain.count
+        if start > 0 { result.append("\n") }
+        result += String(decoding: plain[start..<end], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        start = end + 1
+    }
+    return result
 }
 
 // MARK: - Lexing & Statement Splitting
@@ -374,3 +396,4 @@ struct StringScanner {
         }
     }
 }
+#endif

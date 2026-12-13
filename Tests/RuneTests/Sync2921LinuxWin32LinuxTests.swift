@@ -211,6 +211,13 @@ final class Sync2921LinuxWin32LinuxTests: XCTestCase {
         XCTAssertEqual(PlatformTextScale.parseEnv(" 1.25 "), 1.25)
     }
 
+    func testWin32ExactCredentialTargetNames() {
+        let target = Win32Credentials.accountTargetName(service: "é:s", account: "Alice")
+        XCTAssertEqual(target, "rune:acct:4:é:s:Alice#48bfdad5b05f5012420627d08f58e022")
+        XCTAssertNotEqual(target.lowercased(), Win32Credentials.accountTargetName(service: "é:s", account: "alice").lowercased())
+        XCTAssertNotEqual(target, Win32Credentials.accountTargetName(service: "é", account: "s:Alice"))
+    }
+
     func testLinuxSecretServicePowerDBusAndWaylandShortcuts() throws {
         struct MockOps: LinuxSecretServiceOps {
             var items: [String: (account: String, secret: [UInt8], modified: UInt64, locked: Bool)] = [:]
@@ -263,6 +270,31 @@ final class Sync2921LinuxWin32LinuxTests: XCTestCase {
         XCTAssertThrowsError(try LinuxSecretService.readWith(ops: &ops, service: "dev.rune.Test")) { err in
             XCTAssertEqual(err as? CredentialError, .denied)
         }
+
+        // Exact reads ignore newer accounts and never prompt for someone else's locked item.
+        let service = "dev.rune.Test"
+        ops.items["/other/case"] = ("Alice", [4], 400, false)
+        ops.items["/other/duplicate"] = ("alice", [5], 201, false)
+        let exact = try LinuxSecretService.readAccountWith(ops: &ops, service: service, account: "alice")
+        XCTAssertEqual(exact?.secret, [5])
+        XCTAssertNil(try LinuxSecretService.readAccountWith(ops: &ops, service: service, account: "missing"))
+        XCTAssertThrowsError(try LinuxSecretService.readAccountWith(ops: &ops, service: service, account: "bob"))
+
+        // Write cleanup leaves locked duplicates alone. Explicit deletion removes those too.
+        ops.denyUnlock = false
+        ops.items["/locked/duplicate"] = ("alice", [6], 99, true)
+        ops.deleted.removeAll()
+        try LinuxSecretService.writeAccountWith(ops: &ops, service: service, account: "alice", secret: [7])
+        XCTAssertEqual(ops.deleted, ["/other/duplicate"])
+        let updated = try LinuxSecretService.readAccountWith(ops: &ops, service: service, account: "alice")
+        XCTAssertEqual(updated?.secret, [7])
+        XCTAssertTrue(try LinuxSecretService.deleteAccountWith(ops: &ops, service: service, account: "alice"))
+        XCTAssertFalse(try LinuxSecretService.deleteAccountWith(ops: &ops, service: service, account: "alice"))
+        XCTAssertEqual(Set(ops.items.keys), ["/locked/1", "/other/case"])
+
+        // D-Bus compares the UTF-8 attributes byte for byte, including normalization.
+        ops.items["/other/accent"] = ("é", [8], 500, false)
+        XCTAssertNil(try LinuxSecretService.readAccountWith(ops: &ops, service: service, account: "e\u{301}"))
 
         // Logind power & lock dedup.
         XCTAssertEqual(LinuxPowerEvents.mapLogindPrepareForSleep(true), .willSleep)

@@ -131,9 +131,12 @@ public struct HapticQueue: Sendable, Equatable {
     /// Drains all pending haptics in FIFO order (`Haptics::take`).
     public mutating func take() -> [Haptic] {
         guard countStorage > 0 else { return [] }
+        let first = min(countStorage, HapticConstants.maxPending - head)
         var out: [Haptic] = []
         out.reserveCapacity(countStorage)
-        drainInto { out.append($0) }
+        out.append(contentsOf: ring[head..<(head + first)])
+        out.append(contentsOf: ring[..<(countStorage - first)])
+        clear()
         return out
     }
 
@@ -153,8 +156,36 @@ public struct HapticQueue: Sendable, Equatable {
     }
 }
 
-/// Convenience aliases matching upstream `ImpactStrength::Soft` / `Rigid` onto Wave 1A's `ImpactStrength`.
-public extension ImpactStrength {
-    static let soft: ImpactStrength = .light
-    static let rigid: ImpactStrength = .heavy
+/// Semantic outcome of an action, independent of whether an OS haptic can play.
+public enum HapticNotification: String, Sendable, Hashable, Codable {
+    case success, warning, error
+}
+
+public extension Haptic {
+    /// Forms the same cue as the original Swift `.success`, `.warning` and `.error` spellings.
+    static func notify(_ outcome: HapticNotification) -> Self {
+        switch outcome {
+        case .success: return .success
+        case .warning: return .warning
+        case .error: return .error
+        }
+    }
+}
+
+public extension HapticOutcome {
+    // Keep the established delivery-result type and expose the Rust-qualified
+    // notification values without admitting .throttled as a notification.
+    static let success = HapticNotification.success
+    static let warning = HapticNotification.warning
+    static let error = HapticNotification.error
+}
+
+extension Runtime {
+    /// Native hosts drain even on unchanged frames, which can carry boundary
+    /// feedback. Hidden, prewarming and offscreen work consumes cues silently.
+    internal func flushWindowHaptics(play: Bool, perform: (Haptic) -> Void = { AppleHaptics.perform($0) }) {
+        guard !sync2921.pendingHaptics.isEmpty else { return }
+        let visible = play && liveVisible && !OffscreenScope.dialogsSuppressed
+        sync2921.pendingHaptics.flush(play: visible, openUrlsNatively: true, perform: perform)
+    }
 }

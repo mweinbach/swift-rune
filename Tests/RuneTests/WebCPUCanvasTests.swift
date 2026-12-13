@@ -3,6 +3,46 @@ import Testing
 @testable import Rune
 
 @Suite struct WebCPUCanvasTests {
+    @MainActor
+    @Test func explicitlyChosenCPUReplaysByteSurfacesInPainterOrder() throws {
+        let surface = NativeSurface()
+        func show(_ bgra: [UInt8], _ id: UInt64) throws {
+            try surface.pushBytes(ByteFrame(width: 1, height: 1, format: .bgra, color: .srgb,
+                                            planes: [Data(bgra)]), frameId: id)
+        }
+        try show([0, 0, 255, 255], 1)
+        let spec = AppSpec(size: Vec2(32, 24), state: surface,
+                           setupState: { state, waker in state.setWaker { waker.wake() } }) { state, _ in
+            el().sizeFull().bg(.black).nativeSurface(state, .stretch)
+                .child(el().size(8, 24).bg(.white))
+        }
+        let host = WebAppHost(spec: spec)
+        let session = WebBrowserSession(host)
+        host.runtime.waker.setCallback(host.appWakeGate.makeCallback { true })
+        func read(at time: Double, force: Bool) throws -> [UInt8] {
+            let canvas = try #require(try session.cpuFrame(at: time, force: force, referenceSurfaces: true))
+            #expect(!canvas.blockedOnGPU)
+            #expect(canvas.rects == [[0, 0, 32, 24]])
+            let bytes = UnsafeMutableRawPointer.allocate(byteCount: 128, alignment: 8)
+            defer { bytes.deallocate() }
+            let length = canvas.copyRGBA(rect: 0, row: 12, count: 1) { $0 <= 128 ? bytes : nil }
+            try #require(length == 128)
+            let row = Array(UnsafeBufferPointer(start: bytes.assumingMemoryBound(to: UInt8.self), count: length))
+            #expect(Array(row[12..<16]) == [255, 255, 255, 255])
+            return Array(row[64..<68])
+        }
+        let first = try read(at: 0, force: true)
+        #expect(first == [255, 0, 0, 255])
+        try show([0, 255, 0, 255], 2)
+        #expect(host.appWakeGate.isPending)
+        let second = try read(at: 0.1, force: false)
+        #expect(second == [0, 255, 0, 255])
+        surface.clear()
+        #expect(host.appWakeGate.isPending)
+        let cleared = try read(at: 0.2, force: false)
+        #expect(cleared == [0, 0, 0, 255])
+    }
+
     @Test func dirtyStripsRecolorResizeAndDeferNativeSurfaces() throws {
         let canvas = WebCPUCanvas()
         let pixelRect = RenderInstance(rect: SIMD4(12, 10, 8, 6), fill: SIMD4(1, 0, 0, 1),

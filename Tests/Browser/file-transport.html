@@ -1,0 +1,107 @@
+<!doctype html><meta charset="utf-8">
+<title>Browser file transport</title>
+<canvas id="scene" style="width:120px;height:80px"></canvas><pre id="result">Running</pre>
+<script type="module">
+import { mountRuneBrowser, pickedFile } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const canvas = document.querySelector('canvas'), result = document.querySelector('#result');
+const memory = new WebAssembly.Memory({ initial: 1 });
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+const commands = [], replies = [], events = [], claims = new Set();
+let requests = [], selected, app;
+function output(data) {
+    const bytes = encoder.encode(JSON.stringify(data));
+    new Uint8Array(memory.buffer, 0, bytes.length).set(bytes);
+    return bytes.length;
+}
+const instance = {exports: {
+    memory, rune_web_enable() {}, __main_void: () => 0, rune_web_buffer: () => 0,
+    rune_web_field: () => 0, rune_web_frame: () => 0,
+    rune_web_config: () => output({canvasId:'scene'}),
+    rune_web_file_dialog: () => requests.length ? output(requests.splice(0)) : 0,
+    rune_web_file_offer: () => 1,
+    rune_web_file_settle: id => claims.has(id) ? 1 : 0,
+    rune_web_file_next() {
+        if (!commands.length) return 0;
+        const [operation, id, ticket, limit, bytes = []] = commands.shift();
+        new Uint32Array(memory.buffer, 0, 4).set([operation, id, ticket, limit]);
+        new Uint8Array(memory.buffer, 16, bytes.length).set(bytes);
+        return 16 + bytes.length;
+    },
+    rune_web_file_finish(ticket, ok, count) {
+        replies.push([ticket, ok, [...new Uint8Array(memory.buffer, 0, count)]]);
+    },
+    rune_web_event(size) {
+        const event = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, 0, size)));
+        if (event.kind !== 'fileDialog') return 1;
+        events.push(event);
+        if (event.files?.length) {
+            selected = event.files[0].id;
+            claims.add(selected);
+            if (event.id === 7) commands.push([1, selected, 1, 3], [1, selected, 2, 2]);
+            if (event.id === 10) commands.push([2, selected, 3, 0, [5, 8]], [1, selected, 4, 2]);
+        }
+        return 1;
+    }
+}};
+const check = (value, why) => { if (!value) throw Error(why); };
+const wait = async predicate => {
+    const end = performance.now() + 5000;
+    while (!predicate()) {
+        if (performance.now() > end) throw Error('Timed out ' + JSON.stringify({events, replies}));
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+};
+const input = () => document.querySelector('input[type=file]');
+function activate(request) {
+    if (request) requests.push(request);
+    canvas.dispatchEvent(new KeyboardEvent('keydown', {key:'a', code:'KeyA'}));
+}
+try {
+    // Suppress the native file chooser while exercising a real browser FileList and File.
+    document.addEventListener('click', event => {
+        if (event.target.matches('input[type=file]')) event.preventDefault();
+    }, true);
+    app = mountRuneBrowser(null, instance, {backend: 'cpu'});
+    await app.ready;
+    activate({id: 7, kind: 'open', title: 'Upload notes', multiple: true,
+        filters: [{name:'Notes', extensions:['md', 'text/plain']}]});
+    await wait(input);
+    check(input().multiple && input().accept.includes('.md') && input().accept.includes('text/plain'), 'filters');
+    check(input().getAttribute('aria-label') === 'Upload notes', 'accessibility label');
+    const transfer = new DataTransfer();
+    const file = new File([new Uint8Array([2, 3, 4])], 'notes.md', {type:'text/plain'});
+    transfer.items.add(file);
+    transfer.items.add(new File(['x'], 'other.txt'));
+    input().files = transfer.files;
+    input().dispatchEvent(new Event('change'));
+    await wait(() => replies.length === 2);
+    const [first, other] = events[0].files;
+    check(first.name === file.name && first.type === file.type && first.size === file.size, 'metadata');
+    check(pickedFile(first.id) && !pickedFile(other.id), 'settlement');
+    check(JSON.stringify(replies) === '[[1,1,[2,3,4]],[2,0,[]]]', 'size bound');
+    commands.push([3, first.id, 0, 0]);
+    activate({id: 8, kind: 'open'});
+    await wait(() => input() && !pickedFile(first.id));
+    activate({id: 9, kind: 'open'});
+    await wait(() => events.some(event => event.id === 8 && event.cancel));
+    input().dispatchEvent(new Event('cancel'));
+    await wait(() => events.some(event => event.id === 9 && event.cancel));
+    let stored;
+    window.showSaveFilePicker = async () => ({
+        name: 'output.bin',
+        async createWritable() {
+            return { async write(bytes) { stored = bytes; }, async close() {} };
+        },
+        async getFile() { return new File([stored], 'output.bin'); }
+    });
+    activate({id: 10, kind:'save', fileName:'output.bin'});
+    await wait(() => replies.length === 4);
+    check(JSON.stringify(replies.slice(2)) === '[[3,1,[]],[4,1,[5,8]]]', 'write then read');
+    check(pickedFile(selected), 'owned until disposal');
+    app.dispose();
+    check(!pickedFile(selected), 'release on disposal');
+    result.textContent = 'PASS picker metadata, claimed file lifetime, bounded reads, concurrent cancellation and save ordering';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally { app?.dispose(); }
+</script>

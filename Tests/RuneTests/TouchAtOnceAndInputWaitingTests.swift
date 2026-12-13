@@ -237,18 +237,23 @@ struct TouchAtOnceAndInputWaitingTests {
     /// Plain content, an `onPointerMove` target, a hover target, a button, a plain scroll
     /// viewport and an `onWheel` region, top to bottom, 50 points each.
     private func movesRig() -> Runtime<Moves> {
-        let rt = Runtime(
+        let rt = Runtime<Moves>(
             state: Moves(),
             viewport: Vec2(200, 400),
             pixelScale: 1.0,
             view: { _, _ in
-                col().w(200).h(400)
+                let tracker: El<Moves> = el().key("tracker").w(200).h(50).onPointerMove { s, _, _ in s.moves += 1 }
+                let button: El<Moves> = el().key("btn").w(200).h(50).onClick { s in s.clicks += 1 }
+                let list: El<Moves> = col().key("list").w(200).h(100)
+                    .scroll(ScrollSpec(stickBottom: false)).child(el().w(200).h(600))
+                let wheel: El<Moves> = col().key("wheeler").w(200).h(100).onWheel { _, _, _ in true }
+                return col().w(200).h(400)
                     .child(el().key("plain").w(200).h(50))
-                    .child(el().key("tracker").w(200).h(50).onPointerMove { s, _, _ in s.moves += 1 })
+                    .child(tracker)
                     .child(el().key("hov").w(200).h(50).hover(Color.white))
-                    .child(el().key("btn").w(200).h(50).onClick { s in s.clicks += 1 })
-                    .child(col().key("list").w(200).h(100).scroll(ScrollSpec(stickBottom: false)).child(el().w(200).h(600)))
-                    .child(col().key("wheeler").w(200).h(100).onWheel { _, _, _ in true })
+                    .child(button)
+                    .child(list)
+                    .child(wheel)
             }
         )
         rt.poll = { s, _, tx in
@@ -361,11 +366,14 @@ struct TouchAtOnceAndInputWaitingTests {
         rt.clipboard = ClipboardContent("pasted")
         let pasteStamp = ProcessInfo.processInfo.systemUptime - 0.1
         rt.hostInput(.pointer, eventTimestamp: pasteStamp) { click(rt, at: Vec2(100, 70), 0.4) }
-        #expect(rt.clipboardRouting.replies.count == 1)
-        #expect(rt.clipboardRouting.replies.first?.at.map { abs($0 - pasteStamp) < 1e-6 } == true,
-                "the paste reply carries the press's stamp")
+        let ready = rt.clipboardRouting.pastes.ready
+        #expect(ready.count == 1)
+        if case .paste(let content, _, let arrival)? = ready.first {
+            #expect(content.text == "pasted")
+            #expect(arrival.map { abs($0 - pasteStamp) < 1e-6 } == true, "the paste reply carries the press's stamp")
+        } else { Issue.record("missing ordered paste reply") }
         _ = rt.frame(at: 0.5)
-        #expect(rt.clipboardRouting.replies.isEmpty, "the frame ran the paste")
+        #expect(!rt.clipboardRouting.pastes.hasReady, "the frame ran the paste")
         _ = rt.frame(at: 0.6)
         #expect(rt.state.polls == [false, true, false, true, false])
     }
@@ -373,18 +381,19 @@ struct TouchAtOnceAndInputWaitingTests {
     @Test("input_waiting: a clipboard reply queued under the user's input counts on its own (`has_input`)")
     func aStampedClipboardReplyAloneWaits() {
         let rt = waitingRig()
-        // Queued by no input: it runs, but nothing waits.
-        rt.paste("no input")
-        #expect(!rt.queuedInputWaiting)
+        // Paste is a default input action, even when dispatched headlessly.
+        rt.paste("no timestamp")
+        #expect(rt.queuedInputWaiting)
+        #expect(rt.clipboardRouting.replies.first?.at == nil)
         _ = rt.frame(at: 0.1)
-        #expect(rt.state.polls == [false, false])
+        #expect(rt.state.polls == [false, true])
         // A host delivering a paste inside an input's scope stamps it.
         InputTime.withArrival(5.0) { rt.paste("typed") }
         #expect(rt.queuedInputArrivals.dispatched == nil, "no host input was dispatched")
         #expect(rt.queuedInputWaiting, "the stamped paste alone is input waiting")
         _ = rt.frame(at: 0.2)
         _ = rt.frame(at: 0.3)
-        #expect(rt.state.polls == [false, false, true, false])
+        #expect(rt.state.polls == [false, true, true, false])
         // A read answered under the input's scope counts too (`at.is_some()`, whatever `input` says).
         InputTime.withArrival(6.0) { rt.update(at: 0.35) { (_: inout W, tx: inout Tx) in tx.readClipboard { (_: inout W, _, _) in } } }
         #expect(rt.clipboardRouting.replies.contains { $0.at == 6.0 })
@@ -395,10 +404,11 @@ struct TouchAtOnceAndInputWaitingTests {
     private struct Chain {
         var polls: [Bool] = []
         var keys: [String] = []
+        var stamps: [Double?] = []
     }
 
     @Test("input_waiting: a key sent for an input-caused sent key keeps the input's stamp")
-    func aChainedSentKeyKeepsItsStamp() {
+    func aChainedSentKeyKeepsItsStamp() throws {
         let rt = Runtime(
             state: Chain(),
             viewport: Vec2(200, 200),
@@ -410,6 +420,7 @@ struct TouchAtOnceAndInputWaitingTests {
                         .onKey { s, ev, tx in
                             guard case .text(let t) = ev.key else { return false }
                             s.keys.append(t)
+                            s.stamps.append(tx.inputTime())
                             if t == "a" { tx.sendKey(KeyEvent(key: .text("b"))) }
                             return true
                         }
@@ -426,14 +437,20 @@ struct TouchAtOnceAndInputWaitingTests {
             rt.pointerDown(at: Vec2(100, 20), at: 0.1)
             rt.pointerUp(at: Vec2(100, 20), at: 0.1)
         }
+        #expect(rt.queuedInputArrivals.sentKeys.count == 1)
+        let stamp = try #require(rt.queuedInputArrivals.sentKeys.first ?? nil)
         _ = rt.frame(at: 0.2)
-        #expect(rt.state.keys == ["a"], "the frame ran the sent key, which sent another")
-        #expect(rt.queuedInputArrivals.sentKeys.count == 1 && rt.queuedInputArrivals.sentKeys[0] != nil,
-                "a key sent while running an input-caused key keeps that input's stamp")
-        _ = rt.frame(at: 0.3)
+        // runtime/poll_after_handlers_tests.rs requires bounded follow-ups
+        // within the frame. Check both stamps at delivery, including the key
+        // which was only queued during the first key's handler.
         #expect(rt.state.keys == ["a", "b"])
-        _ = rt.frame(at: 0.4)
+        #expect(rt.state.stamps == [stamp, stamp])
+        #expect(rt.queuedInputArrivals.sentKeys.isEmpty)
+        #expect(!rt.queuedInputWaiting)
         #expect(rt.state.polls == [false, true, true, false])
+        _ = rt.frame(at: 0.3)
+        _ = rt.frame(at: 0.4)
+        #expect(rt.state.polls == [false, true, true, false, false, false], "polls: \(rt.state.polls)")
     }
 
 #if os(macOS) && canImport(AppKit)
@@ -500,26 +517,122 @@ struct TouchAtOnceAndInputWaitingTests {
     }
 #endif
 
-    @Test("input_waiting: what no input caused never counts")
-    func workNoInputCausedNeverCounts() {
+    @Test("input_waiting: a queued action need not have a host timestamp")
+    func unstampedInputIsStillInput() {
         let rt = waitingRig()
         // The same press outside any input scope, and an update that sends a key.
         click(rt, at: Vec2(100, 20), 0.1)
         rt.update(at: 0.15) { _, tx in tx.sendKey(KeyEvent(key: .escape)) }
-        #expect(!rt.queuedInputArrivals.hasInput)
+        #expect(rt.queuedInputArrivals.hasInput)
+        #expect(rt.queuedInputArrivals.sentKeys.count == 2)
+        #expect(rt.queuedInputArrivals.sentKeys.allSatisfy { $0 == nil })
         _ = rt.frame(at: 0.2)
-        #expect(rt.state.polls == [false, false])
+        _ = rt.frame(at: 0.3)
+        #expect(rt.state.polls == [false, true, false])
         #expect(rt.state.inHandler == [false])
 
         var queued = QueuedInputArrivals()
         #expect(!queued.hasInput)
         queued.sentKeys = [nil, nil]
-        #expect(!queued.hasInput)
+        #expect(queued.hasInput)
         queued.sentKeys.append(3.0)
         #expect(queued.hasInput, "any queued action with an arrival time")
         var dispatched = QueuedInputArrivals()
         dispatched.dispatched = 3.0
         #expect(dispatched.hasInput, "input a host dispatched since the last frame")
         #expect(!Tx().inputWaiting(), "defaults to false")
+    }
+}
+
+extension TouchAtOnceAndInputWaitingTests {
+    @Test func pasteAndBufferedKeyUseTheirOwnArrivalScopes() throws {
+        struct Log {
+            var arrivals: [Double?] = []
+            var waiting: [Bool] = []
+            var pasted: [String] = []
+        }
+        let rt = Runtime<Log>(state: Log(), viewport: Vec2(200, 140)) { _, _ in
+            el().key("target").sizeFull()
+                .onPaste { log, text, tx in
+                    log.arrivals.append(tx.inputTime())
+                    log.waiting.append(tx.inputWaiting())
+                    log.pasted.append(text)
+                }
+        }
+        _ = rt.frame(at: 0)
+        rt.clipboard = ClipboardContent("memory")
+        InputTime.withArrival(21) { rt.update(at: 0.1) { _, tx in tx.requestPaste() } }
+        #expect(rt.queuedInputWaiting)
+        _ = rt.frame(at: 0.1)
+        #expect(rt.state.pasted == ["memory"])
+        #expect(rt.state.waiting == [false])
+        #expect(rt.state.arrivals == [21])
+        #expect(!rt.queuedInputWaiting)
+
+        rt.clipboardRouting.hostAnswersRequests = true
+        rt.update(at: 0.2) { _, tx in tx.requestPaste() }
+        let req = try #require(rt.takePasteRequests().first)
+        InputTime.withArrival(31) {
+            rt.clipboardRouting.pastes.buffer(.input(arrival: InputTime.arrival()) { object, _ in
+                let current = object as! Runtime<Log>
+                current.update { log, tx in log.arrivals.append(tx.inputTime()) }
+            })
+        }
+        let ready = InputTime.withArrival(32) {
+            rt.completePaste(req.id, ClipboardContent("host"))
+        }
+        #expect(ready && rt.queuedInputWaiting)
+        _ = rt.frame(at: 0.3)
+        #expect(rt.state.pasted == ["memory", "host"])
+        #expect(rt.state.arrivals == [21, 32, 31])
+        #expect(!rt.queuedInputWaiting && InputTime.arrival() == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func handlersWaitForOnePollWithEitherClock(virtual: Bool) {
+        struct Log {
+            var arrivals: [Double?] = []
+            var polls: [Bool] = []
+        }
+        let rt = Runtime<Log>(state: Log(), viewport: Vec2(200, 140)) { _, _ in
+            el().sizeFull().key("target")
+                .onClick { state, tx in state.arrivals.append(tx.inputTime()) }
+                .onPointerMove { state, _, tx in state.arrivals.append(tx.inputTime()) }
+                .onWheel { state, _, tx in state.arrivals.append(tx.inputTime()); return true }
+        }
+        rt.poll = { state, _, tx in state.polls.append(tx.inputWaiting()); return false }
+        var now = 0.0
+        _ = rt.frame(at: now)
+        let point = Vec2(100, 60)
+        func check(_ expected: Bool = true, _ action: () -> Void, source: SourceLocation = #_sourceLocation) {
+            InputTime.withVirtualInput(virtual, action)
+            #expect(rt.queuedInputWaiting == expected, sourceLocation: source)
+            let first = rt.state.polls.count
+            now += 0.1
+            _ = rt.frame(at: now)
+            #expect(rt.state.polls[first] == expected, sourceLocation: source)
+            #expect(!rt.queuedInputWaiting, sourceLocation: source)
+            now += 0.1
+            _ = rt.frame(at: now)
+            #expect(rt.state.polls.last == false, sourceLocation: source)
+        }
+        check { rt.pointerMove(to: point, at: now) }
+        check { rt.pointerDown(at: point, at: now); rt.pointerUp(at: point, at: now) }
+        check { rt.wheel(WheelEvent(dy: -30), at: point, now: now) }
+        check { _ = rt.keyDown(KeyEvent(key: .escape), at: now) }
+        check { _ = rt.keyUp(KeyEvent(key: .escape), at: now) }
+        check { rt.paste("hello") }
+        check { rt.pasteContent(ClipboardContent("world")) }
+        check(false) { _ = rt.physicalInput(.focusLost, at: now) }
+        check(false) {
+            rt.update(at: now) { _, tx in tx.readClipboard { (_: inout Log, _, _) in } }
+        }
+        #expect(rt.state.arrivals.count >= 3)
+        if virtual {
+            #expect(rt.state.arrivals.allSatisfy { $0 == nil })
+        } else {
+            #expect(rt.state.arrivals.allSatisfy { $0 != nil })
+        }
+        #expect(!InputTime.isVirtualInput)
     }
 }

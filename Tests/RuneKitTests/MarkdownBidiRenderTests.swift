@@ -73,11 +73,68 @@ import Testing
         let elements = runtime.elements()
         let markers = elements.filter { $0.text == "•" }
         #expect(markers.count == 3)
-        #expect(markers.allSatisfy { $0.target[0] == 368 && $0.target[2] == 32 })
+        // The neutral code item inherits Hebrew direction. The English
+        // item has its own leading edge even inside an RTL list.
+        let ordered = markers.sorted { $0.target[1] < $1.target[1] }
+        #expect(ordered.map { $0.target[0] } == [368, 368, 0])
+        #expect(ordered.allSatisfy { $0.target[2] == 32 })
         #expect(elements.contains { $0.text == "שלום \u{2066}--flag\u{2069}" })
         let rule = try #require(elements.first { $0.path.hasSuffix("@b1/0") })
         #expect(rule.target[0] == 398 && rule.target[2] == 2)
         let quote = try #require(elements.first { $0.text == "\u{2066}https://example.com\u{2069} שלום" })
         #expect(quote.target[0] == 0 && quote.target[2] == 386)
+    }
+}
+
+extension MarkdownBidiRenderTests {
+    @MainActor @Test(arguments: [false, true])
+    func eachListItemChoosesItsOwnMarkerEdge(rtlUI: Bool) throws {
+        let items = [
+            "عنصر عربي مع `inline_code()`",
+            "English bullet with Arabic \"مرحباً بالعالم (اختبار)\" inside",
+            "12345",
+            "التحقق من (الإصدار 2.0)"
+        ]
+        for ordered in [false, true] {
+            let source = items.enumerated().map { index, body in
+                (ordered ? "\(index + 1). " : "- ") + body
+            }.joined(separator: "\n")
+            for streaming in [false, true] {
+                let rt = Runtime(state: 0, viewport: Vec2(520, 400)) { _, _ in
+                    col().wFull().p(10).dir(rtlUI ? .rtl : .ltr)
+                        .child(Markdown(source).streaming(streaming).render(.neutral(dark: true)).key("note"))
+                }
+                _ = rt.frame(at: 0)
+                let elements = rt.elements()
+                for index in items.indices {
+                    let suffix = "/@note/@b0/@i\(index)"
+                    let row = try #require(elements.first { $0.path.hasSuffix(suffix) }).rect
+                    let body = try #require(elements.first { $0.path.hasSuffix(suffix + "/1/@b0") }).rect
+                    let left = body[0] - row[0]
+                    let right = row[0] + row[2] - body[0] - body[2]
+                    if index == 1 {
+                        #expect(left > 1 && abs(right) < 1)
+                    } else {
+                        #expect(right > 1 && abs(left) < 1)
+                    }
+                }
+            }
+        }
+        let rt = Runtime(state: 0, viewport: Vec2(520, 400)) { _, _ in
+            col().wFull().p(10).dir(rtlUI ? .rtl : .ltr)
+                .child(Markdown("- [ ] مهمة عربية\n- [x] English task item").render(.neutral(dark: true)).key("note"))
+        }
+        _ = rt.frame(at: 0)
+        let elements = rt.elements()
+        for index in 0...1 {
+            let suffix = "/@note/@b0/@i\(index)"
+            let body = try #require(elements.first { $0.path.hasSuffix(suffix + "/1/@b0") }).rect
+            let control = try #require(elements.first { $0.path.hasSuffix(suffix + "/@control") }).rect
+            if index == 0 {
+                #expect(control[0] > body[0] + body[2] - 1)
+            } else {
+                #expect(control[0] + control[2] <= body[0] + 1)
+            }
+        }
     }
 }

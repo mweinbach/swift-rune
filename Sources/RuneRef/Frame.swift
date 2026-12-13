@@ -179,6 +179,52 @@ public struct RefSurfaceDraw: Sendable {
     }
 }
 
+/// Reference equivalent of a packed, per-edge fade on a layer marker.
+/// The temporary layer channels keep this state out of the public primitive
+/// layout. The four normalized stop positions and levels are decoded once.
+private struct ReferenceLayerFade {
+    let width: SIMD4<Float>
+    let origin: SIMD4<Float>
+    let positions: SIMD4<Float>
+    let levels: SIMD4<Float>
+    let stops: UInt8
+
+    init?(_ marker: Primitive) {
+        guard marker._pad == 9 else { return nil }
+        width = marker.border
+        origin = marker.uv
+        positions = marker.fill
+        levels = marker.fade
+        stops = UInt8(exactly: marker.fadeOrigin.x) ?? 0
+    }
+
+    func alpha(_ pixel: SIMD2<Float>) -> Float {
+        var alpha: Float = 1
+        for edge in 0..<4 where width[edge] != 0 {
+            let shift = pixel[edge % 2] - origin[edge]
+            let u = (edge < 2 ? shift : -shift) / abs(width[edge])
+            if u >= 1 { continue }
+            if u <= 0 { return 0 }
+            if stops & (1 << edge) != 0 {
+                var x: Float = 0, y: Float = 0
+                for k in 0..<4 {
+                    let endX = positions[k], endY = levels[k]
+                    if u <= endX {
+                        let t = endX - x > 1e-6 ? (u - x) / (endX - x) : 1
+                        alpha *= y + (endY - y) * t
+                        break
+                    }
+                    x = endX
+                    y = endY
+                }
+            } else {
+                alpha *= width[edge] < 0 ? u : u * u * (3 - 2 * u)
+            }
+        }
+        return alpha
+    }
+}
+
 /// Deterministic CPU reference renderer for `RefScene`.
 public enum RuneRef {
     private struct LayerTarget {
@@ -187,10 +233,12 @@ public enum RuneRef {
         var clip: SIMD4<Float>
         var fade: SIMD4<Float>
         var fadeOrigin: SIMD2<Float>
+        var layerFade: ReferenceLayerFade?
         var opacity: Float
         var additive: Bool
         var blurRadius: Float
         var turn: Float
+        var layerTransform: LayerTransform?
         var buffer: [SIMD4<Float>]
     }
 
@@ -201,6 +249,14 @@ public enum RuneRef {
 
     /// Draws captured surfaces at their insertion indices in the active layer.
     public static func render(_ scene: RefScene, surfaces: [RefSurfaceDraw]) throws(RefSceneError) -> Frame {
+        let pixels = try renderPremultiplied(scene, surfaces: surfaces)
+        return frame(fromPremultiplied: pixels, scene: scene)
+    }
+
+    /// Retain the working-space channels before the RGBA8 conversion for extended-range readback.
+    package static func renderPremultiplied(
+        _ scene: RefScene, surfaces: [RefSurfaceDraw]
+    ) throws(RefSceneError) -> [SIMD4<Float>] {
         try scene.validate()
         let w = scene.width
         let h = scene.height
@@ -274,10 +330,12 @@ public enum RuneRef {
                         clip: prim.clip,
                         fade: prim.fade,
                         fadeOrigin: prim.fadeOrigin,
+                        layerFade: ReferenceLayerFade(prim),
                         opacity: RefShader.clamp01(prim.params.x),
                         additive: prim.params.z >= 0.5,
                         blurRadius: max(0, prim.params.w),
                         turn: prim.turn,
+                        layerTransform: prim.layerTransform,
                         buffer: Array(repeating: .zero, count: pixelCount)
                     )
                 )
@@ -293,7 +351,17 @@ public enum RuneRef {
                 let layerMinY: Float
                 let layerMaxX: Float
                 let layerMaxY: Float
-                if finished.turn != 0 {
+                let inverse = finished.layerTransform?.inverse
+                if let transform = finished.layerTransform {
+                    let extents = SIMD4(finished.rect.x - blurPad - 1, finished.rect.y - blurPad - 1,
+                                        finished.rect.x + finished.rect.z + blurPad + 1,
+                                        finished.rect.y + finished.rect.w + blurPad + 1)
+                    guard inverse != nil, let bounds = transform.bounds(extents) else { continue }
+                    layerMinX = max(bounds.x, finished.clip.x)
+                    layerMinY = max(bounds.y, finished.clip.y)
+                    layerMaxX = min(bounds.z, finished.clip.x + finished.clip.z)
+                    layerMaxY = min(bounds.w, finished.clip.y + finished.clip.w)
+                } else if finished.turn != 0 {
                     let cs = abs(cosf(finished.turn))
                     let sn = abs(sinf(finished.turn))
                     let hw = (finished.rect.z * 0.5 + blurPad) * cs + (finished.rect.w * 0.5 + blurPad) * sn
@@ -318,30 +386,36 @@ public enum RuneRef {
                             let frag = SIMD2<Float>(Float(px) + 0.5, Float(py) + 0.5)
                             var clipCov = RefShader.clipCoverage(pixelCenter: frag, clip: finished.clip)
                             if clipCov <= 0 { continue }
-                            if finished.radii.x > 0 || finished.radii.y > 0 || finished.radii.z > 0 || finished.radii.w > 0 {
-                                var relClip = frag - center
-                                if finished.turn != 0 {
-                                    let cs = cosf(-finished.turn)
-                                    let sn = sinf(-finished.turn)
-                                    relClip = SIMD2<Float>(relClip.x * cs - relClip.y * sn, relClip.x * sn + relClip.y * cs)
-                                }
+                            let sourcePoint: SIMD2<Float>
+                            if let inverse {
+                                guard let position = inverse.project(frag) else { continue }
+                                sourcePoint = position
+                            } else if finished.turn != 0 {
+                                let rel = frag - center
+                                let cs = cosf(-finished.turn)
+                                let sn = sinf(-finished.turn)
+                                sourcePoint = center + SIMD2(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs)
+                            } else {
+                                sourcePoint = frag
+                            }
+                            if finished.radii != .zero {
+                                let relClip = sourcePoint - center
                                 let halfClip = SIMD2<Float>(finished.rect.z * 0.5, finished.rect.w * 0.5)
                                 let sdClip = RefShader.sdBox(relClip, halfSize: halfClip, radii: finished.radii)
                                 clipCov *= RefShader.boxCoverage(sdClip)
                                 if clipCov <= 0 { continue }
                             }
-                            if finished.fade.z != 0 {
+                            if let fade = finished.layerFade {
+                                clipCov *= fade.alpha(frag)
+                                if clipCov <= 0 { continue }
+                            } else if finished.fade.z != 0 {
                                 let d = ((frag.x - finished.fadeOrigin.x) * finished.fade.x + (frag.y - finished.fadeOrigin.y) * finished.fade.y) * finished.fade.z
                                 clipCov *= finished.fade.w + (1.0 - finished.fade.w) * RefShader.clamp01(d)
                                 if clipCov <= 0 { continue }
                             }
                             let srcSample: SIMD4<Float>
-                            if finished.turn != 0 {
-                                let rel = frag - center
-                                let cs = cosf(-finished.turn)
-                                let sn = sinf(-finished.turn)
-                                let srcPos = center + SIMD2<Float>(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs)
-                                srcSample = sampleLayerBilinear(finished.buffer, width: w, height: h, at: srcPos)
+                            if finished.turn != 0 || inverse != nil {
+                                srcSample = sampleLayerBilinear(finished.buffer, width: w, height: h, at: sourcePoint)
                             } else {
                                 srcSample = finished.buffer[py * w + px]
                             }
@@ -393,8 +467,8 @@ public enum RuneRef {
                 let maxY = min(h - 1, min(Int(ceilf(prim.clip.y + prim.clip.w + 1)), Int(ceilf(cy + halfExtentY))))
                 if minX > maxX || minY > maxY { continue }
 
-                let glyphAtlas = prim.kind == .glyph ? scene.glyphAtlas(forPage: prim.glyphPage) : scene.glyphs
-                let imageAtlas = prim.kind == .image ? scene.imageAtlas(forPage: prim.imagePage) : scene.images
+                let glyphAtlas = prim.kind == .glyph ? scene.glyphAtlas(forPage: prim.glyphPage).materialized() : scene.glyphs
+                let imageAtlas = prim.kind == .image ? scene.imageAtlas(forPage: prim.imagePage).materialized() : scene.images
                 for py in minY...maxY {
                     let rowBase = py * w
                     let fragY = Float(py) + 0.5
@@ -421,34 +495,44 @@ public enum RuneRef {
         }
 
         drawSurfaces(before: .max)
+        return rootBuffer
+    }
 
-        // Convert premultiplied floating buffer to output RGBA8 bytes
+    /// Quantize the premultiplied reference buffer only after the last draw.
+    @inline(__always)
+    static func outputPixel(_ p: SIMD4<Float>, srgbBlend: Bool) -> SIMD4<UInt8> {
+        let a = RefShader.clamp01(p.w)
+        let straightR: Float
+        let straightG: Float
+        let straightB: Float
+        if a > 1e-5 {
+            let invA = 1.0 / a
+            straightR = RefShader.clamp01(p.x * invA)
+            straightG = RefShader.clamp01(p.y * invA)
+            straightB = RefShader.clamp01(p.z * invA)
+        } else {
+            straightR = 0
+            straightG = 0
+            straightB = 0
+        }
+        let outR = srgbBlend ? straightR : RefShader.linearToSRGB(straightR)
+        let outG = srgbBlend ? straightG : RefShader.linearToSRGB(straightG)
+        let outB = srgbBlend ? straightB : RefShader.linearToSRGB(straightB)
+        return SIMD4(UInt8((outR * 255.0).rounded()), UInt8((outG * 255.0).rounded()),
+                     UInt8((outB * 255.0).rounded()), UInt8((a * 255.0).rounded()))
+    }
+
+    package static func frame(fromPremultiplied rootBuffer: [SIMD4<Float>], scene: RefScene) -> Frame {
+        let w = scene.width, h = scene.height
+        let pixelCount = w * h
         var rgba = Array<UInt8>(repeating: 0, count: pixelCount * 4)
         for i in 0..<pixelCount {
-            let p = rootBuffer[i]
-            let a = RefShader.clamp01(p.w)
-            let straightR: Float
-            let straightG: Float
-            let straightB: Float
-            if a > 1e-5 {
-                let invA = 1.0 / a
-                straightR = RefShader.clamp01(p.x * invA)
-                straightG = RefShader.clamp01(p.y * invA)
-                straightB = RefShader.clamp01(p.z * invA)
-            } else {
-                straightR = 0
-                straightG = 0
-                straightB = 0
-            }
-            let outR = scene.srgbBlend ? straightR : RefShader.linearToSRGB(straightR)
-            let outG = scene.srgbBlend ? straightG : RefShader.linearToSRGB(straightG)
-            let outB = scene.srgbBlend ? straightB : RefShader.linearToSRGB(straightB)
-
+            let p = outputPixel(rootBuffer[i], srgbBlend: scene.srgbBlend)
             let base = i * 4
-            rgba[base] = UInt8((outR * 255.0).rounded())
-            rgba[base + 1] = UInt8((outG * 255.0).rounded())
-            rgba[base + 2] = UInt8((outB * 255.0).rounded())
-            rgba[base + 3] = UInt8((a * 255.0).rounded())
+            rgba[base] = p.x
+            rgba[base + 1] = p.y
+            rgba[base + 2] = p.z
+            rgba[base + 3] = p.w
         }
 
         return Frame(width: w, height: h, rgba: rgba)
@@ -535,6 +619,8 @@ public enum RuneRef {
     }
 
     private static func sampleLayerBilinear(_ buf: [SIMD4<Float>], width: Int, height: Int, at pos: SIMD2<Float>) -> SIMD4<Float> {
+        guard pos.x >= -0.5, pos.y >= -0.5,
+              pos.x <= Float(width) + 0.5, pos.y <= Float(height) + 0.5 else { return .zero }
         let fx = pos.x - 0.5
         let fy = pos.y - 0.5
         let x0 = Int(floorf(fx))
@@ -626,8 +712,8 @@ public enum RuneRef {
                 let cov = RefShader.boxCoverage(sd) * RefShader.clipCoverage(pixelCenter: frag, clip: prim.clip) * prim.backdropOpacity
                 if cov > 0 {
                     let idx = y * width + x
-                    let src = blurred.sample(at: frag) * cov
-                    dst[idx] = src + dst[idx] * (1.0 - src.w)
+                    let coverage = min(1, cov)
+                    dst[idx] = blurred.sample(at: frag) * coverage + dst[idx] * (1 - coverage)
                 }
             }
         }

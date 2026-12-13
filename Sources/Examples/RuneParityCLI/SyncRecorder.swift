@@ -2,6 +2,36 @@ import Foundation
 
 /// Reads upstream git `HEAD` metadata and writes `.upstream-sync.json`.
 public enum SyncRecorder {
+    /// Count the products available to consumers. An executable may have
+    /// more than one product name (rune and rune-dev-guard share a target).
+    static func productCounts(in manifest: Data) throws -> (libraries: Int, executables: Int) {
+        guard let package = try JSONSerialization.jsonObject(with: manifest) as? [String: Any],
+              let products = package["products"] as? [[String: Any]] else {
+            throw ParityError.invalidArguments("SwiftPM did not report a product list")
+        }
+        var libraries = 0, executables = 0
+        for product in products {
+            guard let type = product["type"] as? [String: Any] else {
+                throw ParityError.invalidArguments("Missing SwiftPM product type")
+            }
+            if type.keys.contains("library") { libraries += 1 }
+            if type.keys.contains("executable") { executables += 1 }
+        }
+        return (libraries, executables)
+    }
+
+    static func packageProducts(at root: URL) throws -> (libraries: Int, executables: Int) {
+        #if os(macOS)
+        let executable = "/usr/bin/xcrun"
+        let command = ["swift", "package", "dump-package"]
+        #else
+        let executable = "swift"
+        let command = ["package", "dump-package"]
+        #endif
+        let manifest = try ProcessRunner.runChecked(executable: executable, arguments: command, currentDirectory: root)
+        return try productCounts(in: Data(manifest.utf8))
+    }
+
     public static func recordSync(
         upstreamRoot: URL,
         syncURL: URL,
@@ -40,8 +70,8 @@ public enum SyncRecorder {
             syncedCommitDate: date,
             syncedCommitSubject: subject,
             syncedAt: syncedAt,
-            swiftTargets: swiftTargets ?? existing?.swiftTargets ?? 17,
-            swiftExecutables: swiftExecutables ?? existing?.swiftExecutables ?? 33
+            swiftTargets: swiftTargets ?? existing?.swiftTargets ?? 0,
+            swiftExecutables: swiftExecutables ?? existing?.swiftExecutables ?? 0
         )
 
         let encoder = JSONEncoder()

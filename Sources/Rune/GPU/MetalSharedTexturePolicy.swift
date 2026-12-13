@@ -4,16 +4,12 @@ import Metal
 #endif
 
 /// Storage-mode policy for sampled textures on Rune's Metal renderer
-/// (`crates/rune-gpu/src/shared_texture.rs`, `8da223116`).
+/// (`crates/rune-gpu/src/shared_texture.rs`).
 ///
-/// Physical Apple Silicon GPUs share unified memory with the CPU, so sampled textures without
-/// GPU-write or copy-source usages may allocate as `MTLStorageMode.shared` and update in place via
-/// `replace(region:)`. Intel/AMD GPUs (`!supportsFamily(.apple1)`) and Apple Virtualization
-/// paravirtual GPUs (`Apple Paravirtual device`, which advertise `Apple1`...`Apple5` over a
-/// guest-to-host command proxy rather than direct unified memory) must not: shared glyph atlases
-/// drop texels there. Upstream keeps those `Private` with staged blits; the Swift renderer uploads
-/// with `replace(region:)`, so on macOS it keeps them `managed` (a driver-synchronized private GPU
-/// copy) instead.
+/// On physical Apple Silicon, idle sampled textures and single-sample R8
+/// glyph render targets accept in-place updates via `replace(region:)`.
+/// Intel, AMD and Apple paravirtual GPUs require staged private allocations
+/// or managed macOS storage for paths that replace texels from the CPU.
 public enum MetalSharedTexturePolicy {
     /// Texture usages relevant to the storage decision (`wgpu::TextureUsages` subset).
     public struct Usage: OptionSet, Sendable, Hashable {
@@ -32,12 +28,16 @@ public enum MetalSharedTexturePolicy {
         public var isDepthStencil: Bool
         public var hasBlockCopySize: Bool
         public var isSingleTexelBlock: Bool
-        public init(isDepthStencil: Bool = false, hasBlockCopySize: Bool = true, isSingleTexelBlock: Bool = true) {
+        public var isR8Unorm: Bool
+        public init(isDepthStencil: Bool = false, hasBlockCopySize: Bool = true, isSingleTexelBlock: Bool = true,
+                    isR8Unorm: Bool = false) {
             self.isDepthStencil = isDepthStencil
             self.hasBlockCopySize = hasBlockCopySize
             self.isSingleTexelBlock = isSingleTexelBlock
+            self.isR8Unorm = isR8Unorm
         }
         public static let color = Format()
+        public static let r8Unorm = Format(isR8Unorm: true)
         public static let depthStencil = Format(isDepthStencil: true, hasBlockCopySize: false)
     }
 
@@ -67,14 +67,25 @@ public enum MetalSharedTexturePolicy {
 
     /// Whether a texture with `usage`, `format`, and `sampleCount` should use shared storage on a
     /// device where `deviceSupportsSharedTextures` returned `deviceSupports` (`use_shared_texture`).
-    public static func useSharedTexture(deviceSupports: Bool, usage: Usage, format: Format = .color, sampleCount: Int = 1) -> Bool {
-        deviceSupports
+    public static func useSharedTexture(deviceSupports: Bool, usage: Usage, format: Format = .color,
+                                        sampleCount: Int = 1, dimension: GpuTextureDimension = .d2) -> Bool {
+        let sharedAtlas = format.isR8Unorm && dimension == .d2 && usage.contains(.copyDst)
+        return deviceSupports
             && sampleCount == 1
             && !format.isDepthStencil
             && format.hasBlockCopySize
-            && format.isSingleTexelBlock
             && !usage.isDisjoint(with: [.copyDst, .textureBinding])
-            && usage.isDisjoint(with: [.renderAttachment, .storageBinding, .copySrc])
+            && usage.isDisjoint(with: [.storageBinding, .copySrc])
+            && (sharedAtlas || !usage.contains(.renderAttachment))
+    }
+
+    public static func useSharedTexture(deviceSupports: Bool, target: MetalWriteCheck.Target,
+                                        usage: GpuTextureUsage) -> Bool {
+        let format = target.format
+        let facts = Format(isDepthStencil: format.isDepthStencil, hasBlockCopySize: format.blockCopySize() != nil,
+                           isSingleTexelBlock: format.blockDimensions == (1, 1), isR8Unorm: format == .r8Unorm)
+        return useSharedTexture(deviceSupports: deviceSupports, usage: Usage(rawValue: usage.rawValue),
+                                format: facts, sampleCount: Int(target.samples), dimension: target.dimension)
     }
 
     #if canImport(Metal)
@@ -106,4 +117,28 @@ public enum MetalSharedTexturePolicy {
         #endif
     }
     #endif
+}
+
+/// Tight host-memory pitch for a shared texture. A partial last compression
+/// block occupies a full block in memory even for a one-texel mip.
+struct MetalSharedZeroLayout: Sendable {
+    let pitch: Int
+    let stripHeight: Int
+    let blockHeight: Int
+
+    init?(width: UInt32, blockBytes: UInt32, format: GpuTextureFormat, scratch: Int) {
+        let (bw, bh) = format.blockDimensions
+        guard width > 0, blockBytes > 0, bw > 0, bh > 0, scratch >= 0,
+              let pitch = Int(exactly: UInt64((width - 1) / bw + 1) * UInt64(blockBytes)) else { return nil }
+        self.pitch = pitch
+        blockHeight = Int(bh)
+        let (strip, overflow) = max(1, scratch / pitch).multipliedReportingOverflow(by: blockHeight)
+        guard !overflow else { return nil }
+        stripHeight = strip
+    }
+
+    func bytesPerImage(height: Int) -> Int {
+        guard height > 0 else { return 0 }
+        return pitch * ((height - 1) / blockHeight + 1)
+    }
 }

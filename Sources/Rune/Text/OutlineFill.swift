@@ -12,6 +12,8 @@ public protocol OutlineCoverageLanes {
     static func splat(_ v: Float) -> Self
     static func load(_ v: SIMD4<Float>) -> Self
     static func store(_ x: Self) -> SIMD4<Float>
+    static func loadWide(_ x: SIMD8<Float>) -> Self
+    static func storeWide(_ x: Self) -> SIMD8<Float>
     static func add(_ a: Self, _ b: Self) -> Self
     static func sub(_ a: Self, _ b: Self) -> Self
     static func mul(_ a: Self, _ b: Self) -> Self
@@ -30,6 +32,11 @@ public protocol OutlineCoverageLanes {
     static func bits(_ m: LaneMask) -> UInt32
     static func clamp(_ x: Self, _ lo: Self, _ hi: Self) -> Self
     static func maxLanes(_ a: Self, _ b: Self) -> Self
+}
+
+public extension OutlineCoverageLanes {
+    static func loadWide(_ x: SIMD8<Float>) -> Self { load(x.lowHalf) }
+    static func storeWide(_ x: Self) -> SIMD8<Float> { SIMD8(lowHalf: store(x), highHalf: .zero) }
 }
 
 extension Float: OutlineCoverageLanes {
@@ -105,6 +112,60 @@ public struct OutlineF4: OutlineCoverageLanes, Sendable, Equatable {
         return select(gt(a, hi), hi, a)
     }
     public static func maxLanes(_ a: OutlineF4, _ b: OutlineF4) -> OutlineF4 {
+        select(gt(a, b), a, b)
+    }
+}
+
+/// Eight-lane `SIMD8<Float>` implementation for mask fills.
+public struct OutlineF8: OutlineCoverageLanes, Sendable, Equatable {
+    public var v: SIMD8<Float>
+    public typealias LaneMask = SIMDMask<SIMD8<Int32>>
+    public static var laneCount: Int { 8 }
+
+    public init(_ v: SIMD8<Float>) { self.v = v }
+    public static func splat(_ x: Float) -> OutlineF8 { OutlineF8(SIMD8<Float>(repeating: x)) }
+    public static func load(_ x: SIMD4<Float>) -> OutlineF8 { OutlineF8(SIMD8(lowHalf: x, highHalf: x)) }
+    public static func store(_ x: OutlineF8) -> SIMD4<Float> { x.v.lowHalf }
+    public static func loadWide(_ x: SIMD8<Float>) -> OutlineF8 { OutlineF8(x) }
+    public static func storeWide(_ x: OutlineF8) -> SIMD8<Float> { x.v }
+    public static func add(_ a: OutlineF8, _ b: OutlineF8) -> OutlineF8 { OutlineF8(a.v + b.v) }
+    public static func sub(_ a: OutlineF8, _ b: OutlineF8) -> OutlineF8 { OutlineF8(a.v - b.v) }
+    public static func mul(_ a: OutlineF8, _ b: OutlineF8) -> OutlineF8 { OutlineF8(a.v * b.v) }
+    public static func div(_ a: OutlineF8, _ b: OutlineF8) -> OutlineF8 { OutlineF8(a.v / b.v) }
+    public static func neg(_ a: OutlineF8) -> OutlineF8 { OutlineF8(-a.v) }
+    public static func sqrt(_ a: OutlineF8) -> OutlineF8 {
+        OutlineF8(SIMD8<Float>(
+            a.v[0].squareRoot(),
+            a.v[1].squareRoot(),
+            a.v[2].squareRoot(),
+            a.v[3].squareRoot(),
+            a.v[4].squareRoot(),
+            a.v[5].squareRoot(),
+            a.v[6].squareRoot(),
+            a.v[7].squareRoot()
+        ))
+    }
+    public static func lt(_ a: OutlineF8, _ b: OutlineF8) -> LaneMask { a.v .< b.v }
+    public static func le(_ a: OutlineF8, _ b: OutlineF8) -> LaneMask { a.v .<= b.v }
+    public static func ge(_ a: OutlineF8, _ b: OutlineF8) -> LaneMask { a.v .>= b.v }
+    public static func gt(_ a: OutlineF8, _ b: OutlineF8) -> LaneMask { a.v .> b.v }
+    public static func ne(_ a: OutlineF8, _ b: OutlineF8) -> LaneMask { a.v .!= b.v }
+    public static func select(_ m: LaneMask, _ a: OutlineF8, _ b: OutlineF8) -> OutlineF8 {
+        OutlineF8(b.v.replacing(with: a.v, where: m))
+    }
+    public static func same(_ a: LaneMask, _ b: LaneMask) -> LaneMask { a .== b }
+    public static func and(_ a: LaneMask, _ b: LaneMask) -> LaneMask { a .& b }
+    public static func andNot(_ a: LaneMask, _ b: LaneMask) -> LaneMask { a .& .!b }
+    public static func bits(_ m: LaneMask) -> UInt32 {
+        var mask: UInt32 = 0
+        for i in 0..<8 where m[i] { mask |= (1 << i) }
+        return mask
+    }
+    public static func clamp(_ x: OutlineF8, _ lo: OutlineF8, _ hi: OutlineF8) -> OutlineF8 {
+        let a = select(lt(x, lo), lo, x)
+        return select(gt(a, hi), hi, a)
+    }
+    public static func maxLanes(_ a: OutlineF8, _ b: OutlineF8) -> OutlineF8 {
         select(gt(a, b), a, b)
     }
 }
@@ -396,6 +457,12 @@ public enum OutlineCover {
 
     static func coverage(store: OutlineStore, record: UInt32, hint: UInt32, local: SIMD2<Float>,
                          scale: Float, radius r: Float, halfWidthX hx: Float, halfHeightY hy: Float, slug: Bool) -> Float {
+        if !store.hasFullCPUTexels && !store.hasCPURecord(record, hint: hint) {
+            let fill = OutlineFillParams(record: record, hint: hint, scale: scale, radius: r, pen: .zero)
+            guard let (localStore, rebuilt) = store.rebuiltFill(fill) else { return 0 }
+            return coverage(store: localStore, record: rebuilt.record, hint: rebuilt.hint, local: local,
+                            scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: slug)
+        }
         @inline(__always) func f(_ bits: UInt32) -> Float { Float(bitPattern: bits) }
         let head = store.texel(record)
         let count = head[1]
@@ -572,6 +639,11 @@ public struct OutlineSubpixel2D: Sendable, Equatable, Hashable {
     }
 }
 
+public let COVERAGE_LCD_RGB: UInt32 = 3
+/// Swift's native FIR5 filter already occupies coverage 5. Wire recordings
+/// translate Windfoil's 5 to this separate internal and shader value.
+public let COVERAGE_LCD_BGR: UInt32 = 13
+
 /// One mask the renderer or CPU fills (`rune::text::atlas_fill::Fill`).
 public struct OutlineFillParams: Sendable, Equatable {
     public var record: UInt32
@@ -581,6 +653,8 @@ public struct OutlineFillParams: Sendable, Equatable {
     public var pen: SIMD2<Float>
     public var coverage: UInt32
     public var subpixel2D: OutlineSubpixel2D
+    public var isLCD: Bool { coverage == COVERAGE_LCD_RGB || isLCDBGR }
+    public var isLCDBGR: Bool { coverage == COVERAGE_LCD_BGR }
 
     public init(
         record: UInt32,
@@ -606,6 +680,8 @@ public struct QueuedOutlineFill: Sendable, Equatable {
     /// Texels `[x, y, w, h]`.
     public var rect: SIMD4<UInt32>
     public var fill: OutlineFillParams
+    public var isLCD: Bool { fill.isLCD }
+    public var isLCDBGR: Bool { fill.isLCDBGR }
     /// Native run cells can restrict a glyph to part of a shared tile.
     var crop: SIMD4<Int>?
 
@@ -625,9 +701,11 @@ public enum AtlasFillResidency: Sendable, Equatable {
 
     public enum Effect: Sendable, Equatable {
         case queue
+        case evict
     }
 
     case blank
+    case gpuMask(page: UInt16, x: UInt32, y: UInt32, w: UInt32, h: UInt32)
     case uploaded(page: UInt16, x: UInt32, y: UInt32, w: UInt32, h: UInt32)
     case pending(page: UInt16, x: UInt32, y: UInt32, w: UInt32, h: UInt32, fill: OutlineFillParams)
     case filled(page: UInt16, x: UInt32, y: UInt32, w: UInt32, h: UInt32, fill: OutlineFillParams)
@@ -641,9 +719,12 @@ public enum AtlasFillResidency: Sendable, Equatable {
             self = .filled(page: p, x: x, y: y, w: w, h: h, fill: f)
             return []
         case (.filled(let p, let x, let y, let w, let h, let f), .rowsUploaded(let upPage, let y0, let y1))
-            where p == upPage && y < y1 + 1 && y + h + 1 > y0:
+            where p == upPage && y <= y1 && UInt64(y) + UInt64(h) >= UInt64(y0):
             self = .pending(page: p, x: x, y: y, w: w, h: h, fill: f)
             return [.queue]
+        case (.gpuMask(let p, _, let y, _, let h), .rowsUploaded(let upPage, let y0, let y1))
+            where p == upPage && y <= y1 && UInt64(y) + UInt64(h) >= UInt64(y0):
+            return [.evict]
         default:
             return []
         }
@@ -718,7 +799,7 @@ public enum OutlineMaskFiller {
             let hw: Float = 0.5
             let subH: Float = hw / 3.0
             switch coverage {
-            case 3:
+            case COVERAGE_LCD_RGB, COVERAGE_LCD_BGR:
                 across = 3.0; down = 1.0; hx = hw; hy = hw
                 fir = nil; firHorizontal = false; firVertical = false
                 rowStartOffset = 0; rowExtra = 0; colStartOffset = 0; colExtra = 0
@@ -806,13 +887,19 @@ public enum OutlineMaskFiller {
         height h: UInt32
     ) -> [UInt8] {
         guard w > 0 && h > 0 else { return [] }
+        if store.requiresRebuild(fill) {
+            guard let (local, rebuilt) = store.rebuiltFill(fill) else {
+                return [UInt8](repeating: 0, count: Int(w) * Int(h))
+            }
+            return fillMask(store: local, fill: rebuilt, atX: atX, atY: atY, width: w, height: h)
+        }
         if fill.coverage == 4 {
             return fillTile(store: store, record: fill.record, width: w, height: h, subpixel2D: fill.subpixel2D)
         }
         if OutlineCover.is2DSubpixelCoverage(fill.coverage) {
             var census: OutlineFillCensus? = nil
             return fillMask2D(
-                OutlineF4.self,
+                OutlineF8.self,
                 store: store,
                 fill: fill,
                 tileCol0: 0,
@@ -824,10 +911,10 @@ public enum OutlineMaskFiller {
         }
         var table = RowTable()
         var census: OutlineFillCensus? = nil
-        buildRows(OutlineF4.self, store: store, fill: fill, atY: Int(atY), height: h, into: &table)
+        buildRows(OutlineF8.self, store: store, fill: fill, atY: Int(atY), height: h, into: &table)
         var out: [UInt8] = []
         fillTexels(
-            OutlineF4.self,
+            OutlineF8.self,
             table: table,
             coverage: fill.coverage,
             penX: fill.pen.x,
@@ -1010,7 +1097,7 @@ public enum OutlineMaskFiller {
             let q = fills[Int(fillIndex)]
             // A native tile can refer to multiple outlines or clip one outline to a cell.
             // Materialize it as the frame's CPU fallback does, preserving crops and compositing.
-            if q.fill.coverage == 4 || q.crop != nil {
+            if q.fill.coverage == 4 || q.crop != nil || store.requiresRebuild(q.fill) {
                 outs[idx] = q.mask(in: store)
                 continue
             }
@@ -1310,11 +1397,11 @@ public enum OutlineMaskFiller {
         let laneN = L.laneCount
         var idx = 0
         while idx < cands.count {
-            var v0 = SIMD4<Float>.zero
-            var v1 = SIMD4<Float>.zero
-            var v2 = SIMD4<Float>.zero
-            var v3 = SIMD4<Float>.zero
-            var v4 = SIMD4<Float>.zero
+            var v0 = SIMD8<Float>.zero
+            var v1 = SIMD8<Float>.zero
+            var v2 = SIMD8<Float>.zero
+            var v3 = SIMD8<Float>.zero
+            var v4 = SIMD8<Float>.zero
             let countChunk = min(laneN, cands.count - idx)
             for k in 0..<laneN {
                 let c = cands[idx + min(k, countChunk - 1)]
@@ -1325,11 +1412,11 @@ public enum OutlineMaskFiller {
                 v4[k] = c.hi
             }
             let (ty0L, ty1L) = OutlineCover.yLanes(
-                q1: L.load(v0), q2: L.load(v1), q3: L.load(v2),
-                lo: L.load(v3), hi: L.load(v4)
+                q1: L.loadWide(v0), q2: L.loadWide(v1), q3: L.loadWide(v2),
+                lo: L.loadWide(v3), hi: L.loadWide(v4)
             )
-            let ty0 = L.store(ty0L)
-            let ty1 = L.store(ty1L)
+            let ty0 = L.storeWide(ty0L)
+            let ty1 = L.storeWide(ty1L)
             for k in 0..<countChunk {
                 cands[idx + k].ty0 = ty0[k]
                 cands[idx + k].ty1 = ty1[k]
@@ -1480,19 +1567,19 @@ public enum OutlineMaskFiller {
         let ly = table.ly[row]
         let tailBase = table.tailStarts[row]
         let groups = (evalWidth + laneN - 1) / laneN
-        var slots = [SIMD4<Float>](repeating: .zero, count: groups * n)
-        var startedList: [SIMD4<Float>] = []
+        var slots = [SIMD8<Float>](repeating: .zero, count: groups * n)
+        var startedList: [SIMD8<Float>] = []
         startedList.reserveCapacity(groups)
         var jobs: [Job] = []
 
         for g in 0..<groups {
             let c0 = g * laneN
             let activeLanes = min(laneN, evalWidth - c0)
-            var lxs = SIMD4<Float>.zero
+            var lxs = SIMD8<Float>.zero
             for k in 0..<laneN {
                 lxs[k] = lxAt(c0 + min(k, activeLanes - 1))
             }
-            let lx = L.load(lxs)
+            let lx = L.loadWide(lxs)
             var started = zero
             for k in 0..<n {
                 let rowPieceIdx = a + table.byMin[a + k]
@@ -1516,7 +1603,7 @@ public enum OutlineMaskFiller {
                     integral = spans
                 }
                 let slot = g * n + k
-                slots[slot] = L.store(constant)
+                slots[slot] = L.storeWide(constant)
                 var wanted = L.bits(integral) & UInt32((1 << activeLanes) - 1)
                 while wanted != 0 {
                     let lane = wanted.trailingZeroBitCount
@@ -1524,12 +1611,12 @@ public enum OutlineMaskFiller {
                     jobs.append(Job(slot: slot, lane: lane, rowPieceIdx: rowPieceIdx, lx: lxs[lane]))
                 }
             }
-            startedList.append(L.store(started))
+            startedList.append(L.storeWide(started))
         }
 
         var jobIdx = 0
         while jobIdx < jobs.count {
-            var v = [SIMD4<Float>](repeating: .zero, count: 8)
+            var v = [SIMD8<Float>](repeating: .zero, count: 8)
             let countChunk = min(laneN, jobs.count - jobIdx)
             for k in 0..<laneN {
                 let j = jobs[jobIdx + min(k, countChunk - 1)]
@@ -1543,11 +1630,11 @@ public enum OutlineMaskFiller {
                 v[6][k] = rp.ty0
                 v[7][k] = rp.ty1
             }
-            let cov = L.store(OutlineCover.integrateX(
-                q1: (L.load(v[0]), L.load(v[1])),
-                q2: (L.load(v[2]), L.load(v[3])),
-                q3: (L.load(v[4]), L.load(v[5])),
-                t: (L.load(v[6]), L.load(v[7])),
+            let cov = L.storeWide(OutlineCover.integrateX(
+                q1: (L.loadWide(v[0]), L.loadWide(v[1])),
+                q2: (L.loadWide(v[2]), L.loadWide(v[3])),
+                q3: (L.loadWide(v[4]), L.loadWide(v[5])),
+                t: (L.loadWide(v[6]), L.loadWide(v[7])),
                 hx: halfX
             ))
             for k in 0..<countChunk {
@@ -1562,16 +1649,16 @@ public enum OutlineMaskFiller {
         for g in 0..<groups {
             let c0 = g * laneN
             let activeLanes = min(laneN, evalWidth - c0)
-            var tailVec = SIMD4<Float>.zero
+            var tailVec = SIMD8<Float>.zero
             for k in 0..<laneN {
                 let tailOffset = min(n, max(0, Int(startedList[g][k])))
                 tailVec[k] = table.tails[tailBase + tailOffset]
             }
-            var acc = L.load(tailVec)
+            var acc = L.loadWide(tailVec)
             for k in 0..<n {
-                acc = L.add(acc, L.load(slots[g * n + k]))
+                acc = L.add(acc, L.loadWide(slots[g * n + k]))
             }
-            let final = L.store(acc)
+            let final = L.storeWide(acc)
             for k in 0..<activeLanes {
                 dst[c0 + k] = min(1.0, abs(final[k]) / area)
             }
@@ -1702,6 +1789,12 @@ public enum OutlineMaskFiller {
         out: inout [UInt8],
         census: inout OutlineFillCensus?
     ) {
+        let start = out.count
+        defer {
+            if coverage == COVERAGE_LCD_BGR {
+                for i in stride(from: start, to: out.count - 2, by: 3) { out.swapAt(i, i + 2) }
+            }
+        }
         let spec = CoverageSpec(coverage)
         let pen = absolutePenX ?? (Float(atX) + penX)
         let widthInt = Int(w)
@@ -1857,9 +1950,36 @@ public enum OutlineFillLanes: Sendable, Equatable {
     case one
 }
 
+#if DEBUG && !os(WASI)
+/// One sequence of captures per process, even when several windows submit.
+internal final class OutlineFillRecorder: @unchecked Sendable {
+    static let process = ProcessInfo.processInfo.environment["RUNE_FILL_RECORD"].map {
+        OutlineFillRecorder(directory: URL(fileURLWithPath: $0, isDirectory: true))
+    }
+    private let directory: URL
+    private let lock = NSLock()
+    private var next = 0
+
+    init(directory: URL) { self.directory = directory }
+
+    func record(_ set: OutlineFillSet) {
+        guard !set.fills.isEmpty, let bytes = set.encode() else { return }
+        let number = lock.withLock { defer { next += 1 }; return next }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(bytes).write(to: directory.appendingPathComponent("fills-\(number).bin"))
+        } catch {
+            let message = "rune: fill record: \(error)\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
+    }
+}
+#endif
+
 /// Decodable recorded fill workload (`RUNEFIL1`, `rune::text::fill_bench::FillSet`).
 public struct OutlineFillSet: Sendable {
     public static let magic: [UInt8] = Array("RUNEFIL1".utf8)
+    private static let customMagic = Array("SWFTFIL1".utf8)
 
     public let store: OutlineStore
     public let fills: [QueuedOutlineFill]
@@ -1869,7 +1989,9 @@ public struct OutlineFillSet: Sendable {
         self.fills = fills
     }
 
-    public static func decode(_ bytes: [UInt8]) -> OutlineFillSet? {
+    /// Pre-sync Swift recordings could contain untagged FIR5 masks. Select
+    /// legacy coverage when reading those locally produced files.
+    public static func decode(_ bytes: [UInt8], legacySwiftCoverage: Bool = false) -> OutlineFillSet? {
         guard bytes.count >= magic.count, Array(bytes[0..<magic.count]) == magic else { return nil }
         var pos = magic.count
         func nextU32() -> UInt32? {
@@ -1881,14 +2003,14 @@ public struct OutlineFillSet: Sendable {
             pos += 4
             return v
         }
-        guard let texelCount = nextU32() else { return nil }
+        guard let texelCount = nextU32(), texelCount <= (bytes.count - pos) / 16 else { return nil }
         var texels: [SIMD4<UInt32>] = []
         texels.reserveCapacity(Int(texelCount))
         for _ in 0..<texelCount {
             guard let a = nextU32(), let b = nextU32(), let c = nextU32(), let d = nextU32() else { return nil }
             texels.append(SIMD4<UInt32>(a, b, c, d))
         }
-        guard let fillCount = nextU32() else { return nil }
+        guard let fillCount = nextU32(), fillCount <= (bytes.count - pos) / 44 else { return nil }
         var fills: [QueuedOutlineFill] = []
         fills.reserveCapacity(Int(fillCount))
         for _ in 0..<fillCount {
@@ -1905,15 +2027,109 @@ public struct OutlineFillSet: Sendable {
                     scale: Float(bitPattern: scaleBits),
                     radius: Float(bitPattern: radiusBits),
                     pen: SIMD2<Float>(Float(bitPattern: pxBits), Float(bitPattern: pyBits)),
-                    coverage: coverage
+                    coverage: coverage == 5 && !legacySwiftCoverage ? COVERAGE_LCD_BGR : coverage
                 )
             ))
+        }
+        if bytes[pos...].starts(with: customMagic) {
+            pos += customMagic.count
+            func channel() -> SIMD4<Float>? {
+                guard let x = nextU32(), let y = nextU32(), let z = nextU32(), let w = nextU32() else { return nil }
+                return SIMD4(Float(bitPattern: x), Float(bitPattern: y), Float(bitPattern: z), Float(bitPattern: w))
+            }
+            guard let entries = nextU32(), entries <= fillCount else { return nil }
+            for _ in 0..<entries {
+                guard let index = nextU32(), index < fillCount, let flags = nextU32(), (1...7).contains(flags)
+                else { return nil }
+                let item = Int(index)
+                if flags & 4 != 0 { fills[item].fill.coverage = 5 }
+                if flags & 1 != 0 {
+                    let r = fills[item].rect
+                    guard let x = nextU32(), let y = nextU32(), let w = nextU32(), let h = nextU32(),
+                          x <= r.z, y <= r.w, w <= r.z - x, h <= r.w - y,
+                          r.z <= Int.max, r.w <= Int.max else { return nil }
+                    fills[item].crop = SIMD4(Int(x), Int(y), Int(w), Int(h))
+                }
+                if flags & 2 != 0 {
+                    guard let red = channel(), let green = channel(), let blue = channel(),
+                          let strength = nextU32() else { return nil }
+                    fills[item].fill.subpixel2D = OutlineSubpixel2D(
+                        red: red, green: green, blue: blue, strength: Float(bitPattern: strength))
+                }
+            }
         }
         return OutlineFillSet(store: OutlineStore(texels: texels), fills: fills)
     }
 
     public var masks: Int { fills.count }
-    public var texels: UInt64 { fills.reduce(0) { $0 + UInt64($1.rect[2] * $1.rect[3]) } }
+    public var texels: UInt64 { fills.reduce(0) { $0 + UInt64($1.rect.z) * UInt64($1.rect.w) } }
+
+    /// Serialize CPU-resident outlines in the same little-endian format used
+    /// by Rune's fill benchmark. A retired prefix cannot be recorded.
+    public func encode() -> [UInt8]? {
+        guard store.hasFullCPUTexels else { return nil }
+        let curves = store.usedTexels()
+        guard let count = UInt32(exactly: curves.count), let jobs = UInt32(exactly: fills.count) else { return nil }
+        var out = Self.magic
+        out.reserveCapacity(out.count + 8 + curves.count * 16 + fills.count * 44)
+        func word(_ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
+        }
+        word(count)
+        for t in curves { word(t.x); word(t.y); word(t.z); word(t.w) }
+        word(jobs)
+        for job in fills {
+            word(job.rect.x); word(job.rect.y); word(job.rect.z); word(job.rect.w)
+            let f = job.fill
+            word(f.record); word(f.hint); word(f.scale.bitPattern); word(f.radius.bitPattern)
+            word(f.pen.x.bitPattern); word(f.pen.y.bitPattern); word(f.isLCDBGR ? 5 : f.coverage)
+        }
+        // Native tile crops and custom subpixel geometry live after the
+        // standard records. Rust readers stop at the declared fill count.
+        let custom = fills.indices.filter {
+            fills[$0].crop != nil || fills[$0].fill.subpixel2D != .none || fills[$0].fill.coverage == 5
+        }
+        if !custom.isEmpty {
+            out.append(contentsOf: Self.customMagic)
+            word(UInt32(custom.count))
+            for index in custom {
+                let job = fills[index], geometry = job.fill.subpixel2D
+                word(UInt32(index))
+                let flags: UInt32 = (job.crop != nil ? 1 : 0) | (geometry != .none ? 2 : 0)
+                word(job.fill.coverage == 5 ? flags | 4 : flags)
+                if let crop = job.crop {
+                    for component in 0..<4 {
+                        guard let value = UInt32(exactly: crop[component]) else { return nil }
+                        word(value)
+                    }
+                }
+                if geometry != .none {
+                    for channel in [geometry.red, geometry.green, geometry.blue] {
+                        for component in 0..<4 { word(channel[component].bitPattern) }
+                    }
+                    word(geometry.strength.bitPattern)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Time grouping and coverage on workers already started, in nanoseconds.
+    public func time(threads: Int, lanes: OutlineFillLanes = .native) -> UInt64 {
+        let pool = CpuBootPool(threads: max(1, min(threads, fills.count)))
+        pool.run(extra: pool.threads - 1) {}
+        let start = RuneExecutionContext.uptimeNanoseconds
+        let result = pool.fillMasks(fills, store: store, lanes: lanes)
+        return withExtendedLifetime(result) { RuneExecutionContext.uptimeNanoseconds &- start }
+    }
+
+    public static var isRecording: Bool {
+        #if DEBUG && !os(WASI)
+        OutlineFillRecorder.process != nil
+        #else
+        false
+        #endif
+    }
 
     public func bytes(lanes: OutlineFillLanes) -> [UInt8] {
         var outs = [[UInt8]](repeating: [], count: fills.count)

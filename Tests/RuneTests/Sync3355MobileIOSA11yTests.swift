@@ -10,6 +10,51 @@ import Testing
 @Suite("Upstream f64ce275d iOS accessibility (a11y/ios_tests.rs)", .serialized)
 @MainActor
 struct Sync3355MobileIOSA11yTests {
+    @Test func settingsWakeEvenWithNoClientAndDrainOnce() {
+        let rt = Runtime(state: (), viewport: Vec2(200, 100)) { _, _ in el().size(200, 100) }
+        let contrast = SystemPreferences.increasedContrast()
+        let transparency = SystemPreferences.reducedTransparency()
+        rt.setSystemIncreasedContrast(!contrast)
+        rt.setSystemReducedTransparency(!transparency)
+        rt.frame(at: 0)
+        let wakes = WakeCounter()
+        let adapter = IOSAccessibilityAdapter { wakes.bump() }
+        adapter.requestSettingsRefresh()
+        adapter.requestSettingsRefresh()
+        #expect(wakes.count == 1)
+        #expect(rt.systemIncreasedContrast() != contrast)
+        #expect(adapter.receive(rt))
+        #expect(!adapter.isActive)
+        #expect(rt.systemIncreasedContrast() == contrast)
+        #expect(rt.systemReducedTransparency() == transparency)
+        #expect(!adapter.receive(rt))
+    }
+
+    @Test func nativeHierarchySharesTheProjectedTreeAndReleasesItOnDetach() throws {
+        let rt = Runtime(state: "Jan", viewport: Vec2(200, 100)) { title, _ in
+            col().key("sales").role(.table).rowCount(1).columnCount(2)
+                .child(row().role(.row).rowIndex(1)
+                    .child(text(title).key("month").role(.columnHeader).columnIndex(1).a11yColumnSpan(2)))
+        }
+        rt.frame(at: 0)
+        let adapter = IOSAccessibilityAdapter()
+        adapter.exportsHierarchy = true
+        _ = adapter.syncImmediate(rt)
+        let root = try #require(adapter.takeHierarchy())
+        #expect(root.columnCount == 2)
+        #expect(root.children.first?.children.first?.columnSpan == 2)
+        #expect(adapter.takeHierarchy() == nil)
+        _ = adapter.syncImmediate(rt)
+        #expect(adapter.takeHierarchy() == nil)
+        rt.update(at: 1) { title, _ in title = "Feb" }
+        rt.frame(at: 1)
+        _ = adapter.syncOnFrame(rt, now: 1, scrolling: false)
+        #expect(adapter.hierarchy != nil)
+        adapter.deactivate()
+        #expect(adapter.takeHierarchy() == nil)
+        #expect(!rt.accessibilityActivity.active)
+    }
+
     private func rect(_ x: Float, _ y: Float, _ w: Float, _ h: Float) -> MotionRect {
         MotionRect(left: x, top: y, right: x + w, bottom: y + h)
     }

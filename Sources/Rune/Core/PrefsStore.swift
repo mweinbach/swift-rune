@@ -4,12 +4,23 @@ import Foundation
 public struct StringStoreError: Error, Sendable, Equatable, CustomStringConvertible, ExpressibleByStringLiteral {
     public let message: String
 
-    public init(_ message: String) {
+    public let prefsError: PrefsError
+
+    public init(_ message: String, name: String? = nil, code: UInt32? = nil) {
         self.message = message
+        self.prefsError = .classifyStorageError(name: name, code: code, detail: message)
+    }
+
+    public static func quotaExceeded(_ message: String) -> Self {
+        Self(message, name: "QuotaExceededError")
+    }
+
+    public static func storageBlocked(_ message: String) -> Self {
+        Self(message, name: "SecurityError")
     }
 
     public init(stringLiteral value: String) {
-        self.message = value
+        self.init(value)
     }
 
     public var description: String { message }
@@ -31,8 +42,8 @@ public typealias Dirs = AppDirs
 
 /// Browser `localStorage` backend for `Prefs` (`rune_core::prefs::LocalStorage`).
 ///
-/// On non-web platforms, `LocalStorage.available()` returns `nil`; on WASI/web, Wave 1B
-/// (`rune-platform-web-android`) can install a host bridge via `LocalStorage.installBridge(_:)`.
+/// The browser bridge reads localStorage at the point of each operation.
+/// An explicitly installed store takes precedence on every platform.
 public struct LocalStorage: StringStore, Sendable {
     private static let bridgeLock = NSLock()
     nonisolated(unsafe) private static var hostBridge: (any StringStore)? = nil
@@ -42,22 +53,32 @@ public struct LocalStorage: StringStore, Sendable {
     /// Installs a host-backed `StringStore` bridge (used by web/WASI runtime bindings or tests).
     public static func installBridge(_ bridge: (any StringStore)?) {
         bridgeLock.lock()
+        let retired = hostBridge
         hostBridge = bridge
         bridgeLock.unlock()
+        withExtendedLifetime(retired) {}
     }
 
     /// Returns a `LocalStorage` handle when browser storage (or an installed host bridge) is available.
     public static func available() -> LocalStorage? {
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        return LocalStorage()
+        #else
         bridgeLock.lock()
         let hasBridge = hostBridge != nil
         bridgeLock.unlock()
         return hasBridge ? LocalStorage() : nil
+        #endif
     }
 
     private static func currentBridge() -> (any StringStore)? {
         bridgeLock.lock()
         defer { bridgeLock.unlock() }
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        return hostBridge ?? BrowserPreferences()
+        #else
         return hostBridge
+        #endif
     }
 
     public func get(_ key: String) -> Result<String?, StringStoreError> {
@@ -122,45 +143,31 @@ internal final class KeyedStringStore: @unchecked Sendable {
         self.key = Prefs.storeKey(forAppId: appId)
     }
 
-    func load() -> [String: Data] {
-        guard case .success(let maybeText) = store.get(key), let text = maybeText else {
-            return [:]
-        }
-        guard let raw = text.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
-            _ = store.set("\(key).bad", value: text)
-            _ = store.remove(key)
-            return [:]
-        }
-        var out: [String: Data] = [:]
-        for (k, v) in obj {
-            if let encoded = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed]) {
-                out[k] = encoded
-            }
-        }
-        return out
+    /// A single mutation is serialized across handles within this process.
+    /// Browser tabs still independently read the latest value at each write.
+    private static let writers = NSRecursiveLock()
+
+    func load() throws -> [String: Data] {
+        // A load can also move corrupt data aside, so it must share the
+        // read-modify-write lock with mutations from sibling handles.
+        Self.writers.lock()
+        defer { Self.writers.unlock() }
+        guard let text = try store.get(key).get() else { return [:] }
+        if let values = PrefsPersistence.decode(Data(text.utf8)) { return values }
+        // Do not remove the only copy after a failed quarantine write.
+        try store.set("\(key).bad", value: text).get()
+        _ = store.remove(key)
+        return [:]
     }
 
-    func save(_ snapshot: [String: Data]) throws {
-        var dict: [String: Any] = [:]
-        do {
-            for (k, d) in snapshot {
-                dict[k] = try JSONSerialization.jsonObject(with: d, options: [.fragmentsAllowed])
-            }
-            let out = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
-            guard let json = String(data: out, encoding: .utf8) else {
-                throw PrefsError.serialize("failed to encode UTF-8 JSON")
-            }
-            switch store.set(key, value: json) {
-            case .success:
-                return
-            case .failure(let why):
-                throw PrefsError.io(why.message)
-            }
-        } catch let e as PrefsError {
-            throw e
-        } catch {
-            throw PrefsError.serialize(error.localizedDescription)
+    func mutate(_ mutation: PrefsMutation) throws -> [String: Data] {
+        Self.writers.lock()
+        defer { Self.writers.unlock() }
+        var result = try load()
+        if mutation.apply(to: &result) {
+            let data = try PrefsPersistence.encode(result)
+            try store.set(key, value: String(decoding: data, as: UTF8.self)).get()
         }
+        return result
     }
 }

@@ -14,34 +14,90 @@ internal enum AccessibilityTextGeometry {
     }
     static let byteLimit = 64 * 1024
 
+    static let maxDrawnLines = 512
+
+    static func needsLineWindow(_ text: String, _ shaped: ShapedText) -> Bool {
+        text.utf8.count > byteLimit || shaped.paragraphSpans.contains { !$0.shaped && !$0.isBlank }
+    }
+
+    /// Keep the entire field addressable, but only materialize a bounded
+    /// window of lines when the layout is lazy or exceeds the run budget.
+    /// Offsets are absolute positions in the exposed value, even if the first
+    /// published line is thousands of characters into the document.
+    static func visibleLineIndices(in shaped: ShapedText, origin: Vec2, scale: Vec2, clip: MotionRect,
+                                   caret: Int?, upstream: Bool) -> [Int] {
+        let lines = shaped.portableLines
+        var selected: [Int] = []
+        var caretLine: Int?, paragraph = 0
+        for (i, line) in lines.enumerated() {
+            if selected.count >= maxDrawnLines && caret == nil { break }
+            while paragraph < shaped.paragraphSpans.count,
+                  i >= shaped.paragraphSpans[paragraph].firstLine + shaped.paragraphSpans[paragraph].lineCount {
+                paragraph += 1
+            }
+            if paragraph < shaped.paragraphSpans.count {
+                let span = shaped.paragraphSpans[paragraph]
+                if !span.shaped && !span.isBlank && i >= span.firstLine { continue }
+            }
+            let y = origin.y + line.originY * scale.y
+            if selected.count < maxDrawnLines, clip.bottom > clip.top,
+               y < clip.bottom, y + shaped.lineBoxHeightPt(i) * scale.y > clip.top {
+                selected.append(i)
+            }
+            if let caret, caret >= line.utf8Start && caret <= line.utf8Start + line.text.utf8.count,
+               !upstream || caretLine == nil { caretLine = i }
+        }
+        if let caretLine, !selected.contains(caretLine) {
+            if selected.count == maxDrawnLines { selected.removeLast() }
+            selected.append(caretLine)
+            selected.sort()
+        }
+        return selected
+    }
+
     static func cells(for text: String, shaped: ShapedText, origin: Vec2, scale: Vec2,
-                      pixelScale: Float, clip: MotionRect, unit: OffsetUnit = .utf16) -> [AccessibilityTextCell]? {
-        guard text.utf8.count <= byteLimit, !shaped.wasTruncated, shaped.elided == nil,
-              shaped.portableLines.first?.utf8Start == 0,
-              !shaped.paragraphSpans.contains(where: { !$0.shaped && !$0.isBlank }),
+                      pixelScale: Float, clip: MotionRect, unit: OffsetUnit = .utf16,
+                      caret: Int? = nil, upstream: Bool = false) -> [AccessibilityTextCell]? {
+        guard !shaped.wasTruncated, shaped.elided == nil, !shaped.portableLines.isEmpty,
               origin.x.isFinite, origin.y.isFinite, scale.x.isFinite, scale.y.isFinite,
               scale.x > 0, scale.y > 0, pixelScale.isFinite, pixelScale > 0 else { return nil }
-
-        let bytes = Array(text.utf8)
-        var units = [Int32](repeating: -1, count: bytes.count + 1)
-        var byte = 0
-        units[0] = 0
-        for ch in text {
-            let end = byte + ch.utf8.count
-            let length = unit == .utf16 ? ch.utf16.count : ch.unicodeScalars.count
-            units[end] = units[byte] + Int32(length)
-            byte = end
-        }
+        let windowed = needsLineWindow(text, shaped)
         let lines = shaped.portableLines
+        guard windowed || lines[0].utf8Start == 0 else { return nil }
+        let bytes = text.utf8
+        guard bytes.count <= Int32.max else { return nil }
+        let selected = windowed ? visibleLineIndices(in: shaped, origin: origin, scale: scale,
+                                                       clip: clip, caret: caret, upstream: upstream) : []
         var cells = [AccessibilityTextCell]()
-        for (index, line) in lines.enumerated() {
+        var units: [Int32] = []
+        var prior = bytes.startIndex
+        var priorOffset = 0
+        // Scan any gap only once. In particular, do not copy the entire editor
+        // buffer or allocate a byte-position table proportional to its length.
+        for position in (windowed ? selected.indices : lines.indices) {
+            let index = windowed ? selected[position] : position
+            let line = lines[index]
             let start = line.utf8Start
             let next = index + 1 < lines.count ? lines[index + 1].utf8Start : bytes.count
             guard start >= 0, next >= start, next <= bytes.count,
                   line.text.utf8.count <= next - start else { return nil }
             let end = start + line.text.utf8.count
-            guard units[start] >= 0, units[end] >= 0, units[next] >= 0,
-                  bytes[start..<end].elementsEqual(line.text.utf8) else { return nil }
+            let first = bytes.index(bytes.startIndex, offsetBy: start)
+            let last = bytes.index(first, offsetBy: end - start)
+            guard prior <= first, first.samePosition(in: text) != nil, last.samePosition(in: text) != nil,
+                  bytes[first..<last].elementsEqual(line.text.utf8) else { return nil }
+            let gap = text[prior..<first]
+            priorOffset += unit == .utf16 ? gap.utf16.count : gap.unicodeScalars.count
+            units.removeAll(keepingCapacity: true)
+            units.append(contentsOf: repeatElement(-1, count: end - start + 1))
+            units[0] = Int32(priorOffset)
+            var byte = 0
+            for ch in line.text {
+                byte += ch.utf8.count
+                priorOffset += unit == .utf16 ? ch.utf16.count : ch.unicodeScalars.count
+                units[byte] = Int32(priorOffset)
+            }
+            prior = last
             let visual = shaped.visualCells(on: index)
             guard visual.count == line.text.count else { return nil }
             let h = shaped.lineBoxHeightPt(index)
@@ -55,7 +111,7 @@ internal enum AccessibilityTextGeometry {
                 // A visible insertion edge has zero width and positive height. A hidden glyph has neither.
                 let visibleEdge = width == 0 && clip.width > 0 && left >= clip.left && left <= clip.right
                 let visible = clippedH > 0 && (w > 0 || visibleEdge)
-                return AccessibilityTextCell(start: units[lo], end: units[hi], line: Int32(index),
+                return AccessibilityTextCell(start: units[lo - start], end: units[hi - start], line: Int32(index),
                                            x: Double(x0 * pixelScale), y: Double(y0 * pixelScale),
                                            width: visible ? Double(max(0, w) * pixelScale) : 0,
                                            height: visible ? Double(clippedH * pixelScale) : 0,
@@ -64,15 +120,25 @@ internal enum AccessibilityTextGeometry {
             for item in visual {
                 let range = item.range
                 guard range.lowerBound >= start, range.upperBound <= end, !range.isEmpty,
-                      units[range.lowerBound] >= 0, units[range.upperBound] >= 0 else { return nil }
+                      units[range.lowerBound - start] >= 0, units[range.upperBound - start] >= 0 else { return nil }
                 cells.append(cell(range.lowerBound, range.upperBound, x: item.left, width: item.width, rtl: item.rtl))
             }
             let rtl = shaped.lineIsRTL.indices.contains(index) && shaped.lineIsRTL[index]
             if end < next {
                 // The layout omits paragraph separators from its line text. They occupy document
                 // positions but have no ink; use the last logical character's trailing edge.
-                let separator = String(decoding: bytes[end..<next], as: UTF8.self)
-                guard separator.count == 1, separator.first?.isNewline == true else { return nil }
+                // A waiting paragraph can leave an arbitrarily large gap. Do
+                // not attribute that unshaped text to the preceding line.
+                guard next - end <= 4, let separatorEnd = bytes.index(last, offsetBy: next - end).samePosition(in: text),
+                      let separator = text[last..<separatorEnd].first, separator.isNewline,
+                      separator.utf8.count == next - end else {
+                    if windowed { continue }
+                    return nil
+                }
+                units.append(contentsOf: repeatElement(-1, count: next - end))
+                priorOffset += unit == .utf16 ? separator.utf16.count : separator.unicodeScalars.count
+                units[next - start] = Int32(priorOffset)
+                prior = separatorEnd
                 let trailing = visual.first { $0.range.upperBound == end }?.trailingX ?? 0
                 cells.append(cell(end, next, x: trailing, width: 0, rtl: rtl))
             } else if line.text.isEmpty {
@@ -91,6 +157,8 @@ internal struct AccessibilityFieldTextLayout {
     let origin, scale: Vec2
     let clip: MotionRect
     let usesPlaceholder: Bool
+    var caret: Int? = nil
+    var upstream = false
 
     func cells(unit: AccessibilityTextGeometry.OffsetUnit, pixelScale: Float) -> [AccessibilityTextCell]? {
         var shaped = box.shaped
@@ -103,7 +171,7 @@ internal struct AccessibilityFieldTextLayout {
                                 portableLines: [(0, "", caret.y, caret.x, [0])])
         }
         return AccessibilityTextGeometry.cells(for: text, shaped: shaped, origin: origin, scale: scale,
-                                               pixelScale: pixelScale, clip: clip, unit: unit)
+                                               pixelScale: pixelScale, clip: clip, unit: unit, caret: caret, upstream: upstream)
     }
 }
 
@@ -111,8 +179,8 @@ extension Runtime {
     internal func accessibilityTextLayout(target: String, clip: MotionRect) -> AccessibilityFieldTextLayout? {
         guard let index = a11yTargetIndex(target) else { return nil }
         let node = flatNodes[index]
-        guard !node.el.isSecure, let edit = node.el.handlers.editLens?.get(state), !edit.isSecure,
-              edit.text.utf8.count <= AccessibilityTextGeometry.byteLimit,
+        guard !node.el.isSecure, !node.el.inheritsSecureText,
+              let edit = node.el.handlers.editLens?.get(state), !edit.isSecure,
               let box = nodeTextLayouts[node.nodeId]?.box, hitGeometryByPath[node.path]?.turn == nil else { return nil }
         let rect = presentedRectByPath[node.path] ?? node.targetRect
         let scale = presentedScales[node.path] ?? Vec2(1, 1)
@@ -124,9 +192,12 @@ extension Runtime {
         let placeholder = edit.text.isEmpty && node.el.placeholder?.isEmpty == false && box.authText.utf8.elementsEqual((node.el.placeholder ?? "").utf8)
         // Concealed/replaced ranges: the geometry is of the visible text the field exposes
         // (`a11y/text/long_field.rs` `display_plain()`, 226090a5e/17b7cc5ac).
-        let exposed = node.el.withEditDisplayOverrides(edit).a11yExposedText
-        guard placeholder || box.authText.utf8.elementsEqual(exposed.utf8) else { return nil }
+        let display = node.el.withEditDisplayOverrides(edit)
+        let exposed = display.a11yExposedText
+        guard placeholder || TextUTF8Key.equalBytes(box.authText, exposed) else { return nil }
         return AccessibilityFieldTextLayout(text: exposed, box: box, origin: origin, scale: scale, clip: visible,
-                                            usesPlaceholder: placeholder)
+                                            usesPlaceholder: placeholder,
+                                            caret: focusedPath == node.path ? display.displayIndex(forUTF8Offset: edit.cursor) : nil,
+                                            upstream: edit.anchor == edit.cursor && edit.caretAffinity == .upstream)
     }
 }

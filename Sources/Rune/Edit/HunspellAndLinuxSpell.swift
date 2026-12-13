@@ -1,4 +1,9 @@
 import Foundation
+#if os(Linux)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Language Tag Matching & Shared Hunspell Engine (crates/rune-spell/src/{lib,hunspell}.rs)
 
@@ -38,7 +43,7 @@ public enum Hunspell: Sendable {
     /// at least 2 letters, no digits, and no uppercase letter after its first character
     /// (`hunspell::checked`).
     public static func isCheckedWord(_ word: String) -> Bool {
-        let scalars = Array(word.unicodeScalars)
+        let scalars = word.unicodeScalars
         var letterCount = 0
         for (idx, sc) in scalars.enumerated() {
             let isAlpha = sc.properties.isAlphabetic
@@ -57,12 +62,13 @@ public enum Hunspell: Sendable {
     /// Escapes a plain word for Hunspell `.dic` line parsing (`/` starts flags, `\` escapes)
     /// (`hunspell::escape_dic_word`).
     public static func escapeDicWord(_ word: String) -> String {
-        guard word.contains("/") || word.contains("\\") else { return word }
+        let count = word.utf8.reduce(into: 0) { if $1 == 47 || $1 == 92 { $0 += 1 } }
+        guard count > 0 else { return word }
         var out = ""
-        out.reserveCapacity(word.count + 2)
-        for ch in word {
-            if ch == "/" || ch == "\\" { out.append("\\") }
-            out.append(ch)
+        out.reserveCapacity(word.utf8.count + count)
+        for scalar in word.unicodeScalars {
+            if scalar == "/" || scalar == "\\" { out.unicodeScalars.append("\\") }
+            out.unicodeScalars.append(scalar)
         }
         return out
     }
@@ -102,32 +108,27 @@ public enum Hunspell: Sendable {
         case .utf8, .other:
             let slice: ArraySlice<UInt8> = raw.starts(with: [0xEF, 0xBB, 0xBF]) ? raw.dropFirst(3) : raw[...]
             return String(bytes: slice, encoding: .utf8)
-        case .iso8859_1:
-            var out = String.UnicodeScalarView()
-            out.reserveCapacity(raw.count)
-            for b in raw {
-                out.append(UnicodeScalar(UInt32(b))!)
-            }
-            return String(out)
-        case .iso8859_15:
-            var out = String.UnicodeScalarView()
-            out.reserveCapacity(raw.count)
-            for b in raw {
-                let sc: UnicodeScalar
-                switch b {
-                case 0xA4: sc = "\u{20AC}"
-                case 0xA6: sc = "\u{0160}"
-                case 0xA8: sc = "\u{0161}"
-                case 0xB4: sc = "\u{017D}"
-                case 0xB8: sc = "\u{017E}"
-                case 0xBC: sc = "\u{0152}"
-                case 0xBD: sc = "\u{0153}"
-                case 0xBE: sc = "\u{0178}"
-                default: sc = UnicodeScalar(UInt32(b))!
+        case .iso8859_1, .iso8859_15:
+            func scalar(_ byte: UInt8) -> UnicodeScalar {
+                if encoding == .iso8859_15 {
+                    switch byte {
+                    case 0xA4: return "€"
+                    case 0xA6: return "Š"
+                    case 0xA8: return "š"
+                    case 0xB4: return "Ž"
+                    case 0xB8: return "ž"
+                    case 0xBC: return "Œ"
+                    case 0xBD: return "œ"
+                    case 0xBE: return "Ÿ"
+                    default: break
+                    }
                 }
-                out.append(sc)
+                return UnicodeScalar(byte)
             }
-            return String(out)
+            var result = ""
+            result.reserveCapacity(raw.reduce(0) { $0 + scalar($1).utf8.count })
+            for byte in raw { result.unicodeScalars.append(scalar(byte)) }
+            return result
         }
     }
 
@@ -925,8 +926,17 @@ public final class LinuxSpellBackend: @unchecked Sendable {
                 guard isAff || isDic else { continue }
                 let stem = url.deletingPathExtension().lastPathComponent
                 guard !stem.isEmpty else { continue }
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+                #if os(Linux)
+                // Distro dictionaries commonly use symlinked pairs. Check
+                // their targets and skip sockets and FIFOs during discovery.
+                var info = stat()
+                guard fstatat(AT_FDCWD, url.path, &info, 0) == 0,
+                      info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { continue }
+                #else
+                let resolved = url.resolvingSymlinksInPath()
+                guard let attrs = try? fm.attributesOfItem(atPath: resolved.path),
+                      attrs[.type] as? FileAttributeType == .typeRegular else { continue }
+                #endif
                 var slot = pairs[stem] ?? (nil, nil)
                 if isAff { slot.aff = url } else { slot.dic = url }
                 pairs[stem] = slot
@@ -942,7 +952,30 @@ public final class LinuxSpellBackend: @unchecked Sendable {
         return found
     }
 
-    private static func readBounded(_ url: URL) -> Data? {
+    static func readBounded(_ url: URL) -> Data? {
+        #if os(Linux) || canImport(Darwin)
+        // Inspect the opened file, not an earlier resolution of the path.
+        // Even if the dictionary changes while reading, stop at the byte
+        // after the limit. Nonblocking open also handles a replaced FIFO.
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
+        guard descriptor >= 0 else { return nil }
+        defer { _ = close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_size >= 0, UInt64(info.st_size) <= maxDictFileBytes else { return nil }
+        let limit = Int(maxDictFileBytes)
+        var data = Data(capacity: Int(info.st_size))
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes {
+                read(descriptor, $0.baseAddress, min($0.count, limit + 1 - data.count))
+            }
+            if count == 0 { return data }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0, count <= limit - data.count else { return nil }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        #else
         let resolved = url.resolvingSymlinksInPath()
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
               let type = attrs[.type] as? FileAttributeType,
@@ -951,7 +984,9 @@ public final class LinuxSpellBackend: @unchecked Sendable {
               size.uint64Value <= maxDictFileBytes else {
             return nil
         }
-        return try? Data(contentsOf: resolved)
+        guard let data = try? Data(contentsOf: resolved), data.count <= maxDictFileBytes else { return nil }
+        return data
+        #endif
     }
 
     private static func readPair(aff: URL, dic: URL) -> (Data, Data)? {

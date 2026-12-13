@@ -18,6 +18,20 @@ struct RuneRegisterTests {
         #expect(names == ["a1", "b1", "b2"])
     }
 
+    @Test func repeatedModulesKeepDeclarationOrderAndJoinsLeaveTheFooterAlone() {
+        let parts = [
+            RegistryPart(module: "b", items: [3]),
+            RegistryPart(module: "a", items: [1, 2]),
+            RegistryPart(module: "b", items: [4, 5]),
+            RegistryPart(module: "b", items: [])
+        ]
+        #expect(RuneRegister.collect(parts) == [1, 2, 3, 4, 5])
+        let own = [Item(name: "footer", value: 100)]
+        let more = [Item(name: "footer", value: 2), Item(name: "footer", value: 3)]
+        let joined = RuneRegister.merge(own, with: more, name: { $0.name }) { $0.value += $1.value }
+        #expect(joined.map(\.value) == [5, 100])
+    }
+
     @Test func collectEmptyIsEmpty() {
         let parts: [RegistryPart<Item>] = []
         #expect(RuneRegister.collect(parts).isEmpty)

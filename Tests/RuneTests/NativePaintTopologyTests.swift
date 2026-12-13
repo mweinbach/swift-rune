@@ -85,8 +85,12 @@ import Testing
     let child = try #require(detached.firstIndex { $0.parent != nil })
     detached[child].parent = nil
     #expect(!initial.matchesRemount(detached, mounted: rt.flatNodes, holds: false))
-    rt.state = 1
-    rt.invalidate(at: 1)
+    // A reduced-motion exit still fades. An instant transaction is
+    // required here to replace one slot without an intervening exit.
+    rt.update(at: 1) { state, tx in
+        state = 1
+        tx.instant()
+    }
     _ = rt.renderFrame(at: 1)
     let reused = try #require(rt.nativePaintTopology)
     let sharedChildren = initial.childSlots.withUnsafeBufferPointer { old in

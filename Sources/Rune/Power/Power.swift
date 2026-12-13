@@ -24,6 +24,8 @@ public enum MacPowerSignal: Sendable, Equatable, Hashable {
     case screensDidWake
     case screenLocked
     case screenUnlocked
+    case sessionActive
+    case sessionInactive
 }
 
 /// Pure transition function mapping a macOS workspace / distributed notification into a `PowerEvent`
@@ -52,6 +54,10 @@ public func stepMacPower(state: inout MacWakeState, signal: MacPowerSignal) -> P
         return .screenLocked
     case .screenUnlocked:
         return .screenUnlocked
+    case .sessionActive:
+        return .sessionActive
+    case .sessionInactive:
+        return .sessionInactive
     }
 }
 
@@ -181,6 +187,7 @@ public enum ThermalPressure: String, Sendable, Equatable, Hashable, Comparable {
 public final class PowerWatch: @unchecked Sendable {
     private let lock = NSLock()
     private var started: Bool = false
+    private var generation: UInt64 = 0
     private var cancelPlatform: (@Sendable () -> Void)?
 
     public init() {}
@@ -198,37 +205,44 @@ public final class PowerWatch: @unchecked Sendable {
             shutdown()
             return
         }
-        let shouldStart = lock.withLock { () -> Bool in
-            guard !started else { return false }
+        let ticket: UInt64? = lock.withLock {
+            guard !started else { return nil }
+            generation &+= 1
             started = true
-            return true
+            return generation
         }
-        guard shouldStart else { return }
-        startPlatform(emit: emit)
+        guard let ticket else { return }
+        let delivery: @Sendable (PowerEvent) -> Void = { [weak self] event in
+            guard let self, lock.withLock({ started && generation == ticket }) else { return }
+            emit(event)
+        }
+        startPlatform(ticket: ticket, emit: delivery)
     }
 
-    private func startPlatform(emit: @escaping @Sendable (PowerEvent) -> Void) {
+    private func install(ticket: UInt64, cancel: @escaping @Sendable () -> Void) {
+        let keep = lock.withLock {
+            guard started, generation == ticket else { return false }
+            cancelPlatform = cancel
+            return true
+        }
+        if !keep { cancel() }
+    }
+
+    private func startPlatform(ticket: UInt64, emit: @escaping @Sendable (PowerEvent) -> Void) {
         #if os(macOS)
         let startBlock: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
-            let watch = MacPowerWatch(emit: emit)
-            let keepAlive = self.lock.withLock { () -> Bool in
-                guard self.started else { return false }
-                self.cancelPlatform = {
-                    watch?.stop()
-                }
-                return true
-            }
-            if !keepAlive {
-                watch?.stop()
-            }
+            guard let self, let watch = MacPowerWatch(emit: emit) else { return }
+            self.install(ticket: ticket) { watch.stop() }
         }
         if Thread.isMainThread {
             MainActor.assumeIsolated { startBlock() }
         } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { startBlock() }
-            }
+            DispatchQueue.main.async { startBlock() }
+        }
+        #elseif os(Linux) || os(Windows)
+        // Releasing the retained native handle stops its worker or window.
+        if let watch = NativePowerWatch(emit: emit) {
+            install(ticket: ticket) { withExtendedLifetime(watch) {} }
         }
         #else
         _ = emit

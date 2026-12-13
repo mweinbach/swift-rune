@@ -569,6 +569,55 @@ struct ScrollAndStickySlice2ParityTests {
         #expect(regrowing.scrollOffset(forKey: "scroll").y == stopped)
     }
 
+    @Test func readerFollowsRowsReturningDuringTheCollapseTail() throws {
+        let (rt, start) = shrinkingList()
+        var now = start
+        let path = try #require(scrollPath(in: rt, forKey: "scroll"))
+        let stack = try reqEl(rt, "stack").path
+        rt.update(at: now) { count, _ in count = 15 }
+        for _ in 0..<240 {
+            advance(rt, frames: 1, at: &now)
+            if !rt.scrollGlidingPaths.contains(path), rt.preciseScrollMax(path: path).y < 1200.5 { break }
+        }
+        #expect(!rt.scrollGlidingPaths.contains(path))
+        #expect(rt.preciseScrollMax(path: path).y < 1200.5)
+        #expect(rt.growthStackMoving(stack))
+        #expect(rt.scrollPinned(forKey: "scroll") == true)
+        #expect(rt.preciseScrollOffset(path: path).y == 1200)
+        rt.update(at: now) { count, _ in count = 20 }
+        advance(rt, frames: 120, at: &now)
+        #expect(rt.preciseScrollMax(path: path).y == 1700)
+        #expect(rt.preciseScrollOffset(path: path).y == 1700)
+    }
+
+    @Test(arguments: [30, 120, 240])
+    func pinnedReaderNeverStepsUpDuringTheCollapseTail(hz: Int) throws {
+        let (rt, start) = shrinkingList()
+        var now = start
+        let path = try #require(scrollPath(in: rt, forKey: "scroll"))
+        rt.update(at: now) { count, _ in count = 15 }
+        var at = rt.preciseScrollOffset(path: path).y
+        var top = try reqEl(rt, "r10").rect[1]
+        var pinnedInTail = false
+        for frame in 0..<(2 * hz) {
+            now += 1 / Double(hz)
+            rt.frame(at: now)
+            let next = rt.preciseScrollOffset(path: path).y
+            let y = try reqEl(rt, "r10").rect[1]
+            if rt.scrollPinned(forKey: "scroll") == true, rt.preciseScrollMax(path: path).y > 1200 {
+                #expect(rt.preciseScrollMax(path: path).y <= 1200.5)
+                #expect(next == 1200)
+                pinnedInTail = true
+            }
+            #expect(next <= at, "frame \(frame), offset \(at) to \(next)")
+            #expect(y >= top - 0.001, "frame \(frame), row y \(top) to \(y)")
+            at = next
+            top = y
+        }
+        #expect(pinnedInTail)
+        #expect(at == 1200)
+    }
+
     @Test("scroll_growth: a_hand_scroll_mid_shrink_keeps_the_viewport")
     func handScrollMidShrinkKeepsTheViewport() throws {
         let (rt, start) = shrinkingList()

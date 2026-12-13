@@ -1,7 +1,7 @@
 import Foundation
 import Rune
 
-// Port of `crates/rune-kit/src/headless/dismiss.rs` (upstream `1dcbb2c30`): outside-press scrim
+// Port of `crates/rune-headless/src/dismiss.rs` (upstream `1dcbb2c30`): outside-press scrim
 // and Escape dismissal helpers for custom overlays and popovers.
 
 /// Composable overlay dismissal pairing an optional outside-press scrim with a surface wrapper
@@ -11,8 +11,10 @@ public struct Dismiss<State> {
     private var scrim: El<State>?
     private var wrap: (El<State>) -> El<State>
     private var wheelOutside: Bool = false
+    private var isModal: Bool = false
 
-    private init(scrim: El<State>?, wrap: @escaping (El<State>) -> El<State>) {
+    private init(scrim: El<State>?, modal: Bool = false, wrap: @escaping (El<State>) -> El<State>) {
+        self.isModal = modal
         self.scrim = scrim
         self.wrap = wrap
     }
@@ -21,13 +23,13 @@ public struct Dismiss<State> {
     /// with `El.modalTx` (dismissing on Escape and outside presses).
     public static func modal(_ scrimKey: String, onDismiss: @escaping (inout State) -> Void) -> Dismiss {
         let (s, wrap) = PopoverAnchor.dismissal(key: scrimKey, close: onDismiss)
-        return Dismiss(scrim: s, wrap: wrap)
+        return Dismiss(scrim: s, modal: true, wrap: wrap)
     }
 
     /// `modal` whose callback also receives `Tx`.
     public static func modalTx(_ scrimKey: String, onDismiss: @escaping (inout State, inout Tx) -> Void) -> Dismiss {
         let (s, wrap) = PopoverAnchor.dismissalTx(key: scrimKey, close: onDismiss)
-        return Dismiss(scrim: s, wrap: wrap)
+        return Dismiss(scrim: s, modal: true, wrap: wrap)
     }
 
     /// Creates a non-modal dismissal: mounts an outside-press scrim and attaches `El.onEscape`
@@ -59,21 +61,65 @@ public struct Dismiss<State> {
 
     /// Pushes the optional scrim into `layer` and returns `surface` wrapped with modal or Escape
     /// dismissal.
+    public static func modalHandler(_ key: String, _ handler: TxHandler) -> Dismiss {
+        modalTx(key, onDismiss: handler.call)
+    }
+
+    public static func nonModalHandler(_ key: String, _ handler: TxHandler) -> Dismiss {
+        nonModalTx(key, onDismiss: handler.call)
+    }
+
+    /// Outside clicks dismiss the surface. Escape remains available to the content.
+    public static func outsideOnly(_ key: String, onDismiss: @escaping (inout State) -> Void) -> Dismiss {
+        outsideOnlyTx(key) { state, _ in onDismiss(&state) }
+    }
+
+    public static func outsideOnlyTx(_ key: String, onDismiss: @escaping (inout State, inout Tx) -> Void) -> Dismiss {
+        Dismiss(scrim: PopoverAnchor.scrimTx(key: key, onClose: onDismiss), wrap: { $0 })
+    }
+
+    public static func outsideOnlyHandler(_ key: String, _ handler: TxHandler) -> Dismiss {
+        outsideOnlyTx(key, onDismiss: handler.call)
+    }
+
+    public static func escapeOnlyHandler(_ handler: TxHandler) -> Dismiss {
+        escapeOnlyTx(handler.call)
+    }
+
     public func mount(_ surface: El<State>, layer: inout [El<State>]) -> El<State> {
-        if let scrim {
+        mount(surface, anchor: nil, layer: &layer)
+    }
+
+    public func mountAnchored(_ surface: El<State>, anchorKey: String, layer: inout [El<State>]) -> El<State> {
+        mount(surface, anchor: anchorKey, layer: &layer)
+    }
+
+    private func mount(_ surface: El<State>, anchor: String?, layer: inout [El<State>]) -> El<State> {
+        if var scrim {
+            if !isModal {
+                if let anchor { scrim = scrim.anchoredBackdrop(anchor) }
+                if wheelOutside { scrim = scrim.wheelDismissBelow() }
+            }
             layer.append(scrim)
         }
-        var out = wrap(surface)
-        if wheelOutside {
-            out = out.modalWheelOutside(true)
-        }
-        return out
+        let out = wrap(surface)
+        return isModal && wheelOutside ? out.modalWheelOutside(true) : out
     }
 }
 
 extension Headless {
-    /// A full-window transparent press target mounted under an open overlay so primary or
-    /// secondary presses outside dismiss it (`headless::outside_dismiss`).
+    public static func outsideDismissHandler<State>(_ key: String, _ handler: TxHandler) -> El<State> {
+        outsideDismissTx(key, onDismiss: handler.call)
+    }
+
+    public static func escapeDismissHandler<State>(_ surface: El<State>, _ handler: TxHandler) -> El<State> {
+        surface.onEscapeHandler(handler)
+    }
+
+    public static func modalDismissHandler<State>(_ key: String, _ handler: TxHandler) -> Dismiss<State> {
+        .modalHandler(key, handler)
+    }
+
     public static func outsideDismiss<State>(_ key: String, onDismiss: @escaping (inout State) -> Void) -> El<State> {
         PopoverAnchor.scrim(key: key, onClose: onDismiss)
     }

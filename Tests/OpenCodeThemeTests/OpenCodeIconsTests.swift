@@ -5,6 +5,19 @@ import RuneKit
 
 @Suite("OpenCode Icons Parity Tests")
 struct OpenCodeIconsTests {
+    @Test func lookupNormalizesOnlyTheLastNonemptyComponent() {
+        for (path, expected) in [
+            ("", "default"), (#"//\\/"#, "default"), ("目录/DOCKERFILE/", "docker"),
+            (#"C:\CODE\bun.LOCK\\"#, "bun"), ("src/Écran.TSX", "react"),
+            ("app\\asset.SCSS", "sass"), ("dir/entry.Test.TS", "typescript"),
+            ("foo/webpack.config.JS", "webpack"), ("Σ/λ.rs", "rust")
+        ] {
+            #expect(OpenCodeTreeIcons.file(path).token == expected)
+        }
+        #expect(OpenCodeFileIcons.basename("TOP/ÉCOLE.RS/") == "école.rs")
+        #expect(OpenCodeFileIcons.fileData("Mixed/Types.D.TS/").name == OpenCodeFileIcons.fileData("types.d.ts").name)
+    }
+
     @Test func orderedCatalogMatchesUpstreamArtwork() {
         let catalog = OpenCodeIcons.allData
         #expect(catalog.count == 167)
@@ -81,10 +94,17 @@ struct OpenCodeIconsTests {
         #expect(zedLight != nil && zedDark != nil)
         #expect(zedLight?.name != zedDark?.name)
 
+        #if OpenCodeSlimWebIcons
+        #expect(OpenCodeProviderIcons.all.count == 16)
+        #expect(OpenCodeProviderIcons.ids.count == 16)
+        #expect(OpenCodeProviderIcons.ids.contains("anthropic") && OpenCodeProviderIcons.ids.contains("openai"))
+        #expect(!OpenCodeProviderIcons.ids.contains("tencent") && !OpenCodeProviderIcons.ids.contains("thinkingmachines"))
+        #else
         #expect(OpenCodeProviderIcons.all.count == 104)
         #expect(OpenCodeProviderIcons.ids.count == 104)
         #expect(OpenCodeProviderIcons.ids.contains("anthropic") && OpenCodeProviderIcons.ids.contains("openai"))
         #expect(OpenCodeProviderIcons.ids.contains("tencent") && OpenCodeProviderIcons.ids.contains("thinkingmachines"))
+        #endif
         for id in OpenCodeProviderIcons.ids {
             let data = OpenCodeProviderIcons.providerData(for: id)
             let icon = OpenCodeProviderIcons.named(id)
@@ -96,6 +116,7 @@ struct OpenCodeIconsTests {
                 #expect(!data.body.contains("transform") && !data.body.contains("<g"), "\(id) is flat")
             }
         }
+        #if !OpenCodeSlimWebIcons
         #expect(OpenCodeProviderIcons.named("tencent") == OpenCodeProviderIcons.tencent)
         #expect(OpenCodeProviderIcons.tencentData.viewBox == 24.0)
         #expect(OpenCodeProviderIcons.tencentData.body.contains(#"fill-rule="evenodd""#))
@@ -103,6 +124,7 @@ struct OpenCodeIconsTests {
         #expect(OpenCodeProviderIcons.named("thinkingmachines") == OpenCodeProviderIcons.thinkingmachines)
         #expect(OpenCodeProviderIcons.thinkingmachinesData.viewBox == 24.0)
         #expect(GlyphAtlas.rasterizeIconBitmap(OpenCodeProviderIcons.thinkingmachines, pixelSize: 24).contains { $0 > 0 })
+        #endif
         #expect(OpenCodeProviderIcons.named("not-a-provider") == nil)
         #expect(OpenCodeProviderIcons.fallback == OpenCodeProviderIcons.synthetic)
         #expect(OpenCodeProviderIcons.data(named: "synthetic")?.name == "synthetic")
@@ -112,10 +134,15 @@ struct OpenCodeIconsTests {
     }
 
     @Test func fileAndTreeIconsCatalogsAndLookups() {
+        #if OpenCodeSlimWebIcons
+        #expect(OpenCodeFileIcons.all.count == 3)
+        #expect(OpenCodeFileIcons.allData.map(\.name) == ["document", "folder", "folder-open"])
+        #else
         #expect(OpenCodeFileIcons.all.count == 314)
         #expect(OpenCodeFileIcons.byFileName("package.json") != nil)
         #expect(OpenCodeFileIcons.byExtension("rs") != nil)
         #expect(OpenCodeFileIcons.byFolderName("src") != nil)
+        #endif
 
         #expect(!OpenCodeFileIcons.file("Package.swift").paths.isEmpty)
         #expect(!OpenCodeFileIcons.file("main.rs").paths.isEmpty)
@@ -177,7 +204,9 @@ struct OpenCodeIconsTests {
 
         #expect(rustIcon.body != nil)
         #expect(vscodeIcon?.body != nil)
+        #if !OpenCodeSlimWebIcons
         #expect(ai302Icon?.body != nil)
+        #endif
         #expect(vscodeIcon?.isColorIcon == true || ai302Icon?.isColorIcon == true)
 
         let rasterizer = ColorIconRasterizer()

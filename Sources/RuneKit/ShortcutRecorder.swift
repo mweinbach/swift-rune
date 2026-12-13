@@ -55,6 +55,9 @@ public struct ShortcutChord: Sendable, Equatable, Hashable {
     }
 
     public func keycaps(on platform: KeyPlatform) -> [String] {
+        if let media = MediaKey.parse(key), media.canonicalName == key.lowercased() {
+            return modifiers.keycaps(on: platform) + [media.keycapLabel]
+        }
         if let shortcut = try? parsedShortcut() {
             return shortcut.keycaps(on: platform)
         }
@@ -168,7 +171,12 @@ public struct ShortcutRecorderState: Sendable, Equatable {
     }
 
     public var shortcut: ShortcutChord?
-    public var phase: Phase
+    public var phase: Phase {
+        didSet { refusal = nil }
+    }
+    // Retain the original system error or a policy message without changing
+    // the Swift Phase.capturing payload used by existing pattern matches.
+    private var refusal: ShortcutRejection?
     public var heldModifiers: ShortcutModifiers
     public var unregistered: Bool
 
@@ -206,6 +214,18 @@ public struct ShortcutRecorderState: Sendable, Equatable {
         if case .capturing(let err, _, _) = phase { return err }
         return nil
     }
+
+    public var rejection: ShortcutRejection? {
+        guard isRecording else { return nil }
+        return refusal ?? error.map { ShortcutRejection($0) }
+    }
+
+    public var shortcutError: ShortcutError? {
+        if case .error(let error) = rejection { return error }
+        return nil
+    }
+
+    public var refused: ShortcutChord? { refusedChord }
 
     public var refusedChord: ShortcutChord? {
         if case .capturing(_, let chord, _) = phase { return chord }
@@ -301,80 +321,142 @@ public struct ShortcutRecorderState: Sendable, Equatable {
         allowUnmodified: Bool = false,
         validate: (ShortcutChord?) -> ShortcutValidationError?
     ) -> Bool {
-        switch event {
-        case .focusLost:
-            let wasActive = isRecording || isSwallowing
-            cancel()
-            phase = .idle
-            return wasActive
+        switch stepLogical(event, allowUnmodified: allowUnmodified) {
+        case .pass: return false
+        case .consumed: return true
+        case .propose(let next):
+            if let error = validate(next) { refuse(error, chord: next) }
+            else { finishValidation(next, result: .success(())) }
+            return true
+        }
+    }
 
+    /// Physical capture separates proposing a chord from calling a validator or
+    /// changing a system registration. The caller can reacquire an optional
+    /// editor after invoking either hook.
+    public mutating func stepPhysical(
+        _ event: PhysicalInput, disabled: Bool = false, allowUnmodified: Bool = false
+    ) -> ShortcutStep {
+        if disabled, event != .focusLost { return .pass }
+        switch event {
+        case .focusLost: return loseFocus()
+        case .modifiers(let mods):
+            hold(ShortcutModifiers(physical: mods))
+            return isRecording ? .consumed : .pass
+        case let .key(code, mods, pressed, repeated, _, _):
+            hold(ShortcutModifiers(physical: mods))
+            let name = code.rawValue
+            if phase.finishingKey == name { return swallow(pressed: pressed) }
+            guard isRecording else { return .pass }
+            guard pressed && !repeated && !Self.isModifierKey(name) else { return .consumed }
+            setFinishing(name)
+            if mods == .none {
+                if code == .escape { cancel(); return .consumed }
+                if code == .backspace { return propose(nil, allowUnmodified: allowUnmodified) }
+            }
+            do {
+                let shortcut = try ParsedShortcut.fromPhysicalKey(code, mods: mods)
+                return propose(ShortcutChord(shortcut), allowUnmodified: allowUnmodified)
+            } catch {
+                let failure = error as? ShortcutError ?? .invalidAccelerator(name)
+                reject(.error(failure), chord: nil)
+                return .consumed
+            }
+        }
+    }
+
+    mutating func stepLogical(
+        _ event: ShortcutInputEvent, allowUnmodified: Bool, keyDownOnly: Bool = false
+    ) -> ShortcutStep {
+        switch event {
+        case .focusLost: return loseFocus()
         case .modifiersChanged(let mods):
             hold(mods)
-            return isRecording
-
-        case let .keyDown(key, mods, isRepeat):
-            let lower = key.lowercased()
-            hold(mods)
-            if phase.finishingKey == lower {
-                return true
-            }
-            if case .swallowing = phase {
-                phase = .idle
-                return false
-            }
-
-            guard isRecording else { return false }
-            if isRepeat || Self.isModifierKey(lower) { return true }
-
-            if case .capturing(let err, let ref, _) = phase {
-                phase = .capturing(error: err, refused: ref, finishing: lower)
-            }
-
-            if lower == "escape" || lower == "esc" {
-                cancel()
-                return true
-            }
-            if lower == "backspace" || lower == "delete" {
-                if let err = validate(nil) {
-                    refuse(err, chord: nil)
-                } else {
-                    shortcut = nil
-                    unregistered = false
-                    cancel()
-                }
-                return true
-            }
-
-            let chord = ShortcutChord(key: key, modifiers: mods)
-            if !allowUnmodified, case .failure(let err) = chord.requireModifier() {
-                refuse(err, chord: chord)
-                return true
-            }
-            if shortcut == chord && !unregistered {
-                cancel()
-                return true
-            }
-            if let err = validate(chord) {
-                refuse(err, chord: chord)
-            } else {
-                shortcut = chord
-                unregistered = false
-                cancel()
-            }
-            return true
-
+            return isRecording ? .consumed : .pass
         case .keyUp(let key):
-            let lower = key.lowercased()
-            if phase.finishingKey == lower {
-                switch phase {
-                case .capturing(let err, let ref, _):
-                    phase = .capturing(error: err, refused: ref, finishing: nil)
-                case .swallowing, .idle:
-                    phase = .idle
+            if phase.finishingKey == key.lowercased() { return swallow(pressed: false) }
+            return isRecording ? .consumed : .pass
+        case let .keyDown(key, mods, repeated):
+            let name = key.lowercased()
+            hold(mods)
+            // The Swift logical key fallback can receive key-down only. A new
+            // non-repeat stroke then starts a fresh attempt without a key-up.
+            if keyDownOnly && isRecording && !repeated { setFinishing(nil) }
+            if phase.finishingKey == name { return .consumed }
+            guard isRecording else { return .pass }
+            guard !repeated && !Self.isModifierKey(name) else { return .consumed }
+            setFinishing(name)
+            if mods.isEmpty {
+                if name == "escape" || name == "esc" { cancel(); return .consumed }
+                // Swift's direct logical recorder has always accepted Delete
+                // as an alias for the clear button. Physical Delete is bindable.
+                if name == "backspace" || name == "delete" {
+                    return propose(nil, allowUnmodified: allowUnmodified)
                 }
-                return true
             }
-            return isRecording
+            return propose(ShortcutChord(key: key, modifiers: mods), allowUnmodified: allowUnmodified)
+        }
+    }
+
+    private mutating func setFinishing(_ key: String?) {
+        if case .capturing(let error, let refused, _) = phase {
+            let previous = refusal
+            phase = .capturing(error: error, refused: refused, finishing: key)
+            refusal = previous
+        }
+    }
+
+    private mutating func loseFocus() -> ShortcutStep {
+        let active = isRecording || isSwallowing
+        cancel()
+        phase = .idle
+        return active ? .consumed : .pass
+    }
+
+    private mutating func swallow(pressed: Bool) -> ShortcutStep {
+        if !pressed {
+            if isRecording { setFinishing(nil) }
+            else { phase = .idle }
+        }
+        return .consumed
+    }
+
+    private mutating func propose(_ next: ShortcutChord?, allowUnmodified: Bool) -> ShortcutStep {
+        if let next, !allowUnmodified, case .failure = next.requireModifier() {
+            reject(.error(.invalidAccelerator(next.displayString)), chord: next)
+            return .consumed
+        }
+        let sameKey: Bool
+        if let a = try? shortcut?.parsedShortcut(), let b = try? next?.parsedShortcut() {
+            sameKey = a == b
+        } else {
+            sameKey = next == shortcut
+        }
+        if sameKey && !unregistered {
+            finishValidation(next, result: .success(()))
+            return .consumed
+        }
+        return .propose(next)
+    }
+
+    private mutating func reject(_ value: ShortcutRejection, chord: ShortcutChord?) {
+        guard isRecording else { return }
+        phase = .capturing(error: value.legacyError(chord), refused: chord, finishing: phase.finishingKey)
+        refusal = value
+    }
+
+    public mutating func finishChange(_ next: ShortcutChord?, result: Result<Void, ShortcutError>) {
+        finishValidation(next, result: result.mapError(ShortcutRejection.error))
+    }
+
+    public mutating func finishValidation(_ next: ShortcutChord?, result: Result<Void, ShortcutRejection>) {
+        switch result {
+        case .success:
+            shortcut = next
+            unregistered = false
+            cancel()
+        case .failure(let rejection):
+            reject(rejection, chord: next)
         }
     }
 }
@@ -389,6 +471,7 @@ public struct ShortcutRecorder<State> {
     public var allowUnmodified: Bool
     public var errorFormatter: ((ShortcutValidationError, ShortcutChord?) -> String)?
     public var onChange: ((inout State, ShortcutChord?) -> ShortcutValidationError?)?
+    private var hooks = ShortcutHooks()
 
     public init(
         key: String = "shortcut-recorder",
@@ -425,69 +508,70 @@ public struct ShortcutRecorder<State> {
     }
 
     public func onChange(_ handler: @escaping (inout State, ShortcutChord?) -> ShortcutValidationError?) -> Self {
-        var copy = self; copy.onChange = handler; return copy
+        var copy = self
+        copy.onChange = handler
+        copy.hooks.change = nil
+        return copy
+    }
+
+    public func onChange(_ f: @escaping Headless.ShortcutChange<State>) -> Self {
+        var copy = self
+        copy.onChange = nil
+        copy.hooks.change = .init(f)
+        return copy
+    }
+
+    public func onValidate(_ f: @escaping Headless.ShortcutValidate<State>) -> Self {
+        var copy = self
+        copy.hooks.validate = .init(f)
+        return copy
+    }
+
+    public func onBegin(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.hooks.begin = TxHandler(f)
+        return copy
+    }
+
+    public func onCancel(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.hooks.cancel = TxHandler(f)
+        return copy
     }
 
     public func build(using kit: Kit, in state: State) -> El<State> {
         let rec = state[keyPath: stateKeyPath]
-        let errorText: String? = rec.error.map { err in
-            errorFormatter?(err, rec.refusedChord) ?? err.defaultMessage(for: rec.refusedChord)
+        let errorText = rec.rejection.map { rejection in
+            if let formatter = errorFormatter, let legacy = rec.error {
+                return formatter(legacy, rec.refused)
+            }
+            return shortcutRejectionMessage(rejection, rec.refused)
         }
-        return kit.shortcutRecorder(
-            key: key,
-            state: rec,
-            label: label,
-            width: width,
-            disabled: disabled,
-            errorText: errorText,
-            onBegin: { (s: inout State) in
-                s[keyPath: stateKeyPath].begin()
-            },
-            onClear: { (s: inout State) in
-                var recCopy = s[keyPath: stateKeyPath]
-                _ = recCopy.clearWithValidator { chord in
-                    onChange?(&s, chord)
-                }
-                s[keyPath: stateKeyPath] = recCopy
+        var hooks = hooks
+        if let onChange {
+            hooks.legacy = .init { (state: inout State, next, _) in onChange(&state, next) }
+        }
+        let binding = ShortcutBinding(lens: .init(stateKeyPath), hooks: hooks,
+            disabled: disabled, allowUnmodified: allowUnmodified)
+        return kit.recorderField(
+            key: key, state: rec, label: label, width: width, disabled: disabled, errorText: errorText,
+            onBegin: nil,
+            onClearTx: { state, tx in
+                StateAccess.one(&state) { binding.apply(nil, access: &$0, tx: &tx, fromClearButton: true) }
             },
             controlTransform: { control in
-                // Keep focusLost wired on the focusable control even when disabled so disabling a focused
-                // recorder cancels an active capture while ignoring all other physical inputs
-                // (matching crates/rune-kit/src/shortcut_recorder.rs:235-236).
-                var out = control.onPhysicalInput { s, ev, tx in
-                    if disabled {
-                        if case .focusLost = ev {} else { return false }
-                    }
-                    guard let mapped = Self.mapPhysicalInput(ev) else { return false }
-                    var recCopy = s[keyPath: stateKeyPath]
-                    let handled = recCopy.handleWithValidator(
-                        mapped,
-                        allowUnmodified: allowUnmodified
-                    ) { chord in
-                        onChange?(&s, chord)
-                    }
-                    s[keyPath: stateKeyPath] = recCopy
-                    return handled
-                }
+                var result = binding.wire(control)
                 if !disabled {
-                    out = out.onKey { s, ev, _ in
-                        guard let event = Self.mapKeyEvent(ev) else { return false }
-                        var recCopy = s[keyPath: stateKeyPath]
-                        if case .capturing(let err, let ref, _) = recCopy.phase {
-                            // El.onKey only delivers keyDown (never keyUp).
-                            recCopy.phase = .capturing(error: err, refused: ref, finishing: nil)
+                    result = result.onKey { state, event, tx in
+                        guard let input = Self.mapKeyEvent(event) else { return false }
+                        return StateAccess.one(&state) { access in
+                            binding.route(&access, tx: &tx) { recorder in
+                                recorder.stepLogical(input, allowUnmodified: allowUnmodified, keyDownOnly: true)
+                            }
                         }
-                        let handled = recCopy.handleWithValidator(
-                            event,
-                            allowUnmodified: allowUnmodified
-                        ) { chord in
-                            onChange?(&s, chord)
-                        }
-                        s[keyPath: stateKeyPath] = recCopy
-                        return handled
                     }
                 }
-                return out
+                return result
             }
         )
     }
@@ -507,7 +591,7 @@ public struct ShortcutRecorder<State> {
             return .focusLost
         case .modifiers(let mods):
             return .modifiersChanged(mapModifiers(mods))
-        case let .key(code, mods, pressed, isRepeat):
+        case let .key(code, mods, pressed, isRepeat, _, _):
             guard let name = mapPhysicalKeyCode(code) else { return nil }
             if pressed {
                 return .keyDown(key: name, modifiers: mapModifiers(mods), isRepeat: isRepeat)
@@ -626,6 +710,8 @@ public struct ShortcutRecorder<State> {
         case .numpadMultiply: "*"
         case .numpadDivide: "/"
         case .numpadDecimal: "."
+        case .meta: "meta"
+        default: domCode(code)?.lowercased()
         }
     }
 
@@ -658,6 +744,9 @@ public struct ShortcutRecorder<State> {
         case .modeChange: keyName = "modeChange"
         case .groupNext: keyName = "groupNext"
         case .pause: keyName = "pause"
+        case .media(let key): keyName = key.canonicalName
+        case .browserBack: keyName = "browserback"
+        case .browserForward: keyName = "browserforward"
         case .modifier: return .modifiersChanged(mods)
         case .text(let s):
             if s.isEmpty { return nil }
@@ -706,9 +795,23 @@ extension Kit {
         onClear: ((inout State) -> Void)? = nil,
         controlTransform: ((El<State>) -> El<State>)? = nil
     ) -> El<State> {
+        recorderField(
+            key: key, state: state, label: label, width: width, disabled: disabled,
+            errorText: errorText, onBegin: onBegin, onClearTx: onClear.map { clear in
+                { state, _ in clear(&state) }
+            }, controlTransform: controlTransform
+        )
+    }
+
+    fileprivate func recorderField<State>(
+        key: String, state: ShortcutRecorderState, label: String?, width: Float, disabled: Bool,
+        errorText: String?, onBegin: ((inout State) -> Void)?,
+        onClearTx: ((inout State, inout Tx) -> Void)?,
+        controlTransform: ((El<State>) -> El<State>)?
+    ) -> El<State> {
         let caps = state.keycaps
-        let placeholder = state.isRecording ? "Press shortcut" : "Record shortcut"
-        let borderColor: Color = if state.error != nil {
+        let placeholder = state.isRecording ? DEFAULT_RECORDING_PLACEHOLDER : DEFAULT_PLACEHOLDER
+        let borderColor: Color = if state.rejection != nil {
             c.danger.border
         } else if state.isRecording {
             c.borderFocus
@@ -717,14 +820,12 @@ extension Kit {
         }
 
         let contentEl: El<State> = if caps.isEmpty {
-            text(placeholder).font(ty.uiCompact).color(c.textFaint).a11yHidden()
+            Rune.text(placeholder).font(ty.uiCompact).color(fieldPlaceholderColor()).a11yHidden()
         } else {
             keybind(caps).a11yHidden()
         }
 
-        let displayValue = state.isRecording
-            ? "Press shortcut"
-            : (caps.isEmpty ? placeholder : caps.joined(separator: " "))
+        let displayValue = caps.isEmpty ? placeholder : caps.joined(separator: " ")
 
         var control: El<State> = row()
             .key(key)
@@ -732,7 +833,7 @@ extension Kit {
             .disabled(disabled)
             .a11yValue(displayValue)
             .w(width)
-            .h(32)
+            .h(textSize(32))
             .px(8)
             .itemsCenter()
             .justifyBetween()
@@ -745,28 +846,27 @@ extension Kit {
         if let label {
             control = control.label(label)
         } else {
-            control = control.label(caps.isEmpty ? placeholder : caps.joined(separator: " "))
+            control = control.label(displayValue)
         }
         if state.isRecording {
             control = control
                 .description("Press a shortcut, or Escape to cancel")
-                .help("Press a shortcut. Escape cancels; Backspace clears.")
+                .help(DEFAULT_RECORDING_DESCRIPTION)
         }
 
-        if let onClear, state.shortcut != nil, !disabled {
+        if let onClearTx, state.shortcut != nil, !disabled {
             control = control.child(
-                iconButton(key: "\(key)-clear", svg: KitIcons.close, label: "Clear", size: .sm, variant: .ghost) { s, _ in
-                    onClear(&s)
+                iconButton(key: "\(key)-clear", svg: KitIcons.close, label: "Clear", size: .sm, variant: .ghost) { s, tx in
+                    onClearTx(&s, &tx)
                 }
             )
         }
 
         if disabled {
-            control = control.inert(true).opacity(0.5)
+            control = control.opacity(0.5)
         } else {
-            control = control
-                .focusRing(c.borderFocus, offset: 2.0)
-                .onClick { s in onBegin(&s) }
+            control = focusRing(control, 2, 2)
+            if let onBegin { control = control.onClick(onBegin) }
         }
 
         if let controlTransform {
@@ -774,10 +874,10 @@ extension Kit {
         }
 
         var root: El<State> = col().key("\(key)-field").w(width).gap(4).child(control)
-        if let err = state.error {
-            let resolvedMessage = errorText ?? err.defaultMessage(for: state.refusedChord)
+        if let rejection = state.rejection {
+            let resolvedMessage = errorText ?? shortcutRejectionMessage(rejection, state.refused)
             root = root.child(
-                text(resolvedMessage)
+                Rune.text(resolvedMessage)
                     .key("\(key)-error")
                     .role(.alert)
                     .font(ty.smallMedium)

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Physical keyboard key identifier mirroring `rune::PhysicalKeyCode` (`winit::keyboard::KeyCode`).
-public enum PhysicalKeyCode: String, Sendable, Hashable, Codable {
+public enum PhysicalKeyCode: String, Sendable, Hashable, Codable, CaseIterable {
     case keyA, keyB, keyC, keyD, keyE, keyF, keyG, keyH, keyI, keyJ, keyK, keyL, keyM
     case keyN, keyO, keyP, keyQ, keyR, keyS, keyT, keyU, keyV, keyW, keyX, keyY, keyZ
     case digit0, digit1, digit2, digit3, digit4, digit5, digit6, digit7, digit8, digit9
@@ -16,6 +16,33 @@ public enum PhysicalKeyCode: String, Sendable, Hashable, Codable {
     case numpad0, numpad1, numpad2, numpad3, numpad4, numpad5, numpad6, numpad7, numpad8, numpad9
     case numpadAdd, numpadSubtract, numpadMultiply, numpadDivide, numpadDecimal, numpadEnter
 
+    // Other W3C positions, including international, consumer, media and extended function keys.
+    case intlBackslash, intlRo, intlYen
+    case contextMenu
+    case convert, kanaMode, lang1, lang2, lang3, lang4, lang5, nonConvert
+    case help
+    case numLock
+    case numpadBackspace, numpadClear, numpadClearEntry
+    case numpadComma
+    case numpadEqual, numpadHash
+    case numpadMemoryAdd, numpadMemoryClear, numpadMemoryRecall
+    case numpadMemoryStore, numpadMemorySubtract
+    case numpadParenLeft, numpadParenRight
+    case numpadStar
+    case fnLock, printScreen, scrollLock, pause
+    case f25, f26, f27, f28, f29, f30
+    case f31, f32, f33, f34, f35
+    case browserBack, browserFavorites, browserForward, browserHome
+    case browserRefresh, browserSearch, browserStop
+    case eject, launchApp1, launchApp2, launchMail
+    case mediaPlayPause, mediaSelect, mediaStop, mediaTrackNext, mediaTrackPrevious
+    case power, sleep, audioVolumeDown, audioVolumeMute, audioVolumeUp, wakeUp
+    case turbo, abort, resume, suspend
+    case again, copy, cut, find, open, paste, props, select, undo
+    case hiragana, katakana
+    /// The XKB Meta position has no W3C physical code. MetaLeft and MetaRight mean Super.
+    case meta
+
     /// Best-effort conversion from a logical `Key` for US layout callers/tests.
     public static func from(_ key: Key) -> PhysicalKeyCode? {
         switch key {
@@ -25,6 +52,19 @@ public enum PhysicalKeyCode: String, Sendable, Hashable, Codable {
         case .backspace: return .backspace
         case .delete: return .delete
         case .space: return .space
+        case .insert: return .insert
+        case .contextMenu: return .contextMenu
+        case .printScreen: return .printScreen
+        case .capsLock: return .capsLock
+        case .numLock: return .numLock
+        case .scrollLock: return .scrollLock
+        case .pause: return .pause
+        case .browserBack: return .browserBack
+        case .browserForward: return .browserForward
+        case .media(.playPause): return .mediaPlayPause
+        case .media(.stop): return .mediaStop
+        case .media(.previous): return .mediaTrackPrevious
+        case .media(.next): return .mediaTrackNext
         case .arrowLeft: return .arrowLeft
         case .arrowRight: return .arrowRight
         case .arrowUp: return .arrowUp
@@ -76,7 +116,18 @@ public enum PhysicalKeyCode: String, Sendable, Hashable, Codable {
 /// Physical keyboard/modifier/focus input delivered before logical editing and focus navigation
 /// (`crates/rune/src/input/physical_input.rs`).
 public enum PhysicalInput: Sendable, Hashable {
-    case key(key: PhysicalKeyCode, mods: Mods, pressed: Bool, repeat: Bool)
+    /// The layout's text on a press, and the modifiers it used to produce that text.
+    /// A release, an uncomposed dead key, or a synthetic input may carry no text.
+    case key(key: PhysicalKeyCode, mods: Mods, pressed: Bool, repeat: Bool,
+             text: String? = nil, consumedMods: Mods = .none)
     case modifiers(Mods)
     case focusLost
+
+    /// Supply logical text for scripted presses that have no host text.
+    /// Dead keys, key releases and layout-specific consumed modifiers survive.
+    func pairingText(from logical: KeyEvent?) -> Self {
+        guard case .key(let key, let mods, true, let repeating, nil, let consumed) = self,
+              case .text(let text) = logical?.key else { return self }
+        return .key(key: key, mods: mods, pressed: true, repeat: repeating, text: text, consumedMods: consumed)
+    }
 }

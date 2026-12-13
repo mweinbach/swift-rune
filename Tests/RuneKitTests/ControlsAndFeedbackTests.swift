@@ -393,7 +393,13 @@ struct ControlsAndFeedbackTests {
         #expect(abs(centerDot.stillOpacity - 0.64) < 0.01)
 
         let outerDot = RadarGrid.dots[0]
-        #expect(outerDot.cycle?.fps == 60.0)
+        #expect(outerDot.cycle?.fps == 30.0)
+        let explicit = Spinner<Int>().fps(60).build(.neutral(dark: false))
+        guard case .opacityCycle(let cycle) = explicit.children.first?.loopingSpec?.kind else {
+            Issue.record("The first dot must carry its requested opacity cycle")
+            return
+        }
+        #expect(cycle.fps == 60.0)
         let sampled = RadarGrid.phaseOpacity(dot: outerDot, at: 0.45)
         #expect(sampled >= 0.19 && sampled <= 1.01)
 

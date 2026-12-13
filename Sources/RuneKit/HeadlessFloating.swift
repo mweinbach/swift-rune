@@ -41,6 +41,13 @@ public struct FloatingPlacement: Sendable, Hashable {
         boundaryKey = nil
     }
 
+    /// Change only the preferred side and alignment, retaining collision policy and boundary.
+    internal func preferring(_ placement: Placement) -> Self {
+        var copy = self
+        copy.placementValue = placement
+        return copy
+    }
+
     /// Distance in points between the anchor edge and the floating surface (default `4.0`).
     public func gap(_ gap: Float) -> FloatingPlacement {
         var copy = self

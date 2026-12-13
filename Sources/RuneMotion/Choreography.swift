@@ -92,6 +92,10 @@ public struct Ops: Sendable {
         var blend: Blend
         var delay: Float
         var initialVelocity: MotionLanes?
+        var velocityRule: VelocityRule
+        var restWithin: Float?
+        var preserveReducedEasing: Bool
+        var token: UInt64
     }
 
     private var ops: [Op] = []
@@ -114,9 +118,19 @@ public struct Ops: Sendable {
             curve: anim.curve,
             blend: anim.blend,
             delay: anim.delay,
-            initialVelocity: anim.initialVelocity?.lanes
+            initialVelocity: anim.initialVelocity?.lanes,
+            velocityRule: anim.velocityRule,
+            restWithin: anim.restWithin,
+            preserveReducedEasing: anim.preservesReducedEasing,
+            token: anim.token
         ))
     }
+
+    fileprivate func hasMissingTrack(in store: AnimationStore) -> Bool {
+        ops.contains { store.trackId($0.node, $0.prop) == nil }
+    }
+
+    fileprivate func node(at index: Int) -> NodeId { ops[index].node }
 
     fileprivate func apply(
         to store: inout AnimationStore,
@@ -124,35 +138,58 @@ public struct Ops: Sendable {
         snapOnly: Bool,
         out: inout [(TrackId, UInt32)]
     ) {
-        for op in ops {
-            let t = store.ensure(
-                op.node,
-                op.prop,
-                op.propClass,
-                initLanes: op.target,
-                count: op.laneCount
-            )
-            if snapOnly {
-                store.setRaw(t, lanes: op.target, count: op.laneCount)
-            } else {
-                let k = store.nodeTimeScale(op.node)
-                let scaledDelay = k > 0 ? delay * k : delay
-                _ = store.animateRaw(
-                    Int(t),
-                    targets: op.target,
-                    count: op.laneCount,
-                    curve: op.curve,
-                    blend: op.blend,
-                    delay: op.delay + scaledDelay,
-                    velocityRule: .inherit,
-                    token: 0,
-                    laneVelocities: op.initialVelocity
-                )
-            }
-            let id = store.idOf(Int(t))
-            out.append((id, store.epoch(id) ?? 0))
+        out.reserveCapacity(out.count + ops.count)
+        for index in ops.indices {
+            out.append(applyOne(index, to: &store, delay: delay, snapOnly: snapOnly))
         }
     }
+
+    fileprivate func applyScheduled(
+        to store: inout AnimationStore, delay: Float, step: Int, at now: Double,
+        out: inout [(TrackId, UInt32)], pending: inout [DeferredOp]
+    ) {
+        out.reserveCapacity(out.count + ops.count)
+        for (index, op) in ops.enumerated() {
+            if op.delay > 0, store.trackId(op.node, op.prop) == nil {
+                pending.append(DeferredOp(step: step, index: index, remaining: Double(op.delay), lastTime: now))
+            } else {
+                out.append(applyOne(index, to: &store, delay: delay, snapOnly: false))
+            }
+        }
+    }
+
+    fileprivate func applyOne(
+        _ index: Int, to store: inout AnimationStore, delay: Float, snapOnly: Bool, delayed: Bool = false
+    ) -> (TrackId, UInt32) {
+        let op = ops[index]
+        let track = store.ensureWithCreation(op.node, op.prop, op.propClass, initLanes: op.target, count: op.laneCount)
+        let t = Int(track.index)
+        let changed: Bool
+        if snapOnly {
+            store.setRaw(track.index, lanes: op.target, count: op.laneCount)
+            changed = true
+        } else {
+            let k = store.nodeTimeScale(op.node)
+            let scaledDelay = k > 0 ? delay * k : delay
+            changed = store.animateRaw(
+                t, targets: op.target, count: op.laneCount, curve: op.curve, blend: op.blend,
+                delay: (delayed ? 0 : op.delay) + scaledDelay,
+                velocityRule: op.velocityRule, token: op.token, laneVelocities: op.initialVelocity,
+                restWithin: op.restWithin, preserveReducedEasing: op.preserveReducedEasing
+            )
+        }
+        let id = store.finishDirectWrite(t, created: track.created, changed: changed)
+        return (id, store.epoch(id) ?? 0)
+    }
+}
+
+/// A cue can start before one of its properties has a first value. Keep
+/// its delay in node time without allocating a track at the future target.
+private struct DeferredOp: Sendable {
+    let step: Int
+    let index: Int
+    var remaining: Double
+    var lastTime: Double
 }
 
 /// Event-driven timeline coordinator for multi-step animations (`choreo.rs`).
@@ -170,6 +207,8 @@ public struct Choreography: Sendable {
 
     private var steps: [Step] = []
     private var tracks: [(TrackId, UInt32)] = []
+    private var pending: [DeferredOp] = []
+    private var deferredTracks: [(step: Int, id: TrackId, epoch: UInt32)] = []
     private var t0: Double?
 
     public init() {}
@@ -194,6 +233,7 @@ public struct Choreography: Sendable {
         let count = items.count
         var ids: [StepId] = []
         ids.reserveCapacity(count)
+        steps.reserveCapacity(steps.count + count)
         for (i, item) in items.enumerated() {
             let c = cue.after(stagger.delay(index: i, count: count))
             ids.append(step(c) { ops in each(&ops, item) })
@@ -213,8 +253,10 @@ public struct Choreography: Sendable {
 
     /// True when every step has started and every track it animated has settled (or been taken over).
     public func isDone(in store: AnimationStore) -> Bool {
-        steps.allSatisfy { if case .running = $0.state { return true }; return false } &&
-            allSettled(store: store, tracks: tracks[...])
+        pending.isEmpty && steps.allSatisfy { if case .running = $0.state { return true }; return false } &&
+            allSettled(store: store, tracks: tracks[...]) && deferredTracks.allSatisfy {
+                store.isSettled($0.id) || store.epoch($0.id) != $0.epoch
+            }
     }
 
     /// Starts every step whose cue is due or now known. Call at `now` before `store.sample(at: now)`.
@@ -225,6 +267,7 @@ public struct Choreography: Sendable {
         let currentNow = store.now
         let origin = t0 ?? currentNow
         if t0 == nil { t0 = origin }
+        tickPending(store: &store, at: currentNow)
 
         while true {
             var progressed = false
@@ -239,14 +282,32 @@ public struct Choreography: Sendable {
                 }
                 guard let resolvedBase = base else { continue }
                 let at = max(resolvedBase + Double(cue.delay), origin + Double(cue.notBeforeTime))
+                if at > currentNow && steps[k].ops.hasMissingTrack(in: store) { continue }
                 let delay = Float(max(0.0, at - currentNow))
                 let first = tracks.count
-                steps[k].ops.apply(to: &store, delay: delay, snapOnly: false, out: &tracks)
+                steps[k].ops.applyScheduled(to: &store, delay: delay, step: k, at: currentNow,
+                                           out: &tracks, pending: &pending)
                 let count = tracks.count - first
                 steps[k].state = .running(start: currentNow + Double(delay), first: first, count: count)
                 progressed = true
             }
             if !progressed { break }
+        }
+    }
+
+    private mutating func tickPending(store: inout AnimationStore, at now: Double) {
+        var i = 0
+        while i < pending.count {
+            let deferred = pending[i]
+            let ops = steps[deferred.step].ops
+            let scale = Double(store.nodeTimeScale(ops.node(at: deferred.index)))
+            pending[i].remaining -= max(0, now - deferred.lastTime) * scale
+            pending[i].lastTime = now
+            guard pending[i].remaining <= 1e-12 else { i += 1; continue }
+            pending.swapAt(i, pending.count - 1)
+            pending.removeLast()
+            let (id, epoch) = ops.applyOne(deferred.index, to: &store, delay: 0, snapOnly: false, delayed: true)
+            deferredTracks.append((deferred.step, id, epoch))
         }
     }
 
@@ -259,10 +320,21 @@ public struct Choreography: Sendable {
         case .started:
             return start
         case .arrived:
-            let end = arrival(store: store, tracks: slice, from: start)
+            var end = arrival(store: store, tracks: slice, from: start)
+            for track in deferredTracks where track.step == idx {
+                if let due = store.logicalEnd(track.id) { end = max(end, due) }
+            }
+            for deferred in pending where deferred.step == idx {
+                let scale = Double(store.nodeTimeScale(steps[idx].ops.node(at: deferred.index)))
+                guard scale > 0 else { return nil }
+                end = max(end, now + deferred.remaining / scale)
+            }
             return end.isFinite ? end : nil
         case .settled:
-            return allSettled(store: store, tracks: slice) ? now : nil
+            guard allSettled(store: store, tracks: slice), !pending.contains(where: { $0.step == idx }) else { return nil }
+            return deferredTracks.allSatisfy {
+                $0.step != idx || store.isSettled($0.id) || store.epoch($0.id) != $0.epoch
+            } ? now : nil
         }
     }
 }

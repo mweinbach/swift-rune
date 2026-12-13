@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "CRuneWin32.h"
+#include "SystemLibrary.hpp"
+#include "DXGIFactory.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -26,11 +28,10 @@ namespace {
 
 typedef HRESULT (WINAPI *GetDpiForMonitorFn)(HMONITOR, int, UINT *, UINT *);
 typedef HRESULT (WINAPI *DWriteCreateFactoryFn)(DWRITE_FACTORY_TYPE, REFIID, IUnknown **);
-typedef HRESULT (WINAPI *CreateDXGIFactory1Fn)(REFIID, void **);
 
 template<typename Fn>
 Fn loadSystemProc(const wchar_t *dllName, const char *procName) {
-    HMODULE mod = LoadLibraryExW(dllName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE mod = RuneSystemLibrary::load(dllName);
     if (!mod) return nullptr;
     return reinterpret_cast<Fn>(GetProcAddress(mod, procName));
 }
@@ -179,10 +180,8 @@ void queryDisplayConfig(const WCHAR *gdiDeviceName, RuneWinDisplayRenderingInfo 
 }
 
 void queryDXGIOutput6(HMONITOR hmon, RuneWinDisplayRenderingInfo *out) {
-    static auto createFactory1 = loadSystemProc<CreateDXGIFactory1Fn>(L"dxgi.dll", "CreateDXGIFactory1");
-    if (!createFactory1) return;
     ComPtr<IDXGIFactory1> factory;
-    if (FAILED(createFactory1(IID_PPV_ARGS(&factory))) || !factory) return;
+    if (FAILED(RuneDXGIFactory::current(factory))) return;
 
     for (UINT a = 0;; ++a) {
         ComPtr<IDXGIAdapter1> adapter;
@@ -282,6 +281,42 @@ extern "C" int32_t rune_win_display_rendering_info_for_monitor(uint64_t monitor,
 
     if (previous) SetThreadDpiAwarenessContext(previous);
     return 1;
+}
+
+extern "C" int32_t rune_win_text_pixel_geometry(uintptr_t monitor) {
+    if (IDWriteFactory *factory = sharedDWriteFactory()) {
+        ComPtr<IDWriteRenderingParams> params;
+        HRESULT status = monitor
+            ? factory->CreateMonitorRenderingParams(reinterpret_cast<HMONITOR>(monitor), params.GetAddressOf())
+            : factory->CreateRenderingParams(params.GetAddressOf());
+        if (SUCCEEDED(status) && params) return static_cast<int32_t>(params->GetPixelGeometry());
+    }
+    if (monitor) return -1;
+    BOOL enabled = FALSE;
+    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0, &enabled, 0)) return -1;
+    if (!enabled) return DWRITE_PIXEL_GEOMETRY_FLAT;
+    UINT type = 0, order = FE_FONTSMOOTHINGORIENTATIONRGB;
+    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, &type, 0) ||
+        !SystemParametersInfoW(SPI_GETFONTSMOOTHINGORIENTATION, 0, &order, 0)) return -1;
+    if (type != FE_FONTSMOOTHINGCLEARTYPE) return DWRITE_PIXEL_GEOMETRY_FLAT;
+    return order == FE_FONTSMOOTHINGORIENTATIONBGR ? DWRITE_PIXEL_GEOMETRY_BGR : DWRITE_PIXEL_GEOMETRY_RGB;
+}
+
+// Enumerate adapters without opening a D3D device. WARP can appear
+// headless without the software flag, so check its PCI identifiers too.
+extern "C" int32_t rune_win_dxgi_has_hardware_adapter(void) {
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(RuneDXGIFactory::current(factory)) || !factory) return -1;
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        HRESULT result = factory->EnumAdapters1(i, &adapter);
+        if (result == DXGI_ERROR_NOT_FOUND) return 0;
+        if (FAILED(result) || !adapter) return -1;
+        DXGI_ADAPTER_DESC1 description{};
+        if (FAILED(adapter->GetDesc1(&description))) return -1;
+        if (!(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            !(description.VendorId == 0x1414 && description.DeviceId == 0x008c)) return 1;
+    }
 }
 
 extern "C" int32_t rune_win_display_rendering_info(RuneWinWindow *window, RuneWinDisplayRenderingInfo *out) {

@@ -18,6 +18,7 @@ public extension WebMath {
         case draw
         case skip
         case quietTimer
+        case preStepped(WebHostStep.StepInfo)
     }
 
     /// Legacy 2-argument frame gate preserved for callers using `handingOver(waitingForGpu:)`.
@@ -217,11 +218,12 @@ public extension WebMath {
 
 // MARK: - Shared Host Frame Sequencer (`frame/host_step.rs`, `#1253`)
 
-/// Shared frame sequencer driving web frames through the canonical phase order:
-/// `gate -> [pre-reblend] -> acquire -> step -> [post-reblend + reacquire] -> sync -> prepare -> render -> present -> settle`.
+/// Shared host frame sequencing. A normal frame acquires before stepping.
+/// Quiet and pre-stepped frames reuse their original step even across surface changes.
 public enum WebHostStep {
     public enum Outcome: Equatable, Sendable {
         case skipped
+        case unchanged
         case missed
         case aborted
         case presented
@@ -235,11 +237,18 @@ public enum WebHostStep {
     public enum ReacquireReason: Equatable, Sendable {
         case reblend
         case nativeMaterials
+        case contentResize
+        case surfaceUsage
     }
+
+    /// Bound consecutive reconfigurations even if a platform cannot honor a request.
+    public static let maxPostStepReacquires = 4
 
     public enum PostStepCheck: Equatable, Sendable {
         case keep
         case reacquire(ReacquireReason)
+        case missed(WebMath.WebMissed)
+        case hold
     }
 
     public enum RenderPrep<Prepared> {
@@ -274,12 +283,18 @@ public enum WebHostStep {
         associatedtype Prepared
 
         mutating func gate() -> WebMath.WebFrameGate
+        mutating func beforeAcquire()
+        mutating func stepQuiet() -> StepInfo
+        mutating func isUnchanged(_ info: StepInfo) -> Bool
+        mutating func onUnchanged(_ info: StepInfo)
+        mutating func onQuietWillDraw()
         func needsReblend() -> Bool
         mutating func reblend() -> Bool
         mutating func acquire() -> Acquire<Drawable>
         mutating func stepRuntime() -> StepInfo
         mutating func postStepCheck(_ info: inout StepInfo) -> PostStepCheck
         mutating func prepareReacquire(_ reason: ReacquireReason, _ info: inout StepInfo) -> Bool
+        mutating func onDrawableDropped()
         mutating func onMissed(_ missed: WebMath.WebMissed, stepped: Bool)
         mutating func syncAfterStep(_ info: inout StepInfo)
         mutating func prepareRender(_ drawable: Drawable, _ info: inout StepInfo) -> RenderPrep<Prepared>
@@ -291,44 +306,77 @@ public enum WebHostStep {
 
     @discardableResult
     public static func run<H: Host>(_ host: inout H) -> Outcome {
-        guard host.gate() == .draw else {
+        let prior: StepInfo?
+        switch host.gate() {
+        case .skip:
             return .skipped
-        }
-        if host.needsReblend() {
-            guard host.reblend() else {
-                host.onMissed(.unconfigured, stepped: false)
-                return .missed
+        case .draw:
+            host.beforeAcquire()
+            prior = nil
+        case .preStepped(let info):
+            prior = info
+        case .quietTimer:
+            let info = host.stepQuiet()
+            if host.isUnchanged(info) {
+                host.onUnchanged(info)
+                return .unchanged
             }
+            host.onQuietWillDraw()
+            return draw(&host, prior: info)
         }
-        var drawable: H.Drawable
-        switch host.acquire() {
-        case let .ready(d):
-            drawable = d
-        case let .missed(m):
-            host.onMissed(m, stepped: false)
+        if host.needsReblend() && !host.reblend() {
+            host.onMissed(.unconfigured, stepped: prior != nil)
             return .missed
         }
-        var info = host.stepRuntime()
-        switch host.postStepCheck(&info) {
-        case .keep:
-            break
-        case let .reacquire(reason):
-            // Drop old drawable before reconfiguring/reacquiring.
-            guard host.prepareReacquire(reason, &info) else {
-                host.onMissed(.unconfigured, stepped: true)
+        return draw(&host, prior: prior)
+    }
+
+    private static func draw<H: Host>(_ host: inout H, prior: StepInfo?) -> Outcome {
+        var drawable: H.Drawable
+        switch host.acquire() {
+        case let .ready(next):
+            drawable = next
+        case let .missed(missed):
+            host.onMissed(missed, stepped: prior != nil)
+            return .missed
+        }
+        var info = prior ?? host.stepRuntime()
+        var reacquired = 0
+        check: while true {
+            switch host.postStepCheck(&info) {
+            case .keep:
+                break check
+            case .reacquire(let reason):
+                guard reacquired < maxPostStepReacquires else { break check }
+                reacquired += 1
+                // The surface must no longer have a live drawable during reconfiguration.
+                _ = consume drawable
+                host.onDrawableDropped()
+                guard host.prepareReacquire(reason, &info) else {
+                    host.onMissed(.unconfigured, stepped: true)
+                    return .missed
+                }
+                switch host.acquire() {
+                case .ready(let next):
+                    drawable = next
+                case .missed(let missed):
+                    host.onMissed(missed, stepped: true)
+                    return .missed
+                }
+            case .missed(let missed):
+                _ = consume drawable
+                host.onDrawableDropped()
+                host.onMissed(missed, stepped: true)
                 return .missed
-            }
-            switch host.acquire() {
-            case let .ready(d):
-                drawable = d
-            case let .missed(m):
-                host.onMissed(m, stepped: true)
-                return .missed
+            case .hold:
+                _ = consume drawable
+                host.onDrawableDropped()
+                return .skipped
             }
         }
         host.syncAfterStep(&info)
         var prepared: H.Prepared
-        switch host.prepareRender(drawable, &info) {
+        switch host.prepareRender(consume drawable, &info) {
         case let .ready(p):
             prepared = p
         case .abort:
@@ -338,9 +386,25 @@ public enum WebHostStep {
         if compAnimating {
             info.animating = true
         }
-        let submitted = host.submitAndPresent(prepared, info)
+        let submitted = host.submitAndPresent(consume prepared, info)
         host.recordPresentation(submitted: submitted, info: info)
         host.settle(submitted: submitted, info: info)
         return .presented
     }
+}
+
+public extension WebHostStep.Host {
+    mutating func beforeAcquire() {}
+    func needsReblend() -> Bool { false }
+    mutating func reblend() -> Bool { true }
+    mutating func stepQuiet() -> WebHostStep.StepInfo { stepRuntime() }
+    mutating func isUnchanged(_ info: WebHostStep.StepInfo) -> Bool { false }
+    mutating func onUnchanged(_ info: WebHostStep.StepInfo) {}
+    mutating func onQuietWillDraw() {}
+    mutating func postStepCheck(_ info: inout WebHostStep.StepInfo) -> WebHostStep.PostStepCheck { .keep }
+    mutating func prepareReacquire(_ reason: WebHostStep.ReacquireReason, _ info: inout WebHostStep.StepInfo) -> Bool { true }
+    mutating func onDrawableDropped() {}
+    mutating func onMissed(_ missed: WebMath.WebMissed, stepped: Bool) {}
+    mutating func syncAfterStep(_ info: inout WebHostStep.StepInfo) {}
+    mutating func settle(submitted: Double, info: WebHostStep.StepInfo) {}
 }

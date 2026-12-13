@@ -1,20 +1,35 @@
 import RuneMotion
 
+/// Mounts use only authored curves. The same immutable node in a later
+/// commit may receive default style motion, which the replay must restore.
+struct FlatMountedAnimations {
+    let scale: Anim<Vec2>?
+    let opacity: Anim<Float>?
+    let snapMount: Bool
+
+    func restore(to spec: inout NodeSpec) {
+        spec.scaleAnim = scale
+        spec.opacityAnim = opacity
+        spec.snapMount = snapMount
+        spec.enterDelay = 0
+    }
+}
+
 /// Inputs consumed by descendant motion specs and text elision during flattening.
 struct FlatMemoFrame: Equatable {
-    let commit: TxCommit
-    let cut: Bool
+    var commit: TxCommit
+    var cut: Bool
     let motion: MotionSource?
     let colorSpring: Spring?
     let reducedMotion: Bool
     let scale: Float
-    let fontEpoch: UInt64
+    let textEpoch: UInt64
     let language: String?
     let smoothing: FontSmoothing
 }
 
 struct FlatMemoContext: Equatable {
-    let frame: FlatMemoFrame
+    var frame: FlatMemoFrame
     let flow: Flow
     let directed: Bool
     let inert: Bool
@@ -26,11 +41,37 @@ struct FlatMemoContext: Equatable {
     let styleSpring: Spring?
 }
 
+extension NodeSpec {
+    /// A cut publishes the same geometry and authored values as an ordinary
+    /// commit. Keep the transition for later exits, but do not start a track.
+    mutating func cutMemoMotion() {
+        layoutAnim = nil
+        styleSpring = nil
+        colorSpring = nil
+        paintSpring = nil
+        offsetAnim = nil
+        opacityAnim = nil
+        scaleAnim = nil
+        rotateAnim = nil
+        rotateYAnim = nil
+        rotateXAnim = nil
+        blurMotion = nil
+        snapMount = true
+        enterDelay = 0
+    }
+}
+
 struct FlatMemoCapture<State> {
     let owner: FlatMemoPaths<State>
     let root: Int
     let children: [LayoutEngine.ResultNode]
     let context: FlatMemoContext
+    // A retained sibling range need not start immediately after its
+    // parent. Every direct child in the range is included, with its tree.
+    var siblingStart: Int? = nil
+    var siblingCount: Int? = nil
+
+    var start: Int { siblingStart ?? (root + 1) }
 }
 
 /// The authored root of an indexed virtual row can remain identical while its position,
@@ -68,15 +109,16 @@ final class MemoFlatRowRoot<State> {
                 parent: Int, localRect: MotionRect, origin: Vec2, unscrolled: Vec2, clip: MotionRect,
                 fades: [EdgeFadeSpec], enclosing: Int?, vertical: Int?, horizontal: Int?) -> MotionRect {
         var current = node
+        current.damage = .reused
         current.index = flat.count
         current.parentIndex = parent
+        current.screenScale = current.el.resolveScreenScale(flat[parent].screenScale)
         current.localRect = localRect
-        current.targetRect = .fromXYWH(origin.x + localRect.x, origin.y + localRect.y, localRect.width, localRect.height)
-        current.zoomedTargetRect = current.targetRect
-        current.unscrolledRect = .fromXYWH(unscrolled.x + localRect.x, unscrolled.y + localRect.y, localRect.width, localRect.height)
-        current.committedLayoutTarget = localRect.translated(flat[parent].committedLayoutTarget.origin)
-        let bounds = current.unscrolledRect
-        current.staticBounds = SIMD4(bounds.x, bounds.y, bounds.width, bounds.height)
+        let target = MotionRect.fromXYWH(origin.x + localRect.x, origin.y + localRect.y, localRect.width, localRect.height)
+        let absolute = MotionRect.fromXYWH(unscrolled.x + localRect.x, unscrolled.y + localRect.y, localRect.width, localRect.height)
+        current.place(target: target, unscrolled: absolute,
+                      committed: localRect.translated(flat[parent].committedLayoutTarget.origin),
+                      zoomed: target, bounds: FlatNodeProjection.bounds(absolute))
         current.clipRect = clip
         current.activeClipFades = fades
         current.enclosingScrollIndex = enclosing
@@ -87,7 +129,7 @@ final class MemoFlatRowRoot<State> {
         flat.append(current)
         specs.append(spec)
         instants.append(instant)
-        return clipsChildren ? intersectRects(clip, current.targetRect) : clip
+        return clipsChildren ? current.el.childClipAxes.intersect(clip, current.targetRect) : clip
     }
 }
 
@@ -98,6 +140,7 @@ final class MemoFlatSpan<State> {
     let context: FlatMemoContext
     let children: [LayoutEngine.ResultNode]
     let rootIndex: Int
+    let startIndex: Int
     let worldOrigin: Vec2
     let unscrolledOrigin: Vec2
     let committedOrigin: Vec2
@@ -105,6 +148,18 @@ final class MemoFlatSpan<State> {
     let specs: [NodeSpec]
     let instants: [Bool]
     let matchesCaptureSpecs: Bool
+
+    /// An ordinary cached spec can also supply an instant commit. The reverse
+    /// is unsafe because the authored curves have already been discarded.
+    /// Explicit horizontal streams can animate even inside an instant commit.
+    func canCutMotion(for next: FlatMemoContext) -> Bool {
+        guard next.frame.commit == .instant, context.frame.commit == .animate,
+              !context.frame.cut else { return false }
+        var inherited = context
+        inherited.frame.commit = next.frame.commit
+        inherited.frame.cut = next.frame.cut
+        return inherited == next && nodes.allSatisfy { !$0.el.hasAnimatedChanges }
+    }
     let clipsChildren: [Bool]
     // A retry or settle pass can measure a span without installing it in the runtime.
     // Only the commit that swapped in these nodes may certify their previous indices.
@@ -137,7 +192,7 @@ final class MemoFlatSpan<State> {
             let a = nodes[i], b = other.nodes[i]
             guard a.nodeId == b.nodeId, a.path == b.path, a.key == b.key,
                   a.parentIndex.map({ $0 - rootIndex }) == b.parentIndex.map({ $0 - other.rootIndex }),
-                  a.effectiveInert == b.effectiveInert else { return false }
+                  a.effectiveInert == b.effectiveInert, a.screenScale == b.screenScale else { return false }
             let ea = a.el, eb = b.el
             guard LayoutObserverTraits(ea).bits == LayoutObserverTraits(eb).bits,
                   ea.textColor == eb.textColor, ea.borderColor == eb.borderColor,
@@ -146,6 +201,7 @@ final class MemoFlatSpan<State> {
                   ea.a11yDisabled == eb.a11yDisabled, ea.focusable == eb.focusable,
                   ea.explicitlyFocusable == eb.explicitlyFocusable, ea.focusOptOut == eb.focusOptOut,
                   ea.isModal == eb.isModal, ea.isSecure == eb.isSecure, ea.opacity == eb.opacity,
+                  ea.largeContentRef() == eb.largeContentRef(),
                   ea.a11yLabel == eb.a11yLabel, ea.a11yHelp == eb.a11yHelp,
                   ea.a11yDescription == eb.a11yDescription, ea.a11yValue == eb.a11yValue,
                   ea.a11yChecked == eb.a11yChecked, ea.a11yExpanded == eb.a11yExpanded,
@@ -167,31 +223,41 @@ final class MemoFlatSpan<State> {
     }
 
     init?(_ capture: FlatMemoCapture<State>, flat: [Node], specs: [NodeSpec], instants: [Bool],
-          mountedScales: [Int: Anim<Vec2>?], stable: (NodeId) -> Bool) {
-        let start = capture.root + 1
+          mountedAnimations: [Int: FlatMountedAnimations], stable: (NodeId) -> Bool) {
+        let start = capture.start
+        var roots = 0
         var end = start
         var clips: [Bool] = []
         var hasFreshMount = false
         while end < flat.count, let parent = flat[end].parentIndex, parent >= capture.root {
+            if parent == capture.root {
+                if let limit = capture.siblingCount, roots == limit { break }
+                roots += 1
+            } else if parent < start {
+                return nil
+            }
             let node = flat[end]
             let el = node.el
             // These elements have independent mutable state, side effects, or their own
             // coordinate system. Re-evaluate them through the ordinary flatten path.
-            guard el.anchor == nil, el.layout.scrollAxes.isEmpty,
-                  el.scale == Vec2(1, 1), el.offset == .zero, el.rotate == 0,
+            guard !node.isHidden, el.anchor == nil, el._cold?.spanYOfKey == nil, el.layout.scrollAxes.isEmpty,
+                  el._cold?.retainedRegion == nil, el._cold?.portalData == nil,
+                  !el.isSecure, !el.inheritsSecureText, !el.isModal, !el.hasEditLens, !el.isImeCursor,
+                  el.authoredScale == Vec2(1, 1), el.offset == .zero, el.rotate == 0, !el.hasPerspectiveTransform, !el.hasLayerAffine, !node.screenScale.any, !el.isScreenBox,
                   el.loopingSpec == nil, el.clipFade == nil, el.pressBg == nil,
                   el.flightId == nil, el.layoutAnim?.travel != .screen,
                   el.growthSpec == nil, el.foldGlideSpec == nil, el.virtualEstimate == nil else {
                 capture.owner.allowsSpan = false
                 return nil
             }
-            if mountedScales.index(forKey: end) != nil {
+            if mountedAnimations.index(forKey: end) != nil {
                 hasFreshMount = true
             } else if !stable(node.nodeId) { return nil }
             clips.append(el.layout.clipOverflow || el.clipRadius != nil || el.clipCorners != nil)
             end += 1
         }
-        guard end > start else { return nil }
+        guard end > start, capture.siblingCount == nil || capture.siblingCount == roots else { return nil }
+        startIndex = start
         self.context = capture.context
         self.children = capture.children
         rootIndex = capture.root
@@ -199,16 +265,24 @@ final class MemoFlatSpan<State> {
         worldOrigin = parent.targetRect.origin
         unscrolledOrigin = parent.unscrolledRect.origin
         committedOrigin = parent.committedLayoutTarget.origin
-        self.nodes = Array(flat[start..<end])
+        var capturedNodes = Array(flat[start..<end])
+        if capture.siblingCount != nil {
+            // The expanded sibling buffer also contains the live retained
+            // host. Keep only roots belonging to this immutable range.
+            for i in capturedNodes.indices where capturedNodes[i].parentIndex == capture.root {
+                capturedNodes[i].element.detachFromSiblings()
+            }
+        }
+        self.nodes = capturedNodes
         var changedSpec = false
         var replaySpecs = Array(specs[start..<end])
         if hasFreshMount {
             for i in replaySpecs.indices {
-                if let scale = mountedScales[start + i],
-                   replaySpecs[i].scaleAnim != scale || replaySpecs[i].enterDelay != 0 {
+                if let mounted = mountedAnimations[start + i],
+                   replaySpecs[i].scaleAnim != mounted.scale || replaySpecs[i].opacityAnim != mounted.opacity
+                    || replaySpecs[i].snapMount != mounted.snapMount || replaySpecs[i].enterDelay != 0 {
                     changedSpec = true
-                    replaySpecs[i].scaleAnim = scale
-                    replaySpecs[i].enterDelay = 0
+                    mounted.restore(to: &replaySpecs[i])
                 }
             }
         }
@@ -241,7 +315,11 @@ final class MemoFlatSpan<State> {
                 specs currentSpecs: inout [NodeSpec], instants currentInstants: inout [Bool],
                 root: Int, clip: MotionRect, fades: [EdgeFadeSpec],
                 enclosing: Int?, vertical: Int?, horizontal: Int?) {
-        let shift = root - rootIndex
+        // A retained host can grow or shrink its *subtree* independently of
+        // its fixed rectangle. Descendants shift by the range delta, while
+        // each direct sibling must still point at the enclosing parent.
+        let shift = flat.count - startIndex
+        let parentMoved = root != rootIndex
         let moved = flat[root].targetRect.origin != worldOrigin
         let movedUnscrolled = flat[root].unscrolledRect.origin != unscrolledOrigin
         let movedCommitted = flat[root].committedLayoutTarget.origin != committedOrigin
@@ -254,8 +332,9 @@ final class MemoFlatSpan<State> {
         flat.append(contentsOf: nodes)
         currentSpecs.append(contentsOf: specs)
         currentInstants.append(contentsOf: instants)
-        if shift == 0 && !moved && !movedUnscrolled && !movedCommitted && !inheritedClipChanged && !fadesChanged && !viewportChanged {
+        if shift == 0 && !parentMoved && !moved && !movedUnscrolled && !movedCommitted && !inheritedClipChanged && !fadesChanged && !viewportChanged {
             for offset in nodes.indices {
+                flat[start + offset].damage = .reused
                 byPath[nodes[offset].path] = start + offset
                 byId[nodes[offset].nodeId] = start + offset
             }
@@ -268,27 +347,31 @@ final class MemoFlatSpan<State> {
             currentSpecs.withUnsafeMutableBufferPointer { motion in
                 for offset in nodes.indices {
                     let slot = start + offset
-                    let parent = output[slot].parentIndex! + shift
+                    output[slot].damage = .reused
+                    let oldParent = output[slot].parentIndex!
+                    let parent = oldParent == rootIndex ? root : oldParent + shift
                     let local = output[slot].localRect
-                    if shift != 0 {
+                    if shift != 0 || parentMoved {
                         output[slot].index = slot
                         output[slot].parentIndex = parent
                     }
-                    if moved {
+                    if moved || movedCommitted || movedUnscrolled {
                         let origin = output[parent].targetRect.origin
-                        let rect = MotionRect.fromXYWH(origin.x + local.x, origin.y + local.y, local.width, local.height)
-                        output[slot].targetRect = rect
-                        output[slot].zoomedTargetRect = rect
-                        motion[slot].rect = rect
-                    }
-                    if movedCommitted {
-                        output[slot].committedLayoutTarget = local.translated(output[parent].committedLayoutTarget.origin)
-                    }
-                    if movedUnscrolled {
-                        let origin = output[parent].unscrolledRect.origin
-                        let rect = MotionRect.fromXYWH(origin.x + local.x, origin.y + local.y, local.width, local.height)
-                        output[slot].unscrolledRect = rect
-                        output[slot].staticBounds = SIMD4(rect.x, rect.y, rect.width, rect.height)
+                        let base = output[parent].unscrolledRect.origin
+                        let target = moved
+                            ? MotionRect.fromXYWH(origin.x + local.x, origin.y + local.y, local.width, local.height)
+                            : output[slot].targetRect
+                        let absolute = movedUnscrolled
+                            ? MotionRect.fromXYWH(base.x + local.x, base.y + local.y, local.width, local.height)
+                            : output[slot].unscrolledRect
+                        let natural = movedCommitted
+                            ? local.translated(output[parent].committedLayoutTarget.origin)
+                            : output[slot].committedLayoutTarget
+                        let zoomed = moved ? target : output[slot].zoomedTargetRect
+                        let bounds = movedUnscrolled ? FlatNodeProjection.bounds(absolute) : output[slot].staticBounds
+                        output[slot].place(target: target, unscrolled: absolute, committed: natural,
+                                           zoomed: zoomed, bounds: bounds)
+                        if moved { motion[slot].rect = target }
                     }
                     if moved || inheritedClipChanged {
                         if parent == root {

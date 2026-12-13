@@ -87,3 +87,54 @@ public struct IOSTouchTracker: Sendable, Equatable {
     /// Number of currently active fingers.
     public var activeCount: Int { active.count }
 }
+
+/// A UIKit sample taken while the underlying UITouch is valid. The runtime
+/// never keeps a UITouch (or an event's temporary coalesced touch objects).
+public struct IOSTouchTelemetry: Sendable, Equatable {
+    public var rawType: Int
+    public var force: Double
+    public var maxForce: Double
+    public var altitudeRadians: Double?
+    public var azimuthRadians: Double?
+    public var rollRadians: Double?
+    public var majorRadius: Double
+
+    public init(
+        rawType: Int = 0, force: Double = 0, maxForce: Double = 0,
+        altitudeRadians: Double? = nil, azimuthRadians: Double? = nil,
+        rollRadians: Double? = nil, majorRadius: Double = 0
+    ) {
+        self.rawType = rawType
+        self.force = force
+        self.maxForce = maxForce
+        self.altitudeRadians = altitudeRadians
+        self.azimuthRadians = azimuthRadians
+        self.rollRadians = rollRadians
+        self.majorRadius = majorRadius
+    }
+
+    public var kind: PointerKind {
+        switch rawType {
+        case 2: return .pen
+        case 3: return .mouse
+        default: return .touch
+        }
+    }
+
+    internal func sample(id: UInt64) -> PointerTelemetry {
+        if kind == .mouse { return .init(id: id) }
+        var metrics = PointerMetrics(pressure: PointerMetrics.calibratedPressure(force, maximum: maxForce))
+        if let altitudeRadians, let azimuthRadians {
+            let tilt = PointerMetrics.tilt(altitude: Float(altitudeRadians), azimuth: Float(azimuthRadians))
+            metrics = metrics.withTilt(tilt.x, tilt.y)
+        }
+        if let rollRadians, rollRadians.isFinite {
+            metrics = metrics.withTwist(Float(rollRadians) * 180 / .pi)
+        }
+        if majorRadius.isFinite, majorRadius > 0 {
+            let diameter = Float(majorRadius * 2)
+            metrics = metrics.withContactSize(diameter, diameter)
+        }
+        return .init(kind: kind, id: id, metrics: kind == .pen || !metrics.isEmpty ? metrics : nil)
+    }
+}

@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -103,6 +104,7 @@ enum PieParser {
         var c = Canvas()
         var a: Float = -90.0
         var edges: [Float] = []
+        edges.reserveCapacity(p.slices.count)
         for (i, s) in p.slices.enumerated() {
             let sweep = Float(s.1 / total) * 360.0
             let steps = max(Int((sweep / 4.0).rounded(.up)), 2)
@@ -147,3 +149,4 @@ enum PieParser {
         return c.finish(scale: 1.0, paint: paint)
     }
 }
+#endif

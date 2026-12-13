@@ -174,7 +174,10 @@ public struct PixelCompareImage: Sendable, Equatable {
         }
         return PixelCompareImage(width: UInt32(w), height: UInt32(h), rgb: rgb)
         #else
-        let decoded = try PortablePNG.decode(Data(contentsOf: url))
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch { throw PixelCompareError.message("\(url.path): \(error)") }
+        let decoded = try PortablePNG.decode(data)
         var rgb = [UInt8]()
         rgb.reserveCapacity(decoded.width * decoded.height * 3)
         for i in stride(from: 0, to: decoded.rgba.count, by: 4) {
@@ -274,7 +277,9 @@ public struct PixelCompareImage: Sendable, Equatable {
             rgba.append(greenOnly ? rgb[i + 1] : rgb[i + 2])
             rgba.append(255)
         }
-        try PortablePNG.encode(width: Int(width), height: Int(height), rgba: rgba).write(to: url)
+        let data = try PortablePNG.encode(width: Int(width), height: Int(height), rgba: rgba)
+        do { try data.write(to: url) }
+        catch { throw PixelCompareError.message("\(url.path): \(error)") }
     }
     #endif
 }
@@ -428,8 +433,6 @@ public final class PixelCompareHarness {
                 pixelScale: scale,
                 emitGlyphs: true
             )
-            let atlasW = atlas.atlas.width
-            let atlasH = atlas.atlas.height
             let oxPx = c.origin.x * scale
             let oyPx = c.origin.y * scale
 
@@ -464,18 +467,18 @@ public final class PixelCompareHarness {
                 }
 
                 let sample = textSystem.glyphMask(for: glyph, ink: sheetInk, encoded: true)
-                guard let texels = atlas.pageData(Int(sample.page)) else { continue }
-                let srcX0 = Int((sample.uv.x * Float(atlasW)).rounded())
-                let srcY0 = Int((sample.uv.y * Float(atlasH)).rounded())
-                for row in 0..<gh {
-                    let sy = srcY0 + row
+                var placed = glyph
+                placed.uv = sample.uv
+                placed.atlasPage = sample.page
+                var texels: [UInt8] = []
+                guard let size = textSystem.copyGlyphMask(placed, into: &texels) else { continue }
+                for row in 0..<min(gh, size.y) {
                     let dy = dstY0 + row
-                    guard sy >= 0, sy < atlasH, dy >= 0, dy < h else { continue }
-                    for col in 0..<gw {
-                        let sx = srcX0 + col
+                    guard dy >= 0, dy < h else { continue }
+                    for col in 0..<min(gw, size.x) {
                         let dx = dstX0 + col
-                        guard sx >= 0, sx < atlasW, dx >= 0, dx < w else { continue }
-                        let cov = Float(texels[sy * atlasW + sx]) / 255.0
+                        guard dx >= 0, dx < w else { continue }
+                        let cov = Float(texels[row * size.x + col]) / 255.0
                         guard cov > 0 else { continue }
                         let di = (dy * w + dx) * 3
                         if srgbBlend {
@@ -568,7 +571,11 @@ public final class PixelCompareHarness {
                     var positions = [CGPoint](repeating: .zero, count: count)
                     CTRunGetGlyphs(run, CFRangeMake(0, count), &glyphs)
                     CTRunGetPositions(run, CFRangeMake(0, count), &positions)
-                    var adjusted = positions.map { CGPoint(x: cgX + $0.x, y: cgY + $0.y) }
+                    let shift = CGFloat(CoreTextCellLayout.shiftPx(run))
+                    let marks = CoreTextCellLayout.markCorrections(run, font: runFont)
+                    var adjusted = positions.enumerated().map { i, p in
+                        CGPoint(x: cgX + shift + p.x, y: cgY + p.y + CGFloat(marks?[i] ?? 0))
+                    }
                     CTFontDrawGlyphs(runFont, &glyphs, &adjusted, count, ctx)
                 }
                 ctx.restoreGState()
@@ -744,28 +751,36 @@ public enum PixelCompare {
         }
     }
 
-    public static func layoutDigest(for set: PixelCompareFontSet, scale: Float) -> String {
+    /// Native glyph IDs and positions used by the Core Text reference renderer.
+    /// Round each line's baseline once, before applying glyph-specific offsets.
+    private static func positions(
+        _ c: PixelCompareCase, in system: TextSystem, scale: Float
+    ) throws -> [TextQualityGlyph] {
+        let style = TextStyle(size: c.size, weight: c.weight, lineHeight: c.lineHeight, family: c.family)
+        let layout = system.shape(text: c.text, style: style, maxWidth: c.wrap, pixelScale: scale, emitGlyphs: true)
+        return try layout.qualityGlyphs(origin: c.origin * scale, scale: scale, snapPens: false)
+    }
+
+    /// Upstream signs little-endian UInt32 glyph IDs and Float32 pens. Bitmap
+    /// bounds depend on the rasterizer and cannot detect every layout change.
+    public static func layoutDigestChecked(for set: PixelCompareFontSet, scale: Float) throws -> String {
         let textSystem = TextSystem()
-        var hash: UInt64 = 0xcbf29ce484222325
-        @inline(__always) func mix(_ byte: UInt8) {
-            hash ^= UInt64(byte)
-            hash &*= 0x100000001b3
-        }
-        func mixU32(_ v: UInt32) {
-            var le = v.littleEndian
-            withUnsafeBytes(of: &le) { for b in $0 { mix(b) } }
+        var bytes: [UInt8] = []
+        func append(_ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { bytes.append(contentsOf: $0) }
         }
         for c in cases(for: set) {
-            let style = TextStyle(size: c.size, weight: c.weight, lineHeight: c.lineHeight, family: c.family)
-            let shaped = textSystem.shape(text: c.text, spans: nil, style: style, maxWidth: c.wrap, pixelScale: scale, emitGlyphs: true)
-            for g in shaped.glyphs {
-                mixU32(g.rect.x.bitPattern)
-                mixU32(g.rect.y.bitPattern)
-                mixU32(g.rect.z.bitPattern)
-                mixU32(g.rect.w.bitPattern)
+            for glyph in try positions(c, in: textSystem, scale: scale) {
+                append(glyph.id)
+                append(glyph.x.bitPattern)
+                append(glyph.y.bitPattern)
             }
         }
-        return String(format: "%016llx", hash)
+        return String(Blake3.hashHex(bytes).prefix(16))
+    }
+
+    public static func layoutDigest(for set: PixelCompareFontSet, scale: Float) -> String {
+        (try? layoutDigestChecked(for: set, scale: scale)) ?? "unavailable"
     }
 
     public static func layoutFile(for set: PixelCompareFontSet) -> String {
@@ -776,9 +791,8 @@ public enum PixelCompare {
         let textSystem = TextSystem()
         let fonts = fontPaths().map(\.path)
         let rows: [[String: Any]] = cases(for: set).map { c in
-            let style = TextStyle(size: c.size, weight: c.weight, lineHeight: c.lineHeight, family: c.family)
-            let shaped = textSystem.shape(text: c.text, spans: nil, style: style, maxWidth: c.wrap, pixelScale: scale, emitGlyphs: true)
-            let glyphs = shaped.glyphs.map { [Double($0.rect.x), Double($0.rect.y), Double($0.rect.z), Double($0.rect.w)] }
+            let positions = (try? positions(c, in: textSystem, scale: scale)) ?? []
+            let glyphs = positions.map { [Double($0.id), Double($0.x), Double($0.y)] }
             return [
                 "name": c.name,
                 "font": c.fontRole,
@@ -897,19 +911,18 @@ public enum PixelCompare {
         useLiveReferenceOnMacOS: Bool = false,
         keep: (PixelComparePair, Float, PixelCompareImage, PixelCompareImage) -> Void = { _, _, _, _ in }
     ) throws -> [PixelCompareRow] {
-        var useDiskRefs = true
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        let useDiskRefs: Bool
         do {
             try available(set: options.set)
+            useDiskRefs = true
         } catch {
-            #if canImport(CoreText) && canImport(CoreGraphics)
-            if !useLiveReferenceOnMacOS {
-                throw error
-            }
+            guard useLiveReferenceOnMacOS else { throw error }
             useDiskRefs = false
-            #else
-            throw error
-            #endif
         }
+        #else
+        try available(set: options.set)
+        #endif
 
         let allCases = cases(for: options.set)
         let harness = PixelCompareHarness()
@@ -918,13 +931,16 @@ public enum PixelCompare {
 
         for scale in scales {
             for pair in options.effectiveReference.pairs {
-                let reference: PixelCompareImage
-                if useDiskRefs {
-                    reference = try PixelCompareImage.readPNG(
+                func diskReference() throws -> PixelCompareImage {
+                    try PixelCompareImage.readPNG(
                         at: referencePath(set: options.set, reference: options.effectiveReference, pair: pair, scale: scale)
                     )
+                }
+                #if canImport(CoreText) && canImport(CoreGraphics)
+                let reference: PixelCompareImage
+                if useDiskRefs {
+                    reference = try diskReference()
                 } else {
-                    #if canImport(CoreText) && canImport(CoreGraphics)
                     reference = harness.renderCoreTextReference(
                         pair: pair,
                         scale: scale,
@@ -932,10 +948,10 @@ public enum PixelCompare {
                         cases: allCases,
                         size: sheetSize
                     )
-                    #else
-                    throw PixelCompareError.message("CoreText unavailable")
-                    #endif
                 }
+                #else
+                let reference = try diskReference()
+                #endif
                 let rune = harness.render(
                     pair: pair,
                     scale: scale,
@@ -975,15 +991,10 @@ public enum PixelCompare {
         var out = "\(options.set.displayName): Rune \(options.effectiveSmoothing.rawValue) (\(blend) blending) vs CoreText with \(against)\n"
         let head = "case                           differ       >8  max  meanabs     ink\n"
         func appendLine(_ label: String, _ s: PixelCompareStats) {
-            out += String(
-                format: "%-28s %7.2f%% %7.2f%% %4u %8.3f %7.3f\n",
-                (label as NSString).utf8String!,
-                100.0 * s.differingShare,
-                100.0 * s.over8Share,
-                s.max,
-                s.meanAbs,
-                s.inkRatio
-            )
+            out += label.withCString { name in
+                String(format: "%-28s %7.2f%% %7.2f%% %4u %8.3f %7.3f\n", name,
+                       100.0 * s.differingShare, 100.0 * s.over8Share, s.max, s.meanAbs, s.inkRatio)
+            }
         }
         for scale in scales {
             for pair in options.effectiveReference.pairs {

@@ -13,12 +13,12 @@ public enum RuneKitMarkdownResizeApp {
     public static let height: Float = 900.0
     public static let bg = Color(r: 0.008, g: 0.008, b: 0.009, a: 1.0)
 
-    private static let words: [String] = [
-        "amber", "anchor", "apple", "apron", "atlas", "autumn", "badge", "bamboo", "beacon", "berry",
-        "birch", "bison", "bloom", "breeze", "bridge", "brook", "canyon", "cedar", "chalk", "cinder",
-        "cliff", "cloud", "clover", "cobalt", "copper", "coral", "crane", "creek", "crest", "crown",
-        "daisy", "delta", "drift", "dune", "eagle", "ember", "falcon", "fern", "field", "flint",
-        "flora", "forest", "frost", "garden", "glade", "grain", "granite", "grove", "harbor", "hazel",
+    private static let words = [
+        "amber", "lantern", "orchard", "quiet", "harbor", "copper", "meadow", "signal", "drift",
+        "pebble", "willow", "ember", "tide", "cinder", "fable", "glacier", "hollow", "juniper", "kestrel", "lumen",
+        "marrow", "nimbus", "opal", "prism", "quill", "ripple", "sable", "thistle", "umber", "vellum", "wander",
+        "yarrow", "zephyr", "bramble", "cobalt", "dune", "fern", "grove", "heron", "isle", "the", "a", "of", "and",
+        "to", "in", "with", "under", "over", "before",
     ]
 
     private struct Rng {
@@ -116,6 +116,8 @@ public enum RuneKitMarkdownResizeApp {
             }.joined(separator: " ")
         }
 
+        // Keep the generator and draw order stable for cross-language workload comparisons.
+        let indents = ["", "    ", "        "]
         var out = ""
         var section = 0
         while out.utf8.count < bytes {
@@ -124,28 +126,35 @@ public enum RuneKitMarkdownResizeApp {
             for sub in 0..<3 {
                 out += "## \(makeWords(2, styled: false)) \(sub)\n\n"
                 for _ in 0..<2 {
-                    out += "\(makeWords(25 + rng.next(40), styled: true)).\n\n"
+                    out += "\(makeWords(25 + rng.next(60), styled: true)).\n\n"
                 }
-                for i in 0..<(4 + rng.next(4)) {
-                    let line = makeWords(4 + rng.next(8), styled: true)
+                for i in 0..<(4 + rng.next(5)) {
+                    let line = makeWords(4 + rng.next(10), styled: true)
                     if sub % 2 == 0 {
                         out += "- \(line)\n"
-                        if i == 0 {
-                            out += "  - \(makeWords(4 + rng.next(5), styled: true))\n"
-                        }
                     } else {
                         out += "\(i + 1). \(line)\n"
+                    }
+                    if rng.next(4) == 0 {
+                        out += "  - \(makeWords(3 + rng.next(5), styled: true))\n"
                     }
                 }
                 out += "\n"
                 switch rng.next(3) {
                 case 0:
-                    out += "```rust\nlet \(word())_\(section) = \(rng.next(1000));\n```\n\n"
+                    out += "```rust\n"
+                    for i in 0..<(5 + rng.next(6)) {
+                        let indent = indents[rng.next(indents.count)]
+                        let name = word()
+                        let call = word()
+                        out += "\(indent)let \(name)_\(i) = \(call)(\"\(makeWords(2, styled: false))\");\n"
+                    }
+                    out += "```\n\n"
                 case 1:
-                    out += "> \(makeWords(10 + rng.next(14), styled: true)).\n\n"
+                    out += "> \(makeWords(12 + rng.next(20), styled: true))\n\n"
                 default:
                     for _ in 0..<3 {
-                        out += "- [ ] \(makeWords(5, styled: true))\n"
+                        out += "- [ ] \(makeWords(3 + rng.next(6), styled: true))\n"
                     }
                     out += "\n"
                 }
@@ -195,11 +204,13 @@ public enum RuneKitMarkdownResizeApp {
     private static func sampleFrame(
         rt: Runtime<State>,
         at now: Double,
-        computeNodes: Bool = true
+        input: () -> Void = {}
     ) -> FrameSample {
         _ = takeFramePhases()
+        let rebrokenBefore = rt.textSystem.rebrokenCount
         let c0 = threadCpuMs()
-        let scene = rt.frame(at: now)
+        input()
+        _ = rt.frame(at: now)
         let cpuMs = max(0, threadCpuMs() - c0)
         let phases = takeFramePhases()
 
@@ -207,8 +218,7 @@ public enum RuneKitMarkdownResizeApp {
             phases.count > idx ? phases[idx] : 0.0
         }
 
-        let glyphCount = scene.primitives.reduce(0) { $0 + ($1.kind == .glyph ? 1 : 0) }
-        let nodeCount = computeNodes ? rt.elements().count : 0
+        let frame = rt.stats
 
         return FrameSample(
             cpuMs: cpuMs,
@@ -218,11 +228,20 @@ public enum RuneKitMarkdownResizeApp {
             textMs: phase(9),
             paintMs: phase(10),
             applyMs: phase(11),
-            shaped: 0.0,
-            rebroken: 0.0,
-            nodes: Double(nodeCount),
-            glyphs: Double(glyphCount)
+            shaped: Double(frame.shaped),
+            rebroken: Double(rt.textSystem.rebrokenCount - rebrokenBefore),
+            nodes: Double(frame.layoutNodes),
+            glyphs: Double(frame.glyphs)
         )
+    }
+
+    private static func warmTextSystem() -> TextSystem {
+        let system = TextSystem()
+        _ = system.shape(
+            text: "Warm fonts", style: TextStyle(size: 15, weight: 400),
+            maxWidth: nil, pixelScale: 2, emitGlyphs: false
+        )
+        return system
     }
 
     private static func settledRuntime(
@@ -231,18 +250,22 @@ public enum RuneKitMarkdownResizeApp {
         viewportWidth: Float,
         useMemo: Bool
     ) -> (Runtime<State>, Double) {
+        let system = warmTextSystem()
+        for _ in 0..<3 { system.endCommit() }
         let rt = Runtime(
             state: State(src: src, style: style, useMemo: useMemo),
             viewport: Vec2(viewportWidth, height),
             pixelScale: 2.0,
             systemDark: true,
+            textSystem: system,
             view: view
         )
         var now = 0.0
         _ = rt.frame(at: now)
-        for _ in 0..<2 {
+        for _ in 0..<240 {
             now += 1.0 / 120.0
             _ = rt.frame(at: now)
+            if !rt.isAnimating { break }
         }
         return (rt, now)
     }
@@ -254,16 +277,19 @@ public enum RuneKitMarkdownResizeApp {
         func isAsciiAlpha(_ b: UInt8) -> Bool {
             (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
         }
+        func isAsciiWhitespace(_ b: UInt8) -> Bool {
+            b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+        }
         while i < bytes.count && ranges.count < limit {
-            while i < bytes.count && !isAsciiAlpha(bytes[i]) {
-                i += 1
-            }
-            let start = i
-            while i < bytes.count && isAsciiAlpha(bytes[i]) {
-                i += 1
-            }
-            if i > start {
+            // Rust's source offsets start only after ASCII whitespace. Skip words
+            // that begin inside a Markdown delimiter or a URL.
+            let atBoundary = i == 0 || isAsciiWhitespace(bytes[i - 1])
+            if atBoundary, isAsciiAlpha(bytes[i]) {
+                let start = i
+                repeat { i += 1 } while i < bytes.count && isAsciiAlpha(bytes[i])
                 ranges.append(start..<i)
+            } else {
+                i += 1
             }
         }
         return ranges
@@ -273,10 +299,8 @@ public enum RuneKitMarkdownResizeApp {
         guard !values.isEmpty else { return (0, 0, 0) }
         let sorted = values.sorted()
         let n = sorted.count
-        let median: Double = n % 2 == 1
-            ? sorted[n / 2]
-            : (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
-        let p95Idx = min(n - 1, Int(Double(n - 1) * 0.95))
+        let median = sorted[n / 2]
+        let p95Idx = Int((Double(n - 1) * 0.95).rounded())
         let mean = values.reduce(0, +) / Double(n)
         return (median, sorted[p95Idx], mean)
     }
@@ -300,12 +324,13 @@ public enum RuneKitMarkdownResizeApp {
             ("nodes", { $0.nodes }),
             ("glyphs", { $0.glyphs }),
         ]
+        guard !samples.isEmpty else { return }
         for (metric, extract) in metrics {
             let vals = samples.map(extract)
             let s = stats(vals)
             lines.append(String(
-                format: "METRIC size=%dk case=%@ metric=%@ median=%.4f p95=%.4f mean=%.4f n=%d",
-                sizeKB, caseName, metric, s.median, s.p95, s.mean, vals.count
+                format: "METRIC size=%dk case=%@ metric=%@ median=%.4f p95=%.4f max=%.4f n=%d mean=%.4f",
+                sizeKB, caseName, metric, s.median, s.p95, vals.max() ?? 0, vals.count, s.mean
             ))
         }
     }
@@ -319,16 +344,6 @@ public enum RuneKitMarkdownResizeApp {
         let style = MarkdownStyle.neutral(dark: true)
         var lines: [String] = []
 
-        // Warm font catalog once prior to `open` without inflating `open` runtime state.
-        let warmTs = TextSystem()
-        _ = warmTs.shape(
-            text: "Warm fonts",
-            style: TextStyle(size: 14, weight: 400),
-            maxWidth: 400,
-            pixelScale: 2.0,
-            emitGlyphs: true
-        )
-
         func shouldRun(_ name: String) -> Bool {
             only == nil || only!.contains(name)
         }
@@ -336,42 +351,35 @@ public enum RuneKitMarkdownResizeApp {
         for kb in sizes {
             let src = generateNote(bytes: kb * 1024)
             let wordCount = src.split(whereSeparator: { $0.isWhitespace }).count
-            let lineCount = src.split(separator: "\n", omittingEmptySubsequences: false).count
-            lines.append("NOTE size=\(kb)k bytes=\(src.utf8.count) words=\(wordCount) lines=\(lineCount)")
+            let lineCount = src.split(separator: "\n", omittingEmptySubsequences: false).count - 1
+            do {
+                let (rt, _) = settledRuntime(src: src, style: style, viewportWidth: width, useMemo: useMemo)
+                let texts = rt.elements().filter { $0.text != nil }
+                let visible = texts.count { node in
+                    let box = node.visible
+                    return box[2] > 0 && box[3] > 0
+                }
+                lines.append("NOTE size=\(kb)k bytes=\(src.utf8.count) lines=\(lineCount) texts=\(texts.count) visible_texts=\(visible) words=\(wordCount)")
+            }
 
             if shouldRun("marks") {
                 let (rt, baseNow) = settledRuntime(src: src, style: style, viewportWidth: width, useMemo: useMemo)
                 let wordRanges = firstWordRanges(in: src, limit: 2000)
                 let hl = [(ranges: wordRanges, style: MarkdownHighlight.match())]
                 let now = baseNow + 1.0 / 120.0
-                rt.update(at: now) { st, _ in
-                    st.marks = hl
+                let sample = sampleFrame(rt: rt, at: now) {
+                    rt.update(at: now) { st, _ in st.marks = hl }
                 }
-                let sample = sampleFrame(rt: rt, at: now, computeNodes: false)
+                emitMetrics(sizeKB: kb, caseName: "marks", samples: [sample], into: &lines)
                 let tElem0 = ContinuousClock.now
                 let elems = rt.elements()
                 let elemDur = tElem0.duration(to: .now)
                 let elementsMs = Double(elemDur.components.seconds) * 1e3 + Double(elemDur.components.attoseconds) / 1e15
-                // Rune's ElementRole has no `.mark` case and MarkdownView bakes highlights into rich text spans.
-                let reported = 0
+                let reported = elems.count { $0.role == .mark }
                 lines.append(String(
                     format: "MARKS requested=%d reported=%d nodes=%d elements=%d elements_ms=%.3f",
-                    wordRanges.count, reported, elems.count, elems.count, elementsMs
+                    wordRanges.count, reported, rt.stats.layoutNodes, elems.count, elementsMs
                 ))
-                let withNodes = FrameSample(
-                    cpuMs: sample.cpuMs,
-                    viewMs: sample.viewMs,
-                    commitMs: sample.commitMs,
-                    layoutMs: sample.layoutMs,
-                    textMs: sample.textMs,
-                    paintMs: sample.paintMs,
-                    applyMs: sample.applyMs,
-                    shaped: sample.shaped,
-                    rebroken: sample.rebroken,
-                    nodes: Double(elems.count),
-                    glyphs: sample.glyphs
-                )
-                emitMetrics(sizeKB: kb, caseName: "marks", samples: [withNodes], into: &lines)
             }
 
             if shouldRun("open") {
@@ -382,6 +390,7 @@ public enum RuneKitMarkdownResizeApp {
                         viewport: Vec2(width, height),
                         pixelScale: 2.0,
                         systemDark: true,
+                        textSystem: warmTextSystem(),
                         view: view
                     )
                     openSamples.append(sampleFrame(rt: rt, at: 0.0))
@@ -393,20 +402,17 @@ public enum RuneKitMarkdownResizeApp {
                 let (rt, baseNow) = settledRuntime(src: src, style: style, viewportWidth: width, useMemo: useMemo)
                 var now = baseNow
                 var resizeSamples: [FrameSample] = []
-                let safeStep = max(1.0, step)
-                var w: Float = width - safeStep
-                while w >= 600.0 {
-                    now += 1.0 / 120.0
-                    rt.setViewport(Vec2(w, height))
-                    resizeSamples.append(sampleFrame(rt: rt, at: now))
-                    w -= safeStep
-                }
-                w = 600.0 + safeStep
-                while w <= width {
-                    now += 1.0 / 120.0
-                    rt.setViewport(Vec2(w, height))
-                    resizeSamples.append(sampleFrame(rt: rt, at: now))
-                    w += safeStep
+                let safeStep = step.isFinite ? max(1, step) : 1
+                let steps = Int(((width - 600) / safeStep).rounded())
+                for shrinking in [true, false] {
+                    for index in 0..<steps {
+                        let delta = Float(index + 1) * safeStep
+                        let w = shrinking ? width - delta : 600 + delta
+                        now += 1.0 / 120.0
+                        resizeSamples.append(sampleFrame(rt: rt, at: now) {
+                            rt.setViewport(Vec2(w, height))
+                        })
+                    }
                 }
                 emitMetrics(sizeKB: kb, caseName: "resize", samples: resizeSamples, into: &lines)
             }
@@ -420,11 +426,9 @@ public enum RuneKitMarkdownResizeApp {
                     for i in 0..<40 {
                         now += 1.0 / 120.0
                         let (sans, mono) = (i % 2 == 0) ? ("Helvetica Neue", "Menlo") : ("Inter", "Inter")
-                        _ = rt.textSystem.setFamilies(sans: sans, mono: mono)
-                        rt.update(at: now) { st, _ in
-                            st.fontTag = "\(sans)/\(mono)"
-                        }
-                        fontSamples.append(sampleFrame(rt: rt, at: now))
+                        fontSamples.append(sampleFrame(rt: rt, at: now) {
+                            rt.setFontFamilies(sans, mono)
+                        })
                     }
                 }
                 emitMetrics(sizeKB: kb, caseName: "fonts", samples: fontSamples, into: &lines)
@@ -436,8 +440,9 @@ public enum RuneKitMarkdownResizeApp {
                 var scrollSamples: [FrameSample] = []
                 for _ in 0..<120 {
                     now += 1.0 / 120.0
-                    rt.wheel(WheelEvent(dx: 0, dy: -120.0), at: Vec2(380, 450), now: now)
-                    scrollSamples.append(sampleFrame(rt: rt, at: now))
+                    scrollSamples.append(sampleFrame(rt: rt, at: now) {
+                        rt.wheel(WheelEvent(dx: 0, dy: -120.0), at: Vec2(380, 450), now: now)
+                    })
                 }
                 emitMetrics(sizeKB: kb, caseName: "scroll", samples: scrollSamples, into: &lines)
             }
@@ -577,11 +582,8 @@ public enum RuneKitMarkdownResizeApp {
                 let original = FontFamiliesRegistry.currentFamilies()
                 withFontFamilies(sans: original.sans, mono: original.mono) {
                     now += 1.0 / 120.0
-                    _ = rt.textSystem.setFamilies(sans: "Helvetica Neue", mono: "Menlo")
-                    rt.update(at: now) { st, _ in
-                        st.fontTag = "Helvetica Neue/Menlo"
-                    }
                     let c0 = threadCpuMs()
+                    rt.setFontFamilies("Helvetica Neue", "Menlo")
                     let sc = rt.frame(at: now)
                     let fontsCpu = max(0, threadCpuMs() - c0)
                     rows.append(MetricRow(
@@ -643,9 +645,6 @@ public enum RuneKitMarkdownResizeApp {
 
     public static func main() {
         let cli = parseArgs(Array(CommandLine.arguments.dropFirst()))
-        FileHandle.standardError.write(Data(
-            "markdown_resize note: TextSystem.shaped/rebroken, Runtime.layoutNodes, Runtime.setFontFamilies (layout cache invalidation), and ElementRole.mark are not exposed by Rune; reporting 0 for shaped/rebroken/marks-reported and elements().count for nodes.\n".utf8
-        ))
         let lines = runParity(sizes: cli.sizes, step: cli.step, only: cli.only, useMemo: cli.memo)
         print(lines.joined(separator: "\n"))
     }

@@ -1,16 +1,8 @@
-// Pure model of the Windows swap-chain frame slot (`window/win32/slot.rs`, upstream b2b3ced72).
-//
-// A window's flip-model swap chain holds at most one frame the compositor hasn't shown, and its
-// frame-latency waitable object is signalled when it can take another. A surface that wants a frame
-// while the swap chain is full registers a thread-pool wait instead of blocking. The wait lasts
-// `waitMilliseconds` before waking the loop to re-check GPU and swap-chain liveness; a timeout alone
-// never grants a draw (a saturated GPU can keep a healthy swap chain full for seconds), so the slot
-// stays `owed` and only an exponentially backed-off probe draw is allowed when no signal arrives.
-//
-// The native implementation lives in `CRuneWin32/PresentQueue.cpp` (`RunePresentQueue::take` /
-// `RunePresentQueue::awakened`); this value type keeps the same transitions testable on every OS.
+// crates/rune/src/window/win32/slot.rs and slot/tp_wait.rs
+// Keep the permit accounting of CRuneWin32/FrameSlot.hpp testable on every host.
+// Multiple frames may be in flight. A quiet draw skip retains its existing claim,
+// and a direct presentation repays only the release it consumed.
 
-/// Swap-chain slot state for one window surface (`win32::slot::Slot`, b2b3ced72).
 public struct Win32FrameSlot: Sendable, Equatable {
     /// How long one registered thread-pool wait lasts before waking the loop to re-check GPU and
     /// swap-chain liveness (`slot::WAIT_MS`).
@@ -20,6 +12,12 @@ public struct Win32FrameSlot: Sendable, Equatable {
     public static let initialProbeTimeouts: UInt32 = 50
     /// Upper bound on extra non-blocking polls used to drain surplus semaphore counts (`slot::MAX_DRAIN`).
     public static let maxDrain = 64
+
+    /// A nil deadline is INFINITE. Relative FILETIME units count backwards
+    /// in 100 ns intervals, and zero requests an immediate timeout.
+    public static func relativeFiletime(_ ms: UInt32) -> Int64? {
+        ms == .max ? nil : -Int64(ms) * 10_000
+    }
 
     /// Consecutive timeouts required before granting the next unconfirmed fallback draw: starts at
     /// `initialProbeTimeouts` and doubles after each probe that still gets no signal, saturating at
@@ -35,6 +33,11 @@ public struct Win32FrameSlot: Sendable, Equatable {
     public enum State: Sendable, Equatable {
         /// No frame of ours is queued.
         case free
+        /// A signalled semaphore count has already been consumed. The next
+        /// draw takes the reservation without polling the object again.
+        case ready
+        /// The current draw owns a permit until presentation or surface replacement.
+        case claimed
         /// A single fallback probe draw was granted after `probes` consecutive timeout budgets
         /// expired with no semaphore signal.
         case probing(probes: UInt32)
@@ -62,6 +65,18 @@ public struct Win32FrameSlot: Sendable, Equatable {
         case timedOut = 2
         /// Consecutive timeouts reached `timeoutBudget(probes:)`: allow one fallback probe draw.
         case probe = 3
+        case failed = 4
+        case debtPaid = 5
+        case recreateSurface = 6
+
+        public var shouldRedraw: Bool { self != .stale }
+        public var shouldDrainInput: Bool { self == .timedOut }
+        public var isCompositorSignal: Bool { self == .ready || self == .debtPaid }
+        public var preservesQuietTimer: Bool { isCompositorSignal || self == .stale }
+
+        public func applyQuietTimer(_ frame: inout WindowTimerFrame) {
+            if !preservesQuietTimer { frame.noLongerQuiet() }
+        }
     }
 
     /// What the registered wait's callback recorded (`slot::WAIT_PENDING` / `WAIT_SIGNALLED` /
@@ -70,6 +85,7 @@ public struct Win32FrameSlot: Sendable, Equatable {
         case pending = 0
         case signalled = 1
         case timedOut = 2
+        case failed = 3
     }
 
     /// A zero-timeout poll of the swap chain's waitable object (`WaitForSingleObject(object, 0)`).
@@ -83,9 +99,19 @@ public struct Win32FrameSlot: Sendable, Equatable {
     }
 
     public private(set) var state: State
+    public private(set) var activeTicket: UInt64?
+    private var nextTicket: UInt64 = 1
+    static let maxTicket: UInt64 = (1 << 62) - 1
 
     public init(state: State = .free) {
         self.state = state
+        if case .waiting = state { activeTicket = allocateTicket() }
+    }
+
+    private mutating func allocateTicket() -> UInt64 {
+        let ticket = nextTicket
+        nextTicket = ticket == Self.maxTicket ? 1 : ticket + 1
+        return ticket
     }
 
     /// Whether a thread-pool wait is currently registered for swap-chain room (`Slot::waiting`).
@@ -94,87 +120,238 @@ public struct Win32FrameSlot: Sendable, Equatable {
         return false
     }
 
-    /// The frame about to draw takes the swap chain's room, or waits for it (`Slot::take_with_timeout`).
-    ///
-    /// - Parameters:
-    ///   - waitable: the swap chain's waitable object as polled now, or `nil` when the surface has
-    ///     none (lost or replaced swap chain). Only consulted while `owed`.
-    ///   - register: registers the thread-pool wait; `false` when registration failed.
+    /// Number of completed releases still owed for direct or timeout-probe presents.
+    public private(set) var surplus: UInt32 = 0
+    public private(set) var afterDebtPaid = false
+    public private(set) var boundObject: UInt64?
+    public private(set) var lastWaitUs: UInt64?
+    private var started: Double?
+
+    public mutating func takeLastWaitUs() -> UInt64? {
+        defer { lastWaitUs = nil }
+        return lastWaitUs
+    }
+
+    /// A simple poll represents a single release. The object overload also
+    /// models multiple immediately available releases and handle replacement.
     public mutating func take(waitable: Poll?, register: () -> Bool) -> Take {
+        takePersistent(waitable: waitable) { _ in register() }
+    }
+
+    public mutating func takePersistent(waitable: Poll?, register: (UInt64) -> Bool) -> Take {
+        onePoll(waitable, preserveReady: false, register: register)
+    }
+
+    public mutating func armAfterPresent(waitable: Poll?, register: (UInt64) -> Bool) -> Take {
+        onePoll(waitable, preserveReady: true, register: register)
+    }
+
+    private mutating func onePoll(_ waitable: Poll?, preserveReady: Bool, register: (UInt64) -> Bool) -> Take {
+        var next = waitable
+        return take(object: waitable == nil ? nil : 1, preserveReady: preserveReady, at: 0,
+                    poll: { defer { next = nil }; return next ?? .timeout }, register: register)
+    }
+
+    private static func increment(_ value: UInt32) -> UInt32 { value == .max ? value : value + 1 }
+
+    /// Identity refers to the kernel object, independent of the process handle value.
+    public mutating func take(object: UInt64?, preserveReady: Bool = false, at now: Double,
+                              poll: () -> Poll, register: (UInt64) -> Bool) -> Take {
+        guard let object else { reset(); return .draw }
+        if let boundObject, boundObject != object {
+            let previous = state
+            reset()
+            if case .owed = previous, !preserveReady { state = .owed(timeouts: 0, probes: 0) }
+        }
         switch state {
-        case .free, .probing:
+        case .free:
+            guard !preserveReady else { return .draw }
+            lastWaitUs = nil
+            if poll() == .signalled {
+                boundObject = object
+                state = .claimed
+            } else {
+                boundObject = nil
+            }
+            return .draw
+        case .claimed, .probing:
+            return .draw
+        case .ready:
+            if !preserveReady { state = .claimed }
             return .draw
         case .waiting:
-            // An in-place `ResizeBuffers` keeps the same kernel semaphore, so a registered wait still
-            // wakes; only a lost waitable starts afresh.
-            guard waitable != nil else {
-                state = .free
-                return .draw
-            }
             return .later
-        case .owed(let timeouts, let probes):
-            guard let poll = waitable else {
-                state = .free
-                return .draw
-            }
-            switch poll {
-            case .signalled:
-                // Native code drains surplus counts (bounded by `maxDrain`) before drawing.
-                state = .free
-                return .draw
-            case .timeout:
-                guard register() else {
-                    // No thread-pool wait: draw, and let `acquire` find what it finds.
-                    state = .free
+        case let .owed(timeouts, probes):
+            boundObject = object
+            let before = surplus
+            guard repay(poll) else { return .draw }
+            if surplus == 0 {
+                switch poll() {
+                case .signalled:
+                    grant(at: now, preserveReady: preserveReady)
+                    return .draw
+                case .timeout:
+                    if before > 0 { afterDebtPaid = true }
+                case .failed:
+                    reset()
                     return .draw
                 }
-                state = .waiting(timeouts: timeouts, probes: probes)
-                return .later
-            case .failed:
-                state = .free
-                return .draw
             }
+            if started == nil { started = now }
+            let ticket = allocateTicket()
+            guard register(ticket) else { reset(); return .draw }
+            activeTicket = ticket
+            state = before == surplus ? .waiting(timeouts: timeouts, probes: probes)
+                                      : .waiting(timeouts: 0, probes: 0)
+            return .later
         }
     }
 
-    /// The registered wait came back with `outcome` (`Slot::came_back`). Signalled frees the slot;
-    /// a timeout keeps it owed (granting at most exponentially backed-off probe draws); a wake for
-    /// a wait that is still pending, or when nothing waits, is stale and changes nothing.
+    /// Never drain more releases than the number of unpaid presents.
+    private mutating func repay(_ poll: () -> Poll) -> Bool {
+        for _ in 0..<min(Self.maxDrain, Int(clamping: surplus)) {
+            switch poll() {
+            case .signalled: surplus -= 1
+            case .timeout: return true
+            case .failed: reset(); return false
+            }
+        }
+        return true
+    }
+
+    private mutating func recordWait(at now: Double) {
+        guard let started else { lastWaitUs = nil; return }
+        let us = max(0, (now - started) * 1_000_000)
+        lastWaitUs = us >= Double(UInt64.max) ? .max : UInt64(us)
+    }
+
+    private mutating func grant(at now: Double, preserveReady: Bool) {
+        recordWait(at: now)
+        started = nil
+        state = preserveReady ? .ready : .claimed
+        afterDebtPaid = false
+    }
+
     public mutating func cameBack(_ outcome: WaitOutcome) -> CameBack {
-        guard case .waiting(let timeouts, let probes) = state else { return .stale }
+        guard let ticket = activeTicket else { return .stale }
+        return cameBack(ticket: ticket, outcome: outcome)
+    }
+
+    public mutating func cameBack(ticket: UInt64, outcome: WaitOutcome,
+                                  at now: Double = 0, poll: () -> Poll = { .timeout }) -> CameBack {
+        guard ticket != 0, ticket == activeTicket, outcome != .pending,
+              case .waiting(let timeouts, let probes) = state else { return .stale }
+        activeTicket = nil
         switch outcome {
-        case .pending:
-            return .stale
+        case .pending: return .stale
         case .signalled:
-            state = .free
+            if surplus > 0 {
+                surplus -= 1
+                guard repay(poll) else { return .failed }
+                if surplus == 0 {
+                    switch poll() {
+                    case .failed: reset(); return .failed
+                    case .signalled: grant(at: now, preserveReady: true); return .ready
+                    case .timeout: afterDebtPaid = true
+                    }
+                }
+                state = .owed(timeouts: 0, probes: 0)
+                return .debtPaid
+            }
+            grant(at: now, preserveReady: true)
             return .ready
         case .timedOut:
-            let next = timeouts == .max ? timeouts : timeouts + 1
-            if next >= Self.timeoutBudget(probes: probes) {
-                state = .probing(probes: probes == .max ? probes : probes + 1)
+            let next = Self.increment(timeouts)
+            if afterDebtPaid && next >= 5 {
+                recordWait(at: now)
+                afterDebtPaid = false
+                state = .owed(timeouts: 0, probes: 0)
+                return .recreateSurface
+            }
+            if !afterDebtPaid && next >= Self.timeoutBudget(probes: probes) {
+                state = .probing(probes: Self.increment(probes))
+                started = nil
                 return .probe
             }
             state = .owed(timeouts: next, probes: probes)
             return .timedOut
+        case .failed:
+            reset()
+            return .failed
         }
     }
 
-    /// A frame was presented (`Slot::presented`). Preserves the consecutive probe count when the
-    /// frame was a timeout probe; resets it after any confirmed draw.
+    /// A presentation without a handle reserves the next wait for a subsequent take.
     public mutating func presented() {
-        let probes: UInt32
-        if case .probing(let count) = state { probes = count } else { probes = 0 }
+        if state == .free { state = .owed(timeouts: 0, probes: 0); return }
+        presented(object: nil)
+    }
+
+    /// Reconcile a direct present with a release already consumed by an outstanding
+    /// callback. A later notification carrying its old ticket has no effect.
+    public mutating func presented(object: UInt64?, alreadySignalled: Bool = false,
+                                   poll: () -> Poll = { .timeout }) {
+        if let object {
+            if let boundObject, object != boundObject { reset() }
+            boundObject = object
+        }
+        var probes: UInt32 = 0
+        switch state {
+        case .ready, .claimed:
+            surplus = 0
+        case .probing(let previous):
+            probes = previous
+            surplus = Self.increment(surplus)
+        case .free where object == nil:
+            return
+        case .waiting where alreadySignalled:
+            break
+        case .owed, .free, .waiting:
+            if object != nil {
+                switch poll() {
+                case .signalled: break
+                case .timeout: surplus = Self.increment(surplus)
+                case .failed: reset(); return
+                }
+            }
+        }
+        activeTicket = nil
+        started = nil
+        afterDebtPaid = false
         state = .owed(timeouts: 0, probes: probes)
     }
 
-    /// The swap chain was configured in place (`Slot::reconfigured`): success keeps any owed or
-    /// waiting state; failure drops the swap chain and clears it.
     public mutating func reconfigured(ok: Bool) {
         if !ok { reset() }
     }
 
-    /// The swap chain was replaced or dropped, or the GPU was lost (`Slot::reset`).
     public mutating func reset() {
+        activeTicket = nil
+        _ = allocateTicket()
         state = .free
+        afterDebtPaid = false
+        surplus = 0
+        boundObject = nil
+        started = nil
+        lastWaitUs = nil
+    }
+}
+
+extension Runtime {
+    /// A saturated swap chain can stall for seconds. Handle pending input
+    /// (including a key that closes a modal) with no new GPU submission.
+    /// Swift dispatches some host keys synchronously, so also commit their
+    /// pending model changes before publishing the accessibility tree.
+    @discardableResult
+    func drainWin32SlotInput(_ outcome: Win32FrameSlot.CameBack, at now: Double) -> Bool {
+        guard outcome.shouldDrainInput, hasPendingInput || frameInputCauseSinceLastFrame else { return false }
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
+        _ = takeHoldFrame()
+        hiddenTimerFrame(at: now)
+        drainHiddenInput(at: timerWake.takenPolledAt ?? currentTime)
+        // A requested hold must never park the slot's liveness retry.
+        _ = takeHoldFrame()
+        return true
     }
 }

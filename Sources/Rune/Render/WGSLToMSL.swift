@@ -6,7 +6,7 @@ import Foundation
 /// WGSL (appended after `elementShaderPreludeWGSL` upstream) is translated to MSL that runs
 /// against `elementShaderPreludeMSL`. It covers the fragment-shader subset element effects use:
 ///
-/// - module scope: `fn`, `struct`, `const`, `alias`, attributes, `enable`/`requires`/`diagnostic`
+/// - module scope: `fn`, `struct`, `const`, scalar `override`, `alias`, attributes, `enable`/`requires`/`diagnostic`
 ///   (ignored); functions may be declared in any order (prototypes are emitted first)
 /// - statements: `let`/`var`/`const`, assignment and compound assignment, `++`/`--`, `if`/`else`,
 ///   `for`, `while`, `loop` (without `continuing`), `break`, `continue`, `return`, `discard`,
@@ -16,7 +16,7 @@ import Foundation
 ///   `textureSampleBias`, `textureSampleGrad`, `textureLoad`, `textureDimensions`,
 ///   `textureNumLevels`, `bitcast`, and renamed math (`inverseSqrt`, `dpdx`, `round`, …)
 ///
-/// Unsupported constructs (pointers, `switch`, `continuing`, `break if`, `override`, module-scope
+/// Unsupported constructs (pointers, `switch`, `continuing`, `break if`, module-scope
 /// `var`, storage textures/buffers) throw `ElementShaderSourceError`; the element then draws
 /// unshaded, matching an upstream WGSL validation failure.
 public enum WGSLToMSL {
@@ -28,8 +28,70 @@ public enum WGSLToMSL {
     }
 
     public static func translate(_ wgsl: String, entryPoint: String) throws -> Output {
-        var t = Translator(tokens: try tokenize(wgsl))
+        try translate(wgsl, entryPoint: entryPoint, features: nil)
+    }
+
+    /// Check feature-dependent types against a concrete adapter. Standalone
+    /// source translation can omit a device while a pipeline cannot.
+    public static func translate(
+        _ wgsl: String, entryPoint: String, features: GpuRequiredFeatures?
+    ) throws -> Output {
+        try translate(wgsl, entryPoint: entryPoint, features: features, constants: [:])
+    }
+
+    public static func translate(
+        _ wgsl: String, entryPoint: String, features: GpuRequiredFeatures? = nil, constants: [String: Double]
+    ) throws -> Output {
+        let source = try resolvingOverrides(wgsl, constants: constants)
+        var t = Translator(tokens: try tokenize(source))
+        if let features { try validateFeatures(t.tokens, features: features) }
         return try t.run(entryPoint: entryPoint)
+    }
+
+    public static func validateFeatures(_ wgsl: String, features: GpuRequiredFeatures) throws {
+        try validateFeatures(tokenize(wgsl), features: features)
+    }
+
+    private static func validateFeatures(_ tokens: [Token], features: GpuRequiredFeatures) throws {
+        var inEnable = false
+        var enabled = false
+        for token in tokens {
+            if token.text == "enable" { inEnable = true }
+            if token.text == ";" { inEnable = false }
+            if inEnable && token.text == "f16" { enabled = true }
+            let usesHalf = token.text == "f16" || (token.kind == .number && token.text.hasSuffix("h"))
+                || (token.kind == .ident && token.text.hasSuffix("h")
+                    && Translator.vectorShape(token.text)?.scalar == "half")
+            if usesHalf {
+                guard features.contains(.shaderF16) else {
+                    throw ElementShaderSourceError("WGSL: f16 requires SHADER_F16 on this Metal device")
+                }
+                guard enabled else {
+                    throw ElementShaderSourceError("WGSL: f16 requires an enable f16 directive")
+                }
+            }
+        }
+    }
+
+    /// Translate helper functions whose inputs come from a separate
+    /// Metal wrapper, so no user function needs fragment attributes.
+    internal static func translateLibrary(_ wgsl: String, requiring function: String) throws -> String {
+        try translateLibrary(wgsl, requiring: function, features: nil)
+    }
+
+    internal static func translateLibrary(
+        _ wgsl: String, requiring function: String, features: GpuRequiredFeatures?
+    ) throws -> String {
+        var t = Translator(tokens: try tokenize(resolvingOverrides(wgsl)))
+        if let features { try validateFeatures(t.tokens, features: features) }
+        guard !t.tokens.contains(where: { $0.text == "#" }) else {
+            throw ElementShaderSourceError("WGSL: preprocessor directives are unsupported")
+        }
+        let output = try t.run(entryPoint: nil)
+        guard t.functions.contains(function) else {
+            throw ElementShaderSourceError("WGSL: required function '\(function)' not found")
+        }
+        return output.source
     }
 
     /// Escapes WGSL identifiers that collide with C++ / MSL reserved words.
@@ -61,7 +123,7 @@ public enum WGSLToMSL {
         var text: String
     }
 
-    static func tokenize(_ src: String) throws -> [Token] {
+    static func tokenize(_ src: String, onToken: ((Int) -> Void)? = nil) throws -> [Token] {
         let s = Array(src.unicodeScalars)
         var out: [Token] = []
         var i = 0
@@ -88,6 +150,7 @@ public enum WGSLToMSL {
                 }
                 continue
             }
+            onToken?(i)
             if isIdentStart(c) {
                 var j = i
                 while j < s.count && isIdent(s[j]) { j += 1 }
@@ -147,12 +210,17 @@ public enum WGSLToMSL {
         var tokens: [Token]
         var pos = 0
         var functions: Set<String> = []
-        var structs: Set<String> = ["RuneShaderIn", "RuneShaderUniforms"]
+        var structs: Set<String> = ["RuneShaderIn", "RuneShaderUniforms", "RuneShaderTex"]
         var aliases: Set<String> = []
 
         static let preludeHelpers: Set<String> = [
             "rune_src_uv", "rune_sample", "rune_linear_to_srgb", "rune_srgb_to_linear", "rune_to_srgb",
             "rune_from_srgb", "rune_sample_srgb", "rune_param",
+            "rune_p3_to_srgb_linear", "rune_tex_source", "rune_tex_convert", "rune_tex_sample", "rune_tex_size",
+            "rune_tex0", "rune_tex0_srgb", "rune_tex0_size",
+            "rune_tex1", "rune_tex1_srgb", "rune_tex1_size",
+            "rune_tex2", "rune_tex2_srgb", "rune_tex2_size",
+            "rune_tex3", "rune_tex3_srgb", "rune_tex3_size",
         ]
         static let renames: [String: String] = [
             "inverseSqrt": "rsqrt", "dpdx": "dfdx", "dpdy": "dfdy", "dpdxCoarse": "dfdx", "dpdxFine": "dfdx",
@@ -337,7 +405,7 @@ public enum WGSLToMSL {
 
         // MARK: Module
 
-        mutating func run(entryPoint: String) throws -> Output {
+        mutating func run(entryPoint: String?) throws -> Output {
             // Pre-pass: names declared anywhere in the module.
             for i in 0..<max(0, tokens.count - 1) where tokens[i].kind == .ident && tokens[i + 1].kind == .ident {
                 switch tokens[i].text {
@@ -383,11 +451,11 @@ public enum WGSLToMSL {
                     throw ElementShaderSourceError("WGSL: unexpected '\(t.text)' at module scope")
                 }
             }
-            guard let entryArgs else {
+            if let entryPoint, entryArgs == nil {
                 throw ElementShaderSourceError("WGSL: entry point '\(entryPoint)' not found")
             }
             let source = (structDecls + constDecls + prototypes + bodies).joined(separator: "\n\n") + "\n"
-            return Output(source: source, entryArguments: entryArgs)
+            return Output(source: source, entryArguments: entryArgs ?? [])
         }
 
         mutating func structDecl() throws -> String {
@@ -433,7 +501,7 @@ public enum WGSLToMSL {
             return zeroInit ? "\(type) \(name) = {};" : "\(q)\(type) \(name);"
         }
 
-        mutating func function(entryPoint: String) throws -> (signature: String, body: String, entryArguments: [String]?) {
+        mutating func function(entryPoint: String?) throws -> (signature: String, body: String, entryArguments: [String]?) {
             try expect("fn")
             let wgslName = try expectIdent()
             let name = mangle(wgslName)
@@ -681,7 +749,8 @@ public enum WGSLToMSL {
                     let callNext = i + 1 < end && tokens[i + 1].text == "("
                     switch name {
                     case "u_rune": append("(*rune_env.u)"); i += 1; continue
-                    case "t_src": append("rune_env.t_src"); i += 1; continue
+                    case "t_src", "t_tex0", "t_tex1", "t_tex2", "t_tex3":
+                        append("rune_env." + name); i += 1; continue
                     case "s_src": append("rune_env.s_src"); i += 1; continue
                     case "bitcast" where i + 1 < end && tokens[i + 1].text == "<":
                         pos = i + 2

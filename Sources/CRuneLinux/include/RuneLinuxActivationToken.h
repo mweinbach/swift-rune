@@ -7,9 +7,15 @@ typedef struct RuneLinuxActivationToken RuneLinuxActivationToken;
 
 /* 1 when the SDL window `window_id` is a Wayland surface, else 0. */
 int rune_linux_activation_token_supported(uint32_t window_id);
-/* Commits a token request (optional app_id; no input serial) on a private queue and flushes
-   without a roundtrip for the token. NULL when not Wayland, the compositor lacks
-   xdg_activation_v1, or the flush hit a fatal connection error. */
+/* Read the latest button or key transition or touch-down on this display. */
+int rune_linux_activation_input(uint32_t window_id, uint32_t *seat, uint32_t *serial, uint32_t *surface);
+/* Focus requires the same live seat and serial. Use the source window here. */
+RuneLinuxActivationToken *rune_linux_activation_begin(uint32_t window_id, uint32_t seat, uint32_t serial,
+                                                       const char *app_id);
+/* Send to the target surface. 1 sent, 0 still binding, -1 unavailable or failed. */
+int rune_linux_activation_send(uint32_t window_id, const char *token);
+/* External links may request without input. A live serial uses its source
+   surface when available. No registry or token roundtrip blocks SDL. */
 RuneLinuxActivationToken *rune_linux_activation_token_request(uint32_t window_id, const char *app_id);
 /* Dispatches already-read events without blocking. Returns 1 once `done` arrived (the token is
    stored in *token and released with rune_linux_activation_token_free_string), 0 while pending,

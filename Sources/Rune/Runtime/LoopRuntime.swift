@@ -7,6 +7,16 @@ struct LoopSampleResult {
     var scale: Float = 1.0
     var rotation: Float = 0.0
     var offset: Vec2 = .zero
+    var conicAngle: Float = 0
+    var dashPhase: Float = 0
+}
+
+extension LoopTrack {
+    /// An essential track can run under reduced motion. A held one may
+    /// still need a frame while its cooling envelope lands.
+    func runs(at now: Double, reducedMotion: Bool) -> Bool {
+        held(reducedMotion) ? !heldStill(at: now, reducedMotion: reducedMotion) : isActive(at: now)
+    }
 }
 
 /// Tracks active `LoopSpec` / `Cycle` / `MotionSequence` presentation tracks for mounted nodes.
@@ -23,7 +33,6 @@ struct LoopRuntime {
         reducedMotion: Bool,
         cut: Bool
     ) {
-        _ = reducedMotion
         entries = entries.filter { sceneContains($0.key) }
         timesEntries = timesEntries.filter { sceneContains($0.key) }
         tracks = tracks.filter { sceneContains($0.key) }
@@ -32,48 +41,43 @@ struct LoopRuntime {
             seen.insert(id)
             let nodeStart = startFor(id)
             let limit = times[id]
-            if let existingSpec = entries[id], var existingTrack = tracks[id], timesEntries[id] == limit {
-                if existingSpec != spec {
-                    existingTrack.retime(spec: spec, at: nodeStart)
-                    entries[id] = spec
-                }
-                existingTrack.setEnabled(true, at: nodeStart)
-                if cut {
-                    existingTrack.finish()
-                }
-                tracks[id] = existingTrack
-                continue
-            }
             var track: LoopTrack
-            if let limit {
+            if let existing = tracks[id] {
+                track = existing
+                // Only slides, conic sweeps and dashes use the repeat count.
+                // Retiming an unrelated loop preserves its phase.
+                track.retimeWithTimes(spec: spec, times: limit, at: nodeStart)
+                track.setEnabled(true, at: nodeStart, snap: cut || track.held(reducedMotion))
+            } else if let limit {
                 track = LoopTrack.withTimes(spec, times: limit, now: nodeStart)
             } else {
                 track = LoopTrack(spec: spec, now: nodeStart)
             }
-            if cut {
-                track.finish()
-            }
+            if cut || track.held(reducedMotion) { track.finish() }
             entries[id] = spec
-            if let limit {
-                timesEntries[id] = limit
-            } else {
-                timesEntries.removeValue(forKey: id)
-            }
+            timesEntries[id] = track.times
             tracks[id] = track
         }
         for id in Array(tracks.keys) where !seen.contains(id) {
             if sceneContains(id) {
                 let nodeStart = startFor(id)
-                tracks[id]?.setEnabled(false, at: nodeStart)
-                if cut {
-                    tracks[id]?.finish()
-                }
+                let snap = cut || held(id, reducedMotion: reducedMotion)
+                tracks[id]?.setEnabled(false, at: nodeStart, snap: snap)
+                if cut { tracks[id]?.finish() }
             } else {
                 tracks.removeValue(forKey: id)
                 entries.removeValue(forKey: id)
                 timesEntries.removeValue(forKey: id)
             }
         }
+    }
+
+    func held(_ id: NodeId, reducedMotion: Bool) -> Bool {
+        reducedMotion && tracks[id]?.spec.essential != true
+    }
+
+    func runs(_ id: NodeId, at now: Double, reducedMotion: Bool) -> Bool {
+        tracks[id]?.runs(at: now, reducedMotion: reducedMotion) == true
     }
 
     mutating func settleAll(at now: Double) {
@@ -90,6 +94,10 @@ struct LoopRuntime {
         switch spec.kind {
         case .rotation, .rotationPaced:
             res.rotation = val
+        case .conicAngle, .conicAnglePaced:
+            res.conicAngle = val
+        case .dashPhase, .dashPhasePaced:
+            res.dashPhase = val
         case .opacity, .opacityCycle:
             res.opacity = val
         case .sequence:
@@ -100,7 +108,7 @@ struct LoopRuntime {
         case .shadow:
             // Shadow keyframes drive the first box shadow (`shadowPose`), not the node pose.
             break
-        case .slide, .slideEased:
+        case .slide, .slideEased, .slidePaced:
             if let frac = track.offset(at: now, reduced: reducedMotion) {
                 res.offset = Vec2(frac.x * nodeSize.x, frac.y * nodeSize.y)
             }
@@ -109,14 +117,11 @@ struct LoopRuntime {
     }
 
     func hasActiveLoops(nodeTime: (NodeId) -> Double, wall: Double, reducedMotion: Bool) -> Bool {
-        if reducedMotion {
-            return false
-        }
         for (id, track) in tracks {
             if case .opacityCycle = entries[id]?.kind {
                 continue
             }
-            if track.isActive(at: nodeTime(id)) {
+            if track.runs(at: nodeTime(id), reducedMotion: reducedMotion) {
                 return true
             }
         }
@@ -125,11 +130,11 @@ struct LoopRuntime {
     }
 
     func isSlideActive(id: NodeId, nodeTime: Double, reducedMotion: Bool) -> Bool {
-        guard !reducedMotion, let spec = entries[id], let track = tracks[id] else { return false }
+        guard let spec = entries[id], let track = tracks[id] else { return false }
         switch spec.kind {
-        case .slide, .slideEased:
-            return track.isActive(at: nodeTime)
-        case .opacity, .opacityCycle, .rotation, .rotationPaced, .sequence, .scale, .scalePaced, .shadow:
+        case .slide, .slideEased, .slidePaced:
+            return track.runs(at: nodeTime, reducedMotion: reducedMotion)
+        default:
             return false
         }
     }
@@ -137,7 +142,7 @@ struct LoopRuntime {
     func nextFrameInterval(reducedMotion: Bool) -> Double? {
         var best: Double? = nil
         for (id, track) in tracks {
-            if reducedMotion { continue }
+            if track.held(reducedMotion) { continue }
             if let interval = track.frameInterval() {
                 best = best.map { min($0, interval) } ?? interval
             } else if case .sequence = entries[id]?.kind {

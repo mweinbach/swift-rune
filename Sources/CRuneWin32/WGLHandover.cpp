@@ -1,18 +1,20 @@
 #ifdef _WIN32
 #include "WGLHandover.h"
+#include "DCompHandover.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include <wrl/client.h>
 #include <memory>
+#include "SystemLibrary.hpp"
 #include <new>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 struct CoverAPI {
-    HMODULE d3d = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    HMODULE dcomp = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE d3d = RuneSystemLibrary::load(L"d3d11.dll");
+    HMODULE dcomp = RuneSystemLibrary::load(L"dcomp.dll");
     decltype(&D3D11CreateDevice) createD3D = d3d ?
         reinterpret_cast<decltype(createD3D)>(GetProcAddress(d3d, "D3D11CreateDevice")) : nullptr;
     decltype(&DCompositionCreateDevice) createComposition = dcomp ?
@@ -50,18 +52,7 @@ struct RuneWGLCover {
     bool topmost = false;
 
     ~RuneWGLCover() {
-        // Best-effort DirectComposition teardown in order: clear content, remove child visuals,
-        // detach root from target, and commit to DWM (#2957).
-        if (visual) {
-            (void)visual->SetContent(nullptr);
-            (void)visual->RemoveAllVisuals();
-        }
-        if (target) {
-            (void)target->SetRoot(nullptr);
-        }
-        if (device) {
-            (void)device->Commit();
-        }
+        RuneDComp::teardown(visual.Get(), visual.Get(), target.Get(), device.Get());
     }
 };
 
@@ -91,7 +82,7 @@ RuneWGLCover *rune_wgl_cover_topmost(HWND child, const void *bgra, int width, in
         FAILED(upload(cover->snapshot.Get(), context.Get(), bgra, width, height, stride_bytes)) ||
         FAILED(cover->visual->SetContent(cover->snapshot.Get())) ||
         FAILED(cover->target->SetRoot(cover->visual.Get())) ||
-        FAILED(cover->device->Commit()) || FAILED(cover->device->WaitForCommitCompletion())) return nullptr;
+        FAILED(RuneDComp::commitAndWait(cover->device.Get()))) return nullptr;
     return cover.release();
 }
 
@@ -101,7 +92,7 @@ RuneWGLCover *rune_wgl_cover(HWND child, const void *bgra, int width, int height
 
 int rune_wgl_uncover(RuneWGLCover *cover) {
     return cover && SUCCEEDED(cover->target->SetRoot(nullptr)) &&
-           SUCCEEDED(cover->device->Commit()) && SUCCEEDED(cover->device->WaitForCommitCompletion());
+           SUCCEEDED(RuneDComp::commitAndWait(cover->device.Get()));
 }
 
 void rune_wgl_cover_free(RuneWGLCover *cover) { delete cover; }

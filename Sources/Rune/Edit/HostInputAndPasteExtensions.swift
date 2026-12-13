@@ -15,7 +15,7 @@ extension PointerButton {
         case 2: return .middle
         case 3: return .back
         case 4: return .forward
-        default: return .middle
+        default: return UInt16(exactly: buttonNumber).map(Self.other) ?? .middle
         }
     }
 }
@@ -43,7 +43,7 @@ extension Runtime {
     ) -> [Range<Int>]? {
         guard let fp = focusedPath,
               let idx = flatNodes.firstIndex(where: { $0.path == fp }),
-              let editLens = flatNodes[idx].el.handlers.editLens else {
+              let editLens = flatNodes[idx].el.handlers.activeEditLens(in: state) else {
             return nil
         }
         if hasSecureFocus {

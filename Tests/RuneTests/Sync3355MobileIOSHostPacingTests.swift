@@ -23,10 +23,14 @@ private func timer(_ effects: [Effect]) -> (AttemptToken, Duration)? {
     return (attempt, delay)
 }
 
-/// `expect_timer_then_tick`: exactly `[ScheduleTimer, DeliverTick]`, or `nil`.
+/// After a missed native deadline the trip report precedes the first tick.
 private func timerThenTick(_ effects: [Effect]) -> (AttemptToken, Duration)? {
-    guard effects.count == 2, case let .scheduleTimer(attempt, delay) = effects[0],
-          effects[1] == .deliverTick else { return nil }
+    guard effects.count == 2 || effects.count == 3,
+          case let .scheduleTimer(attempt, delay) = effects[0], effects.last == .deliverTick else { return nil }
+    if effects.count == 3 {
+        guard case .watchdogTripped(let report) = effects[1], report.reason == .initialStart,
+              !report.hadNativeTick, report.tripCount == 1, report.elapsed >= report.timeout else { return nil }
+    }
     return (attempt, delay)
 }
 
@@ -85,6 +89,7 @@ private func isFallback(_ state: State) -> Bool {
         // arm the next timer before delivering the tick.
         let t1 = t(t0, watchdogTimeout)
         let fx2 = collect(&p, .timerFired(attempt: a1, now: t1))
+        #expect(fx2.count == 3)
         let (a2, d2) = try timerThenTickReq(fx2)
         #expect(a1 != a2)
         #expect(d2 == fallbackPeriod)
@@ -93,6 +98,7 @@ private func isFallback(_ state: State) -> Bool {
         // Subsequent on-time ticks chain cleanly at 60 Hz.
         let t2 = t(t1, fallbackPeriod)
         let fx3 = collect(&p, .timerFired(attempt: a2, now: t2))
+        #expect(fx3.count == 2)
         let (a3, d3) = try timerThenTickReq(fx3)
         #expect(a2 != a3)
         #expect(d3 == fallbackPeriod)

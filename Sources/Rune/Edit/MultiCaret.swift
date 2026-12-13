@@ -71,11 +71,9 @@ extension KeyEvent {
     /// Option alone types on macOS.
     public func isCommandChordOn(_ platform: KeyPlatform) -> Bool {
         guard case .text = key else { return false }
-        if platform.isMac {
-            return mods.cmd || mods.ctrl
-        } else {
-            return (mods.cmd || mods.ctrl) != mods.alt
-        }
+        let held = ChordBits.held(mods, platform: platform)
+        if platform.isMac { return held & (ChordBits.primary | ChordBits.ctrl) != 0 }
+        return (held & ChordBits.primary != 0) != (held & ChordBits.alt != 0)
     }
 
     /// The standard edit command (`c`, `x`, `v`, `a`, `z`, `y`, `b`, `i`, `u`) on `platform`:
@@ -87,6 +85,12 @@ extension KeyEvent {
             let lower = ChordTable.lowerChar(c)
             let ok = mods.primaryAlone(on: platform) && (lower == "z" || !mods.shift)
             return ok ? lower : nil
+        case .text(let text):
+            guard ChordBits.held(mods, platform: platform) & ~ChordBits.shift == ChordBits.primary,
+                  text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first,
+                  scalar != " ", scalar.properties.generalCategory != .control else { return nil }
+            let lower = ChordTable.lowerChar(Character(scalar))
+            return lower == "z" || !mods.shift ? lower : nil
         case .insert:
             return (!platform.isMac && ChordBits.held(mods, platform: platform) == ChordBits.shift) ? "v" : nil
         default:
@@ -593,12 +597,10 @@ extension TextEdit {
         _ rawEdits: [(primary: Bool, range: (Int, Int), text: String)],
         kind: EditKind,
         newLineBlock: Block? = nil,
-        soft: Bool = false
+        soft: Bool = false,
+        userInput: Bool = true
     ) {
         syncRichInvariants()
-        if kind == .other {
-            breakHistoryGroup()
-        }
         // The carets these ranges came from may predate the app replacing `text`, so clamp them
         // to its scalar boundaries again after syncing (`46dfcd834`).
         var edits = rawEdits.map { item -> (primary: Bool, range: (Int, Int), text: String) in
@@ -629,71 +631,34 @@ extension TextEdit {
             merged.append((p, r, s))
         }
 
-        if let maxCount = maxLen {
-            let limit = max(0, maxCount)
-            let utf8 = text.utf8
-            var keptScalars = 0
-            var cursorByte = 0
-            for (_, (a, b), _) in merged {
-                if a > cursorByte {
-                    let sIdx = utf8.index(utf8.startIndex, offsetBy: cursorByte)
-                    let eIdx = utf8.index(utf8.startIndex, offsetBy: a)
-                    keptScalars += text[sIdx..<eIdx].unicodeScalars.count
-                }
-                cursorByte = b
-            }
-            if cursorByte < utf8.count {
-                let sIdx = utf8.index(utf8.startIndex, offsetBy: cursorByte)
-                keptScalars += text[sIdx...].unicodeScalars.count
-            }
-            var room = max(0, limit - keptScalars)
-            var anyApplied = false
-            for idx in merged.indices {
-                let (_, (a, b), s) = merged[idx]
-                if s.isEmpty {
-                    if a < b { anyApplied = true }
-                    continue
-                }
-                var used = 0
-                var endIdx = s.startIndex
-                for cIdx in s.indices {
-                    let next = s.index(after: cIdx)
-                    let cnt = s[cIdx..<next].unicodeScalars.count
-                    if used + cnt > room { break }
-                    used += cnt
-                    endIdx = next
-                }
-                let cut = String(s[..<endIdx])
-                if cut.isEmpty {
-                    // Selection stays intact when nothing fits at this caret.
-                    let sIdx = utf8.index(utf8.startIndex, offsetBy: a)
-                    let eIdx = utf8.index(utf8.startIndex, offsetBy: b)
-                    merged[idx].text = String(text[sIdx..<eIdx])
-                } else {
-                    room -= used
-                    merged[idx].text = cut
-                    anyApplied = true
-                }
-            }
-            if !anyApplied {
-                return
-            }
+        let apply: [Bool]?
+        if let budget = activeBudget(userInput: userInput) {
+            guard let allowed = fitMulti(&merged, budget: budget) else { return }
+            apply = allowed
+        } else {
+            apply = nil
         }
-
+        if kind == .other { breakHistoryGroup() }
         let before = captureUndoBaseline()
         typingStyle = .inherited
 
-        var newPositions: [(primary: Bool, pos: Int)] = []
+        var newPositions: [(primary: Bool, anchor: Int, focus: Int)] = []
         newPositions.reserveCapacity(merged.count)
         var delta = 0
-        for (isPrimary, (a, b), s) in merged {
+        for (index, item) in merged.enumerated() {
+            let (isPrimary, (a, b), s) = item
+            if apply?[index] == false {
+                newPositions.append((isPrimary, a + delta, b + delta))
+                continue
+            }
             let sLen = s.utf8.count
             let pos = max(0, a + delta + sLen)
-            newPositions.append((isPrimary, pos))
+            newPositions.append((isPrimary, pos, pos))
             delta += sLen - (b - a)
         }
 
-        for (_, (a, b), s) in merged.reversed() {
+        for index in merged.indices.reversed() where apply?[index] != false {
+            let (_, (a, b), s) = merged[index]
             let insertedMarks = s.isEmpty ? [] : replacementMarks(for: a..<b)
             applyRichReplace(
                 range: a..<b,
@@ -707,12 +672,12 @@ extension TextEdit {
 
         secondaryCaretsStorage.removeAll(keepingCapacity: true)
         var primarySet = false
-        for (isPrimary, pos) in newPositions {
+        for (isPrimary, start, end) in newPositions {
             if isPrimary && !primarySet {
-                setSelectionRaw(anchor: pos, cursor: pos)
+                setSelectionRaw(anchor: start, cursor: end)
                 primarySet = true
             } else {
-                secondaryCaretsStorage.append(SecondaryCaret(anchor: pos, focus: pos))
+                secondaryCaretsStorage.append(SecondaryCaret(anchor: start, focus: end))
             }
         }
         caretColumn = .free
@@ -723,10 +688,10 @@ extension TextEdit {
         recordUndoChange(before: before, kind: kind)
     }
 
-    internal mutating func multiInsert(_ s: String, kind: EditKind) {
+    internal mutating func multiInsert(_ s: String, kind: EditKind, userInput: Bool = true) {
         let carets = sortedCaretRanges()
         let edits = carets.map { ($0.primary, $0.range, s) }
-        applyMultiReplace(edits, kind: kind)
+        applyMultiReplace(edits, kind: kind, userInput: userInput)
     }
 
     internal mutating func multiPaste(_ s: String) {
@@ -759,16 +724,16 @@ extension TextEdit {
         }
     }
 
-    internal mutating func multiDelete(word: Bool) {
+    internal mutating func multiDelete(word: Bool, platform: KeyPlatform = .current) {
         let kind: EditKind = word ? .deleteRun : .delete
         multiErase(kind: kind) { edit, a in
             guard a < edit.text.utf8.count else { return (a, a) }
-            let to = word ? edit.nextWord(a) : (edit.hasDisplayTransforms ? edit.displayDeleteTo(a) : edit.nextGraphemeUTF8(from: a))
+            let to = word ? edit.nextWord(a, platform: platform) : (edit.hasDisplayTransforms ? edit.displayDeleteTo(a) : edit.nextGraphemeUTF8(from: a))
             return (a, to)
         }
     }
 
-    private mutating func multiErase(kind: EditKind, collapsed: (TextEdit, Int) -> (Int, Int)) {
+    internal mutating func multiErase(kind: EditKind, collapsed: (TextEdit, Int) -> (Int, Int)) {
         syncRichInvariants()
         let carets = sortedCaretRanges()
         var edits: [(Bool, (Int, Int), String)] = []
@@ -788,13 +753,14 @@ extension TextEdit {
         layout: ShapedText?,
         textSystem: TextSystem?,
         pixelScale: Float,
-        primaryCol: CaretColumn
+        primaryCol: CaretColumn,
+        platform: KeyPlatform = .current
     ) {
         var secondary = secondaryCaretsStorage
         secondaryCaretsStorage.removeAll(keepingCapacity: true)
 
         caretColumn = primaryCol
-        _ = handleKeyInner(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale, readOnly: true)
+        _ = handleKeyInner(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale, readOnly: true, platform: platform)
         let pAnchor = anchor
         let pFocus = cursor
         let pCol = caretColumn
@@ -804,7 +770,7 @@ extension TextEdit {
             setSelectionRaw(anchor: secondary[i].anchor, cursor: secondary[i].focus)
             caretColumn = secondary[i].column
             caretAffinity = secondary[i].affinity
-            _ = handleKeyInner(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale, readOnly: true)
+            _ = handleKeyInner(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale, readOnly: true, platform: platform)
             secondary[i].anchor = anchor
             secondary[i].focus = cursor
             secondary[i].column = caretColumn

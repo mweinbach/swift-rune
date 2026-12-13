@@ -69,6 +69,22 @@ static cmsHTRANSFORM srgb_transform(const uint8_t *bytes, size_t size, gboolean 
     return transform;
 }
 
+/* Use exactly the same relative-colorimetric interpolation as the native
+ * WebP decoder when the streaming cursor reconstructs its own canvas. */
+void *rune_image_rgba_profile(const uint8_t *icc, size_t length) {
+    return srgb_transform(icc, length, TRUE);
+}
+
+int rune_image_apply_rgba_profile(void *profile, uint8_t *rgba, size_t length) {
+    if (!profile || !rgba || length % 4 || length / 4 > UINT32_MAX) return 0;
+    cmsDoTransform(profile, rgba, rgba, (cmsUInt32Number)(length / 4));
+    return 1;
+}
+
+void rune_image_release_rgba_profile(void *profile) {
+    if (profile) cmsDeleteTransform(profile);
+}
+
 static cmsHTRANSFORM pixbuf_transform(GdkPixbuf *source) {
     const char *profile = gdk_pixbuf_get_option(source, "icc-profile");
     if (!profile) return NULL;

@@ -1,4 +1,5 @@
 import Foundation
+import RunePerf
 
 #if canImport(CoreGraphics)
 import CoreGraphics
@@ -8,7 +9,10 @@ import CoreGraphics
 
 /// Cache epoch for the current font families. Ending a scoped override restores the enclosing epoch.
 public func fontEpoch() -> UInt64 {
-    FontFamiliesRegistry.currentEpoch()
+    if let lent = ThreadTextMeasurer.current.lent, FontFamiliesRegistry.threadOverride == nil {
+        return lent.currentFontEpoch
+    }
+    return FontFamiliesRegistry.currentEpoch()
 }
 
 /// Temporarily overrides the font families used by this thread, including changes made inside the closure.
@@ -42,6 +46,10 @@ public enum FontFamiliesRegistry {
         var emojiFamily: String? = nil
         var fonts: [Data] = []
         var aliases: FamilyAliases = FamilyAliases()
+        var fontSet: SharedFontSet?
+        var scripts: ScriptFallbackMap = [:]
+        var familyFeatures: FamilyFeatureMap = [:]
+        var familyFeatureStamp: UInt64 = 0
         var epoch: UInt64
         var scope: UInt64 = 0
 
@@ -56,7 +64,6 @@ public enum FontFamiliesRegistry {
         var nextEpoch: UInt64 = 1
         var nextScope: UInt64 = 1
         var settingsEpoch: UInt64 = 1
-        var runtimeFonts: [Data] = []
 
         func allocateEpoch() -> UInt64 {
             nextEpoch &+= 1
@@ -106,7 +113,14 @@ public enum FontFamiliesRegistry {
         return storage.settingsEpoch
     }
 
+    /// Advance a local epoch while preserving scoped aliases and immutable
+    /// file-set identity. No global registration or decoding is involved.
+    internal static func advance(_ state: inout State) {
+        state.epoch = storage.lock.withLock { storage.allocateEpoch() }
+    }
+
     internal static func makeState(sans: String, mono: String, emojiFamily: String? = nil, fonts: [Data] = [], aliases: FamilyAliases? = nil, scope: UInt64 = 0) -> State {
+        let fonts = fonts.compactMap { decodeIfWOFF2($0) }
         var resolvedAliases = aliases ?? FamilyAliases()
         if aliases == nil && !fonts.isEmpty {
             for blob in fonts {
@@ -181,25 +195,8 @@ public enum FontFamiliesRegistry {
     /// Registers runtime font bytes process-wide (`rune_text::add_font`, upstream #1930) and returns total registered count.
     @discardableResult
     public static func addFont(_ bytes: Data) -> Int {
-        guard !bytes.isEmpty else {
-            return storage.lock.withLock { storage.runtimeFonts.count }
-        }
-        FamilyAliasesRegistry.recordFontData(bytes)
-        let count: Int = storage.lock.withLock {
-            storage.runtimeFonts.append(bytes)
-            storage.settingsEpoch = storage.allocateEpoch()
-            storage.defaults.epoch = storage.settingsEpoch
-            return storage.runtimeFonts.count
-        }
-        if var state = threadOverride {
-            state.epoch = storage.lock.withLock { storage.allocateEpoch() }
-            threadOverride = state
-        }
-        if var state = threadFonts {
-            state.epoch = storage.lock.withLock { storage.allocateEpoch() }
-            threadFonts = state
-        }
-        return count
+        _ = addFontChecked(bytes)
+        return FullFaceRegistry.shared.count
     }
 
     /// Resolves a localized or alternate family name against scoped `withFonts` aliases first,
@@ -226,84 +223,125 @@ public enum FontFamiliesRegistry {
     }
 
     public static func registeredRuntimeFonts() -> [Data] {
-        storage.lock.withLock { storage.runtimeFonts }
+        FullFaceRegistry.shared.data
+    }
+
+    /// A public text system is also a source for free measurement calls.
+    /// A thread that has selected its own faces keeps them, even while a
+    /// different thread installs the process default for new callers.
+    internal static func noteFonts(_ set: SharedFontSet?, sans: String, mono: String) -> State {
+        let previous = threadOverride
+        let local = previous ?? threadFonts
+        let scripts = ScriptFontsRegistry.snapshot().map
+        let features = FamilyFeaturesRegistry.chosen.map
+        let next: State = storage.lock.withLock {
+            func replace(_ old: State?, scope: UInt64) -> State {
+                if let old, old.matches(sans: sans, mono: mono), old.emojiFamily == nil,
+                   old.scripts == scripts, old.familyFeatures == features, old.fontSet === set { return old }
+                return State(sans: sans, mono: mono, fonts: set?.bytes ?? [],
+                             aliases: set?.aliases ?? FamilyAliases(), fontSet: set,
+                             scripts: scripts, familyFeatures: features, familyFeatureStamp: familyFeaturesMapHash(features),
+                             epoch: storage.allocateEpoch(), scope: scope)
+            }
+            if previous == nil { storage.defaults = replace(storage.defaults, scope: 0) }
+            return replace(local, scope: local?.scope ?? storage.allocateScope())
+        }
+        if previous != nil { threadOverride = next } else { threadFonts = next }
+        return next
+    }
+
+    /// Apply per-collection changes to the active guard or, outside a
+    /// guard, to both the current thread and the process-wide defaults.
+    private static func change(_ update: (inout State) -> Bool) -> Bool {
+        let scoped = threadOverride
+        var local = scoped ?? threadFonts
+        let changed = storage.lock.withLock {
+            func apply(_ state: inout State) -> Bool {
+                guard update(&state) else { return false }
+                state.epoch = storage.allocateEpoch()
+                return true
+            }
+            var process = false
+            if scoped == nil { process = apply(&storage.defaults) }
+            if local != nil { return apply(&local!) }
+            return process
+        }
+        if let local, changed {
+            if scoped != nil { threadOverride = local } else { threadFonts = local }
+        }
+        return changed
     }
 
     @discardableResult
     public static func setFamilies(sans: String, mono: String) -> Bool {
-        let scoped = threadOverride
-        let tf = threadFonts
-        storage.lock.lock()
-        defer { storage.lock.unlock() }
-        let previous = scoped ?? tf ?? storage.defaults
-        guard !previous.matches(sans: sans, mono: mono) else { return false }
-        let state = State(
-            sans: sans,
-            mono: mono,
-            emojiFamily: previous.emojiFamily,
-            fonts: previous.fonts,
-            aliases: previous.aliases,
-            epoch: storage.allocateEpoch(),
-            scope: previous.scope
-        )
-        if scoped != nil {
-            threadOverride = state
-        } else if tf != nil {
-            threadFonts = state
-        } else {
-            storage.defaults = state
+        change { state in
+            guard !state.matches(sans: sans, mono: mono) else { return false }
+            state.sans = sans
+            state.mono = mono
+            return true
         }
-        return true
     }
 
     @discardableResult
     public static func setEmojiFamily(_ family: String?) -> Bool {
         let normalized = normalizeEmojiFamily(family)
-        let scoped = threadOverride
-        let tf = threadFonts
-        storage.lock.lock()
-        defer { storage.lock.unlock() }
-        let previous = scoped ?? tf ?? storage.defaults
-        guard previous.emojiFamily != normalized else { return false }
-        let state = State(
-            sans: previous.sans,
-            mono: previous.mono,
-            emojiFamily: normalized,
-            fonts: previous.fonts,
-            aliases: previous.aliases,
-            epoch: storage.allocateEpoch(),
-            scope: previous.scope
-        )
-        if scoped != nil {
-            threadOverride = state
-        } else if tf != nil {
-            threadFonts = state
-        } else {
-            storage.defaults = state
+        return change { state in
+            guard state.emojiFamily != normalized else { return false }
+            state.emojiFamily = normalized
+            return true
         }
-        return true
+    }
+
+    internal static func noteFamilyFeatures(_ map: FamilyFeatureMap) {
+        let stamp = familyFeaturesMapHash(map)
+        _ = change { state in
+            guard state.familyFeatures != map else { return false }
+            state.familyFeatures = map
+            state.familyFeatureStamp = stamp
+            return true
+        }
+    }
+
+    internal static func noteScriptFallbacks(_ scripts: ScriptFallbackMap) {
+        _ = change { state in
+            guard state.scripts != scripts else { return false }
+            state.scripts = scripts
+            return true
+        }
     }
 
     public static func withFamilies(sans: String, mono: String, _ body: () throws -> Void) rethrows {
-        try withFonts([], sans: sans, mono: mono, body)
+        // A family-only override changes names while keeping its enclosing
+        // font collection, aliases, and emoji preference.
+        var state = snapshot()
+        state.sans = sans
+        state.mono = mono
+        try withOverride(state, body)
     }
 
     public static func withFonts<R>(_ fonts: [Data], sans: String, mono: String, _ body: () throws -> R) rethrows -> R {
+        let set = fonts.isEmpty ? nil : CustomFontCache.shared.load(fonts)
+        let state = State(sans: sans, mono: mono, fonts: set?.bytes ?? [],
+                          aliases: set?.aliases ?? FamilyAliases(), fontSet: set, epoch: 0)
+        return try withOverride(state, body)
+    }
+
+    private static func withOverride<R>(_ value: State, _ body: () throws -> R) rethrows -> R {
         let previous = threadOverride
         let previousWindowChoice = windowChoice
-        var scopedAliases = FamilyAliases()
-        for blob in fonts where !blob.isEmpty {
-            scopedAliases.recordFontData(blob)
-        }
+        let previousFeatures = FamilyFeaturesRegistry.chosen
+        var state = value
+        state.familyFeatures = previousFeatures.map
+        state.familyFeatureStamp = familyFeaturesMapHash(state.familyFeatures)
         storage.lock.lock()
-        let epoch = storage.allocateEpoch()
-        let scope = storage.allocateScope()
-        let baseEmoji = (previous ?? threadFonts ?? storage.defaults).emojiFamily
+        state.epoch = storage.allocateEpoch()
+        state.scope = storage.allocateScope()
         storage.lock.unlock()
-        threadOverride = State(sans: sans, mono: mono, emojiFamily: baseEmoji, fonts: fonts, aliases: scopedAliases, epoch: epoch, scope: scope)
+        threadOverride = state
         RuneExecutionContext.locals.removeObject(forKey: windowKey)
         defer {
             threadOverride = previous
+            FamilyFeaturesRegistry.restore(previousFeatures)
             if let previousWindowChoice {
                 RuneExecutionContext.locals[windowKey] = previousWindowChoice
             } else {
@@ -320,108 +358,6 @@ public enum FontFamiliesRegistry {
 public enum TextCase: String, Sendable, Hashable, Codable {
     case uppercase
     case lowercase
-}
-
-/// Transforms `source` according to `TextCase` while tracking bidirectional UTF-8 byte offsets
-/// matching `crates/rune/src/text/case.rs`.
-public struct TextCaseMapping: Sendable, Equatable {
-    private struct Bound: Sendable, Equatable {
-        var sourceByte: Int
-        var displayedByte: Int
-    }
-
-    public let displayed: String
-    internal let authored: String
-    private let bounds: [Bound]
-
-    public init(source: String, textCase: TextCase) {
-        let scalars = Array(source.unicodeScalars)
-        var shown = ""
-        shown.reserveCapacity(source.utf8.count)
-        var pairs: [Bound] = []
-        pairs.reserveCapacity(scalars.count + 1)
-        var srcByte = 0
-        var dstByte = 0
-
-        for i in scalars.indices {
-            pairs.append(Bound(sourceByte: srcByte, displayedByte: dstByte))
-            let scalar = scalars[i]
-            let transformed: String
-            if textCase == .uppercase {
-                transformed = String(scalar).uppercased()
-            } else if scalar == "\u{03A3}" {
-                // Unicode SpecialCasing Final_Sigma: preceded by cased, not followed by cased
-                // (ignoring case-ignorable scalars).
-                var hasBefore = false
-                var j = i - 1
-                while j >= 0 {
-                    if scalars[j].properties.isCaseIgnorable {
-                        j -= 1
-                        continue
-                    }
-                    hasBefore = scalars[j].properties.isCased
-                    break
-                }
-                var hasAfter = false
-                var k = i + 1
-                while k < scalars.count {
-                    if scalars[k].properties.isCaseIgnorable {
-                        k += 1
-                        continue
-                    }
-                    hasAfter = scalars[k].properties.isCased
-                    break
-                }
-                transformed = (hasBefore && !hasAfter) ? "\u{03C2}" : "\u{03C3}"
-            } else {
-                transformed = String(scalar).lowercased()
-            }
-
-            shown.append(transformed)
-            srcByte += scalar.utf8.count
-            dstByte += transformed.utf8.count
-        }
-        pairs.append(Bound(sourceByte: srcByte, displayedByte: dstByte))
-        self.displayed = shown
-        self.authored = source
-        self.bounds = pairs
-    }
-
-    /// Displayed UTF-8 byte offset where source byte `offset` starts (`up == false`),
-    /// or its end when inside an expanding scalar (`up == true`, matching `Source::shown`).
-    public func displayedOffset(forSourceUTF8Offset offset: Int, up: Bool = false) -> Int {
-        bound(at: offset, by: \.sourceByte, up: up).displayedByte
-    }
-
-    /// Source UTF-8 byte offset of the scalar drawn at displayed byte `offset` (`up == false`),
-    /// or the next scalar's start when inside an expanded scalar (`up == true`, matching `Source::source`).
-    public func sourceOffset(forDisplayedUTF8Offset offset: Int, up: Bool = false) -> Int {
-        bound(at: offset, by: \.displayedByte, up: up).sourceByte
-    }
-
-    private func bound(at offset: Int, by coordinate: KeyPath<Bound, Int>, up: Bool) -> Bound {
-        // Both byte columns are sorted and include the end sentinel.
-        var lo = 0
-        var hi = bounds.count - 1
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            if bounds[mid][keyPath: coordinate] < offset {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        if !up && lo > 0 && bounds[lo][keyPath: coordinate] > offset { lo -= 1 }
-        return bounds[lo]
-    }
-
-    public func displayedRange(forSourceUTF8Range range: Range<Int>) -> Range<Int> {
-        let lo = displayedOffset(forSourceUTF8Offset: range.lowerBound, up: false)
-        let hi = range.isEmpty
-            ? lo
-            : displayedOffset(forSourceUTF8Offset: range.upperBound, up: true)
-        return min(lo, hi)..<max(lo, hi)
-    }
 }
 
 // MARK: - 3. Rich Text Spans, Links, and TextHighlights (rune::text::span)
@@ -490,129 +426,153 @@ public struct RichSpan: Sendable, Hashable {
     public func overline(_ on: Bool = true) -> Self { var s = self; s.overline = on; return s }
 }
 
-/// Flattens overlapping `RichSpan` slices onto contiguous `TextSpan` chunks ready for `TextSystem.shape`.
-public enum RichSpanFlattener {
-    public static func flatten(_ spans: [RichSpan], in text: String, base: TextStyle) -> [TextSpan] {
-        let len = text.utf8.count
-        guard len > 0 else { return [] }
-        if spans.isEmpty {
-            return [TextSpan(text)]
-        }
+internal func spansAlreadyFlat(_ spans: [RichSpan]) -> Bool {
+    var end = 0
+    for span in spans {
+        guard !span.byteRange.isEmpty, span.byteRange.lowerBound >= end else { return false }
+        end = span.byteRange.upperBound
+    }
+    return true
+}
 
-        // Collect all valid scalar boundaries so splitting never cuts inside multi-byte UTF-8.
-        var boundaries: Set<Int> = [0, len]
-        var scalarStarts: [Int] = [0]
-        var off = 0
-        for scalar in text.unicodeScalars {
-            off += scalar.utf8.count
-            scalarStarts.append(off)
+extension RichSpan {
+    /// Later authored declarations override only the attributes they actually set.
+    fileprivate mutating func overlay(_ span: RichSpan) {
+        if let value = span.color { color = value }
+        if let value = span.background { background = value; pad = span.pad }
+        if let value = span.ring { ring = value }
+        if let value = span.weight { weight = value }
+        if let value = span.size { size = value }
+        if let value = span.italic { italic = value }
+        if let value = span.monospace { monospace = value }
+        if let value = span.underline { underline = value }
+        if let value = span.strikethrough { strikethrough = value }
+        if let value = span.overline { overline = value }
+        if let value = span.underlineColor { underlineColor = value }
+        if let value = span.fontFamily { fontFamily = value }
+        for feature in span.fontFeatures { SpanStyle.pushFeature(&fontFeatures, feature) }
+    }
+}
+
+/// Flattens overlapping byte ranges in input order. The common sorted, disjoint case shares
+/// its array. Otherwise sweep the boundaries with only the currently active declarations.
+public func flattenSpans(_ spans: [RichSpan]) -> [RichSpan] {
+    if spansAlreadyFlat(spans) { return spans }
+    var order: [Int] = []
+    var cuts: [Int] = []
+    for (i, span) in spans.enumerated() where !span.byteRange.isEmpty {
+        order.append(i)
+        cuts.append(span.byteRange.lowerBound)
+        cuts.append(span.byteRange.upperBound)
+    }
+    guard let start = cuts.min() else { return [] }
+    cuts.sort()
+    order.sort {
+        let a = spans[$0].byteRange.lowerBound
+        let b = spans[$1].byteRange.lowerBound
+        return a != b ? a < b : $0 < $1
+    }
+    var active: [Int] = []
+    var result: [RichSpan] = []
+    var next = 0
+    var lower = start
+    for upper in cuts where lower < upper {
+        active.removeAll { spans[$0].byteRange.upperBound <= lower }
+        while next < order.count, spans[order[next]].byteRange.lowerBound <= lower {
+            let index = order[next]
+            active.insert(index, at: active.firstIndex(where: { $0 > index }) ?? active.count)
+            next += 1
         }
-        func snap(_ byte: Int) -> Int {
-            let clamped = min(max(0, byte), len)
-            // Largest scalar boundary <= clamped
-            var lo = 0
-            var hi = scalarStarts.count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if scalarStarts[mid] <= clamped {
-                    lo = mid
-                } else {
-                    hi = mid - 1
+        if !active.isEmpty {
+            var span = RichSpan(lower..<upper)
+            for index in active { span.overlay(spans[index]) }
+            if let previous = result.last, previous.byteRange.upperBound == lower {
+                var comparable = previous
+                comparable.byteRange = span.byteRange
+                if comparable == span {
+                    result[result.count - 1].byteRange = previous.byteRange.lowerBound..<upper
+                    lower = upper
+                    continue
                 }
             }
-            return scalarStarts[lo]
+            result.append(span)
         }
+        lower = upper
+    }
+    return result
+}
 
-        let snappedSpans = spans.compactMap { s -> RichSpan? in
-            let a = snap(s.byteRange.lowerBound)
-            let b = snap(s.byteRange.upperBound)
-            guard a < b else { return nil }
-            var copy = s
-            copy.byteRange = a..<b
-            boundaries.insert(a)
-            boundaries.insert(b)
-            return copy
-        }
+/// Converts authored byte-ranged styles to contiguous text chunks. Each UTF-8 bound
+/// snaps down to a scalar boundary, including boundaries inside a single grapheme cluster.
+public enum RichSpanFlattener {
+    public static func flatten(_ spans: [RichSpan], in text: String, base: TextStyle) -> [TextSpan] {
+        flattenSorted(flattenSpans(spans), in: text, base: base)
+    }
 
-        let sortedCuts = boundaries.sorted()
-        var merged: [TextSpan] = []
+    public static func flatten(_ spans: CertifiedSpans, in text: String, base: TextStyle) -> [TextSpan] {
+        flattenSorted(spans.isSortedDisjoint ? spans.asSlice : flattenSpans(spans.asSlice), in: text, base: base)
+    }
 
-        for i in 0..<(sortedCuts.count - 1) {
-            let a = sortedCuts[i]
-            let b = sortedCuts[i + 1]
-            guard a < b else { continue }
-            let startIdx = text.utf8.index(text.utf8.startIndex, offsetBy: a)
-            let endIdx = text.utf8.index(text.utf8.startIndex, offsetBy: b)
-            let chunk = String(text[startIdx..<endIdx])
-
-            var color: Color? = nil
-            var bg: Color? = nil
-            var weight: Float? = nil
-            var size: Float? = nil
-            var italic = base.italic
-            // This flag selects the app's mono slot. An inherited systemMono run keeps its own face.
-            var monospace = (base.family == .monospace)
-            var underline = false
-            var strikethrough = false
-            var overline = false
-            var underlineColor: Color? = nil
-            var pad: Float = 0
-            var fontFamily: SpanFamily? = nil
-            var fontFeatures: [FontFeature] = []
-
-            for sp in snappedSpans where sp.byteRange.lowerBound <= a && b <= sp.byteRange.upperBound {
-                if let c = sp.color { color = c }
-                if let bCol = sp.background { bg = bCol; pad = sp.pad }
-                if let w = sp.weight { weight = w }
-                if let sz = sp.size { size = sz }
-                if let it = sp.italic { italic = it }
-                if let mo = sp.monospace { monospace = mo }
-                if let ul = sp.underline { underline = ul }
-                if let st = sp.strikethrough { strikethrough = st }
-                if let ol = sp.overline { overline = ol }
-                if let uc = sp.underlineColor { underlineColor = uc }
-                if let fam = sp.fontFamily { fontFamily = fam }
-                for f in sp.fontFeatures { SpanStyle.pushFeature(&fontFeatures, f) }
+    internal static func flattenSorted(_ spans: [RichSpan], in text: String, base: TextStyle) -> [TextSpan] {
+        guard !text.isEmpty else { return [] }
+        if spans.isEmpty { return [TextSpan(text)] }
+        let bytes = text.utf8
+        let len = bytes.count
+        func snap(_ byte: Int) -> Int {
+            var i = max(0, min(len, byte))
+            while i > 0 && i < len && bytes[bytes.index(bytes.startIndex, offsetBy: i)] & 0xC0 == 0x80 {
+                i -= 1
             }
+            return i
+        }
 
+        var result: [TextSpan] = []
+        result.reserveCapacity(spans.count)
+        var cursor = 0
+        func append(until end: Int, _ style: RichSpan? = nil) {
+            guard cursor < end else { return }
+            let from = bytes.index(bytes.startIndex, offsetBy: cursor)
+            let to = bytes.index(bytes.startIndex, offsetBy: end)
+            let chunk = String(decoding: bytes[from..<to], as: UTF8.self)
+            cursor = end
             var span = TextSpan(
                 chunk,
-                color: color,
-                background: bg,
-                weight: weight,
-                italic: italic,
-                monospace: monospace,
-                underline: underline,
-                strikethrough: strikethrough,
-                overline: overline,
-                size: size,
-                pad: pad
+                color: style?.color,
+                background: style?.background,
+                weight: style?.weight,
+                italic: style?.italic ?? base.italic,
+                monospace: style?.monospace ?? (base.family == .monospace),
+                underline: style?.underline ?? false,
+                strikethrough: style?.strikethrough ?? false,
+                overline: style?.overline ?? false,
+                size: style?.size,
+                pad: style?.background != nil ? (style?.pad ?? 0) : 0
             )
-            span.underlineColor = underline ? underlineColor : nil
-            span.fontFamily = fontFamily
-            span.fontFeatures = fontFeatures
+            span.underlineColor = span.underline ? style?.underlineColor : nil
+            span.fontFamily = style?.fontFamily
+            span.fontFeatures = style?.fontFeatures ?? []
 
-            if var prev = merged.last,
-               prev.color == span.color,
-               prev.background == span.background,
-               prev.weight == span.weight,
-               prev.size == span.size,
-               prev.italic == span.italic,
-               prev.monospace == span.monospace,
-               prev.underline == span.underline,
-               prev.strikethrough == span.strikethrough,
-               prev.overline == span.overline,
-               prev.underlineColor == span.underlineColor,
-               prev.pad == span.pad,
-               prev.fontFamily == span.fontFamily,
-               prev.fontFeatures == span.fontFeatures {
-                prev.text.append(span.text)
-                merged[merged.count - 1] = prev
-            } else {
-                merged.append(span)
+            if var previous = result.last {
+                previous.text = chunk
+                if previous == span {
+                    result[result.count - 1].text.append(chunk)
+                    return
+                }
             }
+            result.append(span)
         }
-        return merged
+
+        for span in spans {
+            let a = snap(span.byteRange.lowerBound)
+            let b = snap(span.byteRange.upperBound)
+            if a < b {
+                append(until: a)
+                append(until: b, span)
+            }
+            if cursor == len { break }
+        }
+        append(until: len)
+        return result
     }
 }
 
@@ -621,7 +581,11 @@ public struct LinkPaint: Sendable, Hashable {
     public var color: Color?
     public var background: Color?
     public var ring: TextRing?
-    public var underline: Bool?
+    public var underline: Bool? {
+        didSet { if underline != true { underlineColor = nil } }
+    }
+    /// Ink for the line alone. An untinted underline follows the active glyph colour.
+    public private(set) var underlineColor: Color?
 
     public init(
         color: Color? = nil,
@@ -631,14 +595,32 @@ public struct LinkPaint: Sendable, Hashable {
     ) {
         self.color = color
         self.background = background
-        self.ring = ring
+        self.ring = ring.flatMap { $0.width > 0 && $0.width.isFinite ? $0 : nil }
         self.underline = underline
+        self.underlineColor = nil
     }
 
     public func color(_ c: Color) -> Self { var p = self; p.color = c; return p }
     public func bg(_ c: Color) -> Self { var p = self; p.background = c; return p }
-    public func ring(_ c: Color, width: Float = 1.0) -> Self { var p = self; p.ring = TextRing(color: c, width: width); return p }
-    public func underline(_ on: Bool = true) -> Self { var p = self; p.underline = on; return p }
+    public func ring(_ c: Color, width: Float = 1.0) -> Self {
+        var p = self
+        p.ring = width > 0 && width.isFinite ? TextRing(color: c, width: width) : nil
+        return p
+    }
+
+    public func underline(_ on: Bool = true) -> Self {
+        var p = self
+        p.underline = on
+        p.underlineColor = nil
+        return p
+    }
+
+    public func underline(_ color: Color) -> Self {
+        var p = self
+        p.underline = true
+        p.underlineColor = color
+        return p
+    }
 
     /// Whether no hover, pressed, or focused visual overrides are configured.
     public var isEmpty: Bool {
@@ -727,7 +709,16 @@ public struct TextLink: Sendable, Hashable {
 
 /// Paint-only background highlight over UTF-8 byte ranges (`rune::TextHighlight`).
 public struct TextHighlight: Sendable, Hashable {
-    public var byteRange: Range<Int>
+    /// Direct edits replace the model range. Internal projections retain
+    /// the model range separately for geometry callbacks.
+    public var byteRange: Range<Int> {
+        didSet { authoredRange = byteRange }
+    }
+    /// Original model coordinates survive isolation, case conversion and display transforms.
+    public internal(set) var authoredRange: Range<Int>
+    public internal(set) var caretWidth: Float = 0
+    public internal(set) var caretInset: Float = 0
+    public internal(set) var caretUpstream: Bool = false
     public var bg: Color
     public var fg: Color?
     public var ring: TextRing?
@@ -749,6 +740,7 @@ public struct TextHighlight: Sendable, Hashable {
         key: String? = nil
     ) {
         self.byteRange = max(0, byteRange.lowerBound)..<max(max(0, byteRange.lowerBound), byteRange.upperBound)
+        self.authoredRange = self.byteRange
         self.bg = bg
         self.fg = fg
         self.ring = ring
@@ -821,32 +813,51 @@ public enum TextHighlightPainter {
         guard !marks.isEmpty else { return [] }
         let scale = box.pixelScale
         var result: [HighlightQuad] = []
-        func append(_ marks: [TextHighlight], from layout: TextLayoutBox, at y: Float) {
-            for var q in quads(highlights: marks, in: layout.authText, shaped: layout.shaped, textSystem: system, pixelScale: scale) {
+        func project(_ start: Int, at y: Float) {
+            for i in start..<result.count {
+                var q = result[i]
                 q.rect.x = (origin.x + transform.x * q.rect.x / scale) * pixelScale
                 q.rect.y = (origin.y + transform.y * (q.rect.y + y) / scale) * pixelScale
                 q.rect.z *= transform.x * pixelScale / scale
                 q.rect.w *= transform.y * pixelScale / scale
                 q.cornerRadius *= transform.x * pixelScale / scale
                 q.ring?.width *= transform.x * pixelScale / scale
-                result.append(q)
+                result[i] = q
             }
         }
         if let paragraphs = box.paragraphs {
-            for mark in marks {
+            let rows = paragraphs.paragraphs
+            var batches: [Int: HighlightBatch] = [:]
+            var breakWidth: Float?
+            for mark in marks where !mark.byteRange.isEmpty {
                 let range = mark.byteRange
-                let first = partitionPoint(paragraphs.paragraphs) { $0.end <= range.lowerBound }
-                for p in paragraphs.paragraphs[first...].prefix(while: { $0.start < range.upperBound }) where p.shaped {
-                    let start = max(range.lowerBound, p.start)
-                    let end = min(range.upperBound, p.end)
-                    guard start < end else { continue }
+                let first = partitionPoint(rows) { $0.end < range.lowerBound }
+                for i in first..<rows.count {
+                    let p = rows[i]
+                    if p.start >= range.upperBound { break }
+                    guard p.shaped else { continue }
+                    let end = paragraphTextEnd(paragraphs.content, p.start, p.end)
+                    let newline = i + 1 < rows.count && range.contains(end)
+                    let bytes = range.clamped(to: p.start..<end)
+                    guard !bytes.isEmpty || newline else { continue }
+                    if batches[i] == nil {
+                        batches[i] = HighlightBatch(shaped: p.layout.shaped, system: system, scale: scale)
+                    }
+                    var trailing: HighlightBatch.ParagraphBreak?
+                    if newline {
+                        if breakWidth == nil { breakWidth = paragraphs.newlineWidthPt }
+                        trailing = batches[i]?.newline(in: paragraphs, at: i, width: breakWidth!)
+                    }
                     var local = mark
-                    local.byteRange = (start - p.start)..<(end - p.start)
-                    append([local], from: p.layout, at: p.y)
+                    local.byteRange = (bytes.lowerBound - p.start)..<(bytes.upperBound - p.start)
+                    let start = result.count
+                    batches[i]?.append(local, length: end - p.start, origin: .zero, newline: trailing, into: &result)
+                    project(start, at: p.y)
                 }
             }
         } else {
-            append(marks, from: box, at: 0)
+            result = quads(highlights: marks, in: box.authText, shaped: box.shaped, textSystem: system, pixelScale: scale)
+            project(0, at: 0)
         }
         return result
     }
@@ -863,37 +874,8 @@ public enum TextHighlightPainter {
         let len = text.utf8.count
         var out: [HighlightQuad] = []
 
-        for h in highlights {
-            let rawA = min(h.byteRange.lowerBound, len)
-            let rawB = min(h.byteRange.upperBound, len)
-            guard rawA < rawB, h.bg.a > 0 || h.ring != nil else { continue }
-            let pad = h.pad * pixelScale
-            let radius = h.radius * pixelScale
-            let ring = h.ring.map { TextRing(color: $0.color, width: $0.width * pixelScale) }
-            let boxes = textSystem.selectionRects(in: shaped, utf8Range: rawA..<rawB, pixelScale: pixelScale)
-            for r in boxes where r.z > 0 {
-                // Full line-box fallback (`decorations.rs:348`): `vpad` expands tight glyph-ascent/descent
-                // metrics via `tightVerticalSpan`, not full line boxes (preserving `Runtime.highlightBoxes` parity).
-                let x = origin.x * pixelScale + r.x * pixelScale - pad
-                let y = origin.y * pixelScale + r.y * pixelScale
-                let w = r.z * pixelScale + 2.0 * pad
-                let hPx = r.w * pixelScale
-                let rect = SIMD4<Float>(x, y, w, hPx)
-
-                if var prev = out.last,
-                   abs(prev.rect.y - rect.y) < 1.0,
-                   abs((prev.rect.x + prev.rect.z) - rect.x - 2.0 * pad) < 1.5,
-                   prev.bg == h.bg,
-                   abs(prev.cornerRadius - radius) < 0.01 {
-                    let right = rect.x + rect.z
-                    prev.rect.z = max(prev.rect.z, right - prev.rect.x)
-                    prev.rect.w = max(prev.rect.w, rect.w)
-                    out[out.count - 1] = prev
-                } else {
-                    out.append(HighlightQuad(rect: rect, bg: h.bg, ring: ring, cornerRadius: radius))
-                }
-            }
-        }
+        var batch = HighlightBatch(shaped: shaped, system: textSystem, scale: pixelScale)
+        for h in highlights { batch.append(h, length: len, origin: origin, into: &out) }
         return out
     }
 }
@@ -922,6 +904,8 @@ public enum SVGIconRenderer {
         public var stops: [PaintStop]
         public var usesUserSpace = false
         public var transform: [Float] = [1, 0, 0, 1, 0, 0]
+        var radial: SVGGradientSampler.Radial?
+        var spread: SVGGradientSampler.Spread = .pad
     }
 
     public enum FillStyle: Sendable, Equatable {
@@ -943,6 +927,9 @@ public enum SVGIconRenderer {
         public var lineJoin: String
         public var opacity: Float
         public var transform: [Float] // [a, b, c, d, tx, ty]
+        var dash: SVGStrokeDash.Spec?
+        var miterLimit: Float = 4
+        var crispEdges = false
     }
 
     public struct ParsedBody: Sendable, Equatable {
@@ -1152,7 +1139,7 @@ public enum SVGIconRenderer {
         return attributes
     }
 
-    private static func elementPathData(tag: String, attributes: [String: String]) -> String? {
+    internal static func elementPathData(tag: String, attributes: [String: String]) -> String? {
         func num(_ name: String) -> Float {
             guard let raw = attributes[name], let value = Float(raw.replacingOccurrences(of: "px", with: "")),
                   value.isFinite else { return 0 }
@@ -1197,22 +1184,7 @@ public enum SVGIconRenderer {
     }
 
     static func parseNumbers(_ raw: String) -> [Float] {
-        var out: [Float] = []
-        var cur = ""
-        var prev: Character = " "
-        for c in raw {
-            let startsNew = (c == "-" || c == "+") && prev != "e" && prev != "E"
-            if c == "," || c.isWhitespace || (startsNew && !cur.isEmpty) {
-                if let val = Float(cur), val.isFinite { out.append(val) }
-                cur.removeAll(keepingCapacity: true)
-            }
-            if c != "," && !c.isWhitespace {
-                cur.append(c)
-            }
-            prev = c
-        }
-        if let val = Float(cur), val.isFinite { out.append(val) }
-        return out
+        GaneshIcon.numbers(raw, finiteOnly: true)
     }
 
     private static func parseLengthOrPercent(_ raw: String?, defaultValue: Float) -> Float {
@@ -1281,7 +1253,7 @@ public enum SVGIconRenderer {
         }
     }
 
-    private static func parseTransform(_ spec: String) -> [Float] {
+    internal static func parseTransform(_ spec: String) -> [Float] {
         var result: [Float] = [1, 0, 0, 1, 0, 0]
         var remaining = spec[...]
         while let openIdx = remaining.firstIndex(of: "("),
@@ -1322,7 +1294,7 @@ public enum SVGIconRenderer {
         return result
     }
 
-    private static func multiply(_ a: [Float], _ b: [Float]) -> [Float] {
+    internal static func multiply(_ a: [Float], _ b: [Float]) -> [Float] {
         [
             a[0] * b[0] + a[1] * b[2],
             a[0] * b[1] + a[1] * b[3],
@@ -1334,9 +1306,16 @@ public enum SVGIconRenderer {
     }
 }
 
-/// Multi-color SVG `Icon` rasterizer and 4 MiB cache (`rune::text::color_icon`).
+/// Multi-color SVG `Icon` rasterizer and 2 MiB cache (`rune::text::color_icon`).
 public final class ColorIconRasterizer: @unchecked Sendable {
-    private static let budgetBytes = 4 * 1024 * 1024
+    private static let budgetBytes = 2 * 1024 * 1024
+    internal static let maxImages = 512
+
+    private enum PaintKey: Hashable {
+        case own
+        case current(SIMD3<UInt8>)
+        case silhouette(SIMD3<UInt8>)
+    }
 
     private enum Kind: Equatable {
         case mono
@@ -1347,14 +1326,15 @@ public final class ColorIconRasterizer: @unchecked Sendable {
     }
 
     private struct CacheKey: Hashable {
-        var icon: SVGIcon
+        var icon: IconCacheKey
         var px: Int
-        var tintKey: String
+        var tintKey: PaintKey
         var mirrored: Bool
+        var strokeScale: UInt16
     }
 
     private struct CacheEntry {
-        var image: DecodedImage
+        var image: DecodedImage?
         var byteCost: Int
         var used: Bool
     }
@@ -1362,6 +1342,55 @@ public final class ColorIconRasterizer: @unchecked Sendable {
     private let lock = NSLock()
     /// What each swapped icon paints with, cached once per distinct icon body.
     private var kinds: [SVGIcon: Kind] = [:]
+    private static let maxDynamicKinds = 1024
+    private var dynamicKinds: [UInt64: (kind: Kind, used: Bool)] = [:]
+
+    private let lease = MemoryLease.empty(gauge: TextMemory.caches)
+
+    private func syncGaugeLocked() {
+        // Decoded pixel storage already carries the ImageMipChain lease.
+        let kinds = dynamicKinds.capacity * (MemoryLayout<UInt64>.stride + MemoryLayout<(Kind, Bool)>.stride)
+        let entries = cache.capacity * (MemoryLayout<CacheKey>.stride + MemoryLayout<CacheEntry>.stride)
+        lease.set(Int64(kinds + entries))
+    }
+
+    func releaseImages() {
+        lock.withLock {
+            cache = [:]
+            totalBytes = 0
+            syncGaugeLocked()
+        }
+    }
+
+    var imageCount: Int { lock.withLock { cache.count } }
+    var imageBytes: Int { lock.withLock { totalBytes } }
+    var dynamicKindCount: Int { lock.withLock { dynamicKinds.count } }
+
+    func hasDynamicKind(_ id: UInt64) -> Bool {
+        lock.withLock { dynamicKinds[id] != nil }
+    }
+
+    func evictDynamic(_ id: UInt64) {
+        lock.withLock {
+            defer { syncGaugeLocked() }
+            dynamicKinds.removeValue(forKey: id)
+            for key in cache.keys where key.icon.dynamicID == id {
+                totalBytes -= cache.removeValue(forKey: key)?.byteCost ?? 0
+            }
+        }
+    }
+
+    func trimUnused() {
+        lock.withLock {
+            if dynamicKinds.capacity > max(16, 2 * dynamicKinds.count) {
+                dynamicKinds = Dictionary(uniqueKeysWithValues: dynamicKinds.map { ($0.key, $0.value) })
+            }
+            if cache.capacity > max(16, 2 * cache.count) {
+                cache = Dictionary(uniqueKeysWithValues: cache.map { ($0.key, $0.value) })
+            }
+            syncGaugeLocked()
+        }
+    }
     private var cache: [CacheKey: CacheEntry] = [:]
     private var totalBytes: Int = 0
 
@@ -1369,13 +1398,18 @@ public final class ColorIconRasterizer: @unchecked Sendable {
 
     public func beginFrame() {
         lock.lock()
-        if totalBytes > Self.budgetBytes {
+        if dynamicKinds.count >= Self.maxDynamicKinds {
+            dynamicKinds = dynamicKinds.filter { $0.value.used }
+        }
+        for key in dynamicKinds.keys { dynamicKinds[key]?.used = false }
+        if totalBytes > Self.budgetBytes || cache.count > Self.maxImages {
             cache = cache.filter { $0.value.used }
             totalBytes = cache.values.reduce(0) { $0 + $1.byteCost }
         }
         for key in cache.keys {
             cache[key]?.used = false
         }
+        syncGaugeLocked()
         lock.unlock()
     }
 
@@ -1398,12 +1432,23 @@ public final class ColorIconRasterizer: @unchecked Sendable {
         guard let body = icon.body else {
             return .mono
         }
-        lock.lock()
-        if let cached = kinds[icon] {
-            lock.unlock()
-            return cached
+        let cached: Kind? = lock.withLock {
+            if let id = icon.owned?.id {
+                if let hit = dynamicKinds[id] {
+                    dynamicKinds[id]?.used = true
+                    return hit.kind
+                }
+                return nil
+            }
+            return kinds[icon]
         }
-        lock.unlock()
+        if let cached {
+            // A generation may have survived classification cache churn while
+            // its animation plan was evicted for memory pressure.
+            if cached != .animatedMono || icon.owned == nil || animated?.hasPlan(icon) == true {
+                return cached
+            }
+        }
 
         let classified: Kind
         if icon.isColorIcon {
@@ -1428,6 +1473,17 @@ public final class ColorIconRasterizer: @unchecked Sendable {
         // so standalone `ColorIconRasterizer.rasterize` calls never mask later animated compilation.
         if animated != nil || classified == .color || classified == .colorAndCurrent || !SVGIconAnimParser.mayBeAnimated(body) {
             lock.lock()
+            if let id = icon.owned?.id {
+                if dynamicKinds.count >= Self.maxDynamicKinds {
+                    dynamicKinds = dynamicKinds.filter { $0.value.used }
+                }
+                if dynamicKinds.count < Self.maxDynamicKinds || dynamicKinds[id] != nil {
+                    dynamicKinds[id] = (classified, true)
+                    syncGaugeLocked()
+                }
+                lock.unlock()
+                return classified
+            }
             let existing = kinds[icon]
             if existing == nil {
                 kinds[icon] = classified
@@ -1445,9 +1501,11 @@ public final class ColorIconRasterizer: @unchecked Sendable {
         pixelSize: Int,
         currentColor: Color = .white,
         oneColor: Color? = nil,
-        mirrored: Bool = false
+        mirrored: Bool = false,
+        strokeScale: Float = 1
     ) -> DecodedImage? {
-        rasterize(icon, pixelSize: pixelSize, currentColor: currentColor, oneColor: oneColor, mirrored: mirrored, animated: nil)
+        rasterize(icon, pixelSize: pixelSize, currentColor: currentColor, oneColor: oneColor,
+                  mirrored: mirrored, strokeScale: strokeScale, animated: nil)
     }
 
     internal func rasterize(
@@ -1456,6 +1514,7 @@ public final class ColorIconRasterizer: @unchecked Sendable {
         currentColor: Color = .white,
         oneColor: Color? = nil,
         mirrored: Bool = false,
+        strokeScale: Float = 1,
         animated: SVGAnimatedIcons?
     ) -> DecodedImage? {
         let (resolved, _) = IconSwapRegistry.resolvedIcon(for: icon)
@@ -1463,18 +1522,18 @@ public final class ColorIconRasterizer: @unchecked Sendable {
             return nil
         }
         let kind = classify(resolved, animated: animated)
-        let tintKey: String
+        let tintKey: PaintKey
         switch kind {
         case .mono, .animatedMono:
             return nil
         case .color:
-            tintKey = oneColor.map { "one/" + $0.hexKey } ?? ""
+            tintKey = oneColor.map { .silhouette($0.iconRGB) } ?? .own
         case .colorAndCurrent:
-            tintKey = oneColor.map { "one/" + $0.hexKey } ?? currentColor.hexKey
+            tintKey = oneColor.map { .silhouette($0.iconRGB) } ?? .current(currentColor.iconRGB)
         }
         let px = max(1, pixelSize)
-        guard px <= LinearMipGenerator.maxDecodeDimension, resolved.viewBox.isFinite, resolved.viewBox > 0 else { return nil }
-        let key = CacheKey(icon: resolved, px: px, tintKey: tintKey, mirrored: mirrored)
+        let (q, factor) = SVGStrokeScale.quantize(strokeScale)
+        let key = CacheKey(icon: resolved.cacheKey, px: px, tintKey: tintKey, mirrored: mirrored, strokeScale: q)
         lock.lock()
         if var entry = cache[key] {
             entry.used = true
@@ -1484,8 +1543,28 @@ public final class ColorIconRasterizer: @unchecked Sendable {
         }
         lock.unlock()
 
-        guard var rgba = renderRGBA(body: body, viewBox: resolved.viewBox, px: px, currentColor: currentColor, oneColor: oneColor) else {
-            return nil
+        // Retain failures for repeated draws too. The entry cap bounds zero-byte records.
+        func unavailable() -> DecodedImage? {
+            lock.withLock {
+                if let existing = cache[key] { return existing.image }
+                cache[key] = CacheEntry(image: nil, byteCost: 0, used: true)
+                syncGaugeLocked()
+                return nil
+            }
+        }
+        guard px <= LinearMipGenerator.maxDecodeDimension, px <= GaneshIcon.maxIconPx,
+              let viewport = SVGViewBox.resolve(body: body, view: resolved.viewBox) else { return unavailable() }
+        // Rasterize only the 8-bit sRGB channels on which the key depends. The element's
+        // alpha fades the complete image at paint time, including intrinsic SVG colours.
+        let current: Color
+        switch tintKey {
+        case .own: current = .white
+        case .current(let c), .silhouette(let c): current = .rgba8(c.x, c.y, c.z)
+        }
+        guard var rgba = renderRGBA(
+            body: body, viewBox: viewport, px: px, currentColor: current, oneColor: oneColor, strokeScale: factor
+        ) else {
+            return unavailable()
         }
         if mirrored && px > 1 && rgba.count >= px * px * 4 {
             for row in 0..<px {
@@ -1512,26 +1591,47 @@ public final class ColorIconRasterizer: @unchecked Sendable {
         lock.lock()
         let previous = cache.updateValue(CacheEntry(image: decoded, byteCost: byteCost, used: true), forKey: key)
         totalBytes += byteCost - (previous?.byteCost ?? 0)
+        syncGaugeLocked()
         lock.unlock()
         return decoded
     }
 
     private func renderRGBA(
         body: String,
-        viewBox: Float,
+        viewBox: SVGViewBox.Rect,
         px: Int,
         currentColor: Color,
-        oneColor: Color?
+        oneColor: Color?,
+        strokeScale: Float
     ) -> [UInt8]? {
-        let parsed = SVGIconRenderer.parseBody(body)
-        guard !parsed.commands.isEmpty else { return nil }
-        let scale = Float(px) / viewBox
-        var rgba = SVGIconRenderer.rasterize(parsed, width: px, height: px,
-                                             transform: .scale(scale, scale), currentColor: currentColor)
+        #if os(WASI) && RUNE_BROWSER_TEXT && canImport(CRuneDesktopText)
+        let plan = ColorIconPlan.compile(body, px: px, view: viewBox.width, current: currentColor, strokeScale: strokeScale)
+        guard var rgba = plan?.rasterize() else { return nil }
+        #else
+        var rgba: [UInt8]
+        if px <= ImageSVGSecurity.maxSVGSide {
+            // The image decoder resolves local use, inherited gradient stops,
+            // CSS and group clips. Resolve currentColor before the SVG cascade.
+            let rgb = currentColor.iconRGB
+            let paint = "rgb(\(rgb.x),\(rgb.y),\(rgb.z))"
+            let input = body.replacingOccurrences(of: "currentColor", with: paint, options: .caseInsensitive)
+            let doc = SVGViewBox.svgDocument(body: input, viewBox: viewBox, px: UInt32(px))
+            let source = strokeScale == 1 ? doc : SVGStrokeScale.scaleSVGStrokes(doc, scale: strokeScale)
+            guard let pixels = try? ImageCache.svgRgba(Data(source.utf8), px: UInt32(px)),
+                  pixels.width == px, pixels.height == px else { return nil }
+            rgba = pixels.rgba
+        } else {
+            // Preserve the larger explicit Swift icon size limit.
+            let painted = strokeScale == 1 ? body : SVGStrokeScale.scaleSVGStrokes(body, scale: strokeScale)
+            let parsed = SVGIconRenderer.parseBody(painted)
+            guard !parsed.commands.isEmpty else { return nil }
+            let transform = SVGViewBox.transform(viewBox, size: Float(px))
+            rgba = SVGIconRenderer.rasterize(parsed, width: px, height: px,
+                                            transform: transform, currentColor: currentColor)
+        }
+        #endif
         if let tint = oneColor {
-            let color = tint.srgbComponents
-            let rgb = SIMD3<UInt8>(UInt8((color.r * 255).rounded()), UInt8((color.g * 255).rounded()),
-                                   UInt8((color.b * 255).rounded()))
+            let rgb = tint.iconRGB
             for i in stride(from: 0, to: rgba.count, by: 4) where rgba[i + 3] > 0 {
                 rgba[i] = rgb.x
                 rgba[i + 1] = rgb.y
@@ -1547,8 +1647,17 @@ extension SVGIconRenderer {
     internal static func rasterize(_ parsed: ParsedBody, width: Int, height: Int,
                                    transform: GTransform, currentColor: Color) -> [UInt8] {
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
-        var mask = [UInt8](repeating: 0, count: width * height)
+        rasterize(parsed, width: width, height: height, transform: transform, currentColor: currentColor, into: &rgba)
+        return rgba
+    }
 
+    /// Draw a sequence of paths into an already allocated SVG layer.
+    internal static func rasterize(
+        _ parsed: ParsedBody, width: Int, height: Int, transform: GTransform, currentColor: Color,
+        into rgba: inout [UInt8]
+    ) {
+        guard !parsed.commands.isEmpty else { return }
+        var mask = [UInt8](repeating: 0, count: width * height)
         for command in parsed.commands {
             let t = command.transform
             let ctm = GTransform.then(GTransform(xx: t[0], xy: t[1], yx: t[2], yy: t[3], tx: t[4], ty: t[5]), transform)
@@ -1556,15 +1665,16 @@ extension SVGIconRenderer {
             let elements = GSVGPathParser.parse(command.pathData)
             guard let path = GaneshArea.buildGPath(.path(elements), tolerance: 0.25 / resolution) else { continue }
 
-            func draw(_ style: FillStyle, opacity: Float, pen: GStroke?, rule: GAAARule) {
+            func draw(_ style: FillStyle, opacity: Float, pathToDraw: GPath, pen: GStroke?, rule: GAAARule) {
                 guard opacity > 0, let paint = pixelPaint(style, parsed: parsed, tint: currentColor,
                                                           bounds: path.bounds, transform: ctm) else { return }
-                GaneshArea.coverage(of: path, transform: ctm, pen: pen, rule: rule,
+                GaneshArea.coverage(of: pathToDraw, transform: ctm, pen: pen, rule: rule,
                                     width: width, height: height, into: &mask)
                 for index in mask.indices where mask[index] > 0 {
                     let pixel = index * 4
                     let source = paint.sample(index: index, width: width)
-                    let alpha = min(1, source.w * opacity * Float(mask[index]) / 255)
+                    let coverage = command.crispEdges ? (mask[index] >= 128 ? 255 : 0) : Float(mask[index])
+                    let alpha = min(1, source.w * opacity * coverage / 255)
                     guard alpha > 0 else { continue }
                     let remaining = Float(rgba[pixel + 3]) / 255 * (1 - alpha)
                     let outAlpha = alpha + remaining
@@ -1576,7 +1686,7 @@ extension SVGIconRenderer {
                 }
             }
 
-            draw(command.fill, opacity: command.opacity * command.fillOpacity, pen: nil,
+            draw(command.fill, opacity: command.opacity * command.fillOpacity, pathToDraw: path, pen: nil,
                  rule: command.evenOdd ? .evenOdd : .nonZero)
             if let stroke = command.stroke, command.strokeWidth > 0 {
                 let cap: GLineCap = switch command.lineCap {
@@ -1589,32 +1699,31 @@ extension SVGIconRenderer {
                 case "bevel": .bevel
                 default: .miter
                 }
-                let pen = GStroke(width: command.strokeWidth, miterLimit: 4, lineCap: cap, lineJoin: join)
-                draw(stroke, opacity: command.opacity * command.strokeOpacity, pen: pen, rule: .nonZero)
+                let pen = GStroke(width: command.strokeWidth, miterLimit: command.miterLimit, lineCap: cap, lineJoin: join)
+                var strokePath = path
+                if let dash = command.dash {
+                    switch SVGStrokeDash.dashPath(elements, spec: dash, cap: cap, resScale: max(0.5, resolution)) {
+                    case .solid: break
+                    case .empty: continue
+                    case .dashed(let parts):
+                        guard let segments = GaneshArea.buildGPath(.path(parts), tolerance: 0.25 / resolution) else { continue }
+                        strokePath = segments
+                    }
+                }
+                draw(stroke, opacity: command.opacity * command.strokeOpacity, pathToDraw: strokePath,
+                     pen: pen, rule: .nonZero)
             }
         }
-        return rgba
     }
 
     private enum PixelPaint {
         case solid(SIMD4<Float>)
-        case linear(step: GPoint, bias: Float, stops: [(Float, SIMD4<Float>)])
+        case gradient(SVGGradientSampler)
 
         func sample(index: Int, width: Int) -> SIMD4<Float> {
             switch self {
-            case .solid(let rgba):
-                return rgba
-            case let .linear(step, bias, stops):
-                let t = (Float(index % width) + 0.5) * step.x + (Float(index / width) + 0.5) * step.y + bias
-                var previous = stops[0]
-                for stop in stops.dropFirst() {
-                    if t < stop.0 {
-                        let mix = max(0, (t - previous.0) / (stop.0 - previous.0))
-                        return previous.1 + (stop.1 - previous.1) * mix
-                    }
-                    previous = stop
-                }
-                return previous.1
+            case .solid(let rgba): return rgba
+            case .gradient(let sampler): return sampler.sample(index: index, width: width)
             }
         }
     }
@@ -1633,22 +1742,7 @@ extension SVGIconRenderer {
         case .gradient(let id):
             guard let gradient = parsed.gradients[id], !gradient.stops.isEmpty else { return nil }
             let stops = gradient.stops.map { ($0.offset, components($0.resolvedColor(tint))) }
-            let t = gradient.transform
-            var ctm = GTransform(xx: t[0], xy: t[1], yx: t[2], yy: t[3], tx: t[4], ty: t[5])
-            if !gradient.usesUserSpace {
-                let box = GTransform(xx: bounds.width, xy: 0, yx: 0, yy: bounds.height,
-                                     tx: bounds.left, ty: bounds.top)
-                ctm = .then(ctm, box)
-            }
-            ctm = .then(ctm, transform)
-            let direction = GPoint(x: gradient.x2 - gradient.x1, y: gradient.y2 - gradient.y1)
-            let divisor = (ctm.xx * ctm.yy - ctm.xy * ctm.yx) * direction.lengthSqd
-            guard divisor.isFinite, divisor != 0 else { return .solid(stops[stops.count - 1].1) }
-            // The gradient runs in SVG coordinates. Map its projection into device space once per shape.
-            let step = GPoint(x: (ctm.yy * direction.x - ctm.xy * direction.y) / divisor,
-                              y: (ctm.xx * direction.y - ctm.yx * direction.x) / divisor)
-            let start = ctm.transformPoint(GPoint(x: gradient.x1, y: gradient.y1))
-            return .linear(step: step, bias: -start.dot(step), stops: stops)
+            return .gradient(.init(gradient, stops: stops, bounds: bounds, transform: transform))
         }
     }
 }
@@ -1656,19 +1750,18 @@ extension SVGIconRenderer {
 private extension Color {
     var srgbComponents: (r: Float, g: Float, b: Float, a: Float) {
         func encode(_ v: Float) -> Float {
+            guard !v.isNaN else { return 0 }
             let c = max(0, min(1, v))
             if c <= 0.0031308 { return c * 12.92 }
             return 1.055 * powf(c, 1.0 / 2.4) - 0.055
         }
         return (encode(r), encode(g), encode(b), max(0, min(1, a)))
     }
+}
 
-    var hexKey: String {
+extension Color {
+    var iconRGB: SIMD3<UInt8> {
         let s = srgbComponents
-        let ri = Int((s.r * 255.0).rounded())
-        let gi = Int((s.g * 255.0).rounded())
-        let bi = Int((s.b * 255.0).rounded())
-        let ai = Int((s.a * 255.0).rounded())
-        return String(format: "#%02x%02x%02x%02x", ri, gi, bi, ai)
+        return SIMD3(UInt8((s.r * 255).rounded()), UInt8((s.g * 255).rounded()), UInt8((s.b * 255).rounded()))
     }
 }

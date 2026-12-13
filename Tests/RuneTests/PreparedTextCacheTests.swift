@@ -142,8 +142,8 @@ struct PreparedTextCacheTests {
         #expect(system.keepPrepared(since: initial) == 1)
         let next = system.layoutKeys()
         let latest = layout("two", in: system).shapeKey
-        // Upstream counts 2,048 bytes per layout and 64 bytes per UTF-8 byte.
-        #expect(system.keepPrepared(since: next, budget: 2_048 + 3 * 64) == 1)
+        // Upstream counts 1,280 bytes per layout and 40 bytes per UTF-8 byte.
+        #expect(system.keepPrepared(since: next, budget: 1_280 + 3 * 40) == 1)
         #expect(system.layoutKeys() == [latest])
         let shaped = system.shapedCount
         #expect(layout("two", in: system).shapeKey == latest)
@@ -254,8 +254,12 @@ struct PreparedTextCacheTests {
         let active: Set<TextShapeKey> = [mounted.shapeKey]
         let oldest = layout("oldest", in: system)
         system.endCommit(activeKeys: active)
-        // The 1,200-label view in upstream's a_view_over_the_budget_keeps_a_budget_of_its_layouts.
-        for i in 0..<1_200 { _ = layout(String(format: "label %04d", i), in: system) }
+        // Keep a single view larger than the desktop 4 MiB as well as the mobile
+        // 384 KiB budget. Like rune-text's quality_tests, pad each label.
+        let padding = String(repeating: "x", count: 80)
+        let labels = (0..<1_500).map { String(format: "label %04d ", $0) + padding }
+        func show() { for label in labels { _ = layout(label, in: system) } }
+        show()
         let all = system.cachedLayoutCount
         for _ in 0..<2 {
             system.endCommit(activeKeys: active)
@@ -270,26 +274,35 @@ struct PreparedTextCacheTests {
         #expect(width(35) === alternate)
         #expect(alternate.lastUsedCommit == mounted.lastUsedCommit)
         let staleCount = system.cachedLayoutCount - 3
-        let labelCost = ParagraphState.layoutCost(textBytes: "label 0000".utf8.count)
+        let labelCost = ParagraphState.layoutCost(textBytes: labels[0].utf8.count)
         #expect(staleCount == ParagraphState.staleBytes / labelCost)
+        let before = system.shapedCount
+        show()
+        #expect(Int(system.shapedCount - before) == labels.count - staleCount)
+        for _ in 0..<2 {
+            system.endCommit(activeKeys: active)
+            #expect(system.cachedLayoutCount == labels.count + 3)
+        }
     }
 
     @Test func commitBudgetKeepsRecentStaleLabelsAcrossAReturn() {
         let system = TextSystem()
-        let first = layout("label 0000", in: system)
+        let padding = String(repeating: "x", count: 80)
+        func label(_ i: Int) -> String { String(format: "label %04d ", i) + padding }
+        let first = layout(label(0), in: system)
         system.endCommit()
-        for i in 1..<1_200 {
-            _ = layout(String(format: "label %04d", i), in: system)
+        for i in 1..<1_500 {
+            _ = layout(label(i), in: system)
             system.endCommit()
         }
-        let last = layout("label 1199", in: system)
+        let last = layout(label(1_499), in: system)
         for _ in 0..<8 { system.endCommit() }
         let cost = system.cachedLayoutCount * last.cacheCost
         #expect(cost <= ParagraphState.staleBytes)
         #expect(cost > ParagraphState.staleBytes * 9 / 10)
         #expect(system.cachedLayoutBox(for: first.shapeKey) == nil)
         let shaped = system.shapedCount
-        #expect(layout("label 1199", in: system) === last)
+        #expect(layout(label(1_499), in: system) === last)
         #expect(system.shapedCount == shaped)
     }
 
@@ -316,16 +329,20 @@ struct PreparedTextCacheTests {
         system.endCommit()
         let small = layout("é", in: system)
         let large = layout(String(repeating: "界", count: 60), in: system)
-        #expect(small.cacheCost == 2_048 + 2 * 64)
-        #expect(large.cacheCost == 2_048 + 180 * 64)
+        #expect(small.cacheCost == 1_280 + 2 * 40)
+        #expect(large.cacheCost == 1_280 + 180 * 40)
         system.endCommit()
-        // These newer layouts leave 3,072 bytes for their predecessor generation.
-        for i in 0..<1_023 { _ = layout(String(format: "young row %06d", i), in: system) }
+        // Leave room for the small entry only, independent of platform budget.
+        let charge = ParagraphState.layoutCost(textBytes: "young row 000000".utf8.count)
+        let young = (ParagraphState.staleBytes - small.cacheCost) / charge
+        let room = ParagraphState.staleBytes - young * charge
+        #expect(room >= small.cacheCost && room < large.cacheCost)
+        for i in 0..<young { _ = layout(String(format: "young row %06d", i), in: system) }
         for _ in 0..<3 { system.endCommit() }
         #expect(system.cachedLayoutBox(for: oldest.shapeKey) == nil)
         #expect(system.cachedLayoutBox(for: large.shapeKey) == nil)
         #expect(system.cachedLayoutBox(for: small.shapeKey) === small)
-        #expect(system.cachedLayoutCount == 1_024)
+        #expect(system.cachedLayoutCount == young + 1)
     }
 
     @Test func aPassOverBudgetReleasesItsLargestLooseLayoutFirst() {
@@ -334,7 +351,7 @@ struct PreparedTextCacheTests {
         _ = layout("a sizeable paragraph", in: system)
         let small = layout("hi", in: system).shapeKey
         let medium = layout("hello", in: system).shapeKey
-        #expect(system.keepPrepared(since: before, budget: 2 * 2_048 + 7 * 64) == 3)
+        #expect(system.keepPrepared(since: before, budget: 2 * 1_280 + 7 * 40) == 3)
         #expect(system.layoutKeys() == [small, medium])
         #expect(system.keepPrepared(since: system.layoutKeys()) == 0)
     }
@@ -356,6 +373,31 @@ struct PreparedTextCacheTests {
         }
         #expect([system.cachedMeasureCount, system.cachedShapedTextCount,
                  system.cachedElisionCount, system.cachedTypesetterCount] == before)
+    }
+
+    @Test func runSliceAndItsContainersUseThePaintedFirstBaseline() throws {
+        let run = TextRun("AV")
+        let style = TextStyle(size: 18, weight: 500, lineHeight: 26)
+        for scale: Float in [1, 2] {
+            let rt = Runtime<Void>(state: (), viewport: Vec2(280, 60), pixelScale: scale) { _, _ in
+                row().key("cells").itemsStart().child(
+                    text("A").key("first").font(style).noWrap().advanceIn(run, at: 0).opacity(0)
+                ).child(
+                    text("V").key("next").font(style).noWrap().advanceIn(run, at: 1)
+                )
+            }
+            _ = rt.renderFrame(at: 0)
+            let measured = try #require(rt.textSystem.shapeRunSlice(run, at: 0, style: style,
+                pixelScale: scale, emitGlyphs: false))
+            let painted = try #require(rt.textSystem.shapeRunSlice(run, at: 0, style: style, pixelScale: scale))
+            #expect(measured.lineBaselinesPx == painted.lineBaselinesPx)
+            let expected = try #require(painted.lineBaselinesPx.first) / scale
+            for key in ["first", "next", "cells"] {
+                let info = try #require(rt.element(byKey: key))
+                let baseline = try #require(info.baseline)
+                #expect(abs(baseline - info.rect[1] - expected) < 0.01)
+            }
+        }
     }
 
     @Test func advanceInRunReusesItsPreparedClustersAtTheSameScale() throws {

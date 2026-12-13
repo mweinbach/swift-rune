@@ -28,25 +28,28 @@ internal struct EditDisplayTransformSave: Sendable {
 }
 
 internal enum EditDisplayTransformKey {
+    static let cases = "text.rangeCases"
     static let concealed = "editTransforms.concealed"
     static let replacements = "editTransforms.replacements"
 }
 
 extension El {
-    /// Hide byte `ranges` of a `textInput`'s text without removing them from `TextEdit.text`.
-    ///
-    /// Concealed bytes take no advance width and draw nothing; caret motion (character, word,
-    /// line, Home/End, Up/Down) and pointer hit-testing step over them so the caret rests only at
-    /// their outer edges; and accessibility exposes only the visible text with mapped selection
-    /// offsets. Selection paints around concealed ranges while copy, cut, find and undo still
-    /// operate on the full model text. Whole lines (including their `\n`) may be concealed for
-    /// code folding. Offsets are UTF-8 byte ranges into `edit.text` and shift across any active
-    /// IME preedit as `El.spans` do. Ignored on `El.secure` fields and on non-`textInput`
-    /// elements (`El::conceal`, upstream 226090a5e).
+    /// Hide UTF-8 ranges while retaining authored text for copy. On static text selection,
+    /// links and paint use displayed byte positions. Inputs also step the caret across
+    /// hidden bytes and expose only their displayed value to accessibility.
     public func conceal(_ ranges: [Range<Int>]) -> El<State> {
-        guard hasEditLens else { return self }
+        guard !isSecure else { return self }
         var copy = self
-        copy.ensureCold().runtimeExtras[EditDisplayTransformKey.concealed] = ranges
+        if hasEditLens {
+            copy.ensureCold().runtimeExtras[EditDisplayTransformKey.concealed] = ranges
+        } else if let source = staticProjectionSource {
+            let normalized = DisplayTransforms.canonicalizeConcealed(source, ranges)
+            if !normalized.isEmpty {
+                copy.runtimeExtras[EditDisplayTransformKey.concealed] = normalized
+            } else if concealedOverride != nil {
+                copy.runtimeExtras.removeValue(forKey: EditDisplayTransformKey.concealed)
+            }
+        }
         return copy
     }
 
@@ -55,10 +58,14 @@ extension El {
         conceal(Array(ranges))
     }
 
-    /// Draw `replacement` in place of model byte `range` on a `textInput` without mutating
-    /// `TextEdit.text`, appending to any existing replacements (`El::replace_range`, 17b7cc5ac).
+    /// Draw `replacement` at model byte `range` in a field or static label.
+    /// Appends to any existing replacements and keeps the authored text intact.
     public func replaceRange(_ range: Range<Int>, _ replacement: String) -> El<State> {
-        guard hasEditLens else { return self }
+        guard !isSecure else { return self }
+        if !hasEditLens {
+            guard staticProjectionSource != nil else { return self }
+            return replaceRanges((replacementsOverride?.list ?? []) + [TextReplacement(range, replacement)])
+        }
         var next = replacementsOverride ?? EditReplacementOverride(keepsEditReplacements: true, list: [])
         next.list.append(TextReplacement(range, replacement))
         var copy = self
@@ -80,8 +87,19 @@ extension El {
 
     /// `replaceRanges(_:)` taking `TextReplacement` values.
     public func replaceRanges(_ replacements: [TextReplacement]) -> El<State> {
-        guard hasEditLens else { return self }
+        guard !isSecure else { return self }
         var copy = self
+        if !hasEditLens {
+            guard let source = staticProjectionSource else { return self }
+            let normalized = DisplayTransforms.canonicalizeReplacements(source, replacements)
+            if !normalized.isEmpty {
+                copy.runtimeExtras[EditDisplayTransformKey.replacements] =
+                    EditReplacementOverride(keepsEditReplacements: false, list: normalized)
+            } else if replacementsOverride != nil {
+                copy.runtimeExtras.removeValue(forKey: EditDisplayTransformKey.replacements)
+            }
+            return copy
+        }
         copy.ensureCold().runtimeExtras[EditDisplayTransformKey.replacements] =
             EditReplacementOverride(keepsEditReplacements: false, list: replacements)
         return copy
@@ -104,7 +122,7 @@ extension El {
 
     /// Whether this field's El carries any view-only display transform for its edit.
     internal var hasEditDisplayOverrides: Bool {
-        guard let cold = _cold, !cold.runtimeExtras.isEmpty || textStyle.isByteOrder else { return false }
+        guard hasEditLens, let cold = _cold, !cold.runtimeExtras.isEmpty || textStyle.isByteOrder else { return false }
         return concealedOverride != nil || replacementsOverride != nil || byteOrderOverride != nil
     }
 
@@ -187,9 +205,20 @@ extension TextEdit {
     /// Model bytes for a reader's selection over display bytes of the field's exposed value
     /// (`a11y/actions.rs` SetTextSelection display-transform branch + `A11yAct::Select`).
     internal func modelSelection(forDisplay range: Range<Int>) -> (anchor: Int, focus: Int) {
+        modelSelection(forDisplayAnchor: range.lowerBound, focus: range.upperBound)
+    }
+
+    /// The active end may precede the anchor. Keep both endpoints in display
+    /// space until they have independently crossed any concealed ranges.
+    internal func modelSelection(forDisplayAnchor anchor: Int, focus: Int) -> (anchor: Int, focus: Int) {
+        guard hasDisplayTransforms else {
+            return (clampScalarBoundary(anchor), clampScalarBoundary(focus))
+        }
         let disp = displayPlain()
-        let at = { (b: Int) -> Int in DisplayTransforms.floorCharBoundary(disp, min(max(0, b), disp.utf8.count)) }
-        return (modelIndex(at(range.lowerBound)), modelIndex(at(range.upperBound)))
+        func at(_ b: Int) -> Int {
+            modelIndex(DisplayTransforms.floorCharBoundary(disp, min(max(0, b), disp.utf8.count)))
+        }
+        return (at(anchor), at(focus))
     }
 
     /// The value a field exposes to accessibility: only the visible text when display transforms

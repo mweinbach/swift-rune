@@ -248,6 +248,134 @@ float outline_fir_sample(uint rec, uint hint, vec2 local, float scale, float r, 
 }
 
 #ifdef RUNE_OUTLINE_LCD
+// The three horizontal samples have the same Y extrema and roots. Traverse
+// the band once and solve the horizontal intersections only for cut lanes.
+vec2 outline_roots2(float a2, float a1, float start, float end, vec2 edge, bool rising) {
+    float direction = rising ? 1.0 : -1.0;
+    vec2 c = vec2(start) - edge;
+    vec2 sq = sqrt(max(vec2(a1 * a1) - 4.0 * a2 * c, vec2(0.0)));
+    vec2 q = -0.5 * (vec2(a1) + (a1 >= 0.0 ? sq : -sq));
+    bool useFirst = (a1 < 0.0) == rising;
+    vec2 num = useFirst ? q : c;
+    vec2 den = useFirst ? vec2(a2) : q;
+    bvec2 valid = notEqual(den, vec2(0.0));
+    vec2 root = clamp(mix(vec2(0.0), num / mix(vec2(1.0), den, valid), valid), vec2(0.0), vec2(1.0));
+    bvec2 sat0 = greaterThanEqual(c * direction, vec2(0.0));
+    bvec2 sat1 = lessThanEqual((vec2(end) - edge) * direction, vec2(0.0));
+    return mix(mix(root, vec2(1.0), sat1), vec2(0.0), sat0);
+}
+
+float outline_integrate_x(float x0, float x1, float x2, float a2y, float a1y, vec2 ty, float hw) {
+    vec2 a2 = vec2(x0 - 2.0 * x1 + x2, a2y);
+    vec2 a1 = vec2(2.0 * (x1 - x0), a1y);
+    bool rising = x2 >= x0;
+    vec2 tx = outline_roots2(a2.x, a1.x, x0, x2, vec2(-hw, hw), rising);
+    vec2 tc = clamp(tx, ty.xx, ty.yy);
+    float t1 = rising ? tc.x : tc.y;
+    float t2 = max(rising ? tc.y : tc.x, t1);
+    float acc = outline_inside(a2, a1, x0, t1, t2, hw);
+    vec2 ab = rising ? vec2(t2, ty.y) : vec2(ty.x, t1);
+    float lengthInside = max(ab.y - ab.x, 0.0);
+    float tm = 0.5 * (ab.x + ab.y);
+    return acc + lengthInside * (2.0 * a2.y * tm + a1.y) * (2.0 * hw);
+}
+
+vec3 outline_horizontal_rgb(uint rec, uint hint, vec2 local, float scale, float r, float hw) {
+    float third = 2.0 * hw / 3.0;
+    vec3 xs = vec3(local.x - third, local.x, local.x + third);
+    uvec4 head = outline_texel(rec);
+    uint count = head.y;
+    float y0 = uintBitsToFloat(head.z);
+    float inv_h = uintBitsToFloat(head.w);
+    bool hinted = hint != 0u;
+    vec4 ha = vec4(0.0), hb = vec4(0.0), hc = vec4(0.0);
+    if (hinted) {
+        ha = uintBitsToFloat(outline_texel(hint));
+        hb = uintBitsToFloat(outline_texel(hint + 1u));
+        hc = uintBitsToFloat(outline_texel(hint + 2u));
+    }
+    float reach = (hinted ? OUTLINE_HINT_REACH : 0.0);
+    uint b0 = 0u, b1 = 0u;
+    if (count > 1u) {
+        float last = float(count - 1u);
+        b0 = uint(clamp(floor(((local.y - hw - 2.0 * r - reach) / scale - y0) * inv_h), 0.0, last));
+        b1 = uint(clamp(floor(((local.y + hw + reach) / scale - y0) * inv_h), 0.0, last));
+    }
+    vec3 acc = vec3(0.0);
+    for (uint band = b0; band <= b1; band = band + 1u) {
+        float e0 = -3.0e38;
+        float e1 = 3.0e38;
+        if (count > 1u) {
+            e0 = (y0 + float(band) / inv_h) * scale;
+            e1 = (y0 + float(band + 1u) / inv_h) * scale;
+        }
+        uvec4 entry = outline_texel(head.x + band);
+        bool sorted = entry.y > 4u;
+        for (uint k = 0u; k < entry.y; k = k + 1u) {
+            uvec4 t0 = outline_texel(entry.x + 2u * k);
+            uvec4 t1 = outline_texel(entry.x + 2u * k + 1u);
+            if (uintBitsToFloat(t1.w) * scale + r - xs.x <= -hw) {
+                if (sorted) { break; }
+                continue;
+            }
+            uint code = t1.z;
+            vec2 oa = outline_move(code & 15u) * r;
+            vec2 ob = outline_move((code >> 4u) & 15u) * r;
+            vec2 p0 = uintBitsToFloat(t0.xy) * scale + oa;
+            vec2 p1 = uintBitsToFloat(t0.zw) * scale + oa;
+            vec2 p2 = uintBitsToFloat(t1.xy) * scale + ob;
+            float wlo = -hw;
+            float whi = hw;
+            float be0 = e0 + oa.y;
+            float be1 = e1 + oa.y;
+            if (hinted) {
+                p0.y = outline_hint(p0.y, ha, hb, hc);
+                p1.y = outline_hint(p1.y, ha, hb, hc);
+                p2.y = outline_hint(p2.y, ha, hb, hc);
+                be0 = outline_hint(be0, ha, hb, hc);
+                be1 = outline_hint(be1, ha, hb, hc);
+            }
+            if ((code & 256u) != 0u) {
+                p1 = (p0 + p2) * 0.5;
+            } else {
+                wlo = max(wlo, be0 - local.y);
+                whi = min(whi, be1 - local.y);
+            }
+            float yStart = p0.y - local.y, yEnd = p2.y - local.y;
+            float lo = max(wlo, min(yStart, yEnd));
+            float hi = min(whi, max(yStart, yEnd));
+            if (hi <= lo) { continue; }
+            vec3 xStart = vec3(p0.x) - xs, xEnd = vec3(p2.x) - xs;
+            vec3 left = min(xStart, xEnd), right = max(xStart, xEnd);
+            if (right.x <= -hw) { continue; }
+            float full = 2.0 * hw * (clamp(yEnd, wlo, whi) - clamp(yStart, wlo, whi));
+            if (left.z >= hw) {
+                acc += vec3(full);
+                continue;
+            }
+            if (left.x >= hw) { acc.x += full; }
+            if (left.y >= hw) { acc.y += full; }
+            bool cut0 = left.x < hw && right.x > -hw;
+            bool cut1 = left.y < hw && right.y > -hw;
+            bool cut2 = right.z > -hw;
+            if (cut0 || cut1 || cut2) {
+                float midY = p1.y - local.y;
+                float a2y = yStart - 2.0 * midY + yEnd;
+                float a1y = 2.0 * (midY - yStart);
+                bool rising = yEnd >= yStart;
+                vec2 ty = outline_roots2(a2y, a1y, yStart, yEnd, rising ? vec2(lo, hi) : vec2(hi, lo), rising);
+                if (ty.y > ty.x) {
+                    vec3 midX = vec3(p1.x) - xs;
+                    if (cut0) { acc.x += outline_integrate_x(xStart.x, midX.x, xEnd.x, a2y, a1y, ty, hw); }
+                    if (cut1) { acc.y += outline_integrate_x(xStart.y, midX.y, xEnd.y, a2y, a1y, ty, hw); }
+                    if (cut2) { acc.z += outline_integrate_x(xStart.z, midX.z, xEnd.z, a2y, a1y, ty, hw); }
+                }
+            }
+        }
+    }
+    return min(abs(acc) / (4.0 * hw * hw), vec3(1.0));
+}
+
 float outline_rgb(uint rec, uint hint, vec2 local, float scale, float r, float hw, uint subpixelLayout, uint firMode, inout vec4 lcd_cov) {
     bool vertical = (subpixelLayout == 3u || subpixelLayout == 4u);
     bool bgr = (subpixelLayout == 2u || subpixelLayout == 4u);
@@ -270,6 +398,8 @@ float outline_rgb(uint rec, uint hint, vec2 local, float scale, float r, float h
             outline_fir5(s1, s2, s3, s4, s5, firMode),
             outline_fir5(s2, s3, s4, s5, s6, firMode)
         );
+    } else if (!vertical) {
+        spatial = outline_horizontal_rgb(rec, hint, local, scale, r, hw);
     } else {
         spatial = vec3(
             outline_coverage(rec, hint, local - axis, scale, r, hw, hw),
@@ -372,7 +502,8 @@ float outline_glyph(vec4 rect, vec4 radii, vec4 border, vec4 params, vec4 uv, ve
     uint hint = uint(border.y);
     float hw = 0.5 / z;
     uint mode = uint(border.w + 0.5);
-    if (mode == 4u) { return outline_tile(rec, screen - radii.xy); }
+    // Atlas jobs use a negative exponent for grouped tiles. Direct tag 4 is BGR.
+    if (mode == 4u && params.w < 0.0) { return outline_tile(rec, screen - radii.xy); }
     if (mode == 10u || mode == 11u || mode == 12u) {
         float dstOriginX = (params.w < 0.0) ? (rect.x + 1.0) : rect.x;
         int tileCol = int(floor(screen.x - dstOriginX));
@@ -391,8 +522,8 @@ float outline_glyph(vec4 rect, vec4 radii, vec4 border, vec4 params, vec4 uv, ve
     float down = vert3 ? 3.0 : 1.0;
     vec2 local = vec2((screen.x - radii.x) / across, (radii.y - screen.y) / down) / z;
     if (mode == 1u) { return outline_slug(rec, hint, local, radii.z, border.z, hw); }
-    if (mode == 2u) {
-        uint subpixelLayout = uint(max(floor(uv.x + 0.5), 0.0));
+    if (mode == 2u || mode == 4u) {
+        uint subpixelLayout = mode == 4u ? 2u : uint(max(floor(uv.x + 0.5), 0.0));
         uint firMode = uint(max(floor(uv.y + 0.5), 0.0));
         if (subpixelLayout == 5u) {
             return outline_2d_rgb(rec, hint, local, radii.z, border.z, hw, screen, firMode, lcd_cov);

@@ -12,17 +12,27 @@ struct MacOSWindowOrigin {
     @MainActor init(window: NSWindow) {
         let content = window.contentRect(forFrameRect: window.frame)
         points = NSScreen.screens.first.map { Vec2(Float(content.minX), Float($0.frame.height - content.maxY)) }
-        pixels = Self.physicalTopLeft(of: content, scale: window.backingScaleFactor)
+        pixels = Self.physicalTopLeft(of: content, scale: Self.backingScale(of: window))
+    }
+
+    /// A hidden or prewarmed NSWindow can retain the scale of its last
+    /// ordered screen after a move. Prepare its next surface at the new scale.
+    @MainActor static func backingScale(of window: NSWindow) -> CGFloat {
+        let native = window.backingScaleFactor
+        if window.isVisible { return native }
+        return MacWindowGeometry.displayScale(for: window.frame, fallback: native,
+                                               screens: NSScreen.screens.map { ($0.frame, $0.backingScaleFactor) })
     }
 
     static func physicalTopLeft(of frame: CGRect, scale: CGFloat) -> (Int32, Int32) {
         let top = CGDisplayBounds(CGMainDisplayID()).height - frame.maxY
-        return (Int32((frame.minX * scale).rounded()), Int32((top * scale).rounded()))
+        return (MacWindowGeometry.physical(frame.minX, scale: scale),
+                MacWindowGeometry.physical(top, scale: scale))
     }
 
     @MainActor static func setPosition(of window: NSWindow?, x: CGFloat, y: CGFloat) {
         guard let window, x.isFinite, y.isFinite else { return }
-        let scale = window.backingScaleFactor
+        let scale = backingScale(of: window)
         let top = CGDisplayBounds(CGMainDisplayID()).height - y / scale
         window.setFrameTopLeftPoint(NSPoint(x: x / scale, y: top))
     }

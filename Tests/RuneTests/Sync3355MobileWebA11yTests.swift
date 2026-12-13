@@ -236,3 +236,45 @@ struct Sync3355MobileWebA11yTests {
         #expect((updated["runs"] as? [[String: Any]])?.first?["rect"] as? [Double] == [10, 20, 60, 12])
     }
 }
+
+extension Sync3355MobileWebA11yTests {
+    @Test func plainAndPositionedLinksShareValidationAndNeverRetargetInvalidHrefs() throws {
+        let text = "a b c d e f g h i"
+        let page = Self.page([(text, 0, 0, 8, 14)])
+        let targets = ["/chat", "?q", "#here", "./local", "../up", "opaque", "https://ok.test", "javascript:bad", "plain"]
+        var links = targets.enumerated().map { index, id in TextLink(index * 2..<(index * 2 + 1), id: id) }
+        links[0].help = " a  "
+        links[6].href = "javascript:bad"
+        links[8].href = "notes/42"
+        links[8].help = "  Read notes  "
+        for runs in [WebA11yPositionedRuns.plainRuns(path: "page", text: text, links: links),
+                     WebA11yPositionedRuns.runs(path: "page", text: page, links: links, scale: [1, 1])] {
+            #expect(runs.map(\.text).joined() == text)
+            #expect(runs.compactMap(\.link) == [0, 1, 2, 3, 4, 5, 8])
+            #expect(runs.compactMap(\.href) == ["/chat", "?q", "#here", "./local", "../up", "notes/42"])
+            #expect(runs.compactMap(\.description) == ["Read notes"])
+        }
+    }
+}
+
+extension Sync3355MobileWebA11yTests {
+    @MainActor @Test func hostAutomationControlsTheRuntimeSnapshot() throws {
+        struct Model { var query = TextEdit("initial") }
+        let spec = AppSpec<Model>(title: "Automation", size: Vec2(200, 100), state: Model()) { _, _ in
+            textInput(key: "search", \.query).singleLine().testId("query").size(140, 28)
+        }
+        var config = WebAppConfig()
+        config.webAutomation = true
+        config.testIdAttribute = "data-query"
+        let host = WebAppHost(spec: spec, config: config)
+        _ = host.renderScene(at: 0)
+        host.runtime.update { _, tx in tx.focus("search") }
+        _ = host.renderScene(at: 0.1)
+        #expect(host.runtime.testIdAttribute == "data-query")
+        #expect(host.runtime.a11yJSON(automation: false) == "[]")
+        let json = host.runtime.a11yJSON()
+        #expect(json.contains(#""g":"input""#))
+        #expect(json.contains(#""ti":"query""#))
+        #expect(json.contains(#""v":"initial""#))
+    }
+}

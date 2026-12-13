@@ -61,6 +61,24 @@ struct PixelsAlphaRenderingTests {
         try checkRedColumns(scene: scene, production: runtime.renderFrame(at: 0), expectedAlpha: expected)
     }
 
+    @Test func snappedCropClampsToItsOwnTexels() throws {
+        let pixels = Pixels()
+        pixels.set(width: 2, height: 1, rgba: [255, 0, 0, 255, 0, 0, 255, 0])
+        for width in [2, 4] {
+            let runtime = Runtime(state: (), viewport: Vec2(Float(width), 4), pixelScale: 1) { _, _ in
+                el().size(Float(width), 4).pixelsFit(pixels, .fill).surfaceSnapCropOrigin()
+            }
+            runtime.setSrgbBlend(true)
+            runtime.clearColor = .transparent
+            let scene = runtime.frame(at: 0)
+            let production = runtime.renderFrame(at: 0)
+            let draw = try #require(production.instances.first { $0.params.y == KIND_IMAGE })
+            #expect(draw.uv.z == Float(width) / 4)
+            #expect(draw.uv.x == draw.border.x && draw.border.z == draw.uv.x + 1)
+            try checkRedColumns(scene: scene, production: production, expectedAlpha: Array(repeating: 0, count: width))
+        }
+    }
+
     @Test("Interior, reversed and single-texel image crops preserve their sample positions")
     func directedAtlasCrops() throws {
         // Both crop edges lie inside atlas texel 2. The filter footprint still includes texel 1.

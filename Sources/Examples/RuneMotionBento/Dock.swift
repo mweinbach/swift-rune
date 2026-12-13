@@ -211,8 +211,9 @@ private func bentoTransfers(_ s: MotionBentoState, _ k: Kit) -> (El<MotionBentoS
                         k.rollingText(
                             key: "pct\(i)",
                             label,
-                            font: bentoNums(12.0, 560.0).aligned(.trailing),
-                            color: bentoColor(done ? ChaosColor.good : ChaosColor.text2)
+                            font: bentoNums(12.0, 560.0),
+                            color: bentoColor(done ? ChaosColor.good : ChaosColor.text2),
+                            trailing: true
                         )
                     )
             )

@@ -395,7 +395,7 @@ struct ShellAndTabStripTests {
             tabSize: 100,
             count: 3
         )
-        #expect(move1 == .moved(TabReorder(from: 0, to: 1)))
+        #expect(move1 == .moved(TabReorder(id: "t1", from: 0, to: 1)))
         #expect(drag.shift(forIndex: 1, itemExtent: 100) == -100)
 
         // Perpendicular tear-out fires past threshold for unpinned tab, respects pinned guard

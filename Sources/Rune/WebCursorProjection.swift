@@ -1,7 +1,7 @@
 import Foundation
 
 /// The browser owns the object URLs. Send each resident PNG once and release it on eviction.
-struct WebCursorProjection {
+final class WebCursorProjection {
     private struct Entry {
         var image: CursorImage
         var id: Int
@@ -19,7 +19,7 @@ struct WebCursorProjection {
     private var images: [Entry] = []
     private var nextID = 0
 
-    mutating func update(_ cursor: Cursor) -> Data? {
+    func update(_ cursor: Cursor) -> Data? {
         guard cursor != previous else { return nil }
         previous = cursor
         var value = Update()
@@ -39,7 +39,7 @@ struct WebCursorProjection {
                     value.png = Data(image.bytes)
                 } catch {
                     value.css = "default"
-                    value.error = "Rune cursor image (\(image.bytes.count) bytes) shows the arrow: \(error)"
+                    value.error = image.reportRejection(error)
                 }
             }
         default:

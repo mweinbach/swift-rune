@@ -1,5 +1,5 @@
 // Build from a Visual Studio developer prompt in the package root:
-// cl /nologo /std:c++17 /EHsc /I Sources/CRuneWin32/include Tests/Support/WindowsDrag/Smoke.cpp /link ole32.lib shell32.lib shlwapi.lib comctl32.lib user32.lib gdi32.lib uuid.lib
+// cl /nologo /std:c++17 /EHsc /I Sources/CRuneWin32/include Tests/Support/WindowsDrag/Smoke.cpp Sources/CRuneWin32/PromisedDataObject.cpp /link ole32.lib shell32.lib shlwapi.lib comctl32.lib user32.lib gdi32.lib uuid.lib
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <ole2.h>
@@ -119,6 +119,7 @@ static RuneWinDragPayload payload() {
 static HWND source;
 static ProbeTarget *controlledTarget;
 static bool cancelInLoop;
+static bool rejectInLoop;
 static bool expectedMute;
 static bool manual;
 static bool dragging;
@@ -129,6 +130,10 @@ static HRESULT WINAPI fixtureDragLoop(IDataObject *object, IDropSource *driver, 
     if (driver->QueryContinueDrag(FALSE, MK_LBUTTON) != S_OK ||
         driver->GiveFeedback(DROPEFFECT_COPY) != DRAGDROP_S_USEDEFAULTCURSORS) return E_UNEXPECTED;
     if (cancelInLoop) return driver->QueryContinueDrag(TRUE, MK_LBUTTON);
+    if (rejectInLoop) {
+        *effect = DROPEFFECT_NONE;
+        return driver->QueryContinueDrag(FALSE, 0);
+    }
 
     POINTL point = {5, 5};
     *effect = allowed;
@@ -173,7 +178,11 @@ static bool checkDrop(ProbeTarget &target, DWORD requested) {
     if (!rune_win_drag_begin(source, &p, Completion::record, &result)) return false;
     memset(text, 0xa5, sizeof(text));
     while (!result.calls && GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
-    if (cancelInLoop) return result.calls == 1 && result.effect == DROPEFFECT_NONE && !target.dropped;
+    if (cancelInLoop || rejectInLoop) {
+        uint32_t expected = cancelInLoop ? 0x200 : 0x100;
+        printf("Expected %s, completed %#x\n", cancelInLoop ? "Escape" : "unaccepted release", result.effect);
+        return result.calls == 1 && result.effect == expected && !target.dropped;
+    }
     printf("requested %lu, completed %lu, entries %u, drops %u, validated formats %s\n",
            requested, (unsigned long)result.effect, target.entered, target.dropped, target.payloadOK ? "yes" : "no");
     return result.calls == 1 && result.effect == requested && target.dropped == 1 && target.payloadOK;
@@ -232,6 +241,9 @@ int main(int argc, char **argv) {
         cancelInLoop = true;
         expectedMute = true;
         dropsOK = checkDrop(target, DROPEFFECT_COPY) && !rune_win_drag_mutes_local_targets();
+        cancelInLoop = false;
+        rejectInLoop = true;
+        dropsOK = dropsOK && checkDrop(target, DROPEFFECT_COPY) && !rune_win_drag_mutes_local_targets();
     }
     Completion destroyed;
     if (!rune_win_drag_begin(source, &p, Completion::record, &destroyed)) return 9;

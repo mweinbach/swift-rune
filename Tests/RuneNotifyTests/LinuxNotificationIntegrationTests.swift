@@ -11,8 +11,27 @@ import Testing
 struct LinuxNotificationIntegrationTests {
     @Test func actionReplyReplacementAndRemoval() throws {
         let service = NotificationService()
+        let changed = DispatchSemaphore(value: 0)
+        let changes = NotifyLock(initialState: [NotificationPermission]())
+        service.onPermissionChange { current in
+            // Reading or replacing a handler from its callback must be safe.
+            changes.withLock { $0.append(current) }
+            changed.signal()
+        }
+        defer { service.clearPermissionChangeHandler() }
+        service.prepare()
+        let ready = DispatchSemaphore(value: 0)
+        service.permission { status in
+            #expect(status == .allowed)
+            ready.signal()
+        }
+        try #require(ready.wait(timeout: .now() + 5) == .success)
+        try #require(changed.wait(timeout: .now() + 5) == .success)
         #expect(service.isAvailable)
-        try service.registerWithResult(.init(id: "dev.rune.notify.test", name: "Rune Fixture")).get()
+        try service.registerWithResult(
+            .init(id: "dev.rune.notify.test", name: "Rune Fixture")
+            .icon("/usr/lib/rune/icon.ico").iconName("org.example.Rune")
+        ).get()
         let event = DispatchSemaphore(value: 0)
         let clicks = NotifyLock(initialState: [NotificationClick]())
         let testWindow: UInt32 = 0x72756E65
@@ -45,17 +64,39 @@ struct LinuxNotificationIntegrationTests {
         var updated = note
         updated.title = "Two"
         updated.info = [("thread", "β")]
+        updated.group = "dev.rune.chat"
+        updated.expiresAfter = .milliseconds(3210)
+        updated.urgency = .passive
+        updated.sound = .default
+        updated.image = .rgba(width: 1, height: 1, pixels: [10, 20, 30, 150])
         #expect(service.post(updated))
         #expect(event.wait(timeout: .now() + 5) == .success)
         #expect(clicks.withLock { $0.last?.input(for: "compose") } == "你好 🦦")
         #expect(clicks.withLock { $0.last?.get("thread") } == "β")
         #expect(clicks.withLock { $0.last?.id } == "n-🦦")
-        service.remove(ids: ["n-🦦", "unknown"])
+        let listed = DispatchSemaphore(value: 0)
+        let summaries = NotifyLock(initialState: [DeliveredNotification]())
+        service.delivered { values in
+            summaries.withLock { $0 = values }
+            listed.signal()
+        }
+        try #require(listed.wait(timeout: .now() + 5) == .success)
+        #expect(summaries.withLock { $0 } == [DeliveredNotification(id: note.id, group: "dev.rune.chat", title: "Two")])
+        service.removeGroup("dev.rune.chat")
+        service.remove(ids: ["unknown"])
         #expect(service.post(note))
         #expect(event.wait(timeout: .now() + 5) == .success)
         #expect(clicks.withLock { $0.last?.action } == nil)
         #expect(clicks.withLock { $0.count } == 3)
         service.remove(ids: ["n-🦦"])
+        // The fixture releases the daemon name, reacquires it with explicit
+        // denial, then repeats with normal permissions. No polling from the
+        // app should be required for any of these transitions.
+        for _ in 0..<4 {
+            try #require(changed.wait(timeout: .now() + 5) == .success)
+        }
+        #expect(changes.withLock { $0 } == [.allowed, .unavailable, .denied, .unavailable, .allowed])
+        #expect(service.isAvailable)
     }
 }
 #endif

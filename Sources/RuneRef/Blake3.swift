@@ -249,28 +249,36 @@ public enum Blake3 {
 
     /// Computes the 32-byte BLAKE3 digest of `bytes`.
     public static func hash(_ bytes: [UInt8]) -> [UInt8] {
+        hash(chunks: [bytes])
+    }
+
+    /// Hash the concatenation of a sequence of buffers without copying their
+    /// contents to a contiguous temporary. Empty buffers have no effect.
+    public static func hash(chunks: [[UInt8]]) -> [UInt8] {
         var chunkState = ChunkState(keyWords: iv, chunkCounter: 0, flags: 0)
         var cvStack: [[UInt32]] = []
-        var offset = 0
+        for bytes in chunks {
+            var offset = 0
 
-        while offset < bytes.count {
-            if chunkState.len == chunkLen {
-                let chunkCV = chunkState.output().chainingValue()
-                let totalChunks = chunkState.chunkCounter + 1
-                var total = totalChunks
-                var cv = chunkCV
-                while (total & 1) == 0 {
-                    let left = cvStack.removeLast()
-                    cv = parentCV(leftChildCV: left, rightChildCV: cv, keyWords: iv, flags: 0)
-                    total >>= 1
+            while offset < bytes.count {
+                if chunkState.len == chunkLen {
+                    let chunkCV = chunkState.output().chainingValue()
+                    let totalChunks = chunkState.chunkCounter + 1
+                    var total = totalChunks
+                    var cv = chunkCV
+                    while (total & 1) == 0 {
+                        let left = cvStack.removeLast()
+                        cv = parentCV(leftChildCV: left, rightChildCV: cv, keyWords: iv, flags: 0)
+                        total >>= 1
+                    }
+                    cvStack.append(cv)
+                    chunkState = ChunkState(keyWords: iv, chunkCounter: totalChunks, flags: 0)
                 }
-                cvStack.append(cv)
-                chunkState = ChunkState(keyWords: iv, chunkCounter: totalChunks, flags: 0)
+                let want = chunkLen - chunkState.len
+                let take = min(want, bytes.count - offset)
+                chunkState.update(bytes[offset..<(offset + take)])
+                offset += take
             }
-            let want = chunkLen - chunkState.len
-            let take = min(want, bytes.count - offset)
-            chunkState.update(bytes[offset..<(offset + take)])
-            offset += take
         }
 
         var output = chunkState.output()
@@ -289,7 +297,12 @@ public enum Blake3 {
 
     /// Computes the lowercase 64-character hexadecimal BLAKE3 digest of `bytes`.
     public static func hashHex(_ bytes: [UInt8]) -> String {
-        let digest = hash(bytes)
+        hashHex(chunks: [bytes])
+    }
+
+    /// Lowercase hexadecimal BLAKE3 digest over a collection of buffers.
+    public static func hashHex(chunks: [[UInt8]]) -> String {
+        let digest = hash(chunks: chunks)
         let hexDigits = Array("0123456789abcdef".utf8)
         var out = [UInt8]()
         out.reserveCapacity(digest.count * 2)

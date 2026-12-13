@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -167,3 +168,4 @@ enum JourneyParser {
         c.stroke(mouth, closed: false, width: 1.3, color: line)
     }
 }
+#endif

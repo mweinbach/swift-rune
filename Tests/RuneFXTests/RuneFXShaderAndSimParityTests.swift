@@ -59,7 +59,9 @@ struct RuneFXShaderAndSimParityTests {
         #expect(claims.count == 2)
 
         _ = claimAt(SIMD2<Float>(1, 0), frame: 3)
-        claims.removeAll { !$0.isAlive(at: 4) }
+        claims.removeAll { !$0.isAlive(at: 3 + FireSim.gridGraceFrames) }
+        #expect(claims.count == 2)
+        claims.removeAll { !$0.isAlive(at: 4 + FireSim.gridGraceFrames) }
         #expect(claims.count == 1)
         #expect(claims[0].origin == SIMD2<Float>(1, 0))
 
@@ -457,6 +459,7 @@ struct RuneFXShaderAndSimParityTests {
         let w = 64
         let h = 96
         let renderer = try FxRenderer(device: device, pixelFormat: .rgba16Float, options: FxOptions(dither: false, srgbBlend: false))
+        renderer.setFireSimSyncWarmup(true)
         renderer.setFireSim(true)
         let target = try makeSharedTexture(device: device, width: w, height: h)
 

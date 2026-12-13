@@ -15,7 +15,9 @@ import simd
 enum ShapeGradientPaint {
     /// `(a, b, c, aaMask, premultipliedFill)` for one triangle in device pixels.
     typealias Emit = (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, UInt32, SIMD4<Float>) -> Void
-    typealias Triangle = (indices: [Int], aaMask: UInt8)
+    typealias Triangle = ShapeTriangulate.Triangle
+    typealias PremulStops = GradientBuffer<(Float, SIMD4<Float>)>
+    typealias ClipPoly = GradientBuffer<ClipVert>
 
     static let maxLinearCuts = 256
     static let maxRadialRings = 40
@@ -23,7 +25,7 @@ enum ShapeGradientPaint {
     static let maxRadialSectors = 40
     static let areaEps: Float = 1e-4
 
-    private struct ClipVert {
+    struct ClipVert {
         var p: SIMD2<Float>
         var t: Float
         var edgeAA: Bool
@@ -44,17 +46,21 @@ enum ShapeGradientPaint {
     }
 
     /// Premultiplies every gradient stop once for this paint opacity and blending space (`premul_stops`).
-    static func premulStops(_ gradient: ShapeGradient, opacity: Float, srgb: Bool) -> [(Float, SIMD4<Float>)] {
-        gradient.stops.map { ($0.offset, premul($0.color, opacity: opacity, srgb: srgb)) }
+    static func premulStops(_ gradient: ShapeGradient, opacity: Float, srgb: Bool) -> PremulStops {
+        var result = PremulStops(repeating: (0, .zero), capacity: gradient.stops.count)
+        for stop in gradient.stops {
+            result.append((stop.offset, premul(stop.color, opacity: opacity, srgb: srgb)))
+        }
+        return result
     }
 
     @inline(__always)
     static func maxChannelDiff(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> Float {
-        let d = abs(a - b)
-        return max(max(d.x, d.y), max(d.z, d.w))
+        let d = a - b
+        return max(max(abs(d.x), abs(d.y)), max(abs(d.z), abs(d.w)))
     }
 
-    static func samplePremul(_ stops: [(Float, SIMD4<Float>)], _ t: Float) -> SIMD4<Float> {
+    static func samplePremul(_ stops: PremulStops, _ t: Float) -> SIMD4<Float> {
         guard let first = stops.first, let last = stops.last else { return .zero }
         if t <= first.0 { return first.1 }
         if t >= last.0 { return last.1 }
@@ -101,19 +107,20 @@ enum ShapeGradientPaint {
     }
 
     /// The analytic `KIND_RADIAL` spans for an unrotated `rectGradient` at `rectPx = [x0, y0, w, h]`,
-    /// or `nil` when the caller should triangulate and slice instead (`try_push_rect_gradient`).
-    /// An empty array means the gradient paints nothing.
+    /// returning false if the caller should triangulate and slice instead.
+    /// Stream stop pairs directly into the frame to avoid an intermediate array.
     static func rectSpans(
         rectPx: SIMD4<Float>,
         origin: SIMD2<Float>,
         k: SIMD2<Float>,
         gradient: ShapeGradient,
         opacity: Float,
-        srgb: Bool
-    ) -> [RectSpan]? {
+        srgb: Bool,
+        emit: (RectSpan) -> Void
+    ) -> Bool {
         let (x0, y0, bw, bh) = (rectPx.x, rectPx.y, rectPx.z, rectPx.w)
-        let stops = premulStops(gradient, opacity: opacity, srgb: srgb)
-        if stops.count < 2 { return [] }
+        let stops = gradient.stops
+        if stops.count < 2 { return true }
         let uv: SIMD4<Float>
         switch gradient.kind {
         case let .linearAngle(angle):
@@ -125,19 +132,22 @@ enum ShapeGradientPaint {
             let cy = (origin.y + center.y * k.y) - y0
             uv = SIMD4<Float>(cx, cy, max(radius.x * k.x, 1e-3), max(radius.y * k.y, 1e-3))
         default:
-            return nil
+            return false
         }
         let segs = stops.count - 1
-        var out: [RectSpan] = []
+        var previous = premul(stops[0].color, opacity: opacity, srgb: srgb)
         for seg in 0..<segs {
-            let (t0v, c0) = stops[seg]
-            let (t1v, c1) = stops[seg + 1]
+            let t0v = stops[seg].offset
+            let t1v = stops[seg + 1].offset
+            let c0 = previous
+            let c1 = premul(stops[seg + 1].color, opacity: opacity, srgb: srgb)
+            previous = c1
             if c0.w <= 0.0005 && c1.w <= 0.0005 { continue }
             let t0 = t0v + (seg > 0 ? 2 : 0)
             let t1 = t1v + (seg + 1 < segs ? 2 : 0)
-            out.append(RectSpan(fill: c0, border: c1, params: SIMD4<Float>(t0, KIND_RADIAL, 0, t1), uv: uv))
+            emit(RectSpan(fill: c0, border: c1, params: SIMD4<Float>(t0, KIND_RADIAL, 0, t1), uv: uv))
         }
-        return out
+        return true
     }
 
     // MARK: Triangle meshes
@@ -159,47 +169,51 @@ enum ShapeGradientPaint {
         if tris.isEmpty || verts.isEmpty || gradient.isEmpty { return }
         let stops = premulStops(gradient, opacity: opacity, srgb: srgb)
         if stops.allSatisfy({ $0.1.w <= 0.0005 }) { return }
-        let ptsPx = verts.map(at)
-        var uniform = true
-        for i in 0..<max(0, stops.count - 1) where maxChannelDiff(stops[i].1, stops[i + 1].1) > 1e-4 {
-            uniform = false
-            break
-        }
-        if uniform {
-            solidMesh(ptsPx, tris, stops[0].1, emit)
-            return
-        }
-        switch gradient.kind {
-        case let .linear(start, end):
-            pushLinear(ptsPx, tris, at(start), at(end), stops, emit)
-        case let .linearAngle(angle):
-            var (x0, y0, x1, y1) = (Float.infinity, Float.infinity, -Float.infinity, -Float.infinity)
-            for v in verts {
-                let p = atUpright(v)
-                if p.x.isFinite && p.y.isFinite {
-                    x0 = min(x0, p.x); y0 = min(y0, p.y)
-                    x1 = max(x1, p.x); y1 = max(y1, p.y)
+        ShapeGradientScratch.withScratch { scratch in
+            scratch.points.reserveCapacity(verts.count)
+            for vertex in verts { scratch.points.append(at(vertex)) }
+            let ptsPx = scratch.points
+            var uniform = true
+            for i in 0..<max(0, stops.count - 1) where maxChannelDiff(stops[i].1, stops[i + 1].1) > 1e-4 {
+                uniform = false
+                break
+            }
+            if uniform {
+                solidMesh(ptsPx, tris, stops[0].1, emit)
+                return
+            }
+            switch gradient.kind {
+            case let .linear(start, end):
+                pushLinear(scratch, tris, at(start), at(end), stops, emit)
+            case let .linearAngle(angle):
+                var (x0, y0, x1, y1) = (Float.infinity, Float.infinity, -Float.infinity, -Float.infinity)
+                for v in verts {
+                    let p = atUpright(v)
+                    if p.x.isFinite && p.y.isFinite {
+                        x0 = min(x0, p.x); y0 = min(y0, p.y)
+                        x1 = max(x1, p.x); y1 = max(y1, p.y)
+                    }
                 }
+                if !x0.isFinite { return }
+                let (bw, bh) = (max(x1 - x0, 0), max(y1 - y0, 0))
+                let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+                let (dx, dy) = (sinf(angle), -cosf(angle))
+                let halfSpan = (abs(dx) * bw + abs(dy) * bh) * 0.5
+                var p0 = SIMD2<Float>(cx - dx * halfSpan, cy - dy * halfSpan)
+                var p1 = SIMD2<Float>(cx + dx * halfSpan, cy + dy * halfSpan)
+                if let (turnAngle, pivot) = directTurn {
+                    let (ts, tc) = (sinf(turnAngle), cosf(turnAngle))
+                    p0 = rotPx(p0, pivot, ts, tc)
+                    p1 = rotPx(p1, pivot, ts, tc)
+                }
+                pushLinear(scratch, tris, p0, p1, stops, emit)
+            case let .radial(center, radius, rotation):
+                let (rs, rc) = (sinf(rotation), cosf(rotation))
+                let centerPx = at(center)
+                let uEnd = at(Vec2(center.x + radius.x * rc, center.y + radius.x * rs))
+                let vEnd = at(Vec2(center.x - radius.y * rs, center.y + radius.y * rc))
+                pushRadial(scratch, tris, centerPx, uEnd - centerPx, vEnd - centerPx, stops, emit)
             }
-            if !x0.isFinite { return }
-            let (bw, bh) = (max(x1 - x0, 0), max(y1 - y0, 0))
-            let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5)
-            let (dx, dy) = (sinf(angle), -cosf(angle))
-            let halfSpan = (abs(dx) * bw + abs(dy) * bh) * 0.5
-            var p0 = SIMD2<Float>(cx - dx * halfSpan, cy - dy * halfSpan)
-            var p1 = SIMD2<Float>(cx + dx * halfSpan, cy + dy * halfSpan)
-            if let (turnAngle, pivot) = directTurn {
-                let (ts, tc) = (sinf(turnAngle), cosf(turnAngle))
-                p0 = rotPx(p0, pivot, ts, tc)
-                p1 = rotPx(p1, pivot, ts, tc)
-            }
-            pushLinear(ptsPx, tris, p0, p1, stops, emit)
-        case let .radial(center, radius, rotation):
-            let (rs, rc) = (sinf(rotation), cosf(rotation))
-            let centerPx = at(center)
-            let uEnd = at(Vec2(center.x + radius.x * rc, center.y + radius.x * rs))
-            let vEnd = at(Vec2(center.x - radius.y * rs, center.y + radius.y * rc))
-            pushRadial(ptsPx, tris, centerPx, uEnd - centerPx, vEnd - centerPx, stops, emit)
         }
     }
 
@@ -210,9 +224,12 @@ enum ShapeGradientPaint {
     }
 
     /// Band boundaries along `t` for `stops`, bounded by colour resolution and pixel span (`build_cuts`).
-    static func buildCuts(_ stops: [(Float, SIMD4<Float>)], spanPx: Float, maxCuts: Int, minBandPx: Float, colorRes: Float) -> [Float] {
-        var rawSteps: [Int] = []
-        rawSteps.reserveCapacity(stops.count)
+    private static func buildCuts(
+        _ stops: PremulStops, spanPx: Float, maxCuts: Int, minBandPx: Float, colorRes: Float,
+        rawSteps: inout [Int], cuts: inout [Float]
+    ) {
+        rawSteps.removeAll(keepingCapacity: true)
+        rawSteps.reserveCapacity(stops.count - 1)
         var totalSteps = 0
         for i in 0..<max(0, stops.count - 1) {
             let (t0, c0) = stops[i]
@@ -227,15 +244,17 @@ enum ShapeGradientPaint {
             if diff <= 1e-4 {
                 steps = 1
             } else {
-                let byColor = Int(ceilf(diff * colorRes))
-                let byPx = Int(ceilf((dt * spanPx) / minBandPx))
-                steps = min(max(min(byColor, byPx), 1), maxCuts)
+                let byColor = ceilf(diff * colorRes)
+                let byPx = ceilf((dt * spanPx) / minBandPx)
+                steps = Int(min(Float(maxCuts), max(1, min(byColor, byPx))))
             }
             totalSteps += steps
             rawSteps.append(steps)
         }
         let scale: Float = totalSteps > maxCuts ? Float(maxCuts) / Float(totalSteps) : 1
-        var cuts: [Float] = [stops[0].0]
+        cuts.removeAll(keepingCapacity: true)
+        cuts.reserveCapacity(min(totalSteps, maxCuts) + stops.count + 2)
+        cuts.append(stops[0].0)
         for i in 0..<rawSteps.count {
             let (t0, t1) = (stops[i].0, stops[i + 1].0)
             let steps = rawSteps[i]
@@ -249,7 +268,11 @@ enum ShapeGradientPaint {
         }
         let lastT = stops[stops.count - 1].0
         if let prev = cuts.last, lastT > prev + 1e-6 { cuts.append(lastT) }
-        return cuts
+    }
+
+    @inline(__always)
+    private static func coincident(_ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Bool {
+        abs(a.x - b.x) <= 1e-5 && abs(a.y - b.y) <= 1e-5
     }
 
     /// Canonical interpolation along edge `a..b` at `t = cut`, always oriented `lo.t < hi.t` so both
@@ -262,14 +285,16 @@ enum ShapeGradientPaint {
         return SIMD2<Float>(lo.p.x + (hi.p.x - lo.p.x) * u, lo.p.y + (hi.p.y - lo.p.y) * u)
     }
 
-    private static func clipPolyT(_ input: [ClipVert], _ out: inout [ClipVert], _ cut: Float, keepGE: Bool) {
-        out.removeAll(keepingCapacity: true)
+    /// True if clipping needed no subsequent coincident-edge cleanup.
+    @discardableResult
+    static func clipPolyT(_ input: ClipPoly, _ out: inout ClipPoly, _ cut: Float, keepGE: Bool) -> Bool {
+        out.truncate(0)
         let n = input.count
-        if n < 3 { return }
+        if n < 3 { return true }
+        var cur = input[0]
+        var inCur = keepGE ? cur.t >= cut : cur.t <= cut
         for i in 0..<n {
-            let cur = input[i]
-            let nxt = input[(i + 1) % n]
-            let inCur = keepGE ? cur.t >= cut : cur.t <= cut
+            let nxt = input[i + 1 == n ? 0 : i + 1]
             let inNxt = keepGE ? nxt.t >= cut : nxt.t <= cut
             switch (inCur, inNxt) {
             case (true, true):
@@ -282,6 +307,8 @@ enum ShapeGradientPaint {
             case (false, false):
                 break
             }
+            cur = nxt
+            inCur = inNxt
         }
         // Remove consecutive coincident vertices, dropping the predecessor so the survivor keeps
         // the outgoing edge's AA flag.
@@ -290,14 +317,15 @@ enum ShapeGradientPaint {
         for read in 0..<len {
             let next = out[(read + 1) % len]
             let cur = out[read]
-            if abs(cur.p.x - next.p.x) <= 1e-5 && abs(cur.p.y - next.p.y) <= 1e-5 { continue }
+            if coincident(cur.p, next.p) { continue }
             out[write] = cur
             write += 1
         }
-        out.removeLast(len - write)
+        out.truncate(write)
+        return write == len
     }
 
-    private static func clipFan(_ poly: [ClipVert], _ fill: SIMD4<Float>, _ emit: Emit) {
+    private static func clipFan(_ poly: ClipPoly, _ fill: SIMD4<Float>, _ emit: Emit) {
         if poly.count < 3 || fill.w <= 0.0005 { return }
         let last = poly.count - 1
         for j in 1..<last {
@@ -309,9 +337,10 @@ enum ShapeGradientPaint {
     }
 
     private static func pushLinear(
-        _ ptsPx: [SIMD2<Float>], _ tris: [Triangle], _ p0: SIMD2<Float>, _ p1: SIMD2<Float>,
-        _ stops: [(Float, SIMD4<Float>)], _ emit: Emit
+        _ scratch: ShapeGradientScratch, _ tris: [Triangle], _ p0: SIMD2<Float>, _ p1: SIMD2<Float>,
+        _ stops: PremulStops, _ emit: Emit
     ) {
+        let ptsPx = scratch.points
         let axis = p1 - p0
         let lenSq = axis.x * axis.x + axis.y * axis.y
         if !lenSq.isFinite || lenSq <= 1e-8 {
@@ -320,16 +349,24 @@ enum ShapeGradientPaint {
         }
         let lenPx = lenSq.squareRoot()
         let invLenSq = 1 / lenSq
-        let tVals = ptsPx.map { p in ((p.x - p0.x) * axis.x + (p.y - p0.y) * axis.y) * invLenSq }
-        let cuts = buildCuts(stops, spanPx: lenPx, maxCuts: maxLinearCuts, minBandPx: 2, colorRes: 96)
+        scratch.projections.reserveCapacity(ptsPx.count)
+        for p in ptsPx {
+            scratch.projections.append(((p.x - p0.x) * axis.x + (p.y - p0.y) * axis.y) * invLenSq)
+        }
+        buildCuts(stops, spanPx: lenPx, maxCuts: maxLinearCuts, minBandPx: 2, colorRes: 96,
+                  rawSteps: &scratch.rawSteps, cuts: &scratch.cuts)
+        let tVals = scratch.projections
+        let cuts = scratch.cuts
         let tFirst = cuts[0]
         let tLast = cuts[cuts.count - 1]
         let firstFill = stops[0].1
         let lastFill = stops[stops.count - 1].1
-        var bufA: [ClipVert] = []
-        var bufB: [ClipVert] = []
-        bufA.reserveCapacity(8)
-        bufB.reserveCapacity(8)
+        let bandCount = cuts.count - 1
+        let cacheCount = tris.count > 1 ? min(bandCount, ShapeGradientScratch.maxBands) : 0
+        let seed = ClipVert(p: .zero, t: 0, edgeAA: false)
+        var base = ClipPoly(repeating: seed)
+        var bufA = ClipPoly(repeating: seed)
+        var bufB = ClipPoly(repeating: seed)
 
         for t in tris {
             let (ia, ib, ic) = (t.indices[0], t.indices[1], t.indices[2])
@@ -347,34 +384,60 @@ enum ShapeGradientPaint {
                 tri(a, b, c, aa, lastFill, emit)
                 continue
             }
-            let base = [
-                ClipVert(p: a, t: ta, edgeAA: aa & 1 != 0),
-                ClipVert(p: b, t: tb, edgeAA: aa & 2 != 0),
-                ClipVert(p: c, t: tc, edgeAA: aa & 4 != 0),
-            ]
-            if tMin < tFirst {
+            base.truncate(0)
+            base.append(ClipVert(p: a, t: ta, edgeAA: aa & 1 != 0))
+            base.append(ClipVert(p: b, t: tb, edgeAA: aa & 2 != 0))
+            base.append(ClipVert(p: c, t: tc, edgeAA: aa & 4 != 0))
+            let clean = !coincident(a, b) && !coincident(b, c) && !coincident(c, a)
+            if tMin < tFirst && firstFill.w > 0.0005 {
                 clipPolyT(base, &bufA, tFirst, keepGE: false)
                 clipFan(bufA, firstFill, emit)
             }
-            // `partition_point(|v| v <= t_min).saturating_sub(1)`
-            var pp = 0
-            while pp < cuts.count && cuts[pp] <= tMin { pp += 1 }
-            let startSeg = max(pp - 1, 0)
-            var k = startSeg
-            while k < cuts.count - 1 {
-                let lo = cuts[k]
-                let hi = cuts[k + 1]
-                k += 1
+            if cacheCount > 0 && scratch.bands.isEmpty {
+                scratch.bands.reserveCapacity(cacheCount)
+                scratch.bands.append(contentsOf: repeatElement(nil, count: cacheCount))
+            }
+            var low = 0, high = cuts.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if cuts[mid] <= tMin { low = mid + 1 } else { high = mid }
+            }
+            for k in max(low - 1, 0)..<bandCount {
+                let lo = cuts[k], hi = cuts[k + 1]
                 if lo >= tMax { break }
                 if hi <= tMin { continue }
-                let fill = samplePremul(stops, (lo + hi) * 0.5)
+                let fill: SIMD4<Float>
+                if k < cacheCount, let cached = scratch.bands[k] {
+                    fill = cached
+                } else {
+                    fill = samplePremul(stops, (lo + hi) * 0.5)
+                    if k < cacheCount { scratch.bands[k] = fill }
+                }
                 if fill.w <= 0.0005 { continue }
-                clipPolyT(base, &bufA, lo, keepGE: true)
-                if bufA.count < 3 { continue }
-                clipPolyT(bufA, &bufB, hi, keepGE: false)
+                // A half-plane wholly containing this clean polygon is a
+                // no-op. Dirty inputs must still remove coincident edges.
+                let withinHi = tMax <= hi && lo <= hi
+                if tMin >= lo && clean {
+                    if withinHi {
+                        tri(a, b, c, aa & 7, fill, emit)
+                        break
+                    }
+                    clipPolyT(base, &bufB, hi, keepGE: false)
+                } else {
+                    let cleanLo = clipPolyT(base, &bufA, lo, keepGE: true)
+                    if bufA.count < 3 {
+                        if withinHi { break }
+                        continue
+                    }
+                    if withinHi && cleanLo {
+                        clipFan(bufA, fill, emit)
+                        break
+                    }
+                    clipPolyT(bufA, &bufB, hi, keepGE: false)
+                }
                 clipFan(bufB, fill, emit)
             }
-            if tMax > tLast {
+            if tMax > tLast && lastFill.w > 0.0005 {
                 clipPolyT(base, &bufA, tLast, keepGE: true)
                 clipFan(bufA, lastFill, emit)
             }
@@ -423,7 +486,7 @@ enum ShapeGradientPaint {
         for read in 0..<len {
             let next = out[(read + 1) % len]
             let cur = out[read]
-            if abs(cur.p.x - next.p.x) <= 1e-5 && abs(cur.p.y - next.p.y) <= 1e-5 { continue }
+            if coincident(cur.p, next.p) { continue }
             out[write] = cur
             write += 1
         }
@@ -446,9 +509,10 @@ enum ShapeGradientPaint {
     }
 
     private static func pushRadial(
-        _ ptsPx: [SIMD2<Float>], _ tris: [Triangle], _ centerPx: SIMD2<Float>, _ uPx: SIMD2<Float>, _ vPx: SIMD2<Float>,
-        _ stops: [(Float, SIMD4<Float>)], _ emit: Emit
+        _ scratch: ShapeGradientScratch, _ tris: [Triangle], _ centerPx: SIMD2<Float>, _ uPx: SIMD2<Float>, _ vPx: SIMD2<Float>,
+        _ stops: PremulStops, _ emit: Emit
     ) {
+        let ptsPx = scratch.points
         let det = uPx.x * vPx.y - uPx.y * vPx.x
         if !det.isFinite || abs(det) <= 1e-6 {
             solidMesh(ptsPx, tris, stops[stops.count - 1].1, emit)
@@ -466,16 +530,18 @@ enum ShapeGradientPaint {
             if r.isFinite { maxR = max(maxR, r) }
         }
         let radiusPx = max(hypotf(uPx.x, uPx.y), hypotf(vPx.x, vPx.y))
-        let sectors = min(max(Int(ceilf(radiusPx * 0.4)), minRadialSectors), maxRadialSectors)
-        let invCosHalf = 1 / cosf(Float.pi / Float(sectors))
+        let sectors = Int(min(Float(maxRadialSectors), max(Float(minRadialSectors), ceilf(radiusPx * 0.4))))
+        let invCosHalf = 1 / cosf(Float(Double.pi) / Float(sectors))
 
-        var cuts = buildCuts(stops, spanPx: radiusPx, maxCuts: maxRadialRings, minBandPx: 3, colorRes: 48)
-        if cuts[0] > 1e-6 { cuts.insert(0, at: 0) }
-        let innerEnd = cuts[cuts.count - 1]
-        if maxR > innerEnd { cuts.append((maxR * invCosHalf) * 1.02 + 1) }
+        buildCuts(stops, spanPx: radiusPx, maxCuts: maxRadialRings, minBandPx: 3, colorRes: 48,
+                  rawSteps: &scratch.rawSteps, cuts: &scratch.cuts)
+        if scratch.cuts[0] > 1e-6 { scratch.cuts.insert(0, at: 0) }
+        let innerEnd = scratch.cuts[scratch.cuts.count - 1]
+        if maxR > innerEnd { scratch.cuts.append((maxR * invCosHalf) * 1.02 + 1) }
+        let cuts = scratch.cuts
 
         let dirs: [SIMD2<Float>] = (0..<sectors).map { j in
-            let a = 2 * Float.pi * (Float(j) / Float(sectors))
+            let a = Float(2 * Double.pi) * (Float(j) / Float(sectors))
             let (s, c) = (sinf(a), cosf(a))
             return SIMD2<Float>(c * uPx.x + s * vPx.x, c * uPx.y + s * vPx.y)
         }
@@ -560,46 +626,6 @@ enum ShapeGradientPaint {
     }
 }
 
-// MARK: - Layer-free shape rotation
-
-extension ShapeGradientPaint {
-    /// Whether a rotated element is a pure vector-shape leaf whose geometry can turn directly about
-    /// its pivot without allocating an offscreen turned layer (`can_direct_rotate_shape`,
-    /// `runtime/paint/helpers.rs`, `8fd139591`).
-    ///
-    /// Swift folds the turn into the element's one scope layer together with opacity, blur and
-    /// cutouts, so `needsOtherLayer` (any non-rotation reason to isolate) also keeps the turned
-    /// layer: the layer's upright bounds would otherwise clip the turned geometry.
-    static func canDirectRotateShape<S>(
-        el: El<S>,
-        isLeaf: Bool,
-        ownRounded: Bool,
-        effBlur: Float,
-        cacheEligible: Bool,
-        needsOtherLayer: Bool,
-        hasClipScope: Bool,
-        effBg: Color,
-        hasBorderColor: Bool,
-        hasBoxGradient: Bool,
-        hasEffect: Bool,
-        isSticky: Bool
-    ) -> Bool {
-        guard !el.shapes.isEmpty || el._cold?.shapeBuilder != nil else { return false }
-        guard isLeaf, !ownRounded, effBlur <= 0, !cacheEligible, !needsOtherLayer, !hasClipScope, !isSticky else { return false }
-        guard effBg.a == 0, el.hoverBg == nil, el.pressColor == nil,
-              el._cold?.hoverFill == nil, el._cold?.pressFill == nil,
-              el.borderWidth == 0, !hasBorderColor, !hasBoxGradient, el.shadows.isEmpty else { return false }
-        guard el.iconPayload == nil, el.imagePayload == nil, el.pixelsPayload == nil, el.surfacePayload == nil,
-              el.terminalGridPayload == nil, !hasEffect, el.backdropBlur == 0,
-              el._cold?.systemMaterialParams == nil else { return false }
-        guard el.plainText?.isEmpty ?? true, el.richSpans == nil, el.liveText == nil,
-              el.role != .textInput, !el.hasEditLens else { return false }
-        guard el.clipRadius == nil, el.clipCorners == nil, el.clipFade == nil,
-              el._cold?.cutoutCircles?.isEmpty ?? true else { return false }
-        return !el.focusable && el.focusRingColor == nil
-    }
-}
-
 // MARK: - Painter adapters
 
 extension ShapeGradientPaint {
@@ -608,16 +634,16 @@ extension ShapeGradientPaint {
     static func mesh(of op: Shape.Op) -> (verts: [Vec2], tris: [Triangle], gradient: ShapeGradient)? {
         switch op {
         case let .fillGradient(points, gradient):
-            return (points, Shape.triangulate(points).map { ($0.0, $0.1) }, gradient)
+            return (points, Shape.triangulate(points), gradient)
         case let .fillCompoundGradient(contours, rule, gradient):
             let (verts, tris) = Shape.triangulateCompound(contours, rule: rule)
-            return (verts, tris.map { ($0.0, $0.1) }, gradient)
+            return (verts, tris, gradient)
         case let .fillAreaGradient(area, gradient):
             let (verts, tris) = area.triangles()
-            return (verts, tris.map { ($0.indices, $0.aaMask) }, gradient)
+            return (verts, tris, gradient)
         case let .rectGradient(rect, radii, gradient):
             let pts = Shape.roundedRectPoints(rect, radii: radii)
-            return (pts, Shape.triangulate(pts).map { ($0.0, $0.1) }, gradient)
+            return (pts, Shape.triangulate(pts), gradient)
         default:
             return nil
         }
@@ -629,8 +655,12 @@ extension ShapeGradientPaint {
         _ a: SIMD2<Float>, _ b: SIMD2<Float>, _ c: SIMD2<Float>, aa: UInt32, fill: SIMD4<Float>,
         clip: SIMD4<Float>, fade: SIMD4<UInt32>
     ) -> RenderInstance {
-        let (x0, y0) = (min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)))
-        let (x1, y1) = (max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)))
+        // f32::min/max prefer the numeric endpoint for an unordered pair
+        // and the second endpoint on equal values, including signed zero.
+        @inline(__always) func lo(_ x: Float, _ y: Float) -> Float { y.isNaN || x < y ? x : y }
+        @inline(__always) func hi(_ x: Float, _ y: Float) -> Float { y.isNaN || x > y ? x : y }
+        let (x0, y0) = (lo(lo(a.x, b.x), c.x), lo(lo(a.y, b.y), c.y))
+        let (x1, y1) = (hi(hi(a.x, b.x), c.x), hi(hi(a.y, b.y), c.y))
         return RenderInstance(
             rect: SIMD4<Float>(x0, y0, x1 - x0, y1 - y0),
             radii: SIMD4<Float>(a.x, a.y, b.x, b.y),
@@ -666,27 +696,28 @@ extension ShapeGradientPaint {
         clip: SIMD4<Float>,
         fade: SIMD4<UInt32>,
         instances: inout [RenderInstance],
-        marks: inout [UInt32]
+        marks: inout [UInt32],
+        emittedMesh: inout Bool
     ) -> Bool {
         if case let .rectGradient(rect, radii, gradient) = op {
             guard rect.count >= 4, rect[2] > 0, rect[3] > 0, !gradient.isEmpty else { return true }
             if directTurn == nil {
                 guard let px = rectEdgesPx(rect), px.z > 0, px.w > 0 else { return true }
-                if let spans = rectSpans(rectPx: px, origin: origin, k: k, gradient: gradient, opacity: opacity, srgb: srgb) {
-                    let r4 = SIMD4<Float>(
-                        (radii.count > 0 ? radii[0] : 0) * kPx, (radii.count > 1 ? radii[1] : 0) * kPx,
-                        (radii.count > 2 ? radii[2] : 0) * kPx, (radii.count > 3 ? radii[3] : 0) * kPx
-                    )
-                    for s in spans {
-                        instances.append(RenderInstance(rect: px, radii: r4, fill: s.fill, border: s.border,
-                                                        params: s.params, uv: s.uv, clip: clip, fade: fade))
-                        marks.append(0)
-                    }
-                    return true
+                let r4 = SIMD4<Float>(
+                    (radii.count > 0 ? radii[0] : 0) * kPx, (radii.count > 1 ? radii[1] : 0) * kPx,
+                    (radii.count > 2 ? radii[2] : 0) * kPx, (radii.count > 3 ? radii[3] : 0) * kPx
+                )
+                let painted = rectSpans(rectPx: px, origin: origin, k: k, gradient: gradient,
+                                        opacity: opacity, srgb: srgb) { span in
+                    instances.append(RenderInstance(rect: px, radii: r4, fill: span.fill, border: span.border,
+                                                    params: span.params, uv: span.uv, clip: clip, fade: fade))
+                    marks.append(0)
                 }
+                if painted { return true }
             }
         }
         guard let (verts, tris, gradient) = mesh(of: op) else { return false }
+        emittedMesh = true
         gradientTriangles(verts: verts, tris: tris, at: at, atUpright: atUpright, directTurn: directTurn,
                           gradient: gradient, opacity: opacity, srgb: srgb) { a, b, c, aa, fill in
             instances.append(triangleInstance(a, b, c, aa: aa, fill: fill, clip: clip, fade: fade))

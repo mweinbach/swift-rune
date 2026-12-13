@@ -213,20 +213,35 @@ final class WaylandExternalLinkLauncher: @unchecked Sendable {
 
     private let lock = NSLock()
     private var windowID: UInt32?
-    private var queue = WaylandExternalLinkQueue<String>()
-    private var tokens: [AttemptToken: OpaquePointer] = [:]
+    private struct Launch {
+        var request: OpenUrlRequest
+        var reply: HostedLinkReply?
+    }
+    private var queue = WaylandExternalLinkQueue<Launch>()
+    private var tokens: [AttemptToken: any WaylandTokenHandle] = [:]
+
+    struct Driver {
+        var supported: (UInt32) -> Bool = { rune_linux_activation_token_supported($0) != 0 }
+        var request: (UInt32) -> (any WaylandTokenHandle)? = {
+            SDLWaylandToken(rune_linux_activation_token_request($0, nil))
+        }
+        var open: (String, String?) -> Bool = { rune_desktop_open_url_with_token($0, $1) != 0 }
+    }
+    private let driver: Driver
+
+    init(driver: Driver = Driver()) { self.driver = driver }
 
     private static func now() -> Double { ProcessInfo.processInfo.systemUptime }
 
     /// Registers the live window whose `wl_surface` sources activation tokens. Ignored off Wayland.
     func register(windowID: UInt32) {
-        guard rune_linux_activation_token_supported(windowID) != 0 else { return }
+        guard driver.supported(windowID) else { return }
         lock.withLock { self.windowID = windowID }
     }
 
     /// Forgets `windowID`, destroying unanswered tokens and launching its links without a token.
     func unregister(windowID: UInt32) {
-        let ready: [(String, String?)] = lock.withLock {
+        let ready: [(Launch, String?)] = lock.withLock {
             guard self.windowID == windowID else { return [] }
             self.windowID = nil
             return apply(queue.step(.flushAll), window: windowID)
@@ -234,12 +249,25 @@ final class WaylandExternalLinkLauncher: @unchecked Sendable {
         launch(ready)
     }
 
+    /// Close in-flight requests first, then take deferred links before
+    /// running any callbacks. A subsequent reveal reuses this registration.
+    func flush(queued: (HostedLinkLaunch) -> Void) {
+        guard var ready = lock.withLock({ () -> [(Launch, String?)]? in
+            guard let windowID else { return nil }
+            return apply(queue.step(.flushAll), window: windowID)
+        }) else { return }
+        queued { request, reply in
+            ready.append((Launch(request: request, reply: reply), nil))
+        }
+        launch(ready)
+    }
+
     /// Defers `url` behind a token request when a live Wayland window is registered. Returns
     /// `false` when the caller should open the link directly.
-    func deferOpen(_ url: String) -> Bool {
-        let ready: [(String, String?)]? = lock.withLock {
+    func deferOpen(_ url: OpenUrlRequest, reply: HostedLinkReply? = nil) -> Bool {
+        let ready: [(Launch, String?)]? = lock.withLock {
             guard let windowID else { return nil }
-            let effects = queue.step(.enqueue(link: url, canRequestToken: true, now: Self.now()))
+            let effects = queue.step(.enqueue(link: Launch(request: url, reply: reply), canRequestToken: true, now: Self.now()))
             return apply(effects, window: windowID)
         }
         guard let ready else { return false }
@@ -249,18 +277,16 @@ final class WaylandExternalLinkLauncher: @unchecked Sendable {
 
     /// Dispatches already-read compositor answers without blocking and ticks deadlines.
     func poll() {
-        let ready: [(String, String?)] = lock.withLock {
+        let ready: [(Launch, String?)] = lock.withLock {
             guard let windowID, queue.hasPending else { return [] }
-            var out: [(String, String?)] = []
+            var out: [(Launch, String?)] = []
             for attempt in queue.pendingAttempts {
                 guard let token = tokens[attempt] else { continue }
-                var raw: UnsafeMutablePointer<CChar>?
-                let status = rune_linux_activation_token_poll(token, &raw)
-                if status > 0 {
-                    let value = raw.map { String(cString: $0) } ?? ""
-                    rune_linux_activation_token_free_string(raw)
+                switch token.poll() {
+                case .waiting: continue
+                case let .done(value):
                     out += apply(queue.step(.tokenDone(attempt: attempt, token: value)), window: windowID)
-                } else if status < 0 {
+                case .failed:
                     out += apply(queue.step(.tokenStartFailed(attempt: attempt)), window: windowID)
                 }
             }
@@ -273,21 +299,19 @@ final class WaylandExternalLinkLauncher: @unchecked Sendable {
     /// True while a token request is awaiting the compositor (the host shortens its wait).
     var hasPending: Bool { lock.withLock { queue.hasPending } }
 
-    private func apply(_ effects: [WaylandExternalLinkQueue<String>.Effect], window: UInt32) -> [(String, String?)] {
-        var ready: [(String, String?)] = []
+    private func apply(_ effects: [WaylandExternalLinkQueue<Launch>.Effect], window: UInt32) -> [(Launch, String?)] {
+        var ready: [(Launch, String?)] = []
         var pendingEffects = effects[...]
         while let effect = pendingEffects.popFirst() {
             switch effect {
             case .requestToken(let attempt):
-                if let token = rune_linux_activation_token_request(window, nil) {
+                if let token = driver.request(window) {
                     tokens[attempt] = token
                 } else {
                     pendingEffects.append(contentsOf: queue.step(.tokenStartFailed(attempt: attempt)))
                 }
             case .destroyToken(let attempt):
-                if let token = tokens.removeValue(forKey: attempt) {
-                    rune_linux_activation_token_destroy(token)
-                }
+                tokens.removeValue(forKey: attempt)?.destroy()
             case .launch(let link, let token):
                 ready.append((link, token))
             }
@@ -295,10 +319,14 @@ final class WaylandExternalLinkLauncher: @unchecked Sendable {
         return ready
     }
 
-    private func launch(_ ready: [(String, String?)]) {
-        for (url, token) in ready {
-            if rune_desktop_open_url_with_token(url, token) == 0 {
-                FileHandle.standardError.write(Data("rune: open_url(\(url)): the desktop has no available handler for this URL\n".utf8))
+    private func launch(_ ready: [(Launch, String?)]) {
+        for (link, token) in ready {
+            let request = link.request
+            let launched = driver.open(UrlOpener.percentEncodeNonAscii(request.url), token)
+            if let reply = link.reply {
+                reply(launched ? .success(()) : .failure(.failed("the desktop has no available handler for this URL")))
+            } else if !launched {
+                FileHandle.standardError.write(Data("rune: open_url(\(request.logURL)): the desktop has no available handler for this URL\n".utf8))
             }
         }
     }

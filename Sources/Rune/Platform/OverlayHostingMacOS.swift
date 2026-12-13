@@ -110,6 +110,35 @@ public struct RuneOverlayHitTester: Sendable {
 public final class RuneOverlayPanel: NSPanel {
     public var allowsKeyFocus: Bool = false
     public var drawsOccludedOverride: Bool = false
+    fileprivate var focusChanged: ((Bool) -> Void)?
+    fileprivate var takeKeysOnClick = false
+    fileprivate var hostedContent: NSView?
+
+    /// Retain the complete hosting hierarchy, including a material wrapper,
+    /// so a detached panel can recover before dispatching its next click.
+    fileprivate func restoreContentIfNeeded() {
+        if contentView == nil, let hostedContent { contentView = hostedContent }
+    }
+
+    override public func sendEvent(_ event: NSEvent) {
+        restoreContentIfNeeded()
+        if event.type == .leftMouseDown, takeKeysOnClick, isVisible,
+           !ignoresMouseEvents, !isKeyWindow {
+            allowsKeyFocus = true
+            makeKey()
+        }
+        super.sendEvent(event)
+    }
+
+    override public func becomeKey() {
+        super.becomeKey()
+        focusChanged?(true)
+    }
+
+    override public func resignKey() {
+        super.resignKey()
+        focusChanged?(false)
+    }
 
     override public var canBecomeKey: Bool {
         allowsKeyFocus
@@ -136,14 +165,29 @@ public final class RuneOverlayPanel: NSPanel {
 @MainActor
 public final class RuneOverlayMetalView<State>: NSView {
     private let metalLayer = CAMetalLayer()
+    private var drawableUsage = MetalDrawableUsage()
+    private var wideColorSurface = false
+    var drawableReadDemand: (() -> DrawableReadDemand?)?
+
+    private func acquireDrawable(_ frame: RenderFrame) -> CAMetalDrawable? {
+        drawableUsage.prepare(frame, layer: metalLayer, demand: drawableReadDemand?())
+        return metalLayer.nextDrawable()
+    }
     private var materialHost: RuneMaterialHost?
+    fileprivate var maxNativeMaterials = MAX_NATIVE_MATERIALS
     private var renderer: MetalRenderer?
-    fileprivate var deviceName: String? { renderer?.device.name }
+    weak var owner: OverlayHandle<State>?
+    var onPrepareLiveFit: ((Double, Vec2, Float) -> Void)?
+    var overlayGpu: GpuDeviceTracker? { renderer?.gpuTracker }
+    private(set) var initializationFailure: String?
+    var deviceName: String? { renderer?.device.name }
     private let startTime: CFTimeInterval
     private var trackingAreaRef: NSTrackingArea?
     private(set) var submittedFrames: UInt64 = 0
     private(set) var lastFrameWasUnchanged = false
     private var settledFrame: SettledWindowFrame?
+    private(set) var holdingPassiveShapes = false
+    var onPromoteShapes: ((MetalRenderer) -> RenderFrame?)?
     private var lastFrameTime: Double = 0
 
     public var hitTester = RuneOverlayHitTester()
@@ -161,7 +205,10 @@ public final class RuneOverlayMetalView<State>: NSView {
     var onMagnify: ((_ delta: Float, _ point: Vec2, _ phase: GesturePhase, _ nowSeconds: Double) -> Void)?
     var onRotate: ((_ degrees: Float, _ point: Vec2, _ phase: GesturePhase, _ nowSeconds: Double) -> Void)?
     var onSmartMagnify: ((_ point: Vec2, _ nowSeconds: Double) -> Void)?
+    var mediaKeysEnabled: (() -> Bool)?
+    var onMediaKey: ((DecodedMediaKey, Mods, Double) -> Void)?
     var onKeyDown: ((_ event: KeyEvent, _ nowSeconds: Double) -> Bool)?
+    var onKeyUp: ((_ event: KeyEvent, _ nowSeconds: Double) -> Bool)?
     var onAppearanceChanged: ((_ isDark: Bool) -> Void)?
     var onNeedsResyncGeometry: ((_ width: Float, _ height: Float, _ scale: Float) -> Void)?
     var onWindowOrigin: ((MacOSWindowOrigin?) -> Void)?
@@ -174,7 +221,9 @@ public final class RuneOverlayMetalView<State>: NSView {
     /// nil while there is pending work, infinity if no future timer is armed.
     var restingDeadline: ((_ frameTime: Double) -> Double?)?
     var onSyncPassthrough: (() -> Void)?
+    var nativeCursor: (() -> (cursor: Cursor, injected: Bool)?)?
     var onAfterFrame: ((RuneOverlayMetalView<State>) -> Void)?
+    var onFlushHaptics: ((Bool) -> Void)?
 
     public convenience init(frame: NSRect, srgbBlend: Bool = true) {
         self.init(frame: frame, srgbBlend: srgbBlend, screen: NSScreen.main)
@@ -185,18 +234,18 @@ public final class RuneOverlayMetalView<State>: NSView {
         super.init(frame: frame)
         self.wantsLayer = true
         metalLayer.pixelFormat = .bgra8Unorm_srgb
-        metalLayer.framebufferOnly = false
+        metalLayer.framebufferOnly = true
         metalLayer.isOpaque = false
         metalLayer.backgroundColor = NSColor.clear.cgColor
         metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
         do {
-            let r = try MetalRenderer(device: MetalAdapterPicker.forScreen(screen))
+            let r = try LiveMetalSurfaces.overlay(on: MetalAdapterPicker.forScreen(screen))
             self.renderer = r
             metalLayer.device = r.device
         } catch {
             self.renderer = nil
             self.layer = metalLayer
-            onFailure?("overlay MetalRenderer init failed: \(error.localizedDescription)")
+            initializationFailure = "overlay MetalRenderer init failed: \(error.localizedDescription)"
             return
         }
         self.layer = metalLayer
@@ -245,6 +294,7 @@ public final class RuneOverlayMetalView<State>: NSView {
 
     override public func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        LiveMetalSurfaces.attach(renderer, to: self)
         originWatch = MacOSWindowOriginWatch(window: window) { [weak self] origin in self?.onWindowOrigin?(origin) }
     }
 
@@ -255,16 +305,22 @@ public final class RuneOverlayMetalView<State>: NSView {
 
     override public func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshOverlayAppearance()
+    }
+
+    fileprivate func refreshOverlayAppearance() {
         let name = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
         onAppearanceChanged?(name == .darkAqua)
     }
 
     public func syncDrawableGeometry() {
-        let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let scale = Float(window.map { MacOSWindowOrigin.backingScale(of: $0) } ?? NSScreen.main?.backingScaleFactor ?? 2.0)
         let w = Float(max(1, bounds.width))
         let h = Float(max(1, bounds.height))
         metalLayer.contentsScale = CGFloat(scale)
-        metalLayer.drawableSize = CGSize(width: CGFloat(w * scale), height: CGFloat(h * scale))
+        let pixels = OverlaySizing.overlaySurfaceSize((w, h), scale: scale,
+            maxDim: renderer?.gpuHandle()?.limits.maxTextureDimension2D ?? OverlaySizing.defaultMaxPhysDim)
+        metalLayer.drawableSize = CGSize(width: CGFloat(pixels.0), height: CGFloat(pixels.1))
         frameDamage.reset()
         onNeedsResyncGeometry?(w, h, scale)
     }
@@ -273,6 +329,7 @@ public final class RuneOverlayMetalView<State>: NSView {
     public func configureSurface(
         colorSpace: MacColorSpace,
         wideColor: Bool,
+        wideColorBlend: WideColorBlend = .linear,
         vsync: Bool,
         frameLatency: UInt32?
     ) {
@@ -281,9 +338,9 @@ public final class RuneOverlayMetalView<State>: NSView {
             let count = Int(min(max(latency, 1), 2)) + 1
             metalLayer.maximumDrawableCount = count
         }
+        wideColorSurface = wideColor
         if wideColor {
-            metalLayer.wantsExtendedDynamicRangeContent = true
-            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+            MacOSMetalLayerSurface.applyWideColorLayer(metalLayer, srgbBlend: wideColorBlend == .srgb)
         } else {
             metalLayer.wantsExtendedDynamicRangeContent = false
             switch colorSpace {
@@ -318,21 +375,31 @@ public final class RuneOverlayMetalView<State>: NSView {
     public func renderFrame(settle: Bool = false, visible: Bool = true, drawing: Bool = true,
                             targetTimestamp: CFTimeInterval? = nil, quietTimer: Bool = false) -> OverlaySurfaceSnapshot {
         lastFrameWasUnchanged = false
-        let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let prior = submittedFrames
+        defer { onFlushHaptics?(visible && drawing && (lastFrameWasUnchanged || prior != submittedFrames)) }
+        let scale = Float(window.map { MacOSWindowOrigin.backingScale(of: $0) } ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let evaluationStart = CACurrentMediaTime()
+        let frameTime = max(lastFrameTime, (targetTimestamp ?? evaluationStart) - startTime)
+        if renderer != nil {
+            onPrepareLiveFit?(frameTime, Vec2(Float(max(1, bounds.width)), Float(max(1, bounds.height))), scale)
+        }
         let w = Float(max(1, bounds.width))
         let h = Float(max(1, bounds.height))
         metalLayer.contentsScale = CGFloat(scale)
-        let pxW = max(1, Int((w * scale).rounded()))
-        let pxH = max(1, Int((h * scale).rounded()))
+        let pixels = OverlaySizing.overlayRescaleSize((w, h), scale: scale,
+            maxDim: renderer?.gpuHandle()?.limits.maxTextureDimension2D ?? OverlaySizing.defaultMaxPhysDim)
+        let pxW = Int(pixels.0)
+        let pxH = Int(pixels.1)
         if Int(metalLayer.drawableSize.width) != pxW || Int(metalLayer.drawableSize.height) != pxH {
             metalLayer.drawableSize = CGSize(width: pxW, height: pxH)
         }
 
-        let evaluationStart = CACurrentMediaTime()
-        let frameTime = max(lastFrameTime, (targetTimestamp ?? evaluationStart) - startTime)
         lastFrameTime = frameTime
         let materialMode = MaterialMode.launchMode
-        guard let renderer,
+        holdingPassiveShapes = quietTimer && settledFrame != nil
+        defer { holdingPassiveShapes = false }
+        renderer?.matchWindowLayers(wide: wideColorSurface)
+        guard let renderer, owner?.pollTerminalGpuLoss() != true,
               var result = onEvaluateFrame?(frameTime, settle, renderer, window?.isOpaque == false && materialMode != .fallback)
         else {
             return OverlaySurfaceSnapshot(
@@ -348,22 +415,42 @@ public final class RuneOverlayMetalView<State>: NSView {
         }
 
         result.frame.clearColor = .zero
-        let format: MTLPixelFormat = result.frame.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
-        if metalLayer.pixelFormat != format { metalLayer.pixelFormat = format }
+        if wideColorSurface {
+            MacOSMetalLayerSurface.applyWideColorLayer(metalLayer, srgbBlend: result.frame.srgbBlend)
+        } else {
+            let format: MTLPixelFormat = result.frame.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
+            if metalLayer.pixelFormat != format { metalLayer.pixelFormat = format }
+        }
         hitTester.regions = result.regions
-        pointerState?.regions = result.regions
+        pointerState?.setRegions(result.regions, visible: visible, now: CACurrentMediaTime())
         onRegionsUpdated?(result.regions)
 
         let deadline = visible && !result.isAnimating ? restingDeadline?(frameTime) : nil
         let saveFrame = deadline?.isFinite == true
-        let candidate = deadline != nil && (quietTimer || saveFrame) ? SettledWindowFrame(result.frame, scale: scale) : nil
-        lastFrameWasUnchanged = quietTimer && candidate != nil && candidate == settledFrame
+        var candidate = deadline != nil && (quietTimer || saveFrame) ? SettledWindowFrame(result.frame, scale: scale) : nil
+        let canRest = materialHost?.canRest(draws: result.frame.materials, scale: CGFloat(scale),
+                                            mode: materialMode) ?? result.frame.materials.isEmpty
+        lastFrameWasUnchanged = quietTimer && canRest && candidate != nil && candidate == settledFrame
+        let inheritedTransaction = RuneMaterialHost.prepareForDrawable(
+            host: &materialHost, draws: result.frame.materials, in: self, layer: metalLayer, scale: CGFloat(scale),
+            mode: materialMode, limit: maxNativeMaterials)
+        defer {
+            RuneMaterialHost.finishDrawable(host: materialHost, layer: metalLayer, mode: materialMode,
+                                            inherited: inheritedTransaction)
+        }
         settledFrame = nil
         if lastFrameWasUnchanged {
             if saveFrame { settledFrame = candidate }
         } else if bounds.width > 0, bounds.height > 0,
                   metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0,
-                  let drawable = metalLayer.nextDrawable() {
+                  let drawable = acquireDrawable(result.frame) {
+            owner?.overlayTextureAcquired()
+            defer { owner?.overlayTextureReleased() }
+            if holdingPassiveShapes, let live = onPromoteShapes?(renderer) {
+                result.frame = live
+                result.frame.clearColor = .zero
+                if saveFrame { candidate = SettledWindowFrame(result.frame, scale: scale) }
+            }
             let updateMs = (CACurrentMediaTime() - evaluationStart) * 1000
             let submitted = RuneMaterialHost.present(host: &materialHost, draws: result.frame.materials, in: self,
                                                      layer: metalLayer, scale: CGFloat(scale), mode: materialMode) { synced -> Bool in
@@ -374,7 +461,9 @@ public final class RuneOverlayMetalView<State>: NSView {
                 }
                 return true
             }
-            if submitted {
+            if submitted && owner?.pollTerminalGpuLoss() != true {
+                drawableUsage.presented()
+                LaunchMarks.overlayPresented(prewarm: !visible)
                 submittedFrames &+= 1
                 presentedOnce = true
                 if saveFrame { settledFrame = candidate }
@@ -402,12 +491,14 @@ public final class RuneOverlayMetalView<State>: NSView {
 
     public func releaseGpuResources() {
         forgetSettledFrame()
+        owner?.attachOverlayGpu(nil)
         renderer = nil
         metalLayer.device = nil
         metalLayer.sublayers = nil
     }
 
     override public func mouseMoved(with event: NSEvent) {
+        defer { onSyncPassthrough?() }
         let now = nowSeconds()
         let m = RuneNSEventBridge.mods(for: event)
         if let lost = pointerState?.takeLostBeforePosition() {
@@ -422,9 +513,11 @@ public final class RuneOverlayMetalView<State>: NSView {
 
     override public func mouseExited(with event: NSEvent) {
         onPointerExit?(nowSeconds())
+        onSyncPassthrough?()
     }
 
     override public func mouseDragged(with event: NSEvent) {
+        defer { onSyncPassthrough?() }
         let now = nowSeconds()
         let m = RuneNSEventBridge.mods(for: event)
         if let lost = pointerState?.takeLostBeforePosition() {
@@ -435,6 +528,20 @@ public final class RuneOverlayMetalView<State>: NSView {
             }
         }
         onPointerMove?(RuneNSEventBridge.localPoint(in: self, from: event), m, now)
+        performOverlayDrag(event)
+    }
+
+    private func performOverlayDrag(_ event: NSEvent) {
+        guard let window, let owner, owner.takeOverlayDragRequest(canMove: true) else { return }
+        let before = window.frame.origin
+        window.performDrag(with: event)
+        if window.frame.origin != before { owner.updateOverlayPosition(.dragMoved) }
+        owner.updateOverlayPosition(.leftReleased)
+        if pointerState?.isCaptured == true {
+            pointerState?.released()
+            onPointerReleaseLost?(RuneNSEventBridge.localPoint(in: self, from: event), nowSeconds())
+            onSyncPassthrough?()
+        }
     }
 
     override public func rightMouseDragged(with event: NSEvent) {
@@ -444,6 +551,8 @@ public final class RuneOverlayMetalView<State>: NSView {
     override public func otherMouseDragged(with event: NSEvent) {
         onPointerMove?(RuneNSEventBridge.localPoint(in: self, from: event), RuneNSEventBridge.mods(for: event), nowSeconds())
     }
+
+    override public func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override public func mouseDown(with event: NSEvent) {
         let now = nowSeconds()
@@ -458,6 +567,7 @@ public final class RuneOverlayMetalView<State>: NSView {
             }
         }
         onPointerDown?(edge?.point ?? local, .primary, m, now)
+        performOverlayDrag(event)
         onSyncPassthrough?()
     }
 
@@ -474,6 +584,7 @@ public final class RuneOverlayMetalView<State>: NSView {
             }
         }
         onPointerUp?(edge?.point ?? local, .primary, m, now)
+        owner?.updateOverlayPosition(.leftReleased)
         pointerState?.released()
         onSyncPassthrough?()
     }
@@ -548,6 +659,14 @@ public final class RuneOverlayMetalView<State>: NSView {
         }
         super.keyDown(with: event)
     }
+
+    override public func keyUp(with event: NSEvent) {
+        if let key = RuneNSEventBridge.makeKeyEvent(from: event, includeModifierKeys: includeModifierKeys),
+           onKeyUp?(key, nowSeconds()) == true {
+            return
+        }
+        super.keyUp(with: event)
+    }
 }
 
 // MARK: - macOS Overlay Host Controller (`platform/macos.rs`, `platform/macos/presentation.rs`)
@@ -558,6 +677,8 @@ public final class RuneOverlayMacOSHost<State> {
     public private(set) var metalView: RuneOverlayMetalView<State>?
     public private(set) var presence: MacOSPanelPresence
     public private(set) var lastDisplayId: UInt32?
+    private var refollow = OverlayRefollow()
+    private var pendingSample: (point: NSPoint, delivered: Bool)?
     public private(set) var capabilities: OverlayCapabilities
     public private(set) var surfaceDescription: String?
     public let pointerState = OverlayPointerState()
@@ -566,16 +687,23 @@ public final class RuneOverlayMacOSHost<State> {
     var clockOrigin = CACurrentMediaTime()
     private var lastFramelessPoll = -Double.infinity
     private var occlusionObserver: NSObjectProtocol?
+    private var systemSettingsWatch: MacOSSystemObserver?
     private var frameRequested = false
     private var quietTimerRequested = false
-    private var retryAt: Double?
+    private var framePacer = OverlayFramePacer()
+    private var frameInProgress = false
+    private var retryAt: Double? { framePacer.retry.deadline }
     private var retryDelay = 1.0 / 60.0
     private var holdDeadlineTimer: Timer?
+    private var scheduledPointerDeadline: Double?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private let fnKeyMonitor = FnKeyMonitor()
+    private let mediaKeyMonitor = MacMediaKeyMonitor()
 
     public var resolvedPlacementSize: Vec2
+    weak var sizingOwner: OverlayHandle<State>?
+    private var pointerEdge: PointerEdgePolicy { sizingOwner?.overlayPointerEdge ?? .clamp }
     public var overlayPlacement: OverlayGeometry.Placement
     public var options: OverlayOptions
     public var releaseWhenHidden: Bool
@@ -591,12 +719,13 @@ public final class RuneOverlayMacOSHost<State> {
     public var configureView: ((RuneOverlayMetalView<State>) -> Void)?
     public var shouldKeepDrawing: (() -> Bool)?
     var nextWake: (() -> Double?)?
+    var frameHoldDelay: (() -> Double?)?
     var nextFramelessWake: (() -> Double?)?
     var pollFrameless: ((_ now: Double) -> Void)?
     var pollResting: ((_ now: Double) -> Bool)?
     var canRestAfterFrame: (() -> Bool)?
     var canDraw: (() -> Bool)?
-    var onOcclusion: ((Bool) -> Bool)?
+    var onOcclusion: ((Bool) -> OverlayPresence?)?
 
     public init(
         size: Vec2,
@@ -614,10 +743,16 @@ public final class RuneOverlayMacOSHost<State> {
             nonactivatingKeys: OverlayKeys.keysSupport(options.keyPolicy, focuser: true),
             globalPointer: .supported
         )
+        capabilities.placement = .supported
+        capabilities.alwaysOnTop = .supported
+        capabilities.clickThrough = .supported
+        capabilities.idleInhibit = .unsupported
+        capabilities.shortcutsInhibit = .unsupported
     }
 
     isolated deinit {
         displayLink.stop()
+        clearCursor()
         holdDeadlineTimer?.invalidate()
         fnKeyMonitor.stop()
         panel?.orderOut(nil)
@@ -638,6 +773,7 @@ public final class RuneOverlayMacOSHost<State> {
 
     public func ensurePanel() -> (RuneOverlayPanel, RuneOverlayMetalView<State>)? {
         if let panel, let metalView {
+            panel.restoreContentIfNeeded()
             return (panel, metalView)
         }
         let targetFrame = computeScreenRect() ?? NSRect(
@@ -655,14 +791,19 @@ public final class RuneOverlayMacOSHost<State> {
             backing: .buffered,
             defer: false
         )
+        p.focusChanged = { [weak self, weak p] focused in
+            guard let self, let p, self.panel === p else { return }
+            self.onFocusChanged?(focused)
+        }
         p.allowsKeyFocus = (options.keyPolicy == .activating)
         p.isFloatingPanel = true
-        p.becomesKeyOnlyIfNeeded = (options.keyPolicy == .nonActivating || options.keyPolicy == .exclusive)
+        p.takeKeysOnClick = options.keyPolicy.takesKeys
+        p.becomesKeyOnlyIfNeeded = !options.keyPolicy.takesKeys
         p.hidesOnDeactivate = false
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        p.collectionBehavior = NSWindow.CollectionBehavior(rawValue: MacCollectionBehavior.overlayPanel)
         p.level = NSWindow.Level(rawValue: resolvedMacOSLevel())
         p.isReleasedWhenClosed = false
         p.sharingType = presence.isExcluded ? .none : .readOnly
@@ -673,21 +814,35 @@ public final class RuneOverlayMacOSHost<State> {
             srgbBlend: options.srgbBlend,
             screen: p.screen, startTime: clockOrigin
         )
+        if let failure = view.initializationFailure {
+            onFailure?(failure)
+            return nil
+        }
         view.configureSurface(
             colorSpace: options.macosColorSpace,
             wideColor: options.wideColor,
+            wideColorBlend: options.srgbBlend ? options.wideColorBlend : .linear,
             vsync: options.vsync,
             frameLatency: options.frameLatency
         )
+        view.onPrepareLiveFit = { [weak self] now, viewport, scale in
+            guard let self, let next = self.sizingOwner?.prepareLiveFit(at: now, viewport: viewport, scale: scale) else { return }
+            self.overlayPlacement = next
+            self.resolvedPlacementSize = next.size
+            self.placePanel()
+        }
+        view.maxNativeMaterials = options.maxNativeMaterials
         view.includeModifierKeys = options.modifierKeys
         view.hitTester.input = options.input
         view.hitTester.interactive = options.interactive
         view.pointerState = pointerState
         pointerState.input = options.input
         pointerState.interactive = options.interactive
-        pointerState.followPointer = options.followPointer
+        pointerState.followPointer = FollowMode(options).isActive
         view.onRegionsUpdated = { [weak self] _ in
+            self?.tracePointer("regions")
             self?.syncMousePassthrough()
+            self?.installMouseMonitorsIfNeeded()
         }
         view.onSyncPassthrough = { [weak self] in
             self?.syncMousePassthrough()
@@ -704,20 +859,29 @@ public final class RuneOverlayMacOSHost<State> {
         }
 
         RuneMaterialHost.install(view, in: p)
+        p.hostedContent = p.contentView
         p.setFrame(targetFrame, display: false)
         view.syncDrawableGeometry()
 
         self.panel = p
         self.metalView = view
+        systemSettingsWatch = MacOSSystemObserver { [weak view] in
+            view?.refreshOverlayAppearance()
+        }
         occlusionObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
                                                                     object: p, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.presence.isVisible else { return }
-                self.sampleOcclusion()
+                guard let self, self.presence.isOrdered else { return }
+                self.sampleOcclusion(notification: true)
+                self.schedulePointerSample()
                 self.scheduleNextFrame()
             }
         }
         _ = fnKeyMonitor.start(on: p)
+        mediaKeyMonitor.start(on: p, enabled: { [weak view] in view?.mediaKeysEnabled?() == true }) { [weak view] key, mods in
+            guard let view else { return }
+            view.onMediaKey?(key, mods, view.nowSeconds())
+        }
         let deviceName = view.deviceName ?? "Metal"
         self.surfaceDescription = "macOS NSPanel Metal (\(deviceName))"
         capabilities = OverlayCapabilities(
@@ -725,6 +889,11 @@ public final class RuneOverlayMacOSHost<State> {
             nonactivatingKeys: OverlayKeys.keysSupport(options.keyPolicy, focuser: true),
             globalPointer: .supported
         )
+        capabilities.placement = .supported
+        capabilities.alwaysOnTop = .supported
+        capabilities.clickThrough = .supported
+        capabilities.idleInhibit = .unsupported
+        capabilities.shortcutsInhibit = .unsupported
         onCreated?(OverlayCreated(windowNumber: windowNumber, capabilities: capabilities))
         onPanelStateChanged?(windowNumber, capabilities)
         syncMousePassthrough()
@@ -738,6 +907,7 @@ public final class RuneOverlayMacOSHost<State> {
         if let view = metalView {
             let snap = view.renderFrame(settle: true, visible: false, drawing: true)
             onSurfaceSnapshot?(snap)
+            consumeLiveFit()
         }
         carryOut(presence.step(.prewarmEnds))
         scheduleNextFrame()
@@ -746,6 +916,7 @@ public final class RuneOverlayMacOSHost<State> {
     public func show(fadeSeconds: Double, settleBeforeReveal: Bool) {
         let wasFadingOut = !presence.isVisible && presence.isOrdered
         guard ensurePanel() != nil else { return }
+        metalView?.refreshOverlayAppearance()
         if hiddenDrawable.step(.wake).contains(.restore) {
             metalView?.syncDrawableGeometry()
         }
@@ -757,23 +928,28 @@ public final class RuneOverlayMacOSHost<State> {
             let snap = view.renderFrame(settle: settleBeforeReveal, visible: true, drawing: true)
             trackSubmission(snap, previous: previous, view: view)
             onSurfaceSnapshot?(snap)
+            consumeLiveFit()
         }
+        if !presence.isVisible { framePacer.orderedIn() }
         carryOut(presence.step(.show(fadeSeconds: fadeSeconds)))
         publishCurrentScreenTransform()
         syncMousePassthrough()
         installMouseMonitorsIfNeeded()
+        if pointerState.isWanted { handlePointerSample() }
         scheduleNextFrame()
     }
 
     public func hide(fadeSeconds: Double) {
+        framePacer.stopPresuming()
         defer { scheduleNextFrame() }
-        // A focused key-taking overlay blurs immediately on hide (`#2240`).
         if let panel, panel.isKeyWindow, OverlayKeys.canTakeKeys(options.keyPolicy) {
-            onFocusChanged?(false)
+            panel.resignKey()
         }
         onScreenTransformChanged?(nil)
         onHideCleanup?()
+        clearCursor()
         removeMouseMonitors()
+        pointerState.stopped()
         if panel == nil {
             _ = presence.step(.hide(fadeSeconds: fadeSeconds))
             stopFrameLoop()
@@ -798,7 +974,6 @@ public final class RuneOverlayMacOSHost<State> {
         panel.allowsKeyFocus = (options.keyPolicy == .activating)
         if wasKey {
             panel.resignKey()
-            onFocusChanged?(false)
         }
     }
 
@@ -829,23 +1004,28 @@ public final class RuneOverlayMacOSHost<State> {
         let content = panel.contentRect(forFrameRect: panel.frame)
         let topY = primaryHeight - content.origin.y - content.size.height
         let originPx = (
-            Int32((Double(content.origin.x) * Double(scale)).rounded()),
-            Int32((Double(topY) * Double(scale)).rounded())
+            MacWindowGeometry.physical(content.origin.x, scale: CGFloat(scale)),
+            MacWindowGeometry.physical(topY, scale: CGFloat(scale))
         )
         onScreenTransformChanged?((originPx, scale))
     }
 
     public func releasePanel() {
         onHideCleanup?()
+        mediaKeyMonitor.stop()
         fnKeyMonitor.stop()
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
         occlusionObserver = nil
+        systemSettingsWatch = nil
         stopFrameLoop()
+        clearCursor()
         removeMouseMonitors()
         pointerState.stopped()
+        metalView?.owner?.updateOverlayPosition(.windowReleased)
         metalView?.releaseGpuResources()
         panel?.allowsKeyFocus = (options.keyPolicy == .activating)
         panel?.orderOut(nil)
+        panel?.hostedContent = nil
         panel?.contentView = nil
         panel = nil
         metalView = nil
@@ -885,11 +1065,14 @@ public final class RuneOverlayMacOSHost<State> {
             onPanelStateChanged?(windowNumber, capabilities)
         }
         if let panel {
-            panel.allowsKeyFocus = (options.keyPolicy == .activating)
+            panel.allowsKeyFocus = options.keyPolicy == .activating || (options.keyPolicy.takesKeys && panel.isKeyWindow)
+            panel.takeKeysOnClick = options.keyPolicy.takesKeys
+            panel.becomesKeyOnlyIfNeeded = !options.keyPolicy.takesKeys
+            if !options.keyPolicy.takesKeys, panel.isKeyWindow { panel.resignKey() }
         }
         pointerState.input = options.input
         pointerState.interactive = options.interactive
-        pointerState.followPointer = options.followPointer
+        pointerState.followPointer = FollowMode(options).isActive
         if let view = metalView {
             view.includeModifierKeys = options.modifierKeys
             view.hitTester.input = options.input
@@ -904,33 +1087,121 @@ public final class RuneOverlayMacOSHost<State> {
         }
     }
 
+    func consumeLiveFit() {
+        guard let next = sizingOwner?.takeNativeFit(), next.size != resolvedPlacementSize else { return }
+        overlayPlacement = next
+        resolvedPlacementSize = next.size
+        placePanel()
+        requestFrame()
+    }
+
     public func placePanel() {
-        guard let panel, let rect = computeScreenRect() else { return }
-        if panel.frame != rect {
+        placePanel(sample: nil, retarget: false)
+    }
+
+    private func placePanel(sample: NSPoint?, retarget: Bool) {
+        guard let panel, var rect = computeScreenRect(sample: sample, retarget: retarget) else { return }
+        if metalView?.owner?.overlayPositionManaged == false {
+            // Keep the top-left corner fixed in AppKit's bottom-up coordinates.
+            rect.origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - rect.height)
+        }
+        if panel.frame.size != rect.size {
             panel.setFrame(rect, display: true)
             metalView?.setFrameSize(rect.size)
+        } else if panel.frame.origin != rect.origin {
+            panel.setFrameOrigin(rect.origin)
         }
+    }
+
+    func refollowPointer() {
+        let mouse = NSEvent.mouseLocation
+        let screens = NSScreen.screens
+        let current = screens.firstIndex { Self.screenId($0) == lastDisplayId }
+            ?? screens.firstIndex { $0 === panel?.screen }
+        let target = screens.firstIndex { Self.containsAppKitPoint($0.frame, point: mouse) }
+        if refollow.sample(current: current, pointer: target, underPointer: options.display == .underPointer) != nil {
+            placePanel(sample: mouse, retarget: true)
+        } else if options.resolvedPlacement?.isFollowPointer == true {
+            placeFollowPointer(mouse)
+        }
+    }
+
+    private func placeFollowPointer(_ mouse: NSPoint) {
+        guard let panel, metalView?.owner?.overlayPositionManaged != false,
+              case let .followPointer(offset) = options.resolvedPlacement else { return }
+        let screens = NSScreen.screens
+        if options.followPointer, options.display == .underPointer,
+           let selected = screens.first(where: { Self.containsAppKitPoint($0.frame, point: mouse) }),
+           Self.screenId(selected) != lastDisplayId {
+            // Re-fit if the event moved to a screen with a different work area or density.
+            if let rect = computeScreenRect(sample: mouse), panel.frame != rect {
+                panel.setFrame(rect, display: panel.frame.size != rect.size)
+                if metalView?.frame.size != rect.size { metalView?.setFrameSize(rect.size) }
+            }
+            return
+        }
+        guard let screen = screens.first(where: { Self.screenId($0) == lastDisplayId }) else {
+            // The pinned display disappeared. Re-evaluate scale and fitted
+            // dimensions on the surviving display before moving again.
+            placePanel(sample: mouse, retarget: false)
+            return
+        }
+        let frame = screen.frame
+        let origin = OverlayGeometry.followAppKitOrigin(
+            screenOrigin: (frame.minX, frame.minY), screenSize: (frame.width, frame.height),
+            size: (panel.frame.width, panel.frame.height), offset: offset, pointer: (mouse.x, mouse.y),
+            policy: pointerEdge)
+        let point = NSPoint(x: origin.x, y: origin.y)
+        if panel.frame.origin != point { panel.setFrameOrigin(point) }
+    }
+
+    private func clearCursor() {
+        if let next = pointerState.setCursor(nil) { MacOSCursorCache.shared.apply(next) }
+    }
+
+    private static func localMouse(in panel: NSPanel) -> (point: Vec2, inside: Bool) {
+        let mouse = NSEvent.mouseLocation
+        let frame = panel.frame
+        let point = Vec2(Float(mouse.x - frame.minX), Float(frame.maxY - mouse.y))
+        let inside = point.x >= 0 && point.y >= 0 && point.x < Float(frame.width) && point.y < Float(frame.height)
+        return (point, inside)
+    }
+
+    private func tracePointer(_ source: String, event: NSEvent? = nil) {
+        guard RuneDiagnosticLog.overlayInput, let panel, let view = metalView else { return }
+        let cursor = NSEvent.mouseLocation
+        let local = Self.localMouse(in: panel).point
+        RuneStandardIO.error(
+            "overlay-input source=\(source) window=\(panel.windowNumber) kind=\(event?.type.rawValue ?? 0) " +
+            "event=\(event?.locationInWindow ?? .zero) cursor=\(cursor) local=\(local) frame=\(panel.frame) " +
+            "input=\(view.hitTester.resolvedInput) buttons=\(NSEvent.pressedMouseButtons) " +
+            "captured=\(pointerState.isCaptured) ignore=\(panel.ignoresMouseEvents) regions=\(view.hitTester.regions)\n"
+        )
     }
 
     public func syncMousePassthrough() {
         guard let panel, let view = metalView else { return }
+        guard presence.isVisible, pointerState.isWanted else {
+            clearCursor()
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+            return
+        }
+        let mouse = Self.localMouse(in: panel)
+        let hit: Bool
         switch view.hitTester.resolvedInput {
-        case .none, .legacy:
-            panel.ignoresMouseEvents = true
-        case .all:
-            panel.ignoresMouseEvents = !presence.isVisible
-        case .regions:
-            guard presence.isVisible else {
-                panel.ignoresMouseEvents = true
-                return
-            }
-            let mouse = NSEvent.mouseLocation
-            let frame = panel.frame
-            let localX = Float(mouse.x - frame.origin.x)
-            let localY = Float(frame.origin.y + frame.size.height - mouse.y)
-            let inside = frame.contains(mouse)
-            let hit = (inside || pointerState.isCaptured) && pointerState.hit(Vec2(localX, localY))
+        case .none, .legacy: hit = false
+        case .all: hit = true
+        case .regions: hit = pointerState.isCaptured || (mouse.inside && pointerState.hit(mouse.point))
+        }
+        if panel.ignoresMouseEvents == hit {
             panel.ignoresMouseEvents = !hit
+            tracePointer("flip")
+        }
+        guard let request = view.nativeCursor?() else { return }
+        if let next = pointerState.cursorForPointer(
+            request.cursor, at: mouse.point, inside: mouse.inside, shown: presence.isVisible, injected: request.injected
+        ) {
+            MacOSCursorCache.shared.apply(next)
         }
     }
 
@@ -941,10 +1212,11 @@ public final class RuneOverlayMacOSHost<State> {
         return options.level.macosWindowLevel + options.levelOffset
     }
 
-    private func computeScreenRect() -> NSRect? {
+    private func computeScreenRect(sample: NSPoint? = nil, retarget: Bool = false) -> NSRect? {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return nil }
-        let mouse = NSEvent.mouseLocation
+        let mouse = sample ?? NSEvent.mouseLocation
+        let reset = sizingOwner?.takeDisplayRetarget() == true || retarget
         let target: NSScreen? = {
             switch options.display {
             case .primary:
@@ -954,6 +1226,13 @@ public final class RuneOverlayMacOSHost<State> {
             case .named(let name):
                 return screens.first(where: { $0.localizedName == name }) ?? screens.first
             case .underPointer:
+                if !reset, presence.isVisible, !options.followPointer,
+                   options.resolvedPlacement?.pointerOffset != nil {
+                    let chosen = OverlayGeometry.resolveFollowScreenID(
+                        screens.map { Self.screenId($0) }, pinned: lastDisplayId,
+                        panel: panel?.screen.map { Self.screenId($0) })
+                    return screens.first { Self.screenId($0) == chosen }
+                }
                 return screens.first(where: { Self.containsAppKitPoint($0.frame, point: mouse) })
                     ?? screens.first(where: { lastDisplayId == Self.screenId($0) })
                     ?? screens.first
@@ -973,16 +1252,22 @@ public final class RuneOverlayMacOSHost<State> {
         guard let screen = target else { return nil }
         lastDisplayId = Self.screenId(screen)
         let frame = screen.frame
-        // `.atPointer` samples the AppKit pointer on the target screen (`macos/geometry.rs`, `68ec9b5e6`).
+        let sizing = NativeOverlaySizing(options: options,
+            workArea: Vec2(Float(frame.width), Float(frame.height)), scale: Float(screen.backingScaleFactor))
+        if let owner = sizingOwner {
+            overlayPlacement = owner.prepareNativeFit(sizing)
+            resolvedPlacementSize = overlayPlacement.size
+        }
         var pointer: (Float, Float)?
-        if case .atPointer = options.resolvedPlacement, Self.containsAppKitPoint(frame, point: mouse) {
+        if options.resolvedPlacement?.pointerOffset != nil,
+           options.resolvedPlacement?.isFollowPointer == true || Self.containsAppKitPoint(frame, point: mouse) {
             pointer = (Float(mouse.x - frame.origin.x), Float(frame.origin.y + frame.size.height - mouse.y))
         }
         let local = OverlayGeometry.localRectWithPointer(
             at: overlayPlacement,
-            placement: options.resolvedPlacement,
+            placement: sizing.fittedTarget(size: overlayPlacement.size),
             area: Vec2(Float(frame.size.width), Float(frame.size.height)),
-            pointer: pointer
+            pointer: pointer, policy: pointerEdge
         )
         let appKit = OverlayGeometry.appKitFrame(
             localRect: local,
@@ -997,10 +1282,7 @@ public final class RuneOverlayMacOSHost<State> {
     }
 
     static func containsAppKitPoint(_ rect: NSRect, point: NSPoint) -> Bool {
-        point.x >= rect.origin.x &&
-            point.x < rect.origin.x + rect.size.width &&
-            point.y > rect.origin.y &&
-            point.y <= rect.origin.y + rect.size.height
+        MacWindowGeometry.contains(rect, point: point)
     }
 
     private func carryOut(_ effects: [MacOSPanelPresence.Effect]) {
@@ -1010,7 +1292,7 @@ public final class RuneOverlayMacOSHost<State> {
             case let .setSharing(exclude):
                 panel.sharingType = exclude ? .none : .readOnly
             case .rejoinSpaces:
-                rejoinSpaces(panel)
+                RuneMacWindowConfig.rejoinSpaces(panel)
             case let .orderIn(clearAlpha):
                 if !panel.isVisible {
                     if clearAlpha { panel.alphaValue = 0 }
@@ -1019,6 +1301,8 @@ public final class RuneOverlayMacOSHost<State> {
             case .orderOut:
                 panel.orderOut(nil)
                 panel.allowsKeyFocus = (options.keyPolicy == .activating)
+                clearCursor()
+                removeMouseMonitors()
                 pointerState.stopped()
             case let .setAlpha(alpha):
                 panel.alphaValue = CGFloat(alpha)
@@ -1035,17 +1319,6 @@ public final class RuneOverlayMacOSHost<State> {
         }
     }
 
-    private func rejoinSpaces(_ panel: RuneOverlayPanel) {
-        let behavior = panel.collectionBehavior
-        guard behavior.contains(.canJoinAllSpaces) else { return }
-        if panel.isVisible {
-            if panel.isOnActiveSpace { return }
-            panel.orderOut(nil)
-        }
-        panel.collectionBehavior = []
-        panel.collectionBehavior = behavior
-    }
-
     private func runFade(
         panel: RuneOverlayPanel,
         alpha: Double,
@@ -1053,6 +1326,12 @@ public final class RuneOverlayMacOSHost<State> {
         fence: FenceAttempt?
     ) {
         guard let duration = overSeconds, duration > 0, let fence else {
+            // Cancel any previous animator target as well as setting the
+            // model value, or a late fade can undo an immediate reveal.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().alphaValue = CGFloat(alpha)
+            }
             panel.alphaValue = CGFloat(alpha)
             return
         }
@@ -1061,8 +1340,9 @@ public final class RuneOverlayMacOSHost<State> {
             panel.animator().alphaValue = CGFloat(alpha)
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.panel === panel else { return }
                 let followUp = self.presence.step(.fadeEnded(fence: fence))
+                guard !followUp.isEmpty else { return }
                 self.carryOut(followUp)
                 self.onFadeCompleted?(self.presence.isVisible, self.presence.isOrdered)
                 defer { self.scheduleNextFrame() }
@@ -1079,52 +1359,67 @@ public final class RuneOverlayMacOSHost<State> {
     }
 
     private func installMouseMonitorsIfNeeded() {
-        let needsRegionsMonitor = pointerState.wantsPointerPolling && (pointerState.resolvedInput == .regions || pointerState.isCaptured)
-        let needsFollow = options.followPointer && options.display == .underPointer
-        guard needsRegionsMonitor || needsFollow else {
+        pointerState.syncPoll(visible: presence.isVisible, now: CACurrentMediaTime())
+        guard presence.isVisible, pointerState.needsMonitors else {
             removeMouseMonitors()
             return
         }
+        schedulePointerSample()
         let mask: NSEvent.EventTypeMask = [
-            .mouseMoved,
-            .leftMouseDragged,
-            .rightMouseDragged,
-            .otherMouseDragged,
-            .leftMouseDown,
-            .leftMouseUp,
+            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseDown, .leftMouseUp,
         ]
         if localMouseMonitor == nil {
             localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-                let eventType = event.type
-                let isTargetWindow = event.window === self?.panel
-                let locationInWindow = event.locationInWindow
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if isTargetWindow && (eventType == .leftMouseDown || eventType == .leftMouseUp),
-                       let panel = self.panel {
-                        let local = Vec2(
-                            Float(locationInWindow.x),
-                            Float(panel.frame.size.height - locationInWindow.y)
-                        )
-                        self.pointerState.recordClick(down: eventType == .leftMouseDown, at: local)
+                nonisolated(unsafe) let local = event
+                // This monitor is called on AppKit's main thread *before*
+                // mouseDown/mouseUp. Store the edge before returning to AppKit.
+                MainActor.assumeIsolated {
+                    guard let self, let panel = self.panel else { return }
+                    self.tracePointer("local", event: local)
+                    let target = local.window === panel
+                    let down = local.type == .leftMouseDown
+                    if target && (down || local.type == .leftMouseUp) {
+                        if down && MacPopupDismissal.willSuppress(local) { return }
+                        let point = local.locationInWindow
+                        self.pointerState.recordClick(
+                            down: down, at: Vec2(Float(point.x), Float(panel.frame.height - point.y)))
                     }
-                    self.handlePointerSample()
+                    self.reassertCursor(in: panel)
+                    let delivered = target && (local.type == .mouseMoved || local.type == .leftMouseDragged
+                        || local.type == .rightMouseDragged || local.type == .otherMouseDragged)
+                    let point = local.window?.convertPoint(toScreen: local.locationInWindow) ?? local.locationInWindow
+                    self.queuePointerSample(point, delivered: delivered)
                 }
                 return event
             }
         }
         if globalMouseMonitor == nil {
-            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handlePointerSample()
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+                nonisolated(unsafe) let sample = event
+                MainActor.assumeIsolated {
+                    guard let self, let panel = self.panel else { return }
+                    self.tracePointer("global", event: sample)
+                    self.reassertCursor(in: panel)
+                    self.queuePointerSample(sample.locationInWindow, delivered: false)
                 }
             }
         }
     }
 
+    private func reassertCursor(in panel: NSPanel) {
+        guard pointerState.cursor != nil else { return }
+        let mouse = Self.localMouse(in: panel)
+        if let cursor = pointerState.reapplyCursor(at: mouse.point, inside: mouse.inside) {
+            MacOSCursorCache.shared.apply(cursor)
+        }
+    }
+
     private func removeMouseMonitors() {
+        pendingSample = nil
         holdDeadlineTimer?.invalidate()
         holdDeadlineTimer = nil
+        scheduledPointerDeadline = nil
         if let monitor = localMouseMonitor {
             NSEvent.removeMonitor(monitor)
             localMouseMonitor = nil
@@ -1135,62 +1430,85 @@ public final class RuneOverlayMacOSHost<State> {
         }
     }
 
-    private func handlePointerSample() {
-        if options.followPointer && options.display == .underPointer {
-            placePanel()
+    private func queuePointerSample(_ point: NSPoint, delivered: Bool) {
+        let needsWake = pendingSample == nil
+        pendingSample = (point, delivered)
+        guard needsWake else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let sample = self.pendingSample else { return }
+            self.pendingSample = nil
+            self.handlePointerSample(reportedByTarget: sample.delivered, eventPoint: sample.point)
         }
-        if let panel, let view = metalView, presence.isVisible {
-            let mouse = NSEvent.mouseLocation
-            let frame = panel.frame
-            let local = Vec2(
-                Float(mouse.x - frame.origin.x),
-                Float(frame.origin.y + frame.size.height - mouse.y)
-            )
-            let inside = Self.containsAppKitPoint(frame, point: mouse)
-            let now = CACurrentMediaTime()
-            _ = pointerState.read(
-                buttons: UInt(NSEvent.pressedMouseButtons),
-                now: now,
-                at: local,
-                inside: inside
-            )
-            if let lost = pointerState.takeLostBeforePosition() {
-                if let onPointerReleaseLost = view.onPointerReleaseLost {
-                    onPointerReleaseLost(lost, view.nowSeconds())
-                } else {
-                    view.onPointerUp?(lost, .primary, .none, view.nowSeconds())
-                }
-            }
-            if let due = pointerState.deadline {
-                scheduleHoldDeadlineTimer(until: due)
-            } else {
-                holdDeadlineTimer?.invalidate()
-                holdDeadlineTimer = nil
+    }
+
+    private func handlePointerSample(reportedByTarget: Bool = false, eventPoint: NSPoint? = nil) {
+        guard presence.isVisible, pointerState.isWanted, let panel, let view = metalView else { return }
+        if options.resolvedPlacement?.isFollowPointer == true {
+            placeFollowPointer(eventPoint ?? NSEvent.mouseLocation)
+        } else if options.followPointer && options.display == .underPointer && view.owner?.overlayPositionManaged != false {
+            refollowPointer()
+        }
+        let mouse = Self.localMouse(in: panel)
+        let now = CACurrentMediaTime()
+        if pointerState.pollDue(now) {
+            tracePointer("poll")
+            pointerState.rearmPoll(now: now)
+        }
+        let wasInside = pointerState.inside
+        let displayChanged = options.followPointer && pointerState.sampleDisplay(lastDisplayId)
+        _ = pointerState.read(buttons: UInt(NSEvent.pressedMouseButtons), now: now, at: mouse.point,
+                              inside: mouse.inside, displayChanged: displayChanged)
+        if let lost = pointerState.takeLostBeforePosition() {
+            if let recover = view.onPointerReleaseLost { recover(lost, view.nowSeconds()) }
+            else { view.onPointerUp?(lost, .primary, .none, view.nowSeconds()) }
+        }
+        // Targeted AppKit events already reached the view. Moves over
+        // passthrough regions and sampled releases have no such delivery.
+        if let point = pointerState.takePosition(), pointerState.resolvedInput != .none, !reportedByTarget {
+            if mouse.inside || pointerState.isCaptured {
+                view.onPointerMove?(point, MacOSKeyMapper.mods(from: NSEvent.modifierFlags), view.nowSeconds())
+            } else if wasInside {
+                view.onPointerExit?(view.nowSeconds())
             }
         }
         syncMousePassthrough()
         installMouseMonitorsIfNeeded()
     }
 
-    private func scheduleHoldDeadlineTimer(until due: Double) {
+    private func schedulePointerSample() {
+        let due = pointerState.pollDeadline(occluded: canDraw?() == false)
+        if due == scheduledPointerDeadline { return }
         holdDeadlineTimer?.invalidate()
-        let delay = max(0.005, due - CACurrentMediaTime())
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+        scheduledPointerDeadline = due
+        guard let due else { holdDeadlineTimer = nil; return }
+        let timer = Timer(timeInterval: max(0.001, due - CACurrentMediaTime()), repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.handlePointerSample()
+                guard let self, self.scheduledPointerDeadline == due else { return }
+                self.scheduledPointerDeadline = nil
+                self.holdDeadlineTimer = nil
+                self.handlePointerSample()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         holdDeadlineTimer = timer
     }
 
-    private func sampleOcclusion() {
-        if let panel, presence.isVisible, panel.isVisible,
-           onOcclusion?(!panel.occlusionState.contains(.visible)) == true {
-            retryAt = nil
-            retryDelay = 1 / displayLink.refreshHz
-            metalView?.forgetSettledFrame()
+    private func sampleOcclusion(notification: Bool = false) {
+        guard let panel, presence.isOrdered, panel.isVisible else { return }
+        if notification && !frameInProgress { framePacer.beginTurn() }
+        // Read AppKit outside the mutating access to the pacer. A native
+        // occlusion notification is allowed to arrive synchronously.
+        let reported = (notification || framePacer.observation == nil)
+            && !panel.occlusionState.contains(.visible)
+        let covered = framePacer.sample(notification: notification) { reported }
+        guard let prior = onOcclusion?(covered) else { return }
+        if covered {
+            metalView?.resetDamageForSurfaceChange()
+        } else {
+            framePacer.uncovered(prior: prior, now: CACurrentMediaTime() - clockOrigin)
+            frameRequested = true
         }
+        metalView?.forgetSettledFrame()
     }
 
     /// External publications and input share one pending frame until a display opportunity.
@@ -1205,11 +1523,16 @@ public final class RuneOverlayMacOSHost<State> {
         let now = CACurrentMediaTime() - clockOrigin
         let covered = presence.isOrdered && canDraw?() == false
         guard let view = metalView, presence.isOrdered, !covered, (retryAt ?? 0) <= now else {
-            // A covered panel rechecks WindowServer even without an uncover notification.
-            let retry = covered ? now + 1 : (retryAt ?? .infinity)
+            // Poll only on the relevant deadline. A timer may advance the
+            // application sooner without creating or acquiring a drawable.
+            let retry = retryAt ?? (covered ? now : .infinity)
             let poll = (nextFramelessWake?()).map { max($0, lastFramelessPoll + 1 / displayLink.refreshHz) }
             let next = min(poll ?? .infinity, retry)
             displayLink.sleep(until: next.isFinite ? next : nil, now: now, timeScale: 1)
+            return
+        }
+        if let delay = frameHoldDelay?() {
+            displayLink.sleep(until: now + delay, now: now, timeScale: 1)
             return
         }
         if frameRequested || shouldKeepDrawing?() == true {
@@ -1225,14 +1548,28 @@ public final class RuneOverlayMacOSHost<State> {
     }
 
     private func frameOpportunity() {
+        guard !frameInProgress else { return }
+        frameInProgress = true
+        defer { frameInProgress = false }
+        framePacer.beginTurn()
         let now = CACurrentMediaTime() - clockOrigin
-        if presence.isOrdered, canDraw?() == false { sampleOcclusion() }
-        guard let view = metalView, presence.isOrdered, canDraw?() != false, (retryAt ?? 0) <= now else {
+        sampleOcclusion()
+        let covered = presence.isOrdered && canDraw?() == false
+        let gate = framePacer.decide(covered: covered, at: now)
+        guard let view = metalView, presence.isOrdered, gate == .draw else {
             if let due = nextFramelessWake?(), due <= now, lastFramelessPoll + 1 / displayLink.refreshHz <= now {
                 lastFramelessPoll = now
+                framePacer.steppedWake()
                 pollFrameless?(now)
             }
+            if gate == .occluded(recheck: true) {
+                framePacer.missed(.occluded, at: now)
+            }
             scheduleNextFrame()
+            return
+        }
+        if let delay = frameHoldDelay?() {
+            displayLink.sleep(until: now + delay, now: now, timeScale: 1)
             return
         }
         if !frameRequested && shouldKeepDrawing?() != true {
@@ -1249,9 +1586,11 @@ public final class RuneOverlayMacOSHost<State> {
         let quietTimer = quietTimerRequested
         quietTimerRequested = false
         let previous = view.submittedFrames
+        framePacer.claimed()
         let snapshot = view.renderFrame(visible: presence.isVisible, drawing: true, targetTimestamp: target, quietTimer: quietTimer)
         trackSubmission(snapshot, previous: previous, view: view)
         onSurfaceSnapshot?(snapshot)
+        consumeLiveFit()
         scheduleNextFrame()
     }
 
@@ -1259,22 +1598,28 @@ public final class RuneOverlayMacOSHost<State> {
         if view.lastFrameWasUnchanged { return }
         if snapshot.frameCount != previous {
             displayLink.submitted()
-            retryAt = nil
+            framePacer.submitted()
             retryDelay = 1 / displayLink.refreshHz
         } else if view.hasRenderer, view.onEvaluateFrame != nil {
             // WindowServer can decline a drawable while a panel is changing spaces.
             frameRequested = true
-            retryAt = view.nowSeconds() + retryDelay
-            retryDelay = min(1, retryDelay * 2)
+            if framePacer.observation == true {
+                framePacer.missed(.occluded, at: view.nowSeconds())
+            } else {
+                // Keep the Swift host's refresh-relative starvation delay.
+                framePacer.delayed(until: view.nowSeconds() + retryDelay)
+                retryDelay = min(1, retryDelay * 2)
+            }
         }
     }
 
     private func stopFrameLoop() {
+        scheduledPointerDeadline = nil
         holdDeadlineTimer?.invalidate()
         holdDeadlineTimer = nil
         frameRequested = false
         quietTimerRequested = false
-        retryAt = nil
+        framePacer.hidden()
         retryDelay = 1 / displayLink.refreshHz
         displayLink.stop()
     }

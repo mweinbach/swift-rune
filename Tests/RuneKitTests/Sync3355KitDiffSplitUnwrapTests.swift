@@ -26,6 +26,7 @@ struct Sync3355KitDiffSplitUnwrapTests {
             if let font = s.codeFont { view = view.codeFont(font) }
             return col().wFull().hFull().child(view.build(state: s, cx: cx))
         }
+        rt.setPaintKeepStrict(true)
         rt.setSystemScrollBars(.always)
         return rt
     }
@@ -330,7 +331,7 @@ struct Sync3355KitDiffSplitUnwrapTests {
         #expect(checked >= 5, "verified multiple newly realized rows: \(checked)")
     }
 
-    @Test("split unwrapped pins annotations inside their halves and scrolls single-column files")
+    @Test("split unwrapped copies the visible side, selects pinned gutters and keeps annotations in their halves")
     @MainActor
     func splitUnwrappedPinsAnnotationsAndSingleColumnFiles() throws {
         let prefix = "let padding_prefix_for_side_by_side_scroll = "
@@ -375,6 +376,49 @@ struct Sync3355KitDiffSplitUnwrapTests {
         let addedX1 = try Self.find(rt, "d-f1-acode-\(a)-text").rect[0]
         #expect(addedX1 < addedX0 - 100, "single-column added file scrolls horizontally: \(addedX0) -> \(addedX1)")
         #expect(abs(try Self.find(rt, "d-f1-an-\(a)").rect[0] - addedNum0) < 0.5, "single-column gutter stays pinned")
+
+        let changed = try #require(Self.firstRow(rt, "d-srow-"))
+        func tick() {
+            t += 1 / 60
+            _ = rt.frame(at: t)
+        }
+        let copy = try Chord.parse("mod+c")
+        for (side, expected, forbidden) in [("o", "OLD_MARK", "NEW_MARK"), ("n", "NEW_MARK", "OLD_MARK")] {
+            let pane = try Self.find(rt, "d-scode-\(side)-\(changed)").rect
+            let glyphs = try Self.find(rt, "d-scode-\(side)-\(changed)-text").visible
+            #expect(abs(glyphs[0] - pane[0]) < 0.5)
+            #expect(glyphs[2] > 0 && glyphs[0] + glyphs[2] <= pane[0] + pane[2] + 0.5)
+            let start = Vec2(pane[0] + 6, pane[1] + 10)
+            let end = Vec2(pane[0] + pane[2] - 4, start.y)
+            rt.pointerMove(to: start, at: t)
+            tick()
+            rt.pointerDown(at: start, at: t)
+            tick()
+            for step in 1...8 {
+                let x = start.x + (end.x - start.x) * Float(step) / 8
+                rt.pointerMove(to: Vec2(x, start.y), at: t)
+                tick()
+            }
+            rt.pointerUp(at: end, at: t)
+            tick()
+            let handled = rt.keyDown(KeyEvent(key: copy.key, mods: copy.mods), at: t)
+            tick()
+            #expect(handled)
+            let text = rt.clipboard.text
+            #expect(text.contains(expected))
+            #expect(!text.contains(forbidden))
+        }
+
+        let gutter = try Self.find(rt, "d-so-\(changed)").rect
+        let point = Vec2(gutter[0] + gutter[2] / 2, gutter[1] + gutter[3] / 2)
+        rt.pointerMove(to: point, at: t)
+        tick()
+        rt.pointerDown(at: point, at: t)
+        rt.pointerUp(at: point, at: t)
+        tick()
+        #expect(rt.state.diff.selectedRange == .line(DiffLineRef(side: .old, line: 2)))
+        #expect(rt.selectedText() == nil)
+        #expect(rt.paintKeepMismatches == 0)
     }
 
     @Test("split unwrapped reaches trailing end with wide font metrics, proportional fonts, and CJK")

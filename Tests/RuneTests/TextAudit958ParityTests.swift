@@ -382,9 +382,12 @@ struct TextAudit958ParityTests {
 
         for tracking: Float in [-0.75, 1.5] {
             let style = TextStyle(size: 14, letterSpacing: tracking, family: .monospace)
-            let tab = ts.measure("e\u{301}\tA", style: style, maxWidth: nil, pixelScale: 2).x
-            let spaces = ts.measure("e\u{301}  A", style: style, maxWidth: nil, pixelScale: 2).x
-            #expect(abs(tab - spaces) < 0.25)
+            // Stops count grapheme cells, independent of tracking and normalization.
+            for (cluster, gap) in [("e\u{301}", "   "), ("é", "   "), ("界", "  ")] {
+                let tab = ts.measure(cluster + "\tA", style: style, maxWidth: nil, pixelScale: 2).x
+                let spaces = ts.measure(cluster + gap + "A", style: style, maxWidth: nil, pixelScale: 2).x
+                #expect(abs(tab - spaces) < 0.25, "\(cluster) with tracking \(tracking)")
+            }
         }
         let tabbed = ts.shape(text: "é\tA", style: mono, maxWidth: nil, pixelScale: 2)
         let expanded = ts.shape(text: "é   A", style: mono, maxWidth: nil, pixelScale: 2)

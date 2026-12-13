@@ -24,9 +24,12 @@ public enum SessionLockEvent: Sendable, Equatable, Hashable {
     /// The compositor processed `ext_session_lock_v1.unlock_and_destroy` and answered the
     /// follow-up `wl_display.sync` roundtrip; it is now safe to close lock surfaces or exit.
     case unlocked
-    /// The compositor rejected or ended the lock (`ext_session_lock_v1.finished`), or the
-    /// Wayland display connection failed while locking or locked.
+    /// The compositor refused the lock or ended a previously confirmed lock.
     case finished
+    /// The Wayland connection failed. The compositor may still hold the lock even
+    /// though this client can no longer control it and the handle reports false.
+    /// Keep any durable record of the lock until an unlock is actually confirmed.
+    case connectionLost
     /// Session locking is unavailable on this platform or compositor (for example off Wayland or
     /// when the compositor does not advertise `ext_session_lock_manager_v1`), or another session
     /// lock is already active in this app.
@@ -222,10 +225,8 @@ final class SessionLockHub: @unchecked Sendable {
     }
 }
 
-/// Drives the shared hub with a wire-less `SessionLockController` when no event loop has
-/// connected (swift-rune's SDL2 Linux host has no `ext_session_lock_v1` wiring yet), so
-/// callers still receive `SessionLockEvent.unsupported` exactly like upstream's non-Wayland
-/// controller path.
+/// Outside a running desktop event loop, requests receive an immediate
+/// `SessionLockEvent.unsupported` just as they do on non-Wayland hosts.
 final class SessionLockDetachedPump: @unchecked Sendable {
     /// Recursive: a callback may call `lockSession` / `unlockSession` re-entrantly.
     private let lock = NSRecursiveLock()

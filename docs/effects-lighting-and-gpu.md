@@ -41,6 +41,10 @@ final class MyCompositor: Compositor {
 }
 ```
 
+For custom draw passes, call `try frame.prepareUI()` inside `render(frame:)` to get the laid-out UI. To draw your own groups of primitives, use `try frame.prepareUILists(lists)`. It returns a frame with the current textures and a range for each input list, including empty lists. Metal uploads during preparation. OpenGL and web GPU hosts upload on submission.
+
+When driving a `Runtime` directly, pass the result of `renderFrame(at:)` to `runtime.withStateAndPaint(in: &frame) { state, paint in … }` to access state and paint buffers without advancing motion again. Image edits apply to that frame. Request another frame if you change state that affects the view.
+
 ### Step 3: Attach to `App<State>`
 
 ```swift
@@ -53,6 +57,10 @@ try RuneApp.run(app)
 > **Resource Lifetime:** The render target and optional backdrop texture passed into the effect hook are borrowed for the duration of that callback—draw synchronously and do not retain them across frames.
 
 On the **Web**, supply `drawEffect(pass)` (WebGL 2) or `drawGPUEffect(pass)` (WebGPU) in your `mountRuneBrowser` options to handle the exact same `.effect(mark)` slots in the browser.
+
+### Inspecting GPU memory
+
+Call `gpuResourceUsage(windowID:)` on a `MetalRenderer` or `OffscreenGPURenderer` from its rendering thread. The snapshot reports allocation counts and logical bytes for each resource kind. For example, `usage.bytes(.glyphAtlas)` counts the space held by glyph textures, and `usage.bufferTotals` includes retained buffer capacity. The snapshot excludes caller-owned output targets and temporary resources held only by in-flight commands.
 
 ---
 

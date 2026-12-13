@@ -1,4 +1,5 @@
 import Foundation
+import RuneRef
 #if canImport(simd)
 import simd
 #endif
@@ -13,6 +14,12 @@ public enum CpuBootBin {
         case hidden
         case flat
         case render
+        case inlineCutout(Int)
+
+        var isInlineCutout: Bool {
+            if case .inlineCutout = self { return true }
+            return false
+        }
     }
 
     /// A layer turned a multiple of 90° (`RenderInstance.turned`, `#2213`).
@@ -29,14 +36,15 @@ public enum CpuBootBin {
 
     /// Returns `(cos, sin)` and `pivot` when `inst` is a 90° quarter-turn layer (not cached, not additive).
     public static func quarterTurn(_ inst: RenderInstance) -> (cs: SIMD2<Float>, pivot: SIMD2<Float>)? {
+        if inst.isAffineLayer || inst.isPerspectiveLayer { return nil }
         let angle = inst.border.y
-        if angle == 0.0 || !angle.isFinite || inst.params.w == 1.0 || inst.params.x == 1.0 {
+        if angle == 0.0 || !angle.isFinite || inst.params.w == 1.0 || inst.layerBlend == .plusLighter {
             return nil
         }
         let k = angle / (Float.pi * 0.5)
         let kr = k.rounded()
         if abs(k - kr) > quarterEps { return nil }
-        let m = ((Int(kr) % 4) + 4) % 4
+        let m = ((Int(kr.truncatingRemainder(dividingBy: 4)) % 4) + 4) % 4
         let cs: SIMD2<Float>
         switch m {
         case 0: cs = SIMD2<Float>(1, 0)
@@ -73,8 +81,10 @@ public enum CpuBootBin {
         public var show: LayerShow
         public var bounds: SIMD4<Int32>
         public var additive: Bool
+        public var blendMode: BlendMode = .normal
         public var hole: SIMD4<Float>
         public var turn: LayerTurn? = nil
+        var cacheRef: CpuLayerRef? = nil
     }
 
     public struct Solid: Sendable, Equatable {
@@ -82,9 +92,14 @@ public enum CpuBootBin {
         public var radii: SIMD4<Float>
         public var inset: Float
 
+        public func hBands() -> (Float, Float) {
+            let rotated = Solid(edges: edges, radii: SIMD4(radii.x, radii.w, radii.z, radii.y), inset: inset)
+            return rotated.bands()
+        }
+
         public func bands() -> (Float, Float) {
             let m = min((edges.z - edges.x) * 0.5, (edges.w - edges.y) * 0.5)
-            func reach(_ r: Float) -> Float { r < 0 ? cornerExtent(min(-r, m)) : min(r, m) }
+            func reach(_ r: Float) -> Float { r < 0 ? cornerExtent(-min(-r, m)) : min(r, m) }
             let r0 = reach(radii.x)
             let r1 = reach(radii.y)
             let r2 = reach(radii.z)
@@ -98,13 +113,25 @@ public enum CpuBootBin {
             let t = inset
             if top < t || bottom < t { return emptySpan }
             let m = min((edges.z - edges.x) * 0.5, (edges.w - edges.y) * 0.5)
-            func reach(_ r: Float) -> Float { r < 0 ? cornerExtent(min(-r, m)) : min(r, m) }
-            let upper = y < (edges.y + edges.w) * 0.5
-            let rl = upper ? reach(radii.x) : reach(radii.w)
-            let rr = upper ? reach(radii.y) : reach(radii.z)
+            func reach(_ r: Float) -> Float { r < 0 ? cornerExtent(-min(-r, m)) : min(r, m) }
+            let middle = edges.y + (edges.w - edges.y) * 0.5
+            let tolerance = max(abs(edges.y), abs(edges.w)) * (4 * Float.ulpOfOne)
+            let rl: Float, rr: Float
+            if y < middle - tolerance {
+                rl = reach(radii.x)
+                rr = reach(radii.y)
+            } else if y > middle + tolerance {
+                rl = reach(radii.w)
+                rr = reach(radii.z)
+            } else {
+                // Either vertical corner can own a rounded midpoint sample
+                // after conversion between a center and two edge coordinates.
+                rl = max(reach(radii.x), reach(radii.w))
+                rr = max(reach(radii.y), reach(radii.z))
+            }
             let near = min(top, bottom)
-            let a = edges.x + (near < rl ? max(rl, t) : t)
-            let b = edges.z - (near < rr ? max(rr, t) : t)
+            let a = edges.x + (rl > 0 && near <= rl + tolerance ? max(rl, t) : t)
+            let b = edges.z - (rr > 0 && near <= rr + tolerance ? max(rr, t) : t)
             return (a, b)
         }
     }
@@ -118,6 +145,7 @@ public enum CpuBootBin {
 
     public static func clipSpan(_ clip: CpuBootShade.Clip, y: Float) -> (Float, Float) {
         let c = clip.rect
+        guard c.z > c.x, c.w > c.y else { return emptySpan }
         let inset = clip.inset()
         if y < c.y + inset.y || y > c.w - inset.w { return emptySpan }
         let edges = (c.x + inset.x, c.z - inset.z)
@@ -126,6 +154,7 @@ public enum CpuBootBin {
     }
 
     public static func interior(_ i: RenderInstance) -> Solid? {
+        guard i.boxSlant == 0 else { return nil }
         let edges = SIMD4<Float>(i.rect.x, i.rect.y, i.rect.x + i.rect.z, i.rect.y + i.rect.w)
         let soft = max(i.params.z, 0.5)
         let bw = i.params.x
@@ -142,7 +171,7 @@ public enum CpuBootBin {
     }
 
     public static func opaqueBox(_ i: RenderInstance) -> Solid? {
-        guard i.params.y == KIND_RECT && i.fill.w >= 1.0 else { return nil }
+        guard i.params.y == KIND_RECT && i.fill.w >= 1.0 && i.boxSlant == 0 else { return nil }
         return interior(i)
     }
 
@@ -164,7 +193,11 @@ public enum CpuBootBin {
     }
 
     public static func pixelBounds(_ i: RenderInstance, width w: Int32, height h: Int32) -> SIMD4<Int32> {
-        i.pixelBounds(width: w, height: h)
+        // Effect markers emit no base quad. Their CPU replacement still needs a tile range.
+        if i.params.y == KIND_EFFECT {
+            return i.effectFallbackRect()?.pixelBounds(width: w, height: h) ?? .zero
+        }
+        return i.pixelBounds(width: w, height: h)
     }
 
     public struct OpenLayer: Sendable {
@@ -204,6 +237,7 @@ public enum CpuBootBin {
         public var blurs: [(UInt32, CpuBootBackdrop.Record)] = []
         public var quiet: [Bool] = []
         public var culled: Int = 0
+        public private(set) var inlineCutouts: [InlineCutoutDraw] = []
         public var layers: [PlannedLayer] = []
         public var scope: [UInt32: UInt32] = [:]
 
@@ -258,6 +292,7 @@ public enum CpuBootBin {
             blurs.removeAll(keepingCapacity: true)
             quiet.removeAll(keepingCapacity: true)
             culled = 0
+            inlineCutouts.removeAll(keepingCapacity: true)
             layers.removeAll(keepingCapacity: true)
             scope.removeAll(keepingCapacity: true)
         }
@@ -270,7 +305,37 @@ public enum CpuBootBin {
         }
 
         /// Rebuilds tile bins in place using reusable `scratch` buffers (`Bins::refill`, `#29ffe62bb`).
+        private mutating func resolveCutouts(_ instances: [RenderInstance]) {
+            inlineCutouts.removeAll(keepingCapacity: true)
+            var open = [Int]()
+            for index in layers.indices {
+                let outer = layers[index]
+                while let last = open.last, layers[last].end < outer.begin { open.removeLast() }
+                let additiveParent = open.last.map { layers[$0].additive } ?? false
+                open.append(index)
+                guard !additiveParent, outer.show == .render, outer.hole.w > 0,
+                      let draw = InlineCutoutDraw.match(instances, begin: Int(outer.begin), end: Int(outer.end)),
+                      index + Int(draw.holeCount) <= layers.count else { continue }
+                let range = index..<(index + Int(draw.holeCount))
+                guard range.allSatisfy({ k in
+                    let l = layers[k], offset = UInt32(k - index)
+                    return l.begin == outer.begin + offset && l.end == outer.end - offset
+                        && l.show == .render && !l.additive && l.blendMode.isNormal
+                        && l.turn == nil && l.cacheRef == nil
+                }) else { continue }
+                layers[index].show = .inlineCutout(inlineCutouts.count)
+                inlineCutouts.append(draw)
+                for child in range.dropFirst() { layers[child].show = .hidden }
+            }
+        }
+
         public mutating func refill(for scene: CpuBootScene, scratch: inout BinsScratch) {
+            var atlas = CpuBootAtlasDamage()
+            refill(for: scene, scratch: &scratch, cache: nil, wide: CpuBootSpawnExec(1), atlas: &atlas)
+        }
+
+        mutating func refill(for scene: CpuBootScene, scratch: inout BinsScratch, cache: CpuLayerCache?,
+                             wide: any CpuBootExec, atlas: inout CpuBootAtlasDamage) {
             let w = UInt32(max(0, scene.size.0))
             let h = UInt32(max(0, scene.size.1))
             let cols = (w + tileW - 1) / tileW
@@ -279,12 +344,40 @@ public enum CpuBootBin {
 
             self.cols = cols
             self.rows = rows
+            Self.planLayersInto(scene.instances, viewport: (w, h), plans: &layers, scope: &scope, open: &scratch.open)
+            cache?.plan(scene: scene, layers: &layers, wide: wide, atlas: &atlas)
+            resolveCutouts(scene.instances)
             bounds.removeAll(keepingCapacity: true)
             bounds.reserveCapacity(scene.instances.count)
-            for inst in scene.instances {
-                bounds.append(pixelBounds(inst, width: Int32(w), height: Int32(h)))
+            let parallel = wide.threads > 1 && scene.instances.count >= CpuBootParallel.instanceThreshold
+            var cursor = 0
+            while cursor < scene.instances.count {
+                let inst = scene.instances[cursor]
+                if inst.params.y == KIND_LAYER, let p = scope[UInt32(cursor)], layers[Int(p)].cacheRef != nil || layers[Int(p)].show.isInlineCutout {
+                    let end = Int(layers[Int(p)].end)
+                    bounds.append(contentsOf: repeatElement(.zero, count: end - cursor + 1))
+                    cursor = end + 1
+                } else if parallel && inst.params.y != KIND_LAYER && inst.params.y != KIND_LAYER_END {
+                    let first = cursor
+                    repeat { cursor += 1 }
+                    while cursor < scene.instances.count && scene.instances[cursor].params.y != KIND_LAYER
+                        && scene.instances[cursor].params.y != KIND_LAYER_END
+                    if cursor - first >= CpuBootParallel.instanceThreshold {
+                        bounds.append(contentsOf: repeatElement(.zero, count: cursor - first))
+                        CpuBootParallel.fill(&bounds, range: first..<cursor, chunk: CpuBootParallel.instanceChunk,
+                                             exec: wide) { i in
+                            pixelBounds(scene.instances[i], width: Int32(w), height: Int32(h))
+                        }
+                    } else {
+                        for i in first..<cursor {
+                            bounds.append(pixelBounds(scene.instances[i], width: Int32(w), height: Int32(h)))
+                        }
+                    }
+                } else {
+                    bounds.append(pixelBounds(inst, width: Int32(w), height: Int32(h)))
+                    cursor += 1
+                }
             }
-            Self.planLayersInto(scene.instances, viewport: (w, h), plans: &layers, scope: &scope, open: &scratch.open)
 
             func cut(_ a: SIMD4<Int32>, _ b: SIMD4<Int32>) -> SIMD4<Int32> {
                 let r = SIMD4<Int32>(max(a.x, b.x), max(a.y, b.y), min(a.z, b.z), min(a.w, b.w))
@@ -311,7 +404,9 @@ public enum CpuBootBin {
                             bounds[n] = .zero
                             let i = scene.instances[n]
                             let scissor: SIMD4<Int32>
-                            if i.clip == NO_CLIP {
+                            if !(i.clip.z > i.clip.x && i.clip.w > i.clip.y) {
+                                scissor = .zero
+                            } else if i.clip == NO_CLIP {
                                 scissor = inside ?? SIMD4<Int32>(0, 0, Int32(w), Int32(h))
                             } else {
                                 let sx0 = Int32(min(max(floorf(i.clip.x), 0.0), Float(w)))
@@ -322,10 +417,9 @@ public enum CpuBootBin {
                                 scissor = inside.map { cut(s, $0) } ?? s
                             }
                             scratch.stack.append((scissor, within[n]))
-                        case .render:
-                            if l.turn != nil {
-                                // Turned layers prerender their upright subtree into a standalone buffer;
-                                // skip binning their children in the parent tiles and emit only the `end` composite.
+                        case .render, .inlineCutout:
+                            if l.turn != nil || l.cacheRef != nil || l.show.isInlineCutout {
+                                // The closing marker draws the entire scope, including any inline leaf.
                                 let endIdx = min(Int(l.end), bounds.count - 1)
                                 for m in n..<endIdx { bounds[m] = .zero }
                                 bounds[endIdx] = inside.map { cut(l.bounds, $0) } ?? l.bounds
@@ -378,10 +472,7 @@ public enum CpuBootBin {
                 if b.z <= b.x || b.w <= b.y || within[idx] != topLayer { continue }
                 guard let solid = opaqueBox(inst) else { continue }
                 let clip = CpuBootShade.Clip.ofStops(inst, scene.fadeStops)
-                let tx0 = (UInt32(b.x) + tileW - 1) / tileW
-                let ty0 = (UInt32(b.y) + tileH - 1) / tileH
-                let tx1 = min(UInt32(b.z) / tileW, cols)
-                let ty1 = min(UInt32(b.w) / tileH, rows)
+                let (tx0, tx1, ty0, ty1) = coveredRange(b, size: scene.size)
                 if tx0 >= tx1 || ty0 >= ty1 { continue }
                 for ty in ty0..<ty1 {
                     let y0 = Float(ty * tileH) + 0.5
@@ -497,13 +588,15 @@ public enum CpuBootBin {
                         limit = NO_CLIP
                     }
                     let opacity = min(max(i.fill.w, 0.0), 1.0)
-                    let hidden = opacity == 0.0 || (parent.map { plans[$0].show == .hidden } ?? false)
+                    let hidden = opacity == 0.0 || !(i.clip.z > i.clip.x && i.clip.w > i.clip.y)
+                        || (parent.map { plans[$0].show == .hidden } ?? false)
                     let cache = i.params.w == 1.0
-                    let additive = i.params.x == 1.0
+                    let additive = i.layerBlend == .plusLighter
+                    let blendMode = i.layerBlendMode
                     let additiveParent = parent.map { plans[$0].additive } ?? false
                     let hole = cache ? SIMD4<Float>.zero : i.radii
                     let qt = quarterTurn(i)
-                    let flat = qt == nil && !cache && opacity == 1.0 && !additive && !additiveParent && i.fade.w == 0
+                    let flat = qt == nil && !cache && i.layerFadeStops == nil && opacity == 1.0 && !additive && !additiveParent && blendMode.isNormal && i.fade.w == 0
                         && isScissorClip(i.clip, fade: i.fade) && hole.w == 0.0
                     let show: LayerShow = hidden ? .hidden : (flat ? .flat : .render)
                     scope[UInt32(idx)] = UInt32(plans.count)
@@ -515,12 +608,13 @@ public enum CpuBootBin {
                         cache: cache,
                         turn: qt
                     ))
-                    plans.append(PlannedLayer(begin: UInt32(idx), end: 0, show: show, bounds: .zero, additive: additive, hole: hole, turn: nil))
+                    plans.append(PlannedLayer(begin: UInt32(idx), end: 0, show: show, bounds: .zero, additive: additive, blendMode: blendMode, hole: hole, turn: nil))
                 } else if i.params.y == KIND_LAYER_END {
                     guard let o = open.popLast() else { continue }
                     scope[UInt32(idx)] = UInt32(o.at)
                     let e = o.edges
                     plans[o.at].end = UInt32(idx)
+                    guard plans[o.at].show != .hidden else { continue }
                     if let qt = o.turn {
                         let winClip = SIMD4<Float>(
                             max(0.0, max(o.clip.x, o.limit.x)),
@@ -528,6 +622,10 @@ public enum CpuBootBin {
                             min(Float(viewport.0), min(o.clip.z, o.limit.z)),
                             min(Float(viewport.1), min(o.clip.w, o.limit.w))
                         )
+                        guard winClip.z > winClip.x, winClip.w > winClip.y else {
+                            plans[o.at].show = .hidden
+                            continue
+                        }
                         let turnedBack = turnRect(winClip, cs: SIMD2<Float>(qt.cs.x, -qt.cs.y), pivot: qt.pivot)
                         let upright = SIMD4<Float>(
                             floorf(max(e.x, turnedBack.x)),
@@ -559,12 +657,15 @@ public enum CpuBootBin {
                         }
                         continue
                     }
-                    let vis = SIMD4<Float>(
-                        floorf(max(0.0, max(e.x, max(o.clip.x, o.limit.x)))),
-                        floorf(max(0.0, max(e.y, max(o.clip.y, o.limit.y)))),
-                        ceilf(min(Float(viewport.0), min(e.z, min(o.clip.z, o.limit.z)))),
-                        ceilf(min(Float(viewport.1), min(e.w, min(o.clip.w, o.limit.w))))
-                    )
+                    let x0 = max(0.0, max(e.x, max(o.clip.x, o.limit.x)))
+                    let y0 = max(0.0, max(e.y, max(o.clip.y, o.limit.y)))
+                    let x1 = min(Float(viewport.0), min(e.z, min(o.clip.z, o.limit.z)))
+                    let y1 = min(Float(viewport.1), min(e.w, min(o.clip.w, o.limit.w)))
+                    guard x1 > x0, y1 > y0 else {
+                        plans[o.at].show = .hidden
+                        continue
+                    }
+                    let vis = SIMD4<Float>(floorf(x0), floorf(y0), ceilf(x1), ceilf(y1))
                     let edges = o.cache
                         ? SIMD4<Float>(floorf(e.x), floorf(e.y), ceilf(e.z), ceilf(e.w))
                         : vis
@@ -638,7 +739,7 @@ public enum CpuBootBin {
 
 public enum CpuBootDamage {
     public struct InstanceHash: Sendable, Equatable {
-        public let full: UInt64
+        public fileprivate(set) var full: UInt64
         public let bounds: SIMD4<Int32>
         public let flat: SIMD4<Int32> // whole-pixel rect painted in one flat colour
         public let solid: Bool
@@ -671,12 +772,18 @@ public enum CpuBootDamage {
     static func hashInstance(_ scene: CpuBootScene, bins: CpuBootBin.Bins, index: Int,
                              atlas: inout CpuBootAtlasDamage) -> InstanceHash {
         let inst = scene.instances[index]
+        let texels = inst.params.y == KIND_IMAGE || inst.params.y == KIND_GLYPH ? atlas.sample(inst) : 0
+        return hashInstance(scene, bins: bins, index: index, texels: texels)
+    }
+
+    private static func hashInstance(_ scene: CpuBootScene, bins: CpuBootBin.Bins, index: Int,
+                                     texels: UInt64) -> InstanceHash {
+        let inst = scene.instances[index]
         let b = bins.bounds[index]
         var h = hashWords(of: inst)
         h = mixHash(mixHash(mixHash(mixHash(h, UInt32(bitPattern: b.x)), UInt32(bitPattern: b.y)),
                             UInt32(bitPattern: b.z)), UInt32(bitPattern: b.w))
         if inst.params.y == KIND_IMAGE || inst.params.y == KIND_GLYPH {
-            let texels = atlas.sample(inst)
             h = mixHash(mixHash(h, UInt32(truncatingIfNeeded: texels)), UInt32(truncatingIfNeeded: texels >> 32))
             if inst.params.y == KIND_GLYPH { h = mixHash(h, UInt32(truncatingIfNeeded: scene.atlasResets)) }
         }
@@ -687,6 +794,7 @@ public enum CpuBootDamage {
             h = mixHash(h, UInt32(truncatingIfNeeded: l.bounds.z))
             h = mixHash(h, UInt32(truncatingIfNeeded: l.bounds.w))
             h = mixHash(h, l.additive ? 1 : 0)
+            h = mixHash(h, UInt32(l.blendMode.rawValue))
         }
         var flat = SIMD4<Int32>.zero
         var solid = false
@@ -700,10 +808,12 @@ public enum CpuBootDamage {
             let fy0 = ceilf(max(s.edges.y + top, clip.rect.y + max(inset.y, clipBands?.0 ?? 0)) - 0.5)
             let fx1 = floorf(min(s.edges.z - s.inset, clip.rect.z - inset.z) - 0.5) + 1.0
             let fy1 = floorf(min(s.edges.w - bot, clip.rect.w - max(inset.w, clipBands?.1 ?? 0)) - 0.5) + 1.0
-            let ix0 = max(b.x, Int32(fx0))
-            let iy0 = max(b.y, Int32(fy0))
-            let ix1 = min(b.z, Int32(fx1))
-            let iy1 = min(b.w, Int32(fy1))
+            // Bounds already clip long off-screen geometry to the scene.
+            // Clamp in float before converting to prevent overflowing Int32.
+            let ix0 = Int32(min(Float(b.z), max(Float(b.x), fx0)))
+            let iy0 = Int32(min(Float(b.w), max(Float(b.y), fy0)))
+            let ix1 = Int32(max(Float(b.x), min(Float(b.z), fx1)))
+            let iy1 = Int32(max(Float(b.y), min(Float(b.w), fy1)))
             if ix1 > ix0 && iy1 > iy0 {
                 flat = SIMD4<Int32>(ix0, iy0, ix1, iy1)
                 solid = inst.fill.w >= 1.0 && bins.within[index] == CpuBootBin.topLayer
@@ -712,6 +822,73 @@ public enum CpuBootDamage {
             }
         }
         return InstanceHash(full: h, bounds: b, flat: flat, solid: solid, flatColor: flatColor)
+    }
+
+    /// A cached or turned layer draws only through its closing marker.
+    /// A cache hit hashes its opening marker and raster generation in constant time.
+    static func hashes(_ scene: CpuBootScene, bins: CpuBootBin.Bins, atlas: inout CpuBootAtlasDamage,
+                       into each: inout [InstanceHash], exec: any CpuBootExec = CpuBootSpawnExec(1)) {
+        each.removeAll(keepingCapacity: true)
+        each.reserveCapacity(scene.instances.count)
+        let omitted = InstanceHash(full: 0, bounds: .zero, flat: .zero, solid: false, flatColor: 0)
+        if exec.threads > 1 && scene.instances.count >= CpuBootParallel.instanceThreshold {
+            // The atlas fingerprint cache is mutable and belongs to the
+            // painting thread. Workers only read its sampled texel tokens.
+            var samples: [UInt64] = []
+            for (index, b) in bins.bounds.enumerated() where b.z > b.x && b.w > b.y {
+                let inst = scene.instances[index]
+                if inst.params.y == KIND_IMAGE || inst.params.y == KIND_GLYPH {
+                    if samples.isEmpty { samples = .init(repeating: 0, count: scene.instances.count) }
+                    samples[index] = atlas.sample(inst)
+                }
+            }
+            let tokens = samples
+            each.append(contentsOf: repeatElement(omitted, count: scene.instances.count))
+            CpuBootParallel.fill(&each, range: bins.bounds.indices, chunk: CpuBootParallel.instanceChunk, exec: exec) { i in
+                let b = bins.bounds[i]
+                guard b.z > b.x && b.w > b.y else { return omitted }
+                return hashInstance(scene, bins: bins, index: i, texels: tokens.isEmpty ? 0 : tokens[i])
+            }
+        } else {
+            for (index, b) in bins.bounds.enumerated() {
+                if b.z > b.x && b.w > b.y {
+                    each.append(hashInstance(scene, bins: bins, index: index, atlas: &atlas))
+                } else {
+                    each.append(omitted)
+                }
+            }
+        }
+        func mix(_ h: UInt64, _ value: UInt64) -> UInt64 {
+            mixHash(mixHash(h, UInt32(truncatingIfNeeded: value)), UInt32(truncatingIfNeeded: value >> 32))
+        }
+        for layer in bins.layers where (layer.show == .render || layer.show.isInlineCutout) && layer.end > layer.begin {
+            let begin = Int(layer.begin), end = Int(layer.end)
+            var h = each[end].full
+            if let ref = layer.cacheRef {
+                h = mix(h, hashInstance(scene, bins: bins, index: begin, atlas: &atlas).full)
+                h = mix(mix(mix(h, ref.key.node), ref.key.signature), ref.generation)
+                each[end].full = mix(h, UInt64(ref.width) | (UInt64(ref.height) << 32))
+            } else if layer.turn != nil || layer.show.isInlineCutout {
+                for k in begin..<end { h = mix(h, hashInstance(scene, bins: bins, index: k, atlas: &atlas).full) }
+                each[end].full = h
+            }
+        }
+    }
+
+    static func tileHashes(_ scene: CpuBootScene, bins: CpuBootBin.Bins, each: [InstanceHash],
+                           into output: inout [UInt64], exec: any CpuBootExec) {
+        output.removeAll(keepingCapacity: true)
+        output.reserveCapacity(bins.tileCount)
+        if exec.threads > 1 && bins.totalBinned >= CpuBootParallel.binnedThreshold {
+            output.append(contentsOf: repeatElement(0, count: bins.tileCount))
+            CpuBootParallel.fill(&output, range: 0..<bins.tileCount, chunk: CpuBootParallel.tileChunk, exec: exec) { i in
+                rehashTile(scene: scene, bins: bins, each: each, tile: i)
+            }
+        } else {
+            for t in 0..<bins.tileCount {
+                output.append(rehashTile(scene: scene, bins: bins, each: each, tile: t))
+            }
+        }
     }
 
     public static func rehashTile(scene: CpuBootScene, bins: CpuBootBin.Bins, each: [InstanceHash], tile: Int) -> UInt64 {
@@ -737,40 +914,105 @@ public enum CpuBootDamage {
         return h
     }
 
-    public static func rects(dirtyTiles: [UInt32], cols: UInt32, size: (Int, Int), maxRects: Int) -> [[UInt32]] {
-        guard !dirtyTiles.isEmpty, cols > 0, maxRects > 0 else { return [] }
-        var runs: [[UInt32]] = []
-        var index = 0
-        while index < dirtyTiles.count {
-            let first = dirtyTiles[index]
-            let row = first / cols
-            var last = first
-            index += 1
-            while index < dirtyTiles.count, dirtyTiles[index] == last + 1, dirtyTiles[index] / cols == row {
-                last += 1
-                index += 1
+    /// Most paints coalesce into eight or fewer runs without heap scratch.
+    /// Only the spill arrays survive between calls, never their old contents.
+    struct RectScratch: Sendable {
+        fileprivate var runs: [Bounds] = []
+        fileprivate var candidates: [Nearest] = []
+        fileprivate var peak = 0
+
+        var capacity: Int { runs.capacity }
+
+        mutating func trimUnused() {
+            if runs.capacity > peak * 2 {
+                runs = []
+                runs.reserveCapacity(peak)
             }
-            let x0 = (first % cols) * CpuBootBin.tileW
-            let x1 = min((last % cols + 1) * CpuBootBin.tileW, UInt32(size.0))
-            let y0 = row * CpuBootBin.tileH
-            let y1 = min((row + 1) * CpuBootBin.tileH, UInt32(size.1))
-            if let previous = runs.lastIndex(where: { $0[0] == x0 && $0[2] == x1 && $0[3] == y0 }) {
-                runs[previous][3] = y1
-            } else {
-                runs.append([x0, y0, x1, y1])
+            if candidates.capacity > peak * 2 {
+                candidates = []
+                candidates.reserveCapacity(peak)
             }
+            peak = 0
         }
-        merge(&runs, maxRects: maxRects)
-        return runs
     }
 
-    /// A retained scroll moves pixels outside the freshly rasterized tiles; the canvas needs them too.
+    private static let inlineCount = 8
+
+    public static func rects(dirtyTiles: [UInt32], cols: UInt32, size: (Int, Int), maxRects: Int) -> [[UInt32]] {
+        var scratch = RectScratch()
+        return rects(dirtyTiles: dirtyTiles, cols: cols, size: size, maxRects: maxRects, scratch: &scratch)
+    }
+
+    static func rects(dirtyTiles: [UInt32], cols: UInt32, size: (Int, Int), maxRects: Int,
+                      scratch: inout RectScratch) -> [[UInt32]] {
+        guard !dirtyTiles.isEmpty, cols > 0, maxRects > 0 else { return [] }
+        return withUnsafeTemporaryAllocation(of: Bounds.self, capacity: inlineCount) { inline in
+            var count = 0
+            var index = 0
+            defer {
+                inline.baseAddress?.deinitialize(count: count)
+                scratch.runs.removeAll(keepingCapacity: true)
+                scratch.candidates.removeAll(keepingCapacity: true)
+            }
+            while index < dirtyTiles.count {
+                let first = dirtyTiles[index]
+                let row = first / cols
+                var last = first
+                index += 1
+                while index < dirtyTiles.count, dirtyTiles[index] == last + 1, dirtyTiles[index] / cols == row {
+                    last += 1
+                    index += 1
+                }
+                let x0 = (first % cols) * CpuBootBin.tileW
+                let x1 = min((last % cols + 1) * CpuBootBin.tileW, UInt32(size.0))
+                let y0 = row * CpuBootBin.tileH
+                let y1 = min((row + 1) * CpuBootBin.tileH, UInt32(size.1))
+                let next = Bounds(x0, y0, x1, y1)
+                func extends(_ box: Bounds) -> Bool {
+                    box.x == x0 && box.z == x1 && box.w == y0
+                }
+                if scratch.runs.isEmpty {
+                    if let i = inline[..<count].firstIndex(where: extends) {
+                        inline[i].w = y1
+                    } else if count < min(inlineCount, maxRects) {
+                        inline.baseAddress!.advanced(by: count).initialize(to: next)
+                        count += 1
+                    } else {
+                        scratch.runs.append(contentsOf: inline[..<count])
+                        scratch.runs.append(next)
+                    }
+                } else if let i = scratch.runs.firstIndex(where: extends) {
+                    scratch.runs[i].w = y1
+                } else {
+                    scratch.runs.append(next)
+                }
+            }
+            if scratch.runs.isEmpty {
+                return inline[..<count].map { [$0.x, $0.y, $0.z, $0.w] }
+            }
+            scratch.peak = max(scratch.peak, scratch.runs.count)
+            merge(&scratch.runs, candidates: &scratch.candidates, maxRects: maxRects)
+            return scratch.runs.map { [$0.x, $0.y, $0.z, $0.w] }
+        }
+    }
+
     static func add(_ rect: [UInt32], to rects: inout [[UInt32]], maxRects: Int) {
-        rects.append(rect)
-        merge(&rects, maxRects: maxRects)
+        guard maxRects > 0 else {
+            rects.removeAll()
+            return
+        }
+        if rects.count < maxRects {
+            rects.append(rect)
+            return
+        }
+        var boxes = rects.map { Bounds($0[0], $0[1], $0[2], $0[3]) }
+        boxes.append(Bounds(rect[0], rect[1], rect[2], rect[3]))
+        var candidates = [Nearest]()
+        merge(&boxes, candidates: &candidates, maxRects: maxRects)
+        rects = boxes.map { [$0.x, $0.y, $0.z, $0.w] }
     }
 
-    private struct Nearest {
+    fileprivate struct Nearest: Sendable {
         var index: Int = .max
         var cost: UInt64 = .max
 
@@ -782,7 +1024,7 @@ public enum CpuBootDamage {
         }
     }
 
-    private typealias Bounds = SIMD4<UInt32>
+    fileprivate typealias Bounds = SIMD4<UInt32>
 
     private static func enclosing(_ a: Bounds, _ b: Bounds) -> Bounds {
         Bounds(min(a.x, b.x), min(a.y, b.y), max(a.z, b.z), max(a.w, b.w))
@@ -809,10 +1051,10 @@ public enum CpuBootDamage {
 
     /// Preserve Rust's least-waste pair and tie order without rescanning every possible
     /// pair after each merge. Only two slots change: the union and the moved last rectangle.
-    private static func merge(_ rects: inout [[UInt32]], maxRects: Int) {
-        guard rects.count > maxRects else { return }
-        var boxes = rects.map { Bounds($0[0], $0[1], $0[2], $0[3]) }
-        var candidates = boxes.indices.map { nearest(after: $0, in: boxes) }
+    private static func merge(_ boxes: inout [Bounds], candidates: inout [Nearest], maxRects: Int) {
+        guard boxes.count > maxRects else { return }
+        candidates.reserveCapacity(boxes.count)
+        for i in boxes.indices { candidates.append(nearest(after: i, in: boxes)) }
         while boxes.count > maxRects {
             var first = 0
             for i in 1..<(boxes.count - 1) where candidates[i].cost < candidates[first].cost {
@@ -838,6 +1080,5 @@ public enum CpuBootDamage {
                 }
             }
         }
-        rects = boxes.map { [$0.x, $0.y, $0.z, $0.w] }
     }
 }

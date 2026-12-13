@@ -15,6 +15,7 @@ public final class FxGLRenderer {
         var instance: FxInstRaw
         var globals: SIMD4<Float>
         var backdrop: SIMD4<Float>
+        var target: SIMD4<Float>
     }
 
     private(set) var device: OpaquePointer?
@@ -40,6 +41,11 @@ public final class FxGLRenderer {
     private var fadeStops: SIMD2<Float> = .zero
 
     public let adapter: String
+    public let pipelineCache: CompositorPipelineCache?
+    /// Includes effect, resolve, blur, mask and fire simulation programs.
+    /// GL shares a program across attachment formats and blend states.
+    public private(set) var compiledPipelineCount = 0
+    public private(set) var builtPipelines = 0
     public var options: FxOptions
 
     /// Whether the backdrop blur pyramid is currently allocated.
@@ -52,7 +58,9 @@ public final class FxGLRenderer {
 
     /// Supply a host's current GL proc resolver. An optional shader loader can read APK assets.
     public init(resolve: RuneGLResolve, options: FxOptions = FxOptions(),
+                pipelineCache: CompositorPipelineCache? = nil,
                 shaderSource: ((String) throws -> String)? = nil) throws {
+        self.pipelineCache = pipelineCache
         let load = shaderSource ?? Self.bundled
         shader = load
         let layout = try load("layout.glsl")
@@ -60,9 +68,10 @@ public final class FxGLRenderer {
         common = layout + "\n" + (try load("common.glsl"))
         quad = try load("quad.vert")
         self.options = options
-        guard MemoryLayout<Uniforms>.stride == 288,
+        guard MemoryLayout<Uniforms>.stride == 304,
               MemoryLayout<Uniforms>.offset(of: \.globals) == 256,
-              MemoryLayout<Uniforms>.offset(of: \.backdrop) == 272 else {
+              MemoryLayout<Uniforms>.offset(of: \.backdrop) == 272,
+              MemoryLayout<Uniforms>.offset(of: \.target) == 288 else {
             throw RenderError("RuneFX GL uniform layout does not match std140")
         }
         let handle: OpaquePointer = try Self.checkedPointer { rune_gl_pass_open(resolve, $0, $1) }
@@ -71,7 +80,7 @@ public final class FxGLRenderer {
     }
 
     private static func bundled(_ name: String) throws -> String {
-        guard let url = Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "GL") else {
+        guard let url = RuneFXShaders.resourceBundle.url(forResource: name, withExtension: nil, subdirectory: "GL") else {
             throw RenderError("RuneFX GL shader missing: \(name)")
         }
         return try String(contentsOf: url, encoding: .utf8)
@@ -102,11 +111,21 @@ public final class FxGLRenderer {
     private func program(_ name: String, effect: Bool = false) throws -> OpaquePointer {
         if let cached = programs[name] { return cached }
         let body = try shader(name + ".frag")
-        let compiled = try Self.checkedPointer { error, count in
-            rune_gl_pass_program(device, effect ? vertex : quad,
-                                 effect ? common + "\n" + body : body, error, count)
-        }
+        let compiled = try compileProgram(vertex: effect ? vertex : quad,
+                                          fragment: effect ? common + "\n" + body : body)
+        if effect { builtPipelines += 1 }
         programs[name] = compiled
+        return compiled
+    }
+
+    func compileProgram(vertex: String, fragment: String) throws -> OpaquePointer {
+        func link() throws -> OpaquePointer {
+            try Self.checkedPointer { error, count in
+                rune_gl_pass_program(device, vertex, fragment, error, count)
+            }
+        }
+        let compiled = try pipelineCache?.withProgramCache(link) ?? link()
+        compiledPipelineCount += 1
         return compiled
     }
 
@@ -260,11 +279,27 @@ public final class FxGLRenderer {
         rune_gl_pass_delete_texture(device, texture)
     }
 
+    /// Run all warmup steps in one frame for a synchronous snapshot.
+    public private(set) var fireSimSyncWarmup = false
+    public func setFireSimSyncWarmup(_ sync: Bool) {
+        fireSimSyncWarmup = sync
+        fireSimulation?.planner.setSyncWarmup(sync)
+    }
+
+    public var fireSimWarmingUp: Bool { fireSimulation?.planner.warmingUp ?? false }
+
     /// Enables the persistent GPU fluid simulation for top flames and heat.
     /// The default procedural fire pass requires no simulation state.
     public func setFireSim(_ enabled: Bool) {
         if enabled {
-            if fireSimulation == nil { fireSimulation = FxGLFireSimulation() }
+            if fireSimulation == nil {
+                let simulation = FxGLFireSimulation()
+                simulation.planner.setSyncWarmup(fireSimSyncWarmup)
+                // Keep the nonthrowing toggle. A failed build is retried
+                // by step(), which reports the shader error to encode().
+                try? simulation.makePrograms(using: self)
+                fireSimulation = simulation
+            }
         } else {
             fireSimulation?.close(using: self)
             fireSimulation = nil
@@ -282,11 +317,18 @@ public final class FxGLRenderer {
     /// Draws in graph order into a caller-owned framebuffer. Pass an original layer index
     /// to interleave individual effects with Rune UI draws. The backdrop is a separate,
     /// immutable texture. Source textures use GL's bottom-up row order and may include
-    /// mipmapped alpha masks for mask glow.
+    /// mipmapped alpha masks for mask glow. Set `blurBackdrop` to false
+    /// to sample the copied backdrop directly, matching a layer drawn
+    /// without RuneFX's optional backdrop blur pass.
     public func encode(graph: FxRenderPassGraph, viewport: SIMD2<UInt32>, framebuffer: UInt32,
                        backdrop: UInt32? = nil, sources: [UInt32] = [], place: Place? = nil,
-                       layer: Int? = nil) throws {
+                       layer: Int? = nil, origin: SIMD2<Float> = .zero,
+                       targetSize: SIMD2<UInt32>? = nil, scissor: SIMD4<UInt32>? = nil,
+                       blurBackdrop: Bool = true) throws {
         try validate(viewport)
+        let output = targetSize ?? viewport
+        try validate(output)
+        guard origin.x.isFinite, origin.y.isFinite else { throw RenderError("Invalid RuneFX layer origin") }
         if !graph.hasBackdropBlur && hasBlurPyramid {
             discardPyramid()
         }
@@ -311,22 +353,54 @@ public final class FxGLRenderer {
                 source = field
             }
             var instance = graph.instances[Int(item.instanceIndex)]
+            if let scissor {
+                // The generic GL effect pass resets fixed-function scissors.
+                // Crop the submitted quad without changing its fade, shape or
+                // sampling coordinates, all of which remain in window space.
+                let left = Float(scissor.x) + origin.x
+                let top = Float(scissor.y) + origin.y
+                instance.bounds = SIMD4(
+                    max(instance.bounds.x, left), max(instance.bounds.y, top),
+                    min(instance.bounds.z, left + Float(scissor.z)),
+                    min(instance.bounds.w, top + Float(scissor.w)))
+                if instance.bounds.z <= instance.bounds.x || instance.bounds.w <= instance.bounds.y { continue }
+            }
             var blurred: UInt32 = 0
             let hasBackdrop = item.needsBackdrop && backdrop != nil
-            if let backdrop, item.blurPx > 0 {
+            if blurBackdrop, let backdrop, item.blurPx > 0 {
                 blurred = try blur(backdrop, viewport: viewport, sigma: item.blurPx)
                 instance.xf = SIMD4(1, min(item.blurPx / 3, 1), 0, 0)
             }
             let packed = Uniforms(
                 instance: instance,
                 globals: SIMD4(Float(viewport.x), Float(viewport.y), options.dither ? 1 : 0, options.srgbBlend ? 1 : 0),
-                backdrop: SIMD4(item.backdropSrgb ? 1 : 0, hasBackdrop ? 1 : 0, fadeStops.x, fadeStops.y)
+                backdrop: SIMD4(item.backdropSrgb ? 1 : 0, hasBackdrop ? 1 : 0, fadeStops.x, fadeStops.y),
+                target: SIMD4(origin.x, origin.y, Float(output.x), Float(output.y))
             )
-            try draw(program(item.kind.shaderName, effect: true), framebuffer: framebuffer, viewport: viewport,
+            try draw(program(item.kind.shaderName, effect: true), framebuffer: framebuffer, viewport: output,
                      textures: [item.needsBackdrop ? (backdrop ?? 0) : 0, source ?? 0, blurred,
                                 graph.tableData.isEmpty ? 0 : tableTexture],
                      uniforms: packed, blend: item.blend == .screen ? RuneGLPassScreen : RuneGLPassPremultipliedOver)
         }
+    }
+
+    /// Draw a prepared effect into Rune's active target. The framebuffer may
+    /// cover only one isolated layer. Its backdrop remains in window space.
+    public func drawLayer(in pass: CompositorEffectPass, graph: FxRenderPassGraph,
+                          viewport: SIMD2<UInt32>, layer: Int, sources: [UInt32] = []) throws {
+        guard let target = pass.openGL else { throw CompositorError.effectPassUnavailable }
+        guard let width = UInt32(exactly: target.pixelSize.width),
+              let height = UInt32(exactly: target.pixelSize.height) else {
+            throw RenderError("Invalid RuneFX layer target")
+        }
+        let priorStops = fadeStops
+        let priorBlend = options.srgbBlend
+        defer { fadeStops = priorStops; options.srgbBlend = priorBlend }
+        fadeStops = pass.site.fadeStops
+        options.srgbBlend = pass.site.srgbBlend
+        try encode(graph: graph, viewport: viewport, framebuffer: target.framebuffer,
+                   backdrop: target.backdropTexture, sources: sources, layer: layer,
+                   origin: pass.site.origin, targetSize: SIMD2(width, height), scissor: pass.site.scissor)
     }
 
     private func validate(_ size: SIMD2<UInt32>) throws {
@@ -374,8 +448,15 @@ public final class FxGLRenderer {
     }
 
     /// Call while the creating GL context is current and before destroying that context.
-    public func close() {
-        guard let device else { return }
+    public func close() { release(contextIsCurrent: true) }
+
+    /// The old device was lost. Free host-side wrappers without issuing GL
+    /// deletes against potentially reused object names in the new context.
+    package func abandon() { release(contextIsCurrent: false) }
+
+    private func release(contextIsCurrent: Bool) {
+        guard let owner = device else { return }
+        if !contextIsCurrent { device = nil }
         setFireSim(false)
         scratchGraph = FxRenderPassGraph()
         tableData = nil
@@ -384,10 +465,72 @@ public final class FxGLRenderer {
         programs.removeAll()
         rune_gl_pass_delete_texture(device, tableTexture)
         for texture in Array(masks.keys) { removeMaskPyramid(texture) }
-        rune_gl_pass_close(device)
-        self.device = nil
+        if contextIsCurrent { rune_gl_pass_close(owner) }
+        else { rune_gl_pass_abandon(owner) }
+        device = nil
     }
 
     deinit { close() }
+}
+#endif
+
+#if canImport(CRuneGL) && canImport(CRuneOffscreenGL)
+private final class FxAtlasBatch {
+    static let key = "RuneFX.atlasBatch"
+
+    private var context: OffscreenGLContext?
+    private var renderer: FxGLRenderer?
+
+    func acquire() throws -> FxGLRenderer {
+        if let renderer { return renderer }
+        let gl = try OffscreenGLContext()
+        let fx = try FxGLRenderer(resolve: OffscreenGLContext.resolve,
+                                  options: FxOptions(dither: true, srgbBlend: true))
+        context = gl
+        renderer = fx
+        return fx
+    }
+
+    func close() {
+        renderer?.close()
+        context?.close()
+    }
+}
+
+extension FxGLRenderer {
+    /// Reuse one nested GL context across all the effect images in a
+    /// synchronous view build. Opening it lazily keeps plain views GL-free.
+    package static func withAtlasBatch<Result>(_ body: () throws -> Result) rethrows -> Result {
+        let local = Thread.current.threadDictionary
+        if local[FxAtlasBatch.key] is FxAtlasBatch { return try body() }
+        let batch = FxAtlasBatch()
+        local[FxAtlasBatch.key] = batch
+        defer {
+            local.removeObject(forKey: FxAtlasBatch.key)
+            batch.close()
+        }
+        return try body()
+    }
+
+    package static func atlas(width: Int, height: Int, scale: Float, layers: [FxLayer]) throws -> RGBA8Atlas {
+        guard !layers.isEmpty else { return RGBA8Atlas(width: width, height: height) }
+        let current = Thread.current.threadDictionary[FxAtlasBatch.key] as? FxAtlasBatch
+        let batch = current ?? FxAtlasBatch()
+        defer { if current == nil { batch.close() } }
+        let renderer = try batch.acquire()
+        let viewport = SIMD2(UInt32(width), UInt32(height))
+        let output = try renderer.renderOffscreen(viewport: viewport, layers: layers, scale: scale)
+        // The framebuffer uses premultiplied blending. Rune image sources
+        // store straight sRGB, including around a translucent glow.
+        var bytes = output.rgba
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            let alpha = Int(bytes[i + 3])
+            if alpha == 0 || alpha == 255 { continue }
+            for j in i..<(i + 3) {
+                bytes[j] = UInt8(clamping: (Int(bytes[j]) * 255 + alpha / 2) / alpha)
+            }
+        }
+        return RGBA8Atlas(width: width, height: height, texels: bytes)
+    }
 }
 #endif

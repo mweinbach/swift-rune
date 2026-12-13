@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Reusable WebAssembly workers</title>
+<style>* { margin:0 } #host { width:80px; height:40px } canvas { width:100%; height:100% }</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Loading the Swift worker probe…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+import { buildEchoXorWasm } from './worker-guest.mjs';
+
+const result = document.getElementById('result');
+const check = (condition, message) => { if (!condition) throw Error(message); };
+const guest = buildEchoXorWasm();
+const url = URL.createObjectURL(new Blob([guest], {type:'application/wasm'}));
+const bytes = new TextEncoder().encode(url);
+const events = [];
+let app;
+try {
+    globalThis.RUNE_CPU_FIRST = 'only';
+    const wasi = new WASI(['worker-probe'], [], [
+        new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error),
+    ]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/worker.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory:null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    check(api.rune_web_worker_next && api.rune_web_worker_event && api.rune_web_worker_dispose,
+        'Missing worker service');
+    const canvas = document.querySelector('canvas');
+    app = mountRuneBrowser(canvas, {exports:{
+        ...api,
+        rune_web_worker_event(host, code, token, length) {
+            events.push([host, code, token, length]);
+            api.rune_web_worker_event(host, code, token, length);
+        },
+    }}, {backend:'cpu', resizeTo:canvas.parentElement});
+    await app.ready;
+    // A direct call from JavaScript after the reactor has gone idle must
+    // start the worker queue without relying on any subsequent input.
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const length = guest.length + bytes.length;
+    const address = api.rune_web_buffer(length) >>> 0;
+    const input = new Uint8Array(api.memory.buffer, address, length);
+    input.set(guest);
+    input.set(bytes, guest.length);
+    api.rune_worker_probe_start(address, guest.length, bytes.length);
+    const until = performance.now() + 9000;
+    let state;
+    while ((state = api.rune_worker_probe_status()) >= 0 && state !== 127 && performance.now() < until) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    check(state === 127, 'Swift result ' + state + ' on ' + JSON.stringify(events));
+    check(events.filter(([,code]) => code === 1).length === 1, 'URL should fetch exactly once');
+    check(events.filter(([,code]) => code === 2).length === 3, 'Two workers plus one replacement expected');
+    check(events.filter(([,code]) => code === 8).length === 1, 'Trap should invalidate only the affected instance');
+    check(new Set(events.map(([host]) => host)).size === 2, 'Hosts must have independent worker IDs');
+    app.dispose();
+    app = null;
+    check(api.rune_worker_probe_status() === 128, 'Live workers not terminated on reactor teardown');
+    result.textContent = 'PASS ' + JSON.stringify({state, events});
+} catch (error) {
+    result.textContent = 'FAIL ' + error.message;
+    throw error;
+} finally {
+    app?.dispose();
+    URL.revokeObjectURL(url);
+}
+</script>

@@ -75,7 +75,10 @@ struct FrameClockParityTests {
         let clock = FrameClock(start: start)
         let fresh = FrameClockStep(catchUp: 0.0, dt: FrameClock.resumeStep)
 
-        #expect(clock.frameStep(at: start + ms(5), running: false) == fresh, "first frame")
+        let first = clock.frameStep(at: start + ms(5), running: false)
+        #expect(first.catchUp == 0 && abs(first.dt - ms(5)) < 1e-9)
+        #expect(clock.frameStep(at: start + ms(5), running: false).total == 0)
+        #expect(FrameClockStep.split(gap: -1, running: false).total == 0)
         #expect(clock.frameStep(at: start + ms(2005), running: false) == fresh, "after idle, however long")
 
         let late = clock.frameStep(at: start + ms(2054), running: true)

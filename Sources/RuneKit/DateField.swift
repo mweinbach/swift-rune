@@ -2,7 +2,7 @@ import Foundation
 import Rune
 
 // Segmented date field with calendar popover (`DateField`)
-// (`crates/rune-kit/src/controls/date_picker/field.rs`, upstream 0f417b4a3).
+// (`crates/rune-kit-core/src/controls/date_picker/field.rs`).
 
 /// Segmented local civil date field (`role="group"` containing `role="spinbutton"` year, month,
 /// and day parts) paired with a trailing calendar button that opens a `DatePicker` inside a
@@ -13,7 +13,11 @@ import Rune
 public struct DateField<State> {
     public var key: String?
     public var snapshot: DateFieldState
-    public var stateKeyPath: WritableKeyPath<State, DateFieldState>?
+    public var stateKeyPath: WritableKeyPath<State, DateFieldState>? {
+        didSet { customLens = nil }
+    }
+    private var customLens: Headless.Lens<DateFieldState>?
+    private var slots = SegmentSlots<State, DateSegment>()
     public var order: DateOrder = .ymd
     public var minValue: DateValue?
     public var maxValue: DateValue?
@@ -25,6 +29,10 @@ public struct DateField<State> {
     public var placementValue: Placement = .bottomStart
     public var leadingIconOverride: Bool?
     public var labelText: String?
+    public private(set) var labelsRef: DateLabels?
+
+    /// Localizes segment labels, placeholders and calendar controls.
+    public func labels(_ strings: DateLabels) -> Self { with { $0.labelsRef = strings } }
     public var descriptionText: String?
     public var isLarge: Bool = false
     public var styleOverride: TextStyle?
@@ -147,7 +155,7 @@ public struct DateField<State> {
 
     /// Disables the field, dimming it and stripping all input and assistive handlers.
     public func disabled(_ d: Bool = true) -> DateField<State> {
-        with { if d { $0.visualState = .disabled } }
+        with { if d { $0.visualState = .disabled } else if $0.visualState == .disabled { $0.visualState = .rest } }
     }
 
     /// Binds this field to its `DateFieldState` in the application state.
@@ -186,220 +194,86 @@ public struct DateField<State> {
         with { $0.onKeyHandler = f }
     }
 
-    /// Builds the date field element and pushes its calendar `Popover` into `layer` when open.
-    public func build(_ k: Kit, layer: inout [El<State>]) -> El<State> {
-        let disabled = visualState == .disabled
+    public var stateRef: DateFieldState { snapshot }
+    public var isMarkedInvalid: Bool { isInvalid }
+    public func onEditLens(_ lens: Headless.Lens<DateFieldState>) -> Self {
+        var c = self
+        c.stateKeyPath = nil
+        c.customLens = lens
+        return c
+    }
+    public func onChangeHandler(_ f: Headless.Notify<DateValue?>) -> Self { onChangeTx(f.call) }
+    public func onCommitHandler(_ f: Headless.Notify<DateValue?>) -> Self { onCommitTx(f.call) }
+    public func onFocusChangeHandler(_ f: BoolHandler) -> Self { onFocusChange(f.call) }
+    public func onKeyHandler(_ f: KeyHandler) -> Self { onKey(f.call) }
+    public func container(_ frame: El<State>) -> Self { var c = self; c.slots.container = frame; return c }
+    public func segmentsContainer(_ frame: El<State>) -> Self { var c = self; c.slots.segments = frame; return c }
+    public func leading(_ visual: El<State>) -> Self { var c = self; c.slots.leading = visual; return c }
+    public func renderSegment(_ f: @escaping (SegmentState<DateSegment>) -> El<State>) -> Self {
+        var c = self; c.slots.render = f; return c
+    }
+    public func renderPickerButton(_ f: @escaping (PickerButtonState) -> El<State>) -> Self {
+        var c = self; c.slots.pickerButton = f; return c
+    }
+    public func renderSeparator(_ f: @escaping (String) -> El<State>) -> Self {
+        var c = self; c.slots.dateSeparator = f; return c
+    }
+
+    public func buildParts() -> (El<State>, DatePickerPopover<State>?) { buildParts(nil) }
+
+    public func build(layer: inout [El<State>]) -> El<State> {
+        let (field, popover) = buildParts()
+        return popover?.buildPopover(field, layer: &layer) ?? field
+    }
+
+    public func build(_ kit: Kit, layer: inout [El<State>]) -> El<State> {
+        let (field, popover) = buildParts(kit)
+        return popover?.styled(kit, field, fullWidth: widthOverride == nil, layer: &layer) ?? field
+    }
+
+    private func buildParts(_ kit: Kit?) -> (El<State>, DatePickerPopover<State>?) {
         let constraints = DateConstraints.normalized(minValue, maxValue, isDateDisabledHandler)
         let spec = DateSpec(order: order, constraints: constraints, allowEmpty: allowsEmpty)
+        let hasPicker = showsPicker
+        let leading = (leadingIconOverride ?? !hasPicker) ? KitIcons.calendar : nil
+        let disabled = visualState == .disabled
         let showInvalid = (isInvalid || snapshot.isInvalid) && !disabled
-        let (style, height, ink, hint) = segmentFieldColorsAndHeight(
-            k,
-            large: isLarge,
-            style: styleOverride,
-            height: heightOverride,
-            plain: isPlain,
-            visualState: visualState,
-            showInvalid: showInvalid
-        )
-        let m = k.fieldMetrics()
         let prefix = key ?? "date-\(snapshot.id)"
-        let popoverKey = "\(prefix)-popover"
-        let calendarKey = "\(prefix)-calendar"
-        let pickerBtnKey = segKey(prefix, "picker")
-        let pickerOpen = showsPicker && !disabled && !isReadOnly && snapshot.isPickerOpen
-        let showLeading = leadingIconOverride ?? !showsPicker
-
-        var wire: DateWiring<State>?
-        if !disabled, let kp = stateKeyPath {
-            wire = DateWiring(
-                lens: kp,
-                onChange: onChangeHandler,
-                onCommit: onCommitHandler,
-                onKey: onKeyHandler,
-                spec: spec,
-                prefix: prefix,
-                calendarKey: calendarKey,
-                today: todayValue,
-                showPicker: showsPicker,
-                readOnly: isReadOnly
-            )
-        }
-
-        var segRow: El<State> = row().key("segments").grow(1.0).shrink(1.0).minW(0.0).centerY().gap(1.0)
-        for (idx, dseg) in dateSegments(spec.order).enumerated() {
-            if idx > 0 {
-                segRow = segRow.child(segmentSeparator(k, spec.order.separator, style, disabled: disabled))
-            }
-            let fmt = snapshot.formatSegment(dseg)
-            let active = !disabled && snapshot.phase.activeSegment == dseg
-            let minWidth: Float = dseg == .year ? 36.0 : 22.0
-            var segEl: El<State> = buildSegment(
-                k,
-                SegmentProps(
-                    key: segKey(prefix, dseg.keySuffix),
-                    label: dseg.label,
-                    display: fmt.display,
-                    placeholder: fmt.placeholder,
-                    active: active,
-                    invalid: showInvalid,
-                    readOnly: isReadOnly,
-                    disabled: disabled,
-                    minWidth: minWidth,
-                    range: fmt.range,
-                    a11yValue: fmt.a11yValue,
-                    style: style,
-                    ink: ink,
-                    hint: hint
-                )
-            )
-            if let w = wire {
-                segEl = w.bindSegment(segEl, dseg)
-            }
-            segRow = segRow.child(segEl)
-        }
-
-        let pr: Float = showsPicker ? 4.0 : m.paddingX
-        var boxEl: El<State> = row()
-            .role(.group)
-            .h(height)
-            .pl(m.paddingX)
-            .pr(pr)
-            .gap(6.0)
-            .centerY()
-            .invalid(showInvalid)
-            .disabled(disabled)
-        if let key {
-            boxEl = boxEl.key(key)
-        }
-        if let labelText, !labelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            boxEl = boxEl.label(labelText)
-        }
-        if let descriptionText, !descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            boxEl = boxEl.description(descriptionText)
-        }
-        if let widthOverride {
-            boxEl = boxEl.w(widthOverride)
-        } else {
-            boxEl = boxEl.wFull()
-        }
-        if showLeading {
-            boxEl = boxEl.child(segmentLeadingIcon(k, KitIcons.calendar, size: 14.0))
-        }
-        boxEl = boxEl.child(segRow)
-
-        if showsPicker {
-            let btnSide = Swift.min(Swift.max(height - 6.0, 18.0), 24.0)
-            let pickerDisabled = disabled || isReadOnly
-            let iconColor = pickerDisabled ? k.c.iconFaint : k.c.iconMuted
-            var btn: El<State> = row()
-                .key(pickerBtnKey)
-                .role(.button)
-                .label("Choose date")
-                .hasPopup(.dialog)
-                .expanded(pickerOpen)
-                .controls("\(popoverKey)-content")
-                .size(btnSide, btnSide)
-                .center()
-                .rounded(k.radius.sm)
-                .child(icon(KitIcons.calendar, size: 14.0).color(iconColor))
-                .disabled(pickerDisabled)
-            if !pickerDisabled {
-                btn = k.interactive(btn.focusable(true).hit())
-                if let w = wire {
-                    btn = w.bindPickerToggle(btn)
-                }
-            }
-            boxEl = boxEl.child(btn)
-        }
-
-        if let w = wire {
-            boxEl = w.bindContainer(boxEl, onFocusChange: onFocusChangeHandler)
-        }
-
-        let fieldEl = applyFieldShell(k, boxEl, plain: isPlain, state: visualState, invalid: showInvalid, focused: snapshot.isFocused)
-
-        if !showsPicker {
-            return fieldEl
-        }
-
-        let popoverLabel: String
-        if let l = labelText, !l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            popoverLabel = l
-        } else {
-            popoverLabel = "Choose date"
-        }
-        var popover = Popover<State>(popoverKey)
-            .trigger(fieldEl)
-            .label(popoverLabel)
-            .placement(placementValue)
-            .padding(8.0)
-            .open(pickerOpen)
-
-        if let w = wire {
-            let lens = w.lens
-            let btnKey = pickerBtnKey
-            popover = popover.onCloseTx { s, tx in
-                s[keyPath: lens].closePicker()
-                tx.focus(btnKey, focusVisible: true)
+        var slots = self.slots
+        if let kit {
+            slots.style(kit, large: isLarge, textStyle: styleOverride, height: heightOverride, width: widthOverride,
+                        plain: isPlain, state: visualState, invalid: showInvalid, picker: hasPicker, date: true,
+                        icon: leading) { segment in
+                segment == .year ? 36 : 22
             }
         }
-
-        if pickerOpen, let pickerState = snapshot.picker {
-            let pickerEl: El<State>
-            if let w = wire {
-                let lens = w.lens
-                let onChange = w.onChange
-                let onCommit = w.onCommit
-                let btnKey = pickerBtnKey
-                let lensOpt: WritableKeyPath<State, DatePickerState?> = lens.appending(path: \DateFieldState.picker)
-                let onSelect: (inout State, DateValue, inout Tx) -> Void = { s, picked, tx in
-                    let changed = s[keyPath: lens].value != picked
-                    s[keyPath: lens].setValue(picked)
-                    s[keyPath: lens].closePicker()
-                    tx.focus(btnKey, focusVisible: true)
-                    if changed, let cb = onChange {
-                        cb(&s, picked, &tx)
-                    }
-                    if let cb = onCommit {
-                        cb(&s, picked, &tx)
-                    }
-                }
-                let onEscape: (inout State, inout Tx) -> Void = { s, tx in
-                    s[keyPath: lens].closePicker()
-                    tx.focus(btnKey, focusVisible: true)
-                }
-                pickerEl = DatePicker<State>(
-                    erased: pickerState,
-                    key: calendarKey,
-                    label: popoverLabel,
-                    today: todayValue,
-                    min: constraints.min,
-                    max: constraints.max,
-                    firstDayOfWeek: firstDayOfWeekValue,
-                    isDisabled: constraints.disabled,
-                    lens: lensOpt,
-                    onSelect: onSelect,
-                    onEscape: onEscape
-                ).build(k)
-            } else {
-                pickerEl = DatePicker<State>(
-                    erased: pickerState,
-                    key: calendarKey,
-                    label: popoverLabel,
-                    today: todayValue,
-                    min: constraints.min,
-                    max: constraints.max,
-                    firstDayOfWeek: firstDayOfWeekValue,
-                    isDisabled: constraints.disabled,
-                    lens: nil,
-                    onSelect: nil,
-                    onEscape: nil
-                ).build(k)
-            }
-            popover = popover.child(pickerEl)
+        let lens = disabled ? nil : customLens ?? stateKeyPath.map { Headless.Lens($0) }
+        var wire = lens.map {
+            SegmentFieldWiring<State, DateFieldState>(lens: $0, onChange: onChangeHandler,
+                onCommit: onCommitHandler, onKey: onKeyHandler, spec: spec, prefix: prefix, readOnly: isReadOnly)
         }
-
-        let out = popover.build(kit: k, layer: &layer)
-        return widthOverride == nil ? out.wFull() : out
+        let calendar = CalendarBinding<State, DateFieldState>(prefix: prefix, today: todayValue,
+            min: constraints.min, max: constraints.max, lens: lens, labels: labelsRef)
+        if hasPicker { wire?.altDown = calendar.open }
+        let parts = SegmentFieldParts(slots: slots, prefix: prefix, active: snapshot.phase.activeSegment,
+            invalid: showInvalid, readOnly: isReadOnly, disabled: disabled, onKey: onKeyHandler, wire: wire, labels: labelsRef)
+        var strip = slots.rowElement()
+        for (index, segment) in dateSegments(spec.order).enumerated() {
+            if index > 0 { strip = strip.child(slots.dateSep(spec.order.separator)) }
+            strip = strip.child(parts.segment(segment, snapshot.formatSegment(segment, labels: labelsRef)))
+        }
+        let open = hasPicker && !disabled && !isReadOnly && snapshot.isPickerOpen
+        let trailing = hasPicker ? calendar.button(open: open, controls: calendar.controlsKey,
+            disabled: disabled || isReadOnly, render: slots.pickerButton) : nil
+        var field = parts.finish(strip, key: key, label: labelText, description: descriptionText,
+                                 trailing: trailing, onFocus: onFocusChangeHandler)
+        if let kit {
+            field = applyFieldShell(kit, field, plain: isPlain, state: visualState, invalid: showInvalid, focused: snapshot.isFocused)
+        }
+        guard hasPicker else { return (field, nil) }
+        let popover = calendar.popover(snapshot, wire, open: open, label: labelText,
+            placement: placementValue, firstDay: firstDayOfWeekValue, isDisabled: isDateDisabledHandler,
+            typedOwner: customLens == nil)
+        return (field, popover)
     }
 }

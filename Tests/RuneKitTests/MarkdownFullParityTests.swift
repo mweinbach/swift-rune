@@ -751,7 +751,7 @@ struct MarkdownFullParityTests {
         ) { s, _ in
             var md = Markdown(s.src).blockKeys([(0, "intro"), (7, "checklist")]).view(for: TaskState.self)
             if s.handled {
-                md = md.onTask { st, blockKey, offset, nextChecked, tx in
+                md = md.onTaskTx { st, blockKey, offset, nextChecked, tx in
                     st.toggled.append((blockKey, offset, nextChecked))
                     tx.copyText("\(blockKey):\(offset):\(nextChecked)")
                 }
@@ -789,6 +789,8 @@ struct MarkdownFullParityTests {
         #expect(rt.state.toggled.count == 1)
         #expect(rt.state.toggled[0].0 == "checklist" && rt.state.toggled[0].1 == 9 && rt.state.toggled[0].2 == true)
 
+        #expect(rt.clipboard.text == "checklist:9:true")
+
         // Click checkbox 1
         let b1 = boxes[1].rect
         let p1 = Vec2(b1[0] + 12, b1[1] + b1[3] * 0.5)
@@ -798,6 +800,16 @@ struct MarkdownFullParityTests {
         _ = rt.frame(at: 0.04)
         #expect(rt.state.toggled.count == 2)
         #expect(rt.state.toggled[1].0 == "checklist" && rt.state.toggled[1].1 == 21 && rt.state.toggled[1].2 == false)
+
+        #expect(rt.clipboard.text == "checklist:21:false")
+
+        _ = rt.keyDown(KeyEvent(key: .space), at: 0.041)
+        _ = rt.frame(at: 0.042)
+        #expect(rt.state.toggled.count == 3)
+        #expect(rt.state.toggled.last.map { $0 == ("checklist", 21, false) } == true)
+        _ = rt.keyDown(KeyEvent(key: .enter), at: 0.043)
+        _ = rt.frame(at: 0.044)
+        #expect(rt.state.toggled.count == 3)
 
         // Read-only disables focusable & clicks
         rt.update(at: 0.05) { st, _ in
@@ -822,7 +834,7 @@ struct MarkdownFullParityTests {
         ) { s, _ in
             var md = Markdown(s.src).view(for: TaskState.self)
             if s.handled {
-                md = md.onTask { st, blockKey, offset, nextChecked, _ in
+                md = md.onTask { st, blockKey, offset, nextChecked in
                     st.toggled.append((blockKey, offset, nextChecked))
                 }
             }
@@ -1044,15 +1056,22 @@ struct MarkdownFullParityTests {
         _ = styledDiffRT.frame(at: 0.0)
         let sdEls = styledDiffRT.elements()
         let blockRect = sdEls.first(where: { $0.key == "b0" })!.rect
-        for lk in ["l2", "l3"] {
-            let tint = sdEls.first(where: { $0.key == lk })!.rect
+        #expect(sdEls.first { $0.key == "l1" }?.fill != addC)
+        for (lk, fill) in [("l2", remC), ("l3", addC)] {
+            let line = sdEls.first(where: { $0.key == lk })!
+            #expect(line.fill == fill)
+            let tint = line.rect
+            #expect(tint[0] == blockRect[0] + 1 && tint[2] == blockRect[2] - 2)
             #expect(tint[2] >= blockRect[2] - 2.0 && tint[0] >= blockRect[0] && tint[0] + tint[2] <= blockRect[0] + blockRect[2] + 0.01)
         }
         let hunkEl = sdEls.first(where: { $0.text == "@@ -1,2 +1,2 @@" })!
         #expect(hunkEl.textColor == hunkC)
         let untintedBase = Kit.neutral(dark: false).c.textBase
         #expect(sdEls.first(where: { $0.text == "+new" })?.textColor == untintedBase)
-        #expect(sdEls.first(where: { $0.text == "-old" })?.textColor == untintedBase)
+        // The removal ink clears 4.5:1 even on an explicitly saturated red row.
+        let removeInk = sdEls.first(where: { $0.text == "-old" })!.textColor!
+        #expect(removeInk == legible(untintedBase, remC, min: 4.5))
+        #expect(removeInk.contrastRatio(with: remC) >= 4.5)
 
         let tintedDiffRT = Runtime<Int>(state: 0, viewport: Vec2(480, 400), pixelScale: 1.0, systemDark: false) { _, _ in
             col().wFull().child(
@@ -1452,7 +1471,7 @@ struct MarkdownFullParityTests {
 
     @Test("src/markdown/tests.rs & blocks_and_highlights: syntax highlights (#1-#6), glyph-invariant TextSystem (#7), whole/stream/ref cache (#9, #11), link span ordering (#12), strike (#115)")
     func markdownCoreParserMetricsAndMaps() throws {
-        // #1: known languages are coloured and others stay plain
+        // #1: dedicated and automatic grammars color code while plain fences retain their ink
         let darkKit = Kit.neutral(dark: true)
         let darkStyle = MarkdownStyle.fromKit(darkKit)
         let langSrc = """
@@ -1462,6 +1481,10 @@ struct MarkdownFullParityTests {
 
         ```brainfuck
         +[-]
+        ```
+
+        ```text
+        let plain = 1
         ```
 
             indented
@@ -1490,7 +1513,13 @@ struct MarkdownFullParityTests {
             #expect(tsNode.spans.allSatisfy { $0.color != nil && $0.weight == nil && !$0.italic && !$0.monospace })
         }
         let plainInk = darkStyle.plainCodeText ?? darkStyle.codeText ?? darkStyle.text
-        for plainCode in ["+[-]", "indented", "none"] {
+        let automatic = try #require(codeNodes.first { $0.plain == "+[-]" })
+        #expect(automatic.spans.map(\.text) == ["+", "[", "-", "]"])
+        let expectedKinds: [Syntax] = [.operator, .punctuation, .operator, .punctuation]
+        for (span, kind) in zip(automatic.spans, expectedKinds) {
+            #expect(approxColor(span.color, darkStyle.syntax.color(for: kind)))
+        }
+        for plainCode in ["let plain = 1", "indented", "none"] {
             let node = codeNodes.first(where: { $0.plain == plainCode })
             #expect(node != nil)
             if let node {

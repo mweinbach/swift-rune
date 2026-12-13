@@ -94,6 +94,37 @@ struct VirtualRowPlacesTests {
         #expect(nested.element(byKey: "\u{e9}/label")?.rect[1] == 20)
     }
 
+    @Test func freshViewRechecksUnversionedKeysIncludingEscapedAliases() throws {
+        // The Kelvin sign compares equal to ASCII K as a Swift String.
+        let rows = ["K", "\u{212A}", "~utf8~e284aa", "a~b", "end\u{7f}"]
+        let rt = Runtime(state: rows, viewport: Vec2(120, 120)) { keys, _ in
+            col().size(120, 120).scrollY(stickBottom: false).child(
+                col().key("items").wFull().virtualRows(
+                    count: keys.count, estimatedRowHeight: 20, byteExactKeys: true,
+                    key: { $0[$1] }, build: { _, _ in el().wFull().h(20) }
+                )
+            )
+        }
+        var previous: [String] = []
+        for step in 0..<rows.count {
+            let now = Double(step)
+            if step > 0 {
+                rt.update(at: now) { keys, _ in keys.append(keys.removeFirst()) }
+            }
+            _ = rt.frame(at: now)
+            let list = try #require(rt.virtualLists.values.first)
+            let actual = list.lastKeys
+            #expect(Set(actual).count == rows.count)
+            #expect(actual != previous)
+            for (index, expected) in rt.state.enumerated() {
+                #expect(list.rowPlaces.index(ofAuthoredKey: expected) == index)
+                let key = try #require(rt.element(byKey: expected)?.key)
+                #expect(key.utf8.elementsEqual(expected.utf8))
+            }
+            previous = actual
+        }
+    }
+
     @Test func runtimeRetainsUnmountedMeasurementsAcrossReorder() throws {
         let runtime = Runtime<[Int]>(state: Array(0..<512), viewport: Vec2(160, 80)) { rows, _ in
             col().size(160, 80).scrollY(stickBottom: false).child(

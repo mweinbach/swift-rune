@@ -1,4 +1,5 @@
 import Foundation
+import RuneRef
 
 // =============================================================================
 // Win32 Window & Service State Machines:
@@ -139,7 +140,7 @@ public enum Win32DropSession {
     ) -> UInt32 {
         guard hasFiles else { return effectNone }
         if let fb = feedback {
-            return effectBitsForOperation(fb.operation, allowed: allowed)
+            return effectBitsForOperation(fb.resolvedOperation(.none), allowed: allowed)
         }
         return effectCopy & allowed
     }
@@ -576,6 +577,8 @@ public enum Win32ResizeSync {
 
     public enum Event: Sendable, Equatable {
         case enterSizeMove(eligibility: Eligibility)
+        /// Prepare the first copy-model frame before the first size change.
+        case preprimeResize(width: UInt32, height: UInt32, eligibility: Eligibility)
         case resize(width: UInt32, height: UInt32, eligibility: Eligibility)
         case dragStarted(width: UInt32, height: UInt32, dwmFrame: UInt64)
         case dragFramePresented(dwmFrame: UInt64?)
@@ -602,6 +605,13 @@ public enum Win32ResizeSync {
 
     public static func step(seq: inout Seq, state: inout State, event: Event) -> Effects<Effect> {
         switch (state, event) {
+        case (.idle, .preprimeResize(let w, let h, let elig)),
+             (.entering, .preprimeResize(let w, let h, let elig)),
+             (.leaving, .preprimeResize(let w, let h, let elig)):
+            var effects: Effects<Effect> = state.isLeaving ? .two(.attachDcomp, .releaseDragResources) : .none
+            state = elig.allowed ? .entering : .idle
+            if elig.allowed && w > 0 && h > 0 { effects.push(.beginDrag(width: w, height: h)) }
+            return effects
         case (.idle, .enterSizeMove(let elig)):
             if elig.allowed { state = .entering }
             return .none
@@ -1065,19 +1075,39 @@ public enum Win32Credentials {
     public static let errorAccessDenied: UInt32 = 5
     public static let errorNotFound: UInt32 = 1168
 
+    /// The UTF-8 length separates embedded delimiters. The BLAKE3 suffix distinguishes
+    /// differently cased names even under Credential Manager's case-insensitive lookup.
+    public static func accountTargetName(service: String, account: String) -> String {
+        var input = Array("rune:credentials:account:v1\0".utf8)
+        for field in [service, account] {
+            withUnsafeBytes(of: UInt64(field.utf8.count).littleEndian) { input.append(contentsOf: $0) }
+            input.append(contentsOf: field.utf8)
+        }
+        let tag = Blake3.hashHex(input).prefix(32)
+        return "rune:acct:\(service.utf8.count):\(service):\(account)#\(tag)"
+    }
+
     /// Encodes `s` as NUL-terminated UTF-16 verifying the length fits in `maxUnitsWithNul`.
     public static func encodeWide(_ s: String, maxUnitsWithNul: Int) throws(CredentialError) -> [UInt16] {
-        var wide = Array(s.utf16)
-        wide.append(0)
-        if wide.count > maxUnitsWithNul {
-            throw .invalid
+        guard maxUnitsWithNul > 0 else { throw .invalid }
+        var wide = [UInt16]()
+        wide.reserveCapacity(min(s.utf8.prefix(maxUnitsWithNul).count, maxUnitsWithNul - 1) + 1)
+        for unit in s.utf16 {
+            guard wide.count < maxUnitsWithNul - 1 else { throw .invalid }
+            wide.append(unit)
         }
+        wide.append(0)
         return wide
     }
 
     public static func errorFromCode(call: String, code: UInt32) -> CredentialError {
         if code == errorAccessDenied { return .denied }
         return .failed("\(call) failed (\(code))")
+    }
+
+    static func deleteResult(fromError code: UInt32) throws(CredentialError) -> Bool {
+        if code == errorNotFound { return false }
+        throw errorFromCode(call: "CredDeleteW", code: code)
     }
 
     /// Validates credential inputs against Windows Credential Manager limits.

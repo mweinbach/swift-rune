@@ -24,6 +24,15 @@ public final class WakeGate: @unchecked Sendable {
         lock.withLock { pending = false }
     }
 
+    /// Observe and clear in one operation so a simultaneous producer cannot
+    /// lose its offscreen wake between an isPending check and a clear.
+    internal func takePending() -> Bool {
+        lock.withLock {
+            defer { pending = false }
+            return pending
+        }
+    }
+
     /// Coalesces a wake onto one in-flight send per `clear()` cycle.
     ///
     /// `send` is invoked outside the lock so re-entrant `clear()` / `isPending` calls never deadlock.

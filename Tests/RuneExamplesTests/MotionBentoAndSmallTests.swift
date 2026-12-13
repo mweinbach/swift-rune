@@ -302,7 +302,7 @@ struct MotionBentoAndSmallTests {
         let rt = Runtime(state: SketchState(), viewport: Vec2(560, 420), pixelScale: 2.0, systemDark: false, view: sketchView)
         rt.frame(at: 0.0)
         let info = rt.element(byKey: "paper")
-        #expect(info != nil)
+        #expect(info?.role == .image)
         guard let info else { return }
         let pos = Vec2(info.rect[0] + info.rect[2] * 0.5, info.rect[1] + info.rect[3] * 0.5)
         rt.pointerMove(to: pos, at: 0.0)

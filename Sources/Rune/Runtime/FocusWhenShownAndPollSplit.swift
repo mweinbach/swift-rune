@@ -45,10 +45,24 @@ extension Tx {
     /// (a closing palette leaving it on the prompt). It's dropped when the user presses a key or
     /// a pointer button, or when another focus is asked for.
     public mutating func focusWhenShown(_ key: String, ring: Bool) {
+        requestedFocusScope = nil
         requestedFocusKey = key
         requestedFocusVisible = ring
         focusAskedByReturn = false
         focusAskedWhenShown = true
+    }
+
+    /// Focus a control inside a keyed ancestor, for example the grip in one row.
+    public mutating func focusIn(_ scope: String, _ key: String, ring: Bool) {
+        focus(key, ring: ring)
+        requestedFocusScope = scope
+    }
+
+    /// Keep waiting for the control inside this ancestor even if a sibling
+    /// subtree already contains a visible control with the same key.
+    public mutating func focusWhenShownIn(_ scope: String, _ key: String, ring: Bool) {
+        focusWhenShown(key, ring: ring)
+        requestedFocusScope = scope
     }
 }
 
@@ -73,14 +87,14 @@ extension Runtime {
     /// (`otherAsk`) drops both. Resolved against the tree just committed: the first shown element
     /// with the key, or its first shown focusable descendant. When nothing with the key shows,
     /// the ask is owed again for the next commit (`if asked.is_none() && waits`).
-    internal func takeFocusWhenShown(otherAsk: Bool) -> (index: Int, ring: Bool)? {
+    internal func takeFocusWhenShown(otherAsk: Bool) -> (index: Int, ring: Bool, link: Int?)? {
         let owed = focusOwed
         focusOwed = nil
         let asked = pendingFocusWhenShown
         pendingFocusWhenShown = nil
         guard !otherAsk, let ask = asked ?? owed else { return nil }
-        if let index = focusWhenShownTarget(ask.key) {
-            return (index, ask.ring)
+        if let target = focusWhenShownTarget(ask.key, scope: ask.scope) {
+            return (target.index, ask.ring, target.link)
         }
         focusOwed = ask
         return nil
@@ -104,43 +118,73 @@ extension Runtime {
 
     /// `Tx::focus`'s target (`sync_requested_focus`): the first shown element keyed `key`, or the
     /// first shown focusable element inside it.
-    internal func focusWhenShownTarget(_ key: String) -> Int? {
-        guard let anchor = flatNodes.indices.first(where: { matchesAuthoredKey(flatNodes[$0].key, key) && focusAskShown($0) }) else {
-            return nil
+    internal func focusWhenShownTarget(_ key: String, scope: String? = nil) -> (index: Int, link: Int?)? {
+        shownFocusTarget(key, preferSelected: false, scope: scope)
+    }
+
+    /// A scoped element request matches only an ancestor. Inline links live
+    /// inside their label, so the label itself also qualifies as a scope.
+    internal static func matchesFocusScope(_ scope: String?, path: String, link: Bool = false) -> Bool {
+        guard let scope else { return true }
+        guard !scope.isEmpty else { return false }
+        return VirtualRowKeyEncoding.components(path).dropLast(link ? 0 : 1).contains { segment in
+            segment.first == "@" &&
+                matchesAuthoredKey(VirtualRowKeyEncoding.authoredComponent(segment.dropFirst()), scope)
         }
-        let root = flatNodes[anchor].path
-        var j = anchor
-        while j < flatNodes.count {
-            let path = flatNodes[j].path
-            guard path == root || path.hasPrefix(root + "/") else { break }
-            if focusAskShown(j) && canFocusIndex(j) { return j }
-            j += 1
+    }
+
+    /// A closed popover can return to a keyed wrapper. A selected control
+    /// takes priority inside the wrapper, followed by the first shown one.
+    internal func shownFocusTarget(
+        _ key: String, preferSelected: Bool, scope: String? = nil
+    ) -> (index: Int, link: Int?)? {
+        func shownInScope(_ index: Int) -> Bool {
+            focusAskShown(index) && Self.matchesFocusScope(scope, path: flatNodes[index].path)
+        }
+        // Prefer a visible Swift identity over a portable component name.
+        // Keep the mounted path for editing, even when a script uses an alias.
+        if let anchor = flatNodes.indices.first(where: {
+            matchesAuthoredKey(flatNodes[$0].key, key) && shownInScope($0)
+        }) ?? traceIndex(key, accepting: shownInScope) {
+            let root = flatNodes[anchor].path
+            let prefix = root + "/"
+            var first: (Int, Int?)?
+            for i in anchor..<flatNodes.count {
+                let node = flatNodes[i]
+                guard node.path == root || node.path.hasPrefix(prefix) else { break }
+                // Most nodes cannot take focus. Only walk ancestors for candidates.
+                if canFocusIndex(i) && focusAskShown(i) {
+                    let target: (Int, Int?) = (i, hasActiveTextLinks(node.el) ? 0 : nil)
+                    if !preferSelected || node.el.isFocusSelected { return target }
+                    if first == nil { first = target }
+                }
+            }
+            if let first { return first }
+        }
+        // Shown keys have precedence over inline links with the same id.
+        for i in flatNodes.indices where hasActiveTextLinks(flatNodes[i].el) {
+            if Self.matchesFocusScope(scope, path: flatNodes[i].path, link: true),
+               let k = flatNodes[i].el.textLinks.firstIndex(where: { $0.id.utf8.elementsEqual(key.utf8) }),
+               canFocusIndex(i), focusAskShown(i) { return (i, k) }
         }
         return nil
     }
 
     // MARK: - Covered windows (#995)
 
-    /// A frame that builds what changed without advancing time or motion
-    /// (`Runtime::hidden_timer_frame`, `frame(0.0)`): a zero step (`frameStep(dt: 0)`).
-    internal func hiddenTimerFrame() {
-        // Upstream's frame commits for `needs_commit()`, pending frame work included; Swift's
-        // commit is what resolves pending scroll requests, flights and launches.
-        if hasPendingHiddenWork { needsCommit = true }
-        _ = frameStep(dt: 0.0)
-    }
-
-    /// `hiddenWake` for a shown window that can't draw (covered, minimised, on a locked or
-    /// sleeping display) (`Runtime::covered_wake`). While an assistive client reads its tree,
-    /// what changed is built at once, without drawing or motion, so the tree it reads and focus
-    /// asked of what the change shows (a permission's card) are current whatever the window's
-    /// motion does. Returns what `hiddenWake` does.
+    /// A covered window defers ordinary updates until it can draw again.
+    /// A reader's first stale tree, an observed activation change or a focus
+    /// request must reach assistive clients even while the window is covered.
     @discardableResult
     public func coveredWake(at now: Double? = nil) -> Bool {
         let stale = hiddenWake(at: now)
-        // `needs_commit()`: `dirty || pending.frame_work() || patch_pending()`, pending scroll
-        // requests, text flights and launches included (`hasPendingHiddenWork`).
-        if assistiveTechnology && hasPendingHiddenWork { hiddenTimerFrame() }
+        let focus = pendingTxFocusKey != nil || pendingFocusWhenShown != nil || pendingTxBlurRequested
+        if accessibilityActivity.needsCoveredFrame(focus: focus) && (hasPendingHiddenWork || commitCount == 0) {
+            let clock = timerWake.takenPolledAt ?? currentTime
+            timerWake.step(.followUp(at: clock))
+            hiddenTimerFrame(at: clock)
+            drainHiddenInput(at: clock)
+        }
         return stale
     }
 
@@ -156,7 +200,10 @@ extension Runtime {
 
     /// An input entry point starts: a poll's change waiting to commit commits first (`split` on
     /// `input || routed`). Returns the enclosing dispatch's change flag, for `endInputDispatch`.
-    internal func beginInputDispatch(at now: Double, routed: Bool = false) -> Bool {
+    internal func beginInputDispatch(at now: Double, routed: Bool = false, wheel: Bool = false) -> Bool {
+        enterWindowTurn()
+        if routed { noteUnstampedInput() }
+        if !wheel { retainedHostTouch.touched() }
         dispatchPendingPaintHover(at: now)
         commitPolledChangeApart(at: now, routed: routed)
         let outer = inputDispatchChanged
@@ -172,6 +219,7 @@ extension Runtime {
     /// input entry point did. Either way a later press or key in the frame comes after an input
     /// action, so it drops an ask the split made owed (`focusOwedFromSplit`).
     internal func endInputDispatch(_ outer: Bool, queuedAction: Bool = false) {
+        defer { leaveWindowTurn() }
         inputDispatchDepth -= 1
         let changed = inputDispatchChanged
         inputDispatchChanged = outer || changed
@@ -179,6 +227,7 @@ extension Runtime {
         guard changed else { return }
         if insideFramePollOrInput {
             frameCommittedFromInput = true
+            if inputDispatchDepth == 0 { inputHandlerRan = true }
         } else {
             frameHadInputSinceLastFrame = true
             frameInputCauseSinceLastFrame = true

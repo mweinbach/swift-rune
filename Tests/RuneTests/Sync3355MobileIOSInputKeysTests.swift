@@ -12,6 +12,24 @@ private func ev(_ key: Key, _ mods: Mods = .none) -> KeyEvent { KeyEvent(key: ke
 /// Ports of `crates/rune/src/platform/ios/keys_tests.rs` (upstream 23f463aa9 + dc55e616e).
 @Suite("Sync3355 iOS hardware keys (platform/ios/keys_tests.rs)")
 struct Sync3355MobileIOSInputKeysTests {
+    @Test func keylessUIKitNavigationPressesDeliverPhysicalKeysAndLeaveMediaToTheSystem() throws {
+        let cases: [(Int, Key)] = [
+            (0, .arrowUp), (1, .arrowDown), (2, .arrowLeft), (3, .arrowRight),
+            (4, .enter), (5, .escape), (30, .pageUp), (31, .pageDown)
+        ]
+        for (type, expected) in cases {
+            let raw = try #require(IOSKeys.rawUIKey(fromPressType: type))
+            let down = try #require(IOSKeys.map(raw, pressed: true))
+            let up = try #require(IOSKeys.map(raw, pressed: false))
+            #expect(down.logical?.key == expected && down.mods == .none)
+            #expect(down.physical != nil && down.physical == up.physical)
+            #expect(down.text == (expected == .enter ? "\r" : nil))
+            #expect(up.text == nil)
+        }
+        #expect(IOSKeys.rawUIKey(fromPressType: 6) == nil)
+        #expect(IOSKeys.rawUIKey(fromPressType: 999) == nil)
+    }
+
     @Test("map_mods_routes_command_to_cmd_and_logo_like_macos")
     func mapModsRoutesCommandLikeMacOS() {
         #expect(IOSKeys.mods(flags: 0) == Mods.none)
@@ -338,6 +356,9 @@ struct Sync3355MobileIOSInputKeysTests {
         let rt = Runtime(state: S(), viewport: Vec2(400, 200), pixelScale: 2.0) { _, _ in
             col().size(400, 200).child(textInput(key: "editor", \S.edit).font(style).size(300, 40))
         }
+        // iOS sets both Command and Logo. Resolve them with Apple's shortcut
+        // conventions even when the test process runs on Windows or Linux.
+        rt.setKeyPlatform(.mac)
         _ = rt.frame(at: 0)
         rt.update { _, tx in tx.focus("editor") }
         _ = rt.frame(at: 0)
@@ -359,6 +380,7 @@ struct Sync3355MobileIOSInputKeysTests {
 
         let cmdA = try #require(IOSKeys.map(raw(IOSKeys.hidA, IOSKeys.modifierCommand, "a", "a"), pressed: true))
         #expect(cmdA.logical?.key == .command("a"))
+        #expect(cmdA.mods.cmd && cmdA.mods.logo && !cmdA.mods.ctrl)
         IOSKeyDelivery.deliver(cmdA, pressed: true, repeat: false, to: rt, at: 0.5)
         _ = rt.frame(at: 0.5)
         #expect(rt.state.edit.selectedText == "helo")

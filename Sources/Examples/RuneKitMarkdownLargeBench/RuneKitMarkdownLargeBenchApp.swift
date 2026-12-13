@@ -210,7 +210,7 @@ public enum RuneKitMarkdownLargeBenchApp {
         let args = Array(CommandLine.arguments.dropFirst())
         #if DEBUG
         if !args.contains("--allow-debug") {
-            fputs("markdown_large_bench: build with -c release (refusing debug build; pass --allow-debug to override)\n", stderr)
+            FileHandle.standardError.write(Data("markdown_large_bench: build with -c release (refusing debug build; pass --allow-debug to override)\n".utf8))
             exit(2)
         }
         #endif

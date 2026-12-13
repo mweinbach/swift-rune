@@ -1125,7 +1125,7 @@ struct Sync2921KitOverlaysShellTreeTests {
         struct S {}
         let kit = Kit.neutral(dark: false)
 
-        // Emphasized + unselected title linear fade & Direction.auto.
+        // The strip owns the fade direction. Title text uses its own bidi isolate.
         let horiz = TabStrip<S>(
             key: "ts",
             tabs: [
@@ -1140,16 +1140,27 @@ struct Sync2921KitOverlaysShellTreeTests {
         let selTab = try #require(findEl(horiz, key: "ts-tab-sel"))
         #expect(selTab.isHoverGroup)
         let selWrap = try #require(findEl(horiz, key: "ts-title-wrap-sel"))
-        #expect(selWrap.explicitDir == .auto)
+        #expect(selWrap.explicitDir == nil)
+        #expect(selWrap.clipAxes == .x)
         #expect(selWrap.clipFade == SIMD4<Float>(0, 0, -StripTabItem<S>.titleFade, 0))
         let selLabel = try #require(findEl(horiz, key: "ts-title-sel"))
         #expect(selLabel.truncateFadeEm == 0.0)
+        #expect(selLabel.isolatesSpec.count == 1)
+        #expect(selLabel.isolatesSpec.first?.range == 0..<"Selected tab".utf8.count)
+        #expect(selLabel.isolatesSpec.first?.dir == .auto)
 
         let restLabel = try #require(findEl(horiz, key: "ts-title-rest"))
-        #expect(restLabel.explicitDir == .auto)
+        #expect(restLabel.explicitDir == nil)
+        #expect(restLabel.isolatesSpec.count == 1)
+        #expect(restLabel.isolatesSpec.first?.range == 0..<"مرحبا".utf8.count)
+        #expect(restLabel.isolatesSpec.first?.dir == .auto)
         #expect(restLabel.truncateFadeEm > 0.0)
         let hoveredOverlay = try #require(findEl(horiz, key: "ts-title-hovered-rest"))
-        #expect(hoveredOverlay.explicitDir == .auto)
+        #expect(hoveredOverlay.explicitDir == nil)
+        #expect(hoveredOverlay.clipAxes == .x)
+        let hoveredLabel = try #require(findEl(horiz, key: "ts-title-hovered-label-rest"))
+        #expect(hoveredLabel.isolatesSpec.first?.range == 0..<"مرحبا".utf8.count)
+        #expect(hoveredLabel.isolatesSpec.first?.dir == .auto)
         #expect(hoveredOverlay.clipFade == SIMD4<Float>(0, 0, -StripTabItem<S>.titleFade, 0))
 
         // Vertical tab emits t-{id}-pill matching the vertical row height.
@@ -1792,49 +1803,59 @@ struct Sync2921KitOverlaysShellTreeTests {
         let runsBeforeWheel = viewRuns.count
         rt.wheel(WheelEvent(dx: 0, dy: -2), at: Vec2(bar.rect[0] + bar.rect[2] * 0.5, 60), now: 2.0 / 60.0)
         rt.frame(at: 2.0 / 60.0)
+        // The first wheel can coincide with deferred mounting of offscreen rows.
+        // Count these frames against the view budget, then measure a sub-row wheel
+        // when all of this window's overscan has been mounted.
+        var frame = 2.0
+        while rt.lastVirtualFillWanted && frame < 22 {
+            frame += 1
+            rt.frame(at: frame / 60)
+        }
+        try #require(!rt.lastVirtualFillWanted)
+        func after(_ frames: Double) -> Double { (frame + frames) / 60 }
         let genSmall = rt.viewCommitCount
-        rt.wheel(WheelEvent(dx: 0, dy: -2), at: Vec2(bar.rect[0] + bar.rect[2] * 0.5, 60), now: 3.0 / 60.0)
-        rt.frame(at: 3.0 / 60.0)
+        rt.wheel(WheelEvent(dx: 0, dy: -2), at: Vec2(bar.rect[0] + bar.rect[2] * 0.5, 60), now: after(1))
+        rt.frame(at: after(1))
         #expect(viewRuns.count == runsBeforeWheel)
         #expect(rt.viewCommitCount == genSmall)
 
         let thumbAfterWheel = try #require(findActiveInfo(rt, key: "thumb"))
         let tx = thumbAfterWheel.rect[0] + thumbAfterWheel.rect[2] * 0.5
         let ty = thumbAfterWheel.rect[1] + thumbAfterWheel.rect[3] * 0.5
-        rt.pointerMove(to: Vec2(tx, ty), at: 4.0 / 60.0)
-        rt.pointerDown(at: Vec2(tx, ty), at: 4.0 / 60.0)
-        rt.frame(at: 4.0 / 60.0)
+        rt.pointerMove(to: Vec2(tx, ty), at: after(2))
+        rt.pointerDown(at: Vec2(tx, ty), at: after(2))
+        rt.frame(at: after(2))
         let runsBeforeDrag = viewRuns.count
-        rt.pointerMove(to: Vec2(tx, ty + 30), at: 5.0 / 60.0)
-        rt.frame(at: 5.0 / 60.0)
-        rt.pointerMove(to: Vec2(tx, ty + 60), at: 6.0 / 60.0)
-        rt.frame(at: 6.0 / 60.0)
-        rt.pointerUp(at: Vec2(tx, ty + 60), at: 7.0 / 60.0)
-        rt.frame(at: 7.0 / 60.0)
+        rt.pointerMove(to: Vec2(tx, ty + 30), at: after(3))
+        rt.frame(at: after(3))
+        rt.pointerMove(to: Vec2(tx, ty + 60), at: after(4))
+        rt.frame(at: after(4))
+        rt.pointerUp(at: Vec2(tx, ty + 60), at: after(5))
+        rt.frame(at: after(5))
         #expect(viewRuns.count == runsBeforeDrag)
         let movedThumb = try #require(findActiveInfo(rt, key: "thumb")).rect
         #expect(movedThumb[1] > thumb.rect[1] + 20)
 
         // Wheel over bar scrolls back up with 0 view runs.
-        rt.wheel(WheelEvent(dx: 0, dy: 200), at: Vec2(bar.rect[0] + bar.rect[2] * 0.5, 60), now: 8.0 / 60.0)
-        rt.frame(at: 8.0 / 60.0)
+        rt.wheel(WheelEvent(dx: 0, dy: 200), at: Vec2(bar.rect[0] + bar.rect[2] * 0.5, 60), now: after(6))
+        rt.frame(at: after(6))
         #expect(viewRuns.count == runsBeforeDrag)
         #expect(try #require(findActiveInfo(rt, key: "thumb")).rect[1] < movedThumb[1])
 
         // PageDown steps by viewport height (120 / 24 - 1 = 4 rows).
-        _ = rt.keyDown(KeyEvent(key: .home, mods: .none), at: 9.0 / 60.0)
-        rt.frame(at: 9.0 / 60.0)
+        _ = rt.keyDown(KeyEvent(key: .home, mods: .none), at: after(7))
+        rt.frame(at: after(7))
         #expect(rt.state.files.cursorID == "row0")
-        _ = rt.keyDown(KeyEvent(key: .pageDown, mods: .none), at: 10.0 / 60.0)
-        rt.frame(at: 10.0 / 60.0)
+        _ = rt.keyDown(KeyEvent(key: .pageDown, mods: .none), at: after(8))
+        rt.frame(at: after(8))
         #expect(rt.state.files.cursorID == "row4")
 
         // reveal() scrolls row45 into view through wrapped viewport.
-        rt.update(at: 11.0 / 60.0) { s, tx in
+        rt.update(at: after(9)) { s, tx in
             let ok = s.files.reveal("row45", tx: &tx)
             #expect(ok)
         }
-        _ = settle(rt, from: 11.0 / 60.0, steps: 25)
+        _ = settle(rt, from: after(9), steps: 25)
         let revealed = try #require(findActiveInfo(rt, key: "row45"))
         #expect(revealed.visible[3] > 20)
     }

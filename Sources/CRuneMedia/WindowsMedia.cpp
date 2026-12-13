@@ -5,16 +5,19 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <mftransform.h>
 #include <wrl/client.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <new>
 #include "CRuneMedia.h"
 #include "WindowsAudio.h"
 #include "WindowsMediaFoundation.h"
+#include "WindowsMediaSource.h"
 #include "WindowsVideoGPU.h"
 #include "RuneVideoClock.h"
 #include <algorithm>
@@ -27,6 +30,37 @@ using rune_mf::failure;
 namespace {
 
 constexpr double ticksPerSecond = 10000000.0;
+
+bool softwareOnly() {
+    static const bool value = [] {
+        wchar_t setting[16]{};
+        DWORD length = GetEnvironmentVariableW(L"RUNE_VIDEO_DECODE", setting, 16);
+        return length == 8 && std::wcscmp(setting, L"software") == 0;
+    }();
+    return value;
+}
+
+unsigned logLevel() {
+    static const unsigned value = [] {
+        wchar_t setting[16]{};
+        DWORD length = GetEnvironmentVariableW(L"RUNE_VIDEO_LOG", setting, 16);
+        if (!length || (length == 1 && setting[0] == L'0')) return 0u;
+        if (length == 6 && std::wcscmp(setting, L"frames") == 0) return 2u;
+        return 1u;
+    }();
+    return value;
+}
+
+using VideoClock = std::chrono::steady_clock;
+
+void videoLog(const char *operation, VideoClock::time_point start, double pts = -1) {
+    static const auto origin = start;
+    const auto now = VideoClock::now();
+    using Micros = std::chrono::microseconds;
+    std::fprintf(stderr, "rune video %10lld us: %s in %lld us, pts %.6f\n",
+                 static_cast<long long>(std::chrono::duration_cast<Micros>(now - origin).count()), operation,
+                 static_cast<long long>(std::chrono::duration_cast<Micros>(now - start).count()), pts);
+}
 
 struct FrameSample {
     ComPtr<IMFSample> sample;
@@ -41,10 +75,13 @@ struct FrameSample {
 
 struct RuneMedia {
     RuneMediaInfo info{};
-    std::unique_ptr<wchar_t[]> uri;
+    rune_mf::Target target;
+    bool probing = false;
     CO_MTA_USAGE_COOKIE mta = nullptr;
     bool started = false;
     bool headless = false;
+    bool keyframeOnly = false;
+    bool nearestStill = true;
     bool playing = false;
     bool audioOpened = false;
     bool reachedEOF = false;
@@ -65,7 +102,9 @@ struct RuneMedia {
     UINT32 decodedHeight = 0;
     UINT32 appliedRotation = 0;
     LONGLONG lastDelivered = -1;
+    ComPtr<IMFMediaSource> source;
     ComPtr<IMFSourceReader> reader;
+    RuneMFReaderState readerState{};
     FrameSample current;
     FrameSample next;
     RuneWindowsAudio audio;
@@ -75,6 +114,8 @@ struct RuneMedia {
         current.sample.Reset();
         next.sample.Reset();
         reader.Reset();
+        if (source) source->Shutdown();
+        source.Reset();
         if (started) api().shutdown();
         if (mta) CoDecrementMTAUsage(mta);
     }
@@ -123,11 +164,10 @@ HRESULT updateNV12Type(RuneMedia &m, IMFMediaType *decoded, UINT32 width, UINT32
     UINT32 length = 0;
     if (SUCCEEDED(decoded->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8 *>(&area), sizeof(area), &length)) &&
         length == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
-        crop.x = static_cast<UINT32>(std::max<int>(0, area.OffsetX.value)) & ~1u;
-        crop.y = static_cast<UINT32>(std::max<int>(0, area.OffsetY.value)) & ~1u;
-        if (crop.x >= width || crop.y >= height) return MF_E_INVALIDMEDIATYPE;
-        crop.width = std::min<UINT32>(area.Area.cx, width - crop.x) & ~1u;
-        crop.height = std::min<UINT32>(area.Area.cy, height - crop.y) & ~1u;
+        crop.x = std::min<UINT32>(std::max<int>(0, area.OffsetX.value), width - 2) & ~1u;
+        crop.y = std::min<UINT32>(std::max<int>(0, area.OffsetY.value), height - 2) & ~1u;
+        crop.width = std::max<UINT32>(2, std::min<UINT32>(area.Area.cx, width - crop.x) & ~1u);
+        crop.height = std::max<UINT32>(2, std::min<UINT32>(area.Area.cy, height - crop.y) & ~1u);
     } else if (m.firstVideoSample && m.crop.width && m.crop.height &&
                m.crop.x + m.crop.width <= width && m.crop.y + m.crop.height <= height) {
         // A decoder may first report the visible size and then switch to
@@ -146,15 +186,48 @@ HRESULT updateNV12Type(RuneMedia &m, IMFMediaType *decoded, UINT32 width, UINT32
     return S_OK;
 }
 
+void capDecoderThreads(IMFSourceReader *reader) {
+    // CODECAPI_AVDecNumWorkerThreads. Keep the DMO property local to avoid
+    // an additional codec-specific import library on Windows N.
+    static constexpr GUID workerThreads = {0x9561c3e8, 0xea9e, 0x4435, {0x9b, 0x1e, 0xa9, 0x3e, 0x69, 0x18, 0x94, 0xd8}};
+    ComPtr<IMFSourceReaderEx> extended;
+    if (FAILED(reader->QueryInterface(IID_PPV_ARGS(&extended)))) return;
+    DWORD stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+    for (DWORD i = 0; i < 64; ++i) {
+        ComPtr<IMFMediaType> type;
+        GUID major{};
+        if (FAILED(reader->GetNativeMediaType(i, 0, &type))) break;
+        if (SUCCEEDED(type->GetMajorType(&major)) && major == MFMediaType_Video) {
+            stream = i;
+            break;
+        }
+    }
+    for (DWORD i = 0; i < 4; ++i) {
+        ComPtr<IMFTransform> transform;
+        GUID category{};
+        if (FAILED(extended->GetTransformForStream(stream, i, &category, &transform))) break;
+        if (transform && category == MFT_CATEGORY_VIDEO_DECODER) {
+            ComPtr<IMFAttributes> attrs;
+            if (SUCCEEDED(transform->GetAttributes(&attrs))) attrs->SetUINT32(workerThreads, 2);
+            break;
+        }
+    }
+}
+
 HRESULT prepareReader(RuneMedia &m, bool audioOnly) {
     ComPtr<IMFAttributes> options;
-    HRESULT hr = api().attributes(&options, 2);
+    HRESULT hr = api().attributes(&options, 5);
+    if (SUCCEEDED(hr)) hr = options->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
     if (SUCCEEDED(hr)) hr = options->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-    if (SUCCEEDED(hr) && m.nv12) hr = options->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA, !m.ring.gpu);
-    if (SUCCEEDED(hr) && m.ring.gpu) hr = options->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, m.ring.gpu->manager.Get());
-    if (SUCCEEDED(hr)) hr = options->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, !m.nv12 || m.ring.gpu != nullptr);
-    if (SUCCEEDED(hr)) hr = api().open(m.uri.get(), options.Get(), &m.reader);
+    if (SUCCEEDED(hr) && (m.nv12 || softwareOnly()))
+        hr = options->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA, !m.ring.gpu || softwareOnly());
+    if (SUCCEEDED(hr) && m.ring.gpu && !softwareOnly()) hr = options->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, m.ring.gpu->manager.Get());
+    if (SUCCEEDED(hr)) hr = options->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                                               !softwareOnly() && (!m.nv12 || m.ring.gpu != nullptr));
+    if (SUCCEEDED(hr) && !m.source) hr = m.target.resolve(&m.source);
+    if (SUCCEEDED(hr)) hr = api().reader(m.source.Get(), options.Get(), &m.reader);
     if (FAILED(hr)) return hr;
+    m.readerState = {};
 
     PROPVARIANT value{};
     m.info.duration = -1;
@@ -174,6 +247,7 @@ HRESULT prepareReader(RuneMedia &m, bool audioOnly) {
     m.info.has_audio = audio != nullptr;
     if (!video) {
         if (!audio) return MF_E_INVALIDSTREAMNUMBER;
+        if (m.probing) return S_OK;
         return selectFormat(m.reader.Get(), MF_SOURCE_READER_FIRST_AUDIO_STREAM, MFMediaType_Audio, MFAudioFormat_PCM);
     }
 
@@ -181,11 +255,23 @@ HRESULT prepareReader(RuneMedia &m, bool audioOnly) {
     if (SUCCEEDED(MFGetAttributeRatio(video.Get(), MF_MT_FRAME_RATE, &numerator, &denominator))
         && numerator && denominator)
         m.info.frame_duration = static_cast<double>(denominator) / numerator;
-    else if (m.nv12)
+    else if (m.nv12 && !m.probing)
         m.info.frame_duration = 1.0 / 30.0;
     // Preserve the track's storage orientation during color conversion. Rune exposes
     // the original pixels and applies their display transform when drawing the frame.
     const UINT32 sourceRotation = MFGetAttributeUINT32(video.Get(), MF_MT_VIDEO_ROTATION, 0);
+    if (m.probing && m.nv12) {
+        // Native metadata is enough in most containers. Avoid creating a
+        // decoder transform until the dimensions are missing or incomplete.
+        UINT32 w = 0, h = 0;
+        if (SUCCEEDED(MFGetAttributeSize(video.Get(), MF_MT_FRAME_SIZE, &w, &h)) &&
+            SUCCEEDED(updateNV12Type(m, video.Get(), w, h))) {
+            m.info.width = m.picture.width;
+            m.info.height = m.picture.height;
+            m.info.rotation_clockwise = static_cast<int>(sourceRotation);
+            return S_OK;
+        }
+    }
     hr = m.reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
     if (SUCCEEDED(hr)) hr = m.reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
     if (FAILED(hr)) return hr;
@@ -199,6 +285,7 @@ HRESULT prepareReader(RuneMedia &m, bool audioOnly) {
             hr = selectFormat(m.reader.Get(), MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFMediaType_Video, MFVideoFormat_RGB32);
     }
     if (FAILED(hr)) return hr;
+    capDecoderThreads(m.reader.Get());
     ComPtr<IMFMediaType> decoded;
     hr = m.reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &decoded);
     if (SUCCEEDED(hr)) hr = MFGetAttributeSize(decoded.Get(), MF_MT_FRAME_SIZE, &m.decodedWidth, &m.decodedHeight);
@@ -232,8 +319,10 @@ HRESULT prepareReader(RuneMedia &m, bool audioOnly) {
 
 HRESULT readNext(RuneMedia &m, FrameSample &result) {
     result.sample.Reset();
-    while (!m.reachedEOF) {
+    for (unsigned empty = 0; !m.reachedEOF && empty < 64; ++empty) {
         DWORD flags = 0;
+        if (!m.reader) return MF_E_NOT_INITIALIZED;
+        rune_mf_reader_read(&m.readerState);
         HRESULT hr = m.reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
                                            &flags, &result.time, &result.sample);
         if (FAILED(hr)) return hr;
@@ -268,11 +357,20 @@ HRESULT readNext(RuneMedia &m, FrameSample &result) {
     return S_FALSE;
 }
 
-HRESULT atTime(RuneMedia &m, LONGLONG target) {
+HRESULT atTime(RuneMedia &m, LONGLONG target, bool exactLanding) {
     const bool backwards = m.current.sample && target < m.current.time;
     const bool farAhead = target > (m.current.sample ? m.current.time : 0) + 10000000;
-    if (backwards || (farAhead && m.canSeek)) {
-        if (!m.canSeek) return MF_E_INVALIDREQUEST;
+    if (backwards || m.keyframeOnly || (farAhead && m.canSeek)) {
+        if (!m.canSeek || !m.reader) return MF_E_INVALIDREQUEST;
+        if (rune_mf_reader_rebuild_on_seek(&m.readerState, m.info.width != 0)) {
+            const auto expected = m.info;
+            m.current = {};
+            m.next = {};
+            m.reader.Reset();
+            HRESULT hr = prepareReader(m, false);
+            if (FAILED(hr)) return hr;
+            if (m.info.width != expected.width || m.info.height != expected.height) return MF_E_INVALIDMEDIATYPE;
+        }
         PROPVARIANT position{};
         position.vt = VT_I8;
         position.hVal.QuadPart = target;
@@ -286,12 +384,20 @@ HRESULT atTime(RuneMedia &m, LONGLONG target) {
         HRESULT hr = readNext(m, m.current);
         if (hr != S_OK) return hr;
     }
+    if (m.keyframeOnly) return S_OK;
     for (;;) {
         if (!m.next.sample && !m.reachedEOF) {
             HRESULT hr = readNext(m, m.next);
             if (FAILED(hr)) return hr;
         }
-        if (!m.next.sample || m.next.time > target) return S_OK;
+        if (!m.next.sample) return S_OK;
+        if (m.next.time > target) {
+            // Landing::keeps picks the earlier picture at a midpoint tie.
+            // Only an explicit live seek may advance past the playhead.
+            if (!exactLanding ||
+                m.current.time + m.info.frame_duration * ticksPerSecond * 0.5 >= target)
+                return S_OK;
+        }
         m.current = std::move(m.next);
     }
 }
@@ -376,7 +482,10 @@ HRESULT statusOf(RuneMedia &m, double *seconds, bool *ended) {
 } // namespace
 
 static RuneMedia *openMedia(const char *uri, int audio_only, int headless, const int64_t *adapter,
-                            RuneMediaInfo *info, RunePictureInfo *picture, char *error, size_t capacity) {
+                            RuneMediaInfo *info, RunePictureInfo *picture, char *error, size_t capacity,
+                            const char *extension = nullptr, const RuneMediaByteSource *stream = nullptr,
+                            bool probing = false) {
+    const auto before = logLevel() ? VideoClock::now() : VideoClock::time_point{};
     Apartment apartment;
     if (!uri || !info || !apartment.ready() || !api().available()) {
         failure(error, capacity, "initialization (Windows Media Feature Pack required)", E_NOINTERFACE);
@@ -384,12 +493,10 @@ static RuneMedia *openMedia(const char *uri, int audio_only, int headless, const
     }
     std::unique_ptr<RuneMedia> m(new(std::nothrow) RuneMedia);
     if (!m) { failure(error, capacity, "allocation", E_OUTOFMEMORY); return nullptr; }
-    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, uri, -1, nullptr, 0);
-    if (count <= 1) { failure(error, capacity, "URI conversion", E_INVALIDARG); return nullptr; }
-    m->uri.reset(new(std::nothrow) wchar_t[count]);
-    if (!m->uri) { failure(error, capacity, "URI allocation", E_OUTOFMEMORY); return nullptr; }
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, uri, -1, m->uri.get(), count);
-    HRESULT hr = CoIncrementMTAUsage(&m->mta);
+    HRESULT hr = m->target.init(uri, extension, stream);
+    if (FAILED(hr)) { failure(error, capacity, "source validation", hr); return nullptr; }
+    m->probing = probing;
+    hr = CoIncrementMTAUsage(&m->mta);
     if (SUCCEEDED(hr)) hr = api().startup(MF_VERSION, MFSTARTUP_FULL);
     if (SUCCEEDED(hr)) {
         m->started = true;
@@ -414,12 +521,33 @@ static RuneMedia *openMedia(const char *uri, int audio_only, int headless, const
     if (FAILED(hr)) {
         if (hr == MF_E_INVALIDSTREAMNUMBER && error && capacity)
             std::snprintf(error, capacity, "Media has no playable %s track", audio_only ? "audio" : "video");
-        else failure(error, capacity, "opening stream", hr);
+        else {
+            const char *reason = nullptr;
+            switch (static_cast<uint32_t>(hr)) {
+                case 0xc00d36c4: reason = "Media Foundation cannot read this format"; break;
+                case 0xc00d5212: case 0xc00d36b4: reason = "Media Foundation has no decoder for this track"; break;
+                case 0x80070002: case 0x80070003: case 0xc00d001a: reason = "the clip was not found"; break;
+                case 0x80070005: reason = "access to the clip was denied"; break;
+                case 0x80072ee7: case 0x80072efd: case 0x80072efe: case 0xc00d2ee7: case 0xc00d0035:
+                    reason = "the clip's server could not be reached"; break;
+                case 0xc00d36e5: reason = "the clip is incomplete or damaged"; break;
+            }
+            if (reason && error && capacity) std::snprintf(error, capacity, "%s", reason);
+            else failure(error, capacity, "opening stream", hr);
+        }
         return nullptr;
     }
+    if (logLevel()) videoLog(m->probing ? "probe" : m->ring.gpu ? "GPU open" : "CPU open", before);
     *info = m->info;
     if (picture) *picture = m->nv12 ? m->picture : RunePictureInfo{};
     return m.release();
+}
+
+RuneMedia *rune_mf_open(const char *uri, const char *extension, const RuneMediaByteSource *stream,
+                         int audio_only, int headless, int probe, const int64_t *adapter,
+                         RuneMediaInfo *info, RunePictureInfo *picture, char *error, size_t capacity) {
+    return openMedia(uri, audio_only, headless || probe, adapter, info, picture, error, capacity,
+                     extension, stream, probe != 0);
 }
 
 RuneMedia *rune_media_open(const char *uri, int audio_only, int headless,
@@ -445,23 +573,29 @@ void rune_media_close(RuneMedia *m) {
 }
 
 static HRESULT selectFrame(RuneMedia *m, double seconds) {
+    const auto before = logLevel() > 1 ? VideoClock::now() : VideoClock::time_point{};
     const bool poll = seconds < 0;
     bool ended = false;
     HRESULT hr = S_OK;
     if (SUCCEEDED(hr) && poll) hr = statusOf(*m, &seconds, &ended);
     if (SUCCEEDED(hr) && poll && m->playing) seconds += rune_media_present_lead() * m->rate;
-    if (!poll && m->headless && m->nv12) seconds += m->info.frame_duration * 0.5;
+    if (!poll && m->headless && !m->keyframeOnly) {
+        // The original Swift still reader chooses a nearest sample. Player
+        // and thumbnail requests explicitly select the PTS covering target.
+        seconds += m->nearestStill && m->nv12 ? m->info.frame_duration * 0.5 : 1e-6;
+    }
     if (SUCCEEDED(hr)) {
         if (!std::isfinite(seconds) || seconds > 9e11) hr = E_INVALIDARG;
         else {
             // At the exact end, a seek can land past the last sample.
             if (m->info.duration > 0 && seconds >= m->info.duration) {
-                const double halfFrame = m->info.frame_duration > 0 ? m->info.frame_duration * 0.5 : 0.001;
-                seconds = std::fmax(0.0, m->info.duration - halfFrame);
+                seconds = std::fmax(0.0, m->info.duration - 1e-7);
             }
-            hr = atTime(*m, static_cast<LONGLONG>(std::llround(seconds * ticksPerSecond)));
+            hr = atTime(*m, static_cast<LONGLONG>(std::llround(seconds * ticksPerSecond)),
+                        !poll && !m->headless);
         }
     }
+    if (logLevel() > 1) videoLog("picture pull", before, m->current.time / ticksPerSecond);
     return (hr == S_OK && poll && m->lastDelivered == m->current.time) ? S_FALSE : hr;
 }
 
@@ -497,6 +631,7 @@ int rune_media_picture(RuneMedia *m, double seconds, double retainingTime, RuneM
     }
     if (hr == S_FALSE) return 0;
     if (FAILED(hr)) { failure(error, capacity, "NV12 video picture", hr); return -1; }
+    if ((*picture)->dxgiSource) rune_mf_reader_hardware(&m->readerState);
     (*picture)->info = m->current.picture;
     m->lastDelivered = m->current.time;
     return 1;
@@ -515,6 +650,13 @@ int rune_media_frame(RuneMedia *m, double seconds, uint8_t *pixels, size_t lengt
     if (FAILED(hr)) { failure(error, capacity, "video decode", hr); return -1; }
     m->lastDelivered = m->current.time;
     return 1;
+}
+
+void rune_media_set_keyframe_only(RuneMedia *m, int keyframeOnly) {
+    if (m) {
+        m->nearestStill = false;
+        m->keyframeOnly = keyframeOnly != 0;
+    }
 }
 
 double rune_media_last_picture_time(const RuneMedia *m) {
@@ -540,7 +682,7 @@ int rune_media_transport(RuneMedia *m, int playing, double seek, double rate, do
     const bool needsAudio = !m->headless && m->info.has_audio && playing && !muted && volume > 0;
     bool newAudio = false;
     if (!m->audioOpened && needsAudio) {
-        HRESULT hr = m->audio.open(m->uri.get());
+        HRESULT hr = m->audio.open(m->target.url());
         if (FAILED(hr)) {
             if (!m->info.width) return failure(error, capacity, "audio output", hr);
             m->releaseAudio(hr);
@@ -568,6 +710,17 @@ int rune_media_transport(RuneMedia *m, int playing, double seek, double rate, do
     m->rate = rate;
     if (seek >= 0) m->lastDelivered = -1;
     return 1;
+}
+
+void rune_mf_clock_land(RuneMedia *m, double position) {
+    if (!m || !m->playing || m->audioOpened || !std::isfinite(position)) return;
+    m->anchor = std::max(position, 0.0);
+    m->anchorTick = RuneMedia::Clock::now();
+}
+
+void rune_mf_clock_nudge(RuneMedia *m, double correction) {
+    if (m && m->playing && !m->audioOpened && std::isfinite(correction) && std::abs(correction) <= 0.5)
+        m->anchor += correction;
 }
 
 int rune_media_status(RuneMedia *m, double *seconds, int *ended, char *error, size_t capacity) {

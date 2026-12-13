@@ -75,21 +75,9 @@ public enum HTMLColor: Sendable {
             }
         }
 
-        if let open = s.firstIndex(of: "(") {
-            guard s.hasSuffix(")") else { return nil }
-            let funcName = s[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
-            let innerStart = s.index(after: open)
-            let innerEnd = s.index(before: s.endIndex)
-            let inner = s[innerStart..<innerEnd].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !inner.isEmpty, !inner.contains("("), !inner.contains(")") else { return nil }
-            let lowerFunc = funcName.lowercased()
-            if lowerFunc == "rgb" || lowerFunc == "rgba" {
-                return parseRGBFn(inner)
-            }
-            if lowerFunc == "hsl" || lowerFunc == "hsla" {
-                return parseHSLFn(inner)
-            }
-            return nil
+        if s.contains("(") {
+            guard let color = parseFunctionalRGBA(s), color.alpha > 0 else { return nil }
+            return color.hex
         }
 
         return lookupNamedColor(s)
@@ -159,24 +147,28 @@ public enum HTMLColor: Sendable {
         }
     }
 
+    /// CSS accepts signed decimal and scientific notation. Swift Float also
+    /// accepts hexadecimal mantissas, so reject those before conversion.
+    private static func decimal(_ token: Substring) -> Float? {
+        guard !token.utf8.contains(120), !token.utf8.contains(88),
+              let value = Float(token), value.isFinite else { return nil }
+        return value
+    }
+
+    private static func parseNumber(_ token: String) -> (Float, Bool)? {
+        let percent = token.hasSuffix("%")
+        guard let value = decimal(percent ? token.dropLast() : token[...]) else { return nil }
+        return (value, percent)
+    }
+
     private static func parseAlpha(_ tok: String) -> Float? {
-        if tok.hasSuffix("%") {
-            guard let n = Float(tok.dropLast()), n.isFinite else { return nil }
-            return min(max(n / 100.0, 0.0), 1.0)
-        } else {
-            guard let n = Float(tok), n.isFinite else { return nil }
-            return min(max(n, 0.0), 1.0)
-        }
+        guard let (value, pct) = parseNumber(tok) else { return nil }
+        return min(max(pct ? value / 100 : value, 0), 1)
     }
 
     private static func parseRGBChannel(_ tok: String) -> UInt8? {
-        if tok.hasSuffix("%") {
-            guard let n = Float(tok.dropLast()), n.isFinite else { return nil }
-            return UInt8(min(max(n * 2.55, 0.0), 255.0).rounded())
-        } else {
-            guard let n = Float(tok), n.isFinite else { return nil }
-            return UInt8(min(max(n, 0.0), 255.0).rounded())
-        }
+        guard let (value, pct) = parseNumber(tok) else { return nil }
+        return UInt8(min(max(pct ? value * 2.55 : value, 0), 255).rounded())
     }
 
     private static func formatHex(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> String {
@@ -190,11 +182,26 @@ public enum HTMLColor: Sendable {
         return out
     }
 
-    private static func parseRGBFn(_ inner: String) -> String? {
-        guard let ((rs, gs, bs), alpha) = splitColorArgs(inner) else { return nil }
-        if let a = alpha {
-            guard let parsed = parseAlpha(a), parsed > 0.0 else { return nil }
+    /// CSS text editing stores an opaque color, while an SVG paint also needs the parsed alpha.
+    internal static func parseFunctionalRGBA(_ value: String) -> (hex: String, alpha: Float)? {
+        guard let open = value.firstIndex(of: "("), value.hasSuffix(")") else { return nil }
+        let name = value[..<open].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inner = value[value.index(after: open)..<value.index(before: value.endIndex)]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inner.contains("("), !inner.contains(")"),
+              let ((a, b, c), rawAlpha) = splitColorArgs(inner),
+              let alpha = parseAlpha(rawAlpha ?? "1") else { return nil }
+        let hex: String?
+        switch name {
+        case "rgb", "rgba": hex = parseRGBFn(a, b, c)
+        case "hsl", "hsla": hex = parseHSLFn(a, b, c)
+        default: return nil
         }
+        guard let hex else { return nil }
+        return (hex, alpha)
+    }
+
+    private static func parseRGBFn(_ rs: String, _ gs: String, _ bs: String) -> String? {
         guard let r = parseRGBChannel(rs),
               let g = parseRGBChannel(gs),
               let b = parseRGBChannel(bs) else { return nil }
@@ -205,19 +212,19 @@ public enum HTMLColor: Sendable {
         let lower = tok.lowercased()
         let deg: Float
         if lower.hasSuffix("deg") {
-            guard let v = Float(lower.dropLast(3)) else { return nil }
+            guard let v = decimal(lower.dropLast(3)) else { return nil }
             deg = v
         } else if lower.hasSuffix("grad") {
-            guard let v = Float(lower.dropLast(4)) else { return nil }
+            guard let v = decimal(lower.dropLast(4)) else { return nil }
             deg = v * 0.9
         } else if lower.hasSuffix("rad") {
-            guard let v = Float(lower.dropLast(3)) else { return nil }
-            deg = v * (180.0 / Float.pi)
+            guard let v = decimal(lower.dropLast(3)) else { return nil }
+            deg = v * Float(180.0 / Double.pi)
         } else if lower.hasSuffix("turn") {
-            guard let v = Float(lower.dropLast(4)) else { return nil }
+            guard let v = decimal(lower.dropLast(4)) else { return nil }
             deg = v * 360.0
         } else {
-            guard let v = Float(lower) else { return nil }
+            guard let v = decimal(lower[...]) else { return nil }
             deg = v
         }
         guard deg.isFinite else { return nil }
@@ -226,21 +233,17 @@ public enum HTMLColor: Sendable {
     }
 
     private static func parsePercentUnit(_ tok: String) -> Float? {
-        guard tok.hasSuffix("%"), let n = Float(tok.dropLast()), n.isFinite else { return nil }
-        return min(max(n / 100.0, 0.0), 1.0)
+        tok.hasSuffix("%") ? parseAlpha(tok) : nil
     }
 
-    private static func parseHSLFn(_ inner: String) -> String? {
-        guard let ((hs, ss, ls), alpha) = splitColorArgs(inner) else { return nil }
-        if let a = alpha {
-            guard let parsed = parseAlpha(a), parsed > 0.0 else { return nil }
-        }
+    private static func parseHSLFn(_ hs: String, _ ss: String, _ ls: String) -> String? {
         guard let h = parseHueDeg(hs),
               let s = parsePercentUnit(ss),
               let l = parsePercentUnit(ls) else { return nil }
+        let h30 = h / 30.0
+        let a = s * min(l, 1.0 - l)
         func channel(_ n: Float) -> UInt8 {
-            let k = (n + h / 30.0).truncatingRemainder(dividingBy: 12.0)
-            let a = s * min(l, 1.0 - l)
+            let k = (n + h30).truncatingRemainder(dividingBy: 12.0)
             let clamped = min(max(min(k - 3.0, 9.0 - k), -1.0), 1.0)
             let c = l - a * clamped
             return UInt8(min(max(c * 255.0, 0.0), 255.0).rounded())

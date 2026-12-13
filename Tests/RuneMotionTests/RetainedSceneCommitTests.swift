@@ -427,3 +427,45 @@ struct RetainedSceneCommitTests {
         #expect(scene.frame(at: 1).byId == second.byId)
     }
 }
+
+extension RetainedSceneCommitTests {
+    @Test func warmedCommitBuffersSurviveReorderingCopiesAndCompaction() {
+        var scene = Scene()
+        let root = NodeSpec(id: NodeId(1), rect: .fromXYWH(0, 0, 100, 100))
+        let children = (2...480).map { id in
+            NodeSpec(id: NodeId(UInt64(id)), parent: root.id, rect: .fromXYWH(0, Float(id), 12, 1))
+        }
+        let tree = [root] + children
+        scene.commit(tree, at: 0)
+        _ = scene.frame(at: 0)
+        let reserved = scene.commitBuffers.estimatedBytes
+        #expect(reserved > 0)
+        func identity(_ scene: borrowing Scene) -> [UInt] {
+            func pointer<T>(_ a: borrowing [T]) -> UInt {
+                a.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+            }
+            return [pointer(scene.commitBuffers.ancestors), pointer(scene.commitBuffers.children),
+                    pointer(scene.commitBuffers.committed), pointer(scene.commitBuffers.previous)]
+        }
+        let original = identity(scene)
+        for tick in 1...4 {
+            scene.commit(tree, at: Double(tick), retainingUnchanged: true)
+            #expect(identity(scene) == original)
+            #expect(scene.commitBuffers.estimatedBytes == reserved)
+        }
+        var copy = scene
+        let reversed = [root] + Array(children.reversed())
+        copy.commit(reversed, at: 5, retainingUnchanged: true)
+        #expect(copy.frame(at: 5).nodes.map(\.id) == reversed.map(\.id))
+        #expect(scene.frame(at: 5).nodes.map(\.id) == tree.map(\.id))
+        scene.commit([root], at: 6, initialCut: true)
+        _ = scene.frame(at: 6)
+        let peak = scene.estimatedBytes
+        scene.shrinkToLive()
+        #expect(scene.estimatedBytes < peak)
+        #expect(scene.commitBuffers.estimatedBytes < reserved)
+        scene.commit(tree, at: 7)
+        #expect(scene.frame(at: 7).nodes.map(\.id) == tree.map(\.id))
+        #expect(copy.frame(at: 7).nodes.map(\.id) == reversed.map(\.id))
+    }
+}

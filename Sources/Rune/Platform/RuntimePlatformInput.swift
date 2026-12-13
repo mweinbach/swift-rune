@@ -6,6 +6,33 @@ import RuneMotion
 // (`runtime/input/popup.rs`), async file dialogs (`runtime/input/file_dialog.rs`),
 // and outbound drag-out arming (`runtime/input/pointer.rs`).
 
+/// A host can report the outcome of an older drag after the next one has started,
+/// even when both use the same source path. Keep a distinct owner per request.
+final class DragOutSession<State> {
+    let path: String
+    let key: String?
+    let activation: PressActivation?
+    var onStart: ((inout State, inout Tx) -> Void)?
+    let onEnd: ((inout State, DragOutcome, inout Tx) -> Void)?
+    var request: DragOutStart?
+    var pendingTextMove: TransferredTextMove?
+    var startPending = true
+    var cancelled = false
+    var allowNextFrame: Bool
+
+    init(_ request: DragOutStart, activation: PressActivation?, allowNextFrame: Bool,
+         onStart: ((inout State, inout Tx) -> Void)?,
+         onEnd: ((inout State, DragOutcome, inout Tx) -> Void)?) {
+        self.path = request.path
+        self.key = request.key
+        self.request = request
+        self.activation = activation
+        self.allowNextFrame = allowNextFrame
+        self.onStart = onStart
+        self.onEnd = onEnd
+    }
+}
+
 extension Runtime {
 
     // MARK: - State Mutation Bridge
@@ -15,12 +42,15 @@ extension Runtime {
     /// `Queued::input` is true (`ActionQueue::push`, action.rs:87-90), so its change commits for
     /// `INPUT` (frame.rs: `why |= if input { INPUT } else { DIRTY }`).
     internal func withErasedState(_ body: (inout Any, inout Tx) -> Void, at now: Double, why: UInt16 = CommitWhy.input) {
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
         if playgroundWithErasedState(body, at: now, why: why) {
             return
         }
-        var tx = Tx()
+        var tx = makeTx(at: now)
         var boxed: Any = state
-        body(&boxed, &tx)
+        withPanicScope { body(&boxed, &tx) }
+        if absorbPanic(&tx, phase: .handler, at: now) { return }
         if let updated = boxed as? State {
             state = updated
         }
@@ -37,12 +67,12 @@ extension Runtime {
 
         // 0. If no commit is pending, replay any hidden drop steps on the current tree
         if !needsCommit {
+            flushPendingKitWindowFocus(at: now)
             flushHiddenDropSteps(at: now)
         }
-        // 0b. Cancel any untaken drag-out starts on the next frame (`pointer_drag.rs:308`).
-        flushUntakenDragOuts(at: now)
-        // 0c. Drain any host-completed outbound OS drag outcomes queued via DragEndSink.
-        flushQueuedDragEnds(at: now)
+        flushDragOuts(at: now)
+        flushUserPresenceAnswers(at: now)
+        flushShareAnswers(at: now)
 
         // 1. Deliver queued file dialog results on frame (`file_dialog.rs`)
         if !pendingFileDialogAnswers.isEmpty {
@@ -56,32 +86,13 @@ extension Runtime {
         }
 
         // 2. Coalesce `onDropMove` to at most once per frame (`drop.rs` / `drop_tests.rs`)
-        if let movePt = pendingDropMovePoint {
-            pendingDropMovePoint = nil
-            if let hoverPath = dropHoverPath,
-               dropHoverAccepted,
-               let files = draggedFiles,
-               !filesHeld,
-               let hit = dropTarget(byPath: hoverPath),
-               let onMove = hit.spec.onDropMove,
-               movePt != lastEmittedDropMovePoint {
-                lastEmittedDropMovePoint = movePt
-                var tx = Tx()
-                tx.dropPoint = makeDropPoint(windowPos: movePt, rect: hit.rect)
-                tx.dragIdValue = fileDragTxId
-                onMove(&state, files, &tx)
-                applyTx(tx, at: now)
-                if !tx.liveOnlyRequested {
-                    dirtyCommit(at: now, why: CommitWhy.input)
-                }
-            }
-        }
+        flushDropMove(at: now)
     }
 
     internal func reconcileDropHoverAfterCommit(at now: Double) {
         guard let path = dropHoverPath else { return }
         if !dropTargetStillActive(path: path) {
-            endDropHover(at: now, why: CommitWhy.dirty)
+            endFileDropHover(at: now, why: CommitWhy.dirty)
         }
     }
 
@@ -103,287 +114,183 @@ extension Runtime {
         dropHoverPath != nil && !dropHoverAccepted
     }
 
-    private func makeDropPoint(windowPos: Vec2, rect: MotionRect) -> PointerPress {
-        PointerPress(
-            window: windowPos,
-            local: Vec2(windowPos.x - rect.left, windowPos.y - rect.top),
-            elementSize: Vec2(rect.width, rect.height),
-            button: .primary,
-            mods: .none,
-            clicks: 0
-        )
-    }
-
-    /// `why`: a file step's hover end is its input's (`Action::Files`, `INPUT`); one that ends
-    /// after the commit unmounted its target is the state's (`DIRTY`).
-    private func endDropHover(at now: Double, why: UInt16 = CommitWhy.input) {
-        guard dropHoverPath != nil else { return }
-        let endFn = activeDropHoverEnd
-        dropHoverPath = nil
-        dropHoverKey = nil
-        dropHoverAccepted = false
-        activeDropHoverEnd = nil
+    /// Coalesce duplicate destination moves. A synchronous drop flushes the outstanding move
+    /// before ending hover, so handlers always see the final position ahead of the payload.
+    internal func flushDropMove(at now: Double) {
+        guard let point = pendingDropMovePoint else { return }
         pendingDropMovePoint = nil
-        lastEmittedDropMovePoint = nil
-        guard let endFn else { return }
-        var tx = Tx()
-        endFn(&state, &tx)
-        applyTx(tx, at: now, why: why)
-        if !tx.liveOnlyRequested {
-            dirtyCommit(at: now, why: why)
-        }
+        guard let path = dropHoverPath, dropHoverAccepted, !filesHeld,
+              let id = fileDragId, let payload = fileDragSession.payload,
+              let hit = dropTarget(byPath: path), let onMove = hit.spec.onDropMove else { return }
+        lastEmittedDropMovePoint = point
+        let meta = fileDragSession.meta
+        let paths = payload.txPaths
+        var tx = makeTx(at: now, sourcePath: path)
+        tx.setFileDragContext(
+            id: id, point: fileDropPoint(windowPos: point, rect: hit.rect), paths: paths,
+            mods: meta.mods, allowed: meta.allowed, operation: sync2921.activeDropOperation
+        )
+        invokeInputHandler(&tx) { state, tx in onMove(&state, paths, &tx) }
+        recordDropOverrides(tx, meta: meta)
+        applyTx(tx, at: now)
+        if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
     }
 
     internal func flushHiddenDropSteps(at now: Double) {
-        flushPendingKitWindowFocus(at: now)
         guard !pendingHiddenDrops.isEmpty else { return }
+        let frameTime = currentTime
+        defer { currentTime = frameTime }
         let steps = pendingHiddenDrops
         pendingHiddenDrops.removeAll()
-        for step in steps {
+        for (step, modifiers) in steps {
+            let live = inputMachines.queuedModifiers
+            inputMachines.queuedModifiers = modifiers
+            defer { inputMachines.queuedModifiers = live }
             switch step {
-            case .drag(let urls, let pt, let t):
-                performDragFiles(urls, at: pt, at: t)
-            case .dragTo(let pt, let t):
-                _ = performDragFilesTo(pt, at: t)
+            case .hover(let payload, let point, let meta, let t):
+                performDragPayload(payload, at: point, meta: meta, at: t)
+            case .dragTo(let point, let meta, let t):
+                if let payload = fileDragSession.payload {
+                    performDragPayload(payload, at: point, meta: meta ?? fileDragSession.meta, at: t)
+                }
             case .leave(let t):
                 performDragFilesLeave(at: t)
-            case .drop(let urls, let pt, let t):
-                _ = performDropFiles(urls, at: pt, at: t)
+            case .drop(let content, let point, let meta, let t):
+                performDropPayload(content, at: point, meta: meta, at: t)
             }
         }
     }
 
     /// Updates active drop hover/move state for `urls` dragged at `point` in window coordinates.
     public func dragFiles(_ urls: [URL], at point: Vec2?, at now: Double = 0.0) {
-        if !liveVisible || holdsFileStep(aims: true) {
-            pendingHiddenDrops.append(.drag(urls: urls, point: point, at: now))
-            return
-        }
-        performDragFiles(urls, at: point, at: now)
+        dragPayload(.paths(urls), at: point, meta: .copyDefault, at: now)
     }
 
-    private func performDragFiles(_ urls: [URL], at point: Vec2?, at now: Double) {
-        currentTime = now
-        let oldPath = dropHoverPath
-        let oldAccepted = dropHoverAccepted
-        draggedFiles = urls
-        draggedFilesPoint = point
-        guard !filesHeld else { return }
-        guard let pt = point, let hit = dropTargetHitTest(at: pt, for: urls) else {
-            endDropHover(at: now)
-            if dropHoverPath != oldPath || dropHoverAccepted != oldAccepted {
-                pendingDropHoverChanged = true
-            }
-            return
-        }
-
-        let (accepted, _) = hit.spec.split(urls)
-        let acceptsSome = !accepted.isEmpty
-
-        if hit.path != dropHoverPath || acceptsSome != dropHoverAccepted {
-            endDropHover(at: now)
-            dropHoverPath = hit.path
-            dropHoverKey = hit.key
-            dropHoverAccepted = acceptsSome
-            let spec = hit.spec
-            if acceptsSome {
-                activeDropHoverEnd = spec.onDropHover.map { cb in
-                    { state, tx in cb(&state, false, &tx) }
-                }
-                if let cb = spec.onDropHover {
-                    var tx = Tx()
-                    tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
-                    tx.dragIdValue = fileDragTxId
-                    cb(&state, true, &tx)
-                    applyTx(tx, at: now)
-                    if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-                }
-            } else {
-                activeDropHoverEnd = spec.onDropRejectedHover.map { cb in
-                    { state, tx in cb(&state, false, &tx) }
-                }
-                if let cb = spec.onDropRejectedHover {
-                    var tx = Tx()
-                    tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
-                    tx.dragIdValue = fileDragTxId
-                    cb(&state, true, &tx)
-                    applyTx(tx, at: now)
-                    if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-                }
-            }
-            if acceptsSome && spec.onDropMove != nil {
-                pendingDropMovePoint = pt
-            }
-        } else if acceptsSome && hit.spec.onDropMove != nil && pt != lastEmittedDropMovePoint {
-            pendingDropMovePoint = pt
-        }
-        if dropHoverPath != oldPath || dropHoverAccepted != oldAccepted {
-            pendingDropHoverChanged = true
-        }
-    }
-
-    /// Updates cursor position while dragging files previously supplied to `dragFiles`.
-    /// Returns `true` only when hover state changed or a new per-frame `onDropMove` wake is needed.
     @discardableResult
-    public func dragFilesTo(_ point: Vec2, at now: Double = 0.0) -> Bool {
+    internal func dragPayload(_ payload: FileDragPayload, at point: Vec2?, meta: FileDragMeta, at now: Double) -> Bool {
+        if payload.isEmpty {
+            let wasActive = fileDragId != nil || fileStepsHeld
+            dragFilesLeave(at: now)
+            return wasActive
+        }
         if !liveVisible || holdsFileStep(aims: true) {
-            pendingHiddenDrops.append(.dragTo(point: point, at: now))
+            pendingHiddenDrops.append((.hover(payload, point: point, meta: meta, at: now), inputMachines.queuedModifiers))
             return true
         }
-        return performDragFilesTo(point, at: now)
+        noteUnstampedInput()
+        return performDragPayload(payload, at: point, meta: meta, at: now)
     }
 
-    private func performDragFilesTo(_ point: Vec2, at now: Double) -> Bool {
-        let oldPath = dropHoverPath
-        let oldAccepted = dropHoverAccepted
-        let hadMove = pendingDropMovePoint != nil
-        draggedFilesPoint = point
-        guard let urls = draggedFiles else { return false }
-        performDragFiles(urls, at: point, at: now)
-        let hoverChanged = (dropHoverPath != oldPath) || (dropHoverAccepted != oldAccepted)
-        let scheduledMove = !hadMove && pendingDropMovePoint != nil
-        return hoverChanged || scheduledMove
+    /// Move the active drag (file, handle, text, or dual) without changing its representation.
+    @discardableResult
+    public func dragFilesTo(_ point: Vec2, at now: Double = 0.0) -> Bool {
+        dragPayloadTo(point, meta: nil, at: now)
     }
 
-    /// Clears active file drag hover state when the drag exits the window or is cancelled.
+    /// A host can lose the projected location without ending the drag. Passing
+    /// nil clears the current hover and preserves the payload and session ID.
+    @discardableResult
+    public func dragFilesTo(_ point: Vec2?, at now: Double = 0.0) -> Bool {
+        dragPayloadTo(point, meta: nil, at: now)
+    }
+
+    internal func dragPayloadTo(_ point: Vec2?, meta: FileDragMeta?, at now: Double) -> Bool {
+        if !liveVisible || holdsFileStep(aims: true) {
+            // Waiting for a commit does not start a drag. Resolve the metadata
+            // here so a second deferred move only consults the last queued step.
+            guard let previous = pendingOrActiveDragMeta else { return false }
+            pendingHiddenDrops.append((.dragTo(point: point, meta: meta ?? previous, at: now), inputMachines.queuedModifiers))
+            return true
+        }
+        guard let payload = fileDragSession.payload else { return false }
+        let queued = performDragPayload(payload, at: point, meta: meta ?? fileDragSession.meta, at: now)
+        if queued { noteUnstampedInput() }
+        return queued
+    }
+
+    /// Clears active drag hover state when a drag exits the window or is cancelled.
     public func dragFilesLeave(at now: Double = 0.0) {
         if !liveVisible || holdsFileStep(aims: false) {
-            pendingHiddenDrops.append(.leave(at: now))
+            pendingHiddenDrops.append((.leave(at: now), inputMachines.queuedModifiers))
             return
         }
+        if fileDragId != nil { noteUnstampedInput() }
         performDragFilesLeave(at: now)
     }
 
     private func performDragFilesLeave(at now: Double) {
         currentTime = now
-        draggedFiles = nil
-        draggedFilesPoint = nil
-        pendingDropMovePoint = nil
-        lastEmittedDropMovePoint = nil
-        pendingDropHoverChanged = false
-        endDropHover(at: now)
+        endFileDragSession()
+        endFileDropHover(at: now)
+        endDropHoverWithin(at: now)
+        notifyFileDragLeave(at: now)
     }
 
     /// Pauses live drop hover while another window covers this view (`platform/macos/drop.rs`).
     public func holdFiles(at now: Double = 0.0) {
         guard !filesHeld else { return }
         filesHeld = true
-        endDropHover(at: now)
+        setExternalTextCaret(nil)
+        endFileDropHover(at: now)
+        endDropHoverWithin(at: now)
     }
 
-    /// Resumes drop hover if files are still being dragged across the view.
+    /// Resumes hover if a drag is still over this view.
     public func releaseFiles(at now: Double = 0.0) {
         guard filesHeld else { return }
         filesHeld = false
-        if let urls = draggedFiles {
-            dragFiles(urls, at: draggedFilesPoint, at: now)
+        if let payload = fileDragSession.payload {
+            dragPayload(payload, at: draggedFilesPoint, meta: fileDragSession.meta, at: now)
         }
     }
 
-    /// Drops `urls` at `point` (or last known drag point), routing to the innermost drop zone
-    /// and falling back to `onAppFileDrop` if no drop zone handled accepted files.
+    /// Routes a path-backed drop to the innermost destination. Unhandled files fall back
+    /// to the Swift app's window-wide file handler.
     @discardableResult
     public func dropFiles(_ urls: [URL], at point: Vec2? = nil, at now: Double = 0.0) -> Bool {
+        dropPayload(.paths(urls), at: point, meta: .copyDefault, at: now)
+    }
+
+    @discardableResult
+    internal func dropPayload(_ content: ExternalDropContent, at point: Vec2?, meta: FileDragMeta, at now: Double) -> Bool {
+        fileDragSession.lastDropClaimed = false
         if !liveVisible || holdsFileStep(aims: true) {
-            pendingHiddenDrops.append(.drop(urls: urls, point: point, at: now))
+            pendingHiddenDrops.append((.drop(content, point: point, meta: meta, at: now), inputMachines.queuedModifiers))
             return false
         }
-        return performDropFiles(urls, at: point, at: now)
+        return performDropPayload(content, at: point, meta: meta, at: now)
     }
 
-    private func performDropFiles(_ urls: [URL], at point: Vec2?, at now: Double) -> Bool {
-        let inputMark = beginInputDispatch(at: now, routed: true)
-        defer { endInputDispatch(inputMark) }
-        currentTime = now
-        let targetPt = point ?? draggedFilesPoint
-        if let movePt = pendingDropMovePoint,
-           let hoverPath = dropHoverPath,
-           dropHoverAccepted,
-           let files = draggedFiles,
-           !filesHeld,
-           let hit = dropTarget(byPath: hoverPath),
-           let onMove = hit.spec.onDropMove,
-           movePt != lastEmittedDropMovePoint {
-            lastEmittedDropMovePoint = movePt
-            var tx = Tx()
-            tx.dropPoint = makeDropPoint(windowPos: movePt, rect: hit.rect)
-            tx.dragIdValue = fileDragTxId
-            onMove(&state, files, &tx)
-            applyTx(tx, at: now)
-            if !tx.liveOnlyRequested {
-                dirtyCommit(at: now, why: CommitWhy.input)
-            }
-        }
-        draggedFiles = nil
-        draggedFilesPoint = nil
-        pendingDropMovePoint = nil
-        lastEmittedDropMovePoint = nil
-        pendingDropHoverChanged = false
-        endDropHover(at: now)
-
-        var handledByElement = false
-        let dropDragId = fileDragIdForDrop()
-        let resolvedHit: (path: String, key: String?, rect: MotionRect, spec: DropSpec<State>)? =
-            targetPt.flatMap { dropTargetHitTest(at: $0, for: urls) } ?? (targetPt == nil ? rootDropTarget(for: urls) : nil)
-        if let hit = resolvedHit {
-            let (accepted, rejected) = hit.spec.split(urls)
-            if !accepted.isEmpty, let onFiles = hit.spec.onDropFiles {
-                var tx = Tx()
-                tx.dragIdValue = dropDragId
-                if let pt = targetPt {
-                    tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
-                }
-                onFiles(&state, accepted, &tx)
-                applyTx(tx, at: now)
-                if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-                handledByElement = true
-            }
-            if !rejected.isEmpty, let onRejected = hit.spec.onDropRejected {
-                var tx = Tx()
-                tx.dragIdValue = dropDragId
-                if let pt = targetPt {
-                    tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
-                }
-                onRejected(&state, rejected, &tx)
-                applyTx(tx, at: now)
-                if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-            }
-        }
-
-        if !handledByElement, let appDrop = onAppFileDrop, !urls.isEmpty {
-            var tx = Tx()
-            if let pt = targetPt {
-                tx.dropPoint = PointerPress(window: pt, local: pt, elementSize: viewport)
-            }
-            appDrop(&state, urls, &tx)
-            applyTx(tx, at: now)
-            if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-            handledByElement = true
-        }
-        return handledByElement
-    }
-
-    /// Returns whether `point` accepts any dragged `urls` (for `NSDraggingDestination` cursor feedback).
+    /// Whether the destination accepts any of `urls` (for NSDraggingDestination cursor feedback).
     public func acceptsDrop(_ urls: [URL], at point: Vec2) -> Bool {
         if let hit = dropTargetHitTest(at: point, for: urls) {
-            return !hit.spec.split(urls).accepted.isEmpty
+            guard !hit.spec.split(urls).accepted.isEmpty else { return false }
+            let info = DropInfo(paths: urls, point: fileDropPointerEvent(windowPos: point, rect: hit.rect),
+                                mods: fileDragSession.meta.mods, allowed: fileDragSession.meta.allowed, dragId: fileDragId)
+            guard let feedback = hit.spec.dropFeedback else { return true }
+            return !withTurnRead { feedback($0, info) }.constrained(to: info.allowed).acceptedOperations.isEmpty
         }
         return onAppFileDrop != nil || onFileDrop != nil
     }
 
-    internal func routeFileDropPhase(_ phase: FileDropPhase, at now: Double) -> Bool {
+    internal func routeFileDropPhase(_ phase: FileDropPhase, meta: FileDragMeta, text: String?, at now: Double) -> Bool {
         switch phase {
         case .entered(let files, let pt):
-            dragFiles(files.map(\.url), at: pt, at: now)
-            return !files.isEmpty && (dropHoverAccepted || onAppFileDrop != nil)
+            let paths = files.map(\.url)
+            dragPayload(text == nil ? .paths(paths) : .pathsAndText(paths), at: pt, meta: meta, at: now)
+            return !files.isEmpty && (sync2921.activeDropOperation != nil || onAppFileDrop != nil)
         case .hovered(let pt):
-            dragFilesTo(pt, at: now)
-            return !(draggedFiles?.isEmpty ?? true) && (dropHoverAccepted || onAppFileDrop != nil)
+            _ = dragPayloadTo(pt, meta: meta, at: now)
+            return !(draggedFiles?.isEmpty ?? true) && (sync2921.activeDropOperation != nil || onAppFileDrop != nil)
         case .exited:
             dragFilesLeave(at: now)
             return false
         case .dropped(let files, let pt):
-            return dropFiles(files.map(\.url), at: pt, at: now)
+            let paths = files.map(\.url)
+            let content: ExternalDropContent
+            if let text, !text.isEmpty { content = .pathsAndText(paths, text) }
+            else { content = .paths(paths) }
+            return dropPayload(content, at: pt, meta: meta, at: now)
         }
     }
 
@@ -402,10 +309,23 @@ extension Runtime {
     }
 
     public var popupWaitsForLayout: Bool {
-        !popupQueue.isEmpty && popupNeedsLayout
+        guard !popupQueue.isShowing, let request = popupQueue.front else { return false }
+        switch request.anchor {
+        case .point:
+            // A local point can be used immediately. In-canvas child
+            // windows first need the parent's committed translation.
+            return canvasParentOwned && popupNeedsLayout
+        case .key:
+            return popupNeedsLayout || needsCommit || pendingResizeRelayout
+        }
     }
 
-    internal func enqueuePopupRequest(_ req: ErasedPopupRequest) {
+    internal func enqueuePopupRequest(_ req: ErasedPopupRequest, needsLayout: Bool = true) {
+        if OffscreenScope.dialogsSuppressed {
+            offscreenRequests.popups.append(req)
+            return
+        }
+        if needsLayout { popupNeedsLayout = true }
         switch popupQueue {
         case .closed:
             popupQueue = .queued([req])
@@ -423,7 +343,15 @@ extension Runtime {
     /// Returns `.failure` when the front request failed validation or its anchor key is missing
     /// (after answering its callback with `nil`), mirroring `open_popup_headless` / host loop.
     public func takePopup() -> Result<PopupShow, PopupMenuError>? {
-        guard !popupWaitsForLayout else { return nil }
+        takePopupForPresentation(fallback: false)
+    }
+
+    func takePopupForPresentation(fallback: Bool) -> Result<PopupShow, PopupMenuError>? {
+        // Host loops consult popupWaitsForLayout before a pending view
+        // change. Direct and headless callers may consume a committed
+        // anchor even while hover cleanup has requested another paint.
+        guard !OffscreenScope.dialogsSuppressed else { return nil }
+        if (popupNeedsLayout || pendingResizeRelayout) && popupWaitsForLayout { return nil }
         guard case .queued(var list) = popupQueue, !list.isEmpty else {
             return nil
         }
@@ -453,7 +381,7 @@ extension Runtime {
 
         let rest = Array(list.dropFirst())
         popupQueue = .showing(head: head, rest: rest)
-        releasePointerForPopup(at: currentTime)
+        if !fallback { releasePointerForPopup(at: currentTime) }
         return .success(PopupShow(menu: head.menu, anchor: showAnchor.scaled(by: zoom())))
     }
 
@@ -492,8 +420,18 @@ extension Runtime {
             popupQueue = rest.isEmpty ? .closed : .queued(rest)
         }
 
-        if popped.isFieldMenu, let fmId = popped.fieldMenuId {
-            applyFieldMenuPick(menuId: fmId, pickedId: pickedId, at: currentTime)
+        clearPopupFallback()
+        if popped.isFieldMenu {
+            if let pickedId {
+                // Field handlers edit the current lens directly. Reapplying a
+                // stale erased copy here would undo a cut, paste or callback.
+                enterWindowTurn()
+                defer { leaveWindowTurn() }
+                var tx = makeTx(at: currentTime, sourcePath: popped.fieldPath)
+                var value: Any = state
+                popped.onPick(&value, pickedId, &tx)
+                applyTx(tx, at: currentTime, why: CommitWhy.input)
+            }
             return
         }
 
@@ -504,6 +442,10 @@ extension Runtime {
 
     /// Dismisses open & queued popup menus with `nil` up to 64 iterations when a window goes away.
     public func cancelPopups() {
+        clearPopupFallback()
+        if !offscreenRequests.popups.isEmpty {
+            refuseOffscreenRequests(includeWaitingFileDialog: false)
+        }
         for _ in 0..<64 {
             if (try? resolvePopup(nil)) == nil {
                 return
@@ -537,9 +479,8 @@ extension Runtime {
     }
 
     internal func requestFileDialog(_ req: ErasedFileDialogRequest, at now: Double) {
-        if nativeOverlay {
-            pendingFileDialogAnswers.append((req.onAnswer, .failure(FileDialogError("overlays cannot open file dialogs"))))
-            waker.wake()
+        if OffscreenScope.dialogsSuppressed {
+            offscreenRequests.files.append(req.onAnswer)
             return
         }
         if runtimeFileDialogState.isOpen {
@@ -549,7 +490,9 @@ extension Runtime {
         }
         let id = nextFileDialogId
         nextFileDialogId += 1
-        let pending = FileDialogPending(id: id, kind: req.kind, options: req.options)
+        let pending = FileDialogPending(
+            id: id, kind: req.kind, options: req.options, handles: req.handles, photos: req.photos
+        )
         runtimeFileDialogState = .requested(ErasedFileDialogPendingEntry(pending: pending, onAnswer: req.onAnswer))
         waker.wake()
         _ = now
@@ -557,7 +500,8 @@ extension Runtime {
 
     /// Takes a newly requested file dialog for the native host to present (transitions `.requested` -> `.showing`).
     public func takeFileDialog() -> FileDialogPending? {
-        guard case .requested(let entry) = runtimeFileDialogState else {
+        guard !OffscreenScope.dialogsSuppressed,
+              case .requested(let entry) = runtimeFileDialogState, entry.pending.photos == nil else {
             return nil
         }
         runtimeFileDialogState = .showing(entry)
@@ -566,6 +510,10 @@ extension Runtime {
 
     /// Answers a taken (or requested) file dialog by ID; stale IDs are ignored.
     public func answerFileDialog(_ id: UInt64, _ result: FileDialogResult) {
+        finishFileDialog(id, result.map { .urls($0.map { [$0] }) })
+    }
+
+    internal func finishFileDialog(_ id: UInt64, _ result: RuntimeFileDialogResult) {
         guard let entry = runtimeFileDialogState.entry, entry.pending.id == id else {
             return
         }
@@ -584,13 +532,30 @@ extension Runtime {
 
     /// Cancels any open file dialog on window hide/close, bounded to 64 chained re-requests.
     public func cancelFileDialogs(at now: Double = 0.0) {
+        endFileDialogs(error: nil, at: now)
+    }
+
+    /// Distinguish host refusal from a user cancelling a working picker.
+    internal func refuseFileDialog(_ reason: String, at now: Double) {
+        endFileDialogs(error: FileDialogError(reason), at: now)
+    }
+
+    private func endFileDialogs(error: FileDialogError?, at now: Double) {
+        let single: FileDialogResult = error.map { .failure($0) } ?? .success(nil)
+        let multiple: FileDialogFilesResult = error.map { .failure($0) } ?? .success(nil)
         for _ in 0..<64 {
             if let entry = runtimeFileDialogState.entry {
-                answerFileDialog(entry.pending.id, .success(nil))
+                if error != nil && entry.pending.photos != nil {
+                    finishFileDialog(entry.pending.id, .success(.unsupported))
+                } else {
+                    answerFileDialog(entry.pending.id, single)
+                }
             }
-            guard !pendingFileDialogAnswers.isEmpty else { return }
+            let openFiles = sync2921.inFlightOpenFiles.keys.sorted()
+            guard !pendingFileDialogAnswers.isEmpty || !openFiles.isEmpty else { return }
             let batch = pendingFileDialogAnswers
             pendingFileDialogAnswers.removeAll()
+            for id in openFiles { resolveOpenFiles(id, result: multiple, at: now) }
             for (onAnswer, res) in batch {
                 withErasedState({ anyState, tx in
                     onAnswer(&anyState, res, &tx)
@@ -599,30 +564,52 @@ extension Runtime {
         }
         runtimeFileDialogState = .closed
         pendingFileDialogAnswers.removeAll()
+        sync2921.queuedOpenFiles.removeAll()
+        sync2921.inFlightOpenFiles.removeAll()
     }
 
     internal func fileDialogJSONObject() -> [String: Any]? {
-        runtimeFileDialogState.entry?.pending.toJSONObject()
+        if let pending = runtimeFileDialogState.entry?.pending { return pending.toJSONObject() }
+        // Taking a legacy multi-file request drains the queue, but the
+        // chooser remains inspectable until the host delivers its answer.
+        guard let id = sync2921.queuedOpenFiles.first?.id ?? sync2921.inFlightOpenFiles.keys.min(),
+              var options = sync2921.inFlightOpenFiles[id]?.options else { return nil }
+        options.allowsMultipleSelection = true
+        return FileDialogPending(id: id, kind: .open, options: options).toJSONObject()
     }
 
     // MARK: - Outbound Drag-Out (`runtime/input/pointer.rs`)
 
-    public var isDraggingOut: Bool {
-        activeDragOut != nil || !inputMachines.activeDragOuts.isEmpty
+    public var isDraggingOut: Bool { activeDragOut != nil }
+
+    /// Take the request during the move that produced it. The host can capture the
+    /// picture in window points before `onDragStart` changes the view on the next
+    /// frame. Report the result through `dragEndSink()` or `queueDragEnd(path:_:)`.
+    public func takeDragOut() -> DragOutStart? {
+        takeDragOut(synchronous: false)
     }
 
-    /// A drag-out the pointer move just delivered asked for, its rects and press in window
-    /// points (the view's times its zoom). The shell must start the OS session before
-    /// returning from that move event (`Runtime::take_drag_out`).
+    /// Swift hosts that expect to observe `onDragStart` immediately can still take
+    /// and start the session in one call.
     public func takeDragOutStart() -> DragOutStart? {
-        if let idx = inputMachines.untakenDragOuts.firstIndex(where: { !$0.cancelledByHost }) {
-            let entry = inputMachines.untakenDragOuts.remove(at: idx)
-            inputMachines.activeDragOuts.append((id: entry.id, path: entry.path, key: entry.key, onEnd: entry.onEnd))
-            pendingDragOutStart = nil
-            return entry.start.zoomed(zoom())
+        takeDragOut(synchronous: true)
+    }
+
+    private func takeDragOut(synchronous: Bool) -> DragOutStart? {
+        guard let session = dragOutSessions.first(where: { $0.request != nil && !$0.cancelled }) else {
+            // A bare Tx.dragOut has no element callbacks.
+            defer { pendingDragOutStart = nil }
+            return pendingDragOutStart?.zoomed(zoom())
         }
-        defer { pendingDragOutStart = nil }
-        return pendingDragOutStart?.zoomed(zoom())
+        let request = session.request?.zoomed(zoom())
+        session.request = nil
+        if synchronous {
+            flushQueuedDragEnds(at: currentTime)
+            startDragOuts(through: session, at: currentTime)
+        } else if session.startPending {
+            waker.wake()
+        }
+        return request
     }
 
     internal func checkArmedDragOutMove(to pos: Vec2, at now: Double) -> Bool {
@@ -631,7 +618,7 @@ extension Runtime {
             return false
         }
         armedDragOut = nil
-        return startDragOut(path: armed.path, at: armed.startWindow, fallbackBounds: armed.bounds, fallbackKey: armed.key, now: now)
+        return startDragOut(path: armed.path, at: armed.startWindow, fallbackBounds: armed.bounds, fallbackKey: armed.key, now: now, deferred: true)
     }
 
     /// Starts a drag-out from the element at `path`; `pos` is where the pointer went down
@@ -642,147 +629,150 @@ extension Runtime {
         at pos: Vec2,
         fallbackBounds: MotionRect? = nil,
         fallbackKey: String? = nil,
-        now: Double
+        now: Double,
+        deferred: Bool = false
     ) -> Bool {
         guard let nodeInfo = dragSourceNode(byPath: path) else { return false }
-        let item = nodeInfo.dragOut?(state) ?? nodeInfo.attachedItem
+        let item = withTurnRead { nodeInfo.dragOut?($0) } ?? nodeInfo.attachedItem
         guard let item, !item.isEmpty else { return false }
 
         let bounds = nodeInfo.rect ?? fallbackBounds ?? .zero
         let key = nodeInfo.key ?? fallbackKey
-        let erasedEnd: ((inout Any, DragOutcome, inout Tx) -> Void)? = nodeInfo.onEnd.map { fn in
-            { anyState, outcome, tx in
-                guard var typed = anyState as? State else { return }
-                fn(&typed, outcome, &tx)
-                anyState = typed
-            }
-        }
         let rect = Self.dragOutVisibleRect(bounds: bounds, clip: dragOutParentClip(path: path))
         let start = DragOutStart(item: item, rect: rect, bounds: bounds, press: pos, key: key)
-        let id = inputMachines.nextDragOutId
-        inputMachines.nextDragOutId &+= 1
-        activeDragOut = (path: path, key: key, onEnd: nodeInfo.onEnd)
-        pendingDragOutStart = start
-        inputMachines.untakenDragOuts.append((id: id, path: path, key: key, start: start, cancelledByHost: false, sawFrame: false, onEnd: erasedEnd))
-        fileDropState.recordOutboundDrag(item)
-        releasePointerForDragOut(at: now)
-        logInputEvent("drag-out \(path)")
-        if let onStart = nodeInfo.onStart {
-            var tx = Tx()
-            onStart(&state, &tx)
-            applyTx(tx, at: now)
-            if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
+        return beginDragOut(start, path: path, now: now, onStart: nodeInfo.onStart, onEnd: nodeInfo.onEnd, deferred: deferred)
+    }
+
+    /// Shared host request queue for ordinary drag-outs and typed payload handoffs.
+    @discardableResult
+    internal func beginDragOut(
+        _ start: DragOutStart, path: String, now: Double,
+        onStart: ((inout State, inout Tx) -> Void)?,
+        onEnd: ((inout State, DragOutcome, inout Tx) -> Void)?,
+        deferred: Bool = false
+    ) -> Bool {
+        if deferred {
+            // A second pointer handoff supersedes any request no host claimed.
+            // Its cancellation must remain between the two start callbacks.
+            cancelUntakenDragOuts()
+        } else {
+            // Explicit Swift and in-app handoffs can start outside the move event.
+            flushQueuedDragEnds(at: now)
         }
+        var request = start
+        request.path = path
+        let session = DragOutSession(
+            request, activation: pressActivations.held(.primary), allowNextFrame: !deferred || takesDragOutAfterFrame,
+            onStart: onStart, onEnd: onEnd
+        )
+        inputMachines.nextDragOutId &+= 1
+        dragOutSessions.append(session)
+        activeDragOut = (path: path, key: start.key, onEnd: onEnd)
+        fileDropState.recordOutboundDrag(request.item)
+        logInputEvent("drag-out \(path)")
+        releasePointerForDragOut(at: now)
+        if !deferred { startDragOuts(through: session, at: now) }
         return true
     }
 
-    internal func flushUntakenDragOuts(at now: Double) {
-        guard !inputMachines.untakenDragOuts.isEmpty else { return }
-        var flushed: [(id: UInt64, path: String, key: String?, start: DragOutStart, cancelledByHost: Bool, sawFrame: Bool, onEnd: ((inout Any, DragOutcome, inout Tx) -> Void)?)] = []
-        var kept: [(id: UInt64, path: String, key: String?, start: DragOutStart, cancelledByHost: Bool, sawFrame: Bool, onEnd: ((inout Any, DragOutcome, inout Tx) -> Void)?)] = []
-        for var entry in inputMachines.untakenDragOuts {
-            if entry.cancelledByHost || entry.sawFrame {
-                flushed.append(entry)
-            } else {
-                entry.sawFrame = true
-                kept.append(entry)
-            }
-        }
-        inputMachines.untakenDragOuts = kept
-        if kept.isEmpty {
-            pendingDragOutStart = nil
-        }
-        for entry in flushed {
-            if activeDragOut?.path == entry.path, inputMachines.activeDragOuts.isEmpty {
-                activeDragOut = nil
-            }
-            emitDragOutEnd(path: entry.path, fallbackOnEnd: entry.onEnd, outcome: .cancelled, at: now)
+    func cancelUntakenDragOuts() {
+        for session in dragOutSessions where session.request != nil {
+            session.cancelled = true
+            session.request = nil
         }
     }
 
-    internal func flushQueuedDragEnds(at now: Double) {
-        let pending = inputMachines.dragEndSink.drain()
-        guard !pending.isEmpty else { return }
-        for item in pending {
-            if let targetPath = item.path,
-               let idx = inputMachines.activeDragOuts.firstIndex(where: { $0.path == targetPath })
-            {
-                let entry = inputMachines.activeDragOuts.remove(at: idx)
-                if inputMachines.activeDragOuts.isEmpty && inputMachines.untakenDragOuts.isEmpty {
-                    activeDragOut = nil
-                } else if let last = inputMachines.activeDragOuts.last {
-                    activeDragOut = (path: last.path, key: last.key, onEnd: dragOutEndHandler(byPath: last.path))
-                } else {
-                    activeDragOut = nil
+    private func flushDragOuts(at now: Double) {
+        // Pair host outcomes with their oldest open sessions. Deliver each end
+        // after its own start and before the next queued start (order_drag_ends).
+        flushQueuedDragEnds(at: now)
+        for session in dragOutSessions {
+            if session.request != nil {
+                if session.allowNextFrame {
+                    session.allowNextFrame = false
+                    continue
                 }
-                emitDragOutEnd(path: entry.path, fallbackOnEnd: entry.onEnd, outcome: item.outcome, at: now)
-            } else {
-                finishDragOut(item.outcome, at: now)
+                session.cancelled = true
             }
+            emitDragOutStart(session, at: now)
+            if session.cancelled { endDragOut(session, outcome: .cancelled, at: now) }
         }
     }
 
-    /// Completes an active outbound drag session and guarantees 1:1 `onDragOutEnd` pairing.
+    private func flushQueuedDragEnds(at now: Double) {
+        guard !inputMachines.dragEndSink.isEmpty else { return }
+        for item in inputMachines.dragEndSink.drain() {
+            consumeDragOutEnd(path: item.path, outcome: item.outcome, at: now)
+        }
+    }
+
+    /// Complete the oldest open session, including an immediate rejection
+    /// by a host before it has taken the request.
     public func finishDragOut(_ outcome: DragOutcome, at now: Double = 0.0) {
-        currentTime = now
-        if !inputMachines.activeDragOuts.isEmpty {
-            let entry = inputMachines.activeDragOuts.removeFirst()
-            if inputMachines.activeDragOuts.isEmpty && inputMachines.untakenDragOuts.isEmpty {
-                activeDragOut = nil
-            } else if let last = inputMachines.activeDragOuts.last {
-                activeDragOut = (path: last.path, key: last.key, onEnd: dragOutEndHandler(byPath: last.path))
-            } else {
-                activeDragOut = nil
-            }
-            emitDragOutEnd(path: entry.path, fallbackOnEnd: entry.onEnd, outcome: outcome, at: now)
-            return
-        }
-        guard let active = activeDragOut else { return }
-        activeDragOut = nil
-        let handler = dragOutEndHandler(byPath: active.path) ?? active.onEnd
-        guard let handler else { return }
-        logInputEvent("drag-end \(outcome) \(active.path)")
-        var tx = Tx()
-        handler(&state, outcome, &tx)
-        applyTx(tx, at: now)
-        if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
+        consumeDragOutEnd(path: nil, outcome: outcome, at: now)
     }
 
-    /// Finishes an outbound drag session matching `path` (supports stale session completion).
+    /// A stale named completion must not finish a different active session.
     public func finishDragOut(path: String, outcome: DragOutcome, at now: Double = 0.0) {
-        currentTime = now
-        if let idx = inputMachines.activeDragOuts.firstIndex(where: { $0.path == path }) {
-            let entry = inputMachines.activeDragOuts.remove(at: idx)
-            if inputMachines.activeDragOuts.isEmpty && inputMachines.untakenDragOuts.isEmpty {
-                activeDragOut = nil
-            } else if let last = inputMachines.activeDragOuts.last {
-                activeDragOut = (path: last.path, key: last.key, onEnd: dragOutEndHandler(byPath: last.path))
-            } else {
-                activeDragOut = nil
-            }
-            emitDragOutEnd(path: entry.path, fallbackOnEnd: entry.onEnd, outcome: outcome, at: now)
-            return
-        }
-        finishDragOut(outcome, at: now)
+        consumeDragOutEnd(path: path, outcome: outcome, at: now)
     }
 
-    private func emitDragOutEnd(
-        path: String,
-        fallbackOnEnd: ((inout Any, DragOutcome, inout Tx) -> Void)?,
-        outcome: DragOutcome,
-        at now: Double
-    ) {
-        logInputEvent("drag-end \(outcome) \(path)")
-        if let liveHandler = dragOutEndHandler(byPath: path) {
-            var tx = Tx()
-            liveHandler(&state, outcome, &tx)
-            applyTx(tx, at: now)
-            if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
-        } else if let fallbackOnEnd {
-            withErasedState({ anyState, tx in
-                fallbackOnEnd(&anyState, outcome, &tx)
-            }, at: now)
+    private func consumeDragOutEnd(path: String?, outcome: DragOutcome, at now: Double) {
+        func matches(_ session: DragOutSession<State>) -> Bool {
+            !session.cancelled && (path == nil || session.path == path)
         }
+        guard let session = dragOutSessions.first(where: { $0.request == nil && matches($0) })
+                ?? dragOutSessions.first(where: matches) else { return }
+        currentTime = now
+        startDragOuts(through: session, at: now)
+        endDragOut(session, outcome: outcome, at: now)
+    }
+
+    private func startDragOuts(through target: DragOutSession<State>, at now: Double) {
+        for session in dragOutSessions {
+            emitDragOutStart(session, at: now)
+            if session === target { return }
+            if session.cancelled { endDragOut(session, outcome: .cancelled, at: now) }
+        }
+    }
+
+    private func emitDragOutStart(_ session: DragOutSession<State>, at now: Double) {
+        guard session.startPending else { return }
+        session.startPending = false
+        let handler = dragSourceNode(byPath: session.path)?.onStart ?? session.onStart
+        session.onStart = nil
+        guard let handler else { return }
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
+        var tx = makeTx(at: now, sourcePath: session.path)
+        tx.pressActivationValue = session.activation
+        let traceTiming = beginInteraction("on_drag_start", 2, session.path)
+        defer { endInteraction(traceTiming) }
+        invokeInputHandler(&tx, handler)
+        applyTx(tx, at: now, liveOnlyLabel: "onDragStart")
+    }
+
+    private func endDragOut(_ session: DragOutSession<State>, outcome: DragOutcome, at now: Double) {
+        // Retire before calling out so a callback can start another session.
+        guard let index = dragOutSessions.firstIndex(where: { $0 === session }) else { return }
+        dragOutSessions.remove(at: index)
+        activeDragOut = dragOutSessions.last(where: { !$0.cancelled }).map { ($0.path, $0.key, $0.onEnd) }
+        let path = session.path
+        let name = String(describing: outcome)
+        logInputEvent("drag-end \(name.prefix(1).uppercased())\(name.dropFirst()) \(path)")
+        if let pending = session.pendingTextMove, outcome == .moved {
+            enterWindowTurn()
+            finishTransferredText(pending, path: path, at: now)
+            leaveWindowTurn()
+        }
+        guard let handler = dragOutEndHandler(byPath: path) ?? session.onEnd else { return }
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
+        var tx = makeTx(at: now, sourcePath: path)
+        let traceTiming = beginInteraction("on_drag_end", 2, path)
+        defer { endInteraction(traceTiming) }
+        invokeInputHandler(&tx) { state, tx in handler(&state, outcome, &tx) }
+        applyTx(tx, at: now, liveOnlyLabel: "onDragOutEnd")
     }
 
     // MARK: - Private Helpers

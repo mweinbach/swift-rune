@@ -28,11 +28,17 @@ extension RuntimeVirtualListState {
     /// sticky header `header`: the bottom of the last row before the next header, or the bottom
     /// of the whole list for the final section. `nil` when `header` is not a registered header
     /// (`VirtualList::section_end`).
-    func sectionEnd(_ header: Int, prefix: [Float]) -> Float? {
+    func sectionEnd(_ header: Int, prefix: some VirtualPrefix) -> Float? {
+        sectionEndWide(header, prefix: prefix).map(Float.init)
+    }
+
+    func sectionEndWide(_ header: Int, prefix: some VirtualPrefix) -> Double? {
         guard let hs = stickyHeaders, header < lastKeys.count, let pos = Self.binarySearch(hs, header) else { return nil }
         let next = pos + 1 < hs.count ? hs[pos + 1] : nil
-        let endRow = next.flatMap { $0 < lastKeys.count ? $0 : nil } ?? lastKeys.count
-        return rowEnd(endRow, prefix: prefix)
+        let nextFull = axis.gridRows.nextFullRow(after: header)
+        let endRow = min(next ?? lastKeys.count, nextFull ?? lastKeys.count, lastKeys.count)
+        if let tree = prefix.indexTree { return tree.rowEnd(endRow) }
+        return Double(rowEnd(endRow, prefix: prefix))
     }
 
     /// The single sticky header strictly above `mounted.lowerBound` that must stay mounted out of
@@ -44,6 +50,7 @@ extension RuntimeVirtualListState {
         guard idx > 0 else { return nil }
         let h = hs[idx - 1]
         if h >= lastKeys.count || (idx < hs.count && hs[idx] == mounted.lowerBound) { return nil }
+        if let next = axis.gridRows.nextFullRow(after: h), next <= mounted.lowerBound { return nil }
         return h
     }
 
@@ -85,8 +92,11 @@ extension Runtime {
               let key = node.el.storageKeyId, let row = list.rowPlaces.index(of: key) else { return nil }
         let est = parent.el.effectiveVirtualEstimate
         let (prefix, _) = list.computeOffsets(estimated: est)
-        guard row < prefix.count, let end = list.sectionEnd(row, prefix: prefix) else { return nil }
-        return (origin + prefix[row], origin + end)
+        guard row < prefix.count, let end = list.sectionEndWide(row, prefix: prefix) else { return nil }
+        // A rebased list omits its leading spacer. Compute the local section
+        // bounds before narrowing so adjacent headers still meet at high offsets.
+        return (Float(Double(origin) + (prefix.wide(row) - list.layoutOrigin)),
+                Float(Double(origin) + (end - list.layoutOrigin)))
     }
 }
 
@@ -98,7 +108,7 @@ extension Runtime.CachedVirtualRow {
         Runtime.CachedVirtualRow(
             el: el, memoizedRootOwner: nil, layoutProjection: nil, memoIds: memoIds,
             containsVirtual: containsVirtual, reusableForRelayout: reusableForRelayout,
-            reads: reads, trackedReads: trackedReads, envHash: envHash
+            reads: reads, trackedReads: trackedReads, envHash: envHash, providedIDs: providedIDs
         )
     }
 }

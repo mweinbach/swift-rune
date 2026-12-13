@@ -52,7 +52,7 @@ public enum CpuBootBlend {
 
     @inline(__always)
     public static func quantize(_ x: Float) -> UInt8 {
-        let clamped = min(max(x, 0.0), 255.0)
+        let clamped = min(max(0.0, x), 255.0)
         return UInt8(((clamped + magic) - magic))
     }
 
@@ -111,6 +111,16 @@ public enum CpuBootBlend {
     public static func fillRow(_ pixels: UnsafeMutablePointer<UInt8>, offset: Int, count: Int, bgra: (UInt8, UInt8, UInt8, UInt8)) {
         var i = 0
         var p = offset
+        if count >= 4 {
+            let pixel = SIMD4<UInt8>(bgra.0, bgra.1, bgra.2, bgra.3)
+            let pair = SIMD8(lowHalf: pixel, highHalf: pixel)
+            let four = SIMD16(lowHalf: pair, highHalf: pair)
+            while i + 4 <= count {
+                UnsafeMutableRawPointer(pixels + p).storeBytes(of: four, as: SIMD16<UInt8>.self)
+                i += 4
+                p += 16
+            }
+        }
         while i < count {
             pixels[p + 0] = bgra.0
             pixels[p + 1] = bgra.1
@@ -134,7 +144,11 @@ public enum CpuBootBlend {
         let s2 = src.c255.z
         let s3 = src.c255.w
         var i = 0
-        var p = offset
+        if count >= 4 {
+            i = count & ~3
+            CpuBootBlendLanes.overSolid(pixels + offset, count: i, src: src)
+        }
+        var p = offset + i * 4
         while i < count {
             pixels[p + 0] = quantize(s0 + Float(pixels[p + 0]) * inv)
             pixels[p + 1] = quantize(s1 + Float(pixels[p + 1]) * inv)
@@ -154,7 +168,11 @@ public enum CpuBootBlend {
         opacity: Float
     ) {
         var i = 0
-        var p = offset
+        if count >= 4 {
+            i = count & ~3
+            CpuBootBlendLanes.overLayer(dst + offset, src: src, count: i, opacity: opacity)
+        }
+        var p = offset + i * 4
         while i < count {
             let c = src[i] * opacity
             if c.w > 0 || c.x > 0 || c.y > 0 || c.z > 0 {
@@ -260,6 +278,36 @@ public enum CpuBootBlend {
             }
             p += 4
             i += 1
+        }
+    }
+}
+
+extension CpuBootBlend {
+    /// Blends a premultiplied BGRA8 span from an upright CPU layer.
+    @inline(__always)
+    static func overBGRA8(_ dst: UnsafeMutablePointer<UInt8>, src: UnsafePointer<UInt8>,
+                          count: Int, opacity: Float, opaque: Bool) {
+        if opacity == 1, opaque {
+            dst.update(from: src, count: count * 4)
+            return
+        }
+        let factor = opacity / 255
+        let firstTail = count & ~3
+        if firstTail > 0 { CpuBootBlendLanes.overBytes(dst, src: src, count: firstTail, opacity: opacity) }
+        for pixel in firstTail..<count {
+            let i = pixel * 4
+            if src[i] | src[i + 1] | src[i + 2] | src[i + 3] == 0 { continue }
+            if opacity == 1 {
+                if src[i + 3] == 255 {
+                    (dst + i).update(from: src + i, count: 4)
+                } else {
+                    let keep = 1 - Float(src[i + 3]) / 255
+                    for j in i..<(i + 4) { dst[j] = quantize(Float(src[j]) + Float(dst[j]) * keep) }
+                }
+            } else {
+                let rgba = SIMD4(Float(src[i + 2]), Float(src[i + 1]), Float(src[i]), Float(src[i + 3]))
+                overRGBA(dst, at: i, c: rgba * factor)
+            }
         }
     }
 }

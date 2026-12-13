@@ -95,14 +95,14 @@ func groupBorder(_ paint: MermaidTheme) -> Color {
 
 enum CanvasOp: Equatable {
     case fill(points: [Vec2], color: Color)
-    case stroke(points: [Vec2], closed: Bool, width: Float, roundCap: Bool, color: Color)
+    case stroke(points: [Vec2], closed: Bool, width: Float, cap: LineCap, color: Color)
 
     func mapped(by map: (Vec2) -> Vec2) -> CanvasOp {
         switch self {
         case let .fill(points, color):
             return .fill(points: points.map(map), color: color)
-        case let .stroke(points, closed, width, roundCap, color):
-            return .stroke(points: points.map(map), closed: closed, width: width, roundCap: roundCap, color: color)
+        case let .stroke(points, closed, width, cap, color):
+            return .stroke(points: points.map(map), closed: closed, width: width, cap: cap, color: color)
         }
     }
 
@@ -117,15 +117,18 @@ enum CanvasOp: Equatable {
                 path.close()
             }
             return .fill(path, color: color)
-        case let .stroke(points, closed, width, roundCap, color):
+        case let .stroke(points, closed, width, cap, color):
             let pts = override ?? points
+            if cap == .square {
+                return Shape().strokeWith(pts, closed: closed, width: width, cap: cap, color: color)
+            }
             var path = VectorPath()
             if let first = pts.first {
                 path.moveTo(first.x, first.y)
                 for p in pts.dropFirst() { path.lineTo(p.x, p.y) }
                 if closed { path.close() }
             }
-            return .stroke(path, color: color, width: width, roundCap: roundCap)
+            return .stroke(path, color: color, width: width, roundCap: cap == .round)
         }
     }
 }
@@ -162,7 +165,15 @@ struct CanvasLabel {
 }
 
 struct Canvas {
+    static func room(for paint: MermaidTheme) -> Float {
+        paint.maxWidth - 2.0 * CanvasConstants.cardPad - 2.0
+    }
+
+    #if !os(WASI) || !RUNE_BROWSER_ASSETS
     var ops: [CanvasOp] = []
+    /// Optional local paths for the matching fill operations. Sampled points
+    /// remain available to SVG export, hover tests and ink flattening.
+    var opPaths: [Int: CanvasPath] = [:]
     var labels: [CanvasLabel] = []
     var regions: [[Vec2]] = []
     var traces: [HoverTrace] = []
@@ -171,28 +182,27 @@ struct Canvas {
     var names: PartNames = PartNames()
     var turned: Bool = false
 
-    static func room(for paint: MermaidTheme) -> Float {
-        paint.maxWidth - 2.0 * CanvasConstants.cardPad - 2.0
-    }
-
     static func fitScale(width: Float, paint: MermaidTheme) -> Float {
         let r = room(for: paint)
         if width <= r { return 1.0 }
         return max(r / width, min(max(paint.minScale, 0.0), 1.0))
     }
 
-    mutating func fill(_ points: [Vec2], color: Color) {
+    mutating func fill(_ points: [Vec2], color: Color, path: CanvasPath? = nil) {
         guard points.count >= 3 else { return }
+        if let path { opPaths[ops.count] = path }
         ops.append(.fill(points: points, color: color))
     }
 
     mutating func stroke(_ points: [Vec2], closed: Bool, width: Float, color: Color, roundCap: Bool = true) {
         guard points.count >= 2 else { return }
-        ops.append(.stroke(points: points, closed: closed, width: width, roundCap: roundCap, color: color))
+        ops.append(.stroke(points: points, closed: closed, width: width, cap: roundCap ? .round : .butt, color: color))
     }
 
-    mutating func shape(_ points: [Vec2], fill fillColor: Color, border: Color, width: Float) {
-        fill(points, color: fillColor)
+    mutating func shape(
+        _ points: [Vec2], fill fillColor: Color, border: Color, width: Float, path: CanvasPath? = nil
+    ) {
+        fill(points, color: fillColor, path: path)
         stroke(points, closed: true, width: width, color: border)
     }
 
@@ -223,7 +233,7 @@ struct Canvas {
                 left -= step
                 if left <= 1e-3 {
                     if drawing && dash.count >= 2 {
-                        ops.append(.stroke(points: dash, closed: false, width: width, roundCap: false, color: color))
+                        ops.append(.stroke(points: dash, closed: false, width: width, cap: .butt, color: color))
                     }
                     dash.removeAll(keepingCapacity: true)
                     drawing.toggle()
@@ -232,7 +242,7 @@ struct Canvas {
             }
         }
         if dash.count >= 2 {
-            ops.append(.stroke(points: dash, closed: false, width: width, roundCap: false, color: color))
+            ops.append(.stroke(points: dash, closed: false, width: width, cap: .butt, color: color))
         }
     }
 
@@ -255,6 +265,7 @@ struct Canvas {
             marks.append(PartMark(opIndex: m.opIndex + base, labelIndex: m.labelIndex + shift, part: m.part))
         }
         ops.append(contentsOf: other.ops)
+        for (i, path) in other.opPaths { opPaths[i + base] = path }
         labels.append(contentsOf: other.labels)
         for t in other.traces {
             traces.append(HoverTrace(
@@ -361,7 +372,9 @@ struct Canvas {
         let map: (Vec2) -> Vec2 = { p in
             Vec2(p.x - b.0 + pad, p.y - b.1 + pad)
         }
-        let (pieces, labelKeys) = PartSplitter.split(canvas: copy, map: map)
+        let (pieces, labelKeys) = PartSplitter.split(
+            canvas: copy, analytic: paint.analyticFills ? paint.pathBudget : nil, map: map
+        )
         let hovers = copy.hovers(map: map)
         let mappedLabels = copy.labels.map {
             CanvasLabel(text: $0.text, code: $0.code, at: map($0.at), size: $0.size, font: $0.font, color: $0.color, wrap: $0.wrap, align: $0.align)
@@ -384,6 +397,7 @@ struct Canvas {
             opsOffset: Vec2(pad - b.0, pad - b.1)
         )
     }
+    #endif
 }
 
 /// Text highlights for a drawn label, by its element key (upstream `canvas::Marks`).
@@ -397,6 +411,7 @@ func mermaidMarked<State>(_ el: El<State>, _ key: String, _ marks: MermaidMarks?
 
 struct MermaidScene: @unchecked Sendable {
     var title: String?
+    var titleSize: Vec2? = nil
     var size: Vec2
     let full: Vec2
     let scale: Float
@@ -413,6 +428,7 @@ struct MermaidScene: @unchecked Sendable {
         var copy = self
         if let t = title, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             copy.title = t
+            copy.titleSize = nil
         }
         return copy
     }
@@ -444,7 +460,7 @@ struct MermaidScene: @unchecked Sendable {
         var out = col() as El<State>
         out = out.itemsCenter()
         if let titleEl: El<State> = makeTitleEl(paint: paint, streaming: false, marks: marks), let t = title {
-            let m = measureText(t, font: titleFont(paint)).size
+            let m = titleSize ?? measureText(t, font: titleFont(paint)).size
             sz = Vec2(max(sz.x, m.x + 2.0), sz.y + m.y + CanvasConstants.titleGap)
             out = out.gap(CanvasConstants.titleGap).child(titleEl)
         }
@@ -481,8 +497,7 @@ struct MermaidScene: @unchecked Sendable {
         for (l, lk) in zip(labels, labelKeys) {
             let (enter, delay) = lk.kind?.labelEnter ?? (.opacity, 0.0)
             var t = mermaidMarked(makeLabel(l, color: l.color), lk.key, marks)
-                .absolute(x: 0, y: 0)
-                .offset((l.at.x - 1.0) * scale, l.at.y * scale)
+                .diagramPosition((l.at.x - 1.0) * scale, l.at.y * scale, streaming: streaming)
                 .origin(0.0, 0.0)
                 .scale(scale)
                 .key(lk.key)
@@ -499,8 +514,7 @@ struct MermaidScene: @unchecked Sendable {
         for s in hovers {
             let r = s.rect
             var glow = (Rune.el() as El<State>)
-                .absolute(x: 0, y: 0)
-                .offset(-r.0 * scale, -r.1 * scale)
+                .absolute(x: -r.0 * scale, y: -r.1 * scale)
                 .size(full.x, full.y)
                 .origin(0.0, 0.0)
                 .scale(scale)
@@ -514,8 +528,7 @@ struct MermaidScene: @unchecked Sendable {
                 // A hover copy carries the same marks as the label underneath it.
                 glowChildren.append(
                     mermaidMarked(makeLabel(l, color: lit), labelKeys[i].key, marks)
-                        .absolute(x: 0, y: 0)
-                        .offset(l.at.x - 1.0, l.at.y)
+                        .absolute(x: l.at.x - 1.0, y: l.at.y)
                         .key("t\(i)")
                         .transition(.none)
                 )
@@ -525,8 +538,7 @@ struct MermaidScene: @unchecked Sendable {
             }
             var spot = (Rune.el() as El<State>)
                 .key(s.key)
-                .absolute(x: 0, y: 0)
-                .offset(r.0 * scale, r.1 * scale)
+                .diagramPosition(r.0 * scale, r.1 * scale, streaming: streaming)
                 .size(r.2 * scale, r.3 * scale)
                 .hoverGroup()
                 .transition(exit)
@@ -558,9 +570,11 @@ extension Vec2 {
     static func * (lhs: Float, rhs: Vec2) -> Vec2 { Vec2(lhs * rhs.x, lhs * rhs.y) }
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 enum CanvasMath {
     static func dist(_ a: Vec2, _ b: Vec2) -> Float {
-        hypotf(b.x - a.x, b.y - a.y)
+        let dx = b.x - a.x, dy = b.y - a.y
+        return (dx * dx + dy * dy).squareRoot()
     }
 
     static func lerp(_ a: Vec2, _ b: Vec2, _ t: Float) -> Vec2 {
@@ -679,3 +693,4 @@ enum CanvasMath {
         return out
     }
 }
+#endif

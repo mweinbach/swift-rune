@@ -35,10 +35,17 @@ float ggx(float nh, float a) {
     return a2 / (RL_PI * d * d);
 }
 
-vec3 shoulder(vec3 x) {
-    float k = 0.8;
+const uint F_ENCODE_SRGB = 4u;
+const uint F_RESOLVE_LINEAR = 32u;
+const uint F_ALPHA_PREMUL = 64u;
+const float SHOULDER_KNEE = 0.8;
+
+vec3 shoulder(vec3 x, float headroom) {
+    float h = max(headroom, 1.0);
+    float k = SHOULDER_KNEE * h;
+    float r = max(h - k, 1e-6);
     vec3 over = max(x - vec3(k), vec3(0.0));
-    return min(x, vec3(k)) + (1.0 - k) * (vec3(1.0) - exp(-over / (1.0 - k)));
+    return min(x, vec3(k)) + r * (vec3(1.0) - exp(-over / r));
 }
 
 vec3 to_srgb(vec3 c) {
@@ -160,10 +167,14 @@ void main() {
         airc = airc + flv * F.gi.y;
     }
 
+    bool preserveAlpha = (F.counts.w & F_ALPHA_PREMUL) != 0u;
+    float baseAlpha = preserveAlpha ? clamp(base.a, 0.0, 1.0) : 1.0;
+    float textAlpha = preserveAlpha ? clamp(text.a, 0.0, 1.0) : text.a;
+    vec3 surfaceSpecular = spec * baseAlpha;
     vec3 lightf = irr + diffuse + gi_irr;
-    vec3 col = base.rgb * irr + (base.rgb + vec3(F.ext.x)) * (diffuse + gi_irr) + spec;
+    vec3 col = base.rgb * irr + (base.rgb + vec3(F.ext.x * baseAlpha)) * (diffuse + gi_irr) + surfaceSpecular;
     if (emissive) {
-        col = base.rgb * max(lightf, vec3(1.0)) + spec * 0.25;
+        col = base.rgb * max(lightf, vec3(1.0)) + surfaceSpecular * 0.25;
     }
     if (unlit) {
         col = base.rgb;
@@ -171,14 +182,20 @@ void main() {
     }
 
     vec3 tf = unlit ? vec3(1.0) : mix(vec3(1.0), clamp(lightf, vec3(F.text.x), vec3(F.text.y)), F.text.z);
-    col = col * (1.0 - text.a) + text.rgb * tf + spec * text.a * F.text.w;
-    col = col + airc * (1.0 - 0.6 * text.a);
+    col = col * (1.0 - textAlpha) + text.rgb * tf + spec * textAlpha * F.text.w;
+    col = col + airc * (1.0 - 0.6 * textAlpha);
 
-    vec3 o = shoulder(col * F.ambient.w);
-    if ((F.counts.w & 4u) != 0u) {
-        o = to_srgb(o);
-        float dn = ign(px + vec2(F.misc.z * 5.588238, 0.0)) + ign(px.yx + vec2(17.0, F.misc.z)) - 1.0;
-        o = o + vec3(dn / 255.0);
+    vec3 o = col * F.ambient.w;
+    if ((F.counts.w & F_RESOLVE_LINEAR) == 0u) {
+        o = shoulder(o, F.ext.z);
     }
-    result = vec4(o, 1.0);
+    float alpha = preserveAlpha ? baseAlpha + textAlpha * (1.0 - baseAlpha) : 1.0;
+    if ((F.counts.w & F_ENCODE_SRGB) != 0u) {
+        o = to_srgb(o);
+        if (!preserveAlpha || alpha > 0.0) {
+            float dn = ign(px + vec2(F.misc.z * 5.588238, 0.0)) + ign(px.yx + vec2(17.0, F.misc.z)) - 1.0;
+            o = o + vec3(dn / 255.0);
+        }
+    }
+    result = vec4(o, alpha);
 }

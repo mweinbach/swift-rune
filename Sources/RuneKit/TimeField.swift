@@ -1,8 +1,7 @@
 import Foundation
 import Rune
 
-// Segmented local time input (`TimeField`) (`crates/rune-kit/src/controls/time_field/mod.rs`,
-// upstream 0e48b55fc + 0f417b4a3).
+// Segmented local time input (`TimeField`) (`crates/rune-kit-core/src/controls/time_field/mod.rs`).
 //
 // Each editable part (hour, minute, optional second, optional AM/PM) is a focusable
 // `role="spinbutton"` inside a `role="group"` field shell styled with `Kit.fieldMetrics()`.
@@ -11,8 +10,7 @@ import Rune
 // segment navigation, optional `min`/`max` bounds, and accessibility
 // `Increment`/`Decrement`/`SetValue` actions.
 //
-// Upstream's type-erased `bind.rs` (`Bind`, `Erased`, `LensFn`) exists only to avoid Rust
-// monomorphization; the Swift port is generic over `State` and binds through `WritableKeyPath`.
+// A field can bind either a stored property or a derived value via Headless.Lens.
 
 /// Segmented local time field (`role="group"` containing `role="spinbutton"` parts), styled with
 /// `Kit.fieldMetrics()` (`rune_kit::TimeField`).
@@ -26,8 +24,16 @@ import Rune
 public struct TimeField<State> {
     public var key: String?
     public var snapshot: TimeFieldState
-    public var stateKeyPath: WritableKeyPath<State, TimeFieldState>?
-    public var cycle: HourCycle = .h24
+    public var stateKeyPath: WritableKeyPath<State, TimeFieldState>? {
+        didSet { customLens = nil }
+    }
+    private var customLens: Headless.Lens<TimeFieldState>?
+    private var slots = SegmentSlots<State, TimeSegment>()
+    private var cycleOverride: HourCycle?
+    public var cycle: HourCycle {
+        get { cycleOverride ?? .h24 }
+        set { cycleOverride = newValue }
+    }
     public var showsSeconds: Bool = false
     public var minuteStepValue: UInt8 = 1
     public var secondStepValue: UInt8 = 1
@@ -36,6 +42,14 @@ public struct TimeField<State> {
     public var allowsEmpty: Bool = true
     public var showsLeadingIcon: Bool = true
     public var labelText: String?
+    public private(set) var labelsRef: DateLabels?
+
+    /// Localizes segment labels, placeholders and calendar controls.
+    public func labels(_ strings: DateLabels) -> Self {
+        var copy = self
+        copy.labelsRef = strings
+        return copy
+    }
     public var descriptionText: String?
     public var isLarge: Bool = false
     public var styleOverride: TextStyle?
@@ -79,7 +93,7 @@ public struct TimeField<State> {
         var copy = self; copy.key = key; return copy
     }
 
-    /// Sets the 12-hour or 24-hour display and entry cycle (default `.h24`). Switching cycles
+    /// Sets the 12-hour or 24-hour display and entry cycle (defaults to the kit clock). Switching cycles
     /// preserves the underlying `TimeValue`.
     public func hourCycle(_ cycle: HourCycle) -> TimeField<State> {
         var copy = self; copy.cycle = cycle; return copy
@@ -189,6 +203,7 @@ public struct TimeField<State> {
     public func disabled(_ d: Bool = true) -> TimeField<State> {
         var copy = self
         if d { copy.visualState = .disabled }
+        else if copy.visualState == .disabled { copy.visualState = .rest }
         return copy
     }
 
@@ -227,213 +242,73 @@ public struct TimeField<State> {
         var copy = self; copy.onKeyHandler = f; return copy
     }
 
-    /// Builds the segmented time field element using semantic tokens from `k`.
-    public func build(_ k: Kit) -> El<State> {
+    public var stateRef: TimeFieldState { snapshot }
+    public var isMarkedInvalid: Bool { isInvalid }
+    public func onEditLens(_ lens: Headless.Lens<TimeFieldState>) -> Self {
+        var c = self
+        c.stateKeyPath = nil
+        c.customLens = lens
+        return c
+    }
+    public func onChangeHandler(_ f: Headless.Notify<TimeValue?>) -> Self { onChangeTx(f.call) }
+    public func onCommitHandler(_ f: Headless.Notify<TimeValue?>) -> Self { onCommitTx(f.call) }
+    public func onFocusChangeHandler(_ f: BoolHandler) -> Self { onFocusChange(f.call) }
+    public func onKeyHandler(_ f: KeyHandler) -> Self { onKey(f.call) }
+    public func container(_ frame: El<State>) -> Self { var c = self; c.slots.container = frame; return c }
+    public func segmentsContainer(_ frame: El<State>) -> Self { var c = self; c.slots.segments = frame; return c }
+    public func leading(_ visual: El<State>) -> Self { var c = self; c.slots.leading = visual; return c }
+    public func renderSegment(_ f: @escaping (SegmentState<TimeSegment>) -> El<State>) -> Self {
+        var c = self; c.slots.render = f; return c
+    }
+    public func trailing(_ visual: El<State>) -> Self { var c = self; c.slots.trailing = visual; return c }
+    public func renderSeparator(_ f: @escaping (TimeSeparator) -> El<State>) -> Self {
+        var c = self; c.slots.timeSeparator = f; return c
+    }
+
+    /// Render a headless field using the supplied slots.
+    public func build() -> El<State> { buildField(nil) }
+
+    public func build(_ kit: Kit) -> El<State> { buildField(kit) }
+
+    private func buildField(_ kit: Kit?) -> El<State> {
+        let spec = TimeSpec.normalized(cycleOverride ?? kit?.hourCycle() ?? .h24,
+                                       showSeconds: showsSeconds, minuteStep: minuteStepValue,
+                                       secondStep: secondStepValue, min: minValue, max: maxValue, allowEmpty: allowsEmpty)
+        let leading = showsLeadingIcon ? KitIcons.clock : nil
+        let hasPicker = false
         let disabled = visualState == .disabled
-        let spec = TimeSpec.normalized(
-            cycle,
-            showSeconds: showsSeconds,
-            minuteStep: minuteStepValue,
-            secondStep: secondStepValue,
-            min: minValue,
-            max: maxValue,
-            allowEmpty: allowsEmpty
-        )
         let showInvalid = (isInvalid || snapshot.isInvalid) && !disabled
-        let (style, height, ink, hint) = segmentFieldColorsAndHeight(
-            k,
-            large: isLarge,
-            style: styleOverride,
-            height: heightOverride,
-            plain: isPlain,
-            visualState: visualState,
-            showInvalid: showInvalid
-        )
-        let m = k.fieldMetrics()
         let prefix = key ?? "time-\(snapshot.id)"
-        let segments = timeSegments(spec.cycle, showSeconds: spec.showSeconds)
-
-        var wire: TimeWiring<State>?
-        if !disabled, let kp = stateKeyPath {
-            wire = TimeWiring(
-                lens: kp,
-                onChange: onChangeHandler,
-                onCommit: onCommitHandler,
-                onKey: onKeyHandler,
-                spec: spec,
-                prefix: prefix,
-                readOnly: isReadOnly
-            )
-        }
-
-        var segRow: El<State> = row().key("segments").centerY().gap(1.0)
-        for (idx, seg) in segments.enumerated() {
-            if idx > 0 {
-                switch seg {
-                case .minute, .second:
-                    segRow = segRow.child(segmentSeparator(k, ":", style, disabled: disabled))
-                case .period:
-                    segRow = segRow.child(el().w(4.0).a11yHidden())
-                case .hour:
-                    break
-                }
+        var slots = self.slots
+        if let kit {
+            slots.style(kit, large: isLarge, textStyle: styleOverride, height: heightOverride, width: widthOverride,
+                        plain: isPlain, state: visualState, invalid: showInvalid, picker: hasPicker, date: false,
+                        icon: leading) { segment in
+                segment == .period ? 28 : 22
             }
-            let fmt = snapshot.formatSegment(seg, spec.cycle, typing: snapshot.phase.typingFor(seg))
-            let active = !disabled && snapshot.phase.activeSegment == seg
-            let minWidth: Float = seg == .period ? 28.0 : 22.0
-            var segEl: El<State> = buildSegment(
-                k,
-                SegmentProps(
-                    key: segKey(prefix, seg.keySuffix),
-                    label: seg.label,
-                    display: fmt.display,
-                    placeholder: fmt.placeholder,
-                    active: active,
-                    invalid: showInvalid,
-                    readOnly: isReadOnly,
-                    disabled: disabled,
-                    minWidth: minWidth,
-                    range: fmt.range,
-                    a11yValue: fmt.a11yValue,
-                    style: style,
-                    ink: ink,
-                    hint: hint
-                )
-            )
-            if let w = wire {
-                segEl = w.bindSegment(segEl, seg)
-            }
-            segRow = segRow.child(segEl)
         }
-
-        var boxEl: El<State> = row()
-            .role(.group)
-            .h(height)
-            .px(m.paddingX)
-            .gap(6.0)
-            .centerY()
-            .invalid(showInvalid)
-            .disabled(disabled)
-        if let key {
-            boxEl = boxEl.key(key)
+        let lens = disabled ? nil : customLens ?? stateKeyPath.map { Headless.Lens($0) }
+        let wire = lens.map {
+            SegmentFieldWiring<State, TimeFieldState>(lens: $0, onChange: onChangeHandler,
+                onCommit: onCommitHandler, onKey: onKeyHandler, spec: spec, prefix: prefix, readOnly: isReadOnly)
         }
-        if let labelText, !labelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            boxEl = boxEl.label(labelText)
+        let parts = SegmentFieldParts(slots: slots, prefix: prefix, active: snapshot.phase.activeSegment,
+            invalid: showInvalid, readOnly: isReadOnly, disabled: disabled, onKey: onKeyHandler, wire: wire, labels: labelsRef)
+        var strip = slots.rowElement()
+        for (index, segment) in timeSegments(spec.cycle, showSeconds: spec.showSeconds).enumerated() {
+            if index > 0 { strip = strip.child(slots.timeSep(segment)) }
+            let format = snapshot.formatSegment(segment, spec.cycle, typing: snapshot.phase.typingFor(segment), labels: labelsRef)
+            strip = strip.child(parts.segment(segment, format))
         }
-        if let descriptionText, !descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            boxEl = boxEl.description(descriptionText)
+        var field = parts.finish(strip, key: key, label: labelText, description: descriptionText,
+                                 trailing: slots.trailing, onFocus: onFocusChangeHandler)
+        if let kit {
+            field = applyFieldShell(kit, field, plain: isPlain, state: visualState, invalid: showInvalid, focused: snapshot.isFocused)
         }
-        if let widthOverride {
-            boxEl = boxEl.w(widthOverride)
-        } else {
-            boxEl = boxEl.wFull()
-        }
-        if showsLeadingIcon {
-            boxEl = boxEl.child(segmentLeadingIcon(k, KitIcons.clock, size: 14.0))
-        }
-        boxEl = boxEl.child(segRow)
-
-        if let w = wire {
-            boxEl = w.bindContainer(boxEl, onFocusChange: onFocusChangeHandler)
-        }
-
-        return applyFieldShell(k, boxEl, plain: isPlain, state: visualState, invalid: showInvalid, focused: snapshot.isFocused)
+        return field
     }
 }
 
-/// Event wiring for `TimeField` segments and container (upstream `TimeWiring`).
-internal struct TimeWiring<State> {
-    let lens: WritableKeyPath<State, TimeFieldState>
-    let onChange: ((inout State, TimeValue?, inout Tx) -> Void)?
-    let onCommit: ((inout State, TimeValue?, inout Tx) -> Void)?
-    let onKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
-    let spec: TimeSpec
-    let prefix: String
-    let readOnly: Bool
-
-    private static func notify(
-        _ s: inout State,
-        _ tx: inout Tx,
-        _ changed: TimeValue??,
-        _ committed: TimeValue?,
-        _ onChange: ((inout State, TimeValue?, inout Tx) -> Void)?,
-        _ onCommit: ((inout State, TimeValue?, inout Tx) -> Void)?
-    ) {
-        if let v = changed, let cb = onChange {
-            cb(&s, v, &tx)
-        }
-        if let cb = onCommit {
-            cb(&s, committed, &tx)
-        }
-    }
-
-    func bindContainer(_ e: El<State>, onFocusChange: ((inout State, Bool, inout Tx) -> Void)?) -> El<State> {
-        let firstKey = segKey(prefix, TimeSegment.hour.keySuffix)
-        let lens = self.lens
-        let prefix = self.prefix
-        let onChange = self.onChange
-        let onCommit = self.onCommit
-        let spec = self.spec
-        let readOnly = self.readOnly
-        return e.hit()
-            .onClick { s, tx in
-                let target = s[keyPath: lens].phase.activeSegment.map { segKey(prefix, $0.keySuffix) } ?? firstKey
-                tx.focus(target, focusVisible: false)
-            }
-            .role(.group)
-            .onFocusWithinChange { s, within, tx in
-                if !within {
-                    let effects = stepEdit(&s[keyPath: lens].phase, .fieldBlurred)
-                    if !readOnly && !effects.isEmpty {
-                        let (changed, committed) = s[keyPath: lens].commit(spec)
-                        TimeWiring.notify(&s, &tx, changed, committed, onChange, onCommit)
-                    }
-                }
-                onFocusChange?(&s, within, &tx)
-            }
-    }
-
-    func bindSegment(_ e: El<State>, _ seg: TimeSegment) -> El<State> {
-        let lens = self.lens
-        let onChange = self.onChange
-        let onCommit = self.onCommit
-        let onKey = self.onKey
-        let spec = self.spec
-        let prefix = self.prefix
-        let readOnly = self.readOnly
-
-        var out = e.onFocusChange { s, focused, _ in
-            stepEdit(&s[keyPath: lens].phase, focused ? .segmentFocused(seg) : .segmentBlurred(seg))
-        }
-        out = out.onKey { s, ev, tx in
-            if let hook = onKey, hook(&s, ev, &tx) {
-                return true
-            }
-            return handleTimeKey(&s, ev, &tx, seg, lens, onChange, onCommit, spec, prefix, readOnly)
-        }
-
-        if !readOnly {
-            out = out.onStep { s, delta, tx in
-                let (changed, committed) = s[keyPath: lens].applyStepAndClamp(seg, Int32(clamping: delta), spec)
-                TimeWiring.notify(&s, &tx, changed, committed, onChange, onCommit)
-            }
-            out = out.onStepLimit { s, toMax, tx in
-                let (changed, committed) = s[keyPath: lens].applyLimitAndClamp(seg, toMax: toMax, spec)
-                TimeWiring.notify(&s, &tx, changed, committed, onChange, onCommit)
-            }
-            if seg != .period {
-                out = out.onSetValue { s, target, tx in
-                    if let (changed, committed) = s[keyPath: lens].applyA11ySet(seg, target, spec) {
-                        TimeWiring.notify(&s, &tx, changed, committed, onChange, onCommit)
-                    }
-                }
-            }
-        }
-        return out
-    }
-}
-
-/// Text carried by a `.text` key, with `.space` mapped to `" "` (upstream `Key::Text(" ")`).
 internal func timeFieldKeyText(_ key: Key) -> String? {
     switch key {
     case .text(let t): return t
@@ -445,141 +320,4 @@ internal func timeFieldKeyText(_ key: Key) -> String? {
 /// True when any of the command/control/option/logo modifiers is held.
 internal func timeFieldHasCommandMods(_ mods: Mods) -> Bool {
     mods.cmd || mods.ctrl || mods.alt || mods.logo
-}
-
-private func handleTimeKey<State>(
-    _ s: inout State,
-    _ ev: KeyEvent,
-    _ tx: inout Tx,
-    _ seg: TimeSegment,
-    _ lens: WritableKeyPath<State, TimeFieldState>,
-    _ onChange: ((inout State, TimeValue?, inout Tx) -> Void)?,
-    _ onCommit: ((inout State, TimeValue?, inout Tx) -> Void)?,
-    _ spec: TimeSpec,
-    _ prefix: String,
-    _ readOnly: Bool
-) -> Bool {
-    if timeFieldHasCommandMods(ev.mods) {
-        return false
-    }
-    let segs = timeSegments(spec.cycle, showSeconds: spec.showSeconds)
-    let rtl = tx.keyDirection() == .rtl
-    func notify(_ s: inout State, _ tx: inout Tx, _ changed: TimeValue??, _ committed: TimeValue?) {
-        if let v = changed, let cb = onChange {
-            cb(&s, v, &tx)
-        }
-        if let cb = onCommit {
-            cb(&s, committed, &tx)
-        }
-    }
-    switch ev.key {
-    case .arrowLeft:
-        if let next = segmentNeighbor(segs, seg, rtl ? 1 : -1) {
-            tx.focus(segKey(prefix, next.keySuffix), focusVisible: true)
-        }
-        return true
-    case .arrowRight:
-        if let next = segmentNeighbor(segs, seg, rtl ? -1 : 1) {
-            tx.focus(segKey(prefix, next.keySuffix), focusVisible: true)
-        }
-        return true
-    case .arrowUp, .arrowDown, .pageUp, .pageDown:
-        if readOnly {
-            return true
-        }
-        let delta: Int32
-        switch ev.key {
-        case .arrowUp: delta = 1
-        case .arrowDown: delta = -1
-        case .pageUp: delta = 10
-        case .pageDown: delta = -10
-        default: delta = 0
-        }
-        let (changed, committed) = s[keyPath: lens].applyStepAndClamp(seg, delta, spec)
-        notify(&s, &tx, changed, committed)
-        return true
-    case .home, .end:
-        if readOnly {
-            return true
-        }
-        let (changed, committed) = s[keyPath: lens].applyLimitAndClamp(seg, toMax: ev.key == .end, spec)
-        notify(&s, &tx, changed, committed)
-        return true
-    case .backspace, .delete:
-        if readOnly {
-            return true
-        }
-        stepEdit(&s[keyPath: lens].phase, .settled(seg))
-        s[keyPath: lens].clearSegment(seg, allowEmpty: spec.allowEmpty, spec.cycle)
-        let changed = s[keyPath: lens].syncAfterEdit(spec)
-        if let v = changed, let cb = onChange {
-            cb(&s, v, &tx)
-        }
-        return true
-    case .enter:
-        if readOnly {
-            return false
-        }
-        let (changed, committed) = s[keyPath: lens].commit(spec)
-        notify(&s, &tx, changed, committed)
-        return true
-    case .text, .space:
-        // Swift delivers the space bar as `Key.space`; upstream sees it as `Key::Text(" ")`.
-        let txt = timeFieldKeyText(ev.key) ?? ""
-        if txt == ":" {
-            if let next = segmentNeighbor(segs, seg, 1) {
-                tx.focus(segKey(prefix, next.keySuffix), focusVisible: true)
-            }
-            return true
-        }
-        if readOnly {
-            return false
-        }
-        if seg == .period {
-            let nextPm: Bool?
-            switch txt.first {
-            case "a", "A": nextPm = false
-            case "p", "P": nextPm = true
-            case " ": nextPm = !(s[keyPath: lens].pm ?? false)
-            default: nextPm = nil
-            }
-            guard let isPm = nextPm else { return false }
-            stepEdit(&s[keyPath: lens].phase, .settled(seg))
-            s[keyPath: lens].setPeriod(isPm)
-            s[keyPath: lens].clampSlotsToBounds(spec)
-            let changed = s[keyPath: lens].syncAfterEdit(spec)
-            if let v = changed, let cb = onChange {
-                cb(&s, v, &tx)
-            }
-            return true
-        }
-        guard txt.utf8.count == 1, let ch = txt.first, ch.isASCII, let digit = ch.wholeNumberValue else {
-            return false
-        }
-        let (lo, hi, zeroToMax): (UInt32, UInt32, Bool)
-        switch (seg, spec.cycle) {
-        case (.hour, .h24): (lo, hi, zeroToMax) = (0, 23, false)
-        case (.hour, .h12): (lo, hi, zeroToMax) = (1, 12, true)
-        default: (lo, hi, zeroToMax) = (0, 59, false)
-        }
-        let effects = stepEdit(
-            &s[keyPath: lens].phase,
-            .digit(segment: seg, digit: UInt32(digit), maxDigits: 2, min: lo, max: hi, zeroToMax: zeroToMax)
-        )
-        for eff in effects {
-            if case .applyDigit(let segment, let value, let advance) = eff {
-                s[keyPath: lens].applySegmentNumber(segment, value, spec.cycle)
-                let changed = s[keyPath: lens].syncAfterEdit(spec)
-                if let v = changed, let cb = onChange {
-                    cb(&s, v, &tx)
-                }
-                if advance, let next = segmentNeighbor(segs, segment, 1) {
-                    tx.focus(segKey(prefix, next.keySuffix), focusVisible: true)
-                }
-            }
-        }
-        return true
-    default:
-        return false
-    }
 }

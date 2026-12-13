@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -81,7 +82,11 @@ struct StateParser: LenientParser {
     private var compositeIds: [String: Int] = [:]
     private var inNoteBlock = false
     private var pendingNote: (stateId: String, side: StateNote.Side, lines: [String])?
-    private var maxItems: Int = MermaidLimits.maxItems
+    private let maxItems: Int
+
+    init(maxItems: Int = MermaidLimits.maxItems) {
+        self.maxItems = maxItems
+    }
     private var parseLimit: ParseFail? = nil
 
     func mark() -> Mark {
@@ -118,8 +123,9 @@ struct StateParser: LenientParser {
         parseLimit
     }
 
-    private mutating func budget() -> Bool {
-        if parseLimit == nil && diagram.nodes.count + diagram.edges.count + diagram.clusters.count >= maxItems {
+    private mutating func budget(_ count: Int = 1) -> Bool {
+        let used = diagram.nodes.count + diagram.edges.count + diagram.clusters.count
+        if parseLimit == nil && (used > maxItems || count > maxItems - used) {
             parseLimit = .itemLimit(limit: maxItems, kind: "items")
         }
         return parseLimit == nil
@@ -320,16 +326,16 @@ struct StateParser: LenientParser {
     }
 
     private mutating func addNote(target: String, side: StateNote.Side, text: String) -> Bool {
-        guard budget() else { return false }
+        // The target, note and connecting edge either all fit or none
+        // are inserted, including when reading a streamed multiline note.
+        guard budget(idMap[target] == nil ? 3 : 2) else { return false }
         let at = ensureNode(id: target)
-        guard budget() else { return false }
         diagram.notes.append(StateNote(stateId: target, side: side, text: text))
         let cluster = diagram.nodes[at].cluster
         let noteId = "__note_\(diagram.nodes.count)"
         diagram.nodes.append(StateNode(id: noteId, label: text, kind: .note, cluster: cluster))
         let noteIdx = diagram.nodes.count - 1
         let (from, to) = side == .left ? (noteIdx, at) : (at, noteIdx)
-        guard budget() else { return false }
         diagram.edges.append(StateEdge(from: from, to: to, label: "", line: .dotted, end: .none))
         return true
     }
@@ -544,8 +550,7 @@ struct StateParser: LenientParser {
     }
 
     static func parse(_ header: SourceLine, _ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<StateDiagram, ParseFail> {
-        var parser = StateParser()
-        parser.maxItems = maxItems
+        var parser = StateParser(maxItems: maxItems)
         var reader = LenientReader()
         for line in [header] + body {
             if parser.inNoteBlock {
@@ -683,3 +688,4 @@ enum StateDrawer {
         return canvas.finishFit(paint: paint)
     }
 }
+#endif

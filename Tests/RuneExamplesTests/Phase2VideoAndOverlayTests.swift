@@ -76,6 +76,30 @@ struct Phase2VideoAndOverlayTests {
         #expect(audioTree.contains("\"progress\""))
     }
 
+    #if os(Linux) || os(macOS) || os(Windows)
+    @Test("The first video layout precedes the first picture, then metadata enables the filmstrip")
+    func firstPullOpensVideo() throws {
+        guard !MediaPlaybackGate.isEnabled else { return }
+        let app = RuneVideoPlayerApp.makeApp(arguments: ["--headless"])
+        let rt = app.makeRuntime(pixelScale: 1)
+        let clip = rt.state.clip
+        #expect(clip.state == .loading)
+        #expect(clip.duration == nil)
+        #expect(clip.isPlaying && clip.isLooping)
+        _ = rt.renderFrame(at: 0)
+        #expect(rt.elements().contains { $0.text == "Loading" })
+        #expect(rt.element(byKey: "filmstrip") == nil)
+        #expect(rt.elements().count == 12)
+        _ = clip.pull(clock: 0, wake: nil)
+        guard clip.duration != nil else { return } // The host may lack an MP4 decoder.
+        #expect(clip.surface.currentFrame() != nil)
+        #expect(clip.state == .playing)
+        _ = rt.renderFrame(at: 0.04)
+        #expect(rt.element(byKey: "filmstrip") != nil)
+        #expect(rt.element(byKey: "frame-readout") != nil)
+    }
+    #endif
+
     @Test("video-player: keyboard transport toggles play, mute, volume, loop, hide, and seek")
     func videoPlayerKeyboardTransport() throws {
         let spec = RuneVideoPlayerApp.makeSpec(arguments: ["--headless"])
@@ -117,6 +141,28 @@ struct Phase2VideoAndOverlayTests {
     }
 
     // MARK: - RuneVideoTiles
+
+    @Test("The default 2×2 video grid shares a deterministic initial frame")
+    func videoTilesDefaultLayout() throws {
+        let spec = RuneVideoTilesApp.makeSpec(arguments: ["--headless"])
+        #expect(spec.size == Vec2(664, 384))
+        let rt = Runtime(state: spec.makeState(), viewport: spec.size, systemDark: true, view: spec.view)
+        rt.frame(at: 0)
+        #expect(rt.state.tiles.count == 4)
+        #expect(rt.state.tiles.allSatisfy { $0.currentFrame()?.id == 0 })
+        for y in 0..<2 {
+            for x in 0..<2 {
+                let tile = try #require(rt.element(byKey: "tile-\(x)-\(y)"))
+                #expect(tile.rect == [8 + Float(x) * 328, 8 + Float(y) * 188, 320, 180])
+            }
+        }
+        rt.state.pushFrames(tick: 30)
+        #expect(rt.state.tiles.allSatisfy { $0.currentFrame()?.id == 30 })
+
+        let responsive = RuneVideoTilesApp.makeSpec(arguments: ["--headless", "--scene", "responsive"])
+        #expect(responsive.size == Vec2(820, 500))
+        #expect(responsive.makeState().tiles.allSatisfy { $0.currentFrame()?.id == 1 })
+    }
 
     @Test("video-tiles: 2x2 NativeSurface grid renders synthetic frames and runs the native GPU benchmark")
     func videoTilesRenderAndBench() throws {
@@ -284,6 +330,89 @@ struct Phase2VideoAndOverlayTests {
         }
     }
 
+    @Test("Overlay Lab exposes a compact, named control strip alongside the Swift dashboard")
+    func compactLab() throws {
+        let window = RuneOverlayLabApp.labWindow(arguments: ["--headless", "--window", "lab"])
+        #expect(window.key == "lab")
+        #expect(RuneOverlayLabApp.makeUnderlayWindows(displays: [DisplayInfo()]).first?.key == "underlay")
+        #expect(RuneOverlayLabApp.makeNativeWindowSpecs().first?.key == "native-window")
+        let lab = RuneOverlayLabApp.makeLab(displays: [DisplayInfo()], compact: true)
+        #expect(lab.pickers.first?.options.keyPolicy == .onDemand)
+        lab.showPill()
+        let rt = lab.pill.runtime
+        rt.frame(at: 0)
+        #expect(rt.element(byKey: "Route") == nil)
+        func click(_ key: String, _ at: Double) throws {
+            let r = try #require(rt.element(byKey: key)?.rect)
+            let p = Vec2(r[0] + r[2] / 2, r[1] + r[3] / 2)
+            rt.pointerDown(at: p, at: at)
+            rt.pointerUp(at: p, at: at + 0.02)
+            rt.frame(at: at + 0.04)
+        }
+        try click("iPhone", 0.1)
+        #expect(rt.state.expanded)
+        try click("Route", 0.2)
+        #expect(!rt.state.expanded)
+        try click("Edge", 0.3)
+        #expect(rt.state.edgeSlot == 1)
+        try click("Area", 0.4)
+        #expect(!lab.pill.isVisible)
+        #expect(lab.pickers.first?.isVisible == true)
+    }
+
+    @Test("Compact Overlay Lab uses the primary display and a picker for every monitor")
+    func compactLabDisplays() throws {
+        let left = DisplayInfo(id: RuneDisplayId(native: .macOS(41)), name: "Left",
+                               position: (-960, 0), size: (960, 720), scale: 1, primary: false)
+        let main = DisplayInfo(id: RuneDisplayId(native: .macOS(42)), name: "Main",
+                               position: (0, 0), size: (1920, 1080), scale: 1.5, primary: true)
+        let screens = [left, main]
+        let lab = RuneOverlayLabApp.makeLab(displays: screens, compact: true)
+        #expect(lab.pill.runtime.state.workArea == RuneOverlayLabApp.formatWorkArea(main))
+        #expect(lab.pickers.count == screens.count)
+        for (picker, screen) in zip(lab.pickers, screens) {
+            let id = try #require(screen.id)
+            #expect(picker.options.display == .id(id))
+            #expect(picker.runtime.state.bounds == Vec2(Float(screen.size.0), Float(screen.size.1)))
+        }
+        let windows = RuneOverlayLabApp.makeUnderlayWindows(displays: screens, autoQuitSeconds: nil)
+        #expect(windows.first?.size == Vec2(1920, 1080))
+    }
+
+    @Test("Compact picker preview shows the pointer at the origin and the saved area")
+    func compactPickerPreview() throws {
+        let args = ["--headless", "--compact", "--scene", "picker"]
+        let out = try HeadlessRunner.run(
+            RuneOverlayLabApp.makeApp(arguments: args), args: ToolingArgs.parse(args)
+        )
+        let json = try JSONSerialization.jsonObject(with: Data(out.treeJSON))
+        let tree = try #require(json as? [String: Any])
+        let rows = try #require(tree["elements"] as? [[String: Any]])
+        let rects = rows.compactMap { $0["rect"] as? [Double] }
+        #expect(rects.contains([0, 0, 8, 8]))
+        #expect(rects.contains([140, 100, 560, 320]))
+    }
+
+    @Test("Area picker starts a fresh selection and rolls it back on cancellation")
+    func pickerCancellation() {
+        let first = Vec2(12, 18)
+        let last = Vec2(42, 60)
+        let start = Vec2(85, 90)
+        var picker = PickerState(selectionStart: first, selectionEnd: last)
+        func sample(_ point: Vec2, _ phase: DragPhase, cancelled: Bool = false) {
+            picker.dragSelection(Drag(window: point, local: point, delta: Vec2(point.x - start.x, point.y - start.y),
+                                      startLocal: start, size: Vec2(160, 120), phase: phase, isCancelled: cancelled))
+        }
+        sample(start, .down)
+        sample(.zero, .move)
+        #expect(picker.selectionStart == start && picker.selectionEnd == .zero)
+        sample(.zero, .up, cancelled: true)
+        #expect(picker.selectionStart == first && picker.selectionEnd == last)
+        sample(start, .down)
+        sample(.zero, .up)
+        #expect(picker.selectionStart == start && picker.selectionEnd == .zero)
+    }
+
     // MARK: - RuneBackground
 
     @Test("background: windowless/open/accessory/release-gpu flags, --hud-large, and overlay specs")
@@ -328,7 +457,29 @@ struct Phase2VideoAndOverlayTests {
         #expect(tree.contains("42 ticks from a background thread"))
     }
 
+    @Test func backgroundOverlayStatusAndReason() {
+        var state = BackgroundState()
+        state.hudAvailability = .unavailable
+        state.hudFailure = "No display"
+        let rt = Runtime(state: state, viewport: Vec2(600, 400), pixelScale: 2, view: backgroundView)
+        _ = rt.frame(at: 0)
+        #expect(rt.element(byKey: "hud-availability")?.text == "HUD overlay: Unavailable (No display)")
+    }
+
     // MARK: - RuneGlassPanel
+
+    @Test func namedPanelUsesTheWindowlessHostAndRetainsThePreviewScenes() {
+        let args = ["--headless", "--window", "panel"]
+        let host = RuneGlassPanelApp.makeApp(arguments: args)
+        #expect(host.isWindowless && host.size == Vec2(1, 1))
+        #expect(host.makeState().role == .backdrop)
+        for previewArgs in [["--headless"], args + ["--scene", "flight"]] {
+            let preview = RuneGlassPanelApp.makeApp(arguments: previewArgs)
+            #expect(!preview.isWindowless && preview.size == GlassPanelConfig.flightWindow)
+            #expect(preview.makeState().headlessPreview)
+        }
+    }
+
 
     @Test("glass-panel: 3 overlays, levels, sRGB blend, continuous corners, system material, poll handoff, and scenes")
     func glassPanelOverlaysHandoffMaterialAndScenes() throws {

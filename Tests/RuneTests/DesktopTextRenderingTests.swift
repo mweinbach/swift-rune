@@ -5,6 +5,31 @@ import Testing
 
 @Suite("Native desktop text")
 struct DesktopTextRenderingTests {
+    #if os(Linux)
+    @Test func fractionalDesignAdvancesSurviveKerningAndBoxRounding() throws {
+        try #require(DefaultFonts.registerIfNeeded())
+        let text = TextSystem()
+        // Unhinted, kerned Inter SemiBold with 2048 design units per em.
+        let samples = [
+            ("Inbox", [567, 1253, 1278, 1204, 1165]),
+            ("Settings", [1332, 1211, 709, 723, 536, 1253, 1281, 1125]),
+        ]
+        let style = TextStyle(size: 13, weight: 600)
+        for (label, units) in samples {
+            let line = text.shape(text: label, style: style, maxWidth: nil, pixelScale: 1)
+            var advance: Float = 0
+            for (index, width) in units.enumerated() {
+                advance += Float(width) * 13 / 2048
+                let caret = text.caretRect(in: line, utf8Offset: index + 1, pixelScale: 1)
+                #expect(caret.x == advance)
+            }
+            let measured = text.measure(label, style: style, maxWidth: nil, pixelScale: 1)
+            #expect(line.size.x == TextBoxGeometry.textWidth(advance))
+            #expect(measured.x == line.size.x)
+        }
+    }
+    #endif
+
     @Test func measuresKernedRunsAndReusesCoverage() {
         let text = TextSystem()
         let style = TextStyle(size: 28)

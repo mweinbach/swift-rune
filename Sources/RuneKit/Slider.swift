@@ -1,170 +1,70 @@
-import Foundation
 import Rune
 import RuneMotion
 
-// MARK: - Drag Scratch Store (WASI-safe execution-local)
-
-private struct SliderDragKey: Hashable {
-    let runtimeId: UInt64
-    let path: String
-}
-
-private final class SliderDragStore {
-    var preDragValues: [SliderDragKey: Float] = [:]
-}
-
-private func sliderDragStore() -> SliderDragStore {
-    runeExecutionLocal(forKey: "RuneKit.SliderDragStore") { SliderDragStore() }
-}
-
-internal final class SliderBox<T> {
-    var value: T
-    init(_ value: T) {
-        self.value = value
-    }
-}
-
-// MARK: - Normalized Binding Math (`controls/slider.rs`)
-
-internal struct SliderBinding: Sendable {
-    let value: Float
-    let min: Float
-    let max: Float
-    let explicitStep: Double?
-    let kbdStep: Double
+private struct SliderChrome {
+    let height: Float
+    let bar: Float
     let knob: Float
+    let width: Float
+    let fills: Bool
+    let state: ControlVisualState
 
-    init(value: Float, range: ClosedRange<Float>, step: Float, knob: Float) {
-        let rawMin = range.lowerBound
-        let rawMax = range.upperBound
-        let (lo, hi): (Float, Float)
-        if !rawMin.isFinite || !rawMax.isFinite {
-            (lo, hi) = (0.0, 1.0)
-        } else if rawMin <= rawMax {
-            (lo, hi) = (rawMin, rawMax)
-        } else {
-            (lo, hi) = (rawMin, rawMin)
+    init(size: ControlSize, width: Float, fills: Bool, state: ControlVisualState, knobless: Bool = false) {
+        let metrics: (Float, Float, Float) = switch size {
+        case .mini: (16, 12, 3)
+        case .small, .sm: (20, 14, 4)
+        case .regular, .md: (24, 18, 4)
+        case .large, .lg: (28, 20, 5)
+        case .extraLarge: (36, 24, 6)
         }
-        let span = Double(hi) - Double(lo)
-        let current = value.isNaN ? lo : value.clamped(to: lo...hi)
-        let explicit = (step > 0.0 && step.isFinite) ? Double(step) : nil
-        let kbd = explicit ?? (span > 0.0 ? span / 20.0 : 0.0)
-        self.value = current
-        self.min = lo
-        self.max = hi
-        self.explicitStep = explicit
-        self.kbdStep = kbd
-        self.knob = knob
+        height = metrics.0
+        knob = knobless ? 0 : metrics.1
+        bar = metrics.2
+        self.width = width.isFinite ? max(width, knob) : 180
+        self.fills = fills
+        self.state = state
     }
 
-    var min64: Double { Double(min) }
-    var max64: Double { Double(max) }
-    var span64: Double { max64 - min64 }
+    var disabled: Bool { state == .disabled }
 
-    func frac(_ v: Float) -> Float {
-        let span = span64
-        if span > 0.0 && span.isFinite && !v.isNaN {
-            let f = ((Double(v) - min64) / span).clamped(to: 0.0...1.0)
-            return Float(f)
-        }
-        return 0.0
+    func track<State>(_ k: Kit, columns: Int) -> El<State> {
+        el().key("track").gridPlace(col: 0, cols: columns, row: 0)
+            .h(bar).mt((height - bar) / 2).rounded(bar / 2).bg(k.c.layer03).a11yHidden()
     }
 
-    func snap(_ target: Double) -> Float {
-        let clamped = target.clamped(to: min64...max64)
-        let snapped: Double
-        if let step = explicitStep, step > 0.0 {
-            let n = ((clamped - min64) / step).rounded()
-            snapped = (min64 + n * step).clamped(to: min64...max64)
-        } else {
-            snapped = clamped
-        }
-        return Float(snapped).clamped(to: min...max)
+    func fill<State>(_ k: Kit, column: Int, columns: Int) -> El<State> {
+        el().key("fill").gridPlace(col: column, cols: columns, row: 0)
+            .h(bar).mt((height - bar) / 2).rounded(bar / 2).bg(k.c.bgAccent).a11yHidden()
     }
 
-    func valueFromFrac(_ frac: Float) -> Float {
-        let f = Double(frac.clamped(to: 0.0...1.0))
-        return snap(min64 + f * span64)
+    func knobVisual<State>(_ k: Kit, key: String) -> El<State> {
+        let c = k.c
+        var thumb: El<State> = el().key(key).size(knob, knob).mt((height - knob) / 2)
+            .rounded(knob / 2).border(1, c.borderBase)
+        // Only the rail or handle should capture a drag. A pressed background
+        // on its child would make the thumb a second, independent hit target.
+        let base = state == .pressed ? kitOver(c.pressed, c.knob) : c.knob
+        thumb = k.hoverSurface(thumb, base: base, hover: c.hover, forcedHover: state == .hover,
+                               liveHover: !disabled && state == .rest)
+        thumb = k.elevate(thumb, k.elevation.knob)
+        return k.focusRingState(thumb, 2, 2, state == .focus).a11yHidden()
     }
 
-    func stepBy(_ current: Float, delta: Int) -> Float {
-        if span64 <= 0.0 || kbdStep <= 0.0 {
-            return min
-        }
-        return snap(Double(current) + Double(delta) * kbdStep)
+    func sizeAndDim<State>(_ control: El<State>, _ k: Kit) -> El<State> {
+        let sized = fills ? control.wFull().shrink(1) : control.w(width)
+        return k.disabledDim(sized, disabled)
     }
 
-    func valueFromA11y(_ current: Float, target: Double) -> Float {
-        guard target.isFinite else { return current }
-        return snap(target)
+    func wrap<State>(_ control: El<State>, label: String?, key: String, _ k: Kit) -> El<State> {
+        guard let label else { return control }
+        let title: El<State> = text(label).key("label").font(k.ty.small.lh(k.textSize(16)))
+            .color(disabled ? k.c.textMuted : k.c.textBase).a11yHidden()
+        let field = col().key("\(key)-field").gap(4).itemsStart().child(title).child(control)
+        return fills ? field.wFull().minW(knob).shrink(1) : field
     }
 }
 
-internal func handleSliderDrag(
-    binding b: SliderBinding,
-    live: SliderBox<Float>,
-    pathBox: SliderBox<String>,
-    drag d: Drag,
-    tx: inout Tx,
-    emit: (Float, Bool, inout Tx) -> Void
-) {
-    let rtl = d.direction == .rtl
-    func logical(_ x: Float) -> Float { rtl ? (d.size.x - x) : x }
-    let w = max(d.size.x, b.knob)
-    let travel = max(0.0, w - b.knob)
-    func toValue(_ lx: Float) -> Float {
-        let frac: Float = travel > 0.0 ? ((lx - b.knob * 0.5) / travel).clamped(to: 0.0...1.0) : 0.0
-        return b.valueFromFrac(frac)
-    }
-    func grabOffset(_ preValue: Float) -> Float {
-        let knobCenter = b.knob * 0.5 + b.frac(preValue) * travel
-        let startLx = logical(d.startLocal.x)
-        if abs(startLx - knobCenter) <= b.knob * 0.5 + 2.0 {
-            return startLx - knobCenter
-        }
-        return 0.0
-    }
-
-    let dragKey = SliderDragKey(runtimeId: currentRuntimeId() ?? 0, path: pathBox.value)
-    let store = sliderDragStore()
-
-    switch d.phase {
-    case .down:
-        let pre = live.value
-        store.preDragValues[dragKey] = pre
-        let knobCenter = b.knob * 0.5 + b.frac(pre) * travel
-        let lx = logical(d.local.x)
-        if abs(lx - knobCenter) > b.knob * 0.5 + 2.0 {
-            let next = toValue(lx)
-            live.value = next
-            emit(next, false, &tx)
-        }
-    case .move:
-        let pre = store.preDragValues[dragKey] ?? live.value
-        let grab = grabOffset(pre)
-        let next = toValue(logical(d.local.x) - grab)
-        live.value = next
-        tx.instant()
-        emit(next, false, &tx)
-    case .up:
-        let pre = store.preDragValues.removeValue(forKey: dragKey) ?? live.value
-        if d.isCancelled {
-            live.value = pre
-            emit(pre, true, &tx)
-        } else {
-            let grab = grabOffset(pre)
-            let next = toValue(logical(d.local.x) - grab)
-            live.value = next
-            emit(next, true, &tx)
-        }
-    }
-}
-
-// MARK: - Slider (`rune_kit::Slider`)
-
-/// Accessible range slider control (`role="slider"`) with pointer drag, track jump,
-/// grab offset, Escape/cancel restore, keyboard stepping, and assistive technology actions
-/// (`controls/slider.rs`).
+/// An adjustable value with independent pointer and keyboard steps.
 public struct Slider<State> {
     public var key: String
     public var value: Float
@@ -177,6 +77,12 @@ public struct Slider<State> {
     public var widthValue: Float = 180.0
     public var visualState: ControlVisualState = .rest
     public var onChangeHandler: ((inout State, Float, Bool, inout Tx) -> Void)?
+
+    public var keyboardStepValue: Float = 0
+    public var isKnobless: Bool = false
+    public var isMixed: Bool = false
+    public var fillsWidth: Bool = false
+    private var cancelHandler: TxHandler?
 
     public init(_ key: String, value: Float) {
         self.key = key
@@ -246,130 +152,117 @@ public struct Slider<State> {
         var copy = self; copy.onChangeHandler = f; return copy
     }
 
-    /// Builds the slider element using semantic tokens from `k`.
+    public func keyboardStep(_ step: Float) -> Self { var c = self; c.keyboardStepValue = step; return c }
+    public func knobless(_ enabled: Bool = true) -> Self { var c = self; c.isKnobless = enabled; return c }
+    public func mixed(_ enabled: Bool = true) -> Self { var c = self; c.isMixed = enabled; return c }
+    public func fill(_ enabled: Bool = true) -> Self { var c = self; c.fillsWidth = enabled; return c }
+    public func onCancel(_ f: @escaping (inout State) -> Void) -> Self { onCancelHandler(TxHandler(f)) }
+    public func onCancelTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { onCancelHandler(TxHandler(f)) }
+    public func onCancelHandler(_ handler: TxHandler) -> Self { var c = self; c.cancelHandler = handler; return c }
+    public func onChangeHandler(_ handler: SliderChangeHandler) -> Self { onChangeTx(handler.call) }
+
+    /// Builds the slider with the selected theme.
     public func build(_ k: Kit) -> El<State> {
-        let c = k.c
-        let disabled = visualState == .disabled
-        let (hitH, knobD, barH): (Float, Float, Float) = {
-            switch sizeValue {
-            case .mini: return (16.0, 12.0, 3.0)
-            case .small, .sm: return (20.0, 14.0, 4.0)
-            case .regular, .md: return (24.0, 18.0, 4.0)
-            case .large, .lg: return (28.0, 20.0, 5.0)
-            case .extraLarge: return (36.0, 24.0, 6.0)
-            }
-        }()
-        let w = widthValue.isFinite ? max(widthValue, knobD) : 180.0
-        let travel = max(0.0, w - knobD)
-        let b = SliderBinding(value: value, range: rangeValue, step: stepValue, knob: knobD)
-        let frac = b.frac(b.value)
-        let fillW = min(knobD * 0.5 + frac * travel, w)
+        let chrome = SliderChrome(size: sizeValue, width: widthValue, fills: fillsWidth, state: visualState, knobless: isKnobless)
+        var inner = Headless.Slider<State>(key, value: value).range(rangeValue).step(stepValue)
+            .keyboardStep(keyboardStepValue).knobSize(chrome.knob)
+            .knobless(isKnobless).mixed(isMixed).disabled(chrome.disabled)
+        if let labelText { inner = inner.label(labelText) }
+        if let valueTextString { inner = inner.valueText(valueTextString) }
+        if let onChangeHandler { inner = inner.onChangeTx(onChangeHandler) }
+        if let cancelHandler { inner = inner.onCancelHandler(cancelHandler) }
 
-        let track: El<State> = el()
-            .key("track")
-            .size(w, barH)
-            .absolute(x: 0.0, y: (hitH - barH) * 0.5)
-            .rounded(barH * 0.5)
-            .bg(c.layer03)
-            .a11yHidden()
-        let fill: El<State> = el()
-            .key("fill")
-            .size(fillW, barH)
-            .absolute(x: 0.0, y: (hitH - barH) * 0.5)
-            .rounded(barH * 0.5)
-            .bg(c.bgAccent)
-            .a11yHidden()
-        var knob: El<State> = el()
-            .key("knob")
-            .size(knobD, knobD)
-            .absolute(x: frac * travel, y: (hitH - knobD) * 0.5)
-            .rounded(knobD * 0.5)
-            .border(1.0, c.borderBase)
-        // Use hoverSurface rather than pressBg on knob so primaryPressHitPredicate walks up to
-        // `control` (which owns `onDrag`), keeping clicks directly on the knob draggable, while
-        // compositing hover/pressed overlays over `c.knob` to match `k.surfaceState`.
-        let knobBase: Color = visualState == .pressed ? kitOver(c.pressed, c.knob) : c.knob
-        knob = k.hoverSurface(
-            knob,
-            base: knobBase,
-            hover: c.hover,
-            forcedHover: visualState == .hover,
-            liveHover: !disabled && visualState == .rest
-        )
-        knob = k.elevate(knob, k.elevation.knob)
-        knob = k.focusRingState(knob, 2.0, 2.0, visualState == .focus).a11yHidden()
-
-        var control: El<State> = el()
-            .key(key)
-            .role(.slider)
-            .rangeValue(Double(b.value), min: b.min64, max: b.max64)
-            .size(w, hitH)
-            .animate(k.motion.control)
-            .child(track)
-            .child(fill)
-            .child(knob)
-
-        if b.kbdStep > 0.0 {
-            control = control.rangeStep(b.kbdStep)
-        }
-        if let labelText {
-            control = control.label(labelText)
-        }
-        if let valueTextString {
-            control = control.a11yValue(valueTextString)
-        }
-        control = k.disabledDim(control, disabled)
-
-        if disabled {
-            control = control.focusable(false).disabled(true)
-        } else {
-            control = control.focusable(true).disabled(false)
-            if let handler = onChangeHandler {
-                let live = SliderBox<Float>(b.value)
-                let pathBox = SliderBox<String>(key)
-                control = control
-                    .bindPath { path, _ in
-                        pathBox.value = path
-                    }
-                    .onDrag { s, drag, tx in
-                        handleSliderDrag(binding: b, live: live, pathBox: pathBox, drag: drag, tx: &tx) { v, done, tx in
-                            handler(&s, v, done, &tx)
-                        }
-                    }
-                    .onStep { s, delta, tx in
-                        let next = b.stepBy(live.value, delta: delta)
-                        live.value = next
-                        handler(&s, next, true, &tx)
-                    }
-                    .onStepLimit { s, toMax, tx in
-                        let next = toMax ? b.max : b.min
-                        live.value = next
-                        handler(&s, next, true, &tx)
-                    }
-                    .onSetValue { s, target, tx in
-                        let next = b.valueFromA11y(live.value, target: target)
-                        live.value = next
-                        handler(&s, next, true, &tx)
-                    }
+        let spec = inner.spec()
+        let fraction = spec.frac(spec.value)
+        let before = GridTrack.new(0, fraction * 2)
+        let after = GridTrack.new(0, max(0, 1 - fraction) * 2)
+        let tracks: [GridTrack] = isKnobless ? [before, after] : [before, .fixed(chrome.knob), after]
+        var track: El<State> = chrome.track(k, columns: tracks.count)
+        if isMixed || isKnobless { track = k.focusRingState(track, 2, 2, visualState == .focus) }
+        var visual = el().minW(chrome.knob).h(chrome.height).animate(k.motion.control)
+            .gridColumns(tracks).child(track)
+        if !isMixed {
+            var fill: El<State> = chrome.fill(k, column: 0, columns: isKnobless ? 1 : 2)
+            if !isKnobless { fill = fill.mr(chrome.knob / 2) }
+            visual = visual.child(fill)
+            if !isKnobless {
+                visual = visual.child(chrome.knobVisual(k, key: "knob").gridPlace(col: 1, row: 0))
             }
         }
+        let control = inner.content(chrome.sizeAndDim(visual, k)).build()
+        return chrome.wrap(control, label: hidesLabel ? nil : labelText, key: key, k)
+    }
+}
 
-        if let labelText, !hidesLabel {
-            var labelStyle = k.ty.small
-            labelStyle.lineHeight = 16.0
-            return col()
-                .key("\(key)-field")
-                .gap(4.0)
-                .itemsStart()
-                .child(
-                    text(labelText)
-                        .key("label")
-                        .font(labelStyle)
-                        .color(disabled ? c.textMuted : c.textBase)
-                        .a11yHidden()
-                )
-                .child(control)
+/// Two independent slider handles occupying one rail. Their hit regions split
+/// at the midpoint, even when both values coincide.
+public struct RangeSlider<State> {
+    private var inner: Headless.RangeSlider<State>
+    private var size: ControlSize = .regular
+    private var widthValue: Float = 180
+    private var fillsWidth = false
+    private var labelText: String?
+    private var hidesLabel = false
+    private var visualState: ControlVisualState = .rest
+
+    public init(_ key: String, low: Float, high: Float) {
+        inner = .init(key, low: low, high: high)
+    }
+    public init(key: String, low: Float, high: Float) { self.init(key, low: low, high: high) }
+    private func with(_ f: (inout Self) -> Void) -> Self { var c = self; f(&c); return c }
+    public func range(_ range: ClosedRange<Float>) -> Self { with { $0.inner = inner.range(range) } }
+    public func step(_ value: Float) -> Self { with { $0.inner = inner.step(value) } }
+    public func minGap(_ gap: Float) -> Self { with { $0.inner = inner.minGap(gap) } }
+    public func controlSize(_ size: ControlSize) -> Self { with { $0.size = size } }
+    public func width(_ width: Float) -> Self { with { $0.widthValue = width } }
+    public func fill(_ on: Bool = true) -> Self { with { $0.fillsWidth = on } }
+    public func label(_ label: String) -> Self { with { $0.labelText = label; $0.inner = inner.label(label) } }
+    public func hideLabel(_ on: Bool = true) -> Self { with { $0.hidesLabel = on } }
+    public func lowLabel(_ label: String) -> Self { with { $0.inner = inner.lowLabel(label) } }
+    public func highLabel(_ label: String) -> Self { with { $0.inner = inner.highLabel(label) } }
+    public func lowValueText(_ text: String) -> Self { with { $0.inner = inner.lowValueText(text) } }
+    public func highValueText(_ text: String) -> Self { with { $0.inner = inner.highValueText(text) } }
+    public func state(_ state: ControlVisualState) -> Self { with { $0.visualState = state } }
+    public func disabled(_ on: Bool = true) -> Self { on ? state(.disabled) : self }
+    public func onCancel(_ f: @escaping (inout State) -> Void) -> Self { with { $0.inner = inner.onCancel(f) } }
+    public func onCancelTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { with { $0.inner = inner.onCancelTx(f) } }
+    public func onCancelHandler(_ f: TxHandler) -> Self { with { $0.inner = inner.onCancelHandler(f) } }
+    public func onChange(_ f: @escaping (inout State, RangeHandle, Float, Bool) -> Void) -> Self {
+        with { $0.inner = inner.onChange(f) }
+    }
+    public func onChangeTx(_ f: @escaping (inout State, RangeHandle, Float, Bool, inout Tx) -> Void) -> Self {
+        with { $0.inner = inner.onChangeTx(f) }
+    }
+    public func onChangeHandler(_ f: RangeSliderChangeHandler) -> Self { with { $0.inner = inner.onChangeHandler(f) } }
+
+    public func build(_ k: Kit) -> El<State> {
+        let chrome = SliderChrome(size: size, width: widthValue, fills: fillsWidth, state: visualState)
+        let h = inner.knobSize(chrome.knob).fallbackWidth(chrome.width).disabled(chrome.disabled)
+        let spec = h.spec()
+        let lo = spec.frac(spec.low), hi = spec.frac(spec.high)
+        let mid = (lo + hi) / 2
+        let half = chrome.knob / 2
+        let fill: El<State> = el().key("fill-track").gridPlace(col: 1, cols: 2, row: 0).h(chrome.height)
+            .gridColumns([.new(0, lo * 2), .new(0, max(0, hi - lo) * 2), .new(0, max(0, 1 - hi) * 2)])
+            .a11yHidden().child(chrome.fill(k, column: 1, columns: 1))
+        func handle(_ kind: RangeHandle) -> El<State> {
+            let high = kind == .high
+            let name = high ? "high" : "low"
+            let share = high ? max(0, 1 - mid) : mid
+            let before = share > 0 ? (high ? max(0, hi - mid) : lo) / share : (high ? 1 : 0)
+            let after = share > 0 ? max(0, high ? (1 - hi) : (mid - lo)) / share : (high ? 0 : 1)
+            var anchor: El<State> = row().key("\(name)-anchor").gridPlace(col: 1, row: 0)
+                .h(chrome.height).a11yHidden().child(chrome.knobVisual(k, key: "\(name)-knob"))
+            if high { anchor = anchor.justifyEnd() }
+            return el().gridPlace(col: high ? 2 : 0, cols: 2, row: 0)
+                .gridColumns([.new(0, before * 2), .fixed(half), .new(0, after * 2)])
+                .h(chrome.height).child(anchor)
         }
-        return control
+        let rail: El<State> = el().gridColumns([
+            .fixed(half), .new(0, mid * 2), .new(0, max(0, 1 - mid) * 2), .fixed(half),
+        ]).minW(chrome.knob).h(chrome.height).animate(k.motion.control)
+            .child(chrome.track(k, columns: 4)).child(fill)
+        let control = h.container(chrome.sizeAndDim(rail, k)).lowHandle(handle(.low)).highHandle(handle(.high)).build()
+        return chrome.wrap(control, label: hidesLabel ? nil : labelText, key: h.key, k)
     }
 }

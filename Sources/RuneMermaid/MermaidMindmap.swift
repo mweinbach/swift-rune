@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -273,3 +274,4 @@ enum MindmapParser {
         c.label(p.label, center: p.at, font: font, color: text, align: .center)
     }
 }
+#endif

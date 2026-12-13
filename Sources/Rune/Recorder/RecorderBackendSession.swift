@@ -8,6 +8,9 @@ internal final class RecorderBackendSession: @unchecked Sendable {
         case resume
         case stop(CheckedReply<Result<Double, RecorderError>>)
         case cancel(CheckedReply<Void>)
+        #if os(Linux) || os(Windows)
+        case synchronize(CheckedReply<Void>)
+        #endif
     }
 
     final class CheckedReply<T: Sendable>: @unchecked Sendable {
@@ -66,6 +69,9 @@ internal final class RecorderBackendSession: @unchecked Sendable {
         switch cmd {
         case .stop(let reply): reply.send(result)
         case .cancel(let reply): reply.send(())
+        #if os(Linux) || os(Windows)
+        case .synchronize(let reply): reply.send(())
+        #endif
         case .pause, .resume: break
         }
     }
@@ -102,13 +108,7 @@ extension RecorderBackend {
     static func stop(_ session: RecorderBackendSession) -> Result<Double, RecorderError> {
         let reply = RecorderBackendSession.CheckedReply<Result<Double, RecorderError>>()
         session.send(.stop(reply))
-        #if os(Windows) || os(Linux)
-        // The desktop worker acknowledges every exit, including failed initialization.
-        // Wait for the encoder to publish the final file before reporting its result.
-        return reply.wait()
-        #else
         return reply.wait(timeout: replyPatience) ?? .failure("the recorder didn't stop")
-        #endif
     }
 
     static func finish(_ session: RecorderBackendSession) {
@@ -121,11 +121,7 @@ extension RecorderBackend {
     static func cancel(_ session: RecorderBackendSession) {
         let reply = RecorderBackendSession.CheckedReply<Void>()
         session.send(.cancel(reply))
-        #if os(Windows) || os(Linux)
-        reply.wait()
-        #else
         _ = reply.wait(timeout: replyPatience)
-        #endif
     }
 
     static func markRecorderThread() {

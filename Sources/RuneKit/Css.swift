@@ -9,11 +9,14 @@ public enum KitCSS {
         _ source: String,
         colorTransform: (Color) -> Color = { $0 }
     ) -> [Shadow] {
+        let layers = splitLayers(source)
         var result: [Shadow] = []
-        for layer in splitLayers(source) {
+        result.reserveCapacity(layers.count)
+        for layer in layers {
             guard !layer.isEmpty else { continue }
             var parsedColor: Color?
-            var numbers: [Float] = []
+            var lengths = SIMD4<Float>.zero
+            var lengthCount = 0
             var inset = false
 
             for token in layer.split(whereSeparator: \.isWhitespace) {
@@ -24,18 +27,16 @@ public enum KitCSS {
                     parsedColor = Color.hex(tok)
                 } else {
                     let numericStr = tok.hasSuffix("px") ? String(tok.dropLast(2)) : tok
-                    if let val = Float(numericStr) {
-                        numbers.append(val)
+                    if lengthCount < 4, let val = Float(numericStr) {
+                        lengths[lengthCount] = val
+                        lengthCount += 1
                     }
                 }
             }
 
             guard let c = parsedColor, c.a > 0.0 else { continue }
-            let x: Float = numbers.count > 0 ? numbers[0] : 0
-            let y: Float = numbers.count > 1 ? numbers[1] : 0
-            let blur: Float = numbers.count > 2 ? numbers[2] : 0
-            let spread: Float = numbers.count > 3 ? numbers[3] : 0
-            result.append(Shadow(x: x, y: y, blur: blur, spread: spread, color: colorTransform(c), inset: inset))
+            result.append(Shadow(x: lengths.x, y: lengths.y, blur: lengths.z, spread: lengths.w,
+                                 color: colorTransform(c), inset: inset))
         }
         return result
     }

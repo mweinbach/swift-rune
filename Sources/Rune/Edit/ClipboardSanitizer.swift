@@ -150,8 +150,49 @@ public enum ClipboardHTMLSanitizer: Sendable {
         }
     }
 
+    /// Recognize a complete CF_HTML envelope before adding one. Offsets are
+    /// measured in UTF-8 bytes and must land on scalar boundaries.
+    public static func isCFHTML(_ html: String) -> Bool {
+        guard html.hasPrefix("Version:") else { return false }
+        let bytes = html.utf8
+        var cursor = bytes.startIndex
+        func readLine() -> String? {
+            guard let newline = bytes[cursor...].firstIndex(of: 10) else { return nil }
+            var raw = bytes[cursor..<newline]
+            cursor = bytes.index(after: newline)
+            if raw.last == 13 { raw = raw.dropLast() }
+            return String(decoding: raw, as: UTF8.self)
+        }
+        guard let version = readLine(), version == "Version:0.9" || version == "Version:1.0" else { return false }
+        var headerEnd = cursor
+        var offsets: [String: Int] = [:]
+        fields: while let line = readLine(), !line.isEmpty, !line.hasPrefix("<"),
+                      let colon = line.firstIndex(of: ":") {
+            let name = String(line[..<colon])
+            switch name {
+            case "StartHTML", "EndHTML", "StartFragment", "EndFragment":
+                let raw = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard offsets[name] == nil, raw.utf8.allSatisfy({ (48...57).contains($0) }),
+                      let value = Int(raw) else { return false }
+                offsets[name] = value
+            case "StartSelection", "EndSelection", "SourceURL": break
+            default: break fields
+            }
+            headerEnd = cursor
+        }
+        guard let a = offsets["StartHTML"], let b = offsets["StartFragment"],
+              let c = offsets["EndFragment"], let d = offsets["EndHTML"],
+              bytes.distance(from: bytes.startIndex, to: headerEnd) <= a,
+              a <= b, b <= c, c <= d, d <= bytes.count else { return false }
+        return [a, b, c, d].allSatisfy { offset in
+            let index = bytes.index(bytes.startIndex, offsetBy: offset)
+            return index == bytes.endIndex || bytes[index] & 0xc0 != 0x80
+        }
+    }
+
     /// Packs an HTML fragment into the Windows `CF_HTML` clipboard payload format.
     public static func packCFHTML(_ fragment: String) -> Data {
+        if isCFHTML(fragment) { return Data(fragment.utf8) }
         let prefix = "<html>\r\n<body>\r\n<!--StartFragment-->"
         let suffix = "<!--EndFragment-->\r\n</body>\r\n</html>"
         let startHTML = 105
@@ -707,77 +748,52 @@ public final class SecretSlot: @unchecked Sendable {
     public static let refusedWipeMessage = "the clipboard refused the wipe"
 
     private let lock = NSLock()
-    private var _state: SecretState = .pending
-    private var holdsCount: UInt32 = 0
-    private var _cancelled = false
-    private var wroteRefused = false
-    public weak var route: (any SecretClipboardRoute)?
+    private var machine = SecretMachine.default
+    private weak var boundRoute: (any SecretClipboardRoute)?
+    private var hasBoundRoute = false
+
+    /// The first clipboard to receive a staged copy owns its cancellation
+    /// route. Replaying its slot on another board must not redirect a wipe.
+    public var route: (any SecretClipboardRoute)? {
+        get { lock.withLock { boundRoute } }
+        set { lock.withLock { boundRoute = newValue; hasBoundRoute = newValue != nil } }
+    }
+
+    internal func bindOnce(_ route: any SecretClipboardRoute) {
+        lock.withLock {
+            guard !hasBoundRoute else { return }
+            boundRoute = route
+            hasBoundRoute = true
+        }
+    }
 
     public init() {}
 
-    public var state: SecretState {
-        lock.lock()
-        defer { lock.unlock() }
-        return wroteRefused ? .failed(Self.refusedWipeMessage) : _state
+    public var state: SecretState { lock.withLock { machine.report.shown } }
+    public var isCancelled: Bool { lock.withLock { machine.isCancelled } }
+    internal var failedWrite: Bool { lock.withLock { machine.report.isFailedWrite } }
+
+    private func record(_ event: SecretMachineEvent) {
+        lock.withLock { _ = stepSecret(&machine, event: event) }
     }
 
-    public var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _cancelled
-    }
-
-    public func markHeld() {
-        lock.lock()
-        wroteRefused = false
-        _state = .holding
-        holdsCount &+= 1
-        lock.unlock()
-    }
+    public func markHeld() { record(.held) }
 
     public func markReleased(_ next: SecretState, wipeRefused: Bool = false) {
-        lock.lock()
-        wroteRefused = wipeRefused
-        _state = wipeRefused ? .failed(Self.refusedWipeMessage) : next
-        if holdsCount > 0 { holdsCount -= 1 }
-        lock.unlock()
+        record(.released(wipeRefused ? .refused : .said(next)))
     }
 
-    public func report(_ next: SecretState) {
-        lock.lock()
-        wroteRefused = false
-        _state = next
-        lock.unlock()
-    }
+    public func report(_ next: SecretState) { record(.report(next)) }
+    public func settleDroppedUnwritten() { record(.dropped) }
 
-    public func settleDroppedUnwritten() {
-        lock.lock()
-        if _state == .pending && !wroteRefused {
-            _state = _cancelled ? .cleared : .replaced
-        }
-        lock.unlock()
-    }
-
-    /// Cancels future writes and, if still holding (or replay failed while holding earlier write), requests a wipe.
     @discardableResult
     public func cancelAndRequestClear() -> Bool {
-        lock.lock()
-        let wasFailedWriteWithHold: Bool
-        if case .failed = _state, !wroteRefused, holdsCount > 0 {
-            wasFailedWriteWithHold = true
-        } else {
-            wasFailedWriteWithHold = false
+        let route: (any SecretClipboardRoute)? = lock.withLock {
+            stepSecret(&machine, event: .cancel).isEmpty ? nil : boundRoute
         }
-        let shouldClear = (!wroteRefused && _state == .holding) || wasFailedWriteWithHold
-        _cancelled = true
-        let targetRoute = route
-        lock.unlock()
-
-        if shouldClear, let targetRoute {
-            targetRoute.requestClear(slot: self)
-            return true
-        }
-        return false
+        guard let route else { return false }
+        route.requestClear(slot: self)
+        return true
     }
 }
 
@@ -832,7 +848,7 @@ public final class MemorySecretClipboardHost: SecretClipboardRoute, @unchecked S
     public var isWatching: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return heldSlot != nil && heldDueTime != nil
+        return heldRevision != nil
     }
 
     public var changeCount: UInt64 {
@@ -881,7 +897,6 @@ public final class MemorySecretClipboardHost: SecretClipboardRoute, @unchecked S
         now: Double = 0.0
     ) -> SecretClipboardHold {
         let slot = SecretSlot()
-        slot.route = self
         return submitSecret(secret, slot: slot, clearAfterSeconds: clearAfterSeconds, now: now)
     }
 
@@ -892,6 +907,7 @@ public final class MemorySecretClipboardHost: SecretClipboardRoute, @unchecked S
         clearAfterSeconds: Double? = 30.0,
         now: Double = 0.0
     ) -> SecretClipboardHold {
+        slot.bindOnce(self)
         if slot.isCancelled {
             slot.settleDroppedUnwritten()
             return SecretClipboardHold(slot: slot)
@@ -916,10 +932,9 @@ public final class MemorySecretClipboardHost: SecretClipboardRoute, @unchecked S
         heldDueTime = clearAfterSeconds.map { now + max(0, $0) }
         lock.unlock()
 
-        if prevSlot !== slot {
-            prevSlot?.markReleased(.replaced)
-        }
+        prevSlot?.markReleased(.replaced)
         slot.markHeld()
+        if slot.isCancelled { requestClear(slot: slot) }
         return SecretClipboardHold(slot: slot)
     }
 
@@ -938,20 +953,30 @@ public final class MemorySecretClipboardHost: SecretClipboardRoute, @unchecked S
 
     /// Advances time and fires due expiration if the current hold is still intact on the clipboard.
     public func tick(now: Double) {
+        finishHold(at: now, requested: nil)
+    }
+
+    public func requestClear(slot: SecretSlot) {
+        finishHold(at: nil, requested: slot)
+    }
+
+    private func finishHold(at now: Double?, requested slot: SecretSlot?) {
         lock.lock()
-        guard let due = heldDueTime, now >= due else {
-            lock.unlock()
-            return
-        }
-        if unreadable {
-            lock.unlock()
-            return
-        }
+        guard heldRevision != nil else { lock.unlock(); return }
+        if let now {
+            guard let due = heldDueTime, now >= due else { lock.unlock(); return }
+        } else if slot !== heldSlot { lock.unlock(); return }
         let target = heldSlot
-        let stillOurs = isOursLocked()
+        let stillOurs = !unreadable && isOursLocked()
         let behavior = wipeBehavior
-        if behavior == .noop && stillOurs {
-            // Wipe did nothing: hold and its timeout remain alive until a subsequent clear succeeds.
+        // A replay can fail after a successful write on this board. Its
+        // failed clear must leave the original timeout and alarm untouched.
+        if slot?.failedWrite == true && (!stillOurs || behavior != .normal) {
+            lock.unlock()
+            return
+        }
+        // A no-op simulated write is retryable up to the original deadline.
+        if now == nil, behavior == .noop, stillOurs, heldDueTime != nil {
             lock.unlock()
             return
         }
@@ -965,52 +990,16 @@ public final class MemorySecretClipboardHost: SecretClipboardRoute, @unchecked S
         heldDueTime = nil
         wipeBehavior = .normal
         lock.unlock()
-
         if !stillOurs {
             target?.markReleased(.replaced)
-        } else if behavior == .refuse {
+        } else if behavior != .normal {
             target?.markReleased(.failed(SecretSlot.refusedWipeMessage), wipeRefused: true)
         } else {
             target?.markReleased(.cleared)
         }
     }
 
-    public func requestClear(slot: SecretSlot) {
-        lock.lock()
-        guard let active = heldSlot, active === slot else {
-            lock.unlock()
-            return
-        }
-        if unreadable {
-            lock.unlock()
-            return
-        }
-        let stillOurs = isOursLocked()
-        let behavior = wipeBehavior
-        if behavior == .noop && stillOurs {
-            // Failed/no-op clear leaves the hold & scheduled expiry intact (`hold_tests.rs:169`).
-            lock.unlock()
-            return
-        }
-        if stillOurs && behavior == .normal {
-            currentText = nil
-            revision &+= 1
-            wipeAttempts &+= 1
-        }
-        heldSlot = nil
-        heldRevision = nil
-        heldDueTime = nil
-        wipeBehavior = .normal
-        lock.unlock()
-
-        if !stillOurs {
-            slot.markReleased(.replaced)
-        } else if behavior == .refuse {
-            slot.markReleased(.failed(SecretSlot.refusedWipeMessage), wipeRefused: true)
-        } else {
-            slot.markReleased(.cleared)
-        }
-    }
+    deinit { heldSlot?.markReleased(.replaced) }
 
     private func isOursLocked() -> Bool {
         guard heldRevision == revision, let text = currentText else { return false }

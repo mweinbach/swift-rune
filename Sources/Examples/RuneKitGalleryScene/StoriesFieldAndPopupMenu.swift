@@ -70,6 +70,7 @@ public func mountLiveFieldMenu(_ s: GalleryState, _ k: Kit, layer: inout [El<Gal
         case .item(let i): menu = menu.item(i)
         case .separator: menu = menu.separator()
         case .label(let l): menu = menu.groupLabel(l)
+        case .custom(let row): menu = menu.custom(row)
         }
     }
     _ = menu.build(kit: k, layer: &layer)
@@ -148,6 +149,7 @@ public func menuFieldMenuFallback(_ s: GalleryState, _ k: Kit, _ layer: inout [E
             case .item(let i): menu = menu.item(i)
             case .separator: menu = menu.separator()
             case .label(let l): menu = menu.groupLabel(l)
+            case .custom(let row): menu = menu.custom(row)
             }
         }
         preview = menu.build(kit: k, layer: &layer)

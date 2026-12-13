@@ -67,19 +67,6 @@ public final class WindowsDecodedPicture: @unchecked Sendable {
     }
 }
 
-internal final class WindowsDecodedUploader {
-    let handle: OpaquePointer
-
-    init() throws {
-        guard let handle = rune_win_plane_uploader_create() else {
-            throw NativeSurfaceError.importFailed("unable to allocate a Windows video plane uploader")
-        }
-        self.handle = handle
-    }
-
-    deinit { rune_win_plane_uploader_destroy(handle) }
-}
-
 extension NativeSurface {
     internal func pushDecoded(_ picture: WindowsDecodedPicture, frameId: UInt64) -> Bool {
         let frame = NativeSurfaceVideoFrame(id: frameId, size: (picture.width, picture.height), format: picture.format,

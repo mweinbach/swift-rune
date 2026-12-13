@@ -48,7 +48,9 @@ extension Runtime {
     /// Some element hears key releases (`El.onKeyUp` or `El.keyLayerUp`), so a host maps them to
     /// logical keys (`RuntimeCore::wants_key_up`; `prune.rs` counts `key_layer_up` since `1e4bd1e79`).
     public var wantsKeyUp: Bool {
-        flatNodes.contains { node in
+        if onKeyUpCapture != nil || needsCommit { return true }
+        return inputCandidates(\.keyUps).contains { index in
+            let node = flatNodes[index]
             guard node.el.hasAuthoredHandlers else { return false }
             let h = node.el.handlers
             return h.onKeyUp != nil || h.keyLayerUp != nil
@@ -59,7 +61,7 @@ extension Runtime {
     /// order with `El.keyLayer` or `El.keyLayerUp` (`focus/keys.rs::active_key_layer`). Layers inside
     /// an `El.inert` subtree or behind an active modal are inactive.
     internal func activeKeyLayer() -> Int? {
-        for i in flatNodes.indices.reversed() {
+        for i in inputCandidates(\.keyLayers).reversed() {
             guard flatNodes[i].el.hasAuthoredHandlers else { continue }
             let hasLayer = flatNodes[i].el.handlers.keyLayer != nil || flatNodes[i].el.handlers.keyLayerUp != nil
             guard hasLayer, hoverAllowed(i), !subtreeExiting(i) else { continue }
@@ -104,8 +106,8 @@ extension Runtime {
         let prevDir = sync2921.activeKeyDirection
         sync2921.activeKeyDirection = flatNodes[layer].flow == .rtl ? .rtl : .ltr
         defer { sync2921.activeKeyDirection = prevDir }
-        var tx = makeTx(at: now, physicalKey: physicalKey, isRepeat: isRepeat)
-        let taken = f(&state, ev, &tx)
+        var tx = makeKeyTx(at: now, physicalKey: physicalKey, isRepeat: isRepeat, source: layer)
+        let taken = invokeInputHandler(&tx, onFailure: true) { state, tx in f(&state, ev, &tx) }
         let consumed = Tx.took(taken, &tx)
         applyTx(tx, at: now, markDirtyIfNotLiveOnly: consumed && !tx.liveOnlyRequested, liveOnlyLabel: "keyLayer")
         return consumed
@@ -147,8 +149,8 @@ extension Runtime {
         let prevDir = sync2921.activeKeyDirection
         sync2921.activeKeyDirection = flatNodes[layer].flow == .rtl ? .rtl : .ltr
         defer { sync2921.activeKeyDirection = prevDir }
-        var tx = makeTx(at: now, physicalKey: inputMachines.activePhysicalKey)
-        let taken = f(&state, ev, &tx)
+        var tx = makeKeyTx(at: now, physicalKey: inputMachines.activePhysicalKey, source: layer)
+        let taken = invokeInputHandler(&tx, onFailure: true) { state, tx in f(&state, ev, &tx) }
         let consumed = Tx.took(taken, &tx)
         applyTx(tx, at: now, markDirtyIfNotLiveOnly: consumed, why: why)
         if consumed {

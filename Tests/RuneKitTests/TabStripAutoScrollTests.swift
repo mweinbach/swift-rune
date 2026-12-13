@@ -87,7 +87,7 @@ struct TabStripAutoScrollTests {
         #expect(to > from)
         runtime.pointerUp(at: edge, at: 0.132)
         runtime.frame(at: 0.155)
-        #expect(runtime.state.drops == [TabReorder(from: from, to: to)])
+        #expect(runtime.state.drops == [TabReorder(id: "2", from: from, to: to)])
         #expect(abs(offset() - 72) < 0.001)
 
         let nextTab = try #require(runtime.element(byKey: "strip-tab-4")).rect

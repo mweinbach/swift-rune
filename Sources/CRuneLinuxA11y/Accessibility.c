@@ -16,9 +16,11 @@ typedef struct {
     RuneA11yWindow *window;
     char *target, *text, *shortcut;
     int text_length;
+    guint64 text_generation;
     PangoLogAttr *text_attrs;
     RuneA11yProperties properties;
     GArray *text_cells;
+    GArray *spelling; /* pairs of start/end character offsets in logical order */
     guint64 states;
     guint generation;
 } RuneAccessible;
@@ -38,8 +40,10 @@ struct RuneA11yWindow {
 };
 
 typedef struct {
-    char *target, *text;
+    RuneAccessible *sender;
+    char *text;
     int kind, start, end;
+    guint64 text_generation;
     double number;
 } ActionRequest;
 
@@ -55,12 +59,15 @@ static guint bus_generation, status_revision;
 #define REGISTRY_NAME "org.a11y.atspi.Registry"
 #define REGISTRY_PATH "/org/a11y/atspi/registry"
 
+static void free_request(ActionRequest *request);
+
 static void update_demand(void) {
     gboolean needed = !access_bus || desktop_enabled || g_hash_table_size(readers) || g_hash_table_size(listeners);
     if (tree_required == needed) return;
     tree_required = needed;
     for (GSList *i = windows; i; i = i->next) {
         RuneA11yWindow *window = i->data;
+        if (!needed) g_queue_clear_full(&window->requests, (GDestroyNotify)free_request);
         if (needed && window->project) window->project(window->project_context);
         window->wake(window->wake_context);
     }
@@ -394,7 +401,13 @@ static AtkRole at_role(const char *role) {
         {"menu-item-radio", ATK_ROLE_RADIO_MENU_ITEM}, {"password-input", ATK_ROLE_PASSWORD_TEXT}, {"multiline-text-input", ATK_ROLE_TEXT},
         {"mark", ATK_ROLE_MARK}, {"code", ATK_ROLE_STATIC}, {"blockquote", ATK_ROLE_BLOCK_QUOTE},
         {"table", ATK_ROLE_TABLE}, {"searchbox", ATK_ROLE_ENTRY}, {"spinbutton", ATK_ROLE_SPIN_BUTTON},
-        {"article", ATK_ROLE_ARTICLE}, {"terminal", ATK_ROLE_TERMINAL}
+        {"article", ATK_ROLE_ARTICLE}, {"terminal", ATK_ROLE_TERMINAL},
+        {"document", ATK_ROLE_DOCUMENT_FRAME}, {"window", ATK_ROLE_WINDOW}, {"canvas", ATK_ROLE_CANVAS},
+        {"tabpanel", ATK_ROLE_PANEL}, {"rowgroup", ATK_ROLE_GROUPING}, {"timer", ATK_ROLE_TIMER},
+        {"meter", ATK_ROLE_LEVEL_BAR}, {"paragraph", ATK_ROLE_PARAGRAPH}, {"note", ATK_ROLE_COMMENT},
+        {"description-list", ATK_ROLE_DESCRIPTION_LIST}, {"term", ATK_ROLE_DESCRIPTION_TERM},
+        {"definition", ATK_ROLE_DESCRIPTION_VALUE}, {"log", ATK_ROLE_LOG}, {"feed", ATK_ROLE_GROUPING},
+        {"list-marker", ATK_ROLE_STATIC}, {"scroll-bar", ATK_ROLE_SCROLL_BAR}
     };
     for (guint i = 0; i < G_N_ELEMENTS(map); ++i)
         if (strcmp(map[i].name, role) == 0) return map[i].role;
@@ -406,7 +419,8 @@ static GType type_for(AtkRole role, RuneA11yProperties properties) {
     case ATK_ROLE_ENTRY: case ATK_ROLE_TEXT: case ATK_ROLE_PASSWORD_TEXT: case ATK_ROLE_TERMINAL:
         return properties.actions & RUNE_AX_SET_TEXT ? rune_field_get_type() : rune_text_get_type();
     case ATK_ROLE_STATIC: case ATK_ROLE_HEADING: return rune_text_get_type();
-    case ATK_ROLE_SLIDER: case ATK_ROLE_PROGRESS_BAR: case ATK_ROLE_SPIN_BUTTON: return rune_range_get_type();
+    case ATK_ROLE_SLIDER: case ATK_ROLE_PROGRESS_BAR: case ATK_ROLE_SPIN_BUTTON:
+        return (properties.state & RUNE_AX_RANGE) ? rune_range_get_type() : rune_accessible_get_type();
 #if ATK_CHECK_VERSION(2, 12, 0)
     case ATK_ROLE_TABLE_CELL: case ATK_ROLE_COLUMN_HEADER: case ATK_ROLE_ROW_HEADER:
         return (properties.row_index >= 0 && properties.column_index >= 0)
@@ -437,6 +451,7 @@ static void finalize(GObject *obj) {
     g_free(node->target);
     g_free(node->text);
     g_free(node->text_attrs);
+    g_clear_pointer(&node->spelling, g_array_unref);
     g_free(node->shortcut);
     g_clear_pointer(&node->text_cells, g_array_unref);
     G_OBJECT_CLASS(rune_accessible_parent_class)->finalize(obj);
@@ -480,12 +495,22 @@ static void place_child(RuneAccessible *parent, RuneAccessible *child, int index
     g_signal_emit_by_name(parent, "children-changed::add", index, child);
 }
 
+static gboolean can_request(RuneAccessible *node, int kind) {
+    if (!tree_required || !node->window || !node->window->visible || !node->target ||
+        !(node->properties.actions & kind)) return FALSE;
+    /* aria-disabled controls can still advertise focus. */
+    return !(node->properties.state & RUNE_AX_DISABLED) ||
+           kind == RUNE_AX_SCROLL_INTO_VIEW || kind == RUNE_AX_FOCUS;
+}
+
 static gboolean queue_request(RuneAccessible *node, int kind, const char *text, double number, int start, int end) {
-    if (!node->window || !node->window->visible || !node->target || !(node->properties.actions & kind) ||
-        ((node->properties.state & RUNE_AX_DISABLED) && kind != RUNE_AX_SCROLL_INTO_VIEW)) return FALSE;
+    if (!can_request(node, kind)) return FALSE;
     ActionRequest *request = g_new0(ActionRequest, 1);
-    request->target = g_strdup(node->target);
+    /* Keep the exact ATK object until drain. A new object can reuse the same
+       author path after removal, while a relabel leaves this object valid. */
+    request->sender = g_object_ref(node);
     request->kind = kind;
+    request->text_generation = node->text_generation;
     request->text = g_strdup(text);
     request->number = number;
     request->start = start; request->end = end;
@@ -498,7 +523,7 @@ static gboolean queue_action(RuneAccessible *node, int kind, const char *text, d
 }
 
 static void free_request(ActionRequest *request) {
-    g_free(request->target);
+    g_object_unref(request->sender);
     g_free(request->text);
     g_free(request);
 }
@@ -555,29 +580,36 @@ static void component_iface(AtkComponentIface *iface) {
 #endif
 }
 
-static const char *const action_names[] = {"press", "focus", "increment", "decrement"};
+static const struct {
+    const char *name;
+    guint kind;
+} actions_by_index[] = {
+    {"press", RUNE_AX_PRESS}, {"focus", RUNE_AX_FOCUS},
+    {"increment", RUNE_AX_INCREMENT}, {"decrement", RUNE_AX_DECREMENT},
+    {"show context menu", RUNE_AX_SHOW_CONTEXT_MENU}
+};
 static int action_count(AtkAction *action) {
     guint bits = ((RuneAccessible *)action)->properties.actions;
     int n = 0;
-    for (guint i = 0; i < G_N_ELEMENTS(action_names); ++i) if (bits & (1u << i)) ++n;
+    for (guint i = 0; i < G_N_ELEMENTS(actions_by_index); ++i) if (bits & actions_by_index[i].kind) ++n;
     return n;
 }
 static int action_index(AtkAction *action, int lookup) {
     guint bits = ((RuneAccessible *)action)->properties.actions;
-    for (guint i = 0; i < G_N_ELEMENTS(action_names); ++i)
-        if ((bits & (1u << i)) && lookup-- == 0) return (int)i;
+    for (guint i = 0; i < G_N_ELEMENTS(actions_by_index); ++i)
+        if ((bits & actions_by_index[i].kind) && lookup-- == 0) return (int)i;
     return -1;
 }
 static const char *action_name(AtkAction *action, int requested) {
     int i = action_index(action, requested);
-    return i >= 0 ? action_names[i] : NULL;
+    return i >= 0 ? actions_by_index[i].name : NULL;
 }
 static const char *action_key(AtkAction *action, int requested) {
     return action_index(action, requested) == 0 ? ((RuneAccessible *)action)->shortcut : NULL;
 }
 static gboolean do_action(AtkAction *action, int requested) {
     int i = action_index(action, requested);
-    return i >= 0 && queue_action((RuneAccessible *)action, 1 << i, NULL, 0);
+    return i >= 0 && queue_action((RuneAccessible *)action, actions_by_index[i].kind, NULL, 0);
 }
 static void action_iface(AtkActionIface *iface) {
     iface->do_action = do_action; iface->get_n_actions = action_count;
@@ -714,7 +746,7 @@ static char *get_selection(AtkText *obj, int index, int *start, int *end) {
 static gboolean select_text(AtkText *obj, int start, int end) {
     int count = character_count(obj);
     if (end == -1) end = count;
-    if (start < 0 || start > end || end > count) return FALSE;
+    if (start < 0 || start > count || end < 0 || end > count) return FALSE;
     return queue_request((RuneAccessible *)obj, RUNE_AX_SELECT_TEXT, NULL, 0, start, end);
 }
 static gboolean set_selection(AtkText *obj, int index, int start, int end) {
@@ -733,7 +765,33 @@ static gboolean scroll_substring_to(AtkText *obj, int start, int end, AtkScrollT
     return scroll_to(ATK_COMPONENT(obj), type);
 }
 #endif
+static AtkAttributeSet *run_attributes(AtkText *text, int offset, int *start, int *end) {
+    RuneAccessible *node = (RuneAccessible *)text;
+    int length = character_count(text);
+    if (start) *start = 0;
+    if (end) *end = length;
+    if (!node->spelling || offset < 0 || offset > length || !length) return NULL;
+
+    // A query at the terminal insertion point addresses the preceding character.
+    const int32_t *bounds = (const int32_t *)node->spelling->data;
+    const int at = MIN(offset, length - 1);
+    guint low = 0, high = node->spelling->len;
+    while (low < high) {
+        guint mid = low + (high - low) / 2;
+        if (bounds[mid] <= at) low = mid + 1;
+        else high = mid;
+    }
+    if (start && low > 0) *start = bounds[low - 1];
+    if (end && low < node->spelling->len) *end = bounds[low];
+    if (!(low & 1u)) return NULL;
+    AtkAttribute *invalid = g_new(AtkAttribute, 1);
+    invalid->name = g_strdup("invalid");
+    invalid->value = g_strdup("spelling");
+    return g_slist_prepend(NULL, invalid);
+}
+
 static void text_iface(AtkTextIface *iface) {
+    iface->get_run_attributes = run_attributes;
     iface->get_text = get_text; iface->get_character_count = character_count;
     iface->get_character_at_offset = character_at;
     iface->get_character_extents = character_extents;
@@ -837,12 +895,12 @@ static AtkObject *get_root(void) { return ATK_OBJECT(application); }
 static const char *get_toolkit(void) { return "Rune"; }
 static const char *get_version(void) { return "1"; }
 
-static RuneA11yWindow *open_window(const char *title, int visible, RuneA11yWake wake, void *context, gboolean overlay) {
-    if (!wake || (!g_getenv("DBUS_SESSION_BUS_ADDRESS") && !g_getenv("AT_SPI_BUS_ADDRESS") && !g_getenv("DISPLAY"))) return NULL;
+int rune_ax_prepare(const char *title) {
+    if (!g_getenv("DBUS_SESSION_BUS_ADDRESS") && !g_getenv("AT_SPI_BUS_ADDRESS") && !g_getenv("DISPLAY")) return 0;
     if (!application) {
         AtkUtilClass *util = g_type_class_ref(ATK_TYPE_UTIL);
         /* Coexist with applications embedding Rune alongside a toolkit that owns ATK. */
-        if (atk_get_root()) { g_type_class_unref(util); return NULL; }
+        if (atk_get_root()) { g_type_class_unref(util); return 0; }
         AtkObject *(*old_root)(void) = util->get_root;
         const char *(*old_name)(void) = util->get_toolkit_name;
         const char *(*old_version)(void) = util->get_toolkit_version;
@@ -856,12 +914,17 @@ static RuneA11yWindow *open_window(const char *title, int visible, RuneA11yWake 
             util->get_root = old_root; util->get_toolkit_name = old_name; util->get_toolkit_version = old_version;
             g_clear_object(&application);
             g_type_class_unref(util);
-            return NULL;
+            return 0;
         }
         if (access_bus) refresh_listeners();
         watch_session_status();
         g_type_class_unref(util);
     }
+    return 1;
+}
+
+static RuneA11yWindow *open_window(const char *title, int visible, RuneA11yWake wake, void *context, gboolean overlay) {
+    if (!wake || !rune_ax_prepare(title)) return NULL;
     RuneA11yWindow *window = g_new0(RuneA11yWindow, 1);
     window->wake = wake;
     window->wake_context = context;
@@ -938,7 +1001,12 @@ void rune_ax_take_requests(RuneA11yWindow *window, RuneA11yAction consume, void 
     if (!window) return;
     ActionRequest *req;
     while ((req = g_queue_pop_head(&window->requests))) {
-        consume(context, req->target, req->kind, req->text, req->number, req->start, req->end);
+        RuneAccessible *sender = req->sender;
+        gboolean uses_offsets = req->kind == RUNE_AX_SELECT_TEXT || req->kind == RUNE_AX_REPLACE_TEXT;
+        if (sender->window == window && can_request(sender, req->kind) &&
+            (!uses_offsets || sender->text_generation == req->text_generation)) {
+            consume(context, sender->target, req->kind, req->text, req->number, req->start, req->end);
+        }
         free_request(req);
     }
     if (window->watch) rune_glib_watch_arm(window->watch);
@@ -971,8 +1039,10 @@ static void change_text(RuneAccessible *node, const char *value) {
         g_signal_emit_by_name(node, "text-changed::delete", 0, node->text_length);
     g_free(node->text);
     g_clear_pointer(&node->text_attrs, g_free);
+    g_clear_pointer(&node->spelling, g_array_unref);
     g_clear_pointer(&node->text_cells, g_array_unref);
     node->text = g_strdup(value);
+    node->text_generation++;
     node->text_length = value ? (int)g_utf8_strlen(value, -1) : 0;
     if (text_node && value && *value)
         g_signal_emit_by_name(node, "text-changed::insert", 0, node->text_length);
@@ -1023,7 +1093,7 @@ void rune_ax_node(RuneA11yWindow *w, const char *key, const char *parent_key, in
     AtkRole role = at_role(role_name);
     GType type = type_for(role, properties);
     RuneAccessible *node = g_hash_table_lookup(w->nodes, key);
-    if (node && G_OBJECT_TYPE(node) != type) {
+    if (node && (G_OBJECT_TYPE(node) != type || g_strcmp0(node->target, target))) {
         retire_node(node); g_hash_table_remove(w->nodes, key); node = NULL;
     }
     if (!node) {
@@ -1053,6 +1123,30 @@ void rune_ax_node(RuneA11yWindow *w, const char *key, const char *parent_key, in
     if (ATK_IS_VALUE(node) && old.value != properties.value)
         g_signal_emit_by_name(node, "value-changed", properties.value, node->text);
     place_child(parent, node, index);
+}
+
+void rune_ax_text_spelling(RuneA11yWindow *w, const char *key, const int32_t *pairs, int count) {
+    RuneAccessible *node = w && key ? g_hash_table_lookup(w->nodes, key) : NULL;
+    if (!node || !ATK_IS_TEXT(node)) return;
+    int length = character_count(ATK_TEXT(node));
+    if (!pairs || count < 0 || count > length || count > G_MAXINT / 2 ||
+        atk_object_get_role(ATK_OBJECT(node)) == ATK_ROLE_PASSWORD_TEXT) count = 0;
+    for (int i = 0; i < count; ++i) {
+        int a = pairs[2 * i], b = pairs[2 * i + 1];
+        if (a < 0 || a >= b || b > length || (i && a <= pairs[2 * i - 1])) {
+            count = 0;
+            break;
+        }
+    }
+    guint size = (guint)(2 * count);
+    if ((!size && !node->spelling) || (node->spelling && node->spelling->len == size &&
+        !memcmp(node->spelling->data, pairs, size * sizeof(*pairs)))) return;
+    g_clear_pointer(&node->spelling, g_array_unref);
+    if (size) {
+        node->spelling = g_array_sized_new(FALSE, FALSE, sizeof(*pairs), size);
+        g_array_append_vals(node->spelling, pairs, size);
+    }
+    g_signal_emit_by_name(node, "text-attributes-changed");
 }
 
 void rune_ax_text_geometry(RuneA11yWindow *w, const char *key, const RuneA11yTextCell *cells, int count) {

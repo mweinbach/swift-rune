@@ -12,9 +12,15 @@ extension Scene {
         anim: Anim<T>
     ) {
         guard let i = slot(id) else { return }
-        if !atBase(i, prop, target) {
+        let impulse: Bool
+        if case .uniform = anim.velocityRule { impulse = true }
+        else if case .decay = anim.curve { impulse = true }
+        else { impulse = anim.initialVelocity != nil }
+        if impulse || !atBase(i, prop, target) {
             ensureProp(i, prop)
             trackAnimate(i, prop, target, anim)
+        } else if anim.token != 0 {
+            store.eventCarry.push(.completed(token: anim.token, node: id, prop: prop.id, finished: true))
         }
         let bits = TraceIntent.forProp(prop.id)
         intent(id, bits, anim.curve.logicalDuration)
@@ -64,7 +70,7 @@ extension Scene {
     public mutating func landFrame(_ id: NodeId, _ frame: MotionRect) {
         guard let i = slot(id) else { return }
         let old = nodes[i].frame
-        if old == frame && nodes[i].path == nil && !store.isAnimating(id, Props.FRAME) {
+        if old == frame && !nodes[i].hasPath && !store.isAnimating(id, Props.FRAME) {
             return
         }
         if frame.width != old.width {
@@ -77,7 +83,7 @@ extension Scene {
         nodes[i].frame = frame
         // Only update an existing FRAME track; resting nodes read `nodes[i].frame` directly
         // without allocating a settled track in `store`.
-        if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] != nil || store.has(id, Props.FRAME) {
+        if hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] != nil || store.has(id, Props.FRAME) {
             trackSet(i, Props.FRAME, frame)
         }
         markDirty(i)
@@ -88,19 +94,28 @@ extension Scene {
         guard localDelta != .zero || screenDelta != .zero, let i = slot(id) else { return }
         if localDelta != .zero {
             nodes[i].frame = nodes[i].frame.translated(localDelta)
-            if let track = nodes[i].tracks[Int(Props.FRAME.id.rawValue)] {
+            if let track = hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] {
                 let edges = MotionLanes(localDelta.x, localDelta.y, localDelta.x, localDelta.y)
                 store.translateTrack(track, delta: edges, count: 4)
             }
             markDirty(i)
         }
-        if var path = nodes[i].path {
+        if var path = screenPath(i) {
             if carryTakeoff { path.start = path.start.translated(screenDelta) }
             path.endLocal = path.endLocal.translated(localDelta)
             path.origin = Vec2(path.origin.x + screenDelta.x - localDelta.x, path.origin.y + screenDelta.y - localDelta.y)
-            nodes[i].path = path
+            setScreenPath(i, path)
             markDirty(i)
         }
+    }
+
+    /// The scrolling layout supplied the new endpoint. Move only the
+    /// takeoff by the distance the viewport glided under the launch.
+    package mutating func translateLaunchStart(_ id: NodeId, by delta: Vec2) {
+        guard delta != .zero, let i = slot(id), var path = screenPath(i) else { return }
+        path.start = path.start.translated(delta)
+        setScreenPath(i, path)
+        markDirty(i)
     }
 
     /// Sets a property immediately (direct manipulation).
@@ -108,6 +123,13 @@ extension Scene {
         if inFlightTo(id, prop, value) {
             return
         }
+        guard let i = slot(id), !atBase(i, prop, value) else { return }
+        trackSet(i, prop, value)
+    }
+
+    /// Immediately lands a property and clears its velocity, including when
+    /// the active trajectory was already headed toward the requested value.
+    public mutating func snap<T: Animatable>(_ id: NodeId, _ prop: Prop<T>, _ value: T) {
         guard let i = slot(id), !atBase(i, prop, value) else { return }
         trackSet(i, prop, value)
     }
@@ -130,8 +152,8 @@ extension Scene {
         } else {
             frameAtRest = n.frame
         }
-        return n.presence.isResting
-            && n.path == nil
+        return isResting(i)
+            && !n.hasPath
             && frameAtRest == frame
             && (store.activeLen == 0 || !store.isNodeAnimating(id))
     }
@@ -144,7 +166,7 @@ extension Scene {
 
     internal func hasTrack<T: Animatable>(_ i: Int, _ prop: Prop<T>) -> Bool {
         let pid = Int(prop.id.rawValue)
-        if nodes[i].tracks[pid] != nil {
+        if hotTracks[nodes[i].hotSlot][pid] != nil {
             return true
         }
         return store.has(nodes[i].id, prop)
@@ -167,7 +189,7 @@ extension Scene {
         switch prop.id {
         case Props.OPACITY.id:
             lanes[0] = n.opacity
-        case Props.UNIFORM_SCALE.id, Props.PRESENCE.id:
+        case Props.UNIFORM_SCALE.id, Props.PRESENCE.id, Props.PRESENCE_OPACITY.id:
             lanes[0] = 1.0
         case Props.SCALE.id:
             lanes[0] = n.baseScale2D.x
@@ -176,11 +198,11 @@ extension Scene {
             if let r = n.frame as? T { return r }
             lanes = n.frame.toLanes()
         case Props.CORNERS.id:
-            if let c = n.radius as? T { return c }
-            lanes = n.radius.toLanes()
+            if let c = nodeVisual(n).radius as? T { return c }
+            lanes = nodeVisual(n).radius.toLanes()
         case Props.FILL.id:
-            if let c = n.fill as? T { return c }
-            lanes = n.fill.toLanes()
+            if let c = nodeVisual(n).fill as? T { return c }
+            lanes = nodeVisual(n).fill.toLanes()
         case Props.BORDER.id:
             if let c = n.border as? T { return c }
             lanes = n.border.toLanes()
@@ -189,6 +211,10 @@ extension Scene {
             lanes[1] = n.baseOffset.y
         case Props.ROTATE.id:
             lanes[0] = n.baseRotate
+        case Props.ROTATE_Y.id:
+            lanes[0] = n.baseRotateY
+        case Props.ROTATE_X.id:
+            lanes[0] = n.baseRotateX
         case Props.BLUR_SCALAR.id, Props.BLUR.id:
             lanes[0] = n.baseBlur
         case Props.MASK.id:
@@ -201,7 +227,7 @@ extension Scene {
 
     internal func currentValue<T: Animatable>(_ i: Int, _ prop: Prop<T>) -> T? {
         let pid = Int(prop.id.rawValue)
-        guard let tid = nodes[i].tracks[pid] else { return nil }
+        guard let tid = hotTracks[nodes[i].hotSlot][pid] else { return nil }
         guard let (x, _) = sample(tid) else { return nil }
         var lanes = MotionLanes.zero
         for k in 0..<T.laneCount {
@@ -227,7 +253,8 @@ extension Scene {
 
     internal mutating func recordTrack(_ i: Int, _ propId: PropId, _ tid: TrackId, changed: Bool) {
         let pid = Int(propId.rawValue)
-        nodes[i].tracks[pid] = tid
+        store.tMeta[tid.indexInt].sceneOwned = true
+        hotTracks.set(&nodes[i].hotSlot, pid, tid)
         if changed {
             markChanged(i, propId)
         }

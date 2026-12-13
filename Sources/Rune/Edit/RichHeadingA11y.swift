@@ -38,13 +38,27 @@ public enum RichHeadingA11y {
         guard blocks.contains(where: \.isHeading) else {
             return (0..<count).map { Group(level: nil, lines: [$0], label: "") }
         }
+        return group(content: content, lineStarts: lineStarts, lineTexts: lineTexts, softBreaks: softBreaks) {
+            $0 < blocks.count ? blocks[$0] : .paragraph
+        }
+    }
+
+    // Editors use a sparse block store. Look up just the represented paragraphs.
+    internal static func group(
+        content: String,
+        lineStarts: [Int],
+        lineTexts: [String],
+        softBreaks: [Int],
+        blockAt: (Int) -> Block
+    ) -> [Group] {
+        let count = min(lineStarts.count, lineTexts.count)
         let bytes = Array(content.utf8)
         let soft = Set(softBreaks)
         var out: [Group] = []
         var open: (para: Int, group: Group)? = nil
         func flush() {
             guard var h = open?.group else { return }
-            while let last = h.label.last, last == "\n" || last == "\r" { h.label.removeLast() }
+            while let last = h.label.last, last == "\n" || last == "\r" || last == "\r\n" { h.label.removeLast() }
             out.append(h)
             open = nil
         }
@@ -60,7 +74,7 @@ public enum RichHeadingA11y {
                 if bytes[byteAt] == 0x0A { paraIdx += 1 }
                 byteAt += 1
             }
-            let blk = paraIdx < blocks.count ? blocks[paraIdx] : .paragraph
+            let blk = blockAt(paraIdx)
             guard let level = blk.headingLevel else {
                 flush()
                 out.append(Group(level: nil, lines: [k], label: ""))
@@ -69,11 +83,10 @@ public enum RichHeadingA11y {
             let continues = open.map { o in
                 o.para == paraIdx || (soft.contains(paraIdx) && o.para + 1 == paraIdx && o.group.level == level)
             } ?? false
-            if continues, var o = open {
-                o.para = paraIdx
-                o.group.lines.append(k)
-                o.group.label += lineTexts[k]
-                open = o
+            if continues {
+                open?.para = paraIdx
+                open?.group.lines.append(k)
+                open?.group.label += lineTexts[k]
             } else {
                 flush()
                 open = (paraIdx, Group(level: level, lines: [k], label: lineTexts[k]))

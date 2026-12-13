@@ -1,7 +1,8 @@
 import {decodeRuneScene} from './rune-web-packet.mjs';
+import {RunePoseScene, poseMagic} from './rune-web-pose.mjs';
 import {primitiveBounds} from './rune-webgl-layers.mjs';
 
-const fullMagic = 0x32475352, pagedMagic = 0x33475352, cycleMagic = 0x31435352;
+const fullMagic = 0x32475352, pagedMagic = 0x33475352, cycleMagic = 0x31435352, loopMagic = 0x32435352;
 
 function merge(a, b) {
     return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
@@ -61,7 +62,13 @@ export class RuneCycleScene {
     decode(memory, pointer, length, maxSize, atlasSequence) {
         const packet = new DataView(memory, pointer, length);
         const magic = length >= 4 ? packet.getUint32(0, true) : 0;
-        if (magic === cycleMagic) return this.patch(packet);
+        if (magic === poseMagic) {
+            this.kept = null;
+            this.poses ??= new RunePoseScene();
+            return this.poses.decode(packet, maxSize, atlasSequence);
+        }
+        this.poses = null;
+        if (magic === cycleMagic || magic === loopMagic) return this.patch(packet, magic === loopMagic);
         const marked = (magic === fullMagic || magic === pagedMagic) && length >= 60 && (packet.getUint32(12, true) & 64);
         this.kept = null;
         const scene = decodeRuneScene(memory, pointer, length - (marked ? 4 : 0), maxSize, atlasSequence);
@@ -69,27 +76,60 @@ export class RuneCycleScene {
             if (scene.surfaces.length) throw Error('Invalid surface in retained Rune cycle paint');
             this.serial = packet.getUint32(length - 4, true);
             // Filters and turns change pixels beyond an ordinary quad's bounds.
-            scene.retainCycleTarget = scene.clear[3] === 1;
+            scene.retainCycleTarget = scene.clear[3] === 1 && !(packet.getUint32(12, true) & 16384);
             for (let base = 17; scene.retainCycleTarget && base < scene.instances.length; base += 32) {
                 const kind = scene.instances[base];
                 if (kind >= 12 || (kind === 8 && (scene.instances[base - 4] !== 0 ||
-                    scene.instances[base + 1] > 0.05))) scene.retainCycleTarget = false;
+                    scene.instances[base + 1] > 0.05 || scene.instances[base + 2] >= 3))) scene.retainCycleTarget = false;
             }
             this.plan = null;
             this.planSlots = null;
             this.kept = {...scene, instances: scene.instances.slice(), clear: scene.clear.slice(),
+                // Never retain a view into the WASI response, including outline
+                // texels. A retained patch requires the same resident outline store.
+                outlines: scene.outlines && {...scene.outlines, first: scene.outlines.used, words: new Uint32Array()},
+                prewarmShaders: undefined,
                 glyphs: null, images: null, glyphPages: scene.glyphPages.map(page => ({...page, update: null})),
                 imagePages: scene.imagePages.map(page => ({...page, update: null})), duplicate: true};
         }
         return scene;
     }
 
-    patch(packet) {
+    // RSC2 carries complete instances. Unlike an opacity cycle, a loop may change
+    // geometry and bindings, so a previous scissor and draw plan cannot be reused.
+    patchInstances(packet, kept, count) {
+        if (count > kept.count || packet.byteLength !== 40 + count * 132) throw Error('Invalid Rune loop patch length');
+        const clear = new Float32Array(packet.buffer, packet.byteOffset + 24, 4);
+        if (!clear.every(Number.isFinite)) throw Error('Invalid Rune loop clear color');
+        const words = new Uint32Array(packet.buffer, packet.byteOffset + 40, count * 33);
+        const floats = new Float32Array(words.buffer, words.byteOffset, words.length);
+        const runs = [];
+        let previous = -1;
+        for (let i = 0; i < words.length; i += 33) {
+            const index = words[i];
+            if (index <= previous || index >= kept.count || floats[i + 18] !== kept.instances[index * 32 + 17] ||
+                !floats.subarray(i + 1, i + 5).every(Number.isFinite)) throw Error('Invalid Rune loop slot');
+            if (index === previous + 1 && runs.length) runs.at(-1)[1]++;
+            else runs.push([index, index + 1]);
+            previous = index;
+        }
+        // Commit only after validating the entire update. Copy bits verbatim,
+        // including packed integer lanes that are not finite floating point.
+        const dst = new Uint32Array(kept.instances.buffer, kept.instances.byteOffset, kept.instances.length);
+        for (let i = 0; i < words.length; i += 33) dst.set(words.subarray(i + 1, i + 33), words[i] * 32);
+        kept.clear.set(clear);
+        kept.retainCycleTarget = false;
+        this.plan = this.planSlots = null;
+        return {...kept, cycleRuns: runs, damage: null, loopPatch: true};
+    }
+
+    patch(packet, extended = false) {
         const kept = this.kept;
         if (!kept || packet.byteLength < 24 || packet.getUint32(4, true) !== kept.width ||
             packet.getUint32(8, true) !== kept.height || packet.getUint32(12, true) !== this.serial ||
             packet.getUint32(16, true) !== kept.count) throw Error('Missing matching Rune cycle paint');
         const count = packet.getUint32(20, true);
+        if (extended) return this.patchInstances(packet, kept, count);
         if (!count || count > kept.count || packet.byteLength !== 24 + count * 24)
             throw Error('Invalid Rune cycle patch length');
         const words = new Uint32Array(packet.buffer, packet.byteOffset + 24, count * 6);

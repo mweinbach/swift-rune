@@ -31,23 +31,63 @@ enum Win32WindowLook: Equatable {
     }
 }
 
+extension Runtime {
+    /// An occluded window must eventually check for exposure if its last
+    /// submitted picture contains a moving loop. Offscreen, stopped and
+    /// expired tracks do not keep a window awake.
+    var loopsShown: Bool {
+        if shaderClocksActive || caretBlinkMachine.isPulsing { return true }
+        guard !reducedMotion else { return false }
+        if animatedIconsShown { return true }
+        guard !loopRuntime.tracks.isEmpty else { return false }
+        if let commands = paintCommands, commands.serial == cyclePaint.serial {
+            return commands.visibleLoops.contains { id in
+                loopRuntime.tracks[id]?.isActive(at: scene.store.nodeTime(id)) == true
+            }
+        }
+        return loopRuntime.tracks.contains { id, track in
+            kitHooks.unseenPresence.frameById[id]?.inView == true &&
+            track.isActive(at: scene.store.nodeTime(id))
+        }
+    }
+}
+
 /// Window changes received while covered still reach the compositor after a quiet period.
 /// The upper bound keeps a continuous producer from postponing that settled picture indefinitely.
-struct Win32CoveredDraw: Equatable {
-    private var first: Double?
-    private(set) var deadline: Double?
+enum Win32CoveredDraw: Equatable {
+    case current
+    case owed(first: Double, at: Double)
+    case drawing
+
+    init() { self = .current }
+
+    var deadline: Double? {
+        if case let .owed(_, at) = self { return at }
+        return nil
+    }
 
     mutating func asked(at time: Double) {
-        let first = first ?? time
-        self.first = first
-        deadline = min(first + 1, time + 0.25)
+        switch self {
+        case .current: self = .owed(first: time, at: time + 0.25)
+        case .owed(let first, _): self = .owed(first: first, at: min(first + 1, time + 0.25))
+        case .drawing: break
+        }
     }
 
     func isDue(at time: Double) -> Bool { deadline.map { time >= $0 } ?? false }
 
+    /// Once due, keep the frame eligible while waiting for a DXGI slot. Input received
+    /// during this wait belongs in the same frame and must not restart the quiet period.
+    mutating func beginIfDue(at time: Double) -> Bool {
+        if isDue(at: time) { self = .drawing }
+        return self == .drawing
+    }
+
+    mutating func drawn() { self = .current }
+
     mutating func takeDue(at time: Double) -> Bool {
-        guard isDue(at: time) else { return false }
-        self = .init()
+        guard beginIfDue(at: time) else { return false }
+        drawn()
         return true
     }
 }

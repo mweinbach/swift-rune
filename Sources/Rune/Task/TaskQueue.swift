@@ -31,10 +31,18 @@ extension RuneTask {
         name: String,
         each: @escaping @Sendable (T) throws -> ControlFlow
     ) -> Queue<T> {
+        #if os(WASI)
+        Queue(inner: QueueInner(name: name, each: each, webPool: .shared))
+        #else
         queue(name: name, each: each, spawner: { name, work in
-            RuneTask.spawn(name: name, work: work)
-            return true
+            do {
+                try RuneTask.spawnPooled(name: name, work: work)
+                return true
+            } catch {
+                return false
+            }
         })
+        #endif
     }
 
     /// `queue` with the worker spawner injected. The spawner returns `false` when no worker
@@ -64,7 +72,7 @@ public struct Queue<T: Sendable>: Sendable {
     }
 }
 
-/// Native inner state (`queue::native::Inner`): the inbox behind one lock.
+/// One inbox per channel, shared across copies of the sender.
 final class QueueInner<T: Sendable>: @unchecked Sendable {
     typealias Handler = @Sendable (T) throws -> ControlFlow
 
@@ -78,17 +86,34 @@ final class QueueInner<T: Sendable>: @unchecked Sendable {
     }
 
     let name: String
-    private let spawner: QueueSpawner
+    private enum Backend {
+        case worker(QueueSpawner)
+        case web(WebTaskPool)
+    }
+    private let backend: Backend
     private let lock = NSLock()
     private var state: Inbox
 
     init(name: String, each: @escaping Handler, spawner: @escaping QueueSpawner) {
         self.name = name
-        self.spawner = spawner
+        self.backend = .worker(spawner)
         self.state = Inbox(pending: QueueDeque(), each: each, draining: false)
     }
 
+    init(name: String, each: @escaping Handler, webPool: WebTaskPool) {
+        self.name = name
+        self.backend = .web(webPool)
+        self.state = Inbox(each: each)
+    }
+
     func send(_ value: T) -> Result<Void, SendError<T>> {
+        switch backend {
+        case .worker(let spawner): return send(value, spawner: spawner)
+        case .web(let pool): return send(value, pool: pool)
+        }
+    }
+
+    private func send(_ value: T, spawner: QueueSpawner) -> Result<Void, SendError<T>> {
         lock.lock()
         defer { lock.unlock() }
         if !state.draining {
@@ -98,6 +123,48 @@ final class QueueInner<T: Sendable>: @unchecked Sendable {
         }
         state.pending.pushBack(value)
         return .success(())
+    }
+
+    private func send(_ value: T, pool: WebTaskPool) -> Result<Void, SendError<T>> {
+        lock.lock()
+        guard state.each != nil else {
+            lock.unlock()
+            return .failure(SendError(value))
+        }
+        let schedule = !state.draining
+        state.draining = true
+        state.pending.pushBack(value)
+        lock.unlock()
+        // A browser message can arrive outside a frame, including from a
+        // promise callback. Wake its handler without waiting for more input.
+        if schedule { pool.serve { [self] in drainWebMessage() } }
+        else { pool.pump() }
+        return .success(())
+    }
+
+    private func drainWebMessage() -> WebTaskPool.DrainResult {
+        lock.lock()
+        guard let each = state.each, let value = state.pending.popFront() else {
+            state.draining = false
+            lock.unlock()
+            return .done
+        }
+        lock.unlock()
+        let flow = (try? each(value)) ?? .break
+        lock.lock()
+        if flow == .break {
+            state.each = nil
+            state.draining = false
+            var dropped = state.pending
+            state.pending = QueueDeque()
+            lock.unlock()
+            dropped.removeAll()
+            return .done
+        }
+        let more = !state.pending.isEmpty
+        state.draining = more
+        lock.unlock()
+        return more ? .more : .done
     }
 
     private func drain() {

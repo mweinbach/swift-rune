@@ -81,9 +81,31 @@ public struct PlaygroundTrigger<State> {
     }
 }
 
-public enum PlaygroundLookupError: Error, Equatable, Sendable {
+public enum PlaygroundLookupError: LocalizedError, Equatable, Sendable {
     case unknownStory(name: String, available: [String])
     case unknownVariant(name: String, story: String, available: [String])
+
+    public var errorDescription: String? {
+        switch self {
+        case .unknownStory(let name, let available):
+            return "no story \(name.debugDescription) in the playground; it has: " + available.joined(separator: ", ")
+        case .unknownVariant(let name, let story, let available):
+            if available.isEmpty { return "\(story.debugDescription) has no variants" }
+            return "no variant \(name.debugDescription) of \(story.debugDescription); it has: " + available.joined(separator: ", ")
+        }
+    }
+}
+
+/// Resolve number first, then name. A story with no variants returns a regular lookup error
+/// for numeric input too, without constructing an empty closed range.
+internal func playgroundVariantIndex(_ query: String, story: String, names: [String]) throws -> Int {
+    if let number = Int(query), number >= 1, number <= names.count { return number - 1 }
+    if let match = names.firstIndex(where: { TextUTF8Key.equalBytes($0, query) })
+        ?? names.firstIndex(where: { playgroundMatchesASCII($0, query) })
+        ?? names.firstIndex(where: { playgroundMatchesCase($0, query) }) {
+        return match
+    }
+    throw PlaygroundLookupError.unknownVariant(name: query, story: story, available: names)
 }
 
 public struct PlaygroundVariant<State> {
@@ -178,8 +200,17 @@ public struct SceneMatrixCell: Sendable, Equatable {
     }
 }
 
+/// The story gallery attached with App.playground(_:). PlaygroundHost is the Swift host name.
+public typealias Playground<State> = PlaygroundHost<State>
+
 /// Built-in story/component `Playground` runner (`rune::playground::Playground`).
 public final class PlaygroundHost<State> {
+    public typealias Stage = PlaygroundStageLayout
+    public typealias Step = (inout State, inout Play<State>) -> Void
+
+    /// The stable form used in story links and command-line selection.
+    public static func slug(_ path: String) -> String { PlaygroundSlug.slug(for: path) }
+
     public internal(set) var stories: [PlaygroundStory<State>] = []
     public private(set) var knobs: [PlaygroundKnob] = []
     public private(set) var presets: [ViewportPreset] = [.compact, .medium, .wide]
@@ -235,7 +266,7 @@ public final class PlaygroundHost<State> {
         var resolved = story
         applyPendingAttachments(to: &resolved)
         stories.append(resolved)
-        if !resolved.isScene && !liveSpec.orderedPages.contains(where: { $0.path == resolved.path }) {
+        if !resolved.isScene && !liveSpec.orderedPages.contains(where: { TextUTF8Key.equalBytes($0.path, resolved.path) }) {
             let layout: PlaygroundStageLayout? = (resolved.stageConfig.size != nil || !resolved.stageConfig.centered)
                 ? (resolved.stageConfig.centered ? .center : .fill)
                 : nil
@@ -281,7 +312,7 @@ public final class PlaygroundHost<State> {
         label: String,
         action: @escaping (inout State, inout Tx) -> Void
     ) -> Self {
-        let trig = PlaygroundTrigger<State>(key: Character(key.lowercased()), label: label, action: action)
+        let trig = PlaygroundTrigger<State>(key: playgroundTriggerKey(key, label: label), label: label, action: action)
         if let idx = storyIndex(matching: scene) {
             stories[idx].triggers.append(trig)
         } else {
@@ -422,19 +453,18 @@ public final class PlaygroundHost<State> {
         sceneOrder: [String] = [],
         view: @escaping (State, inout Cx<State>) -> El<State>
     ) {
+        bindScenes(SceneRegistry(scenes, order: sceneOrder), view: view)
+    }
+
+    func bindScenes(
+        _ registry: SceneRegistry<State>,
+        view: @escaping (State, inout Cx<State>) -> El<State>
+    ) {
         var addedScenes: [PlaygroundStory<State>] = []
-        var orderedNames: [String] = []
-        orderedNames.reserveCapacity(scenes.count)
-        for name in sceneOrder where scenes[name] != nil && !orderedNames.contains(name) {
-            orderedNames.append(name)
-        }
-        for name in scenes.keys.sorted() where !orderedNames.contains(name) {
-            orderedNames.append(name)
-        }
-        for name in orderedNames {
+        for name in registry.names {
             if let filter = scenesFilter, !filter(name) { continue }
-            if stories.contains(where: { $0.path == name }) { continue }
-            let applyScene = scenes[name]!
+            guard !stories.contains(where: { TextUTF8Key.equalBytes($0.path, name) }),
+                  let applyScene = registry[name] else { continue }
             var story = PlaygroundStory<State>(
                 path: name,
                 isScene: true,
@@ -468,26 +498,14 @@ public final class PlaygroundHost<State> {
     }
 
     private func storyMatches(_ needle: String, _ story: PlaygroundStory<State>) -> Bool {
-        story.path == needle
-            || story.name == needle
-            || story.path.caseInsensitiveCompare(needle) == .orderedSame
-            || story.name.caseInsensitiveCompare(needle) == .orderedSame
-            || story.slug == needle
+        playgroundMatchesCase(story.path, needle)
+            || playgroundMatchesCase(story.name, needle)
+            || TextUTF8Key.equalBytes(story.slug, needle)
     }
 
     /// Exact path/name -> case-insensitive path/name -> slug match (`playground/open.rs`).
     public func storyIndex(matching query: String) -> Int? {
-        if let i = stories.firstIndex(where: { $0.path == query || $0.name == query }) {
-            return i
-        }
-        if let i = stories.firstIndex(where: {
-            $0.path.caseInsensitiveCompare(query) == .orderedSame
-                || $0.name.caseInsensitiveCompare(query) == .orderedSame
-        }) {
-            return i
-        }
-        let targetSlug = PlaygroundStory<State>.slug(for: query)
-        return stories.firstIndex(where: { $0.slug == query || $0.slug == targetSlug })
+        playgroundMatch(query, among: stories.indices, path: { self.stories[$0].path }, title: { self.stories[$0].name })
     }
 
     public func findStory(named query: String) -> PlaygroundStory<State>? {
@@ -524,23 +542,12 @@ public final class PlaygroundHost<State> {
         }
 
         if let idx = targetIndex {
-            selectedStoryPath = stories[idx].path
-            if let variant {
-                let storyObj = stories[idx]
-                if let oneBased = Int(variant), (1...storyObj.variants.count).contains(oneBased) {
-                    selectedVariantIndex = oneBased - 1
-                } else if let vIdx = storyObj.variants.firstIndex(where: { $0.name.caseInsensitiveCompare(variant) == .orderedSame }) {
-                    selectedVariantIndex = vIdx
-                } else {
-                    throw PlaygroundLookupError.unknownVariant(
-                        name: variant,
-                        story: storyObj.path,
-                        available: storyObj.variants.map(\.name)
-                    )
-                }
-            } else {
-                selectedVariantIndex = nil
+            let selected = stories[idx]
+            let picked = try variant.map {
+                try playgroundVariantIndex($0, story: selected.path, names: selected.variants.map(\.name))
             }
+            selectedStoryPath = selected.path
+            selectedVariantIndex = picked
         }
         isOpen = true
     }
@@ -556,7 +563,7 @@ public final class PlaygroundHost<State> {
         guard isOpen else { return }
         replayCount += 1
         if let story = currentStory {
-            for trig in story.triggers where trig.key.map({ Character($0.lowercased()) }) == "r" {
+            for trig in story.triggers where trig.key.map({ playgroundLetter($0) }) == "r" {
                 trig.action(&state, &tx)
                 triggersFired.append((story.path, "r"))
             }
@@ -566,12 +573,12 @@ public final class PlaygroundHost<State> {
     @discardableResult
     public func fireTrigger(_ key: Character, on state: inout State, tx: inout Tx) -> Bool {
         guard isOpen, let story = currentStory else { return false }
-        let lower = Character(key.lowercased())
+        let lower = playgroundLetter(key)
         if lower == "r" {
             replay(on: &state, tx: &tx)
             return true
         }
-        guard let trig = story.triggers.first(where: { $0.key.map({ Character($0.lowercased()) }) == lower }) else {
+        guard let trig = story.triggers.first(where: { $0.key.map({ playgroundLetter($0) }) == lower }) else {
             return false
         }
         trig.action(&state, &tx)
@@ -609,7 +616,7 @@ public final class PlaygroundHost<State> {
 
     public var currentStory: PlaygroundStory<State>? {
         guard let path = selectedStoryPath else { return stories.first }
-        return stories.first(where: { $0.path == path }) ?? stories.first
+        return stories.first(where: { TextUTF8Key.equalBytes($0.path, path) }) ?? stories.first
     }
 
     public var currentPreset: ViewportPreset {
@@ -635,6 +642,7 @@ public final class PlaygroundHost<State> {
                     }
                 )
                 // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`) as `tooling::runtime_for` applies them (#981).
+                rt.motionNeedsCause = true
                 rt.applyCapturePresets()
                 _ = rt.frame(at: 0)
                 let rootRect = rt.elements().first?.rect ?? [0, 0, 0, 0]

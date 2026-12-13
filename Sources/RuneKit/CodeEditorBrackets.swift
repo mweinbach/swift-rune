@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitCodeEditor
 import Foundation
 import Rune
 
@@ -270,3 +271,4 @@ internal func codeEditorHandleAutoCloseBackspace(_ edit: inout TextEdit) -> Bool
     }
     return true
 }
+#endif

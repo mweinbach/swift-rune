@@ -112,9 +112,10 @@ public:
         RuneUiaTextSnapshot s;
         HRESULT hr = source->readText(s);
         if (FAILED(hr)) return hr;
-        // Rune publishes only the value and selection for long, elided or incompletely
-        // shaped fields. Fully clipped shaped fields still have logical cells.
-        if (s.content->valueOnly) return runeCreateTextRange(source, *s.content, s.focus, s.focus, out);
+        // An elided or waiting layout can have no geometry yet. A long field
+        // with visible runs still supports hit-testing those runs.
+        if (s.content->valueOnly && s.content->cells.empty())
+            return runeCreateTextRange(source, *s.content, s.focus, s.focus, out);
         if (s.viewport.width <= 0 || s.viewport.height <= 0) return UIA_E_NOTSUPPORTED;
         if (s.content->text.empty()) return runeCreateTextRange(source, *s.content, 0, 0, out);
         const double x = point.x - s.screenX, y = point.y - s.screenY;

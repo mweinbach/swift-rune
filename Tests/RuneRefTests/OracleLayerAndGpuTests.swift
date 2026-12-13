@@ -164,6 +164,19 @@ struct OracleLayerAndGpuTests {
         #endif
     }
 
+    @Test func atlasCopyClampsColumnsWithoutChangingTheSourceStride() {
+        let generated = OracleAtlas(width: 37, height: 3, data: Array(0..<111))
+        var buffer = [UInt8](repeating: 207, count: 40 * 4)
+        let height = OracleGPU.mergeGeneratedAtlas(generated, into: &buffer, atlasWidth: 40, offsetX: 2, offsetY: 1)
+        #expect(height == 4)
+        for row in 0..<3 {
+            let start = (row + 1) * 40 + 2
+            #expect(buffer[(start - 1)] == 207)
+            #expect(buffer[start..<(start + 32)].elementsEqual(generated.data[(row * 37)..<(row * 37 + 32)]))
+            #expect(buffer[start + 32] == 207)
+        }
+    }
+
     @Test("gpu.rs: mergeGeneratedAtlas grows lazy 256 KiB glyph atlas cleanly (#2260)")
     func mergeGeneratedAtlasGrowsLazyAtlas() {
         let atlasWidth = GlyphAtlas.atlasSize

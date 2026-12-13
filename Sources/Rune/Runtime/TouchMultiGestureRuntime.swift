@@ -10,7 +10,7 @@ extension Runtime {
         var cur: Int? = startIdx
         while let i = cur, flatNodes.indices.contains(i) {
             let n = flatNodes[i]
-            if n.effectiveInert || subtreeExiting(i) { break }
+            if !hoverAllowed(i) || subtreeExiting(i) { break }
             if n.el.hasAuthoredHandlers && predicate(n.el.handlers) {
                 return n.path
             }
@@ -20,17 +20,9 @@ extension Runtime {
         return nil
     }
 
-    private func touchLocalPoint(path: String, at windowPos: Vec2) -> Vec2 {
-        guard let idx = nodeByPath[path] else { return windowPos }
-        let node = flatNodes[idx]
-        let rect = presentedRectByPath[path] ?? node.targetRect
-        let scale = max(1e-4, node.inheritedScale)
-        return Vec2((windowPos.x - rect.x) / scale, (windowPos.y - rect.y) / scale)
-    }
-
     /// Checks whether any element on the hit chain specifies `El.touchDragAxis(horizontal:)` (`99f1ac201`).
     internal func touchDragAxisConstraint(at point: Vec2) -> Bool? {
-        guard let startIdx = gestureStartIndex(at: point) else { return nil }
+        guard let startIdx = rawGestureStartIndex(at: point) else { return nil }
         var cur: Int? = startIdx
         while let i = cur, flatNodes.indices.contains(i) {
             let n = flatNodes[i]
@@ -47,7 +39,7 @@ extension Runtime {
 
     /// True if a plain `onDrag` element sits under `point`, suppressing long-press secondary menu (`99f1ac201`).
     internal func suppressesTouchLongPressMenu(at point: Vec2) -> Bool {
-        guard let startIdx = gestureStartIndex(at: point) else { return false }
+        guard let startIdx = rawGestureStartIndex(at: point) else { return false }
         var cur: Int? = startIdx
         while let i = cur, flatNodes.indices.contains(i) {
             let n = flatNodes[i]
@@ -62,190 +54,157 @@ extension Runtime {
         return false
     }
 
-    /// Intercepts multi-touch (2-finger pinch -> `onMagnify`, 2-finger pan -> `onWheel(touch: true)`,
-    /// 2-finger twist -> `onRotate`) and `El.onEdgeDrag` before single-finger touch handling.
-    /// Returns `true` when the touch event was consumed by multi-touch or edge-drag routing.
+    /// Retire the pending press exactly once while keeping the primary's
+    /// original scroll viewport. Extra contacts cannot start a second tap.
+    private func absorbExtraContact(_ point: TouchPoint, at now: Double) {
+        if sync2921.activeTouches.count < 13 { sync2921.activeTouches[point.id] = point }
+        guard var finger = slice2State.touchFinger,
+              case .pending(let scroll, _) = finger.mode else { return }
+        let caption = pressedPath == nil && isBareTitlebarDragRegion(at: finger.origin)
+        finger.mode = caption ? .cancelled : .multiPending(scroll: scroll)
+        finger.panFromCatch = true
+        slice2State.touchFinger = finger
+        cancelActiveEdgeDrag(at: now)
+        clearTitlebarPress()
+        cancelPointerForTouchHold(at: now)
+    }
+
+    /// Intercept contacts before single-finger scrolling and clicks. A
+    /// canvas at the midpoint can still take ownership after a declined pair.
     @discardableResult
     internal func interceptMultiOrEdgeTouch(id: UInt64, phase: TouchPhase, at pos: Vec2, time: Double) -> Bool {
         switch phase {
         case .started:
-            sync2921.activeTouches[id] = TouchPoint(id: id, pos: pos, startPos: pos, time: time)
-            if sync2921.activeTouches.count == 1 {
-                // Cancel any prior edge drag (e.g. mouse or lost touch) before arming the new touch candidate.
-                if sync2921.activeEdgeDrag != nil {
-                    cancelActiveEdgeDrag(at: time)
-                }
-                // Arm edge-drag candidate passively without blocking single-finger tap/scroll
-                // until inward slop is actually crossed (`edge_drag.rs` + `touch_machine.rs`).
-                _ = beginEdgeDragIfMatched(at: pos, touchId: id, mods: .none, at: time)
+            let point = TouchPoint(id: id, pos: pos, startPos: pos, time: time)
+            let otherId: UInt64
+            switch sync2921.touchMultiPhase {
+            case .idle:
+                if sync2921.activeEdgeDrag != nil { cancelActiveEdgeDrag(at: time) }
+                sync2921.activeTouches[id] = point
+                _ = beginEdgeDragIfMatched(at: pos, touchId: id, mods: inputMachines.currentMods, at: time)
                 let axis = touchDragAxisConstraint(at: pos)
                 sync2921.touchMultiPhase = .oneFinger(id: id, axisLocked: axis)
                 return false
+            case .oneFinger(let first, _):
+                guard first != id, sync2921.activeTouches[id] == nil else { return true }
+                if sync2921.activeEdgeDrag?.started == true ||
+                    touchInMenu() || touchInSelectDrag() || slice2State.touchFinger?.mode == .cancelled {
+                    absorbExtraContact(point, at: time)
+                    return true
+                }
+                otherId = first
+            case .draining:
+                if sync2921.activeTouches.count < 12 { sync2921.activeTouches[id] = point }
+                return true
+            case .postPinch(let remaining):
+                otherId = remaining
+            case .twoFinger:
+                return true
             }
-            if sync2921.activeTouches.count == 2 {
-                // Cancel any pending single-finger edge drag when second finger lands.
+            guard otherId != id, let other = sync2921.activeTouches[otherId] else { return true }
+            let mid = Vec2((other.pos.x + pos.x) * 0.5, (other.pos.y + pos.y) * 0.5)
+            let wheel = touchGestureOwnerPath(at: mid) { $0.onWheel != nil } != nil
+            let magnify = touchGestureOwnerPath(at: mid) { $0.onMagnify != nil } != nil
+            let rotate = touchGestureOwnerPath(at: mid) { $0.onRotate != nil } != nil
+            guard wheel || magnify || rotate else {
+                if case .oneFinger = sync2921.touchMultiPhase { absorbExtraContact(point, at: time) }
+                return true
+            }
+            let pair = TwoFingerGesture(other, point, wheel: wheel, magnify: magnify, twist: rotate)
+            let replacingSingle: Bool
+            if case .oneFinger = sync2921.touchMultiPhase { replacingSingle = true }
+            else { replacingSingle = false }
+            if sync2921.activeTouches.count > 1 {
+                sync2921.activeTouches.removeAll(keepingCapacity: true)
+                sync2921.activeTouches[otherId] = other
+            }
+            sync2921.activeTouches[id] = point
+            sync2921.touchMultiPhase = .twoFinger(pair)
+            if replacingSingle {
                 cancelActiveEdgeDrag(at: time)
-                let pts = Array(sync2921.activeTouches.values).sorted { $0.id < $1.id }
-                let a = pts[0]
-                let b = pts[1]
-                let mid = Vec2((a.pos.x + b.pos.x) * 0.5, (a.pos.y + b.pos.y) * 0.5)
-                let dist = max(1.0, hypotf(b.pos.x - a.pos.x, b.pos.y - a.pos.y))
-                let angle = atan2f(b.pos.y - a.pos.y, b.pos.x - a.pos.x)
-
-                let magOwner = touchGestureOwnerPath(at: mid) { $0.onMagnify != nil }
-                let wheelOwner = touchGestureOwnerPath(at: mid) { $0.onWheel != nil }
-                let rotOwner = touchGestureOwnerPath(at: mid) { $0.onRotate != nil }
-
-                // Only hijack into a two-finger canvas gesture when an eligible multi-touch
-                // handler exists; otherwise let single-touch contact tracking keep ownership.
-                guard magOwner != nil || wheelOwner != nil || rotOwner != nil else {
-                    return false
-                }
-
                 cancelSingleTouchForGestureTakeover(at: time)
-
-                if let magOwner {
-                    dispatchTouchMagnify(ownerPath: magOwner, delta: 0, mid: mid, phase: .began, at: time)
-                }
-                if let wheelOwner {
-                    dispatchTouchPanWheel(ownerPath: wheelOwner, dx: 0, dy: 0, mid: mid, phase: .began, at: time)
-                }
-                if let rotOwner {
-                    dispatchTouchRotate(ownerPath: rotOwner, degrees: 0, mid: mid, phase: .began, at: time)
-                }
-
-                sync2921.touchMultiPhase = .twoFinger(
-                    idA: a.id,
-                    idB: b.id,
-                    lastMid: mid,
-                    lastDist: dist,
-                    lastAngle: angle,
-                    magnifyOwner: magOwner,
-                    wheelOwner: wheelOwner,
-                    rotateOwner: rotOwner
-                )
-                return true
+                clearTitlebarPress()
             }
-            if case .twoFinger = sync2921.touchMultiPhase {
-                return true
-            }
-            return false
+            return true
 
         case .moved:
-            guard var tracked = sync2921.activeTouches[id] else { return false }
-            tracked.pos = pos
+            guard var tracked = sync2921.activeTouches[id] else { return true }
+            if pos.x.isFinite, pos.y.isFinite { tracked.pos = pos }
             tracked.time = time
             sync2921.activeTouches[id] = tracked
-
-            if sync2921.activeEdgeDrag?.touchId == id {
-                if advanceActiveEdgeDrag(to: pos, touchId: id, at: time) {
+            switch sync2921.touchMultiPhase {
+            case .oneFinger(let first, _):
+                guard first == id else { return true }
+                if touchInMenu() || touchInSelectDrag() { return false }
+                return sync2921.activeEdgeDrag?.touchId == id &&
+                    advanceActiveEdgeDrag(to: pos, touchId: id, at: time)
+            case .twoFinger(var pair):
+                guard let a = sync2921.activeTouches[pair.first], let b = sync2921.activeTouches[pair.second] else {
                     return true
                 }
-            }
-
-            if case let .twoFinger(idA, idB, lastMid, lastDist, lastAngle, magOwner, wheelOwner, rotOwner) = sync2921.touchMultiPhase,
-               let a = sync2921.activeTouches[idA],
-               let b = sync2921.activeTouches[idB] {
-                let mid = Vec2((a.pos.x + b.pos.x) * 0.5, (a.pos.y + b.pos.y) * 0.5)
-                let dist = max(1.0, hypotf(b.pos.x - a.pos.x, b.pos.y - a.pos.y))
-                let angle = atan2f(b.pos.y - a.pos.y, b.pos.x - a.pos.x)
-
-                let scaleDelta = (dist / max(1.0, lastDist)) - 1.0
-                if let magOwner, abs(scaleDelta) > 1e-4 {
-                    dispatchTouchMagnify(ownerPath: magOwner, delta: scaleDelta, mid: mid, phase: .changed, at: time)
-                }
-
-                let panDx = mid.x - lastMid.x
-                let panDy = mid.y - lastMid.y
-                if let wheelOwner, (abs(panDx) > 1e-4 || abs(panDy) > 1e-4) {
-                    dispatchTouchPanWheel(ownerPath: wheelOwner, dx: panDx, dy: panDy, mid: mid, phase: .changed, at: time)
-                }
-
-                var dAngle = angle - lastAngle
-                if dAngle > .pi { dAngle -= 2 * .pi }
-                if dAngle < -.pi { dAngle += 2 * .pi }
-                let deg = dAngle * (180.0 / .pi)
-                if let rotOwner, abs(deg) > 1e-3 {
-                    dispatchTouchRotate(ownerPath: rotOwner, degrees: deg, mid: mid, phase: .changed, at: time)
-                }
-
-                sync2921.touchMultiPhase = .twoFinger(
-                    idA: idA,
-                    idB: idB,
-                    lastMid: mid,
-                    lastDist: dist,
-                    lastAngle: angle,
-                    magnifyOwner: magOwner,
-                    wheelOwner: wheelOwner,
-                    rotateOwner: rotOwner
-                )
+                let samples = pair.move(a.pos, b.pos)
+                sync2921.touchMultiPhase = .twoFinger(pair)
+                dispatchTwoFinger(samples, at: time)
                 return true
+            case .postPinch, .draining, .idle: return true
             }
-            return false
 
         case .ended, .cancelled:
-            let wasCancelled = (phase == .cancelled)
-            sync2921.activeTouches.removeValue(forKey: id)
-
-            if sync2921.activeEdgeDrag?.touchId == id {
-                if endActiveEdgeDrag(at: pos, touchId: id, cancelled: wasCancelled, at: time) {
-                    if sync2921.activeTouches.isEmpty {
-                        sync2921.touchMultiPhase = .idle
-                    }
-                    return true
-                }
-            }
-
-            if case let .twoFinger(idA, idB, lastMid, _, _, magOwner, wheelOwner, rotOwner) = sync2921.touchMultiPhase,
-               (id == idA || id == idB) {
-                let endPhase: GesturePhase = wasCancelled ? .cancelled : .ended
-                if let magOwner {
-                    dispatchTouchMagnify(ownerPath: magOwner, delta: 0, mid: lastMid, phase: endPhase, at: time)
-                }
-                if let wheelOwner {
-                    dispatchTouchPanWheel(ownerPath: wheelOwner, dx: 0, dy: 0, mid: lastMid, phase: endPhase, at: time)
-                }
-                if let rotOwner {
-                    dispatchTouchRotate(ownerPath: rotOwner, degrees: 0, mid: lastMid, phase: endPhase, at: time)
-                }
+            guard sync2921.activeTouches.removeValue(forKey: id) != nil else { return true }
+            let cancelled = phase == .cancelled
+            switch sync2921.touchMultiPhase {
+            case .twoFinger(let pair):
+                let otherId = pair.first == id ? pair.second : pair.first
+                let remaining = sync2921.activeTouches[otherId]?.pos ?? pos
+                sync2921.touchMultiPhase = .postPinch(otherId)
+                dispatchTwoFinger(pair.end(lifted: pos, remaining: remaining, cancelled: cancelled), at: time)
+                return true
+            case .postPinch:
                 sync2921.touchMultiPhase = .idle
                 return true
+            case .draining:
+                if sync2921.activeTouches.isEmpty { sync2921.touchMultiPhase = .idle }
+                return true
+            case .idle: return true
+            case .oneFinger(let first, _):
+                guard first == id else { return true }
+                sync2921.touchMultiPhase = sync2921.activeTouches.isEmpty ? .idle : .draining
+                if sync2921.activeEdgeDrag?.touchId == id {
+                    return endActiveEdgeDrag(at: pos, touchId: id, cancelled: cancelled, at: time)
+                }
+                return false
             }
-
-            if sync2921.activeTouches.isEmpty {
-                sync2921.touchMultiPhase = .idle
-            }
-            return false
         }
     }
 
-    private func dispatchTouchMagnify(ownerPath: String, delta: Float, mid: Vec2, phase: GesturePhase, at now: Double) {
-        guard let idx = nodeByPath[ownerPath],
-              let handler = flatNodes[idx].el.handlers.onMagnify else { return }
-        let local = touchLocalPoint(path: ownerPath, at: mid)
-        let ev = MagnifyEvent(delta: delta, x: local.x, y: local.y, phase: phase)
-        var tx = makeTx(at: now)
-        _ = handler(&state, ev, &tx)
-        applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+    private func dispatchTwoFinger(_ samples: [TwoFingerGesture.Sample], at time: Double) {
+        let generation = gestureOwners.generation
+        for sample in samples {
+            if generation != gestureOwners.generation { return }
+            let phase = sample.phase
+            let point = sample.point
+            switch sample.delta {
+            case .pan(let delta):
+                let event = WheelEvent(dx: delta.x, dy: delta.y, phase: phase, x: point.x, y: point.y,
+                                       touch: true, time: time, cancelled: sample.cancelled)
+                deliverTouchWheel(event, point: point, hit: sample.hit, now: time)
+            case .pinch(let delta):
+                let event = MagnifyEvent(delta: delta, phase: phase, cancelled: sample.cancelled)
+                deliverMagnify(event, point: point, hit: sample.hit, now: time)
+            case .rotate(let degrees):
+                let event = RotateEvent(degrees: degrees, phase: phase, cancelled: sample.cancelled)
+                deliverRotate(event, point: point, hit: sample.hit, now: time)
+            }
+        }
     }
 
-    private func dispatchTouchPanWheel(ownerPath: String, dx: Float, dy: Float, mid: Vec2, phase: GesturePhase, at now: Double) {
-        guard let idx = nodeByPath[ownerPath],
-              let handler = flatNodes[idx].el.handlers.onWheel else { return }
-        let local = touchLocalPoint(path: ownerPath, at: mid)
-        let ev = WheelEvent(dx: dx, dy: dy, precise: true, notch: false, phase: phase, mods: .none, momentum: false, x: local.x, y: local.y, touch: true)
-        var tx = makeTx(at: now)
-        _ = handler(&state, ev, &tx)
-        applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
-    }
-
-    private func dispatchTouchRotate(ownerPath: String, degrees: Float, mid: Vec2, phase: GesturePhase, at now: Double) {
-        guard let idx = nodeByPath[ownerPath],
-              let handler = flatNodes[idx].el.handlers.onRotate else { return }
-        let local = touchLocalPoint(path: ownerPath, at: mid)
-        let ev = RotateEvent(degrees: degrees, x: local.x, y: local.y, phase: phase)
-        var tx = makeTx(at: now)
-        _ = handler(&state, ev, &tx)
-        applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+    internal func cancelTouchMulti(at now: Double, includingTrackpad: Bool) {
+        let previous = sync2921.touchMultiPhase
+        sync2921.activeTouches.removeAll(keepingCapacity: true)
+        sync2921.touchMultiPhase = .idle
+        if case .twoFinger(let pair) = previous {
+            dispatchTwoFinger(pair.end(cancelled: true), at: now)
+        }
+        if includingTrackpad { gestureOwners.cancel() }
     }
 }

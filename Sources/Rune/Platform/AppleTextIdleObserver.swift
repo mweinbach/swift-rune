@@ -15,6 +15,11 @@ internal final class AppleTextIdleObserver {
             nil, CFRunLoopActivity.beforeWaiting.rawValue, true, CFIndex.max
         ) { [weak runtime] _, _ in
             MainActor.assumeIsolated {
+                // Input is ready after the first submitted frame reaches
+                // the next run-loop wait, even when no text work remains.
+                #if os(macOS)
+                LaunchMarks.loopWaits()
+                #endif
                 guard let runtime, runtime.textIdleOwed, !runtime.isStale, canPrepare() else { return }
                 #if os(macOS)
                 // AppKit can already hold another event outside the run loop's sources.

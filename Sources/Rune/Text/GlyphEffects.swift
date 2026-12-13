@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 
 // MARK: - Glyph outline strokes and drop shadows (upstream 49a215ed3)
 //

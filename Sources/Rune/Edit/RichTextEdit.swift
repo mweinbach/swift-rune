@@ -394,6 +394,25 @@ extension TextEdit {
         return allowColor ? .all : .default
     }
 
+    /// Replaces inline rich marks without adding an undo step. The editor
+    /// normalizes UTF-8 boundaries, pills, and the active formatting policy.
+    public mutating func setMarks(_ marks: [RichMarkRange]) {
+        richMarks = marks
+        syncRichInvariants()
+    }
+
+    /// Replaces per-paragraph attributes without adding an undo step.
+    /// Missing rows use the paragraph style. Excess rows are discarded.
+    public mutating func setBlocks(_ blocks: [Block]) {
+        self.blocks = blocks
+        syncRichInvariants()
+    }
+
+    /// Resume inheriting the surrounding marks for newly inserted text.
+    public mutating func clearTypingStyle() {
+        typingStyle = .inherited
+    }
+
     /// Replaces the soft-break paragraph flags without recording an undo step (`edit/rich.rs`, `set_soft_breaks`).
     public mutating func setSoftBreaks(_ breaks: [Int]) {
         softBreaks = breaks
@@ -411,7 +430,6 @@ extension TextEdit {
     public func rich(_ enabled: Bool = true) -> TextEdit {
         var copy = self
         copy.isRichEnabled = enabled
-        copy.multiline = true
         copy.syncRichInvariants()
         return copy
     }
@@ -474,16 +492,12 @@ extension TextEdit {
     }
 
     internal func clampScalarBoundary(_ utf8Offset: Int) -> Int {
-        let clamped = min(max(0, utf8Offset), text.utf8.count)
-        let idx = text.utf8.index(text.utf8.startIndex, offsetBy: clamped)
-        let aligned = idx.samePosition(in: text.unicodeScalars) ?? {
-            var scan = idx
-            while scan > text.utf8.startIndex && scan.samePosition(in: text.unicodeScalars) == nil {
-                scan = text.utf8.index(before: scan)
-            }
-            return scan
-        }()
-        return text.utf8.distance(from: text.utf8.startIndex, to: aligned)
+        var clamped = min(max(0, utf8Offset), textByteCount)
+        guard clamped > 0, clamped < textByteCount else { return clamped }
+        return withUTF8 { bytes in
+            while clamped > 0 && bytes[clamped] & 0xc0 == 0x80 { clamped -= 1 }
+            return clamped
+        }
     }
 
     internal func pillBefore(_ utf8Offset: Int) -> Int? {
@@ -544,7 +558,7 @@ extension TextEdit {
         if isSecure {
             secondaryCaretsStorage.removeAll()
             richMarks.removeAll()
-            blocks.removeAll()
+            blockStorage = SparseBlocks(count: 0)
             softBreaks.removeAll()
             typingStyle = .inherited
             syncDisplayTransforms()
@@ -552,40 +566,18 @@ extension TextEdit {
         }
         syncDisplayTransforms()
         let lineCount = 1 + text.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
-        if blocks.count < lineCount {
-            blocks.append(contentsOf: repeatElement(.paragraph, count: lineCount - blocks.count))
-        } else if blocks.count > lineCount {
-            blocks.removeLast(blocks.count - lineCount)
+        blockStorage.sync(lines: lineCount, allowed: allowedBlocks, text: text)
+        if !softBreaks.isEmpty {
+            let next = Array(Set(softBreaks.filter {
+                $0 > 0 && $0 < lineCount && blockStorage[$0] != .rule && blockStorage[$0 - 1] != .rule
+            })).sorted()
+            if softBreaks != next { softBreaks = next }
         }
-        if let allowedBlocks {
-            for i in blocks.indices {
-                blocks[i] = blocks[i].normalized()
-                if !allowedBlocks.contains(blocks[i].allowBit) {
-                    blocks[i] = .paragraph
-                }
-            }
-        } else {
-            for i in blocks.indices { blocks[i] = blocks[i].normalized() }
-        }
-        // Horizontal rules carry no text: demote any non-empty rule line to a paragraph.
-        if blocks.contains(.rule) {
-            var lineStart = 0
-            var idx = 0
-            for (i, b) in text.utf8.enumerated() where b == 0x0A {
-                if idx < blocks.count && blocks[idx] == .rule && lineStart < i { blocks[idx] = .paragraph }
-                lineStart = i + 1
-                idx += 1
-            }
-            if idx < blocks.count && blocks[idx] == .rule && lineStart < text.utf8.count { blocks[idx] = .paragraph }
-        }
-        softBreaks = Array(Set(softBreaks.filter {
-            $0 > 0 && $0 < lineCount && blocks[$0] != .rule && blocks[$0 - 1] != .rule
-        })).sorted()
         normalizeRichMarks()
         normalizeCarets()
 
         let anchorLine = lineIndexOfUTF8(anchor)
-        let anchorBlk = anchorLine < blocks.count ? blocks[anchorLine] : .paragraph
+        let anchorBlk = anchorLine < blockStorage.count ? blockStorage[anchorLine] : .paragraph
         if typingStyle.at(anchor: anchor, cursor: cursor) == nil || anchorBlk == .code || anchorBlk == .rule {
             typingStyle = .inherited
         } else if case let .armed(a, f, ms) = typingStyle {
@@ -597,6 +589,13 @@ extension TextEdit {
     }
 
     internal mutating func normalizeRichMarks() {
+        guard !richMarks.isEmpty else { return }
+        let original = richMarks
+        var richMarks = original
+        defer {
+            // Retain the existing buffer if normalizing a valid edit changed nothing.
+            if richMarks != original { self.richMarks = richMarks }
+        }
         let allowed = effectiveAllowedRichMarks
         richMarks.removeAll { !allowed.contains($0.mark.allowBit) }
         guard !richMarks.isEmpty else { return }
@@ -610,7 +609,7 @@ extension TextEdit {
 
         // Strip all inline marks from `Block.code` and `Block.rule` lines, and redundant
         // `RichMark.bold` from `Block.heading` lines (headings are inherently bold).
-        if blocks.contains(where: { $0 == .code || $0 == .rule || $0.isHeading }) {
+        if blockStorage.hasOverride(where: { $0 == .code || $0 == .rule || $0.isHeading }) {
             var stripAll: [Range<Int>] = []
             var stripBold: [Range<Int>] = []
             func pushLine(_ blk: Block, _ range: Range<Int>) {
@@ -625,12 +624,12 @@ extension TextEdit {
             var idx = 0
             for (i, b) in text.utf8.enumerated() {
                 if b == 0x0A {
-                    pushLine(idx < blocks.count ? blocks[idx] : .paragraph, lineStart..<(i + 1))
+                    pushLine(idx < blockStorage.count ? blockStorage[idx] : .paragraph, lineStart..<(i + 1))
                     lineStart = i + 1
                     idx += 1
                 }
             }
-            pushLine(idx < blocks.count ? blocks[idx] : .paragraph, lineStart..<len)
+            pushLine(idx < blockStorage.count ? blockStorage[idx] : .paragraph, lineStart..<len)
             if !stripBold.isEmpty {
                 var cut: [RichMarkRange] = []
                 cut.reserveCapacity(richMarks.count)
@@ -736,7 +735,7 @@ extension TextEdit {
     internal func inheritedRichMarks(at pos: Int) -> [RichMark] {
         guard !richMarks.isEmpty else { return [] }
         let lineIdx = lineIndexOfUTF8(pos)
-        if lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule) {
+        if lineIdx < blockStorage.count && (blockStorage[lineIdx] == .code || blockStorage[lineIdx] == .rule) {
             return []
         }
         let lineStart = lineRangeUTF8(of: lineIdx).lowerBound
@@ -755,7 +754,7 @@ extension TextEdit {
         let b = range.upperBound
         if a < b {
             let lineIdx = lineIndexOfUTF8(a)
-            if lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule) {
+            if lineIdx < blockStorage.count && (blockStorage[lineIdx] == .code || blockStorage[lineIdx] == .rule) {
                 return []
             }
             return richMarks.filter { $0.start <= a && a < $0.end }.map(\.mark)
@@ -778,13 +777,13 @@ extension TextEdit {
 
     private func rangeHasRichMark(_ start: Int, _ end: Int, _ mark: RichMark) -> Bool {
         guard start < end else { return false }
-        if mark == .bold && blocks.contains(where: \.isHeading) {
+        if mark == .bold && blockStorage.hasOverride(where: \.isHeading) {
             // Headings are inherently bold, so `start..<end` counts as bold when every non-heading
             // line slice within it is covered by `RichMark.bold`.
             let first = lineIndexOfUTF8(start)
             let last = lineIndexOfUTF8(max(0, end - 1))
             for idx in first...max(first, last) {
-                if (idx < blocks.count ? blocks[idx] : .paragraph).isHeading { continue }
+                if (idx < blockStorage.count ? blockStorage[idx] : .paragraph).isHeading { continue }
                 let lr = lineRangeUTF8(of: idx)
                 let subS = max(lr.lowerBound, start)
                 let subE = min(lr.upperBound, end)
@@ -805,7 +804,7 @@ extension TextEdit {
         let range = selectedUTF8Range
         if range.isEmpty {
             let lineIdx = lineIndexOfUTF8(range.lowerBound)
-            let blk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
+            let blk = lineIdx < blockStorage.count ? blockStorage[lineIdx] : .paragraph
             if blk == .code || blk == .rule {
                 return []
             }
@@ -821,7 +820,7 @@ extension TextEdit {
                 out.append(m.mark)
             }
         }
-        if allowsRichMark(.bold) && !out.contains(.bold) && blocks.contains(where: \.isHeading)
+        if allowsRichMark(.bold) && !out.contains(.bold) && blockStorage.hasOverride(where: \.isHeading)
             && rangeHasRichMark(range.lowerBound, range.upperBound, .bold) {
             out.insert(.bold, at: 0)
         }
@@ -842,7 +841,7 @@ extension TextEdit {
                 return armed.compactMap(\.linkURL).first
             }
             let lineIdx = lineIndexOfUTF8(range.lowerBound)
-            if (lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule)) || range.lowerBound <= lineRangeUTF8(of: lineIdx).lowerBound {
+            if (lineIdx < blockStorage.count && (blockStorage[lineIdx] == .code || blockStorage[lineIdx] == .rule)) || range.lowerBound <= lineRangeUTF8(of: lineIdx).lowerBound {
                 return nil
             }
             return richMarks.first(where: { $0.start < range.lowerBound && range.lowerBound <= $0.end && $0.mark.linkURL != nil })?.mark.linkURL
@@ -856,7 +855,7 @@ extension TextEdit {
         let range = selectedUTF8Range
         if range.isEmpty {
             let lineIdx = lineIndexOfUTF8(range.lowerBound)
-            if lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule) {
+            if lineIdx < blockStorage.count && (blockStorage[lineIdx] == .code || blockStorage[lineIdx] == .rule) {
                 return nil
             }
             if let armed = typingStyle.at(anchor: anchor, cursor: cursor) {
@@ -872,7 +871,7 @@ extension TextEdit {
 
     private mutating func editTypingStyle(at pos: Int, _ body: (inout [RichMark]) -> Void) {
         let lineIdx = lineIndexOfUTF8(pos)
-        let blk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
+        let blk = lineIdx < blockStorage.count ? blockStorage[lineIdx] : .paragraph
         if blk == .code || blk == .rule { return }
         var active = activeRichMarks()
         body(&active)
@@ -1051,10 +1050,14 @@ extension TextEdit {
 
     /// Replaces `range` with `label` marked as `RichMark.pill(id)`.
     public mutating func replaceWithPill(range: Range<Int>, id: String, label: String) {
-        let cleanLabel = String(label.map { c in
-            (c.isNewline || c.asciiValue.map({ $0 < 0x20 || $0 == 0x7F }) == true || c == "\u{2028}" || c == "\u{2029}") ? " " : c
-        })
-        guard !isSecure && !cleanLabel.isEmpty else { return }
+        guard !isSecure && !label.isEmpty else { return }
+        // Flatten each Unicode control scalar separately, including CRLF and C1.
+        var cleanLabel = ""
+        cleanLabel.reserveCapacity(label.utf8.count)
+        for scalar in label.unicodeScalars {
+            let flat = scalar.properties.generalCategory == .control || scalar == "\u{2028}" || scalar == "\u{2029}"
+            cleanLabel.unicodeScalars.append(flat ? " " : scalar)
+        }
         syncRichInvariants()
         // The pill replaces one range: extra carets would be left pointing into it (`46dfcd834`).
         _ = clearExtraCarets()
@@ -1094,7 +1097,7 @@ extension TextEdit {
 
         if richMarks.isEmpty && insertedMarks.isEmpty && softBreaks.isEmpty && !markNewLinesSoft
             && (newLineBlock == nil || newLineBlock == .paragraph)
-            && blocks.allSatisfy({ $0 == .paragraph }) {
+            && blockStorage.isPlain {
             let removed = text.utf8[text.utf8.index(text.utf8.startIndex, offsetBy: a)..<text.utf8.index(text.utf8.startIndex, offsetBy: b)]
                 .reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
             let added = s.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
@@ -1104,8 +1107,8 @@ extension TextEdit {
             nextText.replaceSubrange(sIdx..<eIdx, with: s)
             setTextStorageRaw(nextText)
             noteTextReplace(a, b, insLen)
-            let nextLines = max(1, blocks.count + added - removed)
-            blocks = Array(repeating: .paragraph, count: nextLines)
+            let nextLines = max(1, blockStorage.count + added - removed)
+            blockStorage = SparseBlocks(count: isSecure ? 0 : nextLines)
             setSelectionRaw(anchor: a + insLen, cursor: a + insLen)
             return
         }
@@ -1117,8 +1120,8 @@ extension TextEdit {
 
         let mergeTakeB = lineA < lineB && lineARange.isEmpty && a == lineARange.lowerBound && b == lineBRange.lowerBound
         let mergedBlock = mergeTakeB
-            ? (lineB < blocks.count ? blocks[lineB] : .paragraph)
-            : (lineA < blocks.count ? blocks[lineA] : .paragraph)
+            ? (lineB < blockStorage.count ? blockStorage[lineB] : .paragraph)
+            : (lineA < blockStorage.count ? blockStorage[lineA] : .paragraph)
         let mergedSoft = mergeTakeB
             ? (softBreaks.contains(lineB) && lineA > 0)
             : softBreaks.contains(lineA)
@@ -1127,19 +1130,9 @@ extension TextEdit {
         let addedLines = s.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
         let nextLineBlk = newLineBlock ?? (mergedBlock == .code ? Block.code : Block.paragraph)
 
-        if removedLines > 0 {
-            let rmHi = min(lineB + 1, blocks.count)
-            if lineA + 1 < rmHi {
-                blocks.removeSubrange((lineA + 1)..<rmHi)
-            }
-        }
-        if lineA < blocks.count {
-            blocks[lineA] = mergedBlock
-        }
-        if addedLines > 0 {
-            let insertAt = min(lineA + 1, blocks.count)
-            blocks.insert(contentsOf: repeatElement(nextLineBlk, count: addedLines), at: insertAt)
-        }
+        blockStorage.spliceLines(
+            lineA...lineB, merged: mergedBlock, inserted: addedLines, continuation: nextLineBlk
+        )
 
         var nextSoft: [Int] = []
         for sb in softBreaks {
@@ -1158,7 +1151,7 @@ extension TextEdit {
                 nextSoft.append(lineA + k)
             }
         }
-        softBreaks = nextSoft
+        if softBreaks != nextSoft { softBreaks = nextSoft }
 
         var updatedMarks: [RichMarkRange] = []
         updatedMarks.reserveCapacity(richMarks.count + insertedMarks.count)
@@ -1187,7 +1180,7 @@ extension TextEdit {
                 updatedMarks.append(RichMarkRange(start: a, end: a + insLen, mark: im))
             }
         }
-        richMarks = updatedMarks
+        if richMarks != updatedMarks { richMarks = updatedMarks }
 
         var nextText = text
         let sIdx = nextText.utf8.index(nextText.utf8.startIndex, offsetBy: a)
@@ -1205,7 +1198,7 @@ extension TextEdit {
         syncRichInvariants()
         let covered = coverPills(selectedUTF8Range.lowerBound, selectedUTF8Range.upperBound)
         let range = covered.0..<covered.1
-        let lineBlk = blocks[min(lineIndexOfUTF8(range.lowerBound), max(0, blocks.count - 1))]
+        let lineBlk = blockStorage[min(lineIndexOfUTF8(range.lowerBound), max(0, blockStorage.count - 1))]
         let insertedMarks = typingStyle.takeAt(anchor: anchor, cursor: cursor) ?? inheritedRichMarks(at: range.lowerBound)
         let before = captureUndoBaseline()
         applyRichReplace(
@@ -1244,13 +1237,14 @@ extension TextEdit {
 
     public var activeBlock: Block {
         let first = selectedLineRange().lowerBound
-        return first < blocks.count ? blocks[first] : .paragraph
+        return first < blockStorage.count ? blockStorage[first] : .paragraph
     }
 
+    /// Block style at the start of the selection, or at the caret.
+    public var currentBlock: Block { activeBlock }
+
     public var selectionInList: Bool {
-        selectedLineRange().contains { idx in
-            (idx < blocks.count ? blocks[idx] : .paragraph).isList
-        }
+        !blockStorage.all(in: selectedLineRange()) { !$0.isList }
     }
 
     public mutating func setBlock(_ block: Block) {
@@ -1262,7 +1256,7 @@ extension TextEdit {
             if lines.lowerBound == lines.upperBound && lineRangeUTF8(of: lines.lowerBound).isEmpty {
                 breakHistoryGroup()
                 let before = captureUndoBaseline()
-                if lines.lowerBound < blocks.count { blocks[lines.lowerBound] = .rule }
+                if lines.lowerBound < blockStorage.count { blockStorage[lines.lowerBound] = .rule }
                 typingStyle = .inherited
                 syncRichInvariants()
                 snapOffRules(forward: true)
@@ -1274,9 +1268,7 @@ extension TextEdit {
         }
         breakHistoryGroup()
         let before = captureUndoBaseline()
-        for i in selectedLineRange() where i < blocks.count {
-            blocks[i] = normalized
-        }
+        blockStorage.update(selectedLineRange()) { _ in normalized }
         if normalized == .code { typingStyle = .inherited }
         syncRichInvariants()
         recordUndoChange(before: before, kind: .other)
@@ -1290,9 +1282,7 @@ extension TextEdit {
         let block = rawBlock.normalized()
         syncRichInvariants()
         let lines = selectedLineRange()
-        let allMatch = lines.allSatisfy { idx in
-            (idx < blocks.count ? blocks[idx] : .paragraph).sameKind(block)
-        }
+        let allMatch = blockStorage.all(in: lines) { $0.sameKind(block) }
         if allMatch {
             setBlock(.paragraph)
         } else if block == .rule {
@@ -1300,14 +1290,11 @@ extension TextEdit {
         } else {
             breakHistoryGroup()
             let before = captureUndoBaseline()
-            for i in lines where i < blocks.count {
-                switch (blocks[i].listLevel, block) {
-                case let (lvl?, .bullet(0)):
-                    blocks[i] = .bullet(lvl)
-                case let (lvl?, .numbered(0)):
-                    blocks[i] = .numbered(lvl)
-                default:
-                    blocks[i] = block
+            blockStorage.update(lines) { current in
+                switch (current.listLevel, block) {
+                case let (lvl?, .bullet(0)): return .bullet(lvl)
+                case let (lvl?, .numbered(0)): return .numbered(lvl)
+                default: return block
                 }
             }
             if block == .code { typingStyle = .inherited }
@@ -1322,10 +1309,9 @@ extension TextEdit {
         syncRichInvariants()
         guard selectionInList else { return false }
         let before = captureUndoBaseline()
-        for i in selectedLineRange() where i < blocks.count {
-            if let lvl = blocks[i].listLevel {
-                blocks[i] = blocks[i].withLevel(min(lvl + 1, Block.maxListLevel))
-            }
+        blockStorage.update(selectedLineRange()) { current in
+            guard let level = current.listLevel else { return current }
+            return current.withLevel(min(level + 1, Block.maxListLevel))
         }
         recordUndoChange(before: before, kind: .other)
         return true
@@ -1337,10 +1323,9 @@ extension TextEdit {
         syncRichInvariants()
         guard selectionInList else { return false }
         let before = captureUndoBaseline()
-        for i in selectedLineRange() where i < blocks.count {
-            if let lvl = blocks[i].listLevel {
-                blocks[i] = blocks[i].withLevel(lvl > 0 ? lvl - 1 : 0)
-            }
+        blockStorage.update(selectedLineRange()) { current in
+            guard let level = current.listLevel else { return current }
+            return current.withLevel(level > 0 ? level - 1 : 0)
         }
         recordUndoChange(before: before, kind: .other)
         return true
@@ -1353,7 +1338,7 @@ extension TextEdit {
         var start = 0
         for (i, b) in text.utf8.enumerated() {
             if b == 0x0A {
-                let blk = idx < blocks.count ? blocks[idx] : .paragraph
+                let blk = idx < blockStorage.count ? blockStorage[idx] : .paragraph
                 out.append(ParagraphInfo(
                     index: idx,
                     range: start..<i,
@@ -1364,7 +1349,7 @@ extension TextEdit {
                 idx += 1
             }
         }
-        let blk = idx < blocks.count ? blocks[idx] : .paragraph
+        let blk = idx < blockStorage.count ? blockStorage[idx] : .paragraph
         out.append(ParagraphInfo(
             index: idx,
             range: start..<text.utf8.count,
@@ -1410,34 +1395,32 @@ extension TextEdit {
 
     /// Maps model range `start..<end` into display coordinates, shifting or splitting around `preedit`.
     public func mapRangeToDisplay(_ start: Int, _ end: Int) -> [Range<Int>] {
-        guard !(isSecure && !isRevealed), start < end else { return [] }
-        let s = clampScalarBoundary(start)
-        let e = clampScalarBoundary(end)
-        guard s < e else { return [] }
-        if hasDisplayTransforms {
-            return displayMap().mapRange(s, e)
-        }
-        guard let pre = preedit else {
-            return [s..<e]
-        }
-        let sel = selectedUTF8Range
-        let delLen = sel.count
-        let insLen = pre.text.utf8.count
-        if e <= sel.lowerBound {
-            return [s..<e]
-        }
-        if s >= sel.upperBound {
-            return [(s - delLen + insLen)..<(e - delLen + insLen)]
-        }
-        var out: [Range<Int>] = []
-        if s < sel.lowerBound { out.append(s..<sel.lowerBound) }
-        if e > sel.upperBound { out.append((sel.lowerBound + insLen)..<(e - delLen + insLen)) }
-        return out
+        var result: [Range<Int>] = []
+        forEachDisplayRange(in: displayMapCow(), start, end) { result.append($0..<$1) }
+        return result
+    }
+
+    /// Project model bytes through an already captured display map. A single
+    /// range can split around the preedit, or disappear in concealed text.
+    public func forEachDisplayRange(
+        in map: DisplayMap, _ start: Int, _ end: Int, _ emit: (Int, Int) -> Void
+    ) {
+        guard !(isSecure && !isRevealed), start < end else { return }
+        let s = clampScalarBoundary(start), e = clampScalarBoundary(end)
+        guard s < e else { return }
+        if map.isIdentity { emit(s, e) }
+        else { map.forEachMappedRange(s, e, emit) }
     }
 
     public func richDisplaySpecs(
         baseStyle: TextStyle = TextStyle(),
         style: RichStyle = RichStyle()
+    ) -> RichDisplaySpecs {
+        richDisplaySpecs(baseStyle: baseStyle, style: style, includePlainBlocks: true)
+    }
+
+    internal func richDisplaySpecs(
+        baseStyle: TextStyle, style: RichStyle, includePlainBlocks: Bool
     ) -> RichDisplaySpecs {
         let (disp, preRange) = displayWithRichPreedit()
         if isSecure {
@@ -1475,7 +1458,8 @@ extension TextEdit {
 
         // Emit block-level spans (`Block.heading` size/bold and `Block.code` mono) per `\n`-separated
         // display line BEFORE inline marks so inline marks layer cleanly on top.
-        let displayBlocks = self.displayBlocks(for: disp)
+        let map = displayMapCow()
+        let displayBlocks = !includePlainBlocks && blockStorage.isPlain ? [] : self.displayBlocks(for: disp, map: map)
         let boldWeight = min(900, max(600, baseStyle.weight + 250))
         func appendBlockSpan(_ lineIdx: Int, _ start: Int, _ end: Int) {
             guard start < end else { return }
@@ -1488,25 +1472,23 @@ extension TextEdit {
                 spans.append(RichSpan(start..<end).weight(boldWeight).size(size))
             }
         }
-        var lineStart = 0
-        var lineIdx = 0
-        for (i, b) in disp.utf8.enumerated() where b == 0x0A {
-            appendBlockSpan(lineIdx, lineStart, i)
-            lineStart = i + 1
-            lineIdx += 1
+        if blockStorage.hasOverride(where: { $0 == .code || $0.isHeading }) {
+            var lineStart = 0
+            var lineIdx = 0
+            for (i, b) in disp.utf8.enumerated() where b == 0x0A {
+                appendBlockSpan(lineIdx, lineStart, i)
+                lineStart = i + 1
+                lineIdx += 1
+            }
+            appendBlockSpan(lineIdx, lineStart, disp.utf8.count)
         }
-        appendBlockSpan(lineIdx, lineStart, disp.utf8.count)
 
         // Emit non-link marks (including `.color`) before `.link` so link colour & underline win.
         for m in richMarks where m.mark.linkURL == nil {
-            for mapped in mapRangeToDisplay(m.start, m.end) {
-                appendMark(mapped, m.mark)
-            }
+            forEachDisplayRange(in: map, m.start, m.end) { appendMark($0..<$1, m.mark) }
         }
         for m in richMarks where m.mark.linkURL != nil {
-            for mapped in mapRangeToDisplay(m.start, m.end) {
-                appendMark(mapped, m.mark)
-            }
+            forEachDisplayRange(in: map, m.start, m.end) { appendMark($0..<$1, m.mark) }
         }
 
         if let preRange, !preRange.isEmpty {
@@ -1525,41 +1507,58 @@ extension TextEdit {
             spans: spans,
             links: links,
             blocks: displayBlocks,
-            pills: displayPills()
+            pills: displayPills(in: map)
         )
     }
 
     public func displayPills() -> [(range: Range<Int>, id: String)] {
+        displayPills(in: displayMapCow())
+    }
+
+    private func displayPills(in map: DisplayMap) -> [(range: Range<Int>, id: String)] {
         guard !isSecure else { return [] }
-        if preedit == nil && !hasDisplayTransforms {
+        if map.isIdentity {
             return pills
         }
         return richMarks.compactMap { m in
             guard let id = m.mark.pillID else { return nil }
-            let mapped = mapRangeToDisplay(m.start, m.end)
-            guard mapped.count == 1, let first = mapped.first, first.count == (m.end - m.start) else { return nil }
+            var first: Range<Int>?
+            var split = false
+            forEachDisplayRange(in: map, m.start, m.end) { start, end in
+                if first != nil { split = true }
+                first = start..<end
+            }
+            guard !split, let first, first.count == m.end - m.start else { return nil }
             return (first, id)
         }
     }
 
-    internal func displayBlocks(for dispText: String) -> [Block] {
+    internal func displayBlocks(for dispText: String, map captured: DisplayMap? = nil) -> [Block] {
         let lineCount = 1 + dispText.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
-        guard !blocks.isEmpty else { return Array(repeating: .paragraph, count: lineCount) }
+        guard blockStorage.count > 0 else { return Array(repeating: .paragraph, count: lineCount) }
         if hasDisplayTransforms {
             // Each display line takes the block of the model line its first byte maps to
             // (`display_blocks`, upstream 226090a5e).
-            let map = displayMap()
-            var out: [Block] = []
-            out.reserveCapacity(lineCount)
-            var lineStart = 0
-            for (i, b) in dispText.utf8.enumerated() where b == 0x0A {
-                let ml = lineIndexOfUTF8(map.displayToModel(lineStart))
-                out.append(ml < blocks.count ? blocks[ml] : .paragraph)
-                lineStart = i + 1
+            let map = captured ?? displayMapCow()
+            return withUTF8 { model in
+                var byte = 0, line = 0
+                var out: [Block] = []
+                out.reserveCapacity(lineCount)
+                func appendBlock(at displayStart: Int) {
+                    let target = min(model.count, map.displayToModel(displayStart))
+                    if target < byte { byte = 0; line = 0 }
+                    while byte < target {
+                        if model[byte] == 0x0A { line += 1 }
+                        byte += 1
+                    }
+                    out.append(blockStorage[line])
+                }
+                appendBlock(at: 0)
+                for (i, b) in dispText.utf8.enumerated() where b == 0x0A {
+                    appendBlock(at: i + 1)
+                }
+                return out
             }
-            let ml = lineIndexOfUTF8(map.displayToModel(lineStart))
-            out.append(ml < blocks.count ? blocks[ml] : .paragraph)
-            return out
         }
         if preedit == nil {
             var out = blocks
@@ -1813,9 +1812,10 @@ extension TextEdit {
             let val = decl[decl.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
             if prop == "font-weight" {
                 let v = val.split(whereSeparator: \.isWhitespace).first.map(String.init)?.lowercased() ?? ""
-                if v == "bold" || v == "bolder" || Float(v).map({ $0 >= 600 }) == true {
+                let weight = Float(v)
+                if v == "bold" || v == "bolder" || weight.map({ $0 >= 600 }) == true {
                     add.append(.bold)
-                } else if v == "normal" || v == "lighter" || Float(v).map({ $0 < 600 }) == true {
+                } else if v == "normal" || v == "lighter" || weight.map({ $0 < 600 }) == true {
                     remove.append(.bold)
                 }
             } else if prop == "font-style" {
@@ -2288,12 +2288,10 @@ extension TextEdit {
         let allowed = effectiveAllowedRichMarks
         frag.richMarks.removeAll { !allowed.contains($0.mark.allowBit) }
         if let allowedBlocks {
-            for i in frag.blocks.indices where !allowedBlocks.contains(frag.blocks[i].allowBit) {
-                frag.blocks[i] = .paragraph
-            }
+            frag.blockStorage.sync(lines: frag.blockStorage.count, allowed: allowedBlocks, text: frag.text)
         }
-        let hasRule = frag.blocks.contains(.rule)
-        let unformatted = frag.richMarks.isEmpty && frag.blocks.allSatisfy { $0 == .paragraph }
+        let hasRule = frag.blockStorage.hasOverride(where: { $0 == .rule })
+        let unformatted = frag.richMarks.isEmpty && frag.blockStorage.isPlain
         if !plain.isEmpty && ((frag.text.isEmpty && !hasRule) || unformatted) {
             paste(plain)
             return
@@ -2305,7 +2303,7 @@ extension TextEdit {
         syncRichInvariants()
         if multiline {
             let lineIdx = lineIndexOfUTF8(selectedUTF8Range.lowerBound)
-            if lineIdx < blocks.count && blocks[lineIdx] == .code {
+            if lineIdx < blockStorage.count && blockStorage[lineIdx] == .code {
                 paste(plain.isEmpty ? frag.text : plain)
                 return
             }
@@ -2321,27 +2319,13 @@ extension TextEdit {
         let b = covered.1
 
         if !multiline {
-            var clean = ""
-            var byteMap = [Int](repeating: 0, count: frag.text.utf8.count + 1)
-            var utf8Pos = 0
-            for ch in frag.text {
-                let chLen = ch.utf8.count
-                for k in 0..<chLen {
-                    byteMap[utf8Pos + k] = clean.utf8.count
-                }
-                if !(ch.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }) && ch != "\u{2028}" && ch != "\u{2029}" {
-                    clean.append(ch)
-                } else if ch == "\n", !clean.isEmpty, clean.last != " " {
-                    clean.append(" ")
-                }
-                utf8Pos += chLen
-            }
-            byteMap[frag.text.utf8.count] = clean.utf8.count
+            let flat = FlattenedRichLine(frag.text)
+            let clean = flat.text
             applyRichReplace(range: a..<b, replacement: clean, insertedMarks: [], newLineBlock: nil, markNewLinesSoft: false)
             adjustMarks(replacedRange: a..<b, newLength: clean.utf8.count)
             for m in frag.richMarks {
-                let sIdx = a + byteMap[min(m.start, frag.text.utf8.count)]
-                let eIdx = a + byteMap[min(m.end, frag.text.utf8.count)]
+                let sIdx = a + flat.offset(m.start)
+                let eIdx = a + flat.offset(m.end)
                 if sIdx < eIdx {
                     richMarks.append(RichMarkRange(start: sIdx, end: eIdx, mark: m.mark))
                 }
@@ -2360,33 +2344,31 @@ extension TextEdit {
         let lineIdx = lineIndexOfUTF8(insAt)
         let lineRange = lineRangeUTF8(of: lineIdx)
         let lineWasEmpty = lineRange.isEmpty
-        let origBlock = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
+        let origBlock = lineIdx < blockStorage.count ? blockStorage[lineIdx] : .paragraph
 
         applyRichReplace(range: insAt..<insAt, replacement: frag.text, insertedMarks: [], newLineBlock: nil, markNewLinesSoft: false)
         adjustMarks(replacedRange: insAt..<insAt, newLength: frag.text.utf8.count)
 
-        let fragLines = frag.blocks.count
+        let fragLines = frag.blockStorage.count
         if fragLines == 1 {
-            if frag.blocks[0] == .rule && !lineWasEmpty {
+            if frag.blockStorage[0] == .rule && !lineWasEmpty {
                 if insAt == lineRange.lowerBound {
                     applyRichReplace(range: insAt..<insAt, replacement: "\n", insertedMarks: [], newLineBlock: origBlock, markNewLinesSoft: false)
                     adjustMarks(replacedRange: insAt..<insAt, newLength: 1)
-                    if lineIdx < blocks.count { blocks[lineIdx] = .rule }
+                    if lineIdx < blockStorage.count { blockStorage[lineIdx] = .rule }
                 } else {
                     applyRichReplace(range: insAt..<insAt, replacement: "\n\n", insertedMarks: [], newLineBlock: .paragraph, markNewLinesSoft: false)
                     adjustMarks(replacedRange: insAt..<insAt, newLength: 2)
-                    if lineIdx + 1 < blocks.count { blocks[lineIdx + 1] = .rule }
+                    if lineIdx + 1 < blockStorage.count { blockStorage[lineIdx + 1] = .rule }
                 }
-            } else if lineWasEmpty && origBlock == .paragraph && frag.blocks[0] != .paragraph && lineIdx < blocks.count {
-                blocks[lineIdx] = frag.blocks[0]
+            } else if lineWasEmpty && origBlock == .paragraph && frag.blockStorage[0] != .paragraph && lineIdx < blockStorage.count {
+                blockStorage[lineIdx] = frag.blockStorage[0]
             }
         } else if fragLines > 1 {
-            if (lineWasEmpty || insAt == lineRange.lowerBound) && origBlock == .paragraph && lineIdx < blocks.count {
-                blocks[lineIdx] = frag.blocks[0]
+            if (lineWasEmpty || insAt == lineRange.lowerBound) && origBlock == .paragraph && lineIdx < blockStorage.count {
+                blockStorage[lineIdx] = frag.blockStorage[0]
             }
-            for k in 1..<fragLines where lineIdx + k < blocks.count {
-                blocks[lineIdx + k] = frag.blocks[k]
-            }
+            blockStorage.overlay(frag.blockStorage, 1..<fragLines, at: lineIdx + 1)
             for sb in frag.softBreaks {
                 let target = lineIdx + sb
                 if target > 0 { softBreaks.append(target) }
@@ -2401,6 +2383,13 @@ extension TextEdit {
         recordUndoChange(before: before, kind: .other)
     }
 
+    /// Serialize just the selection. A collapsed caret and a secure editor
+    /// both export an empty string, even on an explicitly styled block.
+    public func selectedHTML() -> String {
+        guard hasSelection, !isSecure else { return "" }
+        return toHTML(range: selectedUTF8Range)
+    }
+
     /// Exports `range` (or whole editor if `nil`) to semantic HTML.
     public func toHTML(range: Range<Int>? = nil) -> String {
         guard !isSecure else { return "" }
@@ -2408,7 +2397,7 @@ extension TextEdit {
         let r = range ?? (0..<len)
         let start = min(r.lowerBound, len)
         let end = max(start, min(r.upperBound, len))
-        if start == end && blocks.allSatisfy({ $0 == .paragraph }) {
+        if start == end && blockStorage.isPlain {
             return ""
         }
 

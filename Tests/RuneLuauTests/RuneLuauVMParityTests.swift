@@ -20,6 +20,49 @@ struct RuneLuauVMParityTests {
         return try vm.call(closure: closure)
     }
 
+    @Test func numericKeysOutsideHostIndexRangeKeepTheirBitsAndIterationOrder() throws {
+        let table = LuauTable()
+        let keys: [Double] = [1, 2.5, Double(Int.min), Double(Int.max) * 2, 1e30, .infinity, -.infinity]
+        for (i, number) in keys.enumerated() {
+            try table.rawSet(.number(number), value: .string(String(i)))
+        }
+        #expect(table.rawLength == 1)
+        #expect(table.rawGet(Int.min) == .string("2"))
+        var previous = LuauValue.nil
+        for (i, number) in keys.enumerated() {
+            let (key, value) = try #require(table.next(after: previous))
+            #expect(key == .number(number))
+            #expect(value == .string(String(i)))
+            #expect(table.rawGet(key) == value)
+            previous = key
+        }
+        #expect(table.next(after: previous) == nil)
+        #expect(throws: LuauRuntimeError.self) { try table.rawSet(.number(.nan), value: .bool(true)) }
+    }
+
+    @Test func repeatedWritesPreserveOrderAndOnlyMissingKeysUseNewIndex() throws {
+        let vm = LuauVM()
+        let table = LuauTable(hashCapacity: 3)
+        table.rawSet("first", value: .number(1))
+        table.rawSet("last", value: .number(2))
+        table.rawSet("first", value: .number(3))
+        #expect(table.hashOrder == [.string("first"), .string("last")])
+        let sink = LuauTable()
+        let mt = LuauTable()
+        mt.rawSet("__newindex", value: .table(sink))
+        table.metatable = mt
+        try vm.tableSet(.table(table), key: .string("first"), value: .number(4))
+        try vm.tableSet(.table(table), key: .string("new"), value: .number(5))
+        #expect(table.rawGet("first") == .number(4))
+        #expect(table.rawGet("new").isNil)
+        #expect(sink.rawGet("new") == .number(5))
+        table.metatable = nil
+        table.isFrozen = true
+        #expect(throws: LuauRuntimeError.self) {
+            try vm.tableSet(.table(table), key: .string("first"), value: .number(6))
+        }
+    }
+
     // MARK: - 1. LuauData & ScriptError
 
     @Test("LuauData toJSONObject and sorted-key BTreeMap parity")

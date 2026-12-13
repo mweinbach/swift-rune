@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitChart
 import Foundation
 import Rune
 
@@ -123,14 +124,14 @@ internal func chartShow(_ format: ChartFormat, _ v: Float) -> String {
 
 /// `chart::label_font`: the kit's small text on a 16pt line, with tabular figures.
 internal func chartLabelFont(_ k: Kit) -> TextStyle {
-    let t = k.ty.small.lh(16.0)
+    let t = k.ty.small.lh(k.textSize(16))
     return t.features.isEmpty ? t.features("'tnum' 1") : t
 }
 
 /// Every how many bands an x label shows, so at most `max` of `n` do (`chart::label_stride`).
 internal func chartLabelStride(_ n: Int, _ maxLabels: Int) -> Int {
     let m = max(maxLabels, 1)
-    return max((n + m - 1) / m, 1)
+    return (max(1, n) - 1) / m + 1
 }
 
 /// The line height of a chart label font (`TextStyle::line_height`).
@@ -168,6 +169,8 @@ internal struct ChartFrame<State> {
     var height: Float
     var format: ChartFormat
     var hover: ChartHover<State>?
+    var maxXLabels: Int? = nil
+    var autoFitX: Bool = false
 
     func build(_ k: Kit, marks: Shape) -> El<State> {
         let c = k.c
@@ -226,7 +229,11 @@ internal struct ChartFrame<State> {
         if let h = hover {
             plot = h(plot, nil)
         }
-        let stride = chartLabelStride(bands, 12)
+        if autoFitX {
+            return row().key("frame").wFull().itemsStart()
+                .child(axis).child(fittedPlot(plot, kit: k, font: font))
+        }
+        let stride = chartLabelStride(bands, ChartLabel.defaultLimit)
         var xs: El<State> = row().key("x-axis").wFull().pt(4.0).a11yHidden()
         for i in 0..<bands {
             let words = i % stride == 0 ? (i < labels.count ? labels[i] : "") : ""
@@ -245,3 +252,4 @@ internal struct ChartFrame<State> {
             .child(col().grow(1.0).minW(0.0).child(plot).child(xs))
     }
 }
+#endif

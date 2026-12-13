@@ -1,11 +1,12 @@
 import Foundation
+import RuneRef
 #if canImport(simd)
 import simd
 #endif
 
 /// Analytic SDF shading, clips, shadows, gradients, and image sampling (`cpu_boot/shade.rs`).
 public enum CpuBootShade {
-    public static let shadowInside: Float = 0.99863125
+    public static let shadowInside: Float = ShaderConstants.SHADOW_INSIDE
 
     @inline(__always)
     public static func clamp01(_ v: Float) -> Float {
@@ -25,9 +26,10 @@ public enum CpuBootShade {
         if v.x <= 0.0 || v.y <= 0.0 {
             return max(-q.x, -q.y)
         }
-        let u = atan2f(v.y, v.x) * (4.0 / 3.14159265) - 1.0
+        let u = atan2f(v.y, v.x) * (4.0 / ShaderConstants.CONTINUOUS_PI) - 1.0
         let u2 = u * u
-        return (v.x * v.x + v.y * v.y).squareRoot() - e * (1.14602295 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2)))
+        let c = ShaderConstants.CONTINUOUS_POLY
+        return (v.x * v.x + v.y * v.y).squareRoot() - e * (c.x + u2 * (c.y + u2 * (c.z + c.w * u2)))
     }
 
     @inline(__always)
@@ -96,7 +98,7 @@ public enum CpuBootShade {
                 }
             }
             let (ts, ys): (SIMD4<Float>, SIMD4<Float>) = mask != 0
-                ? unpackFadeStops(stops)
+                ? unpackFadeStops(inst.layerFadeStops ?? stops)
                 : (SIMD4<Float>(0, 0, 0, 1), SIMD4<Float>(0, 0, 0, 1))
             let rawRadii = unpackClipRadii(inst.fade.w)
             let hasRadii = inst.fade.w != 0 && (rawRadii.x != 0 || rawRadii.y != 0 || rawRadii.z != 0 || rawRadii.w != 0)
@@ -121,6 +123,7 @@ public enum CpuBootShade {
         }
 
         public func alpha(_ p: SIMD2<Float>) -> Float {
+            guard rect.z > rect.x, rect.w > rect.y else { return 0 }
             let hard = SIMD4<Float>(p.x - rect.x, p.y - rect.y, rect.z - p.x, rect.w - p.y)
             var a: Float = 1.0
             for edge in 0..<4 {
@@ -149,7 +152,7 @@ public enum CpuBootShade {
 
     @inline(__always)
     private static func gaussian(_ x: Float, sigma: Float) -> Float {
-        expf(-(x * x) / (2.0 * sigma * sigma)) / (sqrtf(2.0 * 3.14159265) * sigma)
+        expf(-(x * x) / (2.0 * sigma * sigma)) / (sqrtf(2.0 * ShaderConstants.CONTINUOUS_PI) * sigma)
     }
 
     @inline(__always)
@@ -157,7 +160,8 @@ public enum CpuBootShade {
         let s: Float = x > 0 ? 1.0 : (x < 0 ? -1.0 : 0.0)
         let a = abs(x)
         if a >= 5.5 { return s }
-        var r = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a
+        let c = ShaderConstants.ERF_POLY
+        var r = 1.0 + (c.x + (c.y + c.z * (a * a)) * a) * a
         r = r * r
         return s - s / (r * r)
     }
@@ -191,18 +195,18 @@ public enum CpuBootShade {
     @inline(__always)
     public static func shadow(_ p: SIMD2<Float>, half: SIMD2<Float>, sigma: Float, radii: SIMD4<Float>) -> Float {
         let corner = max(max(radii.x, radii.y), max(radii.z, radii.w))
-        if abs(p.x) <= half.x - 6.0 * sigma && abs(p.y) <= half.y - corner - 6.0 * sigma {
+        if abs(p.x) <= half.x - ShaderConstants.SHADOW_INSIDE_SIGMA * sigma && abs(p.y) <= half.y - corner - ShaderConstants.SHADOW_INSIDE_SIGMA * sigma {
             return shadowInside
         }
         let lo = p.y - half.y
         let hi = p.y + half.y
         guard lo <= hi, lo.isFinite, hi.isFinite else { return 0.0 }
-        let start = min(max(-3.0 * sigma, lo), hi)
-        let end = min(max(3.0 * sigma, lo), hi)
-        let step = (end - start) / 4.0
+        let start = min(max(-ShaderConstants.SHADOW_WINDOW_SIGMA * sigma, lo), hi)
+        let end = min(max(ShaderConstants.SHADOW_WINDOW_SIGMA * sigma, lo), hi)
+        let step = (end - start) / Float(ShaderConstants.SHADOW_SAMPLES)
         var y = start + step * 0.5
         var v: Float = 0.0
-        for _ in 0..<4 {
+        for _ in 0..<ShaderConstants.SHADOW_SAMPLES {
             v += shadowX(x: p.x, y: p.y - y, sigma: sigma, radii: radii, half: half) * gaussian(y, sigma: sigma) * step
             y += step
         }
@@ -239,15 +243,22 @@ public enum CpuBootShade {
         }
 
         public func inside(_ dx: Float) -> Bool {
-            abs(dx) <= half.x - 6.0 * sigma && abs(py - centerY) <= half.y - corner - 6.0 * sigma
+            abs(dx) <= half.x - ShaderConstants.SHADOW_INSIDE_SIGMA * sigma && abs(py - centerY) <= half.y - corner - ShaderConstants.SHADOW_INSIDE_SIGMA * sigma
         }
 
         public func flat() -> (Float, Float)? {
-            if abs(py - centerY) <= half.y - corner - 6.0 * sigma {
-                let reach = half.x - 6.0 * sigma
+            if abs(py - centerY) <= half.y - corner - ShaderConstants.SHADOW_INSIDE_SIGMA * sigma {
+                let reach = half.x - ShaderConstants.SHADOW_INSIDE_SIGMA * sigma
                 return reach > 0 ? (reach, shadowInside) : nil
             }
             return mid.0 > 0 ? mid : nil
+        }
+
+        var zeroReach: Float {
+            var extent = half.x
+            for s in samples { extent = max(extent, max(s.left, s.right)) }
+            extent += 5.5 / k
+            return extent.isFinite ? extent + abs(extent) * 1e-6 + 1e-3 : .infinity
         }
 
         public func sum(_ dx: Float) -> Float {
@@ -266,8 +277,26 @@ public enum CpuBootShade {
     public static func shadowRow(_ i: RenderInstance, y: UInt32, py: Float) -> ShadowRow {
         let half = SIMD2<Float>(i.rect.z * 0.5, i.rect.w * 0.5)
         let centerY = i.rect.y + half.y
-        let sigma = max(i.params.z, 0.01)
-        let radii = shadowRadii(i, half: half)
+        let sigma = max(i.params.z, ShaderConstants.SHADOW_MIN_SIGMA)
+        return shadowRow(y: y, py: py, centerY: centerY, half: half, sigma: sigma,
+                         radii: shadowRadii(i, half: half))
+    }
+
+    static func insetShadowRow(_ i: RenderInstance, y: UInt32, py: Float) -> ShadowRow {
+        let half = SIMD2(i.rect.z, i.rect.w) * 0.5
+        let spread = i.params.x
+        let inner = SIMD2(max(half.x - spread, 0), max(half.y - spread, 0))
+        let limit = min(inner.x, inner.y)
+        var radii = i.radii
+        for k in 0..<4 { radii[k] = min(max(abs(radii[k]) - spread, 0), limit) }
+        // Keep the two subtractions in the shader's order. Combining the
+        // translated center in advance can change an edge by a float ULP.
+        let v = (py - (i.rect.y + half.y)) - i.uv.y
+        return shadowRow(y: y, py: v, centerY: 0, half: inner, sigma: i.params.z, radii: radii)
+    }
+
+    private static func shadowRow(y: UInt32, py: Float, centerY: Float, half: SIMD2<Float>,
+                                  sigma: Float, radii: SIMD4<Float>) -> ShadowRow {
         let corner = max(max(radii.x, radii.y), max(radii.z, radii.w))
         let relY = py - centerY
         let lo = relY - half.y
@@ -276,14 +305,18 @@ public enum CpuBootShade {
         guard lo <= hi, lo.isFinite, hi.isFinite else {
             return ShadowRow(y: y, py: py, samples: [], step: 0, half: half, sigma: sigma, corner: corner, k: k, mid: (0, 0), centerY: centerY)
         }
-        let start = min(max(-3.0 * sigma, lo), hi)
-        let end = min(max(3.0 * sigma, lo), hi)
-        let step = (end - start) / 4.0
+        let start = min(max(-ShaderConstants.SHADOW_WINDOW_SIGMA * sigma, lo), hi)
+        let end = min(max(ShaderConstants.SHADOW_WINDOW_SIGMA * sigma, lo), hi)
+        let step = (end - start) / Float(ShaderConstants.SHADOW_SAMPLES)
         var samples: [(Float, Float, Float)] = []
         samples.reserveCapacity(4)
         var minExtent: Float = .infinity
-        for m in 0..<4 {
-            let yOff = start + step * (0.5 + Float(m))
+        // Preserve the exact addition sequence used by shadow(_:half:sigma:radii:).
+        // Multiplying the row index by the step can change a coverage bit.
+        var nextY = start + step * 0.5
+        for _ in 0..<ShaderConstants.SHADOW_SAMPLES {
+            let yOff = nextY
+            nextY += step
             let sy = relY - yOff
             let cl = sy > 0.0 ? radii.w : radii.x
             let cr = sy > 0.0 ? radii.z : radii.y
@@ -332,7 +365,7 @@ public enum CpuBootShade {
         let len = hypotf(ab.x, ab.y)
         let ap = p - a
         let d: Float
-        if len < 1e-4 {
+        if len < ShaderConstants.SEGMENT_MIN_LEN {
             if !roundCap { return 0.0 }
             d = hypotf(ap.x, ap.y) - w
         } else {
@@ -355,7 +388,7 @@ public enum CpuBootShade {
 
     private static func edge(_ p: SIMD2<Float>, a: SIMD2<Float>, b: SIMD2<Float>, c: SIMD2<Float>) -> Float {
         let e = b - a
-        let l = max(hypotf(e.x, e.y), 1e-6)
+        let l = max(hypotf(e.x, e.y), ShaderConstants.EDGE_EPSILON)
         let n = SIMD2<Float>(-e.y / l, e.x / l)
         let s: Float = ((c.x - a.x) * n.x + (c.y - a.y) * n.y) >= 0.0 ? 1.0 : -1.0
         return ((p.x - a.x) * n.x + (p.y - a.y) * n.y) * s
@@ -374,17 +407,24 @@ public enum CpuBootShade {
     private static func soft(_ p: SIMD2<Float>, a: SIMD2<Float>, b: SIMD2<Float>, c: SIMD2<Float>) -> Float {
         let d = edge(p, a: a, b: b, c: c)
         let e = b - a
-        let t = ((p.x - a.x) * e.x + (p.y - a.y) * e.y) / max(e.x * e.x + e.y * e.y, 1e-6)
+        let t = ((p.x - a.x) * e.x + (p.y - a.y) * e.y) / max(e.x * e.x + e.y * e.y, ShaderConstants.EDGE_EPSILON)
         if t < 0.0 || t > 1.0 { return d >= 0.0 ? 1.0 : 0.0 }
         return clamp01(d + 0.5)
+    }
+
+    @inline(__always)
+    static func triangleMask(_ value: Float) -> UInt32 {
+        guard value > 0 else { return 0 }
+        guard value < Float(UInt32.max) else { return .max }
+        return UInt32(value + 0.5)
     }
 
     public static func triangle(_ p: SIMD2<Float>, a: SIMD2<Float>, b: SIMD2<Float>, c: SIMD2<Float>, aa: UInt32) -> Float {
         var cov: Float = 1.0
         let edges: [(UInt32, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)] = [
-            (1, a, b, c),
-            (2, b, c, a),
-            (4, c, a, b),
+            (ShaderConstants.TRIANGLE_AA_AB, a, b, c),
+            (ShaderConstants.TRIANGLE_AA_BC, b, c, a),
+            (ShaderConstants.TRIANGLE_AA_CA, c, a, b),
         ]
         for (bit, u, v, w) in edges {
             if (aa & bit) != 0 {
@@ -407,7 +447,7 @@ public enum CpuBootShade {
             max(min(abs(radii.w), m) - h, 0.0)
         )
         let e = rc + SIMD4<Float>(repeating: h)
-        let arc = rc * 1.570_796_4
+        let arc = rc * ShaderConstants.QUARTER_TURN
         let sTr = max(size.x - bw - rc.x - rc.y, 0.0)
         let sRight = sTr + arc.y
         let sBr = sRight + max(size.y - bw - rc.y - rc.z, 0.0)
@@ -471,7 +511,7 @@ public enum CpuBootShade {
     public static func dashCov(s: Float, total: Float, d: SIMD3<Float>) -> Float {
         let nominal = d.x + d.y
         if nominal <= 1e-6 { return 1.0 }
-        let k = max(total, 0.001) / (max(floorf(total / nominal + 0.5), 1.0) * nominal)
+        let k = max(total, ShaderConstants.DASH_MIN_TOTAL) / (max(floorf(total / nominal + 0.5), 1.0) * nominal)
         let period = nominal * k
         let dash = d.x * k
         let a = s + d.z * k - dash * 0.5
@@ -491,12 +531,12 @@ public enum CpuBootShade {
     ) -> SIMD4<Float> {
         let cov = clamp01(0.5 - d / (soft * 2.0))
         let ring = max(cov - clamp01(0.5 - innerD / (soft * 2.0)), 0.0)
-        let hide = clamp01(edge.w / min(max(opacity, 1e-6), 1.0))
-        let under = clamp01(0.5 - (d + (shrink && hide > 0.999 ? bw * 0.5 : 0.0)) / (soft * 2.0))
+        let hide = clamp01(edge.w / min(max(opacity, ShaderConstants.OPACITY_EPSILON), 1.0))
+        let under = clamp01(0.5 - (d + (shrink && hide > ShaderConstants.OPAQUE_HIDE_THRESHOLD ? bw * 0.5 : 0.0)) / (soft * 2.0))
         return edge * ring + fill * (under * (1.0 - hide * ring))
     }
 
-    private static func boxCov(_ p: SIMD2<Float>, half: SIMD2<Float>, radii: SIMD4<Float>) -> Float {
+    static func boxCov(_ p: SIMD2<Float>, half: SIMD2<Float>, radii: SIMD4<Float>) -> Float {
         let r = p.x > 0.0 ? (p.y > 0.0 ? radii.z : radii.y) : (p.y > 0.0 ? radii.w : radii.x)
         if r == 0.0 {
             let ex = clamp01(min(half.x, p.x + 0.5) - max(-half.x, p.x - 0.5))
@@ -522,19 +562,28 @@ public enum CpuBootShade {
     }
 
     public static func hasSides(_ i: RenderInstance) -> Bool {
-        i.uv.z >= 0.0 && i.uv != .zero
+        i.uv.z >= 0 && i.uv != .zero && !(i.uv.z == 0 && i.uv.w < 0)
+    }
+
+    static func sdSlanted(_ p: SIMD2<Float>, half: SIMD2<Float>, radii: SIMD4<Float>, tangent: Float) -> Float {
+        guard tangent != 0, tangent.isFinite, half.y > 0 else { return sdRounded(p, half: half, radii: radii) }
+        let limit = half.x / half.y
+        let t = max(-limit, min(limit, tangent))
+        let c = 1 / sqrtf(1 + t * t)
+        let h = SIMD2(max(0, half.x - abs(t) * half.y) * c, half.y)
+        return sdRounded(SIMD2((p.x + t * p.y) * c, p.y), half: h, radii: radii)
     }
 
     public static func boxes(_ i: RenderInstance, kind: UInt32, p: SIMD2<Float>) -> SIMD4<Float> {
         let half = SIMD2<Float>(i.rect.z * 0.5, i.rect.w * 0.5)
         let center = SIMD2<Float>(i.rect.x + half.x, i.rect.y + half.y)
         let q = p - center
-        let soft = max(i.params.z, 0.5)
+        let soft = max(i.params.z, ShaderConstants.SOFT_MIN)
         let tY = clamp01((p.y - i.rect.y) / max(i.rect.w, 1.0))
 
         switch kind {
         case 0: // KIND_RECT
-            let d = sdRounded(q, half: half, radii: i.radii)
+            let d = sdSlanted(q, half: half, radii: i.radii, tangent: i.boxSlant)
             let bw = i.params.x
             if bw <= 0.0 {
                 return i.fill * clamp01(0.5 - d / (soft * 2.0))
@@ -555,10 +604,10 @@ public enum CpuBootShade {
                 soft: soft,
                 bw: bw,
                 opacity: i.params.w,
-                shrink: !sides && i.radii != .zero
+                shrink: !sides && (i.radii != .zero || i.boxSlant != 0)
             )
         case 1: // KIND_SHADOW
-            let sigma = max(i.params.z, 0.01)
+            let sigma = max(i.params.z, ShaderConstants.SHADOW_MIN_SIGMA)
             let radii = shadowRadii(i, half: half)
             var cov = shadow(q, half: half, sigma: sigma, radii: radii)
             if i.uv.z > 0.0 {
@@ -572,7 +621,7 @@ public enum CpuBootShade {
             let ih = SIMD2<Float>(max(half.x - spread, 0.0), max(half.y - spread, 0.0))
             let qs = SIMD2<Float>(q.x - i.uv.x, q.y - i.uv.y)
             let lit: Float
-            if i.params.z < 0.3 {
+            if i.params.z < ShaderConstants.INSET_SHARP_SIGMA {
                 let ir = SIMD4<Float>(
                     copysignf(max(abs(i.radii.x) - spread, 0.0), i.radii.x),
                     copysignf(max(abs(i.radii.y) - spread, 0.0), i.radii.y),
@@ -610,11 +659,17 @@ public enum CpuBootShade {
         case 5: // KIND_SEGMENT
             return i.fill * segment(p, a: SIMD2<Float>(i.radii.x, i.radii.y), b: SIMD2<Float>(i.radii.z, i.radii.w), hw: i.params.x, roundCap: i.params.z > 0.5)
         case 6: // KIND_TRIANGLE
-            return i.fill * triangle(p, a: SIMD2<Float>(i.radii.x, i.radii.y), b: SIMD2<Float>(i.radii.z, i.radii.w), c: SIMD2<Float>(i.uv.x, i.uv.y), aa: UInt32(max(0, Int(i.params.x + 0.5))))
+            return i.fill * triangle(p, a: SIMD2<Float>(i.radii.x, i.radii.y), b: SIMD2<Float>(i.radii.z, i.radii.w), c: SIMD2<Float>(i.uv.x, i.uv.y), aa: triangleMask(i.params.x))
         case 10: // KIND_DASHED
+            if i.uv.w > 0.5 {
+                let local = SIMD2(p.x - i.rect.x, p.y - i.rect.y)
+                return i.fill * decorationLineCoverage(local: local, size: [i.rect.z, i.rect.w],
+                                                       thickness: i.params.x, pattern: i.uv)
+            }
             let d = sdRounded(q, half: half, radii: i.radii)
             let bw = i.params.x
             let ring = clamp01(0.5 - d / (soft * 2.0)) - clamp01(0.5 - (d + bw) / (soft * 2.0))
+            if ring == 0 { return .zero }
             let (s, total) = ringArc(p: SIMD2<Float>(p.x - i.rect.x, p.y - i.rect.y), size: SIMD2<Float>(i.rect.z, i.rect.w), radii: i.radii, bw: bw)
             return mix4(i.fill, i.border, tY) * (ring * dashCov(s: s, total: total, d: SIMD3<Float>(i.uv.x, i.uv.y, i.uv.z)))
         case 11: // KIND_RADIAL
@@ -627,13 +682,13 @@ public enum CpuBootShade {
     public static func radial(_ i: RenderInstance, p: SIMD2<Float>, inside: Bool) -> SIMD4<Float> {
         let half = SIMD2<Float>(i.rect.z * 0.5, i.rect.w * 0.5)
         let q = SIMD2<Float>(p.x - (i.rect.x + half.x), p.y - (i.rect.y + half.y))
-        let soft = max(i.params.z, 0.5)
+        let soft = max(i.params.z, ShaderConstants.SOFT_MIN)
         let t0Raw = i.params.x
         let t1Raw = i.params.w
-        let lowerOpen = t0Raw >= 1.5
-        let upperOpen = t1Raw >= 1.5
-        let t0 = lowerOpen ? t0Raw - 2.0 : t0Raw
-        let t1 = upperOpen ? t1Raw - 2.0 : t1Raw
+        let lowerOpen = t0Raw >= ShaderConstants.RADIAL_OPEN_THRESHOLD
+        let upperOpen = t1Raw >= ShaderConstants.RADIAL_OPEN_THRESHOLD
+        let t0 = lowerOpen ? t0Raw - ShaderConstants.RADIAL_OPEN_OFFSET : t0Raw
+        let t1 = upperOpen ? t1Raw - ShaderConstants.RADIAL_OPEN_OFFSET : t1Raw
         let t: Float
         if i.uv.z > 0.0 {
             let dx = (p.x - i.rect.x - i.uv.x) / i.uv.z
@@ -652,8 +707,8 @@ public enum CpuBootShade {
         if (lowerOpen && t < t0) || (upperOpen && t >= t1) {
             return .zero
         }
-        let cov: Float = inside ? 1.0 : clamp01(0.5 - sdRounded(q, half: half, radii: i.radii) / (soft * 2.0))
-        let u: Float = t1 <= t0 + 1e-6 ? (t >= t0 ? 1.0 : 0.0) : clamp01((t - t0) / (t1 - t0))
+        let cov: Float = inside ? 1.0 : clamp01(0.5 - sdSlanted(q, half: half, radii: i.radii, tangent: i.boxSlant) / (soft * 2.0))
+        let u: Float = t1 <= t0 + ShaderConstants.RADIAL_STOP_EPSILON ? (t >= t0 ? 1.0 : 0.0) : clamp01((t - t0) / (t1 - t0))
         return mix4(i.fill, i.border, u) * cov
     }
 
@@ -665,8 +720,8 @@ public enum CpuBootShade {
         let tb = 0.5 + ((x1 - cx) * i.uv.x + (py - cy) * i.uv.y)
         let t0Raw = i.params.x
         let t1Raw = i.params.w
-        return (t0Raw >= 1.5 && ta < t0Raw - 2.0 && tb < t0Raw - 2.0)
-            || (t1Raw >= 1.5 && ta >= t1Raw - 2.0 && tb >= t1Raw - 2.0)
+        return (t0Raw >= ShaderConstants.RADIAL_OPEN_THRESHOLD && ta < t0Raw - ShaderConstants.RADIAL_OPEN_OFFSET && tb < t0Raw - ShaderConstants.RADIAL_OPEN_OFFSET)
+            || (t1Raw >= ShaderConstants.RADIAL_OPEN_THRESHOLD && ta >= t1Raw - ShaderConstants.RADIAL_OPEN_OFFSET && tb >= t1Raw - ShaderConstants.RADIAL_OPEN_OFFSET)
     }
 
     private static let srgbTables: (decoded: [Float], roundTrip: [Float]) = {
@@ -692,15 +747,24 @@ public enum CpuBootShade {
         return x <= 0.0031308 ? x * 12.92 : 1.055 * powf(x, 1.0 / 2.4) - 0.055
     }
 
-    public static func imageTexel(_ page: CpuBootImage, x: Int, y: Int, premultiplied: Bool, srgbBlend: Bool = true) -> SIMD4<Float> {
+    public static func imageTexel(_ page: CpuBootImage, x: Int, y: Int, premultiplied: Bool, srgbBlend: Bool = true, primaries: ImagePrimaries = .srgb, linearInput: Bool = false) -> SIMD4<Float> {
         guard x >= 0, y >= 0, x < page.width, y < page.height else { return .zero }
-        let at = (y * page.width + x) * 4
-        guard at + 3 < page.data.count else { return .zero }
+        let (row, overflow) = y.multipliedReportingOverflow(by: page.width)
+        guard !overflow, row < page.data.count / 4, x < page.data.count / 4 - row else { return .zero }
+        let at = (row + x) * 4
         let c0 = page.data[at]
         let c1 = page.data[at + 1]
         let c2 = page.data[at + 2]
         let c3 = page.data[at + 3]
         let a = Float(c3) / 255.0
+        if primaries != .srgb || linearInput {
+            guard a > 0 else { return .zero }
+            let dec = srgbTables.decoded
+            var linear = linearInput ? SIMD3(Float(c0), Float(c1), Float(c2)) / 255
+                                     : SIMD3(dec[Int(c0)], dec[Int(c1)], dec[Int(c2)])
+            if premultiplied && a < 1 { linear /= a }
+            return SIMD4(primaries.convert(linear, srgbBlend: srgbBlend) * a, a)
+        }
         if !srgbBlend {
             let dec = srgbTables.decoded
             if premultiplied {
@@ -728,7 +792,7 @@ public enum CpuBootShade {
 
     /// Saturating `Float -> Int` clamped to `Int32.min...Int32.max`, mirroring Rust `f32 as i32`.
     @inline(__always)
-    private static func saturatingInt32(_ v: Float) -> Int {
+    static func saturatingInt32(_ v: Float) -> Int {
         if v.isNaN { return 0 }
         if v >= 2_147_483_648.0 { return Int(Int32.max) }
         if v <= -2_147_483_648.0 { return Int(Int32.min) }
@@ -737,7 +801,7 @@ public enum CpuBootShade {
 
     /// Saturating `Float -> UInt32`, mirroring Rust `f32 as u32`.
     @inline(__always)
-    private static func saturatingUInt32(_ v: Float) -> UInt32 {
+    static func saturatingUInt32(_ v: Float) -> UInt32 {
         if v.isNaN || v <= 0.0 { return 0 }
         if v >= 4_294_967_296.0 { return UInt32.max }
         return UInt32(v)
@@ -775,7 +839,11 @@ public enum CpuBootShade {
         let flags: UInt32 = i.params.z.isFinite ? saturatingUInt32(max(0.0, i.params.z) + 0.5) : 0
         let pm = (flags & IMAGE_FLAG_PREMULTIPLIED) != 0
         let tinted = (flags & IMAGE_FLAG_TINT) != 0
-        let nearest = (flags & IMAGE_FLAG_NEAREST) != 0
+        let primaries = tinted ? ImagePrimaries.srgb : ImagePrimaries(flags: flags)
+        let linearInput = flags & IMAGE_FLAG_LINEAR != 0
+        let centred = p.x.isFinite && p.y.isFinite
+            && (p.x - 0.5).rounded(.down) == p.x - 0.5 && (p.y - 0.5).rounded(.down) == p.y - 0.5
+        let nearest = (flags & IMAGE_FLAG_NEAREST) != 0 || (centred && isUnitAlignedImage(i))
         let wrap: UInt32 = i.params.w.isFinite ? saturatingUInt32(max(0.0, i.params.w) + 0.5) : 0
 
         let c: SIMD4<Float>
@@ -798,7 +866,7 @@ public enum CpuBootShade {
             if nearest {
                 let tx = min(rx.hi, max(rx.lo, saturatingInt32(floorf(i.uv.x + uCoord * i.uv.z))))
                 let ty = min(ry.hi, max(ry.lo, saturatingInt32(floorf(i.uv.y + vCoord * i.uv.w))))
-                c = imageTexel(page, x: tx, y: ty, premultiplied: pm, srgbBlend: srgbBlend)
+                c = imageTexel(page, x: tx, y: ty, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput)
             } else {
                 let pxF = min(Float(rx.hi), max(Float(rx.lo), i.uv.x + uCoord * i.uv.z - 0.5))
                 let pyF = min(Float(ry.hi), max(Float(ry.lo), i.uv.y + vCoord * i.uv.w - 0.5))
@@ -808,10 +876,10 @@ public enum CpuBootShade {
                 let fy = pyF - by
                 let tx0 = Int(bx), tx1 = min(tx0 + 1, rx.hi)
                 let ty0 = Int(by), ty1 = min(ty0 + 1, ry.hi)
-                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm, srgbBlend: srgbBlend),
-                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm, srgbBlend: srgbBlend), fx)
-                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm, srgbBlend: srgbBlend),
-                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm, srgbBlend: srgbBlend), fx)
+                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput),
+                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput), fx)
+                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput),
+                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput), fx)
                 c = mix4(top, bottom, fy)
             }
         } else if i.border.z > 0.0 && i.border.w > 0.0
@@ -847,7 +915,7 @@ public enum CpuBootShade {
             if nearest {
                 let tx = loX &+ wrapTexel(saturatingInt32(floorf(uvX)), count: dimX, mode: wrap)
                 let ty = loY &+ wrapTexel(saturatingInt32(floorf(uvY)), count: dimY, mode: wrap)
-                c = imageTexel(page, x: tx, y: ty, premultiplied: pm, srgbBlend: srgbBlend)
+                c = imageTexel(page, x: tx, y: ty, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput)
             } else {
                 let localX = uvX - 0.5
                 let localY = uvY - 0.5
@@ -863,16 +931,18 @@ public enum CpuBootShade {
                 let ty0 = loY &+ wrapTexel(by, count: dimY, mode: wrap)
                 let tx1 = loX &+ wrapTexel(bx1, count: dimX, mode: wrap)
                 let ty1 = loY &+ wrapTexel(by1, count: dimY, mode: wrap)
-                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm, srgbBlend: srgbBlend),
-                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm, srgbBlend: srgbBlend), fx)
-                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm, srgbBlend: srgbBlend),
-                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm, srgbBlend: srgbBlend), fx)
+                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput),
+                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput), fx)
+                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput),
+                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm, srgbBlend: srgbBlend, primaries: primaries, linearInput: linearInput), fx)
                 c = mix4(top, bottom, fy)
             }
         } else {
             c = .zero
         }
         let cov = clamp01(0.5 - d)
-        return tinted ? (i.fill * (c.w * cov)) : (c * (i.fill.w * cov))
+        if tinted { return i.fill * (c.w * cov) }
+        let media = flags & IMAGE_FLAG_INVERT != 0 ? RefShader.invertImage(c, srgbBlend: srgbBlend) : c
+        return media * (i.fill.w * cov)
     }
 }

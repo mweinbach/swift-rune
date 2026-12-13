@@ -70,9 +70,17 @@ public enum X11XdndMachine {
         public var atom: UInt32
         public var bytes: [UInt8]
 
-        public init(atom: UInt32, bytes: [UInt8]) {
+        public var lazyPayload: WaylandDragMime.LazyPayload?
+
+        public init(atom: UInt32, bytes: [UInt8], lazyPayload: WaylandDragMime.LazyPayload? = nil) {
             self.atom = atom
             self.bytes = bytes
+            self.lazyPayload = lazyPayload
+        }
+
+        func resolve() -> [UInt8]? {
+            if let lazyPayload { return lazyPayload.resolve() }
+            return bytes
         }
     }
 
@@ -223,7 +231,7 @@ public enum X11XdndMachine {
         withUnsafeBytes(of: value) { Array($0) }
     }
 
-    static func cancelActive(_ state: inout State, flush: Bool, _ out: inout [Effect]) {
+    static func cancelActive(_ state: inout State, outcome: DragOutcome = .cancelled, flush: Bool, _ out: inout [Effect]) {
         let old = state
         state = .idle
         switch old {
@@ -236,16 +244,16 @@ public enum X11XdndMachine {
                     out.append(.sendLeave(target: h.target, sourceWindow: s.data.sourceWindow))
                 }
             }
-            out.append(.complete(dragId: s.data.dragId, outcome: .cancelled))
+            out.append(.complete(dragId: s.data.dragId, outcome: outcome))
             if flush { out.append(.flush) }
         case .waitingStatusOnDrop(let s):
             if flush {
                 out.append(.sendLeave(target: s.target, sourceWindow: s.data.sourceWindow))
             }
-            out.append(.complete(dragId: s.data.dragId, outcome: .cancelled))
+            out.append(.complete(dragId: s.data.dragId, outcome: outcome))
             if flush { out.append(.flush) }
         case .dropped(let s):
-            out.append(.complete(dragId: s.data.dragId, outcome: .cancelled))
+            out.append(.complete(dragId: s.data.dragId, outcome: outcome))
             if flush { out.append(.flush) }
         }
     }
@@ -374,7 +382,7 @@ public enum X11XdndMachine {
                     state = .dropped(DroppedSession(data: wd.data, target: wd.target, statusAction: action))
                 } else {
                     out.append(.sendLeave(target: wd.target, sourceWindow: wd.data.sourceWindow))
-                    out.append(.complete(dragId: wd.data.dragId, outcome: .cancelled))
+                    out.append(.complete(dragId: wd.data.dragId, outcome: .notAccepted))
                     out.append(.flush)
                 }
             case .idle, .dropped:
@@ -397,16 +405,16 @@ public enum X11XdndMachine {
                 state = .waitingStatusOnDrop(WaitingDropSession(data: s.data, target: h.target, dropTimestamp: timestamp))
             } else if let h = s.hover {
                 out.append(.sendLeave(target: h.target, sourceWindow: s.data.sourceWindow))
-                out.append(.complete(dragId: s.data.dragId, outcome: .cancelled))
+                out.append(.complete(dragId: s.data.dragId, outcome: .notAccepted))
                 out.append(.flush)
             } else {
-                out.append(.complete(dragId: s.data.dragId, outcome: .cancelled))
+                out.append(.complete(dragId: s.data.dragId, outcome: .notAccepted))
                 out.append(.flush)
             }
 
         case .escapePressed:
             if case .dragging = state {
-                cancelActive(&state, flush: true, &out)
+                cancelActive(&state, outcome: .escaped, flush: true, &out)
             }
 
         case let .selectionRequest(requestor, selection, targetAtom, property, time):
@@ -442,7 +450,7 @@ public enum X11XdndMachine {
                 out.append(.flush)
                 return out
             }
-            guard let payload = data.offers.first(where: { $0.atom == targetAtom })?.bytes else {
+            guard let payload = data.offers.first(where: { $0.atom == targetAtom })?.resolve() else {
                 out.append(.refuseSelection(requestor: requestor, selection: selection, targetAtom: targetAtom, time: time))
                 out.append(.flush)
                 return out

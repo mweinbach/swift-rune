@@ -30,11 +30,11 @@ final class DesktopOutlineTile: @unchecked Sendable {
     }
 
     static func isLCDCoverage(_ coverage: UInt32) -> Bool {
-        coverage == 2 || coverage == 3 || (coverage >= 5 && coverage <= 12)
+        coverage == 2 || coverage == 3 || coverage == COVERAGE_LCD_BGR || (coverage >= 5 && coverage <= 12)
     }
 
     static func isHorizontalLCDCoverage(_ coverage: UInt32) -> Bool {
-        coverage == 3 || coverage == 5 || coverage == 6 || (coverage >= 10 && coverage <= 12)
+        coverage == 3 || coverage == COVERAGE_LCD_BGR || coverage == 5 || coverage == 6 || (coverage >= 10 && coverage <= 12)
     }
 
     static func isVerticalLCDCoverage(_ coverage: UInt32) -> Bool {
@@ -118,13 +118,18 @@ final class DesktopOutlineTile: @unchecked Sendable {
         let rows = lock.withLock {
             if let cached = rowBounds[columns] { return cached }
             let texCols = (columns.lowerBound * sx)..<(columns.upperBound * sx)
-            let candidates = components.filter { part in
-                part.rect.x < texCols.upperBound && part.rect.x + part.rect.z > texCols.lowerBound
+            // One local replay per intersecting component, shared by every row
+            // probe. A previous GPU upload may already have released its bands.
+            let candidates = components.compactMap { part -> (Component, OutlineStore)? in
+                guard part.rect.x < texCols.upperBound, part.rect.x + part.rect.z > texCols.lowerBound else { return nil }
+                guard store.requiresRebuild(part.fill) else { return (part, store) }
+                guard let (local, fill) = store.rebuiltFill(part.fill) else { return nil }
+                return (Component(rect: part.rect, fill: fill), local)
             }
-            let top = candidates.map(\.rect.y).min() ?? 0
-            let bottom = candidates.map { $0.rect.y + $0.rect.w }.max() ?? top
+            let top = candidates.map { $0.0.rect.y }.min() ?? 0
+            let bottom = candidates.map { $0.0.rect.y + $0.0.rect.w }.max() ?? top
             func containsInk(_ y: Int) -> Bool {
-                candidates.contains { part in
+                candidates.contains { part, store in
                     let b = part.rect
                     guard y >= b.y && y < b.y + b.w else { return false }
                     let slice = max(0, texCols.lowerBound - b.x)..<min(b.z, texCols.upperBound - b.x)

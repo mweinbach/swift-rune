@@ -7,13 +7,14 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <memory>
+#include "SystemLibrary.hpp"
 #include <new>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 struct Composition {
-    HMODULE library = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE library = RuneSystemLibrary::load(L"dcomp.dll");
     decltype(&DCompositionCreateDevice) device = load<decltype(device)>("DCompositionCreateDevice");
     decltype(&DCompositionCreateSurfaceHandle) surface = load<decltype(surface)>("DCompositionCreateSurfaceHandle");
     template<class T> T load(const char *name) const {
@@ -42,6 +43,8 @@ bool failed(const char *phase, HRESULT status) {
     return true;
 }
 
+constexpr DXGI_COLOR_SPACE_TYPE nv12Output = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+constexpr unsigned inputCapacity = 32;
 constexpr UINT videoFlags = DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO | DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO;
 UINT even(UINT value) { return (value + 1) & ~1u; }
 }
@@ -49,7 +52,7 @@ UINT even(UINT value) { return (value + 1) & ~1u; }
 struct RuneWinVideoWindow {
     ComPtr<IDCompositionDevice> device;
     ComPtr<IDCompositionTarget> target;
-    ComPtr<IDCompositionVisual> root;
+    ComPtr<IDCompositionVisual> root, ui;
 };
 
 struct RuneWinVideoLayer {
@@ -73,7 +76,7 @@ struct RuneWinVideoLayer {
         ID3D11Texture2D *texture = nullptr; // kept alive by view
         UINT slice = 0;
         ComPtr<ID3D11VideoProcessorInputView> view;
-    } inputs[6];
+    } inputs[inputCapacity];
     unsigned nextInput = 0;
 
     ~RuneWinVideoLayer() {
@@ -106,7 +109,7 @@ struct RuneWinVideoLayer {
             if (FAILED(hr = media->CreateSwapChainForCompositionSurfaceHandle(device.Get(), handle, &desc, nullptr, &swap))) return hr;
             ComPtr<IDXGISwapChain3> color;
             if (FAILED(hr = swap.As(&color))) return hr;
-            if (FAILED(hr = color->SetColorSpace1(DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709))) return hr;
+            if (FAILED(hr = color->SetColorSpace1(nv12Output))) return hr;
             return host->device->CreateSurfaceFromHandle(handle, &content);
         }
         if (FAILED(hr = factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &swap))) return hr;
@@ -173,7 +176,7 @@ struct RuneWinVideoLayer {
             auto encoding = bt709 ? (full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709)
                                   : (full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
             processorContext->VideoProcessorSetStreamColorSpace1(p, 0, src.Format == DXGI_FORMAT_NV12 ? encoding : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            processorContext->VideoProcessorSetOutputColorSpace1(p, format == DXGI_FORMAT_NV12 ? DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+            processorContext->VideoProcessorSetOutputColorSpace1(p, format == DXGI_FORMAT_NV12 ? nv12Output
                                                                                                : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             RECT sourceRect{0, 0, LONG(sw), LONG(sh)}, destination{0, 0, LONG(w), LONG(h)};
             processorContext->VideoProcessorSetStreamSourceRect(p, 0, TRUE, &sourceRect);
@@ -252,7 +255,7 @@ struct RuneWinVideoLayer {
                 if (!failed("decoder video-processor input view", hr)) {
                     view = newView.Get();
                     inputs[nextInput] = {texture, slice, std::move(newView)};
-                    nextInput = (nextInput + 1) % 6;
+                    nextInput = (nextInput + 1) % inputCapacity;
                 }
             }
             if (view) {
@@ -279,11 +282,21 @@ RuneWinVideoWindow *rune_win_video_window(void *hwnd) {
     return window.release();
 }
 
+RuneWinVideoWindow *rune_win_video_underlay(RuneWinVideoTree tree) {
+    if (!tree.device || !tree.root || !tree.ui) return nullptr;
+    auto window = new (std::nothrow) RuneWinVideoWindow;
+    if (!window) return nullptr;
+    window->device = static_cast<IDCompositionDevice *>(tree.device);
+    window->root = static_cast<IDCompositionVisual *>(tree.root);
+    window->ui = static_cast<IDCompositionVisual *>(tree.ui);
+    return window;
+}
+
 void rune_win_video_window_free(RuneWinVideoWindow *window) {
     if (window) {
-        if (window->root) (void)window->root->RemoveAllVisuals();
+        if (window->root && !window->ui) (void)window->root->RemoveAllVisuals();
         if (window->target) (void)window->target->SetRoot(nullptr);
-        if (window->device) (void)window->device->Commit();
+        if (window->device && !window->ui) (void)window->device->Commit();
         delete window;
     }
 }
@@ -309,7 +322,7 @@ RuneWinVideoLayer *rune_win_video_prepare(RuneWinVideoWindow *window, void *text
 
 int rune_win_video_attach(RuneWinVideoWindow *window, RuneWinVideoLayer *layer) {
     if (!window || !layer || layer->attached) return 0;
-    if (FAILED(window->root->AddVisual(layer->visual.Get(), TRUE, nullptr))) return 0;
+    if (FAILED(window->root->AddVisual(layer->visual.Get(), window->ui ? FALSE : TRUE, window->ui.Get()))) return 0;
     if (FAILED(window->device->Commit()) || FAILED(window->device->WaitForCommitCompletion())) {
         window->root->RemoveVisual(layer->visual.Get());
         window->device->Commit();

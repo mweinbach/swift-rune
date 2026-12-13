@@ -1,43 +1,89 @@
-import { backdropSigmas, gaussianTaps, roundUp } from './rune-blur-kernel.mjs';
+import { retireGPU } from './rune-webgpu-owned.mjs';
+import { backdropSigmas, groupBlurPlan, roundUp, workTargetSize } from './rune-blur-kernel.mjs';
 
-// Filter extents and reduction scales follow Rune's Metal and wgpu kernels. Each pass
-// owns its uniforms until submission; scratch textures can be reused between ordered passes.
-export function blurGroup(frame, encoder, source, sigma, additive) {
-    sigma = Math.min(sigma, 64);
-    if (!(sigma > 0.05)) return source;
-    const w = roundUp(source.width, 64), h = roundUp(source.height, 64);
-    const reduction = Math.max(1, Math.min(sigma / 3, 8));
-    const rw = Math.ceil(w / reduction), rh = Math.ceil(h / reduction);
-    const sx = w / rw, sy = h / rh;
-    const tx = gaussianTaps(sigma, sx), ty = gaussianTaps(sigma, sy);
-    const reduced = rw !== w || rh !== h;
-    if (!reduced && tx.length === 4 && ty.length === 4) return source;
-    function pass(mode, input, output, vertical, taps, mx, my) {
-        const params = new Float32Array(520);
-        params.set([input.width, input.height, vertical, taps?.length / 4 || 0, mx, my]);
-        if (taps) params.set(taps, 8);
-        frame.pass(encoder, 'gaussian', output, [
-            input.view, frame.driver.sampler, frame.uniform(params)
-        ], { constants: { MODE: mode, ADDITIVE: additive } });
+// Per-pass aligned records are immutable while a submission is in flight.
+// Repeated geometry and sigma can reuse all the records without CPU upload.
+function gaussianUniforms(frame, plan) {
+    const { width, height, rw, rh, sx, sy, tx, ty, reduced } = plan;
+    const { device } = frame;
+    const alignment = device.limits.minUniformBufferOffsetAlignment;
+    const stride = roundUp(520 * 4, alignment);
+    const count = reduced ? 4 : 2;
+    const buffer = device.createBuffer({ label: 'Rune Gaussian kernels', mappedAtCreation: true,
+        usage: GPUBufferUsage.UNIFORM, size: stride * count });
+    try {
+        const mapped = buffer.getMappedRange();
+        function write(pass, w, h, vertical, taps, mx, my) {
+            const record = new Float32Array(mapped, pass * stride, 520);
+            record.set([w, h, vertical, taps?.length / 4 || 0, mx, my]);
+            if (taps) record.set(taps, 8);
+        }
+        if (reduced) {
+            write(0, width, height, 0, null, sx, sy);
+            write(3, rw, rh, 0, null, 1 / sx, 1 / sy);
+        }
+        write(reduced ? 1 : 0, rw, rh, 0, tx, 1, 1);
+        write(reduced ? 2 : 1, rw, rh, 1, ty, 1, 1);
+        buffer.unmap();
+        return { buffer, stride };
+    } catch (error) {
+        retireGPU(buffer);
+        throw error;
     }
-    const ping = frame.target(0, 0, rw, rh);
-    const pong = frame.target(0, 0, rw, rh);
-    if (reduced) pass(2, source, pong, 0, null, sx, sy);
-    pass(0, reduced ? pong : source, ping, 0, tx, 1, 1);
-    pass(0, ping, pong, 1, ty, 1, 1);
-    ping.inUse = false;
-    if (!reduced && source.width === rw && source.height === rh) {
-        pong.x = source.x;
-        pong.y = source.y;
-        return pong;
-    }
-    const result = frame.target(source.x, source.y, source.width, source.height);
-    pass(3, pong, result, 0, null, 1 / sx, 1 / sy);
-    pong.inUse = false;
-    return result;
 }
 
-export function drawBackdrop(frame, encoder, source, marker) {
+export function blurGroup(frame, encoder, source, sigma, additive) {
+    const { width, height } = source;
+    const key = Math.min(sigma, 64) + '/' + width + '/' + height;
+    const cache = frame.blurKernels;
+    let entry = cache.get(key);
+    if (!entry) {
+        const plan = groupBlurPlan(width, height, sigma);
+        if (!plan) return source;
+        entry = { plan, ...gaussianUniforms(frame, plan) };
+        // A busy animated frame can contain many unique radii. Resources
+        // referenced by the current encoder are retired only after submit.
+        if (cache.size >= 16) {
+            const oldest = cache.keys().next().value;
+            frame.retired.push(cache.get(oldest).buffer);
+            cache.delete(oldest);
+        }
+        cache.set(key, entry);
+    }
+    entry.used = true;
+    const { plan, buffer, stride } = entry;
+    const { rw, rh, reduced } = plan;
+    const work = slot => {
+        const size = workTargetSize(frame[slot], rw, rh, width, height);
+        frame[slot] = size;
+        return frame.target(0, 0, size.width, size.height);
+    };
+    // Frame targets are distinct until inUse is cleared. The final pass
+    // samples only scratch, so it can return the original layer in place.
+    const primary = work('blurPrimary');
+    const secondary = reduced ? work('blurSecondary') : null;
+    if (!reduced) frame.blurSecondary = null;
+    function pass(index, mode, input, output) {
+        const extent = output === source ? [width, height] : [rw, rh];
+        frame.pass(encoder, 'gaussian', output, [
+            input.view, frame.driver.sampler, { buffer, offset: index * stride, size: 520 * 4 }
+        ], { constants: { MODE: mode, ADDITIVE: index === 0 && additive }, extent });
+    }
+    if (reduced) {
+        pass(0, 2, source, primary);
+        pass(1, 0, primary, secondary);
+        pass(2, 0, secondary, primary);
+        pass(3, 3, primary, source);
+        secondary.inUse = false;
+    } else {
+        pass(0, 0, source, primary);
+        pass(1, 0, primary, source);
+    }
+    primary.inUse = false;
+    return source;
+}
+
+export function drawBackdrop(frame, encoder, source, marker, filter, additive) {
     const { width, height } = source;
     const sigma = marker[16];
     const s = Math.max(backdropSigmas[0], Math.min(sigma, backdropSigmas.at(-1)));
@@ -77,6 +123,6 @@ export function drawBackdrop(frame, encoder, source, marker) {
         pass(output, 'fs_up', levels[i], i === n - 1 ? share : 1, region, [1, 1, 0, 0]);
         previous.inUse = levels[i].inUse = false;
     }
-    frame.composite(encoder, source, { ...input, x: source.x + x, y: source.y + y, width: ew, height: eh }, marker, false);
+    frame.composite(encoder, source, { ...input, x: source.x + x, y: source.y + y, width: ew, height: eh }, marker, additive, filter);
     input.inUse = false;
 }

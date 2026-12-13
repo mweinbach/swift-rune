@@ -18,6 +18,13 @@ extension Runtime {
         wallClock() ?? currentTime
     }
 
+    /// Native input arrives between frames. Convert its monotonic stamp to the
+    /// window clock while preserving an explicitly stepped virtual timeline.
+    func inputClock(at now: Double) -> Double {
+        guard let wallStart else { return now }
+        return max(0, (InputTime.arrival() ?? RuneExecutionContext.hostUptime) - wallStart)
+    }
+
     /// Shifts `wallStart` backward by `seconds` so elapsed wall time moves forward deterministically.
     public func advanceWallStart(by seconds: Double) {
         if let start = wallStart {
@@ -40,7 +47,11 @@ extension Runtime {
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then (`frame.rs` `wake_for_clock(hold_wake)`).
         [
-            wakeDeadlines.first,
+            pollWakeDeadline(),
+            clipboardRouting.pastes.deadline,
+            slackHoldWakeDeadline,
+            revealWakeDeadline,
+            livePulseDeadline(at: currentTime),
             nextLoopWakeDeadline(after: currentTime),
             scrollNudgeWakeDeadline(after: currentTime),
             caretBlinkWakeDeadline(),
@@ -50,12 +61,13 @@ extension Runtime {
 
     /// Next due timer deadline scheduled by `Tx.wakeAfter` (`Runtime::poll_wake_deadline`).
     public func pollWakeDeadline() -> Double? {
-        wakeDeadlines.first
+        nextTimerWake(includingPending: false)
     }
 
     /// Next frame deadline requested by active motion cadences (`Runtime::motion_wake_deadline`).
     public func motionWakeDeadline() -> Double? {
-        [nextLoopWakeDeadline(after: currentTime), caretBlinkWakeDeadline()].compactMap { $0 }.min()
+        [nextLoopWakeDeadline(after: currentTime), revealWakeDeadline, scrollHoldWake,
+         slackHoldWakeDeadline, livePulseDeadline(at: currentTime), caretBlinkWakeDeadline()].compactMap { $0 }.min()
     }
 
     /// Next headless substep deadline before `target` when `frameStep`/`frameSplit` spans timer wakes (`Runtime::timer_step`).
@@ -65,26 +77,30 @@ extension Runtime {
         return at < target ? at : nil
     }
 
-    /// Schedules a direct deadline in `wakeDeadlines` (`Runtime::wake_at`, `2d480018f`).
+    /// Schedules a direct deadline in `scheduledWakeDeadlines` (`Runtime::wake_at`, `2d480018f`).
     /// Non-finite deadlines never wake; enormous finite deadlines clamp to 1 year from `currentTime`.
-    public func wakeAt(_ due: Double) {
+    @_disfavoredOverload
+    public func wakeAt(_ due: Double) { wakeAt(due, file: #fileID, line: #line) }
+
+    public func wakeAt(_ due: Double, file: StaticString = #fileID, line: UInt = #line) {
         guard let delay = Tx.wakeDelay(due: due, clock: currentTime) else { return }
+        LiveFrameLog.current?.waker(wait: delay, file: file, line: line)
         scheduleWakes(from: currentTime, delays: [delay])
     }
 
-    /// Schedules `delays` relative to `base` into sorted, deduplicated `wakeDeadlines` (`Runtime::schedule_wakes_from`).
+    /// Schedules `delays` relative to `base` into sorted, deduplicated `scheduledWakeDeadlines` (`Runtime::schedule_wakes_from`).
     public func scheduleWakes(from base: Double, delays: [Double]) {
         guard base.isFinite else { return }
         for delay in delays where delay.isFinite {
             let clamped = min(max(0.0, delay), Tx.maxWakeDelaySeconds)
             let deadline = base + clamped
             guard deadline.isFinite else { continue }
-            if let existingIdx = wakeDeadlines.firstIndex(where: { $0 >= deadline }) {
-                if wakeDeadlines[existingIdx] != deadline {
-                    wakeDeadlines.insert(deadline, at: existingIdx)
+            if let existingIdx = scheduledWakeDeadlines.firstIndex(where: { $0 >= deadline }) {
+                if scheduledWakeDeadlines[existingIdx] != deadline {
+                    scheduledWakeDeadlines.insert(deadline, at: existingIdx)
                 }
             } else {
-                wakeDeadlines.append(deadline)
+                scheduledWakeDeadlines.append(deadline)
             }
         }
     }
@@ -95,6 +111,7 @@ extension Runtime {
     }
 
     internal func schedulePendingWakes(from base: Double) {
+        promoteKeyedWakes(at: base)
         guard !pendingUpdateWakes.isEmpty else { return }
         let delays = pendingUpdateWakes.map(\.delay)
         pendingUpdateWakes.removeAll(keepingCapacity: true)
@@ -102,6 +119,7 @@ extension Runtime {
     }
 
     internal func promotePendingWakes(at now: Double) {
+        promoteKeyedWakes(at: now)
         if !pendingUpdateWakes.isEmpty {
             let delays = pendingUpdateWakes.map(\.delay)
             pendingUpdateWakes.removeAll(keepingCapacity: true)
@@ -115,12 +133,19 @@ extension Runtime {
     }
 
     internal func beginFrameTimers(at now: Double) -> (due: Bool, alreadyPolled: Bool) {
+        deliverAfterPresentedAnswers(at: now)
+        deliverFrameLandings(at: now)
+        let spellInput = FrameStageEmitter.begin(.input, when: fieldSpelling.watch != nil)
         if fieldSpelling.watch?.path != focusedPath {
             fieldSpelling.watch = nil
         } else if let until = fieldSpelling.watch?.wakeAt, now >= until {
             _ = fieldSpelling.watch?.tick(now: now)
         }
-        let due = wakeDeadlines.first.map { now >= $0 } ?? false
+        spellInput.end()
+        if case .followUp = timerWake.state {
+            return (false, timerWake.framePolled(due: false))
+        }
+        let due = pollWakeDeadline().map { now >= $0 } ?? false
         let alreadyPolled = timerWake.framePolled(due: due)
         drainDueWakeDeadlines(through: now)
         return (due, alreadyPolled)
@@ -133,21 +158,24 @@ extension Runtime {
     }
 
     internal func drainDueWakeDeadlines(through now: Double) {
-        guard let firstFuture = wakeDeadlines.firstIndex(where: { $0 > now }) else {
-            wakeDeadlines.removeAll(keepingCapacity: true)
+        textSystem.maskCacheFrame(false)
+        keyedWakeSchedule.drain(through: now)
+        if wallWakes.drain(through: now) { markNeedsCommit() }
+        guard let firstFuture = scheduledWakeDeadlines.firstIndex(where: { $0 > now }) else {
+            scheduledWakeDeadlines.removeAll(keepingCapacity: true)
             return
         }
         if firstFuture > 0 {
-            wakeDeadlines.removeFirst(firstFuture)
+            scheduledWakeDeadlines.removeFirst(firstFuture)
         }
     }
 
-    /// Builds stale content for a `fitHeight` window before ordering it in (`Runtime::build_for_show`).
+    /// Build stale content before showing a window fitted on either axis (`Runtime::build_for_show`).
     @discardableResult
     public func buildForShow() -> Bool {
-        guard fitHeight, viewCommitCount > 0, isStale else { return false }
+        guard fitHeight || fitWidth, viewCommitCount > 0, isStale else { return false }
         settleReveal()
-        _ = frame(at: nowClock())
+        hiddenTimerFrame()
         return true
     }
 
@@ -155,7 +183,8 @@ extension Runtime {
     @discardableResult
     public func pollHidden() -> Bool {
         let now = nowClock()
-        if timerWake.isAsked && (wakeDeadlines.first.map { $0 > now } ?? true) {
+        drainNetworkChanges(at: now)
+        if timerWake.isAsked && (pollWakeDeadline().map { $0 > now } ?? true) {
             cancelTimerFrame()
             return hasPendingHiddenWork
         }
@@ -169,19 +198,23 @@ extension Runtime {
         _ = timerWake.step(.pollAlone)
         let clock = wallClock() ?? now
         currentTime = clock
+        drainNetworkChanges(at: clock)
         schedulePendingWakes(from: clock)
         drainDueWakeDeadlines(through: clock)
-        let pollChanged = runPoll(at: clock)
+        let before = latchSnapshot
+        let poll = runPoll(at: clock, checkingFrameWork: true)
         let playgroundChanged = pollPlaygroundRestingWake(at: clock)
-        let changed = pollChanged || playgroundChanged
+        let changed = poll.changed || playgroundChanged
         // The tree this change builds hasn't committed: input before the next frame commits it
         // apart (`self.pending.polled_change |= changed`).
         polledChange = polledChange || changed
-        return changed || hasPendingHiddenWork
+        let stale = finishFrameLatch(before, changed: changed, frameWork: poll.frameWork,
+                                     settings: poll.settings, at: clock)
+        return stale || hasPendingHiddenWork
     }
 
     private var stepsFrames: Bool {
-        wakeDeadlines.first.map { $0 <= currentTime } ?? false
+        pollWakeDeadline().map { $0 <= currentTime } ?? false
     }
 
     /// True when nothing other than a scheduled timer wake asks for a frame (`Runtime::rests`).
@@ -190,8 +223,15 @@ extension Runtime {
     }
 
     internal func restsExceptLoop() -> Bool {
-        !isAnimating
-            && !isStale
+        !isAnimating && restsButMotion
+    }
+
+    /// An app wake may poll without disturbing a running motion or loop. Any
+    /// other work that already needs a frame takes the regular frame path.
+    private var restsButMotion: Bool {
+        !isStale && !hasPendingHiddenWork && !hasPendingActions
+            && windowEffects.pendingOpacity == nil
+            && !hasPendingAfterPresented && !hasAfterPresentedAnswers
             && !forceInitialSettle
             && pendingWindowFrame == nil
             && hoverDelays.isEmpty
@@ -202,16 +242,45 @@ extension Runtime {
             && !hasPendingInput
             && !livePending
             && surfaces.isEmpty
+            && !hasCappedReveal
             && !stepsFrames
+    }
+
+    /// Poll an app wake before acquiring a drawable. `nil` leaves an already
+    /// pending frame alone. A requested frame consumes this poll exactly once.
+    public func appWake(at now: Double) -> Bool? {
+        guard restsButMotion, livePulseDeadline(at: now) != now else { return nil }
+        let stale = pollAlone(at: now)
+        let frame = stale || isStale || hasPendingInput || hasPendingActions
+            || pendingWindowFrame != nil || windowEffects.pendingOpacity != nil
+            || hasPendingAfterPresented || livePending || wantsFrameAfterPoll
+        restingWakeFrame(frame)
+        return frame
+    }
+
+    private var wantsFrameAfterPoll: Bool {
+        keyboardInsetAnimating() || cxSettings.keyboard.blurPending
+            || pendingUpdateWakes.contains { $0.delay == 0 }
+            || (nextPendingKeyedWake() ?? .infinity) <= currentTime
+            || (wallWakes.next(at: currentTime, pending: keyedWakeSchedule.pending, includingPending: false)
+                ?? .infinity) <= currentTime
+            || virtualFill.resuming(at: currentTime) || windowedItems.fill.resuming(at: currentTime)
     }
 
     /// Runs a due timer while resting (`Runtime::resting_wake`), returning whether the poll wants a frame,
     /// or `nil` when active work will drive the frame itself.
     public func restingWake() -> Bool? {
-        guard rests() else { return nil }
-        let stale = pollAlone(at: currentTime)
-        let steps = pendingUpdateWakes.contains { $0.delay == 0.0 }
-        return stale || pendingWindowFrame != nil || steps || virtualFill.resuming(at: currentTime)
+        restingWake(at: currentTime)
+    }
+
+    /// Evaluate rest at the last frame's clock, then run the timer at the
+    /// new host timestamp. Advancing the frame clock before the check would
+    /// classify every due timer as a request for continuous frames.
+    func restingWake(at now: Double) -> Bool? {
+        guard rests(), livePulseDeadline(at: now) != now else { return nil }
+        let stale = pollAlone(at: now)
+        return stale || hasPendingInput || pendingWindowFrame != nil || windowEffects.pendingOpacity != nil
+            || wantsFrameAfterPoll
     }
 
     /// Records whether the host requested a frame after `restingWake()` (`Runtime::resting_wake_frame`).

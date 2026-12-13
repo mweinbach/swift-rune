@@ -24,7 +24,9 @@ struct MemoFlatSpanTests {
                 }
                 return stack
             }
-            let panel = reuse ? memo("panel", deps: state.version) { content() } : content()
+            // A separate empty cache leaves the fresh tree fully rebuilt
+            // while giving its inspector the same named memo and version.
+            let panel = memo("panel", deps: state.version, cache: reuse ? nil : MemoCache()) { content() }
             var scrolled: El<Model> = col().key("list").scrollY().size(130, 65)
             if state.prefix { scrolled = scrolled.child(el().key("prefix").h(13)) }
             scrolled = scrolled.child(panel.inert(state.inert))
@@ -49,6 +51,8 @@ struct MemoFlatSpanTests {
                 _ = rt.frame(at: t)
             }
             #expect(retained.elements() == fresh.elements())
+            #expect(fresh.replayedFlatMemoNodes == 0)
+            #expect(fresh.element(byKey: "panel")?.memo?.path == "panel")
             replayed = max(replayed, retained.replayedFlatMemoNodes)
             if step == 6 || step == 8 || step == 10 {
                 for rt in [retained, fresh] {
@@ -298,14 +302,26 @@ struct MemoFlatSpanTests {
         }
     }
 
-    @Test("Moving growth rows keep their natural and clamped geometry during a wheel remount")
-    func activeGrowthRemount() {
+    @Test("Moving growth rows keep their natural and clamped geometry during a wheel remount",
+          arguments: [false, true])
+    func activeGrowthRemount(pinned: Bool) {
         func make() -> Runtime<Int> {
             Runtime(state: 0, viewport: Vec2(200, 120), pixelScale: 1) { state, _ in
-                col().sizeFull().scrollY().child(col().key("rows").wFull().growth(.default).virtualRows(
+                let list: El<Int> = col().key("rows").wFull().growth(.default).virtualRows(
                     count: 1_000, estimatedRowHeight: 20, key: { _, i in "r-\(i)" }, build: { _, i in
                         col().wFull().h(state > 0 && i.isMultiple(of: 3) ? 45 : 20).child(el().size(12, 12))
-                    }))
+                    })
+                // Scrolling the growing list itself puts it into reader mode,
+                // which applies measured heights with the anchor correction.
+                // Scroll its neighbor to exercise a remount while rows still
+                // spring at the pinned tail.
+                guard pinned else { return col().sizeFull().scrollY().child(list) }
+                let sidebar: El<Int> = col().key("sidebar").wFull().virtualRows(
+                    count: 1_000, estimatedRowHeight: 20, key: { _, i in "side-\(i)" },
+                    build: { _, _ in col().wFull().h(20).press(.white) })
+                return row().sizeFull()
+                    .child(col().key("left").size(100, 120).scrollY().child(sidebar))
+                    .child(col().key("right").size(100, 120).scroll(stickBottom: true).child(list))
             }
         }
         let retained = make(), fresh = make()
@@ -313,6 +329,7 @@ struct MemoFlatSpanTests {
         _ = fresh.renderFrame(at: 0)
         var movingRemounts = 0
         for step in 1...16 {
+            let remounts = retained.stats.remounts
             let t = Double(step) / 60
             for runtime in [retained, fresh] {
                 if step == 9 {
@@ -329,10 +346,16 @@ struct MemoFlatSpanTests {
             if step == 8 { #expect(retained.replayedVirtualFlatRoots > 0) }
             if step > 9, retained.growthRows.values.contains(where: { $0.track.moving }) {
                 movingRemounts += 1
+                #expect(retained.stats.remounts > remounts)
                 #expect(retained.replayedVirtualFlatRoots == 0)
             }
         }
-        #expect(movingRemounts > 0)
+        if pinned {
+            #expect(movingRemounts > 0)
+        } else {
+            #expect(movingRemounts == 0)
+            #expect(retained.growthRows.values.contains { $0.track.h == 45 && $0.track.target == 45 })
+        }
     }
 
     @Test("Changing a memo root to screen travel reparents its descendants in the motion scene")
@@ -340,7 +363,7 @@ struct MemoFlatSpanTests {
         func runtime(_ cached: Bool) -> Runtime<Int> {
             Runtime(state: 0, viewport: Vec2(160, 80), pixelScale: 1, systemDark: true) { tick, _ in
                 func body() -> El<Int> { row().key("panel").child(el().key("child").size(12, 9)) }
-                var panel = cached ? memo("panel", deps: 0) { body() } : body()
+                var panel = memo("panel", deps: 0, cache: cached ? nil : MemoCache()) { body() }
                 if tick >= 4 { panel = panel.animateLayout(LayoutAnim(spring: MotionTokens.DEFAULT, travel: .screen)) }
                 return row().child(el().w(19)).child(panel)
             }
@@ -353,6 +376,7 @@ struct MemoFlatSpanTests {
                 _ = rt.frame(at: t)
             }
             #expect(retained.elements() == fresh.elements())
+            #expect(fresh.replayedFlatMemoNodes == 0)
             if step == 3 { #expect(retained.replayedFlatMemoNodes == 1) }
             if step == 4 { #expect(retained.replayedFlatMemoNodes == 0) }
         }
@@ -367,7 +391,7 @@ struct MemoFlatSpanTests {
                         .child(row().key("gutter").size(90, 40).stickyLeft(8)
                             .child(el().key("trigger").size(30, 18)))
                 }
-                let contentRow = retained ? memo("content", deps: 0) { content() } : content()
+                let contentRow = memo("content", deps: 0, cache: retained ? nil : MemoCache()) { content() }
                 return col().size(240, 120)
                     .child(col().key("scroll").size(240, 60).scrollX().child(contentRow))
                     .child(el().key("popup").size(40, 20).anchored("trigger", side: .bottom, align: .start, gap: 2))
@@ -384,6 +408,7 @@ struct MemoFlatSpanTests {
                 _ = rt.renderFrame(at: now)
             }
             #expect(retained.elements() == fresh.elements())
+            #expect(fresh.replayedFlatMemoNodes == 0)
             if step == 3 || step == 5 {
                 #expect(retained.replayedFlatMemoNodes == 2)
                 let gutter = try #require(retained.element(byKey: "gutter"))

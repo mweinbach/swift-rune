@@ -4,93 +4,81 @@ import RuneMotion
 // MARK: - Edge-Swipe Drag Routing (`crates/rune/src/runtime/input/edge_drag.rs`)
 
 extension Runtime {
-    /// Checks whether a touch or pointer starting at `windowPos` lands inside any element's
-    /// `El.onEdgeDrag(edge, width:)` capture band, respecting `safeArea`, occlusion, and modals.
-    internal func matchEdgeDrag(at windowPos: Vec2, touchId: UInt64?, mods: Mods) -> ActiveEdgeDragCapture<State>? {
-        let topHit = hitTest(at: windowPos, predicate: { _ in true })
-        let topIdx = topHit?.node.index
-
-        // Walk from innermost hit node up through ancestors (`edge_drag.rs:105`: innermost matching ancestor wins).
-        let candidates: [Int]
-        if let topIdx {
-            var chain: [Int] = []
-            var cur: Int? = topIdx
-            while let i = cur, flatNodes.indices.contains(i) {
-                chain.append(i)
-                cur = flatNodes[i].parentIndex
-            }
-            candidates = chain
-        } else {
-            candidates = flatNodes.indices.reversed().filter { !flatNodes[$0].el.handlers.edgeDrags.isEmpty }
-        }
-
-        let safe = cxSettings.safeAreaInsets // [top, right, bottom, left]
-        let safeTop = safe[0]
-        let safeRight = safe[1]
-        let safeBottom = safe[2]
-        let safeLeft = safe[3]
-        for idx in candidates {
-            let node = flatNodes[idx]
-            guard !node.effectiveInert, !subtreeExiting(idx), hoverAllowed(idx), !node.el.a11yDisabled else { continue }
-            guard node.el.hasAuthoredHandlers, !node.el.handlers.edgeDrags.isEmpty else { continue }
-
-            let rect = presentedRectByPath[node.path] ?? node.targetRect
-            guard halfOpenContains(rect, windowPos) else { continue }
-
-            // Compute matching edges with effective safe-area inset extension when aligned to window edge.
-            var bestEdge: (edge: SwipeEdge, distance: Float, handler: (inout State, inout Drag, inout Tx) -> Void)? = nil
-            for (edge, spec) in node.el.handlers.edgeDrags {
-                guard spec.width > 0 else { continue }
-                let dist: Float
-                let effectiveBand: Float
+    /// Edge ownership follows the raw hit chain. An overlay allowing wheel
+    /// events through still blocks edge grabs. The band belongs to the window
+    /// (including its safe area) even when the handler is on an inset child.
+    internal func edgeDragCandidates(at point: Vec2) -> [SwipeEdge: String] {
+        var candidates: [SwipeEdge: String] = [:]
+        let safe = cxSettings.safeAreaInsets
+        var current = rawGestureStartIndex(at: point)
+        while let i = current, hoverAllowed(i), !subtreeExiting(i) {
+            let node = flatNodes[i]
+            current = node.parentIndex
+            guard node.el.hasAuthoredHandlers, !node.el.handlers.edgeDrags.isEmpty,
+                  !node.effectiveInert, !isNodeDisabled(i),
+                  let geometry = hitGeometryByPath[node.path], geometry.contains(point) else { continue }
+            for (edge, spec) in node.el.handlers.edgeDrags where candidates[edge] == nil && spec.width > 0 {
+                let inZone: Bool
                 switch edge {
-                case .left:
-                    dist = windowPos.x - rect.left
-                    effectiveBand = spec.width + (rect.left <= 1.0 ? safeLeft : 0)
-                case .right:
-                    dist = rect.right - windowPos.x
-                    effectiveBand = spec.width + (abs(rect.right - viewport.x) <= 1.0 ? safeRight : 0)
-                case .top:
-                    dist = windowPos.y - rect.top
-                    effectiveBand = spec.width + (rect.top <= 1.0 ? safeTop : 0)
-                case .bottom:
-                    dist = rect.bottom - windowPos.y
-                    effectiveBand = spec.width + (abs(rect.bottom - viewport.y) <= 1.0 ? safeBottom : 0)
+                case .left:   inZone = point.x <= safe[3] + spec.width
+                case .right:  inZone = point.x >= viewport.x - safe[1] - spec.width
+                case .top:    inZone = point.y <= safe[0] + spec.width
+                case .bottom: inZone = point.y >= viewport.y - safe[2] - spec.width
                 }
-                guard dist >= 0 && dist <= effectiveBand else { continue }
-                if bestEdge == nil || dist < bestEdge!.distance {
-                    bestEdge = (edge, dist, spec.handler)
-                }
-            }
-
-            if let match = bestEdge {
-                let scale = max(1e-4, node.inheritedScale)
-                let startLocal = Vec2((windowPos.x - rect.x) / scale, (windowPos.y - rect.y) / scale)
-                return ActiveEdgeDragCapture(
-                    path: node.path,
-                    edge: match.edge,
-                    touchId: touchId,
-                    startWindow: windowPos,
-                    startLocal: startLocal,
-                    lastWindow: windowPos,
-                    scale: scale,
-                    nodeSize: Vec2(rect.width / scale, rect.height / scale),
-                    direction: node.flow == .rtl ? .rtl : .ltr,
-                    mods: mods,
-                    started: false,
-                    handler: match.handler
-                )
+                if inZone { candidates[edge] = node.path }
             }
         }
+        return candidates
+    }
+
+    private func edgeCapture(
+        _ edge: SwipeEdge, path: String, at point: Vec2, touchId: UInt64?, mods: Mods
+    ) -> ActiveEdgeDragCapture<State>? {
+        guard let i = nodeByPath[path], hoverAllowed(i), !subtreeExiting(i), !isNodeDisabled(i),
+              let spec = flatNodes[i].el.handlers.edgeDrags[edge],
+              let geometry = hitGeometryByPath[path] else { return nil }
+        let node = flatNodes[i]
+        let scale = max(1e-4, node.inheritedScale)
+        let local = geometry.turn?.unturnPoint(point) ?? point
+        let start = Vec2((local.x - geometry.rect.x) / scale, (local.y - geometry.rect.y) / scale)
+        return ActiveEdgeDragCapture(
+            path: path, edge: edge, touchId: touchId,
+            telemetry: currentPointerTelemetry.withTouch(touchId != nil),
+            startWindow: point, startLocal: start, lastWindow: point, scale: scale,
+            nodeSize: Vec2(node.targetRect.width, node.targetRect.height),
+            direction: node.flow == .rtl ? .rtl : .ltr, mods: mods,
+            started: false, handler: spec.handler
+        )
+    }
+
+    internal func matchEdgeDrag(at windowPos: Vec2, touchId: UInt64?, mods: Mods) -> ActiveEdgeDragCapture<State>? {
+        let candidates = edgeDragCandidates(at: windowPos)
+        guard !candidates.isEmpty,
+              let edge = [SwipeEdge.left, .right, .top, .bottom].first(where: { candidates[$0] != nil }),
+              let path = candidates[edge],
+              var pending = edgeCapture(edge, path: path, at: windowPos, touchId: touchId, mods: mods) else {
+            return nil
+        }
+        pending.candidates = candidates
+        return pending
+    }
+
+    private func edgeMovingInward(dx: Float, dy: Float) -> SwipeEdge? {
+        if dx > abs(dy) { return .left }
+        if -dx > abs(dy) { return .right }
+        if dy > abs(dx) { return .top }
+        if -dy > abs(dx) { return .bottom }
+        // Exactly diagonal motion leaves the gesture to the ordinary drag.
         return nil
     }
 
     /// Starts tracking a candidate edge drag when a touch or primary press starts inside an edge band.
     @discardableResult
     internal func beginEdgeDragIfMatched(at windowPos: Vec2, touchId: UInt64?, mods: Mods, at now: Double) -> Bool {
-        guard let capture = matchEdgeDrag(at: windowPos, touchId: touchId, mods: mods) else { return false }
+        guard var capture = matchEdgeDrag(at: windowPos, touchId: touchId, mods: mods) else { return false }
+        let stamp = inputClock(at: touchId == nil ? now : nowClock())
+        capture.history = DragSampleHistory(time: touchId == nil ? stamp : now, now: stamp, touch: touchId != nil, pressMods: mods)
         sync2921.activeEdgeDrag = capture
-        _ = now
         return true
     }
 
@@ -99,26 +87,27 @@ extension Runtime {
     internal func advanceActiveEdgeDrag(to windowPos: Vec2, touchId: UInt64?, at now: Double) -> Bool {
         guard var cap = sync2921.activeEdgeDrag else { return false }
         if cap.touchId != touchId { return false }
+        cap.telemetry = dragTelemetry(cap.telemetry)
         let dx = windowPos.x - cap.startWindow.x
         let dy = windowPos.y - cap.startWindow.y
 
         if !cap.started {
-            let slop: Float = 4.0
             let dist = hypotf(dx, dy)
-            // Stay passive under slop so taps/clicks inside the edge band complete normally.
-            guard dist >= slop else { return false }
-            // Verify movement matches the edge's inward direction; otherwise release to normal gestures.
-            let inward: Bool
-            switch cap.edge {
-            case .left:   inward = dx > 0 && abs(dx) >= abs(dy)
-            case .right:  inward = dx < 0 && abs(dx) >= abs(dy)
-            case .top:    inward = dy > 0 && abs(dy) >= abs(dx)
-            case .bottom: inward = dy < 0 && abs(dy) >= abs(dx)
+            // Mouse drags retain the shorter desktop press threshold.
+            guard touchId == nil ? dist >= 4 : dist > 8 else {
+                cap.history?.observe(delta: Vec2(dx, dy), eventTime: now, now: inputClock(at: touchId == nil ? now : nowClock()))
+                return false
             }
-            guard inward else {
+            guard let edge = edgeMovingInward(dx: dx, dy: dy),
+                  let path = cap.candidates[edge],
+                  var chosen = edgeCapture(edge, path: path, at: cap.startWindow, touchId: touchId, mods: cap.mods)
+            else {
                 sync2921.activeEdgeDrag = nil
                 return false
             }
+            chosen.history = cap.history
+            chosen.telemetry = cap.telemetry
+            cap = chosen
             // Take over from any underlying tap/press/drag/touch once inward slop is crossed.
             if cap.touchId != nil {
                 cancelSingleTouchForGestureTakeover(at: now)
@@ -134,7 +123,7 @@ extension Runtime {
             return true
         }
 
-        let stepDelta = Vec2(windowPos.x - cap.lastWindow.x, windowPos.y - cap.lastWindow.y)
+        let stepDelta = Vec2(windowPos.x - cap.startWindow.x, windowPos.y - cap.startWindow.y)
         cap.lastWindow = windowPos
         sync2921.activeEdgeDrag = cap
         deliverEdgeDrag(cap, phase: .move, windowPos: windowPos, delta: stepDelta, cancelled: false, at: now)
@@ -147,7 +136,7 @@ extension Runtime {
         guard let cap = sync2921.activeEdgeDrag, cap.touchId == touchId else { return false }
         sync2921.activeEdgeDrag = nil
         guard cap.started else { return false }
-        let stepDelta = Vec2(windowPos.x - cap.lastWindow.x, windowPos.y - cap.lastWindow.y)
+        let stepDelta = Vec2(windowPos.x - cap.startWindow.x, windowPos.y - cap.startWindow.y)
         deliverEdgeDrag(cap, phase: .up, windowPos: windowPos, delta: stepDelta, cancelled: cancelled, at: now)
         return true
     }
@@ -163,7 +152,8 @@ extension Runtime {
         guard let cap = sync2921.activeEdgeDrag else { return false }
         sync2921.activeEdgeDrag = nil
         guard cap.started else { return false }
-        deliverEdgeDrag(cap, phase: .up, windowPos: cap.lastWindow, delta: .zero, cancelled: true, escaped: escaped, at: now)
+        let total = Vec2(cap.lastWindow.x - cap.startWindow.x, cap.lastWindow.y - cap.startWindow.y)
+        deliverEdgeDrag(cap, phase: .up, windowPos: cap.lastWindow, delta: total, cancelled: true, escaped: escaped, at: now)
         return true
     }
 
@@ -172,9 +162,15 @@ extension Runtime {
     /// `.up` with `Drag.escaped()` as well as `Drag.cancelled()`. False when no drag is held.
     @discardableResult
     internal func escapeDrag(at now: Double) -> Bool {
-        if cancelAppDragWith(escaped: true) { return true }
-        if cancelActiveEdgeDrag(at: now, escaped: true) { return true }
-        return cancelActiveDrag(at: nil, time: now, escaped: true)
+        longPress.mouse = nil
+        let left = pointerHasLeft
+        let secondary = activeDrag?.button == .secondary
+        guard cancelLongPressDrag(at: now, escaped: true) || cancelAppDragWith(escaped: true) ||
+              cancelActiveEdgeDrag(at: now, escaped: true) || cancelActiveDrag(at: nil, time: now, escaped: true)
+        else { return false }
+        if secondary { inputMachines.secondaryCapture = .up }
+        restoreHoverAfterRelease(at: now, left: left)
+        return true
     }
 
     private func deliverEdgeDrag(
@@ -186,26 +182,45 @@ extension Runtime {
         escaped: Bool = false,
         at now: Double
     ) {
-        let local = Vec2(
-            cap.startLocal.x + (windowPos.x - cap.startWindow.x) / cap.scale,
-            cap.startLocal.y + (windowPos.y - cap.startWindow.y) / cap.scale
-        )
+        // A drawer can move while held. Reproject both endpoints through
+        // its current transform, preserving physical window-space deltas.
+        let live = hitGeometryByPath[cap.path]
+        let scale = nodeByPath[cap.path].map { max(1e-4, flatNodes[$0].inheritedScale) } ?? cap.scale
+        func project(_ p: Vec2) -> Vec2 {
+            if let geometry = live {
+                let pt = geometry.turn?.unturnPoint(p) ?? p
+                return Vec2((pt.x - geometry.rect.x) / scale, (pt.y - geometry.rect.y) / scale)
+            }
+            return Vec2(cap.startLocal.x + (p.x - cap.startWindow.x) / cap.scale,
+                        cap.startLocal.y + (p.y - cap.startWindow.y) / cap.scale)
+        }
+        let local = project(windowPos)
         var drag = Drag(
             window: windowPos,
             local: local,
             delta: delta,
-            startLocal: cap.startLocal,
+            startLocal: project(cap.startWindow),
             size: cap.nodeSize,
             clicks: 1,
             mods: cap.mods,
             phase: phase,
             isCancelled: cancelled,
             isEscaped: escaped,
+            screen: screenPixels(at: windowPos),
             edge: cap.edge,
             direction: cap.direction
-        )
-        var tx = makeTx(at: now, mods: cap.mods)
-        cap.handler(&state, &drag, &tx)
+        ).withTelemetry(dragTelemetry(cap.telemetry).withTouch(cap.touchId != nil))
+        var tx = makeTx(at: now, mods: cap.mods, sourcePath: cap.path)
+        if phase == .down {
+            drag.time = cap.history?.downTime ?? now
+            drag.pressModifiers = cap.mods
+        } else {
+            cap.history?.prepare(&drag, eventTime: pointerTelemetry.touchEventTime, now: inputClock(at: drag.touch ? nowClock() : now))
+        }
+        let traceTiming = beginInteraction("on_edge_drag", 2, cap.path)
+        defer { endInteraction(traceTiming) }
+        invokeInputHandler(&tx, element: cap.path) { state, tx in cap.handler(&state, &drag, &tx) }
+        cap.history?.store(drag)
         applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
     }
 }
@@ -307,13 +322,12 @@ extension Runtime {
             secondaryPointerHeld = false
             pressedTint = nil
             inputMachines.secondaryCapture = .up
+            inputMachines.controlClick = .ordinary
             hoveredPath = nil
             hoveredKey = nil
             hoveredCallbackPaths = []
             hoveredLink = nil
-            sync2921.hoveredLinkPath = nil
-            sync2921.hoveredLinkId = nil
-            sync2921.hoveredLinkRect = nil
+            endLinkHover(at: t)
         }
     }
 
@@ -343,19 +357,19 @@ extension Runtime {
         sync2921.pointerLock.takeRawButtons()
     }
 
+    internal func pointerLockEligible(_ i: Int) -> Bool {
+        guard flatNodes.indices.contains(i) else { return false }
+        let node = flatNodes[i]
+        guard !node.effectiveInert, !subtreeExiting(i), hoverAllowed(i), !node.el.a11yDisabled,
+              node.el.hasAuthoredHandlers, node.el.handlers.pointerLockHandler != nil else { return false }
+        let rect = presentedRectByPath[node.path] ?? node.targetRect
+        return rect.width > 0 && rect.height > 0
+    }
+
     /// Finds the topmost eligible mounted element asking for `El.pointerLock`.
     internal func pointerLockTargetIndex() -> Int? {
         guard sync2921.pointerLock.supported else { return nil }
-        for i in flatNodes.indices.reversed() {
-            let node = flatNodes[i]
-            guard !node.effectiveInert, !subtreeExiting(i), hoverAllowed(i), !node.el.a11yDisabled else { continue }
-            guard node.el.hasAuthoredHandlers, node.el.handlers.pointerLockHandler != nil else { continue }
-            let rect = presentedRectByPath[node.path] ?? node.targetRect
-            if rect.width > 0 && rect.height > 0 {
-                return i
-            }
-        }
-        return nil
+        return flatNodes.indices.reversed().first(where: pointerLockEligible)
     }
 
     @discardableResult
@@ -434,8 +448,10 @@ extension Runtime {
         guard let idx = targetIdx,
               flatNodes.indices.contains(idx),
               let handler = flatNodes[idx].el.handlers.pointerLockHandler else { return }
-        var tx = makeTx(at: t)
-        handler(&state, Vec2(dx, dy), &tx)
+        var tx = makeTx(at: t, source: idx)
+        let traceTiming = beginInteraction("pointer_lock", 1, flatNodes[idx].path)
+        defer { endInteraction(traceTiming) }
+        invokeInputHandler(&tx, element: flatNodes[idx].path) { state, tx in handler(&state, Vec2(dx, dy), &tx) }
         applyTx(tx, at: t, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
     }
 }

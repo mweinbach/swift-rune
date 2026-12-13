@@ -8,7 +8,7 @@ import Rune
 // screen-reader announcements.
 
 /// How keyboard reordering behaves on focused items (`rune_kit::sortable::SortableKeyboardMode`).
-public enum SortableKeyboardMode: Sendable, Equatable, Hashable {
+public enum SortableKeyboardMode: Sendable, Equatable, Hashable, Codable {
     /// `Space`/`Enter` enters lift-move-drop mode (`ArrowUp`/`ArrowDown`/`Home`/`End` to move,
     /// `Enter`/`Space` to drop, `Escape` to cancel), `Alt+ArrowUp`/`Alt+ArrowDown` moves
     /// immediately by one slot, and assistive technology exposes `"Move up"` / `"Move down"` custom actions.
@@ -29,7 +29,7 @@ public enum SortableKeyboardMode: Sendable, Equatable, Hashable {
 /// `let item = from.remove(at: mv.fromIndex); to.insert(item, at: mv.toIndex)`
 /// for both same-group and cross-group moves (including `toIndex == 0` into an empty group and
 /// `toIndex == to.count` when appending via a group header).
-public struct SortableMove: Sendable, Equatable, Hashable {
+public struct SortableMove: Sendable, Equatable, Hashable, Codable {
     public var itemId: String
     public var fromGroup: String?
     public var fromIndex: Int
@@ -50,6 +50,7 @@ public struct SortableMove: Sendable, Equatable, Hashable {
     }
 }
 
+#if !RuneKitCoreOnly || RuneKitSortable
 /// Where an active pointer drag or keyboard lift will land if dropped now (`rune_kit::sortable::SortableTarget`).
 public struct SortableTarget: Sendable, Equatable, Hashable {
     /// Target group id (`nil` in a flat, ungrouped list).
@@ -188,16 +189,25 @@ public enum SortableEffect: Sendable, Equatable {
     case announce(String)
 }
 
+/// How far a sortable drag may move horizontally before its drop is cancelled.
+public enum SortableCancelXPolicy: Sendable, Equatable {
+    /// Distance from the original pointer press.
+    case startDelta(Float)
+    /// Margin beyond the intersection of list and viewport bounds.
+    case containerBounds(Float)
+}
+
 /// App-owned sortable list state (`SortableState()`), driven by an explicit state machine
 /// (`rune_kit::sortable::SortableState`).
 public struct SortableState: Sendable, Equatable {
     /// Points the pointer travels before a press on a sortable item becomes a drag.
-    static let slop: Float = 4.0
+    static let slop = sortableDragSlop
 
-    public private(set) var phase: SortablePhase
+    public internal(set) var phase: SortablePhase
+    var drag = SortableDragTracking()
     var guardState: SortableReleaseGuard
     var autoScrollValue: AutoScrollConfig
-    var cancelX: Float?
+    public private(set) var cancelXPolicy: SortableCancelXPolicy?
     var lastAnnouncement: String?
 
     /// Creates an idle `SortableState` with default edge auto-scroll settings.
@@ -205,7 +215,7 @@ public struct SortableState: Sendable, Equatable {
         phase = .idle
         guardState = SortableReleaseGuard()
         autoScrollValue = AutoScrollConfig()
-        cancelX = nil
+        cancelXPolicy = nil
         lastAnnouncement = nil
     }
 
@@ -219,9 +229,24 @@ public struct SortableState: Sendable, Equatable {
     /// Cancels a pointer drop while the pointer is farther than `maxDx` points horizontally from
     /// where the press began. Negative values clamp to `0.0`.
     public func cancelOutsideX(_ maxDx: Float) -> SortableState {
-        var c = self
-        c.cancelX = maxDx.isFinite ? max(maxDx, 0.0) : 0.0
-        return c
+        cancelOutsideXPolicy(.startDelta(maxDx))
+    }
+
+    /// Allow dragging anywhere inside the list, even from a narrow handle
+    /// at the far edge. Leaving the horizontal margin suppresses a drop.
+    public func cancelOutsideBoundsX(_ margin: Float) -> Self {
+        cancelOutsideXPolicy(.containerBounds(margin))
+    }
+
+    public func cancelOutsideXPolicy(_ policy: SortableCancelXPolicy?) -> Self {
+        func sanitize(_ value: Float) -> Float { value.isFinite ? max(0, value) : 0 }
+        var copy = self
+        copy.cancelXPolicy = switch policy {
+        case .startDelta(let v): .startDelta(sanitize(v))
+        case .containerBounds(let v): .containerBounds(sanitize(v))
+        case nil: nil
+        }
+        return copy
     }
 
     /// Current auto-scroll configuration.
@@ -293,36 +318,33 @@ public struct SortableState: Sendable, Equatable {
     /// the effects the caller should carry out.
     @discardableResult
     public mutating func step(_ event: SortableEvent, layout: SortableLayout) -> Effects<SortableEffect> {
+        step(event, layout: layout, labels: nil)
+    }
+
+    @discardableResult
+    mutating func step(
+        _ event: SortableEvent, layout: SortableLayout, labels: SortableLabels?
+    ) -> Effects<SortableEffect> {
+        let source = SortableLayoutSource(layout: layout)
         switch event {
         case .pointerDown(let itemId, let itemLabel, let group, let index, let point, let grabOffset):
-            guardState = SortableReleaseGuard(at: point)
-            phase = .pressed(
-                itemId: itemId,
-                itemLabel: itemLabel,
-                fromGroup: group,
-                fromIndex: index,
-                startPoint: point,
-                grabOffset: grabOffset
-            )
+            beginPointerDown(itemId: itemId, itemLabel: itemLabel, group: group, index: index,
+                             point: point, grabOffset: grabOffset,
+                             rect: source.draggedRect(group: group, index: index, id: itemId),
+                             scrollOffset: layout.scrollOffset)
             return .none
-
         case .pointerMove(let point, let dtSecs, let isRepeat):
-            return stepPointerMove(point, dtSecs: dtSecs, repeat: isRepeat, layout: layout)
-
+            return stepPointerMove(point, dtSecs: dtSecs, isRepeat: isRepeat, source: source)
         case .pointerUp(let cancelled):
-            return stepPointerUp(cancelled: cancelled)
-
+            return finishPointerUp(cancelled: cancelled, source: source).effects
         case .observePointer(let point):
-            let lost = isHeld && guardState.observe(point)
-            if lost {
-                phase = .idle
-                guardState = SortableReleaseGuard()
-            }
+            observePointer(point)
             return .none
-
         case .keyboardLift(let itemId, let itemLabel, let group, let index):
+            drag = SortableDragTracking(ids: [itemId], targetNoop: true)
             let target = SortableTarget(group: group, index: index, gap: index, onHeader: false)
-            let msg = sortableFormatLiftAnnouncement(itemLabel, target, layout, fromGroup: group)
+            let msg = sortableAnnouncement(SortableLabel.announceLift, item: itemLabel, target: target,
+                                           layout: layout, fromGroup: group, labels: labels)
             lastAnnouncement = msg
             phase = .keyboardLifted(
                 itemId: itemId,
@@ -334,116 +356,20 @@ public struct SortableState: Sendable, Equatable {
             return .one(.announce(msg))
 
         case .keyboardStep(let step):
-            return stepKeyboardMove(step, layout: layout)
+            return stepKeyboardMove(step, layout: layout, labels: labels)
 
         case .keyboardDirectMove(let itemId, let itemLabel, let group, let index, let step):
-            return stepKeyboardDirect(itemId: itemId, itemLabel: itemLabel, group: group, index: index, step: step, layout: layout)
+            return stepKeyboardDirect(itemId: itemId, itemLabel: itemLabel, group: group, index: index, step: step, layout: layout, labels: labels)
 
         case .keyboardCommit:
-            return stepKeyboardCommit(layout: layout)
+            return stepKeyboardCommit(layout: layout, labels: labels)
 
         case .cancel:
-            return stepCancel()
+            return stepCancel(labels: labels)
         }
     }
 
-    private mutating func stepPointerMove(
-        _ point: Vec2,
-        dtSecs: Float,
-        repeat isRepeat: Bool,
-        layout: SortableLayout
-    ) -> Effects<SortableEffect> {
-        if !point.x.isFinite || !point.y.isFinite {
-            return .none
-        }
-
-        // Promote pressed -> pointerDragging once past slop.
-        if case .pressed(let itemId, let itemLabel, let fromGroup, let fromIndex, let startPoint, let grabOffset) = phase {
-            guardState.dragHeard(point)
-            let dx = point.x - startPoint.x
-            let dy = point.y - startPoint.y
-            if (dx * dx + dy * dy).squareRoot() < Self.slop {
-                return .none
-            }
-            let outside = cancelX.map { abs(dx) > $0 } ?? false
-            let target = outside
-                ? nil
-                : resolvePointerTarget(layout, fromGroup: fromGroup, fromIndex: fromIndex, pointerY: point.y)
-            phase = .pointerDragging(
-                itemId: itemId,
-                itemLabel: itemLabel,
-                fromGroup: fromGroup,
-                fromIndex: fromIndex,
-                startPoint: startPoint,
-                pointer: point,
-                grabOffset: grabOffset,
-                target: target
-            )
-        }
-
-        guard case .pointerDragging(let itemId, let itemLabel, let fromGroup, let fromIndex, let startPoint, _, let grabOffset, _) = phase else {
-            return .none
-        }
-
-        if !isRepeat {
-            guardState.dragHeard(point)
-        }
-
-        let dx = point.x - startPoint.x
-        let outside = cancelX.map { abs(dx) > $0 } ?? false
-        let target = outside
-            ? nil
-            : resolvePointerTarget(layout, fromGroup: fromGroup, fromIndex: fromIndex, pointerY: point.y)
-        phase = .pointerDragging(
-            itemId: itemId,
-            itemLabel: itemLabel,
-            fromGroup: fromGroup,
-            fromIndex: fromIndex,
-            startPoint: startPoint,
-            pointer: point,
-            grabOffset: grabOffset,
-            target: target
-        )
-
-        if outside || dtSecs <= 0.0 {
-            return .none
-        }
-
-        guard let viewportRect = layout.viewportRect else {
-            return .none
-        }
-        if let step = computeAutoScroll(
-            autoScrollValue,
-            pointerY: point.y,
-            viewportRect: viewportRect,
-            scrollOffset: layout.scrollOffset,
-            maxScroll: layout.maxScroll,
-            dtSecs: dtSecs
-        ) {
-            return .two(.scrollTo(step.nextOffset), .dragRepeatAfter(step.repeatAfter))
-        }
-
-        return .none
-    }
-
-    private mutating func stepPointerUp(cancelled: Bool) -> Effects<SortableEffect> {
-        guardState = SortableReleaseGuard()
-        let prev = phase
-        phase = .idle
-        if case .pointerDragging(let itemId, _, let fromGroup, let fromIndex, _, _, _, let target?) = prev, !cancelled {
-            let mv = SortableMove(
-                itemId: itemId,
-                fromGroup: fromGroup,
-                fromIndex: fromIndex,
-                toGroup: target.group,
-                toIndex: target.index
-            )
-            return mv.isNoop ? .none : .one(.commit(mv))
-        }
-        return .none
-    }
-
-    private mutating func stepKeyboardMove(_ step: KeyboardStep, layout: SortableLayout) -> Effects<SortableEffect> {
+    private mutating func stepKeyboardMove(_ step: KeyboardStep, layout: SortableLayout, labels: SortableLabels?) -> Effects<SortableEffect> {
         guard case .keyboardLifted(let itemId, let itemLabel, let fromGroup, let fromIndex, let target) = phase else {
             return .none
         }
@@ -454,9 +380,11 @@ public struct SortableState: Sendable, Equatable {
         if next == target {
             return .none
         }
+        drag.targetNoop = next.group == fromGroup && next.index == fromIndex
         phase = .keyboardLifted(itemId: itemId, itemLabel: itemLabel, fromGroup: fromGroup, fromIndex: fromIndex, target: next)
 
-        let msg = sortableFormatMovePreviewAnnouncement(itemLabel, next, layout, fromGroup: fromGroup)
+        let msg = sortableAnnouncement(SortableLabel.announceMovePreview, item: itemLabel, target: next,
+                                           layout: layout, fromGroup: fromGroup, labels: labels)
         lastAnnouncement = msg
         var effects = Effects<SortableEffect>.one(.announce(msg))
         if let reveal = sortableRevealForTarget(next, layout) {
@@ -471,7 +399,8 @@ public struct SortableState: Sendable, Equatable {
         group: String?,
         index: Int,
         step: KeyboardStep,
-        layout: SortableLayout
+        layout: SortableLayout,
+        labels: SortableLabels?
     ) -> Effects<SortableEffect> {
         let current = SortableTarget(group: group, index: index, gap: index, onHeader: false)
         guard let next = stepKeyboardTarget(layout, fromGroup: group, fromIndex: index, current: current, step: step) else {
@@ -481,8 +410,10 @@ public struct SortableState: Sendable, Equatable {
         if mv.isNoop {
             return .none
         }
+        drag = SortableDragTracking()
         phase = .idle
-        let msg = sortableFormatDirectMoveAnnouncement(itemLabel, next, layout, fromGroup: group)
+        let msg = sortableAnnouncement(SortableLabel.announceDirectMove, item: itemLabel, target: next,
+                                           layout: layout, fromGroup: group, labels: labels)
         lastAnnouncement = msg
         var effects = Effects<SortableEffect>.one(.commit(mv))
         effects.push(.focus(itemId))
@@ -491,7 +422,8 @@ public struct SortableState: Sendable, Equatable {
         return effects
     }
 
-    private mutating func stepKeyboardCommit(layout: SortableLayout) -> Effects<SortableEffect> {
+    private mutating func stepKeyboardCommit(layout: SortableLayout, labels: SortableLabels?) -> Effects<SortableEffect> {
+        drag = SortableDragTracking()
         let prev = phase
         phase = .idle
         guard case .keyboardLifted(let itemId, let itemLabel, let fromGroup, let fromIndex, let target) = prev else {
@@ -506,12 +438,14 @@ public struct SortableState: Sendable, Equatable {
             toIndex: target.index
         )
         if mv.isNoop {
-            let msg = sortableFormatKeptAnnouncement(itemLabel, target, layout, fromGroup: fromGroup)
+            let msg = sortableAnnouncement(SortableLabel.announceKept, item: itemLabel, target: target,
+                                           layout: layout, fromGroup: fromGroup, labels: labels)
             lastAnnouncement = msg
             return .one(.announce(msg))
         }
 
-        let msg = sortableFormatDropAnnouncement(itemLabel, target, layout, fromGroup: fromGroup)
+        let msg = sortableAnnouncement(SortableLabel.announceDrop, item: itemLabel, target: target,
+                                           layout: layout, fromGroup: fromGroup, labels: labels)
         lastAnnouncement = msg
         var effects = Effects<SortableEffect>.one(.commit(mv))
         effects.push(.focus(itemId))
@@ -520,13 +454,14 @@ public struct SortableState: Sendable, Equatable {
         return effects
     }
 
-    private mutating func stepCancel() -> Effects<SortableEffect> {
+    private mutating func stepCancel(labels: SortableLabels?) -> Effects<SortableEffect> {
         guardState = SortableReleaseGuard()
+        drag = SortableDragTracking()
         let prev = phase
         phase = .idle
         switch prev {
         case .keyboardLifted(_, let itemLabel, _, _, _):
-            let msg = "Reorder cancelled. \(itemLabel) returned to original position."
+            let msg = SortableLabel.announceCancelled(item: itemLabel).resolve(labels)
             lastAnnouncement = msg
             return .one(.announce(msg))
         case .pressed, .pointerDragging, .idle:
@@ -543,92 +478,4 @@ private func sortableRevealForTarget(_ target: SortableTarget, _ layout: Sortabl
     }
     return g.id.map { .group($0) }
 }
-
-private func sortableTargetSetSize(_ target: SortableTarget, _ layout: SortableLayout, fromGroup: String?) -> Int {
-    guard let g = layout.group(target.group) else {
-        return target.index + 1
-    }
-    if target.group == fromGroup {
-        return max(g.items.count, 1)
-    } else {
-        return g.items.count + 1
-    }
-}
-
-private func sortableGroupName(_ target: SortableTarget, _ layout: SortableLayout) -> String? {
-    guard let gid = target.group else { return nil }
-    if let g = layout.group(gid) {
-        return g.label.isEmpty ? gid : g.label
-    }
-    return gid
-}
-
-private func sortableFormatLiftAnnouncement(
-    _ label: String,
-    _ target: SortableTarget,
-    _ layout: SortableLayout,
-    fromGroup: String?
-) -> String {
-    let pos = target.index + 1
-    let total = sortableTargetSetSize(target, layout, fromGroup: fromGroup)
-    if let g = sortableGroupName(target, layout) {
-        return "Picked up \(label) in \(g), position \(pos) of \(total). Use Up and Down arrows to move, Enter or Space to drop, Escape to cancel."
-    }
-    return "Picked up \(label), position \(pos) of \(total). Use Up and Down arrows to move, Enter or Space to drop, Escape to cancel."
-}
-
-private func sortableFormatMovePreviewAnnouncement(
-    _ label: String,
-    _ target: SortableTarget,
-    _ layout: SortableLayout,
-    fromGroup: String?
-) -> String {
-    let pos = target.index + 1
-    let total = sortableTargetSetSize(target, layout, fromGroup: fromGroup)
-    if let g = sortableGroupName(target, layout) {
-        return "\(label), \(g), position \(pos) of \(total)"
-    }
-    return "\(label), position \(pos) of \(total)"
-}
-
-private func sortableFormatDropAnnouncement(
-    _ label: String,
-    _ target: SortableTarget,
-    _ layout: SortableLayout,
-    fromGroup: String?
-) -> String {
-    let pos = target.index + 1
-    let total = sortableTargetSetSize(target, layout, fromGroup: fromGroup)
-    if let g = sortableGroupName(target, layout) {
-        return "Dropped \(label) in \(g), position \(pos) of \(total)"
-    }
-    return "Dropped \(label) at position \(pos) of \(total)"
-}
-
-private func sortableFormatKeptAnnouncement(
-    _ label: String,
-    _ target: SortableTarget,
-    _ layout: SortableLayout,
-    fromGroup: String?
-) -> String {
-    let pos = target.index + 1
-    let total = sortableTargetSetSize(target, layout, fromGroup: fromGroup)
-    if let g = sortableGroupName(target, layout) {
-        return "\(label) kept in \(g), position \(pos) of \(total)"
-    }
-    return "\(label) kept at position \(pos) of \(total)"
-}
-
-private func sortableFormatDirectMoveAnnouncement(
-    _ label: String,
-    _ target: SortableTarget,
-    _ layout: SortableLayout,
-    fromGroup: String?
-) -> String {
-    let pos = target.index + 1
-    let total = sortableTargetSetSize(target, layout, fromGroup: fromGroup)
-    if let g = sortableGroupName(target, layout) {
-        return "Moved \(label) to \(g), position \(pos) of \(total)"
-    }
-    return "Moved \(label) to position \(pos) of \(total)"
-}
+#endif

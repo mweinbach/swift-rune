@@ -61,6 +61,7 @@ struct Sync3355KitMagnifyTests {
         #expect(Self.approx4(zoomed, [-136, -102, 672, 504]), "2x pinched stage rect: \(zoomed)")
     }
 
+    #if !RuneKitCoreOnly || RuneKitZoomPan
     @Test("Canvas zooms on phased pinch magnify")
     func canvasAcceptsMagnify() {
         let rt = Runtime(state: CanvasApp(), viewport: Vec2(400, 300), systemDark: true) { s, _ in
@@ -80,4 +81,5 @@ struct Sync3355KitMagnifyTests {
         rt.frame(at: 0.2)
         #expect(abs(rt.state.zoom.scale - 1.5) < 1e-4, "Canvas must zoom on phased MagnifyEvent: \(rt.state.zoom.scale)")
     }
+    #endif
 }

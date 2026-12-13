@@ -34,7 +34,12 @@ struct DesktopWindowGroupTests {
         var resizedHeights: [Float] = []
         let spec = AppWindowSpec.fromApp("resize", app).onReady { handle in
             window = handle
-            appHandle.update { grown, _ in grown = true }
+            // This is a producer update. The host requires a motion cause
+            // before there can be an in-flight spring for resize to preserve.
+            appHandle.update { grown, tx in
+                tx.animated()
+                grown = true
+            }
         }.onFrameDrawn { runtime in
             guard let height = runtime.element(byKey: "box")?.rect[3], let window else { return }
             if !requestedFromTx && height > 40 {
@@ -142,6 +147,7 @@ struct DesktopWindowGroupTests {
         let appHandle = primary.handle()
         var ready = Set<String>()
         var reusedHandle = false
+        var duplicate: WindowHandle?
         func presented(_ handle: WindowHandle) {
             ready.insert(handle.key)
             if ready.count == 3 {
@@ -159,6 +165,11 @@ struct DesktopWindowGroupTests {
             presented(handle)
             let first = RuneMultiWindow.openWindow(dynamic)
             reusedHandle = RuneMultiWindow.openWindow(dynamic) === first
+            let distinct = AppWindowSpec(key: "dynamic", app: AppSpec(size: Vec2(120, 80), state: 2) { _, _ in
+                el().sizeFull().bg(.white)
+            })
+            duplicate = RuneMultiWindow.openWindow(distinct)
+            #expect(duplicate !== first)
         }
         let child = AppWindowSpec(key: "inspector", app: AppSpec(size: Vec2(160, 80), state: "inspector") { _, _ in
             el().sizeFull().bg(Color(r: 0, g: 1, b: 0, a: 1))
@@ -178,6 +189,9 @@ struct DesktopWindowGroupTests {
         }
         #expect(ready == ["primary", "inspector", "dynamic"])
         #expect(reusedHandle)
+        let rejected = try #require(duplicate)
+        #expect(rejected.isClosed && !rejected.isReady)
+        #expect(rejected.failure()?.contains("dynamic") == true)
         #expect(!handle.isReady)
         #expect(received == cold + [forwarded])
         #expect(secondaryLinks.isEmpty)

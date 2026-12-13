@@ -5,9 +5,8 @@ import Metal
 
 // MARK: - External, app-owned GPU devices (`Gpu::try_from_wgpu`, `App::with_gpu`, `e698c68d8`)
 
-/// Device limits Rune's renderer depends on (`wgpu::Limits` subset checked by
-/// `render/gpu_loss.rs::validate_wgpu_limits`).
-public struct GpuDeviceLimits: Sendable, Equatable {
+/// Adapter and device limits. The required subset is checked by GpuLimitsValidation.
+public struct GpuDeviceLimits: Sendable, Equatable, Codable {
     public var maxTextureDimension2D: UInt32
     public var maxBindGroups: UInt32
     public var maxBindingsPerBindGroup: UInt32
@@ -23,6 +22,48 @@ public struct GpuDeviceLimits: Sendable, Equatable {
     public var maxUniformBufferBindingSize: UInt64
     public var maxBufferSize: UInt64
     public var minUniformBufferOffsetAlignment: UInt32
+    public var maxTextureDimension1D: UInt32 = 8192
+    public var maxTextureDimension3D: UInt32 = 2048
+    public var maxTextureArrayLayers: UInt32 = 256
+    public var maxBindGroupsPlusVertexBuffers: UInt32 = 24
+    public var maxDynamicStorageBuffersPerPipelineLayout: UInt32 = 4
+    public var maxStorageBuffersPerShaderStage: UInt32 = 8
+    public var maxStorageTexturesPerShaderStage: UInt32 = 4
+    public var maxBindingArrayElementsPerShaderStage: UInt32 = 0
+    public var maxBindingArrayAccelerationStructureElementsPerShaderStage: UInt32 = 0
+    public var maxBindingArraySamplerElementsPerShaderStage: UInt32 = 0
+    public var maxStorageBufferBindingSize: UInt64 = 128 << 20
+    public var minStorageBufferOffsetAlignment: UInt32 = 256
+    public var maxColorAttachmentBytesPerSample: UInt32 = 32
+    public var maxComputeWorkgroupStorageSize: UInt32 = 16384
+    public var maxComputeInvocationsPerWorkgroup: UInt32 = 256
+    public var maxComputeWorkgroupSizeX: UInt32 = 256
+    public var maxComputeWorkgroupSizeY: UInt32 = 256
+    public var maxComputeWorkgroupSizeZ: UInt32 = 64
+    public var maxComputeWorkgroupsPerDimension: UInt32 = 65535
+    public var maxImmediateSize: UInt32 = 0
+    public var maxNonSamplerBindings: UInt32 = 1_000_000
+    public var maxTaskWorkgroupTotalCount: UInt32 = 0
+    public var maxTaskWorkgroupsPerDimension: UInt32 = 0
+    public var maxMeshWorkgroupTotalCount: UInt32 = 0
+    public var maxMeshWorkgroupsPerDimension: UInt32 = 0
+    public var maxTaskInvocationsPerWorkgroup: UInt32 = 0
+    public var maxTaskInvocationsPerDimension: UInt32 = 0
+    public var maxMeshInvocationsPerWorkgroup: UInt32 = 0
+    public var maxMeshInvocationsPerDimension: UInt32 = 0
+    public var maxTaskPayloadSize: UInt32 = 0
+    public var maxMeshOutputVertices: UInt32 = 0
+    public var maxMeshOutputPrimitives: UInt32 = 0
+    public var maxMeshOutputLayers: UInt32 = 0
+    public var maxMeshMultiviewViewCount: UInt32 = 0
+    public var maxBlasPrimitiveCount: UInt32 = 0
+    public var maxBlasGeometryCount: UInt32 = 0
+    public var maxTlasInstanceCount: UInt32 = 0
+    public var maxAccelerationStructuresPerShaderStage: UInt32 = 0
+    public var maxBuffersAndAccelerationStructuresPerShaderStage: UInt32 = 28
+    public var maxMultiviewViewCount: UInt32 = 0
+    public var maxRayDispatchCount: UInt32 = 0
+    public var maxRayRecursionDepth: UInt32 = 0
 
     public init(
         maxTextureDimension2D: UInt32, maxBindGroups: UInt32, maxBindingsPerBindGroup: UInt32,
@@ -58,32 +99,79 @@ public struct GpuDeviceLimits: Sendable, Equatable {
         maxUniformBufferBindingSize: 64 << 10, maxBufferSize: 256 << 20, minUniformBufferOffsetAlignment: 256)
 
     /// `wgpu::Limits::downlevel_defaults()`.
-    public static let downlevelDefaults = GpuDeviceLimits(
-        maxTextureDimension2D: 2048, maxBindGroups: 4, maxBindingsPerBindGroup: 1000,
-        maxUniformBuffersPerShaderStage: 12, maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
-        maxDynamicUniformBuffersPerPipelineLayout: 8, maxVertexBuffers: 8, maxVertexAttributes: 16,
-        maxVertexBufferArrayStride: 2048, maxInterStageShaderVariables: 15, maxColorAttachments: 4,
-        maxUniformBufferBindingSize: 16 << 10, maxBufferSize: 256 << 20, minUniformBufferOffsetAlignment: 256)
+    public static let downlevelDefaults: GpuDeviceLimits = {
+        var caps = GpuDeviceLimits.defaults
+        caps.maxTextureDimension1D = 2048
+        caps.maxTextureDimension2D = 2048
+        caps.maxTextureDimension3D = 256
+        caps.maxStorageBuffersPerShaderStage = 4
+        caps.maxUniformBufferBindingSize = 16 << 10
+        caps.maxInterStageShaderVariables = 15
+        caps.maxColorAttachments = 4
+        caps.maxComputeWorkgroupStorageSize = 16352
+        caps.maxBuffersAndAccelerationStructuresPerShaderStage = 24
+        return caps
+    }()
 
-    /// `wgpu::Limits::downlevel_webgl2_defaults()`.
-    public static let downlevelWebGL2 = GpuDeviceLimits(
-        maxTextureDimension2D: 2048, maxBindGroups: 4, maxBindingsPerBindGroup: 1000,
-        maxUniformBuffersPerShaderStage: 11, maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
-        maxDynamicUniformBuffersPerPipelineLayout: 8, maxVertexBuffers: 8, maxVertexAttributes: 16,
-        maxVertexBufferArrayStride: 255, maxInterStageShaderVariables: 15, maxColorAttachments: 4,
-        maxUniformBufferBindingSize: 16 << 10, maxBufferSize: 256 << 20, minUniformBufferOffsetAlignment: 256)
+    public static let downlevelWebGL2: GpuDeviceLimits = {
+        var caps = GpuDeviceLimits.downlevelDefaults
+        caps.maxUniformBuffersPerShaderStage = 11
+        caps.maxStorageBuffersPerShaderStage = 0
+        caps.maxStorageTexturesPerShaderStage = 0
+        caps.maxDynamicStorageBuffersPerPipelineLayout = 0
+        caps.maxStorageBufferBindingSize = 0
+        caps.maxVertexBufferArrayStride = 255
+        caps.maxComputeWorkgroupStorageSize = 0
+        caps.maxComputeInvocationsPerWorkgroup = 0
+        caps.maxComputeWorkgroupSizeX = 0
+        caps.maxComputeWorkgroupSizeY = 0
+        caps.maxComputeWorkgroupSizeZ = 0
+        caps.maxComputeWorkgroupsPerDimension = 0
+        caps.maxInterStageShaderVariables = 15
+        caps.maxBuffersAndAccelerationStructuresPerShaderStage = 19
+        return caps
+    }()
 
     #if canImport(Metal)
     /// Limits of a Metal device, from its GPU family (Metal feature set tables).
+    /// The resize hot path only needs this single limit. Avoid probing the
+    /// command queue, counter sets or ray tracing when the window changes size.
+    public static func metalTextureDimension(_ device: MTLDevice) -> UInt32 {
+        (device.supportsFamily(.apple3) || device.supportsFamily(.mac2) || device.supportsFamily(.metal3))
+            ? 16_384 : 8192
+    }
+
     public static func metal(_ device: MTLDevice) -> GpuDeviceLimits {
-        let apple3 = device.supportsFamily(.apple3) || device.supportsFamily(.mac2)
-        return GpuDeviceLimits(
+        let hardware = MetalCapabilities(device: device, includeCounters: false)
+        let apple3 = hardware.apple3 || hardware.mac2 || hardware.metal3
+        let buffer = UInt64(UInt32(clamping: device.maxBufferLength))
+        var caps = GpuDeviceLimits(
             maxTextureDimension2D: apple3 ? 16_384 : 8192, maxBindGroups: 8, maxBindingsPerBindGroup: 1000,
             maxUniformBuffersPerShaderStage: 12, maxSampledTexturesPerShaderStage: apple3 ? 96 : 31,
             maxSamplersPerShaderStage: 16, maxDynamicUniformBuffersPerPipelineLayout: 8, maxVertexBuffers: 31,
             maxVertexAttributes: 31, maxVertexBufferArrayStride: 2048, maxInterStageShaderVariables: 31,
-            maxColorAttachments: 8, maxUniformBufferBindingSize: 64 << 10,
-            maxBufferSize: UInt64(device.maxBufferLength), minUniformBufferOffsetAlignment: 256)
+            maxColorAttachments: hardware.maxColorAttachments, maxUniformBufferBindingSize: buffer,
+            maxBufferSize: buffer, minUniformBufferOffsetAlignment: 256)
+        caps.maxTextureDimension1D = caps.maxTextureDimension2D
+        caps.maxTextureArrayLayers = 2048
+        caps.maxStorageBufferBindingSize = buffer & ~UInt64(3)
+        caps.maxColorAttachmentBytesPerSample = hardware.maxColorAttachmentBytesPerSample
+        caps.maxImmediateSize = 4096
+        caps.maxBindingArrayElementsPerShaderStage = hardware.maxBindingArrayElementsPerShaderStage
+        caps.maxBindingArraySamplerElementsPerShaderStage = hardware.maxBindingArraySamplerElementsPerShaderStage
+        caps.maxBuffersAndAccelerationStructuresPerShaderStage = 29
+        let rayLimits = GpuRayQueryLimits.adapter(hardware)
+        caps.maxBlasPrimitiveCount = rayLimits.maxBlasPrimitiveCount
+        caps.maxBlasGeometryCount = rayLimits.maxBlasGeometryCount
+        caps.maxTlasInstanceCount = rayLimits.maxTlasInstanceCount
+        caps.maxAccelerationStructuresPerShaderStage = rayLimits.maxAccelerationStructuresPerShaderStage
+        caps.maxComputeWorkgroupStorageSize = UInt32(clamping: device.maxThreadgroupMemoryLength)
+        let group = device.maxThreadsPerThreadgroup
+        caps.maxComputeWorkgroupSizeX = UInt32(clamping: group.width)
+        caps.maxComputeWorkgroupSizeY = UInt32(clamping: group.height)
+        caps.maxComputeWorkgroupSizeZ = UInt32(clamping: group.depth)
+        caps.maxComputeInvocationsPerWorkgroup = UInt32(clamping: group.width)
+        return caps
     }
     #endif
 }
@@ -165,7 +253,7 @@ public final class ExternalGpu: @unchecked Sendable {
         self.tracker = tracker
         self.key = DeviceKey.next()
         self.limits = limits
-        self.lease = GpuLease(device: device, commandQueue: commandQueue, tracker: tracker)
+        self.lease = GpuLease(device: device, commandQueue: commandQueue, tracker: tracker, limits: limits)
     }
 
     /// Adopts `device` and `commandQueue` after validating that the queue belongs to the device
@@ -184,7 +272,9 @@ public final class ExternalGpu: @unchecked Sendable {
         guard let queue = commandQueue ?? device.makeCommandQueue() else {
             return .failure(ExternalGpuError("cannot create a command queue on \(device.name)"))
         }
-        return .success(ExternalGpu(device: device, commandQueue: queue, limits: limits))
+        let gpu = ExternalGpu(device: device, commandQueue: queue, limits: limits)
+        GpuEvents.recordReady(backend: .metal)
+        return .success(gpu)
     }
 
     /// Whether the adopted device was lost or removed.

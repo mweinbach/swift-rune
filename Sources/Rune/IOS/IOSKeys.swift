@@ -27,6 +27,24 @@ public enum IOSKeys {
     public static let hid1 = 0x1E
     public static let hid9 = 0x26
     public static let hid0 = 0x27
+    /// UIPress.PressType navigation fallback when UIKit supplies no UIKey.
+    /// Play/Pause and unrelated system buttons remain available to UIKit.
+    public static func rawUIKey(fromPressType type: Int) -> IOSRawUIKey? {
+        let usage: Int
+        switch type {
+        case 0: usage = hidUpArrow
+        case 1: usage = hidDownArrow
+        case 2: usage = hidLeftArrow
+        case 3: usage = hidRightArrow
+        case 4: usage = hidReturnOrEnter
+        case 5: usage = hidEscape
+        case 30: usage = hidPageUp
+        case 31: usage = hidPageDown
+        default: return nil
+        }
+        return IOSRawUIKey(hidUsage: usage)
+    }
+
     public static let hidReturnOrEnter = 0x28
     public static let hidEscape = 0x29
     public static let hidDeleteOrBackspace = 0x2A
@@ -329,15 +347,13 @@ public enum IOSKeys {
 
     /// Extracts a single non-control character from `s`.
     internal static func singlePrintableChar(_ s: String) -> Character? {
-        guard let p = printable(s), p.count == 1 else { return nil }
+        guard let p = printable(s), p.unicodeScalars.count == 1 else { return nil }
         return p.first
     }
 
     /// Modifiers consumed to produce `text` (`window::consumed_from`, non-Windows branch).
     public static func consumedMods(_ mods: Mods, text: String?, unmodified: String?) -> Mods {
-        guard let text, !text.contains(where: isControl) else { return .none }
-        let differs = unmodified != text
-        return Mods(shift: mods.shift && !mods.ctrl && differs, alt: mods.alt && differs)
+        RawKeyEvent.consumedModifiers(windows: false, mods: mods, text: text, unmodified: unmodified)
     }
 
     /// Whether a named logical key auto-repeats while held on an iOS hardware keyboard.

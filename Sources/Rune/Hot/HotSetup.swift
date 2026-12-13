@@ -11,6 +11,27 @@ extension Runtime {
         set { hotSetup = newValue }
     }
 
+    /// Bind setup to this particular window. The window owns the hot-edit
+    /// closure, so the closure must not keep the window alive.
+    internal func runInitialSetup(
+        _ stateSetup: ((inout State, Waker) -> Void)?, then setup: ((Waker) -> Void)?, waker: Waker
+    ) {
+        if let stateSetup {
+            hotSetup = { [weak self] wake in
+                guard let self else { return }
+                stateSetup(&self.state, wake)
+                setup?(wake)
+            }
+        } else {
+            hotSetup = setup
+        }
+        if let hotSetup {
+            enterWindowTurn()
+            defer { leaveWindowTurn() }
+            TextMeasure.withLentSystem(textSystem) { hotSetup(waker) }
+        }
+    }
+
     /// Whether a hot swap re-runs `setup` (`AppDriver::has_hot_setup`).
     public var hasHotSetup: Bool { hotSetup != nil }
 
@@ -27,6 +48,8 @@ extension Runtime {
     /// in a swapped setup ends the process; hosts that can fail should validate before swapping.
     internal func rerunHotSetup(at now: Double) {
         guard let setup = hotSetup else { return }
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
         let waker = self.waker
         runHotSetupBody { TextMeasure.withLentSystem(textSystem) { setup(waker) } }
         if textSystem.followWindowFontFamilies() {

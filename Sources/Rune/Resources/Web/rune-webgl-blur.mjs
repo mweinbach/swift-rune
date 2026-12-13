@@ -1,6 +1,6 @@
 import { makeProgram } from './rune-webgl.mjs';
 
-import { backdropSigmas, gaussianTaps, roundUp } from './rune-blur-kernel.mjs';
+import { backdropSigmas, groupBlurPlan, roundUp, workTargetSize } from './rune-blur-kernel.mjs';
 
 const pyramidStep = 1 << (backdropSigmas.length - 1);
 
@@ -13,14 +13,18 @@ export class RuneWebBlur {
         this.scratch = new Map();
     }
 
-    dispose() {
+    clearScratch() {
         const gl = this.gl;
         for (const target of this.scratch.values()) {
             gl.deleteTexture(target.texture);
             gl.deleteFramebuffer(target.fbo);
         }
         this.scratch.clear();
-        gl.deleteProgram(this.shader.program);
+    }
+
+    dispose() {
+        this.clearScratch();
+        this.gl.deleteProgram(this.shader.program);
     }
 
     target(slot, width, height) {
@@ -60,7 +64,8 @@ export class RuneWebBlur {
     }
 
     pass(mode, input, target, { fine = input, map = [1, 1, 0, 0], region = [0, 0, 1, 1],
-        domain = [0, 0, 0, 0], axis = [0, 0], taps, additive = false, blend = 1 } = {}) {
+        domain = [0, 0, 0, 0], axis = [0, 0], taps, packed, tapBase = 0, extent,
+        additive = false, blend = 1 } = {}) {
         const gl = this.gl;
         const { program, uniforms: u } = this.shader;
         const w = target.width ?? this.driver.width;
@@ -69,6 +74,10 @@ export class RuneWebBlur {
         gl.disable(gl.SCISSOR_TEST);
         gl.viewport(0, 0, w, h);
         gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+        if (extent) {
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(0, h - extent[1], extent[0], extent[1]);
+        }
         gl.useProgram(program);
         gl.bindVertexArray(this.driver.fullscreenVAO);
         gl.activeTexture(gl.TEXTURE0);
@@ -78,6 +87,9 @@ export class RuneWebBlur {
         gl.uniform1i(u.uSource, 0);
         gl.uniform1i(u.uFine, 1);
         gl.uniform1i(u.uMode, mode);
+        if ((mode === 3 || mode === 4) && u.uBytePyramid != null) {
+            gl.uniform1i(u.uBytePyramid, target.format === gl.RGBA8 ? 1 : 0);
+        }
         gl.uniform1i(u.uAdditive, additive ? 1 : 0);
         gl.uniform4f(u.uDest, 0, 0, w, h);
         gl.uniform4fv(u.uMap, map);
@@ -87,9 +99,15 @@ export class RuneWebBlur {
         gl.uniform1f(u.uBlend, blend);
         if (taps) {
             gl.uniform1i(u.uCount, taps.length / 4);
-            gl.uniform4fv(u['uTaps[0]'], taps);
+            if (u.uTapBase != null) gl.uniform1i(u.uTapBase, tapBase);
+            const upload = packed ?? taps;
+            if (upload !== this.residentTaps) {
+                gl.uniform4fv(u['uTaps[0]'], upload);
+                this.residentTaps = upload;
+            }
         }
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (extent) gl.disable(gl.SCISSOR_TEST);
     }
 
     layer(source, marker, additive, rect = marker) {
@@ -108,26 +126,51 @@ export class RuneWebBlur {
             gl.clear(gl.COLOR_BUFFER_BIT);
             return empty;
         }
-        const w = roundUp(right - x, 64), h = roundUp(bottom - y, 64);
-        const reduction = Math.max(1, Math.min(sigma / 3, 8));
-        const rw = Math.ceil(w / reduction), rh = Math.ceil(h / reduction);
-        const sx = w / rw, sy = h / rh;
-        const tapsX = gaussianTaps(sigma, sx), tapsY = gaussianTaps(sigma, sy);
-        const reduced = rw !== w || rh !== h;
-        if (!reduced && tapsX.length === 4 && tapsY.length === 4) return source;
-        const local = [0, 0, rw, rh];
-        const domain = [x, y, w, h];
-        const ping = this.target('horizontal', rw, rh);
-        const pong = this.target('vertical', rw, rh);
-        let input = source;
+        const w = right - x, h = bottom - y;
+        const plan = groupBlurPlan(w, h, sigma, this.gaussian);
+        if (!plan) return source;
+        this.gaussian = plan;
+        const { rw, rh, sx, sy, tx, ty, reduced } = plan;
+        // Keep both kernels resident in the GLSL array when possible. Very
+        // narrow layers at high sigma may need a separate upload per axis.
+        if (!plan.packed && tx !== ty && tx.length + ty.length <= 128 * 4 &&
+            this.shader.uniforms.uTapBase != null) {
+            plan.packed = new Float32Array(tx.length + ty.length);
+            plan.packed.set(tx);
+            plan.packed.set(ty, tx.length);
+        }
+        const local = [0, 0, rw, rh], domain = [x, y, w, h];
+        const extent = [rw, rh], packed = plan.packed;
+        const work = slot => {
+            const size = workTargetSize(this.scratch.get(slot), rw, rh, w, h);
+            return this.target(slot, size.width, size.height);
+        };
+        const ping = work('horizontal');
+        const direct = x === 0 && y === 0 && width === w && height === h;
+        // The final pass reads only the intermediate. Reuse the original
+        // layer attachment when it covers exactly the logical result.
+        const result = direct && source.fbo ? source :
+            this.driver.target(source.x ?? 0, source.y ?? 0, width, height);
+        let input = source, pong = result;
+        if (reduced || !direct) {
+            pong = work('vertical');
+        } else if (this.scratch.has('vertical')) {
+            const spare = this.scratch.get('vertical');
+            this.scratch.delete('vertical');
+            this.gl.deleteTexture(spare.texture);
+            this.gl.deleteFramebuffer(spare.fbo);
+        }
         if (reduced) {
-            this.pass(0, source, pong, { domain, additive, map: [sx, sy, 0, 0] });
+            this.pass(0, source, pong, { domain, additive, extent, map: [sx, sy, 0, 0] });
             input = pong;
         }
-        this.pass(1, input, ping, { domain: reduced ? local : domain, axis: [1, 0], taps: tapsX, additive });
-        this.pass(1, ping, pong, { domain: local, axis: [0, 1], taps: tapsY, additive });
-        const result = this.driver.target(source.x ?? 0, source.y ?? 0, width, height);
-        this.pass(2, pong, result, { domain: local, map: [1 / sx, 1 / sy, -x / sx, -y / sy], additive });
+        this.pass(1, input, ping, { domain: reduced ? local : domain, axis: [1, 0],
+            taps: tx, packed, extent, additive: !reduced && additive });
+        this.pass(1, ping, pong, { domain: local, axis: [0, 1], taps: ty,
+            packed, tapBase: packed ? tx.length / 4 : 0, extent });
+        if (pong !== result) {
+            this.pass(2, pong, result, { domain: local, map: [1 / sx, 1 / sy, -x / sx, -y / sy] });
+        }
         return result;
     }
 

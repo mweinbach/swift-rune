@@ -935,6 +935,40 @@ struct OverlaysAndTableTests {
         #expect(after.visible[3] > 0.0)
     }
 
+    @Test("Wheel scrolling mounts distant options while filter transitions are enabled")
+    func animatedComboWheelMountsVisibleRows() throws {
+        var state = ComboApp()
+        state.animate = true
+        let runtime = makeComboRuntime(state)
+        var now = 0.0
+        func step(_ frames: Int) {
+            for _ in 0..<frames {
+                now += 1.0 / 60.0
+                runtime.frame(at: now)
+            }
+        }
+        step(40)
+        let vp = try #require(runtime.element(byKey: "models-viewport")).rect
+        let pointer = Vec2(vp[0] + vp[2] * 0.5, vp[1] + vp[3] * 0.5)
+        for _ in 0..<9 {
+            runtime.wheel(WheelEvent(dx: 0, dy: -140), at: pointer, now: now)
+            step(3)
+        }
+        step(45)
+        let offset = runtime.scrollOffset(forKey: "models-viewport").y
+        #expect(offset > 800)
+        let height = Kit.neutral(dark: true).popupRowMetrics().height
+        let visible = Int((offset + vp[3] * 0.5) / height)
+        let target = try #require(runtime.element(byKey: "models-option-item-\(visible)"))
+        #expect(target.rect[1] <= pointer.y && target.rect[1] + target.rect[3] > pointer.y)
+        #expect(target.opacity > 0.99)
+        runtime.pointerDown(at: pointer, at: now)
+        runtime.pointerUp(at: pointer, at: now + 0.01)
+        step(3)
+        #expect(runtime.state.chosen == "item-\(visible)")
+        #expect(runtime.state.chooses == 1)
+    }
+
     @Test("Combobox animateFiltering springs popup height, fades leaving rows, and crossfades rows in view (tests/combobox.rs:202,259)")
     func comboboxAnimateFilteringSpringsHeightAndCrossfades() throws {
         var s = ComboApp()

@@ -244,7 +244,7 @@ private final class Flag { var value = false }
         final class Owner { var view: MockView? }
         let owner = Owner()
         owner.view = MockView()
-        weak var weakView = owner.view
+        weak let weakView = owner.view
 
         owner.view?.setOnEffect { effect, _ in
             if case .attachSurface = effect {
@@ -354,7 +354,9 @@ private final class Flag { var value = false }
     }
 
     @Test func decodesAllObservedUikitLifecycleNotifications() {
-        #expect(IOSLifecycle.observedNotifications.count == 8)
+        #expect(IOSLifecycle.observedNotifications.count == 19)
+        #expect(Set(IOSLifecycle.observedNotifications.map(\.name)).count == 19)
+        #expect(Set(IOSLifecycle.observedNotifications.map(\.kind)) == Set(IOSLifecycleNotification.allCases))
         #expect(IOSLifecycle.notification(fromName: IOSLifecycle.willResignActive) == .willResignActive)
         #expect(IOSLifecycle.notification(fromName: IOSLifecycle.didBecomeActive) == .didBecomeActive)
         #expect(IOSLifecycle.notification(fromName: IOSLifecycle.didEnterBackground) == .didEnterBackground)
@@ -362,6 +364,8 @@ private final class Flag { var value = false }
         #expect(IOSLifecycle.notification(fromName: IOSLifecycle.willTerminate) == .willTerminate)
         #expect(IOSLifecycle.notification(fromName: IOSLifecycle.didReceiveMemoryWarning) == .didReceiveMemoryWarning)
         #expect(IOSLifecycle.notification(fromName: IOSLifecycle.reduceMotionChanged) == .reduceMotionChanged)
+        #expect(IOSLifecycle.notification(fromName: IOSLifecycle.increasedContrastChanged) == .increasedContrastChanged)
+        #expect(IOSLifecycle.notification(fromName: IOSLifecycle.reducedTransparencyChanged) == .reducedTransparencyChanged)
         #expect(IOSLifecycle.notification(fromName: IOSLifecycle.contentSizeCategoryChanged) == .contentSizeCategoryChanged)
         #expect(IOSLifecycle.notification(fromName: "UIDeviceOrientationDidChangeNotification") == nil)
     }

@@ -122,7 +122,9 @@ struct DiffVirtualLineLayoutTests {
         var reverseMounts = 0
         var returningIndex: Int?
         for _ in 0..<8 {
-            scroll(160)
+            // The paced list can return just one leading row on a tick.
+            // A half-viewport step lets that same row cross the central band.
+            scroll(80)
             let elements = actual.elements()
             let current = mountedRows(elements)
             let entered = current.subtracting(previous).intersection(seen)

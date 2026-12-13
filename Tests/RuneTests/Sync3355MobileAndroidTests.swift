@@ -3,7 +3,7 @@ import Testing
 @testable import Rune
 
 /// Upstream 0f9556bf4 (`platform/android/ime_window_tests.rs`): `finishComposingText` on a
-/// committed window must keep the paragraph anchor so a same-batch
+/// committed window must keep the current byte origin so a same-batch
 /// `finishComposingText -> setSelection -> commitText` (Gboard suggestion chip, API 34+
 /// `InputConnection.replaceText`) resolves offsets against it.
 @Suite("Sync 3355 Mobile Android IME window")
@@ -91,8 +91,8 @@ struct Sync3355MobileAndroidTests {
         _ = h.imeEdit(.setSelection(start: 5, end: 5))
         h.stepFrame()
 
-        // Move to paragraph 2 so the ImeText start is non-zero (6). Swift text inputs insert a line
-        // break on Shift+Enter (plain Enter is the field's submit chord).
+        // The desktop paragraph feed now starts at byte six. Android keeps
+        // both lines in one window, with its origin at the document start.
         #expect(AndroidInput.applyTextInput(
             .keyDown(event: AndroidMappedKeyEvent(runeKey: .enter, mods: Mods(shift: true)), repeat: false),
             to: h.rt,
@@ -100,6 +100,9 @@ struct Sync3355MobileAndroidTests {
         ))
         h.stepFrame()
         #expect(h.rt.focusedImeSnapshot()?.startUTF8 == 6)
+        #expect(h.window.origin == 0)
+        #expect(h.window.windowText() == "line1\n")
+        #expect(h.window.selectionState()?.selStart == 6)
 
         // Compose "😀helo" (UTF-16: 😀=0..2, h=2, e=3, l=4, o=5), then in one batch:
         // finishComposingText -> redundant finishComposingText -> setSelection(5, 6) -> commitText("lo ").
@@ -109,12 +112,12 @@ struct Sync3355MobileAndroidTests {
         #expect(h.window.isActive)
         #expect(!h.window.isComposing)
 
-        // Second finishComposingText while already Committed keeps the paragraph-2 anchor.
+        // A redundant finish must leave both the text and the origin intact.
         #expect(h.imeEdit(.finishComposingText))
         #expect(h.window.isActive)
-        #expect(h.window.windowText() == "😀helo")
+        #expect(h.window.windowText() == "line1\n😀helo")
 
-        #expect(h.imeEdit(.setSelection(start: 5, end: 6)))
+        #expect(h.imeEdit(.setSelection(start: 11, end: 12)))
         #expect(h.window.selectedText() == "o")
         #expect(h.imeEdit(.commitText("lo ")))
 
@@ -122,8 +125,55 @@ struct Sync3355MobileAndroidTests {
         #expect(!sync.restartInput)
         #expect(h.rt.state.edit.text == "line1\n😀hello ")
         #expect(h.rt.focusedPreedit() == nil)
-        // 😀 (2 UTF-16 units) + "hello " (6).
-        #expect(sync.updateSelection == AndroidImeSelectionState(selStart: 8, selEnd: 8, composingStart: -1, composingEnd: -1))
+        // First line + newline (6), 😀 (2 UTF-16 units), "hello " (6).
+        #expect(sync.updateSelection == AndroidImeSelectionState(selStart: 14, selEnd: 14, composingStart: -1, composingEnd: -1))
+    }
+
+    @Test func nonzeroWindowOriginSurvivesComposingReplaceBatch() throws {
+        let prefix = String(repeating: "a", count: 4296) + "\n"
+        let h = Host(prefix, multiline: true)
+        h.focus()
+        h.rt.update(at: h.tick()) { state, _ in
+            state.edit.setSelection(anchor: prefix.utf8.count, focus: prefix.utf8.count)
+        }
+        h.stepFrame()
+        let origin = try #require(h.window.origin)
+        let base = try #require(h.window.selectionState()?.selStart)
+        #expect(origin > 0 && origin + Int(base) == prefix.utf8.count)
+        #expect(h.imeEdit(.setComposingText(text: "😀helo", newCursorPosition: 1)))
+        #expect(h.imeEdit(.finishComposingText))
+        #expect(h.imeEdit(.finishComposingText))
+        #expect(h.window.origin == origin)
+        #expect(h.imeEdit(.setSelection(start: base + 5, end: base + 6)))
+        #expect(h.window.selectedText() == "o")
+        #expect(h.imeEdit(.commitText("lo ")))
+        let sync = h.stepFrame()
+        #expect(!sync.restartInput && h.window.origin == origin)
+        #expect(h.rt.state.edit.text == prefix + "😀hello ")
+        #expect(h.rt.focusedPreedit() == nil)
+        #expect(sync.updateSelection?.toArray() == [base + 8, base + 8, -1, -1])
+    }
+
+    @Test func originMovesOnlyAfterCrossingTheSelectionMargin() throws {
+        let h = Host(String(repeating: "line123456\n", count: 1000), multiline: true)
+        h.focus()
+        h.rt.update(at: h.tick()) { state, _ in state.edit.setSelection(anchor: 0, focus: 0) }
+        h.stepFrame()
+        for byte: Int32 in [11, 55, 550, 1650, 3584] {
+            #expect(h.imeEdit(.setSelection(start: byte, end: byte)))
+            let sync = h.stepFrame()
+            #expect(!sync.restartInput && h.window.origin == 0)
+        }
+        #expect(h.imeEdit(.setSelection(start: 3585, end: 3585)))
+        let moved = h.stepFrame()
+        #expect(moved.restartInput && moved.updateSelection == nil)
+        let origin = try #require(h.window.origin)
+        #expect(origin > 0 && h.rt.state.edit.cursor == 3585)
+        let back = Int32(3584 - origin)
+        #expect(h.imeEdit(.setSelection(start: back, end: back)))
+        let stable = h.stepFrame()
+        #expect(!stable.restartInput && h.window.origin == origin)
+        #expect(h.rt.state.edit.cursor == 3584)
     }
 
     @Test("finishComposingText on an inactive window stays inactive and still emits finish")

@@ -29,6 +29,7 @@ struct ElSliceGroup2And3ParityTests {
         var t = 0.0
         _ = rt.frame(at: t)
         let mountedCount = rt.flatNodes.count
+        let mountedPaths = rt.nodeByPath.count
         for _ in 0..<40 {
             rt.update(at: t) { n, _ in n += 3 }
             for _ in 0..<90 {
@@ -39,6 +40,7 @@ struct ElSliceGroup2And3ParityTests {
         #expect(rt.growthRows.count <= 6, "\(rt.growthRows.count) growth rows kept for 3 active rows")
         #expect(rt.flatNodes.count <= mountedCount + 6, "\(rt.flatNodes.count) nodes kept for \(mountedCount) mounted nodes")
         #expect(rt.exitingSnapshots.count <= rt.flatNodes.count, "exited rows pruned cleanly")
+        #expect(rt.nodeByPath.count <= mountedPaths + 6)
         #expect(rt.find("r120") != nil, "current rows still draw")
     }
 
@@ -102,6 +104,7 @@ struct ElSliceGroup2And3ParityTests {
         var t = 0.0
         _ = rt.frame(at: t)
         var peakCapacity = 0
+        var buffers = Set<UInt>()
         for round in 0..<12 {
             rt.update(at: t) { n, _ in n += 3 }
             for _ in 0..<90 {
@@ -110,9 +113,12 @@ struct ElSliceGroup2And3ParityTests {
             }
             if round >= 4 {
                 peakCapacity = max(peakCapacity, rt.flatNodes.capacity)
+                buffers.insert(rt.flatNodes.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) })
+                #expect(rt.spareFlatNodes.capacity >= rt.flatNodes.count)
                 #expect(rt.flatNodes.count <= 16, "flatNodes stayed compact at \(rt.flatNodes.count)")
             }
         }
+        #expect(buffers.count <= 2, "commits recycle the previous pair of node buffers")
         #expect(peakCapacity <= 64, "flatNodes capacity \(peakCapacity) did not grow unbounded")
     }
 

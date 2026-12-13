@@ -24,43 +24,17 @@ public enum MacOSKeyMapper {
     public static func makeKeyEvent(from event: NSEvent, optionAsAlt: Bool = false) -> KeyEvent? {
         let m = mods(for: event)
         let key: Key
+        if let named = MacKeyboardPosition.named(event.keyCode) {
+            return KeyEvent(key: named, mods: m)
+        }
         switch event.keyCode {
-        case 36, 76: key = .enter
-        case 48: key = .tab
-        case 53: key = .escape
-        case 51: key = .backspace
-        case 117: key = .delete
-        case 114: key = .insert
-        case 49: key = .space
-        case 123: key = .arrowLeft
-        case 124: key = .arrowRight
-        case 126: key = .arrowUp
-        case 125: key = .arrowDown
-        case 115: key = .home
-        case 119: key = .end
-        case 116: key = .pageUp
-        case 121: key = .pageDown
-        case 122: key = .f(1)
-        case 120: key = .f(2)
-        case 99: key = .f(3)
-        case 118: key = .f(4)
-        case 96: key = .f(5)
-        case 97: key = .f(6)
-        case 98: key = .f(7)
-        case 100: key = .f(8)
-        case 101: key = .f(9)
-        case 109: key = .f(10)
-        case 103: key = .f(11)
-        case 111: key = .f(12)
-        case 105: key = .f(13)
-        case 107: key = .f(14)
-        case 113: key = .f(15)
-        case 106: key = .f(16)
-        case 64: key = .f(17)
-        case 79: key = .f(18)
-        case 80: key = .f(19)
-        case 90: key = .f(20)
-        case 110: key = .contextMenu
+        case 49:
+            if !m.cmd, !m.ctrl, !(m.alt && optionAsAlt),
+               let text = RawKeyEvent.typedText(event.characters, fallback: nil), text != " " {
+                key = .text(text)
+            } else {
+                key = .space
+            }
         default:
             let rawChars = event.characters ?? ""
             let ign = event.charactersIgnoringModifiers ?? rawChars
@@ -170,10 +144,15 @@ public final class MacOSSystemObserver {
     private nonisolated(unsafe) var workspaceTokens: [NSObjectProtocol] = []
     private let onChange: @MainActor () -> Void
 
-    public init(onChange: @escaping @MainActor () -> Void) {
+    public convenience init(onChange: @escaping @MainActor () -> Void) {
+        self.init(watchWorkspace: true, onChange: onChange)
+    }
+
+    init(watchWorkspace: Bool, onChange: @escaping @MainActor () -> Void) {
         self.onChange = onChange
         let center = NotificationCenter.default
         let wsCenter = NSWorkspace.shared.notificationCenter
+        SystemAccent.refreshMacOSAccent()
 
         defaultTokens.append(center.addObserver(
             forName: NSScroller.preferredScrollerStyleDidChangeNotification,
@@ -187,15 +166,28 @@ public final class MacOSSystemObserver {
         })
 
         defaultTokens.append(center.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                notifyHourCycleSettingChange()
+                self?.onChange()
+            }
+        })
+
+        defaultTokens.append(center.addObserver(
             forName: NSColor.systemColorsDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                SystemAccent.refreshMacOSAccent()
                 self?.onChange()
             }
         })
 
+        guard watchWorkspace else { return }
         workspaceTokens.append(wsCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
@@ -223,7 +215,11 @@ public final class MacOSSystemObserver {
 /// Display-linked vsync animation driver using `NSView.displayLink` (`CADisplayLink`) with `Timer` fallback (`platform/display_link.rs`).
 @MainActor
 public final class MacOSDisplayLinkDriver: NSObject {
-    private var displayLink: CADisplayLink?
+    private var displayLink: MacOSDisplaySource?
+    private var attachment = DisplayLinkAttachment.detached
+    private var wakeSignal = DisplayWakeSignal()
+    private var displayObserver: DisplayWakeObserver?
+    private var screenMaximum: Double?
     // An input burst can appear idle between a frame finishing and its next native event.
     // Keep one real target available without drawing, then stop on the next unused pulse.
     private var awaitingInput = false
@@ -234,14 +230,59 @@ public final class MacOSDisplayLinkDriver: NSObject {
     private var deadlineTimer: Timer?
     private var screenObserver: NSObjectProtocol?
     private var powerObserver: NSObjectProtocol?
-    private var pacer = DisplayLinkPacer()
+    private var pacer = DisplayLinkCore()
+    private var pendingTickTarget: Double?
+    private var lastClaim: (ClaimRollback, DisplayLinkCallbackSeqlock.Consumption?)?
+
+    /// A quiet display tick submitted nothing. Let the next input use that same
+    /// target if a newer hardware tick has not arrived in the meantime.
+    func unclaimPacing() {
+        guard let (rollback, receipt) = lastClaim else { return }
+        lastClaim = nil
+        pacer.unclaim(rollback)
+        if let receipt { displayLink?.unconsume(receipt) }
+    }
+    /// Read before beginFrame consumes the pulse. A slot retry, native
+    /// exposure or urgent app wake must still acquire its own drawable.
+    var canCompareTick: Bool {
+        pendingTickTarget != nil && !isDeadlineTick && !slotBusy &&
+            !presumesShown && presentationLog.onScreen != 0
+    }
+    var presentationLog = DrawablePresentLog(traced: false)
+    /// The lightweight launch watch can retire after a confirmed display.
+    /// FIFO still consumes timestamps for pacing. One-shot and presenter
+    /// callbacks retain their own subscription in FramePresentationHost.
+    var presentationLogForSubmission: DrawablePresentLog? {
+        let persistent = presentationLog.isTraced || boundLayer?.displaySyncEnabled != false
+        let displayed = presentationLog.onScreen != 0
+        let subscribed = presentationLog.callbackWatching
+        if shouldDetachTemporaryHook(hasPersistentLog: persistent, hasShadow: shadowWindow != nil,
+                                     hasPendingAfterPresented: subscribed, launchDisplay: launch,
+                                     displayed: displayed) { return nil }
+        let attach = shouldAttachLaunchHook(hasPersistentLog: persistent, visible: launchWindow?.isVisible == true,
+                                            isPanel: launchWindow is NSPanel, onDisplayRecorded: displayed)
+        return persistent || subscribed || attach || shadowWindow != nil || launch.awaitingDisplay ? presentationLog : nil
+    }
+    private var launch = LaunchDisplay.settled
+    private var prime = WindowPrime.launching()
+    private var wasVisible = false
+    var presumesShown: Bool { prime.presumes }
+    private weak var launchWindow: NSWindow?
+    private lazy var slotWake = MetalSlotWake { [weak self] ticket in
+        DispatchQueue.main.async { [weak self] in self?.slotAvailable(ticket) }
+    }
+    private var slotBinding: SlotWakeBinding?
+    private var slots = MetalDrawableSlots()
+    private weak var boundLayer: CAMetalLayer?
+    var slotBusy: Bool { slotWake.isWaiting }
+    private var shadow = MacWindowShadowState()
+    private var shadowTurnScheduled = false
+    private weak var shadowWindow: NSWindow?
+    private(set) var lastSkip: PacingSkip?
     private var lowPowerCap = false
     private var thermalState: DisplayLinkThermalState = .nominal
-    private var ambientCapHz: Double? = nil
-    private var unfocusedCapHz: Double? = nil
     private var windowFocused: Bool = true
     private var lastEnvPoll: Double = 0
-    private var urgentPending = false
     private weak var lastScreen: NSScreen?
     private var rendering = false
     private(set) var isDeadlineTick = false
@@ -260,19 +301,168 @@ public final class MacOSDisplayLinkDriver: NSObject {
         super.init()
     }
 
+    isolated deinit { stop() }
+
+    private func bindShadow(_ window: NSWindow?) {
+        guard let window, !window.isOpaque, window.hasShadow else {
+            shadowWindow = nil
+            shadow.hidden()
+            presentationLog.watch(false)
+            return
+        }
+        guard shadowWindow !== window else { return }
+        shadowWindow = window
+        shadow.shown()
+        watchShadow()
+    }
+
+    /// A first drawable submitted before order-in can be discarded without
+    /// another display-link tick. Keep this watch independent of the shadow.
+    private func sampleLaunch(uncovered: Bool) -> Bool {
+        guard launch.awaitingDisplay else { return false }
+        let effect: LaunchDisplayEffect?
+        if presentationLog.onScreen > 0 {
+            effect = launch.step(.drawableDisplayed)
+        } else if presentationLog.skipped > 0 {
+            let visible = launchWindow?.isVisible == true && launchWindow?.occlusionState.contains(.visible) == true
+            effect = launch.step(.drawableSkipped(uncovered: uncovered || visible))
+        } else if uncovered {
+            effect = launch.step(.uncovered)
+        } else {
+            return false
+        }
+        presentationLog.watchSkip(launch.watchesSkip)
+        if effect == .redrawNow { markUrgent() }
+        return effect == .redrawNow
+    }
+
+    func launchUncovered() -> Bool { sampleLaunch(uncovered: true) }
+
+    /// A drawable must be available before AppKit can confirm a newly
+    /// ordered-in panel's first visible transaction. A cover notification
+    /// is authoritative even if two presumed frames have not yet run.
+    func nativelyOccluded(_ window: NSWindow) -> Bool {
+        if !wasVisible && window is NSPanel { prime.arm() }
+        wasVisible = true
+        if window.isMiniaturized { prime.stop(); return true }
+        return prime.occluded(reported: WindowCoverWatch.occluded(window))
+    }
+
+    func coverAnswered(visible: Bool) {
+        prime.stop()
+        wasVisible = visible
+    }
+
+    func surfaceConfigured() {
+        // A completion from an old drawable generation cannot free a slot
+        // in the new one, even if both belong to the same CAMetalLayer.
+        slotWake.detach()
+        slotBinding = nil
+        boundLayer = nil
+        presentationLog.clearPacing()
+        pacer.resetDrain()
+    }
+
+    private func drawableLanded() {
+        watchShadow()
+        if sampleLaunch(uncovered: false) { onTick() }
+    }
+
+    private func slotAvailable(_ ticket: UInt64) {
+        guard let retry = slotWake.takeWake(ticket) else { return }
+        slotWake.stageActiveRetry(retry)
+        defer { slotWake.clearActiveRetry() }
+        onTick()
+    }
+
+    func acquireDrawable(from layer: CAMetalLayer, target: Double?, urgent: Bool)
+        -> (drawable: CAMetalDrawable, lease: MetalDrawableLease)? {
+        if boundLayer !== layer {
+            pacer.resetDrain()
+            presentationLog.clearPacing()
+            boundLayer = layer
+            slotBinding = slotWake.bind()
+            slots = MetalDrawableSlots()
+        }
+        guard let slotBinding else { return nil }
+        guard let lease = slots.reserve(limit: layer.maximumDrawableCount, binding: slotBinding) else {
+            LiveFrameLog.current?.slotBusy()
+            slotWake.noteSlotBusy(target: target, urgent: urgent)
+            return nil
+        }
+        slotWake.noteAcquired()
+        guard let drawable = layer.nextDrawable() else {
+            LiveFrameLog.current?.nextDrawableNil()
+            return nil
+        }
+        drawable.addPresentedHandler { _ in lease.release() }
+        return (drawable, lease)
+    }
+
+    func showShadow(in window: NSWindow?) {
+        bindShadow(window)
+        guard shadowWindow != nil else { return }
+        shadow.shown()
+        watchShadow()
+    }
+
+    func hideShadow() {
+        shadow.hidden()
+        presentationLog.watch(false)
+    }
+
+    func redrawShadow() {
+        shadow.redraw()
+        watchShadow()
+    }
+
+    private func watchShadow() {
+        guard shadowWindow != nil else { return }
+        presentationLog.watch(shadow.watching)
+        guard shadow.needsWake(landed: presentationLog.landed), !shadowTurnScheduled else { return }
+        shadowTurnScheduled = true
+        // AppKit samples the alpha mask from the committed layer tree. A
+        // transactional present cannot invalidate it during the submission.
+        let activities = CFRunLoopActivity.beforeWaiting.rawValue | CFRunLoopActivity.exit.rawValue
+        let observer = CFRunLoopObserverCreateWithHandler(nil, activities, false, Int.max - 1) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.shadowTurnScheduled = false
+                guard let window = self.shadowWindow else { return }
+                if self.shadow.turn(landed: self.presentationLog.landed) {
+                    window.invalidateShadow()
+                }
+                self.presentationLog.watch(self.shadow.watching)
+            }
+        }
+        let loop = CFRunLoopGetMain()
+        CFRunLoopAddObserver(loop, observer, .commonModes)
+        CFRunLoopWakeUp(loop)
+    }
+
     public var isRunning: Bool {
         displayLink != nil || fallbackTimer != nil
     }
 
-    var pacing: Pacing { awaitingInput ? .idle : displayLink != nil ? .paced : fallbackTimer != nil ? .unpaced : .idle }
+    var pacing: Pacing {
+        if awaitingInput { return .idle }
+        if displayLink != nil { return .paced }
+        if let status = attachment.failureStatus { return .failed(status) }
+        return fallbackTimer != nil ? .unpaced : .idle
+    }
 
-    var refreshHz: Double { 1 / pacer.framePeriod }
+    var refreshHz: Double { 1 / pacer.framePeriod(at: CACurrentMediaTime()) }
 
     /// Configures ambient / unfocused frame-rate caps (`#2118`).
     public func setSteering(ambientFps: UInt32? = nil, unfocusedFps: UInt32? = nil, focused: Bool = true) {
-        ambientCapHz = ambientFps.map(Double.init)
-        unfocusedCapHz = unfocusedFps.map(Double.init)
+        setFrameRates(ambient: ambientFps.map(Float.init), unfocused: unfocusedFps.map(Float.init), focused: focused)
+    }
+
+    func setFrameRates(ambient: Float?, unfocused: Float?, focused: Bool) {
         windowFocused = focused
+        pacer.setAmbientFPS(ambient)
+        pacer.setUnfocusedFPS(unfocused)
+        pacer.setFocused(focused)
         if let displayLink {
             configure(link: displayLink, screen: lastScreen)
         }
@@ -281,6 +471,7 @@ public final class MacOSDisplayLinkDriver: NSObject {
     public func setWindowFocused(_ focused: Bool) {
         guard windowFocused != focused else { return }
         windowFocused = focused
+        pacer.setFocused(focused)
         if let displayLink {
             configure(link: displayLink, screen: lastScreen)
         }
@@ -288,7 +479,25 @@ public final class MacOSDisplayLinkDriver: NSObject {
 
     /// Marks the next opportunity urgent so input/interaction bypasses coasting (`#2531`).
     public func markUrgent() {
-        urgentPending = true
+        pacer.admitOnce()
+    }
+
+    func input(_ event: NSEvent?) {
+        let now = CACurrentMediaTime()
+        let previous = pacer.framePeriod(at: now)
+        pacer.noteInput(at: now)
+        if let event, event.type == .scrollWheel {
+            let ended = event.phase.contains(.cancelled) || event.momentumPhase.contains(.ended)
+                || (event.phase.contains(.ended) && event.momentumPhase.isEmpty)
+            pacer.notePreciseScroll(at: now, active: event.hasPreciseScrollingDeltas && !ended)
+        }
+        if previous != pacer.framePeriod(at: now), let displayLink { configure(link: displayLink, screen: lastScreen) }
+    }
+
+    private func collectPresentations() {
+        presentationLog.drainPacing { seq, time in
+            pacer.notePresented(seq, presentedAt: time)
+        }
     }
 
     /// Polls macOS thermal pressure & Low Power Mode at most once per second (`#2109`, `#2664`).
@@ -305,7 +514,8 @@ public final class MacOSDisplayLinkDriver: NSObject {
         }
         let prevThermal = thermalState
         thermalState = nextThermal
-        if prevThermal != nextThermal, let displayLink {
+        pacer.setThermal(nextThermal)
+        if let displayLink, prevThermal != nextThermal || lowPowerCap != ProcessInfo.processInfo.isLowPowerModeEnabled {
             configure(link: displayLink, screen: lastScreen)
         }
     }
@@ -314,28 +524,55 @@ public final class MacOSDisplayLinkDriver: NSObject {
     /// A first frame after rest can draw immediately. When a frame is already in flight
     /// AppKit may reenter the view, for instance while applying its window size.
     func beginFrame(in view: NSView, paced: Bool) -> DisplayLinkOpportunity {
+        if launchWindow !== view.window {
+            launch.step(.reset)
+            presentationLog.watchSkip(false)
+            launchWindow = view.window
+        }
+        if presentationLog.onLanding == nil {
+            presentationLog.onLanding = { [weak self] in self?.drawableLanded() }
+        }
+        bindShadow(view.window)
         guard !rendering else {
             requestedDuringFrame = true
             return .wait
         }
+        lastClaim = nil
         if !isRunning, let screen = view.window?.screen, lastScreen !== screen {
             updateRate(for: screen)
         }
-        if fallbackTimer != nil, view.window != nil { start(in: view) }
+        if let displayLink, !displayLink.matches(view) || wakeSignal.takeStale() {
+            rebuildDisplayLink(in: view)
+        } else if fallbackTimer != nil, view.window != nil {
+            start(in: view)
+        }
         let now = CACurrentMediaTime()
+        collectPresentations()
+        lastSkip = nil
+        var staleTick = false
         var deadline = earlyTickDeadline
         if awaitingInput {
             awaitingInput = false
+            wakeSignal.setRunning(true)
+            if let pulse = displayLink?.resumeActive() {
+                idleTarget = pulse.target
+                idleFiredAt = pulse.firedAt
+            }
+            pacer.start()
+            syncPromotion(at: now)
             if paced, let idleTarget {
                 let fresh = idleFiredAt.map { firedAt in
-                    DisplayLinkConstants.tickIsFresh(
-                        tickAge: max(0.0, now - firedAt),
+                    DisplayLinkConstants.tickIsFreshForScroll(
+                        tickAge: DisplayLinkClock.mediaTickAge(mediaNow: now, mediaFired: firedAt),
+                        targetLead: idleTarget - now,
                         hwPeriod: hwPeriodSeconds,
-                        wasCoasting: true
+                        wasCoasting: true,
+                        preciseScroll: pacer.isPreciseScrolling(at: now)
                     )
                 } ?? true
+                staleTick = !fresh
                 if fresh {
-                    pacer.enqueueTick(target: idleTarget)
+                    pendingTickTarget = idleTarget
                     if !DisplayLinkPacer.permits(
                         lastPresent: pacer.lastPresent,
                         lastTarget: pacer.lastTarget,
@@ -355,20 +592,33 @@ public final class MacOSDisplayLinkDriver: NSObject {
         earlyTickDeadline = nil
         // An early tick has already passed the target checks. Claim this target once,
         // then enforce the actual submission deadline after preparing its pixels.
-        let urgent = urgentPending
-        urgentPending = false
+        let urgent = pacer.isUrgent
+        let rollback = pacer.rollbackSnapshot()
         let opportunity: DisplayLinkOpportunity
+        let retry = slotWake.takeActiveRetry()
         if !paced {
+            pacer.takeUrgent()
+            pacer.noteTransactionalFrame()
             opportunity = .now
+        } else if let retry {
+            let claim = pacer.claimSlotRetry(tick: pendingTickTarget, staleTick: staleTick,
+                                             now: max(now, deadline ?? now),
+                                             retryTarget: retry.target, retryUrgent: retry.urgent)
+            opportunity = claim.opportunity
+            lastSkip = claim.skip
         } else {
-            let next = pacer.nextFrame(now: max(now, deadline ?? now))
-            // Urgent input/interaction bypasses coasting/wait once (`#2531`).
-            opportunity = (next == .wait && urgent) ? .now : next
+            let claim = pacer.claimWithSkip(tick: pendingTickTarget, staleTick: staleTick, now: max(now, deadline ?? now))
+            opportunity = claim.opportunity
+            lastSkip = claim.skip
         }
+        if let lastSkip { LiveFrameLog.current?.pacingSkip(lastSkip) }
+        let receipt = displayLink?.takeReceipt(for: pendingTickTarget)
+        pendingTickTarget = nil
         guard opportunity != .wait else {
             start(in: view)
             return .wait
         }
+        if paced { lastClaim = (rollback, receipt) }
         rendering = true
         preparation.begin(at: now, earliestSubmission: (paced && !urgent) ? deadline : nil)
         return opportunity
@@ -415,8 +665,26 @@ public final class MacOSDisplayLinkDriver: NSObject {
         cleanup?()
     }
 
-    func submitted(at timestamp: CFTimeInterval = CACurrentMediaTime()) {
+    func submitted(at timestamp: CFTimeInterval = CACurrentMediaTime(), sequence: UInt64? = nil,
+                   target: Double? = nil, cpuWork: Double = 0, transactional: Bool = false) {
+        prime.spend()
         pacer.presented(at: timestamp)
+        if !launch.awaitingDisplay, presentationLog.onScreen == 0 {
+            launch.step(.launchFramePresented(hasConfirmation: sequence != nil))
+            presentationLog.watchSkip(launch.watchesSkip)
+        }
+        if sampleLaunch(uncovered: false) { requestedDuringFrame = true }
+        if let sequence, shadowWindow != nil {
+            shadow.presented(sequence, transactional: transactional)
+            watchShadow()
+        }
+        let mode = WindowPresentMode.select([], frameCallbackPaced: false,
+                                            vsync: boundLayer?.displaySyncEnabled ?? true)
+        if transactional || launchWindow?.inLiveResize == true {
+            pacer.noteTransactionalFrame()
+        } else if mode.tracksFifoDrain, launchWindow?.isVisible != false, let sequence, let target {
+            pacer.noteSubmitted(sequence, target: target, cpuWork: cpuWork)
+        }
     }
 
     func endFrame() {
@@ -429,38 +697,56 @@ public final class MacOSDisplayLinkDriver: NSObject {
     }
 
     public func start(in view: NSView) {
+        if awaitingInput {
+            wakeSignal.setRunning(true)
+            _ = displayLink?.resumeActive()
+            pacer.start()
+        }
         awaitingInput = false
         idleTarget = nil
+        idleFiredAt = nil
         cancelDeadline()
-        if let fallbackTimer, view.window != nil {
-            // An animated app can request its first frame before AppKit attaches its host view.
-            fallbackTimer.invalidate()
-            self.fallbackTimer = nil
-        }
-        guard !isRunning else { return }
-        pacer.start()
-        if let window = view.window {
-            let link = view.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
-            displayLink = link
-            configure(link: link, screen: window.screen)
-            let center = NotificationCenter.default
-            screenObserver = center.addObserver(forName: NSWindow.didChangeScreenNotification, object: window,
-                                                queue: .main) { [weak self, weak window] _ in
-                MainActor.assumeIsolated { self?.screenChanged(window) }
+        if let displayLink {
+            if !displayLink.matches(view) || wakeSignal.takeStale() {
+                rebuildDisplayLink(in: view)
+            } else {
+                syncPromotion(at: CACurrentMediaTime())
             }
-            powerObserver = center.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil,
-                                               queue: .main) { [weak self, weak window] _ in
-                MainActor.assumeIsolated { self?.screenChanged(window) }
-            }
-            link.add(to: .main, forMode: .common)
             return
         }
+        if attachment.failureStatus != nil && !DisplayLinkFailures.shared.retryDue(at: CACurrentMediaTime()) {
+            startFallbackTimer(in: view)
+            return
+        }
+        guard let window = view.window else {
+            // An animated app can request a frame before AppKit attaches its view.
+            pacer.start()
+            startFallbackTimer(in: view)
+            return
+        }
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        pacer.start()
+        if attachment.failureStatus != nil {
+            rebuildDisplayLink(in: view)
+        } else {
+            attachment = .attached
+            attachDisplayLink(in: view, window: window)
+        }
+    }
+
+    private func startFallbackTimer(in view: NSView) {
+        guard fallbackTimer == nil else { return }
         let interval = pacer.framePeriod
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self, weak view] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                if let view, view.window != nil, DisplayLinkFailures.shared.retryDue(at: CACurrentMediaTime()) {
+                    self.start(in: view)
+                    if self.displayLink != nil { return }
+                }
                 self.deadlineWoke?()
-                self.pacer.enqueueTick(target: CACurrentMediaTime() + interval)
+                self.pendingTickTarget = CACurrentMediaTime() + interval
                 self.onTick()
             }
         }
@@ -468,7 +754,93 @@ public final class MacOSDisplayLinkDriver: NSObject {
         fallbackTimer = timer
     }
 
+    private func attachDisplayLink(in view: NSView, window: NSWindow) {
+        do {
+            let link = try MacOSDisplaySource(view: view, window: window) { [weak self] sender, target, fired, period in
+                self?.handleDisplayLink(sender, target: target, firedAt: fired, period: period)
+            }
+            displayLink = link
+            if attachment == .rebuilding {
+                for effect in attachment.step(.rebuilt(restart: true)) {
+                    if effect == .restart { pacer.start() }
+                }
+            }
+            configure(link: link, screen: window.screen)
+            try link.start()
+            DisplayLinkFailures.shared.clear()
+            observeDisplay(window)
+        } catch {
+            for effect in attachment.step(.failed(status: error.status)) {
+                switch effect {
+                case .stopAndDetach: detachDisplaySource()
+                case .resetCore:
+                    pacer.startFailed()
+                    _ = pacer.takeUrgent()
+                    pacer.resetDisplayDrain()
+                case .recordFailure(let status):
+                    DisplayLinkFailures.shared.record(status, now: CACurrentMediaTime())
+                default: break
+                }
+            }
+            startFallbackTimer(in: view)
+        }
+    }
+
+    private func observeDisplay(_ window: NSWindow) {
+        let center = NotificationCenter.default
+        screenObserver = center.addObserver(forName: NSWindow.didChangeScreenNotification, object: window,
+                                            queue: .main) { [weak self, weak window] _ in
+            MainActor.assumeIsolated { self?.screenChanged(window) }
+        }
+        powerObserver = center.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil,
+                                           queue: .main) { [weak self, weak window] _ in
+            MainActor.assumeIsolated { self?.screenChanged(window) }
+        }
+        let signal = DisplayWakeSignal()
+        wakeSignal = signal
+        signal.setRunning(true)
+        displayObserver = DisplayWakeObserver(workspace: NSWorkspace.shared.notificationCenter, application: center,
+                                               signal: signal) { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, signal === self.wakeSignal, signal.takeStale(),
+                      let view = self.displayLink?.view else { return }
+                self.rebuildDisplayLink(in: view)
+            }
+        }
+    }
+
+    /// Waking a display can leave its Core Animation link silent even when
+    /// its screen number and the NSView identity both remain unchanged.
+    private func rebuildDisplayLink(in view: NSView) {
+        guard let window = view.window else {
+            stopDisplayLink()
+            start(in: view)
+            return
+        }
+        let active = pacer.isPaced && !awaitingInput
+        for effect in attachment.step(.rebuild(wasActive: active)) {
+            switch effect {
+            case .stopAndDetach: detachDisplaySource()
+            case .resetCore:
+                pacer.stop()
+                pacer.resetDisplayDrain()
+                presentationLog.clearPacing()
+            case .create(let restart):
+                if restart {
+                    attachDisplayLink(in: view, window: window)
+                } else {
+                    // Release an unclaimed coast opportunity while retaining
+                    // the independent one-shot wake deadline.
+                    stopDisplayLink()
+                }
+            default: break
+            }
+        }
+    }
+
     private func screenChanged(_ window: NSWindow?) {
+        pacer.resetDisplayDrain()
+        presentationLog.clearPacing()
         idleTarget = nil
         tickRetry?.cancel()
         tickRetry = nil
@@ -476,34 +848,26 @@ public final class MacOSDisplayLinkDriver: NSObject {
         if let displayLink { configure(link: displayLink, screen: window?.screen) }
     }
 
-    @discardableResult
-    private func updateRate(for screen: NSScreen?) -> Float {
+    private func updateRate(for screen: NSScreen?) {
         lastScreen = screen
-        let display = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        lowPowerCap = display.map { CGDisplayIsBuiltin($0.uint32Value) != 0 } == true &&
-            ProcessInfo.processInfo.isLowPowerModeEnabled
+        lowPowerCap = ProcessInfo.processInfo.isLowPowerModeEnabled
         let advertised = screen?.maximumFramesPerSecond ?? 0
-        let nativeRate = advertised > 0 ? Double(advertised) : 60.0
+        screenMaximum = advertised > 0 ? Double(advertised) : nil
+        let rate = screenMaximum ?? 60
+        let nativeRate = displayLink?.setScreen(screen, nominal: rate) ?? rate
         hwPeriodSeconds = 1.0 / max(1.0, nativeRate)
-        var cap = lowPowerCap ? min(60.0, nativeRate) : nativeRate
-        switch thermalState {
-        case .serious: cap = min(cap, 60.0)
-        case .critical: cap = min(cap, 30.0)
-        case .nominal, .fair: break
-        }
-        if !windowFocused, let uf = unfocusedCapHz, uf > 0 {
-            cap = min(cap, uf)
-        } else if let amb = ambientCapHz, amb > 0 {
-            cap = min(cap, amb)
-        }
-        let rate = Float(max(1.0, cap))
-        pacer.framePeriod = 1 / Double(rate)
-        return rate
+        pacer.setPeriod(hwPeriodSeconds)
+        pacer.setCapped(lowPowerCap)
+        pacer.setThermal(thermalState)
     }
 
-    private func configure(link: CADisplayLink, screen: NSScreen?) {
-        let rate = updateRate(for: screen)
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, rate), maximum: rate, preferred: rate)
+    private func configure(link: MacOSDisplaySource, screen: NSScreen?) {
+        updateRate(for: screen)
+        link.setDesiredRange(pacer.promotionRange(at: CACurrentMediaTime(), screenMaximum: screenMaximum))
+    }
+
+    private func syncPromotion(at now: Double) {
+        displayLink?.setDesiredRange(pacer.promotionRange(at: now, screenMaximum: screenMaximum))
     }
 
     private func cancelDeadline() {
@@ -512,6 +876,12 @@ public final class MacOSDisplayLinkDriver: NSObject {
     }
 
     public func stop() {
+        if boundLayer != nil {
+            slotWake.detach()
+            slotBinding = nil
+            boundLayer = nil
+        }
+        bindShadow(nil)
         cancelDeadline()
         stopDisplayLink()
     }
@@ -520,6 +890,18 @@ public final class MacOSDisplayLinkDriver: NSObject {
         awaitingInput = false
         idleTarget = nil
         idleFiredAt = nil
+        _ = attachment.step(.detach)
+        detachDisplaySource()
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        pacer.stop()
+        presentationLog.clearPacing()
+    }
+
+    private func detachDisplaySource() {
+        lastClaim = nil
+        wakeSignal.setRunning(false)
+        displayObserver = nil
         cancelPreparedFrame()
         tickRetry?.cancel()
         tickRetry = nil
@@ -529,18 +911,28 @@ public final class MacOSDisplayLinkDriver: NSObject {
         powerObserver = nil
         displayLink?.invalidate()
         displayLink = nil
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
-        pacer.stop()
+        pendingTickTarget = nil
     }
 
     /// Sleeps between discrete frames on a host clock measured in `timeScale` seconds per real second.
     func sleep(until deadline: Double?, now: Double, timeScale: Double, afterPacedFrame: Bool = false) {
         cancelDeadline()
-        if afterPacedFrame && displayLink != nil {
+        if afterPacedFrame, let displayLink {
             awaitingInput = true
             idleTarget = nil
             idleFiredAt = nil
+            lastClaim = nil
+            if displayLink.isCA {
+                if pacer.coastImmediate().contains(.stopLink) {
+                    displayLink.pauseCA()
+                    wakeSignal.setRunning(false)
+                }
+            } else {
+                for effect in pacer.coast() {
+                    if case .armCoast(let ticks) = effect { displayLink.armCoast(ticks) }
+                }
+            }
+            syncPromotion(at: CACurrentMediaTime())
         } else {
             stopDisplayLink()
         }
@@ -572,23 +964,40 @@ public final class MacOSDisplayLinkDriver: NSObject {
         return true
     }
 
-    @objc private func handleDisplayLink(_ sender: CADisplayLink) {
+    private func handleDisplayLink(_ sender: MacOSDisplaySource, target: Double, firedAt: Double, period: Double) {
         guard sender === displayLink else { return }
+        if awaitingInput && sender.coastExpired {
+            _ = pacer.stopIfExpired(callbackExpired: true)
+            stopDisplayLink()
+            return
+        }
+        if wakeSignal.takeStale(), let view = sender.view {
+            rebuildDisplayLink(in: view)
+            return
+        }
         let nowForEnv = CACurrentMediaTime()
         pollThermalAndLowPower(now: nowForEnv)
         if DisplayQueueRegistry.shared.hasWatches() {
             DisplayQueueRegistry.shared.dispatchPending()
         }
-        let period = sender.targetTimestamp - sender.timestamp
         if period.isFinite && period > 0 {
             hwPeriodSeconds = period
-            pacer.framePeriod = lowPowerCap ? max(period, 1.0 / 60) : period
+            pacer.setPeriod(period)
         }
+        syncPromotion(at: nowForEnv)
         tickRetry?.cancel()
         tickRetry = nil
-        let target = sender.targetTimestamp
-        if handleIdleTick(target: target, firedAt: nowForEnv) { return }
+        if handleIdleTick(target: target, firedAt: firedAt) { return }
         let now = CACurrentMediaTime()
+        guard DisplayLinkConstants.tickIsFreshForScroll(
+            tickAge: DisplayLinkClock.mediaTickAge(mediaNow: now, mediaFired: firedAt),
+            targetLead: target - now,
+            hwPeriod: hwPeriodSeconds, wasCoasting: false, preciseScroll: pacer.isPreciseScrolling(at: now)
+        ) else {
+            lastSkip = .stale
+            LiveFrameLog.current?.pacingSkip(.stale)
+            return
+        }
         if !DisplayLinkPacer.permits(lastPresent: pacer.lastPresent, lastTarget: pacer.lastTarget,
                                      target: target, now: now, period: pacer.framePeriod),
            let retryAt = Self.retryTime(for: target, lastPresent: pacer.lastPresent, lastTarget: pacer.lastTarget,
@@ -596,7 +1005,7 @@ public final class MacOSDisplayLinkDriver: NSObject {
             if preparation.canStart(at: now, submissionAfter: retryAt) {
                 earlyTickDeadline = retryAt
                 defer { earlyTickDeadline = nil }
-                pacer.enqueueTick(target: target)
+                pendingTickTarget = target
                 onTick()
                 return
             }
@@ -605,14 +1014,14 @@ public final class MacOSDisplayLinkDriver: NSObject {
             let retry = DispatchWorkItem { [weak self, weak sender] in
                 guard let self, let sender, self.displayLink === sender else { return }
                 self.tickRetry = nil
-                self.pacer.enqueueTick(target: target)
+                self.pendingTickTarget = target
                 self.onTick()
             }
             tickRetry = retry
             DispatchQueue.main.asyncAfter(deadline: .now() + (retryAt - now), execute: retry)
             return
         }
-        pacer.enqueueTick(target: target)
+        pendingTickTarget = target
         onTick()
     }
 
@@ -710,20 +1119,27 @@ public enum MacOSHostViewHelper {
         in view: NSView
     ) {
         let isImage: Bool
-        if case .image = next {
-            isImage = true
+        let effective: Cursor
+        if case .image(let image) = next {
+            isImage = MacOSCursorCache.shared.customCursor(for: image) != nil
+            effective = isImage ? next : .default
         } else {
             isImage = false
+            effective = next
         }
-        if next != previous || isImage {
-            if isImage, let win = view.window {
-                win.disableCursorRects()
-            } else if case .image = previous, let win = view.window {
-                win.enableCursorRects()
-                win.invalidateCursorRects(for: view)
+        if effective != previous || isImage {
+            // NSWindow's disable/enable calls must balance even if a
+            // custom cursor is reasserted on every pointer movement.
+            if case .image = previous {
+                if !isImage, let win = view.window {
+                    win.enableCursorRects()
+                    win.invalidateCursorRects(for: view)
+                }
+            } else if isImage {
+                view.window?.disableCursorRects()
             }
-            MacOSCursorCache.shared.apply(next)
-            previous = next
+            MacOSCursorCache.shared.apply(effective)
+            previous = effective
         }
     }
 
@@ -769,14 +1185,27 @@ public enum MacOSHostViewHelper {
 public final class MacOSToolTipOwner: NSObject, NSViewToolTipOwner {
     @MainActor
     private struct Region {
-        let rect: [Float]
-        let text: String
+        let item: MacHelpRegions.Item
         let tag: NSView.ToolTipTag
         let token: Int
     }
 
     @MainActor
-    private var regions: [Region] = []
+    private final class Registry {
+        weak var view: NSView?
+        var regions: [Region] = []
+
+        func clear() {
+            if let view { for region in regions { view.removeToolTip(region.tag) } }
+            regions.removeAll(keepingCapacity: true)
+            view = nil
+        }
+
+        isolated deinit { clear() }
+    }
+
+    @MainActor
+    private let registry = Registry()
     @MainActor
     private var nextToken: Int = 1
 
@@ -796,57 +1225,49 @@ public final class MacOSToolTipOwner: NSObject, NSViewToolTipOwner {
         have: [([Float], String)],
         want: [([Float], String)]
     ) -> (stays: [Bool], covered: [Bool]) {
-        var covered = [Bool](repeating: false, count: want.count)
-        let stays: [Bool] = have.map { h in
-            if let k = want.indices.first(where: { !covered[$0] && want[$0].0 == h.0 && want[$0].1 == h.1 }) {
-                covered[k] = true
-                return true
-            }
-            return false
+        func item(_ region: ([Float], String)) -> MacHelpRegions.Item {
+            let r = region.0
+            guard r.count == 4 else { return .init(rect: .init(repeating: .nan), text: region.1) }
+            return .init(rect: SIMD4(r[0], r[1], r[2], r[3]), text: region.1)
         }
-        return (stays, covered)
+        let matches = MacHelpRegions.match(have: have.map(item), want: want.map(item))
+        var covered = [Bool](repeating: false, count: want.count)
+        for case let index? in matches { covered[index] = true }
+        return (matches.map { $0 != nil }, covered)
     }
 
     @MainActor
     public func sync(regions newRegions: [(MotionRect, String)], on view: NSView, scale: Float? = nil) {
-        let effectiveScale = max(
-            1.0,
-            scale ?? Float(view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-        )
-        let want: [([Float], String)] = newRegions.compactMap { rect, text in
-            let snapped = Self.snap([rect.x, rect.y, rect.x + rect.width, rect.y + rect.height], scale: effectiveScale)
-            guard snapped[2] > snapped[0], snapped[3] > snapped[1] else { return nil }
-            return (snapped, text)
+        let effectiveScale = max(1.0, scale ?? Float(view.window.map { MacOSWindowOrigin.backingScale(of: $0) }
+            ?? NSScreen.main?.backingScaleFactor ?? 2.0))
+        if registry.view !== view {
+            registry.clear()
+            registry.view = view
         }
-        let have: [([Float], String)] = regions.map { ($0.rect, $0.text) }
-        let (stays, covered) = Self.diff(have: have, want: want)
-        if stays.allSatisfy({ $0 }) && covered.allSatisfy({ $0 }) {
+        let old = registry.regions
+        if MacHelpRegions.matchesInOrder(count: old.count, current: { old[$0].item },
+                                         raw: newRegions, scale: effectiveScale) {
             return
         }
-
-        var kept: [Region] = []
-        for (idx, region) in regions.enumerated() {
-            if stays[idx] {
-                kept.append(region)
-            } else {
-                view.removeToolTip(region.tag)
-            }
+        let want = newRegions.compactMap { rect, text in
+            MacHelpRegions.snapped(rect, text: text, zoom: 1, scale: effectiveScale)
         }
-        regions = kept
-
-        for (idx, item) in want.enumerated() where !covered[idx] {
-            let r = item.0
-            let nsRect = NSRect(
-                x: CGFloat(r[0]),
-                y: CGFloat(r[1]),
-                width: CGFloat(r[2] - r[0]),
-                height: CGFloat(r[3] - r[1])
-            )
+        let matches = MacHelpRegions.match(have: old.map(\.item), want: want)
+        var ordered = [Region?](repeating: nil, count: want.count)
+        for (region, index) in zip(old, matches) {
+            if let index { ordered[index] = region }
+            else { view.removeToolTip(region.tag) }
+        }
+        for i in want.indices where ordered[i] == nil {
+            let r = want[i].rect
+            let rect = NSRect(x: CGFloat(r.x), y: CGFloat(r.y),
+                              width: CGFloat(r.z - r.x), height: CGFloat(r.w - r.y))
             let token = nextToken
             nextToken &+= 1
-            let tag = view.addToolTip(nsRect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: token))
-            regions.append(Region(rect: r, text: item.1, tag: tag, token: token))
+            let tag = view.addToolTip(rect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: token))
+            ordered[i] = Region(item: want[i], tag: tag, token: token)
         }
+        registry.regions = ordered.compactMap { $0 }
     }
 
     @objc public func view(
@@ -858,7 +1279,7 @@ public final class MacOSToolTipOwner: NSObject, NSViewToolTipOwner {
         guard Thread.isMainThread, let raw = data else { return "" }
         let token = Int(bitPattern: raw)
         return MainActor.assumeIsolated {
-            regions.first { $0.token == token }?.text ?? ""
+            registry.regions.first { $0.token == token }?.item.text ?? ""
         }
     }
 }
@@ -866,7 +1287,40 @@ public final class MacOSToolTipOwner: NSObject, NSViewToolTipOwner {
 /// Drives AppKit outer-frame spring resize & centering from `WindowFrameRequest` (`window/stepping.rs`).
 @MainActor
 public final class MacOSWindowFrameDriver {
+    var aspectRatio: MacOSAspectRatio?
     private var frameMove: WindowFrameMove?
+    private var activeAnchor: ResizeAnchor = .topLeft
+    weak var receiver: (any WindowFrameRuntime)?
+    private(set) var limits: WindowSizeLimits?
+
+    private static func topDown(_ frame: NSRect) -> [Float] {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? frame.maxY
+        return [Float(frame.minX), Float(primaryHeight - frame.maxY), Float(frame.width), Float(frame.height)]
+    }
+
+    private func emit(_ outer: [Float], window: NSWindow, superseded: Bool) {
+        guard let receiver, receiver.wantsFrameLandings else { return }
+        let rect = window.contentRect(forFrameRect: Self.cocoaFrame(fromTopDown: outer, on: window))
+        receiver.queueLanding(FrameLanded(frame: Self.topDown(rect), superseded: superseded))
+    }
+
+    func syncOptions(window: NSWindow, from runtime: AnyObject, anchor: (ResizeAnchor) -> Void) {
+        guard let receiver = runtime as? any WindowFrameRuntime else { return }
+        self.receiver = receiver
+        if let requested = receiver.takeResizeAnchor() { anchor(requested) }
+        if let requested = receiver.takeWindowSizeLimits() {
+            setLimits(WindowSizeLimits(min: requested.min, max: requested.max), window: window)
+        }
+        if let ratio = receiver.takeWindowAspectRatio() {
+            if let aspectRatio { aspectRatio.set(ratio) }
+            else { MacOSAspectRatio.apply(ratio, to: window) }
+        }
+    }
+
+    func setLimits(_ limits: WindowSizeLimits, window: NSWindow) {
+        self.limits = limits
+        RuneMacWindowConfig.applySizeLimits(limits, to: window)
+    }
 
     public init() {}
 
@@ -878,9 +1332,18 @@ public final class MacOSWindowFrameDriver {
         WindowFrameMove.takeJump(&frameMove, viewport: (viewport.x, viewport.y))
     }
 
+    /// An outer-frame or zoom request takes precedence over both a spring
+    /// and a pending resize event from the previous programmatic jump.
+    func supersedeFrameMove(window: NSWindow) {
+        userStartedResizing(window: window)
+        frameMove = nil
+    }
+
     /// AppKit's live resize takes over at the window's current size.
-    func userStartedResizing() {
-        _ = WindowFrameMove.takeMoving(&frameMove)
+    func userStartedResizing(window: NSWindow? = nil) {
+        if let animation = WindowFrameMove.takeMoving(&frameMove), animation.notify, let window {
+            emit(Self.currentTopDownFrame(of: window), window: window, superseded: true)
+        }
     }
 
     public static func currentTopDownFrame(of window: NSWindow) -> [Float] {
@@ -945,10 +1408,20 @@ public final class MacOSWindowFrameDriver {
         } else {
             base = current
         }
-        let visible = Self.visibleTopDownFrame(for: window)
-        let target = WindowFrame.snapAnchored(
-            WindowFrame.target(
+        activeAnchor = anchor
+        var visible = Self.visibleTopDownFrame(for: window)
+        var outerOrigin: (Float, Float)?
+        if let (x, y) = req.origin, !req.center {
+            let oldContent = Self.topDown(window.contentRect(forFrameRect: Self.cocoaFrame(fromTopDown: base, on: window)))
+            let content = [x, y, clampedContent?.0 ?? oldContent[2], clampedContent?.1 ?? oldContent[3]]
+            let rect = Self.topDown(window.frameRect(forContentRect: Self.cocoaFrame(fromTopDown: content, on: window)))
+            outerOrigin = (rect[0], rect[1])
+            let screens = NSScreen.screens.map { (Self.topDown($0.frame), Self.topDown($0.visibleFrame)) }
+            visible = WindowFrame.pickVisibleArea(rect: rect, screens: screens) ?? visible
+        }
+        let raw = WindowFrame.target(
                 current: base,
+                origin: outerOrigin,
                 outer: outer,
                 minOuter: minOuter,
                 center: req.center,
@@ -963,13 +1436,17 @@ public final class MacOSWindowFrameDriver {
                     }
                     return WindowAspectConstraint(ratio: ratio, chrome: chrome)
                 }
-            ),
-            scale: scale,
-            anchor: anchor
-        )
+            )
+        let target = outerOrigin == nil
+            ? WindowFrame.snapAnchored(raw, scale: scale, anchor: anchor)
+            : WindowFrame.snapEdges(raw, scale: scale)
+        if case .moving(let previous, _, _) = frameMove, previous.notify {
+            let sampled = previous.snapRect(previous.sample(at: now).position, scale: scale, anchor: anchor)
+            emit(sampled, window: window, superseded: true)
+        }
         // Centering alone carries on with a resize already moving (`stepping.rs:172-176`).
         let activeSpring: Spring?
-        if req.size == nil, case .moving(let runningAnim, _, _) = frameMove {
+        if req.size == nil, req.origin == nil, case .moving(let runningAnim, _, _) = frameMove {
             activeSpring = runningAnim.spring
         } else {
             activeSpring = nil
@@ -983,7 +1460,7 @@ public final class MacOSWindowFrameDriver {
                 now: now,
                 from: current,
                 to: target
-            )
+            ).withMeta(notify: req.notifies, explicitOrigin: outerOrigin != nil)
             frameMove = .moving(anim, origin: (current[0], current[1]))
         } else {
             let nsRect = Self.cocoaFrame(fromTopDown: target, on: window)
@@ -991,6 +1468,7 @@ public final class MacOSWindowFrameDriver {
             frameMove = req.size != nil ? .jumped((Float(contentSz.width), Float(contentSz.height))) : nil
             window.setFrame(nsRect, display: true)
             stepViewport(Vec2(Float(max(1, contentSz.width)), Float(max(1, contentSz.height))), scale)
+            if req.notifies { emit(target, window: window, superseded: false) }
         }
     }
 
@@ -1012,13 +1490,14 @@ public final class MacOSWindowFrameDriver {
             anim.shift(dx: dx, dy: dy)
         }
         let (pos, _) = anim.sample(at: now)
-        let snapped = WindowFrame.snap(pos, scale: scale)
+        let snapped = anim.snapRect(pos, scale: scale, anchor: activeAnchor)
         let nsRect = Self.cocoaFrame(fromTopDown: snapped, on: window)
         let contentSz = window.contentRect(forFrameRect: nsRect).size
         window.setFrame(nsRect, display: true)
         stepViewport(Vec2(Float(max(1, contentSz.width)), Float(max(1, contentSz.height))), scale)
         if anim.isDone(at: now) {
             frameMove = nil
+            if anim.notify { emit(snapped, window: window, superseded: false) }
             return false
         }
         frameMove = .moving(anim, origin: (snapped[0], snapped[1]))
@@ -1030,29 +1509,24 @@ public final class MacOSWindowFrameDriver {
         guard let anim = WindowFrameMove.takeMoving(&frameMove) else { return }
         let nsRect = Self.cocoaFrame(fromTopDown: anim.to, on: window)
         window.setFrame(nsRect, display: true)
+        if anim.notify { emit(anim.to, window: window, superseded: false) }
     }
 }
 
 /// A new window can fill two drawable slots before WindowServer shows it.
 @MainActor
 struct MacOSLaunchDrawables {
-    private var steadyCount: Int?
-    private var firstVisibleSubmit: CFTimeInterval?
+    private var state = LaunchDrawables.steady
 
     mutating func cap(_ layer: CAMetalLayer) {
-        if layer.maximumDrawableCount > 2 {
-            steadyCount = layer.maximumDrawableCount
-            layer.maximumDrawableCount = 2
-        }
+        var latency = layer.maximumDrawableCount - 1
+        state = LaunchDrawables.cap(&latency)
+        if state.isCapped { layer.maximumDrawableCount = latency + 1 }
     }
 
     mutating func submitted(to layer: CAMetalLayer, visible: Bool, idle: Bool, at now: CFTimeInterval) {
-        guard visible, let steadyCount else { return }
-        let first = firstVisibleSubmit ?? now
-        firstVisibleSubmit = first
-        guard idle || now - first >= 1 else { return }
-        layer.maximumDrawableCount = steadyCount
-        self.steadyCount = nil
+        guard visible, let latency = state.settle(idle: idle, now: now) else { return }
+        layer.maximumDrawableCount = latency + 1
     }
 }
 
@@ -1111,23 +1585,30 @@ public enum MacOSMetalLayerSurface {
         pinContents(layer, colorSpace: .srgb, wideColor: false, anchor: .topLeft)
     }
 
+    /// Match the layer's physical format and transfer to the submitted frame.
+    @MainActor
+    @discardableResult
+    static func applyWideColorLayer(_ layer: CAMetalLayer, srgbBlend: Bool, depth: WideColorDepth = .float16) -> Bool {
+        MetalWindowColor(layer, wide: true, srgbBlend: srgbBlend, depth: depth).apply(to: layer)
+    }
+
     @MainActor
     public static func pinContents(
         _ layer: CAMetalLayer,
         colorSpace: MacColorSpace = .srgb,
         wideColor: Bool = false,
+        wideColorBlend: WideColorBlend = .linear,
+        wideColorDepth: WideColorDepth = .float16,
         anchor: ResizeAnchor = .topLeft
     ) {
         disableImplicitAnimations(on: layer)
-        let flipped = layer.superlayer?.isGeometryFlipped ?? false
+        let flipped = layer.contentsAreFlipped()
         layer.contentsGravity = contentsGravity(for: anchor, geometryFlipped: flipped)
         if wideColor {
-            layer.wantsExtendedDynamicRangeContent = true
-            layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
-                ?? CGColorSpace(name: CGColorSpace.displayP3)
-            layer.pixelFormat = .rgba16Float
+            applyWideColorLayer(layer, srgbBlend: wideColorBlend == .srgb, depth: wideColorDepth)
         } else {
             layer.wantsExtendedDynamicRangeContent = false
+            MetalSurfaceHDR.setEdrMetadata(nil, on: layer)
             switch colorSpace {
             case .srgb:
                 if let srgb = CGColorSpace(name: CGColorSpace.sRGB) {
@@ -1148,7 +1629,7 @@ public enum MacOSMetalLayerSurface {
         frameLatency: UInt8
     ) {
         layer.displaySyncEnabled = vsync
-        let count = Int(min(max(frameLatency, 1), 2)) + 1
+        let count = Int(WindowPresentMode.frameLatency(requested: UInt32(frameLatency), macOS: true, fallback: 2)) + 1
         if layer.maximumDrawableCount != count {
             layer.maximumDrawableCount = count
         }
@@ -1190,17 +1671,20 @@ public final class MacOSAspectRatio {
 
     public init(window: NSWindow) {
         self.window = window
+    }
+
+    private func observeResize(_ window: NSWindow) {
         let center = NotificationCenter.default
-        tokens.append(center.addObserver(
-            forName: NSWindow.didEndLiveResizeNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let win = self.window else { return }
-                Self.apply(self.desiredRatio, to: win)
-            }
-        })
+        // A delegate can reset the mutually exclusive resize increments
+        // before or after a drag. Reapply the latest Tx or handle request.
+        for name in [NSWindow.willStartLiveResizeNotification, NSWindow.didEndLiveResizeNotification] {
+            tokens.append(center.addObserver(forName: name, object: window, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let ratio = self.desiredRatio, let win = self.window else { return }
+                    Self.apply(ratio, to: win)
+                }
+            })
+        }
     }
 
     deinit {
@@ -1214,6 +1698,7 @@ public final class MacOSAspectRatio {
         let sanitized = sanitizeAspectRatio(ratio)
         desiredRatio = sanitized
         guard let window else { return }
+        if sanitized != nil && tokens.isEmpty { observeResize(window) }
         Self.apply(sanitized, to: window)
     }
 
@@ -1258,6 +1743,24 @@ public enum MacOSDocumentBridge {
 /// Applies app-wide and per-window `ColorScheme` appearance on macOS (`platform/macos/appearance.rs`, `#2200`).
 @MainActor
 public enum MacOSAppearanceBridge {
+    private static let cache = MacSystemDarkCache()
+
+    /// A forced NSApplication or NSWindow appearance is independent of the
+    /// system preference reported by Cx. Seed the cache before overriding it.
+    public static func systemDark(_ app: NSApplication = .shared) -> Bool {
+        let live = app.appearance == nil
+            ? app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]).map { $0 == .darkAqua }
+            : nil
+        let defaults = UserDefaults.standard
+        let dark = resolveMacOSSystemDark(
+            liveAppDark: live,
+            defaultsStyle: defaults.string(forKey: "AppleInterfaceStyle"),
+            switchesAutomatically: defaults.bool(forKey: "AppleInterfaceStyleSwitchesAutomatically"),
+            cachedDark: cache.get()
+        )
+        return cache.refresh(dark).value
+    }
+
     public static func appearance(for scheme: ColorScheme) -> NSAppearance? {
         switch scheme {
         case .system: return nil
@@ -1267,6 +1770,7 @@ public enum MacOSAppearanceBridge {
     }
 
     public static func applyApp(_ scheme: ColorScheme, to app: NSApplication = .shared) {
+        _ = systemDark(app)
         app.appearance = appearance(for: scheme)
         let isDark = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         AppIconRegistry.applyMacOSChoice(darkOverride: isDark)

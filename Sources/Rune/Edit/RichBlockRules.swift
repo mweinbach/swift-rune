@@ -19,12 +19,12 @@ extension TextEdit {
         let pos = sel.lowerBound
         let lineIdx = lineIndexOfUTF8(pos)
         let lineRange = lineRangeUTF8(of: lineIdx)
-        let curBlk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
-        let isLast = lineIdx + 1 >= blocks.count
+        let curBlk = lineIdx < blockStorage.count ? blockStorage[lineIdx] : .paragraph
+        let isLast = lineIdx + 1 >= blockStorage.count
 
         typingStyle = .inherited
         if lineRange.isEmpty && curBlk != .rule {
-            if lineIdx < blocks.count { blocks[lineIdx] = .rule }
+            if lineIdx < blockStorage.count { blockStorage[lineIdx] = .rule }
             if isLast {
                 ruleReplace(pos..<pos, "\n", newLineBlock: .paragraph)
             } else {
@@ -35,10 +35,10 @@ extension TextEdit {
             ruleReplace(pos..<pos, "\n", newLineBlock: .paragraph)
         } else if pos == lineRange.lowerBound {
             ruleReplace(pos..<pos, "\n", newLineBlock: curBlk)
-            if lineIdx < blocks.count { blocks[lineIdx] = .rule }
+            if lineIdx < blockStorage.count { blockStorage[lineIdx] = .rule }
         } else {
             ruleReplace(pos..<pos, "\n\n", newLineBlock: .paragraph)
-            if lineIdx + 1 < blocks.count { blocks[lineIdx + 1] = .rule }
+            if lineIdx + 1 < blockStorage.count { blockStorage[lineIdx + 1] = .rule }
         }
         syncRichInvariants()
         recordUndoChange(before: before, kind: .other)
@@ -53,18 +53,18 @@ extension TextEdit {
     /// Whether byte `i` falls on a `Block.rule` line (`TextEdit::on_rule`).
     internal func onRule(_ i: Int) -> Bool {
         let line = lineIndexOfUTF8(i)
-        return line < blocks.count && blocks[line] == .rule
+        return line < blockStorage.count && blockStorage[line] == .rule
     }
 
     /// Moves `i` off any `Block.rule` line in direction `forward`, falling back to the opposite
     /// side if no non-rule line exists ahead (or returning `i` if every line is a rule)
     /// (`TextEdit::out_of_rule`).
     internal func outOfRule(_ i: Int, forward: Bool) -> Int {
-        guard blocks.contains(.rule) else { return i }
+        guard blockStorage.hasOverride(where: { $0 == .rule }) else { return i }
         let line = lineIndexOfUTF8(i)
-        guard line < blocks.count, blocks[line] == .rule else { return i }
-        let after = ((line + 1)..<blocks.count).first { blocks[$0] != .rule }.map { lineRangeUTF8(of: $0).lowerBound }
-        let before = (0..<line).reversed().first { blocks[$0] != .rule }.map { lineRangeUTF8(of: $0).upperBound }
+        guard line < blockStorage.count, blockStorage[line] == .rule else { return i }
+        let after = blockStorage.nextLine(from: line + 1, skipping: .rule).map { lineRangeUTF8(of: $0).lowerBound }
+        let before = blockStorage.previousLine(before: line, skipping: .rule).map { lineRangeUTF8(of: $0).upperBound }
         return forward ? (after ?? before ?? i) : (before ?? after ?? i)
     }
 
@@ -72,14 +72,14 @@ extension TextEdit {
     /// `forward`, while still letting the selection reach leading or trailing rules
     /// (`TextEdit::extend_out_of_rule`).
     internal func extendOutOfRule(_ i: Int, forward: Bool) -> Int {
-        guard blocks.contains(.rule) else { return i }
+        guard blockStorage.hasOverride(where: { $0 == .rule }) else { return i }
         let line = lineIndexOfUTF8(i)
-        guard line < blocks.count, blocks[line] == .rule else { return i }
+        guard line < blockStorage.count, blockStorage[line] == .rule else { return i }
         if forward {
-            return ((line + 1)..<blocks.count).first { blocks[$0] != .rule }
+            return blockStorage.nextLine(from: line + 1, skipping: .rule)
                 .map { lineRangeUTF8(of: $0).lowerBound } ?? text.utf8.count
         }
-        return (0..<line).reversed().first { blocks[$0] != .rule }
+        return blockStorage.previousLine(before: line, skipping: .rule)
             .map { lineRangeUTF8(of: $0).upperBound } ?? 0
     }
 
@@ -95,7 +95,7 @@ extension TextEdit {
     /// After a caret move from `prevFocus`, steps the focus over a rule the way it was going
     /// (the rule half of `TextEdit::set`).
     internal mutating func stepOffRules(from prevFocus: Int, extend: Bool) {
-        guard blocks.contains(.rule) else { return }
+        guard blockStorage.hasOverride(where: { $0 == .rule }) else { return }
         let forward = cursor > prevFocus
         let to = extend ? extendOutOfRule(cursor, forward: forward) : outOfRule(cursor, forward: forward)
         guard to != cursor else { return }
@@ -105,15 +105,15 @@ extension TextEdit {
     /// The collapsed caret sits at the end of the last editable line before trailing rules (or at
     /// the end of the text), which it can't move past by itself (`at_end_of_trailing_block`).
     internal func atTrailingRuleStop() -> Bool {
-        guard blocks.last == .rule, anchor == cursor else { return false }
+        guard blockStorage.last == .rule, anchor == cursor else { return false }
         let n = text.utf8.count
-        let stop = blocks.lastIndex { $0 != .rule }.map { lineRangeUTF8(of: $0).upperBound } ?? n
+        let stop = blockStorage.previousLine(before: blockStorage.count, skipping: .rule).map { lineRangeUTF8(of: $0).upperBound } ?? n
         return cursor == stop || cursor == n
     }
 
     /// Backspace at the start of a `Block.rule` line (only reachable when the caret can't leave it).
     internal mutating func backspaceOnRule() {
-        if blocks.count <= 1 {
+        if blockStorage.count <= 1 {
             setBlock(.paragraph)
             return
         }
@@ -134,7 +134,7 @@ extension TextEdit {
 
     /// Whether every selected paragraph is a `Block.heading` (`TextEdit::selection_all_headings`).
     internal func selectionAllHeadings() -> Bool {
-        selectedLineRange().allSatisfy { ($0 < blocks.count ? blocks[$0] : .paragraph).isHeading }
+        blockStorage.all(in: selectedLineRange()) { $0.isHeading }
     }
 
     /// Limits which `Block` kinds may be applied, from a list of kinds (`TextEdit::allow_blocks`):

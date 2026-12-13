@@ -140,6 +140,16 @@ int main(int argc, char** argv) {
         if (!std::strcmp(command, "overwrite")) {
             write(true);
             std::puts("overwritten");
+        } else if (!std::strcmp(command, "reset")) {
+            write(false);
+            std::puts("reset");
+        } else if (!std::strncmp(command, "signal ", 7)) {
+            const UINT64 value = std::strtoull(command + 7, nullptr, 10);
+            ComPtr<ID3D11DeviceContext4> queue;
+            check(context.As(&queue), "query producer queue");
+            check(queue->Signal(fence.Get(), value), "signal producer fence");
+            queue->Flush();
+            std::puts("signaled");
         } else if (!std::strcmp(command, "value")) {
             std::printf("%llu\n", fence12 ? fence12->GetCompletedValue() : fence->GetCompletedValue());
         } else if (!std::strncmp(command, "wait ", 5)) {

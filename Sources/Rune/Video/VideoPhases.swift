@@ -29,16 +29,73 @@ public enum VideoPhases {
     }
 
     public struct Settle: Sendable, Equatable {
+        // Every normal deadline is exactly two seconds after its start.
+        // Pack that case inline and keep the public independent timestamp
+        // setters by boxing only explicitly supplied, nonstandard deadlines.
+        private enum Timing: Sendable, Equatable {
+            case idle(Double)
+            case waiting(Double)
+            indirect case custom(Double, Double)
+
+            var since: Double {
+                switch self {
+                case .idle(let start), .waiting(let start), .custom(let start, _): return start
+                }
+            }
+
+            var deadline: Double? {
+                switch self {
+                case .idle: return nil
+                case .waiting(let start): return start + seekPatienceSeconds
+                case .custom(_, let end): return end
+                }
+            }
+
+            init(_ start: Double, _ end: Double?) {
+                guard let end else { self = .idle(start); return }
+                self = end == start + seekPatienceSeconds ? .waiting(start) : .custom(start, end)
+            }
+        }
+
         public var time: Double = 0.0
-        public var pending: Bool = false
-        public var holding: Bool = false
-        public var snapping: Bool = false
-        public var snapAttempt: AttemptToken? = nil
-        public var snapFrames: Int32 = 0
         public var generation: UInt64 = 0
-        public var deadline: Double? = nil
-        public var exact: Bool = false
-        public var since: Double = 0.0
+        private var attempt: AttemptToken = AttemptToken()
+        private var timing: Timing = .idle(0)
+        private var hasAttempt: Bool = false
+        private var flags: UInt8 = 0
+        public var snapFrames: Int32 = 0
+
+        public var pending: Bool {
+            get { flags & 1 != 0 }
+            set { flags = newValue ? flags | 1 : flags & ~1 }
+        }
+        public var holding: Bool {
+            get { flags & 2 != 0 }
+            set { flags = newValue ? flags | 2 : flags & ~2 }
+        }
+        public var snapping: Bool {
+            get { flags & 4 != 0 }
+            set { flags = newValue ? flags | 4 : flags & ~4 }
+        }
+        public var exact: Bool {
+            get { flags & 8 != 0 }
+            set { flags = newValue ? flags | 8 : flags & ~8 }
+        }
+        public var snapAttempt: AttemptToken? {
+            get { hasAttempt ? attempt : nil }
+            set {
+                attempt = newValue ?? AttemptToken()
+                hasAttempt = newValue != nil
+            }
+        }
+        public var deadline: Double? {
+            get { timing.deadline }
+            set { timing = Timing(since, newValue) }
+        }
+        public var since: Double {
+            get { timing.since }
+            set { timing = Timing(newValue, deadline) }
+        }
 
         public init() {}
 
@@ -56,8 +113,7 @@ public enum VideoPhases {
             self.snapAttempt = nil
             self.snapFrames = 0
             self.generation &+= 1
-            self.since = now
-            self.deadline = now + seekPatienceSeconds
+            timing = .waiting(now)
             self.exact = exact
         }
 
@@ -75,8 +131,7 @@ public enum VideoPhases {
             } else {
                 self.pending = true
                 self.holding = false
-                self.since = now
-                self.deadline = now + seekPatienceSeconds
+                timing = .waiting(now)
                 self.exact = false
             }
         }
@@ -90,8 +145,7 @@ public enum VideoPhases {
             self.snapAttempt = attempt
             self.snapFrames = frames
             self.generation &+= 1
-            self.since = now
-            self.deadline = now + seekPatienceSeconds
+            timing = .waiting(now)
             self.exact = true
         }
 
@@ -569,6 +623,12 @@ public enum VideoPhases {
             return false
         }
 
+        /// Item time of the frame that reached the surface, including zero.
+        public var shown: Double? {
+            if case .ready(_, _, _, _, _, let shown) = self { return shown }
+            return nil
+        }
+
         public var isRunning: Bool {
             if case .ready(_, _, _, let rate, _, _) = self { return rate > 0.0 }
             return false
@@ -786,16 +846,25 @@ public enum VideoPhases {
             lhs.looping == rhs.looping &&
             lhs.muted == rhs.muted &&
             lhs.volume == rhs.volume &&
+            lhs.outputDevice == rhs.outputDevice &&
+            lhs.outputGeneration == rhs.outputGeneration &&
+            lhs.appliedOutputGeneration == rhs.appliedOutputGeneration &&
             lhs.seek == rhs.seek &&
+            lhs.seekExact == rhs.seekExact &&
+            lhs.pendingStep == rhs.pendingStep &&
             lhs.time == rhs.time &&
+            lhs.presented == rhs.presented &&
             lhs.duration == rhs.duration &&
             lhs.size?.0 == rhs.size?.0 &&
             lhs.size?.1 == rhs.size?.1 &&
             lhs.meta == rhs.meta &&
             lhs.run == rhs.run &&
             lhs.stage == rhs.stage &&
+            lhs.cursor == rhs.cursor &&
             lhs.posters == rhs.posters &&
+            lhs.snaps == rhs.snaps &&
             lhs.posterAt == rhs.posterAt &&
+            lhs.posterSeeking == rhs.posterSeeking &&
             lhs.generation == rhs.generation &&
             lhs.frameId == rhs.frameId &&
             lhs.shown == rhs.shown
@@ -1050,12 +1119,7 @@ public enum VideoPhases {
             }
 
         case .parked:
-            let shown: Bool
-            if case .ready(_, _, _, _, _, let s) = c.stage {
-                shown = (s != nil)
-            } else {
-                shown = false
-            }
+            let shown = c.stage.shown != nil
             if c.stage.hasPlayer {
                 c.stage = (c.kind == .video && !shown) ? .unasked : .bare
             }

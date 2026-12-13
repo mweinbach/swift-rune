@@ -1,5 +1,11 @@
 import Foundation
 
+extension LaunchMarks {
+    internal static func overlayPresented(prewarm: Bool) {
+        if !prewarm { framePresented() }
+    }
+}
+
 // MARK: - Overlay Quiet / Rest Machine (`overlay/frame.rs`)
 
 /// Tracks what a shown overlay's last frame drew while it rests, and whether only a due timer
@@ -90,14 +96,37 @@ public enum OverlayQuietEffect: Equatable, Sendable {
 
 // MARK: - Overlay Frame Turn Gate (`overlay/frame.rs`)
 
+/// A wake can run timers without acquiring a drawable. A miss still blocks any
+/// second acquisition until the next native turn, even after a reveal.
+public enum OverlayTurnFrame: Equatable, Sendable {
+    case idle, wakeStepped, missed
+
+    public enum Event: Equatable, Sendable {
+        case newEvents, wakeStepped, frameMissed
+    }
+
+    public var stepped: Bool { self != .idle }
+    public var missedThisTurn: Bool { self == .missed }
+
+    public mutating func step(_ event: Event) {
+        switch event {
+        case .newEvents: self = .idle
+        case .wakeStepped: if self == .idle { self = .wakeStepped }
+        case .frameMissed: self = .missed
+        }
+    }
+}
+
 public enum OverlayTurn: Equatable, Sendable {
     case occluded(recheck: Bool)
     case rest
     case backedOff
+    case awaitingFrame
     case draw
 
     /// Decides what a turn's frame does once the surface can draw, reading `now()` only when comparing `retry`.
     public static func decide(_ gate: OverlayTurnGate, now: () -> Double) -> OverlayTurn {
+        if !gate.prewarm && gate.missedThisTurn { return .backedOff }
         if !gate.prewarm && gate.occluded {
             let recheck: Bool
             if let retry = gate.retry {
@@ -107,13 +136,39 @@ public enum OverlayTurn: Equatable, Sendable {
             }
             return .occluded(recheck: recheck)
         }
-        if !gate.dirty && gate.idle {
+        if (!gate.prewarm && gate.held) || (!gate.dirty && gate.idle) {
             return .rest
         }
+        if !gate.prewarm && gate.awaitingFrame { return .awaitingFrame }
         if !gate.prewarm, let retry = gate.retry, retry > now() {
             return .backedOff
         }
         return .draw
+    }
+
+    /// An occlusion reading must not discard a deadline for another kind of miss.
+    public static func uncoverBackoff(prior: OverlayPresence, missedThisTurn: Bool, now: Double) -> BackoffEvent? {
+        switch prior {
+        case .shown(occluded: true): .overlayUncovered(immediateWake: missedThisTurn ? now : nil)
+        case .fadingOut(_, _, occluded: true): .revealed
+        default: nil
+        }
+    }
+
+    public static func isAwaitingFrame(frameReady: Bool, deviceLost: Bool) -> Bool {
+        !frameReady && !deviceLost
+    }
+
+    public static func wantsMore(idle: Bool, awaitingFrame: Bool) -> Bool {
+        !idle && !awaitingFrame
+    }
+
+    public static func isFrameless(drawing: Bool, occluded: Bool, awaitingFrame: Bool) -> Bool {
+        !drawing || occluded || awaitingFrame
+    }
+
+    public static func pollsOnlyWhenDrawing(shown: Bool, occluded: Bool, awaitingFrame: Bool) -> Bool {
+        shown && (occluded || awaitingFrame)
     }
 }
 
@@ -123,19 +178,96 @@ public struct OverlayTurnGate: Sendable, Equatable {
     public var dirty: Bool
     public var idle: Bool
     public var retry: Double?
+    public var missedThisTurn: Bool
+    public var awaitingFrame: Bool
+    public var held: Bool
 
     public init(
         prewarm: Bool,
         occluded: Bool,
         dirty: Bool,
         idle: Bool,
-        retry: Double?
+        retry: Double?,
+        missedThisTurn: Bool = false,
+        awaitingFrame: Bool = false,
+        held: Bool = false
     ) {
         self.prewarm = prewarm
         self.occluded = occluded
         self.dirty = dirty
         self.idle = idle
         self.retry = retry
+        self.missedThisTurn = missedThisTurn
+        self.awaitingFrame = awaitingFrame
+        self.held = held
+    }
+}
+
+/// A panel can report stale coverage until its ordering transaction commits.
+/// Sample once per opportunity, except for an explicit AppKit change notification.
+internal struct OverlayFramePacer {
+    private(set) var turn = OverlayTurnFrame.idle
+    private(set) var prime = WindowPrime.steady
+    private(set) var retry = WindowBackoff()
+    private(set) var observation: Bool?
+
+    mutating func beginTurn() {
+        observation = nil
+        turn.step(.newEvents)
+    }
+
+    mutating func orderedIn() {
+        beginTurn()
+        prime.arm()
+        retry.step(.presented)
+    }
+
+    mutating func hidden() {
+        beginTurn()
+        prime.stop()
+        retry.step(.presented)
+    }
+
+    mutating func sample(notification: Bool = false, _ covered: () -> Bool) -> Bool {
+        if !notification, let observation { return observation }
+        let reading = prime.occluded(reported: covered())
+        observation = reading
+        return reading
+    }
+
+    mutating func uncovered(prior: OverlayPresence, now: Double) {
+        if let event = OverlayTurn.uncoverBackoff(prior: prior, missedThisTurn: turn.missedThisTurn, now: now) {
+            retry.step(event)
+        }
+    }
+
+    mutating func steppedWake() { turn.step(.wakeStepped) }
+
+    mutating func missed(_ cause: WindowMissed, at now: Double, paced: Bool = false) {
+        turn.step(.frameMissed)
+        retry.step(.missed(cause, paced: paced, now: now))
+    }
+
+    mutating func delayed(until deadline: Double) {
+        turn.step(.frameMissed)
+        retry.step(.at(deadline))
+    }
+
+    mutating func stopPresuming() { prime.stop() }
+
+    mutating func claimed() {
+        prime.spend()
+        retry.step(.lapsed)
+    }
+
+    mutating func submitted() { retry.step(.presented) }
+
+    func decide(covered: Bool, dirty: Bool = true, idle: Bool = false, held: Bool = false,
+                awaitingFrame: Bool = false, at now: Double) -> OverlayTurn {
+        OverlayTurn.decide(OverlayTurnGate(
+            prewarm: false, occluded: covered, dirty: dirty, idle: idle, retry: retry.deadline,
+            missedThisTurn: turn.missedThisTurn, awaitingFrame: awaitingFrame, held: held
+        )) { now }
     }
 }
 

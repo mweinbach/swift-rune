@@ -1,5 +1,20 @@
 import Foundation
 
+/// Strict lookup diagnostics for validating required theme tokens.
+public enum ThemeLookupError: Error, LocalizedError, Equatable, Sendable {
+    case color(theme: String, key: String, similar: [String])
+    case number(theme: String, key: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .color(let theme, let key, let similar):
+            let suffix = similar.isEmpty ? "" : " Similar tokens include " + similar.joined(separator: ", ") + "."
+            return "Theme \(theme) has no color \(key)." + suffix
+        case .number(let theme, let key): return "Theme \(theme) has no number \(key)."
+        }
+    }
+}
+
 /// Errors thrown while loading a JSON theme (`rune::theme::Theme::from_json`).
 public enum ThemeError: Error, LocalizedError, Equatable, Sendable {
     case invalidUTF8
@@ -69,6 +84,21 @@ extension JsonTheme {
     /// Looks up a color token adapted for the active blend mode (`blendsSrgb()`), returning `.transparent` if missing.
     public func color(_ key: String) -> Color {
         tryColor(key) ?? .transparent
+    }
+
+    /// Preserve Swift's transparent fallback in color(_:) and offer
+    /// deterministic validation when a missing token should fail a load.
+    public func requiredColor(_ key: String) throws -> Color {
+        if let color = tryColor(key) { return color }
+        let tail = key.lastIndex(of: "-").map { String(key[key.index(after: $0)...]) } ?? key
+        let similar = colors.keys.filter { tail.isEmpty || $0.contains(tail) }
+            .sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }.prefix(6)
+        throw ThemeLookupError.color(theme: name, key: key, similar: Array(similar))
+    }
+
+    public func requiredNumber(_ key: String) throws -> Float {
+        guard let number = num(key) else { throw ThemeLookupError.number(theme: name, key: key) }
+        return number
     }
 
     /// A color token as the theme authors it, never re-solved for the blend mode, or `nil`.
@@ -147,13 +177,14 @@ enum JsonThemeParser {
             throw ThemeError.invalidRoot
         }
 
-        let name = (root["name"] as? String) ?? "custom"
+        let standard = root["dark"] != nil || root["light"] != nil
+        let name = (root["name"] as? String) ?? (standard ? "theme" : "custom")
         let palette = (root["palette"] as? [String: Any]) ?? [:]
         let defs = (root["defs"] as? [String: Any]) ?? [:]
 
         // Support both upstream `"light"` / `"dark"` top-level schema and `"theme"` + `"defs"` schema.
         let modeDict: [String: Any]
-        if root["dark"] != nil || root["light"] != nil {
+        if standard {
             let modeKey = dark ? "dark" : "light"
             guard let d = root[modeKey] as? [String: Any] else {
                 throw ThemeError.missingMode(modeKey)
@@ -206,22 +237,25 @@ enum JsonThemeParser {
             return nil
         }
 
-        var resolved: [String: Color] = [:]
-        var resolvedNums: [String: Float] = [:]
+        var resolved = Dictionary<String, Color>(minimumCapacity: modeDict.count + palette.count)
+        let numbers = (root["numbers"] as? [String: Any]) ?? [:]
+        var resolvedNums = Dictionary<String, Float>(minimumCapacity: numbers.count)
+        // NSNumber(0) and NSNumber(1) both cast to Bool on Foundation.
+        // Reject actual JSON booleans while retaining those numeric tokens.
+        func number(_ value: Any) -> Float? {
+            guard let n = value as? NSNumber, type(of: n) != type(of: NSNumber(value: true)) else { return nil }
+            return n.floatValue
+        }
 
-        if let numbers = root["numbers"] as? [String: Any] {
-            for (k, v) in numbers {
-                if let n = v as? NSNumber, !(v is Bool) {
-                    resolvedNums[k] = n.floatValue
-                }
-            }
+        for (key, value) in numbers {
+            if let n = number(value) { resolvedNums[key] = n }
         }
 
         let skippedRootKeys: Set<String> = ["defs", "palette", "numbers", "blend", "$schema", "name"]
         for (k, v) in modeDict {
-            if skippedRootKeys.contains(k) { continue }
-            if let n = v as? NSNumber, !(v is Bool) {
-                resolvedNums[k] = n.floatValue
+            if !standard && skippedRootKeys.contains(k) { continue }
+            if let n = number(v) {
+                if resolvedNums[k] == nil { resolvedNums[k] = n }
             } else if v is String || v is [String: Any] {
                 var visited: Set<String> = ["mode:\(k)"]
                 guard let c = resolve(v, visited: &visited) else {

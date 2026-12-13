@@ -3,7 +3,7 @@
 export function createRunePageClock(page = globalThis) {
     let last = 0;
     let offset = 0;
-    return () => {
+    const read = () => {
         const source = page.performance?.now?.();
         if (!Number.isFinite(source)) return last;
         const time = source + offset;
@@ -11,6 +11,13 @@ export function createRunePageClock(page = globalThis) {
         else last = time;
         return last;
     };
+    // DOM events use the unadjusted performance timeline. Recover it
+    // from this event's existing sample, even after replacing the clock.
+    read.rawMilliseconds = instant => {
+        const raw = instant - offset;
+        return Number.isFinite(raw) && raw > 0 ? raw : null;
+    };
+    return read;
 }
 
 export const runePageNow = createRunePageClock();

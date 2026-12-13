@@ -330,3 +330,149 @@ struct LayoutAndRenderTests {
         }
     }
 }
+
+extension LayoutAndRenderTests {
+    private func routed(_ source: String, points: Float = 13) throws -> Canvas {
+        var style = MermaidTheme.neutral(dark: false)
+        style.maxWidth = 1_600
+        style.font = TextStyle(size: points, weight: 400).lh(points + 4)
+        guard case .flowchart(let diagram) = MermaidParser.parse(source) else {
+            throw RouteFixtureError.unparsed
+        }
+        return try #require(FlowchartParser.drawCanvas(diagram, paint: style, hover: (.edges, style.text)))
+    }
+
+    private enum RouteFixtureError: Error { case unparsed }
+
+    private func crossings(_ lhs: [Vec2], _ rhs: [Vec2]) -> [Vec2] {
+        func cross(_ a: Vec2, _ b: Vec2) -> Float { a.x * b.y - a.y * b.x }
+        var hits: [Vec2] = []
+        for (a, b) in zip(lhs, lhs.dropFirst()) {
+            for (c, d) in zip(rhs, rhs.dropFirst()) {
+                let r = b - a, s = d - c
+                let denom = cross(r, s)
+                guard abs(denom) > 1e-6 else { continue }
+                let t = cross(c - a, s) / denom
+                let u = cross(c - a, r) / denom
+                if min(t, u) > 1e-4 && max(t, u) < 1 - 1e-4 { hits.append(a + r * t) }
+            }
+        }
+        return hits
+    }
+
+    @Test func fansOrderByDepartureSlopeAndPreserveParallelPorts() {
+        let anchors = [Vec2(90, 334), Vec2(90, 305), Vec2(90, 273), Vec2(48, 216)]
+        #expect(MermaidFan.departure(anchors, fromStart: true) == Vec2(48, 118))
+        #expect(MermaidFan.departure(anchors.reversed(), fromStart: false) == Vec2(48, 118))
+        let line = [Vec2(90, 300), Vec2(90, 280), Vec2(90, 100)]
+        #expect(MermaidFan.departure(line, fromStart: true) == Vec2(90, 200))
+        let fan = MermaidFan.spread(group: [
+            .init(node: 3, side: -1, portX: 90, departure: Vec2(75.5, 29), edge: 2, which: 1),
+            .init(node: 3, side: -1, portX: 90, departure: Vec2(74.1, 260), edge: 3, which: 0)
+        ], center: 90, reach: 20)
+        #expect(fan[0] < fan[1])
+        let parallel = MermaidFan.spread(group: [
+            .init(node: 0, side: 1, portX: 96, departure: Vec2(96, 100), edge: 9, which: 0),
+            .init(node: 0, side: 1, portX: 104, departure: Vec2(104, 100), edge: 1, which: 0)
+        ], center: 100, reach: 40)
+        #expect(parallel[0] < parallel[1])
+    }
+
+    @Test func monotoneBendsHaveNonzeroPassThroughSlopes() {
+        let bends = [Vec2(0, 0), Vec2(20, 40), Vec2(50, 100), Vec2(25, 160), Vec2(0, 200)]
+        let slopes = RouteMath.anchorSlopes(bends)
+        #expect(slopes[0] == 0 && slopes[2] == 0 && slopes[4] == 0)
+        #expect(slopes[1] > 0.3 && slopes[3] < -0.3)
+        #expect(sharpestTurn(RouteMath.curve(bends)) < 12)
+    }
+
+    @Test func horizontalArrowsArriveAtTheVerticalCenterOfSingleInputNodes() throws {
+        let canvas = try routed("""
+        flowchart LR
+          subgraph S1["Backend"]
+            D[diff] --> I[core]
+            I --> O[ops]
+            O --> M[tools]
+          end
+          subgraph S2["Admin"]
+            E[drawer]
+            R[models]
+          end
+          I --> E
+          I --> R
+        """)
+        let tips = canvas.ops.compactMap { op -> Vec2? in
+            if case let .fill(points, _) = op, points.count == 3 { return points[0] }
+            return nil
+        }
+        #expect(tips.count == 5)
+        for tip in tips {
+            let outline = try #require(canvas.regions.first { ring in
+                ring.indices.contains { i in
+                    RouteMath.segDist(tip, ring[i], ring[(i + 1) % ring.count]) < 1
+                }
+            })
+            let y = outline.map(\.y)
+            #expect(abs(tip.y - (y.min()! + y.max()!) * 0.5) < 0.5)
+        }
+    }
+
+    @Test(arguments: ["LR", "RL", "TD", "BT"])
+    func bypassUsesASingleLaneWithoutReversals(direction: String) throws {
+        let chart = try routed("""
+        flowchart \(direction)
+          A[Start] --> B[Left]
+          A --> C[Right]
+          B --> D[End]
+          C -- label --> D
+          A --> D
+        """)
+        let line = chart.traces[4].line
+        let across = direction == "LR" || direction == "RL"
+        func axis(_ p: Vec2) -> Float { across ? p.y : p.x }
+        let peak = try #require(line.map(axis).max())
+        #expect(sharpestTurn(line) < 10)
+        var length: Float = 0
+        var returning = false
+        for (a, b) in zip(line, line.dropFirst()) {
+            if abs(axis(a) - peak) < 0.1 && abs(axis(b) - peak) < 0.1 {
+                length += CanvasMath.dist(a, b)
+            }
+            let delta = axis(b) - axis(a)
+            if delta < -0.001 { returning = true }
+            if delta > 0.001 { #expect(!returning) }
+        }
+        #expect(length > (across ? 20 : 4))
+        let cluster = try routed("""
+        flowchart \(direction)
+          A[start] --> B[finish]
+          subgraph S[In between]
+            M1[one] --> M2[two] --> M3[three]
+          end
+          A --> M1
+          M3 --> B
+          A --> C[aside] --> B
+        """)
+        for edge in cluster.traces { #expect(sharpestTurn(edge.line) < 9) }
+    }
+
+    @Test func retriesDoNotCrossAnotherEdgeAtASharedPort() throws {
+        let entry = "flowchart LR\n  A[Request] --> B{Status?}\n"
+        let retry = "  B -->|503| D[Wait backoff]\n  D --> A\n"
+        let cases: [(String, Int, [Float])] = [
+            (entry + " B -->|2xx| C([Done])\n" + retry, 2, [10, 12, 13, 16]),
+            (entry + " B -->|200| C1[OK]\n B -->|400| C2[Bad]\n" + retry, 3, [10, 12, 13, 16]),
+            (entry + " B -->|200| C1[OK]\n B -->|201| C2[Created]\n B -->|204| C3[No Content]\n B -->|400| C4[Bad Request]\n"
+                + retry, 5, [10, 12, 13, 16]),
+            ("flowchart LR\n Idle --> Running\n Running -->|ok| Done\n Running -->|timeout| Backoff\n Running -->|503| Backoff\n Backoff --> Idle\n",
+             3, [12, 13, 15])
+        ]
+        for (source, i, sizes) in cases {
+            for size in sizes {
+                let canvas = try routed(source, points: size)
+                let hits = crossings(canvas.traces[i].line, canvas.traces[i + 1].line)
+                #expect(hits.isEmpty, "\(size) pt retry \(i + 1) crossed at \(hits)")
+            }
+        }
+    }
+}

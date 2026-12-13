@@ -16,7 +16,7 @@ struct DemoVisibility {
 protocol LightDemoContext {
     var ts: TextSystem { get }
     func enableTimings()
-    var gpuMilliseconds: Double? { get }
+    var gpuTimings: LightTimings? { get }
     func visibility() throws -> DemoVisibility
     func drawUI(base: [DemoUIInst], text: [DemoUIInst], clear: Color) throws
     func lightFrame(prims: [Prim], lights: [Light], settings: LightSettings, read: Bool) throws -> [UInt8]?
@@ -33,7 +33,7 @@ private final class DemoCtx: LightDemoContext {
     let textTex: MTLTexture
     let outTex: MTLTexture
     private var timingEnabled = false
-    private(set) var gpuMilliseconds: Double?
+    private(set) var gpuTimings: LightTimings?
     func enableTimings() {
         timingEnabled = true
         light.setTiming(true)
@@ -130,7 +130,7 @@ private final class DemoCtx: LightDemoContext {
         _ = light.render(scene: scene, commandBuffer: cmd, baseTexture: baseTex, textTexture: textTex, targetTexture: outTex)
         cmd.commit()
         cmd.waitUntilCompleted()
-        if timingEnabled { gpuMilliseconds = light.readTimings(commandBuffer: cmd)?.total }
+        if timingEnabled { gpuTimings = light.readTimings(commandBuffer: cmd) }
         guard read else { return nil }
         var rgba = [UInt8](repeating: 0, count: demoW * demoH * 4)
         outTex.getBytes(&rgba, bytesPerRow: demoW * 4, from: MTLRegionMake2D(0, 0, demoW, demoH), mipmapLevel: 0)
@@ -261,10 +261,13 @@ private func runBench(ctx: any LightDemoContext, out: URL, frames: Int?) throws 
         ("4 lights + GI bounce", 4, false, true),
     ]
     var report = "{\n"
+    report.reserveCapacity(768)
     let clock = ContinuousClock()
     for (ci, (label, nl, shafts, gi)) in cfgs.enumerated() {
-        var gpuTimes: [Double] = []
+        var gpuTimes: [LightTimings] = []
         var wallTimes: [Double] = []
+        gpuTimes.reserveCapacity(frameCount - warmup)
+        wallTimes.reserveCapacity(frameCount - warmup)
         for f in 0..<frameCount {
             let t = Float(f) / 60.0
             let lights: [Light] = (0..<nl).map { k in
@@ -283,19 +286,29 @@ private func runBench(ctx: any LightDemoContext, out: URL, frames: Int?) throws 
             let start = clock.now
             _ = try ctx.lightFrame(prims: p, lights: lights, settings: s, read: false)
             let elapsed = (clock.now - start).components
-            let gpuTime = ctx.gpuMilliseconds
+            let gpuTime = ctx.gpuTimings
             if f >= warmup {
                 wallTimes.append(Double(elapsed.seconds) * 1e3 + Double(elapsed.attoseconds) * 1e-15)
                 if let gpuTime { gpuTimes.append(gpuTime) }
             }
         }
-        let gpuTime = gpuTimes.isEmpty ? nil : median(gpuTimes)
+        func column(_ key: KeyPath<LightTimings, Double>) -> Double? {
+            gpuTimes.isEmpty ? nil : median(gpuTimes.map { $0[keyPath: key] })
+        }
+        let gpuTime = column(\.total)
         let wall = median(wallTimes)
         let gpuReport = gpuTime.map { String(format: "%.3f ms (GPU timestamps)", $0) } ?? "GPU timestamps unavailable"
         let padLabel = String(repeating: " ", count: max(0, 24 - label.count)) + label
         print(String(format: "%@: %@   whole frame %.3f ms (wall, GPU complete)  (%d prims)", padLabel, gpuReport, wall, ui.prims.count))
-        let gpuJSON = gpuTime.map { String(format: "%.4f", $0) } ?? "null"
-        report += String(format: "  \"%@\": {\"total\": %@, \"frame_wall\": %.4f}%@\n", label, gpuJSON, wall, ci + 1 < cfgs.count ? "," : "")
+        func number(_ value: Double?) -> String {
+            guard let value, value.isFinite else { return "null" }
+            return String(format: "%.4f", value)
+        }
+        // Keep total and unavailable timestamps explicit on GL drivers without timer queries.
+        report += "  \"\(label)\": {\"field\": \(number(column(\.field))), \"shadows\": \(number(column(\.shadows))), "
+        report += "\"gi\": \(number(column(\.gi))), \"total\": \(number(gpuTime)), \"frame_wall\": \(number(wall))}"
+        if ci + 1 < cfgs.count { report += "," }
+        report += "\n"
     }
     report += "}\n"
     try report.write(to: out.appendingPathComponent("bench.json"), atomically: true, encoding: .utf8)

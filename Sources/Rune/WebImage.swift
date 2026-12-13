@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 import RuneMotion
 
 // MARK: - Web URL Validation (`open_url::check_link` / `open_url::check_image_url`)
@@ -573,8 +576,10 @@ public final class WebFileRegistry: @unchecked Sendable {
         var mimeType: String
         var size: UInt64
         var loader: @Sendable (Int) -> Data?
+        var rangeLoader: (@Sendable (UInt64, Int) -> Data?)?
         var writer: (@Sendable (Data) throws -> Void)?
         var claimed: Bool = false
+        var browser: WebFileTransport?
     }
 
     private let lock = NSLock()
@@ -589,14 +594,39 @@ public final class WebFileRegistry: @unchecked Sendable {
         mimeType: String = "",
         size: UInt64 = 0,
         loader: @escaping @Sendable (Int) -> Data?,
+        rangeLoader: (@Sendable (UInt64, Int) -> Data?)? = nil,
         writer: (@Sendable (Data) throws -> Void)? = nil
     ) {
         lock.withLock {
-            entries[id] = Entry(name: name, mimeType: mimeType, size: size, loader: loader, writer: writer)
+            entries[id] = Entry(name: name, mimeType: mimeType, size: size, loader: loader, rangeLoader: rangeLoader, writer: writer)
         }
     }
 
     /// Claims ownership of `id` once (returns `false` if unknown or already claimed).
+    internal func offerBrowser(id: UInt32, transport: WebFileTransport) -> Bool {
+        lock.withLock {
+            guard id != 0, entries[id] == nil else { return false }
+            entries[id] = Entry(name: "", mimeType: "", size: 0, loader: { _ in nil }, browser: transport)
+            return true
+        }
+    }
+
+    internal func settleBrowser(id: UInt32) -> Bool {
+        lock.withLock {
+            guard let entry = entries[id], entry.browser != nil else { return false }
+            if entry.claimed { return true }
+            entries.removeValue(forKey: id)
+            return false
+        }
+    }
+
+    internal func browser(id: UInt32) -> WebFileTransport? {
+        lock.withLock {
+            guard let entry = entries[id], entry.claimed else { return nil }
+            return entry.browser
+        }
+    }
+
     @discardableResult
     public func claim(id: UInt32) -> Bool {
         lock.withLock {
@@ -615,6 +645,23 @@ public final class WebFileRegistry: @unchecked Sendable {
         return data
     }
 
+    func readRange(id: UInt32, offset: UInt64, length: Int, maxBytes: Int) throws -> Data {
+        try WebFileTransport.validateRange(offset: offset, length: length, maxBytes: maxBytes)
+        guard length > 0 else { return Data() }
+        guard let entry = lock.withLock({ entries[id] }) else { throw FileDialogError("unknown file handle") }
+        if entry.browser != nil { throw FileDialogError("use await readRange for a browser file") }
+        if let load = entry.rangeLoader {
+            guard let data = load(offset, length), data.count <= length else {
+                throw FileDialogError("unable to read file range")
+            }
+            return data
+        }
+        guard entry.size <= UInt64(maxBytes), let data = entry.loader(maxBytes), data.count <= maxBytes else {
+            throw FileDialogError("unable to read file")
+        }
+        return RuneFileHandle.slice(data, offset: offset, length: length)
+    }
+
     /// Writes `data` to a save-picker handle `id` if a writer is installed.
     public func write(id: UInt32, data: Data) throws {
         let writer: (@Sendable (Data) throws -> Void)? = lock.withLock { entries[id]?.writer }
@@ -626,11 +673,16 @@ public final class WebFileRegistry: @unchecked Sendable {
 
     /// Releases handle `id`.
     public func release(id: UInt32) {
-        lock.withLock { _ = entries.removeValue(forKey: id) }
+        let removed = lock.withLock { entries.removeValue(forKey: id) }
+        removed?.browser?.release(id)
     }
 
     public func clear() {
-        lock.withLock { entries.removeAll() }
+        let removed = lock.withLock {
+            defer { entries.removeAll() }
+            return entries
+        }
+        for (id, entry) in removed { entry.browser?.release(id) }
     }
 }
 
@@ -654,6 +706,12 @@ public final class WebFileHandleProvider: FileHandleProvider, @unchecked Sendabl
 
     deinit {
         registry.release(id: id)
+    }
+
+    internal var transport: WebFileTransport? { registry.browser(id: id) }
+
+    public func readRange(offset: UInt64, length: Int) throws -> Data {
+        try registry.readRange(id: id, offset: offset, length: length, maxBytes: maxReadBytes)
     }
 
     public func readData() throws -> Data {
@@ -685,17 +743,36 @@ public extension WebFile {
             let id = item.id
             let fileSize = item.size
             let limit = Int(min(fileSize, UInt64(Int.max)))
+            let release: (@Sendable () -> Void)?
+            if requireClaim { release = { registry.release(id: id) } }
+            else { release = nil }
             out.append(WebFile(
+                id: id,
                 name: item.name,
                 mimeType: item.type,
                 size: item.size,
-                bytesLoader: { registry.read(id: id, maxBytes: max(limit, 1)) }
+                bytesLoader: { registry.read(id: id, maxBytes: max(limit, 1)) },
+                asyncLoader: { maxBytes in
+                    if let browser = registry.browser(id: id) {
+                        return try? await browser.read(id, maxBytes: maxBytes)
+                    }
+                    return registry.read(id: id, maxBytes: maxBytes)
+                },
+                release: release
             ))
         }
         return out
     }
 
     /// Reads the file's bytes only when `size <= maxBytes` (`WebFile::read`).
+    func read(max maxBytes: Int) async -> Data? {
+        guard maxBytes >= 0, size <= UInt64(maxBytes) else { return nil }
+        guard let asyncLoader else { return readBytes(max: maxBytes) }
+        defer { withExtendedLifetime(self) {} }
+        guard let data = await asyncLoader(maxBytes), data.count <= maxBytes else { return nil }
+        return data
+    }
+
     func readBytes(max maxBytes: Int) -> Data? {
         guard maxBytes >= 0, size <= UInt64(maxBytes) else { return nil }
         guard let data = readBytes(), data.count <= maxBytes else { return nil }
@@ -718,10 +795,16 @@ public extension RuneFileHandle {
     }
 
     /// The browser-reported MIME type of a web-backed handle (`FileHandle::mime`), if any.
-    var webMimeType: String? { (provider as? WebFileHandleProvider)?.mime }
+    internal var webProvider: WebFileHandleProvider? {
+        var current = provider
+        while let tagged = current as? MimeTaggedFileHandleProvider { current = tagged.base }
+        return current as? WebFileHandleProvider
+    }
+
+    var webMimeType: String? { webProvider?.mime }
 
     /// The browser-reported byte size of a web-backed handle (`FileHandle::size`), if known.
-    var webSize: UInt64? { (provider as? WebFileHandleProvider)?.size }
+    var webSize: UInt64? { webProvider?.size }
 }
 
 /// Outbound JSON payload emitted to the browser host to open `<input type="file">` / File System Access picker.
@@ -870,6 +953,14 @@ public final class WebFileDialogBridge: @unchecked Sendable {
         }
         callback(.success(handles))
         return true
+    }
+
+    public func cancelAll() {
+        let callbacks = lock.withLock {
+            defer { pending.removeAll(); outbound.removeAll() }
+            return Array(pending.values)
+        }
+        for callback in callbacks { callback(.success(nil)) }
     }
 
     public var hasPending: Bool {

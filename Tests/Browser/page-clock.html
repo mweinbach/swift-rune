@@ -5,6 +5,7 @@
 <pre id="result">Running…</pre>
 <script type="module">
 import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { createRuneTextImports } from '../../Sources/Rune/Resources/Web/rune-web-text.mjs';
 import { withRunePageClock } from '../../Sources/Rune/Resources/Web/rune-page-clock.mjs';
 
 const result = document.querySelector('#result');
@@ -32,6 +33,11 @@ try {
         rune_web_event(length, time) { seen.input.push(time); return 1; }
     } });
     const host = withRunePageClock({ clock_time_get: () => 76 }, () => memory);
+    const local = createRuneTextImports(() => memory);
+    for (const instant of [0, -1000, Date.UTC(2024, 0, 1), Date.UTC(2024, 6, 1)]) {
+        equal(local.timezoneOffset(instant), -60 * new Date(instant).getTimezoneOffset());
+    }
+    equal(Number.isNaN(local.timezoneOffset(8.65e15)), true);
     const address = 128;
     function wasiNow() {
         equal(host.clock_time_get(1, 1n, address), 0);

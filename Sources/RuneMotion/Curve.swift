@@ -56,6 +56,14 @@ public enum Curve: Sendable, Hashable {
         spring == .none ? .instant : .spring(spring)
     }
 
+    /// CSS-style reversals take only the fraction of the authored duration
+    /// remaining to the previous endpoint, without carrying velocity.
+    public static func tweenProportional<T: Animatable>(
+        duration: Float, easing: Easing = .easeInOut, as type: T.Type = Float.self
+    ) -> Anim<T> {
+        Anim(curve: .tween(duration: duration, easing: easing), blend: .proportional, velocityRule: .zero)
+    }
+
     public static let REDUCED_FADE = Curve.tween(duration: 0.18, easing: .easeInOut)
 
     @inlinable
@@ -129,6 +137,8 @@ public enum Blend: Sendable, Hashable {
     case merge
     /// Superpose a new analytic offset layer on top of running layers (`target_new - target_old`).
     case additive
+    /// Shorten an in-flight tween on reversal, preserving the original span across flips.
+    case proportional
     /// Cut immediately to the target with zero velocity, dropping all active layers.
     case snap
 }
@@ -193,6 +203,8 @@ public struct Anim<T: Animatable>: Sendable, Hashable {
     public var delay: Float
     public var initialVelocity: Velocity<T>?
     public var velocityRule: VelocityRule
+    public var preservesReducedEasing: Bool = false
+    public private(set) var restWithin: Float? = nil
     /// Non-zero fires `MotionEvent.completed(token:node:prop:finished:)` when this animation settles or is replaced.
     public var token: UInt64
 
@@ -234,6 +246,24 @@ public struct Anim<T: Animatable>: Sendable, Hashable {
 
     public func additive() -> Anim<T> { blend(.additive) }
     public func merge() -> Anim<T> { blend(.merge) }
+    public func proportional() -> Anim<T> { blend(.proportional) }
+
+    /// Settle when the remaining spring or decay stays within this distance
+    /// in property units. A high speed or a brief zero crossing cannot change
+    /// the bound on the remaining position envelope.
+    /// Invalid thresholds restore the property's default.
+    public func restWithin(_ position: Float) -> Anim<T> {
+        var copy = self
+        copy.restWithin = position > 0 && position.isFinite ? position : nil
+        return copy
+    }
+
+    /// Keep monotonic tween easing for opacity-only reduced-motion fades.
+    public func preserveReducedEasing() -> Anim<T> {
+        var copy = self
+        copy.preservesReducedEasing = true
+        return copy
+    }
 
     public func velocity(_ rule: VelocityRule) -> Anim<T> {
         var copy = self
@@ -312,6 +342,18 @@ extension AnimConvertible {
 
     public func merge<T: Animatable>(as valueType: T.Type = Float.self) -> Anim<T> {
         intoAnim(valueType).merge()
+    }
+
+    public func proportional<T: Animatable>(as valueType: T.Type = Float.self) -> Anim<T> {
+        intoAnim(valueType).proportional()
+    }
+
+    public func restWithin<T: Animatable>(_ pos: Float, as valueType: T.Type = Float.self) -> Anim<T> {
+        intoAnim(valueType).restWithin(pos)
+    }
+
+    public func preserveReducedEasing<T: Animatable>(as valueType: T.Type = Float.self) -> Anim<T> {
+        intoAnim(valueType).preserveReducedEasing()
     }
 
     public func velocity<T: Animatable>(_ rule: VelocityRule, as valueType: T.Type = Float.self) -> Anim<T> {

@@ -36,7 +36,7 @@ final class DemoGLContext: LightDemoContext {
         _ = layers.light.enableTimings(resolve: OffscreenGLContext.resolve)
     }
 
-    var gpuMilliseconds: Double? { layers.light.readTimings(wait: true)?.total }
+    var gpuTimings: LightTimings? { layers.light.readTimings(wait: true) }
 
     func drawUI(base: [DemoUIInst], text: [DemoUIInst], clear: Color) throws {
         try context.makeCurrent()

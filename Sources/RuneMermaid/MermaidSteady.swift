@@ -11,20 +11,22 @@ struct SteadyMemo: Sendable {
 
     func renamed(ids newIds: [String]) -> SteadyMemo {
         if newIds.isEmpty || ids.isEmpty {
-            return self
+            return SteadyMemo(rank: rank, along: along, depth: depth)
         }
         var was: [String: Int] = [:]
         was.reserveCapacity(ids.count)
         for (i, id) in ids.enumerated() {
             was[id] = i
         }
-        let old: [Int?] = newIds.map { was[$0] }
-        return SteadyMemo(
-            rank: old.map { o in o.flatMap { $0 < rank.count ? rank[$0] : nil } ?? 0 },
-            along: old.map { o in o.flatMap { $0 < along.count ? along[$0] : nil } },
-            depth: depth,
-            ids: newIds
-        )
+        var memo = SteadyMemo(depth: depth)
+        memo.rank.reserveCapacity(newIds.count)
+        memo.along.reserveCapacity(newIds.count)
+        for id in newIds {
+            let old = was[id]
+            memo.rank.append(old.flatMap { $0 < rank.count ? rank[$0] : nil } ?? 0)
+            memo.along.append(old.flatMap { $0 < along.count ? along[$0] : nil })
+        }
+        return memo
     }
 }
 
@@ -50,6 +52,7 @@ struct SteadyMemory: Sendable {
     }
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 enum SteadyLayout {
     private final class BuildState {
         var prev: SteadyMemory?
@@ -126,3 +129,4 @@ enum SteadyLayout {
         return o
     }
 }
+#endif

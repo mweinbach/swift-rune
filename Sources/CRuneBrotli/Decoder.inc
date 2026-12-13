@@ -1,0 +1,53 @@
+// Keep all vendored symbols distinct from libbrotli in an embedding app.
+#define BrotliBuildCodeLengthsHuffmanTable rune_br_BrotliBuildCodeLengthsHuffmanTable
+#define BrotliBuildHuffmanTable rune_br_BrotliBuildHuffmanTable
+#define BrotliBuildSimpleHuffmanTable rune_br_BrotliBuildSimpleHuffmanTable
+#define BrotliDecoderAttachDictionary rune_br_BrotliDecoderAttachDictionary
+#define BrotliDecoderCreateInstance rune_br_BrotliDecoderCreateInstance
+#define BrotliDecoderDecompress rune_br_BrotliDecoderDecompress
+#define BrotliDecoderDecompressStream rune_br_BrotliDecoderDecompressStream
+#define BrotliDecoderDestroyInstance rune_br_BrotliDecoderDestroyInstance
+#define BrotliDecoderEnsureStaticInit rune_br_BrotliDecoderEnsureStaticInit
+#define BrotliDecoderErrorString rune_br_BrotliDecoderErrorString
+#define BrotliDecoderGetErrorCode rune_br_BrotliDecoderGetErrorCode
+#define BrotliDecoderHasMoreOutput rune_br_BrotliDecoderHasMoreOutput
+#define BrotliDecoderHuffmanTreeGroupInit rune_br_BrotliDecoderHuffmanTreeGroupInit
+#define BrotliDecoderIsFinished rune_br_BrotliDecoderIsFinished
+#define BrotliDecoderIsUsed rune_br_BrotliDecoderIsUsed
+#define BrotliDecoderSetMetadataCallbacks rune_br_BrotliDecoderSetMetadataCallbacks
+#define BrotliDecoderSetParameter rune_br_BrotliDecoderSetParameter
+#define BrotliDecoderStateCleanup rune_br_BrotliDecoderStateCleanup
+#define BrotliDecoderStateCleanupAfterMetablock rune_br_BrotliDecoderStateCleanupAfterMetablock
+#define BrotliDecoderStateInit rune_br_BrotliDecoderStateInit
+#define BrotliDecoderStateMetablockBegin rune_br_BrotliDecoderStateMetablockBegin
+#define BrotliDecoderTakeOutput rune_br_BrotliDecoderTakeOutput
+#define BrotliDecoderVersion rune_br_BrotliDecoderVersion
+#define BrotliDefaultAllocFunc rune_br_BrotliDefaultAllocFunc
+#define BrotliDefaultFreeFunc rune_br_BrotliDefaultFreeFunc
+#define BrotliGetDictionary rune_br_BrotliGetDictionary
+#define BrotliGetTransforms rune_br_BrotliGetTransforms
+#define BrotliInitBitReader rune_br_BrotliInitBitReader
+#define BrotliSafeReadBits32Slow rune_br_BrotliSafeReadBits32Slow
+#define BrotliSetDictionaryData rune_br_BrotliSetDictionaryData
+#define BrotliSharedDictionaryAttach rune_br_BrotliSharedDictionaryAttach
+#define BrotliSharedDictionaryCreateInstance rune_br_BrotliSharedDictionaryCreateInstance
+#define BrotliSharedDictionaryDestroyInstance rune_br_BrotliSharedDictionaryDestroyInstance
+#define BrotliTransformDictionaryWord rune_br_BrotliTransformDictionaryWord
+#define BrotliWarmupBitReader rune_br_BrotliWarmupBitReader
+#define _kBrotliContextLookupTable rune_br__kBrotliContextLookupTable
+#define _kBrotliPrefixCodeRanges rune_br__kBrotliPrefixCodeRanges
+#define kBrotliBitMask rune_br_kBrotliBitMask
+#define kCmdLut rune_br_kCmdLut
+
+#include "vendor/common/constants.c"
+#include "vendor/common/context.c"
+#include "vendor/common/dictionary.c"
+#include "vendor/common/platform.c"
+#include "vendor/common/shared_dictionary.c"
+#include "vendor/common/transform.c"
+#include "vendor/dec/bit_reader.c"
+#include "vendor/dec/decode.c"
+#include "vendor/dec/huffman.c"
+#include "vendor/dec/prefix.c"
+#include "vendor/dec/state.c"
+#include "vendor/dec/static_init.c"

@@ -35,19 +35,16 @@ private func pageView(_ s: KnobsDemoState, _ cx: inout Cx<KnobsDemoState>) -> El
     }
 
     let shadowOffset: Float = k.get(shadowKnob) > 0.5 ? 10.0 : 0.0
-    var card: El<KnobsDemoState> = col()
+    let card: El<KnobsDemoState> = col()
         .key("card")
+        .shadow(Shadow(x: 0, y: shadowOffset, blur: 24, color: t.bg.alpha(0.35)))
         .w(240)
         .p(k.get(padKnob))
         .gap(6)
         .rounded(k.get(radiusKnob))
         .bg(fill)
+        .child(text("\(RuneKnobs.keybind().label()) opens the knobs").color(ink))
         .child(text("Tune me").font(Tok.Typography.title).color(ink))
-        .child(text("⌘⇧K opens the knobs").color(ink))
-
-    if shadowOffset > 0 {
-        card = card.shadow(Shadow(x: 0, y: shadowOffset, blur: 24, color: t.bg.alpha(0.35)))
-    }
 
     return col()
         .key("page")
@@ -70,11 +67,11 @@ func knobsDemoView(_ s: KnobsDemoState, _ cx: inout Cx<KnobsDemoState>) -> El<Kn
 }
 
 func onKnobsKey(_ s: inout KnobsDemoState, _ ev: KeyEvent, _ tx: inout Tx) -> Bool {
-    if RuneKnobs.key(&s.knobs, event: ev) {
-        tx.motion(s.knobs.slide())
+    if RuneKnobs.keyGroups(&s.knobs, groups: knobGroups, event: ev, tx: &tx) {
         return true
     }
-    if s.knobs.open && s.knobs.panelKey(groups: knobGroups, event: ev) {
+    // Preserve arrow navigation from the Swift demo when the panel has no focused child.
+    if !tx.keyModifierState().altGraph, s.knobs.open && s.knobs.panelKey(groups: knobGroups, event: ev) {
         tx.settle()
         return true
     }
@@ -101,6 +98,7 @@ func knobsDemoPlayground() -> PlaygroundHost<KnobsDemoState> {
                 storySideView
             )
     )
+    .story(floatingPanelStory())
 }
 
 @main

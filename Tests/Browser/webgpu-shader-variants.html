@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8"><title>WebGPU shader variants</title><pre id="result">Running…</pre>
+<script type="module">
+import { RuneWebGPU } from '../../Sources/Rune/Resources/Web/rune-webgpu.mjs';
+
+async function shader(name) {
+    const response = await fetch('../../Sources/Rune/Resources/Web/rune-' + name + '.wgsl');
+    if (!response.ok) throw Error('Missing ' + name);
+    return (await response.text()).replaceAll('\r\n', '\n');
+}
+
+async function verify() {
+    const driver = await RuneWebGPU.create(document.createElement('canvas'));
+    const device = driver.device;
+    try {
+        if (!await driver.prepareOutlines()) throw Error('Outline pipeline failed');
+        const [frame, outline] = await Promise.all([shader('frame'), shader('outline')]);
+        const pin = 'const PINNED_KIND: f32 = -1.0;';
+        const marker = '/* RUNE_OUTLINE_BRANCH */';
+        if (frame.split(pin).length !== 2 || frame.split(marker).length !== 2) throw Error('WGSL shader marker drift');
+        const glyph = 'if i.radii.w > 0.0 { cov = outline_glyph(i, select(screen, i.p, rotated)); } else';
+        const programs = [
+            driver.clipSource + '\n' + frame,
+            driver.clipSource + '\n' + outline + '\n' + frame.replace(marker, glyph),
+        ];
+        let count = 0;
+        device.pushErrorScope('validation');
+        for (const source of programs) {
+            for (const kind of [0, 1, 2, 6, 7]) {
+                const code = source.replace(pin, 'const PINNED_KIND: f32 = ' + kind + '.0;');
+                const module = device.createShaderModule({label: 'Rune kind ' + kind, code});
+                const info = await module.getCompilationInfo();
+                const errors = info.messages.filter(m => m.type === 'error');
+                if (errors.length) throw Error('Kind ' + kind + ': ' + errors.map(e => e.message).join('; '));
+                ++count;
+            }
+        }
+        const failure = await device.popErrorScope();
+        if (failure) throw Error(failure.message);
+        return count;
+    } finally { driver.dispose(); }
+}
+
+const result = document.getElementById('result');
+try { result.textContent = 'PASS ' + await verify() + ' compiled WGSL frame specializations'; }
+catch (error) { result.textContent = 'FAIL ' + error.stack; }
+</script>

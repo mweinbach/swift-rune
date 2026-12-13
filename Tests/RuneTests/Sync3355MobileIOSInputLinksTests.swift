@@ -5,6 +5,14 @@ import Testing
 /// Port of upstream `crates/rune/src/platform/ios/links_tests.rs` (5d631b188).
 @Suite("Sync3355 Mobile iOS Input — links & URL schemes (platform/ios/links_tests.rs)")
 struct Sync3355MobileIOSInputLinksTests {
+    @Test func asynchronousSystemOpenFailureUsesTheRequestLoggingPolicy() {
+        let url = "https://auth.example.com/oauth/authorize?state=s3cr3t&code_challenge=pkce#frag"
+        let summary = IOSLinks.formatOpenFailure(url, redactLogs: false)
+        let privateLog = IOSLinks.formatOpenFailure(url, redactLogs: true)
+        #expect(summary == "rune: open_url(https://auth.example.com/<redacted>): UIApplication failed to open URL")
+        #expect(privateLog == "rune: open_url(<redacted>): UIApplication failed to open URL")
+    }
+
     private final class CountingGlue: IncomingURLGlue, @unchecked Sendable {
         var installs = 0
         var removes = 0

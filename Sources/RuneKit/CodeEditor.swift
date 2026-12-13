@@ -1,10 +1,11 @@
+#if !RuneKitCoreOnly || RuneKitCodeEditor
 import Foundation
 import Rune
 
 // A multi-line code editor component built on `TextEdit` with a line-number gutter, active-line
 // highlight, cached syntax highlighting, bracket matching, horizontal scroll (or opt-in soft
 // wrap), tab/shift-tab indent and outdent, and auto-indent on Enter
-// (`crates/rune-kit/src/code_editor/{mod,bind}.rs`, upstream `9c9667f5c`).
+// (`crates/rune-kit-core/src/code_editor/{mod,view}.rs`).
 //
 // ```swift
 // CodeEditor<App>(s.code)
@@ -13,8 +14,7 @@ import Rune
 //     .build(k)
 // ```
 //
-// `bind.rs` type-erases handlers so the Rust builder compiles once per app; Swift's
-// `CodeEditor<State>` is generic over the app state instead, so the handlers are stored typed.
+// `CodeEditor<State>` stores handlers typed to the app state.
 
 extension CodeEditorLayout {
     /// Vertical padding inside the editor viewport (shared by gutter and code pane).
@@ -46,25 +46,15 @@ internal enum CodeEditorScrollBar {
 /// - 4-space indentation with `Tab`/`Shift+Tab` indent/outdent and auto-indent on `Enter`.
 /// - Line-based `Home`/`End` on (`lineHomeEnd`) and spellcheck off.
 public struct CodeEditor<State> {
+    internal var surface: CodeSurface<State>
     internal var edit: TextEdit
-    internal var site: String
-    internal var labelText: String?
-    internal var descriptionText: String?
+    internal var doubleClickSpace = false
+    internal var fieldMenuDisabled = false
+    internal var caretStyleValue: CaretStyle?
+    internal var inputPressHandler: ((inout State, InputPress, inout Tx) -> Bool)?
     internal var placeholderText: String = ""
-    internal var languageName: String?
-    internal var highlightSource: CodeEditorHighlightSource?
-    internal var syntaxThemeValue: SyntaxTheme?
-    internal var styleValue: TextStyle?
-    internal var widthValue: Float?
-    internal var rowCount: Int = 8
-    internal var heightValue: Float?
-    internal var maxHeightValue: Float?
-    internal var isPlain: Bool = false
-    internal var scrollBarMode: CodeEditorScrollBar = .none
-    internal var showsLineNumbers: Bool = true
     internal var highlightsActiveLine: Bool = true
     internal var highlightsMatchingBrackets: Bool = true
-    internal var wraps: Bool = false
     internal var indentStyle: IndentStyle = .default
     internal var indentsWithTab: Bool = true
     internal var autoIndents: Bool = true
@@ -75,13 +65,9 @@ public struct CodeEditor<State> {
     internal var isInvalid: Bool = false
     internal var isReadOnly: Bool = false
     internal var visualState: ControlVisualState = .rest
-    internal var extraSpans: [RichSpan] = []
-    internal var lineFillsList: [LineFill] = []
     internal var caretColorValue: Color?
     internal var caretBlinkValue: Bool?
-    internal var selectionColorValue: Color?
-    internal var selectionStyleValue: SelectionStyle?
-    internal var lens: (get: (State) -> TextEdit, set: (inout State, TextEdit) -> Void)?
+    internal var lens: (get: (State) -> TextEdit?, set: (inout State, TextEdit) -> Void)?
     internal var onSubmitHandler: ((inout State, inout Tx) -> Void)?
     internal var onKeyHandler: ((inout State, KeyEvent, inout Tx) -> Bool)?
     internal var onChangeHandler: ((inout State, inout Tx) -> Void)?
@@ -101,7 +87,7 @@ public struct CodeEditor<State> {
     /// (Rust `#[track_caller]`).
     public init(_ edit: TextEdit, file: String = #fileID, line: UInt = #line, column: UInt = #column) {
         self.edit = edit
-        self.site = "\(file):\(line):\(column)"
+        self.surface = .init(site: "\(file):\(line):\(column)", rows: 8)
     }
 
     /// Sets the language name or alias for syntax highlighting (e.g. `"rust"`, `"sql"`, `"ts"`).
@@ -109,14 +95,14 @@ public struct CodeEditor<State> {
     /// `highlighter`.
     public func language(_ lang: String) -> Self {
         var copy = self
-        copy.languageName = lang.trimmingCharacters(in: .whitespaces).isEmpty ? nil : lang
+        copy.surface.languageName = lang.trimmingCharacters(in: .whitespaces).isEmpty ? nil : lang
         return copy
     }
 
     /// Sets an optional language name for syntax highlighting (`nil` disables language lexing).
     public func languageOpt(_ lang: String?) -> Self {
         var copy = self
-        copy.languageName = lang.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        copy.surface.languageName = lang.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
         return copy
     }
 
@@ -124,7 +110,7 @@ public struct CodeEditor<State> {
     /// the built-in lexers.
     public func highlighter(_ highlighter: SyntaxHighlighter) -> Self {
         var copy = self
-        copy.highlightSource = .syntax(highlighter)
+        copy.surface.highlightSource = .syntax(highlighter)
         return copy
     }
 
@@ -143,7 +129,7 @@ public struct CodeEditor<State> {
         _ f: @escaping HighlightSpanFn
     ) -> Self {
         var copy = self
-        copy.highlightSource = .customSpans(f, site: "\(file):\(line):\(column)")
+        copy.surface.highlightSource = .customSpans(f, site: "\(file):\(line):\(column)")
         return copy
     }
 
@@ -151,25 +137,23 @@ public struct CodeEditor<State> {
     /// state (such as a theme toggle or search query).
     public func highlightKey<K: Hashable>(_ key: K) -> Self {
         var copy = self
-        if let src = copy.highlightSource {
-            copy.highlightSource = src.withKey("\(K.self):\(String(describing: key))")
-        }
+        copy.surface.highlightKeys.append("\(String(reflecting: K.self)):\(key.hashValue)")
         return copy
     }
 
     /// Overrides the `SyntaxTheme` used to colour syntax tokens (defaults to `SyntaxTheme.fromKit`).
     public func syntaxTheme(_ theme: SyntaxTheme) -> Self {
-        var copy = self; copy.syntaxThemeValue = theme; return copy
+        var copy = self; copy.surface.syntaxThemeValue = theme; return copy
     }
 
     /// Overrides the monospace text style (defaults to `k.ty.mono`).
     public func style(_ style: TextStyle) -> Self {
-        var copy = self; copy.styleValue = style; return copy
+        var copy = self; copy.surface.styleValue = style; return copy
     }
 
     /// Shows or hides the line-number gutter (`true` by default).
     public func lineNumbers(_ on: Bool) -> Self {
-        var copy = self; copy.showsLineNumbers = on; return copy
+        var copy = self; copy.surface.showsLineNumbers = on; return copy
     }
 
     /// Highlights the active caret line across both the gutter and code pane (`true` by default).
@@ -186,7 +170,74 @@ public struct CodeEditor<State> {
     /// Wraps long lines to the editor width when `true`; keeps lines unwrapped with horizontal
     /// scrolling when `false` (the default).
     public func wrap(_ on: Bool) -> Self {
-        var copy = self; copy.wraps = on; return copy
+        var copy = self
+        copy.surface.wraps = on
+        if !on { copy.surface.wrapAnywhere = false }
+        return copy
+    }
+
+    public func wrapAnywhere(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.surface.wrapAnywhere = on
+        if on { copy.surface.wraps = true }
+        return copy
+    }
+
+    /// Let an outer scroll view own both axes, including unwrapped overflow.
+    public func internalScroll(_ on: Bool) -> Self {
+        var c = self
+        c.surface.internalScroll = on
+        return c
+    }
+    /// Set the text column's available width after padding and the gutter. This makes
+    /// wrapped row counts available on the first frame, before observing layout.
+    public func wrapWidth(_ width: Float?) -> Self {
+        var c = self
+        c.surface.explicitWrapWidth = width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        return c
+    }
+    public func padding(_ x: Float, _ y: Float) -> Self {
+        var c = self
+        c.surface.padX = x.isFinite ? max(0, x) : 0
+        c.surface.padY = y.isFinite ? max(0, y) : 0
+        return c
+    }
+    public func padY(_ y: Float) -> Self { padding(surface.padX, y) }
+    public func textHighlight(_ highlight: TextHighlight) -> Self {
+        var c = self; c.surface.textHighlights.append(highlight); return c
+    }
+    public func textHighlights(_ highlights: some Sequence<TextHighlight>) -> Self {
+        var c = self; c.surface.textHighlights.append(contentsOf: highlights); return c
+    }
+
+    public func firstLine(_ line: Int) -> Self { var c = self; c.surface.firstLine = max(1, line); return c }
+    public func gutterDigits(_ digits: Int) -> Self { var c = self; c.surface.gutterDigits = max(1, digits); return c }
+    public func gutterWidth(_ width: Float) -> Self {
+        var c = self; c.surface.gutterWidth = width.isFinite && width > 0 ? width : nil; return c
+    }
+    public func folds(_ ranges: [FoldRange]) -> Self { var c = self; c.surface.folds = ranges; return c }
+    public func fold(_ range: FoldRange) -> Self { var c = self; c.surface.folds.append(range); return c }
+    /// Supply localized fold actions. Nil and blank values use the process label provider.
+    public func foldLabels(_ labels: @escaping (FoldLabel) -> String?) -> Self {
+        var c = self; c.surface.foldLabelProvider = labels; return c
+    }
+    public func onFoldToggle(_ f: @escaping (inout State, Int, inout Tx) -> Void) -> Self {
+        var c = self; c.surface.toggleFold = f; return c
+    }
+    public func layoutHandle(_ handle: CodeLayoutHandle) -> Self { var c = self; c.surface.handle = handle; return c }
+    public func trailingSpaceOnDoubleClick(_ on: Bool = true) -> Self { var c = self; c.doubleClickSpace = on; return c }
+    public func caretStyle(_ style: CaretStyle) -> Self { var c = self; c.caretStyleValue = style; return c }
+    public func withoutFieldMenu() -> Self { var c = self; c.fieldMenuDisabled = true; return c }
+    public func onInputPress(_ f: @escaping (inout State, InputPress, inout Tx) -> Bool) -> Self {
+        var c = self; c.inputPressHandler = f; return c
+    }
+    public func onEditOpt(_ path: WritableKeyPath<State, TextEdit?>) -> Self {
+        onEditOpt(get: { $0[keyPath: path] }, set: { $0[keyPath: path] = $1 })
+    }
+    public func onEditOpt(
+        get: @escaping (State) -> TextEdit?, set: @escaping (inout State, TextEdit) -> Void
+    ) -> Self {
+        var c = self; c.lens = (get, set); return c
     }
 
     /// Sets the indentation unit used by `Tab`, `Shift+Tab`, and auto-indent
@@ -230,47 +281,47 @@ public struct CodeEditor<State> {
 
     /// Accessible name for the inner editor (accessibility-only; wrap in `Field` for a visible label).
     public func label(_ l: String) -> Self {
-        var copy = self; copy.labelText = l; return copy
+        var copy = self; copy.surface.labelText = l; return copy
     }
 
     /// Accessible help or validation description for the inner editor (accessibility-only).
     public func description(_ d: String) -> Self {
-        var copy = self; copy.descriptionText = d; return copy
+        var copy = self; copy.surface.descriptionText = d; return copy
     }
 
     /// Explicit width in points, or `nil` (default) to fill the parent width.
     public func width(_ w: Float?) -> Self {
-        var copy = self; copy.widthValue = w; return copy
+        var copy = self; copy.surface.widthValue = w; return copy
     }
 
     /// Minimum visible line count when no fixed `height` is set (default `8`).
     public func rows(_ r: Int) -> Self {
-        var copy = self; copy.rowCount = max(r, 1); return copy
+        var copy = self; copy.surface.rowCount = max(r, 1); return copy
     }
 
     /// Fixed editor height in points with internal vertical scrolling.
     public func height(_ h: Float) -> Self {
-        var copy = self; copy.heightValue = h; return copy
+        var copy = self; copy.surface.heightValue = h; return copy
     }
 
     /// Maximum editor height in points before internal vertical scrolling begins.
     public func maxHeight(_ h: Float) -> Self {
-        var copy = self; copy.maxHeightValue = h; return copy
+        var copy = self; copy.surface.maxHeightValue = h; return copy
     }
 
     /// Borderless mode for embedding inside a custom surface (no fill, shadow, or focus ring).
     public func plain(_ on: Bool = true) -> Self {
-        var copy = self; copy.isPlain = on; return copy
+        var copy = self; copy.surface.isPlain = on; return copy
     }
 
     /// Attaches kit scroll bars to the internal scroll viewport(s) (`false` by default).
     public func scrollBar(_ on: Bool) -> Self {
-        var copy = self; copy.scrollBarMode = on ? .kit : .none; return copy
+        var copy = self; copy.surface.scrollBarMode = on ? .kit : .none; return copy
     }
 
     /// Attaches styled scroll bars to the internal scroll viewport(s).
     public func scrollBarStyled(_ style: KitScrollBarStyle) -> Self {
-        var copy = self; copy.scrollBarMode = .styled(style); return copy
+        var copy = self; copy.surface.scrollBarMode = .styled(style); return copy
     }
 
     /// Uses visual line start/end for plain `Home`/`End` on macOS (`true` by default).
@@ -313,17 +364,17 @@ public struct CodeEditor<State> {
 
     /// Additional spans merged on top of syntax highlighting spans.
     public func spans(_ spans: [RichSpan]) -> Self {
-        var copy = self; copy.extraSpans.append(contentsOf: spans); return copy
+        var copy = self; copy.surface.extraSpans.append(contentsOf: spans); return copy
     }
 
     /// Adds a full-width `LineFill` under the specified byte range.
     public func lineFill(_ fill: LineFill) -> Self {
-        var copy = self; copy.lineFillsList.append(fill); return copy
+        var copy = self; copy.surface.lineFillsList.append(fill); return copy
     }
 
     /// Adds multiple full-width `LineFill`s.
     public func lineFills<S: Sequence>(_ fills: S) -> Self where S.Element == LineFill {
-        var copy = self; copy.lineFillsList.append(contentsOf: fills); return copy
+        var copy = self; copy.surface.lineFillsList.append(contentsOf: fills); return copy
     }
 
     /// Overrides the insertion caret colour.
@@ -338,12 +389,12 @@ public struct CodeEditor<State> {
 
     /// Overrides the selection highlight colour.
     public func selectionColor(_ color: Color) -> Self {
-        var copy = self; copy.selectionColorValue = color; return copy
+        var copy = self; copy.surface.selectionColorValue = color; return copy
     }
 
     /// Overrides active/inactive selection styling.
     public func selectionStyle(_ style: SelectionStyle) -> Self {
-        var copy = self; copy.selectionStyleValue = style; return copy
+        var copy = self; copy.surface.selectionStyleValue = style; return copy
     }
 
     /// Connects the editor to the app-owned `TextEdit`.
@@ -356,10 +407,10 @@ public struct CodeEditor<State> {
         get: @escaping (State) -> TextEdit,
         set: @escaping (inout State, TextEdit) -> Void
     ) -> Self {
-        var copy = self; copy.lens = (get, set); return copy
+        onEditOpt(get: get, set: set)
     }
 
-    /// Called on submit (`Cmd/Ctrl+Enter`). Skipped when disabled.
+    /// Called once per `Cmd/Ctrl+Enter` press on an editable field after the user key handler declines it.
     public func onSubmit(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
         var copy = self; copy.onSubmitHandler = f; return copy
     }
@@ -413,3 +464,4 @@ public struct CodeEditor<State> {
         var copy = self; copy.onFocusChangeHandler = f; return copy
     }
 }
+#endif

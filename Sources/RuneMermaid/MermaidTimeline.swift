@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -154,6 +155,7 @@ enum TimelineParser {
             let h = periodHue(t, i)
             let chips = p.events.map { measureWrap($0, font: note, maxWidth: x1 - x0 - 2.0 * padX) }
             var at: [Vec2] = []
+            at.reserveCapacity(chips.count)
             var cx = x0
             var cy = y
             var rowH: Float = 0.0
@@ -184,3 +186,4 @@ enum TimelineParser {
         return c.finish(scale: 1.0, paint: paint)
     }
 }
+#endif

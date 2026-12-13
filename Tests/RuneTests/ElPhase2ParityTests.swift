@@ -360,7 +360,10 @@ struct ElPhase2ParityTests {
 
         let pipe = Pipe()
         let openApp = App(title: "OpenUrlStderr", size: Vec2(100, 60), state: 0) { _, _ in
-            el().key("btn").size(100, 60).onClick { _, tx in _ = try? tx.openURL("https://rune.dev/headless") }
+            el().key("btn").size(100, 60).onClick { _, tx in
+                _ = try? tx.openURL("https://rune.dev/headless")
+                _ = try? tx.openUrlRedacted("https://secret.example/private")
+            }
         }
         _ = try HeadlessRunner.runWithHooks(
             spec: openApp.intoSpec(),
@@ -372,7 +375,11 @@ struct ElPhase2ParityTests {
         )
         pipe.fileHandleForWriting.closeFile()
         let errText = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        #expect(errText.contains("rune: open_url https://rune.dev/headless (headless: not opened)"))
+        #expect(errText.contains("rune: open_url https://rune.dev/<redacted> (headless: not opened)"))
+        #expect(errText.contains("rune: open_url <redacted> (headless: not opened)"))
+        #expect(!errText.contains("rune.dev/headless"))
+        #expect(!errText.contains("secret.example"))
+        #expect(!errText.contains("/private"))
     }
 
     // MARK: - P2-51: Pressed Look for Middle and Secondary Buttons
@@ -519,7 +526,7 @@ struct ElPhase2ParityTests {
             systemDark: true
         ) { s, _ in
             let listMemo: El<S> = region("vlist-region") {
-                listMemoBuilds += 1
+                if MemoScope.current?.isVerificationDryRun != true { listMemoBuilds += 1 }
                 return col().key("scroll").size(200, 80).scrollY()
                     .virtualRows(
                         count: 40,
@@ -551,6 +558,8 @@ struct ElPhase2ParityTests {
         let r0BuildsBefore = rowBuilds[0] ?? 0
         let r1BuildsBefore = rowBuilds[1] ?? 0
         let r0CardBefore = rowCardMemoBuilds[0] ?? 0
+        let r1CardBefore = rowCardMemoBuilds[1] ?? 0
+        let listBefore = listMemoBuilds
         #expect(r0BuildsBefore >= 1)
         #expect(r0CardBefore == 1)
 
@@ -574,14 +583,20 @@ struct ElPhase2ParityTests {
         #expect(rowBuilds[0] == r0BuildsBefore)
         #expect(rowCardMemoBuilds[0] == r0CardBefore)
 
-        // Mutating row0Tag (Tracked read inside row 0 during CachedVirtualRow build) invalidates only row 0 on `.rebuild`.
+        // The row's late read belongs to the region (memo/deferred_tests.rs).
+        // Its closure and the mounted row builders run again. Per-card memos
+        // still protect the siblings whose inputs did not change.
+        #expect(listMemoBuilds == listBefore)
+        #expect(r1CardBefore == 1)
         row0Tag.value = "A2"
         t += 0.05
         rt.update(at: t) { s, _ in s.dummy += 1 }
         _ = rt.frame(at: t)
-        #expect(rt.memo.builds == memoBuildsAfterSettle + 1, "only row 0 nested memo misses; listMemo stays cached")
+        #expect(listMemoBuilds == listBefore + 1)
+        #expect(rt.memo.builds == memoBuildsAfterSettle + 2, "the region and row 0 card miss")
         #expect((rowBuilds[0] ?? 0) == r0BuildsBefore + 1, "row 0 Tracked write invalidates row 0 cache")
-        #expect(rowBuilds[1] == r1BuildsBefore, "sibling row 1 stays cached when only row 0 Tracked changed")
+        #expect(rowBuilds[1] == r1BuildsBefore + 1)
+        #expect(rowCardMemoBuilds[1] == r1CardBefore, "sibling card remains cached")
         #expect((rowCardMemoBuilds[0] ?? 0) == r0CardBefore + 1, "row 0 nested memo updates for A2")
         #expect(rt.element(byKey: "row-0")?.text == "row 0 A2")
 
@@ -593,7 +608,6 @@ struct ElPhase2ParityTests {
         }
         _ = rt.frame(at: t)
         #expect((rowBuilds[39] ?? 0) >= 1, "scrolling window mounts new offscreen rows")
-        _ = listMemoBuilds
     }
 
     @Test("Rebuild commit without a reused region rebuilds virtual rows instead of reusing stale row closures (#845)")

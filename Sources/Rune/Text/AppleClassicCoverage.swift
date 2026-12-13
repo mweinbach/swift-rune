@@ -1,4 +1,4 @@
-#if canImport(CoreText) && canImport(CoreGraphics)
+#if os(Linux) || (canImport(CoreText) && canImport(CoreGraphics))
 import Foundation
 
 /// Zeno's nonzero-winding A8 scan conversion for a glyph already flattened to lines.

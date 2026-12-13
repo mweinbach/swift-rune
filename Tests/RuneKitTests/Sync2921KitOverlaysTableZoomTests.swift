@@ -767,9 +767,14 @@ struct Sync2921KitOverlaysTableZoomTests {
 
         // Edge still resizes rather than reordering
         drag(rt, from: Vec2(nameH.rect[2] - 1, y), dx: 180, start: 0.5)
-        #expect(rt.state.tables[0].columnWidth("name") == 380)
+        // An interior divider trades width until Kind reaches its minimum.
+        #expect(rt.state.tables[0].columnWidth("name") == 302)
+        #expect(rt.state.tables[0].columnWidth("kind") == 48)
         #expect(rt.state.moves.isEmpty && rt.state.tables[0].columnOrder.isEmpty)
-        rt.update(at: 1.5) { s, _ in s.tables[0].resetColumnWidth("name") }
+        rt.update(at: 1.5) { s, _ in
+            s.tables[0].resetColumnWidth("name")
+            s.tables[0].resetColumnWidth("kind")
+        }
         settle(rt, start: 1.5, maxFrames: 10)
 
         // Dragging body of "name" past "kind" middle moves it to slot 1 without sorting
@@ -1084,6 +1089,7 @@ struct Sync2921KitOverlaysTableZoomTests {
         #expect(g2 == .idle)
     }
 
+    #if !RuneKitCoreOnly || RuneKitZoomPan
     @Test("Canvas live-pan moves held view without rebuilding, passes liveOnly check, and Ctrl+wheel zooms in browser direction (zoom_pan.rs, #2180, #1431, r472)")
     func canvasLivePanAndBrowserWheelZoom() throws {
         struct CanvasApp {
@@ -1197,6 +1203,7 @@ struct Sync2921KitOverlaysTableZoomTests {
         #expect(rtCheck.liveOnlyWarnings.isEmpty, "liveOnlyWarnings: \(rtCheck.liveOnlyWarnings)")
         #expect(try approx(contentRect(rtCheck)[0], rtCheck.state.zoom.contentRect()[0]))
     }
+    #endif
 
     // MARK: - Localized Labels for Preview & Stage (`#2722`)
 
@@ -1226,6 +1233,7 @@ struct Sync2921KitOverlaysTableZoomTests {
         rt.frame(at: 0)
         let els = rt.elements()
         #expect(els.contains { $0.key == ImageZoomKeys.zoomIn && $0.label == "Vergrößern" })
+        #expect(els.contains { $0.key == ImageZoomKeys.preview && $0.label == "Preview" })
         #expect(els.contains { $0.key == ImageZoomKeys.zoomOut && $0.label == "Verkleinern" })
         #expect(els.contains { $0.key == ImageZoomKeys.zoomLevel && $0.help == "Anpassen" })
         #expect(els.contains { $0.key == ImageZoomKeys.close && $0.label == "Schließen" })

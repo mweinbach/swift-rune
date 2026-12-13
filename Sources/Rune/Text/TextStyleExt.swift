@@ -2,10 +2,18 @@ import Foundation
 
 /// The rarely-set `TextStyle` fields (no-wrap ranges, per-span font styles, byte order, hanging
 /// indent, code-block style). `TextStyle` keeps them behind one pointer (`TextStyleExtRef`) so the
-/// struct, stored inline in every `El`, stays at its pre-sync size.
+/// struct keeps its established size even as more typography options are added.
 internal struct TextStyleExt: Sendable, Hashable {
+    var lineLayouts: [LineLayout] = []
+    var lineHeightMode: LineHeightMode = .relative
+    var monoTabColumns = defaultMonoTabColumns
+    var pretty: Bool?
+    var middleTruncate: MiddleTruncate?
+    var textColumns: TextColumns = .single
+    var columnHeight: Float?
     var noWrapRanges: [Range<Int>] = []
     var spanStyles: [SpanStyle] = []
+    var isTotalFit = false
     var isByteOrder: Bool = false
     var hangingIndent: HangingIndent = .none
     var codeBlockStyle: CodeBlockStyle = .default
@@ -22,6 +30,7 @@ internal struct TextStyleExtRef: Sendable, Hashable {
     }
 
     private var box: Box? = nil
+    var isDefault: Bool { box == nil }
 
     init() {}
 

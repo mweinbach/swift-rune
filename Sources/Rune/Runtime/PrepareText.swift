@@ -13,6 +13,26 @@ private final class PreparedTextRequest<State> {
     }
 }
 
+/// The idle owner supplies the real app state when consuming a type-erased request.
+private final class ErasedTextRequest {
+    let view: (StateRef, inout Cx<Void>) -> El<Void>
+    let size: Vec2?
+
+    init(view: @escaping (StateRef, inout Cx<Void>) -> El<Void>, size: Vec2?) {
+        self.view = view
+        self.size = size
+    }
+
+    func typed<S>() -> PreparedTextRequest<S> {
+        PreparedTextRequest(view: { [view] state, cx in
+            var context: Cx<Void> = cx.retype()
+            let tree = view(StateRef(state), &context)
+            cx.absorb(context)
+            return tree.liftHandlers(isValid: { false }, get: { () }, set: { _ in }, visualOnly: true)
+        }, size: size)
+    }
+}
+
 /// Windows own captured views. The event thread keeps only a weak reference so closing
 /// a window releases an unserved request even when no other event ever arrives.
 internal final class WindowTextPreparation {
@@ -62,9 +82,13 @@ private enum TextPreparationTicket {
             guard let owner = ref.window else { return nil }
             // A request for its origin's own state belongs to that exact window. A view for a
             // different state can run in the first matching window while the origin is alive.
+            if let request = owner.request as? ErasedTextRequest {
+                return owner === runtime.textPreparation ? request.typed() : nil
+            }
             if owner.stateType == ObjectIdentifier(S.self), owner !== runtime.textPreparation { return nil }
             return owner.request as? PreparedTextRequest<S>
         case .unbound(let request):
+            if let request = request as? ErasedTextRequest { return request.typed() }
             return request as? PreparedTextRequest<S>
         }
     }
@@ -75,11 +99,22 @@ extension Tx {
     /// The most recent request wins. Size is in points and defaults to the window viewport.
     /// The cache keeps about one MiB of layouts prepared for unmounted views until the window rests.
     public mutating func prepareText<S>(_ view: @escaping Runtime<S>.ViewFn, size: Vec2? = nil) {
+        queueTextPreparation(PreparedTextRequest(view: view, size: size))
+    }
+
+    /// Schedules a preparation for the caller's state, without exposing the
+    /// concrete app type in the builder signature. Only layout is evaluated.
+    public mutating func prepareTextErased(
+        _ view: @escaping (StateRef, inout Cx<Void>) -> El<Void>, size: Vec2? = nil
+    ) {
+        queueTextPreparation(ErasedTextRequest(view: view, size: size))
+    }
+
+    private mutating func queueTextPreparation(_ request: AnyObject) {
         let windowID = preparationWindowID ?? currentRuntimeId()
         let owner = windowID.flatMap(WindowTextPreparation.window(id:))
         guard windowID == nil || owner != nil else { return }
         if case .window(let previous) = TextPreparationTicket.current { previous.window?.request = nil }
-        let request = PreparedTextRequest(view: view, size: size)
         if let owner {
             owner.request = request
             TextPreparationTicket.current = .window(.init(owner))
@@ -121,6 +156,8 @@ extension Runtime {
 
     @discardableResult
     internal func prepareText(_ view: @escaping ViewFn, size: Vec2) -> Int {
+        let stage = FrameStageEmitter.enter(.textWarm)
+        defer { stage.end() }
         syncTextDisplayContext()
         return textSystem.prepareLayouts {
             // A normal measurement expands virtual rows and computes the same width-dependent

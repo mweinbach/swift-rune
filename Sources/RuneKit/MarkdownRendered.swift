@@ -10,6 +10,7 @@
 /// `MarkdownRendered(src).find(src, q, case)` returns what `MarkdownFind.find(src, q, case)` does.
 public struct MarkdownRendered: Sendable, Hashable {
     private var blocks: [MarkdownFind.Visible]
+    private let mermaidGeneration = KitMermaid.webReadyGeneration()
 
     /// An empty document's rendering.
     public init() {
@@ -18,11 +19,16 @@ public struct MarkdownRendered: Sendable, Hashable {
 
     /// `src`'s rendered blocks, from the cached parse.
     public init(_ src: String) {
-        let doc = MarkdownDocCache.shared.docCached(src, autolink: true)
+        self.init(src, dialect: .init())
+    }
+
+    public init(_ src: String, dialect: MarkdownDialect, transform: MarkdownInputTransform? = nil) {
+        let doc = MarkdownDocCache.shared.docCached(src, dialect: dialect, transform: transform)
         let srcBytes = Array(src.utf8)
         var out: [MarkdownFind.Visible] = []
-        MarkdownFind.eachText(blocks: doc.blocks, sources: doc.sources, maps: doc.maps) { text, map in
-            if let vis = MarkdownFind.visible(srcBytes: srcBytes, text: text, map: map) {
+        MarkdownFind.eachText(blocks: doc.blocks, sources: doc.sources, maps: doc.maps) { text, map, isMermaid in
+            if var vis = MarkdownFind.visible(srcBytes: srcBytes, text: text, map: map) {
+                vis.isMermaid = isMermaid
                 out.append(vis)
             }
         }
@@ -53,7 +59,9 @@ public struct MarkdownRendered: Sendable, Hashable {
         // One buffer for every block's lowercased bytes, reused across a search (`7906ba6b5`).
         var lower: [UInt8] = []
         var out: [[Range<Int>]] = []
+        let recheck = mermaidGeneration != KitMermaid.webReadyGeneration()
         for vis in blocks {
+            if recheck && vis.isMermaid && MarkdownFind.mermaidSupported(vis.text) { continue }
             MarkdownFind.findInVisible(srcBytes: srcBytes, vis: vis, needle: needle, lower: &lower, out: &out)
         }
         return out

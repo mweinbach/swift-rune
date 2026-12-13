@@ -157,6 +157,36 @@ struct DesktopImageCodecTests {
         #expect(animation.frames.map { Int(($0.durationSeconds * 1000).rounded()) } == [90, 170])
         #expect(pixel(animation.frames[1], x: 1, y: 2) == [12, 220, 81, 255])
         checkTranslucentPink(animation.frames[1])
+
+        // Only the input budget permits a full 5×3 canvas. Both the poster
+        // and isolated frame read must use the 1×1 output budget.
+        let bytes = try #require(Data(base64Encoded: animated))
+        let limits = ImageLimits.new().withMaxSide(1).withMaxSourceSide(5)
+            .withMaxSourcePixels(15).withMaxSourceAlloc(60).withStreamAnimationsOver(1)
+        let scaled = try DecodedImage.decode(data: bytes, maxDimension: 1, limits: limits)
+        let motion = try #require(scaled.streamMotion)
+        #expect(scaled.width == 1 && scaled.height == 1 && scaled.frames.count == 1)
+        #expect(scaled.loopCount == 3)
+        #expect(motion.ends.map { Int(($0 * 1000).rounded()) } == [90, 260])
+        let second = try #require(scaled.frameRGBA(1))
+        #expect(second.width == 1 && second.height == 1 && second.rgba.last == 136)
+        #expect(throws: ImageError.self) {
+            try DecodedImage.decode(data: bytes, maxDimension: 1, limits: limits.withMaxSourceAlloc(59))
+        }
+    }
+}
+#endif
+
+#if os(Linux) && canImport(CRuneDesktopImages)
+extension DesktopImageCodecTests {
+    @Test func jpegDCTDownscaleUsesTheReducedAllocationBudget() throws {
+        let data = try #require(Data(base64Encoded: jpeg))
+        let tight = ImageLimits.new().withMaxSide(4).withMaxSourceSide(8).withMaxSourceAlloc(24)
+        let image = try DecodedImage.decode(data: data, maxDimension: 4, limits: tight)
+        #expect(image.width == 4 && image.height == 2)
+        #expect(throws: ImageError.self) {
+            try DecodedImage.decode(data: data, maxDimension: 4, limits: tight.withMaxSourceAlloc(23))
+        }
     }
 }
 #endif

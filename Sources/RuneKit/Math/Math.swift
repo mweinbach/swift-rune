@@ -84,6 +84,11 @@ private final class MathRuntimeStore: @unchecked Sendable {
 
     private let atomicLock = NSLock()
     private var generationValue: UInt64 = 0
+    #if os(WASI)
+    private var baseEpoch: UInt64 = 0
+    var baseURLEpoch: UInt64 { atomicLock.withLock { baseEpoch } }
+    func advanceBaseURL() { atomicLock.withLock { baseEpoch &+= 1 } }
+    #endif
     private var nextIdValue: UInt64 = 1
 
     private let proofLock = NSLock()
@@ -154,6 +159,14 @@ private final class MathRuntimeStore: @unchecked Sendable {
         return body(&cacheStorage)
     }
 
+    func clearProofSandbox() {
+        let dropped = proofLock.withLock {
+            defer { proofSandbox = nil; proofSandboxAttempted = false }
+            return proofSandbox
+        }
+        withExtendedLifetime(dropped) {}
+    }
+
     func evalWireSync(_ source: String) -> [UInt8]? {
         proofLock.lock()
         defer { proofLock.unlock() }
@@ -189,69 +202,11 @@ private final class MathRuntimeStore: @unchecked Sendable {
     }
 }
 
-#if !os(WASI)
-private final class MathBackgroundWorker: @unchecked Sendable {
-    static let shared = MathBackgroundWorker()
-
-    private struct Job: Sendable {
-        let key: MathKey
-        let emPt: Float
-        let ink: Color
-        let scale: Float
-    }
-
-    private let cond = NSCondition()
-    private var started = false
-    private var queue = MathDeque<Job>(capacity: WasmSandboxLimits.maxQueuedJobs)
-
-    func enqueue(key: MathKey, emPt: Float, ink: Color, scale: Float) -> Bool {
-        cond.lock()
-        if !started {
-            started = true
-            let thread = Thread { [weak self] in
-                self?.runLoop()
-            }
-            thread.name = "rune-math"
-            thread.qualityOfService = .userInitiated
-            thread.start()
-        }
-        if queue.count >= WasmSandboxLimits.maxQueuedJobs {
-            cond.unlock()
-            return false
-        }
-        queue.pushBack(Job(key: key, emPt: emPt, ink: ink, scale: scale))
-        cond.signal()
-        cond.unlock()
-        return true
-    }
-
-    private func runLoop() {
-        let sandbox = MathSandbox()
-        while true {
-            cond.lock()
-            while queue.isEmpty {
-                cond.wait()
-            }
-            let job = queue.popFront()!
-            cond.unlock()
-
-            let res = sandbox?.renderOne(
-                job.key.src,
-                bodyPt: job.emPt,
-                ink: job.ink,
-                scale: job.scale
-            )
-            KitMath.finishJob(key: job.key, rendered: res)
-        }
-    }
-}
-#endif
-
 // MARK: - Execution-Local Row Collector (WASI-safe)
 
 internal final class MathExecutionRowsState {
     var collecting: [[(String, UInt64)]] = []
-    var rows = MathRows()
+    var rows: MathRows { runtimeSlot { MathRows() }.value }
 }
 
 // MARK: - KitMath Public + Internal Facade
@@ -318,11 +273,18 @@ public enum KitMath: Sendable {
             resting = true
             lock.unlock()
             if MathRuntimeStore.shared.allClientsResting() {
-                MathRuntimeStore.shared.withCacheIfInitialized { cache in
-                    cache.clearBitmaps()
-                    let kept = Set(cache.entries.keys.map(\.src))
-                    cache.finished.retain { kept.contains($0) }
+                let dropped = MathRuntimeStore.shared.withCacheIfInitialized { cache in
+                    let dropped = cache.takeBitmaps()
+                    let kept = Set(cache.entries.keys.map(\.source))
+                    cache.finished.retain { kept.contains(TextUTF8Key($0)) }
+                    return dropped
                 }
+                withExtendedLifetime(dropped) {}
+                #if !os(WASI)
+                MathBackgroundWorker.shared.requestRest()
+                #endif
+                MathRuntimeStore.shared.clearProofSandbox()
+                MathRaster.clearFontStore()
             }
         }
 
@@ -347,20 +309,29 @@ public enum KitMath: Sendable {
 
     /// Builds `body` (a row of a host's own memo, under its `key`), noting which display math it
     /// drew that is still rendering, for `KitMath.version`.
-    public static func collect<R>(_ key: String, _ body: () -> R) -> R {
+    public static func collect<R>(_ key: String, _ body: () throws -> R) rethrows -> R {
         let state = executionRows
+        let id = currentRuntimeId() ?? 0
+        let rows = runtimeSlot { MathRows() }
         state.collecting.append([])
-        let out = body()
-        var waiting = state.collecting.popLast() ?? []
+        let out: R
+        do { out = try body() }
+        catch {
+            state.collecting.removeLast()
+            throw error
+        }
+        var waiting = state.collecting.removeLast()
         if waiting.count > 1 {
             waiting.sort { lhs, rhs in
-                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+                if !TextUTF8Key.equalBytes(lhs.0, rhs.0) {
+                    return lhs.0.utf8.lexicographicallyPrecedes(rhs.0.utf8)
+                }
                 return lhs.1 < rhs.1
             }
             var deduped: [(String, UInt64)] = []
             deduped.reserveCapacity(waiting.count)
             for item in waiting {
-                if deduped.last?.0 != item.0 {
+                if deduped.last.map({ !TextUTF8Key.equalBytes($0.0, item.0) }) ?? true {
                     deduped.append(item)
                 }
             }
@@ -369,7 +340,7 @@ public enum KitMath: Sendable {
         if !state.collecting.isEmpty {
             state.collecting[state.collecting.count - 1].append(contentsOf: waiting)
         }
-        state.rows.setWaiting(key, waiting)
+        rows.value.setWaiting(key, waiting, runtimeID: id)
         return out
     }
 
@@ -377,12 +348,38 @@ public enum KitMath: Sendable {
     /// it moves only when a source that row drew while it was still rendering finishes. A bitmap
     /// leaving the cache never moves it.
     public static func version(_ key: String) -> UInt64 {
-        let state = executionRows
-        return state.rows.version(key) { waiting in
+        #if os(WASI)
+        let epoch = MathRuntimeStore.shared.baseURLEpoch
+        #else
+        let epoch: UInt64 = 0
+        #endif
+        return version(key, baseURLEpoch: epoch)
+    }
+
+    static func version(_ key: String, baseURLEpoch: UInt64) -> UInt64 {
+        let rows = runtimeSlot { MathRows() }
+        let rowVersion = rows.value.version(key, runtimeID: currentRuntimeId() ?? 0) { waiting in
             MathRuntimeStore.shared.withCacheIfInitialized { cache in
                 cache.finished.advance(&waiting)
             } ?? false
         }
+        return rowVersion &+ ((baseURLEpoch << 32) | (baseURLEpoch >> 32))
+    }
+
+    /// Browser math fetches its guest and font pack from this directory on
+    /// first use. The default is "math/". Native builds use package resources.
+    public static func setWebMathBaseURL(_ baseURL: String) {
+        #if os(WASI)
+        let result = MathBrowserWorker.reactor.setBaseURL(baseURL, now: MathBrowserWorker.now)
+        guard result.changed else { return }
+        MathRaster.clearFontStore()
+        let store = MathRuntimeStore.shared
+        let cleared = store.withCacheIfInitialized { $0.clearFailed() } ?? false
+        if result.hadPriorState || cleared {
+            store.advanceBaseURL()
+            notifyClients()
+        }
+        #endif
     }
 
     /// Whether a fenced code block's info-string language names display math (`latex` or `math`).
@@ -448,7 +445,7 @@ public enum KitMath: Sendable {
         let trimmed = mathTrim(source)
         guard !trimmed.isEmpty else { return false }
         return MathRuntimeStore.shared.withCacheIfInitialized { cache in
-            cache.renderedSrcs[trimmed] != nil
+            cache.renderedSrcs[TextUTF8Key(trimmed)] != nil
         } ?? false
     }
 
@@ -465,33 +462,20 @@ public enum KitMath: Sendable {
         guard !trimmed.isEmpty && trimmed.utf8.count <= WasmSandboxLimits.maxInputBytes else {
             return .failed
         }
+        #if os(WASI)
+        if MathBrowserWorker.reactor.assetsFailed { return .failed }
+        #endif
         pumpWaiting()
         let key = MathKey(src: trimmed, bodyPt: bodyPt, ink: ink, scale: scale)
         let commit = commitGeneration()
 
-        let (cachedStatus, seen): (MathStatus?, UInt64) = MathRuntimeStore.shared.withCache { cache in
+        let (cachedStatus, seen, dropped): (MathStatus?, UInt64, [RenderedMath]) = MathRuntimeStore.shared.withCache { cache in
             cache.commit = max(cache.commit, commit)
             let seen = cache.finished.get(key.src)
-            if var item = cache.entries[key] {
-                item.used = commit
-                cache.entries[key] = item
-                let st: MathStatus
-                switch item.entry {
-                case .ready(let r):
-                    st = .ready(r)
-                    cache.touch(key)
-                case .pending:
-                    st = .pending
-                case .failed:
-                    st = .failed
-                }
-                return (st, seen)
-            } else {
-                cache.insert(key, entry: .pending)
-                return (nil, seen)
-            }
+            if let hit = cache.hit(key, commit: commit) { return (hit, seen, []) }
+            return (nil, seen, cache.insertReturningEvicted(key, entry: .pending))
         }
-
+        withExtendedLifetime(dropped) {}
         let status: MathStatus
         if let existing = cachedStatus {
             status = existing
@@ -619,7 +603,7 @@ public enum KitMath: Sendable {
 
     // MARK: - Internal Job Dispatch & Completion
 
-    fileprivate static func finishJob(key: MathKey, rendered: MathRaster.Rasterized?) {
+    internal static func finishJob(key: MathKey, rendered: MathRaster.Rasterized?) {
         let entry: MathCacheEntry
         if let r = rendered {
             entry = .ready(RenderedMath(
@@ -634,16 +618,26 @@ public enum KitMath: Sendable {
         } else {
             entry = .failed
         }
-        MathRuntimeStore.shared.withCache { cache in
-            let src = key.src
-            cache.insert(key, entry: entry)
-            cache.finished.record(src)
+        let dropped = MathRuntimeStore.shared.withCache { cache in
+            let evicted = cache.insertReturningEvicted(key, entry: entry)
+            cache.finished.record(key.src)
+            return evicted
         }
+        withExtendedLifetime(dropped) {}
+        notifyClients()
+    }
+
+    static func notifyClients() {
         MathRuntimeStore.shared.bumpGeneration()
         MathRuntimeStore.shared.wakeAllClients()
     }
 
-    private static func pumpWaiting() {
+    static func failWaiting() {
+        let waiting = MathRuntimeStore.shared.withCacheIfInitialized { $0.waiting.drainAll() } ?? []
+        for job in waiting { finishJob(key: job.key, rendered: nil) }
+    }
+
+    static func pumpWaiting() {
         while true {
             let nextJob: MathWaitingJob? = MathRuntimeStore.shared.withCacheIfInitialized { cache in
                 cache.waiting.popFront()
@@ -658,10 +652,28 @@ public enum KitMath: Sendable {
         }
     }
 
+    #if os(WASI)
+    internal static func abandonWebJobs(_ keys: [MathKey]) {
+        MathRuntimeStore.shared.withCacheIfInitialized { cache in
+            let cancelled = cache.waiting.drainAll().map(\.key) + keys
+            for key in cancelled {
+                if case .pending = cache.entries[key]?.entry { cache.removeEntry(key) }
+            }
+        }
+        MathRaster.clearFontStore()
+    }
+    #endif
+
     private static func sendJob(key: MathKey, emPt: Float, ink: Color, scale: Float) -> Bool {
         #if !os(WASI)
         return MathBackgroundWorker.shared.enqueue(key: key, emPt: emPt, ink: ink, scale: scale)
         #else
+        let worker = MathBrowserWorker.reactor
+        if worker.enabled {
+            let request = MathWaitingJob(key: key, emPt: emPt, ink: ink, scale: scale)
+            return worker.enqueue(request, now: MathBrowserWorker.now)
+        }
+        // Standalone WASI commands have no browser to drive asynchronous jobs.
         let rendered = MathRuntimeStore.shared.renderSync(key.src, bodyPt: emPt, ink: ink, scale: scale)
         let rast = rendered.map {
             MathRaster.Rasterized(

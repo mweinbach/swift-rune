@@ -49,6 +49,31 @@ public final class ImageICCTransform: @unchecked Sendable {
         let gLUT: [Float] // 256 entries
         let bLUT: [Float] // 256 entries
 
+        /// A matrix/TRC profile is Display P3 if transforming a 5×5×5 RGB cube
+        /// into P3 changes no channel by more than one code point. Test before
+        /// gamut clipping so DCI-P3 and sRGB stay distinguishable at saturation.
+        var isDisplayP3: Bool {
+            for r in ImageICCTransform.probeLevels {
+                for g in ImageICCTransform.probeLevels {
+                    for b in ImageICCTransform.probeLevels {
+                        let lr = rLUT[Int(r)], lg = gLUT[Int(g)], lb = bLUT[Int(b)]
+                        let sr = m00 * lr + m01 * lg + m02 * lb
+                        let sg = m10 * lr + m11 * lg + m12 * lb
+                        let sb = m20 * lr + m21 * lg + m22 * lb
+                        let pr = 0.82246197 * sr + 0.17753803 * sg
+                        let pg = 0.03319420 * sr + 0.96680580 * sg
+                        let pb = 0.01708263 * sr + 0.07239744 * sg + 0.91051993 * sb
+                        if abs(Int(LinearMipGenerator.linearToSrgb(pr)) - Int(r)) > 1 ||
+                           abs(Int(LinearMipGenerator.linearToSrgb(pg)) - Int(g)) > 1 ||
+                           abs(Int(LinearMipGenerator.linearToSrgb(pb)) - Int(b)) > 1 {
+                            return false
+                        }
+                    }
+                }
+            }
+            return true
+        }
+
         func applyPixel(r: UInt8, g: UInt8, b: UInt8) -> (UInt8, UInt8, UInt8) {
             let lr = rLUT[Int(r)]
             let lg = gLUT[Int(g)]
@@ -68,6 +93,62 @@ public final class ImageICCTransform: @unchecked Sendable {
 
     private init(impl: Implementation) {
         self.impl = impl
+    }
+
+    public struct Classification: Sendable {
+        public let gamut: ColorGamut
+        public let transform: ImageICCTransform?
+    }
+
+    /// Only full-range identity-matrix RGB with the sRGB transfer function is stored
+    /// directly. HDR transfer curves and YUV declarations must go through conversion.
+    public static func cicpGamut(primaries: UInt8, transfer: UInt8, matrix: UInt8, fullRange: Bool) -> ColorGamut? {
+        guard matrix == 0, fullRange, transfer == 13 else { return nil }
+        switch primaries {
+        case 1: return .srgb
+        case 12: return .displayP3
+        default: return nil
+        }
+    }
+
+    public static func pngCICPGamut(_ bytes: [UInt8]) -> ColorGamut? {
+        guard bytes.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else { return nil }
+        var pos = 8
+        while bytes.count - pos >= 12 {
+            guard let count = Int(exactly: readBE32(bytes, pos)), count <= bytes.count - pos - 12 else { return nil }
+            let kind = readBE32(bytes, pos + 4)
+            if kind == fourCC("cICP"), count == 4 {
+                return cicpGamut(primaries: bytes[pos + 8], transfer: bytes[pos + 9],
+                                 matrix: bytes[pos + 10], fullRange: bytes[pos + 11] != 0)
+            }
+            if kind == fourCC("IDAT") || kind == fourCC("IEND") { return nil }
+            pos += count + 12
+        }
+        return nil
+    }
+
+    /// Recognized cICP metadata takes precedence over an embedded ICC profile.
+    public static func classify(icc: Data?, cicp: ColorGamut? = nil) -> Classification {
+        if let cicp { return Classification(gamut: cicp, transform: nil) }
+        guard let icc, let transform = toSRGB(icc) else { return Classification(gamut: .srgb, transform: nil) }
+        if case .matrixTRC(let matrix) = transform.impl, matrix.isDisplayP3 {
+            return Classification(gamut: .displayP3, transform: nil)
+        }
+        return Classification(gamut: .srgb, transform: transform)
+    }
+
+    @discardableResult
+    public static func applyRGBA(icc: Data?, cicp: ColorGamut? = nil, rgba: inout [UInt8]) -> ColorGamut {
+        let action = classify(icc: icc, cicp: cicp)
+        action.transform?.applyRGBA(&rgba)
+        return action.gamut
+    }
+
+    @discardableResult
+    public static func applyRGB(icc: Data?, cicp: ColorGamut? = nil, rgb: inout [UInt8]) -> ColorGamut {
+        let action = classify(icc: icc, cicp: cicp)
+        action.transform?.applyRGB(&rgb)
+        return action.gamut
     }
 
     /// Parses `icc` and builds a relative-colorimetric RGB-to-sRGB transform.
@@ -198,7 +279,10 @@ public final class ImageICCTransform: @unchecked Sendable {
 
     /// Extracts an embedded ICC profile from encoded PNG, JPEG, WebP, GIF, or AVIF bytes, if present.
     public static func extractEmbeddedProfile(from data: Data) -> Data? {
-        let bytes = Array(data)
+        extractEmbeddedProfile(Array(data))
+    }
+
+    internal static func extractEmbeddedProfile(_ bytes: [UInt8]) -> Data? {
         if bytes.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
             return extractPNGProfile(bytes)
         }
@@ -212,7 +296,7 @@ public final class ImageICCTransform: @unchecked Sendable {
         if bytes.starts(with: [0x47, 0x49, 0x46, 0x38]) {
             return extractGIFProfile(bytes)
         }
-        if AvifLimits.isAvif(data) {
+        if AvifLimits.ftypBrand(bytes) == .still {
             return try? AvifLimits.inspect(bytes, limits: .new())
         }
         return nil
@@ -220,8 +304,8 @@ public final class ImageICCTransform: @unchecked Sendable {
 
     private static func extractPNGProfile(_ bytes: [UInt8]) -> Data? {
         var pos = 8
-        while pos + 12 <= bytes.count {
-            let len = Int(readBE32(bytes, pos))
+        while bytes.count - pos >= 12 {
+            let len = Int(clamping: readBE32(bytes, pos))
             let t0 = bytes[pos + 4], t1 = bytes[pos + 5], t2 = bytes[pos + 6], t3 = bytes[pos + 7]
             let dataStart = pos + 8
             guard let dataEnd = dataStart.addingChecked(len), let next = dataEnd.addingChecked(4), next <= bytes.count else {
@@ -286,14 +370,15 @@ public final class ImageICCTransform: @unchecked Sendable {
 
     private static func extractWebPProfile(_ bytes: [UInt8]) -> Data? {
         var pos = 12
-        while pos + 8 <= bytes.count {
-            let size = Int(UInt32(bytes[pos + 4]) | (UInt32(bytes[pos + 5]) << 8) | (UInt32(bytes[pos + 6]) << 16) | (UInt32(bytes[pos + 7]) << 24))
+        while bytes.count - pos >= 8 {
+            let size = Int(clamping: UInt32(bytes[pos + 4]) | (UInt32(bytes[pos + 5]) << 8) | (UInt32(bytes[pos + 6]) << 16) | (UInt32(bytes[pos + 7]) << 24))
             let start = pos + 8
             guard let end = start.addingChecked(size), end <= bytes.count else { break }
             if bytes[pos] == 0x49 && bytes[pos + 1] == 0x43 && bytes[pos + 2] == 0x43 && bytes[pos + 3] == 0x50 { // ICCP
                 guard size <= maxProfileBytes else { return nil }
                 return Data(bytes[start..<end])
             }
+            guard end < bytes.count else { break }
             pos = end + (size & 1)
         }
         return nil
@@ -365,15 +450,15 @@ public final class ImageICCTransform: @unchecked Sendable {
 
     private static func parseMatrixTRC(_ bytes: [UInt8]) -> MatrixTRC? {
         guard bytes.count >= 132 else { return nil }
-        let tagCount = Int(readBE32(bytes, 128))
+        let tagCount = Int(clamping: readBE32(bytes, 128))
         guard tagCount > 0 && tagCount <= 256, 132 + tagCount * 12 <= bytes.count else { return nil }
 
         var tags: [UInt32: Range<Int>] = [:]
         for i in 0..<tagCount {
             let base = 132 + i * 12
             let sig = readBE32(bytes, base)
-            let off = Int(readBE32(bytes, base + 4))
-            let len = Int(readBE32(bytes, base + 8))
+            let off = Int(clamping: readBE32(bytes, base + 4))
+            let len = Int(clamping: readBE32(bytes, base + 8))
             guard off >= 128, let end = off.addingChecked(len), end <= bytes.count else { continue }
             tags[sig] = off..<end
         }
@@ -441,7 +526,7 @@ public final class ImageICCTransform: @unchecked Sendable {
         guard range.count >= 12 else { return nil }
         let tagType = readBE32(bytes, range.lowerBound)
         if tagType == fourCC("curv") {
-            let count = Int(readBE32(bytes, range.lowerBound + 8))
+            let count = Int(clamping: readBE32(bytes, range.lowerBound + 8))
             if count == 0 {
                 return (0..<256).map { Float($0) / 255.0 }
             }

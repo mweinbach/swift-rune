@@ -127,6 +127,20 @@ struct DesktopGlyphOutlineTests {
     }
 
     #if os(Linux)
+    @Test func unroundedDesignAdvancesChooseTheSameQuarterAsParley() throws {
+        try #require(DefaultFonts.registerIfNeeded())
+        // Inter SemiBold at 23 ppem has half-Pango-unit advances. In Rust the
+        // E in DOCUMENTS lands at 89.37207. At 89.374 the rounded pen is 89.5.
+        let raw = rune_desktop_line_create("DOCUMENTS", 9, DefaultFonts.sansFamily, 23, 600, 0, 0, 0)
+        let line = try #require(raw)
+        defer { rune_desktop_line_destroy(line) }
+        var font: UInt64 = 0, glyph: UInt32 = 0, x: Float = 0, y: Float = 0
+        try #require(rune_desktop_line_outline_single(line, 5, &font, &glyph, &x, &y) != 0)
+        #expect(abs(x - 89.37207) < 0.0001)
+        let pen = TextBoxGeometry.quarterPen(x)
+        #expect(pen.fx == 89 && pen.phase == 1)
+    }
+
     @Test func pangoUsesLightAndTrueTypeHintedCurvesAtSmallSizes() throws {
         let size: Float = 15
         let raw = rune_desktop_line_create("H", 1, family, size, 400, 0, 0, 0)

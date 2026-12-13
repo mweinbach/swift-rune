@@ -164,6 +164,7 @@ private struct WebResidentGlyphPage {
 }
 
 struct WebAtlasHistory {
+    private(set) var outlines: WebOutlinePacket.Resident?
     private var sizes: SIMD4<Int>?
     private var glyphRevision: UInt64?
     private var rawGlyphRevision: UInt64?
@@ -260,6 +261,7 @@ struct WebAtlasHistory {
 
     mutating func record(_ frame: RenderFrame, _ transfer: WebAtlasTransfer) {
         sizes = atlasSizes(frame)
+        if let atlas = frame.outlines { outlines = .init(atlas) }
         sequence = transfer.sequence?.y
         rawGlyphRevision = sequence == nil ? nil : frame.webRawGlyphRevision
         if transfer.sequence != nil {

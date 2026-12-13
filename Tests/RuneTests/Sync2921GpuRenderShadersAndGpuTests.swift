@@ -199,7 +199,7 @@ struct Sync2921GpuRenderShadersAndGpuTests {
     func gpuMemoryPolicyNormalization() {
         let store = GpuMemoryPolicyStore()
         #expect(store.current() == .memoryUsage)
-        #expect(store.hints() == .memoryUsage)
+        #expect(store.hints() == .manual(suballocatedDeviceMemoryBlockSize: (4 << 20)..<(8 << 20)))
 
         let tiny = GpuMemoryPolicy.manual(blockSize: 0..<1)
         let norm = tiny.normalized

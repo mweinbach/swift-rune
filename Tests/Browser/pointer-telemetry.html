@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune stylus and touch sample delivery</title>
+<canvas width="240" height="120"></canvas>
+<pre id="result">Running…</pre>
+<script type="module">
+import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+
+const result = document.querySelector('#result');
+const canvas = document.querySelector('canvas');
+const memory = new WebAssembly.Memory({initial: 1});
+const decoder = new TextDecoder(), samples = [];
+let app;
+try {
+    app = mountRuneBrowser(canvas, {exports: {
+        memory, rune_web_enable() {}, __main_void() { return 0; }, rune_web_buffer() { return 0; },
+        rune_web_frame() { return 0; }, rune_web_field() { return 0; },
+        rune_web_event(length) {
+            const event = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, 0, length)));
+            if (event.telemetry) samples.push(event);
+            return 1;
+        }
+    }}, { backend: 'cpu', resizeTo: null });
+    await app.ready;
+    const base = { pointerType: 'pen', pointerId: 35, pressure: 0.5, width: 3, height: 4, button: 0,
+        buttons: 1, tiltX: -47, tiltY: 18, twist: 41, tangentialPressure: 0.25, clientX: 45, clientY: 60 };
+    canvas.dispatchEvent(new PointerEvent('pointerdown', base));
+    const move = new PointerEvent('pointermove', { ...base, button: -1 });
+    Object.defineProperty(move, 'getCoalescedEvents', {value: () => [0.25, 0.75].map((pressure, i) =>
+        new PointerEvent('pointermove', {...base, button: -1, pressure, clientX: 50 + i, buttons: 35}))});
+    canvas.dispatchEvent(move);
+    canvas.dispatchEvent(new PointerEvent('pointerup', {...base, pressure: 0, buttons: 0}));
+    canvas.dispatchEvent(new PointerEvent('pointerdown', {...base, pointerType: 'touch', pointerId: 36}));
+    const expected = [
+        [2,35,0.5,-47,18,41,3,4,0.25,0],
+        [2,35,0.25,-47,18,41,3,4,0.25,3],
+        [2,35,0.75,-47,18,41,3,4,0.25,3],
+        [2,35,0,-47,18,41,3,4,0.25,0],
+        [1,36,0.5,-47,18,41,3,4,null,0]
+    ];
+    if (JSON.stringify(samples.map(s => s.telemetry)) !== JSON.stringify(expected)
+        || samples[1].x >= samples[2].x || samples.some(e => !Number.isFinite(e.perfNowMs))) {
+        throw Error('Bad pointer samples: ' + JSON.stringify(samples));
+    }
+    result.textContent = 'PASS real pen pressure, contact, tilt, rotation, flags and ordered coalesced motion';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally {
+    app?.dispose();
+}
+</script>

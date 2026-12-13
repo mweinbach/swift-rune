@@ -92,6 +92,8 @@ extension Headless {
     public struct Disclosure<State> {
         private var key: String
         private var openValue: Bool
+        private var triggerKeyValue: String?
+        private var contentKeyValue: String?
         private var disabledValue: Bool = false
         private var labelText: String?
         private var triggerEl: El<State>?
@@ -109,6 +111,11 @@ extension Headless {
             f(&copy)
             return copy
         }
+
+        public func open(_ open: Bool) -> Self { with { $0.openValue = open } }
+        public func triggerKey(_ key: String) -> Self { with { $0.triggerKeyValue = kitNonblank(key) } }
+        public func contentKey(_ key: String) -> Self { with { $0.contentKeyValue = kitNonblank(key) } }
+        public func onToggleHandler(_ handler: TxHandler) -> Self { with { $0.acts.pressHandler(handler) } }
 
         /// Supplies the custom visual trigger element.
         public func trigger(_ trigger: El<State>) -> Self { with { $0.triggerEl = trigger } }
@@ -148,8 +155,8 @@ extension Headless {
 
         /// Builds the trigger and optional open content separately so the caller controls layout.
         public func buildParts() -> (trigger: El<State>, content: El<State>?) {
-            let triggerKey = "\(key)-trigger"
-            let contentKey = "\(key)-content"
+            let triggerKey = triggerKeyValue ?? "\(key)-trigger"
+            let contentKey = contentKeyValue ?? "\(key)-content"
             let enabled = !disabledValue
 
             var trigger = (triggerEl ?? el())

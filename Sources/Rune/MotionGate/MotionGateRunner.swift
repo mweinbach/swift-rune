@@ -254,6 +254,11 @@ public final class MotionGateRun<S>: @unchecked Sendable {
         rt.pointerUp(at: pos, at: rt.currentTime)
     }
 
+    /// Check the last sampled frame without advancing the simulation.
+    public func assertInvariant(_ element: String, ok: Bool, detail: String) {
+        rec.assertInvariant(element, ok: ok, detail: detail)
+    }
+
     public func finish() -> [MotionGateFinding] {
         motionGateCheck(rec)
     }
@@ -276,6 +281,18 @@ private enum MotionGateSampleHelper {
         let els = rt.elements()
         let frame = rec.frames
         rec.commits(scrolling: moved || rt.frameHadScrollSinceLastFrame || els.contains(where: \.scrolling), why: why)
+        var captured = renderFrame
+        if captured == nil, gridOverride == nil || rt.motionPixelProbes.isEmpty, let output = rt.lastFrameOutput {
+            // The reference frame publishes the element and hit-test geometry for this step.
+            // Capture the same painter stream without replacing that geometry with a second pass.
+            let elements = rt.lastElements, rects = rt.presentedRectByPath, scales = rt.presentedScales
+            let surfaces = rt.surfaces
+            captured = rt.buildRenderFrame(frameOut: output, now: rt.currentTime)
+            rt.lastElements = elements
+            rt.presentedRectByPath = rects
+            rt.presentedScales = scales
+            rt.surfaces = surfaces
+        }
         rec.sampleWith(els, paints: rt.paints())
 
         // Update NodeId -> path table for mounted nodes, keeping prior entries so leaving sources resolve.
@@ -323,19 +340,7 @@ private enum MotionGateSampleHelper {
         if let gridOverride {
             grid = gridOverride
         } else {
-            var frame = renderFrame
-            if frame == nil, let output = rt.lastFrameOutput {
-                // The reference frame publishes the element and hit-test geometry for this step.
-                // Capture the same painter stream without replacing that geometry with a second pass.
-                let elements = rt.lastElements, rects = rt.presentedRectByPath, scales = rt.presentedScales
-                let surfaces = rt.surfaces
-                frame = rt.buildRenderFrame(frameOut: output, now: rt.currentTime)
-                rt.lastElements = elements
-                rt.presentedRectByPath = rects
-                rt.presentedScales = scales
-                rt.surfaces = surfaces
-            }
-            let instances = frame?.instances ?? []
+            let instances = captured?.instances ?? []
             let glyphs = rt.motionRasterGlyphs ?? MotionGateRasterGlyphs()
             if let cached = telemetry.cachedGrid, cached.scale == rt.pixelScale, cached.glyphs == glyphs,
                cached.instances == instances {

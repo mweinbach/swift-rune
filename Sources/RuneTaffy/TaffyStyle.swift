@@ -1,25 +1,54 @@
 // MARK: - Compact storage
 
-/// Rune stores the upper half of an IEEE Float when its lower half is exactly zero.
-/// The caller keeps the full Float in extended storage for every other bit pattern.
-private struct ExactBFloat: Sendable, Hashable {
-    var bits: UInt16 = 0
+/// Lossless binary16 packing for the common layout values. Signed zeros
+/// and normal half-precision values survive bit for bit. All other values
+/// stay in Float storage, including subnormals, infinities and NaN payloads.
+/// Integer operations keep the representation available on WASI.
+internal struct ExactLayoutHalf: Sendable, Hashable {
+    let bits: UInt16
 
     @inline(__always)
-    init(bits: UInt16 = 0) { self.bits = bits }
+    init() { bits = 0 }
+
+    private init(bits: UInt16) { self.bits = bits }
+    static let one = Self(bits: 0x3C00)
 
     @inline(__always)
     init?(_ value: Float) {
-        guard value.bitPattern & 0xFFFF == 0 else { return nil }
-        bits = UInt16(value.bitPattern >> 16)
+        let raw = value.bitPattern
+        let sign = UInt16((raw >> 16) & 0x8000)
+        let magnitude = raw & 0x7FFF_FFFF
+        if magnitude == 0 {
+            bits = sign
+            return
+        }
+        let exponent = magnitude >> 23
+        guard exponent &- 113 <= 29, magnitude & 0x1FFF == 0 else { return nil }
+        bits = sign | UInt16((magnitude >> 13) - (112 << 10))
     }
 
     @inline(__always)
-    var value: Float { Float(bitPattern: UInt32(bits) << 16) }
+    var value: Float {
+        let sign = UInt32(bits & 0x8000) << 16
+        let magnitude = UInt32(bits & 0x7FFF)
+        let body: UInt32 = magnitude == 0 ? 0 : (magnitude << 13) + (112 << 23)
+        return Float(bitPattern: sign | body)
+    }
 
     @inline(__always)
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.value == rhs.value }
     func hash(into hasher: inout Hasher) { hasher.combine(value) }
+}
+
+private extension Size where T == ExactLayoutHalf {
+    @inline(__always)
+    init?(_ size: Size<Float>) {
+        guard let w = ExactLayoutHalf(size.width), let h = ExactLayoutHalf(size.height) else { return nil }
+        self.init(width: w, height: h)
+    }
+
+    @inline(__always)
+    var floats: Size<Float> { Size<Float>(width: width.value, height: height.value) }
 }
 
 private extension Dimension {
@@ -118,6 +147,7 @@ private struct StyleField {
     static let extendedBasis = Self(60, 1)
     static let basisNegative = Self(61, 1)
     static let extendedDims = Self(62, 1)
+    static let extendedPadding = Self(63, 1)
 }
 
 private struct StyleTags: Sendable, Hashable {
@@ -180,57 +210,266 @@ private struct GridFields: Sendable, Hashable {
     var gridTemplateColumns: [GridTemplateComponent] = []
     var gridAutoRows: [TrackSizingFunction] = []
     var gridAutoColumns: [TrackSizingFunction] = []
-    var gridAutoFlow = GridAutoFlow.row
     var gridTemplateAreas: [GridTemplateArea] = []
     var gridTemplateRowNames: [[String]] = []
     var gridTemplateColumnNames: [[String]] = []
-    var gridRow = Line<GridPlacement>(start: .auto, end: .auto)
-    var gridColumn = Line<GridPlacement>(start: .auto, end: .auto)
     static let defaults = Self()
 }
 
-/// Only allocated when a node uses a value outside the inline layout representation.
+/// Named grid lines, intrinsic dimensions, track arrays and unusual CSS values are
+/// allocated only on styles that use them. The compact box fields stay intact on upgrade.
+private struct FullStyleFields: Sendable, Hashable {
+    var size: Size<Dimension>? = nil
+    var minSize: Size<Dimension>? = nil
+    var maxSize: Size<Dimension>? = nil
+    var boxSizing: BoxSizing = .borderBox
+    var scrollbarWidth: Float = 0
+    var direction: Direction = .ltr
+    var textAlign: TextAlign = .auto
+    var itemIsTable: Bool = false
+    var itemIsReplaced: Bool = false
+    var itemIsCompressibleReplaced: Bool = false
+    var grid: GridFields = .defaults
+    var namedRow: Line<GridPlacement>?
+    var namedColumn: Line<GridPlacement>?
+    static let defaults = Self()
+}
+
+private enum NumericGridPlacement: Sendable, Hashable {
+    case auto
+    case line(Int16)
+    case span(UInt16)
+
+    init?(_ p: GridPlacement) {
+        switch p {
+        case .auto: self = .auto
+        case .line(let n): self = .line(n)
+        case .span(let n): self = .span(n)
+        case .namedLine, .namedSpan: return nil
+        }
+    }
+
+    var placement: GridPlacement {
+        switch self {
+        case .auto: .auto
+        case .line(let n): .line(n)
+        case .span(let n): .span(n)
+        }
+    }
+}
+
+/// A style requiring margins, absolute positioning, fractional padding or flex values or a
+/// numeric grid placement fits in one additional compact copy-on-write value.
 private struct ExtendedStyle: Sendable, Hashable {
+    var padding = Rect<Float>.zero
+    private var margins = Rect<Float>.zero
+    private var borders = Rect<Float>.zero
+    private var insets = Rect<Float>.zero
+    private var gaps = Size<Float>.zero
+    private var ratio: Float = 0
+    private var grow: Float = 0
+    private var shrink: Float = 0
+    private var row = Line<NumericGridPlacement>(start: .auto, end: .auto)
+    private var column = Line<NumericGridPlacement>(start: .auto, end: .auto)
+    var flexBasis: Dimension?
+    private var marginUnits: UInt8 = 0
+    private var insetUnits: UInt8 = 0b10101010
+    private var borderUnits: UInt8 = 0
+    private var flags: UInt8 = 0
+    var transientGrowthHeight: Bool {
+        get { flags & 64 != 0 }
+        set { flags = (flags & ~64) | (newValue ? 64 : 0) }
+    }
     var position: Position?
     var flexWrap: FlexWrap?
-    var boxSizing = BoxSizing.borderBox
-    var scrollbarWidth: Float = 0
-    var direction = Direction.ltr
-    var textAlign = TextAlign.auto
-    var size: Size<Dimension>?
-    var minSize: Size<Dimension>?
-    var maxSize: Size<Dimension>?
-    var aspectRatio: Float?
-    var margin = Rect<LengthPercentageAuto>(all: .zero)
-    var border = Rect<LengthPercentage>(all: .zero)
-    var inset = Rect<LengthPercentageAuto>(all: .auto)
-    var gap: Size<LengthPercentage>?
-    var flexGrow: Float?
-    var flexShrink: Float?
-    var flexBasis: Dimension?
     var justifyItems: JustifyItems?
     var justifySelf: JustifySelf?
-    var grid: [GridFields] = []
-    var itemIsTable = false
-    var itemIsReplaced = false
-    var itemIsCompressibleReplaced = false
     var contain = Contain.none
-
+    var gridAutoFlow = GridAutoFlow.row
+    private(set) var overflow: [FullStyleFields] = []
     static let defaults = Self()
+
+    private var full: FullStyleFields {
+        get { overflow.first ?? .defaults }
+        _modify {
+            if overflow.isEmpty { overflow = [.defaults] }
+            defer { if overflow[0] == .defaults { overflow = [] } }
+            yield &overflow[0]
+        }
+    }
+
+    @inline(__always)
+    private static func packed(_ rect: Rect<LengthPercentageAuto>) -> (Rect<Float>, UInt8) {
+        var units: UInt8 = 0
+        @inline(__always)
+        func pack(_ edge: LengthPercentageAuto, _ shift: UInt8) -> Float {
+            switch edge {
+            case .length(let value): return value
+            case .percent(let value): units |= 1 << shift; return value
+            case .auto: units |= 2 << shift; return 0
+            }
+        }
+        let values = Rect(left: pack(rect.left, 0), right: pack(rect.right, 2),
+                          top: pack(rect.top, 4), bottom: pack(rect.bottom, 6))
+        return (values, units)
+    }
+
+    @inline(__always)
+    private static func unpack(_ values: Rect<Float>, _ units: UInt8) -> Rect<LengthPercentageAuto> {
+        @inline(__always)
+        func edge(_ value: Float, _ shift: UInt8) -> LengthPercentageAuto {
+            switch (units >> shift) & 3 {
+            case 0: .length(value)
+            case 1: .percent(value)
+            default: .auto
+            }
+        }
+        return Rect(left: edge(values.left, 0), right: edge(values.right, 2),
+                    top: edge(values.top, 4), bottom: edge(values.bottom, 6))
+    }
+
+    var margin: Rect<LengthPercentageAuto> {
+        get { Self.unpack(margins, marginUnits) }
+        set { (margins, marginUnits) = Self.packed(newValue) }
+    }
+    var inset: Rect<LengthPercentageAuto> {
+        get { Self.unpack(insets, insetUnits) }
+        set { (insets, insetUnits) = Self.packed(newValue) }
+    }
+    var border: Rect<LengthPercentage> {
+        get {
+            Rect(left: LengthPercentage(borders.left, tag: borderUnits & 1),
+                 right: LengthPercentage(borders.right, tag: (borderUnits >> 1) & 1),
+                 top: LengthPercentage(borders.top, tag: (borderUnits >> 2) & 1),
+                 bottom: LengthPercentage(borders.bottom, tag: (borderUnits >> 3) & 1))
+        }
+        set {
+            let l = newValue.left.packed, r = newValue.right.packed
+            let t = newValue.top.packed, b = newValue.bottom.packed
+            borders = Rect(left: l.0, right: r.0, top: t.0, bottom: b.0)
+            borderUnits = l.1 | (r.1 << 1) | (t.1 << 2) | (b.1 << 3)
+        }
+    }
+    var gap: Size<LengthPercentage>? {
+        get {
+            guard flags & 4 != 0 else { return nil }
+            return Size(width: LengthPercentage(gaps.width, tag: flags & 1),
+                        height: LengthPercentage(gaps.height, tag: (flags >> 1) & 1))
+        }
+        set {
+            flags &= ~7
+            guard let newValue else { gaps = .zero; return }
+            let w = newValue.width.packed, h = newValue.height.packed
+            gaps = Size(width: w.0, height: h.0)
+            flags |= 4 | w.1 | (h.1 << 1)
+        }
+    }
+    var aspectRatio: Float? {
+        get { flags & 8 == 0 ? nil : ratio }
+        set { flags = (flags & ~8) | (newValue == nil ? 0 : 8); ratio = newValue ?? 0 }
+    }
+    var flexGrow: Float? {
+        get { flags & 16 == 0 ? nil : grow }
+        set { flags = (flags & ~16) | (newValue == nil ? 0 : 16); grow = newValue ?? 0 }
+    }
+    var flexShrink: Float? {
+        get { flags & 32 == 0 ? nil : shrink }
+        set { flags = (flags & ~32) | (newValue == nil ? 0 : 32); shrink = newValue ?? 0 }
+    }
+    var gridRow: Line<GridPlacement> {
+        get {
+            if let named = overflow.first?.namedRow { return named }
+            return Line(start: row.start.placement, end: row.end.placement)
+        }
+        set {
+            if let start = NumericGridPlacement(newValue.start), let end = NumericGridPlacement(newValue.end) {
+                row = Line(start: start, end: end)
+                if overflow.first?.namedRow != nil { full.namedRow = nil }
+            } else {
+                row = Line(start: .auto, end: .auto)
+                full.namedRow = newValue
+            }
+        }
+    }
+    var gridColumn: Line<GridPlacement> {
+        get {
+            if let named = overflow.first?.namedColumn { return named }
+            return Line(start: column.start.placement, end: column.end.placement)
+        }
+        set {
+            if let start = NumericGridPlacement(newValue.start), let end = NumericGridPlacement(newValue.end) {
+                column = Line(start: start, end: end)
+                if overflow.first?.namedColumn != nil { full.namedColumn = nil }
+            } else {
+                column = Line(start: .auto, end: .auto)
+                full.namedColumn = newValue
+            }
+        }
+    }
+    var size: Size<Dimension>? {
+        get { overflow.first?.size }
+        set { full.size = newValue }
+    }
+    var minSize: Size<Dimension>? {
+        get { overflow.first?.minSize }
+        set { full.minSize = newValue }
+    }
+    var maxSize: Size<Dimension>? {
+        get { overflow.first?.maxSize }
+        set { full.maxSize = newValue }
+    }
+    var boxSizing: BoxSizing {
+        get { overflow.first?.boxSizing ?? .borderBox }
+        set { full.boxSizing = newValue }
+    }
+    var scrollbarWidth: Float {
+        get { overflow.first?.scrollbarWidth ?? 0 }
+        set { full.scrollbarWidth = newValue }
+    }
+    var direction: Direction {
+        get { overflow.first?.direction ?? .ltr }
+        set { full.direction = newValue }
+    }
+    var textAlign: TextAlign {
+        get { overflow.first?.textAlign ?? .auto }
+        set { full.textAlign = newValue }
+    }
+    var itemIsTable: Bool {
+        get { overflow.first?.itemIsTable ?? false }
+        set { full.itemIsTable = newValue }
+    }
+    var itemIsReplaced: Bool {
+        get { overflow.first?.itemIsReplaced ?? false }
+        set { full.itemIsReplaced = newValue }
+    }
+    var itemIsCompressibleReplaced: Bool {
+        get { overflow.first?.itemIsCompressibleReplaced ?? false }
+        set { full.itemIsCompressibleReplaced = newValue }
+    }
+    var grid: GridFields {
+        get { overflow.first?.grid ?? .defaults }
+        _modify { yield &full.grid }
+    }
 }
 
-/// Flexbox, grid, block and out-of-flow layout style. A typical Rune node fits in a single
-/// 64-byte cache line on a 64-bit host; uncommon CSS properties have copy-on-write storage.
+/// Exact storage tier, used for retained-layout memory diagnostics.
+enum StyleStorageTier: Equatable {
+    case inline, boxModel, full
+}
+
+/// Flexbox, grid, block and out-of-flow layout style. A typical style
+/// occupies 48 bytes on a 64-bit host. Less common properties and values
+/// that require additional precision use copy-on-write storage.
 public struct TaffyStyle: Sendable, Equatable, Hashable {
     private var tags = StyleTags()
     private var sizeValues = Size<Float>.zero
-    private var minValues = Size<Float>.zero
-    private var maxValues = Size<Float>.zero
-    private var paddingValues = Rect<Float>.zero
-    private var gapWidth = ExactBFloat()
-    private var gapHeight = ExactBFloat()
-    private var grow = ExactBFloat()
-    private var shrink = ExactBFloat(bits: 0x3F80)
+    private var minValues = Size(width: ExactLayoutHalf(), height: ExactLayoutHalf())
+    private var maxValues = Size(width: ExactLayoutHalf(), height: ExactLayoutHalf())
+    private var paddingValues = Rect(all: ExactLayoutHalf())
+    private var gapWidth = ExactLayoutHalf()
+    private var gapHeight = ExactLayoutHalf()
+    private var grow = ExactLayoutHalf()
+    private var shrink = ExactLayoutHalf.one
     // The empty array uses Swift's shared singleton. A single value uses native copy-on-write,
     // so copying or sending a style never exposes shared mutable fields.
     private var extra: [ExtendedStyle] = []
@@ -275,30 +514,19 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         get: (GridFields) -> T,
         set: (inout GridFields, T) -> Void
     ) {
-        if value == normal {
-            guard !extra.isEmpty, !extra[0].grid.isEmpty, get(extra[0].grid[0]) != normal else { return }
-            set(&extra[0].grid[0], value)
-            if extra[0].grid[0] == .defaults {
-                extra[0].grid = []
-                if extra[0] == ExtendedStyle.defaults { extra = [] }
-            }
-        } else {
-            if extra.isEmpty { extra = [.defaults] }
-            if extra[0].grid.isEmpty { extra[0].grid = [.defaults] }
-            set(&extra[0].grid[0], value)
-        }
+        setExtendedValue(value, default: normal, get: { get($0.grid) }, set: { set(&$0.grid, $1) })
     }
 
     @inline(__always)
     private mutating func setDimensionSlot(
         _ newValue: Size<Dimension>,
         shift: Int,
-        setInline: (inout TaffyStyle, Size<Float>) -> Void,
+        setInline: (inout TaffyStyle, Size<Float>) -> Bool,
         getExtended: (ExtendedStyle) -> Size<Dimension>?,
         setExtended: (inout ExtendedStyle, Size<Dimension>?) -> Void
     ) {
-        if let (w, wt) = newValue.width.packedHot, let (h, ht) = newValue.height.packedHot {
-            setInline(&self, Size(width: w, height: h))
+        if let (w, wt) = newValue.width.packedHot, let (h, ht) = newValue.height.packedHot,
+           setInline(&self, Size(width: w, height: h)) {
             tags[StyleField(shift, 4)] = wt | (ht << 2)
             if tags[.extendedDims] != 0 {
                 setExtendedValue(nil, default: nil, get: getExtended, set: setExtended)
@@ -307,7 +535,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
                 tags[.extendedDims] = stillExtended ? 1 : 0
             }
         } else {
-            setInline(&self, .zero)
+            _ = setInline(&self, .zero)
             tags[StyleField(shift, 4)] = 0b10_10
             setExtendedValue(newValue, default: nil, get: getExtended, set: setExtended)
             tags[.extendedDims] = 1
@@ -370,7 +598,10 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         set {
             setDimensionSlot(
                 newValue, shift: 0,
-                setInline: { $0.sizeValues = $1 },
+                setInline: { style, pair in
+                    style.sizeValues = pair
+                    return true
+                },
                 getExtended: { $0.size },
                 setExtended: { $0.size = $1 }
             )
@@ -379,12 +610,16 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
     public var minSize: Size<Dimension> {
         get {
             if tags[.extendedDims] != 0, let extended = extra[0].minSize { return extended }
-            return tags.dimensions(minValues, at: 4)
+            return tags.dimensions(minValues.floats, at: 4)
         }
         set {
             setDimensionSlot(
                 newValue, shift: 4,
-                setInline: { $0.minValues = $1 },
+                setInline: { style, pair in
+                    guard let packed = Size<ExactLayoutHalf>(pair) else { return false }
+                    style.minValues = packed
+                    return true
+                },
                 getExtended: { $0.minSize },
                 setExtended: { $0.minSize = $1 }
             )
@@ -393,12 +628,16 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
     public var maxSize: Size<Dimension> {
         get {
             if tags[.extendedDims] != 0, let extended = extra[0].maxSize { return extended }
-            return tags.dimensions(maxValues, at: 8)
+            return tags.dimensions(maxValues.floats, at: 8)
         }
         set {
             setDimensionSlot(
                 newValue, shift: 8,
-                setInline: { $0.maxValues = $1 },
+                setInline: { style, pair in
+                    guard let packed = Size<ExactLayoutHalf>(pair) else { return false }
+                    style.maxValues = packed
+                    return true
+                },
                 getExtended: { $0.maxSize },
                 setExtended: { $0.maxSize = $1 }
             )
@@ -406,16 +645,29 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
     }
     public var padding: Rect<LengthPercentage> {
         get {
-            Rect(left: LengthPercentage(paddingValues.left, tag: tags[StyleField(12, 1)]),
-                 right: LengthPercentage(paddingValues.right, tag: tags[StyleField(13, 1)]),
-                 top: LengthPercentage(paddingValues.top, tag: tags[StyleField(14, 1)]),
-                 bottom: LengthPercentage(paddingValues.bottom, tag: tags[StyleField(15, 1)]))
+            let values = inlinePaddingValues
+            return Rect(left: LengthPercentage(values.left, tag: tags[StyleField(12, 1)]),
+                        right: LengthPercentage(values.right, tag: tags[StyleField(13, 1)]),
+                        top: LengthPercentage(values.top, tag: tags[StyleField(14, 1)]),
+                        bottom: LengthPercentage(values.bottom, tag: tags[StyleField(15, 1)]))
         }
         set {
-            (paddingValues.left, tags[StyleField(12, 1)]) = newValue.left.packed
-            (paddingValues.right, tags[StyleField(13, 1)]) = newValue.right.packed
-            (paddingValues.top, tags[StyleField(14, 1)]) = newValue.top.packed
-            (paddingValues.bottom, tags[StyleField(15, 1)]) = newValue.bottom.packed
+            let l = newValue.left.packed, r = newValue.right.packed
+            let t = newValue.top.packed, b = newValue.bottom.packed
+            tags[StyleField(12, 4)] = l.1 | (r.1 << 1) | (t.1 << 2) | (b.1 << 3)
+            if let left = ExactLayoutHalf(l.0), let right = ExactLayoutHalf(r.0),
+               let top = ExactLayoutHalf(t.0), let bottom = ExactLayoutHalf(b.0) {
+                paddingValues = Rect(left: left, right: right, top: top, bottom: bottom)
+                if tags[.extendedPadding] != 0 {
+                    setExtendedValue(.zero, default: .zero, get: { $0.padding }, set: { $0.padding = $1 })
+                    tags[.extendedPadding] = 0
+                }
+            } else {
+                paddingValues = Rect(all: ExactLayoutHalf())
+                let values = Rect(left: l.0, right: r.0, top: t.0, bottom: b.0)
+                setExtendedValue(values, default: .zero, get: { $0.padding }, set: { $0.padding = $1 })
+                tags[.extendedPadding] = 1
+            }
         }
     }
     public var gap: Size<LengthPercentage> {
@@ -427,7 +679,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         set {
             let (width, widthTag) = newValue.width.packed
             let (height, heightTag) = newValue.height.packed
-            if let w = ExactBFloat(width), let h = ExactBFloat(height) {
+            if let w = ExactLayoutHalf(width), let h = ExactLayoutHalf(height) {
                 gapWidth = w
                 gapHeight = h
                 tags[.gapWidth] = widthTag
@@ -437,8 +689,8 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
                     tags[.extendedGap] = 0
                 }
             } else {
-                gapWidth = ExactBFloat()
-                gapHeight = ExactBFloat()
+                gapWidth = ExactLayoutHalf()
+                gapHeight = ExactLayoutHalf()
                 tags[.gapWidth] = 0
                 tags[.gapHeight] = 0
                 setExtendedValue(newValue, default: nil, get: { $0.gap }, set: { $0.gap = $1 })
@@ -488,20 +740,26 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         @inline(__always) get { tags[.wholeRows] != 0 }
         @inline(__always) set { tags[.wholeRows] = newValue ? 1 : 0 }
     }
+    /// An animation supplies this child's exact measured slot for one
+    /// layout pass. Its parent still rounds every ordinary sibling.
+    package var transientGrowthHeight: Bool {
+        get { !extra.isEmpty && extra[0].transientGrowthHeight }
+        set { setExtendedValue(newValue, default: false, get: { $0.transientGrowthHeight }, set: { $0.transientGrowthHeight = $1 }) }
+    }
     public var isWholeRowsColumn: Bool {
         wholeRows && display == .flex && flexDirection == .column && tags[.wrap] == 0
     }
     public var flexGrow: Float {
         get { tags[.extendedGrow] == 0 ? grow.value : extra[0].flexGrow! }
         set {
-            if let packed = ExactBFloat(newValue) {
+            if let packed = ExactLayoutHalf(newValue) {
                 grow = packed
                 if tags[.extendedGrow] != 0 {
                     setExtendedValue(nil, default: nil, get: { $0.flexGrow }, set: { $0.flexGrow = $1 })
                     tags[.extendedGrow] = 0
                 }
             } else {
-                grow = ExactBFloat()
+                grow = ExactLayoutHalf()
                 setExtendedValue(newValue, default: nil, get: { $0.flexGrow }, set: { $0.flexGrow = $1 })
                 tags[.extendedGrow] = 1
             }
@@ -510,14 +768,14 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
     public var flexShrink: Float {
         get { tags[.extendedShrink] == 0 ? shrink.value : extra[0].flexShrink! }
         set {
-            if let packed = ExactBFloat(newValue) {
+            if let packed = ExactLayoutHalf(newValue) {
                 shrink = packed
                 if tags[.extendedShrink] != 0 {
                     setExtendedValue(nil, default: nil, get: { $0.flexShrink }, set: { $0.flexShrink = $1 })
                     tags[.extendedShrink] = 0
                 }
             } else {
-                shrink = ExactBFloat()
+                shrink = ExactLayoutHalf()
                 setExtendedValue(newValue, default: nil, get: { $0.flexShrink }, set: { $0.flexShrink = $1 })
                 tags[.extendedShrink] = 1
             }
@@ -610,44 +868,44 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         set { setExtendedValue(newValue, default: nil, get: { $0.justifySelf }, set: { $0.justifySelf = $1 }) }
     }
     public var gridTemplateRows: [GridTemplateComponent] {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? [] : extra[0].grid[0].gridTemplateRows }
+        get { extra.isEmpty ? [] : extra[0].grid.gridTemplateRows }
         set { setGridValue(newValue, default: [], get: { $0.gridTemplateRows }, set: { $0.gridTemplateRows = $1 }) }
     }
     public var gridTemplateColumns: [GridTemplateComponent] {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? [] : extra[0].grid[0].gridTemplateColumns }
+        get { extra.isEmpty ? [] : extra[0].grid.gridTemplateColumns }
         set { setGridValue(newValue, default: [], get: { $0.gridTemplateColumns }, set: { $0.gridTemplateColumns = $1 }) }
     }
     public var gridAutoRows: [TrackSizingFunction] {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? [] : extra[0].grid[0].gridAutoRows }
+        get { extra.isEmpty ? [] : extra[0].grid.gridAutoRows }
         set { setGridValue(newValue, default: [], get: { $0.gridAutoRows }, set: { $0.gridAutoRows = $1 }) }
     }
     public var gridAutoColumns: [TrackSizingFunction] {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? [] : extra[0].grid[0].gridAutoColumns }
+        get { extra.isEmpty ? [] : extra[0].grid.gridAutoColumns }
         set { setGridValue(newValue, default: [], get: { $0.gridAutoColumns }, set: { $0.gridAutoColumns = $1 }) }
     }
     public var gridAutoFlow: GridAutoFlow {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? .row : extra[0].grid[0].gridAutoFlow }
-        set { setGridValue(newValue, default: .row, get: { $0.gridAutoFlow }, set: { $0.gridAutoFlow = $1 }) }
+        get { extra.isEmpty ? .row : extra[0].gridAutoFlow }
+        set { setExtendedValue(newValue, default: .row, get: { $0.gridAutoFlow }, set: { $0.gridAutoFlow = $1 }) }
     }
     public var gridTemplateAreas: [GridTemplateArea] {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? [] : extra[0].grid[0].gridTemplateAreas }
+        get { extra.isEmpty ? [] : extra[0].grid.gridTemplateAreas }
         set { setGridValue(newValue, default: [], get: { $0.gridTemplateAreas }, set: { $0.gridTemplateAreas = $1 }) }
     }
     public var gridTemplateRowNames: [[String]] {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? [] : extra[0].grid[0].gridTemplateRowNames }
+        get { extra.isEmpty ? [] : extra[0].grid.gridTemplateRowNames }
         set { setGridValue(newValue, default: [], get: { $0.gridTemplateRowNames }, set: { $0.gridTemplateRowNames = $1 }) }
     }
     public var gridTemplateColumnNames: [[String]] {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? [] : extra[0].grid[0].gridTemplateColumnNames }
+        get { extra.isEmpty ? [] : extra[0].grid.gridTemplateColumnNames }
         set { setGridValue(newValue, default: [], get: { $0.gridTemplateColumnNames }, set: { $0.gridTemplateColumnNames = $1 }) }
     }
     public var gridRow: Line<GridPlacement> {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? Line(start: .auto, end: .auto) : extra[0].grid[0].gridRow }
-        set { setGridValue(newValue, default: Line(start: .auto, end: .auto), get: { $0.gridRow }, set: { $0.gridRow = $1 }) }
+        get { extra.isEmpty ? Line(start: .auto, end: .auto) : extra[0].gridRow }
+        set { setExtendedValue(newValue, default: Line(start: .auto, end: .auto), get: { $0.gridRow }, set: { $0.gridRow = $1 }) }
     }
     public var gridColumn: Line<GridPlacement> {
-        get { extra.isEmpty || extra[0].grid.isEmpty ? Line(start: .auto, end: .auto) : extra[0].grid[0].gridColumn }
-        set { setGridValue(newValue, default: Line(start: .auto, end: .auto), get: { $0.gridColumn }, set: { $0.gridColumn = $1 }) }
+        get { extra.isEmpty ? Line(start: .auto, end: .auto) : extra[0].gridColumn }
+        set { setExtendedValue(newValue, default: Line(start: .auto, end: .auto), get: { $0.gridColumn }, set: { $0.gridColumn = $1 }) }
     }
     public var itemIsTable: Bool {
         get { extra.isEmpty ? false : extra[0].itemIsTable }
@@ -697,7 +955,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         var style = Self()
         style.position = .relative
         style.flexDirection = direction
-        style.shrink = ExactBFloat()
+        style.shrink = ExactLayoutHalf()
         return style
     }
 
@@ -791,17 +1049,51 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         self.contain = contain
     }
 
+    var storageTier: StyleStorageTier {
+        guard let model = extra.first else { return .inline }
+        return model.overflow.isEmpty ? .boxModel : .full
+    }
+
+    static var boxModelBytes: Int { MemoryLayout<ExtendedStyle>.stride }
+
+    /// Shared copy-on-write storage is counted once across a retained tree.
+    func heapBytes(seen: inout Set<UnsafeRawPointer>) -> Int {
+        guard !extra.isEmpty else { return 0 }
+        func mark<T>(_ array: [T]) -> Bool {
+            guard !array.isEmpty else { return false }
+            return array.withUnsafeBufferPointer { seen.insert(UnsafeRawPointer($0.baseAddress!)).inserted }
+        }
+        func charge<T>(_ array: [T]) -> Int {
+            mark(array) ? array.capacity * MemoryLayout<T>.stride : 0
+        }
+        guard mark(extra) else { return 0 }
+        var bytes = MemoryLayout<ExtendedStyle>.stride
+        guard mark(extra[0].overflow) else { return bytes }
+        bytes += MemoryLayout<FullStyleFields>.stride
+        let fields = extra[0].grid
+        bytes += charge(fields.gridTemplateRows) + charge(fields.gridTemplateColumns)
+        bytes += charge(fields.gridAutoRows) + charge(fields.gridAutoColumns)
+        bytes += charge(fields.gridTemplateAreas)
+        bytes += charge(fields.gridTemplateRowNames) + charge(fields.gridTemplateColumnNames)
+        for names in fields.gridTemplateRowNames { bytes += charge(names) }
+        for names in fields.gridTemplateColumnNames { bytes += charge(names) }
+        return bytes
+    }
+
     public func heapBytes() -> Int {
         guard !extra.isEmpty else { return 0 }
         let bytes = MemoryLayout<ExtendedStyle>.stride
-        guard let fields = extra[0].grid.first else { return bytes }
-        return bytes + MemoryLayout<GridFields>.stride + fields.gridTemplateRows.capacity * MemoryLayout<GridTemplateComponent>.stride
+        guard let full = extra[0].overflow.first else { return bytes }
+        let fields = full.grid
+        return bytes + MemoryLayout<FullStyleFields>.stride + fields.gridTemplateRows.capacity * MemoryLayout<GridTemplateComponent>.stride
             + fields.gridTemplateColumns.capacity * MemoryLayout<GridTemplateComponent>.stride
             + fields.gridAutoRows.capacity * MemoryLayout<TrackSizingFunction>.stride
             + fields.gridAutoColumns.capacity * MemoryLayout<TrackSizingFunction>.stride
             + fields.gridTemplateAreas.capacity * MemoryLayout<GridTemplateArea>.stride
             + fields.gridTemplateRowNames.capacity * MemoryLayout<[String]>.stride
             + fields.gridTemplateColumnNames.capacity * MemoryLayout<[String]>.stride
+            + fields.gridTemplateRowNames.reduce(0) { $0 + $1.capacity * MemoryLayout<String>.stride }
+            + fields.gridTemplateColumnNames.reduce(0) { $0 + $1.capacity * MemoryLayout<String>.stride }
     }
 
     // MARK: - Mutating Setters (matching rune_taffy::style::setters)
@@ -941,16 +1233,49 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
 
     @inlinable
     public mutating func setEqualColumns(_ n: Int) {
-        display = .grid
+        if display != .none { display = .grid }
         gridTemplateColumns = Array(repeating: .fr(1.0), count: Swift.max(1, n))
+    }
+
+    @inlinable
+    public mutating func setEqualRows(_ n: Int) {
+        if display != .none { display = .grid }
+        gridTemplateRows = Array(repeating: .fr(1.0), count: Swift.max(1, n))
     }
 
     /// A grid of these columns, each `(min, share)`: `minmax(min, share fr)`, or exactly `min`
     /// with no share. Rows are automatic.
     @inlinable
     public mutating func setGridColumns(_ tracks: [(Float, Float)]) {
-        display = .grid
-        gridTemplateColumns = tracks.map { (minWidth, share) in
+        if display != .none { display = .grid }
+        gridTemplateColumns = Self.gridTracks(tracks)
+    }
+
+    @inlinable
+    public mutating func setGridRows(_ tracks: [(Float, Float)]) {
+        if display != .none { display = .grid }
+        gridTemplateRows = Self.gridTracks(tracks)
+    }
+
+    @inlinable
+    public mutating func setGridColumnTracks(_ tracks: [TrackSizingFunction]) {
+        if display != .none { display = .grid }
+        gridTemplateColumns = tracks.map(GridTemplateComponent.single)
+    }
+
+    @inlinable
+    public mutating func setGridRowTracks(_ tracks: [TrackSizingFunction]) {
+        if display != .none { display = .grid }
+        gridTemplateRows = tracks.map(GridTemplateComponent.single)
+    }
+
+    @inlinable public mutating func setGridAutoFlow(_ flow: GridAutoFlow) { gridAutoFlow = flow }
+    @inlinable public mutating func setJustifySelf(_ alignment: JustifySelf?) { justifySelf = alignment }
+    @inlinable public mutating func setJustifyItems(_ alignment: JustifyItems) { justifyItems = alignment }
+
+    @usableFromInline
+    internal static func gridTracks(_ tracks: [(Float, Float)]) -> [GridTemplateComponent] {
+        tracks.map { (minWidth, share) in
             let clampedMin: Float = minWidth.isFinite ? Swift.max(minWidth, 0.0) : 0.0
             if share.isFinite && share > 0.0 {
                 return .minmax(.length(clampedMin), .fr(share))
@@ -958,6 +1283,11 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
                 return .length(clampedMin)
             }
         }
+    }
+
+    /// Span all explicit columns, keeping the row available for automatic placement.
+    public mutating func setGridColumnFull() {
+        gridColumn = Line(start: .line(1), end: .line(-1))
     }
 
     /// In a grid, over columns `col..<(col + cols)` and rows `row..<(row + rows)` (0-based).
@@ -970,13 +1300,27 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
     }
 
     @usableFromInline
+    internal static func autoTracks(_ count: RepetitionCount, minimum: Float) -> [GridTemplateComponent] {
+        guard minimum.isFinite, minimum > 0 else { return [.fr(1.0)] }
+        return [.repeat(count, [.minmax(.length(minimum), .fr(1.0))])]
+    }
+
+    @usableFromInline
     internal mutating func setAutoColumns(_ count: RepetitionCount, minWidth: Float) {
-        display = .grid
-        if minWidth.isFinite && minWidth > 0 {
-            gridTemplateColumns = [.repeat(count, [.minmax(.length(minWidth), .fr(1.0))])]
-        } else {
-            gridTemplateColumns = [.fr(1.0)]
-        }
+        if display != .none { display = .grid }
+        gridTemplateColumns = Self.autoTracks(count, minimum: minWidth)
+    }
+
+    @inlinable
+    public mutating func setAutoFitRows(_ minHeight: Float) {
+        if display != .none { display = .grid }
+        gridTemplateRows = Self.autoTracks(.autoFit, minimum: minHeight)
+    }
+
+    @inlinable
+    public mutating func setAutoFillRows(_ minHeight: Float) {
+        if display != .none { display = .grid }
+        gridTemplateRows = Self.autoTracks(.autoFill, minimum: minHeight)
     }
 
     @inlinable
@@ -991,8 +1335,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
 
     @inlinable
     public mutating func setGridCell(_ column: Int) {
-        gridColumn = Line(start: .line(Int16(column) + 1), end: .span(1))
-        gridRow = Line(start: .line(1), end: .span(1))
+        setGridPlace(column, 1, 0, 1)
     }
 
     @inlinable
@@ -1061,9 +1404,18 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
     }
 
     /// Moves this style's outer box sizing and placement onto a fresh column wrapper style and
-    /// resets this style's outer box to fill that column (`flex: 1 1 auto`, `minSize: 0`).
+    /// resets the inner box to fill it. A zero basis prevents a definite
+    /// viewport from sizing itself to its contents. Keep intrinsic height
+    /// for auto-height horizontal scrollports and max-height popovers.
     /// The wrapper keeps `overflow` too, matching upstream `CompactStyle::take_box_placement`.
     public mutating func takeBoxPlacement() -> TaffyStyle {
+        func definite(_ dimension: Dimension) -> Bool {
+            switch dimension {
+            case .length(let n), .percent(let n): return n.isFinite
+            default: return false
+            }
+        }
+        let zeroBasis = definite(size.height) || (overflow.y == .scroll && definite(flexBasis))
         let usesInlinePlacement = extra.isEmpty && display != .grid
         var outer = TaffyStyle.default
         outer.display = display == .none ? .none : .flex
@@ -1084,9 +1436,8 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         outer.gridRow = gridRow
         outer.gridColumn = gridColumn
 
-        if usesInlinePlacement || display == .none {
-            display = .flex
-        }
+        if display == .none { setHidden(false) }
+        else if usesInlinePlacement { display = .flex }
         position = .relative
         inset = Rect(all: .auto)
         size = Size(width: .auto, height: .auto)
@@ -1095,7 +1446,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         margin = Rect(all: .zero)
         flexGrow = 1.0
         flexShrink = 1.0
-        flexBasis = .auto
+        flexBasis = zeroBasis ? .zero : .auto
         alignSelf = nil
         justifySelf = nil
         aspectRatio = nil
@@ -1104,14 +1455,34 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         return outer
     }
 
+    @inlinable public mutating func setContain(_ flags: Contain) { contain = flags }
+
+    public var isHidden: Bool { display == .none }
+
+    /// Display suppression preserves the container's tracks while hidden.
+    public mutating func setHidden(_ hidden: Bool) {
+        if hidden { display = .none }
+        else if display == .none { display = hasGridTracks ? .grid : .flex }
+    }
+
+    private var hasGridTracks: Bool {
+        !gridTemplateRows.isEmpty || !gridTemplateColumns.isEmpty ||
+        !gridAutoRows.isEmpty || !gridAutoColumns.isEmpty || !gridTemplateAreas.isEmpty ||
+        !gridTemplateColumnNames.isEmpty || !gridTemplateRowNames.isEmpty
+    }
+
     // MARK: - Box Sizing Helpers
 
     /// Applied only to the style copy seen by the parent flex column, before box-sizing adjustments.
     internal mutating func roundAbsoluteRowHeights() {
         if tags[.extendedDims] == 0 {
             if tags[StyleField(2, 2)] == 0 { sizeValues.height = (sizeValues.height + 0.5).rounded(.down) }
-            if tags[StyleField(6, 2)] == 0 { minValues.height = (minValues.height + 0.5).rounded(.down) }
-            if tags[StyleField(10, 2)] == 0 { maxValues.height = (maxValues.height + 0.5).rounded(.down) }
+            if tags[StyleField(6, 2)] == 0 {
+                minSize.height = .length((minValues.height.value + 0.5).rounded(.down))
+            }
+            if tags[StyleField(10, 2)] == 0 {
+                maxSize.height = .length((maxValues.height.value + 0.5).rounded(.down))
+            }
         } else {
             if case .length(let h) = size.height { size.height = .length((h + 0.5).rounded(.down)) }
             if case .length(let h) = minSize.height { minSize.height = .length((h + 0.5).rounded(.down)) }
@@ -1147,7 +1518,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
                 height: extended.height.maybeResolve(parent.height).map { $0 + adjustment.height }
             )
         }
-        return tags.resolve(minValues, at: 4, parent: parent, adjustment: adjustment)
+        return tags.resolve(minValues.floats, at: 4, parent: parent, adjustment: adjustment)
     }
 
     internal func resolveMaxSize(parent: Size<Float?>, adjustment: Size<Float>) -> Size<Float?> {
@@ -1157,7 +1528,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
                 height: extended.height.maybeResolve(parent.height).map { $0 + adjustment.height }
             )
         }
-        return tags.resolve(maxValues, at: 8, parent: parent, adjustment: adjustment)
+        return tags.resolve(maxValues.floats, at: 8, parent: parent, adjustment: adjustment)
     }
 
     @inline(__always)
@@ -1167,11 +1538,12 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
 
     @inline(__always)
     internal var inlinePaddingValues: Rect<Float> {
-        paddingValues
+        if tags[.extendedPadding] != 0 { return extra[0].padding }
+        return paddingValues.map { $0.value }
     }
 
     internal func resolvedPadding(parentWidth: Float?) -> Rect<Float> {
-        if !tags.hasPercentPadding { return paddingValues }
+        if !tags.hasPercentPadding { return inlinePaddingValues }
         return padding.map { $0.resolveOrZero(parentWidth) }
     }
 

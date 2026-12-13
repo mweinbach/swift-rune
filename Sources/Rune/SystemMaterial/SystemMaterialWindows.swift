@@ -126,6 +126,8 @@ public struct WindowsMaterialInputs: Sendable, Equatable {
     /// the `topmost = false` target slot for an external compositor and disabling Rune's
     /// built-in Windows system materials on this window (`#2970`).
     public var compositionTopmost: Bool
+    /// Raising the UI target would cover a mounted native child HWND.
+    public var hasNativeViews: Bool
     public var effects: WindowsEffectsPolicy
 
     public init(
@@ -140,6 +142,7 @@ public struct WindowsMaterialInputs: Sendable, Equatable {
         mode: MaterialMode = .auto,
         hasHandover: Bool = true,
         compositionTopmost: Bool = false,
+        hasNativeViews: Bool = false,
         effects: WindowsEffectsPolicy = .enabled
     ) {
         self.transparent = transparent
@@ -153,13 +156,14 @@ public struct WindowsMaterialInputs: Sendable, Equatable {
         self.mode = mode
         self.hasHandover = hasHandover
         self.compositionTopmost = compositionTopmost
+        self.hasNativeViews = hasNativeViews
         self.effects = effects
     }
 }
 
 /// Pure 11-precondition eligibility rule for Windows 11 `El.systemMaterial` (`windows::eligible`, `#2970`).
 public func isWindowsMaterialEligible(_ inputs: WindowsMaterialInputs) -> Bool {
-    guard inputs.transparent && !inputs.compositionTopmost else { return false }
+    guard inputs.transparent && !inputs.compositionTopmost && !inputs.hasNativeViews else { return false }
     guard let build = inputs.build, build >= WINDOWS_MIN_HOST_BACKDROP_BUILD else { return false }
     guard inputs.swapchain == .dxgiFromVisual else { return false }
     guard inputs.alphaMode == .preMultiplied else { return false }
@@ -204,6 +208,14 @@ public func parseWindowsBoolEnv(_ value: String?) -> Bool {
     switch value?.trimmingCharacters(in: .whitespacesAndNewlines) {
     case "1", "true", "TRUE", "yes", "YES": return true
     default: return false
+    }
+}
+
+enum WindowsOverlayDiagnostics {
+    static let omitLayered = omitLayered(in: ProcessInfo.processInfo.environment)
+
+    static func omitLayered(in environment: [String: String]) -> Bool {
+        parseWindowsBoolEnv(environment["RUNE_WIN_OVERLAY_NO_LAYERED"])
     }
 }
 

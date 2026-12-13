@@ -1,27 +1,8 @@
 import Foundation
 
-// =============================================================================
-// Exclusive-keyboard stall watchdog for Wayland layer-shell overlays
-// (`platform/layer_shell_machine/key_watchdog.rs`, `d4c1ed6d1`; healthy-loop test `4044abdb7`).
-//
-// With `KeyboardInteractivity::Exclusive`, the compositor routes every key to the layer surface
-// until the surface releases interactivity or closes. If the overlay's event loop stalls while
-// holding exclusive keys, the rest of the desktop loses keyboard input.
-//
-// The watchdog pairs a pure state machine (`State` / `Event` / `Effect` / `step`) with a
-// background thread spawned lazily on the first exclusive hold:
-// - `disarmed`: parked on a condition variable until armed or stopped.
-// - `monitoring(turn)`: waits half of `stallTimeout`. If the heartbeat advanced, refreshes `turn`;
-//   otherwise moves to `probing(turn)` and wakes the loop so an idle-but-healthy loop turns once.
-// - `probing(turn)`: waits the remaining half. If the loop turned, returns to `monitoring`;
-//   otherwise moves to `released`, runs the release callback under the watchdog lock, sets a
-//   lock-free `releasedPending` flag, and wakes the loop once so resume reconciles focus even on
-//   compositors that emit no `wl_keyboard.leave`.
-// - `released`: disarmed until the loop acknowledges, `requestKeys` re-arms, `releaseKeys`
-//   disarms, or the surface stops.
-// - `stopped`: terminal; the thread exits and `stop()` joins before any Wayland proxy is destroyed.
-// =============================================================================
-
+/// The Wayland driver only times stalls when the socket has unread input.
+/// If the loop advances, drains the socket, or has secure focus, it keeps
+/// the exclusive hold. Hosts without a socket retain the two-stage probe.
 public enum LayerShellKeyWatchdog {
     /// Maximum time an overlay's event loop may stop turning while holding `.exclusive` keys
     /// before Rune releases exclusive keyboard interactivity back to the compositor.
@@ -30,8 +11,10 @@ public enum LayerShellKeyWatchdog {
     public enum State: Sendable, Equatable {
         /// Not monitoring: the surface does not hold exclusive keyboard interactivity.
         case disarmed
-        /// Monitoring an exclusive hold starting from heartbeat `turn` (first half-interval).
+        /// Park until unread input, a control wake, or shutdown.
         case monitoring(turn: UInt64)
+        /// The socket became readable at this heartbeat.
+        case timing(turn: UInt64)
         /// First half-interval elapsed with no progress; the loop was woken to probe liveness.
         case probing(turn: UInt64)
         /// Full stall elapsed: exclusive keys were released, pending focus reconciliation.
@@ -45,6 +28,14 @@ public enum LayerShellKeyWatchdog {
         case arm(turn: UInt64)
         /// Exclusive keyboard interactivity was released or replaced by a non-exclusive mode.
         case disarm
+        case inputReadable(turn: UInt64)
+        case timingElapsed(turn: UInt64, timedOut: Bool, inputReadable: Bool, secureFocus: Bool)
+
+        public static func waitElapsed(
+            turn: UInt64, timedOut: Bool, inputReadable: Bool, secureFocus: Bool
+        ) -> Self {
+            .timingElapsed(turn: turn, timedOut: timedOut, inputReadable: inputReadable, secureFocus: secureFocus)
+        }
         /// A half-interval wait ended (or was checked after waking) observing heartbeat `turn`.
         case waitElapsed(turn: UInt64, timedOut: Bool)
         /// The resumed loop checked whether the watchdog had released keys.
@@ -76,13 +67,30 @@ public enum LayerShellKeyWatchdog {
             return .one(.notifyWatchdog)
         case (.disarmed, .disarm):
             return .none
-        case (.monitoring, .disarm), (.probing, .disarm), (.released, .disarm):
+        case (.timing, .disarm), (.monitoring, .disarm), (.probing, .disarm), (.released, .disarm):
             state = .disarmed
             return .one(.notifyWatchdog)
         case (.released, .acknowledgeRelease):
             state = .disarmed
             return .one(.syncFocusReleased)
-        case (.disarmed, .acknowledgeRelease), (.monitoring, .acknowledgeRelease), (.probing, .acknowledgeRelease):
+        case (.timing, .acknowledgeRelease), (.disarmed, .acknowledgeRelease), (.monitoring, .acknowledgeRelease), (.probing, .acknowledgeRelease):
+            return .none
+        case (.monitoring(let started), .inputReadable(let turn)):
+            state = started == turn ? .timing(turn: turn) : .monitoring(turn: turn)
+            return .none
+        case (.timing(let started), .timingElapsed(let turn, let timedOut, let readable, let secure)):
+            if turn != started {
+                state = .monitoring(turn: turn)
+            } else if timedOut {
+                guard readable && !secure else {
+                    state = .monitoring(turn: turn)
+                    return .none
+                }
+                state = .released
+                return .one(.releaseExclusive)
+            }
+            return .none
+        case (_, .inputReadable), (_, .timingElapsed), (.timing, .waitElapsed):
             return .none
         case (.monitoring(let started), .waitElapsed(let turn, let timedOut)):
             if turn != started {
@@ -108,6 +116,21 @@ public enum LayerShellKeyWatchdog {
     }
 }
 
+public enum LayerShellWatchdogPoll: Sendable {
+    case readable, woken, closed
+}
+
+/// Waits for display input without reading, draining or dispatching any of it.
+public protocol LayerShellWatchdogInput: Sendable {
+    func clearWake()
+    func wake()
+    func waitReadable() -> LayerShellWatchdogPoll
+    func isReadableNow() -> Bool
+}
+
+#if canImport(Dispatch)
+import Dispatch
+
 /// Background-thread driver for the exclusive-keyboard stall watchdog
 /// (`key_watchdog.rs::KeyWatchdog`, `d4c1ed6d1`).
 ///
@@ -115,6 +138,11 @@ public enum LayerShellKeyWatchdog {
 /// release is strictly ordered against `armWith` (request keys), `disarmWith` (release keys) and
 /// `stop()` / deinit (surface drop).
 public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
+    struct ReleaseDiagnostic: Sendable {
+        let window: String?
+        let message: String
+    }
+
     /// State shared with the background thread (`key_watchdog.rs::Shared`).
     private final class Shared: @unchecked Sendable {
         let condition = NSCondition()
@@ -122,6 +150,19 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
         /// Monotonic event-loop turn counter; its own lock so healthy turns never take `condition`.
         let turnLock = NSLock()
         var turns: UInt64 = 0
+        var secureFocus = false
+        let source: (any LayerShellWatchdogInput)?
+
+        init(source: (any LayerShellWatchdogInput)?, secureFocus: Bool) {
+            self.source = source
+            self.secureFocus = secureFocus
+        }
+
+        func signalLocked() {
+            condition.broadcast()
+            source?.wake()
+        }
+
         /// Mirror of `state == .released`, always written under `condition`.
         let pendingLock = NSLock()
         var releasedPending = false
@@ -142,7 +183,7 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
             firstHalf: TimeInterval,
             secondHalf: TimeInterval,
             wake: @Sendable () -> Void,
-            release: @Sendable () -> Void
+            release: @Sendable () -> ReleaseDiagnostic?
         ) {
             condition.lock()
             defer { condition.unlock() }
@@ -157,8 +198,33 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
                 case .stopped:
                     return
                 case .monitoring(let turn):
+                    if let source {
+                        let current = loadTurns()
+                        if current != turn {
+                            _ = applyLocked(.inputReadable(turn: current))
+                            continue
+                        }
+                        source.clearWake()
+                        condition.unlock()
+                        let poll = source.waitReadable()
+                        condition.lock()
+                        guard state == snapshot else { continue }
+                        switch poll {
+                        case .readable:
+                            _ = applyLocked(.inputReadable(turn: loadTurns()))
+                        case .woken:
+                            break
+                        case .closed:
+                            _ = applyLocked(.stop)
+                            return
+                        }
+                        continue
+                    }
                     startedTurn = turn
                     waitDur = firstHalf
+                case .timing(let turn):
+                    startedTurn = turn
+                    waitDur = firstHalf + secondHalf
                 case .probing(let turn):
                     startedTurn = turn
                     waitDur = secondHalf
@@ -168,7 +234,12 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
 
                 let current = loadTurns()
                 if current != startedTurn {
-                    _ = applyLocked(.waitElapsed(turn: current, timedOut: false))
+                    if source != nil {
+                        _ = applyLocked(.waitElapsed(turn: current, timedOut: false,
+                                                     inputReadable: false, secureFocus: false))
+                    } else {
+                        _ = applyLocked(.waitElapsed(turn: current, timedOut: false))
+                    }
                     continue
                 }
 
@@ -184,21 +255,34 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
 
                 let observed = loadTurns()
                 var wakeLoop = false
-                for effect in applyLocked(.waitElapsed(turn: observed, timedOut: timedOut)) {
+                var report: ReleaseDiagnostic?
+                let event: LayerShellKeyWatchdog.Event
+                if let source {
+                    let readable = timedOut && observed == startedTurn && source.isReadableNow()
+                    event = .waitElapsed(turn: observed, timedOut: timedOut, inputReadable: readable,
+                                         secureFocus: turnLock.withLock { secureFocus })
+                } else {
+                    event = .waitElapsed(turn: observed, timedOut: timedOut)
+                }
+                for effect in applyLocked(event) {
                     switch effect {
                     case .probeLoop:
                         wakeLoop = true
                     case .releaseExclusive:
                         // Under the watchdog lock: ordered against request/release keys and stop.
-                        release()
+                        report = release()
                         wakeLoop = true
                     case .notifyWatchdog, .syncFocusReleased:
                         break
                     }
                 }
                 if wakeLoop {
-                    // Never invoke the event-loop waker while holding the watchdog lock.
+                    // Either callback can synchronously acknowledge the release.
                     condition.unlock()
+                    if let report {
+                        Diagnostic.emit(.overlay, .error, .overlayKeyboardWatchdogReleased,
+                                        window: report.window, message: report.message)
+                    }
                     wake()
                     condition.lock()
                 }
@@ -206,22 +290,38 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
         }
     }
 
-    private let shared = Shared()
+    private let shared: Shared
     private let joinLock = NSLock()
     private var thread: Thread?
 
     /// Spawns a watchdog thread that wakes the loop after `stall / 2` without a turn and invokes
     /// `release` under the watchdog lock after `stall` without a turn, then disarms.
-    public init(
+    public convenience init(
         stall: TimeInterval = LayerShellKeyWatchdog.stallTimeout,
+        source: (any LayerShellWatchdogInput)? = nil,
+        secureFocus: Bool = false,
         wake: @escaping @Sendable () -> Void,
         release: @escaping @Sendable () -> Void
     ) {
+        self.init(stall: stall, source: source, secureFocus: secureFocus, wake: wake, releaseDiagnostic: {
+            release()
+            return nil
+        })
+    }
+
+    init(
+        stall: TimeInterval = LayerShellKeyWatchdog.stallTimeout,
+        source: (any LayerShellWatchdogInput)? = nil,
+        secureFocus: Bool = false,
+        wake: @escaping @Sendable () -> Void,
+        releaseDiagnostic: @escaping @Sendable () -> ReleaseDiagnostic?
+    ) {
+        self.shared = Shared(source: source, secureFocus: secureFocus)
         let firstHalf = stall / 2
         let secondHalf = max(stall - firstHalf, 0)
         let shared = self.shared
         let t = Thread {
-            shared.run(firstHalf: firstHalf, secondHalf: secondHalf, wake: wake, release: release)
+            shared.run(firstHalf: firstHalf, secondHalf: secondHalf, wake: wake, release: releaseDiagnostic)
             shared.exited.signal()
         }
         t.name = "rune-layer-key-watchdog"
@@ -243,7 +343,7 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
         shared.condition.lock()
         send()
         if shared.applyLocked(.arm(turn: turn)).contains(.notifyWatchdog) {
-            shared.condition.broadcast()
+            shared.signalLocked()
         }
         shared.condition.unlock()
     }
@@ -254,12 +354,16 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
         shared.condition.lock()
         send()
         if shared.applyLocked(.disarm).contains(.notifyWatchdog) {
-            shared.condition.broadcast()
+            shared.signalLocked()
         }
         shared.condition.unlock()
     }
 
     /// Records one event-loop turn without taking the watchdog lock.
+    public func setSecureFocus(_ active: Bool) {
+        shared.turnLock.withLock { shared.secureFocus = active }
+    }
+
     public func recordTurn() {
         shared.turnLock.withLock { shared.turns &+= 1 }
     }
@@ -283,7 +387,7 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
     public func stop() {
         shared.condition.lock()
         _ = shared.applyLocked(.stop)
-        shared.condition.broadcast()
+        shared.signalLocked()
         shared.condition.unlock()
         let t: Thread? = joinLock.withLock {
             let t = thread
@@ -295,3 +399,4 @@ public final class LayerShellKeyWatchdogDriver: @unchecked Sendable {
         }
     }
 }
+#endif

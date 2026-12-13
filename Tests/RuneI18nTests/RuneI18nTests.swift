@@ -268,7 +268,7 @@ struct RuneI18nTests {
         }
     }
 
-    @Test("Parity #817: RTL plural isolation and category fallback order before other")
+    @Test("Localized other takes precedence over an exact form in a fallback language")
     func rtlPluralIsolationAndFallbackOrder() throws {
         // Dictionary-mode plural fallback order: ar has only .other, en has .one & .other
         let enCat = Catalog(
@@ -289,8 +289,7 @@ struct RuneI18nTests {
             ]
         )
         let i18n = I18n(locale: "ar", fallback: "en", catalogs: [enCat, arCat])
-        // For count == 1 (.one), ar lacks .one -> must check source[.one] BEFORE ar[.other]
-        #expect(i18n.plural("files", count: 1) == "1 file")
+        #expect(i18n.plural("files", count: 1) == "1 ملفات")
         // For count == 2 (.two), neither has .two -> falls back to ar[.other]
         #expect(i18n.plural("files", count: 2) == "2 ملفات")
 
@@ -307,7 +306,7 @@ struct RuneI18nTests {
             ]
         )
         #expect(compiled.swiftSource.contains("id: \"ar\", tag: \"ar\", label: \"العربية\", rtl: true"))
-        #expect(compiled.swiftSource.contains("\\u{2066}{{count}} file\\u{2069}"))
+        #expect(!compiled.swiftSource.contains("\\u{2066}{{count}} file\\u{2069}"))
     }
 
     @Test("Parity #821: Runtime blob Catalog, Messages.later, and Catalog.loadJSON")
@@ -372,11 +371,11 @@ struct RuneI18nTests {
         #expect(catalog.present(1))
         #expect(i18n.format(kGreeting, args: ["name": "Ada"]) == "مرحبا Ada")
         #expect(i18n.textIn(0, kGreeting) == "Hello, {{name}}!")
-        // #817 + #821: missing plural form files.one in RTL gets LRI..PDI isolated source string
-        #expect(i18n.pluralFormat(pFiles, count: 1) == "\u{2066}1 file\u{2069}")
+        // A missing category uses this locale’s other form before considering the source.
+        #expect(i18n.pluralFormat(pFiles, count: 1) == "1 ملفات")
         #expect(i18n.pluralFormat(pFiles, count: 2) == "2 ملفات")
         #expect(i18n.pluralRaw(pFiles, count: 5) == "{{count}} ملفات")
-        #expect(i18n.pluralForm(pFiles, category: .one) == "\u{2066}{{count}} file\u{2069}")
+        #expect(i18n.pluralForm(pFiles, category: .one) == "{{count}} ملفات")
 
         // Already-present locale is a no-op
         try catalog.loadJSON(locale: 1, json: "{\"greeting\": \"changed\"}")
@@ -394,7 +393,7 @@ struct RuneI18nTests {
         #expect(Template("hi {{missing}}!").render([:]) == "hi !")
 
         // ICU-parity negotiation order and likely subtags
-        #expect(negotiate(["en-GB"], supported: ["en-US", "en-GB"]) == 0)
+        #expect(negotiate(["en-GB"], supported: ["en-US", "en-GB"]) == 1)
         #expect(negotiate(["zh"], supported: ["en", "zh-Hans", "zh-Hant"]) == 1)
         #expect(negotiate(["sr"], supported: ["en", "sr-Latn", "sr-Cyrl"]) == 2)
         #expect(negotiate(["sr-ME"], supported: ["en", "sr-Latn", "sr-Cyrl"]) == 1)

@@ -613,7 +613,7 @@ final class LiveState {
         if let down = press {
             let dx = p.x - down.x
             let dy = p.y - down.y
-            if sqrtf(dx * dx + dy * dy) > 4 { dragging = true }
+            if dx * dx + dy * dy > 16 { dragging = true }
         }
         if active == liveSlider && dragging, let v = sliderValue(p) {
             volume = LiveTrack.at(v)

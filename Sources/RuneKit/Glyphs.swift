@@ -189,11 +189,32 @@ extension KitIcons {
         strokeWidth: 1.0
     )
 
-    /// All 32 built-in glyphs matching `rune_kit::glyphs` (`tests/integration/glyphs.rs`).
+    /// All 35 built-in glyphs matching `rune_kit::glyphs` (`tests/integration/glyphs.rs`).
     public static let allBuiltIn: [SVGIcon] = [
         check, checkSmall, chevronDown, chevronUp, caretRight, triangleDown, triangleRight,
         close, copy, search, circleX, lock, eye, eyeOff, dash, folder, folderOpen,
         file, fileCode, fileText, fileImage, mic, eyedropper, keyboard, cursorText, arrowRight,
-        sparkle, star, starFilled, minus, plus, fit,
+        sparkle, star, starFilled, minus, plus, fit, calloutInfo, warning, circleCheck,
     ]
+}
+
+extension KitIcons {
+    // Keep the Swift information mark for existing clients and use the circled mark
+    // for notices, matching the shape of the other callout icons.
+    public static let calloutInfo = SVGIcon(
+        viewBox: 16,
+        paths: ["M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8Z", "M8 7.5V11.25M8 4.75V5.25"],
+        strokeWidth: 1,
+        body: #"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7.5V11.25M8 4.75V5.25" stroke="currentColor" stroke-linecap="round"/>"#
+    )
+    public static let warning = SVGIcon(
+        viewBox: 16, paths: ["M8 2.25L14.25 13.5H1.75L8 2.25Z", "M8 6.5V9.5M8 11.25V11.75"], strokeWidth: 1,
+        body: #"<path d="M8 2.25L14.25 13.5H1.75L8 2.25Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 6.5V9.5M8 11.25V11.75" stroke="currentColor" stroke-linecap="round"/>"#
+    )
+    public static let circleCheck = SVGIcon(
+        viewBox: 16,
+        paths: ["M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8Z", "M5.25 8.25L7.25 10.5L11 5.75"],
+        strokeWidth: 1,
+        body: #"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.5L11 5.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#
+    )
 }

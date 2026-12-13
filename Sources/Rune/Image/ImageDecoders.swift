@@ -50,6 +50,10 @@ indirect enum ImageDecodeInput: Sendable {
     case svg(Data, UInt32)
     /// `ImageCache.file(_:sizePt:scale:)` (`Input::File`).
     case file(URL, UInt32)
+    case fileLimited(URL, UInt32, ImageLimits)
+    case blocks(Blocks)
+    case fileScaled(URL, UInt32, ImageLimits)
+    case appIcon(URL, nominalPx: UInt32, scale: UInt32, rasterPx: UInt32)
     /// `ImageCache.themedIcon(...)` (`Input::ThemedIcon`).
     case themedIcon(names: [String], theme: String?, nominalPx: UInt32, scale: UInt32, rasterPx: UInt32, dataDirs: [URL]?)
     /// Straight-alpha sRGB RGBA8 (`Input::Rgba`).
@@ -70,9 +74,14 @@ indirect enum ImageDecodeInput: Sendable {
     }
 
     /// `Input::decode` with liveness check so abandoned decodes stop early (`#2785`).
-    func decode(alive: () -> Bool) throws -> Result<DecodedImage, DecodeFailure>? {
+    func decode(register: KTX2Codec.Registrar? = nil, alive: () -> Bool) throws -> Result<DecodedImage, DecodeFailure>? {
         guard alive() else { return nil }
         switch self {
+        case .blocks(let blocks):
+            do { return .success(try DecodedImage(id: "blocks", blocks: blocks, limits: .new())) }
+            catch { return .failure(DecodeFailure(String(describing: error))) }
+        case .fileLimited(let path, let px, let limits):
+            return ImageCache.decodeLocalFile(path, pixelSize: px, limits: limits, alive: alive)
         case .encoded(let bytes):
             return ImageCache.decodeEncoded(bytes, maxPx: nil, limits: .new(), alive: alive)
         case .encodedLimited(let bytes, let limits):
@@ -93,6 +102,10 @@ indirect enum ImageDecodeInput: Sendable {
             }
         case .file(let url, let px):
             return ImageCache.decodeLocalFile(url, pixelSize: px, alive: alive)
+        case .fileScaled(let url, let px, let limits):
+            return ImageCache.decodeLocalFile(url, pixelSize: px, scaledLimits: limits, register: register, alive: alive)
+        case .appIcon(let path, let nominalPx, let scale, let rasterPx):
+            return ApplicationIcon.decode(path, nominalPx: nominalPx, scale: scale, rasterPx: rasterPx)
         case .themedIcon(let names, let theme, let nominalPx, let scale, let rasterPx, let customDirs):
             if let dirs = customDirs {
                 return FreedesktopIconTheme.decodeThemedIconIn(
@@ -125,19 +138,20 @@ indirect enum ImageDecodeInput: Sendable {
     }
 
     /// `decode`, with a panic in a codec failing this image instead of unwinding the worker.
-    func decodeCaught(alive: () -> Bool = { true }) -> Result<DecodedImage, DecodeFailure>? {
+    func decodeCaught(register: KTX2Codec.Registrar? = nil, alive: () -> Bool = { true }) -> Result<DecodedImage, DecodeFailure>? {
         do {
-            return try decode(alive: alive)
-        } catch let panic as ImageDecoderPanic {
-            return .failure(DecodeFailure(ImageLoadError("image decoder panicked: \(panic.message)"), isNotFound: false))
+            return try decode(register: register, alive: alive)
         } catch {
-            return .failure(DecodeFailure(ImageLoadError("image decoder panicked: no message"), isNotFound: false))
+            let why = (error as? ImageDecoderPanic)?.message ?? "no message"
+            let message = "image decoder panicked: \(why)"
+            Diagnostic.emit(.image, .error, .imageDecodePanic, message: message)
+            return .failure(DecodeFailure(message))
         }
     }
 }
 
-/// Shared process decoder workers (`rune-images`) with 8 MiB stack size (`#1139`) that drain
-/// the shared queue and exit cleanly when idle so no permanent threads linger (`#1064`).
+/// Image decoder turns run on the shared pool's 8 MiB native stacks. Each
+/// turn releases its decoder slot as soon as its local queue is empty.
 final class ImageDecoderPool: @unchecked Sendable {
     enum JobTarget: Sendable {
         case image(WeakState)
@@ -147,11 +161,42 @@ final class ImageDecoderPool: @unchecked Sendable {
     final class WeakState: @unchecked Sendable {
         weak var state: CachedImageState?
         weak var pixels: Pixels?
-        init(state: CachedImageState, pixels: Pixels) {
+        weak var reload: GpuOnlyImage?
+        #if DEBUG
+        private let coordinator = ImageResidency.testCoordinator
+        #endif
+        init(state: CachedImageState, pixels: Pixels, reload: GpuOnlyImage? = nil) {
+            self.reload = reload
             self.state = state
             self.pixels = pixels
         }
-        var isWanted: Bool { state != nil }
+        var isWanted: Bool {
+            guard pixels != nil, let state else { return false }
+            if let reload { return state.gpuOnly === reload && reload.isReloading }
+            return !state.isReady
+        }
+
+        func onAbandon(_ cancel: @escaping @Sendable () -> Void) {
+            if let reload { reload.onAbandon(cancel) }
+            else { state?.onAbandon(cancel) }
+        }
+
+        func finish(_ result: Result<DecodedImage, DecodeFailure>, wake: @Sendable () -> Void) {
+            #if DEBUG
+            ImageResidency.$testCoordinator.withValue(coordinator) { publish(result, wake: wake) }
+            #else
+            publish(result, wake: wake)
+            #endif
+        }
+
+        private func publish(_ result: Result<DecodedImage, DecodeFailure>, wake: @Sendable () -> Void) {
+            if let reload {
+                if reload.finishReload(result) { wake() }
+                return
+            }
+            guard let state, let pixels else { return }
+            if state.resolveFromWorker(result, into: consume pixels) { wake() }
+        }
     }
 
     final class WeakPixelsTarget: @unchecked Sendable {
@@ -160,14 +205,34 @@ final class ImageDecoderPool: @unchecked Sendable {
         func isCurrent(_ ticket: UInt64) -> Bool {
             pixels?.isCurrentTicket(ticket) ?? false
         }
+
+        func finish(_ result: Result<DecodedImage, DecodeFailure>?, ticket: UInt64, wake: @Sendable () -> Void) {
+            guard let result, let pixels, pixels.isCurrentTicket(ticket) else { return }
+            switch result {
+            case .success(let image):
+                if pixels.storeMipsIfCurrent(ticket: ticket, image: image) { wake() }
+            case .failure(let failure):
+                Diagnostic.emit(.image, .error, .imagePixelUpdateDropped,
+                                message: "pixel update failed and was dropped: \(failure.error)")
+            }
+        }
     }
 
     struct Job: Sendable {
         let target: JobTarget
+        var register: KTX2Codec.Registrar?
         let input: ImageDecodeInput
         let wake: @Sendable () -> Void
 
+        init(reload: GpuOnlyImage, state: CachedImageState, pixels: Pixels,
+             input: ImageDecodeInput, wake: @escaping @Sendable () -> Void) {
+            self.target = .image(WeakState(state: state, pixels: pixels, reload: reload))
+            self.input = input
+            self.wake = wake
+        }
+
         init(image: CachedImage, input: ImageDecodeInput, wake: @escaping @Sendable () -> Void) {
+            image.state.configureUpload(input: input, wake: wake)
             self.target = .image(WeakState(state: image.state, pixels: image.pixels))
             self.input = input
             self.wake = wake
@@ -188,131 +253,102 @@ final class ImageDecoderPool: @unchecked Sendable {
     func submit(_ job: Job) {
         switch job.target {
         case .image(let weak):
-            guard let state = weak.state, let pixels = weak.pixels else { return }
-            if BrowserImageCodec.enabled, case .encoded(let bytes) = job.input {
-                if let image = try? AnimatedPNG.decodeIfAnimated(bytes, id: "image", maxDimension: nil) {
-                    state.resolve(with: .success(image), into: pixels)
-                    job.wake()
-                    return
-                }
-                BrowserImageCodec.submit(.bytes(bytes), name: "image") { result in
-                    state.resolve(with: result.mapError { DecodeFailure($0) }, into: pixels)
-                    job.wake()
+            guard weak.isWanted else { return }
+            if case .rgba(let width, let height, let bytes) = job.input {
+                BrowserMipWork(width: width, height: height, bytes: bytes).schedule(alive: { weak.isWanted }) { [wake = job.wake] result in
+                    weak.finish(result.mapError { DecodeFailure($0) }, wake: wake)
                 }
                 return
             }
-            if let result = job.input.decodeCaught(alive: { weak.isWanted }) {
-                state.resolve(with: result, into: pixels)
-                job.wake()
+            if BrowserImageCodec.enabled {
+                let finish: BrowserImageCodec.Completion = { [wake = job.wake] result in
+                    weak.finish(result.mapError { DecodeFailure($0) }, wake: wake)
+                }
+                func submit(_ source: BrowserImageCodec.Source, name: String = "image",
+                            maxPx: UInt32? = nil, limits: ImageLimits = .new()) {
+                    BrowserImageCodec.submit(source, name: name, limit: maxPx.map { Int(clamping: $0) },
+                                             limits: limits, owner: weak, completion: finish)
+                }
+                switch job.input {
+                case .encoded(let data):
+                    submit(.bytes(data))
+                    return
+                case .encodedLimited(let data, let limits):
+                    submit(.bytes(data), limits: limits)
+                    return
+                case .encodedScaled(let data, let px):
+                    submit(.bytes(data), maxPx: px)
+                    return
+                case .encodedScaledLimited(let data, let px, let limits):
+                    submit(.bytes(data), maxPx: px, limits: limits)
+                    return
+                case .svg(let data, let px):
+                    submit(.bytes(data), name: "svg", maxPx: px)
+                    return
+                case .file(let path, let px):
+                    let url = ImageCache.fileSource(path)
+                    submit(.url(url), name: url, maxPx: px)
+                    return
+                case .fileLimited(let path, let px, let limits):
+                    let url = ImageCache.fileSource(path)
+                    submit(.url(url), name: url, maxPx: px, limits: limits)
+                    return
+                case .fileScaled(let path, let px, let limits):
+                    let url = ImageCache.fileSource(path)
+                    submit(.thumbnailURL(url), name: url, maxPx: px, limits: limits)
+                    return
+                default: break
+                }
+            }
+            if let result = job.input.decodeCaught(register: job.register, alive: { weak.isWanted }) {
+                weak.finish(result, wake: job.wake)
             }
         case .pixels(let weakTarget, let ticket):
             guard weakTarget.isCurrent(ticket) else { return }
-            if case .success(let decoded) = job.input.decodeCaught(alive: { weakTarget.isCurrent(ticket) }),
-               weakTarget.pixels?.storeMipsIfCurrent(ticket: ticket, image: decoded) == true {
-                job.wake()
+            if case .rgba(let width, let height, let bytes) = job.input {
+                let work = BrowserMipWork(width: width, height: height, bytes: bytes)
+                work.schedule(alive: { weakTarget.isCurrent(ticket) }) { [wake = job.wake] result in
+                    weakTarget.finish(result.mapError { DecodeFailure($0) }, ticket: ticket, wake: wake)
+                }
+                return
             }
+            let result = job.input.decodeCaught(alive: { weakTarget.isCurrent(ticket) })
+            weakTarget.finish(result, ticket: ticket, wake: job.wake)
         }
     }
     #else
-    private let lock = NSLock()
-    private var jobs = QueueDeque<@Sendable () throws -> Void>()
-    private var activeWorkers = 0
-    /// `DECODERS.min(available_parallelism)`.
-    let threadCount: Int
+    private let workers: ImageWorkerQueue
+    var threadCount: Int { workers.capacity }
+    var activeWorkerCountForTest: Int { workers.activeCount }
 
-    private init() {
-        threadCount = min(IMAGE_DECODERS, max(1, ProcessInfo.processInfo.activeProcessorCount))
-    }
+    init(workers: ImageWorkerQueue = ImageWorkerQueue()) { self.workers = workers }
 
-    func submit(_ job: Job) {
-        enqueue {
+    @discardableResult
+    func submit(_ job: Job) -> Bool {
+        workers.enqueue({
             switch job.target {
             case .image(let weak):
                 guard weak.isWanted else { return }
-                guard let result = job.input.decodeCaught(alive: { weak.isWanted }) else { return }
-                guard let state = weak.state, let pixels = weak.pixels else { return }
-                state.resolve(with: result, into: pixels)
-                job.wake()
+                guard let result = job.input.decodeCaught(register: job.register, alive: { weak.isWanted }) else { return }
+                weak.finish(result, wake: job.wake)
             case .pixels(let weakTarget, let ticket):
                 guard weakTarget.isCurrent(ticket) else { return }
-                guard let result = job.input.decodeCaught(alive: { weakTarget.isCurrent(ticket) }),
-                      case .success(let decoded) = result,
-                      let pixels = weakTarget.pixels else { return }
-                if pixels.storeMipsIfCurrent(ticket: ticket, image: decoded) {
-                    job.wake()
-                }
+                let result = job.input.decodeCaught(alive: { weakTarget.isCurrent(ticket) })
+                weakTarget.finish(result, ticket: ticket, wake: job.wake)
             }
-        }
+        }, unavailable: {
+            if case .image(let weak) = job.target, weak.isWanted {
+                weak.finish(.failure(DecodeFailure("image worker stopped")), wake: job.wake)
+            }
+        })
     }
 
-    func enqueue(_ work: @escaping @Sendable () -> Void) {
-        enqueueThrowing { work() }
+    func enqueue(_ work: @escaping @Sendable () -> Void, unavailable: @escaping @Sendable () -> Void = {}) {
+        workers.enqueue(work, unavailable: unavailable)
     }
 
-    /// Enqueues a work closure that may throw; `DecodeGuard` ensures abnormal exit never leaks
-    /// `activeWorkers` slots and respawns a replacement worker when jobs remain (`decode.rs`, r573).
     func enqueueThrowing(_ work: @escaping @Sendable () throws -> Void) {
-        let shouldSpawn: Bool = lock.withLock {
-            jobs.pushBack(work)
-            if activeWorkers < threadCount {
-                activeWorkers += 1
-                return true
-            }
-            return false
-        }
-        guard shouldSpawn else { return }
-        spawn { [self] in decodeJobs() }
-    }
-
-    private func spawn(_ body: @escaping @Sendable () -> Void) {
-        let thread = Thread {
-            Thread.current.name = "rune-images"
-            body()
-        }
-        thread.stackSize = IMAGE_DECODER_STACK_BYTES
-        thread.start()
-    }
-
-    /// Drains queued decode jobs and exits when the queue empties so idle decoder threads
-    /// do not keep their 8 MiB stacks or allocator arenas resident (`#1064`, `#1139`).
-    /// Includes a `DecodeGuard` defer matching `decode.rs` (`1a3eb449f`).
-    private func decodeJobs() {
-        var guardActive = true
-        defer {
-            if guardActive {
-                let respawn: Bool = lock.withLock {
-                    if jobs.isEmpty {
-                        activeWorkers = max(0, activeWorkers - 1)
-                        return false
-                    }
-                    return true
-                }
-                if respawn {
-                    spawn { [self] in decodeJobs() }
-                }
-            }
-        }
-        while true {
-            let work: (@Sendable () throws -> Void)? = lock.withLock {
-                if let next = jobs.popFront() {
-                    return next
-                }
-                activeWorkers = max(0, activeWorkers - 1)
-                guardActive = false
-                return nil
-            }
-            guard let work else { return }
-            do {
-                try work()
-            } catch {
-                // Leave `guardActive = true` so `defer` decrements or respawns cleanly.
-                return
-            }
-        }
-    }
-
-    internal var activeWorkerCountForTest: Int {
-        lock.withLock { activeWorkers }
+        workers.enqueue(work)
     }
     #endif
 }

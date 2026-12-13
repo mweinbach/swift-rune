@@ -2,6 +2,7 @@ import Foundation
 import Rune
 import RuneMermaid
 import RuneMotion
+import RunePerf
 
 // MARK: - Bidirectional Text Direction (`rune_kit::markdown::bidi`)
 
@@ -244,7 +245,7 @@ fileprivate struct MarkdownInlineBidi: Sendable {
     }
 }
 
-private extension El {
+extension El {
     mutating func setMarkdownDirection(_ direction: MarkdownDirection?) {
         guard let direction else { return }
         let resolved = direction == .rtl ? Direction.rtl : .ltr
@@ -278,139 +279,240 @@ public enum MarkdownAutolink {
 
     /// Scans `text` for bare `https://`, `http://`, `www.`, angle-bracketed `<url>`, and email autolinks.
     public static func scan(_ text: String) -> [Match] {
+        scan(text, excluding: [], standalone: true)
+    }
+
+    /// Markdown parses angle destinations separately. The standalone Swift scanner also
+    /// recognizes email addresses, including the original angle-bracketed spelling.
+    internal static func scan(
+        _ text: String, excluding forbidden: [Range<Int>], standalone: Bool,
+        codeSegments: [Range<Int>]? = nil
+    ) -> [Match] {
+        let code = codeSegments != nil
+        if standalone && !text.contains("://") && !text.contains("@") && !text.contains("W") && !text.contains("www.") {
+            return []
+        }
+        let bytes = Array(text.utf8)
+        let https = Array("https://".utf8), http = Array("http://".utf8), www = Array("www.".utf8)
         var matches: [Match] = []
-        var idx = text.startIndex
-
-        while idx < text.endIndex {
-            let rest = text[idx...]
-
-            // Angle-bracketed autolink `<https://...>` or `<user@host.com>`
-            if rest.hasPrefix("<"), let close = text[text.index(after: idx)...].firstIndex(of: ">") {
-                let innerStart = text.index(after: idx)
-                let inner = String(text[innerStart..<close])
-                if !inner.isEmpty && !inner.contains(where: \.isWhitespace) {
-                    let lowerInner = inner.lowercased()
-                    if lowerInner.hasPrefix("https://") || lowerInner.hasPrefix("http://") {
-                        let end = text.index(after: close)
-                        matches.append(Match(range: idx..<end, url: inner, display: inner, isEmail: false))
-                        idx = end
-                        continue
-                    } else if isLikelyEmail(inner) {
-                        let end = text.index(after: close)
-                        matches.append(Match(range: idx..<end, url: "mailto:\(inner)", display: inner, isEmail: true))
-                        idx = end
-                        continue
-                    }
-                }
+        func indices(_ range: Range<Int>) -> Range<String.Index> {
+            let start = text.utf8.index(text.startIndex, offsetBy: range.lowerBound)
+            return start..<text.utf8.index(start, offsetBy: range.count)
+        }
+        func asciiPrefix(_ i: Int, _ end: Int, _ prefix: [UInt8], folded: Bool = true) -> Bool {
+            guard prefix.count <= end - i else { return false }
+            for (j, value) in prefix.enumerated() {
+                let byte = bytes[i + j]
+                if byte != value && !(folded && 65...90 ~= byte && byte + 32 == value) { return false }
             }
-
-            // Bare URLs (`https://`, `http://`, `www.`)
-            if let prefixInfo = matchSchemePrefix(rest) {
-                let prevChar = idx > text.startIndex ? text[text.index(before: idx)] : nil
-                if prevChar == nil || prevChar!.isWhitespace || "(*_~<[".contains(prevChar!) {
-                    var scanIdx = text.index(idx, offsetBy: prefixInfo.prefixLen)
-                    while scanIdx < text.endIndex && !text[scanIdx].isWhitespace && text[scanIdx] != "<" && text[scanIdx] != ">" {
-                        scanIdx = text.index(after: scanIdx)
-                    }
-                    let trimmedEnd = trimTrailingURLPunctuation(text, start: idx, end: scanIdx, prefixLen: prefixInfo.prefixLen)
-                    let display = String(text[idx..<trimmedEnd])
-                    if display.count > prefixInfo.prefixLen {
-                        let afterPrefix = String(display.dropFirst(prefixInfo.prefixLen))
-                        if isValidDomain(afterPrefix, isWWW: prefixInfo.isWWW) {
-                            let url = prefixInfo.isWWW ? "http://\(display)" : display
-                            matches.append(Match(range: idx..<trimmedEnd, url: url, display: display, isEmail: false))
-                            idx = trimmedEnd
+            return true
+        }
+        func eligible(_ i: Int, www: Bool, start: Int) -> Bool {
+            if code { return i == start || (bytes[i - 1] != 95 && !asciiWord(bytes[i - 1])) }
+            if i == 0 { return true }
+            if i >= 2 && bytes[i - 2] == 93 && bytes[i - 1] == 40 { return false }
+            if i >= 3 && bytes[i - 3] == 93 && bytes[i - 2] == 40 && bytes[i - 1] == 60 { return false }
+            let b = bytes[i - 1]
+            guard !asciiWord(b) else { return false }
+            return !www || !(b == 95 || b == 46 || b == 64 || b == 47)
+        }
+        func scanSegment(_ range: Range<Int>) {
+            var i = range.lowerBound
+            while i < range.upperBound {
+                let first = bytes[i]
+                if standalone && first == 60 {
+                    var end = i + 1
+                    while end < range.upperBound, bytes[end] > 32, bytes[end] != 60, bytes[end] != 62 { end += 1 }
+                    if end < range.upperBound, bytes[end] == 62 {
+                        let inner = String(decoding: bytes[(i + 1)..<end], as: UTF8.self)
+                        let link = asciiPrefix(i + 1, end, https) || asciiPrefix(i + 1, end, http)
+                        if (link || isLikelyEmail(inner)) && !inner.contains(where: \.isWhitespace) {
+                            let dest = link ? inner : "mailto:" + inner
+                            matches.append(Match(range: indices(i..<(end + 1)), url: dest, display: inner, isEmail: !link))
+                            i = end + 1
                             continue
                         }
                     }
                 }
-            }
 
-            // Bare email autolink `user@host.tld` (when not preceded by word char)
-            let prevChar = idx > text.startIndex ? text[text.index(before: idx)] : nil
-            if prevChar == nil || prevChar!.isWhitespace || "(*_~<[".contains(prevChar!),
-               isEmailLocalStart(text[idx]) {
-                var end = idx
-                while end < text.endIndex && !text[end].isWhitespace && !"<>)[]\"'".contains(text[end]) {
-                    end = text.index(after: end)
+                let prefix: Int
+                switch first {
+                case 104, 72:
+                    prefix = asciiPrefix(i, range.upperBound, https) ? 8 : (asciiPrefix(i, range.upperBound, http) ? 7 : 0)
+                case 119, 87:
+                    prefix = !code && asciiPrefix(i, range.upperBound, www, folded: standalone) ? 4 : 0
+                default:
+                    prefix = 0
                 }
-                while end > idx && ".,!?:;".contains(text[text.index(before: end)]) {
-                    end = text.index(before: end)
-                }
-                let candidate = String(text[idx..<end])
-                if isLikelyEmail(candidate) {
-                    matches.append(Match(range: idx..<end, url: "mailto:\(candidate)", display: candidate, isEmail: true))
-                    idx = end
+                if prefix > 0 {
+                    let www = prefix == 4
+                    guard eligible(i, www: www, start: range.lowerBound) else { i += prefix; continue }
+                    let quoted = code && i > range.lowerBound && bytes[i - 1] == 39
+                    var end = i + prefix
+                    while end < range.upperBound {
+                        let byte = bytes[end]
+                        if byte < 128 {
+                            if byte <= 32 || byte == 127 || byte == 60 || byte == 62 || byte == 34
+                                || (code && byte == 92) || (quoted && byte == 39) { break }
+                            end += 1
+                        } else {
+                            let scalar = text.unicodeScalars[text.utf8.index(text.startIndex, offsetBy: end)]
+                            if terminatesURL(scalar) { break }
+                            end += scalar.utf8.count
+                        }
+                    }
+                    let rawEnd = end
+                    if code, placeholderSuffix(text, bytes: bytes, raw: i..<rawEnd, limit: range.upperBound) {
+                        i = rawEnd
+                        continue
+                    }
+                    end = trimEnd(bytes, start: i + prefix, end: end, code: code)
+                    if code, bytes[i..<end].contains(where: { $0 == 123 || $0 == 125 || $0 == 36 || $0 == 96 }) {
+                        i = rawEnd
+                        continue
+                    }
+                    let domain = String(decoding: bytes[(i + prefix)..<end], as: UTF8.self)
+                    if code ? isValidCodeDomain(domain) : isValidDomain(domain, isWWW: www) {
+                        let label = String(decoding: bytes[i..<end], as: UTF8.self)
+                        let target = www ? "http://" + label : label
+                        matches.append(Match(range: indices(i..<end), url: target, display: label, isEmail: false))
+                        i = end
+                    } else {
+                        i = code ? rawEnd : i + prefix
+                    }
                     continue
                 }
-            }
-
-            idx = text.index(after: idx)
-        }
-        return matches
-    }
-
-    private static func matchSchemePrefix(_ slice: Substring) -> (prefixLen: Int, isWWW: Bool)? {
-        let lower = slice.prefix(8).lowercased()
-        if lower.hasPrefix("https://") { return (8, false) }
-        if lower.hasPrefix("http://") { return (7, false) }
-        if lower.hasPrefix("www.") { return (4, true) }
-        return nil
-    }
-
-    private static func trimTrailingURLPunctuation(
-        _ text: String,
-        start: String.Index,
-        end initialEnd: String.Index,
-        prefixLen: Int
-    ) -> String.Index {
-        var end = initialEnd
-        while text.distance(from: start, to: end) > prefixLen {
-            let before = text.index(before: end)
-            let last = text[before]
-            if "?!.,:*_~'\"".contains(last) {
-                end = before
-                continue
-            }
-            let slice = text[start..<end]
-            let body = slice.dropFirst(prefixLen)
-            if last == ")" {
-                let opens = body.filter { $0 == "(" }.count
-                let closes = body.filter { $0 == ")" }.count
-                if closes > opens {
-                    end = before
-                    continue
-                }
-                break
-            }
-            if last == "]" {
-                let opens = body.filter { $0 == "[" }.count
-                let closes = body.filter { $0 == "]" }.count
-                if closes > opens {
-                    end = before
-                    continue
-                }
-                break
-            }
-            if last == ";" {
-                let withoutSemi = slice.dropLast()
-                if let amp = withoutSemi.lastIndex(of: "&") {
-                    let entity = withoutSemi[withoutSemi.index(after: amp)...]
-                    if !entity.isEmpty && entity.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
-                        end = amp
+                if standalone && asciiWord(first) && (i == 0 || bytes[i - 1] <= 32 || "(*_~<[".utf8.contains(bytes[i - 1])) {
+                    var end = i
+                    while end < range.upperBound, bytes[end] > 32, bytes[end] < 128, !"<>)[]\"'".utf8.contains(bytes[end]) {
+                        end += 1
+                    }
+                    while end > i, ".,!?:;".utf8.contains(bytes[end - 1]) { end -= 1 }
+                    let candidate = String(decoding: bytes[i..<end], as: UTF8.self)
+                    if isLikelyEmail(candidate) {
+                        matches.append(Match(range: indices(i..<end), url: "mailto:" + candidate, display: candidate, isEmail: true))
+                        i = end
                         continue
                     }
                 }
-                end = before
-                continue
+                i += 1
             }
-            break
+        }
+
+        if let codeSegments {
+            for range in codeSegments { scanSegment(range) }
+            return matches
+        }
+        var cursor = 0
+        for range in forbidden {
+            if cursor < range.lowerBound { scanSegment(cursor..<range.lowerBound) }
+            cursor = max(cursor, range.upperBound)
+        }
+        if cursor < bytes.count { scanSegment(cursor..<bytes.count) }
+        return matches
+    }
+
+    private static func asciiWord(_ byte: UInt8) -> Bool {
+        (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+    }
+
+    private static func terminatesURL(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isWhitespace || scalar.properties.generalCategory == .control { return true }
+        switch scalar.value {
+        case 0x3001, 0x3002, 0x3008...0x3011, 0x3014...0x301F,
+             0xFF01, 0xFF02, 0xFF07...0xFF09, 0xFF0C, 0xFF0E, 0xFF1A...0xFF1C, 0xFF1E, 0xFF1F,
+             0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D...0xFF64, 0xAB, 0xBB,
+             0x200B, 0x2014, 0x2018...0x201A, 0x201C...0x201E, 0x2026, 0x2039, 0x203A:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func placeholderSuffix(
+        _ text: String, bytes: [UInt8], raw: Range<Int>, limit: Int
+    ) -> Bool {
+        let end = raw.upperBound
+        if end < limit {
+            if bytes[end] == 60, end + 1 < limit, bytes[end + 1] != 47 {
+                // An attached <placeholder> disqualifies the whole token, while
+                // the closing tag of a markup snippet simply ends the link.
+                var i = end + 1
+                while i < limit {
+                    let scalar = text.unicodeScalars[text.utf8.index(text.startIndex, offsetBy: i)]
+                    if scalar.properties.isWhitespace { break }
+                    if scalar == ">" { return true }
+                    i += scalar.utf8.count
+                }
+            }
+            if end + 3 <= limit, bytes[end..<(end + 3)].elementsEqual("…".utf8) { return true }
+        }
+        var i = end
+        while i > raw.lowerBound, ",;:!?'\")]}".utf8.contains(bytes[i - 1]) { i -= 1 }
+        return i >= raw.lowerBound + 3 && bytes[(i - 3)..<i].elementsEqual("...".utf8)
+    }
+
+    private static func isValidCodeDomain(_ body: String) -> Bool {
+        guard body.utf8.first == 91 else { return isValidDomain(body, isWWW: false) }
+        let host = body.utf8.prefix { $0 != 47 && $0 != 63 && $0 != 35 }
+        guard let close = host.firstIndex(of: 93) else { return false }
+        let port = host[host.index(after: close)...]
+        if !port.isEmpty {
+            guard port.first == 58, port.count > 1, port.dropFirst().allSatisfy({ 48...57 ~= $0 }) else { return false }
+        }
+        return ValidatedUrl.isIPv6Literal(String(decoding: host[..<close].dropFirst(), as: UTF8.self))
+    }
+
+    private static func trimEnd(_ bytes: [UInt8], start: Int, end: Int, code: Bool) -> Int {
+        var end = end
+        var imbalance: [UInt8: Int] = [:]
+        while end > start {
+            let last = bytes[end - 1]
+            switch last {
+            case 58:
+                // A colon immediately following an authority is an empty port.
+                if code && !bytes[start..<(end - 1)].contains(where: { $0 == 47 || $0 == 63 || $0 == 35 }) {
+                    return end
+                }
+                end -= 1
+            case 42, 95, 126:
+                if code { return end }
+                end -= 1
+            case 63, 33, 46, 44, 39, 34:
+                end -= 1
+            case 41, 93, 125:
+                // Strip only surplus ')' ']' '}', including nested punctuation
+                // around a path that already contains balanced delimiters.
+                let open = last == 41 ? last - 1 : last - 2
+                if imbalance[last] == nil {
+                    var count = 0
+                    for b in bytes[start..<end] {
+                        if b == last { count += 1 }
+                        if b == open { count -= 1 }
+                    }
+                    imbalance[last] = count
+                }
+                guard imbalance[last, default: 0] > 0 else { return end }
+                imbalance[last, default: 0] -= 1
+                end -= 1
+            case 59:
+                end -= 1
+                if code { continue }
+                var cursor = end
+                while cursor > start && asciiWord(bytes[cursor - 1]) { cursor -= 1 }
+                if cursor < end, cursor > start, bytes[cursor - 1] == 38 { end = cursor - 1 }
+            default:
+                return end
+            }
         }
         return end
     }
 
     static func isValidDomain(_ afterPrefix: String, isWWW: Bool) -> Bool {
-        let hostEnd = afterPrefix.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterPrefix.endIndex
+        // A combining mark or joiner in the path can share a grapheme with
+        // the slash. The authority always ends at the delimiter scalar.
+        let hostEnd = afterPrefix.unicodeScalars.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" }
+            ?? afterPrefix.endIndex
         var host = afterPrefix[..<hostEnd]
         if let colon = host.lastIndex(of: ":") {
             let port = host[host.index(after: colon)...]
@@ -433,10 +535,6 @@ public enum MarkdownAutolink {
             return false
         }
         return true
-    }
-
-    private static func isEmailLocalStart(_ ch: Character) -> Bool {
-        ch.isASCII && (ch.isLetter || ch.isNumber)
     }
 
     private static func isLikelyEmail(_ s: String) -> Bool {
@@ -469,13 +567,28 @@ public enum MarkdownInlineStyle: Sendable, Equatable, Hashable {
 
 /// Styled UTF-8 byte span inside `MarkdownInline.text`.
 public struct MarkdownStyleSpan: Sendable, Equatable, Hashable {
-    public var start: Int
-    public var end: Int
+    // Rust and Swift both retain a twelve-byte entry. Expose native indices
+    // while keeping packed UTF-8 offsets in large, densely styled documents.
+    private var lower: UInt32
+    private var upper: UInt32
+    public var start: Int {
+        get { Int(lower) }
+        set { lower = UInt32(clamping: newValue) }
+    }
+    public var end: Int {
+        get { Int(upper) }
+        set { upper = UInt32(clamping: newValue) }
+    }
     public var style: MarkdownInlineStyle
 
     public init(start: Int, end: Int, style: MarkdownInlineStyle) {
-        self.start = start
-        self.end = end
+        if let a = UInt32(exactly: start), let b = UInt32(exactly: end) {
+            lower = a
+            upper = b
+        } else {
+            lower = 0
+            upper = 0
+        }
         self.style = style
     }
 }
@@ -509,7 +622,11 @@ public struct MarkdownInline: Sendable, Equatable, Hashable {
     public var spans: [MarkdownStyleSpan] { didSet { preparedBidi = nil } }
     public var links: [MarkdownLinkSpan] { didSet { preparedBidi = nil } }
 
+    /// Rendered ranges of image labels that remained inside the prose.
+    /// They are never eligible for generated text links.
+    internal var imageRanges: [Range<Int>] = []
     fileprivate var preparedBidi: MarkdownInlineBidi?
+    internal var preparedBidiBytes: Int { preparedBidi.map { MarkdownCacheBytes.array($0.units) } ?? 0 }
     fileprivate var bidi: MarkdownInlineBidi { preparedBidi ?? MarkdownInlineBidi(self) }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -545,58 +662,90 @@ public struct MarkdownInline: Sendable, Equatable, Hashable {
 /// Monotonic source-byte -> rendered-byte mapping (`rune_kit::markdown::find::SpanMap`).
 public struct MarkdownSpanMap: Sendable, Equatable, Hashable {
     public struct Segment: Sendable, Equatable, Hashable {
-        public var src: Range<Int>
-        public var out: Range<Int>
+        private var srcStart: UInt32
+        private var srcEnd: UInt32
+        private var outStart: UInt32
+        private var outEnd: UInt32
+        public var src: Range<Int> {
+            get { Int(srcStart)..<Int(srcEnd) }
+            set {
+                srcStart = UInt32(clamping: newValue.lowerBound)
+                srcEnd = UInt32(clamping: newValue.upperBound)
+            }
+        }
+        public var out: Range<Int> {
+            get { Int(outStart)..<Int(outEnd) }
+            set {
+                outStart = UInt32(clamping: newValue.lowerBound)
+                outEnd = UInt32(clamping: newValue.upperBound)
+            }
+        }
 
         public init(src: Range<Int>, out: Range<Int>) {
-            self.src = src
-            self.out = out
+            srcStart = UInt32(clamping: src.lowerBound)
+            srcEnd = UInt32(clamping: src.upperBound)
+            outStart = UInt32(clamping: out.lowerBound)
+            outEnd = UInt32(clamping: out.upperBound)
         }
+
+        fileprivate var valid: Bool { srcStart < srcEnd && outStart < outEnd }
     }
 
     public var segments: [Segment]
 
     public init(_ segments: [Segment] = []) {
-        self.segments = segments
+        self.segments = segments.allSatisfy(\.valid) ? segments : segments.filter(\.valid)
     }
 
     public mutating func push(src: Range<Int>, out: Range<Int>) {
-        guard !out.isEmpty else { return }
+        guard src.lowerBound >= 0, out.lowerBound >= 0, !src.isEmpty, !out.isEmpty,
+              UInt32(exactly: src.upperBound) != nil, UInt32(exactly: out.upperBound) != nil else { return }
         if let last = segments.last,
            last.src.upperBound == src.lowerBound,
            last.out.upperBound == out.lowerBound,
            last.src.count == last.out.count,
            src.count == out.count {
-            segments[segments.count - 1].src = last.src.lowerBound..<src.upperBound
-            segments[segments.count - 1].out = last.out.lowerBound..<out.upperBound
+            segments[segments.count - 1] = Segment(src: last.src.lowerBound..<src.upperBound, out: last.out.lowerBound..<out.upperBound)
         } else {
             segments.append(Segment(src: src, out: out))
         }
     }
 
     public mutating func truncateOut(_ limit: Int) {
-        segments.removeAll { seg in seg.out.lowerBound >= limit }
-        for i in segments.indices {
-            if segments[i].out.upperBound > limit {
-                let oldOutLen = max(1, segments[i].out.count)
-                let newOutLen = max(0, limit - segments[i].out.lowerBound)
-                let newSrcEnd = if segments[i].src.count == oldOutLen {
-                    segments[i].src.lowerBound + newOutLen
-                } else {
-                    segments[i].src.lowerBound + (segments[i].src.count * newOutLen) / oldOutLen
+        var keep = 0
+        for index in segments.indices {
+            var seg = segments[index]
+            guard seg.out.lowerBound < limit else { continue }
+            if seg.out.upperBound > limit {
+                // An entity or replacement can map multiple output bytes to
+                // one source token. Only linear segments can lose source bytes.
+                if seg.src.count == seg.out.count {
+                    let cut = seg.out.upperBound - limit
+                    seg.src = seg.src.lowerBound..<(seg.src.upperBound - cut)
                 }
-                segments[i].out = segments[i].out.lowerBound..<limit
-                segments[i].src = segments[i].src.lowerBound..<max(segments[i].src.lowerBound, newSrcEnd)
+                seg.out = seg.out.lowerBound..<limit
+            }
+            if seg.valid {
+                segments[keep] = seg
+                keep += 1
             }
         }
-        segments.removeAll { $0.out.isEmpty }
+        segments.removeLast(segments.count - keep)
     }
 
     public mutating func shiftSrc(_ offset: Int) {
         guard offset != 0 else { return }
-        for i in segments.indices {
-            segments[i].src = (segments[i].src.lowerBound + offset)..<(segments[i].src.upperBound + offset)
+        var keep = 0
+        for index in segments.indices {
+            var segment = segments[index]
+            let (a, overflowA) = segment.src.lowerBound.addingReportingOverflow(offset)
+            let (b, overflowB) = segment.src.upperBound.addingReportingOverflow(offset)
+            guard !overflowA && !overflowB, a >= 0, UInt32(exactly: b) != nil else { continue }
+            segment.src = a..<b
+            segments[keep] = segment
+            keep += 1
         }
+        segments.removeLast(segments.count - keep)
     }
 
     public func shiftedSrc(_ offset: Int) -> MarkdownSpanMap {
@@ -618,6 +767,12 @@ public struct MarkdownSpanMap: Sendable, Equatable, Hashable {
         let outBytes = Array(outText.utf8)
         var mapped: [Range<Int>] = []
         var idx = 0
+        var high = segments.count
+        while idx < high {
+            let mid = idx + (high - idx) / 2
+            if segments[mid].src.upperBound <= qs[0].lowerBound { idx = mid + 1 }
+            else { high = mid }
+        }
         for q in qs {
             while idx < segments.count && segments[idx].src.upperBound <= q.lowerBound {
                 idx += 1
@@ -629,7 +784,7 @@ public struct MarkdownSpanMap: Sendable, Equatable, Hashable {
                 if let r = Self.mapSegment(query: q, src: seg.src, out: seg.out, outBytes: outBytes) {
                     if let last = mapped.last,
                        last.upperBound >= r.lowerBound || Self.isPadOnlyBytes(outBytes, range: last.upperBound..<r.lowerBound) {
-                        mapped[mapped.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+                        mapped[mapped.count - 1] = min(last.lowerBound, r.lowerBound)..<max(last.upperBound, r.upperBound)
                     } else {
                         mapped.append(r)
                     }
@@ -654,8 +809,12 @@ public struct MarkdownSpanMap: Sendable, Equatable, Hashable {
             raw0 = out.lowerBound + (s0 - src.lowerBound)
             raw1 = out.lowerBound + (s1 - src.lowerBound)
         } else {
-            let a = s0 <= src.lowerBound ? out.lowerBound : out.lowerBound + ((s0 - src.lowerBound) * out.count) / src.count
-            let b = s1 >= src.upperBound ? out.upperBound : max(a + 1, out.lowerBound + ((s1 - src.lowerBound) * out.count + src.count - 1) / src.count)
+            // Products of two 32-bit offsets can exceed Int, including on WASI.
+            let numerator0 = UInt64(s0 - src.lowerBound) * UInt64(out.count)
+            let numerator1 = UInt64(s1 - src.lowerBound) * UInt64(out.count)
+            let length = UInt64(src.count)
+            let a = out.lowerBound + Int(numerator0 / length)
+            let b = max(a + 1, out.lowerBound + Int((numerator1 + length - 1) / length))
             raw0 = a
             raw1 = b
         }
@@ -699,6 +858,10 @@ public indirect enum MarkdownBlockMap: Sendable, Equatable, Hashable {
 
     public func shiftedSrc(_ offset: Int) -> MarkdownBlockMap {
         guard offset != 0 else { return self }
+        return mappingSpans { $0.shiftedSrc(offset) }
+    }
+
+    internal func mappingSpans(_ f: (MarkdownSpanMap) -> MarkdownSpanMap) -> MarkdownBlockMap {
         enum Step {
             case enter(MarkdownBlockMap)
             case finishQuote(Int)
@@ -715,17 +878,17 @@ public indirect enum MarkdownBlockMap: Sendable, Equatable, Hashable {
                 case .none:
                     vals.append(.none)
                 case .inline(let sm):
-                    vals.append(.inline(sm.shiftedSrc(offset)))
+                    vals.append(.inline(f(sm)))
                 case .code(let sm):
-                    vals.append(.code(sm.shiftedSrc(offset)))
+                    vals.append(.code(f(sm)))
                 case let .diff(open, sm):
-                    vals.append(.diff(open: open, map: sm.shiftedSrc(offset)))
+                    vals.append(.diff(open: open, map: f(sm)))
                 case let .deepTail(lines, sm):
-                    vals.append(.deepTail(lines: lines, map: sm.shiftedSrc(offset)))
+                    vals.append(.deepTail(lines: lines, map: f(sm)))
                 case let .table(head, rows):
                     vals.append(.table(
-                        head: head.map { $0.shiftedSrc(offset) },
-                        rows: rows.map { $0.map { $0.shiftedSrc(offset) } }
+                        head: head.map(f),
+                        rows: rows.map { $0.map(f) }
                     ))
                 case .quote(let inner):
                     stack.append(.finishQuote(inner.count))
@@ -952,15 +1115,47 @@ public enum MarkdownCase: Sendable, Equatable, Hashable {
 
 /// Paint overrides for highlighted search / citation ranges (`rune_kit::markdown::Highlight`).
 public struct MarkdownHighlight: Sendable, Equatable, Hashable {
-    public var bg: Color?
-    public var fg: Color?
-    public var ringColor: Color?
-    public var ringWidth: Float?
-    public var pad: Float?
-    public var radius: Float?
-    public var vpad: Float?
+    /// Almost all search hits only distinguish the active match from the
+    /// other matches. Keep the much larger set of overrides out of that path.
+    private struct Overrides: Sendable, Hashable {
+        var bg: Color?
+        var fg: Color?
+        var ringColor: Color?
+        var ringWidth: Float?
+        var pad: Float?
+        var radius: Float?
+        var vpad: Float?
+        var key: String?
+
+        var isEmpty: Bool {
+            bg == nil && fg == nil && ringColor == nil && ringWidth == nil &&
+                pad == nil && radius == nil && vpad == nil && key == nil
+        }
+    }
+
+    private final class Box: Sendable, Hashable {
+        let values: Overrides
+        init(_ values: Overrides) { self.values = values }
+        func hash(into hasher: inout Hasher) { hasher.combine(values) }
+        static func == (lhs: Box, rhs: Box) -> Bool { lhs.values == rhs.values }
+    }
+
+    private var custom: Box?
+    internal var hasOverrides: Bool { custom != nil }
+    private var overrides: Overrides {
+        get { custom?.values ?? Overrides() }
+        set { custom = newValue.isEmpty ? nil : Box(newValue) }
+    }
+
     public var current: Bool
-    public var key: String?
+    public var bg: Color? { get { custom?.values.bg } set { overrides.bg = newValue } }
+    public var fg: Color? { get { custom?.values.fg } set { overrides.fg = newValue } }
+    public var ringColor: Color? { get { custom?.values.ringColor } set { overrides.ringColor = newValue } }
+    public var ringWidth: Float? { get { custom?.values.ringWidth } set { overrides.ringWidth = newValue } }
+    public var pad: Float? { get { custom?.values.pad } set { overrides.pad = newValue } }
+    public var radius: Float? { get { custom?.values.radius } set { overrides.radius = newValue } }
+    public var vpad: Float? { get { custom?.values.vpad } set { overrides.vpad = newValue } }
+    public var key: String? { get { custom?.values.key } set { overrides.key = newValue } }
 
     public init(
         bg: Color? = nil,
@@ -973,25 +1168,25 @@ public struct MarkdownHighlight: Sendable, Equatable, Hashable {
         current: Bool = false,
         key: String? = nil
     ) {
-        self.bg = bg
-        self.fg = fg
-        self.ringColor = ringColor
-        self.ringWidth = ringWidth
-        self.pad = pad
-        self.radius = radius
-        self.vpad = vpad
         self.current = current
-        self.key = key
+        overrides = Overrides(bg: bg, fg: fg, ringColor: ringColor, ringWidth: ringWidth,
+                              pad: pad, radius: radius, vpad: vpad, key: key)
     }
 
     public static func match() -> MarkdownHighlight { MarkdownHighlight() }
+    public static func current() -> Self { Self(current: true) }
+    public static func active() -> Self { current() }
+    public func currentMatch(_ current: Bool) -> Self { self.current(current) }
+    public func color(_ color: Color) -> Self { fg(color) }
     public func current(_ isCurrent: Bool) -> MarkdownHighlight { var c = self; c.current = isCurrent; return c }
     public func bg(_ color: Color) -> MarkdownHighlight { var c = self; c.bg = color; return c }
     public func fg(_ color: Color) -> MarkdownHighlight { var c = self; c.fg = color; return c }
     public func ring(_ color: Color, _ width: Float = 1.0) -> MarkdownHighlight {
         var c = self
-        c.ringColor = color
-        c.ringWidth = (width.isFinite && width > 0) ? width : nil
+        var values = overrides
+        values.ringWidth = width.isFinite && width > 0 ? width : nil
+        values.ringColor = values.ringWidth == nil ? nil : color
+        c.overrides = values
         return c
     }
     public func pad(_ value: Float) -> MarkdownHighlight { var c = self; c.pad = value; return c }
@@ -1014,6 +1209,7 @@ public enum MarkdownFind {
         var text: String
         var bytes: [UInt8]
         var segs: [Seg]
+        var isMermaid = false
     }
 
     public static func normalizeRanges(_ ranges: [Range<Int>]) -> [Range<Int>] {
@@ -1064,7 +1260,14 @@ public enum MarkdownFind {
     /// `rune_kit::markdown::find`: matches of `query` in `src`'s rendered text, from the cached parse.
     public static func find(_ src: String, _ query: String, _ caseSensitivity: MarkdownCase = .insensitive) -> [[Range<Int>]] {
         guard !src.isEmpty, !query.isEmpty else { return [] }
-        return findAll(in: src, doc: MarkdownDocCache.shared.docCached(src, autolink: true), query: query, caseSensitivity: caseSensitivity)
+        return find(src, query, caseSensitivity, dialect: .init())
+    }
+
+    public static func find(_ src: String, _ query: String, _ caseSensitivity: MarkdownCase = .insensitive,
+                            dialect: MarkdownDialect, transform: MarkdownInputTransform? = nil) -> [[Range<Int>]] {
+        guard !src.isEmpty, !query.isEmpty else { return [] }
+        let doc = MarkdownDocCache.shared.docCached(src, dialect: dialect, transform: transform)
+        return findAll(in: src, doc: doc, query: query, caseSensitivity: caseSensitivity)
     }
 
     /// Bytes of Mermaid sources `mermaidSupported` remembers per execution context (`SUPPORTED_BYTES`, r547).
@@ -1077,38 +1280,61 @@ public enum MarkdownFind {
     }
 
     private struct SupportedMemo {
-        var map: [String: SupportedSlot] = [:]
+        private var webGeneration = KitMermaid.webReadyGeneration()
+        var map: [KitSourceKey: SupportedSlot] = [:]
+
+        private mutating func syncGeneration() {
+            let current = KitMermaid.webReadyGeneration()
+            if current != webGeneration {
+                webGeneration = current
+                clear()
+            }
+        }
         var bytes: Int = 0
         var clock: UInt64 = 0
 
         mutating func get(_ src: String) -> Bool? {
-            guard var slot = map[src] else { return nil }
+            syncGeneration()
+            let key = KitSourceKey(src)
+            guard var slot = map[key] else { return nil }
             clock &+= 1
             slot.used = clock
-            map[src] = slot
+            map[key] = slot
             return slot.draws
         }
 
         mutating func insert(_ src: String, draws: Bool) {
+            syncGeneration()
             let (entryBytes, overflow) = src.utf8.count.addingReportingOverflow(64)
             guard !overflow, entryBytes <= MarkdownFind.mermaidSupportedBytes else { return }
             clock &+= 1
             let used = clock
-            if var slot = map[src] {
+            let key = KitSourceKey(src)
+            if var slot = map[key] {
                 slot.draws = draws
                 slot.used = used
-                map[src] = slot
+                map[key] = slot
                 return
             }
             let maxExisting = MarkdownFind.mermaidSupportedBytes - entryBytes
             if bytes > maxExisting {
                 evict(toMaxBytes: maxExisting)
             }
-            map[src] = SupportedSlot(draws: draws, bytes: entryBytes, used: used)
+            map[key] = SupportedSlot(draws: draws, bytes: entryBytes, used: used)
             bytes += entryBytes
         }
 
         private mutating func evict(toMaxBytes maxBytes: Int) {
+            defer {
+                // A single large diagram can evict hundreds of small ones.
+                // Rebuild only when the table is sparse enough to matter.
+                let target = max(8, map.count * 2)
+                if map.capacity > target * 2 {
+                    var compact = Dictionary<KitSourceKey, SupportedSlot>(minimumCapacity: target)
+                    for (key, entry) in map { compact[key] = entry }
+                    map = compact
+                }
+            }
             if let oldest = map.min(by: { $0.value.used < $1.value.used }),
                max(0, bytes - oldest.value.bytes) <= maxBytes {
                 map.removeValue(forKey: oldest.key)
@@ -1142,7 +1368,7 @@ public enum MarkdownFind {
         let store = runeExecutionLocal(forKey: "rune.kit.markdownFindMermaidSupported", create: MermaidSupportedStore.init)
         if !store.restRegistered {
             store.restRegistered = true
-            RuntimeRestHooks.register {
+            registerThreadRestHook {
                 mermaidSupportedStore().memo.clear()
             }
         }
@@ -1167,6 +1393,8 @@ public enum MarkdownFind {
         mermaidSupportedStore().parses
     }
 
+    internal static var supportedMemoCapacity: Int { mermaidSupportedStore().memo.map.capacity }
+
     internal static func mermaidSupportedBytesUsed() -> Int {
         mermaidSupportedStore().memo.bytes
     }
@@ -1185,8 +1413,11 @@ public enum MarkdownFind {
         blocks: [MarkdownDocBlock],
         sources: [MarkdownCodeSource] = [],
         maps: [MarkdownBlockMap],
-        _ f: (String, MarkdownSpanMap) -> Void
+        _ emit: (String, MarkdownSpanMap, Bool) -> Void
     ) {
+        func f(_ text: String, _ map: MarkdownSpanMap, isMermaid: Bool = false) {
+            emit(text, map, isMermaid)
+        }
         var nextSource = 0
         var stack: [([MarkdownDocBlock], [MarkdownBlockMap], Int)] = [(blocks, maps, 0)]
         while !stack.isEmpty {
@@ -1221,7 +1452,7 @@ public enum MarkdownFind {
             case let (.mermaid(code), .code(m)):
                 nextSource += 1
                 if mermaidSupported(code) { continue }
-                f(code, m)
+                f(code, m, isMermaid: true)
             case let (.table(t), .table(head, rows)):
                 for (j, cell) in t.head.enumerated() where j < head.count {
                     f(cell.text, head[j])
@@ -1299,7 +1530,7 @@ public enum MarkdownFind {
         let needle = PreparedNeedle(query: query, caseSensitivity: caseSensitivity)
         // One buffer for every block's lowercased bytes, reused across a search (`7906ba6b5`).
         var lower: [UInt8] = []
-        eachText(blocks: blocks, sources: sources, maps: maps) { text, map in
+        eachText(blocks: blocks, sources: sources, maps: maps) { text, map, _ in
             if let vis = visible(srcBytes: srcBytes, text: text, map: map) {
                 findInVisible(srcBytes: srcBytes, vis: vis, needle: needle, lower: &lower, out: &out)
             }
@@ -1398,17 +1629,21 @@ public enum MarkdownFind {
             // ASCII fast path: reuse one lowercase buffer across blocks without building `fToV`.
             if needle.isASCII && visBytes.allSatisfy({ $0 < 0x80 }) {
                 guard visBytes.count >= qLen else { return }
-                lower.removeAll(keepingCapacity: true)
-                if lower.capacity < visBytes.count {
+                let haystack: [UInt8]
+                if visBytes.contains(where: { (65...90).contains($0) }) {
+                    lower.removeAll(keepingCapacity: true)
                     lower.reserveCapacity(visBytes.count)
-                }
-                for b in visBytes {
-                    lower.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+                    for b in visBytes {
+                        lower.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+                    }
+                    haystack = lower
+                } else {
+                    haystack = visBytes
                 }
                 var i = 0
                 var j = 0
-                while i < lower.count {
-                    if lower[i] == qBytes[j] {
+                while i < haystack.count {
+                    if haystack[i] == qBytes[j] {
                         i += 1
                         j += 1
                         if j == qLen {
@@ -1769,13 +2004,23 @@ public enum MarkdownPlain {
                     let itemMaps: [[MarkdownBlockMap]] = if case let .list(im) = mapOpt { im } else { [] }
                     stack.append(.list(start: start, items: items, itemMaps: itemMaps, preItems: p?.items, idx: 0, cols: cols, lists: lists))
                 case let (.table(t), _):
-                    func formatRow(_ cells: [MarkdownInline]) -> String {
-                        cells.map { MarkdownInline.unpadded($0.text) }.joined(separator: "\t")
+                    var text = ""
+                    let bytes = t.head.reduce(0) { $0 + $1.text.utf8.count + 1 }
+                    text.reserveCapacity(t.rows.reduce(bytes) { sum, row in
+                        row.reduce(sum) { $0 + $1.text.utf8.count + 1 }
+                    })
+                    func appendRow(_ cells: [MarkdownInline]) {
+                        for (column, cell) in cells.enumerated() {
+                            if column != 0 { text.append("\t") }
+                            text.append(MarkdownInline.unpadded(cell.text))
+                        }
                     }
-                    var rows = [formatRow(t.head)]
-                    rows.reserveCapacity(t.rows.count + 1)
-                    for r in t.rows { rows.append(formatRow(r)) }
-                    out.append(Piece(breaks: (1, 1), text: rows.joined(separator: "\n")))
+                    appendRow(t.head)
+                    for row in t.rows {
+                        text.append("\n")
+                        appendRow(row)
+                    }
+                    out.append(Piece(breaks: (1, 1), text: text))
                 case (.image, _), (.rule, _):
                     break
                 }
@@ -1828,6 +2073,13 @@ public enum MarkdownPlain {
 
 // MARK: - Cache (`rune_kit::markdown::cache`)
 
+private struct ParsedSlice {
+    let doc: MarkdownParsedDoc
+    let edited: Bool
+    let hasReferences: Bool
+    let patchStart: Int?
+}
+
 private func markdownMayDefineReferences(in bytes: Substring.UTF8View) -> Bool {
     var bracket = false
     for byte in bytes {
@@ -1848,9 +2100,13 @@ public final class MarkdownDocCache: @unchecked Sendable {
         let flag = runeExecutionLocal(forKey: "rune.kit.markdownCacheRestRegistered", create: RestFlag.init)
         if !flag.registered {
             flag.registered = true
-            RuntimeRestHooks.register {
+            registerThreadRestHook {
                 MarkdownDocCache.shared.rest()
                 MarkdownDocCache.sharedStream.rest()
+            }
+            registerThreadTrimHook {
+                MarkdownDocCache.shared.trimUnused()
+                MarkdownDocCache.sharedStream.trimUnused()
             }
         }
     }
@@ -1862,17 +2118,17 @@ public final class MarkdownDocCache: @unchecked Sendable {
 
     public static var sharedStream: MarkdownDocCache {
         ensureRestHook()
-        return runeExecutionLocal(forKey: "rune.kit.streamingMarkdown", create: { MarkdownDocCache(budgetBytes: 4 << 20) })
+        return runeExecutionLocal(forKey: "rune.kit.streamingMarkdown", create: { MarkdownDocCache(budgetBytes: 1 << 20) })
     }
 
     private struct Mode: Hashable, Sendable {
-        let autolink: Bool
+        let dialect: MarkdownDialect
         let streaming: Bool
-        let hardBreaks: Bool
+        var transform: MarkdownDigest128? = nil
     }
 
     private struct Key: Hashable, Sendable {
-        let text: KitSourceKey
+        let text: MarkdownCacheSourceKey
         let mode: Mode
     }
 
@@ -1882,13 +2138,77 @@ public final class MarkdownDocCache: @unchecked Sendable {
         /// When `src` ended inside an active `MarkdownBlockMap.deepTail` at EOF, holds
         /// `(cutStart, minCols)` so streamed tokens extending that tail update only the leaf.
         var eofDeepTail: (cutStart: Int, minCols: Int)?
+        var edited: Bool
+        var hasReferences: Bool
+        var eofScan: MarkdownReferenceScan
+        var tableTail: MarkdownTableTail?
+        var lastNewline: Int?
+        var childBytes: Int
+        var generation = MarkdownDocumentGeneration()
+        var chunks = MarkdownChunkIndex()
+
+        var bodyBytes: Int { childBytes + MarkdownCacheBytes.topLevel(doc, meta) + chunks.heapBytes }
+
+        mutating func trimSlack() {
+            MarkdownCacheBytes.trimSlack(&doc.blocks)
+            MarkdownCacheBytes.trimSlack(&doc.sources)
+            MarkdownCacheBytes.trimSlack(&doc.tasks)
+            MarkdownCacheBytes.trimSlack(&doc.cuts)
+            MarkdownCacheBytes.trimSlack(&doc.blockStarts)
+            MarkdownCacheBytes.trimSlack(&doc.maps)
+            MarkdownCacheBytes.trimSlack(&meta)
+            chunks.trimSlack()
+        }
+
+        mutating func syncChunks(reparsed: Int) {
+            chunks.sync(validBlocks: doc.blocks.count - reparsed, doc: doc, meta: meta)
+        }
+
+        mutating func noteAppend(_ source: String, from oldLength: Int) {
+            generation = MarkdownDocumentGeneration()
+            let bytes = source.utf8
+            let oldEnd = bytes.index(bytes.startIndex, offsetBy: oldLength)
+            if let newline = bytes[oldEnd...].lastIndex(of: 10) {
+                lastNewline = bytes.distance(from: bytes.startIndex, to: newline)
+            }
+        }
     }
 
     private let lock = NSLock()
+    internal static let gauge = MemoryGauge.heap("rune.kit.markdown")
     private let docs: BudgetCache<Key, ParsedEntry>
+    private let verified: BudgetCache<VerifiedKey, VerifiedEntry>
+    private var maxLength = 0
+    private var copiedBytes = 0
+    private var verifiedHits = 0
+    private var parsedBytes = 0
+    private var scannedBytes = 0
+    private var hashedBytes = 0
+    private struct VerifiedKey: Sendable, Hashable {
+        let sourceID: UInt64
+        let mode: Mode
+    }
+
+    private struct VerifiedEntry: Sendable {
+        var epoch: UInt64
+        var length: Int
+        var parsed: ParsedEntry
+        var backing: MarkdownEpochBacking?
+
+        mutating func trimSlack() -> Int {
+            parsed.trimSlack()
+            backing?.trimSlack()
+            return bytes
+        }
+
+        var bytes: Int {
+            let slot = MemoryLayout<Self>.stride + MemoryLayout<VerifiedKey>.stride + 64
+            return slot + parsed.bodyBytes + (backing?.heapBytes ?? 0)
+        }
+    }
     private struct Previous {
         let key: Key
-        let mayDefineReferences: Bool
+        let hash: MarkdownSourceHash
     }
 
     /// How many recently parsed streams a next string may extend (upstream `cache::RECENT`). Two
@@ -1897,24 +2217,61 @@ public final class MarkdownDocCache: @unchecked Sendable {
     /// view's last two prefixes.
     static let recentLimit = 4
 
-    /// The sources parsed recently per mode, newest first, which a stream's next string may
-    /// extend. Upstream keeps separate `DOCS`/`STREAMS` caches, so whole-document parses never
-    /// push a stream's prefixes out of its ring; keying by mode keeps that here.
-    private var recent: [Mode: [Previous]] = [:]
+    /// A bounded ring also bounds source retention when transform keys vary.
+    private var recent: [Previous] = []
     private var fullParses = 0
     private var extensions = 0
     private var reparsedBlocksCount = 0
 
-    public convenience init(capacity: Int = .max, budgetBytes: Int = 16 << 20) {
-        self.init(capacity: capacity, budgetBytes: budgetBytes, frameGeneration: Rune.commitGeneration)
+    public convenience init(capacity: Int = .max, budgetBytes: Int = 4 << 20) {
+        self.init(capacity: capacity, budgetBytes: budgetBytes, frameGeneration: Rune.commitGeneration,
+                  localClock: false)
     }
 
-    init(capacity: Int = .max, budgetBytes: Int, frameGeneration: @escaping @Sendable () -> UInt64) {
-        docs = BudgetCache(limitBytes: budgetBytes, entryLimit: capacity, frameGeneration: frameGeneration)
+    // Explicit clocks are independent of Rune's process-wide commit IDs.
+    // A live sibling with the same numeric ID must not pin a local cache.
+    convenience init(capacity: Int = .max, budgetBytes: Int, frameGeneration: @escaping @Sendable () -> UInt64) {
+        self.init(capacity: capacity, budgetBytes: budgetBytes, frameGeneration: frameGeneration, localClock: true)
     }
 
-    public var currentEntryCount: Int { docs.count }
-    public var estimatedBytes: Int { docs.bytes }
+    private init(
+        capacity: Int, budgetBytes: Int, frameGeneration: @escaping @Sendable () -> UInt64, localClock: Bool
+    ) {
+        let budget = max(0, budgetBytes)
+        let verifiedBudget = min(1 << 20, max(1, budget / 4))
+        docs = BudgetCache(limitBytes: max(1, budget - verifiedBudget), entryLimit: capacity,
+                           frameGeneration: frameGeneration, perRuntime: localClock, gauge: Self.gauge)
+        verified = BudgetCache(limitBytes: verifiedBudget, entryLimit: min(16, capacity), frameGeneration: frameGeneration,
+                               perRuntime: localClock, gauge: Self.gauge, strictLimit: true)
+    }
+
+    public var currentEntryCount: Int { docs.count + verified.count }
+    public var estimatedBytes: Int { docs.bytes + verified.bytes }
+    internal var verifiedCount: Int { verified.count }
+    internal var verifiedBytes: Int { verified.bytes }
+    internal var verifiedCapacity: Int { verified.capacity }
+    internal var recentCapacity: Int { lock.withLock { recent.capacity } }
+    internal func verifiedCapacities(_ key: StreamSourceKey) -> [Int]? {
+        let slot = VerifiedKey(sourceID: key.sourceID, mode: Mode(dialect: .init(), streaming: true))
+        return lock.withLock {
+            guard let entry = verified.peek(slot), entry.epoch == key.epoch else { return nil }
+            return [entry.parsed.doc.blocks.capacity, entry.parsed.doc.maps.capacity,
+                    entry.parsed.meta.capacity, entry.backing?.heapBytes ?? 0]
+        }
+    }
+    internal var gaugeBytes: Int { docs.gaugeBytes + verified.gaugeBytes }
+    internal var tableBytes: Int { docs.tableBytes + verified.tableBytes }
+    internal var gaugePayloadBytes: Int { docs.gaugePayloadBytes + verified.gaugePayloadBytes }
+    internal var verifiedHitCount: Int { lock.withLock { verifiedHits } }
+    internal var sourceCopiedBytes: Int { lock.withLock { copiedBytes } }
+    internal var reparsedBytes: Int { lock.withLock { parsedBytes } }
+    internal func cachedChildBytes(_ source: String, streaming: Bool) -> Int? {
+        let mode = Mode(dialect: .init(), streaming: streaming)
+        return docs.peek(Key(text: MarkdownCacheSourceKey(source), mode: mode))?.childBytes
+    }
+
+    internal var scannedReferenceBytes: Int { lock.withLock { scannedBytes } }
+    internal var hashedSourceBytes: Int { lock.withLock { hashedBytes } }
     public var fullParseCount: Int { lock.withLock { fullParses } }
     public var incrementalExtendCount: Int { lock.withLock { extensions } }
     public var reparsedBlockCount: Int { lock.withLock { reparsedBlocksCount } }
@@ -1922,16 +2279,45 @@ public final class MarkdownDocCache: @unchecked Sendable {
     public func rest() {
         lock.withLock {
             docs.rest()
-            for mode in recent.keys {
-                recent[mode]?.removeAll { docs.peek($0.key) == nil }
-            }
-            recent = recent.filter { !$0.value.isEmpty }
+            verified.rest()
+            verified.compactPayloads(quietOnly: false) { $0.trimSlack() }
+            prune()
         }
+    }
+
+    public func trimUnused() { trimUnused(atWall: nil) }
+
+    internal func trimUnused(atWall wall: TimeInterval?) {
+        lock.withLock {
+            if let wall {
+                docs.trimUnused(atWall: wall)
+                verified.trimUnused(atWall: wall)
+            } else {
+                docs.trimUnused()
+                verified.trimUnused()
+            }
+            verified.compactPayloads(quietOnly: true, atWall: wall) { $0.trimSlack() }
+            prune()
+        }
+    }
+
+    private func prune() {
+        recent.removeAll { docs.peek($0.key) == nil }
+        if recent.isEmpty { recent = [] }
+        else if recent.capacity > Self.recentLimit { MarkdownCacheBytes.trimSlack(&recent) }
+        maxLength = docs.keys.map { $0.text.source.utf8.count }.max() ?? 0
     }
 
     public func reset() {
         lock.withLock {
             docs.clear()
+            verified.clear()
+            maxLength = 0
+            verifiedHits = 0
+            copiedBytes = 0
+            parsedBytes = 0
+            scannedBytes = 0
+            hashedBytes = 0
             recent.removeAll()
             fullParses = 0
             extensions = 0
@@ -1940,108 +2326,252 @@ public final class MarkdownDocCache: @unchecked Sendable {
     }
 
     public func peek(_ source: String, autolink: Bool = true, streaming: Bool? = nil, hardBreaks: Bool = false) -> MarkdownParsedDoc? {
-        let text = KitSourceKey(source)
+        peek(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks), streaming: streaming)
+    }
+
+    public func peek(_ source: String, dialect: MarkdownDialect, streaming: Bool? = nil, transform: MarkdownInputTransform? = nil) -> MarkdownParsedDoc? {
+        let text = MarkdownCacheSourceKey(source)
         if let streaming {
-            return docs.peek(Key(text: text, mode: Mode(autolink: autolink, streaming: streaming, hardBreaks: hardBreaks)))?.doc
+            return docs.peek(Key(text: text, mode: Mode(dialect: dialect, streaming: streaming, transform: transform?.id)))?.doc
         }
-        return docs.peek(Key(text: text, mode: Mode(autolink: autolink, streaming: false, hardBreaks: hardBreaks)))?.doc
-            ?? docs.peek(Key(text: text, mode: Mode(autolink: autolink, streaming: true, hardBreaks: hardBreaks)))?.doc
+        return docs.peek(Key(text: text, mode: Mode(dialect: dialect, streaming: false, transform: transform?.id)))?.doc
+            ?? docs.peek(Key(text: text, mode: Mode(dialect: dialect, streaming: true, transform: transform?.id)))?.doc
     }
 
     public func streamCached(_ source: String, autolink: Bool = true, hardBreaks: Bool = false) -> MarkdownParsedDoc {
-        cachedWithMeta(source, autolink: autolink, streaming: true, hardBreaks: hardBreaks).doc
+        cachedWithMeta(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks), streaming: true).doc
     }
 
     public func docCached(_ source: String, autolink: Bool = true, hardBreaks: Bool = false) -> MarkdownParsedDoc {
-        cachedWithMeta(source, autolink: autolink, streaming: false, hardBreaks: hardBreaks).doc
+        cachedWithMeta(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks), streaming: false).doc
     }
 
     internal func streamCachedWithMeta(_ source: String, autolink: Bool = true, hardBreaks: Bool = false) -> (doc: MarkdownParsedDoc, meta: [MarkdownPreBlock]) {
-        cachedWithMeta(source, autolink: autolink, streaming: true, hardBreaks: hardBreaks)
+        cachedWithMeta(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks), streaming: true)
     }
 
     internal func docCachedWithMeta(_ source: String, autolink: Bool = true, hardBreaks: Bool = false) -> (doc: MarkdownParsedDoc, meta: [MarkdownPreBlock]) {
-        cachedWithMeta(source, autolink: autolink, streaming: false, hardBreaks: hardBreaks)
+        cachedWithMeta(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks), streaming: false)
     }
 
-    private func cachedWithMeta(_ source: String, autolink: Bool, streaming: Bool, hardBreaks: Bool) -> (doc: MarkdownParsedDoc, meta: [MarkdownPreBlock]) {
-        let mode = Mode(autolink: autolink, streaming: streaming, hardBreaks: hardBreaks)
-        let key = Key(text: KitSourceKey(source), mode: mode)
+    public func docCached(_ source: String, dialect: MarkdownDialect, transform: MarkdownInputTransform? = nil) -> MarkdownParsedDoc {
+        cachedWithMeta(source, dialect: dialect, streaming: false, transform: transform).doc
+    }
+
+    public func streamCached(_ source: String, dialect: MarkdownDialect, transform: MarkdownInputTransform? = nil) -> MarkdownParsedDoc {
+        cachedWithMeta(source, dialect: dialect, streaming: true, transform: transform).doc
+    }
+
+    public func docCached(_ source: String, key: StreamSourceKey, dialect: MarkdownDialect = .init(),
+                          transform: MarkdownInputTransform? = nil) -> MarkdownParsedDoc {
+        cachedWithMeta(source, dialect: dialect, streaming: false, transform: transform, streamKey: key).doc
+    }
+
+    public func streamCached(_ source: String, key: StreamSourceKey, dialect: MarkdownDialect = .init(),
+                             transform: MarkdownInputTransform? = nil) -> MarkdownParsedDoc {
+        cachedWithMeta(source, dialect: dialect, streaming: true, transform: transform, streamKey: key).doc
+    }
+
+    internal func cachedWithMeta(
+        _ source: String, dialect: MarkdownDialect, streaming: Bool, transform: MarkdownInputTransform? = nil,
+        streamKey: StreamSourceKey? = nil, copySource: Bool = false, textLinks: MarkdownTextLinks? = nil
+    ) -> (doc: MarkdownParsedDoc, meta: [MarkdownPreBlock]) {
+        let result = cachedWithChunks(source, dialect: dialect, streaming: streaming, transform: transform,
+                                      streamKey: streamKey, copySource: copySource, textLinks: textLinks)
+        return (result.doc, result.meta)
+    }
+
+    internal func cachedWithChunks(
+        _ source: String, dialect: MarkdownDialect, streaming: Bool, transform: MarkdownInputTransform? = nil,
+        streamKey: StreamSourceKey? = nil, copySource: Bool = false, textLinks: MarkdownTextLinks? = nil
+    ) -> MarkdownTextLinks.Document {
+        let entry = parsedEntry(source, dialect: dialect, streaming: streaming, transform: transform,
+                                streamKey: streamKey, copySource: copySource)
+        if let textLinks {
+            return textLinks.apply(entry.doc, entry.meta, chunks: entry.chunks, generation: entry.generation)
+        }
+        return (entry.doc, entry.meta, entry.chunks)
+    }
+
+    private func parsedEntry(
+        _ source: String, dialect: MarkdownDialect, streaming: Bool, transform: MarkdownInputTransform?,
+        streamKey: StreamSourceKey?, copySource: Bool
+    ) -> ParsedEntry {
+        let mode = Mode(dialect: dialect, streaming: streaming, transform: transform?.id)
         lock.lock()
         defer { lock.unlock() }
-        if let hit = docs.get(key) { return (hit.doc, hit.meta) }
 
-        let parse: (String, Bool, Bool) -> MarkdownParsedDoc = streaming
-            ? { MarkdownTailStream.parseStreaming($0, autolink: $1, hardBreaks: $2) }
-            : { MarkdownParser.parseDocument($0, autolink: $1, hardBreaks: $2) }
-        let grown: [Previous] = (recent[mode] ?? [])
-            .filter { candidate in
-                let old = candidate.key.text
-                return source.utf8.count > old.source.utf8.count && key.text.starts(with: old)
-            }
-            .sorted { $0.key.text.source.utf8.count > $1.key.text.source.utf8.count }
-        // The longest recent prefix `source` grows, trying shorter ones in turn if the longest was
-        // evicted from the budget: two views streaming at once each keep their own prefix.
-        let bytes = source.utf8
-        var extended: (entry: ParsedEntry, mayDefineReferences: Bool)?
+        func parse(_ slice: String) -> ParsedSlice {
+            parsedBytes &+= slice.utf8.count
+            // Transforms may query this same cache. Keep callbacks and parsing
+            // outside the lock and publish the completed snapshot atomically.
+            lock.unlock()
+            defer { lock.lock() }
+            return MarkdownParser.parseSlice(slice, dialect: dialect, streaming: streaming, transform: transform)
+        }
+        if let proof = streamKey, proof.len == source.utf8.count {
+            return cachedVerified(source, key: proof, mode: mode, copySource: copySource, transform: transform, parse: parse)
+        }
+        let grown = recent
+            .filter { $0.key.mode == mode && $0.key.text.isPrefix(of: source) }
+            .sorted { $0.hash.length > $1.hash.length }
+        var hash = grown.first?.hash ?? MarkdownSourceHash()
+        hashedBytes &+= source.utf8.count - hash.length
+        let key = Key(text: hash.finish(source), mode: mode)
+        if source.utf8.count <= maxLength, let hit = docs.get(key) { return hit }
+
+        // Try the longest surviving prefix first. Two streams can grow side by
+        // side, and any of their older documents may still be visible this frame.
+        var extended: ParsedEntry?
+        var requiresFullParse = false
         for candidate in grown {
-            // A reference definition can affect already-parsed links. Check the new bytes
-            // and the one overlapping byte so an append split between "]" and ":" counts.
-            let oldLength = candidate.key.text.source.utf8.count
-            let checkAt = bytes.index(bytes.startIndex, offsetBy: max(0, oldLength - 1))
-            let mayDefineReferences = candidate.mayDefineReferences || markdownMayDefineReferences(in: bytes[checkAt...])
-            if mayDefineReferences { continue }
-            // An unused prefix is dropped below either way, so its arrays may be reused in place.
             guard var base = docs.usedNow(candidate.key) ? docs.peek(candidate.key) : docs.take(candidate.key) else { continue }
-            if let reparsed = Self.tryExtend(base: &base, baseLen: oldLength, source: source, autolink: autolink, streaming: streaming, hardBreaks: hardBreaks, parse: parse) {
-                extended = (base, mayDefineReferences)
+            if let reparsed = tryExtend(
+                base: &base, baseLen: candidate.hash.length, source: source, streaming: streaming,
+                transform: transform, requireFullParse: { requiresFullParse = true }, parse: parse
+            ) {
+                if streaming { base.syncChunks(reparsed: reparsed) }
+                extended = base
                 extensions += 1
                 reparsedBlocksCount += reparsed
                 break
             }
+            // Earlier prefixes can remain pinned by the current commit. An older
+            // scan may mistake a literal HTML fence for code and miss this link.
+            if requiresFullParse { break }
         }
-        let entry: ParsedEntry
-        let mayDefineReferences: Bool
-        if let extended {
-            entry = extended.entry
-            mayDefineReferences = extended.mayDefineReferences
-        } else {
-            let parsed = parse(source, autolink, hardBreaks)
-            let meta = MarkdownMemoMeta.precomputeBlocks(parsed.blocks, maps: parsed.maps)
-            let eofDeepTail = Self.detectEofDeepTail(source: source, blocks: parsed.blocks, maps: parsed.maps)
-            entry = ParsedEntry(doc: parsed, meta: meta, eofDeepTail: eofDeepTail)
-            mayDefineReferences = grown.contains { $0.mayDefineReferences } || markdownMayDefineReferences(in: bytes[...])
-            fullParses += 1
-            reparsedBlocksCount += parsed.blocks.count
-        }
+        let entry = extended ?? parseFull(source, streaming: streaming, parse: parse)
         // A stream's earlier strings are dead once it grows, unless something drew one this
         // commit; left in, a long stream would fill the budget with its prefixes.
         for candidate in grown where !docs.usedNow(candidate.key) {
             docs.remove(candidate.key)
-            recent[mode]?.removeAll { $0.key == candidate.key }
+            recent.removeAll { $0.key == candidate.key }
         }
-        let metaBytes = entry.meta.reduce(0) { $0 + $1.heapBytes() }
-        docs.insert(key, value: entry, bytes: 2 * source.utf8.count + 64 * entry.doc.cuts.count + metaBytes + 128)
-        remember(Previous(key: key, mayDefineReferences: mayDefineReferences))
-        return (entry.doc, entry.meta)
+        let overhead = MemoryLayout<Key>.stride + MemoryLayout<ParsedEntry>.stride + 64
+        let evicted = docs.insert(key, value: entry, bytes: entry.bodyBytes + overhead + source.utf8.count)
+        if evicted { prune() }
+        if !evicted || docs.peek(key) != nil {
+            maxLength = max(maxLength, source.utf8.count)
+            remember(Previous(key: key, hash: hash))
+        }
+        return entry
     }
 
-    /// Moves `previous` to the front of the recent ring, keeping at most `recentLimit`.
+    /// Streaming and regular parses each retain up to four recent prefixes.
     private func remember(_ previous: Previous) {
-        var ring = recent[previous.key.mode] ?? []
-        ring.removeAll { $0.key == previous.key }
-        ring.insert(previous, at: 0)
-        if ring.count > Self.recentLimit {
-            ring.removeSubrange(Self.recentLimit...)
+        recent.removeAll { $0.key == previous.key }
+        let streaming = previous.key.mode.streaming
+        if recent.lazy.filter({ $0.key.mode.streaming == streaming }).count >= Self.recentLimit,
+           let oldest = recent.lastIndex(where: { $0.key.mode.streaming == streaming }) {
+            recent.remove(at: oldest)
         }
-        recent[previous.key.mode] = ring
+        recent.insert(previous, at: 0)
     }
 
     /// The sources in the recent ring for `streaming` mode, newest first (test hook for upstream
     /// `Cache::recent`).
     internal func recentSources(streaming: Bool = true, autolink: Bool = true, hardBreaks: Bool = false) -> [String] {
-        let mode = Mode(autolink: autolink, streaming: streaming, hardBreaks: hardBreaks)
-        return lock.withLock { (recent[mode] ?? []).map { $0.key.text.source } }
+        let mode = Mode(dialect: .init(autolink: autolink, hardBreaks: hardBreaks), streaming: streaming)
+        return lock.withLock { recent.filter { $0.key.mode == mode }.map { $0.key.text.source } }
+    }
+
+    private func parseFull(_ source: String, streaming: Bool, parse: (String) -> ParsedSlice) -> ParsedEntry {
+        let slice = parse(source)
+        let doc = slice.doc
+        let meta = MarkdownMemoMeta.precomputeBlocks(doc.blocks, maps: doc.maps)
+        let eof = slice.edited ? nil : Self.detectEofDeepTail(source: source, blocks: doc.blocks, maps: doc.maps)
+        let bytes = source.utf8
+        let last = bytes.lastIndex(of: 10).map { bytes.distance(from: bytes.startIndex, to: $0) }
+        fullParses += 1
+        reparsedBlocksCount += doc.blocks.count
+        var scan = MarkdownReferenceScan()
+        let table = slice.edited || slice.hasReferences ? nil : MarkdownTableTail.detect(
+            source, doc: doc, patchStart: slice.patchStart, streaming: streaming,
+            patched: { parse($0).patchStart != nil }
+        )
+        if !slice.hasReferences { advance(&scan, source, from: table?.tailStart ?? doc.cuts.last?.at ?? 0) }
+        var entry = ParsedEntry(doc: doc, meta: meta, eofDeepTail: eof,
+                           edited: slice.edited, hasReferences: slice.hasReferences, eofScan: scan,
+                           tableTail: table, lastNewline: last,
+                           childBytes: MarkdownCacheBytes.suffix(doc, meta, blockIndex: 0, sourceIndex: 0))
+        if streaming { entry.syncChunks(reparsed: doc.blocks.count) }
+        return entry
+    }
+
+    /// Length and epoch are supplied by an append-only owner. In particular,
+    /// never construct a full-source hash key on an exact hit or extension.
+    private func cachedVerified(
+        _ source: String, key: StreamSourceKey, mode: Mode, copySource: Bool,
+        transform: MarkdownInputTransform?, parse: (String) -> ParsedSlice
+    ) -> ParsedEntry {
+        let slot = VerifiedKey(sourceID: key.sourceID, mode: mode)
+        let previous = verified.peek(slot).map { ($0.epoch, $0.length) }
+        let resolution = MarkdownStreamResolution.resolve(
+            epoch: previous?.0, length: previous?.1, proof: key, byteCount: source.utf8.count
+        )
+        if resolution == .exact, var current = verified.get(slot) {
+            if copySource && current.backing == nil {
+                current.backing = MarkdownEpochBacking(source)
+                copiedBytes &+= key.len
+                verified.insert(slot, value: current, bytes: current.bytes)
+            }
+            verifiedHits += 1
+            return current.parsed
+        }
+
+        if case let .append(oldLength) = resolution, var current = verified.take(slot) {
+            if !current.parsed.edited,
+               let count = tryExtend(
+                    base: &current.parsed, baseLen: oldLength, source: source, streaming: mode.streaming,
+                    transform: transform, allowEdited: false, parse: parse
+               ) {
+                if mode.streaming { current.parsed.syncChunks(reparsed: count) }
+                extensions += 1
+                reparsedBlocksCount += count
+            } else {
+                current.parsed = parseFull(source, streaming: mode.streaming, parse: parse)
+            }
+            if copySource {
+                if current.backing?.append(source, from: oldLength) == true {
+                    copiedBytes &+= key.len - oldLength
+                } else {
+                    current.backing = MarkdownEpochBacking(source)
+                    copiedBytes &+= key.len
+                }
+            } else {
+                current.backing = nil
+            }
+            current.length = key.len
+            verified.insert(slot, value: current, bytes: current.bytes)
+            return current.parsed
+        }
+
+        _ = verified.remove(slot)
+        let saved: ParsedEntry?
+        if key.len <= maxLength {
+            hashedBytes &+= key.len
+            saved = docs.get(Key(text: MarkdownCacheSourceKey(source), mode: mode))
+        } else {
+            saved = nil
+        }
+        let parsed = saved ?? parseFull(source, streaming: mode.streaming, parse: parse)
+        let current = VerifiedEntry(epoch: key.epoch, length: key.len, parsed: parsed,
+                                    backing: copySource ? MarkdownEpochBacking(source) : nil)
+        if copySource { copiedBytes &+= key.len }
+        verified.insert(slot, value: current, bytes: current.bytes)
+        return parsed
+    }
+
+    internal func copySource(
+        _ source: String, key: StreamSourceKey?, dialect: MarkdownDialect, streaming: Bool,
+        transform: MarkdownInputTransform?
+    ) -> MarkdownCopySource {
+        guard let key, key.len == source.utf8.count else { return .owned(source) }
+        let mode = Mode(dialect: dialect, streaming: streaming, transform: transform?.id)
+        let slot = VerifiedKey(sourceID: key.sourceID, mode: mode)
+        guard let entry = verified.peek(slot), entry.length == key.len, entry.epoch == key.epoch,
+              let backing = entry.backing else { return .owned(source) }
+        return .stream(backing, key.len)
     }
 
     private static func detectEofDeepTail(
@@ -2063,29 +2593,8 @@ public final class MarkdownDocCache: @unchecked Sendable {
             case let (.para, .deepTail(_, spanMap)):
                 guard let firstSrc = spanMap.segments.first?.src,
                       let lastSrc = spanMap.segments.last?.src else { return nil }
-                let bytes = Array(source.utf8)
-                guard lastSrc.upperBound <= bytes.count else { return nil }
-                for k in lastSrc.upperBound..<bytes.count {
-                    let ch = bytes[k]
-                    if ch != 0x20 && ch != 0x09 && ch != 0x0A && ch != 0x0D && ch != 0x0C {
-                        return nil
-                    }
-                }
-                var cutStart = 0
-                if firstSrc.lowerBound > 0 {
-                    var p = min(firstSrc.lowerBound, bytes.count)
-                    while p > 0 {
-                        if bytes[p - 1] == 0x0A {
-                            cutStart = p
-                            break
-                        }
-                        p -= 1
-                    }
-                }
-                var nl = cutStart
-                while nl < bytes.count && bytes[nl] != 0x0A { nl += 1 }
-                let (cols, blank, fence) = MarkdownParser.lineIndentCols(bytes[cutStart..<nl])
-                return (!blank && !fence && cols >= 4) ? (cutStart, cols) : nil
+                var text = source
+                return text.withUTF8 { MarkdownDeepTail.detect($0, first: firstSrc, last: lastSrc) }
             default:
                 return nil
             }
@@ -2218,91 +2727,192 @@ public final class MarkdownDocCache: @unchecked Sendable {
         }
     }
 
-    private static func extendEofDeepTail(
-        base: inout ParsedEntry,
-        baseLen: Int,
-        source: String
+    @discardableResult
+    private func advance(_ scan: inout MarkdownReferenceScan, _ source: String, from offset: Int) -> Bool {
+        var text = source
+        return text.withUTF8 { bytes in
+            let start = min(offset, bytes.count)
+            scannedBytes &+= bytes.count - start
+            return scan.scan(bytes[start...]).mayDefine
+        }
+    }
+
+    private func extendEofDeepTail(
+        base: inout ParsedEntry, baseLen: Int, source: String, transform: MarkdownInputTransform?
     ) -> Bool {
-        guard let (cutStart, minCols) = base.eofDeepTail else { return false }
-        let bytes = Array(source.utf8)
-        guard cutStart <= baseLen, baseLen <= bytes.count else { return false }
-        var checkFrom = cutStart
-        if baseLen > 0 {
-            var p = baseLen
-            while p > 0 {
-                if bytes[p - 1] == 0x0A {
-                    checkFrom = max(p, cutStart)
-                    break
-                }
-                p -= 1
-            }
-        }
-        // Check for "]:" reference definitions inside the appended tail
-        if checkFrom + 1 < bytes.count {
-            for k in checkFrom..<(bytes.count - 1) {
-                if bytes[k] == 0x5D && bytes[k + 1] == 0x3A { return false }
-            }
-        }
-        var pos = checkFrom
-        while pos < bytes.count {
-            var nl = pos
-            while nl < bytes.count && bytes[nl] != 0x0A { nl += 1 }
-            if nl < bytes.count {
-                let (cols, _, fence) = MarkdownParser.lineIndentCols(bytes[pos..<nl])
-                if fence || cols < minCols { return false }
-                pos = nl + 1
-            } else {
-                let (cols, blank, fence) = MarkdownParser.lineIndentCols(bytes[pos..<bytes.count])
-                if !blank && (fence || cols < minCols) { return false }
-                break
-            }
-        }
-        let (nb, nm) = MarkdownParser.buildDeepTail(source: source, range: cutStart..<bytes.count)
-        guard replaceEofDeepTail(blocks: &base.doc.blocks, maps: &base.doc.maps, newBlock: nb, newMap: nm) else {
+        guard let (cutStart, minCols) = base.eofDeepTail,
+              cutStart <= baseLen, baseLen <= source.utf8.count else { return false }
+        let checkFrom = max((base.lastNewline ?? -1) + 1, cutStart)
+        var text = source
+        guard text.withUTF8({ MarkdownDeepTail.canExtend($0, cut: cutStart, from: checkFrom, minCols: minCols) }) else {
             return false
         }
-        base.meta = replaceEofDeepTailMeta(baseMeta: base.meta, blocks: base.doc.blocks, maps: base.doc.maps)
+        if let transform {
+            guard let tail = utf8Slice(source, range: cutStart..<source.utf8.count) else { return false }
+            lock.unlock()
+            let unchanged = transform.apply(tail) == nil
+            lock.lock()
+            guard unchanged else { return false }
+        }
+        let (nb, nm) = MarkdownParser.buildDeepTail(source: source, range: cutStart..<source.utf8.count)
+        let start = max(0, base.doc.blocks.count - 1)
+        let oldBytes = MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: start, sourceIndex: base.doc.sources.count)
+        guard Self.replaceEofDeepTail(blocks: &base.doc.blocks, maps: &base.doc.maps, newBlock: nb, newMap: nm) else {
+            return false
+        }
+        base.meta = Self.replaceEofDeepTailMeta(baseMeta: base.meta, blocks: base.doc.blocks, maps: base.doc.maps)
             ?? MarkdownMemoMeta.precomputeBlocks(base.doc.blocks, maps: base.doc.maps)
         base.eofDeepTail = (cutStart, minCols)
+        if !base.hasReferences { advance(&base.eofScan, source, from: baseLen) }
+        base.childBytes += MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: start, sourceIndex: base.doc.sources.count) - oldBytes
+        base.noteAppend(source, from: baseLen)
         return true
     }
 
-    private static func tryExtend(
-        base: inout ParsedEntry,
-        baseLen: Int,
-        source: String,
-        autolink: Bool,
-        streaming: Bool,
-        hardBreaks: Bool,
-        parse: (String, Bool, Bool) -> MarkdownParsedDoc
+    /// Reparse a compact table header and only the rows after the last safe
+    /// checkpoint. A paragraph, code block or list after the table is parsed
+    /// in this same pass and receives offsets in the original document.
+    private func extendTable(
+        _ open: MarkdownTableTail, base: inout ParsedEntry, baseLen: Int, source: String,
+        streaming: Bool, eofScan: MarkdownReferenceScan, parse: (String) -> ParsedSlice
     ) -> Int? {
-        if streaming && extendEofDeepTail(base: &base, baseLen: baseLen, source: source) {
-            return 1
+        var scan = eofScan
+        guard open.canExtend(base.doc, from: baseLen),
+              let alignment = open.alignment(in: base.doc),
+              let (miniature, prefix) = open.miniature(source, alignment: alignment) else { return nil }
+
+        let slice = parse(miniature)
+        let doc = slice.doc
+        guard !slice.hasReferences, !slice.edited,
+              slice.patchStart.map({ $0 >= prefix }) ?? true,
+              doc.blocks.count == doc.maps.count, doc.blocks.count == doc.blockStarts.count,
+              doc.cuts.first == MarkdownCut(at: 0, blocks: 0, sources: 0, tasks: 0),
+              doc.blockStarts.first == 0,
+              case let .table(appended) = doc.blocks.first,
+              case let .table(_, maps) = doc.maps.first,
+              appended.align == alignment, appended.rows.count == maps.count,
+              doc.cuts.dropFirst().allSatisfy({ $0.at >= prefix && $0.blocks > 0 }),
+              doc.blockStarts.dropFirst().allSatisfy({ $0 >= prefix }),
+              doc.tasks.allSatisfy({ ($0?.markerOffset ?? prefix) >= prefix }) else { return nil }
+
+        let delta = open.tailStart - prefix
+        let movedRows = maps.map { row in row.map { $0.shiftedSrc(delta) } }
+        let extraMaps = doc.maps.dropFirst().map { $0.shiftedSrc(delta) }
+        let onlyTable = doc.blocks.count == 1 && doc.cuts.count == 1 && doc.sources.isEmpty && doc.tasks.isEmpty
+        let next = onlyTable ? open.next(
+            miniature: miniature, prefix: prefix, addedRows: appended.rows.count,
+            patchStart: slice.patchStart, streaming: streaming, patched: { parse($0).patchStart != nil }
+        ) : nil
+
+        let settled = open.settledRows
+        let oldSourceCount = base.doc.sources.count
+        let oldTaskCount = base.doc.tasks.count
+        // Remove owning references before mutating the arrays so an exclusive
+        // stream can keep its storage. Shared documents stay immutable via COW.
+        guard case .table(var table) = base.doc.blocks.popLast(),
+              case .table(let head, var rows) = base.doc.maps.popLast(),
+              let metaSize = base.meta.last?.heapBytes(),
+              let previous = base.meta.popLast()?.table,
+              previous.rows.count >= settled else { return nil }
+        let index = base.doc.blocks.count
+        base.childBytes -= MarkdownCacheBytes.tableTail(table.rows, rows, settled: settled) + metaSize
+        table.rows.replaceSubrange(settled..., with: appended.rows)
+        table.open = appended.open
+        rows.replaceSubrange(settled..., with: movedRows)
+        let meta = MarkdownMemoMeta.tableMeta(table, previous: previous, settled: settled, shrink: next == nil)
+        base.childBytes += MarkdownCacheBytes.tableTail(table.rows, rows, settled: settled) + meta.heapBytes()
+        base.doc.blocks.append(.table(table))
+        base.doc.maps.append(.table(head: head, rows: rows))
+        base.meta.append(meta)
+        if onlyTable {
+            base.tableTail = next
+            base.eofDeepTail = nil
+        } else {
+            for (block, map) in zip(doc.blocks.dropFirst(), extraMaps) {
+                base.doc.blocks.append(block)
+                base.doc.maps.append(map)
+                base.meta.append(MarkdownMemoMeta.precomputeBlock(block, map: map))
+            }
+            base.doc.blockStarts.append(contentsOf: doc.blockStarts.dropFirst().map { $0 + delta })
+            base.doc.sources.append(contentsOf: doc.sources)
+            base.doc.tasks.append(contentsOf: doc.tasks.map { task in
+                task.map { MarkdownTaskState(state: $0.state, markerOffset: $0.markerOffset + delta) }
+            })
+            base.doc.cuts.append(contentsOf: doc.cuts.dropFirst().map {
+                MarkdownCut(at: $0.at + delta, blocks: $0.blocks + index,
+                            sources: $0.sources + oldSourceCount, tasks: $0.tasks + oldTaskCount)
+            })
+            base.childBytes += MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: index + 1, sourceIndex: oldSourceCount)
+            base.tableTail = MarkdownTableTail.detect(
+                source, doc: base.doc, patchStart: slice.patchStart.map { $0 + delta },
+                streaming: streaming, patched: { parse($0).patchStart != nil }
+            )
+            base.eofDeepTail = Self.detectEofDeepTail(source: source, blocks: base.doc.blocks, maps: base.doc.maps)
         }
-        return incrementalExtend(base: &base, baseLen: baseLen, source: source, autolink: autolink, hardBreaks: hardBreaks, parse: parse)
+        if let next = base.tableTail, next.tailStart > open.tailStart {
+            scan = MarkdownReferenceScan()
+            advance(&scan, source, from: next.tailStart)
+        } else if !onlyTable, scan.inFence, let cut = base.doc.cuts.last,
+                  cut.at > open.tableStart, !MarkdownDeepTail.endsInOpenCode(base.doc) {
+            scan = MarkdownReferenceScan()
+            advance(&scan, source, from: cut.at)
+        }
+        base.eofScan = scan
+        base.noteAppend(source, from: baseLen)
+        return doc.blocks.count
     }
 
-    private static func incrementalExtend(
+    private func tryExtend(
         base: inout ParsedEntry,
         baseLen: Int,
         source: String,
-        autolink: Bool,
-        hardBreaks: Bool,
-        parse: (String, Bool, Bool) -> MarkdownParsedDoc
+        streaming: Bool,
+        transform: MarkdownInputTransform?,
+        allowEdited: Bool = true,
+        requireFullParse: () -> Void = {},
+        parse: (String) -> ParsedSlice
+    ) -> Int? {
+        if streaming && extendEofDeepTail(base: &base, baseLen: baseLen, source: source, transform: transform) {
+            return 1
+        }
+        var scan = base.eofScan
+        guard !base.hasReferences, !advance(&scan, source, from: baseLen) else {
+            requireFullParse()
+            return nil
+        }
+        if transform == nil, let open = base.tableTail {
+            return extendTable(open, base: &base, baseLen: baseLen, source: source,
+                               streaming: streaming, eofScan: scan, parse: parse)
+        }
+        return incrementalExtend(base: &base, baseLen: baseLen, source: source,
+                                 streaming: streaming, allowEdited: allowEdited, eofScan: scan, parse: parse)
+    }
+
+    private func incrementalExtend(
+        base: inout ParsedEntry,
+        baseLen: Int,
+        source: String,
+        streaming: Bool,
+        allowEdited: Bool,
+        eofScan: MarkdownReferenceScan,
+        parse: (String) -> ParsedSlice
     ) -> Int? {
         // A new reference definition changes links throughout the document. Only the
         // final block starting on a completed raw line is safe to rebuild independently.
         let bytes = source.utf8
-        let oldEnd = bytes.index(bytes.startIndex, offsetBy: baseLen)
-        guard let lastNewline = bytes[..<oldEnd].lastIndex(of: 0x0A) else { return nil }
-        let newlineOffset = bytes.distance(from: bytes.startIndex, to: lastNewline)
+        guard let newlineOffset = base.lastNewline else { return nil }
         guard let cutIdx = base.doc.cuts.lastIndex(where: { $0.at <= newlineOffset }) else { return nil }
         let cut = base.doc.cuts[cutIdx]
-        guard cut.at > 0, cut.blocks < base.doc.blocks.count,
+        let previousLastCut = base.doc.cuts.last?.at ?? 0
+        var scan = eofScan
+        guard cut.at > 0, cut.blocks <= base.doc.blocks.count,
               let tailStr = utf8Slice(source, range: cut.at..<bytes.count) else { return nil }
-        let tail = parse(tailStr, autolink, hardBreaks)
+        let slice = parse(tailStr)
+        guard !slice.hasReferences, allowEdited || !slice.edited else { return nil }
+        let tail = slice.doc
         let shiftedMaps = tail.maps.map { $0.shiftedSrc(cut.at) }
         let tailMeta = MarkdownMemoMeta.precomputeBlocks(tail.blocks, maps: shiftedMaps)
+        base.childBytes -= MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: cut.blocks, sourceIndex: cut.sources)
         // Reuse the old arrays when the grown prefix was the sole owner. Array COW
         // keeps earlier snapshots and documents also drawn in this commit intact.
         base.doc.blocks.replaceSubrange(cut.blocks..., with: tail.blocks)
@@ -2316,7 +2926,25 @@ public final class MarkdownDocCache: @unchecked Sendable {
         base.doc.cuts.replaceSubrange(cutIdx..., with: tail.cuts.map {
             MarkdownCut(at: $0.at + cut.at, blocks: $0.blocks + cut.blocks, sources: $0.sources + cut.sources, tasks: $0.tasks + cut.tasks)
         })
-        base.eofDeepTail = detectEofDeepTail(source: source, blocks: base.doc.blocks, maps: base.doc.maps)
+        base.edited = base.edited || slice.edited
+        base.eofDeepTail = base.edited ? nil : Self.detectEofDeepTail(source: source, blocks: base.doc.blocks, maps: base.doc.maps)
+        base.tableTail = base.edited ? nil : MarkdownTableTail.detect(
+            source, doc: base.doc, patchStart: slice.patchStart.map { $0 + cut.at },
+            streaming: streaming, patched: { parse($0).patchStart != nil }
+        )
+        // A literal line in an HTML block may have resembled a fence. At the
+        // next safe boundary the parser can correct that conservative state.
+        if let open = base.tableTail {
+            scan = MarkdownReferenceScan()
+            advance(&scan, source, from: open.tailStart)
+        } else if scan.inFence, let lastCut = base.doc.cuts.last,
+           lastCut.at > max(previousLastCut, cut.at), !MarkdownDeepTail.endsInOpenCode(base.doc) {
+            scan = MarkdownReferenceScan()
+            advance(&scan, source, from: lastCut.at)
+        }
+        base.eofScan = scan
+        base.noteAppend(source, from: baseLen)
+        base.childBytes += MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: cut.blocks, sourceIndex: cut.sources)
         return tail.blocks.count
     }
 }
@@ -2447,21 +3075,52 @@ public struct MarkdownTailStream: Sendable, Equatable {
     }
 
     static func parseStreaming(_ source: String, autolink: Bool, hardBreaks: Bool = false) -> MarkdownParsedDoc {
-        let (rawDoc, tail) = MarkdownParser.documentWithTail(source, autolink: autolink, hardBreaks: hardBreaks)
-        if case .code = tail { return rawDoc }
-        let end = Self.heldTableEndByte(in: source, parseLastBlock: { rawDoc.blocks.last }) ?? source.utf8.count
+        parseStreaming(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks))
+    }
+
+    static func parseStreaming(_ source: String, dialect: MarkdownDialect) -> MarkdownParsedDoc {
+        stabilized(source, dialect: dialect).doc
+    }
+
+    static func stabilized(
+        _ source: String, dialect: MarkdownDialect, prepared: MarkdownTailProbe? = nil,
+        parse: MarkdownTailProbe.Parse = { MarkdownParser.documentWithTail($0, dialect: $1) }
+    ) -> (doc: MarkdownParsedDoc, hasReferences: Bool, patchStart: Int?) {
+        if prepared == nil && !MarkdownTailProbe.mayNeedPatch(source) {
+            let raw = parse(source, dialect)
+            return (raw.0, raw.2, nil)
+        }
+        let probe = prepared ?? MarkdownParser.probeTail(source, dialect: dialect, parse: parse)
+        let tail = probe.tail
+        let hasReferences = probe.hasReferences
+        func original() -> (MarkdownParsedDoc, Bool) {
+            if let raw = probe.prepared { return (raw, hasReferences) }
+            let raw = parse(source, dialect)
+            return (raw.0, hasReferences || raw.2)
+        }
+        if case .code = tail {
+            let raw = original()
+            return (raw.0, raw.1, nil)
+        }
+        var text = source
+        let end = text.withUTF8 { heldTableEndByte(in: $0) { probe.columns > 0 } } ?? source.utf8.count
         let work = (end == source.utf8.count) ? source : (utf8Slice(source, range: 0..<end) ?? source)
         guard case let .inline(start, scope) = tail, start < end,
               let run = utf8Slice(source, range: start..<end),
               let patch = Self.scanRun(run, base: start, scope: scope) else {
-            return (end == source.utf8.count) ? rawDoc : MarkdownParser.parseDocument(work, autolink: autolink, hardBreaks: hardBreaks)
+            if end == source.utf8.count {
+                let raw = original()
+                return (raw.0, raw.1, nil)
+            }
+            let shortened = parse(work, dialect)
+            return (shortened.0, hasReferences || shortened.2, nil)
         }
         if !patch.closers.isEmpty {
             let rawKept = utf8Slice(work, range: 0..<patch.cut) ?? work
             let kept = rawKept.trimmingTrailingWhitespaceOnly()
-            let view = kept + patch.closers
-            var doc = MarkdownParser.parseDocument(view, autolink: autolink, hardBreaks: hardBreaks)
-            let added = kept.utf8.count..<view.utf8.count
+            let closed = MarkdownStreamScratch.shared.withJoined(kept, patch.closers) { parse($0, dialect) }
+            var doc = closed.0
+            let added = kept.utf8.count..<(kept.utf8.count + patch.closers.utf8.count)
             let anyMarkerShown = (patch.markers + [added]).contains { r in
                 doc.maps.contains { Self.blockMap($0, shows: r) }
             }
@@ -2469,21 +3128,26 @@ public struct MarkdownTailStream: Sendable, Equatable {
                 if patch.inCode {
                     Self.dropClosingPad(in: &doc)
                 }
-                return doc
+                return (doc, hasReferences || closed.2, start)
             }
         }
         let cutSrc = utf8Slice(work, range: 0..<patch.cut) ?? work
-        let cutDoc = MarkdownParser.parseDocument(cutSrc, autolink: autolink, hardBreaks: hardBreaks)
-        let rawCols = Self.tableColumns(in: rawDoc)
+        let cut = parse(cutSrc, dialect)
+        let cutDoc = cut.0
+        let rawCols = probe.columns
         if Self.tableColumns(in: cutDoc) >= rawCols {
-            return cutDoc
+            return (cutDoc, hasReferences || cut.2, start)
         }
         // Leaving markers out of a header's last cell (`| a | *`) drops that column; keep it empty.
-        let paddedDoc = MarkdownParser.parseDocument(cutSrc + "|", autolink: autolink, hardBreaks: hardBreaks)
-        return Self.tableColumns(in: paddedDoc) >= rawCols ? paddedDoc : rawDoc
+        let padded = MarkdownStreamScratch.shared.withJoined(cutSrc, "|") { parse($0, dialect) }
+        if Self.tableColumns(in: padded.0) >= rawCols {
+            return (padded.0, hasReferences || padded.2, start)
+        }
+        let raw = original()
+        return (raw.0, raw.1, start)
     }
 
-    private static func tableColumns(in doc: MarkdownParsedDoc) -> Int {
+    static func tableColumns(in doc: MarkdownParsedDoc) -> Int {
         guard case let .table(t) = doc.blocks.last else { return 0 }
         return max(t.align.count, t.head.count)
     }
@@ -2514,10 +3178,15 @@ public struct MarkdownTailStream: Sendable, Equatable {
 
     static func heldTableEndByte(in source: String, parseLastBlock: () -> MarkdownDocBlock?) -> Int? {
         var source = source
-        return source.withUTF8 { heldTableEndByte(in: $0, parseLastBlock: parseLastBlock) }
+        return source.withUTF8 { bytes in
+            heldTableEndByte(in: bytes) {
+                if case .table = parseLastBlock() { return true }
+                return false
+            }
+        }
     }
 
-    private static func heldTableEndByte(in b: UnsafeBufferPointer<UInt8>, parseLastBlock: () -> MarkdownDocBlock?) -> Int? {
+    private static func heldTableEndByte(in b: UnsafeBufferPointer<UInt8>, lastIsTable: () -> Bool) -> Int? {
         let bodyEnd = (b.last == 0x0A) ? (b.count - 1) : b.count
         let open = (bodyEnd == b.count)
         func lineStart(before end: Int) -> Int {
@@ -2550,9 +3219,7 @@ public struct MarkdownTailStream: Sendable, Equatable {
         let lineAt = lineStart(before: bodyEnd)
         let curStr = lineSlice(lineAt, bodyEnd)
         guard isPiped(curStr) else { return nil }
-        if case .table = parseLastBlock() {
-            return nil
-        }
+        guard !lastIsTable() else { return nil }
         if open {
             if isDelim(curStr), let h = headerStart(at: lineAt) {
                 return h
@@ -2919,13 +3586,6 @@ public struct MarkdownTailStream: Sendable, Equatable {
 // MARK: - Parser (`rune_kit::markdown::parser` + `interrupt`)
 
 /// Streaming-friendly CommonMark + GFM Table + Task List + Footnote + Syntax Highlighting parser (`rune_kit::markdown::parser`).
-fileprivate enum MarkdownTailScope { case paragraph, line, cell }
-
-fileprivate enum MarkdownParseTail {
-    case none, code
-    case inline(Int, MarkdownTailScope)
-}
-
 public enum MarkdownParser {
     /// Structured inline token (legacy API upgraded to retain `url`!).
     public struct InlineToken: Sendable, Equatable {
@@ -2986,7 +3646,37 @@ public enum MarkdownParser {
     }
 
     public static func parseDocument(_ source: String, autolink: Bool = true, hardBreaks: Bool = false) -> MarkdownParsedDoc {
-        documentWithTail(source, autolink: autolink, hardBreaks: hardBreaks, unguardedLayoutLimit: defaultUnguardedLayoutLimit).0
+        parseDocument(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks))
+    }
+
+    public static func parseAST(_ source: String, dialect: MarkdownDialect, transform: MarkdownInputTransform? = nil) -> [MarkdownDocBlock] {
+        parseSlice(source, dialect: dialect, streaming: false, transform: transform).doc.blocks
+    }
+
+    public static func parseDocument(_ source: String, dialect: MarkdownDialect = .init(), transform: MarkdownInputTransform) -> MarkdownParsedDoc {
+        parseSlice(source, dialect: dialect, streaming: false, transform: transform).doc
+    }
+
+    fileprivate static func parseSlice(
+        _ raw: String, dialect: MarkdownDialect, streaming: Bool, transform: MarkdownInputTransform?
+    ) -> ParsedSlice {
+        let projection = transform?.apply(raw)
+        let input = projection?.text ?? raw
+        let result: (doc: MarkdownParsedDoc, hasReferences: Bool, patchStart: Int?)
+        if streaming {
+            result = MarkdownTailStream.stabilized(input, dialect: dialect)
+        } else {
+            let prepared = documentWithTail(input, dialect: dialect)
+            result = (prepared.0, prepared.2, nil)
+        }
+        var doc = result.doc
+        projection?.remap(&doc)
+        return ParsedSlice(doc: doc, edited: projection != nil, hasReferences: result.hasReferences,
+                           patchStart: projection == nil ? result.patchStart : nil)
+    }
+
+    public static func parseDocument(_ source: String, dialect: MarkdownDialect) -> MarkdownParsedDoc {
+        documentWithTail(source, dialect: dialect).0
     }
 
     internal static func parseDocument(
@@ -2995,14 +3685,20 @@ public enum MarkdownParser {
         hardBreaks: Bool = false,
         unguardedLayoutLimit: Int?
     ) -> MarkdownParsedDoc {
-        documentWithTail(source, autolink: autolink, hardBreaks: hardBreaks, unguardedLayoutLimit: unguardedLayoutLimit).0
+        documentWithTail(source, dialect: .init(autolink: autolink, hardBreaks: hardBreaks), unguardedLayoutLimit: unguardedLayoutLimit).0
     }
 
     /// Builds a single plain `.para` + `.deepTail` covering `source[range]`, stripping each line's
     /// outer container indentation (`' '`, `'\t'`, `'>'`) while mapping every kept byte 1-to-1 back
     /// to `source` so Find, highlights, selection and copy preserve all lines (`parser::build_deep_tail`).
     internal static func buildDeepTail(source: String, range: Range<Int>) -> (MarkdownDocBlock, MarkdownBlockMap) {
-        let bytes = Array(source.utf8)
+        var text = source
+        return text.withUTF8 { buildDeepTail(bytes: $0, range: range) }
+    }
+
+    private static func buildDeepTail(
+        bytes: UnsafeBufferPointer<UInt8>, range: Range<Int>
+    ) -> (MarkdownDocBlock, MarkdownBlockMap) {
         var pos = max(0, min(range.lowerBound, bytes.count))
         let end = max(pos, min(range.upperBound, bytes.count))
         var out = ""
@@ -3049,7 +3745,8 @@ public enum MarkdownParser {
         return (.para(inl), .deepTail(lines: max(1, lines), map: map))
     }
 
-    internal static func lineIndentCols(_ line: ArraySlice<UInt8>) -> (cols: Int, blank: Bool, fence: Bool) {
+    internal static func lineIndentCols<B: Collection>(_ line: B) -> (cols: Int, blank: Bool, fence: Bool)
+        where B.Index == Int, B.Element == UInt8 {
         var i = line.startIndex
         let end = line.endIndex
         var cols = 0
@@ -3076,27 +3773,39 @@ public enum MarkdownParser {
         return (cols, true, false)
     }
 
-    fileprivate static func documentWithTail(
+    /// Share the normal block scanner for the final inline offset and
+    /// reference definitions. The probe never builds a second inline AST.
+    static func probeTail(
+        _ source: String, dialect: MarkdownDialect,
+        parse: MarkdownTailProbe.Parse = { documentWithTail($0, dialect: $1) }
+    ) -> MarkdownTailProbe {
+        var parser = DocumentParser(source: source, baseOffset: 0, dialect: dialect,
+                                    unguardedLayoutLimit: defaultUnguardedLayoutLimit, probing: true)
+        _ = parser.parseRoot(lines: splitLineSlices(source))
+        if parser.needsFullProbe { return MarkdownTailProbe(parse(source, dialect)) }
+        return MarkdownTailProbe(parser.tail, hasReferences: parser.lastNewDefinition != nil,
+                                 columns: parser.probeColumns)
+    }
+
+    static func documentWithTail(
         _ source: String,
-        autolink: Bool,
-        hardBreaks: Bool = false,
+        dialect: MarkdownDialect,
         unguardedLayoutLimit: Int? = defaultUnguardedLayoutLimit
-    ) -> (MarkdownParsedDoc, MarkdownParseTail) {
+    ) -> (MarkdownParsedDoc, MarkdownParseTail, Bool) {
         let lines = splitLineSlices(source)
         var parser = DocumentParser(
             source: source,
             baseOffset: 0,
-            autolink: autolink,
-            hardBreaks: hardBreaks,
+            dialect: dialect,
             unguardedLayoutLimit: unguardedLayoutLimit
         )
         let first = parser.parseRoot(lines: lines)
         // A later definition can resolve an earlier link or lift an earlier image into a block.
         guard let firstBlock = first.blockStarts.first, let lastDefinition = parser.lastNewDefinition,
-              firstBlock < lastDefinition else { return (first, parser.tail) }
+              firstBlock < lastDefinition else { return (first, parser.tail, parser.lastNewDefinition != nil) }
         parser.openDisplayFrom = nil
         let resolved = parser.parseRoot(lines: lines)
-        return (resolved, parser.tail)
+        return (resolved, parser.tail, true)
     }
 
     private struct LinkDefinition {
@@ -3107,6 +3816,9 @@ public enum MarkdownParser {
     private struct LineSlice {
         var contentRange: Range<Int> // excludes trailing \r\n / \n
         var lineEnd: Int             // includes trailing newline if any
+        var column = 0              // tab stops remain relative to the physical line
+        var lazy = false            // continuation without a container marker
+        var paragraph = false       // content already started by a task or list interrupt
     }
 
     private static func splitLineSlices(_ src: String) -> [LineSlice] {
@@ -3131,7 +3843,7 @@ public enum MarkdownParser {
 
     private static func collectLinkDefinitions(in source: String) -> [KitSourceKey: LinkDefinition] {
         guard markdownMayDefineReferences(in: source.utf8[...]) else { return [:] }
-        var parser = DocumentParser(source: source, baseOffset: 0, autolink: false, hardBreaks: false, unguardedLayoutLimit: defaultUnguardedLayoutLimit)
+        var parser = DocumentParser(source: source, baseOffset: 0, dialect: .init(autolink: false), unguardedLayoutLimit: defaultUnguardedLayoutLimit)
         _ = parser.parseRoot(lines: splitLineSlices(source))
         return parser.definitions
     }
@@ -3141,7 +3853,10 @@ public enum MarkdownParser {
         private var active: MarkdownHTML.BlockEnd?
         private var fence: (char: Character, count: Int)?
         private var paragraph = false
-        private(set) var followsHTML = false
+        private var tableHeaderColumns: Int?
+        private var inTable = false
+        var insideRaw: Bool { active != nil || fence != nil }
+        var allowsContinuation: Bool { paragraph && !insideRaw }
 
         mutating func append(_ line: String) {
             if let fence {
@@ -3156,22 +3871,48 @@ public enum MarkdownParser {
                     return
                 }
             }
+            if inTable {
+                if !line.utf8.allSatisfy({ $0 == 32 || $0 == 9 }) && !interruptsContainer(line, column: 0) {
+                    return
+                }
+                inTable = false
+            }
+            if let columns = tableHeaderColumns, parseTableDelimiterAlignments(line)?.count == columns {
+                inTable = true
+                tableHeaderColumns = nil
+                paragraph = false
+                return
+            }
+            tableHeaderColumns = nil
+            if line.contains("|") && indentWidth(line) < 4 && !endsInEscapedBreak(line) {
+                tableHeaderColumns = splitTableRow(line, baseOffset: 0).count
+            }
             if let start = MarkdownHTML.blockStart(in: line, interruptsParagraph: paragraph) {
                 active = start
                 if case let .marker(marker) = start, line.contains(marker) { active = nil }
-                followsHTML = true
                 paragraph = false
             } else {
-                followsHTML = false
                 let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+                if !paragraph && indentWidth(line) >= 4 {
+                    return
+                }
                 if let first = trimmed.first, first == "`" || first == "~", let header = parseFenceHeader(line) {
                     fence = (header.char, header.count)
                     paragraph = false
                 } else if trimmed.first == "#",
                           parseATXHeading(source: line, lineRange: 0..<line.utf8.count) != nil {
                     paragraph = false
-                } else if let first = trimmed.first, first == "-" || first == "*" || first == "_" {
-                    paragraph = !isHorizontalRule(String(trimmed))
+                } else if isHorizontalRule(line) {
+                    paragraph = false
+                } else if let marker = parseListMarker(line) {
+                    // Lazy continuation belongs to the deepest open prose
+                    // item. An empty nested marker has no paragraph to extend.
+                    let body = String(decoding: line.utf8.dropFirst(marker.contentOffsetBytes), as: UTF8.self)
+                    if let child = parseListMarker(body) {
+                        paragraph = body.utf8.dropFirst(child.contentOffsetBytes).contains { $0 != 32 && $0 != 9 }
+                    } else {
+                        paragraph = !body.trimmingCharacters(in: .whitespaces).isEmpty && indentWidth(body) < 4
+                    }
                 } else {
                     paragraph = !trimmed.isEmpty
                 }
@@ -3185,10 +3926,13 @@ public enum MarkdownParser {
         var definitions: [KitSourceKey: LinkDefinition] = [:]
         var lastNewDefinition: Int?
         var mayDefineReferences: Bool?
-        let autolink: Bool
-        let hardBreaks: Bool
+        let dialect: MarkdownDialect
         let unguardedLayoutLimit: Int?
         var tail: MarkdownParseTail = .none
+        var probing = false
+        var needsFullProbe = false
+        var probeColumns = 0
+        var pendingStart: Int?
         /// Start byte of an unclosed root multi-line display equation open at EOF,
         /// suppressing incremental parse cuts after it until the closing delimiter arrives.
         var openDisplayFrom: Int? = nil
@@ -3235,11 +3979,18 @@ public enum MarkdownParser {
                 blockStarts: &doc.blockStarts,
                 cuts: &doc.cuts
             )
+            if probing {
+                if let pendingStart, !needsFullProbe {
+                    let index = source.utf8.index(source.startIndex, offsetBy: pendingStart)
+                    probeColumns = MarkdownTailProbe.pendingTableColumns(source[index...])
+                }
+                return doc
+            }
             // Stream-tolerant pending table at end of root document
             if let last = doc.blocks.last, case .para = last,
                let startByte = doc.blockStarts.last,
                let tailSrc = utf8Slice(source, range: startByte..<source.utf8.count),
-               let (table, tableMap) = parsePendingTable(tailSrc, baseOffset: baseOffset + startByte, autolink: autolink, hardBreaks: hardBreaks, definitions: definitions) {
+               let (table, tableMap) = parsePendingTable(tailSrc, baseOffset: baseOffset + startByte, dialect: dialect, definitions: definitions) {
                 doc.blocks[doc.blocks.count - 1] = .table(table)
                 doc.maps[doc.maps.count - 1] = tableMap
             }
@@ -3271,6 +4022,65 @@ public enum MarkdownParser {
             }
         }
 
+        private mutating func recordDefinition(_ reference: MarkdownReference, at offset: Int) {
+            let key = KitSourceKey(reference.key)
+            guard definitions[key] == nil else { return }
+            definitions[key] = LinkDefinition(url: unescapeMarkdown(reference.rawDestination),
+                                              title: reference.rawTitle.map(unescapeMarkdown) ?? "")
+            lastNewDefinition = offset
+        }
+
+        /// The rendering depth guard folds the remaining nested content into
+        /// one text leaf. Definitions in that leaf can still resolve links at
+        /// the start of the document. Scan the logical container lines here,
+        /// without recursing through another potentially unbounded subtree.
+        private mutating func readDeepDefinitions(_ bytes: ArraySlice<UInt8>) {
+            guard bytes.contains(93), bytes.contains(58) else { return }
+            let firstEnd = bytes.firstIndex(of: 10) ?? bytes.endIndex
+            let (common, _, _) = MarkdownParser.lineIndentCols(bytes[..<firstEnd])
+            var lines: [LineSlice] = []
+            var start = bytes.startIndex
+            while start < bytes.endIndex {
+                let newline = bytes[start...].firstIndex(of: 10) ?? bytes.endIndex
+                let end = newline > start && bytes[newline - 1] == 13 ? newline - 1 : newline
+                var pos = start
+                var col = 0
+                prefix: while pos < end && col < common {
+                    switch bytes[pos] {
+                    case 32: col += 1
+                    case 9: col += 4
+                    case 62:
+                        col += 2
+                        if pos + 1 < end && bytes[pos + 1] == 32 { pos += 1 }
+                    default: break prefix
+                    }
+                    pos += 1
+                }
+                start = min(bytes.endIndex, newline + 1)
+                lines.append(.init(contentRange: pos..<end, lineEnd: start))
+            }
+            var context = ContainerHTMLTail()
+            var row = 0
+            while row < lines.count {
+                let range = lines[row].contentRange
+                var text = utf8Slice(source, range: range) ?? ""
+                if !context.insideRaw {
+                    while let marker = parseListMarker(text) {
+                        context = ContainerHTMLTail()
+                        text = String(decoding: text.utf8.dropFirst(marker.contentOffsetBytes), as: UTF8.self)
+                    }
+                    if !context.allowsContinuation, text.drop(while: { $0 == " " }).first == "[",
+                       let reference = referenceDefinition(firstLine: text, lines: lines, at: row) {
+                        recordDefinition(reference, at: range.lowerBound)
+                        row += reference.lineCount
+                        continue
+                    }
+                }
+                context.append(text)
+                row += 1
+            }
+        }
+
         /// Iterative CommonMark + GFM parser enforcing the 511-element nesting bound, optional
         /// 770 flex-container cap on unguarded platforms, and lossless 64-item deep-tail grouping
         /// (`crates/rune-kit/src/markdown/parser.rs`, #1122).
@@ -3290,6 +4100,8 @@ public enum MarkdownParser {
             var elementDepth = 0
             var layoutCost = 0
             var pastBoundItems = 0
+            var activeTaskTextStart: Int?
+            var afterReferenceAt: Int?
 
             func layoutFits(_ add: Int) -> Bool {
                 guard let limit = unguardedLayoutLimit else { return true }
@@ -3360,6 +4172,7 @@ public enum MarkdownParser {
             }
 
             func appendToNearestRealContainer(_ block: MarkdownDocBlock, map: MarkdownBlockMap, blockStart: Int) {
+                guard !probing else { return }
                 switch block {
                 case let .para(inline), let .heading(_, inline):
                     if inline.text.isEmpty { return }
@@ -3397,6 +4210,7 @@ public enum MarkdownParser {
             }
 
             func appendCompletedItem(blocks: [MarkdownDocBlock], maps: [MarkdownBlockMap]) {
+                guard !probing else { return }
                 for idx in stride(from: frames.count - 1, through: 0, by: -1) {
                     if case .list(let bs, let start, let pending, let nextIt, var items, var itemMaps) = frames[idx] {
                         items.append(blocks)
@@ -3409,6 +4223,7 @@ public enum MarkdownParser {
 
             func emitDeepTail(range: Range<Int>) {
                 guard range.lowerBound < range.upperBound else { return }
+                readDeepDefinitions(sourceBytes[range])
                 let (block, bmap) = MarkdownParser.buildDeepTail(source: source, range: range)
                 let idx = nearestRealContainerIndex()
                 if case .list(let bs, let start, let pending, let nextIt, var items, var itemMaps) = frames[idx] {
@@ -3505,6 +4320,11 @@ public enum MarkdownParser {
             }
 
             while !frames.isEmpty {
+                if probing && frames.count >= 250 {
+                    // Deep quote/list flattening needs the constructed tree.
+                    needsFullProbe = true
+                    return
+                }
                 let topIdx = frames.count - 1
                 switch frames[topIdx] {
                 case let .list(bs, start, pendingItems, nextItem, items, itemMaps):
@@ -3542,6 +4362,7 @@ public enum MarkdownParser {
                     if let startByte = next.slices.first?.contentRange.lowerBound {
                         tail = .inline(startByte, .paragraph)
                     }
+                    activeTaskTextStart = next.task?.isActive == true ? next.slices.first?.contentRange.lowerBound : nil
                     tasks.append(next.task)
                     pushFrame(.item(lines: next.slices, index: 0, blocks: [], maps: []))
                     continue
@@ -3581,6 +4402,7 @@ public enum MarkdownParser {
                     if let startByte = next.slices.first?.contentRange.lowerBound {
                         tail = .inline(startByte, .paragraph)
                     }
+                    activeTaskTextStart = next.task?.isActive == true ? next.slices.first?.contentRange.lowerBound : nil
                     tasks.append(next.task)
                     pushFrame(.item(lines: next.slices, index: 0, blocks: [], maps: []))
                     continue
@@ -3629,23 +4451,24 @@ public enum MarkdownParser {
                     continue
                 }
 
-                let raw = utf8Slice(source, range: lines[i].contentRange) ?? ""
+                let line = lines[i]
+                let raw = utf8Slice(source, range: line.contentRange) ?? ""
                 let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                let afterDefinition = afterReferenceAt == line.contentRange.lowerBound
+                let paragraphStarted = line.paragraph || (afterDefinition &&
+                    (indentWidth(raw, column: line.column) >= 4 || trimmed == "-" || trimmed == "+" || trimmed == "*"))
                 if trimmed.isEmpty {
                     advanceLineCursor(to: i + 1)
                     continue
                 }
 
                 // A reference is defined at a block start, including inside a list item or quote.
-                if trimmed.hasPrefix("["), indentWidth(raw) < 4,
+                if !paragraphStarted, trimmed.hasPrefix("["), indentWidth(raw, column: line.column) < 4,
                    let reference = referenceDefinition(firstLine: raw, lines: lines, at: i) {
-                    let key = KitSourceKey(reference.key)
-                    if definitions[key] == nil {
-                        definitions[key] = LinkDefinition(url: unescapeMarkdown(reference.rawDestination),
-                                                          title: reference.rawTitle.map(unescapeMarkdown) ?? "")
-                        lastNewDefinition = lines[i].contentRange.lowerBound
-                    }
-                    advanceLineCursor(to: i + reference.lineCount)
+                    recordDefinition(reference, at: lines[i].contentRange.lowerBound)
+                    let next = i + reference.lineCount
+                    afterReferenceAt = next < lines.count ? lines[next].contentRange.lowerBound : nil
+                    advanceLineCursor(to: next)
                     continue
                 }
 
@@ -3653,7 +4476,19 @@ public enum MarkdownParser {
                 if isRoot {
                     pastBoundItems = 0
                     let holdCut = openDisplayFrom.map { blockStartByte > $0 } ?? false
-                    if !holdCut {
+                    if probing {
+                        // A heading or HTML-only block can disappear when its
+                        // inlines contain no text. Only the full parse knows
+                        // whether an earlier table then remains last.
+                        if probeColumns > 0 && (trimmed.hasPrefix("#") ||
+                            trimmed.hasPrefix("<") || trimmed.hasPrefix("[")) {
+                            needsFullProbe = true
+                            return
+                        }
+                        probeColumns = 0
+                        pendingStart = nil
+                    }
+                    if !holdCut && !probing {
                         cuts.append(MarkdownCut(
                             at: blockStartByte,
                             blocks: rootBlockCount,
@@ -3663,7 +4498,7 @@ public enum MarkdownParser {
                     }
                 }
 
-                if let end = MarkdownHTML.blockStart(in: raw) {
+                if !paragraphStarted, let end = MarkdownHTML.blockStart(in: htmlLine(raw, column: line.column)) {
                     tail = .code
                     var line = raw
                     var nextI = i
@@ -3674,15 +4509,37 @@ public enum MarkdownParser {
                         line = utf8Slice(source, range: lines[nextI].contentRange) ?? ""
                         if case .blankLine = end, line.utf8.allSatisfy({ $0 == 32 || $0 == 9 }) { break }
                     }
+                    if dialect.htmlAsText && !probing {
+                        if triggerDeepTailIfMergedQuoteExceeded(blockStartByte: blockStartByte) { continue }
+                        var rawText = ""
+                        var map = MarkdownSpanMap()
+                        for index in i..<nextI {
+                            let item = lines[index]
+                            let slice = utf8Slice(source, range: item.contentRange) ?? ""
+                            let literal = htmlLiteral(item, raw: slice)
+                            let range = literal.range
+                            appendTabRemainder(literal, baseOffset: baseOffset, text: &rawText, map: &map)
+                            let start = rawText.utf8.count
+                            rawText.append(utf8Slice(source, range: range) ?? "")
+                            let end = rawText.utf8.count
+                            map.push(src: (baseOffset + range.lowerBound)..<(baseOffset + range.upperBound), out: start..<end)
+                            if index + 1 < nextI {
+                                rawText.append("\n")
+                                map.push(src: (baseOffset + range.upperBound)..<(baseOffset + lines[index].lineEnd), out: end..<(end + 1))
+                            }
+                        }
+                        appendToNearestRealContainer(.para(.init(text: rawText)), map: .inline(map), blockStart: blockStartByte)
+                    }
                     advanceLineCursor(to: nextI)
                     continue
                 }
 
                 // 1. Fenced code block (``` or ~~~)
-                if let fence = parseFenceHeader(raw) {
+                if !paragraphStarted, let fence = parseFenceHeader(raw) {
                     if triggerDeepTailIfMergedQuoteExceeded(blockStartByte: blockStartByte) { continue }
                     tail = .code
-                    var codeRanges: [Range<Int>] = []
+                    var codeRanges: [CodeLine] = []
+                    let indent = indentWidth(raw, column: lines[i].column)
                     var j = i + 1
                     var closed = false
                     while j < lines.count {
@@ -3692,9 +4549,10 @@ public enum MarkdownParser {
                             j += 1
                             break
                         }
-                        codeRanges.append(lines[j].contentRange)
+                        if !probing { codeRanges.append(codeLine(lines[j], raw: lineRaw, stripping: indent)) }
                         j += 1
                     }
+                    if probing { advanceLineCursor(to: j); continue }
                     let hasTrailing = j <= lines.count && !closed && lines.last.map { $0.lineEnd > $0.contentRange.upperBound } == true
                     let (codeText, codeMap) = buildCodeTextAndMap(source: source, baseOffset: baseOffset, lineRanges: codeRanges, closed: closed, hasTrailingNewline: hasTrailing)
                     let langLower = fence.lang?.lowercased()
@@ -3714,7 +4572,7 @@ public enum MarkdownParser {
                 }
 
                 // 2. Thematic break (---, ***, ___) — must precede heading/list check
-                if isHorizontalRule(trimmed) {
+                if !paragraphStarted, isHorizontalRule(raw) {
                     tail = .none
                     appendToNearestRealContainer(.rule, map: .none, blockStart: blockStartByte)
                     advanceLineCursor(to: i + 1)
@@ -3722,14 +4580,15 @@ public enum MarkdownParser {
                 }
 
                 // 3. ATX Heading (# ... ######)
-                if let (level, headingContentRange) = parseATXHeading(source: source, lineRange: lines[i].contentRange) {
+                if !paragraphStarted, let (level, headingContentRange) = parseATXHeading(source: source, lineRange: lines[i].contentRange) {
                     if triggerDeepTailIfMergedQuoteExceeded(blockStartByte: blockStartByte) { continue }
                     tail = .inline(blockStartByte, .line)
+                    if probing { advanceLineCursor(to: i + 1); continue }
                     let headingStr = utf8Slice(source, range: headingContentRange) ?? ""
                     let (inl, spanMap, _) = parseInline(
                         headingStr,
                         baseOffset: baseOffset + headingContentRange.lowerBound,
-                        autolink: autolink,
+                        dialect: dialect,
                         definitions: definitions,
                         trimTrailingCodePad: true
                     )
@@ -3739,33 +4598,24 @@ public enum MarkdownParser {
                 }
 
                 // 4. Indented code block (4 spaces or leading tab)
-                if isIndentedCodeLine(raw) {
+                if !paragraphStarted, indentWidth(raw, column: line.column) >= 4 {
                     if triggerDeepTailIfMergedQuoteExceeded(blockStartByte: blockStartByte) { continue }
                     tail = .code
-                    var ranges: [Range<Int>] = []
+                    var ranges: [CodeLine] = []
                     var j = i
+                    var lastNonblank = i
                     while j < lines.count {
-                        let rStr = utf8Slice(source, range: lines[j].contentRange) ?? ""
-                        if rStr.trimmingCharacters(in: .whitespaces).isEmpty {
-                            var look = j + 1
-                            while look < lines.count && (utf8Slice(source, range: lines[look].contentRange) ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
-                                look += 1
-                            }
-                            if look < lines.count && isIndentedCodeLine(utf8Slice(source, range: lines[look].contentRange) ?? "") {
-                                ranges.append(lines[j].contentRange)
-                                j += 1
-                                continue
-                            }
-                            break
+                        let row = utf8Slice(source, range: lines[j].contentRange) ?? ""
+                        if !row.utf8.allSatisfy({ $0 == 32 || $0 == 9 }) {
+                            guard indentWidth(row, column: lines[j].column) >= 4 else { break }
+                            lastNonblank = j + 1
                         }
-                        if isIndentedCodeLine(rStr) {
-                            let drop = stripCodeIndentBytes(rStr)
-                            ranges.append((lines[j].contentRange.lowerBound + drop)..<lines[j].contentRange.upperBound)
-                            j += 1
-                        } else {
-                            break
-                        }
+                        if !probing { ranges.append(codeLine(lines[j], raw: row, stripping: 4)) }
+                        j += 1
                     }
+                    if probing { advanceLineCursor(to: lastNonblank); continue }
+                    ranges.removeLast(j - lastNonblank)
+                    j = lastNonblank
                     let (codeText, codeMap) = buildCodeTextAndMap(source: source, baseOffset: baseOffset, lineRanges: ranges, closed: true, hasTrailingNewline: false)
                     sources.append(MarkdownCodeSource(language: nil, open: false, colouredBytes: codeText.utf8.count, length: codeText.utf8.count))
                     appendToNearestRealContainer(.code(codeText), map: .code(codeMap), blockStart: blockStartByte)
@@ -3774,7 +4624,7 @@ public enum MarkdownParser {
                 }
 
                 // 4b. Multi-line display LaTeX equation (`$$`, `$`, or `\[` alone on a line through its closer)
-                if indentWidth(raw) < 4, let (closer, closerIdx) = matchDisplayMathOpener(raw) {
+                if !paragraphStarted, indentWidth(raw, column: line.column) < 4, let (closer, closerIdx) = matchDisplayMathOpener(raw) {
                     if i >= getNoCloseStop(topIdx, closerIdx: closerIdx) {
                         var bodyRanges: [Range<Int>] = []
                         var j = i + 1
@@ -3803,6 +4653,7 @@ public enum MarkdownParser {
                         if closed && !bodyRanges.isEmpty {
                             if triggerDeepTailIfMergedQuoteExceeded(blockStartByte: blockStartByte) { continue }
                             tail = .code
+                            if probing { advanceLineCursor(to: j + 1); continue }
                             let (codeText, codeMap) = buildDisplayMathTextAndMap(source: source, baseOffset: baseOffset, lineRanges: bodyRanges)
                             sources.append(MarkdownCodeSource(language: "math", open: false, colouredBytes: codeText.utf8.count, length: codeText.utf8.count))
                             appendToNearestRealContainer(.code(codeText), map: .code(codeMap), blockStart: blockStartByte)
@@ -3822,27 +4673,33 @@ public enum MarkdownParser {
                 }
 
                 // 5. Blockquote (> ...)
-                if trimmed.hasPrefix(">") {
+                if !paragraphStarted, trimmed.hasPrefix(">"), indentWidth(raw, column: line.column) < 4 {
                     var innerLines: [LineSlice] = []
                     var html = ContainerHTMLTail()
                     var j = i
                     while j < lines.count {
                         let lStr = utf8Slice(source, range: lines[j].contentRange) ?? ""
-                        let lTrim = lStr.drop(while: { $0 == " " })
-                        if lTrim.hasPrefix(">") {
-                            let leadSpaces = lStr.utf8.count - String(lTrim).utf8.count
-                            var dropBytes = leadSpaces + 1 // '>'
-                            if lTrim.dropFirst().first == " " { dropBytes += 1 }
-                            let cStart = min(lines[j].contentRange.upperBound, lines[j].contentRange.lowerBound + dropBytes)
-                            let slice = LineSlice(contentRange: cStart..<lines[j].contentRange.upperBound, lineEnd: lines[j].lineEnd)
-                            html.append(utf8Slice(source, range: slice.contentRange) ?? "")
+                        let current = lines[j]
+                        let indent = indentCut(lStr.utf8, count: 4, column: current.column)
+                        let rest = lStr.utf8.dropFirst(indent.bytes)
+                        if indent.columns < 4 && rest.first == 62 {
+                            let marker = current.column + indent.columns + 1
+                            let gap = indentCut(rest.dropFirst(), count: 1, column: marker)
+                            let drop = indent.bytes + 1 + gap.bytes - (gap.spaces > 0 ? 1 : 0)
+                            let cStart = current.contentRange.lowerBound + drop
+                            let slice = LineSlice(contentRange: cStart..<current.contentRange.upperBound,
+                                                  lineEnd: current.lineEnd, column: marker + min(1, gap.columns))
+                            let content = utf8Slice(source, range: slice.contentRange) ?? ""
+                            html.append(htmlLine(content, column: slice.column))
                             innerLines.append(slice)
                             j += 1
                         } else if lStr.trimmingCharacters(in: .whitespaces).isEmpty {
                             break
-                        } else if !innerLines.isEmpty && !html.followsHTML && MarkdownHTML.blockStart(in: lStr, interruptsParagraph: true) == nil && !isFenceHeaderBool(lStr) && !isHorizontalRule(lStr.trimmingCharacters(in: .whitespaces)) && parseATXHeading(source: source, lineRange: lines[j].contentRange) == nil && parseListMarker(lStr) == nil {
-                            // Lazy continuation line
-                            innerLines.append(lines[j])
+                        } else if !innerLines.isEmpty && html.allowsContinuation
+                                    && !interruptsContainer(lStr, column: current.column) {
+                            var continuation = current
+                            continuation.lazy = true
+                            innerLines.append(continuation)
                             j += 1
                         } else {
                             break
@@ -3859,60 +4716,78 @@ public enum MarkdownParser {
                 }
 
                 // 6. List (- / * / + / 1. / 1))
-                if let firstMarker = parseListMarker(raw) {
+                if !paragraphStarted, let firstMarker = parseListMarker(raw, column: line.column) {
                     let isOrdered = firstMarker.ordered
                     let startNum = firstMarker.start
+                    var contentIndent = firstMarker.contentIndent
                     var pendingItems: [PendingListItem] = []
                     var html = ContainerHTMLTail()
                     var j = i
-
                     while j < lines.count {
-                        let lStr = utf8Slice(source, range: lines[j].contentRange) ?? ""
-                        if lStr.trimmingCharacters(in: .whitespaces).isEmpty {
+                        let current = lines[j]
+                        let lStr = utf8Slice(source, range: current.contentRange) ?? ""
+                        if lStr.utf8.allSatisfy({ $0 == 32 || $0 == 9 }) {
                             var peek = j + 1
-                            while peek < lines.count && (utf8Slice(source, range: lines[peek].contentRange) ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
+                            while peek < lines.count {
+                                let look = utf8Slice(source, range: lines[peek].contentRange) ?? ""
+                                if !look.utf8.allSatisfy({ $0 == 32 || $0 == 9 }) { break }
                                 peek += 1
                             }
-                            if peek < lines.count {
-                                let peekStr = utf8Slice(source, range: lines[peek].contentRange) ?? ""
-                                if let pm = parseListMarker(peekStr), pm.ordered == isOrdered, pm.marker == firstMarker.marker, pm.indent <= firstMarker.contentIndent {
-                                    j = peek
-                                    continue
-                                }
-                                if indentWidth(peekStr) >= firstMarker.contentIndent {
-                                    html.append("")
-                                    pendingItems[pendingItems.count - 1].slices.append(lines[j])
-                                    j += 1
-                                    continue
-                                }
+                            guard peek < lines.count, let item = pendingItems.last else { break }
+                            let peekStr = utf8Slice(source, range: lines[peek].contentRange) ?? ""
+                            let emptyItem = item.slices.count == 1 && item.slices[0].contentRange.isEmpty
+                            if let pm = parseListMarker(peekStr, column: lines[peek].column),
+                               pm.ordered == isOrdered, pm.marker == firstMarker.marker,
+                               !isHorizontalRule(peekStr), emptyItem || pm.indent < contentIndent {
+                                if emptyItem { contentIndent = 4 }
+                                j = peek
+                                continue
                             }
-                            break
+                            if emptyItem || indentWidth(peekStr, column: lines[peek].column) < contentIndent { break }
+                            html.append("")
+                            for blank in lines[j..<peek] {
+                                let rawBlank = utf8Slice(source, range: blank.contentRange) ?? ""
+                                pendingItems[pendingItems.count - 1].slices.append(
+                                    containerSlice(blank, raw: rawBlank, columns: contentIndent)
+                                )
+                            }
+                            j = peek
+                            continue
                         }
 
-                        if let m = parseListMarker(lStr), m.ordered == isOrdered, m.marker == firstMarker.marker, m.indent < firstMarker.contentIndent {
-                            var cStart = lines[j].contentRange.lowerBound + m.contentOffsetBytes
+                        let indent = indentWidth(lStr, column: current.column)
+                        if indent < contentIndent && isHorizontalRule(lStr) { break }
+                        if let marker = parseListMarker(lStr, column: current.column),
+                           marker.ordered == isOrdered, marker.marker == firstMarker.marker,
+                           marker.indent < contentIndent {
+                            contentIndent = marker.contentIndent
+                            var cStart = current.contentRange.lowerBound + marker.contentOffsetBytes
                             var taskState: MarkdownTaskState?
-                            if let rest = utf8Slice(source, range: cStart..<lines[j].contentRange.upperBound),
-                               let task = parseTaskCheckboxPrefix(rest, ordered: isOrdered) {
+                            if let rest = utf8Slice(source, range: cStart..<current.contentRange.upperBound),
+                               let task = parseTaskCheckboxPrefix(rest, ordered: isOrdered, hasNewline: current.lineEnd > current.contentRange.upperBound) {
                                 taskState = MarkdownTaskState(state: task.state, markerOffset: baseOffset + cStart + task.boxLeadBytes)
                                 cStart += task.dropBytes
                             }
-                            let slice = LineSlice(contentRange: min(cStart, lines[j].contentRange.upperBound)..<lines[j].contentRange.upperBound, lineEnd: lines[j].lineEnd)
+                            let slice = LineSlice(contentRange: cStart..<current.contentRange.upperBound,
+                                                  lineEnd: current.lineEnd, column: current.column + contentIndent,
+                                                  paragraph: taskState != nil)
                             html = ContainerHTMLTail()
-                            html.append(utf8Slice(source, range: slice.contentRange) ?? "")
-                            pendingItems.append(PendingListItem(slices: [slice], task: taskState, rawStart: lines[j].contentRange.lowerBound))
+                            let content = utf8Slice(source, range: slice.contentRange) ?? ""
+                            html.append(htmlLine(content, column: slice.column))
+                            pendingItems.append(PendingListItem(slices: [slice], task: taskState, rawStart: current.contentRange.lowerBound))
                             j += 1
                         } else if !pendingItems.isEmpty {
-                            let ind = indentWidth(lStr)
-                            if ind >= firstMarker.contentIndent {
-                                let stripped = stripLeadingIndent(lStr, targetCols: firstMarker.contentIndent)
-                                let cStart = lines[j].contentRange.lowerBound + stripped
-                                let slice = LineSlice(contentRange: min(cStart, lines[j].contentRange.upperBound)..<lines[j].contentRange.upperBound, lineEnd: lines[j].lineEnd)
-                                html.append(utf8Slice(source, range: slice.contentRange) ?? "")
+                            if indent >= contentIndent {
+                                let slice = containerSlice(current, raw: lStr, columns: contentIndent)
+                                let content = utf8Slice(source, range: slice.contentRange) ?? ""
+                                html.append(htmlLine(content, column: slice.column))
                                 pendingItems[pendingItems.count - 1].slices.append(slice)
                                 j += 1
-                            } else if !html.followsHTML && MarkdownHTML.blockStart(in: lStr, interruptsParagraph: true) == nil && parseListMarker(lStr) == nil && !isHorizontalRule(lStr.trimmingCharacters(in: .whitespaces)) && parseATXHeading(source: source, lineRange: lines[j].contentRange) == nil && !isFenceHeaderBool(lStr) && !lStr.trimmingCharacters(in: .whitespaces).hasPrefix(">") {
-                                pendingItems[pendingItems.count - 1].slices.append(lines[j])
+                            } else if html.allowsContinuation && parseListMarker(lStr, column: current.column) == nil
+                                        && !interruptsContainer(lStr, column: current.column) {
+                                var continuation = current
+                                continuation.lazy = true
+                                pendingItems[pendingItems.count - 1].slices.append(continuation)
                                 j += 1
                             } else {
                                 break
@@ -3921,7 +4796,6 @@ public enum MarkdownParser {
                             break
                         }
                     }
-
                     let listRangeEnd = (j > i ? lines[j - 1].lineEnd : lines[i].lineEnd)
                     advanceLineCursor(to: j)
 
@@ -3949,20 +4823,22 @@ public enum MarkdownParser {
                 }
 
                 // 7. GFM Table (header + delimiter row)
-                if i + 1 < lines.count,
+                if !paragraphStarted, i + 1 < lines.count, raw.contains("|"),
+                   !endsInEscapedBreak(raw), !lines[i + 1].lazy,
                    let nextRaw = utf8Slice(source, range: lines[i + 1].contentRange),
-                   let aligns = parseTableDelimiterAlignments(nextRaw),
-                   raw.contains("|") {
+                   let aligns = parseTableDelimiterAlignments(nextRaw) {
                     let headCells = splitTableRow(raw, baseOffset: baseOffset + lines[i].contentRange.lowerBound)
-                    if headCells.count == aligns.count || (!headCells.isEmpty && raw.trimmingCharacters(in: .whitespaces).hasPrefix("|")) {
+                    if headCells.count == aligns.count {
                         if triggerDeepTailIfMergedQuoteExceeded(blockStartByte: blockStartByte) { continue }
                         tail = .none
                         let cappedAligns = Array(aligns.prefix(MarkdownParser.maxTableColumns))
+                        if probing && isRoot { probeColumns = cappedAligns.count }
                         var headInlines: [MarkdownInline] = []
                         var headMaps: [MarkdownSpanMap] = []
                         for cell in headCells.prefix(MarkdownParser.maxTableColumns) {
                             tail = .inline(cell.offset, .cell)
-                            let (inl, sm, _) = parseInline(cell.text, baseOffset: cell.offset, autolink: autolink, definitions: definitions, trimTrailingCodePad: true)
+                            if probing { continue }
+                            let (inl, sm, _) = parseTableCell(cell.text, offset: cell.offset, dialect: dialect, definitions: definitions)
                             headInlines.append(inl)
                             headMaps.append(sm)
                         }
@@ -3973,23 +4849,37 @@ public enum MarkdownParser {
                         while j < lines.count {
                             let rowRaw = utf8Slice(source, range: lines[j].contentRange) ?? ""
                             let rTrim = rowRaw.trimmingCharacters(in: .whitespaces)
-                            if rTrim.isEmpty || !rTrim.contains("|") || isFenceHeaderBool(rowRaw) || parseATXHeading(source: source, lineRange: lines[j].contentRange) != nil {
+                            if rTrim.isEmpty || rTrim == "|" || isFenceHeaderBool(rowRaw) || isHorizontalRule(rowRaw) ||
+                               parseATXHeading(source: source, lineRange: lines[j].contentRange) != nil ||
+                               rTrim.hasPrefix(">") || parseListMarker(rowRaw) != nil ||
+                               MarkdownHTML.blockStart(in: rowRaw, interruptsParagraph: true) != nil {
                                 break
                             }
                             lastOpen = (lines[j].lineEnd == lines[j].contentRange.upperBound)
-                            let cells = splitTableRow(rowRaw, baseOffset: baseOffset + lines[j].contentRange.lowerBound)
+                            let cells = splitTableRow(rowRaw, baseOffset: baseOffset + lines[j].contentRange.lowerBound,
+                                                      maxColumns: cappedAligns.count)
+                            if probing {
+                                if let cell = cells.last { tail = .inline(cell.offset, .cell) }
+                                j += 1
+                                continue
+                            }
                             var rInl: [MarkdownInline] = []
                             var rMap: [MarkdownSpanMap] = []
-                            for cell in cells.prefix(MarkdownParser.maxTableColumns) {
+                            for cell in cells {
                                 tail = .inline(cell.offset, .cell)
-                                let (inl, sm, _) = parseInline(cell.text, baseOffset: cell.offset, autolink: autolink, definitions: definitions, trimTrailingCodePad: true)
+                                let (inl, sm, _) = parseTableCell(cell.text, offset: cell.offset, dialect: dialect, definitions: definitions)
                                 rInl.append(inl)
                                 rMap.append(sm)
+                            }
+                            while rInl.count < cappedAligns.count {
+                                rInl.append(MarkdownInline(text: ""))
+                                rMap.append(MarkdownSpanMap())
                             }
                             bodyRows.append(rInl)
                             rowMaps.append(rMap)
                             j += 1
                         }
+                        if probing { advanceLineCursor(to: j); continue }
                         let table = MarkdownTableAST(align: cappedAligns, head: headInlines, rows: bodyRows, open: lastOpen)
                         appendToNearestRealContainer(.table(table), map: .table(head: headMaps, rows: rowMaps), blockStart: blockStartByte)
                         advanceLineCursor(to: j)
@@ -4006,8 +4896,17 @@ public enum MarkdownParser {
                 while j < lines.count {
                     let nextRaw = utf8Slice(source, range: lines[j].contentRange) ?? ""
                     let nextTrim = nextRaw.trimmingCharacters(in: .whitespaces)
-                    let nextIndent = nextRaw.prefix(while: { $0 == " " }).count
-                    if nextIndent < 4 && !nextRaw.hasPrefix("\t") && !nextTrim.isEmpty
+                    let nextIndent = indentWidth(nextRaw, column: lines[j].column)
+                    // A leading pipe permits a table to start directly after
+                    // prose. Without it, the following lines stay prose.
+                    if nextIndent < 4, !lines[j].lazy, nextTrim.hasPrefix("|"), !endsInEscapedBreak(nextRaw),
+                       j + 1 < lines.count, !lines[j + 1].lazy,
+                       let delimiter = utf8Slice(source, range: lines[j + 1].contentRange),
+                       let aligns = parseTableDelimiterAlignments(delimiter),
+                       splitTableRow(nextRaw, baseOffset: 0).count == aligns.count {
+                        break
+                    }
+                    if !lines[j].lazy && nextIndent < 4 && !nextTrim.isEmpty
                         && (nextTrim.allSatisfy { $0 == "=" } || nextTrim.allSatisfy { $0 == "-" }) {
                         // Single-line display math `$$...$$` is a display math block, not a setext heading.
                         if paraRanges.count == 1 && singleLineDisplayMathRange(source: source, lineRange: paraRanges[0]) != nil {
@@ -4019,23 +4918,22 @@ public enum MarkdownParser {
                     if nextTrim.isEmpty ||
                         MarkdownHTML.blockStart(in: nextRaw, interruptsParagraph: true) != nil ||
                         isFenceHeaderBool(nextRaw) ||
-                        isHorizontalRule(nextTrim) ||
+                        isHorizontalRule(nextRaw) ||
                         parseATXHeading(source: source, lineRange: lines[j].contentRange) != nil ||
-                        nextTrim.hasPrefix(">") {
+                        (nextIndent < 4 && nextTrim.hasPrefix(">")) {
                         break
                     }
-                    if let lm = parseListMarker(nextRaw) {
+                    if let lm = parseListMarker(nextRaw, column: lines[j].column) {
                         let itemTail = utf8Slice(source, range: (lines[j].contentRange.lowerBound + lm.contentOffsetBytes)..<lines[j].contentRange.upperBound)?
                             .trimmingCharacters(in: .whitespaces) ?? ""
-                        if !lm.ordered || (!itemTail.isEmpty && !hasUnclosedParagraphSpan(paraRanges, source: source)) {
-                            break
-                        }
+                        if !itemTail.isEmpty && (!lm.ordered || lm.start == 1) { break }
                     }
                     paraRanges.append(lines[j].contentRange)
                     j += 1
                 }
                 if let lvl = setextLevel {
                     tail = .inline(blockStartByte, .line)
+                    if probing { advanceLineCursor(to: j + 1); continue }
                     let (inl, sm, _) = joinAndParseParagraphLines(paraRanges, blockStart: blockStartByte, allowImageLift: false, trimOuterWhitespace: true)
                     appendToNearestRealContainer(.heading(level: lvl, inl), map: .inline(sm), blockStart: blockStartByte)
                     advanceLineCursor(to: j + 1)
@@ -4046,23 +4944,56 @@ public enum MarkdownParser {
                 if paraRanges.count == 1,
                    let singleTexRange = singleLineDisplayMathRange(source: source, lineRange: paraRanges[0]) {
                     tail = .code
+                    if probing { advanceLineCursor(to: j); continue }
                     let (codeText, codeMap) = buildDisplayMathTextAndMap(source: source, baseOffset: baseOffset, lineRanges: [singleTexRange])
                     sources.append(MarkdownCodeSource(language: "math", open: false, colouredBytes: codeText.utf8.count, length: codeText.utf8.count))
                     appendToNearestRealContainer(.code(codeText), map: .code(codeMap), blockStart: blockStartByte)
                     advanceLineCursor(to: j)
                     continue
                 }
+                if probing {
+                    if isRoot && trimmed.hasPrefix("|") { pendingStart = blockStartByte }
+                    advanceLineCursor(to: j)
+                    continue
+                }
                 var pBlocks: [MarkdownDocBlock] = []
                 var pMaps: [MarkdownBlockMap] = []
                 var pStarts: [Int] = []
+                let numbered = topRealIsListOrItem() ? [] : numberedInterruptions(paraRanges, bytes: sourceBytes)
+                let firstEnd = numbered.first?.line ?? paraRanges.count
                 emitParagraphLines(
-                    paraRanges,
+                    firstEnd == paraRanges.count ? paraRanges : Array(paraRanges.prefix(firstEnd)),
                     blockStart: blockStartByte,
-                    allowImageLift: isRoot,
-                    into: &pBlocks,
-                    maps: &pMaps,
-                    starts: &pStarts
+                    allowImageLift: true,
+                    activeTask: activeTaskTextStart == blockStartByte,
+                    preserveFirstIndent: false,
+                    into: &pBlocks, maps: &pMaps, starts: &pStarts
                 )
+                if let first = numbered.first {
+                    var items: [[MarkdownDocBlock]] = []
+                    var maps: [[MarkdownBlockMap]] = []
+                    for (index, marker) in numbered.enumerated() {
+                        let end = index + 1 < numbered.count ? numbered[index + 1].line : paraRanges.count
+                        var itemLines = Array(paraRanges[marker.line..<end])
+                        itemLines[0] = marker.content
+                        var item: [MarkdownDocBlock] = []
+                        var itemMaps: [MarkdownBlockMap] = []
+                        var itemStarts: [Int] = []
+                        emitParagraphLines(
+                            itemLines, blockStart: marker.content.lowerBound, allowImageLift: true,
+                            activeTask: false, preserveFirstIndent: true,
+                            into: &item, maps: &itemMaps, starts: &itemStarts
+                        )
+                        tasks.append(nil)
+                        items.append(item)
+                        maps.append(itemMaps)
+                    }
+                    // A synthetic list cannot be a restart cut. Parsing from
+                    // the first number alone would make a different list.
+                    appendBlock(.list(start: first.number, items: items), map: .list(maps),
+                                start: paraRanges[first.line].lowerBound,
+                                to: &pBlocks, maps: &pMaps, starts: &pStarts)
+                }
                 for idx in pBlocks.indices {
                     appendToNearestRealContainer(pBlocks[idx], map: pMaps[idx], blockStart: pStarts[idx])
                 }
@@ -4070,66 +5001,81 @@ public enum MarkdownParser {
             }
         }
 
-        private func hasUnclosedParagraphSpan(_ lineRanges: [Range<Int>], source: String) -> Bool {
-            let joined = lineRanges.compactMap { utf8Slice(source, range: $0) }.joined(separator: "\n")
-            let b = Array(joined.utf8)
-            var i = 0
-            var openTicks: Int? = nil
-            var star2 = false
-            var under2 = false
-            var tilde2 = false
-            while i < b.count {
-                let ch = b[i]
-                if openTicks == nil && ch == 0x5C && i + 1 < b.count {
-                    i += 2
-                    continue
-                }
-                if ch == 0x60 {
-                    var run = 0
-                    while i + run < b.count && b[i + run] == 0x60 { run += 1 }
-                    if let target = openTicks {
-                        if run == target { openTicks = nil }
-                    } else {
-                        openTicks = run
-                    }
-                    i += run
-                    continue
-                }
-                if openTicks == nil && i + 1 < b.count && b[i + 1] == ch {
-                    if ch == 0x2A { star2.toggle(); i += 2; continue }
-                    if ch == 0x5F { under2.toggle(); i += 2; continue }
-                    if ch == 0x7E { tilde2.toggle(); i += 2; continue }
-                }
-                i += 1
+        private struct NumberedInterruption {
+            var line: Int
+            var number: UInt64
+            var content: Range<Int>
+        }
+
+        /// Rune recognizes replies that continue numbering after a heading
+        /// such as a bold line. This applies to paragraph events only, after
+        /// headings, real lists, labels and inline markup have been resolved.
+        private func numberedInterruptions(
+            _ lines: [Range<Int>], bytes: [UInt8]
+        ) -> [NumberedInterruption] {
+            guard lines.count > 1 else { return [] }
+            var candidates: [Int: NumberedInterruption] = [:]
+            var base = 0
+            for (index, range) in lines.enumerated() {
+                defer { base += range.count + 1 }
+                guard index > 0 else { continue }
+                let line = bytes[range].drop(while: { $0 == 32 || $0 == 9 })
+                let digits = line.prefix(10).prefix(while: { (48...57).contains($0) })
+                guard (1...9).contains(digits.count), digits.endIndex + 2 < range.upperBound,
+                      bytes[digits.endIndex] == 46,
+                      bytes[digits.endIndex + 1] == 32 || bytes[digits.endIndex + 1] == 9,
+                      let number = UInt64(String(decoding: digits, as: UTF8.self)) else { continue }
+                let content = (digits.endIndex + 2)..<range.upperBound
+                guard bytes[content].contains(where: { $0 != 32 && $0 != 9 }) else { continue }
+                candidates[base + line.startIndex - range.lowerBound] =
+                    NumberedInterruption(line: index, number: number, content: content)
             }
-            return openTicks != nil || star2 || under2 || tilde2
+            guard !candidates.isEmpty else { return [] }
+            var joined = [UInt8]()
+            joined.reserveCapacity(base)
+            var breaks = Set<Int>()
+            for (index, range) in lines.enumerated() {
+                if index > 0 { breaks.insert(joined.count); joined.append(10) }
+                joined.append(contentsOf: bytes[range])
+            }
+            let opaque = scanOpaqueInlineRanges(joined)
+            let syntax = scanInlineSyntax(joined, dialect: dialect, definitions: definitions, lineBreaks: breaks, opaqueRanges: opaque)
+            var i = 0, depth = 0, opaqueIndex = 0
+            var result: [NumberedInterruption] = []
+            while i < joined.count {
+                while opaqueIndex < opaque.count && opaque[opaqueIndex].upperBound <= i { opaqueIndex += 1 }
+                if opaqueIndex < opaque.count, opaque[opaqueIndex].lowerBound == i {
+                    i = opaque[opaqueIndex].upperBound
+                } else if let end = syntax.labels[i]?.afterClose ?? syntax.math[i] {
+                    i = end
+                } else if let event = syntax.delimiters[i] {
+                    depth += event.opens ? 1 : -1
+                    i += event.width
+                } else {
+                    if depth == 0, let marker = candidates[i] { result.append(marker) }
+                    i += 1
+                }
+            }
+            return result
         }
 
         private func joinAndParseParagraphLines(
             _ lineRanges: [Range<Int>],
             blockStart: Int,
             allowImageLift: Bool,
+            activeTask: Bool = false,
+            preserveFirstIndent: Bool = false,
             trimOuterWhitespace: Bool
         ) -> (MarkdownInline, MarkdownSpanMap, [LiftedImage]) {
             // Reconstruct combined text + exact byte mapping from line slices while handling hard breaks (`  \n` / `\\\n`)
             var joined = ""
-            var softBreaks: Set<Int> = []
+            var lineBreaks: Set<Int> = []
             var srcSegments: [(src: Range<Int>, out: Range<Int>)] = []
             for (idx, lr) in lineRanges.enumerated() {
-                var lineStr = utf8Slice(source, range: lr) ?? ""
-                var hardBreak = false
-                if idx + 1 < lineRanges.count {
-                    if lineStr.hasSuffix("\\") {
-                        lineStr.removeLast()
-                        hardBreak = true
-                    } else if lineStr.hasSuffix("  ") {
-                        while lineStr.hasSuffix(" ") { lineStr.removeLast() }
-                        hardBreak = true
-                    }
-                }
-                let trimLead = (idx > 0 || trimOuterWhitespace)
-                    ? lineStr.prefix(while: { $0 == " " || $0 == "\t" }).count
-                    : 0
+                let lineStr = utf8Slice(source, range: lr) ?? ""
+                // Leave line endings intact until code and HTML have claimed
+                // their contents. Only a prose break drops adjacent whitespace.
+                let trimLead = idx == 0 && !preserveFirstIndent ? lineStr.prefix(while: { $0 == " " || $0 == "\t" }).count : 0
                 var cleanStr = trimLead > 0 ? String(lineStr.dropFirst(trimLead)) : lineStr
                 if trimOuterWhitespace && idx + 1 == lineRanges.count {
                     while cleanStr.last == " " || cleanStr.last == "\t" { cleanStr.removeLast() }
@@ -4144,8 +5090,8 @@ public enum MarkdownParser {
                 }
                 if idx + 1 < lineRanges.count {
                     let brStart = joined.utf8.count
-                    if !hardBreak { softBreaks.insert(brStart) }
-                    joined.append((hardBreak || hardBreaks) ? "\n" : " ")
+                    lineBreaks.insert(brStart)
+                    joined.append("\n")
                     let brEnd = joined.utf8.count
                     let nlByte = baseOffset + lr.upperBound
                     srcSegments.append((nlByte..<min(baseOffset + lineRanges[idx + 1].lowerBound, nlByte + 1), brStart..<brEnd))
@@ -4156,11 +5102,12 @@ public enum MarkdownParser {
                 joined,
                 baseOffset: baseOffset + blockStart,
                 customSrcMap: srcSegments,
-                softBreaks: softBreaks,
-                autolink: autolink,
+                lineBreaks: lineBreaks,
+                dialect: dialect,
                 definitions: definitions,
                 trimTrailingCodePad: true,
-                collectLiftableImages: allowImageLift
+                collectLiftableImages: allowImageLift,
+                activeTask: activeTask
             )
         }
 
@@ -4168,6 +5115,8 @@ public enum MarkdownParser {
             _ lineRanges: [Range<Int>],
             blockStart: Int,
             allowImageLift: Bool,
+            activeTask: Bool,
+            preserveFirstIndent: Bool,
             into blocks: inout [MarkdownDocBlock],
             maps: inout [MarkdownBlockMap],
             starts: inout [Int]
@@ -4176,6 +5125,8 @@ public enum MarkdownParser {
                 lineRanges,
                 blockStart: blockStart,
                 allowImageLift: allowImageLift,
+                activeTask: activeTask,
+                preserveFirstIndent: preserveFirstIndent,
                 trimOuterWhitespace: false
             )
 
@@ -4184,7 +5135,7 @@ public enum MarkdownParser {
                 var cursor = 0
                 for img in liftedImages {
                     if img.start > cursor {
-                        let sub = sliceInline(inl, map: rawMap, range: cursor..<img.start, trimCodePad: true)
+                        let sub = sliceInline(inl, map: rawMap, range: cursor..<img.start, trimCodePad: true, dialect: dialect)
                         if !sub.inline.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             appendBlock(.para(sub.inline), map: .inline(sub.map), start: blockStart, to: &blocks, maps: &maps, starts: &starts)
                         }
@@ -4194,7 +5145,7 @@ public enum MarkdownParser {
                     cursor = img.end
                 }
                 if cursor < inl.text.utf8.count {
-                    let sub = sliceInline(inl, map: rawMap, range: cursor..<inl.text.utf8.count, trimCodePad: true)
+                    let sub = sliceInline(inl, map: rawMap, range: cursor..<inl.text.utf8.count, trimCodePad: true, dialect: dialect)
                     if !sub.inline.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         appendBlock(.para(sub.inline), map: .inline(sub.map), start: blockStart, to: &blocks, maps: &maps, starts: &starts)
                     }
@@ -4215,17 +5166,55 @@ public enum MarkdownParser {
         var title: String
     }
 
+    /// GFM removes one slash before each escaped pipe before parsing the
+    /// cell, including code, reference labels and destinations. Keep exact
+    /// byte ranges so searches still point into the unmodified source.
+    private static func parseTableCell(
+        _ raw: String, offset: Int, dialect: MarkdownDialect, definitions: [KitSourceKey: LinkDefinition]
+    ) -> (MarkdownInline, MarkdownSpanMap, [LiftedImage]) {
+        guard raw.contains("\\|") else {
+            return parseInline(raw, baseOffset: offset, dialect: dialect, definitions: definitions, trimTrailingCodePad: true)
+        }
+        let bytes = Array(raw.utf8)
+        var cooked = [UInt8]()
+        var sources: [(src: Range<Int>, out: Range<Int>)] = []
+        var start = 0, i = 0
+        func append(_ end: Int) {
+            guard start < end else { return }
+            let out = cooked.count
+            cooked.append(contentsOf: bytes[start..<end])
+            sources.append(((offset + start)..<(offset + end), out..<cooked.count))
+        }
+        while i + 1 < bytes.count {
+            if bytes[i] == 92 && bytes[i + 1] == 124 {
+                append(i)
+                let out = cooked.count
+                cooked.append(124)
+                sources.append(((offset + i)..<(offset + i + 2), out..<cooked.count))
+                i += 2
+                start = i
+            } else {
+                i += 1
+            }
+        }
+        append(bytes.count)
+        return parseInline(String(decoding: cooked, as: UTF8.self), baseOffset: offset,
+                           customSrcMap: sources, dialect: dialect, definitions: definitions, trimTrailingCodePad: true)
+    }
+
     private static func parseInline(
         _ input: String,
         baseOffset: Int,
         customSrcMap: [(src: Range<Int>, out: Range<Int>)]? = nil,
-        softBreaks: Set<Int> = [],
-        autolink: Bool,
+        lineBreaks: Set<Int> = [],
+        dialect: MarkdownDialect,
         definitions: [KitSourceKey: LinkDefinition],
         trimTrailingCodePad: Bool,
-        collectLiftableImages: Bool = false
+        collectLiftableImages: Bool = false,
+        activeTask: Bool = false
     ) -> (MarkdownInline, MarkdownSpanMap, [LiftedImage]) {
         let bytes = Array(input.utf8)
+        var pendingTaskStrike = activeTask
         var text = ""
         var spans: [MarkdownStyleSpan] = []
         var links: [MarkdownLinkSpan] = []
@@ -4239,61 +5228,52 @@ public enum MarkdownParser {
         // never linearly scans `spans` on huge paragraphs (`#135` / `#2566` / r522).
         var pendingCloseCodePad: (spanIndex: Int, end: Int, lastScalar: Unicode.Scalar?)? = nil
         let backwardScanCounter = backwardScanStore()
-        let hasInlineMathCandidates = mayHaveInlineMathBytes(bytes)
-        let opaqueRanges: [Range<Int>] = hasInlineMathCandidates ? scanOpaqueInlineRanges(bytes) : []
-        var opaqueIdx = 0
-        var parenNoClose = 0
+        let syntax = scanInlineSyntax(bytes, dialect: dialect, definitions: definitions, lineBreaks: lineBreaks)
 
-        func overlapsOpaque(_ start: Int, _ end: Int) -> Bool {
-            while opaqueIdx < opaqueRanges.count && opaqueRanges[opaqueIdx].upperBound <= start {
-                opaqueIdx += 1
-            }
-            return opaqueIdx < opaqueRanges.count && opaqueRanges[opaqueIdx].lowerBound < end
+        // Tokens arrive in source order. Advancing this cursor once per
+        // line or escape keeps long joined paragraphs linear in input size.
+        var sourceIndex = 0
+        func mappedSegments(_ lo: Int, _ hi: Int) -> ArraySlice<(src: Range<Int>, out: Range<Int>)> {
+            guard let segments = customSrcMap else { return [] }
+            while sourceIndex > 0 && segments[sourceIndex - 1].out.upperBound > lo { sourceIndex -= 1 }
+            while sourceIndex < segments.count && segments[sourceIndex].out.upperBound <= lo { sourceIndex += 1 }
+            var end = sourceIndex
+            while end < segments.count && segments[end].out.lowerBound < hi { end += 1 }
+            return segments[sourceIndex..<end]
         }
 
         func mapInputRange(_ lo: Int, _ hi: Int) -> Range<Int> {
-            guard let customSrcMap else {
+            let segments = mappedSegments(lo, hi)
+            guard let first = segments.first, let last = segments.last else {
                 return (baseOffset + lo)..<(baseOffset + hi)
             }
-            var s0 = Int.max
-            var s1 = 0
-            for seg in customSrcMap where seg.out.upperBound > lo && seg.out.lowerBound < hi {
-                let overlap0 = max(lo, seg.out.lowerBound)
-                let overlap1 = min(hi, seg.out.upperBound)
-                let rel0 = overlap0 - seg.out.lowerBound
-                let rel1 = overlap1 - seg.out.lowerBound
-                s0 = min(s0, seg.src.lowerBound + min(rel0, seg.src.count))
-                s1 = max(s1, seg.src.lowerBound + min(rel1, seg.src.count))
-            }
-            if s0 == Int.max { return (baseOffset + lo)..<(baseOffset + hi) }
-            return s0..<max(s0, s1)
+            let before = first.src.count == first.out.count ? max(0, lo - first.out.lowerBound) : 0
+            let after = last.src.count == last.out.count ? max(0, last.out.upperBound - hi) : 0
+            return (first.src.lowerBound + before)..<(last.src.upperBound - after)
         }
 
         func pushMappedRanges(inputLo: Int, inputHi: Int, outLo: Int, outHi: Int) {
             guard outLo < outHi, inputLo < inputHi else { return }
-            guard let customSrcMap, !customSrcMap.isEmpty, (outHi - outLo) == (inputHi - inputLo) else {
+            guard inputHi - inputLo == outHi - outLo, customSrcMap != nil else {
                 map.push(src: mapInputRange(inputLo, inputHi), out: outLo..<outHi)
                 return
             }
-            var curOut = outLo
-            var pushed = false
-            for seg in customSrcMap where seg.out.upperBound > inputLo && seg.out.lowerBound < inputHi {
-                let overlap0 = max(inputLo, seg.out.lowerBound)
-                let overlap1 = min(inputHi, seg.out.upperBound)
-                guard overlap0 < overlap1 else { continue }
-                pushed = true
-                let rel0 = overlap0 - seg.out.lowerBound
-                let rel1 = overlap1 - seg.out.lowerBound
-                let s0 = seg.src.lowerBound + min(rel0, seg.src.count)
-                let s1 = seg.src.lowerBound + min(rel1, seg.src.count)
-                let segLen = overlap1 - overlap0
-                if s0 < s1 {
-                    map.push(src: s0..<s1, out: curOut..<(curOut + segLen))
-                }
-                curOut += segLen
-            }
-            if !pushed {
+            let segments = mappedSegments(inputLo, inputHi)
+            if segments.isEmpty {
                 map.push(src: (baseOffset + inputLo)..<(baseOffset + inputHi), out: outLo..<outHi)
+                return
+            }
+            for segment in segments {
+                let overlap = segment.out.clamped(to: inputLo..<inputHi)
+                let start = outLo + overlap.lowerBound - inputLo
+                let source: Range<Int>
+                if segment.src.count == segment.out.count {
+                    let raw = segment.src.lowerBound + overlap.lowerBound - segment.out.lowerBound
+                    source = raw..<(raw + overlap.count)
+                } else {
+                    source = segment.src
+                }
+                map.push(src: source, out: start..<(start + overlap.count))
             }
         }
 
@@ -4331,27 +5311,60 @@ public enum MarkdownParser {
             pushMappedRanges(inputLo: srcLo, inputHi: srcHi, outLo: out0, outHi: out1)
         }
 
-        func parseRange(_ lo: Int, _ hi: Int, linkDepth: Int, emDepth: Int, inLink: Bool) {
-            var i = lo
+        func appendTokens() {
+            var openLabels: [(match: BracketLinkMatch, image: Bool, liftedCount: Int)] = []
+            var inLink = false
+            var emDepth = 0
+            let hi = bytes.count
+            var i = 0
             while i < hi {
                 let b = bytes[i]
-                if (b == 32 || b == 10), text.isEmpty, softBreaks.contains(i) {
-                    i += 1
+                if let label = openLabels.last, label.match.closeBracket == i {
+                    openLabels.removeLast()
+                    let start = openStarts.removeLast()
+                    let end = text.utf8.count
+                    let link = label.match
+                    if label.image {
+                        if start < end { excludedAutolinkRanges.append(start..<end) }
+                        if collectLiftableImages, !inLink, emDepth == 0, !link.url.isEmpty,
+                           label.liftedCount == lifted.count {
+                            let alt = utf8Slice(text, range: start..<end) ?? ""
+                            lifted.append(LiftedImage(start: start, end: end, src: link.url, alt: alt, title: link.title))
+                            pendingCloseCodePad = nil
+                        }
+                    } else {
+                        inLink = false
+                        if start < end {
+                            spans.append(MarkdownStyleSpan(start: start, end: end, style: .link))
+                            links.append(MarkdownLinkSpan(start: start, end: end, url: link.url))
+                        }
+                    }
+                    i = link.afterClose
                     continue
                 }
-
-                // 0a. Inline paren math `\(...\)` (before backslash escape)
-                if hasInlineMathCandidates && b == 0x5C && i + 1 < hi && bytes[i + 1] == 0x28 && i + 2 > parenNoClose {
-                    switch parenAt(bytes, at: i, end: hi) {
-                    case .matched(let maybeEnd):
-                        if let e = maybeEnd, !overlapsOpaque(i, e) {
-                            appendInlineMath(srcLo: i, srcHi: e)
-                            i = e
-                            continue
+                if b == 32 || b == 9 || b == 10 {
+                    let start = i
+                    while i < hi && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+                    if lineBreaks.contains(i) {
+                        let hard = i - start >= 2 && bytes[i - 2] == 32 && bytes[i - 1] == 32
+                        let fresh = text.isEmpty || lifted.last?.end == text.utf8.count
+                        if hard || !fresh {
+                            appendRaw(hard || dialect.hardBreaks ? "\n" : " ", srcLo: i, srcHi: i + 1)
                         }
-                    case .unclosed(let stop):
-                        parenNoClose = max(parenNoClose, stop)
+                        i += 1
+                        while i < hi && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+                        continue
                     }
+                    if start < i {
+                        appendRaw(String(decoding: bytes[start..<i], as: UTF8.self), srcLo: start, srcHi: i)
+                        continue
+                    }
+                }
+
+                if let end = syntax.math[i] {
+                    appendInlineMath(srcLo: i, srcHi: end)
+                    i = end
+                    continue
                 }
 
                 // 1. Backslash escape
@@ -4362,6 +5375,7 @@ public enum MarkdownParser {
                         text.append("\n")
                         map.push(src: mapInputRange(i, i + 2), out: out0..<text.utf8.count)
                         i += 2
+                        while i < hi && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
                         continue
                     }
                     if isASCIIPunctuation(next) {
@@ -4370,24 +5384,6 @@ public enum MarkdownParser {
                         i += 2
                         continue
                     }
-                }
-
-                // 0b. Inline dollar math `$...$` or `$$...$$`
-                if hasInlineMathCandidates && b == 0x24 {
-                    let candidateEnd: Int? = (i + 1 < hi && bytes[i + 1] == 0x24)
-                        ? displayAt(bytes, at: i, end: hi)
-                        : inlineAt(bytes, at: i, end: hi)
-                    if let e = candidateEnd, !overlapsOpaque(i, e) {
-                        appendInlineMath(srcLo: i, srcHi: e)
-                        i = e
-                        continue
-                    }
-                    // A run of `$` that opens nothing is text, all of it.
-                    var run = 0
-                    while i + run < hi && bytes[i + run] == 0x24 { run += 1 }
-                    appendRaw(String(repeating: "$", count: run), srcLo: i, srcHi: i + run)
-                    i += run
-                    continue
                 }
 
                 // 2. Code span (`...` / ``...``)
@@ -4401,19 +5397,21 @@ public enum MarkdownParser {
                         inner = inner.replacingOccurrences(of: "\r\n", with: " ")
                             .replacingOccurrences(of: "\r", with: " ")
                             .replacingOccurrences(of: "\n", with: " ")
-                        var trimmedInner = inner
-                        var contentLo = innerLo
-                        var contentHi = innerHi
-                        if !trimmedInner.allSatisfy({ $0 == " " }) && trimmedInner.hasPrefix(" ") && trimmedInner.hasSuffix(" ") && trimmedInner.count >= 2 {
-                            trimmedInner.removeFirst()
-                            trimmedInner.removeLast()
-                            contentLo += 1
-                            contentHi -= 1
-                        }
+                        // CommonMark trims a single space byte at each end.
+                        // A following combining mark belongs to the code,
+                        // even if it clusters with that space in Swift.
+                        let trim = inner.utf8.first == 32 && inner.utf8.last == 32 &&
+                            inner.utf8.contains { $0 != 32 }
+                        let trimmedInner = trim
+                            ? String(decoding: inner.utf8.dropFirst().dropLast(), as: UTF8.self)
+                            : inner
+                        let contentLo = innerLo + (trim ? 1 : 0)
+                        let contentHi = innerHi - (trim ? 1 : 0)
                         let open = inLink ? MarkdownInline.linkOpenPad : MarkdownInline.openPad
                         let close = inLink ? MarkdownInline.linkClosePad : MarkdownInline.closePad
                         let padOpenStart = text.utf8.count
-                        if !inLink, let prevScalar = text.unicodeScalars.last, shouldBreakBeforeCode(prevScalar, code: trimmedInner) {
+                        if !inLink, lifted.last?.end != text.utf8.count,
+                           let prevScalar = text.unicodeScalars.last, shouldBreakBeforeCode(prevScalar, code: trimmedInner) {
                             text.append("\u{200B}")
                         }
                         text.append(open)
@@ -4440,36 +5438,12 @@ public enum MarkdownParser {
                     }
                 }
 
-                // 3. Image `![alt](src "title")`
-                if b == 0x21 && i + 1 < hi && bytes[i + 1] == 0x5B,
-                   let linkMatch = matchBracketLink(bytes: bytes, openBracket: i + 1, limit: hi, definitions: definitions) {
+                if let link = syntax.labels[i] {
+                    let image = b == 0x21
                     openStarts.append(text.utf8.count)
-                    parseRange(i + 2, linkMatch.closeBracket, linkDepth: linkDepth + 1, emDepth: emDepth + 1, inLink: inLink)
-                    let altStart = openStarts.removeLast()
-                    let altEnd = text.utf8.count
-                    if altStart < altEnd {
-                        excludedAutolinkRanges.append(altStart..<altEnd)
-                    }
-                    if collectLiftableImages && linkDepth == 0 && emDepth == 0 && !linkMatch.url.isEmpty {
-                        let altStr = utf8Slice(text, range: altStart..<altEnd) ?? ""
-                        lifted.append(LiftedImage(start: altStart, end: altEnd, src: linkMatch.url, alt: altStr, title: linkMatch.title))
-                    }
-                    i = linkMatch.afterClose
-                    continue
-                }
-
-                // 4. Link `[label](url "title")` or `[label][ref]`
-                if b == 0x5B,
-                   let linkMatch = matchBracketLink(bytes: bytes, openBracket: i, limit: hi, definitions: definitions) {
-                    openStarts.append(text.utf8.count)
-                    parseRange(i + 1, linkMatch.closeBracket, linkDepth: linkDepth + 1, emDepth: emDepth, inLink: true)
-                    let lStart = openStarts.removeLast()
-                    let lEnd = text.utf8.count
-                    if lStart < lEnd {
-                        spans.append(MarkdownStyleSpan(start: lStart, end: lEnd, style: .link))
-                        links.append(MarkdownLinkSpan(start: lStart, end: lEnd, url: linkMatch.url))
-                    }
-                    i = linkMatch.afterClose
+                    openLabels.append((link, image, lifted.count))
+                    if !image { inLink = true }
+                    i += image ? 2 : 1
                     continue
                 }
 
@@ -4486,88 +5460,76 @@ public enum MarkdownParser {
                         continue
                     }
                     if let end = MarkdownHTML.inlineEnd(rest) {
+                        if dialect.htmlAsText {
+                            let html = String(decoding: bytes[i..<end], as: UTF8.self)
+                            appendRaw(dialect.hardBreaks ? html : html.replacingOccurrences(of: "\n", with: " "),
+                                      srcLo: i, srcHi: end)
+                        }
                         i = end
                         continue
                     }
                 }
 
-                // 6. Strikethrough `~~...~~`
-                if b == 0x7E && i + 1 < hi && bytes[i + 1] == 0x7E,
-                   let closeIdx = findClosingDouble(bytes, char: 0x7E, from: i + 2, limit: hi) {
-                    openStarts.append(text.utf8.count)
-                    parseRange(i + 2, closeIdx, linkDepth: linkDepth, emDepth: emDepth + 1, inLink: inLink)
-                    let s0 = openStarts.removeLast()
-                    let s1 = text.utf8.count
-                    if s0 < s1 {
-                        spans.append(MarkdownStyleSpan(start: s0, end: s1, style: .strike))
-                    }
-                    i = closeIdx + 2
+                // GFM lets the tilde inside [~] open a strike delimiter.
+                // The task owns that opener, so discard only its matching
+                // single closer. Double strikes and escaped tildes still parse.
+                if pendingTaskStrike, b == 0x7E, syntax.delimiters[i] == nil, !inLink, emDepth == 0, i > 0,
+                   bytes[i - 1] != 0x7E, bytes[i - 1] != 0x20, bytes[i - 1] != 0x09,
+                   bytes[i - 1] != 0x0A, i + 1 == hi || bytes[i + 1] != 0x7E {
+                    pendingTaskStrike = false
+                    i += 1
                     continue
                 }
 
-                // 7. Strong / Emphasis (`***`, `**`, `*`, `___`, `__`, `_`)
-                if b == 0x2A || b == 0x5F {
-                    var run = 0
-                    while i + run < hi && bytes[i + run] == b { run += 1 }
-                    if run >= 3, let closeIdx = findClosingTriple(bytes, char: b, from: i + 3, limit: hi) {
+                if let event = syntax.delimiters[i] {
+                    if event.opens {
                         openStarts.append(text.utf8.count)
-                        parseRange(i + 3, closeIdx, linkDepth: linkDepth, emDepth: emDepth + 1, inLink: inLink)
-                        let s0 = openStarts.removeLast()
-                        let s1 = text.utf8.count
-                        if s0 < s1 {
-                            spans.append(MarkdownStyleSpan(start: s0, end: s1, style: .strong))
-                            spans.append(MarkdownStyleSpan(start: s0, end: s1, style: .em))
+                        emDepth += 1
+                    } else {
+                        let start = openStarts.removeLast()
+                        let end = text.utf8.count
+                        if start < end {
+                            spans.append(MarkdownStyleSpan(start: start, end: end, style: event.style))
                         }
-                        i = closeIdx + 3
-                        continue
-                    } else if run >= 2, let closeIdx = findClosingDouble(bytes, char: b, from: i + 2, limit: hi) {
-                        openStarts.append(text.utf8.count)
-                        parseRange(i + 2, closeIdx, linkDepth: linkDepth, emDepth: emDepth + 1, inLink: inLink)
-                        let s0 = openStarts.removeLast()
-                        let s1 = text.utf8.count
-                        if s0 < s1 {
-                            spans.append(MarkdownStyleSpan(start: s0, end: s1, style: .strong))
-                        }
-                        i = closeIdx + 2
-                        continue
-                    } else if run == 1, canOpenSingleEmphasis(bytes, at: i, limit: hi),
-                              let closeIdx = findClosingSingle(bytes, char: b, from: i + 1, limit: hi) {
-                        openStarts.append(text.utf8.count)
-                        parseRange(i + 1, closeIdx, linkDepth: linkDepth, emDepth: emDepth + 1, inLink: inLink)
-                        let s0 = openStarts.removeLast()
-                        let s1 = text.utf8.count
-                        if s0 < s1 {
-                            spans.append(MarkdownStyleSpan(start: s0, end: s1, style: .em))
-                        }
-                        i = closeIdx + 1
-                        continue
+                        emDepth -= 1
                     }
+                    i += event.width
+                    continue
                 }
 
                 // 8. HTML entity `&...;`
-                if b == 0x26, let (decoded, nextIdx) = decodeHTMLEntity(bytes, at: i, limit: hi) {
+                if b == 0x26, let (decoded, nextIdx) = MarkdownEntities.decode(bytes, at: i, limit: hi) {
                     appendRaw(decoded, srcLo: i, srcHi: nextIdx)
                     i = nextIdx
                     continue
                 }
 
-                // 9. Plain UTF-8 codepoint run
-                let cpLen = utf8CharLen(bytes[i])
-                let nextIdx = min(hi, i + cpLen)
-                let ch = String(bytes: bytes[i..<nextIdx], encoding: .utf8) ?? ""
-                appendRaw(ch, srcLo: i, srcHi: nextIdx)
-                i = nextIdx
+                // The syntax bytes are ASCII, so these bounds never split a
+                // Unicode scalar. Emit a plain run with one source-map push.
+                let start = i
+                i += 1
+                while i < hi && !isInlineSyntaxByte(bytes[i]) { i += 1 }
+                appendRaw(String(decoding: bytes[start..<i], as: UTF8.self), srcLo: start, srcHi: i)
             }
         }
 
-        parseRange(0, bytes.count, linkDepth: 0, emDepth: 0, inLink: false)
+        appendTokens()
 
         var inline = MarkdownInline(text: text, spans: spans, links: links)
         if trimTrailingCodePad {
             trimEndingCodePadding(&inline, map: &map)
         }
-        if autolink {
-            applyGFMAutolinks(to: &inline, excluding: excludedAutolinkRanges)
+        if !excludedAutolinkRanges.isEmpty {
+            let limit = inline.text.utf8.count
+            inline.imageRanges = excludedAutolinkRanges.compactMap { range in
+                let upper = min(range.upperBound, limit)
+                return range.lowerBound < upper ? range.lowerBound..<upper : nil
+            }
+        }
+        // Lifted images split the paragraph into independent text runs.
+        // URL boundary checks must see the real start and end of each run.
+        if lifted.isEmpty && (dialect.autolink || dialect.autolinkCode) {
+            applyGFMAutolinks(to: &inline, excluding: inline.imageRanges, dialect: dialect)
         }
         inline.preparedBidi = MarkdownInlineBidi(inline)
         return (inline, map, lifted)
@@ -4616,11 +5578,11 @@ public enum MarkdownParser {
         backwardScanStore().steps
     }
 
-    private static func applyGFMAutolinks(to inl: inout MarkdownInline, excluding: [Range<Int>] = []) {
-        let scans = MarkdownAutolink.scan(inl.text)
-        guard !scans.isEmpty else { return }
-        // Build sorted merged forbidden intervals once so scanning links is O((S + M) log(S + M))
-        // instead of O(M * (S + L)) (`r522`).
+    private static func applyGFMAutolinks(
+        to inl: inout MarkdownInline, excluding: [Range<Int>], dialect: MarkdownDialect
+    ) {
+        let hasScheme = inl.text.contains("://")
+        guard hasScheme || (dialect.autolink && inl.text.contains("www.")) else { return }
         var rawForbidden: [Range<Int>] = []
         rawForbidden.reserveCapacity(inl.links.count + excluding.count)
         for l in inl.links where l.start < l.end {
@@ -4638,34 +5600,22 @@ public enum MarkdownParser {
             }
         }
         rawForbidden.sort { ($0.lowerBound, $0.upperBound) < ($1.lowerBound, $1.upperBound) }
-        var forbidden: [Range<Int>] = []
-        forbidden.reserveCapacity(rawForbidden.count)
-        for r in rawForbidden {
-            if let last = forbidden.last, r.lowerBound <= last.upperBound {
-                forbidden[forbidden.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
-            } else {
-                forbidden.append(r)
+        var scans = dialect.autolink ? MarkdownAutolink.scan(inl.text, excluding: rawForbidden, standalone: false) : []
+        if dialect.autolinkCode && hasScheme {
+            let code = MarkdownAutolink.eligibleCodeSegments(inl, images: excluding)
+            if !code.isEmpty {
+                scans += MarkdownAutolink.scan(inl.text, excluding: [], standalone: false, codeSegments: code)
             }
         }
-
-        let hadLinks = !inl.links.isEmpty
-        var addedAny = false
-        var fIdx = 0
+        guard !scans.isEmpty else { return }
+        let needSort = !inl.links.isEmpty || scans.count > 1
         for m in scans {
             let b0 = inl.text.utf8.distance(from: inl.text.startIndex, to: m.range.lowerBound)
             let b1 = inl.text.utf8.distance(from: inl.text.startIndex, to: m.range.upperBound)
-            guard b0 < b1 else { continue }
-            while fIdx < forbidden.count && forbidden[fIdx].upperBound <= b0 {
-                fIdx += 1
-            }
-            if fIdx < forbidden.count && forbidden[fIdx].lowerBound < b1 {
-                continue
-            }
             inl.spans.append(MarkdownStyleSpan(start: b0, end: b1, style: .link))
             inl.links.append(MarkdownLinkSpan(start: b0, end: b1, url: m.url))
-            addedAny = true
         }
-        if addedAny && hadLinks {
+        if needSort {
             inl.links.sort { ($0.start, $0.end) < ($1.start, $1.end) }
             // Keep `.link` spans in `inl.spans` ordered by `(start, end)` to match `inl.links` (`autolink.rs`).
             var k = 0
@@ -4681,15 +5631,14 @@ public enum MarkdownParser {
         _ inl: MarkdownInline,
         map: MarkdownSpanMap,
         range: Range<Int>,
-        trimCodePad: Bool
+        trimCodePad: Bool,
+        dialect: MarkdownDialect
     ) -> (inline: MarkdownInline, map: MarkdownSpanMap) {
         guard let subStr = utf8Slice(inl.text, range: range) else {
             return (MarkdownInline(), MarkdownSpanMap())
         }
-        let leadWS = subStr.prefix(while: \.isWhitespace).utf8.count
-        let trimmed = subStr.trimmingCharacters(in: .whitespacesAndNewlines)
-        let adjLo = range.lowerBound + leadWS
-        let adjHi = adjLo + trimmed.utf8.count
+        let adjLo = range.lowerBound
+        let adjHi = range.upperBound
         let spans = inl.spans.compactMap { s -> MarkdownStyleSpan? in
             let lo = max(s.start, adjLo) - adjLo
             let hi = min(s.end, adjHi) - adjLo
@@ -4700,10 +5649,18 @@ public enum MarkdownParser {
             let hi = min(l.end, adjHi) - adjLo
             return lo < hi ? MarkdownLinkSpan(start: lo, end: hi, url: l.url) : nil
         }
-        var out = MarkdownInline(text: trimmed, spans: spans, links: links)
+        var out = MarkdownInline(text: subStr, spans: spans, links: links)
+        out.imageRanges = inl.imageRanges.compactMap { original in
+            let lower = max(original.lowerBound, adjLo) - adjLo
+            let upper = min(original.upperBound, adjHi) - adjLo
+            return lower < upper ? lower..<upper : nil
+        }
         var subMap = sliceSpanMap(map, range: adjLo..<adjHi, shiftOut: -adjLo)
         if trimCodePad {
             trimEndingCodePadding(&out, map: &subMap)
+        }
+        if dialect.autolink || dialect.autolinkCode {
+            applyGFMAutolinks(to: &out, excluding: out.imageRanges, dialect: dialect)
         }
         out.preparedBidi = MarkdownInlineBidi(out)
         return (out, subMap)
@@ -4715,9 +5672,14 @@ public enum MarkdownParser {
             let o0 = max(seg.out.lowerBound, range.lowerBound)
             let o1 = min(seg.out.upperBound, range.upperBound)
             if o0 < o1 {
-                let s0 = seg.src.lowerBound + min(o0 - seg.out.lowerBound, seg.src.count)
-                let s1 = seg.src.lowerBound + min(o1 - seg.out.lowerBound, seg.src.count)
-                out.push(src: s0..<max(s0, s1), out: (o0 + shiftOut)..<(o1 + shiftOut))
+                let source: Range<Int>
+                if seg.src.count == seg.out.count {
+                    let s0 = seg.src.lowerBound + o0 - seg.out.lowerBound
+                    source = s0..<(s0 + o1 - o0)
+                } else {
+                    source = seg.src
+                }
+                out.push(src: source, out: (o0 + shiftOut)..<(o1 + shiftOut))
             }
         }
         return out
@@ -4732,91 +5694,113 @@ public enum MarkdownParser {
         var afterClose: Int
     }
 
-    private static func matchBracketLink(
-        bytes: [UInt8],
-        openBracket: Int,
-        limit: Int,
-        definitions: [KitSourceKey: LinkDefinition]
-    ) -> BracketLinkMatch? {
-        var i = openBracket + 1
-        var depth = 1
-        while i < limit {
-            if bytes[i] == 0x3C, let end = MarkdownHTML.inlineEnd(bytes[i..<limit]) {
-                i = end
+    private struct InlineSyntax {
+        var math: [Int: Int] = [:]
+        var labels: [Int: BracketLinkMatch] = [:]
+        var delimiters: [Int: MarkdownDelimiters.Event] = [:]
+    }
+
+    /// Resolve brackets inside out, skipping escaped and opaque text. Once a
+    /// link is accepted, an enclosing non-image label can no longer be a link.
+    /// Each label then owns its emphasis delimiters independently.
+    private static func scanInlineSyntax(
+        _ bytes: [UInt8], dialect: MarkdownDialect, definitions: [KitSourceKey: LinkDefinition],
+        lineBreaks: Set<Int>, opaqueRanges: [Range<Int>]? = nil
+    ) -> InlineSyntax {
+        var syntax = InlineSyntax()
+        let math = mayHaveInlineMathBytes(bytes)
+        let hasDelimiters = bytes.contains(42) || bytes.contains(95) || bytes.contains(126)
+        guard math || hasDelimiters || bytes.contains(91) else { return syntax }
+        let opaque = opaqueRanges ?? scanOpaqueInlineRanges(bytes)
+        var opaqueIndex = 0, parenNoClose = 0
+        var skips: [Int: Int] = [:]
+        var opens: [(start: Int, image: Bool)] = []
+        var lastLink = -1
+        var i = 0
+        while i < bytes.count {
+            while opaqueIndex < opaque.count && opaque[opaqueIndex].upperBound <= i { opaqueIndex += 1 }
+            let nextOpaque = opaqueIndex < opaque.count ? opaque[opaqueIndex].lowerBound : bytes.count
+            let byte = bytes[i]
+            if i == nextOpaque {
+                skips[i] = opaque[opaqueIndex].upperBound
+                i = opaque[opaqueIndex].upperBound
                 continue
             }
-            if bytes[i] == 0x5C && i + 1 < limit { i += 2; continue }
-            if bytes[i] == 0x60 {
-                var ticks = 0
-                while i + ticks < limit && bytes[i + ticks] == 0x60 { ticks += 1 }
-                if let closeT = findClosingTicks(bytes, from: i + ticks, limit: limit, count: ticks) {
-                    i = closeT + ticks
+            if math && (byte == 92 || byte == 36) {
+                var end: Int?
+                if byte == 92 {
+                    if i + 1 < bytes.count, bytes[i + 1] == 40, i + 2 > parenNoClose {
+                        switch parenAt(bytes, at: i, end: bytes.count) {
+                        case .matched(let found): end = found
+                        case .unclosed(let stop): parenNoClose = stop
+                        }
+                    }
+                } else if i + 1 < bytes.count && bytes[i + 1] == 36 {
+                    end = displayAt(bytes, at: i, end: bytes.count)
+                } else {
+                    end = inlineAt(bytes, at: i, end: bytes.count, allowSuffix: dialect.mathAllowSuffix)
+                }
+                if let end, end <= nextOpaque {
+                    syntax.math[i] = end
+                    skips[i] = end
+                    i = end
+                    continue
+                }
+                if byte == 36 {
+                    repeat { i += 1 } while i < bytes.count && bytes[i] == 36
                     continue
                 }
             }
-            if bytes[i] == 0x5B { depth += 1 }
-            if bytes[i] == 0x5D {
-                depth -= 1
-                if depth == 0 { break }
+            if byte == 92, i + 1 < bytes.count, isASCIIPunctuation(bytes[i + 1]) {
+                i += 2
+                continue
+            }
+            if byte == 33, i + 1 < bytes.count, bytes[i + 1] == 91 {
+                opens.append((i, true))
+                i += 2
+                continue
+            }
+            if byte == 91 {
+                opens.append((i, false))
+            } else if byte == 93, let open = opens.popLast(), open.image || open.start > lastLink,
+                      let link = matchBracketLink(
+                        bytes: bytes, openBracket: open.image ? open.start + 1 : open.start,
+                        closeBracket: i, definitions: definitions, lineBreaks: lineBreaks
+                      ) {
+                if !open.image { lastLink = open.start }
+                syntax.labels[open.start] = link
+                skips[open.start] = link.afterClose
+                i = link.afterClose
+                continue
             }
             i += 1
         }
-        guard depth == 0, i < limit else { return nil }
-        let closeBracket = i
+        if hasDelimiters {
+            MarkdownDelimiters.resolve(bytes, in: bytes.indices, result: &syntax.delimiters) { skips[$0] }
+            for (start, link) in syntax.labels {
+                let label = start + (bytes[start] == 33 ? 2 : 1)
+                MarkdownDelimiters.resolve(bytes, in: label..<link.closeBracket, result: &syntax.delimiters) { skips[$0] }
+            }
+        }
+        return syntax
+    }
 
-        // 1) Inline destination `[label](url "title")`
-        if closeBracket + 1 < limit && bytes[closeBracket + 1] == 0x28 {
-            var p = closeBracket + 2
-            while p < limit && (bytes[p] == 0x20 || bytes[p] == 0x09 || bytes[p] == 0x0A) { p += 1 }
-            var url = ""
-            var title = ""
-            if p < limit && bytes[p] == 0x3C { // <url>
-                p += 1
-                let uStart = p
-                while p < limit && bytes[p] != 0x3E && bytes[p] != 0x0A { p += 1 }
-                guard p < limit && bytes[p] == 0x3E else { return nil }
-                url = String(bytes: bytes[uStart..<p], encoding: .utf8) ?? ""
-                p += 1
-            } else {
-                let uStart = p
-                var pDepth = 0
-                while p < limit {
-                    let c = bytes[p]
-                    if c == 0x5C && p + 1 < limit { p += 2; continue }
-                    if c == 0x28 { pDepth += 1 }
-                    else if c == 0x29 {
-                        if pDepth == 0 { break }
-                        pDepth -= 1
-                    } else if c == 0x20 || c == 0x09 || c == 0x0A {
-                        break
-                    }
-                    p += 1
-                }
-                url = unescapeMarkdown(String(bytes: bytes[uStart..<p], encoding: .utf8) ?? "")
-            }
-            while p < limit && (bytes[p] == 0x20 || bytes[p] == 0x09 || bytes[p] == 0x0A) { p += 1 }
-            if p < limit && (bytes[p] == 0x22 || bytes[p] == 0x27) { // title
-                let quote = bytes[p]
-                p += 1
-                let tStart = p
-                while p < limit && bytes[p] != quote {
-                    if bytes[p] == 0x5C && p + 1 < limit { p += 2; continue }
-                    p += 1
-                }
-                if p < limit {
-                    title = String(bytes: bytes[tStart..<p], encoding: .utf8) ?? ""
-                    p += 1
-                }
-                while p < limit && (bytes[p] == 0x20 || bytes[p] == 0x09 || bytes[p] == 0x0A) { p += 1 }
-            }
-            guard p < limit && bytes[p] == 0x29 else { return nil }
-            return BracketLinkMatch(closeBracket: closeBracket, url: url, title: title, afterClose: p + 1)
+    private static func matchBracketLink(
+        bytes: [UInt8], openBracket: Int, closeBracket: Int,
+        definitions: [KitSourceKey: LinkDefinition], lineBreaks: Set<Int>
+    ) -> BracketLinkMatch? {
+        let limit = bytes.count
+        if let inline = MarkdownReference.inlineDestination(bytes, at: closeBracket + 1, lineBreaks: lineBreaks) {
+            return BracketLinkMatch(closeBracket: closeBracket, url: unescapeMarkdown(inline.url),
+                                    title: unescapeMarkdown(inline.title), afterClose: inline.end)
         }
 
         guard !definitions.isEmpty else { return nil }
         // Full and collapsed references. A well-formed second label suppresses the
         // shortcut even when its destination is missing.
-        let label = String(decoding: bytes[(openBracket + 1)..<closeBracket], as: UTF8.self)
+        func label() -> String {
+            String(decoding: bytes[(openBracket + 1)..<closeBracket], as: UTF8.self)
+        }
         if closeBracket + 1 < limit && bytes[closeBracket + 1] == 0x5B {
             let start = closeBracket + 2
             var end = start
@@ -4826,7 +5810,7 @@ public enum MarkdownParser {
                 end += 1
             }
             if end < limit && bytes[end] == 0x5D {
-                let raw = end == start ? label : String(decoding: bytes[start..<end], as: UTF8.self)
+                let raw = end == start ? label() : String(decoding: bytes[start..<end], as: UTF8.self)
                 if let key = MarkdownReference.key(raw) {
                     guard let def = definitions[KitSourceKey(key)] else { return nil }
                     return BracketLinkMatch(closeBracket: closeBracket, url: def.url, title: def.title, afterClose: end + 1)
@@ -4834,7 +5818,7 @@ public enum MarkdownParser {
             }
         }
 
-        if let key = MarkdownReference.key(label), let def = definitions[KitSourceKey(key)] {
+        if let key = MarkdownReference.key(label()), let def = definitions[KitSourceKey(key)] {
             return BracketLinkMatch(closeBracket: closeBracket, url: def.url, title: def.title, afterClose: closeBracket + 1)
         }
         return nil
@@ -4855,129 +5839,6 @@ public enum MarkdownParser {
         return nil
     }
 
-    private static func findClosingDouble(_ bytes: [UInt8], char: UInt8, from start: Int, limit: Int) -> Int? {
-        var i = start
-        while i + 1 < limit {
-            if bytes[i] == 0x3C, let end = MarkdownHTML.inlineEnd(bytes[i..<limit]) {
-                i = end
-                continue
-            }
-            if bytes[i] == 0x5C && i + 1 < limit { i += 2; continue }
-            if bytes[i] == 0x60 {
-                var ticks = 0
-                while i + ticks < limit && bytes[i + ticks] == 0x60 { ticks += 1 }
-                if let c = findClosingTicks(bytes, from: i + ticks, limit: limit, count: ticks) {
-                    i = c + ticks
-                    continue
-                }
-            }
-            if bytes[i] == char && bytes[i + 1] == char {
-                if char == 0x5F && i + 2 < limit && isASCIIAlphaNum(bytes[i + 2]) {
-                    i += 2
-                    continue
-                }
-                return i
-            }
-            i += 1
-        }
-        return nil
-    }
-
-    private static func findClosingTriple(_ bytes: [UInt8], char: UInt8, from start: Int, limit: Int) -> Int? {
-        var i = start
-        while i + 2 < limit {
-            if bytes[i] == 0x3C, let end = MarkdownHTML.inlineEnd(bytes[i..<limit]) {
-                i = end
-                continue
-            }
-            if bytes[i] == 0x5C && i + 1 < limit { i += 2; continue }
-            if bytes[i] == char && bytes[i + 1] == char && bytes[i + 2] == char { return i }
-            i += 1
-        }
-        return nil
-    }
-
-    private static func canOpenSingleEmphasis(_ bytes: [UInt8], at i: Int, limit: Int) -> Bool {
-        guard i + 1 < limit else { return false }
-        let after = bytes[i + 1]
-        if after == 0x20 || after == 0x09 || after == 0x0A { return false }
-        if bytes[i] == 0x5F && i > 0 && isASCIIAlphaNum(bytes[i - 1]) { return false }
-        return true
-    }
-
-    private static func findClosingSingle(_ bytes: [UInt8], char: UInt8, from start: Int, limit: Int) -> Int? {
-        var i = start
-        while i < limit {
-            if bytes[i] == 0x3C, let end = MarkdownHTML.inlineEnd(bytes[i..<limit]) {
-                i = end
-                continue
-            }
-            if bytes[i] == 0x5C && i + 1 < limit { i += 2; continue }
-            if bytes[i] == 0x60 {
-                var ticks = 0
-                while i + ticks < limit && bytes[i + ticks] == 0x60 { ticks += 1 }
-                if let c = findClosingTicks(bytes, from: i + ticks, limit: limit, count: ticks) {
-                    i = c + ticks
-                    continue
-                }
-            }
-            if bytes[i] == char {
-                if i + 1 < limit && bytes[i + 1] == char {
-                    // Jump past nested ** or __
-                    if let c = findClosingDouble(bytes, char: char, from: i + 2, limit: limit) {
-                        i = c + 2
-                        continue
-                    }
-                    i += 2
-                    continue
-                }
-                let prev = bytes[i - 1]
-                if prev == 0x20 || prev == 0x09 || prev == 0x0A {
-                    i += 1
-                    continue
-                }
-                if char == 0x5F && i + 1 < limit && isASCIIAlphaNum(bytes[i + 1]) {
-                    i += 1
-                    continue
-                }
-                return i
-            }
-            i += 1
-        }
-        return nil
-    }
-
-    private static func decodeHTMLEntity(_ bytes: [UInt8], at start: Int, limit: Int) -> (String, Int)? {
-        guard let semi = bytes[(start + 1)..<min(limit, start + 14)].firstIndex(of: 0x3B) else { return nil }
-        guard let name = String(bytes: bytes[(start + 1)..<semi], encoding: .utf8) else { return nil }
-        switch name {
-        case "amp": return ("&", semi + 1)
-        case "lt": return ("<", semi + 1)
-        case "gt": return (">", semi + 1)
-        case "quot": return ("\"", semi + 1)
-        case "apos": return ("'", semi + 1)
-        case "nbsp": return ("\u{00A0}", semi + 1)
-        case "mdash": return ("\u{2014}", semi + 1)
-        case "ndash": return ("\u{2013}", semi + 1)
-        case "hellip": return ("\u{2026}", semi + 1)
-        case "lsquo": return ("\u{2018}", semi + 1)
-        case "rsquo": return ("\u{2019}", semi + 1)
-        case "ldquo": return ("\u{201C}", semi + 1)
-        case "rdquo": return ("\u{201D}", semi + 1)
-        case "copy": return ("\u{00A9}", semi + 1)
-        case "reg": return ("\u{00AE}", semi + 1)
-        case "trade": return ("\u{2122}", semi + 1)
-        default:
-            if name.hasPrefix("#x") || name.hasPrefix("#X"), let code = UInt32(name.dropFirst(2), radix: 16), let scalar = UnicodeScalar(code) {
-                return (String(scalar), semi + 1)
-            }
-            if name.hasPrefix("#"), let code = UInt32(name.dropFirst(1), radix: 10), let scalar = UnicodeScalar(code) {
-                return (String(scalar), semi + 1)
-            }
-            return nil
-        }
-    }
-
     private static func unescapeMarkdown(_ raw: String) -> String {
         guard raw.utf8.contains(92) || raw.utf8.contains(38) else { return raw }
         let bytes = Array(raw.utf8)
@@ -4988,7 +5849,7 @@ public enum MarkdownParser {
             if bytes[i] == 92, i + 1 < bytes.count, isASCIIPunctuation(bytes[i + 1]) {
                 out.append(bytes[i + 1])
                 i += 2
-            } else if bytes[i] == 38, let (text, next) = decodeHTMLEntity(bytes, at: i, limit: bytes.count) {
+            } else if bytes[i] == 38, let (text, next) = MarkdownEntities.decode(bytes, at: i, limit: bytes.count) {
                 out.append(contentsOf: text.utf8)
                 i = next
             } else {
@@ -5007,12 +5868,11 @@ public enum MarkdownParser {
         (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
     }
 
-    private static func utf8CharLen(_ lead: UInt8) -> Int {
-        if lead & 0x80 == 0 { return 1 }
-        if lead & 0xE0 == 0xC0 { return 2 }
-        if lead & 0xF0 == 0xE0 { return 3 }
-        if lead & 0xF8 == 0xF0 { return 4 }
-        return 1
+    private static func isInlineSyntaxByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 9, 10, 32, 33, 36, 38, 42, 60, 91, 92, 93, 95, 96, 126: true
+        default: false
+        }
     }
 
     // MARK: Block Scanner Helpers
@@ -5043,7 +5903,7 @@ public enum MarkdownParser {
     private static func buildCodeTextAndMap(
         source: String,
         baseOffset: Int,
-        lineRanges: [Range<Int>],
+        lineRanges: [CodeLine],
         closed: Bool,
         hasTrailingNewline: Bool
     ) -> (String, MarkdownSpanMap) {
@@ -5051,8 +5911,10 @@ public enum MarkdownParser {
         _ = closed
         var text = ""
         var map = MarkdownSpanMap()
-        for (idx, lr) in lineRanges.enumerated() {
+        for (idx, part) in lineRanges.enumerated() {
+            let lr = part.range
             let line = utf8Slice(source, range: lr) ?? ""
+            appendTabRemainder(part, baseOffset: baseOffset, text: &text, map: &map)
             let out0 = text.utf8.count
             text.append(line)
             let out1 = text.utf8.count
@@ -5092,18 +5954,54 @@ public enum MarkdownParser {
         return stripped.dropFirst(count).allSatisfy { $0.isWhitespace }
     }
 
-    private static func isIndentedCodeLine(_ raw: String) -> Bool {
-        raw.hasPrefix("    ") || raw.hasPrefix("\t")
+    /// When a container or fence consumes only the first columns of a tab,
+    /// the unconsumed columns are literal spaces mapped to that one authored byte.
+    private struct CodeLine {
+        var range: Range<Int>
+        var spaces: Int
     }
 
-    private static func stripCodeIndentBytes(_ raw: String) -> Int {
-        if raw.hasPrefix("\t") { return 1 }
-        if raw.hasPrefix("    ") { return 4 }
-        return 0
+    private static func codeLine(_ line: LineSlice, raw: String, stripping count: Int) -> CodeLine {
+        let cut = indentCut(raw.utf8, count: count, column: line.column)
+        let start = line.contentRange.lowerBound + cut.bytes
+        return CodeLine(range: start..<line.contentRange.upperBound, spaces: cut.spaces)
+    }
+
+    private static func htmlLine(_ raw: String, column: Int) -> String {
+        guard column % 4 != 0, raw.utf8.first == 9 else { return raw }
+        return String(repeating: " ", count: 4 - column % 4) + raw.dropFirst()
+    }
+
+    private static func htmlLiteral(_ line: LineSlice, raw: String) -> CodeLine {
+        let range = line.contentRange
+        guard line.column % 4 != 0, raw.utf8.first == 9 else { return CodeLine(range: range, spaces: 0) }
+        return CodeLine(range: (range.lowerBound + 1)..<range.upperBound, spaces: 4 - line.column % 4)
+    }
+
+    private static func interruptsContainer(_ raw: String, column: Int) -> Bool {
+        guard indentWidth(raw, column: column) < 4 else { return false }
+        if let marker = parseListMarker(raw, column: column) {
+            if raw.utf8.dropFirst(marker.contentOffsetBytes).contains(where: { $0 != 32 && $0 != 9 }) { return true }
+        }
+        return MarkdownHTML.blockStart(in: raw, interruptsParagraph: true) != nil
+            || isFenceHeaderBool(raw) || isHorizontalRule(raw)
+            || parseATXHeading(source: raw, lineRange: 0..<raw.utf8.count) != nil
+            || raw.utf8.drop(while: { $0 == 32 || $0 == 9 }).first == 62
+    }
+
+    private static func appendTabRemainder(
+        _ part: CodeLine, baseOffset: Int, text: inout String, map: inout MarkdownSpanMap
+    ) {
+        guard part.spaces > 0 else { return }
+        let start = text.utf8.count
+        let end = baseOffset + part.range.lowerBound
+        text.append(String(repeating: " ", count: part.spaces))
+        map.push(src: (end - 1)..<end, out: start..<text.utf8.count)
     }
 
     private static func isHorizontalRule(_ trimmed: String) -> Bool {
-        let compact = trimmed.filter { !$0.isWhitespace }
+        guard indentWidth(trimmed) < 4 else { return false }
+        let compact = trimmed.filter { $0 != " " && $0 != "\t" }
         guard compact.count >= 3, let first = compact.first else { return false }
         return (first == "-" || first == "*" || first == "_") && compact.allSatisfy { $0 == first }
     }
@@ -5140,32 +6038,46 @@ public enum MarkdownParser {
         var contentOffsetBytes: Int
     }
 
-    private static func parseListMarker(_ raw: String) -> ListMarkerInfo? {
-        let indent = indentWidth(raw)
-        let trimmed = raw.drop(while: { $0 == " " || $0 == "\t" })
-        let leadBytes = raw.utf8.count - String(trimmed).utf8.count
-        if let first = trimmed.first, (first == "-" || first == "*" || first == "+") {
-            let after = trimmed.dropFirst()
-            if after.isEmpty || after.first == " " || after.first == "\t" {
-                let sp = after.first != nil ? 1 : 0
-                return ListMarkerInfo(indent: indent, ordered: false, marker: first, start: 1, contentIndent: indent + 1 + sp, contentOffsetBytes: leadBytes + 1 + sp)
-            }
+    private static func parseListMarker(_ raw: String, column: Int = 0) -> ListMarkerInfo? {
+        let lead = indentCut(raw.utf8, count: 4, column: column)
+        guard lead.columns < 4 else { return nil }
+        let body = raw.utf8.dropFirst(lead.bytes)
+        guard let first = body.first else { return nil }
+        let marker: UInt8
+        let start: UInt64
+        let ordered: Bool
+        let markerWidth: Int
+        if first == 45 || first == 42 || first == 43 {
+            marker = first
+            markerWidth = 1
+            ordered = false
+            start = 1
+        } else {
+            let digits = body.prefix(10).prefix { (48...57).contains($0) }
+            guard (1...9).contains(digits.count),
+                  let delimiter = body.dropFirst(digits.count).first, delimiter == 46 || delimiter == 41,
+                  let number = UInt64(String(decoding: digits, as: UTF8.self)) else { return nil }
+            marker = delimiter
+            markerWidth = digits.count + 1
+            start = number
+            ordered = true
         }
-        let digits = trimmed.prefix(while: { $0.isASCII && $0.isNumber })
-        if !digits.isEmpty && digits.count <= 9, let num = UInt64(digits) {
-            let afterDigits = trimmed.dropFirst(digits.count)
-            if let delim = afterDigits.first, delim == "." || delim == ")" {
-                let afterDelim = afterDigits.dropFirst()
-                if afterDelim.isEmpty || afterDelim.first == " " || afterDelim.first == "\t" {
-                    let sp = afterDelim.first != nil ? 1 : 0
-                    return ListMarkerInfo(indent: indent, ordered: true, marker: delim, start: num, contentIndent: indent + digits.count + 1 + sp, contentOffsetBytes: leadBytes + digits.count + 1 + sp)
-                }
-            }
-        }
-        return nil
+        let after = body.dropFirst(markerWidth)
+        let markerEnd = lead.columns + markerWidth
+        let pad = indentCut(after, count: 5, column: column + markerEnd)
+        guard pad.columns > 0 || after.isEmpty else { return nil }
+        // A blank first line or a gap wider than four uses one column of
+        // padding. Extra indentation belongs to the item, possibly code.
+        let useOne = pad.columns > 4 || after.dropFirst(pad.bytes).isEmpty
+        let gap = useOne ? indentCut(after, count: 1, column: column + markerEnd) : pad
+        return ListMarkerInfo(
+            indent: lead.columns, ordered: ordered, marker: Character(Unicode.Scalar(marker)), start: start,
+            contentIndent: markerEnd + (useOne ? 1 : pad.columns),
+            contentOffsetBytes: lead.bytes + markerWidth + gap.bytes - (gap.spaces > 0 ? 1 : 0)
+        )
     }
 
-    private static func parseTaskCheckboxPrefix(_ rest: String, ordered: Bool) -> (state: MarkdownTaskBoxState, boxLeadBytes: Int, dropBytes: Int)? {
+    private static func parseTaskCheckboxPrefix(_ rest: String, ordered: Bool, hasNewline: Bool) -> (state: MarkdownTaskBoxState, boxLeadBytes: Int, dropBytes: Int)? {
         let leadBlanks = rest.prefix(while: { $0 == " " || $0 == "\t" }).utf8.count
         guard leadBlanks <= 3 else { return nil }
         let afterLead = leadBlanks == 0 ? rest : (utf8Slice(rest, range: leadBlanks..<rest.utf8.count) ?? "")
@@ -5175,8 +6087,8 @@ public enum MarkdownParser {
         if afterLead.hasPrefix("[x] ") || afterLead.hasPrefix("[X] ") || afterLead.hasPrefix("[x]\t") || afterLead.hasPrefix("[X]\t") {
             return (.done, leadBlanks, leadBlanks + 4)
         }
-        if afterLead == "[ ]" { return (.open, leadBlanks, leadBlanks + 3) }
-        if afterLead == "[x]" || afterLead == "[X]" { return (.done, leadBlanks, leadBlanks + 3) }
+        if hasNewline && afterLead == "[ ]" { return (.open, leadBlanks, leadBlanks + 3) }
+        if hasNewline && (afterLead == "[x]" || afterLead == "[X]") { return (.done, leadBlanks, leadBlanks + 3) }
         if !ordered && afterLead.hasPrefix("[~]") {
             let tail = afterLead.dropFirst(3)
             let space = tail.prefix(while: { $0 == " " || $0 == "\t" }).utf8.count
@@ -5341,6 +6253,7 @@ public enum MarkdownParser {
     }
 
     private static func scanOpaqueInlineRanges(_ bytes: [UInt8]) -> [Range<Int>] {
+        guard bytes.contains(60) || bytes.contains(96) else { return [] }
         var out: [Range<Int>] = []
         var i = 0
         let n = bytes.count
@@ -5422,7 +6335,7 @@ public enum MarkdownParser {
         return nil
     }
 
-    private static func inlineAt(_ s: [UInt8], at i: Int, end: Int) -> Int? {
+    private static func inlineAt(_ s: [UInt8], at i: Int, end: Int, allowSuffix: Bool) -> Int? {
         if i > 0 && isASCIIAlphaNum(s[i - 1]) { return nil }
         guard i + 1 < end else { return nil }
         let first = s[i + 1]
@@ -5440,8 +6353,12 @@ public enum MarkdownParser {
                 solid = !isASCIIWhitespaceByte(next)
                 j += 2
             case 0x24:
-                let word: Bool = (j + 1 < end) && (isASCIIAlphaNum(s[j + 1]) || s[j + 1] == 0x5F || s[j + 1] >= 0x80)
-                return (solid && !word) ? (j + 1) : nil
+                if j + 1 < end {
+                    let next = s[j + 1]
+                    let blocked = allowSuffix ? (48...57).contains(next) : (isASCIIAlphaNum(next) || next == 0x5F)
+                    if blocked { return nil }
+                }
+                return solid ? j + 1 : nil
             default:
                 solid = !isASCIIWhitespaceByte(s[j])
                 j += 1
@@ -5450,37 +6367,42 @@ public enum MarkdownParser {
         return nil
     }
 
-    private static func indentWidth(_ s: String) -> Int {
-        var w = 0
-        for c in s {
-            if c == " " { w += 1 }
-            else if c == "\t" { w += 4 - (w % 4) }
-            else { break }
-        }
-        return w
+    private static func indentWidth(_ s: String, column: Int = 0) -> Int {
+        indentCut(s.utf8, count: .max, column: column).columns
     }
 
-    private static func stripLeadingIndent(_ s: String, targetCols: Int) -> Int {
-        var cols = 0
-        var bytes = 0
-        for sc in s.unicodeScalars {
-            if cols >= targetCols { break }
-            if sc == " " {
-                cols += 1
-                bytes += 1
-            } else if sc == "\t" {
-                cols += 4 - (cols % 4)
-                bytes += 1
-            } else {
-                break
-            }
+    /// Columns are relative to the current container. Tab stops are absolute.
+    private static func indentCut<Bytes: Collection>(
+        _ bytes: Bytes, count: Int, column: Int
+    ) -> (bytes: Int, columns: Int, spaces: Int) where Bytes.Element == UInt8 {
+        var width = 0, consumed = 0
+        for byte in bytes {
+            guard width < count else { break }
+            if byte == 32 { width += 1 }
+            else if byte == 9 { width += 4 - ((column + width) % 4) }
+            else { break }
+            consumed += 1
         }
-        return bytes
+        return (consumed, width, max(0, width - count))
+    }
+
+    /// Keep a partially consumed tab in the source slice until the inner
+    /// block can decide whether it denotes indentation or literal spacing.
+    private static func containerSlice(_ line: LineSlice, raw: String, columns: Int) -> LineSlice {
+        let cut = indentCut(raw.utf8, count: columns, column: line.column)
+        let start = line.contentRange.lowerBound + cut.bytes - (cut.spaces > 0 ? 1 : 0)
+        return LineSlice(contentRange: start..<line.contentRange.upperBound, lineEnd: line.lineEnd,
+                         column: line.column + columns)
+    }
+
+    private static func endsInEscapedBreak(_ line: String) -> Bool {
+        line.utf8.reversed().prefix(while: { $0 == 92 }).count % 2 != 0
     }
 
     private static func parseTableDelimiterAlignments(_ raw: String) -> [MarkdownTableAlign]? {
+        guard let count = MarkdownTableTail.delimiterColumns(raw) else { return nil }
         let cells = splitPipeCellsPlain(raw)
-        guard !cells.isEmpty else { return nil }
+        guard cells.count == count else { return nil }
         var out: [MarkdownTableAlign] = []
         for c in cells {
             let t = c.trimmingCharacters(in: .whitespaces)
@@ -5499,12 +6421,12 @@ public enum MarkdownParser {
     private static func parsePendingTable(
         _ src: String,
         baseOffset: Int,
-        autolink: Bool,
-        hardBreaks: Bool = false,
+        dialect: MarkdownDialect,
         definitions: [KitSourceKey: LinkDefinition]
     ) -> (MarkdownTableAST, MarkdownBlockMap)? {
-        _ = hardBreaks
-        let rawLines = src.trimmingTrailingWhitespaceOnly().split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let rawLines = src.trimmingTrailingWhitespaceOnly().split(maxSplits: 2, omittingEmptySubsequences: false) {
+            $0 == "\n" || $0 == "\r\n"
+        }.map(String.init)
         guard !rawLines.isEmpty, rawLines.count <= 2 else { return nil }
         let leadWS = rawLines[0].prefix(while: \.isWhitespace).utf8.count
         let head = rawLines[0].trimmingCharacters(in: .whitespaces)
@@ -5514,7 +6436,9 @@ public enum MarkdownParser {
         var aligns = Array(repeating: MarkdownTableAlign.start, count: headCells.count)
         if rawLines.count == 2 {
             let delim = rawLines[1].trimmingCharacters(in: .whitespaces)
-            guard delim.hasPrefix("|"), delim.allSatisfy({ "|:- ".contains($0) }) else { return nil }
+            guard delim.hasPrefix("|"), delim.utf8.allSatisfy({ $0 == 124 || $0 == 58 || $0 == 45 || $0 == 32 }) else {
+                return nil
+            }
             let specs = splitTableRow(delim, baseOffset: 0, maxColumns: MarkdownParser.maxTableColumns)
             for (i, sp) in specs.enumerated() where i < aligns.count {
                 let s = sp.text
@@ -5526,7 +6450,7 @@ public enum MarkdownParser {
         var headInlines: [MarkdownInline] = []
         var headMaps: [MarkdownSpanMap] = []
         for c in headCells {
-            let (inl, sm, _) = parseInline(c.text, baseOffset: c.offset, autolink: autolink, definitions: definitions, trimTrailingCodePad: true)
+            let (inl, sm, _) = parseTableCell(c.text, offset: c.offset, dialect: dialect, definitions: definitions)
             headInlines.append(inl)
             headMaps.append(sm)
         }
@@ -5535,12 +6459,14 @@ public enum MarkdownParser {
 
     private static func splitTableRow(_ line: String, baseOffset: Int, maxColumns: Int? = nil) -> [(offset: Int, text: String)] {
         let bytes = Array(line.utf8)
-        let pipeOff = (bytes.first == 0x7C) ? 1 : 0
+        var pipeOff = 0
+        while pipeOff < bytes.count && (bytes[pipeOff] == 32 || bytes[pipeOff] == 9) { pipeOff += 1 }
+        if pipeOff < bytes.count && bytes[pipeOff] == 124 { pipeOff += 1 }
         var cells: [(offset: Int, raw: [UInt8])] = [(baseOffset + pipeOff, [])]
         var i = pipeOff
         while i < bytes.count {
             if bytes[i] == 0x5C && i + 1 < bytes.count && bytes[i + 1] == 0x7C {
-                cells[cells.count - 1].raw.append(0x7C)
+                cells[cells.count - 1].raw.append(contentsOf: [0x5C, 0x7C])
                 i += 2
                 continue
             }
@@ -5737,7 +6663,7 @@ public enum MarkdownParser {
     /// Parses inline formatting tokens including destination URLs (`[label](url)` and autolinks).
     public static func inlineTokens(_ source: String) -> [InlineToken] {
         let defs = collectLinkDefinitions(in: source)
-        let (inl, _, _) = parseInline(source, baseOffset: 0, autolink: true, definitions: defs, trimTrailingCodePad: false)
+        let (inl, _, _) = parseInline(source, baseOffset: 0, dialect: .init(), definitions: defs, trimTrailingCodePad: false)
         let cleanText = MarkdownInline.unpadded(inl.text)
         guard !cleanText.isEmpty else { return [] }
         // Build clean byte offsets mapping back to spans/links
@@ -6110,6 +7036,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         var linkUnderline: Color
         var codeBg: Color
         var inlineCodeText: Color?
+        var shortcutKeycaps: Bool
+        var shortcutBorder: Color?
         var codeBlockFill: Color
         var codeBlockBorder: Color
         var quoteRule: Color
@@ -6174,6 +7102,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         var diffRemoveText: Color
         var diffHues: [Color]
         var diffHunk: Color
+        var textFloor: Float
         var syntax: SyntaxTheme
         var highlight: Bool
         var selection: Color
@@ -6193,6 +7122,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             linkUnderline: Color,
             codeBg: Color,
             inlineCodeText: Color?,
+            shortcutKeycaps: Bool = true,
+            shortcutBorder: Color? = nil,
             codeBlockFill: Color,
             codeBlockBorder: Color,
             quoteRule: Color,
@@ -6257,6 +7188,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             diffRemoveText: Color,
             diffHues: [Color],
             diffHunk: Color,
+            textFloor: Float,
             syntax: SyntaxTheme,
             highlight: Bool,
             selection: Color,
@@ -6275,6 +7207,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             self.linkUnderline = linkUnderline
             self.codeBg = codeBg
             self.inlineCodeText = inlineCodeText
+            self.shortcutKeycaps = shortcutKeycaps
+            self.shortcutBorder = shortcutBorder
             self.codeBlockFill = codeBlockFill
             self.codeBlockBorder = codeBlockBorder
             self.quoteRule = quoteRule
@@ -6339,6 +7273,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             self.diffRemoveText = diffRemoveText
             self.diffHues = diffHues
             self.diffHunk = diffHunk
+            self.textFloor = textFloor
             self.syntax = syntax
             self.highlight = highlight
             self.selection = selection
@@ -6355,7 +7290,9 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         func copy() -> Storage {
             Storage(
                 text: text, muted: muted, accent: accent, linkUnderline: linkUnderline,
-                codeBg: codeBg, inlineCodeText: inlineCodeText, codeBlockFill: codeBlockFill,
+                codeBg: codeBg, inlineCodeText: inlineCodeText,
+                shortcutKeycaps: shortcutKeycaps, shortcutBorder: shortcutBorder,
+                codeBlockFill: codeBlockFill,
                 codeBlockBorder: codeBlockBorder, quoteRule: quoteRule, quote: quote, rule: rule,
                 body: body, headings: headings, headingColor: headingColor, codeBlock: codeBlock,
                 codeText: codeText, plainCodeText: plainCodeText, shell: shell, linkHover: linkHover,
@@ -6376,7 +7313,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
                 proseCenter: proseCenter, wideFade: wideFade, tableFade: tableFade,
                 mathScale: mathScale, linkIcon: linkIcon, diffAdd: diffAdd, diffRemove: diffRemove,
                 diffAddText: diffAddText, diffRemoveText: diffRemoveText, diffHues: diffHues,
-                diffHunk: diffHunk, syntax: syntax, highlight: highlight, selection: selection,
+                diffHunk: diffHunk, textFloor: textFloor, syntax: syntax, highlight: highlight, selection: selection,
                 highlightBg: highlightBg, highlightFg: highlightFg, highlightRing: highlightRing,
                 highlightCurrentBg: highlightCurrentBg, highlightCurrentFg: highlightCurrentFg,
                 highlightCurrentRing: highlightCurrentRing, task: task, diagram: diagram
@@ -6401,6 +7338,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
     public var accent: Color { get { _s.accent } set { ensureUnique(); _s.accent = newValue } }
     public var linkUnderline: Color { get { _s.linkUnderline } set { ensureUnique(); _s.linkUnderline = newValue } }
     public var codeBg: Color { get { _s.codeBg } set { ensureUnique(); _s.codeBg = newValue } }
+    public var shortcutKeycaps: Bool { get { _s.shortcutKeycaps } set { ensureUnique(); _s.shortcutKeycaps = newValue } }
+    public var shortcutBorder: Color? { get { _s.shortcutBorder } set { ensureUnique(); _s.shortcutBorder = newValue } }
     public var inlineCodeText: Color? { get { _s.inlineCodeText } set { ensureUnique(); _s.inlineCodeText = newValue } }
     public var codeBlockFill: Color { get { _s.codeBlockFill } set { ensureUnique(); _s.codeBlockFill = newValue } }
     public var codeBlockBorder: Color { get { _s.codeBlockBorder } set { ensureUnique(); _s.codeBlockBorder = newValue } }
@@ -6466,6 +7405,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
     public var diffAddText: Color { get { _s.diffAddText } set { ensureUnique(); _s.diffAddText = newValue } }
     public var diffRemoveText: Color { get { _s.diffRemoveText } set { ensureUnique(); _s.diffRemoveText = newValue } }
     public var diffHues: [Color] { get { _s.diffHues } set { ensureUnique(); _s.diffHues = newValue } }
+    var textFloor: Float { _s.textFloor }
     public var diffHunk: Color { get { _s.diffHunk } set { ensureUnique(); _s.diffHunk = newValue } }
     public var syntax: SyntaxTheme { get { _s.syntax } set { ensureUnique(); _s.syntax = newValue } }
     public var highlight: Bool { get { _s.highlight } set { ensureUnique(); _s.highlight = newValue } }
@@ -6485,7 +7425,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         let b = rhs._s
         return a.text == b.text && a.muted == b.muted && a.accent == b.accent &&
         a.linkUnderline == b.linkUnderline && a.codeBg == b.codeBg &&
-        a.inlineCodeText == b.inlineCodeText &&
+        a.inlineCodeText == b.inlineCodeText && a.shortcutKeycaps == b.shortcutKeycaps && a.shortcutBorder == b.shortcutBorder &&
         a.codeBlockFill == b.codeBlockFill && a.codeBlockBorder == b.codeBlockBorder &&
         a.quoteRule == b.quoteRule && a.quote == b.quote && a.rule == b.rule &&
         a.body == b.body && a.headings == b.headings && a.headingColor == b.headingColor &&
@@ -6520,7 +7460,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         a.linkIcon == b.linkIcon && a.diffAdd == b.diffAdd &&
         a.diffRemove == b.diffRemove && a.diffAddText == b.diffAddText &&
         a.diffRemoveText == b.diffRemoveText && a.diffHues == b.diffHues &&
-        a.diffHunk == b.diffHunk && a.syntax == b.syntax &&
+        a.diffHunk == b.diffHunk && a.textFloor == b.textFloor && a.syntax == b.syntax &&
         a.highlight == b.highlight && a.selection == b.selection &&
         a.highlightBg == b.highlightBg && a.highlightFg == b.highlightFg &&
         a.highlightRing?.0 == b.highlightRing?.0 && a.highlightRing?.1 == b.highlightRing?.1 &&
@@ -6537,6 +7477,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         hasher.combine(a.linkUnderline)
         hasher.combine(a.codeBg)
         hasher.combine(a.inlineCodeText)
+        hasher.combine(a.shortcutKeycaps)
+        hasher.combine(a.shortcutBorder)
         hasher.combine(a.codeBlockFill)
         hasher.combine(a.codeBlockBorder)
         hasher.combine(a.quoteRule)
@@ -6607,6 +7549,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         hasher.combine(a.diffRemoveText)
         hasher.combine(a.diffHues)
         hasher.combine(a.diffHunk)
+        hasher.combine(a.textFloor)
         hasher.combine(a.syntax)
         hasher.combine(a.highlight)
         hasher.combine(a.selection)
@@ -6624,17 +7567,30 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
 
     public static func fromKit(_ k: Kit) -> MarkdownStyle {
         let c = k.c
-        let body = TextStyle(size: k.ty.body.size, weight: k.ty.body.weight, lineHeight: 22.4, family: k.ty.body.family)
+        let link = k.roleColor(.link)
+        let added = k.roleColor(.added)
+        let removed = k.roleColor(.removed)
+        let find = k.findHighlightColors()
+        let body = k.ty.body.lh(k.textSize(22.4))
+        func font(_ base: TextStyle, _ size: Float, _ height: Float) -> TextStyle {
+            var style = base
+            style.size = k.textSize(size)
+            style.lineHeight = k.textSize(height)
+            return style
+        }
         func heading(_ size: Float, _ lh: Float) -> TextStyle {
-            TextStyle(size: size, weight: 600, lineHeight: lh, family: body.family)
+            var style = font(body, size, lh)
+            style.weight = 600
+            return style
         }
         return MarkdownStyle(_storage: Storage(
             text: c.textBase,
             muted: c.textMuted,
-            accent: c.textAccent,
-            linkUnderline: k.alpha(c.textAccent, 0.4),
+            accent: link,
+            linkUnderline: k.alpha(link, 0.4),
             codeBg: k.alpha(c.textBase, 0.08),
-            inlineCodeText: nil,
+            inlineCodeText: k.roles.code,
+            shortcutBorder: k.forced.map { _ in c.textBase },
             codeBlockFill: c.layer01,
             codeBlockBorder: c.borderMuted,
             quoteRule: c.layer03,
@@ -6643,7 +7599,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             body: body,
             headings: [heading(17, 24), heading(15, 24), heading(13, 20), heading(13, 20)],
             headingColor: nil,
-            codeBlock: TextStyle(size: 13, weight: k.ty.mono.weight, lineHeight: 20, family: k.ty.mono.family),
+            codeBlock: font(k.ty.mono, 13, 20),
             codeText: nil,
             plainCodeText: nil,
             shell: nil,
@@ -6656,7 +7612,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             inlineCodePad: 3.5,
             codeBlockPad: [12, 12],
             codeBlockRadius: 6,
-            listIndent: 32,
+            listIndent: k.textSize(32),
             listGap: 4,
             strongWeight: 670,
             strongColor: nil,
@@ -6693,21 +7649,22 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             tableFade: 24,
             mathScale: 2.0,
             linkIcon: nil,
-            diffAdd: c.layer01.mix(with: c.success.icon, t: k.dark ? 0.11 : 0.14),
-            diffRemove: c.layer01.mix(with: c.danger.icon, t: k.dark ? 0.11 : 0.14),
+            diffAdd: k.changeTint(c.layer01, added, k.dark ? 0.11 : 0.14),
+            diffRemove: k.changeTint(c.layer01, removed, k.dark ? 0.11 : 0.14),
             diffAddText: c.textBase,
             diffRemoveText: c.textBase,
-            diffHues: [c.success.icon, c.danger.icon],
-            diffHunk: c.textMuted,
+            diffHues: [added, removed],
+            diffHunk: k.roleColor(.meta),
+            textFloor: k.textFloor(),
             syntax: SyntaxTheme.fromKit(k),
             highlight: true,
             selection: k.selection(),
-            highlightBg: k.dark ? k.alpha(c.warning.icon, 0.24) : oklcha(0.86, 0.15, 85, 0.42),
-            highlightFg: nil,
-            highlightRing: nil,
-            highlightCurrentBg: k.dark ? k.alpha(c.warning.icon, 0.40) : oklcha(0.82, 0.17, 75, 0.58),
-            highlightCurrentFg: nil,
-            highlightCurrentRing: (k.dark ? c.warning.icon : oklch(0.66, 0.16, 70), 1.0),
+            highlightBg: find.bg,
+            highlightFg: find.fg,
+            highlightRing: find.ring.map { ($0.color, $0.width) },
+            highlightCurrentBg: find.currentBg,
+            highlightCurrentFg: find.currentFg,
+            highlightCurrentRing: find.currentRing.map { ($0.color, $0.width) },
             task: MarkdownTaskPaint(
                 fillOn: c.surfaceWeak,
                 borderOn: c.stdBorder,
@@ -6720,7 +7677,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
                 radius: k.radius.sm,
                 motion: k.motion.control,
                 hoverMotion: k.motion.hover,
-                size: 16,
+                size: k.textSize(16),
                 left: nil,
                 top: nil,
                 active: nil
@@ -6736,7 +7693,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
                 clusterFill: k.alpha(c.textBase, k.dark ? 0.035 : 0.03),
                 noteFill: c.warning.bg,
                 noteBorder: c.warning.border,
-                font: TextStyle(size: 13, weight: 400, lineHeight: 18, family: k.ty.body.family),
+                font: font(k.ty.body, 13, 18),
                 maxWidth: 680,
                 minScale: 0.75,
                 maxItems: MarkdownDiagramPaint.defaultMaxItems,
@@ -6750,6 +7707,34 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         fromKit(Kit.neutral(dark: dark))
     }
 
+    public func findHighlightColors() -> FindHighlightColors {
+        FindHighlightColors(
+            bg: highlightBg, fg: highlightFg,
+            ring: highlightRing.map { TextRing(color: $0.0, width: $0.1) },
+            currentBg: highlightCurrentBg, currentFg: highlightCurrentFg,
+            currentRing: highlightCurrentRing.map { TextRing(color: $0.0, width: $0.1) }
+        )
+    }
+
+    func listMarkerSpace() -> Float {
+        max(0, TextMeasure.measure("x x", style: body).x - TextMeasure.measure("xx", style: body).x)
+    }
+
+    /// Measure one tabular marker column for the whole list, including digit rollovers.
+    func listColumn(start: UInt64?, count: Int, nested: Bool) -> (indent: Float, space: Float?) {
+        let base: Float
+        if nested, let columns = listNested, columns.count == 2 {
+            base = Self.pts(columns[start == nil ? 0 : 1])
+        } else {
+            base = Self.pts(listIndent)
+        }
+        guard let start, count > 0 else { return (base, nil) }
+        let last = start + min(UInt64.max - start, UInt64(count - 1))
+        let marker = TextMeasure.measure("\(last).", style: body.tabularNums(true)).x
+        let space = listMarkerSpace()
+        return (max(base, ceil(marker + (listOutside ? space : 2 * space))), space)
+    }
+
     // MARK: Style Builders
 
     private static func pts(_ v: Float) -> Float { (v.isFinite && v > 0) ? v : 0 }
@@ -6758,6 +7743,12 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
     public func muted(_ color: Color) -> MarkdownStyle { var s = self; s.muted = color; return s }
     public func link(_ color: Color) -> MarkdownStyle { var s = self; s.accent = color; s.linkUnderline = color.alpha(0.4); return s }
     public func linkUnderline(_ color: Color) -> MarkdownStyle { var s = self; s.linkUnderline = color; return s }
+    /// Display unambiguous keyboard shortcuts inside code spans as inline keycaps.
+    public func shortcutKeycaps(_ on: Bool = true) -> Self {
+        var value = self
+        value.shortcutKeycaps = on
+        return value
+    }
     public func inlineCodeBg(_ color: Color) -> MarkdownStyle { var s = self; s.codeBg = color; return s }
     public func inlineCodeText(_ color: Color) -> MarkdownStyle { var s = self; s.inlineCodeText = color; return s }
     public func codeBlock(_ fill: Color, _ border: Color) -> MarkdownStyle { var s = self; s.codeBlockFill = fill; s.codeBlockBorder = border; return s }
@@ -6940,8 +7931,15 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
     public func diffTextTint(_ amount: Float) -> MarkdownStyle {
         var s = self
         let t = max(0, min(1, amount))
-        s.diffAddText = s.text.mix(with: s.diffHues[0], t: t)
-        s.diffRemoveText = s.text.mix(with: s.diffHues[1], t: t)
+        guard s.diffHues.count == 2 else { return s }
+        let base = s.text.toOKLab()
+        func tint(_ hue: Color) -> Color {
+            let h = hue.toOKLab()
+            return .fromOKLab([base[0] + (h[0] - base[0]) * t, base[1] + (h[1] - base[1]) * t,
+                               base[2] + (h[2] - base[2]) * t, base[3]])
+        }
+        s.diffAddText = tint(s.diffHues[0])
+        s.diffRemoveText = tint(s.diffHues[1])
         return s
     }
     public func diffHunk(_ color: Color) -> MarkdownStyle { var s = self; s.diffHunk = color; return s }
@@ -6968,6 +7966,11 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         s.diagram.font = font
         s.diagram.maxWidth = maxWidth
         s.diagram.minScale = minScale
+        return s
+    }
+    public func diagramFont(_ font: TextStyle) -> MarkdownStyle {
+        var s = self
+        s.diagram.font = font
         return s
     }
     public func diagramMaxWidth(_ points: Float) -> MarkdownStyle {
@@ -7005,6 +8008,26 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         s.highlightRing = (color, max(0, width))
         return s
     }
+    public func highlightRing(_ ring: (Color, Float)?) -> MarkdownStyle {
+        var s = self
+        s.highlightRing = ring
+        return s
+    }
+    public func highlightCurrentBg(_ color: Color) -> MarkdownStyle {
+        var s = self
+        s.highlightCurrentBg = color
+        return s
+    }
+    public func highlightCurrentFg(_ color: Color?) -> MarkdownStyle {
+        var s = self
+        s.highlightCurrentFg = color
+        return s
+    }
+    public func highlightCurrentRing(_ ring: (Color, Float)?) -> MarkdownStyle {
+        var s = self
+        s.highlightCurrentRing = ring
+        return s
+    }
     public func highlightCurrent(bg: Color, fg: Color? = nil, ring: (Color, Float)? = nil) -> MarkdownStyle {
         var s = self
         s.highlightCurrentBg = bg
@@ -7032,6 +8055,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         s.tableHeadText = text
         return s
     }
+    /// Set only the header fill, leaving its text, rule and table outline unchanged.
+    public func tableHeaderFill(_ color: Color) -> MarkdownStyle { var s = self; s.tableHeadFill = color; return s }
     public func tableHeaderText(_ color: Color) -> MarkdownStyle { var s = self; s.tableHeadText = color; return s }
     public func tableHeaderRule(_ color: Color) -> MarkdownStyle { var s = self; s.tableHeadRule = color; return s }
     public func tableHeaderWeight(_ w: Float) -> MarkdownStyle { var s = self; s.tableHeadWeight = w; return s }
@@ -7132,6 +8157,9 @@ public struct MarkdownDiffFrameContext: Sendable, Equatable {
 }
 
 public typealias DiffFrame = MarkdownDiffFrameContext
+public typealias CodeFrame = MarkdownCodeFrameContext
+public typealias DiagramFrame = MarkdownDiagramFrameContext
+public typealias QuoteFrame = MarkdownQuoteFrameContext
 
 public struct MarkdownCodeFrameContext: Sendable, Equatable {
     public var index: Int
@@ -7212,6 +8240,105 @@ public struct MarkdownCodeFrameContext: Sendable, Equatable {
     }
 }
 
+/// Tab stops are counted in Unicode scalars. Keep the tab itself in the
+/// visible string so excluding only the inserted spaces restores the source.
+private struct MarkdownCodeTabs {
+    private var positions: [(source: Int, shown: Int, pad: Int, total: Int)] = []
+    private(set) var text = ""
+
+    init(_ code: String) {
+        text.reserveCapacity(code.utf8.count + code.utf8.count / 8)
+        var column = 0
+        var byte = 0
+        for scalar in code.unicodeScalars {
+            if scalar == "\t" {
+                let pad = 3 - column % 4
+                let total = (positions.last?.total ?? 0) + pad
+                positions.append((byte, text.utf8.count, pad, total))
+                text.append("\t")
+                if pad > 0 { text.append(String(repeating: " ", count: pad)) }
+                column += pad + 1
+            } else {
+                column = scalar == "\n" ? 0 : column + 1
+                text.unicodeScalars.append(scalar)
+            }
+            byte += scalar.utf8.count
+        }
+    }
+
+    var uncopied: [Range<Int>] {
+        positions.map { ($0.shown + 1)..<($0.shown + 1 + $0.pad) }
+    }
+
+    func shift(_ byte: Int) -> Int {
+        var lower = 0
+        var upper = positions.count
+        while lower < upper {
+            let mid = lower + (upper - lower) / 2
+            if positions[mid].source < byte { lower = mid + 1 }
+            else { upper = mid }
+        }
+        guard lower > 0 else { return byte }
+        let extra = positions[lower - 1].total
+        return min(byte, Int.max - extra) + extra
+    }
+}
+
+/// A proportional-font projection changes byte coordinates. CertifiedSpans
+/// invalidates the proof on that path and preserves it on every untouched path.
+internal struct MarkdownPreparedCode {
+    let text: String
+    private(set) var spans: CertifiedSpans
+    private(set) var highlights: [TextHighlight]
+    let uncopied: [Range<Int>]
+
+    init(_ code: String, spans: CertifiedSpans, highlights: [TextHighlight], style: TextStyle) {
+        self.spans = spans
+        self.highlights = highlights
+        guard !style.family.isMonospace, code.utf8.contains(9) else {
+            text = code
+            uncopied = []
+            return
+        }
+        let tabs = MarkdownCodeTabs(code)
+        text = tabs.text
+        uncopied = tabs.uncopied
+        self.spans.remapRanges { (tabs.shift($0), tabs.shift($1)) }
+        for i in self.highlights.indices {
+            let range = self.highlights[i].byteRange
+            self.highlights[i].byteRange = tabs.shift(range.lowerBound)..<tabs.shift(range.upperBound)
+        }
+    }
+}
+
+internal struct MarkdownCodeSyntax {
+    let highlighter: SyntaxHighlighter
+    let style: MarkdownStyle
+    let streaming: Bool
+
+    private func prefix(_ code: String, source: MarkdownCodeSource) -> String? {
+        guard style.highlight, !highlighter.isBuiltin || (source.language.map { Syntax.known($0) } ?? false),
+              source.colouredBytes > 0, source.colouredBytes <= code.utf8.count else { return nil }
+        if source.colouredBytes == code.utf8.count { return code }
+        return utf8Slice(code, range: 0..<source.colouredBytes)
+    }
+
+    func shared(_ code: String, source: MarkdownCodeSource?) -> SharedSpans? {
+        guard let source, style.highlight, !(streaming && source.open) else { return nil }
+        guard let slice = prefix(code, source: source) else { return .empty }
+        let spans = highlighter.sharedSpans(language: source.language, code: slice, theme: style.syntax)
+        return .fromShared(spans)
+    }
+
+    func certified(_ code: String, source: MarkdownCodeSource?) -> CertifiedSpans {
+        guard let source, let slice = prefix(code, source: source) else { return CertifiedSpans() }
+        if streaming && source.open {
+            return highlighter.certifiedSpansStreaming(language: source.language, code: slice, theme: style.syntax)
+        }
+        return highlighter.certifiedSpans(language: source.language, code: slice, theme: style.syntax)
+    }
+}
+
 internal enum MarkdownCodeOverflowCache {
     private struct OverflowKey: Hashable {
         let digest: MarkdownDigest128
@@ -7230,30 +8357,34 @@ internal enum MarkdownCodeOverflowCache {
         var asciiMetrics: [AsciiKey: (advances: [Float], widest: Float, fixedPitch: Bool)?] = [:]
         var overflowMap: [OverflowKey: Bool] = [:]
         var overflowOrder: [OverflowKey] = []
+        var streams = MarkdownOverflowPrefixes()
         static let cap = 256
 
-        func rest() {
-            asciiMetrics.removeAll(keepingCapacity: false)
-            overflowMap.removeAll(keepingCapacity: false)
-            overflowOrder.removeAll(keepingCapacity: false)
+        func store(_ value: Bool, for key: OverflowKey) {
+            if overflowMap.updateValue(value, forKey: key) == nil {
+                overflowOrder.append(key)
+                while overflowOrder.count > Self.cap {
+                    let oldest = overflowOrder.removeFirst()
+                    overflowMap.removeValue(forKey: oldest)
+                }
+            }
         }
-    }
 
-    private final class RestFlag: @unchecked Sendable {
-        var registered = false
+        func rest() {
+            asciiMetrics.removeAll(keepingCapacity: asciiMetrics.capacity <= 32)
+            overflowMap.removeAll(keepingCapacity: overflowMap.capacity <= 32)
+            overflowOrder.removeAll(keepingCapacity: overflowOrder.capacity <= 32)
+            streams = MarkdownOverflowPrefixes()
+        }
     }
 
     private static var state: State {
-        let flag = runeExecutionLocal(forKey: "rune.kit.codeOverflowRestRegistered", create: RestFlag.init)
-        let st = runeExecutionLocal(forKey: "rune.kit.codeOverflowCache", create: State.init)
-        if !flag.registered {
-            flag.registered = true
-            RuntimeRestHooks.register {
-                MarkdownCodeOverflowCache.state.rest()
-            }
-        }
-        return st
+        runtimeSlot(State.init, rest: { cache, _ in cache.rest() }).value
     }
+
+    internal static var entryCount: Int { state.overflowMap.count }
+    internal static var streamCount: Int { state.streams.count }
+    internal static func rest() { state.rest() }
 
     private static func asciiMetricsCached(_ font: TextStyle, epoch: UInt64) -> (advances: [Float], widest: Float, fixedPitch: Bool)? {
         let st = state
@@ -7269,21 +8400,7 @@ internal enum MarkdownCodeOverflowCache {
         if monoFamily || !line.contains("\t") {
             return TextMeasure.measure(line, style: font).x
         }
-        var shown = ""
-        shown.reserveCapacity(line.utf8.count + 16)
-        var col = 0
-        for ch in line {
-            if ch == "\t" {
-                let pad = 3 - (col % 4)
-                shown.append("\t")
-                if pad > 0 { shown.append(String(repeating: " ", count: pad)) }
-                col += pad + 1
-            } else {
-                shown.append(ch)
-                col += 1
-            }
-        }
-        return TextMeasure.measure(shown, style: font).x
+        return TextMeasure.measure(MarkdownCodeTabs(line).text, style: font).x
     }
 
     private static func lineOverflows(
@@ -7357,38 +8474,69 @@ internal enum MarkdownCodeOverflowCache {
             return code.utf8.contains { $0 != 0x0A && $0 != 0x0D }
         }
         let epoch = Rune.fontEpoch()
-        let resolvedDigest: MarkdownDigest128
-        if let digest {
-            resolvedDigest = digest
-        } else {
-            var h = MarkdownPairHasher()
-            h.writeString(code)
-            resolvedDigest = h.finish128()
-        }
-        let key = OverflowKey(digest: resolvedDigest, len: code.utf8.count, font: font, availBits: avail.bitPattern, epoch: epoch)
+        let context = MarkdownOverflowPrefixes.Context(font: font, available: avail.bitPattern, epoch: epoch)
         let st = state
-        if let hit = st.overflowMap[key] { return hit }
+        func makeKey() -> OverflowKey {
+            let resolved: MarkdownDigest128
+            if let digest {
+                resolved = digest
+            } else {
+                var hash = MarkdownPairHasher()
+                hash.writeString(code)
+                resolved = hash.finish128()
+            }
+            return OverflowKey(digest: resolved, len: code.utf8.count, font: font,
+                               availBits: context.available, epoch: epoch)
+        }
+        if digest != nil, let cached = st.overflowMap[makeKey()] { return cached }
+
+        var text = code
+        return text.withUTF8 { bytes in
+            let hit = st.streams.take(bytes, context)
+            var slot = hit ?? MarkdownOverflowPrefixes.Entry(context)
+            let growing = hit != nil && bytes.count > slot.lastLength
+            if slot.overflows {
+                slot.lastLength = bytes.count
+                st.streams.put(slot)
+                if !growing && digest != nil { st.store(true, for: makeKey()) }
+                return true
+            }
+            // A growing fence only updates the prefix ring. Do not fill the
+            // ordinary digest cache with a fresh entry for every appended token.
+            let key = growing ? nil : makeKey()
+            if digest == nil, let key, let value = st.overflowMap[key] {
+                st.streams.put(slot)
+                return value
+            }
+            let scan = scanLines(bytes, from: slot.settled, font: font, avail: avail, epoch: epoch)
+            slot.extend(bytes, through: scan.complete, overflows: scan.closedOverflow)
+            st.streams.put(slot)
+            if let key { st.store(scan.overflows, for: key) }
+            return scan.overflows
+        }
+    }
+
+    private static func scanLines(
+        _ bytes: UnsafeBufferPointer<UInt8>, from start: Int, font: TextStyle, avail: Float, epoch: UInt64
+    ) -> (complete: Int, closedOverflow: Bool, overflows: Bool) {
         let ascii = asciiMetricsCached(font, epoch: epoch)
         let monoFamily = font.family.isMonospace
         let nonAsciiUB = max(ascii?.widest ?? font.size, font.size) * 2.5
-        var overflows = false
-        outer: for raw in code.split(separator: "\n", omittingEmptySubsequences: false) {
-            let trimmed = raw.hasSuffix("\r") ? raw.dropLast() : raw
-            for sub in trimmed.split(separator: "\r", omittingEmptySubsequences: false) {
-                if !sub.isEmpty && lineOverflows(String(sub), font: font, avail: avail, ascii: ascii, monoFamily: monoFamily, nonAsciiUB: nonAsciiUB) {
-                    overflows = true
-                    break outer
+        var offset = start
+        while offset < bytes.count {
+            let end = bytes[offset...].firstIndex(of: 10) ?? bytes.count
+            for part in bytes[offset..<end].split(separator: 13) {
+                let line = String(decoding: part, as: UTF8.self)
+                if lineOverflows(line, font: font, avail: avail, ascii: ascii,
+                                 monoFamily: monoFamily, nonAsciiUB: nonAsciiUB) {
+                    // Never freeze the incomplete line. It can shrink on the next update.
+                    return end == bytes.count ? (offset, false, true) : (end + 1, true, true)
                 }
             }
+            if end == bytes.count { break }
+            offset = end + 1
         }
-        if st.overflowMap.updateValue(overflows, forKey: key) == nil {
-            st.overflowOrder.append(key)
-            while st.overflowOrder.count > State.cap {
-                let old = st.overflowOrder.removeFirst()
-                st.overflowMap.removeValue(forKey: old)
-            }
-        }
-        return overflows
+        return (offset, false, false)
     }
 }
 
@@ -7405,10 +8553,23 @@ public struct MarkdownImageFrameContext: Sendable, Equatable {
     public var alt: String
     public var title: String
 
+    /// The ready picture supplied by the resolver. Swift also supports wrapping
+    /// the missing-picture glyph when a document has no resolver.
+    public var image: CachedImage?
+
     public init(src: String, alt: String, title: String) {
+        self.init(src: src, alt: alt, title: title, image: nil)
+    }
+
+    public init(src: String, alt: String, title: String, image: CachedImage?) {
         self.src = src
         self.alt = alt
         self.title = title
+        self.image = image
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.src == rhs.src && lhs.alt == rhs.alt && lhs.title == rhs.title && lhs.image?.id == rhs.image?.id
     }
 }
 
@@ -7461,15 +8622,23 @@ public enum MarkdownLinkIcons {
     }
 }
 
-/// Rich per-link paint configuration for `Markdown.linkStyle` (`rune::LinkPaint`).
+/// Resting text styles and the hover paint for a Markdown link.
+/// The Markdown label supplies the text. Its strong, italic and code
+/// runs still apply on top of the corresponding link span.
 public struct MarkdownLinkStyle: Sendable, Equatable {
-    public var color: Color?
-    public var underline: Bool
-    public var weight: Float?
-    public var bg: Color?
-    public var hoverColor: Color?
-    public var hoverBg: Color?
+    public var span: TextSpan
+    public var hover: LinkPaint
+    var usesStyleDefaults: Bool
 
+    public init(span: TextSpan, hover: LinkPaint = LinkPaint()) {
+        self.span = span
+        self.span.text = ""
+        self.hover = hover
+        self.usesStyleDefaults = false
+    }
+
+    /// The original Swift fields inherit missing ink and hover ink from
+    /// MarkdownStyle. A complete span and hover paint are used as supplied.
     public init(
         color: Color? = nil,
         underline: Bool = true,
@@ -7478,13 +8647,17 @@ public struct MarkdownLinkStyle: Sendable, Equatable {
         hoverColor: Color? = nil,
         hoverBg: Color? = nil
     ) {
-        self.color = color
-        self.underline = underline
-        self.weight = weight
-        self.bg = bg
-        self.hoverColor = hoverColor
-        self.hoverBg = hoverBg
+        self.span = TextSpan("", color: color, background: bg, weight: weight, underline: underline)
+        self.hover = LinkPaint(color: hoverColor, background: hoverBg)
+        self.usesStyleDefaults = true
     }
+
+    public var color: Color? { get { span.color } set { span.color = newValue } }
+    public var underline: Bool { get { span.underline } set { span.underline = newValue } }
+    public var weight: Float? { get { span.weight } set { span.weight = newValue } }
+    public var bg: Color? { get { span.background } set { span.background = newValue } }
+    public var hoverColor: Color? { get { hover.color } set { hover.color = newValue } }
+    public var hoverBg: Color? { get { hover.background } set { hover.background = newValue } }
 }
 
 /// Fluent, full-parity CommonMark + GFM Markdown component (`rune_kit::markdown::Markdown`).
@@ -7507,14 +8680,37 @@ public struct Markdown: Sendable {
         activeRenderCounter?.increment()
     }
 
+    fileprivate struct LinkKeys: Sendable {
+        var press: UInt64?
+        var secondary: UInt64?
+        var hover: UInt64?
+        var help: UInt64?
+        var favicon: UInt64?
+        var helpSite: UInt64?
+        var faviconSite: UInt64?
+        var keyedHelp: Bool { help != nil && helpSite != nil }
+        var keyedFavicon: Bool { favicon != nil && faviconSite != nil }
+    }
+
     private final class Storage: @unchecked Sendable {
         var source: String
+        var linkKeys = LinkKeys()
         var customStyle: MarkdownStyle?
         var revealDelay: Float = -1.0
+        var inlineTextKey: UInt64?
+        var revealUnit: RevealUnit = .word
+        var revealCaret: MarkdownRevealCaret?
+        var revealLines: Float?
+        var justify = false
         var isStreaming: Bool = false
+        var streamingMotionEnabled = true
         var callerBlockKeys: [(offset: Int, key: String)] = []
         var highlightsList: [(ranges: [Range<Int>], style: MarkdownHighlight)] = []
-        var isAutolinkEnabled: Bool = true
+        var dialect = MarkdownDialect()
+        var inputTransform: MarkdownInputTransform?
+        var textLinksWire: MarkdownTextLinks?
+        var linkPolicy = MarkdownLinkPolicy()
+        var streamKey: StreamSourceKey?
         var isSelectable: Bool = false
         var copySourceMode: Bool = false
         var tentativeDirection: MarkdownDirection?
@@ -7523,7 +8719,6 @@ public struct Markdown: Sendable {
         var wrapCode: Bool = false
         var codeWrapFn: (@Sendable (Int, String) -> Bool)?
         var wrapAnywhere: Bool = false
-        var hardBreaks: Bool = false
         var emojiFn: (@Sendable (String) -> Pixels?)?
         var areTasksReadOnly: Bool = false
         var syntaxHighlighter: SyntaxHighlighter = .builtin
@@ -7535,10 +8730,13 @@ public struct Markdown: Sendable {
         var codeLinkMatchFn: (@Sendable (String) -> (url: String, color: Color)?)?
         var codeLinkColorValue: Color?
         var imageAltVisible: Bool = false
+        var imageResolver: (@Sendable (String) -> CachedImage?)?
         var missingImage: MissingImage = .glyph
         var codeFrameKeyValue: UInt64?
         var codeWrapKeyValue: UInt64?
         var diagramFrameKeyValue: UInt64?
+        var rendererOverrides: MarkdownRenderers?
+        var rootKey: String?
 
         init(_ source: String) {
             self.source = source
@@ -7548,10 +8746,20 @@ public struct Markdown: Sendable {
             let c = Storage(source)
             c.customStyle = customStyle
             c.revealDelay = revealDelay
+            c.inlineTextKey = inlineTextKey
+            c.revealUnit = revealUnit
+            c.revealCaret = revealCaret
+            c.revealLines = revealLines
+            c.justify = justify
             c.isStreaming = isStreaming
+            c.streamingMotionEnabled = streamingMotionEnabled
             c.callerBlockKeys = callerBlockKeys
             c.highlightsList = highlightsList
-            c.isAutolinkEnabled = isAutolinkEnabled
+            c.dialect = dialect
+            c.inputTransform = inputTransform
+            c.textLinksWire = textLinksWire
+            c.linkPolicy = linkPolicy
+            c.streamKey = streamKey
             c.isSelectable = isSelectable
             c.copySourceMode = copySourceMode
             c.tentativeDirection = tentativeDirection
@@ -7560,22 +8768,25 @@ public struct Markdown: Sendable {
             c.wrapCode = wrapCode
             c.codeWrapFn = codeWrapFn
             c.wrapAnywhere = wrapAnywhere
-            c.hardBreaks = hardBreaks
             c.emojiFn = emojiFn
             c.areTasksReadOnly = areTasksReadOnly
             c.syntaxHighlighter = syntaxHighlighter
             c.linkLookFn = linkLookFn
             c.linkPaintFn = linkPaintFn
             c.linkRingFn = linkRingFn
+            c.linkKeys = linkKeys
             c.linkHelpFn = linkHelpFn
             c.linkFaviconFn = linkFaviconFn
             c.codeLinkMatchFn = codeLinkMatchFn
             c.codeLinkColorValue = codeLinkColorValue
             c.imageAltVisible = imageAltVisible
+            c.imageResolver = imageResolver
             c.missingImage = missingImage
             c.codeFrameKeyValue = codeFrameKeyValue
             c.codeWrapKeyValue = codeWrapKeyValue
             c.diagramFrameKeyValue = diagramFrameKeyValue
+            c.rendererOverrides = rendererOverrides
+            c.rootKey = rootKey
             return c
         }
     }
@@ -7590,11 +8801,38 @@ public struct Markdown: Sendable {
 
     public var source: String { get { _s.source } set { ensureUnique(); _s.source = newValue } }
     public var customStyle: MarkdownStyle? { get { _s.customStyle } set { ensureUnique(); _s.customStyle = newValue } }
+    var inlineTextKey: UInt64? { _s.inlineTextKey }
+
+    /// Identify all captured inputs when memoising an inline hook.
+    public func onInlineTextKey<K: Hashable>(_ key: K) -> Self {
+        var copy = self
+        copy.ensureUnique()
+        copy._s.inlineTextKey = Markdown.frameKeyDigest(key)
+        return copy
+    }
+
+    var revealCaret: MarkdownRevealCaret? { _s.revealCaret }
+    var revealLineCount: Float? { _s.revealLines }
+    var revealUnitValue: RevealUnit { _s.revealUnit }
+    var isJustified: Bool { _s.justify }
     public var revealDelay: Float { get { _s.revealDelay } set { ensureUnique(); _s.revealDelay = newValue } }
+    public var streamingMotionEnabled: Bool { get { _s.streamingMotionEnabled } set { ensureUnique(); _s.streamingMotionEnabled = newValue } }
+    var hasStreamingMotion: Bool { isStreaming && streamingMotionEnabled }
     public var isStreaming: Bool { get { _s.isStreaming } set { ensureUnique(); _s.isStreaming = newValue } }
     public var callerBlockKeys: [(offset: Int, key: String)] { get { _s.callerBlockKeys } set { ensureUnique(); _s.callerBlockKeys = newValue } }
     public var highlightsList: [(ranges: [Range<Int>], style: MarkdownHighlight)] { get { _s.highlightsList } set { ensureUnique(); _s.highlightsList = newValue } }
-    public var isAutolinkEnabled: Bool { get { _s.isAutolinkEnabled } set { ensureUnique(); _s.isAutolinkEnabled = newValue } }
+    public var streamKey: StreamSourceKey? { get { _s.streamKey } set { ensureUnique(); _s.streamKey = newValue } }
+    internal var linkPolicy: MarkdownLinkPolicy {
+        get { _s.linkPolicy }
+        set { ensureUnique(); _s.linkPolicy = newValue }
+    }
+    internal var textLinksWire: MarkdownTextLinks? {
+        get { _s.textLinksWire }
+        set { ensureUnique(); _s.textLinksWire = newValue }
+    }
+    public var inputTransform: MarkdownInputTransform? { get { _s.inputTransform } set { ensureUnique(); _s.inputTransform = newValue } }
+    public var dialect: MarkdownDialect { get { _s.dialect } set { ensureUnique(); _s.dialect = newValue } }
+    public var isAutolinkEnabled: Bool { get { dialect.autolink } set { dialect.autolink = newValue } }
     public var isSelectable: Bool { get { _s.isSelectable } set { ensureUnique(); _s.isSelectable = newValue } }
     public var copySourceMode: Bool { get { _s.copySourceMode } set { ensureUnique(); _s.copySourceMode = newValue } }
     public var tentativeDirection: MarkdownDirection? { get { _s.tentativeDirection } set { ensureUnique(); _s.tentativeDirection = newValue } }
@@ -7603,18 +8841,40 @@ public struct Markdown: Sendable {
     public var wrapCode: Bool { get { _s.wrapCode } set { ensureUnique(); _s.wrapCode = newValue } }
     public var codeWrapFn: (@Sendable (Int, String) -> Bool)? { get { _s.codeWrapFn } set { ensureUnique(); _s.codeWrapFn = newValue } }
     public var wrapAnywhere: Bool { get { _s.wrapAnywhere } set { ensureUnique(); _s.wrapAnywhere = newValue } }
-    public var hardBreaks: Bool { get { _s.hardBreaks } set { ensureUnique(); _s.hardBreaks = newValue } }
+    public var hardBreaks: Bool { get { dialect.hardBreaks } set { dialect.hardBreaks = newValue } }
     public var emojiFn: (@Sendable (String) -> Pixels?)? { get { _s.emojiFn } set { ensureUnique(); _s.emojiFn = newValue } }
     public var areTasksReadOnly: Bool { get { _s.areTasksReadOnly } set { ensureUnique(); _s.areTasksReadOnly = newValue } }
     public var syntaxHighlighter: SyntaxHighlighter { get { _s.syntaxHighlighter } set { ensureUnique(); _s.syntaxHighlighter = newValue } }
     public var linkLookFn: (@Sendable (String) -> (color: Color?, underline: Bool, weight: Float?, hoverColor: Color?)?)? { get { _s.linkLookFn } set { ensureUnique(); _s.linkLookFn = newValue } }
     public var linkPaintFn: (@Sendable (String) -> MarkdownLinkStyle?)? { get { _s.linkPaintFn } set { ensureUnique(); _s.linkPaintFn = newValue } }
     public var linkRingFn: (@Sendable (String) -> (Color, Float)?)? { get { _s.linkRingFn } set { ensureUnique(); _s.linkRingFn = newValue } }
-    public var linkHelpFn: (@Sendable (String) -> String?)? { get { _s.linkHelpFn } set { ensureUnique(); _s.linkHelpFn = newValue } }
-    public var linkFaviconFn: (@Sendable (String) -> RGBA8Atlas?)? { get { _s.linkFaviconFn } set { ensureUnique(); _s.linkFaviconFn = newValue } }
+    fileprivate var linkKeys: LinkKeys {
+        get { _s.linkKeys }
+        set { ensureUnique(); _s.linkKeys = newValue }
+    }
+    public var linkHelpFn: (@Sendable (String) -> String?)? {
+        get { _s.linkHelpFn }
+        set {
+            ensureUnique()
+            _s.linkHelpFn = newValue
+            _s.linkKeys.helpSite = nil
+        }
+    }
+    public var linkFaviconFn: (@Sendable (String) -> RGBA8Atlas?)? {
+        get { _s.linkFaviconFn }
+        set {
+            ensureUnique()
+            _s.linkFaviconFn = newValue
+            _s.linkKeys.faviconSite = nil
+        }
+    }
     public var codeLinkMatchFn: (@Sendable (String) -> (url: String, color: Color)?)? { get { _s.codeLinkMatchFn } set { ensureUnique(); _s.codeLinkMatchFn = newValue } }
     internal var codeLinkColorValue: Color? { get { _s.codeLinkColorValue } set { ensureUnique(); _s.codeLinkColorValue = newValue } }
     public var imageAltVisible: Bool { get { _s.imageAltVisible } set { ensureUnique(); _s.imageAltVisible = newValue } }
+    public var imageResolver: (@Sendable (String) -> CachedImage?)? {
+        get { _s.imageResolver }
+        set { ensureUnique(); _s.imageResolver = newValue }
+    }
     /// How an image without a ready picture is drawn (`Markdown::missing_image`, upstream 21eaf61c6).
     public var missingImageMode: MissingImage { get { _s.missingImage } set { ensureUnique(); _s.missingImage = newValue } }
     /// `Markdown::code_frame_key` (upstream d869c611b).
@@ -7622,6 +8882,14 @@ public struct Markdown: Sendable {
     /// `Markdown::code_wrap_key` (upstream d869c611b).
     public var codeWrapKeyValue: UInt64? { get { _s.codeWrapKeyValue } set { ensureUnique(); _s.codeWrapKeyValue = newValue } }
     /// `Markdown::diagram_frame_key` (upstream d869c611b).
+    var rootKey: String? {
+        get { _s.rootKey }
+        set { ensureUnique(); _s.rootKey = newValue }
+    }
+    var rendererOverrides: MarkdownRenderers? {
+        get { _s.rendererOverrides }
+        set { ensureUnique(); _s.rendererOverrides = newValue }
+    }
     public var diagramFrameKeyValue: UInt64? { get { _s.diagramFrameKeyValue } set { ensureUnique(); _s.diagramFrameKeyValue = newValue } }
 
     /// A stable-in-process 64-bit digest of a frame key (upstream `syntax::hash_of`).
@@ -7636,7 +8904,44 @@ public struct Markdown: Sendable {
     }
 
     public func style(_ style: MarkdownStyle) -> Markdown { var c = self; c.customStyle = style; return c }
+    /// Justify completed prose with total-fit breaking. Streaming keeps its open paragraph greedy.
+    public func justify(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureUnique()
+        copy._s.justify = enabled
+        return copy
+    }
+    /// Clip just the last paragraph. A fractional line fades out at the lower edge.
+    public func revealLines(_ count: Float?) -> Self {
+        var copy = self
+        copy.ensureUnique()
+        copy._s.revealLines = count.flatMap { $0.isFinite ? max(0, $0) : nil }
+        return copy
+    }
+    public func revealUnit(_ unit: RevealUnit) -> Self {
+        var copy = self
+        copy.ensureUnique()
+        copy._s.revealUnit = unit
+        return copy
+    }
+    public func revealGraphemes(_ fade: Float) -> Self {
+        reveal(fade).revealUnit(.grapheme)
+    }
+    public func revealCaretInto(_ output: Live<SIMD4<Float>>) -> Self {
+        var copy = self
+        copy.ensureUnique()
+        copy._s.revealCaret = .vector(output)
+        return copy
+    }
+    public func revealCaretInto(_ output: Live<MotionRect>) -> Self {
+        var copy = self
+        copy.ensureUnique()
+        copy._s.revealCaret = .rect(output)
+        return copy
+    }
     public func reveal(_ seconds: Float) -> Markdown { var c = self; c.revealDelay = max(0, seconds); return c }
+    /// Disable implicit reveal and growth animations while retaining open-tail parsing and caching.
+    public func streamingMotion(_ on: Bool) -> Markdown { var c = self; c.streamingMotionEnabled = on; return c }
     public func streaming(_ on: Bool = true) -> Markdown { var c = self; c.isStreaming = on; return c }
     public func blockKeys(_ keys: [(offset: Int, key: String)]) -> Markdown { var c = self; c.callerBlockKeys = keys; return c }
     public func highlights(_ items: [(ranges: [Range<Int>], style: MarkdownHighlight)]) -> Markdown { var c = self; c.highlightsList.append(contentsOf: items); return c }
@@ -7673,15 +8978,42 @@ public struct Markdown: Sendable {
     public func linkStyle(_ fn: @escaping @Sendable (String) -> MarkdownLinkStyle?) -> Markdown {
         var c = self; c.linkPaintFn = fn; c.linkLookFn = nil; return c
     }
+    /// Supplies a resting span and hover paint. The span's text is ignored.
+    public func linkStyle(_ fn: @escaping @Sendable (String) -> (TextSpan, LinkPaint)?) -> Markdown {
+        linkStyle { url -> MarkdownLinkStyle? in
+            fn(url).map { MarkdownLinkStyle(span: $0.0, hover: $0.1) }
+        }
+    }
     public func linkRing(_ fn: @escaping @Sendable (String) -> (Color, Float)?) -> Markdown {
         var c = self; c.linkRingFn = fn; return c
     }
-    public func linkHelp(_ fn: @escaping @Sendable (String) -> String?) -> Markdown {
-        var c = self; c.linkHelpFn = fn; return c
+    public func linkHelp(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (String) -> String?
+    ) -> Markdown {
+        var c = self
+        c.linkHelpFn = fn
+        c._s.linkKeys.helpSite = MarkdownLinkSites.digest(file, line, column)
+        return c
     }
-    public func linkFavicon(_ fn: @escaping @Sendable (String) -> RGBA8Atlas?) -> Markdown {
-        var c = self; c.linkFaviconFn = fn; return c
+    public func linkFavicon(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (String) -> RGBA8Atlas?
+    ) -> Markdown {
+        var c = self
+        c.linkFaviconFn = fn
+        c._s.linkKeys.faviconSite = MarkdownLinkSites.digest(file, line, column)
+        return c
     }
+    /// Resolve image sources with an application-owned image cache. The resolver
+    /// is called during view construction. A pending or failed decode uses the
+    /// selected missing-image mode until the cache wakes the application.
+    public func images(_ resolve: @escaping @Sendable (String) -> CachedImage?) -> Markdown {
+        var copy = self
+        copy.imageResolver = resolve
+        return copy
+    }
+
     public func images(_ showAlt: Bool = true) -> Markdown {
         var c = self; c.imageAltVisible = showAlt; return c
     }
@@ -7713,25 +9045,87 @@ public struct Markdown: Sendable {
         var c = self; c.codeWrapKeyValue = Self.frameKeyDigest(key); return c
     }
 
+    /// Include all values captured by `onLink` to reuse settled blocks containing links.
+    public func onLinkKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.linkKeys.press = Self.frameKeyDigest(key); return c
+    }
+    /// Include all values captured by `onLinkSecondary` to reuse settled blocks containing links.
+    public func onLinkSecondaryKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.linkKeys.secondary = Self.frameKeyDigest(key); return c
+    }
+    /// Include all values captured by `onLinkHover` to reuse settled blocks containing links.
+    public func onLinkHoverKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.linkKeys.hover = Self.frameKeyDigest(key); return c
+    }
+    /// Include all values captured by `linkHelp` to reuse settled blocks containing links.
+    public func linkHelpKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.linkKeys.help = Self.frameKeyDigest(key); return c
+    }
+    /// Include all values captured by `linkFavicon` to reuse settled blocks containing links.
+    public func linkFaviconKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.linkKeys.favicon = Self.frameKeyDigest(key); return c
+    }
+
     // State-bound view elevation helpers
     public func view<State>(for _: State.Type = State.self) -> MarkdownView<State> {
         MarkdownView<State>(config: self)
     }
 
-    public func onLink<State>(_ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void) -> MarkdownView<State> {
-        MarkdownView<State>(config: self).onLink(fn)
+    public func onLink<State>(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void
+    ) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).onLink(file: file, line: line, column: column, fn)
     }
-    public func onLinkSecondary<State>(_ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void) -> MarkdownView<State> {
-        MarkdownView<State>(config: self).onLinkSecondary(fn)
+    /// Bind a noncapturing Swift function without a dependency key.
+    @_disfavoredOverload
+    public func onLink<State>(
+        pure fn: @escaping @convention(thin) @Sendable (inout State, String, inout Tx) -> Void
+    ) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).onLink(pure: fn)
     }
-    public func onLinkSecondary<State>(_ fn: @escaping @Sendable (inout State, String, PointerPress, inout Tx) -> Void) -> MarkdownView<State> {
-        MarkdownView<State>(config: self).onLinkSecondary(fn)
+    public func onLinkSecondary<State>(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void
+    ) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).onLinkSecondary(file: file, line: line, column: column, fn)
     }
-    public func onLinkHover<State>(_ fn: @escaping @Sendable (inout State, String?, [Float]?, inout Tx) -> Void) -> MarkdownView<State> {
-        MarkdownView<State>(config: self).onLinkHover(fn)
+    public func onLinkSecondary<State>(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String, PointerPress, inout Tx) -> Void
+    ) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).onLinkSecondary(file: file, line: line, column: column, fn)
+    }
+    /// Bind a noncapturing Swift function without a dependency key.
+    @_disfavoredOverload
+    public func onLinkSecondary<State>(
+        pure fn: @escaping @convention(thin) @Sendable (inout State, String, PointerPress, inout Tx) -> Void
+    ) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).onLinkSecondary(pure: fn)
+    }
+    public func onLinkHover<State>(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String?, [Float]?, inout Tx) -> Void
+    ) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).onLinkHover(file: file, line: line, column: column, fn)
+    }
+    /// Bind a noncapturing Swift function without a dependency key.
+    @_disfavoredOverload
+    public func onLinkHover<State>(
+        pure fn: @escaping @convention(thin) @Sendable (inout State, String?, [Float]?, inout Tx) -> Void
+    ) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).onLinkHover(pure: fn)
+    }
+    /// Receive the block key, checkbox byte offset and next checked state.
+    public func onTask<State>(_ fn: @escaping @Sendable (inout State, String, Int, Bool) -> Void) -> MarkdownView<State> {
+        view(for: State.self).onTask(fn)
     }
     public func onTask<State>(_ fn: @escaping @Sendable (inout State, String, Int, Bool, inout Tx) -> Void) -> MarkdownView<State> {
-        MarkdownView<State>(config: self).onTask(fn)
+        onTaskTx(fn)
+    }
+    /// Receive the press transaction along with the task change.
+    public func onTaskTx<State>(_ fn: @escaping @Sendable (inout State, String, Int, Bool, inout Tx) -> Void) -> MarkdownView<State> {
+        view(for: State.self).onTaskTx(fn)
     }
     public func diagramFrame<State>(_ fn: @escaping @Sendable (El<State>, MarkdownDiagramFrameContext) -> El<State>) -> MarkdownView<State> {
         MarkdownView<State>(config: self).diagramFrame(fn)
@@ -7763,9 +9157,8 @@ public struct Markdown: Sendable {
 
     // Pure document operations (no State needed)
     public func document() -> MarkdownParsedDoc {
-        isStreaming
-            ? MarkdownDocCache.sharedStream.streamCached(source, autolink: isAutolinkEnabled, hardBreaks: hardBreaks)
-            : MarkdownDocCache.shared.docCached(source, autolink: isAutolinkEnabled, hardBreaks: hardBreaks)
+        let cache = isStreaming ? MarkdownDocCache.sharedStream : MarkdownDocCache.shared
+        return cache.cachedWithMeta(source, dialect: dialect, streaming: isStreaming, transform: inputTransform, streamKey: streamKey).doc
     }
 
     public func blocks() -> [MarkdownDocBlock] {
@@ -7777,12 +9170,12 @@ public struct Markdown: Sendable {
     }
 
     public func find(_ query: String, caseSensitivity: MarkdownCase = .insensitive) -> [Range<Int>] {
-        let doc = MarkdownDocCache.shared.docCached(source, autolink: isAutolinkEnabled, hardBreaks: hardBreaks)
+        let doc = MarkdownDocCache.shared.cachedWithMeta(source, dialect: dialect, streaming: false, transform: inputTransform, streamKey: streamKey).doc
         return MarkdownFind.findBounds(in: source, doc: doc, query: query, caseSensitivity: caseSensitivity)
     }
 
     public func findRanges(_ query: String, caseSensitivity: MarkdownCase = .insensitive) -> [[Range<Int>]] {
-        let doc = MarkdownDocCache.shared.docCached(source, autolink: isAutolinkEnabled, hardBreaks: hardBreaks)
+        let doc = MarkdownDocCache.shared.cachedWithMeta(source, dialect: dialect, streaming: false, transform: inputTransform, streamKey: streamKey).doc
         return MarkdownFind.findAll(in: source, doc: doc, query: query, caseSensitivity: caseSensitivity)
     }
 
@@ -7798,6 +9191,13 @@ public struct Markdown: Sendable {
         blockKeys: [String],
         selection: TextSelection
     ) -> String? {
+        sourceCopy(source: source, blockStarts: blockStarts, blockKeys: blockKeys,
+                   chunked: false, selection: selection)
+    }
+
+    internal static func sourceCopy(
+        source: String, blockStarts: [Int], blockKeys: [String], chunked: Bool, selection: TextSelection
+    ) -> String? {
         var byKey: [String: Int] = [:]
         for (index, key) in blockKeys.enumerated() where !key.isEmpty && byKey[key] == nil {
             byKey[key] = index
@@ -7805,6 +9205,24 @@ public struct Markdown: Sendable {
         func blockMatch(for path: String) -> (index: Int, rest: Substring)? {
             // Caller keys may include slashes. Prefer the earliest matching path
             // component and then the longest key, including Rune's keyed "@" paths.
+            if chunked {
+                var rest = path[...]
+                // Selection paths may include the group owner before the generated components.
+                while !rest.isEmpty {
+                    let (group, afterGroup) = splitFirst(rest)
+                    let (leaf, afterLeaf) = splitFirst(afterGroup)
+                    let (block, afterBlock) = splitFirst(afterLeaf)
+                    if let g = parsePrefixedIndex(group, prefix: "g"),
+                       let c = parsePrefixedIndex(leaf, prefix: "c"),
+                       let i = parsePrefixedIndex(block, prefix: "b"), i < blockStarts.count,
+                       i / MarkdownChunkIndex.groupBlocks == g,
+                       (i % MarkdownChunkIndex.groupBlocks) / MarkdownChunkIndex.leafSize == c {
+                        return (i, afterBlock)
+                    }
+                    rest = afterGroup
+                }
+                return nil
+            }
             var start = path.startIndex
             while start < path.endIndex {
                 var end = path.endIndex
@@ -7838,8 +9256,8 @@ public struct Markdown: Sendable {
         }
         func parsePrefixedIndex(_ seg: Substring, prefix ch: Character) -> Int? {
             let clean = stripAt(seg)
-            guard clean.first == ch else { return nil }
-            return Int(clean.dropFirst())
+            guard clean.first == ch, let i = Int(clean.dropFirst()), i >= 0 else { return nil }
+            return i
         }
         func splitFirst(_ rest: Substring) -> (head: Substring, tail: Substring) {
             guard let slash = rest.firstIndex(of: "/") else { return (rest, "") }
@@ -8216,51 +9634,68 @@ public struct Markdown: Sendable {
     }
 }
 
-private final class MarkdownPadSizeCache: @unchecked Sendable {
-    private final class RestFlag: @unchecked Sendable { var registered = false }
-    private var map: [UInt64: Float] = [:]
+/// Inline code uses a pair of narrow spaces on each side. For wide
+/// padding, expand the spaces' advances without increasing line height.
+private struct MarkdownPadStyles {
+    struct Value {
+        let size: Float?
+        let tracking: Float?
+    }
+    private struct Key: Hashable {
+        let font: TextStyle
+        let pad: Float
+        let epoch: UInt64
+    }
+    private var values: [Key: Value] = [:]
     private static let probe = String(repeating: MarkdownInline.pad, count: 64)
 
-    private static func current() -> MarkdownPadSizeCache {
-        let flag = runeExecutionLocal(forKey: "rune.kit.markdownPadSizeRestRegistered", create: RestFlag.init)
-        if !flag.registered {
-            flag.registered = true
-            RuntimeRestHooks.register {
-                runeExecutionLocal(forKey: "rune.kit.markdownPadSizeCache", create: MarkdownPadSizeCache.init).rest()
-            }
+    static func style(font: TextStyle, pad: Float) -> Value {
+        let reset: Float? = font.tracking == 0 ? nil : 0
+        guard pad.isFinite, pad > 0, font.size.isFinite, font.size > 0 else {
+            return Value(size: 0, tracking: reset)
         }
-        return runeExecutionLocal(forKey: "rune.kit.markdownPadSizeCache", create: MarkdownPadSizeCache.init)
-    }
-
-    func rest() {
-        map.removeAll(keepingCapacity: false)
-    }
-
-    static func padSize(font: TextStyle, pad: Float) -> Float {
-        if !pad.isFinite || pad <= 0 { return 0.001 }
-        var h = Hasher()
-        h.combine(font)
-        h.combine(pad.bitPattern)
-        h.combine(Rune.fontEpoch())
-        let key = UInt64(bitPattern: Int64(h.finalize()))
-        let cache = current()
-        if let hit = cache.map[key] { return hit }
+        let key = Key(font: font, pad: pad, epoch: Rune.fontEpoch())
+        let slot = runtimeSlot(Self.init, rest: { cache, _ in
+            cache.values.removeAll(keepingCapacity: cache.values.capacity <= 32)
+        })
+        if let hit = slot.withValue({ $0.values[key] }) { return hit }
+        var probeStyle = font.tracking(0)
+        probeStyle.spanStyles = []
         func wide(_ size: Float) -> Float {
-            var probeStyle = font
             probeStyle.size = size
-            return max(TextMeasure.measure(probe, style: probeStyle).x / 64.0, 0.1)
+            let width = TextMeasure.measure(probe, style: probeStyle).x / 64
+            return width.isFinite ? max(0, width) : 0
         }
-        let first = font.size * pad / wide(font.size)
-        let solved = max(0.001, first * pad / wide(first))
-        if cache.map.count >= 64 { cache.map.removeAll(keepingCapacity: true) }
-        cache.map[key] = solved
-        return solved
+        let base = wide(font.size)
+        func bodySize() -> Value {
+            let extra = (pad - base) * 0.5
+            return Value(size: nil, tracking: extra == 0 ? reset : extra)
+        }
+        let value: Value
+        if pad >= base {
+            value = bodySize()
+        } else {
+            // Optical sizing can change space width nonlinearly. Measure
+            // again at the first estimate before committing the smaller size.
+            let estimate = min(font.size, font.size * pad / max(0.1, base))
+            let size = min(font.size, estimate * pad / max(0.1, wide(estimate)))
+            value = size >= font.size ? bodySize() : Value(size: size, tracking: reset)
+        }
+        slot.withValue { cache in
+            if cache.values.count >= 64 { cache.values.removeAll(keepingCapacity: true) }
+            cache.values[key] = value
+        }
+        return value
     }
 }
 
 /// Stateful interactive `MarkdownView<State>` holding link, task, and frame callbacks (`rune_kit::markdown::Markdown`).
 public struct MarkdownView<State>: Sendable {
     private final class Handlers: @unchecked Sendable {
+        var inlineTextHandler: InlineTextHandler<State>?
+        var inlineTextID: UInt64 = 0
+        var pureInlineText = false
+        var linkSites = MarkdownLinkSites()
         var onLinkHandler: (@Sendable (inout State, String, inout Tx) -> Void)?
         var onLinkSecondaryHandler: (@Sendable (inout State, String, PointerPress, inout Tx) -> Void)?
         var onLinkHoverHandler: (@Sendable (inout State, String?, [Float]?, inout Tx) -> Void)?
@@ -8274,6 +9709,10 @@ public struct MarkdownView<State>: Sendable {
 
         func copy() -> Handlers {
             let c = Handlers()
+            c.inlineTextHandler = inlineTextHandler
+            c.inlineTextID = inlineTextID
+            c.pureInlineText = pureInlineText
+            c.linkSites = linkSites
             c.onLinkHandler = onLinkHandler
             c.onLinkSecondaryHandler = onLinkSecondaryHandler
             c.onLinkHoverHandler = onLinkHoverHandler
@@ -8297,9 +9736,44 @@ public struct MarkdownView<State>: Sendable {
         }
     }
 
-    public var onLinkHandler: (@Sendable (inout State, String, inout Tx) -> Void)? { get { _h.onLinkHandler } set { ensureUniqueHandlers(); _h.onLinkHandler = newValue } }
-    public var onLinkSecondaryHandler: (@Sendable (inout State, String, PointerPress, inout Tx) -> Void)? { get { _h.onLinkSecondaryHandler } set { ensureUniqueHandlers(); _h.onLinkSecondaryHandler = newValue } }
-    public var onLinkHoverHandler: (@Sendable (inout State, String?, [Float]?, inout Tx) -> Void)? { get { _h.onLinkHoverHandler } set { ensureUniqueHandlers(); _h.onLinkHoverHandler = newValue } }
+    var inlineTextHandler: InlineTextHandler<State>? { get { _h.inlineTextHandler } set { ensureUniqueHandlers(); _h.inlineTextHandler = newValue } }
+    var inlineTextID: UInt64 { get { _h.inlineTextID } set { ensureUniqueHandlers(); _h.inlineTextID = newValue } }
+    var pureInlineText: Bool { get { _h.pureInlineText } set { ensureUniqueHandlers(); _h.pureInlineText = newValue } }
+    fileprivate var linkSites: MarkdownLinkSites { _h.linkSites }
+
+    func canMemoLinks(hasLinks: Bool) -> Bool {
+        guard hasLinks else { return true }
+        let keys = config.linkKeys
+        return (onLinkHandler == nil || linkSites.press.allows(keys.press))
+            && (onLinkSecondaryHandler == nil || linkSites.secondary.allows(keys.secondary))
+            && (onLinkHoverHandler == nil || linkSites.hover.allows(keys.hover))
+    }
+
+    var canMemoInline: Bool { inlineTextHandler == nil || pureInlineText || config.inlineTextKey != nil }
+    public var onLinkHandler: (@Sendable (inout State, String, inout Tx) -> Void)? {
+        get { _h.onLinkHandler }
+        set {
+            ensureUniqueHandlers()
+            _h.onLinkHandler = newValue
+            _h.linkSites.press = .untracked
+        }
+    }
+    public var onLinkSecondaryHandler: (@Sendable (inout State, String, PointerPress, inout Tx) -> Void)? {
+        get { _h.onLinkSecondaryHandler }
+        set {
+            ensureUniqueHandlers()
+            _h.onLinkSecondaryHandler = newValue
+            _h.linkSites.secondary = .untracked
+        }
+    }
+    public var onLinkHoverHandler: (@Sendable (inout State, String?, [Float]?, inout Tx) -> Void)? {
+        get { _h.onLinkHoverHandler }
+        set {
+            ensureUniqueHandlers()
+            _h.onLinkHoverHandler = newValue
+            _h.linkSites.hover = .untracked
+        }
+    }
     public var onTaskHandler: (@Sendable (inout State, String, Int, Bool, inout Tx) -> Void)? { get { _h.onTaskHandler } set { ensureUniqueHandlers(); _h.onTaskHandler = newValue } }
     public var diagramFrameHandler: (@Sendable (El<State>, MarkdownDiagramFrameContext) -> El<State>)? { get { _h.diagramFrameHandler } set { ensureUniqueHandlers(); _h.diagramFrameHandler = newValue } }
     public var codeFrameHandler: (@Sendable (El<State>, MarkdownCodeFrameContext) -> El<State>)? { get { _h.codeFrameHandler } set { ensureUniqueHandlers(); _h.codeFrameHandler = newValue } }
@@ -8320,6 +9794,7 @@ public struct MarkdownView<State>: Sendable {
 
     public func style(_ style: MarkdownStyle) -> Self { var c = self; c.config.customStyle = style; return c }
     public func reveal(_ seconds: Float) -> Self { var c = self; c.config.revealDelay = max(0, seconds); return c }
+    public func streamingMotion(_ on: Bool) -> Self { var c = self; c.config.streamingMotionEnabled = on; return c }
     public func streaming(_ on: Bool = true) -> Self { var c = self; c.config.isStreaming = on; return c }
     public func blockKeys(_ keys: [(offset: Int, key: String)]) -> Self { var c = self; c.config.callerBlockKeys = keys; return c }
     public func highlights(_ items: [(ranges: [Range<Int>], style: MarkdownHighlight)]) -> Self { var c = self; c.config.highlightsList.append(contentsOf: items); return c }
@@ -8352,31 +9827,105 @@ public struct MarkdownView<State>: Sendable {
     public func linkStyle(_ fn: @escaping @Sendable (String) -> MarkdownLinkStyle?) -> Self {
         var c = self; c.config.linkPaintFn = fn; c.config.linkLookFn = nil; return c
     }
+    public func linkStyle(_ fn: @escaping @Sendable (String) -> (TextSpan, LinkPaint)?) -> Self {
+        var c = self; c.config = c.config.linkStyle(fn); return c
+    }
     public func linkRing(_ fn: @escaping @Sendable (String) -> (Color, Float)?) -> Self {
         var c = self; c.config.linkRingFn = fn; return c
     }
-    public func linkHelp(_ fn: @escaping @Sendable (String) -> String?) -> Self {
-        var c = self; c.config.linkHelpFn = fn; return c
-    }
-    public func linkFavicon(_ fn: @escaping @Sendable (String) -> RGBA8Atlas?) -> Self {
-        var c = self; c.config.linkFaviconFn = fn; return c
-    }
-    public func onLink(_ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void) -> Self {
-        var c = self; c.onLinkHandler = fn; return c
-    }
-    public func onLinkSecondary(_ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void) -> Self {
+    public func linkHelp(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (String) -> String?
+    ) -> Self {
         var c = self
-        c.onLinkSecondaryHandler = { state, url, _, tx in fn(&state, url, &tx) }
+        c.config = config.linkHelp(file: file, line: line, column: column, fn)
         return c
     }
-    public func onLinkSecondary(_ fn: @escaping @Sendable (inout State, String, PointerPress, inout Tx) -> Void) -> Self {
-        var c = self; c.onLinkSecondaryHandler = fn; return c
+    public func linkFavicon(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (String) -> RGBA8Atlas?
+    ) -> Self {
+        var c = self
+        c.config = config.linkFavicon(file: file, line: line, column: column, fn)
+        return c
     }
-    public func onLinkHover(_ fn: @escaping @Sendable (inout State, String?, [Float]?, inout Tx) -> Void) -> Self {
-        var c = self; c.onLinkHoverHandler = fn; return c
+    public func onLink(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void
+    ) -> Self {
+        var c = self
+        c.onLinkHandler = fn
+        c._h.linkSites.press = .site(MarkdownLinkSites.digest(file, line, column))
+        return c
+    }
+    /// Bind a noncapturing Swift function without a dependency key.
+    @_disfavoredOverload
+    public func onLink(
+        pure fn: @escaping @convention(thin) @Sendable (inout State, String, inout Tx) -> Void
+    ) -> Self {
+        var c = self
+        c.onLinkHandler = { state, url, tx in fn(&state, url, &tx) }
+        c._h.linkSites.press = .function(MarkdownLinkSites.address(fn))
+        return c
+    }
+    public func onLinkSecondary(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void
+    ) -> Self {
+        var c = self
+        c.onLinkSecondaryHandler = { state, url, _, tx in fn(&state, url, &tx) }
+        c._h.linkSites.secondary = .site(MarkdownLinkSites.digest(file, line, column))
+        return c
+    }
+    public func onLinkSecondary(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String, PointerPress, inout Tx) -> Void
+    ) -> Self {
+        var c = self
+        c.onLinkSecondaryHandler = fn
+        c._h.linkSites.secondary = .site(MarkdownLinkSites.digest(file, line, column))
+        return c
+    }
+    /// Bind a noncapturing Swift function without a dependency key.
+    @_disfavoredOverload
+    public func onLinkSecondary(
+        pure fn: @escaping @convention(thin) @Sendable (inout State, String, PointerPress, inout Tx) -> Void
+    ) -> Self {
+        var c = self
+        c.onLinkSecondaryHandler = { state, url, event, tx in fn(&state, url, event, &tx) }
+        c._h.linkSites.secondary = .function(MarkdownLinkSites.address(fn))
+        return c
+    }
+    public func onLinkHover(
+        file: String = #fileID, line: Int = #line, column: Int = #column,
+        _ fn: @escaping @Sendable (inout State, String?, [Float]?, inout Tx) -> Void
+    ) -> Self {
+        var c = self
+        c.onLinkHoverHandler = fn
+        c._h.linkSites.hover = .site(MarkdownLinkSites.digest(file, line, column))
+        return c
+    }
+    /// Bind a noncapturing Swift function without a dependency key.
+    @_disfavoredOverload
+    public func onLinkHover(
+        pure fn: @escaping @convention(thin) @Sendable (inout State, String?, [Float]?, inout Tx) -> Void
+    ) -> Self {
+        var c = self
+        c.onLinkHoverHandler = { state, url, rect, tx in fn(&state, url, rect, &tx) }
+        c._h.linkSites.hover = .function(MarkdownLinkSites.address(fn))
+        return c
+    }
+    /// Replace the current task handler, including one installed with `onTaskTx`.
+    public func onTask(_ fn: @escaping @Sendable (inout State, String, Int, Bool) -> Void) -> Self {
+        onTaskTx { state, key, offset, checked, _ in fn(&state, key, offset, checked) }
     }
     public func onTask(_ fn: @escaping @Sendable (inout State, String, Int, Bool, inout Tx) -> Void) -> Self {
-        var c = self; c.onTaskHandler = fn; return c
+        onTaskTx(fn)
+    }
+    public func onTaskTx(_ fn: @escaping @Sendable (inout State, String, Int, Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.onTaskHandler = fn
+        return copy
     }
     public func diagramFrame(_ fn: @escaping @Sendable (El<State>, MarkdownDiagramFrameContext) -> El<State>) -> Self {
         var c = self; c.diagramFrameHandler = fn; return c
@@ -8394,9 +9943,36 @@ public struct MarkdownView<State>: Sendable {
         var c = self; c.imageFrameHandler = fn; return c
     }
     /// See `Markdown.missingImage(_:)` (upstream 21eaf61c6).
+    public func images(_ resolve: @escaping @Sendable (String) -> CachedImage?) -> Self {
+        var copy = self
+        copy.config.imageResolver = resolve
+        return copy
+    }
+
     public func missingImage(_ mode: MissingImage) -> Self { var c = self; c.config.missingImageMode = mode; return c }
     /// See `Markdown.diagramFrameKey(_:)` (upstream d869c611b).
     public func diagramFrameKey<K: Hashable>(_ key: K) -> Self { var c = self; c.config = c.config.diagramFrameKey(key); return c }
+    /// Include all values captured by `onLink` to reuse settled blocks containing links.
+    public func onLinkKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.config = c.config.onLinkKey(key); return c
+    }
+    /// Include all values captured by `onLinkSecondary` to reuse settled blocks containing links.
+    public func onLinkSecondaryKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.config = c.config.onLinkSecondaryKey(key); return c
+    }
+    /// Include all values captured by `onLinkHover` to reuse settled blocks containing links.
+    public func onLinkHoverKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.config = c.config.onLinkHoverKey(key); return c
+    }
+    /// Include all values captured by `linkHelp` to reuse settled blocks containing links.
+    public func linkHelpKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.config = c.config.linkHelpKey(key); return c
+    }
+    /// Include all values captured by `linkFavicon` to reuse settled blocks containing links.
+    public func linkFaviconKey<K: Hashable>(_ key: K) -> Self {
+        var c = self; c.config = c.config.linkFaviconKey(key); return c
+    }
+
     /// See `Markdown.codeFrameKey(_:)` (upstream d869c611b).
     public func codeFrameKey<K: Hashable>(_ key: K) -> Self { var c = self; c.config = c.config.codeFrameKey(key); return c }
     /// See `Markdown.codeWrapKey(_:)` (upstream d869c611b).
@@ -8422,16 +9998,27 @@ public struct MarkdownView<State>: Sendable {
     }
 
     public func render(_ style: MarkdownStyle) -> El<State> {
-        guard let digest = cacheDigest(style) else { return renderUncached(style) }
-        return Rune.cached(digest) { self.renderUncached(style) }
+        let root: El<State>
+        let registry = MarkdownRegistry.shared.snapshot()
+        let tail = MarkdownGreedyTail(config)
+        if let digest = cacheDigest(style, registry: registry, tail: tail) {
+            root = Rune.cached(digest) { self.renderUncached(style, registry: registry, tail: tail) }
+        } else {
+            root = renderUncached(style, registry: registry, tail: tail)
+        }
+        // The publication target belongs to this view, not to the cached document.
+        let keyed = config.rootKey.map { root.key($0) } ?? root
+        return config.revealCaret?.attach(to: keyed) ?? keyed
     }
 
     // Release the cache-key temporaries before recursively building the block tree.
-    private func cacheDigest(_ style: MarkdownStyle) -> UInt64? {
-        let canCache = !config.isStreaming
+    private func cacheDigest(_ style: MarkdownStyle, registry: MarkdownRegistrySnapshot, tail: MarkdownGreedyTail) -> (UInt64, UInt64)? {
+        let canCache = !config.isStreaming && canMemoInline
+            && config.textLinksWire == nil && config.streamKey == nil
             && onLinkHandler == nil
             && onLinkSecondaryHandler == nil
             && onLinkHoverHandler == nil
+            && config.linkPolicy.allow == nil && config.linkPolicy.pill == nil
             && config.linkLookFn == nil
             && config.linkPaintFn == nil
             && config.linkHelpFn == nil
@@ -8440,62 +10027,89 @@ public struct MarkdownView<State>: Sendable {
             && onTaskHandler == nil
             && !(config.isSelectable && config.copySourceMode)
             && config.syntaxHighlighter.id == SyntaxHighlighter.builtin.id
+            && config.rendererOverrides == nil
             && diagramFrameHandler == nil
             && codeFrameHandler == nil
             && config.codeWrapFn == nil
             && diffFrameHandler == nil
             && quoteFrameHandler == nil
             && imageFrameHandler == nil
+            && config.imageResolver == nil
             && config.linkFaviconFn == nil
             && config.emojiFn == nil
             && trailingLastLine == nil
             && !config.source.contains("mermaid")
             && !KitMath.mayHaveMath(config.source)
         guard canCache else { return nil }
+        let fenced = registry.generation != 0 &&
+            (config.source.contains("```") || config.source.contains("~~~"))
+        if fenced && !registry.hooks.isEmpty { return nil }
 
-        var h = Hasher()
-        h.combine(KitSourceKey(config.source))
-        h.combine(style)
+        var h = MarkdownPairHasher()
+        if fenced { h.writeUInt64(registry.generation) }
+        h.writeDigest(MarkdownRenderer<State>.computeBaseDigest(view: self, style: style))
+        h.writeString(config.source)
+        h.writeOptionalString(config.rootKey)
+        tail.hashSettle(into: &h)
+        h.writeInt(config.callerBlockKeys.count)
         for item in config.callerBlockKeys {
-            h.combine(item.offset)
-            h.combine(item.key)
+            h.writeInt(item.offset)
+            h.writeString(item.key)
         }
-        for item in config.highlightsList {
-            h.combine(item.ranges)
-            h.combine(item.style)
-        }
-        h.combine(config.isAutolinkEnabled)
-        h.combine(config.revealDelay.bitPattern)
-        h.combine(config.areTasksReadOnly)
-        h.combine(config.isSelectable)
-        h.combine(config.isScrollWide)
-        h.combine(config.linkMenu)
-        h.combine(config.wrapCode)
-        h.combine(config.wrapAnywhere)
-        h.combine(config.hardBreaks)
-        h.combine(config.tentativeDirection)
-        h.combine(config.imageAltVisible)
-        h.combine(config.missingImageMode)
-        return UInt64(bitPattern: Int64(h.finalize()))
+        h.writeBool(config.wrapCode)
+        h.writeDirection(config.tentativeDirection)
+        let digest = h.finish128()
+        return (digest.lo, digest.hi)
     }
 
-    private func renderUncached(_ style: MarkdownStyle) -> El<State> {
+    private func renderUncached(_ style: MarkdownStyle, registry: MarkdownRegistrySnapshot, tail: MarkdownGreedyTail) -> El<State> {
         Markdown.recordUncachedRender()
-        let doc: MarkdownParsedDoc
-        let meta: [MarkdownPreBlock]
-        if config.isAutolinkEnabled {
-            (doc, meta) = config.isStreaming
-                ? MarkdownDocCache.sharedStream.streamCachedWithMeta(config.source, autolink: true, hardBreaks: config.hardBreaks)
-                : MarkdownDocCache.shared.docCachedWithMeta(config.source, autolink: true, hardBreaks: config.hardBreaks)
-        } else {
-            doc = config.isStreaming
-                ? MarkdownTailStream.parseStreaming(config.source, autolink: false, hardBreaks: config.hardBreaks)
-                : MarkdownParser.parseDocument(config.source, autolink: false, hardBreaks: config.hardBreaks)
-            meta = MarkdownMemoMeta.precomputeBlocks(doc.blocks, maps: doc.maps)
-        }
+        let (doc, meta, chunks, keys) = prepareDocument(copySource: config.copySourceMode && config.isSelectable)
+        let renderer = MarkdownRenderer<State>(view: self, style: style, doc: doc, meta: meta, registry: registry, tail: tail)
+        return renderer.renderRoot(keys: keys, chunks: chunks)
+    }
+
+    private func prepareDocument(copySource: Bool) -> (MarkdownParsedDoc, [MarkdownPreBlock], MarkdownChunkIndex, [String]) {
+        let cache = config.isStreaming ? MarkdownDocCache.sharedStream : MarkdownDocCache.shared
+        let (doc, meta, chunks) = cache.cachedWithChunks(
+            config.source, dialect: config.dialect, streaming: config.isStreaming, transform: config.inputTransform,
+            streamKey: config.streamKey, copySource: copySource, textLinks: config.textLinksWire
+        )
         let keys = matchBlockKeys(starts: doc.blockStarts, callerKeys: config.callerBlockKeys)
-        let renderer = MarkdownRenderer<State>(view: self, style: style, doc: doc, meta: meta)
-        return renderer.renderRoot(keys: keys)
+        return (doc, meta, chunks, keys)
+    }
+
+    /// Resolve one top-level GFM table once and build its rows on demand.
+    /// Recreate this snapshot after changing callbacks, style, font or known width.
+    public func tablePlan(_ blockIndex: Int, style: MarkdownStyle) -> TablePlan<State>? {
+        let (doc, meta, _, keys) = prepareDocument(copySource: false)
+        guard doc.blocks.indices.contains(blockIndex), case let .table(table) = doc.blocks[blockIndex] else { return nil }
+        let (head, rows): ([MarkdownSpanMap], [[MarkdownSpanMap]])
+        if doc.maps.indices.contains(blockIndex), case let .table(h, r) = doc.maps[blockIndex] {
+            (head, rows) = (h, r)
+        } else {
+            (head, rows) = ([], [])
+        }
+        let data = MarkdownTableRows(
+            table: table, preBlock: meta.indices.contains(blockIndex) ? meta[blockIndex] : nil,
+            headMaps: head, rowMaps: rows
+        )
+        let key = keys.isEmpty ? "b\(blockIndex)" : Markdown.renderedKeys(count: doc.blocks.count, keys: keys)[blockIndex]
+        let registry = MarkdownRegistry.shared.snapshot()
+        let renderer = MarkdownRenderer(view: self, style: style, doc: doc, meta: meta, registry: registry, tail: .init())
+        let geometry = renderer.tableGeometry(data, topLevel: true)
+        let direction = geometry.dir ?? meta.prefix(blockIndex).reversed().lazy.compactMap(\.dir).first
+            ?? config.tentativeDirection ?? meta.lazy.compactMap(\.dir).first
+        return TablePlan(
+            config: config, style: style, rows: data, key: key, geometry: geometry,
+            direction: direction, blockIndex: blockIndex, starts: doc.blockStarts
+        ) { index in
+            let renderer = MarkdownRenderer(view: self, style: style, doc: doc, meta: meta, registry: registry, tail: .init())
+            renderer.currentTopBlock = blockIndex
+            renderer.currentBlockKey = key
+            if let index { return renderer.bodyRow(data, geometry, index: index) }
+            return renderer.headRow(data, geometry)
+        }
     }
 
     private func matchBlockKeys(starts: [Int], callerKeys: [(offset: Int, key: String)]) -> [String] {
@@ -8556,7 +10170,7 @@ extension Markdown {
         font: TextStyle? = nil,
         baseColor: Color? = nil
     ) -> [TextSpan] {
-        let doc = MarkdownDocCache.shared.docCached(source, autolink: isAutolinkEnabled, hardBreaks: hardBreaks)
+        let doc = MarkdownDocCache.shared.cachedWithMeta(source, dialect: dialect, streaming: false, transform: inputTransform, streamKey: streamKey).doc
         let renderer = MarkdownRenderer<Void>(view: self.view(for: Void.self), style: style, doc: doc, meta: [])
         return renderer.buildTextSpans(inline, font: font ?? style.body, baseColor: baseColor ?? style.text)
     }
@@ -8570,13 +10184,15 @@ private final class MarkdownRenderer<State> {
     let doc: MarkdownParsedDoc
     let meta: [MarkdownPreBlock]
     let baseDigest: MarkdownDigest128
+    let registry: MarkdownRegistrySnapshot
+    let tail: MarkdownGreedyTail
+    var currentTopBlock = 0
     var nextSource = 0
     var nextDiff = 0
     var nextTask = 0
     var currentBlockKey = "b0"
     var trailingLastLine: (gap: Float, child: El<State>)?
     var flow = FlowState()
-    private var localMemoSlots: [MarkdownDigest128: Int] = [:]
 
     enum Lead {
         case bullet
@@ -8601,6 +10217,7 @@ private final class MarkdownRenderer<State> {
 
     struct FlowState {
         var lists = 0
+        var quoted = false
         var inset: Float = 0
         var ink: Color? = nil
         var cols: Int = 0
@@ -8616,7 +10233,8 @@ private final class MarkdownRenderer<State> {
         let inItem: Bool
         let openTail: Bool
         let allowMemo: Bool
-        var idx: Int = 0
+        let end: Int
+        var idx: Int
         var prevMb: Float = 0
         var afterHeading: Bool = false
         var lastDir: MarkdownDirection?
@@ -8633,9 +10251,12 @@ private final class MarkdownRenderer<State> {
             openTail: Bool,
             allowMemo: Bool,
             lastDir: MarkdownDirection?,
-            curCol: El<State>
+            curCol: El<State>,
+            range: Range<Int>? = nil
         ) {
             self.blocks = blocks
+            self.idx = range?.lowerBound ?? 0
+            self.end = range?.upperBound ?? blocks.count
             self.pre = pre
             self.maps = maps
             self.names = names
@@ -8730,7 +10351,13 @@ private final class MarkdownRenderer<State> {
         case list(ListFrame)
     }
 
-    init(view: MarkdownView<State>, style: MarkdownStyle, doc: MarkdownParsedDoc, meta: [MarkdownPreBlock]) {
+    init(
+        view: MarkdownView<State>, style: MarkdownStyle, doc: MarkdownParsedDoc, meta: [MarkdownPreBlock],
+        registry: MarkdownRegistrySnapshot = MarkdownRegistry.shared.snapshot(),
+        tail: MarkdownGreedyTail? = nil
+    ) {
+        self.registry = registry
+        self.tail = tail ?? MarkdownGreedyTail(view.config)
         self.view = view
         self.s = style
         self.doc = doc
@@ -8739,7 +10366,7 @@ private final class MarkdownRenderer<State> {
         self.baseDigest = Self.computeBaseDigest(view: view, style: style)
     }
 
-    private static func computeBaseDigest(view: MarkdownView<State>, style: MarkdownStyle) -> MarkdownDigest128 {
+    fileprivate static func computeBaseDigest(view: MarkdownView<State>, style: MarkdownStyle) -> MarkdownDigest128 {
         var h = MarkdownPairHasher()
         h.writeStyle(style)
         h.writeInt(view.config.highlightsList.count)
@@ -8752,26 +10379,38 @@ private final class MarkdownRenderer<State> {
             h.writeHighlight(item.style)
         }
         h.writeFloat(view.config.revealDelay)
+        h.writeByte(view.config.revealUnitValue.rawValue)
+        h.writeOptionalFloat(view.config.revealLineCount)
+        h.writeBool(view.config.isJustified)
         h.writeBool(view.config.isStreaming)
+        h.writeBool(view.config.streamingMotionEnabled)
         h.writeBool(view.config.areTasksReadOnly)
         h.writeBool(view.config.isSelectable)
         h.writeBool(view.config.isScrollWide)
         h.writeBool(view.config.wrapAnywhere)
-        h.writeBool(view.config.hardBreaks)
+        if let policy = view.config.textLinksWire { h.writeDigest(policy.id) }
+        h.writeBool(view.config.inputTransform != nil)
+        if let transform = view.config.inputTransform { h.writeDigest(transform.id) }
+        h.writeBool(view.config.dialect.autolink)
+        h.writeBool(view.config.dialect.autolinkCode)
+        h.writeBool(view.config.dialect.hardBreaks)
+        h.writeBool(view.config.dialect.htmlAsText)
+        h.writeBool(view.config.dialect.mathAllowSuffix)
         h.writeBool(view.config.linkMenu)
         h.writeBool(view.config.imageAltVisible)
         h.writeByte(view.config.missingImageMode.digestTag)
-        h.writeBool(view.onLinkHandler != nil)
-        h.writeBool(view.onLinkSecondaryHandler != nil)
-        h.writeBool(view.onLinkHoverHandler != nil)
+        if view.inlineTextHandler != nil {
+            h.writeByte(1)
+            h.writeBool(view.pureInlineText)
+            h.writeUInt64(view.inlineTextID)
+            h.writeBool(view.config.inlineTextKey != nil)
+            h.writeUInt64(view.config.inlineTextKey ?? 0)
+        }
         return h.finish128()
     }
 
     private func cachedSubtree(_ digest: MarkdownDigest128, build: () -> El<State>) -> El<State> {
-        let slot = localMemoSlots[digest, default: 0]
-        localMemoSlots[digest] = slot + 1
-        let rawId = "cached:md:\(String(digest.lo, radix: 16))-\(String(digest.hi, radix: 16)):\(slot)"
-        return Rune.memo(rawId, deps: digest, build: build)
+        Rune.cached((digest.lo, digest.hi), build: build)
     }
 
     private func blockDir(_ b: MarkdownDocBlock, pre: MarkdownPreBlock?) -> MarkdownDirection? {
@@ -8779,36 +10418,192 @@ private final class MarkdownRenderer<State> {
         return MarkdownBidi.blockDirection(b)
     }
 
-    func renderRoot(keys: [String]) -> El<State> {
-        let rootDir = meta.first(where: { $0.dir != nil })?.dir
+    func renderRoot(keys: [String], chunks: MarkdownChunkIndex) -> El<State> {
+        if doc.blocks.isEmpty { tail.clear() }
+        let chunked = view.config.isStreaming && keys.isEmpty
+            && doc.blocks.count > MarkdownChunkIndex.leafSize && meta.count == doc.blocks.count
+        let rootDir = chunks.rootDirection(meta)
             ?? (meta.isEmpty ? MarkdownBidi.blocksDirection(doc.blocks) : nil)
             ?? view.config.tentativeDirection
-        var quotePlainCache: MarkdownPlain.QuotePlainCache = [:]
-        let rootFrame = BlocksFrame(
-            blocks: doc.blocks,
-            pre: meta,
-            maps: doc.maps,
-            names: renderedKeys(count: doc.blocks.count, keys: keys),
-            topLevel: true,
-            inItem: false,
-            openTail: view.config.isStreaming,
-            allowMemo: true,
-            lastDir: view.config.tentativeDirection,
-            curCol: col().wFull()
-        )
-        let drawn = runFrames(initial: [.blocks(rootFrame)], quotePlainCache: &quotePlainCache)
-        let root = drawn
-            .markdownDirection(rootDir)
-            .selectionGroup(view.config.isSelectable)
-        guard view.config.isSelectable && view.config.copySourceMode else {
-            return root
+        let names = chunked ? [] : renderedKeys(count: doc.blocks.count, keys: keys)
+        let drawn: El<State>
+        if chunked {
+            drawn = chunkedTopLevel(chunks)
+        } else {
+            var quotePlainCache: MarkdownPlain.QuotePlainCache = [:]
+            let rootFrame = BlocksFrame(
+                blocks: doc.blocks, pre: meta, maps: doc.maps, names: names,
+                topLevel: true, inItem: false,
+                openTail: view.config.isStreaming || view.config.revealLineCount != nil || tail.settled,
+                allowMemo: view.canMemoInline, lastDir: view.config.tentativeDirection,
+                curCol: col().wFull()
+            )
+            drawn = runFrames(initial: [.blocks(rootFrame)], quotePlainCache: &quotePlainCache)
         }
-        let names = renderedKeys(count: doc.blocks.count, keys: keys)
-        let src = view.config.source
+        var root = drawn.markdownDirection(rootDir).selectionGroup(view.config.isSelectable)
+        if view.config.isStreaming && !view.config.streamingMotionEnabled { root = root.instantChanges() }
+        guard view.config.isSelectable && view.config.copySourceMode else { return root }
+        let cache = view.config.isStreaming ? MarkdownDocCache.sharedStream : MarkdownDocCache.shared
+        let src = cache.copySource(view.config.source, key: view.config.streamKey, dialect: view.config.dialect,
+                                   streaming: view.config.isStreaming, transform: view.config.inputTransform)
         let starts = doc.blockStarts
         return root.selectionCopy { selection in
-            Markdown.sourceCopy(source: src, blockStarts: starts, blockKeys: names, selection: selection)
+            Markdown.sourceCopy(source: src.text(), blockStarts: starts, blockKeys: names,
+                                chunked: chunked, selection: selection)
         }
+    }
+
+    /// State passed across adjacent leaves. The first block in a new leaf collapses its margin
+    /// against the previous leaf and inherits the last strong paragraph direction.
+    private struct BlockCursor: Equatable {
+        var previousBottom: Float = 0
+        var afterHeading = false
+        var lastDir: MarkdownDirection?
+    }
+
+    private func settledChunkDigest(
+        _ summary: MarkdownChunkIndex.Summary, group: Bool, range: Range<Int>, cursor: BlockCursor
+    ) -> MarkdownDigest128? {
+        let config = view.config
+        guard config.highlightsList.isEmpty, view.canMemoInline,
+              !summary.openSource, !summary.mathFence, !summary.deepTail,
+              !summary.task || config.areTasksReadOnly || view.onTaskHandler == nil,
+              canUsePrecomputedInline(flags: summary.flags, hasLinks: summary.link),
+              canMemoFlags(summary.flags), canMemoLinks(hasLinks: summary.link),
+              nextSource + summary.sourceCount <= doc.sources.count,
+              nextTask + summary.taskCount <= doc.tasks.count else { return nil }
+        if summary.link {
+            // URL-specific paint must be resolved per block unless the callback is keyed.
+            guard config.linkLookFn == nil, config.linkPaintFn == nil, config.linkRingFn == nil,
+                  config.linkHelpFn == nil || config.linkKeys.keyedHelp,
+                  s.linkIcon == nil || config.linkFaviconFn == nil || config.linkKeys.keyedFavicon,
+                  config.linkPolicy.pill == nil || config.linkPolicy.key != nil else { return nil }
+        }
+        var hash = MarkdownPairHasher()
+        hash.writeByte(group ? 8 : 7)
+        hash.writeDigest(baseDigest)
+        hash.writeInt(range.lowerBound)
+        hash.writeInt(range.upperBound)
+        hash.writeFloat(cursor.previousBottom)
+        hash.writeBool(cursor.afterHeading)
+        hash.writeDirection(cursor.lastDir)
+        hash.writeDigest(summary.content)
+        if summary.link { hashLinkKeys(into: &hash) }
+        if summary.flags & MarkdownPreFlags.hasCode != 0 {
+            if registry.generation != 0 {
+                for source in doc.sources[nextSource..<(nextSource + summary.sourceCount)] {
+                    guard !registry.hooks.hasCodeHook(source.language) else { return nil }
+                    hash.writeUInt64(registry.generation(for: source.language))
+                }
+            }
+            hash.writeBool(config.wrapCode)
+            hashCodeFrameKeys(into: &hash)
+        }
+        if summary.flags & MarkdownPreFlags.hasMermaid != 0 {
+            hashDiagramKeys(into: &hash)
+        }
+        if summary.sourceCount > 0 {
+            hash.writeInt(nextSource)
+            hash.writeDigest(summary.sources)
+        }
+        if summary.taskCount > 0 {
+            hash.writeInt(nextTask)
+            hash.writeDigest(summary.tasks)
+        }
+        return hash.finish128()
+    }
+
+    private func topRange(
+        _ range: Range<Int>, allowMemo: Bool, cursor: inout BlockCursor,
+        quotePlainCache: inout MarkdownPlain.QuotePlainCache
+    ) -> El<State> {
+        let frame = BlocksFrame(
+            blocks: doc.blocks, pre: meta, maps: doc.maps, names: [],
+            topLevel: true, inItem: false, openTail: range.upperBound == doc.blocks.count,
+            allowMemo: allowMemo && view.canMemoInline, lastDir: cursor.lastDir,
+            curCol: col().wFull(), range: range
+        )
+        frame.prevMb = cursor.previousBottom
+        frame.afterHeading = cursor.afterHeading
+        let node = runFrames(initial: [.blocks(frame)], quotePlainCache: &quotePlainCache)
+        cursor = BlockCursor(previousBottom: frame.prevMb, afterHeading: frame.afterHeading, lastDir: frame.lastDir)
+        return node
+    }
+
+    /// A cache hit must advance all three document cursors exactly as a fresh subtree would.
+    private func settledChunk(
+        _ summary: MarkdownChunkIndex.Summary, range: Range<Int>, group: Bool,
+        key: String, cursor: inout BlockCursor
+    ) -> El<State>? {
+        guard let digest = settledChunkDigest(summary, group: group, range: range, cursor: cursor) else { return nil }
+        let source = nextSource, diff = nextDiff, task = nextTask
+        let first = cursor
+        let last = range.upperBound - 1
+        let exit = BlockCursor(
+            previousBottom: collapsedBottom(doc.blocks[last], index: last, inItem: false),
+            afterHeading: summary.endsHeading, lastDir: summary.lastDir ?? first.lastDir
+        )
+        Markdown.noteMemoLookup()
+        let result = cachedSubtree(digest) {
+            Markdown.noteBlockBuild(range.count)
+            var sub = first
+            var cache: MarkdownPlain.QuotePlainCache = [:]
+            var drawn: El<State>
+            if group {
+                drawn = col().wFull()
+                for c in 0..<MarkdownChunkIndex.groupSize {
+                    let i = range.lowerBound + c * MarkdownChunkIndex.leafSize
+                    let leaf = self.topRange(i..<(i + MarkdownChunkIndex.leafSize), allowMemo: false,
+                                             cursor: &sub, quotePlainCache: &cache)
+                    drawn.children.append(leaf.key("c\(c)"))
+                }
+            } else {
+                drawn = self.topRange(range, allowMemo: false, cursor: &sub, quotePlainCache: &cache)
+            }
+            assert(self.nextSource == source + summary.sourceCount)
+            assert(self.nextDiff == diff + summary.diffCount)
+            assert(self.nextTask == task + summary.taskCount)
+            assert(sub == exit)
+            return drawn.key(key)
+        }
+        nextSource = source + summary.sourceCount
+        nextDiff = diff + summary.diffCount
+        nextTask = task + summary.taskCount
+        cursor = exit
+        return result
+    }
+
+    private func chunkedTopLevel(_ chunks: MarkdownChunkIndex) -> El<State> {
+        let count = doc.blocks.count
+        let groupWidth = MarkdownChunkIndex.groupBlocks, leafWidth = MarkdownChunkIndex.leafSize
+        var cursor = BlockCursor(lastDir: view.config.tentativeDirection)
+        var root: El<State> = col().wFull()
+        var cache: MarkdownPlain.QuotePlainCache = [:]
+        for start in stride(from: 0, to: count, by: groupWidth) {
+            let g = start / groupWidth, end = min(count, start + groupWidth)
+            let groupKey = "g\(g)"
+            if end < count, g < chunks.groups.count,
+               let hit = settledChunk(chunks.groups[g], range: start..<end, group: true,
+                                      key: groupKey, cursor: &cursor) {
+                root.children.append(hit)
+                continue
+            }
+            var group: El<State> = col().key(groupKey).wFull()
+            for i in stride(from: start, to: end, by: leafWidth) {
+                let c = i / leafWidth, range = i..<min(end, i + leafWidth)
+                let leafKey = "c\(c % MarkdownChunkIndex.groupSize)"
+                if range.upperBound < count, c < chunks.leaves.count,
+                   let hit = settledChunk(chunks.leaves[c], range: range, group: false,
+                                          key: leafKey, cursor: &cursor) {
+                    group.children.append(hit)
+                } else {
+                    let leaf = topRange(range, allowMemo: true, cursor: &cursor, quotePlainCache: &cache)
+                    group.children.append(leaf.key(leafKey))
+                }
+            }
+            root.children.append(group)
+        }
+        return root
     }
 
     private func applySelect(_ node: El<State>) -> El<State> {
@@ -8904,6 +10699,7 @@ private final class MarkdownRenderer<State> {
 
     private func hashFlow(_ f: FlowState, into h: inout MarkdownPairHasher) {
         h.writeInt(f.lists)
+        h.writeBool(f.quoted)
         h.writeOptionalColor(f.ink)
         h.writeFloat(f.inset)
         h.writeInt(f.cols)
@@ -8926,7 +10722,26 @@ private final class MarkdownRenderer<State> {
     }
 
     private func canMemoLinks(hasLinks: Bool) -> Bool {
-        !hasLinks || (view.onLinkHandler == nil && view.onLinkSecondaryHandler == nil && view.onLinkHoverHandler == nil)
+        view.canMemoLinks(hasLinks: hasLinks)
+    }
+
+    // A dependency key describes captures. The callback's declaration
+    // also matters when switching implementations at an unchanged key.
+    private func hashLinkKeys(into h: inout MarkdownPairHasher) {
+        let keys = view.config.linkKeys
+        let sites = view.linkSites
+        if view.onLinkHandler != nil { sites.press.write(to: &h, key: keys.press) } else { h.writeByte(0) }
+        if view.onLinkSecondaryHandler != nil {
+            sites.secondary.write(to: &h, key: keys.secondary)
+        } else { h.writeByte(0) }
+        if view.onLinkHoverHandler != nil { sites.hover.write(to: &h, key: keys.hover) } else { h.writeByte(0) }
+        if view.config.linkHelpFn != nil, let site = keys.helpSite, let key = keys.help {
+            MarkdownLinkSites.Identity.site(site).write(to: &h, key: key)
+        } else { h.writeByte(0) }
+        if view.config.linkFaviconFn != nil, let site = keys.faviconSite, let key = keys.favicon {
+            MarkdownLinkSites.Identity.site(site).write(to: &h, key: key)
+        } else { h.writeByte(0) }
+        view.config.linkPolicy.hashPillKey(into: &h)
     }
 
     private func canMemoFlags(_ flags: UInt8) -> Bool {
@@ -8934,14 +10749,20 @@ private final class MarkdownRenderer<State> {
             return false
         }
         if (flags & MarkdownPreFlags.hasCode) != 0 && (!view.config.syntaxHighlighter.isBuiltin
+            || view.config.rendererOverrides?.hasCodeOrMath == true
             || (view.codeFrameHandler != nil && view.config.codeFrameKeyValue == nil)
             || (view.config.codeWrapFn != nil && view.config.codeWrapKeyValue == nil)) {
             return false
         }
-        if (flags & MarkdownPreFlags.hasMermaid) != 0 && ((view.diagramFrameHandler != nil && view.config.diagramFrameKeyValue == nil) || !view.config.syntaxHighlighter.isBuiltin) {
+        if (flags & MarkdownPreFlags.hasMermaid) != 0 && (
+            (view.diagramFrameHandler != nil && view.config.diagramFrameKeyValue == nil)
+            || !view.config.syntaxHighlighter.isBuiltin
+            || view.config.rendererOverrides?.hasDiagram == true
+            || registry.hooks.hasDiagram
+        ) {
             return false
         }
-        if (flags & MarkdownPreFlags.hasImage) != 0 && view.imageFrameHandler != nil {
+        if (flags & MarkdownPreFlags.hasImage) != 0 && (view.imageFrameHandler != nil || view.config.imageResolver != nil) {
             return false
         }
         if (flags & MarkdownPreFlags.hasQuote) != 0 && view.quoteFrameHandler != nil {
@@ -8954,6 +10775,13 @@ private final class MarkdownRenderer<State> {
             return false
         }
         return true
+    }
+
+    private func hashDiagramKeys(into h: inout MarkdownPairHasher) {
+        hashOptionalKey(view.config.diagramFrameKeyValue, into: &h)
+        h.writeUInt64(registry.diagramGeneration)
+        let ready = KitMermaid.webReadyGeneration()
+        if ready != 0 { h.writeUInt64(ready) }
     }
 
     private func hashOptionalKey(_ key: UInt64?, into h: inout MarkdownPairHasher) {
@@ -8977,11 +10805,12 @@ private final class MarkdownRenderer<State> {
         hashOptionalKey(view.config.codeWrapKeyValue, into: &h)
     }
 
-    private func hashLinkURL(_ url: String, into h: inout MarkdownPairHasher) {
-        if view.config.linkPaintFn != nil || view.config.linkLookFn != nil {
+    private func hashLinkURL(_ url: String, allowIcon: Bool = true, into h: inout MarkdownPairHasher) {
+        let isPill = view.config.linkPolicy.hashPill(url, measuring: false, into: &h)
+        if !isPill && (view.config.linkPaintFn != nil || view.config.linkLookFn != nil) {
             h.writeLinkStyle(resolvedLinkStyle(url))
         }
-        if let ringFn = view.config.linkRingFn {
+        if !isPill, let ringFn = view.config.linkRingFn {
             if let ring = ringFn(url) {
                 h.writeByte(1)
                 h.writeColor(ring.0)
@@ -8990,10 +10819,10 @@ private final class MarkdownRenderer<State> {
                 h.writeByte(0)
             }
         }
-        if let helpFn = view.config.linkHelpFn {
+        if !view.config.linkKeys.keyedHelp, let helpFn = view.config.linkHelpFn {
             h.writeOptionalString(helpFn(url))
         }
-        if s.linkIcon != nil,
+        if allowIcon, !isPill, s.linkIcon != nil, !view.config.linkKeys.keyedFavicon,
            let host = MarkdownLinkIcons.linkHost(url),
            host != "github.com",
            let favFn = view.config.linkFaviconFn {
@@ -9001,14 +10830,23 @@ private final class MarkdownRenderer<State> {
         }
     }
 
+    private func canUsePrecomputedInline(flags: UInt8, hasLinks: Bool) -> Bool {
+        view.config.emojiFn == nil
+            && (view.config.codeLinkMatchFn == nil || (flags & MarkdownPreFlags.hasInlineCode) == 0)
+            && (view.config.linkPolicy.allow == nil || !hasLinks)
+            && (s.linkIcon == nil || view.config.linkFaviconFn == nil || view.config.linkKeys.keyedFavicon
+                || (flags & MarkdownPreFlags.hasInlineCode) == 0 || !hasLinks)
+    }
+
     private func hashInlineDirect(_ inl: MarkdownInline, into h: inout MarkdownPairHasher) -> Bool {
         if inl.spans.contains(where: { $0.style == .math }) { return false }
-        let resolved = withCodeLinks(inl)
+        let (resolved, codeLinks) = resolveLinks(inl)
         guard canMemoLinks(hasLinks: !resolved.links.isEmpty) else { return false }
         h.writeByte(1)
         h.writeInline(resolved)
+        if !resolved.links.isEmpty { hashLinkKeys(into: &h) }
         hashEmoji(inl, into: &h)
-        let codeRanges = codeLinkRanges(in: resolved)
+        let codeRanges = codeLinks.matched
         let sortedLinks = Self.isLinksSorted(resolved.links)
             ? resolved.links
             : resolved.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
@@ -9019,7 +10857,7 @@ private final class MarkdownRenderer<State> {
             } else {
                 h.writeByte(0)
             }
-            hashLinkURL(lk.url, into: &h)
+            hashLinkURL(lk.url, allowIcon: !codeLinks.contains(lk), into: &h)
         }
         return true
     }
@@ -9062,7 +10900,7 @@ private final class MarkdownRenderer<State> {
                     h.writeString(src)
                 case let (.mermaid(src), _):
                     guard canMemoFlags(MarkdownPreFlags.hasMermaid) else { return false }
-                    hashOptionalKey(view.config.diagramFrameKeyValue, into: &h)
+                    hashDiagramKeys(into: &h)
                     h.writeByte(5)
                     h.writeString(src)
                 case (.rule, _):
@@ -9115,8 +10953,14 @@ private final class MarkdownRenderer<State> {
 
     private func hashSources(_ srcs: ArraySlice<MarkdownCodeSource>, into h: inout MarkdownPairHasher) {
         h.writeInt(srcs.count)
+        // A frame or wrap callback can depend on the fence ordinal. A preceding
+        // sibling may become a fence while this block (or list item) stays identical.
+        if !srcs.isEmpty, view.codeFrameHandler != nil || view.config.codeWrapFn != nil || view.diagramFrameHandler != nil {
+            h.writeInt(srcs.startIndex)
+        }
         for src in srcs {
             h.writeOptionalString(src.language)
+            h.writeUInt64(registry.generation(for: src.language))
             h.writeInt(src.length)
             h.writeInt(src.colouredBytes)
             h.writeBool(src.open)
@@ -9151,7 +10995,7 @@ private final class MarkdownRenderer<State> {
               taskRange.at >= 0, taskRange.at + taskRange.count <= doc.tasks.count else { return nil }
         let srcs = doc.sources[srcRange.at..<(srcRange.at + srcRange.count)]
         if srcs.contains(where: \.open) { return nil }
-        if srcs.contains(where: { KitMath.isMathFence($0.language) }) { return nil }
+        if srcs.contains(where: { KitMath.isMathFence($0.language) || registry.hooks.hasCodeHook($0.language) }) { return nil }
         let tasks = doc.tasks[taskRange.at..<(taskRange.at + taskRange.count)]
         if view.onTaskHandler != nil && !view.config.areTasksReadOnly && tasks.contains(where: { $0 != nil }) {
             return nil
@@ -9163,7 +11007,7 @@ private final class MarkdownRenderer<State> {
         h.writeFloat(top)
         h.writeDirection(dir)
         h.writeBool(capProse)
-        if let p = pre, view.config.emojiFn == nil && (view.config.codeLinkMatchFn == nil || (p.flags & MarkdownPreFlags.hasInlineCode) == 0) {
+        if let p = pre, canUsePrecomputedInline(flags: p.flags, hasLinks: !p.links.isEmpty) {
             guard canMemoFlags(p.flags), canMemoLinks(hasLinks: !p.links.isEmpty) else { return nil }
             h.writeDigest(p.digest)
             if (p.flags & MarkdownPreFlags.hasCode) != 0 {
@@ -9171,8 +11015,9 @@ private final class MarkdownRenderer<State> {
                 hashCodeFrameKeys(into: &h)
             }
             if (p.flags & MarkdownPreFlags.hasMermaid) != 0 {
-                hashOptionalKey(view.config.diagramFrameKeyValue, into: &h)
+                hashDiagramKeys(into: &h)
             }
+            if !p.links.isEmpty { hashLinkKeys(into: &h) }
             for url in p.links { hashLinkURL(url, into: &h) }
         } else {
             guard hashBlockDirect(b, map: map, into: &h) else { return nil }
@@ -9197,7 +11042,7 @@ private final class MarkdownRenderer<State> {
               taskRange.at >= 0, taskRange.at + taskRange.count <= doc.tasks.count else { return nil }
         let srcs = doc.sources[srcRange.at..<(srcRange.at + srcRange.count)]
         if srcs.contains(where: \.open) { return nil }
-        if srcs.contains(where: { KitMath.isMathFence($0.language) }) { return nil }
+        if srcs.contains(where: { KitMath.isMathFence($0.language) || registry.hooks.hasCodeHook($0.language) }) { return nil }
         let tasks = doc.tasks[taskRange.at..<(taskRange.at + taskRange.count)]
         if view.onTaskHandler != nil && !view.config.areTasksReadOnly && tasks.contains(where: { $0 != nil }) {
             return nil
@@ -9205,7 +11050,7 @@ private final class MarkdownRenderer<State> {
         var h = MarkdownPairHasher()
         h.writeByte(2)
         h.writeDigest(baseDigest)
-        if let p = pre, view.config.emojiFn == nil && (view.config.codeLinkMatchFn == nil || (p.flags & MarkdownPreFlags.hasInlineCode) == 0) {
+        if let p = pre, canUsePrecomputedInline(flags: p.flags, hasLinks: !p.links.isEmpty) {
             guard canMemoFlags(p.flags), canMemoLinks(hasLinks: !p.links.isEmpty) else { return nil }
             h.writeDigest(p.digest)
             if (p.flags & MarkdownPreFlags.hasCode) != 0 {
@@ -9213,8 +11058,9 @@ private final class MarkdownRenderer<State> {
                 hashCodeFrameKeys(into: &h)
             }
             if (p.flags & MarkdownPreFlags.hasMermaid) != 0 {
-                hashOptionalKey(view.config.diagramFrameKeyValue, into: &h)
+                hashDiagramKeys(into: &h)
             }
+            if !p.links.isEmpty { hashLinkKeys(into: &h) }
             for url in p.links { hashLinkURL(url, into: &h) }
         } else {
             h.writeInt(item.count)
@@ -9298,8 +11144,10 @@ private final class MarkdownRenderer<State> {
         liveCols: Bool = false
     ) -> MarkdownDigest128? {
         var h = MarkdownPairHasher()
+        guard view.canMemoInline else { return nil }
         h.writeByte(4)
         h.writeDigest(baseDigest)
+        if view.inlineTextHandler != nil { hashFlow(flow, into: &h) }
         h.writeByte(cellRoleTag)
         h.writeString(key)
         h.writeByte(extraTag)
@@ -9312,9 +11160,10 @@ private final class MarkdownRenderer<State> {
         h.writeInt(pad.count)
         for p in pad { h.writeFloat(p) }
         h.writeDirection(tableDir)
-        if let p = pre, view.config.emojiFn == nil && (view.config.codeLinkMatchFn == nil || (p.flags & MarkdownPreFlags.hasInlineCode) == 0) {
+        if let p = pre, canUsePrecomputedInline(flags: p.flags, hasLinks: !p.links.isEmpty) {
             guard canMemoFlags(p.flags), canMemoLinks(hasLinks: !p.links.isEmpty) else { return nil }
             h.writeDigest(p.digest)
+            if !p.links.isEmpty { hashLinkKeys(into: &h) }
             for url in p.links { hashLinkURL(url, into: &h) }
         } else {
             h.writeInt(cells.count)
@@ -9342,42 +11191,80 @@ private final class MarkdownRenderer<State> {
         return h.finish128()
     }
 
+    private func hashTableWidthStyle(into h: inout MarkdownPairHasher, epoch: UInt64) {
+        h.writeFloat(s.inlineCodeScale)
+        h.writeFloat(s.inlineCodeWeight)
+        h.writeFloat(s.inlineCodePad)
+        h.writeTextStyle(s.codeBlock)
+        h.writeBool(s.shortcutKeycaps)
+        if s.shortcutKeycaps { h.writeTextStyle(s.body) }
+        h.writeFloat(s.strongWeight)
+        h.writeUInt64(epoch)
+    }
+
+    /// The block digest already covers every cell. Use it only when sizing
+    /// cannot depend on the current result of a per-URL callback.
+    private func tableWidthDigest(
+        _ block: MarkdownPreBlock, head: TextStyle, body: TextStyle, epoch: UInt64,
+        key: MarkdownPairHasher
+    ) -> MarkdownDigest128? {
+        let links = !block.links.isEmpty
+        guard canUsePrecomputedInline(flags: block.flags, hasLinks: links) else { return nil }
+        let policy = view.config.linkPolicy
+        if links && (view.config.linkLookFn != nil || view.config.linkPaintFn != nil ||
+                     (policy.pill != nil && policy.key == nil)) { return nil }
+        var h = key
+        h.writeByte(1)
+        h.writeDigest(block.digest)
+        h.writeTextStyle(head)
+        h.writeTextStyle(body)
+        hashTableWidthStyle(into: &h, epoch: epoch)
+        policy.hashPillKey(into: &h)
+        if view.inlineTextHandler != nil {
+            h.writeDigest(baseDigest)
+            h.writeColor(s.tableHeadText)
+            h.writeColor(s.text)
+            hashFlow(flow, into: &h)
+        }
+        return h.finish128()
+    }
+
     private func tableRowWidthKey(
         cells: [MarkdownInline],
         pre: MarkdownPreRow?,
         colCount n: Int,
         font: TextStyle,
-        epoch: UInt64
+        epoch: UInt64,
+        header: Bool = false
     ) -> MarkdownDigest128 {
         var h = MarkdownPairHasher()
+        if view.inlineTextHandler != nil {
+            h.writeDigest(baseDigest)
+            hashFlow(flow, into: &h)
+            h.writeBool(header)
+        }
         h.writeInt(n)
         h.writeTextStyle(font)
-        h.writeFloat(s.inlineCodeScale)
-        h.writeFloat(s.inlineCodeWeight)
-        h.writeFloat(s.inlineCodePad)
-        h.writeFloat(s.strongWeight)
-        h.writeUInt64(epoch)
+        hashTableWidthStyle(into: &h, epoch: epoch)
         h.writeInt(min(cells.count, n))
-        if let p = pre, cells.count <= n, view.config.emojiFn == nil,
-           view.config.codeLinkMatchFn == nil || (p.flags & MarkdownPreFlags.hasInlineCode) == 0 {
-            h.writeDigest(p.digest)
-            if view.config.linkPaintFn != nil || view.config.linkLookFn != nil {
-                for url in p.links {
-                    let st = resolvedLinkStyle(url)
-                    h.writeOptionalFloat(st?.weight)
+        func hashWidths(_ urls: some Sequence<String>) {
+            view.config.linkPolicy.hashPillKey(into: &h)
+            for url in urls {
+                if view.config.linkPolicy.hashPill(url, measuring: true, into: &h) { continue }
+                if view.config.linkPaintFn != nil || view.config.linkLookFn != nil {
+                    h.writeLinkMetrics(resolvedLinkStyle(url))
                 }
             }
+        }
+        if let p = pre, cells.count <= n, canUsePrecomputedInline(flags: p.flags, hasLinks: !p.links.isEmpty) {
+            h.writeDigest(p.digest)
+            if !p.links.isEmpty { hashWidths(p.links) }
         } else {
             for j in 0..<min(cells.count, n) {
-                let resolved = withCodeLinks(cells[j])
+                let (resolved, _) = resolveLinks(cells[j])
                 h.writeInline(resolved)
                 hashEmoji(cells[j], into: &h)
-                if view.config.linkPaintFn != nil || view.config.linkLookFn != nil {
-                    for lk in resolved.links {
-                        let st = resolvedLinkStyle(lk.url)
-                        h.writeOptionalFloat(st?.weight)
-                    }
-                }
+                if !resolved.links.isEmpty { hashWidths(resolved.links.lazy.map(\.url)) }
             }
         }
         return h.finish128()
@@ -9395,6 +11282,17 @@ private final class MarkdownRenderer<State> {
     private func capProseWidth(_ node: El<State>, width: Float?, center: Bool) -> El<State> {
         guard let w = width else { return node }
         return center ? node.maxW(w).selfCenter() : node.maxW(w)
+    }
+
+    /// A keyed frame owns its key. Give the enclosing block its own node only
+    /// in this case, keeping unkeyed blocks at their original depth.
+    private func finishBlockEl(
+        _ child: El<State>, direction: MarkdownDirection?, cap: Bool, key: String, top: Float
+    ) -> El<State> {
+        var block: El<State> = child.keyRef() == nil ? child : col().wFull().child(child)
+        block.setMarkdownDirection(direction)
+        block = capProseWidth(block, width: cap ? s.proseWidth : nil, center: s.proseCenter).key(key)
+        return top > 0 ? block.mt(top) : block
     }
 
     private func listContainer(start: UInt64?) -> El<State> {
@@ -9416,7 +11314,7 @@ private final class MarkdownRenderer<State> {
             let saved = flow
             let firstTask = nextTask
             flow = FlowState(
-                lists: saved.lists,
+                lists: saved.lists, quoted: true,
                 inset: saved.inset + s.quote.width + s.quote.pad,
                 ink: s.quote.text ?? saved.ink,
                 cols: saved.cols,
@@ -9447,7 +11345,7 @@ private final class MarkdownRenderer<State> {
         case let .list(start, items):
             let itemMaps = map.listMaps ?? []
             let saved = flow
-            let indent = listIndent(start: start, listsDepth: saved.lists)
+            let (indent, space) = s.listColumn(start: start, count: items.count, nested: saved.lists > 0)
             let lFrame = ListFrame(
                 start: start,
                 items: items,
@@ -9455,7 +11353,7 @@ private final class MarkdownRenderer<State> {
                 itemMaps: itemMaps,
                 savedFlow: saved,
                 indent: indent,
-                space: nil,
+                space: space,
                 openTail: false,
                 allowMemo: false,
                 listDir: blockDir(b, pre: pre),
@@ -9465,13 +11363,6 @@ private final class MarkdownRenderer<State> {
         default:
             return leafBlock(b, pre: pre, map: map, topLevel: topLevel)
         }
-    }
-
-    private func listIndent(start: UInt64?, listsDepth: Int) -> Float {
-        if let nested = s.listNested, listsDepth > 0 {
-            return start != nil ? nested[1] : nested[0]
-        }
-        return s.listIndent
     }
 
     @inline(never)
@@ -9513,19 +11404,22 @@ private final class MarkdownRenderer<State> {
         taskN: Int,
         digest: MarkdownDigest128
     ) -> El<State> {
+        let diffAt = nextDiff
+        let diffN = pb.map { Int($0.diffN) } ?? MarkdownMemoMeta.sourceCount(b, diffs: true)
+        Markdown.noteMemoLookup()
         let cachedEl = cachedSubtree(digest) {
             Markdown.noteBlockBuild()
+            self.nextDiff = diffAt
             self.nextSource = srcAt
             self.nextTask = taskAt
             var subQpc: MarkdownPlain.QuotePlainCache = [:]
-            var childEl = self.unmemoisedBlock(b, pre: pb, map: map, quotePlainCache: &subQpc, topLevel: topLevel)
+            let childEl = self.unmemoisedBlock(b, pre: pb, map: map, quotePlainCache: &subQpc, topLevel: topLevel)
+            assert(self.nextDiff == diffAt + diffN)
             assert(self.nextSource == srcAt + srcN)
             assert(self.nextTask == taskAt + taskN)
-            if prose { childEl.setMarkdownDirection(dir) }
-            childEl = self.capProseWidth(childEl, width: capProse ? self.s.proseWidth : nil, center: self.s.proseCenter)
-            childEl = childEl.key(key)
-            return top > 0 ? childEl.mt(top) : childEl
+            return self.finishBlockEl(childEl, direction: prose ? dir : nil, cap: capProse, key: key, top: top)
         }
+        nextDiff = diffAt + diffN
         nextSource = srcAt + srcN
         nextTask = taskAt + taskN
         return cachedEl
@@ -9541,18 +11435,16 @@ private final class MarkdownRenderer<State> {
             ret = nil
             if let p = frame.pending {
                 frame.pending = nil
-                var drawn = childEl
-                if p.prose { drawn.setMarkdownDirection(p.own ?? frame.lastDir) }
-                drawn = capProseWidth(drawn, width: p.capProse ? s.proseWidth : nil, center: s.proseCenter)
+                let direction = p.prose ? p.own ?? frame.lastDir : nil
                 if let own = p.own { frame.lastDir = own }
-                drawn = drawn.key(p.key)
-                if p.top > 0 { drawn = drawn.mt(p.top) }
-                frame.curCol.children.append(drawn)
+                frame.curCol.children.append(finishBlockEl(
+                    childEl, direction: direction, cap: p.capProse, key: p.key, top: p.top
+                ))
             }
             return
         }
 
-        while frame.idx < frame.blocks.count {
+        while frame.idx < frame.end {
             let i = frame.idx
             frame.idx += 1
             let b = frame.blocks[i]
@@ -9576,8 +11468,11 @@ private final class MarkdownRenderer<State> {
             frame.prevMb = mb
             if case .heading = b { frame.afterHeading = true } else { frame.afterHeading = false }
 
-            let key = frame.names[i]
-            if frame.topLevel { currentBlockKey = key }
+            let key = frame.names.isEmpty ? "b\(i)" : frame.names[i]
+            if frame.topLevel {
+                currentBlockKey = key
+                currentTopBlock = i
+            }
             if i > 0 { flow.lead = nil }
 
             let pb: MarkdownPreBlock? = frame.pre.flatMap { i < $0.count ? $0[i] : nil }
@@ -9630,7 +11525,7 @@ private final class MarkdownRenderer<State> {
                 let saved = flow
                 let firstTask = nextTask
                 flow = FlowState(
-                    lists: saved.lists,
+                    lists: saved.lists, quoted: true,
                     inset: saved.inset + s.quote.width + s.quote.pad,
                     ink: s.quote.text ?? saved.ink,
                     cols: saved.cols,
@@ -9662,7 +11557,7 @@ private final class MarkdownRenderer<State> {
                 frame.pending = (key: key, top: top, prose: prose, capProse: capProse, own: own)
                 let itemMaps = map.listMaps ?? []
                 let saved = flow
-                let indent = listIndent(start: start, listsDepth: saved.lists)
+                let (indent, space) = s.listColumn(start: start, count: items.count, nested: saved.lists > 0)
                 stack.append(.list(ListFrame(
                     start: start,
                     items: items,
@@ -9670,7 +11565,7 @@ private final class MarkdownRenderer<State> {
                     itemMaps: itemMaps,
                     savedFlow: saved,
                     indent: indent,
-                    space: nil,
+                    space: space,
                     openTail: childOpenTail,
                     allowMemo: frame.allowMemo,
                     listDir: own,
@@ -9678,22 +11573,25 @@ private final class MarkdownRenderer<State> {
                 )))
                 return
             default:
-                var drawn = leafBlock(b, pre: pb, map: map, topLevel: frame.topLevel)
+                var drawn = leafBlock(b, pre: pb, map: map, topLevel: frame.topLevel, openTail: childOpenTail, blockKey: key)
+                if childOpenTail, isPara, let lines = view.config.revealLineCount {
+                    let line = s.body.linePx()
+                    let fade = lines.rounded(.down) < lines ? line * 0.75 : 0
+                    drawn = col().wFull().maxH(lines * line).clipFade(bottom: fade).child(drawn)
+                }
                 if attachTrailing, let trailing = trailingLastLine {
                     trailingLastLine = nil
                     drawn = drawn.trailingOnLastLine(trailing.gap, trailing.child)
                 }
-                if prose { drawn.setMarkdownDirection(dir) }
-                drawn = capProseWidth(drawn, width: capProse ? s.proseWidth : nil, center: s.proseCenter)
                 if let own { frame.lastDir = own }
-                drawn = drawn.key(key)
-                if top > 0 { drawn = drawn.mt(top) }
-                frame.curCol.children.append(drawn)
+                frame.curCol.children.append(finishBlockEl(
+                    drawn, direction: prose ? dir : nil, cap: capProse, key: key, top: top
+                ))
             }
         }
 
         stack.removeLast()
-        if frame.topLevel, let trailing = trailingLastLine {
+        if frame.topLevel, frame.end == frame.blocks.count, let trailing = trailingLastLine {
             trailingLastLine = nil
             let mt: Float = frame.blocks.isEmpty ? 0.0 : 4.0
             let cap: Bool = frame.blocks.last.map { lastBlock in
@@ -9752,8 +11650,12 @@ private final class MarkdownRenderer<State> {
         taskN: Int,
         digest: MarkdownDigest128
     ) -> El<State> {
+        let diffAt = nextDiff
+        let diffN = ipre.map { Int($0.diffN) }
+            ?? item.reduce(0) { $0 + MarkdownMemoMeta.sourceCount($1, diffs: true) }
         let body = cachedSubtree(digest) {
             Markdown.noteBlockBuild()
+            self.nextDiff = diffAt
             self.nextSource = srcAt
             self.nextTask = taskAt
             var subQpc: MarkdownPlain.QuotePlainCache = [:]
@@ -9770,10 +11672,12 @@ private final class MarkdownRenderer<State> {
                 curCol: col().wFull()
             )
             let b = self.runFrames(initial: [.blocks(itemFrame)], quotePlainCache: &subQpc).shrink(1)
+            assert(self.nextDiff == diffAt + diffN)
             assert(self.nextSource == srcAt + srcN)
             assert(self.nextTask == taskAt + taskN)
             return b
         }
+        nextDiff = diffAt + diffN
         nextSource = srcAt + srcN
         nextTask = taskAt + taskN
         return body
@@ -9808,7 +11712,12 @@ private final class MarkdownRenderer<State> {
                         .child(marker)
                         .child(itemBody.shrink(1))
                 }
-                frame.listCol.children.append(p.gapMt > 0 ? rowEl.mt(p.gapMt) : rowEl)
+                // A neutral item inherits its list. Otherwise place the marker
+                // alongside the item’s own leading edge, also for task controls.
+                let metadata = frame.preItems.flatMap { p.k < $0.count ? $0[p.k] : nil }
+                let direction = metadata.map(\.dir) ?? MarkdownBidi.blocksDirection(frame.items[p.k])
+                let item = rowEl.markdownDirection(direction)
+                frame.listCol.children.append(p.gapMt > 0 ? item.mt(p.gapMt) : item)
             }
             return
         }
@@ -9827,7 +11736,7 @@ private final class MarkdownRenderer<State> {
 
             if isDeepTail {
                 flow = FlowState(
-                    lists: frame.savedFlow.lists + 1,
+                    lists: frame.savedFlow.lists + 1, quoted: frame.savedFlow.quoted,
                     inset: frame.savedFlow.inset + frame.indent,
                     ink: frame.savedFlow.ink,
                     cols: frame.savedFlow.cols,
@@ -9854,14 +11763,14 @@ private final class MarkdownRenderer<State> {
             if let task {
                 lead = .task(task.state)
             } else if let start = frame.start {
-                lead = .number(start + UInt64(k))
+                lead = .number(start + min(UInt64.max - start, UInt64(k)))
             } else {
                 lead = .bullet
             }
             let itemInset: Float = task != nil ? s.taskInset(indent: frame.indent) : frame.indent
             let beforeBreaks: UInt8 = (k == 0 && frame.savedFlow.lists == 0) ? 2 : 1
             flow = FlowState(
-                lists: frame.savedFlow.lists + 1,
+                lists: frame.savedFlow.lists + 1, quoted: frame.savedFlow.quoted,
                 inset: frame.savedFlow.inset + itemInset,
                 ink: frame.savedFlow.ink,
                 cols: frame.savedFlow.cols + lead.width,
@@ -9890,7 +11799,9 @@ private final class MarkdownRenderer<State> {
                         .wFull()
                         .child(marker)
                         .child(body)
-                    frame.listCol.children.append(gapMt > 0 ? rowEl.mt(gapMt) : rowEl)
+                    let direction = ipre.map(\.dir) ?? MarkdownBidi.blocksDirection(item)
+                    let directed = rowEl.markdownDirection(direction)
+                    frame.listCol.children.append(gapMt > 0 ? directed.mt(gapMt) : directed)
                     continue
                 }
             }
@@ -9920,7 +11831,7 @@ private final class MarkdownRenderer<State> {
         if start == nil && s.listOutside {
             return el().w(indent).h(s.body.linePx()).child(el().outsideListDisc(s.body).bg(s.muted))
         }
-        let label = start.map { "\($0 + UInt64(k))." } ?? "•"
+        let label = start.map { "\($0 + min(UInt64.max - $0, UInt64(k)))." } ?? "•"
         let font = start != nil ? s.body.tabularNums(true) : s.body
         let words: El<State> = text(label).font(font).color(s.muted).exactLines().w(indent)
         if s.listOutside {
@@ -9928,7 +11839,7 @@ private final class MarkdownRenderer<State> {
             if let cached = space {
                 sp = cached
             } else {
-                sp = TextMeasure.measure("x x", style: s.body).x - TextMeasure.measure("xx", style: s.body).x
+                sp = s.listMarkerSpace()
                 space = sp
             }
             return words.textAlign(.trailing).pr(sp)
@@ -9987,7 +11898,7 @@ private final class MarkdownRenderer<State> {
                 return copy
             }
             let isLast = end >= fullBytes.count
-            var chunkNode = tabbedRich(slice, spans: [TextSpan(slice, color: ink)], highlights: chunkHl, style: s.codeBlock, color: ink).wrapGreedy()
+            var chunkNode = tabbedRich(slice, highlights: chunkHl, style: s.codeBlock, color: ink).wrapGreedy()
             if view.config.wrapAnywhere { chunkNode = chunkNode.wrapAnywhere() }
             let rawNode = withReveal(chunkNode)
                 .wFull()
@@ -10002,7 +11913,16 @@ private final class MarkdownRenderer<State> {
         return card
     }
 
-    private func leafBlock(_ b: MarkdownDocBlock, pre: MarkdownPreBlock?, map: MarkdownBlockMap, topLevel: Bool) -> El<State> {
+    private func leafBlock(
+        _ b: MarkdownDocBlock, pre: MarkdownPreBlock?, map: MarkdownBlockMap,
+        topLevel: Bool, openTail: Bool = false, blockKey: String = ""
+    ) -> El<State> {
+        if openTail {
+            switch b {
+            case .para: break
+            default: tail.clear()
+            }
+        }
         let capW = (s.proseCenter || !topLevel) ? s.proseWidth : nil
         let effW: Float? = switch (s.textWidth, capW) {
         case let (w?, pw?): min(w, pw)
@@ -10021,27 +11941,44 @@ private final class MarkdownRenderer<State> {
 
         switch b {
         case let .para(inl):
-            return renderPara(inl, map: inlMap, font: s.body, color: flow.ink ?? s.text)
+            let greedy = openTail && tail.greedy(
+                view.config, topBlock: currentTopBlock, blockKey: blockKey, lists: flow.lists,
+                quoted: flow.quoted, map: inlMap, text: inl.text
+            )
+            return renderPara(inl, map: inlMap, font: s.body, color: flow.ink ?? s.text, greedy: greedy)
 
         case let .heading(lvl, inl):
             let clamped = min(max(lvl, 1), 4) - 1
             let hFont = s.headings[clamped]
             let hColor = s.headingColor ?? (lvl >= 4 ? s.muted : s.text)
-            return renderPara(inl, map: inlMap, font: hFont, color: hColor)
+            return renderPara(inl, map: inlMap, font: hFont, color: hColor, kind: .heading(lvl))
                 .headingLevel(lvl)
 
         case let .code(code):
             let idx = nextSource
             nextSource += 1
             let srcMeta = (idx < doc.sources.count && doc.sources[idx].length == code.utf8.count) ? doc.sources[idx] : nil
-            if srcMeta?.open != true && KitMath.isMathFence(srcMeta?.language) {
-                let ink = flow.ink ?? s.text
-                if case let .ready(rendered) = KitMath.pollOrEnqueue(code, bodyPt: s.body.size, ink: ink, scale: s.mathScale) {
-                    let avail = effW.map { max(0, $0 - flow.inset) }
-                    let digest = settledMathCardDigest(code, ink: ink, avail: avail, renderedId: rendered.id)
-                    return cachedSubtree(digest) {
-                        Markdown.noteBlockBuild()
-                        return KitMath.view(code, rendered: rendered, wideFade: self.s.wideFade, availWidth: avail, scrollWide: self.view.config.isScrollWide)
+            if let language = srcMeta?.language {
+                let context = fenceContext(language, index: idx, open: srcMeta?.open == true, width: effW)
+                if let renderer = view.config.rendererOverrides?.codeRenderer(language, open: context.open)
+                    ?? registry.hooks.codeRenderer(language, open: context.open) {
+                    if let card = renderer(code, context) { return liftFence(card) }
+                } else {
+                    if !context.open, KitMath.isMathFence(language),
+                       case let .ready(rendered) = KitMath.pollOrEnqueue(
+                        code, bodyPt: s.body.size, ink: context.ink, scale: s.mathScale
+                       ) {
+                        let avail = context.availableWidth
+                        let digest = settledMathCardDigest(code, ink: context.ink, avail: avail, renderedId: rendered.id)
+                        return cachedSubtree(digest) {
+                            Markdown.noteBlockBuild()
+                            return KitMath.view(code, rendered: rendered, wideFade: self.s.wideFade,
+                                                availWidth: avail, scrollWide: self.view.config.isScrollWide)
+                        }
+                    }
+                    if let placeholder = view.config.rendererOverrides?.codePlaceholder(language)?(code, context)
+                        ?? registry.hooks.codePlaceholder(language)?(code, context) {
+                        return liftFence(placeholder)
                     }
                 }
             }
@@ -10068,7 +12005,7 @@ private final class MarkdownRenderer<State> {
                     inset: flow.inset,
                     padX: s.codeBlockPad[0]
                 )
-                return col().wFull().child(frameFn(card, ctx))
+                return frameFn(card, ctx)
             }
             if view.config.codeWrapFn != nil {
                 if let digest = settledCodeCardDigest(code, source: srcMeta, map: codeMap, wrapped: wrapped) {
@@ -10094,7 +12031,7 @@ private final class MarkdownRenderer<State> {
                 } else {
                     card = renderDiff(src, map: codeMap).key("card")
                 }
-                return col().wFull().child(frameFn(card, MarkdownDiffFrameContext(index: idx, source: src, open: open)))
+                return frameFn(card, MarkdownDiffFrameContext(index: idx, source: src, open: open))
             }
             return renderDiff(src, map: codeMap)
 
@@ -10102,11 +12039,11 @@ private final class MarkdownRenderer<State> {
             let idx = nextSource
             nextSource += 1
             let srcMeta = (idx < doc.sources.count && doc.sources[idx].length == src.utf8.count) ? doc.sources[idx] : nil
-            return renderMermaidBlock(src, source: srcMeta, map: codeMap, index: idx)
+            return renderMermaidBlock(src, source: srcMeta, map: codeMap, index: idx, width: effW)
 
         case let .table(t):
             let (hm, rm): ([MarkdownSpanMap], [[MarkdownSpanMap]]) = if case let .table(head, rows) = map { (head, rows) } else { ([], []) }
-            return renderTable(t, pre: pre?.table, headMaps: hm, rowMaps: rm, topLevel: topLevel)
+            return renderTable(t, pre: pre, headMaps: hm, rowMaps: rm, topLevel: topLevel)
                 .markdownDirection(MarkdownBidi.tableDirection(t))
 
         case let .image(src, alt, title):
@@ -10120,12 +12057,20 @@ private final class MarkdownRenderer<State> {
         }
     }
 
-    /// An image without its picture (`markdown/image.rs::broken`, upstream 21eaf61c6): Chromium's
-    /// broken-image glyph and alt text by default (`MissingImage.glyph`), the alt text alone
-    /// without glyph or zoom cursor (`.altText`), or nothing (`.hidden`, or empty alt text).
-    /// swift-rune has no picture loader, so every Markdown image takes this path; the glyph
-    /// form stands in for a shown picture and still goes through `imageFrame`.
     private func renderImage(src: String, alt: String, title: String) -> El<State> {
+        if let picture = view.config.imageResolver?(src) {
+            if picture.isReady, picture.error == nil, let size = picture.size {
+                var rendered: El<State> = el().role(.image).label(alt.isEmpty ? "Image preview" : alt)
+                    .wFull().maxW(Float(size.width)).pixels(picture.pixels).rounded(4).cursor(.zoomIn)
+                if !title.isEmpty { rendered = rendered.help(title) }
+                if let frame = view.imageFrameHandler {
+                    let context = MarkdownImageFrameContext(src: src, alt: alt, title: title, image: picture)
+                    return frame(rendered, context)
+                }
+                return rendered
+            }
+            MarkdownMissingPictures.retain(picture)
+        }
         let mode = view.config.missingImageMode
         if mode == .hidden || alt.isEmpty {
             return el().wFull().h(0)
@@ -10142,11 +12087,12 @@ private final class MarkdownRenderer<State> {
                 .role(.image)
                 .label(alt)
                 .wFull()
+                .gap(6)
                 .cursor(.zoomIn)
-                .child(markdownBrokenImageGlyph(ink: ink))
+                .child(markdownBrokenImageGlyph())
                 .child(altEl.shrink(1))
-            if let imgFrame = view.imageFrameHandler {
-                return col().wFull().child(imgFrame(imgBox, MarkdownImageFrameContext(src: src, alt: alt, title: title)))
+            if view.config.imageResolver == nil, let imgFrame = view.imageFrameHandler {
+                return imgFrame(imgBox, MarkdownImageFrameContext(src: src, alt: alt, title: title))
             }
             return imgBox
         case .altText:
@@ -10195,19 +12141,18 @@ private final class MarkdownRenderer<State> {
         return links[lo].url
     }
 
-    private static func isInsideLink(_ links: [MarkdownLinkSpan], start a: Int, end b: Int) -> Bool {
+    private static func linksOverlap(_ links: [MarkdownLinkSpan], start a: Int, end b: Int) -> Bool {
         var lo = 0
         var hi = links.count
         while lo < hi {
             let mid = (lo + hi) >> 1
-            if links[mid].start <= a {
+            if links[mid].start < b {
                 lo = mid + 1
             } else {
                 hi = mid
             }
         }
-        guard lo > 0 else { return false }
-        return b <= links[lo - 1].end
+        return lo > 0 && a < links[lo - 1].end
     }
 
     private static func containsCodeRange(_ sorted: [(Int, Int)], _ target: (Int, Int)) -> Bool {
@@ -10224,50 +12169,46 @@ private final class MarkdownRenderer<State> {
         return lo < sorted.count && sorted[lo] == target
     }
 
-    private func withCodeLinks(_ inl: MarkdownInline) -> MarkdownInline {
-        guard let matcher = view.config.codeLinkMatchFn else { return inl }
-        let sortedLinks = Self.isLinksSorted(inl.links)
-            ? inl.links
-            : inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
-        var found: [(Int, Int, String)] = []
-        for sp in inl.spans where sp.style == .code {
-            guard !Self.isInsideLink(sortedLinks, start: sp.start, end: sp.end),
-                  let code = utf8Slice(inl.text, range: sp.start..<sp.end),
-                  let (url, _) = matcher(code.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
-            found.append((sp.start, sp.end, url))
+    private func resolveLinks(_ inl: MarkdownInline) -> (MarkdownInline, MarkdownCodeLinks) {
+        let allow = view.config.linkPolicy.allow
+        guard view.config.codeLinkMatchFn != nil || allow != nil else { return (inl, MarkdownCodeLinks(inl)) }
+        var found: [MarkdownLinkSpan] = []
+        if let matcher = view.config.codeLinkMatchFn {
+            // Code inside an authored link belongs to that link. A rejected
+            // destination must never activate a nested code matcher instead.
+            let links = Self.isLinksSorted(inl.links)
+                ? inl.links
+                : inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+            for sp in inl.spans where sp.style == .code {
+                guard !Self.linksOverlap(links, start: sp.start, end: sp.end),
+                      let code = utf8Slice(inl.text, range: sp.start..<sp.end),
+                      let (url, _) = matcher(code.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      allow?(url) != false else { continue }
+                found.append(.init(start: sp.start, end: sp.end, url: url))
+            }
         }
-        guard !found.isEmpty else { return inl }
         var out = inl
-        out.spans.reserveCapacity(out.spans.count + found.count)
-        out.links.reserveCapacity(out.links.count + found.count)
-        for (a, b, url) in found {
-            out.spans.append(MarkdownStyleSpan(start: a, end: b, style: .link))
-            out.links.append(MarkdownLinkSpan(start: a, end: b, url: url))
+        if let allow, !inl.links.isEmpty {
+            let kept = inl.links.filter { allow($0.url) }
+            if kept.count != inl.links.count {
+                out.links = kept
+                let ranges = Set(kept.map { $0.start..<$0.end })
+                out.spans.removeAll { $0.style == .link && !ranges.contains($0.start..<$0.end) }
+            }
         }
+        guard !found.isEmpty else { return (out, MarkdownCodeLinks(out)) }
+        out.links.append(contentsOf: found)
         out.links.sort { ($0.start, $0.end) < ($1.start, $1.end) }
+        for link in found {
+            out.spans.append(.init(start: link.start, end: link.end, style: .link))
+        }
         var k = 0
-        for i in out.spans.indices where out.spans[i].style == .link {
+        for i in out.spans.indices where out.spans[i].style == .link && k < out.links.count {
             out.spans[i].start = out.links[k].start
             out.spans[i].end = out.links[k].end
             k += 1
         }
-        return out
-    }
-
-    /// Sorted `.code` byte ranges of `inl` when `Markdown.codeLink` is set (empty otherwise, `links.rs::code_link_ranges`).
-    private func codeLinkRanges(in inl: MarkdownInline) -> [(Int, Int)] {
-        guard view.config.codeLinkMatchFn != nil else { return [] }
-        var ranges: [(Int, Int)] = []
-        var sorted = true
-        for sp in inl.spans where sp.style == .code {
-            let cur = (sp.start, sp.end)
-            if let last = ranges.last, cur < last { sorted = false }
-            ranges.append(cur)
-        }
-        if !sorted {
-            ranges.sort { $0 < $1 }
-        }
-        return ranges
+        return (out, MarkdownCodeLinks(out, matched: found))
     }
 
     /// The colour of the code link over `a..<b`, resolved via binary search (`links.rs::code_link_color_in`).
@@ -10289,13 +12230,21 @@ private final class MarkdownRenderer<State> {
     }
 
     internal func buildTextSpans(_ rawInl: MarkdownInline, font: TextStyle, baseColor: Color) -> [TextSpan] {
-        buildResolvedTextSpans(withCodeLinks(rawInl), font: font, baseColor: baseColor)
+        let (inl, codeLinks) = resolveLinks(rawInl)
+        let shortcuts = MarkdownShortcuts(inl, style: s, streaming: view.config.isStreaming)
+        return buildResolvedTextSpans(inl, codeLinks: codeLinks, shortcuts: shortcuts, pills: view.config.linkPolicy.chips(inl),
+                                      font: font, baseColor: baseColor).spans
     }
 
-    private func buildResolvedTextSpans(_ inl: MarkdownInline, font: TextStyle, baseColor: Color) -> [TextSpan] {
-        if inl.spans.isEmpty && inl.links.isEmpty { return [TextSpan(inl.text, color: baseColor)] }
+    private func buildResolvedTextSpans(
+        _ inl: MarkdownInline, codeLinks: MarkdownCodeLinks, shortcuts: MarkdownShortcuts,
+        pills: MarkdownLinkPills, font: TextStyle, baseColor: Color
+    ) -> (spans: [TextSpan], style: TextStyle) {
+        if inl.spans.isEmpty && inl.links.isEmpty { return ([TextSpan(inl.text, color: baseColor)], font) }
         let bytes = Array(inl.text.utf8)
-        guard !bytes.isEmpty else { return [TextSpan("", color: baseColor)] }
+        guard !bytes.isEmpty else { return ([TextSpan("", color: baseColor)], font) }
+        var padStyle: MarkdownPadStyles.Value?
+        var spanStyles: [SpanStyle] = []
 
         var cuts: [Int] = []
         cuts.reserveCapacity(2 + inl.spans.count * 2 + inl.links.count * 2)
@@ -10323,7 +12272,7 @@ private final class MarkdownRenderer<State> {
         let linksByStart = Self.isLinksSorted(inl.links)
             ? inl.links
             : inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
-        let codeRanges = codeLinkRanges(in: inl)
+        let codeRanges = codeLinks.matched
         var sIdx = 0
         var lIdx = 0
         var activeSpans: [MarkdownStyleSpan] = []
@@ -10355,7 +12304,7 @@ private final class MarkdownRenderer<State> {
             var isStrong = false
             var isEm = false
             var isStrike = false
-            for sp in activeSpans where sp.start <= a && b <= sp.end {
+            for sp in activeSpans where sp.start <= a && b <= sp.end && !shortcuts.suppresses(sp) {
                 switch sp.style {
                 case .codePad: isCodePad = true
                 case .code: isCode = true
@@ -10366,71 +12315,97 @@ private final class MarkdownRenderer<State> {
                 }
             }
             let link = activeLinks.first(where: { $0.start <= a && b <= $0.end })
+            let isPill = link.map(pills.contains) ?? false
+            let insideCode = link.map(codeLinks.contains) ?? false
 
             var fg: Color = baseColor
             var bg: Color? = nil
             var weight: Float? = isStrong ? s.strongWeight : nil
             var underline = false
+            var underlineColor: Color?
             var spanSize: Float? = nil
             var spanPad: Float = 0
+            var linkSpan: TextSpan?
 
-            if let clColor = isCode ? codeLinkColorIn(start: a, end: b, codeRanges: codeRanges, links: linksByStart, text: inl.text) : nil {
+            if let clColor = isCode && !isPill ? codeLinkColorIn(start: a, end: b, codeRanges: codeRanges, links: linksByStart, text: inl.text) : nil {
                 fg = clColor
                 weight = s.inlineCodeWeight
                 spanSize = font.size * s.inlineCodeScale
             } else {
-                if let link {
+                if let link, !isPill {
                     if let custom = resolvedLinkStyle(link.url) {
-                        fg = custom.color ?? s.accent
+                        linkSpan = custom.span
+                        spanSize = custom.span.size
+                        spanPad = custom.span.pad
+                        fg = custom.color ?? (custom.usesStyleDefaults ? s.accent : baseColor)
                         underline = custom.underline
+                        underlineColor = custom.span.underlineColor
                         if !isStrong && !isCode, let w = custom.weight { weight = w }
                         if let lbg = custom.bg { bg = lbg }
-                    } else {
+                    } else if !insideCode {
                         fg = s.accent
                         underline = true
+                        underlineColor = s.linkUnderline
                     }
                 } else if isStrong, let sc = s.strongColor {
                     fg = sc
                 }
                 if isCode {
                     weight = s.inlineCodeWeight
-                    spanSize = font.size * s.inlineCodeScale
-                    // Code inside a link reads as part of the link's label: it inherits the link's
-                    // colour, underline and hover with no code-pill background or padding.
-                    if link == nil {
+                    // Authored outer links style their whole label. URLs inside
+                    // commands retain the surrounding monospace pill at rest.
+                    spanSize = (insideCode ? font.size : (spanSize ?? font.size)) * s.inlineCodeScale
+                    if link == nil || insideCode {
                         bg = s.codeBg
                         spanPad = s.inlineCodePad
                         if let ict = s.inlineCodeText { fg = ict }
                     }
                 } else if isCodePad {
                     if link == nil {
-                        spanSize = MarkdownPadSizeCache.padSize(font: font, pad: s.inlineCodePad)
+                        let pad = padStyle ?? MarkdownPadStyles.style(font: font, pad: s.inlineCodePad)
+                        padStyle = pad
+                        spanSize = pad.size
+                        if let tracking = pad.tracking, let spaces = seg.range(of: MarkdownInline.pad) {
+                            let start = a + seg.utf8.distance(from: seg.startIndex, to: spaces.lowerBound)
+                            let range = start..<(start + MarkdownInline.pad.utf8.count)
+                            spanStyles.append(SpanStyle(range).letterSpacing(tracking))
+                        }
                     }
                 }
             }
 
-            spans.append(TextSpan(
+            // A mono face starts with its own defaults. Apply explicit
+            // code font features only to the code, including links, never
+            // to prose or to the padding glyphs on either edge.
+            if isCode, !s.codeBlock.features.isEmpty {
+                let overrides = SpanStyle(a..<b).featuresCSS(s.codeBlock.features)
+                if !overrides.spanFeatures.isEmpty { spanStyles.append(overrides) }
+            }
+            var span = TextSpan(
                 seg,
                 color: fg,
                 background: bg,
                 weight: weight,
-                italic: isEm,
-                monospace: isCode,
+                italic: isEm || linkSpan?.italic == true,
+                monospace: isCode || linkSpan?.monospace == true,
                 underline: underline,
-                strikethrough: isStrike,
+                strikethrough: isStrike || linkSpan?.strikethrough == true,
+                overline: linkSpan?.overline == true,
                 size: spanSize,
                 pad: spanPad
-            ))
+            )
+            span.underlineColor = underlineColor
+            span.fontFamily = linkSpan?.fontFamily
+            span.fontFeatures = linkSpan?.fontFeatures ?? []
+            spans.append(span)
         }
-        return spans
+        return (spans, spanStyles.isEmpty ? font : font.spanStyles(spanStyles))
     }
 
-    /// A block's text as drawn (`render.rs` `with_reveal`). A source still streaming in wraps
-    /// prettily too (#941): the block that grows keeps `text-wrap-style: pretty`, as a page does,
-    /// so a word moves, if it does, as the text that moves it arrives, not when the stream ends.
     private func withReveal(_ node: El<State>) -> El<State> {
-        if view.config.revealDelay >= 0 { return node.reveal(view.config.revealDelay) }
-        return view.config.isStreaming ? node.reveal(0) : node
+        let config = view.config
+        guard config.revealDelay >= 0 || config.hasStreamingMotion else { return node }
+        return node.reveal(max(0, config.revealDelay)).revealUnit(config.revealUnitValue)
     }
 
     /// Resolves `hl` against `MarkdownStyle` into a `TextHighlight` template (`0..<0`, `render/inline.rs::text_highlight_template`).
@@ -10450,24 +12425,42 @@ private final class MarkdownRenderer<State> {
     }
 
     private func makeTextHighlights(for renderedText: String, map: MarkdownSpanMap?) -> [TextHighlight] {
+        rankedTextHighlights(for: renderedText, map: map).map(\.item)
+    }
+
+    private func rankedTextHighlights(
+        for renderedText: String, map: MarkdownSpanMap?
+    ) -> [MarkdownShortcuts.Highlight] {
         guard let map, !view.config.highlightsList.isEmpty else { return [] }
-        var out: [TextHighlight] = []
+        var out: [MarkdownShortcuts.Highlight] = []
         for (idx, item) in view.config.highlightsList.enumerated() {
             let mapped = map.mapRanges(item.ranges, in: renderedText)
             guard !mapped.isEmpty else { continue }
+            let rank: UInt8 = item.style.current ? 3 : item.style.key != nil ? 2 : item.style.ringColor != nil ? 1 : 0
             let template = textHighlightTemplate(idx: idx, hl: item.style)
             out.reserveCapacity(out.count + mapped.count)
             for r in mapped {
                 var th = template
                 th.byteRange = r
-                out.append(th)
+                out.append((th, rank))
             }
         }
         return out
     }
 
-    private func applyLinkIcons(_ node: El<State>, inl: MarkdownInline) -> El<State> {
-        guard let pos = s.linkIcon else { return node }
+    private func hasLinkIcon(inl: MarkdownInline, codeLinks: MarkdownCodeLinks, pills: MarkdownLinkPills) -> Bool {
+        guard s.linkIcon != nil else { return false }
+        return inl.links.contains { link in
+            !codeLinks.contains(link) && !pills.contains(link)
+                && MarkdownLinkIcons.linkHost(link.url) != nil
+                && utf8Slice(inl.text, range: link.start..<link.end)?.contains { !$0.isWhitespace } == true
+        }
+    }
+
+    private func applyLinkIcons(
+        _ node: El<State>, inl: MarkdownInline, codeLinks: MarkdownCodeLinks, pills: MarkdownLinkPills
+    ) -> El<State> {
+        guard let pos = s.linkIcon, !inl.links.isEmpty else { return node }
         let size: Float
         let gap: Float
         switch pos {
@@ -10477,7 +12470,7 @@ private final class MarkdownRenderer<State> {
         }
         var out = node
         for link in inl.links {
-            guard let host = MarkdownLinkIcons.linkHost(link.url),
+            guard !codeLinks.contains(link), !pills.contains(link), let host = MarkdownLinkIcons.linkHost(link.url),
                   let slice = utf8Slice(inl.text, range: link.start..<link.end),
                   !slice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 continue
@@ -10511,42 +12504,52 @@ private final class MarkdownRenderer<State> {
         return nil
     }
 
-    private func wireLinks(_ node: inout El<State>, inl: MarkdownInline) {
+    private func wireLinks(
+        _ node: inout El<State>, inl: MarkdownInline, codeLinks: MarkdownCodeLinks, pills: MarkdownLinkPills
+    ) {
         guard !inl.links.isEmpty else { return }
-        let interactive = view.onLinkHandler != nil
-            || view.onLinkSecondaryHandler != nil
-            || view.onLinkHoverHandler != nil
-            || view.config.linkHelpFn != nil
-            || view.config.linkLookFn != nil
-            || view.config.linkPaintFn != nil
-            || view.config.linkRingFn != nil
-            || s.linkHover != nil
-        guard interactive else { return }
+        // A resting ring is visual and does not opt a link into focus or
+        // hit testing. Only the active handlers add navigation stops.
+        if let ring = view.config.linkRingFn {
+            for link in inl.links where !pills.contains(link) {
+                if let (color, width) = ring(link.url), link.start < link.end, width > 0, width.isFinite {
+                    node.spanRingsSpec.append((link.start..<link.end, color, width))
+                }
+            }
+        }
+        guard view.onLinkHandler != nil || view.onLinkSecondaryHandler != nil || view.onLinkHoverHandler != nil else { return }
         // selectInline only decorates rich-text leaves created by this renderer.
         var links = node.textLinks
         links.reserveCapacity(links.count + inl.links.count)
-        let codeRanges = codeLinkRanges(in: inl)
+        let codeRanges = codeLinks.matched
         let sortedLinks = Self.isLinksSorted(inl.links)
             ? inl.links
             : inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
         for link in inl.links {
             var paint = LinkPaint()
-            if codeLinkColorIn(start: link.start, end: link.end, codeRanges: codeRanges, links: sortedLinks, text: inl.text) != nil {
-                paint = paint.underline(true)
+            if pills.contains(link) {
+                // The capsule owns foreground, background and ring at rest and on hover.
+            } else if let color = codeLinkColorIn(start: link.start, end: link.end, codeRanges: codeRanges,
+                                                   links: sortedLinks, text: inl.text) {
+                paint = paint.underline(color.alpha(0.4))
             } else {
                 let look = resolvedLinkStyle(link.url)
-                let hoverInk = look?.hoverColor ?? s.linkHover
-                let underlineOn = look?.underline ?? true
-                let ringTuple = view.config.linkRingFn?(link.url)
-                if let hoverInk {
-                    paint = paint.color(hoverInk)
+                if let look, !look.usesStyleDefaults {
+                    paint = look.hover
+                } else if look == nil && codeLinks.contains(link) {
+                    let ink = s.linkHover ?? s.accent
+                    paint = paint.color(ink).underline(ink)
+                } else {
+                    if let ink = look?.hoverColor ?? s.linkHover { paint = paint.color(ink) }
+                    if let bg = look?.hoverBg { paint = paint.bg(bg) }
+                    if let look {
+                        paint = paint.underline(look.underline)
+                    } else {
+                        paint = paint.underline(s.linkHover ?? s.accent)
+                    }
                 }
-                if let hoverBg = look?.hoverBg {
-                    paint = paint.bg(hoverBg)
-                }
-                paint = paint.underline(underlineOn)
-                if let ringTuple {
-                    paint = paint.ring(ringTuple.0, width: ringTuple.1)
+                if paint.ring == nil, let ring = view.config.linkRingFn?(link.url) {
+                    paint = paint.ring(ring.0, width: ring.1)
                 }
             }
             let help = view.config.linkHelpFn?(link.url)
@@ -10568,10 +12571,23 @@ private final class MarkdownRenderer<State> {
         }
     }
 
-    private func selectInline(_ node: consuming El<State>, inl: MarkdownInline, map: MarkdownSpanMap?) -> El<State> {
-        var out = applyLinkIcons(node, inl: inl)
-        out.textHighlights = makeTextHighlights(for: inl.text, map: map)
-        wireLinks(&out, inl: inl)
+    private func selectInline(
+        _ node: consuming El<State>, inl: MarkdownInline, codeLinks: MarkdownCodeLinks, pills: MarkdownLinkPills,
+        shortcuts: MarkdownShortcuts, decor: InlineDecorations<State>?,
+        font: TextStyle, color: Color, map: MarkdownSpanMap?
+    ) -> El<State> {
+        var content = node
+        if !pills.chips.isEmpty { content = content.pills(pills.chips) }
+        let highlights = rankedTextHighlights(for: inl.text, map: map)
+        if !shortcuts.isEmpty {
+            let all = highlights + (decor?.highlights.map { (item: $0, rank: UInt8(0)) } ?? [])
+            content = shortcuts.applying(
+                to: content, text: inl.text, highlights: all, style: s, font: font, color: flow.ink ?? color
+            )
+        }
+        var out = applyLinkIcons(content, inl: inl, codeLinks: codeLinks, pills: pills)
+        out.textHighlights = highlights.map(\.item)
+        wireLinks(&out, inl: inl, codeLinks: codeLinks, pills: pills)
         out = applySelect(out)
         if view.config.isSelectable {
             for sp in inl.spans where sp.style == .codePad {
@@ -10589,6 +12605,15 @@ private final class MarkdownRenderer<State> {
 
     private func withMath(_ node: El<State>, inl: MarkdownInline, font: TextStyle, ink: Color) -> El<State> {
         var out = node
+        if let renderer = view.config.rendererOverrides?.inlineMath ?? registry.hooks.inlineMath {
+            let context = InlineMathContext(style: s, font: font, ink: ink, scale: s.mathScale)
+            for sp in inl.spans where sp.style == .math {
+                guard let raw = utf8Slice(inl.text, range: sp.start..<sp.end),
+                      let image = renderer(raw, context) else { continue }
+                out = out.inlineImage(sp.start..<sp.end, image)
+            }
+            return out
+        }
         let size = font.size * Self.inlineMathSize
         for sp in inl.spans where sp.style == .math {
             guard let raw = utf8Slice(inl.text, range: sp.start..<sp.end) else { continue }
@@ -10710,13 +12735,37 @@ private final class MarkdownRenderer<State> {
         }
     }
 
-    private func renderPara(_ rawInl: MarkdownInline, map: MarkdownSpanMap?, font: TextStyle, color: Color) -> El<State> {
-        let inl = withCodeLinks(rawInl)
-        let spans = buildResolvedTextSpans(inl, font: font, baseColor: color)
-        var rawRich: El<State> = rich(spans).font(font).color(color).wrap(.wrap)
-            // Greedy wrapping matches browser prose layout and guarantees a streamed reply never
-            // re-breaks lines or changes height on the frame streaming ends (upstream 0fe180b4b).
-            .wrapGreedy()
+    private func inlineDecorations(
+        _ inl: MarkdownInline, shortcuts: MarkdownShortcuts, kind: InlineBlockKind, font: TextStyle, color: Color
+    ) -> InlineDecorations<State>? {
+        guard let handler = view.inlineTextHandler else { return nil }
+        let context = InlineTextCtx(
+            kind: kind, font: font, color: color, style: s, text: inl.text, spans: inl.spans, links: inl.links,
+            listDepth: flow.lists, inQuote: flow.quoted, streaming: view.config.isStreaming,
+            selectable: view.config.isSelectable, imageRanges: inl.imageRanges
+        )
+        return handler(context, inl.text).validated(in: context, reserved: shortcuts.hits.map(\.fullRange))
+    }
+
+    private func renderPara(
+        _ rawInl: MarkdownInline, map: MarkdownSpanMap?, font: TextStyle, color: Color,
+        kind: InlineBlockKind = .paragraph, greedy: Bool = false
+    ) -> El<State> {
+        let (inl, codeLinks) = resolveLinks(rawInl)
+        let shortcuts = MarkdownShortcuts(inl, style: s, streaming: view.config.isStreaming)
+        let decor = inlineDecorations(inl, shortcuts: shortcuts, kind: kind, font: font, color: color)
+        let pills = view.config.linkPolicy.chips(inl)
+        let rendered = buildResolvedTextSpans(inl, codeLinks: codeLinks, shortcuts: shortcuts, pills: pills, font: font, baseColor: color)
+        let spans = decor?.styled(rendered.spans, in: inl.text, font: font) ?? rendered.spans
+        var rawRich: El<State> = rich(spans).font(rendered.style).color(color).wrap(.wrap).exactLines()
+        let config = view.config
+        if config.isJustified, case .paragraph = kind, inl.text.utf8.contains(32),
+           !(flow.quoted && inl.spans.contains { $0.style == .code }) {
+            rawRich = greedy ? rawRich.justify().wrapGreedy() : rawRich.justifyTotalFit()
+            rawRich = rawRich.noWrapRanges(Markdown.justifiedAtoms(inl))
+        } else {
+            rawRich = rawRich.wrapGreedy()
+        }
         if view.config.wrapAnywhere {
             rawRich = rawRich.wrapAnywhere()
         }
@@ -10728,72 +12777,33 @@ private final class MarkdownRenderer<State> {
         } else {
             elNode = elNode.copyBreaks(2, 2)
         }
-        return selectInline(elNode, inl: inl, map: map)
+        let selected = selectInline(elNode, inl: inl, codeLinks: codeLinks, pills: pills, shortcuts: shortcuts,
+                                    decor: decor, font: font, color: color, map: map)
+        return decor?.applying(to: selected, text: inl.text, selectable: view.config.isSelectable) ?? selected
     }
 
-    private func tabbedRich(_ code: String, spans: [TextSpan], highlights: [TextHighlight], style: TextStyle, color: Color) -> El<State> {
-        if !code.contains("\t") || style.family.isMonospace {
-            return rich(spans).font(style).color(color).wrap(.wrap).textHighlights(highlights)
+    private func codeText(
+        _ richText: consuming El<State>, highlights: [TextHighlight], style: TextStyle, color: Color
+    ) -> El<State> {
+        // Keep the Swift TextSpan projection useful to callers inspecting a
+        // rendered tree. The authored span array remains shared and unmodified.
+        var node = richText
+        if var runs = node.richSpans, runs.contains(where: { $0.color == nil }) {
+            node.richSpans = nil
+            for index in runs.indices where runs[index].color == nil { runs[index].color = color }
+            node.richSpans = runs
         }
-        // Expand tabs visually to 4-column stops while keeping tab characters and uncopied spaces for selection copy
-        var shown = ""
-        shown.reserveCapacity(code.utf8.count + code.utf8.count / 8)
-        var tabs: [(srcByte: Int, shownByte: Int, pad: Int, totalPad: Int)] = []
-        var col = 0
-        var srcByte = 0
-        for ch in code {
-            let utf8Len = ch.utf8.count
-            if ch == "\t" {
-                let pad = 3 - (col % 4)
-                let total = (tabs.last?.totalPad ?? 0) + pad
-                tabs.append((srcByte, shown.utf8.count, pad, total))
-                shown.append("\t")
-                shown.append(String(repeating: " ", count: pad))
-                col += pad + 1
-            } else {
-                col = (ch == "\n") ? 0 : (col + 1)
-                shown.append(ch)
-            }
-            srcByte += utf8Len
-        }
-        func shiftByte(_ b: Int) -> Int {
-            var lo = 0
-            var hi = tabs.count
-            while lo < hi {
-                let mid = (lo + hi) >> 1
-                if tabs[mid].srcByte < b {
-                    lo = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            return lo == 0 ? b : (b + tabs[lo - 1].totalPad)
-        }
-        // Rebuild TextSpans cleanly onto `shown` by re-slicing original `spans` offsets
-        var outSpans: [TextSpan] = []
-        outSpans.reserveCapacity(spans.count + tabs.count)
-        var origCursor = 0
-        for sp in spans {
-            let origLen = sp.text.utf8.count
-            let s0 = shiftByte(origCursor)
-            let s1 = shiftByte(origCursor + origLen)
-            origCursor += origLen
-            if let slice = utf8Slice(shown, range: s0..<s1) {
-                var copy = sp
-                copy.text = slice
-                outSpans.append(copy)
-            }
-        }
-        var shiftedHighlights = highlights
-        for i in shiftedHighlights.indices {
-            let r = shiftedHighlights[i].byteRange
-            shiftedHighlights[i].byteRange = shiftByte(r.lowerBound)..<shiftByte(r.upperBound)
-        }
-        var elNode: El<State> = rich(outSpans).font(style).color(color).wrap(.wrap).textHighlights(shiftedHighlights)
-        for t in tabs where t.pad > 0 {
-            elNode = elNode.uncopied((t.shownByte + 1)..<(t.shownByte + 1 + t.pad))
-        }
-        return elNode
+        return node.font(style).color(color).wrap(.wrap).textHighlights(highlights)
+    }
+
+    private func tabbedRich(
+        _ code: String, spans: CertifiedSpans = CertifiedSpans(), highlights: [TextHighlight],
+        style: TextStyle, color: Color
+    ) -> El<State> {
+        let shown = MarkdownPreparedCode(code, spans: spans, highlights: highlights, style: style)
+        var node: El<State> = rich(shown.text, shown.spans)
+        for range in shown.uncopied where !range.isEmpty { node = node.uncopied(range) }
+        return codeText(node, highlights: shown.highlights, style: style, color: color)
     }
 
     private func wrapsCode(index: Int, code: String) -> Bool {
@@ -10826,28 +12836,20 @@ private final class MarkdownRenderer<State> {
             ink = s.codeText ?? s.text
         }
 
-        let syntaxPrefix: String
-        if let source, source.open {
-            syntaxPrefix = utf8Slice(code, range: 0..<min(source.colouredBytes, code.utf8.count)) ?? ""
+        let highlights = makeTextHighlights(for: code, map: map)
+        let syntax = MarkdownCodeSyntax(
+            highlighter: view.config.syntaxHighlighter, style: s, streaming: view.config.isStreaming
+        )
+        let needsTabPad = !s.codeBlock.family.isMonospace && code.utf8.contains(9)
+        let content = code.isEmpty ? " " : code
+        var bodyNode: El<State>
+        if shell == nil, !needsTabPad, let spans = syntax.shared(code, source: source) {
+            bodyNode = codeText(rich(content, spans), highlights: highlights, style: s.codeBlock, color: ink)
         } else {
-            syntaxPrefix = code
+            let spans = shell == nil ? syntax.certified(code, source: source) : CertifiedSpans()
+            bodyNode = tabbedRich(content, spans: spans, highlights: highlights, style: s.codeBlock, color: ink)
         }
-
-        var spans: [TextSpan]
-        if s.highlight && shell == nil && (!view.config.syntaxHighlighter.isBuiltin || (lang.map { Syntax.known($0) } ?? false)) {
-            let colouredCount = syntaxPrefix.utf8.count
-            let highlights = view.config.syntaxHighlighter.highlight(language: lang, code: syntaxPrefix)
-            spans = s.syntax.spans(for: syntaxPrefix, highlights: highlights, defaultColor: ink, monospace: false)
-            if colouredCount < code.utf8.count,
-               let tail = utf8Slice(code, range: colouredCount..<code.utf8.count), !tail.isEmpty {
-                spans.append(TextSpan(tail, color: ink))
-            }
-        } else {
-            spans = [TextSpan(code.isEmpty ? " " : code, color: ink)]
-        }
-
-        let hls = makeTextHighlights(for: code, map: map)
-        var bodyNode = tabbedRich(code, spans: spans, highlights: hls, style: s.codeBlock, color: ink).byLine()
+        bodyNode = bodyNode.byLine()
         if wrapped || view.config.isScrollWide {
             bodyNode = bodyNode.wrapAnywhere().wrapGreedy()
         } else if view.config.wrapAnywhere {
@@ -10859,11 +12861,12 @@ private final class MarkdownRenderer<State> {
             .dir(.ltr)
             .wFull()
             .rounded(s.codeBlockRadius)
+            .clipRounded(s.codeBlockRadius)
             .bg(fill)
             .border(0.5, border)
             .borderLayout()
-        let frame: El<State> = view.config.isStreaming
-            ? codeFrame.clipRounded(s.codeBlockRadius).markdownGrowthCard(0, 36)
+        let frame: El<State> = view.config.hasStreamingMotion
+            ? codeFrame.markdownGrowthCard(0, 36)
             : codeFrame
 
         if view.config.isScrollWide {
@@ -10885,13 +12888,33 @@ private final class MarkdownRenderer<State> {
         return frame.px(s.codeBlockPad[0]).py(s.codeBlockPad[1]).child(applySelect(richCode.wFull()))
     }
 
+    /// Composite on the actual card. A translucent user tint can move its
+    /// luminance into the gap where even pure black and white miss a 7:1
+    /// target. In that case use the strongest attainable amount of the tint.
+    private func diffRowFill(_ tint: Color, on base: Color) -> Color {
+        let row = opaqueOver(tint, base)
+        func supportsInk(_ fill: Color) -> Bool {
+            max(Color.black.contrastRatio(with: fill), Color.white.contrastRatio(with: fill)) >= s.textFloor
+        }
+        guard tint.a > 0, tint.a < 1, !supportsInk(row), supportsInk(base) else { return row }
+        var low: Float = 0
+        var high: Float = 1
+        for _ in 0..<14 {
+            let mid = (low + high) * 0.5
+            if supportsInk(base.mix(with: row, t: mid)) { low = mid }
+            else { high = mid }
+        }
+        return base.mix(with: row, t: low)
+    }
+
     private func renderDiff(_ src: String, map: MarkdownSpanMap?) -> El<State> {
         let hls = makeTextHighlights(for: src, map: map)
         var c: El<State> = col().role(.code).dir(.ltr).wFull().py(s.codeBlockPad[1]).rounded(s.codeBlockRadius).bg(s.codeBlockFill).border(0.5, s.codeBlockBorder).borderLayout()
-            .markdownGrowthCard(s.codeBlockPad[1], s.codeBlockPad[1] * 2)
+        if view.config.streamingMotionEnabled { c = c.markdownGrowthCard(s.codeBlockPad[1], s.codeBlockPad[1] * 2) }
         var offset = 0
-        let rawLines = src.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let rawLines = src.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let last = max(0, rawLines.count - 1)
+        let baseFill = s.codeBlockFill.alpha(1)
         for (n, rawLine) in rawLines.enumerated() {
             let lineEnd = offset + rawLine.utf8.count
             let lineHLs: [TextHighlight] = hls.compactMap { hl in
@@ -10921,8 +12944,9 @@ private final class MarkdownRenderer<State> {
                 color = s.text
             }
             let shown = line.isEmpty ? " " : line
-            let spans = [TextSpan(shown, color: color)]
-            var lineText = tabbedRich(shown, spans: spans, highlights: lineHLs, style: s.codeBlock, color: color).wrapGreedy()
+            let fill = tint.map { diffRowFill($0, on: baseFill) } ?? baseFill
+            let ink = legible(color, fill, min: s.textFloor)
+            var lineText = tabbedRich(shown, highlights: lineHLs, style: s.codeBlock, color: ink).wrapGreedy()
             if view.config.wrapAnywhere {
                 lineText = lineText.wrapAnywhere()
             }
@@ -10932,21 +12956,50 @@ private final class MarkdownRenderer<State> {
                     .copyBreaks(n == 0 ? 2 : 1, n == last ? 2 : 1)
             )
             var r: El<State> = row().key("l\(n)").wFull().px(s.codeBlockPad[0]).child(lineNode)
-            if let tint { r = r.bg(tint) }
+            if tint != nil { r = r.bg(fill) }
             c = c.child(r)
         }
         return c
     }
 
-    private func renderMermaidBlock(_ src: String, source: MarkdownCodeSource?, map: MarkdownSpanMap?, index: Int) -> El<State> {
+    private func fenceContext(_ language: String, index: Int, open: Bool, width: Float?) -> FenceContext {
+        let config = view.config
+        return FenceContext(
+            language: language, style: s, ink: flow.ink ?? s.text,
+            availableWidth: width.map { max(0, $0 - flow.inset) },
+            streaming: config.isStreaming, streamingMotion: config.hasStreamingMotion,
+            open: open, scrollWide: config.isScrollWide, index: index
+        )
+    }
+
+    private func liftFence(_ card: El<Void>) -> El<State> {
+        let typed: El<State> = (card as? El<State>) ?? card.mapState(get: { () }, set: { _ in })
+        // Markdown assigns its own stable block or card key to the returned
+        // root. A keyed replacement keeps its identity inside that slot.
+        return typed.keyId == nil ? typed : col().wFull().child(typed)
+    }
+
+    private func renderMermaidBlock(_ src: String, source: MarkdownCodeSource?, map: MarkdownSpanMap?, index: Int, width: Float?) -> El<State> {
         let open = source?.open ?? false
-        let lines = open ? (utf8Slice(src, range: 0..<min(source?.colouredBytes ?? src.utf8.count, src.utf8.count)) ?? src) : src
-        if let diagram: El<State> = KitMermaid.diagram(lines, style: s, streaming: view.config.isStreaming, open: open) {
-            let labeled = diagram.key("card")
+        let live = view.config.isStreaming && open
+        let lines = live ? (utf8Slice(src, range: 0..<min(source?.colouredBytes ?? src.utf8.count, src.utf8.count)) ?? src) : src
+        let custom = view.config.rendererOverrides?.diagramRenderer ?? registry.hooks.diagramRenderer
+        let diagram: El<State>?
+        if let custom {
+            diagram = custom(lines, fenceContext("mermaid", index: index, open: open, width: width)).map(liftFence)
+        } else {
+            let fence = tail.fenceDocument.map {
+                FenceId(document: $0, index: index, offset: map?.segments.first?.src.lowerBound ?? 0)
+            }
+            diagram = KitMermaid.diagram(lines, style: s, streaming: view.config.isStreaming,
+                                         open: open, fence: fence)
+        }
+        if let diagram {
+            let labeled = (view.config.streamingMotionEnabled ? diagram : diagram.instantChanges().instantEntrances()).key("card")
             let framed = view.diagramFrameHandler?(labeled, MarkdownDiagramFrameContext(index: index, source: lines, open: open)) ?? labeled
             return col().wFull().transition(.none).child(framed)
         }
-        if open && view.config.isStreaming && mayDrawMermaid(lines) {
+        if custom == nil && open && view.config.isStreaming && mayDrawMermaid(lines) {
             return col().wFull().transition(.none)
         }
         return col().wFull().child(renderCode(src, source: source, map: map, wrapped: false).key("source"))
@@ -11055,18 +13108,13 @@ private final class MarkdownRenderer<State> {
 
     private static var widestFirstCellGrow: Float { 1_048_576.0 }
 
-    private func renderTable(
-        _ t: MarkdownTableAST,
-        pre: MarkdownPreTable?,
-        headMaps: [MarkdownSpanMap],
-        rowMaps: [[MarkdownSpanMap]],
-        topLevel: Bool
-    ) -> El<State> {
+    func tableGeometry(_ data: MarkdownTableRows, topLevel: Bool) -> MarkdownTableGeometry {
+        let t = data.table
         let center = topLevel && s.proseCenter && s.proseWidth != nil
         let n = max(t.align.count, max(t.head.count, 1))
         let settledCount = (t.open && view.config.isStreaming) ? max(0, t.rows.count - 1) : t.rows.count
-        let settledRows = Array(t.rows.prefix(settledCount))
-        let colWidths = measureTableColumns(t, pre: pre, colCount: n, settledRows: settledRows)
+        let settledRows = t.rows.prefix(settledCount)
+        let colWidths = measureTableColumns(t, preBlock: data.preBlock, colCount: n, settledRows: settledRows)
         let total = colWidths.natural.reduce(0, +)
 
         let ring: Color? = s.tableFrame?.ring ?? s.tableOutline
@@ -11083,14 +13131,114 @@ private final class MarkdownRenderer<State> {
                 target = textW
             }
             let avail = max(0, target - 2 * inset)
-            let widths = autoLayoutColumns(natural: colWidths.natural, fit: colWidths.fit, avail: avail, fullWidth: s.tableFullWidth, shrink: s.tableShrink)
+            let widths = MarkdownTableGeometry.autoLayoutColumns(natural: colWidths.natural, fit: colWidths.fit, avail: avail, fullWidth: s.tableFullWidth, shrink: s.tableShrink)
             let over = widths.reduce(0, +) > avail + 0.5
             return (widths, over)
         }
-        let fixedWidths = fixed?.widths
+        return MarkdownTableGeometry(
+            cols: colWidths, fixed: fixed, center: center, ring: ring, fill: fill, inset: inset,
+            dir: MarkdownBidi.tableDirection(t)
+        )
+    }
 
-        var frame: El<State> = col().wFull().p(inset)
+    func headRow(_ data: MarkdownTableRows, _ g: MarkdownTableGeometry) -> El<State> {
+        let table = data.table
+        let pad = s.tableHeadPad ?? s.tablePad
+        let base = s.tableFont ?? s.body
+        let raw = TextStyle(size: base.size, weight: s.tableHeadWeight ?? s.strongWeight,
+                            lineHeight: base.lineHeight, family: base.family, features: base.features)
+        let font = s.tableTabular ? raw.tabularNums(true) : raw
+        let card = s.tableBody != nil
+        let clip = g.ring != nil && !(card && g.fixed != nil)
+        let r: Float = card && g.ring == nil ? 0 : max(0, 6 - g.inset)
+        let b: Float = !card && table.rows.isEmpty ? r : 0
+
+        func build() -> El<State> {
+            let row = renderTableRow(
+                cells: table.head, maps: data.headMaps, table: table, tableDir: g.dir,
+                widths: g.fixed?.widths, natural: g.cols.natural, minWidths: g.cols.min,
+                font: font, color: s.tableHeadText, pad: pad, cellRole: .columnHeader
+            ).key("th")
+            if card { return clip ? row.clipCorners(tl: r, tr: r, br: 0, bl: 0) : row.clipSoft(0) }
+            let filled = row.bg(s.tableHeadFill)
+            return clip ? filled.clipCorners(tl: r, tr: r, br: b, bl: b) : filled
+        }
+        guard let digest = settledTableRowDigest(
+            cells: table.head, pre: data.pre?.head, maps: data.headMaps, align: table.align, tableDir: g.dir,
+            natural: g.cols.natural, minWidths: g.cols.min, widths: g.fixed?.widths,
+            font: font, color: s.tableHeadText, pad: pad, cellRoleTag: 1, key: "th",
+            extraTag: card ? 1 : 3, extraBool: clip, extraA: r, extraB: b, liveCols: view.config.hasStreamingMotion
+        ) else { return build() }
+        return cachedSubtree(digest) {
+            Markdown.noteBlockBuild()
+            return build()
+        }
+    }
+
+    func bodyRow(_ data: MarkdownTableRows, _ g: MarkdownTableGeometry, index i: Int) -> El<State> {
+        let table = data.table
+        let key = "r\(i)", cells = table.rows[i]
+        let maps = data.rowMaps.indices.contains(i) ? data.rowMaps[i] : []
+        let pre = data.pre.flatMap { $0.rows.indices.contains(i) ? $0.rows[i] : nil }
+        let base = s.tableFont ?? s.body
+        let font = s.tableTabular ? base.tabularNums(true) : base
+        let card = s.tableBody != nil, last = i + 1 == table.rows.count
+        let rounded = !card && last && g.ring != nil && s.tableRowHover != nil
+        let r = rounded ? max(0, 6 - g.inset) : 0
+
+        func build() -> El<State> {
+            var row = renderTableRow(
+                cells: cells, maps: maps, table: table, tableDir: g.dir, widths: g.fixed?.widths,
+                natural: g.cols.natural, minWidths: g.cols.min, font: font, color: s.text, pad: s.tablePad,
+                cellRole: .gridCell
+            ).key(key)
+            if let hover = s.tableRowHover {
+                row = row.hover(hover)
+                if let motion = s.hoverMotion { row = row.tokenHoverMotion(motion.enter, motion.exit) }
+            }
+            if card && !last { return row.borderSides(bottom: 0.5, color: s.tableRule).borderLayout() }
+            return rounded ? row.clipCorners(tl: 0, tr: 0, br: r, bl: r) : row
+        }
+        guard !view.config.isStreaming || !table.open || !last,
+              let digest = settledTableRowDigest(
+                cells: cells, pre: pre, maps: maps, align: table.align, tableDir: g.dir,
+                natural: g.cols.natural, minWidths: g.cols.min, widths: g.fixed?.widths,
+                font: font, color: s.text, pad: s.tablePad, cellRoleTag: 2, key: key,
+                extraTag: card ? 2 : 4, extraBool: card ? !last : rounded, extraA: r,
+                liveCols: view.config.hasStreamingMotion
+              ) else { return build() }
+        return cachedSubtree(digest) {
+            Markdown.noteBlockBuild()
+            return build()
+        }
+    }
+
+    private func tableRule(before: Int?, empty: Bool) -> El<State> {
+        MarkdownTableRows.rule(before: before, empty: empty, style: s, live: view.config.hasStreamingMotion)
+    }
+
+    private func renderTable(
+        _ t: MarkdownTableAST,
+        pre: MarkdownPreBlock?,
+        headMaps: [MarkdownSpanMap],
+        rowMaps: [[MarkdownSpanMap]],
+        topLevel: Bool
+    ) -> El<State> {
+        let data = MarkdownTableRows(table: t, preBlock: pre, headMaps: headMaps, rowMaps: rowMaps)
+        let geometry = tableGeometry(data, topLevel: topLevel)
+        let total = geometry.cols.natural.reduce(0, +)
+        let center = geometry.center
+        let inset = geometry.inset, fill = geometry.fill, ring = geometry.ring
+        let fixed = geometry.fixed
+
+        let stationaryBody = fixed != nil && s.tableBody != nil
+        var frame: El<State> = col().wFull()
         var decor: El<State> = col().role(.table).wFull()
+        if stationaryBody {
+            decor = decor.p(inset)
+        } else {
+            frame = frame.p(inset)
+        }
         if fixed == nil {
             frame = frame.role(.table)
         }
@@ -11105,13 +13253,15 @@ private final class MarkdownRenderer<State> {
             }
         }
         if let ring {
-            if fixed != nil {
-                decor = decor.rounded(6).border(0.5, ring)
-            } else {
-                frame = frame.rounded(6).border(0.5, ring)
+            func ringed(_ element: El<State>) -> El<State> {
+                let rounded = element.rounded(6)
+                guard s.tableFrame != nil else { return rounded.border(0.5, ring) }
+                return rounded.shadow(Shadow(y: 0, blur: 0, spread: 0.5, color: ring, inset: true))
             }
+            if fixed != nil { decor = ringed(decor) }
+            else { frame = ringed(frame) }
         }
-        if view.config.isStreaming {
+        if view.config.hasStreamingMotion {
             if fixed != nil {
                 decor = decor.markdownGrowthCard(0, 38)
                 frame = frame.markdownGrowthCard(0, 38)
@@ -11119,147 +13269,54 @@ private final class MarkdownRenderer<State> {
                 frame = frame.markdownGrowthCard(0, 38)
             }
         }
-        // Column motion only while an open table streams in (upstream d869c611b).
-        let liveCols = view.config.isStreaming && t.open
+        let liveCols = view.config.hasStreamingMotion
 
-        let headPad = s.tableHeadPad ?? s.tablePad
-        let baseTableFont = s.tableFont ?? s.body
-        let rawHeadFont = TextStyle(size: baseTableFont.size, weight: s.tableHeadWeight ?? s.strongWeight, lineHeight: baseTableFont.lineHeight, family: baseTableFont.family, features: baseTableFont.features)
-        let headFont = s.tableTabular ? rawHeadFont.tabularNums(true) : rawHeadFont
-        let bodyFont = s.tableTabular ? baseTableFont.tabularNums(true) : baseTableFont
-        let tableDir = MarkdownBidi.tableDirection(t)
-
-        func buildHead() -> El<State> {
-            renderTableRow(cells: t.head, maps: headMaps, table: t, widths: fixedWidths, natural: colWidths.natural, minWidths: colWidths.min, font: headFont, color: s.tableHeadText, pad: headPad, cellRole: .columnHeader).key("th")
-        }
-
-        func buildRow(_ i: Int, _ cells: [MarkdownInline]) -> El<State> {
-            let rmap = i < rowMaps.count ? rowMaps[i] : []
-            var rowEl = renderTableRow(cells: cells, maps: rmap, table: t, widths: fixedWidths, natural: colWidths.natural, minWidths: colWidths.min, font: bodyFont, color: s.text, pad: s.tablePad, cellRole: .gridCell).key("r\(i)")
-            if let hoverBg = s.tableRowHover {
-                rowEl = rowEl.hover(hoverBg)
-                if let hm = s.hoverMotion {
-                    rowEl = rowEl.tokenHoverMotion(hm.enter, hm.exit)
-                }
-            }
-            return rowEl
-        }
-
+        frame = frame.child(headRow(data, geometry))
+        let round = ring != nil || fill != nil
+        var viewportCorners = SIMD4<Float>(repeating: round ? 6 : 0)
         if let bodyLook = s.tableBody {
-            let round = ring != nil || fill != nil
-            let r = max(0, 6.0 - inset)
-            func styleHead(_ h: El<State>) -> El<State> {
-                round ? h.clipCorners(tl: r, tr: r, br: 0, bl: 0) : h.clipSoft(0)
-            }
-            let headRow: El<State>
-            if let digest = settledTableRowDigest(
-                cells: t.head, pre: pre?.head, maps: headMaps, align: t.align, tableDir: tableDir,
-                natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
-                font: headFont, color: s.tableHeadText, pad: headPad, cellRoleTag: 1, key: "th",
-                extraTag: 1, extraBool: round, extraA: r, liveCols: liveCols
-            ) {
-                headRow = cachedSubtree(digest) {
-                    Markdown.noteBlockBuild()
-                    return styleHead(buildHead())
-                }
-            } else {
-                headRow = styleHead(buildHead())
-            }
-            frame = frame.child(headRow)
+            let r: Float = round ? max(0, 6 - inset) : 0
+            let bottom = t.rows.isEmpty ? r : bodyLook.radius
+            viewportCorners = SIMD4(r, r, bottom, bottom)
             if !t.rows.isEmpty {
                 var rowsCol: El<State> = col().key("tbc").wFull().clipRounded(bodyLook.radius)
-                for (i, cells) in t.rows.enumerated() {
-                    let bordered = i + 1 < t.rows.count
-                    let settled = !view.config.isStreaming || !t.open || bordered
-                    let rmap = i < rowMaps.count ? rowMaps[i] : []
-                    let rpre: MarkdownPreRow? = pre.flatMap { i < $0.rows.count ? $0.rows[i] : nil }
-                    let rkey = "r\(i)"
-                    func styledRow() -> El<State> {
-                        let rowEl = buildRow(i, cells)
-                        return bordered ? rowEl.borderSides(bottom: 0.5, color: s.tableRule).borderLayout() : rowEl
-                    }
-                    let rowEl: El<State>
-                    if settled, let digest = settledTableRowDigest(
-                        cells: cells, pre: rpre, maps: rmap, align: t.align, tableDir: tableDir,
-                        natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
-                        font: bodyFont, color: s.text, pad: s.tablePad, cellRoleTag: 2, key: rkey,
-                        extraTag: 2, extraBool: bordered, liveCols: liveCols
-                    ) {
-                        rowEl = cachedSubtree(digest) {
-                            Markdown.noteBlockBuild()
-                            return styledRow()
-                        }
-                    } else {
-                        rowEl = styledRow()
-                    }
-                    rowsCol = rowsCol.child(rowEl)
+                for i in t.rows.indices {
+                    rowsCol = rowsCol.child(bodyRow(data, geometry, index: i))
                 }
-                let rowsBody = view.config.isStreaming ? rowsCol.markdownGrowthCard(inset, 0) : rowsCol
-                var card: El<State> = col().key("tb").wFull().rounded(bodyLook.radius).bg(bodyLook.fill)
-                if view.config.isStreaming { card = card.markdownGrowthCard(inset, 0) }
-                frame = frame.child(card.shadows(bodyLook.shadows).child(rowsBody))
+                var rows = tableMotion(rowsCol, liveCols)
+                if liveCols { rows = rows.markdownGrowthCard(inset, 0) }
+                if stationaryBody {
+                    var background: El<State> = el().key("tb").pin(top: 0, right: inset, left: inset)
+                        .spanYOf("tbc").rounded(bodyLook.radius).bg(bodyLook.fill).a11yHidden()
+                    background = tableMotion(background, liveCols)
+                    if liveCols { background = background.markdownGrowthCard(inset, 0) }
+                    decor = decor.child(background.shadows(bodyLook.shadows))
+                    frame = frame.child(rows.clipInScroll())
+                } else {
+                    var card: El<State> = col().key("tb").wFull().rounded(bodyLook.radius).bg(bodyLook.fill)
+                    card = tableMotion(card, liveCols)
+                    if liveCols { card = card.markdownGrowthCard(inset, 0) }
+                    frame = frame.child(card.shadows(bodyLook.shadows).child(rows))
+                }
             }
         } else {
             if fixed == nil {
                 frame = ring != nil ? frame.clipRounded(6.0) : frame.clipSoft(0.0)
             }
-            let r = max(0, 6.0 - inset)
-            let b = t.rows.isEmpty ? r : 0.0
-            func styleHead(_ h: El<State>) -> El<State> {
-                let filled = h.bg(s.tableHeadFill)
-                return ring != nil ? filled.clipCorners(tl: r, tr: r, br: b, bl: b) : filled
+            for i in t.rows.indices {
+                frame = frame.child(tableRule(before: i, empty: false)).child(bodyRow(data, geometry, index: i))
             }
-            let headRow: El<State>
-            if let digest = settledTableRowDigest(
-                cells: t.head, pre: pre?.head, maps: headMaps, align: t.align, tableDir: tableDir,
-                natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
-                font: headFont, color: s.tableHeadText, pad: headPad, cellRoleTag: 1, key: "th",
-                extraTag: 3, extraBool: ring != nil, extraA: r, extraB: b, liveCols: liveCols
-            ) {
-                headRow = cachedSubtree(digest) {
-                    Markdown.noteBlockBuild()
-                    return styleHead(buildHead())
-                }
-            } else {
-                headRow = styleHead(buildHead())
-            }
-            frame = frame.child(headRow)
-            for (i, cells) in t.rows.enumerated() {
-                let sepColor = (i == 0 ? s.tableHeadRule : nil) ?? s.tableRule
-                frame = frame.child(el().key("s\(i)").wFull().h(0.5).bg(sepColor).a11yHidden())
-                let settled = !view.config.isStreaming || !t.open || i + 1 < t.rows.count
-                let rmap = i < rowMaps.count ? rowMaps[i] : []
-                let rpre: MarkdownPreRow? = pre.flatMap { i < $0.rows.count ? $0.rows[i] : nil }
-                let rkey = "r\(i)"
-                let roundBottom = ring != nil && s.tableRowHover != nil && i + 1 == t.rows.count
-                func styleRow(_ rowEl: El<State>) -> El<State> {
-                    roundBottom ? rowEl.clipCorners(tl: 0, tr: 0, br: r, bl: r) : rowEl
-                }
-                let rowEl: El<State>
-                if settled, let digest = settledTableRowDigest(
-                    cells: cells, pre: rpre, maps: rmap, align: t.align, tableDir: tableDir,
-                    natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
-                    font: bodyFont, color: s.text, pad: s.tablePad, cellRoleTag: 2, key: rkey,
-                    extraTag: 4, extraBool: roundBottom, extraA: roundBottom ? r : 0, liveCols: liveCols
-                ) {
-                    rowEl = cachedSubtree(digest) {
-                        Markdown.noteBlockBuild()
-                        return styleRow(buildRow(i, cells))
-                    }
-                } else {
-                    rowEl = styleRow(buildRow(i, cells))
-                }
-                frame = frame.child(rowEl)
-            }
-            if ring == nil {
-                frame = frame.child(el().key("s-end").wFull().h(0.5).bg((t.rows.isEmpty ? s.tableHeadRule : nil) ?? s.tableRule).a11yHidden())
-            }
+            if ring == nil { frame = frame.child(tableRule(before: nil, empty: t.rows.isEmpty)) }
         }
 
         if let fixed {
             let wTotal = fixed.widths.reduce(0, +)
             let cardW = wTotal + 2 * inset
-            return renderWideTableFrame(decor: decor, rows: frame.w(cardW), over: fixed.over, cap: center ? cardW : nil)
+            if !s.tableFullWidth { decor = decor.maxW(cardW) }
+            return renderWideTableFrame(
+                decor: decor, rows: frame.w(stationaryBody ? wTotal : cardW), over: fixed.over,
+                cap: center ? cardW : nil, corners: viewportCorners, liveCols: liveCols
+            )
         }
         let cardW = total + 2 * inset
         let proseCap: Float? = (center ? s.proseWidth : nil).map { s.tableFullWidth ? max(cardW, $0) : cardW }
@@ -11269,41 +13326,64 @@ private final class MarkdownRenderer<State> {
             if s.tableFade > 0 {
                 viewport = viewport.scrollEdgeFade(s.tableFade)
             }
-            var outer: El<State> = col().role(.table).wFull()
+            // The document assigns a block key to the root. Keep the Swift
+            // scroll key stable on a separate viewport for programmatic access.
+            var outer: El<State> = col().wFull()
             if let cap = proseCap {
                 outer = outer.maxW(cap).selfCenter()
+            } else if !s.tableFullWidth {
+                outer = outer.maxW(cardW)
             }
-            return outer.child(viewport.child(frame))
+            let scroller = tableMotion(viewport, liveCols).child(tableMotion(frame, liveCols))
+            return tableRootMotion(outer, liveCols).child(scroller)
         }
         if let cap = proseCap {
             frame = frame.maxW(cap).selfCenter()
         }
-        return frame
+        return tableRootMotion(frame, liveCols)
     }
 
-    /// `rows`, a table sized to `textWidth`, scrolling sideways in `decor` when `over` it, with
-    /// the style's horizontal scroll bar in room under it (`markdown/table.rs::wide_frame`).
-    private func renderWideTableFrame(decor: El<State>, rows: El<State>, over: Bool, cap: Float?) -> El<State> {
-        let sizedDecor = cap.map { decor.maxW($0).selfCenter() } ?? decor
-        var viewport: El<State> = col().key("scroll").wFull().scrollX().clipRounded(6.0)
-        if view.config.isStreaming {
-            viewport = viewport.markdownGrowthCard(0, 38)
+    /// The row, text, rules, viewport and shadow share one spring, including
+    /// the frame where the last row closes. An instant layout still lets a
+    /// running spring finish when the final target has not changed.
+    private func tableMotion(_ element: El<State>, _ live: Bool) -> El<State> {
+        MarkdownTableRows.motion(element, live: live)
+    }
+
+    private func tableRootMotion(_ element: El<State>, _ live: Bool) -> El<State> {
+        MarkdownTableRows.motion(element, live: live, root: true)
+    }
+
+    private func renderWideTableFrame(
+        decor: El<State>, rows: El<State>, over: Bool, cap: Float?, corners: SIMD4<Float>, liveCols: Bool
+    ) -> El<State> {
+        let sized = cap.map { decor.maxW($0).selfCenter() } ?? decor
+        let root = tableRootMotion(sized, liveCols)
+        var viewport: El<State> = col().key("scroll").wFull().scrollX()
+        if corners == .zero {
+            viewport = viewport.clipSoft(0)
+        } else {
+            viewport = viewport.clipCorners(tl: corners.x, tr: corners.y, br: corners.z, bl: corners.w)
         }
-        if s.tableFade > 0 {
-            viewport = viewport.scrollEdgeFade(s.tableFade)
+        if liveCols { viewport = viewport.markdownGrowthCard(0, 38) }
+        if s.tableFade > 0 { viewport = viewport.scrollEdgeFade(s.tableFade) }
+        viewport = tableMotion(viewport, liveCols).child(tableMotion(rows, liveCols))
+        guard let colors = s.tableBar, colors.count >= 2 else { return root.child(viewport) }
+        // Reserve the same path even before overflow so live column springs
+        // survive the transition into a scrollable table.
+        if !over {
+            let wrapped = viewport.wrapScrollArea(file: "markdown/table", line: 0, column: 0)
+            return root.child(tableMotion(wrapped.outer, liveCols).child(wrapped.viewport))
         }
-        viewport = viewport.child(rows)
-        guard over, let barColors = s.tableBar, barColors.count >= 2 else {
-            return sizedDecor.child(viewport)
-        }
-        let bar = KitScrollBarStyle.native(thumb: barColors[0], thumbHover: barColors[1]).horizontal()
-        return sizedDecor.child(viewport.scrollBarStyled(bar).pb(bar.resolvedStripWidth))
+        let bar = KitScrollBarStyle.tableOverlay(thumb: colors[0], thumbHover: colors[1]).horizontal()
+        return root.child(tableMotion(viewport.scrollBarStyled(bar), liveCols))
     }
 
     private func renderTableRow(
         cells: [MarkdownInline],
         maps: [MarkdownSpanMap],
         table: MarkdownTableAST,
+        tableDir: MarkdownDirection?,
         widths: [Float]?,
         natural: [Float],
         minWidths: [Float],
@@ -11314,24 +13394,24 @@ private final class MarkdownRenderer<State> {
     ) -> El<State> {
         let total = natural.reduce(0, +)
         var r: El<State> = row().role(.row).wFull()
-        let tableDir = MarkdownBidi.tableDirection(table)
         let widestFirst = widths == nil && !view.config.isScrollWide && s.tableShrink == .widestFirst
         let full = s.tableFullWidth && total > 0
-        let liveCols = view.config.isStreaming && table.open
-        let colSpring = Spring(duration: 0.20, bounce: 0.0)
+        let liveCols = view.config.hasStreamingMotion
+        r = tableMotion(r, liveCols)
         func withColRule(_ e: El<State>, _ c: Color?) -> El<State> {
             guard let c else { return e }
             let rule: El<State> = el()
                 .key("rule")
-                .pin(top: 0, right: tableDir == .rtl ? 0 : nil, bottom: 0, left: tableDir == .rtl ? nil : 0)
+                // Logical start mirrors with the table, independent of the cell text direction.
+                .pin(top: 0, bottom: 0, left: 0)
                 .w(0.5)
                 .bg(c)
                 .a11yHidden()
-            return e.child(rule)
+            return e.child(tableMotion(rule, liveCols))
         }
         for j in 0..<natural.count {
             let rawInl = j < cells.count ? cells[j] : MarkdownInline()
-            let inl = withCodeLinks(rawInl)
+            let (inl, codeLinks) = resolveLinks(rawInl)
             let m = j < maps.count ? maps[j] : nil
             let colAlign = (s.tableAlign && j < table.align.count) ? table.align[j] : .start
             var align = colAlign
@@ -11341,15 +13421,43 @@ private final class MarkdownRenderer<State> {
                 if align == .start { align = .end }
                 else if align == .end { align = .start }
             }
-            let spans = buildResolvedTextSpans(inl, font: font, baseColor: color)
-            var cellText: El<State> = rich(spans).font(font).color(color).textAlign(align.textAlign).wrap(view.config.isScrollWide ? .noWrap : .wrap).wrapGreedy()
+            let kind: InlineBlockKind = cellRole == .columnHeader ? .tableHeader : .tableCell
+            let shortcuts = MarkdownShortcuts(inl, style: s, streaming: view.config.isStreaming)
+            let decor = inlineDecorations(inl, shortcuts: shortcuts, kind: kind, font: font, color: color)
+            let pills = view.config.linkPolicy.chips(inl)
+            let rendered = buildResolvedTextSpans(inl, codeLinks: codeLinks, shortcuts: shortcuts, pills: pills, font: font, baseColor: color)
+            let spans = decor?.styled(rendered.spans, in: inl.text, font: font) ?? rendered.spans
+            // Keep the shaped line independent of the moving width when it is guaranteed
+            // to fit at either endpoint. Other cells still need full word wrapping, even
+            // in scroll-wide tables (replacement icons and chips affect the line width).
+            let leftPad = (j == 0 && s.tableFlushLeft) ? 0 : pad[0]
+            let minimum: Float
+            if let widths, j < widths.count { minimum = widths[j] }
+            else { minimum = view.config.isScrollWide ? natural[j] : minWidths[j] }
+            let available = max(0, minimum - leftPad - pad[0])
+            let singleLineAligned = (align != .start || (dir ?? tableDir) == .rtl)
+                && !view.config.wrapAnywhere && !inl.text.isEmpty && !inl.text.contains("\n")
+                && decor == nil && shortcuts.isEmpty && pills.chips.isEmpty
+                && !hasLinkIcon(inl: inl, codeLinks: codeLinks, pills: pills)
+                && view.config.emojiFn == nil && !inl.spans.contains { $0.style == .math }
+                && TextMeasure.contentWidths(inl.text, spans: spans, style: rendered.style).1 <= available + 0.001
+            var cellText: El<State> = rich(spans).font(rendered.style).color(color).textAlign(align.textAlign)
+                .wrap(singleLineAligned ? .noWrap : .wrap).wrapGreedy(!singleLineAligned)
             if view.config.wrapAnywhere {
                 cellText = cellText.wrapAnywhere()
             }
             cellText = withMath(cellText, inl: inl, font: font, ink: color)
             cellText = withEmoji(cellText, inl: inl, font: font)
             let rawContent: El<State> = withReveal(cellText).wFull()
-            let content = selectInline(bidi.isolate(rawContent).markdownDirection(dir), inl: inl, map: m)
+            let selected = selectInline(bidi.isolate(rawContent).markdownDirection(dir), inl: inl, codeLinks: codeLinks, pills: pills,
+                                        shortcuts: shortcuts, decor: decor, font: font, color: color, map: m)
+            var content = decor?.applying(to: selected, text: inl.text, selectable: view.config.isSelectable) ?? selected
+            content = tableMotion(content, liveCols)
+            if !liveCols {
+                for i in content.children.indices where content.children[i].layoutAnim == nil {
+                    content.children[i].layoutAnim = .instant
+                }
+            }
             var cell: El<State> = col().key("c\(j)").role(cellRole)
             if let fixed = widths, j < fixed.count {
                 cell = cell.w(fixed[j])
@@ -11364,20 +13472,16 @@ private final class MarkdownRenderer<State> {
             } else {
                 cell = cell.w(natural[j]).shrink(1).minW(minWidths[j])
             }
-            let leftPad = (j == 0 && s.tableFlushLeft) ? 0 : pad[0]
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column. Columns glide only while an open table streams.
             cell = cell.pl(leftPad).pr(pad[0]).py(pad[1]).clipSoft(0.0)
-            if liveCols {
-                cell = cell.animateLayout().animatedChanges().frameMotion(colSpring)
-            }
-            cell = cell.child(content)
+            cell = tableMotion(cell, liveCols).child(content)
             let colRule: Color? = j > 0 ? s.tableColRule : nil
             if widestFirst && full {
                 let share = natural[j] / total
                 func gapEl(_ key: String, _ g: Float) -> El<State> {
                     let gap: El<State> = el().key(key).grow(g).a11yHidden()
-                    return liveCols ? gap.animateLayout().animatedChanges().frameMotion(colSpring) : gap
+                    return tableMotion(gap, liveCols)
                 }
                 switch colAlign {
                 case .start:
@@ -11397,50 +13501,91 @@ private final class MarkdownRenderer<State> {
         return r
     }
 
-    /// Column widths from the header and every settled row, backed by 128-bit `WIDTHS` and per-row
-    /// `ROW_WIDTHS` caches so streaming appends measure only the newly settled row (`O(1)` per row, #1130).
+    /// Measure all streaming and small tables exactly. For a large settled
+    /// table, sample body cells without changing row content or wrapping.
     private func measureTableColumns(
         _ t: MarkdownTableAST,
-        pre: MarkdownPreTable?,
+        preBlock: MarkdownPreBlock?,
         colCount n: Int,
-        settledRows: [[MarkdownInline]]
+        settledRows: ArraySlice<[MarkdownInline]>
     ) -> MarkdownTableColumns {
         let rawTableFont = s.tableFont ?? s.body
         let baseFont = s.tableTabular ? rawTableFont.tabularNums(true) : rawTableFont
         let rawHeadFont = TextStyle(size: rawTableFont.size, weight: s.tableHeadWeight ?? s.strongWeight, lineHeight: rawTableFont.lineHeight, family: rawTableFont.family, features: rawTableFont.features)
         let headFont = s.tableTabular ? rawHeadFont.tabularNums(true) : rawHeadFont
-        let epoch = Rune.fontEpoch()
         let headPad = s.tableHeadPad ?? s.tablePad
 
-        let headRKey = tableRowWidthKey(cells: t.head, pre: pre?.head, colCount: n, font: headFont, epoch: epoch)
-        var bodyRKeys: [MarkdownDigest128] = []
-        bodyRKeys.reserveCapacity(settledRows.count)
-        for (i, row) in settledRows.enumerated() {
-            let rpre: MarkdownPreRow? = pre.flatMap { i < $0.rows.count ? $0.rows[i] : nil }
-            bodyRKeys.append(tableRowWidthKey(cells: row, pre: rpre, colCount: n, font: baseFont, epoch: epoch))
-        }
-
-        var kh = MarkdownPairHasher()
-        kh.writeInt(n)
-        kh.writeDigest(headRKey)
-        kh.writeInt(bodyRKeys.count)
-        for rk in bodyRKeys { kh.writeDigest(rk) }
-        kh.writeFloat(s.tableMinColumn)
-        kh.writeInt(s.tablePad.count)
-        for p in s.tablePad { kh.writeFloat(p) }
-        kh.writeInt(headPad.count)
-        for p in headPad { kh.writeFloat(p) }
-        kh.writeBool(s.tableFlushLeft)
-        let tableKey = kh.finish128()
-
-        let caches = MarkdownTableWidthCaches.shared
-        if let hit = caches.widths.get(tableKey),
-           hit.natural.count == n && hit.min.count == n && hit.fit.count == n {
+        // An unkeyed inline handler runs for each measurement. In this case,
+        // avoid hashing each cell and invoking its link resolvers for a cache
+        // that would never be read.
+        let caches = view.canMemoInline ? MarkdownTableWidthCaches.shared : nil
+        let pre = preBlock?.table
+        let sampled = !view.config.isStreaming && settledRows.count > 32
+        let epoch = caches == nil ? 0 : Rune.fontEpoch()
+        var tableHash = MarkdownPairHasher()
+        var fastKey: MarkdownDigest128?
+        func lookup(_ key: MarkdownDigest128) -> MarkdownTableColumns? {
+            guard let hit = caches?.widths.get(key), hit.natural.count == n,
+                  hit.min.count == n, hit.fit.count == n else { return nil }
             return hit
         }
+        if caches != nil {
+            tableHash.writeInt(n)
+            tableHash.writeBool(sampled)
+            tableHash.writeInt(settledRows.count)
+            tableHash.writeFloat(s.tableMinColumn)
+            tableHash.writeInt(s.tablePad.count)
+            for p in s.tablePad { tableHash.writeFloat(p) }
+            tableHash.writeInt(headPad.count)
+            for p in headPad { tableHash.writeFloat(p) }
+            tableHash.writeBool(s.tableFlushLeft)
+            // A repeat lookup must return before scanning or hashing tail cells.
+            if settledRows.count == t.rows.count, let preBlock, pre?.rows.count == settledRows.count {
+                fastKey = tableWidthDigest(preBlock, head: headFont, body: baseFont, epoch: epoch, key: tableHash)
+                if let fastKey, let hit = lookup(fastKey) {
+                    Markdown.noteTableSample(0, scanned: false)
+                    return hit
+                }
+            }
+        }
 
-        func measureRow(_ cells: [MarkdownInline], rkey: MarkdownDigest128, font: TextStyle) -> MarkdownTableRowWidths {
-            if let hit = caches.rowWidths.get(rkey),
+        let indices = sampled ? MarkdownTableRows.sampleIndices(settledRows, columns: n) : nil
+        let bodyCount = indices?.count ?? settledRows.count
+        let keys: (table: MarkdownDigest128, head: MarkdownDigest128, body: [MarkdownDigest128])?
+        if caches != nil {
+            let headRKey = tableRowWidthKey(cells: t.head, pre: pre?.head, colCount: n, font: headFont, epoch: epoch, header: true)
+            var bodyRKeys: [MarkdownDigest128] = []
+            bodyRKeys.reserveCapacity(bodyCount)
+            for slot in 0..<bodyCount {
+                let i = indices?[slot] ?? slot
+                let rpre: MarkdownPreRow? = pre.flatMap { i < $0.rows.count ? $0.rows[i] : nil }
+                bodyRKeys.append(tableRowWidthKey(cells: settledRows[i], pre: rpre, colCount: n, font: baseFont, epoch: epoch))
+            }
+            if let fastKey {
+                keys = (fastKey, headRKey, bodyRKeys)
+            } else {
+                tableHash.writeByte(0)
+                if let indices {
+                    tableHash.writeInt(indices.count)
+                    for i in indices { tableHash.writeInt(i) }
+                }
+                tableHash.writeDigest(headRKey)
+                tableHash.writeInt(bodyRKeys.count)
+                for rk in bodyRKeys { tableHash.writeDigest(rk) }
+                let tableKey = tableHash.finish128()
+                if let hit = lookup(tableKey) {
+                    Markdown.noteTableSample(0, scanned: sampled)
+                    return hit
+                }
+                keys = (tableKey, headRKey, bodyRKeys)
+            }
+        } else {
+            keys = nil
+        }
+        Markdown.noteTableSample(bodyCount, scanned: sampled)
+
+        func measureRow(_ cells: [MarkdownInline], rkey: MarkdownDigest128?, font: TextStyle, header: Bool) -> MarkdownTableRowWidths {
+            if let caches, let rkey, let hit = caches.rowWidths.get(rkey),
                hit.natural.count == n && hit.fit.count == n {
                 return hit
             }
@@ -11449,30 +13594,49 @@ private final class MarkdownRenderer<State> {
             var fit = Array(repeating: Float(0), count: n)
             for j in 0..<min(n, cells.count) {
                 let inl = cells[j]
-                if inl.text.isEmpty { continue }
-                let spans = buildTextSpans(inl, font: font, baseColor: s.text)
-                let rawWidths = TextMeasure.contentWidths(inl.text, spans: spans, style: font)
-                let (minW, maxW) = emojiContentWidths(inl, font: font, widths: rawWidths)
-                // Closed code spans keep their non-hanging `closePad` in `inl.text`; only an open
-                // streaming code span whose closing pad was dropped still needs `inlineCodePad`.
-                let textLen = inl.text.utf8.count
-                let openEnd = inl.spans.contains { sp in
-                    sp.style == .code && sp.end >= textLen && !inl.links.contains { $0.start <= sp.start && sp.end <= $0.end }
+                if inl.text.isEmpty && view.inlineTextHandler == nil { continue }
+                let color = header ? s.tableHeadText : s.text
+                let (resolved, codeLinks) = resolveLinks(inl)
+                let shortcuts = MarkdownShortcuts(resolved, style: s, streaming: view.config.isStreaming)
+                let decor = inlineDecorations(resolved, shortcuts: shortcuts, kind: header ? .tableHeader : .tableCell, font: font, color: color)
+                if inl.text.isEmpty, decor?.boxes.isEmpty != false { continue }
+                let pills = view.config.linkPolicy.chips(resolved)
+                let rendered = buildResolvedTextSpans(resolved, codeLinks: codeLinks, shortcuts: shortcuts, pills: pills, font: font, baseColor: color)
+                let spans = decor?.styled(rendered.spans, in: inl.text, font: font) ?? rendered.spans
+                let rawWidths: (min: Float, max: Float) = inl.text.isEmpty ? (0, 0)
+                    : TextMeasure.contentWidths(inl.text, spans: spans, style: rendered.style)
+                let measured = emojiContentWidths(inl, font: font, widths: rawWidths)
+                let keyed = shortcuts.contentWidths(measured, spans: spans, style: s, font: font)
+                let decorated = decor?.widths(keyed, spans: spans, font: font) ?? keyed
+                let (minW, maxW) = pills.contentWidths(decorated, spans: spans, font: font)
+                // Closed spans include their closing pad in the text. Only
+                // open code that still draws as code needs the extra advance.
+                let textLen = resolved.text.utf8.count
+                let openEnd = resolved.spans.contains { span in
+                    guard span.style == .code, span.end >= textLen,
+                          !Self.containsCodeRange(codeLinks.matched, (span.start, span.end)),
+                          !shortcuts.suppresses(span) else { return false }
+                    return !resolved.links.contains {
+                        $0.start <= span.start && span.end <= $0.end &&
+                            ($0.start < span.start || span.end < $0.end)
+                    }
                 }
                 let padVal: Float = openEnd ? s.inlineCodePad : 0
                 natural[j] = maxW + padVal + 0.01
                 fit[j] = minW + padVal + 0.01
             }
             let rw = MarkdownTableRowWidths(natural: natural, fit: fit)
-            caches.rowWidths.insert(rkey, value: rw, bytes: 8 * n + 48)
+            if let caches, let rkey { caches.rowWidths.insert(rkey, value: rw, bytes: 8 * n + 48) }
             return rw
         }
 
-        func foldRows(_ keys: [MarkdownDigest128], _ rows: [[MarkdownInline]], font: TextStyle) -> ([Float], [Float], [Float]) {
+        func foldRows(_ rows: ArraySlice<[MarkdownInline]>, font: TextStyle, header: Bool = false) -> ([Float], [Float], [Float]) {
             var natural = Array(repeating: Float(0), count: n)
             var fit = Array(repeating: Float(0), count: n)
-            for idx in 0..<min(keys.count, rows.count) {
-                let rw = measureRow(rows[idx], rkey: keys[idx], font: font)
+            for index in 0..<(header ? 1 : bodyCount) {
+                let row = rows[header ? 0 : (indices?[index] ?? index)]
+                let key = header ? keys?.head : keys?.body[index]
+                let rw = measureRow(row, rkey: key, font: font, header: header)
                 if rw.natural.count == n && rw.fit.count == n {
                     for j in 0..<n {
                         natural[j] = max(natural[j], rw.natural[j])
@@ -11484,8 +13648,8 @@ private final class MarkdownRenderer<State> {
             return (natural, mins, fit)
         }
 
-        let (hn, hm, hf) = foldRows([headRKey], [t.head], font: headFont)
-        let (bn, bm, bf) = foldRows(bodyRKeys, settledRows, font: baseFont)
+        let (hn, hm, hf) = foldRows([t.head][...], font: headFont, header: true)
+        let (bn, bm, bf) = foldRows(settledRows, font: baseFont)
         let headPadX = headPad[0]
         let bodyPadX = s.tablePad[0]
         let hasBody = !settledRows.isEmpty
@@ -11508,80 +13672,8 @@ private final class MarkdownRenderer<State> {
             fits.append(hasBody ? max(hf[j] + hp, bf[j] + bp) : (hf[j] + hp))
         }
         let cols = MarkdownTableColumns(natural: nat, min: mins, fit: fits)
-        caches.widths.insert(tableKey, value: cols, bytes: 12 * n + 64)
+        if let caches, let keys { caches.widths.insert(keys.table, value: cols, bytes: 12 * n + 64) }
         return cols
-    }
-
-    private func widestFirstWidths(natural: [Float], fit: [Float], avail: Float) -> [Float] {
-        let n = natural.count
-        var out = Array(repeating: Float(0), count: n)
-        var frozen = Array(repeating: false, count: n)
-        var remAvail = avail
-        var remCount = n
-        while remCount > 0 {
-            let share = remAvail / Float(remCount)
-            var minExcess: Float = 0
-            var maxExcess: Float = 0
-            for j in 0..<n where !frozen[j] {
-                let lo = min(fit[j], natural[j])
-                let hi = natural[j]
-                if share < lo { minExcess += lo - share }
-                else if share > hi { maxExcess += share - hi }
-            }
-            let net = minExcess - maxExcess
-            var changed = false
-            for j in 0..<n where !frozen[j] {
-                let lo = min(fit[j], natural[j])
-                let hi = natural[j]
-                let freeze: Float?
-                if net > 0 {
-                    freeze = share < lo ? lo : nil
-                } else if net < 0 {
-                    freeze = share > hi ? hi : nil
-                } else {
-                    freeze = (share <= lo || share >= hi) ? min(max(share, lo), hi) : nil
-                }
-                if let w = freeze {
-                    out[j] = w
-                    frozen[j] = true
-                    remAvail -= w
-                    remCount -= 1
-                    changed = true
-                }
-            }
-            if !changed {
-                for j in 0..<n where !frozen[j] {
-                    let lo = min(fit[j], natural[j])
-                    let hi = natural[j]
-                    out[j] = min(max(share, lo), hi)
-                }
-                break
-            }
-        }
-        return out
-    }
-
-    private func autoLayoutColumns(natural: [Float], fit: [Float], avail: Float, fullWidth: Bool, shrink: TableShrink) -> [Float] {
-        let sumNat = natural.reduce(0, +)
-        if sumNat <= avail {
-            guard fullWidth && sumNat > 0 else { return natural }
-            let scale = avail / sumNat
-            return natural.map { $0 * scale }
-        }
-        let sumFit = fit.reduce(0, +)
-        if sumFit >= avail || sumNat <= sumFit {
-            return fit
-        }
-        switch shrink {
-        case .proportional:
-            let slack = avail - sumFit
-            let excess = max(0.001, sumNat - sumFit)
-            return zip(fit, natural).map { f, n in
-                f + slack * (max(0, n - f) / excess)
-            }
-        case .widestFirst:
-            return widestFirstWidths(natural: natural, fit: fit, avail: avail)
-        }
     }
 
     private func expandTabs(_ code: String) -> String {

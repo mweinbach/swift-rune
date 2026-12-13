@@ -36,9 +36,13 @@ function packet(index) {
     const initial = index === 0, replaced = index === 2;
     const pixel = replaced ? [0, 255, 0, 128] : [255, 0, 0, 128];
     const revision = replaced ? 2 : 1;
+    // The same decoder texture can be sampled both ways in a frame.
+    const inverted = surface(5, 1, revision, [26, 1, 5, 6], 0, []);
+    new Float32Array(inverted.buffer, 40, 52)[29] += 64;
     const surfaces = [
         surface(3, 1, revision, [0, 0, 18, 16], 0, initial || replaced ? Array(4).fill(pixel).flat() : []),
         surface(5, 1, revision, [19, 1, 6, 7], 0, []),
+        inverted,
         surface(0xffffffff, 2, 1, [24, 8, 8, 8], 2, initial ? [128, 128, 128, 128] : [], initial ? [128, 128] : [])
     ];
     const atlases = initial ? [0, 255, 255, 255, 255] : [];

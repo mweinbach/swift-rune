@@ -2,7 +2,7 @@ import Foundation
 import Rune
 
 // Pure proleptic Gregorian month-grid math and date-range constraints for `DatePicker` and
-// `DateField` (`crates/rune-kit/src/controls/date_picker/calendar.rs`, upstream 0f417b4a3).
+// `DateField` (`crates/rune-headless/src/date_time/calendar.rs`).
 
 /// Predicate for disabling individual dates (for example weekends or holidays).
 public typealias DisabledDateFn = (DateValue) -> Bool
@@ -138,7 +138,7 @@ public struct MonthGrid: Sendable, Hashable {
 }
 
 /// First day of the week containing `date`, clamped to `0001-01-01`.
-internal func startOfWeek(_ date: DateValue, _ firstDayOfWeek: Weekday) -> DateValue {
+public func startOfWeek(_ date: DateValue, _ firstDayOfWeek: Weekday) -> DateValue {
     let wd = date.weekday.numDaysFromSunday
     let start = firstDayOfWeek.numDaysFromSunday
     let offset = Int32((wd + 7 - start) % 7)
@@ -146,7 +146,7 @@ internal func startOfWeek(_ date: DateValue, _ firstDayOfWeek: Weekday) -> DateV
 }
 
 /// Last day of the week containing `date`, clamped to `9999-12-31`.
-internal func endOfWeek(_ date: DateValue, _ firstDayOfWeek: Weekday) -> DateValue {
+public func endOfWeek(_ date: DateValue, _ firstDayOfWeek: Weekday) -> DateValue {
     let wd = date.weekday.numDaysFromSunday
     let start = firstDayOfWeek.numDaysFromSunday
     let offset = Int32(6 - ((wd + 7 - start) % 7))
@@ -214,6 +214,6 @@ internal struct DateConstraints {
 }
 
 /// Deterministic element key for a day cell inside a calendar keyed `prefix`.
-internal func dayKey(_ prefix: String, _ date: DateValue) -> String {
+public func dayKey(_ prefix: String, _ date: DateValue) -> String {
     "\(prefix)-day-\(timeFieldPad4(date.year))-\(timeFieldPad2(date.month))-\(timeFieldPad2(date.day))"
 }

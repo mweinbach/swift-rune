@@ -130,9 +130,7 @@ struct Sync3355RuntimeDragEscapedTests {
         rt.pointerMove(to: Vec2(80, 50), at: 0.02)
         _ = rt.keyDown(Self.escape, at: 0.03)
         _ = rt.frame(at: 1.0 / 60.0)
-        withKnownIssue("Swift gap (pre-existing): a secondary-button press does not start an onDrag drag on a pointerButtons([.secondary]) element") {
-            #expect(rt.state.ups == [CE(true, true)])
-        }
+        #expect(rt.state.ups == [CE(true, true)])
     }
 
     @Test func nonEscapeCancellationsAreCancelledButNotEscaped() {
@@ -157,9 +155,7 @@ struct Sync3355RuntimeDragEscapedTests {
         rt.update(at: 0.03) { s, _ in s.modal = true }
         _ = rt.frame(at: 2.0 / 60.0)
         _ = rt.frame(at: 3.0 / 60.0)
-        withKnownIssue("Swift gap (pre-existing): a modal occluding a held drag does not cancel it (upstream push_drag_gone)") {
-            #expect(rt.state.ups == [CE(true, false)])
-        }
+        #expect(rt.state.ups == [CE(true, false)])
 
         // 6. Element unmounting mid-drag.
         rt = Self.makeRuntime()
@@ -169,9 +165,7 @@ struct Sync3355RuntimeDragEscapedTests {
         rt.update(at: 0.03) { s, _ in s.show = false }
         _ = rt.frame(at: 2.0 / 60.0)
         _ = rt.frame(at: 3.0 / 60.0)
-        withKnownIssue("Swift gap (pre-existing): unmounting a dragged element does not deliver a cancelled .up via a fallback handler (upstream push_drag_gone)") {
-            #expect(rt.state.ups == [CE(true, false)])
-        }
+        #expect(rt.state.ups == [CE(true, false)])
     }
 
     @Test func touchDragDistinguishesEscapeFromTouchCancelAndScrollTakeover() {
@@ -249,12 +243,10 @@ struct Sync3355RuntimeDragEscapedTests {
         #expect(Self.runEdge { $0.touch(id: 1, phase: .cancelled, at: Vec2(40, 100), time: 0.02) } == [CE(true, false)])
         #expect(Self.runEdge { $0.cancelPointer(at: 0.02) } == [CE(true, false)])
         #expect(Self.runEdge { $0.windowFocus(false, at: 0.02) } == [CE(true, false)])
-        withKnownIssue("Swift gap (pre-existing): unmounting an edge-drag element does not deliver a cancelled .up") {
-            #expect(Self.runEdge {
-                $0.update(at: 0.02) { s, _ in s.show = false }
-                _ = $0.frame(at: 1.5 / 60.0)
-            } == [CE(true, false)])
-        }
+        #expect(Self.runEdge {
+            $0.update(at: 0.02) { s, _ in s.show = false }
+            _ = $0.frame(at: 1.5 / 60.0)
+        } == [CE(true, false)])
     }
 
     @Test func escapeEndingSelectionDragDoesNotTaintEarlierCancelledDragInSameFrame() {

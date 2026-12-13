@@ -1,4 +1,5 @@
 import Foundation
+import struct RuneRef.BackdropFilterDraw
 #if canImport(simd)
 import simd
 #endif
@@ -6,10 +7,15 @@ import simd
 /// Persistent worker pool (`cpu_boot/pool.rs`), scroll-row mover (`cpu_boot/scroll.rs`),
 /// incremental `CpuPainter` (`cpu_boot/painter.rs`), and top-level `CpuBoot.paint` (`cpu_boot.rs`).
 public final class CpuBootPool: @unchecked Sendable {
+    let rasterScratch: CpuBootRaster.ScratchPool
+
+    public func run(extra: Int, _ job: @Sendable () -> Void) {
+        runIndexed(extra: extra) { _ in job() }
+    }
     #if os(WASI)
-    public init(threads: Int) {}
+    public init(threads: Int) { rasterScratch = .init(threads: 1) }
     public var threads: Int { 1 }
-    public func run(extra: Int, _ job: @Sendable () -> Void) { job() }
+    public func runIndexed(extra: Int, _ job: @Sendable (Int) -> Void) { job(0) }
     #else
     fileprivate final class SharedState: @unchecked Sendable {
         let cond = NSCondition()
@@ -18,7 +24,7 @@ public final class CpuBootPool: @unchecked Sendable {
         var wanted: Int = 0
         var running: Int = 0
         var liveWorkers: Int = 0
-        var currentJobPtr: UnsafePointer<@Sendable () -> Void>?
+        var currentJobPtr: UnsafePointer<@Sendable (Int) -> Void>?
 
         func work(index k: Int) {
             defer {
@@ -31,7 +37,7 @@ public final class CpuBootPool: @unchecked Sendable {
             }
             var lastRound: UInt64 = 0
             while true {
-                var jobPtr: UnsafePointer<@Sendable () -> Void>?
+                var jobPtr: UnsafePointer<@Sendable (Int) -> Void>?
                 cond.lock()
                 while !leaving {
                     if round != lastRound, let ptr = currentJobPtr {
@@ -47,7 +53,7 @@ public final class CpuBootPool: @unchecked Sendable {
                 cond.unlock()
                 if shouldLeave { return }
 
-                jobPtr?.pointee()
+                jobPtr?.pointee(k)
 
                 cond.lock()
                 running -= 1
@@ -69,8 +75,8 @@ public final class CpuBootPool: @unchecked Sendable {
         }
     }
 
-    private let state = SharedState()
-    private var workers: [Thread] = []
+    private let state: SharedState
+    private let workers: [Thread]
 
     public convenience init(threads: Int) {
         self.init(threads: threads) { name, worker in
@@ -87,7 +93,10 @@ public final class CpuBootPool: @unchecked Sendable {
     /// `nil` spawn result so live worker indices stay contiguous (`Pool::new_with`, `#29ffe62bb`).
     public init(threads: Int, spawn: (String, WorkerHandle) -> Thread?) {
         let count = max(1, threads)
-        let shared = self.state
+        // Allocate the slots only after spawning. A failed spawn may reduce
+        // the pool dramatically on restricted hosts.
+        let shared = SharedState()
+        var workers: [Thread] = []
         for k in 1..<count {
             let worker = WorkerHandle(shared: shared, index: k)
             shared.cond.lock()
@@ -102,6 +111,9 @@ public final class CpuBootPool: @unchecked Sendable {
             }
             workers.append(thread)
         }
+        self.state = shared
+        self.workers = workers
+        rasterScratch = .init(threads: workers.count + 1)
     }
 
     deinit {
@@ -119,19 +131,21 @@ public final class CpuBootPool: @unchecked Sendable {
 
     public var threads: Int { workers.count + 1 }
 
-    public func run(extra: Int, _ job: @Sendable () -> Void) {
+    /// The submitting thread owns slot zero. Each worker retains its own
+    /// positive index for the pool's lifetime, even on smaller later draws.
+    public func runIndexed(extra: Int, _ job: @Sendable (Int) -> Void) {
         let clampedExtra = min(max(0, extra), workers.count)
         if clampedExtra == 0 {
-            job()
+            job(0)
             return
         }
         withoutActuallyEscaping(job) { escapingJob in
             withUnsafePointer(to: escapingJob) { ptr in
                 state.cond.lock()
-                if state.running > 0 || state.leaving {
+                if state.currentJobPtr != nil || state.leaving {
                     // A job is already in flight (nested call): run in place without holding the lock (`b5d991dda`).
                     state.cond.unlock()
-                    ptr.pointee()
+                    ptr.pointee(0)
                     return
                 }
                 state.round &+= 1
@@ -150,14 +164,18 @@ public final class CpuBootPool: @unchecked Sendable {
                     state.currentJobPtr = nil
                     state.cond.unlock()
                 }
-                ptr.pointee()
+                ptr.pointee(0)
             }
         }
     }
     #endif
 }
 
-private struct PoolThreadsExec: CpuBootExec {
+private struct PoolThreadsExec: CpuBootIndexedExec {
+    var rasterScratch: CpuBootRaster.ScratchPool { pool.rasterScratch }
+    func runIndexed(_ job: @Sendable (Int) -> Void) {
+        pool.runIndexed(extra: extra, job)
+    }
     let pool: CpuBootPool
     let extra: Int
     var threads: Int { extra + 1 }
@@ -166,425 +184,12 @@ private struct PoolThreadsExec: CpuBootExec {
     }
 }
 
-public enum CpuBootScroll {
-    public struct Prev: Sendable {
-        public var instances: [RenderInstance]
-        public var bins: CpuBootBin.Bins
-    }
-
-    public struct Shift: Sendable {
-        public let rect: [UInt32] // [x0, y0, x1, y1]
-        public let dy: Int32
-        public let clean: [Bool]
-    }
-
-    private static let rectYWord = 1
-    private static let clipY0Word = 25
-    private static let clipY1Word = 27
-
-    private static func instanceWords(_ inst: RenderInstance) -> [UInt32] {
-        var copy = inst
-        return withUnsafeBytes(of: &copy) { raw in
-            Array(raw.bindMemory(to: UInt32.self))
-        }
-    }
-
-    private static func key(of inst: RenderInstance) -> UInt64 {
-        let words = instanceWords(inst)
-        var h: UInt64 = 0
-        for (k, w) in words.enumerated() {
-            if k == rectYWord || k == clipY0Word || k == clipY1Word { continue }
-            h = ((h << 5 | h >> 59) ^ UInt64(w)) &* 0x517c_c1b7_2722_0a95
-        }
-        return h
-    }
-
-    private static func isMovable(_ kind: Float) -> Bool {
-        let k = UInt32(kind)
-        return (k <= 4) || (k >= 7 && k <= 11)
-    }
-
-    public static func plan(
-        prev: Prev,
-        scene: CpuBootScene,
-        bins: CpuBootBin.Bins,
-        exec: any CpuBootExec
-    ) -> Shift? {
-        let old = prev.instances
-        @inline(__always)
-        func isVoter(_ i: RenderInstance) -> Bool {
-            i.params.y == KIND_GLYPH || i.params.y == KIND_RECT
-        }
-
-        var byKey: [(UInt64, UInt32)] = []
-        byKey.reserveCapacity(old.count)
-        for (m, inst) in old.enumerated() where isVoter(inst) {
-            byKey.append((key(of: inst), UInt32(m)))
-        }
-        byKey.sort { lhs, rhs in
-            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
-            return lhs.1 < rhs.1
-        }
-
-        struct VoteKey: Equatable {
-            let dy: Int32
-            let c0: UInt32
-            let c1: UInt32
-            let c2: UInt32
-            let c3: UInt32
-        }
-        var votes: [(VoteKey, UInt32)] = []
-
-        let sceneH = Float(scene.size.1)
-        for inst in scene.instances where isVoter(inst) {
-            let k = key(of: inst)
-            var lo = 0
-            var hi = byKey.count
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if byKey[mid].0 < k { lo = mid + 1 } else { hi = mid }
-            }
-            var bestDy: Float? = nil
-            for idx in lo..<byKey.count {
-                if byKey[idx].0 != k { break }
-                let o = old[Int(byKey[idx].1)]
-                if inst.clip != o.clip { continue }
-                let dy = inst.rect.y - o.rect.y
-                if dy.truncatingRemainder(dividingBy: 1.0) != 0.0 || fabsf(dy) >= sceneH { continue }
-                if let current = bestDy {
-                    if fabsf(dy) < fabsf(current) { bestDy = dy }
-                } else {
-                    bestDy = dy
-                }
-            }
-            guard let dy = bestDy else { continue }
-            let vk = VoteKey(
-                dy: Int32(dy),
-                c0: inst.clip.x.bitPattern,
-                c1: inst.clip.y.bitPattern,
-                c2: inst.clip.z.bitPattern,
-                c3: inst.clip.w.bitPattern
-            )
-            if let existing = votes.firstIndex(where: { $0.0 == vk }) {
-                votes[existing].1 += 1
-            } else {
-                votes.append((vk, 1))
-            }
-        }
-
-        guard let topVote = votes.filter({ $0.0.dy != 0 }).max(by: { $0.1 < $1.1 }) else { return nil }
-        let dy = topVote.0.dy
-        let count = topVote.1
-        let zeroVote = VoteKey(dy: 0, c0: topVote.0.c0, c1: topVote.0.c1, c2: topVote.0.c2, c3: topVote.0.c3)
-        if count < 8 || votes.contains(where: { $0.0 == zeroVote && $0.1 >= count }) {
-            return nil
-        }
-
-        let clip = SIMD4<Float>(
-            Float(bitPattern: topVote.0.c0),
-            Float(bitPattern: topVote.0.c1),
-            Float(bitPattern: topVote.0.c2),
-            Float(bitPattern: topVote.0.c3)
-        )
-        var probe = RenderInstance.zero
-        probe.clip = clip
-        let c = CpuBootShade.Clip.of(probe)
-        let inset = c.inset()
-        let w = Float(scene.size.0)
-        let h = Float(scene.size.1)
-        let whole = SIMD4<Float>(
-            max(clip.x + inset.x, 0.0),
-            max(clip.y + inset.y, 0.0),
-            min(clip.z - inset.z, w),
-            min(clip.w - inset.w, h)
-        )
-        let y0 = max(whole.y, whole.y + Float(dy))
-        let y1 = min(whole.w, whole.w + Float(dy))
-        let rx0 = UInt32(max(0, Int32(ceilf(whole.x - 0.5))))
-        let ry0 = UInt32(max(0, Int32(ceilf(y0 - 0.5))))
-        let rx1 = UInt32(max(0, Int32(floorf(whole.z - 0.5) + 1.0)))
-        let ry1 = UInt32(max(0, Int32(floorf(y1 - 0.5) + 1.0)))
-        if rx1 <= rx0 || ry1 <= ry0 { return nil }
-        if prev.bins.cols != bins.cols { return nil }
-
-        let tileCount = bins.tileCount
-        final class CleanFlags: @unchecked Sendable {
-            let lock = NSLock()
-            var nextRow: UInt32 = 0
-            var clean: [Bool]
-            init(count: Int) {
-                self.clean = [Bool](repeating: false, count: count)
-            }
-            func next(rows: UInt32) -> UInt32? {
-                lock.lock()
-                defer { lock.unlock() }
-                if nextRow >= rows { return nil }
-                let ty = nextRow
-                nextRow += 1
-                return ty
-            }
-        }
-        let state = CleanFlags(count: tileCount)
-        let rect = [rx0, ry0, rx1, ry1]
-        let sw = UInt32(scene.size.0)
-        let sh = UInt32(scene.size.1)
-
-        exec.run {
-            while let ty = state.next(rows: bins.rows) {
-                for tx in 0..<bins.cols {
-                    let t = Int(ty * bins.cols + tx)
-                    let r = SIMD4<Int32>(
-                        Int32(tx * CpuBootBin.tileW),
-                        Int32(ty * CpuBootBin.tileH),
-                        Int32(min((tx + 1) * CpuBootBin.tileW, sw)),
-                        Int32(min((ty + 1) * CpuBootBin.tileH, sh))
-                    )
-                    if !bins.quiet[t] && tileMoved(prev: prev, scene: scene, bins: bins, tile: t, r: r, dy: dy) {
-                        state.clean[t] = true
-                    }
-                }
-            }
-        }
-        return Shift(rect: rect, dy: dy, clean: state.clean)
-    }
-
-    private static func tileMoved(
-        prev: Prev,
-        scene: CpuBootScene,
-        bins: CpuBootBin.Bins,
-        tile t: Int,
-        r: SIMD4<Int32>,
-        dy: Int32
-    ) -> Bool {
-        let back = SIMD4<Int32>(r.x, r.y - dy, r.z, r.w - dy)
-        if back.y < 0 || back.w > Int32(scene.size.1) { return false }
-        let ob = prev.bins
-        let tx = UInt32(r.x) / CpuBootBin.tileW
-        let oty = UInt32(back.y) / CpuBootBin.tileH
-        let upper = ob.tile(Int(oty * ob.cols + tx))
-        let lowerDiv = (UInt32(back.w) + CpuBootBin.tileH - 1) / CpuBootBin.tileH
-        let lower: ArraySlice<UInt32> = (lowerDiv > oty + 1 && oty + 1 < ob.rows)
-            ? ob.tile(Int((oty + 1) * ob.cols + tx))
-            : []
-
-        @inline(__always)
-        func reaches(_ m: UInt32) -> Bool {
-            let b = ob.bounds[Int(m)]
-            return b.x < back.z && b.z > back.x && b.y < back.w && b.w > back.y
-        }
-
-        var a = upper.startIndex
-        var b = lower.startIndex
-        func nextOld() -> UInt32? {
-            while true {
-                let m: UInt32
-                if a < upper.endIndex && b < lower.endIndex {
-                    let x = upper[a]
-                    let y = lower[b]
-                    if x == y { a += 1; b += 1; m = x }
-                    else if x < y { a += 1; m = x }
-                    else { b += 1; m = y }
-                } else if a < upper.endIndex {
-                    m = upper[a]; a += 1
-                } else if b < lower.endIndex {
-                    m = lower[b]; b += 1
-                } else {
-                    return nil
-                }
-                if reaches(m) { return m }
-            }
-        }
-
-        @inline(__always)
-        func cut(_ a: SIMD4<Int32>, _ b: SIMD4<Int32>) -> SIMD4<Int32> {
-            let c = SIMD4<Int32>(max(a.x, b.x), max(a.y, b.y), min(a.z, b.z), min(a.w, b.w))
-            return (c.z > c.x && c.w > c.y) ? c : .zero
-        }
-        let both = SIMD4<Float>(
-            Float(r.x),
-            Float(min(r.y, back.y)),
-            Float(r.z),
-            Float(max(r.w, back.w))
-        )
-        for n in bins.tile(t) {
-            guard let m = nextOld() else { return false }
-            let newR = cut(bins.bounds[Int(n)], r)
-            let oldR = cut(prev.bins.bounds[Int(m)], back)
-            let shifted = SIMD4<Int32>(oldR.x, oldR.y &+ dy, oldR.z, oldR.w &+ dy)
-            guard newR == shifted,
-                  sameInstance(scene: scene, bins: bins, prev: prev, n: n, m: m, dy: dy, both: both) else {
-                return false
-            }
-        }
-        return nextOld() == nil
-    }
-
-    private static func sameInstance(
-        scene: CpuBootScene,
-        bins: CpuBootBin.Bins,
-        prev: Prev,
-        n: UInt32,
-        m: UInt32,
-        dy: Int32,
-        both: SIMD4<Float>
-    ) -> Bool {
-        let a = scene.instances[Int(n)]
-        let b = prev.instances[Int(m)]
-        if !isMovable(a.params.y) { return false }
-        let marker = a.params.y == KIND_LAYER || a.params.y == KIND_LAYER_END
-        let wa = instanceWords(a)
-        let wb = instanceWords(b)
-        if wa == wb {
-            if marker {
-                return layerSame(bins: bins, prev: prev, n: n, m: m, dy: 0) && layerCovers(scene: scene, bins: bins, n: n, both: both)
-            }
-            return flatOver(a, both) || rowsAlike(a, both)
-        }
-        for k in 0..<32 where k != rectYWord && k != clipY0Word && k != clipY1Word {
-            if wa[k] != wb[k] { return false }
-        }
-        if a.rect.y != b.rect.y + Float(dy) { return false }
-        let clipMoved = a.clip.y == b.clip.y + Float(dy) && a.clip.w == b.clip.w + Float(dy)
-        let clipKept = a.clip.y == b.clip.y && a.clip.w == b.clip.w && clipRowsAlike(CpuBootShade.Clip.of(a), both)
-        if !clipMoved && !clipKept { return false }
-        return !marker || layerSame(bins: bins, prev: prev, n: n, m: m, dy: dy)
-    }
-
-    private static func layerSame(bins: CpuBootBin.Bins, prev: Prev, n: UInt32, m: UInt32, dy: Int32) -> Bool {
-        guard let p = bins.scope[n], let q = prev.bins.scope[m] else { return false }
-        let l = bins.layers[Int(p)]
-        let o = prev.bins.layers[Int(q)]
-        return l.show == o.show
-            && l.additive == o.additive
-            && l.hole == o.hole
-            && l.turn == nil
-            && o.turn == nil
-            && l.bounds == SIMD4<Int32>(o.bounds.x, o.bounds.y + dy, o.bounds.z, o.bounds.w + dy)
-    }
-
-    private static func layerCovers(scene: CpuBootScene, bins: CpuBootBin.Bins, n: UInt32, both: SIMD4<Float>) -> Bool {
-        guard let p = bins.scope[n] else { return false }
-        let l = bins.layers[Int(p)]
-        if l.show != .render { return true }
-        let begin = scene.instances[Int(l.begin)]
-        return l.hole.w <= 0.0
-            && Float(l.bounds.y) <= both.y
-            && Float(l.bounds.w) >= both.w
-            && clipRowsAlike(CpuBootShade.Clip.of(begin), both)
-    }
-
-    private static func rowsAlike(_ i: RenderInstance, _ r: SIMD4<Float>) -> Bool {
-        let top = r.y + 0.5
-        let bottom = r.w - 0.5
-        func middle(_ margin: Float) -> Bool {
-            top >= i.rect.y + margin && bottom <= i.rect.y + i.rect.w - margin
-        }
-        let reach = max(max(abs(i.radii.x), abs(i.radii.y)), max(abs(i.radii.z), abs(i.radii.w)))
-        let kind = UInt32(i.params.y)
-        let alike: Bool
-        if kind == 0 {
-            alike = !CpuBootShade.hasSides(i) && middle(reach + 4.0 * (max(i.params.x, 0.0) + max(i.params.z, 0.5)) + 4.0)
-        } else if kind == 1 {
-            if i.uv.z > 0.0 {
-                alike = false
-            } else {
-                let halfX = i.rect.z * 0.5
-                let halfY = i.rect.w * 0.5
-                let corner = min(reach, min(halfX, halfY))
-                alike = middle(corner + 6.0 * max(i.params.z, 0.01) + 1.0)
-            }
-        } else {
-            alike = false
-        }
-        return alike && clipRowsAlike(CpuBootShade.Clip.of(i), r)
-    }
-
-    private static func clipRowsAlike(_ c: CpuBootShade.Clip, _ r: SIMD4<Float>) -> Bool {
-        let inset = c.inset()
-        var top = inset.y
-        var bottom = inset.w
-        if let radii = c.radii {
-            let (t, b) = CpuBootBin.Solid(edges: c.rect, radii: radii, inset: 0.5).bands()
-            top = max(top, t + 1.0)
-            bottom = max(bottom, b + 1.0)
-        }
-        return r.y + 0.5 >= c.rect.y + top && r.w - 0.5 <= c.rect.w - bottom
-    }
-
-    private static func flatOver(_ i: RenderInstance, _ r: SIMD4<Float>) -> Bool {
-        guard i.params.y == KIND_RECT, let s = CpuBootBin.interior(i) else { return false }
-        return CpuBootBin.covers(s, clip: CpuBootShade.Clip.of(i), r: r)
-    }
-
-    static func moveTiles(
-        exec: any CpuBootExec,
-        target: inout CpuBootTarget,
-        size: (Int, Int),
-        cols: UInt32,
-        clean: [Bool],
-        dy: Int32
-    ) {
-        let sw = UInt32(size.0)
-        let sh = UInt32(size.1)
-        let rows = (sh + CpuBootBin.tileH - 1) / CpuBootBin.tileH
-        let stride = target.stride
-        let len = target.pixels.count
-
-        final class ColumnCounter: @unchecked Sendable {
-            let lock = NSLock()
-            var nextCol: UInt32 = 0
-            func take(_ maxCols: UInt32) -> UInt32? {
-                lock.lock()
-                defer { lock.unlock() }
-                if nextCol >= maxCols { return nil }
-                let tx = nextCol
-                nextCol += 1
-                return tx
-            }
-        }
-        let counter = ColumnCounter()
-        target.pixels.withUnsafeMutableBufferPointer { buf in
-            let rawBase = UInt(bitPattern: buf.baseAddress)
-            exec.run {
-                guard let base = UnsafeMutablePointer<UInt8>(bitPattern: rawBase) else { return }
-                while let tx = counter.take(cols) {
-                    let x0 = tx * CpuBootBin.tileW
-                    let x1 = min((tx + 1) * CpuBootBin.tileW, sw)
-                    let bytes = Int(x1 - x0) * 4
-                    @inline(__always)
-                    func copyRow(_ y: UInt32) {
-                        let src = (Int(y) - Int(dy)) * stride + Int(x0) * 4
-                        let dst = Int(y) * stride + Int(x0) * 4
-                        precondition(src >= 0 && dst >= 0 && src + bytes <= len && dst + bytes <= len)
-                        memcpy(base.advanced(by: dst), base.advanced(by: src), bytes)
-                    }
-                    @inline(__always)
-                    func moved(_ ty: UInt32) -> Bool { clean[Int(ty * cols + tx)] }
-                    if dy > 0 {
-                        for ty in (0..<rows).reversed() where moved(ty) {
-                            let y0 = ty * CpuBootBin.tileH
-                            let y1 = min((ty + 1) * CpuBootBin.tileH, sh)
-                            for y in (y0..<y1).reversed() { copyRow(y) }
-                        }
-                    } else {
-                        for ty in 0..<rows where moved(ty) {
-                            let y0 = ty * CpuBootBin.tileH
-                            let y1 = min((ty + 1) * CpuBootBin.tileH, sh)
-                            for y in y0..<y1 { copyRow(y) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Incremental live CPU painter (`cpu_boot::CpuPainter`).
 public final class CpuPainter {
     private static let maxRects = 8
     private static let tilesPerThread = 24
+    private static let instancesPerThread = 512
     private static let minScrollTiles = 16
-    private static let recolouredMax = 256
 
     private struct SceneFlags: Equatable {
         let lcd: Bool
@@ -592,9 +197,14 @@ public final class CpuPainter {
         let nativeSurfaces: Bool
         let compositor: Bool
         let smoothing: FontSmoothing?
+        let degraded: Bool
+        let fadeStops: SIMD2<Float>
+        let backdropFilters: [BackdropFilterDraw]
+        let backdropFilterOffset: UInt32
         let hasOutlines: Bool
         let outlines: CpuBootScene.OutlineVersion?
         let half: HalfRounding
+        let subpixel: RenderSubpixelGeometry
     }
 
     private let pool: CpuBootPool
@@ -612,16 +222,143 @@ public final class CpuPainter {
     private var flags: SceneFlags? = nil
     private var clear: SIMD4<Float>?
     private var atlas = CpuBootAtlasDamage()
+    private let layerCache = CpuLayerCache()
+    /// Copy-on-write targets can move between painters or be restored from
+    /// older value snapshots. Only the last accepted paint owns valid hashes.
+    private final class PaintVersions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var serial: UInt64 = 0
+        func next() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            serial = serial == UInt64.max - 1 ? 1 : serial + 1
+            return serial
+        }
+    }
+    private static let versions = PaintVersions()
+    private var targetVersion: UInt64 = 0
+    private var rectScratch = CpuBootDamage.RectScratch()
+
+    /// Bind before generating a frame whose cached subtrees may be elided.
+    /// Standalone CPU captures retain local bitmaps without taking ownership
+    /// of a window's residency tracker.
+    public func registerTracker(_ tracker: ResidentLayerTracker?) {
+        layerCache.register(tracker)
+    }
+
+    public func syncResidentCaches(into resident: inout [UInt64: UInt64]) {
+        layerCache.syncResident(into: &resident)
+    }
+
+    var scratchStats: CpuBootRaster.ScratchStats { pool.rasterScratch.stats }
+
+    func hasRetainedSize(_ size: (Int, Int)) -> Bool {
+        !hashes.isEmpty && self.size == size
+    }
+
+    private static func trimScratch<T>(_ values: inout [T], peak: Int) {
+        let oversized = values.capacity / 2 > peak
+        values.removeAll(keepingCapacity: !oversized)
+        if oversized { values.reserveCapacity(peak) }
+    }
+
+    private static func trimLive<T>(_ values: inout [T], floor: Int = 0) {
+        guard values.capacity > floor && values.capacity / 2 > values.count else { return }
+        var smaller = [T]()
+        smaller.reserveCapacity(values.count)
+        smaller.append(contentsOf: values)
+        values = smaller
+    }
+
+    public func trimUnused() {
+        let tiles = hashes.count
+        Self.trimScratch(&dirty, peak: tiles)
+        Self.trimScratch(&marked, peak: tiles)
+        Self.trimScratch(&redo, peak: tiles)
+        Self.trimScratch(&nextHashes, peak: tiles)
+        Self.trimScratch(&changed, peak: CpuBootPatch.limit)
+        Self.trimLive(&hashes)
+        Self.trimLive(&each)
+        if prev != nil { Self.trimLive(&prev!.instances) }
+        pool.rasterScratch.trim()
+        patch.trim()
+        rectScratch.trimUnused()
+        layerCache.trimUnused()
+        atlas.trimImageStamps()
+    }
+
+    public func imageStampStats() -> ImageStampStats { atlas.imageStats }
+    public func resetImageStampStats() { atlas.resetImageStats() }
+
+    /// Whether a layer from the most recent frame was released.
+    @discardableResult
+    public func giveBack(all: Bool = false) -> Bool {
+        pool.rasterScratch.giveBack(all: all)
+        rectScratch = .init()
+        patch = CpuBootPatch()
+        if all { atlas.clearImageStamps() }
+        else { atlas.trimImageStamps(grace: 1) }
+        let dropped = layerCache.giveBack(all: all)
+        // Rest drops the edit and scroll histories. A visible window may
+        // still compare the retained target's tile hashes on its next draw.
+        prev = nil
+        spareBins = .init()
+        binsScratch = .init()
+        dirty = []
+        nextHashes = []
+        each = []
+        changed = []
+        marked = []
+        redo = []
+        if dropped {
+            atlas.clearImageStamps()
+            hashes = []
+        }
+        if all {
+            hashes = []
+            flags = nil
+            size = (0, 0)
+            stride = 0
+            clear = nil
+            targetVersion = 0
+        } else {
+            Self.trimLive(&hashes, floor: 256)
+        }
+        return dropped
+    }
+
+    public func setCacheBudget(_ bytes: UInt64) { layerCache.setBudget(bytes) }
+    public func layerCacheStats() -> CpuLayerCacheStats { layerCache.stats }
+
     private var changed: [UInt32] = []
     private var marked: [Bool] = []
+    private var patch = CpuBootPatch()
+    #if DEBUG
+    private(set) var lastPatchCount = 0
+    var retainedBins: CpuBootBin.Bins? { prev?.bins }
+    #endif
 
     public init(threads: Int = 4) {
         self.pool = CpuBootPool(threads: threads)
     }
 
-    func attachMasks(to atlas: GlyphAtlas) { atlas.fillMasks(on: pool) }
+    func attachMasks(to atlas: GlyphAtlas) {
+        CpuBoot.attachText(atlas)
+        atlas.fillMasks(on: pool)
+    }
+
+    /// Paints queued atlas masks using this painter's persistent workers.
+    @discardableResult
+    public func fillMasks(_ atlas: GlyphAtlas) -> CpuBoot.FillReport {
+        atlas.materializePendingMasks(on: pool, threads: pool.threads)
+    }
 
     public func forget() {
+        pool.rasterScratch.blur.releaseAll()
+        dirty.removeAll(keepingCapacity: true)
+        marked.removeAll(keepingCapacity: true)
+        changed.removeAll(keepingCapacity: true)
+        patch.reset()
         hashes.removeAll(keepingCapacity: true)
         if let oldPrev = prev {
             spareBins = oldPrev.bins
@@ -644,24 +381,84 @@ public final class CpuPainter {
             nativeSurfaces: scene.nativeSurfaces,
             compositor: scene.compositor,
             smoothing: scene.smoothing,
+            degraded: scene.allowsDegraded,
+            fadeStops: scene.fadeStops,
+            backdropFilters: scene.backdropFilters,
+            backdropFilterOffset: scene.backdropFilterOffset,
             hasOutlines: scene.outlines != nil,
             outlines: scene.outlineVersion,
-            half: scene.half
+            half: scene.half,
+            subpixel: scene.subpixelGeometry
         )
+    }
+
+    /// A backdrop blur samples its entire source region. If any sampled
+    /// tile changed, that region must be restored from the underlying scene
+    /// before blurring. Follow overlaps even against the paint order.
+    static func propagateBlurDamage(_ bins: CpuBootBin.Bins, dirty: inout [Bool]) {
+        guard !bins.blurs.isEmpty else { return }
+        for _ in 0..<min(bins.blurs.count, dirty.count) {
+            var expanded = false
+            for (_, blur) in bins.blurs {
+                let tiles = CpuBootBin.regionTiles(blur.region, cols: bins.cols, rows: bins.rows)
+                guard tiles.contains(where: { dirty[$0] }) else { continue }
+                for tile in tiles where !dirty[tile] {
+                    dirty[tile] = true
+                    expanded = true
+                }
+            }
+            if !expanded { break }
+        }
+    }
+
+    /// Dense edits confined to a few tiles can cost more than a sparse
+    /// desktop redraw. Use both the affected area and the binned draw count.
+    static func rasterExtraThreads(_ threads: Int, dirty: [UInt32], bins: CpuBootBin.Bins) -> Int {
+        let workers = min(threads, dirty.count) - 1
+        guard workers > 0 else { return 0 }
+        let byTiles = dirty.count / tilesPerThread
+        if byTiles >= workers { return workers }
+        let instances = dirty.reduce(0) { $0 + bins.tile(Int($1)).count }
+        return min(workers, max(byTiles, instances / instancesPerThread))
+    }
+
+    /// Isolated captures borrow only the worker pool. Their transparent
+    /// scratch target must never enter the window damage history or publish
+    /// the scratch runtime's layer identities to the host.
+    func capturePreparedSubtree(_ scene: CpuBootScene, into target: inout CpuBootTarget) throws {
+        try CpuBoot.checkTarget(scene: scene, target: target)
+        if let why = scene.blockingNeedsGpu() { throw why }
+        let bins = CpuBootBin.Bins.build(for: scene)
+        let tiles = (0..<bins.tileCount).map(UInt32.init)
+        let extra = Self.rasterExtraThreads(pool.threads, dirty: tiles, bins: bins)
+        _ = CpuBootRaster.run(scene: scene, bins: bins, target: &target, tiles: tiles,
+                              exec: PoolThreadsExec(pool: pool, extra: extra),
+                              wide: PoolThreadsExec(pool: pool, extra: max(0, pool.threads - 1)))
     }
 
     public func paint(_ scene: CpuBootScene, into target: inout CpuBootTarget) throws -> CpuBootPainted {
         try CpuBoot.checkTarget(scene: scene, target: target)
         let start = RuneExecutionContext.uptimeNanoseconds
 
+        #if DEBUG
+        lastPatchCount = 0
+        #endif
         let currentFlags = sceneFlags(scene)
         let sameInstances = matchesPreviousInstances(scene.instances)
         // A GPU-only frame never reached the target. Keep the last accepted atlas and tile hashes.
-        if flags != currentFlags || !sameInstances, let why = scene.needsGpu() { throw why }
+        if flags != currentFlags || !sameInstances || atlas.glyphBackingMayBeMissing(scene),
+           let why = scene.blockingNeedsGpu() { throw why }
+        if !target.retains(targetVersion) { forget() }
+        defer {
+            targetVersion = Self.versions.next()
+            target.markPainted(targetVersion)
+        }
         let atlasChanged = atlas.update(scene)
-        let sameClear = clear == scene.clear
+        let sameClear = clear.map {
+            unsafeBitCast($0, to: SIMD4<UInt32>.self) == unsafeBitCast(scene.clear, to: SIMD4<UInt32>.self)
+        } ?? false
         if flags == currentFlags, sameClear,
-           let fast = tryRecoloured(scene, target: &target, start: start, atlasChanged: atlasChanged,
+           let fast = tryLocalizedPatch(scene, target: &target, start: start, atlasChanged: atlasChanged,
                                     sameInstances: sameInstances) {
             return fast
         }
@@ -671,19 +468,12 @@ public final class CpuPainter {
 
         var bins = spareBins
         spareBins = CpuBootBin.Bins()
-        bins.refill(for: scene, scratch: &binsScratch)
+        let wide = PoolThreadsExec(pool: pool, extra: max(0, pool.threads - 1))
+        bins.refill(for: scene, scratch: &binsScratch, cache: layerCache, wide: wide, atlas: &atlas)
         let binned = RuneExecutionContext.uptimeNanoseconds
 
-        each.removeAll(keepingCapacity: true)
-        each.reserveCapacity(scene.instances.count)
-        for n in 0..<scene.instances.count {
-            each.append(CpuBootDamage.hashInstance(scene, bins: bins, index: n, atlas: &atlas))
-        }
-        nextHashes.removeAll(keepingCapacity: true)
-        nextHashes.reserveCapacity(bins.tileCount)
-        for t in 0..<bins.tileCount {
-            nextHashes.append(CpuBootDamage.rehashTile(scene: scene, bins: bins, each: each, tile: t))
-        }
+        CpuBootDamage.hashes(scene, bins: bins, atlas: &atlas, into: &each, exec: wide)
+        CpuBootDamage.tileHashes(scene, bins: bins, each: each, into: &nextHashes, exec: wide)
 
         if stride != target.stride {
             hashes.removeAll()
@@ -708,26 +498,23 @@ public final class CpuPainter {
         func hashChanged(_ t: Int) -> Bool { before(t) != nextHashes[t] }
 
         redo.removeAll(keepingCapacity: true)
-        redo.append(contentsOf: repeatElement(false, count: nextHashes.count))
-        for (_, rec) in bins.blurs {
-            let regTiles = CpuBootBin.regionTiles(rec.region, cols: bins.cols, rows: bins.rows)
-            if all || regTiles.contains(where: hashChanged) {
-                for t in regTiles { redo[t] = true }
-            }
-        }
-        func isChanged(_ t: Int) -> Bool { redo[t] || hashChanged(t) }
-        let byHash = (0..<nextHashes.count).reduce(0) { $0 + (isChanged($1) ? 1 : 0) }
+        redo.reserveCapacity(nextHashes.count)
+        for tile in nextHashes.indices { redo.append(hashChanged(tile)) }
+        if !all { Self.propagateBlurDamage(bins, dirty: &redo) }
+        let byHash = redo.reduce(0) { $0 + ($1 ? 1 : 0) }
 
         let planning = RuneExecutionContext.uptimeNanoseconds
+        let currentSamples = CpuBootScroll.Prev.collectSamples(scene.instances, atlas: &atlas)
         let candidateShift: CpuBootScroll.Shift?
-        if all || resized || atlasChanged || resets != scene.atlasResets || !sameClear || byHash < Self.minScrollTiles {
+        if all || resized || !sameClear || byHash < Self.minScrollTiles {
             candidateShift = nil
         } else if let prev {
             candidateShift = CpuBootScroll.plan(
                 prev: prev,
                 scene: scene,
                 bins: bins,
-                exec: PoolThreadsExec(pool: pool, extra: max(0, pool.threads - 1))
+                exec: PoolThreadsExec(pool: pool, extra: max(0, pool.threads - 1)),
+                samples: atlasChanged ? currentSamples : nil
             )
         } else {
             candidateShift = nil
@@ -741,16 +528,16 @@ public final class CpuPainter {
                 && ty * CpuBootBin.tileH < s.rect[3]
                 && (ty + 1) * CpuBootBin.tileH > s.rect[1]
         }
-        func isDirty(_ s: CpuBootScroll.Shift?, _ t: Int) -> Bool {
-            if let s, touched(s, t) {
-                return bins.quiet[t] || !s.clean[t]
+        var shift = candidateShift
+        if let proposed = shift {
+            marked.removeAll(keepingCapacity: true)
+            marked.reserveCapacity(redo.count)
+            for tile in redo.indices {
+                marked.append(touched(proposed, tile) ? bins.quiet[tile] || !proposed.clean[tile] : redo[tile])
             }
-            return isChanged(t)
-        }
-
-        let shift = candidateShift.flatMap { s in
-            let count = (0..<nextHashes.count).reduce(0) { $0 + (isDirty(s, $1) ? 1 : 0) }
-            return count < byHash ? s : nil
+            Self.propagateBlurDamage(bins, dirty: &marked)
+            let byShift = marked.reduce(0) { $0 + ($1 ? 1 : 0) }
+            if byShift >= byHash { shift = nil }
         }
 
         let moving = RuneExecutionContext.uptimeNanoseconds
@@ -763,12 +550,13 @@ public final class CpuPainter {
                 size: scene.size,
                 cols: bins.cols,
                 clean: shift.clean,
+                dx: shift.dx,
                 dy: shift.dy
             )
         }
         let moved = RuneExecutionContext.uptimeNanoseconds
 
-        for t in 0..<nextHashes.count where isDirty(shift, t) {
+        for t in nextHashes.indices where (shift == nil ? redo[t] : marked[t]) {
             dirty.append(UInt32(t))
         }
         swap(&hashes, &nextHashes)
@@ -777,14 +565,15 @@ public final class CpuPainter {
         resets = scene.atlasResets
 
         let hashed = RuneExecutionContext.uptimeNanoseconds
-        let extra = min(dirty.count / Self.tilesPerThread, max(0, pool.threads - 1))
+        let extra = Self.rasterExtraThreads(pool.threads, dirty: dirty, bins: bins)
         var report = CpuBootRaster.run(
             scene: scene,
             bins: bins,
             target: &target,
             tiles: dirty,
             exec: PoolThreadsExec(pool: pool, extra: extra),
-            wide: PoolThreadsExec(pool: pool, extra: max(0, pool.threads - 1))
+            wide: wide,
+            cached: layerCache.snapshot(for: bins)
         )
         let done = RuneExecutionContext.uptimeNanoseconds
         report.binNs = binned &- start
@@ -794,19 +583,39 @@ public final class CpuPainter {
         report.binned = bins.totalBinned
         report.culled = bins.culled
 
-        var rects = CpuBootDamage.rects(dirtyTiles: dirty, cols: bins.cols, size: scene.size, maxRects: Self.maxRects)
+        let dirtyRects = CpuBootDamage.rects(dirtyTiles: dirty, cols: bins.cols, size: scene.size,
+                                             maxRects: Self.maxRects, scratch: &rectScratch)
+        // Include only tiles proven to have moved. The scroll clip may have
+        // partial edges, outside the source range that can be self-copied.
+        var movedRect: [UInt32]?
         if let shift {
-            CpuBootDamage.add(shift.rect, to: &rects, maxRects: Self.maxRects)
+            var x0 = UInt32.max, y0 = UInt32.max, x1: UInt32 = 0, y1: UInt32 = 0
+            for t in shift.clean.indices where shift.clean[t] && !bins.quiet[t] && touched(shift, t) {
+                let tx = UInt32(t) % bins.cols, ty = UInt32(t) / bins.cols
+                x0 = min(x0, tx * CpuBootBin.tileW)
+                y0 = min(y0, ty * CpuBootBin.tileH)
+                x1 = max(x1, min((tx + 1) * CpuBootBin.tileW, UInt32(scene.size.0)))
+                y1 = max(y1, min((ty + 1) * CpuBootBin.tileH, UInt32(scene.size.1)))
+            }
+            if x0 < x1 && y0 < y1 { movedRect = [x0, y0, x1, y1] }
         }
-        let scrolled: (Int32, Int)? = shift.map { ($0.dy, Int($0.rect[1])) }
+        var rects = dirtyRects
+        var scrolled: (Int32, Int)?
+        if let movedRect, let shift {
+            CpuBootDamage.add(movedRect, to: &rects, maxRects: Self.maxRects)
+            scrolled = (shift.dy, Int(movedRect[1]))
+        }
         if var previous = prev {
             spareBins = previous.bins
             previous.instances.removeAll(keepingCapacity: true)
             previous.instances.append(contentsOf: scene.instances)
             previous.bins = bins
+            previous.samples = currentSamples
+            previous.atlasResets = scene.atlasResets
             prev = previous
         } else {
-            prev = CpuBootScroll.Prev(instances: scene.instances, bins: bins)
+            prev = CpuBootScroll.Prev(instances: scene.instances, bins: bins,
+                                      atlasResets: scene.atlasResets, samples: currentSamples)
         }
 
         return CpuBootPainted(
@@ -814,7 +623,9 @@ public final class CpuPainter {
             tiles: report.tiles,
             rects: rects,
             scrolled: scrolled,
-            scrolledRect: shift?.rect,
+            scrolledRect: movedRect,
+            scrollDX: shift?.dx ?? 0,
+            dirtyRects: movedRect == nil ? nil : dirtyRects,
             hashNs: hashed &- binned,
             planNs: moving &- planning,
             moveNs: moved &- moving,
@@ -831,15 +642,15 @@ public final class CpuPainter {
         }
     }
 
-    private func tryRecoloured(
+    private func tryLocalizedPatch(
         _ scene: CpuBootScene,
         target: inout CpuBootTarget,
         start: UInt64,
         atlasChanged: Bool,
         sameInstances: Bool
     ) -> CpuBootPainted? {
-        guard let prev else { return nil }
-        if hashes.isEmpty
+        guard var prev else { return nil }
+        if hashes.isEmpty || hashes.count != prev.bins.tileCount || each.count != scene.instances.count
             || size != scene.size
             || stride != target.stride
             || prev.instances.count != scene.instances.count
@@ -847,11 +658,15 @@ public final class CpuPainter {
             return nil
         }
 
+        for layer in prev.bins.layers {
+            if let ref = layer.cacheRef, !layerCache.contains(ref) { return nil }
+        }
         if !atlasChanged && sameInstances {
             let elapsed = RuneExecutionContext.uptimeNanoseconds &- start
             var report = CpuBootReport()
             report.totalNs = elapsed
             report.tiles = prev.bins.tileCount
+            report.countLayers(prev.bins)
             return CpuBootPainted(
                 dirtyTiles: 0,
                 tiles: report.tiles,
@@ -865,6 +680,7 @@ public final class CpuPainter {
         }
 
         changed.removeAll(keepingCapacity: true)
+        patch.reset()
         for n in 0..<scene.instances.count {
             let newInst = scene.instances[n]
             let oldInst = prev.instances[n]
@@ -879,49 +695,47 @@ public final class CpuPainter {
             let same = instEqual && !(sampled && atlasChanged
                 && CpuBootDamage.hashInstance(scene, bins: prev.bins, index: n, atlas: &atlas) != each[n])
             if same { continue }
-            if changed.count == Self.recolouredMax || !isRecolour(newInst, oldInst) {
-                return nil
+            guard changed.count < CpuBootPatch.limit else { return nil }
+            if isRecolour(newInst, oldInst) {
+                if prev.bins.layers.contains(where: {
+                    ($0.turn != nil || $0.cacheRef != nil || $0.show.isInlineCutout)
+                        && Int($0.begin) < n && n < Int($0.end)
+                }) { return nil }
+                patch.appendRecolor(prev.bins.bounds[n])
+            } else {
+                guard !prev.bins.layers.contains(where: { Int($0.begin) < n && n < Int($0.end) }),
+                      patch.appendMovement(newInst, old: oldInst, oldBounds: prev.bins.bounds[n],
+                                           size: scene.size, bins: prev.bins) else { return nil }
             }
             changed.append(UInt32(n))
         }
-
+        guard patch.plan(prev.bins, changes: changed, dirty: &dirty, marked: &marked) else { return nil }
+        // Release the second reference before mutation so the retained CSR
+        // buffers and samples can be updated in place.
+        self.prev = nil
+        patch.apply(changed, to: &prev.bins, spare: &spareBins)
         let bins = prev.bins
         let tiles = bins.tileCount
-        marked.removeAll(keepingCapacity: true)
-        marked.append(contentsOf: repeatElement(false, count: tiles))
-        for n in changed {
-            let b = bins.bounds[Int(n)]
-            if b.z <= b.x || b.w <= b.y { continue }
-            let tx0 = UInt32(max(0, b.x)) / CpuBootBin.tileW
-            let tx1 = min((UInt32(max(0, b.z)) + CpuBootBin.tileW - 1) / CpuBootBin.tileW, bins.cols)
-            let ty0 = UInt32(max(0, b.y)) / CpuBootBin.tileH
-            let ty1 = min((UInt32(max(0, b.w)) + CpuBootBin.tileH - 1) / CpuBootBin.tileH, bins.rows)
-            for ty in ty0..<ty1 {
-                for tx in tx0..<tx1 {
-                    marked[Int(ty * bins.cols + tx)] = true
-                }
-            }
-        }
-        for (_, rec) in bins.blurs {
-            let regTiles = CpuBootBin.regionTiles(rec.region, cols: bins.cols, rows: bins.rows)
-            if regTiles.contains(where: { marked[$0] }) {
-                for t in regTiles { marked[t] = true }
-            }
-        }
-        dirty.removeAll(keepingCapacity: true)
-        for t in 0..<tiles where marked[t] {
-            dirty.append(UInt32(t))
-        }
-        for n in changed {
-            let idx = Int(n)
+        for id in changed {
+            let idx = Int(id)
+            let inst = scene.instances[idx]
             each[idx] = CpuBootDamage.hashInstance(scene, bins: bins, index: idx, atlas: &atlas)
+            if inst.params.y == KIND_IMAGE || inst.params.y == KIND_GLYPH {
+                prev.samples[id] = atlas.sample(inst)
+            } else {
+                prev.samples.removeValue(forKey: id)
+            }
+            prev.instances[idx] = inst
         }
-        self.prev = CpuBootScroll.Prev(instances: scene.instances, bins: bins)
+        self.prev = prev
+        #if DEBUG
+        lastPatchCount = changed.count
+        #endif
         for t in dirty {
             hashes[Int(t)] = CpuBootDamage.rehashTile(scene: scene, bins: bins, each: each, tile: Int(t))
         }
         let hashed = RuneExecutionContext.uptimeNanoseconds
-        let extra = min(dirty.count / Self.tilesPerThread, max(0, pool.threads - 1))
+        let extra = Self.rasterExtraThreads(pool.threads, dirty: dirty, bins: bins)
         var report: CpuBootReport
         if dirty.isEmpty {
             report = CpuBootReport()
@@ -932,14 +746,16 @@ public final class CpuPainter {
                 target: &target,
                 tiles: dirty,
                 exec: PoolThreadsExec(pool: pool, extra: extra),
-                wide: PoolThreadsExec(pool: pool, extra: max(0, pool.threads - 1))
+                wide: PoolThreadsExec(pool: pool, extra: max(0, pool.threads - 1)),
+                cached: layerCache.snapshot(for: bins)
             )
         }
         let done = RuneExecutionContext.uptimeNanoseconds
         report.rasterNs = done &- hashed
         report.totalNs = done &- start
         report.tiles = tiles
-        let rects = CpuBootDamage.rects(dirtyTiles: dirty, cols: bins.cols, size: scene.size, maxRects: Self.maxRects)
+        let rects = CpuBootDamage.rects(dirtyTiles: dirty, cols: bins.cols, size: scene.size,
+                                             maxRects: Self.maxRects, scratch: &rectScratch)
         return CpuBootPainted(
             dirtyTiles: dirty.count,
             tiles: tiles,
@@ -954,9 +770,7 @@ public final class CpuPainter {
 
     private func isRecolour(_ newInst: RenderInstance, _ oldInst: RenderInstance) -> Bool {
         let kind = newInst.params.y
-        if kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_BACKDROP_BLUR || kind == KIND_EFFECT {
-            return false
-        }
+        guard CpuBootPatch.safeKind(kind) else { return false }
         let k = UInt32(kind)
         let borderChanges = (k == 0 || k == 4 || k == 10 || k == 11)
         let shadingWChanges = (k == 0 || k == 2)
@@ -981,6 +795,14 @@ public final class CpuPainter {
 
 /// Top-level one-shot CPU boot entry point (`cpu_boot::paint`).
 public enum CpuBoot {
+    /// Take back an atlas even if the previous GPU refused its optional outline shader.
+    public static func attachText(_ atlas: GlyphAtlas) {
+        atlas.withOutlineStore {
+            $0.setSupport(.drawn)
+            $0.setMaxTextureRows(OutlineStore.maxRows)
+        }
+    }
+
     public static func checkTarget(scene: CpuBootScene, target: CpuBootTarget) throws {
         if target.width != scene.size.0
             || target.height != scene.size.1
@@ -996,7 +818,7 @@ public enum CpuBoot {
         threads: Int = 1
     ) throws -> CpuBootReport {
         try checkTarget(scene: scene, target: target)
-        if let why = scene.needsGpu() {
+        if let why = scene.blockingNeedsGpu() {
             throw why
         }
         let started = RuneExecutionContext.uptimeNanoseconds

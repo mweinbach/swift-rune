@@ -7,6 +7,16 @@ extern "C" {
 
 typedef struct RuneWinVideoWindow RuneWinVideoWindow;
 typedef struct RuneWinVideoLayer RuneWinVideoLayer;
+struct RuneWinWindow;
+// Borrowed on the window thread until the next presentation target change.
+// Creating a video host takes its own references to all three COM interfaces.
+typedef struct RuneWinVideoTree {
+    void *device, *root, *ui;
+} RuneWinVideoTree;
+RuneWinVideoTree rune_win_video_tree(struct RuneWinWindow *window);
+RuneWinVideoWindow *rune_win_video_underlay(RuneWinVideoTree tree);
+int32_t rune_win_video_alpha(struct RuneWinWindow *window, int32_t premultiplied);
+int32_t rune_win_video_alpha_held(struct RuneWinWindow *window);
 // All tree changes run on the window thread. Present calls on one layer must be
 // serialized with removal. The decoder's D3D11 device has multithread protection.
 RuneWinVideoWindow *rune_win_video_window(void *hwnd);

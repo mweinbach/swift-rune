@@ -18,11 +18,13 @@ static void report_failure(const char *phase, DWORD error, HDC dc, int format) {
     fflush(stderr);
 }
 
-int rune_wgl_vsync(void) {
+int rune_wgl_swap_interval(int enabled) {
     typedef BOOL (WINAPI *SwapInterval)(int);
     SwapInterval interval = (SwapInterval)rune_win_gl_proc("wglSwapIntervalEXT");
-    return interval && interval(1);
+    return interval && interval(enabled ? 1 : 0);
 }
+
+int rune_wgl_vsync(void) { return rune_wgl_swap_interval(1); }
 
 const char *rune_wgl_configure(HDC dc, HGLRC *out, int *vsync) {
     double start = rune_win_boot_clock();
@@ -33,9 +35,18 @@ const char *rune_wgl_configure(HDC dc, HGLRC *out, int *vsync) {
     PIXELFORMATDESCRIPTOR format = {.nSize = sizeof(format), .nVersion = 1,
         .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
         .iPixelType = PFD_TYPE_RGBA, .cColorBits = 32, .cAlphaBits = 8, .iLayerType = PFD_MAIN_PLANE};
-    int pixel = dc ? ChoosePixelFormat(dc, &format) : 0;
-    if (!pixel) return "ChoosePixelFormat";
-    if (!SetPixelFormat(dc, pixel, &format)) return "SetPixelFormat";
+    int pixel = dc ? GetPixelFormat(dc) : 0;
+    if (pixel) {
+        // An embedding host can set the window's immutable pixel format first.
+        DWORD required = format.dwFlags;
+        if (!DescribePixelFormat(dc, pixel, sizeof(format), &format) ||
+            (format.dwFlags & required) != required || format.iPixelType != PFD_TYPE_RGBA)
+            return "incompatible host pixel format";
+    } else {
+        pixel = dc ? ChoosePixelFormat(dc, &format) : 0;
+        if (!pixel) return "ChoosePixelFormat";
+        if (!SetPixelFormat(dc, pixel, &format)) return "SetPixelFormat";
+    }
     start = rune_win_boot_end("wgl_pixel_format", start);
 
     HGLRC legacy = rune_lazy_wglCreateContext(dc);

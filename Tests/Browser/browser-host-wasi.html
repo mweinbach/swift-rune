@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune Swift WASI browser host integration</title>
+<style>*{margin:0}#host{width:300px;height:160px}canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas tabindex="0"></canvas></div>
+<button id="hosted-control">Native control</button>
+<pre id="result">Loading Swift browser host</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const control = document.querySelector('#hosted-control');
+const panics = [];
+canvas.addEventListener('runepanic', event => {
+    event.preventDefault();
+    panics.push(event.detail);
+});
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const check = (ok, reason) => { if (!ok) throw Error(reason); };
+async function until(ready, reason) {
+    for (let i = 0; i < 100; ++i) {
+        if (ready()) return;
+        await frame();
+    }
+    throw Error(reason);
+}
+function click(x, y) {
+    const box = canvas.getBoundingClientRect();
+    for (const type of ['pointerdown', 'pointerup']) {
+        canvas.dispatchEvent(new PointerEvent(type, {pointerId:7, pointerType:'mouse', isPrimary:true,
+            clientX:box.left + x, clientY:box.top + y, button:0, buttons:type === 'pointerdown' ? 1 : 0,
+            bubbles:true, cancelable:true}));
+    }
+}
+let app;
+try {
+    const {WASI, ConsoleStdout, OpenFile, File} = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'browser-host'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory:null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    let draws = 0, hiddenPolls = 0, hiddenTitle, resumedTitle;
+    function currentTitle() {
+        const length = api.rune_web_window_title();
+        if (length > 0) return new TextDecoder().decode(
+            new Uint8Array(api.memory.buffer, api.rune_web_buffer(0), length));
+    }
+    const exports = {...api,
+        rune_web_frame(time) { ++draws; return api.rune_web_frame(time); },
+        rune_web_cpu_frame(time, force) { ++draws; return api.rune_web_cpu_frame(time, force); },
+        rune_web_poll_hidden(time) {
+            ++hiddenPolls;
+            const delay = api.rune_web_poll_hidden(time);
+            hiddenTitle = currentTitle() ?? hiddenTitle;
+            return delay;
+        },
+        rune_web_event(length, time) {
+            const packet = new Uint8Array(api.memory.buffer, api.rune_web_buffer(0), length);
+            const event = JSON.parse(new TextDecoder().decode(packet));
+            const value = api.rune_web_event(length, time);
+            if (event.kind === 'clock_change') resumedTitle = currentTitle();
+            return value;
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports}, {backend:'cpu'});
+    await app.ready;
+    await until(() => control.closest('[data-rune-native-views]'), 'Swift did not attach the hosted button');
+    const clip = control.closest('[data-rune-native-view-id]');
+    check(app.nativeViewElement(clip.dataset.runeNativeViewId) === control.parentElement, 'container id changed');
+    check(clip.style.width === '120px' && clip.style.left === '10px', 'physical-to-CSS conversion at browser DPR');
+    const visibleDraws = draws;
+    check(draws > 0, 'no initial CPU frame');
+    // Change only document.hidden so the test's own rAF remains usable.
+    app.requestRedraw();
+    Object.defineProperty(document, 'hidden', {value:true, configurable:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+    await until(() => hiddenTitle === 'Hidden timer fired', 'the hidden timer did not reach Swift');
+    check(hiddenPolls >= 2 && visibleDraws === draws, 'a covered poll drew the canvas');
+    delete document.hidden;
+    const previousOffset = Date.prototype.getTimezoneOffset;
+    try {
+        Date.prototype.getTimezoneOffset = function() { return previousOffset.call(this) + 60; };
+        document.dispatchEvent(new Event('visibilitychange'));
+    } finally {
+        Date.prototype.getTimezoneOffset = previousOffset;
+    }
+    await until(() => draws > visibleDraws, 'no fresh frame after showing the canvas');
+    check(resumedTitle === 'Time zone changed', 'time zone change did not reach Swift on resume');
+    control.focus();
+    await until(() => app.hasNativeViewFocus(), 'DOM focus did not enter the button');
+    control.dispatchEvent(new KeyboardEvent('keydown', {key:'Tab', code:'Tab', bubbles:true, cancelable:true}));
+    await until(() => document.activeElement?.getAttribute('enterkeyhint') === 'send', 'Tab did not activate the Swift field');
+    const field = document.activeElement;
+    for (const value of ['a', 'a🦦', 'a🦦b']) {
+        field.value = value;
+        field.setSelectionRange(value.length, value.length);
+        field.dispatchEvent(new InputEvent('input', {inputType:'insertReplacementText', bubbles:true}));
+    }
+    await frame();
+    check(document.activeElement === field && field.selectionStart === 4 && field.selectionEnd === 4,
+        'accessibility mirror lost the editor focus or UTF-16 caret');
+    check(field.value === 'a🦦b', 'Swift rejected the optimistic UTF-16 burst');
+    click(55, 110);
+    await until(() => location.hash === '#next' && clip.style.clipPath.includes('evenodd'), 'pushURL did not update occlusion');
+    check(document.elementFromPoint(36, 29) !== control, 'covered native button received a hit');
+    check(document.elementFromPoint(104, 36) === control, 'visible native button lost its hit');
+    check(!window.dispatchEvent(new Event('beforeunload', {cancelable:true})), 'dirty guard not installed');
+    history.back();
+    await until(() => !location.hash && !clip.style.clipPath, 'popstate did not restore native view');
+    check(window.dispatchEvent(new Event('beforeunload', {cancelable:true})), 'dirty guard not cleared');
+    click(200, 110);
+    await until(() => panics.length && clip.inert && clip.style.visibility === 'hidden', 'panic hook did not rebuild the recovered view');
+    check(panics.length === 1 && panics[0].message === 'browser-host-proof', 'incorrect panic event');
+    check(!canvas.hasAttribute('data-rune-panicked'), 'recovered canvas still marked panicked');
+    app.dispose();
+    check(!clip.isConnected && !document.querySelector('[data-rune-native-views]'), 'native layer survived disposal');
+    result.textContent = 'PASS Swift hidden wall timers, time-zone resume, DOM hosting, Tab, optimistic edits, history, leave guard, occlusion and panic recovery';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { app?.dispose(); }
+</script>

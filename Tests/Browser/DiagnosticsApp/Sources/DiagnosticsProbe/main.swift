@@ -128,7 +128,23 @@ private func checkBrowserLabelRuns() throws {
 }
 
 private func checkDiagnostics() throws {
-    let memory = Prefs.open(appId: "browser", environment: [:])
+    let appID = "rune.browser.diagnostics"
+    let storage = LocalStorage()
+    let key = Prefs.storeKey(forAppId: appID)
+    let old = try storage.get(key).get()
+    defer {
+        if let old { _ = storage.set(key, value: old) }
+        else { _ = storage.remove(key) }
+    }
+    let browser = Prefs.open(appId: appID, environment: [:])
+    try browser.set("zoom", value: 7)
+    let reopened = Prefs.open(appId: appID, environment: [:])
+    try check(browser.isPersistent && browser.lastSaveOK && reopened.get("zoom", as: Int.self) == 7,
+              "browser preferences survive reopening")
+    try reopened.remove("zoom")
+    try check(browser.reload() && !browser.contains("zoom"), "reload removed browser preference")
+
+    let memory = Prefs.memory()
     try memory.set("zoom", value: 3)
     try check(!memory.isPersistent && memory.get("zoom", as: Int.self) == 3, "memory preferences")
     try memory.remove("zoom")
@@ -140,7 +156,11 @@ private func checkDiagnostics() throws {
     try check(prefs.isPersistent && prefs.get("zoom", as: Int.self) == 3, "retain failed write in memory")
     try requireFilePrefsError { try prefs.remove("zoom") }
     try check(!prefs.contains("zoom"), "retain failed removal in memory")
-    try prefs.remove("zoom")
+    // A missing in-memory key cannot rule out a write by another tab.
+    // Every file mutation reports unsupported storage on the web.
+    try requireFilePrefsError { try prefs.remove("zoom") }
+    try requireFilePrefsError { try prefs.clear() }
+    try check(!prefs.lastSaveOK && prefs.keys.isEmpty, "failed file mutations retain the session state")
 
     try check(ProcessInfo.processInfo.environment[RelaunchController.afterEnvVar] == "42", "injected previous PID")
     try check(ProcessInfo.processInfo.environment["RUNE_HEADLESS_WAIT"] == "10", "injected attach delay")

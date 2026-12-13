@@ -120,9 +120,10 @@ extension El {
     /// descendant lets go without firing its press and clears its pressed look while keeping
     /// focus; this element's `onDrag` hears `.down` at the original press point, `.move` with
     /// travel from there, then `.up` (or a cancelled `.up`), and this element's own press does not
-    /// run. Descendants that drag for themselves (`onDrag`, `dragOut`), and under a mouse text
-    /// inputs and selectable text, keep their press. The innermost live, non-inert,
-    /// non-modal-occluded claiming ancestor for the axis wins.
+    /// run. Mouse drags on a descendant that declares its own axis may
+    /// transfer only across that axis. Unconstrained drags, drag sources,
+    /// selectable text and text inputs retain their press. The innermost live,
+    /// enabled claiming ancestor in the active modal scope wins.
     ///
     /// On touchscreens the decision happens when the finger leaves the touch slop: along the axis
     /// this element claims unless an inner scroll viewport pans along that same axis first; across
@@ -185,28 +186,33 @@ extension Runtime {
         return claimed
     }
 
-    /// Resolves the innermost eligible horizontal and vertical claiming ancestors of the held
-    /// mouse press, or empty candidates if it cannot be claimed
-    /// (`claim.rs::discover_mouse_claim_candidates`).
-    private func discoverMouseClaimCandidates() -> ClaimCandidates {
-        guard let path = pressedPath,
-              !pressedByTouch,
-              pressedButton == .primary,
-              activeDrag == nil,
-              armedDragOut == nil,
-              !selectionState.isDraggingSelection,
-              let i = nodeByPath[path] else {
-            return ClaimCandidates()
-        }
+    /// Validate the current pressed node before discovery and again when an
+    /// ancestor crosses its threshold. Layout may have replaced the handler
+    /// or its axis while the pointer was moving inside the slop.
+    private func mouseClaimTarget() -> (index: Int, onlyAxis: Bool?)? {
+        guard let path = pressedPath, modifiedPress == nil, !pressedByTouch,
+              pressedButton == .primary, armedDragOut == nil,
+              activeDrag?.isTextSelectionDrag != true,
+              !selectionState.isDraggingSelection, inputTextDrag == nil,
+              let i = nodeByPath[path], !subtreeExiting(i), hoverAllowed(i) else { return nil }
         let n = flatNodes[i]
-        if n.el.handlers.onDrag != nil || claimNodeDragsOut(i) || n.el.appDragSource != nil
-            || n.el.isSelectable || n.el.handlers.editLens != nil {
-            return ClaimCandidates()
+        guard !claimNodeDragsOut(i), n.el.appDragSource == nil,
+              !n.el.isSelectable, textboxInput(i) == nil else { return nil }
+        if activeDrag != nil || n.el.handlers.onDrag != nil {
+            guard let childAxis = n.el._cold?.claimsDragAxis else { return nil }
+            return (i, !childAxis)
         }
+        return (i, nil)
+    }
+
+    private func discoverMouseClaimCandidates() -> ClaimCandidates {
+        guard let target = mouseClaimTarget() else { return ClaimCandidates() }
+        let n = flatNodes[target.index]
         var candidates = ClaimCandidates()
         var p = n.parentIndex
         while let a = p {
-            if claimAncestorEligible(a), let axis = flatNodes[a].el._cold?.claimsDragAxis {
+            if claimAncestorEligible(a), let axis = flatNodes[a].el._cold?.claimsDragAxis,
+               target.onlyAxis == nil || target.onlyAxis == axis {
                 let threshold = flatNodes[a].el.handlers.dragThreshold ?? DragItem.defaultThreshold
                 let slot = ClaimAxis(node: flatNodes[a].nodeId, threshold: threshold)
                 if axis {
@@ -214,7 +220,7 @@ extension Runtime {
                 } else if candidates.vertical == nil {
                     candidates.vertical = slot
                 }
-                if candidates.horizontal != nil && candidates.vertical != nil { break }
+                if target.onlyAxis != nil || (candidates.horizontal != nil && candidates.vertical != nil) { break }
             }
             p = flatNodes[a].parentIndex
         }
@@ -225,13 +231,30 @@ extension Runtime {
     /// finger leaves the touch slop, yielding to `sameAxisScroll` when that scroll viewport sits
     /// strictly inside the claiming ancestor (`claim.rs::touch_drag_claim`).
     internal func touchDragClaim(horizontal: Bool, sameAxisScroll: NodeId?) -> Int? {
-        guard let path = pressedPath, pressedButton == .primary,
-              activeDrag.map({ $0.isTextSelectionDrag }) ?? true,
+        guard let path = pressedPath, pressedButton == .primary, modifiedPress == nil,
               armedDragOut == nil,
               let i = nodeByPath[path] else { return nil }
         let n = flatNodes[i]
-        if n.el.handlers.onDrag != nil || claimNodeDragsOut(i) || n.el.appDragSource != nil { return nil }
-        var p = n.parentIndex
+        guard !claimNodeDragsOut(i) else { return nil }
+        let yieldsAxis = pressDragAxis() == !horizontal
+        if !yieldsAxis && (n.el.handlers.onDrag != nil || n.el.appDragSource != nil || activeDrag?.isTextSelectionDrag == false) {
+            return nil
+        }
+        return claimingTouchAncestor(i, horizontal: horizontal, sameAxisScroll: sameAxisScroll)
+    }
+
+    /// A caught pan did not press the descendant. Resolve the original
+    /// chain again when a perpendicular swipe leaves the touch slop.
+    func touchDragClaim(at origin: Vec2, horizontal: Bool, sameAxisScroll: NodeId?) -> Int? {
+        guard let i = primaryTargetPath(at: origin).flatMap({ nodeByPath[$0] }) ??
+            hitTest(at: origin, predicate: { self.admitsNodeHit($0) })?.node.index,
+            !claimNodeDragsOut(i), flatNodes[i].el.handlers.onDrag == nil,
+            flatNodes[i].el.appDragSource == nil else { return nil }
+        return claimingTouchAncestor(i, horizontal: horizontal, sameAxisScroll: sameAxisScroll)
+    }
+
+    private func claimingTouchAncestor(_ i: Int, horizontal: Bool, sameAxisScroll: NodeId?) -> Int? {
+        var p = flatNodes[i].parentIndex
         while let a = p {
             if claimAncestorEligible(a), flatNodes[a].el._cold?.claimsDragAxis == horizontal {
                 let innerScrollWins = sameAxisScroll.flatMap { claimIndex(of: $0) }.map { si in
@@ -259,13 +282,24 @@ extension Runtime {
     /// its pressed look, and delivers `.down` at the original press origin
     /// (`claim.rs::claim_press_drag`).
     @discardableResult
-    internal func claimPressDrag(nodeIndex ai: Int, horizontal: Bool, at now: Double) -> Bool {
+    internal func claimPressDrag(nodeIndex ai: Int, horizontal: Bool, at now: Double,
+                                 caught finger: Slice2RuntimeState.TouchFinger? = nil) -> Bool {
         guard flatNodes.indices.contains(ai),
               claimAncestorEligible(ai),
               flatNodes[ai].el._cold?.claimsDragAxis == horizontal,
-              pressedPath != nil,
-              let onDrag = flatNodes[ai].el.handlers.onDrag else {
+              pressedPath != nil || finger != nil,
+              flatNodes[ai].el.handlers.onDrag != nil else {
             return false
+        }
+        if finger == nil && !pressedByTouch {
+            guard let target = mouseClaimTarget(),
+                  target.onlyAxis == nil || target.onlyAxis == horizontal,
+                  target.index != ai, claimNodeHolds(ai, target.index) else { return false }
+        }
+        if let finger, pressedPath == nil {
+            dragClaimPress.begin(at: finger.origin)
+            dragPressBegan = (finger.downTime, inputClock(at: nowClock()), finger.downMods)
+            primaryPointerHeld = true
         }
         let node = flatNodes[ai]
         let at = dragClaimPress.origin
@@ -275,12 +309,30 @@ extension Runtime {
         let local = Vec2((at.x - rect.x) / safeSc.x, (at.y - rect.y) / safeSc.y)
         let elemSize = Vec2(node.targetRect.width, node.targetRect.height)
         let mods = slice2State.currentMods
+        if appDragState.isPending { cancelAppDragWith(escaped: false) }
+        if let drag = activeDrag, !drag.isTextSelectionDrag, let callbacks = drag.callbacks {
+            // Send a single cancelled release without clearing the held press.
+            dragEdge.stop()
+            activeDrag = nil
+            let point = pressedByTouch ? drag.lastWindow : pointerPosition
+            var local: Vec2?
+            if !pressedByTouch, let hit = hitGeometryByPath[drag.path] {
+                let p = hit.turn?.unturnPoint(point) ?? point
+                let scale = presentedScales[drag.path] ?? drag.startScale
+                local = Vec2((p.x - hit.rect.x) / (abs(scale.x) > 1e-6 ? scale.x : 1),
+                             (p.y - hit.rect.y) / (abs(scale.y) > 1e-6 ? scale.y : 1))
+            }
+            sendHeldDrag(drag, callbacks, phase: .up, window: point, mods: drag.mods,
+                         at: now, cancelled: true, escaped: false, syntheticLocal: local)
+        }
         // The descendant lets go: no press, no double press, no link, no drag-out, no repeat.
-        holdPress(path: node.path, key: node.key, button: .primary, touch: pressedByTouch)
+        holdPress(path: node.path, key: node.key, button: .primary, touch: finger != nil || pressedByTouch)
+        inputMachines.pressedClickSlop = nil
         pressedLink = nil
         armedDragOut = nil
         inputMachines.currentDoubleClickPair = nil
         endKitPressRepeat()
+        let history = DragSampleHistory(time: dragPressBegan.time, now: dragPressBegan.clock, touch: pressedByTouch, pressMods: dragPressBegan.mods)
         activeDrag = DragSession(
             path: node.path,
             key: node.key,
@@ -295,29 +347,24 @@ extension Runtime {
             mods: mods,
             isTextSelectionDrag: false,
             movedBeyondSlop: true,
-            stateSnapshotBeforeDrag: state
+            stateSnapshotBeforeDrag: state,
+            telemetry: currentPointerTelemetry,
+            history: history,
+            callbacks: HeldDragCallbacks(node)
         )
         dragClaimPress.claim = .settled
         dragClaimPress.claimed = true
         syncPressScale(at: cxSettings.scaledTime(at: now), cut: false)
         logInputEvent("claim drag \(node.path)")
-        var tx = makeTx(at: now, button: .primary)
-        onDrag(
-            &state,
-            Drag(
-                window: at,
-                local: local,
-                delta: .zero,
-                startLocal: local,
-                size: elemSize,
-                clicks: 1,
-                mods: mods,
-                phase: .down,
-                screen: screenPixels(at: at),
-                direction: node.flow == .rtl ? .rtl : .ltr
-            ),
-            &tx
-        )
+        var tx = makePressTx(at: now, button: .primary, source: node.index)
+        var down = Drag(
+            window: at, local: local, delta: .zero, startLocal: local, size: elemSize,
+            clicks: 1, mods: mods, phase: .down, screen: screenPixels(at: at),
+            direction: node.flow == .rtl ? .rtl : .ltr
+        ).withTelemetry(currentPointerTelemetry)
+        history.prepare(&down, eventTime: dragPressBegan.time, now: dragPressBegan.clock)
+        invokeInputHandler(&tx, element: node.path) { state, tx in node.el.handlers.invokeDrag(&state, &down, &tx) }
+        history.store(down)
         applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
         dirtyCommit(at: now, why: CommitWhy.input, inputChange: false)
         return true

@@ -61,7 +61,13 @@ struct DesktopInputZoomTests {
         contact(8, .ended, 0.12)
         #expect(runtime.touching() && runtime.state.isEmpty)
         contact(7, .ended, 0.13)
-        #expect(runtime.state == [true])
+        // A second finger cancels the pending tap even if neither finger
+        // moves. A fresh tap can reuse the same contact ID.
+        #expect(!runtime.touching() && runtime.state.isEmpty)
+        contact(7, .started, 0.15)
+        #expect(runtime.pointerPosition == Vec2(40, 30))
+        contact(7, .ended, 0.18)
+        #expect(!runtime.touching() && runtime.state == [true])
         contact(7, .started, 0.2)
         contact(7, .cancelled, 0.21)
         contact(7, .ended, 0.22)
@@ -100,8 +106,44 @@ struct DesktopInputZoomTests {
         #expect(runtime.state.wheel?.dy == 120 / zoom)
         #expect(runtime.state.wheel?.x == 55 && runtime.state.wheel?.y == 40)
         runtime.desktopWheel(dx: 0, dy: -20, at: point, mods: Mods(ctrl: true), now: 0.5)
+        #if os(macOS)
+        #expect(runtime.state.magnify == nil)
+        #expect(runtime.state.wheel?.dy == -20 / zoom)
+        #else
         #expect(runtime.state.magnify?.delta == -0.1)
         #expect(runtime.state.wheel?.dy == 120 / zoom)
+        #endif
+        runtime.desktopWheel(dx: 0, dy: 8, at: point, mods: Mods(ctrl: true, alt: true), now: 0.6)
+        #expect(runtime.state.wheel?.dy == 8 / zoom)
+        runtime.linuxWheel(x: 0, y: 13, precise: true, at: point, mods: Mods(shift: true), now: 0.7)
+        // Precise deltas reach handlers on the native axis. Unclaimed scrolls
+        // still turn horizontally on Shift, and line wheels turn before dispatch.
+        #expect(runtime.state.wheel?.dx == 0 && runtime.state.wheel?.dy == 13 / zoom)
+        #expect(runtime.state.wheel?.unroutedDy == nil && runtime.state.wheel?.ticks == nil)
+        #expect(runtime.state.wheel?.time == 0.7)
+        runtime.setWheelLine(13)
+        runtime.linuxWheel(x: 0, y: 1, precise: false, at: point, mods: Mods(shift: true), now: 0.8)
+        #expect(runtime.state.wheel?.dx == 13 / zoom && runtime.state.wheel?.dy == 0)
+        // A whole delta inside the precise run keeps its distance but does
+        // not start a mouse-wheel ease. Ticks resume after half a second idle.
+        #expect(runtime.state.wheel?.unroutedDy == 13 / zoom && runtime.state.wheel?.ticks == nil)
+        #expect(runtime.state.wheel?.precise == true && runtime.state.wheel?.notch == false)
+        #expect(runtime.state.wheel?.time == 0.8)
+        runtime.windowsWheel(count: .max, ticks: 1, horizontal: false, at: point, mods: .none, now: 0.9)
+        #expect(runtime.state.wheel?.dy == 13 / zoom && runtime.state.wheel?.page == false)
+        runtime.appKitWheel(WheelEvent(dy: -WheelDistance.linePoints, precise: false), at: point, now: 1)
+        #expect(runtime.state.wheel?.dy == -13 / zoom)
+        runtime.appKitWheel(WheelEvent(dy: -7, precise: true), at: point, now: 1.1)
+        #expect(runtime.state.wheel?.dy == -7 / zoom)
+        runtime.linuxWheel(x: 0, y: 1, precise: false, at: point, mods: Mods(shift: true), now: 1.61)
+        #expect(runtime.state.wheel?.dx == 13 / zoom && runtime.state.wheel?.dy == 0)
+        #expect(runtime.state.wheel?.unroutedDy == 13 / zoom && runtime.state.wheel?.ticks == 1)
+        #expect(runtime.state.wheel?.precise == false && runtime.state.wheel?.notch == true)
+        #expect(runtime.state.wheel?.time == 1.61)
+        for invalid: Float in [0, -1, .nan, .infinity] {
+            runtime.setWheelLine(invalid)
+            #expect(runtime.wheelLine == nil)
+        }
     }
 
     @Test("Page scroll resolves against the scroller under the pointer")

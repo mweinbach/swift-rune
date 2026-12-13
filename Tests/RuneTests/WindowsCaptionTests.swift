@@ -65,7 +65,8 @@ struct WindowsCaptionTests {
         #expect(rt.accessibilityAction("rune-caption-maximize", .press))
         #expect(rt.toggleMaximizedRequested)
         #expect(rt.accessibilityAction("rune-caption-close", .press))
-        #expect(rt.closeWindowRequested)
+        #expect(rt.takeUserCloseRequest())
+        #expect(!rt.closeWindowRequested, "A caption close must still run the app’s close veto")
     }
 
     @Test func fullscreenKeepsAppIdentityAndFixedWindowsReserveOnlyClose() throws {

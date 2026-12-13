@@ -1,5 +1,6 @@
 import Foundation
 import RuneMotion
+import RuneI18n
 #if os(macOS)
 import AppKit
 #elseif canImport(UIKit)
@@ -19,6 +20,13 @@ public enum AccessibilityAction: String, Sendable, Hashable, Codable {
     /// Sets a new value: an editable text field's text, or a stepped range's number (`Action::SetValue`).
     case setValue = "set-value"
     case scrollIntoView = "scroll-into-view"
+    /// Request the target's secondary action at its lower leading edge.
+    case showContextMenu = "context-menu"
+    case scrollUp = "scroll-up"
+    case scrollDown = "scroll-down"
+    case scrollLeft = "scroll-left"
+    case scrollRight = "scroll-right"
+    case setScrollOffset = "set-scroll-offset"
 
     /// The disclosure action a primary press can perform in the element's current state.
     internal static func disclosure(expanded: Bool?, pressable: Bool) -> Self? {
@@ -49,11 +57,96 @@ public struct AccessibilityAnnouncement: Sendable, Equatable {
         self.politeness = politeness
     }
 
-    public mutating func say(_ text: String, politeness: LiveRegionPoliteness = .polite, at now: Double = AccessibilityAnnouncement.clock()) {
+    /// Each priority keeps its own bounded FIFO behind the current message.
+    public static let maxQueuedPerLane = 8
+    private var assertive: [String] = []
+    private var polite: [String] = []
+    private var delivered = true
+    private var frameSealed = false
+    public var hasQueued: Bool { !assertive.isEmpty || !polite.isEmpty }
+    public var needsDelivery: Bool { !delivered || hasQueued }
+
+    /// Replaces the live-region snapshot. Window adapters use the consumer-aware overload.
+    public mutating func say(_ text: String, politeness: LiveRegionPoliteness = .polite,
+                             at now: Double = AccessibilityAnnouncement.clock()) {
+        guard text.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) else { return }
+        assertive.removeAll(keepingCapacity: true)
+        polite.removeAll(keepingCapacity: true)
+        install(text, politeness, at: now)
+    }
+
+    /// Assertive messages preempt an undelivered polite message without changing its serial.
+    /// A window with no active reader keeps only the most recent frame for late attachment.
+    public mutating func say(_ text: String, politeness: LiveRegionPoliteness,
+                             consumerActive: Bool, at now: Double = AccessibilityAnnouncement.clock()) {
+        guard text.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) else { return }
+        if !consumerActive && frameSealed {
+            say(text, politeness: politeness, at: now)
+            return
+        }
+        frameSealed = false
+        if delivered && !hasQueued {
+            install(text, politeness, at: now)
+            return
+        }
+        if !delivered && politeness == .assertive && self.politeness == .polite {
+            if polite.count < Self.maxQueuedPerLane { polite.insert(self.text, at: 0) }
+            self.text = text
+            self.politeness = .assertive
+        } else if politeness == .assertive {
+            Self.enqueue(text, into: &assertive)
+        } else {
+            Self.enqueue(text, into: &polite)
+        }
+        at = now
+    }
+
+    private static func enqueue(_ text: String, into queue: inout [String]) {
+        if queue.count == maxQueuedPerLane { queue.removeFirst() }
+        queue.append(text)
+    }
+
+    private mutating func install(_ text: String, _ politeness: LiveRegionPoliteness, at now: Double) {
         self.text = text
         self.politeness = politeness
-        self.count &+= 1
-        self.at = now
+        count &+= 1
+        at = now
+        delivered = false
+        frameSealed = false
+    }
+
+    public mutating func markDelivered() { delivered = true }
+    public mutating func sealFrame() { frameSealed = true }
+
+    @discardableResult
+    public mutating func advanceIfDelivered(at now: Double = AccessibilityAnnouncement.clock()) -> Bool {
+        guard delivered else { return false }
+        if !assertive.isEmpty {
+            let next = assertive.removeFirst()
+            install(next, .assertive, at: now)
+        } else if !polite.isEmpty {
+            let next = polite.removeFirst()
+            install(next, .polite, at: now)
+        } else {
+            return false
+        }
+        return true
+    }
+
+    /// Web mirrors consume both live regions in one packet, retaining serials across repeated words.
+    public mutating func drainPending(for cursor: inout UInt32) -> [(text: String, politeness: LiveRegionPoliteness)] {
+        guard cursor != count || hasQueued else { return [] }
+        var result: [(String, LiveRegionPoliteness)] = []
+        if cursor != count {
+            if let words { result.append(words) }
+            markDelivered()
+        }
+        while advanceIfDelivered() {
+            if let words { result.append(words) }
+            markDelivered()
+        }
+        cursor = count
+        return result
     }
 
     /// Said in the last moments: a reader that attached as it was said should still hear it
@@ -108,6 +201,11 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
     var extraActions: [String] = []
     var modalHiddenLiveRegions: [AccessibilityIdentity: UInt64] = [:]
     var testId: String?
+    var documentSelection: AccessibilityDocumentSelection?
+    var proxyScroll: AccessibilityScrollRange?
+    var viewportScroll: AccessibilityViewportScroll?
+    var runMap: AccessibilityRunMap?
+    var drawnLines: [PositionedA11yRun]?
 
     func copy() -> AccessibilityNodeWave1BStorage {
         let c = AccessibilityNodeWave1BStorage()
@@ -137,6 +235,11 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
         c.extraActions = extraActions
         c.modalHiddenLiveRegions = modalHiddenLiveRegions
         c.testId = testId
+        c.documentSelection = documentSelection
+        c.proxyScroll = proxyScroll
+        c.viewportScroll = viewportScroll
+        c.runMap = runMap
+        c.drawnLines = drawnLines
         return c
     }
 
@@ -147,7 +250,7 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
         controls.isEmpty && owns.isEmpty && hasPopup == nil && orientation == nil &&
         autoComplete == nil && current == nil && inputMode == nil && autofill == nil &&
         !isAriaDisabled && !isRequired && !isMultiselectable && !liveRegionOff &&
-        customActions.isEmpty && extraActions.isEmpty && modalHiddenLiveRegions.isEmpty && testId == nil
+        customActions.isEmpty && extraActions.isEmpty && modalHiddenLiveRegions.isEmpty && testId == nil && documentSelection == nil && proxyScroll == nil && viewportScroll == nil && runMap == nil && drawnLines == nil
     }
 
     static func == (lhs: AccessibilityNodeWave1BStorage, rhs: AccessibilityNodeWave1BStorage) -> Bool {
@@ -162,8 +265,8 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
             lhs.columnIndex == rhs.columnIndex &&
             lhs.rowSpan == rhs.rowSpan &&
             lhs.columnSpan == rhs.columnSpan &&
-            lhs.controls == rhs.controls &&
-            lhs.owns == rhs.owns &&
+            lhs.controls.elementsEqual(rhs.controls, by: TextUTF8Key.equalBytes) &&
+            lhs.owns.elementsEqual(rhs.owns, by: TextUTF8Key.equalBytes) &&
             lhs.hasPopup == rhs.hasPopup &&
             lhs.orientation == rhs.orientation &&
             lhs.autoComplete == rhs.autoComplete &&
@@ -177,7 +280,9 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
             lhs.customActions == rhs.customActions &&
             lhs.extraActions == rhs.extraActions &&
             lhs.modalHiddenLiveRegions == rhs.modalHiddenLiveRegions &&
-            lhs.testId == rhs.testId
+            lhs.testId == rhs.testId && lhs.documentSelection == rhs.documentSelection &&
+            lhs.proxyScroll == rhs.proxyScroll && lhs.viewportScroll == rhs.viewportScroll &&
+            lhs.runMap == rhs.runMap && lhs.drawnLines == rhs.drawnLines
         )
     }
 }
@@ -234,6 +339,25 @@ public struct AccessibilityNode: Sendable, Equatable {
     public var actions: [AccessibilityAction]
     public var children: [AccessibilityNode]
     internal var keepsControlContent = false
+    internal var proxyFlags: ProxyFlags = []
+    /// Visual lines for windowed and elided editors. Their byte intervals refer
+    /// to the control's complete value. No duplicate reader children are emitted.
+    internal var drawnLines: [PositionedA11yRun]? {
+        get { _w1b?.drawnLines }
+        set { if _w1b != nil || newValue != nil { ensureW1B().drawnLines = newValue } }
+    }
+    internal var runMap: AccessibilityRunMap? {
+        get { _w1b?.runMap }
+        set { if _w1b != nil || newValue != nil { ensureW1B().runMap = newValue } }
+    }
+    internal var viewportScroll: AccessibilityViewportScroll? {
+        get { _w1b?.viewportScroll }
+        set { if _w1b != nil || newValue != nil { ensureW1B().viewportScroll = newValue } }
+    }
+    internal var proxyScroll: AccessibilityScrollRange? {
+        get { _w1b?.proxyScroll }
+        set { if _w1b != nil || newValue != nil { ensureW1B().proxyScroll = newValue } }
+    }
     #if os(macOS) && canImport(AppKit)
     internal var fieldLayout: A11yFieldLayout?
     #endif
@@ -259,6 +383,16 @@ public struct AccessibilityNode: Sendable, Equatable {
         get { _w1b?.roleNameOverride }
         set { if _w1b != nil || newValue != nil { ensureW1B().roleNameOverride = newValue } }
     }
+
+    /// Only overrides with a matching native role should replace the element's
+    /// platform type. Synthetic text runs keep the underlying static text role.
+    internal var nativeRoleName: String {
+        guard let name = roleNameOverride else { return role.rawValue }
+        switch name {
+        case "list-marker", "paragraph", "scroll-bar", "feed", "log": return name
+        default: return role.rawValue
+        }
+    }
     /// WAI-ARIA `aria-roledescription` (`El.roleDescription`, commit 1c5daa960).
     public var roleDescription: String? {
         get { _w1b?.roleDescription }
@@ -274,6 +408,13 @@ public struct AccessibilityNode: Sendable, Equatable {
         get { _w1b?.listStart }
         set { if _w1b != nil || newValue != nil { ensureW1B().listStart = newValue } }
     }
+    /// Exact mounted run paths for textSelection. Editable fields use a
+    /// single value and leave this property unset.
+    public var documentSelection: AccessibilityDocumentSelection? {
+        get { _w1b?.documentSelection }
+        set { if _w1b != nil || newValue != nil { ensureW1B().documentSelection = newValue } }
+    }
+
     /// Test selector identifier (`El.testId`, 320e59160), mirrored to the web DOM and `--tree`.
     public var testId: String? {
         get { _w1b?.testId }
@@ -393,7 +534,7 @@ public struct AccessibilityNode: Sendable, Equatable {
         case (nil, let b?): w1bEqual = b.isDefault
         case (let a?, let b?): w1bEqual = a == b
         }
-        guard w1bEqual else { return false }
+        guard w1bEqual, lhs.proxyFlags == rhs.proxyFlags else { return false }
         #if os(macOS) && canImport(AppKit)
         if lhs.fieldLayout != rhs.fieldLayout { return false }
         #endif
@@ -555,6 +696,7 @@ public struct AccessibilityNode: Sendable, Equatable {
         self.isSecure = isSecure
         self.actions = actions
         self.children = children
+        if !children.isEmpty { refreshProxyChildren() }
         if roleNameOverride != nil || roleDescription != nil || listStyle != nil || listStart != nil ||
             rowCount != nil || columnCount != nil || rowIndex != nil || columnIndex != nil ||
             rowSpan != nil || columnSpan != nil ||
@@ -727,11 +869,11 @@ public enum AccessibilityTreeBuilder {
             to: &roots
         )
         let implicitWindow = !keptRoot && element.role == .group && !element.isA11yHidden && element.opacity > 0.01
-        if roots.count <= 1 && !implicitWindow { return roots.first }
+        if roots.count <= 1 && !implicitWindow { return roots.first?.resolvingProxies() }
         let frame = layout.layout.localRect
         return AccessibilityNode(id: path, role: .group, frame: MotionRect.fromXYWH(
             origin.x + frame.x, origin.y + frame.y, frame.width, frame.height
-        ), children: roots)
+        ), children: roots).resolvingProxies()
     }
 
     @discardableResult
@@ -754,7 +896,7 @@ public enum AccessibilityTreeBuilder {
         modalRoute: ArraySlice<Int>?,
         to nodes: inout [AccessibilityNode]
     ) -> Bool {
-        guard !inheritedSecure, !element.isA11yHidden, element.opacity > 0.01 else { return false }
+        guard !inheritedSecure, !element.layout.displayNone, !element.isA11yHidden, element.opacity > 0.01 else { return false }
         let inert = inheritedInert || element.isInert
         let allowed = modalRoute?.isEmpty != false
         let isAriaDisabled = element.isAriaDisabled
@@ -883,7 +1025,7 @@ public enum AccessibilityTreeBuilder {
                 appendAction(.press, to: &actions)
             }
             if handlers.onSecondaryClick != nil || element._cold?.imageMenu != nil {
-                extraActions.append("context-menu")
+                appendAction(.showContextMenu, to: &actions)
             }
             if !customActionList.isEmpty {
                 extraActions.append("custom-action")
@@ -1078,7 +1220,7 @@ public enum AccessibilityTreeBuilder {
             toggled: resolvedToggled,
             liveRegion: effLive?.politeness,
             liveRegionOff: effLive == .off,
-            clipsChildren: element.layout.clipOverflow,
+            clipsChildren: element.layout.clipOverflow || !element.layout.scrollAxes.isEmpty,
             textSelection: projectedSelection,
             isModal: exposedModal,
             isSecure: isSecure,
@@ -1088,6 +1230,10 @@ public enum AccessibilityTreeBuilder {
             children: controlChildren(projectedChildren, role: resolvedRole, name: isSecure ? nil : effectiveControlName)
         )
         node.keepsControlContent = element.keepsControlContent
+        if let proxy = element._cold?.a11yProxy {
+            node.applyProxy(proxy, allowed: allowed && !inert, delegated: inheritedDelegatedA11y,
+                            scrolls: !element.layout.scrollAxes.isEmpty, checked: rawChecked)
+        }
         node.testId = element.a11yTestId
         nodes.append(node)
         return true
@@ -1127,14 +1273,14 @@ public enum AccessibilityTreeBuilder {
                 )
                 selection = [k, charIdx, k, charIdx]
             }
-            let chars = Array(rowText)
+            let chars = Array(rowText.unicodeScalars)
             let lengths: [UInt8] = chars.map { UInt8(clamping: String($0).utf8.count) }
             let positions: [Float] = places.map { Float($0.column) * cw }
             let widths: [Float] = places.map { Float($0.width) * cw }
             var starts: [UInt8] = []
             for idx in 0..<chars.count {
-                let curWs = chars[idx].isWhitespace
-                let prevWs = (idx == 0) || chars[idx - 1].isWhitespace
+                let curWs = chars[idx].properties.isWhitespace
+                let prevWs = (idx == 0) || chars[idx - 1].properties.isWhitespace
                 if !curWs && prevWs {
                     starts.append(UInt8(min(idx, 255)))
                 }
@@ -1163,6 +1309,7 @@ public enum AppKitAccessibilityMapper {
         case .dialog, .alertDialog: return .dialog
         case .searchbox: return .searchField
         case .article: name = "AXDocumentArticle"
+        case .document: name = "AXDocument"
         case .banner: name = "AXLandmarkBanner"
         case .complementary: name = "AXLandmarkComplementary"
         case .contentInfo: name = "AXLandmarkContentInfo"
@@ -1188,7 +1335,10 @@ public enum AppKitAccessibilityMapper {
         }
         switch role {
         case .scrollView: return .scrollArea
-        case .presentation, .group, .figure, .article: return .group
+        case .presentation, .group, .figure, .article, .document, .tabPanel, .rowGroup,
+             .term, .definition, .note: return .group
+        case .timer: return .staticText
+        case .meter: return NSAccessibility.Role(rawValue: "AXLevelIndicator")
         case .text: return .staticText
         case .button: return .button
         case .checkbox: return .checkBox
@@ -1202,11 +1352,11 @@ public enum AppKitAccessibilityMapper {
         case .progress: return .progressIndicator
         case .listItem: return .row
         case .heading: return NSAccessibility.Role(rawValue: AccessibilityHeading.macRoleName)
-        case .dialog, .alertDialog: return .window
+        case .window, .dialog, .alertDialog: return .window
         case .menuBar: return .menuBar
         case .menu: return .menu
         case .menuItem: return .menuItem
-        case .image, .icon: return .image
+        case .image, .icon, .canvas: return .image
         case .separator: return .splitter
         case .combobox: return .comboBox
         case .listbox: return .list
@@ -1224,7 +1374,7 @@ public enum AppKitAccessibilityMapper {
         case .link: return .link
         case .toolbar: return .toolbar
         case .splitter: return .splitter
-        case .list: return .list
+        case .list, .descriptionList: return .list
         case .menuItemCheckbox, .menuItemRadio: return .menuItem
         case .mark, .code: return .staticText
         case .table: return .table
@@ -1271,6 +1421,7 @@ public enum AppKitAccessibilityMapper {
             let snapshot = RuneAXTextField.Snapshot(text: text, anchor: selection[1], focus: selection[3],
                                                     layout: node.fieldLayout, viewToScreen: viewToScreen(),
                                                     target: node.runtimePath ?? node.id,
+                                                    spelling: node.nativeSpellingOffsets(.utf16),
                                                     select: canSelect ? onSelectText : nil)
             if let field = existing as? RuneAXTextField, field.nodeId.utf8.elementsEqual(node.id.utf8) {
                 field.replaceSnapshot(snapshot)
@@ -1327,6 +1478,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     }
 
     public override func accessibilityChildren() -> [Any]? {
+        noteAccessibilityRead()
         let (cached, provider) = actionsLock.withLock { (resolvedChildren, childrenProvider) }
         if let cached { return cached }
         guard let provider else { return super.accessibilityChildren() }
@@ -1338,7 +1490,19 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
 
     private let actionsLock = NSLock()
     private var actionState: Actions
-    private var actions: Actions { actionsLock.withLock { actionState } }
+    private var queryClock: AccessibilityQueryClock?
+    internal func trackAccessibilityReads(using clock: AccessibilityQueryClock?) {
+        actionsLock.withLock { queryClock = clock }
+    }
+    internal func noteAccessibilityRead() {
+        let tracker = actionsLock.withLock { queryClock }
+        tracker?.note()
+    }
+    private var actions: Actions {
+        let (current, tracker) = actionsLock.withLock { (actionState, queryClock) }
+        tracker?.note()
+        return current
+    }
     public var supportedActions: [AccessibilityAction] { actions.supported }
     /// WAI-ARIA `aria-current` token (`AXARIACurrent`, commit bab759549).
     public var ariaCurrentValue: String? { actions.ariaCurrent }
@@ -1372,7 +1536,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     ) {
         self.nodeId = node.id
         self.actionState = Actions(
-            supported: node.actions,
+            supported: node.platformScrollActions,
             customActions: node.isDisabled ? [] : node.customActions,
             target: node.runtimePath ?? node.id,
             perform: onAction,
@@ -1401,7 +1565,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     ) {
         actionsLock.withLock {
             actionState = Actions(
-                supported: node.actions,
+                supported: node.platformScrollActions,
                 customActions: node.isDisabled ? [] : node.customActions,
                 target: node.runtimePath ?? node.id,
                 perform: onAction,
@@ -1441,7 +1605,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
         } else if !(self is RuneAXTextField) {
             if let value = node.isSecure ? nil : node.value {
                 super.setAccessibilityValue(value)
-            } else if let range = node.range, !node.isSecure, range.value.isFinite {
+            } else if let range = node.nativeRange {
                 super.setAccessibilityValue(NSNumber(value: range.value))
             } else {
                 super.setAccessibilityValue(nil)
@@ -1463,6 +1627,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
 
     /// A client may keep its handle after the underlying node is gone.
     internal func invalidate() {
+        trackAccessibilityReads(using: nil)
         update(node: AccessibilityNode(id: nodeId, role: .presentation), parent: nil, onAction: nil, onSetValue: nil, onCustomAction: nil)
         resolveChildren(using: nil)
         setAccessibilityChildren([])
@@ -1477,6 +1642,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     }
 
     public override func accessibilityPerformPress() -> Bool { perform(.press) }
+    public override func accessibilityPerformShowMenu() -> Bool { perform(.showContextMenu) }
     public override func accessibilityPerformIncrement() -> Bool { perform(.increment) }
     public override func accessibilityPerformDecrement() -> Bool { perform(.decrement) }
 
@@ -1496,17 +1662,23 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
         }
     }
 
-    // VoiceOver uses this action name on systems predating the public macOS 26 constant.
-    private static let scrollToVisible = NSAccessibility.Action(rawValue: "AXScrollToVisible")
+    // VoiceOver also uses the old informal names on systems predating
+    // AppKit's public constants. Keep AXScrollToVisible on descendants.
+    private static let scrollActions: [(AccessibilityAction, NSAccessibility.Action)] = [
+        (.scrollIntoView, NSAccessibility.Action(rawValue: "AXScrollToVisible")),
+        (.scrollUp, NSAccessibility.Action(rawValue: "AXScrollUpByPage")),
+        (.scrollDown, NSAccessibility.Action(rawValue: "AXScrollDownByPage")),
+        (.scrollLeft, NSAccessibility.Action(rawValue: "AXScrollLeftByPage")),
+        (.scrollRight, NSAccessibility.Action(rawValue: "AXScrollRightByPage")),
+    ]
 
     public override func accessibilityActionNames() -> [NSAccessibility.Action] {
-        // AppKit also consults the modern selectors above. NSAccessibilityElement
-        // declares the informal action protocol but does not implement these methods.
-        supportedActions.contains(.scrollIntoView) ? [Self.scrollToVisible] : []
+        let supported = supportedActions
+        return Self.scrollActions.compactMap { supported.contains($0.0) ? $0.1 : nil }
     }
 
     public override func accessibilityPerformAction(_ action: NSAccessibility.Action) {
-        if action == Self.scrollToVisible { _ = perform(.scrollIntoView) }
+        if let (mapped, _) = Self.scrollActions.first(where: { $0.1 == action }) { _ = perform(mapped) }
     }
 
     private func cellRange(row: Bool) -> NSRange? {
@@ -1542,6 +1714,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     /// `accessibilityCustomActions` is allowed only when custom actions are present;
     /// `accessibilityRowIndexRange` / `accessibilityColumnIndexRange` are allowed only on table cells with indices.
     public override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        noteAccessibilityRead()
         if selector == #selector(NSAccessibilityElement.setAccessibilityValue(_:)) {
             let current = actions
             return current.supported.contains(.setValue) && current.setValue != nil && !current.isReadOnly
@@ -1588,15 +1761,15 @@ public enum UIKitAccessibilityMapper {
         case .presentation, .scrollView, .menuBar, .toolbar, .list, .textInput, .passwordInput, .multilineTextInput,
              .group, .listbox, .tree, .table, .grid, .treeGrid, .row, .cell, .gridCell, .rowHeader, .columnHeader,
              .navigation, .banner, .complementary, .contentInfo, .form, .main, .region, .search,
-             .article, .terminal: return .none
+             .article, .term, .definition, .descriptionList, .terminal, .document, .window, .rowGroup, .tabPanel: return .none
         case .searchbox: return .searchField
         case .splitter, .slider, .spinbutton: return .adjustable
-        case .status, .progress: return [.staticText, .updatesFrequently]
+        case .status, .progress, .timer, .meter: return [.staticText, .updatesFrequently]
         case .heading: return .header
-        case .image, .icon: return .image
+        case .image, .icon, .canvas: return .image
         case .checkbox, .switchControl, .radio, .tab: return .button
         case .combobox, .option, .link: return .button
-        case .treeItem, .radiogroup, .tabList, .tooltip, .alert, .mark, .code, .blockquote:
+        case .treeItem, .radiogroup, .tabList, .tooltip, .alert, .mark, .code, .note, .blockquote:
             return .staticText
         }
     }
@@ -1614,9 +1787,9 @@ public enum UIKitAccessibilityMapper {
     fileprivate static func containerType(for role: ElementRole) -> UIAccessibilityContainerType {
         switch role {
         case .table, .grid, .treeGrid: return .dataTable
-        case .list, .listbox, .tree: return .list
+        case .list, .descriptionList, .listbox, .tree: return .list
         case .banner, .complementary, .contentInfo, .form, .main, .navigation, .region, .search: return .landmark
-        case .group, .article, .terminal: return .semanticGroup
+        case .group, .article, .document, .window, .tabPanel, .rowGroup, .term, .definition, .note, .terminal: return .semanticGroup
         default: return .none
         }
     }
@@ -1662,7 +1835,7 @@ public enum UIKitAccessibilityMapper {
         var next: [AccessibilityIdentity: RuneUIAccessibilityElement] = [:]
         let hostView = (container as? UIView) ?? (container as? RuneUIAccessibilityElement)?.hostView
         func build(_ node: AccessibilityNode, parentID: AccessibilityIdentity?, in owner: Any,
-                   origin: CGPoint, occurrences: inout [String: Int]) -> RuneUIAccessibilityElement {
+                   origin: CGPoint, occurrences: inout [TextUTF8Key: Int]) -> RuneUIAccessibilityElement {
             let identity = AccessibilityIdentity(node, parent: parentID, occurrences: &occurrences)
             let element = cache[identity] ?? RuneUIAccessibilityElement(container: owner, onAction: onAction)
             element.accessibilityContainer = owner as AnyObject
@@ -1673,7 +1846,7 @@ public enum UIKitAccessibilityMapper {
             if element.isAccessibilityElement || node.children.isEmpty {
                 element.accessibilityElements = nil
             } else {
-                var children: [String: Int] = [:]
+                var children: [TextUTF8Key: Int] = [:]
                 let childOrigin = CGPoint(x: CGFloat(node.frame.x), y: CGFloat(node.frame.y))
                 element.accessibilityElements = node.children.map {
                     build($0, parentID: identity, in: element, origin: childOrigin, occurrences: &children)
@@ -1684,7 +1857,7 @@ public enum UIKitAccessibilityMapper {
             }
             return element
         }
-        var roots: [String: Int] = [:]
+        var roots: [TextUTF8Key: Int] = [:]
         let element = build(root, parentID: nil, in: container, origin: .zero, occurrences: &roots)
         for (id, old) in cache where next[id] == nil { old.detach() }
         cache = next
@@ -1708,7 +1881,10 @@ public final class RuneUIAccessibilityElement: UIAccessibilityElement {
     private var frameInHost = CGRect.zero
     private var nativeChildren: [Any]?
     private var indexInParent = NSNotFound
-    fileprivate var actionTarget = ""
+    internal var actionTarget = ""
+    #if os(iOS)
+    internal weak var iosHost: (any IOSAccessibilityElementHost)?
+    #endif
     private let actionHandler: (@Sendable (String, AccessibilityAction) -> Void)?
 
     public convenience init(
@@ -1717,7 +1893,7 @@ public final class RuneUIAccessibilityElement: UIAccessibilityElement {
         onAction: (@Sendable (String, AccessibilityAction) -> Void)?
     ) {
         self.init(container: container, onAction: onAction)
-        var occurrences: [String: Int] = [:]
+        var occurrences: [TextUTF8Key: Int] = [:]
         let identity = AccessibilityIdentity(node, parent: nil, occurrences: &occurrences)
         var cache = [identity: self]
         _ = UIKitAccessibilityMapper.updateElements(from: node, container: container, cache: &cache,
@@ -1729,7 +1905,10 @@ public final class RuneUIAccessibilityElement: UIAccessibilityElement {
         super.init(accessibilityContainer: container)
     }
 
-    fileprivate func detach() {
+    internal func detach() {
+        #if os(iOS)
+        iosHost = nil
+        #endif
         accessibilityContainer = nil
         hostView = nil
         frameInHost = .zero
@@ -1737,6 +1916,7 @@ public final class RuneUIAccessibilityElement: UIAccessibilityElement {
         isAccessibilityElement = false
         isRuneFocused = false
         supportedActions = []
+        accessibilityCustomActions = nil
         tableData = nil
         tableRow = nil
         tableColumn = nil
@@ -1751,8 +1931,23 @@ public final class RuneUIAccessibilityElement: UIAccessibilityElement {
         tableRow = nil
         tableColumn = nil
         isRuneFocused = node.isFocused
-        actionTarget = node.id
+        actionTarget = node.runtimePath ?? node.id
+        #if os(iOS)
+        iosHost = nil
+        accessibilityUserInputLabels = nil
+        #endif
         supportedActions = node.actions
+        if !node.isDisabled && node.actions.contains(.showContextMenu) {
+            accessibilityCustomActions = [UIAccessibilityCustomAction(name: NSLocalizedString("Show menu", comment: "Accessibility action")) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.supportedActions.contains(.showContextMenu), let handler = self.actionHandler else { return false }
+                    handler(self.actionTarget, .showContextMenu)
+                    return true
+                }
+            }]
+        } else {
+            accessibilityCustomActions = nil
+        }
         self.isAccessibilityElement = UIKitAccessibilityMapper.isElement(node)
         self.accessibilityIdentifier = node.id
         self.accessibilityLabel = node.label
@@ -1810,18 +2005,49 @@ public final class RuneUIAccessibilityElement: UIAccessibilityElement {
         return children.firstIndex { ($0 as AnyObject) === (element as AnyObject) } ?? NSNotFound
     }
 
+    #if os(iOS)
+    public override func accessibilityPerformMagicTap() -> Bool {
+        iosHost?.accessibilityPerformMagicTap(node: actionTarget) ?? false
+    }
+
+    public override func accessibilityElementDidLoseFocus() {
+        iosHost?.accessibilityElementDidLoseFocus(node: actionTarget)
+    }
+
+    public override func accessibilityElementDidBecomeFocused() {
+        iosHost?.accessibilityElementDidBecomeFocused(node: actionTarget)
+    }
+
+    public override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        iosHost?.accessibilityScroll(node: actionTarget, rawDirection: direction.rawValue) ?? false
+    }
+
+    public override func accessibilityPerformEscape() -> Bool {
+        iosHost?.accessibilityPerformEscape() ?? false
+    }
+    #endif
+
     public override func accessibilityActivate() -> Bool {
+        #if os(iOS)
+        if let iosHost { return iosHost.accessibilityActivate(node: actionTarget) }
+        #endif
         guard supportedActions.contains(.press) else { return false }
         actionHandler?(actionTarget, .press)
         return true
     }
 
     public override func accessibilityIncrement() {
+        #if os(iOS)
+        if let iosHost { iosHost.accessibilityIncrement(node: actionTarget); return }
+        #endif
         guard supportedActions.contains(.increment) else { return }
         actionHandler?(actionTarget, .increment)
     }
 
     public override func accessibilityDecrement() {
+        #if os(iOS)
+        if let iosHost { iosHost.accessibilityDecrement(node: actionTarget); return }
+        #endif
         guard supportedActions.contains(.decrement) else { return }
         actionHandler?(actionTarget, .decrement)
     }
@@ -1949,6 +2175,7 @@ public final class MacOSSpellChecker: DictionarySpellCheckBackend, @unchecked Se
     private let lock = NSLock()
     private var ignored: Set<String> = []
     private let documentTag: Int
+    private let sentences = SpellSentenceSession(latestOnly: true)
     private var generation: UInt64 = 0
     private struct Languages: Equatable {
         var current: String
@@ -1964,6 +2191,32 @@ public final class MacOSSpellChecker: DictionarySpellCheckBackend, @unchecked Se
         self.documentTag = NSSpellChecker.uniqueSpellDocumentTag()
         // AppKit has no learned-word notification; recheck external dictionary changes when
         // the user returns to the app or changes spelling/language preferences.
+        let tag = documentTag
+        sentences.setDispatcher { [weak sentences] request, text, _ in
+            guard let sentences, text.utf16.count <= Int(Int32.max) else { return false }
+            let length = text.utf16.count
+            let check = { @MainActor [weak sentences] in
+                guard let sentences else { return }
+                _ = NSSpellChecker.shared.requestChecking(
+                    of: text, range: NSRange(location: 0, length: length),
+                    types: NSTextCheckingResult.CheckingType.spelling.rawValue,
+                    options: nil, inSpellDocumentWithTag: tag
+                ) { [weak sentences] _, results, _, _ in
+                    guard let sentences else { return }
+                    let spans = results.compactMap { item -> RawAndroidSpan? in
+                        let range = item.range
+                        guard item.resultType.contains(.spelling), range.location >= 0,
+                              range.location < length, range.length > 0,
+                              range.length <= length - range.location else { return nil }
+                        return RawAndroidSpan(offsetUTF16: Int32(range.location), lengthUTF16: Int32(range.length))
+                    }
+                    sentences.deliver(request, spans: spans)
+                }
+            }
+            if Thread.isMainThread { MainActor.assumeIsolated { check() } }
+            else { DispatchQueue.main.async(execute: check) }
+            return true
+        }
         let center = NotificationCenter.default
         let changes = [NSApplication.didBecomeActiveNotification, NSLocale.currentLocaleDidChangeNotification,
                        UserDefaults.didChangeNotification, NSSpellChecker.didChangeAutomaticSpellingCorrectionNotification]
@@ -1981,7 +2234,12 @@ public final class MacOSSpellChecker: DictionarySpellCheckBackend, @unchecked Se
         lock.withLock { resetRanges() }
     }
 
+    func request(_ text: String, wake: SpellArrival) -> [Range<Int>] {
+        sentences.request(text, wake: wake)
+    }
+
     private func resetRanges() {
+        sentences.invalidate()
         generation &+= 1
         cache.removeAll(keepingCapacity: true)
         cachedBytes = 0
@@ -2155,6 +2413,8 @@ public final class SpellChecker: @unchecked Sendable {
     static func platformBackend() -> any SpellCheckBackend {
         #if os(macOS)
         return MacOSSpellChecker()
+        #elseif os(Android)
+        return AndroidSpellChecker.shared
         #elseif canImport(UIKit) && !os(watchOS)
         return UIKitSpellChecker()
         #elseif os(Windows) || os(Linux)
@@ -2192,6 +2452,10 @@ public final class SpellChecker: @unchecked Sendable {
     private let lock = NSLock()
     private var backend: any SpellCheckBackend
     private var chosenLanguages: [String] = []
+    private var dictionariesDeferred = false
+    #if os(Linux) || os(Windows)
+    private let worker = SpellWorker()
+    #endif
     private var availableList: [String] = ["en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "ja-JP", "zh-Hans"]
 
     public static let maxSuggestions = 5
@@ -2203,9 +2467,12 @@ public final class SpellChecker: @unchecked Sendable {
 
     public func setBackend(_ backend: any SpellCheckBackend) {
         lock.lock()
-        defer { lock.unlock() }
+        let old = self.backend
         self.backend = backend
         adoptDictionaries()
+        invalidateWorker()
+        lock.unlock()
+        withExtendedLifetime(old) {}
     }
 
     public func setLanguages(_ tags: [String]) {
@@ -2213,13 +2480,18 @@ public final class SpellChecker: @unchecked Sendable {
         defer { lock.unlock() }
         if chosenLanguages != tags {
             chosenLanguages = tags
-            (backend as? any DictionarySpellCheckBackend)?.selectLanguages(selectedLanguages())
+            if !dictionariesDeferred {
+                (backend as? any DictionarySpellCheckBackend)?.selectLanguages(selectedLanguages())
+            }
+            invalidateWorker()
         }
     }
 
     public func setAvailableLanguages(_ tags: [String]) {
         lock.lock()
         defer { lock.unlock() }
+        dictionariesDeferred = false
+        invalidateWorker()
         availableList = tags
         (backend as? any DictionarySpellCheckBackend)?.selectLanguages(selectedLanguages())
     }
@@ -2234,6 +2506,7 @@ public final class SpellChecker: @unchecked Sendable {
 
     /// Available system spellcheck language tags (`rune::spell::available_languages`).
     public func availableLanguages() -> [String] {
+        prepareDesktop()
         lock.lock()
         defer { lock.unlock() }
         #if os(WASI) && RUNE_BROWSER_TEXT
@@ -2246,12 +2519,42 @@ public final class SpellChecker: @unchecked Sendable {
 
     /// Active spellcheck languages (`chosen ∩ available`, else locale defaults + `en-US`) (`rune::spell::languages`).
     public func languages() -> [String] {
+        prepareDesktop()
         lock.lock()
         defer { lock.unlock() }
         return selectedLanguages()
     }
 
+    private func invalidateWorker() {
+        Spell.noteChange()
+        #if os(Linux) || os(Windows)
+        worker.invalidate()
+        #endif
+    }
+
+    private func prepareDesktop() {
+        #if os(Linux) || os(Windows)
+        guard let desktop = lock.withLock({ dictionariesDeferred ? backend as? DesktopSpellChecker : nil }) else { return }
+        // The platform may run callbacks while enumerating dictionaries. A
+        // user-supplied selection or backend switch during that call wins.
+        let installed = desktop.installedLanguages
+        lock.withLock {
+            guard dictionariesDeferred, let current = backend as? DesktopSpellChecker, current === desktop else { return }
+            dictionariesDeferred = false
+            availableList = installed
+            desktop.selectLanguages(selectedLanguages())
+        }
+        #endif
+    }
+
     private func adoptDictionaries() {
+        #if os(Linux) || os(Windows)
+        dictionariesDeferred = backend is DesktopSpellChecker
+        if dictionariesDeferred {
+            availableList = []
+            return
+        }
+        #endif
         if let dictionaries = backend as? any DictionarySpellCheckBackend {
             availableList = dictionaries.installedLanguages
             dictionaries.selectLanguages(selectedLanguages())
@@ -2331,10 +2634,14 @@ public final class SpellChecker: @unchecked Sendable {
             return Self.resolveLanguages(available: availableList, chosen: chosenLanguages, preferred: browser.preferredLanguages)
         }
         #endif
-        return Self.resolveLanguages(available: availableList, chosen: chosenLanguages, preferred: Locale.preferredLanguages)
+        return Self.resolveLanguages(available: availableList, chosen: chosenLanguages, preferred: RuneI18n.systemLanguages())
     }
 
     public func languageName(for tag: String) -> String {
+        Self.englishName(for: tag)
+    }
+
+    static func englishName(for tag: String) -> String {
         for (k, v) in Self.dialects where Self.tagsMatch(k, tag) {
             return v
         }
@@ -2345,32 +2652,91 @@ public final class SpellChecker: @unchecked Sendable {
         #endif
     }
 
+    /// The locale's full dialect name from Windows ICU, when available.
+    public func languageName(for tag: String, in locale: String) -> String? {
+        #if os(Windows)
+        return DesktopSpellChecker.displayName(tag, locale: locale)
+        #else
+        return nil
+        #endif
+    }
+
+    /// Stable ordering of dictionary labels and their associated values.
+    public func sortNames<Value>(_ items: inout [(String, Value)], in locale: String) {
+        let names = items.map(\.0)
+        #if os(Windows)
+        if let order = DesktopSpellChecker.localeOrder(names, locale: locale) {
+            items = order.map { items[$0] }
+            return
+        }
+        #endif
+        let keys = names.map { $0.lowercased() }
+        items = keys.indices.sorted { keys[$0] < keys[$1] }.map { items[$0] }
+    }
+
+    /// Synchronous lookup for applications that explicitly request an answer.
     public func misspelledUTF8Ranges(in text: String) -> [Range<Int>] {
-        lock.lock()
-        let b = backend
-        lock.unlock()
-        return b.misspelledUTF8Ranges(in: text)
+        if let override = Spell.testRanges(text) { return override }
+        guard SpellWords.hasCheckableWord(text) else { return [] }
+        prepareDesktop()
+        let current = lock.withLock { backend }
+        return current.misspelledUTF8Ranges(in: text)
+    }
+
+    /// Desktop paints can reuse known marks while the dictionary processes
+    /// new words. Preserve synchronous custom checkers and mobile/web APIs.
+    func misspelledUTF8Ranges(in text: String, wake: SpellArrival) -> [Range<Int>] {
+        if let override = Spell.testRanges(text) { return override }
+        #if os(macOS)
+        if let checker = lock.withLock({ backend as? MacOSSpellChecker }) {
+            return checker.request(text, wake: wake)
+        }
+        #endif
+        if let checker = lock.withLock({ backend as? AndroidSpellChecker }) {
+            return checker.request(text, wake: wake)
+        }
+        #if os(Linux) || os(Windows)
+        if lock.withLock({ backend is DesktopSpellChecker }) {
+            return worker.request(text, wake: wake) { [weak self] batch in
+                guard let self else { return [] }
+                self.prepareDesktop()
+                let checker = self.lock.withLock { self.backend as? DesktopSpellChecker }
+                return checker?.checkBatch(batch) ?? []
+            }
+        }
+        #endif
+        return misspelledUTF8Ranges(in: text)
+    }
+
+    /// Returns the UTF-8 spelling range at a byte offset, including a caret
+    /// immediately following the misspelled word.
+    public func misspelledAt(_ text: String, at offset: Int) -> Range<Int>? {
+        guard offset >= 0, offset <= text.utf8.count else { return nil }
+        return misspelledUTF8Ranges(in: text).first { $0.lowerBound <= offset && offset <= $0.upperBound }
     }
 
     public func suggestions(for word: String) -> [String] {
-        lock.lock()
-        let b = backend
-        lock.unlock()
-        return b.suggestions(for: word)
+        guard SpellWords.hasCheckableWord(word) else { return [] }
+        prepareDesktop()
+        let current = lock.withLock { backend }
+        return Array(current.suggestions(for: word).lazy.filter { $0 != word }.prefix(Self.maxSuggestions))
     }
 
     public func learnWord(_ word: String) {
-        lock.lock()
-        let b = backend
-        lock.unlock()
-        b.learnWord(word)
+        guard !SpellWords.blank(word) else { return }
+        prepareDesktop()
+        let current = lock.withLock { backend }
+        if !Spell.hasTestOverride { current.learnWord(word) }
+        Spell.noteLearned()
+        invalidateWorker()
     }
 
     public func ignoreWord(_ word: String) {
-        lock.lock()
-        let b = backend
-        lock.unlock()
-        b.ignoreWord(word)
+        guard !SpellWords.blank(word) else { return }
+        prepareDesktop()
+        let current = lock.withLock { backend }
+        if !Spell.hasTestOverride { current.ignoreWord(word) }
+        invalidateWorker()
     }
 }
 
@@ -2468,6 +2834,9 @@ public struct ShortcutSequence: Sendable, Hashable {
         case .scrollLock: return "Scroll Lock"
         case .modeChange: return "Mode Change"
         case .groupNext: return "Group Next"
+        case .browserBack: return "Back"
+        case .browserForward: return "Forward"
+        case .media(let key): return macOSSymbols ? key.keycapLabel : key.transportLabel
         case .pause: return "Pause"
         case .modifier: return ""
         }
@@ -2685,6 +3054,7 @@ public struct ParsedShortcut: Sendable, Hashable, CustomStringConvertible {
         case "right": return "→"
         case "up": return "↑"
         case "down": return "↓"
+        case "printscreen": return "Print Screen"
         case "minus": return "-"
         case "equal": return "="
         case "comma": return ","
@@ -2712,7 +3082,7 @@ public struct ParsedShortcut: Sendable, Hashable, CustomStringConvertible {
         var labels = modifierKeycaps(on: platform)
         let namedKeys: Set<String> = [
             "escape", "enter", "space", "tab", "backspace", "delete", "insert",
-            "home", "end", "pageup", "pagedown", "left", "right", "up", "down"
+            "home", "end", "pageup", "pagedown", "left", "right", "up", "down", "printscreen"
         ]
         if namedKeys.contains(keyName) || keyName.hasPrefix("f") && Int(keyName.dropFirst()) != nil {
             labels.append(Self.usOrNamedKeycap(keyName, platform: platform))
@@ -2750,8 +3120,9 @@ public struct ParsedShortcut: Sendable, Hashable, CustomStringConvertible {
         return out
     }
 
-    /// Whether this shortcut carries Ctrl/Alt/Super or is a function key (`f1`–`f24`).
+    /// Whether this shortcut carries Ctrl/Alt/Super or is a standalone F1–F24 or Print Screen key.
     public var hasBindingModifier: Bool {
+        if keyName == "printscreen" { return true }
         if (mods & (Self.ctrlBit | Self.altBit | Self.superBit)) != 0 { return true }
         guard keyName.hasPrefix("f"), keyName.count > 1, let num = Int(keyName.dropFirst()) else {
             return false
@@ -2820,6 +3191,7 @@ public struct ParsedShortcut: Sendable, Hashable, CustomStringConvertible {
         case "ins": return "insert"
         case "pgup": return "pageup"
         case "pgdn": return "pagedown"
+        case "print", "prtsc": return "printscreen"
         case "-": return "minus"
         case "=", "plus": return "equal"
         case ",": return "comma"
@@ -2855,6 +3227,7 @@ public struct ParsedShortcut: Sendable, Hashable, CustomStringConvertible {
         (.escape, "escape"), (.enter, "enter"), (.space, "space"), (.tab, "tab"), (.backspace, "backspace"), (.delete, "delete"), (.insert, "insert"),
         (.home, "home"), (.end, "end"), (.pageUp, "pageup"), (.pageDown, "pagedown"),
         (.arrowLeft, "left"), (.arrowRight, "right"), (.arrowUp, "up"), (.arrowDown, "down"),
+        (.printScreen, "printscreen"),
         (.minus, "minus"), (.equal, "equal"), (.comma, "comma"), (.period, "period"), (.slash, "slash"),
         (.semicolon, "semicolon"), (.quote, "quote"), (.bracketLeft, "bracketleft"), (.bracketRight, "bracketright"),
         (.backslash, "backslash"), (.backquote, "backquote"),
@@ -2902,10 +3275,7 @@ public struct ParsedShortcut: Sendable, Hashable, CustomStringConvertible {
 
     /// Refuses bare shortcuts without ⌘/⌃/⌥ (or Ctrl/Alt/Super) unless F1–F24 (`shortcuts/keys.rs:43`).
     public func requireModifier(on platform: KeyPlatform = .current) throws {
-        let isFunction = keyName.hasPrefix("f") && keyName.count > 1 && Int(keyName.dropFirst()) != nil
-        if isFunction || (mods & (Self.ctrlBit | Self.altBit | Self.superBit)) != 0 {
-            return
-        }
+        if hasBindingModifier { return }
         let names = platform.isMac ? "⌘, ⌃ or ⌥" : "Ctrl, Alt or Super"
         throw ShortcutError.invalidAccelerator("\(self) needs \(names)")
     }

@@ -72,6 +72,19 @@ struct Sync2921KitMathTests {
 
     // MARK: - 1. Deflate & Bundled Assets
 
+    @Test("Bundled math guest and font digests match the pinned Rust artifacts")
+    func compressedAssetDigests() throws {
+        let digests = [
+            ("ratex-math.wasm", "8167e4645ef3dd936699b69bed0cb9d3765a9e3dd8cc0c59e6700c02ff6eea4d"),
+            ("katex-fonts.pack", "b6b5322233648fdfc75db5ba09ce653db71a6cc2bcaf00928eb1bcee4ec84d29"),
+        ]
+        for (name, expected) in digests {
+            let bytes = try #require(MathResources.loadResource(name: name, ext: "deflate"))
+            let digest = ImageContentDigest.sha256(Data(bytes))
+            #expect(digest.map { String(format: "%02x", $0) }.joined() == expected, "\(name).deflate")
+        }
+    }
+
     @Test("Bundled ratex-math.wasm.deflate and katex-fonts.pack.deflate inflate cleanly and enforce bomb cap")
     func deflateAssetsAndBombCap() throws {
         let wasmDeflate = try #require(MathResources.loadResource(name: "ratex-math.wasm", ext: "deflate"))

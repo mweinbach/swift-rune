@@ -95,7 +95,7 @@ struct WindowRestHostTests {
                                 rest: (Bool) -> Void, stats: () -> LayerStats) throws {
         let runtime = Runtime<Bool>(state: true, viewport: Vec2(32, 16), pixelScale: 1) { show, _ in
             let root = row().sizeFull().child(el().key("kept").size(16, 16).cache().bg(.white)) as El<Bool>
-            return show ? root.child(el().key("gone").size(16, 16).cache().bg(.white)) : root
+            return show ? root.child(el().key("gone").size(16, 16).cache().bg(.white).transition(.none)) : root
         }
         runtime.clearColor = .black
         _ = try draw(frame(runtime, 0))

@@ -48,6 +48,10 @@ public enum CopyJoin {
         let a = max(0, min(len, SelectionMath.floorCharBoundary(in: text, offset: range.lowerBound)))
         let b = max(a, min(len, SelectionMath.floorCharBoundary(in: text, offset: range.upperBound)))
         guard a < b else { return "" }
+        if let source, !source.sourceUncopied.isEmpty {
+            return validCopySlice(in: source.authored, range: source.sourceRange(forDisplayedUTF8Range: a..<b),
+                                  uncopied: source.sourceUncopied, source: nil)
+        }
         let bytes = (source?.authored ?? text).utf8
         func slice(_ lo: Int, _ hi: Int) -> String.UTF8View.SubSequence {
             let start = source?.sourceOffset(forDisplayedUTF8Offset: lo) ?? lo
@@ -196,13 +200,29 @@ public enum CopyJoin {
 /// `SelectAll`, copy formatting (`El.selectionCopy` + `CopyJoin`), and `El.onSelectionChange`
 /// coalescing (`crates/rune/src/runtime/selection/selectable.rs`).
 public final class SelectionCoordinator {
+    internal var revision: UInt64 = 0
+    internal var touchSelectionRevision: UInt64 = 0
+    internal var hiddenUIGroups = Set<String>()
+    internal var handleDrag: SelectionHandleDrag = .idle
+    internal var edgeScrollRevision: UInt64 = 0
+    internal var edgeScrollDelta = Vec2.zero
+
     public internal(set) var phase: SelectionPhase = .empty {
         didSet {
+            let previous = oldValue.selection
+            let current = phase.selection
+            if previous?.anchor != current?.anchor || previous?.focus != current?.focus
+                || previous?.path != current?.path || previous?.far?.path != current?.far?.path
+                || previous?.hostOwned != current?.hostOwned || oldValue.isDragging != phase.isDragging {
+                revision &+= 1
+                cachedSnapshot = nil
+                lastWatcherBasis = nil
+            }
             if case .empty = phase { cachedSnapshot = nil }
         }
     }
     public internal(set) var pick = SelectAllPick()
-    internal private(set) var heardByPath: [String: TextSelection] = [:]
+    internal private(set) var heardByPath: [String: SelectionSnapshot] = [:]
 
     private struct SnapshotBasis: Equatable {
         let commit: Int
@@ -214,7 +234,7 @@ public final class SelectionCoordinator {
         let focusedPath: String?
     }
 
-    private var cachedSnapshot: (basis: SnapshotBasis, selection: TextSelection?)?
+    private var cachedSnapshot: (basis: SnapshotBasis, selection: SelectionSnapshot?)?
     private var lastWatcherBasis: SnapshotBasis?
 
     private func snapshotBasis(commit: Int, focusedPath: String?) -> SnapshotBasis {
@@ -232,11 +252,11 @@ public final class SelectionCoordinator {
     }
 
     /// Handlers reading the same committed selection share the collected rows and UTF-8 text.
-    internal func snapshot(
+    internal func selectionSnapshot(
         commit: Int,
         focusedPath: String?,
-        collect: () -> TextSelection?
-    ) -> TextSelection? {
+        collect: () -> SelectionSnapshot?
+    ) -> SelectionSnapshot? {
         guard phase.selection != nil else { return nil }
         let basis = snapshotBasis(commit: commit, focusedPath: focusedPath)
         if let snapshot = cachedSnapshot, snapshot.basis == basis {
@@ -500,24 +520,31 @@ public final class SelectionCoordinator {
         let active = currentSelection(in: nodes)
         let selectedPaths = Set(active?.texts.map(\.path) ?? [])
         return collectSelectionChanges(elements: elements, selectedPaths: selectedPaths,
-                                       released: false, selection: { active })
+                                       released: false, selection: { active.map { SelectionSnapshot(text: $0) } })
+    }
+
+    private static func sameSnapshot(_ a: SelectionSnapshot?, _ b: SelectionSnapshot?) -> Bool {
+        let lazyA = a?.document != nil && (a?.text == nil || a?.skipEager == true)
+        let lazyB = b?.document != nil && (b?.text == nil || b?.skipEager == true)
+        if lazyA || lazyB { return lazyA && lazyB && a?.document?.range == b?.document?.range }
+        return sameSemanticSelection(a?.text, b?.text)
     }
 
     internal func collectSelectionChanges<State>(
         elements: [(path: String, el: El<State>)],
         selectedPaths: Set<String>,
         released: Bool,
-        selection: () -> TextSelection?
+        selection: () -> SelectionSnapshot?
     ) -> [(path: String, change: SelectionChange)] {
         let affected = Set(elements.compactMap { path, el in
             el.hasSelectionChangeHandler && selectedPaths.contains(where: { $0 == path || $0.hasPrefix(path + "/") })
                 ? path : nil
         })
         let active = affected.isEmpty ? nil : selection()
-        var nextHeard: [String: TextSelection] = [:]
+        var nextHeard: [String: SelectionSnapshot] = [:]
         var out: [(path: String, change: SelectionChange)] = []
         var remaining = heardByPath
-        var resolved: [(path: String, nowSel: TextSelection?, prevSel: TextSelection?)] = []
+        var resolved: [(path: String, nowSel: SelectionSnapshot?, prevSel: SelectionSnapshot?)] = []
 
         for (path, el) in elements where el.hasSelectionChangeHandler {
             let nowSel = affected.contains(path) ? active : nil
@@ -533,13 +560,13 @@ public final class SelectionCoordinator {
         for (path, nowSel, directPrev) in resolved {
             var prevSel = directPrev
             if prevSel == nil, let nowSel,
-               let fallbackKey = remaining.keys.first(where: { Self.sameSemanticSelection(remaining[$0], nowSel) }) {
+               let fallbackKey = remaining.keys.first(where: { Self.sameSnapshot(remaining[$0], nowSel) }) {
                 prevSel = remaining.removeValue(forKey: fallbackKey)
             }
-            if !Self.sameSemanticSelection(prevSel, nowSel) || (released && nowSel != nil) {
+            if !Self.sameSnapshot(prevSel, nowSel) || (released && nowSel != nil) {
                 out.append((
                     path,
-                    SelectionChange(selection: nowSel, was: prevSel != nil, isDragging: phase.isDragging)
+                    SelectionChange(snapshot: nowSel, was: prevSel != nil, isDragging: phase.isDragging)
                 ))
             }
             if let nowSel {

@@ -170,8 +170,19 @@ public struct ColorGlyphFaces<F> {
 
     public var count: Int { faces.count }
 
+    /// Only the face records belong to the cache. A platform handle can
+    /// retain a shared or mapped font file of arbitrary size.
+    public var heapBytes: Int { TextMemory.arrayBytes(faces) }
+
+    public mutating func clear() {
+        faces.removeAll(keepingCapacity: false)
+    }
+
     /// The face of `key`: `open` makes it the first time only.
     public mutating func get(_ key: ColorGlyphFaceKey, open: () -> F?) -> F? {
+        // An emoji run normally reuses the newest face. A failed open
+        // has the same fast path and never forces a copy of the array.
+        if let last = faces.last, last.key == key { return last.face }
         let entry: (key: ColorGlyphFaceKey, face: F?)
         if let at = faces.firstIndex(where: { $0.key == key }) {
             entry = faces.remove(at: at)

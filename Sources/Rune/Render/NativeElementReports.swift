@@ -26,8 +26,8 @@ internal struct PaintedElement {
 
     let slot: Int
     var parentIndex: Int?
-    let rect: MotionRect
-    let visible: MotionRect
+    var rect: MotionRect
+    var visible: MotionRect
     var opacity: Float
     let scale: Float
     let blur: Float
@@ -36,9 +36,9 @@ internal struct PaintedElement {
     let liveTextColor: Color?
     let hover: Float
     let press: Float
-    let scrolled: Vec2
-    let carried: Vec2
-    let stuck: Float
+    var scrolled: Vec2
+    var carried: Vec2
+    let stuckXY: Vec2
     let focusAllowed: Bool
     let focused: Bool
     let focusVisible: Bool
@@ -50,7 +50,7 @@ internal struct PaintedElement {
         PaintedElement(
             slot: syntheticSlot, parentIndex: parentIndex, rect: .zero, visible: .zero,
             opacity: 0, scale: 1, blur: 0, radius: 0, fill: .transparent, liveTextColor: nil,
-            hover: 0, press: 0, scrolled: .zero, carried: .zero, stuck: 0,
+            hover: 0, press: 0, scrolled: .zero, carried: .zero, stuckXY: .zero,
             focusAllowed: false, focused: false, focusVisible: false, inert: true, moving: false, exiting: false
         )
     }
@@ -62,7 +62,8 @@ internal struct PaintedElement {
         edit: TextEdit? = nil,
         carriedPair: [Float]? = nil,
         refContext: RefElementReportContext? = nil,
-        refTextDraw: RefElementTextDraw? = nil
+        refTextDraw: RefElementTextDraw? = nil,
+        nativePixelScale: Float = 1
     ) -> ElementInfo {
         report(
             el: node.element.value,
@@ -76,7 +77,8 @@ internal struct PaintedElement {
             edit: edit,
             carriedPair: carriedPair ?? (carried == .zero ? noReportedScroll : [carried.x, carried.y]),
             refContext: refContext,
-            refTextDraw: refTextDraw
+            refTextDraw: refTextDraw,
+            nativePixelScale: nativePixelScale
         )
     }
 
@@ -92,11 +94,22 @@ internal struct PaintedElement {
         edit: TextEdit?,
         carriedPair: [Float],
         refContext: RefElementReportContext?,
-        refTextDraw: RefElementTextDraw?
+        refTextDraw: RefElementTextDraw?,
+        nativePixelScale: Float
     ) -> ElementInfo {
-        let secure = el.isSecure || edit?.isSecure == true
-        let words = secure ? nil : edit?.text ?? el.plainText
+        let secure = el.isSecure || el.inheritsSecureText || edit?.isSecure == true
+        let words = secure ? nil : edit?.text ?? el.inspectionText
         let effectiveMoving = (pose?.ownMoving ?? false) || moving
+        let shapeKey: UInt64? = (!secure && (el.plainText != nil || el.richSpans != nil))
+            ? TextShapeKey.compute(
+                text: el.plainText ?? "",
+                spans: el.richSpans,
+                pills: el.pillChips,
+                style: el.textStyle,
+                pixelScale: refContext?.pixelScale ?? nativePixelScale,
+                wrapAnywhere: (el.runtimeExtra("htmlWrapAnywhere") as? Bool) ?? false
+            )
+            : nil
         if let ref = refContext {
             let traceNs: TraceNamespace? = {
                 if let own = el.traceNamespaceValue {
@@ -113,33 +126,26 @@ internal struct PaintedElement {
                 return nil
             }()
             let helpText: String? = el.a11yHelp.flatMap { $0.isEmpty ? nil : runeHelpWords($0) }
-            let shapeKey: UInt64? = (!secure && (el.plainText != nil || el.richSpans != nil))
-                ? TextShapeKey.compute(
-                    text: el.plainText ?? "",
-                    spans: el.richSpans,
-                    pills: el.pillChips,
-                    style: el.textStyle,
-                    pixelScale: ref.pixelScale,
-                    wrapAnywhere: (el.runtimeExtra("htmlWrapAnywhere") as? Bool) ?? false
-                )
-                : nil
             var info = ElementInfo(
-                path: path, key: key, parentIndex: parentIndex, role: el.role,
+                path: path, key: key, parentIndex: parentIndex, role: el.role, authoredRole: el.a11yRawRole,
                 geometry: .boxes(rect: rect, target: target, visible: visible), committedLayoutTarget: committedLayoutTarget,
                 opacity: opacity, scale: scale, blur: blur, radius: radius, fill: fill,
                 textColor: liveTextColor ?? el.textColor ?? (words != nil ? ref.defaultForeground : nil),
-                text: words, label: el.a11yLabel,
-                help: helpText, selected: secure ? nil : el.a11ySelected, expanded: el.a11yExpanded, level: el.a11yLevel,
-                itemSelected: el.itemSelected, focusable: Runtime<State>.nodeTakesFocusStatic(el, webFocus: ref.webFocus), focused: focused,
+                text: words, label: secure ? nil : el.a11yLabel,
+                help: secure ? nil : helpText, selected: secure ? nil : el.a11ySelected, expanded: el.a11yExpanded, level: el.a11yLevel,
+                itemSelected: el.itemSelected || el.isFocusSelected, focusable: !inert && Runtime<State>.nodeTakesFocusStatic(el, webFocus: ref.webFocus), focused: focused,
                 focusVisible: focusVisible, inert: inert,
                 modalAncestor: ref.activeModalPath != nil && ref.modalAncestorPaths.contains(path),
                 moving: effectiveMoving, exiting: exiting,
                 hover: hover, press: press, scrolled: scrolled == carried ? carriedPair : [scrolled.x, scrolled.y],
                 carriedScrolled: carriedPair, caret: nil, secure: secure, disabled: el.a11yDisabled,
-                checked: el.a11yChecked, a11yValue: el.a11yValue, a11yDescription: el.a11yDescription,
-                a11yHidden: el.isA11yHidden, stuck: stuck, traceName: el.traceNameValue, traceNamespace: traceNs,
+                checked: el.a11yChecked, a11yValue: secure ? nil : el.a11yValue, a11yDescription: secure ? nil : el.a11yDescription,
+                a11yHidden: el.isA11yHidden, busy: el.a11yBusy,
+                dragOut: el.handlers.dragOut != nil || el.attachedDragOutItem != nil,
+                stuck: StickyMath.scalar(stuckXY), stuckXY: stuckXY, traceName: el.traceNameValue, traceNamespace: traceNs,
                 virtualExtent: pose?.virtualExtent ?? false,
-                editRange: nil,
+                editRange: ElementInfo.selection(edit, secure: secure),
+                preeditRange: ElementInfo.composition(edit, secure: secure),
                 loopPhase: pose?.loopPhase, revealing: pose?.revealing ?? false,
                 inGrowingRow: pose?.ownGrowingRow ?? false, scrolling: false,
                 liveIntent: pose?.ownLiveIntent ?? 0,
@@ -155,18 +161,23 @@ internal struct PaintedElement {
             return info
         }
         return ElementInfo(
-            path: path, key: key, parentIndex: parentIndex, role: el.role,
+            path: path, key: key, parentIndex: parentIndex, role: el.role, authoredRole: el.a11yRawRole,
             geometry: .boxes(rect: rect, target: target, visible: visible), committedLayoutTarget: committedLayoutTarget,
             opacity: opacity, scale: scale, blur: blur, radius: radius, fill: fill,
-            textColor: liveTextColor ?? el.textColor, text: words, label: el.a11yLabel ?? words,
-            help: el.a11yHelp, selected: secure ? nil : el.a11ySelected, expanded: el.a11yExpanded, level: el.a11yLevel,
-            itemSelected: el.itemSelected, focusable: el.focusable && focusAllowed, focused: focused,
+            textColor: liveTextColor ?? el.textColor, text: words, label: secure ? nil : (el.a11yLabel ?? words),
+            help: secure ? nil : el.a11yHelp, selected: secure ? nil : el.a11ySelected, expanded: el.a11yExpanded, level: el.a11yLevel,
+            itemSelected: el.itemSelected || el.isFocusSelected, focusable: (el.focusable || (el.isCaretBrowsingHost && !inert)) && focusAllowed, focused: focused,
             focusVisible: focusVisible, inert: inert, moving: effectiveMoving, exiting: exiting,
             hover: hover, press: press, scrolled: scrolled == carried ? carriedPair : [scrolled.x, scrolled.y],
             carriedScrolled: carriedPair, caret: nil, secure: secure, disabled: el.a11yDisabled,
-            checked: el.a11yChecked, a11yValue: el.a11yValue, a11yDescription: el.a11yDescription,
-            a11yHidden: el.isA11yHidden, stuck: stuck, traceName: el.traceNameValue, virtualExtent: pose?.virtualExtent ?? false,
+            checked: el.a11yChecked, a11yValue: secure ? nil : el.a11yValue, a11yDescription: secure ? nil : el.a11yDescription,
+            a11yHidden: el.isA11yHidden, busy: el.a11yBusy,
+            dragOut: el.handlers.dragOut != nil || el.attachedDragOutItem != nil,
+            stuck: StickyMath.scalar(stuckXY), stuckXY: stuckXY, traceName: el.traceNameValue, virtualExtent: pose?.virtualExtent ?? false,
+            editRange: ElementInfo.selection(edit, secure: secure),
+            preeditRange: ElementInfo.composition(edit, secure: secure),
             loopPhase: pose?.loopPhase, revealing: pose?.revealing ?? false, liveIntent: pose?.ownLiveIntent ?? 0,
+            shapeKey: shapeKey,
             a11yInput: edit != nil || el.a11yRange != nil ? ElementA11yInput(copy el, edit: edit) : nil
         )
     }
@@ -189,6 +200,8 @@ internal struct NativeFrameReports<State> {
     var trailing: [CapturedElementReport]
     /// Present when published from `buildRefScene` so lazy materialization preserves ref-scene fields.
     var refContext: RefElementReportContext? = nil
+    /// One scale per published frame. Compute keys only for requested reports.
+    var nativePixelScale: Float = 1
     /// Sparse painted-text details (`drawnText`, `elision`) for onscreen labels in `buildRefScene`.
     var refTextDraws: [Int: RefElementTextDraw] = [:]
 
@@ -260,7 +273,7 @@ internal struct NativeFrameReports<State> {
                 mounted: mounted,
                 pose: poses.isEmpty ? nil : poses[path],
                 refContext: refContext,
-                refTextDraw: textDraw
+                refTextDraw: textDraw, nativePixelScale: nativePixelScale
             )
         }
         let path = exits[~slot].path
@@ -269,7 +282,7 @@ internal struct NativeFrameReports<State> {
             mounted: mounted,
             pose: poses.isEmpty ? nil : poses[path],
             refContext: refContext,
-            refTextDraw: textDraw
+            refTextDraw: textDraw, nativePixelScale: nativePixelScale
         )
     }
 
@@ -310,7 +323,7 @@ internal struct NativeFrameReports<State> {
                     pose: poses.isEmpty ? nil : poses[path],
                     carriedPair: pair,
                     refContext: refContext,
-                    refTextDraw: textDraw
+                    refTextDraw: textDraw, nativePixelScale: nativePixelScale
                 ))
             } else {
                 let path = exits[~slot].path
@@ -320,7 +333,7 @@ internal struct NativeFrameReports<State> {
                     pose: poses.isEmpty ? nil : poses[path],
                     carriedPair: pair,
                     refContext: refContext,
-                    refTextDraw: textDraw
+                    refTextDraw: textDraw, nativePixelScale: nativePixelScale
                 ))
             }
         }

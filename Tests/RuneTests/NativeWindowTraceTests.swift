@@ -19,6 +19,37 @@ struct NativeWindowTraceTests {
     }
     #endif
 
+    @Test func appSummaryIsDeferredUntilTraceCloseAndSurvivesWindowRelease() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let args = ToolingArgs.parse(["--native", "--trace", path.path])
+        let trace = try #require(try NativeWindowTrace(args: args, recordsDrawables: false))
+        var summaries = 0, frames = 0
+        let app = App(title: "Meter", state: 0) { _, _ in el() }
+            .devStats { _ in frames += 1 }
+            .devStats { summaries += 1; return "custom counters" }
+        let spec = AppWindowSpec.fromApp("window", app).devStats {
+            summaries += 10
+            return "window counters"
+        }
+        let window = spec.windowApp()
+        var rt: Runtime<Int>? = window.makeRuntime()
+        let released = { [weak rt] in rt == nil }
+        if let rt {
+            rt.surfaceMeter = SurfaceMeter(name: "window", now: 0)
+            trace.begin(rt, now: 0, refreshHz: 60)
+            _ = rt.frame(at: 0)
+            trace.submitted(rt, at: 0.1, started: 0.09, target: nil, sequence: nil, continuous: false)
+            window.devStatsReceiver?(try #require(rt.surfaceStats()))
+        }
+        #expect(summaries == 0 && frames == 1)
+        rt = nil
+        #expect(released())
+        try trace.finish()
+        try trace.finish()
+        #expect(summaries == 10 && frames == 1)
+    }
+
     @Test func resumingAnIdleWindowDoesNotCountTheIdleGapAsADisplayInterval() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }

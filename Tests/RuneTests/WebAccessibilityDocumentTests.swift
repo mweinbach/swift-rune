@@ -79,8 +79,31 @@ struct WebAccessibilityDocumentTests {
         #expect(first.label == "Rune website")
         #expect(first.webDocument?.inlineRange == 7..<11)
         #expect(items["more"]?.webDocument?.inlineRange == 16..<20)
+        #expect(items["more"]?.url == nil)
         let json = AccessibilityDump.dictionary(from: first, isRoot: false, forBrowser: true)
         #expect(json["inlineStart"] as? Int == 7 && json["inlineEnd"] as? Int == 11)
+    }
+
+    @Test func documentLinksDistinguishExplicitHrefsFromActions() throws {
+        let rt = Runtime(state: (), viewport: Vec2(400, 100), pixelScale: 1) { _, _ in
+            text("open more docs bad").key("links").size(320, 50)
+                .link(TextLink(0..<4, id: "open", href: "about"))
+                .link(TextLink(5..<9, id: "show-more"))
+                .link(TextLink(10..<14, id: "notes/42"))
+                .link(TextLink(15..<18, id: "https://example.com", href: "javascript:bad()"))
+        }
+        rt.pageMode()
+        _ = rt.frame(at: 0)
+        var tree = rt.accessibilitySnapshot()
+        try #require(WebAccessibilityDocument(rt)).project(&tree)
+        let items = flatten(tree)
+        let link = try #require(items["open"])
+        #expect(link.url == "about")
+        let json = AccessibilityDump.dictionary(from: link, isRoot: false, forBrowser: true)
+        #expect(json["inlineHref"] as? Bool == true)
+        #expect(items["show-more"]?.url == nil)
+        #expect(items["notes/42"]?.url == "notes/42")
+        #expect(items["https://example.com"]?.url == nil)
     }
 
     @Test func nestedHorizontalContainersRetainOwnOffsetsAndContentPositions() throws {

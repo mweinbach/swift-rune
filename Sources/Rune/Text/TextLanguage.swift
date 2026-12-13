@@ -120,7 +120,10 @@ public enum TextLanguageRegistry {
 
     /// Computes the shaping/fallback BCP-47 language tag for `text` given interface `chosen` (`language::of_text`).
     public static func effectiveLanguageTag(for text: String, chosen: String?) -> String? {
-        let normalizedChosen = chosen.flatMap { normalizeTag($0) }
+        detect(text, normalized: normalizeTag(chosen))
+    }
+
+    fileprivate static func detect<T: StringProtocol>(_ text: T, normalized normalizedChosen: String?) -> String? {
         if text.utf8.allSatisfy({ $0 < 0x80 }) {
             return normalizedChosen
         }
@@ -251,4 +254,89 @@ public enum TextLanguageRegistry {
 @discardableResult
 public func setTextLanguage(_ tags: String) -> Bool {
     TextLanguageRegistry.setLanguage(tags)
+}
+
+/// A locale is inferred independently for each paragraph. Byte ranges are
+/// used by layout and the matching UTF-16 ranges by CoreText marker maps.
+struct ParagraphLanguages {
+    struct Override: Equatable {
+        var bytes: Range<Int>
+        var utf16: Range<Int>
+        let tag: String?
+    }
+
+    private(set) var base: String?
+    private(set) var overrides = [Override]()
+
+    init(_ text: String, chosen: String?) {
+        let choice = TextLanguageRegistry.normalizeTag(chosen)
+        base = choice
+        guard text.utf8.contains(where: { $0 >= 0x80 }) else { return }
+        let scalars = text.unicodeScalars
+        var start = scalars.startIndex, byte = 0, units = 0
+        while start < scalars.endIndex {
+            var end = scalars[start...].firstIndex { $0 == "\r" || $0 == "\n" || $0 == "\u{2029}" } ?? scalars.endIndex
+            if end != scalars.endIndex {
+                let wasCR = scalars[end] == "\r"
+                scalars.formIndex(after: &end)
+                if wasCR, end < scalars.endIndex, scalars[end] == "\n" { scalars.formIndex(after: &end) }
+            }
+            let paragraph = text[start..<end]
+            let tag = TextLanguageRegistry.detect(paragraph, normalized: choice)
+            if start == text.startIndex {
+                base = tag
+                if end == text.endIndex { return }
+            }
+            let nextByte = byte + paragraph.utf8.count
+            let nextUnits = units + paragraph.utf16.count
+            if tag != base {
+                if let index = overrides.indices.last, overrides[index].bytes.upperBound == byte,
+                   overrides[index].tag == tag {
+                    overrides[index].bytes = overrides[index].bytes.lowerBound..<nextByte
+                    overrides[index].utf16 = overrides[index].utf16.lowerBound..<nextUnits
+                } else {
+                    overrides.append(Override(bytes: byte..<nextByte, utf16: units..<nextUnits, tag: tag))
+                }
+            }
+            start = end
+            byte = nextByte
+            units = nextUnits
+        }
+    }
+
+    func tag(at byte: Int) -> String? {
+        var lo = 0, hi = overrides.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let span = overrides[mid]
+            if span.bytes.upperBound <= byte { lo = mid + 1 }
+            else if span.bytes.lowerBound > byte { hi = mid }
+            else { return span.tag }
+        }
+        return base
+    }
+}
+
+extension CJKFallbackCoverageState {
+    mutating func collectCJKFallbackRequests(in text: String, languages: ParagraphLanguages) {
+        guard !loadedLocales.isEmpty else { return }
+        if languages.overrides.isEmpty {
+            collectCJKFallbackRequests(in: text, locale: languages.base)
+            return
+        }
+        var start = text.startIndex, byte = 0
+        for span in languages.overrides {
+            let lo = text.utf8.index(start, offsetBy: span.bytes.lowerBound - byte)
+            let hi = text.utf8.index(lo, offsetBy: span.bytes.count)
+            if lo > start {
+                collectCJKFallbackRequests(in: String(text[start..<lo]), locale: languages.base)
+            }
+            collectCJKFallbackRequests(in: String(text[lo..<hi]), locale: span.tag)
+            byte = span.bytes.upperBound
+            start = hi
+        }
+        if start < text.endIndex {
+            collectCJKFallbackRequests(in: String(text[start...]), locale: languages.base)
+        }
+    }
 }

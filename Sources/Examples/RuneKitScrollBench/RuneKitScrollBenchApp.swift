@@ -52,14 +52,40 @@ public enum RuneKitScrollBenchApp {
             self.workload = workload
             self.rows = rows
             self.style = MarkdownStyle.neutral(dark: true)
-            var md = ""
-            for i in 0..<80 {
-                md += "## Section \(i)\n\n"
-                md += "\(prose)\(prose)\n\n- First **bold** item\n- Second `inline` item\n\n"
-            }
-            self.source = md
+            self.source = (0..<80).map { i in
+                """
+                ## Section \(i)
+
+                Amber **lantern** orchard quiet harbor. Copper meadow signal drift. Pebble willow ember tide, with a [reference](https://example.com) and `inline code`.
+
+                - Juniper kestrel lumen
+                - Nimbus opal prism
+
+                > A quiet harbor under the lantern.
+
+                ```rust
+                let lantern = meadow(42);
+                ```
+
+
+                """
+            }.joined()
             self.notes = (0..<60).map { i in
-                "### Note \(i)\n\n\(prose)\n\n`tag-\(i)` **ready**"
+                """
+                Checked the **lantern** build on `meadow-\(i)`: the orchard step passes, the harbor step still drifts by \(i) px. See [the log](https://example.com/\(i)) and the diff below.
+
+                - Juniper kestrel lumen
+                - Nimbus opal prism with `copper::signal`
+                - Pebble willow ember
+
+                ```rust
+                fn lantern(meadow: u32) -> u32 {
+                    meadow * \(i) + 1
+                }
+                ```
+
+                Next: quiet harbor under the lantern, then *copper* meadow.
+                """
             }
             self.marker = 0
         }
@@ -160,7 +186,7 @@ public enum RuneKitScrollBenchApp {
             .rounded(8)
             .bg(Color.white.alpha(fillAlpha))
             .border(1, Color.white.alpha(0.08))
-            // NOTE: upstream calls `.on_drawn_layout(|_, _, tx| tx.live_only())`, awaiting `gap/el` (`b2ac79f`) re-land on `main`.
+            .onDrawnLayoutTx { _, _, tx in tx.liveOnly() }
             .child(head)
             .child(MarkdownView<State>(note).render(s.style).key("note"))
             .child(links)
@@ -204,7 +230,7 @@ public enum RuneKitScrollBenchApp {
                 .wFull()
                 .gap(14)
                 .p(16)
-                // NOTE: upstream calls `.hover_motion_within(Motion::instant(), Motion::instant())`, awaiting `gap/el` (`b2ac79f`) re-land on `main`.
+                .hoverMotionWithin(.instant, .instant)
                 .children(s.notes.enumerated().map { entryCard(s, $0.offset, $0.element) })
         default:
             fatalError("Unknown scroll_bench workload: \(s.workload)")
@@ -228,7 +254,7 @@ public enum RuneKitScrollBenchApp {
         let p50: Double = n % 2 == 1
             ? sorted[n / 2]
             : (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
-        let p95Idx = min(n - 1, Int(Double(n - 1) * 0.95))
+        let p95Idx = Int((Double(n - 1) * 0.95).rounded())
         let mean = values.reduce(0, +) / Double(n)
         return (p50, sorted[p95Idx], mean)
     }
@@ -262,10 +288,12 @@ public enum RuneKitScrollBenchApp {
 
         for i in 0..<frames {
             now += dt
-            let direction: Float = ((i < frames / 2) != (workload == "growth")) ? -1.0 : 1.0
-            let dy = direction * 12.0
-            rt.wheel(WheelEvent(dx: 0, dy: dy), at: pointerPos, now: now)
-
+            _ = takeFramePhases()
+            let commitsBefore = rt.stats.commits
+            let viewsBefore = rt.state.views.builds
+            let blocksBefore = liveBlocks()
+            let shapedBefore = rt.textSystem.shapedCount
+            let c0 = threadCpuMs()
             if workload == "growth" && i % 12 == 0 {
                 rt.state.rows += 1
                 rt.invalidate()
@@ -273,12 +301,8 @@ public enum RuneKitScrollBenchApp {
                 rt.state.marker = (rt.state.marker + 1) % max(1, rt.state.notes.count)
                 rt.invalidate()
             }
-
-            _ = takeFramePhases()
-            let commitsBefore = rt.viewCommitCount
-            let viewsBefore = rt.state.views.builds
-            let blocksBefore = liveBlocks()
-            let c0 = threadCpuMs()
+            let direction: Float = ((i < frames / 2) != (workload == "growth")) ? -1.0 : 1.0
+            rt.wheel(WheelEvent(dx: 0, dy: direction * 12), at: pointerPos, now: now)
             let scene = rt.frame(at: now)
             let cpuMs = max(0, threadCpuMs() - c0)
             let blocksAfter = liveBlocks()
@@ -296,11 +320,11 @@ public enum RuneKitScrollBenchApp {
                 textCpuMs: phase(9),
                 paintCpuMs: phase(10),
                 applyCpuMs: phase(11),
-                commits: Double(rt.viewCommitCount - commitsBefore),
+                commits: Double(rt.stats.commits &- commitsBefore),
                 viewRebuilds: Double(rt.state.views.builds - viewsBefore),
                 instances: Double(scene.primitives.count),
                 allocations: Double(max(0, blocksAfter - blocksBefore)),
-                shaped: 0.0
+                shaped: Double(rt.textSystem.shapedCount - shapedBefore)
             ))
         }
 
@@ -444,9 +468,11 @@ public enum RuneKitScrollBenchApp {
     public static func main() {
         let cli = parseArgs(Array(CommandLine.arguments.dropFirst()))
         let workloads = cli.workload.map { [$0] } ?? allWorkloads
-        FileHandle.standardError.write(Data(
-            "scroll_bench note: TextSystem.shaped is not exposed by Rune (reporting 0.0); allocations reports Darwin malloc_zone_statistics live block deltas.\n".utf8
-        ))
+        #if canImport(Darwin)
+        FileHandle.standardError.write(Data("The allocations metric tracks changes in live Darwin malloc blocks.\n".utf8))
+        #else
+        FileHandle.standardError.write(Data("The allocations metric is unavailable on this platform and reports zero.\n".utf8))
+        #endif
         var allLines: [String] = []
         for workload in workloads {
             if workloads.count > 1 {

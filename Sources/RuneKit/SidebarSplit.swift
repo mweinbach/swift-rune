@@ -11,10 +11,10 @@ public struct WindowTitlebar<State> {
     private var keyId: String
     private var titleText: String?
     private var subtitleText: String?
-    private var leadingEl: El<State>?
+    private var leadingItems: [El<State>] = []
     private var centerEl: El<State>?
     private var tabsEl: El<State>?
-    private var trailingEl: El<State>?
+    private var trailingItems: [El<State>] = []
     private var insets: ChromeInsets
     private var heightOverride: Float?
     private var topPaddingValue: Float = 0.0
@@ -38,12 +38,42 @@ public struct WindowTitlebar<State> {
         return bar
     }
 
-    public func title(_ value: String?) -> Self { var c = self; c.titleText = value; return c }
+    public func key(_ value: String) -> Self { var c = self; c.keyId = value; return c }
+    public func fill(_ color: Color) -> Self { bg(color) }
+    public func title(_ value: String?) -> Self {
+        var copy = self
+        copy.titleText = value
+        copy.centerEl = nil
+        copy.tabsEl = nil
+        return copy
+    }
     public func subtitle(_ value: String?) -> Self { var c = self; c.subtitleText = value; return c }
-    public func leading(_ element: El<State>?) -> Self { var c = self; c.leadingEl = element; return c }
-    public func center(_ element: El<State>?) -> Self { var c = self; c.centerEl = element; return c }
-    public func tabs(_ element: El<State>?) -> Self { var c = self; c.tabsEl = element; return c }
-    public func trailing(_ element: El<State>?) -> Self { var c = self; c.trailingEl = element; return c }
+    public func leading(_ element: El<State>?) -> Self {
+        var copy = self
+        if let element { copy.leadingItems.append(element) }
+        else { copy.leadingItems.removeAll() }
+        return copy
+    }
+    public func center(_ element: El<State>?) -> Self {
+        var copy = self
+        copy.centerEl = element
+        copy.titleText = nil
+        copy.tabsEl = nil
+        return copy
+    }
+    public func tabs(_ element: El<State>?) -> Self {
+        var copy = self
+        copy.tabsEl = element
+        copy.centerEl = nil
+        copy.titleText = nil
+        return copy
+    }
+    public func trailing(_ element: El<State>?) -> Self {
+        var copy = self
+        if let element { copy.trailingItems.append(element) }
+        else { copy.trailingItems.removeAll() }
+        return copy
+    }
     public func insets(_ chrome: ChromeInsets) -> Self { var c = self; c.insets = chrome; return c }
     public func height(_ h: Float) -> Self { var c = self; c.heightOverride = max(1, h); return c }
     public func topPadding(_ points: Float) -> Self { var c = self; c.topPaddingValue = max(0, points); return c }
@@ -65,23 +95,6 @@ public struct WindowTitlebar<State> {
         let (leftInset, rightInset): (Float, Float) = directionValue == .rtl
             ? (insets.trailing, insets.leading)
             : (insets.leading, insets.trailing)
-        var leftSlot: El<State> = row()
-            .key("\(keyId)-leading")
-            .gap(gapValue)
-            .itemsCenter()
-            .pl(leftInset + leadingPaddingValue)
-        if let leadingEl {
-            leftSlot = leftSlot.child(leadingEl)
-        }
-        if let titleText, !titleText.isEmpty {
-            var titleGroup: El<State> = row().gap(8).itemsCenter()
-                .child(text(titleText).font(k.ty.uiMedium).color(k.c.textBase).noWrap())
-            if let subtitleText, !subtitleText.isEmpty {
-                titleGroup = titleGroup.child(text(subtitleText).font(k.ty.small).color(k.c.textFaint).noWrap())
-            }
-            leftSlot = leftSlot.child(titleGroup)
-        }
-
         var bar: El<State> = row()
             .key(keyId)
             .role(.toolbar)
@@ -90,49 +103,53 @@ public struct WindowTitlebar<State> {
             .pt(topPaddingValue)
             .gap(gapValue)
             .itemsCenter()
-            .justifyBetween()
             .bg(fillColor ?? k.c.bgDeep)
             .windowDrag()
-        if hasBottomBorder {
-            bar = bar.borderSides(bottom: 1.0, color: k.c.borderMuted)
+        if hasBottomBorder { bar = bar.borderSides(bottom: 1, color: k.c.borderMuted) }
+
+        var center = centerEl
+        if let titleText, !titleText.isEmpty {
+            bar = bar.label(titleText)
+            let title: El<State> = text(titleText).key("\(keyId)-title")
+                .font(k.ty.uiMedium).color(k.c.textBase).ellipsis().a11yHidden()
+            if let subtitleText, !subtitleText.isEmpty {
+                center = row().gap(8).itemsCenter().minW(0)
+                    .child(title.shrink().minW(0))
+                    .child(text(subtitleText).font(k.ty.small).color(k.c.textFaint).ellipsis().shrink())
+            } else {
+                center = title
+            }
         }
-        bar = bar.child(leftSlot)
-        if let tabsEl {
-            bar = bar.child(
-                row()
-                    .key("\(keyId)-tabs")
-                    .grow(1)
-                    .shrink()
-                    .minW(0)
-                    .hFull()
-                    .itemsCenter()
-                    .child(tabsEl)
-            )
-        } else if let centerEl {
-            bar = bar.child(row().key("\(keyId)-center").itemsCenter().child(centerEl))
+        if let center {
+            let leading: El<State> = row().key("\(keyId)-leading").grow(1).shrink(0).hFull().itemsCenter()
+                .child(row().hFull().pl(leftInset + leadingPaddingValue).gap(gapValue).itemsCenter().children(leadingItems))
+            let middle: El<State> = row().key("\(keyId)-center").shrink().minW(0).hFull().center()
+                .child(center.shrink())
+            let trailing: El<State> = row().key("\(keyId)-trailing").grow(1).shrink(0).hFull().justifyEnd().itemsCenter()
+                .child(row().hFull().pr(rightInset + trailingPaddingValue).gap(gapValue).itemsCenter().children(trailingItems))
+            return bar.child(leading).child(middle).child(trailing)
         }
-        var rightSlot: El<State> = row()
-            .key("\(keyId)-trailing")
-            .gap(gapValue)
-            .itemsCenter()
-            .pr(rightInset + trailingPaddingValue)
-        if let trailingEl {
-            rightSlot = rightSlot.child(trailingEl)
-        }
-        return bar.child(rightSlot)
+
+        let slot: El<State> = row().key("\(keyId)-tabs").grow(1).shrink().minW(0).hFull().itemsCenter().child(tabsEl)
+        return bar.pl(leftInset + leadingPaddingValue).pr(rightInset + trailingPaddingValue)
+            .children(leadingItems).child(slot).children(trailingItems)
     }
 }
+
+/// Height of a toolbar including the control size adjustment for text scale.
+public func toolbarHeight(_ kit: Kit) -> Float { 48 + kit.textSize(28) - 28 }
 
 /// Top workspace toolbar (`rune_kit::shell::Toolbar`, `TOOLBAR_HEIGHT = 48.0`).
 public struct Toolbar<State> {
     public static var height: Float { 48.0 }
+    public static func height(for kit: Kit) -> Float { toolbarHeight(kit) }
 
     private var keyId: String
     private var titleText: String?
     private var subtitleText: String?
-    private var leadingEl: El<State>?
+    private var leadingItems: [El<State>] = []
     private var centerEl: El<State>?
-    private var trailingEl: El<State>?
+    private var trailingItems: [El<State>] = []
     fileprivate var leadingInset: Float = 0
     fileprivate var trailingInset: Float = 0
     private var hasBottomBorder: Bool = true
@@ -145,11 +162,31 @@ public struct Toolbar<State> {
         self.titleText = title
     }
 
-    public func title(_ value: String?) -> Self { var c = self; c.titleText = value; return c }
+    public func title(_ value: String?) -> Self {
+        var copy = self
+        copy.titleText = value
+        copy.centerEl = nil
+        return copy
+    }
     public func subtitle(_ value: String?) -> Self { var c = self; c.subtitleText = value; return c }
-    public func leading(_ element: El<State>?) -> Self { var c = self; c.leadingEl = element; return c }
-    public func center(_ element: El<State>?) -> Self { var c = self; c.centerEl = element; return c }
-    public func trailing(_ element: El<State>?) -> Self { var c = self; c.trailingEl = element; return c }
+    public func leading(_ element: El<State>?) -> Self {
+        var copy = self
+        if let element { copy.leadingItems.append(element) }
+        else { copy.leadingItems.removeAll() }
+        return copy
+    }
+    public func center(_ element: El<State>?) -> Self {
+        var copy = self
+        copy.centerEl = element
+        copy.titleText = nil
+        return copy
+    }
+    public func trailing(_ element: El<State>?) -> Self {
+        var copy = self
+        if let element { copy.trailingItems.append(element) }
+        else { copy.trailingItems.removeAll() }
+        return copy
+    }
     public func inset(leading: Float = 0, trailing: Float = 0) -> Self {
         var c = self
         c.leadingInset = max(0, leading)
@@ -165,57 +202,53 @@ public struct Toolbar<State> {
     }
 
     public func build(_ k: Kit) -> El<State> {
-        var left: El<State> = row()
-            .key("\(keyId)-leading")
-            .gap(8)
-            .itemsCenter()
-            .shrink(1)
-            .minW(0)
-            .pl(12 + leadingInset)
-        if let leadingEl {
-            left = left.child(leadingEl)
-        }
-        if let titleText, !titleText.isEmpty {
-            var stack: El<State> = col().gap(1)
-                .child(text(titleText).font(k.ty.uiMedium).color(k.c.textBase).noWrap().a11yHidden())
-            if let subtitleText, !subtitleText.isEmpty {
-                stack = stack.child(text(subtitleText).font(k.ty.small).color(k.c.textFaint).noWrap().a11yHidden())
-            }
-            left = left.child(stack)
-        }
-
+        let gap: Float = 8
+        var center = centerEl
         var bar: El<State> = row()
             .key(keyId)
             .role(.toolbar)
-            .wFull()
-            .h(Self.height)
-            .itemsCenter()
-            .justifyBetween()
+            .wFull().h(toolbarHeight(k))
+            .pl(12 + leadingInset).pr(12 + trailingInset)
+            .gap(gap).itemsCenter()
             .bg(fillColor ?? (systemMaterialSpec != nil ? k.c.bgBase : k.c.page))
             .windowDrag()
         if let systemMaterialSpec {
             bar = bar.systemMaterial(systemMaterialSpec.0, blending: systemMaterialSpec.1)
         }
+        if hasBottomBorder { bar = bar.borderSides(bottom: 1, color: k.c.borderMuted) }
         if let titleText, !titleText.isEmpty {
             bar = bar.label(titleText)
+            let title: El<State> = text(titleText).key("\(keyId)-title")
+                .font(k.ty.uiMedium).color(k.c.textBase).ellipsis().a11yHidden()
+            if let subtitleText, !subtitleText.isEmpty {
+                center = col().gap(1).minW(0).shrink()
+                    .child(title)
+                    .child(text(subtitleText).font(k.ty.small).color(k.c.textFaint).ellipsis().a11yHidden())
+            } else {
+                center = title
+            }
         }
-        if hasBottomBorder {
-            bar = bar.borderSides(bottom: 1.0, color: k.c.borderMuted)
+        if let center {
+            bar = bar.child(row().key("\(keyId)-center").pin(top: 0, right: 0, bottom: 0, left: 0)
+                .center().px(96).child(center))
         }
-        bar = bar.child(left)
-        if let centerEl {
-            bar = bar.child(row().key("\(keyId)-center").itemsCenter().child(centerEl))
+
+        // Let the leading title shrink down to a legible minimum before
+        // compressing the actions. Keep the rightmost actions reachable.
+        let minimum = leadingItems.isEmpty ? 0 : k.textSize(96)
+        let leading: El<State> = row().key("\(keyId)-leading").gap(4).itemsCenter()
+            .shrink(16_384).minW(minimum).children(leadingItems)
+        var trailing: El<State> = row().key("\(keyId)-trailing").gap(4).itemsCenter()
+        if !trailingItems.isEmpty {
+            let fade = max(k.textSize(16), 2 * gap)
+            let ring: Float = 4
+            trailing = trailing.justifyEnd().alignSelf(.stretch).shrink().minW(0)
+                .pl(fade).ml(-2 * gap).pr(ring).mr(-ring).clipFadeLinear(left: fade)
+                .children(trailingItems)
         }
-        var right: El<State> = row()
-            .key("\(keyId)-trailing")
-            .gap(6)
-            .itemsCenter()
-            .shrink(0)
-            .pr(12 + trailingInset)
-        if let trailingEl {
-            right = right.child(trailingEl)
-        }
-        return bar.child(right)
+        return bar.child(leading)
+            .child(row().key("\(keyId)-spacer").grow(1).a11yHidden())
+            .child(trailing)
     }
 }
 
@@ -238,6 +271,8 @@ public enum RowStatus<State> {
     case attention
     case unread
     case custom(El<State>)
+
+    public static func other(_ element: El<State>) -> Self { .custom(element) }
 }
 
 /// Sidebar header row (`rune_kit::shell::SidebarHeader`).
@@ -251,6 +286,8 @@ public struct SidebarHeader<State> {
     private var trailingEl: El<State>?
     private var onClickFn: ((inout State, inout Tx) -> Void)?
     private var onToggleFn: ((inout State, inout Tx) -> Void)?
+
+    public init(_ title: String) { self.init(key: "section-header", title: title) }
 
     public init(key: String = "sidebar-header", title: String) {
         self.keyId = key
@@ -304,9 +341,10 @@ public struct SidebarHeader<State> {
             .key(keyId)
             .label(titleText)
             .wFull()
-            .minH(36)
+            .minH(k.textSize(subtitleText == nil && leadingEl == nil ? SidebarConstants.rowHeight : 36))
             .px(SidebarConstants.inset)
-            .py(6)
+            .pt(4)
+            .pb(subtitleText == nil && leadingEl == nil ? 0 : 6)
             .gap(8)
             .itemsCenter()
             .rounded(k.radius.sm)
@@ -343,10 +381,17 @@ public struct SidebarSection<State> {
     private var trailingEl: El<State>?
     private var items: [El<State>] = []
 
+    public init(_ title: String) { self.init(key: title, title: title) }
+
     public init(key: String = "sidebar-section", title: String? = nil) {
         self.keyId = key
         self.titleText = title
     }
+
+    public func key(_ key: String) -> Self { var c = self; c.keyId = key; return c }
+    public func row(_ child: El<State>) -> Self { self.child(child) }
+    public func rows(_ rows: [El<State>]) -> Self { children(rows) }
+    public func collapsed(_ collapsed: Bool = true) -> Self { collapsible(true, collapsed: collapsed) }
 
     public func collapsible(_ enabled: Bool = true, collapsed: Bool = false) -> Self {
         var c = self
@@ -364,6 +409,7 @@ public struct SidebarSection<State> {
     public func onToggle(_ f: @escaping (inout State, inout Tx) -> Void) -> Self {
         var c = self
         c.onToggleFn = f
+        c.collapsible = true
         return c
     }
 
@@ -374,14 +420,15 @@ public struct SidebarSection<State> {
 
     public func build(_ k: Kit) -> El<State> {
         var section: El<State> = col().key(keyId).role(.group).wFull().gap(2)
-        if let titleText, !titleText.isEmpty {
+        if let titleText {
             section = section.label(titleText)
-            var header: El<State> = row()
+            var header: El<State> = Rune.row()
                 .key("\(keyId)-header")
                 .role((collapsible && onToggleFn != nil) ? .button : .heading)
                 .label(titleText)
                 .wFull()
-                .h(24)
+                .h(k.textSize(SidebarConstants.rowHeight))
+                .pt(4)
                 .px(SidebarConstants.inset)
                 .gap(6)
                 .itemsCenter()
@@ -389,7 +436,7 @@ public struct SidebarSection<State> {
             if let countValue {
                 header = header.description("\(countValue) items")
             }
-            var labelRow: El<State> = row().gap(4).itemsCenter().grow(1).minW(0)
+            var labelRow: El<State> = Rune.row().gap(4).itemsCenter().grow(1).minW(0)
             if collapsible {
                 let glyph = collapsed ? k.glyph.triangleRight : k.glyph.triangleDown
                 labelRow = labelRow.child(Rune.icon(glyph, size: 12).color(k.c.iconFaint).a11yHidden())
@@ -413,10 +460,10 @@ public struct SidebarSection<State> {
                     .focusRing(k.c.borderFocus)
                     .onClick(onToggleFn)
             }
-            section = section.child(header)
+            section = section.child(header.stickyTop())
         }
         if !collapsed && !items.isEmpty {
-            section = section.child(col().key("\(keyId)-rows").wFull().gap(1).children(items))
+            section = section.child(col().key("\(keyId)-rows").wFull().gap(2).children(items))
         }
         return section
     }
@@ -428,6 +475,10 @@ public struct SidebarRow<State> {
     private var keyId: String
     private var titleText: String
     private var subtitleText: String?
+    private var detailText: String?
+    private var badgeText: String?
+    private var trailingElement: El<State>?
+    private var reorderPosition: (index: Int, count: Int)?
     private var leadingEl: El<State>?
     private var leadingIsAvatar: Bool = false
     private var iconSpec: (svg: SVGIcon, color: Color?)?
@@ -441,6 +492,7 @@ public struct SidebarRow<State> {
     private var isDisabled: Bool = false
     private var selectOnlyFlag: Bool = false
     private var rowStatus: RowStatus<State> = .none
+    private var essentialBusyMotion = false
     private var trailingActions: [El<State>] = []
     private var onClickFn: ((inout State, inout Tx) -> Void)?
     private var onDoubleClickFn: ((inout State, inout Tx) -> Void)?
@@ -463,11 +515,19 @@ public struct SidebarRow<State> {
         var onDrag: (inout State, Drag, Float, inout Tx) -> Void
     }
 
+    public init(_ title: String) { self.init(key: title, title: title) }
+
     public init(key: String, title: String) {
         self.keyId = key
         self.titleText = title
     }
 
+    public func key(_ key: String) -> Self { var copy = self; copy.keyId = key; return copy }
+    public func detail(_ value: String?) -> Self { var copy = self; copy.detailText = value; return copy }
+    public func badge(_ value: String?) -> Self { var copy = self; copy.badgeText = value; return copy }
+    public func trailing(_ element: El<State>?) -> Self { var copy = self; copy.trailingElement = element; return copy }
+    public func depth(_ value: Int) -> Self { indent(value) }
+    public func onSelect(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { onClick(f) }
     public func subtitle(_ value: String?) -> Self { var c = self; c.subtitleText = value; return c }
     public func avatar(_ element: El<State>?) -> Self { var c = self; c.leadingEl = element; c.leadingIsAvatar = element != nil; return c }
     public func height(_ points: Float) -> Self { var c = self; c.heightOverride = max(1.0, points); return c }
@@ -485,6 +545,8 @@ public struct SidebarRow<State> {
     public func active(_ on: Bool = true) -> Self { var c = self; c.active = on; return c }
     public func disabled(_ on: Bool = true) -> Self { var c = self; c.isDisabled = on; return c }
     public func selectOnly(_ on: Bool = true) -> Self { var c = self; c.selectOnlyFlag = on; return c }
+    /// Keep the built-in busy indicator moving under Reduce Motion.
+    public func busyEssential(_ on: Bool = true) -> Self { var c = self; c.essentialBusyMotion = on; return c }
     public func status(_ value: RowStatus<State>) -> Self { var c = self; c.rowStatus = value; return c }
     public func action(_ element: El<State>) -> Self { var c = self; c.trailingActions.append(element); return c }
     public func onClick(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { var c = self; c.onClickFn = f; return c }
@@ -617,6 +679,7 @@ public struct SidebarRow<State> {
         onDrop: @escaping (inout State, Int, Int, inout Tx) -> Void
     ) -> Self {
         var c = self
+        c.reorderPosition = (index, count)
         let initialOffset = state?.shift(forIndex: index) ?? 0
         let initialDragging = state.map { $0.isDragging && $0.activeId == id } ?? false
         let initialHeld = state?.isHeld ?? false
@@ -692,8 +755,11 @@ public struct SidebarRow<State> {
     }
 
     public func build(_ k: Kit) -> El<State> {
-        let height = heightOverride ?? (subtitleText == nil ? SidebarConstants.rowHeight : SidebarConstants.twoLineRowHeight)
+        let height = heightOverride ?? k.textSize(subtitleText == nil ? SidebarConstants.rowHeight : SidebarConstants.twoLineRowHeight)
         var content = rowContainer(k, height: height)
+        if let position = reorderPosition {
+            content = content.positionInSet(position.index + 1, size: position.count)
+        }
         content = content.child(textBlock(k))
         addStatusAndActions(to: &content, kit: k)
         if !isDisabled {
@@ -707,7 +773,7 @@ public struct SidebarRow<State> {
         let bg: Color = (selected || active) ? k.c.surfaceRaised : .transparent
 
         let descParts: [String] = {
-            var parts: [String] = []
+            var parts = [detailText, badgeText].compactMap { $0 }
             switch rowStatus {
             case .none:
                 break
@@ -739,14 +805,21 @@ public struct SidebarRow<State> {
         var content: El<State> = row()
             .key(keyId)
             .role(.listItem)
+            // A row may move between a section and the flat list and should
+            // be readable immediately at its new position.
+            .instantEntrances()
             .label(rowLabel)
             .itemSelected(selected)
+            .focusable(renameConfig == nil && !selectOnlyFlag && !isDisabled)
+            .focusSelected(selected && renameConfig == nil)
+            .hoverGroup()
+            .hoverMotion(.none, .none)
             .disabled(isDisabled)
             .wFull()
             .h(height)
             .pl(padLeft)
             .pr(SidebarConstants.inset)
-            .gap(8)
+            .gap(6)
             .itemsCenter()
             .rounded(k.radius.sm)
             .bg(bg)
@@ -754,14 +827,16 @@ public struct SidebarRow<State> {
             content = content.description(descParts.joined(separator: ", "))
         }
 
+        let side = k.textSize(16)
         if let leadingEl {
             if leadingIsAvatar {
-                content = content.child(el().w(16).h(16).center().a11yHidden().child(leadingEl))
+                content = content.child(el().key("\(keyId)-avatar").size(side, side).center().a11yHidden().child(leadingEl))
             } else {
                 content = content.child(leadingEl)
             }
         } else if let iconSpec {
-            content = content.child(Rune.icon(iconSpec.svg, size: 15).color(iconSpec.color ?? k.c.iconMuted).a11yHidden())
+            let ink = iconSpec.color ?? (selected ? k.c.iconBase : k.c.iconMuted)
+            content = content.child(Rune.icon(iconSpec.svg, size: side).key("\(keyId)-icon").color(ink).a11yHidden())
         }
         return content
     }
@@ -771,7 +846,7 @@ public struct SidebarRow<State> {
         let subColor = subtitleColorOverride ?? k.c.textFaint
 
         let resolvedTitleStyle = titleStyleOverride ?? ((subtitleText != nil || selected) ? k.ty.uiMedium : k.ty.ui)
-        let resolvedSubtitleStyle = subtitleStyleOverride ?? k.ty.small
+        let resolvedSubtitleStyle = subtitleStyleOverride ?? k.caption()
         let titleEl: El<State>
         if let renameConfig {
             var input: El<State> = Rune.textInput(key: renameConfig.inputKey, renameConfig.access)
@@ -811,41 +886,66 @@ public struct SidebarRow<State> {
     }
 
     private func addStatusAndActions(to content: inout El<State>, kit k: Kit) {
+        if let detailText {
+            content = content.child(text(detailText).key("\(keyId)-detail").font(k.ty.small).color(k.c.textFaint).a11yHidden())
+        }
+        if let badgeText {
+            let badge: El<State> = row().key("\(keyId)-badge").h(k.textSize(16)).px(5).center()
+                .rounded(k.textSize(8)).bg(k.c.layer03).a11yHidden()
+                .child(text(badgeText).font(k.ty.smallMedium).color(k.c.textMuted))
+            content = content.child(badge)
+        }
+        if let trailingElement { content = content.child(trailingElement) }
+
+        var mark: El<State>?
+        var inline = false
         switch rowStatus {
-        case .none:
-            break
+        case .none: break
+        case .busy:
+            mark = Spinner<State>().size(k.textSize(12)).color(k.c.iconMuted)
+                .essential(essentialBusyMotion).build(k, key: "\(keyId)-spin")
+        case .attention:
+            mark = el().size(7, 7).rounded(3.5).bg(k.c.warning.icon)
+        case .unread:
+            mark = el().size(7, 7).rounded(3.5).bg(k.c.textAccent)
+        case .custom(let custom):
+            mark = custom
+        // Swift's wider inline statuses keep their intrinsic width and
+        // leave a separate, always reachable close target.
         case .badge(let label, let tone):
+            inline = true
             content = content.child(k.badge(label, tone: tone).a11yHidden())
         case .count(let n):
+            inline = true
             content = content.child(text("\(n)").font(k.ty.small).color(k.c.textFaint).noWrap().a11yHidden())
         case .dot(let color):
-            content = content.child(el().w(7).h(7).rounded(3.5).bg(color).a11yHidden())
-        case .spinner, .busy:
-            content = content.child(k.radarSpinner(key: "\(keyId)-spin", size: 12).a11yHidden())
-        case .attention:
-            content = content.child(el().w(7).h(7).rounded(3.5).bg(k.c.warning.icon).a11yHidden())
-        case .unread:
-            content = content.child(el().w(7).h(7).rounded(3.5).bg(k.c.textAccent).a11yHidden())
-        case .custom(let customEl):
-            content = content.child(customEl)
+            inline = true
+            content = content.child(el().size(7, 7).rounded(3.5).bg(color).a11yHidden())
+        case .spinner:
+            inline = true
+            content = content.child(Spinner<State>().size(k.textSize(12)).color(k.c.iconMuted)
+                .essential(essentialBusyMotion).build(k, key: "\(keyId)-spin").a11yHidden())
         }
 
-        for act in trailingActions {
-            content = content.child(act)
+        for action in trailingActions { content = content.child(action) }
+        let close = isDisabled ? nil : onCloseFn
+        guard mark != nil || close != nil else { return }
+        let side = k.iconSlot(.small, 20)
+        var slot: El<State> = row().key("\(keyId)-status").size(side, side).center()
+        if let mark {
+            let visible: El<State> = row().key("\(keyId)-status-mark").size(side, side).center().child(mark).a11yHidden()
+            slot = slot.child(close == nil ? visible : visible.groupOpacity(1, 0))
         }
-
-        if let onCloseFn, !isDisabled {
-            content = content.child(
-                k.iconButton(
-                    key: "\(keyId)-close",
-                    svg: k.glyph.close,
-                    label: RuneLabels.shared.label(for: .close),
-                    size: .sm,
-                    variant: .ghost,
-                    onClick: onCloseFn
-                )
-            )
+        if let close {
+            let button: El<State> = k.iconButton(key: "\(keyId)-close", svg: k.glyph.close,
+                label: RuneLabels.shared.label(for: .close), size: .sm, variant: .ghost, onClick: close)
+            if inline {
+                content = content.child(button)
+                return
+            }
+            slot = slot.child(button.absolute(x: 0, y: 0).groupOpacity(0, 1).focusable(false))
         }
+        content = content.child(slot)
     }
 
     private func applyInteractions(to content: inout El<State>, kit k: Kit, height: Float) {
@@ -896,57 +996,78 @@ public struct Sidebar<State> {
         var key: (State, Int) -> String
         var build: (State, Int) -> El<State>
     }
+    private enum Body {
+        case items([(Kit) -> El<State>], prebuilt: Bool)
+        case virtual(VirtualSpec)
+        case custom(El<State>)
+    }
 
     private var keyId: String
     private var labelText: String = "Sidebar"
-    private var headerEl: El<State>?
-    private var footerEl: El<State>?
-    private var sectionsList: [El<State>] = []
+    private var headers: [El<State>] = []
+    private var footers: [El<State>] = []
+    private var middle: Body = .items([], prebuilt: false)
     private var scrollable: Bool = true
     private var pad: Float = SidebarConstants.inset
-    private var headerGapValue: Float = 2.0
-    private var headerPadTop: Float = 0.0
+    private var headerGapValue: Float = 2
+    private var headerPadTop: Float = 0
     private var headerPadBottom: Float = SidebarConstants.inset
-    private var customHeaderLayout: Bool = false
-    private var rowGapValue: Float = 10.0
-    private var rowHeightValue: Float = SidebarConstants.rowHeight
+    private var rowGapValue: Float?
+    private var rowHeightValue: Float?
     private var fillColor: Color?
-    private var virtualSpec: VirtualSpec?
 
-    public init(key: String = "sidebar") {
-        self.keyId = key
-    }
+    public init(key: String = "sidebar") { self.keyId = key }
 
     public func label(_ value: String) -> Self { var c = self; c.labelText = value; return c }
-    public func header(_ element: El<State>?) -> Self { var c = self; c.headerEl = element; return c }
-    public func footer(_ element: El<State>?) -> Self { var c = self; c.footerEl = element; return c }
-    public func section(_ element: El<State>) -> Self {
-        var c = self
-        c.virtualSpec = nil
-        c.sectionsList.append(element)
-        return c
+    public func header(_ element: El<State>?) -> Self {
+        var copy = self
+        if let element { copy.headers.append(element) } else { copy.headers.removeAll() }
+        return copy
     }
-    public func sections(_ elements: [El<State>]) -> Self {
-        var c = self
-        c.virtualSpec = nil
-        c.sectionsList.append(contentsOf: elements)
-        return c
+
+    public func footer(_ element: El<State>?) -> Self {
+        var copy = self
+        if let element { copy.footers.append(element) } else { copy.footers.removeAll() }
+        return copy
     }
-    public func child(_ element: El<State>) -> Self { section(element) }
+
+    /// Supplies a self-contained body such as a tree. The body receives the
+    /// entire area between the header and footer and owns its own scrolling.
+    public func body(_ element: El<State>) -> Self {
+        var copy = self
+        copy.middle = .custom(element)
+        return copy
+    }
+
+    public func section(_ section: SidebarSection<State>) -> Self {
+        // The section establishes a sticky clipping context. Replacing that
+        // structure with plain rows must discard the old clip and its header
+        // together. Individual rows and custom sections keep their own motion.
+        item { section.build($0).transition(.none) }
+    }
+    public func section(_ element: El<State>) -> Self { item(prebuilt: true) { _ in element } }
+    public func sections(_ elements: [El<State>]) -> Self { elements.reduce(self) { $0.section($1) } }
+    public func child(_ element: El<State>) -> Self { item { _ in element } }
+
+    private func item(prebuilt: Bool = false, _ make: @escaping (Kit) -> El<State>) -> Self {
+        var copy = self
+        if case .items(var previous, let wasPrebuilt) = middle {
+            previous.append(make)
+            copy.middle = .items(previous, prebuilt: prebuilt || wasPrebuilt)
+        } else {
+            copy.middle = .items([make], prebuilt: prebuilt)
+        }
+        return copy
+    }
+
     public func scrollable(_ enabled: Bool) -> Self { var c = self; c.scrollable = enabled; return c }
     public func padding(_ value: Float) -> Self { var c = self; c.pad = max(0, value); return c }
     public func inset(_ points: Float) -> Self { padding(points) }
-    public func headerGap(_ points: Float) -> Self {
-        var c = self
-        c.headerGapValue = max(0, points)
-        c.customHeaderLayout = true
-        return c
-    }
+    public func headerGap(_ points: Float) -> Self { var c = self; c.headerGapValue = max(0, points); return c }
     public func headerPadding(top: Float, bottom: Float) -> Self {
         var c = self
         c.headerPadTop = max(0, top)
         c.headerPadBottom = max(0, bottom)
-        c.customHeaderLayout = true
         return c
     }
     public func rowGap(_ points: Float) -> Self { var c = self; c.rowGapValue = max(0, points); return c }
@@ -959,61 +1080,53 @@ public struct Sidebar<State> {
         key: @escaping (State, Int) -> String,
         build: @escaping (State, Int) -> El<State>
     ) -> Self {
-        var c = self
-        c.sectionsList.removeAll()
-        c.virtualSpec = VirtualSpec(count: max(0, count), estimatedRowHeight: estimatedRowHeight, key: key, build: build)
-        return c
+        var copy = self
+        copy.middle = .virtual(VirtualSpec(count: max(0, count), estimatedRowHeight: estimatedRowHeight, key: key, build: build))
+        return copy
     }
 
     public func build(_ k: Kit) -> El<State> {
-        var body: El<State> = col()
-            .key("\(keyId)-body")
-            .role(.list)
-            .label(labelText)
-            .focusGroup()
-            .focusFollows()
-            .wFull()
-            .grow(1)
-            .minH(0)
-        if let virtualSpec {
-            body = body
-                .growth(.default)
-                .virtualRows(
-                    count: virtualSpec.count,
-                    estimatedRowHeight: virtualSpec.estimatedRowHeight ?? rowHeightValue,
-                    key: virtualSpec.key,
-                    build: virtualSpec.build
-                )
-        } else {
-            body = body.gap(rowGapValue)
-            if scrollable {
-                body = body.scroll()
-            }
-            body = body.children(sectionsList)
+        var root: El<State> = col().key(keyId).sizeFull().minH(0).bg(fillColor ?? k.c.layer01)
+        if !headers.isEmpty {
+            root = root.child(col().key("\(keyId)-header").wFull().px(pad)
+                .pt(headerPadTop).pb(headerPadBottom).gap(headerGapValue).children(headers))
         }
-
-        let builtHeader: El<State>? = headerEl.map { hdr in
-            if customHeaderLayout {
-                return col()
-                    .key("\(keyId)-header")
-                    .wFull()
-                    .pt(headerPadTop)
-                    .pb(headerPadBottom)
-                    .gap(headerGapValue)
-                    .child(hdr)
-            }
-            return hdr
+        let rowHeight = rowHeightValue ?? k.textSize(SidebarConstants.rowHeight)
+        let body: El<State>
+        switch middle {
+        case .custom(let custom):
+            body = col().key("\(keyId)-body").wFull().grow(1).minH(0)
+                .child(custom.wFull().grow(1).minH(0))
+        case .items(let make, let prebuilt):
+            // Swift's prebuilt-section overload keeps the original list key
+            // and spacing for accessibility and automation clients.
+            let listKey = prebuilt ? "\(keyId)-body" : "\(keyId)-list"
+            let list = scrollList(listKey).pb(SidebarConstants.inset)
+                .gap(rowGapValue ?? (prebuilt ? 10 : 0)).children(make.map { $0(k) })
+            body = viewport(list, rowHeight: rowHeight)
+        case .virtual(let spec):
+            let list = scrollList("\(keyId)-list").growth(.default)
+                .virtualRows(count: spec.count, estimatedRowHeight: spec.estimatedRowHeight ?? rowHeight,
+                             key: spec.key, build: spec.build)
+            body = viewport(list, rowHeight: rowHeight)
         }
+        root = root.child(body)
+        if !footers.isEmpty {
+            root = root.child(col().key("\(keyId)-footer").wFull().px(pad)
+                .py(SidebarConstants.inset).gap(headerGapValue).children(footers))
+        }
+        return root
+    }
 
-        return col()
-            .key(keyId)
-            .sizeFull()
-            .p(pad)
-            .gap(8)
-            .bg(fillColor ?? k.c.layer01)
-            .child(builtHeader)
-            .child(body)
-            .child(footerEl)
+    private func scrollList(_ key: String) -> El<State> {
+        col().key(key).role(.list).label(labelText).focusGroup().focusFollows().wFull().px(pad)
+    }
+
+    private func viewport(_ list: El<State>, rowHeight: Float) -> El<State> {
+        guard scrollable else { return list.grow(1).minH(0) }
+        let fade = ScrollFade.strength(rowHeight).belowSticky().withEnd(.strength(16))
+        return col().key("\(keyId)-scroll").wFull().grow(1).minH(0).scroll(stickBottom: false)
+            .scrollFade(fade).child(list)
     }
 }
 
@@ -1103,6 +1216,10 @@ public struct SidebarToggle<State> {
     }
 
     public func build(_ k: Kit) -> El<State> {
+        build(k, instant: false)
+    }
+
+    fileprivate func build(_ k: Kit, instant: Bool) -> El<State> {
         let lbl: String = if let openState {
             if inspector {
                 openState ? (hideLabelOverride ?? "Hide inspector") : (showLabelOverride ?? "Show inspector")
@@ -1137,7 +1254,8 @@ public struct SidebarToggle<State> {
                 .bg(k.c.textAccent)
                 .pin(top: -2, right: -2)
                 .opacity(dotAlpha)
-                .animate(Spring(duration: SplitView<State>.dotFade, bounce: 0))
+                .opacityMotion(instant ? Anim<Float>.instant
+                    : .tween(duration: SplitView<State>.dotFade, easing: .easeInOut))
             btn = btn.child(dot)
         }
         return btn
@@ -1353,7 +1471,7 @@ public struct SplitView<State> {
                     ? titlebarInsetValue.leading + sidebarToggleSpec.pastLightsOffset
                     : sidebarToggleSpec.edgeOffset
             )
-            let toggleY = max(8, titlebarInsetValue.top + (Toolbar<State>.height - toggleSide) * 0.5)
+            let toggleY = max(8, titlebarInsetValue.top + (toolbarHeight(k) - toggleSide) * 0.5)
             rootRow = rootRow.child(
                 el()
                     .key("\(keyId)-toggle-open")
@@ -1428,7 +1546,9 @@ public struct SplitView<State> {
     private func buildGrip(key gripKey: String, cfg: PaneConfig, positiveGrows: Bool, kit k: Kit) -> El<State> {
         let update = cfg.update
         let isActive = cfg.state.isResizing
-        let sign: Float = positiveGrows ? 1.0 : -1.0
+        let direction: (Bool) -> Headless.DragDirection = { rtl in
+            .fromReversed(!positiveGrows != rtl)
+        }
         let fine = gripFineStep
         let coarse = gripCoarseStepValue
         let gripLabel = positiveGrows
@@ -1459,7 +1579,7 @@ public struct SplitView<State> {
                 case .move:
                     var changed = false
                     update(&s) { p in
-                        changed = p.dragGrip(at: drag.window, travel: sign * drag.delta.x)
+                        changed = p.dragGrip(at: drag.window, travel: drag.delta.x, direction: direction(drag.direction == .rtl))
                     }
                     if changed {
                         tx.instant()
@@ -1468,11 +1588,7 @@ public struct SplitView<State> {
                     }
                 case .up:
                     update(&s) { p in
-                        if drag.isCancelled {
-                            p.cancelResize()
-                        } else {
-                            p.releaseGrip()
-                        }
+                        p.releaseGrip(cancelled: drag.isCancelled)
                     }
                 }
             }
@@ -1491,34 +1607,29 @@ public struct SplitView<State> {
                 .focusable(true)
                 .focusRing(2.0, offset: -2.0, k.c.borderFocus)
                 .onKey { s, ev, tx in
-                    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-                        return false
-                    }
                     var before: Float = 0
                     var after: Float = 0
                     var handled = true
                     let isRepeat = tx.keyRepeat()
-                    let isRtl = tx.keyDirection() == .rtl
+                    let keyDirection = direction(tx.keyDirection() == .rtl)
                     update(&s) { p in
                         before = p.width
-                        switch ev.key {
-                        case .arrowLeft, .arrowRight:
-                            let amount = ev.mods.shift ? coarse : fine
-                            let dir: Float = (ev.key == .arrowRight) ? 1.0 : -1.0
-                            let visualSign: Float = isRtl ? -sign : sign
-                            p.setWidth(before + dir * visualSign * amount)
-                        case .home where !ev.mods.shift:
-                            p.resetWidth()
-                        case .end where !ev.mods.shift:
-                            p.setWidth(p.maxWidth)
-                        case .enter where !ev.mods.shift:
-                            if !isRepeat { p.resetWidth() }
-                        case .space where !ev.mods.shift:
-                            if !isRepeat { p.resetWidth() }
-                        case .text(let t) where !ev.mods.shift && t == " ":
-                            if !isRepeat { p.resetWidth() }
-                        default:
-                            handled = false
+                        let config = Headless.SplitKeyConfig.horizontal(keyDirection, fine: fine, coarse: coarse,
+                            min: p.minWidth, max: p.maxWidth).home(p.defaultWidth).end(p.maxWidth)
+                        switch stepKey(before, ev, config) {
+                        case .set(let width, _):
+                            p.setWidth(width)
+                        case .unhandled:
+                            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift {
+                                handled = false
+                                return
+                            }
+                            switch ev.key {
+                            case .enter, .space, .text(" "):
+                                if !isRepeat { p.resetWidth() }
+                            default:
+                                handled = false
+                            }
                         }
                         after = p.width
                     }
@@ -1561,7 +1672,7 @@ public struct SplitView<State> {
                 sidebarToggleSpec.hideLabelOverride ?? ""
             )
         }
-        var toggleBtn = toggleSpec.build(k)
+        var toggleBtn = toggleSpec.build(k, instant: reducedMotionValue || paneMotionValue == .instant)
         let isPeeking = cfg.state.isPeeking
         if sidebarPeekValue.isEnabled && cfg.state.isCollapsed {
             if isPeeking {
@@ -1633,7 +1744,7 @@ public struct SplitView<State> {
                 effectiveToolbar = row()
                     .key("\(keyId)-toggle-bar")
                     .wFull()
-                    .h(Toolbar<State>.height)
+                    .h(toolbarHeight(k))
                     .pl(max(12, leadPad))
                     .pr(12)
                     .itemsCenter()
@@ -1643,11 +1754,17 @@ public struct SplitView<State> {
                 floatingToggle = el()
                     .key("\(keyId)-toggle-float")
                     .pin(
-                        top: max(8, titlebarInsetValue.top + (Toolbar<State>.height - toggleSide) * 0.5),
+                        top: max(8, titlebarInsetValue.top + (toolbarHeight(k) - toggleSide) * 0.5),
                         left: max(8, leadPad)
                     )
                     .z(30)
                     .child(toggleBtn)
+            }
+            if reducedMotionValue || paneMotionValue == .instant {
+                // Moving the toggle out of the header creates a new wrapper.
+                // Keep its entrance in lockstep with the collapsed pane.
+                effectiveToolbar = effectiveToolbar?.instantEntrances()
+                floatingToggle = floatingToggle?.instantEntrances()
             }
         }
         if let sharedSpring, let bar = effectiveToolbar {
@@ -1734,6 +1851,7 @@ public struct SplitView<State> {
             .p(sidebarPaddingValue)
             .pt(max(sidebarPaddingValue, titlebarInsetValue.top))
             .opacity(pane.isOpen ? 1.0 : 0.0)
+            .inert(!pane.isOpen)
         if !pane.isPeeking {
             sbContent = sbContent.child(sidebarCfg.builder(state))
         }
@@ -1751,7 +1869,8 @@ public struct SplitView<State> {
             .w(sbW)
             .hFull()
             .clip(true)
-            .inert(!pane.isOpen)
+            // The held splitter keeps capture until the drag ends, even at zero width.
+            .inert(!pane.isOpen && !pane.isResizing)
             .child(sbContent)
         if !pane.isOpen {
             sbPane = sbPane.a11yHidden()
@@ -1784,7 +1903,7 @@ public struct SplitView<State> {
             sbPane = sbPane.child(
                 row()
                     .key("\(keyId)-sidebar-toggle-slot")
-                    .pin(top: max(8, titlebarInsetValue.top + (Toolbar<State>.height - toggleSide) * 0.5), right: max(8, sidebarPaddingValue))
+                    .pin(top: max(8, titlebarInsetValue.top + (toolbarHeight(k) - toggleSide) * 0.5), right: max(8, sidebarPaddingValue))
                     .child(toggleBtn)
             )
         }
@@ -1811,11 +1930,12 @@ public struct SplitView<State> {
     ) {
         let pane = sidebarCfg.state
         let update = sidebarCfg.update
-        let edgeTop = sidebarPeekValue.belowY ?? max(titlebarInsetValue.top, frame + Toolbar<State>.height)
+        let edgeTop = sidebarPeekValue.belowY ?? max(titlebarInsetValue.top, frame + toolbarHeight(k))
         if !pane.isPeeking {
             guard !pane.isResizing else { return }
             let edgeTrigger: El<State> = el()
                 .key("\(keyId)-peek-edge")
+                .transition(.none)
                 .a11yHidden()
                 .pin(top: edgeTop, bottom: 0, left: 0)
                 .w(frame + sidebarPeekValue.edgeWidth)
@@ -1833,6 +1953,7 @@ public struct SplitView<State> {
         }
         let holdZone: El<State> = el()
             .key("\(keyId)-peek-hold")
+            .transition(.none)
             .a11yHidden()
             .pin(top: 0, bottom: 0, left: 0)
             .w(pane.width + sidebarPeekValue.holdMargin)
@@ -1901,6 +2022,11 @@ public struct SplitView<State> {
             peekDrawer = peekDrawer.animateLayout(peekSpring)
         }
 
+        if reducedMotionValue ? reducedFade <= 0 : effectivePeekSpring == .none {
+            // The empty edge and hold zones and the drawer change together.
+            // A springless peek has neither an entrance nor a lingering exit.
+            peekDrawer = peekDrawer.transition(.none).instantEntrances()
+        }
         peekDrawer = peekDrawer
             .child(peekSurface)
             .child(sidebarCfg.builder(state))
@@ -1929,6 +2055,7 @@ public struct SplitView<State> {
             .hFull()
             .p(sidebarPaddingValue)
             .opacity(pane.isOpen ? 1.0 : 0.0)
+            .inert(!pane.isOpen)
             .child(inspectorCfg.builder(state))
         if let insSpring {
             insContent = insContent
@@ -1944,7 +2071,8 @@ public struct SplitView<State> {
             .w(insW)
             .hFull()
             .clip(true)
-            .inert(!pane.isOpen)
+            // The held splitter keeps capture until the drag ends, even at zero width.
+            .inert(!pane.isOpen && !pane.isResizing)
             .child(insContent)
         if !pane.isOpen {
             insPane = insPane.a11yHidden()

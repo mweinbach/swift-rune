@@ -185,17 +185,17 @@ public struct FxRenderPassGraph: Sendable, Equatable {
             if case .fire(let fp) = layer.fx,
                fp.style == .top || fp.style == .heat,
                let sim = fireSim {
-                let (gridIdx, ext) = sim.plan(
+                let placement = sim.place(
                     layer: layer,
                     params: fp,
                     domain: boundsPt,
                     frozen: layer.reducedMotion
                 )
                 inst.t.z = 4.0
-                inst.aux = SIMD4<Float>(boundsPt.x, boundsPt.y, ext.x, ext.y)
-                inst.p3.y = boundsPt.w
+                inst.aux = SIMD4<Float>(placement.origin.x, placement.origin.y, placement.extent.x, placement.extent.y)
+                inst.p3.y = placement.fadeWidth
                 inst.p3.z = boundsPt.h
-                fireSimGrid = gridIdx
+                fireSimGrid = placement.index
             }
 
             var blurPx: Float = 0.0
@@ -390,6 +390,10 @@ private final class BlurPyramid {
 
 public final class FxRenderer: @unchecked Sendable {
     public let device: MTLDevice
+    public let pipelineCache: MetalPipelineCache?
+    /// Successful render and compute pipeline builds, including utility
+    /// passes and hot reloads. Disabling simulation leaves this count intact.
+    public private(set) var compiledPipelineCount = 0
     public private(set) var pixelFormat: MTLPixelFormat
     public var options: FxOptions
     private var explicitSrgb: Bool?
@@ -526,10 +530,15 @@ public final class FxRenderer: @unchecked Sendable {
         RuneFX.blurLoad(&cleared, attachment: attachment)
     }
 
-    public init(device: MTLDevice? = nil, pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb, options: FxOptions = FxOptions()) throws {
-        guard let dev = device ?? MTLCreateSystemDefaultDevice() else {
+    public init(device: MTLDevice? = nil, pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
+                options: FxOptions = FxOptions(), pipelineCache: MetalPipelineCache? = nil) throws {
+        guard let dev = device ?? pipelineCache?.device ?? MTLCreateSystemDefaultDevice() else {
             throw FxRendererError.metalUnavailable
         }
+        if let pipelineCache, pipelineCache.device !== dev {
+            throw FxRendererError.shaderCompileFailed("The effect pipeline cache belongs to another device")
+        }
+        self.pipelineCache = pipelineCache
         self.device = dev
         self.pixelFormat = pixelFormat
         self.options = options
@@ -568,6 +577,13 @@ public final class FxRenderer: @unchecked Sendable {
 
     public var builtPipelines: Int {
         pipelines.count
+    }
+
+    private func build(_ descriptor: MTLRenderPipelineDescriptor) throws -> MTLRenderPipelineState {
+        if let pipelineCache {
+            return try pipelineCache.makeRenderPipelineState(descriptor: descriptor)
+        }
+        return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
     /// Whether the backdrop blur pyramid is currently allocated (`FxRenderer::has_blur_pyramid`).
@@ -616,7 +632,7 @@ public final class FxRenderer: @unchecked Sendable {
                 named: "fx_\(kind.shaderName)",
                 source: RuneFXShaders.source(for: kind),
                 requiredFunction: "fx_vertex",
-                bundle: .module,
+                bundle: RuneFXShaders.resourceBundle,
                 on: device
             )
         } catch {
@@ -630,8 +646,6 @@ public final class FxRenderer: @unchecked Sendable {
     /// Leaves existing working pipelines untouched if compilation fails.
     public func reload(kind: FxEffectKind, source: String) throws {
         let shaderKey = "fx_\(kind.shaderName)"
-        ShaderSourceRegistry.shared.setOverride(named: shaderKey, source: source)
-        ShaderLibraryCache.invalidate(device: device, named: shaderKey)
 
         let newLib = try device.makeLibrary(source: source, options: nil)
         guard let vert = newLib.makeFunction(name: "fx_vertex"),
@@ -662,9 +676,13 @@ public final class FxRenderer: @unchecked Sendable {
                     att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
                 }
             }
-            rebuilt[key] = try device.makeRenderPipelineState(descriptor: desc)
+            rebuilt[key] = try build(desc)
         }
 
+        // Publish only after every active format and blend has succeeded.
+        ShaderSourceRegistry.shared.setOverride(named: shaderKey, source: source)
+        ShaderLibraryCache.invalidate(device: device, named: shaderKey)
+        compiledPipelineCount += rebuilt.count
         libraries[kind] = newLib
         for (k, pso) in rebuilt {
             pipelines[k] = pso
@@ -678,7 +696,8 @@ public final class FxRenderer: @unchecked Sendable {
         if let cached = pipelines[key] { return cached }
 
         let descriptor = try descriptor(for: key)
-        let state = try device.makeRenderPipelineState(descriptor: descriptor)
+        let state = try build(descriptor)
+        compiledPipelineCount += 1
         pipelines[key] = state
         readyFamilies[fmt, default: 0] |= key.bit
         return state
@@ -723,7 +742,8 @@ public final class FxRenderer: @unchecked Sendable {
             }
         }
         let descriptors = try keys.map(descriptor(for:))
-        let states = try FxMetalCompiler.compile(descriptors) { try self.device.makeRenderPipelineState(descriptor: $0) }
+        let states = try FxMetalCompiler.compile(descriptors) { try self.build($0) }
+        compiledPipelineCount += states.count
         for (key, state) in zip(keys, states) {
             pipelines[key] = state
             readyFamilies[format, default: 0] |= key.bit
@@ -742,7 +762,7 @@ public final class FxRenderer: @unchecked Sendable {
                 named: "fx_blur",
                 source: RuneFXShaders.blurShader,
                 requiredFunction: "fx_blur_vertex",
-                bundle: .module,
+                bundle: RuneFXShaders.resourceBundle,
                 on: device
             )
             blurLibrary = lib
@@ -760,7 +780,8 @@ public final class FxRenderer: @unchecked Sendable {
             du.vertexFunction = v
             du.fragmentFunction = fu
             du.colorAttachments[0].pixelFormat = .rgba16Float
-            let states = try FxMetalCompiler.compile([dd, du]) { try self.device.makeRenderPipelineState(descriptor: $0) }
+            let states = try FxMetalCompiler.compile([dd, du]) { try self.build($0) }
+            compiledPipelineCount += states.count
             blurDownPipeline = states[0]
             blurUpPipeline = states[1]
         }
@@ -772,7 +793,7 @@ public final class FxRenderer: @unchecked Sendable {
                 named: "fx_mip",
                 source: RuneFXShaders.mipShader,
                 requiredFunction: "fx_mip_vertex",
-                bundle: .module,
+                bundle: RuneFXShaders.resourceBundle,
                 on: device
             )
             mipLibrary = lib
@@ -784,7 +805,8 @@ public final class FxRenderer: @unchecked Sendable {
             dm.vertexFunction = v
             dm.fragmentFunction = f
             dm.colorAttachments[0].pixelFormat = .rgba16Float
-            mipPipeline = try device.makeRenderPipelineState(descriptor: dm)
+            mipPipeline = try build(dm)
+            compiledPipelineCount += 1
         }
     }
 
@@ -794,21 +816,36 @@ public final class FxRenderer: @unchecked Sendable {
                 named: "fx_firesim",
                 source: RuneFXShaders.fireSimShader,
                 requiredFunction: "fx_firesim_step_kernel",
-                bundle: .module,
+                bundle: RuneFXShaders.resourceBundle,
                 on: device
             )
-            fireSimPipelines = try FireSimPipelines(device: device, library: lib)
+            fireSimPipelines = try FireSimPipelines(device: device, library: lib, pipelineCache: pipelineCache)
+            compiledPipelineCount += FireSimPipelines.count
         }
     }
 
     /// Enable or disable the fluid fire simulation (styles `.top` and `.heat`).
     public func setFireSim(_ on: Bool) {
         if on && fireSim == nil {
+            // Keep the existing nonthrowing toggle. A failed eager build
+            // is retried and reported by the next throwing simulate call.
+            try? compileFireSim()
             fireSim = FireSim(device: device)
-        } else if !on {
+            fireSim?.setSyncWarmup(fireSimSyncWarmup)
+        } else if !on && fireSim != nil {
             fireSim = nil
+            fireSimPipelines = nil
         }
     }
+
+    /// A single-frame capture can opt into synchronous warmup before or after enabling simulation.
+    public private(set) var fireSimSyncWarmup = false
+    public func setFireSimSyncWarmup(_ sync: Bool) {
+        fireSimSyncWarmup = sync
+        fireSim?.setSyncWarmup(sync)
+    }
+
+    public var fireSimWarmingUp: Bool { fireSim?.warmingUp ?? false }
 
     /// Whether `simulate(commandBuffer:)` has pending steps to record this frame.
     public var simulatePending: Bool {
@@ -840,7 +877,8 @@ public final class FxRenderer: @unchecked Sendable {
     public func buildEveryPipeline() throws {
         let all: UInt32 = (1 << (FxEffectKind.allCases.count * 2)) - 1
         for format in formats { try warm(format: format, wanted: all) }
-        try compileUtilityPipelines()
+        try compileMips()
+        try compileBlur()
     }
 
     public func prepare(

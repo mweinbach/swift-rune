@@ -2,8 +2,7 @@ import Foundation
 import Rune
 
 // Shared visual rendering for segmented spinbutton slots and separators in `TimeField`,
-// `DateTimeField`, and `DateField` (`crates/rune-kit/src/controls/time_field/segment_ui.rs`,
-// upstream 0e48b55fc + 0f417b4a3).
+// `DateTimeField`, and `DateField` (`crates/rune-kit-core/src/controls/time_field/segment_ui.rs`).
 
 private final class TimeFieldIdCounter: @unchecked Sendable {
     private let lock = NSLock()
@@ -27,7 +26,7 @@ internal func nextFieldId() -> UInt64 {
 }
 
 /// Builds the segment key for a field prefix and segment suffix.
-internal func segKey(_ prefix: String, _ suffix: String) -> String {
+public func segKey(_ prefix: String, _ suffix: String) -> String {
     "\(prefix)-\(suffix)"
 }
 
@@ -38,16 +37,47 @@ internal struct FormattedSegment: Sendable, Equatable {
     /// `(value, min, max, step)`.
     var range: SegmentRange?
     var a11yValue: String
+
+    /// Apply the same civil date bounds and placeholder policy in both
+    /// date-only and combined fields. Typed digits take precedence over slots.
+    static func date(
+        _ segment: DateSegment, year: Int32?, month: UInt8?, day: UInt8?,
+        maxDay: UInt8, typing: (UInt32, UInt8)?, labels: DateLabels?
+    ) -> Self {
+        let value: UInt32?
+        let low: Double, high: Double, fallback: Double
+        switch segment {
+        case .year:
+            value = year.map(UInt32.init)
+            low = Double(dateValueMinYear)
+            high = Double(dateValueMaxYear)
+            fallback = Double(dateTimeDefaultStepYear)
+        case .month:
+            value = month.map(UInt32.init)
+            (low, high, fallback) = (1, 12, 1)
+        case .day:
+            value = day.map(UInt32.init)
+            (low, high, fallback) = (1, Double(maxDay), 1)
+        }
+        if let current = typing?.0 ?? value {
+            let display = segment == .year ? timeFieldPad4(current) : timeFieldPad2(current)
+            return Self(display: display, placeholder: false,
+                        range: SegmentRange(Double(current), low, high, 1), a11yValue: display)
+        }
+        let empty = labels?.datePlaceholder(segment) ?? (segment == .year ? "----" : "--")
+        return Self(display: empty, placeholder: true, range: SegmentRange(fallback, low, high, 1),
+                    a11yValue: labels?.emptyValue ?? "empty")
+    }
 }
 
 /// `(value, min, max, step)` spinbutton range metadata.
-internal struct SegmentRange: Sendable, Equatable {
-    var value: Double
-    var min: Double
-    var max: Double
-    var step: Double
+public struct SegmentRange: Sendable, Equatable {
+    public var value: Double
+    public var min: Double
+    public var max: Double
+    public var step: Double
 
-    init(_ value: Double, _ min: Double, _ max: Double, _ step: Double) {
+    public init(_ value: Double, _ min: Double, _ max: Double, _ step: Double) {
         self.value = value
         self.min = min
         self.max = max
@@ -55,64 +85,136 @@ internal struct SegmentRange: Sendable, Equatable {
     }
 }
 
-/// Presentation parameters for a single editable segment pill.
-internal struct SegmentProps {
-    var key: String
-    var label: String
-    var display: String
-    var placeholder: Bool
-    var active: Bool
-    var invalid: Bool
-    var readOnly: Bool
-    var disabled: Bool
-    var minWidth: Float
-    var range: SegmentRange?
-    var a11yValue: String
-    var style: TextStyle
-    var ink: Color
-    var hint: Color
-}
+/// Visual slots shared by the three segmented fields.
+struct SegmentSlots<State, Segment: FieldSegment> {
+    var container: El<State>?
+    var segments: El<State>?
+    var leading: El<State>?
+    var trailing: El<State>?
+    var divider: El<State>?
+    var render: ((SegmentState<Segment>) -> El<State>)?
+    var dateSeparator: ((String) -> El<State>)?
+    var timeSeparator: ((TimeSeparator) -> El<State>)?
+    var pickerButton: ((PickerButtonState) -> El<State>)?
 
-/// Builds a focusable `role="spinbutton"` segment styled with `Kit` tokens.
-internal func buildSegment<State>(_ k: Kit, _ props: SegmentProps) -> El<State> {
-    let c = k.c
-    var fg = props.placeholder ? props.hint : props.ink
-    var seg: El<State> = row()
-        .key(props.key)
-        .role(.spinbutton)
-        .label(props.label)
-        .a11yValue(props.a11yValue)
-        .minW(props.minWidth)
-        .px(3.0)
-        .py(1.0)
-        .center()
-        .rounded(k.radius.xs)
-        .invalid(props.invalid)
-        .readOnly(props.readOnly)
-        .disabled(props.disabled)
-
-    if let r = props.range {
-        seg = seg.rangeValue(r.value, min: r.min, max: r.max).rangeStep(r.step)
+    func rowElement() -> El<State> {
+        let result = segments ?? row()
+        return result.keyId == nil ? result.key("segments") : result
     }
 
-    if !props.disabled {
-        seg = seg.focusable(true).noFocusRing().hit()
-        if props.active {
-            if let highlight = k.forced {
-                seg = seg.bg(highlight)
-                fg = c.bgBase
-            } else {
-                seg = seg.bg(k.selection())
+    func dateSep(_ glyph: String) -> El<State> {
+        dateSeparator?(glyph) ?? text(glyph).unselectable().a11yHidden()
+    }
+
+    func timeSep(_ segment: TimeSegment) -> El<State> {
+        let kind: TimeSeparator = segment == .period ? .space : .colon
+        if let timeSeparator { return timeSeparator(kind) }
+        return kind == .space ? el().a11yHidden() : text(":").unselectable().a11yHidden()
+    }
+
+    mutating func style(
+        _ kit: Kit, large: Bool, textStyle: TextStyle?, height: Float?, width: Float?,
+        plain: Bool, state: ControlVisualState, invalid: Bool, picker: Bool, date: Bool,
+        icon: SVGIcon?, segmentWidth: @escaping (Segment) -> Float
+    ) {
+        let disabled = state == .disabled
+        let (style, h, ink, hint) = segmentFieldColorsAndHeight(
+            kit, large: large, style: textStyle, height: height, plain: plain, visualState: state, showInvalid: invalid
+        )
+        let padding = kit.fieldMetrics().paddingX
+        if container == nil {
+            let frame: El<State> = row().h(h).pl(padding).pr(picker ? 4 : padding).gap(6).centerY()
+            container = width.map { frame.w($0) } ?? frame.wFull()
+        }
+        if segments == nil {
+            let strip: El<State> = row().centerY().gap(1)
+            segments = date ? strip.grow().shrink().minW(0) : strip
+        }
+        if let icon, leading == nil { leading = segmentLeadingIcon(kit, icon, size: 14) }
+        if date, divider == nil { divider = segmentSectionDivider(kit) }
+        if dateSeparator == nil {
+            dateSeparator = { segmentSeparator(kit, $0, style, disabled: disabled) }
+        }
+        if timeSeparator == nil {
+            timeSeparator = { kind in
+                kind == .space ? el().w(4).a11yHidden() : segmentSeparator(kit, ":", style, disabled: disabled)
             }
-        } else {
-            seg = seg.hover(c.hover)
+        }
+        if pickerButton == nil {
+            pickerButton = { styledCalendarButton(kit, height: h, disabled: $0.disabled) }
+        }
+        if render == nil {
+            render = { part in
+                var fg = part.placeholder ? hint : ink
+                var frame: El<State> = row().minW(kit.textSize(segmentWidth(part.segment)))
+                    .px(3).py(1).center().rounded(kit.radius.xs)
+                if !part.disabled {
+                    frame = frame.noFocusRing()
+                    if part.active {
+                        if let highlight = kit.forced {
+                            frame = frame.bg(highlight)
+                            fg = kit.c.bgBase
+                        } else { frame = frame.bg(kit.selection()) }
+                    } else { frame = frame.hover(kit.c.hover) }
+                }
+                return frame.child(text(part.display).font(style).color(fg).unselectable().a11yHidden())
+            }
         }
     }
-
-    return seg.child(text(props.display).font(props.style).color(fg).unselectable().a11yHidden())
 }
 
-/// Builds a muted non-interactive separator (`:`, `-`, `/`) between segments.
+/// Applies the same semantics after a default, styled or custom slot has
+/// rendered. The optional binding is read at event time.
+struct SegmentFieldParts<State, Model: SegmentEditor> {
+    typealias Segment = Model.Segment
+    let slots: SegmentSlots<State, Segment>
+    let prefix: String
+    let active: Segment?
+    let invalid: Bool
+    let readOnly: Bool
+    let disabled: Bool
+    let onKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    let wire: SegmentFieldWiring<State, Model>?
+    let labels: DateLabels?
+
+    func segment(_ part: Segment, _ format: FormattedSegment) -> El<State> {
+        let key = segKey(prefix, part.keySuffix)
+        let name = labels.map(part.label(with:)) ?? part.label
+        let info = SegmentState(
+            segment: part, key: key, label: name, display: format.display, placeholder: format.placeholder,
+            active: !disabled && active == part, invalid: invalid, readOnly: readOnly, disabled: disabled,
+            range: format.range, a11yValue: format.a11yValue
+        )
+        let visual = slots.render?(info) ?? row().child(text(format.display).unselectable().a11yHidden())
+        var value = visual.key(key).role(.spinbutton).a11yValue(format.a11yValue)
+            .invalid(invalid).readOnly(readOnly).disabled(disabled)
+        if value.a11yLabel.flatMap(kitNonblank) == nil { value = value.label(name) }
+        if let range = format.range {
+            value = value.rangeValue(range.value, min: range.min, max: range.max).rangeStep(range.step)
+        }
+        if !disabled { value = value.focusable().hit() }
+        if let wire { return wire.bindSegment(value, part) }
+        if !disabled, let onKey { return value.onKey(onKey) }
+        return value
+    }
+
+    func finish(
+        _ field: El<State>, key: String?, label: String?, description: String?,
+        trailing: El<State>?, onFocus: ((inout State, Bool, inout Tx) -> Void)?
+    ) -> El<State> {
+        var frame = (slots.container ?? row()).role(.group).invalid(invalid).disabled(disabled)
+        if let key, frame.keyId == nil { frame = frame.key(key) }
+        if let label = label.flatMap(kitNonblank) { frame = frame.label(label) }
+        if let desc = description.flatMap(kitNonblank) { frame = frame.description(desc) }
+        if let leading = slots.leading { frame = frame.child(leading) }
+        frame = frame.child(field)
+        if let trailing { frame = frame.child(trailing) }
+        if let wire { return wire.bindContainer(frame, onFocusChange: onFocus) }
+        if !disabled, let onFocus { return frame.onFocusWithinChange(onFocus) }
+        return frame
+    }
+}
+
 internal func segmentSeparator<State>(_ k: Kit, _ glyph: String, _ style: TextStyle, disabled: Bool) -> El<State> {
     let color = disabled ? k.c.textFaint : k.c.textMuted
     return text(glyph).font(style).color(color).unselectable().a11yHidden()
@@ -120,12 +222,12 @@ internal func segmentSeparator<State>(_ k: Kit, _ glyph: String, _ style: TextSt
 
 /// Builds a subtle vertical divider between the date and time sections of `DateTimeField`.
 internal func segmentSectionDivider<State>(_ k: Kit) -> El<State> {
-    el().key("divider").w(1.0).h(14.0).mx(4.0).bg(k.c.borderMuted).selfCenter().a11yHidden()
+    el().key("divider").w(1.0).h(k.textSize(14)).mx(4.0).bg(k.c.borderMuted).selfCenter().a11yHidden()
 }
 
 /// Builds a decorative leading icon inside the field box.
 internal func segmentLeadingIcon<State>(_ k: Kit, _ glyph: SVGIcon, size: Float) -> El<State> {
-    el().key("leading").center().child(icon(glyph, size: size).color(k.c.iconMuted)).a11yHidden()
+    el().key("leading").center().child(icon(glyph, size: k.textSize(size)).color(k.c.iconMuted)).a11yHidden()
 }
 
 /// Computes resolved field height and text ink/hint colors matching `TextInput` and `NumberField`.
@@ -142,7 +244,7 @@ internal func segmentFieldColorsAndHeight(
     let disabled = visualState == .disabled
     let red = showInvalid && !disabled && (k.invalidText || plain)
     let ink = red ? c.danger.fg : c.textBase
-    let hint = red ? c.danger.fg : c.textFaint
+    let hint = red ? c.danger.fg : k.fieldPlaceholderColor()
     let resolved = style ?? k.ty.uiCompact
     let m = k.fieldMetrics()
     let base = large ? m.largeHeight : m.height

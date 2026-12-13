@@ -36,28 +36,39 @@ public func currentRuntimeId() -> UInt64? {
 
 /// A requested change to the host window's frame, merged across a commit (`window/frame.rs`).
 public struct WindowFrameRequest: Sendable, Equatable {
+    /// Top-down content origin in logical desktop points, mutually exclusive with centering.
+    public var origin: (Float, Float)?
     public var size: (Float, Float)?
     public var animate: Bool
     public var spring: Spring?
     public var center: Bool
     /// Start an interactive OS/compositor window resize from this edge (`Tx::drag_resize_window`).
     public var resizeDrag: ResizeEdge?
+    /// Automatic fit-to-content changes are silent unless combined with an explicit request.
+    public var automatic: Bool
 
     public init(
+        origin: (Float, Float)? = nil,
         size: (Float, Float)? = nil,
         animate: Bool = false,
         spring: Spring? = nil,
         center: Bool = false,
-        resizeDrag: ResizeEdge? = nil
+        resizeDrag: ResizeEdge? = nil,
+        automatic: Bool = false
     ) {
+        self.origin = origin
         self.size = size
         self.animate = animate
         self.spring = spring
         self.center = center
         self.resizeDrag = resizeDrag
+        self.automatic = automatic
     }
 
     public static func == (lhs: WindowFrameRequest, rhs: WindowFrameRequest) -> Bool {
+        lhs.origin?.0 == rhs.origin?.0 &&
+        lhs.origin?.1 == rhs.origin?.1 &&
+        lhs.automatic == rhs.automatic &&
         lhs.size?.0 == rhs.size?.0 &&
         lhs.size?.1 == rhs.size?.1 &&
         lhs.animate == rhs.animate &&
@@ -66,23 +77,38 @@ public struct WindowFrameRequest: Sendable, Equatable {
         lhs.resizeDrag == rhs.resizeDrag
     }
 
-    /// A later request's size or resize drag replaces an earlier one's; centering sticks.
+    public var hasFrameChange: Bool { origin != nil || size != nil || center }
+    public var notifies: Bool { hasFrameChange && !automatic }
+
+    public func resolveTxSpring(snaps: Bool, reducedMotion: Bool, motion: Spring?) -> Spring? {
+        guard animate, !snaps, !reducedMotion else { return nil }
+        return WindowFrame.sanitizeSpring(motion ?? MotionTokens.DEFAULT)
+    }
+
+    public func resolveHandleSpring(reducedMotion: Bool) -> Spring? {
+        guard animate, !reducedMotion else { return nil }
+        return WindowFrame.sanitizeSpring(spring ?? MotionTokens.DEFAULT)
+    }
+
+    /// Size and position can be set in separate calls. Only a later explicit
+    /// position or centering request can replace an earlier position.
     public func merged(with later: WindowFrameRequest) -> WindowFrameRequest {
-        if let laterSize = later.size {
-            return WindowFrameRequest(
-                size: laterSize,
-                animate: later.animate,
-                spring: later.spring,
-                center: center || later.center,
-                resizeDrag: later.resizeDrag ?? resizeDrag
-            )
+        let motion = later.size != nil || later.origin != nil ? later : self
+        let silent: Bool
+        switch (hasFrameChange, later.hasFrameChange) {
+        case (true, true): silent = automatic && later.automatic
+        case (true, false): silent = automatic
+        case (false, true): silent = later.automatic
+        case (false, false): silent = false
         }
         return WindowFrameRequest(
-            size: size,
-            animate: animate,
-            spring: spring,
-            center: center || later.center,
-            resizeDrag: later.resizeDrag ?? resizeDrag
+            origin: later.center ? nil : later.origin ?? origin,
+            size: later.size ?? size,
+            animate: motion.animate,
+            spring: motion.spring,
+            center: later.center || (later.origin == nil && center),
+            resizeDrag: later.resizeDrag ?? resizeDrag,
+            automatic: silent
         )
     }
 }
@@ -90,11 +116,60 @@ public struct WindowFrameRequest: Sendable, Equatable {
 /// Pure `[x, y, w, h]` rectangle alias matching `window/frame.rs`.
 public typealias WindowFrameRect = (Float, Float, Float, Float)
 
+/// Native hosts with heterogeneous state types share one frame driver.
+protocol WindowFrameRuntime: AnyObject {
+    var wantsFrameLandings: Bool { get }
+    func queueLanding(_ landed: FrameLanded)
+    func takeResizeAnchor() -> ResizeAnchor?
+    func setFitResizeAnchor(_ anchor: ResizeAnchor)
+    func cancelFirstFitCentering()
+    func takeWindowSizeLimits() -> (min: (Float, Float)?, max: (Float, Float)?)?
+    func takeWindowAspectRatio() -> (Float, Float)??
+}
+
+extension Runtime: WindowFrameRuntime {
+    func cancelFirstFitCentering() {
+        fitWindowState.centering.setCenterOnFirstFit(false)
+    }
+
+    var wantsFrameLandings: Bool { onFrameLanded != nil }
+    func queueLanding(_ landed: FrameLanded) {
+        if pushFrameLanded(landed) { waker.wake() }
+    }
+}
+
 extension Runtime {
+    /// Enqueue instead of entering application code during a native resize.
+    /// The host steps the window before layout, so callbacks can update the
+    /// very commit that shows the landed rectangle.
+    @discardableResult
+    func pushFrameLanded(_ landed: FrameLanded) -> Bool {
+        guard onFrameLanded != nil else { return false }
+        pendingFrameLandings.append(landed)
+        return true
+    }
+
+    func deliverFrameLandings(at now: Double) {
+        guard !pendingFrameLandings.isEmpty else { return }
+        let pending = pendingFrameLandings
+        pendingFrameLandings.removeAll(keepingCapacity: true)
+        guard let onFrameLanded else { return }
+        for landed in pending {
+            update(at: now) { state, tx in onFrameLanded(&state, landed, &tx) }
+        }
+    }
+
+    func noteHeadlessFrameLanded() {
+        guard onFrameLanded != nil else { return }
+        let size = cxSettings.zoomState.window
+        pushFrameLanded(FrameLanded(frame: [windowOrigin.x, windowOrigin.y, size.x, size.y], superseded: false))
+    }
+
     /// A WindowHandle frame event joins any transaction waiting for the next host frame.
     func queueWindowHandleFrame(_ request: WindowFrameRequest) {
+        if request.hasFrameChange { cancelFirstFitCentering() }
         var resolved = request
-        resolved.spring = request.animate && !reducedMotion ? MotionTokens.DEFAULT : nil
+        resolved.spring = request.resolveHandleSpring(reducedMotion: reducedMotion)
         pendingWindowFrame = pendingWindowFrame?.merged(with: resolved) ?? resolved
     }
 }
@@ -107,6 +182,21 @@ public struct WindowFrameAnim: Sendable, Equatable {
     public var velocity: [Float]
     public var to: [Float]
     public var end: Double
+    public var notify = false
+    public var explicitOrigin = false
+
+    public func withMeta(notify: Bool, explicitOrigin: Bool) -> Self {
+        var result = self
+        result.notify = notify
+        result.explicitOrigin = explicitOrigin
+        return result
+    }
+
+    public func snapRect(_ rect: [Float], scale: Float, anchor: ResizeAnchor) -> [Float] {
+        explicitOrigin
+            ? WindowFrame.snapEdges(rect, scale: scale)
+            : WindowFrame.snapAnchored(rect, scale: scale, anchor: anchor)
+    }
 
     /// Half a device pixel at 2x (`window/frame.rs:61`).
     public static let settleEpsilon: Float = 0.25
@@ -200,6 +290,116 @@ public struct WindowAspectConstraint: Sendable, Equatable {
 
 /// Pure window frame placement, clamping, pixel snapping, and rescale helpers (`window/state/frame.rs`).
 public enum WindowFrame {
+    static func sanitizeScale(_ scale: Double) -> Double { scale > 0 && scale.isFinite ? scale : 1 }
+
+    /// Round only after applying the destination DPI. In particular, a
+    /// negative desktop origin must not be clamped to the primary display.
+    static func physicalOuterFrame(position: (Double, Double), size: (Float, Float), scale: Double)
+        -> (x: Int32, y: Int32, width: Int32, height: Int32) {
+        let scale = sanitizeScale(scale)
+        func pixels(_ value: Double) -> Int32 {
+            Int32(max(Double(Int32.min), min(Double(Int32.max), (value * scale).rounded())))
+        }
+        return (pixels(position.0), pixels(position.1),
+                max(1, pixels(Double(size.0))), max(1, pixels(Double(size.1))))
+    }
+
+    static func physicalOuterSizeToLogical(_ size: (UInt32, UInt32), scale: Double) -> (Float, Float) {
+        let factor = sanitizeScale(scale)
+        return (Float(Double(size.0) / factor), Float(Double(size.1) / factor))
+    }
+
+    static func topDownToAppKitRect(primaryHeight: Double, position: (Double, Double), size: (Float, Float)) -> [Double] {
+        [position.0, primaryHeight - position.1 - Double(size.1), Double(size.0), Double(size.1)]
+    }
+
+    static func outerToInnerLogicalSize(
+        requestedOuter: (Float, Float), currentOuter: (UInt32, UInt32), currentInner: (UInt32, UInt32),
+        scale: Double, min minimum: (Float, Float), max maximum: (Float, Float)?
+    ) -> (Float, Float) {
+        let scale = sanitizeScale(scale)
+        let borderWidth = max(0, Double(currentOuter.0) - Double(currentInner.0)) / scale
+        let borderHeight = max(0, Double(currentOuter.1) - Double(currentInner.1)) / scale
+        let width = Float(max(1, Double(requestedOuter.0) - borderWidth))
+        let height = Float(max(1, Double(requestedOuter.1) - borderHeight))
+        return clampSize((width, height), min: minimum, max: maximum)
+    }
+
+    enum MacZoomAction { case performZoom, zoom, ignore }
+
+    static func macOSZoomAction(
+        isPanel: Bool, titled: Bool, resizable: Bool, fullScreen: Bool,
+        zoomButtonVisible: Bool, zoomButtonEnabled: Bool
+    ) -> MacZoomAction {
+        guard !isPanel, titled, resizable, !fullScreen, zoomButtonEnabled else { return .ignore }
+        return zoomButtonVisible ? .performZoom : .zoom
+    }
+
+    public static func sanitizeFrame(_ frame: [Float]) -> [Float]? {
+        guard frame.count == 4, frame.allSatisfy(\.isFinite), frame[2] > 0, frame[3] > 0 else { return nil }
+        return frame
+    }
+
+    public static func sanitizeSpring(_ spring: Spring) -> Spring? {
+        guard spring != Spring.none, spring.duration.isFinite, spring.duration > 0, spring.duration < 1e4,
+              spring.bounce.isFinite, spring.bounce > -1, spring.bounce < 1 else { return nil }
+        return spring
+    }
+
+    /// Explicit moves choose the display with most overlap. Off-screen
+    /// targets use the display closest to the proposed center instead.
+    public static func pickVisibleArea(
+        rect: [Float], screens: [(bounds: [Float], visible: [Float])]
+    ) -> [Float]? {
+        guard rect.count == 4 else { return nil }
+        let x0 = rect[0], y0 = rect[1]
+        let x1 = x0 + max(rect[2], 0), y1 = y0 + max(rect[3], 0)
+        let cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5
+        var best: [Float]?
+        var bestArea = 0.0, closest = Double.infinity
+        for (bounds, visible) in screens where bounds.count == 4 && visible.count == 4 {
+            let left = bounds[0], top = bounds[1]
+            let right = left + max(bounds[2], 0), bottom = top + max(bounds[3], 0)
+            let width = max(0, min(x1, right) - max(x0, left))
+            let height = max(0, min(y1, bottom) - max(y0, top))
+            let area = Double(width) * Double(height)
+            if area > bestArea {
+                best = visible
+                bestArea = area
+            } else if bestArea == 0 {
+                let dx = Double(cx - min(right, max(left, cx)))
+                let dy = Double(cy - min(bottom, max(top, cy)))
+                let distance = dx * dx + dy * dy
+                if distance < closest {
+                    best = visible
+                    closest = distance
+                }
+            }
+        }
+        return best
+    }
+
+    public static func outerRectFromInsets(content: [Float], insets: [Float]) -> [Float] {
+        guard content.count == 4, insets.count == 4 else { return content }
+        return [content[0] - insets[0], content[1] - insets[1],
+                max(0, content[2] + insets[0] + insets[2]), max(0, content[3] + insets[1] + insets[3])]
+    }
+
+    public static func contentRectFromInsets(outer: [Float], insets: [Float]) -> [Float] {
+        guard outer.count == 4, insets.count == 4 else { return outer }
+        return [outer[0] + insets[0], outer[1] + insets[1],
+                max(0, outer[2] - insets[0] - insets[2]), max(0, outer[3] - insets[1] - insets[3])]
+    }
+
+    /// Round all four edges independently to the physical pixel grid.
+    public static func snapEdges(_ rect: [Float], scale: Float) -> [Float] {
+        guard rect.count == 4 else { return rect }
+        let k: Float = scale.isFinite && scale > 0 ? scale : 1
+        func snap(_ x: Float) -> Float { (x * k).rounded() / k }
+        let x = snap(rect[0]), y = snap(rect[1])
+        return [x, y, max(1 / k, snap(rect[0] + rect[2]) - x), max(1 / k, snap(rect[1] + rect[3]) - y)]
+    }
+
     /// Clamps a requested outer size to the screen's usable area without shrinking below `minOuter`
     /// (`#2838`, `clamp_outer_to_visible`).
     ///
@@ -244,6 +444,7 @@ public enum WindowFrame {
     /// Computes the destination top-down outer frame `[x, y, w, h]` preserving `anchor` and clamping to `visible`.
     public static func target(
         current: [Float],
+        origin: (Float, Float)? = nil,
         outer: (Float, Float)?,
         minOuter: (Float, Float) = (0, 0),
         center: Bool,
@@ -263,6 +464,8 @@ public enum WindowFrame {
         if center {
             x = vx + ((vw - w) / 2.0).rounded(.down)
             y = vy + ((vh - h) / 4.0).rounded(.down)
+        } else if let origin {
+            (x, y) = origin
         } else {
             if anchor.pinsRight {
                 x = current[0] + current[2] - w
@@ -279,16 +482,17 @@ public enum WindowFrame {
                 y = current[1]
             }
         }
-        let left = center ? vx : min(current[0], vx)
-        let top = center ? vy : min(current[1], vy)
-        let right = center ? (vx + vw) : max(current[0] + current[2], vx + vw)
-        let bottom = center ? (vy + vh) : max(current[1] + current[3], vy + vh)
-        if !center && anchor.pinsRight {
+        let positioned = center || origin != nil
+        let left = positioned ? vx : min(current[0], vx)
+        let top = positioned ? vy : min(current[1], vy)
+        let right = positioned ? (vx + vw) : max(current[0] + current[2], vx + vw)
+        let bottom = positioned ? (vy + vh) : max(current[1] + current[3], vy + vh)
+        if !positioned && anchor.pinsRight {
             x = min(max(x, left), right - w)
         } else {
             x = max(min(x, right - w), left)
         }
-        if !center && anchor.pinsBottom {
+        if !positioned && anchor.pinsBottom {
             y = min(max(y, top), bottom - h)
         } else {
             y = max(min(y, bottom - h), top)
@@ -414,8 +618,14 @@ internal enum FitHoldPhase: Sendable, Equatable {
 }
 
 internal struct FitWindowState: Sendable, Equatable {
+    /// The host applies resize requests after layout. Retain both anchors
+    /// so a height change in the same transaction aligns to the new edge.
+    var anchor: ResizeAnchor = .topLeft
+    var committedAnchor: ResizeAnchor = .topLeft
+
     var asked: Float? = nil
     var hold: FitHoldPhase = .none
+    var centering = FirstFitCenteringState()
 
     mutating func ask(height: Float, current: Float) -> Bool {
         if (asked ?? current) == height { return false }
@@ -444,6 +654,17 @@ internal struct FitWindowState: Sendable, Equatable {
 // MARK: - Tx Window Frame Extensions (`el/tx.rs:458-473`)
 
 extension Tx {
+    /// Sets a content frame [x, y, width, height] in logical desktop points.
+    /// Negative coordinates are valid on secondary displays.
+    public mutating func setWindowFrame(_ frame: [Float]) {
+        guard let frame = WindowFrame.sanitizeFrame(frame) else { return }
+        mergeWindowFrame(WindowFrameRequest(origin: (frame[0], frame[1]), size: (frame[2], frame[3]), animate: true))
+    }
+
+    public mutating func setWindowFrame(_ frame: WindowFrameRect) {
+        setWindowFrame([frame.0, frame.1, frame.2, frame.3])
+    }
+
     /// Resizes this window's content to `(width, height)` points, animating on the change's spring (`Tx::resize_window`).
     public mutating func resizeWindow(_ size: (Float, Float)) {
         mergeWindowFrame(WindowFrameRequest(size: size, animate: true))
@@ -512,8 +733,19 @@ public final class AppMenuBridge: @unchecked Sendable {
     private init() {}
 
     public static var defaultNativeSupported: Bool {
-        #if os(macOS) || os(Windows) || os(Linux)
+        #if os(macOS) || os(Windows) || os(Linux) || os(iOS)
         return true
+        #else
+        return false
+        #endif
+    }
+
+    /// On macOS AppKit supplies a menu bar even when no custom items
+    /// are installed. Other platforms require a separate native attachment.
+    static func hasApplicationMenubar<State>(_ shared: AppShared<State>?) -> Bool {
+        #if os(macOS)
+        guard let menu = shared?.menuState else { return false }
+        return menu.lock.withLock { menu.isRunning && !menu.isHeadless && menu.nativeSupported }
         #else
         return false
         #endif
@@ -612,8 +844,8 @@ public final class AppMenuBridge: @unchecked Sendable {
         let (id, revision) = try menu.lock.withLock {
             guard menu.nativeSupported || menu.isHeadless else { throw MenuError.unsupported }
             guard menu.isRunning else { throw MenuError.notRunning }
-            let index = try NativeMenuValidator.lookupIndex(selector: selector, in: menu.items)
-            return (menu.items[index].id, menu.revision)
+            let item = try NativeMenuValidator.lookupItem(selector: selector, in: menu.items)
+            return (item.id, menu.revision)
         }
         enqueue(id: id, revision: revision, for: appShared)
     }

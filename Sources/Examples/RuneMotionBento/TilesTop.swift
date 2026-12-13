@@ -218,9 +218,10 @@ public func bentoLights(_ s: MotionBentoState, _ k: Kit) -> El<MotionBentoState>
             )
             .child(spacer())
             .child(
-                k.switchControl(key: "light\(i)", isOn: lit, label: name) { state, _ in
-                    state.act(.light(UInt8(i)))
-                }
+                Switch<MotionBentoState>(checked: lit)
+                    .label(name).hideLabel()
+                    .onToggle { state in state.act(.light(UInt8(i))) }
+                    .build(k, key: "light\(i)")
             )
         rows = rows.child(lightRow)
     }

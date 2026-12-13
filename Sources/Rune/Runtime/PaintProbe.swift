@@ -1,5 +1,43 @@
 import RuneMotion
 
+/// A recording samples a node before any child is emitted. This keeps a
+/// parent's ink independent of descendants and excludes filtering aprons.
+struct MotionGatePixelProbe {
+    var exact: SIMD4<Float>
+    var box: SIMD4<Float>
+    var glyph: MotionGateGlyphProbe?
+
+    init(exact: SIMD4<Float>, box: SIMD4<Float>, instances: [RenderInstance],
+         glyphs: ArraySlice<(index: Int, normUV: SIMD4<Float>, texW: Float, texH: Float, page: UInt16, forceScaled: Bool)>,
+         icon: Bool, masks: [SIMD3<Float>: Float], crops: [Int: SIMD2<Float>] = [:]) {
+        self.exact = exact
+        self.box = box
+        var bounds = SIMD4<Float>(.infinity, .infinity, -.infinity, -.infinity)
+        var origins: [SIMD2<Float>] = []
+        for fix in glyphs where instances.indices.contains(fix.index) {
+            let q = instances[fix.index]
+            guard q.params.y == KIND_GLYPH else { continue }
+            let phase = masks[SIMD3(fix.normUV.x, fix.normUV.y, Float(fix.page))]
+            if icon && phase == 0 { continue }
+            // Desktop glyph quads have whole-pixel origins. Their masks
+            // carry the rest of the vertical displacement. Use the same
+            // ink origin as the motion grid when a phase wraps at 1 px.
+            var r = q.rect
+            r.y += phase ?? 0
+            if let crop = crops[fix.index] {
+                r.y += crop.x
+                r.w += crop.y - crop.x
+            }
+            bounds.x = min(bounds.x, r.x)
+            bounds.y = min(bounds.y, r.y)
+            bounds.z = max(bounds.z, r.x + r.z)
+            bounds.w = max(bounds.w, r.y + r.w)
+            origins.append(SIMD2(r.x, r.y))
+        }
+        if !origins.isEmpty { glyph = MotionGateGlyphProbe(bounds: bounds, origins: origins) }
+    }
+}
+
 extension Runtime {
     /// The presented paint of each mounted or departing element, in draw order.
     public func paints() -> [MotionGateRecording.PaintKey: MotionGatePaint] {
@@ -15,7 +53,7 @@ extension Runtime {
         for node in flatNodes {
             let parent = node.parentIndex.flatMap { ancestry.indices.contains($0) ? ancestry[$0] : nil }
             let el = node.el
-            let isGroup = el.isHoverGroup || el.hoverBg != nil || el.hoverGroupShare != nil
+            let isGroup = el.opensHoverScope
             let group = isGroup
                 ? liveStore.get(Self.hoverTrackId(node.nodeId), Self.hoverProp) ?? (groupHovered(node) ? 1 : 0)
                 : parent?.group ?? 0
@@ -47,42 +85,40 @@ extension Runtime {
                 return value == fallback.motionColor ? fallback : Color(value)
             }
 
+            let state = interactionPaint(node, group: parent?.group, hover: e.hover,
+                                         pressed: e.press > 0, focused: e.focused,
+                                         flatFocusWithin: el.focusWithinFlat && isFocusWithin(node.path))
+            let replacement = state.fill(e.baseFill, el)
             var paint = MotionGatePaint()
-            paint.colors[MotionGatePaint.cFill] = e.fill.scaleAlpha(alpha)
+            paint.colors[MotionGatePaint.cFill] = (e.effectiveFill ?? .transparent).scaleAlpha(alpha)
             let border = el.runtimeExtras[RenderExtrasKey.borderGradient] as? RenderBorderGradientSpec
             let width = border?.width ?? el.borderWidth
             if width > 0 {
-                paint.colors[MotionGatePaint.cBorder] = (live(.borderColor) ?? color(Props.BORDER, border?.top ?? el.borderColor)).scaleAlpha(alpha)
+                let rest = live(.borderColor) ?? color(Props.BORDER, border?.top ?? el.borderColor)
+                paint.colors[MotionGatePaint.cBorder] = state.border(rest, el).color.scaleAlpha(alpha)
             }
-            paint.pointer = SIMD2(e.hover, e.press)
+            paint.pointer = SIMD2(max(state.hover, state.group), state.press)
             let paintsInk = el.plainText != nil || el.richSpans != nil || el.advanceInRun != nil
                 || el.handlers.editLens != nil || el.iconPayload != nil
             if paintsInk {
                 let fallback = e.textColor ?? cxSettings.viewDefaults.textForeground
-                var ink = live(.textColor) ?? color(Props.TEXT_COLOR, fallback)
-                if let groupInk = el.groupColor, let group = parent?.group, group > 0 {
-                    ink = ink.mix(with: groupInk, t: group)
-                    paint.pointer.x = max(paint.pointer.x, group)
-                }
-                paint.colors[MotionGatePaint.cText] = ink.scaleAlpha(alpha)
+                let ink = live(.textColor) ?? color(Props.TEXT_COLOR, el.textColor ?? fallback)
+                paint.colors[MotionGatePaint.cText] = state.text(ink, el).scaleAlpha(alpha)
             }
-            paint.sizes[MotionGatePaint.sRadius] = e.radius
+            paint.sizes[MotionGatePaint.sRadius] = (state.radius(el) ?? e.radius) * e.scale
             paint.sizes[MotionGatePaint.sBorder] = width
             paint.sizes[MotionGatePaint.sBlur] = e.blur
-            paint.sizes[MotionGatePaint.sBackdrop] = el.backdropBlur
-            if let (index, sh) = loopPosedShadows(id, resolvedShadows(for: id, authored: el.shadows)).enumerated().first(where: { !$0.element.inset }) {
-                let tracked = index < shadowColorProps.count ? color(shadowColorProps[index], sh.color) : sh.color
-                paint.colors[MotionGatePaint.cShadow] = ((index == 0 ? live(.shadowColor) : nil) ?? tracked).scaleAlpha(alpha * shadowLoopAlpha(id, index))
+            paint.sizes[MotionGatePaint.sBackdrop] = e.backdropBlur
+            if let (index, sh) = presentedLoopShadows(for: id, authored: el.shadows).enumerated().first(where: { !$0.element.inset }) {
+                let override = index == 0 && !el.shadows.isEmpty ? live(.shadowColor) : nil
+                let presented = override.map { $0.scaleAlpha(shadowLoopAlpha(id, index)) } ?? sh.color
+                paint.colors[MotionGatePaint.cShadow] = presented.scaleAlpha(alpha)
                 paint.sizes[MotionGatePaint.sShadow] = sh.blur + abs(sh.spread) + max(abs(sh.x), abs(sh.y))
             }
             let stops: (Color, Color)?
-            if let g = el.runtimeExtras[RenderExtrasKey.radialGradient] as? RenderRadialGradientSpec,
-               let first = g.stops.first, let last = g.stops.last {
-                let end = g.stops.count - 1
+            if let overlay = el.gradientOverlayStops, let first = overlay.first, let last = overlay.last {
+                let end = overlay.count - 1
                 stops = (color(radialStopProps[0], first.color), end < radialStopProps.count ? color(radialStopProps[end], last.color) : last.color)
-            } else if let g = el.runtimeExtras[RenderExtrasKey.linearGradient] as? RenderLinearGradientSpec,
-                      let first = g.stops.first, let last = g.stops.last {
-                stops = (first.color, last.color)
             } else {
                 switch el.gradient {
                 case let .linear(top, bottom, _), let .radial(top, bottom): stops = (top, bottom)
@@ -90,11 +126,12 @@ extension Runtime {
                 }
             }
             if let (top, bottom) = stops {
-                paint.colors[MotionGatePaint.cGradient] = (live(.gradientTop) ?? top).scaleAlpha(alpha)
-                paint.gradientEnd = (live(.gradientBottom) ?? bottom).scaleAlpha(alpha)
+                let opacity = alpha * replacement.gradientKeep
+                paint.colors[MotionGatePaint.cGradient] = (live(.gradientTop) ?? top).scaleAlpha(opacity)
+                paint.gradientEnd = (live(.gradientBottom) ?? bottom).scaleAlpha(opacity)
             }
             if let outline = el.elOutline, outline.width > 0 {
-                paint.colors[MotionGatePaint.cOutline] = outline.color
+                paint.colors[MotionGatePaint.cOutline] = outline.color.scaleAlpha(alpha)
             } else if el.focusRingWidth > 0 {
                 paint.colors[MotionGatePaint.cOutline] = el.focusRingColor ?? .transparent
             }
@@ -113,6 +150,11 @@ extension Runtime {
                 motion: el.runtimeExtras[MotionGateExtraKey.ownMotionNone] as? Bool ?? false,
                 blur: el.blurMotionOverride.map { $0.animation.curve == .instant }
             )
+            if let probe = motionPixelProbes[id] {
+                paint.exactPx = probe.exact
+                paint.boxPx = probe.box
+                paint.glyphPx = probe.glyph
+            }
             paints[key] = paint
         }
         return paints

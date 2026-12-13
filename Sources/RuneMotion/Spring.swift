@@ -184,6 +184,7 @@ public struct Spring: Sendable, Hashable, Codable {
         let total = max(settlingDuration(epsilon: 0.002), 1.0 / 60.0)
         let n = min(max(Int(ceilf(total * 60.0)), 2), 240)
         var s = "linear(0"
+        s.reserveCapacity(11 + (n - 1) * 7)
         for i in 1..<n {
             let t = total * Float(i) / Float(n)
             let (x, _) = sample(from: 0.0, velocity: 0.0, target: 1.0, at: t)

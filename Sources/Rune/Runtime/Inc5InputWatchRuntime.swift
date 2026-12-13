@@ -30,7 +30,9 @@ extension Runtime {
     // MARK: - Clipboard & Paste Delivery (`Runtime::use_clipboard`, `Tx::request_paste`, `El::on_paste`)
 
     /// Attaches an explicit `Clipboard` (typically `Clipboard(kind: .memory)` for tests) to this runtime.
+    /// Subsequent paste requests use this board unless the host overrides routing again.
     public func useClipboard(_ clipboard: Clipboard) {
+        clipboardRouting.hostAnswersPastes = false
         boundClipboard = clipboard
     }
 
@@ -54,38 +56,50 @@ extension Runtime {
 
     @discardableResult
     internal func keyUp(_ ev: KeyEvent, fromPhysicalRelease: Bool, at now: Double = 0, why: UInt16 = CommitWhy.input) -> Bool {
+        if case .media = ev.key, !mediaKeysEnabled { return false }
+        if !fromPhysicalRelease, checksPasteOrdering, deferForPaste(.release, at: now, { rt, time in
+            _ = rt.keyUp(ev, fromPhysicalRelease: false, at: time, why: why)
+        }) { return true }
         let inputMark = beginInputDispatch(at: now, routed: true)
         defer { endInputDispatch(inputMark, queuedAction: true) }
-        if !fromPhysicalRelease && inputMachines.keyReleases.eat(composing: isAnyImeComposing) {
+        let physKey = fromPhysicalRelease ? inputMachines.activePhysicalKey : nil
+        let composing = isAnyImeComposing
+        if inputMachines.keyReleases.eat(composing: composing, physical: physKey, logical: ev.key) {
             return false
         }
-        let routedPressFocus = inputMachines.keyReleases.route()
-        let pressedFocus = routedPressFocus ?? pressedKeyFocusPath
-        if inputMachines.keyReleases.held == nil {
-            pressedKeyFocusPath = nil
+        let origin = inputMachines.keyReleases.routeOrigin(physical: physKey, logical: ev.key)
+        let pressedIdx = keyReleaseOriginIndex(origin?.focus, press: origin?.modals)
+        let focusedIdx = focusedPath.flatMap(currentNodeIndex)
+        let secure = hasSecureFocus || [pressedIdx, focusedIdx].compactMap { $0 }.contains { i in
+            flatNodes[i].el.isSecure || flatNodes[i].el.handlers.activeEditLens(in: state)?.get(state).isSecure == true
         }
-
+        if let capture = onKeyUpCapture, !playgroundIsTyping() {
+            var tx = makeKeyTx(at: now, physicalKey: physKey)
+            tx.mods = ev.mods
+            let taken = withAppKeyState { capture(&$0, ev, &tx) }
+            let consumed = Tx.took(taken, &tx)
+            applyTx(tx, at: now, markDirtyIfNotLiveOnly: consumed && !tx.liveOnlyRequested,
+                    liveOnlyLabel: "onKeyUpCapture", why: why)
+            if consumed {
+                recordEvent(secure ? "key-up [redacted]" : "key-up \(ev.key)")
+                return true
+            }
+        }
         let activeModalIdx = activeModalPath.flatMap { nodeByPath[$0] }
-        let allowedNode: (Int) -> Bool = { i in
-            let n = self.flatNodes[i]
-            if n.effectiveInert { return false }
-            if activeModalIdx != nil && !self.modalMemberPaths.contains(n.path) { return false }
-            return true
-        }
-        let pressedIdx = pressedFocus.flatMap { nodeByPath[$0] }.flatMap { allowedNode($0) ? $0 : nil }
-        let focusedIdx = focusedPath.flatMap { nodeByPath[$0] }.flatMap { allowedNode($0) ? $0 : nil }
+        let allowedNode: (Int) -> Bool = { self.keyReleaseAllowed($0) }
         // `El.keyLayerUp` (`1e4bd1e79`): heard first with focus outside the active layer; at the
         // layer boundary, after handlers inside it, with focus inside.
         let activeLayer = activeKeyLayer()
         let layerScope = activeLayer.flatMap { focusInsideLayer($0) ? $0 : nil }
-        if let l = activeLayer, layerScope == nil, takeKeyLayerUp(l, ev, secure: hasSecureFocus, at: now, why: why) { return true }
+        if let l = activeLayer, layerScope == nil, takeKeyLayerUp(l, ev, secure: secure, at: now, why: why) { return true }
         let inLayer: (Int) -> Bool = { i in layerScope.map { self.nodeInsideLayer(i, $0) } ?? true }
 
         var chain: [Int] = []
-        for start in [pressedIdx, focusedIdx].compactMap({ $0 }) {
+        for (start, press) in [(pressedIdx, origin?.modals), (focusedIdx, nil)] {
             var walkIdx: Int? = start
             while let cur = walkIdx, cur < flatNodes.count {
-                if !allowedNode(cur) || !inLayer(cur) { break }
+                let allowed = press.map { keyReleaseAllowedAtPress(cur, $0) } ?? allowedNode(cur)
+                if !allowed || !inLayer(cur) { break }
                 if !chain.contains(cur) { chain.append(cur) }
                 if flatNodes[cur].el.isModal { break }
                 walkIdx = flatNodes[cur].parentIndex
@@ -93,7 +107,7 @@ extension Runtime {
         }
         let atRest = chain.isEmpty || (activeModalIdx != nil && focusedIdx == activeModalIdx && (pressedIdx == nil || pressedIdx == focusedIdx))
         if atRest {
-            for i in flatNodes.indices.reversed() where !chain.contains(i) && allowedNode(i) && inLayer(i) && flatNodes[i].el.handlers.onKeyUp != nil {
+            for i in inputCandidates(\.keyUps).reversed() where !chain.contains(i) && allowedNode(i) && inLayer(i) && flatNodes[i].el.handlers.onKeyUp != nil {
                 chain.append(i)
             }
         } else if let pIdx = pressedIdx, let fIdx = focusedIdx, pIdx != fIdx {
@@ -109,23 +123,29 @@ extension Runtime {
             chain.sort { (sharedRank[$0] ?? 0) < (sharedRank[$1] ?? 0) }
         }
 
-        let physKey = inputMachines.activePhysicalKey
+        if let origin, origin.focus == nil && hasReleaseModal {
+            // A key pressed while unfocused may have opened a modal. Preserve release
+            // delivery to the formerly reachable controls behind that new layer.
+            for i in inputCandidates(\.keyUps).reversed() where !chain.contains(i) && !allowedNode(i)
+                && keyReleaseAllowedAtPress(i, origin.modals) && inLayer(i) && flatNodes[i].el.handlers.onKeyUp != nil {
+                chain.append(i)
+            }
+        }
         for idx in chain {
             guard idx < flatNodes.count, let onUp = flatNodes[idx].el.handlers.onKeyUp else { continue }
-            var tx = makeTx(at: now, physicalKey: physKey)
-            let taken = onUp(&state, ev, &tx)
-            _ = Tx.took(taken, &tx)
-            applyTx(tx, at: now, markDirtyIfNotLiveOnly: taken, why: why)
+            var tx = makeKeyTx(at: now, physicalKey: physKey, source: idx)
+            let taken = Tx.took(invokeInputHandler(&tx, onFailure: true) { state, tx in onUp(&state, ev, &tx) }, &tx)
+            applyTx(tx, at: now, markDirtyIfNotLiveOnly: taken && !tx.liveOnlyRequested, why: why)
             if taken {
-                let sec = hasSecureFocus || chain.contains(where: {
-                    flatNodes[$0].el.isSecure || (flatNodes[$0].el.handlers.editLens?.get(state).isSecure == true)
+                let sec = secure || chain.contains(where: {
+                    flatNodes[$0].el.isSecure || (flatNodes[$0].el.handlers.activeEditLens(in: state)?.get(state).isSecure == true)
                 })
                 recordEvent(sec ? "key-up [redacted]" : "key-up \(ev.key)")
                 return true
             }
         }
-        let sec = hasSecureFocus || chain.contains(where: {
-            flatNodes[$0].el.isSecure || (flatNodes[$0].el.handlers.editLens?.get(state).isSecure == true)
+        let sec = secure || chain.contains(where: {
+            flatNodes[$0].el.isSecure || (flatNodes[$0].el.handlers.activeEditLens(in: state)?.get(state).isSecure == true)
         })
         if let l = layerScope, takeKeyLayerUp(l, ev, secure: sec, at: now, why: why) { return true }
         recordEvent(sec ? "key-up [redacted]" : "key-up \(ev.key)")
@@ -145,8 +165,8 @@ extension Runtime {
             }
             if let delta {
                 focusVisible = true
-                var tx = makeTx(at: now)
-                onStep(&state, delta, &tx)
+                var tx = makeTx(at: now, source: node.index)
+                invokeInputHandler(&tx) { state, tx in onStep(&state, delta, &tx) }
                 applyTx(tx, at: now)
                 return true
             }
@@ -155,14 +175,14 @@ extension Runtime {
             switch ev.key {
             case .home:
                 focusVisible = true
-                var tx = makeTx(at: now)
-                onLimit(&state, false, &tx)
+                var tx = makeTx(at: now, source: node.index)
+                invokeInputHandler(&tx) { state, tx in onLimit(&state, false, &tx) }
                 applyTx(tx, at: now)
                 return true
             case .end:
                 focusVisible = true
-                var tx = makeTx(at: now)
-                onLimit(&state, true, &tx)
+                var tx = makeTx(at: now, source: node.index)
+                invokeInputHandler(&tx) { state, tx in onLimit(&state, true, &tx) }
                 applyTx(tx, at: now)
                 return true
             default:
@@ -174,9 +194,9 @@ extension Runtime {
 
     // MARK: - Trackpad Gestures (`El::on_magnify`, `El::on_rotate`, `El::on_smart_magnify`)
 
-    private func dispatchGestureChain(at windowPos: Vec2, body: (FlatNode, Vec2) -> (handled: Bool, tx: Tx)?) -> Bool {
+    private func dispatchGestureChain(at windowPos: Vec2, raw: Bool = false, body: (FlatNode, Vec2) -> (handled: Bool, tx: Tx)?) -> Bool {
         pointerPosition = windowPos
-        guard let startIdx = gestureStartIndex(at: windowPos) else { return false }
+        guard let startIdx = raw ? rawGestureStartIndex(at: windowPos) : gestureStartIndex(at: windowPos) else { return false }
         var walkIdx: Int? = startIdx
         while let cur = walkIdx, cur < flatNodes.count {
             let node = flatNodes[cur]
@@ -207,15 +227,8 @@ extension Runtime {
     public func magnify(_ ev: MagnifyEvent, at windowPos: Vec2, now: Double = 0) -> Bool {
         let inputMark = beginInputDispatch(at: now)
         defer { endInputDispatch(inputMark) }
-        return dispatchGestureChain(at: windowPos) { node, local in
-            guard let handler = node.el.handlers.onMagnify else { return nil }
-            var localEv = ev
-            localEv.x = local.x
-            localEv.y = local.y
-            var tx = makeTx(at: now)
-            let handled = handler(&state, localEv, &tx)
-            return (handled, tx)
-        }
+        pointerPosition = windowPos
+        return deliverMagnify(ev, point: windowPos, hit: windowPos, now: now)
     }
 
     /// Routes a two-finger rotation gesture at `windowPos` from innermost element outward (`Runtime::rotate_event`).
@@ -223,15 +236,8 @@ extension Runtime {
     public func rotate(_ ev: RotateEvent, at windowPos: Vec2, now: Double = 0) -> Bool {
         let inputMark = beginInputDispatch(at: now)
         defer { endInputDispatch(inputMark) }
-        return dispatchGestureChain(at: windowPos) { node, local in
-            guard let handler = node.el.handlers.onRotate else { return nil }
-            var localEv = ev
-            localEv.x = local.x
-            localEv.y = local.y
-            var tx = makeTx(at: now)
-            let handled = handler(&state, localEv, &tx)
-            return (handled, tx)
-        }
+        pointerPosition = windowPos
+        return deliverRotate(ev, point: windowPos, hit: windowPos, now: now)
     }
 
     /// Routes a smart-magnify tap at `windowPos` from innermost element outward (`Runtime::smart_magnify`).
@@ -241,8 +247,10 @@ extension Runtime {
         defer { endInputDispatch(inputMark) }
         return dispatchGestureChain(at: windowPos) { node, local in
             guard let handler = node.el.handlers.onSmartMagnify else { return nil }
-            var tx = makeTx(at: now)
-            let handled = handler(&state, local.x, local.y, &tx)
+            var tx = makeTx(at: now, source: node.index)
+            let traceTiming = beginInteraction("gesture", 2, node.path)
+            defer { endInteraction(traceTiming) }
+            let handled = invokeInputHandler(&tx, element: node.path, onFailure: true) { state, tx in handler(&state, local.x, local.y, &tx) }
             return (handled, tx)
         }
     }
@@ -255,100 +263,19 @@ extension Runtime {
         fit: SurfaceFit?,
         place: SurfacePlace = .centered,
         pixelScale: Float = 1.0,
-        snapWeight: Float = 1.0
+        snapWeight: Float = 1.0,
+        exactSize: SIMD2<Float>? = nil
     ) -> (rect: SIMD4<Float>, uv: SIMD4<Float>) {
+        // Box and image size are already expressed in physical pixels.
         _ = pixelScale
-        guard let fit,
-              box.z.isFinite, box.w.isFinite,
-              box.z > 0.0, box.w > 0.0,
-              imageWidth > 0, imageHeight > 0 else {
+        guard let width = UInt32(exactly: imageWidth), let height = UInt32(exactly: imageHeight) else {
             return (box, uv)
         }
-        let (kx, ky) = place.share
-        let u: Float = (abs(box.z - box.z.rounded()) < 1.0 / 512.0
-            && abs(box.w - box.w.rounded()) < 1.0 / 512.0
-            && !snapWeight.isNaN)
-            ? snapWeight.clamped(to: 0.0...1.0)
-            : 0.0
-        func blend(_ exact: SIMD4<Float>, _ snapped: SIMD4<Float>) -> SIMD4<Float> {
-            if u <= 0.0 { return exact }
-            if u >= 1.0 { return snapped }
-            return exact + (snapped - exact) * u
-        }
-        func window(_ span: Float, _ share: Float) -> (Float, Float) {
-            if share == 0.5 { return ((1.0 - span) * 0.5, (1.0 + span) * 0.5) }
-            let a = (1.0 - span) * share
-            return (a, a + span)
-        }
-        let mapUV: (Float, Float, Float, Float) -> SIMD4<Float> = { x0, y0, x1, y1 in
-            let uSpan = uv.z - uv.x
-            let vSpan = uv.w - uv.y
-            return SIMD4<Float>(
-                uv.x + x0 * uSpan,
-                uv.y + y0 * vSpan,
-                uv.x + x1 * uSpan,
-                uv.y + y1 * vSpan
-            )
-        }
-
-        if place.unscaled {
-            let dw = min(imageWidth, box.z)
-            let dh = min(imageHeight, box.w)
-            let sx = dw / imageWidth
-            let sy = dh / imageHeight
-            let (x0, x1) = window(sx, kx)
-            let (y0, y1) = window(sy, ky)
-            let exact = SIMD4<Float>(
-                box.x + (box.z - dw) * kx,
-                box.y + (box.w - dh) * ky,
-                dw,
-                dh
-            )
-            let snapped = SIMD4<Float>(
-                box.x + ((box.z - dw) * kx).rounded(),
-                box.y + ((box.w - dh) * ky).rounded(),
-                dw,
-                dh
-            )
-            return (blend(exact, snapped), mapUV(x0, y0, x1, y1))
-        }
-
-        switch fit {
-        case .fit:
-            let k = min(box.z / imageWidth, box.w / imageHeight)
-            let minW = min(box.z, 1.0)
-            let minH = min(box.w, 1.0)
-            let dw = (imageWidth * k).clamped(to: minW...box.z)
-            let dh = (imageHeight * k).clamped(to: minH...box.w)
-            let exact = SIMD4<Float>(
-                box.x + (box.z - dw) * kx,
-                box.y + (box.w - dh) * ky,
-                dw,
-                dh
-            )
-            if u <= 0.0 {
-                return (exact, uv)
-            }
-            let sw = (imageWidth * k).rounded().clamped(to: minW...box.z)
-            let sh = (imageHeight * k).rounded().clamped(to: minH...box.w)
-            let snapped = SIMD4<Float>(
-                box.x + ((box.z - sw) * kx).rounded(),
-                box.y + ((box.w - sh) * ky).rounded(),
-                sw,
-                sh
-            )
-            return (blend(exact, snapped), uv)
-        case .fill:
-            let k = max(box.z / imageWidth, box.w / imageHeight)
-            guard k > 0.0 && k.isFinite else { return (box, uv) }
-            let sx = (box.z / (imageWidth * k)).clamped(to: 0.0...1.0)
-            let sy = (box.w / (imageHeight * k)).clamped(to: 0.0...1.0)
-            let (x0, x1) = window(sx, kx)
-            let (y0, y1) = window(sy, ky)
-            return (box, mapUV(x0, y0, x1, y1))
-        case .stretch:
-            return (box, uv)
-        }
+        let result = ImagePlacement.fitInExact(
+            fit, place: place, rect: box, exactSize: exactSize ?? SIMD2(box.z, box.w),
+            size: (width, height), snapWeight: snapWeight
+        )
+        return (result.rect, ImagePlacement.map(result.uvWindow, into: uv))
     }
 
     // MARK: - Hover Curves Inheritance & Live Hover Tracks (`El::hover_motion`, `El::hover_motion_within`)
@@ -365,6 +292,31 @@ extension Runtime {
         interactionTrackID(prefix: pressTrackPrefix, owner: nid)
     }
 
+    internal func applyPressTint(_ node: FlatNode, pressed: Bool, at now: Double, cut: Bool) {
+        let nid = node.nodeId
+        let trackId = Self.pressTrackId(nid)
+        let target: Float = pressed ? 1.0 : 0.0
+        if target != 0.0 {
+            hoverHold.trackActive(nid)
+        }
+        lastPressTargetById[nid] = target
+        // `ready_from_rest(P_PRESS, 0.0, pressed)`.
+        if !liveStore.has(trackId, Self.pressProp) {
+            if target == 0.0 { return }
+            liveStore.snap(trackId, Self.pressProp, to: 0.0)
+        }
+        // Retargeting to the target it has is a no-op in the store; skip touching the track.
+        guard liveStore.target(trackId, Self.pressProp) != target else { return }
+        if cut {
+            liveStore.snap(trackId, Self.pressProp, to: target)
+        } else if let pm = node.el._cold?.pressMotionAnims {
+            liveStore.set(trackId, Self.pressProp, to: target, anim: pressed ? pm.down : pm.up, at: now)
+        } else {
+            let spring = pressed ? MotionTokens.INSTANT : MotionTokens.SNAPPY
+            liveStore.set(trackId, Self.pressProp, to: target, anim: Anim<Float>(curve: .spring(spring)), at: now)
+        }
+    }
+
     /// Retargets every press track (the press half of `hover.rs::update_interaction`): a node
     /// that tracks press (`Visual::tracks_press`: a press fill or a press color) goes to 1 while
     /// its element holds a press with the pointer inside (or a middle/secondary button's tint
@@ -373,35 +325,10 @@ extension Runtime {
     /// on `SNAPPY`; a cut lands it. Under Reduce Motion the store fades this opacity track on
     /// `REDUCED_FADE` instead of springing it (upstream `store.rs::animate_raw`).
     internal func syncPressColorTracks(at now: Double, cut: Bool) {
-        let snapImmediately = cut
         for i in layoutObservers.pressColors {
             let node = flatNodes[i]
-            let nid = node.nodeId
-            let trackId = Self.pressTrackId(nid)
-            let pressed = isNodePressedVisually(
-                node,
-                restingContains: pressRestingContains(path: node.path, at: pointerPosition)
-            )
-            let target: Float = pressed ? 1.0 : 0.0
-            if target != 0.0 {
-                hoverHold.trackActive(nid)
-            }
-            lastPressTargetById[nid] = target
-            // `ready_from_rest(P_PRESS, 0.0, pressed)`.
-            if !liveStore.has(trackId, Self.pressProp) {
-                if target == 0.0 { continue }
-                liveStore.snap(trackId, Self.pressProp, to: 0.0)
-            }
-            // Retargeting to the target it has is a no-op in the store; skip touching the track.
-            guard liveStore.target(trackId, Self.pressProp) != target else { continue }
-            if snapImmediately {
-                liveStore.snap(trackId, Self.pressProp, to: target)
-            } else if let pm = node.el._cold?.pressMotionAnims {
-                liveStore.set(trackId, Self.pressProp, to: target, anim: pressed ? pm.down : pm.up, at: now)
-            } else {
-                let spring = pressed ? MotionTokens.INSTANT : MotionTokens.SNAPPY
-                liveStore.set(trackId, Self.pressProp, to: target, anim: Anim<Float>(curve: .spring(spring)), at: now)
-            }
+            let pressed = isNodePressedVisually(path: node.path, effectiveInert: node.effectiveInert)
+            applyPressTint(node, pressed: pressed, at: now, cut: cut)
         }
         for nid in Array(lastPressTargetById.keys) where nodeIndexById[nid] == nil && exitingSnapshots[nid] == nil {
             liveStore.remove(Self.pressTrackId(nid), Self.pressProp)
@@ -412,12 +339,18 @@ extension Runtime {
     internal func makeGroupHoverPredicate(
         presentedRectById: [NodeId: MotionRect] = [:]
     ) -> GroupHoverContext {
-        let ptrPos = pointerPosition
+        // A freshly mounted group has no sampled track yet. During a hold,
+        // use the retained hover path and keyboard focus only. A raw hit here
+        // would light the replacement row for a frame before its first sample.
+        let held = hoverHold.held && !buttonHoldsPointer()
+        let ptrPos = isTouchInput || held ? Vec2(-10000, -10000) : pointerPosition
         let topmostPtrPath: String? = (ptrPos.x > -9000 && ptrPos.y > -9000 && !hitGeometryByPath.isEmpty)
-            ? hitTest(at: ptrPos, predicate: { _ in true })?.node.path
+            ? topHoverHit(at: ptrPos)?.node.path
             : nil
         var alonePath: String? = nil
         var sharedHoverKeys: Set<String> = []
+        let capture = hoverCapturedPath
+        let anchor = hoverSelectionAnchor(captured: capture)
         for i in layoutObservers.hoverGroups {
             let node = flatNodes[i]
             if node.effectiveInert { continue }
@@ -435,10 +368,10 @@ extension Runtime {
                 }
             }
             if let k = node.el.hoverGroupShare {
-                let focusIn = focusVisible && (focusedPath == node.path || (focusedPath?.hasPrefix(node.path + "/") ?? false))
-                if inside || focusIn {
-                    sharedHoverKeys.insert(k)
-                }
+                let focusIn = node.el._cold?.hoverGroupPointer != true && focusVisible && (focusedPath == node.path || (focusedPath?.hasPrefix(node.path + "/") ?? false))
+                let pointer = inside && captureAllowsSharedMember(node, key: k, captured: capture, selectionAnchor: anchor)
+                let keyboard = focusIn && (capture.map { Self.hoverHolds(outer: node.path, inner: $0) } ?? true)
+                if pointer || keyboard { sharedHoverKeys.insert(k) }
             }
         }
         return GroupHoverContext(
@@ -477,7 +410,7 @@ extension Runtime {
 
         var byKey: [String: Int] = [:]
         for (i, n) in nodes.enumerated() {
-            if let k = n.key { byKey[k] = i }
+            if let k = n.key, byKey[k] == nil { byKey[k] = i }
         }
         var resolvedWithin = [(enter: Anim<Float>, exit: Anim<Float>)?](repeating: nil, count: nodes.count)
         var state = [UInt8](repeating: 0, count: nodes.count) // 0=unvisited, 1=visiting, 2=done
@@ -487,15 +420,15 @@ extension Runtime {
             if state[idx] == 1 { return nil }
             state[idx] = 1
             let n = nodes[idx]
-            let inherited: (enter: Anim<Float>, exit: Anim<Float>)?
-            if let anchor = n.el.anchor, let anchorIdx = byKey[anchor.key] {
-                inherited = within(at: anchorIdx)
-            } else if let pIdx = n.parentIndex {
-                inherited = within(at: pIdx)
-            } else {
-                inherited = nil
+            var eff = n.el.hoverWithinSpec
+            if eff == nil, let anchor = n.el.anchor, let anchorIdx = byKey[anchor.key] {
+                eff = within(at: anchorIdx)
             }
-            let eff = n.el.hoverWithinSpec ?? inherited
+            // A valid anchor without a motion curve still falls back to
+            // the visual parent, just like a missing anchor.
+            if eff == nil, let pIdx = n.parentIndex, nodes.indices.contains(pIdx) {
+                eff = within(at: pIdx)
+            }
             resolvedWithin[idx] = eff
             state[idx] = 2
             return eff
@@ -510,7 +443,11 @@ extension Runtime {
                     anchorHoverWithinByKey[k] = effWithin
                 }
             }
-            if let effective = n.el.hoverMotionSpec ?? effWithin {
+            // A theme token is a fallback. A view-level inherited override
+            // outranks tokens, while a directly authored curve wins over both.
+            let curve = n.el.hoverMotionSpec
+            let effective = n.el._cold?.hoverMotionIsDefault == true ? effWithin ?? curve : curve ?? effWithin
+            if let effective {
                 hoverCurvesById[n.nodeId] = effective
             }
         }
@@ -524,6 +461,8 @@ extension Runtime {
         let c = node.el._cold
         return node.el.hoverBg != nil || node.el.pressBg != nil || node.el.pressColor != nil ||
                c?.hoverFill != nil || c?.pressFill != nil || c?.hoverBorder != nil || c?.pressBorder != nil || c?.pressOffset != nil ||
+               c?.hoverRadius != nil || c?.hoverScale != nil ||
+               (node.el.focusable && c?.focusHighlightColor != nil) ||
                node.el.tracksHoverBrightness || node.el.tracksPressBrightness ||
                node.el.isHoverGroup || node.el.isHoverAlone ||
                (!node.el.hasKitHoverDelays && h.onHover != nil) || h.onClick != nil || h.onClickPress != nil ||
@@ -538,7 +477,7 @@ extension Runtime {
         }) {
             return true
         }
-        if !launchedFlightIds.isEmpty || !activeTextFlights.isEmpty {
+        if !activeFlightIds.isEmpty || !launchedFlightIds.isEmpty || !activeTextFlights.isEmpty {
             return true
         }
         if growthRows.values.contains(where: { $0.track.moving }) {
@@ -549,13 +488,13 @@ extension Runtime {
 
     internal func layoutCarries(nodeIndex: Int) -> Bool {
         var cur: Int? = nodeIndex
+        var child: Int?
         while let k = cur, flatNodes.indices.contains(k) {
             let n = flatNodes[k]
             let nid = n.nodeId
-            if scene.store.isAnimating(nid, Props.FRAME) ||
-               scene.store.isAnimating(nid, Props.OFFSET) ||
-               scene.store.isAnimating(nid, Props.TRAVEL) ||
-               launchedFlightIds.contains(nid) ||
+            let moves = frameCarries(n, child: child) || scene.store.isAnimating(nid, Props.OFFSET) ||
+                scene.store.isAnimating(nid, Props.TRAVEL) || launchedFlightIds.contains(nid)
+            if (moves && !fliesToPointer(n)) ||
                growthRows["growth:\(n.path)"]?.track.moving == true ||
                growthRows["fold:\(n.path)"]?.track.moving == true ||
                ((n.el.growthSpec != nil || n.el.foldGlideSpec != nil) &&
@@ -563,6 +502,7 @@ extension Runtime {
                scrollCarries(path: n.path, at: currentTime) {
                 return true
             }
+            child = k
             cur = n.parentIndex
         }
         return false
@@ -585,21 +525,26 @@ extension Runtime {
     internal func hoverMayHold() -> Bool {
         pointerPosition.x > -9000 &&
         pointerPosition.y > -9000 &&
-        pressedPath == nil &&
+        !isTouchInput && currentPointerTelemetry.kind != .touch &&
+        pressedPath == nil && longPress.active == nil &&
         !hoverHold.released
     }
 
     /// The pointer moved or pressed, or a hand scrolled: hover follows the pointer through the
     /// layout moving now, until it settles (`hover.rs::release_hover_hold`).
     internal func releaseHoverHold() {
-        let moving = !hoverHold.released && layoutMoving()
+        let wasReleased = hoverHold.released
+        let moving = !wasReleased && layoutMoving()
+        let before = hoverHold.hold
         hoverHold.release(moving: moving)
+        if !wasReleased && before != hoverHold.hold { hoverHold.hoverDirty = true }
     }
 
     internal func decideHoverHold(
         candidatePath: String?,
         candidateIndex: Int?,
-        within: (inside: [String], entering: [Int])? = nil
+        within: (inside: [String], entering: [Int])? = nil,
+        flips: [CarriedHoverFlip]? = nil
     ) -> Bool {
         // A still layout cannot carry a hovered node. With active scene tracks, check the
         // affected hover nodes below without enumerating every unrelated animation.
@@ -624,19 +569,11 @@ extension Runtime {
         }
         // The hover tracks that would change (`hover_flip`): one carried by moving layout holds,
         // except a leave from an element turned inert (`Flip::now`).
-        let ctx = hoverFlipContext()
-        return flatNodes.withUnsafeBufferPointer { nodes in
-            for idx in layoutObservers.hoverTracks {
-                let id = nodes[idx].nodeId
-                if case .exiting = scene.phase(id) { continue }
-                let flip = hoverFlip(nodes[idx], at: idx, ctx)
-                let target: Float = flip.on ? 1.0 : 0.0
-                if target != hoverTarget(id) && (flip.on || flip.allowed) && layoutCarries(nodeIndex: idx) {
-                    return true
-                }
-            }
-            return false
+        func carried(_ flip: CarriedHoverFlip) -> Bool {
+            !flip.forceNow && layoutCarries(nodeIndex: flip.previousIndex)
         }
+        if let flips { return flips.contains(where: carried) }
+        return visitPendingHoverFlips(carried)
     }
 
     internal enum HoverDispatchPolicy {
@@ -653,6 +590,11 @@ extension Runtime {
         dispatchPolicy: HoverDispatchPolicy = .always
     ) -> Bool {
         let wasHeld = hoverHold.held
+        defer {
+            interactionFrame.last = interactionStamp()
+            interactionFrame.passes &+= 1
+            if wasHeld && !hoverHold.held && dispatchPolicy == .always { hoverHold.hoverDirty = true }
+        }
         if cut {
             hoverHold.resetHold()
             hoverWithinPaths.removeAll()
@@ -662,24 +604,8 @@ extension Runtime {
         if hoverHold.released && !layoutMoving() {
             hoverHold.settled()
         }
-        let ptrInWindow = pointerPosition.x > -9000 && pointerPosition.y > -9000
-        let candidateHit: (node: FlatNode, rect: MotionRect)?
-        if !ptrInWindow {
-            candidateHit = nil
-        } else if let pp = pressedPath {
-            if pressRestingContains(path: pp, at: pointerPosition),
-               let pIdx = nodeByPath[pp],
-               flatNodes.indices.contains(pIdx),
-               !flatNodes[pIdx].effectiveInert {
-                let pNode = flatNodes[pIdx]
-                candidateHit = (pNode, presentedRectByPath[pp] ?? pNode.targetRect)
-            } else {
-                candidateHit = nil
-            }
-        } else {
-            // Hover in an `El.lineWidget` gap belongs to the widget, not the field (`is_line_widget_child`).
-            candidateHit = hitTest(at: pointerPosition) { Self.hoverHitPredicate($0) || self.isLineWidgetChild($0) }
-        }
+        let ptrInWindow = !isTouchInput && !pointerHasLeft && pointerPosition.x > -9000 && pointerPosition.y > -9000
+        let candidateHit = ptrInWindow ? capturedHoverHit(at: pointerPosition) : nil
         let candidatePath = candidateHit?.node.path
         let candidateIndex = candidateHit?.node.index
         let within = computeHoverWithin()
@@ -702,8 +628,15 @@ extension Runtime {
         }
 
         if shouldHold {
-            hoveredLink = nil
-            if let cur = hoveredPath, hoverLive(cur) == nil {
+            if let link = hoveredLink {
+                if let i = hoverLive(link.path) {
+                    if handCarries(i) && (candidatePath != link.path ||
+                                          linkIndex(atPath: link.path, at: pointerPosition) != link.linkIndex) {
+                        hoveredLink = nil
+                    }
+                } else { hoveredLink = nil }
+            }
+            if let cur = hoveredPath, hoverLive(cur).map({ $0 == candidateIndex || !handCarries($0) }) != true {
                 hoveredPath = nil
                 hoveredKey = nil
                 if dispatchHover {
@@ -716,7 +649,8 @@ extension Runtime {
             let newHoveredLink: TextLinkTarget? = {
                 guard let hitNode = candidateHit?.node,
                       hasActiveTextLinks(hitNode.el),
-                      let linkIdx = linkIndex(atPath: hitNode.path, at: pointerPosition) else {
+                      let linkIdx = linkIndex(atPath: hitNode.path, at: pointerPosition),
+                      captureAllowsLink(hitNode.path, index: linkIdx) else {
                     return nil
                 }
                 return TextLinkTarget(path: hitNode.path, key: hitNode.key, linkIndex: linkIdx)
@@ -755,7 +689,21 @@ extension Runtime {
         // (or nothing has been built yet), they belong to other elements until the build
         // re-evaluates from fresh geometry (`update_interaction`'s `built_ids` check).
         if !cut && !hoverOrderMatchesPaint { return false }
+        if !carriedInteraction.isEmpty { carriedInteraction.removeAll(keepingCapacity: true) }
+        carriedPress = nil
         let ctx = hoverFlipContext()
+        let nextAlone = ctx.alone.map { flatNodes[$0].nodeId }
+        if !held || isTouchInput || pointerHasLeft {
+            activeHoverAlone = isTouchInput || pointerHasLeft ? nil : nextAlone
+        } else if let id = activeHoverAlone {
+            // Keep the previous shadow until geometry settles, unless
+            // the element left the active tree or scrolled out by hand.
+            let keep = nodeIndexById[id].map { index in
+                flatNodes[index].el.isHoverAlone && !subtreeExiting(index) && hoverAllowed(index)
+                    && (nextAlone == id || !handCarries(index))
+            } ?? false
+            if !keep { activeHoverAlone = nil }
+        }
         var unseen: [Bool]? = nil
         var retargeted = false
         flatNodes.withUnsafeBufferPointer { nodes in
@@ -800,7 +748,7 @@ extension Runtime {
                     lastHoverTargetById[nid] = current
                     continue
                 }
-                if held && !forceNow {
+                if held && !forceNow && (isLit || !handCarries(i)) {
                     lastHoverTargetById[nid] = current
                     continue
                 }
@@ -811,7 +759,12 @@ extension Runtime {
                     ?? (isLit ? .instant : Anim<Float>(curve: .tween(duration: 0.1, easing: .easeOut)))
                 if readyHoverFromRest(nid, to: target) {
                     retargeted = true
-                    if kitHooks.unseenPresence.drewNothing(at: i, nodes: flatNodes, cached: &unseen) {
+                    // Live-size layout already sampled the store this frame.
+                    // An immediate hover landing on a hold wake must be visible
+                    // in this very paint, even if no subsequent tick is due.
+                    // Leave delayed and token-bearing curves in the scheduler.
+                    let immediate = anim.curve == .instant && anim.delay <= 0 && anim.token == 0
+                    if immediate || kitHooks.unseenPresence.drewNothing(at: i, nodes: flatNodes, cached: &unseen) {
                         liveStore.snap(trackId, Self.hoverProp, to: target)
                     } else {
                         liveStore.set(trackId, Self.hoverProp, to: target, anim: anim, at: now)
@@ -823,22 +776,7 @@ extension Runtime {
                 let nid = nodes[i].nodeId
                 if case .exiting = scene.phase(nid) { continue }
                 guard let gm = nodes[i].el._cold?.groupMotionAnims, scene.contains(nid) else { continue }
-                var ancIdx = nodes[i].parentIndex
-                var isLit = false
-                var allowed = hoverAllowed(nodes[i])
-                while let pi = ancIdx, pi < nodes.count {
-                    let anc = nodes[pi]
-                    if anc.el.isHoverGroup || anc.el.hoverGroupShare != nil {
-                        let flip = hoverFlip(anc, at: pi, ctx)
-                        isLit = flip.on
-                        allowed = allowed && flip.allowed
-                        break
-                    }
-                    ancIdx = anc.parentIndex
-                }
-                if !isLit && hoverKeyboardWithin(nodes[i]) && allowed {
-                    isLit = true
-                }
+                let (isLit, allowed) = memberHoverFlip(nodes[i], at: i, ctx)
                 let target: Float = isLit ? 1.0 : 0.0
                 let forceNow = !isLit && !allowed
                 let current = scene.store.target(nid, Props.GROUP_LIT) ?? 0.0
@@ -854,7 +792,7 @@ extension Runtime {
                     if isLit { hoverHold.trackActive(nid) }
                     continue
                 }
-                if held && !forceNow { continue }
+                if held && !forceNow && (isLit || !handCarries(i)) { continue }
                 if isLit { hoverHold.trackActive(nid) }
                 if !scene.store.has(nid, Props.GROUP_LIT) {
                     if target == 0.0 { continue }
@@ -870,6 +808,7 @@ extension Runtime {
             liveStore.remove(Self.hoverTrackId(nid), Self.hoverProp)
             lastHoverTargetById.removeValue(forKey: nid)
         }
+        if syncInteractionScales(at: now, context: ctx, cut: cut, held: held) { retargeted = true }
         syncPressScale(at: now, cut: cut)
         retainActiveInteractionTracks(changed: &retargeted)
         hoverHold.hoverDirty = false
@@ -877,19 +816,23 @@ extension Runtime {
     }
 
     /// Holds primary press capture and marks hover state dirty (`capture.rs::PointerState::hold_press`, `64e388254`).
-    internal func holdPress(path: String, key: String?, button: PointerButton, touch: Bool) {
+    internal func holdPress(path: String, key: String?, button: PointerButton, touch: Bool, modified: Mods? = nil) {
         pressedPath = path
+        modifiedPress = modified
         activatedOnPointerDown = false
         pressedByTouch = touch
+        inputMachines.pressedTouch = touch
+        inputMachines.pressedClickSlop = nodeByPath[path].flatMap { flatNodes[$0].el.handlers.clickSlop }
         pressedKey = key
         pressedButton = button
         pressedPointerInside = true
         hoverHold.hoverDirty = true
+        if button == .primary && modified == nil { beginPressingObservation(path: path) }
     }
 
     /// Holds secondary press capture and marks hover state dirty (`capture.rs::PointerState::hold_press`, `64e388254`).
-    internal func holdSecondaryPress(path: String, link: Int?, left: Bool) {
-        inputMachines.secondaryCapture = .held(path: path, link: link, left: left)
+    internal func holdSecondaryPress(path: String, link: Int?, left: Bool, touch: Bool = false) {
+        inputMachines.secondaryCapture = .held(path: path, link: link, left: left, touch: touch)
         hoverHold.hoverDirty = true
     }
 
@@ -902,9 +845,11 @@ extension Runtime {
                 let n = flatNodes[i]
                 let ex = subtreeExiting(i)
                 let el = n.el
-                let hasHover = (el.hoverBg?.a ?? 0) > 0 || el._cold?.hoverFill != nil || el._cold?.hoverBorder != nil || el.isHoverGroup || el.hoverGroupShare != nil || el.tracksHoverBrightness
+                let hasHover = el.opensHoverScope
                 let hasGroupMotion = el._cold?.groupMotionAnims != nil
-                let hasPress = el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 || el._cold?.pressFill != nil || el._cold?.pressBorder != nil || el.tracksPressBrightness
+                let hasHoverScale = el._cold?.hoverScale != nil
+                let hasGroupScale = el._cold?.groupScale != nil
+                let hasPress = el.tracksPressTint
                 let hasPressScale = el.pressScaleFactor != nil
                 let hasPressOffset = el._cold?.pressOffset != nil
                 var keep = false
@@ -924,6 +869,20 @@ extension Runtime {
                         keep = true
                     } else {
                         scene.set(nid, Props.GROUP_LIT, 0.0)
+                        changed = true
+                    }
+                }
+                if (scene.store.target(nid, Props.HOVER_SCALE) ?? 1) != 1 {
+                    if hasHoverScale || ex { keep = true }
+                    else {
+                        scene.set(nid, Props.HOVER_SCALE, 1)
+                        changed = true
+                    }
+                }
+                if (scene.store.target(nid, Props.GROUP_SCALE) ?? 1) != 1 {
+                    if hasGroupScale || ex { keep = true }
+                    else {
+                        scene.set(nid, Props.GROUP_SCALE, 1)
                         changed = true
                     }
                 }
@@ -1024,6 +983,7 @@ extension Runtime {
             if let alonePath, alonePath != node.path, alonePath.hasPrefix(node.path + "/") {
                 return false
             }
+            if let share = node.el.hoverGroupShare { return sharedHoverKeys.contains(share) }
             if hoveredPath == node.path || (hoveredPath?.hasPrefix(node.path + "/") ?? false) {
                 return true
             }
@@ -1037,13 +997,10 @@ extension Runtime {
             ) {
                 return true
             }
-            if let share = node.el.hoverGroupShare, sharedHoverKeys.contains(share) {
-                return true
-            }
             // Every hover group lights while keyboard focus is on it or inside it (upstream
             // 4e215eac #726: `hover_group_focus` is now `hover_group`).
             if node.el.isHoverGroup || node.el.hoverGroupShare != nil,
-               focusVisible,
+               node.el._cold?.hoverGroupPointer != true, focusVisible,
                let fp = focusedPath,
                (fp == node.path || fp.hasPrefix(node.path + "/")) {
                 return true
@@ -1061,20 +1018,46 @@ extension Runtime {
     }
 
     internal func computeHoverWithin() -> (inside: [String], entering: [Int])? {
+        computeHoverWithin(knownTop: nil)
+    }
+
+    internal func computeHoverWithin(knownTop: FlatNode?) -> (inside: [String], entering: [Int])? {
         let hasAny = !hoverWithinPaths.isEmpty || !hoverDelays.isEmpty || !layoutObservers.hoverChanges.isEmpty
         guard hasAny else { return nil }
 
         var inside: [String] = []
         var entering: [Int] = []
-        if pointerPosition.x > -9000 && pointerPosition.y > -9000 {
-            // Hover-change observers follow their own drawn bounds, including overlapping siblings.
+        if !isTouchInput && !pointerHasLeft && pointerPosition.x > -9000 && pointerPosition.y > -9000 {
+            // A real hit surface blocks observers in lower siblings even
+            // when it deliberately passes wheel gestures through. Follow
+            // its actual parents (including portals), not path prefixes.
+            // Swift also supports overlapping, purely passive observers.
+            let top = knownTop ?? topHoverHit(at: pointerPosition)?.node
+            let observers: [Int]
+            if let top, top.el.explicitHit || top.el.hasPointerHandlers ||
+                top.el.isSelectable || top.el.isModal || top.el.handlers.onSecondaryClick != nil ||
+                top.el.handlers.onButton != nil || top.el.handlers.onPointerMove != nil ||
+                top.el.handlers.onHoverChange == nil {
+                var chain: [Int] = []
+                var i: Int? = top.index
+                while let index = i, flatNodes.indices.contains(index) {
+                    let node = flatNodes[index]
+                    if node.el.handlers.onHoverChange != nil && currentNodeIndex(node.path) == index {
+                        chain.append(index)
+                    }
+                    i = node.parentIndex
+                }
+                observers = chain.reversed()
+            } else {
+                observers = layoutObservers.hoverChanges
+            }
             var hits: [(index: Int, order: Int)] = []
             let paintedSlots = hitGeometryByPath.indexedValues(at: layoutCommitGen)
             let emptyPaintOrder = !hasPaintOrder
             flatNodes.withUnsafeBufferPointer { nodes in
-                for index in layoutObservers.hoverChanges where hoverAllowed(nodes[index]) {
+                for index in observers where hoverAllowed(nodes[index]) {
                     if let geometry = paintedSlots?[index] ?? hitGeometryByPath[nodes[index].path] {
-                        if !geometry.isExiting, geometry.opacity > 0.001, geometry.contains(pointerPosition) {
+                        if geometry.contains(pointerPosition), acceptsPointer(index, geometry: geometry, at: pointerPosition) {
                             hits.append((index, geometry.paintOrder))
                         }
                     } else if emptyPaintOrder, nodes[index].el.opacity > 0.001, !hoverIsExiting(index),
@@ -1083,18 +1066,23 @@ extension Runtime {
                     }
                 }
                 if hits.count > 1 { hits.sort { $0.order < $1.order } }
+                let captured = hoverCapturedPath
                 for hit in hits {
                     let path = nodes[hit.index].path
-                    if !hoverWithinPaths.contains(path) { entering.append(hit.index) }
+                    if !hoverWithinPaths.contains(path) {
+                        if let captured, !Self.hoverWithinHolds(outer: path, inner: captured) { continue }
+                        entering.append(hit.index)
+                    }
                     inside.append(path)
                 }
             }
         }
-        // A held press stays inside what holds it until it releases (`hover.rs:132-140`).
-        if let captured = pressedPath {
+        // Secondary capture gates new entries. Only a primary press or
+        // long-press drag retains the previous path outside its bounds.
+        if !isTouchInput, let captured = pressRetainsHoverCapture ? pressedPath : longPress.active?.path {
             for path in hoverWithinPaths where !inside.contains(path) {
                 if Self.hoverWithinHolds(outer: path, inner: captured),
-                   hoverLive(path) != nil {
+                   let index = hoverLive(path), flatNodes[index].el._cold?.hoverTracksBounds != true {
                     inside.append(path)
                 }
             }
@@ -1112,7 +1100,19 @@ extension Runtime {
     internal func applyHoverWithin(_ nextInside: [String], held: Bool, at now: Double) {
         var inside = nextInside
         if held {
-            inside = hoverWithinPaths.filter { hoverLive($0) != nil }
+            inside = hoverWithinPaths.filter { path in
+                guard let index = hoverLive(path) else { return false }
+                return nextInside.contains(path) || !handCarries(index)
+            }
+            // Tracking the copy side is independent of hover lighting. A code
+            // comparison needs the cell under the pointer for keyboard copy
+            // before a wheel run ends. Keep other observers held as usual.
+            for path in nextInside where !inside.contains(path) {
+                if let index = hoverLive(path), flatNodes[index].el._cold?.followsHandScrollForSelection == true,
+                   handCarries(index) {
+                    inside.append(path)
+                }
+            }
         }
         let isDelayed: (String) -> Bool = { path in
             guard let idx = self.nodeByPath[path], self.flatNodes.indices.contains(idx) else { return false }
@@ -1142,8 +1142,25 @@ extension Runtime {
         at now: Double
     ) {
         isDispatchingHover = true
-        var tx = makeTx(at: now)
-        handler(&state, inside, &tx)
+        var tx = makeTx(at: now, sourcePath: path)
+        let traceTiming = beginInteraction("on_hover_change", 1, path)
+        defer { endInteraction(traceTiming) }
+        invokeInputHandler(&tx, element: path) { state, tx in handler(&state, inside, &tx) }
+        if inside, let delay = tx.runtimeActions.removeValue(forKey: "deferHoverEnter") as? Double,
+           pressedPath == nil, longPress.active == nil, !hoverPaused, hoverWithinPaths.contains(path),
+           let idx = hoverLive(path) {
+            let delays = effectiveHoverDelay(for: flatNodes[idx].el)
+            if delays.enter > 0 || delays.leave > 0 {
+                // nextWakeDeadline reads the wait directly from hoverDelays.
+                stepHoverDelay(path, event: .deferEnter(delay: delay, now: now), at: now)
+            }
+        }
+        if !tx.liveOnlyRequested, let idx = nodeByPath[path] {
+            perfWatch.meter.handler(.hoverChange, path: path, in: flatNodes[idx].el.handlers)
+        }
+        // The commit runs after this handler returns, when isDispatchingHover
+        // has already cleared. Preserve its cause until selection reconciliation.
+        if !tx.liveOnlyRequested { suppressSelectionEffectsFromHoverCommit = true }
         applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
         isDispatchingHover = false
     }
@@ -1174,7 +1191,7 @@ extension Runtime {
                 }
             }
         }
-        let mayEnter = (pressedPath == nil) && !hoverPaused
+        let mayEnter = pressedPath == nil && longPress.active == nil && !hoverPaused
         for path in paths.sorted() {
             let event: HoverDelayEvent
             if let idx = nodeByPath[path], flatNodes.indices.contains(idx),
@@ -1226,11 +1243,9 @@ extension Runtime {
         cut: Bool,
         at now: Double
     ) {
-        if cut {
-            hoverWithinPaths.removeAll()
-            hoverDelays.clear()
-            return
-        }
+        // A motion cut (including settleAll) only lands animations. Keep the
+        // delivered hover state for surviving rows. Re-entering a stationary
+        // menu trigger here would immediately undo a keyboard selection.
         guard !hoverWithinPaths.isEmpty || !hoverDelays.isEmpty else { return }
         // Paint order and timer start order can differ from the previous tree's callback order.
         var missing: Set<Int> = []
@@ -1256,6 +1271,17 @@ extension Runtime {
                     dispatchHoverChange(path: old.path, inside: false, handler: cb, at: now)
                 }
             }
+        }
+    }
+}
+
+extension Runtime {
+    internal func dispatchExtraButton(_ button: PointerButton, at point: Vec2, mods: Mods, now: Double) -> Bool {
+        dispatchGestureChain(at: point, raw: true) { node, _ in
+            guard let handler = node.el.handlers.onButton else { return nil }
+            var tx = makePressTx(at: now, button: button, mods: mods, source: node.index)
+            let handled = invokeInputHandler(&tx, element: node.path, onFailure: true) { state, tx in handler(&state, button, &tx) }
+            return (handled, tx)
         }
     }
 }

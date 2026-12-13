@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI sparse loop updates</title>
+<style>canvas { display: block; width: 160px; height: 80px }</style>
+<canvas></canvas>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const backend = new URLSearchParams(location.search).get('backend') || 'webgl2';
+let app;
+try {
+    const {WASI, ConsoleStdout, OpenFile, File} = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'loop-only'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'),
+        {wasi_snapshot_preview1: wasi.wasiImport}, {fontDirectory: null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    let full = 0, fullBytes = 0, patchBytes = 0, forceNext = false, refreshed = false, forced = false;
+    const alphas = new Set();
+    const observed = {...api,
+        rune_web_scene(now, force) {
+            if (forceNext) {
+                force = 1;
+                forced = true;
+                forceNext = false;
+            }
+            const length = api.rune_web_scene(now, force);
+            if (length <= 0) return length;
+            const ptr = api.rune_web_buffer(0);
+            const data = new DataView(api.memory.buffer, ptr, length);
+            const magic = data.getUint32(0, true);
+            if (magic === 0x32475352 || magic === 0x33475352) {
+                full++;
+                fullBytes = length;
+                if (forced) refreshed = true;
+            } else if (magic === 0x32435352) {
+                if (!full || (forced && !refreshed)) throw Error('Loop update without a resident draw');
+                const changes = data.getUint32(20, true);
+                if (changes !== 1 || length !== 172 || length >= fullBytes) throw Error('Unexpected loop payload');
+                patchBytes = length;
+                // 40-byte header, slot index, then RenderInstance.fill.w.
+                const alpha = data.getFloat32(44 + 11 * 4, true);
+                if (!(alpha > 0 && alpha < 1)) throw Error('Invalid opacity ' + alpha);
+                alphas.add(alpha);
+                if (alphas.size >= 3 && !forced) forceNext = true;
+            }
+            return length;
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports: observed}, {backend});
+    await app.ready;
+    const deadline = performance.now() + 45000;
+    while ((!refreshed || alphas.size < 5) && performance.now() < deadline) await frame();
+    const report = JSON.stringify({backend, full, fullBytes, patchBytes, refreshed, alphas: alphas.size});
+    if (!refreshed || alphas.size < 5) throw Error('Loop stalled or retained a lost GPU scene ' + report);
+    result.textContent = 'PASS ' + report;
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { app?.dispose(); }
+</script>

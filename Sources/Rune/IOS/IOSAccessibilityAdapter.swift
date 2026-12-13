@@ -18,6 +18,28 @@ public final class IOSAccessibilityAdapter {
     private var seq = Seq()
     public private(set) var isActive = false
     private var pending: [IOSAccessibilityRequest] = []
+    private var settingsPending = false
+
+    // RuneIOSView keeps table and list containers. Hand it the same projection
+    // the adapter walked, only when the native host requests that hierarchy.
+    internal var exportsHierarchy = false
+    internal private(set) var hierarchy: AccessibilityNode?
+
+    internal func takeHierarchy() -> AccessibilityNode? {
+        defer { hierarchy = nil }
+        return hierarchy
+    }
+
+    /// A settings notification is independent of assistive client activation.
+    /// Read preferences on the runtime turn, outside UIKit's notification.
+    public func requestSettingsRefresh() {
+        guard !settingsPending else { return }
+        settingsPending = true
+        wake()
+    }
+    private weak var owner: AccessibilityActivity?
+    private var lastFrame: AccessibilityFrameStamp?
+    private var detach: (() -> Void)?
     private let wake: @Sendable () -> Void
 
     public init(wake: @escaping @Sendable () -> Void = {}) {
@@ -36,6 +58,11 @@ public final class IOSAccessibilityAdapter {
     public func deactivate() {
         guard isActive else { return }
         isActive = false
+        detach?()
+        detach = nil
+        owner = nil
+        hierarchy = nil
+        lastFrame = nil
         tree.clear()
         pending.removeAll()
         resetThrottle()
@@ -43,6 +70,7 @@ public final class IOSAccessibilityAdapter {
 
     /// Queues one request and wakes the host to run it on its next turn (`queue_action`).
     public func queue(_ request: IOSAccessibilityRequest) {
+        guard isActive, tree.frame(ofNode: request.target) != nil else { return }
         pending.append(request)
         wake()
     }
@@ -50,12 +78,20 @@ public final class IOSAccessibilityAdapter {
     /// Runs every queued request on `runtime` (`AccessibilityLink::receive`). Returns whether any ran.
     @discardableResult
     public func receive<State>(_ runtime: Runtime<State>, at now: Double = 0) -> Bool {
-        guard !pending.isEmpty else { return false }
+        var ran = false
+        if settingsPending {
+            settingsPending = false
+            ran = runtime.readSystemAccessibilitySettings()
+        }
+        guard isActive, !pending.isEmpty else { return ran }
+        guard owner === runtime.accessibilityActivity, !runtime.accessibilityActivity.viewChanged else {
+            pending.removeAll()
+            return ran
+        }
         let requests = pending
         pending.removeAll()
-        var ran = false
         for request in requests {
-            let frame = tree.frame(ofNode: request.target)
+            guard let frame = tree.frame(ofNode: request.target) else { continue }
             if runtime.performIOSAccessibilityRequest(request, targetFrame: frame, at: now) { ran = true }
         }
         return ran
@@ -73,6 +109,10 @@ public final class IOSAccessibilityAdapter {
     /// `scrolling` is true while any viewport has active scroll motion (`a11y_scroll_active`).
     public func syncOnFrame<State>(_ runtime: Runtime<State>, now: Double, scrolling: Bool) -> IOSAccessibilitySyncOutcome {
         guard isActive else { return IOSAccessibilitySyncOutcome() }
+        if runtime.a11yAnnouncement.needsDelivery {
+            resetThrottle()
+            return apply(runtime)
+        }
         return applyThrottle(runtime, event: .frame(now: now, scrolling: scrolling))
     }
 
@@ -88,7 +128,31 @@ public final class IOSAccessibilityAdapter {
     }
 
     private func apply<State>(_ runtime: Runtime<State>) -> IOSAccessibilitySyncOutcome {
-        let applied = tree.apply(root: runtime.nativeAccessibilitySnapshot(), announcement: runtime.a11yAnnouncement)
+        if owner !== runtime.accessibilityActivity {
+            detach?()
+            tree.clear()
+            pending.removeAll()
+            owner = runtime.accessibilityActivity
+            hierarchy = nil
+            lastFrame = nil
+            detach = { [weak runtime] in
+                runtime?.setAccessibilityActive(false)
+                runtime?.announcementConsumerActive = false
+            }
+        }
+        runtime.setAccessibilityActive(true)
+        guard !runtime.accessibilityActivity.viewChanged else { return IOSAccessibilitySyncOutcome() }
+        let announcement = runtime.nextNativeAnnouncement()
+        let stamp = runtime.accessibilityFrameStamp(title: runtime.windowTitle, announcement: announcement)
+        if let stamp, stamp == lastFrame {
+            runtime.finishNativeAnnouncement()
+            return IOSAccessibilitySyncOutcome()
+        }
+        let root = runtime.nativeAccessibilitySnapshot()
+        if exportsHierarchy { hierarchy = root }
+        let applied = tree.apply(root: root, announcement: announcement)
+        lastFrame = stamp
+        runtime.finishNativeAnnouncement()
         var out = IOSAccessibilitySyncOutcome()
         out.changed = applied.changed
         out.notifications = applied.notifications
@@ -115,6 +179,8 @@ public final class IOSAccessibilityAdapter {
     public func activateAction(_ id: String) -> IOSAccessibilityRequest? { tree.activateRequest(id) }
     public func incrementAction(_ id: String) -> IOSAccessibilityRequest? { tree.incrementRequest(id) }
     public func decrementAction(_ id: String) -> IOSAccessibilityRequest? { tree.decrementRequest(id) }
+    public func contextMenu(_ id: String) -> IOSAccessibilityRequest? { tree.contextMenuRequest(id) }
+
     public func customAction(_ id: String, actionID: Int32) -> IOSAccessibilityRequest? {
         tree.customActionRequest(id, actionID: actionID)
     }
@@ -125,9 +191,8 @@ public final class IOSAccessibilityAdapter {
 }
 
 public extension Runtime {
-    /// Runs one synthesized iOS accessibility request. Page scrolls have no runtime a11y verb in
-    /// Swift yet, so they arrive as a wheel delta of `iosAccessibilityPageFraction` of the
-    /// container (`targetFrame`) at its centre, which the runtime routes to that scroll view.
+    /// Deliver directly to the reader's mounted scroll container, even if a floating
+    /// control covers its center. `targetFrame` remains accepted for source compatibility.
     @discardableResult
     func performIOSAccessibilityRequest(
         _ request: IOSAccessibilityRequest,
@@ -142,15 +207,16 @@ public extension Runtime {
         case .increment: return accessibilityAction(request.target, .increment, at: now)
         case .decrement: return accessibilityAction(request.target, .decrement, at: now)
         case .scrollIntoView: return accessibilityAction(request.target, .scrollIntoView, at: now)
+        case .showContextMenu: return accessibilityAction(request.target, .showContextMenu, at: now)
         case .customAction(let id): return accessibilityCustomAction(request.target, actionID: id, at: now)
         case .scrollPage(let direction):
-            guard let frame = targetFrame, !frame.isEmpty else { return false }
-            let unit = direction.unit
-            // `wheelXY` deltas move content: negative dy reveals lower content.
-            let dx = -Float(unit.x) * Float(frame.width) * iosAccessibilityPageFraction
-            let dy = -Float(unit.y) * Float(frame.height) * iosAccessibilityPageFraction
-            wheelXY(Float(frame.midX), Float(frame.midY), dx, dy, now: now)
-            return true
+            let action: AccessibilityAction = switch direction {
+            case .scrollUp: .scrollUp
+            case .scrollDown: .scrollDown
+            case .scrollLeft: .scrollLeft
+            case .scrollRight: .scrollRight
+            }
+            return accessibilityAction(request.target, action, at: now)
         }
     }
 }

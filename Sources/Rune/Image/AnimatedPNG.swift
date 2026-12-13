@@ -5,10 +5,10 @@ import RuneRef
 internal enum AnimatedPNG {
     private static let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
 
-    static func decodeIfAnimated(_ data: Data, id: String, maxDimension: Int?) throws -> DecodedImage? {
-        guard data.starts(with: signature) else { return nil }
+    static func isAnimated(_ data: Data) -> Bool {
+        guard data.starts(with: signature) else { return false }
         // Inspect chunk headers before copying pixel data. A static PNG goes directly to its usual decoder.
-        let animated = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
             var i = signature.count
             while raw.count - i >= 12 {
                 let type = read32(raw, i + 4)
@@ -19,9 +19,31 @@ internal enum AnimatedPNG {
             }
             return false
         }
-        guard animated else { return nil }
-        var parser = Parser(maxDimension: maxDimension)
-        return try parser.decode(Array(data), id: id)
+    }
+
+    static func decodeIfAnimated(
+        _ data: Data, id: String, maxDimension: Int?, limits: ImageLimits = .new(), gamut: ColorGamut = .srgb
+    ) throws -> DecodedImage? {
+        try decodeIfAnimated(data, id: id, maxDimension: maxDimension, limits: limits, gamut: gamut, alive: { true })
+    }
+
+    static func decodeIfAnimated(
+        _ data: Data, id: String, maxDimension: Int?, limits: ImageLimits, gamut: ColorGamut,
+        alive: () -> Bool
+    ) throws -> DecodedImage? {
+        guard isAnimated(data) else { return nil }
+        let parser = Cursor(data, maxDimension: maxDimension, limits: limits, eager: true)
+        var frames: [AnimatedImageFrame] = []
+        while true {
+            guard alive() else { throw ImageError("image decode cancelled") }
+            guard let frame = try parser.nextFrame() else { break }
+            guard alive() else { throw ImageError("image decode cancelled") }
+            frames.append(frame)
+        }
+        guard let first = frames.first else { throw ImageError("No APNG frames") }
+        return DecodedImage(id: id, width: first.width, height: first.height,
+                            mips: [],
+                            frames: frames, loopCount: parser.loopCount, gamut: gamut, prepared: [], generateMips: limits.mips, animationSource: true)
     }
 
     private static func read32<B: RandomAccessCollection>(_ b: B, _ i: Int) -> UInt32
@@ -38,7 +60,18 @@ internal enum AnimatedPNG {
         var idatChunks = Data()
     }
 
-    private struct Parser {
+    /// Incremental chunk parser shared by eager and streamed APNG playback. Only the
+    /// current patch, display canvas and optional restore canvas survive a frame.
+    internal final class Cursor: RasterAnimationCursor {
+        private let bytes: [UInt8]
+        private let limits: ImageLimits
+        private let eager: Bool
+        private var i = signature.count
+        private var previous = ""
+        private var done = false
+        var loopCount: Int { plays }
+        var retainedBytes: Int { bytes.count + inherited.count + canvas.count * 2 }
+
         let maxDimension: Int?
         private var header: [UInt8] = []
         private var inherited = Data()
@@ -47,18 +80,22 @@ internal enum AnimatedPNG {
         private var outWidth = 0, outHeight = 0
         private var canvas = Data()
         private var patch: Patch?
-        private var frames: [AnimatedImageFrame] = []
         private var frameCount = 0, plays = 0
         private var finishedFrames = 0
         private var firstFrameOnly = false
         private var nextSequence: UInt64 = 0
         private var sawIDAT = false
 
-        init(maxDimension: Int?) { self.maxDimension = maxDimension }
+        init(_ data: Data, maxDimension: Int?, limits: ImageLimits, eager: Bool = false) {
+            self.bytes = Array(data)
+            self.maxDimension = maxDimension
+            self.limits = limits
+            self.eager = eager
+        }
 
-        mutating func decode(_ bytes: [UInt8], id: String) throws -> DecodedImage {
-            var i = signature.count
-            var previous = ""
+        func nextRawFrame() throws -> AnimatedImageFrame? {
+            guard !done else { return nil }
+            var frame: AnimatedImageFrame?
             while bytes.count - i >= 12 {
                 guard let n = Int(exactly: read32(bytes, i)), n <= bytes.count - i - 12 else {
                     throw PortablePNG.Error.truncatedData
@@ -74,27 +111,35 @@ internal enum AnimatedPNG {
                     guard i == signature.count, n == 13 else { throw ImageError("Invalid APNG header") }
                     header = Array(bytes[start..<end])
                     let w = read32(bytes, start), h = read32(bytes, start + 4)
-                    let limit = UInt32(LinearMipGenerator.maxDecodeDimension)
-                    guard w > 0, w <= limit, h > 0, h <= limit else {
+                    let sourceLimits = maxDimension == nil ? limits : limits.forSourceDecode
+                    guard sourceLimits.fits(width: w, height: h),
+                          UInt64(w) * UInt64(h) <= UInt64((Int.max - bytes.count) / 8) else {
                         throw ImageError("APNG canvas dimensions exceed the image limit")
                     }
                     width = Int(w)
                     height = Int(h)
                     (outWidth, outHeight) = ImageThumbnail.size(width: width, height: height, maxDimension: maxDimension)
+                    guard limits.fits(width: UInt32(outWidth), height: UInt32(outHeight)) else {
+                        throw ImageError("APNG frame exceeds the image limit")
+                    }
                 case "acTL":
                     guard frameCount == 0, !sawIDAT, n == 8,
                           let count = Int(exactly: read32(bytes, start)), count > 0,
-                          let frameCost = DecodedImage.animationStorage(width: UInt32(outWidth), height: UInt32(outHeight)) else {
+                          let frameCost = DecodedImage.animationStorage(
+                            width: UInt32(outWidth), height: UInt32(outHeight), generateMips: limits.mips
+                          ) else {
                         throw ImageError("Invalid APNG animation control")
                     }
                     frameCount = count
-                    firstFrameOnly = UInt64(count) > UInt64(LinearMipGenerator.maxDecodedBytes) /
-                        (frameCost + UInt64(MemoryLayout<AnimatedImageFrame>.stride))
+                    let budget = min(UInt64(LinearMipGenerator.maxDecodedBytes),
+                                     WebAnimatedImage.eagerAnimationBudget(limits: limits))
+                    firstFrameOnly = eager && (limits.firstFrameOnly || UInt64(count) >
+                        budget / (frameCost + UInt64(MemoryLayout<AnimatedImageFrame>.stride)))
                     plays = Int(clamping: read32(bytes, start + 4))
                 case "fcTL":
                     guard n == 26, frameCount > 0 else { throw ImageError("Invalid APNG frame control") }
                     try checkSequence(bytes, start)
-                    try finishPatch()
+                    frame = try finishPatch()
                     guard finishedFrames < frameCount else { throw ImageError("Extra APNG frame") }
                     let w = read32(bytes, start + 4), h = read32(bytes, start + 8)
                     let x = read32(bytes, start + 12), y = read32(bytes, start + 16)
@@ -126,13 +171,12 @@ internal enum AnimatedPNG {
                     appendPixels(bytes[(start + 4)..<end])
                 case "IEND":
                     guard n == 0, sawIDAT else { throw ImageError("Invalid APNG end") }
-                    try finishPatch()
-                    guard finishedFrames == frameCount, let first = frames.first else {
+                    frame = try finishPatch()
+                    guard finishedFrames == frameCount else {
                         throw ImageError("APNG frame count differs from its header")
                     }
-                    return DecodedImage(id: id, width: first.width, height: first.height,
-                                        mips: DecodedImage.generateMipChain(width: first.width, height: first.height, rgba: first.rgba),
-                                        frames: frames, loopCount: plays)
+                    done = true
+                    return frame
                 case "PLTE", "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "sBIT", "cICP":
                     guard !sawIDAT else { throw ImageError("Late APNG image metadata") }
                     inherited.append(contentsOf: bytes[i..<(end + 4)])
@@ -142,16 +186,17 @@ internal enum AnimatedPNG {
                 }
                 previous = type
                 i = end + 4
+                if let frame { return frame }
             }
             throw PortablePNG.Error.truncatedData
         }
 
-        private mutating func checkSequence(_ bytes: [UInt8], _ start: Int) throws {
+        private func checkSequence(_ bytes: [UInt8], _ start: Int) throws {
             guard UInt64(read32(bytes, start)) == nextSequence else { throw ImageError("APNG frame chunks are out of order") }
             nextSequence += 1
         }
 
-        private mutating func appendPixels(_ payload: ArraySlice<UInt8>) {
+        private func appendPixels(_ payload: ArraySlice<UInt8>) {
             guard patch != nil, !payload.isEmpty else { return }
             patch?.hasPixels = true
             guard !firstFrameOnly || finishedFrames == 0 else { return }
@@ -166,12 +211,12 @@ internal enum AnimatedPNG {
             }
         }
 
-        private mutating func finishPatch() throws {
-            guard let current = patch else { return }
+        private func finishPatch() throws -> AnimatedImageFrame? {
+            guard let current = patch else { return nil }
             patch = nil
             guard current.hasPixels else { throw ImageError("APNG frame is missing its pixel data") }
             finishedFrames += 1
-            if firstFrameOnly && finishedFrames > 1 { return }
+            if firstFrameOnly && finishedFrames > 1 { return nil }
             var ihdr = header
             for (start, size) in [(0, current.width), (4, current.height)] {
                 var value = UInt32(size).bigEndian
@@ -185,10 +230,15 @@ internal enum AnimatedPNG {
             let pixels = try decodePixels(png, width: current.width, height: current.height)
             if canvas.isEmpty { canvas = Data(count: width * height * 4) }
             let prior = current.dispose == 2 ? canvas : nil
-            AnimatedPNG.composite(pixels, patch: current, width: width, canvas: &canvas)
-            frames.append(AnimatedImageFrame(decodedWidth: UInt32(outWidth), height: UInt32(outHeight),
-                                             rgba: ImageThumbnail.resize(canvas, width: width, height: height, to: (outWidth, outHeight)),
-                                             durationSeconds: current.delay))
+            AnimatedPNG.composite(
+                pixels, x: current.x, y: current.y, width: current.width, height: current.height,
+                blend: current.blend != 0, stride: width, canvas: &canvas
+            )
+            let frame = AnimatedImageFrame(
+                decodedWidth: UInt32(width), height: UInt32(height),
+                rgba: canvas,
+                durationSeconds: current.delay
+            )
             if let prior {
                 canvas = prior
             } else if current.dispose == 1 {
@@ -197,36 +247,37 @@ internal enum AnimatedPNG {
                     canvas.resetBytes(in: start..<(start + current.width * 4))
                 }
             }
+            return frame
         }
 
         private func decodePixels(_ png: Data, width: Int, height: Int) throws -> Data {
             // Native decoders handle ICC-to-sRGB conversion, interlacing, and
             // packed/16-bit samples before the patch is blended into the canvas.
-            #if canImport(CRuneDesktopImages)
+            #if canImport(CRuneDesktopImages) || (canImport(ImageIO) && canImport(CoreGraphics))
             if hasICCProfile || header[8] != 8 || header[12] != 0 {
-                let decoded = try DesktopImageCodec.decode(png, id: "", maxDimension: nil)
-                guard let first = decoded.frames.first, first.width == width, first.height == height else {
-                    throw ImageError("APNG decoder returned a different frame size")
-                }
-                return first.rgba
+                return try RasterAnimation.decodePatch(png, width: width, height: height)
             }
             #endif
-            let decoded = try PortablePNG.decode(png, maxDimension: LinearMipGenerator.maxDecodeDimension)
+            let side = maxDimension == nil ? limits.effectiveMaxSide : limits.maxSourceSide
+            let decoded = try PortablePNG.decode(png, maxDimension: Int(clamping: side))
             return Data(decoded.rgba)
         }
     }
 
-    private static func composite(_ pixels: Data, patch: Patch, width: Int, canvas: inout Data) {
+    internal static func composite(
+        _ pixels: Data, x left: Int, y top: Int, width: Int, height: Int, blend: Bool,
+        stride: Int, canvas: inout Data
+    ) {
         canvas.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
             pixels.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
-                for y in 0..<patch.height {
-                    let row = (patch.y + y) * width * 4 + patch.x * 4
-                    let source = y * patch.width * 4
-                    if patch.blend == 0 {
-                        dst.baseAddress!.advanced(by: row).copyMemory(from: src.baseAddress!.advanced(by: source), byteCount: patch.width * 4)
+                for y in 0..<height {
+                    let row = (top + y) * stride * 4 + left * 4
+                    let source = y * width * 4
+                    if !blend {
+                        dst.baseAddress!.advanced(by: row).copyMemory(from: src.baseAddress!.advanced(by: source), byteCount: width * 4)
                         continue
                     }
-                    for x in 0..<patch.width {
+                    for x in 0..<width {
                         let s = source + x * 4, d = row + x * 4
                         let sa = Int(src[s + 3]), da = Int(dst[d + 3])
                         if sa == 0 { continue }

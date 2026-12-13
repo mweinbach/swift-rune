@@ -1,6 +1,24 @@
 import Foundation
 import Rune
 import RuneKit
+import RuneKnobs
+
+// MARK: - Shortcut spans
+
+let galleryShortcutSpans = Knob.choice("Shortcut spans", labels: ["Keycaps", "Code"])
+    .about("Render shortcut-only inline code spans as keycap chips or inline code boxes")
+let galleryKnobGroups = [KnobGroup("Markdown", region: "md-shortcuts", knobs: [galleryShortcutSpans])]
+
+public func markdownShortcuts(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let sample = "Open `⌘⇧K › Composer chrome` to compare presets, press `⌥⌘K` to toggle live tuning, "
+        + "`⌘⏎` to send the prompt, or `Esc` to dismiss."
+    let style = MarkdownStyle.fromKit(k)
+        .inlineCodeFont(scale: 1, weight: 530)
+        .inlineCodePad(4)
+        .shortcutKeycaps(s.knobs.get(galleryShortcutSpans) < 0.5)
+    return col().key("md-shortcuts").w(492)
+        .child(MarkdownView<GalleryState>(sample).selectable().style(style).build(k))
+}
 
 // MARK: - Hard Breaks (`stories/hard_breaks.rs`)
 

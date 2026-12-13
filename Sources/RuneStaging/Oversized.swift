@@ -13,10 +13,10 @@ internal enum OversizedStaging: Sendable {
     static let align: Int = 64 << 10
     /// Maximum retained oversized chunks (covers `IN_FLIGHT = 2` pipelining).
     static let keepChunks: Int = 2
-    /// Maximum total bytes retained across oversized free chunks (32 MiB).
-    static let keepBytes: Int = 32 << 20
+    /// Maximum total bytes retained across oversized free chunks (20 MiB).
+    static let keepBytes: Int = 20 << 20
     /// Consecutive flushes without an oversized write before evicting the oversized pool.
-    static let idleFlushes: UInt32 = 60
+    static let idleFlushes: UInt32 = 12
 
     /// Lifecycle state of the oversized staging pool.
     enum State: Sendable, Equatable {

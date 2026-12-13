@@ -9,6 +9,7 @@ public enum OracleGenerator {
             atlasData.append(UInt8((n * 73 + (n / 32) * 19) % 256))
         }
         var primitives: [OraclePrimitive] = []
+        primitives.reserveCapacity(min(records.count, 32))
         for (index, b) in records.prefix(32).enumerated() {
             guard b.count >= 32 else { continue }
             let a = Float(b[9]) / 255.0
@@ -183,9 +184,9 @@ public enum OracleGenerator {
             let t1 = min(t0 + 0.35 + Float(b(1) % 6) * 0.1, 1.0)
             let soft: Float = b(1) % 4 == 0 ? p.params[2] : 0.0
             if b(0) % 4 == 0 {
-                let angle = Float(b(2) % 16) * (Float.pi * 2.0 / 16.0)
-                let dx = sinf(angle)
-                let dy = -cosf(angle)
+                let angle = Float(b(2) % 16) * (OracleMath.pi * 2.0 / 16.0)
+                let (dx, cosine) = OracleMath.sinCos(angle)
+                let dy = -cosine
                 let span = max(abs(dx) * p.rect[2] + abs(dy) * p.rect[3], 1.0)
                 p.uv = [dx / span, dy / span, 0.0, 0.0]
             } else {

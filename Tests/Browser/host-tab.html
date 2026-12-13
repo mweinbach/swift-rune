@@ -1,0 +1,114 @@
+<!doctype html>
+<meta charset="utf-8">
+<button id="before">Before</button><div id="surface"></div><button id="after">After</button>
+<pre id="result">Testing…</pre>
+<script type="module">
+import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { activeElementIn } from '../../Sources/Rune/Resources/Web/rune-web-focus.mjs';
+
+const output = document.querySelector('#result');
+const before = document.querySelector('#before'), after = document.querySelector('#after');
+const surface = document.querySelector('#surface');
+const memory = new WebAssembly.Memory({initial: 8});
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+let index = 0;
+function check(ok, message) { if (!ok) throw Error(message); }
+function write(packet) {
+    const bytes = encoder.encode(JSON.stringify(packet));
+    new Uint8Array(memory.buffer).set(bytes);
+    return bytes.length;
+}
+
+// The runner sends trusted key events. Synthetic KeyboardEvents cannot
+// verify that the browser advances the default focus position exactly once.
+async function press(key) {
+    const released = new Promise(resolve => document.addEventListener('keyup', resolve, {capture:true, once:true}));
+    output.textContent = 'Press ' + key + ' ' + (++index);
+    await released;
+    await frame();
+    await frame();
+}
+
+async function verify(root, field) {
+    const canvas = document.createElement('canvas');
+    canvas.id = 'island';
+    root.append(canvas);
+    let focus = null, redirects = 0;
+    const events = [];
+    const app = mountRuneBrowser(canvas, {exports: {
+        memory, rune_web_enable() {}, __main_void: () => 0, rune_web_frame: () => 0,
+        rune_web_config: () => write({canvasId:'island', preserveHostFocus:true}),
+        rune_web_buffer: () => 0,
+        rune_web_page() {
+            new Float32Array(memory.buffer, 0, 3).set([0, 0, Number(focus !== null)]);
+            return 12;
+        },
+        rune_web_accessibility() {
+            const children = ['a', 'b'].map(key => ({
+                key, path:key, name:key, bounds:[0, 0, 60, 20], actions:['focus'],
+                role:field && key === 'b' ? 'password-input' : 'button',
+                states:key === focus ? ['focused'] : []
+            }));
+            return write({width:300, height:150, root:{key:'root', path:'root', bounds:[0, 0, 300, 150], role:'group', children}});
+        },
+        rune_web_field() {
+            return write({ field:field && focus === 'b' ? {key:'b', label:'Passphrase', secure:true} : null,
+                activate:focus === 'b' });
+        },
+        rune_web_event(length) {
+            const event = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, 0, length)));
+            if (event.kind === 'tab_enter') {
+                focus = event.backward ? 'b' : 'a';
+                events.push(focus);
+                return 1;
+            }
+            if (event.kind === 'key' && event.key === 'Tab') {
+                const end = event.shift ? 'a' : 'b';
+                if (focus === end) { focus = null; return 0; }
+                focus = end;
+                return 1;
+            }
+            if (event.kind === 'canvasBlur' || event.kind === 'fieldBlur') {
+                if (event.escape && ++redirects === 1) { focus = 'a'; return 1; }
+                focus = null;
+            }
+            return 0;
+        }
+    }}, {backend:'cpu'});
+    const active = () => activeElementIn(canvas);
+    try {
+        await app.ready;
+        before.focus();
+        await press('Tab');
+        check(focus === 'a' && active() !== before, 'Failed forward entry ' + events);
+        await press('Tab');
+        check(focus === 'b', 'Second control skipped ' + focus);
+        if (field) check(active().type === 'password', 'Editor proxy did not own focus');
+        await press('Tab');
+        check(focus === null && active() === after, 'Forward exit landed on ' + active()?.outerHTML);
+        await press('Shift+Tab');
+        check(focus === 'b', 'Failed backward entry ' + events);
+        await press('Shift+Tab');
+        check(focus === 'a', 'First control skipped');
+        await press('Shift+Tab');
+        check(focus === null && active() === before, 'Backward exit landed on ' + active()?.outerHTML);
+        await press('Tab');
+        await press('Escape');
+        check(focus === 'a' && active() !== before, 'Escape redirect lost');
+        await press('Escape');
+        check(focus === null && active() === before, 'Escape did not return to prior host control');
+        check(events.join(',') === 'a,b,a', 'Duplicate entry ' + events);
+    } finally {
+        app.dispose();
+        canvas.remove();
+    }
+}
+try {
+    await verify(surface, false);
+    const shadow = surface.attachShadow({mode:'open'});
+    await verify(shadow, false);
+    await verify(shadow, true);
+    output.textContent = 'PASS ' + index + ' trusted keyboard events';
+} catch (error) { output.textContent = 'FAIL ' + error.stack; }
+</script>

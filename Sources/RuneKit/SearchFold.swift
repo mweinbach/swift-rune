@@ -1,5 +1,16 @@
 import Foundation
 
+@inline(__always)
+private func equalASCIIBytes(_ lhs: UInt8, _ rhs: UInt8) -> Bool {
+    if lhs == rhs { return true }
+    // A case pair differs by bit 5, but punctuation must still match literally.
+    return lhs ^ rhs == 0x20 && (0x61...0x7a).contains(lhs | 0x20)
+}
+
+internal func kitASCIIEqual<S: StringProtocol>(_ lhs: S, _ rhs: String) -> Bool {
+    lhs.utf8.elementsEqual(rhs.utf8, by: equalASCIIBytes)
+}
+
 /// Unicode-aware search folding (`rune_kit::search::Fold`):
 /// full case folding (`ß`/`ẞ` -> `ss`, `ς` -> `σ`, `İ` -> `i`, and in Turkish/Azerbaijani `I` -> `ı`),
 /// full-width ASCII & half-width katakana folding (`ＡＰＩ` -> `API`, `ﾃｽﾄ` -> `テスト`),
@@ -22,10 +33,13 @@ public struct SearchFold: Sendable, Equatable, Hashable {
         if text.isEmpty || query.isEmpty {
             return []
         }
-        if text.utf8.allSatisfy({ $0 < 0x80 }) && query.utf8.allSatisfy({ $0 < 0x80 }) && !turkic {
-            let hay = text.lowercased()
-            let needle = query.lowercased()
-            return matchIndicesUTF8(hay: hay, needle: needle)
+        var ranges: [Range<Int>] = []
+        if asciiSearch(text, query) {
+            scan(text, query, insensitive: true) { range in
+                ranges.append(range)
+                return true
+            }
+            return ranges
         }
         let strip = !Self.isAccented(query)
         let (needle, _) = fold(query, strip: strip)
@@ -33,17 +47,11 @@ public struct SearchFold: Sendable, Equatable, Hashable {
             return []
         }
         let (hay, map) = fold(text, strip: strip)
-        let needleLen = needle.utf8.count
-        var ranges: [Range<Int>] = []
-        for matchRange in matchIndicesUTF8(hay: hay, needle: needle) {
-            let f0 = matchRange.lowerBound
-            let f1 = f0 + needleLen
-            guard f0 < map.count, f1 < map.count else { continue }
-            let s0 = map[f0]
-            let s1 = map[f1]
-            if s0 != Int.max && s1 != Int.max && s0 < s1 {
-                ranges.append(s0..<s1)
-            }
+        scan(hay, needle, insensitive: false) { range in
+            let lo = map[range.lowerBound]
+            let hi = map[range.upperBound]
+            if lo != Int.max && hi != Int.max && lo < hi { ranges.append(lo..<hi) }
+            return true
         }
         return ranges
     }
@@ -62,7 +70,11 @@ public struct SearchFold: Sendable, Equatable, Hashable {
     /// Whether `text` contains `query` (trimmed); an empty query matches everything.
     public func contains(_ text: String, query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || !findByteRanges(text, query: trimmed).isEmpty
+        if trimmed.isEmpty { return true }
+        if asciiSearch(text, trimmed) {
+            return scan(text, trimmed, insensitive: true) { _ in false }
+        }
+        return !findByteRanges(text, query: trimmed).isEmpty
     }
 
     // MARK: - Folding internals
@@ -166,7 +178,7 @@ public struct SearchFold: Sendable, Equatable, Hashable {
                 out.unicodeScalars.append(lc)
                 continue
             }
-            let decomposed = Array(String(lc).decomposedStringWithCanonicalMapping.unicodeScalars)
+            let decomposed = String(lc).decomposedStringWithCanonicalMapping.unicodeScalars
             if decomposed.count > 1, let base = decomposed.first, decomposed.dropFirst().allSatisfy(Self.isMark) {
                 out.unicodeScalars.append(base)
             } else {
@@ -225,26 +237,44 @@ public struct SearchFold: Sendable, Equatable, Hashable {
         return voiced.flatMap(Unicode.Scalar.init)
     }
 
-    private func matchIndicesUTF8(hay: String, needle: String) -> [Range<Int>] {
-        let hBytes = Array(hay.utf8)
-        let nBytes = Array(needle.utf8)
-        let nCount = nBytes.count
-        let hCount = hBytes.count
-        guard nCount > 0 && nCount <= hCount else { return [] }
+    private func asciiSearch(_ text: String, _ query: String) -> Bool {
+        !turkic && query.utf8.allSatisfy { $0 < 0x80 } && text.utf8.allSatisfy { $0 < 0x80 }
+    }
 
-        var results: [Range<Int>] = []
-        var i = 0
-        while i <= hCount - nCount {
-            if hBytes[i..<(i + nCount)].elementsEqual(nBytes) {
-                results.append(i..<(i + nCount))
-                i += nCount
-            } else {
-                i += 1
+    /// Visit non-overlapping byte ranges without allocating lowercase copies.
+    /// A caller looking for presence can stop at the first match.
+    @discardableResult
+    private func scan(
+        _ text: String, _ query: String, insensitive: Bool, keepGoing: (Range<Int>) -> Bool
+    ) -> Bool {
+        var haystack = text
+        var needle = query
+        return haystack.withUTF8 { hay in
+            needle.withUTF8 { bytes in
+                let n = bytes.count
+                guard n > 0 && n <= hay.count else { return false }
+                var found = false
+                var i = 0
+                while i <= hay.count - n {
+                    var j = 0
+                    while j < n {
+                        let lhs = hay[i + j], rhs = bytes[j]
+                        if lhs != rhs && !(insensitive && equalASCIIBytes(lhs, rhs)) { break }
+                        j += 1
+                    }
+                    if j == n {
+                        found = true
+                        if !keepGoing(i..<(i + n)) { return true }
+                        i += n
+                    } else {
+                        i += 1
+                    }
+                }
+                return found
             }
         }
-        return results
     }
 }
 
-/// Upstream name alias (`rune_kit::search::Fold`).
+/// Upstream name alias.
 public typealias Fold = SearchFold

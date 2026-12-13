@@ -5,7 +5,17 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('RunePresentation-' + [guid]::N
 [void][IO.Directory]::CreateDirectory($scratch)
 Push-Location $scratch
 try {
-    & clang-cl.exe /nologo /O2 /EHsc /std:c++17 /DNOMINMAX "$bridge/PresentQueue.cpp" "$PSScriptRoot/queue_probe.cpp" /Fe:Probe.exe /link user32.lib gdi32.lib dwmapi.lib d3d11.lib dxgi.lib
+    & clang-cl.exe /nologo /O2 /c /std:c11 "/I$bridge/include" "$bridge/Preferences.c"
+    if ($LASTEXITCODE -ne 0) { throw "Material preferences compilation failed with exit code $LASTEXITCODE" }
+    $sources = @(
+        "$bridge/PresentQueue.cpp", "$bridge/PresentResize.cpp",
+        "$bridge/WindowAcrylic.cpp", "$bridge/WindowAcrylicEffects.cpp", "$PSScriptRoot/queue_probe.cpp"
+    )
+    $libraries = @(
+        'user32.lib', 'gdi32.lib', 'dwmapi.lib', 'd3d11.lib', 'dxgi.lib',
+        'advapi32.lib', 'ole32.lib', 'runtimeobject.lib', 'uuid.lib'
+    )
+    & clang-cl.exe /nologo /O2 /EHsc /std:c++17 /DNOMINMAX @sources Preferences.obj /Fe:Probe.exe /link @libraries
     if ($LASTEXITCODE -ne 0) { throw "Presentation probe build failed with exit code $LASTEXITCODE" }
     $failed = @()
     foreach ($case in 'composition', 'child') {

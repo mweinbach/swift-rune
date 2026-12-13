@@ -94,16 +94,18 @@ struct RunePerfTests {
         if let fds = usage.openFDs {
             #expect(fds >= 3)
             let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runeperf-fd-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: dir) }
             var opened: [FileHandle] = []
+            defer { opened.forEach { try? $0.close() } }
             for i in 0..<8 {
-                let p = dir.appendingPathComponent("runeperf-fd-\(UUID().uuidString)-\(i).tmp")
-                FileManager.default.createFile(atPath: p.path, contents: Data())
-                if let h = FileHandle(forReadingAtPath: p.path) { opened.append(h) }
-                try? FileManager.default.removeItem(at: p)
+                let p = dir.appendingPathComponent("\(i).tmp")
+                try #require(FileManager.default.createFile(atPath: p.path, contents: Data()))
+                opened.append(try FileHandle(forReadingFrom: p))
             }
             let afterFds = RunePerf.sampleUsage().openFDs ?? 0
             #expect(afterFds >= fds + 4)
-            opened.forEach { try? $0.close() }
         }
 
         let snapshot = RunePerf.snapshot()

@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 
 /// Calendar arithmetic for gantt charts, with no time zones: times are milliseconds from
@@ -205,7 +206,8 @@ enum MermaidDate {
                 guard let v = takeNumber(maxDigits: 2) else { return nil }
                 y = 2000 + v
             case "MMMM", "MMM":
-                let lower = rest.lowercased()
+                // Inspect at most the longest English month name.
+                let lower = rest.prefix(9).lowercased()
                 var matched: (Int, Int)? = nil
                 for (k, name) in months.enumerated() {
                     let ln = name.lowercased()
@@ -300,6 +302,7 @@ enum MermaidDate {
     static func format(_ t: Double, fmt: String) -> String {
         let f = fields(t)
         var out = ""
+        out.reserveCapacity(fmt.utf8.count + 16)
         var idx = fmt.startIndex
         while idx < fmt.endIndex {
             let c = fmt[idx]
@@ -334,7 +337,6 @@ enum MermaidDate {
                     out.append(s)
                 }
             }
-            let doy = daysFromCivil(f.y, f.mo, f.d) - daysFromCivil(f.y, 1, 1) + 1
             switch code {
             case "Y": pushNum(f.y, width: 4, defaultPad: "0")
             case "y": pushNum(remEuclid(f.y, 100), width: 2, defaultPad: "0")
@@ -346,7 +348,9 @@ enum MermaidDate {
             case "M": pushNum(Int64(f.mi), width: 2, defaultPad: "0")
             case "S": pushNum(Int64(f.s), width: 2, defaultPad: "0")
             case "L": pushNum(Int64(f.ms), width: 3, defaultPad: "0")
-            case "j": pushNum(doy, width: 3, defaultPad: "0")
+            case "j":
+                let doy = daysFromCivil(f.y, f.mo, f.d) - daysFromCivil(f.y, 1, 1) + 1
+                pushNum(doy, width: 3, defaultPad: "0")
             case "p": out.append(f.h < 12 ? "AM" : "PM")
             case "b": out.append(String(months[f.mo - 1].prefix(3)))
             case "B": out.append(months[f.mo - 1])
@@ -469,3 +473,4 @@ enum MermaidDate {
         }
     }
 }
+#endif

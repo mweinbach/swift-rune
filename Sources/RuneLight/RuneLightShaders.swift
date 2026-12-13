@@ -188,20 +188,75 @@ public enum RuneLightShaders: Sendable {
     }
     """
 
-    public static let fieldShader: String = commonPrelude + """
-    constant float FIELD_CLAMP = 256.0f;
-    constant uint MAX_LOCAL = 256u;
+    public static let fieldShader = fieldSource(streamed: false)
+    public static let streamedFieldShader = fieldSource(streamed: true)
 
-    kernel void field_kernel(
-        constant Frame &F [[buffer(0)]],
-        device const Prim *prims [[buffer(1)]],
-        texture2d<float, access::write> out_field [[texture(0)]],
-        uint2 gid [[thread_position_in_grid]],
-        uint li [[thread_index_in_threadgroup]],
-        uint2 wid [[threadgroup_position_in_grid]]
-    ) {
-        threadgroup uint local_ids[MAX_LOCAL];
-        threadgroup atomic_uint local_n;
+    private static func fieldSource(streamed: Bool) -> String {
+        // The bundled kernel handles one batch. Larger scenes reuse the same
+        // reduction, with every lane participating in all three barriers.
+        let evaluate = """
+        for (uint k = 0u; k < count; k += 1u) {
+            uint i = local_ids[k];
+            Prim pr = prims[i];
+            float2 halfSize = pr.rect.zw * 0.5f;
+            float2 c = pr.rect.xy + halfSize;
+            float2 q0 = abs(p - c) - halfSize;
+            float bd = min(max(q0.x, q0.y), 0.0f) + length(max(q0, float2(0.0f)));
+            if (bd > best && bd > gi) {
+                continue;
+            }
+            float d = sd_rrect(p - c, halfSize, pr.radii);
+            uint fl = flags_of(pr);
+            if ((fl & (F_EMIT | F_HINT)) != 0u) {
+                gi = min(gi, d);
+            }
+            if ((fl & F_OCC) != 0u && (d < best || (d == best && i < best_i))) {
+                best = d;
+                best_i = i;
+                bot = pr.z.x;
+                top = pr.z.y;
+            }
+        }
+    """
+        let jobs = streamed ? """
+        float2 lo = float2(wid * 16u) / F.gs.z;
+        float2 hi = float2(wid * 16u + 16u) / F.gs.z;
+        float2 tc = (lo + hi) * 0.5f;
+        float2 th = (hi - lo) * 0.5f;
+        uint2 fs = uint2(F.sf.zw);
+        bool inBounds = gid.x < fs.x && gid.y < fs.y;
+        float2 p = (float2(gid) + 0.5f) / F.gs.z;
+        float best = FIELD_CLAMP;
+        uint best_i = 0xffffffffu;
+        float bot = 0.0f;
+        float top = 0.0f;
+        float gi = FIELD_CLAMP;
+        uint n = F.counts.x;
+        for (uint base = 0u; base < n; base += MAX_LOCAL) {
+            if (li == 0u) atomic_store_explicit(&local_n, 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint id = base + li;
+            if (id < n) {
+                Prim pr = prims[id];
+                if ((flags_of(pr) & (F_OCC | F_EMIT | F_HINT)) != 0u) {
+                    float2 halfSize = pr.rect.zw * 0.5f;
+                    float2 gap = max(abs(pr.rect.xy + halfSize - tc) - halfSize - th, float2(0.0f));
+                    if (length(gap) < FIELD_CLAMP) {
+                        uint k = atomic_fetch_add_explicit(&local_n, 1u, memory_order_relaxed);
+                        if (k < MAX_LOCAL) local_ids[k] = id;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint count = min(atomic_load_explicit(&local_n, memory_order_relaxed), MAX_LOCAL);
+            if (inBounds) {
+    \(evaluate)
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (n - base <= MAX_LOCAL) break;
+        }
+        if (!inBounds) return;
+    """ : """
         if (li == 0u) {
             atomic_store_explicit(&local_n, 0u, memory_order_relaxed);
         }
@@ -240,31 +295,27 @@ public enum RuneLightShaders: Sendable {
         float bot = 0.0f;
         float top = 0.0f;
         float gi = FIELD_CLAMP;
-        for (uint k = 0u; k < count; k += 1u) {
-            uint i = local_ids[k];
-            Prim pr = prims[i];
-            float2 halfSize = pr.rect.zw * 0.5f;
-            float2 c = pr.rect.xy + halfSize;
-            float2 q0 = abs(p - c) - halfSize;
-            float bd = min(max(q0.x, q0.y), 0.0f) + length(max(q0, float2(0.0f)));
-            if (bd > best && bd > gi) {
-                continue;
-            }
-            float d = sd_rrect(p - c, halfSize, pr.radii);
-            uint fl = flags_of(pr);
-            if ((fl & (F_EMIT | F_HINT)) != 0u) {
-                gi = min(gi, d);
-            }
-            if ((fl & F_OCC) != 0u && (d < best || (d == best && i < best_i))) {
-                best = d;
-                best_i = i;
-                bot = pr.z.x;
-                top = pr.z.y;
-            }
-        }
+    \(evaluate)
+    """
+        return commonPrelude + """
+    constant float FIELD_CLAMP = 256.0f;
+    constant uint MAX_LOCAL = 256u;
+
+    kernel void field_kernel(
+        constant Frame &F [[buffer(0)]],
+        device const Prim *prims [[buffer(1)]],
+        texture2d<float, access::write> out_field [[texture(0)]],
+        uint2 gid [[thread_position_in_grid]],
+        uint li [[thread_index_in_threadgroup]],
+        uint2 wid [[threadgroup_position_in_grid]]
+    ) {
+        threadgroup uint local_ids[MAX_LOCAL];
+        threadgroup atomic_uint local_n;
+    \(jobs)
         out_field.write(float4(best, bot, top, gi), gid);
     }
     """
+    }
 
     public static let shadowShader: String = commonPrelude + """
     inline float4 field_at(texture2d<float> field, sampler samp, constant Frame &F, float2 q) {
@@ -608,7 +659,87 @@ public enum RuneLightShaders: Sendable {
     }
     """
 
-    public static let compositeShader: String = commonPrelude + """
+    /// Precompiled opaque SDR pass and its floating-point/alpha variant.
+    public static let compositeShader = compositeSource(resolve: false)
+    public static let resolvingCompositeShader = compositeSource(resolve: true)
+
+    private static func compositeSource(resolve: Bool) -> String {
+        let curve = resolve ? """
+    constant uint F_ENCODE_SRGB = 4u;
+    constant uint F_RESOLVE_LINEAR = 32u;
+    constant uint F_ALPHA_PREMUL = 64u;
+    constant float SHOULDER_KNEE = 0.8f;
+
+    inline float3 shoulder(float3 x, float headroom) {
+        float h = max(headroom, 1.0f);
+        float k = SHOULDER_KNEE * h;
+        float r = max(h - k, 1e-6f);
+        float3 over = max(x - float3(k), float3(0.0f));
+        return min(x, float3(k)) + r * (float3(1.0f) - exp(-over / r));
+    }
+    """ : """
+    inline float3 shoulder(float3 x) {
+        float k = 0.8f;
+        float3 over = max(x - float3(k), float3(0.0f));
+        return min(x, float3(k)) + (1.0f - k) * (float3(1.0f) - exp(-over / (1.0f - k)));
+    }
+    """
+        let output = resolve ? """
+        bool preserveAlpha = (F.counts.w & F_ALPHA_PREMUL) != 0u;
+        float baseAlpha = preserveAlpha ? saturate(base.a) : 1.0f;
+        float textAlpha = preserveAlpha ? saturate(text.a) : text.a;
+        float3 surfaceSpecular = spec * baseAlpha;
+        float3 lightf = irr + diffuse + gi_irr;
+        float3 col = base.rgb * irr + (base.rgb + float3(F.ext.x * baseAlpha)) * (diffuse + gi_irr) + surfaceSpecular;
+        if (emissive) {
+            col = base.rgb * max(lightf, float3(1.0f)) + surfaceSpecular * 0.25f;
+        }
+        if (unlit) {
+            col = base.rgb;
+            spec = float3(0.0f);
+        }
+
+        float3 tf = unlit ? float3(1.0f) : mix(float3(1.0f), clamp(lightf, float3(F.text.x), float3(F.text.y)), F.text.z);
+        col = col * (1.0f - textAlpha) + text.rgb * tf + spec * textAlpha * F.text.w;
+        col = col + airc * (1.0f - 0.6f * textAlpha);
+
+        float3 o = col * F.ambient.w;
+        if ((F.counts.w & F_RESOLVE_LINEAR) == 0u) {
+            o = shoulder(o, F.ext.z);
+        }
+        float alpha = preserveAlpha ? baseAlpha + textAlpha * (1.0f - baseAlpha) : 1.0f;
+        if ((F.counts.w & F_ENCODE_SRGB) != 0u) {
+            o = to_srgb(o);
+            if (!preserveAlpha || alpha > 0.0f) {
+                float dn = ign(px + float2(F.misc.z * 5.588238f, 0.0f)) + ign(px.yx + float2(17.0f, F.misc.z)) - 1.0f;
+                o += float3(dn / 255.0f);
+            }
+        }
+        return float4(o, alpha);
+    """ : """
+        float3 lightf = irr + diffuse + gi_irr;
+        float3 col = base.rgb * irr + (base.rgb + float3(F.ext.x)) * (diffuse + gi_irr) + spec;
+        if (emissive) {
+            col = base.rgb * max(lightf, float3(1.0f)) + spec * 0.25f;
+        }
+        if (unlit) {
+            col = base.rgb;
+            spec = float3(0.0f);
+        }
+
+        float3 tf = unlit ? float3(1.0f) : mix(float3(1.0f), clamp(lightf, float3(F.text.x), float3(F.text.y)), F.text.z);
+        col = col * (1.0f - text.a) + text.rgb * tf + spec * text.a * F.text.w;
+        col = col + airc * (1.0f - 0.6f * text.a);
+
+        float3 o = shoulder(col * F.ambient.w);
+        if ((F.counts.w & 4u) != 0u) {
+            o = to_srgb(o);
+            float dn = ign(px + float2(F.misc.z * 5.588238f, 0.0f)) + ign(px.yx + float2(17.0f, F.misc.z)) - 1.0f;
+            o = o + float3(dn / 255.0f);
+        }
+        return float4(o, 1.0f);
+    """
+        return commonPrelude + """
     struct CompositeVOut {
         float4 pos [[position]];
     };
@@ -660,11 +791,7 @@ public enum RuneLightShaders: Sendable {
         return a2 / (RL_PI * d * d);
     }
 
-    inline float3 shoulder(float3 x) {
-        float k = 0.8f;
-        float3 over = max(x - float3(k), float3(0.0f));
-        return min(x, float3(k)) + (1.0f - k) * (float3(1.0f) - exp(-over / (1.0f - k)));
-    }
+    \(curve)
 
     inline float3 to_srgb(float3 c) {
         float3 lo = c * 12.92f;
@@ -795,29 +922,10 @@ public enum RuneLightShaders: Sendable {
             airc = airc + flv * F.gi.y;
         }
 
-        float3 lightf = irr + diffuse + gi_irr;
-        float3 col = base.rgb * irr + (base.rgb + float3(F.ext.x)) * (diffuse + gi_irr) + spec;
-        if (emissive) {
-            col = base.rgb * max(lightf, float3(1.0f)) + spec * 0.25f;
-        }
-        if (unlit) {
-            col = base.rgb;
-            spec = float3(0.0f);
-        }
-
-        float3 tf = unlit ? float3(1.0f) : mix(float3(1.0f), clamp(lightf, float3(F.text.x), float3(F.text.y)), F.text.z);
-        col = col * (1.0f - text.a) + text.rgb * tf + spec * text.a * F.text.w;
-        col = col + airc * (1.0f - 0.6f * text.a);
-
-        float3 o = shoulder(col * F.ambient.w);
-        if ((F.counts.w & 4u) != 0u) {
-            o = to_srgb(o);
-            float dn = ign(px + float2(F.misc.z * 5.588238f, 0.0f)) + ign(px.yx + float2(17.0f, F.misc.z)) - 1.0f;
-            o = o + float3(dn / 255.0f);
-        }
-        return float4(o, 1.0f);
+    \(output)
     }
     """
+    }
 
     public static let glassShader: String = """
     #include <metal_stdlib>
@@ -1270,6 +1378,11 @@ public enum RuneLightShaders: Sendable {
         constexpr sampler ssamp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
         float2 sz = float2(float(src.get_width(0)), float(src.get_height(0)));
         float2 uv = in.pos.xy * 2.0f / sz;
+    \(pyramidTaps)
+    }
+    """
+
+    private static let pyramidTaps = """
         float2 t = 1.0f / sz;
         float3 a = src.sample(ssamp, uv + t * float2(-2.0f, -2.0f), level(0.0f)).rgb;
         float3 b = src.sample(ssamp, uv + t * float2(0.0f, -2.0f), level(0.0f)).rgb;
@@ -1286,10 +1399,44 @@ public enum RuneLightShaders: Sendable {
         float3 m = src.sample(ssamp, uv + t * float2(1.0f, 1.0f), level(0.0f)).rgb;
         float3 o = e * 0.125f + (a + c + g + i) * 0.03125f + (b + d + f + h) * 0.0625f + (j + k + l + m) * 0.125f;
         return float4(o, 1.0f);
+    """
+
+    /// A level with odd source dimensions or a one-pixel axis cannot use
+    /// the exact 2:1 texture-coordinate shortcut from the bundled pass.
+    public static let normalizedPyramidShader = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Downsample {
+        float4 pos [[position]];
+        float2 uv;
+    };
+
+    vertex Downsample pyramid_vertex(uint vi [[vertex_id]]) {
+        float2 p = float2(float((vi << 1u) & 2u), float(vi & 2u));
+        Downsample out;
+        out.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+        out.uv = float2(p.x, 1.0f - p.y);
+        return out;
+    }
+
+    fragment float4 pyramid_fragment(Downsample in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+        constexpr sampler ssamp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+        float2 sz = float2(float(src.get_width(0)), float(src.get_height(0)));
+        float2 uv = in.uv;
+    \(pyramidTaps)
     }
     """
 
-    public static var resourceBundle: Bundle { Bundle.module }
+    public static var resourceBundle: Bundle {
+        #if os(macOS)
+        return installedResources
+        #else
+        return .module
+        #endif
+    }
+    #if os(macOS)
+    private static let installedResources = Bundle.installedModule("RuneLight", fallback: .module)
+    #endif
 
     /// Cross-platform list of all built-in MSL shader sources for GPU-free hash verification.
     public static var builtinShaderSources: [(name: String, source: String, requiredFunction: String)] {

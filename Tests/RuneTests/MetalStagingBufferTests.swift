@@ -128,5 +128,47 @@ struct MetalStagingBufferTests {
         }
         #expect(differingPixels == 0)
     }
+
+    @Test("Backdrop blur draws the same pixels with a sampled copy or blit encoder")
+    func backdropBlurCopyFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let white = SIMD4<Float>(repeating: 1)
+        let frame = RenderFrame(width: 64, height: 32, instances: [
+            rectangle([1, 1, 31, 30], white),
+            RenderInstance(rect: [5, 4, 54, 24], fill: white, params: [3, KIND_BACKDROP_BLUR, 0, 1])
+        ])
+        func draw(preferBlit: Bool, sampleable: Bool) throws -> [UInt8] {
+            let renderer = try MetalRenderer(device: device)
+            renderer.setPreferBackdropBlit(preferBlit)
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm_srgb, width: frame.width, height: frame.height, mipmapped: false
+            )
+            descriptor.usage = [.renderTarget]
+            if sampleable { descriptor.usage.insert(.shaderRead) }
+            descriptor.storageMode = .private
+            let target = try #require(device.makeTexture(descriptor: descriptor))
+            let command = try #require(renderer.commandQueue.makeCommandBuffer())
+            try renderer.encodeUI(frame: frame, into: target, commandBuffer: command).get()
+            let path = renderer.renderEngine.backdropBlur?.copier.lastPath
+            #expect(path == (sampleable && preferBlit ? .renderPassBlit : .copyTexture))
+            let row = frame.width * 4
+            let output = try #require(device.makeBuffer(length: row * frame.height, options: .storageModeShared))
+            let read = try #require(command.makeBlitCommandEncoder())
+            read.copy(from: target, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: frame.width, height: frame.height, depth: 1),
+                      to: output, destinationOffset: 0, destinationBytesPerRow: row,
+                      destinationBytesPerImage: output.length)
+            read.endEncoding()
+            try commit(command)
+            return Array(UnsafeRawBufferPointer(start: output.contents(), count: output.length))
+        }
+        let blit = try draw(preferBlit: true, sampleable: true)
+        let copy = try draw(preferBlit: false, sampleable: true)
+        let fallback = try draw(preferBlit: true, sampleable: false)
+        #expect((1..<255).contains(blit[(16 * frame.width + 32) * 4]))
+        let identical = blit == copy && copy == fallback
+        #expect(identical)
+    }
 }
 #endif

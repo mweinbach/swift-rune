@@ -13,6 +13,9 @@ public final class HotPluginBox: @unchecked Sendable {
     public private(set) var generation: UInt64
     public var lastReloadMs: Double = 0
     public var lastMigrationError: String? = nil
+    #if DEBUG && (os(Linux) || os(macOS) || os(Windows))
+    fileprivate var developmentChannel: HotDevelopmentChannel?
+    #endif
 
     public init(plugin: any HotViewPlugin, generation: UInt64 = 1) {
         self.plugin = plugin
@@ -200,7 +203,7 @@ public enum HotHostApp {
         dark: Bool? = nil
     ) -> App<HotPluginBox> {
         let box = HotPluginBox(plugin: initialPlugin, generation: 1)
-        return App<HotPluginBox>(
+        let app = App<HotPluginBox>(
             initialPlugin.windowTitle,
             size: size,
             init: { box },
@@ -215,6 +218,28 @@ public enum HotHostApp {
             state.plugin.poll(now: now, tx: &tx)
         }
         .dark(dark)
+        #if DEBUG && (os(Linux) || os(macOS) || os(Windows))
+        let env = ProcessInfo.processInfo.environment
+        if env["RUNE_DEV_HOT"] == "1", let path = env[HotDevelopmentNotice.environmentKey], !path.isEmpty {
+            do {
+                box.developmentChannel = try HotDevelopmentChannel(
+                    directory: URL(fileURLWithPath: path, isDirectory: true),
+                    identifier: initialPlugin.pluginIdentifier, handle: app.handle()
+                )
+            } catch {
+                FileHandle.standardError.write(Data("rune dev: live reload unavailable: \(error)\n".utf8))
+            }
+        }
+        if env[DevState.stateFileEnv] != nil {
+            return app.devState(save: { state in
+                (try? state.plugin.snapshotStateData()).map(Array.init) ?? []
+            }, restore: { state, bytes in
+                do { try state.plugin.restoreStateData(bytes.isEmpty ? nil : Data(bytes)) }
+                catch { state.lastMigrationError = error.localizedDescription }
+            })
+        }
+        #endif
+        return app
     }
 
     public static func makeRuntime(

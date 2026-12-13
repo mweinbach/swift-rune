@@ -81,7 +81,7 @@ extension Kit {
                 .shadows(shadowLayers(elevation.floating))
                 .z(80)
                 .transition(Transition.scale(0.95).kitRules(small: true).spring(motion.overlay))
-                .child(text(tooltipText).font(ty.smallMedium).color(c.textInverse).noWrap())
+                .child(Rune.text(tooltipText).font(ty.smallMedium).color(c.textInverse).noWrap())
 
             switch placement {
             case .top:
@@ -168,7 +168,7 @@ extension Kit {
             case .section(let title):
                 list = list.child(
                     row().key("\(key)-sec-\(idx)").px(8).py(4)
-                        .child(text(title).font(ty.smallMedium).color(c.textFaint))
+                        .child(Rune.text(title).font(ty.smallMedium).color(c.textFaint))
                 )
 
             case let .item(id, label, shortcut, svg, destructive, disabled, onSelect):
@@ -187,7 +187,7 @@ extension Kit {
                 if let svg {
                     itemRow = itemRow.child(icon(svg, size: 14).color(destructive ? c.danger.fg : c.iconMuted))
                 }
-                itemRow = itemRow.child(text(label).font(ty.ui).color(fgCol).grow(1).ellipsis())
+                itemRow = itemRow.child(Rune.text(label).font(ty.ui).color(fgCol).grow(1).ellipsis())
                 if let shortcut, !shortcut.isEmpty {
                     itemRow = itemRow.child(keybind(shortcut, variant: .subtle))
                 }
@@ -232,7 +232,7 @@ extension Kit {
             .hover(c.hover)
             .focusRing(c.borderFocus)
             .onClick { s, _ in onToggleOpen(&s, !isOpen) }
-            .child(text(selectedLabel).font(ty.ui).color(selected == nil ? c.textFaint : c.textBase).ellipsis())
+            .child(Rune.text(selectedLabel).font(ty.ui).color(selected == nil ? c.textFaint : c.textBase).ellipsis())
             .child(icon(KitIcons.chevronDown, size: 14).color(c.iconMuted))
 
         var root: El<State> = col().key(key).wFull().child(trigger)
@@ -255,7 +255,7 @@ extension Kit {
 
             if filtered.isEmpty {
                 popup = popup.child(
-                    row().px(8).py(8).child(text("No matches").font(ty.small).color(c.textFaint))
+                    row().px(8).py(8).child(Rune.text("No matches").font(ty.small).color(c.textFaint))
                 )
             } else {
                 for opt in filtered {
@@ -290,9 +290,9 @@ extension Kit {
         trailing: El<State>? = nil
     ) -> El<State> {
         var titleCol: El<State> = row().gap(8).itemsCenter()
-            .child(text(title).font(ty.uiMedium).color(c.textBase).noWrap())
+            .child(Rune.text(title).font(ty.uiMedium).color(c.textBase).noWrap())
         if let subtitle, !subtitle.isEmpty {
-            titleCol = titleCol.child(text(subtitle).font(ty.small).color(c.textFaint).noWrap())
+            titleCol = titleCol.child(Rune.text(subtitle).font(ty.small).color(c.textFaint).noWrap())
         }
 
         return row()
@@ -308,18 +308,36 @@ extension Kit {
             .child(trailing)
     }
 
-    /// Body text inheriting page typography (`overlay::body_text`).
-    public func bodyText<State>(_ content: String) -> El<State> {
+    private var documentStyle: TextStyle {
         var style = ty.ui
-        style.letterSpacing = 0.0
-        return text(content).font(style.lh(24.0)).color(c.stdText)
+        style.letterSpacing = 0
+        return style.lh(textSize(24))
     }
 
-    /// Overlay text inheriting strong document ink (`overlay::overlay_text`).
+    public func bodyText<State>(_ content: String) -> El<State> {
+        Rune.text(content).font(documentStyle).color(c.stdText)
+    }
+
+    @_disfavoredOverload
+    public func bodyText<State>(_ content: TextStr) -> El<State> {
+        Rune.text(content).font(documentStyle).color(c.stdText)
+    }
+
+    public func bodyText<State>(_ content: SharedText) -> El<State> {
+        Rune.text(content).font(documentStyle).color(c.stdText)
+    }
+
     public func overlayText<State>(_ content: String) -> El<State> {
-        var style = ty.ui
-        style.letterSpacing = 0.0
-        return text(content).font(style.lh(24.0)).color(c.textStrong)
+        Rune.text(content).font(documentStyle).color(c.textStrong)
+    }
+
+    @_disfavoredOverload
+    public func overlayText<State>(_ content: TextStr) -> El<State> {
+        Rune.text(content).font(documentStyle).color(c.textStrong)
+    }
+
+    public func overlayText<State>(_ content: SharedText) -> El<State> {
+        Rune.text(content).font(documentStyle).color(c.textStrong)
     }
 
     /// Sidebar shell container with header, sections, and optional footer (`Kit::sidebar`).
@@ -373,6 +391,7 @@ public struct TooltipStyle: Sendable {
     public var keys: (fill: Color, ink: Color)
     /// The positioner's line it sits on, for the `inline-flex` appearances (`#1370`).
     public var line: TextStyle?
+    private var textScale: Float = 1
 
     public init(
         fill: Color,
@@ -406,7 +425,7 @@ public struct TooltipStyle: Sendable {
 
     public static func fromKit(_ k: Kit, _ appearance: TooltipAppearance = .compact) -> TooltipStyle {
         let c = k.c
-        let positionerLine = TextStyle(size: 13.0, weight: 400.0, lineHeight: 24.0, family: k.ty.smallMedium.family)
+        let positionerLine = k.text(TextStyle(size: 13, weight: 400, lineHeight: 24, family: k.ty.smallMedium.family))
         var style = TooltipStyle(
             fill: c.layer01,
             border: nil,
@@ -420,6 +439,7 @@ public struct TooltipStyle: Sendable {
             keys: (c.layer03, c.textMuted),
             line: positionerLine
         )
+        style.textScale = k.textScale()
         switch appearance {
         case .compact:
             return style
@@ -511,13 +531,13 @@ public struct TooltipStyle: Sendable {
     public func helpLook() -> HelpLook {
         let (ringW, ringCol) = borderSpec ?? (0.0, .transparent)
         let keyFont = TextStyle(
-            size: 11.0,
-            weight: 530.0,
-            lineHeight: 11.0,
-            letterSpacing: 0.05,
+            size: 11 * textScale,
+            weight: 530,
+            lineHeight: 11 * textScale,
+            letterSpacing: 0.05 * textScale,
             family: fontValue.family
         ).features("'tnum' 1, 'lnum' 1")
-        var look = HelpLook.system(dark: false)
+        let look = HelpLook.system(dark: false)
             .fill(fillColor)
             .ink(inkColor)
             .ring(ringW, ringCol)
@@ -533,19 +553,10 @@ public struct TooltipStyle: Sendable {
             .onFocus(true)
             .fade(enter: 0.12, exit: 0.08, scale: 0.96)
             .keycaps(fill: keys.fill, ink: keys.ink, font: keyFont, upper: true)
-            .keycapShape(height: 14.0, padX: 4.0, radius: 2.0, gap: 2.0, lead: 6.0)
+            .keycapShape(height: 14 * textScale, padX: 4.0, radius: 2.0, gap: 2.0, lead: 6.0)
             .rowGap(6.0)
-        // Compact and large tooltips sit on their positioner's 13/24 line (`#1370`): under the
-        // trigger the tooltip drops until its first row's baseline meets the strut line's baseline.
-        if let strut = line {
-            let strutLH = strut.lineHeight ?? (strut.size * 1.4)
-            let fontLH = fontValue.lineHeight ?? (fontValue.size * 1.4)
-            let strutBaseline = strutLH * 0.5 + strut.size * 0.35
-            let fontBaseline = fontLH * 0.5 + fontValue.size * 0.35
-            let rowBase = paddingValue.y + fontBaseline
-            let drop = max(0.0, (strutBaseline - rowBase).rounded())
-            look.gapBelow = 4.0 + drop
-        }
+        // Match real font baselines after shaping the first row and its keycaps.
+        if let line { return look.sitOnLine(line) }
         return look
     }
 }
@@ -624,24 +635,27 @@ public struct Tooltip<State> {
     }
 
     public func render(style: TooltipStyle, layer: inout [El<State>]) -> El<State> {
-        let anchorKey = "\(key)-trigger"
-        if !isOpen {
-            var rowWrap: El<State> = row().key(anchorKey)
-            if let triggerEl { rowWrap = rowWrap.child(triggerEl) }
-            return rowWrap
-        }
+        var tip = Headless.Tooltip<State>(key).open(isOpen)
+            .floating(FloatingPlacement(placementValue).gap(4))
+        if let triggerEl { tip = tip.trigger(triggerEl) }
+        guard isOpen else { return tip.build(&layer) }
 
-        let words: [String] = value.compactMap { item in
-            switch item {
-            case .text(let s, _): return s
-            case .el: return nil
+        var textCount = 0
+        var textBytes = 0
+        for case .text(let label, _) in value {
+            textCount += 1
+            textBytes += label.utf8.count
+        }
+        if textCount > 0 {
+            var description = ""
+            description.reserveCapacity(textBytes + textCount - 1)
+            var first = true
+            for case .text(let label, _) in value {
+                if !first { description.append(" ") }
+                description.append(label)
+                first = false
             }
-        }
-        let described = words.joined(separator: " ")
-
-        var triggerWrap: El<State> = row().key(anchorKey)
-        if let triggerEl {
-            triggerWrap = triggerWrap.child(described.isEmpty ? triggerEl : triggerEl.description(described))
+            tip = tip.label(description)
         }
 
         let children: [El<State>] = value.map { item in
@@ -662,14 +676,9 @@ public struct Tooltip<State> {
         }
 
         var body: El<State> = row()
-            .key("\(key)-tooltip")
-            .role(.tooltip)
             .itemsCenter()
             .gap(6.0)
             .children(children)
-        if !described.isEmpty {
-            body = body.label(described)
-        }
         if let w = style.maxWidthValue {
             body = body.maxW(w)
         }
@@ -685,17 +694,12 @@ public struct Tooltip<State> {
             body = body.shadows(style.shadowLayers)
         }
 
-        layer.append(
-            PopoverAnchor.anchorWith(
-                motion: style.motionValue,
-                content: body,
-                anchor: anchorKey,
-                placement: placementValue,
-                gap: 4.0
-            )
+        let (side, align) = placementValue.split()
+        body = body
+            .transition(Transition.scale(0.96, anchor: PopoverAnchor.anchorOrigin(side: side, align: align)))
+            .tokenMotion(style.motionValue)
             .z(80)
-        )
-        return triggerWrap
+        return tip.content(body).build(&layer)
     }
 }
 

@@ -117,6 +117,8 @@ struct AndroidInputHostTests {
         _ = runtime.frame(at: 0)
         AndroidMotionTranslator.dispatch(.init(action: .scroll, isMouse: true, xPx: 20, yPx: 20,
                                               hScroll: 1, vScroll: -2), to: runtime, density: 2, at: 0.1)
-        #expect(runtime.state == Vec2(WheelDistance.linePoints, -2 * WheelDistance.linePoints))
+        // Android HSCROLL is right-positive, opposite Rune's content delta.
+        // Missing platform factors default to 64 dp per tick.
+        #expect(runtime.state == Vec2(-64, -128))
     }
 }

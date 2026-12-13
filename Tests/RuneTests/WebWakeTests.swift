@@ -9,12 +9,12 @@ struct WebWakeTests {
         let host = WebAppHost(spec: spec)
         let session = WebBrowserSession(host)
         _ = try session.renderFrame(at: 0)
-        #expect(session.nextDelay(at: 0) == .infinity)
+        #expect(session.nextDelay(at: 0) == WindowRestMachine.restAfter)
         host.runtime.wakeAt(0.25)
         #expect(session.nextDelay(at: 0.10) == 0.15)
         #expect(try session.renderFrame(at: 0.24) == nil)
         #expect(try session.renderFrame(at: 0.25) != nil)
-        #expect(session.nextDelay(at: 0.25) == .infinity)
+        #expect(session.nextDelay(at: 0.25) == WindowRestMachine.restAfter)
     }
 
     @MainActor @Test("AppHandle state updates reach GPU and reference frames in order")

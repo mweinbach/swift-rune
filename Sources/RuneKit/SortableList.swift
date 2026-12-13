@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitSortable
 import Foundation
 import Rune
 
@@ -36,6 +37,17 @@ public struct SortableItem<State> {
     var id: String
     var label: String
     var content: El<State>
+    var handleContent: ((SortableHandle<State>) -> El<State>)?
+    var ghostContent: (() -> El<State>)?
+    var descriptionText: String?
+    var isSelected = false
+    var isDraggable = true
+    var dropOnto: Bool?
+    var treeLevel: Int?
+    var isExpanded: Bool?
+    var position: (Int, Int)?
+    var press: TxHandler?
+    var doublePress: TxHandler?
 
     /// Creates a sortable item with a stable `id`, accessible `label` (used for screen-reader
     /// announcements and `El.label`), and arbitrary `content` element.
@@ -51,6 +63,7 @@ public struct SortableItem<State> {
 public struct SortableGroup<State> {
     var id: String
     var label: String
+    var descriptionText: String?
     var headerEl: El<State>?
     var isCollapsed: Bool
     var emptyPlaceholderEl: El<State>?
@@ -116,6 +129,8 @@ public struct SortableList<State> {
     private var key: String
     private var labelText: String?
     private var content: ListContent
+    private var virtualSpec: SortableVirtualSpec<State>?
+    private var virtualOptions = SortableVirtualOptions<State>()
     private var gapValue: Float
     private var groupGapValue: Float
     private var scrollSpec: ScrollSpec?
@@ -124,6 +139,23 @@ public struct SortableList<State> {
     private var snapshot: SortableState
     private var access: SortableStateAccess<State>?
     private var onMoveFn: SortableMoveHandler<State>?
+    private var treeMode = false
+    private var presentation = SortableDragPresentation.lift
+    private var lockGhostX: Bool?
+    private var clampGhost: Bool?
+    private var inlinePreview = true
+    private var allowOnto = false
+    private var motionSpring: Spring?
+    private var disableScrollAnchor = false
+    private var automaticScroll = true
+    private var onLayout: LayoutHandler?
+    private var onViewportLayout: LayoutHandler?
+    private var decorate: ((El<State>) -> El<State>)?
+    private var onMoveMultiFn: ((inout State, SortableMultiMove, inout Tx) -> Void)?
+    private var onDropOntoFn: ((inout State, SortableDropOnto, inout Tx) -> Void)?
+    private var canDropOntoFn: ((State, [String], String) -> Bool)?
+    private var onDragStartFn: ((inout State, inout Tx) -> Void)?
+    private var labelProvider: SortableLabels?
 
     /// Creates a sortable list keyed `key`.
     public init(_ key: String) {
@@ -150,6 +182,7 @@ public struct SortableList<State> {
     /// Populates a flat (ungrouped) sortable list.
     public func items<Items: Sequence>(_ items: Items) -> Self where Items.Element == SortableItem<State> {
         var c = self
+        c.virtualSpec = nil
         switch c.content {
         case .flat(var v):
             v.append(contentsOf: items)
@@ -163,6 +196,7 @@ public struct SortableList<State> {
     /// Appends one item to a flat (ungrouped) sortable list.
     public func item(_ item: SortableItem<State>) -> Self {
         var c = self
+        c.virtualSpec = nil
         switch c.content {
         case .flat(var v):
             v.append(item)
@@ -176,6 +210,7 @@ public struct SortableList<State> {
     /// Populates a grouped sortable list.
     public func groups<Groups: Sequence>(_ groups: Groups) -> Self where Groups.Element == SortableGroup<State> {
         var c = self
+        c.virtualSpec = nil
         switch c.content {
         case .grouped(var v):
             v.append(contentsOf: groups)
@@ -189,6 +224,7 @@ public struct SortableList<State> {
     /// Appends one group to a grouped sortable list.
     public func group(_ group: SortableGroup<State>) -> Self {
         var c = self
+        c.virtualSpec = nil
         switch c.content {
         case .grouped(var v):
             v.append(group)
@@ -216,6 +252,7 @@ public struct SortableList<State> {
     /// Wraps the list in a built-in vertical scroll viewport wired for edge auto-scroll.
     public func scrollable(_ on: Bool) -> Self {
         var c = self
+        c.automaticScroll = false
         c.scrollSpec = on ? ScrollSpec() : nil
         return c
     }
@@ -224,6 +261,7 @@ public struct SortableList<State> {
     /// edge auto-scroll.
     public func scroll(_ spec: ScrollSpec) -> Self {
         var c = self
+        c.automaticScroll = false
         c.scrollSpec = spec
         return c
     }
@@ -273,79 +311,304 @@ public struct SortableList<State> {
         return c
     }
 
-    /// Builds the sortable list element.
-    public func build(_ k: Kit) -> El<State> {
-        let measure = SortableMeasure.forList(key)
-        let activeScrollKey: String? = scrollSpec != nil ? RuneKit.scrollViewportKey(key) : externalScrollKey
+    private func with(_ change: (inout Self) -> Void) -> Self {
+        var copy = self
+        change(&copy)
+        return copy
+    }
 
-        var measuredGroups: [SortableMeasuredGroup] = []
-        let staticLayout = Self.buildStaticLayout(content)
-        var bodyChildren: [El<State>] = []
+    /// Build rows lazily in a vertical viewport. IDs must be unique and
+    /// remain stable across moves. The row builder is only called on demand.
+    public func virtualRows(
+        count: Int, estimatedRowHeight: Float,
+        id: @escaping (State, Int) -> String, build: @escaping (State, Int) -> SortableItem<State>
+    ) -> Self {
+        with {
+            $0.content = .flat([])
+            let estimate = estimatedRowHeight.isFinite ? max(1, estimatedRowHeight) : 32
+            $0.virtualSpec = .init(count: max(0, count), estimate: estimate, id: id, build: build)
+        }
+    }
 
-        switch content {
-        case .flat(let items):
-            let bodyRect = Live<SIMD4<Float>>(SIMD4<Float>(repeating: 0))
-            let (groupEl, measuredItems) = buildItemsColumn(
-                groupId: nil,
-                items: items,
-                bodyRect: bodyRect,
-                measure: measure,
-                scrollKey: activeScrollKey,
-                staticLayout: staticLayout,
-                k: k
-            )
-            measuredGroups.append(
-                SortableMeasuredGroup(
-                    id: nil,
-                    label: "",
-                    collapsed: false,
-                    headerRect: nil,
-                    bodyRect: bodyRect,
-                    items: measuredItems
-                )
-            )
-            bodyChildren.append(groupEl)
-        case .grouped(let groups):
-            for group in groups {
-                let (groupEl, mg) = buildGroup(
-                    group,
-                    measure: measure,
-                    activeScrollKey: activeScrollKey,
-                    staticLayout: staticLayout,
-                    k: k
-                )
-                measuredGroups.append(mg)
-                bodyChildren.append(groupEl)
+    public func virtualRows(
+        _ count: Int, _ estimatedRowHeight: Float,
+        id: @escaping (State, Int) -> String, build: @escaping (State, Int) -> SortableItem<State>
+    ) -> Self {
+        virtualRows(count: count, estimatedRowHeight: estimatedRowHeight, id: id, build: build)
+    }
+
+    public func virtualRowHeights(_ height: @escaping (State, Int) -> Float?) -> Self {
+        with { $0.virtualOptions.height = height }
+    }
+
+    public func virtualOverscan(_ overscan: Float, _ edge: Float = 0) -> Self {
+        guard overscan.isFinite && edge.isFinite else { return self }
+        return with { $0.virtualOptions.overscan = (overscan, edge) }
+    }
+
+    public func virtualRowsVersion<H: Hashable>(_ version: H) -> Self {
+        with { $0.virtualOptions.version = AnyHashable(version) }
+    }
+
+    /// Include selected rows even when they are offscreen and lack a mounted item.
+    public func virtualSelected(_ selected: @escaping (State, Int) -> Bool) -> Self {
+        with { $0.virtualOptions.selected = selected }
+    }
+
+    /// Offscreen counterpart of the row's draggable flag.
+    public func virtualDraggable(_ draggable: @escaping (State, Int) -> Bool) -> Self {
+        with { $0.virtualOptions.draggable = draggable }
+    }
+
+    public func revealSelected(_ enabled: Bool = true) -> Self {
+        with { $0.virtualOptions.reveal = enabled }
+    }
+
+    /// Pass the model item ID here, without the list key prefix. Explicit nil
+    /// clears the reveal target instead of scanning for a selected row.
+    public func virtualSelectedRow(_ itemId: String?) -> Self {
+        with { $0.virtualOptions.selectedRow = .some(itemId) }
+    }
+
+    public func onVisibleRows(_ handler: @escaping (inout State, Range<Int>) -> Bool) -> Self {
+        with { $0.virtualOptions.visible = handler }
+    }
+
+    public func decorateVirtualBody(_ decorator: @escaping (El<State>) -> El<State>) -> Self {
+        with { $0.virtualOptions.decorate = decorator }
+    }
+
+    /// Use tree and treeitem semantics while keeping drag positions in the flat displayed order.
+    public func tree(_ enabled: Bool = true) -> Self { with { $0.treeMode = enabled } }
+    public func noScrollAnchor() -> Self { with { $0.disableScrollAnchor = true } }
+    public func dragPresentation(_ style: SortableDragPresentation) -> Self { with { $0.presentation = style } }
+    public func allowDropOnto(_ allow: Bool = true) -> Self { with { $0.allowOnto = allow } }
+    public func motion(_ spring: Spring) -> Self { with { $0.motionSpring = spring } }
+    public func labels(_ names: @escaping (SortableLabel) -> String?) -> Self { with { $0.labelProvider = names } }
+
+    public func onLayoutTx(_ handler: @escaping (inout State, [Float], inout Tx) -> Void) -> Self {
+        with { $0.onLayout = LayoutHandler(handler) }
+    }
+
+    public func onViewportLayoutTx(_ handler: @escaping (inout State, [Float], inout Tx) -> Void) -> Self {
+        with { $0.onViewportLayout = LayoutHandler(handler) }
+    }
+
+    public func decorateScrollViewport(_ decorator: @escaping (El<State>) -> El<State>) -> Self {
+        with { $0.decorate = decorator }
+    }
+
+    /// When installed, this callback receives both single- and multiple-row moves.
+    public func onMoveMulti(_ handler: @escaping (inout State, SortableMultiMove) -> Void) -> Self {
+        onMoveMultiTx { state, move, _ in handler(&state, move) }
+    }
+
+    public func onMoveMultiTx(_ handler: @escaping (inout State, SortableMultiMove, inout Tx) -> Void) -> Self {
+        with { $0.onMoveMultiFn = handler }
+    }
+
+    public func onDropOnto(_ handler: @escaping (inout State, SortableDropOnto) -> Void) -> Self {
+        onDropOntoTx { state, target, _ in handler(&state, target) }
+    }
+
+    public func onDropOntoTx(_ handler: @escaping (inout State, SortableDropOnto, inout Tx) -> Void) -> Self {
+        with { $0.onDropOntoFn = handler }
+    }
+
+    /// Re-evaluated at release, even when the pointer has stayed still.
+    public func canDropOnto(_ predicate: @escaping (State, [String], String) -> Bool) -> Self {
+        with { $0.canDropOntoFn = predicate }
+    }
+
+    public func onDragStart(_ handler: @escaping (inout State) -> Void) -> Self {
+        onDragStartTx { state, _ in handler(&state) }
+    }
+
+    public func onDragStartTx(_ handler: @escaping (inout State, inout Tx) -> Void) -> Self {
+        with { $0.onDragStartFn = handler }
+    }
+
+    private struct BuildContext {
+        let style: SortableItemStyle
+        let handlers: SortableDragHandlers<State>?
+        let layout: SortableLayout
+        let selected: [String]?
+    }
+
+    private func selectedIds() -> [String]? {
+        var ids: [String] = []
+        var seen: Set<String> = []
+        func collect(_ items: [SortableItem<State>]) {
+            for item in items where item.isSelected && item.isDraggable && seen.insert(item.id).inserted {
+                ids.append(item.id)
             }
         }
+        switch content {
+        case .flat(let items): collect(items)
+        case .grouped(let groups):
+            for group in groups { collect(group.itemsList) }
+        }
+        return ids.count > 1 ? ids : nil
+    }
 
+    /// Keep the preview aligned with the source item's leading x position.
+    public func ghostLockX(_ enabled: Bool = true) -> Self { with { $0.lockGhostX = enabled } }
+
+    /// Keep the entire ghost inside the scroll viewport, or list if unscrolled.
+    public func ghostClampToViewport(_ enabled: Bool = true) -> Self { with { $0.clampGhost = enabled } }
+
+    /// Disable inline previews to build one later in an overlay using buildGhost.
+    public func inlineGhost(_ enabled: Bool = true) -> Self { with { $0.inlinePreview = enabled } }
+
+    /// Build the list, its optional scroll host and its live drag preview.
+    public func build(_ k: Kit) -> El<State> {
+        buildInner(k, inline: inlinePreview, cacheDetached: !inlinePreview).list
+    }
+
+    /// Return the optional overlay separately so it can escape ancestor clips.
+    public func buildWithGhost(_ k: Kit) -> (list: El<State>, ghost: El<State>?) {
+        buildInner(k, inline: false, cacheDetached: false)
+    }
+
+    public func buildLayered(_ k: Kit, layer: inout [El<State>]) -> El<State> {
+        let result = buildWithGhost(k)
+        if let ghost = result.ghost { layer.append(ghost) }
+        return result.list
+    }
+
+    /// Resolve an active drag preview independently of the list. Use
+    /// watchGhostHost on a non-window-sized overlay to supply its origin.
+    public func buildGhost(_ k: Kit) -> El<State>? {
+        let style = SortableItemStyle(listKey: key, gap: gapValue, presentation: presentation,
+                                      listSpring: motionSpring ?? k.motion.control, snapshot: snapshot, kit: k)
+        guard let id = style.pointerId else { return nil }
+        let measure = SortableMeasure.forList(key)
+        measure.configureHost(inline: false, localScroll: false, externalScroll: false)
+        measure.configureGhost(lockX: lockGhostX, clamp: clampGhost, preserveDefaults: true)
+        var resolved: SortablePendingGhost<State>?
+        if case .ghost(let alpha, _) = presentation {
+            let item: SortableItem<State>?
+            switch content {
+            case .flat(let items): item = items.first { $0.id == id }
+            case .grouped(let groups):
+                item = groups.lazy.flatMap { $0.itemsList }.first { $0.id == id }
+            }
+            if let item {
+                resolved = .init(id: id, payload: item.ghostPayload(item.resolved(.init())), opacity: alpha)
+            }
+        }
+        if resolved == nil { resolved = measure.pending(id) }
+        if resolved == nil, case .ghost(let alpha, _) = presentation,
+           let preview = SortableVirtualMeasure<State>.current(key).preview, preview.id == id {
+            resolved = .init(id: id, payload: preview.payload, opacity: alpha)
+        }
+        guard let resolved else { return nil }
+        return style.ghost(resolved.payload.content, opacity: resolved.opacity, measure: measure,
+                           isCustom: resolved.payload.isCustom)
+    }
+
+    private func buildInner(
+        _ k: Kit, inline: Bool, cacheDetached: Bool
+    ) -> (list: El<State>, ghost: El<State>?) {
+        let measure = SortableMeasure.forList(key)
+        let automatic = automaticScroll && virtualSpec != nil && externalScrollKey == nil
+        let scroll = scrollSpec ?? (automatic ? ScrollSpec() : nil)
+        let scrollKey = scroll != nil ? RuneKit.scrollViewportKey(key) : externalScrollKey
+        measure.configureHost(inline: inline, localScroll: scroll != nil, externalScroll: externalScrollKey != nil)
+        measure.configureGhost(lockX: lockGhostX, clamp: clampGhost)
+        let spring = motionSpring ?? k.motion.control
+        let style = SortableItemStyle(listKey: key, gap: gapValue, presentation: presentation,
+                                      listSpring: spring, snapshot: snapshot, kit: k)
+        let handlers = access.map { access in
+            SortableDragHandlers(
+                listKey: key, access: access, measure: measure, scrollKey: scrollKey,
+                presentation: presentation, keyboardMode: keyboardModeValue,
+                onMove: onMoveFn, onMoveMulti: onMoveMultiFn, onDropOnto: onDropOntoFn,
+                canDropOnto: canDropOntoFn, onDragStart: onDragStartFn, labels: labelProvider
+            )
+        }
+        var list: El<State> = col().key(key).role(treeMode ? .tree : .list)
+            .wFull().gap(groupGapValue).motion(spring)
+        if let labelText { list = list.label(labelText) }
+        let dragging = style.pointerId != nil && handlers != nil
+        measure.setPointerDragging(dragging)
+        if let virtualSpec {
+            let built = virtualSpec.buildList(
+                list, style: style, measure: measure, core: handlers, options: virtualOptions,
+                tree: treeMode, defaultOnto: allowOnto || canDropOntoFn != nil,
+                disableScrollAnchor: disableScrollAnchor, onLayout: onLayout
+            )
+            measure.setPending(cacheDetached ? built.pending : nil)
+            return wrap(built.list, scroll: scroll, ghost: built.ghost, inline: inline, measure: measure)
+        }
+        if let onLayout { list = list.chainOnLayoutHandler(onLayout) }
+        let context = BuildContext(style: style, handlers: handlers,
+                                   layout: Self.buildStaticLayout(content), selected: selectedIds())
+        var measuredGroups: [SortableMeasuredGroup] = []
+        var ghostContent: SortableGhostPayload<State>?
+        switch content {
+        case .flat(let items):
+            let bodyRect = Live<SIMD4<Float>>(.zero)
+            let (body, rows) = buildItemsColumn(groupId: nil, items: items, bodyRect: bodyRect,
+                                                 context: context, ghostContent: &ghostContent)
+            measuredGroups.append(.init(id: nil, label: "", collapsed: false, headerRect: nil,
+                                        bodyRect: bodyRect, items: rows))
+            list = list.child(body)
+        case .grouped(let groups):
+            for group in groups {
+                let (body, geometry) = buildGroup(group, context: context, ghostContent: &ghostContent)
+                measuredGroups.append(geometry)
+                list = list.child(body)
+            }
+        }
         measure.syncGroups(measuredGroups)
-
-        var list: El<State> = col()
-            .key(key)
-            .role(.list)
-            .wFull()
-            .gap(groupGapValue)
-            .children(bodyChildren)
-        if let labelText {
-            list = list.label(labelText)
+        var ghost: El<State>?
+        var pending: SortablePendingGhost<State>?
+        if case .ghost(let opacity, _) = presentation, let ghostContent, let id = style.pointerId {
+            ghost = style.ghost(ghostContent.content, opacity: opacity, measure: measure,
+                                isCustom: ghostContent.isCustom)
+            if cacheDetached { pending = .init(id: id, payload: ghostContent, opacity: opacity) }
         }
-
-        if let spec = scrollSpec {
-            let sk = RuneKit.scrollViewportKey(key)
-            let viewport: El<State> = col().key(sk).wFull().hFull().scroll(spec).child(list)
-            return sortableWatchScrollInner(viewport, measure)
+        measure.setPending(pending)
+        if dragging, let handlers {
+            list = list.chainOnDrawnLayoutTx { model, rect, tx in
+                measure.refreshClampedGhost()
+                guard measure.takeScrollResync(rect) else { tx.liveOnly(); return }
+                handlers.resyncOnScroll(&model, tx: &tx, source: measure.dragSnapshot())
+            }
         }
-        return list
+        return wrap(list, scroll: scroll, ghost: ghost, inline: inline, measure: measure)
+    }
+
+    private func wrap(
+        _ list: El<State>, scroll: ScrollSpec?, ghost: El<State>?, inline: Bool, measure: SortableMeasure
+    ) -> (list: El<State>, ghost: El<State>?) {
+        let list = list.drawnRectInto(measure.listRect)
+        var host: El<State>
+        if let scroll {
+            var viewport: El<State> = col().key(RuneKit.scrollViewportKey(key))
+                .wFull().hFull().minH(0).scroll(scroll).child(list)
+            if disableScrollAnchor { viewport = viewport.noScrollAnchor() }
+            if let onViewportLayout { viewport = viewport.chainOnLayoutHandler(onViewportLayout) }
+            if let decorate { viewport = decorate(viewport) }
+            host = el().key("\(key)-host").wFull().hFull().minH(0)
+                .child(sortableWatchScrollInner(viewport, measure))
+        } else {
+            host = list
+        }
+        if inline {
+            if scroll != nil { host = host.drawnRectInto(measure.hostRect) }
+            if let ghost { host = host.child(ghost) }
+        }
+        return (host, inline ? nil : ghost)
     }
 
     private func buildGroup(
         _ group: SortableGroup<State>,
-        measure: SortableMeasure,
-        activeScrollKey: String?,
-        staticLayout: SortableLayout,
-        k: Kit
+        context: BuildContext,
+        ghostContent: inout SortableGhostPayload<State>?
     ) -> (El<State>, SortableMeasuredGroup) {
+        let k = context.style.kit
         let gid = group.id
         let glabel = group.label
         let collapsed = group.isCollapsed
@@ -385,7 +648,7 @@ public struct SortableList<State> {
                 .py(8.0)
                 .rounded(k.radius.sm)
                 .border(1.0, k.c.borderMuted)
-                .child(text("Drop items here").font(k.ty.small).color(k.c.textMuted))
+                .child(text(SortableLabel.dropItemsHere.resolve(labelProvider)).font(k.ty.small).color(k.c.textMuted))
             var emptyWrap: El<State> = el()
                 .key("\(key)-empty-\(gid)")
                 .wFull()
@@ -402,10 +665,8 @@ public struct SortableList<State> {
                 groupId: gid,
                 items: group.itemsList,
                 bodyRect: bodyRect,
-                measure: measure,
-                scrollKey: activeScrollKey,
-                staticLayout: staticLayout,
-                k: k
+                context: context,
+                ghostContent: &ghostContent
             )
             itemsEl = itemsCol
             measuredItems = mItems
@@ -427,6 +688,7 @@ public struct SortableList<State> {
             .wFull()
             .gap(gapValue)
             .child(headerEl)
+        if let description = group.descriptionText { groupCol = groupCol.description(description) }
         if let itemsEl {
             groupCol = groupCol.child(itemsEl)
         }
@@ -437,85 +699,58 @@ public struct SortableList<State> {
         groupId: String?,
         items: [SortableItem<State>],
         bodyRect: Live<SIMD4<Float>>,
-        measure: SortableMeasure,
-        scrollKey: String?,
-        staticLayout: SortableLayout,
-        k: Kit
+        context: BuildContext,
+        ghostContent: inout SortableGhostPayload<State>?
     ) -> (El<State>, [SortableMeasuredItem]) {
+        let style = context.style
         let count = items.count
         var measuredItems: [SortableMeasuredItem] = []
         measuredItems.reserveCapacity(count)
         var children: [El<State>] = []
         children.reserveCapacity(count)
-
-        let activeTarget = snapshot.target.flatMap { t in
-            (!t.onHeader && t.group == groupId && !isTargetNoop(t)) ? t : nil
-        }
-        let held = snapshot.isHeld
-        let liftedKbdId = snapshot.keyboardLiftedId
-        let pointerDragId: String?
-        if case .pointerDragging(let itemId, _, _, _, _, _, _, _) = snapshot.phase {
-            pointerDragId = itemId
-        } else {
-            pointerDragId = nil
-        }
-
+        let defaultOnto = allowOnto || canDropOntoFn != nil
+        let keyboard = context.handlers != nil && keyboardModeValue != .disabled
         for (index, item) in items.enumerated() {
-            let rect = Live<SIMD4<Float>>(SIMD4<Float>(repeating: 0))
-            measuredItems.append(SortableMeasuredItem(id: item.id, label: item.label, rect: rect))
-
-            let isPointerDragged = pointerDragId == item.id
-            let isKbdLifted = liftedKbdId == item.id
-
-            var inner: El<State> = el().wFull().rounded(k.radius.sm).child(item.content)
-            if isPointerDragged {
-                inner = inner.opacity(0.45)
-            } else if isKbdLifted {
-                inner = inner.bg(k.c.bgAccent.alpha(0.10)).border(1.5, k.c.borderFocus)
-            }
-
-            var slot: El<State> = el()
-                .key(itemKey(key, item.id))
-                .role(.listItem)
-                .label(item.label)
-                .positionInSet(index + 1, size: count)
-                .wFull()
-                .drawnRectInto(rect)
-                .child(inner)
-
-            // Overlay drop indicator with zero layout shift so measured midpoints never oscillate.
-            if let t = activeTarget {
-                let halfGap = gapValue * 0.5
-                if t.gap == index {
-                    let bar = Self.dropIndicatorBar(k).pin(top: -1.0 - halfGap, right: 0.0, left: 0.0)
-                    slot = slot.child(bar)
-                } else if t.gap == count && index + 1 == count {
-                    let bar = Self.dropIndicatorBar(k).pin(right: 0.0, bottom: -1.0 - halfGap, left: 0.0)
-                    slot = slot.child(bar)
-                }
-            }
-
-            if let access {
-                slot = sortableWireItemHandlers(
-                    slot,
-                    SortableItemBindCtx(
-                        listKey: key,
-                        groupId: groupId,
-                        index: index,
-                        itemId: item.id,
-                        itemLabel: item.label,
-                        held: held,
-                        isKbdLifted: isKbdLifted,
-                        keyboardMode: keyboardModeValue,
-                        access: access,
-                        onMove: onMoveFn,
-                        measure: measure,
-                        scrollKey: scrollKey,
-                        staticLayout: staticLayout
+            let rect = Live<SIMD4<Float>>(.zero)
+            let accepts = item.dropOnto ?? defaultOnto
+            measuredItems.append(.init(id: item.id, label: item.label, rect: rect, allowDropOnto: accepts))
+            let handle: SortableHandle<State>
+            if item.hasHandle, let handlers = context.handlers {
+                let id = item.id, label = item.label, draggable = item.isDraggable
+                let selected = item.isSelected ? context.selected : nil
+                let layout = context.layout
+                handle = SortableHandle { base in
+                    let (target, key) = style.handleTarget(base, id: id, label: label,
+                                                            focusRing: keyboard && draggable)
+                    return sortableWireItemHandlers(
+                        target, context: handlers, group: groupId, index: index, id: id, label: label,
+                        selected: selected, draggable: draggable, held: false,
+                        keyboardLifted: style.snapshot.keyboardLiftedId == id, layout: layout, focusKey: key
                     )
+                }
+            } else { handle = SortableHandle() }
+            var item = item
+            item.content = item.resolved(handle)
+            if style.pointerId == item.id, case .ghost = presentation {
+                ghostContent = item.ghostPayload(item.content)
+            }
+            let inner = style.inner(item, group: groupId, index: index, acceptsDrop: accepts, hideInlineLift: false)
+            var slot = item.slot(el().key(itemKey(key, item.id)), tree: treeMode, index: index,
+                                 count: count, keyboardFocusable: keyboard && !item.hasHandle, kit: style.kit)
+                .wFull().drawnRectInto(rect).child(inner)
+            slot = style.withIndicator(slot, group: groupId, index: index, count: count)
+            if item.hasHandle, let handlers = context.handlers, snapshot.isHeld {
+                slot = slot.onPointerMoveLocal { (model: inout State, p: PointerPress, tx: inout Tx) in
+                    _ = handlers.guardRelease(&model, p, &tx)
+                }
+            } else if !item.hasHandle, let handlers = context.handlers {
+                slot = sortableWireItemHandlers(
+                    slot, context: handlers, group: groupId, index: index, id: item.id, label: item.label,
+                    selected: item.isSelected ? context.selected : nil, draggable: item.isDraggable,
+                    held: snapshot.isHeld, keyboardLifted: snapshot.keyboardLiftedId == item.id,
+                    layout: context.layout
                 )
             }
-
             children.append(slot)
         }
 
@@ -527,20 +762,6 @@ public struct SortableList<State> {
             .drawnRectInto(bodyRect)
             .children(children)
         return (body, measuredItems)
-    }
-
-    private func isTargetNoop(_ target: SortableTarget) -> Bool {
-        switch snapshot.phase {
-        case .pointerDragging(_, _, let fromGroup, let fromIndex, _, _, _, _),
-             .keyboardLifted(_, _, let fromGroup, let fromIndex, _):
-            return target.group == fromGroup && target.index == fromIndex
-        case .idle, .pressed:
-            return true
-        }
-    }
-
-    private static func dropIndicatorBar(_ k: Kit) -> El<State> {
-        el().h(2.0).rounded(1.0).bg(k.c.borderFocus)
     }
 
     private static func buildStaticLayout(_ content: ListContent) -> SortableLayout {
@@ -572,3 +793,4 @@ public struct SortableList<State> {
         return SortableLayout(groups: groups, viewportRect: nil, scrollOffset: 0.0, maxScroll: 0.0)
     }
 }
+#endif

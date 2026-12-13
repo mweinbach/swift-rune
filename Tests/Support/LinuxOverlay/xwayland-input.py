@@ -17,11 +17,11 @@ if len(sys.argv) == 1:
         exe = str(Path(work) / "probe")
         flags = shlex.split(subprocess.check_output([
             "pkg-config", "--cflags", "--libs", "gtk+-3.0", "sdl2", "egl", "xi",
-            "xtst", "xext", "x11", "wayland-client"
+            "xtst", "xext", "x11", "wayland-client", "wayland-egl"
         ], text=True))
         subprocess.run(["clang", "-ffunction-sections", "-Wl,--gc-sections", "-Wall", "-Wextra", "-Werror",
                         "-I", "Sources/CRuneLinux/include", "-I", "Sources/CRuneNotify/include", "-I", "Sources/CRuneGPUSelection/include",
-                        "Sources/CRuneLinux/LinuxOverlay.c", "Sources/CRuneLinux/RuneLinux.c", "Sources/CRuneGPUSelection/LinuxDevice.c",
+                        "Sources/CRuneLinux/LinuxOverlay.c", "Sources/CRuneLinux/RuneLinux.c", "Sources/CRuneLinux/LinuxWaylandTextInput.c", "Sources/CRuneLinux/X11Pointer.c", "Sources/CRuneLinux/X11ResizeSync.c", "Sources/CRuneGPUSelection/LinuxDevice.c",
                         "Tests/Support/LinuxOverlay/XWaylandInput.c", "-o", exe, *flags, "-lm", "-ldl"],
                        cwd=root, check=True)
         subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 800x600x24", sys.executable,

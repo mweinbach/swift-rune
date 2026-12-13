@@ -79,27 +79,52 @@ public final class LiveWake: @unchecked Sendable {
 
     @discardableResult
     internal func visibleReturningWoke(_ visible: Bool) -> Bool {
-        lock.lock()
-        let old = flags
-        if visible {
-            flags &= ~Self.hiddenFlag
-        } else {
-            flags |= Self.hiddenFlag
-        }
-        let wake = visible && old == (Self.hiddenFlag | Self.pendingFlag) ? callback : nil
-        lock.unlock()
-        wake?()
-        return wake != nil
+        wakeAfterVisibility(visible, setVisible(visible))
     }
 
     public func notify() {
-        lock.lock()
-        let old = flags
-        flags |= Self.pendingFlag
-        let wake = old == 0 ? callback : nil
-        lock.unlock()
+        wakeAfterPublish(setPending())
+    }
+
+    /// The host may hide a window after a worker publishes, before the
+    /// callback. A publication made while hidden belongs to the next show.
+    /// Keep the store and delivery steps separate so both races are testable.
+    func setVisible(_ visible: Bool) -> UInt8 {
+        lock.withLock {
+            let old = flags
+            if visible { flags &= ~Self.hiddenFlag }
+            else { flags |= Self.hiddenFlag }
+            return old
+        }
+    }
+
+    func setPending() -> UInt8 {
+        lock.withLock {
+            let old = flags
+            flags |= Self.pendingFlag
+            return old
+        }
+    }
+
+    @discardableResult
+    func wakeAfterVisibility(_ visible: Bool, _ old: UInt8) -> Bool {
+        guard visible, old == (Self.hiddenFlag | Self.pendingFlag) else { return false }
+        let wake = lock.withLock { callback }
+        wake()
+        return true
+    }
+
+    func wakeAfterPublish(_ old: UInt8) {
+        guard old == 0 else { return }
+        let wake = lock.withLock { flags & Self.hiddenFlag == 0 ? callback : nil }
         wake?()
     }
+
+    #if DEBUG
+    var probe: (visible: Bool, pending: Bool) {
+        lock.withLock { (flags & Self.hiddenFlag == 0, flags & Self.pendingFlag != 0) }
+    }
+    #endif
 
     @discardableResult
     public func takeVisible() -> Bool {
@@ -110,14 +135,26 @@ public final class LiveWake: @unchecked Sendable {
         return had
     }
 
+    /// The font worker publishes its result before notifying this same
+    /// wake. Check while holding the wake lock so a concurrent notification
+    /// can never be erased by an empty element subscription list.
+    internal func discardUnsubscribed(preserving ready: @autoclosure () -> Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if flags == Self.pendingFlag && !ready() { flags &= ~Self.pendingFlag }
+    }
+
     /// Keep the subscribed handle installed while the host replaces its callback. A publisher
     /// that already captured this handle still reaches the current window.
     internal func replaceCallback(dirty: Bool, _ callback: @escaping @Sendable () -> Void) {
         lock.lock()
+        let previous = self.callback
         self.callback = callback
         if dirty { flags |= Self.pendingFlag }
         let pending = flags == Self.pendingFlag
         lock.unlock()
+        // Deinitializers of old captures may publish or install another callback.
+        withExtendedLifetime(previous) {}
         if pending { callback() }
     }
 
@@ -138,6 +175,19 @@ public final class LiveSubscription: @unchecked Sendable {
     init(sourceId: UInt64, wake: LiveWake) {
         self.sourceId = sourceId
         self.wake = wake
+    }
+
+    /// A source keeps a reusable token per window, including between unmount and
+    /// remount. Call while holding the source lock, as for the publisher snapshot.
+    static func install(for wake: LiveWake, sourceId: UInt64, in tokens: inout [LiveSubscription]) -> LiveSubscription {
+        tokens.removeAll { $0.wake == nil }
+        if let existing = tokens.first(where: { $0.wake === wake }) {
+            existing.isActive = true
+            return existing
+        }
+        let subscription = LiveSubscription(sourceId: sourceId, wake: wake)
+        tokens.append(subscription)
+        return subscription
     }
 
     public var isActive: Bool {
@@ -191,6 +241,20 @@ final class LiveSource: @unchecked Sendable {
     struct LinearTweenSpec: Sendable {
         let from: MotionLanes
         let duration: Double
+
+        /// Share exact endpoints and the wide interpolation between layout
+        /// probes and paint. Subtracting opposite Float endpoints can overflow.
+        func sample(to: MotionLanes, elapsed: Double) -> (value: MotionLanes, active: Bool) {
+            let t = duration > 0 ? (elapsed / duration).clamped(to: 0...1) : 1
+            if t >= 1 { return (to, false) }
+            if t <= 0 { return (from, true) }
+            var value = MotionLanes()
+            for i in 0..<4 {
+                let v = Float(Double(from[i]) * (1 - t) + Double(to[i]) * t)
+                value[i] = v == 0 || v.isNaN ? 0 : v
+            }
+            return (value, true)
+        }
     }
 
     init(initial: MotionLanes, linearSpec: LinearTweenSpec? = nil) {
@@ -211,6 +275,47 @@ final class LiveSource: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return lanes.l0
+    }
+
+    /// Wake subscribers even when a revision has no scalar payload.
+    @discardableResult
+    func bump() -> UInt64 {
+        let (revision, direct, observers) = lock.withLock {
+            sequence &+= 1
+            wakers.removeAll { $0.ref == nil }
+            subscriptions.removeAll { $0.wake == nil }
+            let active = subscriptions.compactMap { $0.isActive ? $0.wake : nil }
+            return (sequence, wakers.compactMap(\.ref), active)
+        }
+        for waker in direct { waker.wake() }
+        for wake in observers { wake.notify() }
+        return revision
+    }
+
+    /// Only visual subscriptions count. A detached window's weak token
+    /// may outlive it until the next publication or subscription.
+    func hasActiveSubscribers() -> Bool {
+        if linearSpec != nil { return true }
+        return lock.withLock {
+            subscriptions.contains { $0.isActive && $0.wake != nil }
+        }
+    }
+
+    func storeQuiet(_ newLanes: MotionLanes) {
+        lock.withLock {
+            lanes = newLanes
+            // Quiet updates keep the operation and sequence, replacing only
+            // the target (resting value for a pulse). Snapshot readers compare
+            // the target together with the sequence.
+            switch lastOp {
+            case .set: lastOp = .set(newLanes)
+            case .snap: lastOp = .snap(newLanes)
+            case .moving(_, let velocity):
+                lastOp = .moving(to: newLanes, velocity: velocity)
+            case .pulse(let active, _, let hold):
+                lastOp = .pulse(active: active, rest: newLanes, holdSeconds: hold)
+            }
+        }
     }
 
     func publish(_ newLanes: MotionLanes, snap: Bool) -> Bool {
@@ -294,16 +399,7 @@ final class LiveSource: @unchecked Sendable {
     }
 
     func subscribe(_ wake: LiveWake) -> LiveSubscription {
-        lock.lock()
-        subscriptions.removeAll { !$0.isActive || $0.wake == nil }
-        if let existing = subscriptions.first(where: { $0.wake === wake }) {
-            lock.unlock()
-            return existing
-        }
-        let sub = LiveSubscription(sourceId: id, wake: wake)
-        subscriptions.append(sub)
-        lock.unlock()
-        return sub
+        lock.withLock { LiveSubscription.install(for: wake, sourceId: id, in: &subscriptions) }
     }
 }
 
@@ -325,6 +421,17 @@ public struct Live<T: LiveValue>: Sendable {
 
     public func get() -> T {
         T.decodeLiveLanes(source.readSnapshot().lanes)
+    }
+
+    /// Whether writes can affect a live visual binding, including a linear tween.
+    func hasActiveSubscribers() -> Bool {
+        source.hasActiveSubscribers()
+    }
+
+    /// Replace only the stored value after a presenter has already landed it.
+    /// The pending operation, revision and subscribed windows are untouched.
+    public func storeQuiet(_ value: T) {
+        if let encoded = value.encodeLiveLanes() { source.storeQuiet(encoded) }
     }
 
     /// Publishes `value`, waking bound windows only if the value actually changed.
@@ -397,6 +504,14 @@ public enum LiveProperty: String, Sendable, Hashable, Codable {
     case offset
     case scale
     case rotation
+    case rotateY
+    case rotateX
+    case motionBlur
+    case motionBlurAffine
+    case width
+    case height
+    case widthFrac
+    case heightFrac
     case fill
     case rect
     case blur
@@ -407,13 +522,19 @@ public enum LiveProperty: String, Sendable, Hashable, Codable {
     case gradientTop
     case gradientBottom
     case rangeValue
+    case conicAngle
+    case dashPhase
+    case iconProgress
+
+    /// Width and height affect layout. Fractional sizes affect paint only.
+    public var isLayoutSize: Bool { self == .width || self == .height }
 
     /// A color property: moves paint only, never geometry (`Property::is_color`).
     public var isColor: Bool {
         switch self {
         case .fill, .textColor, .border, .shadow, .gradientTop, .gradientBottom:
             return true
-        case .opacity, .offset, .scale, .rotation, .rect, .blur, .trim, .rangeValue:
+        case .opacity, .offset, .scale, .rotation, .rotateY, .rotateX, .motionBlur, .motionBlurAffine, .width, .height, .widthFrac, .heightFrac, .rect, .blur, .trim, .rangeValue, .conicAngle, .dashPhase, .iconProgress:
             return false
         }
     }
@@ -426,6 +547,16 @@ public struct Binding<T: LiveValue>: Sendable {
     public var enter: Anim<Float>?
     /// Smoothing animation used when returning to a pulse's resting value or moving downward (`Binding::leave`).
     public var leave: Anim<Float>?
+    private var restThreshold: Float?
+
+    /// Sets both settle thresholds, including a leave animation supplied later.
+    public func restWithin(_ position: Float) -> Binding<T> {
+        var copy = self
+        copy.restThreshold = position.isFinite && position > 0 ? position : nil
+        copy.enter = enter?.restWithin(position)
+        copy.leave = leave?.restWithin(position)
+        return copy
+    }
 
     /// Backward-compatible view onto `enter` when it is a spring or instant (`Spring.none`) curve.
     public var spring: Spring? {
@@ -476,13 +607,24 @@ public struct Binding<T: LiveValue>: Sendable {
     /// Uses `anim` when returning to a `Live.pulse`'s resting value or moving downward (`Binding::rest_with`).
     public func restWith(_ anim: Anim<Float>) -> Binding<T> {
         var copy = self
-        copy.leave = anim
+        if let restThreshold, anim.restWithin == nil {
+            copy.leave = anim.restWithin(restThreshold)
+        } else {
+            copy.leave = anim
+        }
         return copy
     }
 
     /// Uses `curve` when returning to a `Live.pulse`'s resting value or moving downward (`Binding::rest_with`).
     public func restWith(_ curve: Curve) -> Binding<T> {
         restWith(Anim<Float>(curve: curve))
+    }
+}
+
+extension Binding: Equatable where T == Float {
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.live.source === rhs.live.source && lhs.enter == rhs.enter
+            && lhs.leave == rhs.leave && lhs.restThreshold == rhs.restThreshold
     }
 }
 
@@ -517,6 +659,8 @@ public final class LiveText: @unchecked Sendable {
     private let id: UInt64 = LiveSourceIdCounter.next()
     private let lock = NSLock()
     private var value: String
+    private var revision: UInt64 = 0
+    private var instant = true
     private var wakers: [LiveSource.WeakWaker] = []
     private var subscriptions: [LiveSubscription] = []
 
@@ -531,14 +675,43 @@ public final class LiveText: @unchecked Sendable {
     }
 
     @discardableResult
-    public func set(_ newText: String) -> Bool {
+    public func set(_ newText: String) -> Bool { write(newText, instant: false) }
+
+    /// Land a reflowing label without animation, including an in-flight write of the same value.
+    @discardableResult
+    public func setInstant(_ newText: String) -> Bool { write(newText, instant: true) }
+
+    internal var accessibilityRevision: UInt64 { lock.withLock { revision } }
+
+    func readSnapshot() -> (text: String, instant: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (value, instant)
+    }
+
+    func isDirty(_ seen: UInt64?) -> Bool {
+        lock.withLock { revision != seen }
+    }
+
+    func readMode(_ seen: inout UInt64?) -> (text: String, instant: Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard seen != revision else { return nil }
+        let initial = seen == nil
+        seen = revision
+        return (value, initial || instant)
+    }
+
+    private func write(_ newText: String, instant: Bool) -> Bool {
         var toWake: [Waker] = []
         var wakesToNotify: [LiveWake] = []
         lock.lock()
-        if value == newText {
+        if value.utf8.elementsEqual(newText.utf8) && (!instant || self.instant) {
             lock.unlock()
             return false
         }
+        revision &+= 1
+        self.instant = instant
         value = newText
         wakers.removeAll { $0.ref == nil }
         toWake = wakers.compactMap(\.ref)
@@ -563,15 +736,6 @@ public final class LiveText: @unchecked Sendable {
     }
 
     public func subscribe(_ wake: LiveWake) -> LiveSubscription {
-        lock.lock()
-        subscriptions.removeAll { !$0.isActive || $0.wake == nil }
-        if let existing = subscriptions.first(where: { $0.wake === wake }) {
-            lock.unlock()
-            return existing
-        }
-        let sub = LiveSubscription(sourceId: id, wake: wake)
-        subscriptions.append(sub)
-        lock.unlock()
-        return sub
+        lock.withLock { LiveSubscription.install(for: wake, sourceId: id, in: &subscriptions) }
     }
 }

@@ -2,7 +2,7 @@ import Foundation
 import Rune
 
 // Explicit state machines for `DatePicker`, `DateField`, and the calendar popover shared with
-// `DateTimeField` (`crates/rune-kit/src/controls/date_picker/state.rs`, upstream 0f417b4a3).
+// `DateTimeField` (`crates/rune-headless/src/date_time/picker_state.rs`).
 
 /// Focus phase of a `DatePickerState` (`rune_kit::DatePickerPhase`).
 ///
@@ -34,6 +34,8 @@ public enum DatePickerEvent: Sendable, Hashable {
     case cellFocused(DateValue)
     /// Focus left a day cell.
     case cellBlurred(DateValue)
+    case cellHovered(DateValue)
+    case cellUnhovered(DateValue)
     /// Move focused date by signed `days` (Left `-1`, Right `+1`, Up `-7`, Down `+7`).
     case moveDays(Int32)
     /// Shift the calendar by signed `delta` months (`focusCell` moves focus to the target day).
@@ -56,19 +58,24 @@ public enum DatePickerEffect: Sendable, Hashable {
     case focusDate(DateValue)
     /// The user selected a valid, enabled date.
     case selected(DateValue)
+    case rangeAnchor(DateValue)
+    case rangeSelected(DateRange)
+    case rangeCancelled
     /// The user pressed Escape to dismiss the picker.
     case dismiss
 }
 
 /// State for a standalone `DatePicker` month calendar (`rune_kit::DatePickerState`).
 public struct DatePickerState: Sendable, Hashable {
-    internal let id: UInt64
+    public let id: UInt64
     /// The currently displayed calendar month.
     public private(set) var viewMonth: CalendarMonth
     /// The currently selected date, if any.
     public private(set) var selected: DateValue?
     /// Current focus phase.
     public private(set) var phase: DatePickerPhase
+    public private(set) var selectionMode = DateSelectionMode.single
+    public private(set) var rangeState = CalendarRangeState()
 
     /// Creates a picker initialized with `selected`. When non-nil, the displayed month and
     /// roving focus start on it; when `nil`, they start on `2026-01-01` (use
@@ -95,6 +102,53 @@ public struct DatePickerState: Sendable, Hashable {
     /// Creates a picker with `selected` and roving focus starting at `focused`.
     public static func withFocus(_ selected: DateValue?, _ focused: DateValue) -> DatePickerState {
         DatePickerState(selected: selected, focused: focused)
+    }
+
+    /// Creates an inclusive two-pick calendar initially focused on the earlier endpoint.
+    public static func newRange(_ selected: DateRange? = nil) -> Self {
+        let range = selected?.normalized
+        return withRangeFocus(range, range?.start ?? defaultAnchorDate)
+    }
+
+    public static func forMonthRange(_ year: Int32, _ month: UInt8) -> Self {
+        var result = forMonth(year, month)
+        result.setSelectionMode(.range)
+        return result
+    }
+
+    public static func withRangeFocus(_ selected: DateRange?, _ focused: DateValue) -> Self {
+        var result = withFocus(nil, focused)
+        result.selectionMode = .range
+        result.rangeState = CalendarRangeState(selected)
+        return result
+    }
+
+    public var isRangeMode: Bool { selectionMode == .range }
+    public var selectedRange: DateRange? { rangeState.selected }
+    public var rangeAnchor: DateValue? { rangeState.anchor }
+    public var previewRange: DateRange? { rangeState.previewRange }
+    public var activeRange: DateRange? { rangeState.activeRange }
+
+    public mutating func setSelectionMode(_ mode: DateSelectionMode) {
+        selectionMode = mode
+        if mode == .single {
+            rangeState.clearAnchor()
+            rangeState.clearPreview()
+        }
+    }
+
+    public mutating func setSelectedRange(_ range: DateRange?) {
+        rangeState.setSelected(range)
+        if let range = rangeState.selected { focusDate(range.start) }
+    }
+
+    public mutating func clearRangeAnchor() {
+        rangeState.clearAnchor()
+    }
+
+    private mutating func updateKeyboardPreview(_ target: DateValue, _ constraints: DateConstraints) {
+        guard isRangeMode, rangeState.isSelecting else { return }
+        rangeState.setPreviewFocus(constraints.isDisabled(target) ? nil : target)
     }
 
     /// Displayed year (`1...9999`).
@@ -173,17 +227,25 @@ public struct DatePickerState: Sendable, Hashable {
         case .cellFocused(let date):
             viewMonth = CalendarMonth.fromDate(date)
             phase = .focused(focused: date)
+            updateKeyboardPreview(date, constraints)
             return .none
         case .cellBlurred(let date):
             if phase == .focused(focused: date) {
                 phase = .idle(focused: date)
             }
             return .none
+        case .cellHovered(let date):
+            if isRangeMode { rangeState.setHovered(constraints.isDisabled(date) ? nil : date) }
+            return .none
+        case .cellUnhovered(let date):
+            if isRangeMode { rangeState.clearHovered(date) }
+            return .none
         case .moveDays(let days):
             let raw = focused.addDays(days) ?? (days < 0 ? minCivilDate : maxCivilDate)
             let target = constraints.clamp(raw)
             viewMonth = CalendarMonth.fromDate(target)
             phase = .focused(focused: target)
+            updateKeyboardPreview(target, constraints)
             return .one(.focusDate(target))
         case .moveMonths(let delta, let focusCell):
             let base = focusCell ? focused : viewAnchoredBase()
@@ -192,9 +254,11 @@ public struct DatePickerState: Sendable, Hashable {
             viewMonth = CalendarMonth.fromDate(target)
             if focusCell {
                 phase = .focused(focused: target)
+                updateKeyboardPreview(target, constraints)
                 return .one(.focusDate(target))
             }
             setFocusedDate(target)
+            if isRangeMode { rangeState.setHovered(nil) }
             return .none
         case .moveYears(let delta, let focusCell):
             let base = focusCell ? focused : viewAnchoredBase()
@@ -203,29 +267,39 @@ public struct DatePickerState: Sendable, Hashable {
             viewMonth = CalendarMonth.fromDate(target)
             if focusCell {
                 phase = .focused(focused: target)
+                updateKeyboardPreview(target, constraints)
                 return .one(.focusDate(target))
             }
             setFocusedDate(target)
+            if isRangeMode { rangeState.setHovered(nil) }
             return .none
         case .startOfWeek:
             let target = constraints.clamp(RuneKit.startOfWeek(focused, firstDayOfWeek))
             viewMonth = CalendarMonth.fromDate(target)
             phase = .focused(focused: target)
+            updateKeyboardPreview(target, constraints)
             return .one(.focusDate(target))
         case .endOfWeek:
             let target = constraints.clamp(RuneKit.endOfWeek(focused, firstDayOfWeek))
             viewMonth = CalendarMonth.fromDate(target)
             phase = .focused(focused: target)
+            updateKeyboardPreview(target, constraints)
             return .one(.focusDate(target))
         case .select(let date):
             if constraints.isDisabled(date) {
                 return .none
             }
-            selected = date
             viewMonth = CalendarMonth.fromDate(date)
             phase = .focused(focused: date)
+            if isRangeMode {
+                if let anchor = rangeAnchor, constraints.isDisabled(anchor) { rangeState.clearAnchor() }
+                if let range = rangeState.pick(date) { return .one(.rangeSelected(range)) }
+                return .one(.rangeAnchor(date))
+            }
+            selected = date
             return .one(.selected(date))
         case .escape:
+            if isRangeMode, rangeState.cancelAnchor() { return .one(.rangeCancelled) }
             return .one(.dismiss)
         }
     }
@@ -249,14 +323,14 @@ public enum DatePopoverPhase: Sendable, Hashable {
 
     public static let `default`: DatePopoverPhase = .closed
 
-    internal var isOpen: Bool {
+    public var isOpen: Bool {
         if case .open = self { return true }
         return false
     }
 
     /// The open picker state; writing replaces it only while open (writes of `nil` or while
     /// closed are ignored, matching upstream `picker_mut` returning `None` when closed).
-    internal var picker: DatePickerState? {
+    public var picker: DatePickerState? {
         get {
             if case .open(let p) = self { return p }
             return nil

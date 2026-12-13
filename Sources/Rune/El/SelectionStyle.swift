@@ -100,10 +100,20 @@ private final class SelectionCopyBox {
 public extension El {
     /// Marks this text element as user-selectable (`El::selectable`).
     func selectable(_ on: Bool = true) -> Self {
-        guard !isSecure else { return self }
         var copy = self
-        copy.runtimeExtras[Self.selectableExtraKey] = on
+        copy.setSelectable(on)
         return copy
+    }
+
+    /// Toggle label selection in place. Editors manage selection themselves.
+    /// The implicit text cursor is synthesized at hit time, so turning
+    /// selection off never removes an explicit cursor.
+    mutating func setSelectable(_ on: Bool) {
+        // Positioned pages store their bytes and scalar rectangles in the
+        // payload. They have no ordinary glyph runs or plain text.
+        guard isTextElement || _cold?.positionedTextPayload?.page != nil,
+              !hasEditLens, !isSecure, !hasTextPath, isSelectable != on else { return }
+        runtimeExtras[Self.selectableExtraKey] = on ? true : nil
     }
 
     /// Marks this container as a `selection_group` boundary (`El::selection_group`): dragging across
@@ -170,11 +180,11 @@ internal extension El {
     static var selectionCopyHtmlExtraKey: String { "rune.selectionCopyHtml" }
 
     var isSelectable: Bool {
-        !isSecure && ((runtimeExtras[Self.selectableExtraKey] as? Bool) ?? false)
+        !isSecure && ((runtimeExtra(Self.selectableExtraKey) as? Bool) ?? false)
     }
 
     var isSelectionGroup: Bool {
-        (runtimeExtras[Self.selectionGroupExtraKey] as? Bool) ?? false
+        (runtimeExtra(Self.selectionGroupExtraKey) as? Bool) ?? false
     }
 
     var resolvedSelectionStyle: SelectionStyle? {

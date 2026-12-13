@@ -4,6 +4,8 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
 #include <dwmapi.h>
 #include <wrl/client.h>
 #include <cstdio>
@@ -27,6 +29,50 @@ static bool pixel(HWND owner, int x, int y, COLORREF expected) {
     }
     std::printf("DWM pixel (%d,%d) wanted %06lx got %06lx\n", x, y, expected, last);
     return false;
+}
+
+// Reuse an existing composition root with an opaque blue UI and a small
+// transparent opening. The visual must stay behind all the other UI pixels.
+static bool underlay(HWND window, ID3D11Device *device, ID3D11DeviceContext *context,
+                     ID3D11Texture2D *green) {
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> factory;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) ||
+        FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return false;
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = 128; desc.Height = 128; desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2; desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    ComPtr<IDXGISwapChain1> chain;
+    ComPtr<ID3D11Texture2D> back;
+    if (FAILED(factory->CreateSwapChainForComposition(device, &desc, nullptr, &chain)) ||
+        FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back)))) return false;
+    UINT32 pixels[128 * 128];
+    for (int y = 0; y < 128; ++y) for (int x = 0; x < 128; ++x)
+        pixels[x + 128 * y] = x >= 25 && x < 35 && y >= 25 && y < 35 ? 0 : 0xff0000ffu;
+    context->UpdateSubresource(back.Get(), 0, nullptr, pixels, 128 * 4, 0);
+    if (FAILED(chain->Present(0, 0))) return false;
+
+    ComPtr<IDCompositionDevice> composition;
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> root, ui;
+    if (FAILED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition))) ||
+        FAILED(composition->CreateTargetForHwnd(window, FALSE, &target)) ||
+        FAILED(composition->CreateVisual(&root)) || FAILED(composition->CreateVisual(&ui)) ||
+        FAILED(ui->SetContent(chain.Get())) || FAILED(root->AddVisual(ui.Get(), TRUE, nullptr)) ||
+        FAILED(target->SetRoot(root.Get())) || FAILED(composition->Commit())) return false;
+    RuneWinVideoTree tree{composition.Get(), root.Get(), ui.Get()};
+    auto *host = rune_win_video_underlay(tree);
+    if (!host || !pixel(window, 40, 30, RGB(0, 0, 255))) return false;
+    auto *layer = rune_win_video_prepare(host, green, 0, 32, 32, 16, 16, 32, 32, 0, 0, 32, 32, 0, 1);
+    if (!layer || !rune_win_video_attach(host, layer) || !pixel(window, 30, 30, RGB(0, 255, 0)) ||
+        !pixel(window, 40, 30, RGB(0, 0, 255))) return false;
+    rune_win_video_hide(host, layer);
+    rune_win_video_window_free(host);
+    return pixel(window, 30, 30, RGB(0, 0, 0)) && pixel(window, 40, 30, RGB(0, 0, 255));
 }
 
 int main() {
@@ -86,7 +132,7 @@ int main() {
     ComPtr<ID3D11Texture2D> nv12;
     BYTE yuv[32 * 32 * 3 / 2];
     for (int i = 0; i < 32 * 32; ++i) yuv[i] = 235;
-    for (int i = 32 * 32; i < sizeof(yuv); ++i) yuv[i] = 128;
+    for (size_t i = 32 * 32; i < sizeof(yuv); ++i) yuv[i] = 128;
     D3D11_SUBRESOURCE_DATA planes{yuv, 32, 0};
     hr = dev->CreateTexture2D(&d, &planes, &nv12);
     auto *yuvLayer = SUCCEEDED(hr) ? rune_win_video_prepare(host, nv12.Get(), 0, 32, 32, 16, 16, 47, 57, 0, 0, 47, 57, 0, 1) : nullptr;
@@ -114,6 +160,11 @@ int main() {
         std::printf("NV12 video processor unavailable (texture HRESULT %08lx), UI pixel preserved\n", hr);
     }
     rune_win_video_window_free(host);
+    DestroyWindow(child);
+    InvalidateRect(window, nullptr, TRUE);
+    UpdateWindow(window);
+    if (!underlay(window, dev.Get(), context.Get(), tex.Get())) return 12;
+    std::printf("PASS DirectComposition underlay, UI overlay, and after-demotion UI ownership\n");
     DestroyWindow(window);
     return 0;
 }

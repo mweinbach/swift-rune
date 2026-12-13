@@ -124,7 +124,7 @@ public enum ScriptFontsRegistry {
             storage.epoch &+= 1
             return true
         }
-        if changed { FontFamiliesRegistry.bumpEpoch() }
+        if changed { FontFamiliesRegistry.noteScriptFallbacks(map) }
         return changed
     }
 
@@ -142,7 +142,7 @@ public enum ScriptFontsRegistry {
             storage.epoch &+= 1
             return true
         }
-        if changed { FontFamiliesRegistry.bumpEpoch() }
+        if changed { FontFamiliesRegistry.noteScriptFallbacks(snapshot().map) }
         return changed
     }
 }
@@ -182,6 +182,16 @@ final class ScriptFallbackBox: @unchecked Sendable {
     private let lock = NSLock()
     private var map: ScriptFallbackMap = [:]
     private var followed: UInt64 = 0
+    private var measuring = false
+
+    /// A measurement shaper follows the family snapshot that selected
+    /// its faces, even while the process-wide script defaults change.
+    func useMeasurementMap(_ map: ScriptFallbackMap) {
+        lock.withLock {
+            self.map = map
+            measuring = true
+        }
+    }
 
     var snapshot: ScriptFallbackMap { lock.withLock { map } }
     var followedEpoch: UInt64 { lock.withLock { followed } }
@@ -194,7 +204,7 @@ final class ScriptFallbackBox: @unchecked Sendable {
     /// Follows the process-wide chosen map when its epoch moved; returns whether the map changed.
     func follow() -> Bool {
         let epoch = ScriptFontsRegistry.epoch
-        let stale = lock.withLock { followed != epoch }
+        let stale = lock.withLock { !measuring && followed != epoch }
         guard stale else { return false }
         let (e, chosen) = ScriptFontsRegistry.snapshot()
         return lock.withLock {
@@ -221,7 +231,10 @@ public extension TextSystem {
             map[script] = names
             return true
         }
-        if changed { dropShapedLayouts() }
+        if changed {
+            if !isIsolated { FontFamiliesRegistry.noteScriptFallbacks(scriptFallbacks.snapshot) }
+            dropShapedLayouts()
+        }
         return changed
     }
 
@@ -241,7 +254,10 @@ public extension TextSystem {
             map[script] = slot
             return true
         }
-        if changed { dropShapedLayouts() }
+        if changed {
+            if !isIsolated { FontFamiliesRegistry.noteScriptFallbacks(scriptFallbacks.snapshot) }
+            dropShapedLayouts()
+        }
         return changed
     }
 
@@ -251,7 +267,10 @@ public extension TextSystem {
     func clearScriptFallback(_ script: ScriptTag) -> Bool {
         followScriptFonts()
         let changed = scriptFallbacks.mutate { $0.removeValue(forKey: script) != nil }
-        if changed { dropShapedLayouts() }
+        if changed {
+            if !isIsolated { FontFamiliesRegistry.noteScriptFallbacks(scriptFallbacks.snapshot) }
+            dropShapedLayouts()
+        }
         return changed
     }
 
@@ -259,14 +278,21 @@ public extension TextSystem {
     /// (`TextSystem::set_script_fallbacks`). Returns `true` iff the map changed.
     @discardableResult
     func setScriptFallbacks(_ entries: [(ScriptTag, String)]) -> Bool {
+        setScriptFallbackMap(buildScriptMap(entries))
+    }
+
+    @discardableResult
+    internal func setScriptFallbackMap(_ next: ScriptFallbackMap) -> Bool {
         followScriptFonts()
-        let next = buildScriptMap(entries)
         let changed = scriptFallbacks.mutate { map in
             guard map != next else { return false }
             map = next
             return true
         }
-        if changed { dropShapedLayouts() }
+        if changed {
+            if !isIsolated { FontFamiliesRegistry.noteScriptFallbacks(scriptFallbacks.snapshot) }
+            dropShapedLayouts()
+        }
         return changed
     }
 
@@ -293,7 +319,7 @@ extension TextSystem {
     /// last checked; returns `true` when its map changed (`TextSystem::follow_script_fonts`).
     @discardableResult
     func followScriptFonts() -> Bool {
-        guard scriptFallbacks.follow() else { return false }
+        guard !isIsolated, scriptFallbacks.follow() else { return false }
         dropShapedLayouts()
         return true
     }
@@ -427,18 +453,34 @@ enum UnicodeScripts {
     static func isMathAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
         case 0x1D400...0x1D7FF: true
-        case 0x2102, 0x2107, 0x210A...0x2113, 0x2115, 0x2119...0x211D, 0x2124, 0x2128,
+        case 0x2102, 0x210A...0x2113, 0x2115, 0x2119...0x211D, 0x2124, 0x2128,
              0x212C, 0x212D, 0x212F...0x2131, 0x2133, 0x2134, 0x2145...0x2149: true
         default: false
         }
     }
+
+    /// Formal operators use the math family. Ordinary comparisons and
+    /// arithmetic stay in the surrounding prose face.
+    static func isMathOperator(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x2202, 0x2206, 0x220F, 0x2211, 0x2212, 0x2219, 0x221A, 0x221E,
+             0x222B, 0x2248, 0x2260, 0x2264, 0x2265: false
+        case 0x2200...0x22FF, 0x2308...0x230B, 0x27C0...0x27EF,
+             0x2980...0x29FF, 0x2A00...0x2AFF: true
+        default: false
+        }
+    }
+
+    static func isMathSymbol(_ scalar: Unicode.Scalar) -> Bool {
+        isMathAlphanumeric(scalar) || isMathOperator(scalar)
+    }
 }
 
 /// The registered script tag for `scalar` when `registered` holds an entry covering its primary
-/// script, or `Zmth` for math alphanumerics (`char_script_tag`).
+/// script, or `Zmth` for mathematical symbols (`char_script_tag`).
 func charScriptTag(_ scalar: Unicode.Scalar, registered: ScriptFallbackMap) -> ScriptTag? {
     guard !registered.isEmpty else { return nil }
-    if registered[.math] != nil, UnicodeScripts.isMathAlphanumeric(scalar) { return .math }
+    if registered[.math] != nil, UnicodeScripts.isMathSymbol(scalar) { return .math }
     guard case .script(let tag) = UnicodeScripts.script(of: scalar) else { return nil }
     return registered[tag] != nil ? tag : nil
 }
@@ -468,7 +510,7 @@ func scriptRuns(_ text: String, registered: ScriptFallbackMap) -> [(range: Range
         let start = i
         let end = i + scalar.utf8.count
         i = end
-        if hasMath, UnicodeScripts.isMathAlphanumeric(scalar) {
+        if hasMath, UnicodeScripts.isMathSymbol(scalar) {
             active = (nil, .math)
             push(start..<end, .math)
             continue

@@ -40,6 +40,69 @@ internal struct PortableCaretCell: Sendable {
 }
 
 extension Array where Element == PortableCaretCell {
+    /// Primary caret stops for mixed-direction lines. A boundary between
+    /// opposing runs belongs to the enclosing run. At a paragraph edge
+    /// the base direction wins. Build logical adjacency once, then sort
+    /// visual stops, keeping source byte order as the tie breaker.
+    func primaryStops(baseRTL: Bool) -> [(byte: Int, x: Float)] {
+        guard let first, let last else { return [] }
+        let logical = indices.sorted { self[$0].range.lowerBound < self[$1].range.lowerBound }
+        let left = first.left, right = last.left + last.width
+        var stops: [(byte: Int, x: Float)] = []
+        stops.reserveCapacity(count + 1)
+        var prev: Int?
+        for i in logical {
+            let next = self[i]
+            let x: Float
+            if let prev {
+                let previous = self[prev]
+                x = previous.rtl == next.rtl || previous.rtl == (prev > i)
+                    ? previous.trailingX : next.leadingX
+                if previous.range.upperBound != next.range.lowerBound {
+                    stops.append((previous.range.upperBound, x))
+                }
+            } else {
+                x = next.rtl == baseRTL ? next.leadingX : baseRTL ? right : left
+            }
+            stops.append((next.range.lowerBound, x))
+            prev = i
+        }
+        if let prev {
+            let end = self[prev]
+            stops.append((end.range.upperBound, end.rtl == baseRTL ? end.trailingX : baseRTL ? left : right))
+        }
+        stops.sort { a, b in
+            if a.x != b.x { return a.x < b.x }
+            return baseRTL ? a.byte > b.byte : a.byte < b.byte
+        }
+        return stops
+    }
+
+    func mixedPrimaryHit(x: Float, baseRTL: Bool) -> Int? {
+        guard contains(where: { $0.rtl != baseRTL }) else { return nil }
+        // The native editing API can represent both affinities of a fully
+        // enclosed run. Keep those distinct hits in LTR labels and fields.
+        // Opposing terminal runs need primary stops to make both edges reachable.
+        if !baseRTL, let first = self.min(by: { $0.range.lowerBound < $1.range.lowerBound }),
+           let last = self.max(by: { $0.range.upperBound < $1.range.upperBound }),
+           !first.rtl, !last.rtl { return nil }
+        // Pill edges cover a real area and take precedence over adjacent
+        // caret stops. They aren't text clusters for the remaining search.
+        if let pill = first(where: { $0.pillEdge != nil && $0.left <= x && x <= $0.left + $0.width }) {
+            return pill.hit(at: x)
+        }
+        let cells = contains(where: { $0.pillEdge != nil }) ? filter { $0.pillEdge == nil } : self
+        let stops = cells.primaryStops(baseRTL: baseRTL)
+        guard let first = stops.first, let last = stops.last else { return nil }
+        if x <= first.x { return first.byte }
+        if x >= last.x { return last.byte }
+        for i in 1..<stops.count where x <= stops[i].x {
+            let a = stops[i-1], b = stops[i]
+            return x - a.x <= (b.x - a.x) * 0.5 ? a.byte : b.byte
+        }
+        return last.byte
+    }
+
     /// Merge touching visual cells. A logical selection can leave disjoint runs on the same line.
     internal func appendSelectionRects(for bytes: Range<Int>, origin: Vec2, height: Float, toPoints: Float,
                                        into rects: inout [SIMD4<Float>]) {
@@ -63,6 +126,7 @@ extension Array where Element == PortableCaretCell {
 
 extension ShapedText {
     internal var cursorLineCount: Int {
+        if let custom { return custom.measured.lines.count }
         #if canImport(CoreText) && canImport(CoreGraphics)
         if !lineStrings.isEmpty { return lineStrings.count }
         #endif
@@ -79,6 +143,7 @@ extension ShapedText {
     /// A downstream caret at a soft wrap starts the following line. Hard newlines keep
     /// independent byte positions on each side of the break, including empty lines.
     public func lineIndex(forUTF8Offset utf8Offset: Int, affinity: TextAffinity = .downstream) -> Int {
+        if let custom { return custom.lineIndex(utf8Offset, affinity) ?? 0 }
         let count = cursorLineCount
         guard count > 1 else { return 0 }
         var low = 1, high = count
@@ -92,7 +157,7 @@ extension ShapedText {
         return low - 1
     }
 
-    fileprivate func isSoftEnd(_ byte: Int, on line: Int) -> Bool {
+    internal func isSoftEnd(_ byte: Int, on line: Int) -> Bool {
         line + 1 < cursorLineCount && byte == lineUTF8Range(at: line).upperBound
             && byte == cursorLine(at: line + 1).start
     }
@@ -128,10 +193,13 @@ extension ShapedText {
     // Native shapers store the visual caret x at each logical UTF-8 boundary. Only
     // extended grapheme boundaries are insertion points; x may decrease in RTL runs.
     internal func portableHit(on line: Int, at x: Float) -> Int {
+        if let custom { return custom.measured.lines[line].hit(x).index }
         let rec = portableLines[line]
         guard let first = rec.charOffsets.first else { return rec.utf8Start }
         let localX = x - rec.originX
         if let cells = portableBidiCells[line], let last = cells.last {
+            let rtl = forcedDirection.map { $0 == .rtl } ?? lineIsRTL(at: line)
+            if let hit = cells.mixedPrimaryHit(x: localX, baseRTL: rtl) { return hit }
             for cell in cells where localX <= cell.left + cell.width {
                 return cell.hit(at: localX)
             }
@@ -144,7 +212,10 @@ extension ShapedText {
             byte += character.utf8.count
             guard byte < rec.charOffsets.count else { break }
             let candidate = abs(rec.charOffsets[byte] - localX)
-            if candidate < distance {
+            // A formatting control can share a caret with the next visible grapheme.
+            // A click on that grapheme's leading side belongs after the control.
+            let sharedEdge = rec.charOffsets[byte] == rec.charOffsets[nearest]
+            if candidate < distance || (sharedEdge && localX >= rec.charOffsets[byte]) {
                 nearest = byte
                 distance = candidate
             }
@@ -153,6 +224,10 @@ extension ShapedText {
     }
 
     internal func portableCaret(on line: Int, at byte: Int, upstream: Bool = false) -> SIMD4<Float> {
+        if let custom {
+            let x = custom.measured.lines[line].caretX(byte, upstream ? .upstream : .downstream)
+            return SIMD4(x, lineTopPt(line), 1.5, lineBoxHeightPt(line))
+        }
         let rec = portableLines[line]
         let local = rec.text.graphemeByte(atOrBefore: max(byte, rec.utf8Start) - rec.utf8Start)
         var x = rec.charOffsets.indices.contains(local) ? rec.charOffsets[local] : (rec.charOffsets.last ?? 0)
@@ -206,13 +281,25 @@ extension TextSystem {
         let x = goalX ?? caretRect(in: shaped, utf8Offset: utf8Offset, affinity: affinity, pixelScale: pixelScale).x
         if delta < -line { return TextCursorMove(utf8Offset: 0, goalX: x) }
         guard delta < count - line else { return nil }
-        return caretHit(in: shaped, on: line + delta, atX: x, pixelScale: pixelScale)
+        let target = line + delta
+        var targetX = x
+        // A vertical move across tracks keeps the preferred inset within
+        // the next column, even when text flows right to left.
+        if let columns = shaped.columns,
+           let from = columns.columnForLine(line), let to = columns.columnForLine(target) {
+            targetX += (to.x - from.x) / columns.scale
+        }
+        return caretHit(in: shaped, on: target, atX: targetX, pixelScale: pixelScale)
     }
 
     /// Pick the caret on this visual line that is physically closest to the requested column.
     /// Opposite-direction runs can have two distinct caret positions at one authored byte.
     internal func caretHit(in shaped: ShapedText, on target: Int, atX x: Float, pixelScale: Float) -> TextCursorMove {
         guard (0..<shaped.cursorLineCount).contains(target) else { return TextCursorMove(utf8Offset: 0, goalX: x) }
+        if let custom = shaped.custom {
+            let hit = custom.measured.lines[target].hit(x)
+            return TextCursorMove(utf8Offset: hit.index, goalX: x, affinity: hit.side)
+        }
         let byte: Int
         #if canImport(CoreText) && canImport(CoreGraphics)
         if !shaped.lineStrings.isEmpty {
@@ -241,6 +328,10 @@ extension TextSystem {
     public func lineEdge(
         in shaped: ShapedText, utf8Offset: Int, toEnd: Bool, affinity: TextAffinity = .downstream
     ) -> TextCursorMove {
+        if let custom = shaped.custom {
+            let hit = custom.lineEdgeWithAffinity(at: utf8Offset, side: affinity, end: toEnd)
+            return TextCursorMove(utf8Offset: hit.index, affinity: hit.side)
+        }
         guard shaped.cursorLineCount > 0 else { return TextCursorMove(utf8Offset: 0, affinity: affinity) }
         let line = shaped.lineIndex(forUTF8Offset: utf8Offset, affinity: affinity)
         let byte = toEnd ? shaped.endBeforeNewline(on: line) : shaped.lineUTF8Range(at: line).lowerBound

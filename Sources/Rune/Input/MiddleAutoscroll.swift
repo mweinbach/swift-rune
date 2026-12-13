@@ -24,32 +24,23 @@ internal struct MiddleAutoscroll {
         }
     }
 
-    // Rust accumulates scroll offsets in f64. Keep the fractional part when the renderer's
-    // Float projection cannot yet represent this motion, including the first step after arming.
-    private struct AxisOffset {
-        var last: Float?
-        var fraction: Double = 0
+    #if os(Linux) || os(Windows)
+    private(set) var enabled = true
+    #else
+    private(set) var enabled = false
+    #endif
 
-        mutating func advance(from offset: Float, by distance: Double, limit: Float) -> (offset: Float, moved: Bool) {
-            let before = Double(offset) + (last == offset ? fraction : 0)
-            let after = min(Double(limit), max(0, before + distance))
-            let projected = Float(after)
-            last = projected
-            fraction = after - Double(projected)
-            return (projected, after != before)
-        }
+    mutating func setEnabled(_ enabled: Bool) {
+        self.enabled = enabled
+        if !enabled { cancel() }
     }
 
-    private var horizontal = AxisOffset()
-    private var vertical = AxisOffset()
     private(set) var active: Active?
     private var swallowed: PointerButton?
     var wantsFrame: Bool { active?.armed == true }
 
     mutating func start(horizontal: String?, vertical: String?, origin: Vec2, now: Double) {
         guard active == nil, swallowed == nil, horizontal != nil || vertical != nil else { return }
-        self.horizontal = AxisOffset()
-        self.vertical = AxisOffset()
         active = Active(horizontal: horizontal, vertical: vertical, origin: origin, at: origin, last: now)
     }
 
@@ -75,12 +66,14 @@ internal struct MiddleAutoscroll {
         return (current, SIMD2(Double(velocity.x) * dt, Double(velocity.y) * dt))
     }
 
-    mutating func advanceX(from offset: Float, by distance: Double, limit: Float) -> (offset: Float, moved: Bool) {
-        horizontal.advance(from: offset, by: distance, limit: limit)
-    }
-
-    mutating func advanceY(from offset: Float, by distance: Double, limit: Float) -> (offset: Float, moved: Bool) {
-        vertical.advance(from: offset, by: distance, limit: limit)
+    /// A stopped gesture can wake after layout adds content in its direction.
+    /// Reset the time origin so a long wait at the edge does not become a jump.
+    mutating func room(at now: Double) -> Bool {
+        guard var current = active, !current.armed, current.velocity != .zero else { return false }
+        current.armed = true
+        current.last = now
+        active = current
+        return true
     }
 
     mutating func stuck() { active?.armed = false }
@@ -117,7 +110,7 @@ internal struct MiddleAutoscroll {
                      "north_west", "south", "south_east", "south_west", "east", "west"]
         var cursors: [String: Cursor] = [:]
         for name in names {
-            if let url = Bundle.module.url(forResource: "pan_" + name, withExtension: "png", subdirectory: "Cursors"),
+            if let url = Bundle.runeModule.url(forResource: "pan_" + name, withExtension: "png", subdirectory: "Cursors"),
                let bytes = try? Data(contentsOf: url) {
                 cursors[name] = .image(CursorImage(png: bytes, hot: SIMD2(16, 16), crisp: true))
             }
@@ -141,41 +134,88 @@ internal struct MiddleAutoscroll {
 }
 
 extension Runtime {
+    internal var autoscrollEnabled: Bool { slice2State.autoscroll.enabled }
+    internal var autoscrollActive: Bool { slice2State.autoscroll.active != nil }
+    internal var autoscrollHeld: Bool { slice2State.autoscroll.active?.held == true }
+
+    /// Web hosts choose the behavior from the browser's platform, independently
+    /// of the platform that compiled the WASI module.
+    internal func setAutoscrollEnabled(_ enabled: Bool) {
+        slice2State.autoscroll.setEnabled(enabled)
+    }
+
     internal func startMiddleAutoscroll(at point: Vec2, now: Double) {
-        let x = scrollAtAxis(point.x, point.y, horizontal: true)
-        let y = scrollAtAxis(point.x, point.y, horizontal: false)
+        let start = WheelStart.at(rawGestureStartIndex(at: point))
+        let x = scrollContainerAt(at: point, axis: .horizontal, start: start)
+        let y = scrollContainerAt(at: point, axis: .vertical, start: start)
         slice2State.autoscroll.start(horizontal: x, vertical: y, origin: point, now: now)
+    }
+
+    private func autoscrollViewport(_ path: String?, horizontal: Bool) -> Int? {
+        guard let path, scrollMaxExtents[path] != nil, let index = nodeByPath[path],
+              flatNodes[index].el.layout.scrollAxes.contains(horizontal ? .horizontal : .vertical),
+              !subtreeExiting(index) else { return nil }
+        return index
+    }
+
+    internal func laidMiddleAutoscroll(at now: Double) {
+        guard let views = slice2State.autoscroll.active, !views.armed else { return }
+        let x = autoscrollViewport(views.horizontal, horizontal: true)
+        let y = autoscrollViewport(views.vertical, horizontal: false)
+        guard x != nil || y != nil else { slice2State.autoscroll.cancel(); return }
+        let v = views.velocity
+        guard v != .zero else { return }
+        func room(_ index: Int?, on axis: Int) -> Bool {
+            let velocity = axis == 0 ? v.x : v.y
+            guard let index, velocity != 0 else { return false }
+            let node = flatNodes[index]
+            let offset = preciseScrollOffset(path: node.path)[axis]
+            let maximum = preciseScrollMax(path: node.path)[axis]
+            let delta = axis == 0 && node.flow == .rtl ? -velocity : velocity
+            return maximum > 0 && (delta < 0 ? offset > 0 : offset < maximum)
+        }
+        if (room(x, on: 0) || room(y, on: 1)), slice2State.autoscroll.room(at: now) {
+            wakeAt(now)
+        }
     }
 
     internal func fireMiddleAutoscroll(at now: Double) {
         guard let (views, delta) = slice2State.autoscroll.step(at: now) else { return }
-        let hasX = views.horizontal.map { scrollMaxExtents[$0] != nil } ?? false
-        let hasY = views.vertical.map { scrollMaxExtents[$0] != nil } ?? false
-        guard hasX || hasY else { slice2State.autoscroll.cancel(); return }
-        defer { wakeAt(now) }
-        guard delta != .zero else { return }
+        let x = autoscrollViewport(views.horizontal, horizontal: true)
+        let y = autoscrollViewport(views.vertical, horizontal: false)
+        guard x != nil || y != nil else { slice2State.autoscroll.cancel(); return }
+        guard delta != .zero else { wakeAt(now); return }
         var moved = false
-        if let path = views.horizontal, let limit = scrollMaxExtents[path]?.x {
-            let before = scrollOffsets[path] ?? .zero
-            let rtl = nodeByPath[path].map { flatNodes[$0].flow == .rtl } ?? false
-            let x = slice2State.autoscroll.advanceX(from: before.x, by: rtl ? -delta.x : delta.x, limit: limit)
+        // Use the same exact offsets as virtual windows and external scroll
+        // requests. A fractional delta may move the local view without changing
+        // the whole document's Float projection.
+        if let idx = x, let path = views.horizontal, delta.x != 0 {
+            let before = preciseScrollOffset(path: path)
+            let distance = flatNodes[idx].flow == .rtl ? -delta.x : delta.x
+            let offset = min(preciseScrollMax(path: path).x, max(0, before.x + distance))
             slice2State.scrollHorizontalVelocities.removeValue(forKey: path)
-            moved = x.moved
-            if x.offset != before.x {
-                applyManualScroll(path: path, to: Vec2(x.offset, before.y), at: now)
+            if offset != before.x {
+                moved = true
+                let next = SIMD2(offset, before.y)
+                scrollCommands.store(next, path: path)
+                applyManualScroll(path: path, to: Vec2(Float(next.x), Float(next.y)), at: now)
+                holdScrollSnap(path: path, horizontal: true)
             }
         }
-        if let path = views.vertical, let limit = scrollMaxExtents[path]?.y, let idx = nodeByPath[path] {
-            let before = scrollOffsets[path] ?? .zero
-            let y = slice2State.autoscroll.advanceY(from: before.y, by: delta.y, limit: limit)
-            moved = moved || y.moved
-            if before.y != y.offset {
-                applyManualScroll(path: path, to: Vec2(before.x, y.offset), at: now)
+        if let idx = y, let path = views.vertical, delta.y != 0 {
+            let before = preciseScrollOffset(path: path)
+            let limit = preciseScrollMax(path: path).y
+            let offset = min(limit, max(0, before.y + delta.y))
+            if offset != before.y {
+                moved = true
+                let y = setPreciseScrollY(offset, path: path)
+                applyManualScroll(path: path, to: Vec2(Float(before.x), y), at: now)
+                holdScrollSnap(path: path, horizontal: false)
             }
-            let pinned = flatNodes[idx].el.layout.stickBottom && delta.y >= 0 && y.offset >= limit - 0.5
+            let pinned = flatNodes[idx].el.layout.stickBottom && delta.y >= 0 && offset >= limit - 0.5
             updateScrollMode(forPath: path, event: pinned ? .pin : .rest)
             if pinned { wasPinnedToBottom.insert(path) } else { wasPinnedToBottom.remove(path) }
         }
-        if !moved { slice2State.autoscroll.stuck() }
+        if moved { wakeAt(now) } else { slice2State.autoscroll.stuck() }
     }
 }

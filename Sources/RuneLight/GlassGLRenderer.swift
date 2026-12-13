@@ -13,6 +13,14 @@ public final class GlassGLRenderer {
     private var pyramidProgram: OpaquePointer?
     private var pyramid: [RuneGLPassTarget] = []
     private var size = SIMD2<Int32>.zero
+    private var slabs = GLRecordTexture(words: 6)
+    private var lamps = GLRecordTexture(words: 2)
+    private var textureLimit = 0
+    public var maxGlass: Int { slabs.maximum(dimension: textureLimit) }
+    public var maxLights: Int { lamps.maximum(dimension: textureLimit) }
+    public var glassCapacity: Int { slabs.capacity }
+    public var lightCapacity: Int { lamps.capacity }
+    var pyramidTargets: [RuneGLPassTarget] { pyramid }
 
     #if os(Linux) || os(Windows) || os(macOS)
     private var offscreen: OffscreenGLContext?
@@ -45,7 +53,10 @@ public final class GlassGLRenderer {
         let capacity = error.count
         guard let device = rune_gl_pass_open(resolve, &error, capacity) else { throw LightGLRenderer.error(error) }
         self.device = device
+        textureLimit = Int(rune_gl_pass_max_texture_size(device))
         do {
+            try slabs.reserve(min(initialGlassCapacity, maxGlass), dimension: textureLimit, device: device)
+            try lamps.reserve(min(initialGlassLightCapacity, maxLights), dimension: textureLimit, device: device)
             let load = shaderSource ?? LightGLRenderer.shader
             let vertex = try load("light.vert")
             func program(_ name: String) throws -> OpaquePointer {
@@ -79,6 +90,8 @@ public final class GlassGLRenderer {
         let current = contextIsCurrent ? device : nil
         for var level in pyramid { rune_gl_pass_delete_target(current, &level) }
         pyramid.removeAll()
+        slabs.release(current)
+        lamps.release(current)
         rune_gl_pass_delete_program(current, glassProgram)
         rune_gl_pass_delete_program(current, pyramidProgram)
         if let current { rune_gl_pass_close(current) } else { rune_gl_pass_abandon(device) }
@@ -93,11 +106,12 @@ public final class GlassGLRenderer {
     private func ensurePyramid(width: Int32, height: Int32) throws {
         let dimensions = SIMD2(width, height)
         guard size != dimensions else { return }
-        var w = (width + 1) / 2, h = (height + 1) / 2
+        let dims = glassPyramidDimensions(width: UInt32(width), height: UInt32(height))
+        var w = Int32(dims.width), h = Int32(dims.height)
         var levels: [RuneGLPassTarget] = []
         var error = [CChar](repeating: 0, count: 512)
         let capacity = error.count
-        for _ in 0..<glassPyramidLevels {
+        for _ in 0..<dims.levels {
             var target = RuneGLPassTarget()
             guard rune_gl_pass_target(device, RuneGLPassRGBA16F, w, h, 1, &target, &error, capacity) != 0 else {
                 for var made in levels { rune_gl_pass_delete_target(device, &made) }
@@ -126,7 +140,13 @@ public final class GlassGLRenderer {
         guard MemoryLayout<GlassUniforms>.stride == 48, MemoryLayout<Glass>.stride == 96,
               MemoryLayout<GlassLight>.stride == 32 else { throw LightGLRenderer.RenderError("Invalid Rune glass GPU record layout") }
         let destination = framebuffer ?? rune_gl_pass_current_framebuffer(device)
-        let ng = min(maxGlass, glass.count), nl = min(maxGlassLights, lights.count)
+        let ng = glass.count, nl = lights.count
+        let plan = try GlassCapacities(glass: glassCapacity, lights: lightCapacity)
+            .accommodating(glass: ng, lights: nl, maximum: .init(glass: maxGlass, lights: maxLights))
+        try slabs.reserve(plan.glass, dimension: textureLimit, device: device)
+        try lamps.reserve(plan.lights, dimension: textureLimit, device: device)
+        try slabs.upload(glass, device: device)
+        try lamps.upload(lights, device: device)
         var error = [CChar](repeating: 0, count: 1024)
         let capacity = error.count
         var textures = [backdrop, fluence ?? 0]
@@ -148,13 +168,15 @@ public final class GlassGLRenderer {
         uniform.size = SIMD4(Float(width), Float(height), Float(ng), Float(nl))
         uniform.misc = SIMD4(Float(pyramid.count), settings.env, settings.shadow, settings.caustic)
         uniform.shadow = SIMD4(settings.shadowOffset.x, settings.shadowOffset.y, settings.shadowBlur, 0)
-        let lightOffset = 48 + maxGlass * 96
-        var block = [UInt8](repeating: 0, count: lightOffset + maxGlassLights * 32)
-        withUnsafeBytes(of: uniform) { block.replaceSubrange(0..<48, with: $0) }
-        glass.prefix(ng).withUnsafeBytes { block.replaceSubrange(48..<(48 + $0.count), with: $0) }
-        lights.prefix(nl).withUnsafeBytes { block.replaceSubrange(lightOffset..<(lightOffset + $0.count), with: $0) }
-        let ok = rune_gl_pass_draw(device, glassProgram, destination, Int32(width), Int32(height), textures,
-                                   textures.count, block, block.count, RuneGLPassReplace, &error, capacity)
+        // The seven backdrop mip samplers occupy units 2...8. A small
+        // viewport may stop at 1×1 before the full chain is present.
+        textures.append(contentsOf: repeatElement(0, count: 9 - textures.count))
+        textures.append(slabs.texture)
+        textures.append(lamps.texture)
+        let ok = withUnsafeBytes(of: uniform) { raw in
+            rune_gl_pass_draw(device, glassProgram, destination, Int32(width), Int32(height), textures,
+                              textures.count, raw.baseAddress, raw.count, RuneGLPassReplace, &error, capacity)
+        }
         if ok == 0 { throw LightGLRenderer.error(error) }
     }
 }

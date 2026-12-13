@@ -11,6 +11,8 @@ final class LinuxAccessibilityHost {
     private let projectOnDemand: (LinuxAccessibilityHost) -> Void
     private var publishing = false
     private var window: OpaquePointer?
+    private var visible: Bool
+    private var startup: ReaderAdapterStart
     private var lastRoot: AccessibilityNode?
     private var lastTitle = ""
     private var lastWindowFocused = false
@@ -18,7 +20,7 @@ final class LinuxAccessibilityHost {
     // Keep the properties exported to ATK separate from their moving window bounds.
     // Most virtual rows retain the same semantic node while the viewport scrolls.
     private struct Semantics: Equatable {
-        let role: ElementRole
+        let role: String
         let name: TextUTF8Key
         let help, value, shortcut: TextUTF8Key?
         let state, actions: UInt32
@@ -26,6 +28,7 @@ final class LinuxAccessibilityHost {
         let range: A11yRange?
         let level: Int32
         let tableCell: SIMD4<Int32>
+        let spelling: [Int32]
     }
     private struct Published {
         let parent: TextUTF8Key?
@@ -36,6 +39,7 @@ final class LinuxAccessibilityHost {
         let children: [AccessibilityNode]
     }
     private var published: [TextUTF8Key: Published] = [:]
+    private var lastFrame: AccessibilityFrameStamp?
     private var nextPublished: [TextUTF8Key: Published] = [:]
     private var hasAnnouncements = false
     private struct Field {
@@ -49,6 +53,8 @@ final class LinuxAccessibilityHost {
         let width: Float?
         let origin, scale: Vec2
         let clip: MotionRect
+        let caret: Int?
+        let upstream: Bool
         let commit: UInt64
     }
 
@@ -57,18 +63,30 @@ final class LinuxAccessibilityHost {
 
     private enum Request {
         case action(String, AccessibilityAction, AccessibilityActionValue?)
-        case edit(String, Range<Int>, replacement: String?)
+        case edit(String, anchor: Int, focus: Int, replacement: String?)
     }
     private var requests: [Request] = []
 
     init(title: String, waker: Waker, isVisible: Bool = true, overlay: Bool = false,
-         projectOnDemand: @escaping (LinuxAccessibilityHost) -> Void) {
+         startup: ReaderAdapterStart = .made, projectOnDemand: @escaping (LinuxAccessibilityHost) -> Void) {
         self.overlay = overlay
         self.waker = waker
         self.projectOnDemand = projectOnDemand
         self.lastTitle = title
+        self.visible = isVisible
+        self.startup = startup
+        if startup == .made { openAdapter() }
+    }
+
+    func afterFirstFrame() {
+        guard startup.claim(firstFrameReady: true) else { return }
+        openAdapter()
+        LaunchMarks.mark("window.a11y")
+    }
+
+    private func openAdapter() {
         let open = overlay ? rune_ax_open_overlay : rune_ax_open
-        self.window = open(title, isVisible ? 1 : 0, { context in
+        self.window = open(lastTitle, visible ? 1 : 0, { context in
             guard let context else { return }
             Unmanaged<Waker>.fromOpaque(context).takeUnretainedValue().wake()
         }, Unmanaged.passUnretained(waker).toOpaque())
@@ -81,11 +99,15 @@ final class LinuxAccessibilityHost {
 
     deinit { rune_ax_close(window) }
 
-    func setVisible(_ visible: Bool) { rune_ax_visible(window, visible ? 1 : 0) }
+    func setVisible(_ visible: Bool) {
+        self.visible = visible
+        rune_ax_visible(window, visible ? 1 : 0)
+    }
 
     func serviceDemand<State>(runtime: Runtime<State>) {
         guard let window, lastWindowRect.count >= 2, !publishing else { return }
         let readerNeedsTree = rune_ax_is_active(window) != 0
+        runtime.setAccessibilityActive(readerNeedsTree)
         let treeIsPublished = !published.isEmpty
         if readerNeedsTree != treeIsPublished {
             update(runtime: runtime, windowX: lastWindowRect[0], windowY: lastWindowRect[1])
@@ -96,6 +118,11 @@ final class LinuxAccessibilityHost {
     func pump<State>(runtime: Runtime<State>, at now: Double, requestWindowFocus: () -> Void = {}) -> Bool {
         guard window != nil else { return false }
         drain()
+        defer { requests.removeAll(keepingCapacity: true) }
+        guard rune_ax_is_active(window) != 0, !runtime.accessibilityActivity.viewChanged else {
+            serviceDemand(runtime: runtime)
+            return false
+        }
         var changed = false
         for request in requests {
             switch request {
@@ -104,36 +131,48 @@ final class LinuxAccessibilityHost {
                     if action == .focus && !runtime.windowFocused { requestWindowFocus() }
                     changed = true
                 }
-            case let .edit(id, scalarRange, replacement):
-                guard let idx = runtime.a11yTargetIndex(id), runtime.a11yAllowed(idx) else { continue }
+            case let .edit(id, anchor, focus, replacement):
+                guard let idx = runtime.a11yTargetIndex(id), runtime.a11yAllowed(idx),
+                      !runtime.isNodeDisabled(idx) else { continue }
                 let el = runtime.flatNodes[idx].el
                 guard el.hasEditAccess, !el.isSecure, let lens = el.handlers.editLens else { continue }
-                let field = lens.get(runtime.state)
-                guard !field.isSecure else { continue }
-                let scalars = field.text.unicodeScalars
-                guard let lower = scalars.index(scalars.startIndex, offsetBy: scalarRange.lowerBound, limitedBy: scalars.endIndex),
-                      let upper = scalars.index(lower, offsetBy: scalarRange.count, limitedBy: scalars.endIndex) else { continue }
-                let utf8 = field.text.utf8
-                let range = utf8.distance(from: utf8.startIndex, to: lower)..<utf8.distance(from: utf8.startIndex, to: upper)
+                let field = el.withEditDisplayOverrides(lens.get(runtime.state))
+                guard !field.isSecure,
+                      let range = Self.displayOffsets(in: field.a11yExposedText, anchor: anchor, focus: focus)
+                else { continue }
                 if let replacement {
+                    guard !runtime.isNodeReadOnly(idx), anchor <= focus else { continue }
                     let edited = runtime.a11yEdit(index: idx, at: now) { edit in
-                        edit.setSelectionRaw(anchor: range.lowerBound, cursor: range.upperBound)
+                        let mapped = field.modelSelection(forDisplayAnchor: range.anchor, focus: range.focus)
+                        edit.setSelectionRaw(anchor: mapped.anchor, cursor: mapped.focus)
                         if replacement.isEmpty {
-                            if !range.isEmpty { edit.deleteForward() }
+                            if mapped.anchor != mapped.focus { edit.deleteForward() }
                         } else {
                             edit.paste(replacement)
                         }
                     }
                     changed = changed || edited
-                } else if runtime.accessibilitySelectText(id, range: range, at: now) {
+                } else if runtime.accessibilitySelectText(id, anchor: range.anchor, focus: range.focus, at: now) {
                     changed = true
                 }
             }
         }
-        requests.removeAll(keepingCapacity: true)
         // A reader can attach or leave while the window has no scheduled frame.
         serviceDemand(runtime: runtime)
         return changed
+    }
+
+    /// AT-SPI positions count Unicode scalar values, including combining
+    /// marks individually. Convert against the same text the reader saw.
+    static func displayOffsets(in text: String, anchor: Int, focus: Int) -> (anchor: Int, focus: Int)? {
+        guard anchor >= 0, focus >= 0 else { return nil }
+        let scalars = text.unicodeScalars
+        let lo = min(anchor, focus), hi = max(anchor, focus)
+        guard let first = scalars.index(scalars.startIndex, offsetBy: lo, limitedBy: scalars.endIndex),
+              let last = scalars.index(first, offsetBy: hi - lo, limitedBy: scalars.endIndex) else { return nil }
+        let a = text.utf8.distance(from: text.utf8.startIndex, to: first)
+        let b = text.utf8.distance(from: text.utf8.startIndex, to: last)
+        return anchor <= focus ? (a, b) : (b, a)
     }
 
     private func drain() {
@@ -144,6 +183,7 @@ final class LinuxAccessibilityHost {
             let id = String(cString: target)
             switch Int(kind) {
             case RUNE_AX_PRESS: host.requests.append(.action(id, .press, nil))
+            case RUNE_AX_SHOW_CONTEXT_MENU: host.requests.append(.action(id, .showContextMenu, nil))
             case RUNE_AX_FOCUS: host.requests.append(.action(id, .focus, nil))
             case RUNE_AX_INCREMENT: host.requests.append(.action(id, .increment, nil))
             case RUNE_AX_DECREMENT: host.requests.append(.action(id, .decrement, nil))
@@ -152,8 +192,9 @@ final class LinuxAccessibilityHost {
                 if let text { host.requests.append(.action(id, .setValue, .text(String(cString: text)))) }
             case RUNE_AX_SET_NUMBER: host.requests.append(.action(id, .setValue, .number(number)))
             case RUNE_AX_SELECT_TEXT, RUNE_AX_REPLACE_TEXT:
-                if start >= 0 && end >= start {
-                    host.requests.append(.edit(id, Int(start)..<Int(end), replacement: text.map(String.init(cString:))))
+                if start >= 0 && end >= 0 {
+                    host.requests.append(.edit(id, anchor: Int(start), focus: Int(end),
+                                               replacement: text.map(String.init(cString:))))
                 }
             default: break
             }
@@ -173,7 +214,11 @@ final class LinuxAccessibilityHost {
         lastTitle = title
         lastWindowRect = windowRect
         lastWindowFocused = runtime.windowFocused
-        guard rune_ax_is_active(window) != 0 else {
+        let active = rune_ax_is_active(window) != 0
+        runtime.setAccessibilityActive(active)
+        guard active else {
+            runtime.announcementConsumerActive = false
+            lastFrame = nil
             if !published.isEmpty {
                 for key in published.keys { rune_ax_remove(window, key.source) }
                 published.removeAll()
@@ -182,9 +227,19 @@ final class LinuxAccessibilityHost {
             }
             return
         }
+        // A view that started observing Cx.a11yActive may mount custom proxy nodes.
+        // The old frame must not be sent as the initial tree.
+        guard runtime.commitCount != 0, runtime.shouldSyncDesktopAccessibility() else { return }
+        let announcement = runtime.nextNativeAnnouncement()
+        let stamp = runtime.accessibilityFrameStamp(title: title, announcement: announcement)
+        if let stamp, stamp == lastFrame {
+            runtime.finishNativeAnnouncement()
+            refreshTextGeometry(runtime: runtime, window: window)
+            return
+        }
         var root = runtime.nativeAccessibilitySnapshot()
-        if runtime.a11yAnnouncement.count != 0 {
-            root.children.append(AccessibilityTreeState.announcerNode(runtime.a11yAnnouncement, holdWords: false))
+        if announcement.count != 0 {
+            root.children.append(AccessibilityTreeState.announcerNode(announcement, holdWords: false))
         }
         hasAnnouncements = false
         publish(root, parent: nil, index: 0, clip: .fromXYWH(0, 0, runtime.viewport.x, runtime.viewport.y), place: false)
@@ -202,6 +257,8 @@ final class LinuxAccessibilityHost {
             rune_ax_announce(window, words.text, words.politeness == .assertive ? 1 : 0)
         }
         lastRoot = root
+        lastFrame = stamp
+        runtime.finishNativeAnnouncement()
         // The caret or horizontal input offset can change while the semantic frame stays still.
         refreshTextGeometry(runtime: runtime, window: window)
     }
@@ -213,9 +270,12 @@ final class LinuxAccessibilityHost {
         let target = node.runtimePath ?? node.id
         let visible = intersectRects(node.frame, clip)
         let offscreen = visible.width <= 0 || visible.height <= 0
+        let numeric = node.nativeRange
         var state = 0
+        if node.range?.value.isNaN == true { state |= RUNE_AX_MIXED }
+        if numeric != nil { state |= RUNE_AX_RANGE }
         if node.isDisabled { state |= RUNE_AX_DISABLED }
-        if node.isFocusable { state |= RUNE_AX_FOCUSABLE }
+        if node.acceptsAccessibilityFocus { state |= RUNE_AX_FOCUSABLE }
         if node.isFocused && lastWindowFocused { state |= RUNE_AX_FOCUSED }
         if node.selectedState != nil { state |= RUNE_AX_SELECTABLE }
         if node.selectedState == true || (node.selectedState == nil && node.isSelected) { state |= RUNE_AX_SELECTED }
@@ -234,15 +294,20 @@ final class LinuxAccessibilityHost {
 
         // AT-SPI Component.ScrollTo accepts every runtime element, including a field
         // already in view. The optional scroll hint resolves to its owning element.
-        var actions = node.runtimePath == nil ? 0 : RUNE_AX_SCROLL_INTO_VIEW
+        var actions = node.runtimePath == nil || node.proxyFlags.contains(.explicitActions)
+            ? 0 : RUNE_AX_SCROLL_INTO_VIEW
         for action in node.actions {
             switch action {
             case .press: actions |= RUNE_AX_PRESS
+            case .showContextMenu: actions |= RUNE_AX_SHOW_CONTEXT_MENU
             case .focus: actions |= RUNE_AX_FOCUS
             case .increment: actions |= RUNE_AX_INCREMENT
             case .decrement: actions |= RUNE_AX_DECREMENT
-            case .setValue: actions |= node.range == nil ? RUNE_AX_SET_TEXT : RUNE_AX_SET_NUMBER
+            case .setValue:
+                if numeric != nil { actions |= RUNE_AX_SET_NUMBER }
+                else if node.range == nil { actions |= RUNE_AX_SET_TEXT }
             case .scrollIntoView: actions |= RUNE_AX_SCROLL_INTO_VIEW
+            case .scrollUp, .scrollDown, .scrollLeft, .scrollRight, .setScrollOffset: break
             case .expand, .collapse: break // AT-SPI activates disclosures through their primary action.
             }
         }
@@ -256,15 +321,18 @@ final class LinuxAccessibilityHost {
         properties.caret = -1
         // `#1174`: empty fields count as short and on Linux AT-SPI a runless/empty field must not
         // publish an out-of-range selection on itself.
-        if !node.isSecure, actions & RUNE_AX_SET_TEXT != 0, let selection = node.textSelection,
-           selection.count == 4, selection[0] == 0, selection[2] == 0, let value = node.value,
-           !value.isEmpty {
-            properties.anchor = scalarOffset(selection[1], in: value)
-            properties.caret = scalarOffset(selection[3], in: value)
-            actions |= RUNE_AX_SELECT_TEXT | RUNE_AX_REPLACE_TEXT
+        if !node.isSecure, !node.isDisabled, !node.proxyFlags.contains(.explicitActions),
+           let selection = node.textSelection, selection.count == 4, selection[0] == 0, selection[2] == 0,
+           let value = node.value {
+            if !value.isEmpty {
+                properties.anchor = scalarOffset(selection[1], in: value)
+                properties.caret = scalarOffset(selection[3], in: value)
+                actions |= RUNE_AX_SELECT_TEXT
+            }
+            if actions & RUNE_AX_SET_TEXT != 0 && !node.isReadOnly { actions |= RUNE_AX_REPLACE_TEXT }
         }
         properties.actions = UInt32(actions)
-        if let range = node.range {
+        if let range = numeric {
             properties.minimum = range.min
             properties.maximum = range.max
             properties.value = range.value
@@ -281,16 +349,20 @@ final class LinuxAccessibilityHost {
         default: text = node.value
         }
         let tableCell = SIMD4(properties.row_index, properties.column_index, properties.row_span, properties.column_span)
-        let semantics = Semantics(role: node.role, name: TextUTF8Key(AccessibilityDump.resolvedName(for: node) ?? ""),
+        let semantics = Semantics(role: node.nativeRoleName, name: TextUTF8Key(AccessibilityDump.resolvedName(for: node) ?? ""),
                                   help: node.help.map(TextUTF8Key.init), value: node.isSecure ? nil : text.map(TextUTF8Key.init),
                                   shortcut: node.keyboardShortcut.map(TextUTF8Key.init), state: UInt32(state), actions: UInt32(actions),
-                                  selection: SIMD2(properties.anchor, properties.caret), range: node.range,
-                                  level: properties.level, tableCell: tableCell)
+                                  selection: SIMD2(properties.anchor, properties.caret), range: numeric,
+                                  level: properties.level, tableCell: tableCell,
+                                  spelling: node.nativeSpellingOffsets(.unicodeScalars))
         let box = SIMD4(properties.x, properties.y, properties.width, properties.height)
         let old = published[key]
         if place || old?.semantics != semantics || old?.parent != parent || old?.index != index {
-            rune_ax_node(window, key.source, parent?.source, Int32(clamping: index), target, node.role.rawValue,
+            rune_ax_node(window, key.source, parent?.source, Int32(clamping: index), target, semantics.role,
                          semantics.name.source, node.help ?? "", semantics.value?.source, node.keyboardShortcut, properties)
+            if !semantics.spelling.isEmpty || old?.semantics.spelling.isEmpty == false {
+                rune_ax_text_spelling(window, key.source, semantics.spelling, Int32(semantics.spelling.count / 2))
+            }
         } else if old?.box != box || old?.offscreen != offscreen {
             rune_ax_geometry(window, key.source, box.x, box.y, box.z, box.w, offscreen ? 1 : 0)
         }
@@ -301,14 +373,15 @@ final class LinuxAccessibilityHost {
         }
         let wasTableCell = old.map { $0.semantics.tableCell.x >= 0 && $0.semantics.tableCell.y >= 0 } ?? false
         let isTableCell = tableCell.x >= 0 && tableCell.y >= 0
-        let mayReplace = old?.semantics.role != semantics.role || old?.semantics.actions != semantics.actions || wasTableCell != isTableCell
+        let mayReplace = old?.semantics.role != semantics.role || old?.semantics.actions != semantics.actions
+            || wasTableCell != isTableCell || (old?.semantics.range != nil) != (numeric != nil)
         if !node.isSecure, node.role == .textInput || node.role == .multilineTextInput || node.role == .searchbox, let path = node.runtimePath {
             nextFields[key] = Field(key: key.source, target: path, clip: visible, geometry: mayReplace ? nil : fields[key]?.geometry)
         }
         // A changed ATK interface can recreate the parent. Insertions and removals can
         // also displace a sibling whose own index happens to match its previous index.
         let placeChildren = mayReplace || !Self.sameChildren(old?.children ?? [], node.children)
-        let childClip = node.clipsChildren ? visible : clip
+        let childClip = node.clipsNativeChildren ? visible : clip
         for (i, child) in node.children.enumerated() {
             publish(child, parent: key, index: i, clip: childClip, place: placeChildren)
         }
@@ -330,7 +403,8 @@ final class LinuxAccessibilityHost {
             let layout = runtime.accessibilityTextLayout(target: field.target, clip: field.clip)
             let source = layout.map {
                 GeometrySource(box: ObjectIdentifier($0.box), width: $0.box.maxWidth, origin: $0.origin,
-                               scale: $0.scale, clip: $0.clip, commit: runtime.commitCount)
+                               scale: $0.scale, clip: $0.clip, caret: $0.caret, upstream: $0.upstream,
+                               commit: runtime.commitCount)
             }
             if let source, field.geometry == source { continue }
             fields[key]?.geometry = source

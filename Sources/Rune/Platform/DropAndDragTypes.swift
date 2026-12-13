@@ -13,6 +13,8 @@ public struct DropSpec<State> {
     public var acceptsDrag: ((State, DropInfo) -> Bool)?
     public var dropFeedback: ((State, DropInfo) -> DropFeedback)?
     public var onDropFiles: ((inout State, [URL], inout Tx) -> Void)?
+    /// Plain text has no file paths and does not participate in file filtering.
+    public var onDropText: ((inout State, String, inout Tx) -> Void)?
     public var onDropHover: ((inout State, Bool, inout Tx) -> Void)?
     public var onDropHoverWithin: ((inout State, Bool, inout Tx) -> Void)?
     public var onDropMove: ((inout State, [URL], inout Tx) -> Void)?
@@ -25,6 +27,7 @@ public struct DropSpec<State> {
         acceptsDrag: ((State, DropInfo) -> Bool)? = nil,
         dropFeedback: ((State, DropInfo) -> DropFeedback)? = nil,
         onDropFiles: ((inout State, [URL], inout Tx) -> Void)? = nil,
+        onDropText: ((inout State, String, inout Tx) -> Void)? = nil,
         onDropHover: ((inout State, Bool, inout Tx) -> Void)? = nil,
         onDropHoverWithin: ((inout State, Bool, inout Tx) -> Void)? = nil,
         onDropMove: ((inout State, [URL], inout Tx) -> Void)? = nil,
@@ -36,6 +39,7 @@ public struct DropSpec<State> {
         self.acceptsDrag = acceptsDrag
         self.dropFeedback = dropFeedback
         self.onDropFiles = onDropFiles
+        self.onDropText = onDropText
         self.onDropHover = onDropHover
         self.onDropHoverWithin = onDropHoverWithin
         self.onDropMove = onDropMove
@@ -84,9 +88,11 @@ public struct DropSpec<State> {
 /// Pending outbound OS drag request emitted by `Runtime` when pointer movement crosses the
 /// element's drag threshold or `Tx.dragOut(_:)` fires.
 ///
-/// `takeDragOutStart()` hands it over in window points (the view's times its zoom); the
+/// `takeDragOut()` hands it over in window points (the view's times its zoom); the
 /// runtime keeps it in view points until then (`drag_out::DragOutStart`).
 public struct DragOutStart: Sendable, Equatable {
+    /// Path for pairing the host's result with its source. Empty for an unscoped Tx request.
+    public internal(set) var path = ""
     public var item: DragItem
     /// The element's visible drawn rect, cut to its scroll clip.
     public var rect: MotionRect
@@ -104,11 +110,32 @@ public struct DragOutStart: Sendable, Equatable {
         self.press = press
         self.key = key
     }
+
+    /// Observe the original capture before applying presentation-only changes.
+    internal func preparePicture(_ snapshot: DragImage?) -> DragImage? {
+        item.notifyImageShown(snapshot)
+        if let own = item.dragImage {
+            guard let backing = item.backingColor else { return own }
+            return own.over(backing) ?? own
+        }
+        var aligned = snapshot
+        aligned?.alignSnapshotToBounds(rect: rect, bounds: bounds, press: press)
+        return DragImage.picture(for: item, snapshot: aligned)
+    }
 }
 
 // MARK: - DragImage Helpers
 
 extension DragImage {
+    /// A handoff from an in-app drag may move the grab point away from the original snapshot.
+    public mutating func alignSnapshotToBounds(rect: MotionRect, bounds: MotionRect, press: Vec2) {
+        guard case .at = placement else { return }
+        let inside = press.x >= rect.left && press.x <= rect.left + rect.width
+            && press.y >= rect.top && press.y <= rect.top + rect.height
+        let moved = abs(bounds.left - rect.left) > 0.5 || abs(bounds.top - rect.top) > 0.5
+        if !inside && moved { placement = .element }
+    }
+
     static func containsRGBA(width: UInt32, height: UInt32, bytes: Int) -> Bool {
         width > 0 && height > 0 && UInt64(width) * UInt64(height) <= UInt64(bytes / 4)
     }
@@ -373,6 +400,38 @@ extension PopupMenuRequest {
 }
 
 extension Tx {
+    /// Opens a popup using the current application state without fixing
+    /// the state type. Copies of this transaction share the same request.
+    public mutating func popupMenuErased(
+        _ menu: PopupMenu, at anchor: PopupAnchor,
+        _ onPick: @escaping (inout StateAccess, String?, inout Tx) -> Void
+    ) {
+        popupMenu(menu, at: anchor) { (value: inout Any, picked, tx) in
+            StateAccess.erased(&value) { onPick(&$0, picked, &tx) }
+        }
+    }
+
+    public mutating func popupMenuErased(
+        _ menu: PopupMenu, at key: String,
+        _ onPick: @escaping (inout StateAccess, String?, inout Tx) -> Void
+    ) {
+        popupMenuErased(menu, at: .key(key), onPick)
+    }
+
+    public mutating func popupMenuErased(
+        _ menu: PopupMenu, at press: PointerPress,
+        _ onPick: @escaping (inout StateAccess, String?, inout Tx) -> Void
+    ) {
+        popupMenuErased(menu, at: PopupAnchor(press), onPick)
+    }
+
+    public mutating func popupMenuErased(
+        _ menu: PopupMenu, at point: Vec2,
+        _ onPick: @escaping (inout StateAccess, String?, inout Tx) -> Void
+    ) {
+        popupMenuErased(menu, at: PopupAnchor(point), onPick)
+    }
+
     /// Answers a pending in-window fallback pop-up menu delivered to `App.onPopupMenu` (`Tx::resolve_popup_menu`, `#2347`).
     public mutating func resolvePopupMenu(_ id: String?) {
         runtimeActions["popupMenuResolution"] = (resolved: true, picked: id)
@@ -508,7 +567,8 @@ internal final class ErasedPopupRequest: @unchecked Sendable {
     let anchor: PopupAnchor
     let onPick: (inout Any, String?, inout Tx) -> Void
     let isFieldMenu: Bool
-    var fieldMenuId: UInt64?
+    let isTextMenu: Bool
+    let fieldPath: String?
     private let lock = NSLock()
     private var taken = false
 
@@ -517,13 +577,15 @@ internal final class ErasedPopupRequest: @unchecked Sendable {
         anchor: PopupAnchor,
         onPick: @escaping (inout Any, String?, inout Tx) -> Void,
         isFieldMenu: Bool = false,
-        fieldMenuId: UInt64? = nil
+        fieldPath: String? = nil,
+        isTextMenu: Bool = false
     ) {
         self.menu = menu
         self.anchor = anchor
         self.onPick = onPick
         self.isFieldMenu = isFieldMenu
-        self.fieldMenuId = fieldMenuId
+        self.fieldPath = fieldPath
+        self.isTextMenu = isFieldMenu || isTextMenu
     }
 
     /// Claims this request once across cloned `Tx` values (`popup_menu/tests.rs::clones_of_a_tx_share_one_request`).
@@ -578,18 +640,37 @@ public struct FileDialogPending: Sendable, Equatable {
     public var kind: FileDialogKind
     public var options: FileDialogOptions
 
-    public init(id: UInt64, kind: FileDialogKind, options: FileDialogOptions) {
+    public var handles: Bool
+    public var photos: PhotoPickerOptions?
+    public var multiple: Bool { options.allowsMultipleSelection }
+    internal var legacyOpenFiles = false
+
+    public init(
+        id: UInt64, kind: FileDialogKind, options: FileDialogOptions,
+        handles: Bool = false, photos: PhotoPickerOptions? = nil
+    ) {
+        self.handles = handles || photos != nil
+        self.photos = photos
         self.id = id
         self.kind = kind
         self.options = options
+        if let photos { self.options.allowsMultipleSelection = photos.isMultiple }
     }
 
     public func toJSONObject() -> [String: Any] {
+        if let photos { return photos.toJSONObject() }
         var json: [String: Any] = [
             "kind": kind.rawValue,
             "title": options.title,
             "filters": options.filters.map { ["name": $0.name, "extensions": $0.extensions] },
         ]
+        if multiple { json["multiple"] = true }
+        if handles { json["handles"] = true }
+        if options.allowDirectories { json["allowDirectories"] = true }
+        if let label = options.filterLabel { json["filterLabel"] = label }
+        if let label = options.confirmLabel { json["confirmLabel"] = label }
+        if let label = options.nameFieldLabel { json["nameFieldLabel"] = label }
+        if let message = options.message { json["message"] = message }
         if let dir = options.directory {
             json["directory"] = dir.path
         }
@@ -606,12 +687,14 @@ public struct FileDialogPending: Sendable, Equatable {
 internal struct ErasedFileDialogRequest {
     var kind: FileDialogKind
     var options: FileDialogOptions
-    var onAnswer: (inout Any, FileDialogResult, inout Tx) -> Void
+    var handles = false
+    var photos: PhotoPickerOptions?
+    var onAnswer: RuntimeFileDialogCallback
 }
 
 internal struct ErasedFileDialogPendingEntry {
     var pending: FileDialogPending
-    var onAnswer: (inout Any, FileDialogResult, inout Tx) -> Void
+    var onAnswer: RuntimeFileDialogCallback
 }
 
 internal enum RuntimeFileDialogState {
@@ -638,6 +721,7 @@ internal enum RuntimeFileDialogState {
 }
 
 internal enum ErasedRuntimeAction {
+    case share(ShareCall)
     case popup(ErasedPopupRequest)
     case fileDialog(ErasedFileDialogRequest)
 }

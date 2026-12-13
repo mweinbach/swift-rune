@@ -62,6 +62,15 @@ private func currentStackAddress() -> UInt {
     return withUnsafePointer(to: &marker) { UInt(bitPattern: $0) }
 }
 
+#if os(Linux)
+// Glibc hides this extension without _GNU_SOURCE. Enabling it package-wide
+// changes the Swift import of sockaddr parameters in unrelated targets.
+private typealias GetThreadAttributes = @convention(c) (pthread_t, UnsafeMutablePointer<pthread_attr_t>) -> Int32
+private let getThreadAttributes = dlsym(nil, "pthread_getattr_np").map {
+    unsafeBitCast($0, to: GetThreadAttributes.self)
+}
+#endif
+
 /// Estimates remaining usable stack bytes on the current thread, or `nil` if stack bounds
 /// cannot be determined.
 internal func remainingStackBytes() -> Int? {
@@ -76,7 +85,7 @@ internal func remainingStackBytes() -> Int? {
     return Int(clamping: sp &- stackBottom)
     #elseif os(Linux)
     var attr = pthread_attr_t()
-    guard pthread_getattr_np(pthread_self(), &attr) == 0 else { return nil }
+    guard getThreadAttributes?(pthread_self(), &attr) == 0 else { return nil }
     defer { _ = pthread_attr_destroy(&attr) }
     var stackAddr: UnsafeMutableRawPointer?
     var stackSize: Int = 0
@@ -125,6 +134,7 @@ private func win32StackTrampoline(_ raw: LPVOID?) -> DWORD {
 /// Runs `body` synchronously on a fresh OS thread with a `stackSegmentBytes` stack, blocking
 /// the caller until completion (`pthread_join` / `WaitForSingleObject`) so exclusive borrows
 /// remain race-free without requiring `@Sendable`. Returns `nil` if thread creation fails.
+@inline(never)
 private func runOnFreshStackSegment<R>(_ body: () -> R) -> R? {
     var result: R?
     let completed = withoutActuallyEscaping(body) { escapingBody -> Bool in

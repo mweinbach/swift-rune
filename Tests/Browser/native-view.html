@@ -1,0 +1,111 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune hosted DOM views</title>
+<style>
+body { margin:0 }
+#scene { width:320px; height:220px }
+</style>
+<canvas id="scene" tabindex="0"></canvas>
+<div id="editor"><button id="first">Start</button><button disabled>Unavailable</button><input id="last"></div>
+<button id="outside">External</button>
+<pre id="result">Running</pre>
+<script type="module">
+import {createRuneTextImports, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import {nativeViewElement} from '../../Sources/Rune/Resources/Web/rune-native-view.mjs';
+
+const canvas = document.querySelector('#scene'), result = document.querySelector('#result');
+const events = [], memory = new WebAssembly.Memory({initial:2});
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+const bytes = new Uint8Array(memory.buffer);
+const imports = createRuneTextImports(() => memory, document);
+const id = 18446744073709551614n, key = String(id);
+const view = (op, name = '') => {
+    const data = encoder.encode(name);
+    bytes.set(data, 1000);
+    return imports.native_view(op, BigInt.asIntN(64, id), 1000, data.length);
+};
+const slot = {id:key, c:[15, 25, 160, 90], i:[-5, -10, 200, 130], r:12, o:0.75, z:1,
+    cp:"path(evenodd, 'M0 0H160V90H0Z M10 10H20V20H10Z')"};
+let packet = {slots:[slot]}, app;
+const instance = {exports:{
+    memory, rune_web_enable() {}, __main_void: () => 0, rune_web_frame: () => 0,
+    rune_web_field: () => 0, rune_web_buffer: () => 0,
+    rune_web_native_views() {
+        if (!packet) return 0;
+        const data = encoder.encode(JSON.stringify(packet));
+        packet = null;
+        bytes.set(data);
+        return data.length;
+    },
+    rune_web_event(length) {
+        const e = JSON.parse(decoder.decode(bytes.subarray(0, length)));
+        events.push(e);
+        return e.kind === 'wheel' || e.kind === 'native_view_focus' ? 1 : 0;
+    }
+}};
+function check(value, message) { if (!value) throw Error(message); }
+async function draw(value) {
+    packet = value;
+    app.requestRedraw();
+    for (let i = 0; i < 10 && packet; i++) await new Promise(requestAnimationFrame);
+    check(!packet, 'native payload was never consumed');
+    await Promise.resolve();
+}
+const lastFocus = () => events.findLast(e => e.kind === 'native_view_focus');
+try {
+    const handle = view(0);
+    check(handle > 0 && view(0) === handle && view(1) === 0, 'stable detached handle');
+    check(!view(2, 'missing') && view(2, 'editor') && view(1) === 2, 'attach supplied DOM element before mount');
+    check(!view(3, 'first'), 'detach accepted a non-direct child');
+    const container = nativeViewElement(memory, id);
+    check(container?.getAttribute('data-raw-handle') === String(handle), 'raw window handle');
+    check(!nativeViewElement(new WebAssembly.Memory({initial:1}), id), 'registry leaked to another reactor');
+    app = mountRuneBrowser(canvas, instance, {backend:'cpu'});
+    await app.ready;
+    await draw({slots:[slot]});
+    const clip = container.parentElement, layer = clip.parentElement;
+    check(app.nativeViewElement(key) === container && view(1) === 3, 'mounted handle and id');
+    check(layer.hasAttribute('data-rune-native-views') && clip.dataset.runeNativeViewId === key, 'wrong host or truncated id');
+    check(clip.style.top === '25px' && clip.style.width === '160px' && clip.style.opacity === '0.75', 'clip geometry');
+    check(clip.style.clipPath.includes('evenodd') && container.style.left === '-5px' && container.style.borderRadius === '12px', 'mask and content frame');
+    check(document.querySelector('#editor').offsetWidth === 200, 'direct children fill the logical bounds');
+    const first = document.querySelector('#first'), last = document.querySelector('#last');
+    await draw({command:{kind:'enter', id:key, seq:11}});
+    check(document.activeElement === first && app.hasNativeViewFocus(), 'forward focus');
+    check(lastFocus()?.event === 'entered' && lastFocus().seq === 11 && lastFocus().id === key, 'focus confirmation');
+    const tab = new KeyboardEvent('keydown', {key:'Tab', bubbles:true, cancelable:true});
+    first.dispatchEvent(tab);
+    check(!tab.defaultPrevented, 'interior Tab stolen');
+    last.focus();
+    const edge = new KeyboardEvent('keydown', {key:'Tab', bubbles:true, cancelable:true});
+    last.dispatchEvent(edge);
+    check(edge.defaultPrevented && lastFocus().event === 'tabbed_out' && !lastFocus().backward, 'Tab handoff');
+    await draw({command:{kind:'enter', id:key, backward:true, seq:12}});
+    check(document.activeElement === last && lastFocus().seq === 12, 'backward focus');
+    await draw({slots:[{...slot, occ:true, cp:'inset(50%)'}]});
+    check(clip.inert && clip.style.visibility === 'hidden' && !app.hasNativeViewFocus(), 'occlusion did not revoke focus');
+    await draw({command:{kind:'enter', id:key, seq:13}});
+    check(lastFocus()?.event === 'refused' && lastFocus().seq === 13, 'covered slot accepted focus');
+    await draw({slots:[slot]});
+    const wheel = new WheelEvent('wheel', {deltaY:10, clientX:42,clientY:58,bubbles:true,cancelable:true});
+    first.dispatchEvent(wheel);
+    check(wheel.defaultPrevented && events.some(e => e.kind === 'wheel'), 'wheel at native boundary did not reach the canvas');
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', '');
+    container.appendChild(frame);
+    const frameWindow = frame.contentWindow;
+    await draw({slots:[{...slot, z:4, c:[10,20,230,100]}]});
+    check(frame.contentWindow === frameWindow && frameWindow && clip.style.zIndex === '4', 'restacking reloaded iframe');
+    check(view(3, 'editor') && !view(3, 'editor'), 'direct child detachment');
+    await draw({slots:[]});
+    check(!clip.getClientRects().length && clip.inert && frame.contentWindow === frameWindow, 'hidden slot was reparented');
+    app.dispose();
+    check(!layer.isConnected && !view(3, 'outside') && view(1) === 2, 'dispose should detach the host, retain live children');
+    check(view(4) === 1 && !nativeViewElement(memory, id), 'deallocation retained the container');
+    result.textContent = 'PASS hosted DOM views, focus, clipping, wheel routing, iframe identity and teardown';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally {
+    app?.dispose();
+}
+</script>

@@ -38,6 +38,19 @@ def shape(path, size, text):
 
 
 class WebFontAssets(unittest.TestCase):
+    def test_first_cut_keeps_aliases_for_included_glyphs(self):
+        # Chromium uses the first mapped scalar to choose each glyph's
+        # auto-hinting script. Dropping U+02EE, for example, changes U+201D
+        # even when the outline, advances and caret positions are identical.
+        for family, _ in STYLES:
+            path = FONTS / "web" / (family + ".ttf")
+            with TTFont(path) as full, TTFont(path.parent / "first" / path.name) as first:
+                cmap, subset = full.getBestCmap(), first.getBestCmap()
+                kept = {cmap[scalar]: glyph for scalar, glyph in subset.items()}
+                for scalar, glyph in cmap.items():
+                    if glyph in kept:
+                        self.assertEqual(subset.get(scalar), kept[glyph], (family, hex(scalar)))
+
     def test_native_and_full(self):
         # Unhinted glyph geometry and all mappings stay intact in the smaller web files,
         # including glyphs that have no corresponding Unicode scalar.

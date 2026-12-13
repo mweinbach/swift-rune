@@ -81,6 +81,8 @@ internal struct VirtualRemountDiagnostics: Sendable {
     var rebuilds: UInt64 = 0
     var relayouts: UInt64 = 0
     var remounts: UInt64 = 0
+    var bounded: UInt64 = 0
+    var blockers = RemountBlockerCounts()
     /// The shortcut kind the commit pass in flight applied (`Measured::kind`), or `.rebuild`.
     var appliedKind: ResizeCommitKind = .rebuild
     /// The list a remount attempt in flight fell back on, with the reason.
@@ -92,7 +94,7 @@ internal struct VirtualRemountDiagnostics: Sendable {
         switch didRunView ? .rebuild : appliedKind {
         case .rebuild: rebuilds &+= 1
         case .relayout: relayouts &+= 1
-        case .remount: remounts &+= 1
+        case .remount, .retained: remounts &+= 1
         }
         appliedKind = .rebuild
     }
@@ -117,7 +119,7 @@ extension Runtime {
     /// reported only after a remount attempt fell back on it (a row entering its window holds a
     /// nested virtual list).
     public func remountCheck(tx: Tx = Tx()) -> RemountCheck {
-        guard !activeVirtualPaths.isEmpty, nextCommitKind(tx: tx) == .remount else { return .globalBlocked }
+        guard !activeVirtualPaths.isEmpty || !windowedItems.live.isEmpty, nextCommitKind(tx: tx) == .remount else { return .globalBlocked }
         if let blocked = virtualRemountDiagnostics.blocker {
             return .listBlocked(path: blocked.path, blocker: blocked.blocker)
         }

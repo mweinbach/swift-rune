@@ -198,6 +198,32 @@ private final class MovingContent: Compositor {
     print("UIKit submitted \(frames.count) frames. \(paced.count) had increasing display targets at \(String(format: "%.2f", hz)) Hz. The public window and runtime counted the same submissions.")
 }
 
+@MainActor private func verifyRemoteNotification() async throws {
+    guard let delegate = UIApplication.shared.delegate as? RuneIOSAppDelegate else {
+        throw ProbeError("Missing remote notification delegate")
+    }
+    var received: [UIBackgroundFetchResult] = []
+    let application = UIApplication.shared
+    // Simulate delivery before launch, without an entitlement or a network request.
+    delegate.application(application, didRegisterForRemoteNotificationsWithDeviceToken: Data([0, 1, 255]))
+    let app = App(title: "APNs", size: Vec2(160, 120), state: 0) { _, _ in text("APNs") }
+        .onRemoteNotificationToken { count, token, _ in
+            if token == .success([0, 1, 255]) { count += 1 }
+        }
+        .onRemoteNotification { count, json, done, _ in
+            if json.contains("content-available") { count += 1 }
+            DispatchQueue.global().async { done.finish(.newData) }
+        }
+    let controller = try IOSApp.makeViewController(app)
+    delegate.application(application, didReceiveRemoteNotification: ["aps": ["content-available": 1]]) {
+        received.append($0)
+    }
+    for _ in 0..<500 where received.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+    guard controller.runeView.runtime.state == 2, received == [.newData] else {
+        throw ProbeError("APNs delivery or fetch completion failed while the display link was paused")
+    }
+}
+
 @objc(ProbeScene) @MainActor final class ProbeScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
 
@@ -207,6 +233,7 @@ private final class MovingContent: Compositor {
         self.window = window
         Task { @MainActor in
             do {
+                try await verifyRemoteNotification()
                 try verify(window: window)
                 try await verifyDisplayLink(window)
                 if let result = ProcessInfo.processInfo.environment["RUNE_UIKIT_TEST_RESULT"] {
@@ -221,7 +248,7 @@ private final class MovingContent: Compositor {
     }
 }
 
-@main final class AppDelegate: UIResponder, UIApplicationDelegate {
+@main final class AppDelegate: RuneIOSAppDelegate {
     func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let configuration = UISceneConfiguration(name: "Probe", sessionRole: session.role)

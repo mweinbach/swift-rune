@@ -35,12 +35,16 @@ HRESULT softwarePicture(IMFSample *sample, UINT32 width, UINT32 height, Crop cro
     if (FAILED(hr)) return hr;
     // Decoder surfaces often store 1088 luma rows for a 1080-line media type.
     // Infer the chroma offset from the allocation, then validate both cropped planes.
-    const uint64_t offset = top && base && top >= base ? static_cast<uint64_t>(top - base) : UINT64_MAX;
+    const uintptr_t first = reinterpret_cast<uintptr_t>(top), start = reinterpret_cast<uintptr_t>(base);
+    const uint64_t offset = top && base && first >= start ? first - start : UINT64_MAX;
     const uint64_t available = offset <= size ? size - offset : 0;
     const uint64_t inferredRows = pitch > 0 ? 2 * available / (3 * uint64_t(pitch)) : 0;
-    const uint64_t rows = inferredRows ? std::max(inferredRows, uint64_t(crop.y) + crop.height) : height;
-    if (pitch < static_cast<LONG>(width) || !base || !top || offset > size ||
-        uint64_t(pitch) * (rows + (crop.y + crop.height) / 2 - 1) + crop.x + crop.width > available) {
+    const uint64_t yEnd = uint64_t(crop.y) + crop.height;
+    const uint64_t rows = std::max(inferredRows ? inferredRows : height, yEnd);
+    if (pitch <= 0 || offset > size || crop.width < 2 || crop.height < 2 ||
+        ((crop.x | crop.y | crop.width | crop.height) & 1) ||
+        uint64_t(crop.x) + crop.width > uint64_t(pitch) ||
+        rows + yEnd / 2 > available / uint64_t(pitch)) {
         hr = MF_E_BUFFERTOOSMALL;
     } else {
         try {
@@ -65,10 +69,20 @@ std::shared_ptr<Device> openDevice(const int64_t *luid) {
     static std::weak_ptr<Device> previous;
     static int64_t previousLuid;
     static bool specific;
-    std::lock_guard<std::mutex> guard(lock);
-    auto last = previous.lock();
-    if (last && specific == (luid != nullptr) &&
-        (!luid || *luid == previousLuid) && SUCCEEDED(last->device->GetDeviceRemovedReason())) return last;
+    // Keep device creation and destruction out of the cache mutex. D3D
+    // teardown can wait for callbacks that are themselves opening a clip.
+    std::shared_ptr<Device> last;
+    auto current = [&]() {
+        last = previous.lock();
+        return last && specific == (luid != nullptr) && (!luid || *luid == previousLuid) &&
+            SUCCEEDED(last->device->GetDeviceRemovedReason());
+    };
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (current()) return last;
+        if (last && FAILED(last->device->GetDeviceRemovedReason())) previous.reset();
+    }
+    last.reset();
     auto manager = rune_mf::MediaAPI::get<decltype(&MFCreateDXGIDeviceManager)>(rune_mf::api().platform, "MFCreateDXGIDeviceManager");
     if (!manager || !libraries.create) return {};
     ComPtr<IDXGIAdapter> adapter;
@@ -91,7 +105,13 @@ std::shared_ptr<Device> openDevice(const int64_t *luid) {
     UINT resetToken = 0;
     if (FAILED(manager(&resetToken, &result->manager)) ||
         FAILED(result->manager->ResetDevice(result->device.Get(), resetToken))) return {};
-    previous = result; specific = luid != nullptr; previousLuid = luid ? *luid : 0;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (current()) return last;
+        previous = result;
+        specific = luid != nullptr;
+        previousLuid = luid ? *luid : 0;
+    }
     return result;
 }
 

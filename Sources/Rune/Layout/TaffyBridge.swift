@@ -28,15 +28,25 @@ enum TaffyBridge {
 
     static func mapAlignItems(_ align: AlignItems) -> RuneTaffy.AlignItems {
         switch align {
+        case .normal: return .normal
+        case .flexStart: return .flexStart
+        case .flexEnd: return .flexEnd
+        case .selfStart: return .selfStart
+        case .selfEnd: return .selfEnd
         case .start: return .flexStart
         case .center: return .center
         case .end: return .flexEnd
         case .stretch: return .stretch
+        case .baseline: return .baseline
         }
     }
 
     static func mapJustifyContent(_ justify: JustifyContent) -> RuneTaffy.JustifyContent {
         switch justify {
+        case .normal: return .normal
+        case .stretch: return .stretch
+        case .flexStart: return .flexStart
+        case .flexEnd: return .flexEnd
         case .start: return .flexStart
         case .center: return .center
         case .end: return .flexEnd
@@ -61,9 +71,9 @@ enum TaffyBridge {
 
     static func mapMinTrack(_ track: GridTrack) -> RuneTaffy.MinTrackSizingFunction {
         switch track {
-        case .px(let v): return .length(max(0, v))
+        case .px(let v): return .length(v.isFinite ? max(0, v) : 0)
         case .percent(let p): return .percent(max(0, p))
-        case .auto, .fr, .minmax: return .auto
+        case .auto, .fr, .minmax, .fitContent: return .auto
         case .minContent: return .minContent
         case .maxContent: return .maxContent
         }
@@ -71,10 +81,11 @@ enum TaffyBridge {
 
     static func mapMaxTrack(_ track: GridTrack) -> RuneTaffy.MaxTrackSizingFunction {
         switch track {
-        case .px(let v): return .length(max(0, v))
+        case .px(let v): return .length(v.isFinite ? max(0, v) : 0)
         case .percent(let p): return .percent(max(0, p))
-        case .fr(let f): return .fr(max(0, f))
+        case .fr(let f): return .fr(f.isFinite ? max(0, f) : 0)
         case .auto, .minmax: return .auto
+        case .fitContent(let limit): return .length(limit.isFinite ? max(0, limit) : 0)
         case .minContent: return .minContent
         case .maxContent: return .maxContent
         }
@@ -82,12 +93,13 @@ enum TaffyBridge {
 
     static func mapTrack(_ track: GridTrack) -> RuneTaffy.TrackSizingFunction {
         switch track {
-        case .px(let v): return .length(max(0, v))
-        case .fr(let f): return .fr(max(0, f))
+        case .px(let v): return .length(v.isFinite ? max(0, v) : 0)
+        case .fr(let f): return .fr(f.isFinite ? max(0, f) : 0)
         case .auto: return .auto
         case .percent(let p): return .percent(max(0, p))
         case .minContent: return .minContent
         case .maxContent: return .maxContent
+        case .fitContent(let limit): return .fitContent(.length(limit.isFinite ? max(0, limit) : 0))
         case .minmax(let mn, let mx):
             return .minmax(mapMinTrack(mn), mapMaxTrack(mx))
         }
@@ -264,12 +276,10 @@ enum TaffyBridge {
                 bottom: .length(max(0, b.bottom))
             )
         }
-        if style.pinLeft != nil || style.pinRight != nil || style.pinTop != nil || style.pinBottom != nil {
+        if !style.insetLeft.isAuto || !style.insetRight.isAuto || !style.insetTop.isAuto || !style.insetBottom.isAuto {
             ts.inset = RuneTaffy.Rect(
-                left: style.pinLeft.map { .length($0) } ?? .auto,
-                right: style.pinRight.map { .length($0) } ?? .auto,
-                top: style.pinTop.map { .length($0) } ?? .auto,
-                bottom: style.pinBottom.map { .length($0) } ?? .auto
+                left: style.insetLeft, right: style.insetRight,
+                top: style.insetTop, bottom: style.insetBottom
             )
         }
         if style.columnGap > 0 || style.rowGap > 0 {
@@ -279,6 +289,9 @@ enum TaffyBridge {
             )
         }
 
+        if style.transientGrowthHeight {
+            ts.transientGrowthHeight = true
+        }
         if style.wholeRows {
             ts.wholeRows = true
         }
@@ -324,7 +337,12 @@ enum TaffyBridge {
             } else if !g.templateColumns.isEmpty {
                 ts.gridTemplateColumns = g.templateColumns.map { .single(mapTrack($0)) }
             }
-            if !g.templateRows.isEmpty {
+            if let autoMode = g.autoRowsMode {
+                switch autoMode {
+                case .autoFit(let minimum): ts.setAutoFitRows(minimum)
+                case .autoFill(let minimum): ts.setAutoFillRows(minimum)
+                }
+            } else if !g.templateRows.isEmpty {
                 ts.gridTemplateRows = g.templateRows.map { .single(mapTrack($0)) }
             }
             if !g.autoColumns.isEmpty {

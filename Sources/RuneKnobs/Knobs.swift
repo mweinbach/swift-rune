@@ -99,14 +99,38 @@ public struct Knobs: Sendable, Equatable {
     public var resizeStartWidth: Float = 0
     /// Active preset name per group.
     public var active: [String: String] = [:]
-    /// Undo/redo stacks.
-    public var undoStack: [[String: Float]] = []
-    public var redoStack: [[String: Float]] = []
+    private struct Checkpoint: Sendable, Equatable {
+        var values: [String: Float]
+        // Public scalar history can still be supplied by existing clients.
+        // Its entries leave independent colors, text and vectors untouched.
+        var typed: [String: KnobValue]?
+    }
+
+    /// Undo entries retain their public array representation. The backing slice
+    /// drops the oldest checkpoint in constant time when the history is full.
+    public var undoStack: [[String: Float]] {
+        get { undoHistory.map(\.values) }
+        set { undoHistory = newValue.map { Checkpoint(values: $0, typed: nil) }[...] }
+    }
+    public var redoStack: [[String: Float]] {
+        get { redoHistory.map(\.values) }
+        set { redoHistory = newValue.map { Checkpoint(values: $0, typed: nil) } }
+    }
+    private var undoHistory: ArraySlice<Checkpoint> = []
+    private var redoHistory: [Checkpoint] = []
     private var seed: UInt64 = 0
+
+    var panelDrag = KnobPanelDragController()
+    var storedPanelOffset: Vec2 = .zero
+    var menu: KnobMenu = .closed
+    var menuEdit: TextEdit?
 
     public init() {}
 
     public static func == (lhs: Knobs, rhs: Knobs) -> Bool {
+        lhs.storedPanelOffset == rhs.storedPanelOffset &&
+        lhs.menu == rhs.menu &&
+        lhs.menuEdit == rhs.menuEdit &&
         lhs.open == rhs.open &&
         lhs.values == rhs.values &&
         lhs.typedValues == rhs.typedValues &&
@@ -132,8 +156,8 @@ public struct Knobs: Sendable, Equatable {
         lhs.hotOpt?.1 == rhs.hotOpt?.1 &&
         lhs.drag == rhs.drag &&
         lhs.active == rhs.active &&
-        lhs.undoStack == rhs.undoStack &&
-        lhs.redoStack == rhs.redoStack
+        lhs.undoHistory == rhs.undoHistory &&
+        lhs.redoHistory == rhs.redoHistory
     }
 
     // MARK: - Panel Metrics & Springs
@@ -163,6 +187,15 @@ public struct Knobs: Sendable, Equatable {
 
     public mutating func set(_ knob: Knob, _ value: Float) {
         values[knob.name] = knob.clamp(value)
+        clearScalarMirror(knob)
+    }
+
+    /// Arrow keys, randomization and presets all write through the scalar API.
+    /// Invalidate an older typed scalar so it cannot mask a subsequent edit.
+    private mutating func clearScalarMirror(_ knob: Knob) {
+        if typedValues[knob.name]?.floatValue != nil {
+            typedValues.removeValue(forKey: knob.name)
+        }
     }
 
     public func getInt(_ knob: Knob) -> Int {
@@ -313,13 +346,15 @@ public struct Knobs: Sendable, Equatable {
         open = true
         picking = false
         kbd = false
-        hoverGroup = nil
+        panelDrag.reset()
+        closeMenu()
     }
 
     public mutating func close() {
         open = false
         picking = false
-        hoverGroup = nil
+        panelDrag.reset()
+        closeMenu()
         kbd = false
         stopFilter()
         hot = nil
@@ -332,6 +367,7 @@ public struct Knobs: Sendable, Equatable {
     }
 
     public mutating func pickRegion() {
+        closeMenu()
         picking = true
         hoverGroup = nil
     }
@@ -366,7 +402,7 @@ public struct Knobs: Sendable, Equatable {
         group = groupName
         setFolded(groupName, false)
         picking = false
-        hoverGroup = nil
+        closeMenu()
     }
 
     // MARK: - Search / Filter
@@ -388,13 +424,16 @@ public struct Knobs: Sendable, Equatable {
     }
 
     public mutating func startFilter() {
+        closeMenu()
         syncEdit()
         filtering = true
+        edit.focused = true
         edit.selectAll()
     }
 
     public mutating func stopFilter() {
         filtering = false
+        edit.focused = false
     }
 
     public mutating func edited() {
@@ -402,45 +441,6 @@ public struct Knobs: Sendable, Equatable {
     }
 
     // MARK: - Keyboard Navigation
-
-    public mutating func panelKey(groups: [KnobGroup], event: KeyEvent) -> Bool {
-        if event.mods.cmd || event.mods.alt || event.mods.ctrl || filtering {
-            return false
-        }
-        if event.key == .escape {
-            close()
-            return true
-        }
-        guard let g = current(in: groups) ?? groups.first else { return false }
-        let n = g.knobs.count
-        switch event.key {
-        case .arrowUp, .arrowDown:
-            guard n > 0 else { return false }
-            let delta = (event.key == .arrowDown) ? 1 : -1
-            let next = ((cursor.clamped(to: 0...(n - 1)) + delta) % n + n) % n
-            cursor = next
-        case .arrowLeft, .arrowRight:
-            guard n > 0 else { return false }
-            let idx = min(cursor, n - 1)
-            step(g.knobs[idx], up: event.key == .arrowRight, big: event.mods.shift)
-        case .tab:
-            guard !groups.isEmpty else { return false }
-            let i = groups.firstIndex(where: { $0.name == g.name }) ?? 0
-            let delta = event.mods.shift ? -1 : 1
-            let next = ((i + delta) % groups.count + groups.count) % groups.count
-            pick(groups[next].name)
-        case .text(let t) where t == "[" || t == "]":
-            guard !groups.isEmpty else { return false }
-            let i = groups.firstIndex(where: { $0.name == g.name }) ?? 0
-            let delta = (t == "[") ? -1 : 1
-            let next = ((i + delta) % groups.count + groups.count) % groups.count
-            pick(groups[next].name)
-        default:
-            return false
-        }
-        kbd = true
-        return true
-    }
 
     public mutating func step(_ knob: Knob, up: Bool, big: Bool) {
         let isChoice = !knob.labels.isEmpty
@@ -453,18 +453,19 @@ public struct Knobs: Sendable, Equatable {
         }
         let unit = (big && !isChoice) ? baseUnit * 10.0 : baseUnit
         let before = get(knob)
+        let target = knob.clamp(before + (up ? unit : -unit))
+        guard target != before else { return }
         checkpoint()
-        set(knob, before + (up ? unit : -unit))
-        if get(knob) == before && undoStack.last == values {
-            _ = undoStack.popLast()
-        }
+        set(knob, target)
     }
 
     // MARK: - Undo / Redo / Keep / Revert / Reset / Random
 
     public func canReset(_ group: KnobGroup) -> Bool {
         let anyChanged = group.knobs.contains { k in
-            abs(get(k) - k.default) > 1e-4 || typedValues[k.name] != nil
+            if abs(get(k) - k.default) > 1e-4 { return true }
+            guard let typed = typedValues[k.name] else { return false }
+            return typed != k.defaultKnobValue
         }
         if anyChanged { return true }
         if let a = active[group.name], drifted(group, name: a) {
@@ -473,14 +474,25 @@ public struct Knobs: Sendable, Equatable {
         return false
     }
 
+    private var currentCheckpoint: Checkpoint {
+        Checkpoint(values: values, typed: typedValues)
+    }
+
+    private mutating func restore(_ checkpoint: Checkpoint) {
+        values = checkpoint.values
+        typedValues = checkpoint.typed ?? typedValues.filter { $0.value.floatValue == nil }
+    }
+
     public mutating func checkpoint() {
-        if undoStack.last != values {
-            undoStack.append(values)
-            if undoStack.count > 100 {
-                undoStack.removeFirst()
+        let entry = currentCheckpoint
+        if undoHistory.last != entry {
+            undoHistory.append(entry)
+            if undoHistory.count > 100 {
+                undoHistory.removeFirst()
+                if undoHistory.startIndex >= 100 { undoHistory = Array(undoHistory)[...] }
             }
         }
-        redoStack.removeAll()
+        redoHistory.removeAll()
     }
 
     public mutating func change(_ knob: Knob, _ value: Float) {
@@ -492,22 +504,22 @@ public struct Knobs: Sendable, Equatable {
 
     @discardableResult
     public mutating func undo() -> Bool {
-        guard let prev = undoStack.popLast() else { return false }
-        redoStack.append(values)
-        values = prev
+        guard let prev = undoHistory.popLast() else { return false }
+        redoHistory.append(currentCheckpoint)
+        restore(prev)
         return true
     }
 
     @discardableResult
     public mutating func redo() -> Bool {
-        guard let next = redoStack.popLast() else { return false }
-        undoStack.append(values)
-        values = next
+        guard let next = redoHistory.popLast() else { return false }
+        undoHistory.append(currentCheckpoint)
+        restore(next)
         return true
     }
 
-    public var canUndo: Bool { !undoStack.isEmpty }
-    public var canRedo: Bool { !redoStack.isEmpty }
+    public var canUndo: Bool { !undoHistory.isEmpty }
+    public var canRedo: Bool { !redoHistory.isEmpty }
 
     public func keptValue(_ knob: Knob) -> Float {
         knob.clamp(kept[knob.name] ?? knob.default)
@@ -535,6 +547,7 @@ public struct Knobs: Sendable, Equatable {
         guard knobs.contains(where: { differs($0) }) else { return }
         checkpoint()
         for k in knobs {
+            clearScalarMirror(k)
             if let v = kept[k.name] {
                 values[k.name] = v
             } else {
@@ -616,12 +629,22 @@ public struct Knobs: Sendable, Equatable {
         return nil
     }
 
+    // Consumers iterate the live descriptors. Look up only those keys and use
+    // each descriptor's current default for a missing value, without materializing
+    // a second dictionary (or reviving keys removed from a saved preset).
+    private func presetSource(_ group: KnobGroup, name: String) -> [String: Float]? {
+        if let declared = group.presets.first(where: { $0.name == name }) { return declared.values }
+        if let custom = saved[group.name]?.first(where: { $0.name == name }) { return custom.values }
+        return name == RuneKnobsDefaults.defaultPresetName ? [:] : nil
+    }
+
     public mutating func apply(_ group: KnobGroup, name: String) {
-        guard let vals = preset(group, name: name) else { return }
+        guard let vals = presetSource(group, name: name) else { return }
         checkpoint()
         for k in group.knobs {
             let v = vals[k.name] ?? k.default
             if v == k.default {
+                clearScalarMirror(k)
                 values.removeValue(forKey: k.name)
             } else {
                 set(k, v)
@@ -639,7 +662,7 @@ public struct Knobs: Sendable, Equatable {
     }
 
     public func drifted(_ group: KnobGroup, name: String) -> Bool {
-        guard let vals = preset(group, name: name) else { return false }
+        guard let vals = presetSource(group, name: name) else { return false }
         return group.knobs.contains { k in
             abs(get(k) - k.clamp(vals[k.name] ?? k.default)) > 1e-4
         }
@@ -1082,41 +1105,4 @@ public struct KnobHandle: Sendable {
 ///     .child(RuneKnobs.layer(knobs: s.knobs, groups: groups, style: .dark(), keyPath: \.knobs))
 /// // in onKey: if RuneKnobs.key(&s.knobs, event: ev) { return true }
 /// ```
-public enum RuneKnobs {
-    /// `⌘⇧K` toggles the panel and `Esc` closes it (`rune_knobs::key`).
-    @discardableResult
-    public static func key(_ knobs: inout Knobs, event: KeyEvent) -> Bool {
-        switch event.key {
-        case .command(let ch) where (ch == "k" || ch == "K") && event.mods.shift:
-            knobs.toggle()
-            return true
-        case .text(let s) where (s == "k" || s == "K") && event.mods.primaryCommand && event.mods.shift:
-            knobs.toggle()
-            return true
-        case .escape where knobs.open:
-            knobs.close()
-            return true
-        default:
-            return false
-        }
-    }
-
-    /// Wraps `Knobs.panelKey` as a side-column key handler, leaving `Esc` and `Tab` for the host view (`rune_knobs::side_key`).
-    public static func sideKey<S>(
-        groups: [KnobGroup],
-        keyPath: WritableKeyPath<S, Knobs>
-    ) -> (inout S, KeyEvent, inout Tx) -> Bool {
-        return { state, event, tx in
-            switch event.key {
-            case .escape, .tab:
-                return false
-            default:
-                let taken = state[keyPath: keyPath].panelKey(groups: groups, event: event)
-                if taken {
-                    tx.instant()
-                }
-                return taken
-            }
-        }
-    }
-}
+public enum RuneKnobs {}

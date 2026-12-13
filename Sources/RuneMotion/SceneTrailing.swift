@@ -20,11 +20,11 @@ extension Scene {
             let ci = Int(c)
             if nodes[ci].rideTrailing {
                 nodes[ci].frame = nodes[ci].frame.translated(Vec2(dw, 0))
-                if var path = nodes[ci].path {
+                if var path = screenPath(ci) {
                     path.endLocal = path.endLocal.translated(Vec2(dw, 0))
-                    nodes[ci].path = path
+                    setScreenPath(ci, path)
                 }
-                if let tid = nodes[ci].tracks[Int(Props.FRAME.id.rawValue)] {
+                if let tid = hotTracks[nodes[ci].hotSlot][Int(Props.FRAME.id.rawValue)] {
                     store.translateTrack(tid, delta: MotionLanes(dw, 0, dw, 0), count: 4)
                 }
                 markDirty(ci)
@@ -41,15 +41,15 @@ extension Scene {
     public mutating func setRideVertical(_ id: NodeId, _ factor: Float) {
         let clamped: Float = factor.isFinite ? factor.clamped(to: 0.0...1.0) : 0.0
         guard let i = slot(id) else { return }
-        if nodes[i].rideVertical != clamped {
-            nodes[i].rideVertical = clamped
+        if nodeRideVertical(i) != clamped {
+            setNodeRideVertical(i, clamped)
             markDirty(i)
         }
     }
 
     /// Vertical edge ride factor set on `id` (`0.0` when unset or absent).
     public func rideVertical(_ id: NodeId) -> Float {
-        slot(id).map { nodes[$0].rideVertical } ?? 0.0
+        slot(id).map { nodeRideVertical($0) } ?? 0.0
     }
 
     /// Shifts a root node's stored frame and any active frame track vertically by `dy` (without
@@ -60,20 +60,20 @@ extension Scene {
         guard dy != 0.0 && dy.isFinite else { return }
         if let i = slot(id) {
             nodes[i].frame = nodes[i].frame.translated(Vec2(0, dy))
-            if var path = nodes[i].path {
+            if var path = screenPath(i) {
                 path.endLocal = path.endLocal.translated(Vec2(0, dy))
-                nodes[i].path = path
+                setScreenPath(i, path)
             }
-            if let tid = nodes[i].tracks[Int(Props.FRAME.id.rawValue)] {
+            if let tid = hotTracks[nodes[i].hotSlot][Int(Props.FRAME.id.rawValue)] {
                 store.translateTrack(tid, delta: MotionLanes(0, dy, 0, dy), count: 4)
             }
             markDirty(i)
         }
         for k in 0..<travelling.count {
             let si = Int(travelling[k])
-            if var path = nodes[si].path {
+            if var path = screenPath(si) {
                 path.start = path.start.translated(Vec2(0, dy))
-                nodes[si].path = path
+                setScreenPath(si, path)
                 markDirty(si)
             }
         }
@@ -88,15 +88,15 @@ extension Scene {
         var c = nodes[parentIdx].firstChild
         while c != Self.noneIdx {
             let ci = Int(c)
-            let factor = nodes[ci].rideVertical
+            let factor = nodeRideVertical(ci)
             if factor != 0.0 {
                 let dy = dh * factor
                 nodes[ci].frame = nodes[ci].frame.translated(Vec2(0, dy))
-                if var path = nodes[ci].path {
+                if var path = screenPath(ci) {
                     path.endLocal = path.endLocal.translated(Vec2(0, dy))
-                    nodes[ci].path = path
+                    setScreenPath(ci, path)
                 }
-                if let tid = nodes[ci].tracks[Int(Props.FRAME.id.rawValue)] {
+                if let tid = hotTracks[nodes[ci].hotSlot][Int(Props.FRAME.id.rawValue)] {
                     store.translateTrack(tid, delta: MotionLanes(0, dy, 0, dy), count: 4)
                 }
                 markDirty(ci)
@@ -120,9 +120,9 @@ extension Scene {
     /// drawn height less its target height, scaled by `rideVertical`.
     internal func trailYDual(_ i: Int) -> SceneDual {
         let n = nodes[i]
-        guard n.rideVertical != 0.0, n.parent != Self.noneIdx else { return .c(0) }
+        guard nodeRideVertical(i) != 0.0, n.parent != Self.noneIdx else { return .c(0) }
         let pi = Int(n.parent)
         let w = worldDual(pi)
-        return w.3.sub(w.1).sub(.c(nodes[pi].frame.height)).mul(.c(n.rideVertical))
+        return w.3.sub(w.1).sub(.c(nodes[pi].frame.height)).mul(.c(nodeRideVertical(i)))
     }
 }

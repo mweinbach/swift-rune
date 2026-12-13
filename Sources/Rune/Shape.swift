@@ -17,6 +17,10 @@ public struct VectorPath: Sendable, Equatable {
 
     public private(set) var commands: [Command] = []
 
+    fileprivate mutating func appendDiagram(_ spec: DiagramPathSpec, at offset: Vec2) {
+        for command in spec.commands { commands.append(command.translate(offset)) }
+    }
+
     public init() {}
 
     public mutating func moveTo(_ x: Float, _ y: Float) {
@@ -394,6 +398,8 @@ public enum LineCap: Sendable, Equatable, Hashable {
     case butt
     /// Half-discs past each end; also rounds every joint of a polyline.
     case round
+    /// Flat ends extended by half the stroke width.
+    case square
 }
 
 /// A path built from lines and Bézier curves, flattened to polylines for `Shape`.
@@ -555,14 +561,35 @@ public struct Path: Sendable, Equatable {
         return copy
     }
 
-    fileprivate static func dist(_ a: Vec2, _ b: Vec2) -> Float {
+    static func dist(_ a: Vec2, _ b: Vec2) -> Float {
         hypotf(b.x - a.x, b.y - a.y)
     }
 
     /// Segments for a curve whose control polygon is `length` long.
-    private static func segments(_ length: Float) -> Int {
+    static func segments(_ length: Float) -> Int {
         let count = ceilf(sqrtf(max(0.0, length) / tolerance) * 0.5)
         return Int(min(256.0, max(1.0, count)))
+    }
+}
+
+/// Estimate the bytes held by nested array storage. A shared payload can
+/// occur in many operations, so accumulation must also saturate on wasm32.
+struct VisualFootprint {
+    static let objectHeader = 2 * MemoryLayout<UInt>.stride
+    private(set) var bytes = 0
+
+    mutating func add(_ amount: Int) {
+        let (total, overflow) = bytes.addingReportingOverflow(amount)
+        bytes = overflow ? .max : total
+    }
+
+    mutating func buffer<T>(_ values: [T]) {
+        add(values.capacity * MemoryLayout<T>.stride)
+    }
+
+    mutating func contours(_ contours: [[Vec2]]) {
+        buffer(contours)
+        for points in contours { buffer(points) }
     }
 }
 
@@ -573,6 +600,10 @@ public struct Shape: Sendable, Equatable {
 
     public enum Op: Sendable, Equatable {
         case stroke(points: [Vec2], closed: Bool, width: Float, cap: LineCap, color: Color)
+        /// Inline endpoints for high-frequency chart segments.
+        case segment(a: Vec2, b: Vec2, width: Float, cap: LineCap, color: Color)
+        case hidden
+        case strokeStyled(points: [Vec2], closed: Bool, width: Float, style: StrokeStyle, color: Color)
         case fill(points: [Vec2], color: Color)
         case fillCompound(contours: [[Vec2]], rule: FillRule, color: Color)
         case fillArea(area: Area, color: Color)
@@ -586,6 +617,8 @@ public struct Shape: Sendable, Equatable {
         case fillAreaGradient(area: Area, gradient: ShapeGradient)
         /// A (rounded) axis-aligned rectangle filled with a gradient (`Op::RectGradient`).
         case rectGradient(rect: [Float], radii: [Float], gradient: ShapeGradient)
+        /// Reusable curve geometry, evaluated analytically when supported.
+        indirect case fillDiagram(spec: DiagramPathSpec, offset: Vec2, color: Color, budget: PathBudget?)
     }
 
     public enum Style: Sendable, Equatable {
@@ -594,6 +627,8 @@ public struct Shape: Sendable, Equatable {
     }
 
     public private(set) var ops: [Op] = []
+    /// Preserve a GPU instance slot for culled rectangles, gradient rectangles and segments.
+    public private(set) var fixedArity = false
     /// Coordinates span this box and stretch to the element's size (stroke widths stay in points).
     public var viewBox: Vec2? = nil
     public var trimStart: Float = 0
@@ -601,6 +636,56 @@ public struct Shape: Sendable, Equatable {
 
     private var legacyPath: VectorPath? = nil
     private var legacyStyle: Style? = nil
+
+    /// Heap storage reserved for the operations and all geometry they own,
+    /// including triangulations, style data, curve commands and gradient stops.
+    public var retainedBytes: Int {
+        var size = VisualFootprint()
+        size.buffer(ops)
+        if let legacyPath { size.buffer(legacyPath.commands) }
+        for op in ops {
+            switch op {
+            case .stroke(let points, _, _, _, _), .fill(let points, _):
+                size.buffer(points)
+            case .strokeStyled(let points, _, _, let style, _):
+                size.buffer(points)
+                size.buffer(style.dashArray)
+            case .fillCompound(let contours, _, _):
+                size.contours(contours)
+            case .fillArea(let area, _):
+                size.add(area.retainedBytes)
+            case .fillDiagram(let spec, _, _, _):
+                // The diagram is the sole indirect case. Its optional budget
+                // lives inside the box even when the value is nil.
+                size.add(VisualFootprint.objectHeader)
+                size.add(MemoryLayout<(DiagramPathSpec, Vec2, Color, PathBudget?)>.stride)
+                size.add(VisualFootprint.objectHeader)
+                size.add(spec.heapBytes)
+            case .rect(let rect, let radii, _):
+                size.buffer(rect)
+                size.buffer(radii)
+            case .tris(let points, let colors):
+                size.buffer(points)
+                size.buffer(colors)
+            case .fillGradient(let points, let gradient):
+                size.buffer(points)
+                size.buffer(gradient.stops)
+            case .fillCompoundGradient(let contours, _, let gradient):
+                size.contours(contours)
+                size.buffer(gradient.stops)
+            case .fillAreaGradient(let area, let gradient):
+                size.add(area.retainedBytes)
+                size.buffer(gradient.stops)
+            case .rectGradient(let rect, let radii, let gradient):
+                size.buffer(rect)
+                size.buffer(radii)
+                size.buffer(gradient.stops)
+            case .hidden, .segment:
+                break
+            }
+        }
+        return size.bytes
+    }
 
     public var path: VectorPath {
         if let legacyPath { return legacyPath }
@@ -615,19 +700,25 @@ public struct Shape: Sendable, Equatable {
         }
         for op in ops {
             switch op {
-            case let .stroke(points, closed, _, _, _):
+            case let .stroke(points, closed, _, _, _), let .strokeStyled(points, closed, _, _, _):
                 guard let first = points.first else { continue }
                 vp.moveTo(first.x, first.y)
                 for p in points.dropFirst() {
                     vp.lineTo(p.x, p.y)
                 }
                 if closed { vp.close() }
+            case let .segment(a, b, _, _, _):
+                vp.moveTo(a.x, a.y)
+                vp.lineTo(b.x, b.y)
+            case .hidden: continue
             case let .fill(points, _):
                 addClosedContour(points)
             case let .fillCompound(contours, _, _):
                 for c in contours { addClosedContour(c) }
             case let .fillArea(area, _):
                 for c in area.contours { addClosedContour(c) }
+            case let .fillDiagram(spec, offset, _, _):
+                vp.appendDiagram(spec, at: offset)
             case let .fillGradient(points, _):
                 addClosedContour(points)
             case let .fillCompoundGradient(contours, _, _):
@@ -662,7 +753,7 @@ public struct Shape: Sendable, Equatable {
                 return .fill(color)
             case let .fillCompound(_, _, color):
                 return .fill(color)
-            case let .fillArea(_, color):
+            case let .fillArea(_, color), let .fillDiagram(_, _, color, _):
                 return .fill(color)
             case let .rect(_, _, color):
                 return .fill(color)
@@ -670,7 +761,10 @@ public struct Shape: Sendable, Equatable {
                 return .fill(colors.first ?? .transparent)
             case let .fillGradient(_, g), let .fillCompoundGradient(_, _, g), let .fillAreaGradient(_, g), let .rectGradient(_, _, g):
                 return .fill(g.stops.first?.color ?? .transparent)
-            case let .stroke(_, _, width, cap, color):
+            case let .strokeStyled(_, _, width, style, color):
+                return .stroke(color: color, width: width, roundCap: style.cap == .round)
+            case .hidden: continue
+            case let .stroke(_, _, width, cap, color), let .segment(_, _, width, cap, color):
                 return .stroke(color: color, width: width, roundCap: cap == .round)
             }
         }
@@ -680,21 +774,53 @@ public struct Shape: Sendable, Equatable {
     public init() {}
 
     /// A shape holding `ops` directly (used by `Shape.rotated`).
-    internal init(ops: [Op], viewBox: Vec2?) {
+    internal init(ops: [Op], viewBox: Vec2?, fixedArity: Bool = false) {
         self.ops = ops
         self.viewBox = viewBox
+        self.fixedArity = fixedArity
     }
 
     /// A copy with `op` appended (shared by the gradient builders in `Core/ShapeGradient.swift`).
     internal func appendingOp(_ op: Op) -> Shape {
         var copy = self
-        copy.ops.append(op)
-        copy.legacyPath = nil
+        copy.appendOp(op)
         return copy
     }
 
-    public static func new() -> Shape {
-        Shape()
+    /// Append in place during a retained scene traversal or a live chart
+    /// update. The caller must validate the op before adding it.
+    package mutating func appendOp(_ op: Op) {
+        ops.append(op)
+        legacyPath = nil
+    }
+
+    public static func new() -> Shape { Shape() }
+
+    public static func withCapacity(_ capacity: Int) -> Shape {
+        var shape = Shape()
+        shape.ops.reserveCapacity(max(0, capacity))
+        return shape
+    }
+
+    /// Request stable instance positions when geometry or opacity changes.
+    public func withFixedArity() -> Self {
+        var shape = self
+        shape.fixedArity = true
+        return shape
+    }
+
+    /// Reserve a zero-extent, transparent instance in the display list.
+    public func hidden() -> Self { appendingOp(.hidden) }
+
+    /// Clear a reusable geometry buffer while keeping its allocation.
+    public mutating func clear() {
+        ops.removeAll(keepingCapacity: true)
+        legacyPath = nil
+        legacyStyle = nil
+        fixedArity = false
+        viewBox = nil
+        trimStart = 0
+        trimEnd = 1
     }
 
     public init(path: VectorPath, style: Style, trimStart: Float = 0, trimEnd: Float = 1, viewBox: Vec2? = nil) {
@@ -730,7 +856,7 @@ public struct Shape: Sendable, Equatable {
     }
 
     public static func == (lhs: Shape, rhs: Shape) -> Bool {
-        lhs.ops == rhs.ops && lhs.viewBox == rhs.viewBox
+        lhs.ops == rhs.ops && lhs.viewBox == rhs.viewBox && lhs.fixedArity == rhs.fixedArity
     }
 
     public static func fill(_ path: VectorPath, color: Color) -> Shape {
@@ -762,6 +888,17 @@ public struct Shape: Sendable, Equatable {
 
     public func strokeWith(_ points: [[Float]], closed: Bool, width: Float, cap: LineCap, color: Color) -> Shape {
         strokeWith(points.compactMap { $0.count >= 2 ? Vec2($0[0], $0[1]) : nil }, closed: closed, width: width, cap: cap, color: color)
+    }
+
+    /// A straight line with inline endpoints, without allocating a points array.
+    public func segment(_ a: Vec2, _ b: Vec2, width: Float, cap: LineCap, color: Color) -> Shape {
+        guard width > 0 else { return self }
+        return appendingOp(.segment(a: a, b: b, width: width, cap: cap, color: color))
+    }
+
+    public func segment(_ a: [Float], _ b: [Float], width: Float, cap: LineCap, color: Color) -> Shape {
+        guard a.count >= 2, b.count >= 2 else { return self }
+        return segment(Vec2(a[0], a[1]), Vec2(b[0], b[1]), width: width, cap: cap, color: color)
     }
 
     /// A straight line from `a` to `b`.
@@ -912,7 +1049,8 @@ public struct Shape: Sendable, Equatable {
             switch op {
             case let .stroke(points, closed, _, _, _):
                 return sum + (closed ? points.count : max(0, points.count - 1))
-            case .fill, .fillCompound, .fillArea, .rect, .tris,
+            case .hidden: return sum
+            case .segment, .strokeStyled, .fill, .fillCompound, .fillArea, .fillDiagram, .rect, .tris,
                  .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
                 return sum + 1
             }
@@ -954,10 +1092,12 @@ public struct Shape: Sendable, Equatable {
         }
 
         let total: Float = ops.reduce(0) { acc, op in
-            if case let .stroke(points, closed, _, _, _) = op {
+            switch op {
+            case let .stroke(points, closed, _, _, _), let .strokeStyled(points, closed, _, _, _):
                 return acc + polyLength(points, closed: closed)
+            case let .segment(a, b, _, _, _): return acc + Path.dist(a, b)
+            default: return acc
             }
-            return acc
         }
         let from = s * total
         let at = t * total
@@ -978,7 +1118,7 @@ public struct Shape: Sendable, Equatable {
 
         for op in ops {
             switch op {
-            case let .stroke(points, closed, width, cap, color):
+            case let .stroke(points, closed, width, _, color), let .strokeStyled(points, closed, width, _, color):
                 let l = polyLength(points, closed: closed)
                 let lo = max(from, done)
                 let hi = min(at, done + l)
@@ -991,10 +1131,33 @@ public struct Shape: Sendable, Equatable {
                     }
                     let cut = Self.slicePolyline(ring, from: lo - done, to: hi - done)
                     if cut.count >= 2 {
-                        outOps.append(.stroke(points: cut, closed: false, width: width, cap: cap, color: color))
+                        if case let .stroke(_, _, _, cap, _) = op {
+                            outOps.append(.stroke(points: cut, closed: false, width: width, cap: cap, color: color))
+                        } else if case let .strokeStyled(_, _, _, style, _) = op {
+                            outOps.append(.strokeStyled(points: cut, closed: false, width: width,
+                                                        style: style.advanced(by: lo - done), color: color))
+                        }
                     }
                 }
                 done += l
+            case let .segment(a, b, width, cap, color):
+                let length = Path.dist(a, b)
+                let lower = max(from, done)
+                let upper = min(at, done + length)
+                if lower <= done && upper >= done + length {
+                    outOps.append(op)
+                } else if upper > lower && length > 0 {
+                    let f0 = ((lower - done) / length).clamped(to: 0...1)
+                    let f1 = ((upper - done) / length).clamped(to: 0...1)
+                    func atFraction(_ f: Float) -> Vec2 {
+                        Vec2(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+                    }
+                    outOps.append(.segment(a: atFraction(f0), b: atFraction(f1),
+                                           width: width, cap: cap, color: color))
+                }
+                done += length
+            case .hidden:
+                outOps.append(.hidden)
             case let .fill(points, color):
                 let a = fillFadeAlpha()
                 if a > 0 {
@@ -1004,6 +1167,11 @@ public struct Shape: Sendable, Equatable {
                 let a = fillFadeAlpha()
                 if a > 0 {
                     outOps.append(.fillCompound(contours: contours, rule: rule, color: color.scaleAlpha(a)))
+                }
+            case let .fillDiagram(spec, offset, color, budget):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.fillDiagram(spec: spec, offset: offset, color: color.scaleAlpha(a), budget: budget))
                 }
             case let .fillArea(area, color):
                 let a = fillFadeAlpha()
@@ -1046,6 +1214,7 @@ public struct Shape: Sendable, Equatable {
         var copy = Shape()
         copy.ops = outOps
         copy.viewBox = viewBox
+        copy.fixedArity = fixedArity
         copy.trimStart = s
         copy.trimEnd = t
         return copy
@@ -1059,7 +1228,7 @@ public struct Shape: Sendable, Equatable {
         ShapeTriangulate.triangulateCompound(contours, rule: rule)
     }
 
-    private static func slicePolyline(_ points: [Vec2], from: Float, to: Float) -> [Vec2] {
+    static func slicePolyline(_ points: [Vec2], from: Float, to: Float) -> [Vec2] {
         func lerp(_ a: Vec2, _ b: Vec2, _ at: Float, _ d: Float) -> Vec2 {
             let k: Float = d > 0 ? (at / d).clamped(to: 0...1) : 0
             return Vec2(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k)
@@ -1088,6 +1257,14 @@ public struct Shape: Sendable, Equatable {
     /// Ear-clips a simple polygon. Each entry holds three vertex indices and a 3-bit boundary edge mask
     /// (bits 0, 1, 2 for edges a->b, b->c, c->a).
     public static func triangulate(_ points: [Vec2]) -> [([Int], UInt8)] {
+        guard points.count >= 3 else { return [] }
+        if points.count == 3 { return [([0, 1, 2], 7)] }
+        if UInt64(points.count) >= UInt64(UInt32.max) { return triangulateWide(points) }
+        return SimpleRing(points).triangles()
+    }
+
+    /// Native-width fallback for rings larger than the compact link table can index.
+    static func triangulateWide(_ points: [Vec2]) -> [([Int], UInt8)] {
         let n = points.count
         guard n >= 3 else { return [] }
 

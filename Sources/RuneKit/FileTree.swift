@@ -129,13 +129,14 @@ public struct FileTreeBuilder: Sendable {
     private static func buildTrie<D>(_ files: [(String, D)]) -> DirBox<D> {
         let root = DirBox<D>()
         for (rawPath, data) in files {
-            let parts = rawPath.utf8.split(separator: 0x2f)
-            guard let fileName = parts.last else { continue }
+            var parts = rawPath.utf8.lazy.split(separator: 0x2f).makeIterator()
+            guard var component = parts.next() else { continue }
             var cursor = root
-            for dirName in parts.dropLast() {
-                cursor = cursor.dir(String(decoding: dirName, as: UTF8.self))
+            while let next = parts.next() {
+                cursor = cursor.dir(String(decoding: component, as: UTF8.self))
+                component = next
             }
-            cursor.files.append((String(decoding: fileName, as: UTF8.self), data))
+            cursor.files.append((String(decoding: component, as: UTF8.self), data))
         }
         return root
     }
@@ -152,8 +153,10 @@ public struct FileTreeBuilder: Sendable {
                 var current = subBox
                 while compactFolders && current.files.isEmpty && current.orderedDirs.count == 1,
                       let child = current.orderedDirs.first {
-                    name = "\(name)/\(child.name)"
-                    path = "\(path)/\(child.name)"
+                    name.append("/")
+                    name.append(contentsOf: child.name)
+                    path.append("/")
+                    path.append(contentsOf: child.name)
                     current = child.dir
                 }
                 model.insertBranch(
@@ -200,8 +203,10 @@ public struct FileTreeBuilder: Sendable {
                 var current = subBox
                 while compactFolders && current.files.isEmpty && current.orderedDirs.count == 1,
                       let child = current.orderedDirs.first {
-                    label = "\(label)/\(child.name)"
-                    path = "\(path)/\(child.name)"
+                    label.append("/")
+                    label.append(contentsOf: child.name)
+                    path.append("/")
+                    path.append(contentsOf: child.name)
                     current = child.dir
                 }
                 folderPaths.insert(KitSourceKey(path))

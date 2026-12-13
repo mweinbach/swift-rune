@@ -86,6 +86,9 @@ public enum OpenCodeTheme {
     /// Embedded Inter (variable) and IBM Plex Mono font data (`themes/opencode/assets/fonts/*.ttf`).
     public static let fonts: [Data] = OpenCodeAssets.fonts
 
+    /// IBM Plex Mono Medium for apps that use Rune's bundled Inter faces.
+    public static let monoMediumFont: Data = OpenCodeAssets.monoMediumFont
+
     /// OpenCode's kit glyph overrides (`themes/opencode/src/lib.rs` `GLYPHS`).
     public static let glyphs: Glyphs = {
         var g = Glyphs.default
@@ -498,5 +501,19 @@ public enum OpenCodeTheme {
         k.forced = nil
         k.metrics = Metrics()
         return k
+    }
+}
+
+extension OpenCodeTheme {
+    /// Add provider marks and aliases. Returns the number of newly available marks.
+    @discardableResult
+    public static func registerProviderIconsJSON(_ json: String) throws -> Int {
+        try OpenCodeProviderIcons.registerProviderIconsJSON(json)
+    }
+
+    /// Add file icons and their filename, extension and folder mappings.
+    @discardableResult
+    public static func registerFileIconsJSON(_ json: String) throws -> Int {
+        try OpenCodeFileIcons.registerFileIconsJSON(json)
     }
 }

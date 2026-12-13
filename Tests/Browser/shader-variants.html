@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8"><title>WebGL 2 shader variants</title><pre id="result">Running…</pre>
+<script type="module">
+import { linkWebGLPrograms, loadRuneShaders, makeProgram } from '../../Sources/Rune/Resources/Web/rune-webgl.mjs';
+
+async function verify() {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) throw Error('WebGL 2 unavailable');
+    const sources = await loadRuneShaders();
+    const response = await fetch('../../Sources/Rune/Resources/GL/outline.frag');
+    if (!response.ok) throw Error('Missing GL outline shader');
+    const outline = await response.text();
+    const vertex = sources['frame.vert'];
+    const fragment = sources['frame.frag'];
+    const fullscreen = sources['fullscreen.vert'];
+    const pairs = {
+        classic: [vertex, fragment],
+        windfoil: [vertex, outline + '\n' + fragment],
+        glyphs: [sources['compact_glyph.vert'], sources['common_frame.frag']],
+        surface: [sources['surface.vert'], sources['surface.frag']],
+        gaussian: [fullscreen, sources['frame_blur.frag']],
+        layer: [fullscreen, sources['layer.frag']],
+        transparent: [fullscreen, '#define RUNE_PREMULTIPLIED_CANVAS 1\n' + sources['layer.frag']]
+    };
+    const marker = 'float kind = vParams.y;';
+    if (fragment.split(marker).length !== 2) throw Error('Ambiguous GL pin marker');
+    for (const kind of [0, 1, 2, 6]) {
+        const pinned = fragment.replace(marker, 'const float kind = ' + kind + '.0;');
+        pairs['kind' + kind] = [vertex, kind === 2 ? outline + '\n' + pinned : pinned];
+    }
+    // Exercise groups independently so a slow software backend can complete
+    // a full shader set while still respecting the per-link deadline.
+    const groups = {
+        classic: ['classic', 'glyphs'],
+        outline: ['windfoil', 'layer'],
+        surfaces: ['surface', 'gaussian', 'transparent'],
+        boxes: ['kind0', 'kind1'],
+        glyphs: ['kind2', 'kind6'],
+    };
+    const group = new URL(location.href).searchParams.get('group');
+    const selected = group ? groups[group] : Object.keys(pairs);
+    const programs = Object.fromEntries(selected.map(name => [name, pairs[name]]));
+    const linked = await linkWebGLPrograms(gl, programs);
+    for (const [key, {program}] of Object.entries(linked)) {
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error('Link failed for ' + key);
+        gl.deleteProgram(program);
+    }
+    if (Object.keys(linked).length !== selected.length) throw Error('Uncompiled shader pairs');
+
+    // A vector select on integers must not be lowered to integer mix in GLSL
+    // ES 300. First verify a valid floating-point select through the same path.
+    function select(prefix) {
+        const vector = prefix + 'vec2';
+        const code = 'out vec4 color; void main() { ' + vector + ' a = ' + vector + '(1); '
+            + vector + ' b = ' + vector + '(2); color = vec4(vec2(mix(a, b, bvec2(true, false))), 0., 1.); }';
+        return makeProgram(gl, fullscreen, code);
+    }
+    gl.deleteProgram(select('').program);
+    let rejected = false;
+    try { gl.deleteProgram(select('i').program); }
+    catch (error) { rejected = /shader compilation failed/i.test(String(error)); }
+    if (!rejected) throw Error('GLSL ES 300 accepted an unsupported integer vector select');
+    if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL 2 error after compilation');
+    return Object.keys(linked).length;
+}
+
+const result = document.getElementById('result');
+try { result.textContent = 'PASS ' + await verify() + ' GL shader variants and integer vector select rejection'; }
+catch (error) { result.textContent = 'FAIL ' + error.stack; }
+</script>

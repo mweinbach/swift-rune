@@ -21,6 +21,11 @@ enum LinuxTransientHost {
         handle.setTransientNativeWindow(live: true)
     }
 
+    static func window(for handle: WindowHandle) -> OpaquePointer? {
+        guard let entry = windows[ObjectIdentifier(handle)], entry.handle.value === handle else { return nil }
+        return entry.window
+    }
+
     /// Shows `window` (when `show`), attaching its transient parent first: X11 hints go on the hidden
     /// window; a Wayland toplevel exists only once SDL shows it, before its first buffer.
     static func show(_ window: OpaquePointer, handle: WindowHandle, spec: TransientSpec, show: Bool) {
@@ -36,23 +41,30 @@ enum LinuxTransientHost {
         handle.setTransientOutcome(TransientOutcome.fromRaw(UInt8(clamping: raw)))
     }
 
-    /// Re-reads the outcome after a later show attached a pending Wayland parent.
-    static func refresh(_ window: OpaquePointer, handle: WindowHandle, spec: TransientSpec) {
-        guard let parent = spec.parent, handle.storedTransientOutcome == nil else { return }
-        let raw = attach(window, parent: parent, modal: spec.isModal)
-        handle.setTransientOutcome(TransientOutcome.fromRaw(UInt8(clamping: raw)))
+    /// SDL destroys the Wayland role on hide. Tear down foreign imports and
+    /// modal dialogs first, so a later reveal attaches to the new role.
+    static func hide(_ window: OpaquePointer, handle: WindowHandle, spec: TransientSpec) {
+        WaylandToplevelReporter.detach(window)
+        guard rune_linux_is_wayland(), spec.parent != nil else { return }
+        rune_linux_transient_release(window)
+        handle.setTransientOutcome(nil)
     }
 
     /// Drops the window's transient proxies before it closes and clears its outcome.
     static func release(_ handle: WindowHandle, window: OpaquePointer) {
+        WaylandToplevelReporter.detach(window)
         rune_linux_transient_release(window)
         windows.removeValue(forKey: ObjectIdentifier(handle))
+        if windows.isEmpty { rune_linux_transient_shutdown() }
         handle.setTransientNativeWindow(live: false)
     }
 
     private static func attach(_ window: OpaquePointer, parent: TransientParent, modal: Bool) -> Int32 {
         switch parent {
         case .waylandXdgForeign(let foreign):
+            guard TransientSpec.isValidWaylandHandle(foreign) else {
+                return Int32(TransientOutcome.toRaw(.parentGone))
+            }
             return foreign.withCString { rune_linux_transient_attach(window, 1, $0, 0, nil, modal) }
         case .x11Window(let xid):
             return rune_linux_transient_attach(window, 2, nil, xid, nil, modal)

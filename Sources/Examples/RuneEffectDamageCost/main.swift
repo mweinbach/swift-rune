@@ -6,16 +6,17 @@
 // - `cpu`: an ordinary image (`El.pixels`), with no compositor;
 // - `slot`: an effect slot (`El.effect`) the hook paints from a texture it keeps;
 // - `slot-quiet`: the same, drawn whole without the hook re-running Rune's default pass;
-// - `slot-partial`: the same, opted in to partial frames (`MetalRenderer.armForCompositor`), its
+// - `slot-partial`: the same, opted in to partial frames (`Compositor.partialFrames`), its
 //   page unchanged each frame (`effectsUnchanged`), so only the grid's rectangles redraw.
 //
-// Upstream drives a window; this Swift port renders the same frames offscreen (Metal when
-// available, otherwise the CPU painter) so it runs headless. After `WARMUP` frames it counts the
-// frames drawn over `EFFECT_SECONDS` (default 10) and prints `frames N in S s`.
+// Runs in a native window when a display is present. EFFECT_HEADLESS=1
+// renders the same scene into an offscreen target. Without an available
+// GPU the headless runner falls back to rendering the ordinary image.
+// After a two-second warm-up it counts frames over EFFECT_SECONDS (default 10).
 // `EFFECT_CHROME=1` adds a sidebar of text rows in shadowed panels; `EFFECT_WINDOW=WxH` sets the
 // window's size in points.
 //
-//   xcrun swift run -c release rune-effect-damage-cost
+//   swift run -c release rune-effect-damage-cost
 import Foundation
 import Rune
 #if canImport(Metal)
@@ -30,10 +31,13 @@ enum Mode: String { case cpu, slot, slotQuiet = "slot-quiet", slotPartial = "slo
 
 let env = ProcessInfo.processInfo.environment
 let mode = Mode(rawValue: env["EFFECT_MODE"] ?? "slot") ?? .slot
-let seconds = Double(env["EFFECT_SECONDS"] ?? "") ?? 10
+let seconds = Double(env["EFFECT_SECONDS"] ?? "").flatMap {
+    $0.isFinite && $0 >= 0 && $0 < Double(Int.max) ? $0 : nil
+} ?? 10
 let window: (Float, Float) = {
     if let s = env["EFFECT_WINDOW"], let x = s.firstIndex(of: "x"),
-       let w = Float(s[s.startIndex..<x]), let h = Float(s[s.index(after: x)...]) {
+       let w = Float(s[s.startIndex..<x]), let h = Float(s[s.index(after: x)...]),
+       w.isFinite, w > 0, h.isFinite, h > 0 {
         return (w, h)
     }
     return (1180, 860)
@@ -56,6 +60,7 @@ func pageRGBA() -> [UInt8] {
 struct DamageState {
     var tick: Int = 0
     let pixels: Pixels
+    let asImage: Bool
 }
 
 let pagePixels = Pixels.fromRGBA(width: UInt32(textureSide), height: UInt32(textureSide), rgba: pageRGBA())
@@ -63,7 +68,7 @@ let pagePixels = Pixels.fromRGBA(width: UInt32(textureSide), height: UInt32(text
 func view(_ s: DamageState, _ cx: inout Cx<DamageState>) -> El<DamageState> {
     let base: El<DamageState> = el()
     let pageEl: El<DamageState>
-    if mode == .cpu {
+    if s.asImage {
         pageEl = base.pixels(s.pixels)
     } else {
         pageEl = base.effect(1)
@@ -88,44 +93,42 @@ func view(_ s: DamageState, _ cx: inout Cx<DamageState>) -> El<DamageState> {
             let label: El<DamageState> = text("Outline entry \(i): a heading of the document")
             return r.wFull().h(18).px(8).gap(6).centerY()
                 .child(dot.size(10, 10).rounded(5).bg(Color.oklch(0.6, 0.1, Float(i * 23 % 360))))
-                .child(label)
+                .child(label.font(TextStyle(size: 11, weight: 400)))
         }
         let sidebar: El<DamageState> = col()
-        root = root.child(sidebar.w(320).hFull().gap(8).rounded(12).bg(Color.oklch(0.24, 0.01, 260)).p(8).children(rows))
+        root = root.child(sidebar.w(320).hFull().gap(8).rounded(12).bg(Color.oklch(0.24, 0.01, 260))
+            .shadow(y: 6, blur: 18, color: Color.black.alpha(0.5)).p(8).children(rows))
     }
     return root.child(body)
 }
 
 /// The frames drawn over the measured stretch.
 final class Meter {
-    let start = Date()
+    let start = ProcessInfo.processInfo.systemUptime
+    let measuredMode: Mode
+    var finished = false
     var from: Int?
     var frames = 0
 
+    init(_ measuredMode: Mode = mode) {
+        self.measuredMode = measuredMode
+    }
+
     /// Counts one frame; returns false once the measured stretch is over.
     func frame() -> Bool {
+        guard !finished else { return false }
         frames += 1
-        let at = Date().timeIntervalSince(start)
+        let at = ProcessInfo.processInfo.systemUptime - start
         if from == nil, at >= warmupSeconds {
             from = frames
         } else if let from, at >= warmupSeconds + seconds {
-            print("frames \(frames - from) in \(Int(seconds)) s (mode \(mode.rawValue))")
+            finished = true
+            let duration = seconds.rounded() == seconds ? String(Int(seconds)) : String(seconds)
+            print("frames \(frames - from) in \(duration) s (mode \(measuredMode.rawValue))")
             return false
         }
         return true
     }
-}
-
-let rt = Runtime(state: DamageState(pixels: pagePixels), viewport: Vec2(window.0, window.1), pixelScale: scale, view: view)
-let meter = Meter()
-var tick = 0
-
-@MainActor
-func step() -> RenderFrame {
-    tick += 1
-    let t = Double(tick) / 60
-    rt.update(at: t) { s, _ in s.tick = tick }
-    return rt.renderFrame(at: t)
 }
 
 #if canImport(Metal) && canImport(QuartzCore)
@@ -176,82 +179,146 @@ final class Pages {
         return p
     }
 
-    func hook(_ device: MTLDevice) -> EffectHook {
-        { [self] enc, site in
-            guard let p = pipeline(device, site.pixelFormat) else { return }
-            let r = site.instance.rect
-            enc.setViewport(MTLViewport(originX: Double(r.x - site.origin.x), originY: Double(r.y - site.origin.y),
-                                        width: Double(r.z), height: Double(r.w), znear: 0, zfar: 1))
-            enc.setRenderPipelineState(p)
-            enc.setFragmentTexture(texture, index: 0)
-            enc.setFragmentSamplerState(sampler, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    func draw(_ enc: MTLRenderCommandEncoder, site: EffectSite) throws {
+        guard let p = pipeline(enc.device, site.pixelFormat) else {
+            throw CompositorError.effectPassUnavailable
         }
+        let r = site.instance.rect
+        enc.setViewport(MTLViewport(originX: Double(r.x - site.origin.x), originY: Double(r.y - site.origin.y),
+                                    width: Double(r.z), height: Double(r.w), znear: 0, zfar: 1))
+        enc.setRenderPipelineState(p)
+        enc.setFragmentTexture(texture, index: 0)
+        enc.setFragmentSamplerState(sampler, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.setViewport(MTLViewport(originX: 0, originY: 0,
+                                    width: Double(site.pixelSize.width), height: Double(site.pixelSize.height),
+                                    znear: 0, zfar: 1))
+    }
+}
+#endif
+
+/// A device owns the immutable texture. Let Rune plan damage from the actual
+/// instance stream, which includes the grid, the title and optional chrome.
+final class PageCompositor: Compositor {
+    typealias State = DamageState
+    private var key: DeviceKey?
+    private var gl: GLPage?
+    #if canImport(Metal) && canImport(QuartzCore)
+    private var metal: Pages?
+    #endif
+
+    var drawsOwnContent: Bool { mode != .slotQuiet }
+    var partialFrames: Bool { mode == .slotPartial }
+    private(set) var failure: Error?
+
+    func render(frame: CompositorFrame<DamageState>) {
+        if key != frame.deviceKey {
+            // The old context has already gone away. Never delete its GL
+            // objects on the replacement context, which can reuse names.
+            key = frame.deviceKey
+            gl = nil
+            #if canImport(Metal) && canImport(QuartzCore)
+            metal = nil
+            #endif
+        }
+        if partialFrames { frame.effectsUnchanged() }
+        do {
+            try frame.drawUI { [self] pass in
+                if let target = pass.openGL {
+                    if gl == nil { gl = try GLPage(target: target, side: textureSide, rgba: pageRGBA()) }
+                    gl?.draw(pass.site)
+                    return
+                }
+                #if canImport(Metal) && canImport(QuartzCore)
+                if let encoder = pass.metalEncoder {
+                    if metal == nil { metal = Pages(device: encoder.device) }
+                    if let metal {
+                        try metal.draw(encoder, site: pass.site)
+                        return
+                    }
+                }
+                #endif
+                throw CompositorError.effectPassUnavailable
+            }
+        } catch {
+            failure = error
+        }
+    }
+
+    func releaseGpu() {
+        gl?.release()
+        gl = nil
+        #if canImport(Metal) && canImport(QuartzCore)
+        metal = nil
+        #endif
+        key = nil
     }
 }
 
 @MainActor
-func runMetal() -> Bool {
-    guard mode != .cpu, let renderer = try? MetalRenderer(), let pages = Pages(device: renderer.device) else { return false }
-    let device = renderer.device
-    let first = rt.renderFrame(at: 0)
-    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: first.width, height: first.height, mipmapped: false)
-    desc.usage = [.renderTarget, .shaderRead]
-    desc.storageMode = .private
-    guard let target = device.makeTexture(descriptor: desc) else { return false }
-    let hook = pages.hook(device)
-    var drawn = 0
-    repeat {
-        let frame = step()
-        guard let cb = renderer.commandQueue.makeCommandBuffer() else { return false }
-        if mode == .slotPartial && drawn > 0 {
-            // The grid is the only thing that changes: redraw its rectangle into the kept frame.
-            renderer.armForCompositor(true)
-            let grid = rt.elements().first { $0.key == "grid" }
-            var rect = SIMD4<UInt32>(0, 0, UInt32(frame.width), UInt32(frame.height))
-            if let r = grid?.rect, r.count == 4 {
-                let x = UInt32(max(0, r[0] * scale)), y = UInt32(max(0, r[1] * scale))
-                let w = UInt32(max(1, r[2] * scale)), h = UInt32(max(1, r[3] * scale))
-                rect = SIMD4(x, y, w, h)
-            }
-            renderer.armDamage(rects: [rect], clear: frame.clearColor, size: (UInt32(frame.width), UInt32(frame.height)), format: target.pixelFormat)
-            renderer.effectsUnchanged()
-            if !renderer.drawArmed(frame: frame, into: target, commandBuffer: cb, hook: hook, clear: frame.clearColor) {
-                _ = renderer.drawRangeWith(frame: frame, into: target, commandBuffer: cb, hook: hook)
-            }
-            _ = renderer.damageDrawn()
-        } else if mode == .slotQuiet {
-            _ = renderer.drawRangeWith(frame: frame, into: target, commandBuffer: cb, hook: hook)
-        } else {
-            _ = renderer.drawRangeWith(frame: frame, into: target, commandBuffer: cb, hook: hook)
-            if mode == .slotPartial {
-                // Seed the kept frame whole once.
-                renderer.armForCompositor(true)
-                renderer.armDamage(rects: [SIMD4(0, 0, UInt32(frame.width), UInt32(frame.height))], clear: frame.clearColor,
-                                   size: (UInt32(frame.width), UInt32(frame.height)), format: target.pixelFormat)
-                _ = renderer.drawArmed(frame: frame, into: target, commandBuffer: cb, hook: hook, clear: frame.clearColor)
-                _ = renderer.damageDrawn()
-            }
-        }
-        cb.commit()
-        cb.waitUntilCompleted()
-        drawn += 1
-    } while meter.frame()
-    return true
+func runNative() throws {
+    let meter = Meter()
+    let pages = PageCompositor()
+    var app = App("Effect damage cost", size: Vec2(window.0, window.1), init: {
+        DamageState(pixels: pagePixels, asImage: mode == .cpu)
+    }, view: view).poll { state, _, tx in
+        state.tick += 1
+        tx.wakeAfter(0)
+        return true
+    }
+    if mode != .cpu { app = app.compositor(pages) }
+    let handle = app.handle()
+    try app.onFrameDrawn { _ in
+        if pages.failure != nil || !meter.frame() { handle.quit() }
+    }.run()
+    if let failure = pages.failure { throw failure }
 }
-#else
-func runMetal() -> Bool { false }
-#endif
 
-if !runMetal() {
-    // CPU painter: `cpu` mode, or no Metal device.
+func runHeadless() throws {
+    let gpu = try? OffscreenGPURenderer()
+    let pages = PageCompositor()
+    let compositor = AnyCompositor(pages)
+    let runtime = Runtime(state: DamageState(pixels: pagePixels, asImage: mode == .cpu || gpu == nil),
+                          viewport: Vec2(window.0, window.1), pixelScale: scale, view: view)
     let painter = CpuPainter(threads: min(6, max(1, ProcessInfo.processInfo.activeProcessorCount)))
     var target: CpuBootTarget?
+    if gpu == nil && mode != .cpu {
+        FileHandle.standardError.write(Data("No offscreen GPU. Measuring the ordinary image with the CPU painter.\n".utf8))
+    }
+    let meter = Meter(gpu == nil ? .cpu : mode)
+    var tick = 0
+    defer { withExtendedLifetime(gpu) { compositor.releaseGpu() } }
     repeat {
-        let frame = step()
-        if target?.width != frame.width || target?.height != frame.height {
-            target = CpuBootTarget(width: frame.width, height: frame.height)
+        tick += 1
+        let time = Double(tick) / 60
+        runtime.update(at: time) { state, _ in state.tick = tick }
+        if let gpu {
+            let frame = try gpu.frame(runtime, at: time)
+            if mode == .cpu {
+                try gpu.submitOffscreen(frame)
+            } else {
+                try gpu.submitOffscreen(frame, compositor: compositor, runtime: runtime, at: time, dt: 1 / 60)
+                if let failure = pages.failure { throw failure }
+            }
+        } else {
+            let frame = runtime.renderFrame(at: time)
+            if target?.width != frame.width || target?.height != frame.height {
+                target = CpuBootTarget(width: frame.width, height: frame.height)
+            }
+            _ = try painter.paint(CpuBootScene(frame: frame), into: &target!)
         }
-        _ = try? painter.paint(CpuBootScene(frame: frame), into: &target!)
     } while meter.frame()
 }
+
+let headless: Bool = {
+    if let explicit = env["EFFECT_HEADLESS"] { return explicit != "0" }
+    #if os(Linux)
+    return (env["DISPLAY"] ?? "").isEmpty && (env["WAYLAND_DISPLAY"] ?? "").isEmpty
+    #elseif os(macOS) || os(Windows)
+    return false
+    #else
+    return true
+    #endif
+}()
+
+if headless { try runHeadless() } else { try runNative() }

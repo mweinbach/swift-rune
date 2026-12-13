@@ -1,0 +1,25 @@
+# platform/name	fnv64(source,flags,binary)
+macos/light_composite	163e6f7f3cdaa384
+macos/light_field	92d3c87a508b6923
+macos/light_gbuffer	7fa8fc74304fc87e
+macos/light_gi_cascade	eeb9592ea499c7b7
+macos/light_gi_fluence	c194b77858b927ec
+macos/light_gi_scene	12442e4e9e37c077
+macos/light_glass	d11594e571ce5642
+macos/light_shadow	0ec9987d15a2e38d
+ios/light_composite	4e27afffc3a7808b
+ios/light_field	a8054aa372f6fbf9
+ios/light_gbuffer	3d3ca6b8d523586f
+ios/light_gi_cascade	257a611472dbffe9
+ios/light_gi_fluence	c0a682bfd46a1616
+ios/light_gi_scene	28e750f89b2e97fb
+ios/light_glass	4e8b395d05a8cb92
+ios/light_shadow	8d5324e86e93b6d4
+ios_sim/light_composite	819d3bd8067cf33b
+ios_sim/light_field	0aa65d1725b44fb3
+ios_sim/light_gbuffer	d86be10693a87801
+ios_sim/light_gi_cascade	9c20ef034a78478c
+ios_sim/light_gi_fluence	8f1e3891d2f36a1c
+ios_sim/light_gi_scene	1c69ed42d4ace397
+ios_sim/light_glass	9954c2818987fa1b
+ios_sim/light_shadow	e55e00612a9cfe8d

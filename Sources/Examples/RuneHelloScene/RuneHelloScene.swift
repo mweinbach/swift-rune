@@ -22,7 +22,7 @@ public func helloView(_ s: HelloState, _ cx: inout Cx<HelloState>) -> El<HelloSt
         .key("switch")
         .role(.switchControl)
         .label("Lights")
-        .selected(s.on ? "true" : "false")
+        .checked(s.on)
         .focusable(true)
         .size(38, 22)
         .rounded(11)

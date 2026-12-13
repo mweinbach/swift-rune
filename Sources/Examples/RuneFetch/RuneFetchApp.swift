@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 import Rune
 
 /// Error payload for `RuneFetch` JSON reads and formatting.

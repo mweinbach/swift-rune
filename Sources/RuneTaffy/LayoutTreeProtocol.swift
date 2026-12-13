@@ -50,6 +50,7 @@ internal protocol LayoutTree: AnyObject {
     func unroundedLayout(_ node: NodeId) -> Layout
     func setUnroundedLayout(_ node: NodeId, _ layout: Layout)
     func setFinalLayout(_ node: NodeId, _ layout: Layout)
+    func setDetailedGridInfo(_ node: NodeId, _ info: DetailedGridInfo)
     func cacheClear(_ node: NodeId)
     func cacheGet(_ node: NodeId, _ input: LayoutInput) -> LayoutOutput?
     func cacheStore(_ node: NodeId, _ input: LayoutInput, _ output: LayoutOutput)
@@ -245,7 +246,7 @@ internal func computeNodeLayout<Tree: LayoutTree>(
         ? fitContentRowLimit(style: style, input: input)
         : nil
 
-    let output: LayoutOutput
+    var output: LayoutOutput
     switch (style.display, hasChildren) {
     case (.none, _):
         let hidden = computeHiddenLayout(tree: tree, node: node)
@@ -313,6 +314,10 @@ internal func computeNodeLayout<Tree: LayoutTree>(
         output = computeLeafLayout(tree: tree, node: node, style: style, input: input)
     }
 
+    if style.contain.contains(.layout) {
+        output.firstBaselines = Point(x: nil, y: nil)
+        output.lastBaselines = Point(x: nil, y: nil)
+    }
     tree.cacheStore(node, input, output)
     return output
 }

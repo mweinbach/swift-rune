@@ -1,4 +1,5 @@
 import Foundation
+import RuneMotion
 
 /// A growth stack whose width changed: its rows measure at the new width at once,
 /// but their new heights wait until the width is stable, and a streaming row
@@ -46,6 +47,56 @@ internal struct RuntimeGrowthEntry: Sendable {
     var lastWidth: Float = 0
     var lastFirstChildTop: Float? = nil
     var contentSlide: (was: Float, dy: Float)? = nil
+    private(set) var featherTop: Float?
+    private(set) var featherDepth: Float = 0
+
+    /// An open stream can lag added content or temporarily hold space
+    /// already shown when a rewrap makes the natural box shorter. Layout
+    /// must keep both the row and following siblings on the same height.
+    var needsStreamingHeightClamp: Bool {
+        track.streaming && (abs(track.h - naturalHeight) > 0.1 || withheld > 0.01)
+    }
+
+    /// The feather cannot move back over lines the reader has already
+    /// seen. A rewrap may temporarily conceal extra content below it.
+    mutating func prepareFeather(rewrapping: Bool, revealRemaining: @autoclosure () -> Float = 0) {
+        let row = track
+        let paced = row.streaming || row.isPaced
+        let withheld = row.streaming ? max(0, naturalHeight - row.target) : 0
+        guard edge.clip && !(edge.overflow && paced),
+              row.h < row.target - 0.01 || row.mask > 0.01 || withheld > 0.01 || rewrapping || row.isShuttingFold else {
+            if edge.clip && !edge.overflow && paced && row.target >= row.h - 1e-3 {
+                // A fully visible line is also a boundary. Restarting a stream
+                // must never put the moving mask over already revealed text.
+                featherTop = max(featherTop ?? -.infinity, row.h)
+            } else {
+                featherTop = nil
+            }
+            featherDepth = 0
+            return
+        }
+        let growth = row.moving
+            ? min(1, max(max(0, row.target - row.h) * 0.25, row.mask / max(1, edge.maskMax)))
+            : 0
+        let reveal = withheld > 0.01 && growth < 1 ? revealRemaining() : 0
+        let floor = edge.floor + max(0, edge.maskMax * 0.5 - edge.floor) * max(growth, reveal)
+        var depth = max(row.mask, min(withheld, floor), rewrapping ? edge.floor : 0)
+        if paced && row.target >= row.h - 1e-3 {
+            if let top = featherTop { depth = min(depth, max(0, row.h - top)) }
+            featherTop = max(featherTop ?? -.infinity, row.h - depth)
+        } else {
+            featherTop = nil
+        }
+        featherDepth = depth
+    }
+
+    // The packed sign selects a spatial falloff curve. GrowTrack.linearEdge
+    // controls how quickly the depth arrives, independent of the smoothstep
+    // profile used for every growing row (growth_rows.rs).
+    var signedFeather: Float? {
+        guard featherDepth > 0.01 else { return nil }
+        return featherDepth
+    }
 }
 
 /// Consecutive `foldGlide` rows in one growth stack that open or shut together on one spring (`GrowthRun`).
@@ -65,7 +116,7 @@ internal enum RuntimeGrowthRun: Sendable {
         var track = GrowTrack.settled(entries.reduce(0) { $0 + $1.track.h })
         track.setKind(
             streaming: false,
-            whole: false,
+            whole: true,
             glide: (FoldGlide(spring: spring, feather: entries[0].track.feather), .infinity)
         )
         track.retarget(entries.reduce(0) { $0 + $1.track.target })
@@ -78,18 +129,20 @@ internal enum RuntimeGrowthRun: Sendable {
     }
 
     mutating func commit(order: [String], grows: inout [String: RuntimeGrowthEntry]) -> Bool {
-        guard case .formed(let rows, _, let targets, let track) = self else { return false }
+        guard case .formed(let rows, let extents, let targets, let track) = self else { return false }
         let aims = zip(rows, targets).allSatisfy { k, t in
-            grows[k].map { abs($0.track.target - t) < 1e-4 } ?? true
+            guard let row = grows[k] else { return t <= 1e-4 }
+            return abs(row.track.target - t) < 1e-4 && (t <= 1e-4 || order.contains(k))
         }
         let present = rows.compactMap { order.firstIndex(of: $0) }
         let contiguous = present.count < 2 || zip(present, present.dropFirst()).allSatisfy { $1 == $0 + 1 }
-        if aims && contiguous {
+        if aims && !present.isEmpty && contiguous {
             return true
         }
         let speed = track.v
-        for k in rows {
-            if var g = grows[k], g.track.h > 1e-4 && g.track.h < max(g.track.target, g.track.h) - 1e-4 {
+        for (k, extent) in zip(rows, extents) {
+            if var g = grows[k], g.track.h > 1e-4, g.track.h < extent - 1e-4,
+               abs(g.track.h - g.track.target) > 1e-4 {
                 g.track.v = speed
                 grows[k] = g
             }
@@ -140,6 +193,7 @@ internal enum RuntimeGrowthRun: Sendable {
 
 /// Per-`growth(...)` stack state for width-change rewrap deferral, closing rows, and fold runs (`RowStack` in `types.rs`).
 internal struct RuntimeGrowthStackState: Sendable {
+    var window: Vec2? = nil
     var width: Float
     var widthHold: WidthHold
     var pendingHeights: [String: Float] = [:]
@@ -155,6 +209,12 @@ internal struct RuntimeGrowthStackState: Sendable {
     /// Fold rows opening or shutting together as one block.
     var runs: [RuntimeGrowthRun] = []
     var tailHandoff: TailHandoff?
+
+    /// A deferred shrink keeps the clock awake but does not add space.
+    func rowGrowing(_ key: String, _ row: GrowTrack) -> Bool {
+        let edge = row.h + 1.0 / 128.0
+        return row.target > edge || pendingHeights[key].map { $0 > edge } == true
+    }
 
     init(
         width: Float,

@@ -9,19 +9,25 @@ struct Sync2921WebAndroidShaderTests {
         "rune-clip.wgsl",
         "rune-frame.wgsl",
         "rune-webgpu-backdrop.wgsl",
+        "rune-webgpu-blur-atlas.wgsl",
+        "rune-webgpu-blur-atlas-composite.wgsl",
         "rune-webgpu-composite.wgsl",
         "rune-webgpu-gaussian.wgsl",
         "rune-webgpu-surface.wgsl",
     ]
 
     private static let allWebMJSFiles = [
+        "rune-blur-atlas.mjs",
         "rune-blur-kernel.mjs",
         "rune-clipboard.mjs",
+        "rune-compact-glyphs.mjs",
         "rune-gpu-layer-cache.mjs",
+        "rune-instance-occlusion.mjs",
         "rune-instance-uploads.mjs",
         "rune-page-clock.mjs",
         "rune-spellbook.mjs",
         "rune-web-accessibility.mjs",
+        "rune-web-badge.mjs",
         "rune-web-cpu-start.mjs",
         "rune-web-cursor.mjs",
         "rune-web-cycles.mjs",
@@ -30,6 +36,8 @@ struct Sync2921WebAndroidShaderTests {
         "rune-web-image-animation.mjs",
         "rune-web-image-pixels.mjs",
         "rune-web-images.mjs",
+        "rune-web-math.mjs",
+        "rune-web-math-worker.mjs",
         "rune-web-packet.mjs",
         "rune-web-page.mjs",
         "rune-web-popup.mjs",
@@ -44,6 +52,7 @@ struct Sync2921WebAndroidShaderTests {
         "rune-webgpu-filters.mjs",
         "rune-webgpu-health.mjs",
         "rune-webgpu-layers.mjs",
+        "rune-webgpu-owned.mjs",
         "rune-webgpu.mjs",
     ]
 
@@ -152,10 +161,14 @@ struct Sync2921WebAndroidShaderTests {
         #expect(frame.contains("let radii = max(min(abs(i.radii) - vec4<f32>(spread), vec4<f32>(min(ih.x, ih.y))), vec4<f32>(0.0));"))
 
         // wrap_texel and Image (kind 7) bitmask & wrap modes.
-        #expect(frame.contains("fn wrap_texel(k: i32, n: i32, mode: u32) -> i32"))
+        #expect(clip.contains("fn wrap_texel(k: i32, n: i32, mode: u32) -> i32"))
         #expect(frame.contains("let premultiplied = (flags & 1u) != 0u;"))
         #expect(frame.contains("let tinted = (flags & 2u) != 0u;"))
         #expect(frame.contains("let nearest = (flags & 4u) != 0u;"))
+        #expect(frame.contains("let opaque = (flags & 128u) != 0u;"))
+        #expect(frame.contains("textureSampleLevel(images_plain, image_sampler, uv, 0.0)"))
+        #expect(frame.contains("tapped = opaque || c.a >= 1.0;"))
+        #expect(clip.contains("fn hole_alpha("))
         #expect(frame.contains("let wrap = u32(max(i.params.w, 0.0) + 0.5);"))
         #expect(frame.contains("else if (i.border.z > 0.0 && i.border.w > 0.0)"))
 
@@ -170,6 +183,7 @@ struct Sync2921WebAndroidShaderTests {
         let clip = try loadWebResource("rune-clip.wgsl")
         let composite = try loadWebResource("rune-webgpu-composite.wgsl")
         let layers = try loadWebResource("rune-webgpu-layers.mjs")
+        let page = try loadWebResource("rune-webgpu-page.mjs")
         let webgpu = try loadWebResource("rune-webgpu.mjs")
         let health = try loadWebResource("rune-webgpu-health.mjs")
 
@@ -179,14 +193,25 @@ struct Sync2921WebAndroidShaderTests {
 
         #expect(composite.contains("stops: vec4f"))
         #expect(composite.contains("clip_alpha_stops(p, u.clip, u.fade, u.stops.xy)"))
-        #expect(layers.contains("new Float32Array(44)"))
+        // Stops retain their two slots after the transform and filter payload was added.
+        #expect(layers.contains("new Float32Array(96)"))
+        #expect(layers.contains("values[40] = stops[0] ?? 0"))
+        #expect(layers.contains("values[41] = stops[1] ?? 0"))
+        #expect(layers.contains("values.set(inverseRows(matrix), 44)"))
+        #expect(layers.contains("values.set(filter.values, 56)"))
         #expect(layers.contains("this.fadeStops = scene.fadeStops"))
 
         // Upstream #1742, #2907, #1457, #2564.
-        #expect(!webgpu.contains("powerPreference: 'low-power'"), "requestAdapter powerPreference must be unset (#1742)")
-        #expect(webgpu.contains("api.requestAdapter()"))
-        #expect(webgpu.contains("maxBufferSize"))
-        #expect(webgpu.contains("maxStorageBufferBindingSize"))
+        #expect(webgpu.contains("acquirePageGPU(api, page, {powerPreference, deviceLimits"))
+        #expect(!page.contains("powerPreference: 'low-power'"), "Avoid forcing integrated graphics by default")
+        #expect(page.contains("api.requestAdapter({powerPreference}) : api.requestAdapter()"))
+        // Resource checks complement the device-generation tests in webgpu-page.test.mjs.
+        #expect(page.contains("const baseline = 256 * 1024 * 1024"))
+        #expect(page.contains("requiredLimits.maxBufferSize = Math.min(maxBufferSize, baseline)"))
+        #expect(page.contains("Math.min(maxStorageBufferBindingSize, requiredLimits.maxBufferSize ?? baseline)"))
+        #expect(page.contains("const requested = this.deviceLimits(limits)"))
+        #expect(page.contains("Math.max(value, limits[key]) : Math.min(value, limits[key])"))
+        #expect(page.contains("adapter.requestDevice({label: 'Rune', requiredLimits})"))
         #expect(webgpu.contains("GPUTextureUsage.COPY_SRC"))
         #expect(webgpu.contains("rejectSoftware"))
         #expect(webgpu.contains("scene?.fadeStops"))
@@ -207,8 +232,18 @@ struct Sync2921WebAndroidShaderTests {
         #expect(Set(combinedDecls).count == combinedDecls.count, "Duplicate WGSL symbols in clip + surface")
 
         #expect(surface.contains("fn bt709_decode(x: vec3<f32>) -> vec3<f32>"))
-        #expect(surface.contains("fn srgb_encode(x: vec3<f32>) -> vec3<f32>"))
-        #expect(surface.contains("if u.color.z > 2.5 { return srgb_encode(bt709_decode(x)); }"))
+        #expect(clip.contains("fn srgb_encode(x: vec3<f32>) -> vec3<f32>"))
+        // Transfer 3 decodes BT.709, applies a linear-space gamut conversion
+        // and finally encodes sRGB. HDR transfers take their own tone-map path.
+        let decoded = try #require(surface.range(of: "lin = bt709_decode(x);"))
+        let gamut = try #require(surface.range(of: "lin = apply_gamut(lin, color_flags);"))
+        let target = try #require(surface.range(of: "mode == 2u || mode == 3u || mode == 5u"))
+        let encoded = try #require(surface.range(of: "return srgb_encode(lin);"))
+        #expect(decoded.upperBound < gamut.lowerBound)
+        #expect(gamut.upperBound < target.lowerBound)
+        #expect(target.upperBound < encoded.lowerBound)
+        #expect(surface.contains("lin = tone_map_bt2390(pq_eotf_edr(x));"))
+        #expect(surface.contains("lin = tone_map_bt2390(hlg_eotf_edr(x, color_flags));"))
     }
 
     @Test("rune-webgl-frame.mjs unpacks 7-bit fade offsets and rune-webgl.mjs supports KHR_parallel_shader_compile")
@@ -219,7 +254,9 @@ struct Sync2921WebAndroidShaderTests {
         #expect(glFrame.contains("const raw = (packed[2] >>> (8 * i)) & 255;"))
         #expect(glFrame.contains("const isStops = (raw & 128) !== 0;"))
         #expect(glFrame.contains("const off = raw & 127;"))
-        #expect(glFrame.contains("offsets.push(off / 127);"))
+        #expect(glFrame.contains("offsets.push(off / 127 + (isStops && u.uFadeStops ? 2 : 0));"))
+        #expect(glFrame.contains("if (!u.uFadeStops) width = -Math.abs(width)"))
+        #expect(glFrame.contains("gl.uniform4fv(u.uClipOffsets, offsets)"))
         #expect(glFrame.contains("uFadeStops"))
 
         #expect(glDriver.contains("KHR_parallel_shader_compile"))

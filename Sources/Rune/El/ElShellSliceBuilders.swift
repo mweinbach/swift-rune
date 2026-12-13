@@ -12,6 +12,8 @@ internal enum ShellElExtrasKey {
     static let strikes = "shell.strikes"
     static let wrapAnywhere = "shell.wrapAnywhere"
     static let revealWordFade = "shell.revealWordFade"
+    static let revealUnit = "shell.revealUnit"
+    static let revealCaret = "shell.revealCaret"
     static let outline = "shell.elOutline"
     static let paintAlpha = "shell.paintAlpha"
     static let layerOpacity = "shell.layerOpacity"
@@ -174,7 +176,7 @@ extension El {
 
     // MARK: - Internal Accessors
 
-    private var isTextElement: Bool {
+    internal var isTextElement: Bool {
         plainText != nil || richSpans != nil || liveText != nil || hasEditLens
     }
 
@@ -211,7 +213,9 @@ extension El {
     /// Cursor and selection metadata have no raster extent. Draw marks label instances
     /// without changing their bounds.
     internal var hasOnlyCulledPaintExtras: Bool {
-        runtimeExtras.keys.allSatisfy { key in
+        // A lazy canvas can draw outside its box even while shapes is empty.
+        // Never send it through the plain scrolled-box shortcut.
+        _cold?.shapeBuilder == nil && runtimeExtras.keys.allSatisfy { key in
             key == "cursor" || key == Self.selectableExtraKey
         }
     }

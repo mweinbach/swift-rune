@@ -50,24 +50,34 @@ extension SplitAxis {
 /// minimum point sizes within `available` points of pane space. When `minFirst + minSecond`
 /// meets or exceeds `available`, both bounds collapse to the proportional split so clamping never fails.
 internal func splitRatioBounds(available: Float, minFirst: Float, minSecond: Float) -> (Float, Float) {
-    guard available.isFinite, available > 0.0 else { return (0.0, 1.0) }
-    let minF: Float = minFirst.isFinite ? max(minFirst, 0.0) : 0.0
-    let minS: Float = minSecond.isFinite ? max(minSecond, 0.0) : 0.0
-    let sum = minF + minS
-    if sum >= available {
-        let mid: Float = sum > 0.0 ? (minF / sum).clamped(to: 0.0...1.0) : 0.5
-        return (mid, mid)
-    }
-    let lo = (minF / available).clamped(to: 0.0...1.0)
-    let hi = (1.0 - minS / available).clamped(to: lo...1.0)
-    return (lo, hi)
+    ratioBounds(available: available, minFirst: minFirst, minSecond: minSecond)
 }
 
-/// Clamps `ratio` into the valid bounds for `available` points with `minFirst` and `minSecond`.
 internal func splitClampRatio(_ ratio: Float, available: Float, minFirst: Float, minSecond: Float) -> Float {
-    let r: Float = ratio.isFinite ? ratio.clamped(to: 0.0...1.0) : 0.5
-    let (lo, hi) = splitRatioBounds(available: available, minFirst: minFirst, minSecond: minSecond)
-    return r.clamped(to: lo...hi)
+    clampRatio(ratio, available: available, minFirst: minFirst, minSecond: minSecond)
+}
+
+/// Which stages of a split pane enforce its minimum sizes.
+public enum MinApplies: Hashable, Sendable {
+    /// Enforce both minima on every layout and each user adjustment.
+    case layoutAndChanges
+    /// Draw the authored ratio as given. Clamp adjustments from a pointer,
+    /// keyboard, or assistive device to the minimum sizes.
+    case changes
+}
+
+internal func splitDrawnRatio(
+    _ ratio: Float, available: Float, minFirst: Float, minSecond: Float, minApplies: MinApplies
+) -> Float {
+    switch minApplies {
+    case .layoutAndChanges: return clampRatio(ratio, available: available, minFirst: minFirst, minSecond: minSecond)
+    case .changes: return ratio.isFinite ? ratio.clamped(to: 0...1) : 0.5
+    }
+}
+
+internal func isSplitOverlaySpan(_ span: Float, below breakpoint: Float?) -> Bool {
+    guard let breakpoint, breakpoint.isFinite, breakpoint > 0 else { return false }
+    return span.isFinite && span > 0 && span < breakpoint
 }
 
 internal struct SplitDragStart: Sendable, Equatable {
@@ -81,7 +91,8 @@ internal final class SplitDrag: @unchecked Sendable {
     var grip: Grip<SplitDragStart> = .idle
     var span: Float = 0.0
     var axis: SplitAxis
-    var lastEmitted: Float = 0.5
+    var key: String?
+    private var state = Headless.SplitDragState()
 
     init(axis: SplitAxis) {
         self.axis = axis
@@ -91,9 +102,21 @@ internal final class SplitDrag: @unchecked Sendable {
         grip.isHeld
     }
 
-    func press(_ start: SplitDragStart, at point: Vec2) {
+    func press(_ start: SplitDragStart, at point: Vec2, minFirst: Float = 0, minSecond: Float = 0) {
+        let (lo, hi) = ratioBounds(available: start.available, minFirst: minFirst, minSecond: minSecond)
+        state = .idle
+        state.step(.press(origin: 0, value: start.ratio, min: lo, max: hi), .ratio(start.available))
         grip.press(start, at: point)
-        lastEmitted = start.ratio
+    }
+
+    func move(_ drag: Drag) -> Headless.SplitDragEffects {
+        guard let start = moved(to: drag.window) else { return .empty }
+        return state.step(.moved(position: axis.travel(drag)), .ratio(start.available))
+    }
+
+    func finish(cancelled: Bool) -> Headless.SplitDragEffects? {
+        guard let start = release() else { return nil }
+        return state.step(cancelled ? .cancel : .release, .ratio(start.available))
     }
 
     func moved(to point: Vec2) -> SplitDragStart? {
@@ -120,22 +143,45 @@ private final class SplitDragStore {
 }
 
 private func splitDragStore() -> SplitDragStore {
-    runeExecutionLocal(forKey: "RuneKit.SplitPaneDragStore") { SplitDragStore() }
+    runtimeSlot(SplitDragStore.init).withValue { $0 }
 }
 
 internal func splitPaneKept(runtimeId: UInt64, path: String, axis: SplitAxis) -> SplitDrag {
     let key = SplitDragKey(runtimeId: runtimeId, path: path)
     let store = splitDragStore()
     if store.splits.count >= splitKeptSplits && store.splits[key] == nil {
-        store.splits = store.splits.filter { $0.value.isDragging }
+        for path in Array(store.splits.keys) where store.splits[path]?.isDragging == false {
+            if isKnownUniquelyReferenced(&store.splits[path]) {
+                store.splits.removeValue(forKey: path)
+            }
+        }
+        if store.splits.count >= splitKeptSplits {
+            store.splits = store.splits.filter { $0.value.isDragging }
+        }
     }
     if let existing = store.splits[key] {
-        existing.axis = axis
+        if existing.axis != axis {
+            existing.axis = axis
+            existing.span = 0
+        }
         return existing
     }
     let created = SplitDrag(axis: axis)
     store.splits[key] = created
     return created
+}
+
+/// Only a unique, mounted split with the same axis can lend its last measured span.
+internal func splitPaneCachedSpan(runtimeId: UInt64, key: String, axis: SplitAxis) -> Float? {
+    let store = splitDragStore()
+    var result: Float?
+    for path in Array(store.splits.keys) where path.runtimeId == runtimeId {
+        if isKnownUniquelyReferenced(&store.splits[path]) { continue }
+        guard let entry = store.splits[path], entry.key == key else { continue }
+        guard result == nil, entry.axis == axis, entry.span.isFinite, entry.span > 0 else { return nil }
+        result = entry.span
+    }
+    return result
 }
 
 internal func splitPaneActiveDrag(runtimeId: UInt64) -> (path: String, axis: SplitAxis)? {
@@ -147,7 +193,10 @@ internal func splitPaneActiveDrag(runtimeId: UInt64) -> (path: String, axis: Spl
 }
 
 internal func splitPanePointerAll(runtimeId: UInt64, at point: Vec2) -> Bool {
-    let store = splitDragStore()
+    splitPanePointerAll(in: splitDragStore(), runtimeId: runtimeId, at: point)
+}
+
+private func splitPanePointerAll(in store: SplitDragStore, runtimeId: UInt64, at point: Vec2) -> Bool {
     var held: [SplitDrag] = []
     for (k, drag) in store.splits where k.runtimeId == runtimeId && drag.isDragging {
         held.append(drag)
@@ -234,10 +283,13 @@ private struct SplitHandleCfg {
     var coarse: Float
     var tabStop: Bool
 
-    func available(drag: SplitDrag?, measured: Float?) -> Float {
+    var minApplies: MinApplies
+    var overlayBelow: Float?
+
+    func clampInputs(drag: SplitDrag?, measured: Float?) -> (Float, Float) {
         let dragSpan = drag.map(\.span).flatMap { $0 > 0.0 ? $0 : nil }
         let span = dragSpan ?? measured ?? 0.0
-        return max(span - dividerWidth, 0.0)
+        return (max(span - dividerWidth, 0.0), isSplitOverlaySpan(span, below: overlayBelow) ? 0 : minFirst)
     }
 }
 
@@ -258,6 +310,11 @@ public struct SplitPane<State> {
     private var handleKeyValue: String?
     private var minFirstValue: Float = 0.0
     private var minSecondValue: Float = 0.0
+    private var minPolicy: MinApplies = .layoutAndChanges
+    private var breakpoint: Float?
+    private var scrimColor: Color?
+    private var dismissOverlay: ((inout State, inout Tx) -> Void)?
+    private var handleHelp: String?
     private var dividerWidthValue: Float = splitDefaultDividerWidth
     private var handleSizeValue: Float = splitDefaultHandleSize
     private var dividerColorValue: Color?
@@ -324,6 +381,37 @@ public struct SplitPane<State> {
     /// Sets minimum sizes in points for both `first` and `second` panes.
     public func minSizes(_ first: Float, _ second: Float) -> Self {
         minFirst(first).minSecond(second)
+    }
+
+    public func minApplies(_ policy: MinApplies) -> Self {
+        var c = self; c.minPolicy = policy; return c
+    }
+
+    /// Below this span the second pane becomes a drawer over a full-size first pane.
+    /// The drawer keeps its minimum. A nonpositive or non-finite value disables overlay mode.
+    public func overlayBelow(_ points: Float) -> Self {
+        var c = self
+        c.breakpoint = points.isFinite && points > 0 ? points : nil
+        return c
+    }
+
+    /// Draw and intercept pointer presses behind the drawer.
+    public func overlayScrim(_ color: Color) -> Self {
+        var c = self; c.scrimColor = color; return c
+    }
+
+    public func onOverlayDismiss(_ handler: @escaping (inout State) -> Void) -> Self {
+        onOverlayDismissTx { state, _ in handler(&state) }
+    }
+
+    /// Invoked for either button on the scrim or Escape within the drawer.
+    public func onOverlayDismissTx(_ handler: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var c = self; c.dismissOverlay = handler; return c
+    }
+
+    /// Optional help for the divider handle. Blank text removes it.
+    public func help(_ text: String) -> Self {
+        var c = self; c.handleHelp = kitNonblank(text); return c
     }
 
     /// Thickness in points of the visible divider line between the panes (default `1.0`).
@@ -422,10 +510,22 @@ public struct SplitPane<State> {
             )
         }
 
-        let measured: Float? = hasExplicitKey ? Rune.layoutSize(containerKey).map { axis.span($0) } : nil
+        let tracksLayout = breakpoint != nil
+        let measured: Float?
+        if tracksLayout {
+            measured = Rune.layoutWith(containerKey) { axis == .horizontal ? $0[2] : $0[3] }
+        } else if hasExplicitKey && (minFirstValue > 0 || minSecondValue > 0) {
+            let cached = currentRuntimeId().flatMap { splitPaneCachedSpan(runtimeId: $0, key: containerKey, axis: axis) }
+            measured = cached ?? Rune.layoutWith(containerKey) { axis == .horizontal ? $0[2] : $0[3] }
+        } else {
+            measured = nil
+        }
+        let overlay = isSplitOverlaySpan(measured ?? 0, below: breakpoint)
         let available: Float = measured.map { max($0 - dividerWidthValue, 0.0) } ?? 0.0
-        let (minR, maxR) = splitRatioBounds(available: available, minFirst: minFirstValue, minSecond: minSecondValue)
-        let clamped = splitClampRatio(ratio, available: available, minFirst: minFirstValue, minSecond: minSecondValue)
+        let effectiveFirst: Float = overlay ? 0 : minFirstValue
+        let (minR, maxR) = ratioBounds(available: available, minFirst: effectiveFirst, minSecond: minSecondValue)
+        let clamped = splitDrawnRatio(ratio, available: available, minFirst: effectiveFirst,
+                                      minSecond: minSecondValue, minApplies: minPolicy)
         let resolvedDividerColor = dividerColorValue ?? k.c.borderMuted
         let resolvedActiveColor = activeColorValue ?? k.c.borderFocus
         let resolvedLabel = labelValue ?? splitDefaultLabel
@@ -437,18 +537,13 @@ public struct SplitPane<State> {
             dividerWidth: dividerWidthValue,
             fine: stepValue.0,
             coarse: stepValue.1,
-            tabStop: tabStopValue
+            tabStop: tabStopValue,
+            minApplies: minPolicy,
+            overlayBelow: breakpoint
         )
         let dragCell = SplitCell<SplitDrag?>(nil)
 
-        func makeSlot(key slotKey: String, weight: Float, content: El<State>) -> El<State> {
-            var s: El<State> = el()
-                .key(slotKey)
-                .grow(weight)
-                .minW(0.0)
-                .minH(0.0)
-                .child(content.wFull().hFull().minW(0.0).minH(0.0))
-            s = axis == .horizontal ? s.hFull() : s.wFull()
+        func shield(_ s: El<State>) -> El<State> {
             return s.bindPath { slotPath, patch in
                 let rtId = currentRuntimeId() ?? 0
                 if let (activePath, activeAxis) = splitPaneActiveDrag(runtimeId: rtId),
@@ -465,6 +560,17 @@ public struct SplitPane<State> {
                     )
                 }
             }
+        }
+
+        func makeSlot(key slotKey: String, weight: Float, content: El<State>) -> El<State> {
+            var s: El<State> = el()
+                .key(slotKey)
+                .grow(weight)
+                .minW(0.0)
+                .minH(0.0)
+                .child(content.wFull().hFull().minW(0.0).minH(0.0))
+            s = axis == .horizontal ? s.hFull() : s.wFull()
+            return shield(s)
         }
 
         var divider: El<State> = el()
@@ -494,15 +600,47 @@ public struct SplitPane<State> {
         }
 
         let panesBase: El<State> = axis == .horizontal ? row() : col()
-        let panes = panesBase
+        var panes = panesBase
             .key("split-panes")
             .wFull()
             .hFull()
             .minW(0.0)
             .minH(0.0)
-            .child(makeSlot(key: "split-first", weight: clamped, content: first))
-            .child(divider)
-            .child(makeSlot(key: "split-second", weight: 1.0 - clamped, content: second))
+        if overlay {
+            let background: El<State> = el().key("split-first")
+                .pin(top: 0, right: 0, bottom: 0, left: 0)
+                .minW(0).minH(0)
+                .child(first.wFull().hFull().minW(0).minH(0))
+            panes = panes.child(shield(background))
+            var drawer = k.elevate(
+                makeSlot(key: "split-second", weight: 1 - clamped, content: second)
+                    .role("none").bg(k.c.bgBase).hit()
+                    .onPress { _, tx in tx.liveOnly() }
+                    .focusable(false),
+                k.elevation.floating
+            )
+            if scrimColor != nil || dismissOverlay != nil {
+                let scrimKey = hasExplicitKey ? "\(containerKey)-scrim" : "split-scrim"
+                var scrim = shield(el().key(scrimKey).pin(top: 0, right: 0, bottom: 0, left: 0)
+                    .role("none").a11yHidden().hit().bg(scrimColor ?? .transparent).focusable(false))
+                if let dismiss = dismissOverlay {
+                    scrim = scrim
+                        .onPress(dismiss)
+                        .onSecondaryPress { state, _, tx in dismiss(&state, &tx) }
+                    drawer = drawer.onEscape(dismiss)
+                } else {
+                    scrim = scrim.onPress { _, tx in tx.liveOnly() }
+                }
+                panes = panes.child(scrim)
+            }
+            panes = panes.child(makeSpacer(key: "split-overlay-spacer", weight: clamped))
+                .child(divider)
+                .child(drawer)
+        } else {
+            panes = panes.child(makeSlot(key: "split-first", weight: clamped, content: first))
+                .child(divider)
+                .child(makeSlot(key: "split-second", weight: 1 - clamped, content: second))
+        }
 
         let pad = max((handleSizeValue - dividerWidthValue) * 0.5, 0.0)
         var handle: El<State> = el()
@@ -515,6 +653,8 @@ public struct SplitPane<State> {
             .cursor(axis.cursor)
             .bg(.transparent)
             .transition(.none)
+        if let handleHelp { handle = handle.help(handleHelp) }
+
         switch axis {
         case .horizontal:
             handle = handle.pin(top: 0.0, right: -pad, bottom: 0.0, left: -pad)
@@ -532,42 +672,29 @@ public struct SplitPane<State> {
                     }
                     switch drag.phase {
                     case .down:
-                        let avail = cfg.available(drag: d, measured: measured)
-                        let startRatio = splitClampRatio(live.value, available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
-                        live.value = startRatio
-                        d.press(SplitDragStart(ratio: startRatio, available: avail), at: drag.window)
+                        let (avail, firstMin) = cfg.clampInputs(drag: d, measured: measured)
+                        let start = splitDrawnRatio(live.value, available: avail, minFirst: firstMin,
+                                                    minSecond: cfg.minSecond, minApplies: cfg.minApplies)
+                        live.value = start
+                        d.press(SplitDragStart(ratio: start, available: avail), at: drag.window,
+                                minFirst: firstMin, minSecond: cfg.minSecond)
                     case .move:
-                        guard let start = d.moved(to: drag.window), start.available > 0.0 else {
-                            tx.liveOnly()
-                            return
-                        }
-                        let raw = start.ratio + cfg.axis.travel(drag) / start.available
-                        let next = splitClampRatio(raw, available: start.available, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
-                        if abs(next - d.lastEmitted) > Float.ulpOfOne {
-                            d.lastEmitted = next
-                            live.value = next
-                            tx.instant()
-                            onChange(&s, next, &tx)
-                        } else {
-                            tx.liveOnly()
-                        }
+                        guard let next = d.move(drag).live else { tx.liveOnly(); return }
+                        live.value = next
+                        tx.instant()
+                        onChange(&s, next, &tx)
                     case .up:
-                        guard let start = d.release() else {
-                            tx.liveOnly()
-                            return
-                        }
-                        if drag.isCancelled && abs(start.ratio - d.lastEmitted) > Float.ulpOfOne {
-                            d.lastEmitted = start.ratio
-                            live.value = start.ratio
-                            tx.instant()
-                            onChange(&s, start.ratio, &tx)
+                        guard let effects = d.finish(cancelled: drag.isCancelled) else { tx.liveOnly(); return }
+                        if case .cancel(let restore, true) = effects.effect {
+                            live.value = restore
+                            onChange(&s, restore, &tx)
                         }
                     }
                 }
                 .onStep { s, steps, tx in
-                    let avail = cfg.available(drag: dragCell.value, measured: measured)
+                    let (avail, firstMin) = cfg.clampInputs(drag: dragCell.value, measured: measured)
                     let before = live.value
-                    let next = splitClampRatio(before + Float(steps) * cfg.fine, available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
+                    let next = splitClampRatio(before + Float(steps) * cfg.fine, available: avail, minFirst: firstMin, minSecond: cfg.minSecond)
                     if abs(next - before) > Float.ulpOfOne {
                         live.value = next
                         onChange(&s, next, &tx)
@@ -576,9 +703,9 @@ public struct SplitPane<State> {
                     }
                 }
                 .onStepLimit { s, toMax, tx in
-                    let avail = cfg.available(drag: dragCell.value, measured: measured)
+                    let (avail, firstMin) = cfg.clampInputs(drag: dragCell.value, measured: measured)
                     let before = live.value
-                    let next = splitClampRatio(toMax ? 1.0 : 0.0, available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
+                    let next = splitClampRatio(toMax ? 1.0 : 0.0, available: avail, minFirst: firstMin, minSecond: cfg.minSecond)
                     if abs(next - before) > Float.ulpOfOne {
                         live.value = next
                         onChange(&s, next, &tx)
@@ -591,9 +718,9 @@ public struct SplitPane<State> {
                         tx.liveOnly()
                         return
                     }
-                    let avail = cfg.available(drag: dragCell.value, measured: measured)
+                    let (avail, firstMin) = cfg.clampInputs(drag: dragCell.value, measured: measured)
                     let before = live.value
-                    let next = splitClampRatio(Float(value), available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
+                    let next = splitClampRatio(Float(value), available: avail, minFirst: firstMin, minSecond: cfg.minSecond)
                     if abs(next - before) > Float.ulpOfOne {
                         live.value = next
                         onChange(&s, next, &tx)
@@ -604,32 +731,17 @@ public struct SplitPane<State> {
 
             if cfg.tabStop {
                 handle = handle.onKey { s, ev, tx in
-                    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-                        return false
-                    }
-                    let avail = cfg.available(drag: dragCell.value, measured: measured)
-                    let before = live.value
-                    let next: Float
-                    switch (cfg.axis, ev.key) {
-                    case (.horizontal, .arrowLeft), (.horizontal, .arrowRight):
-                        let amount = ev.mods.shift ? cfg.coarse : cfg.fine
-                        let dir: Float = ev.key == .arrowRight ? 1.0 : -1.0
-                        let sign: Float = tx.keyDirection() == .rtl ? -1.0 : 1.0
-                        next = splitClampRatio(before + dir * sign * amount, available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
-                    case (.vertical, .arrowUp), (.vertical, .arrowDown):
-                        let amount = ev.mods.shift ? cfg.coarse : cfg.fine
-                        let dir: Float = ev.key == .arrowDown ? 1.0 : -1.0
-                        next = splitClampRatio(before + dir * amount, available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
-                    case (_, .home) where !ev.mods.shift:
-                        next = splitClampRatio(0.0, available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
-                    case (_, .end) where !ev.mods.shift:
-                        next = splitClampRatio(1.0, available: avail, minFirst: cfg.minFirst, minSecond: cfg.minSecond)
-                    default:
-                        return false
-                    }
-                    if abs(next - before) > Float.ulpOfOne {
-                        live.value = next
-                        onChange(&s, next, &tx)
+                    let (avail, firstMin) = cfg.clampInputs(drag: dragCell.value, measured: measured)
+                    let (lo, hi) = ratioBounds(available: avail, minFirst: firstMin, minSecond: cfg.minSecond)
+                    let reversed = cfg.axis == .horizontal && tx.keyDirection() == .rtl
+                    let keyboard = Headless.SplitKeyConfig(
+                        axis: cfg.axis == .horizontal ? .horizontal : .vertical, direction: .fromReversed(reversed),
+                        fine: cfg.fine, coarse: cfg.coarse, min: lo, max: hi
+                    ).home(lo).end(hi)
+                    guard case let .set(value, changed) = stepKey(live.value, ev, keyboard) else { return false }
+                    if changed {
+                        live.value = value
+                        onChange(&s, value, &tx)
                     } else {
                         tx.liveOnly()
                     }
@@ -709,15 +821,19 @@ public struct SplitPane<State> {
             .bindPath { path, patch in
                 let rtId = currentRuntimeId() ?? 0
                 let drag = splitPaneKept(runtimeId: rtId, path: path, axis: axis)
-                if let sp = measured {
+                if hasExplicitKey { drag.key = containerKey }
+                if let sp = measured, tracksLayout || drag.span <= 0 {
                     drag.span = sp
                 }
                 if dragCell.value == nil {
                     dragCell.value = drag
                 }
-                patch.onPointerMoveAny { p, tx in
-                    if !splitPanePointerAll(runtimeId: rtId, at: Vec2(p.windowX, p.windowY)) {
-                        tx.liveOnly()
+                if splitPaneActiveDrag(runtimeId: rtId) != nil {
+                    let store = splitDragStore()
+                    patch.onPointerMoveAny { p, tx in
+                        if !splitPanePointerAll(in: store, runtimeId: rtId, at: Vec2(p.windowX, p.windowY)) {
+                            tx.liveOnly()
+                        }
                     }
                 }
             }
@@ -727,9 +843,9 @@ public struct SplitPane<State> {
                     return
                 }
                 let newSpan = axis.span([rect[2], rect[3]])
-                if abs(drag.span - newSpan) > 0.5 {
+                if abs(drag.span - newSpan) > Float.ulpOfOne {
                     drag.span = newSpan
-                    if !hasExplicitKey {
+                    if !tracksLayout && cfg.minApplies == .layoutAndChanges {
                         let next = splitClampRatio(
                             rawRatio,
                             available: max(newSpan - dividerWidth, 0.0),
@@ -737,6 +853,7 @@ public struct SplitPane<State> {
                             minSecond: minSecond
                         )
                         if abs(next - clamped) > 1e-4 {
+                            tx.instant()
                             return
                         }
                     }

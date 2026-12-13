@@ -103,6 +103,9 @@ public enum AndroidToolbarActionCode {
     public static let paste: Int32 = 3
     /// `android.R.id.selectAll`
     public static let selectAll: Int32 = 4
+    public static let learnSpelling: Int32 = 5
+    public static let suggestionBase: Int32 = 100
+    public static let maxSuggestions = 5
 }
 
 /// Bitmask of enabled standard actions in Android's floating `ActionMode` toolbar
@@ -119,6 +122,10 @@ public struct AndroidToolbarActions: OptionSet, Equatable, Sendable {
     public static let copy = AndroidToolbarActions(rawValue: 1 << 1)
     public static let paste = AndroidToolbarActions(rawValue: 1 << 2)
     public static let selectAll = AndroidToolbarActions(rawValue: 1 << 3)
+    public static let learnSpelling = AndroidToolbarActions(rawValue: 1 << 4)
+    // Keeps suggestion-only menus live in the original OptionSet-based
+    // public mode. Native actions and suggestion IDs travel separately.
+    fileprivate static let suggestions = AndroidToolbarActions(rawValue: 1 << 5)
 
     public var bits: Int32 {
         Int32(bitPattern: rawValue)
@@ -127,27 +134,13 @@ public struct AndroidToolbarActions: OptionSet, Equatable, Sendable {
     /// Extracts standard Android text toolbar actions from a Rune text `PopupMenu`.
     /// `canSelectAll` suppresses Select All when the target field is empty.
     public static func fromPopupMenu(_ menu: PopupMenu, canSelectAll: Bool) -> AndroidToolbarActions {
-        func isEnabled(_ id: String) -> Bool {
-            func search(_ entries: [PopupMenuEntry]) -> Bool {
-                for entry in entries {
-                    switch entry {
-                    case .item(let item):
-                        if item.id == id { return item.enabled }
-                    case .submenu(_, let sub, _):
-                        if search(sub.entries) { return true }
-                    case .separator:
-                        continue
-                    }
-                }
-                return false
-            }
-            return search(menu.entries)
-        }
+        func isEnabled(_ id: String) -> Bool { AndroidToolbarMenu.item(id, in: menu)?.enabled == true }
 
         var actions: AndroidToolbarActions = []
         if isEnabled("cut") { actions.insert(.cut) }
         if isEnabled("copy") { actions.insert(.copy) }
         if isEnabled("paste") { actions.insert(.paste) }
+        if isEnabled("learn-spelling") { actions.insert(.learnSpelling) }
         if canSelectAll && isEnabled("select-all") { actions.insert(.selectAll) }
         return actions
     }
@@ -159,8 +152,51 @@ public struct AndroidToolbarActions: OptionSet, Equatable, Sendable {
         case AndroidToolbarActionCode.copy: return "copy"
         case AndroidToolbarActionCode.paste: return "paste"
         case AndroidToolbarActionCode.selectAll: return "select-all"
+        case AndroidToolbarActionCode.learnSpelling: return "learn-spelling"
+        case 100...104: return "suggestion-\(code - AndroidToolbarActionCode.suggestionBase)"
         default: return nil
         }
+    }
+}
+
+/// The title and ID of each enabled spelling suggestion stay paired even
+/// when a custom text menu omits a slot or disables an earlier replacement.
+public struct AndroidToolbarMenu: Equatable, Sendable {
+    public private(set) var actions: AndroidToolbarActions
+    public private(set) var suggestions: [String] = []
+    public private(set) var suggestionCodes: [Int32] = []
+    public private(set) var learnLabel: String?
+    public var isEmpty: Bool { actions.isEmpty && suggestions.isEmpty }
+
+    public init(actions: AndroidToolbarActions = .none) { self.actions = actions }
+
+    fileprivate static func item(_ id: String, in menu: PopupMenu) -> PopupMenuItem? {
+        for entry in menu.entries {
+            switch entry {
+            case .item(let value): if value.id == id { return value }
+            case .submenu(_, let sub, let enabled):
+                if enabled, let found = item(id, in: sub) { return found }
+            case .separator: break
+            }
+        }
+        return nil
+    }
+
+    public static func fromPopupMenu(_ menu: PopupMenu, canSelectAll: Bool) -> Self {
+        var result = Self(actions: .fromPopupMenu(menu, canSelectAll: canSelectAll))
+        for slot in 0..<AndroidToolbarActionCode.maxSuggestions {
+            guard let option = item("suggestion-\(slot)", in: menu), option.enabled, !option.title.isEmpty else { continue }
+            result.suggestions.append(option.title)
+            result.suggestionCodes.append(AndroidToolbarActionCode.suggestionBase + Int32(slot))
+        }
+        if let learn = item("learn-spelling", in: menu), learn.enabled, !learn.title.isEmpty {
+            result.learnLabel = learn.title
+        }
+        return result
+    }
+
+    fileprivate var modeActions: AndroidToolbarActions {
+        suggestions.isEmpty ? actions : actions.union(.suggestions)
     }
 }
 
@@ -171,6 +207,9 @@ public struct AndroidSelectionPresentation: Equatable, Sendable {
     public var caret: AndroidHandlePose?
     public var magnifier: Vec2?
     public var toolbarActions: AndroidToolbarActions
+    public var toolbarSuggestions: [String]
+    public var toolbarSuggestionCodes: [Int32]
+    public var toolbarLearnLabel: String?
     /// Content rect `[left, top, right, bottom]` in logical dp that the floating `ActionMode`
     /// avoids covering, extended down to the foot of any visible 48dp handle target.
     public var toolbarRect: SIMD4<Float>
@@ -181,6 +220,9 @@ public struct AndroidSelectionPresentation: Equatable, Sendable {
         caret: AndroidHandlePose? = nil,
         magnifier: Vec2? = nil,
         toolbarActions: AndroidToolbarActions = .none,
+        toolbarSuggestions: [String] = [],
+        toolbarSuggestionCodes: [Int32] = [],
+        toolbarLearnLabel: String? = nil,
         toolbarRect: SIMD4<Float> = .zero
     ) {
         self.start = start
@@ -188,6 +230,9 @@ public struct AndroidSelectionPresentation: Equatable, Sendable {
         self.caret = caret
         self.magnifier = magnifier
         self.toolbarActions = toolbarActions
+        self.toolbarSuggestions = toolbarSuggestions
+        self.toolbarSuggestionCodes = toolbarSuggestionCodes
+        self.toolbarLearnLabel = toolbarLearnLabel
         self.toolbarRect = toolbarRect
     }
 
@@ -201,6 +246,9 @@ public struct AndroidSelectionPresentation: Equatable, Sendable {
             caret: caret?.scaled(by: s),
             magnifier: magnifier.map { Vec2($0.x * s, $0.y * s) },
             toolbarActions: toolbarActions,
+            toolbarSuggestions: toolbarSuggestions,
+            toolbarSuggestionCodes: toolbarSuggestionCodes,
+            toolbarLearnLabel: toolbarLearnLabel,
             toolbarRect: toolbarRect * s
         )
     }
@@ -244,6 +292,7 @@ public struct AndroidSelectionState: Equatable, Sendable {
     internal var seq: Seq
     internal var dismissedCaretRev: UInt64?
     public var suspended: Bool
+    internal var menuMetadata = AndroidToolbarMenu()
     internal var restoreToolbar: Bool
     internal var lastApplied: AndroidSelectionPresentation
 
@@ -286,7 +335,10 @@ public struct AndroidSelectionState: Equatable, Sendable {
                 end: nil,
                 caret: caret,
                 magnifier: nil,
-                toolbarActions: actions,
+                toolbarActions: actions.subtracting(.suggestions),
+                toolbarSuggestions: actions.contains(.suggestions) ? menuMetadata.suggestions : [],
+                toolbarSuggestionCodes: actions.contains(.suggestions) ? menuMetadata.suggestionCodes : [],
+                toolbarLearnLabel: actions.contains(.learnSpelling) ? menuMetadata.learnLabel : nil,
                 toolbarRect: rect
             )
         case .range(let start, let end, let toolbar, let contentRect):
@@ -300,7 +352,10 @@ public struct AndroidSelectionState: Equatable, Sendable {
                 end: end,
                 caret: nil,
                 magnifier: nil,
-                toolbarActions: actions,
+                toolbarActions: actions.subtracting(.suggestions),
+                toolbarSuggestions: actions.contains(.suggestions) ? menuMetadata.suggestions : [],
+                toolbarSuggestionCodes: actions.contains(.suggestions) ? menuMetadata.suggestionCodes : [],
+                toolbarLearnLabel: actions.contains(.learnSpelling) ? menuMetadata.learnLabel : nil,
                 toolbarRect: rect
             )
         case .dragging(_, _, let start, let end, let caret, let magnifier, _):
@@ -320,6 +375,7 @@ public struct AndroidSelectionState: Equatable, Sendable {
 public enum AndroidSelectionEvent: Equatable, Sendable {
     /// Post-frame synchronization with Rune's live selection geometry and any newly taken text menu.
     case sync(now: Double, snapshot: AndroidTouchSelectionSnapshot?, menu: AndroidToolbarActions?)
+    case syncMenu(now: Double, snapshot: AndroidTouchSelectionSnapshot?, menu: AndroidToolbarMenu?)
     /// Clock tick checking whether the 4-second caret handle timeout has elapsed.
     case tick(now: Double)
     /// Finger grabbed a native handle `PopupWindow` at `(x, y)` in logical dp.
@@ -361,7 +417,7 @@ public enum AndroidSelection {
     public static let caretHandleTimeoutSeconds: Double = 4.0
 
     /// JNI method signature for `RuneView.updateSelectionUi`.
-    public static let updateSelectionUiSignature: String = "(ZFFFZFFFZFFFZFFIFFFF)V"
+    public static let updateSelectionUiSignature: String = "(ZFFFZFFFZFFFZFFI[Ljava/lang/String;Ljava/lang/String;FFFF)V"
 
     @inline(__always)
     internal static func rectNonEmpty(_ r: SIMD4<Float>) -> Bool {
@@ -640,8 +696,12 @@ public enum AndroidSelection {
             }
             emitPresentationIfChanged(&state, effects: &effects)
 
-        case .sync(let now, let snapshot, let menu):
+        case .sync(let now, let snapshot, let actions):
+            return step(&state, event: .syncMenu(now: now, snapshot: snapshot, menu: actions.map(AndroidToolbarMenu.init)))
+
+        case .syncMenu(let now, let snapshot, let menu):
             guard let snap = snapshot else {
+                state.menuMetadata = AndroidToolbarMenu()
                 let hadToolbar: Bool
                 switch state.mode {
                 case .caret(_, _, _, _, let toolbar, _), .range(_, _, let toolbar, _):
@@ -661,7 +721,8 @@ public enum AndroidSelection {
                 return effects
             }
 
-            let menuActions = menu.flatMap { $0.isEmpty ? nil : $0 }
+            let menuActions = menu.flatMap { $0.isEmpty ? nil : $0.modeActions }
+            if let menu, !menu.isEmpty { state.menuMetadata = menu }
 
             // While dragging a handle, update handle poses and magnifier position; keep toolbar hidden.
             if case .dragging(let handle, let reopenToolbar, _, _, _, _, let lastPos) = state.mode {

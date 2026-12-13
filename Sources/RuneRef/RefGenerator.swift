@@ -203,7 +203,7 @@ public enum RefGenerator {
                 scene.primitives[i].uv.w += dy
                 scene.primitives[i].fadeOrigin.x += dx
                 scene.primitives[i].fadeOrigin.y += dy
-            case .multiGradient:
+            case .multiGradient where scene.primitives[i].params.z >= 0 && scene.primitives[i].uv.z > 0:
                 scene.primitives[i].uv.x += dx
                 scene.primitives[i].uv.y += dy
             default:

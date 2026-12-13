@@ -64,7 +64,7 @@ struct PollInputSplitParityTests {
     /// A resting poll changes the model, then a press changes it again before the frame.
     static func pollThenPress(_ rt: Runtime<S>) throws {
         rt.state.pollDue = true
-        let asked = try #require(rt.restingWake(), "the runtime rests, so the poll runs alone")
+        let asked = try #require(rt.restingWake() as Bool?, "the runtime rests, so the poll runs alone")
         #expect(asked, "the poll changed what shows")
         let btn = try #require(rt.elements().first { $0.key == "btn" })
         let p = Vec2(btn.rect[0] + btn.rect[2] / 2, btn.rect[1] + btn.rect[3] / 2)
@@ -97,7 +97,7 @@ struct PollInputSplitParityTests {
     func pollAloneIsUnprompted() throws {
         let rt = Self.runtime(motionNeedsCause: true)
         rt.state.pollDue = true
-        _ = try #require(rt.restingWake())
+        _ = try #require(rt.restingWake() as Bool?)
         _ = rt.frame(at: 1.0 + 1.0 / 60.0)
         #expect(abs(Self.width(rt, "polled") - 180) < 0.5)
         #expect(!rt.polledChange, "the frame spent it")
@@ -155,7 +155,7 @@ struct PollInputSplitParityTests {
                 _ = rt.frame(at: 1.002)
             }
             rt.state.pollDue = true
-            _ = try #require(rt.restingWake(), "\(kind): the runtime rests, so the poll runs alone")
+            _ = try #require(rt.restingWake() as Bool?, "\(kind): the runtime rests, so the poll runs alone")
             rt.commitWhy = 0
             switch kind {
             case "hover":

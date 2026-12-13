@@ -512,6 +512,17 @@ public enum FreedesktopIconTheme: Sendable {
         return nil
     }
 
+    /// Resolve the main desktop entry's icon in the requested theme or a fallback theme.
+    public static func iconFileScaled(
+        _ entry: URL, nominalPx: UInt32, scale: UInt32, theme: String?, dataDirs: [URL], home: URL?
+    ) -> URL? {
+        guard let text = readBoundedText(entry), let name = iconName(inDesktopEntry: text) else { return nil }
+        return findIconInDirs(
+            names: [name], theme: theme, size: nominalPx, scale: scale,
+            iconDirs: iconDirs(from: dataDirs, home: home), pixmapDirs: pixmapDirs(from: dataDirs)
+        )
+    }
+
     /// Resolves the first matching icon file from `names` across `iconDirs` and `pixmapDirs`.
     public static func findIconInDirs(
         names: [String],
@@ -627,12 +638,11 @@ public enum FreedesktopIconTheme: Sendable {
         }
         do {
             let (w, h, intrinsic, rgba) = try decodeIconFile(file, rasterPx: rasterPx)
-            let mips = DecodedImage.generateMipChain(width: w, height: h, rgba: Data(rgba))
             let img = DecodedImage(
                 id: file.path,
                 width: w,
                 height: h,
-                mips: mips,
+                mips: [],
                 frames: [AnimatedImageFrame(width: w, height: h, rgba: Data(rgba), durationSeconds: 0)],
                 loopCount: 0,
                 intrinsicSize: intrinsic
@@ -647,7 +657,7 @@ public enum FreedesktopIconTheme: Sendable {
         }
     }
 
-    private static func decodeIconFile(_ file: URL, rasterPx: UInt32) throws -> (width: UInt32, height: UInt32, intrinsic: (Float, Float)?, rgba: [UInt8]) {
+    static func decodeIconFile(_ file: URL, rasterPx: UInt32) throws -> (width: UInt32, height: UInt32, intrinsic: (Float, Float)?, rgba: [UInt8]) {
         let data = try readBoundedBytes(file, maxBytes: maxIconFileBytes)
         let ext = file.pathExtension.lowercased()
         if ext == "svg" || ext == "svgz" || ImageCache.isSVGContent(data) {
@@ -655,11 +665,12 @@ public enum FreedesktopIconTheme: Sendable {
             return (w, h, intrinsic, Array(rgba))
         }
         let limits = ImageLimits.new().withMaxSide(maxIconSide).withMaxAlloc(maxIconFileBytes)
-        let decoded = try DecodedImage.decode(data: data, id: file.path, maxDimension: Int(maxIconSide), limits: limits)
+        let decoded = try DecodedImage.decode(data: data, id: file.path, limits: limits, stillOnly: true)
         guard decoded.width <= maxIconSide && decoded.height <= maxIconSide else {
             throw DecodeFailure("\(file.path) is too large for an icon", isNotFound: false)
         }
-        let straight = decoded.frames.first.map { Array($0.rgba) } ?? LinearMipGenerator.straightRGBA(Array(decoded.mips.first?.rgba ?? Data()))
+        let straight = decoded.frames.first.map { decoded.gamut.straightSRGB(Array($0.rgba)) }
+            ?? decoded.gamut.straightSRGB(Array(decoded.primaryMips.first?.rgba ?? Data()), premultiplied: true)
         return (decoded.width, decoded.height, nil, straight)
     }
 
@@ -733,23 +744,7 @@ public enum FreedesktopIconTheme: Sendable {
     }
 
     private static func readBoundedBytes(_ url: URL, maxBytes: UInt64) throws -> Data {
-        let fm = FileManager.default
-        let resolved = url.resolvingSymlinksInPath()
-        guard fm.fileExists(atPath: resolved.path) else {
-            throw DecodeFailure.notFound("\(url.path): file not found")
-        }
-        let attrs = try fm.attributesOfItem(atPath: resolved.path)
-        guard let fileType = attrs[.type] as? FileAttributeType, fileType == .typeRegular else {
-            throw DecodeFailure("\(url.path): not a regular file", isNotFound: false)
-        }
-        if let fileSize = (attrs[.size] as? NSNumber)?.uint64Value, fileSize > maxBytes {
-            throw DecodeFailure("\(url.path) is too large for an icon", isNotFound: false)
-        }
-        let data = try Data(contentsOf: resolved)
-        if UInt64(data.count) > maxBytes {
-            throw DecodeFailure("\(url.path) is too large for an icon", isNotFound: false)
-        }
-        return data
+        try ImageCache.readRegularFile(url, maxBytes: maxBytes, tooLargeMessage: "\(url.path) is too large for an icon")
     }
 
     private static func readBoundedText(_ url: URL) -> String? {

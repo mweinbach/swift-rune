@@ -2,7 +2,7 @@ import Foundation
 import Rune
 
 // State container and segment-editing operations for `TimeField`
-// (`crates/rune-kit/src/controls/time_field/state.rs`, upstream 0e48b55fc).
+// (`crates/rune-headless/src/date_time/time_state.rs`).
 
 /// State for an editable `TimeField`: holds the validated `TimeValue` (`nil` when empty or
 /// incomplete), partial segment drafts, and the active segment / digit-entry state machine
@@ -11,14 +11,14 @@ import Rune
 /// Stores hours in canonical 24-hour form so toggling between `.h24` and `.h12` preserves the
 /// exact time.
 public struct TimeFieldState: Sendable, Hashable {
-    internal let id: UInt64
+    public let id: UInt64
     /// The last accepted valid `TimeValue` (`nil` when empty or incomplete).
     public private(set) var value: TimeValue?
     internal var hour: UInt8?
     internal var minute: UInt8?
     internal var second: UInt8?
     internal var pm: Bool?
-    internal var phase: EditPhase<TimeSegment>
+    public internal(set) var phase: SegmentEditPhase<TimeSegment>
     private var outOfRange: Bool
 
     /// Creates state initialized to `value` (`nil` for an empty field).
@@ -288,13 +288,16 @@ public struct TimeFieldState: Sendable, Hashable {
 
     /// Formats the visible text and placeholder flag for `seg`, reflecting any in-progress digit
     /// buffer `typing`.
-    internal func formatSegment(_ seg: TimeSegment, _ cycle: HourCycle, typing: (UInt32, UInt8)?) -> FormattedSegment {
+    internal func formatSegment(
+        _ seg: TimeSegment, _ cycle: HourCycle, typing: (UInt32, UInt8)?, labels: DateLabels? = nil
+    ) -> FormattedSegment {
         func numeric(_ v: UInt32, _ lo: Double, _ hi: Double) -> FormattedSegment {
             let disp = timeFieldPad2(v)
             return FormattedSegment(display: disp, placeholder: false, range: SegmentRange(Double(v), lo, hi, 1.0), a11yValue: disp)
         }
         func empty(_ lo: Double, _ hi: Double) -> FormattedSegment {
-            FormattedSegment(display: "--", placeholder: true, range: SegmentRange(lo, lo, hi, 1.0), a11yValue: "empty")
+            FormattedSegment(display: labels?.timePlaceholderText ?? "--", placeholder: true,
+                             range: SegmentRange(lo, lo, hi, 1.0), a11yValue: labels?.emptyValue ?? "empty")
         }
         switch seg {
         case .hour:
@@ -318,11 +321,10 @@ public struct TimeFieldState: Sendable, Hashable {
             guard let s = second else { return empty(0.0, 59.0) }
             return numeric(UInt32(s), 0.0, 59.0)
         case .period:
-            switch pm {
-            case .some(true): return FormattedSegment(display: "PM", placeholder: false, range: nil, a11yValue: "PM")
-            case .some(false): return FormattedSegment(display: "AM", placeholder: false, range: nil, a11yValue: "AM")
-            case .none: return FormattedSegment(display: "--", placeholder: true, range: nil, a11yValue: "empty")
-            }
+            let period = pm.map { $0 ? (labels?.pmLabel ?? "PM") : (labels?.amLabel ?? "AM") }
+            return FormattedSegment(display: period ?? labels?.timePlaceholderText ?? "--",
+                                    placeholder: period == nil, range: nil,
+                                    a11yValue: period ?? labels?.emptyValue ?? "empty")
         }
     }
 

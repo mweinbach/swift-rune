@@ -95,6 +95,7 @@ public final class CanvasItems: VirtualItems, @unchecked Sendable {
 
             var next: [Int] = []
             if r0 < r1 && c0 < c1 {
+                next.reserveCapacity((r1 - r0) * (c1 - c0))
                 for r in r0..<r1 {
                     for c in c0..<c1 {
                         next.append(r * virtualGridCols + c)
@@ -196,7 +197,7 @@ public struct VirtualItemsDemo: Sendable {
 
 public func virtualItemsStory() -> Story<VirtualItemsDemo> {
     Story(path: "Lists/Virtual items canvas", { VirtualItemsDemo() }, virtualItemsView)
-        .trigger("j", "Pan +300,+160") { s, play in
+        .trigger("p", "Pan +300,+160") { s, play in
             play.tx.liveOnly()
             let x = s.items.camX - 300.0
             let y = s.items.camY - 160.0
@@ -235,7 +236,7 @@ public func virtualItemsView(_ s: VirtualItemsDemo, _ cx: inout Cx<VirtualItemsD
             .focusable(true)
             .role(.button)
             .label(label)
-            .onClick(f)
+            .onPress(f)
             .child(text(label).font(Tok.Typography.label).color(t.text))
     }
 

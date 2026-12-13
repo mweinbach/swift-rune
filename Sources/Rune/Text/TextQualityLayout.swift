@@ -60,7 +60,9 @@ extension TextSystem {
         #else
         throw PixelCompareError.message("Text quality requires a desktop native font collection")
         #endif
+        #if canImport(CoreText) || os(Linux) || os(Windows)
         _ = setFamilies(sans: family, mono: family)
+        #endif
     }
 }
 
@@ -78,6 +80,10 @@ extension ShapedText {
     #endif
 
     package func qualityGlyphs(origin: SIMD2<Float>, scale: Float) throws -> [TextQualityGlyph] {
+        try qualityGlyphs(origin: origin, scale: scale, snapPens: true)
+    }
+
+    func qualityGlyphs(origin: SIMD2<Float>, scale: Float, snapPens: Bool) throws -> [TextQualityGlyph] {
         #if canImport(CoreText)
         var glyphs = [TextQualityGlyph]()
         qualityAppleRuns(origin: origin, scale: scale) { run, left, baseline in
@@ -88,15 +94,19 @@ extension ShapedText {
             CTRunGetGlyphs(run, range, &ids)
             CTRunGetPositions(run, range, &positions)
             CTRunGetAdvances(run, range, &advances)
+            let shift = CoreTextCellLayout.shiftPx(run)
+            let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName] as! CTFont
+            let marks = CoreTextCellLayout.markCorrections(run, font: font)
             for i in ids.indices {
-                let x = left + Float(positions[i].x)
-                glyphs.append(TextQualityGlyph(id: UInt32(ids[i]), x: (x * 4).rounded() / 4,
-                    y: (baseline - Float(positions[i].y)).rounded(), advance: Float(advances[i].width)))
+                let x = left + Float(positions[i].x) + shift
+                let y = baseline - Float(positions[i].y) - (marks?[i] ?? 0)
+                glyphs.append(TextQualityGlyph(id: UInt32(ids[i]), x: snapPens ? (x * 4).rounded() / 4 : x,
+                    y: snapPens ? y.rounded() : y, advance: Float(advances[i].width)))
             }
         }
         return glyphs
         #elseif os(Linux) || os(Windows)
-        return try desktopQualityGlyphs(origin: origin)
+        return try desktopQualityGlyphs(origin: origin, snapPens: snapPens)
         #else
         throw PixelCompareError.message("Native glyph metadata is unavailable on this platform")
         #endif

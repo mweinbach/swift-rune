@@ -64,30 +64,13 @@ public final class OffscreenGLContext {
     public func withFramebuffer(width: Int, height: Int, _ draw: () throws -> Void) throws -> Frame {
         let handle = try bindFramebuffer(width: width, height: height)
         try draw()
-        let stride = width * 4
-        let rgba = try [UInt8](unsafeUninitializedCapacity: stride * height) { pixels, count in
-            guard rune_offscreen_gl_read(handle, pixels.baseAddress, pixels.count) != 0 else {
-                throw OffscreenRenderError.capture("Cannot read the offscreen GL framebuffer")
-            }
-            count = pixels.count
-            guard height > 1, let bytes = pixels.baseAddress else { return }
-            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: stride) { row in
-                guard let rowStart = row.baseAddress else {
-                    throw OffscreenRenderError.capture("Cannot allocate a row for GL framebuffer readback")
-                }
-                for y in 0..<(height / 2) {
-                    let top = bytes.advanced(by: y * stride)
-                    let bottom = bytes.advanced(by: (height - 1 - y) * stride)
-                    rowStart.update(from: top, count: stride)
-                    top.update(from: bottom, count: stride)
-                    bottom.update(from: rowStart, count: stride)
-                }
-            }
+        let frame = try Frame.readOffscreenGL(width: width, height: height) { pixels in
+            rune_offscreen_gl_read(handle, pixels.baseAddress, pixels.count) != 0
         }
         #if os(Windows)
         rune_win_gl_completion_poll_current()
         #endif
-        return Frame(width: width, height: height, rgba: rgba)
+        return frame
     }
 
     public func close() {

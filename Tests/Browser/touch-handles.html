@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune touch selection handles</title>
+<canvas style="position:absolute;left:25px;top:75px;width:300px;height:110px"></canvas>
+<pre id="result">Running…</pre>
+<script type="module">
+import { mountTouchHandles } from '../../Sources/Rune/Resources/Web/rune-web-touch-handles.mjs';
+
+const canvas = document.querySelector('canvas'), result = document.querySelector('#result');
+const listeners = new AbortController();
+const events = [];
+const view = mountTouchHandles(canvas, e => { events.push(e); return true; }, listeners.signal);
+const visible = {visible:true, start:{x:40,top:20,bottom:50,visible:true}, end:{x:200,top:50,bottom:80,visible:true}};
+const handle = name => document.querySelector('[data-rune-touch-handle="' + name + '"]');
+function check(ok, message) { if (!ok) throw Error(message); }
+function pointer(node, type, x, y, id = 11, pointerType = 'touch') {
+    node.dispatchEvent(new PointerEvent(type, {pointerType, pointerId:id, clientX:x, clientY:y, bubbles:true, cancelable:true}));
+}
+try {
+    view.sync(null);
+    check(!handle('start'), 'An idle desktop page must have no touch overlay');
+    view.sync(visible);
+    const a = handle('start'), b = handle('end');
+    check(view.contains(a) && a.closest('[aria-hidden=true]'), 'Handle ownership and visibility to assistive technology');
+    let rect = a.getBoundingClientRect();
+    check(rect.left === 43 && rect.top === 67 && rect.width === 44 && rect.height === 44, 'Start handle above run');
+    rect = b.getBoundingClientRect();
+    check(rect.left === 203 && rect.top === 139 && b.firstElementChild.style.top === '-14px', 'End handle below run');
+    check(getComputedStyle(a).touchAction === 'none', 'Native panning must not steal a drag');
+
+    pointer(a, 'pointerdown', 65, 89);
+    check(events.at(-1)?.kind === 'touch_handle_grab' && events[0].x === 40 && events[0].y === 35,
+        'Grabbing the dot must target the midpoint of the first line');
+    pointer(b, 'pointerdown', 225, 161, 17);
+    pointer(a, 'pointermove', 75, 105, 17);
+    check(events.length === 1, 'An unrelated pointer cannot take the active drag');
+    pointer(a, 'pointermove', 75, 105);
+    check(events.at(-1).kind === 'touch_handle_drag' && events.at(-1).x === 50 && events.at(-1).y === 51,
+        'Dragging preserves the pointer offset');
+    pointer(a, 'pointerup', 75, 105);
+    pointer(a, 'lostpointercapture', 75, 105);
+    check(events.length === 3 && events.at(-1).cancelled === false, 'Successful release delivered once');
+
+    pointer(b, 'pointerdown', 225, 161);
+    view.sync({...visible,end:{...visible.end, visible:false}});
+    await Promise.resolve();
+    check(events.at(-1).cancelled === true && b.style.display === 'none' && a.style.display !== 'none',
+        'Clipping the active end releases capture while the other endpoint remains visible');
+    canvas.style.left = '55px';
+    view.position();
+    check(a.getBoundingClientRect().left === 73, 'A moving canvas keeps grabbers aligned');
+    let mouse = null;
+    canvas.addEventListener('pointerdown', e => { mouse = e; });
+    pointer(a, 'pointerdown', 95, 89, 3, 'mouse');
+    check(mouse?.pointerId === 3 && mouse.clientX === 95 && !a.getClientRects().length,
+        'A mouse down passes through and clears the touch UI');
+    view.sync(visible);
+    pointer(a, 'pointerdown', 95, 89);
+    const count = events.length;
+    view.sync({visible:false});
+    listeners.abort();
+    await Promise.resolve();
+    check(!handle('start') && events.length === count, 'Unmount cancels deferred notifications and removes the overlay');
+    result.textContent = 'PASS independent touch endpoints, midpoint capture, clipping, release, mouse forwarding and teardown';
+} catch (error) { result.textContent = 'FAIL ' + error.message + ' ' + error.stack; }
+finally { listeners.abort(); }
+</script>

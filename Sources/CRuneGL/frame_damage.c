@@ -187,7 +187,7 @@ static int diff(RuneDamageHistory *h, const unsigned char *old, size_t old_n, co
 /* Small consecutive paint-order blocks bound a scissor replay without sorting or changing
  * texture-page ordering. Most blocks survive a sparse update byte-for-byte. */
 static void update_blocks(RuneDamageHistory *h, const unsigned char *items, size_t count,
-                          int w, int height, int same_shape) {
+                          int w, int height, const unsigned char *previous) {
     size_t blocks = (count + block_size - 1) / block_size;
     size_t old_blocks = h->block_capacity;
     if (blocks > old_blocks) {
@@ -199,9 +199,9 @@ static void update_blocks(RuneDamageHistory *h, const unsigned char *items, size
     for (size_t b = 0; b < blocks; b++) {
         size_t first = b * block_size, end = first + block_size;
         if (end > count) end = count;
-        if (same_shape && b < old_blocks && end <= h->count &&
+        if (previous && b < old_blocks && end <= h->count &&
             (end - first == block_size || end == h->count) &&
-            !memcmp(item(items, first), item(h->last, first), (end - first) * stride)) continue;
+            !memcmp(item(items, first), item(previous, first), (end - first) * stride)) continue;
         RuneDamageRect box = {0};
         for (size_t i = first; i < end; ++i) {
             RuneDamageRect r;
@@ -261,7 +261,7 @@ int rune_damage_plan(RuneDamageHistory *h, const void *instances, size_t count, 
         n = diff(h, old, old_end - prefix, next, new_end - prefix, w, height, rects);
     }
     if (n > 0) {
-        update_blocks(h, new_items, count, w, height, same_shape && h->blocks_valid);
+        update_blocks(h, new_items, count, w, height, same_shape && h->blocks_valid ? h->last : NULL);
         h->blocks_valid = h->blocks != NULL;
     } else {
         h->blocks_valid = 0;
@@ -275,6 +275,33 @@ int rune_damage_plan(RuneDamageHistory *h, const void *instances, size_t count, 
     size_t end_to_copy = count == h->count ? new_end : count;
     if (end_to_copy > prefix)
         memcpy(h->last + prefix * stride, item(new_items, prefix), (end_to_copy - prefix) * stride);
+    h->width = w; h->height = height; h->srgb = srgb; h->count = count; h->valid = 1;
+    memcpy(h->clear, clear, sizeof h->clear);
+    return n;
+}
+
+/* A producer may have admitted an upload prefix, projected dirty atlas slots or
+ * subtracted an unchanged opaque suffix. Recheck target validity locally: a
+ * texture replacement, pose or failed command invalidates the CPU proof. */
+int rune_damage_apply(RuneDamageHistory *h, const void *instances, size_t count,
+                      int w, int height, const float *clear, int srgb,
+                      const void *previous, size_t previous_count,
+                      const int *edges, int n, int supplied_runs, RuneDamageRect rects[8]) {
+    if (!h->valid || !previous || previous_count != h->count ||
+        h->width != w || h->height != height || h->srgb != srgb ||
+        memcmp(clear, h->clear, sizeof h->clear) || !edges || n < 1 || n > 8) {
+        n = -1;
+    }
+    for (int i = 0; i < n; i++) {
+        const int *r = edges + i * 4;
+        if (r[0] < 0 || r[1] < 0 || r[2] > w || r[3] > height || r[2] <= r[0] || r[3] <= r[1]) {
+            n = -1;
+            break;
+        }
+        rects[i] = (RuneDamageRect){ r[0], r[1], r[2], r[3] };
+    }
+    if (n > 0 && !supplied_runs) update_blocks(h, instances, count, w, height, h->blocks_valid ? previous : NULL);
+    h->blocks_valid = n > 0 && !supplied_runs && h->blocks != NULL;
     h->width = w; h->height = height; h->srgb = srgb; h->count = count; h->valid = 1;
     memcpy(h->clear, clear, sizeof h->clear);
     return n;

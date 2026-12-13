@@ -5,10 +5,8 @@ import Foundation
 // (`crates/rune/src/platform/session_lock.rs`) and the lock-surface role
 // (`platform/layer_shell/role.rs` `LockRole` + `LayerSurface::can_present`), upstream 918f497da.
 //
-// swift-rune's Linux host is SDL2 + C and has no `wayland-client` binding, so the Wayland wire
-// objects (`ExtSessionLockV1`, `ExtSessionLockSurfaceV1`, `wl_callback`, the private
-// `EventQueue`) are expressed as the `SessionLockTransport` request-order seam. Everything that
-// decides *which* request goes on the wire, and in what order, is ported verbatim here.
+// SessionLockLinux.swift connects this reducer to a private Wayland event queue on the GTK
+// display. The transport boundary also permits deterministic request-order tests on other hosts.
 // =============================================================================
 
 /// Outcome returned by `SessionLockWireDriver` calls to `SessionLockController`
@@ -316,10 +314,20 @@ public final class SessionLockWire: SessionLockWireDriver {
         self.shared = shared
     }
 
+    /// The display owner has disconnected the borrowed Wayland connection.
+    /// Drop local bookkeeping without making any further protocol calls.
+    func markDead() {
+        dead = true
+        flushPending = false
+        unlockSync = nil
+        _ = shared.connectionFailed()
+        (transport as? BorrowedSessionLockTransport)?.forgetClosedDisplay()
+    }
+
     deinit {
         // Fail-closed: NEVER send `unlock_and_destroy` or `destroy` on a held lock. Only destroy
         // any unanswered local `wl_callback` proxy so the queue releases cleanly.
-        if let callback = unlockSync {
+        if !dead, let callback = unlockSync {
             transport.destroyLocalCallback(lockId: callback)
         }
     }
@@ -341,9 +349,10 @@ public final class SessionLockWire: SessionLockWireDriver {
     }
 
     public func requestLock() -> [SessionLockWireOutcome] {
-        if dead || transport.isConnectionFatal {
-            dead = true
-            return [.active(.unsupported(SessionLockReason.displayFailed))]
+        if dead { return [.active(.connectionLost)] }
+        if transport.isConnectionFatal {
+            let events = handleConnectionFailed()
+            return events.isEmpty ? [.active(.connectionLost)] : events
         }
         let supported = transport.bindSessionLockManager()
         let lockId = shared.allocLockId()
@@ -363,6 +372,8 @@ public final class SessionLockWire: SessionLockWireDriver {
                 }
             case .rejectDuplicate:
                 out.append(.duplicate(SessionLockReason.alreadyActive))
+            case .emitConnectionLost:
+                out.append(.active(.connectionLost))
             case .emitUnsupported:
                 out.append(.active(.unsupported(SessionLockReason.noManager)))
             default:
@@ -373,7 +384,9 @@ public final class SessionLockWire: SessionLockWireDriver {
     }
 
     public func requestUnlock() -> [SessionLockWireOutcome] {
-        applyEffects(shared.step(.requestUnlock))
+        if dead { return [] }
+        if transport.isConnectionFatal { return handleConnectionFailed() }
+        return applyEffects(shared.step(.requestUnlock))
     }
 
     public func dispatch() -> [SessionLockWireOutcome] {
@@ -486,6 +499,8 @@ public final class SessionLockWire: SessionLockWireDriver {
                 out.append(.active(.finished))
             case .emitUnlocked:
                 out.append(.active(.unlocked))
+            case .emitConnectionLost:
+                out.append(.active(.connectionLost))
             case .emitUnsupported:
                 out.append(.active(.unsupported(SessionLockReason.noManager)))
             case .rejectDuplicate:
@@ -522,8 +537,8 @@ public final class SessionLockWire: SessionLockWireDriver {
             unlockSync = nil
         }
         var out: [SessionLockWireOutcome] = []
-        for effect in shared.connectionFailed() where effect == .emitFinished {
-            out.append(.active(.finished))
+        for effect in shared.connectionFailed() where effect == .emitConnectionLost {
+            out.append(.active(.connectionLost))
         }
         return out
     }
@@ -619,4 +634,10 @@ public struct SessionLockSurfaceRole: Sendable {
         shared.detachSurface(surfaceId)
         return refused.load() && !configured ? .localOnly : .wireDestroy
     }
+}
+
+/// For transports borrowing their display from a window system. Implementations
+/// must not dereference a proxy after the owner has closed the connection.
+protocol BorrowedSessionLockTransport: SessionLockTransport {
+    func forgetClosedDisplay()
 }

@@ -2,8 +2,8 @@ import Foundation
 
 // Upstream 2e23d0fa (#995), host side: `window/sight.rs::Host::set_cover` and the host paths that
 // run `covered_step` for a shown window that can't draw (`window/any_host.rs`, `window/draw.rs`).
-// `covered_step` now runs `Runtime::covered_wake`: a covered window an assistive client reads
-// builds what changed at once, so its tree and asked focus don't wait for it to draw.
+// `covered_step` runs `Runtime::covered_wake`, which still services accessibility
+// activation and focus when the window has no drawable.
 //
 // The AppKit hosts (`RuneMetalHostView` in `MacOSApp.swift`, `RuneHostedMetalView` in
 // `WindowHostingMacOS.swift`) feed this driver the occlusion and miniaturize notifications and
@@ -24,11 +24,16 @@ public protocol CoveredWindowRuntime: AnyObject {
     var isStale: Bool { get }
     /// `Runtime.a11y.is_some()`: an assistive client reads the window's tree.
     var assistiveTechnology: Bool { get set }
+    func setAccessibilityActive(_ active: Bool)
     /// Commits so far; a covered step that commits has a new tree for the reader.
     var commitCount: UInt64 { get }
     /// `Runtime::covered_wake`.
     @discardableResult
     func coveredWake(at now: Double?) -> Bool
+}
+
+extension CoveredWindowRuntime {
+    public func setAccessibilityActive(_ active: Bool) { assistiveTechnology = active }
 }
 
 extension Runtime: CoveredWindowRuntime {}
@@ -78,6 +83,14 @@ public struct CoveredWindowDriver: Equatable, Sendable {
     /// The system's occlusion report (`WindowEvent::Occluded`, minimising included): `Cover::System`.
     public mutating func setOccluded(_ occluded: Bool, runtime: any CoveredWindowRuntime, at now: Double? = nil) -> Outcome {
         setCover(.system, on: occluded, runtime: runtime, at: now)
+    }
+
+    /// Keep a confirmed suspension through a denied reveal, including an
+    /// open that only requested focus. Only the compositor can end it.
+    mutating func keepSystemCover(runtime: any CoveredWindowRuntime, at now: Double) {
+        guard life.isCoveredBy(.system), life.showPreservingSystemCover() else { return }
+        runtime.setLiveVisible(false, at: now)
+        runtime.cancelTimerFrame()
     }
 
     /// Clears a speculative `.surface` cover and its retry backoff on a non-zero non-minimized

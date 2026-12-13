@@ -10,7 +10,7 @@ struct FxPackingOracleTests {
         let cases: [String: Data]
     }
 
-    private func effects() -> [(String, Fx)] {
+    static func effects() -> [(String, Fx)] {
         var effects: [(String, Fx)] = []
         for style in fillStyles() {
             for preset in style.presets { effects.append((style.id + "-" + preset.id, .fill(preset.fill()))) }
@@ -53,21 +53,26 @@ struct FxPackingOracleTests {
         return effects
     }
 
+    static func layer(named name: String, effect: Fx) -> FxLayer {
+        let shape: FxShape = name == "fire-embers"
+            ? .rounded(x: 4, y: 50, w: 52, h: 8, radius: 2)
+            : .rounded(x: 4, y: 6, w: 52, h: 48, radius: 8)
+        var layer = effect.on(shape).at(0.625).seed(17)
+        if name.hasPrefix("motion-") || name == "glow-mask" || name == "extras-shimmer-mask" {
+            layer = layer.source(slot: 0, rect: FxRect(x: 4, y: 6, w: 52, h: 48))
+        }
+        return layer
+    }
+
     @Test func allFamiliesAndFillPresetsPackLikeUpstream() throws {
         let url = try #require(Bundle.module.url(forResource: "upstream-fx-packed", withExtension: "json"))
         let oracle = try JSONDecoder().decode(Oracle.self, from: Data(contentsOf: url))
-        let cases = effects()
-        #expect(oracle.upstream == "596e51e77b307843c018a15f138140d7d60b0740")
+        let cases = Self.effects()
+        #expect(oracle.upstream == "eb55b61a13473307437afbb0f68c5047da52c6ab")
         #expect(Set(oracle.cases.keys) == Set(cases.map { $0.0 }))
         for (name, effect) in cases {
             let expected = try #require(oracle.cases[name])
-            let shape: FxShape = name == "fire-embers"
-                ? .rounded(x: 4, y: 50, w: 52, h: 8, radius: 2)
-                : .rounded(x: 4, y: 6, w: 52, h: 48, radius: 8)
-            var layer = effect.on(shape).at(0.625).seed(17)
-            if name.hasPrefix("motion-") || name == "glow-mask" || name == "extras-shimmer-mask" {
-                layer = layer.source(slot: 0, rect: FxRect(x: 4, y: 6, w: 52, h: 48))
-            }
+            let layer = Self.layer(named: name, effect: effect)
             let (kind, raw, bounds) = try #require(layer.pack())
             var instance = raw
             var table: [SIMD4<Float>] = []

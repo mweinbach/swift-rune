@@ -106,15 +106,15 @@ public enum KnobTree {
     public static func matches(group: KnobGroup, index: Int, words: [String]) -> Bool {
         guard index >= 0 && index < group.knobs.count else { return false }
         let d = group.knobs[index]
-        let hay = "\(group.under) \(group.name) \(d.title) \(d.name) \(d.describe)".lowercased()
-        return words.allSatisfy { hay.contains($0) }
+        return words.allSatisfy { term in
+            let lower = term.lowercased()[...]
+            return matches(group, lower) || matches(d, lower)
+        }
     }
 
     /// Builds a `KnobTreePlan` for `groups` given `knobs.query`, `layout`, and `seen` group indices.
     public static func plan(knobs: Knobs, groups: [KnobGroup], seen: Set<Int> = []) -> KnobTreePlan {
-        let words = knobs.query
-            .split(whereSeparator: \.isWhitespace)
-            .map { $0.lowercased() }
+        let words = queryWords(knobs.query)
 
         func makeSub(_ g: Int, full: Bool, lead: Bool) -> KnobTreeSub {
             let isSeen = seen.contains(g)
@@ -134,12 +134,13 @@ public enum KnobTree {
         if !words.isEmpty {
             var subs: [KnobTreeSub] = []
             for g in 0..<groups.count {
-                let matchingKnobs = (0..<groups[g].knobs.count).filter { matches(group: groups[g], index: $0, words: words) }
+                let group = groups[g]
+                let matchingKnobs = group.knobs.indices.filter { index in
+                    words.allSatisfy { matches(group, $0) || matches(group.knobs[index], $0) }
+                }
                 if !matchingKnobs.isEmpty {
-                    var sub = makeSub(g, full: true, lead: true)
-                    sub.open = true
-                    sub.knobs = matchingKnobs
-                    subs.append(sub)
+                    subs.append(KnobTreeSub(groupIndex: g, open: true, seen: seen.contains(g),
+                                            knobs: matchingKnobs, full: true))
                 }
             }
             plan.sections.append(KnobTreeSection(head: .bare, open: true, seen: false, subs: subs))
@@ -198,7 +199,7 @@ public enum KnobTree {
 
         case .tabs:
             let allTabs = pages(in: groups).map { p in
-                (p, groupsOf(page: p).contains { seen.contains($0) })
+                (p, groups.indices.contains { groups[$0].page == p && seen.contains($0) })
             }
             plan.tabs = allTabs
             let picked = knobs.tab.flatMap { t in allTabs.first(where: { $0.0 == t }) }
@@ -220,6 +221,14 @@ public enum KnobTree {
     /// Returns the flattened list of navigable rows in `plan`.
     public static func rows(in plan: KnobTreePlan) -> [KnobTreeNode] {
         var out: [KnobTreeNode] = []
+        var count = 0
+        for section in plan.sections {
+            if case .page = section.head { count += 1 }
+            guard section.open else { continue }
+            count += section.subs.count
+            for sub in section.subs where sub.open { count += sub.knobs.count }
+        }
+        out.reserveCapacity(count)
         for sec in plan.sections {
             if case .page(let p) = sec.head {
                 out.append(.page(p))
@@ -236,7 +245,7 @@ public enum KnobTree {
         return out
     }
 
-    /// Handles keyboard navigation inside the side panel tree (`↑/↓`, `←/→`, `/`, `Esc`, `Enter`, `Backspace`, `[`, `]`, `1-9`).
+    /// Handles keyboard navigation inside the side panel tree (`Tab`, `↑/↓`, `←/→`, `/`, `Esc`, `Enter`, `Backspace`, `[`, `]`, `1-9`).
     @discardableResult
     public static func handleKey(
         _ knobs: inout Knobs,
@@ -245,6 +254,10 @@ public enum KnobTree {
         event: KeyEvent
     ) -> Bool {
         let currentPlan = plan(knobs: knobs, groups: groups, seen: seen)
+        if knobs.menuOpen {
+            knobs.pruneMenu(groups, allowGroups: false, plan: currentPlan)
+            if knobs.menuOpen { return knobs.menuKey(groups, event: event).handled }
+        }
         if knobs.filtering {
             return filterKey(&knobs, groups: groups, plan: currentPlan, event: event)
         }
@@ -290,20 +303,19 @@ public enum KnobTree {
         }
 
         let here = knobs.treeAt.flatMap { rowList.firstIndex(of: $0) }
+        if !event.mods.shift, event.key == .enter || event.key == .text(" "),
+           let here, case .knob(let gi, let ki) = rowList[here] {
+            let knob = groups[gi].knobs[ki]
+            guard !knob.labels.isEmpty else { return false }
+            knobs.cursor = ki
+            knobs.kbd = true
+            knobs.toggleChoice(group: groups[gi].name, knob: knob)
+            return true
+        }
 
         switch event.key {
-        case .arrowUp, .arrowDown:
-            guard !rowList.isEmpty else { return false }
-            let down = event.key == .arrowDown
-            let nextIdx: Int = switch here {
-            case .some(let i) where down: min(i + 1, rowList.count - 1)
-            case .some(let i): max(i - 1, 0)
-            case .none where down: 0
-            case .none: rowList.count - 1
-            }
-            knobs.setAt(rowList[nextIdx], groups: groups)
-            knobs.kbd = true
-            return true
+        case .arrowUp, .arrowDown, .tab:
+            return moveRow(&knobs, groups: groups, rows: rowList, event: event)
 
         case .arrowLeft, .arrowRight:
             let right = event.key == .arrowRight
@@ -381,6 +393,37 @@ public enum KnobTree {
         }
     }
 
+    /// Arrow keys stop at the ends. Tab cycles just the headers, even
+    /// while editing, and stays inside the panel when a search is empty.
+    private static func moveRow(
+        _ knobs: inout Knobs, groups: [KnobGroup], rows: [KnobTreeNode], event: KeyEvent
+    ) -> Bool {
+        let here = knobs.treeAt.flatMap { rows.firstIndex(of: $0) }
+        if event.key == .tab {
+            let heads = rows.indices.filter {
+                if case .knob = rows[$0] { return false }
+                return true
+            }
+            let at = here ?? 0
+            let next = event.mods.shift
+                ? (heads.last(where: { $0 < at }) ?? heads.last)
+                : (heads.first(where: { $0 > at }) ?? heads.first)
+            if let next { knobs.setAt(rows[next], groups: groups) }
+        } else {
+            guard !rows.isEmpty else { return false }
+            let down = event.key == .arrowDown
+            let next: Int = switch here {
+            case .some(let i) where down: min(i + 1, rows.count - 1)
+            case .some(let i): max(i - 1, 0)
+            case .none where down: 0
+            case .none: rows.count - 1
+            }
+            knobs.setAt(rows[next], groups: groups)
+        }
+        knobs.kbd = true
+        return true
+    }
+
     /// Keys kept by the panel while the filter field is actively editing (`tree.rs::filter_key`).
     @discardableResult
     public static func filterKey(
@@ -405,34 +448,8 @@ public enum KnobTree {
             knobs.stopFilter()
             knobs.kbd = true
             return true
-        case .arrowUp, .arrowDown:
-            guard !rowList.isEmpty else { return false }
-            let down = event.key == .arrowDown
-            let here = knobs.treeAt.flatMap { rowList.firstIndex(of: $0) }
-            let nextIdx: Int = switch here {
-            case .some(let i) where down: min(i + 1, rowList.count - 1)
-            case .some(let i): max(i - 1, 0)
-            case .none where down: 0
-            case .none: rowList.count - 1
-            }
-            knobs.setAt(rowList[nextIdx], groups: groups)
-            knobs.kbd = true
-            return true
-        case .tab:
-            let heads = rowList.indices.filter {
-                if case .knob = rowList[$0] { return false }
-                return true
-            }
-            guard !heads.isEmpty else { return false }
-            let at = knobs.treeAt.flatMap { rowList.firstIndex(of: $0) } ?? 0
-            let next = event.mods.shift
-                ? (heads.last(where: { $0 < at }) ?? heads.last)
-                : (heads.first(where: { $0 > at }) ?? heads.first)
-            if let next {
-                knobs.setAt(rowList[next], groups: groups)
-            }
-            knobs.kbd = true
-            return true
+        case .arrowUp, .arrowDown, .tab:
+            return moveRow(&knobs, groups: groups, rows: rowList, event: event)
         default:
             return false
         }

@@ -3,7 +3,7 @@ import Foundation
 import simd
 #endif
 
-/// Splits large blurred shadows and hollow border rings into four perimeter bands
+/// Splits large crisp or blurred shadows and hollow border rings into perimeter bands
 /// around their hidden interior (`crates/rune/src/runtime/paint/bands.rs`).
 internal enum PaintBands {
     /// Minimum hole width and height (device pixels) before splitting into 4 bands pays.
@@ -19,19 +19,27 @@ internal enum PaintBands {
         casterRel: SIMD4<Float>,
         radii: SIMD4<Float>
     ) {
+        // Fractional clipping can uncover a shadow even behind an opaque fill.
+        // A rounded or faded mask can lower coverage anywhere inside its bounds.
+        guard inst.fade == .zero, finite(inst.clip), finite(inst.rect), finite(casterRel) else {
+            instances.append(inst)
+            marks.append(0)
+            return
+        }
         let e = max(
             max(cornerExtent(radii.x), cornerExtent(radii.y)),
             max(cornerExtent(radii.z), cornerExtent(radii.w))
         ) + 1.0
         let x = casterRel.x
         let y = casterRel.y
-        push(
-            into: &instances,
-            marks: &marks,
-            inst: inst,
-            hole: SIMD4<Float>(x + e, y + e, x + casterRel.z - e, y + casterRel.w - e),
-            grow: inst.params.z * 3.0 + 1.0
+        let hole = SIMD4<Float>(
+            max(x + e, ceilf(inst.clip.x) - inst.rect.x),
+            max(y + e, ceilf(inst.clip.y) - inst.rect.y),
+            min(x + casterRel.z - e, floorf(inst.clip.z) - inst.rect.x),
+            min(y + casterRel.w - e, floorf(inst.clip.w) - inst.rect.y)
         )
+        let grow = inst.params.y == KIND_SHADOW ? inst.params.z * 3 + 1 : 1 + inst.params.z * 2
+        push(into: &instances, marks: &marks, inst: inst, hole: hole, grow: grow)
     }
 
     /// Pushes the outer shadow `inst` of an opaque box at `caster` (device px `[x, y, w, h]`)
@@ -71,7 +79,11 @@ internal enum PaintBands {
         )
     }
 
-    /// Emits `inst` whole, or as 4 non-overlapping perimeter bands around `hole` `[x0, y0, x1, y1]`
+    private static func finite(_ v: SIMD4<Float>) -> Bool {
+        v.x.isFinite && v.y.isFinite && v.z.isFinite && v.w.isFinite
+    }
+
+    /// Emits `inst` whole, or as up to four disjoint bands around `hole` `[x0, y0, x1, y1]`
     /// relative to `inst.rect` when `hole` is large enough (`paint/bands.rs:28`).
     static func push(
         into instances: inout [RenderInstance],
@@ -80,37 +92,39 @@ internal enum PaintBands {
         hole: SIMD4<Float>,
         grow: Float
     ) {
-        let hx0 = hole.x
-        let hy0 = hole.y
-        let hx1 = hole.z
-        let hy1 = hole.w
         let qx0 = -grow
         let qy0 = -grow
         let qx1 = inst.rect.z + grow
         let qy1 = inst.rect.w + grow
-        if (hx1 - hx0) < minHole
-            || (hy1 - hy0) < minHole
-            || hx0 < 1.0
-            || hy0 <= qy0
-            || hx1 >= qx1
-            || hy1 >= qy1
-            || inst.uv != .zero
-        {
+        guard inst.uv == .zero, grow.isFinite, grow >= 0, finite(inst.rect), finite(hole),
+              qx1.isFinite, qy1.isFinite, qx1 > 0, qx1 > qx0, qy1 > qy0 else {
             instances.append(inst)
             marks.append(0)
             return
         }
-        let bands: [(Float, Float, Float, Float)] = [
-            (qx0, qy0, qx1, hy0),
-            (qx0, hy0, hx0, hy1),
-            (hx1, hy0, qx1, hy1),
-            (qx0, hy1, qx1, qy1),
-        ]
-        for (bx0, by0, bx1, by1) in bands {
+        var hx0 = max(hole.x, qx0)
+        let hy0 = max(hole.y, qy0)
+        let hx1 = min(hole.z, qx1)
+        let hy1 = min(hole.w, qy1)
+        // A negative uv.z marks a band. If the left band's right edge is near
+        // zero, shrink the skipped region so the negated edge stays negative.
+        if hx0 > qx0 && hx0 < 1 { hx0 = 1 }
+        guard hx1 - hx0 >= minHole, hy1 - hy0 >= minHole else {
+            instances.append(inst)
+            marks.append(0)
+            return
+        }
+
+        func emit(_ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float) {
+            guard x1 > x0, y1 > y0 else { return }
             var band = inst
-            band.uv = SIMD4<Float>(bx0, by0, -bx1, by1)
+            band.uv = SIMD4(x0, y0, -x1, y1)
             instances.append(band)
             marks.append(0)
         }
+        emit(qx0, qy0, qx1, hy0)
+        emit(qx0, hy0, hx0, hy1)
+        emit(hx1, hy0, qx1, hy1)
+        emit(qx0, hy1, qx1, qy1)
     }
 }

@@ -90,6 +90,7 @@ public final class WaylandKeepAwakeHold: KeepAwakeHold {
 
 // MARK: - X11 D-Bus `org.freedesktop.ScreenSaver` (`idle_inhibit/x11.rs`)
 
+#if canImport(Dispatch)
 /// Shared X11 screen-saver inhibitor: one refcounted hold per process, applied over D-Bus on a
 /// background worker so D-Bus I/O never blocks the UI thread (`x11::SharedWorker`).
 ///
@@ -208,6 +209,8 @@ public final class X11ScreenSaverInhibitor: @unchecked Sendable {
         }
     }
 }
+
+#endif
 
 #if os(Linux) || os(macOS)
 /// Minimal `libdbus-1` client loaded with `dlopen` (no link-time dependency), holding one private
@@ -400,5 +403,109 @@ public struct LinuxKeepAwakeBackend: KeepAwakeBackend {
             return Self.x11.acquire(app: request.appId, reason: request.reason)
         }
     }
+}
+#endif
+
+#if os(Linux) && canImport(CRuneLinux) && canImport(Dispatch)
+import CRuneLinux
+
+/// Independent queues let a delayed session bus reply coexist with a live
+/// logind system assertion. Only the matching queue ever sees the native handle.
+final class LinuxSleepInhibitor: @unchecked Sendable {
+    struct Transport: Sendable {
+        let acquire: @Sendable (KeepAwakeScope, String, String) -> OpaquePointer?
+        let release: @Sendable (OpaquePointer) -> Void
+
+        static let native = Self(acquire: { scope, app, reason in
+            guard !app.utf8.contains(0), !reason.utf8.contains(0) else { return nil }
+            return rune_linux_sleep_hold_acquire(scope == .display, app, reason)
+        }, release: { rune_linux_sleep_hold_release($0) })
+    }
+
+    private static let system = LinuxSleepInhibitor(.system)
+    private static let display = LinuxSleepInhibitor(.display)
+
+    static func shared(_ scope: KeepAwakeScope) -> LinuxSleepInhibitor {
+        scope == .display ? display : system
+    }
+
+    private enum Command {
+        case acquire(app: String, reason: String)
+        case release
+    }
+
+    private let scope: KeepAwakeScope
+    private let transport: Transport
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var state = KeepAwake.RefCountState.idle
+    private var pending: Command?
+    private var draining = false
+
+    // Only touched on the serial D-Bus queue.
+    private var active: OpaquePointer?
+    private var loggedFailure = false
+
+    init(_ scope: KeepAwakeScope, transport: Transport = .native) {
+        self.scope = scope
+        self.transport = transport
+        self.queue = DispatchQueue(label: "rune.keep-awake.\(scope)")
+    }
+
+    var count: Int { lock.withLock { state.count } }
+
+    func acquire(app: String, reason: String) -> KeepAwakeGuard {
+        lock.withLock {
+            if KeepAwake.stepRefCount(state: &state, event: .acquire).contains(.engage) {
+                let app = app.trimmingCharacters(in: .whitespacesAndNewlines)
+                let reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = scope == .system ? "Keeping system awake" : KeepAwake.defaultReason
+                postLocked(.acquire(app: app.isEmpty ? "rune" : app, reason: reason.isEmpty ? fallback : reason))
+            }
+        }
+        return KeepAwakeGuard(scope) { [self] in
+            lock.withLock {
+                if KeepAwake.stepRefCount(state: &state, event: .release).contains(.disengage) {
+                    postLocked(.release)
+                }
+            }
+        }
+    }
+
+    // Posting under the same lock as the first / last reference prevents a
+    // concurrent acquisition and release from reversing their order.
+    private func postLocked(_ command: Command) {
+        pending = command
+        if draining { return }
+        draining = true
+        queue.async { [self] in drain() }
+    }
+
+    private func drain() {
+        while true {
+            let command = lock.withLock {
+                defer { pending = nil }
+                if pending == nil { draining = false }
+                return pending
+            }
+            guard let command else { return }
+            switch command {
+            case .acquire(let app, let reason):
+                guard active == nil else { continue }
+                active = transport.acquire(scope, app, reason)
+                if active == nil, !loggedFailure {
+                    loggedFailure = true
+                    let primary = scope == .system ? "org.freedesktop.login1" : "org.freedesktop.ScreenSaver"
+                    RuneStandardIO.error("rune: keep_awake (\(scope)) unavailable: " +
+                                         "\(primary) and org.freedesktop.portal.Inhibit D-Bus services unavailable\n")
+                }
+            case .release:
+                if let active { transport.release(active) }
+                active = nil
+            }
+        }
+    }
+
+    func waitUntilIdle() { queue.sync {} }
 }
 #endif

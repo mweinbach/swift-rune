@@ -1,6 +1,16 @@
 import Foundation
 import RuneMotion
 
+// Builder attachments and Tx links are best effort. A typo should leave
+// the app usable and surface the lookup failure to the developer.
+private func playgroundWarning(_ message: String) {
+    #if os(WASI)
+    print("rune: \(message)")
+    #else
+    try? FileHandle.standardError.write(contentsOf: Data("rune: \(message)\n".utf8))
+    #endif
+}
+
 // MARK: - Playground Chrome Controls & Widths (`playground.rs`, `widths.rs`)
 
 public final class PlaygroundControls {
@@ -54,6 +64,10 @@ internal enum PlaygroundTreeRow: Equatable {
     static func headerKey(first: Int, depth: Int) -> String {
         depth == 0 ? "playground-group-\(first)" : "playground-group-\(first)-\(depth)"
     }
+
+    static func countKey(first: Int, depth: Int) -> String {
+        depth == 0 ? "playground-count-\(first)" : "playground-count-\(first)-\(depth)"
+    }
 }
 
 // MARK: - Page & Scene Descriptors (`playground/live.rs`)
@@ -75,6 +89,54 @@ internal struct PlaygroundPageItem<State> {
     var stageLayout: PlaygroundStageLayout?
     var stageFrame: Vec2?
     var isOverlay: Bool
+}
+
+/// Immutable registration data shared by the sidebar, side panel and tooling.
+/// Build it once per attachment so filtering and drawing never inspect story state.
+private struct PlaygroundStoryMetadata {
+    let path: String
+    let group: String
+    let name: String
+    let groups: [String]
+    var layout: PlaygroundStageLayout = .center
+    var frame: Vec2?
+    var hasTriggers = false
+    var triggers: [(key: Character, label: String)] = []
+    var variants: [String] = []
+    var sideKeys = false
+    var isLivePage = false
+
+    init(path: String, defaultGroup: String) {
+        self.path = path
+        let group: String
+        if let slash = path.lastIndex(of: "/") {
+            group = slash == path.startIndex ? defaultGroup : String(path[..<slash])
+            name = String(path[path.index(after: slash)...])
+        } else {
+            group = defaultGroup
+            name = path
+        }
+        self.group = group
+        var prefixes: [String] = []
+        for slash in group.indices where group[slash] == "/" {
+            prefixes.append(String(group[..<slash]))
+        }
+        prefixes.append(group)
+        groups = prefixes
+    }
+
+    mutating func orderTriggers() {
+        guard !isLivePage else { return }
+        hasTriggers = hasTriggers || !triggers.isEmpty
+        if let replay = triggers.firstIndex(where: { playgroundLetter($0.key) == "r" }) {
+            if replay != 0 {
+                let command = triggers.remove(at: replay)
+                triggers.insert(command, at: 0)
+            }
+        } else {
+            triggers.insert(("r", "Replay"), at: 0)
+        }
+    }
 }
 
 internal struct PlaygroundSceneStage<State> {
@@ -170,17 +232,20 @@ public final class PlaygroundLive<State> {
     /// Choreographed `Play.press` keys emitted during a resting timer wake, waiting to route on the next frame.
     internal var pendingRestingKeys: [KeyEvent] = []
     internal var pressing: Bool = false
+    internal var parkingFocus: Bool = false
     public internal(set) var played: Int = 0
     internal var now: Double = 0.0
     public internal(set) var generation: UInt64 = 1
     internal var appRootIndex: Int = 0
     internal var appTimeScale: Float = 1.0
+    internal var time = PlaygroundStageTime()
 
     // Interactive resize drag state
     internal var dragStartSidebarW: Float = PlaygroundConst.sidebar
     internal var dragStartSideW: Float = PlaygroundConst.side
     internal var dragActiveSidebar: Bool = false
     internal var dragActiveSide: Bool = false
+    private var metadata: [PlaygroundStoryMetadata] = []
 
     internal init(
         makeState: @escaping () -> State,
@@ -192,6 +257,13 @@ public final class PlaygroundLive<State> {
         self.makeState = makeState
         self.scenes = scenes
         self.pages = pages
+        metadata.reserveCapacity(scenes.count + pages.count)
+        for scene in scenes {
+            metadata.append(PlaygroundStoryMetadata(path: scene.name, defaultGroup: "Scenes"))
+        }
+        for page in pages {
+            metadata.append(PlaygroundStoryMetadata(path: page.path, defaultGroup: "Pages"))
+        }
 
         let controls = PlaygroundControls()
         self.controls = controls
@@ -231,7 +303,8 @@ public final class PlaygroundLive<State> {
                 ("Desktop", Vec2(1280, 800))
             ]
         }
-        let total = self.scenes.count + self.pages.count
+        indexStories()
+        let total = metadata.count
         self.variantIndices = Array(repeating: 0, count: total)
         self.ownedBoxes = Array(repeating: nil, count: self.pages.count)
         self.ownedStaged = Array(repeating: nil, count: self.pages.count)
@@ -248,23 +321,62 @@ public final class PlaygroundLive<State> {
         self.selected = self.order.first ?? 0
     }
 
+    private func indexStories() {
+        for trigger in triggersByStory {
+            metadata[trigger.storyIndex].triggers.append((trigger.key, trigger.label))
+        }
+        for variant in variantsByStory {
+            metadata[variant.storyIndex].variants.append(variant.name)
+        }
+        for item in sidesByStory {
+            if case .keys = item.side { metadata[item.storyIndex].sideKeys = true }
+        }
+        for (i, page) in pages.enumerated() {
+            let index = scenes.count + i
+            metadata[index].layout = page.stageLayout ?? .center
+            metadata[index].frame = page.stageFrame
+            switch page.kind {
+            case .own(let story):
+                metadata[index].triggers = story.triggerDescriptors
+                metadata[index].variants = story.variantNames
+                metadata[index].sideKeys = story.hasSideKeys
+            case .legacy(let story):
+                metadata[index].hasTriggers = !story.triggers.isEmpty
+            case .live:
+                metadata[index].isLivePage = true
+                metadata[index].triggers = []
+                metadata[index].variants = []
+                metadata[index].sideKeys = false
+            }
+        }
+        // A later stage override wins, including a legacy explicit frame reset.
+        for stage in stagesByStory {
+            metadata[stage.storyIndex].layout = stage.layout
+            metadata[stage.storyIndex].frame = stage.frame
+        }
+        for i in metadata.indices { metadata[i].orderTriggers() }
+    }
+
     private func resolveAttachments(host: PlaygroundHost<State>) {
         let total = scenes.count + pages.count
         func findStoryIndex(_ query: String) -> Int? {
-            if let exact = (0..<total).first(where: { path(of: $0) == query }) { return exact }
-            if let ci = (0..<total).first(where: { path(of: $0).caseInsensitiveCompare(query) == .orderedSame }) { return ci }
-            let targetSlug = PlaygroundSlug.slug(for: query)
-            if !targetSlug.isEmpty {
-                if let slugged = (0..<total).first(where: { PlaygroundSlug.slug(for: path(of: $0)) == targetSlug }) {
-                    return slugged
-                }
+            let index = playgroundMatch(query, among: 0..<total, path: path(of:), title: name(of:))
+            if index == nil {
+                playgroundWarning("the playground has a trigger, variant, side column or stage for \(query.debugDescription), which isn't a registered scene or story")
             }
-            return (0..<total).first(where: { name(of: $0).caseInsensitiveCompare(query) == .orderedSame })
+            return index
+        }
+
+        func pendingScene(_ query: String) -> Int? {
+            guard let index = findStoryIndex(query) else { return nil }
+            // Legacy pages have already consumed the builder's pending attachments.
+            if index >= scenes.count, case .legacy = pages[index - scenes.count].kind { return nil }
+            return index
         }
 
         for att in host.liveSpec.sceneTriggers {
             guard let idx = findStoryIndex(att.story) else { continue }
-            triggersByStory.append((idx, Character(att.key.lowercased()), att.label, att.action))
+            triggersByStory.append((idx, playgroundLetter(att.key), att.label, att.action))
         }
         for att in host.liveSpec.sceneSides {
             guard let idx = findStoryIndex(att.story) else { continue }
@@ -279,23 +391,23 @@ public final class PlaygroundLive<State> {
             variantsByStory.append((idx, att.name, att.apply))
         }
         for att in host.pendingTriggersSnapshot {
-            guard let idx = findStoryIndex(att.story) else { continue }
+            guard let idx = pendingScene(att.story) else { continue }
             let action = att.trigger.action
-            triggersByStory.append((idx, Character((att.trigger.key ?? "r").lowercased()), att.trigger.label, { st, play in
+            triggersByStory.append((idx, playgroundLetter((att.trigger.key ?? "r")), att.trigger.label, { st, play in
                 action(&st, &play.tx)
             }))
         }
         for att in host.pendingVariantsSnapshot {
-            guard let idx = findStoryIndex(att.story) else { continue }
+            guard let idx = pendingScene(att.story) else { continue }
             let apply = att.variant.apply
             variantsByStory.append((idx, att.variant.name, { st, _ in apply(&st) }))
         }
         for att in host.pendingSidesSnapshot {
-            guard let idx = findStoryIndex(att.story) else { continue }
+            guard let idx = pendingScene(att.story) else { continue }
             sidesByStory.append((idx, .stage(att.view)))
         }
         for att in host.pendingStagesSnapshot {
-            guard let idx = findStoryIndex(att.story) else { continue }
+            guard let idx = pendingScene(att.story) else { continue }
             let layout: PlaygroundStageLayout = att.config.centered ? .center : .fill
             stagesByStory.append((idx, layout, att.config.size))
         }
@@ -307,7 +419,7 @@ public final class PlaygroundLive<State> {
                 for trig in legacy.triggers {
                     if let k = trig.key {
                         let action = trig.action
-                        triggersByStory.append((storyIdx, Character(k.lowercased()), trig.label, { state, play in
+                        triggersByStory.append((storyIdx, playgroundLetter(k), trig.label, { state, play in
                             action(&state, &play.tx)
                         }))
                     }
@@ -329,7 +441,7 @@ public final class PlaygroundLive<State> {
 
     // MARK: - Story Metadata & Tree Order (`live.rs`, `tree.rs`)
 
-    public var count: Int { scenes.count + pages.count }
+    public var count: Int { metadata.count }
     public var isOpen: Bool { showing.isOpen }
     public var region: PlaygroundRegion { keyboard.region }
     public var hasPending: Bool { !pending.isEmpty }
@@ -339,52 +451,22 @@ public final class PlaygroundLive<State> {
     }
 
     public var pendingReplaysOnly: Bool {
-        !pending.isEmpty && pending.allSatisfy {
-            if case .replay = $0 { return true }
-            return false
+        pending.allSatisfy { request in
+            switch request {
+            case .replay, .variant: true
+            default: !request.swapsStage
+            }
         }
     }
 
-    public func path(of index: Int) -> String {
-        if index < scenes.count {
-            return scenes[index].name
-        }
-        let pIdx = index - scenes.count
-        if pages.indices.contains(pIdx) {
-            return pages[pIdx].path
-        }
-        return ""
+    private func story(at index: Int) -> PlaygroundStoryMetadata? {
+        metadata.indices.contains(index) ? metadata[index] : nil
     }
 
-    private static func splitPath(_ path: String, defaultGroup: String) -> (group: String, name: String) {
-        if let slash = path.lastIndex(of: "/") {
-            let g = String(path[..<slash])
-            let n = String(path[path.index(after: slash)...])
-            return (g.isEmpty ? defaultGroup : g, n)
-        }
-        return (defaultGroup, path)
-    }
-
-    public func group(of index: Int) -> String {
-        let defaultGroup = index < scenes.count ? "Scenes" : "Pages"
-        return Self.splitPath(path(of: index), defaultGroup: defaultGroup).group
-    }
-
-    public func name(of index: Int) -> String {
-        Self.splitPath(path(of: index), defaultGroup: "").name
-    }
-
-    public func groupsOf(_ index: Int) -> [String] {
-        let g = group(of: index)
-        var out: [String] = []
-        var searchStart = g.startIndex
-        while let slash = g[searchStart...].firstIndex(of: "/") {
-            out.append(String(g[..<slash]))
-            searchStart = g.index(after: slash)
-        }
-        out.append(g)
-        return out
-    }
+    public func path(of index: Int) -> String { story(at: index)?.path ?? "" }
+    public func group(of index: Int) -> String { story(at: index)?.group ?? "" }
+    public func name(of index: Int) -> String { story(at: index)?.name ?? "" }
+    public func groupsOf(_ index: Int) -> [String] { story(at: index)?.groups ?? [] }
 
     internal static func parentGroup(of group: String) -> String? {
         guard let slash = group.lastIndex(of: "/") else { return nil }
@@ -404,13 +486,20 @@ public final class PlaygroundLive<State> {
             for i in items {
                 let gs = groupsOf(i)
                 let key: String? = depth < gs.count ? gs[depth] : nil
-                if let runIdx = runs.firstIndex(where: { $0.group == key }) {
+                // Gather matching subgroups only. A story at this level keeps its
+                // position relative to subgroups declared before or after it.
+                if let key, let runIdx = runs.firstIndex(where: { $0.group == key }) {
                     runs[runIdx].inside.append(i)
                 } else {
                     runs.append((key, [i]))
                 }
             }
             if depth == 0 && !groupOrder.isEmpty {
+                #if DEBUG
+                for name in groupOrder where !runs.contains(where: { $0.group == name }) {
+                    playgroundWarning("Playground.groupOrder names \(name.debugDescription), which isn't a group in the list")
+                }
+                #endif
                 runs.sort { a, b in
                     let pa = a.group.flatMap { groupOrder.firstIndex(of: $0) } ?? Int.max
                     let pb = b.group.flatMap { groupOrder.firstIndex(of: $0) } ?? Int.max
@@ -443,19 +532,64 @@ public final class PlaygroundLive<State> {
         return true
     }
 
+    private struct QueryMatcher {
+        let words: [Substring]
+        let ascii: Bool
+        var isEmpty: Bool { words.isEmpty }
+
+        init(_ query: String) {
+            words = query.lowercased().split(whereSeparator: \.isWhitespace)
+            ascii = query.utf8.allSatisfy { $0 < 128 }
+        }
+
+        func matches(_ path: String) -> Bool {
+            if words.isEmpty { return true }
+            // For ASCII paths, compare the folded query directly against the
+            // original bytes. Unicode case mapping still needs the full string.
+            if ascii {
+                var candidate = path
+                let matched = candidate.withUTF8 { bytes -> Bool? in
+                    var i = 0
+                    while i < bytes.count {
+                        if bytes[i] >= 128 { return nil }
+                        i += 1
+                    }
+                    return words.allSatisfy { word in
+                        var word = word
+                        return word.withUTF8 { Self.containsASCII(bytes, $0) }
+                    }
+                }
+                if let matched { return matched }
+            }
+            let lower = path.lowercased()
+            return words.allSatisfy { lower.contains($0) }
+        }
+
+        private static func containsASCII(_ text: UnsafeBufferPointer<UInt8>, _ word: UnsafeBufferPointer<UInt8>) -> Bool {
+            let last = text.count - word.count
+            var start = 0
+            while start <= last {
+                var i = 0
+                while i < word.count {
+                    let c = text[start + i]
+                    if c != word[i] && !(c >= 65 && c <= 90 && c + 32 == word[i]) { break }
+                    i += 1
+                }
+                if i == word.count { return true }
+                start += 1
+            }
+            return false
+        }
+    }
+
     public func matches(_ index: Int) -> Bool {
-        let q = query
-        if q.isEmpty { return true }
-        let p = path(of: index).lowercased()
-        let words = q.lowercased().split { $0.isWhitespace }
-        return words.allSatisfy { p.contains($0) }
+        QueryMatcher(query).matches(path(of: index))
     }
 
     public func firstMatch() -> Int? {
-        if header == nil && selected < count && matches(selected) {
-            return nil
-        }
-        return order.first { matches($0) }
+        let matcher = QueryMatcher(query)
+        if header == nil && selected < count && matcher.matches(path(of: selected)) { return nil }
+        return order.first { matcher.matches(path(of: $0)) }
     }
 
     internal func firstShown() -> Int? {
@@ -475,38 +609,42 @@ public final class PlaygroundLive<State> {
     }
 
     public func countIn(_ group: String) -> Int {
-        order.filter { isIn($0, group: group) && matches($0) }.count
-    }
-
-    private func firstIn(_ group: String) -> Int {
-        order.first { isIn($0, group: group) } ?? 0
+        let matcher = QueryMatcher(query)
+        return order.reduce(into: 0) { count, index in
+            if isIn(index, group: group) && matcher.matches(path(of: index)) { count += 1 }
+        }
     }
 
     internal func rows() -> [PlaygroundTreeRow] {
-        var out: [PlaygroundTreeRow] = []
-        var openGroups: [String] = []
-        for i in order where matches(i) {
-            let groups = groupsOf(i)
-            var same = 0
-            while same < openGroups.count && same < groups.count && openGroups[same] == groups[same] {
-                same += 1
-            }
-            if same < openGroups.count {
-                openGroups.removeLast(openGroups.count - same)
-            }
-            for depth in same..<groups.count {
-                let anyParentFolded = (0..<depth).contains { isFolded(groups[$0]) }
-                if !anyParentFolded {
-                    out.append(.header(group: groups[depth], first: firstIn(groups[depth]), depth: depth))
+        rowsWithCounts().rows
+    }
+
+    /// Collect counts as the tree is traversed so a frame never re-filters the whole list
+    /// for each visible header. A header keeps its original key when filtering hides its first row.
+    internal func rowsWithCounts() -> (rows: [PlaygroundTreeRow], counts: [String: Int]) {
+        let matcher = QueryMatcher(query)
+        let hidden = matcher.isEmpty ? Set(folded) : []
+        var rows: [PlaygroundTreeRow] = []
+        var counts: [String: Int] = [:]
+        var first: [String: Int] = [:]
+        rows.reserveCapacity(order.count)
+        for index in order {
+            let groups = groupsOf(index)
+            for group in groups where first[group] == nil { first[group] = index }
+            guard matcher.matches(path(of: index)) else { continue }
+            var foldedParent = false
+            for (depth, group) in groups.enumerated() {
+                if !foldedParent && counts[group] == nil {
+                    rows.append(.header(group: group, first: first[group] ?? index, depth: depth))
                 }
-                openGroups.append(groups[depth])
+                counts[group, default: 0] += 1
+                foldedParent = foldedParent || hidden.contains(group)
             }
-            let anyFolded = groups.contains { isFolded($0) }
-            if !anyFolded {
-                out.append(.story(index: i, depth: groups.count))
+            if !foldedParent {
+                rows.append(.story(index: index, depth: groups.count))
             }
         }
-        return out
+        return (rows, counts)
     }
 
     private func hiddenBy(_ groups: [String]) -> String? {
@@ -593,6 +731,19 @@ public final class PlaygroundLive<State> {
         PlaygroundControls.clampPair(sidebar: controls.sidebarW, side: controls.sideW, viewportW: viewportW)
     }
 
+    /// Inverts the chrome layout, where narrow stages force both sidebars down to their minima.
+    public func windowSizeForStage(_ stage: Vec2) -> Vec2 {
+        loadWidthsIfNeeded()
+        let wide = stage.x >= PlaygroundConst.stageMin
+        let sidebar = wide
+            ? min(PlaygroundConst.sidebarMax, max(PlaygroundConst.sidebarMin, controls.sidebarW))
+            : PlaygroundConst.sidebarMin
+        let side = wide
+            ? min(PlaygroundConst.sideMax, max(PlaygroundConst.sideMin, controls.sideW))
+            : PlaygroundConst.sideMin
+        return Vec2(sidebar + side + 2 + stage.x, stage.y)
+    }
+
     // MARK: - Current Page / Scene / Variants / Triggers / Layout
 
     internal var currentPage: PlaygroundPageItem<State>? {
@@ -624,39 +775,11 @@ public final class PlaygroundLive<State> {
     }
 
     public func hasTriggers(_ index: Int) -> Bool {
-        if index < scenes.count {
-            return triggersByStory.contains { $0.storyIndex == index }
-        }
-        let pIdx = index - scenes.count
-        if pages.indices.contains(pIdx) {
-            switch pages[pIdx].kind {
-            case .own(let own):
-                return !own.triggerDescriptors.isEmpty
-            case .legacy(let legacy):
-                return !legacy.triggers.isEmpty || triggersByStory.contains { $0.storyIndex == index }
-            case .live:
-                return triggersByStory.contains { $0.storyIndex == index }
-            }
-        }
-        return false
+        story(at: index)?.hasTriggers ?? false
     }
 
     public func variants() -> [String] {
-        guard selected < count else { return [] }
-        if selected < scenes.count {
-            return variantsByStory.filter { $0.storyIndex == selected }.map(\.name)
-        }
-        if let page = currentPage {
-            switch page.kind {
-            case .own(let own):
-                return own.variantNames
-            case .legacy:
-                return variantsByStory.filter { $0.storyIndex == selected }.map(\.name)
-            case .live:
-                return []
-            }
-        }
-        return []
+        story(at: selected)?.variants ?? []
     }
 
     public func variantIndex() -> Int {
@@ -665,100 +788,84 @@ public final class PlaygroundLive<State> {
     }
 
     public func triggers() -> [(key: Character, label: String)] {
-        guard selected < count else { return [] }
-        if case .live = currentPage?.kind { return [] }
-        var keys: [(key: Character, label: String)]
-        if let (own, _, _) = currentOwn {
-            keys = own.triggerDescriptors
-        } else if selected < scenes.count {
-            keys = triggersByStory.filter { $0.storyIndex == selected }.map { ($0.key, $0.label) }
-        } else if case .own(let own) = currentPage?.kind {
-            keys = own.triggerDescriptors
-        } else {
-            keys = []
-        }
-        let replay: (key: Character, label: String)
-        if let idx = keys.firstIndex(where: { Character($0.key.lowercased()) == "r" }) {
-            replay = keys.remove(at: idx)
-        } else {
-            replay = (Character("r"), "Replay")
-        }
-        keys.insert(replay, at: 0)
-        return keys
+        story(at: selected)?.triggers ?? []
     }
 
     public func layoutOfSelected() -> PlaygroundStageLayout {
-        if let stage = stagesByStory.last(where: { $0.storyIndex == selected }) {
-            return stage.layout
-        }
-        if let page = currentPage, let layout = page.stageLayout {
-            return layout
-        }
-        return .center
+        story(at: selected)?.layout ?? .center
     }
 
     public func frameOfSelected() -> Vec2? {
-        if let stage = stagesByStory.last(where: { $0.storyIndex == selected }) {
-            return stage.frame
-        }
-        return currentPage?.stageFrame
+        story(at: selected)?.frame
     }
 
     public func variantKey(_ letter: Character) -> PlaygroundRequest? {
-        guard let scalar = letter.unicodeScalars.first,
-              scalar.value >= 49 && scalar.value <= 57 else { return nil }
-        let n = Int(scalar.value - 49)
+        guard let value = letter.asciiValue, (49...57).contains(value) else { return nil }
+        let n = Int(value - 49)
         return n < variants().count ? .variant(n) : nil
     }
 
     public func triggerRequest(for letter: Character) -> PlaygroundRequest? {
-        let lower = Character(letter.lowercased())
-        guard triggers().contains(where: { Character($0.key.lowercased()) == lower }) else { return nil }
+        let lower = playgroundLetter(letter)
+        guard triggers().contains(where: { playgroundLetter($0.key) == lower }) else { return nil }
         return lower == "r" ? .replay : .trigger(lower)
     }
 
     internal func findStory(_ query: String) -> Int? {
-        if let exact = order.first(where: { path(of: $0) == query || name(of: $0) == query }) {
-            return exact
-        }
-        if let ci = order.first(where: {
-            path(of: $0).caseInsensitiveCompare(query) == .orderedSame ||
-                name(of: $0).caseInsensitiveCompare(query) == .orderedSame
-        }) {
-            return ci
-        }
-        let targetSlug = PlaygroundSlug.slug(for: query)
-        if let bySlug = order.first(where: {
-            let s = PlaygroundSlug.slug(for: path(of: $0))
-            return s == query || (!targetSlug.isEmpty && s == targetSlug)
-        }) {
-            return bySlug
-        }
-        return nil
+        playgroundMatch(query, among: order, path: path(of:), title: name(of:))
     }
 
     public func pickVariant(_ nameOrIndex: String, for storyIdx: Int) throws -> Int {
-        let list: [String]
-        if storyIdx < scenes.count {
-            list = variantsByStory.filter { $0.storyIndex == storyIdx }.map(\.name)
-        } else if let pIdx = Optional(storyIdx - scenes.count), pages.indices.contains(pIdx) {
-            switch pages[pIdx].kind {
-            case .own(let own): list = own.variantNames
-            case .legacy: list = variantsByStory.filter { $0.storyIndex == storyIdx }.map(\.name)
-            case .live: list = []
-            }
-        } else {
-            list = []
-        }
+        let list = story(at: storyIdx)?.variants ?? []
+        return try playgroundVariantIndex(nameOrIndex, story: path(of: storyIdx), names: list)
+    }
 
-        if let oneBased = Int(nameOrIndex), oneBased >= 1, oneBased <= list.count {
-            return oneBased - 1
+    func checkStory(_ story: String, variant: String?) throws -> (Int, Int) {
+        guard let index = findStory(story) else {
+            throw PlaygroundLookupError.unknownStory(name: story, available: order.map { path(of: $0) })
         }
-        if let match = list.firstIndex(where: { $0.caseInsensitiveCompare(nameOrIndex) == .orderedSame }) {
-            return match
+        return (index, try variant.map { try pickVariant($0, for: index) } ?? 0)
+    }
+
+    /// A plan shot starts with fresh staged state. Keep the app and the user's chrome preferences alive.
+    func resetForPlanShot(_ story: String, variant: String?) throws {
+        let (index, variantIndex) = try checkStory(story, variant: variant)
+        if isOpen { stopCurrentStaged() }
+        showing = .closed
+        ownedBoxes = Array(repeating: nil, count: pages.count)
+        ownedStaged = Array(repeating: nil, count: pages.count)
+        header = nil
+        dark = nil
+        sizeIndex = 0
+        reduceMotion = false
+        time.reset()
+        pressedKeys.removeAll()
+        restingPolledAt = nil
+        pendingRestingKeys.removeAll()
+        pendingSceneSetup = nil
+        controls.filter = TextEdit()
+        variantIndices = Array(repeating: 0, count: count)
+        variantIndices[index] = variantIndex
+        pending = [.openAt(story, variant: variant)]
+    }
+
+    /// Discovery reads registration data without staging a story or moving selection.
+    func storyManifest() -> [[String: Any]] {
+        order.map { index in
+            let item = metadata[index]
+            let layout: String
+            switch item.layout {
+            case .fill: layout = "fill"
+            case .scroll: layout = "scroll"
+            case .center: layout = "center"
+            }
+            return [
+                "path": item.path, "group": item.group, "name": item.name,
+                "layout": layout, "frame": item.frame.map { [$0.x, $0.y] as Any } ?? NSNull(),
+                "hasTriggers": item.hasTriggers, "triggers": item.triggers.map { [String($0.key), $0.label] },
+                "variants": item.variants, "sideKeys": item.sideKeys, "isLivePage": item.isLivePage,
+            ]
         }
-        let storyName = path(of: storyIdx)
-        throw PlaygroundLookupError.unknownVariant(name: nameOrIndex, story: storyName, available: list)
     }
 
     // MARK: - Request Queue & Application (`live.rs`, `open.rs`)
@@ -778,8 +885,14 @@ public final class PlaygroundLive<State> {
 
     @discardableResult
     public func applyPending(at now: Double, appState: inout State) -> (applied: Bool, tx: Tx) {
-        self.now = now
         var tx = Tx()
+        tx.clock = now
+        return applyPending(at: now, appState: &appState, transaction: tx)
+    }
+
+    internal func applyPending(at now: Double, appState: inout State, transaction: Tx) -> (applied: Bool, tx: Tx) {
+        self.now = now
+        var tx = transaction
         guard !pending.isEmpty else { return (false, tx) }
 
         loadWidthsIfNeeded()
@@ -794,22 +907,32 @@ public final class PlaygroundLive<State> {
             switch req {
             case .open:
                 if !isOpen {
-                    openOrSelect(selected, variant: nil, rebuild: true, shouldReveal: startFolded, appState: &appState, tx: &tx)
+                    openOrSelect(selected, rebuild: true, shouldReveal: startFolded, appState: &appState, tx: &tx)
                     changed = true
                     wantsInstant = true
                 }
             case .openAt(let query, let variant):
                 if let idx = findStory(query) {
-                    if let vStr = variant, let vIdx = try? pickVariant(vStr, for: idx) {
-                        variantIndices[idx] = vIdx
+                    var picked: Int?
+                    if let variant {
+                        do {
+                            picked = try pickVariant(variant, for: idx)
+                        } catch {
+                            playgroundWarning("Tx.openPlaygroundAt: \(error.localizedDescription)")
+                        }
                     }
+                    if let picked { variantIndices[idx] = picked }
                     header = nil
-                    openOrSelect(idx, variant: variant, rebuild: true, appState: &appState, tx: &tx)
+                    // A standalone story keeps its own state across selections. Supplying
+                    // a valid variant explicitly remakes it, even for the current variant.
+                    openOrSelect(idx, rebuild: picked != nil, appState: &appState, tx: &tx)
                     changed = true
                     wantsInstant = true
                 } else {
+                    let error = PlaygroundLookupError.unknownStory(name: query, available: order.map { path(of: $0) })
+                    playgroundWarning("Tx.openPlaygroundAt: \(error.localizedDescription)")
                     if !isOpen {
-                        openOrSelect(selected, variant: nil, rebuild: true, shouldReveal: startFolded, appState: &appState, tx: &tx)
+                        openOrSelect(selected, rebuild: true, shouldReveal: startFolded, appState: &appState, tx: &tx)
                         changed = true
                         wantsInstant = true
                     }
@@ -826,24 +949,27 @@ public final class PlaygroundLive<State> {
                     keep(&appState)
                     close(&appState)
                 } else {
-                    openOrSelect(selected, variant: nil, rebuild: true, shouldReveal: startFolded, appState: &appState, tx: &tx)
+                    openOrSelect(selected, rebuild: true, shouldReveal: startFolded, appState: &appState, tx: &tx)
                 }
                 changed = true
                 wantsInstant = true
             case .select(let idx):
                 guard idx >= 0 && idx < count else { continue }
-                if !isOpen || header != nil || selected != idx {
+                if isOpen {
+                    openOrSelect(idx, rebuild: false, appState: &appState, tx: &tx)
+                } else {
+                    selected = idx
                     header = nil
-                    openOrSelect(idx, variant: nil, rebuild: false, appState: &appState, tx: &tx)
-                    changed = true
-                    wantsInstant = true
+                    reveal(idx)
                 }
+                changed = true
+                wantsInstant = true
             case .replay:
                 if isOpen {
                     if case .live = currentPage?.kind {
                         changed = true
                     } else {
-                        openOrSelect(selected, variant: nil, rebuild: true, shouldReveal: false, appState: &appState, tx: &tx)
+                        openOrSelect(selected, rebuild: true, shouldReveal: false, appState: &appState, tx: &tx)
                         changed = true
                         wantsInstant = true
                     }
@@ -862,7 +988,7 @@ public final class PlaygroundLive<State> {
                             if case .live = currentPage?.kind {
                                 // Live pages do not stage or replay.
                             } else {
-                                openOrSelect(selected, variant: nil, rebuild: true, shouldReveal: false, appState: &appState, tx: &tx)
+                                openOrSelect(selected, rebuild: true, shouldReveal: false, appState: &appState, tx: &tx)
                             }
                         }
                         changed = true
@@ -871,7 +997,7 @@ public final class PlaygroundLive<State> {
                 }
             case .trigger(let ch):
                 if isOpen {
-                    runTrigger(ch, appState: &appState, tx: &tx)
+                    queueTrigger(ch, appState: &appState, tx: &tx)
                     changed = true
                 }
             case .dark(let on):
@@ -886,6 +1012,20 @@ public final class PlaygroundLive<State> {
                 reduceMotion = on
                 changed = true
                 wantsInstant = true
+            case .timeScale(let index):
+                time.setScale(index)
+                changed = true
+            case .paused(let on):
+                time.setPaused(on)
+                changed = true
+            case .stepFrame:
+                if time.paused {
+                    time.step()
+                    changed = true
+                }
+            case .resetTime:
+                time.reset()
+                changed = true
             case .header(let grp):
                 header = grp
                 changed = true
@@ -928,7 +1068,7 @@ public final class PlaygroundLive<State> {
         }
     }
 
-    private func openOrSelect(_ index: Int, variant: String?, rebuild: Bool, shouldReveal: Bool = true, appState: inout State, tx: inout Tx) {
+    private func openOrSelect(_ index: Int, rebuild: Bool, shouldReveal: Bool = true, appState: inout State, tx: inout Tx) {
         if isOpen {
             keep(&appState)
         }
@@ -943,7 +1083,7 @@ public final class PlaygroundLive<State> {
 
         if selected < scenes.count {
             let (sceneState, sceneSetup) = withSceneSetup {
-                withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
+                withSceneClock(SceneClock(now: now, dt: PlaygroundStageTime.frame)) { () -> State in
                     var s = freshTransform?(appState) ?? makeState()
                     var initTx = Tx()
                     scenes[selected].apply(&s, &initTx)
@@ -955,7 +1095,6 @@ public final class PlaygroundLive<State> {
                     return s
                 }
             }
-            var stageState = sceneState
             if !sceneSetup.isEmpty { pendingSceneSetup = sceneSetup }
             let staged = PlaygroundStaged<State>()
             staged.now = now
@@ -963,15 +1102,8 @@ public final class PlaygroundLive<State> {
             if appFreshPoll != nil {
                 tx.wakeAfter(0.0)
             }
-            // Run optional 'r' trigger if declared
-            if let trig = triggersByStory.first(where: { $0.storyIndex == selected && Character($0.key.lowercased()) == "r" }) {
-                var play = Play<State>(tx: tx, now: now)
-                trig.action(&stageState, &play)
-                tx = play.tx
-                staged.absorb(from: play, baseNow: now)
-                drainImmediateSceneSteps(state: &stageState, staged: staged, tx: &tx)
-            }
-            showing = .scene(PlaygroundSceneStage(state: stageState, staged: staged))
+            showing = .scene(PlaygroundSceneStage(state: sceneState, staged: staged))
+            queueTrigger("r", appState: &appState, tx: &tx)
             return
         }
 
@@ -986,11 +1118,9 @@ public final class PlaygroundLive<State> {
             showing = .open
         case .own(let own):
             let needFresh = rebuild || ownedBoxes[pIdx] == nil
-            let box: AnyObject
-            let staged: AnyObject
             if needFresh {
                 let (made, ownSetup) = withSceneSetup {
-                    withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> AnyObject in
+                    withSceneClock(SceneClock(now: now, dt: PlaygroundStageTime.frame)) { () -> AnyObject in
                         let b = own.makeInitialBox(fromReal: appState)
                         var initTx = Tx()
                         let vIdx = variantIndices.indices.contains(selected) ? variantIndices[selected] : 0
@@ -998,32 +1128,19 @@ public final class PlaygroundLive<State> {
                         return b
                     }
                 }
-                box = made
                 if !ownSetup.isEmpty { pendingSceneSetup = ownSetup }
-                staged = own.makeStaged()
+                let staged = own.makeStaged()
                 if let sched = staged as? AnyPlaygroundStaged, sched.nextDue(after: now) != nil {
                     tx.wakeAfter(0.0)
                 }
-                ownedBoxes[pIdx] = box
+                ownedBoxes[pIdx] = made
                 ownedStaged[pIdx] = staged
-            } else {
-                box = ownedBoxes[pIdx]!
-                staged = ownedStaged[pIdx] ?? own.makeStaged()
-                ownedStaged[pIdx] = staged
-            }
-            if let resettable = staged as? AnyPlaygroundResettableStaged {
-                resettable.setNow(now)
+                own.queueTrigger(key: "r", staged: staged, at: now)
             }
             showing = .open
-            if needFresh {
-                let res = own.runTrigger(key: "r", box: box, staged: staged, tx: &tx)
-                if !res.pressedKeys.isEmpty {
-                    pressedKeys.append(contentsOf: res.pressedKeys)
-                }
-            }
         case .legacy(let legacy):
             let (legacyState, legacySetup) = withSceneSetup {
-                withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
+                withSceneClock(SceneClock(now: now, dt: PlaygroundStageTime.frame)) { () -> State in
                     var s = legacy.makeState?() ?? freshTransform?(appState) ?? makeState()
                     var initTx = Tx()
                     let vs = variantsByStory.filter { $0.storyIndex == selected }
@@ -1034,7 +1151,6 @@ public final class PlaygroundLive<State> {
                     return s
                 }
             }
-            var stageState = legacyState
             if !legacySetup.isEmpty { pendingSceneSetup = legacySetup }
             let staged = PlaygroundStaged<State>()
             staged.now = now
@@ -1042,31 +1158,8 @@ public final class PlaygroundLive<State> {
             if appFreshPoll != nil {
                 tx.wakeAfter(0.0)
             }
-            if let trig = triggersByStory.first(where: { $0.storyIndex == selected && Character($0.key.lowercased()) == "r" }) {
-                var play = Play<State>(tx: tx, now: now)
-                trig.action(&stageState, &play)
-                tx = play.tx
-                staged.absorb(from: play, baseNow: now)
-                drainImmediateSceneSteps(state: &stageState, staged: staged, tx: &tx)
-            }
-            showing = .scene(PlaygroundSceneStage(state: stageState, staged: staged))
-        }
-    }
-
-    private func drainImmediateSceneSteps(state: inout State, staged: PlaygroundStaged<State>, tx: inout Tx) {
-        var steps = 0
-        while steps < PlaygroundConst.maxStepsPerFrame,
-              let due = staged.popNextDue(at: staged.now) {
-            steps += 1
-            switch due.action {
-            case .step(let fn):
-                var play = Play<State>(tx: tx, now: due.dueAt)
-                fn(&state, &play)
-                tx = play.tx
-                staged.absorb(from: play, baseNow: due.dueAt)
-            case .press(let ev):
-                pressedKeys.append(ev)
-            }
+            showing = .scene(PlaygroundSceneStage(state: legacyState, staged: staged))
+            queueTrigger("r", appState: &appState, tx: &tx)
         }
     }
 
@@ -1081,6 +1174,8 @@ public final class PlaygroundLive<State> {
 
     private func close(_ appState: inout State) {
         stopCurrentStaged()
+        time.resetStory(appTimeScale)
+        pendingSceneSetup = nil
         showing = .closed
         header = nil
         controls.filter = TextEdit()
@@ -1091,35 +1186,25 @@ public final class PlaygroundLive<State> {
         _ = moved(.closed)
     }
 
-    private func runTrigger(_ key: Character, appState: inout State, tx: inout Tx) {
-        let lower = Character(key.lowercased())
-        if case .scene(var scene) = showing {
-            if let trig = triggersByStory.first(where: { $0.storyIndex == selected && Character($0.key.lowercased()) == lower }) {
-                var play = Play<State>(tx: tx, now: scene.staged.now)
-                trig.action(&scene.state, &play)
-                tx = play.tx
-                scene.staged.absorb(from: play, baseNow: scene.staged.now)
-                drainImmediateSceneSteps(state: &scene.state, staged: scene.staged, tx: &tx)
-                showing = .scene(scene)
+    private func queueTrigger(_ key: Character, appState: inout State, tx: inout Tx) {
+        let lower = playgroundLetter(key)
+        if case .scene(let scene) = showing {
+            if let trigger = triggersByStory.first(where: { $0.storyIndex == selected && $0.key == lower }) {
+                scene.staged.queueTrigger(at: now, trigger.action)
             }
             return
         }
-        if let (own, box, staged) = currentOwn {
-            let res = own.runTrigger(key: lower, box: box, staged: staged, tx: &tx)
-            if !res.pressedKeys.isEmpty {
-                pressedKeys.append(contentsOf: res.pressedKeys)
-            }
+        if let (own, _, staged) = currentOwn {
+            own.queueTrigger(key: lower, staged: staged, at: now)
             return
         }
-        if let trig = triggersByStory.first(where: { $0.storyIndex == selected && Character($0.key.lowercased()) == lower }) {
+        // Legacy Swift live-page callbacks have no stage or script of their own.
+        if let trig = triggersByStory.first(where: { $0.storyIndex == selected && playgroundLetter($0.key) == lower }) {
+            tx.askedMotion = true
             var play = Play<State>(tx: tx, now: now)
             trig.action(&appState, &play)
             tx = play.tx
-            for item in play.scheduled {
-                if case .press(let ev) = item.action, item.delay == 0 {
-                    pressedKeys.append(ev)
-                }
-            }
+            pressedKeys.append(contentsOf: play.pressed)
         }
     }
 
@@ -1144,34 +1229,11 @@ public final class PlaygroundLive<State> {
         guard isOpen else { return (false, nil) }
 
         if case .scene(var scene) = showing {
-            scene.staged.now = now
-            scene.staged.needsImmediatePoll = false
-            var changed = false
-            if let pollFn = appFreshPoll {
-                var play = Play<State>(tx: tx, now: now)
-                let res = pollFn(&scene.state, now, &play)
-                tx = play.tx
-                if res || tx.isForceCommitRequested { changed = true }
-                scene.staged.absorb(from: play, baseNow: now)
-            }
-            var steps = 0
-            while steps < PlaygroundConst.maxStepsPerFrame,
-                  let due = scene.staged.popNextDue(at: now) {
-                steps += 1
-                changed = true
-                switch due.action {
-                case .step(let fn):
-                    var play = Play<State>(tx: tx, now: due.dueAt)
-                    fn(&scene.state, &play)
-                    tx = play.tx
-                    scene.staged.absorb(from: play, baseNow: due.dueAt)
-                case .press(let ev):
-                    pressedKeys.append(ev)
-                }
-            }
-            let wakeAfter = scene.staged.nextDue(after: now).map { max(0.0, $0 - now) }
+            let result = scene.staged.poll(
+                at: now, state: &scene.state, hook: appFreshPoll, tx: &tx, pressed: &pressedKeys
+            )
             showing = .scene(scene)
-            return (changed, wakeAfter)
+            return result
         }
 
         if let (own, box, staged) = currentOwn {
@@ -1226,8 +1288,11 @@ public final class PlaygroundLive<State> {
         guard isOpen, modifiers == 0 || primary, region != .stage else { return .pass }
 
         let letter: Character? = {
-            if case .text(let s) = event.key, !primary, s.count == 1, let c = s.first {
-                return Character(c.lowercased())
+            if case .text(let s) = event.key, !primary {
+                // A trigger is one Unicode scalar. Avoid walking the whole
+                // payload of a paste or accepting a multi-scalar grapheme.
+                var scalars = s.unicodeScalars.makeIterator()
+                if let c = scalars.next(), scalars.next() == nil { return playgroundLetter(Character(c)) }
             }
             if case .space = event.key, !primary {
                 return " "
@@ -1255,6 +1320,7 @@ public final class PlaygroundLive<State> {
         if let c = letter, !(inSide && c == " "), let req = triggerRequest(for: c) {
             return .request(req)
         }
+        if letter == "." && time.paused { return .request(.stepFrame) }
         if inSide { return .pass }
         if letter == "/" { return .filter }
 
@@ -1363,31 +1429,18 @@ public final class PlaygroundLive<State> {
     }
 
     internal var hasSideKeysForSelected: Bool {
-        if showingSceneOrLegacy {
-            return sidesByStory.contains {
-                if $0.storyIndex == selected, case .keys = $0.side { return true }
-                return false
-            }
-        }
-        if let (own, _, _) = currentOwn {
-            return own.hasSideKeys
-        }
-        return false
-    }
-
-    private var showingSceneOrLegacy: Bool {
-        if case .scene = showing { return true }
-        return false
+        isOpen && story(at: selected)?.sideKeys == true
     }
 
     internal func dispatchSideKey(_ event: KeyEvent, tx: inout Tx) -> Bool {
         guard isOpen else { return false }
         var took = false
         if case .scene(var scene) = showing {
-            if let match = sidesByStory.first(where: { $0.storyIndex == selected }),
-               case .keys(let onKey, _) = match.side {
+            for item in sidesByStory where item.storyIndex == selected {
+                guard case .keys(let onKey, _) = item.side else { continue }
                 took = onKey(&scene.state, event, &tx)
                 showing = .scene(scene)
+                break
             }
         } else if let (own, box, _) = currentOwn {
             took = own.dispatchSideKey(event, box: box, tx: &tx)
@@ -1395,10 +1448,10 @@ public final class PlaygroundLive<State> {
         return took || event.key == .arrowLeft
     }
 
+    /// The app's IME callback follows keyboard ownership. While the list or side
+    /// controls have the keyboard, only an explicit typing predicate opts in.
     internal func stageHears(_ appState: State) -> Bool {
-        if showingSceneOrLegacy { return true }
-        if case .live = currentPage?.kind { return true }
-        return false
+        !isOpen || region == .stage || typing(appState: appState)
     }
 
     internal func typing(appState: State) -> Bool {

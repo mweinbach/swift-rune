@@ -27,19 +27,16 @@ private final class WindowsPopupOperation {
                 guard rune_win_popup_item(native, 0, nil, 0, 0) != 0 else { return false }
             case .submenu(let title, let submenu, let canOpen):
                 guard !title.utf8.contains(0) else { return false }
-                let label = Array(title.replacingOccurrences(of: "\t", with: " ").utf16) + [0]
-                let child = label.withUnsafeBufferPointer { rune_win_popup_submenu(native, $0.baseAddress, canOpen ? 1 : 0) }
+                let label = Array(Win32MenuBar.formatTitle(title, accessKey: submenu.accessKeyChar).utf16) + [0]
+                let child = label.withUnsafeBufferPointer { rune_win_popup_submenu_formatted(native, $0.baseAddress, canOpen ? 1 : 0) }
                 guard let child, populate(child, from: submenu, enabled: enabled && canOpen) else { return false }
             case .item(let item):
                 guard let command = UInt32(exactly: commands.count + 1), !item.title.utf8.contains(0) else { return false }
                 let chord = item.keyEquivalent.flatMap(Chord.init(parsing:))
-                var label = item.title.replacingOccurrences(of: "\t", with: " ")
-                if let chord {
-                    label += "\t" + chord.menuKeycaps(on: .windows).joined(separator: "+")
-                }
+                let label = Win32MenuBar.formatItemLabel(item.title, accessKey: item.accessKeyChar, equivalent: chord)
                 let title = Array(label.utf16) + [0]
                 let added = title.withUnsafeBufferPointer {
-                    rune_win_popup_item(native, command, $0.baseAddress, item.enabled ? 1 : 0, item.checked ? 1 : 0)
+                    rune_win_popup_item_formatted(native, command, $0.baseAddress, item.enabled ? 1 : 0, item.checked ? 1 : 0)
                 }
                 guard added != 0 else { return false }
                 commands.append(Command(id: item.id, chord: chord, enabled: enabled && item.enabled))
@@ -54,9 +51,7 @@ private final class WindowsPopupOperation {
     }
 
     func command(vk: UInt32, modifiers: UInt32, scalar: UInt32) -> UInt32 {
-        // Right Alt with synthetic Control is AltGr text input.
-        let rightAltWithControl: UInt32 = 16 | 2
-        guard modifiers & rightAltWithControl != rightAltWithControl else { return 0 }
+        guard !Win32KeyMap.altGrText(modifiers) else { return 0 }
         let mods = Win32KeyMap.modifiers(modifiers)
         guard let key = Win32KeyMap.shortcutKey(virtualKey: vk, scalar: UnicodeScalar(scalar), mods: mods) else { return 0 }
         let event = KeyEvent(key: key, mods: mods)
@@ -120,7 +115,12 @@ final class WindowsPopup<State> {
                 self.lock?.lock()
                 defer { self.lock?.unlock() }
                 if self.runtime.popupIsOpen, self.runtime.popupQueue.front === operation.request {
+                    var x: Float = 0, y: Float = 0
+                    let inside = rune_win_popup_pointer(rune_win_hwnd(self.window), &x, &y) != 0
                     try? self.runtime.resolvePopup(picked)
+                    if inside && !self.runtime.popupIsOpen {
+                        self.runtime.pointerMove(to: Vec2(x, y), at: self.runtime.currentTime)
+                    }
                 }
                 self.runtime.waker.wake()
             }
@@ -132,7 +132,6 @@ final class WindowsPopup<State> {
     }
 
     private func post(_ show: PopupShow, operation: WindowsPopupOperation) -> Bool {
-        syncScheme()
         guard let native = rune_win_popup_create() else { return false }
         guard operation.populate(native, from: show.menu) else {
             rune_win_popup_dispose(native)
@@ -148,9 +147,11 @@ final class WindowsPopup<State> {
         }
         let rtl: Int32 = runtime.flatNodes.first?.flow == .rtl ? 1 : -1
         let retained = Unmanaged.passRetained(operation)
-        let posted = rune_win_popup_show(rune_win_hwnd(window), native, Double(x), Double(y), Double(width), Double(height),
-                                         isRect, rtl, operation.positioned(show.menu.selectedId),
-                                         retained.toOpaque(), win32PopupKey, win32PopupDone)
+        let posted = rune_win_popup_show_scoped(
+            rune_win_hwnd(window), native, Double(x), Double(y), Double(width), Double(height),
+            isRect, rtl, operation.positioned(show.menu.selectedId),
+            retained.toOpaque(), win32PopupKey, win32PopupDone, runtime.surfaceDark() ? 1 : 0, win32PopupThemeScope
+        )
         if posted == 0 {
             retained.release()
             rune_win_popup_dispose(native)
@@ -159,8 +160,11 @@ final class WindowsPopup<State> {
     }
 
     private func syncScheme() {
-        let dark = runtime.backdropDark() ?? runtime.systemDark
-        rune_win_menu_scheme(dark ? RuneWinMenuDark : RuneWinMenuLight)
+        let theme = Win32DarkMode.menuThemeForWindow(
+            effectiveScheme: runtime.effectiveColorScheme(), backdropDark: runtime.backdropDark(),
+            systemDark: runtime.systemDark
+        )
+        WindowsMenuTheme.shared.setBase(theme)
     }
 
     func cancel() {

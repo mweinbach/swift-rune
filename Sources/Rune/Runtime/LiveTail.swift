@@ -87,7 +87,8 @@ extension Runtime {
             for i in 0..<min(item.el.children.count, item.result.children.count) {
                 let child = item.el.children[i]
                 let (segment, key) = layoutPathSegment(keyId: child.storageKeyId, siblingIndex: i, siblingKeysSeen: &siblings)
-                children.append((child, item.result.children[i], item.path + "/" + segment, index, key))
+                let childPath = child.portalMeta?.path(child.storageKeyId) ?? item.path + "/" + segment
+                children.append((child, item.result.children[i], childPath, index, key))
             }
             pending.append(contentsOf: children.reversed())
         }
@@ -99,7 +100,8 @@ extension Runtime {
                   !nodes[i].instant, let prior = previousLists[meta.listPath], let list = virtualLists[meta.listPath],
                   !list.nested, meta.stickBottom, wasPinnedToBottom.contains(meta.scrollPath),
                   let oldStack = growthStacks[meta.listPath], let oldIndex = nodeByPath[meta.listPath],
-                  let oldView = nodeByPath[meta.scrollPath].map({ flatNodes[$0] }),
+                  !flatNodes[oldIndex].isHidden, !nodes[i].el.layout.displayNone, !nodes[p].el.layout.displayNone,
+                  let oldView = nodeByPath[meta.scrollPath].map({ flatNodes[$0] }), !oldView.isHidden,
                   let oldViewRect = drawnRectByPath[meta.scrollPath],
                   abs(oldStack.width - nodes[i].localRect.width) <= 0.25, !oldStack.widthHold.defers(at: now)
             else { continue }
@@ -113,7 +115,7 @@ extension Runtime {
 
             var drawn: Set<String> = []
             for n in flatNodes where n.parentIndex == oldIndex {
-                guard let key = n.key, let r = drawnRectByPath[n.path], r.height > 0,
+                guard !n.isHidden, let key = n.key, let r = drawnRectByPath[n.path], r.height > 0,
                       r.bottom > oldViewRect.top, r.top < oldViewRect.bottom else { continue }
                 drawn.insert(key)
             }
@@ -132,9 +134,11 @@ extension Runtime {
                 if h > 0 { visible.insert(key) }
                 space -= h + gap
             }
-            if abs(viewportHeight - oldView.targetRect.height) >= 1 / 64 {
-                guard let room = requests.rooms.last(where: { matches($0.stack) }),
-                      visible.contains(room.row), prior.rowPlaces.index(of: room.row) == nil,
+            // A dock can open or close independently of the arrival. Only a requested
+            // panel handoff needs to match both a new row and a measured panel.
+            if abs(viewportHeight - oldView.targetRect.height) >= 1 / 64,
+               let room = requests.rooms.last(where: { matches($0.stack) }) {
+                guard visible.contains(room.row), prior.rowPlaces.index(of: room.row) == nil,
                       stageTailHandoff(nodes: nodes, stack: i, viewport: p, row: room.row, panel: room.panel)
                 else { continue }
             }
@@ -164,21 +168,50 @@ extension Runtime {
 }
 
 extension Runtime {
+    /// While unprompted changes normally snap, an explicit transition on a new
+    /// live growth row begins with its growth. Keep every other mount at rest.
+    func prepareTailMounts(_ nodes: [FlatNode], specs: inout [NodeSpec]) -> Bool {
+        guard !slice2State.liveTailWindows.isEmpty, nodes.count == specs.count else { return false }
+        var any = false
+        for i in nodes.indices {
+            guard specs[i].transition != nil else { continue }
+            specs[i].snapMount = true
+            let node = nodes[i]
+            guard let p = node.parentIndex, let key = node.key, !node.isHidden,
+                  let window = slice2State.liveTailWindows[nodes[p].path],
+                  window.visibleKeys.contains(key), !window.quietMounts.contains(key),
+                  node.el.transition != nil, !node.el.hasInstantChanges, !scene.hasNode(node.nodeId)
+            else { continue }
+            let gKey = (node.el.foldGlideSpec == nil ? "growth:" : "fold:") + node.path
+            if growthRows[gKey]?.track.moving == true {
+                specs[i].snapMount = false
+                any = true
+            }
+        }
+        return any
+    }
+
     /// Carry changes only inside previously drawn rows that cross, resize, or touch a crossing.
     func carryLiveTailInk(
-        window: LiveTailWindow, colorSpring: Spring?, rows: [Int], reorder: VirtualRowReorder,
+        window: LiveTailWindow, colorSpring: Spring?, rows: [Int], previous: [NodeId], reorder: VirtualRowReorder,
         nodes: [FlatNode], specs: inout [NodeSpec]
     ) -> [ReorderedRowSlide] {
         var springs: [ReorderedRowSlide] = []
+        let positions = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element, $0.offset) })
         for (ordinal, i) in rows.enumerated() {
             let row = nodes[i]
             guard let key = row.key, window.drawnKeys.contains(key), window.visibleKeys.contains(key) else { continue }
             let crosses = reorder.jump(for: row.nodeId) != 0
             let growth = growthRows[(row.el.foldGlideSpec == nil ? "growth:" : "fold:") + row.path]
             let shifts = crosses || (window.ink && growth?.track.moving == true)
-            let joins = window.ink && [ordinal - 1, ordinal + 1].contains { neighbor in
-                rows.indices.contains(neighbor) && reorder.jump(for: nodes[rows[neighbor]].nodeId) != 0
-            }
+            let joins = window.ink && (row.el.joinedRowFaceKey != nil || [-1, 1].contains { delta in
+                let k = ordinal + delta
+                let new = rows.indices.contains(k) ? nodes[rows[k]].nodeId : nil
+                if let new, reorder.jump(for: new) != 0 { return true }
+                guard let prior = positions[row.nodeId] else { return false }
+                let old = previous.indices.contains(prior + delta) ? previous[prior + delta] : nil
+                return old != new
+            })
             guard shifts || joins else { continue }
             var insetByParent: [Int: Float] = [:]
             var instantNodes: Set<Int> = []
@@ -194,7 +227,8 @@ extension Runtime {
                 }
                 let spring = el.styleSpring ?? parent.flatMap { springByNode[$0] } ?? MotionTokens.DEFAULT
                 springByNode[j] = spring
-                let rides = window.ink && crosses
+                if window.ink && el.hasChildExitOverride { slice2State.liveTailExitParents.insert(node.nodeId) }
+                let rides = window.ink && shifts
                 if rides {
                     specs[j].styleSpring = spring
                     specs[j].colorSpring = colorSpring ?? spring
@@ -202,14 +236,16 @@ extension Runtime {
                     specs[j].opacityAnim = el.opacityMotionAnim ?? el.kitOpacityAnim
                     specs[j].offsetAnim = el.offsetMotionAnim
                     specs[j].rotateAnim = el.rotateMotionAnim
+                    specs[j].rotateYAnim = el.rotateYMotionAnim
+                    specs[j].rotateXAnim = el.rotateXMotionAnim
                     specs[j].scaleAnim = el.scaleMotionAnim
                     specs[j].animateOffset = true
-                    if el.childExitTransition != nil { slice2State.liveTailExitParents.insert(node.nodeId) }
                 } else if joins {
                     specs[j].cornerSpring = spring
                 }
 
-                guard shifts, j != i, let parent, !activeFlightIds.contains(node.nodeId),
+                guard shifts, j != i, let parent, !el.hasLiveRectBinding, el._cold?.rideBottomMinTop == nil,
+                      !activeFlightIds.contains(node.nodeId),
                       !launchedFlightIds.contains(node.nodeId), scene.hasNode(node.nodeId) else { continue }
                 if j == parent + 1, let old = scene.get(node.nodeId, Props.FRAME) {
                     let dy = old.y - node.localRect.y

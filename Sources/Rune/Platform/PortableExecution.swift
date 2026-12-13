@@ -98,10 +98,15 @@ internal enum WASIEventLoop {
         }
     }
 
-    static func wake(after delay: Double) { rune_browser_host_wake(delay) }
+    static func wake(after delay: Double) { rune_browser_host_wake(max(0, delay)) }
+
+    /// A negative delay is a Live publication. The page checks the affected
+    /// canvas after this WebAssembly call returns, outside any Swift borrow.
+    static func wakeLive() { rune_browser_host_wake(-1) }
 
     static func nextDelay() -> Double {
-        if appWakeGate.isPending || BrowserImageCodec.canStart { return 0 }
+        if appWakeGate.isPending || BrowserImageCodec.canStart || BrowserLottieLoader.canStart
+            || WebFileTransport.shared.canStart { return 0 }
         let now = ProcessInfo.processInfo.systemUptime
         let deadline = pending.lazy.map(\.deadline).min() ?? .infinity
         return min(max(0, deadline - now), WASIBrowserExecutor.shared.nextDelay())
@@ -112,7 +117,13 @@ internal enum WASIEventLoop {
         wake(after: delay)
     }
 
-    static func reset() { pending.removeAll(); appWakeGate.clear() }
+    static func reset() {
+        #if RUNE_BROWSER_TEXT
+        BrowserPreferences.cancelRequests()
+        #endif
+        pending.removeAll()
+        appWakeGate.clear()
+    }
 
     @MainActor static func poll() {
         WASIBrowserExecutor.shared.run()

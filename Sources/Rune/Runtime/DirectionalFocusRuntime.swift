@@ -111,64 +111,112 @@ extension Runtime {
         return false
     }
 
-    /// Nearest enclosing ancestor with `El.directionalFocus(true)` for node `index`.
-    internal func enclosingDirectionalFocusContainer(for index: Int) -> Int? {
-        var cur: Int? = index
-        while let i = cur, flatNodes.indices.contains(i) {
-            if flatNodes[i].el._cold?.directionalFocus == true {
-                return i
-            }
-            cur = flatNodes[i].parentIndex
-        }
-        return nil
+    /// A modal and the active key layer each bound the search, including
+    /// when the very first input on an Android TV is a D-pad press.
+    private func directionalScopeAllows(_ index: Int) -> Bool {
+        keyLayerAllows(index) && hoverAllowed(index) && !subtreeExiting(index)
     }
 
-    /// Attempts 2D directional focus movement for an unhandled arrow key inside a `directionalFocus` container.
-    @discardableResult
-    internal func tryDirectionalFocus(event: KeyEvent, at now: Double) -> Bool {
-        guard !event.mods.cmd && !event.mods.ctrl && !event.mods.alt && !event.mods.logo && !event.mods.shift else {
-            return false
+    private func directionalBoundary(_ index: Int) -> Bool {
+        let path = flatNodes[index].path
+        return path == activeModalPath || isScopedModalPath(path)
+    }
+
+    private func inDirectionalScope(_ candidate: Int) -> Bool {
+        var parent = flatNodes[candidate].parentIndex
+        while let index = parent, flatNodes.indices.contains(index) {
+            guard directionalScopeAllows(index) else { return false }
+            if flatNodes[index].el._cold?.directionalFocus == true { return true }
+            if directionalBoundary(index) { break }
+            parent = flatNodes[index].parentIndex
         }
-        guard let dir = DirectionalFocusDirection(key: event.key) else { return false }
-        guard let fp = focusedPath, let focusedIdx = nodeByPath[fp] else { return false }
-        guard let containerIdx = enclosingDirectionalFocusContainer(for: focusedIdx), keyLayerAllows(containerIdx) else { return false }
-        guard let originBox = directionalBox(for: focusedIdx) else { return false }
+        return false
+    }
 
-        var bestIdx: Int? = nil
-        var bestScore: (primary: Float, mainCenterDist: Float) = (.greatestFiniteMagnitude, .greatestFiniteMagnitude)
+    private func directionalFocusable(_ index: Int) -> Bool {
+        canFocusIndex(index) && directionalScopeAllows(index)
+    }
 
-        for i in flatNodes.indices where i != focusedIdx {
-            guard isDescendant(i, of: containerIdx) else { continue }
-            let node = flatNodes[i]
-            guard !node.effectiveInert, !subtreeExiting(i), hoverAllowed(i) else { continue }
-            guard nodeTakesFocus(node.el), !node.el.a11yDisabled else { continue }
-            guard let candBox = directionalBox(for: i) else { continue }
-            guard let score = DirectionalFocusGeometry.candidateScore(origin: originBox, candidate: candBox, direction: dir) else {
-                continue
-            }
-            let better: Bool
-            if bestIdx == nil {
-                better = true
-            } else if abs(score.primary - bestScore.primary) > 1e-4 {
-                better = score.primary < bestScore.primary
-            } else if abs(score.mainCenterDist - bestScore.mainCenterDist) > 1e-4 {
-                better = score.mainCenterDist < bestScore.mainCenterDist
-            } else {
-                better = dir.isForward ? (i < bestIdx!) : (i > bestIdx!)
-            }
-            if better {
-                bestIdx = i
+    private func directionalFocusEnterUnfocused(_ dir: DirectionalFocusDirection) -> Int? {
+        // An editable virtual row may own focus while its nodes are unmounted.
+        guard focusedPath == nil else { return nil }
+        let trap = modalScopeTabTrap
+        var target: Int?
+        for index in flatNodes.indices {
+            guard directionalFocusable(index),
+                  trap?.ownPaths.contains(flatNodes[index].path) != false,
+                  directionalBox(for: index) != nil, inDirectionalScope(index) else { continue }
+            if flatNodes[index].el.autofocus { return index }
+            if target == nil || !dir.isForward { target = index }
+        }
+        return target
+    }
+
+    private func directionalCandidate(
+        in scope: Int, from origin: Int, originBox: [Float], direction dir: DirectionalFocusDirection
+    ) -> Int? {
+        var best: Int?
+        var bestScore: (primary: Float, mainCenterDist: Float) = (.infinity, .infinity)
+        for candidate in (scope + 1)..<flatNodes.count {
+            guard isDescendant(candidate, of: scope) else { break }
+            guard candidate != origin, directionalFocusable(candidate),
+                  !isDescendant(candidate, of: origin), !isDescendant(origin, of: candidate),
+                  let box = directionalBox(for: candidate),
+                  let score = DirectionalFocusGeometry.candidateScore(
+                    origin: originBox, candidate: box, direction: dir) else { continue }
+            // Equal scores retain the first candidate in tree order in both directions.
+            if score.primary < bestScore.primary ||
+                (score.primary == bestScore.primary && score.mainCenterDist < bestScore.mainCenterDist) {
+                best = candidate
                 bestScore = score
             }
         }
+        return best
+    }
 
-        guard let winnerIdx = bestIdx else { return false }
-        let winner = flatNodes[winnerIdx]
-        let prevNode = flatNodes[focusedIdx]
-        handleKitFocusTransition(prevNode: prevNode, newPath: winner.path, at: now)
-        assignFocusPath(winner.path, keyboard: true)
-        focusedKey = winner.key
-        focusedLinkIndex = nil
+    private func directionalFocusTarget(from origin: Int, direction dir: DirectionalFocusDirection) -> Int? {
+        guard directionalFocusable(origin) else { return nil }
+        if let originBox = directionalBox(for: origin) {
+            var ancestor = flatNodes[origin].parentIndex
+            while let scope = ancestor, flatNodes.indices.contains(scope) {
+                guard directionalScopeAllows(scope) else { break }
+                if flatNodes[scope].el._cold?.directionalFocus == true,
+                   let target = directionalCandidate(in: scope, from: origin, originBox: originBox, direction: dir) {
+                    return target
+                }
+                if directionalBoundary(scope) { break }
+                ancestor = flatNodes[scope].parentIndex
+            }
+        }
+        // A focused directional container can hand off to its first/last
+        // child when none of its enclosing scopes offers a destination.
+        guard flatNodes[origin].el._cold?.directionalFocus == true else { return nil }
+        var target: Int?
+        for index in (origin + 1)..<flatNodes.count {
+            guard isDescendant(index, of: origin) else { break }
+            guard directionalFocusable(index), directionalBox(for: index) != nil else { continue }
+            if dir.isForward { return index }
+            target = index
+        }
+        return target
+    }
+
+    /// Unhandled unmodified arrows move to the nearest reachable neighbour.
+    @discardableResult
+    internal func tryDirectionalFocus(event: KeyEvent, at now: Double) -> Bool {
+        guard event.mods == .none, let dir = DirectionalFocusDirection(key: event.key) else { return false }
+        syncRetainedHitsForInput()
+        let target: Int?
+        if let origin = focusedPath.flatMap(currentNodeIndex) {
+            target = directionalFocusTarget(from: origin, direction: dir)
+        } else {
+            target = directionalFocusEnterUnfocused(dir)
+        }
+        guard let target else { return false }
+        // Use the same callbacks, reveal request, native entry direction
+        // and first/last link selection as keyboard Tab navigation.
+        focusTabStop(target, backward: !dir.isForward)
+        hoveredHighlightActive = false
         focusVisible = true
         dirtyCommit(at: now, why: CommitWhy.input)
         return true

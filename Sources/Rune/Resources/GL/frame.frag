@@ -4,14 +4,27 @@ precision highp sampler2D;
 #endif
 uniform vec2 uViewport;
 uniform vec2 uOrigin;
+uniform vec4 uPoseProjection;
 #ifdef RUNE_OUTLINES
 uniform int uAtlasFill;
 #endif
 uniform int uSRGBBlend;
 uniform int uInLayer;
 uniform vec2 uFadeStops;
+#ifdef RUNE_INLINE_CUTOUT
+uniform vec4 uCutout[7];
+float cutout_coverage(vec2 p, vec4 h) {
+    if (h.w <= 0.0) return 1.0;
+    return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
+}
+#endif
 uniform sampler2D uGlyphAtlas;
 uniform sampler2D uImageAtlas;
+// 0 = automatic sRGB decode, 1 = native linear page, 2 = original RGBA bytes.
+#define RUNE_PLAIN_IMAGE_PAGES
+uniform int uImageLinear;
+// Logical dimensions of folded glyph/image pages. The native default is zero.
+uniform ivec4 uFoldedAtlas;
 in vec2 vPoint;
 flat in vec4 vRect;
 flat in vec4 vRadii;
@@ -28,6 +41,7 @@ layout(location = 0, index = 1) out vec4 outBlend;
 out vec4 outColor;
 #endif
 
+// Rune clip begin. Keep this block identical in Rune and RuneFX.
 const float CONTINUOUS_K = 1.52866483;
 
 float sd_continuous(vec2 p, vec2 halfSize, float r) {
@@ -53,6 +67,17 @@ float sd_rounded(vec2 p, vec2 halfSize, vec4 radii) {
     r = min(r, min(halfSize.x, halfSize.y));
     vec2 q = abs(p) - halfSize + vec2(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
+}
+
+float sd_slanted(vec2 p, vec2 halfSize, vec4 corners, float tangent) {
+    if (halfSize.y <= 0.0 || tangent == 0.0 || isnan(tangent) || isinf(tangent)) {
+        return sd_rounded(p, halfSize, corners);
+    }
+    float limit = halfSize.x / halfSize.y;
+    float t = clamp(tangent, -limit, limit);
+    float inv = inversesqrt(1.0 + t*t);
+    float x = max(0.0, halfSize.x - abs(t)*halfSize.y);
+    return sd_rounded(vec2((p.x + t*p.y)*inv, p.y), vec2(x*inv, halfSize.y), corners);
 }
 
 float clip_ramp(float d, float fade) {
@@ -119,11 +144,12 @@ float unpack_f16(uint h) {
     return uintBitsToFloat(bits);
 }
 
-vec2 unpack_f16x2(uint packed) {
-    return vec2(unpack_f16(packed & 0xFFFFu), unpack_f16(packed >> 16u));
+vec2 unpack_f16x2(uint packedBits) {
+    return vec2(unpack_f16(packedBits & 0xFFFFu), unpack_f16(packedBits >> 16u));
 }
 
 float clip_alpha_stops(vec2 p, vec4 bounds, uvec4 packedFade, vec2 stops) {
+    if (!(bounds.z > bounds.x && bounds.w > bounds.y)) return 0.0;
     vec4 widths = vec4(0.0);
     if ((packedFade.x | packedFade.y) != 0u) {
         widths = vec4(unpack_f16x2(packedFade.x), unpack_f16x2(packedFade.y));
@@ -195,6 +221,7 @@ float clip_alpha_stops(vec2 p, vec4 bounds, uvec4 packedFade, vec2 stops) {
 float clip_alpha(vec2 p, vec4 bounds, uvec4 packedFade) {
     return clip_alpha_stops(p, bounds, packedFade, vec2(0.0));
 }
+// Rune clip end.
 
 float gaussian(float x, float sigma) {
     return exp(-(x * x) / (2.0 * sigma * sigma)) / (sqrt(2.0 * 3.14159265) * sigma);
@@ -319,12 +346,55 @@ vec4 srgb_encode(vec4 c) {
     return vec4(enc * c.a, c.a);
 }
 
-vec4 image_texel(ivec2 t, bool premultiplied) {
+ivec2 folded_texel(ivec2 t, int logicalWidth, int stride) {
+    int index = t.y * logicalWidth + t.x;
+    return ivec2(index % stride, index / stride);
+}
+
+float glyph_texel(ivec2 t) {
+    if (uFoldedAtlas.x > 0) {
+        if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, uFoldedAtlas.xy))) return 0.0;
+        t = folded_texel(t, uFoldedAtlas.x, textureSize(uGlyphAtlas, 0).x);
+    }
+    return texelFetch(uGlyphAtlas, t, 0).r;
+}
+
+vec3 image_linear_srgb(vec3 c, uint flags) {
+    if ((flags & 40u) == 8u) {
+        return vec3(1.2249402 * c.r - 0.22494018 * c.g,
+            -0.042056955 * c.r + 1.042057 * c.g,
+            -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b);
+    }
+    if ((flags & 32u) != 0u) {
+        return vec3(1.660491 * c.r - 0.5876411 * c.g - 0.07284986 * c.b,
+            -0.12455048 * c.r + 1.1328999 * c.g - 0.008349422 * c.b,
+            -0.018150764 * c.r - 0.1005789 * c.g + 1.1187297 * c.b);
+    }
+    return c;
+}
+
+vec4 image_texel(ivec2 t, bool premultiplied, uint flags) {
+    if (uFoldedAtlas.z > 0) {
+        t = folded_texel(t, uFoldedAtlas.z, textureSize(uImageAtlas, 0).x);
+    }
     vec4 c = texelFetch(uImageAtlas, t, 0);
+    if (uImageLinear == 2 && (flags & 16u) == 0u) {
+        // Filtering in sRGB needs the original bytes. Only translucent,
+        // premultiplied texels require a decode and re-premultiplication.
+        if (uSRGBBlend != 0 && (flags & 40u) == 0u) {
+            if (!premultiplied) return vec4(c.rgb * c.a, c.a);
+            if (c.a <= 0.0) return vec4(0.0);
+            if (c.a >= 1.0) return c;
+        }
+        c.rgb = mix(pow((c.rgb + 0.055) / 1.055, vec3(2.4)), c.rgb / 12.92,
+                    lessThanEqual(c.rgb, vec3(0.04045)));
+    } else if ((flags & 16u) != 0u && uImageLinear == 0) {
+        c.rgb = srgb_encode(vec4(c.rgb, 1.0)).rgb;
+    }
     if (uSRGBBlend != 0) {
         if (c.a <= 0.0) { return vec4(0.0); }
         vec3 lin = (premultiplied ? c.rgb / c.a : c.rgb);
-        return vec4(srgb_encode(vec4(lin, 1.0)).rgb * c.a, c.a);
+        return vec4(srgb_encode(vec4(image_linear_srgb(lin, flags), 1.0)).rgb * c.a, c.a);
     }
     if (premultiplied) { return c; }
     return vec4(c.rgb * c.a, c.a);
@@ -386,6 +456,86 @@ vec2 ring_arc(vec2 p, vec2 size, vec4 radii, float bw) {
     return vec2(s, s_tl + arc.x);
 }
 
+// Analytic coverage for a dotted, dashed or wavy text line.
+float deco_line_cov(vec2 local, vec2 size, float thickness, vec4 pattern) {
+    if (thickness <= 0.0 || size.x <= 0.0 || size.y <= 0.0) {
+        return 0.0;
+    }
+    float hx = clamp(min(size.x, local.x + 0.5) - max(0.0, local.x - 0.5), 0.0, 1.0);
+    if (hx <= 0.0) {
+        return 0.0;
+    }
+    float period = max(pattern.x, 1.0);
+    float y_mid = local.y - size.y * 0.5;
+    float hw = thickness * 0.5;
+    float r = max(hw, 0.5);
+    float weight = min(thickness, 1.0);
+    if (pattern.w < 1.5) {
+        float u = local.x + pattern.z;
+        float dx = u - (floor(u / period) + 0.5) * period;
+        float d = length(vec2(dx, y_mid)) - r;
+        return clamp(0.5 - d, 0.0, 1.0) * weight * hx;
+    }
+    if (pattern.w < 2.5) {
+        float dash = clamp(pattern.y, 0.0, period);
+        float hy = clamp(min(hw, y_mid + 0.5) - max(-hw, y_mid - 0.5), 0.0, 1.0);
+        if (dash >= period) {
+            return hx * hy;
+        }
+        float a = local.x + pattern.z - dash * 0.5;
+        float m = a - period * floor(a / period + 0.5);
+        float dh = dash * 0.5;
+        float cx = clamp(min(dh, m + 0.5) - max(-dh, m - 0.5), 0.0, 1.0);
+        return cx * hx * hy;
+    }
+    float amp = max(pattern.y, 0.0);
+    float half_p = period * 0.5;
+    float quarter_p = period * 0.25;
+    float k = 6.2831853 / period;
+    float x = local.x + pattern.z;
+    float u = x - period * floor(x / period);
+    float y = y_mid;
+    if (u >= half_p) {
+        u = u - half_p;
+        y = -y;
+    }
+    if (u > quarter_p) {
+        u = half_p - u;
+    }
+    float hm = quarter_p * 0.5;
+    float t = 0.0;
+    float best = u * u + y * y;
+    float dy1 = amp * 0.70710678 - y;
+    float d1 = (hm - u) * (hm - u) + dy1 * dy1;
+    if (d1 < best) {
+        best = d1;
+        t = hm;
+    }
+    float dy2 = amp - y;
+    float d2 = (quarter_p - u) * (quarter_p - u) + dy2 * dy2;
+    if (d2 < best) {
+        best = d2;
+        t = quarter_p;
+    }
+    float dy3 = -amp * 0.70710678 - y;
+    float d3 = (-hm - u) * (-hm - u) + dy3 * dy3;
+    if (d3 < best) {
+        t = -hm;
+    }
+    float s0 = sin(k * t);
+    float c0 = cos(k * t);
+    float f0 = amp * s0 - y;
+    float fp0 = amp * k * c0;
+    t = clamp(t - ((t - u) + f0 * fp0) / (1.0 + fp0 * fp0), -quarter_p, quarter_p);
+    float s1 = sin(k * t);
+    float c1 = cos(k * t);
+    float f1 = amp * s1 - y;
+    float fp1 = amp * k * c1;
+    t = clamp(t - ((t - u) + f1 * fp1) / (1.0 + fp1 * fp1), -quarter_p, quarter_p);
+    float dist = length(vec2(t - u, amp * sin(k * t) - y));
+    return clamp(0.5 - (dist - r), 0.0, 1.0) * weight * hx;
+}
+
 float dash_cov(float s, float total, vec3 d) {
     float nominal = d.x + d.y;
     float k = max(total, 0.001) / (max(floor(total / nominal + 0.5), 1.0) * nominal);
@@ -418,9 +568,108 @@ float box_cov(vec2 p, vec2 halfSize, vec4 radii) {
     return clamp(0.5 - sd_rounded(p, halfSize, radii), 0.0, 1.0);
 }
 
+#ifdef RUNE_BLUR_ATLAS
+// Work and composite quads share Rune's eight-slot instance stride. Keep
+// bilinear taps inside each tile, with analytical zero outside its edges.
+vec4 atlasRead(vec2 local, vec4 src) {
+    vec2 edge = clamp(local + 0.5, 0.0, 1.0) * clamp(src.zw + 0.5 - local, 0.0, 1.0);
+    vec2 sampleAt = src.xy + clamp(local, vec2(0.5), src.zw - 0.5);
+    vec2 uv = sampleAt / vec2(textureSize(uImageAtlas, 0));
+    return textureLod(uImageAtlas, vec2(uv.x, 1.0 - uv.y), 0.0) * (edge.x * edge.y);
+}
+vec4 atlasRow(vec2 p) {
+    vec4 c = atlasRead(p, vUV) * vParams.z;
+    vec2 a = vec2(vBorder.x, 0.0);
+    c += (atlasRead(p + a, vUV) + atlasRead(p - a, vUV)) * vBorder.y;
+    if (vBorder.w > 0.0) {
+        vec2 b = vec2(vBorder.z, 0.0);
+        c += (atlasRead(p + b, vUV) + atlasRead(p - b, vUV)) * vBorder.w;
+    }
+    return c;
+}
+vec4 atlasComposite(vec2 p, vec2 screen) {
+    vec4 c;
+    if (vParams.z > 0.0) {
+        c = atlasRow(p) * vParams.z;
+        vec2 a = vec2(0.0, vBorder.x);
+        c += (atlasRow(p + a) + atlasRow(p - a)) * vBorder.y;
+        if (vBorder.w > 0.0) {
+            vec2 b = vec2(0.0, vBorder.z);
+            c += (atlasRow(p + b) + atlasRow(p - b)) * vBorder.w;
+        }
+    } else {
+        ivec2 pixel = ivec2(floor(p) + vUV.xy);
+        pixel.y = textureSize(uImageAtlas, 0).y - 1 - pixel.y;
+        c = texelFetch(uImageAtlas, pixel, 0);
+    }
+    float mask = clip_alpha_stops(screen, vClip, vFade, uFadeStops);
+    if (vRadii.w > 0.0) {
+        float mid = (vRadii.z + vRadii.w) * 0.5;
+        mask *= clamp((length(screen - vRadii.xy) - mid) / max(vRadii.w - vRadii.z, 1.0) + 0.5, 0.0, 1.0);
+    }
+    return c * (vFill.a * mask);
+}
+vec4 atlasAxis(vec2 p, vec2 axis) {
+    vec4 c = atlasRead(p, vRadii);
+    if (vParams.w < 0.0) {
+        c *= vFill.y;
+        int radius = min(48, int(vFill.z + 0.5));
+        for (int i = 1; i <= radius; i += 2) {
+            float x = float(i);
+            float a = exp(x * x * vFill.x);
+            float b = i < radius ? exp((x + 1.0) * (x + 1.0) * vFill.x) : 0.0;
+            if (a + b > 0.0) {
+                vec2 d = axis * (x + b / (a + b));
+                c += (atlasRead(p + d, vRadii) + atlasRead(p - d, vRadii)) * ((a + b) * vFill.y);
+            }
+        }
+        return c;
+    }
+    c *= vFill.x;
+    vec2 taps[5] = vec2[5](vFill.yz, vec2(vFill.w, vBorder.x), vBorder.yz,
+                           vec2(vBorder.w, vParams.x), vParams.yz);
+    for (int i = 0; i < 5; ++i) {
+        if (float(i) >= vParams.w) break;
+        vec2 d = axis * taps[i].x;
+        c += (atlasRead(p + d, vRadii) + atlasRead(p - d, vRadii)) * taps[i].y;
+    }
+    return c;
+}
 void main() {
+    vec2 screen = vec2(gl_FragCoord.x, uViewport.y - gl_FragCoord.y) + uOrigin;
+    vec2 p = screen - vRect.xy;
+    if (any(lessThan(p, vec2(0))) || any(greaterThanEqual(p, vRect.zw))) discard;
+    if (uInLayer == 4) {
+        outColor = atlasComposite(p, screen);
+    } else if (uInLayer == 2) {
+        vec2 scale = vRadii.zw / vRect.zw;
+        vec2 lo = (p - 0.5) * scale, hi = (p + 0.5) * scale;
+        ivec2 end = min(ivec2(vRadii.zw), ivec2(ceil(hi)));
+        vec4 color = vec4(0.0);
+        for (int y = max(0, int(floor(lo.y))); y < end.y; ++y) {
+            float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
+            for (int x = max(0, int(floor(lo.x))); x < end.x; ++x) {
+                float wx = min(hi.x, float(x + 1)) - max(lo.x, float(x));
+                ivec2 pixel = ivec2(vRadii.xy) + ivec2(x, y);
+                pixel.y = textureSize(uImageAtlas, 0).y - 1 - pixel.y;
+                color += texelFetch(uImageAtlas, pixel, 0) * (wx * wy);
+            }
+        }
+        outColor = color / (scale.x * scale.y);
+    } else if (uInLayer == 3) {
+        outColor = atlasRead(p * (vRadii.zw / vRect.zw), vRadii);
+    } else {
+        outColor = atlasAxis(p, uInLayer == 0 ? vec2(1, 0) : vec2(0, 1));
+    }
+}
+#else
+void main() {
+#ifdef RUNE_INLINE_CUTOUT
+    float kind = vParams.y == 7.0 ? 7.0 : 0.0;
+#else
     float kind = vParams.y;
-#ifdef RUNE_OUTLINES
+#endif
+#if defined(RUNE_OUTLINES) || defined(RUNE_ATLAS_LCD)
     vec4 lcdCoverage = vec4(0.0);
 #endif
     if (kind > 11.5) discard;
@@ -429,18 +678,20 @@ void main() {
     vec4 col = vec4(0.0);
     // Fragment position is the rasterizer's exact pixel centre; interpolated `vPoint` drifts by
     // subpixel ULPs on some drivers. Only rotated glyphs need interpolated `vPoint`.
-    vec2 screen = vec2(gl_FragCoord.x, uViewport.y - gl_FragCoord.y) + uOrigin;
+    vec2 screen = vec2(gl_FragCoord.x, uViewport.y - gl_FragCoord.y) + uOrigin + uPoseProjection.xy;
 
 #ifdef RUNE_OUTLINES
     if (uAtlasFill != 0) screen.y = gl_FragCoord.y;
 #endif
     if (kind < 0.5) {
-        float d = sd_rounded(screen - center, halfSize, vRadii);
+        bool slanted = vUV.z == 0.0 && vUV.w < 0.0;
+        float d = slanted ? sd_slanted(screen - center, halfSize, vRadii, vUV.x)
+                          : sd_rounded(screen - center, halfSize, vRadii);
         float soft = max(vParams.z, 0.5);
         float bw = vParams.x;
         if (bw > 0.0) {
             vec4 w = vUV;
-            bool sides = w.z >= 0.0 && any(notEqual(w, vec4(0.0)));
+            bool sides = !slanted && w.z >= 0.0 && any(notEqual(w, vec4(0.0)));
             float inner_d = d + bw;
             if (sides) {
                 vec2 ih = max(halfSize - vec2(w.y + w.w, w.x + w.z) * 0.5, vec2(0.0));
@@ -448,7 +699,7 @@ void main() {
                 vec4 cut = vec4(max(w.x, w.w), max(w.x, w.y), max(w.z, w.y), max(w.z, w.w));
                 inner_d = sd_rounded(screen - ic, ih, sign(vRadii) * max(abs(vRadii) - cut, vec4(0.0)));
             }
-            col = border_over(vFill, vBorder, d, inner_d, soft, bw, vParams.w, !sides && any(notEqual(vRadii, vec4(0.0))));
+            col = border_over(vFill, vBorder, d, inner_d, soft, bw, vParams.w, !sides && (slanted || any(notEqual(vRadii, vec4(0.0)))));
         } else {
             col = vFill * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
         }
@@ -461,7 +712,8 @@ void main() {
             col = col * clamp(0.5 + sd_rounded(screen - (vRect.xy + vUV.xy + hole), hole, vec4(vRadii.w)), 0.0, 1.0);
         }
     } else if (kind > 6.5) {
-        float d = sd_rounded(screen - center, halfSize, vRadii);
+        float d = kind > 10.5 && vUV.z == 0.0 ? sd_slanted(screen - center, halfSize, vRadii, vUV.w)
+                                               : sd_rounded(screen - center, halfSize, vRadii);
         if (kind > 10.5) {
             float soft = max(vParams.z, 0.5);
             float cov = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
@@ -490,6 +742,8 @@ void main() {
                 float u = (t1 <= t0 + 1e-6 ? (t >= t0 ? 1.0 : 0.0) : clamp((t - t0) / (t1 - t0), 0.0, 1.0));
                 col = mix(vFill, vBorder, u) * cov;
             }
+        } else if (kind > 9.5 && vUV.w > 0.5) {
+            col = vFill * deco_line_cov(screen - vRect.xy, vRect.zw, vParams.x, vUV);
         } else if (kind > 9.5) {
             float soft = max(vParams.z, 0.5);
             float bw = vParams.x;
@@ -503,7 +757,7 @@ void main() {
             bool tinted = (flags & 2u) != 0u;
             bool nearest = (flags & 4u) != 0u;
             uint wrap = uint(max(vParams.w, 0.0) + 0.5);
-            ivec2 atlasDims = textureSize(uImageAtlas, 0);
+            ivec2 atlasDims = uFoldedAtlas.z > 0 ? uFoldedAtlas.zw : textureSize(uImageAtlas, 0);
             ivec2 atlasMax = max(atlasDims - ivec2(1), ivec2(0));
             vec4 c;
             if (wrap <= 1u) {
@@ -514,20 +768,29 @@ void main() {
                 vec2 upper = clamp(hasBounds ? vBorder.zw : max(vUV.xy, end), vec2(0.0), size);
                 vec2 lo_f = min(floor(lower + lower * 1.1920929e-7), size - 1.0);
                 vec2 hi_f = clamp(ceil(upper - upper * 1.1920929e-7) - 1.0, lo_f, size - 1.0);
-                vec2 coords = (screen - vRect.xy) / vRect.zw;
+                vec2 uv = vUV.xy + (screen - vRect.xy) * vUV.zw / vRect.zw;
                 if (nearest) {
-                    ivec2 t = clamp(ivec2(floor(vUV.xy + coords * vUV.zw)), ivec2(lo_f), ivec2(hi_f));
-                    c = image_texel(t, premultiplied);
+                    ivec2 t = clamp(ivec2(floor(uv)), ivec2(lo_f), ivec2(hi_f));
+                    c = image_texel(t, premultiplied, flags);
                 } else {
-                    vec2 pixel = clamp(vUV.xy + coords * vUV.zw - 0.5, lo_f, hi_f);
-                    ivec2 t0 = ivec2(floor(pixel));
-                    ivec2 t1 = min(t0 + ivec2(1), ivec2(hi_f));
-                    vec2 f = fract(pixel);
-                    c = mix(
-                        mix(image_texel(t0, premultiplied), image_texel(ivec2(t1.x, t0.y), premultiplied), f.x),
-                        mix(image_texel(ivec2(t0.x, t1.y), premultiplied), image_texel(t1, premultiplied), f.x),
-                        f.y
-                    );
+                    vec2 pixel = clamp(uv - 0.5, lo_f, hi_f);
+                    bool opaque = (flags & 128u) != 0u;
+                    bool tapped = false;
+                    if (uSRGBBlend != 0 && uImageLinear == 2 && (flags & 56u) == 0u &&
+                        uFoldedAtlas.z == 0 && (opaque || !premultiplied)) {
+                        c = textureLod(uImageAtlas, (pixel + 0.5) / size, 0.0);
+                        tapped = opaque || c.a >= 1.0;
+                    }
+                    if (!tapped) {
+                        ivec2 t0 = ivec2(floor(pixel));
+                        ivec2 t1 = min(t0 + ivec2(1), ivec2(hi_f));
+                        vec2 f = fract(pixel);
+                        c = mix(
+                            mix(image_texel(t0, premultiplied, flags), image_texel(ivec2(t1.x, t0.y), premultiplied, flags), f.x),
+                            mix(image_texel(ivec2(t0.x, t1.y), premultiplied, flags), image_texel(t1, premultiplied, flags), f.x),
+                            f.y
+                        );
+                    }
                 }
             } else if (vBorder.z > 0.0 && vBorder.w > 0.0) {
                 ivec2 lo = clamp(ivec2(vUV.xy), ivec2(0), atlasMax);
@@ -548,7 +811,7 @@ void main() {
                 if (nearest) {
                     ivec2 b = ivec2(floor(uv_pos));
                     ivec2 t = lo + ivec2(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                    c = image_texel(t, premultiplied);
+                    c = image_texel(t, premultiplied, flags);
                 } else {
                     vec2 local = uv_pos - vec2(0.5);
                     vec2 base = floor(local);
@@ -559,8 +822,8 @@ void main() {
                     int tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                     int ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
                     c = mix(
-                        mix(image_texel(ivec2(tx0, ty0), premultiplied), image_texel(ivec2(tx1, ty0), premultiplied), f.x),
-                        mix(image_texel(ivec2(tx0, ty1), premultiplied), image_texel(ivec2(tx1, ty1), premultiplied), f.x),
+                        mix(image_texel(ivec2(tx0, ty0), premultiplied, flags), image_texel(ivec2(tx1, ty0), premultiplied, flags), f.x),
+                        mix(image_texel(ivec2(tx0, ty1), premultiplied, flags), image_texel(ivec2(tx1, ty1), premultiplied, flags), f.x),
                         f.y
                     );
                 }
@@ -571,6 +834,16 @@ void main() {
             if (tinted) {
                 col = vFill * (c.a * cov);
             } else {
+                if (uSRGBBlend == 0) c.rgb = image_linear_srgb(c.rgb, flags);
+                if ((flags & 64u) != 0u) {
+                    if (uSRGBBlend != 0) {
+                        c.rgb = max(vec3(c.a) - c.rgb, vec3(0.0));
+                    } else if (c.a > 0.0) {
+                        vec3 x = clamp(c.rgb / c.a, 0.0, 1.0);
+                        vec3 inv = 1.0 - mix(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, 12.92 * x, lessThanEqual(x, vec3(0.0031308)));
+                        c.rgb = mix(pow((inv + 0.055) / 1.055, vec3(2.4)), inv / 12.92, lessThanEqual(inv, vec3(0.04045))) * c.a;
+                    }
+                }
                 col = c * (vFill.a * cov);
             }
         }
@@ -606,13 +879,16 @@ void main() {
         bool rotated = vParams.x != 0.0;
         vec2 glyphPoint = rotated ? vPoint : screen;
         if (any(lessThan(glyphPoint, vRect.xy)) || any(greaterThanEqual(glyphPoint, vRect.xy + vRect.zw))) discard;
-        ivec2 atlasDims = textureSize(uGlyphAtlas, 0);
+        ivec2 atlasDims = uFoldedAtlas.x > 0 ? uFoldedAtlas.xy : textureSize(uGlyphAtlas, 0);
         ivec2 maxCoord = max(atlasDims - ivec2(1), ivec2(0));
         float cov;
+#if defined(RUNE_OUTLINES) || defined(RUNE_ATLAS_LCD)
 #ifdef RUNE_OUTLINES
         if (vRadii.w > 0.0) {
             cov = outline_glyph(vRect, vRadii, vBorder, vParams, vUV, glyphPoint, lcdCoverage);
-        } else if (vRadii.x >= 0.5 && vUV.z == 0.0 && !rotated) {
+        } else
+#endif
+        if (vRadii.x > 0.5 && !(vUV.z > 0.0) && !rotated) {
             int lcdMode = int(floor(vRadii.x + 0.5));
             bool vertical = (lcdMode == 3 || lcdMode == 4);
             bool bgr = (lcdMode == 2 || lcdMode == 4);
@@ -625,9 +901,9 @@ void main() {
             ivec2 texel = vertical ? (origin + ivec2(offset.x, offset.y * 3)) : (origin + ivec2(offset.x * 3, offset.y));
             ivec2 texStep = vertical ? ivec2(0, 1) : ivec2(1, 0);
             vec3 spatial = vec3(
-                texelFetch(uGlyphAtlas, clamp(texel, lo, hi), 0).r,
-                texelFetch(uGlyphAtlas, clamp(texel + texStep, lo, hi), 0).r,
-                texelFetch(uGlyphAtlas, clamp(texel + 2 * texStep, lo, hi), 0).r);
+                glyph_texel(clamp(texel, lo, hi)),
+                glyph_texel(clamp(texel + texStep, lo, hi)),
+                glyph_texel(clamp(texel + 2 * texStep, lo, hi)));
             vec3 channels = bgr ? spatial.bgr : spatial;
             lcdCoverage = vec4(channels, 1.0);
             cov = (channels.x + channels.y + channels.z) / 3.0;
@@ -639,14 +915,14 @@ void main() {
             vec2 local = (p - vRect.xy) * span / max(vRect.zw, vec2(1e-5)) - vec2(0.5);
             ivec2 uv = ivec2(vUV.xy + floor(local));
             vec2 f = fract(local);
-            float a00 = texelFetch(uGlyphAtlas, clamp(uv, ivec2(0), maxCoord), 0).r;
-            float a10 = texelFetch(uGlyphAtlas, clamp(uv + ivec2(1, 0), ivec2(0), maxCoord), 0).r;
-            float a01 = texelFetch(uGlyphAtlas, clamp(uv + ivec2(0, 1), ivec2(0), maxCoord), 0).r;
-            float a11 = texelFetch(uGlyphAtlas, clamp(uv + ivec2(1, 1), ivec2(0), maxCoord), 0).r;
+            float a00 = glyph_texel(clamp(uv, ivec2(0), maxCoord));
+            float a10 = glyph_texel(clamp(uv + ivec2(1, 0), ivec2(0), maxCoord));
+            float a01 = glyph_texel(clamp(uv + ivec2(0, 1), ivec2(0), maxCoord));
+            float a11 = glyph_texel(clamp(uv + ivec2(1, 1), ivec2(0), maxCoord));
             cov = mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
         } else {
             ivec2 texel = clamp(ivec2(vUV.xy + floor(screen - vRect.xy)), ivec2(0), maxCoord);
-            cov = texelFetch(uGlyphAtlas, texel, 0).r;
+            cov = glyph_texel(texel);
         }
         if (vParams.w < 0.0) {
             col = vec4(roundEven(cov * 255.0) / 255.0);
@@ -655,6 +931,12 @@ void main() {
         }
     }
     float clipAlpha = clip_alpha_stops(screen, vClip, vFade, uFadeStops);
+#ifdef RUNE_INLINE_CUTOUT
+    uvec4 layerFade = uvec4(uCutout[1]) | (uvec4(uCutout[2]) << 16u);
+    float coverage = cutout_coverage(screen, uCutout[3]) * cutout_coverage(screen, uCutout[4])
+        * cutout_coverage(screen, uCutout[5]) * cutout_coverage(screen, uCutout[6]);
+    clipAlpha *= clip_alpha_stops(screen, uCutout[0], layerFade, uFadeStops) * coverage;
+#endif
     vec4 source = col * clipAlpha;
     bool flatFill = kind == 0.0 && vParams.x == 0.0 && vFill.a > 0.0 && vFill.a < 1.0;
     bool grayMask = kind == 2.0 && vRadii.w == 0.0 && vRadii.x == 0.0
@@ -686,3 +968,4 @@ void main() {
     }
 #endif
 }
+#endif // RUNE_BLUR_ATLAS

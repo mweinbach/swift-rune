@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8"><title>Cleared ground draw ranges</title><pre id="result">Running…</pre>
+<script type="module">
+import { RuneWebGL, loadRuneShaders } from '../../Sources/Rune/Resources/Web/rune-webgl.mjs';
+import { RuneWebGPU } from '../../Sources/Rune/Resources/Web/rune-webgpu.mjs';
+import { pagedPacket } from './image-page-scene.mjs';
+
+async function verify(api) {
+    const canvas = document.createElement('canvas');
+    const driver = api === 'gl' ? new RuneWebGL(canvas, await loadRuneShaders()) : await RuneWebGPU.create(canvas);
+    const reader = new OffscreenCanvas(32, 32).getContext('2d', {willReadFrequently:true});
+    const rect = (bounds, color) => {
+        const data = new Float32Array(32);
+        data.set(bounds); data.set(color,8); data.set([0,0,0,1],16); data.set([0,0,32,32],24);
+        return data;
+    };
+    const ground = rect([0,0,32,32], [0.5,0.75,0.25,1]);
+    const patch = rect([6,8,20,9], [0,1,0,1]);
+    const original = driver.instanceUploads.forEachRun.bind(driver.instanceUploads);
+    let drawn;
+    driver.instanceUploads.forEachRun = (start, count, ...rest) => {
+        drawn.push([start, count]);
+        return original(start, count, ...rest);
+    };
+    const check = (srgbBlend, same, expected) => {
+        const packet = pagedPacket({width:32,height:32,instances:[ground,patch],glyphs:[255],
+            pages:[{width:1,height:1,data:[0,0,0,0]}]});
+        new Float32Array(packet.buffer,36,4).set(same ? ground.slice(8,12) : [0,0,0,1]);
+        if (!srgbBlend) packet[12] &= ~1;
+        drawn = [];
+        driver.draw(packet.buffer,0,packet.length);
+        if (JSON.stringify(drawn) !== JSON.stringify([expected])) throw Error(api+' draws '+JSON.stringify(drawn));
+        reader.drawImage(canvas,0,0);
+        const pixels = reader.getImageData(0,0,32,32).data;
+        if (pixels[(10*32+10)*4+1] !== 255 || pixels[0] < 120) throw Error(api+' missing color');
+        return pixels;
+    };
+    try {
+        for (const gamma of [true, false]) {
+            // WebGPU's sRGB view reinterprets an unorm texture, so retain
+            // the full draw in that case even though these colors match.
+            const same = check(gamma,true,api === 'gpu' && !gamma ? [0,2] : [1,1]);
+            const different = check(gamma,false,[0,2]);
+            if (same.some((channel,i) => channel !== different[i])) throw Error(api+' changed output');
+        }
+        return driver.info.renderer;
+    } finally { driver.dispose(); }
+}
+try {
+    const gl = await verify('gl'), gpu = await verify('gpu');
+    document.querySelector('#result').textContent = 'PASS '+JSON.stringify({gl,gpu});
+} catch(e) { document.querySelector('#result').textContent = 'FAIL '+e.stack; }
+</script>

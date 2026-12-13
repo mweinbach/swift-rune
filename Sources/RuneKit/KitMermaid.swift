@@ -12,6 +12,15 @@ public enum KitMermaid {
     /// Re-export of `RuneMermaid`'s searchable prepared layout (`rune_kit::mermaid::DrawingModel`).
     public typealias DrawingModel = MermaidDrawingModel
 
+    /// Configure the optional browser diagram parser before its first use.
+    public static func setWebMermaidURL(_ url: String) { RuneMermaid.setWebMermaidURL(url) }
+
+    public static func setWebWaker(_ wake: @escaping @Sendable () -> Void) {
+        RuneMermaid.setWebWaker(wake)
+    }
+
+    public static func webReadyGeneration() -> UInt64 { RuneMermaid.webReadyGeneration() }
+
     /// Whether `source` parses as a supported Mermaid diagram.
     public static func supported(_ source: String) -> Bool {
         supportedMermaid(source)
@@ -133,16 +142,23 @@ public enum KitMermaid {
         RuneMermaid.tryRenderSvgBare(source, style: style.mermaidTheme())
     }
 
-    static func diagram<State>(_ source: String, style: MarkdownStyle, streaming: Bool, open: Bool) -> El<State>? {
+    static func diagram<State>(_ source: String, style: MarkdownStyle, streaming: Bool, open: Bool,
+                               fence: FenceId? = nil) -> El<State>? {
         let theme = style.mermaidTheme()
         let interaction = (hover(style.diagram), style.diagram.hover)
         let card: El<State>?
-        if !streaming {
-            card = renderMermaid(source, theme: theme, hover: interaction)
-        } else if open {
-            card = renderMermaidStreaming(source, theme: theme, hover: interaction)
+        if streaming && open {
+            if let fence {
+                let result: Result<FenceDrawing<State>, MermaidError> = tryRenderStreamingFence(
+                    source, style: theme, hover: interaction.0, color: interaction.1, fence: fence)
+                card = try? result.get().el
+            } else {
+                card = renderMermaidStreaming(source, theme: theme, hover: interaction)
+            }
         } else {
-            card = renderMermaidStreamed(source, theme: theme, hover: interaction)
+            if let fence { forgetFence(fence) }
+            card = streaming ? renderMermaidStreamed(source, theme: theme, hover: interaction)
+                : renderMermaid(source, theme: theme, hover: interaction)
         }
         return card.map { figure($0, source: source) }
     }

@@ -411,13 +411,14 @@ public final class HotFileWatcher: @unchecked Sendable {
             let fd = inotify_init1(Int32(IN_NONBLOCK | IN_CLOEXEC))
             guard fd >= 0 else { return }
             inotifyFd = fd
-            let mask = UInt32(IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM)
+            let mask = UInt32(IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM
+                              | IN_DONT_FOLLOW | IN_ONLYDIR)
             var addedAny = false
             for target in targets {
                 let rootDir = target.isDirectory
                     ? target.resolvedPath
                     : URL(fileURLWithPath: target.resolvedPath).deletingLastPathComponent().path
-                if addInotifyTree(dir: rootDir, mask: mask) {
+                if addInotifyTree(dir: rootDir, mask: mask, recursive: target.isDirectory) {
                     addedAny = true
                 }
             }
@@ -440,21 +441,32 @@ public final class HotFileWatcher: @unchecked Sendable {
         return succeeded
     }
 
-    private func addInotifyTree(dir: String, mask: UInt32) -> Bool {
-        let wd = inotify_add_watch(inotifyFd, dir, mask)
-        guard wd >= 0 else { return false }
-        watchDescriptors[wd] = dir
+    private func addInotifyTree(dir: String, mask: UInt32, recursive: Bool = true, reportExisting: Bool = false) -> Bool {
         let fm = FileManager.default
-        if let entries = try? fm.contentsOfDirectory(atPath: dir) {
-            for entry in entries where !options.ignoredComponents.contains(entry) {
-                let child = (dir as NSString).appendingPathComponent(entry)
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: child, isDirectory: &isDir), isDir.boolValue {
-                    _ = addInotifyTree(dir: child, mask: mask)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        var pending = [dir], visited = Set<Int32>()
+        while let path = pending.popLast() {
+            let wd = inotify_add_watch(inotifyFd, path, mask)
+            guard wd >= 0, visited.insert(wd).inserted else { continue }
+            watchDescriptors[wd] = path
+            // A file target needs its parent for atomic renames, never its
+            // siblings' trees. Directory watches must not follow symlinks
+            // into a dependency cache or back to an ancestor.
+            guard recursive,
+                  let entries = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: path, isDirectory: true),
+                                                            includingPropertiesForKeys: Array(keys)) else { continue }
+            for entry in entries where !options.ignoredComponents.contains(entry.lastPathComponent) {
+                guard let attributes = try? entry.resourceValues(forKeys: keys), attributes.isSymbolicLink != true else { continue }
+                if attributes.isDirectory == true {
+                    pending.append(entry.path)
+                } else if reportExisting && attributes.isRegularFile == true {
+                    // Editors can move a populated tree into the watch or
+                    // write files before the directory watch is installed.
+                    enqueueEvent(path: entry.path, kind: .created)
                 }
             }
         }
-        return true
+        return !visited.isEmpty
     }
 
     private func drainInotify(mask: UInt32) {
@@ -475,11 +487,16 @@ public final class HotFileWatcher: @unchecked Sendable {
                     let trimmed = slice.prefix(while: { $0 != 0 })
                     name = String(decoding: trimmed, as: UTF8.self)
                 }
-                if let dir = watchDescriptors[ev.wd], !name.isEmpty {
+                if (ev.mask & UInt32(IN_IGNORED)) != 0 {
+                    watchDescriptors.removeValue(forKey: ev.wd)
+                } else if let dir = watchDescriptors[ev.wd], !name.isEmpty {
                     let fullPath = (dir as NSString).appendingPathComponent(name)
                     if (ev.mask & UInt32(IN_ISDIR)) != 0, (ev.mask & UInt32(IN_CREATE | IN_MOVED_TO)) != 0 {
-                        if !options.ignoredComponents.contains(name) {
-                            _ = addInotifyTree(dir: fullPath, mask: mask)
+                        if !options.ignoredComponents.contains(name), targets.contains(where: {
+                            $0.isDirectory && (dir == $0.resolvedPath || dir.hasPrefix($0.resolvedPath + "/"))
+                        }) {
+                            _ = addInotifyTree(dir: fullPath, mask: mask, reportExisting: true)
+                            if options.extensions == nil { enqueueEvent(path: fullPath, kind: .created) }
                         }
                     } else {
                         let kind: HotFileEvent.Kind

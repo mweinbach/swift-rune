@@ -6,14 +6,6 @@ import Foundation
 /// return the process-shared in-memory store instead of the OS credential store.
 public let credentialMemoryEnv: String = "RUNE_CREDENTIALS"
 
-extension Credential {
-    /// Secret bytes copied as `Data`.
-    public var secretData: Data { Data(secret) }
-
-    /// UTF-8 decoding of the secret bytes, if valid UTF-8.
-    public var secretString: String? { String(bytes: secret, encoding: .utf8) }
-}
-
 /// Process-local headless flag so headless entry points (`--snap`, `--script`, `--tree`,
 /// `--html`, `App.headlessRuntime`) never touch the user's real OS Keychain / Credential Manager.
 internal final class CredentialsHeadlessFlag: @unchecked Sendable {
@@ -21,13 +13,37 @@ internal final class CredentialsHeadlessFlag: @unchecked Sendable {
 
     private let lock = NSLock()
     private var noted: Bool = false
+    private var activeScopes = 0
+    private static let scopeKey = "rune.headlessRuntime"
+
+    private var inHeadlessScope: Bool {
+        RuneExecutionContext.locals[Self.scopeKey] != nil
+    }
+
+    /// Standalone open/reveal calls can arrive on workers with no local
+    /// launch context. Other desktop services only consult the caller's scope.
+    var anyScopedHeadlessActive: Bool { lock.withLock { activeScopes > 0 } }
+
+    func withHeadlessScope<R>(_ body: () throws -> R) rethrows -> R {
+        let locals = RuneExecutionContext.locals
+        let outer = locals[Self.scopeKey]
+        locals[Self.scopeKey] = true
+        lock.withLock { activeScopes += 1 }
+        defer {
+            lock.withLock { activeScopes -= 1 }
+            locals[Self.scopeKey] = outer
+        }
+        return try body()
+    }
 
     func noteHeadlessRuntime() {
+        guard !inHeadlessScope else { return }
         lock.withLock { noted = true }
+        setHeadlessAudio(true)
     }
 
     var isHeadlessRuntimeNoted: Bool {
-        lock.withLock { noted }
+        inHeadlessScope || lock.withLock { noted }
     }
 
     func resetForTests() {
@@ -39,23 +55,39 @@ internal final class CredentialsHeadlessFlag: @unchecked Sendable {
 /// `Credentials.system()`.
 internal final class MemoryCredentialStore: @unchecked Sendable {
     private let lock = NSLock()
-    private var entries: [String: Credential] = [:]
+    // Rust compares service and account names byte for byte. Swift String equality would
+    // merge distinct spellings such as composed and decomposed accents.
+    private var entries: [[UInt8]: [[UInt8]: Credential]] = [:]
 
-    func write(service: String, account: String, secret: [UInt8]) {
+    func write(service: String, account: String, secret: [UInt8], exact: Bool = false) {
         lock.withLock {
-            entries[service] = Credential(account: account, secret: secret)
+            let service = Array(service.utf8)
+            let key = Array(account.utf8)
+            let item = Credential(account: account, secret: secret)
+            if exact {
+                entries[service, default: [:]][key] = item
+            } else {
+                entries[service] = [key: item]
+            }
         }
     }
 
-    func read(service: String) -> Credential? {
+    func read(service: String, account: String? = nil) -> Credential? {
         lock.withLock {
-            entries[service]
+            guard let accounts = entries[Array(service.utf8)] else { return nil }
+            if let account { return accounts[Array(account.utf8)] }
+            guard let key = accounts.keys.min(by: { $0.lexicographicallyPrecedes($1) }) else { return nil }
+            return accounts[key]
         }
     }
 
-    func delete(service: String) {
+    func delete(service: String, account: String? = nil) -> Bool {
         lock.withLock {
-            _ = entries.removeValue(forKey: service)
+            let service = Array(service.utf8)
+            guard let account else { return entries.removeValue(forKey: service) != nil }
+            let removed = entries[service]?.removeValue(forKey: Array(account.utf8))
+            if entries[service]?.isEmpty == true { entries[service] = nil }
+            return removed != nil
         }
     }
 
@@ -68,9 +100,10 @@ internal final class MemoryCredentialStore: @unchecked Sendable {
 
 /// Platform-backed or in-memory credential store (`rune::credentials::Credentials`).
 ///
-/// Keyed by a service name (e.g. `"com.example.app.api"`), holding one account name and
-/// secret bytes per service. Writing replaces any existing credential for that service;
-/// failed writes leave the existing credential untouched.
+/// Use the service-only operations for a single account. Windows stores
+/// service and exact-account targets separately. Linux cleans up older
+/// unlocked duplicates after a successful write. For several accounts, use `writeAccount`, `readAccount` and `deleteAccount`
+/// consistently. Failed writes leave the previous credential untouched.
 ///
 /// All methods may block on OS prompts when backed by `.system` — invoke them off the UI thread.
 public struct Credentials: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -102,29 +135,11 @@ public struct Credentials: Sendable, CustomStringConvertible, CustomDebugStringC
     internal static func shouldUseMemoryStore(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        if isHeadlessRuntimeNoted { return true }
-        if environment[credentialMemoryEnv] == "memory" { return true }
-        if isRunningUnderXCTest(environment: environment) { return true }
-        return false
+        DesktopServicesHeadless.isHeadless(memoryEnv: credentialMemoryEnv, environment: environment)
     }
 
-    private static func isRunningUnderXCTest(environment: [String: String]) -> Bool {
-        if environment["XCTestConfigurationFilePath"] != nil
-            || environment["XCTestBundlePath"] != nil
-            || environment["SWIFTPM_TEST_RUN"] != nil {
-            return true
-        }
-        #if canImport(ObjectiveC)
-        if NSClassFromString("XCTestCase") != nil {
-            return true
-        }
-        #endif
-        return false
-    }
-
-    /// The platform's credential store (Keychain on macOS/iOS, Credential Manager on Windows,
-    /// Secret Service on Linux); under headless runs, tests, or `RUNE_CREDENTIALS=memory`,
-    /// returns one in-memory store shared by the process (`Credentials::system`).
+    /// Uses the platform credential store when available. Tests, headless runs and
+    /// `RUNE_CREDENTIALS=memory` share a process-local in-memory store.
     public static func system(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Credentials {
@@ -201,14 +216,59 @@ public struct Credentials: Sendable, CustomStringConvertible, CustomDebugStringC
         }
     }
 
-    /// Removes the credential stored for `service`; missing items succeed (`Credentials::delete`).
-    public func delete(service: String) throws {
-        if case .failure(let err) = Self.validateService(service) { throw err }
+    /// Removes the service and reports whether a credential was present.
+    @discardableResult
+    public func delete(service: String) throws -> Bool {
+        try Self.validateService(service).get()
         switch store {
         case .memory(let mem):
-            mem.delete(service: service)
+            return mem.delete(service: service)
         case .system:
-            try SystemCredentialBackend.delete(service: service)
+            return try SystemCredentialBackend.delete(service: service)
+        }
+    }
+
+    /// Replaces just this account. Other accounts under the service are preserved.
+    public func writeAccount(service: String, account: String, secret: [UInt8]) throws {
+        try Self.validateService(service).get()
+        try Self.validateService(account).get()
+        switch store {
+        case .memory(let mem):
+            mem.write(service: service, account: account, secret: secret, exact: true)
+        case .system:
+            try SystemCredentialBackend.write(service: service, account: account, secret: secret, exact: true)
+        }
+    }
+
+    public func writeAccount(service: String, account: String, secret: Data) throws {
+        try writeAccount(service: service, account: account, secret: Array(secret))
+    }
+
+    public func writeAccount(service: String, account: String, secretString: String) throws {
+        try writeAccount(service: service, account: account, secret: Array(secretString.utf8))
+    }
+
+    public func readAccount(service: String, account: String) throws -> Credential? {
+        try Self.validateService(service).get()
+        try Self.validateService(account).get()
+        switch store {
+        case .memory(let mem):
+            return mem.read(service: service, account: account)
+        case .system:
+            return try SystemCredentialBackend.read(service: service, account: account)
+        }
+    }
+
+    /// Deletes the exact pair without reading its secret. Missing items return false.
+    @discardableResult
+    public func deleteAccount(service: String, account: String) throws -> Bool {
+        try Self.validateService(service).get()
+        try Self.validateService(account).get()
+        switch store {
+        case .memory(let mem):
+            return mem.delete(service: service, account: account)
+        case .system:
+            return try SystemCredentialBackend.delete(service: service, account: account)
         }
     }
 }
@@ -216,25 +276,43 @@ public struct Credentials: Sendable, CustomStringConvertible, CustomDebugStringC
 // MARK: - Platform Dispatch
 
 internal enum SystemCredentialBackend {
-    static func write(service: String, account: String, secret: [UInt8]) throws {
+    static func write(service: String, account: String, secret: [UInt8], exact: Bool = false) throws {
         #if canImport(Security)
-        try AppleKeychainCredentials.write(service: service, account: account, secret: secret)
+        try AppleKeychainCredentials.write(service: service, account: account, secret: secret, exact: exact)
+        #elseif os(Android) && canImport(CRuneAndroid)
+        try AndroidKeystore.store.write(service: service, account: account, secret: secret, exact: exact)
+        #elseif os(Linux) && canImport(CRuneLinux)
+        try LinuxSecretStore.write(service: service, account: account, secret: secret, exact: exact)
+        #elseif os(Windows) && canImport(CRuneWin32)
+        try Win32Credentials.write(service: service, account: account, secret: secret, exact: exact)
         #else
         throw CredentialError.unsupported
         #endif
     }
 
-    static func read(service: String) throws -> Credential? {
+    static func read(service: String, account: String? = nil) throws -> Credential? {
         #if canImport(Security)
-        return try AppleKeychainCredentials.read(service: service)
+        return try AppleKeychainCredentials.read(service: service, account: account)
+        #elseif os(Android) && canImport(CRuneAndroid)
+        return try AndroidKeystore.store.read(service: service, account: account)
+        #elseif os(Linux) && canImport(CRuneLinux)
+        return try LinuxSecretStore.read(service: service, account: account)
+        #elseif os(Windows) && canImport(CRuneWin32)
+        return try Win32Credentials.read(service: service, account: account)
         #else
         throw CredentialError.unsupported
         #endif
     }
 
-    static func delete(service: String) throws {
+    static func delete(service: String, account: String? = nil) throws -> Bool {
         #if canImport(Security)
-        try AppleKeychainCredentials.delete(service: service)
+        return try AppleKeychainCredentials.delete(service: service, account: account)
+        #elseif os(Android) && canImport(CRuneAndroid)
+        return try AndroidKeystore.store.delete(service: service, account: account)
+        #elseif os(Linux) && canImport(CRuneLinux)
+        return try LinuxSecretStore.delete(service: service, account: account)
+        #elseif os(Windows) && canImport(CRuneWin32)
+        return try Win32Credentials.delete(service: service, account: account)
         #else
         throw CredentialError.unsupported
         #endif

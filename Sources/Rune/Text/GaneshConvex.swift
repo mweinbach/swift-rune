@@ -951,6 +951,7 @@ internal enum GaneshConvex {
         static let curveConnectionThreshold: Float = 0.8
 
         var pts: [GPoint] = []
+        var flat: [GPoint] = []
         var coverage: [Float] = []
         var movable: [Bool] = []
         var curve: [TessCurve] = []
@@ -1027,23 +1028,24 @@ internal enum GaneshConvex {
             _ = addPt(p, 1.0, false, crv)
         }
 
-        mutating func flattened(_ out: [GPoint]) {
+        mutating func appendFlat() {
+            let out = flat
             for q in out[..<(out.count - 1)] { lineTo(q, .smooth) }
             lineTo(out[out.count - 1], out.count == 1 ? .sharp : .indeterminate)
         }
 
         mutating func quadTo(_ p0: GPoint, _ p1: GPoint, _ p2: GPoint) {
             let maxV = GaneshConvex.maxVertices(GaneshConvex.quadraticLog2(precision: 1.0 / Self.curveTolerance, p0, p1, p2))
-            var out: [GPoint] = []
-            GaneshConvex.quadraticPoints(p0, p1, p2, tolSqd: Self.curveTolerance * Self.curveTolerance, out: &out, left: maxV)
-            flattened(out)
+            flat.removeAll(keepingCapacity: true)
+            GaneshConvex.quadraticPoints(p0, p1, p2, tolSqd: Self.curveTolerance * Self.curveTolerance, out: &flat, left: maxV)
+            appendFlat()
         }
 
         mutating func cubicTo(_ p0: GPoint, _ p1: GPoint, _ p2: GPoint, _ p3: GPoint) {
             let maxV = GaneshConvex.maxVertices(GaneshConvex.cubicLog2(precision: 1.0 / Self.curveTolerance, p0, p1, p2, p3))
-            var out: [GPoint] = []
-            GaneshConvex.cubicPoints(p0, p1, p2, p3, tolSqd: Self.curveTolerance * Self.curveTolerance, out: &out, left: maxV)
-            flattened(out)
+            flat.removeAll(keepingCapacity: true)
+            GaneshConvex.cubicPoints(p0, p1, p2, p3, tolSqd: Self.curveTolerance * Self.curveTolerance, out: &flat, left: maxV)
+            appendFlat()
         }
 
         mutating func extract(_ path: [GEl], _ ctm: GTransform) -> [RingPt]? {

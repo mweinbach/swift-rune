@@ -3,18 +3,65 @@ import RuneMotion
 
 /// What one headless run did, available to tests and hooks (`tooling::headless_run`).
 public final class HeadlessRun: @unchecked Sendable {
-    public var scriptPath: String?
-    public var events: [HeadlessTimedEvent]
-    public var scale: Float
-    public var fps: Float
-    public var size: Vec2
-    public var start: Double
-    public var frames: Int
-    public var end: Double
-    public var desktopPath: String?
-
+    // A worker can consult the run while the host is rendering or publishing
+    // a desktop window. Keep Swift's mutable report API synchronized too.
     private let lock = NSLock()
-    private var _windows: [HeadlessWindowFrame] = []
+    private var _windows: [HeadlessWindowFrame]
+    private var _scriptPath: String?
+    private var _events: [HeadlessTimedEvent]
+    private var _scale: Float
+    private var _exactFPS: Double
+    private var _size: Vec2
+    private var _start: Double
+    private var _frames: Int
+    private var _end: Double
+    private var _desktopPath: String?
+
+    public var scriptPath: String? {
+        get { lock.withLock { _scriptPath } }
+        set { lock.withLock { _scriptPath = newValue } }
+    }
+    /// Expanded in time order. A tap moves the pointer, presses, then releases.
+    /// Typing produces one key per Unicode scalar at the requested interval.
+    /// Focus a field with a tap or focus_key before typing into it.
+    public var events: [HeadlessTimedEvent] {
+        get { lock.withLock { _events } }
+        set { lock.withLock { _events = newValue } }
+    }
+    public var scale: Float {
+        get { lock.withLock { _scale } }
+        set { lock.withLock { _scale = newValue } }
+    }
+    /// Frame rate in the original Swift API's scalar type.
+    public var fps: Float {
+        get { Float(exactFPS) }
+        set { exactFPS = Double(newValue) }
+    }
+    /// The full-precision rate used to advance the capture clock.
+    public var exactFPS: Double {
+        get { lock.withLock { _exactFPS } }
+        set { lock.withLock { _exactFPS = newValue } }
+    }
+    public var size: Vec2 {
+        get { lock.withLock { _size } }
+        set { lock.withLock { _size = newValue } }
+    }
+    public var start: Double {
+        get { lock.withLock { _start } }
+        set { lock.withLock { _start = newValue } }
+    }
+    public var frames: Int {
+        get { lock.withLock { _frames } }
+        set { lock.withLock { _frames = newValue } }
+    }
+    public var end: Double {
+        get { lock.withLock { _end } }
+        set { lock.withLock { _end = newValue } }
+    }
+    public var desktopPath: String? {
+        get { lock.withLock { _desktopPath } }
+        set { lock.withLock { _desktopPath = newValue } }
+    }
 
     public init(
         scriptPath: String? = nil,
@@ -28,15 +75,15 @@ public final class HeadlessRun: @unchecked Sendable {
         desktopPath: String? = nil,
         windows: [HeadlessWindowFrame] = []
     ) {
-        self.scriptPath = scriptPath
-        self.events = events
-        self.scale = scale
-        self.fps = fps
-        self.size = size
-        self.start = start
-        self.frames = frames
-        self.end = end
-        self.desktopPath = desktopPath
+        self._scriptPath = scriptPath
+        self._events = events
+        self._scale = scale
+        self._exactFPS = Double(fps)
+        self._size = size
+        self._start = start
+        self._frames = frames
+        self._end = end
+        self._desktopPath = desktopPath
         self._windows = windows
     }
 
@@ -65,13 +112,12 @@ public final class HeadlessRun: @unchecked Sendable {
         let snapshot = _windows
         lock.unlock()
 
-        var latest: [String: HeadlessWindowFrame] = [:]
-        var order: [String] = []
+        var latest: [TextUTF8Key: HeadlessWindowFrame] = [:]
+        var order: [TextUTF8Key] = []
         for f in snapshot where f.t <= t + 1e-9 {
-            if latest[f.key] == nil {
-                order.append(f.key)
-            }
-            latest[f.key] = f
+            let key = TextUTF8Key(f.key)
+            if latest[key] == nil { order.append(key) }
+            latest[key] = f
         }
         return order.compactMap { latest[$0] }
     }
@@ -88,7 +134,7 @@ public final class HeadlessRun: @unchecked Sendable {
 
     /// Time in seconds of the first script mark named `name`.
     public func mark(_ name: String) -> Double? {
-        marks().first(where: { $0.name == name })?.t
+        marks().first(where: { TextUTF8Key.equalBytes($0.name, name) })?.t
     }
 
     /// The time of the script's last event (marks included), or 0 without one (`headless_run.rs::script_end`).
@@ -104,6 +150,7 @@ public final class HeadlessRun: @unchecked Sendable {
 
     /// Current published headless run, if running headlessly.
     public static var current: HeadlessRun? {
+        if let scope = StartupScope.current, scope.headless { return scope.report }
         if let local = RuneExecutionContext.locals[threadLocalKey] as? HeadlessRun {
             return local
         }
@@ -116,6 +163,10 @@ public final class HeadlessRun: @unchecked Sendable {
     /// Publishes `run` as the current headless run snapshot (for tests/hooks).
     @discardableResult
     public static func publish(_ run: HeadlessRun) -> HeadlessRun {
+        if let scope = StartupScope.current, scope.headless {
+            scope.report = run
+            return run
+        }
         RuneExecutionContext.locals[threadLocalKey] = run
         globalLock.lock()
         _current = run
@@ -125,12 +176,20 @@ public final class HeadlessRun: @unchecked Sendable {
 
     /// Clears the published headless run snapshot (intended for test isolation).
     public static func clearCurrent() {
+        if let scope = StartupScope.current, scope.headless {
+            scope.report = nil
+            return
+        }
         RuneExecutionContext.locals[threadLocalKey] = nil
         globalLock.lock()
         _current = nil
         globalLock.unlock()
     }
 }
+
+/// The current invocation's capture report, visible from state initialization,
+/// setup, handlers and views. Nested fallible runs restore their caller's report.
+public func headlessRun() -> HeadlessRun? { HeadlessRun.current }
 
 /// One window's state in a headless desktop/multi-window run (`tooling::headless_run::WindowFrame`).
 public struct HeadlessWindowFrame: Sendable, Equatable {
@@ -154,7 +213,47 @@ public struct HeadlessWindowFrame: Sendable, Equatable {
 public struct HeadlessTimedEvent: Sendable, Equatable {
     public var t: Double
     public var position: HeadlessScriptPoint
-    public var event: HeadlessScriptEvent
+    public var event: HeadlessScriptEvent {
+        didSet { detail = nil }
+    }
+
+    // The existing Swift wheel and shortcut cases expose convenient summaries.
+    // Retain the complete source alongside them for playback inspection.
+    private enum Detail: Sendable, Equatable {
+        case wheel(WheelEvent)
+        case shortcut(Chord)
+        case key(PhysicalInput)
+    }
+    private var detail: Detail?
+
+    /// The original wheel delta, modifiers, gesture phase and momentum.
+    public var wheelEvent: WheelEvent? {
+        if case let .wheel(wheel) = detail { return wheel }
+        return nil
+    }
+
+    /// The registered chord, before formatting it for display.
+    public var shortcutChord: Chord? {
+        if case let .shortcut(chord) = detail { return chord }
+        return nil
+    }
+
+    /// A raw physical event or the hardware key attached to a logical key.
+    public var physicalInput: PhysicalInput? {
+        if case let .physical(input) = event { return input }
+        if case let .key(input) = detail { return input }
+        return nil
+    }
+
+    internal init(step: ScriptStep, position: HeadlessScriptPoint, event: HeadlessScriptEvent) {
+        self.init(t: step.t, position: position, event: event)
+        switch step.action {
+        case .wheel(let wheel): detail = .wheel(wheel)
+        case .shortcut(let chord): detail = .shortcut(chord)
+        case .physicalKey(let key, _, _): detail = .key(key)
+        default: break
+        }
+    }
 
     public init(t: Double, position: HeadlessScriptPoint = .relative(0, 0), event: HeadlessScriptEvent) {
         self.t = t
@@ -172,6 +271,7 @@ public enum HeadlessScriptPoint: Sendable, Equatable {
 
 public enum HeadlessPointerAction: String, Sendable, Equatable {
     case move
+    case leave
     case down
     case up
 }
@@ -179,14 +279,22 @@ public enum HeadlessPointerAction: String, Sendable, Equatable {
 public enum HeadlessScriptEvent: Sendable, Equatable {
     case pointer(HeadlessPointerAction, button: PointerButton = .primary, mods: Mods = .none)
     case pointerMotion(dx: Float, dy: Float)
+    /// Logical keys go to the focused control. In a script, cmd is the
+    /// portable primary shortcut and ctrl is the physical Control key.
+    /// A type event ignores its key target and uses the current focus.
     case keyDown(KeyEvent)
+    case keyRepeat(KeyEvent)
+    case physical(PhysicalInput)
+    case ime(Ime)
     case keyUp(KeyEvent)
     case shortcut(String)
     case menu(String)
     case popupMenu(String?)
     case fileDialog(String?)
     case fileDialogFiles([URL])
+    case userPresence(UserPresenceEvent)
     case paste(String)
+    case pasteContent(ClipboardContent)
     case scroll(dx: Float, dy: Float)
     case wheel(dx: Float, dy: Float, mods: Mods = .none)
     case magnify(MagnifyEvent)
@@ -201,6 +309,12 @@ public enum HeadlessScriptEvent: Sendable, Equatable {
     case quitRequest
     case quitRequestWithReason(QuitReason)
     case openURL(String)
+    /// OS clipboard change notification to all active windows.
+    case clipboardChange
+    case service(message: String, input: ServiceInput)
+    case share(SharedContent)
+    case prefer(HeadlessPreferences)
+    case textScale(Float)
     case openFiles([URL])
     case fileDrop(FileDropPhase)
     case awaitKey(key: String, waitS: Double)
@@ -216,65 +330,60 @@ public enum HeadlessScriptEvent: Sendable, Equatable {
 /// Process-level CLI introspection (`rune::extra_args`, `rune::is_headless`).
 public enum ToolingProcessArgs {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var _extraArgs: [String] = []
-    nonisolated(unsafe) private static var _didSetExtra = false
+    nonisolated(unsafe) private static var published: [String]?
+    nonisolated(unsafe) private static var lastParsed: [String]?
 
-    private static let knownValueFlags: Set<String> = [
-        "--snap", "--scene", "--playground", "--variant", "--crop", "--at", "--size", "--scale",
-        "--theme", "--script", "--frames", "--out", "--every", "--fps", "--strip", "--cols",
-        "--tree", "--tree-at", "--trace", "--video", "--window", "--window-script", "--desktop",
-        "--html", "--html-widths", "--html-template", "--duration", "--start", "--keys-theme",
-        "--scroll-bars", "--font-smoothing", "--time-scale", "--cpu-boot", "--cpu-boot-threads",
-    ]
-
-    private static let knownBoolFlags: Set<String> = [
-        "--list-scenes", "--list-windows", "--whole-window", "--settle", "--trace-all", "--chrome",
-        "--realtime", "--cpu", "--force-cpu", "--gpu", "--dark", "--light", "--reduced-motion",
-        "--first-pixels", "--native", "--pointer", "--help", "-h",
-    ]
-
-    /// Extracts unrecognised CLI arguments while mirroring `Args::parse_from`.
+    /// Extracts application arguments using the primary tooling parser. Keep
+    /// support for Swift's convenient --flag=value spelling in this helper.
     @discardableResult
     public static func parseSplit(_ argv: [String]) -> (known: ToolingArgs, extra: [String]) {
-        let parsed = ToolingArgs.parse(argv)
-        var extra: [String] = []
-        var i = 0
-        while i < argv.count {
-            let a = argv[i]
-            if a == "--keys" {
-                if i + 1 < argv.count, KeycapsCorner.parse(argv[i + 1]) != nil {
-                    i += 2
-                } else {
-                    i += 1
-                }
-            } else if a == "--playground" {
-                if i + 1 < argv.count, !argv[i + 1].hasPrefix("-") {
-                    i += 2
-                } else {
-                    i += 1
-                }
-            } else if knownValueFlags.contains(a) {
-                i += 2
-            } else if knownBoolFlags.contains(a) {
-                i += 1
-            } else if a.hasPrefix("--") && a.contains("=") {
-                let prefix = String(a.prefix(while: { $0 != "=" }))
-                if knownValueFlags.contains(prefix) || prefix == "--keys" || prefix == "--playground" {
-                    i += 1
-                } else {
-                    extra.append(a)
-                    i += 1
-                }
-            } else {
-                extra.append(a)
-                i += 1
+        let split = splitArguments(argv)
+        if StartupScope.current == nil { setProcessExtra(split.extra) }
+        return split
+    }
+
+    private static func splitArguments(_ argv: [String]) -> (known: ToolingArgs, extra: [String]) {
+        #if os(WASI) && !RUNE_TOOLING
+        var args = ToolingArgs()
+        args.extraArgs = argv
+        return (args, argv)
+        #else
+        var expanded = [String]()
+        var expectsValue = false
+        for token in argv {
+            if !expectsValue, let split = token.firstIndex(of: "="),
+               let flag = ToolingArgs.flag(named: String(token[..<split])), flag.value != .none {
+                expanded += [flag.name, String(token[token.index(after: split)...])]
+                continue
             }
+            expanded.append(token)
+            if !expectsValue, case .required? = ToolingArgs.flag(named: token)?.value {
+                expectsValue = true
+            } else { expectsValue = false }
         }
-        lock.lock()
-        _extraArgs = extra
-        _didSetExtra = true
-        lock.unlock()
+        var parsed = ToolingArgs.parse(expanded)
+        let extra = parsed.extraArgs.filter { $0 != "--help" && $0 != "-h" }
+        parsed.extraArgs = extra
         return (parsed, extra)
+        #endif
+    }
+
+    /// Publish application arguments without interpreting any flags. The
+    /// process retains the first array supplied, including an empty array.
+    /// An active scoped run can temporarily override the process-wide value.
+    public static func setExtraArgs(_ arguments: [String]) {
+        lock.withLock {
+            if published == nil { published = arguments }
+        }
+    }
+
+    // Plain Swift run entry points can launch several times in this process.
+    // Keep the last run inspectable after its scope unwinds, without changing
+    // arguments that an embedder explicitly published for the process.
+    static func setProcessExtra(_ extra: [String]) {
+        lock.withLock {
+            if published == nil { lastParsed = extra }
+        }
     }
 
     /// Unrecognised arguments passed to `parseSplit` (or parsed from `CommandLine.arguments`).
@@ -282,25 +391,33 @@ public enum ToolingProcessArgs {
         if let argv {
             return parseSplit(argv).extra
         }
-        lock.lock()
-        let hasSet = _didSetExtra
-        let cached = _extraArgs
-        lock.unlock()
-        if hasSet { return cached }
-        return parseSplit(Array(CommandLine.arguments.dropFirst())).extra
+        if let scope = StartupScope.current { return scope.extra }
+        if let cached = lock.withLock({ published ?? lastParsed }) { return cached }
+        // Preserve Swift's prelaunch convenience without using up the first
+        // write. Embedders can still supply their own raw arguments later.
+        #if os(WASI) && !RUNE_TOOLING
+        return []
+        #else
+        return splitArguments(Array(CommandLine.arguments.dropFirst())).extra
+        #endif
     }
 
     /// Whether the process (or supplied `argv`) asks for an offscreen/headless tooling run.
     public static func isHeadless(argv: [String]? = nil) -> Bool {
+        if argv == nil, let scope = StartupScope.current { return scope.headless }
+        #if os(WASI) && !RUNE_TOOLING
+        return false
+        #else
         let tokens = argv ?? Array(CommandLine.arguments.dropFirst())
         return ToolingArgs.parse(tokens).isHeadlessRequested
+        #endif
     }
 
     /// Resets cached extra args (for unit tests).
     public static func resetForTesting() {
-        lock.lock()
-        _extraArgs = []
-        _didSetExtra = false
-        lock.unlock()
+        lock.withLock {
+            published = nil
+            lastParsed = nil
+        }
     }
 }

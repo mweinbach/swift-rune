@@ -1,0 +1,145 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune WASI video, stream transport and WebVTT</title>
+<style>* { margin: 0 } #host { display: flex } canvas { width: 32px; height: 24px }</style>
+<div id="host"><canvas></canvas><canvas></canvas></div>
+<pre id="result">Loading the Swift video fixture…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+
+const result = document.querySelector('#result');
+const backend = new URL(location.href).searchParams.get('backend') ?? 'webgl2';
+const mounted = [], diagnostics = [];
+
+// A VP8 element with no explicit YUV color-space tag can be converted
+// differently by a browser's GL and WebGPU importers. Read an independent
+// copy through the selected API and verify that the Rune composite matches.
+async function sourcePixel(video) {
+    if (backend === 'webgl2') {
+        const gl = new OffscreenCanvas(1, 1).getContext('webgl2');
+        const texture = gl.createTexture(), fbo = gl.createFramebuffer();
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        const result = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, result);
+        gl.deleteFramebuffer(fbo);
+        gl.deleteTexture(texture);
+        return Array.from(result);
+    }
+    const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+    try {
+        const size = [video.videoWidth, video.videoHeight];
+        const texture = device.createTexture({format: 'rgba8unorm', size,
+            usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+        const buffer = device.createBuffer({size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+        device.queue.copyExternalImageToTexture({source: video}, {texture}, size);
+        const commands = device.createCommandEncoder();
+        commands.copyTextureToBuffer({texture}, {buffer, bytesPerRow: 256}, [1, 1]);
+        device.queue.submit([commands.finish()]);
+        await buffer.mapAsync(GPUMapMode.READ);
+        const result = Array.from(new Uint8Array(buffer.getMappedRange(), 0, 4));
+        buffer.unmap();
+        return result;
+    } finally { device.destroy(); }
+}
+
+// Each reactor starts its own element and caption counters at one. Exercise
+// that collision on purpose, including delivery after one host is disposed.
+async function launch(canvas) {
+    const reader = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently: true});
+    const logs = [], frames = [];
+    diagnostics.push(logs);
+    let reads = 0, maxMediaTime = 0;
+    const stdout = ConsoleStdout.lineBuffered(line => logs.push(line));
+    const wasi = new WASI(['rune-video-probe'], [], [new OpenFile(new File([])), stdout, stdout]);
+    const {instance} = await instantiateRuneBrowser(fetch('/__rune/video.wasm'),
+        {wasi_snapshot_preview1: wasi.wasiImport}, {fontDirectory: null});
+    wasi.initialize(instance);
+    const api = instance.exports;
+    let pending = false;
+    const app = mountRuneBrowser(canvas, {exports: {...api,
+        rune_web_frame() { throw Error('Unexpected CPU fallback'); },
+        rune_web_video_stream(...request) {
+            reads++;
+            return api.rune_web_video_stream(...request);
+        },
+        rune_web_video_event(count) {
+            const payload = new Uint8Array(api.memory.buffer, api.rune_web_buffer(0), count);
+            const event = JSON.parse(new TextDecoder().decode(payload));
+            if (event.kind === 'state') maxMediaTime = Math.max(maxMediaTime, event.fields[10] || event.fields[6]);
+            return api.rune_web_video_event(count);
+        },
+        rune_web_scene(time, force) {
+            const length = api.rune_web_scene(time, force);
+            pending = length > 0;
+            return length;
+        },
+        rune_web_accessibility() {
+            if (pending) {
+                reader.drawImage(canvas, canvas.width >> 1, canvas.height >> 1, 1, 1, 0, 0, 1, 1);
+                frames.push(Array.from(reader.getImageData(0, 0, 1, 1).data));
+                pending = false;
+            }
+            return api.rune_web_accessibility();
+        }
+    }}, {backend, resizeTo: null});
+    mounted.push(app);
+    await app.ready;
+    const passes = () => logs.includes('video-element 1 track 1') && logs.includes('video-cue Rune captions') &&
+        logs.includes('video-ready 32x24') && maxMediaTime > 0 &&
+        frames.filter(([r, g, b, a]) => r < g / 2 && g > 190 && b > 65 && b < 100 && a === 255).length >= 2;
+    for (const deadline = performance.now() + 12000; performance.now() < deadline && !passes();) {
+        if (logs.some(line => line.startsWith('video-error'))) break;
+        await new Promise(requestAnimationFrame);
+    }
+    const video = app.mediaElement(1);
+    if (!passes() || reads !== 1 || !(video instanceof HTMLVideoElement) || !video.muted ||
+        video.textTracks[0]?.mode !== 'hidden' || !video.src.startsWith('blob:')) {
+        throw Error('Missing playback, caption, or GPU transfer ' +
+            JSON.stringify({reads, frames: frames.slice(-6), logs: logs.slice(-6), src: video?.src, mode: video?.textTracks[0]?.mode}));
+    }
+    const expected = await sourcePixel(video);
+    const matches = pixel => pixel.every((v, i) => Math.abs(v - expected[i]) <= 2);
+    if (frames.filter(matches).length < 2) {
+        throw Error('GPU video color mismatch ' + JSON.stringify({expected, frames: frames.slice(-4)}));
+    }
+    return {app, video, reads, frames, expected, matches};
+}
+
+function checkDisposal({app, video}) {
+    app.dispose();
+    if (app.mediaElement(1) || video.hasAttribute('src') || !video.paused) throw Error('Leaked video element');
+}
+
+try {
+    const probes = await Promise.allSettled(Array.from(document.querySelectorAll('#host canvas'), launch));
+    const failed = probes.find(probe => probe.status === 'rejected');
+    if (failed) throw failed.reason;
+    const [first, second] = probes.map(probe => probe.value);
+    const {app, video, reads, frames, expected, matches} = second;
+    const src = video.src;
+    if (first.video === video || first.video.src === src) throw Error('Reactors share a player or object URL');
+    checkDisposal(first);
+    if (app.mediaElement(1) !== video || video.src !== src) throw Error('Sibling media object destroyed');
+    const previous = frames.length;
+    video.currentTime = 1.125;
+    for (const deadline = performance.now() + 6000; performance.now() < deadline;) {
+        if (frames.length > previous && matches(frames.at(-1))) break;
+        await new Promise(requestAnimationFrame);
+    }
+    if (!frames.slice(previous).some(matches)) throw Error('Sibling stopped presenting after disposal');
+    checkDisposal(second);
+    result.textContent = 'PASS ' + JSON.stringify({
+        backend, reactors: probes.length, reads, frameCount: frames.length,
+        postCloseFrames: frames.length - previous, expected, pixel: frames.at(-1)
+    });
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack + ' ' +
+        diagnostics.map(logs => logs.slice(-3).join(' / ')).join(' | ');
+} finally {
+    for (const app of mounted) app.dispose();
+}
+</script>

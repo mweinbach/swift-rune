@@ -16,9 +16,7 @@ extension El {
 extension Runtime {
     /// Whether the held press is on an `El.touchDragsAtOnce` element (`Runtime::press_drags_at_once`).
     internal func pressDragsAtOnce() -> Bool {
-        guard let path = pressedPath, let idx = nodeByPath[path], idx < flatNodes.count else { return false }
-        let handlers = flatNodes[idx].el.handlers
-        return handlers.touchAtOnce && handlers.onDrag != nil
+        pressDragSource()?.atOnce == true
     }
 }
 
@@ -40,19 +38,17 @@ extension Tx {
 /// `poll` (`ActionQueue`'s `Queued::at`). `dispatched` is the latest input a host dispatched
 /// (`Runtime.hostInput`) since the last frame that left handler work: the port's counterpart of
 /// the queued `Key`/`Press`/`PointerMove`/`Hover`/`Wheel`/`Gesture`/`Ime` actions, whose
-/// handlers already ran but whose frame has not. `sentKeys` holds one stamp per queued sent key:
+/// handlers already ran but whose frame has not. `sentKeys` holds one stamp per queued key or command:
 /// the input being dispatched when it was queued, `nil` for what timers, updates and polls
-/// queue; each runs under its own stamp. Queued clipboard replies (`Action::Paste`,
-/// `Action::ClipboardRead`) carry their stamps in `ClipboardRoutingState.replies`.
+/// queue. Each runs under its own stamp. Ordered paste reads and their buffered
+/// edits keep their stamps in `PasteQueue`, other replies in `ClipboardRoutingState`.
 internal struct QueuedInputArrivals {
     var dispatched: Double?
+    var unstamped = false
     var sentKeys: [Double?] = []
 
-    /// Whether any of them came from the user's input: they carry its arrival time
-    /// (`ActionQueue::has_input`).
-    var hasInput: Bool {
-        dispatched != nil || sentKeys.contains { $0 != nil }
-    }
+    /// A headless host can deliver user input without an event timestamp.
+    var hasInput: Bool { dispatched != nil || unstamped || !sentKeys.isEmpty }
 }
 
 /// The platform input events a host stamps with their arrival (`input::time::Kind`), split where
@@ -87,8 +83,17 @@ extension Runtime {
     /// A move over nothing that handles it, or a wheel that only scrolls, leaves nothing waiting.
     @discardableResult
     public func hostInput<R>(_ kind: HostInputKind, eventTimestamp: Double? = nil, _ body: () throws -> R) rethrows -> R {
-        let arrival = InputTime.arrival(ofEventStamped: eventTimestamp)
-        InputTime.noteDispatched()
+        let log = LiveFrameLog.current
+        let logStart = log == nil ? 0 : RuneExecutionContext.uptimeNanoseconds
+        defer { log?.input(start: logStart) }
+        let now = RuneExecutionContext.hostUptime
+        let arrival = InputTime.arrival(ofEventStamped: eventTimestamp, at: now)
+        switch kind {
+        case .wheel: InputTime.PersonInput.wheel.arrived()
+        case .magnify, .rotate, .smartMagnify: InputTime.PersonInput.gesture.arrived()
+        case .pointer, .keyPress, .keyRelease: break
+        }
+        InputTime.noteDispatched(at: now)
         let (handlersBefore, hoveredBefore, focusedBefore) = (inputHandlerRuns, primaryTargetPath(), focusedPath)
         defer {
             let hovered = primaryTargetPath()
@@ -109,25 +114,27 @@ extension Runtime {
     internal func primaryTargetPath(at point: Vec2? = nil) -> String? {
         let pos = point ?? pointerPosition
         guard pos.x > -9000, pos.y > -9000 else { return nil }
-        guard let top = hitTest(at: pos, predicate: { self.takesPrimaryInput($0) })?.node else { return nil }
-        guard top.el.isSelectable, !hasPrimaryHandler(top), top.el.textLinks.isEmpty else { return top.path }
+        guard let top = hitTest(at: pos, ignoreBlockers: true, predicate: {
+            self.takesPrimaryInput($0) && self.hoverAllowed($0) && !self.subtreeExiting($0.index)
+        })?.node else { return nil }
+        guard top.el.isSelectable, !hasPrimaryHandler(top), linkIndex(atPath: top.path, at: pos) == nil else { return top.path }
         return selectablePressReceiver(top) { self.hasPrimaryHandler($0) || $0.el.focusable }.path
     }
 
     /// A plain selectable label lets the nearest enclosing control take its press. With no
     /// such control, the label itself holds the press while a drag extends the text selection.
     internal func selectablePressReceiver(_ top: FlatNode, handles: (FlatNode) -> Bool) -> FlatNode {
-        var parent = top.parentIndex
+        var parent = top.ancestorIndex
         while let p = parent {
             let node = flatNodes[p]
-            if node.effectiveInert || node.el.isModal { break }
+            if !hoverAllowed(node) || node.el.isModal || subtreeExiting(p) { break }
             if handles(node) {
                 // A `claimsDragAxis` container leaves selectable text to select under a mouse and
                 // only claims a finger past touch slop (`hit.rs::resolve_selectable_target`, 3d05a2652).
                 if node.el._cold?.claimsDragAxis != nil && claimDragsWithPrimary(p) { break }
                 return node
             }
-            parent = node.parentIndex
+            parent = node.ancestorIndex
         }
         return top
     }
@@ -137,25 +144,43 @@ extension Runtime {
         let h = node.el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onDoubleClick != nil || h.onHover != nil
             || h.onDrag != nil || h.dragOut != nil || node.el.attachedDragOutItem != nil
-            || node.el.appDragSource != nil
+            || node.el.appDragSource != nil || h.hasLongPress || h.pointerLockHandler != nil
     }
 
     /// `top_target`'s test: an element that takes primary input, selectable text included.
     private func takesPrimaryInput(_ node: FlatNode) -> Bool {
         let el = node.el
         return hasPrimaryHandler(node) || el.handlers.editLens != nil || el.role == .textInput
-            || (el.role == .button && (el.hoverBg != nil || el.pressBg != nil || el.pressColor != nil))
-            || el.isWindowDrag || el.focusable || el.isModal || el.isSelectable || !el.textLinks.isEmpty
+            || (el.role == .button && (el.explicitHit || el.hoverBg != nil || el.pressBg != nil || el.pressColor != nil))
+            || el.isWindowDrag || el.focusable || el.isModal || el.isSelectable || isLineWidgetChild(node)
+            || (hasActiveTextLinks(el) && !isNodeDisabled(node.index))
     }
 
-    /// Whether any queued action came from the user's input, carrying its arrival time: the
-    /// poll's `Tx.inputWaiting` (`frame.rs`: `one.input_waiting = self.queue.has_input()`).
+    /// `Queued::new` and `Action::is_user_input_by_default`. Pastes are
+    /// input in their own right. An asynchronous clipboard read is an
+    /// observer unless it was queued in an input scope.
     internal var queuedInputWaiting: Bool {
-        queuedInputArrivals.hasInput || clipboardRouting.replies.contains { $0.at != nil }
+        if queuedInputArrivals.hasInput || clipboardRouting.pastes.hasReady ||
+            !pendingTouches.isEmpty || gestureBridge.hasPending { return true }
+        if !pendingFileDialogAnswers.isEmpty || presenceQueue?.answers.isEmpty == false ||
+            fileStepsHeld || accessibilityActivity.hasPendingActions { return true }
+        return clipboardRouting.replies.contains { reply, arrival in
+            if case .paste = reply { return true }
+            return arrival != nil
+        }
+    }
+
+    /// Direct Swift handlers run synchronously. Expose their work to the
+    /// next poll without inventing an arrival time for headless input.
+    internal func noteUnstampedInput() {
+        if !insideFramePollOrInput && inputObserverDepth == 0 && InputTime.arrival() == nil {
+            queuedInputArrivals.unstamped = true
+        }
     }
 
     /// The frame has run past its poll: the input dispatched before it is no longer waiting.
     internal func frameTookDispatchedInput() {
         queuedInputArrivals.dispatched = nil
+        queuedInputArrivals.unstamped = false
     }
 }

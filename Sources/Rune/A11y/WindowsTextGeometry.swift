@@ -7,10 +7,7 @@ internal func windowsAccessibilityWordBreaks(_ text: UnsafePointer<UInt16>?, _ l
                                             _ flags: UnsafeMutablePointer<UInt8>?) {
     guard let text, let flags, length > 0 else { return }
     let value = String(decoding: UnsafeBufferPointer(start: text, count: Int(length)), as: UTF16.self)
-    let standard = Set(value.ranges(of: #/\b/#.wordBoundaryKind(.default)).map {
-        value.utf8.distance(from: value.startIndex, to: $0.lowerBound)
-    })
-    let breaks = WindowsWordSegmenter.visualWordBreaks(standard, in: value)
+    let breaks = TextSegmenter.visualBreaks(value)
     var byte = 0, offset = 0
     for scalar in value.unicodeScalars {
         if breaks.contains(byte) { flags[offset] = 1 }
@@ -20,14 +17,15 @@ internal func windowsAccessibilityWordBreaks(_ text: UnsafePointer<UInt16>?, _ l
 }
 
 extension Runtime {
-    internal func windowsTextGeometry(target: String, clip: MotionRect) -> [RuneUiaTextCell]? {
+    internal func windowsTextGeometry(target: String, clip: MotionRect) -> (cells: [RuneUiaTextCell], windowed: Bool)? {
         guard let layout = accessibilityTextLayout(target: target, clip: clip),
               let cells = layout.cells(unit: .utf16, pixelScale: pixelScale) else { return nil }
-        return cells.map { cell in
+        let windowed = AccessibilityTextGeometry.needsLineWindow(layout.text, layout.box.shaped)
+        return (cells.map { cell in
             RuneUiaTextCell(start: cell.start, end: cell.end, line: cell.line,
                             x: cell.x, y: cell.y, width: cell.width, height: cell.height, rtl: cell.rtl ? 1 : 0,
                             hit_midpoint: cell.hitMidpoint, has_hit_midpoint: 1)
-        }
+        }, windowed)
     }
 }
 #endif

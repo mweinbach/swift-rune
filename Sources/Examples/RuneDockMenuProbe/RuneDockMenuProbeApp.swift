@@ -9,12 +9,6 @@ import AppKit
 
 /// Accessory-mode dock menu, menu-order, and dock-icon toggle probe
 /// mirroring `crates/rune/examples/dock_menu_probe.rs`.
-///
-/// NOTE: `Sources/Rune` `AppHandle.setDockIcon(_:)` accepts `AppIcon` rather than `Bool`
-/// (`NSApplication.setActivationPolicy`), and `MacOSWindowlessDriver` (`MacOSApp.swift`)
-/// does not yet sync `NativeMenuItem` updates while windowless. This port invokes
-/// `AppHandle` + AppKit `NSApplication.setActivationPolicy` / `RuneNativeMenuHost` so all
-/// stdin probe commands (`show`/`status`/`custom`/`clear`/`dock-off`/`dock-on`/`quit`) work cleanly.
 @main
 public enum RuneDockMenuProbeApp {
     public struct State: Sendable {
@@ -162,22 +156,10 @@ public enum RuneDockMenuProbeApp {
                         }
                     case "dock-off":
                         handle.update { s, _ in s.dockVisible = false }
-                        #if os(macOS)
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                _ = NSApplication.shared.setActivationPolicy(.accessory)
-                            }
-                        }
-                        #endif
+                        handle.setDockIcon(false)
                     case "dock-on":
                         handle.update { s, _ in s.dockVisible = true }
-                        #if os(macOS)
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                _ = NSApplication.shared.setActivationPolicy(.regular)
-                            }
-                        }
-                        #endif
+                        handle.setDockIcon(true)
                     case "quit":
                         handle.quit()
                         return

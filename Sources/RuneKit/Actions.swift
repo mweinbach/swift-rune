@@ -99,20 +99,39 @@ public struct ActionDispatcher<State>: Sendable {
 }
 
 /// Fluent builder matching `rune_kit::actions::Button`.
+/// Compatibility sizes for callers using the older 24/28/32 point action rows.
+/// New buttons use ControlSize and honor the theme's control metrics.
+public enum ButtonSize: Sendable, Hashable {
+    case small, normal, large
+
+    var controlSize: ControlSize {
+        switch self {
+        case .small: .small
+        case .normal: .regular
+        case .large: .large
+        }
+    }
+}
+
 public struct Button<State> {
     private var key: String
     private var label: ButtonLabelSpec<State>
     private var variant: ButtonVariant = .neutral
     private var size: ControlSize = .regular
+    private var legacy: ButtonSize?
     private var leadingIcon: SVGIcon?
     private var trailingIcon: SVGIcon?
+    private var leadingSlot: ((Color) -> El<State>)?
+    private var trailingSlot: ((Color) -> El<State>)?
     private var helpText: String?
     private var shortcutText: String?
     private var showsShortcutInline: Bool = false
     private var visualState: ControlVisualState = .rest
     private var isExpanded: Bool?
     private var isPressed: Bool?
-    private var pressHandler: ((inout State, inout Tx) -> Void)?
+    private var pressHandler: TxHandler?
+    private var ariaDisabledValue = false
+    private var activateOnReturn = false
 
     public init(key: String = "button", _ title: String) {
         self.key = key
@@ -125,11 +144,22 @@ public struct Button<State> {
     }
 
     public func variant(_ v: ButtonVariant) -> Self { var c = self; c.variant = v; return c }
-    public func size(_ s: ControlSize) -> Self { var c = self; c.size = s; return c }
+    public func size(_ s: ControlSize) -> Self { var c = self; c.size = s; c.legacy = nil; return c }
+    public func legacySize(_ size: ButtonSize) -> Self { var c = self; c.legacy = size; return c }
+    public func icon(_ icon: SVGIcon) -> Self { leadingIcon(icon) }
     public func controlSize(_ s: ControlSize) -> Self { size(s) }
     public func state(_ s: ControlVisualState) -> Self { var c = self; c.visualState = s; return c }
     public func leadingIcon(_ icon: SVGIcon?) -> Self { var c = self; c.leadingIcon = icon; return c }
     public func trailingIcon(_ icon: SVGIcon?) -> Self { var c = self; c.trailingIcon = icon; return c }
+    public func leading(_ element: El<State>) -> Self { leadingWith { _ in element } }
+    public func trailing(_ element: El<State>) -> Self { trailingWith { _ in element } }
+    /// Supplies the final icon tint after variant, pressed, expanded and disabled state are resolved.
+    public func leadingWith(_ build: @escaping (Color) -> El<State>) -> Self {
+        var c = self; c.leadingSlot = build; return c
+    }
+    public func trailingWith(_ build: @escaping (Color) -> El<State>) -> Self {
+        var c = self; c.trailingSlot = build; return c
+    }
     public func rolling(key rollingKey: String) -> Self {
         var c = self
         c.label = .rolling(key: rollingKey, text: label.accessibleLabel)
@@ -145,31 +175,43 @@ public struct Button<State> {
     /// Renders the configured shortcut inline beside a plain text label at 60% label ink alpha (`Button::show_shortcut`).
     public func showShortcut(_ on: Bool = true) -> Self { var c = self; c.showsShortcutInline = on; return c }
     public func disabled(_ on: Bool = true) -> Self { on ? state(.disabled) : self }
+    /// Keep the unavailable control in tab order, with press handlers suppressed.
+    public func ariaDisabled(_ disabled: Bool = true) -> Self { var c = self; c.ariaDisabledValue = disabled; return c }
+    /// Opt into Return activation alongside Space.
+    public func pressOnReturn(_ enabled: Bool = true) -> Self { var c = self; c.activateOnReturn = enabled; return c }
     public func expanded(_ on: Bool) -> Self { var c = self; c.isExpanded = on; return c }
     /// A toggle, on or not (ARIA `aria-pressed`, `Button::pressed`): ghost variants hold the
     /// pressed fill while on, and assistive technology reads it as pressed, never as expanded.
     public func pressed(_ on: Bool) -> Self { var c = self; c.isPressed = on; return c }
     public func onPress(_ f: @escaping (inout State) -> Void) -> Self {
-        onPress { s, _ in f(&s) }
+        onPress(TxHandler(f))
     }
-    public func onPress(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { var c = self; c.pressHandler = f; return c }
+    public func onPress(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { onPress(TxHandler(f)) }
+    public func onPress(_ handler: TxHandler) -> Self { var c = self; c.pressHandler = handler; return c }
 
     public func build(_ k: Kit) -> El<State> {
-        k.actionButton(
+        let button = k.actionButton(
             key: key,
             label: label,
             variant: variant,
             size: size,
+            legacySize: legacy,
             leadingIcon: leadingIcon,
             trailingIcon: trailingIcon,
+            leadingWith: leadingSlot,
+            trailingWith: trailingSlot,
             help: helpText,
             shortcut: shortcutText,
             showShortcut: showsShortcutInline,
             visualState: visualState,
+            ariaDisabled: ariaDisabledValue,
+            pressOnReturn: activateOnReturn,
             expanded: isExpanded,
             pressed: isPressed,
-            onClick: pressHandler
+            onClick: nil
         )
+        guard let pressHandler, !ariaDisabledValue, !button.a11yDisabled else { return button }
+        return button.onPress(pressHandler)
     }
 }
 
@@ -201,9 +243,21 @@ internal func composeActionHelp(
 }
 
 /// Fluent builder matching `rune_kit::actions::IconButton`.
+/// Icon and text buttons share variants in Swift, including the app's custom skins.
+public typealias IconButtonVariant = ButtonVariant
+
+enum IconButtonContent<State> {
+    case icon(SVGIcon)
+    case element(El<State>)
+    case tinted((Color) -> El<State>)
+}
+
 public struct IconButton<State> {
     private var key: String
-    private var svg: SVGIcon
+    private var glyph: IconButtonContent<State>
+    private var explicitWidth: Float?
+    private var explicitHeight: Float?
+    private var mirrorGlyph = false
     private var variant: ButtonVariant = .neutral
     private var size: ControlSize = .regular
     private var visualState: ControlVisualState = .rest
@@ -212,12 +266,38 @@ public struct IconButton<State> {
     private var shortcutText: String?
     private var isExpanded: Bool?
     private var isPressed: Bool?
-    private var pressHandler: ((inout State, inout Tx) -> Void)?
+    private var pressHandler: TxHandler?
+    private var ariaDisabledValue = false
+    private var activateOnReturn = false
 
     public init(key: String = "icon-button", svg: SVGIcon) {
         self.key = key
-        self.svg = svg
+        self.glyph = .icon(svg)
     }
+
+    private init(key: String, glyph: IconButtonContent<State>) {
+        self.key = key
+        self.glyph = glyph
+    }
+
+    public static func fromEl(key: String = "icon-button", _ element: El<State>) -> Self {
+        Self(key: key, glyph: .element(element))
+    }
+
+    public static func fromElWith(key: String = "icon-button", _ build: @escaping (Color) -> El<State>) -> Self {
+        Self(key: key, glyph: .tinted(build))
+    }
+
+    public func legacySize(_ size: ButtonSize) -> Self { controlSize(size.controlSize) }
+
+    /// Override the outer box without changing the tier's glyph size or radius.
+    public func width(_ points: Float) -> Self { var c = self; c.explicitWidth = points; return c }
+    public func height(_ points: Float) -> Self { var c = self; c.explicitHeight = points; return c }
+    public func sizePx(_ width: Float, _ height: Float) -> Self { self.width(width).height(height) }
+    public func side(_ points: Float) -> Self { sizePx(points, points) }
+    /// Mirror directional artwork only, keeping the button and focus ring stationary.
+    public func mirrorInRtl(_ enabled: Bool = true) -> Self { var c = self; c.mirrorGlyph = enabled; return c }
+    public func mirrorInRTL(_ enabled: Bool = true) -> Self { mirrorInRtl(enabled) }
 
     public func variant(_ v: ButtonVariant) -> Self { var c = self; c.variant = v; return c }
     public func size(_ s: ControlSize) -> Self { var c = self; c.size = s; return c }
@@ -227,28 +307,39 @@ public struct IconButton<State> {
     public func help(_ text: String) -> Self { var c = self; c.helpText = text; return c }
     public func shortcut(_ text: String) -> Self { var c = self; c.shortcutText = text; return c }
     public func disabled(_ on: Bool = true) -> Self { on ? state(.disabled) : self }
+    /// Keep the unavailable control in tab order, with press handlers suppressed.
+    public func ariaDisabled(_ disabled: Bool = true) -> Self { var c = self; c.ariaDisabledValue = disabled; return c }
+    /// Opt into Return activation alongside Space.
+    public func pressOnReturn(_ enabled: Bool = true) -> Self { var c = self; c.activateOnReturn = enabled; return c }
     public func expanded(_ on: Bool) -> Self { var c = self; c.isExpanded = on; return c }
     /// A toggle, on or not (ARIA `aria-pressed`, `IconButton::pressed`).
     public func pressed(_ on: Bool) -> Self { var c = self; c.isPressed = on; return c }
     public func onPress(_ f: @escaping (inout State) -> Void) -> Self {
-        onPress { s, _ in f(&s) }
+        onPress(TxHandler(f))
     }
-    public func onPress(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { var c = self; c.pressHandler = f; return c }
+    public func onPress(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { onPress(TxHandler(f)) }
+    public func onPress(_ handler: TxHandler) -> Self { var c = self; c.pressHandler = handler; return c }
 
     public func build(_ k: Kit) -> El<State> {
         let a11yLabel = labelText ?? helpText ?? ""
-        var node = k.iconButton(
+        var node: El<State> = k.iconButtonContent(
             key: key,
-            svg: svg,
+            glyph: glyph,
             label: a11yLabel,
             size: size,
+            width: explicitWidth,
+            height: explicitHeight,
+            mirror: mirrorGlyph,
             variant: variant,
             visualState: visualState,
+            ariaDisabled: ariaDisabledValue,
+            pressOnReturn: activateOnReturn,
             expanded: isExpanded,
             pressed: isPressed,
             omitHelp: true,
-            onClick: pressHandler
+            onClick: nil
         )
+        if let pressHandler, !ariaDisabledValue, !node.a11yDisabled { node = node.onPress(pressHandler) }
         let (tip, shortcutHint) = composeActionHelp(
             help: helpText,
             label: labelText ?? "",
@@ -267,7 +358,7 @@ public struct IconButton<State> {
 }
 
 extension ButtonVariant {
-    var isGhost: Bool { self == .ghost || self == .ghostMuted || self == .ghostFaint }
+    var isGhost: Bool { self == .ghost || self == .ghostMuted || self == .ghostFaint || self == .ghostDanger }
 }
 
 /// Resolved surface tokens for a button variant: fill, sheen, shadows, ring, hover/press
@@ -323,11 +414,8 @@ public struct ButtonSkin: Sendable {
     /// Paints this button skin onto `e` for `state`. `.rest` leaves live hover/press overlays to
     /// the runtime when `interactive` is true (`ButtonSkin::paint`).
     public func paint<S>(_ k: Kit, _ e: El<S>, _ state: ControlVisualState, interactive: Bool) -> El<S> {
-        let ringed = k.focusRingState(
-            e.focusable(interactive && state != .disabled),
-            2.0,
-            2.0,
-            state == .focus && interactive
+        let ringed = k.controlFocusRing(
+            e.focusable(interactive && state != .disabled), forced: state == .focus && interactive
         )
         var out = k.surfaceState(ringed, state, base: fill, hover: hover, pressed: pressed, interactive: interactive)
             .shadows(paintedShadows)
@@ -347,6 +435,9 @@ extension Kit {
             return ButtonSkin(fill: c.bgButtonNeutral, hover: c.hover, pressed: c.pressed, ink: ink, icon: ink,
                               shadows: shadowLayers(elevation.buttonNeutral))
         case .ghost: return ghost
+        case .ghostDanger:
+            return ButtonSkin(fill: .transparent, hover: c.danger.bg, pressed: kitOver(c.pressed, c.danger.bg),
+                              ink: c.danger.fg, icon: c.iconMuted)
         case .ghostMuted, .ghostFaint:
             var skin = ghost
             skin.ink = variant == .ghostMuted ? c.textMuted : c.textFaint
@@ -375,24 +466,24 @@ extension Kit {
     }
 
     func paintButton<State>(_ node: El<State>, skin: ButtonSkin, state: ControlVisualState,
-                            variant: ButtonVariant, onClick: ((inout State, inout Tx) -> Void)?) -> El<State> {
+                            variant: ButtonVariant, ariaDisabled: Bool, pressOnReturn: Bool,
+                            onClick: ((inout State, inout Tx) -> Void)?) -> El<State> {
         let enabled = state != .disabled && variant != .loading
         let fill = switch state {
         case .hover: kitOver(skin.hover, skin.fill)
         case .pressed: kitOver(skin.pressed, skin.fill)
         default: skin.fill
         }
-        var button = focusRingState(
-            node.bg(fill).shadows(skin.paintedShadows),
-            2.0,
-            2.0,
-            state == .focus && enabled
+        var button = controlFocusRing(
+            node.bg(fill).shadows(skin.paintedShadows), forced: state == .focus && enabled
         )
         if let (top, bottom) = skin.sheen {
             button = button.gradient(top, bottom)
         }
-        if state == .disabled { button = button.layerOpacity(skin.disabledOpacity) }
+        if state == .disabled || ariaDisabled { button = button.layerOpacity(skin.disabledOpacity) }
         guard enabled else { return button.disabled() }
+        if ariaDisabled { return button.focusable().ariaDisabled() }
+        if pressOnReturn { button = button.pressOnReturn() }
         if state == .rest {
             button = interactiveWith(button, hover: skin.hover, pressed: skin.pressed)
         }
@@ -409,20 +500,25 @@ extension Kit {
         label labelSpec: ButtonLabelSpec<State>,
         variant: ButtonVariant = .neutral,
         size: ControlSize = .regular,
+        legacySize: ButtonSize? = nil,
         leadingIcon: SVGIcon? = nil,
         trailingIcon: SVGIcon? = nil,
+        leadingWith: ((Color) -> El<State>)? = nil,
+        trailingWith: ((Color) -> El<State>)? = nil,
         help: String? = nil,
         shortcut: String? = nil,
         showShortcut: Bool = false,
         disabled: Bool = false,
         visualState: ControlVisualState = .rest,
+        ariaDisabled: Bool = false,
+        pressOnReturn: Bool = false,
         expanded: Bool? = nil,
         pressed: Bool? = nil,
         onClick: ((inout State, inout Tx) -> Void)?
     ) -> El<State> {
         let state: ControlVisualState = disabled ? .disabled : visualState
         var skin = buttonSkin(variant)
-        if (expanded == true || pressed == true) && state != .disabled && variant.isGhost {
+        if (expanded == true || pressed == true) && state != .disabled && !ariaDisabled && variant.isGhost {
             skin.fill = skin.pressed
             if variant == .ghostMuted {
                 skin.ink = c.textBase
@@ -430,6 +526,14 @@ extension Kit {
             }
         }
         let (boxHeight, padding, corner, glyph): (Float, Float, Float, Float) = {
+            if let legacySize {
+                let icon = textSize(16)
+                switch legacySize {
+                case .small: return (textSize(24), 9, radius.sm, icon)
+                case .normal: return (textSize(28), 11, radius.md, icon)
+                case .large: return (textSize(32), 15, radius.md, icon)
+                }
+            }
             switch size {
             case .mini, .small, .regular, .large, .extraLarge:
                 let m = buttonMetrics(size)
@@ -438,16 +542,16 @@ extension Kit {
                 return (size.height, size.horizontalPadding, radius.md, 14)
             }
         }()
-        let small = size == .mini || size == .small || size == .sm
+        let small = legacySize == nil && (size == .mini || size == .small || size == .sm)
         var fontStyle = variant == .ghostMuted ? (small ? ty.small : ty.ui) : (small ? ty.smallMedium : ty.uiMedium)
-        if size == .mini { fontStyle.size = 9 }
+        if size == .mini && legacySize == nil { fontStyle.size = textSize(9) }
         var node: El<State> = row()
             .key(key)
             .role(.button)
             .label(labelSpec.accessibleLabel)
             .h(boxHeight)
             .px(padding)
-            .gap(size == .mini ? 4 : 6)
+            .gap(size == .mini && legacySize == nil ? 4 : 6)
             .center()
             .rounded(corner)
 
@@ -471,6 +575,11 @@ extension Kit {
         }
 
         let isRolling: Bool = if case .rolling = labelSpec { true } else { false }
+        func slot(_ build: (Color) -> El<State>) -> El<State> {
+            let child = build(skin.icon).a11yHidden()
+            return isRolling ? child.animateLayout(LayoutAnim.widthLeads(RollingText<State>.defaultSpring)) : child
+        }
+        if let leadingWith { node = node.child(slot(leadingWith)) }
         if let svg = leadingIcon {
             var ic: El<State> = icon(svg, size: glyph).key("icon").color(skin.icon).a11yHidden()
             if isRolling {
@@ -480,10 +589,10 @@ extension Kit {
         }
         switch labelSpec {
         case let .text(title):
-            node = node.child(text(title).key("label").font(fontStyle).color(skin.ink).noWrap().a11yHidden())
+            node = node.child(Rune.text(title).key("label").font(fontStyle).color(skin.ink).noWrap().a11yHidden())
             if showShortcut && !shortcutHint.isEmpty {
                 node = node.child(
-                    text(shortcutHint)
+                    Rune.text(shortcutHint)
                         .key("shortcut")
                         .font(fontStyle)
                         .color(skin.ink.alpha(skin.ink.a * 0.6))
@@ -503,7 +612,10 @@ extension Kit {
             node = node.child(icon(svg, size: glyph).key("trailing-icon").color(skin.icon).a11yHidden())
         }
 
-        return paintButton(node, skin: skin, state: state, variant: variant, onClick: onClick)
+        if let trailingWith { node = node.child(slot(trailingWith)) }
+
+        return paintButton(node, skin: skin, state: state, variant: variant,
+                           ariaDisabled: ariaDisabled, pressOnReturn: pressOnReturn, onClick: onClick)
     }
 
     /// Renders a horizontal row of `ActionItem` buttons.

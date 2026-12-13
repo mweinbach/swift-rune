@@ -52,6 +52,10 @@ enum LiveWakeState: Equatable, Sendable {
             return (.hidden(dirty: dirty || active), active)
         case (_, .latchEnd(let active)):
             return (active ? .pending : .idle, active)
+        case (.hidden, .clear):
+            return (self, false)
+        case (_, .clear):
+            return (.idle, false)
         }
     }
 }
@@ -65,6 +69,7 @@ enum LiveLatchEvent: Equatable, Sendable {
     case set
     case latchBegin
     case latchEnd(active: Bool)
+    case clear
 }
 
 /// A window's live wake: the state machine above paired with the shared `LiveWake`
@@ -130,7 +135,14 @@ final class LiveLane {
 
     /// Whether the frame should read its sources now.
     func latchBegin(can: Bool, hasSubs: Bool) -> Bool {
-        guard visible, hasSubs, can || state.dirty else { return false }
+        guard visible else { return false }
+        // After unbinding the last source a visible frame consumes the
+        // dirty bit. A hidden window still owes the frame it will show.
+        guard hasSubs else {
+            if state.dirty { apply(.clear) }
+            return false
+        }
+        guard can || state.dirty else { return false }
         return apply1(.latchBegin)
     }
 

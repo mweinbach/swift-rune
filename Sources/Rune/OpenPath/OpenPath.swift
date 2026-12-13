@@ -1,4 +1,7 @@
 import Foundation
+#if os(Linux) || os(Windows)
+import CRuneDesktopServices
+#endif
 #if canImport(Dispatch)
 import Dispatch
 #endif
@@ -138,7 +141,8 @@ public enum OpenPathValidation {
 /// Native and headless dispatcher for `PathRequest`s (`open_path.rs`).
 public final class OpenPathDispatcher: @unchecked Sendable {
     #if canImport(Dispatch) && (os(macOS) || os(Linux))
-    private static let workerQueue = DispatchQueue(label: "rune-open-path", qos: .userInitiated)
+    // An outstanding portal dialog must not stall unrelated links.
+    private static let workerQueue = DispatchQueue(label: "rune-open-path", qos: .userInitiated, attributes: .concurrent)
     #endif
 
     private let lock = NSLock()
@@ -159,6 +163,7 @@ public final class OpenPathDispatcher: @unchecked Sendable {
         _ requests: [PathRequest],
         launch: (PathRequest) -> Result<Void, OpenPathError> = OpenPathDispatcher.dispatchNative
     ) {
+        guard !OffscreenScope.dialogsSuppressed else { return }
         for req in requests {
             let isHeadless = lock.withLock { () -> Bool in
                 if headlessFlag {
@@ -191,10 +196,9 @@ public final class OpenPathDispatcher: @unchecked Sendable {
     internal static func resolvePath(_ path: String) -> String {
         if path.hasPrefix("/") { return path }
         let cwd = FileManager.default.currentDirectoryPath
-        return URL(fileURLWithPath: cwd, isDirectory: true)
-            .appendingPathComponent(path)
-            .standardizedFileURL
-            .path
+        // Preserve '..' past symlink components. Lexical normalization here
+        // can open a different file from the path selected by the caller.
+        return cwd.hasSuffix("/") ? cwd + path : cwd + "/" + path
     }
 
     /// Executes a single `PathRequest` natively off the UI thread (`open_path::dispatch_native`).
@@ -202,6 +206,7 @@ public final class OpenPathDispatcher: @unchecked Sendable {
         if case .failure(let err) = OpenPathValidation.check(request.path) {
             return .failure(err)
         }
+        guard !OffscreenScope.dialogsSuppressed else { return .failure(.unsupported) }
         #if os(macOS)
         workerQueue.async {
             runMacOS(request)
@@ -212,9 +217,20 @@ public final class OpenPathDispatcher: @unchecked Sendable {
             runLinux(request)
         }
         return .success(())
+        #elseif os(Windows)
+        let shell = OpenPathValidation.windowsShellWideUnits(from: Array(request.path.utf16))
+        let queued = shell.withUnsafeBufferPointer {
+            rune_windows_open_path($0.baseAddress, request.action == .reveal ? 1 : 0)
+        }
+        return queued != 0 ? .success(()) : .failure(.failed("could not start the Windows Shell worker"))
         #else
         return .failure(.unsupported)
         #endif
+    }
+
+    private static func report(_ request: PathRequest, _ message: String) {
+        let line = "rune: \(request.action.verb)(\(request.path)): \(message)\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
 
     #if os(macOS)
@@ -225,11 +241,13 @@ public final class OpenPathDispatcher: @unchecked Sendable {
         case .open:
             var dirFlag: ObjCBool = false
             guard FileManager.default.fileExists(atPath: resolved, isDirectory: &dirFlag) else {
+                report(request, "path does not exist")
                 return
             }
             isDir = dirFlag.boolValue
         case .reveal:
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved) else {
+                report(request, "path does not exist")
                 return
             }
             isDir = (attrs[.type] as? FileAttributeType) == .typeDirectory
@@ -240,7 +258,9 @@ public final class OpenPathDispatcher: @unchecked Sendable {
             switch action {
             case .open:
                 let config = NSWorkspace.OpenConfiguration()
-                NSWorkspace.shared.open(url, configuration: config) { _, _ in }
+                NSWorkspace.shared.open(url, configuration: config) { _, error in
+                    if let error { report(request, error.localizedDescription) }
+                }
             case .reveal:
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
@@ -251,6 +271,15 @@ public final class OpenPathDispatcher: @unchecked Sendable {
     #if os(Linux)
     private static func runLinux(_ request: PathRequest) {
         let resolved = resolvePath(request.path)
+        let uri = OpenPathValidation.fileURI(fromPathBytes: Array(resolved.utf8))
+        let appID = RuneAppIdentity.appId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch rune_linux_open_path(resolved, uri, appID, request.action == .reveal ? 1 : 0) {
+        case 1: return
+        case 0: break
+        default:
+            report(request, "the desktop could not open this path")
+            return
+        }
         let target: String
         switch request.action {
         case .open:
@@ -264,8 +293,35 @@ public final class OpenPathDispatcher: @unchecked Sendable {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        try? process.run()
-        process.waitUntilExit()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus != 0 { report(request, "xdg-open exited with status \(process.terminationStatus)") }
+        } catch {
+            report(request, String(describing: error))
+        }
     }
     #endif
+}
+
+
+/// Ask the desktop to open a local path using its associated application.
+@discardableResult
+public func openPath(_ path: String) -> Result<Void, OpenPathError> {
+    dispatchLocalPath(path, action: .open)
+}
+
+/// Ask the desktop file manager to select a local path.
+@discardableResult
+public func revealPath(_ path: String) -> Result<Void, OpenPathError> {
+    dispatchLocalPath(path, action: .reveal)
+}
+
+private func dispatchLocalPath(_ path: String, action: PathAction) -> Result<Void, OpenPathError> {
+    if case .failure(let error) = OpenPathValidation.check(path) { return .failure(error) }
+    guard !OffscreenScope.dialogsSuppressed, !CredentialsHeadlessFlag.shared.anyScopedHeadlessActive,
+          !DesktopServicesHeadless.isHeadless(memoryEnv: nil) else {
+        return .success(())
+    }
+    return OpenPathDispatcher.dispatchNative(PathRequest(path: path, action: action))
 }

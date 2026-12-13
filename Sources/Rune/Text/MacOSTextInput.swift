@@ -4,6 +4,26 @@ import Foundation
 import AppKit
 #endif
 
+extension OptionAsAlt {
+    /// NSEvent's .option flag is independent of the NX device-specific
+    /// modifier bits. An event with no device bits can still match .both.
+    func matches(pressed: Bool, flags: UInt) -> Bool {
+        guard pressed else { return false }
+        switch self {
+        case .none: return false
+        case .left: return flags & 0x20 != 0  // NX_DEVICELALTKEYMASK
+        case .right: return flags & 0x40 != 0 // NX_DEVICERALTKEYMASK
+        case .both: return true
+        }
+    }
+
+    #if os(macOS) && canImport(AppKit)
+    func matches(_ flags: NSEvent.ModifierFlags) -> Bool {
+        matches(pressed: flags.contains(.option), flags: flags.rawValue)
+    }
+    #endif
+}
+
 /// Input method event delivered to the focused `TextEdit` or editor (`rune::edit::Ime`).
 public enum ImeEvent: Sendable, Equatable {
     /// Active marked text (not yet committed), cursor/selection UTF-8 byte range inside it, and clauses.
@@ -25,8 +45,6 @@ public enum ImeEvent: Sendable, Equatable {
 /// of `keyDown:`. An active marked-text composition stays enabled so `interpretKeyEvents:` can
 /// commit it through `insertText:replacementRange:`; once marked text is gone the IME disables
 /// and the call returns `true` so the host records the new source and emits `.disabled`.
-/// `MacOSTextInputBridge` never disables composition on input-source changes, so Japanese
-/// conversions commit cleanly by construction; this gate pins the upstream contract.
 public struct MacOSImeInputSourceGate: Sendable, Equatable {
     public private(set) var isEnabled: Bool
 
@@ -68,6 +86,19 @@ public enum ImeUTF16Bridge {
         return utf8
     }
 
+    /// The upper edge of a nonempty native replacement includes a partially
+    /// covered surrogate pair. A caret always uses the lower edge.
+    public static func utf8OffsetCeiling(in string: String, fromUTF16Offset offset: Int) -> Int {
+        guard offset > 0 else { return 0 }
+        var utf16 = 0, utf8 = 0
+        for scalar in string.unicodeScalars {
+            utf16 += scalar.utf16.count
+            utf8 += scalar.utf8.count
+            if utf16 >= offset { break }
+        }
+        return utf8
+    }
+
     /// Converts a UTF-8 byte offset in `string` to a UTF-16 code unit offset.
     public static func utf16Offset(in string: String, fromUTF8Offset utf8: Int) -> Int {
         guard utf8 > 0 else { return 0 }
@@ -86,9 +117,11 @@ public enum ImeUTF16Bridge {
 
     /// Converts an `NSRange` (UTF-16 units) in `string` to a UTF-8 byte range, or `nil` if `location == NSNotFound`.
     public static func utf8Range(in string: String, fromNSRange nsRange: NSRange) -> Range<Int>? {
-        guard nsRange.location != NSNotFound else { return nil }
+        guard nsRange.location != NSNotFound, nsRange.location >= 0, nsRange.length >= 0,
+              nsRange.length <= Int.max - nsRange.location else { return nil }
         let start = utf8Offset(in: string, fromUTF16Offset: nsRange.location)
-        let end = utf8Offset(in: string, fromUTF16Offset: nsRange.location + max(0, nsRange.length))
+        let end = nsRange.length == 0 ? start :
+            utf8OffsetCeiling(in: string, fromUTF16Offset: nsRange.location + nsRange.length)
         return min(start, end)..<max(start, end)
     }
 
@@ -105,50 +138,44 @@ public enum ImeUTF16Bridge {
         selectionUTF8: Range<Int>,
         maxContextBytes: Int = 1024
     ) -> ImeText {
-        let len = text.utf8.count
-        let selStart = min(max(0, selectionUTF8.lowerBound), len)
-        let selEnd = min(max(selStart, selectionUTF8.upperBound), len)
-
-        let rawLow = max(0, selStart - maxContextBytes)
-        let rawHigh = min(len, selEnd + maxContextBytes)
-
-        // Snap bounds to scalar boundaries and stop at paragraph breaks (`\n`).
-        var start = 0
-        var end = len
-        var offset = 0
-        var foundParaEnd = false
-        for scalar in text.unicodeScalars {
-            let next = offset + scalar.utf8.count
-            if next <= selStart {
-                if scalar == "\n" || offset < rawLow {
-                    start = next
-                }
+        let bytes = text.utf8
+        let len = bytes.count
+        // Bound the scan to the context on each side, even in a large
+        // document. UTF-8 continuation bytes cannot equal a newline.
+        func floorBoundary(_ offset: Int) -> Int {
+            var i = max(0, min(len, offset))
+            while i > 0 && i < len && bytes[bytes.index(bytes.startIndex, offsetBy: i)] & 0xc0 == 0x80 {
+                i -= 1
             }
-            if !foundParaEnd && offset >= selEnd {
-                if scalar == "\n" || next > rawHigh {
-                    end = offset
-                    foundParaEnd = true
-                }
-            }
-            offset = next
+            return i
         }
-        start = min(start, selStart)
-        end = max(end, selEnd)
-
-        let sIdx = text.utf8.index(text.utf8.startIndex, offsetBy: start)
-        let eIdx = text.utf8.index(text.utf8.startIndex, offsetBy: end)
-        let slice = String(text[sIdx..<eIdx])
+        let lower = floorBoundary(selectionUTF8.lowerBound)
+        let upper = floorBoundary(selectionUTF8.upperBound)
+        let context = max(0, maxContextBytes)
+        var start = lower - min(context, lower)
+        var end = floorBoundary(upper + min(context, len - upper))
+        while start < lower && bytes[bytes.index(bytes.startIndex, offsetBy: start)] & 0xc0 == 0x80 {
+            start += 1
+        }
+        func index(_ offset: Int) -> String.Index { bytes.index(bytes.startIndex, offsetBy: offset) }
+        if let lf = bytes[index(start)..<index(lower)].lastIndex(of: 10) {
+            start = bytes.distance(from: bytes.startIndex, to: lf) + 1
+        }
+        if let lf = bytes[index(upper)..<index(end)].firstIndex(of: 10) {
+            end = bytes.distance(from: bytes.startIndex, to: lf)
+        }
         return ImeText(
             startUTF8: start,
-            text: slice,
-            selectionUTF8: (selStart - start)..<(selEnd - start)
+            text: String(decoding: bytes[index(start)..<index(end)], as: UTF8.self),
+            selectionUTF8: (lower - start)..<(upper - start)
         )
     }
 
     /// Resolves an AppKit `replacementRange` (UTF-16 relative to `imeText.text`) into a document UTF-8 range.
     public static func resolveReplacement(_ replacementRange: NSRange, in imeText: ImeText?) -> Range<Int>? {
         guard let imeText, replacementRange.location != NSNotFound else { return nil }
-        guard let rel = utf8Range(in: imeText.text, fromNSRange: replacementRange) else { return nil }
+        guard let rel = utf8Range(in: imeText.text, fromNSRange: replacementRange),
+              imeText.startUTF8 >= 0, rel.upperBound <= Int.max - imeText.startUTF8 else { return nil }
         return (imeText.startUTF8 + rel.lowerBound)..<(imeText.startUTF8 + rel.upperBound)
     }
 
@@ -212,16 +239,21 @@ public enum MacOSKeyInterceptResult: Sendable, Equatable {
 public final class MacOSTextInputBridge {
     private var imeText: ImeText?
     private var markedString: String = ""
-    private var markedAttributed = NSMutableAttributedString()
+    private var markedAttributed = NSMutableAttributedString(string: "")
     private var markedSelectionUTF16 = NSRange(location: 0, length: 0)
     private var candidateScreenRect: NSRect = .zero
 
     // Per-`interpretKeyEvents` dispatch state
-    private var trackingKeyEvent = false
-    private var didInsertDuringKeyEvent = false
-    private var didMarkDuringKeyEvent = false
-    private var didCommandDuringKeyEvent = false
+    private var keyPass: MacOSKeyPass?
+    private var inputSource = MacOSImeInputSourceGate()
+    private var activeSource: AnyHashable?
+    weak var inputContext: NSTextInputContext?
+    // AppKit sometimes leaves the marked string in place when a selector
+    // returns the key to the application. Its release must still be sent.
+    private(set) var suppressesKeyUp = false
+    private(set) var editingCommands: KeyCommands = KeyCommands()
     private var isCanceling = false
+    private var mousePress = MacOSMarkedPress()
 
     public var onEvent: ((ImeEvent) -> Void)?
 
@@ -231,7 +263,7 @@ public final class MacOSTextInputBridge {
 
     public var isComposing: Bool { !markedString.isEmpty }
     public var currentMarkedText: String { markedString }
-    public var isTrackingKeyEvent: Bool { trackingKeyEvent }
+    public var isTrackingKeyEvent: Bool { keyPass != nil }
 
     /// Publishes focused field context & screen-space caret rect to AppKit IME (`rune::platform::ime::sync`).
     public func sync(
@@ -240,34 +272,79 @@ public final class MacOSTextInputBridge {
         cancelExisting: Bool = false,
         in view: NSView? = nil
     ) {
-        self.imeText = imeText
-        self.candidateScreenRect = caretScreenRect
-        if cancelExisting {
-            cancel(in: view)
-        }
+        let key = view.map { $0.window?.isKeyWindow == true } ?? true
+        self.imeText = key ? imeText : nil
+        self.candidateScreenRect = key ? caretScreenRect : .zero
+        if cancelExisting || !key { cancel(in: key ? view : nil) }
     }
 
     /// Discards any active OS composition when Rune loses focus or clears preedit (`rune::platform::ime::cancel`).
     public func cancel(in view: NSView? = nil) {
+        mousePress.cancel()
+        // Asking for inputContext can create an expensive input method.
+        // Keep it lazy when unmarked and never discard a sibling's text.
+        guard !isCanceling, isComposing else { return }
         isCanceling = true
         defer { isCanceling = false }
+        if let view, view.window?.isKeyWindow == true { view.inputContext?.discardMarkedText() }
+        clearMark()
+    }
+
+    func disable(in view: NSView) {
+        cancel(in: view)
+        guard inputSource.isEnabled else { return }
+        inputSource = MacOSImeInputSourceGate()
+        onEvent?(.disabled)
+    }
+
+    private func clearMark() {
+        suppressesKeyUp = false
         markedString = ""
-        markedAttributed = NSMutableAttributedString()
+        markedAttributed = NSMutableAttributedString(string: "")
         markedSelectionUTF16 = NSRange(location: 0, length: 0)
-        view?.inputContext?.discardMarkedText()
+    }
+
+    /// Flush the current editor before a primary, secondary or auxiliary
+    /// press can transfer focus. AppKit callbacks reenter this bridge.
+    func finishMarkedText(on event: NSEvent, in view: NSView) {
+        guard !isCanceling, mousePress.begin(marked: isComposing) else { return }
+        var fallback = markedString
+        if view.window?.isKeyWindow == true, let context = view.inputContext {
+            _ = context.handleEvent(event)
+            if isComposing && mousePress.handling {
+                fallback = markedString
+                context.discardMarkedText()
+            }
+        }
+        if isComposing { fallback = markedString }
+        let action = mousePress.finish(marked: isComposing, fallback: fallback)
+        if action == .clear || action == .clearAndCommit {
+            clearMark()
+            onEvent?(.preedit("", cursorUTF8: nil, clauses: []))
+        }
+        if action == .commit || action == .clearAndCommit { onEvent?(.commit(fallback)) }
     }
 
     /// Routes an `NSEvent` keyDown through `NSTextInputContext` when appropriate.
     public func processKeyDown(_ event: NSEvent, in view: NSView, optionAsAlt: Bool = false) -> MacOSKeyInterceptResult {
+        if inputSource.isEnabled {
+            let current: AnyHashable? = inputContext?.selectedKeyboardInputSource
+            if current != activeSource, inputSource.onInputSourceChanged(hasMarkedText: isComposing) {
+                onEvent?(.disabled)
+            }
+        }
+        editingCommands.removeAll(keepingCapacity: true)
         let flags = event.modifierFlags
-        // Command or Control chords (plus Option chords when `El::ime_option_as_alt` is active) bypass IME composition.
-        if (flags.contains(.command) || flags.contains(.control) || (optionAsAlt && flags.contains(.option))) && !isComposing {
+        // A focused text field can bind Control through DefaultKeyBinding.dict. A custom IME
+        // cursor still receives its own Control shortcuts. Command stays with the app/menu.
+        if (flags.contains(.command) || (flags.contains(.control) && imeText == nil) ||
+            (optionAsAlt && flags.contains(.option))) && !isComposing {
             return .forwardKeyDown
         }
 
-        // Control keys (Enter, Tab, Escape, Backspace, Forward Delete, Arrows, Home/End, PageUp/Down)
-        // pass directly to Runtime when NOT actively composing an IME candidate.
-        if !isComposing {
+        // Rune fields honor DefaultKeyBinding.dict for navigation and
+        // editing keys too. A custom editor handles its own navigation.
+        if !isComposing && imeText == nil {
             switch event.keyCode {
             case 36, 76, 48, 53, 51, 117, 123, 124, 125, 126, 115, 119, 116, 121:
                 return .forwardKeyDown
@@ -276,27 +353,26 @@ public final class MacOSTextInputBridge {
             }
         }
 
-        let wasComposing = isComposing
-        trackingKeyEvent = true
-        didInsertDuringKeyEvent = false
-        didMarkDuringKeyEvent = false
-        didCommandDuringKeyEvent = false
-        defer { trackingKeyEvent = false }
-
+        // The bridge belongs to this view. Reentrant key events temporarily
+        // replace its pass and cannot consume each other's pending inserts.
+        let previous = keyPass
+        keyPass = MacOSKeyPass(characters: event.characters, ignoringModifiers: event.charactersIgnoringModifiers,
+                               control: flags.contains(.control), command: flags.contains(.command),
+                               option: flags.contains(.option), optionAsAlt: optionAsAlt, beganMarked: suppressesKeyUp,
+                               beganEnabled: inputSource.isEnabled)
+        defer { keyPass = previous }
         view.interpretKeyEvents([event])
-
-        if didCommandDuringKeyEvent && !didMarkDuringKeyEvent && !didInsertDuringKeyEvent {
-            return .forwardKeyDown
-        }
-        if didMarkDuringKeyEvent || didInsertDuringKeyEvent || wasComposing != isComposing {
-            return .handledByIME
-        }
-        return .forwardKeyDown
+        guard let pass = keyPass else { return .forwardKeyDown }
+        let shouldDeliver = pass.deliversInput(marked: suppressesKeyUp)
+        if shouldDeliver && !pass.direct.isEmpty { onEvent?(.commit(pass.direct)) }
+        editingCommands = shouldDeliver ? pass.commands : KeyCommands()
+        return pass.forwardsKey(marked: suppressesKeyUp) ? .forwardKeyDown : .handledByIME
     }
 
     // MARK: - NSTextInputClient Forwarding Surface
 
     public func insertText(_ string: Any, replacementRange: NSRange) {
+        guard !isCanceling else { return }
         let text: String
         if let attr = string as? NSAttributedString {
             text = attr.string
@@ -306,29 +382,31 @@ public final class MacOSTextInputBridge {
             text = ""
         }
 
-        if let sel = ImeUTF16Bridge.resolveReplacement(replacementRange, in: imeText) {
-            onEvent?(.select(sel))
+        let selection = ImeUTF16Bridge.resolveReplacement(replacementRange, in: imeText)
+        let marked = isComposing
+        if keyPass != nil {
+            guard keyPass?.insert(text, marked: marked, replacement: selection != nil) == true else { return }
+        } else {
+            // A picker, dictation service or mouse-selected candidate can
+            // call insertText outside keyDown. Leave the next key untouched.
+            guard (marked || !text.isEmpty), !MacOSKeyPass.containsControl(text) else { return }
         }
-
-        markedString = ""
-        markedAttributed = NSMutableAttributedString()
-        markedSelectionUTF16 = NSRange(location: 0, length: 0)
-        if trackingKeyEvent {
-            didInsertDuringKeyEvent = true
-        }
-        if !isCanceling {
-            onEvent?(.commit(text))
-        }
+        mousePress.inserted()
+        clearMark()
+        if marked { onEvent?(.preedit("", cursorUTF8: nil, clauses: [])) }
+        if let selection { onEvent?(.select(selection)) }
+        onEvent?(.commit(text))
     }
 
     public func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard !isCanceling else { return }
         let attr: NSAttributedString
         if let a = string as? NSAttributedString {
             attr = a
         } else if let s = string as? String {
             attr = NSAttributedString(string: s)
         } else {
-            attr = NSAttributedString()
+            attr = NSAttributedString(string: "")
         }
 
         if !isComposing, let sel = ImeUTF16Bridge.resolveReplacement(replacementRange, in: imeText) {
@@ -338,22 +416,25 @@ public final class MacOSTextInputBridge {
         markedString = attr.string
         markedAttributed = NSMutableAttributedString(attributedString: attr)
         markedSelectionUTF16 = selectedRange
-        if trackingKeyEvent {
-            didMarkDuringKeyEvent = true
+        suppressesKeyUp = isComposing
+        keyPass?.mark(markedString)
+        if !inputSource.isEnabled {
+            activeSource = inputContext?.selectedKeyboardInputSource
+            inputSource.enable()
+            onEvent?(.enabled)
         }
 
-        let cursorUTF8 = ImeUTF16Bridge.utf8Range(in: markedString, fromNSRange: selectedRange)
+        let cursorUTF8 = markedString.isEmpty ? nil : ImeUTF16Bridge.utf8Range(in: markedString, fromNSRange: selectedRange)
         let clauses = ImeUTF16Bridge.clauses(from: attr, preedit: markedString)
         onEvent?(.preedit(markedString, cursorUTF8: cursorUTF8, clauses: clauses))
     }
 
     public func unmarkText() {
         let previous = markedString
-        markedString = ""
-        markedAttributed = NSMutableAttributedString()
-        markedSelectionUTF16 = NSRange(location: 0, length: 0)
+        clearMark()
         if !isCanceling && !previous.isEmpty {
-            onEvent?(.commit(previous))
+            if mousePress.handling || isTrackingKeyEvent { onEvent?(.preedit("", cursorUTF8: nil, clauses: [])) }
+            else { onEvent?(.commit(previous)) }
         }
     }
 
@@ -384,10 +465,9 @@ public final class MacOSTextInputBridge {
         guard let imeText, range.location != NSNotFound else { return nil }
         let totalU16 = (imeText.text as NSString).length
         let loc = min(max(0, range.location), totalU16)
-        let end = min(totalU16, loc + max(0, range.length))
-        let clamped = NSRange(location: loc, length: end - loc)
+        let clamped = NSRange(location: loc, length: min(totalU16 - loc, max(0, range.length)))
         actualRange?.pointee = clamped
-        guard clamped.length > 0 else { return NSAttributedString() }
+        guard clamped.length > 0 else { return NSAttributedString(string: "") }
         let sub = (imeText.text as NSString).substring(with: clamped)
         return NSAttributedString(string: sub)
     }
@@ -412,10 +492,11 @@ public final class MacOSTextInputBridge {
     }
 
     public func doCommand(by selector: Selector) {
-        _ = selector
-        if trackingKeyEvent {
-            didCommandDuringKeyEvent = true
-        }
+        guard !isCanceling else { return }
+        let name = NSStringFromSelector(selector)
+        guard name != "noop:" || keyPass?.committed != true else { return }
+        suppressesKeyUp = false
+        keyPass?.selector(name, field: imeText != nil)
     }
 }
 

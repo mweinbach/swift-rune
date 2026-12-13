@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI startup restore and setup</title>
+<style>*{margin:0} #host{width:96px;height:48px} canvas{display:block;width:100%;height:100%}</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+// WebDevState.storageKey(title: "Reload", canvasId: nil, pathname: "/Tests/Browser/dev-state-wasi.html")
+const key = 'rune.dev_state.v1:2525791cd139292be3b0c1ea0eb6caa0';
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'dev-state'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const {instance, module} = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'),
+        {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory: null});
+    wasi.initialize(instance);
+    const debug = WebAssembly.Module.imports(module).some(entry => entry.name === 'devStateLength');
+    sessionStorage.setItem(key, 'AQ==');
+    app = mountRuneBrowser(canvas, instance, {backend:'cpu'});
+    await app.ready;
+    const context = canvas.getContext('2d');
+    const deadline = performance.now() + 30000;
+    let pixel;
+    do {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        pixel = [...context.getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data];
+    } while (!pixel[3] && performance.now() < deadline);
+    if (debug) {
+        if (pixel.join() !== '0,255,0,255' || sessionStorage.getItem(key) !== null)
+            throw Error('First view must see restored state changed by setup, got '+pixel);
+        window.__runeDevSave();
+        if (sessionStorage.getItem(key) !== 'Aw==') throw Error('Missing updated payload');
+    } else if (pixel.join() !== '0,0,255,255' || sessionStorage.getItem(key) !== 'AQ==' || window.__runeDevSave) {
+        throw Error('Release launch must preserve storage and skip restore, got '+pixel);
+    }
+    app.dispose();
+    app = null;
+    if (window.__runeDevSave) throw Error('Uninstalled reactor left its save callback alive');
+    result.textContent = 'PASS '+JSON.stringify({debug,pixel});
+} catch (error) { result.textContent = 'FAIL '+error.stack; }
+finally { app?.dispose(); sessionStorage.removeItem(key); }
+</script>

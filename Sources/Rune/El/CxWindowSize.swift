@@ -21,7 +21,7 @@ extension Cx {
     /// }
     /// ```
     public func windowSize() -> (Float, Float) {
-        let size = envState.windowSize ?? viewport
+        let size = envState.windowSize ?? untrackedViewport
         layoutCollector.windowSizeRead = true
         MemoScope.recordLayoutRead(.windowSize(width: size.x, height: size.y))
         return (size.x, size.y)
@@ -30,6 +30,7 @@ extension Cx {
     /// A nested stage's window size, as the stage lays it out (`Cx::set_window_size`).
     internal mutating func setWindowSize(_ size: Vec2) {
         envState.windowSize = size
+        envState.viewportMetrics = ViewportMetrics(windowSize: size)
     }
 }
 

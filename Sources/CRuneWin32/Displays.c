@@ -39,9 +39,21 @@ static BOOL CALLBACK display_info(HMONITOR monitor, HDC dc, LPRECT frame, LPARAM
     WideCharToMultiByte(CP_UTF8, 0, info.szDevice, -1, name, sizeof name, NULL, NULL);
     const RECT r = info.rcMonitor;
     state->visit(state->context, (uint64_t)(uintptr_t)monitor, name, r.left, r.top,
-                 (uint32_t)(r.right-r.left), (uint32_t)(r.bottom-r.top),
+                 r.right > r.left ? (uint32_t)((int64_t)r.right - r.left) : 0,
+                 r.bottom > r.top ? (uint32_t)((int64_t)r.bottom - r.top) : 0,
                  xdpi ? (double)xdpi / 96.0 : 1.0, (info.dwFlags & MONITORINFOF_PRIMARY) != 0);
     return TRUE;
+}
+
+int rune_win_monitor_work_area(uint64_t monitor, RuneWinPopupWorkArea *area) {
+    if (!monitor || !area || (uint64_t)(uintptr_t)monitor != monitor) return 0;
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    MONITORINFO info = {.cbSize = sizeof(info)};
+    BOOL ok = GetMonitorInfoW((HMONITOR)(uintptr_t)monitor, &info);
+    if (previous) SetThreadDpiAwarenessContext(previous);
+    if (!ok) return 0;
+    *area = (RuneWinPopupWorkArea){info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom};
+    return 1;
 }
 
 int rune_win_displays(void *context, RuneWinDisplayVisitor visit) {

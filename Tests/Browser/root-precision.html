@@ -88,8 +88,18 @@ try {
     for (const gamma of [false, true, false]) {
         const expected = gamma ? [0, 85, 170, 3] : [79, 139, 215, 3];
         verify('no-float group', gamma, [0, 0, 0, 0], [group, primitive(0, viewport, soft), end], expected);
-        // The blurred copy composites over the original translucent clear.
-        verify('no-float backdrop', gamma, soft, [backdrop], [...expected.slice(0, 3), 6]);
+        // A uniform backdrop is unchanged by replacement, including alpha.
+        verify('no-float backdrop', gamma, soft, [backdrop], expected);
+        verify('no-float repeated backdrop', gamma, soft, [backdrop, backdrop], expected);
+    }
+    for (const transparent of [true, false]) {
+        renderer.dispose();
+        renderer = await RuneWebGL.create(document.createElement('canvas'), shaders, { transparent });
+        const attributes = renderer.gl.getContextAttributes();
+        if (attributes.alpha !== transparent || attributes.premultipliedAlpha !== transparent) {
+            throw Error('WebGL window alpha policy did not match transparent=' + transparent);
+        }
+        verify('window canvas', true, [0.1, 0.2, 0.4, 0.5], [], transparent ? [26, 51, 102, 128] : [52, 102, 203, 255]);
     }
     result.textContent = 'PASS ' + renderer.info.renderer;
 } catch (error) {

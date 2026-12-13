@@ -42,7 +42,8 @@ public struct TableCol: Sendable {
     public let title: String
     /// Accessible-name override set by `label(_:)`; `nil` falls back to `title` (`TableColumn::label`).
     public private(set) var label: String?
-    public var width: TableColumnWidth
+    public var width: TableColumnWidth { didSet { layoutFlex = nil } }
+    internal var layoutFlex: Float?
     public var min: Float
     public var max: Float
     public var align: Align
@@ -148,8 +149,7 @@ public struct TableCol: Sendable {
     public var isResizable: Bool { resizable }
 
     public func clamp(_ w: Float) -> Float {
-        let hi = Swift.max(min, max)
-        return Swift.min(Swift.max(w, min), hi)
+        clampColumnWidth(w, min: min, max: max)
     }
 
     /// Sizes `el` (a header or body cell) to this column's declared width or flex weight and
@@ -159,7 +159,9 @@ public struct TableCol: Sendable {
     }
 
     internal func resolvedWidth(_ overrideWidth: Float?) -> TableColumnWidth {
-        overrideWidth.map { .fixed(clamp($0)) } ?? width
+        if let overrideWidth { return .fixed(clamp(overrideWidth)) }
+        if case .flex = width, let layoutFlex { return .flex(layoutFlex) }
+        return width
     }
 
     internal func applyWidth<State>(_ el: El<State>, _ w: TableColumnWidth) -> El<State> {
@@ -338,6 +340,10 @@ public struct TableState: Sendable {
         _modify { yield &measuredWidths.dictionary }
     }
     public var resize: Grip<ColumnDrag> = .idle
+    // Preserve the public left-hand grip. Its adjacent column shares the same drag.
+    internal var resizeRight: ColumnDrag?
+    internal var resizeMoved = false
+    internal var headerWidth: Float = 0
     /// The Swift Set projection contains one representative of equivalent spellings.
     public private(set) var selected: Set<String> = []
     private var selectionVariants: [String: Set<KitSourceKey>] = [:]
@@ -386,7 +392,7 @@ public struct TableState: Sendable {
     }
 
     public func nextSort(_ column: String) -> SortDir {
-        isSortColumn(column) ? sortDir.flip() : .ascending
+        RuneKit.nextSort(current: sort, column: column)
     }
 
     internal func isSortColumn(_ column: String) -> Bool {
@@ -498,35 +504,6 @@ public struct TableState: Sendable {
         return id
     }
 
-    internal mutating func resizeDrag(_ c: TableCol, drag d: Drag, defaultWidth: Float? = nil) {
-        let id = c.id
-        switch d.phase {
-        case .down:
-            let restore = columnWidth(c.sourceKey)
-            let laidOut = measuredColumnWidth(c.sourceKey)
-            resize.press(
-                ColumnDrag(id: id, restore: restore, from: restore ?? laidOut ?? defaultWidth ?? c.min),
-                at: d.window
-            )
-        case .move:
-            if let active = resize.moved(to: d.window) {
-                setColumnWidth(id, c.clamp(active.from + d.delta.x))
-            }
-        case .up:
-            if let released = resize.release() {
-                if d.cancelled() {
-                    if let restore = released.restore {
-                        setColumnWidth(id, restore)
-                    } else {
-                        resetColumnWidth(id)
-                    }
-                } else {
-                    setColumnWidth(id, c.clamp(released.from + d.delta.x))
-                }
-            }
-        }
-    }
-
     public func isSelected(_ id: String) -> Bool {
         guard let i = selected.firstIndex(of: id) else { return false }
         if KitSourceKey.equalBytes(selected[i], id) { return true }
@@ -604,7 +581,7 @@ public struct TableState: Sendable {
         return (0..<len).first { KitSourceKey.equalBytes(idAt($0), id) }
     }
 
-    private mutating func cursorRow(len: Int, idAt: (Int) -> String) -> Int? {
+    internal mutating func cursorRow(len: Int, idAt: (Int) -> String) -> Int? {
         guard let c = cursor else { return nil }
         guard let found = findAt(c, hint: cursorHint, len: len, idAt: idAt) else { return nil }
         cursorHint = found
@@ -786,8 +763,8 @@ public struct TableStyle: Sendable, Equatable {
     public static func fromKit(_ k: Kit) -> TableStyle {
         let c = k.c
         return TableStyle(
-            rowHeight: 28.0,
-            headerHeight: 30.0,
+            rowHeight: k.textSize(28),
+            headerHeight: k.textSize(30),
             cellPad: 10.0,
             font: k.ty.textSmall,
             mono: k.ty.mono.features("'tnum' 1"),
@@ -828,6 +805,15 @@ public struct TableView<State> {
     private let rowID: (State, Int) -> String
     private var columns: [TableCol] = []
     private var cellBuilder: ((State, Int, String) -> TableCell<State>)?
+    private var customHeaders: [KitSourceKey: El<State>] = [:]
+    private var headerCellBuilder: ((State, String, Kit) -> El<State>?)?
+    private var heights: ((State, Int) -> Float?)?
+    private var heightVersion: Int?
+    private var autoHeight: Bool = false
+    private var nesting: ((State, Int) -> TableRowNesting)?
+    private var treeColumnID: String?
+    private var treeIndentWidth: Float = 14
+    private var onToggleHandler: ((inout State, String, Bool, inout Tx) -> Void)?
     private var rowBuilder: ((State, Int, El<State>) -> El<State>)?
     private var onSortHandler: ((inout State, String, SortDir, inout Tx) -> Void)?
     private var onSelectHandler: ((inout State, String, inout Tx) -> Void)?
@@ -838,6 +824,7 @@ public struct TableView<State> {
     private var isZebra: Bool = false
     private var isStickBottom: Bool = false
     private var isCursorOutline: Bool = true
+    private var isPairedResize = true
     private var isScrollWide: Bool = false
     private var isVirtualColumns: Bool = false
     private var frozenColumnCount: Int = 0
@@ -870,9 +857,77 @@ public struct TableView<State> {
         self.rowID = rowID
     }
 
+    /// Trade width between adjacent resizable columns. Pass false to make
+    /// every divider control just its left column, as in earlier Swift releases.
+    public func pairedResize(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.isPairedResize = enabled
+        return copy
+    }
+
     public func column(_ c: TableCol) -> TableView<State> {
         var copy = self
         copy.columns.append(c)
+        return copy
+    }
+
+    /// A nil result keeps the default title and sort glyph. The callback
+    /// runs only for columns in the current viewport or its pinned band.
+    public func headerCell(_ render: @escaping (State, String, Kit) -> El<State>?) -> Self {
+        var copy = self
+        copy.headerCellBuilder = render
+        return copy
+    }
+
+    /// Explicit content for this column takes precedence over a header builder.
+    public func headerEl(_ column: String, _ element: El<State>) -> Self {
+        var copy = self
+        copy.customHeaders[KitSourceKey(column)] = element
+        return copy
+    }
+
+    /// A nil or nonfinite value leaves this row's height to layout.
+    public func virtualRowHeights(_ provider: @escaping (State, Int) -> Float?) -> Self {
+        var copy = self
+        copy.heights = provider
+        return copy
+    }
+
+    public func virtualRowHeightsVersion<H: Hashable>(_ version: H) -> Self {
+        var copy = self
+        copy.heightVersion = version.hashValue
+        return copy
+    }
+
+    /// Measure content and use supplied heights as minimums.
+    public func autoRowHeight(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.autoHeight = enabled
+        return copy
+    }
+
+    /// The app supplies the flattened visible rows and their disclosure state.
+    public func rowNesting(_ provider: @escaping (State, Int) -> TableRowNesting) -> Self {
+        var copy = self
+        copy.nesting = provider
+        return copy
+    }
+
+    public func treeColumn(_ id: String) -> Self {
+        var copy = self
+        copy.treeColumnID = id
+        return copy
+    }
+
+    public func treeIndent(_ points: Float) -> Self {
+        var copy = self
+        if points.isFinite { copy.treeIndentWidth = max(0, points) }
+        return copy
+    }
+
+    public func onToggle(_ handler: @escaping (inout State, String, Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.onToggleHandler = handler
         return copy
     }
 
@@ -1045,12 +1100,14 @@ public struct TableView<State> {
             plan: plan,
             resolvedWidths: resolvedWidths,
             style: style,
-            bindings: headerBindings()
+            bindings: headerBindings(),
+            customHeader: { customHeaders[KitSourceKey($0)] ?? headerCellBuilder?(s, $0, k) }
         )
     }
 
     private func headerBindings() -> TableHeaderBindings<State> {
         TableHeaderBindings(
+            pairedResize: isPairedResize,
             update: update,
             onSort: onSortHandler,
             onHeaderSecondaryPress: onHeaderSecondaryPressHandler,
@@ -1106,7 +1163,8 @@ public struct TableView<State> {
             plan: plan,
             resolvedWidths: resolvedWidths,
             style: style,
-            bindings: headerBindings()
+            bindings: headerBindings(),
+            customHeader: { customHeaders[KitSourceKey($0)] ?? headerCellBuilder?(s, $0, k) }
         )
 
         let rowSpec = TableRowSpec(
@@ -1132,6 +1190,14 @@ public struct TableView<State> {
         let selHandler = onSelectHandler
         let openHandler = onOpenHandler
 
+        let tree = nesting.map { rowNesting in
+            TableTreeBindings(
+                get: getFn, update: upd, count: countFn, id: idFn, nesting: rowNesting,
+                select: selHandler, toggle: onToggleHandler,
+                visuals: TableTreeVisuals(kit: k, columns: layout.columns, column: treeColumnID, indent: treeIndentWidth)
+            )
+        }
+        let heights = self.heights, autoHeight = self.autoHeight
         let buildRow: (State, Int) -> El<State> = { s, i in
             let id = idFn(s, i)
             let rowState = getFn(s)
@@ -1141,6 +1207,8 @@ public struct TableView<State> {
                 index: i,
                 count: count,
                 spec: rowSpec,
+                height: .resolve(heights.map { $0(s, i) }, auto: autoHeight, fallback: style.rowHeight),
+                tree: tree?.row(s, i),
                 cell: { colId in cellFn?(s, i, colId) ?? .text("") },
                 bindFocus: { el, colId, inBase in
                     el.onFocusWithinChange { state, within, tx in
@@ -1151,21 +1219,21 @@ public struct TableView<State> {
                 }
             )
 
-            r = r.onClickPress { state, press, tx in
+            r = r.onPress { state, tx in
                 tx.focus(tableKey)
                 let n = countFn(state)
                 guard i < n else { return }
                 let clickedId = idFn(state, i)
                 let snapshot = state
                 upd(&state) { st in
-                    st.click(row: i, len: n, mods: press.mods) { idFn(snapshot, $0) }
+                    st.click(row: i, len: n, mods: tx.mods) { idFn(snapshot, $0) }
                 }
                 selHandler?(&state, clickedId, &tx)
             }
             .focusable(false)
 
             if let openHandler {
-                r = r.onDoubleClick { state, tx in
+                r = r.onDoublePress { state, tx in
                     guard i < countFn(state) else { return }
                     let openedId = idFn(state, i)
                     openHandler(&state, openedId, &tx)
@@ -1191,29 +1259,29 @@ public struct TableView<State> {
                 key: rowID,
                 build: buildRow
             )
+        if let heights {
+            rowsCol = rowsCol.virtualRowHeights(heights)
+            if let heightVersion { rowsCol = rowsCol.virtualRowHeightsVersion(heightVersion) }
+        }
         if let (overscan, edge) = virtualOverscanSpec {
             rowsCol = rowsCol.virtualOverscan(overscan, edge)
         }
 
-        var rootEl: El<State> = col()
-            .key(tableKey, byteExact: true)
-            .role(.grid)
-            .focusable(true)
-            .wFull()
-            .clipSoft(0.0)
+        var rootEl: El<State> = ariaTable(
+            col().key(tableKey, byteExact: true), role: tree == nil ? .grid : .treeGrid, label: a11yName,
+            rowCount: plan.gridCoords ? count : nil, colCount: plan.gridCoords ? layout.columns.count : nil
+        )
+        .focusable(true)
+        .wFull()
+        .clipSoft(0)
 
-        if plan.gridCoords {
-            rootEl = rootEl.rowCount(count).columnCount(layout.columns.count)
-        }
-        if let a11yName {
-            rootEl = rootEl.label(a11yName)
-        }
         if let cur = st.cursor {
             rootEl = rootEl.activeDescendant(cur)
         }
 
         let wideScroll: (viewportPath: String, totalWidth: Float)? = isScrollWide ? (viewportPath, plan.totalWidth) : nil
         rootEl = rootEl.onKey { state, ev, tx in
+            if let tree, tree.handleKey(&state, ev, &tx) { return true }
             if let (vp, totalW) = wideScroll,
                getFn(state).handleHorizontalKey(ev, viewportPath: vp, totalWidth: totalW, tx: &tx) {
                 return true

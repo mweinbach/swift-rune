@@ -35,6 +35,18 @@ struct DesktopVideoFrameTests {
         }
     }
 
+    @Test("Headless player uses actual VFR boundaries for forward and backward seeks")
+    func variableRatePosterTimes() throws {
+        let player = Player.file(mediaFixtureURL("rgbw-variable-rate.mp4"))
+        try #require(player.state == .ready)
+        for (target, expected) in [(0.04, 0.0), (0.06, 0.06), (0.39, 0.06), (0.4, 0.4),
+                                   (0.58, 0.4), (0.59, 0.59), (0.15, 0.06), (0.0, 0.0)] {
+            player.seek(to: target)
+            _ = player.pull(clock: 0, wake: nil)
+            #expect(abs(try #require(player.presentedTime) - expected) < 0.001)
+        }
+    }
+
     @Test("Muted live playback advances, pauses at a seek, delivers later frames and reaches EOS")
     func liveTransport() async throws {
         var request = MediaRequest(source: .file(mediaFixtureURL("rgbw.mp4")), playing: true, muted: true)

@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift WASI window composition</title>
+<style>* { margin: 0 } #host { width: 320px; height: 240px } canvas { display:block; width:100%; height:100% }</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'in-canvas'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'), { wasi_snapshot_preview1: wasi.wasiImport });
+    wasi.initialize(instance);
+    const api = instance.exports;
+    const backend = new URL(location.href).searchParams.get('backend') ?? 'webgl2';
+    const reader = new OffscreenCanvas(320,240).getContext('2d', {willReadFrequently:true});
+    let frames = 0;
+    function sample() {
+        ++frames;
+        reader.drawImage(canvas, 0, 0, 320, 240);
+    }
+    function color(x,y) {
+        return Array.from(reader.getImageData(x,y,1,1).data, value => value > 235 ? 'f' : value < 20 ? '0' : '?').join('');
+    }
+    const exported = {...api,
+        rune_web_config() {
+            const length = api.rune_web_config();
+            if (!length) throw Error('No Swift browser session after app startup');
+            return length;
+        },
+        rune_web_scene_result(success) {
+            if (!success) { api.rune_web_scene_result(0); return; }
+            sample();
+            api.rune_web_scene_result(success);
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports:exported}, {backend});
+    await app.ready;
+    const captures = [];
+    async function verify(label, expected) {
+        for (let i = 0; i < 120; ++i) {
+            if (backend === 'cpu') sample();
+            const actual = [color(50,100), color(280,100), color(8,8), color(160,216)].join(' ');
+            if (actual === expected) {
+                captures.push(label);
+                return;
+            }
+            if (i === 119) throw Error(label + ' expected ' + expected + ', got ' + actual + ' after ' + frames + ' samples');
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+    }
+    const bounds = canvas.getBoundingClientRect();
+    function pointer(kind, x,y) {
+        canvas.dispatchEvent(new PointerEvent('pointer' + kind, {
+            pointerType: 'mouse', pointerId: 7, isPrimary: true, clientX: bounds.left + x, clientY: bounds.top + y,
+            button: kind === 'move' ? -1 : 0, buttons: kind === 'up' ? 0 : 1, bubbles: true, cancelable: true
+        }));
+    }
+    function click(x,y) { pointer('down', x,y); pointer('up', x,y); }
+    await verify('primary + child + HUD', 'ffff 00ff 00ff ff0f');
+    click(64,120);
+    await verify('child press', '0f0f 00ff 00ff ff0f');
+    for (const kind of ['keydown','keyup']) {
+        canvas.dispatchEvent(new KeyboardEvent(kind, {code:'KeyK', key:'k', bubbles:true, cancelable:true}));
+    }
+    await verify('focused child key', 'f0ff 00ff 00ff ff0f');
+    pointer('down', 100,46);
+    pointer('move', 184,46);
+    pointer('up', 184,46);
+    await verify('live title drag', '00ff f0ff 00ff ff0f');
+    click(160,216);
+    await verify('through noninteractive overlay', 'f00f f0ff f00f ff0f');
+    click(289,46);
+    await verify('child closes', 'f00f f00f f00f ff0f');
+    result.textContent = 'PASS ' + JSON.stringify({backend, frames, captures});
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally { app?.dispose(); }
+</script>

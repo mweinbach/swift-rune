@@ -31,6 +31,14 @@ internal func simd_length(_ v: SIMD2<Float>) -> Float {
 /// Pure scalar CPU implementation of Rune's instanced uber-shader (`shader.wgsl`).
 /// Every helper is deterministic and free of GPU driver heuristics.
 public enum RefShader {
+    /// CSS angles run clockwise from the upward ray. The center has angle zero.
+    @inline(__always)
+    static func conicGradientPosition(x: Float, y: Float, from: Float) -> Float {
+        let angle: Float = y == 0 ? (x == 0 ? 0 : (x < 0 ? -1.57079633 : 1.57079633)) : atan2f(x, -y)
+        let turn = (angle - from) * 0.159154943
+        return turn - floorf(turn)
+    }
+
     @inlinable
     public static func clamp01(_ x: Float) -> Float {
         min(max(x, 0.0), 1.0)
@@ -70,6 +78,20 @@ public enum RefShader {
         } else {
             return p.y < 0 ? radii.y : radii.z
         }
+    }
+
+    public static func sdSlanted(
+        _ point: SIMD2<Float>, halfSize h: SIMD2<Float>, radii: SIMD4<Float>, tangent: Float
+    ) -> Float {
+        guard tangent != 0, tangent.isFinite, h.y > 0 else {
+            return sdBox(point, halfSize: h, radii: radii)
+        }
+        let limit = h.x / h.y
+        let t = max(-limit, min(limit, tangent))
+        let inset = max(h.x - abs(t) * h.y, 0)
+        let cosine = 1 / sqrtf(1 + t * t)
+        return sdBox(SIMD2((point.x + t * point.y) * cosine, point.y),
+                     halfSize: SIMD2(inset * cosine, h.y), radii: radii)
     }
 
     /// Signed distance to a rounded rectangle with circular (`r >= 0`) or Apple continuous squircle (`r < 0`) corners.
@@ -368,14 +390,13 @@ public enum RefShader {
     }
 
     private static func sampleRGBA8(
-        _ atlas: RGBA8Atlas, u: Float, v: Float, srgbBlend: Bool, texelBounds: SIMD4<Float>?
+        _ atlas: RGBA8Atlas, u: Float, v: Float, srgbBlend: Bool, texelBounds: SIMD4<Float>?,
+        flags: UInt32 = 0, wrap: UInt32 = 0, tilePosition: SIMD2<Float> = .zero
     ) -> SIMD4<Float> {
-        let fx = clamp01(u) * Float(atlas.width) - 0.5
-        let fy = clamp01(v) * Float(atlas.height) - 0.5
-        let x0 = Int(floorf(fx))
-        let y0 = Int(floorf(fy))
-        let tx = fx - Float(x0)
-        let ty = fy - Float(y0)
+        let nearest = flags & 4 != 0
+        let premultiplied = flags & 1 != 0
+        let primaries = ImagePrimaries(flags: flags)
+        let linearInput = flags & ShaderConstants.IMAGE_FLAG_LINEAR != 0
 
         func limits(_ first: Float, _ last: Float, count: Int) -> ClosedRange<Int> {
             let lo = min(Float(count), max(0, min(first, last)))
@@ -387,22 +408,57 @@ public enum RefShader {
         }
         let xs = texelBounds.map { limits($0.x, $0.z, count: atlas.width) } ?? 0...(atlas.width - 1)
         let ys = texelBounds.map { limits($0.y, $0.w, count: atlas.height) } ?? 0...(atlas.height - 1)
+        // Keep distant, repeated tiles in a representable integer range before
+        // flooring, then wrap every bilinear tap within this atlas slot.
+        func coordinate(_ t: Float, _ tile: Float, _ count: Int, _ extent: Int) -> Float {
+            guard wrap >= 2 else { return clamp01(t) * Float(extent) }
+            let offset = tile * Float(count)
+            if wrap == 2 { return min(max(offset, -1), Float(count) + 1) }
+            if abs(offset) <= 1_048_576 { return offset }
+            let period = Float(wrap == 4 ? count * 2 : count)
+            return offset - period * floorf(offset / period)
+        }
+        func index(_ k: Int, _ range: ClosedRange<Int>) -> Int {
+            guard wrap >= 2 else { return min(max(k, range.lowerBound), range.upperBound) }
+            let n = range.count
+            let local: Int
+            if wrap == 3 || wrap == 4 {
+                let period = wrap == 4 ? 2 * n : n
+                let rem = k % period
+                let positive = rem < 0 ? rem + period : rem
+                local = positive >= n ? period - 1 - positive : positive
+            } else {
+                local = min(max(k, 0), n - 1)
+            }
+            return range.lowerBound + local
+        }
+
+        let fx = coordinate(u, tilePosition.x, xs.count, atlas.width) - (nearest ? 0 : 0.5)
+        let fy = coordinate(v, tilePosition.y, ys.count, atlas.height) - (nearest ? 0 : 0.5)
+        guard let x0 = Int(exactly: floorf(fx)), let y0 = Int(exactly: floorf(fy)) else { return .zero }
         func fetch(_ x: Int, _ y: Int) -> SIMD4<Float> {
-            let cx = min(max(x, xs.lowerBound), xs.upperBound)
-            let cy = min(max(y, ys.lowerBound), ys.upperBound)
+            let cx = index(x, xs), cy = index(y, ys)
             let idx = (cy * atlas.width + cx) * 4
             let r = Float(atlas.texels[idx]) / 255.0
             let g = Float(atlas.texels[idx + 1]) / 255.0
             let b = Float(atlas.texels[idx + 2]) / 255.0
             let a = Float(atlas.texels[idx + 3]) / 255.0
             let weight = texelBounds == nil ? 1 : a
-            if srgbBlend {
+            if srgbBlend && primaries == .srgb && !premultiplied && !linearInput {
                 return SIMD4<Float>(r * weight, g * weight, b * weight, a)
-            } else {
-                return SIMD4<Float>(srgbToLinear(r) * weight, srgbToLinear(g) * weight, srgbToLinear(b) * weight, a)
             }
+            var linear = linearInput ? SIMD3(r, g, b) : SIMD3(srgbToLinear(r), srgbToLinear(g), srgbToLinear(b))
+            if premultiplied {
+                guard a > 0 else { return .zero }
+                if !srgbBlend { return SIMD4(primaries.linearToSRGB(linear), a) }
+                linear /= a
+            }
+            return SIMD4(primaries.convert(linear, srgbBlend: srgbBlend) * weight, a)
         }
 
+        if nearest { return fetch(x0, y0) }
+        let tx = fx - Float(x0)
+        let ty = fy - Float(y0)
         let c00 = fetch(x0, y0)
         let c10 = fetch(x0 + 1, y0)
         let c01 = fetch(x0, y0 + 1)
@@ -444,7 +500,7 @@ public enum RefShader {
         let outPremul: SIMD4<Float>
         switch prim.kind {
         case .roundedRect:
-            let dOuter = sdBox(localP, halfSize: halfSize, radii: prim.radii)
+            let dOuter = sdSlanted(localP, halfSize: halfSize, radii: prim.radii, tangent: prim.boxSlant)
             if dOuter >= 0.5 { return .zero }
             let dInner: Float
             if prim.params.x < 0 {
@@ -562,14 +618,31 @@ public enum RefShader {
             let u = prim.uv.x + (prim.uv.z - prim.uv.x) * uNorm
             let v = prim.uv.y + (prim.uv.w - prim.uv.y) * vNorm
             let atlasSize = SIMD4<Float>(Float(images.width), Float(images.height), Float(images.width), Float(images.height))
-            let hasSourceBounds = prim.border.z > prim.border.x && prim.border.w > prim.border.y
+            let flags = UInt32(exactly: prim.params.z) ?? 0
+            let wrap = UInt32(exactly: prim.params.w) ?? 0
+            let hasSourceBounds = wrap <= 1 && prim.border.z > prim.border.x && prim.border.w > prim.border.y
+            var tile: SIMD2<Float> = .zero
+            if wrap >= 2 {
+                guard prim.border.z > 0, prim.border.w > 0 else { return .zero }
+                let point = localP + halfSize + SIMD2(prim.rect.x, prim.rect.y)
+                tile = (point - SIMD2(prim.border.x, prim.border.y)) / SIMD2(prim.border.z, prim.border.w)
+            }
             let tex = sampleRGBA8(images, u: u, v: v, srgbBlend: srgbBlend,
-                                  texelBounds: hasSourceBounds ? prim.border : prim.uv * atlasSize)
+                                  texelBounds: hasSourceBounds ? prim.border : prim.uv * atlasSize,
+                                  flags: flags, wrap: wrap, tilePosition: tile)
             let tint = SIMD4<Float>(prim.fill.x, prim.fill.y, prim.fill.z, 1)
-            outPremul = tex * tint * (prim.fill.w * outerCov)
+            let sampled: SIMD4<Float>
+            if flags & ShaderConstants.IMAGE_FLAG_TINT != 0 {
+                sampled = SIMD4(repeating: tex.w)
+            } else if flags & ShaderConstants.IMAGE_FLAG_INVERT != 0 {
+                sampled = invertImage(tex, srgbBlend: srgbBlend)
+            } else {
+                sampled = tex
+            }
+            outPremul = sampled * tint * (prim.fill.w * outerCov)
 
         case .linearGradient:
-            let dOuter = sdBox(localP, halfSize: halfSize, radii: prim.radii)
+            let dOuter = sdSlanted(localP, halfSize: halfSize, radii: prim.radii, tangent: prim.boxSlant)
             let outerCov = boxCoverage(dOuter)
             if outerCov <= 0 { return .zero }
             let angle = prim.params.z
@@ -594,14 +667,39 @@ public enum RefShader {
             outPremul = SIMD4<Float>(col.x * a, col.y * a, col.z * a, a)
 
         case .multiGradient:
-            let dOuter = sdBox(localP, halfSize: halfSize, radii: prim.radii)
+            let dOuter = sdSlanted(localP, halfSize: halfSize, radii: prim.radii, tangent: prim.boxSlant)
             let outerCov = boxCoverage(dOuter)
             if outerCov <= 0 { return .zero }
             let gc = SIMD2<Float>(prim.uv.x, prim.uv.y)
-            let rx = max(1e-3, prim.uv.z)
-            let ry = max(1e-3, prim.uv.w)
-            let rel = (fragCoord - gc) / SIMD2<Float>(rx, ry)
-            let t = clamp01(simd_length(rel))
+            if prim.params.z < 0 {
+                let t: Float
+                if prim.uv.z > 0 {
+                    let rel = localP + halfSize - gc
+                    t = simd_length(rel / SIMD2(max(1e-6, prim.uv.z), max(1e-6, prim.uv.w)))
+                } else if prim.uv.z < 0 {
+                    let rel = localP + halfSize - gc
+                    t = conicGradientPosition(x: rel.x, y: rel.y, from: prim.uv.w)
+                } else {
+                    t = 0.5 + simd_dot(localP, gc)
+                }
+                let clipStart = prim.params.x >= 1.5
+                let clipEnd = prim.params.w >= 1.5
+                let start = clipStart ? prim.params.x - 2 : prim.params.x
+                let end = clipEnd ? prim.params.w - 2 : prim.params.w
+                if (clipStart && t < start) || (clipEnd && t >= end) { return .zero }
+                let u = end <= start + 1e-6 ? (t >= start ? 1 : Float.zero) : clamp01((t - start) / (end - start))
+                outPremul = (prim.fill + (prim.border - prim.fill) * u) * outerCov
+                break
+            }
+            let t: Float
+            if prim.uv.z == 0 {
+                t = clamp01(0.5 + simd_dot(localP, gc))
+            } else {
+                let rx = max(1e-3, prim.uv.z)
+                let ry = max(1e-3, prim.uv.w)
+                let rel = (fragCoord - gc) / SIMD2<Float>(rx, ry)
+                t = clamp01(simd_length(rel))
+            }
             let col = prim.fill + (prim.border - prim.fill) * t
             let a = col.w * outerCov
             outPremul = SIMD4<Float>(col.x * a, col.y * a, col.z * a, a)
@@ -629,6 +727,13 @@ public enum RefShader {
             outPremul = SIMD4<Float>(prim.fill.x * alpha, prim.fill.y * alpha, prim.fill.z * alpha, alpha)
 
         case .dashedRing:
+            if prim.uv.w > 0.5 {
+                let coverage = decorationLineCoverage(local: localP + halfSize, size: halfSize * 2,
+                                                      thickness: prim.params.x, pattern: prim.uv)
+                let a = prim.fill.w * coverage
+                outPremul = SIMD4(prim.fill.x * a, prim.fill.y * a, prim.fill.z * a, a)
+                break
+            }
             let bw = max(0.5, prim.params.x)
             let dOuter = sdBox(localP, halfSize: halfSize, radii: prim.radii)
             let outerCov = boxCoverage(dOuter)

@@ -36,12 +36,14 @@ public struct ScrollFadeEnd: Sendable, Hashable {
     public var linear: Bool
     public var fullAt: Float
     public var stops: [ScrollFadeStop]?
+    public var blur: Float
 
-    public init(width: Float, linear: Bool = false, fullAt: Float = 0, stops: [ScrollFadeStop]? = nil) {
-        self.width = max(0, width)
+    public init(width: Float, linear: Bool = false, fullAt: Float = 0, stops: [ScrollFadeStop]? = nil, blur: Float = 0) {
+        self.width = min(65504, max(0, width))
         self.linear = linear
         self.fullAt = fullAt
         self.stops = stops
+        self.blur = blur.isFinite ? min(64, max(0, blur)) : 0
     }
 }
 
@@ -53,6 +55,7 @@ public struct ScrollFadeStyle: Sendable, Hashable {
     public var endOnly: Bool
     public var fullAt: Float
     public var stops: [ScrollFadeStop]?
+    public var blur: Float
     public var end: ScrollFadeEnd?
 
     public init(
@@ -62,7 +65,8 @@ public struct ScrollFadeStyle: Sendable, Hashable {
         endOnly: Bool = false,
         fullAt: Float = 0,
         stops: [ScrollFadeStop]? = nil,
-        end: ScrollFadeEnd? = nil
+        end: ScrollFadeEnd? = nil,
+        blur: Float = 0
     ) {
         self.feather = feather
         self.linear = linear
@@ -70,10 +74,13 @@ public struct ScrollFadeStyle: Sendable, Hashable {
         self.endOnly = endOnly
         self.fullAt = fullAt
         self.stops = stops
+        self.blur = blur.isFinite ? min(64, max(0, blur)) : 0
         self.end = end
     }
 
     public static let smooth = ScrollFadeStyle()
+
+    public var hasBlur: Bool { blur > 0 || (end?.blur ?? 0) > 0 }
 
     public func edge(width: Float, end isEnd: Bool) -> (ScrollFadeStyle, Float) {
         if isEnd, let e = end {
@@ -81,6 +88,7 @@ public struct ScrollFadeStyle: Sendable, Hashable {
             next.linear = e.linear
             next.fullAt = e.fullAt
             next.stops = e.stops
+            next.blur = e.blur
             next.end = nil
             return (next, e.width)
         }
@@ -94,7 +102,7 @@ public struct ScrollFade: Sendable, Hashable {
     public var style: ScrollFadeStyle
 
     public init(width: Float, style: ScrollFadeStyle = .smooth) {
-        self.width = max(0, width)
+        self.width = min(65504, max(0, width))
         self.style = style
     }
 
@@ -121,18 +129,37 @@ public struct ScrollFade: Sendable, Hashable {
     public func linear() -> ScrollFade {
         var copy = self
         copy.style.linear = true
+        copy.style.stops = nil
         return copy
     }
 
     /// Piecewise-linear fade ramp defined by up to 3 interior `(t, alpha)` stops (`ScrollFade::stops`).
     public func stops(_ stops: [(Float, Float)]) -> ScrollFade {
         var copy = self
-        let clamped = stops
-            .filter { $0.0.isFinite && $0.1.isFinite }
-            .prefix(3)
-            .map { ScrollFadeStop($0.0, $0.1) }
-            .sorted { $0.t < $1.t }
-        copy.style.stops = clamped.isEmpty ? nil : clamped
+        var curve: [ScrollFadeStop] = []
+        for (t, a) in stops where t.isFinite && a.isFinite {
+            curve.append(ScrollFadeStop(t, a))
+            if curve.count == 3 { break }
+        }
+        curve.sort { a, b in a.t == b.t ? a.alpha < b.alpha : a.t < b.t }
+        // Opacity must never decrease inward. Inverting the curve to start
+        // a partial ramp and packing the shader stops use this same ordering.
+        var alpha: Float = 0
+        for i in curve.indices {
+            alpha = max(alpha, curve[i].alpha)
+            curve[i].alpha = alpha
+        }
+        while curve.count < 3 { curve.append(ScrollFadeStop(1, 1)) }
+        copy.style.linear = false
+        copy.style.stops = curve
+        return copy
+    }
+
+    /// Progressively blur content toward the viewport edge. The peak standard
+    /// deviation is in points. Reduced transparency retains just the alpha fade.
+    public func blur(_ sigma: Float) -> ScrollFade {
+        var copy = self
+        copy.style.blur = sigma.isFinite ? min(64, max(0, sigma)) : 0
         return copy
     }
 
@@ -148,7 +175,8 @@ public struct ScrollFade: Sendable, Hashable {
             width: end.width,
             linear: end.style.linear,
             fullAt: end.style.fullAt,
-            stops: end.style.stops
+            stops: end.style.stops,
+            blur: end.style.blur
         )
         return copy
     }
@@ -156,8 +184,18 @@ public struct ScrollFade: Sendable, Hashable {
 
 /// Scroll viewport metrics passed to `El.onScrollOffset` (`el/layout_watch.rs::ScrollPos`).
 public struct ScrollPos: Sendable, Equatable {
-    public var offset: Vec2
-    public var max: Vec2
+    /// Document coordinates remain exact when adjacent rows are less than a
+    /// Float unit apart. The original projections stay source-compatible.
+    public var offset64: SIMD2<Double>
+    public var max64: SIMD2<Double>
+    public var offset: Vec2 {
+        get { Vec2(Float(offset64.x), Float(offset64.y)) }
+        set { offset64 = SIMD2(Double(newValue.x), Double(newValue.y)) }
+    }
+    public var max: Vec2 {
+        get { Vec2(Float(max64.x), Float(max64.y)) }
+        set { max64 = SIMD2(Double(newValue.x), Double(newValue.y)) }
+    }
     public var viewport: Vec2
     public var drawn: Vec2
     public var direction: TextBaseDirection
@@ -171,8 +209,8 @@ public struct ScrollPos: Sendable, Equatable {
         direction: TextBaseDirection = .ltr,
         source: ScrollSource = .none
     ) {
-        self.offset = offset
-        self.max = max
+        offset64 = SIMD2(Double(offset.x), Double(offset.y))
+        max64 = SIMD2(Double(max.x), Double(max.y))
         self.viewport = viewport
         self.drawn = drawn
         self.direction = direction
@@ -183,16 +221,18 @@ public struct ScrollPos: Sendable, Equatable {
 // MARK: - Sticky Element Config (`crates/rune/src/el/sticky.rs`)
 
 internal struct StickyConfig: Sendable, Hashable {
-    var edge: StickyEdge? = nil
-    var inset: Float = 0
+    var vertical: StickyEdge?
+    var horizontal: StickyEdge?
+    /// The primary edge remains vertical on two-axis sticky corners.
+    var edge: StickyEdge? { vertical ?? horizontal }
     var tail: Bool = false
     var shadows: [Shadow] = []
     var fade: (lead: Float, span: Float)? = nil
     var reveal: Float? = nil
 
     static func == (lhs: StickyConfig, rhs: StickyConfig) -> Bool {
-        lhs.edge == rhs.edge
-            && lhs.inset == rhs.inset
+        lhs.vertical == rhs.vertical
+            && lhs.horizontal == rhs.horizontal
             && lhs.tail == rhs.tail
             && lhs.shadows == rhs.shadows
             && lhs.fade?.lead == rhs.fade?.lead
@@ -201,8 +241,8 @@ internal struct StickyConfig: Sendable, Hashable {
     }
 
     func hash(into hasher: inout Hasher) {
-        hasher.combine(edge)
-        hasher.combine(inset)
+        hasher.combine(vertical)
+        hasher.combine(horizontal)
         hasher.combine(tail)
         hasher.combine(shadows)
         hasher.combine(fade?.lead)
@@ -242,7 +282,7 @@ final class VirtualRowLayout<State> {
 /// A virtual row returned by its builder. Only a memo that owns the entire element can
 /// certify its root across builds. An ordinary El may have new root modifiers each time.
 package struct VirtualRowContent<State> {
-    let element: El<State>
+    package let element: El<State>
     let owner: AnyObject?
     let layoutProjection: VirtualRowLayout<State>?
 
@@ -262,25 +302,45 @@ package struct VirtualRowContent<State> {
 internal final class VirtualRowSource<State> {
     let count: Int
     let byteExactKeys: Bool
-    let key: (State, Int) -> String
+    let keySource: VirtualRowKeySource<State>
+    func key(_ state: State, _ index: Int) -> String { keySource.raw(state, index) }
     let buildContent: (State, Int) -> VirtualRowContent<State>
+    let providedIDs: ProvidedScopeIDs?
+    /// Shared by all enclosing memo entries. A row source created while
+    /// verifying a memo must never contribute to its live observations.
+    let deferredReads: DeferredMemoReads?
 
     convenience init(
         count: Int,
         byteExactKeys: Bool = false,
+        deferredReads: DeferredMemoReads? = .capture(),
         key: @escaping (State, Int) -> String,
         build: @escaping (State, Int) -> El<State>
     ) {
-        self.init(count: count, byteExactKeys: byteExactKeys, key: key,
+        self.init(count: count, byteExactKeys: byteExactKeys, deferredReads: deferredReads, key: key,
                   buildContent: { VirtualRowContent(build($0, $1)) })
     }
 
-    init(count: Int, byteExactKeys: Bool, key: @escaping (State, Int) -> String,
-         buildContent: @escaping (State, Int) -> VirtualRowContent<State>) {
+    convenience init(count: Int, byteExactKeys: Bool, deferredReads: DeferredMemoReads? = .capture(), key: @escaping (State, Int) -> String,
+                     buildContent: @escaping (State, Int) -> VirtualRowContent<State>) {
+        self.init(count: count, byteExactKeys: byteExactKeys, deferredReads: deferredReads,
+                  keySource: .value(key), buildContent: buildContent)
+    }
+
+    init(count: Int, byteExactKeys: Bool, deferredReads: DeferredMemoReads? = .capture(),
+         keySource: VirtualRowKeySource<State>, buildContent: @escaping (State, Int) -> VirtualRowContent<State>) {
         self.count = max(0, count)
         self.byteExactKeys = byteExactKeys
-        self.key = key
-        self.buildContent = buildContent
+        self.deferredReads = deferredReads
+        let scope = captureProvided()
+        providedIDs = scope?.ids
+        if let scope {
+            self.keySource = keySource.provided(scope)
+            self.buildContent = { state, index in withProvided(scope) { buildContent(state, index) } }
+        } else {
+            self.keySource = keySource
+            self.buildContent = buildContent
+        }
     }
 
     func build(_ state: State, _ index: Int) -> El<State> {

@@ -34,10 +34,22 @@ internal enum SpotlightMacOS {
         return .success(CSSearchableIndex.default())
     }
 
-    private static func completion(_ op: String) -> @Sendable ((any Error)?) -> Void {
-        { error in
-            if let error {
-                FileHandle.standardError.write(Data("rune: spotlight \(op) failed: \(error.localizedDescription)\n".utf8))
+    private static let queue = SpotlightSerialQueue { step, done in
+        try autoreleasepool {
+            let index = try defaultIndex().get()
+            let complete: @Sendable ((any Error)?) -> Void = { error in
+                if let error { done(.failure(.failed(error.localizedDescription))) }
+                else { done(.success(())) }
+            }
+            switch step {
+            case .index(let items):
+                index.indexSearchableItems(items.map(buildSearchableItem), completionHandler: complete)
+            case .deleteIDs(let ids):
+                index.deleteSearchableItems(withIdentifiers: ids, completionHandler: complete)
+            case .deleteDomain(let domain):
+                index.deleteSearchableItems(withDomainIdentifiers: [domain], completionHandler: complete)
+            case .deleteAll:
+                index.deleteAllSearchableItems(completionHandler: complete)
             }
         }
     }
@@ -87,51 +99,33 @@ internal enum SpotlightMacOS {
         return csItem
     }
 
+    private static func enqueue(_ step: SpotlightSerialQueue.Step?, operation: String) -> Result<Void, SpotlightError> {
+        guard isAvailable() else { return .failure(.unsupported) }
+        if let step { queue.enqueue(step, done: SpotlightSerialQueue.log(operation)) }
+        return .success(())
+    }
+
     static func index(_ items: [SpotlightItem]) -> Result<Void, SpotlightError> {
-        autoreleasepool {
-            switch defaultIndex() {
-            case .failure(let err): return .failure(err)
-            case .success(let index):
-                if items.isEmpty { return .success(()) }
-                let built = items.map(buildSearchableItem)
-                index.indexSearchableItems(built, completionHandler: completion("index"))
-                return .success(())
-            }
-        }
+        enqueue(items.isEmpty ? nil : .index(items), operation: "index")
     }
 
     static func delete(_ ids: [String]) -> Result<Void, SpotlightError> {
-        autoreleasepool {
-            switch defaultIndex() {
-            case .failure(let err): return .failure(err)
-            case .success(let index):
-                if ids.isEmpty { return .success(()) }
-                index.deleteSearchableItems(withIdentifiers: ids, completionHandler: completion("delete"))
-                return .success(())
-            }
-        }
+        enqueue(ids.isEmpty ? nil : .deleteIDs(ids), operation: "delete")
     }
 
     static func deleteDomain(_ domain: String) -> Result<Void, SpotlightError> {
-        autoreleasepool {
-            switch defaultIndex() {
-            case .failure(let err): return .failure(err)
-            case .success(let index):
-                index.deleteSearchableItems(withDomainIdentifiers: [domain], completionHandler: completion("delete_domain"))
-                return .success(())
-            }
-        }
+        enqueue(.deleteDomain(domain), operation: "deleteDomain")
     }
 
     static func deleteAll() -> Result<Void, SpotlightError> {
-        autoreleasepool {
-            switch defaultIndex() {
-            case .failure(let err): return .failure(err)
-            case .success(let index):
-                index.deleteAllSearchableItems(completionHandler: completion("delete_all"))
-                return .success(())
-            }
-        }
+        enqueue(.deleteAll, operation: "deleteAll")
+    }
+
+    static func replaceDomain(_ domain: String, items: [SpotlightItem],
+                              onDone: @escaping SpotlightSerialQueue.Completion) -> Result<Void, SpotlightError> {
+        guard isAvailable() else { return .failure(.unsupported) }
+        queue.replace(domain: domain, items: items, done: onDone)
+        return .success(())
     }
 
     /// Whether `activityType` is CoreSpotlight's item action (`macos::is_spotlight_activity_type`).

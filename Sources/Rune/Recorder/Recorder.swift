@@ -15,6 +15,14 @@ internal final class RecorderShared: @unchecked Sendable {
     private var opts: RecorderOptions
     private let ctlLock = NSLock()
     private var ctl: RecorderControl
+    typealias StopCallback = @Sendable (Result<Recording, RecorderError>) -> Void
+    private struct PendingStop {
+        let attempt: UInt64
+        let session: RecorderBackendSession
+        var callbacks: [StopCallback] = []
+    }
+    // The control lock protects both the state transition and ownership of a stop in flight.
+    private var pendingStop: PendingStop?
     private let levelLock = NSLock()
     private var packedLevel: UInt64
     private var isFakedFlag: Bool = false
@@ -39,6 +47,7 @@ internal final class RecorderShared: @unchecked Sendable {
     }
 
     deinit {
+        if let pendingStop { RecorderBackend.finish(pendingStop.session) }
         let phase = ctlLock.withLock {
             let p = ctl.phase
             ctl.phase = .idle
@@ -75,11 +84,17 @@ internal final class RecorderShared: @unchecked Sendable {
     }
 
     func setFormat(_ format: RecordFormat) { optsLock.withLock { opts.format = format } }
-    func setSampleRate(_ hz: UInt32) { optsLock.withLock { opts.sampleRate = min(192_000, max(8_000, hz)) } }
-    func setChannels(_ ch: UInt16) { optsLock.withLock { opts.channels = min(2, max(1, ch)) } }
+    func setSampleRate(_ hz: UInt32) { optsLock.withLock { opts.sampleRate = min(MAX_RECORD_SAMPLE_RATE, max(MIN_RECORD_SAMPLE_RATE, hz)) } }
+    func setChannels(_ ch: UInt16) { optsLock.withLock { opts.channels = min(MAX_RECORD_CHANNELS, max(1, ch)) } }
     func setFake(_ mic: FakeMicrophone) { optsLock.withLock { opts.fake = mic } }
     func setDeviceId(_ id: String?) { optsLock.withLock { opts.deviceId = id } }
     func selectedDeviceId() -> String? { optsLock.withLock { opts.deviceId } }
+
+    func config() -> RecorderConfig {
+        optsLock.withLock {
+            RecorderConfig(format: opts.format, sampleRate: opts.sampleRate, channels: opts.channels, deviceId: opts.deviceId)
+        }
+    }
 
     func currentPath() -> URL {
         let fmt = optsLock.withLock { opts.format }
@@ -97,7 +112,7 @@ internal final class RecorderShared: @unchecked Sendable {
 
     private func fakeMic() -> FakeMicrophone? {
         if let own = optsLock.withLock({ opts.fake }) { return own }
-        return MediaPlaybackGate.isEnabled ? nil : FakeMicrophone.installed()
+        return Recorder.usesDevices ? nil : FakeMicrophone.installed()
     }
 
     private func resolveFakePermission() -> MicPermission {
@@ -115,7 +130,7 @@ internal final class RecorderShared: @unchecked Sendable {
         let fake = fakeMic() != nil
         let fmt = fake ? RecordFormat.wav : optsLock.withLock { opts.format }
         let targetURL = Recorder.withFormatExtension(baseURL, format: fmt)
-        _ = apply(.start(url: targetURL, virtualClock: fake && !MediaPlaybackGate.isEnabled))
+        _ = apply(.start(url: targetURL, virtualClock: fake && !Recorder.usesDevices))
         settle()
     }
 
@@ -130,10 +145,65 @@ internal final class RecorderShared: @unchecked Sendable {
     }
 
     func stop() -> Result<Recording, RecorderError> {
-        let reply = apply(.stop) ?? .failure(RecorderError(RecorderControl.notRecordingMessage))
+        let reply = apply(.stop) ?? ctlLock.withLock {
+            if case .stopping = ctl.phase { return .failure(RecorderError(RecorderControl.finalizingMessage)) }
+            if case .stopped = ctl.phase, let saved = ctl.lastRecording { return .success(saved) }
+            return .failure(RecorderError(RecorderControl.notRecordingMessage))
+        }
         settle()
         return reply
     }
+
+    func stopAsync(_ callback: @escaping StopCallback) {
+        if let reply = apply(.stop) { callback(reply) }
+        else { whenStopped(callback) }
+        settle()
+    }
+
+    /// The callback may read state or start another take. Invoke it outside the lock.
+    func whenStopped(_ callback: @escaping StopCallback) {
+        let immediate: Result<Recording, RecorderError>? = ctlLock.withLock {
+            switch ctl.phase {
+            case .stopping(let attempt, _) where pendingStop?.attempt == attempt:
+                pendingStop?.callbacks.append(callback)
+                return nil
+            case .stopped:
+                if let saved = ctl.lastRecording { return .success(saved) }
+            case .failed(let error):
+                return .failure(RecorderError(error))
+            default:
+                break
+            }
+            return .failure(RecorderError(RecorderControl.notRecordingMessage))
+        }
+        if let immediate { callback(immediate) }
+    }
+
+    @discardableResult
+    func retainUntilStopped(_ session: RecorderBackendSession, attempt: UInt64) -> Bool {
+        ctlLock.withLock {
+            guard case .stopping(let current, _) = ctl.phase, current == attempt, pendingStop == nil else {
+                return false
+            }
+            pendingStop = PendingStop(attempt: attempt, session: session)
+            return true
+        }
+    }
+
+    func stopped(attempt: UInt64, result: Result<Double, RecorderError>, url: URL? = nil) {
+        let reply = apply(.stopped(attempt: attempt, result: result, url: url))
+        let pending = ctlLock.withLock { () -> PendingStop? in
+            guard pendingStop?.attempt == attempt else { return nil }
+            defer { pendingStop = nil }
+            return pendingStop
+        }
+        if let pending, let reply {
+            for callback in pending.callbacks { callback(reply) }
+        }
+        settle()
+    }
+
+    func recording() -> Recording? { ctlLock.withLock { ctl.lastRecording } }
 
     func cancel() {
         _ = apply(.cancel)
@@ -177,8 +247,8 @@ internal final class RecorderShared: @unchecked Sendable {
         settle()
     }
 
-    func interrupted(attempt: UInt64, reason: String, duration: Double) {
-        _ = apply(.interrupted(attempt: attempt, reason: reason, duration: duration))
+    func interrupted(attempt: UInt64, reason: String, duration: Double, url: URL? = nil) {
+        _ = apply(.interrupted(attempt: attempt, reason: reason, duration: duration, url: url))
         settle()
     }
 
@@ -204,13 +274,12 @@ internal final class RecorderShared: @unchecked Sendable {
 
     @discardableResult
     private func apply(_ initial: RecorderEvent) -> Result<Recording, RecorderError>? {
-        var events = [initial]
+        var events: ArraySlice<RecorderEvent> = [initial]
         var reply: Result<Recording, RecorderError>?
         while !events.isEmpty {
             var unlocked: [UnlockedJob] = []
             ctlLock.withLock {
-                while !events.isEmpty {
-                    let ev = events.removeFirst()
+                while let ev = events.popFirst() {
                     let now = ctl.virtualClock ? HeadlessClock.current() : Self.wallNow()
                     for eff in ctl.step(ev, now: now) {
                         switch eff {
@@ -269,12 +338,25 @@ internal final class RecorderShared: @unchecked Sendable {
             }
             return .fakeOpened(attempt: attempt, opened: opened)
         case let .stopDevice(attempt, session):
+            #if os(WASI) && canImport(CRuneDesktopText)
+            if let result = RecorderBackend.stop(session) {
+                return .stopped(attempt: attempt, result: result)
+            }
+            if !retainUntilStopped(session, attempt: attempt) { RecorderBackend.finish(session) }
+            return nil
+            #else
             return .stopped(attempt: attempt, result: RecorderBackend.stop(session))
+            #endif
         case .cancelDevice(let session):
             RecorderBackend.cancel(session)
             return nil
         case .removeFile(let url):
+            #if os(WASI) && canImport(CRuneDesktopText)
+            if url.scheme == "blob" { RecorderBackend.revoke(url) }
+            else { try? FileManager.default.removeItem(at: url) }
+            #else
             try? FileManager.default.removeItem(at: url)
+            #endif
             return nil
         }
     }
@@ -317,6 +399,8 @@ internal final class RecorderShared: @unchecked Sendable {
         case .denied, .undetermined:
             #if os(Windows)
             return .failure("microphone access is denied: check Settings > Privacy & security > Microphone")
+            #elseif os(WASI)
+            return .failure("microphone access is denied in this browser")
             #elseif os(Linux)
             return .failure("microphone access is denied by the audio service")
             #else
@@ -380,16 +464,50 @@ public struct Recorder: Sendable {
     /// How often a recording publishes its level in a window.
     public static let meterInterval: TimeInterval = 0.033
 
+    /// Browser reactors have no headless filesystem to receive the default
+    /// fake microphone's WAV, even before their first display callback.
+    fileprivate static var usesDevices: Bool {
+        #if os(WASI)
+        true
+        #else
+        MediaPlaybackGate.isEnabled
+        #endif
+    }
+
     internal let shared: RecorderShared
 
     private init(shared: RecorderShared) {
         self.shared = shared
     }
 
+    /// Whether this build includes a device backend. Permission and codec availability
+    /// are checked when a capture starts.
+    public static func supported() -> Bool {
+        #if (os(macOS) && canImport(AVFoundation) && canImport(CoreAudio)) || (canImport(CRuneMedia) && (os(Linux) || os(Windows))) || (os(WASI) && canImport(CRuneDesktopText))
+        true
+        #else
+        false
+        #endif
+    }
+
     public static func toFile(_ url: URL) -> Recorder {
-        let isWav = url.pathExtension.lowercased() == "wav"
-        let fmt: RecordFormat = isWav ? .wav : .aac
-        let opts = RecorderOptions(format: fmt, sampleRate: 44_100, channels: 1, fake: nil)
+        configured(url, RecorderConfig(RecordFormat.fromPath(url)))
+    }
+
+    public static func withConfig(_ url: URL, _ config: RecorderConfig) throws -> Recorder {
+        try config.validate()
+        return configured(url, config)
+    }
+
+    public static func withConfig(_ path: String, _ config: RecorderConfig) throws -> Recorder {
+        try withConfig(URL(fileURLWithPath: path), config)
+    }
+
+    public func config() -> RecorderConfig { shared.config() }
+
+    private static func configured(_ url: URL, _ config: RecorderConfig) -> Recorder {
+        let opts = RecorderOptions(format: config.format, sampleRate: config.sampleRate,
+                                   channels: config.channels, fake: nil, deviceId: config.deviceId)
         return Recorder(shared: RecorderShared(url: url, options: opts))
     }
 
@@ -437,11 +555,11 @@ public struct Recorder: Sendable {
     }
 
     public static func permission() -> MicPermission {
-        MediaPlaybackGate.isEnabled ? RecorderBackend.permission() : FakeMicrophone.installed().permissionState
+        usesDevices ? RecorderBackend.permission() : FakeMicrophone.installed().permissionState
     }
 
     public static func requestPermission(_ callback: @escaping @Sendable (MicPermission) -> Void) {
-        if MediaPlaybackGate.isEnabled {
+        if usesDevices {
             RecorderBackend.requestPermission(callback)
         } else {
             callback(FakeMicrophone.requestInstalled())
@@ -452,6 +570,14 @@ public struct Recorder: Sendable {
     public func pause() { shared.pause() }
     public func resume() { shared.resume() }
     public func stop() -> Result<Recording, RecorderError> { shared.stop() }
+    /// On browsers finalization waits for the last MediaRecorder data event.
+    /// A synchronous backend can call this closure before stopAsync returns.
+    public func stopAsync(_ callback: @escaping @Sendable (Result<Recording, RecorderError>) -> Void) {
+        shared.stopAsync(callback)
+    }
+
+    /// The last successfully finalized take. Starting a new one clears this value.
+    public func recording() -> Recording? { shared.recording() }
     public func cancel() { shared.cancel() }
 
     public func state() -> RecorderState { shared.status() }
@@ -474,14 +600,11 @@ public struct Recorder: Sendable {
     internal static func withFormatExtension(_ url: URL, format: RecordFormat) -> URL {
         let ext = url.pathExtension.lowercased()
         let keep: [String]
-        let want: String
+        let want = format.fileExtension
         switch format {
-        case .aac:
-            keep = ["m4a", "mp4"]
-            want = "m4a"
-        case .wav:
-            keep = ["wav"]
-            want = "wav"
+        case .aac: keep = ["m4a", "mp4"]
+        case .wav: keep = ["wav"]
+        case .opusWebM: keep = ["webm", "weba"]
         }
         if keep.contains(ext) {
             return url

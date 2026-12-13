@@ -11,14 +11,18 @@
 import Foundation
 import RuneMotion
 
+extension Props {
+    // Swift's public PRESS_OY already uses Rust's icon id (99).
+    // Keep icon playback separate from the new conic, dash and rotation tracks.
+    static let ICON_PROGRESS = Prop<Float>(id: PropId(113), propClass: .other, name: "icon-progress")
+}
+
 /// `El.runtimeExtras` keys for animated SVG icon sampling and playback controls.
 internal enum IconPlaybackExtrasKey {
     /// `AnimRate` (`El::icon_anim_fps`, upstream `VisualCold::icon_anim_rate`).
     static let animRate = "rune.icon.animRate"
     /// `AnimPlayback` (`El::icon_playback`, upstream `VisualCold::icon_playback`).
     static let playback = "rune.icon.playback"
-    /// `Binding<Float>` (`El::live_icon_progress`, upstream `live::Property::IconProgress`).
-    static let liveProgress = "rune.icon.liveProgress"
 }
 
 extension El {
@@ -80,17 +84,17 @@ extension El {
     /// `iconPlayback(_:)` while bound and honored even under reduced motion
     /// (`El::live_icon_progress`, upstream 2ba27b264).
     ///
-    /// Swift note: the binding's current value is sampled at paint time and a change to the
-    /// `Live` wakes the window; the binding's smoothing curves (`Live.smooth`) are not applied.
+    /// Smoothing, pulses and tween clocks are shared with other live properties.
     public func liveIconProgress(_ binding: Binding<Float>) -> Self {
-        var copy = self
-        copy.runtimeExtras[IconPlaybackExtrasKey.liveProgress] = binding
-        return copy
+        bindLive(.iconProgress, binding)
     }
 
-    /// `liveIconProgress(_:)` for a bare `Live<Float>`.
     public func liveIconProgress(_ live: Live<Float>) -> Self {
         liveIconProgress(live.binding)
+    }
+
+    public func liveIconProgress(_ tween: Tween<Float>) -> Self {
+        liveIconProgress(tween.binding)
     }
 
     /// The animated SVG icon sampling rate set by `iconAnimFps(_:)` (default 30 Hz).
@@ -113,16 +117,47 @@ internal struct IconAnimControls: Sendable, Equatable {
     var liveBound: Bool
 }
 
+/// The same SVG can occur several times inside one node with independent
+/// rates, seeks or restart tokens. The UTF-8 start distinguishes each clock.
+internal struct InlineIconPlayback: Sendable, Equatable {
+    var start: Int
+    var rate: AnimRate?
+    var playback: AnimPlayback?
+
+    init(_ pill: PillChip) {
+        start = pill.range.lowerBound
+        rate = pill.style.iconAnimRateValue
+        playback = pill.style.iconPlaybackValue
+    }
+
+    func scope(_ node: NodeId) -> UInt64 {
+        let byte = UInt64(UInt32(clamping: start))
+        return ((node.rawValue &* 0x9E37_79B9_7F4A_7C15) ^ ((byte + 1) << 32) ^ 0xA5A5_5A5A) | 1
+    }
+
+    func resolving(_ inherited: IconAnimControls?) -> IconAnimControls {
+        IconAnimControls(rate: rate ?? inherited?.rate ?? .iconDefault,
+                         playback: playback ?? inherited?.playback ?? .auto,
+                         liveBound: playback == nil && inherited?.liveBound == true)
+    }
+}
+
 /// Per-instance icon playback clock key (`paint/state.rs` `(NodeId, scope_id, icon_ptr)`).
 internal struct IconPlaybackClockKey: Hashable, Sendable {
     let node: NodeId
-    let icon: SVGIcon
+    let icon: IconCacheKey
+    let scopeID: UInt64
+
+    init(node: NodeId, icon: SVGIcon, inline: InlineIconPlayback? = nil) {
+        self.node = node
+        self.icon = icon.cacheKey
+        self.scopeID = inline?.scope(node) ?? node.rawValue
+    }
 }
 
-/// Runtime-owned playback clocks and live-progress subscriptions (`PaintState::icon_anim_clocks`).
+/// Runtime-owned playback clocks (`PaintState::icon_anim_clocks`).
 internal final class IconPlaybackRuntimeState: @unchecked Sendable {
     var clocks: [IconPlaybackClockKey: PlaybackClock] = [:]
-    var liveSubscriptions: [UInt64: LiveSubscription] = [:]
     static let pruneThreshold = 64
 
     init() {}
@@ -131,24 +166,28 @@ internal final class IconPlaybackRuntimeState: @unchecked Sendable {
 extension Runtime {
     /// Reads the non-default animated icon controls of `el`, or `nil` when every setting is at its
     /// default (so the existing auto path runs unchanged).
-    internal func iconAnimControls(el: borrowing El<State>) -> IconAnimControls? {
+    internal func iconAnimControls(el: borrowing El<State>, path: String? = nil) -> IconAnimControls? {
         let rate = el.runtimeExtra(IconPlaybackExtrasKey.animRate) as? AnimRate
         let playback = el.runtimeExtra(IconPlaybackExtrasKey.playback) as? AnimPlayback
-        let live = el.runtimeExtra(IconPlaybackExtrasKey.liveProgress) as? Binding<Float>
+        let live = el._cold?.liveBindings?.first { $0.target == .iconProgress }
         guard rate != nil || playback != nil || live != nil else { return nil }
         var resolved = playback ?? .auto
         if let live {
-            subscribeIconLiveProgress(live)
-            let v = live.live.get()
-            resolved = .progress(v.isFinite ? min(1.0, max(0.0, v)) : 0.0)
+            let value = path.flatMap { path in
+                liveStore.get(LiveKey(path: path, target: .iconProgress).id, Props.ICON_PROGRESS)
+            } ?? peekLiveScalar(live.source)
+            resolved = .progress(value.isFinite ? min(1, max(0, value)) : 0)
         }
         return IconAnimControls(rate: rate ?? .iconDefault, playback: resolved, liveBound: live != nil)
     }
 
     /// `iconAnimControls(el:)` for the mounted node `nodeId`.
-    internal func iconAnimControls(nodeId: NodeId) -> IconAnimControls? {
-        guard let index = nodeIndexById[nodeId], flatNodes.indices.contains(index) else { return nil }
-        return iconAnimControls(el: flatNodes[index].el)
+    internal func iconAnimControls(nodeId: NodeId, inline: InlineIconPlayback? = nil) -> IconAnimControls? {
+        guard let index = nodeIndexById[nodeId], flatNodes.indices.contains(index) else {
+            return inline?.resolving(nil)
+        }
+        let inherited = iconAnimControls(el: flatNodes[index].el, path: flatNodes[index].path)
+        return inline?.resolving(inherited) ?? inherited
     }
 
     /// True when `nodeId` carries explicit playback that must still animate/seek under reduced
@@ -158,37 +197,37 @@ extension Runtime {
         return !controls.playback.isAuto
     }
 
-    private func subscribeIconLiveProgress(_ binding: Binding<Float>) {
-        let state = iconPlayback
-        let id = binding.live.source.id
-        if let existing = state.liveSubscriptions[id], existing.isActive { return }
-        if state.liveSubscriptions.count >= IconPlaybackRuntimeState.pruneThreshold {
-            // `LiveSource.subscribe` shares one subscription per wake, so never deactivate here.
-            state.liveSubscriptions.removeAll(keepingCapacity: true)
-        }
-        state.liveSubscriptions[id] = binding.live.subscribe(liveLane.waker)
+    /// A node can keep its path while swapping an owned SVG. The former generation
+    /// must release its clock even when the new SVG has the same name and body.
+    func stillMounted(_ key: IconPlaybackClockKey) -> Bool {
+        guard let node = mountedNode(key.node) else { return false }
+        if key.scopeID == key.node.rawValue { return node.el.iconPayload?.0.cacheKey == key.icon }
+        // Layout may shift byte offsets for paragraph isolation and middle elision.
+        // Match the authoring node and SVG identity, retaining independent scopes.
+        if node.el.pillChips.contains(where: { $0.icon?.svg?.cacheKey == key.icon }) { return true }
+        guard let shaped = nodeTextLayouts[key.node]?.box.shaped else { return false }
+        return shaped.pillChips.contains { $0.icon?.cacheKey == key.icon }
+            || shaped.inlineIcons.contains { $0.icon?.cacheKey == key.icon }
     }
 
     private func pruneIconPlaybackClocksIfNeeded() {
         let state = iconPlayback
         guard state.clocks.count > IconPlaybackRuntimeState.pruneThreshold else { return }
-        state.clocks = state.clocks.filter { nodeIndexById[$0.key.node] != nil }
+        state.clocks = state.clocks.filter { stillMounted($0.key) }
     }
 
-    /// Liveness of `nodeId`'s own animated icon under explicit controls for `El.cache` /
-    /// `PaintKeep` (`paint/cache_layer.rs`), or `nil` when the node uses default controls or has
-    /// no element icon (pills and inline icons then use the existing auto liveness check).
-    internal func controlledIconAnimLive(nodeId: NodeId, el: borrowing El<State>, icons: [SVGIcon], at scaledNow: Double) -> Bool? {
-        guard !icons.isEmpty, let controls = iconAnimControls(el: el) else { return nil }
-        if controls.liveBound { return true }
-        for svg in icons {
-            let clock = iconPlayback.clocks[IconPlaybackClockKey(node: nodeId, icon: svg)] ?? PlaybackClock()
-            let input = IconPlaybackInput(playback: controls.playback, clock: clock, reducedMotion: false)
-            if textSystem.iconAnimLive(svg, at: scaledNow, playback: input) {
-                return true
-            }
+    /// Cached text and its inline SVGs share a node but each icon owns its
+    /// playback clock. A paused or sought pill need not keep its layer live.
+    internal func iconLiveForCache(_ svg: SVGIcon, nodeId: NodeId,
+                                   inline: InlineIconPlayback? = nil, at now: Double) -> Bool {
+        guard let controls = iconAnimControls(nodeId: nodeId, inline: inline) else {
+            return textSystem.iconAnimLive(svg, at: now, mountTime: iconMountTime(node: nodeId, icon: svg, fallback: now))
         }
-        return false
+        if controls.liveBound { return true }
+        let key = IconPlaybackClockKey(node: nodeId, icon: svg, inline: inline)
+        let input = IconPlaybackInput(playback: controls.playback, clock: iconPlayback.clocks[key] ?? PlaybackClock(),
+                                      reducedMotion: reducedMotion)
+        return textSystem.iconAnimLive(svg, at: now, playback: input)
     }
 
     /// Samples `svg` for `nodeId` under its explicit rate/playback controls, advancing the
@@ -198,6 +237,7 @@ extension Runtime {
         _ svg: SVGIcon,
         controls: IconAnimControls,
         nodeId: NodeId,
+        inline: InlineIconPlayback? = nil,
         pixelSize: Int,
         drawnSize: Float?,
         origin: SIMD2<Float>,
@@ -211,7 +251,7 @@ extension Runtime {
         guard !reducedMotion || !playback.isAuto, opacity > alphaMin, color.a > alphaMin else { return nil }
         guard let (dur, isIndef) = textSystem.iconAnimClipInfo(svg) else { return nil }
         let scaledNow = cxSettings.scaledTime(at: now)
-        let key = IconPlaybackClockKey(node: nodeId, icon: svg)
+        let key = IconPlaybackClockKey(node: nodeId, icon: svg, inline: inline)
         let state = iconPlayback
         // Occluded or hidden windows must not rasterize or keep the frame loop awake, but still
         // report `animatedIconsShown` so occlusion polling wakes when uncovered.
@@ -222,31 +262,20 @@ extension Runtime {
             }
             return nil
         }
-        let mountT: Double
-        let clockSnap: PlaybackClock
-        if playback.isAuto && isIndef && state.clocks[key] == nil {
-            mountT = 0.0
-            clockSnap = PlaybackClock()
-        } else {
-            if state.clocks[key] == nil { pruneIconPlaybackClocksIfNeeded() }
-            var clock = state.clocks[key] ?? PlaybackClock()
-            let sample = clock.advance(playback, duration: dur, isIndefinite: isIndef, now: scaledNow, reducedMotion: reducedMotion)
-            state.clocks[key] = clock
-            mountT = (playback.isAuto && !isIndef) ? scaledNow - sample.sampleT : 0.0
-            clockSnap = clock
-        }
-        let input = IconPlaybackInput(playback: playback, clock: clockSnap, reducedMotion: reducedMotion)
+        let (mountT, input) = iconPlaybackSample(key, playback: playback, duration: dur,
+                                                 indefinite: isIndef, at: scaledNow, advance: true)
         guard let anim = textSystem.animatedIconQuad(
             svg,
             pixelSize: pixelSize,
             drawnSize: drawnSize,
             origin: origin,
             mirrored: mirrored,
+            strokeScale: inline == nil ? mountedNode(nodeId)?.el.iconStrokeScaleValue ?? 1 : 1,
             rate: controls.rate,
             at: scaledNow,
             mountTime: mountT,
             playback: input,
-            scopeID: nodeId.rawValue
+            scopeID: key.scopeID
         ) else {
             return nil
         }
@@ -265,5 +294,24 @@ extension Runtime {
             break
         }
         return anim
+    }
+
+    /// Sample the same playback clock for full paint, a loop step or a
+    /// prediction. Checking advances a local copy without arming a clock.
+    func iconPlaybackSample(_ key: IconPlaybackClockKey, playback: AnimPlayback, duration: Double,
+                            indefinite: Bool, at now: Double, advance: Bool) -> (Double, IconPlaybackInput) {
+        let existing = iconPlayback.clocks[key]
+        var clock = existing ?? PlaybackClock()
+        var mountTime = 0.0
+        if !(playback.isAuto && indefinite && existing == nil) {
+            let sample = clock.advance(playback, duration: duration, isIndefinite: indefinite,
+                                       now: now, reducedMotion: reducedMotion)
+            if playback.isAuto && !indefinite { mountTime = now - sample.sampleT }
+            if advance {
+                if existing == nil { pruneIconPlaybackClocksIfNeeded() }
+                iconPlayback.clocks[key] = clock
+            }
+        }
+        return (mountTime, IconPlaybackInput(playback: playback, clock: clock, reducedMotion: reducedMotion))
     }
 }

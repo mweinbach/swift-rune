@@ -60,7 +60,7 @@ struct Sync3355GraphicsGpuDeviceTests {
         px.setShared(width: w, height: h, sharedB)
         #expect(px.sharedBytes === sharedB)
         #expect(px.generation > gen)
-        weak var weakA = sharedA
+        weak let weakA = sharedA
         _ = weakA
 
         // A mismatched setShared leaves the current frame and signature untouched.
@@ -108,11 +108,16 @@ struct Sync3355GraphicsGpuDeviceTests {
 
     @Test("shutdownGpu drains with nothing running")
     func shutdownGpuIdle() {
-        #expect(shutdownGpu(timeout: 1))
+        // Earlier rendering tests can leave asynchronous program-cache
+        // writes in flight. Drain those with the normal host budget before
+        // testing the idle path. Reopen the global slot on every backend.
         #if canImport(Metal)
-        // Upstream `shutdown_gpu_drains_cleanly_when_idle` reopens the global slot afterwards.
-        WarmGpuCoordinator.shared.reopenPrewarm()
+        defer { WarmGpuCoordinator.shared.reopenPrewarm() }
+        #elseif (os(Linux) || os(Windows)) && canImport(CRuneOffscreenGL) && canImport(CRuneGL)
+        defer { OpenGLWarmup.shared.reopen() }
         #endif
+        #expect(shutdownGpu())
+        #expect(shutdownGpu(timeout: 1))
     }
 
     // MARK: - shared_texture_tests.rs (8da223116)

@@ -125,7 +125,8 @@ public func cpuVsGpuShellView(_ s: CpuVsGpuShellState, _ cx: inout Cx<CpuVsGpuSh
     case .none:
         break
     case .rotate:
-        main = main.child(el().key("needs-gpu-rotate").size(220.0, 48.0).rounded(8.0).bg(accent).rotate(0.15))
+        main = main.child(el().key("needs-gpu-rotate").size(220.0, 48.0).rounded(8.0).bg(accent).rotate(0.15)
+            .child(text("Rotated").color(.white)))
     case .blur:
         main = main.child(el().key("needs-gpu-blur").size(220.0, 48.0).rounded(8.0).bg(accent.alpha(0.85)).blur(8.0))
     }

@@ -1,6 +1,9 @@
 #if canImport(Metal) || canImport(CRuneOffscreenGL)
 import RuneRef
 import Testing
+#if canImport(Metal)
+import Metal
+#endif
 @testable import Rune
 
 @Suite("GPU snapshots with a custom compositor")
@@ -13,10 +16,15 @@ struct HeadlessGPUCompositorTests {
 
         func render(frame: CompositorFrame<Int>) {
             deltas.append(frame.dt)
+            #expect(frame.instance() != nil)
+            #expect(frame.adapter()?.device.isEmpty == false)
             #if canImport(Metal)
             #expect(frame.targetTexture != nil && frame.commandBuffer != nil)
+            #expect(frame.adapter()?.backend == .metal)
+            #expect(frame.adapter()?.device == frame.device?.name)
             #else
             #expect(frame.openGL != nil)
+            #expect(frame.adapter()?.backend == .openGL || frame.adapter()?.backend == .openGLES)
             #endif
             do {
                 try frame.drawUI(withEffects: { self.marks.append($0.site.mark) })

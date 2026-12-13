@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitChart
 import Foundation
 import Testing
 @testable import RuneKit
@@ -468,10 +469,7 @@ struct Sync3355KitChartTests {
         #expect(Self.echoes(tree).isEmpty, "\(Self.echoes(tree))")
 
         // golden("charts", &tree)
-        var want = try #require(try JSONSerialization.jsonObject(with: Data(Self.chartsGolden.utf8)) as? [String: Any])
-        // Upstream's runtime always appends its polite announcement region (`role: status`) to the
-        // window; swift-rune's headless snapshot has no such node, so compare without it.
-        want["children"] = ((want["children"] as? [[String: Any]]) ?? []).filter { $0["role"] as? String != "status" }
+        let want = try #require(try JSONSerialization.jsonObject(with: Data(Self.chartsGolden.utf8)) as? [String: Any])
         let freshPretty = String(
             data: try JSONSerialization.data(withJSONObject: tree, options: [.prettyPrinted, .sortedKeys]),
             encoding: .utf8
@@ -482,3 +480,4 @@ struct Sync3355KitChartTests {
         )
     }
 }
+#endif

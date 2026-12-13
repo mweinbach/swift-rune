@@ -55,11 +55,29 @@ static void button(Display *d, int code, int down) {
 
 int main(void) {
     if (SDL_Init(SDL_INIT_VIDEO) != 0 || strcmp(SDL_GetCurrentVideoDriver(), "wayland")) return 1;
-    if (rune_overlay_new("denied-XWayland", 0, NULL, record)) return 2;
+    /* Without layer-shell, declining the XWayland bridge must keep the
+     * overlay on Wayland as a regular xdg_toplevel. */
+    RuneLinuxOverlay *native = rune_overlay_new("denied-XWayland", 0, NULL, record);
+    if (!native || rune_overlay_backend(native) != RuneOverlayToplevel || rune_overlay_xid(native)) return 2;
+    rune_overlay_free(native);
     RuneLinuxOverlay *overlay = rune_overlay_new("opted-in-XWayland", 1, NULL, record);
     if (!overlay) { fprintf(stderr, "%s\n", rune_overlay_error()); return 3; }
     if (rune_overlay_backend(overlay) != RuneOverlayXWayland || rune_overlay_has_keys(overlay) ||
         !rune_overlay_make_current(overlay)) return 4;
+    /* The fallback must retain access to the compositor's logical output
+     * independently of its X11 display and GTK's scale for X windows. */
+    int scale = 0, outputs = rune_overlay_wayland_monitor_count();
+    RuneOverlayRect logical;
+    if (outputs != 1 || !rune_overlay_wayland_monitor(0, &logical, &scale) ||
+        logical.width <= 0 || logical.height <= 0 || scale <= 0 ||
+        rune_overlay_wayland_monitor(-1, &logical, &scale) ||
+        rune_overlay_wayland_monitor(outputs, &logical, &scale)) return 7;
+    RuneOverlayXMonitor cached, detailed;
+    if (!rune_overlay_x11_monitor_geometry(overlay, 0, &cached) ||
+        !rune_overlay_x11_monitor(overlay, 0, &detailed) || cached.width <= 0 || cached.height <= 0 ||
+        cached.x != detailed.x || cached.y != detailed.y ||
+        cached.width != detailed.width || cached.height != detailed.height ||
+        rune_overlay_x11_monitor_geometry(overlay, -1, &cached)) return 8;
     RuneOverlayRect display_size;
     rune_overlay_monitor(overlay, 0, 0, NULL, &display_size);
     rune_overlay_place(overlay, (RuneOverlayRect){10, 10, 100, 50}, 0, 0);

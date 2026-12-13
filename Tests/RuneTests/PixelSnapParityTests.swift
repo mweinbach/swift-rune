@@ -261,7 +261,7 @@ struct PixelSnapParityTests {
         }
     }
 
-    @Test("Two text lines follow a gliding growth row in whole pixels (#1072)",
+    @Test("Two lines of ink follow a gliding growth row and land on whole pixels (#1072)",
           arguments: [Float(1), 1.875], [false, true])
     func glidingGrowthRowKeepsBothLinesOnItsBox(scale: Float, native: Bool) throws {
         let rt = Runtime(state: true, viewport: Vec2(220, 240), pixelScale: scale) { open, _ in
@@ -273,21 +273,25 @@ struct PixelSnapParityTests {
             )
         }
 
+        // Follow coverage, since the integer mask quad does not include its subpixel phase.
+        rt.fontSmoothing = .windfoil
+        rt.setOutlineGliding(false)
         func sample(at t: Double) throws -> (box: Float, offsets: SIMD2<Float>) {
             let box: Float?
-            let glyphs: [Float]
+            let glyphs: [GlyphPlacement]
             if native {
                 let instances = rt.renderFrame(at: t).instances
                 box = instances.first { $0.params.y == KIND_RECT && $0.fill.w > 0.99 }?.rect.y
-                glyphs = instances.filter { $0.params.y == KIND_GLYPH }.map { $0.rect.y }
+                glyphs = instances.filter { $0.params.y == KIND_GLYPH }.map { ($0.rect, $0.uv, Int($0.params.z)) }
             } else {
                 let primitives = rt.frame(at: t).primitives
                 box = primitives.first { $0.kind == .roundedRect && $0.fill.w > 0.99 }?.rect.y
-                glyphs = primitives.filter { $0.kind == .glyph }.map { $0.rect.y }
+                glyphs = primitives.filter { $0.kind == .glyph }.map { ($0.rect, $0.uv, nil) }
             }
             let top = try #require(box)
             try #require(glyphs.count == 2)
-            return (top, SIMD2(glyphs[0] - top, glyphs[1] - top))
+            let positions = glyphs.map { glideInkAt(rt, glyphs: [$0]).y }
+            return (top, SIMD2(positions[0] - top, positions[1] - top))
         }
 
         let initial = try sample(at: 0)
@@ -308,15 +312,17 @@ struct PixelSnapParityTests {
             worstSpacingDrift = max(worstSpacingDrift, abs(drawn.offsets.y - drawn.offsets.x - initialSpacing))
         }
         #expect(fractionalPositions > 8)
-        #expect(worstPixelError < 0.001)
-        #expect(worstOffsetDrift < 0.001)
+        #expect(worstPixelError > 0.1, "a moving rigid row can carry a fractional pixel")
+        #expect(worstOffsetDrift < 0.30, "ink drifted by \(worstOffsetDrift) px")
         #expect(worstSpacingDrift < 0.001)
         let settled = try sample(at: 1)
+        #expect(whole(settled.box))
         #expect(initial.box - settled.box == 48 * scale)
-        #expect(settled.offsets == initial.offsets)
+        #expect(abs(settled.offsets.x - initial.offsets.x) < 0.001)
+        #expect(abs(settled.offsets.y - initial.offsets.y) < 0.001)
     }
 
-    @Test("Text scrolls in whole device pixels with its box (#1147)",
+    @Test("Text follows its box through fractional scrolls and settles exactly (#1147)",
           arguments: [Float(1), 1.5, 1.875], [false, true])
     func scrolledTextKeepsItsPositionInThePaintedBox(scale: Float, native: Bool) throws {
         let runtime = Runtime(state: (), viewport: Vec2(160, 100), pixelScale: scale) { _, _ in
@@ -326,20 +332,23 @@ struct PixelSnapParityTests {
                         .size(72, 38).p(2.3).bg(.black).absolute(x: 32.3, y: 24.7)
                 ))
         }
+        runtime.fontSmoothing = .windfoil
+        runtime.setOutlineGliding(false)
         func sample(at time: Double) throws -> (box: SIMD2<Float>, inset: SIMD2<Float>) {
             let box: SIMD4<Float>?
-            let glyph: SIMD4<Float>?
+            let glyph: GlyphPlacement?
             if native {
                 let frame = runtime.renderFrame(at: time)
                 box = frame.instances.first { $0.params.y == KIND_RECT && $0.fill.w > 0.99 }?.rect
-                glyph = frame.instances.first { $0.params.y == KIND_GLYPH }?.rect
+                glyph = frame.instances.first { $0.params.y == KIND_GLYPH }.map { ($0.rect, $0.uv, Int($0.params.z)) }
             } else {
                 let scene = runtime.frame(at: time)
                 box = fills(scene).first
-                glyph = scene.primitives.first { $0.kind == .glyph }?.rect
+                glyph = scene.primitives.first { $0.kind == .glyph }.map { ($0.rect, $0.uv, nil) }
             }
             let painted = try #require(box)
-            let ink = try #require(glyph)
+            let placement = try #require(glyph)
+            let ink = glideInkAt(runtime, glyphs: [placement])
             return (SIMD2(painted.x, painted.y), SIMD2(ink.x - painted.x, ink.y - painted.y))
         }
 
@@ -360,7 +369,11 @@ struct PixelSnapParityTests {
         }
         #expect(fractionalX && fractionalY)
         #expect(abs(final.box.x - initial.box.x + 9) < 0.001 && abs(final.box.y - initial.box.y + 9) < 0.001)
-        #expect(drift < 0.001)
+        #expect(drift < 0.30, "ink drifted by \(drift) px")
+        for frame in 37...66 { final = try sample(at: Double(frame) / 120) }
+        #expect(whole(final.box.x) && whole(final.box.y))
+        #expect(abs(final.inset.x - initial.inset.x) < 0.001)
+        #expect(abs(final.inset.y - initial.inset.y) < 0.001)
     }
 
     @Test("A pinned header keeps its ink from a programmatic jump through the next wheel", arguments: [false, true])
@@ -417,10 +430,19 @@ struct PixelSnapParityTests {
             let r0 = rt.element(byKey: "r0")!.rect
             fractional = fractional || !whole(r0[1] * 2.0)
             let fs = fills(sc)
-            #expect(fs.allSatisfy { whole($0.x) && whole($0.y) && whole($0.z) && whole($0.w) })
-            #expect(pitch(sc) == want)
+            // Scrolling applies one rigid y translation. Only the moving axis may
+            // glide between pixels, and every row must keep its resting pitch.
+            #expect(fs.allSatisfy { whole($0.x) && whole($0.z) && whole($0.w) })
+            #expect(zip(pitch(sc), want).allSatisfy { abs($0 - $1) < 1e-4 })
         }
         #expect(fractional)
+        var settled = s0
+        for _ in 0..<30 {
+            t += 1.0 / 120.0
+            settled = rt.frame(at: t)
+        }
+        #expect(fills(settled).allSatisfy { whole($0.x) && whole($0.y) && whole($0.z) && whole($0.w) })
+        #expect(pitch(settled) == want)
     }
 
     @Test("a_scale_settling_at_one_lands_snapped_without_a_jump")
@@ -831,22 +853,19 @@ struct PixelSnapParityTests {
         var spring: Float
     }
 
-    private func makeGlideRuntime(at: SIMD2<Float> = .zero, spring: Float, title: String = "Quiet harbor glides") -> Runtime<GlideCard> {
+    private func makeGlideRuntime(at: SIMD2<Float> = .zero, spring: Float, title: String = "Quiet harbor glides", offsetOnly: Bool = false) -> Runtime<GlideCard> {
         Runtime(state: GlideCard(at: at, spring: spring), viewport: Vec2(240, 120), pixelScale: 2.0) { s, _ in
             let label: El<GlideCard> = text(title)
                 .font(TextStyle(size: 13.0, weight: 500.0))
                 .color(.white)
             let sp = Spring(duration: s.spring, bounce: 0.0)
             let root: El<GlideCard> = el()
-            let card: El<GlideCard> = col()
-            return root.size(240, 120).child(
-                card.absolute(x: 20, y: 30).p(12).rounded(10)
-                    .bg(Color.white.mix(with: .black, t: 0.8))
-                    .border(1.0, Color.white.mix(with: .black, t: 0.6))
-                    .offset(s.at.x, s.at.y)
-                    .animate(sp)
-                    .child(label)
-            )
+            let card: El<GlideCard> = col().absolute(x: 20, y: 30).p(12).rounded(10)
+                .bg(Color.white.mix(with: .black, t: 0.8))
+                .border(1.0, Color.white.mix(with: .black, t: 0.6))
+                .offset(s.at.x, s.at.y)
+            let animated = offsetOnly ? card.offsetMotion(sp) : card.animate(sp)
+            return root.size(240, 120).child(animated.child(label))
         }
     }
 
@@ -856,12 +875,20 @@ struct PixelSnapParityTests {
     }
 
     private func glideInkAt(_ rt: Runtime<GlideCard>, scene: RefScene) -> SIMD2<Float> {
+        glideInkAt(rt, glyphs: scene.primitives.filter { $0.kind == .glyph }.map { ($0.rect, $0.uv, nil) })
+    }
+
+    // Native commands store absolute page coordinates. The reference stream uses normalized UVs.
+    private typealias GlyphPlacement = (rect: SIMD4<Float>, uv: SIMD4<Float>, nativePage: Int?)
+
+    private func glideInkAt<State>(_ rt: Runtime<State>, glyphs: [GlyphPlacement]) -> SIMD2<Float> {
         let atlas = rt.textSystem.glyphAtlas.atlas
         var sum: Double = 0
         var at = SIMD2<Double>(0, 0)
-        for p in scene.primitives where p.params.y == Float(PrimitiveKind.glyph.rawValue) {
-            let u = Int((p.uv.x * Float(atlas.width)).rounded())
-            let v = Int((p.uv.y * Float(atlas.height)).rounded())
+        for p in glyphs {
+            let pixels = p.nativePage.flatMap { rt.textSystem.glyphAtlas.pageData($0) } ?? atlas.texels
+            let u = Int((p.nativePage == nil ? p.uv.x * Float(atlas.width) : p.uv.x).rounded())
+            let v = Int((p.nativePage == nil ? p.uv.y * Float(atlas.height) : p.uv.y).rounded())
             let w = Int(p.rect.z.rounded())
             let h = Int(p.rect.w.rounded())
             for y in 0..<h {
@@ -869,7 +896,7 @@ struct PixelSnapParityTests {
                     let row = v + y
                     let col = u + x
                     guard row >= 0, row < atlas.height, col >= 0, col < atlas.width else { continue }
-                    let c = Double(atlas.texels[row * atlas.width + col])
+                    let c = Double(pixels[row * atlas.width + col])
                     sum += c
                     at.x += c * (Double(p.rect.x) + Double(x) + 0.5)
                     at.y += c * (Double(p.rect.y) + Double(y) + 0.5)
@@ -993,6 +1020,24 @@ struct PixelSnapParityTests {
         let still = makeGlideRuntime(at: SIMD2<Float>(0.7, -1.3), spring: 0.3)
         let stillPrims = still.frame(at: 0.0).primitives
         #expect(primitivesMatchWithColorTol(landed, stillPrims), "landed card draws identically to a still one")
+    }
+
+    @Test @MainActor func nativeGlideLandsOnTheExactRestingBytes() {
+        let rt = makeGlideRuntime(spring: 0.3, offsetOnly: true)
+        _ = rt.renderFrame(at: 0)
+        let target = SIMD2<Float>(0.7, -1.3)
+        for k in 1...40 {
+            rt.update(at: Double(k - 1) / 60) { st, _ in st.at = target * Float(k) / 40 }
+            _ = rt.renderFrame(at: Double(k) / 60)
+        }
+        for k in 41...160 { _ = rt.renderFrame(at: Double(k) / 60) }
+        let landed = rt.renderFrame(at: 160.0 / 60).instances
+        let still = makeGlideRuntime(at: target, spring: 0.3, offsetOnly: true)
+        let expected = still.renderFrame(at: 0).instances
+        #expect(!expected.isEmpty)
+        #expect(landed.count == expected.count)
+        let identical = landed.withUnsafeBytes { lhs in expected.withUnsafeBytes { rhs in lhs.elementsEqual(rhs) } }
+        #expect(identical)
     }
 
     // MARK: - One-Snap Concentric Placement & Large Heading Glide (one_snap.rs)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include <cstdint>
 
 // D3D12-created producer slots start in COMMON. The copy queue returns them to COMMON before publication.
 static ComPtr<ID3D12Resource> makeImage12(ID3D12Device *device, const std::wstring &name,

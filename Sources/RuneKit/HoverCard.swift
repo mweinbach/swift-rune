@@ -9,6 +9,7 @@ public struct HoverCard<State> {
     private var triggerEl: El<State>?
     private var body: [El<State>] = []
     private var isOpen: Bool = false
+    private var boundaryKey = ""
     private var placementValue: Placement = .bottom
     private var gutterValue: Float = 4.0
     private var minWidthValue: Float = 200.0
@@ -45,6 +46,13 @@ public struct HoverCard<State> {
     public func placement(_ p: Placement) -> HoverCard<State> {
         var copy = self
         copy.placementValue = p
+        return copy
+    }
+
+    /// Confine the surface to a keyed pane. Clear with an empty key to use the window.
+    public func boundary(_ key: String) -> Self {
+        var copy = self
+        copy.boundaryKey = key
         return copy
     }
 
@@ -145,49 +153,31 @@ public struct HoverCard<State> {
     }
 
     public func build(kit k: Kit, layer: inout [El<State>]) -> El<State> {
-        let anchorKey = "\(key)-trigger"
-        var triggerWrap: El<State> = row().key(anchorKey).wFull()
-        if let triggerEl {
-            triggerWrap = triggerWrap.child(triggerEl)
-        }
-        guard isOpen else {
-            return triggerWrap
-        }
+        var card = Headless.HoverCard<State>(key)
+            .open(isOpen)
+            .floating(FloatingPlacement(placementValue).gap(gutterValue).boundary(boundaryKey))
+        if let triggerEl { card = card.trigger(triggerEl) }
+        guard isOpen else { return card.build(&layer).wFull() }
+        if let labelValue { card = card.label(labelValue) }
+        if let hoverHandler { card = card.onHoverTx(hoverHandler) }
 
-        var content: El<State> = col().key("\(key)-card")
-        if let w = widthOverride {
-            content = content.w(overlayNonNeg(w))
+        var content: El<State> = col()
+        if let widthOverride {
+            content = content.w(overlayNonNeg(widthOverride))
         } else {
             content = content.minW(overlayNonNeg(minWidthValue)).maxW(overlayNonNeg(maxWidthValue))
         }
-        if let roleValue {
-            content = content.role(roleValue)
-        }
-        if let labelValue {
-            content = content.label(labelValue)
-        }
-        content = content.child(col().p(4.0).children(body))
-        if let hoverHandler {
-            content = content.onHoverChange(hoverHandler)
-        }
+        if let roleValue { content = content.role(roleValue) }
+        content = content.child(col().p(4).children(body))
 
+        let (side, align) = placementValue.split()
+        let origin = PopoverAnchor.anchorOrigin(side: side, align: align)
         let surface = PopoverAnchor.raisedWith(
-            k,
-            content,
-            radius: k.radius.lg,
-            backdropBlur: backdropBlurSigma,
-            surfaceFill: surfaceFillColor
+            k, content, radius: k.radius.lg, backdropBlur: backdropBlurSigma, surfaceFill: surfaceFillColor
         )
-        layer.append(
-            PopoverAnchor.anchorWith(
-                motion: k.motion.overlay,
-                content: surface,
-                anchor: anchorKey,
-                placement: placementValue,
-                gap: gutterValue
-            )
-            .z(60)
-        )
-        return triggerWrap
+        .transition(Transition.scale(0.96, anchor: origin))
+        .tokenMotion(k.motion.overlay)
+        .z(60)
+        return card.content(surface).build(&layer).wFull()
     }
 }

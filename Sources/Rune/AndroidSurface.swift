@@ -48,7 +48,7 @@ public enum AndroidEmbedSurfaceEvent: Equatable, Sendable {
 /// Health of an embedded Android swapchain's drawable acquisition across frames
 /// (`platform::embed_frame::EmbedSurfaceHealth`).
 public enum AndroidEmbedSurfaceHealth: Equatable, Sendable {
-    /// Consecutive lost/outdated drawable frames retried before stopping display-link ticks
+    /// Consecutive outdated or timed-out drawable frames retried before stopping display-link ticks
     /// until a resize or a drawn frame clears the run.
     public static let maxLostRetries: UInt8 = 5
 
@@ -64,11 +64,11 @@ public enum AndroidEmbedSurfaceHealth: Equatable, Sendable {
         case (_, .presented), (_, .resized):
             self = .ready
             return false
-        case (.ready, .missed(.outdated)):
+        case (.ready, .missed(.outdated)), (.ready, .missed(.timeout)):
             self = .retrying(failures: 1)
             return true
-        case (.retrying(let failures), .missed(.outdated)):
-            let next = failures &+ 1
+        case (.retrying(let failures), .missed(.outdated)), (.retrying(let failures), .missed(.timeout)):
+            let next = failures == .max ? failures : failures + 1
             if next >= Self.maxLostRetries {
                 self = .gaveUp
                 return false
@@ -137,6 +137,27 @@ public struct AndroidSurfaceConfiguration: Equatable, Sendable {
 
 /// Pure swapchain acquisition and resize guards (`platform/android/surface.rs`).
 public enum AndroidSurfaceGuard {
+    static func reportFailure(_ message: String) {
+        Diagnostic.emit(.surface, .error, .surfaceConfigureFailed, message: message)
+        #if os(Android)
+        AndroidLogcat.write(priority: .error, text: message)
+        #endif
+    }
+
+    static func reportUnavailableTransparency() {
+        let message = "android surface transparency is unavailable on this GPU adapter; using an opaque surface"
+        Diagnostic.emit(.surface, .degraded, .surfaceTransparencyUnavailable, message: message)
+        #if os(Android)
+        AndroidLogcat.write(priority: .warn, text: message)
+        #endif
+    }
+
+    static func pixelExtent(_ dimension: Float, scale: Float, maximum: UInt32) -> UInt32 {
+        let pixels = (dimension * scale).rounded()
+        guard pixels > 1 else { return 1 }
+        return min(UInt32(exactly: pixels) ?? .max, maximum)
+    }
+
     /// Guards swapchain acquisition against a lost GPU device and missing surface, retrying once
     /// through `reconfigure` on `outdatedOrLost` only while the GPU remains healthy.
     public static func acquireGuarded<T>(
@@ -157,7 +178,8 @@ public enum AndroidSurfaceGuard {
                 if gpuLost() {
                     return .missed(.unconfigured)
                 }
-                if case .failure = reconfigure() {
+                if case .failure(let error) = reconfigure() {
+                    reportFailure("android surface refused reconfiguration: \(error)")
                     return .missed(.unconfigured)
                 }
                 if retries == 0 {
@@ -262,6 +284,7 @@ public final class AndroidSharedSurface {
     public private(set) var generation: UInt64
     public private(set) var isSuspended: Bool
     public private(set) var surfaceHealth: AndroidEmbedSurfaceHealth
+    public private(set) var surfacePresented = false
     public let maxTextureDimension2D: UInt32
     public var backend: AndroidSurfaceBackend
     public var supportedTranslucentAlpha: AndroidSurfaceCompositeAlphaMode?
@@ -301,15 +324,17 @@ public final class AndroidSharedSurface {
         configure: (AndroidSurfaceConfiguration) -> Result<Void, AndroidSurfaceError> = { _ in .success(()) }
     ) -> Result<(viewport: Vec2, scale: Float), AndroidSurfaceError> {
         config = nil
+        surfacePresented = false
         let scale: Float = max(Float(1.0), rawScale.isFinite ? rawScale : Float(1.0))
-        let pxW = min(max(1, UInt32((max(Float(1.0), viewport.x) * scale).rounded())), maxTextureDimension2D)
-        let pxH = min(max(1, UInt32((max(Float(1.0), viewport.y) * scale).rounded())), maxTextureDimension2D)
+        let pxW = AndroidSurfaceGuard.pixelExtent(max(1, viewport.x), scale: scale, maximum: maxTextureDimension2D)
+        let pxH = AndroidSurfaceGuard.pixelExtent(max(1, viewport.y), scale: scale, maximum: maxTextureDimension2D)
         let alpha = AndroidSurfaceGuard.selectSurfaceAlpha(
             defaultMode: .auto,
             translucent: supportedTranslucentAlpha,
             backend: backend,
             transparent: transparent
         )
+        if transparent && !alpha.transparent { AndroidSurfaceGuard.reportUnavailableTransparency() }
         let candidate = AndroidSurfaceConfiguration(
             width: pxW,
             height: pxH,
@@ -354,8 +379,10 @@ public final class AndroidSharedSurface {
             backend: backend,
             transparent: wantTransparent
         )
+        if wantTransparent && !alpha.transparent { AndroidSurfaceGuard.reportUnavailableTransparency() }
         attached.srgbBlend = srgbBlend
-        if case .failure = AndroidSurfaceGuard.applyAlphaConfig(&attached, alpha: alpha, configure: configure) {
+        if case .failure(let error) = AndroidSurfaceGuard.applyAlphaConfig(&attached, alpha: alpha, configure: configure) {
+            AndroidSurfaceGuard.reportFailure("android surface refused alpha-mode reconfiguration: \(error)")
             return effectiveTransparent
         }
         config = attached
@@ -368,6 +395,7 @@ public final class AndroidSharedSurface {
     /// Detaches the current surface and suspends drawing without losing `generation`.
     public func detach() {
         config = nil
+        surfacePresented = false
         isSuspended = true
     }
 
@@ -383,17 +411,20 @@ public final class AndroidSharedSurface {
             return nil
         }
         let scale: Float = max(Float(1.0), rawScale.isFinite ? rawScale : Float(1.0))
-        let pxW = min(max(UInt32(1), UInt32((viewport.x * scale).rounded())), maxTextureDimension2D)
-        let pxH = min(max(UInt32(1), UInt32((viewport.y * scale).rounded())), maxTextureDimension2D)
+        let pxW = AndroidSurfaceGuard.pixelExtent(viewport.x, scale: scale, maximum: maxTextureDimension2D)
+        let pxH = AndroidSurfaceGuard.pixelExtent(viewport.y, scale: scale, maximum: maxTextureDimension2D)
         let applied: (UInt32, UInt32)
         if var attached = config {
             isSuspended = false
-            _ = AndroidSurfaceGuard.applyResizeConfig(
+            let resize = AndroidSurfaceGuard.applyResizeConfig(
                 &attached,
                 surfaceHealth: &surfaceHealth,
                 size: (pxW, pxH),
                 configure: configure
             )
+            if case .failure(let error) = resize {
+                AndroidSurfaceGuard.reportFailure("android surface refused its new size: \(error)")
+            }
             config = attached
             applied = (attached.width, attached.height)
         } else {
@@ -424,6 +455,7 @@ public final class AndroidSharedSurface {
 
     /// Records a presented frame, resetting surface health back to `.ready`.
     public func markPresented() {
+        surfacePresented = isAttached
         surfaceHealth.step(.presented)
     }
 

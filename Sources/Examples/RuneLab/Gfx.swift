@@ -3,6 +3,7 @@ import Foundation
 import Metal
 #endif
 import Rune
+import RuneDemoRendering
 import RuneFX
 import RuneLight
 
@@ -24,34 +25,75 @@ func applyOpacity(_ ins: RenderInstance, _ opacity: Float) -> RenderInstance {
     return out
 }
 
+/// Average the frame reports already produced by the host. Sampling the
+/// readout must never turn the display link on for a resting scene.
+struct LabReadout {
+    private struct Mean {
+        var sum: Double = 0
+        var count = 0
+        var value: Double? { count > 0 ? sum / Double(count) : nil }
+
+        mutating func add(_ ms: Double) {
+            guard ms.isFinite, ms >= 0 else { return }
+            sum += ms
+            count += 1
+        }
+    }
+
+    private var cpu = Mean()
+    private var gpu = Mean()
+    private var totalGPU = Mean()
+    private var lastPointer: Vec2?
+    private var lastPush: Double?
+    private var shown: LabPerf?
+
+    mutating func observe(_ event: FrameObservation) {
+        guard case .gpuTime(let result) = event else { return }
+        let ms = Double(result.gpuUs) / 1000
+        gpu.add(ms)
+        totalGPU.add(ms)
+    }
+
+    mutating func frame(now: Double, pointer: Vec2?, animating: Bool, cpuMs: Double,
+                        rebuilt: Bool, draws: UInt32, previous: LabPerf) -> LabPerf? {
+        let moved = lastPointer != pointer
+        lastPointer = pointer
+        if !rebuilt { cpu.add(cpuMs) }
+        let due = lastPush.map { now - $0 >= 0.25 } ?? true
+        let changed = shown.map { $0.live != animating } ?? false
+        guard (due && (animating || moved)) || changed else { return nil }
+
+        let reading = LabPerf(cpuMs: cpu.value.map { Float($0) } ?? previous.cpuMs,
+                              gpuMs: gpu.value.map { Float($0) } ?? previous.gpuMs,
+                              draws: draws, live: animating)
+        cpu = Mean()
+        gpu = Mean()
+        lastPush = now
+        func hundredths(_ value: Float) -> Float { (value * 100).rounded() }
+        if let shown, shown.live == reading.live,
+           hundredths(shown.cpuMs) == hundredths(reading.cpuMs),
+           shown.gpuMs.map(hundredths) == reading.gpuMs.map(hundredths) { return nil }
+        shown = reading
+        return reading
+    }
+
+    var summary: String {
+        guard let average = totalGPU.value else { return "lab: no GPU timestamps" }
+        return "lab: gpu frame mean \(String(format: "%.3f", average)) ms over \(totalGPU.count) timed frames"
+    }
+}
+
 /// Custom GPU compositor for `RuneLab` (`examples/lab/src/gfx.rs` & `gfx/gpu.rs`).
 /// Tracks `(DeviceKey, size, format)`, drops resources on `releaseGpu()`, rebuilds HDR/FX/Light
 /// resources when the device changes, and records FX uploads via `prepareWithEncoder`.
 final class LabGfx: Compositor, @unchecked Sendable {
     typealias State = LabState
 
-    #if canImport(Metal)
-    private struct Res {
-        let deviceKey: DeviceKey
-        let size: (Int, Int)
-        let format: MTLPixelFormat
-        let fx: FxRenderer
-        var light: LightRenderer?
-        let scene: MTLTexture?
-        let backdrop: MTLTexture?
-    }
-
-    private var res: Res?
-    #else
-    private struct Res {
-        let deviceKey: DeviceKey
-        let size: (Int, Int)
-    }
-
-    private var res: Res?
-    #endif
+    private let gpu = DemoGPU(fireSimulation: true)
+    private(set) var lastError: String?
 
     private var animating: Bool = false
+    private let live = LabLive()
     private let shaderReloadLock = NSLock()
     private var pendingShaderReloads: [(key: String, source: String, url: URL)] = []
 
@@ -73,15 +115,20 @@ final class LabGfx: Compositor, @unchecked Sendable {
         return items
     }
 
-    var isAnimating: Bool { animating }
+    private var readout = LabReadout()
+    private var viewPending = false
 
-    var hasResources: Bool { res != nil }
+    func observe(_ event: FrameObservation) { readout.observe(event) }
+    func summary() -> String? { readout.summary }
+    var isAnimating: Bool { animating || viewPending }
 
-    var resourceDeviceKey: DeviceKey? { res?.deviceKey }
+    var hasResources: Bool { gpu.deviceKey != nil }
+
+    var resourceDeviceKey: DeviceKey? { gpu.deviceKey }
 
     var uploadStatsSummary: LabUploadStatsSummary? {
         #if canImport(Metal)
-        guard let stats = res?.fx.uploadStats else { return nil }
+        guard let stats = gpu.fx?.uploadStats else { return nil }
         return LabUploadStatsSummary(
             writes: stats.writes,
             submits: stats.submits,
@@ -94,65 +141,49 @@ final class LabGfx: Compositor, @unchecked Sendable {
     }
 
     func releaseGpu() {
-        res = nil
+        gpu.release()
     }
 
     func render(frame: CompositorFrame<LabState>) {
-        let state = frame.runtime.state
-        animating = !state.shots.isEmpty
-
-        #if canImport(Metal)
-        guard let device = frame.device,
-              let cmd = frame.commandBuffer else {
-            return
-        }
-
-        let deviceKey = frame.deviceKey
-        let size = frame.pixelSize
-        let format = frame.pixelFormat
-        let rebuilt = res == nil
-            || res?.deviceKey != deviceKey
-            || res?.size.0 != size.0
-            || res?.size.1 != size.1
-            || res?.format != format
-
-        if rebuilt {
-            res = nil
-            let w = max(1, size.0)
-            let h = max(1, size.1)
-            let td = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: w,
-                height: h,
-                mipmapped: false
-            )
-            td.usage = [.renderTarget, .shaderRead]
-            td.storageMode = .private
-            let sceneTex = device.makeTexture(descriptor: td)
-            let backdropTex = device.makeTexture(descriptor: td)
-            if let fx = try? FxRenderer(device: device, pixelFormat: .rgba16Float, options: FxOptions(dither: false, srgbBlend: false)) {
-                fx.addFormat(format)
-                res = Res(
-                    deviceKey: deviceKey,
-                    size: size,
-                    format: format,
-                    fx: fx,
-                    light: nil,
-                    scene: sceneTex,
-                    backdrop: backdropTex
-                )
+        let start = ContinuousClock.now
+        lastError = nil
+        viewPending = false
+        guard let source = frame.renderFrame else { frame.drawUI(); return }
+        do {
+            let canvas = LabCanvas(frame)
+            let effects = canvas.effects(live)
+            let lit = canvas.state.scene.isLit
+            let moving = canvas.state.scene == .motion && !effects.isEmpty
+            let plan = try LabPaint(source, scene: canvas.state.scene, movingCard: moving,
+                                    cardOffsetPx: canvas.cardOffsetPx)
+            let scene = lit && !plan.lit.isEmpty ? canvas.lightScene(plan.surfaces, live) : nil
+            animating = live.moving || effects.contains(where: \.layer.isAnimating)
+                || (canvas.state.scene == .gi && !canvas.state.reduced)
+            try gpu.draw(frame, lighting: scene == nil ? nil : .run) { passes in
+                #if canImport(Metal)
+                reloadShaders(frame: frame)
+                #endif
+                try passes.draw(plan, scale: canvas.scale, clip: canvas.clip, lighting: scene, effects: effects)
             }
+            let elapsed = start.duration(to: .now).components
+            let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) * 1e-15
+            if let value = readout.frame(now: frame.clock, pointer: frame.pointer, animating: animating,
+                                         cpuMs: frame.updateMilliseconds + ms, rebuilt: gpu.rebuilt,
+                                         draws: gpu.effectsDrawn, previous: canvas.state.perf) {
+                frame.runtime.state.perf = value
+                frame.runtime.invalidate()
+                viewPending = true
+            }
+            frame.runtime.state.now = frame.clock
+        } catch {
+            lastError = String(describing: error)
+            frame.drawUI()
         }
+    }
 
-        guard var current = res else { return }
-        let w = UInt32(max(1, size.0))
-        let h = UInt32(max(1, size.1))
-
-        if state.scene.isLit && current.light == nil {
-            current.light = try? LightRenderer(device: device, width: w, height: h, outputFormat: .rgba16Float)
-            res = current
-        }
-
+    #if canImport(Metal)
+    private func reloadShaders(frame: CompositorFrame<LabState>) {
+        guard let fx = gpu.fx else { return }
         let shaderUpdates = drainPendingShaderReloads()
         if !shaderUpdates.isEmpty {
             var reloadErrors: [HotBuildError] = []
@@ -163,7 +194,7 @@ final class LabGfx: Compositor, @unchecked Sendable {
                 }
                 if let kind = fxMatch {
                     do {
-                        try current.fx.reload(kind: kind, source: item.source)
+                        try fx.reload(kind: kind, source: item.source)
                     } catch {
                         reloadErrors.append(HotBuildError(
                             source: "metal",
@@ -175,7 +206,7 @@ final class LabGfx: Compositor, @unchecked Sendable {
                 let lightMatch = LightRenderer.LightShaderPass.allCases.first { pass in
                     normalized == pass.rawValue || normalized == "light_\(pass.rawValue)"
                 }
-                if let pass = lightMatch, let light = current.light {
+                if let pass = lightMatch, let light = gpu.light {
                     do {
                         try light.reload(pass: pass, source: item.source)
                     } catch {
@@ -194,52 +225,6 @@ final class LabGfx: Compositor, @unchecked Sendable {
             }
         }
 
-        let layers: [FxLayer]
-        let t = Float(state.now)
-        switch state.scene {
-        case .lens:
-            let lr = lensRect(state.lens)
-            let shape = FxShape.rounded(x: lr.x, y: lr.y, w: lr.w, h: lr.h, radius: lr.h * 0.5)
-            layers = [FxLayer(fx: .lens(labLensParams(state)), shape: shape, time: t)]
-        case .fire:
-            let shape = FxShape.rounded(x: flamesRect.x, y: flamesRect.y, w: flamesRect.w, h: flamesRect.h, radius: 18)
-            layers = [FxLayer(fx: .fire(FireParams()), shape: shape, time: t)]
-        default:
-            let shape = FxShape.rounded(x: 24, y: 24, w: max(32, Float(w) - 48), h: max(32, Float(h) - 48), radius: 12)
-            layers = [FxLayer(fx: .glow(GlowParams()), shape: shape, time: t)]
-        }
-
-        let fxFrame = FxFrame(
-            viewport: SIMD2<UInt32>(w, h),
-            scale: 1.0,
-            layers: layers,
-            backdrop: current.backdrop,
-            sources: []
-        )
-        let graph = current.fx.prepareWithEncoder(commandBuffer: cmd, frame: fxFrame, slots: [])
-        if let hdrTarget = current.scene {
-            let rpd = MTLRenderPassDescriptor()
-            rpd.colorAttachments[0].texture = hdrTarget
-            rpd.colorAttachments[0].loadAction = .clear
-            rpd.colorAttachments[0].storeAction = .store
-            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            if let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) {
-                try? current.fx.encode(
-                    graph: graph,
-                    viewport: SIMD2<UInt32>(w, h),
-                    encoder: enc,
-                    backdrop: current.backdrop
-                )
-                enc.endEncoding()
-            }
-        }
-        #else
-        let deviceKey = frame.deviceKey
-        let size = frame.pixelSize
-        if res == nil || res?.deviceKey != deviceKey || res?.size.0 != size.0 || res?.size.1 != size.1 {
-            res = nil
-            res = Res(deviceKey: deviceKey, size: size)
-        }
-        #endif
     }
+    #endif
 }

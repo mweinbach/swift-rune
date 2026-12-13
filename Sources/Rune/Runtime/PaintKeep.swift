@@ -1,5 +1,9 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 import RuneMotion
+import RuneRef
 
 // =============================================================================
 // PaintKeep & Scroll-Shift Subtree Reuse (`paint/keep.rs`, `paint/shift.rs`)
@@ -8,8 +12,10 @@ import RuneMotion
 
 /// Bitflags carried on `ShiftRec` to decide and execute scroll-translated subtree reuse.
 public struct PaintShiftFlags: OptionSet, Sendable, Equatable, Hashable {
-    public let rawValue: UInt8
-    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public let rawValue: UInt16
+    public init(rawValue: UInt16) { self.rawValue = rawValue }
+    // Callers that supply the original byte-sized masks can continue to do so.
+    public init<Word: UnsignedInteger>(rawValue: Word) { self.rawValue = UInt16(rawValue) }
 
     public static let anySeen    = PaintShiftFlags(rawValue: 1 << 0)
     public static let shiftVis   = PaintShiftFlags(rawValue: 1 << 1)
@@ -18,9 +24,15 @@ public struct PaintShiftFlags: OptionSet, Sendable, Equatable, Hashable {
     public static let innerHover = PaintShiftFlags(rawValue: 1 << 4)
     public static let clipHit    = PaintShiftFlags(rawValue: 1 << 5)
     public static let hasHit     = PaintShiftFlags(rawValue: 1 << 6)
+    public static let hasLayer   = PaintShiftFlags(rawValue: 1 << 7)
+    public static let innerRound = PaintShiftFlags(rawValue: 1 << 8)
+    public static let hasTextFade = PaintShiftFlags(rawValue: 1 << 9)
+    public static let selfLayer = PaintShiftFlags(rawValue: 1 << 10)
+    public static let innerGroupHidden = PaintShiftFlags(rawValue: 1 << 11)
 }
 
-/// Per-node record stored in `PaintKeep` for subtree reuse and hit/instance range tracking.
+/// The hot fields fit in 56 bytes. Secondary ranges live in a compact
+/// copy-on-write buffer so a standalone record keeps Swift value semantics.
 public struct PaintRec: Sendable, Equatable {
     public var id: NodeId
     public var epoch: UInt32
@@ -29,13 +41,77 @@ public struct PaintRec: Sendable, Equatable {
     public var inh: UInt64
     public var end: UInt32
     public var inst: (UInt32, UInt32)
-    public var hits: (UInt32, UInt32)
-    public var wheel: (UInt32, UInt32)
-    public var overlay: (UInt32, UInt32)
-    public var help: (UInt32, UInt32)
-    public var drop: (UInt32, UInt32)
-    public var fits: Bool
     public var keep: Bool
+    var captureSlot: UInt8 = 0
+    private var flags: UInt8 = 0
+    private var mask: UInt8 = 0
+    private var extras: [SIMD2<UInt32>] = []
+
+    // The low seven bits match reclip.rs. A nonzero glyph count uses the
+    // final optional slot, preserving all 32 bits of each public field.
+    private enum Slot: Int { case hits, wheel, overlay, help, drop, pages, images, glyphs }
+    var rangeMask: UInt8 { mask & 0x7f }
+    var extraBytes: Int { extras.capacity * MemoryLayout<SIMD2<UInt32>>.stride }
+
+    private subscript(slot: Slot) -> (UInt32, UInt32) {
+        get {
+            let bit: UInt8 = 1 << slot.rawValue
+            guard mask & bit != 0 else { return (0, 0) }
+            let value = extras[(mask & (bit - 1)).nonzeroBitCount]
+            return (value.x, value.y)
+        }
+        set {
+            let bit: UInt8 = 1 << slot.rawValue
+            let index = (mask & (bit - 1)).nonzeroBitCount
+            // A help or drop sequence can depend on a zero-length hit
+            // range. Public setters also preserve explicit empty offsets.
+            if newValue == (0, 0) && !(slot == .hits && mask & 0x18 != 0) {
+                if mask & bit != 0 { extras.remove(at: index); mask &= ~bit }
+            } else if mask & bit == 0 {
+                extras.insert(SIMD2(newValue.0, newValue.1), at: index)
+                mask |= bit
+            } else {
+                extras[index] = SIMD2(newValue.0, newValue.1)
+            }
+        }
+    }
+
+    public var hits: (UInt32, UInt32) {
+        get { self[.hits] }
+        set { self[.hits] = newValue }
+    }
+    public var wheel: (UInt32, UInt32) {
+        get { self[.wheel] }
+        set { self[.wheel] = newValue }
+    }
+    public var overlay: (UInt32, UInt32) {
+        get { self[.overlay] }
+        set { self[.overlay] = newValue }
+    }
+    public var help: (UInt32, UInt32) {
+        get { self[.help] }
+        set { self[.help] = newValue; self[.hits] = hits }
+    }
+    public var drop: (UInt32, UInt32) {
+        get { self[.drop] }
+        set { self[.drop] = newValue; self[.hits] = hits }
+    }
+    public var pages: (UInt32, UInt32) {
+        get { self[.pages] }
+        set { self[.pages] = newValue }
+    }
+    public var images: (UInt32, UInt32) {
+        get { self[.images] }
+        set { self[.images] = newValue }
+    }
+    public var glyphs: UInt32 {
+        get { self[.glyphs].0 }
+        set { self[.glyphs] = (newValue, 0) }
+    }
+    public var fits: Bool {
+        get { flags & 1 != 0 }
+        set { flags = (flags & ~1) | (newValue ? 1 : 0) }
+    }
 
     public init(
         id: NodeId = NodeId(UInt64.max),
@@ -60,24 +136,88 @@ public struct PaintRec: Sendable, Equatable {
         self.inh = inh
         self.end = end
         self.inst = inst
+        self.keep = keep
+        self.fits = fits
         self.hits = hits
         self.wheel = wheel
         self.overlay = overlay
         self.help = help
         self.drop = drop
-        self.fits = fits
-        self.keep = keep
     }
 
     public static func == (lhs: PaintRec, rhs: PaintRec) -> Bool {
         lhs.id == rhs.id && lhs.epoch == rhs.epoch && lhs.up == rhs.up && lhs.own == rhs.own
             && lhs.inh == rhs.inh && lhs.end == rhs.end && lhs.inst == rhs.inst
-            && lhs.hits == rhs.hits && lhs.wheel == rhs.wheel && lhs.overlay == rhs.overlay
-            && lhs.help == rhs.help && lhs.drop == rhs.drop && lhs.fits == rhs.fits && lhs.keep == rhs.keep
+            && lhs.flags == rhs.flags && lhs.keep == rhs.keep && lhs.captureSlot == rhs.captureSlot
+            && lhs.mask == rhs.mask && lhs.extras == rhs.extras
     }
 
+    /// A recorded own hit is distinct from hits emitted by descendants.
+    /// Older Swift callers infer it from the ranges until explicitly set.
     public var hasOwnHit: Bool {
-        hits.1 > hits.0 || wheel.1 > wheel.0 || help.1 > help.0 || drop.1 > drop.0
+        get {
+            if flags & 4 != 0 { return flags & 2 != 0 }
+            return hits.1 > hits.0 || wheel.1 > wheel.0 || help.1 > help.0 || drop.1 > drop.0
+        }
+        set { flags = (flags & ~2) | 4 | (newValue ? 2 : 0) }
+    }
+
+    /// Store a fresh scan's [hits, wheel, overlay, help, drop, pages, images].
+    mutating func storeRanges(_ ranges: [(UInt32, UInt32)]) {
+        precondition(ranges.count == 7)
+        let count = glyphs
+        mask = 0
+        extras.removeAll(keepingCapacity: true)
+        for (index, range) in ranges.enumerated() where range.1 > range.0 {
+            mask |= 1 << index
+        }
+        if mask & 0x18 != 0 { mask |= 1 }
+        extras.reserveCapacity(mask.nonzeroBitCount + (count == 0 ? 0 : 1))
+        for (index, range) in ranges.enumerated() where mask & (1 << index) != 0 {
+            extras.append(SIMD2(range.0, range.1))
+        }
+        glyphs = count
+    }
+
+    /// Rebase a copied subtree on its new node and output stream starts.
+    func rebased(from root: Self, bases: [UInt32], old: UInt32, new: UInt32, up: UInt32, inherited: UInt64) -> Self {
+        precondition(bases.count == 8)
+        var result = self
+        result.up = up
+        result.inh = inherited
+        result.end = end - old + new
+        result.inst = (inst.0 - root.inst.0 + bases[0], inst.1 - root.inst.0 + bases[0])
+        if captureSlot != 0 { result.captureSlot = .max }
+        var remaining = rangeMask
+        var index = 0
+        while remaining != 0 {
+            let slot = remaining.trailingZeroBitCount
+            let start = root[Slot(rawValue: slot)!].0
+            let range = extras[index]
+            result.extras[index] = SIMD2(range.x - start + bases[slot + 1], range.y - start + bases[slot + 1])
+            remaining &= remaining - 1
+            index += 1
+        }
+        return result
+    }
+
+    /// Only the five hit channels are relative to a retained capture.
+    /// Atlas pages and image placements stay in the original stream.
+    mutating func rebaseRetainedHits(_ offsets: [UInt32], clampingEnds: Bool = false) {
+        precondition(offsets.count == 5)
+        var remaining = rangeMask & 0x1f
+        var index = 0
+        while remaining != 0 {
+            let base = offsets[remaining.trailingZeroBitCount]
+            let r = extras[index]
+            if clampingEnds {
+                extras[index].y = min(r.y, base)
+            } else {
+                extras[index] = SIMD2(max(r.x, base) - base, max(r.y, base) - base)
+            }
+            remaining &= remaining - 1
+            index += 1
+        }
     }
 }
 
@@ -85,23 +225,28 @@ public struct PaintRec: Sendable, Equatable {
 public struct ShiftRec: Sendable, Equatable {
     public static let emptyBounds = SIMD4<Float>(.infinity, .infinity, -.infinity, -.infinity)
 
-    /// Hash of inherited paint state without `dx`, `dy`, `snap.rigid`, and `groupRect`.
+    /// The base excludes the origin, group rect, clips and fade origins.
     public var inhBase: UInt64
+    public var flags: PaintShiftFlags
+    public var containment: PaintContainShift
+    var selfOriginRoot: Bool
     /// Inherited `[dx, dy, snap.rigid.x, snap.rigid.y]` entering this node.
     public var origin: SIMD4<Float>
     /// Conservative device-pixel bounds covering every node, shadow, outline, instance and text band.
     public var bounds: SIMD4<Float>
     /// Tighter device-pixel bounds of `screenR ± m` across this subtree.
     public var cull: SIMD4<Float>
-    public var flags: PaintShiftFlags
 
     public init(
         inhBase: UInt64 = 0,
         origin: SIMD4<Float> = .zero,
         bounds: SIMD4<Float> = ShiftRec.emptyBounds,
         cull: SIMD4<Float> = ShiftRec.emptyBounds,
-        flags: PaintShiftFlags = []
+        flags: PaintShiftFlags = [],
+        containment: PaintContainShift = []
     ) {
+        self.containment = containment
+        self.selfOriginRoot = containment.contains(.selfOrigin)
         self.inhBase = inhBase
         self.origin = origin
         self.bounds = bounds
@@ -135,8 +280,24 @@ public struct ShiftInheritState: Sendable, Equatable {
     public var skipPaint: Bool
     public var anchorHidden: Bool
     public var snapLayer: UInt32
+    public var snapSteady = SIMD2<Float>.zero
+    public var snapContain = SIMD2<Float>.zero
+    public var rigidGlidingX = false
+    public var rigidCorrectionX: Float = 0
+    public var outgoingRigidX: Float?
+    var layerWitness: PixelSnap.LayerSnap?
     public var snapParentMoving: Bool
     public var hasStickyHold: Bool
+    /// A sticky node or the child of a viewport with a sticky band.
+    public var stickyBoundary = false
+    public var groupHidden = false
+    public var anchor = SIMD2<Float>.zero
+    public var anchorTo = SIMD2<Float>.zero
+    public var cover = SIMD2<Float>.zero
+    public var pressOffBy = SIMD2<Float>.zero
+    public var scrollDyError: Float = 0
+    public var scrollRigidError: Float = 0
+    public var snapPhaseError: Float = 0
     public var viewport: SIMD4<Float>
 
     public init(
@@ -195,7 +356,15 @@ public struct ShiftInheritState: Sendable, Equatable {
             && lhs.scale == rhs.scale && lhs.turn == rhs.turn && lhs.inCache == rhs.inCache
             && lhs.skipPaint == rhs.skipPaint && lhs.anchorHidden == rhs.anchorHidden
             && lhs.snapLayer == rhs.snapLayer && lhs.snapParentMoving == rhs.snapParentMoving
+            && lhs.snapSteady == rhs.snapSteady && lhs.snapContain == rhs.snapContain
+            && lhs.rigidGlidingX == rhs.rigidGlidingX && lhs.rigidCorrectionX == rhs.rigidCorrectionX
+            && lhs.outgoingRigidX == rhs.outgoingRigidX && lhs.layerWitness == rhs.layerWitness
             && lhs.hasStickyHold == rhs.hasStickyHold && lhs.viewport == rhs.viewport
+            && lhs.stickyBoundary == rhs.stickyBoundary && lhs.groupHidden == rhs.groupHidden
+            && lhs.anchor == rhs.anchor && lhs.anchorTo == rhs.anchorTo
+            && lhs.cover == rhs.cover && lhs.pressOffBy == rhs.pressOffBy
+            && lhs.scrollDyError == rhs.scrollDyError && lhs.scrollRigidError == rhs.scrollRigidError
+            && lhs.snapPhaseError == rhs.snapPhaseError
     }
 }
 
@@ -208,6 +377,18 @@ public struct ShiftPlan: Sendable, Equatable {
     public var ddyPx: Float
     public var shiftX: Float
     public var shiftY: Float
+    public var oldOuterClip: SIMD4<Float>
+    public var oldOuterPaintClip: SIMD4<Float>
+    public var clipChanged = false
+    public var pixelScale: Float = 1
+    public var containment: PaintContainShift = []
+    public var containXShifted = false
+    public var outerSnapSteadyX: Float = 0
+    public var outerSnapContainX: Float = 0
+    public var snapLayer: UInt32 = 0
+    public var outerFadeOrigin = NO_CLIP
+    public var outerPaintFadeOrigin = NO_CLIP
+    public var fadeOriginChanged = false
     public var outerClip: SIMD4<Float>
     public var outerPaintClip: SIMD4<Float>
     public var outerGroupRect: SIMD4<Float>
@@ -239,6 +420,8 @@ public struct ShiftPlan: Sendable, Equatable {
         self.ddyPx = ddyPx
         self.shiftX = shiftX
         self.shiftY = shiftY
+        self.oldOuterClip = outerClip
+        self.oldOuterPaintClip = outerPaintClip
         self.outerClip = outerClip
         self.outerPaintClip = outerPaintClip
         self.outerGroupRect = outerGroupRect
@@ -263,12 +446,12 @@ public struct PaintKeep: Sendable {
 
     @inline(__always)
     public static func unionBounds(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> {
-        SIMD4<Float>(min(a.x, b.x), min(a.y, b.y), max(a.z, b.z), max(a.w, b.w))
+        RuntimeRect.union(a, b)
     }
 
     @inline(__always)
     public static func intersectBounds(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> {
-        SIMD4<Float>(max(a.x, b.x), max(a.y, b.y), min(a.z, b.z), min(a.w, b.w))
+        RuntimeRect.intersect(a, b)
     }
 
     @inline(__always)
@@ -279,43 +462,39 @@ public struct PaintKeep: Sendable {
     /// Combines `base`, `[dx, dy, rigid.x, rigid.y]` and `groupRect` into the inherited paint key
     /// (`shift.rs::inh_key_from_base`, commit `f3713f11d`).
     @inline(__always)
-    public static func inhKeyFromBase(base: UInt64, origin: SIMD4<Float>, groupRect: SIMD4<Float>) -> UInt64 {
-        var h: UInt64 = 0xCBF2_9CE4_8422_2325 ^ base
-        @inline(__always)
-        func mix(_ v: Float) {
-            let bits = v == 0 ? UInt32(0) : v.bitPattern
-            h ^= UInt64(bits)
-            h &*= 0x100_0000_01B3
+    public static func inhKeyFromBase(
+        base: UInt64, origin: SIMD4<Float>, groupRect: SIMD4<Float>,
+        clip: SIMD4<Float> = NO_CLIP, paintClip: SIMD4<Float> = NO_CLIP,
+        fadeOrigin: SIMD4<Float> = NO_CLIP, paintFadeOrigin: SIMD4<Float> = NO_CLIP,
+        containX: SIMD4<Float> = .zero
+    ) -> UInt64 {
+        // Match rune_motion::Fx. Two Float bit patterns are packed per word.
+        var h: UInt64 = 0
+        func word(_ value: UInt64) {
+            h = ((h << 5 | h >> 59) ^ value) &* 0x517c_c1b7_2722_0a95
         }
-        mix(origin.x); mix(origin.y); mix(origin.z); mix(origin.w)
-        mix(groupRect.x); mix(groupRect.y); mix(groupRect.z); mix(groupRect.w)
+        func bits(_ v: SIMD4<Float>) {
+            word(UInt64(v.x.bitPattern) | UInt64(v.y.bitPattern) << 32)
+            word(UInt64(v.z.bitPattern) | UInt64(v.w.bitPattern) << 32)
+        }
+        word(base)
+        bits(origin)
+        bits(containX)
+        bits(groupRect)
+        bits(clip)
+        bits(paintClip)
+        bits(fadeOrigin)
+        bits(paintFadeOrigin)
         return h
     }
 
-    /// Conservative device-pixel reach of `inst` including shadow blur, stroke/softness bleed,
-    /// and turned glyph corners (`shift.rs::reach`).
+    /// Conservative device bounds for a shift, including primitive-specific damage.
     public static func reach(_ inst: RenderInstance) -> SIMD4<Float> {
         let kind = inst.params.y
         let pad: Float = (kind == KIND_SHADOW) ? (inst.params.z * 3.0 + 2.0) : 2.0
-        var out = SIMD4<Float>(
-            inst.rect.x - pad,
-            inst.rect.y - pad,
-            inst.rect.x + inst.rect.z + pad,
-            inst.rect.y + inst.rect.w + pad
-        )
-        // Turned glyphs (KIND_GLYPH with params.x != 0) sweep up to their diagonal radius.
-        if kind == KIND_GLYPH && abs(inst.params.x) > 1e-6 {
-            let cx = inst.rect.x + inst.rect.z * 0.5
-            let cy = inst.rect.y + inst.rect.w * 0.5
-            let r = hypot(inst.rect.z * 0.5, inst.rect.w * 0.5) + 2.0
-            out = unionBounds(out, SIMD4<Float>(cx - r, cy - r, cx + r, cy + r))
-        }
-        // Soft-edged rectangles or effect bleed (`params.z`).
-        if (kind == KIND_EFFECT || kind == KIND_BACKDROP_BLUR) && inst.params.z > 0 {
-            let b = inst.params.z + 2.0
-            out = unionBounds(out, SIMD4<Float>(inst.rect.x - b, inst.rect.y - b, inst.rect.x + inst.rect.z + b, inst.rect.y + inst.rect.w + b))
-        }
-        return out
+        let padded = RuntimeRect.inset(RuntimeRect.edges(xywh: inst.rect), by: SIMD4(repeating: -pad))
+        guard let damage = inst.damageQuadBounds() else { return padded }
+        return unionBounds(padded, damage)
     }
 
     /// Folds closed child `childIdx`'s shift metadata into its parent `parentIdx`
@@ -329,14 +508,20 @@ public struct PaintKeep: Sendable {
     ) {
         guard recs.indices.contains(childIdx), recs.indices.contains(parentIdx),
               shift.indices.contains(childIdx), shift.indices.contains(parentIdx) else { return }
-        if recs[childIdx].hasOwnHit {
+        if recs[childIdx].rangeMask & 0x1f != 0 || recs[childIdx].hasOwnHit {
             shift[childIdx].flags.insert(.hasHit)
         }
         let child = shift[childIdx]
         recs[parentIdx].keep = recs[parentIdx].keep && recs[childIdx].keep
         shift[parentIdx].bounds = unionBounds(shift[parentIdx].bounds, child.bounds)
         shift[parentIdx].cull = unionBounds(shift[parentIdx].cull, child.cull)
-        let propagated: PaintShiftFlags = [.anySeen, .innerClip, .innerHover, .clipHit, .hasHit]
+        shift[parentIdx].containment.formUnion(child.containment)
+        if shift[parentIdx].selfOriginRoot && child.containment.contains(.origin) {
+            shift[parentIdx].containment.insert(.nestedMix)
+        }
+        // SELF_LAYER is local. Descendants contribute HAS_LAYER only.
+        let propagated: PaintShiftFlags = [.anySeen, .innerClip, .innerHover, .clipHit, .hasHit,
+                                            .hasLayer, .innerRound, .hasTextFade, .innerGroupHidden]
         shift[parentIdx].flags.formUnion(child.flags.intersection(propagated))
         if parentHasClip && child.flags.contains(.hasHit) {
             shift[parentIdx].flags.insert(.clipHit)
@@ -356,32 +541,39 @@ public struct PaintKeep: Sendable {
         inhFull: UInt64,
         pixelScale s: Float
     ) -> ShiftPlan? {
-        guard sr.inhBase == inhBase, rec.overlay.0 == rec.overlay.1 else { return nil }
-        guard inh.scale == 1.0,
-              inh.turn == 0.0,
-              !inh.inCache,
-              !inh.skipPaint,
-              !inh.anchorHidden,
-              inh.snapLayer == 0,
-              !inh.snapParentMoving,
-              !inh.hasStickyHold else {
-            return nil
-        }
+        var previous = inh
+        previous.groupRect = oldGroupRect
+        return planShift(rec: rec, sr: sr, previous: previous, inh: inh, inhBase: inhBase,
+                         inhFull: inhFull, pixelScale: s)
+    }
+
+    /// Compare both parent states so clipping alone can reuse a safe subtree.
+    public static func planShift(
+        rec: PaintRec, sr: ShiftRec, previous: ShiftInheritState, inh: ShiftInheritState,
+        inhBase: UInt64, inhFull: UInt64, pixelScale s: Float
+    ) -> ShiftPlan? {
+        guard sr.inhBase == inhBase, s > 0, s.isFinite,
+              inh.scale == 1, inh.turn == 0, inh.anchor == inh.anchorTo,
+              !inh.inCache, !inh.skipPaint, !inh.anchorHidden,
+              !inh.snapParentMoving, !inh.hasStickyHold,
+              inh.cover == .zero, inh.pressOffBy == .zero,
+              inh.scrollDyError == 0, inh.scrollRigidError == 0, inh.snapPhaseError == 0 else { return nil }
+        let clipAxes = PaintReclip.changedAxes(previous.clip, inh.clip, previous.paintClip, inh.paintClip)
+        let fadeAxes = PaintReclip.changedAxes(previous.hitFadeOrigin, inh.hitFadeOrigin,
+                                               previous.paintFadeOrigin, inh.paintFadeOrigin)
+        let changedAxes = clipAxes | fadeAxes
+        if changedAxes != 0 && inh.stickyBoundary { return nil }
         let ddx = inh.dx - sr.origin.x
         let ddy = inh.dy - sr.origin.y
-        guard (ddx != 0 || ddy != 0), ddx.isFinite, ddy.isFinite else { return nil }
-        guard (inh.rigid.x - sr.origin.z) == ddx, (inh.rigid.y - sr.origin.w) == ddy else { return nil }
-
-        let groupRectMoved: Bool
-        if inh.groupRect == oldGroupRect {
-            groupRectMoved = false
-        } else if inh.groupRect == SIMD4<Float>(oldGroupRect.x + ddx, oldGroupRect.y + ddy, oldGroupRect.z + ddx, oldGroupRect.w + ddy) {
-            groupRectMoved = true
-        } else {
-            return nil
+        guard ddx.isFinite, ddy.isFinite,
+              inh.rigid.x - sr.origin.z == ddx, inh.rigid.y - sr.origin.w == ddy else { return nil }
+        let old = previous.groupRect
+        let groupRectMoved = (0..<4).contains { inh.groupRect[$0].bitPattern != old[$0].bitPattern }
+        if inh.groupHidden || sr.flags.contains(.innerGroupHidden) {
+            guard inh.groupRect == old + SIMD4(ddx, ddy, ddx, ddy) else { return nil }
         }
+        guard ddx != 0 || ddy != 0 || changedAxes != 0 || groupRectMoved else { return nil }
 
-        // Scroll offsets sit on the 1/64 px grid; continuous spring shifts paint fresh.
         guard Snap.grid(inh.dx, scale: s) == inh.dx,
               Snap.grid(inh.dy, scale: s) == inh.dy,
               Snap.grid(sr.origin.x, scale: s) == sr.origin.x,
@@ -398,10 +590,13 @@ public struct PaintKeep: Sendable {
 
         let ddxPx = ddx * s
         let ddyPx = ddy * s
-        let shiftX = floor(inh.rigid.x * s + 0.5) - floor(sr.origin.z * s + 0.5)
-        let shiftY = floor(inh.rigid.y * s + inh.snapPhasePx + 0.5) - floor(sr.origin.w * s + inh.snapPhasePx + 0.5)
+        func snapped(_ value: Float) -> Float { floor(PixelSnap.quantizePx(value) + 0.5) }
+        let shiftX = snapped(inh.rigid.x * s) - snapped(sr.origin.z * s)
+        let shiftY = snapped(inh.rigid.y * s + inh.snapPhasePx) - snapped(sr.origin.w * s + inh.snapPhasePx)
 
-        // Avoid crossing 0 on a moving axis so half-quantum rounding cannot flip sign.
+        guard let shifted = sr.containment.verify(sr: sr, old: previous, current: inh, scale: s,
+                                                  delta: SIMD2(ddx, ddy), pixels: SIMD2(ddxPx, ddyPx),
+                                                  snapped: SIMD2(shiftX, shiftY)) else { return nil }
         if ddy != 0 && !((sr.cull.y > 0 && sr.cull.y + ddyPx > 0) || (sr.cull.w < 0 && sr.cull.w + ddyPx < 0)) {
             return nil
         }
@@ -413,24 +608,24 @@ public struct PaintKeep: Sendable {
         let visClip = inh.paintClip
         let mode: ShiftMode
         if !sr.flags.contains(.anySeen) {
-            guard sr.flags.contains(.shiftOff),
-                  rec.inst.0 == rec.inst.1,
-                  !rec.hasOwnHit else {
-                return nil
-            }
+            guard sr.flags.contains(.shiftOff), !(fadeAxes != 0 && sr.flags.contains(.innerClip)),
+                  rec.inst.0 == rec.inst.1, rec.rangeMask & 0x5f == 0, !rec.hasOwnHit else { return nil }
             if visClip.z > visClip.x && visClip.w > visClip.y {
-                let v = intersectBounds(visClip, vp)
-                let pad: Float = 3.0
-                let nx0 = sr.cull.x + ddxPx
-                let ny0 = sr.cull.y + ddyPx
-                let nx1 = sr.cull.z + ddxPx
-                let ny1 = sr.cull.w + ddyPx
-                let stillOff = nx1 < v.x - pad || nx0 > v.z + pad || ny1 < v.y - pad || ny0 > v.w + pad
-                guard stillOff else { return nil }
+                let round = sr.flags.contains(.innerRound)
+                let v = round ? visClip : intersectBounds(visClip, vp)
+                let r = round ? sr.bounds : sr.cull
+                guard r.z + ddxPx < v.x - 3 || r.x + ddxPx > v.z + 3 ||
+                      r.w + ddyPx < v.y - 3 || r.y + ddyPx > v.w + 3 else { return nil }
             }
             mode = .offscreen
         } else {
-            guard sr.flags.contains(.shiftVis) else { return nil }
+            guard sr.flags.contains(.shiftVis), !sr.flags.contains([.innerRound, .hasTextFade]) else { return nil }
+            if changedAxes != 0 {
+                let nested = !sr.flags.isDisjoint(with: [.innerClip, .hasLayer])
+                if PaintReclip.blocked(old: previous, new: inh, nested: nested) { return nil }
+                if clipAxes != 0 && !sr.flags.isDisjoint(with: [.hasLayer, .innerRound]) &&
+                    (0..<4).contains(where: { abs(previous.paintClip[$0]) >= PaintReclip.open }) { return nil }
+            }
             if sr.flags.contains(.innerClip) {
                 // Inherited soft-edge fades stay safe when `safe` keeps the subtree clear of them;
                 // only inherited rounded clip masks couple radii to inner clips (`f3713f11d`).
@@ -440,45 +635,43 @@ public struct PaintKeep: Sendable {
                 }
             }
             var safe = intersectBounds(intersectBounds(inh.clip, visClip), vp)
-            for (ext, orig) in [(inh.paintFadeExtent, inh.paintFadeOrigin), (inh.hitFadeExtent, inh.hitFadeOrigin)] {
-                if ext.x > 0 { safe.x = max(safe.x, orig.x + ext.x) }
-                if ext.y > 0 { safe.y = max(safe.y, orig.y + ext.y) }
-                if ext.z > 0 { safe.z = min(safe.z, orig.z - ext.z) }
-                if ext.w > 0 { safe.w = min(safe.w, orig.w - ext.w) }
+            if clipAxes != 0 {
+                safe = intersectBounds(safe, intersectBounds(previous.clip, previous.paintClip))
+            }
+            PaintReclip.inset(&safe, width: inh.paintFadeExtent, origin: inh.paintFadeOrigin)
+            PaintReclip.inset(&safe, width: inh.hitFadeExtent, origin: inh.hitFadeOrigin)
+            if fadeAxes != 0 {
+                PaintReclip.inset(&safe, width: inh.paintFadeExtent, origin: previous.paintFadeOrigin)
+                PaintReclip.inset(&safe, width: inh.hitFadeExtent, origin: previous.hitFadeOrigin)
             }
             if let (mask, radii) = inh.roundedMask {
+                let e = SIMD4(cornerExtent(radii.x), cornerExtent(radii.y),
+                              cornerExtent(radii.z), cornerExtent(radii.w))
                 if ddx != 0 {
-                    safe.x = max(safe.x, mask.x + max(radii.x, radii.w))
-                    safe.z = min(safe.z, mask.z - max(radii.y, radii.z))
+                    safe.x = max(safe.x, mask.x + max(e.x, e.w))
+                    safe.z = min(safe.z, mask.z - max(e.y, e.z))
                 }
                 if ddy != 0 {
-                    safe.y = max(safe.y, mask.y + max(radii.x, radii.y))
-                    safe.w = min(safe.w, mask.w - max(radii.z, radii.w))
+                    safe.y = max(safe.y, mask.y + max(e.x, e.y))
+                    safe.w = min(safe.w, mask.w - max(e.z, e.w))
                 }
             }
-            let pad: Float = 3.0
-            if ddy != 0 {
-                let lo = safe.y + pad
-                let hi = safe.w - pad
-                if sr.bounds.y < lo || sr.bounds.w > hi
-                    || sr.bounds.y + min(ddyPx, shiftY) < lo
-                    || sr.bounds.w + max(ddyPx, shiftY) > hi {
-                    return nil
-                }
-            }
-            if ddx != 0 {
-                let lo = safe.x + pad
-                let hi = safe.z - pad
-                if sr.bounds.x < lo || sr.bounds.z > hi
-                    || sr.bounds.x + min(ddxPx, shiftX) < lo
-                    || sr.bounds.z + max(ddxPx, shiftX) > hi {
-                    return nil
-                }
+            // Both exact point motion and snapped instance motion must stay
+            // three pixels inside every affected edge before and after the move.
+            for axis in 0...1 {
+                let delta = axis == 0 ? ddxPx : ddyPx
+                let step = axis == 0 ? shiftX : shiftY
+                if delta == 0 && changedAxes & (1 << axis) == 0 { continue }
+                let lo = safe[axis] + 3
+                let hi = safe[axis + 2] - 3
+                guard sr.bounds[axis] >= lo, sr.bounds[axis + 2] <= hi,
+                      sr.bounds[axis] + min(delta, step) >= lo,
+                      sr.bounds[axis + 2] + max(delta, step) <= hi else { return nil }
             }
             mode = .visible
         }
 
-        return ShiftPlan(
+        var plan = ShiftPlan(
             mode: mode,
             ddx: ddx,
             ddy: ddy,
@@ -494,49 +687,30 @@ public struct PaintKeep: Sendable {
             inhFull: inhFull,
             flags: sr.flags
         )
+        plan.containment = sr.containment
+        plan.containXShifted = shifted
+        plan.outerSnapSteadyX = inh.snapSteady.x
+        plan.outerSnapContainX = inh.snapContain.x
+        plan.snapLayer = inh.snapLayer
+        plan.oldOuterClip = previous.clip
+        plan.oldOuterPaintClip = previous.paintClip
+        plan.clipChanged = clipAxes != 0
+        plan.pixelScale = s
+        plan.fadeOriginChanged = fadeAxes != 0
+        plan.outerFadeOrigin = inh.hitFadeOrigin
+        plan.outerPaintFadeOrigin = inh.paintFadeOrigin
+        return plan
     }
 
-    /// Shifts a single `RenderInstance` according to `plan`, moving its geometry and inner clips
-    /// while leaving the outer clip intact (`shift.rs::shift_instance`).
-    @inline(__always)
+    /// Use `shiftInstances` for a range containing isolated layers.
     public static func shiftInstance(_ q: inout RenderInstance, plan: ShiftPlan) {
-        q.rect.x += plan.shiftX
-        q.rect.y += plan.shiftY
-        let kind = q.params.y
-        if kind == KIND_SEGMENT {
-            // Segment stores endpoints in `radii = (ax, ay, bx, by)`.
-            q.radii.x += plan.shiftX
-            q.radii.y += plan.shiftY
-            q.radii.z += plan.shiftX
-            q.radii.w += plan.shiftY
-        } else if kind == KIND_TRIANGLE {
-            // Triangle stores `(v0.x, v0.y, v1.x, v1.y)` in `radii` and `(v2.x, v2.y, 0, 0)` in `uv`.
-            q.radii.x += plan.shiftX
-            q.radii.y += plan.shiftY
-            q.radii.z += plan.shiftX
-            q.radii.w += plan.shiftY
-            q.uv.x += plan.shiftX
-            q.uv.y += plan.shiftY
-        } else if kind == KIND_IMAGE && q.params.z != 0 {
-            // Wrapped/tiled image placement rect stored in `border`.
-            q.border.x += plan.shiftX
-            q.border.y += plan.shiftY
-            q.border.z += plan.shiftX
-            q.border.w += plan.shiftY
-        }
-        if plan.flags.contains(.innerClip) {
-            if plan.shiftX != 0 {
-                if q.clip.x != plan.outerPaintClip.x { q.clip.x += plan.shiftX }
-                if q.clip.z != plan.outerPaintClip.z { q.clip.z += plan.shiftX }
-            }
-            if plan.shiftY != 0 {
-                if q.clip.y != plan.outerPaintClip.y { q.clip.y += plan.shiftY }
-                if q.clip.w != plan.outerPaintClip.w { q.clip.w += plan.shiftY }
-            }
-        }
+        var depth = 0
+        PaintReclip.translate(&q, by: SIMD2(plan.shiftX, plan.shiftY), outer: plan.outerPaintClip,
+                              previous: plan.clipChanged ? plan.oldOuterPaintClip : nil,
+                              inner: plan.flags.contains(.innerClip), depth: &depth)
     }
 
-    /// Updates a copied subtree's shifted `ShiftRec` and folds it into its parent (`b5aa2ce22`).
+    /// Rebase this root and propagate its bounds and eligibility to the parent.
     public mutating func finishCopiedSubtree(
         nodeIdx: Int,
         parentIdx: Int?,
@@ -544,18 +718,17 @@ public struct PaintKeep: Sendable {
         plan: ShiftPlan
     ) {
         guard shift.indices.contains(nodeIdx) else { return }
-        shift[nodeIdx].origin.x += plan.ddx
-        shift[nodeIdx].origin.y += plan.ddy
-        shift[nodeIdx].origin.z += plan.ddx
-        shift[nodeIdx].origin.w += plan.ddy
-        shift[nodeIdx].bounds.x += plan.shiftX
-        shift[nodeIdx].bounds.y += plan.shiftY
-        shift[nodeIdx].bounds.z += plan.shiftX
-        shift[nodeIdx].bounds.w += plan.shiftY
-        shift[nodeIdx].cull.x += plan.ddxPx
-        shift[nodeIdx].cull.y += plan.ddyPx
-        shift[nodeIdx].cull.z += plan.ddxPx
-        shift[nodeIdx].cull.w += plan.ddyPx
+        for e in 0..<4 {
+            let delta = e & 1 == 0 ? plan.ddx : plan.ddy
+            shift[nodeIdx].origin[e] = Self.shiftOffset(shift[nodeIdx].origin[e], delta: delta,
+                                                       scale: plan.pixelScale, pow2: Self.isPow2Scale(plan.pixelScale))
+        }
+        let pixels = SIMD4(plan.ddxPx, plan.ddyPx, plan.ddxPx, plan.ddyPx)
+        shift[nodeIdx].bounds += pixels
+        shift[nodeIdx].cull += pixels
+        shift[nodeIdx].inhBase = plan.inhBase
+        if recs.indices.contains(nodeIdx) { recs[nodeIdx].inh = plan.inhFull }
+
         if let p = parentIdx {
             Self.foldIntoParent(
                 parentHasClip: parentHasClip,
@@ -587,7 +760,8 @@ public struct PaintKeep: Sendable {
     /// `shrink_map`, `shrink_set`).
     public static func shrinkArray<T>(_ array: inout [T], maxCapacity: Int = 256) {
         if array.capacity > max(maxCapacity, array.count * 2) {
-            array.reserveCapacity(max(maxCapacity, array.count))
+            // reserveCapacity only grows. Rebuild the buffer to release its high-water storage.
+            array = array.map { $0 }
         }
     }
 
@@ -596,15 +770,17 @@ public struct PaintKeep: Sendable {
     }
 
     public static func shrinkDict<K: Hashable, V>(_ dict: inout [K: V], maxCapacity: Int = 128) {
-        if dict.isEmpty && dict.capacity > maxCapacity {
-            dict = [:]
-        }
+        guard dict.capacity > max(maxCapacity, dict.count * 2) else { return }
+        var compact = Dictionary<K, V>(minimumCapacity: dict.count)
+        for (key, value) in dict { compact.updateValue(value, forKey: key) }
+        dict = compact
     }
 
     public static func shrinkSet<T: Hashable>(_ set: inout Set<T>, maxCapacity: Int = 128) {
-        if set.isEmpty && set.capacity > maxCapacity {
-            set = []
-        }
+        guard set.capacity > max(maxCapacity, set.count * 2) else { return }
+        var compact = Set<T>(minimumCapacity: set.count)
+        for key in set { compact.insert(key) }
+        set = compact
     }
 
     // MARK: - Folded layers (`keep_scan.rs::unmark_after`, upstream `7ce33b941`)
@@ -711,15 +887,18 @@ public struct PaintKeep: Sendable {
 
     /// Whether a fresh drawn rect `a` matches the shifted copy `b` (`check_shifted`'s drawn-rect
     /// comparison): unsnapped rects on the grid and power-of-two scales compare exactly.
-    public static func drawnMatches(_ a: SIMD4<Float>, _ b: SIMD4<Float>, snapOff: Bool, onGrid: Bool, pow2: Bool) -> Bool {
+    public static func drawnMatches(_ a: SIMD4<Float>, _ b: SIMD4<Float>, snapOff: Bool,
+                                    onGrid: Bool, pow2: Bool, original: SIMD4<Float>? = nil) -> Bool {
+        if (snapOff && onGrid) || (!snapOff && pow2) { return a == b }
+        let old = original ?? b
+        let rx = max(abs(a.x + a.z), abs(b.x + b.z), abs(old.x) + abs(old.z))
+        let ry = max(abs(a.y + a.w), abs(b.y + b.w), abs(old.y) + abs(old.w))
         if snapOff {
-            return onGrid ? a == b : !(0..<4).contains { abs(a[$0] - b[$0]) > 1e-4 }
+            return PaintReclip.near(a, b, reference: SIMD4(old.x, old.y, rx, ry), pow2: false)
         }
-        if pow2 { return a == b }
-        return a.x == b.x && a.y == b.y && abs(a.z - b.z) <= 1e-4 && abs(a.w - b.w) <= 1e-4
+        return a.x == b.x && a.y == b.y && PaintReclip.near(a.z, b.z, reference: rx)
+            && PaintReclip.near(a.w, b.w, reference: ry)
     }
-
-    // MARK: - Text epochs (`types.rs::Node::text_epoch`, upstream `36b387414`)
 
     /// A node's text layout from text epoch `nodeTextEpoch` was shaped before the current
     /// `TextSystem` epoch (`drop_shaped`: async CJK fallback arrival, a font family switch,
@@ -739,4 +918,60 @@ public struct PaintKeep: Sendable {
         rec.keep = false
         return true
     }
+}
+
+// MARK: - Runtime copy and verification controls
+
+extension Runtime {
+    /// Debug builds normally repaint retained commands and compare the result.
+    /// Enable direct copying to exercise the release path in a headless test.
+    /// This setting survives cache eviction. Release builds always copy.
+    public func setPaintKeepCopies(_ copies: Bool) {
+        #if DEBUG
+        paintKeepCopies = copies
+        #endif
+    }
+
+    /// Fail immediately on a retained paint mismatch in a debug build.
+    public func setPaintKeepStrict(_ strict: Bool) {
+        #if DEBUG
+        paintKeepStrict = strict
+        #endif
+    }
+
+    @inline(__always)
+    internal var verifyPaintKeep: Bool {
+        #if DEBUG
+        !paintKeepCopies
+        #else
+        false
+        #endif
+    }
+}
+
+/// Retain only the shape commands. Hit geometry, masks, layers and scrolling
+/// still use the current frame. The key covers all inputs to vector emission.
+internal struct RetainedShapePaint {
+    struct Key: Equatable {
+        let rect: MotionRect
+        let devRect: SIMD4<Float>
+        let clip: SIMD4<Float>
+        let exact: SIMD4<Float>
+        let origin: SIMD2<Float>
+        let rigid: SIMD2<Float>
+        let pixelScale: Float
+        let scale: Vec2
+        let nonScalingStrokes: Bool
+        let alpha: Float
+        let snap: Bool
+        let still: Bool
+        let draw: Float
+        let trim: Vec2?
+        let press: Color?
+        let pressFraction: Float
+        let srgb: Bool
+        let shapes: [Shape]
+    }
+    let key: Key
+    let commands: [Primitive]
 }

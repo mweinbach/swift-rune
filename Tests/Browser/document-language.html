@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune document language and keyboard navigation</title>
+<canvas width="320" height="220"></canvas>
+<pre id="result">Running…</pre>
+<script type="module">
+import { mountRuneAccessibility } from '../../Sources/Rune/Resources/Web/rune-web-accessibility.mjs';
+
+const html = document.documentElement;
+const canvas = document.querySelector('canvas');
+const result = document.querySelector('#result');
+const events = [];
+const send = event => { events.push(event); return true; };
+function check(value, message) { if (!value) throw new Error(message); }
+try {
+    const full = mountRuneAccessibility(canvas, send);
+    const fallback = html.lang;
+    check(fallback.length > 0, 'A full-window canvas without lang must expose a default language');
+    full.sync({ lang: 'ar-EG' });
+    check(full.root.lang === 'ar-EG' && html.lang === 'ar-EG', 'Explicit language reaches both roots');
+    full.sync({ lang: '' });
+    check(!full.root.hasAttribute('lang') && html.lang === fallback, 'Reset to fallback while mounted');
+    full.dispose();
+    check(!html.hasAttribute('lang'), 'Restore absent lang on disposal');
+
+    html.lang = 'fr';
+    for (const options of [{ embedded: true }, { clickThroughEmpty: true }]) {
+        const host = mountRuneAccessibility(canvas, send, false, options);
+        host.sync({ lang: 'es-ES' });
+        check(host.root.lang === 'es-ES' && html.lang === 'fr', 'Embedded and click-through canvases leave host language alone');
+        host.dispose();
+        check(html.lang === 'fr', 'Embedded disposal must preserve host language');
+    }
+    const host = mountRuneAccessibility(canvas, send, true);
+    const skip = {role:'link', path:'/skip', name:'Skip to main content', url:'#42%3Amain', bounds:[0,0,250,26]};
+    const main = {role:'main', path:'/main', anchor:'42:main', bounds:[0,40,320,180]};
+    host.sync({lang:'de-DE', document:true, width:320, height:220,
+        root: {role:'group', path:'/', bounds:[0,0,320,220], children:[skip, main]}});
+    check(html.lang === 'de-DE', 'Document language must update');
+    const target = host.root.querySelector('main');
+    check(target?.getAttribute('tabindex') === '-1', 'Named main is programmatically focusable');
+    const link = host.root.querySelector('a');
+    const clicked = new MouseEvent('click', {cancelable:true, bubbles:true});
+    link.dispatchEvent(clicked);
+    check(!clicked.defaultPrevented && document.activeElement === target &&
+        !events.some(e => e.action === 'press'), 'Keep native hash navigation and move focus without duplicate activation');
+    host.sync({lang:'', nodes:[{...main, anchor:undefined}]});
+    check(html.lang === 'fr' && !target.hasAttribute('tabindex'), 'Releasing an anchor clears its tabindex');
+    host.sync({lang:'ko'});
+    host.dispose();
+    check(html.lang === 'fr', 'Disposal restores original host language');
+    result.textContent = 'PASS scoped language, restoration and native document skip-link focus';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+</script>

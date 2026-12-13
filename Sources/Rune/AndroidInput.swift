@@ -29,6 +29,7 @@ public enum AndroidKeyCode {
     public static let dpadDown: Int32 = 20
     public static let dpadLeft: Int32 = 21
     public static let dpadRight: Int32 = 22
+    public static let dpadCenter: Int32 = 23
     public static let volumeUp: Int32 = 24
     public static let a: Int32 = 29
     public static let z: Int32 = 54
@@ -113,6 +114,33 @@ public enum AndroidMappedKey: Sendable, Equatable, Hashable {
 public struct AndroidMappedKeyEvent: Sendable, Equatable, Hashable {
     public var key: AndroidMappedKey
     public var mods: Mods
+    public var physical: PhysicalKeyCode?
+    public var base: Character?
+
+    var logical: Key {
+        switch key {
+        case .rune(let key): return key
+        case .media(let media): return .media(media)
+        case .browserForward: return .browserForward
+        }
+    }
+
+    @discardableResult
+    func deliver<State>(to runtime: Runtime<State>, pressed: Bool, isRepeat: Bool, at time: Double) -> Bool {
+        if case .media = logical, !runtime.mediaKeysEnabled { return false }
+        let event = KeyEvent(key: logical, mods: mods)
+        if let physical {
+            let text: String?
+            if pressed, case .text(let value) = logical { text = value } else { text = nil }
+            let consumed = RawKeyEvent.consumedModifiers(windows: false, mods: mods, text: text,
+                                                        unmodified: base.map(String.init))
+            let edge = PhysicalInput.key(key: physical, mods: mods, pressed: pressed, repeat: pressed && isRepeat,
+                                         text: text, consumedMods: consumed)
+            return runtime.physicalKeyInput(edge, key: event, base: base, at: time)
+        }
+        if pressed { return runtime.keyDown(event, isRepeat: isRepeat, at: time) }
+        return runtime.keyUp(event, at: time)
+    }
 
     public init(key: AndroidMappedKey, mods: Mods = .none) {
         self.key = key
@@ -190,7 +218,7 @@ public enum AndroidInput {
         case AndroidKeyCode.dpadLeft: return .rune(.arrowLeft)
         case AndroidKeyCode.dpadRight: return .rune(.arrowRight)
         case AndroidKeyCode.tab: return .rune(.tab)
-        case AndroidKeyCode.enter, AndroidKeyCode.numpadEnter: return .rune(.enter)
+        case AndroidKeyCode.dpadCenter, AndroidKeyCode.enter, AndroidKeyCode.numpadEnter: return .rune(.enter)
         case AndroidKeyCode.del: return .rune(.backspace)
         case AndroidKeyCode.forwardDel: return .rune(.delete)
         case AndroidKeyCode.menu: return .rune(.contextMenu)
@@ -287,6 +315,78 @@ public enum AndroidInput {
         }
     }
 
+    /// Android's key codes have a stable physical position even when a
+    /// non-US layout supplies a different unmodified character.
+    private static let positions: [Int32: PhysicalKeyCode] = {
+        var map: [Int32: PhysicalKeyCode] = [
+            AndroidKeyCode.dpadUp: .arrowUp, AndroidKeyCode.dpadDown: .arrowDown,
+            AndroidKeyCode.dpadLeft: .arrowLeft, AndroidKeyCode.dpadRight: .arrowRight,
+            AndroidKeyCode.dpadCenter: .enter, AndroidKeyCode.enter: .enter, AndroidKeyCode.del: .backspace,
+            AndroidKeyCode.comma: .comma, AndroidKeyCode.period: .period, AndroidKeyCode.tab: .tab,
+            AndroidKeyCode.space: .space, AndroidKeyCode.grave: .backquote, AndroidKeyCode.minus: .minus,
+            AndroidKeyCode.equals: .equal, AndroidKeyCode.leftBracket: .bracketLeft,
+            AndroidKeyCode.rightBracket: .bracketRight, AndroidKeyCode.backslash: .backslash,
+            AndroidKeyCode.semicolon: .semicolon, AndroidKeyCode.apostrophe: .quote, AndroidKeyCode.slash: .slash,
+            AndroidKeyCode.menu: .contextMenu, AndroidKeyCode.mediaPlayPause: .mediaPlayPause,
+            AndroidKeyCode.mediaStop: .mediaStop, AndroidKeyCode.mediaNext: .mediaTrackNext,
+            AndroidKeyCode.mediaPrevious: .mediaTrackPrevious, AndroidKeyCode.pageUp: .pageUp,
+            AndroidKeyCode.pageDown: .pageDown, AndroidKeyCode.escape: .escape, AndroidKeyCode.forwardDel: .delete,
+            AndroidKeyCode.capsLock: .capsLock, AndroidKeyCode.scrollLock: .scrollLock,
+            AndroidKeyCode.sysrq: .printScreen, AndroidKeyCode.break: .pause, AndroidKeyCode.moveHome: .home,
+            AndroidKeyCode.moveEnd: .end, AndroidKeyCode.insert: .insert, AndroidKeyCode.forward: .browserForward,
+            AndroidKeyCode.numLock: .numLock, AndroidKeyCode.numpadDivide: .numpadDivide,
+            AndroidKeyCode.numpadMultiply: .numpadMultiply, AndroidKeyCode.numpadSubtract: .numpadSubtract,
+            AndroidKeyCode.numpadAdd: .numpadAdd, AndroidKeyCode.numpadDot: .numpadDecimal,
+            AndroidKeyCode.numpadComma: .numpadComma, AndroidKeyCode.numpadEnter: .numpadEnter,
+            AndroidKeyCode.numpadEquals: .numpadEqual, AndroidKeyCode.numpadLeftParen: .numpadParenLeft,
+            AndroidKeyCode.numpadRightParen: .numpadParenRight,
+        ]
+        func row(_ first: Int32, _ keys: [PhysicalKeyCode]) {
+            for (i, code) in keys.enumerated() { map[first + Int32(i)] = code }
+        }
+        row(AndroidKeyCode.num0, [.digit0, .digit1, .digit2, .digit3, .digit4,
+                                  .digit5, .digit6, .digit7, .digit8, .digit9])
+        row(AndroidKeyCode.a, [.keyA, .keyB, .keyC, .keyD, .keyE, .keyF, .keyG, .keyH, .keyI,
+                               .keyJ, .keyK, .keyL, .keyM, .keyN, .keyO, .keyP, .keyQ, .keyR,
+                               .keyS, .keyT, .keyU, .keyV, .keyW, .keyX, .keyY, .keyZ])
+        row(AndroidKeyCode.numpad0, [.numpad0, .numpad1, .numpad2, .numpad3, .numpad4,
+                                     .numpad5, .numpad6, .numpad7, .numpad8, .numpad9])
+        row(AndroidKeyCode.f1, [.f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12])
+        return map
+    }()
+
+    public static func physicalKeyCode(_ code: Int32) -> PhysicalKeyCode? { positions[code] }
+
+    static func keyBase(_ code: Int32, unmodified: Int32) -> Character? {
+        if namedKey(code) != nil { return nil }
+        if code == AndroidKeyCode.space { return " " }
+        guard let scalar = decodeUnicodeChar(unmodified) else { return usBaseChar(code) }
+        return Character(String(scalar).lowercased())
+    }
+
+    private static func command(_ code: Int32, shift: Bool, typed: Int32, unmodified: Int32) -> Character? {
+        func ascii(_ scalar: UnicodeScalar?) -> Character? {
+            guard let scalar, scalar.isASCII, scalar != " " else { return nil }
+            return Character(String(scalar))
+        }
+        let actual = decodeUnicodeChar(typed)
+        let raw = ascii(actual)
+        let plain = ascii(decodeUnicodeChar(unmodified))
+        let result: Character?
+        if !shift {
+            result = plain ?? raw ?? usBaseChar(code)
+        } else if let raw {
+            result = raw
+        } else if let plain {
+            // Ctrl can suppress getUnicodeChar. Use a US shift pair only
+            // when the unmodified character identifies the same US key.
+            result = actual == nil && plain == usBaseChar(code) ? usShiftedChar(code) : plain
+        } else {
+            result = usShiftedChar(code)
+        }
+        return result.flatMap { $0.lowercased().first }
+    }
+
     /// Translates an Android `KeyEvent`'s fields into an `AndroidMappedKeyEvent`.
     ///
     /// Returns `nil` for system keys Rune does not intercept (Back, Home, Volume, Power),
@@ -297,6 +397,15 @@ public enum AndroidInput {
         unicodeChar: Int32,
         unmodifiedChar: Int32
     ) -> AndroidMappedKeyEvent? {
+        guard var event = logicalKeyEvent(keyCode: keyCode, metaState: metaState,
+                                          unicodeChar: unicodeChar, unmodifiedChar: unmodifiedChar) else { return nil }
+        event.physical = physicalKeyCode(keyCode)
+        event.base = keyBase(keyCode, unmodified: unmodifiedChar)
+        return event
+    }
+
+    private static func logicalKeyEvent(keyCode: Int32, metaState: Int32, unicodeChar: Int32,
+                                        unmodifiedChar: Int32) -> AndroidMappedKeyEvent? {
         let mods = mapMods(metaState)
 
         if let key = namedKey(keyCode) {
@@ -314,14 +423,8 @@ public enum AndroidInput {
         }
 
         if mods.cmd {
-            let resolvedScalar = decodeUnicodeChar(unmodifiedChar) ?? decodeUnicodeChar(unicodeChar)
-            let asciiLower: Character?
-            if let s = resolvedScalar, s.isASCII, s != " " {
-                asciiLower = Character(String(s).lowercased())
-            } else {
-                asciiLower = usBaseChar(keyCode)
-            }
-            guard let ch = asciiLower else { return nil }
+            guard let ch = command(keyCode, shift: mods.shift, typed: unicodeChar, unmodified: unmodifiedChar)
+                else { return nil }
             return AndroidMappedKeyEvent(runeKey: .command(ch), mods: mods)
         }
 
@@ -401,8 +504,7 @@ public enum AndroidInput {
         case .ime(let ev):
             if runtime.hasSecureFocus {
                 if case .commit(let text) = ev {
-                    guard !text.isEmpty else { return false }
-                    return runtime.keyDown(KeyEvent(key: .text(text)), isRepeat: false, at: t)
+                    return runtime.commitSecureText(text, at: t)
                 }
                 return false
             }
@@ -415,9 +517,7 @@ public enum AndroidInput {
             }
             // IME-initiated `finishComposingText()` commits active preedit WITHOUT requesting
             // `restartInput` (`imeReset`), matching upstream `RuntimeCore::finish_composition_from_ime`.
-            let prevReset = runtime.imeReset
-            _ = runtime.finishComposition(at: t)
-            runtime.imeReset = prevReset
+            _ = runtime.finishComposition(resetIME: false, at: t)
             return true
 
         case .deleteSurrounding(let before, let after):
@@ -433,12 +533,19 @@ public enum AndroidInput {
         case .keyDown(let mapped, let isRepeat):
             switch mapped.key {
             case .media(let mediaKey):
-                guard mediaKeysEnabled else { return false }
-                return onMediaKey?(mediaKey, mapped.mods) ?? true
-            case .browserForward:
-                return false
-            case .rune(let key):
-                _ = runtime.keyDown(KeyEvent(key: key, mods: mapped.mods), isRepeat: isRepeat, at: t)
+                guard mediaKeysEnabled || runtime.mediaKeysEnabled else { return false }
+                if let onMediaKey { return onMediaKey(mediaKey, mapped.mods) }
+                if runtime.mediaKeysEnabled {
+                    if mapped.physical != nil {
+                        return mapped.deliver(to: runtime, pressed: true, isRepeat: isRepeat, at: t)
+                    }
+                    return runtime.dispatchMediaKey(.init(key: mediaKey, pressed: true, isRepeat: isRepeat),
+                                                    mods: mapped.mods, at: t)
+                }
+                return true
+            case .browserForward, .rune:
+                let handled = mapped.deliver(to: runtime, pressed: true, isRepeat: isRepeat, at: t)
+                if mapped.physical != nil { return handled }
                 return true
             }
         }

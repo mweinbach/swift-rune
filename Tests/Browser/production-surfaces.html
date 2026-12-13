@@ -15,7 +15,7 @@ try {
     let effect, va, vbo, rejectEffect = false;
     function drawEffect(site) {
         const { gl } = site;
-        if (!site.backdrop || site.index !== 0 || site.mark !== 0x1234abcd || site.data[0] !== 13
+        if (!site.backdrop || site.index !== 0 || site.instanceIndex !== 1 || site.mark !== 0x1234abcd || site.data[0] !== 13
             || gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) !== site.framebuffer) throw Error('Wrong effect site');
         if (rejectEffect) {
             gl.disable(gl.SCISSOR_TEST);
@@ -65,6 +65,7 @@ try {
         expectPixel(1, 1, [255, 0, 0, 255]);
         expectPixel(2, 2, [255, 0, 0, 255]);
         expectPixel(21, 4, frame === 2 ? [127, 128, 0, 255] : [127, 0, 128, 255]);
+        expectPixel(28, 4, frame === 2 ? [255, 0, 128, 255] : [255, 128, 0, 255]);
         expectPixel(28, 12, [128, 128, 128, 255]);
         if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL reported a draw error');
     }
@@ -75,15 +76,16 @@ try {
     renderer.draw(clearOnly, 0, clearOnly.byteLength);
     renderer.frameRenderer.submitSurfaceTiming();
     expectPixel(20, 4, [128, 64, 255, 128]);
-    const effectFrame = new ArrayBuffer(56 + 128 * 2);
-    new Uint32Array(effectFrame, 0, 14).set([0x32475352, width, height, 1, 2, 1, 1, 1, 1]);
+    const effectFrame = new ArrayBuffer(56 + 128 * 3);
+    new Uint32Array(effectFrame, 0, 14).set([0x32475352, width, height, 1, 3, 1, 1, 1, 1]);
     new Float32Array(effectFrame, 36, 4).set([1, 0, 0, 1]);
     const hook = instance(12, [3, 3, 9, 6], [0, 0, 0, 1], [4, 3, 10, 9]);
     hook.set([0xabcd, 0x1234], 12);
     hook.set([1, 12, 0, 1], 16);
     hook[20] = 13;
-    new Float32Array(effectFrame, 56, 32).set(hook);
-    new Float32Array(effectFrame, 184, 32).set(instance(0, [6, 5, 2, 2], [0, 0, 1, 1]));
+    new Float32Array(effectFrame, 56, 32).set(instance(0, [2, 2, 10, 8], [1, 0, 0, 1]));
+    new Float32Array(effectFrame, 184, 32).set(hook);
+    new Float32Array(effectFrame, 312, 32).set(instance(0, [6, 5, 2, 2], [0, 0, 1, 1]));
     renderer.draw(effectFrame, 0, effectFrame.byteLength);
     expectPixel(3, 4, [255, 0, 0, 255]);
     expectPixel(5, 4, [0, 255, 0, 255]);
@@ -143,6 +145,7 @@ try {
     expectResident(7, 11);
     if (renderer.frameRenderer.takeCachedLayers() !== null) throw Error('Unchanged cache republished');
     expectPixel(4, 5, [0, 255, 0, 255]);
+    if (renderer.frameRenderer.trim(3)) throw Error('Visible layer was trimmed');
     geometryFrame([shifted, end]);
     expectPixel(22, 5, [0, 255, 0, 255]);
     expectPixel(4, 5, [0, 0, 0, 0]);
@@ -163,6 +166,9 @@ try {
     const group = instance(8, [1, 1, 16, 12], [0, 0, 0, 1]);
     geometryFrame([...Array(12).fill(group), red, ...Array(12).fill(end)]);
     expectPixel(4, 5, [255, 0, 0, 255]);
+    if (!renderer.frameRenderer.trim(3) || renderer.frameRenderer.takeCachedLayers()?.length !== 0) {
+        throw Error('Idle frame retained an unused layer');
+    }
     if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL reported a retained-layer draw error');
     const deadline = performance.now() + 3000;
     while (completed.length < 4 && performance.now() < deadline) await new Promise(done => setTimeout(done, 8));

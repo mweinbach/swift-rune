@@ -546,8 +546,7 @@ public enum OpenCodeTreeIcons {
     }
 
     public static func file(_ path: String) -> OpenCodeTreeIcon {
-        let parts = path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
-        let name = (parts.last.map(String.init) ?? "").lowercased()
+        let name = OpenCodeFileIcons.basename(path)
         if let tok = byFileName(name) {
             return OpenCodeTreeIcon(token: tok)
         }
@@ -568,24 +567,25 @@ public enum OpenCodeTreeIcons {
     /// File-tree row chrome (`themes/opencode/src/tree_icons.rs:style`).
     public static func style(_ k: Kit) -> TreeStyle {
         let t = OpenCodeTheme.theme(dark: k.dark)
-        func v(_ n: String) -> Color { t["v2-\(n)"] ?? .transparent }
+        let textBase = t["v2-text-text-base"] ?? .transparent
         var s = TreeStyle.fromKit(k)
-            .hover(v("overlay-simple-overlay-hover"))
+            .hover(t["v2-overlay-simple-overlay-hover"] ?? .transparent)
             .gap(6.0)
             .radius(6.0)
-            .label(TextStyle(size: 12.0, weight: 500.0).lh(28.0), rest: v("text-text-muted"), selected: v("text-text-base"))
+            .label(TextStyle(size: 12.0, weight: 500.0).lh(28.0),
+                   rest: t["v2-text-text-muted"] ?? .transparent, selected: textBase)
             .fadeLongLabels(16.0)
             .chevronOnlyFolders(true)
             .chevron(OpenCodeIcons.chevronDown)
             .chevronNudge(1.0)
-            .chevronColors(rest: v("icon-icon-muted"), selected: v("text-text-base"))
+            .chevronColors(rest: t["v2-icon-icon-muted"] ?? .transparent, selected: textBase)
             .guidesOnHover(0.75)
         s.rowHeight = 28.0
         s.indent = 21.5
         s.padding = 8.0
-        let guideBase = v("border-border-muted")
+        let guideBase = t["v2-border-border-muted"] ?? .transparent
         s.guide = guideBase.alpha(guideBase.a * 0.5)
-        s.selected = v("overlay-simple-overlay-pressed")
+        s.selected = t["v2-overlay-simple-overlay-pressed"] ?? .transparent
         return s
     }
 

@@ -579,7 +579,7 @@ struct PlaygroundReplayIntegrationTests {
     }
 }
 
-// MARK: - 6. playground_side_keys.rs (7 tests: 5 active + 2 gated on @text El.link)
+// MARK: - 6. playground_side_keys.rs
 
 @Suite("Playground Side Keys Integration Parity Tests")
 struct PlaygroundSideKeysIntegrationTests {
@@ -695,10 +695,15 @@ struct PlaygroundSideKeysIntegrationTests {
         var t = 0.0
         try rt.openPlayground(at: "Dials/Linked")
         pgPress(rt, .arrowRight, clock: &t)
+        #expect(onSlot(rt))
+        #expect(pgSays(rt, "linked-side") == "active 0")
         pgTap(rt, "docs", clock: &t)
         #expect(rt.playgroundState(as: Dial.self)?.opened == true)
         #expect(onSlot(rt))
         #expect(pgSays(rt, "linked-side") == "active 0")
+        pgPress(rt, .arrowUp, clock: &t)
+        #expect(rt.playgroundState(as: Dial.self)?.value == 1)
+        #expect(pgSays(rt, "linked-side") == "active 1")
     }
 
     @Test("a step's key that blurs the slot it puts back keeps the mark")
@@ -716,11 +721,184 @@ struct PlaygroundSideKeysIntegrationTests {
         #expect(pgSays(rt, "linked-side") == "active 0", "and so did its mark")
     }
 
-    @Test("every input sequence routes as dev routes it")
-    func everyInputSequenceRoutesAsDev() throws {
+    /// Independent model of focus and routing in the linked dial fixture.
+    private enum Step: CaseIterable, Sendable {
+        case right, link, up, escape, tab
+    }
+
+    private struct Expected {
+        enum Focus {
+            case none, filter, docs, slot
+
+            var key: String? {
+                switch self {
+                case .none: nil
+                case .filter: "playground-filter"
+                case .docs: "docs"
+                case .slot: "playground-slot-3"
+                }
+            }
+        }
+
+        enum Region { case list, stage, side }
+
+        var open = true
+        var focus = Focus.none
+        var dial: Int32 = 0
+        private var region = Region.list
+        private var seen = Focus.none
+        var side: String { "\(focus == .slot ? "active" : "idle") \(dial)" }
+
+        private mutating func give(_ target: Region) {
+            region = target
+            seen = focus
+        }
+
+        private mutating func sync() {
+            guard seen != focus else { return }
+            seen = focus
+            switch focus {
+            case .none: break
+            case .filter: region = .list
+            case .docs: region = .stage
+            case .slot: region = .side
+            }
+        }
+
+        mutating func send(_ event: Step) {
+            defer { sync() }
+            if event == .link {
+                give(.stage)
+                return
+            }
+            sync()
+            if focus == .filter {
+                if event == .escape { focus = .none }
+                else if event == .tab { focus = .docs }
+                return
+            }
+            if focus == .slot {
+                if event == .escape || event == .tab {
+                    focus = .none
+                    give(.list)
+                    return
+                }
+                if event == .up {
+                    dial += 1
+                    return
+                }
+            }
+            switch (region, event) {
+            case (.list, .tab), (.list, .right):
+                focus = .slot
+                give(.side)
+            case (.list, .up), (.list, .escape):
+                open = false
+            case (.side, .tab), (_, .escape):
+                focus = .none
+                give(.list)
+            case (_, .tab):
+                focus = focus == .docs ? .slot : .filter
+            default: break
+            }
+        }
+    }
+
+    private struct Mismatch: Error {
+        var prefix: [Step]
+        var detail: String
+    }
+
+    private func walk(_ trail: [Step]) throws {
         let rt = makeRuntime()
         try rt.openPlayground(at: "Dials/Linked")
-        #expect(pgSays(rt, "linked-side") == "idle 0")
+        var expected = Expected()
+        var t = 0.0
+        for (index, step) in trail.enumerated() {
+            func failure(_ detail: String) -> Mismatch {
+                Mismatch(prefix: Array(trail[...index]), detail: detail)
+            }
+            switch step {
+            case .right: pgPress(rt, .arrowRight, clock: &t)
+            case .up: pgPress(rt, .arrowUp, clock: &t)
+            case .escape: pgPress(rt, .escape, clock: &t)
+            case .tab: pgPress(rt, .tab, clock: &t)
+            case .link:
+                guard let rect = pgElement(rt, "docs")?.rect else { throw failure("missing stage link") }
+                let point = Vec2(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+                rt.pointerMove(to: point, at: t)
+                t += pgDT
+                _ = rt.frame(at: t)
+                rt.pointerDown(at: point, at: t)
+                rt.pointerUp(at: point, at: t)
+                t += pgDT
+                _ = rt.frame(at: t)
+            }
+            expected.send(step)
+            let dial = rt.playgroundState(as: Dial.self)?.value
+            let side = pgSays(rt, "linked-side")
+            let open = dial != nil && !side.isEmpty
+            guard open == expected.open else { throw failure("linked story open \(open)") }
+            if !open { return }
+            let focus = pgFocused(rt)
+            guard focus == expected.focus.key else {
+                throw failure("focus \(focus ?? "none"), expected \(expected.focus.key ?? "none")")
+            }
+            guard dial == expected.dial && side == expected.side else {
+                throw failure("dial \(dial ?? -1), side \(side), expected \(expected.side)")
+            }
+        }
+    }
+
+    @Test func stageLinksKeepKeyboardOwnershipWhenAnEmptyFilterLosesFocus() throws {
+        try walk([.link, .tab, .link, .escape, .right])
+        try walk([.link, .tab, .link, .escape, .up])
+        try walk([.link, .tab, .link, .escape, .tab])
+    }
+
+    @Test func stageLinksFollowTheFilterLinkAndSideSlotTabOrder() throws {
+        try walk([.link, .tab, .tab, .tab, .up])
+        try walk([.link, .tab, .link, .tab, .tab])
+        try walk([.link, .tab, .tab, .link, .escape])
+    }
+
+    @Test("every input sequence routes as dev routes it")
+    func everyInputSequenceRoutesAsDev() async throws {
+        // Five events over five inputs. Once the model leaves the story, every longer
+        // suffix repeats the same prefix, so retain the first occurrence only.
+        let trails: [[Step]] = (0..<3_125).compactMap { sequence in
+            var code = sequence
+            var expected = Expected()
+            var trail: [Step] = []
+            while expected.open && trail.count < 5 {
+                let step = Step.allCases[code % 5]
+                code /= 5
+                trail.append(step)
+                expected.send(step)
+            }
+            return code == 0 ? trail : nil
+        }
+        #expect(trails.count == 1_509)
+        #expect(trails.reduce(0) { $0 + $1.count } == 7_485)
+        let workers = max(1, min(2, ProcessInfo.processInfo.activeProcessorCount))
+        let checked = try await withThrowingTaskGroup(of: Int.self) { group in
+            for start in 0..<workers {
+                group.addTask {
+                    let fixture = PlaygroundSideKeysIntegrationTests()
+                    var count = 0
+                    for index in stride(from: start, to: trails.count, by: workers) {
+                        try Task.checkCancellation()
+                        try fixture.walk(trails[index])
+                        count += 1
+                    }
+                    return count
+                }
+            }
+            var total = 0
+            for try await count in group { total += count }
+            return total
+        }
+        #expect(checked == trails.count)
     }
 
     @Test("a side without keys keeps the old keys")

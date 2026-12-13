@@ -751,7 +751,7 @@ struct RuneTaffyTests {
             #expect(cs.aspectRatio == nil)
             #expect(cs.flexGrow == 1.0)
             #expect(cs.flexShrink == 1.0)
-            #expect(cs.flexBasis == .auto)
+            #expect(cs.flexBasis == .zero)
         }
 
         // Prelude helpers

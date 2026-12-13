@@ -48,9 +48,47 @@ internal func allocateScrollOffsetHandlerToken() -> UInt64 {
     ScrollOffsetTokenAllocator.next()
 }
 
+/// Normal observers and native chrome subscribe independently. A new
+/// scrollbar should not re-notify an unchanged observer, or vice versa.
+internal struct ScrollWatchBinding {
+    var observerToken: UInt64 = 0
+    var chrome: ScrollChromeWatch?
+}
+
+internal final class ScrollChromeWatch {
+    weak var driver: AnyObject?
+    var told: ScrollPos?
+
+    func accept(_ position: ScrollPos, from owner: AnyObject, byHand: Bool) -> Bool? {
+        guard owner !== driver || !ScrollWatch.sameGeometry(told, position) else { return nil }
+        let scrolled = byHand && ScrollWatch.moved(from: told?.offset64, to: position)
+        driver = owner
+        told = position
+        return scrolled
+    }
+}
+
 internal extension Runtime {
+    func pruneScrollWatches() {
+        for path in scrollWatchBindings.keys where nodeByPath[path] == nil {
+            scrollWatchBindings[path] = nil
+            lastScrollObserverOffsets[path] = nil
+            lastScrollOffsetReports[path] = nil
+            scrollMovedByHand.remove(path)
+        }
+    }
+
     /// Marks `path` as moved by user/direct scroll since the last `onScrollOffset` delivery.
-    func markScrollMovedByHand(path: String) {
+    /// An explicit scrollToWithHand reports a direct source while releasing hover
+    /// through its glide. Only gesture-driven motion extends the wheel hover deadline.
+    func markScrollMovedByHand(path: String, source: ScrollSource = .direct, at now: Double? = nil,
+                               trackHover: Bool = true) {
+        if source == .direct || source == .momentum { slice2State.userDirectScrolls.insert(path) }
+        if trackHover, source == .direct || source == .momentum {
+            armHandScroll(path: path, at: now ?? nowClock())
+        }
+        noteScrollSource(source, path: path)
+        if let current = scrollOffsets[path]?.y { rearmReleasedBottom(path: path, at: current) }
         scrollMovedByHand.insert(path)
     }
 
@@ -58,11 +96,17 @@ internal extension Runtime {
     /// (`watch.rs::new_handler`).
     func consumeNewScrollOffsetHandlerToken(path: String, token: UInt64) -> Bool {
         guard token != 0 else { return false }
-        if lastScrollHandlerTokens[path] != token {
-            lastScrollHandlerTokens[path] = token
+        if scrollWatchBindings[path]?.observerToken != token {
+            scrollWatchBindings[path, default: ScrollWatchBinding()].observerToken = token
             return true
         }
         return false
+    }
+
+    func takeScrollHand(path: String) -> Bool {
+        // Sampled motion records only the lanes that actually moved. A
+        // completed hand lane must not claim later programmatic steps.
+        scrollMovedByHand.remove(path) != nil
     }
 
     /// Invokes `handler(pos)` under `scrollWatchState()` indicating `active = true`, whether
@@ -73,17 +117,13 @@ internal extension Runtime {
         pos: ScrollPos,
         instant: Bool = false,
         now: Double = 0.0,
+        byHand suppliedHand: Bool? = nil,
         handler: (ScrollPos) -> Void
     ) {
-        // A `Tx.scrollToWithHand` glide in flight is the hand's for every report it causes
-        // (upstream `ScrollSource::Direct` stays noted while it glides, a32871137).
-        let handGlide = scrollOffsetAims[path]?.hand == true && scrollGlidingPaths.contains(path)
-        let byHand = scrollMovedByHand.remove(path) != nil || handGlide
+        let byHand = suppliedHand ?? takeScrollHand(path: path)
         let prev = lastScrollObserverOffsets[path]
-        lastScrollObserverOffsets[path] = pos.offset
-        let scrolled = byHand && (handGlide || prev.map {
-            abs($0.x - pos.offset.x) > 0.01 || abs($0.y - pos.offset.y) > 0.01
-        } ?? false)
+        lastScrollObserverOffsets[path] = pos.offset64
+        let scrolled = byHand && ScrollWatch.moved(from: prev, to: pos)
         ScrollWatchTLS.$current.withValue(ScrollWatchState(active: true, scrolled: scrolled, instant: instant, now: now)) {
             handler(pos)
         }

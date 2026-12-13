@@ -47,6 +47,33 @@ private struct FlexItem {
         ctx.isRow && alignSelf.keyword == .baseline && !marginIsAuto.top && !marginIsAuto.bottom
     }
 
+    /// A content-size probe ignores the leaf's own min/max constraints.
+    /// Resolve the flex cross-axis limits here, before measuring the flex
+    /// basis or automatic minimum. Text must wrap at the used width.
+    func intrinsicCross(_ ctx: FlexContainerContext) -> (available: AvailableSpace, known: Float?) {
+        let dir = ctx.dir
+        let min = applyAspectRatio(minSize, aspectRatio).cross(direction: dir)
+        let max = applyAspectRatio(maxSize, aspectRatio).cross(direction: dir)
+        let available: AvailableSpace
+        switch ctx.availInner.cross(direction: dir) {
+        case .definite(let value):
+            let extent = ctx.nodeInnerSize.cross(direction: dir) ?? value
+            let start = margin.crossStart(direction: dir) ?? 0
+            let end = margin.crossEnd(direction: dir) ?? 0
+            available = .definite(maybeClamp(Swift.max(0, extent - (start + end)), min: min, max: max))
+        case .minContent:
+            available = min.map(AvailableSpace.definite) ?? .minContent
+        case .maxContent:
+            available = max.map(AvailableSpace.definite) ?? .maxContent
+        }
+        var known = size.cross(direction: dir).map { maybeClamp($0, min: min, max: max) }
+        if known == nil, alignSelf.keyword == .stretch,
+           !marginIsAuto.crossStart(direction: dir), !marginIsAuto.crossEnd(direction: dir) {
+            known = available.intoOption()
+        }
+        return (available, known)
+    }
+
     var offsetMain: Float = 0
     var offsetCross: Float = 0
 
@@ -471,6 +498,7 @@ private func flexCollectItems<Tree: LayoutTree>(
 
         var flexBasis = cStyle.flexBasis
         let percentSize = ctx.percentResolutionSize
+        let roundHeight = ctx.wholeRows && !cStyle.transientGrowthHeight
         let aspectOv: FlexAspectOverride? = cStyle.aspectRatio != nil
             ? flexChildAspectOverride(
                 dir: ctx.dir,
@@ -478,10 +506,10 @@ private func flexCollectItems<Tree: LayoutTree>(
                 percentResolutionSize: percentSize,
                 childStyle: cStyle,
                 flexBasis: flexBasis,
-                roundHeight: ctx.wholeRows
+                roundHeight: roundHeight
             )
             : nil
-        if ctx.wholeRows {
+        if roundHeight {
             cStyle.roundAbsoluteRowHeights()
             if case .length(let value) = flexBasis { flexBasis = .length((value + 0.5).rounded(.down)) }
         }
@@ -596,18 +624,15 @@ private func flexDetermineSingleItemBaseSize<Tree: LayoutTree>(
         let crossBox = Swift.max(0, cross - cAdj.cross(direction: dir))
         basis = (isRow ? crossBox * ratio : crossBox / ratio) + cAdj.main(direction: dir)
     } else {
+        let cross = item.intrinsicCross(ctx)
         var knownDims = Size<Float?>(width: nil, height: nil)
-        knownDims.setCross(item.size.cross(direction: dir), direction: dir)
-        let crossMarginSum = (item.margin.crossStart(direction: dir) ?? 0) + (item.margin.crossEnd(direction: dir) ?? 0)
+        knownDims.setCross(cross.known, direction: dir)
         var childAvail = availInner
         childAvail.setMain(
             availInner.main(direction: dir) == .minContent ? .minContent : .maxContent,
             direction: dir
         )
-        childAvail.setCross(
-            availInner.cross(direction: dir).maybeSub(crossMarginSum).mapDefiniteValue { Swift.max(0, $0) },
-            direction: dir
-        )
+        childAvail.setCross(cross.available, direction: dir)
         let out = computeNodeLayout(
             tree: tree,
             node: item.node,
@@ -651,10 +676,12 @@ private func flexDetermineSingleItemBaseSize<Tree: LayoutTree>(
     } else if basisCoversAutomaticMinimum() {
         resolvedMinMain = 0
     } else if !item.overflowMain(isRow: isRow).isScrollContainer {
+        let cross = item.intrinsicCross(ctx)
         var knownDims = Size<Float?>(width: nil, height: nil)
-        knownDims.setCross(item.size.cross(direction: dir), direction: dir)
+        knownDims.setCross(cross.known, direction: dir)
         var childAvail = availInner
         childAvail.setMain(.minContent, direction: dir)
+        childAvail.setCross(cross.available, direction: dir)
         let minOut = computeNodeLayout(
             tree: tree,
             node: item.node,
@@ -808,20 +835,12 @@ private func flexCollectLinesAndMainSize<Tree: LayoutTree>(
                         let base = ctx.isRow ? innerMain : Swift.max(innerMain, item.flexBasis)
                         contentContribution = maybeClamp(base + marginMainSum, min: styleMin, max: styleMax)
                     } else {
-                        let crossAxisParent = ctx.nodeInnerSize.cross(direction: dir)
-                        let crossMarginSum = (item.margin.crossStart(direction: dir) ?? 0) + (item.margin.crossEnd(direction: dir) ?? 0)
-                        let childCrossAvail = ctx.availInner.cross(direction: dir)
-                            .mapDefiniteValue { Swift.max(0, (crossAxisParent ?? $0) - crossMarginSum) }
-                            .maybeMin(item.maxSize.cross(direction: dir))
-                            .maybeMax(item.minSize.cross(direction: dir))
+                        let cross = item.intrinsicCross(ctx)
                         var childAvail = ctx.availInner
-                        childAvail.setCross(childCrossAvail, direction: dir)
+                        childAvail.setCross(cross.available, direction: dir)
                         var childKnown = item.size
                         childKnown.setMain(nil, direction: dir)
-                        let itemAlign = item.alignSelf
-                        if itemAlign.keyword == .stretch && childKnown.cross(direction: dir) == nil {
-                            childKnown.setCross(childCrossAvail.intoOption(), direction: dir)
-                        }
+                        childKnown.setCross(cross.known, direction: dir)
                         let measurement = computeNodeLayout(
                             tree: tree,
                             node: item.node,
@@ -1153,9 +1172,12 @@ private func flexComputeLinesAndAlignContent(
     if !lines.isEmpty {
         let freeCross = resolvedInnerCross - totalLinesCross
         let alignContent = ctx.alignContent
-        if lines.count == 1 && alignContent.keyword == .stretch {
+        // CSS align-content: normal has the same used value as stretch
+        // in flex layout, including an explicit reset on a cached root.
+        let stretchesLines = alignContent.keyword == .stretch || alignContent.keyword == .normal
+        if lines.count == 1 && stretchesLines {
             lines[0].crossSize = Swift.max(lines[0].crossSize, resolvedInnerCross)
-        } else if freeCross > 0 && alignContent.keyword == .stretch {
+        } else if freeCross > 0 && stretchesLines {
             let extraPerLine = freeCross / Float(lines.count)
             for l in lines.indices {
                 lines[l].crossSize += extraPerLine

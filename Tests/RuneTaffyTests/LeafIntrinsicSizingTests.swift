@@ -18,3 +18,71 @@ import Testing
         #expect(rowHeight == (enabled ? 10 : 9.5))
     }
 }
+
+@Test func clampedContentWidthControlsWrappedLeafHeight() {
+    var input = LayoutInput(
+        runMode: .performLayout, sizingMode: .inherentSize, axis: .both,
+        knownDimensions: .none, knownDimensionsAreDefinite: .true,
+        parentSize: Size(width: 500, height: 600),
+        availableSpace: Size(width: .definite(500), height: .definite(600)),
+        verticalMarginsAreCollapsible: .false
+    )
+    var style = TaffyStyle(
+        maxSize: Size(width: .length(344), height: .length(200)),
+        padding: Rect(all: .length(8))
+    )
+    let result = computeLeafLayout(input, style: style) { _, available in
+        #expect(available.width == .definite(328))
+        #expect(available.height == .definite(184))
+        return Size(width: 328, height: available.width == .definite(328) ? 140 : 100)
+    }
+    #expect(result.size == Size(width: 344, height: 156))
+    style.boxSizing = .contentBox
+    _ = computeLeafLayout(input, style: style) { _, available in
+        #expect(available.width == .definite(344))
+        #expect(available.height == .definite(200))
+        return .zero
+    }
+    input.availableSpace = Size(width: .minContent, height: .maxContent)
+    _ = computeLeafLayout(input, style: style) { _, available in
+        #expect(available.width == .minContent)
+        #expect(available.height == .maxContent)
+        return .zero
+    }
+    input.sizingMode = .contentSize
+    input.availableSpace = Size(width: .definite(500), height: .definite(600))
+    _ = computeLeafLayout(input, style: style) { _, available in
+        #expect(available.width == .definite(484))
+        #expect(available.height == .definite(584))
+        return .zero
+    }
+}
+
+@Test func flexBasisAndMinimumUseTheConstrainedCrossAxis() {
+    for align in [AlignItems.stretch, .start] {
+        var store = LayoutEngine()
+        store.beginCommit()
+        var label = TaffyStyle.runeBase()
+        label.setMaxWidth(.length(344))
+        label.setPaddingAll(8)
+        let child = store.syncNode(key: 2, nodeIndex: 1, style: label, measure: 1, forceMeasureDirty: false,
+                                   childMark: store.beginChildren(), childrenDirty: false).0
+        var parent = TaffyStyle.runeBase(.column)
+        parent.setWidth(.length(500))
+        parent.setAlignItems(align)
+        let mark = store.beginChildren()
+        store.pushChild(child)
+        var root = store.syncNode(key: 1, nodeIndex: 0, style: parent, measure: nil, forceMeasureDirty: false,
+                                  childMark: mark, childrenDirty: true).0
+        store.endCommit(root: &root) { _, _ in }
+        store.computeLayout(root: root, availableSpace: .maxContent) { input, _, _ in
+            let w = input.knownDimensions.width ?? input.availableSpace.width.intoOption() ?? 1_000
+            let height: Float = w <= 328 ? 140 : 100
+            return .fromOuterSize(Size(width: w, height: input.knownDimensions.height ?? height))
+        }
+        let box = store.boxLayout(child)
+        #expect(box.w == 344)
+        #expect(box.h == 156)
+        #expect(store.boxLayout(root).h == 156)
+    }
+}

@@ -12,6 +12,11 @@ public enum RunePerf {
         ProcessSampler.sampleUsage()
     }
 
+    /// The first observation establishes a baseline for this thread.
+    public static func takeAllocatedBytes() -> UInt64? {
+        ProcessCountingAllocator.shared.takeAllocatedBytes()
+    }
+
     #if os(WASI)
     public static func snapshot(pid: Int32 = 0) -> ProcessSnapshot? {
         ProcessSampler.snapshot(pid: pid)

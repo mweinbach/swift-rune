@@ -42,33 +42,43 @@ extension Runtime {
 
     /// A virtual row selector can name the row, a scoped row, or a descendant of the row.
     internal static func virtualRevealRow(_ key: String, in places: VirtualRowPlaces<String>, path: String) -> Int? {
-        if let index = places.index(ofAuthoredKey: key) { return index }
-        if let target = places.row(containing: key, below: path) { return target.rowIndex }
-        for slash in key.utf8.indices.reversed() where key.utf8[slash] == 0x2f {
-            let row = String(key[key.utf8.index(after: slash)...])
-            if let index = places.index(ofAuthoredKey: row),
-               selectsElementSelector(key, path: "\(path)/@\(places.keys[index])", key: row) {
-                return index
-            }
-        }
-        for slash in key.utf8.indices where key.utf8[slash] == 0x2f {
-            if let index = places.index(ofAuthoredKey: String(key[..<slash])) { return index }
-        }
-        return nil
+        VirtualRowSelector(key).row(in: places, path: path)
     }
 
     /// Measure a single distant destination before the viewport moves. Multiple distinct targets
     /// must be revealed in order before choosing which window gets the offscreen row budget.
     private func pendingVirtualReveal(
-        places: VirtualRowPlaces<String>, list: String, axis: VirtualListAxisState? = nil
+        places: VirtualRowPlaces<String>, list: String, viewport: String, axis: VirtualListAxisState? = nil
     ) -> Int? {
         var destination: Int?
         for request in pendingScrollReveals where Self.inScrollRevealScope(request.scope, path: list) {
+            guard Self.inScrollRevealScope(request.scope, path: viewport) else { continue }
             guard let row = axis?.gridRow(revealing: request.key, path: list) ?? Self.virtualRevealRow(request.key, in: places, path: list) else { continue }
             if let destination, row != destination { return nil }
             destination = row
         }
         return destination
+    }
+
+    /// An animated reveal should approach an unmounted row from the visible
+    /// window. Measuring a distant destination first would resolve it as a
+    /// mounted target, so the retry would center it before the glide starts.
+    private func immediateVirtualDestination(
+        _ list: borrowing RuntimeVirtualListState, path: String, prefix: some VirtualPrefix,
+        viewport: Float, offset: Float
+    ) -> Int? {
+        guard let row = pendingVirtualReveal(places: list.rowPlaces, list: path, viewport: list.scrollPath, axis: list.axis)
+        else { return nil }
+        guard !list.axis.horizontal, !reducedMotion, !settled, !currentCommitInstant, viewport > 0,
+              pendingScrollReveals.count == 1, pendingScrollReveals[0].animated,
+              !list.lastMountedRange.contains(row),
+              scrollRequestsState.activeGlide.map({ $0.viewport == list.scrollPath }) ?? true
+        else { return row }
+        let start = Double(list.padTop) + prefix.wide(row)
+        let end = Double(list.padTop) + prefix.wide(row + 1) - (row + 1 < list.lastKeys.count ? Double(list.gap) : 0)
+        let camera = list.preciseOffset(offset)
+        let reach = max(0.5, ScrollSlack.glideReach * Double(viewport))
+        return start > camera + Double(viewport) + reach || end < camera - reach ? nil : row
     }
 
     internal enum VirtualRowReuseMode: Equatable, Sendable {
@@ -81,7 +91,7 @@ extension Runtime {
     /// authored element and its read dependencies across remounts.
     internal final class CachedVirtualRow {
         let el: El<State>
-        let memoIds: Set<String>
+        let memoIds: Set<MemoEntryID>
         let containsVirtual: Bool
         let reusableForRelayout: Bool
         let keysClean: Bool
@@ -89,17 +99,21 @@ extension Runtime {
         let memoizedRootOwner: AnyObject?
         let layoutProjection: VirtualRowLayout<State>?
         var rootIdentity: AnyObject { memoizedRootOwner ?? self }
-        let reads: [MemoRead]
+        var hasRetainedRegion: Bool {
+            el._cold?.retainedRegion != nil || el.memoLayoutChildren?.traits.contains(.retainedRegion) == true
+        }
+        let reads: MemoReadSet
         let trackedReads: TrackedReads
         let envHash: UInt64
+        let providedIDs: ProvidedScopeIDs?
 
-        init(el: El<State>, memoizedRootOwner: AnyObject? = nil, layoutProjection: VirtualRowLayout<State>? = nil, memoIds: Set<String>, containsVirtual: Bool, reusableForRelayout: Bool,
-             reads: [MemoRead], trackedReads: TrackedReads, envHash: UInt64) {
+        init(el: El<State>, memoizedRootOwner: AnyObject? = nil, layoutProjection: VirtualRowLayout<State>? = nil, memoIds: Set<MemoEntryID>, containsVirtual: Bool, reusableForRelayout: Bool,
+             reads: MemoReadSet, trackedReads: TrackedReads, envHash: UInt64, providedIDs: ProvidedScopeIDs? = nil) {
             self.el = el
             self.memoIds = memoIds
             self.containsVirtual = containsVirtual
             self.reusableForRelayout = reusableForRelayout
-            let clean = KeyDiagnostics.clean(el)
+            let clean = KeyDiagnostics.storageIsClean(el)
             self.keysClean = clean
             if clean, reusableForRelayout, !containsVirtual, !el.hasEditLens, el.explicitDir != .auto,
                el.layoutAnim?.travel != .screen, el.outsideListDiscFont == nil, let memo = el.memoLayoutChildren,
@@ -113,12 +127,24 @@ extension Runtime {
             self.reads = reads
             self.trackedReads = trackedReads
             self.envHash = envHash
+            self.providedIDs = providedIDs
+        }
+
+        func matches(_ row: borrowing VirtualRowContent<State>) -> Bool {
+            if let owner = row.owner { return memoizedRootOwner === owner }
+            // Ordinary memo() has no variant owner. A shared, immutable
+            // subtree is reusable only if its root is also unchanged and
+            // no binding callback needs the current authored path.
+            guard memoizedRootOwner == nil, let layoutRootMemo,
+                  !layoutRootMemo.traits.contains(.pathBinding),
+                  el._cold?.handlersBox?.value.onPathBind == nil else { return false }
+            return row.element.hasSameSealedRoot(as: el)
         }
 
         func holds(against geometry: MemoGeometry, envHash: UInt64) -> Bool {
             self.envHash == envHash
                 && !trackedReads.changed()
-                && reads.allSatisfy { $0.matches(geometry) }
+                && reads.holds(against: geometry)
         }
     }
 
@@ -152,10 +178,20 @@ extension Runtime {
     }
 
     internal struct VirtualExpansionContext {
+        var hasPortals = false
         var pinBottom = false
+        var spreadPinned = false
+        var budgetFresh = false
+        var retry = false
         var listMeta: [VirtualListMeta] = []
         var anyVirtualList: Bool = false
+        var itemPlans: [String: AppItemWindow<State>] = [:]
+        /// A builder ran for an existing window. Even with unchanged keys,
+        /// it may have supplied a new row height or new text metrics.
+        var rebuiltWindows: Set<String> = []
+        var hasLegacyItemWindows = false
         var keyDiagnostics: [DuplicateKeyWarning] = []
+        var duplicateKeys: [DuplicateKey] = []
         var keyRenames: [KeyDiagnostics.Rename] = []
         var virtualInputs: [String: VirtualInputEntry] = [:]
         var builtVirtualRows: [String: [String: CachedVirtualRow]] = [:]
@@ -171,6 +207,7 @@ extension Runtime {
         previous: VirtualRowPlaces<String>,
         byteExactKeys: Bool = false,
         listPath: String,
+        repairs: inout [DuplicateKey],
         warnings: inout [String]
     ) -> VirtualRowPlaces<String> {
         if byteExactKeys == previous.byteExactKeys && rawKeys == previous.keys { return previous }
@@ -190,7 +227,9 @@ extension Runtime {
             return VirtualRowKeyEncoding.storageKey(name, byteExact: byteExactKeys)
         }
         for (index, key) in duplicates {
-            warnings.append("duplicate virtual row key \"\(authored(key))\" under \"\(friendlyPath)\" -> renamed to \"\(authored(repaired[index]))\"")
+            let message = "duplicate virtual row key \"\(authored(key))\" under \"\(friendlyPath)\" -> renamed to \"\(authored(repaired[index]))\""
+            warnings.append(message)
+            repairs.append(DuplicateKey(key: authored(key), parentPath: friendlyPath, siblingCount: rawKeys.count, message: message))
         }
         return VirtualRowPlaces(repaired, byteExactKeys: byteExactKeys)
     }
@@ -218,17 +257,30 @@ extension Runtime {
         button: PointerButton = .primary,
         mods: Mods? = nil,
         physicalKey: PhysicalKeyCode? = nil,
-        isRepeat: Bool = false
+        isRepeat: Bool = false,
+        source: Int? = nil,
+        sourcePath: String? = nil
     ) -> Tx {
         var tx = Tx()
         tx.preparationWindowID = runtimeId
+        if let pending = sync2921.activeFieldMenuIntercept {
+            tx.runtimeActions["fieldMenu.token"] = pending.token
+        }
+        if accessKeys.latched { tx.runtimeActions["menu.keyboard-cues-at-event"] = true }
+        if cxSettings.viewDefaults.keyboardFocusOnly { tx.runtimeActions["keyboard-focus-only"] = true }
+        if appDragState.store.isGloballyActive, let pointer = appDragWindowPointer {
+            tx.runtimeActions["appDrag.pointer"] = pointer
+        }
+        if let windowKey { tx.runtimeActions[Tx.windowKeySlot] = windowKey }
         tx.clock = now
-        if let selection = handlerTextSelection() {
-            tx.setCurrentTextSelection(selection)
+        tx.wallSample = wallWakes.now(now)
+        tx.scaledAnimationTime = lastScaledAnimNow
+        if let snapshot = handlerSelectionSnapshot() {
+            tx.setCurrentTextSelection(snapshot.text)
+            if let document = snapshot.document { tx.runtimeActions[Tx.virtualSelectionKey] = document }
         }
         tx.button = button
-        tx.runtimeActions["focusVisible"] = focusVisible
-        tx.runtimeActions["byKeys"] = kitHooks.isDispatchingByKeys || activeByKeys
+        captureFocus(in: &tx, path: focusedPath)
         tx.physicalKeyValue = currentPhysicalKey
         tx.keyBaseValue = currentKeyBase
         tx.keyRepeatValue = currentKeyRepeat
@@ -243,32 +295,17 @@ extension Runtime {
         tx.isKeyRepeat = isRepeat
         tx.keyInferredValue = inputMachines.activeKeyInferred
         tx.keyModifierStateValue = inputMachines.keyModifierState
-        tx.focusedElementKey = focusedKey ?? focusedPath.flatMap { fp in
-            nodeByPath[fp].map { "#\($0)" }
-        }
+        tx.keyPlatformValue = keyPlatform
+        tx.keyFallbackValue = keymapState.fallback
+        if keymapState.engaged { tx.keymapSnapshot = currentKeymapSnapshot() }
         // Wave 1A/1B `Tx` handler context reads (`TxCoreApiExtensions.swift`)
         tx.linkRectValue = sync2921.activeLinkRectForTx
         tx.pressingValue = primaryPointerHeld || secondaryPointerHeld || (pressedPath != nil)
         tx.pressPointValue = sync2921.activePressPointForTx
-        tx.hoveredKeyPath = hoveredPath
-        if let hp = hoveredPath, let hIdx = nodeByPath[hp] {
-            var chain: [String] = []
-            var cur: Int? = hIdx
-            while let i = cur, flatNodes.indices.contains(i) {
-                if let k = flatNodes[i].key { chain.append(k) }
-                cur = flatNodes[i].parentIndex
-            }
-            tx.hoveredPathChain = chain
-        }
-        if let fp = focusedPath, let fIdx = nodeByPath[fp] {
-            var chain: [String] = []
-            var cur: Int? = fIdx
-            while let i = cur, flatNodes.indices.contains(i) {
-                if let k = flatNodes[i].key { chain.append(k) }
-                cur = flatNodes[i].parentIndex
-            }
-            tx.focusPathChain = chain
-        }
+        let hover = hoverSnapshot()
+        tx.hoverSnapshotValue = hover
+        tx.hoveredKeyPath = hover?.paths.first
+        tx.hoveredPathChain = hover?.chains.first ?? []
         tx.scaleValue = pixelScale
         tx.windowVisibleValue = liveVisible
         tx.windowMaximizedValue = cxSettings.isMaximized
@@ -279,6 +316,7 @@ extension Runtime {
         tx.dragOperationsValue = sync2921.activeDragOperations
         tx.dropOperationValue = sync2921.activeDropOperation
         tx.keyDirectionValue = sync2921.activeKeyDirection
+        if sharedStateLink != nil { attachSharedMutation(&tx, source: source, sourcePath: sourcePath) }
         return tx
     }
 
@@ -309,7 +347,9 @@ extension Runtime {
 
     // MARK: - Pre-Layout Virtualize / VirtualRows Expansion
 
-    private func treeContainsVirtual(_ rootEl: borrowing El<State>) -> Bool {
+    internal func treeContainsVirtual(_ rootEl: borrowing El<State>) -> Bool {
+        let flags = rootEl.subtreeTraits
+        if !flags.contains(.uncheckedChildren) { return flags.contains(.virtual) }
         if rootEl.virtualEstimate != nil || rootEl.virtualRowsSource != nil || rootEl._cold?.virtualItemsSource != nil {
             return true
         }
@@ -343,11 +383,18 @@ extension Runtime {
         memoPass: UInt64 = 0,
         isReorderPermitted: Bool = true,
         pinBottom: Bool = false,
+        spreadPinned: Bool = false,
+        budgetFresh: Bool = false,
+        retry: Bool = false,
         bypassBudget: Bool = false,
         forceAll: Bool = false
     ) -> (root: El<State>, context: VirtualExpansionContext) {
-        var ctx = VirtualExpansionContext(pinBottom: pinBottom)
+        var ctx = VirtualExpansionContext(pinBottom: pinBottom, spreadPinned: spreadPinned,
+                                          budgetFresh: budgetFresh, retry: retry)
+        retainedRegions.hasRowRegions = false
+        portals.virtualRows = false
         activeVirtualPaths.removeAll(keepingCapacity: true)
+        wideScrollLayouts.removeAll(keepingCapacity: true)
         guard treeContainsVirtual(rootEl) else {
             return (rootEl, ctx)
         }
@@ -363,8 +410,10 @@ extension Runtime {
                 &expanded,
                 path: expanded.keyId.map { "/@\($0)" } ?? "/0",
                 enclosingScrollPath: nil,
-                viewportHeight: fitHeight ? .infinity : viewport.y
+                viewportHeight: fitHeight ? .infinity : viewport.y,
+                remount: rowReuseMode == .remount, context: &ctx
             )
+            if ctx.remountHitNestedVirtual { return (rootEl, ctx) }
         }
         var rootSeen: [String: Int] = [:]
         walkVirtualSubtrees(
@@ -412,6 +461,7 @@ extension Runtime {
         isReorderPermitted: Bool,
         bypassBudget: Bool,
         forceAll: Bool,
+        soleScrollChild: Bool = false,
         ctx: inout VirtualExpansionContext
     ) {
         let (segment, _) = layoutPathSegment(
@@ -419,9 +469,18 @@ extension Runtime {
             siblingIndex: siblingIndex,
             siblingKeysSeen: &siblingKeysSeen
         )
-        let path = parentPath.isEmpty ? (el.storageKeyId.map { "/@\($0)" } ?? "/0") : "\(parentPath)/\(segment)"
+        let path = el.portalMeta?.path(el.storageKeyId)
+            ?? (parentPath.isEmpty ? (el.storageKeyId.map { "/@\($0)" } ?? "/0") : "\(parentPath)/\(segment)")
 
-        if el.virtualEstimate == nil, el.virtualRowsSource == nil,
+        if let source = el._cold?.virtualItemsSource?.window {
+            let active = rowReuseMode == .remount ? beginViewPlan() : nil
+            expandWindowedItems(&el, source: source, path: path, remount: rowReuseMode == .remount,
+                forceAll: forceAll, geometry: memoGeometry, envHash: memoEnvHash, pass: memoPass, context: &ctx)
+            active?.attributeViewFailure(to: path)
+            if ctx.remountHitNestedVirtual { return }
+            // Ordinary item subtrees need no further virtual traversal.
+            if ctx.itemPlans[path]?.mounted.values.contains(where: { $0.nested }) != true { return }
+        } else if el.virtualEstimate == nil, el.virtualRowsSource == nil,
            let memo = el.memoLayoutChildren, memo.matches(el.children), !memo.traits.contains(.virtual) {
             return
         }
@@ -443,6 +502,7 @@ extension Runtime {
         }
 
         if el.virtualEstimate != nil || el.virtualRowsSource != nil {
+            let active = rowReuseMode == .remount ? beginViewPlan() : nil
             expandSingleVirtualNode(
                 &el,
                 path: path,
@@ -461,16 +521,21 @@ extension Runtime {
                 isReorderPermitted: isReorderPermitted,
                 bypassBudget: bypassBudget,
                 forceAll: forceAll,
+                soleScrollChild: soleScrollChild && nextScrollPath == parentPath,
                 ctx: &ctx
             )
+            active?.attributeViewFailure(to: path)
             return
         }
 
         guard !el.children.isEmpty else { return }
         let bounds = VirtualChildBounds.compute(style: el.layout, scrolls: el.layout.scrollAxes.contains(.vertical), bound: bound, children: el.children)
         var childSeen: [String: Int] = [:]
+        let sole = el.layout.scrollAxes.contains(.vertical)
+            && el.children.lazy.filter { !$0.layout.isAbsolute && !$0.layout.displayNone }.prefix(2).count == 1
         for idx in el.children.indices {
             let childBound = bounds.of(el.children[idx])
+            let onlyContent = sole && !el.children[idx].layout.isAbsolute && !el.children[idx].layout.displayNone
             walkVirtualSubtrees(
                 &el.children[idx],
                 parentPath: path,
@@ -491,6 +556,7 @@ extension Runtime {
                 isReorderPermitted: isReorderPermitted,
                 bypassBudget: bypassBudget,
                 forceAll: forceAll,
+                soleScrollChild: onlyContent,
                 ctx: &ctx
             )
             if ctx.remountHitNestedVirtual { return }
@@ -516,15 +582,20 @@ extension Runtime {
         isReorderPermitted: Bool,
         bypassBudget: Bool,
         forceAll: Bool,
+        soleScrollChild: Bool = false,
         ctx: inout VirtualExpansionContext
     ) {
         ctx.anyVirtualList = true
         activeVirtualPaths.insert(path)
-        var vState = virtualLists[path] ?? RuntimeVirtualListState()
+        let active = virtualLists[path]
+        let parked = active == nil ? recentVirtuals.lookup(path) : nil
+        let rowReuseMode = parked == nil ? rowReuseMode : .none
+        var vState = active ?? parked ?? RuntimeVirtualListState()
         prepareVirtualAxis(&el, path: path, scrollPath: nextScrollPath, rowReuseMode: rowReuseMode, vState: &vState, ctx: &ctx)
         let horizontal = vState.axis.horizontal
         let nextStickBottom = nextStickBottom && !horizontal
         vState.gap = horizontal ? virtualGapX(el.layout) : virtualGapY(el.layout)
+        vState.overscanOverride = el._cold?.virtualOverscan
         let prevKeys = vState.lastKeys
         let isIndexed = (el.virtualRowsSource != nil)
         vState.captureA11ySetPositions(from: el, indexed: isIndexed)
@@ -540,21 +611,14 @@ extension Runtime {
             let sameKeySpace = src.byteExactKeys == vState.rowPlaces.byteExactKeys
             let retainedKeys = sameKeySpace && vState.isIndexed && count == prevKeys.count
                 && (rowReuseMode == .remount || (version != nil && version == vState.lastKeysVersion))
-            if !retainedKeys {
-                var changedKeys: [String]? = sameKeySpace && count == prevKeys.count ? nil : []
-                changedKeys?.reserveCapacity(count)
-                for index in 0..<count {
-                    let authored = src.key(state, index)
-                    let key = VirtualRowKeyEncoding.storageKey(authored, byteExact: src.byteExactKeys)
-                    if changedKeys == nil {
-                        if key == prevKeys[index] { continue }
-                        changedKeys = Array(prevKeys.prefix(index))
-                        changedKeys?.reserveCapacity(count)
-                    }
-                    changedKeys?.append(key)
-                }
-                if let changedKeys {
-                    vState.replaceRowPlaces(virtualRowPlaces(changedKeys, previous: vState.rowPlaces, byteExactKeys: src.byteExactKeys, listPath: path, warnings: &ctx.warnings))
+            if vState.isIndexed, !vState.axis.isGrid, el._cold?.virtualRowsAppendOnly == true,
+               version == vState.lastKeysVersion,
+               let places = appendingVirtualItems(src, to: vState.rowPlaces,
+                    mounted: vState.lastMountedRange, path: path) {
+                vState.replaceRowPlaces(places)
+            } else if !retainedKeys {
+                if let changedKeys = src.changedKeys(state, previous: sameKeySpace ? prevKeys : nil) {
+                    vState.replaceRowPlaces(virtualRowPlaces(changedKeys, previous: vState.rowPlaces, byteExactKeys: src.byteExactKeys, listPath: path, repairs: &ctx.duplicateKeys, warnings: &ctx.warnings))
                 }
             }
             // A layout retry may pair the prior list's keys with this commit's new measurements.
@@ -583,13 +647,11 @@ extension Runtime {
                 }
                 VirtualStackDiagnostics.warnOnce(site: "unkeyed-virtual:\(path)", message: message)
             }
-            vState.replaceRowPlaces(virtualRowPlaces(childKeys, previous: vState.rowPlaces, listPath: path, warnings: &ctx.warnings))
+            vState.replaceRowPlaces(virtualRowPlaces(childKeys, previous: vState.rowPlaces, listPath: path, repairs: &ctx.duplicateKeys, warnings: &ctx.warnings))
             keys = vState.lastKeys
             vState.lastKeysVersion = nil
         }
 
-        vState.measuredByKey.prepareOffsets(estimated: est, gap: vState.gap)
-        let (prefix, total) = vState.computeOffsets(estimated: est)
         let hasScroll = nextScrollPath != nil
         if !hasScroll {
             let message = "virtual stack at \"\(path)\" is not inside a scroll viewport; wrap it in .scroll(..) or set scrollY = true"
@@ -599,22 +661,64 @@ extension Runtime {
             VirtualStackDiagnostics.warnOnce(site: "missing-scroll:\(path)", message: message)
         }
         let vpPath = nextScrollPath ?? path
+        vState.noAnchor = el.excludesScrollAnchor || ctx.virtualScrollFrames[vpPath]?.noAnchor == true
+        if vState.noAnchor { vState.lastAnchorKey = nil }
         let oldVpH = hasScroll ? vState.axisMain(scrollViewportSizes[vpPath]) : nil
         let oldRootH = flatNodes.first.map { vState.axisExtent($0.targetRect) }
-        let vpH: Float
-        if let oldVpH {
-            if let oldRootH, abs(vState.axisMain(viewport) - oldRootH) > 0.5, abs(oldVpH - oldRootH) < 0.5 {
-                vpH = max(1, vState.axisMain(viewport))
-            } else {
-                vpH = max(1, oldVpH)
-            }
-        } else if horizontal {
-            vpH = max(1, nextScrollPath.flatMap { ctx.virtualScrollFrames[$0]?.widthBound } ?? viewport.x)
+        // A fixed-size root can be smaller than its window for its whole
+        // lifetime. Use the measured scrollport as overscan fills in to
+        // avoid clamping the last row against the window’s edge.
+        // On resize, predict a root-sized scrollport from its layout bound.
+        let bound = horizontal
+            ? (nextScrollPath.flatMap { ctx.virtualScrollFrames[$0]?.widthBound } ?? viewport.x)
+            : (scrollEstHeight ?? viewport.y)
+        var vpH: Float
+        if pendingResizeRelayout, let oldVpH, let oldRootH,
+           abs(vState.axisMain(viewport) - oldRootH) > 0.5, abs(oldVpH - oldRootH) < 0.5 {
+            vpH = max(1, bound)
         } else {
-            vpH = max(1, scrollEstHeight ?? viewport.y)
+            vpH = max(1, oldVpH ?? bound)
         }
         let isFirstMount = (scrollOffsets[vpPath] == nil && !wasPinnedToBottom.contains(vpPath))
-        let stickyPin = nextStickBottom && (ctx.pinBottom || isFirstMount || wasPinnedToBottom.contains(vpPath))
+        let touching = isTouchOwning(path: vpPath, horizontal: horizontal)
+        let stickyPin = !touching && nextStickBottom && !scrollCommands.released.contains(vpPath) &&
+            (ctx.pinBottom || isFirstMount || wasPinnedToBottom.contains(vpPath))
+
+        // Resolve a virtual selection before choosing the mounted range. A
+        // keyed row may be arbitrarily far outside the previous viewport.
+        if el.isRevealSelected {
+            let supplied: String??
+            if isIndexed {
+                supplied = el._cold?.virtualSelectedRow
+                #if DEBUG
+                if supplied == nil {
+                    PerfWarn.revealSelectedOnVirtualRows(path: path, site: el.virtualizeSite)
+                }
+                #endif
+            } else {
+                supplied = .some(el.children.first(where: { $0.isFocusSelected })?.keyId)
+            }
+            if let selected = supplied {
+                let changed: Bool
+                if vState.rowPlaces.byteExactKeys, let selected, let old = vState.selectedRow {
+                    changed = !selected.utf8.elementsEqual(old.utf8)
+                } else {
+                    changed = selected != vState.selectedRow
+                }
+                if changed {
+                    vState.selectedRow = selected
+                    if let selected, !isDispatchingHover && !suppressSelectionEffectsFromHoverCommit,
+                       let index = vState.rowPlaces.index(ofAuthoredKey: selected) {
+                        // Qualify the target row, not the scroll scope. The list's
+                        // viewport is an ancestor outside the list itself. Keeping
+                        // its path in the selector also separates sibling lists
+                        // that use the same IDs, including byte-exact row keys.
+                        let rowPath = "\(path)/@\(vState.rowPlaces.keys[index])"
+                        pendingScrollReveals.append(.intoView(scope: nil, key: rowPath))
+                    }
+                }
+            }
+        }
 
         let hasPendingRevealForViewport = pendingScrollReveals.contains { req in
             Self.inScrollRevealScope(req.scope, path: path)
@@ -629,38 +733,77 @@ extension Runtime {
         vState.padBottom = horizontal ? el.layout.padding.right : el.layout.padding.bottom
         vState.padLeft = el.layout.padding.left
         vState.padRight = el.layout.padding.right
-        // Sticky section headers stick vertically across flat rows (4cea3d170).
-        vState.setStickyHeaders(vState.axis.usesGrowthRows ? el.virtualStickyHeaderRows : nil)
+        vState.setStickyHeaders(vState.axis.stickyRows(el.virtualStickyHeaderRows))
         var curOffsetY = vState.axisMain(scrollOffsets[vpPath]) ?? 0
-        let scrolledSinceCommit = vState.lastCommittedOffsetY.map { abs($0 - curOffsetY) > 0.25 } ?? false
+        vState.setCamera(preciseScrollOffset(path: vpPath))
+        let cross = horizontal ? (scrollEstHeight ?? viewport.y)
+            : (nextScrollPath.flatMap { ctx.virtualScrollFrames[$0]?.widthBound } ?? viewport.x)
+        if parked != nil, let previous = vState.measuredCross, previous != cross {
+            vState.measuredByKey.invalidateAllMeasurements()
+            vState.heightScans.removeAll()
+        }
+        vState.measuredCross = cross
+        readVirtualHeightSources(
+            el, list: &vState, previousKeys: prevKeys, remount: rowReuseMode == .remount,
+            envHash: memoEnvHash, cross: cross,
+            pass: memoPass, path: path, estimated: est, pinned: stickyPin && !vState.nested,
+            forceAll: forceAll || parked != nil || resizeProportions[vpPath]?.enabled == true,
+            allowOffscreen: !activeResizeSnap && !checkingLiveOnly
+        )
+        vState.measuredByKey.prepareOffsets(estimated: est, gap: vState.gap)
+        let (prefix, total) = vState.computeOffsets(estimated: est)
+        let scrolledSinceCommit = vState.lastCommittedCamera.map { abs($0 - (vState.camera ?? 0)) > 0.25 } ?? false
         // The viewport's own pin moves its offset; the list windows where that leaves it.
         let held = stickyPin
+        let proportional = !resizeProportions.isEmpty && !held && !checkingLiveOnly
+            && predictResizeOffset(&vState, path: path, indexed: isIndexed, total: prefix.extents.totalExtent)
+        if proportional {
+            curOffsetY = scrollOffsets[vpPath]?.y ?? 0
+            vpH = vState.viewport
+        }
         if held {
             // Only the viewport's own list follows its end; a nested list stands where it leaves it.
             if !vState.nested {
-                curOffsetY = max(0, vState.top + vState.extent(total: total) - vpH)
-                scrollOffsets[vpPath] = Vec2(scrollOffsets[vpPath]?.x ?? 0, curOffsetY)
+                let bottom = max(0, Double(vState.top) + Double(vState.padTop) + prefix.extents.totalExtent
+                    + Double(vState.padBottom) - Double(vpH))
+                if slice2State.scrollModes[vpPath]?.hand.laid != nil {
+                    // The virtual window estimates its final position from natural
+                    // row heights. Only the measured growth pass knows the current
+                    // bottom. Writing the estimate to the live offset here would
+                    // mistake a moving reader for one already at the collapse end.
+                    var position = preciseScrollOffset(path: vpPath)
+                    position.y = bottom
+                    curOffsetY = Float(bottom)
+                    vState.setCamera(position)
+                } else {
+                    curOffsetY = setPreciseScrollY(bottom, path: vpPath)
+                    scrollOffsets[vpPath] = Vec2(scrollOffsets[vpPath]?.x ?? 0, curOffsetY)
+                    vState.setCamera(preciseScrollOffset(path: vpPath))
+                }
             }
             wasPinnedToBottom.insert(vpPath)
         }
         var (listOffsetY, listPinned) = vState.locate(curOffsetY, pinned: held, total: total)
-        if !held,
+        if !held, !proportional, !vState.noAnchor,
            !listPinned,
            !vState.passed,
-           (nextScrollAnchor || curOffsetY > 0.5),
            !isReorder,
-           !scrolledSinceCommit,
+           (touching || !scrolledSinceCommit),
            let anchorKey = vState.lastAnchorKey,
-           !scrollRequestsState.owns(vpPath),
-           !directScrolledPaths.contains(vpPath),
+           !scrollRequestsState.ownsAnchor(vpPath),
+           (touching || !directScrolledPaths.contains(vpPath)),
            !hasPendingRevealForViewport,
            let anchorIdx = vState.rowPlaces.index(of: anchorKey) {
-            let expectedY = max(0, min(max(0, vState.extent(total: total) - vpH), vState.padTop + prefix[anchorIdx] + vState.lastAnchorLocalY))
-            if abs(expectedY - listOffsetY) > 0.25 {
-                curOffsetY = max(0, curOffsetY + expectedY - listOffsetY)
-                scrollOffsets[vpPath] = vState.axisReplacing(scrollOffsets[vpPath] ?? .zero, curOffsetY)
-                let nid = NodeId.hash("scroll:\(vpPath)")
-                scrollStore.snap(nid, Props.SCROLL, to: scrollOffsets[vpPath] ?? .zero)
+            let start = Double(vState.padTop) + prefix.wide(anchorIdx)
+            let expectedY = max(0, min(vState.maxOffset(viewport: vpH, prefix: prefix), start + Double(vState.lastAnchorLocalY)))
+            // A held viewport may be outside either edge, whereas the
+            // window used for selecting rows is bounded. Shift by the
+            // anchor's content delta, never by the clamped visible offset.
+            let delta = touching ? start - vState.lastAnchorPrefixY : expectedY - vState.preciseOffset(listOffsetY)
+            if abs(delta) > 0.25 {
+                let position = shiftScrollAnchor(path: vpPath, horizontal: horizontal, delta: delta)
+                vState.setCamera(position)
+                curOffsetY = Float(position[horizontal ? 0 : 1])
                 (listOffsetY, listPinned) = vState.locate(curOffsetY, pinned: held, total: total)
             }
         }
@@ -669,10 +812,11 @@ extension Runtime {
         if let fk = focusedKey, let fi = vState.axis.gridRow(revealing: fk, path: path) ?? vState.rowPlaces.index(ofAuthoredKey: fk) {
             pinned.insert(fi)
         }
-        let destination = pendingVirtualReveal(places: vState.rowPlaces, list: path, axis: vState.axis)
+        let destination = immediateVirtualDestination(vState, path: path, prefix: prefix, viewport: vpH, offset: listOffsetY)
         var windowOffsetY = vState.revealWindowOffset(row: destination, prefix: prefix, viewport: vpH, from: listOffsetY)
         if let destination { pinned.insert(destination) }
         for rev in scrollRequestsState.reveals where rev.viewport == vpPath {
+            if case .approaching? = rev.glide?.phase { continue }
             if let ri = vState.axis.gridRow(revealing: rev.key, path: path) ?? Self.virtualRevealRow(rev.key, in: vState.rowPlaces, path: path) {
                 pinned.insert(ri)
                 let bottom = vState.rowEnd(ri + 1, prefix: prefix)
@@ -684,6 +828,11 @@ extension Runtime {
 
         pinned.formUnion(virtualRowsStillShowing(listPath: path, viewport: vpPath, keys: keys, mounted: vState.lastMountedRange))
 
+        // A bottom request must see the measured tail, including rows whose
+        // true heights differ from the estimate. Probe its mount here without
+        // displacing the reader. The resulting extent determines the end of
+        // the jump or the starting point two viewports shy of the end.
+        let measureTail = probesVirtualTail(vState, viewport: vpPath, list: path)
         let mounted: Range<Int>
         let wantedMore: Bool
         let missing: Int
@@ -694,6 +843,35 @@ extension Runtime {
             wantedMore = false
             missing = 0
         } else {
+            // A snapped wheel jump can spend the overscan buffer faster
+            // than the proactive fill budget replaces it. Use the ordinary
+            // half-screen burst for this sample only, so small following
+            // notches can reuse the mounted rows without a synthetic glide.
+            let fastNotch = !horizontal && !wheelGlides &&
+                abs(curOffsetY - (vState.lastCommittedOffsetY ?? curOffsetY)) >
+                    vpH * RuntimeVirtualListState.indexedPacedBudgetMultiplier &&
+                nodeByPath[vpPath].map { pixelSnapGlides.hasPendingRigidYSnap(flatNodes[$0].nodeId) } == true
+            // A fresh anchored window lands its visible rows before paying
+            // for offscreen rows. Never add above a reader who opted out of
+            // anchoring while landing, as this would shift the next frame.
+            let canDefer = isIndexed && !forceAll && !proportional && !listPinned
+                && !measureTail && !vState.noAnchor
+            // A first open (even an unprompted one), restored list or replaced
+            // view also gets the small guard on the first four retries. A later
+            // retry widens to the whole window to guarantee forward progress.
+            let fresh = ctx.budgetFresh && (
+                vState.lastMountedSnapshot?.mountedKeys.isEmpty != false || parked != nil || prevKeys != keys
+            )
+            let freshLanding = canDefer && fresh
+            // A jump beyond all mounted rows starts a new window. Finish
+            // hydrating both sides even if they reach the refill threshold
+            // first, so small subsequent movements keep the mounted keys and
+            // their row memos. An overlapping scroll retains ordinary pacing.
+            let jumped = canDefer && !bypassBudget && !vState.lastMountedRange.isEmpty
+                && !vState.deferredOverscan && vState.lastCommittedOffsetY != curOffsetY
+                && !vState.lastMountedRange.overlaps(vState.visibleRange(
+                    offset: windowOffsetY, viewport: vpH, prefix: prefix, count: count))
+            vState.deferredOverscan = canDefer && (freshLanding || jumped || (!ctx.retry && vState.deferredOverscan))
             (mounted, wantedMore, missing) = vState.overscanWindow(
                 offset: windowOffsetY,
                 viewport: vpH,
@@ -701,25 +879,26 @@ extension Runtime {
                 count: count,
                 indexed: isIndexed,
                 pinnedIndices: pinned,
-                pinned: listPinned,
-                bypassBudget: bypassBudget,
+                pinned: listPinned || measureTail,
+                spreadPinned: (fresh && listPinned && !proportional && ctx.spreadPinned) || freshLanding,
+                estimated: est,
+                retry: ctx.retry,
+                estimateFromLimit: !horizontal && oldVpH == nil &&
+                    ctx.virtualScrollFrames[vpPath]?.estimatesFromMaxHeight == true,
+                bypassBudget: bypassBudget || proportional || measureTail,
+                fastNotch: fastNotch,
                 forceAll: forceAll
             )
         }
         // Track first visible anchor row for prepend/resize scroll preservation. A list pinned to
         // its end, or nested and wholly above the viewport's top, anchors nothing.
         let vis = vState.visibleRange(offset: listOffsetY, viewport: vpH, prefix: prefix, count: count)
-        if !vis.isEmpty && !listPinned && !vState.passed {
-            let ai = vis.first { vState.measuredByKey.heights[$0] != nil } ?? vis.lowerBound
-            vState.lastAnchorKey = keys[ai]
-            vState.lastAnchorPrefixY = vState.padTop + prefix[ai]
-            vState.lastAnchorLocalY = listOffsetY - vState.lastAnchorPrefixY
-        } else if listPinned || vState.passed {
-            vState.lastAnchorKey = nil
-            vState.lastAnchorLocalY = 0
-            vState.lastAnchorPrefixY = 0
-        }
+        vState.rememberAnchor(vis, at: listOffsetY, prefix: prefix, pinned: listPinned || measureTail)
+        vState.lastCommittedCamera = vState.camera
 
+        if let window = vState.rebase(soleScrollChild: soleScrollChild, mounted: mounted, prefix: prefix) {
+            wideScrollLayouts[vpPath] = window
+        }
         vState.lastMountedRange = mounted
         vState.pinnedHeader = forceAll ? nil : vState.computePinnedHeader(mounted: mounted)
         vState.wantsMoreFrames = wantedMore
@@ -733,14 +912,15 @@ extension Runtime {
 
         var built: [El<State>] = []
         built.reserveCapacity(mounted.count + 2)
-        let (topSpacerH, botSpacerH) = vState.spacerHeights(mounted: mounted, prefix: prefix, total: total)
+        let (topSpacerH, botSpacerH): (Float, Float) = vState.isRebased
+            ? (0, 0) : vState.spacerHeights(mounted: mounted, prefix: prefix, total: total)
         if topSpacerH > 0 {
             built.append(Self.virtualAxisSpacer(key: "__v_top_spacer", extent: topSpacerH, horizontal: horizontal))
         }
 
         let mountedKeys = mounted.map { keys[$0] }
         let pinnedHeader = vState.pinnedHeader
-        let pinnedTop = pinnedHeader.map { vState.padTop + prefix[$0] }
+        let pinnedTop = pinnedHeader.map { vState.padTop + Float(prefix.wide($0) - vState.layoutOrigin) }
         let currentMountedSnapshot = RuntimeVirtualListState.VirtualMountedSnapshot(
             mountedKeys: mountedKeys,
             range: mounted,
@@ -771,12 +951,25 @@ extension Runtime {
         case .remount:
             canReuseRows = (remountRowCache != nil)
         case .rebuildRegion:
-            canReuseRows = (remountRowCache != nil)
-                && inReusableRegion
-                && regionEnvHash == memoEnvHash
-                && priorSnapshotMatches
-                && !hasFocusedRow
-                && !hasSelectionPin
+            // An outer memo can keep its list while an ancestor replaces
+            // the scroll policy or cross bound. Check the last *committed*
+            // owner, not a virtual window touched in an earlier probe.
+            // Reselecting recursively below still gives every independent
+            // inner viewport its own row range and deferred read set.
+            if remountRowCache != nil, inReusableRegion, regionEnvHash == memoEnvHash,
+               priorSnapshotMatches, !hasFocusedRow, !hasSelectionPin,
+               let active, active.scrollPath == vpPath, active.axis.horizontal == horizontal,
+               active.lastKeys == keys, let frame = ctx.virtualScrollFrames[vpPath],
+               let owner = nodeByPath[vpPath], flatNodes.indices.contains(owner) {
+                let previous = flatNodes[owner].el
+                canReuseRows = previous.layout.scrollAxes == frame.axes
+                    && (horizontal || previous.layout.stickBottom == nextStickBottom)
+                    && previous.excludesScrollAnchor == frame.noAnchor
+                    && previous.scrollResizeProportionEnabled == frame.resizeProportion
+                    && (!frame.resizeProportion || resizeProportions[vpPath] == nil)
+            } else {
+                canReuseRows = false
+            }
         }
 
         var selectionSource = VirtualSelectionSource(
@@ -797,28 +990,44 @@ extension Runtime {
         }
         ctx.selectionSources[path] = selectionSource
         let priorRowCache = remountRowCache?[path]
+        // Row builders may run while focus collection holds exclusive
+        // access to ctx. Publish their portal flag after that borrow ends.
+        var sawRowPortal = false
+        #if DEBUG
+        let probeAppendedRows = el._cold?.virtualRowsAppendOnly == true && !vState.axis.isGrid
+        let previouslyMounted = active?.lastMountedRange ?? 0..<0
+        let previousCount = prevKeys.count
+        #endif
         func buildRowInScope(_ source: VirtualRowSource<State>, at index: Int, scope: MemoBuildScope) -> CachedVirtualRow {
             scope.resetForVirtualRow()
-            let (row, tracked) = trackedReads { source.buildContent(state, index) }
-            let topReads = scope.topLevelReads
-            if !topReads.isEmpty || !tracked.isEmpty {
-                let extra = tracked.memoReads
-                if extra.isEmpty {
-                    self.memo.appendViewReads(topReads, pass: memoPass)
-                } else if topReads.isEmpty {
-                    self.memo.appendViewReads(extra, pass: memoPass)
-                } else {
-                    self.memo.appendViewReads(topReads + extra, pass: memoPass)
+            scope.virtualRow = (path, keys[index])
+            #if DEBUG
+            // A broken append promise in an offscreen row might evade all the
+            // bounded probes. Diagnose the stale key when that row comes back.
+            if probeAppendedRows, index < previousCount, !previouslyMounted.contains(index) {
+                if let actual = source.storageKey(state, index, matching: keys[index]) {
+                    PerfWarn.virtualRowsAppendBroken(path: path, index: index,
+                        expected: VirtualRowKeyEncoding.authoredKey(keys[index]) ?? keys[index],
+                        actual: VirtualRowKeyEncoding.authoredKey(actual) ?? actual)
                 }
             }
+            #endif
+            let (row, tracked) = source.deferredReads?.record { source.buildContent(state, index) }
+                ?? trackedReads { source.buildContent(state, index) }
+            let topReads = scope.topLevelReads
+            if let deferred = source.deferredReads {
+                deferred.insert(topReads.including(tracked), at: index)
+            } else if !topReads.isEmpty || !tracked.isEmpty {
+                self.memo.appendViewReads(topReads.including(tracked), pass: memoPass)
+            }
             let rowKey = keys[index]
-            // On a rebuild pass where a row's memoized root owner is unchanged and read-free
-            // (e.g. context lines during a diff copy-side flip), reuse its `CachedVirtualRow`
-            // directly without re-keying, re-scanning traits, or allocating a new box/Set.
+            // Always run the builder to observe dependencies and current modifiers.
+            // An unchanged, read-free memo can keep the cached root identity too.
             if let prev = priorRowCache?[rowKey],
-               let owner = row.owner,
-               prev.memoizedRootOwner === owner,
+               !retainedRegions.hasRowRegions,
+               prev.matches(row),
                prev.envHash == memoEnvHash,
+               prev.providedIDs == source.providedIDs,
                topReads.isEmpty, tracked.isEmpty,
                prev.reads.isEmpty, prev.trackedReads.isEmpty,
                prev.el.storageKeyId == rowKey,
@@ -826,12 +1035,26 @@ extension Runtime {
                 return prev
             }
             var keyedRow = source.keyed(row.element, storageKey: rowKey)
-            if !keyedRow.children.isEmpty, keyedRow.memoLayoutChildren?.matches(keyedRow.children) != true {
-                keyedRow.memoLayoutChildren = MemoLayoutChildren(keyedRow.children)
+            // A newly entering host forces a full build below. Avoid running
+            // its callback speculatively before deciding to abandon this pass.
+            let retained = rowReuseMode != .remount && expandRetainedRow(&keyedRow)
+            // Compute descendant traits as part of the normal seal. This
+            // avoids an extra tree walk for every freshly built, unbound row.
+            if keyedRow.memoLayoutChildren?.matches(keyedRow.children) != true,
+               !keyedRow.children.isEmpty || keyedRow.memoLayoutChildren != nil {
+                keyedRow.sealMemo()
+            }
+            if keyedRow._cold?.handlersBox?.value.onPathBind != nil ||
+                keyedRow.memoLayoutChildren?.traits.contains(.pathBinding) == true {
+                bindAuthoredPaths(&keyedRow, path: path + "/@" + rowKey)
+                // A root callback may have added children to a leaf.
+                if keyedRow.memoLayoutChildren == nil, !keyedRow.children.isEmpty {
+                    keyedRow.sealMemo()
+                }
             }
             return CachedVirtualRow(el: keyedRow, memoizedRootOwner: row.owner, layoutProjection: row.layoutProjection, memoIds: scope.allTouchedScopedIds,
-                                    containsVirtual: treeContainsVirtual(keyedRow), reusableForRelayout: Self.isTreeReusableForRelayout(keyedRow),
-                                    reads: topReads, trackedReads: tracked, envHash: memoEnvHash)
+                                    containsVirtual: treeContainsVirtual(keyedRow), reusableForRelayout: !retained && Self.hasReusableRowGeometry(keyedRow),
+                                    reads: topReads, trackedReads: tracked, envHash: memoEnvHash, providedIDs: source.providedIDs)
         }
         func buildRow(_ source: VirtualRowSource<State>, at index: Int) -> CachedVirtualRow {
             MemoScope.withVirtualListScope(cache: self.memo, envHash: memoEnvHash, geometry: memoGeometry, pass: memoPass) { scope in
@@ -841,7 +1064,21 @@ extension Runtime {
         func offscreenRow(_ index: Int) -> El<State>? {
             offscreenRowElement(source: selectionSource, at: index) { source in buildRow(source, at: index).el }
         }
-        if focusedPath != nil || focusedKey != nil {
+        if !isIndexed && rowReuseMode != .remount {
+            // Stored rows are already built. A view may put a new focus request on a
+            // culled editor, including one in a newly disabled subtree. Preserve the
+            // lens for commit-time writeback without instantiating any indexed rows.
+            for i in selectionSource.storedChildren.indices where !mounted.contains(i) {
+                let row = selectionSource.storedChildren[i]
+                guard !row.children.isEmpty || row.hasEditLens else { continue }
+                var seen: [String: Int] = [:]
+                collectVirtualInputs(
+                    in: row, parentPath: path, siblingIndex: i, siblingKeysSeen: &seen,
+                    rowKey: selectionSource.places.keys[i], targetPath: focusedPath,
+                    targetKey: focusedKey, out: &ctx.virtualInputs
+                )
+            }
+        } else if focusedPath != nil || focusedKey != nil {
             collectOffscreenFocusedVirtualInputs(source: selectionSource, buildRow: offscreenRow, ctx: &ctx)
         }
         if rowReuseMode == .remount {
@@ -868,17 +1105,23 @@ extension Runtime {
                     var didReuseRow = false
                     let entry: CachedVirtualRow
                     if let reused = previousRows?[rowKey],
-                       reused.reusableForRelayout,
+                       reused.reusableForRelayout ||
+                           (rowReuseMode == .remount && !reused.containsVirtual && reused.hasRetainedRegion),
+                       reused.providedIDs == rowSource.providedIDs,
                        reused.holds(against: memoGeometry, envHash: memoEnvHash) {
                         self.memo.touchEntries(ids: reused.memoIds, pass: memoPass)
-                        if !reused.reads.isEmpty || !reused.trackedReads.isEmpty {
-                            self.memo.appendViewReads(reused.reads + reused.trackedReads.memoReads, pass: memoPass)
+                        if let deferred = rowSource.deferredReads {
+                            deferred.insert(reused.reads.including(reused.trackedReads), at: i)
+                        } else if !reused.reads.isEmpty || !reused.trackedReads.isEmpty {
+                            self.memo.appendViewReads(reused.reads.including(reused.trackedReads), pass: memoPass)
                         }
+                        reused.reads.replayWallWakes(into: memoGeometry.wallClock)
                         reused.trackedReads.read()
                         entry = reused
                         didReuseRow = true
                     } else {
                         let row = buildRowInScope(rowSource, at: i, scope: scope)
+                        if rowReuseMode == .remount { ctx.rebuiltWindows.insert(path) }
                         if rowReuseMode == .remount && row.containsVirtual {
                             noteRemountBlocked(list: path, row: row.el)
                             ctx.remountHitNestedVirtual = true
@@ -886,10 +1129,27 @@ extension Runtime {
                         }
                         entry = row
                     }
+                    let rowTraits = entry.el.memoLayoutChildren?.traits
+                    let hasPopup = entry.el._cold?.portalData?.entries.isEmpty == false || rowTraits?.contains(.portal) == true
+                    let hasRegion = entry.hasRetainedRegion
+                    if hasPopup || hasRegion {
+                        // Relocation happens after row expansion from the
+                        // unmodified, keyed source. A portal can therefore
+                        // use a remount with a full layout solve.
+                        if hasRegion && rowReuseMode == .remount && !didReuseRow {
+                            noteRemountBlocked(list: path, row: entry.el)
+                            ctx.remountHitNestedVirtual = true
+                            return
+                        }
+                        if hasPopup { sawRowPortal = true }
+                        if hasRegion { retainedRegions.hasRowRegions = true }
+                    }
                     nextRows[rowKey] = (i == pinnedHeader || i == priorPinnedHeader) ? entry.pinnedOutOfFlow() : entry
                     rowEl = entry.el
                     if !entry.keysClean {
-                        let repaired = KeyDiagnostics.repair(rowEl, at: "\(path)/@\(rowKey)") { ctx.keyRenames.append($0) }
+                        let repaired = KeyDiagnostics.repair(rowEl, at: "\(path)/@\(rowKey)", onDuplicate: {
+                            ctx.duplicateKeys.append($0)
+                        }) { ctx.keyRenames.append($0) }
                         ctx.keyDiagnostics.append(contentsOf: repaired.warnings)
                         rowEl = repaired.tree
                     }
@@ -899,14 +1159,39 @@ extension Runtime {
                     } else if vState.isStickyHeader(i) {
                         rowEl.prepareStickyRow(pinnedOutOfWindow: nil)
                     }
+                    vState.recordAnchorExclusions(row: i, element: rowEl)
                     built.append(rowEl)
                 }
             }
             if ctx.remountHitNestedVirtual { return }
+            if let deferred = rowSource.deferredReads {
+                // This also trims dependencies from speculative windows when
+                // measurement settles on a smaller set of live rows.
+                let pinnedRows = virtualSelectionPinnedRows(path).compactMap { selectionSource.places.index(of: $0) }
+                deferred.retain { mounted.contains($0) || $0 == pinnedHeader || pinnedRows.contains($0) }
+            }
         } else {
             for i in mountedOrder {
                 let rowKey = keys[i]
                 var rowEl = el.children[i]
+                if expandRetainedRow(&rowEl, preflight: rowReuseMode == .remount) {
+                    if rowReuseMode == .remount {
+                        noteRemountBlocked(list: path, row: rowEl)
+                        ctx.remountHitNestedVirtual = true
+                        return
+                    }
+                    retainedRegions.hasRowRegions = true
+                    let rowPath = "\(path)/@\(rowKey)"
+                    if !KeyDiagnostics.storageIsClean(rowEl) {
+                        let repaired = KeyDiagnostics.repair(rowEl, at: rowPath, onDuplicate: {
+                            ctx.duplicateKeys.append($0)
+                        }) { ctx.keyRenames.append($0) }
+                        ctx.keyDiagnostics.append(contentsOf: repaired.warnings)
+                        rowEl = repaired.tree
+                    }
+                    if Self.authoredTraits(rowEl).bindings { bindAuthoredPaths(&rowEl, path: rowPath) }
+                }
+                if Self.authoredTraits(rowEl).portals { sawRowPortal = true }
                 let containsVirtual = treeContainsVirtual(rowEl)
                 if rowEl.storageKeyId != rowKey {
                     rowEl.assignStoredKey(rowKey, authored: VirtualRowKeyEncoding.authoredKey(rowKey))
@@ -917,8 +1202,19 @@ extension Runtime {
                 } else if vState.isStickyHeader(i) {
                     rowEl.prepareStickyRow(pinnedOutOfWindow: nil)
                 }
+                vState.recordAnchorExclusions(row: i, element: rowEl)
                 built.append(rowEl)
             }
+        }
+        if sawRowPortal {
+            portals.virtualRows = true
+            ctx.hasPortals = true
+        }
+        // A freshly built row may have excluded itself. Re-anchor before
+        // the first measurement so its height cannot drive compensation.
+        if !vState.excludedAnchorKeys.isEmpty || virtualLists[path]?.excludedAnchorKeys.isEmpty == false {
+            vState.rememberAnchor(vis, at: listOffsetY, prefix: prefix, pinned: listPinned)
+            virtualLists[path] = vState
         }
 
         if !nextRows.isEmpty { ctx.builtVirtualRows[path] = nextRows }
@@ -1011,7 +1307,7 @@ extension Runtime {
         El<State>().key(key).wFull().h(height)
     }
 
-    private func collectVirtualInputs(
+    internal func collectVirtualInputs(
         in el: El<State>,
         parentPath: String,
         siblingIndex: Int,
@@ -1019,23 +1315,38 @@ extension Runtime {
         rowKey: String,
         targetPath: String?,
         targetKey: String?,
-        out: inout [String: VirtualInputEntry]
+        out: inout [String: VirtualInputEntry],
+        inheritedLocal: Bool? = nil,
+        blocked: Bool = false,
+        readOnly: Bool = false,
+        secureAncestor: Bool = false,
+        listPath: String? = nil,
+        ancestorKeys: () -> [String] = { [] }
     ) {
+        let local = el.localOnlyOverride ?? inheritedLocal
+        let blocked = blocked || el.isInert || el.layout.displayNone || el.a11yDisabled || el.opacity <= 0.001
+        let readOnly = readOnly || el.a11yReadOnly
         let (seg, resolvedKey) = layoutPathSegment(
             keyId: el.storageKeyId,
             siblingIndex: siblingIndex,
             siblingKeysSeen: &siblingKeysSeen
         )
-        let path = "\(parentPath)/\(seg)"
+        let path = el.portalMeta?.path(el.storageKeyId) ?? "\(parentPath)/\(seg)"
         let publicKey = el.authoredByteExactKey ?? resolvedKey ?? el.keyId
-        if el.handlers.editLens != nil,
-           (path == targetPath || targetKey.map({ matchesAuthoredKey(publicKey, $0) }) == true) {
-            out[path] = VirtualInputEntry(
-                path: path,
-                key: publicKey,
-                rowKey: rowKey,
-                el: el
-            )
+        func keyChain() -> [String] {
+            var keys = ancestorKeys()
+            if let publicKey { keys.append(publicKey) }
+            return keys
+        }
+        let owner = listPath ?? parentPath
+        if el.hasEditLens, let lens = el.handlers.activeEditLens(in: state),
+           path == targetPath || targetKey.map({ matchesAuthoredKey(publicKey, $0) }) == true || lens.get(state).focused {
+            var field = local.map { el.localOnly($0) } ?? el
+            if blocked || el.focusOptOut { field.a11yDisabled = true }
+            if readOnly { field.a11yReadOnly = true }
+            out[path] = VirtualInputEntry(path: path, key: publicKey, rowKey: rowKey, el: field,
+                                          listPath: owner, rowFocusKeys: keyChain().reversed(),
+                                          secureAncestor: secureAncestor)
         }
         var childSeen: [String: Int] = [:]
         for idx in el.children.indices {
@@ -1047,7 +1358,13 @@ extension Runtime {
                 rowKey: rowKey,
                 targetPath: targetPath,
                 targetKey: targetKey,
-                out: &out
+                out: &out,
+                inheritedLocal: local,
+                blocked: blocked,
+                readOnly: readOnly,
+                secureAncestor: secureAncestor || el.isSecure,
+                listPath: owner,
+                ancestorKeys: keyChain
             )
         }
     }
@@ -1110,9 +1427,12 @@ extension Runtime {
         let stuck = stuckShiftsByPath[hold.path]?.y ?? 0
         guard stuck > 0.5 else { return nil }
 
-        func findHeader(el: El<State>, res: LayoutEngine.ResultNode, parentPath: String, siblingIndex: Int, siblingKeysSeen: inout [String: Int], parentY: Float, scale: Float) -> Float? {
+        func findHeader(el: El<State>, res: LayoutEngine.ResultNode, parentPath: String, siblingIndex: Int,
+                        siblingKeysSeen: inout [String: Int], parentY: Float, scale: Float,
+                        inNestedStack: Bool = false) -> Float? {
             let (seg, _) = layoutPathSegment(keyId: el.storageKeyId, siblingIndex: siblingIndex, siblingKeysSeen: &siblingKeysSeen)
-            let p = parentPath.isEmpty ? (el.storageKeyId.map { "/@\($0)" } ?? "/0") : "\(parentPath)/\(seg)"
+            let p = el.portalMeta?.path(el.storageKeyId)
+                ?? (parentPath.isEmpty ? (el.storageKeyId.map { "/@\($0)" } ?? "/0") : "\(parentPath)/\(seg)")
             let myScale = scale * el.scale.y
             let myY = parentY + res.layout.localRect.y * scale
             if p == hold.path {
@@ -1128,8 +1448,18 @@ extension Runtime {
                         siblingIndex: i,
                         siblingKeysSeen: &childSeen,
                         parentY: myY,
-                        scale: myScale
+                        scale: myScale,
+                        inNestedStack: !el.hasInstantChanges && virtualGrowthSpec(el, path: p) != nil
                     ) {
+                        // If both closing folds end at this header, only the inner
+                        // one lifts it. Its cut will shorten every enclosing fold.
+                        let target = res.layout.localRect.height
+                        if inNestedStack, el.foldGlideSpec != nil,
+                           target * myScale <= found - myY + 0.5 * myScale,
+                           let old = growthRows["fold:" + p],
+                           target < old.track.target - 1e-4, old.track.h > target + 0.01 {
+                            return nil
+                        }
                         return found
                     }
                 }
@@ -1155,7 +1485,102 @@ extension Runtime {
         return nil
     }
 
+    /// An unpinned reader sees settled rows. Newly revealed rows may animate
+    /// once they enter the committed window, and an active reveal can finish
+    /// motion it was already following.
+    private struct GrowthStackMode {
+        var reader = false
+        var revealedNow = false
+        var revealing = false
+        var resized = false
+        var instant = false
+        var reading: Bool { reader && !revealedNow }
+    }
+
+    struct FoldLeadingHeader {
+        let path: String
+        let top: Float
+        let inset: Float
+    }
+
+    /// A sticky header can move independently of a rising fold only if
+    /// every intervening container spans the body and leaves it unclipped.
+    internal func foldLeadingTopHeader(
+        in row: El<State>, layout: LayoutEngine.ResultNode, path: String
+    ) -> FoldLeadingHeader? {
+        let borderBottom = row.layout.borderLayout
+            ? TaffyBridge.snappedBorderSides(row.borderSides ?? .all(row.borderWidth), pixelScale: pixelScale).bottom
+            : row.layout.border.bottom
+        let contentBottom = layout.layout.localRect.height - row.layout.padding.bottom - borderBottom - 0.5
+        var parent = row
+        var current = layout
+        var parentPath = path
+        var top: Float = 0
+        while parent.children.count == current.children.count {
+            var seen: [String: Int] = [:]
+            var found = false
+            for index in parent.children.indices {
+                let child = parent.children[index]
+                let childLayout = current.children[index]
+                let rect = childLayout.layout.localRect
+                let (segment, _) = layoutPathSegment(keyId: child.storageKeyId,
+                                                     siblingIndex: index, siblingKeysSeen: &seen)
+                guard !child.layout.isAbsolute && !child.layout.displayNone else { continue }
+                let childPath = child.portalMeta?.path(child.storageKeyId) ?? parentPath + "/" + segment
+                if case .top(let inset) = child.layout.sticky {
+                    let tail = child.stickyConfig?.tail == true
+                    return FoldLeadingHeader(path: childPath, top: top + rect.y, inset: tail ? inset - rect.height : inset)
+                }
+                guard rect.height > 0.5 else { continue }
+                guard child.layout.scrollAxes.isEmpty, child.growthSpec == nil,
+                      !(child.layout.clipOverflow || child.clipFade != nil) || child.childClipAxes == .x,
+                      child.clipRadius == nil, child.clipCorners == nil,
+                      top + rect.bottom >= contentBottom else { return nil }
+                top += rect.y
+                parentPath = childPath
+                parent = child
+                current = childLayout
+                found = true
+                break
+            }
+            if !found { break }
+        }
+        return nil
+    }
+
+    /// Use the current presented stack heights. Layout already knows the
+    /// final height of an opening row and cannot by itself report the spare
+    /// room into which it should glide.
+    private func foldViewportSpare(
+        _ viewport: El<State>, layout: LayoutEngine.ResultNode, path: String
+    ) -> Float {
+        guard viewport.children.count == layout.children.count else { return 0 }
+        var seen: [String: Int] = [:]
+        var bottom: Float = 0
+        for index in viewport.children.indices {
+            let child = viewport.children[index]
+            let rect = layout.children[index].layout.localRect
+            let (segment, _) = layoutPathSegment(keyId: child.storageKeyId, siblingIndex: index, siblingKeysSeen: &seen)
+            guard !child.layout.isAbsolute && !child.layout.displayNone else { continue }
+            let childPath = child.portalMeta?.path(child.storageKeyId) ?? path + "/" + segment
+            var extent = rect.height
+            if let stack = growthStacks[childPath] {
+                // Preserve padding, borders, virtual spacers and gaps.
+                var presented = Double(extent)
+                for key in stack.order {
+                    guard let row = growthRows[key] else { continue }
+                    presented += Double(row.track.h) - Double(stack.closing[key] == nil ? row.naturalHeight : 0)
+                }
+                extent = Float(presented)
+            }
+            bottom = max(bottom, rect.y + extent)
+        }
+        return max(0, layout.layout.localRect.height - bottom)
+    }
+
     private struct GrowthWalkAccum {
+        let previousLists: [String: RuntimeVirtualListState]
+        var stackModes: [String: GrowthStackMode] = [:]
         var seenStackOrder: [String] = []
         var existedStackPaths: Set<String> = []
         var stackNewIds: [String: [String]] = [:]
@@ -1164,6 +1589,7 @@ extension Runtime {
         var seenGrowthKeys: Set<String> = []
         var seenStackPaths: Set<String> = []
         var hiddenCutsByScroll: [String: Float] = [:]
+        var shuttingFolds: [(key: String, viewport: String, prefix: String)] = []
         var heldByScroll: [String: [(growthKey: String, below: Float)]] = [:]
         var reopenedFolds: [(scrollPath: String, growthKey: String, rowPath: String, giving: Bool, lifted: Bool)] = []
         /// Pre-order position of each walked path while keeps are pending (`nodes` index for
@@ -1171,10 +1597,28 @@ extension Runtime {
         var walkOrder: [String: Int] = [:]
         /// Growth stack path of each reopened fold row (`c` in `ride_from_end`).
         var foldStackPaths: [String: String] = [:]
+        var leadingHeaders: [String: FoldLeadingHeader] = [:]
+        var foldViewports: [String: (El<State>, LayoutEngine.ResultNode)] = [:]
     }
 
     @inline(never)
     private func growthFoldLimit(path: String, enclosingScrollPath: String?, worldTop: Float, inheritedScale: Float) -> Float {
+        // Never shorten just one member of a nested pair. The outer and
+        // inner growth tracks must move in lockstep even offscreen.
+        if let i = nodeByPath[path] {
+            var j = i + 1
+            while j < flatNodes.count, let p = flatNodes[j].parentIndex, p >= i {
+                if flatNodes[j].el.growthSpec != nil { return .infinity }
+                j += 1
+            }
+            if let parent = flatNodes[i].parentIndex {
+                var next = flatNodes[parent].parentIndex
+                while let p = next, !flatNodes[p].el.layout.scrollAxes.contains(.vertical) {
+                    if flatNodes[p].el.growthSpec != nil { return .infinity }
+                    next = flatNodes[p].parentIndex
+                }
+            }
+        }
         let vpBottom: Float
         if let vpPath = enclosingScrollPath,
            let vpRect = presentedRectByPath[vpPath] ?? nodeByPath[vpPath].map({ flatNodes[$0].targetRect }) {
@@ -1215,6 +1659,7 @@ extension Runtime {
         el: El<State>,
         res: LayoutEngine.ResultNode,
         path: String,
+        retainedKey: String?,
         inGrowthSpec: GrowthSpec?,
         parentStackPath: String?,
         enclosingScrollPath: String?,
@@ -1228,10 +1673,11 @@ extension Runtime {
     ) -> (ownStackPath: String?, nextGrowth: GrowthSpec?, nextScrollPath: String?, childParentWorldY: Float, myScale: Float) {
         let myScale = inheritedScale * el.scale.y
         let myWorldY = parentWorldY + res.layout.localRect.y * inheritedScale
-        if scrollRequestsState.hasKeeps {
+        if scrollRequestsState.hasKeeps || !foldHeaders.isEmpty {
             slice2State.unclampedBottomByPath[path] = myWorldY + res.layout.localRect.height * myScale
         }
 
+        if el.layout.scrollAxes.contains(.vertical) { accum.foldViewports[path] = (el, res) }
         var ownStackPath = parentStackPath
         if let spec = virtualGrowthSpec(el, path: path) {
             if el.virtualEstimate == nil && el.virtualRowsSource == nil {
@@ -1245,7 +1691,23 @@ extension Runtime {
             let existed = growthStacks[path] != nil
             if existed { accum.existedStackPaths.insert(path) }
             var stack = growthStacks[path] ?? RuntimeGrowthStackState(width: stackWidth, widthHold: .off)
-            if !existed || settleAll {
+            var mode = GrowthStackMode()
+            mode.resized = existed && stack.window != viewport
+            mode.instant = el.hasInstantChanges
+            stack.window = viewport
+            if let list = virtualLists[path], activeVirtualPaths.contains(path),
+               enclosingScrollPath != nil || !el.layout.scrollAxes.isEmpty {
+                let scroll = list.scrollPath
+                mode.reader = !wasPinnedToBottom.contains(scroll)
+                    && !scrollRequestsState.keeps.contains { $0.viewport == scroll }
+                mode.revealing = scrollRequestsState.reveals.contains { $0.viewport == scroll }
+                mode.revealedNow = !pendingScrollReveals.isEmpty
+                    && pendingVirtualReveal(places: list.rowPlaces, list: path, viewport: list.scrollPath, axis: list.axis) != nil
+            }
+            accum.stackModes[path] = mode
+            let revealingMoving = mode.revealing && (!stack.pendingHeights.isEmpty
+                || stack.order.contains { growthRows[$0]?.track.moving == true })
+            if !existed || settleAll || (mode.reading && !revealingMoving) {
                 stack.widthHold = .off
                 stack.pendingHeights.removeAll(keepingCapacity: true)
             } else if abs(stackWidth - stack.width) > 0.25 {
@@ -1265,11 +1727,15 @@ extension Runtime {
 
         let isVirtualSpacer = (el.keyId == "__v_top_spacer" || el.keyId == "__v_bot_spacer") || el.isKitVirtualSpacer
         if !isVirtualSpacer && (inGrowthSpec != nil || el.foldGlideSpec != nil) {
-            let gKey = el.foldGlideSpec != nil ? "fold:\(path)" : "growth:\(path)"
+            let gKey = retainedKey ?? (el.foldGlideSpec != nil ? "fold:\(path)" : "growth:\(path)")
             accum.seenGrowthKeys.insert(gKey)
             if let sp = parentStackPath {
                 accum.stackNewIds[sp, default: []].append(gKey)
-                growthStacks[sp]?.closing.removeValue(forKey: gKey)
+                // Avoid a modifying subscript on the whole stack for ordinary
+                // mounted rows. Only a returning row has a closing entry.
+                if growthStacks[sp]?.closing[gKey] != nil {
+                    growthStacks[sp]?.closing.removeValue(forKey: gKey)
+                }
             }
             slice2State.growthRowPathByKey[gKey] = path
             if let enclosingScrollPath {
@@ -1287,7 +1753,10 @@ extension Runtime {
             let glideArg: (FoldGlide, Float)? = el.foldGlideSpec.map { ($0, limit) }
             let streaming = el.isStreaming
             let whole = el.isArrivesWhole && !streaming
-            let firstChildTop = res.children.first?.layout.localRect.y
+            let firstChildTop = el.children.first.flatMap { child -> Float? in
+                guard !child.hasLiveRectBinding, child._cold?.rideBottomMinTop == nil else { return nil }
+                return res.children.first?.layout.localRect.y
+            }
             let hiddenHeader = (el.foldGlideSpec != nil)
                 ? findHeldFoldHeaderBottom(rowEl: el, rowRes: res, rowPath: path, parentWorldY: myWorldY, inheritedScale: myScale)
                     .flatMap { info -> (above: Float, header: String)? in
@@ -1296,7 +1765,12 @@ extension Runtime {
                     }
                 : nil
 
-            if streaming && edge.lineLag && growthRows[gKey] != nil && !settleAll {
+            let mode = parentStackPath.flatMap { accum.stackModes[$0] } ?? GrowthStackMode()
+            let revealingMoving = mode.revealing && (growthRows[gKey]?.track.moving == true
+                || parentStackPath.flatMap { growthStacks[$0]?.pendingHeights[gKey] } != nil)
+            let entering = mode.revealedNow && mode.reader && growthRows[gKey] == nil
+            let reading = entering || (mode.reading && !revealingMoving)
+            if streaming && edge.lineLag && growthRows[gKey] != nil && !settleAll && !reading {
                 if let (tEl, tRes) = findRowEndingWrappedText(in: el, res: res) {
                     let resolved = ElDisplayResolver.resolveText(
                         el: tEl,
@@ -1326,8 +1800,11 @@ extension Runtime {
             }
 
             let liveWindow = parentStackPath.flatMap { slice2State.liveTailWindows[$0] }
-            let live = el.storageKeyId.map { liveWindow?.visibleKeys.contains($0) == true && liveWindow?.quietMounts.contains($0) == false } ?? false
-            let instantGrowth = settleAll || el.hasInstantChanges || (snaps && !streaming && !live)
+            let live = !reading && !mode.resized && (el.storageKeyId.map {
+                liveWindow?.visibleKeys.contains($0) == true && liveWindow?.quietMounts.contains($0) == false
+            } ?? false)
+            let instantGrowth = settleAll || reading || el.hasInstantChanges
+                || (!streaming && (((snaps || mode.instant) && !live) || mode.resized))
             if var existing = growthRows[gKey] {
                 let prevTarget = existing.track.target
                 let prevH = existing.track.h
@@ -1337,12 +1814,13 @@ extension Runtime {
                 existing.foldLimit = limit
                 existing.naturalHeight = unlaggedH
                 existing.track.setKind(streaming: streaming, whole: whole, glide: glideArg)
-                if (instantGrowth && abs(naturalH - prevTarget) > 1e-4) || settleAll {
+                if (instantGrowth && abs(naturalH - prevTarget) > 1e-4) || settleAll || reading {
                     existing.track = existing.track.restarted(at: naturalH)
+                    existing.track.restedAt = !existing.track.moving && existing.track.isPaced ? now : nil
                     existing.withheld = 0
                     existing.lastWidth = res.layout.localRect.width
                     existing.contentSlide = nil
-                    if let sp = parentStackPath {
+                    if let sp = parentStackPath, growthStacks[sp]?.pendingHeights[gKey] != nil {
                         growthStacks[sp]?.pendingHeights.removeValue(forKey: gKey)
                     }
                 } else {
@@ -1360,7 +1838,7 @@ extension Runtime {
                             growthStacks[sp]?.pendingHeights[gKey] = effectiveH
                         }
                     } else {
-                        if let sp = parentStackPath {
+                        if let sp = parentStackPath, growthStacks[sp]?.pendingHeights[gKey] != nil {
                             growthStacks[sp]?.pendingHeights.removeValue(forKey: gKey)
                         }
                         if abs(existing.track.target - effectiveH) > 1e-4 {
@@ -1372,14 +1850,28 @@ extension Runtime {
                                 if let vp = enclosingScrollPath {
                                     accum.reopenedFolds.append((scrollPath: vp, growthKey: gKey, rowPath: path, giving: wasGiving, lifted: lifted))
                                     if let sp = parentStackPath { accum.foldStackPaths[path] = sp }
+                                    accum.leadingHeaders[path] = foldLeadingTopHeader(in: el, layout: res, path: path)
                                 }
                             }
                             existing.track.linearEdge = live && !streaming
+                            if !existing.track.moving, existing.track.isPaced, let previous = existing.track.restedAt {
+                                let nodeScale = growthClockScale(at: path)
+                                let scale = Double(max(0, cxSettings.viewTimeScale)) * nodeScale
+                                let stepEnd = pendingGrowthStepNow ?? now
+                                let elapsed = max(0, stepEnd - previous)
+                                let lead = min(max(0, stepEnd - (lastGrowthStepTime ?? stepEnd)), 1.0 / 30) * scale
+                                existing.track.advanceRest(Float(max(0, elapsed * scale - lead)))
+                            }
                             existing.track.retarget(effectiveH)
                             if let hidden = hiddenHeader, shutting && existing.track.isShuttingFold, let vp = enclosingScrollPath {
                                 let below = max(0, prevH - existing.track.h)
                                 let cutAmt = existing.track.hideAbove(hidden.above)
                                 if cutAmt > 0 {
+                                    // The walk is pre-order. Ancestor tracks have already
+                                    // retargeted, so they can take the same cut immediately.
+                                    for outer in accum.shuttingFolds where outer.viewport == vp && path.hasPrefix(outer.prefix) {
+                                        growthRows[outer.key]?.track.cutNestedAbove(cutAmt)
+                                    }
                                     accum.hiddenCutsByScroll[vp, default: 0] += cutAmt
                                 }
                                 accum.heldByScroll[vp, default: []].append((growthKey: gKey, below: below))
@@ -1408,20 +1900,36 @@ extension Runtime {
                 }
                 existing.lastFirstChildTop = firstChildTop
                 growthRows[gKey] = existing
+                if existing.track.isShuttingFold, let vp = enclosingScrollPath, scrollRequestsState.hasKeeps {
+                    accum.shuttingFolds.append((gKey, vp, path + "/"))
+                }
                 if existing.track.moving {
                     accum.result.activeCount += 1
                 }
-                let hasStreamingLagClamp = streaming && (existing.track.h < unlaggedH - 0.1 || existing.withheld > 0.01)
+                let clampStreamingHeight = existing.needsStreamingHeightClamp
                 let holdsFoldLift = existing.track.isShut && !existing.track.moving && existing.track.currentLift() > 0 && foldRowHoldsExiting(rowPath: path)
                 if (existing.track.moving && (abs(existing.track.h - existing.track.target) > 1e-4 || existing.track.isShuttingFold))
-                    || hasStreamingLagClamp || holdsFoldLift {
+                    || clampStreamingHeight || holdsFoldLift
+                    || parentStackPath.flatMap({ growthStacks[$0]?.pendingHeights[gKey] }) != nil {
                     accum.result.needsClampedRelayout = true
                 }
             } else {
                 let revealedInCommit = enclosingScrollPath != nil && pendingScrollReveals.contains {
                     Self.inScrollRevealScope($0.scope, path: path)
                 }
-                let stackExisted = (inGrowthSpec != nil) ? !(kitHooks.growthStacks[parentStackPath ?? ""]?.isNewStack ?? true) : (viewCommitCount > 1)
+                // Virtual stacks live in the runtime, separate from Kit stacks.
+                // A key present in the previous list is a quiet remount, while
+                // a fresh key can grow from zero on an animated commit.
+                let stackExisted: Bool
+                if let parentStackPath, let previous = accum.previousLists[parentStackPath],
+                   let key = el.storageKeyId {
+                    stackExisted = accum.existedStackPaths.contains(parentStackPath)
+                        && previous.rowPlaces.index(of: key) == nil
+                } else {
+                    stackExisted = inGrowthSpec != nil
+                        ? !(kitHooks.growthStacks[parentStackPath ?? ""]?.isNewStack ?? true)
+                        : viewCommitCount > 1
+                }
                 let startsFromZero = !instantGrowth
                     && !revealedInCommit
                     && (stackExisted || live || (viewCommitCount > 1 && streaming))
@@ -1432,7 +1940,8 @@ extension Runtime {
                 if startsFromZero {
                     track = GrowTrack.settled(0)
                     track.setKind(streaming: streaming, whole: whole, glide: glideArg)
-                    track.linearEdge = live
+                    // A mounted explicit entrance fades smoothly, even on an unprompted frame.
+                    track.linearEdge = live && !streaming && el.transition == nil
                     track.retarget(naturalH)
                     if kitHooks.frameGrowthStepDt > 0 && el.foldGlideSpec == nil {
                         for step in GrowthSteps(duration: Float(kitHooks.frameGrowthStepDt)) {
@@ -1445,6 +1954,7 @@ extension Runtime {
                     track = GrowTrack.settled(naturalH)
                     track.setKind(streaming: streaming, whole: whole, glide: glideArg)
                 }
+                track.restedAt = !track.moving && track.isPaced ? (pendingGrowthStepNow ?? now) : nil
                 growthRows[gKey] = RuntimeGrowthEntry(
                     track: track,
                     edge: edge,
@@ -1460,14 +1970,25 @@ extension Runtime {
 
         let nextGrowth = virtualGrowthSpec(el, path: path)
         let nextScrollPath = el.layout.scrollAxes.isEmpty ? enclosingScrollPath : path
-        let childScrollY = !el.layout.scrollAxes.isEmpty ? (scrollOffsets[path]?.y ?? 0) : 0
+        let childScrollY = !el.layout.scrollAxes.isEmpty
+            ? projectedScrollY(path: path, offset: scrollOffsets[path] ?? .zero) : 0
         return (ownStackPath, nextGrowth, nextScrollPath, myWorldY - childScrollY * myScale, myScale)
+    }
+
+    private static func sameChildPath(_ path: String, parent: String, segment: String) -> Bool {
+        let prefix = parent.utf8
+        let bytes = path.utf8
+        guard bytes.count == prefix.count + 1 + segment.utf8.count,
+              bytes.starts(with: prefix) else { return false }
+        let suffix = bytes.dropFirst(prefix.count)
+        return suffix.first == 47 && suffix.dropFirst().elementsEqual(segment.utf8)
     }
 
     internal func updateGrowthRowsPostLayout(
         rootResult: LayoutEngine.ResultNode,
         rootEl: El<State>,
         hasGrowth: Bool,
+        previousLists: [String: RuntimeVirtualListState],
         cut: Bool,
         snaps: Bool,
         lands: Bool,
@@ -1475,7 +1996,7 @@ extension Runtime {
         reducedMotionOverride: Bool? = nil,
         at now: Double
     ) -> GrowthCaptureResult {
-        var accum = GrowthWalkAccum()
+        var accum = GrowthWalkAccum(previousLists: previousLists)
         let settleAll = cut || lands || (reducedMotionOverride ?? reducedMotion)
         slice2State.unclampedBottomByPath.removeAll(keepingCapacity: true)
 
@@ -1490,6 +2011,7 @@ extension Runtime {
             el: El<State>,
             res: LayoutEngine.ResultNode,
             path: String,
+            retainedKey: String?,
             inGrowthSpec: GrowthSpec?,
             parentStackPath: String?,
             enclosingScrollPath: String?,
@@ -1500,6 +2022,7 @@ extension Runtime {
             el: rootEl,
             res: rootResult,
             path: rootPath,
+            retainedKey: nil,
             inGrowthSpec: nil,
             parentStackPath: nil,
             enclosingScrollPath: nil,
@@ -1513,6 +2036,7 @@ extension Runtime {
                 el: item.el,
                 res: item.res,
                 path: item.path,
+                retainedKey: item.retainedKey,
                 inGrowthSpec: item.inGrowthSpec,
                 parentStackPath: item.parentStackPath,
                 enclosingScrollPath: item.enclosingScrollPath,
@@ -1531,16 +2055,33 @@ extension Runtime {
                children.traits.isDisjoint(with: [.growth, .virtual]) { continue }
             if !item.el.children.isEmpty && item.el.children.count == item.res.children.count {
                 var childSeen: [String: Int] = [:]
-                var childItems: [WalkItem] = []
-                childItems.reserveCapacity(item.el.children.count)
+                let start = dfsStack.count
+                let prior = nextGrowth == nil ? nil : growthStacks[item.path]?.order
+                var slot = 0
                 for i in 0..<item.el.children.count {
                     let cEl = item.el.children[i]
                     let cRes = item.res.children[i]
                     let (seg, _) = layoutPathSegment(keyId: cEl.storageKeyId, siblingIndex: i, siblingKeysSeen: &childSeen)
-                    childItems.append((
+                    // Ordered growth keys are only a hint. Validate the exact
+                    // authored path and kind before reusing both strings.
+                    var path = cEl.portalMeta?.path(cEl.storageKeyId)
+                    var retainedKey: String?
+                    if let prior, slot < prior.count, path == nil, cEl.foldGlideSpec == nil,
+                       cEl.keyId != "__v_top_spacer", cEl.keyId != "__v_bot_spacer", !cEl.isKitVirtualSpacer {
+                        let key = prior[slot]
+                        slot += 1
+                        if key.hasPrefix("growth:"), let previous = slice2State.growthRowPathByKey[key],
+                           key.utf8.dropFirst(7).elementsEqual(previous.utf8),
+                           Self.sameChildPath(previous, parent: item.path, segment: seg) {
+                            path = previous
+                            retainedKey = key
+                        }
+                    }
+                    dfsStack.append((
                         el: cEl,
                         res: cRes,
-                        path: "\(item.path)/\(seg)",
+                        path: path ?? "\(item.path)/\(seg)",
+                        retainedKey: retainedKey,
                         inGrowthSpec: nextGrowth,
                         parentStackPath: ownStackPath,
                         enclosingScrollPath: nextScrollPath,
@@ -1548,7 +2089,9 @@ extension Runtime {
                         inheritedScale: myScale
                     ))
                 }
-                dfsStack.append(contentsOf: childItems.reversed())
+                // Resolve duplicate sibling keys in source order, then walk
+                // that range in document order as the stack is popped.
+                dfsStack[start...].reverse()
             }
         }
         if !kitHooks.growthStacks.isEmpty {
@@ -1569,6 +2112,9 @@ extension Runtime {
             var order: [String] = []
             order.reserveCapacity(newIds.count + 4)
             var remaining = newSet
+            stack.closing = stack.closing.filter { !newSet.contains($0.key) }
+            let tail = slice2State.liveTailWindows[sp]
+            let cutRows = snaps || accum.stackModes[sp]?.instant == true
             var shut: [String] = []
             var ni = 0
             for old in stack.order {
@@ -1579,8 +2125,9 @@ extension Runtime {
                         }
                         ni += 1
                     }
-                    if remaining.remove(old) != nil {
-                        order.append(old)
+                    if let current = remaining.remove(old) {
+                        // String equality can match a differently encoded Unicode key.
+                        order.append(current)
                     }
                     ni += 1
                 } else {
@@ -1596,9 +2143,9 @@ extension Runtime {
                     if let entry = growthRows[old],
                        entry.track.h > 0.01,
                        existed,
-                       !settleAll,
-                       holdsPlace {
-                        let hold: Double = (entry.track.glide != nil) ? 0.0 : 0.15
+                       !settleAll, !cutRows || tail != nil || stack.closing[old] != nil,
+                       holdsPlace || stack.closing[old] != nil {
+                        let hold: Double = entry.track.glide != nil || (cutRows && tail?.ink != true) ? 0 : 0.15
                         if entry.track.glide != nil && stack.closing[old] == nil {
                             shut.append(old)
                         }
@@ -1619,6 +2166,13 @@ extension Runtime {
                 ni += 1
             }
             stack.order = order
+            if let handoff = stack.tailHandoff, !handoff.rows.isEmpty,
+               nodeByPath[handoff.incomingPath] == nil {
+                // Read the starting heights only for a new arrival. Retargeting
+                // or lifting a fold may have changed them since staging.
+                stack.tailHandoff?.syncRowHeights(growthRows)
+            }
+            if !stack.closing.isEmpty { result.activeCount += 1 }
             if !settleAll && existed {
                 linkGrowthRuns(stack: &stack, order: order, opened: accum.stackOpened[sp] ?? [], shut: shut)
                 if !stack.runs.isEmpty || !shut.isEmpty {
@@ -1627,6 +2181,9 @@ extension Runtime {
             } else {
                 stack.runs.removeAll(keepingCapacity: true)
             }
+            // A zero-delta commit still establishes the handoff. It may
+            // mount a successor while the outgoing stream is mid-climb.
+            markWaitingSuccessors(stack)
             growthStacks[sp] = stack
         }
 
@@ -1663,6 +2220,7 @@ extension Runtime {
                 }
             }
         }
+        var available: [String: Float] = [:]
         for reopened in reopenedFolds {
             let vp = reopened.scrollPath
             let pinned = wasPinnedToBottom.contains(vp)
@@ -1679,20 +2237,36 @@ extension Runtime {
             result.foldOpens.append(PendingFoldOpen(
                 viewport: vp, foldPrefix: reopened.rowPath, giving: reopened.giving, pinned: pinned
             ))
-            let shown: Float = {
+            let rawTop: Float? = {
                 guard let rowRect = presentedRectByPath[reopened.rowPath] ?? nodeByPath[reopened.rowPath].map({ flatNodes[$0].targetRect }),
-                      let vpRect = presentedRectByPath[vp] ?? nodeByPath[vp].map({ flatNodes[$0].targetRect }) else { return 0 }
+                      let vpRect = presentedRectByPath[vp] ?? nodeByPath[vp].map({ flatNodes[$0].targetRect }) else { return nil }
                 let scale = presentedScales[vp]?.y ?? nodeByPath[vp].map { flatNodes[$0].inheritedScale } ?? 1
-                guard scale > 1e-4 else { return 0 }
-                return max(0, (rowRect.top - vpRect.top) / scale)
+                guard scale > 1e-4 else { return nil }
+                return (rowRect.top - vpRect.top) / scale
             }()
             if var entry = growthRows[reopened.growthKey] {
+                let header = accum.leadingHeaders[reopened.rowPath]
+                var shown = max(0, rawTop ?? 0)
+                if let rawTop, let header { shown = max(shown, rawTop + max(0, header.top) - header.inset) }
                 let below = max(0, entry.track.target - entry.track.h - entry.track.currentLift())
-                // Only an opening from rest is capped: one reopened mid-shut has contents still
-                // riding its edge in view, and landing the rest at once would jump them.
+                let lifted = entry.track.currentLift() > 1.0 / 64.0
+                let owner = accum.foldStackPaths[reopened.rowPath]
+                // Nested stacks own their own presentation and clip. If both
+                // applied the cap, the same remainder would be lifted twice.
+                let nested = seenStackPaths.contains { stack in
+                    stack.hasPrefix(reopened.rowPath + "/")
+                        || (stack.hasPrefix(vp + "/") && owner?.hasPrefix(stack + "/") == true)
+                }
                 let vpH = nodeByPath[vp].map { flatNodes[$0].targetRect.height } ?? viewport.y
-                let sweep: Float = entry.track.currentLift() > 0 ? .infinity : max(shown, growthMaxEndSweep(viewportH: vpH))
-                entry.track.rideUpWithin(shown + below, sweep: sweep)
+                let sweep: Float = lifted || nested ? .infinity : max(shown, growthMaxEndSweep(viewportH: vpH))
+                let spare = available[vp] ?? accum.foldViewports[vp].map {
+                    foldViewportSpare($0.0, layout: $0.1, path: vp)
+                } ?? 0
+                available[vp] = lifted ? spare : max(0, spare - max(0, entry.track.target - entry.track.h))
+                entry.track.rideUpWithin(shown + below, sweep: sweep, spare: spare)
+                if entry.track.hasLift, let header, foldHeaders[reopened.growthKey] == nil {
+                    result.foldHeaderUpdates.append((foldKey: reopened.growthKey, headerPath: header.path))
+                }
                 growthRows[reopened.growthKey] = entry
                 if entry.track.moving {
                     result.needsClampedRelayout = true
@@ -1775,33 +2349,138 @@ extension Runtime {
         }
     }
 
-    private static func stepGrowthRuns(
+    private func markWaitingSuccessors(_ stack: RuntimeGrowthStackState) {
+        var waiting = false
+        for key in stack.order.reversed() {
+            guard let track = growthRows[key]?.track else { continue }
+            if track.isPaced && track.superseded != (!track.streaming && waiting) {
+                growthRows[key]?.track.setSuperseded(waiting)
+            }
+            if stack.closing[key] == nil && track.h <= 1e-4 && track.target > 0 { waiting = true }
+        }
+    }
+
+    internal static func stepGrowthRuns(
         stack: inout RuntimeGrowthStackState,
         grows: inout [String: RuntimeGrowthEntry],
-        by dt: Float,
+        by steps: GrowthSteps,
         spring: Spring,
         edge: StreamEdge
-    ) -> Set<String> {
+    ) -> (members: Set<String>, held: Set<String>) {
         var movedKeys: Set<String> = []
+        var heldKeys: Set<String> = []
         var kept: [RuntimeGrowthRun] = []
         kept.reserveCapacity(stack.runs.count)
         for var run in stack.runs {
-            _ = run.step(by: dt, spring: spring, edge: edge, grows: &grows)
-            for k in run.rows {
-                movedKeys.insert(k)
+            movedKeys.formUnion(run.rows)
+            // A linked group waits as one block, retaining the feather at
+            // each seam when its rows begin to enter the viewport.
+            if case .formed(let rows, _, _, let track) = run, track.h <= 1e-4, track.target > 0,
+               let first = rows.first, let position = stack.order.firstIndex(of: first),
+               stack.order[..<position].contains(where: { key in
+                   guard stack.closing[key] == nil, let g = grows[key]?.track else { return false }
+                   return !g.streaming && g.isPaced && g.h + 1 < g.target
+               }) {
+                heldKeys.formUnion(rows)
+                kept.append(run)
+                continue
+            }
+            for dt in steps {
+                _ = run.step(by: dt, spring: spring, edge: edge, grows: &grows)
             }
             if run.moving {
                 kept.append(run)
             }
         }
         stack.runs = kept
-        return movedKeys
+        return (movedKeys, heldKeys)
+    }
+
+    private func growthClockScale(at path: String) -> Double {
+        guard let i = nodeByPath[path], flatNodes.indices.contains(i) else { return 1 }
+        return Double(max(0, scene.store.nodeTimeScale(flatNodes[i].nodeId)))
+    }
+
+    internal func prepareGrowthFeathers() {
+        guard !growthRows.isEmpty else { return }
+        var pending = Set<String>()
+        for stack in growthStacks.values where !stack.pendingHeights.isEmpty {
+            pending.formUnion(stack.pendingHeights.keys)
+        }
+        for key in growthRows.keys {
+            guard var entry = growthRows[key] else { continue }
+            let rewrapping = pending.contains(key) && entry.naturalHeight > entry.track.h + 0.01
+            entry.prepareFeather(
+                rewrapping: rewrapping,
+                revealRemaining: nodeByPath[Self.growthRowPath(forKey: key)].map { subtreeRevealRemaining(at: $0) } ?? 0
+            )
+            growthRows[key] = entry
+        }
+    }
+
+    /// Apply a ride once, relative to the nearest growth row in the same
+    /// scroll viewport. A stack itself has no row height to lend to its tail.
+    internal func bottomRideShift(
+        minTop: Float, top: Float, parent: Int?, in nodes: borrowing [FlatNode]
+    ) -> Float {
+        var candidate = parent
+        while let index = candidate {
+            let ancestor = nodes[index]
+            guard ancestor.el.layout.scrollAxes.isEmpty else { break }
+            if ancestor.el.growthSpec == nil {
+                let key = (ancestor.el.foldGlideSpec == nil ? "growth:" : "fold:") + ancestor.path
+                if let entry = growthRows[key] {
+                    let row = ancestor.committedLayoutTarget
+                    let shift = max(entry.track.h - row.height, min(0, minTop - (top - row.top)))
+                    return abs(shift) > 1e-4 ? shift : 0
+                }
+            }
+            candidate = ancestor.parentIndex
+        }
+        return 0
+    }
+
+    /// Keep the lifted body behind the header. Both edges stay in continuous
+    /// device pixels so the clip follows its fractional motion exactly.
+    internal func liftedFoldClipTopPx(_ path: String, top: Float, bottom: Float, scale: Float) -> Float? {
+        guard !foldHeaders.isEmpty else { return nil }
+        let key = "fold:" + path
+        guard let header = foldHeaders[key], header.hasPrefix(path + "/"),
+              let entry = growthRows[key], entry.edge.clip, entry.track.currentLift() > 0,
+              let h = nodeByPath[header], let row = nodeByPath[path] else { return nil }
+        let rowRect = flatNodes[row].committedLayoutTarget
+        let headerRect = flatNodes[h].committedLayoutTarget
+        let natural = top + max(0, headerRect.top - rowRect.top) * scale
+        guard abs(scale - pixelScale) <= 1e-4,
+              let viewport = flatNodes[row].enclosingVScrollIndex else { return natural }
+        let held = scrollRequestsState.keeps.first { $0.hold?.path == header }?.hold
+        let sticky = flatNodes[h].el.stickyConfig
+        guard case let .top(inset) = held.map({ StickyEdge.top($0.inset) }) ?? sticky?.vertical else {
+            return natural
+        }
+        let frame = stickyFrame(.top(inset), in: viewport, node: flatNodes[h], nodes: flatNodes,
+            parentStickyShift: .zero, rectOf: { presentedRectByPath[$0.path] ?? $0.targetRect }, held: held)
+        guard frame.bandTop.isFinite else { return natural }
+        let headerHeight = max(0, headerRect.height)
+        let effectiveInset = held == nil && sticky?.tail == true ? inset - headerHeight : inset
+        let stuckTop = (frame.bandTop + effectiveInset) * scale
+        let below = max(0, rowRect.bottom - headerRect.bottom)
+        let stop = bottom - (headerHeight + below) * scale
+        return max(natural, min(stuckTop, stop))
+    }
+
+    internal func growthFeather(_ index: Int) -> Float {
+        guard flatNodes.indices.contains(index) else { return 0 }
+        let node = flatNodes[index]
+        let key = (node.el.foldGlideSpec == nil ? "growth:" : "fold:") + node.path
+        return min(65504, max(0, (growthRows[key]?.featherDepth ?? 0) * pixelScale))
     }
 
     internal func applyGrowthConstraints(in rootEl: El<State>) -> El<State> {
-        func walk(_ el: El<State>, parentPath: String, siblingIndex: Int, siblingKeysSeen: inout [String: Int], inGrowthSpec: GrowthSpec?) -> El<State> {
+        func walk(_ el: El<State>, parentPath: String, siblingIndex: Int, siblingKeysSeen: inout [String: Int], inGrowthSpec: GrowthSpec?, wholeRows: Bool = false) -> El<State> {
             let (seg, _) = layoutPathSegment(keyId: el.storageKeyId, siblingIndex: siblingIndex, siblingKeysSeen: &siblingKeysSeen)
-            let path = parentPath.isEmpty ? (el.storageKeyId.map { "/@\($0)" } ?? "/0") : "\(parentPath)/\(seg)"
+            let path = el.portalMeta?.path(el.storageKeyId)
+                ?? (parentPath.isEmpty ? (el.storageKeyId.map { "/@\($0)" } ?? "/0") : "\(parentPath)/\(seg)")
             var out = el
 
             let isVirtualSpacer = (el.keyId == "__v_top_spacer" || el.keyId == "__v_bot_spacer") || el.isKitVirtualSpacer
@@ -1810,12 +2489,16 @@ extension Runtime {
                 if let entry = growthRows[gKey] {
                     let t = entry.track
                     let diff = abs(t.h - t.target)
-                    let hasStreamingLagClamp = el.isStreaming && (t.h < entry.naturalHeight - 0.1 || entry.withheld > 0.01)
+                    let clampStreamingHeight = entry.needsStreamingHeightClamp
                     let landedFoldExiting = (el.foldGlideSpec != nil && t.isShut && !t.moving && foldRowHoldsExiting(rowPath: path))
                     let clampCollapse = (el.foldGlideSpec != nil && t.h > t.target + 0.1) || t.isShuttingFold || landedFoldExiting
                     let overflows = entry.edge.overflow && (t.streaming || t.isPaced)
-                    if t.moving || hasStreamingLagClamp || landedFoldExiting {
-                        if t.h < t.target - 1e-4 || hasStreamingLagClamp || clampCollapse || diff > 1e-4 {
+                    // A width rewrap can defer the retarget even though the old
+                    // height is settled. Hold the box as well as the track so
+                    // scroll bounds do not jump one commit before release.
+                    let holdingRewrap = growthStacks[parentPath]?.pendingHeights[gKey] != nil
+                    if t.moving || clampStreamingHeight || landedFoldExiting || entry.featherDepth > 0.01 || holdingRewrap {
+                        if t.h < t.target - 1e-4 || clampStreamingHeight || clampCollapse || diff > 1e-4 || holdingRewrap {
                             let height = max(0, t.h)
                             let border = el.layout.borderLayout
                                 ? TaffyBridge.snappedBorderSides(el.borderSides ?? .all(el.borderWidth), pixelScale: pixelScale)
@@ -1823,6 +2506,9 @@ extension Runtime {
                             let insetHeight = max(0, el.layout.padding.top) + max(0, el.layout.padding.bottom) + border.top + border.bottom
                             out.layout.usesNaturalGrowthContents = height < insetHeight
                             let boxHeight = el.layout.boxSizingBorderBox || height < insetHeight ? height : height - insetHeight
+                            // Natural layout has already rounded whole rows.
+                            // Do not quantize a spring sample a second time.
+                            out.layout.transientGrowthHeight = wholeRows && boxHeight.rounded() != boxHeight
                             out.layout.height = .points(boxHeight)
                             out.layout.minHeight = .points(boxHeight)
                             out.layout.maxHeight = .points(boxHeight)
@@ -1830,23 +2516,11 @@ extension Runtime {
                                 out.layout.clipOverflow = true
                             }
                         }
-                        if (t.moving || landedFoldExiting) && entry.edge.clip && !overflows {
-                            let withheldMask: Float = entry.withheld > 0.01 ? min(entry.withheld, entry.edge.floor) : 0
-                            let combinedMask = max(t.mask, withheldMask)
-                            let featherH: Float
-                            if combinedMask > 0.5 {
-                                featherH = combinedMask
-                            } else if let fg = el.foldGlideSpec?.feather, diff > 0.25 {
-                                featherH = fg
-                            } else {
-                                featherH = 0
-                            }
-                            if featherH > 0.5 {
-                                let width = min(featherH, max(1, t.h))
-                                out.clipFade = SIMD4(0, 0, 0, t.linearEdge ? -width : width)
-                            }
+                        if let depth = entry.signedFeather {
+                            out.clipFade = SIMD4(0, 0, 0, depth)
                         }
-                        if el.joinedRowFaceKey != nil && (el.layout.clipOverflow != out.layout.clipOverflow || el.clipFade != out.clipFade) {
+                        if (el.joinedRowFaceKey != nil || clampStreamingHeight)
+                            && (el.layout.clipOverflow != out.layout.clipOverflow || el.clipFade != out.clipFade) {
                             out.growthReveal = GrowthReveal(authoredClip: el.layout.clipOverflow, authoredFade: el.clipFade)
                         }
                     }
@@ -1857,7 +2531,7 @@ extension Runtime {
             if !el.children.isEmpty {
                 var childSeen: [String: Int] = [:]
                 out.children = el.children.enumerated().map { idx, ch in
-                    walk(ch, parentPath: path, siblingIndex: idx, siblingKeysSeen: &childSeen, inGrowthSpec: nextGrowth)
+                    walk(ch, parentPath: path, siblingIndex: idx, siblingKeysSeen: &childSeen, inGrowthSpec: nextGrowth, wholeRows: out.layout.isWholeRowsColumn)
                 }
             }
             return out
@@ -1871,7 +2545,9 @@ extension Runtime {
         let prevNow = lastGrowthStepTime
         let hasDeferredAtEnd = growthStacks.values.contains { !$0.pendingHeights.isEmpty || !$0.closing.isEmpty || !$0.runs.isEmpty }
         let hasClosing = kitHooks.growthStacks.values.contains { !$0.closing.isEmpty }
-        let dt = prevNow.map { max(0, min(1, now - $0)) } ?? (1.0 / 60.0)
+        let wallStep = prevNow.map { max(0, now - $0) } ?? (1.0 / 60.0)
+        let windowScale = Double(max(0, cxSettings.viewTimeScale))
+        let dt = min(1, wallStep * windowScale)
         lastGrowthStepTime = now
 
         func flushReleasedHolds(at checkTime: Double) {
@@ -1926,77 +2602,110 @@ extension Runtime {
         var anyChanged = false
         var anyMoving = false
         var restored: [(gKey: String, r: Float)] = []
-        var gave: [(gKey: String, d: Float)] = []
+        var gave: [(gKey: String, d: Float, finished: Bool)] = []
         var settledRows: [String] = []
         if !substeps.isEmpty {
             var working = growthRows
             var workingStacks = growthStacks
             let initialHeights: [String: Float] = working.mapValues { $0.track.h }
-            let initialMasks: [String: Float] = working.mapValues { $0.track.mask }
-            let initiallyMoving: [String: Bool] = working.mapValues { $0.track.moving }
-            var ranInBlockKeys: Set<String> = []
-            var subNow = now - dt
-            for step in substeps {
-                var substepRunKeys: Set<String> = []
-                for (sp, var stack) in workingStacks {
-                    if !stack.pendingHeights.isEmpty && !stack.widthHold.defers(at: subNow) {
-                        for (gKey, pendingH) in stack.pendingHeights {
-                            if var entry = working[gKey], abs(entry.track.target - pendingH) > 0.1 {
+            // Resolve stacks in document order. A row that starts at zero
+            // waits for a paced predecessor to reveal its last point. The
+            // predecessor knows to speed up only while a successor waits.
+            var covered = Set<String>()
+            for (sp, var stack) in workingStacks {
+                let runKeys = Self.stepGrowthRuns(stack: &stack, grows: &working,
+                                                 by: substeps, spring: stack.spring, edge: stack.edge)
+                let waiting = stack.order.lastIndex { k in
+                    guard stack.closing[k] == nil, let g = working[k]?.track else { return false }
+                    return g.h <= 1e-4 && (g.target > 0 || (stack.pendingHeights[k] ?? 0) > 0)
+                }
+                var pacedAbove = false
+                var heldAbove = false
+                for (index, key) in stack.order.enumerated() {
+                    guard var entry = working[key] else { continue }
+                    covered.insert(key)
+                    let closing = stack.closing[key] != nil
+                    if let closeAt = stack.closing[key], now >= closeAt, entry.track.target > 0 {
+                        if reducedMotion { entry.track = GrowTrack.settled(0) }
+                        else { entry.track.retarget(0) }
+                        flushedHold = true
+                    }
+                    // Maintain one top-to-bottom reveal front. If a newly
+                    // opening row waits on a stream, hold any downward change
+                    // below it too, even when an active width hold expires.
+                    let pending = stack.pendingHeights[key]
+                    let inRun = runKeys.members.contains(key)
+                    let heldRun = runKeys.held.contains(key)
+                    var heldZero = !closing && (heldRun || (!inRun && pacedAbove && entry.track.h <= 1e-4
+                        && (entry.track.target > 0 || (pending ?? 0) > 0)))
+                    let held = !closing && (heldRun || (!inRun
+                        && (heldZero || (heldAbove && entry.track.target < entry.track.h - 1e-4))))
+                    let superseded = !entry.track.streaming && index < (waiting ?? 0)
+                    entry.track.setSuperseded(superseded)
+                    if !inRun && !held && !entry.track.moving && entry.track.isPaced,
+                       let previous = entry.track.restedAt {
+                        let nodeScale = growthClockScale(at: Self.growthRowPath(forKey: key))
+                        let unstepped = max(0, max(0, now - previous) * windowScale - dt)
+                        entry.track.advanceRest(Float(unstepped * nodeScale))
+                    }
+                    if !inRun && (!held || pending != nil) {
+                        var subNow = now - dt / windowScale
+                        for step in substeps {
+                            if !stack.pendingHeights.isEmpty && !stack.widthHold.defers(at: subNow),
+                               let pendingH = stack.pendingHeights.removeValue(forKey: key) {
                                 entry.track.retarget(pendingH)
-                                working[gKey] = entry
                                 flushedHold = true
                             }
-                        }
-                        stack.pendingHeights.removeAll(keepingCapacity: true)
-                    }
-                    for (gKey, closeAt) in stack.closing where subNow >= closeAt {
-                        if var entry = working[gKey], entry.track.target > 0.0 {
-                            if reducedMotion {
-                                entry.track = GrowTrack.settled(0)
-                            } else {
-                                entry.track.retarget(0)
+                            let stepZero = !closing && pacedAbove && entry.track.h <= 1e-4 && entry.track.target > 0
+                            let stepHeld = !closing && (stepZero || (heldAbove && entry.track.target < entry.track.h - 1e-4))
+                            heldZero = heldZero || stepZero
+                            subNow += Double(step) / windowScale
+                            if stepHeld {
+                                if stack.pendingHeights[key] == nil { break }
+                                continue
                             }
-                            working[gKey] = entry
-                            flushedHold = true
+                            entry.track.step(by: step, spring: entry.spring, edge: entry.edge,
+                                             carryingTail: index + 2 == stack.order.count, superseded: superseded)
                         }
                     }
-                    if !stack.runs.isEmpty {
-                        let movedRunKeys = Self.stepGrowthRuns(
-                            stack: &stack,
-                            grows: &working,
-                            by: step,
-                            spring: stack.spring,
-                            edge: stack.edge
-                        )
-                        substepRunKeys.formUnion(movedRunKeys)
-                        ranInBlockKeys.formUnion(movedRunKeys)
+                    entry.track.restedAt = !entry.track.moving && entry.track.isPaced ? now : nil
+                    heldAbove = heldAbove || heldZero
+                    if !closing && !entry.track.streaming && entry.track.isPaced && entry.track.h + 1 < entry.track.target {
+                        pacedAbove = true
                     }
-                    workingStacks[sp] = stack
+                    if let before = initialHeights[key], before > 1e-4, entry.track.mask > 0 {
+                        let path = Self.growthRowPath(forKey: key)
+                        if let i = nodeByPath[path], kitHooks.unseenPresence.frameById[flatNodes[i].nodeId]?.visible == false {
+                            entry.track.mask = 0
+                        }
+                    }
+                    working[key] = entry
                 }
-                for (k, var entry) in working {
-                    if substepRunKeys.contains(k) { continue }
-                    let wasMoving = entry.track.moving
-                    if !wasMoving && entry.track.h == entry.track.target && entry.track.v == 0 {
-                        continue
+                // A row can disappear during a width hold.
+                if !stack.pendingHeights.isEmpty && !stack.widthHold.defers(at: now - dt) {
+                    stack.pendingHeights = stack.pendingHeights.filter { working[$0.key] != nil }
+                }
+                workingStacks[sp] = stack
+            }
+            for (key, var entry) in working {
+                // Standalone folds and Swift's legacy growth hooks have no
+                // stack. They advance on the same substep clock.
+                if !covered.contains(key) {
+                    for step in substeps {
+                        entry.track.step(by: step, spring: entry.spring, edge: entry.edge, carryingTail: false)
                     }
-                    let prevH = entry.track.h
-                    let prevM = entry.track.mask
-                    entry.track.step(by: step, spring: entry.spring, edge: entry.edge, carryingTail: false)
-                    if let vp = slice2State.growthScrollByKey[k] {
-                        let grown = max(0, entry.track.h - prevH)
-                        if grown > 0 {
-                            slice2State.growthGrownByScrollPath[vp, default: 0] += grown
-                        }
+                }
+                if !entry.track.moving { entry.contentSlide = nil }
+                if let prev = growthRows[key]?.track {
+                    if let vp = slice2State.growthScrollByKey[key], entry.track.h > prev.h {
+                        slice2State.growthGrownByScrollPath[vp, default: 0] += entry.track.h - prev.h
                     }
-                    if !entry.track.moving {
-                        entry.contentSlide = nil
-                    }
-                    working[k] = entry
-                    if abs(entry.track.h - prevH) > 1e-5 || abs(entry.track.mask - prevM) > 1e-5 || (wasMoving && !entry.track.moving) {
+                    if abs(entry.track.h - prev.h) > 1e-5 || abs(entry.track.mask - prev.mask) > 1e-5
+                        || (prev.moving && !entry.track.moving) {
                         anyChanged = true
                     }
                 }
-                subNow += Double(step)
+                working[key] = entry
             }
             if !slice2State.liveContentSlides.slides.isEmpty {
                 let rows = Set(slice2State.liveContentSlides.slides.map(\.row))
@@ -2013,15 +2722,6 @@ extension Runtime {
                     slice2State.liveContentSlides.step(row: row, growth: entry.track, spring: entry.spring, steps: substeps)
                 }
                 anyChanged = true
-            }
-            for k in ranInBlockKeys {
-                guard let entry = working[k] else { continue }
-                let h0 = initialHeights[k] ?? entry.track.h
-                let m0 = initialMasks[k] ?? entry.track.mask
-                let wasM = initiallyMoving[k] ?? false
-                if abs(entry.track.h - h0) > 0.05 || abs(entry.track.mask - m0) > 0.05 || (wasM && !entry.track.moving) {
-                    anyChanged = true
-                }
             }
             for (sp, var stack) in workingStacks where !stack.closing.isEmpty {
                 let prevOrderCount = stack.order.count
@@ -2046,8 +2746,8 @@ extension Runtime {
                 }
                 if let share = entry.track.give, let h0 = initialHeights[k] {
                     let d = (h0 - entry.track.h) * share
-                    if abs(d) > 1e-6 {
-                        gave.append((gKey: k, d: d))
+                    if abs(d) > 1e-6 || !entry.track.moving {
+                        gave.append((gKey: k, d: d, finished: !entry.track.moving))
                     }
                 }
                 if !entry.track.moving && entry.track.give != nil {
@@ -2083,11 +2783,9 @@ extension Runtime {
                 }
             }
         }
-        for (gKey, d) in gave {
+        for (gKey, d, finished) in gave {
             if let headerPath = headers[gKey] {
-                for idx in scrollRequestsState.keeps.indices where scrollRequestsState.keeps[idx].hold?.path == headerPath {
-                    scrollRequestsState.keeps[idx].was += d
-                }
+                lowerFoldHold(headerPath: headerPath, delta: d, finished: finished)
             }
         }
         flushReleasedHolds(at: now)
@@ -2198,7 +2896,7 @@ extension Runtime {
         var listWorldY: [String: Float] = [:]
         var listWorldX: [String: Float] = [:]
         var listWidths: [String: Float] = [:]
-        var scrollRects: [String: (y: Float, size: Vec2)] = [:]
+        var scrollRects: [String: (y: Float, size: Vec2, maximum: Float)] = [:]
         var scrollWorldX: [String: Float] = [:]
 
         let rootKey = expandedRoot.storageKeyId
@@ -2206,9 +2904,10 @@ extension Runtime {
         typealias WalkEntry = (el: El<State>, solved: LayoutEngine.ResultNode, path: String, worldY: Float, worldX: Float)
         var stack: [WalkEntry] = [(expandedRoot, solvedRoot, rootPath, solvedRoot.layout.localRect.y, solvedRoot.layout.localRect.x)]
         while let cur = stack.popLast() {
+            if cur.el.layout.displayNone { continue }
             let lr = cur.solved.layout.localRect
             if scrollPathSet.contains(cur.path) {
-                scrollRects[cur.path] = (cur.worldY, Vec2(lr.width, lr.height))
+                scrollRects[cur.path] = (cur.worldY, Vec2(lr.width, lr.height), max(0, cur.solved.layout.contentSize.y - lr.height))
                 scrollWorldX[cur.path] = cur.worldX
             }
             if let mounted = mountedByPath[cur.path], var list = virtualLists[cur.path] {
@@ -2228,16 +2927,23 @@ extension Runtime {
                 let childSolved = cur.solved.children[cIdx]
                 let (seg, _) = layoutPathSegment(keyId: childEl.storageKeyId, siblingIndex: cIdx, siblingKeysSeen: &childSeen)
                 let wy = cur.worldY + childSolved.layout.localRect.y
-                nextEntries.append((childEl, childSolved, "\(cur.path)/\(seg)", wy, cur.worldX + childSolved.layout.localRect.x))
+                let childPath = childEl.portalMeta?.path(childEl.storageKeyId) ?? "\(cur.path)/\(seg)"
+                nextEntries.append((childEl, childSolved, childPath, wy, cur.worldX + childSolved.layout.localRect.x))
             }
             stack.append(contentsOf: nextEntries.reversed())
         }
 
         var needsRetry = false
         for meta in expansion.listMeta {
-            guard var vState = virtualLists[meta.listPath],
+            guard listWorldY[meta.listPath] != nil, var vState = virtualLists[meta.listPath],
                   let sInfo = scrollRects[meta.scrollPath] else { continue }
             vState.measuredByKey.prepareOffsets(estimated: meta.estimate, gap: vState.gap)
+            var proportional = false
+            if !resizeProportions.isEmpty {
+                let result = confirmResizeOffset(&vState, path: meta.listPath, size: sInfo.size, localMaximum: sInfo.maximum)
+                proportional = result.applied
+                if result.retry { needsRetry = true }
+            }
             virtualLists[meta.listPath] = vState
             scrollViewportSizes[meta.scrollPath] = sInfo.size
             if virtualGridNeedsRetry(listPath: meta.listPath, laidOutWidth: listWidths[meta.listPath]) { needsRetry = true }
@@ -2250,21 +2956,28 @@ extension Runtime {
                 ? max(0, (listWorldX[meta.listPath] ?? scrollWorldX[meta.scrollPath] ?? 0) - (scrollWorldX[meta.scrollPath] ?? 0))
                 : max(0, (listWorldY[meta.listPath] ?? sInfo.y) - sInfo.y)
             // a1c125853 (`virtuals.rs`): a keep on the viewport leaves its offset to the keep.
-            let pinned = !vState.axis.horizontal && ((pinBottom && meta.stickBottom) || (!viewportKept(meta.scrollPath) && wasPinnedToBottom.contains(meta.scrollPath)))
-            let destination = pendingVirtualReveal(places: vState.rowPlaces, list: meta.listPath, axis: vState.axis)
+            // The probe deliberately mounted the destination before applying
+            // the bottom request. Checking the old reader would see a gap
+            // on every retry and eventually force a full document mount.
+            let sticky = !vState.axis.horizontal && !isTouchOwning(path: meta.scrollPath, horizontal: false)
+                && !scrollCommands.released.contains(meta.scrollPath) &&
+                ((pinBottom && meta.stickBottom) || (!viewportKept(meta.scrollPath) && wasPinnedToBottom.contains(meta.scrollPath)))
+            let pinned = sticky || probesVirtualTail(vState, viewport: meta.scrollPath, list: meta.listPath)
             var rawOff = vState.axisMain(scrollOffsets[meta.scrollPath]) ?? 0
-            if destination == nil, !pinned,
+            let destination = immediateVirtualDestination(vState, path: meta.listPath, prefix: prefix,
+                                                          viewport: vpH, offset: max(0, rawOff - topOffset))
+            if !proportional, !vState.noAnchor, destination == nil, !pinned,
                let anchorKey = vState.lastAnchorKey,
-               !scrollRequestsState.owns(meta.scrollPath),
+               !scrollRequestsState.ownsAnchor(meta.scrollPath),
                let anchorIdx = vState.rowPlaces.index(of: anchorKey) {
-                let prefixDelta = vState.padTop + prefix[anchorIdx] - vState.lastAnchorPrefixY
+                let start = Double(vState.padTop) + prefix.wide(anchorIdx)
+                let prefixDelta = start - vState.lastAnchorPrefixY
                 if abs(prefixDelta) > 0.25 {
-                    rawOff = max(0, min(max(0, topOffset + vState.extent(total: total) - vpH), rawOff + prefixDelta))
-                    let curVec = scrollOffsets[meta.scrollPath] ?? .zero
-                    let nextVec = vState.axisReplacing(curVec, rawOff)
-                    scrollOffsets[meta.scrollPath] = nextVec
-                    scrollStore.snap(NodeId.hash("scroll:\(meta.scrollPath)"), Props.SCROLL, to: nextVec)
-                    virtualLists[meta.listPath]?.lastAnchorPrefixY = vState.padTop + prefix[anchorIdx]
+                    let maximum = Double(topOffset + vState.padTop + vState.padBottom - vpH) + prefix.extents.totalExtent
+                    let position = shiftScrollAnchor(path: meta.scrollPath, horizontal: vState.axis.horizontal,
+                                                     delta: prefixDelta, limit: maximum)
+                    rawOff = Float(position[vState.axis.horizontal ? 0 : 1])
+                    virtualLists[meta.listPath]?.lastAnchorPrefixY = start
                 }
             }
             let maxOff = max(0, vState.extent(total: total) - vpH)
@@ -2282,16 +2995,39 @@ extension Runtime {
                 indexed: meta.indexed,
                 pinned: pinned
             )
+            if proportional, vState.needsWindow(offset: offset, viewport: vpH, prefix: prefix, count: count, pinned: pinned) {
+                needsRetry = true
+            }
             virtualLists[meta.listPath]?.wantsMoreFrames = postWanted
             virtualLists[meta.listPath]?.missingOverscanRows = postMissing
         }
         return needsRetry
     }
 
+    private func probesVirtualTail(_ state: borrowing RuntimeVirtualListState, viewport: String, list: String) -> Bool {
+        guard !state.axis.horizontal, !state.nested else { return false }
+        return pendingBottomProbe(viewport: viewport, list: list)
+    }
+
+    private func pendingBottomProbe(viewport: String, list: String) -> Bool {
+        pendingScrollBottoms.contains { request in
+            if let owner = scrollViewportForOffset(key: request.key, x: nil, y: 0) {
+                return flatNodes[owner].path == viewport
+            }
+            // The list may be appearing for the first time. Match its own
+            // key or a containing wrapper up to the viewport, never a key
+            // higher up or inside another scrollport.
+            let container = viewport.lastIndex(of: "/").map { String(viewport[..<$0]) } ?? ""
+            return Self.inScrollRevealScope(request.key, path: list)
+                && !Self.inScrollRevealScope(request.key, path: container)
+        }
+    }
+
     internal func virtualListsNeedWindowUpdate() -> Bool {
         if activeVirtualPaths.isEmpty { return false }
         for listPath in activeVirtualPaths {
-            guard let vState = virtualLists[listPath] else { return true }
+            guard let index = nodeByPath[listPath], !flatNodes[index].isHidden, !subtreeExiting(index),
+                  var vState = virtualLists[listPath] else { continue }
             if vState.wantsMoreFrames { return true }
             let est = nodeByPath[listPath].map { flatNodes[$0].el.effectiveVirtualEstimate } ?? 40
             let scrollIdx = nodeByPath[listPath].flatMap {
@@ -2303,6 +3039,7 @@ extension Runtime {
             let (prefix, total) = vState.computeOffsets(estimated: est)
             let stickBottom = !vState.axis.horizontal && scrollIdx.map { flatNodes[$0].el.layout.stickBottom } == true
                 && wasPinnedToBottom.contains(scrollPath)
+            vState.setCamera(preciseScrollOffset(path: scrollPath))
             let (offset, pinned) = vState.at(offsetY, pinned: stickBottom, total: total)
             if vState.needsWindow(offset: offset, viewport: vpH, prefix: prefix, count: vState.lastKeys.count, pinned: pinned) {
                 return true
@@ -2318,7 +3055,8 @@ extension Runtime {
     }
 
     private func syncVirtualVisibleRange(for listPath: String) {
-        guard var vState = virtualLists[listPath] else { return }
+        guard let index = nodeByPath[listPath], !flatNodes[index].isHidden, !subtreeExiting(index),
+              var vState = virtualLists[listPath] else { return }
         let est = nodeByPath[listPath].map { flatNodes[$0].el.effectiveVirtualEstimate } ?? 40
         let scrollIdx = nodeByPath[listPath].flatMap {
             Self.virtualListScrollIndex(listIdx: $0, list: vState, byPath: nodeByPath, nodes: flatNodes)
@@ -2335,18 +3073,13 @@ extension Runtime {
         vState.viewport = vpH
         let stickyPin = !vState.axis.horizontal && nodeByPath[scrollPath].map { flatNodes[$0].el.layout.stickBottom } == true
             && wasPinnedToBottom.contains(scrollPath)
+        vState.setCamera(preciseScrollOffset(path: scrollPath))
         let (listOffsetY, listPinned) = vState.locate(offsetY, pinned: stickyPin, total: total)
         let vis = vState.visibleRange(offset: listOffsetY, viewport: vpH, prefix: prefix, count: vState.lastKeys.count)
 
-        if !vis.isEmpty && !listPinned && !vState.passed {
-            let ai = vis.first { vState.measuredByKey.heights[$0] != nil } ?? vis.lowerBound
-            vState.lastAnchorKey = vState.lastKeys[ai]
-            vState.lastAnchorPrefixY = vState.padTop + prefix[ai]
-            vState.lastAnchorLocalY = listOffsetY - vState.lastAnchorPrefixY
-        } else if listPinned || vState.passed {
-            vState.lastAnchorKey = nil
-            vState.lastAnchorLocalY = 0
-        }
+        vState.rememberAnchor(vis, at: listOffsetY, prefix: prefix, pinned: listPinned)
+        vState.lastCommittedCamera = vState.camera
+
         // A list placed somewhere new in its viewport (a section opening above it, a nested
         // list's first layout) windows where it now stands.
         if abs(vState.top - placedBefore.0) > 0.5 || abs(vState.tail - placedBefore.1) > 0.5,
@@ -2375,6 +3108,7 @@ extension Runtime {
         var updatedScrollYs: [String: Float] = [:]
         var updatedScrollXPaths: Set<String> = []
         for listPath in activeVirtualPaths {
+            if let i = pass.byPath[listPath], pass.nodes[i].isHidden { continue }
             guard let vBefore = savedVirtuals[listPath],
                   var vAfter = virtualLists[listPath],
                   vBefore.lastKeys == vAfter.lastKeys,
@@ -2388,7 +3122,9 @@ extension Runtime {
             let hasPendingReveal = pendingScrollReveals.contains { req in
                 Self.inScrollRevealScope(req.scope, path: listPath)
             }
-            if scrollRequestsState.owns(scrollPath) || directScrolledPaths.contains(scrollPath) || hasPendingReveal {
+            if resizeProportions[scrollPath]?.applied == true
+                || pendingBottomProbe(viewport: scrollPath, list: listPath)
+                || scrollRequestsState.ownsAnchor(scrollPath) || directScrolledPaths.contains(scrollPath) || hasPendingReveal {
                 continue
             }
             let est = pass.byPath[listPath].map { pass.nodes[$0].el.effectiveVirtualEstimate } ?? 40
@@ -2407,11 +3143,16 @@ extension Runtime {
             }
             let (prefixAfter, totalAfter) = vAfter.computeOffsets(estimated: est)
             let nextY: Float
-            if stickyPin {
+            if isTouchOwning(path: scrollPath, horizontal: vAfter.axis.horizontal) {
+                // The key-based correction applied while mounting is already
+                // in raw pan space. Reapplying an ordinal-based adjustment
+                // here would erase overscroll or shift a prepend twice.
+                nextY = vAfter.axisMain(scrollOffsets[scrollPath]) ?? oldY
+            } else if stickyPin {
                 // The viewport's own pin moves its offset; a nested list stands where it leaves it.
                 nextY = vAfter.nested ? oldY : max(0, vAfter.top + vAfter.extent(total: totalAfter) - vpH)
             } else if !oldPinned, !located.passed,
-                      let aIdx = visBefore.isEmpty ? nil : visBefore.lowerBound,
+                      !vAfter.noAnchor, let aIdx = vBefore.eligibleAnchorRow(in: visBefore),
                       aIdx < prefixBefore.count,
                       aIdx < prefixAfter.count {
                 let delta = vAfter.padTop + prefixAfter[aIdx] - vBefore.padTop - prefixBefore[aIdx]
@@ -2429,7 +3170,9 @@ extension Runtime {
             if shifted || windowShort {
                 updatedLists[listPath] = vAfter
                 if shifted {
-                    updatedScrollYs[scrollPath] = nextY
+                    if !stickyPin || slice2State.scrollModes[scrollPath]?.hand.laid == nil {
+                        updatedScrollYs[scrollPath] = nextY
+                    }
                     if vAfter.axis.horizontal { updatedScrollXPaths.insert(scrollPath) }
                 }
             }
@@ -2459,8 +3202,10 @@ extension Runtime {
         var wanted = false
         var missing = 0
         var moved = false
+        var currentOffsets: [String: SIMD2<Double>] = [:]
         for listPath in activeVirtualPaths {
-            guard var vState = virtualLists[listPath], vState.isIndexed else { continue }
+            guard let index = nodeByPath[listPath], !flatNodes[index].isHidden, !subtreeExiting(index),
+                  var vState = virtualLists[listPath], vState.isIndexed else { continue }
             let scrollIdx = nodeByPath[listPath].flatMap {
                 Self.virtualListScrollIndex(listIdx: $0, list: vState, byPath: nodeByPath, nodes: flatNodes)
             }
@@ -2473,6 +3218,7 @@ extension Runtime {
             let stickyPin = !vState.axis.horizontal && scrollIdx.map { flatNodes[$0].el.layout.stickBottom } == true
                 && wasPinnedToBottom.contains(scrollPath)
             // The list's own offset within its window (`window_offset`: `VirtualList::at`).
+            vState.setCamera(preciseScrollOffset(path: scrollPath))
             let (listOffsetY, listPinned) = vState.at(vState.axisMain(curScroll), pinned: stickyPin, total: total)
             let (listWanted, listMissing) = vState.fillDemand(
                 offset: listOffsetY,
@@ -2482,65 +3228,68 @@ extension Runtime {
                 pinned: listPinned
             )
             vState.wantsMoreFrames = listWanted
+            vState.deferredOverscan = vState.deferredOverscan && listWanted && !listPinned
             vState.missingOverscanRows = listMissing
             virtualLists[listPath] = vState
+            let position = preciseScrollOffset(path: scrollPath)
+            currentOffsets[scrollPath] = position
             if listWanted {
                 wanted = true
                 missing += listMissing
+                // A different scroller cannot restart this list's backoff.
+                // Adjacent offsets can project to one Float at large distances.
+                if let previous = virtualFillLastScrollOffsets[scrollPath] {
+                    let delta = position - previous
+                    moved = moved || abs(vState.axis.horizontal ? delta.x : delta.y) > 0.5
+                }
             }
-            if let prevScroll = virtualFillLastScrollOffsets[scrollPath], abs(vState.axisMain(curScroll) - vState.axisMain(prevScroll)) > 0.5 {
-                moved = true
-            }
-            virtualFillLastScrollOffsets[scrollPath] = curScroll
         }
+        virtualFillLastScrollOffsets = currentOffsets
 
         lastVirtualFillWanted = wanted
         lastVirtualFillMissing = missing
         lastVirtualFillMoved = moved
 
         let effect = virtualFill.step(.frame(now: now, wanted: wanted, missing: missing, moved: moved))
-        if effect == .draw {
-            virtualFillNeedsCommit = true
-        }
-        virtualFillWantsDraw = (effect == .draw)
+        // An immediate scroll can remount a second time in the same frame.
+        // Only the final measured window can request another fill.
+        virtualFillNeedsCommit = effect == .draw
+        virtualFillWantsDraw = effect == .draw
     }
 
     // MARK: - Scroll Requests, FollowEdge & Scroll Callbacks
 
+    /// Physical distances behind the viewport, before edge policy. Preserve
+    /// fractional distances at the end of a very long rebased document. A
+    /// pinned bottom follows the presented content, including stack slack.
+    internal func scrollFadeDistances(for node: FlatNode) -> SIMD4<Double> {
+        let path = node.path
+        let offset = preciseScrollOffset(path: path)
+        let limit = preciseScrollMax(path: path)
+        let slack = slice2State.scrollSlacks[path]?.height ?? 0
+        let pinned = node.el.layout.stickBottom && wasPinnedToBottom.contains(path)
+        let top = offset.y + Double(slice2State.scrollExtraYByPath[path] ?? slack)
+        let bottom = pinned ? -Double(slack) : limit.y - top
+        let trailing = limit.x - offset.x
+        return node.flow == .rtl ? SIMD4(trailing, top, offset.x, bottom) : SIMD4(offset.x, top, trailing, bottom)
+    }
+
     internal func computeScrollFadeSpec(for node: FlatNode) -> EdgeFadeSpec? {
         let el = node.el
         guard el.scrollEdgeFadeWidth > 0 || el.scrollFadeStyle.end != nil else { return nil }
-        guard !el.layout.scrollAxes.isEmpty else { return nil }
-        let curScroll = scrollOffsets[node.path] ?? .zero
-        let maxExt = scrollMaxExtents[node.path] ?? .zero
-        let baseW = el.scrollEdgeFadeWidth
+        let axes = el.layout.scrollAxes
+        guard !axes.isEmpty else { return nil }
+        let hidden = scrollFadeDistances(for: node)
         let style = el.scrollFadeStyle
-        let (startStyle, startW) = style.edge(width: baseW, end: false)
-        let (endStyle, endW) = style.edge(width: baseW, end: true)
-        let hidTop = style.endOnly ? 0 : curScroll.y
-        let hidBot = max(0, maxExt.y - curScroll.y)
-        let rawLeft = curScroll.x
-        let rawRight = max(0, maxExt.x - curScroll.x)
-        let (rtlLeft, rtlRight) = (node.flow == .rtl) ? (rawRight, rawLeft) : (rawLeft, rawRight)
-        let hidLeft = style.endOnly ? 0 : rtlLeft
-        let hidRight = rtlRight
-
-        let topRamp: (width: Float, offset: Float) = (el.layout.scrollAxes.contains(.vertical) && hidTop > 0.01 && startW > 0)
-            ? ScrollEdgeMath.edgeRamp(style: startStyle, width: startW, hidden: Double(hidTop), scale: 1.0)
-            : (0, 0)
-        let botRamp: (width: Float, offset: Float) = (el.layout.scrollAxes.contains(.vertical) && hidBot > 0.01 && endW > 0)
-            ? ScrollEdgeMath.edgeRamp(style: endStyle, width: endW, hidden: Double(hidBot), scale: 1.0)
-            : (0, 0)
-        let leftRamp: (width: Float, offset: Float) = (el.layout.scrollAxes.contains(.horizontal) && hidLeft > 0.01 && startW > 0)
-            ? ScrollEdgeMath.edgeRamp(style: startStyle, width: startW, hidden: Double(hidLeft), scale: 1.0)
-            : (0, 0)
-        let rightRamp: (width: Float, offset: Float) = (el.layout.scrollAxes.contains(.horizontal) && hidRight > 0.01 && endW > 0)
-            ? ScrollEdgeMath.edgeRamp(style: endStyle, width: endW, hidden: Double(hidRight), scale: 1.0)
-            : (0, 0)
-
-        guard abs(topRamp.width) > 0.05 || abs(botRamp.width) > 0.05 || abs(leftRamp.width) > 0.05 || abs(rightRamp.width) > 0.05 else {
-            return nil
-        }
+        let (startStyle, startW) = style.edge(width: el.scrollEdgeFadeWidth, end: false)
+        let (endStyle, endW) = style.edge(width: el.scrollEdgeFadeWidth, end: true)
+        let startX = axes.contains(.horizontal) && !style.endOnly
+        let startY = axes.contains(.vertical) && !style.endOnly
+        let leftRamp = ScrollEdgeMath.edgeRamp(style: startStyle, width: startW, hidden: startX ? hidden.x : 0, scale: 1)
+        let topRamp = ScrollEdgeMath.edgeRamp(style: startStyle, width: startW, hidden: startY ? hidden.y : 0, scale: 1)
+        let rightRamp = ScrollEdgeMath.edgeRamp(style: endStyle, width: endW, hidden: axes.contains(.horizontal) ? hidden.z : 0, scale: 1)
+        let botRamp = ScrollEdgeMath.edgeRamp(style: endStyle, width: endW, hidden: axes.contains(.vertical) ? hidden.w : 0, scale: 1)
+        guard topRamp.width != 0 || botRamp.width != 0 || leftRamp.width != 0 || rightRamp.width != 0 else { return nil }
         return EdgeFadeSpec(
             rect: intersectRects(node.clipRect, node.targetRect),
             widths: SIMD4<Float>(leftRamp.width, topRamp.width, rightRamp.width, botRamp.width),
@@ -2570,7 +3319,9 @@ extension Runtime {
                 let id = flatNodes[i].nodeId
                 scene.translateFrame(id, by: localDelta, screenDelta: inv, carryTakeoff: !launchedFlightIds.contains(id))
                 if inv != .zero {
-                    flatNodes[i].targetRect = flatNodes[i].targetRect.offsetBy(inv)
+                    let target = flatNodes[i].targetRect.offsetBy(inv)
+                    let scale = flatNodes[pIdx].inheritedScale
+                    flatNodes[i].move(to: target, by: inv, parentScale: scale)
                     specs[i].rect = specs[i].rect.offsetBy(inv)
                 }
                 let parentClips = pEl.layout.clipOverflow || pEl.clipRadius != nil || pEl.clipCorners != nil || pEl.clipFade != nil
@@ -2596,141 +3347,36 @@ extension Runtime {
             }
             let path = flatNodes[i].path
             if deltasByScrollPath[path] != nil, let offset = scrollOffsets[path] {
-                flatNodes[i].scrollShift = Vec2(flatNodes[i].flow == .rtl ? -offset.x : offset.x, offset.y)
+                flatNodes[i].scrollShift = Vec2(flatNodes[i].flow == .rtl ? -offset.x : offset.x,
+                                               projectedScrollY(path: path, offset: offset))
                 flatNodes[i].ownScrollFade = computeScrollFadeSpec(for: flatNodes[i])
             }
         }
     }
 
     /// Keeps use the painted box in window coordinates, including turns about the row's or an ancestor's pivot.
-    private func scrollKeepBounds(_ path: String) -> MotionRect? {
-        guard let geometry = hitGeometryByPath[path] else { return presentedRectByPath[path] }
-        return geometry.turn?.bbox(geometry.rect) ?? geometry.rect
-    }
-
-    internal func captureKeepAnchorsBeforeCommit() {
-        let drawnRect: (FlatNode) -> MotionRect = { node in
-            self.scrollKeepBounds(node.path) ?? node.targetRect
+    internal func scrollKeepBounds(_ path: String) -> MotionRect? {
+        let geometry = hitGeometryByPath[path]
+        guard let drawn = geometry?.rect ?? presentedRectByPath[path] else { return nil }
+        if let turn = geometry?.turn { return turn.bbox(drawn) }
+        // Remove just the scene's 1/64 px rounding. Reusing its snapped
+        // coordinates here feeds a different rounding residual into every
+        // subsequent anchor-preserving scroll, including a stationary reader.
+        guard let index = nodeByPath[path], flatNodes.indices.contains(index),
+              (presentedScales[path]?.y ?? 1) == 1 else { return drawn }
+        let id = flatNodes[index].nodeId
+        guard let exact = scene.exactYF64(id), let shown = scene.presented(id),
+              !shown.isMoving else { return drawn }
+        let correction = Float(exact - Double(shown.rect.top))
+        guard correction != 0 else { return drawn }
+        if drawn.top != shown.rect.top {
+            // Following a keep can translate an already sampled subtree
+            // between scene evaluation and paint. Its previous grid error
+            // still belongs to the row if undoing it recovers the new target.
+            let top = flatNodes[index].targetRect.top
+            guard abs((drawn.top + correction) - top) <= max(top.ulp * 2, 1e-6) else { return drawn }
         }
-
-        // `El.scrollAnchor`: anchor the first visible non-sticky row when viewport is scrolled off top.
-        var anchorPaths: [String] = []
-        if !flatNodes.isEmpty {
-            for sIdx in layoutObservers.scrollAnchors {
-                let sNode = flatNodes[sIdx]
-                let sPath = sNode.path
-                if activeVirtualPaths.contains(sPath) { continue }
-                if scrollRequestsState.owns(sPath) { continue }
-                let curY = scrollOffsets[sPath]?.y ?? 0
-                let scrollNid = NodeId.hash("scroll:" + sPath)
-                if curY <= 0.5
-                    || wasPinnedToBottom.contains(sPath)
-                    || scrollGlidingPaths.contains(sPath)
-                    || directScrolledPaths.contains(sPath)
-                    || scrollStore.isAnimating(scrollNid, Props.SCROLL) {
-                    continue
-                }
-                let vpRect = drawnRect(sNode)
-                var parentIdx = sIdx
-                var foundRowPath: String? = nil
-                while true {
-                    guard let childIdx = ((parentIdx + 1)..<flatNodes.count).first(where: { j in
-                        guard flatNodes[j].parentIndex == parentIdx, flatNodes[j].el.stickyConfig == nil else { return false }
-                        let r = drawnRect(flatNodes[j])
-                        return r.width > 0 && r.height > 0
-                            && r.bottom > vpRect.top + 0.5
-                            && r.top < vpRect.bottom
-                    }) else {
-                        break
-                    }
-                    let cNode = flatNodes[childIdx]
-                    if activeVirtualPaths.contains(cNode.path) { break }
-                    let r = drawnRect(cNode)
-                    let hasChildren = childIdx + 1 < flatNodes.count && flatNodes[childIdx + 1].parentIndex == childIdx
-                    if r.top < vpRect.top - 0.5 && hasChildren {
-                        parentIdx = childIdx
-                        continue
-                    }
-                    foundRowPath = cNode.path
-                    break
-                }
-                if let rowPath = foundRowPath {
-                    anchorPaths.append(rowPath)
-                }
-            }
-        }
-
-        let explicitKeeps = pendingKeepOnScreenKeys
-        pendingKeepOnScreenKeys.removeAll(keepingCapacity: true)
-        let allKeepKeys = anchorPaths + explicitKeeps
-        guard !allKeepKeys.isEmpty, !flatNodes.isEmpty else { return }
-
-        for key in allKeepKeys {
-            guard let tIdx = flatNodes.indices.first(where: { i in
-                let n = flatNodes[i]
-                return selectsElementSelector(key, path: n.path, key: n.key) && !subtreeExiting(i)
-            }) else {
-                continue
-            }
-            // Find enclosing vertical viewport.
-            var cur = flatNodes[tIdx].parentIndex
-            var vIdxOpt: Int? = nil
-            while let ci = cur {
-                if flatNodes[ci].el.layout.scrollAxes.contains(.vertical) {
-                    vIdxOpt = ci
-                    break
-                }
-                cur = flatNodes[ci].parentIndex
-            }
-            guard let vIdx = vIdxOpt else { continue }
-            let vpRect = drawnRect(flatNodes[vIdx])
-            let tRect = drawnRect(flatNodes[tIdx])
-            let vpScale = max(1e-4, presentedScales[flatNodes[vIdx].path]?.y ?? flatNodes[vIdx].inheritedScale)
-
-            var hold: ScrollKeepHold? = nil
-            var anc = flatNodes[tIdx].parentIndex ?? tIdx
-            var checkIdx: Int? = tIdx
-            while let hIdx = checkIdx, hIdx != vIdx {
-                let hNode = flatNodes[hIdx]
-                let isTopSticky: Bool = {
-                    if case .top = hNode.el.stickyConfig?.edge { return true }
-                    return scrollRequestsState.keeps.compactMap(\.hold).contains { $0.path == hNode.path }
-                }()
-                if isTopSticky, abs(stuckShiftsByPath[hNode.path]?.y ?? 0) > 0.01 {
-                    let hRect = drawnRect(hNode)
-                    hold = ScrollKeepHold(path: hNode.path, inset: (hRect.top - vpRect.top) / vpScale)
-                    break
-                }
-                checkIdx = hNode.parentIndex
-                anc = checkIdx ?? vIdx
-            }
-            _ = anc
-
-            var virtualRow: (listPath: String, rowKey: String, yInRow: Float)? = nil
-            var rCheck: Int? = tIdx
-            while let rIdx = rCheck, rIdx != vIdx {
-                if let listIdx = flatNodes[rIdx].parentIndex,
-                   activeVirtualPaths.contains(flatNodes[listIdx].path),
-                   virtualLists[flatNodes[listIdx].path]?.axis.horizontal != true,
-                   let rKey = flatNodes[rIdx].key {
-                    virtualRow = (
-                        listPath: flatNodes[listIdx].path,
-                        rowKey: rKey,
-                        yInRow: flatNodes[tIdx].targetRect.top - flatNodes[rIdx].targetRect.top
-                    )
-                    break
-                }
-                rCheck = flatNodes[rIdx].parentIndex
-            }
-
-            scrollRequestsState.arriveCapture(ScrollKeep(
-                path: flatNodes[tIdx].path,
-                viewport: flatNodes[vIdx].path,
-                was: (tRect.top - vpRect.top) / vpScale,
-                virtualRow: virtualRow,
-                hold: hold
-            ))
-        }
+        return drawn.offsetBy(Vec2(0, correction))
     }
 
     internal func applyKeepCompensation(
@@ -2743,53 +3389,43 @@ extension Runtime {
         _ = cut
 
         var keepDeltas: [String: Vec2] = [:]
-        for k in scrollRequestsState.keeps {
-            guard let vIdx = flatNodes.firstIndex(where: { $0.path == k.viewport && $0.el.layout.scrollAxes.contains(.vertical) }) else {
+        for index in scrollRequestsState.keeps.indices {
+            var keep = scrollRequestsState.keeps[index]
+            let path = keep.viewport
+            guard let v = nodeByPath[path], flatNodes[v].el.layout.scrollAxes.contains(.vertical) else { continue }
+            let resolution = resolveKeep(&keep, viewport: v)
+            scrollRequestsState.keeps[index] = keep
+            let offset = preciseScrollOffset(path: path).y
+            let maximum = preciseScrollMax(path: path).y
+            let laid: Double
+            switch resolution {
+            case .mounted:
+                unpinGrowingKeptViewport(path, offset: Float(offset), max: Float(maximum))
+                continue
+            case .missing: continue
+            case .virtual(let top): laid = top
+            }
+            let want = laid - Double(keep.was)
+            let toY = max(0, min(maximum, want))
+            let actual = toY - offset
+            let stick = flatNodes[v].el.layout.stickBottom
+            guard abs(actual) > 1e-6 else {
+                if stick && want > maximum + 0.5 && wheelCurvesY[path] == nil { armAtScrollEnd(path) }
                 continue
             }
-            let vNode = flatNodes[vIdx]
-            let vPath = vNode.path
-            let cur = scrollOffsets[vPath] ?? .zero
-            let maxExt = scrollMaxExtents[vPath] ?? .zero
-
-            if flatNodes.contains(where: { $0.path == k.path }) {
-                // a1c125853: a growing viewport, or a pinned one whose end grew past it, unpins.
-                unpinGrowingKeptViewport(vPath, offset: cur.y, max: maxExt.y)
-                // Mounted anchors follow drawn geometry in `followKeeps(frameOut:at:)`.
-                continue
-            }
-
-            let laidRelTop: Float
-            if let vr = k.virtualRow,
-               let vState = virtualLists[vr.listPath], !vState.axis.horizontal,
-               let listIdx = flatNodes.firstIndex(where: { $0.path == vr.listPath }),
-               let rowIdx = vState.rowPlaces.index(of: vr.rowKey) {
-                let est = flatNodes[listIdx].el.effectiveVirtualEstimate
-                let prefixY = vState.prefix(rowIdx, estimated: est)
-                let laidRowTop = flatNodes[listIdx].targetRect.top + prefixY + vr.yInRow
-                laidRelTop = laidRowTop - vNode.targetRect.top
-            } else {
-                continue
-            }
-
-            let delta = laidRelTop - k.was
-            if abs(delta) < (1.0 / 64.0) { continue }
-            let want = cur.y + delta
-            let toY = max(0, min(maxExt.y, want))
-            if abs(toY - cur.y) < 1e-5 {
-                // 7f30e7619: a keep the bottom end clamps re-pins `stickBottom`.
-                if vNode.el.layout.stickBottom && want > maxExt.y + 0.5 { wasPinnedToBottom.insert(vPath) }
-                continue
-            }
-
-            let next = Vec2(cur.x, toY)
-            let nid = NodeId.hash("scroll:\(vPath)")
-            scrollStore.snap(nid, Props.SCROLL, to: next)
-            scrollOffsets[vPath] = next
-            scrollGlidingPaths.remove(vPath)
-            keepDeltas[vPath] = Vec2(0, toY - cur.y)
-            noteSnapPhaseAnchorShift(viewport: vPath, delta: Double(toY - cur.y))
-            keepLanded(path: vPath, stick: vNode.el.layout.stickBottom, delta: delta, want: want, toY: toY, max: maxExt.y)
+            let current = scrollOffsets[path] ?? .zero
+            let previous = projectedScrollY(path: path, offset: current)
+            let next = Vec2(current.x, setPreciseScrollY(toY, path: path))
+            let projected = projectedScrollY(path: path, offset: next)
+            scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: next)
+            scrollOffsets[path] = next
+            scrollGlidingPaths.remove(path)
+            markScrollKeepMoved(path)
+            keepDeltas[path] = Vec2(0, projected - previous)
+            noteSnapPhaseAnchorShift(viewport: path, delta: actual)
+            noteScrollSource(.programmatic, path: path)
+            keepLanded(path: path, stick: stick, delta: Float(want - offset), want: want,
+                       toY: toY, max: maximum)
         }
 
         if !keepDeltas.isEmpty {
@@ -2802,11 +3438,13 @@ extension Runtime {
         guard !scrollRequestsState.isEmpty else { return false }
 
         var givingHeaders: Set<String> = []
+        var descendingHeaders: Set<String> = []
         for (gKey, header) in foldHeaders {
-            if let entry = growthRows[gKey],
-               let share = entry.track.give,
-               (entry.track.h - entry.track.target) * (1.0 - share) < 0.5 {
-                givingHeaders.insert(header)
+            if let entry = growthRows[gKey], let share = entry.track.give {
+                descendingHeaders.insert(header)
+                let remaining = entry.track.h - entry.track.target
+                let withheld = share >= 1 - 1e-4 ? remaining : remaining * (1 - share)
+                if withheld < 0.5 { givingHeaders.insert(header) }
             }
         }
         scrollRequestsState.stepEndTakesOver(
@@ -2824,32 +3462,53 @@ extension Runtime {
                 continue
             }
             let sNode = flatNodes[vIdx]
-            let scale = max(1e-4, presentedScales[k.viewport]?.y ?? sNode.inheritedScale)
+            let scale = presentedScales[k.viewport]?.y ?? sNode.inheritedScale
+            guard scale > 1e-4 else { continue }
             let delta = (drawnI.top - drawnS.top) / scale - k.was
-            if abs(delta) < (1.0 / 64.0) { continue }
-            let cur = scrollOffsets[k.viewport] ?? .zero
-            let maxExt = scrollMaxExtents[k.viewport] ?? .zero
-            let want = cur.y + delta
-            let toY = max(0, min(maxExt.y, want))
-            if abs(toY - cur.y) < 1e-5 {
-                // 7f30e7619: a keep the bottom end clamps re-pins `stickBottom`.
-                if sNode.el.layout.stickBottom && want > maxExt.y + 0.5 { wasPinnedToBottom.insert(k.viewport) }
+            let giving = k.hold.map { $0.justFinishedGive || descendingHeaders.contains($0.path) } ?? false
+            let explicitGive = k.explicit && giving
+            let stick = sNode.el.layout.stickBottom
+            let offset = preciseScrollOffset(path: k.viewport).y
+            let maxY = preciseScrollMax(path: k.viewport).y
+            let giveEnd = explicitGive && stick && !viewportGrowing(k.viewport)
+            if abs(delta) < (1.0 / 64.0) {
+                if giveEnd && offset >= maxY - 0.5 && wheelCurvesY[k.viewport] == nil {
+                    armAtScrollEnd(k.viewport)
+                }
                 continue
             }
-
-            let next = Vec2(cur.x, toY)
+            let cur = scrollOffsets[k.viewport] ?? .zero
+            let want = offset + Double(delta)
+            let toY = max(0, min(maxY, want))
+            let actual = toY - offset
+            if abs(actual) < 1e-5 {
+                if ((stick && want > maxY + 0.5) || (giveEnd && toY >= maxY - 0.5))
+                    && wheelCurvesY[k.viewport] == nil { armAtScrollEnd(k.viewport) }
+                continue
+            }
+            let oldProjected = projectedScrollY(path: k.viewport, offset: cur)
+            let next = Vec2(cur.x, setPreciseScrollY(toY, path: k.viewport))
+            let projected = projectedScrollY(path: k.viewport, offset: next)
             let nid = NodeId.hash("scroll:\(k.viewport)")
             scrollStore.snap(nid, Props.SCROLL, to: next)
             scrollOffsets[k.viewport] = next
+            if !giving && abs(actual - Double(delta)) < 1.0 / 64.0 {
+                snapStationaryKeep(sNode)
+            }
             scrollGlidingPaths.remove(k.viewport)
-            updateScrollMode(forPath: k.viewport, event: .moved)
-            deltas[k.viewport] = Vec2(0, (deltas[k.viewport]?.y ?? 0) + (toY - cur.y))
-            noteSnapPhaseAnchorShift(viewport: k.viewport, delta: Double(toY - cur.y))
-            keepLanded(path: k.viewport, stick: sNode.el.layout.stickBottom, delta: delta, want: want, toY: toY, max: maxExt.y)
+            markScrollKeepMoved(k.viewport)
+            deltas[k.viewport, default: .zero].y += projected - oldProjected
+            if !giving { noteSnapPhaseAnchorShift(viewport: k.viewport, delta: actual) }
+            noteScrollSource(.programmatic, path: k.viewport)
+            keepLanded(path: k.viewport, stick: stick, delta: delta,
+                       want: want, toY: toY, max: maxY, explicitGive: explicitGive)
+        }
+        for i in scrollRequestsState.keeps.indices where scrollRequestsState.keeps[i].hold?.justFinishedGive == true {
+            scrollRequestsState.keeps[i].hold?.justFinishedGive = false
         }
 
         // A centred row or text mark can move again when neighbouring virtual rows measure.
-        for reveal in scrollRequestsState.reveals where reveal.center {
+        for reveal in scrollRequestsState.reveals where reveal.center && reveal.glide == nil {
             let viewportPath = reveal.viewport
             guard let target = mountedRevealTarget(reveal),
                   let view = presentedRectByPath[viewportPath],
@@ -2861,16 +3520,22 @@ extension Runtime {
             let nodeScale = presentedScales[node.path]?.y ?? 1
             let top = (drawn.top + (target.rect.top - node.targetRect.top) * nodeScale - view.top) / scale
             let height = target.rect.height * nodeScale
-            let to = min(scrollMaxExtents[viewportPath]?.y ?? 0,
-                         max(0, offset.y + top - max(0, view.height - height) / (2 * scale)))
+            let visible = visibleViewportBand(start: Double(view.top), height: Double(view.height))
+            let offsetFromCenter = Float(visible.inset) + max(0, Float(visible.height) - height) / 2
+            let current = preciseScrollOffset(path: viewportPath).y
+            let maximum = preciseScrollMax(path: viewportPath).y
+            let to = min(maximum, max(0, current + Double(top - offsetFromCenter / scale)))
             let gliding = scrollGlidingPaths.contains(viewportPath)
             let nid = NodeId.hash("scroll:" + viewportPath)
-            let aim = gliding ? scrollStore.target(nid, Props.SCROLL)?.y ?? offset.y : offset.y
+            let aim = gliding ? scrollStore.target(nid, Props.SCROLL).map { Double($0.y) } ?? current : current
             guard abs(aim - to) >= 1.0 / 64.0 else { continue }
-            applyScrollOffsetRequest(path: viewportPath, x: nil, y: to,
+            let before = projectedScrollY(path: viewportPath, offset: offset)
+            applyScrollOffsetRequest(path: viewportPath, x: nil, y: Float(to),
                                      glide: gliding ? MotionTokens.GLIDE : nil, cut: false, animNow: now, holdHover: false)
-            if let next = scrollOffsets[viewportPath], abs(next.y - offset.y) > 1e-5 {
-                deltas[viewportPath, default: .zero].y += next.y - offset.y
+            if !gliding { preserveRevealOffset(path: viewportPath, y: to) }
+            if let next = scrollOffsets[viewportPath] {
+                let delta = projectedScrollY(path: viewportPath, offset: next) - before
+                if abs(delta) > 1e-5 { deltas[viewportPath, default: .zero].y += delta }
             }
         }
 
@@ -2892,10 +3557,12 @@ extension Runtime {
                 } else {
                     inheritedDelta = .zero
                 }
-                cumDeltaByNodeId[p.id] = inheritedDelta
-                if inheritedDelta != .zero {
+                let drawn = launchScrollById.isEmpty || inheritedDelta == .zero
+                    ? inheritedDelta : keptLaunchDelta(p.id, by: inheritedDelta, at: now)
+                cumDeltaByNodeId[p.id] = drawn
+                if drawn != .zero {
                     frameOut.nodes[idx].rect = frameOut.nodes[idx].rect.offsetBy(
-                        Vec2(-inheritedDelta.x, -inheritedDelta.y)
+                        Vec2(-drawn.x, -drawn.y)
                     )
                     frameOut.byId[p.id] = frameOut.nodes[idx]
                 }
@@ -2916,11 +3583,11 @@ extension Runtime {
         return false
     }
 
-    private func mountedRevealTarget(_ reveal: ScrollRevealTarget) -> (nodeIndex: Int, rect: MotionRect)? {
+    internal func mountedRevealTarget(_ reveal: ScrollRevealTarget) -> (nodeIndex: Int, rect: MotionRect)? {
         guard let viewport = nodeByPath[reveal.viewport] else { return nil }
         func accepts(_ index: Int) -> Bool {
             let node = flatNodes[index]
-            guard node.enclosingVScrollIndex == viewport, !subtreeExiting(index) else { return false }
+            guard !node.isHidden, node.enclosingVScrollIndex == viewport, !subtreeExiting(index) else { return false }
             guard let scope = reveal.scope else { return true }
             var parent = node.parentIndex
             while let i = parent {
@@ -2933,8 +3600,8 @@ extension Runtime {
         if let i = flatNodes.indices.first(where: { i in
             let node = flatNodes[i]
             return selectsElementSelector(reveal.key, path: node.path, key: node.key) && accepts(i)
-        }) {
-            return (i, flatNodes[i].targetRect)
+        }) ?? traceIndex(reveal.key, accepting: accepts) {
+            return scrollTarget(in: i, highlight: reveal.highlight)
         }
         return highlightTargetWithNode(selector: reveal.key, including: accepts)
     }
@@ -2968,13 +3635,18 @@ extension Runtime {
                     if scrollGlidingPaths.contains(vPath) || scrollStore.isAnimating {
                         return true
                     }
-                    if slice2State.scrollSlacks[vPath]?.moving == true
-                        || slice2State.scrollModes[vPath]?.hand.laid != nil
+                    if slice2State.scrollModes[vPath]?.hand.laid != nil
                         || (needsCommit && virtualLists.values.contains { $0.scrollPath == vPath }) {
                         return true
                     }
                     let prefix = vPath + "/"
                     for n in flatNodes where n.path == vPath || n.path.hasPrefix(prefix) {
+                        // A held lower edge still changes this viewport's final
+                        // geometry. Preserve the reveal through the idle pause
+                        // until all nested slack has reached zero.
+                        if let slack = slice2State.scrollSlacks[n.path], slack.height != 0 || slack.moving {
+                            return true
+                        }
                         if scene.isEdgeAnimating(n.nodeId)
                             || growthRows["growth:\(n.path)"]?.track.moving == true
                             || growthRows["fold:\(n.path)"]?.track.moving == true {
@@ -2989,34 +3661,18 @@ extension Runtime {
     }
 
     internal func processScrollRequestsAndCallbacks(at now: Double, cut: Bool, followEdge: Bool, snaps: Bool = false) {
-        func findScrollViewportIndex(forNode idx: Int, verticalOnly: Bool = false) -> Int? {
+        func findScrollViewportIndex(forNode idx: Int, verticalOnly: Bool = false, scope: String? = nil) -> Int? {
             var cur = flatNodes[idx].parentIndex
             while let ci = cur {
+                // Scope bounds the viewport walk too. An outer page may contain
+                // the target, but a request inside a nested control cannot move it.
+                guard Self.inScrollRevealScope(scope, path: flatNodes[ci].path) else { return nil }
                 let axes = flatNodes[ci].el.layout.scrollAxes
                 let matchesAxis = verticalOnly ? axes.contains(.vertical) : !axes.isEmpty
                 if matchesAxis { return ci }
                 cur = flatNodes[ci].parentIndex
             }
             return nil
-        }
-
-        // A mounted virtual row can temporarily be laid out among closing rows from the previous
-        // window. Its position in the scroll content comes from the measured virtual prefix.
-        func contentTop(node index: Int, rect: MotionRect, viewport vIdx: Int, offset: Float) -> Double {
-            var row = index
-            let viewport = flatNodes[vIdx]
-            while let parent = flatNodes[row].parentIndex {
-                let stack = flatNodes[parent]
-                if let list = virtualLists[stack.path], list.scrollPath == viewport.path, !list.axis.horizontal,
-                   let key = flatNodes[row].key, let item = list.rowPlaces.index(ofAuthoredKey: key) {
-                    let estimate = stack.el.effectiveVirtualEstimate
-                    let top = list.top + list.padTop + list.prefix(item, estimated: estimate)
-                    return Double(top + rect.top - flatNodes[row].targetRect.top)
-                }
-                if parent == vIdx { break }
-                row = parent
-            }
-            return Double(rect.top - viewport.targetRect.top + offset)
         }
 
         func findScrollNode(bySelector selector: String) -> Int? {
@@ -3033,13 +3689,18 @@ extension Runtime {
             return nil
         }
 
+        // The display clock is already at the end of a split frame. Start new
+        // glides at its motion anchor so they receive this frame's final step,
+        // including in slow motion. Keep host callbacks on the wall clock.
+        let animationTime = cxSettings.scaledTime(at: now)
         func applyScrollOffset(path: String, next: Vec2, glide: Spring?) {
-            setScrollOffset(path: path, next: next, glide: glide, cut: cut, animNow: now)
+            setScrollOffset(path: path, next: next, glide: glide, cut: cut, animNow: animationTime)
         }
 
         if followEdge {
             for i in flatNodes.indices where !flatNodes[i].el.layout.scrollAxes.isEmpty && flatNodes[i].el.layout.stickBottom {
                 let path = flatNodes[i].path
+                if scrollCommands.released.contains(path) { continue }
                 scrollRequestsState.stepNewTail(viewport: path, key: flatNodes[i].key ?? path)
                 if wasPinnedToBottom.contains(path) {
                     if !cut && !snaps {
@@ -3060,19 +3721,24 @@ extension Runtime {
         let bottoms = pendingScrollBottoms
         pendingScrollBottoms.removeAll(keepingCapacity: true)
         let pages = pendingScrollPages
+        let directPages = scrollCommands.directPages
+        scrollCommands.directPages.removeAll(keepingCapacity: true)
         pendingScrollPages.removeAll(keepingCapacity: true)
         // Jumps a landing re-commit places again come first; this commit's own requests follow.
         let offsets = scrollKeyLandings.take(pendingScrollOffsets)
         pendingScrollOffsets.removeAll(keepingCapacity: true)
 
+        resolveFieldKeyFollow()
         let followCaret = pendingCaretFollow
         pendingCaretFollow = false
         let destination = !bottoms.isEmpty || !pages.isEmpty || !offsets.isEmpty
         let landing = reveals.isEmpty && !destination && !followCaret && !virtualRevealLandings.isEmpty
         if landing {
             reveals = virtualRevealLandings
-        } else if !reveals.isEmpty || destination || followCaret {
+        } else if destination || reveals.contains(where: { !$0.unlessVisible }) {
             scrollRequestsState.stepCancel()
+        } else if followCaret {
+            dropCaretScrollHolds()
         }
         virtualRevealLandings.removeAll(keepingCapacity: true)
 
@@ -3083,33 +3749,40 @@ extension Runtime {
             let vpH: Double
             let itemH: Double
             let itemTop: Double
+            var estimated = false
+            var targetIndex: Int?
 
             // A virtual row estimate can stand in for an unmounted descendant. Once mounted,
             // the requested element or highlight supplies its own bounds (`reveal_row_once`).
+            func inScope(_ i: Int) -> Bool {
+                guard let parent = flatNodes[i].parentIndex else { return true }
+                return Self.inScrollRevealScope(req.scope, path: flatNodes[parent].path)
+            }
             if let tIdx = flatNodes.indices.first(where: {
                 let node = flatNodes[$0]
                 return selectsElementSelector(req.key, path: node.path, key: node.key)
-                    && !subtreeExiting($0)
-                    && (node.parentIndex.map { Self.inScrollRevealScope(req.scope, path: flatNodes[$0].path) } ?? true)
-            }),
-               let foundVIdx = findScrollViewportIndex(forNode: tIdx, verticalOnly: true) {
+                    && !subtreeExiting($0) && inScope($0)
+            }) ?? traceIndex(req.key, accepting: inScope),
+               let foundVIdx = findScrollViewportIndex(forNode: tIdx, verticalOnly: true, scope: req.scope) {
                 vIdx = foundVIdx
                 vPath = flatNodes[vIdx].path
                 let vpRect = flatNodes[vIdx].targetRect
-                let tRect = flatNodes[tIdx].targetRect
+                let hit = scrollTarget(in: tIdx, highlight: req.highlight)
+                targetIndex = hit.nodeIndex
                 cur = scrollOffsets[vPath] ?? .zero
                 vpH = Double(vpRect.height)
-                itemH = Double(tRect.height)
-                itemTop = contentTop(node: tIdx, rect: tRect, viewport: vIdx, offset: cur.y)
+                itemH = Double(hit.rect.height)
+                itemTop = revealContentTop(node: hit.nodeIndex, rect: hit.rect, viewport: vIdx, offset: cur.y)
             } else if let hlHit = resolveTextHighlightRevealTarget(scope: req.scope, key: req.key),
-                      let foundVIdx = findScrollViewportIndex(forNode: hlHit.nodeIndex, verticalOnly: true) {
+                      let foundVIdx = findScrollViewportIndex(forNode: hlHit.nodeIndex, verticalOnly: true, scope: req.scope) {
                 vIdx = foundVIdx
                 vPath = flatNodes[vIdx].path
                 let vpRect = flatNodes[vIdx].targetRect
                 cur = scrollOffsets[vPath] ?? .zero
                 vpH = Double(vpRect.height)
+                targetIndex = hlHit.nodeIndex
                 itemH = Double(hlHit.rect.height)
-                itemTop = contentTop(node: hlHit.nodeIndex, rect: hlHit.rect, viewport: vIdx, offset: cur.y)
+                itemTop = revealContentTop(node: hlHit.nodeIndex, rect: hlHit.rect, viewport: vIdx, offset: cur.y)
             } else if let vHit = resolveVirtualRowBounds(forKey: req.key, scope: req.scope),
                       flatNodes[vHit.vIdx].el.layout.scrollAxes.contains(.vertical) {
                 vIdx = vHit.vIdx
@@ -3118,6 +3791,7 @@ extension Runtime {
                 vpH = Double(flatNodes[vIdx].targetRect.height)
                 itemH = vHit.itemH
                 itemTop = vHit.itemTop
+                estimated = true
             } else {
                 if let (hxPath, nextX) = revealRowX(scope: req.scope, key: req.key) {
                     let curXScroll = scrollOffsets[hxPath] ?? .zero
@@ -3130,8 +3804,7 @@ extension Runtime {
             let stuckCover: Double = {
                 var cover: Double = 0.0
                 let vpRect = flatNodes[vIdx].targetRect
-                let tIdxOpt = flatNodes.firstIndex(where: { selectsElementSelector(req.key, path: $0.path, key: $0.key) })
-                let targetPath = tIdxOpt.map { flatNodes[$0].path }
+                let targetPath = targetIndex.map { flatNodes[$0].path }
                 for hNode in flatNodes {
                     guard case .top = hNode.el.stickyConfig?.edge else { continue }
                     let shiftY = stuckShiftsByPath[hNode.path]?.y ?? 0
@@ -3163,33 +3836,74 @@ extension Runtime {
             }()
             if stuckCover < 0 { continue }
 
-            let destY: Double
-            if req.center {
-                destY = max(0.0, min(Double(scrollMaxExtents[vPath]?.y ?? 0), itemTop - max(0, vpH - itemH) * 0.5))
-            } else {
-                destY = ScrollEdgeMath.reveal(
-                    offset: Double(cur.y),
-                    top: itemTop - stuckCover,
-                    height: itemH + stuckCover,
-                    viewport: vpH,
-                    margin: margin
-                )
+            let visible = visibleViewportBand(start: Double(flatNodes[vIdx].targetRect.top), height: vpH)
+            let cover = max(0, stuckCover - visible.inset)
+            let top = itemTop - visible.inset - cover
+            let height = itemH + cover
+            let maxY = preciseScrollMax(path: vPath).y
+            let revealY = preciseScrollOffset(path: vPath).y
+            let reveal = ScrollEdgeMath.reveal(offset: revealY, top: top, height: height,
+                                               viewport: visible.height, margin: margin)
+            if req.unlessVisible && !landing && !estimated
+                && abs(min(maxY, max(0, reveal)) - revealY) <= 0.5 {
+                // An already-visible destination must not interrupt coast.
+                continue
             }
+            if req.unlessVisible && !landing {
+                scrollRequestsState.stepCancel(viewport: vPath)
+            }
+            let rawY = req.center
+                ? max(0, min(maxY, top - max(0, visible.height - height) * 0.5))
+                : reveal
+            let destY = estimated || landing || abs(rawY - revealY) > 1e-6
+                ? snapReveal(path: vPath, horizontal: false, raw: rawY, start: top, size: height,
+                             viewport: visible.height, margin: margin, estimated: estimated)
+                : rawY
 
+            if estimated, req.animated, !landing, !snaps, !cut, !reducedMotion,
+               beginEstimatedReveal(req, viewport: vIdx, from: revealY, to: destY, maximum: maxY,
+                                    at: animationTime, cancelHolds: false) {
+                continue
+            }
             let eff = scrollRequestsState.stepPlace(
                 first: !landing,
                 scope: req.scope,
                 key: req.key,
+                highlight: req.highlight,
+                detached: scrollCommands.released.contains(vPath),
                 viewport: vPath,
                 center: req.center,
                 atEnd: false,
-                from: Double(cur.y),
+                from: revealY,
                 to: destY
             )
+            // Multiple reveals share this pass. A later target may look
+            // visible only because the earlier jump used estimated heights.
+            // Re-evaluate it in request order after mounting the new rows.
+            let verifyAfterJump = !landing && estimated && !virtualRevealLandings.isEmpty
             if case .move(let targetY) = eff {
+                dropSlackAwayFromEnd(targetY, path: vPath)
+                noteScrollSource(.programmatic, path: vPath)
+                // An instant reveal can replace every row under a still pointer.
+                // Keep it unlit until the first mounted placement settles. The
+                // correction pass must not extend the hold.
                 let jumped = applyScrollOffsetRequest(path: vPath, x: nil, y: Float(targetY),
-                    glide: (req.animated && !snaps) ? MotionTokens.GLIDE : nil, cut: cut, animNow: now, holdHover: false)
-                if jumped && !activeVirtualPaths.isEmpty { virtualRevealLandings.append(req) }
+                    glide: (req.animated && !snaps) ? MotionTokens.GLIDE : nil, cut: cut, animNow: animationTime,
+                    holdHover: estimated && !landing && !req.animated)
+                let precise = !scrollGlidingPaths.contains(vPath) && preserveRevealOffset(path: vPath, y: targetY)
+                if (jumped || precise || verifyAfterJump) && !activeVirtualPaths.isEmpty {
+                    virtualRevealLandings.append(req)
+                    // The committed layout can already contain a destination
+                    // row while its local origin is still projected against
+                    // the old camera. A Float translation over the entire
+                    // document would erase the row's local displacement.
+                    if !landing, wideScrollLayouts[vPath] != nil, Float(targetY - revealY).ulp >= 1.0 / 64.0 {
+                        needsCommit = true
+                        commitWhyPending |= CommitWhy.virtual
+                    }
+                }
+            } else if verifyAfterJump {
+                virtualRevealLandings.append(req)
             }
             if let (hxPath, nextX) = revealRowX(scope: req.scope, key: req.key) {
                 let curXScroll = scrollOffsets[hxPath] ?? .zero
@@ -3197,45 +3911,12 @@ extension Runtime {
             }
         }
 
-        if followCaret, let caretInfo = focusedCaretInfo(in: flatNodes), let fIdx = nodeByPath[caretInfo.keyPath] {
-            let caretRect = caretInfo.rect
-            for horizontal in [false, true] {
-                var curIdx = fIdx
-                var targetVIdx: Int? = nil
-                while flatNodes[curIdx].el.anchor == nil, let parent = flatNodes[curIdx].parentIndex {
-                    if flatNodes[parent].el.layout.scrollAxes.contains(horizontal ? .horizontal : .vertical) {
-                        targetVIdx = parent
-                        break
-                    }
-                    curIdx = parent
-                }
-                guard let vIdx = targetVIdx else { continue }
-                let vPath = flatNodes[vIdx].path
-                let cur = scrollOffsets[vPath] ?? .zero
-                let vpRect = flatNodes[vIdx].targetRect
-                let axisCur = Double(horizontal ? cur.x : cur.y)
-                let vpStart = Double(horizontal ? vpRect.x : vpRect.y)
-                let vpLen = Double(horizontal ? vpRect.width : vpRect.height)
-                let caretAt = Double(horizontal ? caretRect[0] : caretRect[1])
-                let caretLen = Double(horizontal ? caretRect[2] : caretRect[3])
-                let at = caretAt - vpStart + axisCur
-                let margin = Double(flatNodes[vIdx].el.scrollMarginPts)
-                let nextAxis = ScrollEdgeMath.reveal(
-                    offset: axisCur,
-                    top: at,
-                    height: caretLen,
-                    viewport: vpLen,
-                    margin: margin
-                )
-                if abs(nextAxis - axisCur) > 1e-4 {
-                    let next = horizontal ? Vec2(Float(nextAxis), cur.y) : Vec2(cur.x, Float(nextAxis))
-                    applyScrollOffset(path: vPath, next: next, glide: nil)
-                }
-            }
+        if followCaret {
+            selectionState.pendingFollowCaret = false
+            followCaretIfNeeded()
         }
-
         for req in bottoms {
-            if let vIdx = findScrollNode(bySelector: req.key) {
+            if let vIdx = scrollViewportForOffset(key: req.key, x: nil, y: 0) {
                 let path = flatNodes[vIdx].path
                 let maxExt = scrollMaxExtents[path] ?? .zero
                 let cur = scrollOffsets[path] ?? .zero
@@ -3249,66 +3930,74 @@ extension Runtime {
                     from: Double(cur.y),
                     to: Double(maxExt.y)
                 )
-                applyScrollOffset(path: path, next: Vec2(cur.x, maxExt.y), glide: req.animated ? MotionTokens.GLIDE : nil)
+                scrollCommands.released.remove(path)
+                if flatNodes[vIdx].el.scrollBottomStop != nil { commandedBottomStops.insert(path) }
+                scrollRequestsState.cancelGlide(viewport: path)
+                noteScrollSource(.programmatic, path: path)
+                let bottom = preciseScrollMax(path: path).y
+                let snapsToRow = !flatNodes[vIdx].el.layout.stickBottom && scrollSnaps[path]?.active(false) == true
+                let end = snapsToRow ? snapOffset(path: path, horizontal: false, raw: bottom) : bottom
+                applyScrollOffsetRequest(path: path, x: nil, y: Float(end),
+                    glide: req.animated && !snaps ? MotionTokens.GLIDE : nil,
+                    cut: cut, animNow: animationTime, holdHover: false)
+                if scrollGlidingPaths.contains(path), scrollOffsetAims[path]?.lanes[1] != nil {
+                    if !snapsToRow {
+                        // The end, unlike a named snap point, can move as rows measure.
+                        scrollCommands.bottomGlides.insert(path)
+                    }
+                } else {
+                    _ = setPreciseScrollY(end, path: path)
+                }
+                if !activeVirtualPaths.isEmpty && virtualListsNeedWindowUpdate() { needsCommit = true }
             }
         }
 
-        for req in pages {
+        for (pageIndex, req) in pages.enumerated() {
             let vIdxOpt = findScrollNode(bySelector: req.key)
                 ?? resolveVirtualRowBounds(forKey: req.key, scope: nil).map(\.vIdx)
             if let vIdx = vIdxOpt {
                 let path = flatNodes[vIdx].path
-                let cur = scrollOffsets[path] ?? .zero
+                let cur = preciseScrollOffset(path: path)
+                let maximum = preciseScrollMax(path: path).y
                 let vpH = scrollViewportSizes[path]?.y ?? flatNodes[vIdx].targetRect.height
-                let nextY = cur.y + Float(req.pages) * max(1, vpH * 0.9)
-                markScrollMovedByHand(path: path)
-                applyScrollOffset(path: path, next: Vec2(cur.x, nextY), glide: nil)
+                scrollRequestsState.cancelGlide(viewport: path)
+                // The viewport is local, but a page can start millions of
+                // points into a rebased document. Keep the residual on both axes.
+                let raw = min(maximum, max(0, cur.y + Double(req.pages) * Double(vpH * 0.9)))
+                let snapped = snapOffset(path: path, horizontal: false, raw: raw,
+                                         start: cur.y, direction: raw - cur.y)
+                let nextY = min(maximum, max(0, snapped))
+                dropSlackAwayFromEnd(nextY, path: path)
+                let offset = Vec2(Float(cur.x), setPreciseScrollY(nextY, path: path))
+                applyScrollOffset(path: path, next: offset, glide: nil)
+                if maximum - nextY > 1 { wasPinnedToBottom.remove(path) }
+                if directPages.contains(pageIndex) { markScrollMovedByHand(path: path) }
+                else {
+                    scrollMovedByHand.insert(path)
+                    noteScrollSource(.programmatic, path: path)
+                }
                 if !activeVirtualPaths.isEmpty {
                     needsCommit = true
                 }
             }
         }
 
-        /// `offset.rs::scroll_to_offsets` + `apply_jumps` (`ScrollOffsetRequests.swift`).
-        func applyOffsetRequest(path: String, x: Float?, y: Float?, glide: Spring?, hand: Bool = false) {
-            let moved = applyScrollOffsetRequest(path: path, x: x, y: y, glide: glide, cut: cut, animNow: now, recordJump: true, hand: hand)
-            if hand { handScrollBegan(path: path, moved: moved, at: now) }
-        }
-
         for landing in offsets {
             let req = landing.request
-            if req.centerAnchor {
-                let centerY = req.y ?? 0
-                if resolveScrollKeyCenterAt(key: req.key, centerY: centerY, at: now) {
+            if req.anchor || req.centerAnchor {
+                if let anchor = anchoredScrollOffset(req) {
+                    scrollKeyLandings.land(landing)
+                    let viewport = flatNodes[anchor.viewport].path
+                    let jump = ScrollOffsetRequest(key: req.key, x64: nil, y64: anchor.offset)
+                    applyOffset(jump, to: viewport, cut: true, at: animationTime)
+                } else if req.centerAnchor && centerUnmountedVirtualItem(key: req.key, centerY: req.y ?? 0, at: animationTime) {
                     scrollKeyLandings.land(landing)
                 }
-            } else if req.anchor {
-                let at = req.y ?? 0
-                let vIdx: Int
-                let targetY: Float
-                if let target = mountedScrollAnchor(key: req.key) {
-                    var owner: Int? = target.index
-                    while let idx = owner, !flatNodes[idx].el.layout.scrollAxes.contains(.vertical) {
-                        owner = flatNodes[idx].parentIndex
-                    }
-                    guard let owner else { continue }
-                    vIdx = owner
-                    let vp = flatNodes[vIdx]
-                    targetY = max(0, (scrollOffsets[vp.path] ?? .zero).y + target.top - vp.targetRect.top - at)
-                } else if let row = virtualRowAnchorOffset(key: req.key, at: at) {
-                    vIdx = row.viewport
-                    targetY = row.offset
-                } else {
-                    continue
-                }
-                let vPath = flatNodes[vIdx].path
-                scrollKeyLandings.land(landing)
-                // `offset.rs:33-38`: an anchored request always jumps, vertically only.
-                applyOffsetRequest(path: vPath, x: nil, y: targetY, glide: nil)
             } else if let vIdx = scrollViewportForOffset(key: req.key, x: req.x, y: req.y) {
                 let path = flatNodes[vIdx].path
                 // Only the axes the request names move (`offset.rs`: `r.x` / `r.y`).
-                applyOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, hand: req.hand)
+                let moved = applyOffset(req, to: path, cut: cut || snaps, at: animationTime)
+                if req.hand { handScrollBegan(path: path, moved: moved, at: now) }
             }
         }
 
@@ -3316,60 +4005,88 @@ extension Runtime {
             scrollRequestsState.stepDestination()
         }
 
+        if !scrollSnaps.isEmpty { _ = settleScrollSnaps(at: now) }
         dispatchScrollCallbacks(at: now, cut: cut || snaps)
     }
 
-    /// Delivers `onAtBottom`, `onFarFromBottom`, and `onScrollOffset` callbacks for current scroll offsets.
+    /// The same threshold is used for ordinary frame delivery and retained
+    /// scroll boundaries. A portal inherits from its authoring parent.
+    internal func farFromBottomThreshold(_ viewport: Int, minimum: Float, frameKey: String?) -> Float {
+        let node = flatNodes[viewport]
+        if node.el.fixedScrollTailGap { return max(0, minimum) }
+        if let frameKey {
+            var cursor = viewport
+            var remaining = flatNodes.count
+            while remaining > 0, let index = portalOwnerIndex(cursor) ?? flatNodes[cursor].parentIndex {
+                let parent = flatNodes[index]
+                if parent.key == frameKey { return max(parent.localRect.height, minimum) }
+                cursor = index
+                remaining -= 1
+            }
+        }
+        return max(node.localRect.height, minimum)
+    }
+
     internal func dispatchScrollCallbacks(at now: Double, cut: Bool = false) {
+        dispatchScrollThresholds(at: now, afterPaint: false)
+    }
+
+    /// A direct wheel delta can update the geometry between frames. Retained
+    /// observers describe only the final painted offset, so coalesce those
+    /// deltas before queuing the next turn's actions.
+    internal func dispatchScrollThresholds(at now: Double, afterPaint: Bool) {
         for i in layoutObservers.scrollReports {
             let node = flatNodes[i]
+            guard (node.el._cold?.retainedLayerSpec != nil) == afterPaint else { continue }
+            if node.isHidden || subtreeExiting(i) { continue }
             let path = node.path
-            let cur = scrollOffsets[path] ?? .zero
-            let maxExt = scrollMaxExtents[path] ?? .zero
-            let vp = scrollViewportSizes[path] ?? Vec2(node.targetRect.width, node.targetRect.height)
-            let distFromBottom = max(0, maxExt.y - cur.y)
-
+            let cur = preciseScrollOffset(path: path)
+            let maxExt = preciseScrollMax(path: path)
             if let onAtBottom = node.el.handlers.atBottomReport {
-                let isAtBottom = distFromBottom <= 1.0
+                let isAtBottom = cur.y >= maxExt.y - 1
                 if atBottomStates[node.nodeId] != isAtBottom {
                     atBottomStates[node.nodeId] = isAtBottom
-                    dispatchScrollEndReport(onAtBottom, value: isAtBottom, at: now)
+                    dispatchScrollEndReport(onAtBottom, node: node, kind: .atBottom, value: isAtBottom, at: now)
                 }
             }
-
             if let farSpec = node.el.handlers.farFromBottomReport {
-                var thresholdHeight = vp.y
-                if let frameKey = farSpec.frameKey {
-                    var ancestor = node.parentIndex
-                    while let index = ancestor {
-                        let parent = flatNodes[index]
-                        if parent.key == frameKey {
-                            thresholdHeight = parent.targetRect.height
-                            break
-                        }
-                        ancestor = parent.parentIndex
-                    }
-                }
-                let layoutEnd = slice2State.scrollModes[path]?.hand.laid.map(Float.init) ?? maxExt.y
-                let isFar = min(maxExt.y, layoutEnd) - cur.y > max(farSpec.min, thresholdHeight)
+                let threshold = farFromBottomThreshold(i, minimum: farSpec.min, frameKey: farSpec.frameKey)
+                let layoutEnd = slice2State.scrollModes[path]?.hand.laid ?? maxExt.y
+                let isFar = min(maxExt.y, layoutEnd) - cur.y > Double(threshold)
                 if farFromBottomStates[node.nodeId] != isFar {
                     farFromBottomStates[node.nodeId] = isFar
-                    dispatchScrollEndReport(farSpec.handler, value: isFar, at: now)
+                    dispatchScrollEndReport(farSpec.handler, node: node, kind: .farFromBottom, value: isFar, at: now)
                 }
             }
-
-            dispatchScrollOffsetObserverIfChanged(for: node, at: cxSettings.scaledTime(at: now), instant: currentCommitInstant || cut)
+        }
+        guard afterPaint else { return }
+        for i in layoutObservers.scrollReports {
+            let node = flatNodes[i]
+            guard let spec = node.el.handlers.nearTopReport, !node.isHidden, !subtreeExiting(i) else { continue }
+            let near = preciseScrollOffset(path: node.path).y < Double(spec.threshold)
+            if nearTopStates[node.nodeId] != near {
+                nearTopStates[node.nodeId] = near
+                dispatchScrollEndReport(spec.handler, node: node, kind: .nearTop, value: near, at: now)
+            }
         }
     }
 
-    private func dispatchScrollEndReport(_ report: (inout State, Bool) -> Bool, value: Bool, at now: Double) {
+    private func dispatchScrollEndReport(_ report: (inout State, Bool) -> Bool, node: borrowing FlatNode,
+                                         kind: ScrollThresholdKind, value: Bool, at now: Double) {
+        // Swift's ordinary bottom reports have historically been synchronous.
+        // A retained viewport must drain its reports *before* the host arms
+        // the next pose, and headless captures settle between drawing and input.
+        if queuesGeometryReports || kind == .nearTop || node.el._cold?.retainedLayerSpec != nil {
+            pendingScrollThresholds.append((node.path, kind, value))
+            return
+        }
         let changed: Bool
         if let scope = turnScope {
             var scopedResult = false
             scope(&state) { scopedResult = report(&$0, value) }
             changed = scopedResult
         } else {
-            changed = report(&state, value)
+            changed = report(&turnState, value)
         }
         if changed { dirtyCommit(at: now, inputChange: false) }
     }
@@ -3380,7 +4097,9 @@ extension Runtime {
         instant: Bool = false,
         drawnOverride: Vec2? = nil
     ) {
-        guard node.el.handlers.onScrollOffset != nil || node.el.handlers.onScroll != nil else { return }
+        guard !node.isHidden, !subtreeExiting(node.index) else { return }
+        let chrome = node.el.handlers.scrollChrome
+        guard chrome != nil || node.el.handlers.onScrollOffset != nil || node.el.handlers.onScroll != nil else { return }
         let path = node.path
         let cur = scrollOffsets[path] ?? .zero
         let maxExt = scrollMaxExtents[path] ?? .zero
@@ -3401,31 +4120,57 @@ extension Runtime {
         }
         // The watcher reports the logical offset plus the room being held under a growth stack.
         let slack = slice2State.scrollSlacks[path]?.height ?? 0
-        let pos = ScrollPos(
+        var pos = ScrollPos(
             offset: Vec2(cur.x, cur.y + slack),
             max: maxExt,
             viewport: vp,
             drawn: drawn,
-            direction: node.flow == .rtl ? .rtl : .ltr
+            direction: node.flow == .rtl ? .rtl : .ltr,
+            source: takeScrollSource(path: path)
         )
+        pos.offset64 = preciseScrollOffset(path: path) + SIMD2(0, Double(slack))
+        pos.max64 = preciseScrollMax(path: path)
+        _ = chrome?.pollExpiredPoseHold(at: now)
+        let observer = node.el.handlers.onScrollOffset
+        let byHand = takeScrollHand(path: path)
         let isNewHandler = consumeNewScrollOffsetHandlerToken(path: path, token: node.el.handlers.onScrollOffsetToken)
-        if lastScrollOffsetReports[path] != pos || isNewHandler {
-            lastScrollOffsetReports[path] = pos
-            if let onScrollOffset = node.el.handlers.onScrollOffset {
-                dispatchScrollOffsetWithWatch(path: path, pos: pos, instant: instant, now: now, handler: onScrollOffset)
+        let notify = (observer != nil || node.el.handlers.onScroll != nil)
+            && (isNewHandler || !ScrollWatch.sameGeometry(lastScrollOffsetReports[path], pos))
+        // Record both decisions before callbacks. A user observer can update a
+        // Live read by the same viewport's chrome during this frame.
+        var chromeMoved: Bool?
+        if let chrome {
+            let watch: ScrollChromeWatch
+            if let current = scrollWatchBindings[path]?.chrome {
+                watch = current
+            } else {
+                watch = ScrollChromeWatch()
+                scrollWatchBindings[path, default: ScrollWatchBinding()].chrome = watch
             }
+            chromeMoved = watch.accept(pos, from: chrome as AnyObject, byHand: byHand)
+        }
+        if notify {
+            lastScrollOffsetReports[path] = pos
+            if let observer {
+                dispatchScrollOffsetWithWatch(path: path, pos: pos, instant: instant, now: now,
+                                              byHand: byHand, handler: observer)
+            }
+        }
+        if let chrome, let moved = chromeMoved {
+            ScrollWatch.withState(scrolled: moved, instant: instant, now: now) {
+                chrome.onNormalScroll(pos, scrolled: moved, instant: instant, now: now)
+            }
+        }
+        if notify {
             if let onScroll = node.el.handlers.onScroll {
-                var tx = makeTx(at: now)
+                var tx = makeTx(at: now, source: node.index)
                 if let scope = turnScope {
                     scope(&state) { s in onScroll(&s, pos, &tx) }
                 } else {
-                    onScroll(&state, pos, &tx)
+                    invokeInputHandler(&tx) { state, tx in onScroll(&state, pos, &tx) }
                 }
                 applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, liveOnlyLabel: "onScroll")
             }
-        } else if node.el.handlers.onScrollOffset != nil {
-            // A clamped hand movement is consumed even when there is no new position to tell.
-            scrollMovedByHand.remove(path)
         }
     }
 
@@ -3433,242 +4178,6 @@ extension Runtime {
         for i in layoutObservers.scrollReports {
             dispatchScrollOffsetObserverIfChanged(for: flatNodes[i], at: now, instant: instant)
         }
-    }
-
-    // MARK: - Paint-Time Sticky Push-Out Helpers
-
-    internal func computePaintStickyShift(
-        nodeIndex idx: Int,
-        parentStickyShift: Vec2,
-        presentedRectByNodeId: [NodeId: MotionRect],
-        ownLiveOffset: Vec2 = .zero
-    ) -> (shift: Vec2, parentShiftMag: Float) {
-        computeStickyShift(
-            nodeIndex: idx,
-            parentStickyShift: parentStickyShift,
-            nodes: flatNodes,
-            rectOf: { node in presentedRectByNodeId[node.nodeId] ?? node.targetRect },
-            ownLiveOffset: ownLiveOffset
-        )
-    }
-
-    /// Flattening stores the normal layout of a sticky element. Only an anchored
-    /// overlay needs its trigger's sticky position during the commit, before paint.
-    internal func stickyShiftForAnchor(_ index: Int, in nodes: [FlatNode], cache: inout [Int: Vec2]) -> Vec2 {
-        if let known = cache[index] { return known }
-        var chain: [Int] = []
-        var shift = Vec2.zero
-        var next: Int? = index
-        while let i = next {
-            if let known = cache[i] {
-                shift = known
-                break
-            }
-            chain.append(i)
-            let node = nodes[i]
-            if node.el.anchor != nil && !node.isSticky { break }
-            next = node.parentIndex
-        }
-        for i in chain.reversed() {
-            shift = computeStickyShift(nodeIndex: i, parentStickyShift: shift, nodes: nodes, rectOf: { $0.targetRect }).shift
-            cache[i] = shift
-        }
-        return shift
-    }
-
-    internal func computeStickyShift(
-        nodeIndex idx: Int,
-        parentStickyShift: Vec2,
-        nodes: [FlatNode],
-        rectOf: (FlatNode) -> MotionRect,
-        ownLiveOffset: Vec2 = .zero
-    ) -> (shift: Vec2, parentShiftMag: Float) {
-        let isSticky = nodes.withUnsafeBufferPointer { $0[idx].isSticky }
-        let held = scrollRequestsState.keeps.isEmpty
-            ? nil
-            : nodes.withUnsafeBufferPointer { buf in
-                let path = buf[idx].path
-                return scrollRequestsState.keeps.first(where: { $0.hold?.path == path })?.hold
-            }
-        guard held != nil || isSticky else {
-            return (parentStickyShift, max(abs(parentStickyShift.x), abs(parentStickyShift.y)))
-        }
-        let node = nodes[idx]
-        let effEdge: StickyEdge
-        let effInset: Float
-        let effTail: Bool
-        if let held {
-            effEdge = .top(held.inset)
-            effInset = held.inset
-            effTail = false
-        } else if let sticky = node.el.stickyConfig, let edge = sticky.edge {
-            effEdge = edge
-            effInset = sticky.inset
-            effTail = sticky.tail
-        } else {
-            return (parentStickyShift, max(abs(parentStickyShift.x), abs(parentStickyShift.y)))
-        }
-
-        let needsVertical: Bool
-        switch effEdge {
-        case .top, .bottom: needsVertical = true
-        case .left: needsVertical = false
-        }
-
-        let scrollIdx = needsVertical ? node.enclosingVScrollIndex : node.enclosingHScrollIndex
-        guard let sIdx = scrollIdx else {
-            return (parentStickyShift, max(abs(parentStickyShift.x), abs(parentStickyShift.y)))
-        }
-
-        let scrollNode = nodes[sIdx]
-        let scrollRect = rectOf(scrollNode)
-        let scrollClip = intersectRects(scrollRect, scrollNode.clipRect)
-
-        // Intersect scroll band across any outer scroll viewports on the same axis.
-        var bandTop = scrollClip.top
-        var bandBottom = scrollClip.bottom
-        var bandLeft = scrollClip.left
-        var bandRight = scrollClip.right
-        var ancestor = needsVertical ? scrollNode.enclosingVScrollIndex : scrollNode.enclosingHScrollIndex
-        while let index = ancestor {
-            let viewport = nodes[index]
-            let bounds = rectOf(viewport)
-            bandTop = max(bandTop, bounds.top)
-            bandBottom = min(bandBottom, bounds.bottom)
-            bandLeft = max(bandLeft, bounds.left)
-            bandRight = min(bandRight, bounds.right)
-            ancestor = needsVertical ? viewport.enclosingVScrollIndex : viewport.enclosingHScrollIndex
-        }
-
-        let rawRect = rectOf(node)
-        let shiftedElem = MotionRect.fromXYWH(
-            rawRect.x - ownLiveOffset.x + parentStickyShift.x,
-            rawRect.y - ownLiveOffset.y + parentStickyShift.y,
-            rawRect.width,
-            rawRect.height
-        )
-        // A left pin only moves a node that starts left of its band.
-        // A gutter already inside the band inherits its parent’s shift.
-        if !needsVertical && shiftedElem.left >= bandLeft + effInset {
-            return (parentStickyShift, max(abs(parentStickyShift.x), abs(parentStickyShift.y)))
-        }
-
-        // Immediate parent's inner box bounds sticky push-out, constrained by any growth row
-        // ancestor between parent and viewport (`sticky_frame_of` in `sticky.rs:516-543`).
-        var boxTop: Float
-        var boxBottom: Float
-        let boxLeft: Float
-        let boxRight: Float
-        if let pIdx = node.parentIndex {
-            let pNode = nodes[pIdx]
-            let pRect = rectOf(pNode)
-            let pad = pNode.el.layout.padding
-            let bdr = pNode.el.borderSides ?? Sides(
-                top: pNode.el.borderWidth,
-                right: pNode.el.borderWidth,
-                bottom: pNode.el.borderWidth,
-                left: pNode.el.borderWidth
-            )
-            if pIdx == sIdx {
-                let curScroll = scrollOffsets[pNode.path] ?? .zero
-                let contentW = max(pRect.width, scrollContentSizes[pNode.path]?.x ?? pRect.width)
-                let contentH = max(pRect.height, scrollContentSizes[pNode.path]?.y ?? pRect.height)
-                if pNode.flow == .rtl {
-                    boxLeft = pRect.right + curScroll.x - contentW + pad.left + bdr.left
-                    boxRight = pRect.right + curScroll.x - pad.right - bdr.right
-                } else {
-                    boxLeft = pRect.left - curScroll.x + pad.left + bdr.left
-                    boxRight = pRect.left - curScroll.x + contentW - pad.right - bdr.right
-                }
-                boxTop = pRect.top - curScroll.y + pad.top + bdr.top
-                boxBottom = pRect.top - curScroll.y + contentH - pad.bottom - bdr.bottom
-            } else {
-                boxLeft = pRect.left + pad.left + bdr.left + parentStickyShift.x
-                boxTop = pRect.top + pad.top + bdr.top + parentStickyShift.y
-                boxRight = pRect.right - pad.right - bdr.right + parentStickyShift.x
-                boxBottom = pRect.bottom - pad.bottom - bdr.bottom + parentStickyShift.y
-            }
-            // A virtual list's sticky section header sticks across its section (4cea3d170).
-            if case .top = effEdge, held == nil,
-               let section = virtualStickySectionBox(node: node, parent: pNode, origin: boxTop) {
-                boxTop = section.top
-                boxBottom = section.bottom
-            }
-            if needsVertical && pIdx != sIdx && (!growthRows.isEmpty || held != nil) {
-                var aCur: Int? = pIdx
-                var growthRowIdx: Int? = nil
-                while let aIdx = aCur, aIdx != sIdx {
-                    let aNode = nodes[aIdx]
-                    let isGrowthRow = growthRows["growth:\(aNode.path)"] != nil || growthRows["fold:\(aNode.path)"] != nil
-                    if isGrowthRow {
-                        if growthRowIdx == nil { growthRowIdx = aIdx }
-                        let aRect = rectOf(aNode)
-                        let aPad = aNode.el.layout.padding
-                        let aBdr = aNode.el.borderSides ?? Sides(
-                            top: aNode.el.borderWidth,
-                            right: aNode.el.borderWidth,
-                            bottom: aNode.el.borderWidth,
-                            left: aNode.el.borderWidth
-                        )
-                        boxTop = max(boxTop, aRect.top + aPad.top + aBdr.top + parentStickyShift.y)
-                        boxBottom = min(boxBottom, aRect.bottom - aPad.bottom - aBdr.bottom + parentStickyShift.y)
-                    }
-                    aCur = aNode.parentIndex
-                }
-                if held != nil {
-                    let rIdx = growthRowIdx ?? pIdx
-                    let rNode = nodes[rIdx]
-                    let rRect = rectOf(rNode)
-                    let rPad = rNode.el.layout.padding
-                    let rBdr = rNode.el.borderSides ?? Sides(
-                        top: rNode.el.borderWidth,
-                        right: rNode.el.borderWidth,
-                        bottom: rNode.el.borderWidth,
-                        left: rNode.el.borderWidth
-                    )
-                    let rPresentedContentBottom = rRect.bottom - rPad.bottom - rBdr.bottom + parentStickyShift.y
-                    let rUnclampedBottom = (slice2State.unclampedBottomByPath[rNode.path] ?? rRect.bottom) - rPad.bottom - rBdr.bottom
-                    let pUnclampedBottom = (slice2State.unclampedBottomByPath[pNode.path] ?? pRect.bottom) - pad.bottom - bdr.bottom
-                    boxTop = -.infinity
-                    boxBottom = rPresentedContentBottom - (rUnclampedBottom - pUnclampedBottom)
-                }
-            }
-        } else {
-            boxLeft = -.infinity
-            boxTop = -.infinity
-            boxRight = .infinity
-            boxBottom = .infinity
-        }
-
-        let bounds = StickyMath.FrameBounds(
-            bandTop: bandTop,
-            bandBottom: bandBottom,
-            boxTop: boxTop,
-            boxBottom: boxBottom,
-            bandLeft: bandLeft,
-            bandRight: bandRight,
-            boxLeft: boxLeft,
-            boxRight: boxRight
-        )
-        let localDelta = StickyMath.shift(
-            edge: effEdge,
-            inset: effInset,
-            tail: effTail,
-            elemRect: (
-                top: shiftedElem.top,
-                bottom: shiftedElem.bottom,
-                left: shiftedElem.left,
-                right: shiftedElem.right
-            ),
-            frame: bounds
-        )
-        let totalShift: Vec2
-        if needsVertical {
-            totalShift = Vec2(parentStickyShift.x, parentStickyShift.y + localDelta)
-        } else {
-            totalShift = Vec2(parentStickyShift.x + localDelta, parentStickyShift.y)
-        }
-        return (totalShift, max(abs(localDelta), max(abs(parentStickyShift.x), abs(parentStickyShift.y))))
     }
 
     internal func stepScrollSlacks(frameOut: FrameOutput, at now: Double) -> Bool {
@@ -3686,8 +4195,10 @@ extension Runtime {
             var slack = slice2State.scrollSlacks[path] ?? ScrollSlack.landed(window: (viewport.x, viewport.y))
             let pinned = wasPinnedToBottom.contains(path)
 
-            if !pinned && !slack.moving {
+            guard !vNode.isHidden, !subtreeExiting(i) else { continue }
+            if !pinned && slack.height == 0 && !slack.moving {
                 slack.edges = nil
+                slack.follow = false
                 slice2State.scrollSlacks[path] = slack
                 slice2State.scrollExtraYByPath[path] = 0
                 continue
@@ -3726,12 +4237,13 @@ extension Runtime {
 
             let stuckOff: Float?
             if pinned {
+                let end = Float(collapsedScrollTail(path: path, stackPath: cNode.path) ?? .infinity)
                 if wasHeld && (short <= 0.5 || lag - short >= -0.5) {
-                    stuckOff = scrollOverflow + lag
+                    stuckOff = min(end, scrollOverflow) + lag
                 } else if maxY > 0 {
-                    stuckOff = max(0, maxY + lag)
+                    stuckOff = max(0, min(end, maxY) + lag)
                 } else {
-                    let at = scrollOverflow + lag
+                    let at = min(end, scrollOverflow) + lag
                     stuckOff = at > 0 ? at : nil
                 }
             } else {
@@ -3742,32 +4254,46 @@ extension Runtime {
             slice2State.scrollHeldByPath[path] = abs(effOffset - bottomOff) < 0.5
 
             let grown = slice2State.growthGrownByScrollPath.removeValue(forKey: path) ?? 0
-            if let spec = cNode.el.growthSpec, !reducedMotion {
-                let cPrefix = cNode.path + "/"
-                let growing = slice2State.growthRowPathByKey.contains { (gKey, rp) in
-                    rp.hasPrefix(cPrefix) && (growthRows[gKey]?.track).map { $0.target > $0.h + (1.0 / 128.0) } == true
+            if let spec = cNode.el.growthSpec, !reducedMotion, !vNode.el.hasInstantChanges, !cNode.el.hasInstantChanges {
+                let growing: Bool
+                if let stack = growthStacks[cNode.path] {
+                    growing = growthStackGrowing(stack)
+                } else {
+                    let prefix = cNode.path + "/"
+                    growing = slice2State.growthRowPathByKey.contains { key, path in
+                        guard path.hasPrefix(prefix), let track = growthRows[key]?.track else { return false }
+                        return track.target > track.h + 1.0 / 128.0
+                    }
                 }
                 let prevSlackH = slack.track.h
                 let top = viewRect.top
                 let bottom = viewRect.bottom
-                if pinned {
-                    var h = slack.track.h - grown
-                    if let oldEdges = slack.edges, wasHeld, !slack.follow {
-                        let limit = cRect.top + cNode.targetRect.height - trailingSpace
-                        let b0 = short > 0.5 ? min(oldEdges.y, limit) : oldEdges.y
-                        let b1 = short > 0.5 ? min(bottom, limit) : bottom
-                        h += (b1 - b0) - max(0, top - oldEdges.x)
+                let previous = preciseScrollOffset(path: path).y
+                if !pinned {
+                    let folded = slack.fold(into: previous, maximum: preciseScrollMax(path: path).y)
+                    if folded != previous {
+                        var offset = scrollOffsets[path] ?? .zero
+                        offset.y = setPreciseScrollY(folded, path: path)
+                        scrollOffsets[path] = offset
                     }
-                    slack.track.h = max(0, h)
+                    slack.edges = SIMD2(top, bottom)
+                    slack.follow = false
+                    slack.stepped = false
+                    slice2State.scrollSlacks[path] = slack
+                    slice2State.scrollExtraYByPath[path] = slack.height
+                    if slack.height != 0 && !scrollCommands.released.contains(path) { anyMoving = true }
+                    continue
                 }
-                slack.edges = SIMD2<Float>(top, bottom)
-                if slack.follow
-                    && abs(top - vNode.targetRect.top) < 0.01
-                    && abs(bottom - vNode.targetRect.bottom) < 0.01 {
+                slack.stepEdges(SIMD2(top, bottom), held: wasHeld,
+                    short: short, limit: cRect.top + cNode.targetRect.height - trailingSpace,
+                    offset: curOff, grown: grown, growing: growing, now: now)
+                if slack.follow && (!scene.store.isAnimating(vNode.nodeId, Props.FRAME) ||
+                    (abs(top - vNode.targetRect.top) < 0.01 && abs(bottom - vNode.targetRect.bottom) < 0.01)) {
                     slack.follow = false
                 }
                 slack.settle(growing: growing, now: now, dt: dt, spec: spec)
                 slack.stepped = abs(slack.track.h - prevSlackH) > 1e-5
+                if slack.stepped { noteScrollSource(.programmatic, path: path) }
             } else {
                 slack = ScrollSlack.landed(window: slack.window)
             }
@@ -3793,7 +4319,12 @@ extension Runtime {
         for i in layoutObservers.focusSelected {
             let node = flatNodes[i]
             selectedPaths.insert(node.path)
-            if followsSelection && node.el.focusable && !node.effectiveInert && !lastFocusSelectedPaths.contains(node.path) {
+            // A roving group's selected member determines the Tab entry
+            // point. Mounting an already selected member must not take focus
+            // from another control. syncFollows handles a focused group, and
+            // Swift's explicit focus + reveal pair still tracks selection.
+            if followsSelection && node.el.focusable && !lastFocusSelectedPaths.contains(node.path)
+                && (node.el.isRevealSelected || findFocusGroupAncestor(of: i) == nil) && canFocusIndex(i) {
                 newFocus = i
             }
         }
@@ -3802,6 +4333,8 @@ extension Runtime {
         var revealPaths: Set<String> = []
         for i in layoutObservers.revealSelected {
             let node = flatNodes[i]
+            // Virtual containers reveal a row above, never the entire list.
+            if activeVirtualPaths.contains(node.path) { continue }
             revealPaths.insert(node.path)
             if followsSelection && !lastRevealSelectedPaths.contains(node.path) {
                 pendingScrollReveals.append(.intoView(scope: nil, key: node.key ?? node.path))

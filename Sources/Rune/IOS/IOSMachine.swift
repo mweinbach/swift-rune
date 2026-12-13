@@ -40,6 +40,7 @@ public enum IOSHostLinkState: Sendable, Equatable {
 public struct IOSHostState: Sendable, Equatable {
     public var surface: IOSHostSurface = .detached
     public var windowAttached = false
+    public var networkStatus: NetworkStatus?
     public var foreground = true
     public var active = true
     public var visible = false
@@ -50,12 +51,24 @@ public struct IOSHostState: Sendable, Equatable {
     public var dark = true
     public var accent: SystemAccent = .default
     public var reducedMotion = false
+    public var increasedContrast = false
+    public var reducedTransparency = false
+    public var boldText = false
+    public var buttonShapes = false
+    public var differentiateWithoutColor = false
+    public var invertColors = false
+    public var largeContentViewerEnabled = false
+    public var hourCycle: HourCycle?
+    public var displayFeatures: [DisplayFeature] = []
     public var textScale: Float = IOSLifecycle.defaultTextScale
     /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
     public var safeArea: SIMD4<Float> = .zero
     /// Software keyboard bottom overlap in logical points, separate from `safeArea`.
     public var keyboardInset: Float = 0
+    public var keyboardInsetAnimating = false
+    public var hovering = false
     public var touches = IOSTouchTracker()
+    internal var activeSamples: [UInt64: PointerTelemetry] = [:]
     /// Whether any hardware key or modifier is held (reported by the key router).
     public var hardwareKeysHeld = false
     public var terminated = false
@@ -103,14 +116,26 @@ public enum IOSHostEvent: Sendable, Equatable, IOSPumpEvent {
     case safeAreaChanged(SIMD4<Float>)
     /// Keyboard observer reported bottom keyboard overlap in points.
     case keyboardInsetChanged(Float)
+    case keyboardInsetAnimated(begin: Float, end: Float, duration: Float, curve: KeyboardCurve)
     /// Trait change reported a resolved light/dark style.
     case traitDarkChanged(Bool)
     /// `tintColorDidChange` / trait change resolved a light/dark UIKit tint colour.
     case tintChanged(SystemAccent)
     /// Reduce Motion status changed (or launch/foreground sync).
     case reduceMotionChanged(Bool)
+    case increasedContrastChanged(Bool)
+    case reducedTransparencyChanged(Bool)
+    case displayFeaturesChanged([DisplayFeature])
     /// Dynamic Type changed (`UIContentSizeCategory`).
     case textScaleChanged(Float)
+    case networkStatusChanged(NetworkStatus)
+    case boldTextChanged(Bool)
+    case buttonShapesChanged(Bool)
+    case differentiateWithoutColorChanged(Bool)
+    case invertColorsChanged(Bool)
+    case largeContentViewerEnabledChanged(Bool)
+    case hourCycleChanged(HourCycle)
+    case clockChanged(ClockChangeKind)
     /// The user tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     case scrollToTop
     /// `CADisplayLink` vsync callback (or fallback timer tick when `nil`) on the main thread.
@@ -122,9 +147,11 @@ public enum IOSHostEvent: Sendable, Equatable, IOSPumpEvent {
     /// One-shot timer scheduled by `.scheduleWakeAfter` fired.
     case wakeTimer(AttemptToken)
     /// One `UITouch` event in view points (`rawPhase` is the `UITouchPhase` raw value).
-    case touch(id: UInt64, rawPhase: Int, x: Float, y: Float, timeSecs: Double)
+    case touch(id: UInt64, rawPhase: Int, x: Float, y: Float, timeSecs: Double, telemetry: IOSTouchTelemetry = .init())
     /// The hardware key router reports whether any key or modifier is held.
     case hardwareKeysHeld(Bool)
+    case hover(rawState: Int, x: Float, y: Float, telemetry: IOSHoverTelemetry)
+    case hoverLeave
     /// The view is being torn down.
     case destroy
 
@@ -139,19 +166,34 @@ public enum IOSHostEffect: Sendable, Equatable {
     case setDark(Bool)
     case setAccent(SystemAccent)
     case setReduceMotion(Bool)
+    case setIncreasedContrast(Bool)
+    case setReducedTransparency(Bool)
+    case setDisplayFeatures([DisplayFeature])
     case setTextScale(Float)
+    case setNetworkStatus(NetworkStatus)
+    case setBoldText(Bool)
+    case setButtonShapes(Bool)
+    case setDifferentiateWithoutColor(Bool)
+    case setInvertColors(Bool)
+    case setLargeContentViewerEnabled(Bool)
+    case setHourCycle(HourCycle)
+    case clockChanged(ClockChangeKind)
     case setSafeArea(SIMD4<Float>)
     case setKeyboardInset(Float)
+    case animateKeyboardInset(target: Float, duration: Float, curve: KeyboardCurve)
     case setVisible(Bool)
     case setActive(Bool)
     case trimMemory(all: Bool, memoryWarning: Bool)
     case scrollToTop
     case willTerminate
-    case touch(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSecs: Double)
+    case touch(id: UInt64, phase: TouchPhase, x: Float, y: Float, timeSecs: Double,
+               kind: PointerKind = .touch, metrics: PointerMetrics? = nil)
     case startDisplayLink
     case stopDisplayLink
     case scheduleWakeAfter(attempt: AttemptToken, secs: Double)
     case keysLost
+    case pointerHover(x: Float, y: Float, telemetry: IOSHoverTelemetry)
+    case pointerLeave
     case drawFrame(targetTimestamp: Double?)
     case shutdown
 }
@@ -178,9 +220,18 @@ public enum IOSHostMachine {
         }
     }
 
+    private static func clearHover(_ state: inout IOSHostState, _ effects: inout [IOSHostEffect]) {
+        if state.hovering {
+            state.hovering = false
+            effects.append(.pointerLeave)
+        }
+    }
+
     private static func cancelActiveTouches(_ state: inout IOSHostState, _ effects: inout [IOSHostEffect]) {
         for id in state.touches.cancelAll() {
-            effects.append(.touch(id: id, phase: .cancelled, x: 0, y: 0, timeSecs: 0))
+            let previous = state.activeSamples.removeValue(forKey: id)
+            effects.append(.touch(id: id, phase: .cancelled, x: 0, y: 0, timeSecs: 0,
+                                  kind: previous?.kind ?? .touch, metrics: previous?.metrics))
         }
     }
 
@@ -191,20 +242,43 @@ public enum IOSHostMachine {
         }
     }
 
+    /// Notifications can arrive before the layer has a nonempty extent.
+    /// Remember the latest preference, but defer host work until attachment.
+    private static func preference<T: Equatable>(_ state: inout IOSHostState,
+        _ key: WritableKeyPath<IOSHostState, T>, _ value: T,
+        _ effect: IOSHostEffect, _ effects: inout [IOSHostEffect]) {
+        guard state[keyPath: key] != value else { return }
+        state[keyPath: key] = value
+        guard state.surface.isAttached else { return }
+        effects.append(effect)
+        ensureLinkRunning(&state, &effects)
+    }
+
     private static func pushAppearance(_ state: IOSHostState, _ effects: inout [IOSHostEffect]) {
         effects.append(.setDark(state.dark))
         effects.append(.setAccent(state.accent))
         effects.append(.setReduceMotion(state.reducedMotion))
+        effects.append(.setIncreasedContrast(state.increasedContrast))
+        effects.append(.setReducedTransparency(state.reducedTransparency))
+        effects.append(.setBoldText(state.boldText))
+        effects.append(.setButtonShapes(state.buttonShapes))
+        effects.append(.setDifferentiateWithoutColor(state.differentiateWithoutColor))
+        effects.append(.setInvertColors(state.invertColors))
         effects.append(.setTextScale(state.textScale))
+        if let cycle = state.hourCycle { effects.append(.setHourCycle(cycle)) }
+        effects.append(.setLargeContentViewerEnabled(state.largeContentViewerEnabled))
         effects.append(.setSafeArea(state.safeArea))
     }
 
     private static func attachSurface(_ state: inout IOSHostState, viewport: SIMD2<Float>, scale: Float,
                                       _ effects: inout [IOSHostEffect]) {
+        state.keyboardInsetAnimating = false
         state.surface = .attached(viewport: viewport, scale: scale)
         effects.append(.attachSurface(viewport: viewport, scale: scale))
         pushAppearance(state, &effects)
         effects.append(.setKeyboardInset(state.keyboardInset))
+        if !state.displayFeatures.isEmpty { effects.append(.setDisplayFeatures(state.displayFeatures)) }
+        if let status = state.networkStatus { effects.append(.setNetworkStatus(status)) }
         if state.foreground {
             state.visible = true
             effects.append(.setVisible(true))
@@ -247,6 +321,7 @@ public enum IOSHostMachine {
 
         case .windowDetached:
             state.windowAttached = false
+            clearHover(&state, &effects)
             cancelActiveTouches(&state, &effects)
             cancelHardwareKeys(&state, &effects)
             if state.link == .running || state.wakeTimer != nil { state.pendingWake = true }
@@ -257,6 +332,7 @@ public enum IOSHostMachine {
                 effects.append(.setVisible(false))
             }
             if state.surface.isAttached {
+                state.keyboardInsetAnimating = false
                 state.surface = .detached
                 effects.append(.detachSurface)
             }
@@ -295,6 +371,7 @@ public enum IOSHostMachine {
             let wasActive = state.active
             state.foreground = false
             state.active = false
+            clearHover(&state, &effects)
             cancelActiveTouches(&state, &effects)
             cancelHardwareKeys(&state, &effects)
             if state.link == .running || state.wakeTimer != nil { state.pendingWake = true }
@@ -354,10 +431,27 @@ public enum IOSHostMachine {
 
         case let .keyboardInsetChanged(raw):
             let next = IOSInsets.sanitizeKeyboardInset(raw)
-            if next != state.keyboardInset {
+            if next != state.keyboardInset || state.keyboardInsetAnimating {
+                state.keyboardInsetAnimating = false
                 state.keyboardInset = next
                 if state.surface.isAttached {
                     effects.append(.setKeyboardInset(next))
+                    ensureLinkRunning(&state, &effects)
+                }
+            }
+
+        case let .keyboardInsetAnimated(rawBegin, rawEnd, rawDuration, curve):
+            let begin = IOSInsets.sanitizeKeyboardInset(rawBegin)
+            let end = IOSInsets.sanitizeKeyboardInset(rawEnd)
+            let duration = IOSKeyboardGeometry.sanitizeAnimationDuration(Double(rawDuration))
+            let animate = duration > 0 && !state.reducedMotion
+            let snap = !animate && state.keyboardInsetAnimating
+            if end != state.keyboardInset || snap || (animate && begin != end) {
+                state.keyboardInset = end
+                state.keyboardInsetAnimating = animate && state.surface.isAttached
+                if state.surface.isAttached {
+                    effects.append(animate ? .animateKeyboardInset(target: end, duration: duration, curve: curve)
+                                           : .setKeyboardInset(end))
                     ensureLinkRunning(&state, &effects)
                 }
             }
@@ -380,6 +474,32 @@ public enum IOSHostMachine {
                 }
             }
 
+        case let .displayFeaturesChanged(raw):
+            let features = raw.map { $0.sanitized() }
+            if features != state.displayFeatures {
+                state.displayFeatures = features
+                effects.append(.setDisplayFeatures(features))
+                if state.surface.isAttached { ensureLinkRunning(&state, &effects) }
+            }
+
+        case let .increasedContrastChanged(increased):
+            if increased != state.increasedContrast {
+                state.increasedContrast = increased
+                if state.surface.isAttached {
+                    effects.append(.setIncreasedContrast(increased))
+                    ensureLinkRunning(&state, &effects)
+                }
+            }
+
+        case let .reducedTransparencyChanged(reduced):
+            if reduced != state.reducedTransparency {
+                state.reducedTransparency = reduced
+                if state.surface.isAttached {
+                    effects.append(.setReducedTransparency(reduced))
+                    ensureLinkRunning(&state, &effects)
+                }
+            }
+
         case let .reduceMotionChanged(reduced):
             if reduced != state.reducedMotion {
                 state.reducedMotion = reduced
@@ -387,6 +507,29 @@ public enum IOSHostMachine {
                     effects.append(.setReduceMotion(reduced))
                     ensureLinkRunning(&state, &effects)
                 }
+            }
+
+        case .boldTextChanged(let value):
+            preference(&state, \.boldText, value, .setBoldText(value), &effects)
+        case .buttonShapesChanged(let value):
+            preference(&state, \.buttonShapes, value, .setButtonShapes(value), &effects)
+        case .differentiateWithoutColorChanged(let value):
+            preference(&state, \.differentiateWithoutColor, value, .setDifferentiateWithoutColor(value), &effects)
+        case .invertColorsChanged(let value):
+            preference(&state, \.invertColors, value, .setInvertColors(value), &effects)
+        case .largeContentViewerEnabledChanged(let value):
+            preference(&state, \.largeContentViewerEnabled, value, .setLargeContentViewerEnabled(value), &effects)
+        case .hourCycleChanged(let value):
+            preference(&state, \.hourCycle, value, .setHourCycle(value), &effects)
+        case .clockChanged(let kind):
+            effects.append(.clockChanged(kind))
+
+        case let .networkStatusChanged(raw):
+            let status = raw.sanitized()
+            if status != state.networkStatus {
+                state.networkStatus = status
+                effects.append(.setNetworkStatus(status))
+                if state.surface.isAttached { ensureLinkRunning(&state, &effects) }
             }
 
         case let .textScaleChanged(raw):
@@ -410,6 +553,7 @@ public enum IOSHostMachine {
             }
 
         case let .frameDone(animating, wakeAfterSecs):
+            if !animating { state.keyboardInsetAnimating = false }
             guard state.canDraw else {
                 ensureLinkStopped(&state, &effects)
                 return effects
@@ -438,13 +582,29 @@ public enum IOSHostMachine {
                 ensureLinkRunning(&state, &effects)
             }
 
-        case let .touch(id, rawPhase, x, y, timeSecs):
+        case let .hover(rawState, x, y, telemetry):
+            guard state.surface.isAttached else { return effects }
+            switch rawState {
+            case 1, 2:
+                guard state.foreground, let p = IOSTouch.sanitizePoint(x, y) else { return effects }
+                state.hovering = true
+                effects.append(.pointerHover(x: p.x, y: p.y, telemetry: telemetry))
+            case 3, 4: clearHover(&state, &effects)
+            default: break
+            }
+        case .hoverLeave:
+            if state.surface.isAttached { clearHover(&state, &effects) }
+
+        case let .touch(id, rawPhase, x, y, timeSecs, telemetry):
             guard state.surface.isAttached,
                   let phase = IOSTouch.phase(fromRaw: rawPhase),
                   let point = IOSTouch.sanitizePoint(x, y),
                   state.touches.record(id, phase) else { return effects }
+            let sample = telemetry.sample(id: id)
+            state.activeSamples[id] = phase == .ended || phase == .cancelled ? nil : sample
             effects.append(.touch(id: id, phase: phase, x: point.x, y: point.y,
-                                  timeSecs: IOSTouch.sanitizeTimestamp(timeSecs)))
+                                  timeSecs: IOSTouch.sanitizeTimestamp(timeSecs),
+                                  kind: sample.kind, metrics: sample.metrics))
             ensureLinkRunning(&state, &effects)
 
         case let .hardwareKeysHeld(held):
@@ -461,10 +621,12 @@ public enum IOSHostMachine {
             state.visible = false
             state.windowAttached = false
             state.wakeTimer = nil
+            clearHover(&state, &effects)
             cancelActiveTouches(&state, &effects)
             cancelHardwareKeys(&state, &effects)
             ensureLinkStopped(&state, &effects)
             if state.surface.isAttached {
+                state.keyboardInsetAnimating = false
                 state.surface = .detached
                 effects.append(.detachSurface)
             }

@@ -1,4 +1,5 @@
 import { mountRuneDrop } from './rune-web-drop.mjs';
+import { encodePngAsync, writeClipboardImage } from './rune-clipboard-image.mjs';
 // Native clipboard events grant synchronous access for that action. A Rune button's
 // Tx clipboard request uses the Async Clipboard API during the originating user gesture,
 // falling back to a temporary off-screen `<textarea>` + `document.execCommand('copy')`
@@ -12,10 +13,16 @@ const MAX_DROP_TEXT = 1048576;
 const webFiles = new Map();
 let nextWebFile = 1;
 
+// Drop, paste and picker offers occupy one unsigned 32-bit namespace.
+export function allocateWebFileID() {
+    if (nextWebFile > 0xffffffff) throw new RangeError('Browser file ID space exhausted');
+    return nextWebFile++;
+}
+
 export function offerWebFiles(files) {
     const out = [];
     for (const file of [...(files ?? [])].slice(0, MAX_WEB_FILES)) {
-        const id = nextWebFile++;
+        const id = allocateWebFileID();
         webFiles.set(id, { file, claimed: false });
         out.push({ id, name: file.name ?? '', type: file.type ?? '', size: file.size ?? 0 });
     }
@@ -41,7 +48,9 @@ export function releaseWebFile(id) { webFiles.delete(id); }
 
 export async function readWebFile(id, max = MAX_IMAGE_BYTES) {
     const file = webFiles.get(id)?.file;
-    return file && file.size <= max ? new Uint8Array(await file.arrayBuffer()) : undefined;
+    if (!file || file.size > max || max < 0) return undefined;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return bytes.byteLength <= max ? bytes : undefined;
 }
 
 function base64(bytes) {
@@ -57,59 +66,71 @@ function isRasterImageType(type) {
     return t.startsWith('image/') && t !== 'image/svg+xml';
 }
 
-function findClipboardImageFile(items, files) {
-    const list = [...(items ?? [])];
-    const pngItem = list.find(i => i.kind === 'file' && String(i.type ?? '').toLowerCase() === 'image/png');
-    if (pngItem) return pngItem.getAsFile?.() ?? undefined;
-    const otherItem = list.find(i => i.kind === 'file' && isRasterImageType(i.type));
-    if (otherItem) return otherItem.getAsFile?.() ?? undefined;
-    if (files?.length) {
-        const fl = [...files];
-        return fl.find(f => String(f.type ?? '').toLowerCase() === 'image/png') ?? fl.find(f => isRasterImageType(f.type));
-    }
-    return undefined;
+function clipboardFiles(data) {
+    const direct = Array.from(data.files ?? []).filter(Boolean);
+    if (direct.length) return direct;
+    // Safari sometimes supplies DataTransferItems without populating FileList.
+    return Array.from(data.items ?? []).filter(item => item?.kind === 'file')
+        .map(item => item.getAsFile?.()).filter(Boolean);
 }
 
-// Decodes a non-PNG raster image blob (JPEG, WebP, GIF, AVIF, BMP, etc.) via `createImageBitmap`
-// and re-encodes it as PNG bytes within `MAX_IMAGE_PIXELS` and `maxBytes` (#2572).
+function findClipboardImageFile(files) {
+    return files.find(file => file.type?.toLowerCase() === 'image/png')
+        ?? files.find(file => isRasterImageType(file.type));
+}
+
+// Fit camera photos into a four-megapixel scratch canvas while preserving
+// aspect ratio. A very narrow image still needs at least one row and column.
+function fitTranscodeSize(width, height) {
+    const max = 4_000_000;
+    const scale = Math.min(1, Math.sqrt(max / (width * height)));
+    const w = Math.min(max, Math.max(1, Math.floor(width * scale)));
+    const h = Math.min(Math.floor(max / w), Math.max(1, Math.floor(height * scale)));
+    return [w, h];
+}
+
 async function transcodeImageToPng(win, doc, blob, maxBytes) {
     const createBitmap = win?.createImageBitmap ?? globalThis.createImageBitmap;
     if (typeof createBitmap !== 'function') return undefined;
-    let bitmap;
+    let bitmap, canvas;
     try {
-        bitmap = await createBitmap(blob);
-    } catch {
-        return undefined;
-    }
-    try {
-        const w = bitmap.width | 0, h = bitmap.height | 0;
-        if (w <= 0 || h <= 0 || w * h > MAX_IMAGE_PIXELS) return undefined;
-        let canvas, ctx;
+        bitmap = await createBitmap.call(win, blob);
+        const {width, height} = bitmap;
+        if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
+            width <= 0 || height <= 0 || width * height > MAX_IMAGE_PIXELS) return undefined;
+        let [w, h] = fitTranscodeSize(width, height);
         const Offscreen = win?.OffscreenCanvas ?? globalThis.OffscreenCanvas;
-        if (typeof Offscreen === 'function') {
-            canvas = new Offscreen(w, h);
-            ctx = canvas.getContext('2d');
-        } else if (typeof doc?.createElement === 'function') {
-            canvas = doc.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            ctx = canvas.getContext('2d');
+        canvas = typeof Offscreen === 'function' ? new Offscreen(w, h) : doc?.createElement?.('canvas');
+        if (!canvas) return undefined;
+        for (let attempt = 0; attempt < 2; ++attempt) {
+            if (canvas.width !== w) canvas.width = w;
+            if (canvas.height !== h) canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return undefined;
+            ctx.drawImage(bitmap, 0, 0, w, h);
+            if (canvas.convertToBlob || canvas.toBlob) {
+                const out = canvas.convertToBlob
+                    ? await canvas.convertToBlob({ type: 'image/png' })
+                    : await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+                if (!out?.size) return undefined;
+                if (out.size <= maxBytes) return new Uint8Array(await out.arrayBuffer());
+            } else {
+                const {data} = ctx.getImageData(0, 0, w, h);
+                const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+                const result = await encodePngAsync(w, h, bytes, false, maxBytes);
+                if (result.code !== 'too_large') return result.png;
+            }
+            if (w === 1 && h === 1) break;
+            w = Math.max(1, Math.floor(w / 2));
+            h = Math.max(1, Math.floor(h / 2));
         }
-        if (!ctx) return undefined;
-        ctx.drawImage(bitmap, 0, 0);
-        if (typeof canvas.convertToBlob === 'function') {
-            const out = await canvas.convertToBlob({ type: 'image/png' });
-            return out && out.size > 0 && out.size <= maxBytes ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        if (typeof canvas.toBlob === 'function') {
-            const out = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-            return out && out.size > 0 && out.size <= maxBytes ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        return undefined;
     } catch {
         return undefined;
     } finally {
-        bitmap.close?.();
+        bitmap?.close?.();
+        if (canvas) {
+            try { canvas.width = 0; canvas.height = 0; } catch {}
+        }
     }
 }
 
@@ -280,7 +301,7 @@ async function writeClipboard(win, doc, board, content) {
     writeClipboardFallback(doc, content.text ?? '');
 }
 
-export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}) {
+export function mountRuneClipboard(canvas, fields, send, take, signal, host = {}) {
     const doc = canvas.ownerDocument;
     const win = doc.defaultView;
     let writingEvent = null;
@@ -297,6 +318,7 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
         const { operation, content, id } = request;
         let reply;
         let writeError = null;
+        let writeCode;
         try {
             if (signal.aborted) return;
             if (operation === 'concealed') throw new Error('Browsers cannot own and expire a concealed clipboard item');
@@ -312,6 +334,7 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
                 const event = readingEvent;
                 if (!event) return;
                 reply = event.content;
+                event.reading = true;
                 const bytes = await normalizeImageToPngBytes(win, doc, event.image, MAX_IMAGE_BYTES);
                 if (bytes) reply.png = base64(bytes);
                 return;
@@ -323,6 +346,20 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
                     throw new win.DOMException('This clipboard request requires a user gesture', 'NotAllowedError');
                 if (!board) throw new Error('The browser clipboard requires a secure context');
                 reply = await readClipboard(win, doc, board, request.forms);
+            } else if (operation === 'writeImage') {
+                if (!win.navigator.userActivation?.isActive || !doc.hasFocus())
+                    throw new win.DOMException('This clipboard request requires a user gesture', 'NotAllowedError');
+                if (content?.png) {
+                    await writeClipboard(win, doc, board, content);
+                    return;
+                }
+                const extract = raw => host.clipboardImage?.(id, raw ? 1 : 2);
+                const check = code => {
+                    if (code) { writeCode = code; return false; }
+                    if (!host.clipboardImage?.(id, 0)) { writeCode = 'superseded'; return false; }
+                    return true;
+                };
+                await writeClipboardImage(extract, check, MAX_IMAGE_BYTES, win, signal);
             } else if (operation === 'write') {
                 if (!win.navigator.userActivation?.isActive || !doc.hasFocus())
                     throw new win.DOMException('This clipboard request requires a user gesture', 'NotAllowedError');
@@ -332,12 +369,17 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
             writeError = error;
             report(operation, error);
         } finally {
-            if ((operation === 'read' || operation === 'eventRead') && !signal.aborted) {
-                send({ kind: 'clipboardReply', key: id, clipboard: reply });
+            if (operation === 'read' || operation === 'eventRead') {
+                try {
+                    if (!signal.aborted) send({ kind: 'clipboardReply', key: id, clipboard: reply });
+                } finally {
+                    if (operation === 'eventRead') settleWebFiles(reply?.files);
+                }
             }
             // Copy acknowledgement event when request carries an ack id (#2744).
-            if (operation === 'write' && id != null && !signal.aborted) {
-                send({ kind: 'clipboardCopyAck', key: id, ok: !writeError, error: writeError?.message });
+            if (id != null && !signal.aborted &&
+                ['write', 'writeImage', 'unsupported', 'concealed'].includes(operation)) {
+                send({ kind: 'clipboardCopyAck', key: id, ok: !writeError, error: writeCode || writeError?.message });
             }
         }
     }
@@ -348,11 +390,15 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
         for (const request of requests) {
             // Event DataTransfer access expires when its listener returns. Navigator writes
             // and reads instead run in transaction order so a read can see the preceding write.
-            if (request.operation !== 'read' && request.operation !== 'write') {
+            if (request.operation !== 'read' && request.operation !== 'write' && request.operation !== 'writeImage') {
                 void perform(request);
                 continue;
             }
-            const result = pending ? pending.then(() => perform(request)) : perform(request);
+            // The deferred image data can outlive the gesture. Reserve the
+            // write immediately and keep later reads behind its completion.
+            const result = !pending ? perform(request)
+                : request.operation === 'writeImage' ? Promise.all([pending, perform(request)])
+                : pending.then(() => perform(request));
             pending = result;
             void result.finally(() => { if (pending === result) pending = null; });
         }
@@ -370,24 +416,28 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
         const data = event.clipboardData;
         if (!data) return;
         if (event.type === 'paste') {
-            const files = field !== 'password' ? offerWebFiles(data.files) : [];
+            const rawFiles = field !== 'password' ? clipboardFiles(data) : [];
+            const files = offerWebFiles(rawFiles);
             const content = {
                 text: data.getData('text/plain'),
                 html: field !== 'password' && data.getData('text/html') || undefined,
                 rtf: field !== 'password' && data.getData('text/rtf') || undefined,
                 ...(files.length ? { files } : {})
             };
-            const image = field !== 'password' ? findClipboardImageFile(data.items, data.files) : undefined;
+            const image = findClipboardImageFile(rawFiles);
             if (image && (String(image.type ?? '').toLowerCase() !== 'image/png' || image.size <= MAX_IMAGE_BYTES)) {
                 readingEvent = { image, content };
                 try {
                     if (send({ kind: 'clipboardPrepareImagePaste' })) {
+                        if (!readingEvent.reading) settleWebFiles(files);
                         event.preventDefault();
                         return;
                     }
+                } catch (error) {
+                    settleWebFiles(files);
+                    throw error;
                 } finally {
                     readingEvent = null;
-                    settleWebFiles(files);
                 }
             }
             try {
@@ -421,10 +471,15 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
         if (!isPassword && isRasterImageType(file.type)) {
             readingEvent = { image: file, content: { text: '', ...(files.length ? { files } : {}) } };
             try {
-                if (send({ kind: 'clipboardPrepareImagePaste' })) return;
+                if (send({ kind: 'clipboardPrepareImagePaste' })) {
+                    if (!readingEvent.reading) settleWebFiles(files);
+                    return;
+                }
+            } catch (error) {
+                settleWebFiles(files);
+                throw error;
             } finally {
                 readingEvent = null;
-                settleWebFiles(files);
             }
         }
         const isText = file.size <= MAX_DROP_TEXT && (file.type.startsWith('text/') || !file.type);
@@ -437,13 +492,13 @@ export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}
             settleWebFiles(files);
         }
     }
-    mountRuneDrop([canvas, ...(drop.surfaces ?? [])], {
+    mountRuneDrop([canvas, ...(host.surfaces ?? [])], {
         send,
-        dropState: drop.dropState,
-        point: drop.point,
+        dropState: host.dropState,
+        point: host.point,
         offer: offerWebFiles,
         settle: settleWebFiles,
-        isSurface: drop.isSurface,
+        isSurface: host.isSurface,
         fallbackEffect: () => (fields.activeEditor?.() ? 'copy' : 'none'),
         fallback: pasteDroppedFiles,
         signal,

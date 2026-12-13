@@ -114,8 +114,10 @@ public enum VideoTurn {
             case .askPoster(let at, let attempt):
                 port.askPoster(at: at, attempt: attempt)
             case .showPoster:
-                switch port.showPoster(nextId: { c.nextFrameId() }) {
-                case .success:
+                switch port.showPosterWithTime(nextId: { c.nextFrameId() }) {
+                case .success(let shown?):
+                    _ = VideoPhases.phaseStep(&c, .posterShown(shown))
+                case .success(nil):
                     break
                 case .failure(let err):
                     c.fail(err)
@@ -271,6 +273,9 @@ public protocol PhasePort {
     mutating func onMain() -> Bool
     mutating func takePoster() -> (AttemptToken, Result<VideoPhases.PhaseMeta, VideoPhases.PhaseError>)?
     mutating func showPoster(nextId: () -> UInt64) -> Result<Void, VideoPhases.PhaseError>
+    /// Presentation time of the picture actually pushed. A metadata-only
+    /// result leaves the currently displayed sample untouched.
+    mutating func showPosterWithTime(nextId: () -> UInt64) -> Result<Double?, VideoPhases.PhaseError>
     mutating func askPoster(at: Double, attempt: AttemptToken)
     mutating func makePlayer() -> Result<Double, VideoPhases.PhaseError>
     mutating func dropPlayer()
@@ -294,6 +299,9 @@ public protocol PhasePort {
 }
 
 public extension PhasePort {
+    mutating func showPosterWithTime(nextId: () -> UInt64) -> Result<Double?, VideoPhases.PhaseError> {
+        showPoster(nextId: nextId).map { nil }
+    }
     mutating func setOutputDevice(_ uid: String?) {}
     mutating func seekFastTo(_ at: Double) { seekTo(at) }
     mutating func snapForStep(attempt: AttemptToken, frames: Int32) -> Bool { false }

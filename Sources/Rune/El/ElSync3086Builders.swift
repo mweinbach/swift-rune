@@ -22,40 +22,32 @@ public struct TextGeometryLine: Sendable, Equatable, Hashable {
         self.carets = carets
     }
 
-    /// Caret `[x, y, h]` in the field's points before UTF-8 byte `at` of `content`.
-    /// A byte where one line ends and the next begins lands at the next line's start; the end of
-    /// the text lands on the last line.
-    internal static func caret(lines: [TextGeometryLine], content: String, at byteOffset: Int) -> SIMD3<Float>? {
-        let clamped = max(0, min(byteOffset, content.utf8.count))
-        let line = lines.first(where: { clamped >= $0.range.lowerBound && clamped < $0.range.upperBound })
-            ?? lines.last(where: { clamped >= $0.range.lowerBound && clamped <= $0.range.upperBound })
-        guard let line, line.rect.count >= 4, !line.carets.isEmpty else { return nil }
-        let startByte = max(0, min(line.range.lowerBound, content.utf8.count))
-        guard startByte <= clamped else { return nil }
-        let utf8 = content.utf8
-        let sIdx = utf8.index(utf8.startIndex, offsetBy: startByte)
-        let eIdx = utf8.index(utf8.startIndex, offsetBy: clamped)
-        let k = content[sIdx..<eIdx].unicodeScalars.count
-        let x = k < line.carets.count ? line.carets[k] : line.carets[line.carets.count - 1]
-        return SIMD3<Float>(x, line.rect[1], line.rect[3])
+    /// Geometry counts Unicode scalars. A UTF-8 byte inside a scalar is
+    /// not a cursor stop, even when it belongs to a combining sequence.
+    private func lineCaret(content: String, at byte: Int) -> SIMD3<Float>? {
+        let bytes = content.utf8
+        let end = min(byte, bytes.count)
+        guard rect.count >= 4, !carets.isEmpty, range.lowerBound >= 0,
+              range.lowerBound <= end else { return nil }
+        let scalars = content.unicodeScalars
+        guard let a = bytes.index(bytes.startIndex, offsetBy: range.lowerBound).samePosition(in: scalars),
+              let b = bytes.index(bytes.startIndex, offsetBy: end).samePosition(in: scalars) else { return nil }
+        let offset = scalars.distance(from: a, to: b)
+        return SIMD3<Float>(carets[min(offset, carets.count - 1)], rect[1], rect[3])
     }
 
-    /// Caret `[x, y, h]` after a run ending at UTF-8 byte `at`: where a line ends and the next
-    /// begins, returns the end of the line the run is on rather than the next line's start.
-    internal static func caretEnd(lines: [TextGeometryLine], content: String, at byteOffset: Int) -> SIMD3<Float>? {
-        let clamped = max(0, min(byteOffset, content.utf8.count))
-        guard let line = lines.first(where: { clamped > $0.range.lowerBound && clamped <= $0.range.upperBound }),
-              line.rect.count >= 4, !line.carets.isEmpty else {
-            return caret(lines: lines, content: content, at: clamped)
-        }
-        let startByte = max(0, min(line.range.lowerBound, content.utf8.count))
-        guard startByte <= clamped else { return nil }
-        let utf8 = content.utf8
-        let sIdx = utf8.index(utf8.startIndex, offsetBy: startByte)
-        let eIdx = utf8.index(utf8.startIndex, offsetBy: clamped)
-        let k = content[sIdx..<eIdx].unicodeScalars.count
-        let x = k < line.carets.count ? line.carets[k] : line.carets[line.carets.count - 1]
-        return SIMD3<Float>(x, line.rect[1], line.rect[3])
+    /// A shared byte resolves to the next line for an insertion caret.
+    internal static func caret(lines: [Self], content: String, at byte: Int) -> SIMD3<Float>? {
+        let line = lines.first { $0.range.contains(byte) } ??
+            lines.last { byte >= $0.range.lowerBound && byte <= $0.range.upperBound }
+        return line?.lineCaret(content: content, at: byte)
+    }
+
+    /// The end of a painted run stays on the line that contains the run.
+    internal static func caretEnd(lines: [Self], content: String, at byte: Int) -> SIMD3<Float>? {
+        guard let line = lines.first(where: { byte > $0.range.lowerBound && byte <= $0.range.upperBound })
+        else { return caret(lines: lines, content: content, at: byte) }
+        return line.lineCaret(content: content, at: byte)
     }
 }
 
@@ -129,11 +121,7 @@ public extension El {
     /// matching HTML `maxlength`: typing past the limit does nothing, pastes and IME commits trim
     /// to fit, and pre-existing longer text stays without growing.
     func maxLen(_ n: Int?) -> Self {
-        var copy = self
-        let clamped = n.map { max(0, $0) }
-        copy.ensureCold().fieldMaxLen = clamped
-        copy.handlers.fieldMaxLen = clamped
-        return copy
+        inputBudget(n.map(InputBudget.chars))
     }
 
     /// Mounts newly added elements in this element's subtree whole (as on frame 0) without running
@@ -180,10 +168,11 @@ public extension El {
         var copy = self
         if let prev = copy._cold?.trailingLastLine, prev.childIndex < copy.children.count {
             copy.children[prev.childIndex] = child
+            copy.refreshChildTraits()
             copy.ensureCold().trailingLastLine = TrailingLastLineSpec(gap: safeGap, childIndex: prev.childIndex)
         } else {
             let ord = copy.children.count
-            copy.children.append(child)
+            copy.pushChild(child)
             copy.ensureCold().trailingLastLine = TrailingLastLineSpec(gap: safeGap, childIndex: ord)
         }
         return copy
@@ -209,33 +198,20 @@ public extension El {
     /// Keeps UTF-8 byte range `range` of this text element on a single line (CSS `white-space: nowrap`
     /// semantics without replacing spaces with U+00A0; `El::no_wrap_range`, `#3048`).
     ///
-    /// Ignored on `textInput` or non-text elements, or when `range` is empty.
+    /// Field ranges refer to the bound edit's model bytes and follow display transforms.
     func noWrapRange(_ range: Range<Int>) -> Self {
-        guard !hasEditAccess, plainText != nil || richSpans != nil || liveText != nil else {
-            return self
-        }
-        guard range.lowerBound < range.upperBound else { return self }
-        var copy = self
-        let content = copy.authoredTextForNoWrap
-        var next = copy.textStyle.noWrapRanges
-        next.append(range)
-        copy.textStyle.noWrapRanges = TextNoWrap.sanitize(next, in: content)
-        return copy
+        noWrapRanges([range])
     }
 
-    /// Keeps each UTF-8 byte range in `ranges` on a single line (`El::no_wrap_ranges`, `#3048`).
-    ///
-    /// Ignored on `textInput` or non-text elements.
+    /// Keeps each UTF-8 byte range on a single line in a label or editable field.
     func noWrapRanges(_ ranges: [Range<Int>]) -> Self {
-        guard !hasEditAccess, !ranges.isEmpty,
-              plainText != nil || richSpans != nil || liveText != nil else {
+        guard !ranges.isEmpty, hasEditAccess || plainText != nil || richSpans != nil || liveText != nil else {
             return self
         }
         var copy = self
-        let content = copy.authoredTextForNoWrap
-        var next = copy.textStyle.noWrapRanges
-        next.append(contentsOf: ranges)
-        copy.textStyle.noWrapRanges = TextNoWrap.sanitize(next, in: content)
+        let next = textStyle.noWrapRanges + ranges.filter { !$0.isEmpty }
+        // Bound fields have no model string until the view resolves the lens.
+        copy.textStyle.noWrapRanges = hasEditAccess ? next : TextNoWrap.sanitize(next, in: authoredTextForNoWrap)
         return copy
     }
 }
@@ -260,7 +236,7 @@ internal extension El {
     }
 
     var fieldMaxLen: Int? {
-        _cold?.fieldMaxLen
+        _cold?.fieldInputBudget?.max
     }
 
     var textGeometryLines: [TextGeometryLine]? {

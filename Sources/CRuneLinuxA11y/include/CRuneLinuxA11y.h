@@ -15,14 +15,15 @@ typedef void (*RuneA11yAction)(void *, const char *target, int kind, const char 
 enum {
     RUNE_AX_PRESS = 1, RUNE_AX_FOCUS = 2, RUNE_AX_INCREMENT = 4, RUNE_AX_DECREMENT = 8,
     RUNE_AX_SET_TEXT = 16, RUNE_AX_SET_NUMBER = 32, RUNE_AX_SELECT_TEXT = 64, RUNE_AX_REPLACE_TEXT = 128,
-    RUNE_AX_SCROLL_INTO_VIEW = 256
+    RUNE_AX_SCROLL_INTO_VIEW = 256, RUNE_AX_SHOW_CONTEXT_MENU = 512
 };
 enum {
     RUNE_AX_DISABLED = 1 << 0, RUNE_AX_FOCUSABLE = 1 << 1, RUNE_AX_FOCUSED = 1 << 2,
     RUNE_AX_CHECKABLE = 1 << 3, RUNE_AX_CHECKED = 1 << 4, RUNE_AX_MIXED = 1 << 5,
     RUNE_AX_SELECTABLE = 1 << 6, RUNE_AX_SELECTED = 1 << 7, RUNE_AX_EXPANDABLE = 1 << 8,
     RUNE_AX_EXPANDED = 1 << 9, RUNE_AX_READ_ONLY = 1 << 10, RUNE_AX_BUSY = 1 << 11,
-    RUNE_AX_INVALID = 1 << 12, RUNE_AX_MODAL = 1 << 13, RUNE_AX_OFFSCREEN = 1 << 14
+    RUNE_AX_INVALID = 1 << 12, RUNE_AX_MODAL = 1 << 13, RUNE_AX_OFFSCREEN = 1 << 14,
+    RUNE_AX_RANGE = 1 << 15
 };
 
 typedef struct {
@@ -45,6 +46,9 @@ typedef struct {
 } RuneA11yTextCell;
 
 /* Calls run on the SDL host thread. Only wake is called on a background poll thread. */
+/* Reserve the application root before SDL's Wayland decoration plugin loads GTK.
+   Returns zero if the application already belongs to another toolkit. */
+int rune_ax_prepare(const char *title);
 RuneA11yWindow *rune_ax_open(const char *title, int visible, RuneA11yWake wake, void *context);
 /* The desktop setting, an attached reader, or an AT-SPI event listener requires a tree.
    The optional projection callback runs on the host thread before answering the first
@@ -64,6 +68,8 @@ void rune_ax_node(RuneA11yWindow *, const char *key, const char *parent_key, int
 /* Window-relative extents and visibility for an existing node. Both sparse calls ignore missing keys. */
 void rune_ax_geometry(RuneA11yWindow *, const char *key, int x, int y, int width, int height, int offscreen);
 void rune_ax_remove(RuneA11yWindow *, const char *key);
+/* Sorted pairs of Unicode scalar offsets, end exclusive. */
+void rune_ax_text_spelling(RuneA11yWindow *, const char *key, const int32_t *pairs, int count);
 void rune_ax_text_geometry(RuneA11yWindow *, const char *key, const RuneA11yTextCell *cells, int count);
 void rune_ax_end(RuneA11yWindow *);
 void rune_ax_announce(RuneA11yWindow *, const char *text, int assertive);

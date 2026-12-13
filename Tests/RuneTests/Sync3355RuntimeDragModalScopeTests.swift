@@ -88,15 +88,6 @@ private func scopeButton<S>(_ key: String) -> El<S> {
     el().key(key).size(120, 28).role(.button).label(key).focusable(true)
 }
 
-/// Assertions that need the S3 `A11y/MacOSAccessibility.swift` hook (the platform snapshot reads
-/// `a11yModalGatePath` / `a11yModalMemberPaths` and skips the modal state on scoped dialogs).
-private func expectingS3A11yHook(_ body: () -> Void) {
-    #if canImport(Darwin)
-    XCTExpectFailure("needs the S3 MacOSAccessibility.accessibilitySnapshot modal-scope hook", strict: false)
-    #endif
-    body()
-}
-
 final class Sync3355RuntimeDragModalScopeTests: XCTestCase {
 
     // `scoped_modal_isolates_host_pointer_hover_and_keeps_outside_interactive`
@@ -305,10 +296,8 @@ final class Sync3355RuntimeDragModalScopeTests: XCTestCase {
         XCTAssertNotNil(drawer, "scoped dialog in a11y tree")
         XCTAssertEqual(drawer?["role"] as? String, "dialog")
         XCTAssertNotNil(D.find(open, "modal-btn"), "modal child in a11y tree")
-        expectingS3A11yHook {
-            XCTAssertNil(D.find(open, "host-btn"), "host sibling hidden from a11y tree")
-            XCTAssertFalse(D.states(drawer).contains("modal"), "host-scoped dialog must not set window-wide modal state")
-        }
+        XCTAssertNil(D.find(open, "host-btn"), "host sibling hidden from a11y tree")
+        XCTAssertFalse(D.states(drawer).contains("modal"), "host-scoped dialog must not set window-wide modal state")
 
         d.update { s, _ in s.modal = false }
         d.frame(0)
@@ -594,9 +583,46 @@ final class Sync3355RuntimeDragModalScopeTests: XCTestCase {
         XCTAssertFalse(d.rt.hasFocus(), "scoped modal returning focus to nothing must stay unfocused across commits")
     }
 
-    // `scoped_modal_gates_key_layer_only_inside_host`: `El.keyLayer` (upstream 1e4bd1e79) is not in
-    // this base yet; host nodes are `effectiveInert`, so a key layer honouring inertness is
-    // inactive inside the host. Recorded as partial in the map; port the test with keyLayer.
+    func testScopedModalGatesKeyLayerOnlyInsideHost() {
+        struct S {
+            var outsideLayer = false
+            var drawerLayer = false
+            var log: [String] = []
+        }
+        let rt = Runtime(state: S(), viewport: Vec2(360, 260), pixelScale: 1) { state, _ in
+            func layer(_ name: String) -> El<S> {
+                col().key(name).size(80, 30).keyLayer { st, event, _ in
+                    guard event.key == .arrowDown else { return false }
+                    st.log.append(name)
+                    return true
+                }
+            }
+            var root: El<S> = col().sizeFull()
+            if state.outsideLayer { root = root.child(layer("outside-layer")) }
+            var drawer: El<S> = col().key("drawer").size(160, 100)
+                .modal(clickOutside: true) { _ in }
+                .modalScope("host")
+                .child(scopeButton("modal-btn").onKey { st, event, _ in
+                    guard event.key == .arrowDown else { return false }
+                    st.log.append("modal-btn")
+                    return true
+                })
+            if state.drawerLayer { drawer = drawer.child(layer("modal-layer")) }
+            return root.child(col().key("host").size(260, 180).child(layer("host-layer")).child(drawer))
+        }
+        let driver = ModalScopeDriver(rt)
+        driver.frame()
+        driver.press(.arrowDown)
+        XCTAssertEqual(rt.state.log, ["modal-btn"])
+        rt.update { state, _ in state.outsideLayer = true }
+        driver.frame()
+        driver.press(.arrowDown)
+        XCTAssertEqual(rt.state.log.last, "outside-layer")
+        rt.update { state, _ in state.drawerLayer = true }
+        driver.frame()
+        driver.press(.arrowDown)
+        XCTAssertEqual(rt.state.log.last, "modal-layer")
+    }
 }
 
 final class Sync3355RuntimeDragModalFocusReturnTests: XCTestCase {

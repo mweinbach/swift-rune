@@ -2613,33 +2613,32 @@ public enum RuneFXShaders: Sendable {
         "fx_\(kind.shaderName)_fragment"
     }
 
-    #if canImport(Metal)
-    public static var resourceBundle: Bundle { Bundle.module }
+    public static var resourceBundle: Bundle {
+        #if os(macOS)
+        return installedResources
+        #else
+        return .module
+        #endif
+    }
+    #if os(macOS)
+    private static let installedResources = Bundle.installedModule("RuneFX", fallback: .module)
+    #endif
 
-    public static var precompileEntries: [PrecompiledMetallib.ShaderEntry] {
+    public static var builtinShaderSources: [(name: String, source: String, requiredFunction: String)] {
         var entries = FxEffectKind.allCases.map { kind in
-            PrecompiledMetallib.ShaderEntry(
-                name: "fx_\(kind.shaderName)",
-                source: source(for: kind),
-                requiredFunction: "fx_vertex"
-            )
+            ("fx_\(kind.shaderName)", source(for: kind), "fx_vertex")
         }
-        entries.append(PrecompiledMetallib.ShaderEntry(
-            name: "fx_blur",
-            source: blurShader,
-            requiredFunction: "fx_blur_vertex"
-        ))
-        entries.append(PrecompiledMetallib.ShaderEntry(
-            name: "fx_mip",
-            source: mipShader,
-            requiredFunction: "fx_mip_vertex"
-        ))
-        entries.append(PrecompiledMetallib.ShaderEntry(
-            name: "fx_firesim",
-            source: fireSimShader,
-            requiredFunction: "fx_firesim_step_kernel"
-        ))
+        entries.append(("fx_blur", blurShader, "fx_blur_vertex"))
+        entries.append(("fx_mip", mipShader, "fx_mip_vertex"))
+        entries.append(("fx_firesim", fireSimShader, "fx_firesim_step_kernel"))
         return entries
+    }
+
+    #if canImport(Metal)
+    public static var precompileEntries: [PrecompiledMetallib.ShaderEntry] {
+        builtinShaderSources.map {
+            PrecompiledMetallib.ShaderEntry(name: $0.name, source: $0.source, requiredFunction: $0.requiredFunction)
+        }
     }
     #endif
 }

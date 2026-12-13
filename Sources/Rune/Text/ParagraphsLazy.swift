@@ -33,6 +33,14 @@ internal final class AsciiLine: @unchecked Sendable {
     let height: Float
     let empty: TextLayoutBox
 
+    /// Glyph advances come from differences of cumulative line offsets. Allow the rounding
+    /// of one pair of device-pixel coordinates at the end of the ASCII sample.
+    var fixedPitch: Bool {
+        guard let narrowest = advance.min() else { return false }
+        let coordinate = widest * Float(2 * advance.count)
+        return widest - narrowest <= max(0.0001, 2 * coordinate.ulp)
+    }
+
     init(advance: [Float], widest: Float, height: Float, empty: TextLayoutBox) {
         self.advance = advance
         self.widest = widest
@@ -267,7 +275,7 @@ extension TextSystem {
             let p = paragraphs[k]
             var pstyle = lazy.style
             pstyle.direction = p.flow
-            pstyle.textIndent = (k == 0) ? laid.textIndent : 0
+            pstyle.restrictLineLayout(to: k)
             st.shapedParagraphs += 1
             let textEnd = paragraphTextEnd(lazy.content, p.start, p.end)
             let l = layoutKeyed(text: String(decoding: lazy.content[p.start..<textEnd], as: UTF8.self), style: pstyle, maxWidth: laid.maxWidth, pixelScale: lazy.scale, emitGlyphs: false, keep: .owned, countAsRebreak: false)
@@ -293,7 +301,8 @@ extension TextSystem {
         let built = ParagraphLayout(paragraphs: paragraphs, width: width, fullWidth: fullWidth, height: Float(y), maxWidth: laid.maxWidth, align: laid.align, textIndent: laid.textIndent, shapedEpoch: currentFontEpoch, whole: laid.whole, keyed: laid.keyed, lazy: left ? lazy : nil, content: laid.content, style: laid.style, scale: laid.scale, forced: laid.forced, baseFont: laid.baseFont)
         let g = st.generation
         let shapedBytes = built.paragraphs.reduce(0) { $0 + ($1.shaped ? ($1.end - $1.start) : 0) }
-        st.cache[lazy.cacheKey] = ParagraphCacheEntry(built, used: g, textLen: shapedBytes + built.paragraphs.count * ParagraphState.paragraphRecordBytes / 64)
+        st.store(ParagraphCacheEntry(built, used: g,
+            textLen: shapedBytes + built.paragraphs.count * ParagraphState.paragraphRecordBytes / 64), for: lazy.cacheKey)
         if let l = st.lastParagraphs, l === laid { st.lastParagraphs = built }
         if let field, let f = st.fields[field], f.layout === laid { st.fields[field] = (built, g) }
         return (built, moved)

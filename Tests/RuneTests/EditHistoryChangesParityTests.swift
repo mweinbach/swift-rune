@@ -194,7 +194,7 @@ struct EditHistoryChangesParityTests {
     }
 
     /// `history.rs` `Meta::bytes` / `Change::bytes`: marks at `size_of::<MarkRange>()` (40), blocks
-    /// at `size_of::<Block>()` (2) and soft breaks at `size_of::<u32>()` (4), plus the texts.
+    /// at `size_of::<BlockRun>()` (12) and soft breaks at `size_of::<u32>()` (4), plus the texts.
     @Test("a step's bytes count marks, blocks and soft breaks at upstream's sizes")
     func stepBytesMatchUpstreamSizes() {
         let meta = TextEdit.HistoryMeta(
@@ -203,9 +203,12 @@ struct EditHistoryChangesParityTests {
             blocks: [.paragraph, .quote, .paragraph],
             softBreaks: [3]
         )
-        #expect(meta.byteCost == 2 * 40 + 3 * 2 + 1 * 4)
+        #expect(meta.blocks.runs.count == 1)
+        #expect(meta.byteCost == 2 * 40 + 1 * 12 + 1 * 4)
         let change = TextEdit.HistoryChange(at: 0, removed: "ab", inserted: "xyz", lens: (2, 3), before: meta, after: meta)
-        #expect(change.byteCost == 2 + 3 + 2 * meta.byteCost)
+        // Identical before/after arrays share storage in memory, never in serialized JSON.
+        #expect(change.byteCost == 2 + 3 + meta.byteCost)
+        #expect(change.jsonByteCost == 2 + 3 + 2 * (2 * 40 + 3 * 4 + 1 * 4))
     }
 
     /// History compares documents by bytes, as upstream's `str` equality does
@@ -271,11 +274,11 @@ struct EditHistoryChangesParityTests {
         secure.paste("a\tb\r\nc\u{2028}d")
         single.paste("a\tb\r\nc\u{2028}d")
         multi.paste("a\tb\r\nc\u{2028}d")
-        #expect(secure.text == "abcd")
-        #expect(single.text == "abcd")
+        #expect(secure.text == "a\tbcd")
+        #expect(single.text == "a\tbcd")
         #expect(multi.text == "a\tb\nc\u{2028}d")
         _ = single.applyIme(.commit("x\ny"))
-        #expect(single.text == "abcdxy")
+        #expect(single.text == "a\tbcdxy")
     }
 
     @Test("Standalone edits preserve authored paragraphs and choose a line mode when secured")

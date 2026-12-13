@@ -2041,7 +2041,15 @@ struct UpstreamSyncMotionTests {
             let off = Vec2(0.0031, -0.0027)
             scene.set(child, Props.OFFSET, off)
             _ = scene.frameAt(1.0 / 60.0)
-            let expectedOff = expected.translated(off)
+            // #5284 accumulates ancestor and local translations in Double before
+            // rounding each Swift edge. An intermediate Float loses one bit here.
+            let expectedOff = MotionRect(
+                left: Float(Double(pFrame.x) + Double(cFrame.left) + Double(off.x)),
+                top: Float(Double(pFrame.y) + Double(cFrame.top) + Double(off.y)),
+                right: Float(Double(pFrame.x) + Double(cFrame.right) + Double(off.x)),
+                bottom: Float(Double(pFrame.y) + Double(cFrame.bottom) + Double(off.y))
+            )
+            #expect(expectedOff != expected.translated(off))
             #expect(scene.exactRect(child) == expectedOff, "scale \(scale): exactRect includes offset")
 
             scene.shrinkToLive()

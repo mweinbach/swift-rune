@@ -58,6 +58,7 @@ private enum BundleContactConfig {
 
 private struct BundleMotionSummary {
     struct ElementPeak {
+        var firstSeen = 0
         var framesCount = 0
         var maxDistance: Float = -1
         var bestFrame = 0
@@ -65,14 +66,14 @@ private struct BundleMotionSummary {
     }
 
     var peaks: [UInt32: ElementPeak] = [:]
-    var jumps: [String] = []
+    var jumps = ""
 
     mutating func record(_ changes: [RewindChange], frame: Int, time: Double) {
         for change in changes {
             if change.jump {
-                jumps.append(String(format: "- frame %d (%.2f s): %@", frame, time, change.label()))
+                jumps += String(format: "- frame %d (%.2f s): %@\n", frame, time, change.label())
             }
-            var peak = peaks[change.id] ?? ElementPeak()
+            var peak = peaks[change.id] ?? ElementPeak(firstSeen: peaks.count)
             peak.framesCount += 1
             let distance = change.distance
             if distance > peak.maxDistance {
@@ -122,8 +123,17 @@ extension RewindClip {
         return intervals.isEmpty ? 1.0 / 60.0 : intervals[intervals.count / 2]
     }
 
-    private func jsonEscape(_ s: String) throws -> String {
-        String(decoding: try JSONEncoder().encode(s), as: UTF8.self)
+    private func appendJSONString(_ s: String, to output: inout String) {
+        output.append("\"")
+        for c in s.unicodeScalars {
+            switch c.value {
+            case 34: output += "\\\""
+            case 92: output += "\\\\"
+            case 0..<32: output += String(format: "\\u%04x", c.value)
+            default: output.unicodeScalars.append(c)
+            }
+        }
+        output.append("\"")
     }
 
     private func writeTraceJSONL(to url: URL, range: Range<Int>, hz: Double) throws -> BundleMotionSummary {
@@ -134,48 +144,59 @@ extension RewindClip {
         }
         let header = "{\"type\":\"header\",\"launch\":\"rune-rewind\",\"width\":\(number(viewport.x)),\"height\":\(number(viewport.y)),\"hz\":\(number(hz)),\"scale\":1,\"platform\":\"rune\",\"units\":\"pt\",\"clock\":\"wall\"}\n"
         var output = Data(header.utf8)
+        output.reserveCapacity(64 * 1024)
+        var metas = "", elems = "", gone = ""
         var summary = BundleMotionSummary()
         var described = [Bool](repeating: false, count: names.count)
         let startTime = time(range.lowerBound)
         do {
             try forEachFrameChanges(in: range) { k, changes in
                 summary.record(changes, frame: k, time: time(k))
-                var metas: [String] = []
-                var elems: [String] = []
-                var gone: [String] = []
+                metas.removeAll(keepingCapacity: true)
+                elems.removeAll(keepingCapacity: true)
+                gone.removeAll(keepingCapacity: true)
 
-                func emit(_ id: UInt32, rect: MotionRect, opacity: Float) throws {
+                func emit(_ id: UInt32, rect: MotionRect, opacity: Float) {
                     let index = Int(id)
                     let traceID = index + 1
                     if !described[index] {
-                        let label = try jsonEscape(name(id))
-                        metas.append("{\"id\":\(traceID),\"cls\":\"rune\",\"nm\":\(label),\"host\":\"rune\"}")
+                        if !metas.isEmpty { metas.append(",") }
+                        metas += "{\"id\":\(traceID),\"cls\":\"rune\",\"nm\":"
+                        appendJSONString(name(id), to: &metas)
+                        metas += ",\"host\":\"rune\"}"
                         described[index] = true
                     }
-                    elems.append("[\(traceID),\(fmtNum(rect.x)),\(fmtNum(rect.y)),\(fmtNum(rect.width)),\(fmtNum(rect.height)),\(fmtNum(opacity)),0,0]")
+                    if !elems.isEmpty { elems.append(",") }
+                    elems += "[\(traceID),\(number(rect.x)),\(number(rect.y)),\(number(rect.width)),\(number(rect.height)),\(number(opacity)),0,0]"
                 }
 
                 if k == range.lowerBound {
                     // The first row is independently replayable even when the selection starts mid-clip.
                     for (id, shot) in frame(k) {
-                        try emit(id, rect: shot.rect, opacity: shot.opacity)
+                        emit(id, rect: shot.rect, opacity: shot.opacity)
                     }
                 } else {
                     for change in changes.sorted(by: { $0.id < $1.id }) {
                         if let rect = change.toRect, let opacity = change.toOpacity {
-                            try emit(change.id, rect: rect, opacity: opacity)
+                            emit(change.id, rect: rect, opacity: opacity)
                         } else {
-                            gone.append(String(Int(change.id) + 1))
+                            if !gone.isEmpty { gone.append(",") }
+                            gone += String(Int(change.id) + 1)
                         }
                     }
                 }
 
-                var line = String(format: "{\"t\":%.3f,\"n\":1", (time(k) - startTime) * 1000)
-                if !metas.isEmpty { line += ",\"m\":[\(metas.joined(separator: ","))]" }
-                if !elems.isEmpty { line += ",\"e\":[\(elems.joined(separator: ","))]" }
-                if !gone.isEmpty { line += ",\"g\":[\(gone.joined(separator: ","))]" }
-                line += "}\n"
-                output.append(contentsOf: line.utf8)
+                output.append(contentsOf: String(format: "{\"t\":%.3f,\"n\":1", (time(k) - startTime) * 1000).utf8)
+                func field(_ prefix: String, _ values: String) {
+                    guard !values.isEmpty else { return }
+                    output.append(contentsOf: prefix.utf8)
+                    output.append(contentsOf: values.utf8)
+                    output.append(93) // ]
+                }
+                field(",\"m\":[", metas)
+                field(",\"e\":[", elems)
+                field(",\"g\":[", gone)
+                output.append(contentsOf: "}\n".utf8)
                 if output.count >= 64 * 1024 {
                     try handle.write(contentsOf: output)
                     output.removeAll(keepingCapacity: true)
@@ -203,11 +224,24 @@ extension RewindClip {
     }
 
     private func pickTiles(in range: Range<Int>) -> [Int] {
-        var picked = Array(range.filter { hasJump($0) }.prefix(BundleContactConfig.maxTiles))
-        var rest = range.filter { !hasJump($0) && activity($0) > 0 }
-        rest.sort { activity($0) > activity($1) }
-        let rem = max(0, BundleContactConfig.maxTiles - picked.count)
-        picked.append(contentsOf: rest.prefix(rem))
+        let limit = BundleContactConfig.maxTiles
+        var picked = Array(range.lazy.filter { hasJump($0) }.prefix(limit))
+        let need = limit - picked.count
+        if need > 0 {
+            // The sheet can only include twelve tiles. Keep a bounded list
+            // and let earlier frames win ties, even on long recordings.
+            var best: [(index: Int, score: Float)] = []
+            best.reserveCapacity(need)
+            for k in range where !hasJump(k) {
+                let score = activity(k)
+                guard score > 0 else { continue }
+                let i = best.firstIndex(where: { $0.score < score }) ?? best.count
+                if i == need { continue }
+                if best.count == need { best.removeLast() }
+                best.insert((k, score), at: i)
+            }
+            picked.append(contentsOf: best.map(\.index))
+        }
         if picked.isEmpty {
             picked.append(max(0, range.upperBound - 1))
         }
@@ -315,6 +349,7 @@ extension RewindClip {
         tiles: [Int]
     ) -> String {
         var s = "# Rewind clip\n\n"
+        s.reserveCapacity(512)
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedNote.isEmpty {
             let quoted = trimmedNote.replacingOccurrences(of: "\n", with: "\n> ")
@@ -330,20 +365,23 @@ extension RewindClip {
 
         if !motion.jumps.isEmpty {
             s += "## Jumps\n\nMoved much further in one frame than in the frames either side.\n\n"
-            s += motion.jumps.joined(separator: "\n") + "\n\n"
+            s += motion.jumps + "\n"
         }
 
-        let movedMost = motion.peaks
-            .sorted { lhs, rhs in
-                if lhs.value.maxDistance != rhs.value.maxDistance {
-                    return lhs.value.maxDistance > rhs.value.maxDistance
-                }
-                return lhs.key < rhs.key
-            }
-            .prefix(12)
+        var movedMost: [BundleMotionSummary.ElementPeak] = []
+        movedMost.reserveCapacity(12)
+        for peak in motion.peaks.values {
+            let i = movedMost.firstIndex {
+                peak.maxDistance > $0.maxDistance ||
+                    (peak.maxDistance == $0.maxDistance && peak.firstSeen < $0.firstSeen)
+            } ?? movedMost.count
+            if i == 12 { continue }
+            if movedMost.count == 12 { movedMost.removeLast() }
+            movedMost.insert(peak, at: i)
+        }
         if !movedMost.isEmpty {
             s += "## Moved most\n\n"
-            for (_, peak) in movedMost {
+            for peak in movedMost {
                 s += "- \(peak.bestLabel) at frame \(peak.bestFrame) (changed in \(peak.framesCount) frames)\n"
             }
             s += "\n"
@@ -458,9 +496,10 @@ extension RewindScrubber {
             }
 
         var markChildren: [El<State>] = []
-        let shown = clip.frame(k)
-        for (id, shot) in shown where !changedIds.contains(id) {
+        var pickedUnchanged: MotionRect?
+        for (id, shot) in clip.frame(k) where !changedIds.contains(id) {
             let r = shot.rect
+            if id == pickedId { pickedUnchanged = r }
             markChildren.append(
                 el()
                     .key("rewind-el-\(id)")
@@ -514,9 +553,7 @@ extension RewindScrubber {
             markChildren.append(labelRow)
         }
 
-        if let pid = pickedId, !changedIds.contains(pid),
-           let match = shown.first(where: { $0.id == pid }) {
-            let r = match.snapshot.rect
+        if let r = pickedUnchanged {
             markChildren.append(
                 el()
                     .key("rewind-picked")
@@ -591,13 +628,12 @@ extension RewindScrubber {
     ) -> El<State> {
         let theme = Tok.theme(dark: true)
         let sel = selection
-        let moved = changes.filter { $0.fromRect != nil && $0.toRect != nil }.count
-        var facts = [
-            String(format: "%+.2f s", clip.time(k)),
-            "frame \(k + 1) of \(max(1, clip.len))"
-        ]
-        if moved > 0 { facts.append("\(moved) moved") }
-        if sel.count > 1 { facts.append("\(sel.count) frames selected") }
+        let moved = changes.lazy.filter { $0.fromRect != nil && $0.toRect != nil }.count
+        var facts = String(format: "%+.2f s", clip.time(k))
+        facts.reserveCapacity(64)
+        facts += "  ·  frame \(k + 1) of \(max(1, clip.len))"
+        if moved > 0 { facts += "  ·  \(moved) moved" }
+        if sel.count > 1 { facts += "  ·  \(sel.count) frames selected" }
 
         let trackW = max(1.0, w - ScrubMetrics.pad * 2.0)
         let len = max(1, clip.len)
@@ -692,7 +728,7 @@ extension RewindScrubber {
                 }
             }
 
-        let factsText: El<State> = text(facts.joined(separator: "  ·  "))
+        let factsText: El<State> = text(facts)
             .font(Tok.Typography.monoCaption)
             .color(theme.textSecondary)
         var controls: El<State> = row()

@@ -12,6 +12,7 @@ struct RuneUiaTextContent {
     std::wstring text;
     std::vector<int> characters;  // UTF-16 insertion offsets, including 0 and the end.
     std::vector<RuneUiaTextCell> cells;
+    std::vector<int> spelling; // Nonoverlapping UTF-16 [start, end) pairs.
     bool valueOnly = false;
     std::vector<int> lineStarts{0}; // Character indices, one per shaped text run.
     RuneUiaWordBreaks wordBreaks = nullptr;

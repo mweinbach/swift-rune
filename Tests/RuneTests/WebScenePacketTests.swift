@@ -321,6 +321,7 @@ import RuneRef
         for (index, event) in [
             #"{"kind":"key","code":"KeyS","key":"o","shift":true}"#,
             #"{"kind":"key","code":"KeyS","key":"o","shift":true,"repeated":true}"#,
+            #"{"kind":"key","code":"KeyS","key":"o","shift":true,"repeat":true}"#,
             #"{"kind":"keyup","code":"KeyS","key":"o","shift":true}"#,
             #"{"kind":"focuslost"}"#
         ].enumerated() {
@@ -328,11 +329,26 @@ import RuneRef
         }
         let shift = Mods(shift: true)
         #expect(host.runtime.state == [
-            .key(key: .keyS, mods: shift, pressed: true, repeat: false),
-            .key(key: .keyS, mods: shift, pressed: true, repeat: true),
-            .key(key: .keyS, mods: shift, pressed: false, repeat: false),
+            .key(key: .keyS, mods: shift, pressed: true, repeat: false, text: "o", consumedMods: shift),
+            .key(key: .keyS, mods: shift, pressed: true, repeat: true, text: "o", consumedMods: shift),
+            .key(key: .keyS, mods: shift, pressed: true, repeat: true, text: "o", consumedMods: shift),
+            .key(key: .keyS, mods: shift, pressed: false, repeat: false, text: nil, consumedMods: Mods()),
             .focusLost
         ])
+    }
+
+    @MainActor @Test func modifierSnapshotsRecognizeBothBridgesAndDoNotTurnAltGrIntoAShortcut() {
+        let host = WebAppHost(spec: AppSpec(title: "Modifiers", size: Vec2(64, 64), state: ()) { _, _ in el() })
+        let session = WebBrowserSession(host)
+        func modifiers(_ event: String) -> Mods {
+            _ = session.send(Data(event.utf8), at: 0)
+            return host.keyModifierState.mods
+        }
+        #expect(modifiers(#"{"kind":"mods","meta":true}"#) == Mods(cmd: true, logo: true))
+        #expect(modifiers(#"{"kind":"mods","meta":true,"cmd":false}"#) == .none)
+        #expect(modifiers(#"{"kind":"mods","ctrl":true,"alt":true,"altGraph":true}"#) == .none)
+        #expect(modifiers(#"{"kind":"mods","ctrl":true}"#) == Mods(ctrl: true, cmd: true))
+        #expect(modifiers(#"{"kind":"focuslost"}"#) == .none)
     }
 
     @MainActor @Test func browserWindowFocusRecolorsSelectionAndDeliversOneKeyLoss() throws {
@@ -374,8 +390,11 @@ import RuneRef
         let host = WebAppHost(spec: spec)
         host.updatePreferences(dark: false, reducedMotion: true, increasedContrast: true, hover: false, coarse: true)
         #expect(!host.runtime.systemDark)
-        #expect(host.runtime.reducedMotion)
+        #expect(host.runtime.systemReducedMotion())
         #expect(host.runtime.touchControls())
+        // The view resolves the effective setting when the preference is committed.
+        _ = host.renderScene(at: 0)
+        #expect(host.runtime.reducedMotion)
         // Changing DPR can preserve the physical surface size and still change its logical layout.
         #expect(host.resize(cssSize: (100, 50), reportedPixels: (200, 100), scale: 2))
         #expect(host.runtime.windowViewport() == Vec2(100, 50))
@@ -383,6 +402,8 @@ import RuneRef
         let fixed = WebAppHost(spec: spec, dark: false, forceReducedMotion: true)
         fixed.updatePreferences(dark: true, reducedMotion: false, increasedContrast: false, hover: true, coarse: false)
         #expect(!fixed.runtime.systemDark)
+        #expect(fixed.runtime.systemReducedMotion())
+        _ = fixed.renderScene(at: 0)
         #expect(fixed.runtime.reducedMotion)
     }
 

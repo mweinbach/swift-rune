@@ -89,16 +89,19 @@ internal enum AppleKeychainCredentials {
         _ ops: Ops,
         service: String,
         account: String,
-        secret: [UInt8]
+        secret: [UInt8],
+        exact: Bool = false
     ) throws {
-        let query: [AppleKeychainKey: AppleKeychainValue] = [
+        var query: [AppleKeychainKey: AppleKeychainValue] = [
             .itemClass: .genericPassword,
             .attrService: .string(service),
         ]
-        let changes: [AppleKeychainKey: AppleKeychainValue] = [
-            .attrAccount: .string(account),
-            .valueData: .data(secret),
-        ]
+        var changes: [AppleKeychainKey: AppleKeychainValue] = [.valueData: .data(secret)]
+        if exact {
+            query[.attrAccount] = .string(account)
+        } else {
+            changes[.attrAccount] = .string(account)
+        }
         let updateCode = ops.secItemUpdate(query: query, changes: changes)
         if updateCode != AppleKeychainStatus.itemNotFound {
             if case .failure(let err) = AppleKeychainStatus.mapStatus("SecItemUpdate", updateCode) {
@@ -120,15 +123,17 @@ internal enum AppleKeychainCredentials {
 
     static func readWith<Ops: AppleKeychainOps>(
         _ ops: Ops,
-        service: String
+        service: String,
+        account: String? = nil
     ) throws -> Credential? {
-        let query: [AppleKeychainKey: AppleKeychainValue] = [
+        var query: [AppleKeychainKey: AppleKeychainValue] = [
             .itemClass: .genericPassword,
             .attrService: .string(service),
             .returnData: .boolTrue,
             .returnAttributes: .boolTrue,
             .matchLimit: .matchLimitOne,
         ]
+        if let account { query[.attrAccount] = .string(account) }
         let (code, result) = ops.secItemCopyMatching(query: query)
         if code == AppleKeychainStatus.itemNotFound {
             return nil
@@ -142,37 +147,38 @@ internal enum AppleKeychainCredentials {
         return Credential(account: result.account ?? "", secret: result.secret ?? [])
     }
 
+    @discardableResult
     static func deleteWith<Ops: AppleKeychainOps>(
         _ ops: Ops,
-        service: String
-    ) throws {
+        service: String,
+        account: String? = nil
+    ) throws -> Bool {
         var query: [AppleKeychainKey: AppleKeychainValue] = [
             .itemClass: .genericPassword,
             .attrService: .string(service),
         ]
-        if ops.usesMatchLimitAllOnDelete {
+        if let account {
+            query[.attrAccount] = .string(account)
+        } else if ops.usesMatchLimitAllOnDelete {
             query[.matchLimit] = .matchLimitAll
         }
         let code = ops.secItemDelete(query: query)
-        if code == AppleKeychainStatus.itemNotFound {
-            return
-        }
-        if case .failure(let err) = AppleKeychainStatus.mapStatus("SecItemDelete", code) {
-            throw err
-        }
+        if code == AppleKeychainStatus.itemNotFound { return false }
+        try AppleKeychainStatus.mapStatus("SecItemDelete", code).get()
+        return true
     }
 
     #if canImport(Security)
-    static func write(service: String, account: String, secret: [UInt8]) throws {
-        try writeWith(RealAppleKeychainOps(), service: service, account: account, secret: secret)
+    static func write(service: String, account: String, secret: [UInt8], exact: Bool) throws {
+        try writeWith(RealAppleKeychainOps(), service: service, account: account, secret: secret, exact: exact)
     }
 
-    static func read(service: String) throws -> Credential? {
-        try readWith(RealAppleKeychainOps(), service: service)
+    static func read(service: String, account: String?) throws -> Credential? {
+        try readWith(RealAppleKeychainOps(), service: service, account: account)
     }
 
-    static func delete(service: String) throws {
-        try deleteWith(RealAppleKeychainOps(), service: service)
+    static func delete(service: String, account: String?) throws -> Bool {
+        try deleteWith(RealAppleKeychainOps(), service: service, account: account)
     }
     #endif
 }

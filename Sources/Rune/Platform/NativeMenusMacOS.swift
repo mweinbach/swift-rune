@@ -14,6 +14,7 @@ public enum RuneDefaultMacMenus {
     private static var pendingAppMenu: NSMenu?
     private static var hiddenStandardAbout: NSMenuItem?
     private static var barWait = MenuBarWait()
+    internal static var isWaitingForBar: Bool { barWait.waits }
     private static var needsLaunchSettle = false
 
     /// App's display name for About / Hide / Quit (`CFBundleDisplayName` -> `CFBundleName` -> `processName`, `#1400`, `#1655`).
@@ -26,6 +27,48 @@ public enum RuneDefaultMacMenus {
             }
         }
         return ProcessInfo.processInfo.processName
+    }
+
+    /// A regular app's menu can wait for the first frame. The opt-in
+    /// is recorded even when false so an untouched default menu still
+    /// receives the standard Edit and Window commands.
+    static func prepareLaunch(_ app: NSApplication, activation: MacOSLaunchActivation, standard: Bool) {
+        guard activation.policy == .regular else { return }
+        if MacOSLaunchPolicy.waitsForMenu(activation: activation) {
+            beginLaunchBarWait()
+            barWait.standard(standard)
+        } else {
+            _ = ensure(app)
+            if standard || isWinitDefault(app) { addStandardMenus(app) }
+        }
+    }
+
+    /// If a window was already ordered in, AppKit missed the chance to put
+    /// it in the Window menu. Preserve startup ordering among sibling windows.
+    @discardableResult
+    static func submittedFirstFrame(in window: NSWindow?) -> Bool {
+        guard isWaitingForBar else { return false }
+        let app = NSApplication.shared
+        endLaunchBarWait(app)
+        if let window, window.isVisible, !window.isExcludedFromWindowsMenu {
+            app.changeWindowsItem(window, title: window.title, filename: false)
+        }
+        return true
+    }
+
+    /// A hidden launch or a first frame held for a drawable still owes the
+    /// app a menu. Finish after the launch callbacks have run this turn.
+    static func finishLaunch() {
+        DispatchQueue.main.async {
+            endLaunchBarWait()
+            settleAfterLaunch()
+        }
+    }
+
+    /// Discard an unclaimed wait on an early error in an embedded application.
+    static func cancelLaunch() {
+        _ = barWait.end()
+        needsLaunchSettle = false
     }
 
     /// Defers menu-bar creation during launch until the first frame is submitted (`bar_wait.rs`, `#1717`).
@@ -53,6 +96,7 @@ public enum RuneDefaultMacMenus {
     /// Preserves any existing menu bar, or installs the default macOS app menu ending in ⌘Q.
     @discardableResult
     public static func ensure(_ app: NSApplication = .shared) -> NSMenu {
+        if isWaitingForBar { endLaunchBarWait(app) }
         if let root = app.mainMenu {
             return root
         }
@@ -390,10 +434,19 @@ public enum RuneStandardMenuRouter {
         guard let event = NSApp.currentEvent, event.type == .keyDown else {
             return false
         }
-        guard let dispatch = activeNativeKeyDispatcher?() else {
-            return false
+        return deferEvent(event, run)
+    }
+
+    static func deferEvent(_ event: NSEvent, _ run: @escaping @MainActor () -> Void) -> Bool {
+        guard let window = NSApp.keyWindow, !(window is NSPanel),
+              event.windowNumber == 0 || event.windowNumber == window.windowNumber,
+              let view = window.firstResponder as? any MacWindowInputView,
+              let dispatch = activeNativeKeyDispatcher?() else { return false }
+        if let client = view as? any NSTextInputClient, client.hasMarkedText() {
+            view.inputContext?.discardMarkedText()
+            client.unmarkText()
         }
-        let handled = dispatch(event)
+        let handled = KeyFallback.$native.withValue(.menu) { dispatch(event) }
         if !handled {
             run()
         }
@@ -435,15 +488,16 @@ public enum RuneStandardMenuRouter {
         }
 
         let route = standard.route(hasButton: hasButton, current: currentSnapshot)
-        let handled: Bool
-        if route.current, let ev = currentEvent {
-            handled = dispatchNativeEvent(ev)
-        } else {
+        let repeating = currentEvent?.type == .keyDown && currentEvent?.isARepeat == true
+        let pending: KeyFallback? = route.thenButton && !repeating
+            ? (standard.role == .close ? .close : .minimize) : nil
+        let handled = KeyFallback.$native.withValue(pending) {
+            if route.current, let ev = currentEvent { return dispatchNativeEvent(ev) }
             let mods = Mods(shift: standard.shift, ctrl: false, alt: false, cmd: true, logo: false)
-            handled = dispatchKeyEvent(KeyEvent(key: .command(standard.key), mods: mods))
+            return dispatchKeyEvent(KeyEvent(key: .command(standard.key), mods: mods))
         }
 
-        if !handled && route.thenButton, let window {
+        if !handled && pending != nil, let window {
             reenteringButton = true
             defer { reenteringButton = false }
             switch standard.role {
@@ -488,6 +542,12 @@ public final class RuneNativeMenuTarget: NSObject {
         }
     }
 
+    internal func forwardRepeat(_ event: NSEvent) -> Bool {
+        guard keysFirst, isEnabledFlag else { return false }
+        let id = itemId, callback = handler
+        return RuneStandardMenuRouter.deferEvent(event) { callback(id) }
+    }
+
     @objc public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         isEnabledFlag
     }
@@ -501,6 +561,8 @@ public final class RuneNativeMenuHost {
     private var entries: [(menu: NSMenu, item: NSMenuItem)] = []
     private var tops: [(root: NSMenu, top: NSMenuItem)] = []
     private var targets: [RuneNativeMenuTarget] = []
+    private var repeats: MenuRepeatMonitor?
+    private weak var owner: AnyObject?
     private var dockMenu: NSMenu?
     private var jumpMenu: NSMenu?
     private var jumpTargets: [RuneNativeMenuTarget] = []
@@ -522,7 +584,13 @@ public final class RuneNativeMenuHost {
         }
     }
 
+    internal func clear(ifOwnedBy runtime: AnyObject) {
+        if owner === runtime { clear() }
+    }
+
     public func clear() {
+        repeats = nil
+        owner = nil
         for pair in entries {
             Self.clearItemTargets(pair.item)
             pair.menu.removeItem(pair.item)
@@ -554,7 +622,7 @@ public final class RuneNativeMenuHost {
             item.isAlternate = desc.isAlternate
             let sub = NSMenu(title: desc.title)
             sub.autoenablesItems = false
-            for child in children {
+            for child in NativeMenuValidator.orderEntries(children) {
                 sub.addItem(buildItem(child, onSelect: onSelect, newTargets: &newTargets))
             }
             item.submenu = sub
@@ -590,6 +658,7 @@ public final class RuneNativeMenuHost {
 
     public func apply<State>(
         items: [NativeMenuItem<State>],
+        owner: AnyObject? = nil,
         onSelect: @escaping @MainActor (String) -> Void
     ) throws {
         try NativeMenuValidator.validate(items)
@@ -679,6 +748,10 @@ public final class RuneNativeMenuHost {
             }
         }
         targets = newTargets
+        self.owner = owner
+        let roots = prepared.compactMap { description, item in description.location == .dock ? nil : item }
+        repeats = MenuRepeatMonitor(roots: roots)
+        if let dockMenu { RuneDefaultMacMenus.setLayoutDirection(dockMenu) }
 
         if let root = app.mainMenu {
             for top in root.items {

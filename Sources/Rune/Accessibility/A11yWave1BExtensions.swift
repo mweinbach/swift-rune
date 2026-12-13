@@ -72,23 +72,30 @@ public struct AccessibilityCustomAction: Sendable, Hashable, Codable {
         return ids
     }
 
-    /// Filters blank ids/labels and replaces duplicate ids in place, preserving first-registration order.
+    typealias Registration<State> = (name: String, label: String, handler: (inout State, inout Tx) -> Void)
+
+    static func accepts(name: String, label: String) -> Bool {
+        !name.isEmpty && label.unicodeScalars.contains { !$0.properties.isWhitespace }
+    }
+
+    /// The ID is opaque UTF-8. Canonically equivalent names can have
+    /// different hashes and must continue to address different callbacks.
+    static func register<State>(_ entry: Registration<State>, in actions: inout [Registration<State>]) {
+        if let index = actions.firstIndex(where: { TextUTF8Key.equalBytes($0.name, entry.name) }) {
+            actions[index] = entry
+        } else {
+            actions.append(entry)
+        }
+    }
+
     internal static func normalized<State>(
-        from raw: [(name: String, label: String, handler: (inout State, inout Tx) -> Void)]
+        from raw: [Registration<State>]
     ) -> [(action: AccessibilityCustomAction, handler: (inout State, inout Tx) -> Void)] {
         guard !raw.isEmpty else { return [] }
-        var deduped: [(name: String, label: String, handler: (inout State, inout Tx) -> Void)] = []
+        var deduped: [Registration<State>] = []
         deduped.reserveCapacity(raw.count)
-        for entry in raw {
-            guard !entry.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !entry.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
-            }
-            if let existing = deduped.firstIndex(where: { $0.name == entry.name }) {
-                deduped[existing] = entry
-            } else {
-                deduped.append(entry)
-            }
+        for entry in raw where accepts(name: entry.name, label: entry.label) {
+            register(entry, in: &deduped)
         }
         guard !deduped.isEmpty else { return [] }
         let ids = resolveIDs(deduped.map(\.name))
@@ -233,32 +240,14 @@ public enum A11ySpokenText {
 
     /// Authored spoken text for an `El` (stripping `uncopiedRanges`, expanding labelled inline images).
     public static func spokenText<State>(for el: El<State>) -> String? {
-        guard !el.isSecure else { return nil }
-        guard let raw = el.plainText ?? el.richSpans?.map(\.text).joined() else { return nil }
-        let uncopied = el.uncopiedRanges
-        let pills = el.pillChips
-        if uncopied.isEmpty && !hasReplacedLabels(pills: pills) {
-            return raw
-        }
-        return extractSlice(
-            content: raw,
-            range: 0..<raw.utf8.count,
-            uncopied: uncopied,
-            pills: pills,
-            mode: .spoken
-        ) ?? raw
+        guard !el.isSecure, let raw = el.readerTextSource else { return nil }
+        return AccessibilityTextProjection(raw, element: el).text
     }
 
     /// Authored spoken slice for `el` over `range`.
     public static func spokenSlice<State>(for el: El<State>, range: Range<Int>) -> String {
-        guard !el.isSecure, let raw = el.plainText ?? el.richSpans?.map(\.text).joined() else { return "" }
-        return extractSlice(
-            content: raw,
-            range: range,
-            uncopied: el.uncopiedRanges,
-            pills: el.pillChips,
-            mode: .spoken
-        ) ?? ""
+        guard !el.isSecure, let raw = el.readerTextSource else { return "" }
+        return AccessibilityTextProjection(raw, element: el).slice(range)
     }
 
     /// Resolves the safe URL for an inline link (`el/text_spec.rs::resolved_link_href`, commit 2079bb52c).
@@ -347,14 +336,14 @@ public extension El {
     /// Internal builder hook for merged table-cell `rowSpan` (`#2988`) so Wave 2 can expose `public func rowSpan(_:)`.
     internal func a11yRowSpan(_ rows: Int) -> Self {
         var copy = self
-        copy.runtimeExtras[Self.rowSpanExtraKey] = max(1, rows)
+        copy.runtimeExtras[Self.rowSpanExtraKey] = max(1, Int(UInt32(clamping: rows)))
         return copy
     }
 
     /// Internal builder hook for merged table-cell `columnSpan` (`#2988`) so Wave 2 can expose `public func columnSpan(_:)`.
     internal func a11yColumnSpan(_ columns: Int) -> Self {
         var copy = self
-        copy.runtimeExtras[Self.columnSpanExtraKey] = max(1, columns)
+        copy.runtimeExtras[Self.columnSpanExtraKey] = max(1, Int(UInt32(clamping: columns)))
         return copy
     }
 
@@ -364,43 +353,10 @@ public extension El {
         var copy = self
         let normalized = rawRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         copy.runtimeExtras[Self.rawRoleExtraKey] = normalized
-        if normalized == "group" {
-            copy.runtimeExtras[Self.explicitGroupExtraKey] = true
-        }
-        if let mapped = ElementRole(rawValue: normalized) {
+        copy.runtimeExtras[Self.explicitGroupExtraKey] = normalized == "group" ? true : nil
+        // Keep Swift-only spellings such as `scroll-view` and `password-input`.
+        if let mapped = AccessibilityRoleSpec.byName[normalized]?.role ?? ElementRole(rawValue: normalized) {
             copy.role = mapped
-        } else {
-            switch normalized {
-            case "none", "presentation": copy.role = .presentation
-            case "image", "img": copy.role = .image
-            case "switch": copy.role = .switchControl
-            case "alertdialog": copy.role = .alertDialog
-            case "menubar": copy.role = .menuBar
-            case "menuitem": copy.role = .menuItem
-            case "menuitemcheckbox": copy.role = .menuItemCheckbox
-            case "menuitemradio": copy.role = .menuItemRadio
-            case "listitem": copy.role = .listItem
-            case "treeitem": copy.role = .treeItem
-            case "treegrid": copy.role = .treeGrid
-            case "gridcell": copy.role = .gridCell
-            case "rowheader": copy.role = .rowHeader
-            case "columnheader": copy.role = .columnHeader
-            case "tablist": copy.role = .tabList
-            case "contentinfo": copy.role = .contentInfo
-            case "progressbar": copy.role = .progress
-            case "segmented": copy.role = .radiogroup
-            case "segment": copy.role = .radio
-            case "toggle", "swatch", "sidebar-toggle": copy.role = .button
-            case "sidebar-list": copy.role = .list
-            case "sidebar-grip": copy.role = .separator
-            case "scroll-view": copy.role = .scrollView
-            case "feed": copy.role = .group
-            case "scrollbar": copy.role = .group
-            case "log": copy.role = .group
-            case "list-marker": copy.role = .text
-            case "label", "paragraph": copy.role = .text
-            default: break
-            }
         }
         return copy
     }

@@ -179,6 +179,7 @@ public func diffCustom(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>])
         let muted = c.textMuted
         let base = c.textBase
         let faint = c.textFaint
+        let headerBackground = c.layer01
         let addFg = c.success.fg
         let delFg = c.danger.fg
         let hover = k.alpha(c.textBase, k.dark ? 0.06 : 0.035)
@@ -212,6 +213,7 @@ public func diffCustom(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>])
                 .key("custom-hdr-\(f)")
                 .wFull()
                 .hFull()
+                .bg(headerBackground)
                 .px(10.0)
                 .gap(8.0)
                 .itemsCenter()

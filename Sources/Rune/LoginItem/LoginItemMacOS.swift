@@ -56,60 +56,127 @@ internal enum LoginItemMacOS {
         return .failure(.failed(description))
     }
 
+    enum Target: Equatable {
+        case mainApp
+        case agent(plist: String)
+
+        init(_ options: LoginItemOptions) {
+            if let file = options.macosAgentPlistName { self = .agent(plist: file) }
+            else { self = .mainApp }
+        }
+
+        var missingService: LoginItemError {
+            switch self {
+            case .mainApp: return .failed("SMAppService.mainAppService returned nil")
+            case .agent(let file): return .failed("SMAppService.agentServiceWithPlistName: returned nil for \"\(file)\"")
+            }
+        }
+    }
+
+    static func appBundlePath(identifier: String?, path: String?) -> String? {
+        guard let identifier, !identifier.isEmpty, let path, path.hasSuffix(".app") else { return nil }
+        return path
+    }
+
+    static func agentPlistPath(_ bundle: String, _ name: String) -> String {
+        (bundle as NSString).appendingPathComponent("Contents/Library/LaunchAgents/" + name)
+    }
+
+    protocol Services {
+        associatedtype Service
+        func supports(_ target: Target) -> Bool
+        var supportsSettings: Bool { get }
+        var bundlePath: String? { get }
+        func exists(_ path: String) -> Bool
+        func open(_ target: Target) -> Service?
+        func status(_ service: Service) -> LoginItemStatus
+        func setEnabled(_ enabled: Bool, for service: Service) throws
+        func openSettings()
+    }
+
+    private static func service<B: Services>(_ options: LoginItemOptions, with backend: B)
+        -> Result<B.Service, LoginItemError> {
+        let target = Target(options)
+        guard backend.supports(target) else {
+            return .failure(.unsupported("login items require macOS 13 or later"))
+        }
+        guard let bundle = backend.bundlePath else {
+            return .failure(.unsupported("the app isn't running from an .app bundle with a bundle identifier"))
+        }
+        if case let .agent(file) = target, !backend.exists(agentPlistPath(bundle, file)) {
+            return .failure(.failed("bundled macOS LaunchAgent plist \"\(file)\" was not found at Contents/Library/LaunchAgents/\(file)"))
+        }
+        guard let selected = backend.open(target) else { return .failure(target.missingService) }
+        return .success(selected)
+    }
+
+    static func status<B: Services>(_ options: LoginItemOptions, with backend: B) -> LoginItemStatus {
+        guard backend.supports(Target(options)) else { return .unsupported }
+        guard case let .success(item) = service(options, with: backend) else { return .notFound }
+        return backend.status(item)
+    }
+
+    static func setEnabled<B: Services>(_ enabled: Bool, _ options: LoginItemOptions, with backend: B)
+        -> Result<LoginItemStatus, LoginItemError> {
+        service(options, with: backend).flatMap { service in
+            do {
+                try backend.setEnabled(enabled, for: service)
+                return .success(backend.status(service))
+            } catch {
+                let reason = error as NSError
+                let after = backend.status(service)
+                return enabled
+                    ? classifyRegisterError(statusAfter: after, code: reason.code, description: reason.localizedDescription)
+                    : classifyUnregisterError(statusAfter: after, description: reason.localizedDescription)
+            }
+        }
+    }
+
+    static func openSettings<B: Services>(with backend: B) -> Result<Void, LoginItemError> {
+        guard backend.supportsSettings else {
+            return .failure(.unsupported("opening login item settings requires macOS 13 or later"))
+        }
+        backend.openSettings()
+        return .success(())
+    }
+
     #if os(macOS) && canImport(ServiceManagement)
-    enum Live {
-        private static func isBundled() -> Bool {
-            let bundle = Bundle.main
-            return bundle.bundleIdentifier != nil && bundle.bundlePath.hasSuffix(".app")
+    struct Live: Services {
+        // The package targets macOS 14 or newer. Both main-app and
+        // LaunchAgent service selectors are available from macOS 13.
+        func supports(_ target: Target) -> Bool { true }
+        var supportsSettings: Bool { true }
+        var bundlePath: String? {
+            appBundlePath(identifier: Bundle.main.bundleIdentifier, path: Bundle.main.bundlePath)
         }
-
-        private static func readStatus(_ service: SMAppService) -> LoginItemStatus {
-            mapSMStatus(service.status.rawValue)
+        func exists(_ path: String) -> Bool {
+            let url = URL(fileURLWithPath: path)
+            return (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
         }
-
-        private static let notBundled = "the app isn't running from an .app bundle with a bundle identifier"
+        func open(_ target: Target) -> SMAppService? {
+            switch target {
+            case .mainApp: return .mainApp
+            case .agent(let name): return .agent(plistName: name)
+            }
+        }
+        func status(_ service: SMAppService) -> LoginItemStatus {
+            mapSMStatus(Int(service.status.rawValue))
+        }
+        func setEnabled(_ enabled: Bool, for service: SMAppService) throws {
+            if enabled { try service.register() } else { try service.unregister() }
+        }
+        func openSettings() { SMAppService.openSystemSettingsLoginItems() }
 
         static func status(_ options: LoginItemOptions) -> LoginItemStatus {
-            autoreleasepool {
-                let service = SMAppService.mainApp
-                if !isBundled() { return .notFound }
-                return readStatus(service)
-            }
+            autoreleasepool { LoginItemMacOS.status(options, with: Live()) }
         }
 
         static func enable(_ options: LoginItemOptions) -> Result<LoginItemStatus, LoginItemError> {
-            autoreleasepool {
-                let service = SMAppService.mainApp
-                if !isBundled() { return .failure(.unsupported(notBundled)) }
-                do {
-                    try service.register()
-                    return .success(readStatus(service))
-                } catch {
-                    let ns = error as NSError
-                    return classifyRegisterError(
-                        statusAfter: readStatus(service),
-                        code: ns.code,
-                        description: ns.localizedDescription
-                    )
-                }
-            }
+            autoreleasepool { LoginItemMacOS.setEnabled(true, options, with: Live()) }
         }
 
         static func disable(_ options: LoginItemOptions) -> Result<LoginItemStatus, LoginItemError> {
-            autoreleasepool {
-                let service = SMAppService.mainApp
-                if !isBundled() { return .failure(.unsupported(notBundled)) }
-                do {
-                    try service.unregister()
-                    return .success(readStatus(service))
-                } catch {
-                    let ns = error as NSError
-                    return classifyUnregisterError(
-                        statusAfter: readStatus(service),
-                        description: ns.localizedDescription
-                    )
-                }
-            }
+            autoreleasepool { LoginItemMacOS.setEnabled(false, options, with: Live()) }
         }
     }
     #endif

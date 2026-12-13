@@ -30,6 +30,23 @@ private func dataList(_ data: LuauData) -> [LuauData] {
 
 @Suite("RuneLuau Parity Tests")
 struct RuneLuauParityTests {
+    @Test func prewarmedTimersStartWhenTheModuleIsInstalled() throws {
+        let script = Script(name: "prewarmed", sources: Sources.single("return {}"))
+        var tx = Tx()
+        _ = script.poll(now: 1, tx: &tx)
+        script.prewarm()
+        _ = script.poll(now: 50, tx: &tx)
+        try script.reload(Sources.single("""
+            local ready = false
+            task.delay(0.5, function() ready = true end)
+            return { ready = function() return ready end }
+            """))
+        _ = script.poll(now: 50.25, tx: &tx)
+        #expect(try script.query("ready").asBool == false)
+        _ = script.poll(now: 51, tx: &tx)
+        #expect(try script.query("ready").asBool == true)
+    }
+
 
     @Test("P0: virtualList scrolls beyond 0/600, lazily evaluates rowKey, respects scrollY=false, fires onVisibleRows, and increments metrics.rows")
     func virtualListScrollLazyAndInline() throws {

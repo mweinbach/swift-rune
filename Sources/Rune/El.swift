@@ -6,12 +6,58 @@ import simd
 #endif
 
 /// Mouse / pointer button (`rune::PointerButton`).
-public enum PointerButton: String, Sendable, Hashable, Codable {
+public enum PointerButton: RawRepresentable, Sendable, Hashable, Codable {
     case primary
     case secondary
     case middle
     case back
     case forward
+    /// A button outside the standard five, identified by its platform number.
+    case other(UInt16)
+
+    /// Existing traces and web messages store the five standard buttons as strings.
+    public init?(rawValue: String) {
+        switch rawValue {
+        case "primary": self = .primary
+        case "secondary": self = .secondary
+        case "middle": self = .middle
+        case "back": self = .back
+        case "forward": self = .forward
+        default:
+            guard rawValue.hasPrefix("other:"), let number = UInt16(rawValue.dropFirst(6)) else { return nil }
+            self = .other(number)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .primary: "primary"
+        case .secondary: "secondary"
+        case .middle: "middle"
+        case .back: "back"
+        case .forward: "forward"
+        case .other(let n): "other:\(n)"
+        }
+    }
+
+    // As in Rune's CanvasInput, all platform-specific buttons share an opt-in.
+    var bit: UInt8 {
+        switch self {
+        case .primary: 0
+        case .middle: 1
+        case .back: 2
+        case .forward: 4
+        case .other: 8
+        case .secondary: 16
+        }
+    }
+}
+
+extension Set where Element == PointerButton {
+    func accepts(_ button: PointerButton) -> Bool {
+        if case .other = button { return contains { $0.bit == button.bit } }
+        return contains(button)
+    }
 }
 
 /// Gesture phase (`rune::Phase`).
@@ -30,6 +76,7 @@ public struct PointerPress: Sendable, Equatable {
     public var button: PointerButton
     public var mods: Mods
     public var clicks: Int
+    internal var telemetry = PointerTelemetry.mouse
 
     public init(
         window: Vec2,
@@ -57,6 +104,11 @@ public struct PointerEvent: Sendable, Equatable {
     public var w: Float
     public var h: Float
     public var pressing: Bool
+    internal var telemetry: PointerTelemetry
+    public var touch: Bool {
+        get { telemetry.kind == .touch }
+        set { telemetry = telemetry.withTouch(newValue) }
+    }
 
     public init(
         x: Float = 0,
@@ -65,7 +117,11 @@ public struct PointerEvent: Sendable, Equatable {
         windowY: Float = 0,
         w: Float = 0,
         h: Float = 0,
-        pressing: Bool = false
+        pressing: Bool = false,
+        touch: Bool = false,
+        pointerKind: PointerKind = .mouse,
+        pointerId: UInt64 = 0,
+        metrics: PointerMetrics? = nil
     ) {
         self.x = x
         self.y = y
@@ -74,6 +130,7 @@ public struct PointerEvent: Sendable, Equatable {
         self.w = w
         self.h = h
         self.pressing = pressing
+        self.telemetry = PointerTelemetry(kind: touch ? .touch : pointerKind, id: pointerId, metrics: metrics)
     }
 
     /// Window-space coordinates matching `PointerPress` (`PointerEvent::window`).
@@ -82,7 +139,7 @@ public struct PointerEvent: Sendable, Equatable {
             window: Vec2(windowX, windowY),
             local: Vec2(x, y),
             elementSize: Vec2(w, h)
-        )
+        ).withTelemetry(telemetry)
     }
 }
 
@@ -108,18 +165,33 @@ public struct Drag: Sendable, Equatable {
     /// Click count on press (`1` = normal drag, `2` = double-click-and-drag word selection).
     public var clicks: Int
     public var mods: Mods
+    internal var pressModifiers: Mods
+
+    /// Modifiers at the original press, including when an ancestor claims
+    /// the gesture later. The live modifier values are in `mods` and `Tx.mods`.
+    public func pressMods() -> Mods { pressModifiers }
+
     /// Phase of this drag callback (`.down`, `.move`, `.up`).
     public var phase: DragPhase
     /// Whether the gesture ended cancelled (Escape / focus loss / taken away, `Drag::cancelled`).
     public var isCancelled: Bool
     /// Whether Escape cancelled the gesture (`Drag::escaped`, eab1bc147). `isCancelled` is true as well.
     public var isEscaped: Bool
+    /// Velocity in logical window points per second. Cancelled samples have zero velocity.
+    public var velocity: Vec2 = .zero
+    public var time: Double = 0
+    /// Application scratch values persist from the drag's down through its terminal up.
+    public var data: Float = 0
+    public var dataXY: Vec2 = .zero
+    public var dataRect: SIMD4<Float> = .zero
+
     /// Pointer in desktop pixels when hosted in a native window (`Drag::screen_point`).
     public var screen: (Int32, Int32)?
     /// Edge that started an `onEdgeDrag` gesture, if any (`Drag::edge`).
     public var edge: SwipeEdge?
     /// Resolved reading direction of the element handling this drag (`Drag::direction`).
     public var direction: Direction
+    internal var telemetry = PointerTelemetry.mouse
 
     public init(
         window: Vec2,
@@ -143,6 +215,7 @@ public struct Drag: Sendable, Equatable {
         self.size = size
         self.clicks = clicks
         self.mods = mods
+        self.pressModifiers = mods
         self.phase = phase
         self.isCancelled = isCancelled
         self.isEscaped = isEscaped
@@ -159,13 +232,20 @@ public struct Drag: Sendable, Equatable {
             && lhs.size == rhs.size
             && lhs.clicks == rhs.clicks
             && lhs.mods == rhs.mods
+            && lhs.pressModifiers == rhs.pressModifiers
             && lhs.phase == rhs.phase
             && lhs.isCancelled == rhs.isCancelled
             && lhs.isEscaped == rhs.isEscaped
+            && lhs.velocity == rhs.velocity
+            && lhs.time == rhs.time
+            && lhs.data == rhs.data
+            && lhs.dataXY == rhs.dataXY
+            && lhs.dataRect == rhs.dataRect
             && lhs.screen?.0 == rhs.screen?.0
             && lhs.screen?.1 == rhs.screen?.1
             && lhs.edge == rhs.edge
             && lhs.direction == rhs.direction
+            && lhs.telemetry == rhs.telemetry
     }
 
     /// True on gesture termination when aborted without a drop (`Drag::cancelled`).
@@ -200,12 +280,30 @@ public struct WheelEvent: Sendable, Equatable {
     /// unclaimed deltas ease on Chromium's wheel curve (`Runtime.setWheelGlide`, `#1150`).
     public var notch: Bool
     public var phase: GesturePhase
+    /// A cancelled stream still has an ending phase. Swift also accepts
+    /// the existing .cancelled phase when adapting older native callers.
+    private var terminalCancellation: Bool
+    public var cancelled: Bool {
+        get { terminalCancellation || phase == .cancelled }
+        set {
+            if !newValue, phase == .cancelled { phase = .ended }
+            terminalCancellation = newValue && phase != .cancelled
+        }
+    }
     public var mods: Mods
     public var momentum: Bool
     public var x: Float
     public var y: Float
     /// True when produced by a touch-screen scroll gesture (`WheelEvent::touch`).
     public var touch: Bool
+    /// Steady-clock seconds. Dispatch fills in a missing or non-finite timestamp.
+    public var time: Double?
+    /// Vertical line notches or pages before OS scaling and Shift routing.
+    public var ticks: Float?
+    /// Original vertical distance in view points if Shift turned the wheel horizontally.
+    public var unroutedDy: Float?
+    /// True for page-granularity wheel events.
+    public var page: Bool
 
     public init(
         dx: Float = 0,
@@ -217,8 +315,14 @@ public struct WheelEvent: Sendable, Equatable {
         momentum: Bool = false,
         x: Float = 0,
         y: Float = 0,
-        touch: Bool = false
+        touch: Bool = false,
+        time: Double? = nil,
+        ticks: Float? = nil,
+        unroutedDy: Float? = nil,
+        page: Bool = false,
+        cancelled: Bool = false
     ) {
+        self.terminalCancellation = cancelled && phase != .cancelled
         self.dx = dx
         self.dy = dy
         self.precise = precise
@@ -229,6 +333,10 @@ public struct WheelEvent: Sendable, Equatable {
         self.x = x
         self.y = y
         self.touch = touch
+        self.time = time
+        self.ticks = ticks
+        self.unroutedDy = unroutedDy
+        self.page = page
     }
 
     public func notch(_ value: Bool) -> WheelEvent {
@@ -247,8 +355,23 @@ public struct MagnifyEvent: Sendable, Equatable {
     /// Pointer y in element-local layout points.
     public var y: Float
     public var phase: GesturePhase
+    /// A cancelled stream still has an ending phase. Swift also accepts
+    /// the existing .cancelled phase when adapting older native callers.
+    private var terminalCancellation: Bool
+    public var cancelled: Bool {
+        get { terminalCancellation || phase == .cancelled }
+        set {
+            if !newValue, phase == .cancelled { phase = .ended }
+            terminalCancellation = newValue && phase != .cancelled
+        }
+    }
+    /// A synthetic ctrl-wheel pinch is unphased and never steals a touch owner.
+    public var wheel: Bool
 
-    public init(delta: Float = 0, x: Float = 0, y: Float = 0, phase: GesturePhase = .changed) {
+    public init(delta: Float = 0, x: Float = 0, y: Float = 0, phase: GesturePhase = .changed,
+                cancelled: Bool = false, wheel: Bool = false) {
+        self.terminalCancellation = cancelled && phase != .cancelled
+        self.wheel = wheel
         self.delta = delta
         self.x = x
         self.y = y
@@ -263,8 +386,20 @@ public struct RotateEvent: Sendable, Equatable {
     public var x: Float
     public var y: Float
     public var phase: GesturePhase
+    /// A cancelled stream still has an ending phase. Swift also accepts
+    /// the existing .cancelled phase when adapting older native callers.
+    private var terminalCancellation: Bool
+    public var cancelled: Bool {
+        get { terminalCancellation || phase == .cancelled }
+        set {
+            if !newValue, phase == .cancelled { phase = .ended }
+            terminalCancellation = newValue && phase != .cancelled
+        }
+    }
 
-    public init(degrees: Float = 0, x: Float = 0, y: Float = 0, phase: GesturePhase = .changed) {
+    public init(degrees: Float = 0, x: Float = 0, y: Float = 0, phase: GesturePhase = .changed,
+                cancelled: Bool = false) {
+        self.terminalCancellation = cancelled && phase != .cancelled
         self.degrees = degrees
         self.x = x
         self.y = y
@@ -288,8 +423,9 @@ internal struct TxMultiPickRead {
     let invoke: (_ stateBox: inout Any, _ picked: [Picked], _ tx: inout Tx) -> Bool
 }
 
-internal struct TxElementsRead {
-    let invoke: (_ stateBox: inout Any, _ elements: [ElementInfo], _ tx: inout Tx) -> Bool
+internal enum TxElementsRead {
+    case elements((inout Any, [ElementInfo], inout Tx) -> Bool)
+    case damage((inout Any, FrameDamageInfo, inout Tx) -> Bool)
 }
 
 internal struct TxLayoutRead {
@@ -315,10 +451,33 @@ internal struct TxTextLineRead {
     let invoke: (_ stateBox: inout Any, _ line: TextLine?, _ tx: inout Tx) -> Bool
 }
 
-internal struct TxOpenUrlThenRequest {
-    let url: String
-    let sameTab: Bool
-    let invoke: (_ stateBox: inout Any, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Bool
+/// Tx can be copied during event routing. Each copy refers to the same one-shot answer.
+internal final class TxOpenUrlThenRequest {
+    typealias Reply = (_ stateBox: inout Any, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Bool
+    let link: OpenUrlRequest
+    let expectsReply: Bool
+    var url: String { link.url }
+    var sameTab: Bool { link.sameTab }
+    private var reply: Reply?
+
+    init(link: OpenUrlRequest, reply: Reply? = nil) {
+        self.link = link
+        self.expectsReply = reply != nil
+        self.reply = reply
+    }
+
+    func invoke(_ stateBox: inout Any, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Bool {
+        guard let answer = reply else { return false }
+        // Reentrant callbacks and copied transactions share a single answer.
+        // A playground chrome probe can try the wrong state type first. Only
+        // a successful downcast consumes the reply.
+        reply = nil
+        guard answer(&stateBox, result, &tx) else {
+            reply = answer
+            return false
+        }
+        return true
+    }
 }
 
 internal struct TxOpenFilesRequest {
@@ -326,24 +485,30 @@ internal struct TxOpenFilesRequest {
     let invoke: (_ stateBox: inout Any, _ result: FileDialogFilesResult, _ tx: inout Tx) -> Bool
 }
 
-internal struct TxCopyImageRequest {
-    let image: Pixels
-    let invoke: ((_ stateBox: inout Any, _ result: Result<Void, CopyImageError>, _ tx: inout Tx) -> Bool)?
-}
-
 /// Transaction handle passed into every event handler (`rune::Tx`).
 public struct Tx {
+    // Keep related request flags together so frequent input transactions
+    // stay compact without allocating an auxiliary object on each event.
+    internal var retainedInvalidations: [RegionToken] = []
     internal var preparationWindowID: UInt64?
     internal weak var unboundPreparation: AnyObject?
+    internal var retainedOnlyRequested = false
     public internal(set) var liveOnlyRequested: Bool = false
+    public internal(set) var localOnlyRequested: Bool = false
     public internal(set) var commitKind: TxCommit = .animate
-    public internal(set) var motionSource: MotionSource? = nil
     public internal(set) var followEdgeRequested: Bool = false
     public internal(set) var askedMotion: Bool = false
-    internal var liveTail = LiveTailRequests()
     public internal(set) var unprompted: Bool = false
+    public internal(set) var motionSource: MotionSource? = nil
+    internal var liveTail = LiveTailRequests()
     public internal(set) var colorMotionSpring: Spring? = nil
     public internal(set) var clock: Double = 0.0
+    internal var scaledAnimationTime: Double = 0.0
+    internal var wallSample: Duration?
+
+    /// The scaled animation time in seconds seen by the current handler or poll.
+    /// Pauses and stage stepping affect this value while the logical clock keeps running.
+    public func t() -> Double { scaledAnimationTime }
     public internal(set) var button: PointerButton = .primary
     internal var pressWasTouchTap = false
     public internal(set) var mods: Mods = .none
@@ -353,12 +518,17 @@ public struct Tx {
     internal var keyInferredValue: Bool = false
     /// `Tx.keyModifierState()` (`39ebfbf6f`).
     internal var keyModifierStateValue = KeyModifierState()
+    internal var keyPlatformValue: KeyPlatform?
+    internal var keyFallbackValue: KeyFallback?
+    internal var keymapSnapshot: KeymapSnapshot?
+    internal var keymapOperation: KeymapOperation?
+    internal var cancelChordRequested = false
+    internal var dispatchedActions: [String] = []
+
+    /// The keyboard conventions in use by the runtime delivering this event.
+    public func keyPlatform() -> KeyPlatform { keyPlatformValue ?? .current }
     public internal(set) var focusedElementKey: String? = nil
-    /// `Tx.textFocused()` (`#2983`): true only inside `App.onKeyCapture` when an editable text field has focus.
-    public internal(set) var textFocusedValue: Bool = false
-    /// `Tx.offerPrimarySelection` (`#3038`): lazy primary-selection provider supplied by the app.
-    internal var primarySelectionProvider: ((Any) -> String?)? = nil
-    public internal(set) var pasteRequested: Bool = false
+    var focusedPathValue: String?
 
     /// Physical key that produced this key event, if any (`Tx::physical_key`).
     public func physicalKey() -> PhysicalKeyCode? { physicalKeyCode ?? physicalKeyValue }
@@ -374,8 +544,8 @@ public struct Tx {
     /// The currently focused element's key (or `"#<index>"` if unkeyed), if any (`Tx::focused`).
     public func focused() -> String? { focusedElementKey }
 
-    /// In `App.onKeyCapture`, whether an editable text field (not read-only or disabled) currently
-    /// holds focus (`Tx::text_focused`, `#2983`). False in other handlers.
+    /// Whether an enabled, editable text field holds focus when this handler begins.
+    /// A focus-change handler observes the new focus, including after blur.
     public func textFocused() -> Bool { textFocusedValue }
 
     public internal(set) var settleRequested: Bool {
@@ -383,12 +553,20 @@ public struct Tx {
         set { commitKind = newValue ? .settle : .animate }
     }
 
+    public internal(set) var requestedFocusScope: String? = nil
     public internal(set) var requestedFocusKey: String? = nil
     public internal(set) var requestedFocusVisible: Bool = true
     public internal(set) var focusAskedByReturn: Bool = false
     /// The focus ask is `Tx.focusWhenShown` (`FocusAsk::WhenShown`): it waits for its element.
     public internal(set) var focusAskedWhenShown: Bool = false
     public internal(set) var blurFocusRequested: Bool = false
+    /// Editable text focus at handler entry.
+    public internal(set) var textFocusedValue: Bool = false
+    // A single transaction can issue several independent clipboard reads.
+    internal var pasteRequestCount: UInt8 = 0
+    public var pasteRequested: Bool { pasteRequestCount != 0 }
+    /// `Tx.offerPrimarySelection` (`#3038`): lazy primary-selection provider supplied by the app.
+    internal var primarySelectionProvider: ((Any) -> String?)? = nil
     public internal(set) var clipboardWrite: ClipboardContent? = nil
     public var scrollToRequests: [(key: String, offset: Vec2, animated: Bool)] {
         scrollOffsetRequests.compactMap { req in
@@ -404,38 +582,39 @@ public struct Tx {
     public internal(set) var invalidateMemoPrefixes: [String] = []
     public internal(set) var windowTitle: String? = nil
     public internal(set) var quitRequested: Bool = false
+    public internal(set) var toggleMaximizedRequested: Bool = false
+    public internal(set) var toggleFullScreenRequested: Bool = false
+    public internal(set) var documentEditedRequest: Bool? = nil
+    internal var confirmLeaveRequest: Bool?
+    public internal(set) var setFullScreenRequest: Bool? = nil
+    public internal(set) var dragResizeWindowEdge: ResizeEdge? = nil
     public internal(set) var textFlights: [(source: String, destination: String)] = []
     public internal(set) var launches: [(source: String, destination: String)] = []
     public internal(set) var unclippedFlightsRequested: Bool = false
     public internal(set) var focusVisibleAtEvent: Bool = false
     public internal(set) var byKeysAtEvent: Bool = false
     public internal(set) var assistiveTechnologyActive: Bool = false
+    public internal(set) var pressingValue: Bool = false
     public internal(set) var eventInputTime: Double? = nil
     /// `Tx.inputWaiting` (`Tx::input_waiting`): set only on the poll transaction.
     internal var isInputWaiting: Bool = false
     public internal(set) var sentKeys: [KeyEvent] = []
-    public internal(set) var toggleMaximizedRequested: Bool = false
-    public internal(set) var toggleFullScreenRequested: Bool = false
     public internal(set) var announcement: (text: String, politeness: LiveRegionPoliteness)? = nil
     public internal(set) var shortcutActivationToken: String? = nil
     internal var minimizeOrder: UInt64? = nil
-    internal var pickReads: [TxPickRead] = []
-    internal var multiPickReads: [TxMultiPickRead] = []
-    internal var elementsReads: [TxElementsRead] = []
-    internal var layoutReads: [TxLayoutRead] = []
-    internal var presentedReads: [TxPresentedRead] = []
-    internal var textOffsetReads: [TxTextOffsetRead] = []
-    internal var textLineReads: [TxTextLineRead] = []
+    internal var queuedReads: [OrderedPickRead] = []
     /// `Tx.readClipboard` callbacks (`Tx::clipboard_reads`).
     internal var clipboardReads: [TxClipboardRead] = []
     internal var openUrlThenRequests: [TxOpenUrlThenRequest] = []
+    internal var historyRequests: [HistoryRequest] = []
     internal var openFilesRequests: [TxOpenFilesRequest] = []
     internal var copyImageRequests: [TxCopyImageRequest] = []
 
     // Read-only handler context fields populated by Runtime (Wave 1A/1B)
     public internal(set) var linkRectValue: [Float]? = nil
-    public internal(set) var pressingValue: Bool = false
     public internal(set) var pressPointValue: PointerEvent? = nil
+    internal var pressActivationValue: PressActivation?
+    internal var hoverSnapshotValue: HoverSnapshot?
     public internal(set) var hoveredKeyPath: String? = nil
     public internal(set) var hoveredPathChain: [String] = []
     public internal(set) var focusPathChain: [String] = []
@@ -459,6 +638,7 @@ public struct Tx {
     public internal(set) var cancelPointerRequested: Bool = false
     public internal(set) var stopScrollKeys: [String] = []
     public internal(set) var fieldMenuResolution: (resolved: Bool, picked: String?)? = nil
+    internal var dropFinishes: [(FileDragId, DragOperation?)] = []
     public internal(set) var dropOperationOverride: DragOperation?? = nil
     public internal(set) var dropDescriptionOverride: DropDescription?? = nil
     public internal(set) var requestPollRequested: Bool = false
@@ -473,9 +653,6 @@ public struct Tx {
     public internal(set) var resizeAnchorRequest: ResizeAnchor? = nil
     public internal(set) var windowSizeLimitsRequest: (min: (Float, Float)?, max: (Float, Float)?)? = nil
     public internal(set) var windowAspectRatioRequest: (Float, Float)?? = nil
-    public internal(set) var dragResizeWindowEdge: ResizeEdge? = nil
-    public internal(set) var setFullScreenRequest: Bool? = nil
-    public internal(set) var documentEditedRequest: Bool? = nil
     public internal(set) var representedFileRequest: URL?? = nil
 
     internal var runtimeActions: [String: Any] = [:]
@@ -488,10 +665,13 @@ public struct Tx {
         liveOnlyRequested = true
     }
 
-    /// Reverts `liveOnlyRequested` when a handler declines an event (`Tx::took`).
+    /// Retracts both local and live-only flags when a handler declines an event (`Tx::took`).
     @discardableResult
     public static func took(_ taken: Bool, _ tx: inout Tx) -> Bool {
-        if !taken { tx.liveOnlyRequested = false }
+        if !taken {
+            tx.liveOnlyRequested = false
+            tx.localOnlyRequested = false
+        }
         return taken
     }
 
@@ -509,6 +689,12 @@ public struct Tx {
     /// Cuts all animations created by this state commit and lands every running track.
     public mutating func settle() {
         commitKind = .settle
+    }
+
+    /// Lands motion immediately while preserving the position of a reader
+    /// who has scrolled up in a stick-to-bottom viewport.
+    public mutating func settleKeepScroll() {
+        commitKind = .settleKeepScroll
     }
 
     /// Lands every running track while allowing this change's own layout to animate.
@@ -556,9 +742,10 @@ public struct Tx {
     }
 
     /// Requests a wake deadline `seconds` from now (`Tx::wake_after`).
-    public mutating func wakeAfter(_ seconds: Double) {
+    public mutating func wakeAfter(_ seconds: Double, file: StaticString = #fileID, line: UInt = #line) {
         guard seconds.isFinite else { return }
         let clamped = min(max(0.0, seconds), Self.maxWakeDelaySeconds)
+        LiveFrameLog.current?.waker(wait: clamped, file: file, line: line)
         if let existing = runtimeActions["wakeAfter"] as? Double {
             runtimeActions["wakeAfter"] = min(existing, clamped)
         } else {
@@ -607,9 +794,9 @@ public struct Tx {
 
     /// Requests a wake once the logical `clock` reaches `due` (`Tx::wake_at`).
     /// Non-finite (`NaN`/`Inf`) deadlines never wake; enormous finite deadlines clamp to 1 year.
-    public mutating func wakeAt(_ due: Double) {
+    public mutating func wakeAt(_ due: Double, file: StaticString = #fileID, line: UInt = #line) {
         guard let delay = Self.wakeDelay(due: due, clock: clock) else { return }
-        wakeAfter(delay)
+        wakeAfter(delay, file: file, line: line)
     }
 
     /// Evicts memoized subtrees whose keys begin with `prefix` (`Tx::invalidate_memos_by_prefix`).
@@ -619,29 +806,28 @@ public struct Tx {
 
     /// Moves keyboard focus to the element with `.key(targetKey)`.
     public mutating func focus(_ targetKey: String) {
+        requestedFocusScope = nil
         requestedFocusKey = targetKey
         requestedFocusVisible = true
         focusAskedByReturn = false
         focusAskedWhenShown = false
-        blurFocusRequested = false
     }
 
-    /// Clears keyboard focus.
+    /// Request a blur. A separate explicit destination in this transaction
+    /// still wins, and a return request cannot override this blur.
     public mutating func blur() {
         blurFocusRequested = true
-        // A `Tx.focusWhenShown` stands apart from the blur, as upstream's `focus_to` does.
-        if !focusAskedWhenShown { requestedFocusKey = nil }
     }
 
     /// Copies text to the system / headless clipboard.
     public mutating func copyText(_ text: String) {
+        supersedeCopy()
         clipboardWrite = ClipboardContent(text)
-        runtimeActions[txSecretCopyKey] = nil
     }
 
     /// Requests a paste delivery into the focused editor or `onPaste`/`onPasteContent` handler (`Tx::request_paste`).
     public mutating func requestPaste() {
-        pasteRequested = true
+        if pasteRequestCount < .max { pasteRequestCount += 1 }
     }
 
     /// Scrolls the scroll container `.key(key)` to `offset`.
@@ -738,6 +924,7 @@ public struct Tx {
 
     /// Merges another handler's transaction intent into `self` (`runtime/input/action.rs::merge`).
     public mutating func merge(_ one: Tx) {
+        retainedInvalidations.append(contentsOf: one.retainedInvalidations)
         scrollRevealRequests.append(contentsOf: one.scrollRevealRequests)
         scrollBottomRequests.append(contentsOf: one.scrollBottomRequests)
         scrollPageRequests.append(contentsOf: one.scrollPageRequests)
@@ -745,8 +932,11 @@ public struct Tx {
         keepOnScreenKeys.append(contentsOf: one.keepOnScreenKeys)
         invalidateMemoPrefixes.append(contentsOf: one.invalidateMemoPrefixes)
         textFlights.append(contentsOf: one.textFlights)
+        mergeLaunchGates(one)
         launches.append(contentsOf: one.launches)
         unclippedFlightsRequested = unclippedFlightsRequested || one.unclippedFlightsRequested
+        if one.runtimeActions["clearSecretClipboard"] as? Bool == true { clearSecretClipboard() }
+        if one.hasPendingCopy { supersedeCopy() }
         if let cb = one.clipboardWrite {
             clipboardWrite = cb
             runtimeActions[txSecretCopyKey] = nil
@@ -755,12 +945,13 @@ public struct Tx {
             clipboardWrite = nil
             runtimeActions["richClipboardWrite"] = nil
         }
-        pasteRequested = pasteRequested || one.pasteRequested
+        pasteRequestCount = UInt8(clamping: Int(pasteRequestCount) + Int(one.pasteRequestCount))
         if let title = one.windowTitle { windowTitle = title }
         quitRequested = quitRequested || one.quitRequested
         blurFocusRequested = blurFocusRequested || one.blurFocusRequested
         if let fk = one.requestedFocusKey {
             if !one.focusAskedByReturn || requestedFocusKey == nil || focusAskedByReturn {
+                requestedFocusScope = one.requestedFocusScope
                 requestedFocusKey = fk
                 requestedFocusVisible = one.requestedFocusVisible
                 focusAskedByReturn = one.focusAskedByReturn
@@ -769,34 +960,36 @@ public struct Tx {
         }
         sentKeys.append(contentsOf: one.sentKeys)
         toggleMaximizedRequested = toggleMaximizedRequested || one.toggleMaximizedRequested
-        toggleFullScreenRequested = toggleFullScreenRequested || one.toggleFullScreenRequested
+        if one.toggleFullScreenRequested { toggleFullScreen() }
         if let otherMinimizeOrder = one.minimizeOrder {
             minimizeOrder = max(minimizeOrder ?? 0, otherMinimizeOrder)
         }
-        pickReads.append(contentsOf: one.pickReads)
-        multiPickReads.append(contentsOf: one.multiPickReads)
-        elementsReads.append(contentsOf: one.elementsReads)
-        layoutReads.append(contentsOf: one.layoutReads)
-        presentedReads.append(contentsOf: one.presentedReads)
-        textOffsetReads.append(contentsOf: one.textOffsetReads)
-        textLineReads.append(contentsOf: one.textLineReads)
+        queuedReads.append(contentsOf: one.queuedReads)
         clipboardReads.append(contentsOf: one.clipboardReads)
         openUrlThenRequests.append(contentsOf: one.openUrlThenRequests)
+        historyRequests.append(contentsOf: one.historyRequests)
+        if let enabled = one.confirmLeaveRequest { confirmLeaveRequest = enabled }
         openFilesRequests.append(contentsOf: one.openFilesRequests)
         copyImageRequests.append(contentsOf: one.copyImageRequests)
         cancelPointerRequested = cancelPointerRequested || one.cancelPointerRequested
         stopScrollKeys.append(contentsOf: one.stopScrollKeys)
-        if let fmr = one.fieldMenuResolution { fieldMenuResolution = fmr }
+        if one.runtimeActions["fieldMenu.opened"] as? Bool == true || one.fieldMenuResolution != nil {
+            fieldMenuResolution = one.fieldMenuResolution
+        }
+        if !one.dropFinishes.isEmpty { dropFinishes.append(contentsOf: one.dropFinishes) }
         if let dOp = one.dropOperationOverride { dropOperationOverride = dOp }
         if let dDesc = one.dropDescriptionOverride { dropDescriptionOverride = dDesc }
         requestPollRequested = requestPollRequested || one.requestPollRequested
         requestUrgentFrameRequested = requestUrgentFrameRequested || one.requestUrgentFrameRequested
         if let hold = one.holdFrameMaxSeconds {
-            holdFrameMaxSeconds = max(holdFrameMaxSeconds ?? 0, hold)
+            holdFrameMaxSeconds = mergeHoldDuration(current: holdFrameMaxSeconds, asked: hold)
         }
         hapticRequests.append(contentsOf: one.hapticRequests)
         pathRequests.append(contentsOf: one.pathRequests)
         addedFonts.append(contentsOf: one.addedFonts)
+        if let op = one.keymapOperation { keymapOperation = op }
+        cancelChordRequested = cancelChordRequested || one.cancelChordRequested
+        dispatchedActions.append(contentsOf: one.dispatchedActions)
         if let emoji = one.emojiFamilyOverride { emojiFamilyOverride = emoji }
         if let scheme = one.colorSchemeRequest { colorSchemeRequest = scheme }
         if let backdrop = one.windowBackdropRequest { windowBackdropRequest = backdrop }
@@ -804,14 +997,15 @@ public struct Tx {
         if let limits = one.windowSizeLimitsRequest { windowSizeLimitsRequest = limits }
         if let ratio = one.windowAspectRatioRequest { windowAspectRatioRequest = ratio }
         if let edge = one.dragResizeWindowEdge { dragResizeWindowEdge = edge }
-        if let fs = one.setFullScreenRequest { setFullScreenRequest = fs }
+        if let fs = one.setFullScreenRequest { setFullScreen(fs) }
         if let edited = one.documentEditedRequest { documentEditedRequest = edited }
         if let file = one.representedFileRequest { representedFileRequest = file }
         if let mode = one.pointerModeSet { pointerModeSet = mode }
         if let provider = one.primarySelectionProvider { primarySelectionProvider = provider }
         traceEvents.append(contentsOf: one.traceEvents)
         traceChannels.append(contentsOf: one.traceChannels)
-        if let ann = one.announcement { announcement = ann }
+        let announcements = one.announcementRequests
+        if !announcements.isEmpty { announcementRequests.append(contentsOf: announcements) }
         if let wakeList = one.runtimeActions["wakeAfterList"] as? [Double] {
             for wake in wakeList {
                 wakeAfter(wake)
@@ -819,15 +1013,55 @@ public struct Tx {
         } else if let wake = one.runtimeActions["wakeAfter"] as? Double {
             wakeAfter(wake)
         }
-        for (k, v) in one.runtimeActions where k != "wakeAfter" && k != "wakeAfterList" {
+        for (k, v) in one.runtimeActions where k != "wakeAfter" && k != "wakeAfterList" && k != "launchGates" {
             switch k {
+            case Tx.familyFeatureKey:
+                if let updates = v as? [Tx.FamilyFeatureUpdate] {
+                    familyFeatureUpdates.append(contentsOf: updates)
+                }
+            case Tx.announcementsKey:
+                break // Merged above, including the legacy single-announcement field.
+            case "erasedActions":
+                // Sheets, pickers and popups must survive a transaction merge in request order.
+                if let added = v as? [ErasedRuntimeAction] {
+                    var actions = runtimeActions[k] as? [ErasedRuntimeAction] ?? []
+                    actions.append(contentsOf: added)
+                    runtimeActions[k] = actions
+                }
+            case Tx.userPresenceKey:
+                userPresenceCalls.append(contentsOf: one.userPresenceCalls)
+            case Tx.wallWakesKey:
+                wallWakes.append(contentsOf: one.wallWakes)
+            case Tx.keyedWakesKey:
+                for request in one.keyedWakes { keyedWakes.record(request) }
+            case Tx.heldDragRecheckKey:
+                heldDragRechecks.append(contentsOf: one.heldDragRechecks)
+            case Tx.highlightReadsKey:
+                if let added = v as? [HighlightRead] { highlightReads.append(contentsOf: added) }
+            case Tx.animationCompletionsKey:
+                if let added = v as? [AnimationCompletionRequest] { animationCompletions.append(contentsOf: added) }
+            case CaptureRegistry.orphanKey:
+                var existing = (runtimeActions[k] as? [CaptureRegistry.Slot]) ?? []
+                if let added = v as? [CaptureRegistry.Slot] { existing.append(contentsOf: added) }
+                runtimeActions[k] = existing
+            case AfterPresentedRequest.key:
+                var existing = (runtimeActions[k] as? [AfterPresentedRequest]) ?? []
+                if let added = v as? [AfterPresentedRequest] { existing.append(contentsOf: added) }
+                runtimeActions[k] = existing
+            case Tx.prewarmKey:
+                if let specs = v as? [ShaderSpec] { prewarmShaders(specs) }
+            case Tx.gpuReadsKey:
+                if let added = v as? [GpuResourcesRead] { gpuResourceReads.append(contentsOf: added) }
             case Tx.sentKeysKey:
                 var existing = (runtimeActions[k] as? [KeyEvent]) ?? []
                 if let added = v as? [KeyEvent] {
                     existing.append(contentsOf: added)
                 }
                 runtimeActions[k] = existing
-            case Tx.traceEventsKey:
+            case Tx.scrollBarPagesKey:
+                let base = scrollPageRequests.count - one.scrollPageRequests.count
+                directScrollPages.formUnion(one.directScrollPages.map { base + $0 })
+            case Tx.traceEventsKey, Tx.scrollReleaseKey:
                 var existing = (runtimeActions[k] as? [String]) ?? []
                 if let added = v as? [String] {
                     existing.append(contentsOf: added)
@@ -880,7 +1114,8 @@ public struct Tx {
 
     /// Returns focus to `targetKey` (showing ring when `visible` is true) unless an explicit `.focus(...)` won this turn.
     public mutating func returnFocus(_ targetKey: String, visible: Bool = true) {
-        if requestedFocusKey == nil || focusAskedByReturn {
+        if !blurFocusRequested && (requestedFocusKey == nil || focusAskedByReturn) {
+            requestedFocusScope = nil
             requestedFocusKey = targetKey
             requestedFocusVisible = visible
             focusAskedByReturn = true
@@ -913,12 +1148,14 @@ public struct Tx {
 
     /// Requests toggling the window's native full-screen state (`Tx::toggle_full_screen`).
     public mutating func toggleFullScreen() {
+        setFullScreenRequest = nil
         toggleFullScreenRequested = true
     }
 
     /// Posts an accessibility live-region announcement (`Tx::announce`).
     public mutating func announce(_ text: String, _ politeness: LiveRegionPoliteness = .polite) {
-        announcement = (text, politeness)
+        guard text.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) else { return }
+        announcementRequests.append((text, politeness))
     }
 
     /// Requests opening `url` in the system browser (`Tx::open_url` Swift-case alias).
@@ -983,7 +1220,7 @@ public struct Tx {
         pick: Pick,
         _ body: @escaping (_ state: inout S, _ picked: Picked?, _ tx: inout Tx) -> Void
     ) {
-        pickReads.append(TxPickRead(within: within, x: x, y: y, pick: pick) { stateBox, picked, tx in
+        enqueueRead(TxPickRead(within: within, x: x, y: y, pick: pick) { stateBox, picked, tx in
             guard var typed = stateBox as? S else { return false }
             body(&typed, picked, &tx)
             stateBox = typed
@@ -992,9 +1229,19 @@ public struct Tx {
     }
 }
 
+/// Interaction tracks repaint without a view build. A view which reads an
+/// interaction explicitly depends only on changes to that input.
+internal final class PointerViewReads {
+    let focus = ViewReadDependency()
+    let hover = ViewReadDependency()
+    let press = ViewReadDependency()
+}
+
 /// Read-only view-building context (`rune::Cx`).
 public struct Cx<State> {
     private var _viewport: Vec2
+    /// Passing the environment to another view is not a dependency on its size.
+    internal var untrackedViewport: Vec2 { _viewport }
     public internal(set) var viewport: Vec2 {
         get {
             layoutCollector.viewportRead = true
@@ -1008,14 +1255,22 @@ public struct Cx<State> {
     public internal(set) var systemDark: Bool
     public internal(set) var reducedMotion: Bool
     public let windowFocused: Bool
-    public let focusedKey: String?
+    internal let snapshotFocusedKey: String?
+    public var focusedKey: String? {
+        pointerReads?.focus.record()
+        return snapshotFocusedKey
+    }
     internal let snapshotHoveredKey: String?
-    internal var hoverReadDependency: HoverReadDependency?
+    internal var pointerReads: PointerViewReads?
     public var hoveredKey: String? {
-        hoverReadDependency?.record()
+        pointerReads?.hover.record()
         return snapshotHoveredKey
     }
-    public let pressedKey: String?
+    internal let snapshotPressedKey: String?
+    public var pressedKey: String? {
+        pointerReads?.press.record()
+        return snapshotPressedKey
+    }
     public let waker: Waker
     public var helpLook: HelpLook?
     internal let scrollLookup: (String) -> Vec2
@@ -1024,6 +1279,7 @@ public struct Cx<State> {
     internal let contentSizeLookup: (String) -> Vec2
     internal let layoutRectLookup: (String) -> MotionRect?
     internal var envState = CxEnvironmentState()
+    internal var providedScope: ProvidedScope?
     internal let layoutCollector: LayoutReadCollector
     /// Opt-in `Cx.tabIntoView()` (`f4853698b`, default `false`).
     internal var tabIntoViewEnabled: Bool = false
@@ -1054,9 +1310,9 @@ public struct Cx<State> {
         self.systemDark = systemDark
         self.reducedMotion = reducedMotion
         self.windowFocused = windowFocused
-        self.focusedKey = focusedKey
+        self.snapshotFocusedKey = focusedKey
         self.snapshotHoveredKey = hoveredKey
-        self.pressedKey = pressedKey
+        self.snapshotPressedKey = pressedKey
         self.waker = waker
         self.helpLook = helpLook
         self.scrollLookup = scrollLookup
@@ -1090,9 +1346,9 @@ public struct Cx<State> {
         self.systemDark = systemDark
         self.reducedMotion = reducedMotion
         self.windowFocused = windowFocused
-        self.focusedKey = focusedKey
+        self.snapshotFocusedKey = focusedKey
         self.snapshotHoveredKey = hoveredKey
-        self.pressedKey = pressedKey
+        self.snapshotPressedKey = pressedKey
         self.waker = waker
         self.helpLook = helpLook
         self.scrollLookup = scrollLookup
@@ -1161,6 +1417,10 @@ public enum ElementRole: String, Sendable, Hashable, Codable {
     case slider = "slider"
     case progress = "progressbar"
     case listItem = "listitem"
+    case note = "note"
+    case descriptionList = "description-list"
+    case term = "term"
+    case definition = "definition"
     case heading = "heading"
     case dialog = "dialog"
     case alertDialog = "alertdialog"
@@ -1208,6 +1468,13 @@ public enum ElementRole: String, Sendable, Hashable, Codable {
     case spinbutton = "spinbutton"
     case article = "article"
     case terminal = "terminal"
+    case document = "document"
+    case window = "window"
+    case canvas = "canvas"
+    case tabPanel = "tabpanel"
+    case rowGroup = "rowgroup"
+    case timer = "timer"
+    case meter = "meter"
 }
 
 /// Live property binding entry attached to an `El`.
@@ -1215,6 +1482,15 @@ struct BoundLiveProperty: Sendable {
     enum Target: Sendable, Hashable {
         case opacity
         case scale
+        case rotation
+        case rotateY
+        case rotateX
+        case motionBlur
+        case motionBlurAffine
+        case width
+        case height
+        case widthFrac
+        case heightFrac
         case blur
         case offset
         case fill
@@ -1225,12 +1501,26 @@ struct BoundLiveProperty: Sendable {
         case shadowColor
         case gradientTop
         case gradientBottom
+        case conicAngle
+        case dashPhase
+        case iconProgress
+
+        /// Match the destination of each live property before constructing
+        /// the track, so a spring never heads past a clamped endpoint.
+        func destination(_ lanes: MotionLanes) -> MotionLanes {
+            switch self {
+            case .opacity, .iconProgress: MotionLanes(min(1, max(0, lanes.l0)))
+            case .blur, .scale, .widthFrac, .heightFrac: MotionLanes(max(0, lanes.l0))
+            case .rotateY, .rotateX, .conicAngle, .dashPhase: MotionLanes(lanes.l0.isFinite ? lanes.l0 : 0)
+            default: lanes
+            }
+        }
     }
 
     var target: Target
     var source: LiveSource
-    var spring: Spring?
-    var restSpring: Spring?
+    var enter: Anim<Float>?
+    var leave: Anim<Float>?
 
     func peekF32() -> Float? {
         source.peekF32()
@@ -1239,10 +1529,22 @@ struct BoundLiveProperty: Sendable {
 
 /// Type-erased event handlers parameterized on app `State`.
 public struct ElementHandlers<State> {
-    public var onClick: ((inout State, inout Tx) -> Void)?
+    #if DEBUG
+    internal var registrationSites: [PerfRegistration.Handler: PerfRegistration] = [:]
+    #endif
+    public var onAnimComplete: ((inout State, UInt64, Bool, inout Tx) -> Void)?
+    public var onPress: TxHandler?
+    var modifiedPresses: [ModifiedPress] = []
+    public var onPressingChange: ((inout State, Bool, inout Tx) -> Void)?
+    /// Swift's click spelling shares the primary press slot with erased handlers.
+    public var onClick: ((inout State, inout Tx) -> Void)? {
+        get { onPress?.action() }
+        set { onPress = newValue.map(TxHandler.init) }
+    }
     public var onClickPress: ((inout State, PointerPress, inout Tx) -> Void)?
     public var onDoubleClick: ((inout State, inout Tx) -> Void)?
     public var onSecondaryClick: ((inout State, PointerPress, inout Tx) -> Void)?
+    internal var systemContextMenu: SystemContextMenuSpec?
     public var onMiddlePress: ((inout State, inout Tx) -> Void)?
     public var onPointerDown: ((inout State, PointerPress, inout Tx) -> Void)?
     public var onPointerUp: ((inout State, PointerPress, inout Tx) -> Void)?
@@ -1250,7 +1552,10 @@ public struct ElementHandlers<State> {
     public var onHover: ((inout State, Bool, inout Tx) -> Void)?
     public var onHoverChange: ((inout State, Bool, inout Tx) -> Void)?
     public var hoverDelay: (enter: Float, leave: Float) = (0, 0)
-    public var onDrag: ((inout State, Drag, inout Tx) -> Void)?
+    public var onDrag: ((inout State, Drag, inout Tx) -> Void)? {
+        didSet { mutableDrag = nil }
+    }
+    internal var mutableDrag: ((inout State, inout Drag, inout Tx) -> Void)?
     public var onDragEnd: ((inout State, Bool, inout Tx) -> Void)?
     public var drop: DropSpec<State>?
     /// `El.onDropFileHandles` / `El.onDropRejectedFileHandles` (upstream bf28c3b5a).
@@ -1260,56 +1565,135 @@ public struct ElementHandlers<State> {
     /// `El.touchDragsAtOnce` (`Handlers::touch_at_once`).
     public var touchAtOnce: Bool = false
     public var pressOnDown: Bool = false
+    public var controlClickPresses: Bool = false
     public var onDragStart: ((inout State, inout Tx) -> Void)?
     public var onDragOutEnd: ((inout State, DragOutcome, inout Tx) -> Void)?
     public var onKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    var keymap: ElementKeymap?
     public var onKeyUp: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onPhysicalInput: ((inout State, PhysicalInput, inout Tx) -> Bool)?
+    internal var gestureArenaSetup: ((GestureArena) -> Void)?
+    internal var onGestureArena: ((inout State, ArenaOutput, inout Tx) -> Void)?
+    public var onTouch: ((inout State, TouchContact, inout Tx) -> Bool)?
+    public var onLongPress: ((inout State, PointerEvent, inout Tx) -> Void)?
+    public var onLongPressDrag: ((inout State, inout Drag, inout Tx) -> Void)?
+    public var longPressDelay: Double?
+    public var clickSlop: Float?
+    internal var hasLongPress: Bool { onLongPress != nil || onLongPressDrag != nil }
     public var onWheel: ((inout State, WheelEvent, inout Tx) -> Bool)?
     public var onMagnify: ((inout State, MagnifyEvent, inout Tx) -> Bool)?
     public var onRotate: ((inout State, RotateEvent, inout Tx) -> Bool)?
     public var onSmartMagnify: ((inout State, Float, Float, inout Tx) -> Bool)?
+    public var onButton: ((inout State, PointerButton, inout Tx) -> Bool)?
     public var pointerButtons: Set<PointerButton>?
 
-    /// Mutable projection into the field's model. A read reflects the mounted element's
-    /// line mode and leaves application state untouched until the editor writes back.
-    public var editLens: (get: (State) -> TextEdit, set: (inout State, TextEdit) -> Void)? {
+    /// The mounted view may supply limits and Return behavior without changing
+    /// the underlying editor. An optional lens can disappear between callbacks.
+    public typealias EditLens = (get: (State) -> TextEdit, set: (inout State, TextEdit) -> Void)
+    public var editLens: EditLens? {
         get { boundEditLens }
         set {
-            readEditModel = newValue?.get
-            boundEditLens = newValue
+            modelEditLens = newValue
+            editReadsStoredValue = false
+            editIsAvailable = nil
             bindEditReader()
         }
     }
-    private var readEditModel: ((State) -> TextEdit)?
-    private var boundEditLens: (get: (State) -> TextEdit, set: (inout State, TextEdit) -> Void)?
+    internal private(set) var modelEditLens: EditLens?
+    /// Only a direct stored key path can be sampled outside a semantic
+    /// projection. A custom getter may call back into the runtime.
+    internal fileprivate(set) var editReadsStoredValue = false
+    internal var editIsAvailable: ((State) -> Bool)?
+    private var boundEditLens: EditLens?
     fileprivate var fieldSingleLine: Bool? {
         didSet { if fieldSingleLine != oldValue { bindEditReader() } }
     }
+    internal var fieldSubstitutionSource: FieldSubstitutionSource? {
+        didSet { if fieldSubstitutionSource != oldValue { bindEditReader() } }
+    }
+    internal var fieldInputBudget: InputBudget? {
+        didSet { if fieldInputBudget != oldValue { bindEditReader() } }
+    }
+    internal var fieldReturnInsertsNewline: Bool? {
+        didSet { if fieldReturnInsertsNewline != oldValue { bindEditReader() } }
+    }
+
+    internal func activeEditLens(in state: State) -> EditLens? {
+        editIsAvailable?(state) == false ? nil : boundEditLens
+    }
 
     private mutating func bindEditReader() {
-        guard let readEditModel else { return }
+        guard let model = modelEditLens else { boundEditLens = nil; return }
         let singleLine = fieldSingleLine
-        boundEditLens?.get = { state in
-            var edit = readEditModel(state)
+        let limit = fieldInputBudget
+        let newlines = fieldReturnInsertsNewline
+        let substitutions = fieldSubstitutionSource
+        boundEditLens = (get: { state in
+            var edit = model.get(state)
             edit.applyFieldLineMode(singleLine: singleLine)
+            if let limit { edit.inputBudget = limit }
+            if let newlines { edit.returnInsertsNewline = newlines }
+            edit.fieldSubstitutionSource = substitutions ?? .inherited
             return edit
-        }
-    }
-    /// The app's focused editor must see the same mode and character limit as the view, including
-    /// in user-supplied handlers which work on the model directly.
-    internal var fieldMaxLen: Int? = nil
-    internal func syncEditLineMode(in state: inout State) {
-        guard let readEditModel, let lens = boundEditLens else { return }
-        var edit = readEditModel(state)
-        var changed = edit.applyFieldLineMode(singleLine: fieldSingleLine)
-        if edit.maxLen != fieldMaxLen {
-            edit.setMaxLen(fieldMaxLen)
-            changed = true
-        }
-        if changed { lens.set(&state, edit) }
+        }, set: { state, updated in
+            var edit = updated
+            edit.fieldSubstitutionSource = nil
+            if limit != nil || newlines != nil {
+                let original = model.get(state)
+                if limit != nil { edit.inputBudget = original.inputBudget }
+                if newlines != nil { edit.returnInsertsNewline = original.returnInsertsNewline }
+            }
+            model.set(&state, edit)
+        })
     }
 
+    /// Temporarily mount input options for a callback that receives the application
+    /// model directly, including callbacks that remove the optional editor.
+    internal func withEditOverrides<Result>(
+        in state: inout State,
+        _ body: (inout State) throws -> Result
+    ) rethrows -> Result {
+        let changeBudget = fieldInputBudget != nil
+        let changeReturn = fieldReturnInsertsNewline != nil
+        guard let model = modelEditLens,
+              let active = activeEditLens(in: state) else { return try body(&state) }
+        let original = model.get(state)
+        guard changeBudget || changeReturn || fieldSubstitutionSource != nil || original.automaticSubstitutions.any() else { return try body(&state) }
+        model.set(&state, active.get(state))
+        defer {
+            if editIsAvailable?(state) != false {
+                var current = model.get(state)
+                if changeBudget { current.inputBudget = original.inputBudget }
+                if changeReturn { current.returnInsertsNewline = original.returnInsertsNewline }
+                current.fieldSubstitutionSource = original.fieldSubstitutionSource
+                model.set(&state, current)
+            }
+        }
+        return try body(&state)
+    }
+
+    /// Looking up a focused field runs on every commit. Only request a model
+    /// write when focus or line mode changes, preserving window-local edits.
+    internal func syncEditLineMode(
+        in state: State, secure: Bool, identity: inout EditorFocusIdentity?,
+        write: (TextEdit, EditLens) -> Void
+    ) -> (count: Int, multiline: Bool)? {
+        guard let model = modelEditLens, editIsAvailable?(state) != false else { return nil }
+        var edit = model.get(state)
+        let previousMode = edit.multiline
+        edit.applyFieldLineMode(singleLine: fieldSingleLine)
+        var changed = edit.multiline != previousMode
+        if !edit.focused {
+            edit.focused = true
+            edit.breakHistoryGroup()
+            changed = true
+        }
+        identity = edit.focusIdentity
+        if changed { write(edit, model) }
+        return secure || edit.isSecure ? (edit.text.count, edit.multiline) : nil
+    }
+
+    public var onInputPress: ((inout State, InputPress, inout Tx) -> Bool)?
     public var onInputKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onTextChange: ((inout State, String, inout Tx) -> Void)?
     public var onTextSubmit: ((inout State, String, inout Tx) -> Void)?
@@ -1319,14 +1703,29 @@ public struct ElementHandlers<State> {
     public var modalDismiss: ((inout State, inout Tx) -> Void)?
     /// `El.onEscape` (`#2984`): closes this open surface (e.g. a popover) on unmodified Escape.
     public var onEscape: ((inout State, inout Tx) -> Void)?
+    public var onBackGesture: BackGestureHandler<State>?
+    public var onMagicTap: MagicTapHandler<State>?
     /// `El.keyLayer` / `El.keyLayerUp` (`1e4bd1e79`): popup key routing while focus stays elsewhere.
     public var keyLayer: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var keyLayerUp: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    // Sparse, copy-on-write storage for the three window menu routes.
+    internal var menuKeys: [MenuKeyRoute: KeyHandler] = [:]
     public var onStep: ((inout State, Int, inout Tx) -> Void)?
     public var onStepLimit: ((inout State, Bool, inout Tx) -> Void)?
 
     internal var atBottomReport: ((inout State, Bool) -> Bool)?
     internal var farFromBottomReport: (min: Float, frameKey: String?, handler: (inout State, Bool) -> Bool)?
+
+    internal var nearTopReport: (threshold: Float, handler: (inout State, Bool) -> Bool)?
+
+    public var onNearTop: (threshold: Float, handler: (inout State, Bool) -> Void)? {
+        get { nearTopReport.map { spec in
+            (spec.threshold, { state, near in _ = spec.handler(&state, near) })
+        } }
+        set { nearTopReport = newValue.map { spec in
+            (max(0, spec.threshold), { state, near in spec.handler(&state, near); return true })
+        } }
+    }
 
     public var onAtBottom: ((inout State, Bool) -> Void)? {
         get { atBottomReport.map { report in { state, at in _ = report(&state, at) } } }
@@ -1342,17 +1741,26 @@ public struct ElementHandlers<State> {
         } }
     }
     public var onScrollOffset: ((ScrollPos) -> Void)?
+    internal var scrollChrome: (any ScrollChromeDriver)?
     public var onScroll: ((inout State, ScrollPos, inout Tx) -> Void)?
     public var onScrollOffsetToken: UInt64 = 0
     public var onVisibleRows: ((inout State, Range<Int>) -> Bool)?
+    public var onFullyVisibleRows: ((inout State, Range<Int>) -> Bool)?
+    public var onVisibleRowsDetail: ((inout State, VisibleRows) -> Bool)?
     public var onDrawnLayout: ((inout State, [Float], inout Tx) -> Void)?
     public var onVisible: ((inout State, Bool, inout Tx) -> Void)?
+    internal var onIntersection: IntersectionObserver<State>?
     public var onPaste: ((inout State, String, inout Tx) -> Void)?
     public var onPasteContent: ((inout State, ClipboardContent, inout Tx) -> Void)?
     public var onInputPaste: ((inout State, ClipboardContent, inout Tx) -> Bool)?
     public var onLayout: ((inout State, [Float], inout Tx) -> Void)?
+    internal var onLayoutExact = false
     public var onScreenLayout: ((inout State, [Float], inout Tx) -> Void)?
-    public var drawnRectUpdate: ((MotionRect) -> Bool)?
+    internal var drawnRectSink: DrawnRectSink?
+    public var drawnRectUpdate: ((MotionRect) -> Bool)? {
+        // An arbitrary callback cannot be replayed without a full frame.
+        didSet { drawnRectSink = nil }
+    }
     public var onBackgroundPress: ((inout State, PointerPress, inout Tx) -> Void)?
     internal var hasPress: Bool { onClick != nil || onClickPress != nil || onBackgroundPress != nil }
     public var onInputChange: ((inout State, String, inout Tx) -> Bool)?
@@ -1373,6 +1781,7 @@ public struct ElementHandlers<State> {
     public var onInputSelection: ((inout State, inout Tx) -> Void)?
     public var onPillPress: ((inout State, String, PointerPress, inout Tx) -> Bool)?
     public var onLinkHover: ((inout State, String?, [Float]?, inout Tx) -> Void)?
+    public var onLinkFocus: ((inout State, String?, [Float]?, inout Tx) -> Void)?
     public var onFieldMenu: (
         build: (inout State, FieldMenuContext, PopupMenu) -> PopupMenu,
         onPick: (inout State, String, FieldMenuContext, inout Tx) -> Void
@@ -1387,9 +1796,13 @@ public struct ElementHandlers<State> {
 /// What `El.bindPath` can attach once an element's resolved tree path is known: chained
 /// pointer, hover, and scroll-offset handlers, plus overlay children (`rune::PathBind`).
 public final class PathBind<State> {
+    #if DEBUG
+    internal var hoverSite: PerfRegistration?
+    #endif
     public var onPointerMove: ((PointerEvent, inout Tx) -> Void)?
     public var onHoverChange: ((Bool, inout Tx) -> Void)?
     public var onScrollOffset: ((ScrollPos) -> Void)?
+    internal var scrollChrome: (any ScrollChromeDriver)?
     public var children: [El<State>]
 
     public init(
@@ -1410,10 +1823,9 @@ public final class PathBind<State> {
         if let prev = onPointerMove {
             onPointerMove = { event, tx in
                 prev(event, &tx)
-                let prevLive = tx.liveOnlyRequested
-                tx.liveOnlyRequested = false
+                let previous = tx.takeChainFlags()
                 handler(event, &tx)
-                tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+                tx.mergeChainFlags(previous)
             }
         } else {
             onPointerMove = handler
@@ -1423,14 +1835,17 @@ public final class PathBind<State> {
 
     /// Chains a state-agnostic hover-change observer (`PathBind::on_hover_change_any`).
     @discardableResult
-    public func onHoverChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
+    public func onHoverChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void,
+                                 file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        #if DEBUG
+        if hoverSite == nil { hoverSite = .init(file: file, line: line, column: column) }
+        #endif
         if let prev = onHoverChange {
             onHoverChange = { inside, tx in
                 prev(inside, &tx)
-                let prevLive = tx.liveOnlyRequested
-                tx.liveOnlyRequested = false
+                let previous = tx.takeChainFlags()
                 handler(inside, &tx)
-                tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+                tx.mergeChainFlags(previous)
             }
         } else {
             onHoverChange = handler
@@ -1466,49 +1881,45 @@ public final class PathBind<State> {
             if let prev = handlers.onPointerMove {
                 handlers.onPointerMove = { state, press, tx in
                     prev(&state, press, &tx)
-                    let prevLive = tx.liveOnlyRequested
-                    tx.liveOnlyRequested = false
-                    let ev = PointerEvent(
-                        x: press.local.x,
-                        y: press.local.y,
-                        windowX: press.window.x,
-                        windowY: press.window.y,
-                        w: press.elementSize.x,
-                        h: press.elementSize.y,
-                        pressing: tx.pressing()
-                    )
+                    let previous = tx.takeChainFlags()
+                    let ev = press.event(pressing: tx.pressing())
                     next(ev, &tx)
-                    tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+                    tx.mergeChainFlags(previous)
                 }
             } else {
                 handlers.onPointerMove = { _, press, tx in
-                    let ev = PointerEvent(
-                        x: press.local.x,
-                        y: press.local.y,
-                        windowX: press.window.x,
-                        windowY: press.window.y,
-                        w: press.elementSize.x,
-                        h: press.elementSize.y,
-                        pressing: tx.pressing()
-                    )
+                    let ev = press.event(pressing: tx.pressing())
                     next(ev, &tx)
                 }
             }
         }
         if let next = onHoverChange {
             onHoverChange = nil
+            #if DEBUG
+            if handlers.registrationSites[.hoverChange] == nil {
+                handlers.registrationSites[.hoverChange] = hoverSite
+            }
+            #endif
             if let prev = handlers.onHoverChange {
                 handlers.onHoverChange = { state, inside, tx in
                     prev(&state, inside, &tx)
-                    let prevLive = tx.liveOnlyRequested
-                    tx.liveOnlyRequested = false
+                    let previous = tx.takeChainFlags()
                     next(inside, &tx)
-                    tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+                    tx.mergeChainFlags(previous)
                 }
             } else {
                 handlers.onHoverChange = { _, inside, tx in
                     next(inside, &tx)
                 }
+            }
+        }
+        if let next = scrollChrome {
+            scrollChrome = nil
+            if let existing = handlers.scrollChrome {
+                handlers.scrollChrome = nil
+                nativeScrollChrome(existing).nativeScrollChrome(next)
+            } else {
+                handlers.scrollChrome = next
             }
         }
         if let next = onScrollOffset {
@@ -1530,49 +1941,149 @@ public final class PathBind<State> {
 /// its children. Swift's value semantics detach the child buffer on the first child edit.
 final class MemoLayoutChildren<State> {
     struct Traits: OptionSet {
-        let rawValue: UInt8
+        let rawValue: UInt16
         static var virtual: Self { Self(rawValue: 1) }
         static var growth: Self { Self(rawValue: 2) }
         static var inputPills: Self { Self(rawValue: 4) }
         static var mutableLayout: Self { Self(rawValue: 8) }
         static var duplicateKeys: Self { Self(rawValue: 16) }
-        static var requiresResizeRebuild: Self { Self(rawValue: 32) }
+        static var mutableRowGeometry: Self { Self(rawValue: 32) }
+        static var portal: Self { Self(rawValue: 64) }
+        static var retainedRegion: Self { Self(rawValue: 128) }
+        static var overlayTarget: Self { Self(rawValue: 256) }
+        static var pixels: Self { Self(rawValue: 512) }
+        static var surface: Self { Self(rawValue: 1024) }
+        static var pathBinding: Self { Self(rawValue: 2048) }
+        static var editLens: Self { Self(rawValue: 4096) }
+        static var prepareText: Self { Self(rawValue: 8192) }
+        /// Direct mutable access to Swift's public child array can replace arbitrary descendants.
+        static var uncheckedChildren: Self { Self(rawValue: 32768) }
     }
 
     let children: [El<State>]
     let traits: Traits
     let duplicateSiblings: Bool
+    let footprint: MemoFootprint
 
-    init(_ children: [El<State>]) {
-        self.children = children
+    /// Preorder indices are local to this child buffer. Nested owners retain
+    /// their own keys and contribute only their descendant count.
+    let labels: [Int: TextShapeKey]
+    let descendantCount: Int
+    let retainedSiblings: RetainedSiblingPlan?
+
+    convenience init(_ children: [El<State>]) {
+        var view = children
+        self.init(scanning: &view, compact: false)
+    }
+
+    init(scanning children: inout [El<State>], compact: Bool, rootData: ElColdData<State>? = nil) {
+        if compact { children.trimMemoCapacity() }
         duplicateSiblings = !KeyDiagnostics.uniqueSiblings(children)
         var traits: Traits = []
-        var stack = children
-        while let child = stack.popLast() {
-            if child.virtualEstimate != nil || child.virtualRowsSource != nil { traits.insert(.virtual) }
+        var footprint = MemoFootprint(own: children.capacity * MemoryLayout<El<State>>.stride)
+        // The owning memo charges its root separately. Seed this walk with
+        // those identities so a reusable handler on a child is counted once.
+        var handlerHeap = HandlerHeap()
+        if let rootData { handlerHeap.include(rootData) }
+        let rootHandlerBytes = handlerHeap.bytes
+        var labels = [Int: TextShapeKey]()
+        var count = 0
+        let scale = MemoScope.current?.geometry.pixelScale ?? 1
+
+        func inspect(_ child: borrowing El<State>) -> Bool {
+            let ordinal = count
+            count += 1
+            footprint.charge(child)
+            if let data = child._cold, data.memoInspection == nil { handlerHeap.include(data) }
+            if compact, child._cold?.memoLabelKey == nil, let key = child.staticMemoLabel(scale: scale) {
+                labels[ordinal] = key
+            }
+            if child.virtualEstimate != nil || child.virtualRowsSource != nil || child._cold?.virtualItemsSource != nil {
+                traits.insert(.virtual)
+            }
             if child.growthSpec != nil || child.foldGlideSpec != nil { traits.insert(.growth) }
+            if child._cold?.portalData?.entries.isEmpty == false { traits.insert(.portal) }
+            if child._cold?.portalData?.overlayTarget != nil { traits.insert(.overlayTarget) }
             if child.hasEditLens {
                 traits.insert(.mutableLayout)
-                if child.pillStyleLookup != nil || child.pillIconLookup != nil || child.pillColorsSpec != nil {
+                if child.hasAutoLineWidgets { traits.insert(.mutableRowGeometry) }
+                if child.hasPillPresentation {
                     traits.insert(.inputPills)
                 }
             }
+            // An editor may become secure without replacing its lens.
+            // Later modifiers may also disqualify an otherwise live label.
+            if child.hasEditLens || child.isSecure || (child.liveText != nil && child.liveTextConflict != nil) {
+                traits.insert(.prepareText)
+            }
             let fitsContent = child.anchor?.fit == true || child.layout.aspectFit != nil
             let hasPixels = child.pixelsPayload != nil
-            if fitsContent || hasPixels { traits.insert(.requiresResizeRebuild) }
-            if child.liveText != nil || child.isSecure || fitsContent || (hasPixels && child.layout.aspectRatio == nil &&
+            if fitsContent || hasPixels { traits.insert(.mutableRowGeometry) }
+            if child.liveText != nil || child.hasLiveSize || child._cold?.inlineBoxes != nil || child.isSecure || fitsContent || (hasPixels && child.layout.aspectRatio == nil &&
                     ((child.layout.width == .auto) != (child.layout.height == .auto))) {
                 traits.insert(.mutableLayout)
             }
             if let nested = child.memoLayoutChildren, nested.matches(child.children) {
                 traits.formUnion(nested.traits)
+                footprint.includeShared(nested.footprint)
                 if child.virtualEstimate == nil && nested.duplicateSiblings { traits.insert(.duplicateKeys) }
-            } else {
-                if child.virtualEstimate == nil && !KeyDiagnostics.uniqueSiblings(child.children) { traits.insert(.duplicateKeys) }
-                stack.append(contentsOf: child.children)
+                count += nested.descendantCount
+                return false
             }
+            if child.virtualEstimate == nil && !KeyDiagnostics.uniqueSiblings(child.children) {
+                traits.insert(.duplicateKeys)
+            }
+            return !child.children.isEmpty
         }
+
+        // Move each child buffer out of its parent until its visit ends.
+        // This preserves unique storage during compaction without adding a
+        // recursion limit to deep declarative trees.
+        var stack: [(siblings: [El<State>], next: Int)] = []
+        var siblings: [El<State>] = []
+        swap(&siblings, &children)
+        var index = 0
+        while true {
+            if index == siblings.count {
+                guard var parent = stack.popLast() else { break }
+                if compact { swap(&siblings, &parent.siblings[parent.next - 1].children) }
+                siblings = parent.siblings
+                index = parent.next
+                continue
+            }
+            if compact, siblings[index]._cold?.richSpans != nil || siblings[index]._cold?.portalData?.entries.isEmpty == false {
+                siblings[index].trimMemoText()
+            }
+            let descend = inspect(siblings[index])
+            index += 1
+            guard descend else { continue }
+            var nested: [El<State>] = []
+            if compact {
+                swap(&nested, &siblings[index - 1].children)
+                nested.trimMemoCapacity()
+            } else {
+                nested = siblings[index - 1].children
+            }
+            footprint.own += nested.capacity * MemoryLayout<El<State>>.stride
+            stack.append((siblings, index))
+            siblings = nested
+            index = 0
+        }
+        swap(&children, &siblings)
+        self.children = children
+        self.labels = labels
+        descendantCount = count
+        footprint.own += labels.capacity * (MemoryLayout<Int>.stride + MemoryLayout<TextShapeKey>.stride)
+        if footprint.hasPathBinding { traits.insert(.pathBinding) }
+        if footprint.hasSurface { traits.insert(.surface) }
+        if footprint.hasPixels { traits.insert(.pixels) }
+        if footprint.hasRetained { traits.insert(.retainedRegion) }
+        if footprint.hasEditor { traits.insert(.editLens) }
+        footprint.handlerBytes += handlerHeap.bytes - rootHandlerBytes
+        self.footprint = footprint
         self.traits = traits
+        retainedSiblings = footprint.hasRetained && !duplicateSiblings && !traits.contains(.duplicateKeys)
+            ? RetainedSiblingPlan(children) : nil
     }
 
     func matches(_ current: [El<State>]) -> Bool {
@@ -1607,10 +2118,73 @@ package enum FixedUnifiedLineKind: Hashable, Sendable {
     case context, deletion, addition
 }
 
+/// A component can have an implementation key in Swift but be identified
+/// solely by its sibling position in the portable inspection tree.
+struct TraceIdentity: Sendable {
+    var key: String?
+}
+
 final class ElColdData<State> {
+    var overscrollY: OverscrollBehavior = .auto
+    var overscrollX: OverscrollBehavior = .auto
+    var virtualVisibleInset: Vec2?
+    var keyboardDismissMode: KeyboardDismissMode = .none
+    var dragSelectionEnabled = true
+    var spellcheckSkippedRanges: [Range<Int>] = []
+    var fieldSubstitutions: FieldSubstitutionSource?
+    @ElColdOptional var portalData: ElementPortal<State>? = nil
+    var retainedPathBinding = false
+    var retainedChildIndex: Int?
+    var retainedRegion: RetainedSpec<State>?
+    var freezeWhileSelected: Bool? = nil
+    @ElColdOptional var liveTextLayout: LiveTextLayout? = nil
+    var caretRowStops = false
+    var tabAlways = false
+    var focusRingExclusions: [String] = []
+    var focusRingAlways = false
+    var scrollXWheelEnabled = false
+    var clipFadeOnlyWhileMoving = false
+    var nativeView: NativeView?
+    @ElColdOptional var retainedLayerSpec: RetainedLayerSpec? = nil
+    @ElColdOptional var memoInspection: ElementMemo? = nil
+    var groupScale: Float? = nil
+    var hoverScale: Float? = nil
+    var groupRadius: Float? = nil
+    var hoverRadius: Float? = nil
+    var groupBorder: Color? = nil
+    var groupFill: Color? = nil
+    var fieldMenuDisabled = false
+    @ElColdOptional var caretStyle: CaretStyle? = nil
+    var trailingSpaceOnDoubleClick: Bool? = nil
+    var fieldReturnInsertsNewline: Bool? = nil
+    @ElColdOptional var fieldInputBudget: InputBudget? = nil
+    var clipAxes: ClipAxes = .both
+    var textDecorations: [TextDecoration] = []
+    @ElColdOptional var mask: LinearMask? = nil
+    @ElColdOptional var motionBlur: MotionBlur? = nil
+    var blendMode: BlendMode = .normal
+    @ElColdOptional var backdropColorMatrix: ColorMatrix? = nil
+    @ElColdOptional var colorMatrix: ColorMatrix? = nil
+    var ignoresInvertColors: Bool?
+    var shadowOutside = false
+    var screenUnits = ScreenUnitOverride()
+    @ElColdOptional var childExitOpacityMotionAnim: Anim<Float>? = nil
+    @ElColdOptional var childExitMotionAnim: Anim<Float>? = nil
+    @ElColdOptional var transitionOpacityMotionAnims: (enter: Anim<Float>, exit: Anim<Float>)? = nil
+    var exitDelay: Float = 0
+    var slant: Float = 0
+    var perspective: Float = 1000
+    @ElColdOptional var rotateYMotionAnim: Anim<Float>? = nil
+    @ElColdOptional var rotateXMotionAnim: Anim<Float>? = nil
+    var rotateY: Float = 0
+    var rotateX: Float = 0
+    @ElColdOptional var transform3D: SubtreeTransform3D? = nil
+    @ElColdOptional var affine: SubtreeTransform? = nil
     var fixedUnifiedLineKind: FixedUnifiedLineKind?
     var memoLayoutChildren: MemoLayoutChildren<State>?
+    var inheritsSecureText = false
     var pixelSnapEnabled: Bool = true
+    var pixelSnapOffsetEnabled: Bool = true
     var clipRadius: Float? = nil
     var clipCorners: Corners? = nil
     var clipFade: SIMD4<Float>? = nil
@@ -1635,8 +2209,6 @@ final class ElColdData<State> {
     var focusSelected: Bool = false
     var revealSelected: Bool = false
 
-    var hoverBg: Color? = nil
-    var pressBg: Color? = nil
     var pressColor: Color? = nil
     var pressScaleFactor: Float? = nil
     var isHoverGroup: Bool = false
@@ -1669,11 +2241,13 @@ final class ElColdData<State> {
     var helpSide: Side? = nil
     var helpOpen: Bool = false
     var a11ySelected: String? = nil
+    @ElColdOptional var a11yProxy: AccessibilityProxy? = nil
     var a11yExpanded: Bool? = nil
     var a11yLevel: Int? = nil
     var itemSelected: Bool = false
     var a11yDescriptionStorage: CowText? = nil
     var a11yValue: String? = nil
+    @ElColdOptional var largeContent: LargeContentSpec? = nil
     @ElColdOptional var a11yRange: A11yRange? = nil
     var a11yChecked: A11yChecked? = nil
     var a11yDisabled: Bool = false
@@ -1711,6 +2285,7 @@ final class ElColdData<State> {
     @ElColdOptional var gradient: Gradient? = nil
     var borderSides: Sides? = nil
     var dashedBorder: (dash: Float, gap: Float, phase: Float)? = nil
+    var pendingDashPhase: Float = 0
 
     var anchor: Anchor? = nil
     var layoutAnim: LayoutAnim? = nil
@@ -1732,7 +2307,6 @@ final class ElColdData<State> {
     var pressFocusesBelow: Bool = false
     var noWindowDrag: Bool = false
     var isImeCursor: Bool = false
-    var optionAsAlt: Bool = false
     var imePurpose: ImePurpose = .normal
     var spellcheck: Bool = false
     @ElColdOptional var richStyle: RichStyle? = nil
@@ -1772,14 +2346,15 @@ final class ElColdData<State> {
     var lineFills: [LineFill]? = nil
     var inlineBoxes: [(offset: Int, slot: InlineBox, child: El<State>)]? = nil
     var spanBoxes: [(range: Range<Int>, style: SpanBox)]? = nil
-    var overlines: [(range: Range<Int>, color: Color?)]? = nil
     var textIndent: Float = 0
     var textAlignY: Align? = nil
     var linkCursor: Cursor? = nil
     var linkMenuEnabled: Bool = true
     var selectionEnabled: Bool? = nil
     var pixelsTint: Color? = nil
-    var imageFilter: ImageFilter = .linear
+    // A nil override inherits the source sampler on NativeSurface. Ordinary
+    // image, pixels and web paths continue to default to linear sampling.
+    var imageFilter: ImageFilter?
     var pixelsWrap: (rect: [Float], mode: PixelsWrap)? = nil
     var webImageUrl: String? = nil
     var imageMenu: ImageMenu? = nil
@@ -1792,10 +2367,12 @@ final class ElColdData<State> {
     var noScrollAnchor: Bool = false
     var virtualOverscan: (overscan: Float, edge: Float)? = nil
     var virtualRowsAppendOnly: Bool = false
-    var virtualSelectedRow: String? = nil
+    // Outer nil means that the builder was never called. Inner nil is an
+    // explicit lack of selection and clears the previous reveal target.
+    var virtualSelectedRow: String?? = nil
     var virtualItemsSource: AnyVirtualItems<State>? = nil
     @ElColdOptional var positionedTextPayload: PositionedText? = nil
-    var shapeBuilder: ((Vec2, Float) -> Shape)? = nil
+    var shapeBuilder: ShapeBuilder? = nil
     var isHairline: Bool = false
     @ElColdOptional var systemMaterialParams: MaterialParams? = nil
     var windowResizeEdge: ResizeEdge? = nil
@@ -1823,7 +2400,8 @@ final class ElColdData<State> {
     var directionalFocus: Bool = false
     @ElColdOptional var focusRingFor: (key: String, width: Float, offset: Float, color: Color)? = nil
     var focusRingRadius: Float? = nil
-    var keyboardFocusOnly: Bool = false
+    // nil inherits the window default. false explicitly opts into pointer focus.
+    var keyboardFocusOnly: Bool? = nil
     var focusBorderColor: Color? = nil
     var pressOnReturn: Bool = false
     var hoverPassesBelow: Bool = false
@@ -1832,13 +2410,14 @@ final class ElColdData<State> {
     var claimsDragAxis: Bool? = nil
     var caretBrowsing: Bool? = nil
     var modalWheelOutside: Bool = false
-    var modalSecondaryRepost: Bool = false
+    var modalSecondaryRepost: Bool?
     var modalTrap: Bool = false
     var helpDelaySeconds: Double? = nil
     var helpKeyChips: [HelpKey]? = nil
     var revealCaretOnFocus: Bool = true
-    var lineHomeEnd: Bool = false
+    var lineHomeEnd: Bool? = nil
     var inputMode: InputMode? = nil
+    var enterKeyHint: EnterKeyHint? = nil
     var autofill: Autofill? = nil
     var pillImageLookup: ((String) -> Pixels?)? = nil
     var pillInlineImageLookup: ((String) -> InlineImage?)? = nil
@@ -1868,7 +2447,6 @@ final class ElColdData<State> {
     var caretBlinkEnabled: Bool = true
     var hasInstantEntrances: Bool = false
     var helpAnchorKey: String? = nil
-    var fieldMaxLen: Int? = nil
     var textGeometryLines: [TextGeometryLine]? = nil
     var trailingLastLine: TrailingLastLineSpec? = nil
 
@@ -1885,8 +2463,92 @@ final class ElColdData<State> {
         }
     }
 
+    private var dotCycleStorage: DotCycleStorage?
+    var dotCycleSpec: DotCycle? {
+        get { dotCycleStorage?.spec }
+        set { dotCycleStorage = newValue.map(DotCycleStorage.init) }
+    }
+
+    var spanYOfKey: String?
+    #if DEBUG
+    var scrollRegistration: PerfRegistration?
+    #endif
+    var clipInScrollEnabled = false
+    var followsHandScrollForSelection = false
+
+    // The Swift-only flightId builder keeps its original destination clip.
+    // The portable matched builder interpolates the two parent clips.
+    var interpolateMatchedClip = false
+    // Rune's entry-only callback belongs to the target. Swift's Boolean
+    // callback observes the path through its descendants as well.
+    var hoverTargetOnly = false
+
+    @ElColdOptional var memoLabelKey: TextShapeKey? = nil
+    var expandedSiblingSource: MemoLayoutChildren<State>?
+    var traceIdentity: TraceIdentity?
+    // Swift clips an edit control's own paint by default. This is distinct
+    // from an authored clip on the control's children.
+    var implicitFieldClip = false
+
     func clone() -> ElColdData<State> {
         let c = ElColdData<State>()
+        c.overscrollY = overscrollY
+        c.overscrollX = overscrollX
+        c.virtualVisibleInset = virtualVisibleInset
+        c.keyboardDismissMode = keyboardDismissMode
+        c.dragSelectionEnabled = dragSelectionEnabled
+        c.spellcheckSkippedRanges = spellcheckSkippedRanges
+        c.fieldSubstitutions = fieldSubstitutions
+        c._portalData = _portalData
+        c.retainedPathBinding = retainedPathBinding
+        c.retainedChildIndex = retainedChildIndex
+        c.retainedRegion = retainedRegion
+        c.freezeWhileSelected = freezeWhileSelected
+        c._liveTextLayout = _liveTextLayout
+        c.caretRowStops = caretRowStops
+        c.tabAlways = tabAlways
+        c.focusRingExclusions = focusRingExclusions
+        c.focusRingAlways = focusRingAlways
+        c.scrollXWheelEnabled = scrollXWheelEnabled
+        c.clipFadeOnlyWhileMoving = clipFadeOnlyWhileMoving
+        c.nativeView = nativeView
+        c._retainedLayerSpec = _retainedLayerSpec
+        c._memoInspection = _memoInspection
+        c._memoLabelKey = _memoLabelKey
+        c.expandedSiblingSource = expandedSiblingSource
+        c.groupScale = groupScale
+        c.hoverScale = hoverScale
+        c.groupRadius = groupRadius
+        c.hoverRadius = hoverRadius
+        c.groupBorder = groupBorder
+        c.groupFill = groupFill
+        c.fieldMenuDisabled = fieldMenuDisabled
+        c._caretStyle = _caretStyle
+        c.trailingSpaceOnDoubleClick = trailingSpaceOnDoubleClick
+        c.fieldReturnInsertsNewline = fieldReturnInsertsNewline
+        c._fieldInputBudget = _fieldInputBudget
+        c.clipAxes = clipAxes
+        c.textDecorations = textDecorations
+        c._mask = _mask
+        c._motionBlur = _motionBlur
+        c.blendMode = blendMode
+        c._backdropColorMatrix = _backdropColorMatrix
+        c._colorMatrix = _colorMatrix
+        c.ignoresInvertColors = ignoresInvertColors
+        c.shadowOutside = shadowOutside
+        c.screenUnits = screenUnits
+        c._childExitOpacityMotionAnim = _childExitOpacityMotionAnim
+        c._childExitMotionAnim = _childExitMotionAnim
+        c._transitionOpacityMotionAnims = _transitionOpacityMotionAnims
+        c.exitDelay = exitDelay
+        c.slant = slant
+        c.perspective = perspective
+        c._rotateYMotionAnim = _rotateYMotionAnim
+        c._rotateXMotionAnim = _rotateXMotionAnim
+        c.rotateY = rotateY
+        c.rotateX = rotateX
+        c._transform3D = _transform3D
+        c._affine = _affine
         copyPaintAndMotionFields(to: c)
         copyFocusAndA11yFields(to: c)
         copyTextAndMediaFields(to: c)
@@ -1903,7 +2565,6 @@ final class ElColdData<State> {
         c.lineFills = lineFills
         c.inlineBoxes = inlineBoxes
         c.spanBoxes = spanBoxes
-        c.overlines = overlines
         c.textIndent = textIndent
         c.textAlignY = textAlignY
         c.linkCursor = linkCursor
@@ -1919,6 +2580,7 @@ final class ElColdData<State> {
         c.hoverBorder = hoverBorder
         c.pressBorder = pressBorder
         c.hoverTracksBounds = hoverTracksBounds
+        c.hoverTargetOnly = hoverTargetOnly
         c.hoverGroupPointer = hoverGroupPointer
         c.noScrollAnchor = noScrollAnchor
         c.virtualOverscan = virtualOverscan
@@ -1947,6 +2609,7 @@ final class ElColdData<State> {
         c.hoverMotionIsDefault = hoverMotionIsDefault
         c.enterInInstant = enterInInstant
         c.matchedInPlace = matchedInPlace
+        c.interpolateMatchedClip = interpolateMatchedClip
         c.directionalFocus = directionalFocus
         c._focusRingFor = _focusRingFor
         c.focusRingRadius = focusRingRadius
@@ -1956,6 +2619,7 @@ final class ElColdData<State> {
         c.hoverPassesBelow = hoverPassesBelow
         c.wheelDismissBelow = wheelDismissBelow
         c.touchDragHorizontal = touchDragHorizontal
+        c.claimsDragAxis = claimsDragAxis
         c.caretBrowsing = caretBrowsing
         c.modalWheelOutside = modalWheelOutside
         c.modalSecondaryRepost = modalSecondaryRepost
@@ -1965,6 +2629,7 @@ final class ElColdData<State> {
         c.revealCaretOnFocus = revealCaretOnFocus
         c.lineHomeEnd = lineHomeEnd
         c.inputMode = inputMode
+        c.enterKeyHint = enterKeyHint
         c.autofill = autofill
         c.pillImageLookup = pillImageLookup
         c.pillInlineImageLookup = pillInlineImageLookup
@@ -1989,16 +2654,23 @@ final class ElColdData<State> {
         c.caretBlinkEnabled = caretBlinkEnabled
         c.hasInstantEntrances = hasInstantEntrances
         c.helpAnchorKey = helpAnchorKey
-        c.fieldMaxLen = fieldMaxLen
         c.textGeometryLines = textGeometryLines
         c.trailingLastLine = trailingLastLine
     }
 
     @inline(never)
     private func copyPaintAndMotionFields(to c: ElColdData<State>) {
+        c.dotCycleStorage = dotCycleStorage
         c.pixelSnapEnabled = pixelSnapEnabled
+        c.pixelSnapOffsetEnabled = pixelSnapOffsetEnabled
         c.clipRadius = clipRadius
         c.clipCorners = clipCorners
+        c.spanYOfKey = spanYOfKey
+        #if DEBUG
+        c.scrollRegistration = scrollRegistration
+        #endif
+        c.clipInScrollEnabled = clipInScrollEnabled
+        c.followsHandScrollForSelection = followsHandScrollForSelection
         c.clipFade = clipFade
         c.scrollEdgeFadeWidth = scrollEdgeFadeWidth
         c.scrollFadeStyle = scrollFadeStyle
@@ -2015,11 +2687,11 @@ final class ElColdData<State> {
         c.virtualEstimate = virtualEstimate
         c.virtualRowsSource = virtualRowsSource
         c.authoredByteExactKey = authoredByteExactKey
+        c.traceIdentity = traceIdentity
+        c.implicitFieldClip = implicitFieldClip
         c.virtualRowsVersion = virtualRowsVersion
         c.focusSelected = focusSelected
         c.revealSelected = revealSelected
-        c.hoverBg = hoverBg
-        c.pressBg = pressBg
         c.pressColor = pressColor
         c.pressScaleFactor = pressScaleFactor
         c.isHoverGroup = isHoverGroup
@@ -2055,11 +2727,13 @@ final class ElColdData<State> {
         c.helpSide = helpSide
         c.helpOpen = helpOpen
         c.a11ySelected = a11ySelected
+        c._a11yProxy = _a11yProxy
         c.a11yExpanded = a11yExpanded
         c.a11yLevel = a11yLevel
         c.itemSelected = itemSelected
         c.a11yDescriptionStorage = a11yDescriptionStorage
         c.a11yValue = a11yValue
+        c._largeContent = _largeContent
         c._a11yRange = _a11yRange
         c.a11yChecked = a11yChecked
         c.a11yDisabled = a11yDisabled
@@ -2101,6 +2775,7 @@ final class ElColdData<State> {
         c._gradient = _gradient
         c.borderSides = borderSides
         c.dashedBorder = dashedBorder
+        c.pendingDashPhase = pendingDashPhase
         c.anchor = anchor
         c.layoutAnim = layoutAnim
         c.styleSpring = styleSpring
@@ -2125,7 +2800,6 @@ final class ElColdData<State> {
         c.pressFocusesBelow = pressFocusesBelow
         c.noWindowDrag = noWindowDrag
         c.isImeCursor = isImeCursor
-        c.optionAsAlt = optionAsAlt
         c.imePurpose = imePurpose
         c.spellcheck = spellcheck
         c._richStyle = _richStyle
@@ -2160,6 +2834,7 @@ final class ElColdData<State> {
         c._runtimeExtras = _runtimeExtras
         c.fixedUnifiedLineKind = fixedUnifiedLineKind
         c.memoLayoutChildren = memoLayoutChildren
+        c.inheritsSecureText = inheritsSecureText
     }
 }
 
@@ -2167,8 +2842,8 @@ final class ElHandlersBox<State> {
     var value: ElementHandlers<State>
     var hasEditLens: Bool { value.editLens != nil }
     var hasPointerHandlers: Bool {
-        value.onClick != nil || value.onClickPress != nil || value.onDoubleClick != nil
-            || value.onPointerDown != nil || value.onDrag != nil || value.onHover != nil || value.editLens != nil
+        value.onPress != nil || value.onClickPress != nil || value.onDoubleClick != nil || !value.modifiedPresses.isEmpty
+            || value.onPointerDown != nil || value.onTouch != nil || value.onGestureArena != nil || value.hasLongPress || value.onDrag != nil || value.onHover != nil || value.editLens != nil
     }
     init(_ value: ElementHandlers<State>) {
         self.value = value
@@ -2177,7 +2852,7 @@ final class ElHandlersBox<State> {
 
 // A keyed element can record its author without allocating cold state for diagnostics.
 @usableFromInline
-indirect enum ElementKeyOrigin {
+indirect enum ElementKeyOrigin: Equatable {
     case text(String)
     case source(file: String, line: UInt, column: UInt)
 }
@@ -2193,6 +2868,13 @@ public struct El<State> {
             _cold = _cold!.clone()
         }
         return _cold!
+    }
+
+    /// The selection side of a code comparison is determined by the exact
+    /// text under the pointer, even mid-wheel. Ordinary hover waits for rest.
+    package consuming func followsScrollForSelection() -> Self {
+        ensureCold().followsHandScrollForSelection = true
+        return self
     }
 
     internal var storageKeyId: String? = nil
@@ -2219,24 +2901,85 @@ public struct El<State> {
 
     internal var memoLayoutChildren: MemoLayoutChildren<State>? {
         get { _cold?.memoLayoutChildren }
-        set { ensureCold().memoLayoutChildren = newValue }
+        set {
+            ensureCold().memoLayoutChildren = newValue
+            if let newValue, newValue.matches(childStorage) {
+                childTraits = newValue.traits
+            }
+        }
     }
     internal var memoRegionReused: Bool = false
+    private var childTraits: MemoLayoutChildren<State>.Traits = []
     internal var memoRegionEnvHash: UInt64 = 0
     public var layout: LayoutStyle
-    public var children: [El<State>] = []
+    private var childStorage: [El<State>] = []
+    public var children: [El<State>] {
+        _read { yield childStorage }
+        set {
+            childStorage = newValue
+            refreshChildTraits()
+        }
+        _modify {
+            // A client may write directly through children[i]. Do not publish
+            // stale negative results. The next memo seal restores exact flags.
+            defer { childTraits = childStorage.isEmpty ? [] : .uncheckedChildren }
+            yield &childStorage
+        }
+    }
+
+    /// These facts travel with a copied or moved value, independently of
+    /// which window or build pass authored it. Portal attachments are separate
+    /// trees; their descendants expand after relocation to the target host.
+    internal var subtreeTraits: MemoLayoutChildren<State>.Traits {
+        var traits = childTraits
+        guard let cold = _cold else { return traits }
+        if cold.virtualEstimate != nil || cold.virtualRowsSource != nil || cold.virtualItemsSource != nil {
+            traits.insert(.virtual)
+        }
+        if cold.retainedRegion != nil && cold.retainedChildIndex == nil { traits.insert(.retainedRegion) }
+        if cold.portalData?.entries.isEmpty == false { traits.insert(.portal) }
+        if cold.handlersBox?.value.onPathBind != nil { traits.insert(.pathBinding) }
+        return traits
+    }
+
+    internal mutating func refreshChildTraits() {
+        childTraits = []
+        for child in childStorage { childTraits.formUnion(child.subtreeTraits) }
+    }
 
     // Hot content & visual styling
-    public var plainText: String? = nil
-    public var textStyle: TextStyle = TextStyle()
+    private var textStorage: TextStr?
+
+    /// The original Swift String API. Reading a secure value explicitly
+    /// materializes a caller-owned copy, like SecretString.exposeSecret.
+    public var plainText: String? {
+        get { textStorage?.asStr }
+        set { textContent = newValue.map(TextStr.native) }
+    }
+
+    /// The backing text, with shared ownership and exact UTF-8 access.
+    public var textContent: TextStr? {
+        get { textStorage }
+        set {
+            textStorage = newValue
+            if isSecure { textStorage?.materializeOwned() }
+        }
+    }
+
+    internal var textStyleRef = TextStyleRef()
+    public var textStyle: TextStyle {
+        get { textStyleRef.value }
+        set { textStyleRef = TextStyleRef(newValue) }
+    }
     public var textColor: Color? = nil
     public var shapes: [Shape] = []
-    public var background: Color = .transparent
-    public var borderColor: Color = .transparent
-    public var borderWidth: Float = 0
-    public var corners: Corners = .all(0)
+    var visual = ElVisual()
+    public var background: Color { get { visual.fill } set { visual.fill = newValue } }
+    public var borderColor: Color { get { visual.borderColor } set { visual.borderColor = newValue } }
+    public var borderWidth: Float { get { visual.borderWidth } set { visual.borderWidth = newValue } }
+    public var corners: Corners { get { visual.corners } set { visual.corners = newValue } }
     public var shadows: [Shadow] = []
-    public var opacity: Float = 1.0
+    public var opacity: Float { get { visual.opacity } set { visual.opacity = newValue } }
     public var scale: Vec2 = Vec2(1, 1)
     public var rotate: Float = 0
     public var origin: Vec2 = Vec2(0.5, 0.5)
@@ -2254,6 +2997,10 @@ public struct El<State> {
         set { focusSource = newValue ? .explicit : .none }
     }
     internal var explicitlyFocusable: Bool { focusSource == .explicit }
+    /// State mapping must preserve whether a press handler supplied implicit focus.
+    internal mutating func copyFocusSource<Other>(from source: El<Other>) {
+        focusSource = source.explicitlyFocusable ? .explicit : (source.focusable ? .press : .none)
+    }
     public var focusOptOut: Bool = false
     public var autofocus: Bool = false
     public var focusGroup: Bool = false
@@ -2261,7 +3008,22 @@ public struct El<State> {
     public var isInert: Bool = false
     public var isHit: Bool = false
     public var explicitHit: Bool { get { isHit } set { isHit = newValue } }
-    public var isSecure: Bool = false
+    /// Confidentiality inherited from a mounted ancestor. Unlike `secure`
+    /// on the leaf, this must not mask the live display or change edit state.
+    internal var inheritsSecureText: Bool {
+        get { _cold?.inheritsSecureText == true }
+        set { ensureCold().inheritsSecureText = newValue }
+    }
+
+    public var isSecure: Bool = false {
+        didSet {
+            if isSecure { textStorage?.materializeOwned() }
+            if oldValue != isSecure, hasEditLens {
+                let source = _cold?.substitutionsForField(secure: isSecure)
+                handlers.fieldSubstitutionSource = source
+            }
+        }
+    }
     public var revealedOverride: Bool? = nil
     public var isRevealed: Bool {
         get { revealedOverride ?? false }
@@ -2269,7 +3031,17 @@ public struct El<State> {
     }
 
     // Cold / CoW properties (keeps `El<State>` compact on worker thread stacks)
-    public var richSpans: [TextSpan]? { get { _cold?.richSpans } set { ensureCold().richSpans = newValue } }
+    public var richSpans: [TextSpan]? {
+        get { _cold?.richSpans }
+        set {
+            let cold = ensureCold()
+            cold.richSpans = newValue
+            cold.runtimeExtras.removeValue(forKey: "compactColorSpans")
+            if cold.runtimeExtras["paragraphSpanProof"] != nil {
+                cold.runtimeExtras.removeValue(forKey: "paragraphSpanProof")
+            }
+        }
+    }
     public var textHighlights: [TextHighlight]? { get { _cold?.textHighlights } set { ensureCold().textHighlights = newValue } }
     public var textLinks: [TextLink] {
         get { _cold?.textLinks ?? [] }
@@ -2304,6 +3076,11 @@ public struct El<State> {
     public var gradient: Gradient? { get { _cold?.gradient } set { ensureCold().gradient = newValue } }
     public var borderSides: Sides? { get { _cold?.borderSides } set { ensureCold().borderSides = newValue } }
     public var dashedBorder: (dash: Float, gap: Float, phase: Float)? { get { _cold?.dashedBorder } set { ensureCold().dashedBorder = newValue } }
+    public var pixelSnapOffsetEnabled: Bool {
+        get { _cold?.pixelSnapOffsetEnabled ?? true }
+        set { if !newValue || _cold != nil { ensureCold().pixelSnapOffsetEnabled = newValue } }
+    }
+
     public var pixelSnapEnabled: Bool { get { _cold?.pixelSnapEnabled ?? true } set { ensureCold().pixelSnapEnabled = newValue } }
     public var clipRadius: Float? { get { _cold?.clipRadius } set { ensureCold().clipRadius = newValue } }
     public var clipCorners: Corners? { get { _cold?.clipCorners } set { ensureCold().clipCorners = newValue } }
@@ -2311,7 +3088,15 @@ public struct El<State> {
     public var scrollEdgeFadeWidth: Float { get { _cold?.scrollEdgeFadeWidth ?? 0 } set { ensureCold().scrollEdgeFadeWidth = newValue } }
     public var scrollFadeStyle: ScrollFadeStyle { get { _cold?.scrollFadeStyle ?? .smooth } set { ensureCold().scrollFadeStyle = newValue } }
     public var scrollMarginPts: Float { get { _cold?.scrollMarginPts ?? 0 } set { ensureCold().scrollMarginPts = newValue } }
-    public var scrollAnchorEnabled: Bool { get { _cold?.scrollAnchorEnabled ?? false } set { ensureCold().scrollAnchorEnabled = newValue } }
+    public var scrollAnchorEnabled: Bool {
+        get { _cold?.scrollAnchorEnabled ?? false }
+        set {
+            guard newValue || _cold != nil else { return }
+            let cold = ensureCold()
+            cold.scrollAnchorEnabled = newValue
+            if newValue { cold.noScrollAnchor = false }
+        }
+    }
     /// Viewport key scrolled by a wheel over this element (`El::wheel_scrolls`, `#1214`).
     public var wheelScrollsTarget: String? { get { _cold?.wheelScrollsTarget } set { ensureCold().wheelScrollsTarget = newValue } }
     internal var stickyConfig: StickyConfig? { get { _cold?.stickyConfig } set { ensureCold().stickyConfig = newValue } }
@@ -2328,7 +3113,10 @@ public struct El<State> {
     public var pressFocusesBelow: Bool { get { _cold?.pressFocusesBelow ?? false } set { ensureCold().pressFocusesBelow = newValue } }
     public var noWindowDrag: Bool { get { _cold?.noWindowDrag ?? false } set { ensureCold().noWindowDrag = newValue } }
     public var isImeCursor: Bool { get { _cold?.isImeCursor ?? false } set { ensureCold().isImeCursor = newValue } }
-    public var isImeOptionAsAlt: Bool { get { _cold?.optionAsAlt ?? false } set { ensureCold().optionAsAlt = newValue } }
+    public var isImeOptionAsAlt: Bool {
+        get { (_cold?.optionAsAltMode ?? .none) != .none }
+        set { ensureCold().optionAsAltMode = newValue ? .both : .none }
+    }
     public var imePurposeValue: ImePurpose {
         get { _cold?.imePurpose ?? .normal }
         set {
@@ -2347,7 +3135,16 @@ public struct El<State> {
     }
     public var traceNameValue: String? {
         get { _cold?.runtimeExtras["traceName"] as? String }
-        set { ensureCold().runtimeExtras["traceName"] = newValue }
+        set {
+            let cold = ensureCold()
+            cold.runtimeExtras["traceName"] = newValue
+            cold.runtimeExtras.removeValue(forKey: "staticTraceName")
+        }
+    }
+    /// Only literals and StaticString values survive strict diagnostic capture.
+    internal var staticTraceNameValue: String? {
+        guard _cold?.runtimeExtras["staticTraceName"] as? Bool == true else { return nil }
+        return traceNameValue
     }
     public var traceNamespaceValue: (className: String, host: String)? {
         get { _cold?.runtimeExtras["traceNamespace"] as? (className: String, host: String) }
@@ -2358,8 +3155,8 @@ public struct El<State> {
     internal var virtualRowsVersionHash: UInt64? { get { _cold?.virtualRowsVersion } set { ensureCold().virtualRowsVersion = newValue } }
     public var isFocusSelected: Bool { get { _cold?.focusSelected ?? false } set { ensureCold().focusSelected = newValue } }
     public var isRevealSelected: Bool { get { _cold?.revealSelected ?? false } set { ensureCold().revealSelected = newValue } }
-    public var hoverBg: Color? { get { _cold?.hoverBg } set { ensureCold().hoverBg = newValue } }
-    public var pressBg: Color? { get { _cold?.pressBg } set { ensureCold().pressBg = newValue } }
+    public var hoverBg: Color? { get { visual.hover } set { visual.hover = newValue } }
+    public var pressBg: Color? { get { visual.press } set { visual.press = newValue } }
     public var pressColor: Color? { get { _cold?.pressColor } set { ensureCold().pressColor = newValue } }
     public var pressScaleFactor: Float? { get { _cold?.pressScaleFactor } set { ensureCold().pressScaleFactor = newValue } }
     public var isHoverGroup: Bool { get { _cold?.isHoverGroup ?? false } set { ensureCold().isHoverGroup = newValue } }
@@ -2463,6 +3260,11 @@ public struct El<State> {
     public var terminalGridPayload: TerminalGrid? { get { _cold?.terminalGridPayload } set { ensureCold().terminalGridPayload = newValue } }
     public var spellcheck: Bool { get { _cold?.spellcheck ?? false } set { ensureCold().spellcheck = newValue } }
     public var richStyleSpec: RichStyle? { get { _cold?.richStyle } set { ensureCold().richStyle = newValue } }
+    internal var hasPillPresentation: Bool {
+        guard let cold = _cold else { return false }
+        return cold.pillColors != nil || cold.pillIconLookup != nil || cold.pillStyleLookup != nil
+            || cold.pillInlineImageLookup != nil || cold.pillImageLookup != nil
+    }
     public var pillColorsSpec: (bg: Color, fg: Color?)? { get { _cold?.pillColors } set { ensureCold().pillColors = newValue } }
     public var pillIconLookup: ((String) -> SVGIcon?)? { get { _cold?.pillIconLookup } set { ensureCold().pillIconLookup = newValue } }
     public var pillStyleLookup: ((String) -> PillStyle)? { get { _cold?.pillStyleLookup } set { ensureCold().pillStyleLookup = newValue } }
@@ -2497,17 +3299,14 @@ public struct El<State> {
     public var isolatesSpec: [(range: Range<Int>, dir: Direction)] { get { _cold?.isolates ?? [] } set { ensureCold().isolates = newValue.isEmpty ? nil : newValue } }
     var liveBindings: [BoundLiveProperty] { get { _cold?.liveBindings ?? [] } set { ensureCold().liveBindings = newValue.isEmpty ? nil : newValue } }
     public var handlers: ElementHandlers<State> {
-        _read {
-            if let box = _cold?.handlersBox {
-                yield box.value
-            } else {
-                yield ElementHandlers<State>()
-            }
-        }
+        get { _cold?.handlersBox?.value ?? ElementHandlers<State>() }
         set {
             let box = ensureCold()
             var newValue = newValue
             newValue.fieldSingleLine = box.fieldSingleLine
+            newValue.fieldInputBudget = box.fieldInputBudget
+            newValue.fieldSubstitutionSource = box.substitutionsForField(secure: isSecure)
+            newValue.fieldReturnInsertsNewline = box.fieldReturnInsertsNewline
             if isKnownUniquelyReferenced(&box.handlersBox) {
                 box.handlersBox?.value = newValue
             } else {
@@ -2520,7 +3319,13 @@ public struct El<State> {
                 cold.handlersBox = ElHandlersBox(cold.handlersBox?.value ?? ElementHandlers())
             }
             let handlers = cold.handlersBox!
-            defer { handlers.value.fieldSingleLine = cold.fieldSingleLine }
+            let secure = isSecure
+            defer {
+                handlers.value.fieldSingleLine = cold.fieldSingleLine
+                handlers.value.fieldInputBudget = cold.fieldInputBudget
+                handlers.value.fieldSubstitutionSource = cold.substitutionsForField(secure: secure)
+                handlers.value.fieldReturnInsertsNewline = cold.fieldReturnInsertsNewline
+            }
             yield &handlers.value
         }
     }
@@ -2555,6 +3360,22 @@ public struct El<State> {
     }
     private var keyOrigin: ElementKeyOrigin?
 
+    /// Compare exact key bytes and the source site without formatting a location on every memo hit.
+    internal func hasSameKeyIdentity(as other: Self) -> Bool {
+        guard keyOrigin == other.keyOrigin else { return false }
+        switch (storageKeyId, other.storageKeyId) {
+        case (nil, nil): return true
+        case let (lhs?, rhs?): return lhs.utf8.elementsEqual(rhs.utf8)
+        default: return false
+        }
+    }
+
+    /// A mapped element keeps the author's key location for duplicate-key diagnostics.
+    internal mutating func copyKeyIdentity<Other>(from source: El<Other>) {
+        assignStoredKey(source.storageKeyId, authored: source.authoredByteExactKey)
+        keyOrigin = source.keyOrigin
+    }
+
     public var keyLocation: String {
         get {
             switch keyOrigin {
@@ -2573,7 +3394,32 @@ public struct El<State> {
     // MARK: - Identity & Hierarchy
 
     public consuming func key(_ k: String, file: String = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
-        key(k, byteExact: false, file: file, line: line, column: column)
+        setKey(k, file: file, line: line, column: column)
+        return self
+    }
+
+    /// Replace the sibling key in place, recording the caller for duplicate-key diagnostics.
+    public mutating func setKey(_ id: String, file: String = #fileID, line: UInt = #line, column: UInt = #column) {
+        keyId = id
+        keyOrigin = .source(file: file, line: line, column: column)
+    }
+
+    /// A portable selector for inspection and scripts. Keep the Swift key for
+    /// state identity, focus, animation, and callers of `elements()`.
+    package consuming func traceKey(_ id: String) -> Self {
+        ensureCold().traceIdentity = TraceIdentity(key: id)
+        return self
+    }
+
+    /// Keep a Swift-only key and report a positional path to portable tools.
+    package consuming func traceByPosition() -> Self {
+        ensureCold().traceIdentity = TraceIdentity(key: nil)
+        return self
+    }
+
+    internal func reportedKey(_ native: String?) -> String? {
+        guard let identity = _cold?.traceIdentity else { return native }
+        return identity.key
     }
 
     /// Kit widgets address tree, table, and column IDs by their original UTF-8 bytes.
@@ -2586,9 +3432,15 @@ public struct El<State> {
     }
 
     public consuming func child(_ c: consuming El<State>) -> Self {
-        var copy = self
-        copy.children.append(c)
-        return copy
+        pushChild(c)
+        return self
+    }
+
+    /// Append a child to this element. A shared memo's child buffer stays
+    /// unchanged, so the next layout sees a new child list.
+    public mutating func pushChild(_ child: consuming El<State>) {
+        childTraits.formUnion(child.subtreeTraits)
+        childStorage.append(child)
     }
 
     public consuming func child(_ c: consuming El<State>?) -> Self {
@@ -2597,9 +3449,15 @@ public struct El<State> {
     }
 
     public consuming func children<S: Sequence>(_ list: S) -> Self where S.Element == El<State> {
-        var copy = self
-        copy.children.append(contentsOf: list)
-        return copy
+        extendChildren(list)
+        return self
+    }
+
+    /// Append a sequence in iteration order without first materializing another array.
+    public mutating func extendChildren<S: Sequence>(_ list: S) where S.Element == El<State> {
+        let start = childStorage.count
+        childStorage.append(contentsOf: list)
+        for i in start..<childStorage.count { childTraits.formUnion(childStorage[i].subtreeTraits) }
     }
 
     // MARK: - Sizing & Flexbox Modifiers
@@ -2671,27 +3529,47 @@ public struct El<State> {
         wAuto().hAuto()
     }
 
-    public func minWFrac(_ f: Float) -> Self {
+    public mutating func setMinWFrac(_ fraction: Float) {
+        layout.minWidth = .fraction(Self.nonnegativeLayoutValue(fraction))
+    }
+
+    /// Minimum width as a fraction of the containing block.
+    public func minWFrac(_ fraction: Float) -> Self {
         var copy = self
-        copy.layout.minWidth = .fraction(f)
+        copy.setMinWFrac(fraction)
         return copy
     }
 
-    public func minHFrac(_ f: Float) -> Self {
+    public mutating func setMinHFrac(_ fraction: Float) {
+        layout.minHeight = .fraction(Self.nonnegativeLayoutValue(fraction))
+    }
+
+    /// Minimum height as a fraction of the containing block.
+    public func minHFrac(_ fraction: Float) -> Self {
         var copy = self
-        copy.layout.minHeight = .fraction(f)
+        copy.setMinHFrac(fraction)
         return copy
     }
 
-    public func maxWFrac(_ f: Float) -> Self {
+    public mutating func setMaxWFrac(_ fraction: Float) {
+        layout.maxWidth = .fraction(Self.nonnegativeLayoutValue(fraction))
+    }
+
+    /// Maximum width as a fraction of the containing block.
+    public func maxWFrac(_ fraction: Float) -> Self {
         var copy = self
-        copy.layout.maxWidth = .fraction(f)
+        copy.setMaxWFrac(fraction)
         return copy
     }
 
-    public func maxHFrac(_ f: Float) -> Self {
+    public mutating func setMaxHFrac(_ fraction: Float) {
+        layout.maxHeight = .fraction(Self.nonnegativeLayoutValue(fraction))
+    }
+
+    /// Maximum height as a fraction of the containing block.
+    public func maxHFrac(_ fraction: Float) -> Self {
         var copy = self
-        copy.layout.maxHeight = .fraction(f)
+        copy.setMaxHFrac(fraction)
         return copy
     }
 
@@ -2735,9 +3613,33 @@ public struct El<State> {
         return copy
     }
 
-    public consuming func basis(_ pt: Float) -> Self {
+    private static func nonnegativeLayoutValue(_ value: Float) -> Float {
+        value.isFinite && value > 0 ? value : 0
+    }
+
+    public mutating func setFlexBasis(_ points: Float) {
+        layout.flexBasis = .points(Self.nonnegativeLayoutValue(points))
+    }
+
+    /// Initial size on the flex container's main axis, before growing or shrinking.
+    public consuming func flexBasis(_ points: Float) -> Self {
         var copy = self
-        copy.layout.flexBasis = .points(pt)
+        copy.setFlexBasis(points)
+        return copy
+    }
+
+    public consuming func basis(_ pt: Float) -> Self {
+        flexBasis(pt)
+    }
+
+    public mutating func setFlexBasisFrac(_ fraction: Float) {
+        layout.flexBasis = .fraction(Self.nonnegativeLayoutValue(fraction))
+    }
+
+    /// Initial size as a fraction of the flex container's inner main dimension.
+    public consuming func flexBasisFrac(_ fraction: Float) -> Self {
+        var copy = self
+        copy.setFlexBasisFrac(fraction)
         return copy
     }
 
@@ -2868,34 +3770,56 @@ public struct El<State> {
 
     // MARK: - Scrolling & Clipping
 
-    public consuming func scroll(stickBottom: Bool = false) -> Self {
+    public consuming func scroll(stickBottom: Bool = false, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        scroll(ScrollSpec(stickBottom: stickBottom), file: file, line: line, column: column)
+    }
+
+    public consuming func scroll(_ spec: ScrollSpec, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
-        copy.layout.scrollAxes = .vertical
-        copy.layout.stickBottom = stickBottom
-        copy.layout.clipOverflow = true
+        copy.setScroll(spec, file: file, line: line, column: column)
         return copy
     }
 
-    public consuming func scroll(_ spec: ScrollSpec) -> Self {
-        scroll(stickBottom: spec.stickBottom)
+    public mutating func setScroll(_ spec: ScrollSpec, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) {
+        #if DEBUG
+        ensureCold().scrollRegistration = PerfRegistration(file: file, line: line, column: column)
+        #endif
+        layout.scrollAxes = .vertical
+        layout.stickBottom = spec.stickBottom
+        layout.clipOverflow = true
     }
 
-    public consuming func scrollY(stickBottom: Bool = false) -> Self {
-        scroll(stickBottom: stickBottom)
+    public consuming func scrollY(stickBottom: Bool = false, file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        scroll(stickBottom: stickBottom, file: file, line: line, column: column)
     }
 
-    public consuming func scrollX() -> Self {
+    public consuming func scrollX(file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
-        copy.layout.scrollAxes = .horizontal
-        copy.layout.clipOverflow = true
+        copy.setScrollX(file: file, line: line, column: column)
         return copy
     }
 
-    public consuming func scrollXY() -> Self {
+    public mutating func setScrollX(file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) {
+        #if DEBUG
+        ensureCold().scrollRegistration = PerfRegistration(file: file, line: line, column: column)
+        #endif
+        layout.scrollAxes = .horizontal
+        layout.stickBottom = false
+        layout.clipOverflow = true
+    }
+
+    public consuming func scrollXY(file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
-        copy.layout.scrollAxes = .both
-        copy.layout.clipOverflow = true
+        copy.setScrollXY(file: file, line: line, column: column)
         return copy
+    }
+
+    public mutating func setScrollXY(file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) {
+        #if DEBUG
+        ensureCold().scrollRegistration = PerfRegistration(file: file, line: line, column: column)
+        #endif
+        layout.scrollAxes = .both
+        layout.clipOverflow = true
     }
 
     /// Routes wheel events over this element to the scroll viewport keyed `key` (or the nearest
@@ -2914,6 +3838,11 @@ public struct El<State> {
     public consuming func clip(_ enabled: Bool = true) -> Self {
         var copy = self
         copy.layout.clipOverflow = enabled
+        if copy._cold?.implicitFieldClip == true { copy.ensureCold().implicitFieldClip = false }
+        if copy.clipAxes != .both {
+            copy.ensureCold().clipAxes = .both
+            copy.clipFade = nil
+        }
         return copy
     }
 
@@ -2928,6 +3857,23 @@ public struct El<State> {
     public func onAtBottomIf(_ report: @escaping (inout State, Bool) -> Bool) -> Self {
         var copy = self
         copy.handlers.atBottomReport = report
+        return copy
+    }
+
+    /// Reports whether the vertical offset is strictly below the threshold
+    /// in points, once after first layout and then only on crossing.
+    public func onNearTop(_ threshold: Float, _ handler: @escaping (inout State, Bool) -> Void) -> Self {
+        onNearTopIf(threshold) { state, near in
+            handler(&state, near)
+            return true
+        }
+    }
+
+    /// Return false to record the report without rebuilding the view.
+    /// Negative and NaN thresholds both mean zero.
+    public func onNearTopIf(_ threshold: Float, _ report: @escaping (inout State, Bool) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.nearTopReport = (max(0, threshold), report)
         return copy
     }
 
@@ -2948,7 +3894,33 @@ public struct El<State> {
     public func onFarFromBottomIf(_ min: Float, frame: String? = nil, _ report: @escaping (inout State, Bool) -> Bool) -> Self {
         var copy = self
         copy.handlers.farFromBottomReport = (min, frame, report)
+        if copy.fixedScrollTailGap { copy.runtimeExtras["scroll.fixedTailGap"] = nil }
         return copy
+    }
+
+    internal var fixedScrollTailGap: Bool {
+        runtimeExtra("scroll.fixedTailGap") as? Bool == true
+    }
+
+    /// Report whether more than a fixed margin remains below the viewport.
+    /// Shares the observer slot with onFarFromBottom. The last builder wins.
+    public func onScrollTailGap(_ margin: Float, _ handler: @escaping (inout State, Bool) -> Void) -> Self {
+        onScrollTailGapIf(margin) { state, far in
+            handler(&state, far)
+            return true
+        }
+    }
+
+    /// Reports once on mount and on transitions. Return false to skip a rebuild.
+    public func onScrollTailGapIf(_ margin: Float, _ report: @escaping (inout State, Bool) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.farFromBottomReport = (max(0, margin), nil, report)
+        copy.runtimeExtras["scroll.fixedTailGap"] = true
+        return copy
+    }
+
+    public func onScrollTailGapHandler(_ margin: Float, _ handler: ScrollBoolHandler) -> Self {
+        onScrollTailGapIf(margin, handler.call)
     }
 
     public func onScrollOffset(_ handler: @escaping (ScrollPos) -> Void) -> Self {
@@ -2995,8 +3967,7 @@ public struct El<State> {
         var copy = self
         let clean = offset.isFinite ? offset : 0
         var cfg = copy.stickyConfig ?? StickyConfig()
-        cfg.edge = .top(clean)
-        cfg.inset = clean
+        cfg.vertical = .top(clean)
         cfg.tail = false
         copy.stickyConfig = cfg
         copy.layout.sticky = .top(clean)
@@ -3015,8 +3986,7 @@ public struct El<State> {
         var copy = self
         let clean = offset.isFinite ? offset : 0
         var cfg = copy.stickyConfig ?? StickyConfig()
-        cfg.edge = .bottom(clean)
-        cfg.inset = clean
+        cfg.vertical = .bottom(clean)
         cfg.tail = false
         copy.stickyConfig = cfg
         copy.layout.sticky = .bottom(clean)
@@ -3027,11 +3997,20 @@ public struct El<State> {
         var copy = self
         let clean = offset.isFinite ? offset : 0
         var cfg = copy.stickyConfig ?? StickyConfig()
-        cfg.edge = .left(clean)
-        cfg.inset = clean
-        cfg.tail = false
+        cfg.horizontal = .left(clean)
         copy.stickyConfig = cfg
-        copy.layout.sticky = .left(clean)
+        copy.layout.sticky = cfg.edge
+        return copy
+    }
+
+    /// Hold the trailing edge within the horizontal scroll viewport and the
+    /// immediate parent. RTL mirrors the edge unless the element is unmirrored.
+    public consuming func stickyRight(_ offset: Float = 0) -> Self {
+        var copy = self
+        var cfg = copy.stickyConfig ?? StickyConfig()
+        cfg.horizontal = .right(offset.isFinite ? offset : 0)
+        copy.stickyConfig = cfg
+        copy.layout.sticky = cfg.edge
         return copy
     }
 
@@ -3122,6 +4101,25 @@ public struct El<State> {
         return copy
     }
 
+    /// Dash and gap lengths in points. A nonpositive or nonfinite length
+    /// leaves the existing border solid. Phase is independent of the pattern.
+    public consuming func borderDash(_ dash: Float, _ gap: Float) -> Self {
+        var copy = self
+        let phase = copy.dashedBorder?.phase ?? copy._cold?.pendingDashPhase ?? 0
+        copy.ensureCold().pendingDashPhase = phase
+        copy.dashedBorder = dash.isFinite && gap.isFinite && dash > 0 && gap > 0
+            ? (dash, gap, phase) : nil
+        return copy
+    }
+
+    public consuming func borderDashPhase(_ phase: Float) -> Self {
+        var copy = self
+        let phase = phase.isFinite ? phase : 0
+        copy.ensureCold().pendingDashPhase = phase
+        copy.dashedBorder?.phase = phase
+        return copy
+    }
+
     public consuming func dashedBorder(_ width: Float, _ color: Color, dash: Float = 4, gap: Float = 4, phase: Float = 0) -> Self {
         var copy = self
         copy.borderWidth = max(0.5, width)
@@ -3150,7 +4148,8 @@ public struct El<State> {
 
     public consuming func scale(_ s: Float) -> Self {
         var copy = self
-        copy.scale = Vec2(s, s)
+        let valid = s.isFinite && s >= 0 ? s : 1
+        copy.scale = Vec2(valid, valid)
         return copy
     }
 
@@ -3162,19 +4161,19 @@ public struct El<State> {
 
     public consuming func rotate(_ radians: Float) -> Self {
         var copy = self
-        copy.rotate = radians
+        copy.rotate = radians.isFinite ? radians : 0
         return copy
     }
 
     public consuming func origin(_ x: Float, _ y: Float) -> Self {
         var copy = self
-        copy.origin = Vec2(x, y)
+        copy.origin = Vec2(x.isFinite ? x : 0.5, y.isFinite ? y : 0.5)
         return copy
     }
 
     public consuming func offset(_ x: Float, _ y: Float) -> Self {
         var copy = self
-        copy.offset = Vec2(x, y)
+        copy.offset = Vec2(x.isFinite ? x : 0, y.isFinite ? y : 0)
         return copy
     }
 
@@ -3185,8 +4184,15 @@ public struct El<State> {
     }
 
     public consuming func backdropBlur(_ radius: Float) -> Self {
+        backdropBlur(BackdropBlur(radius))
+    }
+
+    /// Whether this element's own offset rounds independently at paint
+    /// time. Turn this off when children carry an opposite layout offset
+    /// so the two fractional translations cancel before text is snapped.
+    public consuming func pixelSnapOffset(_ on: Bool = true) -> Self {
         var copy = self
-        copy.backdropBlur = radius.isFinite ? max(0, radius) : 0
+        copy.pixelSnapOffsetEnabled = on
         return copy
     }
 
@@ -3242,9 +4248,10 @@ public struct El<State> {
     }
 
     public func clipSoft(_ fade: Float) -> Self {
-        let f = max(0, fade)
+        let f = Self.fadeDistance(fade)
         var copy = self
         copy.applyParityClip { target in
+            target.ensureCold().clipAxes = .both
             target.clipFade = SIMD4<Float>(f, f, f, f)
         }
         return copy
@@ -3253,7 +4260,9 @@ public struct El<State> {
     public func clipFade(left: Float = 0, top: Float = 0, right: Float = 0, bottom: Float = 0) -> Self {
         var copy = self
         copy.applyParityClip { target in
-            target.clipFade = SIMD4<Float>(max(0, left), max(0, top), max(0, right), max(0, bottom))
+            target.ensureCold().clipAxes = .both
+            target.clipFade = SIMD4(Self.fadeDistance(left), Self.fadeDistance(top),
+                                    Self.fadeDistance(right), Self.fadeDistance(bottom))
         }
         return copy
     }
@@ -3261,7 +4270,9 @@ public struct El<State> {
     public func clipFadeLinear(left: Float = 0, top: Float = 0, right: Float = 0, bottom: Float = 0) -> Self {
         var copy = self
         copy.applyParityClip { target in
-            target.clipFade = SIMD4<Float>(-max(0, left), -max(0, top), -max(0, right), -max(0, bottom))
+            target.ensureCold().clipAxes = .both
+            target.clipFade = SIMD4(Self.fadeDistance(left, linear: true), Self.fadeDistance(top, linear: true),
+                                    Self.fadeDistance(right, linear: true), Self.fadeDistance(bottom, linear: true))
         }
         return copy
     }
@@ -3325,9 +4336,9 @@ public struct El<State> {
         looping(.cycle(c))
     }
 
-    /// A finite opacity/scale sequence on the shared render clock. The final pose holds;
-    /// reduced motion and explicit settle land it immediately. A new key replays it; dropping
-    /// the loop and putting it back carries on from where it was.
+    /// Animates opacity, scale, translation and rotation on the shared render clock.
+    /// A one-shot holds its final pose unless it releases. Reduced motion and
+    /// explicit settle land it immediately. A new key replays the sequence.
     public func sequence(_ frames: MotionSequence) -> Self {
         looping(.sequence(frames))
     }
@@ -3359,6 +4370,22 @@ public struct El<State> {
         return copy
     }
 
+    /// Associate an outside-press layer with its trigger's modal and paint
+    /// ordering. Its origin is the window or anchoredIn boundary origin.
+    public func anchoredBackdrop(_ key: String) -> Self {
+        var copy = self
+        copy.layout.isAbsolute = true
+        copy.anchor = Anchor(key: key, side: .bottom, unscaled: true, backdrop: true)
+        return copy
+    }
+
+    /// Distance in window points used for edge clamping, flipping and fitting.
+    public func anchoredMargin(_ points: Float) -> Self {
+        var copy = self
+        copy.anchor?.margin = Anchor.sanitize(points)
+        return copy
+    }
+
     public func anchoredUnscaled() -> Self {
         var copy = self
         copy.anchor?.unscaled = true
@@ -3384,13 +4411,50 @@ public struct El<State> {
         // Per-element hanging indent, code-block style, span styles and byte order survive a
         // style swap, as upstream's `TextCold` / `TextSpec` fields do (`c49e2103e`, `19d4ccfee`,
         // `2bc25b066`, `17b7cc5ac`).
-        let keepHang = copy.textStyle.hangingIndent, keepCode = copy.textStyle.codeBlockStyle
-        let keepSpanStyles = copy.textStyle.spanStyles, keepByteOrder = copy.textStyle.isByteOrder
-        copy.textStyle = style
-        if style.hangingIndent.isNone { copy.textStyle.hangingIndent = keepHang }
-        if style.codeBlockStyle == .default { copy.textStyle.codeBlockStyle = keepCode }
-        if style.spanStyles.isEmpty { copy.textStyle.spanStyles = keepSpanStyles }
-        if keepByteOrder && !style.isByteOrder { copy.textStyle = copy.textStyle.byteOrder(true) }
+        let previous = copy.textStyle
+        let keepLayout = previous.lineLayouts, keepIndent = previous.textIndent
+        let keepMiddle = previous.middleTruncate
+        let keepColumns = previous.textColumns
+        let keepLines = previous.maxLines, keepWrap = previous.wrap
+        let keepElide = previous.elide, keepAnywhere = previous.wrapAnywhere
+        let keepAlign = previous.align
+        let keepTypography = previous._ext.value
+        let keepHang = previous.hangingIndent, keepCode = previous.codeBlockStyle
+        let keepSpanStyles = previous.spanStyles, keepByteOrder = previous.isByteOrder
+        var resolved = style
+        if !style.suppliesAlignment && keepAlign != .leading { resolved.align = keepAlign }
+        if !style.suppliesWrap {
+            if keepWrap != .noWrap { resolved.wrap = keepWrap }
+            if keepAnywhere { resolved.wrapAnywhere = true }
+            if style.maxLines == 0 { resolved.maxLines = keepLines }
+            if style.elide == .end { resolved.elide = keepElide }
+        }
+        if style.monoTabColumns == defaultMonoTabColumns && keepTypography.monoTabColumns != defaultMonoTabColumns {
+            resolved.monoTabColumns = keepTypography.monoTabColumns
+        }
+        if style.lineHeightMode == .relative && keepTypography.lineHeightMode != .relative {
+            resolved.lineHeightMode = keepTypography.lineHeightMode
+        }
+        if style.pretty == nil, let value = keepTypography.pretty { resolved.pretty = value }
+        if copy.isSecure { resolved.lineLayouts = [] }
+        else if style.lineLayouts.isEmpty { resolved.lineLayouts = keepLayout }
+        if style.textIndent == 0 { resolved.textIndent = keepIndent }
+        if style.hangingIndent.isNone { resolved.hangingIndent = keepHang }
+        if keepColumns.isActive && !style.textColumns.isActive {
+            resolved.textColumns = keepColumns
+            resolved.wrap = keepWrap
+            resolved.maxLines = keepLines
+        }
+        if let keepMiddle, style.middleTruncate == nil {
+            resolved.middleTruncate = keepMiddle
+            resolved.elide = .middle
+            resolved.maxLines = keepLines
+            resolved.wrap = keepWrap
+        }
+        if style.codeBlockStyle == .default { resolved.codeBlockStyle = keepCode }
+        if style.spanStyles.isEmpty { resolved.spanStyles = keepSpanStyles }
+        if keepByteOrder && !style.isByteOrder { resolved = resolved.byteOrder(true) }
+        copy.textStyle = resolved
         return copy
     }
 
@@ -3421,8 +4485,7 @@ public struct El<State> {
     public consuming func ellipsis() -> Self {
         var c = self
         c.textStyle.wrap = .ellipsis
-        c.layout.flexShrink = 1.0
-        c.layout.minWidth = .points(0)
+        c.allowLabelShrink()
         return c
     }
 
@@ -3448,63 +4511,10 @@ public struct El<State> {
         return copy
     }
 
-    /// Resolves paragraph direction independently per paragraph instead of across the whole block.
-    /// Multi-paragraph static text with mixed paragraph directions splits into keyed column children.
+    /// Resolve each paragraph from its own words, carrying the preceding
+    /// paragraph's direction over blank and numeric lines. Fields stay intact.
     public func dirByParagraph() -> Self {
-        var copy = self
-        copy.textDirByParagraph = true
-        guard !copy.isSecure,
-              copy.liveText == nil,
-              !copy.hasEditLens,
-              copy.textStyle.wrap != .ellipsis else {
-            return copy
-        }
-        if let spans = copy.richSpans {
-            let paraSpans = splitRichSpansIntoParagraphs(spans)
-            let dirs = paraSpans.map { Direction.of($0.map(\.text).joined()) }
-            if paraSpans.count >= 2 && Set(dirs).count > 1 {
-                copy.role = .group
-                copy.layout.direction = .column
-                copy.plainText = nil
-                copy.richSpans = nil
-                copy.children = paraSpans.enumerated().map { idx, slice in
-                    var child = El<State>(direction: .row)
-                    child.keyId = "p\(idx)"
-                    child.role = .text
-                    child.richSpans = slice
-                    child.plainText = slice.map(\.text).joined()
-                    child.textStyle = copy.textStyle
-                    child.textColor = copy.textColor
-                    child.explicitDir = .auto
-                    return child
-                }
-            }
-            return copy
-        }
-        if let content = copy.plainText {
-            let ranges = splitParagraphUTF8Ranges(content)
-            if ranges.count >= 2 {
-                let bytes = Array(content.utf8)
-                let slices = ranges.map { String(decoding: bytes[$0], as: UTF8.self) }
-                let dirs = slices.map { Direction.of($0) }
-                if Set(dirs).count > 1 {
-                    copy.role = .group
-                    copy.layout.direction = .column
-                    copy.plainText = nil
-                    copy.children = slices.enumerated().map { idx, slice in
-                        var child = El<State>(direction: .row)
-                        child.keyId = "p\(idx)"
-                        child.role = .text
-                        child.plainText = slice
-                        child.textStyle = copy.textStyle
-                        child.textColor = copy.textColor
-                        child.explicitDir = .auto
-                        return child
-                    }
-                }
-            }
-        }
-        return copy
+        resolvingParagraphDirections()
     }
 
     public consuming func color(_ c: Color) -> Self {
@@ -3583,6 +4593,18 @@ public struct El<State> {
         bindLive(.scale, binding)
     }
 
+    /// Overrides the authored conic start angle in clockwise radians.
+    /// An angle loop adds its current turn to the binding.
+    public func liveConicAngle(_ binding: Binding<Float>) -> Self {
+        bindLive(.conicAngle, binding)
+    }
+
+    /// Overrides the authored border phase in logical points. A dash
+    /// loop adds one dash-plus-gap length over each period.
+    public func liveDashPhase(_ binding: Binding<Float>) -> Self {
+        bindLive(.dashPhase, binding)
+    }
+
     public func liveBlur(_ binding: Binding<Float>) -> Self {
         bindLive(.blur, binding)
     }
@@ -3624,6 +4646,16 @@ public struct El<State> {
     }
 
     /// Names this element explicitly in tooling traces (`El::trace_name`).
+    public func traceName(_ name: StaticString) -> Self {
+        var copy = self
+        copy.traceNameValue = name.description
+        copy.ensureCold().runtimeExtras["staticTraceName"] = true
+        return copy
+    }
+
+    /// Dynamic Swift labels remain available to in-process tools. Strict
+    /// captures exclude them just like dynamic element keys.
+    @_disfavoredOverload
     public func traceName(_ name: String) -> Self {
         var copy = self
         copy.traceNameValue = name
@@ -3637,11 +4669,14 @@ public struct El<State> {
         return copy
     }
 
-    private func bindLive<T: LiveValue>(_ target: BoundLiveProperty.Target, _ b: Binding<T>) -> Self {
+    internal func bindLive<T: LiveValue>(_ target: BoundLiveProperty.Target, _ b: Binding<T>) -> Self {
         var copy = self
-        let entry = BoundLiveProperty(target: target, source: b.live.source, spring: b.spring, restSpring: b.restSpring)
-        copy.liveBindings.removeAll { $0.target == target }
-        copy.liveBindings.append(entry)
+        let entry = BoundLiveProperty(target: target, source: b.live.source, enter: b.enter, leave: b.leave)
+        if let index = copy.liveBindings.firstIndex(where: { $0.target == target }) {
+            copy.liveBindings[index] = entry
+        } else {
+            copy.liveBindings.append(entry)
+        }
         return copy
     }
 
@@ -3694,6 +4729,8 @@ public struct El<State> {
         var copy = self
         copy.pixelsPayload = pixels
         copy.pixelsFitMode = nil
+        copy.ensureCold().pixelsWrap = nil
+        copy.ensureCold().webImageUrl = nil
         return copy
     }
 
@@ -3702,6 +4739,8 @@ public struct El<State> {
         var copy = self
         copy.pixelsPayload = pixels
         copy.pixelsFitMode = fit
+        copy.ensureCold().pixelsWrap = nil
+        copy.ensureCold().webImageUrl = nil
         return copy
     }
 
@@ -3720,7 +4759,8 @@ public struct El<State> {
 
     public consuming func pressScale(_ factor: Float = 0.97) -> Self {
         var copy = self
-        copy.pressScaleFactor = factor
+        let value = factor.isFinite && factor > 0 && factor != 1 ? factor : nil
+        if value != nil || copy._cold != nil { copy.pressScaleFactor = value }
         return copy
     }
 
@@ -3729,6 +4769,8 @@ public struct El<State> {
         copy.focusRingColor = color
         copy.focusRingWidth = 2.0
         copy.focusRingOffset = offset
+        copy.focusWithinRing = nil
+        copy.ensureCold().focusRingFor = nil
         copy.focusWithinKeyboard = false
         copy.noFocusRing = false
         copy.focusable = true
@@ -3740,6 +4782,8 @@ public struct El<State> {
         copy.focusRingColor = color
         copy.focusRingWidth = width
         copy.focusRingOffset = offset
+        copy.focusWithinRing = nil
+        copy.ensureCold().focusRingFor = nil
         copy.focusWithinKeyboard = false
         copy.noFocusRing = false
         return copy
@@ -3784,6 +4828,7 @@ public struct El<State> {
 
     /// Paint-only background highlight over UTF-8 byte ranges of text (`El::text_highlight`).
     public func textHighlight(_ highlight: TextHighlight) -> Self {
+        guard !highlight.byteRange.isEmpty || highlight.isCaret else { return self }
         var copy = self
         var list = copy.textHighlights ?? []
         list.append(highlight)
@@ -3795,7 +4840,9 @@ public struct El<State> {
     public func textHighlights(_ highlights: [TextHighlight]) -> Self {
         var copy = self
         var list = copy.textHighlights ?? []
-        list.append(contentsOf: highlights)
+        let previous = list.count
+        list.append(contentsOf: highlights.lazy.filter { !$0.byteRange.isEmpty || $0.isCaret })
+        guard list.count != previous else { return self }
         copy.textHighlights = list
         return copy
     }
@@ -3803,6 +4850,8 @@ public struct El<State> {
     public func focusWithinRing(_ color: Color, width: Float = 2.0, offset: Float = 2.0) -> Self {
         var copy = self
         copy.focusWithinRing = (width, offset, color)
+        copy.focusRingColor = nil
+        copy.ensureCold().focusRingFor = nil
         copy.focusWithinKeyboard = false
         copy.noFocusRing = false
         return copy
@@ -3832,6 +4881,7 @@ public struct El<State> {
     public func focusFollows(_ enabled: Bool = true) -> Self {
         var copy = self
         copy.isFocusFollowsSelection = enabled
+        copy.ensureCold().runtimeExtras.removeValue(forKey: "manualActivation")
         return copy
     }
 
@@ -3970,8 +5020,10 @@ public struct El<State> {
         return copy
     }
 
-    public func onVisibleRows(_ handler: @escaping (inout State, Range<Int>) -> Bool) -> Self {
+    public func onVisibleRows(_ handler: @escaping (inout State, Range<Int>) -> Bool,
+                              file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.visibleRows, file, line, column)
         copy.handlers.onVisibleRows = handler
         return copy
     }
@@ -3989,15 +5041,18 @@ public struct El<State> {
     }
 
     public func modal(clickOutside: Bool, dismiss: @escaping (inout State) -> Void) -> Self {
-        var copy = self
-        copy.isModal = true
-        copy.modalClickOutside = clickOutside
-        copy.handlers.modalDismiss = { s, _ in dismiss(&s) }
-        return copy
+        modalTx(clickOutside: clickOutside) { state, _ in dismiss(&state) }
     }
 
     public func modalTx(clickOutside: Bool, dismiss: @escaping (inout State, inout Tx) -> Void) -> Self {
         var copy = self
+        if copy.isModal {
+            let options = copy.ensureCold()
+            options.modalTrap = false
+            options.modalWheelOutside = false
+            options.modalSecondaryRepost = nil
+            options.runtimeExtras[ModalScopeExtras.host] = nil
+        }
         copy.isModal = true
         copy.modalClickOutside = clickOutside
         copy.handlers.modalDismiss = dismiss
@@ -4027,12 +5082,19 @@ public struct El<State> {
         var copy = self
         copy.isSecure = enabled
         if enabled {
+            if copy._cold?.lineFills != nil { copy.ensureCold().lineFills = nil }
+            copy.clearRangeProjection()
+            if !copy.textHelpRanges.isEmpty { copy.textHelpRanges = [] }
+            copy.textStyle.lineLayouts = []
             if !copy.textLinks.isEmpty && !copy.hasEditLens && copy.role == .text {
                 copy.focusable = false
             }
             copy.textLinks = []
-            copy.handlers.onLink = nil
-            copy.handlers.onLinkSecondary = nil
+            // Writing nil through handlers would give inert cycles an input table.
+            if copy.hasAuthoredHandlers {
+                copy.handlers.onLink = nil
+                copy.handlers.onLinkSecondary = nil
+            }
             copy.runtimeExtras[Self.selectableExtraKey] = false
             copy.dropLineWidgetChildren()
         }
@@ -4045,16 +5107,32 @@ public struct El<State> {
         return copy
     }
 
-    public consuming func role(_ r: ElementRole) -> Self { var c = self; c.role = r; return c }
-    public consuming func label(_ l: String) -> Self { var c = self; c.a11yLabel = l; return c }
+    public consuming func role(_ r: ElementRole) -> Self {
+        var copy = self
+        if copy._cold?.runtimeExtras[Self.rawRoleExtraKey] != nil {
+            copy.runtimeExtras[Self.rawRoleExtraKey] = nil
+            copy.runtimeExtras[Self.explicitGroupExtraKey] = nil
+        }
+        copy.role = r
+        return copy
+    }
+    public consuming func label(_ l: String) -> Self { setLabel(l); return self }
+    public mutating func setLabel(_ label: String) { a11yLabel = label }
+    /// The explicit label, before deriving an accessible name from children.
+    public func labelRef() -> String? { a11yLabel }
     /// Zero-copy `label` from a compile-time `StaticString` literal (`El::label_static`).
     public func labelStatic(_ label: StaticString) -> Self { var c = self; c.a11yLabelCow = .staticString(label); return c }
+    public mutating func setHelp(_ help: String) {
+        guard !help.isEmpty || _cold != nil else { return }
+        a11yHelp = help.isEmpty ? nil : help
+        isHelpWhenTruncated = false
+        ensureCold().helpKeyChips = nil
+        if descendantHelp != nil { ensureCold().runtimeExtras["descendantHelp"] = nil }
+    }
+
     public func help(_ h: String) -> Self {
         var c = self
-        if !h.isEmpty || c._cold != nil {
-            c.a11yHelp = h.isEmpty ? nil : h
-            c.isHelpWhenTruncated = false
-        }
+        c.setHelp(h)
         return c
     }
     public func helpWhenTruncated(_ h: String) -> Self {
@@ -4074,19 +5152,11 @@ public struct El<State> {
         return c
     }
     public func helpKeys(_ keys: [String]) -> Self {
-        var c = self
-        guard let existing = c.a11yHelp, !existing.isEmpty else { return c }
-        var appended = existing
-        for key in keys where !key.isEmpty {
-            appended.append(runeHelpKeySeparator)
-            appended.append(contentsOf: key)
-        }
-        c.a11yHelp = appended
-        return c
+        helpKeys(keys.map(HelpKey.text))
     }
     public func helpSide(_ side: Side) -> Self {
         var c = self
-        c.helpSide = (side == .bottom) ? nil : side
+        c.helpSide = side
         return c
     }
     public func helpAbove() -> Self {
@@ -4153,6 +5223,9 @@ public struct El<State> {
         return c
     }
 
+    /// Marks the control unavailable to assistive technology and removes it
+    /// from keyboard focus. Leave off the press handler too when a pointer
+    /// should have no effect. Use `ariaDisabled` to retain keyboard focus.
     public func disabled(_ on: Bool = true) -> Self {
         var c = self
         c.a11yDisabled = on
@@ -4230,6 +5303,10 @@ public struct El<State> {
     /// Marks this element as not initiating native window background drag (`El::no_window_drag`).
     public func noWindowDrag(_ enabled: Bool = true) -> Self {
         var copy = self
+        if enabled {
+            if copy.isWindowDrag { copy.runtimeExtras.removeValue(forKey: "windowDrag") }
+            copy.ensureCold().windowResizeEdge = nil
+        }
         copy.noWindowDrag = enabled
         return copy
     }
@@ -4262,12 +5339,12 @@ public struct El<State> {
 
     /// Fires when pressing empty non-interactive background inside this element (`El::on_background_press`).
     public func onBackgroundPress(_ handler: @escaping (inout State) -> Void) -> Self {
-        onBackgroundPress { state, _, _ in handler(&state) }
+        onBackgroundPress(TxHandler(handler))
     }
 
     /// Fires with transaction access when pressing background inside this element (`El::on_background_press_tx`).
     public func onBackgroundPressTx(_ handler: @escaping (inout State, inout Tx) -> Void) -> Self {
-        onBackgroundPress { state, _, tx in handler(&state, &tx) }
+        onBackgroundPress(TxHandler(handler))
     }
 
     /// Fires with full press coordinates when pressing background inside this element.
@@ -4288,23 +5365,28 @@ public struct El<State> {
     @_disfavoredOverload
     public func onSecondaryPressLocal(_ handler: @escaping (inout State, PointerEvent, inout Tx) -> Void) -> Self {
         onSecondaryClick { state, press, tx in
-            let ev = PointerEvent(x: press.local.x, y: press.local.y, windowX: press.window.x, windowY: press.window.y)
+            let ev = press.event(pressing: tx.pressing())
             handler(&state, ev, &tx)
         }
     }
 
     /// Observes pointer movement in element-local coordinates (`El::on_pointer_move_local`).
-    public func onPointerMoveLocal(_ handler: @escaping (inout State, PointerPress, inout Tx) -> Void) -> Self {
-        onPointerMove(handler)
+    public func onPointerMoveLocal(_ handler: @escaping (inout State, PointerPress, inout Tx) -> Void,
+                                   file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        var copy = self
+        copy.handlers.registerSite(.pointerMoveLocal, file, line, column)
+        copy.handlers.onPointerMove = handler
+        return copy
     }
 
     /// Observes pointer movement with `PointerEvent` coordinates (`El::on_pointer_move_local`).
     @_disfavoredOverload
-    public func onPointerMoveLocal(_ handler: @escaping (inout State, PointerEvent, inout Tx) -> Void) -> Self {
-        onPointerMove { state, press, tx in
-            let ev = PointerEvent(x: press.local.x, y: press.local.y, windowX: press.window.x, windowY: press.window.y)
+    public func onPointerMoveLocal(_ handler: @escaping (inout State, PointerEvent, inout Tx) -> Void,
+                                   file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
+        onPointerMoveLocal({ state, press, tx in
+            let ev = press.event(pressing: tx.pressing())
             handler(&state, ev, &tx)
-        }
+        }, file: file, line: line, column: column)
     }
 
     /// Drag callback that does not read or mutate `State` (`El::on_drag_any`).
@@ -4323,15 +5405,19 @@ public struct El<State> {
     }
 
     public consuming func onClick(_ handler: @escaping (inout State) -> Void) -> Self {
-        onClick { state, _ in handler(&state) }
+        onPress(handler)
     }
 
     public consuming func onClick(_ handler: @escaping (inout State, inout Tx) -> Void) -> Self {
-        var copy = self
-        if !copy.a11yDisabled && !copy.focusOptOut && !copy.focusable { copy.focusSource = .press }
-        if copy.role == .group { copy.role = .button }
-        copy.handlers.onClick = handler
-        return copy
+        onPress(handler)
+    }
+
+    internal mutating func installPrimaryPress(_ handler: TxHandler, promote: Bool) {
+        if promote {
+            if !a11yDisabled && !focusOptOut && !focusable { focusSource = .press }
+            if role == .group { role = .button }
+        }
+        handlers.onPress = handler
     }
 
     public consuming func onClickPress(_ handler: @escaping (inout State, PointerPress, inout Tx) -> Void) -> Self {
@@ -4363,25 +5449,26 @@ public struct El<State> {
     }
 
     /// Makes `link.byteRange` of this text pressable (`crates/rune/src/el/text.rs:397`).
-    /// Only the range's shaped glyph boxes take the pointer; each link is a Tab stop that Return or Space presses.
+    /// Label links have their own tab stops. In editors links share the field's
+    /// focus, so selection and double clicks still work across linked text.
     public func link(_ link: TextLink) -> Self {
         var copy = self
-        guard !copy.hasEditLens, !copy.isSecure else { return copy }
-        guard copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
+        guard !copy.isSecure else { return copy }
+        guard copy.hasEditLens || copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
             return copy
         }
         var links = copy.textLinks
         links.append(link)
         copy.textLinks = links
-        copy.focusable = true
+        if !copy.hasEditLens { copy.focusable = true }
         return copy
     }
 
     /// Registers an activation handler invoked with the pressed/focused `TextLink.id` (`crates/rune/src/el/text.rs:409`).
     public func onLink(_ handler: @escaping (inout State, String, inout Tx) -> Void) -> Self {
         var copy = self
-        guard !copy.hasEditLens, !copy.isSecure else { return copy }
-        guard copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
+        guard !copy.isSecure else { return copy }
+        guard copy.hasEditLens || copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
             return copy
         }
         copy.handlers.onLink = handler
@@ -4396,8 +5483,8 @@ public struct El<State> {
     /// Registers a secondary-click handler invoked with the `TextLink.id` and press coordinates (`crates/rune/src/el/text.rs:419`).
     public func onLinkSecondary(_ handler: @escaping (inout State, String, PointerPress, inout Tx) -> Void) -> Self {
         var copy = self
-        guard !copy.hasEditLens, !copy.isSecure else { return copy }
-        guard copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
+        guard !copy.isSecure else { return copy }
+        guard copy.hasEditLens || copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
             return copy
         }
         copy.handlers.onLinkSecondary = handler
@@ -4428,8 +5515,10 @@ public struct El<State> {
     }
 
     /// Observes pointer movement over this element without creating a native overlay input region (`El::on_pointer_move`).
-    public func onPointerMove(_ handler: @escaping (inout State, PointerPress, inout Tx) -> Void) -> Self {
+    public func onPointerMove(_ handler: @escaping (inout State, PointerPress, inout Tx) -> Void,
+                              file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.pointerMove, file, line, column)
         copy.handlers.onPointerMove = handler
         return copy
     }
@@ -4446,46 +5535,54 @@ public struct El<State> {
     public func onPointerMoveAny(_ handler: @escaping (PointerEvent, inout Tx) -> Void) -> Self {
         var copy = self
         copy.handlers.onPointerMove = { _, press, tx in
-            let ev = PointerEvent(x: press.local.x, y: press.local.y, windowX: press.window.x, windowY: press.window.y)
+            let ev = press.event(pressing: tx.pressing())
             handler(ev, &tx)
         }
         return copy
     }
 
-    public func onHover(_ handler: @escaping (inout State, Bool, inout Tx) -> Void) -> Self {
+    public func onHover(_ handler: @escaping (inout State, Bool, inout Tx) -> Void,
+                        file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.hover, file, line, column)
         copy.handlers.onHover = handler
+        copy.ensureCold().hoverTargetOnly = false
         return copy
     }
 
     /// Called with `true` when the pointer enters this element's visible rect and `false` when
     /// it leaves (descendants included). Never acts as a hit blocker (`El::on_hover_change`).
-    public consuming func onHoverChange(_ handler: @escaping (inout State, Bool, inout Tx) -> Void) -> Self {
+    public consuming func onHoverChange(_ handler: @escaping (inout State, Bool, inout Tx) -> Void,
+                              file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.hoverChange, file, line, column)
         copy.handlers.onHoverChange = handler
         return copy
     }
 
     /// `onHoverChange` without reading app `State` (`El::on_hover_change_any`).
-    public func onHoverChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
+    public func onHoverChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void,
+                                 file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.hoverChange, file, line, column)
         copy.handlers.onHoverChange = { _, inside, tx in handler(inside, &tx) }
         return copy
     }
 
     /// Chains a state-agnostic `onHoverChange` handler after any existing `onHoverChange`,
     /// staying `liveOnly` only when both handlers request `liveOnly` (`El::chain_hover_change_any`).
-    public func chainHoverChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
+    public func chainHoverChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void,
+                                    file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
         if let prev = copy.handlers.onHoverChange {
             copy.handlers.onHoverChange = { state, inside, tx in
                 prev(&state, inside, &tx)
-                let prevLive = tx.liveOnlyRequested
-                tx.liveOnlyRequested = false
+                let previous = tx.takeChainFlags()
                 handler(inside, &tx)
-                tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+                tx.mergeChainFlags(previous)
             }
         } else {
+            copy.handlers.registerSite(.hoverChange, file, line, column)
             copy.handlers.onHoverChange = { _, inside, tx in handler(inside, &tx) }
         }
         return copy
@@ -4518,7 +5615,7 @@ public struct El<State> {
         return copy
     }
 
-    /// Distance in points the pointer must travel after press before `dragOut` starts (defaults to `DragItem.defaultThreshold`, 4pt).
+    /// Distance in points the pointer must travel after press before `dragOut` starts (defaults to `DragItem.defaultThreshold`).
     public func dragThreshold(_ points: Float) -> Self {
         var copy = self
         copy.handlers.dragThreshold = max(0, points)
@@ -4555,6 +5652,15 @@ public struct El<State> {
         return copy
     }
 
+    /// Receives plain text dropped from another app. For a drag that offers both files
+    /// and text, a file target anywhere under the pointer takes precedence.
+    public func onDropText(_ handler: @escaping (inout State, String, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.ensureDropSpec()
+        copy.handlers.drop?.onDropText = handler
+        return copy
+    }
+
     /// Restricts which dragged files this drop zone accepts.
     public func acceptsFiles(_ predicate: @escaping (URL) -> Bool) -> Self {
         var copy = self
@@ -4584,6 +5690,21 @@ public struct El<State> {
         copy.ensureDropSpec()
         copy.handlers.drop?.onDropMove = handler
         return copy
+    }
+
+    /// Reports a drag in element-local and window coordinates. The URL overload remains
+    /// available to Swift callers that want to inspect a path-backed payload.
+    @_disfavoredOverload
+    public func onDropMove(_ handler: @escaping (inout State, PointerEvent, inout Tx) -> Void) -> Self {
+        onDropMove { (state: inout State, _: [URL], tx: inout Tx) in
+            guard let point = tx.dropPoint else { return }
+            let event = PointerEvent(
+                x: point.local.x, y: point.local.y,
+                windowX: point.window.x, windowY: point.window.y,
+                w: point.elementSize.x, h: point.elementSize.y, pressing: false
+            )
+            handler(&state, event, &tx)
+        }
     }
 
     /// Called when files rejected by `acceptsFiles`/`acceptsExtensions` are dropped on this drop zone.
@@ -4628,8 +5749,10 @@ public struct El<State> {
         return copy
     }
 
-    public func onWheel(_ handler: @escaping (inout State, WheelEvent, inout Tx) -> Bool) -> Self {
+    public func onWheel(_ handler: @escaping (inout State, WheelEvent, inout Tx) -> Bool,
+                        file: StaticString = #fileID, line: UInt = #line, column: UInt = #column) -> Self {
         var copy = self
+        copy.handlers.registerSite(.wheel, file, line, column)
         copy.handlers.onWheel = handler
         return copy
     }
@@ -4790,8 +5913,14 @@ public struct El<State> {
         var copy = self
         copy.layout.displayMode = .grid
         var gs = copy.layout.grid ?? GridContainerStyle()
-        if !columns.isEmpty { gs.templateColumns = columns }
-        if !rows.isEmpty { gs.templateRows = rows }
+        if !columns.isEmpty {
+            gs.templateColumns = columns
+            gs.autoColumnsMode = nil
+        }
+        if !rows.isEmpty {
+            gs.templateRows = rows
+            gs.autoRowsMode = nil
+        }
         gs.autoFlow = autoFlow
         gs.justifyItems = justifyItems
         copy.layout.grid = gs
@@ -4803,6 +5932,7 @@ public struct El<State> {
         copy.layout.displayMode = .grid
         var gs = copy.layout.grid ?? GridContainerStyle()
         gs.templateColumns = tracks
+        gs.autoColumnsMode = nil
         copy.layout.grid = gs
         return copy
     }
@@ -4812,6 +5942,7 @@ public struct El<State> {
         copy.layout.displayMode = .grid
         var gs = copy.layout.grid ?? GridContainerStyle()
         gs.templateRows = tracks
+        gs.autoRowsMode = nil
         copy.layout.grid = gs
         return copy
     }
@@ -4864,6 +5995,7 @@ public struct El<State> {
         var copy = self
         var gs = copy.layout.grid ?? GridContainerStyle()
         gs.alignContent = justify
+        copy.layout.alignContent = justify
         copy.layout.grid = gs
         return copy
     }
@@ -4903,7 +6035,7 @@ public struct El<State> {
         return copy
     }
 
-    public func justifySelf(_ align: AlignItems) -> Self {
+    public func justifySelf(_ align: JustifySelf) -> Self {
         var copy = self
         var gi = copy.layout.gridItem ?? GridItemStyle()
         gi.justifySelf = align
@@ -4914,12 +6046,14 @@ public struct El<State> {
     public func flightId(_ id: String) -> Self {
         var copy = self
         copy.flightId = id
+        copy.ensureCold().interpolateMatchedClip = false
         return copy
     }
 
     public func matched(_ id: String, spring: Spring? = nil) -> Self {
         var copy = self
         copy.flightId = id
+        copy.ensureCold().interpolateMatchedClip = true
         copy.flightSpring = spring
         return copy
     }
@@ -4966,6 +6100,13 @@ public func block<State>() -> El<State> {
     El<State>(direction: .column).block()
 }
 
+/// A terminal grid. Use track arrays with the layout overload for a CSS grid.
+public func grid<State>(
+    columns: Int, cellWidth: Float, cellHeight: Float, rows: [GridRow]
+) -> El<State> {
+    terminalGrid(columns: columns, cellWidth: cellWidth, cellHeight: cellHeight, rows: rows)
+}
+
 public func terminalGrid<State>(
     columns: Int,
     cellWidth: Float,
@@ -4979,7 +6120,7 @@ public func terminalGrid<State>(
         cellHeight: cellHeight,
         rows: rows
     )
-    return node
+    return node.role(.terminal)
 }
 
 extension El {
@@ -5076,6 +6217,7 @@ public func rich<State>(_ spans: [TextSpan]) -> El<State> {
 }
 
 public func icon<State>(_ svg: SVGIcon, size: Float = 16.0) -> El<State> {
+    let size = IconSwapRegistry.resolvedSize(for: svg, requestedSize: size)
     var node = El<State>(direction: .row)
         .size(size, size)
         .shrink(0)
@@ -5138,6 +6280,14 @@ extension El {
         return copy
     }
 
+    /// Round a cropped `Pixels` image's source origin after mip selection, as in
+    /// the Rust renderer. The visible span can still be fractional.
+    public func surfaceSnapCropOrigin(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.surfacePlace.snapCropOrigin = enabled
+        return copy
+    }
+
     /// Draws a `nativeSurface` or `video` at 1 texel per device pixel without fit scaling.
     public func surfaceUnscaled(_ unscaled: Bool = true) -> Self {
         var copy = self
@@ -5172,10 +6322,17 @@ public struct InputSpec: Sendable, Equatable {
     public var revealCaretOnFocus: Bool
     public var lineHomeEnd: Bool
     public var inputMode: InputMode?
+    public var enterKeyHint: EnterKeyHint?
     public var autofill: Autofill?
     public var nowrap: Bool
     /// Maximum Unicode scalar count enforced by the text field (`El::max_len`, `#2985`).
     public var maxLen: Int?
+    public var inputBudget: InputBudget?
+    public var textSubstitutions: TextSubstitutions?
+    public var textReplacements: [UserTextReplacement]
+    public var returnInsertsNewline: Bool?
+    public var caretStyle: CaretStyle?
+    public var lineLayouts: [LineLayout]
     /// Whether the insertion caret blinks while focused (`El::caret_blink`, `#3043`).
     public var caretBlink: Bool
     /// Custom app-laid-out text geometry lines (`El::text_geometry`, `#3004`).
@@ -5194,11 +6351,18 @@ public struct InputSpec: Sendable, Equatable {
         revealCaretOnFocus: Bool = true,
         lineHomeEnd: Bool = false,
         inputMode: InputMode? = nil,
+        enterKeyHint: EnterKeyHint? = nil,
         autofill: Autofill? = nil,
         nowrap: Bool = false,
         maxLen: Int? = nil,
         caretBlink: Bool = true,
-        geometry: [TextGeometryLine]? = nil
+        geometry: [TextGeometryLine]? = nil,
+        inputBudget: InputBudget? = nil,
+        textSubstitutions: TextSubstitutions? = nil,
+        textReplacements: [UserTextReplacement] = [],
+        returnInsertsNewline: Bool? = nil,
+        caretStyle: CaretStyle? = nil,
+        lineLayouts: [LineLayout] = []
     ) {
         self.animateLayout = animateLayout
         self.placeholder = placeholder
@@ -5212,9 +6376,16 @@ public struct InputSpec: Sendable, Equatable {
         self.revealCaretOnFocus = revealCaretOnFocus
         self.lineHomeEnd = lineHomeEnd
         self.inputMode = inputMode
+        self.enterKeyHint = enterKeyHint
         self.autofill = autofill
         self.nowrap = nowrap
         self.maxLen = maxLen
+        self.inputBudget = inputBudget
+        self.textSubstitutions = textSubstitutions
+        self.textReplacements = textReplacements
+        self.returnInsertsNewline = returnInsertsNewline
+        self.caretStyle = caretStyle
+        self.lineLayouts = lineLayouts
         self.caretBlink = caretBlink
         self.geometry = geometry
     }
@@ -5245,7 +6416,9 @@ public func textInput<State>(
     _ keyPath: WritableKeyPath<State, TextEdit>,
     spec: InputSpec? = nil
 ) -> El<State> {
-    textInput(key: key, editAccess(get: { $0[keyPath: keyPath] }, set: { $0[keyPath: keyPath] = $1 }), spec: spec)
+    var field: El<State> = textInput(key: key, editAccess(get: { $0[keyPath: keyPath] }, set: { $0[keyPath: keyPath] = $1 }), spec: spec)
+    field.handlers.editReadsStoredValue = MemoryLayout<State>.offset(of: keyPath) != nil
+    return field
 }
 
 /// Interactive text input bound via an explicit `EditAccessor<State>` (`el::input::edit_access`).
@@ -5259,6 +6432,7 @@ public func textInput<State>(
         .role(.textInput)
         .focusable(true)
         .clip(true)
+    node.ensureCold().implicitFieldClip = true
     node.textStyle.wrap = .wrap
     node.handlers.editLens = (get: access.get, set: access.set)
     if let spec {
@@ -5277,9 +6451,16 @@ public func textInput<State>(
         if !spec.revealCaretOnFocus { node = node.revealCaretOnFocus(false) }
         if spec.lineHomeEnd { node = node.lineHomeEnd(true) }
         if let inputMode = spec.inputMode { node = node.inputMode(inputMode) }
+        if let hint = spec.enterKeyHint { node = node.enterKeyHint(hint) }
         if let autofill = spec.autofill { node = node.autofill(autofill) }
         if spec.nowrap { node = node.nowrap() }
-        if let maxLen = spec.maxLen { node = node.maxLen(maxLen) }
+        if let budget = spec.inputBudget { node = node.inputBudget(budget) }
+        else if let maxLen = spec.maxLen { node = node.maxLen(maxLen) }
+        if let newlines = spec.returnInsertsNewline { node = node.returnInsertsNewline(newlines) }
+        if let subs = spec.textSubstitutions { node = node.textSubstitutions(subs) }
+        if !spec.textReplacements.isEmpty { node = node.textReplacements(spec.textReplacements) }
+        if let style = spec.caretStyle { node = node.caretStyle(style) }
+        if !spec.lineLayouts.isEmpty { node = node.lineLayouts(spec.lineLayouts) }
         if !spec.caretBlink { node = node.caretBlink(false) }
         if let geometry = spec.geometry { node = node.textGeometry(geometry) }
     }

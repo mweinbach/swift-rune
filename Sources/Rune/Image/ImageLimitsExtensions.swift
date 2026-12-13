@@ -12,16 +12,16 @@ public let IMAGE_MAX_PIXELS: UInt64 = UInt64(IMAGE_MAX_SIDE) * UInt64(IMAGE_MAX_
 public let IMAGE_MAX_ALLOC: UInt64 = 256 * 1024 * 1024
 
 /// Maximum retained atlas pages when evicting unshown slots across frames (`IMAGE_ATLAS_MAX_PAGES`).
-public let IMAGE_ATLAS_MAX_PAGES: Int = 16
+public let IMAGE_ATLAS_MAX_PAGES: Int = 10
 
-/// Maximum retained decoded CPU pixel bytes across atlas pages (64 MiB: 16 full 1024×1024 pages).
-public let IMAGE_ATLAS_MAX_BYTES: Int = 64 * 1024 * 1024
+/// Maximum retained decoded CPU pixel bytes across atlas pages (40 MiB for 10 full 1024×1024 pages).
+public let IMAGE_ATLAS_MAX_BYTES: Int = 40 * 1024 * 1024
 
 /// Maximum retained slot entries in `ImageAtlas` (`IMAGE_ATLAS_MAX_SLOTS`).
-public let IMAGE_ATLAS_MAX_SLOTS: Int = 4096
+public let IMAGE_ATLAS_MAX_SLOTS: Int = 2560
 
 /// Rows a shelf page starts with (`IMAGE_PAGE_START_ROWS`).
-public let IMAGE_PAGE_START_ROWS: UInt32 = 128
+public let IMAGE_PAGE_START_ROWS: UInt32 = 64
 
 /// Structured decode failure distinguishing "not found" from corrupt/oversized/unsupported errors (`rune_image::DecodeFailure`).
 public struct DecodeFailure: Error, Sendable, Equatable, CustomStringConvertible {
@@ -114,6 +114,55 @@ public extension ImageLimits {
         return copy
     }
 
+    func withMaxSourceSide(_ side: UInt32) -> Self {
+        var copy = self
+        copy.maxSourceSide = side
+        return copy
+    }
+
+    func withMaxSourcePixels(_ pixels: UInt64) -> Self {
+        var copy = self
+        copy.maxSourcePixels = pixels
+        return copy
+    }
+
+    func withMaxSourceAlloc(_ bytes: UInt64) -> Self {
+        var copy = self
+        copy.maxSourceAlloc = bytes
+        return copy
+    }
+
+    func withMips(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.mips = enabled
+        return copy
+    }
+
+    func withGpuOnly(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.gpuOnly = enabled
+        return copy
+    }
+
+    func withGPUOnly(_ enabled: Bool) -> Self { withGpuOnly(enabled) }
+
+    func withFirstFrameOnly(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.firstFrameOnly = enabled
+        return copy
+    }
+
+    func sourceFitsDimensions(width: UInt32, height: UInt32) -> Bool {
+        width > 0 && height > 0 && width <= maxSourceSide && height <= maxSourceSide
+            && UInt64(width) * UInt64(height) <= maxSourcePixels
+    }
+
+    func sourceFitsAlloc(width: UInt32, height: UInt32, bytesPerPixel: UInt64 = 4) -> Bool {
+        guard sourceFitsDimensions(width: width, height: height) else { return false }
+        let (size, overflow) = (UInt64(width) * UInt64(height)).multipliedReportingOverflow(by: bytesPerPixel)
+        return !overflow && size <= maxSourceAlloc
+    }
+
     /// Opts into memory-bounded animation streaming when full decoded frames exceed `bytes` (clamped to 256 MiB).
     func withStreamAnimationsOver(_ bytes: UInt64) -> ImageLimits {
         var copy = self
@@ -123,19 +172,19 @@ public extension ImageLimits {
 
     /// Clamped maximum side against Rune's global ceiling (`8192`).
     var effectiveMaxSide: UInt32 {
-        min(maxSide, IMAGE_MAX_SIDE)
+        usesSourceBudget ? maxSide : min(maxSide, IMAGE_MAX_SIDE)
     }
 
     /// Clamped maximum alloc against Rune's global ceiling (`256 MiB`).
     var effectiveMaxAlloc: UInt64 {
-        min(maxAlloc, IMAGE_MAX_ALLOC)
+        usesSourceBudget ? maxAlloc : min(maxAlloc, IMAGE_MAX_ALLOC)
     }
 
     /// Tightest total pixel budget implied by `maxSide`, `maxPixels`, and `maxAlloc / 4`.
     var effectiveMaxPixels: UInt64 {
         let clampedSide = UInt64(effectiveMaxSide)
         let sideSq = clampedSide &* clampedSide
-        let clampedPixels = min(maxPixels, IMAGE_MAX_PIXELS)
+        let clampedPixels = usesSourceBudget ? maxPixels : min(maxPixels, IMAGE_MAX_PIXELS)
         let allocPx = effectiveMaxAlloc / 4
         return min(min(clampedPixels, sideSq), allocPx)
     }
@@ -152,7 +201,10 @@ public extension ImageLimits {
         effectiveMaxSide == IMAGE_MAX_SIDE
             && min(maxPixels, IMAGE_MAX_PIXELS) == IMAGE_MAX_PIXELS
             && effectiveMaxAlloc == IMAGE_MAX_ALLOC
-            && streamAnimationsOver == nil
+            && maxSourceSide == IMAGE_MAX_SIDE
+            && maxSourcePixels == IMAGE_MAX_PIXELS
+            && maxSourceAlloc == IMAGE_MAX_ALLOC
+            && streamAnimationsOver == nil && !firstFrameOnly && mips && !gpuOnly
     }
 
     /// Returns whether `width × height` at `bytesPerPixel` fits within `maxSide`, `maxPixels`, and `maxAlloc` without overflow.
@@ -162,107 +214,10 @@ public extension ImageLimits {
             return false
         }
         let pixels = UInt64(width) &* UInt64(height)
-        guard pixels <= min(maxPixels, IMAGE_MAX_PIXELS) else {
+        guard pixels <= (usesSourceBudget ? maxPixels : min(maxPixels, IMAGE_MAX_PIXELS)) else {
             return false
         }
         let (bytes, overflow) = pixels.multipliedReportingOverflow(by: bytesPerPixel)
         return !overflow && bytes <= effectiveMaxAlloc
-    }
-}
-
-// MARK: - Sub-Pixel / Non-Finite Safe Image Placement (`rune_image::pixels::{fit, fit_in}`)
-
-/// Safe image placement and crop-window geometry matching `rune_image::pixels::{fit, fit_in}`.
-public enum ImagePlacement: Sendable {
-    /// Where an image of `size` texels draws in `rect` (`[x, y, w, h]`, device pixels) and which
-    /// normalized window `[x0, y0, x1, y1]` of it shows.
-    /// Safe against sub-pixel (`< 1.0`), zero, negative, and non-finite boxes (`#1610`).
-    public static func fit(
-        _ fit: SurfaceFit?,
-        place: SurfacePlace = .centered,
-        rect: SIMD4<Float>,
-        size: (UInt32, UInt32)
-    ) -> (rect: SIMD4<Float>, uvWindow: SIMD4<Float>) {
-        fitIn(fit, place: place, rect: rect, size: size, snapWeight: 1.0)
-    }
-
-    /// Placement with continuous blend `snapWeight` between exact and pixel-snapped rest layout.
-    public static func fitIn(
-        _ fit: SurfaceFit?,
-        place: SurfacePlace = .centered,
-        rect: SIMD4<Float>,
-        size: (UInt32, UInt32),
-        snapWeight: Float
-    ) -> (rect: SIMD4<Float>, uvWindow: SIMD4<Float>) {
-        let whole = SIMD4<Float>(0, 0, 1, 1)
-        let x = rect.x
-        let y = rect.y
-        let w = rect.z
-        let h = rect.w
-        let iw = Float(size.0)
-        let ih = Float(size.1)
-        guard let fit, iw > 0, ih > 0, w.isFinite, h.isFinite, w > 0, h > 0 else {
-            return (rect, whole)
-        }
-        if fit == .stretch {
-            return (rect, whole)
-        }
-        let (kx, ky) = place.share
-        let u: Float
-        if abs(w - w.rounded()) < 1.0 / 512.0 && abs(h - h.rounded()) < 1.0 / 512.0 && !snapWeight.isNaN {
-            u = min(max(snapWeight, 0.0), 1.0)
-        } else {
-            u = 0.0
-        }
-        func blend(_ exact: SIMD4<Float>, _ snapped: SIMD4<Float>) -> SIMD4<Float> {
-            if u <= 0.0 { return exact }
-            if u >= 1.0 { return snapped }
-            return exact + (snapped - exact) * u
-        }
-        func window(span: Float, share: Float) -> (Float, Float) {
-            if share == 0.5 {
-                return ((1.0 - span) * 0.5, (1.0 + span) * 0.5)
-            }
-            let a = (1.0 - span) * share
-            return (a, a + span)
-        }
-
-        if place.unscaled {
-            let dw = min(iw, w)
-            let dh = min(ih, h)
-            let sx = dw / iw
-            let sy = dh / ih
-            let (x0, x1) = window(span: sx, share: kx)
-            let (y0, y1) = window(span: sy, share: ky)
-            let exact = SIMD4<Float>(x + (w - dw) * kx, y + (h - dh) * ky, dw, dh)
-            let snapped = SIMD4<Float>(x + ((w - dw) * kx).rounded(), y + ((h - dh) * ky).rounded(), dw, dh)
-            return (blend(exact, snapped), SIMD4<Float>(x0, y0, x1, y1))
-        }
-
-        if fit == .fit {
-            let k = min(w / iw, h / ih)
-            let minW = min(w, 1.0)
-            let minH = min(h, 1.0)
-            let dw = min(max(iw * k, minW), w)
-            let dh = min(max(ih * k, minH), h)
-            let exact = SIMD4<Float>(x + (w - dw) * kx, y + (h - dh) * ky, dw, dh)
-            if u <= 0.0 {
-                return (exact, whole)
-            }
-            let sw = min(max((iw * k).rounded(), minW), w)
-            let sh = min(max((ih * k).rounded(), minH), h)
-            let snapped = SIMD4<Float>(x + ((w - sw) * kx).rounded(), y + ((h - sh) * ky).rounded(), sw, sh)
-            return (blend(exact, snapped), whole)
-        }
-
-        let k = max(w / iw, h / ih)
-        guard k > 0.0 && k.isFinite else {
-            return (rect, whole)
-        }
-        let sx = min(max(w / (iw * k), 0.0), 1.0)
-        let sy = min(max(h / (ih * k), 0.0), 1.0)
-        let (x0, x1) = window(span: sx, share: kx)
-        let (y0, y1) = window(span: sy, share: ky)
-        return (rect, SIMD4<Float>(x0, y0, x1, y1))
     }
 }

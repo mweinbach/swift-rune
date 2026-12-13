@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<button id="host">Host editor</button><canvas id="overlay" tabindex="0"></canvas><button id="other">Next</button>
+<pre id="result">Testing…</pre>
+<script type="module">
+import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+const canvas = document.querySelector('canvas'), host = document.querySelector('#host'), other = document.querySelector('#other');
+const memory = new WebAssembly.Memory({initial: 1});
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+function write(packet) {
+    const bytes = encoder.encode(JSON.stringify(packet));
+    new Uint8Array(memory.buffer).set(bytes);
+    return bytes.length;
+}
+function check(value, message) { if (!value) throw Error(message); }
+let app, focused = false, claim = false, used = false, changes = 0;
+try {
+    host.focus();
+    app = mountRuneBrowser(canvas, {exports: {
+        memory, rune_web_enable() {}, __main_void: () => 0, rune_web_frame: () => 0,
+        rune_web_config: () => write({canvasId:'overlay', preserveHostFocus:true}),
+        rune_web_field: () => 0, rune_web_buffer: () => 0,
+        rune_web_page() { new Float32Array(memory.buffer, 0, 3).set([0, 0, Number(focused)]); return 12; },
+        rune_web_event(length) {
+            const event = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, 0, length)));
+            if (event.kind === 'pointerdown') focused = claim;
+            if (event.kind === 'canvasBlur') { focused = false; ++changes; }
+            return Number(event.kind !== 'key' || used);
+        }
+    }}, {backend:'cpu'});
+    await app.ready;
+    const key = key => canvas.dispatchEvent(new KeyboardEvent('keydown', {key, code:key, cancelable:true, bubbles:true}));
+    function click() {
+        const rect = canvas.getBoundingClientRect();
+        for (const kind of ['pointerdown', 'pointerup']) canvas.dispatchEvent(new PointerEvent(kind,
+            {bubbles:true, cancelable:true, button:0, pointerType:'mouse', clientX:rect.left+3, clientY:rect.top+3}));
+    }
+    check(document.activeElement === host, 'Mount took keyboard focus');
+    click();
+    check(document.activeElement === host, 'Empty click took focus');
+    claim = true;
+    click();
+    check(document.activeElement === canvas, 'Focusable click failed to enter Rune');
+    used = true;
+    key('Escape');
+    check(document.activeElement === canvas, 'Handled Escape released focus');
+    used = false;
+    key('Escape');
+    check(document.activeElement === host && changes === 1, 'Escape did not restore the host');
+    canvas.focus();
+    check(key('Tab'), 'Unclaimed Tab trapped');
+    click();
+    other.focus();
+    await Promise.resolve();
+    check(document.activeElement === other && changes === 2, 'Leaving the canvas stole host focus');
+    document.querySelector('#result').textContent = 'PASS';
+} catch (error) {
+    document.querySelector('#result').textContent = 'FAIL ' + error.stack;
+} finally { app?.dispose(); }
+</script>

@@ -2,6 +2,7 @@ import Foundation
 import OpenCodeTheme
 import Rune
 import RuneKit
+import RuneKnobs
 import RuneRegister
 
 /// Empty `Sendable` payload for file-tree nodes (mirrors Rust `FileNode<()>`).
@@ -40,6 +41,8 @@ public struct GalleryState: Sendable {
     public var pick: [String: String] = [:]
     /// Numeric values by key (sliders).
     public var values: [String: Float] = [:]
+    /// Live tuning for the active story.
+    public var knobs = Knobs()
     /// The open overlay, by key.
     public var open: String? = nil
     /// Context menu anchor from a story's `onSecondaryPress`.
@@ -117,7 +120,7 @@ public struct GalleryState: Sendable {
     public var paletteWarm: Bool = false
     /// `--reduced-motion`: the runtime's reduced-motion mode.
     public var reduced: Bool = false
-    /// Interactive explorer shell (enabled with `--explorer`).
+    /// Interactive explorer shell (enabled on web or with `--explorer`).
     public var explorer: Bool = false
     /// Live light/dark override for the explorer toolbar.
     public var appearance: GalleryExplorer.Appearance = .system
@@ -164,6 +167,10 @@ public struct GalleryState: Sendable {
                 state.explorer = true
             }
         }
+        #if os(WASI)
+        state.explorer = true
+        if let url = WebApp.currentURL() { GalleryExplorer.applyBrowserURL(url, to: &state) }
+        #endif
         return state
     }
 
@@ -327,7 +334,7 @@ public func resolveGalleryKit(_ s: GalleryState, dark: Bool, hotTheme: JsonTheme
 
 public typealias GalleryStoryRenderer = @Sendable (GalleryState, Kit, inout [El<GalleryState>]) -> El<GalleryState>
 
-/// All 190 upstream stories in exact `examples/kit-gallery/src/stories.rs` order.
+/// All 191 upstream stories in exact `examples/kit-gallery/src/stories.rs` order.
 public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("rune-combobox--searchable", comboboxSearchable),
     ("rune-combobox--animated-filter", comboboxAnimatedFilter),
@@ -486,6 +493,7 @@ public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("rune-markdown--styled", markdownStyled),
     ("rune-markdown--wrap-and-frames", markdownWrapAndFrames),
     ("rune-markdown--hard-breaks", markdownHardBreaks),
+    ("rune-markdown--shortcuts", markdownShortcuts),
     ("rune-text--selectable-help", textSelectableHelp),
     ("rune-text--truncate-middle", textTruncateMiddle),
     ("rune-text--max-lines-elide", textMaxLinesElide),
@@ -558,6 +566,8 @@ public func initialOpenOverlay(for storyId: String) -> String? {
 
 public func applyStorySetup(_ state: inout GalleryState, storyId: String) {
     state.story = storyId
+    state.knobs.set(galleryShortcutSpans, 0)
+    state.knobs.close()
     state.combo = ComboboxState()
     state.comboAnimated = ComboboxState()
     state.comboLocalized = ComboboxState()
@@ -573,9 +583,11 @@ public func applyStorySetup(_ state: inout GalleryState, storyId: String) {
     }
     if storyId == "rune-popup-list--composer" {
         state.edits[7] = TextEdit("/")
+        state.edits[7].focused = true
     }
     if storyId == "rune-text--nowrap-input" {
         state.nowrapCode = TextEdit(galleryNowrapCode)
+        state.nowrapCode.focused = true
     }
     if storyId == "rune-text--align-y-input" {
         state.alignYEdits = [
@@ -585,6 +597,7 @@ public func applyStorySetup(_ state: inout GalleryState, storyId: String) {
             TextEdit("Default top-aligned (Align::Start)"),
         ]
         state.alignYEdits[0].setCursor(utf8Offset: 10)
+        state.alignYEdits[0].focused = true
     }
     if storyId == "rune-textarea--composer" {
         state.edits[8] = TextEdit("Draft a release note in a borderless composer container.")
@@ -597,11 +610,13 @@ public func applyStorySetup(_ state: inout GalleryState, storyId: String) {
             TextEdit("fn preview(input: &str) -> usize {\n    // Move with arrows, Shift+arrows, Home/End, or word steps.\n    input.lines().count()\n}"),
         ]
         state.readOnlyEdits[1].setCursor(utf8Offset: 3)
+        state.readOnlyEdits[1].focused = true
         state.pick.removeValue(forKey: "ro-status")
     }
     if storyId == "rune-textarea--code-keys" {
         state.edits[11] = TextEdit("fn greet(name: &str) {\n    println!(\"hello, {name}\");\n}")
         state.edits[11].setCursor(utf8Offset: 3)
+        state.edits[11].focused = true
     }
     if storyId == "rune-textarea--focus-caret" {
         state.focusCaretEdit = TextEdit(galleryFocusCaretSample())
@@ -645,6 +660,7 @@ public func applyStorySetup(_ state: inout GalleryState, storyId: String) {
     }
     if storyId == "rune-focus--key-preview" {
         state.keyPreviewEdit = TextEdit("")
+        state.keyPreviewEdit.focused = true
         state.on.insert("kp-tip")
         state.on.insert("kp-list")
         state.pick.removeValue(forKey: "kp-log")
@@ -776,7 +792,8 @@ public func galleryView(_ s: GalleryState, _ cx: inout Cx<GalleryState>) -> El<G
         cx.reducedMotion(false)
     }
     let dark = s.appearance.resolve(cx.systemDark)
-    let k = resolveGalleryKit(s, dark: dark, hotTheme: cx.theme())
+    let base = resolveGalleryKit(s, dark: dark, hotTheme: cx.theme())
+    let k = cx.systemIncreasedContrast() ? base.increasedContrast() : base
     if s.story == "rune-tooltip--help-arrow" {
         cx.helpLook(
             TooltipStyle.fromKit(k, .compact)
@@ -786,11 +803,18 @@ public func galleryView(_ s: GalleryState, _ cx: inout Cx<GalleryState>) -> El<G
         )
     }
     var overlays: [El<GalleryState>] = []
-    if s.explorer {
-        let frame = GalleryExplorer.view(s, &cx, k, dark: dark, overlays: &overlays)
+    func withOverlays(_ frame: El<GalleryState>) -> El<GalleryState> {
         mountLiveFieldMenu(s, k, layer: &overlays)
         mountLivePopupMenu(s, k, &overlays)
+        if s.knobs.open {
+            overlays.append(RuneKnobs.layer(knobs: s.knobs, groups: galleryKnobGroups,
+                                            style: dark ? .dark() : .light(), keyPath: \.knobs))
+        }
         return root(frame, overlays)
+    }
+    if s.explorer {
+        let frame = GalleryExplorer.view(s, &cx, k, dark: dark, overlays: &overlays)
+        return withOverlays(frame)
     }
     let insets = cx.safeArea()
     let top = insets.count > 0 ? insets[0] : 0
@@ -799,8 +823,6 @@ public func galleryView(_ s: GalleryState, _ cx: inout Cx<GalleryState>) -> El<G
     let left = insets.count > 3 ? insets[3] : 0
     let bottom = max(bottomInset, cx.keyboardInset())
     let body = renderGalleryStory(s, k, overlays: &overlays)
-    mountLiveFieldMenu(s, k, layer: &overlays)
-    mountLivePopupMenu(s, k, &overlays)
     let frame: El<GalleryState>
     if s.story == "index" {
         frame = col()
@@ -823,10 +845,11 @@ public func galleryView(_ s: GalleryState, _ cx: inout Cx<GalleryState>) -> El<G
             .pl(24 + left)
             .child(body)
     }
-    return root(frame, overlays)
+    return withOverlays(frame)
 }
 
 public func galleryHandleKey(_ s: inout GalleryState, _ ev: KeyEvent, _ tx: inout Tx) -> Bool {
+    if RuneKnobs.key(&s.knobs, event: ev) { return true }
     if ev.key == .escape, s.open != nil {
         s.open = nil
         return true
@@ -923,6 +946,7 @@ public enum RuneKitGalleryScene {
             }
             return false
         }
+        .onKey(galleryHandleKey)
         .onFieldMenu { st, req, _ in
             st.fieldMenu = req
             st.on.remove("fm-preview")
@@ -955,8 +979,13 @@ public enum RuneKitGalleryScene {
     }
 
     public static func defaultLookGolden() -> String? {
-        guard let url = Bundle.module.url(forResource: "default-look", withExtension: "txt", subdirectory: "golden")
-            ?? Bundle.module.url(forResource: "default-look", withExtension: "txt") else {
+        #if os(macOS)
+        let resources = Bundle.installedModule("RuneKitGalleryScene", fallback: .module)
+        #else
+        let resources = Bundle.module
+        #endif
+        guard let url = resources.url(forResource: "default-look", withExtension: "txt", subdirectory: "golden")
+            ?? resources.url(forResource: "default-look", withExtension: "txt") else {
             return nil
         }
         return try? String(contentsOf: url, encoding: .utf8)

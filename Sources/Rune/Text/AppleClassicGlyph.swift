@@ -1,6 +1,8 @@
+#if os(Linux) || (canImport(CoreText) && canImport(CoreGraphics))
 #if canImport(CoreText) && canImport(CoreGraphics)
 import CoreGraphics
 import CoreText
+#endif
 import Foundation
 
 /// CoreGraphics' outline preparation as recovered in Rune's text/macos/smoothing.rs.
@@ -9,6 +11,7 @@ final class AppleClassicGlyph {
     typealias Point = SIMD2<Double>
     typealias Command = OutlinePathCommand
 
+    #if canImport(CoreText) && canImport(CoreGraphics)
     final class Ink: Sendable, Hashable {
         let source: TextOutlineGroup.InkVariant
         let size: SIMD2<Float>
@@ -23,6 +26,7 @@ final class AppleClassicGlyph {
         static func == (lhs: Ink, rhs: Ink) -> Bool { lhs === rhs }
         func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
     }
+    #endif
 
     struct Bitmap {
         let bytes: [UInt8]
@@ -31,6 +35,7 @@ final class AppleClassicGlyph {
         let bearing: SIMD2<Float>
     }
 
+    #if canImport(CoreText) && canImport(CoreGraphics)
     private struct Face {
         let design: CTFont
         let upem: Double
@@ -66,7 +71,24 @@ final class AppleClassicGlyph {
         }
         let scale = Double(ppem) / face.upem
         let design = OutlineBuilder.commands(font: face.design, glyph: glyph)
-        let moved = design.map { $0.appleMap { $0 * scale + Point(Double(phase), 0) } }
+        let matrix = CTFontGetMatrix(font)
+        return Self.mask(commands: design, scale: scale, phase: Double(phase),
+                         metrics: matrix.b == 0 && matrix.c == 0 ? face.metrics : nil,
+                         ppem: ppem, shiftY: shiftY, pipeline: pipeline, bucket: bucket, maximumSide: maximumSide,
+                         smoothingLevel: smoothingLevel, oledHalationCompensation: oledHalationCompensation,
+                         disableHardYSnapping: disableHardYSnapping, displayScale: displayScale)
+    }
+    #endif
+
+    /// Shared preparation and scan conversion of an unhinted, y-up path in device pixels.
+    static func mask(commands: [Command], scale: Double = 1, phase: Double,
+                     metrics: MacOSHintMetrics?, ppem: Float, shiftY: Float,
+                     pipeline: ApplePipeline, bucket: UInt8, maximumSide: Int,
+                     smoothingLevel: Int = AppleFontSmoothingPreference.defaultLevel,
+                     oledHalationCompensation: Bool = false,
+                     disableHardYSnapping: Bool = false, displayScale: Float = 1) -> Bitmap? {
+        guard ppem.isFinite, ppem > 0 else { return nil }
+        let moved = commands.map { $0.appleMap { $0 * scale + Point(phase, 0) } }
         let radius: Double
         if !pipeline.dilate {
             radius = 0
@@ -79,9 +101,8 @@ final class AppleClassicGlyph {
             radius = min(Double(Float(0.3)), base * strength)
         }
         let expanded = radius > 0 ? Self.dilate(moved, radius: radius) : moved
-        let matrix = CTFontGetMatrix(font)
-        let hint = pipeline.hint && !disableHardYSnapping && matrix.b == 0 && matrix.c == 0
-            ? face.metrics.flatMap { MacOSHinter.autohint($0, ppem: Double(ppem), d: radius) } : nil
+        let hint = pipeline.hint && !disableHardYSnapping
+            ? metrics.flatMap { MacOSHinter.autohint($0, ppem: Double(ppem), d: radius) } : nil
         let hinted = hint.map { hint in expanded.map { $0.appleMap { Point($0.x, hint.apply($0.y)) } } } ?? expanded
         let contours = Self.flatten(hinted)
         return AppleClassicCoverage.mask(contours, shiftY: shiftY, maximumSide: maximumSide)

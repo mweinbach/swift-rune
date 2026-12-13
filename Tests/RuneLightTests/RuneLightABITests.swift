@@ -94,12 +94,36 @@ struct RuneLightABITests {
         for (name, expected) in flags {
             try checkUintConst("commonPrelude", in: RuneLightShaders.commonPrelude, name: name, expected: expected)
         }
+        func resolveFlags(_ label: String, _ source: String) throws {
+            try checkUintConst(label, in: source, name: "F_ENCODE_SRGB", expected: PackedResolve.encodeSRGB)
+            try checkUintConst(label, in: source, name: "F_RESOLVE_LINEAR", expected: PackedResolve.linear)
+            try checkUintConst(label, in: source, name: "F_ALPHA_PREMUL", expected: PackedResolve.premultiplied)
+            let knee = try NSRegularExpression(pattern: #"\bfloat\s+SHOULDER_KNEE\s*=\s*([0-9.]+)f?\s*;"#)
+            let full = NSRange(source.startIndex..<source.endIndex, in: source)
+            let match = try #require(knee.firstMatch(in: source, range: full))
+            let bounds = try #require(Range(match.range(at: 1), in: source))
+            #expect(Float(source[bounds]) == 0.8)
+        }
+        try resolveFlags("resolve composite", RuneLightShaders.resolvingCompositeShader)
+        try checkUintConst("streamed field", in: RuneLightShaders.streamedFieldShader,
+                           name: "MAX_LOCAL", expected: UInt32(lightFieldTile * lightFieldTile))
         #if canImport(CRuneGL)
+        try resolveFlags("composite.frag", LightGLRenderer.shader("composite.frag"))
         let glCommon = try LightGLRenderer.shader("common.glsl")
         for (name, expected) in flags {
             try checkUintConst("common.glsl", in: glCommon, name: name, expected: expected)
         }
         #endif
+    }
+
+    @Test func cpuFieldPrefersTheFirstEqualDistanceAcrossBatches() {
+        var prims = [Prim]()
+        for i in 0..<600 {
+            prims.append(.rect(2 + Float(i % 6), 2 + Float(i / 6 % 6), 4, 4).floating(bottom: 1, top: 5))
+        }
+        prims[260] = .rect(40, 24, 20, 20).floating(bottom: 7, top: 19)
+        prims[540] = .rect(40, 24, 20, 20).floating(bottom: 30, top: 50)
+        #expect(RuneLightCPU.field(prims: prims, at: SIMD2(49, 33)) == SIMD3(-9, 7, 19))
     }
 
     #if canImport(Metal)
@@ -137,6 +161,15 @@ struct RuneLightABITests {
     @Test("All RuneLight MSL shaders compile cleanly via MTLDevice.makeLibrary(source:)")
     func allMSLShadersCompileFromSource() throws {
         guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
+        let extra = [
+            (RuneLightShaders.streamedFieldShader, ["field_kernel"]),
+            (RuneLightShaders.resolvingCompositeShader, ["composite_vertex", "composite_fragment"]),
+            (RuneLightShaders.normalizedPyramidShader, ["pyramid_vertex", "pyramid_fragment"])
+        ]
+        for (source, required) in extra {
+            let lib = try device.makeLibrary(source: source, options: nil)
+            for entry in required { #expect(lib.functionNames.contains(entry)) }
+        }
         for entry in RuneLightShaders.builtinShaderSources {
             let lib = try device.makeLibrary(source: entry.source, options: nil)
             #expect(

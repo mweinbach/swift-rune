@@ -28,6 +28,13 @@ import Testing
     rt.flushPendingCommitIfNeeded(at: 1)
     #expect(picks() == before)
     _ = rt.renderFrame(at: 1)
+    // New rows start their presence transition at zero opacity. The
+    // transparent query sees the replacement and excludes all old exits.
+    #expect(rt.elementAtWith(point.x, point.y, pick: Pick(transparent: true))?.path.contains("row-301") == true)
+    #expect(!rt.elementsAtWith(point.x, point.y, pick: Pick(transparent: true)).contains {
+        $0.path.hasSuffix("/@row-1")
+    })
+    _ = rt.renderFrame(at: 1 + 1.0 / 60)
     let after = picks()
     #expect(after[0]?.contains("row-301") == true)
     for _ in 0..<12 { #expect(picks() == after) }

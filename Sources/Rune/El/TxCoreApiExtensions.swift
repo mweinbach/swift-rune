@@ -23,28 +23,38 @@ extension Tx {
         pressPointValue
     }
 
-    /// Key path of the currently hovered element, if any (`Tx::hovered`).
+    /// The hovered inline link, nearest authored key, or #n for an
+    /// unkeyed hit without a keyed ancestor. Touch does not hover.
     public func hovered() -> String? {
-        hoveredKeyPath
+        hoverSnapshotValue?.key ?? hoveredKeyPath
     }
 
     /// Whether `key` matches any segment in the hovered element's key-path chain (`Tx::is_hovered`).
     public func isHovered(_ key: String) -> Bool {
+        if let hoverSnapshotValue { return hoverSnapshotValue.contains(key) }
         if hoveredPathChain.contains(key) { return true }
         guard let path = hoveredKeyPath else { return false }
         return path.split(separator: "/").contains { $0 == key || $0 == "@\(key)" }
     }
 
-    /// Whether keyboard focus currently sits inside `key` (`Tx::focus_within`).
+    /// The same full path returned by ElementInfo.path. Inline links
+    /// report the text host's path here and the link ID from focused().
+    public func focusedPath() -> String? { focusedPathValue }
+
+    /// Test an authored key or key path anywhere in the focused ancestry.
     public func focusWithin(_ key: String) -> Bool {
-        if focusPathChain.contains(key) { return true }
+        guard !key.isEmpty else { return false }
+        if focusedPathValue != nil || !focusPathChain.isEmpty {
+            return matchesWithin(focusPathChain, selector: key)
+        }
+        // Keep the raw path form for hand-constructed test transactions.
         guard let path = focusedElementKey else { return false }
         return path.split(separator: "/").contains { $0 == key || $0 == "@\(key)" }
     }
 
     /// Current display pixel scale (`Tx::scale`).
     public func scale() -> Float {
-        scaleValue
+        scaleValue.isFinite && scaleValue > 0 ? scaleValue : 1
     }
 
     /// Whether the host window is currently visible / un-occluded (`Tx::window_visible`).
@@ -163,7 +173,7 @@ extension Tx {
         pick: Pick,
         _ body: @escaping (_ picked: [Picked], _ tx: inout Tx) -> Void
     ) {
-        multiPickReads.append(TxMultiPickRead(within: nil, x: x, y: y, pick: pick) { _, picked, tx in
+        enqueueRead(TxMultiPickRead(within: nil, x: x, y: y, pick: pick) { _, picked, tx in
             body(picked, &tx)
             return true
         })
@@ -187,7 +197,7 @@ extension Tx {
         pick: Pick,
         _ body: @escaping (_ picked: [Picked], _ tx: inout Tx) -> Void
     ) {
-        multiPickReads.append(TxMultiPickRead(within: within, x: x, y: y, pick: pick) { _, picked, tx in
+        enqueueRead(TxMultiPickRead(within: within, x: x, y: y, pick: pick) { _, picked, tx in
             body(picked, &tx)
             return true
         })
@@ -200,7 +210,7 @@ extension Tx {
         pick: Pick,
         _ body: @escaping (_ state: inout S, _ picked: [Picked], _ tx: inout Tx) -> Void
     ) {
-        multiPickReads.append(TxMultiPickRead(within: within, x: x, y: y, pick: pick) { stateBox, picked, tx in
+        enqueueRead(TxMultiPickRead(within: within, x: x, y: y, pick: pick) { stateBox, picked, tx in
             guard var typed = stateBox as? S else { return false }
             body(&typed, picked, &tx)
             stateBox = typed
@@ -212,7 +222,7 @@ extension Tx {
     public mutating func readElements<S>(
         _ body: @escaping (_ state: inout S, _ elements: [ElementInfo], _ tx: inout Tx) -> Void
     ) {
-        elementsReads.append(TxElementsRead { stateBox, elements, tx in
+        enqueueRead(TxElementsRead.elements { stateBox, elements, tx in
             guard var typed = stateBox as? S else { return false }
             body(&typed, elements, &tx)
             stateBox = typed
@@ -225,7 +235,7 @@ extension Tx {
         _ key: String,
         _ body: @escaping (_ state: inout S, _ rect: [Float]?, _ tx: inout Tx) -> Void
     ) {
-        layoutReads.append(TxLayoutRead(key: key) { stateBox, rect, tx in
+        enqueueRead(TxLayoutRead(key: key) { stateBox, rect, tx in
             guard var typed = stateBox as? S else { return false }
             body(&typed, rect, &tx)
             stateBox = typed
@@ -238,7 +248,7 @@ extension Tx {
         _ key: String,
         _ body: @escaping (_ state: inout S, _ presented: (rect: [Float], opacity: Float)?, _ tx: inout Tx) -> Void
     ) {
-        presentedReads.append(TxPresentedRead(key: key) { stateBox, presented, tx in
+        enqueueRead(TxPresentedRead(key: key) { stateBox, presented, tx in
             guard var typed = stateBox as? S else { return false }
             body(&typed, presented, &tx)
             stateBox = typed
@@ -253,7 +263,7 @@ extension Tx {
         y: Float,
         _ body: @escaping (_ state: inout S, _ offset: Int?, _ tx: inout Tx) -> Void
     ) {
-        textOffsetReads.append(TxTextOffsetRead(key: key, x: x, y: y) { stateBox, offset, tx in
+        enqueueRead(TxTextOffsetRead(key: key, x: x, y: y) { stateBox, offset, tx in
             guard var typed = stateBox as? S else { return false }
             body(&typed, offset, &tx)
             stateBox = typed
@@ -267,7 +277,7 @@ extension Tx {
         byteOffset: Int,
         _ body: @escaping (_ state: inout S, _ line: TextLine?, _ tx: inout Tx) -> Void
     ) {
-        textLineReads.append(TxTextLineRead(key: key, byteOffset: max(0, byteOffset)) { stateBox, line, tx in
+        enqueueRead(TxTextLineRead(key: key, byteOffset: max(0, byteOffset)) { stateBox, line, tx in
             guard var typed = stateBox as? S else { return false }
             body(&typed, line, &tx)
             stateBox = typed
@@ -325,11 +335,30 @@ extension Tx {
         dropDescriptionOverride = .some(description)
     }
 
+    /// Resolves a deferred Ask drop once its destination has chosen an action. A nil action
+    /// cancels the drop. Finishes for an earlier or already completed drag are ignored.
+    public mutating func finishDrop(_ id: FileDragId, operation: DragOperation?) {
+        dropFinishes.append((id, operation))
+    }
+
     // MARK: - Frame Scheduling, Haptics & OS Actions
 
     /// Requests running the app's `poll` hook on the next frame (`Tx::request_poll`).
-    public mutating func requestPoll() {
+    public mutating func requestPoll(file: StaticString = #fileID, line: UInt = #line) {
+        LiveFrameLog.current?.waker(wait: 0, file: file, line: line)
         requestPollRequested = true
+    }
+
+    /// After closing a heavy tab or viewer, release its unmounted text,
+    /// memos, parked lists and spare layer targets after the next frame.
+    /// Multiple requests coalesce without stopping running animations.
+    public mutating func requestColdTrim() {
+        runtimeActions[Self.coldTrimKey] = true
+    }
+
+    private static let coldTrimKey = "runtime.requestColdTrim"
+    internal var coldTrimRequested: Bool {
+        !runtimeActions.isEmpty && runtimeActions[Self.coldTrimKey] as? Bool == true
     }
 
     /// Requests an immediate high-priority frame wakeup (`Tx::request_urgent_frame`).
@@ -337,16 +366,18 @@ extension Tx {
         requestUrgentFrameRequested = true
     }
 
-    /// Holds presentation for up to `maxSeconds` while waiting for an external frame (`Tx::hold_frame`).
+    /// Defers an idle desktop redraw for up to one second while waiting for an
+    /// external update. Multiple requests keep the shortest positive duration.
     public mutating func holdFrame(maxSeconds: Double) {
-        let clamped = max(0, maxSeconds.isFinite ? maxSeconds : 0)
-        holdFrameMaxSeconds = max(holdFrameMaxSeconds ?? 0, clamped)
+        #if !os(iOS) && !os(WASI)
+        holdFrameMaxSeconds = mergeHoldDuration(current: holdFrameMaxSeconds, asked: maxSeconds)
+        #endif
     }
 
     /// `Duration` overload for `holdFrame` (`Tx::hold_frame`).
     public mutating func holdFrame(_ duration: Duration) {
         let c = duration.components
-        holdFrame(maxSeconds: Double(c.seconds) + Double(c.attoseconds) * 1e-18)
+        holdFrame(maxSeconds: Double(c.seconds) + Double(c.attoseconds) / 1e18)
     }
 
     /// Enqueues a tactile haptic cue (`Tx::haptic`).
@@ -379,8 +410,7 @@ extension Tx {
     private static func validateLocalPath(_ path: String) -> Result<String, OpenPathError> {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return .failure(.empty) }
-        if path.utf8.contains(0) { return .failure(.invalid) }
-        return .success(path)
+        return OpenPathValidation.check(path)
     }
 
     /// Opens `url` in the system browser and delivers the async outcome to `onResult` (`Tx::open_url_then`).
@@ -389,8 +419,37 @@ extension Tx {
         sameTab: Bool = false,
         _ onResult: @escaping (_ state: inout S, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Void
     ) throws {
+        try enqueueURLThen(url, sameTab: sameTab, redactLogs: false, onResult)
+    }
+
+    public mutating func openUrlSameTabThen<S>(
+        _ url: String,
+        _ onResult: @escaping (_ state: inout S, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Void
+    ) throws {
+        try openUrlThen(url, sameTab: true, onResult)
+    }
+
+    public mutating func openUrlRedactedThen<S>(
+        _ url: String, sameTab: Bool = false,
+        _ onResult: @escaping (_ state: inout S, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Void
+    ) throws {
+        try enqueueURLThen(url, sameTab: sameTab, redactLogs: true, onResult)
+    }
+
+    public mutating func openUrlSameTabRedactedThen<S>(
+        _ url: String,
+        _ onResult: @escaping (_ state: inout S, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Void
+    ) throws {
+        try openUrlRedactedThen(url, sameTab: true, onResult)
+    }
+
+    private mutating func enqueueURLThen<S>(
+        _ url: String, sameTab: Bool, redactLogs: Bool,
+        _ onResult: @escaping (_ state: inout S, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Void
+    ) throws {
         let normalized = sameTab ? try UrlOpener.checkSameTab(url) : try UrlOpener.validate(url)
-        openUrlThenRequests.append(TxOpenUrlThenRequest(url: normalized, sameTab: sameTab) { stateBox, result, tx in
+        let link = OpenUrlRequest(url: normalized, sameTab: sameTab, redactLogs: redactLogs)
+        openUrlThenRequests.append(TxOpenUrlThenRequest(link: link) { stateBox, result, tx in
             guard var typed = stateBox as? S else { return false }
             onResult(&typed, result, &tx)
             stateBox = typed
@@ -413,7 +472,7 @@ extension Tx {
 
     /// Copies a `Pixels` raster image to the system clipboard (`Tx::copy_image`).
     public mutating func copyImage(_ image: Pixels) {
-        copyImageRequests.append(TxCopyImageRequest(image: image, invoke: nil))
+        enqueueImage(.pixels(image), reply: nil)
     }
 
     /// Copies a `Pixels` raster image to the clipboard and delivers the outcome to `onResult` (`Tx::copy_image_then`).
@@ -421,23 +480,22 @@ extension Tx {
         _ image: Pixels,
         _ onResult: @escaping (_ state: inout S, _ result: Result<Void, CopyImageError>, _ tx: inout Tx) -> Void
     ) {
-        copyImageRequests.append(TxCopyImageRequest(image: image) { stateBox, result, tx in
-            guard var typed = stateBox as? S else { return false }
-            onResult(&typed, result, &tx)
-            stateBox = typed
-            return true
-        })
+        enqueueImage(.pixels(image), then: onResult)
     }
 
     // MARK: - Fonts, Appearance & Window Requests (`el/tx/{appearance,window}.rs`)
 
-    /// Registers an in-memory TTF/OTF/WOFF font payload with the runtime (`Tx::add_font`).
-    /// Wave 1B (`rune-text-edit`) wires font family extraction into the font registry.
+    /// Return family names immediately. Only first registration schedules
+    /// layout invalidation, even when an identical face arrives twice.
     @discardableResult
     public mutating func addFont(_ bytes: Data) -> [String] {
-        addedFonts.append(bytes)
-        return []
+        let result = addFontChecked(bytes)
+        if result.added { addedFonts.append(bytes) }
+        return result.families
     }
+
+    @discardableResult
+    public mutating func addStaticFont(_ bytes: Data) -> [String] { addFont(bytes) }
 
     /// Overrides the preferred emoji font family (or resets to default with `nil`) (`Tx::set_emoji_family`).
     public mutating func setEmojiFamily(_ family: String?) {
@@ -461,12 +519,13 @@ extension Tx {
 
     /// Updates runtime minimum and maximum content size limits in points (`Tx::set_window_size_limits`).
     public mutating func setWindowSizeLimits(min: (Float, Float)? = nil, max: (Float, Float)? = nil) {
-        windowSizeLimitsRequest = (min: min, max: max)
+        let limits = WindowSizeLimits(min: min, max: max)
+        windowSizeLimitsRequest = (min: limits.min, max: limits.max)
     }
 
     /// Locks or clears (`nil`) the window's content aspect ratio (`Tx::set_window_aspect_ratio`).
     public mutating func setWindowAspectRatio(_ ratio: (Float, Float)?) {
-        windowAspectRatioRequest = .some(ratio)
+        windowAspectRatioRequest = .some(sanitizeAspectRatio(ratio))
     }
 
     /// Starts a native OS window drag-resize along `edge` (`Tx::drag_resize_window`).
@@ -476,6 +535,7 @@ extension Tx {
 
     /// Explicitly enters (`true`) or exits (`false`) native fullscreen (`Tx::set_full_screen`).
     public mutating func setFullScreen(_ fullScreen: Bool) {
+        toggleFullScreenRequested = false
         setFullScreenRequest = fullScreen
     }
 

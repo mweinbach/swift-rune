@@ -104,14 +104,14 @@ private func dropZone(
     var zone: El<DropFilesState> = col()
         .key(key)
         .size(190, 116)
-        .p(12)
-        .gap(4)
+        .p(Tok.Space.S3)
+        .gap(Tok.Space.S1)
         .rounded(Tok.Radius.lg)
         .center()
         .bg(fill)
         .border((over || rejected) ? 2 : 1, border)
-        .child(text(title).size(15).semibold().color(t.text))
-        .child(text(detail).size(12).medium().color(t.textSecondary))
+        .child(text(title).font(Tok.Typography.title).color(t.text))
+        .child(text(detail).font(Tok.Typography.label).color(t.textSecondary))
         .onDropHover { state, hovered, _ in
             if hovered {
                 state.over = key

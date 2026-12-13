@@ -18,7 +18,13 @@ int main() {
         std::fprintf(stderr, "DWM timing unavailable in this desktop session\n");
         return 2;
     }
-    const double period = double(info.qpcRefreshPeriod) / frequency.QuadPart;
+    LARGE_INTEGER current;
+    if (!QueryPerformanceCounter(&current)) return 2;
+    const auto expected = rune_media_grid_from_raw(2000000000ull, current.QuadPart, frequency.QuadPart,
+                                                    info.qpcVBlank, info.qpcRefreshPeriod,
+                                                    info.rateRefresh.uiNumerator, info.rateRefresh.uiDenominator);
+    if (!expected.period_ns) return 2;
+    const double period = double(expected.period_ns) / 1e9;
     if (std::fabs(rune_media_refresh_period() - period) > 0.0001) return 3;
 
     // Compare both public calculations to the real cached DWM anchor using a
@@ -27,16 +33,19 @@ int main() {
     int onGrid = 0, wakeOnGrid = 0;
     for (int i = 0; i < 100; ++i) {
         LARGE_INTEGER before, after;
-        LONGLONG sampledAt;
+        uint64_t sampledAt;
         const auto anchor = sample(sampledAt);
+        using namespace std::chrono;
+        const auto startNs = static_cast<uint64_t>(duration_cast<nanoseconds>(
+            steady_clock::now().time_since_epoch()).count());
         QueryPerformanceCounter(&before);
         const double lead = rune_media_present_lead();
         const double wake = rune_media_refresh_wake(0.040);
         QueryPerformanceCounter(&after);
         if (lead <= 0.00199 || lead > 0.00201 + period) return 4;
-        if (!anchor.period || anchor.lastRead > before.QuadPart ||
-            before.QuadPart - anchor.lastRead > 2 * frequency.QuadPart) return 6;
-        const double start = double(before.QuadPart - anchor.blank) / frequency.QuadPart;
+        if (!anchor.period_ns || anchor.read_ns > startNs || startNs - anchor.read_ns > 1000000000ull) return 6;
+        const double start = startNs >= anchor.vblank_ns ? double(startNs - anchor.vblank_ns) / 1e9
+                                                        : -double(anchor.vblank_ns - startNs) / 1e9;
         const double cost = double(after.QuadPart - before.QuadPart) / frequency.QuadPart;
         if (std::fabs(std::remainder(start + lead, period)) < cost + 0.0005) ++onGrid;
         const double presentation = wake + 0.002 + period * 0.5;

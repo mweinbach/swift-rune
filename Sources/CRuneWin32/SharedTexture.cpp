@@ -15,15 +15,21 @@
 #include <cstring>
 #include "include/CRuneWin32.h"
 #include "D3DTextureBlit.h"
+#include "SharedTextureInternal.hpp"
 #include "AdapterPicker.hpp"
+#include "DXGIFactory.hpp"
+#include "SystemLibrary.hpp"
+#include "D3D12Removal.hpp"
 
 using Microsoft::WRL::ComPtr;
 
 struct RuneWinSharedFrame {
+    uint64_t owner = 0;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> image;
     D3D11_TEXTURE2D_DESC desc{};
+    ComPtr<ID3D11Query> done;
 };
 
 namespace {
@@ -35,9 +41,19 @@ ComPtr<IDXGIAdapter1> adapter;
 ComPtr<ID3D11Device1> device;
 ComPtr<ID3D11DeviceContext> context;
 ComPtr<ID3D12Device> handleOpener;
+RuneD3D12Removal openerRemoval;
+struct IdleCopy {
+    uint64_t owner = 0;
+    D3D11_TEXTURE2D_DESC desc{};
+    ComPtr<ID3D11Texture2D> texture;
+};
+constexpr size_t copySlots = 8;
+constexpr size_t copyBudget = 256u << 20;
+IdleCopy idleCopies[copySlots];
+size_t nextCopy = 0, idleBytes = 0;
 
 template<typename T> T entry(const wchar_t *library, const char *name) {
-    HMODULE module = LoadLibraryExW(library, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE module = RuneSystemLibrary::load(library);
     return module ? reinterpret_cast<T>(GetProcAddress(module, name)) : nullptr;
 }
 
@@ -63,19 +79,38 @@ bool hasGLExtension(const char *name) {
 }
 
 void forgetDevice() {
+    for (auto &slot : idleCopies) slot.texture.Reset();
+    nextCopy = 0;
+    idleBytes = 0;
     context.Reset();
     device.Reset();
+    openerRemoval.watch(nullptr);
     handleOpener.Reset();
     adapter.Reset();
 }
 
+// The D3D12 runtime has one device per adapter in this process. Release
+// the last handle opener (and its fence) before another window or decoder
+// asks for the adapter, even if the window stayed on the same monitor.
+// Called with deviceLock held, outside the hot producer-fence polling path.
+void releaseRemovedDevice() {
+    if (device && FAILED(device->GetDeviceRemovedReason())) {
+        forgetDevice();
+    } else if (handleOpener && (openerRemoval.removed() || FAILED(handleOpener->GetDeviceRemovedReason()))) {
+        openerRemoval.watch(nullptr);
+        handleOpener.Reset();
+    }
+}
+
 HRESULT selectAdapter() {
-    if (adapter && (!device || SUCCEEDED(device->GetDeviceRemovedReason()))) return S_OK;
+    if (adapter && device && SUCCEEDED(device->GetDeviceRemovedReason())) return S_OK;
+    if (adapter && !device) {
+        ComPtr<IDXGIFactory1> selected;
+        if (SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&selected))) && selected && selected->IsCurrent()) return S_OK;
+    }
     forgetDevice();
-    static const auto create = entry<decltype(&CreateDXGIFactory1)>(L"dxgi.dll", "CreateDXGIFactory1");
-    if (!create) return E_NOINTERFACE;
     ComPtr<IDXGIFactory1> factory;
-    HRESULT hr = create(IID_PPV_ARGS(&factory));
+    HRESULT hr = RuneDXGIFactory::current(factory);
     if (FAILED(hr)) return hr;
     bool presented = windowMonitor != nullptr;
     const char *reason = nullptr;
@@ -99,44 +134,131 @@ HRESULT getDevice() {
     return hr;
 }
 
-HRESULT openFence(const wchar_t *name, ID3D11Fence **result) {
-    if (!handleOpener) {
-        static const auto create = entry<decltype(&D3D12CreateDevice)>(L"d3d12.dll", "D3D12CreateDevice");
-        if (!create) return E_NOINTERFACE;
-        HRESULT hr = create(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&handleOpener));
-        if (FAILED(hr)) return hr;
-    }
+HRESULT openFence(const uint16_t *name, RuneWinSharedHandle *shared, ID3D11Fence **result) {
     ComPtr<ID3D11Device5> dev5;
     HRESULT hr = device.As(&dev5);
     if (FAILED(hr)) return hr;
+    if (shared) {
+        shared->setDevice(device.Get());
+        if (!shared->fence) {
+            hr = shared->name ? openFence(shared->name, nullptr, &shared->fence)
+                              : dev5->OpenSharedFence(shared->value, IID_PPV_ARGS(&shared->fence));
+            if (FAILED(hr)) return hr;
+        }
+        return shared->fence.CopyTo(result);
+    }
+    if (!name || !*name) return E_INVALIDARG;
+    if (openerRemoval.removed()) {
+        openerRemoval.watch(nullptr);
+        handleOpener.Reset();
+    }
+    if (!handleOpener) {
+        static const auto create = entry<decltype(&D3D12CreateDevice)>(L"d3d12.dll", "D3D12CreateDevice");
+        if (!create) return E_NOINTERFACE;
+        hr = create(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&handleOpener));
+        if (FAILED(hr)) return hr;
+        openerRemoval.watch(handleOpener.Get());
+    }
     HANDLE handle = nullptr;
-    hr = handleOpener->OpenSharedHandleByName(name, GENERIC_ALL, &handle);
+    hr = handleOpener->OpenSharedHandleByName(reinterpret_cast<const wchar_t *>(name), GENERIC_ALL, &handle);
     if (FAILED(hr)) return hr;
     hr = dev5->OpenSharedFence(handle, IID_PPV_ARGS(result));
     CloseHandle(handle);
     return hr;
 }
 
-HRESULT copySource(const wchar_t *name, uint32_t width, uint32_t height, RuneWinSharedFrame &frame,
+HRESULT openTexture(const RuneWinTextureRequest &req, ID3D11Texture2D **result) {
+    if (auto shared = req.handle) {
+        shared->setDevice(device.Get());
+        if (!shared->texture) {
+            HRESULT hr = shared->name
+                ? device->OpenSharedResourceByName(reinterpret_cast<const wchar_t *>(shared->name),
+                                                   DXGI_SHARED_RESOURCE_READ, IID_PPV_ARGS(&shared->texture))
+                : device->OpenSharedResource1(shared->value, IID_PPV_ARGS(&shared->texture));
+            if (FAILED(hr)) return hr;
+        }
+        return shared->texture.CopyTo(result);
+    }
+    if (!req.name || !*req.name) return E_INVALIDARG;
+    return device->OpenSharedResourceByName(reinterpret_cast<const wchar_t *>(req.name),
+                                             DXGI_SHARED_RESOURCE_READ, IID_PPV_ARGS(result));
+}
+
+size_t rowBytes(const D3D11_TEXTURE2D_DESC &desc) {
+    unsigned bytes = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u :
+                     desc.Format == DXGI_FORMAT_NV12 ? 1u :
+                     desc.Format == DXGI_FORMAT_P010 ? 2u : 4u;
+    return (size_t)desc.Width * bytes;
+}
+
+size_t logicalBytes(const D3D11_TEXTURE2D_DESC &desc) {
+    const size_t bytes = rowBytes(desc) * desc.Height;
+    return rune_win_shared_planar(desc.Format) ? bytes + bytes / 2 : bytes;
+}
+
+HRESULT allocateCopy(const D3D11_TEXTURE2D_DESC &desc, ID3D11Texture2D **result) {
+    for (auto &slot : idleCopies) {
+        if (slot.texture && slot.desc.Width == desc.Width && slot.desc.Height == desc.Height &&
+            slot.desc.Format == desc.Format && slot.desc.Usage == desc.Usage && slot.desc.BindFlags == desc.BindFlags) {
+            idleBytes -= logicalBytes(slot.desc);
+            *result = slot.texture.Detach();
+            return S_OK;
+        }
+    }
+    return device->CreateTexture2D(&desc, nullptr, result);
+}
+
+void recycleCopy(RuneWinSharedFrame &frame) {
+    if (!frame.image || !device || frame.context.Get() != context.Get()) return;
+    size_t bytes = logicalBytes(frame.desc);
+    if (bytes > copyBudget) return;
+    for (auto &slot : idleCopies) {
+        if (idleBytes <= copyBudget - bytes) break;
+        if (slot.texture) {
+            idleBytes -= logicalBytes(slot.desc);
+            slot.texture.Reset();
+        }
+    }
+    auto &slot = idleCopies[nextCopy++ % copySlots];
+    if (slot.texture) idleBytes -= logicalBytes(slot.desc);
+    slot.owner = frame.owner;
+    slot.texture = frame.image;
+    slot.desc = frame.desc;
+    idleBytes += bytes;
+}
+
+HRESULT copySource(const RuneWinTextureRequest &req, RuneWinSharedFrame &frame,
                    bool gpuCopy, const char *&operation) {
     ComPtr<ID3D11Texture2D> source;
-    operation = "open named shared D3D texture";
-    HRESULT hr = device->OpenSharedResourceByName(name, DXGI_SHARED_RESOURCE_READ, IID_PPV_ARGS(&source));
+    operation = "open shared D3D texture";
+    HRESULT hr = openTexture(req, &source);
     if (FAILED(hr)) return hr;
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
-    if (desc.Width != width || desc.Height != height || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
-        desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) {
-        operation = "expected a single-mip single-sample BGRA8 texture of the published dimensions";
+    if (desc.Width != req.width || desc.Height != req.height || desc.Format != (DXGI_FORMAT)req.dxgi_format ||
+        req.array_slice >= desc.ArraySize || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) {
+        operation = "shared texture size, format, array slice, mip count or sample count does not match";
         return E_INVALIDARG;
     }
-    bool keyed = (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0;
+    const bool keyed = (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0;
     desc.MiscFlags = 0;
+    desc.ArraySize = 1;
     desc.Usage = gpuCopy ? D3D11_USAGE_DEFAULT : D3D11_USAGE_STAGING;
-    desc.BindFlags = gpuCopy ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE) : 0;
+    desc.BindFlags = gpuCopy ? D3D11_BIND_SHADER_RESOURCE : 0;
+    if (gpuCopy && !rune_win_shared_planar(desc.Format)) desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
     desc.CPUAccessFlags = gpuCopy ? 0 : D3D11_CPU_ACCESS_READ;
     operation = "allocate owned D3D frame";
-    hr = device->CreateTexture2D(&desc, nullptr, &frame.image);
+    hr = allocateCopy(desc, &frame.image);
+    if (FAILED(hr) && gpuCopy) {
+        // Video drivers need not expose shader-resource views of YUV.
+        // The uploader can copy an unbound resource into a staging view.
+        desc.BindFlags = 0;
+        hr = allocateCopy(desc, &frame.image);
+    }
+    if (FAILED(hr)) return hr;
+    D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
+    operation = "allocate D3D copy completion query";
+    hr = device->CreateQuery(&query, &frame.done);
     if (FAILED(hr)) return hr;
     ComPtr<IDXGIKeyedMutex> mutex;
     if (keyed) {
@@ -146,18 +268,45 @@ HRESULT copySource(const wchar_t *name, uint32_t width, uint32_t height, RuneWin
         hr = mutex->AcquireSync(0, 0);
         if (hr != S_OK) return FAILED(hr) ? hr : HRESULT_FROM_WIN32(hr);
     }
-    context->CopyResource(frame.image.Get(), source.Get());
+    context->CopySubresourceRegion(frame.image.Get(), 0, 0, 0, 0, source.Get(), req.array_slice, nullptr);
+    context->End(frame.done.Get());
+    frame.desc = desc;
+    frame.context = context;
+    frame.device = device;
     if (mutex) {
         operation = "release shared texture at key zero";
         hr = mutex->ReleaseSync(0);
         if (FAILED(hr)) return hr;
     }
-    frame.desc = desc;
-    frame.context = context;
-    frame.device = device;
     return S_OK;
 }
+
+struct CopyCompletion {
+    ComPtr<ID3D11DeviceContext> queue;
+    ComPtr<ID3D11Query> done;
+    void *owner;
+    RuneWinSharedRelease release;
+};
+
+bool ready(ID3D11DeviceContext *queue, ID3D11Query *done) {
+    if (!queue || !done) return true;
+    std::lock_guard<std::mutex> guard(deviceLock);
+    return queue->GetData(done, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_FALSE;
+}
+
+DWORD WINAPI finishCopy(void *pointer) {
+    auto *item = static_cast<CopyCompletion *>(pointer);
+    while (!ready(item->queue.Get(), item->done.Get())) Sleep(1);
+    item->release(item->owner);
+    delete item;
+    return 0;
+}
 } // namespace
+
+void rune_win_shared_release_removed_device(void) {
+    std::lock_guard<std::mutex> guard(deviceLock);
+    releaseRemovedDevice();
+}
 
 void rune_win_shared_note_window(void) {
     HDC dc = rune_lazy_wglGetCurrentDC();
@@ -172,6 +321,7 @@ void rune_win_shared_note_window(void) {
         hasLuid = luid.LowPart != 0 || luid.HighPart != 0;
     }
     std::lock_guard<std::mutex> guard(deviceLock);
+    releaseRemovedDevice();
     if (windowMonitor != monitor || hasLuid != hasWindowLuid ||
         luid.LowPart != windowLuid.LowPart || luid.HighPart != windowLuid.HighPart) forgetDevice();
     windowMonitor = monitor;
@@ -181,6 +331,7 @@ void rune_win_shared_note_window(void) {
 
 int rune_win_shared_adapter(int32_t *high, uint32_t *low) {
     std::lock_guard<std::mutex> guard(deviceLock);
+    releaseRemovedDevice();
     if ((!windowMonitor && !hasWindowLuid) || !high || !low || FAILED(selectAdapter())) return 0;
     DXGI_ADAPTER_DESC1 desc{};
     if (FAILED(adapter->GetDesc1(&desc))) return 0;
@@ -189,37 +340,146 @@ int rune_win_shared_adapter(int32_t *high, uint32_t *low) {
     return 1;
 }
 
-RuneWinSharedFrame *rune_win_shared_capture(const uint16_t *name, uint32_t width, uint32_t height,
-                                            const uint16_t *fenceName, uint64_t value, int gpuCopy,
-                                            char *error, size_t capacity) {
-    if (!name || !*name || !width || !height || width > 16384 || height > 16384) {
+uint64_t rune_win_shared_idle_bytes(uint32_t *planes) {
+    std::lock_guard<std::mutex> guard(deviceLock);
+    uint32_t count = 0;
+    for (const auto &slot : idleCopies) {
+        if (slot.texture) count += rune_win_shared_planar(slot.desc.Format) ? 2 : 1;
+    }
+    if (planes) *planes = count;
+    return idleBytes;
+}
+
+void rune_win_shared_trim_owner(uint64_t owner, int keep_one) {
+    if (!owner) return;
+    std::lock_guard<std::mutex> guard(deviceLock);
+    // Live snapshots are detached from the idle ring until their final read.
+    // Walk newest first to leave the last compatible allocation warm.
+    for (size_t i = 0; i < copySlots; ++i) {
+        auto &slot = idleCopies[(nextCopy + copySlots - 1 - i) % copySlots];
+        if (!slot.texture || slot.owner != owner) continue;
+        if (keep_one) { keep_one = 0; continue; }
+        idleBytes -= logicalBytes(slot.desc);
+        slot.texture.Reset();
+    }
+}
+
+void rune_win_shared_trim(void) {
+    std::lock_guard<std::mutex> guard(deviceLock);
+    for (auto &slot : idleCopies) slot.texture.Reset();
+    nextCopy = 0;
+    idleBytes = 0;
+}
+
+int rune_win_handle_poll_fence(const uint16_t *name, RuneWinSharedHandle *handle, uint64_t value,
+                               char *error, size_t capacity) {
+    std::lock_guard<std::mutex> guard(deviceLock);
+    HRESULT hr = getDevice();
+    ComPtr<ID3D11Fence> fence;
+    if (SUCCEEDED(hr)) hr = openFence(name, handle, &fence);
+    if (FAILED(hr)) { fail(error, capacity, "open D3D producer fence", hr); return -1; }
+    const auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        fail(error, capacity, "producer fence device removed", DXGI_ERROR_DEVICE_REMOVED);
+        return -1;
+    }
+    return completed >= value ? 1 : 0;
+}
+
+RuneWinSharedFrame *rune_win_shared_capture_ex(const RuneWinTextureRequest *req, int gpuCopy,
+                                               char *error, size_t capacity) {
+    return rune_win_shared_capture_owned(req, 0, gpuCopy, error, capacity);
+}
+
+RuneWinSharedFrame *rune_win_shared_capture_owned(const RuneWinTextureRequest *req, uint64_t owner,
+                                                  int gpuCopy, char *error, size_t capacity) {
+    if (!req || !rune_win_shared_size(req->width, req->height, (DXGI_FORMAT)req->dxgi_format) ||
+        (!req->handle && (!req->name || !*req->name))) {
         fail(error, capacity, "invalid shared texture description", E_INVALIDARG);
         return nullptr;
     }
-    std::lock_guard<std::mutex> guard(deviceLock);
+    std::unique_lock<std::mutex> guard(deviceLock);
     HRESULT hr = getDevice();
     if (FAILED(hr)) { fail(error, capacity, "open Direct3D adapter", hr); return nullptr; }
-    ComPtr<ID3D11Fence> fence;
+    ComPtr<ID3D11Fence> acquire, release;
     ComPtr<ID3D11DeviceContext4> queue;
-    if (fenceName) {
+    if (req->acquire_name || req->acquire_handle || req->release_name) {
         hr = context.As(&queue);
-        if (SUCCEEDED(hr)) hr = openFence(reinterpret_cast<const wchar_t *>(fenceName), &fence);
+        if (FAILED(hr)) { fail(error, capacity, "D3D shared fences require ID3D11DeviceContext4", hr); return nullptr; }
+    }
+    if (req->acquire_name || req->acquire_handle) {
+        hr = openFence(req->acquire_name, req->acquire_handle, &acquire);
+        if (FAILED(hr)) { fail(error, capacity, "open shared acquire fence", hr); return nullptr; }
+        const auto completed = acquire->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            fail(error, capacity, "acquire fence device removed", DXGI_ERROR_DEVICE_REMOVED);
+            return nullptr;
+        }
+        if (completed < req->acquire_value) {
+            hr = gpuCopy ? queue->Wait(acquire.Get(), req->acquire_value) : DXGI_ERROR_WAS_STILL_DRAWING;
+            if (FAILED(hr)) { fail(error, capacity, "wait for shared acquire fence", hr); return nullptr; }
+        }
+    }
+    if (req->release_name) {
+        hr = openFence(req->release_name, nullptr, &release);
         if (FAILED(hr)) { fail(error, capacity, "open shared release fence", hr); return nullptr; }
     }
     const char *operation = "allocate owned D3D frame";
     auto frame = new(std::nothrow) RuneWinSharedFrame();
-    hr = frame ? copySource(reinterpret_cast<const wchar_t *>(name), width, height, *frame, gpuCopy != 0, operation) : E_OUTOFMEMORY;
-    if (fence) {
+    if (frame) frame->owner = owner;
+    hr = frame ? copySource(*req, *frame, gpuCopy != 0, operation) : E_OUTOFMEMORY;
+    if (release) {
         // An attempted import releases its producer slot even on a descriptor mismatch.
-        HRESULT signal = queue->Signal(fence.Get(), value);
+        HRESULT signal = queue->Signal(release.Get(), req->release_value);
         if (FAILED(signal)) { hr = signal; operation = "signal shared release fence"; }
     }
     context->Flush();
-    if (FAILED(hr)) { delete frame; fail(error, capacity, operation, hr); return nullptr; }
+    if (FAILED(hr)) {
+        guard.unlock();
+        if (frame) {
+            while (!ready(frame->context.Get(), frame->done.Get())) Sleep(1);
+            delete frame;
+        }
+        fail(error, capacity, operation, hr);
+        return nullptr;
+    }
     return frame;
 }
 
-void rune_win_shared_destroy(RuneWinSharedFrame *frame) { delete frame; }
+RuneWinSharedFrame *rune_win_shared_capture(const uint16_t *name, uint32_t width, uint32_t height,
+                                            const uint16_t *fenceName, uint64_t value, int gpuCopy,
+                                            char *error, size_t capacity) {
+    RuneWinTextureRequest req{};
+    req.name = name;
+    req.width = width;
+    req.height = height;
+    req.dxgi_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    req.release_name = fenceName;
+    req.release_value = value;
+    return rune_win_shared_capture_ex(&req, gpuCopy, error, capacity);
+}
+
+void rune_win_shared_when_ready(RuneWinSharedFrame *frame, void *owner, RuneWinSharedRelease release) {
+    if (!release) return;
+    if (!frame || ready(frame->context.Get(), frame->done.Get())) { release(owner); return; }
+    auto item = new(std::nothrow) CopyCompletion{frame->context, frame->done, owner, release};
+    if (item) {
+        if (QueueUserWorkItem(finishCopy, item, WT_EXECUTEDEFAULT)) return;
+        delete item;
+    }
+    while (!ready(frame->context.Get(), frame->done.Get())) Sleep(1);
+    release(owner);
+}
+
+void *rune_win_shared_texture(RuneWinSharedFrame *frame) { return frame ? frame->image.Get() : nullptr; }
+
+void rune_win_shared_destroy(RuneWinSharedFrame *frame) {
+    if (frame) {
+        std::lock_guard<std::mutex> guard(deviceLock);
+        recycleCopy(*frame);
+    }
+    delete frame;
+}
 
 namespace {
 // A staging-only driver copies the producer directly into this publication's readable texture.
@@ -239,7 +499,7 @@ template<typename F> int mappedRows(RuneWinSharedFrame &frame, F consume, char *
     D3D11_MAPPED_SUBRESOURCE mapped{};
     HRESULT hr = frame.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr)) return fail(error, capacity, "map D3D readback texture", hr);
-    int result = mapped.RowPitch >= desc.Width * 4 && mapped.RowPitch % 4 == 0
+    int result = mapped.pData && mapped.RowPitch >= rowBytes(desc) && mapped.RowPitch % (rowBytes(desc) / desc.Width) == 0
         ? consume(static_cast<const uint8_t *>(mapped.pData), mapped.RowPitch)
         : fail(error, capacity, "invalid D3D readback stride", E_UNEXPECTED);
     frame.context->Unmap(staging.Get(), 0);
@@ -247,20 +507,35 @@ template<typename F> int mappedRows(RuneWinSharedFrame &frame, F consume, char *
 }
 } // namespace
 
-int rune_win_shared_read(RuneWinSharedFrame *frame, uint8_t *destination, size_t count, char *error, size_t capacity) {
-    if (!frame || !destination || count != (size_t)frame->desc.Width * frame->desc.Height * 4)
-        return fail(error, capacity, "invalid shared texture destination", E_INVALIDARG);
+int rune_win_shared_read_planes(RuneWinSharedFrame *frame, uint8_t *first, size_t firstSize,
+                                uint8_t *second, size_t secondSize, char *error, size_t capacity) {
+    if (!frame || !first) return fail(error, capacity, "invalid shared texture destination", E_INVALIDARG);
+    const size_t row = rowBytes(frame->desc);
+    const size_t height = frame->desc.Height;
+    const bool planar = rune_win_shared_planar(frame->desc.Format);
+    if (firstSize != row * height || secondSize != (planar ? firstSize / 2 : 0) || (planar && !second))
+        return fail(error, capacity, "invalid shared plane byte counts", E_INVALIDARG);
     return mappedRows(*frame, [&](const uint8_t *pixels, size_t stride) {
-        const size_t row = (size_t)frame->desc.Width * 4;
-        for (UINT y = 0; y < frame->desc.Height; ++y)
-            std::memcpy(destination + y * row, pixels + y * stride, row);
+        for (size_t y = 0; y < height; ++y)
+            std::memcpy(first + y * row, pixels + y * stride, row);
+        if (planar) {
+            pixels += height * stride;
+            for (size_t y = 0; y < height / 2; ++y)
+                std::memcpy(second + y * row, pixels + y * stride, row);
+        }
         return 1;
     }, error, capacity);
 }
 
+int rune_win_shared_read(RuneWinSharedFrame *frame, uint8_t *destination, size_t count, char *error, size_t capacity) {
+    if (!frame || frame->desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+        return fail(error, capacity, "expected a packed BGRA8 shared texture", E_INVALIDARG);
+    return rune_win_shared_read_planes(frame, destination, count, nullptr, 0, error, capacity);
+}
+
 int rune_win_shared_upload_gl(void *opaque, uint32_t texture) {
     auto frame = static_cast<RuneWinSharedFrame *>(opaque);
-    if (!frame || !texture) return 0;
+    if (!frame || !texture || frame->desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return 0;
     return mappedRows(*frame, [&](const uint8_t *pixels, size_t stride) {
         // Rune has unbound the unpack buffer and reset skip/alignment for this upload.
         constexpr GLenum bgra = 0x80E1, rowLength = 0x0CF2;

@@ -239,12 +239,15 @@ public final class LuauTable: @unchecked Sendable {
         self.hash = Dictionary(minimumCapacity: hashCapacity)
         self.keyObjects = [:]
         self.hashOrder = []
+        if hashCapacity > 0 { hashOrder.reserveCapacity(hashCapacity) }
     }
 
+    // Numeric keys outside the host index range belong in the hash part.
+    // They must round-trip even on WASI where Int is only 32 bits wide.
     public func rawGet(_ key: LuauValue) -> LuauValue {
-        if case .number(let d) = key, d.isFinite, d >= 1.0, d.rounded(.towardZero) == d {
-            let idx = Int(d) - 1
-            if idx >= 0 && idx < array.count {
+        if case .number(let d) = key, d >= 1, let index = Int(exactly: d) {
+            let idx = index - 1
+            if idx < array.count {
                 return array[idx]
             }
         }
@@ -257,9 +260,8 @@ public final class LuauTable: @unchecked Sendable {
     }
 
     public func rawGet(_ index: Int) -> LuauValue {
-        let idx = index - 1
-        if idx >= 0 && idx < array.count {
-            return array[idx]
+        if index > 0 && index <= array.count {
+            return array[index - 1]
         }
         return hash[.number(Double(index).bitPattern)] ?? .nil
     }
@@ -275,8 +277,8 @@ public final class LuauTable: @unchecked Sendable {
             throw LuauRuntimeError(value: .string("table index is nil"))
         }
 
-        if case .number(let d) = key, d.isFinite, d >= 1.0, d.rounded(.towardZero) == d {
-            let idx = Int(d) - 1
+        if case .number(let d) = key, d >= 1, let index = Int(exactly: d) {
+            let idx = index - 1
             if idx < array.count {
                 array[idx] = value
                 if idx == array.count - 1 && value.isNil {
@@ -324,11 +326,8 @@ public final class LuauTable: @unchecked Sendable {
             if hash.removeValue(forKey: hk) != nil {
                 hashOrder.removeAll { $0 == hk }
             }
-        } else {
-            if hash[hk] == nil {
-                hashOrder.append(hk)
-            }
-            hash[hk] = value
+        } else if hash.updateValue(value, forKey: hk) == nil {
+            hashOrder.append(hk)
         }
     }
 
@@ -359,9 +358,9 @@ public final class LuauTable: @unchecked Sendable {
             return nil
         }
 
-        if case .number(let d) = key, d.isFinite, d >= 1.0, d.rounded(.towardZero) == d {
-            let idx = Int(d) - 1
-            if idx >= 0 && idx < array.count {
+        if case .number(let d) = key, d >= 1, let index = Int(exactly: d) {
+            let idx = index - 1
+            if idx < array.count {
                 var nextIdx = idx + 1
                 while nextIdx < array.count {
                     if !array[nextIdx].isNil {

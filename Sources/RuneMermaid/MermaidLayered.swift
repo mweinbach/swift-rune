@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -12,6 +13,7 @@ enum LayeredLayout {
         var nodeCluster: [Int?]
         var clusters: [Cluster]
         var ids: [String] = []
+        var across = false
     }
 
     struct Edge {
@@ -234,8 +236,9 @@ enum LayeredLayout {
         // 4. Order within layers: DFS start + barycenter sweeps.
         var layers: [[Int]] = Array(repeating: [], count: ranks)
         var seen = Array(repeating: false, count: nodes.count)
-        for root in 0..<n {
-            var stack = [root]
+        var stack: [Int] = []
+        for root in 0..<n where !seen[root] {
+            stack.append(root)
             while let v = stack.popLast() {
                 if seen[v] { continue }
                 seen[v] = true
@@ -254,13 +257,16 @@ enum LayeredLayout {
         let parents = g.clusters.map(\.parent)
         alignClusters(&layers, chains: nodeChains, parents: parents)
         var best = layers
-        var bestX = crossings(layers, nodes: nodes)
+        var pos = [Int](repeating: 0, count: nodes.count)
+        var edgePairs: [(Int, Int)] = []
+        var bit: [Int] = []
+        var bestX = crossings(layers, nodes: nodes, pos: &pos, edges: &edgePairs, bit: &bit)
         for it in 0..<16 {
             if bestX == 0 { break }
             let down = it % 2 == 0
-            let order: [Int] = down ? Array(1..<ranks) : Array((0..<max(0, ranks - 1)).reversed())
-            var pos = positions(layers, count: nodes.count)
-            for r in order {
+            fillPositions(layers, into: &pos)
+            for step in 0..<max(0, ranks - 1) {
+                let r = down ? step + 1 : ranks - 2 - step
                 let layer = layers[r]
                 let keys: [Float] = layer.enumerated().map { (i, v) in
                     let nb = down ? nodes[v].preds : nodes[v].succs
@@ -273,7 +279,7 @@ enum LayeredLayout {
                 }
             }
             alignClusters(&layers, chains: nodeChains, parents: parents)
-            let x = crossings(layers, nodes: nodes)
+            let x = crossings(layers, nodes: nodes, pos: &pos, edges: &edgePairs, bit: &bit)
             if x < bestX {
                 bestX = x
                 best = layers
@@ -381,7 +387,7 @@ enum LayeredLayout {
             nodes[v].kind.isReal || nodes[v].kind.isDummyWithLabel
         }
         func slide(_ v: Int) -> Float {
-            nodes[v].kind.isReal ? nodes[v].size.x * 0.25 : 0.0
+            !g.across && nodes[v].kind.isReal ? nodes[v].size.x * 0.25 : 0.0
         }
         let baseY = y
         var grown: Float = 0.0
@@ -461,12 +467,23 @@ enum LayeredLayout {
                 }
             }
             let pos = positions(layers, count: nodes.count)
-            let firstOnRank: [[Int: Int]] = members.map { m in
-                var at: [Int: Int] = [:]
-                for v in m where at[nodes[v].rank] == nil {
-                    at[nodes[v].rank] = v
+            // Store only each cluster's occupied rank span. Reuse the
+            // packed lookup for sibling and parent alignment.
+            var firstOnRank: [Int] = []
+            let spans: [(low: Int, start: Int, count: Int)] = members.map { members in
+                let start = firstOnRank.count
+                guard let first = members.first else { return (0, start, 0) }
+                var low = nodes[first].rank, high = low
+                for v in members {
+                    low = min(low, nodes[v].rank)
+                    high = max(high, nodes[v].rank)
                 }
-                return at
+                firstOnRank.append(contentsOf: repeatElement(-1, count: high - low + 1))
+                for v in members {
+                    let i = start + nodes[v].rank - low
+                    if firstOnRank[i] == -1 { firstOnRank[i] = v }
+                }
+                return (low, start, high - low + 1)
             }
             enum Item {
                 case cluster(Int)
@@ -480,8 +497,12 @@ enum LayeredLayout {
             }
             func onRank(_ it: Item, _ r: Int) -> Int? {
                 switch it {
-                case let .cluster(c): firstOnRank[c][r]
-                case let .node(v): nodes[v].rank == r ? v : nil
+                case let .cluster(c):
+                    let span = spans[c], offset = r - span.low
+                    guard offset >= 0 && offset < span.count else { return nil }
+                    let v = firstOnRank[span.start + offset]
+                    return v == -1 ? nil : v
+                case let .node(v): return nodes[v].rank == r ? v : nil
                 }
             }
             func leftOf(_ a: Item, _ b: Item, _ ba: (Float, Float, Float, Float), _ bb: (Float, Float, Float, Float)) -> Bool {
@@ -549,7 +570,7 @@ enum LayeredLayout {
                                 continue
                             }
                             let isLeft: Bool
-                            if let w = firstOnRank[c][r] {
+                            if let w = onRank(.cluster(c), r) {
                                 isLeft = pos[v] < pos[w]
                             } else {
                                 isLeft = x[v] < (b.0 + b.2) * 0.5
@@ -685,12 +706,14 @@ enum LayeredLayout {
 
     private static func positions(_ layers: [[Int]], count: Int) -> [Int] {
         var pos = Array(repeating: 0, count: count)
-        for layer in layers {
-            for (i, v) in layer.enumerated() {
-                pos[v] = i
-            }
-        }
+        fillPositions(layers, into: &pos)
         return pos
+    }
+
+    private static func fillPositions(_ layers: [[Int]], into pos: inout [Int]) {
+        for layer in layers {
+            for (i, v) in layer.enumerated() { pos[v] = i }
+        }
     }
 
     private static func groupedOrder(_ layer: [Int], keys: [Float], chains: [[Int]]) -> [Int] {
@@ -798,10 +821,17 @@ enum LayeredLayout {
     }
 
     static func crossings(_ layers: [[Int]], nodes: [LNode]) -> Int {
-        let pos = positions(layers, count: nodes.count)
-        var total = 0
+        var pos = [Int](repeating: 0, count: nodes.count)
         var edges: [(Int, Int)] = []
         var bit: [Int] = []
+        return crossings(layers, nodes: nodes, pos: &pos, edges: &edges, bit: &bit)
+    }
+
+    private static func crossings(
+        _ layers: [[Int]], nodes: [LNode], pos: inout [Int], edges: inout [(Int, Int)], bit: inout [Int]
+    ) -> Int {
+        fillPositions(layers, into: &pos)
+        var total = 0
         for layer in layers {
             edges.removeAll(keepingCapacity: true)
             for v in layer {
@@ -909,3 +939,4 @@ enum LayeredLayout {
         return out
     }
 }
+#endif

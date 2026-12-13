@@ -106,7 +106,7 @@ struct Sync2921KitControlsTests {
         #expect(prog.children.last?.layout.height == .points(10.0))
     }
 
-    @Test("Kit.motion hover/press, Kit.shadowLayers CSS reversal, BudgetCache.rest, and 32 glyphs")
+    @Test("Kit.motion hover/press, Kit.shadowLayers CSS reversal, BudgetCache.rest, and 35 glyphs")
     func motionShadowsBudgetAndGlyphs() {
         var k = Kit.neutral(dark: true)
         let enterAnim = Anim<Float>.tween(duration: 0.12, easing: .ease)
@@ -137,10 +137,12 @@ struct Sync2921KitControlsTests {
         #expect(cache.peek("old") == nil)
         #expect(cache.peek("cur") == 2)
 
-        // 32 built-in glyphs include eyedropper & fit, plus rounded minus/plus.
-        #expect(KitIcons.allBuiltIn.count == 32)
+        // 35 built-in glyphs include eyedropper & fit, plus rounded minus/plus.
+        #expect(KitIcons.allBuiltIn.count == 35)
         #expect(KitIcons.allBuiltIn.contains(KitIcons.eyedropper))
         #expect(KitIcons.allBuiltIn.contains(KitIcons.fit))
+        #expect(KitIcons.allBuiltIn[31] == KitIcons.fit)
+        #expect(Array(KitIcons.allBuiltIn.suffix(3)) == [KitIcons.calloutInfo, KitIcons.warning, KitIcons.circleCheck])
         #expect(KitIcons.minus.strokeWidth == 1.0 && KitIcons.plus.strokeWidth == 1.0)
     }
 

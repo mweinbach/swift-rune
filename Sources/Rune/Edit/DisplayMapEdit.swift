@@ -58,6 +58,12 @@ extension TextEdit {
         !isSecure && (!concealedStorage.isEmpty || !replacementStorage.isEmpty)
     }
 
+    /// Whether the display can use the model text verbatim. A revealed secure
+    /// field still uses the guarded display path, as does any open composition.
+    public var isDirectDisplay: Bool {
+        !isSecure && !hasDisplayTransforms && !isComposing
+    }
+
     /// Replace the drawn replacement text ranges on `text` (clamped to scalar boundaries, sorted,
     /// overlapping later entries skipped, touching entries kept distinct). Ignored on secure
     /// fields. Does not mutate `text` or record an undo step (`TextEdit::set_replacements`).
@@ -117,24 +123,30 @@ extension TextEdit {
     /// zero-width entries merge, and touching non-empty replacements remain distinct atomic units
     /// (`TextEdit::active_transforms`).
     internal func activeTransforms() -> [(range: Range<Int>, text: String)] {
-        if isSecure || (concealedStorage.isEmpty && replacementStorage.isEmpty) { return [] }
-        var raw: [(range: Range<Int>, text: String)] = []
-        raw.reserveCapacity(concealedStorage.count + replacementStorage.count)
-        for r in concealedStorage { raw.append((r, "")) }
-        for rep in replacementStorage {
-            let overlaps = concealedStorage.contains { $0.lowerBound < rep.range.upperBound && rep.range.lowerBound < $0.upperBound }
-            if !overlaps { raw.append((rep.range, rep.text)) }
-        }
-        raw.sort { ($0.range.lowerBound, $0.range.upperBound) < ($1.range.lowerBound, $1.range.upperBound) }
+        guard !isSecure, let cache = plainMapCache else { return [] }
+        let concealed = cache.concealed, replacements = cache.replacements
         var merged: [(range: Range<Int>, text: String)] = []
-        merged.reserveCapacity(raw.count)
-        for item in raw {
-            if item.text.isEmpty, let last = merged.last, last.text.isEmpty, item.range.lowerBound <= last.range.upperBound {
-                merged[merged.count - 1].range = last.range.lowerBound..<max(last.range.upperBound, item.range.upperBound)
+        merged.reserveCapacity(concealed.count + replacements.count)
+        func append(_ range: Range<Int>, _ text: String) {
+            if text.isEmpty, let last = merged.last, last.text.isEmpty,
+               range.lowerBound <= last.range.upperBound {
+                merged[merged.count - 1].range = last.range.lowerBound..<max(last.range.upperBound, range.upperBound)
             } else {
-                merged.append(item)
+                merged.append((range, text))
             }
         }
+        // Both inputs are canonical. A single forward pass is sufficient even
+        // when one concealed block contains hundreds of replacement tokens.
+        var next = 0
+        for hidden in concealed {
+            while next < replacements.count, replacements[next].range.lowerBound < hidden.upperBound {
+                let rep = replacements[next]
+                if rep.range.upperBound <= hidden.lowerBound { append(rep.range, rep.text) }
+                next += 1
+            }
+            append(hidden, "")
+        }
+        for rep in replacements[next...] { append(rep.range, rep.text) }
         return merged
     }
 
@@ -143,14 +155,23 @@ extension TextEdit {
     /// when no transforms or preedit are active, and for secure fields (whose masking uses
     /// `displayIndex(forUTF8Offset:)` / `modelIndex(_:)`).
     public func displayMap() -> DisplayMap {
-        let n = text.utf8.count
-        if isSecure { return .identity(n) }
-        let pre: (Range<Int>, Int)? = preedit.map { (selectedUTF8Range, $0.text.utf8.count) }
-        if !hasDisplayTransforms && pre == nil { return .identity(n) }
-        let transforms = activeTransforms()
-        guard let (sel, preLen) = pre else {
-            return .fromReplacements(modelLen: n, transforms.map { ($0.range, $0.text.utf8.count) })
+        displayMapCow()
+    }
+
+    /// Share the span buffer with frame copies. Updating the preedit, transforms
+    /// or selected range can never change the offsets in an earlier result.
+    public func displayMapCow() -> DisplayMap {
+        if isSecure { return .identity(textByteCount) }
+        guard let cache = preeditMapCache, let count = preeditByteCount else { return displayMapPlain() }
+        let selection = selectedUTF8Range
+        return cache.map(length: textByteCount, selection: selection) {
+            buildPreeditMap(selection, count)
         }
+    }
+
+    private func buildPreeditMap(_ sel: Range<Int>, _ preLen: Int) -> DisplayMap {
+        let n = textByteCount
+        let transforms = activeTransforms()
         var pairs: [(Range<Int>, Int)] = []
         pairs.reserveCapacity(transforms.count + 1)
         for t in transforms {
@@ -168,8 +189,11 @@ extension TextEdit {
     /// Plain (no IME preedit) display map used by offset/hit-test helpers when replacements are
     /// active (`TextEdit::display_map_plain`).
     internal func displayMapPlain() -> DisplayMap {
-        if !hasDisplayTransforms { return .identity(text.utf8.count) }
-        return .fromReplacements(modelLen: text.utf8.count, activeTransforms().map { ($0.range, $0.text.utf8.count) })
+        let n = textByteCount
+        guard !isSecure, let cache = plainMapCache else { return .identity(n) }
+        return cache.map(length: n) {
+            .fromReplacements(modelLen: n, activeTransforms().map { ($0.range, $0.text.utf8.count) })
+        }
     }
 
     /// Display text with concealed ranges omitted and replacement ranges substituted, without any
@@ -570,12 +594,17 @@ extension TextEdit {
     }
 
     private mutating func canonicalizeDisplayTransforms() {
-        if !concealedStorage.isEmpty {
-            concealedStorage = DisplayTransforms.canonicalizeConcealed(text, concealedStorage)
-        }
-        if !replacementStorage.isEmpty {
-            replacementStorage = DisplayTransforms.canonicalizeReplacements(text, replacementStorage)
-        }
+        guard let cache = plainMapCache else { return }
+        installCanonicalDisplayTransforms(cache.concealed, cache.replacements)
+    }
+
+    private mutating func installCanonicalDisplayTransforms(
+        _ hidden: [Range<Int>], _ replacements: [TextReplacement]
+    ) {
+        installDisplayTransforms(
+            DisplayTransforms.canonicalizeConcealed(text, hidden),
+            DisplayTransforms.canonicalizeReplacements(text, replacements)
+        )
     }
 
     /// Model bytes `a..<b` were just replaced with `insLen` bytes: shift or clip concealed ranges
@@ -583,8 +612,9 @@ extension TextEdit {
     /// open undo step (`record_group_shift` / `record_change_with_shifts`).
     internal mutating func noteTextReplace(_ a: Int, _ b: Int, _ insLen: Int) {
         if !concealedStorage.isEmpty || !replacementStorage.isEmpty {
-            DisplayTransforms.shiftRaw(&concealedStorage, &replacementStorage, a, b, insLen)
-            canonicalizeDisplayTransforms()
+            var hidden = concealedStorage, replacements = replacementStorage
+            DisplayTransforms.shiftRaw(&hidden, &replacements, a, b, insLen)
+            installCanonicalDisplayTransforms(hidden, replacements)
         }
         guard !isSecure, b - a > 0 || insLen > 0 else { return }
         if transformShiftLog.count >= 4096 {
@@ -613,23 +643,24 @@ extension TextEdit {
     /// when present or the single replaced span `(at..<at + del) -> ins` otherwise
     /// (`shift_display_transforms_for_restore`, upstream 888cd328d).
     internal mutating func shiftDisplayTransformsForRestore(_ span: (at: Int, del: Int, ins: Int), _ ops: [TransformShift], reverse: Bool) {
-        if concealedStorage.isEmpty && replacementStorage.isEmpty { return }
+        guard let cache = plainMapCache else { return }
+        var hidden = cache.concealed, replacements = cache.replacements
         if ops.isEmpty {
             if span.del > 0 || span.ins > 0 {
-                DisplayTransforms.shiftRaw(&concealedStorage, &replacementStorage, span.at, span.at + span.del, span.ins)
-                canonicalizeDisplayTransforms()
+                DisplayTransforms.shiftRaw(&hidden, &replacements, span.at, span.at + span.del, span.ins)
+                installCanonicalDisplayTransforms(hidden, replacements)
             }
             return
         }
         if reverse {
             for op in ops.reversed() {
-                DisplayTransforms.shiftRaw(&concealedStorage, &replacementStorage, op.at, op.at + op.ins, op.del)
+                DisplayTransforms.shiftRaw(&hidden, &replacements, op.at, op.at + op.ins, op.del)
             }
         } else {
             for op in ops {
-                DisplayTransforms.shiftRaw(&concealedStorage, &replacementStorage, op.at, op.at + op.del, op.ins)
+                DisplayTransforms.shiftRaw(&hidden, &replacements, op.at, op.at + op.del, op.ins)
             }
         }
-        canonicalizeDisplayTransforms()
+        installCanonicalDisplayTransforms(hidden, replacements)
     }
 }

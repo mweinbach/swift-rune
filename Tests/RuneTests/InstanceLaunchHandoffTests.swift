@@ -3,6 +3,20 @@ import Testing
 @testable import Rune
 
 @Suite struct InstanceLaunchHandoffTests {
+    @Test func namedSchemesMatchWholeNamesWithoutCaseAndRejectDrivePathsAndFlags() {
+        let schemes: Set<String> = ["MyApp", "myapp-dev"]
+        let values = [
+            "--server", "https://localhost:8000", "MYAPP://one", "MyApp-dev://two", "myapp-beta://bad",
+            "my://bad", "https://example.com/?next=myapp://bad", "--url=myapp://bad",
+        ]
+        #expect(SingleInstance.launchLinks(from: values, schemes: schemes) == ["MYAPP://one", "MyApp-dev://two"])
+        #expect(SingleInstance.launchLinks(from: values, schemes: []).isEmpty)
+        #expect(SingleInstance.LaunchRoutes(["--server", "https://localhost:8000"], schemes: schemes).reopens)
+        for path in [#"C:\Users\me\notes.txt"#, "C://work/app", "://nothing", "--server", "--x=http://x"] {
+            #expect(!SingleInstance.isLink(path, schemes: ["c", "http", "https"]))
+        }
+    }
+
     private final class Probe: @unchecked Sendable {
         var time: TimeInterval = 0
         var quitting = false

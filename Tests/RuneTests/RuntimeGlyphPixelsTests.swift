@@ -27,7 +27,24 @@ struct RuntimeGlyphPixelsTests {
         #expect(reference.glyphs.texels.contains { $0 > 0 && $0 < 255 })
         let color = ink.simd4(srgb: true)
         let luma = 0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z
-        let exponent = 1.12 + (0.45 - 1.12) * luma
+        // Chromium-weight glyphs use the platform's coverage curve. This ink
+        // falls in the [112, 127.5] segment of the Windows mid-grey table.
+        let apple = 1.12 + (0.45 - 1.12) * luma
+        let linux = 1.02 + (0.83 - 1.02) * luma
+        let windows = apple + 0.107 * (127.5 - 255 * luma) / (127.5 - 112)
+        let fill = [color.x, color.y, color.z, color.w]
+        for (isApple, isWindows, expected) in [(true, false, apple), (false, false, linux), (false, true, windows)] {
+            let actual = TextCoreTextMatch.coverageExponent(mode: .windfoilChromium, fill: fill,
+                                                           apple: isApple, windows: isWindows)
+            #expect(abs(actual - expected) < 0.00001)
+        }
+        #if os(Linux)
+        let exponent = linux
+        #elseif os(Windows)
+        let exponent = windows
+        #else
+        let exponent = apple
+        #endif
         #expect(glyphs.allSatisfy { abs($0.params.w - exponent) < 0.00001 })
         #expect(zip(glyphs, instances).allSatisfy { abs($0.params.w - $1.params.w) < 0.00001 })
 

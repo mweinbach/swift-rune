@@ -11,8 +11,8 @@ internal struct AccessibilityNameSource {
     init<State>(_ el: El<State>, securePath: Bool = false) {
         label = el.a11yLabel
         text = !el.hasEditLens ? A11ySpokenText.spokenText(for: el) : nil
-        secure = el.isSecure || securePath
-        hidden = el.isA11yHidden || el.opacity <= 0.01
+        secure = el.isSecure || el.inheritsSecureText || securePath
+        hidden = el.layout.displayNone || el.isA11yHidden || el.opacity <= 0.01
         isListMarker = el.a11yRawRole == "list-marker"
     }
 
@@ -20,7 +20,7 @@ internal struct AccessibilityNameSource {
         label = info.label
         text = info.a11yInput?.isInput == true ? nil : info.text
         secure = info.secure || securePaths.contains(info.path)
-        hidden = info.a11yHidden || info.opacity <= 0.01
+        hidden = info.a11yInput?.hidden == true || info.a11yHidden || info.opacity <= 0.01
         isListMarker = info.a11yInput?.rawRole == "list-marker"
     }
 
@@ -130,60 +130,5 @@ internal struct AccessibilityNameSource {
         }
         visit(node)
         return name.isEmpty ? nil : name
-    }
-
-    /// Look for a referenced key inside the nearest common ancestor first, skipping excluded (e.g. exiting) nodes (`#1219`).
-    static func relatedIndex<Children: Sequence>(
-        _ key: String, from index: Int, parent: (Int) -> Int?, children: (Int) -> Children, keyAt: (Int) -> String?,
-        isExcluded: (Int) -> Bool = { _ in false }
-    ) -> Int? where Children.Element == Int {
-        func find(in scope: Int) -> Int? {
-            for child in children(scope) {
-                if child != index, !isExcluded(child), matchesAuthoredKey(keyAt(child), key) { return child }
-                if !isExcluded(child), let found = find(in: child) { return found }
-            }
-            return nil
-        }
-        var scope = parent(index)
-        while let ancestor = scope {
-            if let found = find(in: ancestor) { return found }
-            scope = parent(ancestor)
-        }
-        return nil
-    }
-
-    /// Resolves `El.controls` / `El.owns` target key: own subtree first, then enclosing ancestors,
-    /// falling back to the full tree, never resolving to `index` itself or an excluded node (`a11y/node.rs::a11y_related_target`).
-    static func relatedTargetIndex<Children: Sequence>(
-        _ key: String,
-        from index: Int,
-        roots: [Int],
-        parent: (Int) -> Int?,
-        children: (Int) -> Children,
-        keyAt: (Int) -> String?,
-        isUsable: (Int) -> Bool
-    ) -> Int? where Children.Element == Int {
-        guard !key.isEmpty else { return nil }
-        func find(in scope: Int) -> Int? {
-            for child in children(scope) {
-                if child != index, matchesAuthoredKey(keyAt(child), key), isUsable(child) {
-                    return child
-                }
-                if let found = find(in: child) { return found }
-            }
-            return nil
-        }
-        var scope: Int? = index
-        while let current = scope {
-            if let found = find(in: current) { return found }
-            scope = parent(current)
-        }
-        for root in roots {
-            if root != index, matchesAuthoredKey(keyAt(root), key), isUsable(root) {
-                return root
-            }
-            if let found = find(in: root) { return found }
-        }
-        return nil
     }
 }

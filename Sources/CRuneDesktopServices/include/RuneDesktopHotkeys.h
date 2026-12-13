@@ -1,6 +1,7 @@
 #ifndef RUNE_DESKTOP_HOTKEYS_H
 #define RUNE_DESKTOP_HOTKEYS_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -55,6 +56,22 @@ RUNE_HOTKEY_API(win);
 int rune_hotkeys_uses_wayland(void);
 RUNE_HOTKEY_API(x11);
 RUNE_HOTKEY_API(portal);
+
+/* The app-level portal host binds the full accepted set in one session. The
+   caller owns all members until bind returns. A non-null output session must
+   be released with rune_portal_hotkeys_free. A null key reports Session.Closed. */
+typedef struct {
+    const char *key;
+    const char *description;
+    const char *preferred_trigger;
+    uint8_t bound;
+} RunePortalShortcutItem;
+typedef void (*RunePortalShortcutSignal)(void *context, const char *session, const char *key,
+                                         uint8_t phase, const char *activation_token);
+void *rune_portal_hotkeys_open_set(RunePortalShortcutSignal, void *context, const char *app_id, int *status);
+int rune_portal_hotkeys_bind_set(void *manager, RunePortalShortcutItem *items, size_t count, char **session);
+void rune_portal_hotkeys_close_set(void *manager, const char *session);
+void rune_portal_hotkeys_free(char *session);
 #endif
 #undef RUNE_HOTKEY_API
 

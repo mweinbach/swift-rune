@@ -540,9 +540,66 @@ struct ResizeRelayoutParityTests {
         var tf = 0.0
         _ = rt.frame(at: t)
         _ = full.frame(at: tf)
-        for w: Float in [600.0, 900.0, 300.0] {
-            _ = resize(rt, width: w, t: &t)
-            _ = fullResize(full, width: w, t: &tf)
+        for w: Float in [600.0, 900.0, 300.0, 800.0] {
+            let passes = resize(rt, width: w, t: &t)
+            let forced = fullResize(full, width: w, t: &tf)
+            #expect(passes == 0)
+            #expect(forced == 1)
+            assertLayoutsMatch(rt, full, label: "at \(w)")
+        }
+    }
+
+    @Test func resizeRestoresBothClampsForNestedFittedMenus() {
+        func build(_: Int, _: inout Cx<Int>) -> El<Int> {
+            let trigger: El<Int> = el().key("trigger").size(120, 32)
+            let rows: [El<Int>] = (0..<10).map { el().key("item\($0)").wFull().h(28) }
+            let nested: [El<Int>] = (0..<8).map { el().key("sub\($0)").wFull().h(26) }
+            let menu = col().key("menu").w(240).minW(180).minH(160)
+                .children(rows).anchoredFit("trigger", side: .bottom, align: .start, gap: 4)
+            let submenu = col().key("submenu").w(220).minW(160)
+                .children(nested).anchoredFit("item1", side: .right, align: .start, gap: 4)
+            return col().sizeFull().p(20).child(trigger).child(menu).child(submenu)
+        }
+        let rt = Runtime(state: 0, viewport: Vec2(700, 600), pixelScale: 1, view: build)
+        let full = Runtime(state: 0, viewport: Vec2(700, 600), pixelScale: 1, view: build)
+        var t = 0.0, tf = 0.0
+        _ = rt.frame(at: t)
+        _ = full.frame(at: tf)
+        for (w, h): (Float, Float) in [(300, 220), (220, 180), (700, 600), (340, 240), (800, 640)] {
+            let passes = resize(rt, width: w, height: h, scale: 1, t: &t)
+            let forced = fullResize(full, width: w, height: h, scale: 1, t: &tf)
+            #expect(passes == 0)
+            #expect(forced == 1)
+            assertLayoutsMatch(rt, full, label: "at \(w)x\(h)")
+        }
+    }
+
+    @Test func resizeRechecksOnlyImageAspectsThatDetermineASide() {
+        func build(_ pixels: Pixels, _: inout Cx<Pixels>) -> El<Pixels> {
+            col().sizeFull()
+                .child(el().key("pic").wFull().maxW(400).pixels(pixels))
+                .child(text("caption under picture").key("cap").wFull().wrap(.wrap))
+        }
+        let px = Pixels()
+        px.set(width: 32, height: 16, rgba: [UInt8](repeating: 255, count: 32 * 16 * 4))
+        let rt = Runtime(state: px, viewport: Vec2(600, 400), pixelScale: 1, view: build)
+        let full = Runtime(state: px, viewport: Vec2(600, 400), pixelScale: 1, view: build)
+        var t = 0.0, tf = 0.0
+        _ = rt.frame(at: t)
+        _ = full.frame(at: tf)
+        for w: Float in [320, 200, 500, 400] {
+            if w == 200 {
+                px.set(width: 16, height: 8, rgba: [UInt8](repeating: 127, count: 16 * 8 * 4))
+            }
+            if w == 400 {
+                px.set(width: 16, height: 32, rgba: [UInt8](repeating: 255, count: 16 * 32 * 4))
+                #expect(!rt.pixelAspectsUnchanged)
+            }
+            let passes = resize(rt, width: w, scale: 1, t: &t)
+            let forced = fullResize(full, width: w, scale: 1, t: &tf)
+            #expect(passes == (w == 400 ? 1 : 0))
+            #expect(forced == 1)
+            #expect(rt.pixelAspectsUnchanged)
             assertLayoutsMatch(rt, full, label: "at \(w)")
         }
     }

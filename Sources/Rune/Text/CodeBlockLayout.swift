@@ -223,7 +223,7 @@ internal enum CodeBlockGutter {
         var top: Float
         var height: Float
         var paragraphCount: Int
-        var numbers: [(baseline: Float, number: Int)]
+        var numbers: [(baseline: Float, number: Int, line: Int)]
     }
 
     static func paint(
@@ -238,7 +238,8 @@ internal enum CodeBlockGutter {
         pxScale: Float,
         shapingScale: Float,
         rect: (SIMD4<Float>, Float, Color) -> Void,
-        glyph: (SIMD4<Float>, PositionedGlyph, Color) -> Void
+        glyph: (SIMD4<Float>, PositionedGlyph, Color) -> Void,
+        snapshotMarker: RichTextFieldRender.Marker? = nil
     ) {
         guard !runs.isEmpty, style.hasLineNumbers else { return }
         let sx = pxScale * scaleVec.x
@@ -261,7 +262,12 @@ internal enum CodeBlockGutter {
                 let dx = originX + divX * scaleVec.x
                 rect(SIMD4(scaleVec.x == 1 ? dx.rounded() : dx, run.top, divW, run.height), 0, divInk)
             }
-            for (baselineY, number) in run.numbers {
+            for (baselineY, number, line) in run.numbers {
+                if let snapshotMarker {
+                    snapshotMarker(String(number), numFont, numInk, line,
+                                   originX + geom.numberRightX * scaleVec.x, baselineY)
+                    continue
+                }
                 let label = textSystem.shape(text: String(number), style: numFont, maxWidth: nil, pixelScale: shapingScale)
                 let base = label.lineBaselinesPx.first.map { $0 / shapingScale } ?? font.size * 0.8
                 let width = label.lastLineWidthPx / shapingScale

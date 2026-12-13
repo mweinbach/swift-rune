@@ -840,10 +840,18 @@ struct PlaygroundSubmoduleUnitParityTests {
     func sceneClockScoping() {
         let outer = SceneClock(now: 4.0, dt: 0.1)
         let inner = SceneClock(now: 12.0, dt: 0.5)
+        enum Failure: Error { case scene }
         withSceneClock(outer) {
             #expect(sceneClock() == outer)
             withSceneClock(inner) {
                 #expect(sceneClock() == inner)
+            }
+            #expect(sceneClock() == outer)
+            #expect(throws: Failure.self) {
+                try withSceneClock(inner) { () throws -> Void in
+                    #expect(sceneClock() == inner)
+                    throw Failure.scene
+                }
             }
             #expect(sceneClock() == outer)
         }
@@ -987,7 +995,7 @@ struct PlaygroundSubmoduleUnitParityTests {
     }
 
     @Test("digits switch a story's variant, caps show order, and scene variants apply after scene fn")
-    func variantsDigitsAndSceneVariants() {
+    func variantsDigitsAndSceneVariants() throws {
         let story = Story(path: "Variants/Pressed", { UnitLab() }, unitLabView)
             .variant("Few") { p, _ in p.presses = 5 }
             .variant("Many") { p, _ in p.presses = 50 }
@@ -995,12 +1003,21 @@ struct PlaygroundSubmoduleUnitParityTests {
         var (rt, t) = unitRuntimeWith(unitBasePlayground().story(story), open: .some("Pressed"))
         #expect(showsText(rt, "lab") == "ticks 0 presses 5")
         #expect(findInfo(rt, "playground-variant-0") != nil && findInfo(rt, "playground-variant-1") != nil)
+        let listHint = showsText(rt, "playground-hint")
+        #expect(listHint.replacingOccurrences(of: "\u{a0}", with: " ") == "↑↓ stories · ←→ groups · / filter · Tab controls · Esc back")
+        let hint = try #require(findInfo(rt, "playground-hint")).rect
+        let side = try #require(findInfo(rt, "playground-side")).rect
+        let oneLine = rt.textSystem.measure(listHint, style: Tok.Typography.section, maxWidth: nil, pixelScale: 1.0)
+        #expect(hint[0] + hint[2] <= side[0] + side[2])
+        #expect(oneLine.x <= hint[2] - 8 || hint[3] > 1.5 * oneLine.y)
         let all = rt.elements()
         let caps = all.filter { $0.parentIndex.map({ all[$0].key == "cap" }) ?? false }.compactMap(\.text)
         #expect(caps == ["1", "2", "R", "X"])
         letter(rt, &t, "2")
         #expect(showsText(rt, "lab") == "ticks 0 presses 5")
         press(rt, &t, .tab)
+        let sideHint = showsText(rt, "playground-hint")
+        #expect(sideHint.replacingOccurrences(of: "\u{a0}", with: " ") == "↑↓ controls · 1–2 variants · Esc stories")
         letter(rt, &t, "2")
         #expect(showsText(rt, "lab") == "ticks 0 presses 50")
         tap(rt, &t, "bump")
@@ -1018,6 +1035,7 @@ struct PlaygroundSubmoduleUnitParityTests {
         letter(rt, &t, "2")
         escape(rt, &t)
         letter(rt, &t, "k")
+        #expect(regionNow(rt) == .list, "Replacing the controls under a still pointer keeps the keyboard in the list")
         letter(rt, &t, "j")
         #expect(showsText(rt, "lab") == "ticks 0 presses 50")
         escape(rt, &t)
@@ -1080,6 +1098,67 @@ struct PlaygroundSubmoduleUnitParityTests {
         let screenSize = sizeAtSmall("Screens/Window", "screen")
         #expect(abs(screenSize.0 - (1200.0 - PlaygroundConst.sidebar - PlaygroundConst.side - 2.0)) < 0.5)
         #expect(abs(screenSize.1 - 700.0) < 0.5)
+    }
+
+    @Test("a scrolling story keeps the root handlers inside its stage margin")
+    func scrollingStoryKeepsAppRoot() throws {
+        let story = Story(path: "Cards/Tall", { UnitLab() }) { _, _ in
+            col().key("tall").wFull()
+                .onDropFiles { state, files, _ in state.presses += files.count }
+                .children((0..<40).map { _ in el().h(40) })
+        }.stage(.scroll)
+        let (rt, _) = unitRuntimeWith(unitBasePlayground().story(story), open: .some("Cards/Tall"))
+        let index = rt.playgroundAppRootNodeIndex()
+        #expect(rt.flatNodes[index].key == "tall")
+        let rect = try #require(findInfo(rt, "tall")).rect
+        _ = rt.dropFiles([URL(fileURLWithPath: "card.txt")], at: Vec2(rect[0] + 5, rect[1] + 5), at: unitDT)
+        _ = rt.frame(at: 2 * unitDT)
+        #expect(rt.playgroundState(as: UnitLab.self)?.presses == 1)
+        #expect(rt.state.drops == 0)
+    }
+
+    @Test("a thrown view patch falls back to the open story and releases captured resources once")
+    func hotPatchPreservesTheOpenStory() {
+        enum Broken: Error { case body }
+        final class Capture {
+            let released: MutexBox<Int>
+            var calls: Int = 0
+            init(_ released: MutexBox<Int>) { self.released = released }
+            deinit { released.withLock { $0 += 1 } }
+        }
+        let slots = HotSubtreeRegistry()
+        let story = Story(path: "Fixes/Flaky", { UnitLab() }) { state, cx in
+            cx.hotSlot("flaky", state: state, registry: slots) { _, _ in text("steady").key("flaky") }
+        }
+        var (rt, t) = unitRuntimeWith(unitBasePlayground().story(story), open: .some("Flaky"))
+        #expect(showsText(rt, "flaky") == "steady")
+        for throwing in [false, true] {
+            let released = MutexBox(0)
+            weak var weakCapture: Capture?
+            do {
+                let capture = Capture(released)
+                weakCapture = capture
+                slots.registerPatch("flaky") { (_: UnitLab, cx: inout Cx<UnitLab>) -> El<UnitLab> in
+                    capture.calls += 1
+                    if throwing {
+                        cx.timeScale(0.1)
+                        throw Broken.body
+                    }
+                    return text("patched").key("flaky")
+                }
+            }
+            rt.update(at: t) { s, _ in s.count += 1 }
+            _ = rt.frame(at: stepClock(&t))
+            #expect(showsText(rt, "flaky") == (throwing ? "steady" : "patched"))
+            #expect(findInfo(rt, "count") == nil)
+            #expect(rt.playgroundState(as: UnitLab.self) != nil)
+            #expect(rt.timeScale == 1)
+            #expect((weakCapture?.calls ?? 0) >= 1)
+            #expect(released.value == 0)
+            slots.unregister("flaky")
+            #expect(weakCapture == nil)
+            #expect(released.value == 1)
+        }
     }
 
     @Test("dragging both column edges resizes them live and double-click restores defaults")
@@ -1331,9 +1410,9 @@ struct PlaygroundPressAndRegionParityTests {
         #expect(keys.region == .list && keys.saw("side/slot"))
     }
 
-    @Test("exhaustive keyboard event sequences up to depth 5 match reference Old cache model")
+    @Test("exhaustive keyboard event sequences up to depth 7 match reference Old cache model")
     func keyboardExhaustiveWalk() {
-        struct OldModel {
+        struct OldModel: Hashable {
             var region: PlaygroundRegion = .list
             var sideActive: Bool = false
             var regionSeen: String? = nil
@@ -1358,7 +1437,7 @@ struct PlaygroundPressAndRegionParityTests {
             }
             mutating func close() { region = .list }
         }
-        struct NodeSpec: Equatable {
+        struct NodeSpec: Hashable {
             let path: String; let column: PlaygroundRegion; let isSlot: Bool; let highlight: Bool
         }
         let listRow = NodeSpec(path: "list/row", column: .list, isSlot: false, highlight: true)
@@ -1375,8 +1454,16 @@ struct PlaygroundPressAndRegionParityTests {
             .press(.list), .press(.stage), .press(.side),
             .close, .routeStart, .routeEnd,
         ]
-        struct RouteState { let old: PlaygroundRegion; let new: PlaygroundRegion; let aside: (NodeSpec, Bool)? }
-        struct SimState {
+        struct Aside: Hashable {
+            let node: NodeSpec
+            let hovered: Bool
+        }
+        struct RouteState: Hashable {
+            let old: PlaygroundRegion
+            let new: PlaygroundRegion
+            let aside: Aside?
+        }
+        struct SimState: Hashable {
             var keys = PlaygroundKeyboard()
             var old = OldModel()
             var focus: NodeSpec? = nil
@@ -1416,7 +1503,7 @@ struct PlaygroundPressAndRegionParityTests {
                     old.close()
                     return keys.step(.closed)
                 case .routeStart:
-                    let aside = focus.flatMap { $0.column != .stage ? ($0, hovered) : nil }
+                    let aside = focus.flatMap { $0.column != .stage ? Aside(node: $0, hovered: hovered) : nil }
                     route = RouteState(old: old.region, new: keys.region, aside: aside)
                     if aside != nil { focus = nil; hovered = false }
                     old.setRegion(.stage)
@@ -1425,10 +1512,11 @@ struct PlaygroundPressAndRegionParityTests {
                     let r = route!; route = nil
                     let back = r.aside.flatMap { focus == nil ? $0 : nil }
                     old.setRegion(r.old)
-                    if let (n, _) = back { old.seeFocus(n.path) }
-                    var changed = keys.step(.resume(r.new, back: back?.0.path))
-                    if let (n, h) = back {
-                        focus = n; hovered = h
+                    if let back { old.seeFocus(back.node.path) }
+                    var changed = keys.step(.resume(r.new, back: back?.node.path))
+                    if let back {
+                        focus = back.node
+                        hovered = back.hovered
                         oldFlagStale = old.sideActive != onSlot()
                         #expect(!oldFlagStale || onSlot())
                         if keys.step(.slot(onSlot())) { changed = true }
@@ -1437,23 +1525,52 @@ struct PlaygroundPressAndRegionParityTests {
                 }
             }
         }
+        // All transitions and assertions depend only on the complete simulation state.
+        // Coalesce equal states at each depth and carry their path counts to the next layer.
         var checked = 0
-        func walk(_ sim: SimState, depth: Int) {
-            for f in feeds {
-                guard sim.allows(f) else { continue }
-                var next = sim
-                let before = (next.keys.region, next.keys.slotFocused)
-                let changed = next.apply(f)
-                #expect(changed == (before.0 != next.keys.region || before.1 != next.keys.slotFocused))
-                #expect(next.keys.region == next.old.region)
-                #expect(next.keys.slotFocused == (next.old.sideActive || next.oldFlagStale))
-                #expect(next.keys.saw(next.old.regionSeen))
-                checked += 1
-                if depth > 1 { walk(next, depth: depth - 1) }
+        var retainedClicks = 0
+        var restoredUnseen = 0
+        var routesMovingFocus = 0
+        var closesOnSlot = 0
+        var states = [SimState(): 1]
+        for _ in 0..<7 {
+            var layer: [SimState: Int] = [:]
+            for (sim, paths) in states {
+                for f in feeds {
+                    guard sim.allows(f) else { continue }
+                    switch f {
+                    case .press(.stage) where sim.focus == slotNode:
+                        retainedClicks += paths
+                    case .close where sim.focus == slotNode:
+                        closesOnSlot += paths
+                    case .routeEnd:
+                        if let aside = sim.route?.aside {
+                            if sim.focus != nil {
+                                routesMovingFocus += paths
+                            } else if sim.old.regionSeen != aside.node.path {
+                                restoredUnseen += paths
+                            }
+                        }
+                    default: break
+                    }
+                    var next = sim
+                    let before = (next.keys.region, next.keys.slotFocused)
+                    let changed = next.apply(f)
+                    #expect(changed == (before.0 != next.keys.region || before.1 != next.keys.slotFocused))
+                    #expect(next.keys.region == next.old.region)
+                    #expect(next.keys.slotFocused == (next.old.sideActive || next.oldFlagStale))
+                    #expect(next.keys.saw(next.old.regionSeen))
+                    checked += paths
+                    layer[next, default: 0] += paths
+                }
             }
+            states = layer
         }
-        walk(SimState(), depth: 5)
-        #expect(checked > 50_000)
+        #expect(checked == 22_328_919)
+        #expect(retainedClicks == 336_246)
+        #expect(restoredUnseen == 105_380)
+        #expect(routesMovingFocus == 103_868)
+        #expect(closesOnSlot == 267_392)
     }
 }
 
@@ -1467,7 +1584,7 @@ struct PlaygroundCLIUnitParityTests {
         var green: Bool = false
     }
 
-    private func makeCLIApp() -> App<Pad> {
+    private func makeCLIApp(widths: (Float, Float)? = nil) -> App<Pad> {
         let padView: (Pad, inout Cx<Pad>) -> El<Pad> = { p, _ in
             let fill = p.green ? oklch(0.7, 0.2, 145) : oklch(0.6, 0.2, 30)
             return el().wFull().hFull().child(
@@ -1482,6 +1599,7 @@ struct PlaygroundCLIUnitParityTests {
             .triggerPlay("Slide", key: "g", label: "Green") { p, _ in p.green = true }
             .variant("Slide", name: "Small") { p, _ in p.size = 20 }
             .variant("Slide", name: "Big") { p, _ in p.size = 40 }
+        if let widths { _ = pg.widths(load: { widths }, save: { _, _ in }) }
         return App<Pad>("pad", size: Vec2(960, 240), init: { Pad() }, view: padView)
             .scene("Motion/Slide") { p, _ in p.size = 20 }
             .playground(pg)
@@ -1527,6 +1645,11 @@ struct PlaygroundCLIUnitParityTests {
         let (secondSnap, secondFrames) = try runCase("second", extra: extra)
         #expect(firstSnap == secondSnap)
         #expect(firstFrames == secondFrames && !firstFrames.isEmpty)
+        for file in firstFrames {
+            let first = try Data(contentsOf: dir.appendingPathComponent("first/frames").appendingPathComponent(file))
+            let second = try Data(contentsOf: dir.appendingPathComponent("second/frames").appendingPathComponent(file))
+            #expect(first == second)
+        }
 
         let (stillSnap, _) = try runCase("still", extra: ["--at", "1.0"])
         let (startSnap, _) = try runCase("start", extra: ["--at", "0"])
@@ -1557,6 +1680,57 @@ struct PlaygroundCLIUnitParityTests {
         #expect(try snapSize("whole", extra: ["--at", "0", "--whole-window"]) == (1920, 480))
         #expect(try snapSize("group", extra: ["--at", "0", "--whole-window", "--crop", "playground-group-0"]) == (368, 48))
         #expect(try snapSize("side", extra: ["--at", "0", "--whole-window", "--crop", "playground-side"]) == (528, 480))
+        #expect(try snapSize("again", extra: ["--variant", "big", "--crop", "puck"]) == (80, 80))
+        #expect(try snapSize("whole-again", extra: ["--at", "0", "--whole-window"]) == (1920, 480))
+
+        func png(_ name: String) throws -> Data {
+            try Data(contentsOf: dir.appendingPathComponent("\(name).png"))
+        }
+        #expect(try png("again") == png("big"))
+        #expect(try png("whole-again") == png("whole"))
+        let stage = try pngRGBA8(png("stage"))
+        let whole = try pngRGBA8(png("whole"))
+        // A 200 pt list and a 1 pt separator precede the stage at 2×.
+        func crop(_ x: Int, _ width: Int) -> [UInt8] {
+            var bytes: [UInt8] = []
+            for y in 0..<Int(whole.height) {
+                let start = 4 * (y * Int(whole.width) + x)
+                bytes.append(contentsOf: whole.rgba[start..<(start + 4 * width)])
+            }
+            return bytes
+        }
+        let sameStage = stage.rgba == crop(402, 988)
+        #expect(sameStage)
+        for (x, width) in [(0, 400), (1392, 528)] {
+            let column = crop(x, width)
+            let varied = stride(from: 4, to: column.count, by: 4).contains {
+                !column[$0..<($0 + 4)].elementsEqual(column.prefix(4))
+            }
+            #expect(varied)
+        }
+    }
+
+    @Test("explicit stage dimensions stay exact for snaps, custom widths, whole-window and stage-only frames")
+    func exactStageSizeInCLI() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rune-pg-stage-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let common = ["--force-cpu", "--playground", "Motion/Slide", "--stage", "840x900", "--scale", "2"]
+        for (name, custom, whole) in [("default", false, false), ("custom", true, false), ("whole", true, true)] {
+            let file = dir.appendingPathComponent("\(name).png")
+            let args = common + ["--snap", file.path] + (whole ? ["--whole-window"] : [])
+            let app = makeCLIApp(widths: custom ? (240, 310) : nil)
+            _ = app.playgroundHost?.stage("Slide", .fill)
+            _ = try HeadlessRunner.run(app, args: ToolingArgs.parseChecked(args))
+            let expectedWidth: UInt32 = whole ? 2784 : 1680
+            #expect(try pngDimensions(at: file) == (expectedWidth, 1800))
+        }
+        let frames = dir.appendingPathComponent("frames")
+        let args = common + ["--stage-only", "--frames", "1", "--out", frames.path]
+        let app = makeCLIApp()
+        _ = app.playgroundHost?.stage("Slide", .fill)
+        _ = try HeadlessRunner.run(app, args: ToolingArgs.parseChecked(args))
+        #expect(try pngDimensions(at: frames.appendingPathComponent("frame_0000.png")) == (1680, 1800))
     }
 
     @Test("El.liftHandlers preserves scroll/growth/virtual cold fields and handlers including virtualRows children")

@@ -13,6 +13,17 @@ import WinSDK
 import WASILibc
 #endif
 
+/// Lifetime allocation requests and bytes on one thread.
+public struct ThreadTraffic: Sendable, Equatable, Codable {
+    public var requests: UInt64
+    public var bytes: UInt64
+
+    public init(requests: UInt64 = 0, bytes: UInt64 = 0) {
+        self.requests = requests
+        self.bytes = bytes
+    }
+}
+
 /// Per-thread CPU usage snapshot.
 public struct ProcessThreadInfo: Sendable, Equatable, Codable {
     public var id: UInt64
@@ -29,6 +40,9 @@ public struct ProcessThreadInfo: Sendable, Equatable, Codable {
 /// Lightweight process memory, CPU, and file descriptor usage.
 public struct ProcessUsage: Sendable, Equatable, Codable {
     public var residentBytes: UInt64
+    public var residentPeakBytes: UInt64?
+    public var privateCommitBytes: UInt64?
+    public var anonymousResidentBytes: UInt64?
     public var virtualBytes: UInt64
     public var footprintBytes: UInt64?
     public var footprintPeakBytes: UInt64?
@@ -39,6 +53,9 @@ public struct ProcessUsage: Sendable, Equatable, Codable {
 
     public init(
         residentBytes: UInt64 = 0,
+        residentPeakBytes: UInt64? = nil,
+        privateCommitBytes: UInt64? = nil,
+        anonymousResidentBytes: UInt64? = nil,
         virtualBytes: UInt64 = 0,
         footprintBytes: UInt64? = nil,
         footprintPeakBytes: UInt64? = nil,
@@ -48,6 +65,9 @@ public struct ProcessUsage: Sendable, Equatable, Codable {
         openFDs: UInt32? = nil
     ) {
         self.residentBytes = residentBytes
+        self.residentPeakBytes = residentPeakBytes
+        self.privateCommitBytes = privateCommitBytes
+        self.anonymousResidentBytes = anonymousResidentBytes
         self.virtualBytes = virtualBytes
         self.footprintBytes = footprintBytes
         self.footprintPeakBytes = footprintPeakBytes
@@ -88,10 +108,11 @@ public struct ProcessHeapStats: Sendable, Equatable, Codable {
 
     /// Tags sorted descending by net bytes (`tags` in `procwatch::alloc::Heap`).
     public var sortedTags: [(name: String, bytes: Int64)] {
-        tags.map { ($0.key, $0.value) }.sorted {
-            if $0.1 != $1.1 { return $0.1 > $1.1 }
-            return $0.0 < $1.0
-        }
+        var ordered = [(name: String, bytes: Int64)]()
+        ordered.reserveCapacity(ProcessCountingAllocator.maxTags)
+        for (name, bytes) in tags { ordered.append((name, bytes)) }
+        ordered.sort(by: GaugeRegistry.largerFirst)
+        return ordered
     }
 }
 
@@ -171,26 +192,36 @@ public final class ProcessCountingAllocator: @unchecked Sendable {
     }
 
     public func threadAllocations() -> UInt64 {
-        let tid = Self.currentThreadID()
-        return lock.withLock { $0.threadAllocs[tid] ?? 0 }
+        threadTraffic()?.requests ?? 0
     }
 
-    public func threadAllocatedBytes() -> UInt64? {
+    /// Samples both counters without advancing the per-frame watermark.
+    public func threadTraffic() -> ThreadTraffic? {
+        if let measured = sanitizerTraffic() { return measured }
         let tid = Self.currentThreadID()
         return lock.withLock { state in
             guard state.installed else { return nil }
-            return state.threadAllocatedBytes[tid] ?? 0
+            return ThreadTraffic(requests: state.threadAllocs[tid] ?? 0, bytes: state.threadAllocatedBytes[tid] ?? 0)
         }
+    }
+
+    public func liveBytes() -> Int64? {
+        lock.withLock { $0.installed ? $0.liveBytes : nil }
+    }
+
+    public func threadAllocatedBytes() -> UInt64? {
+        threadTraffic()?.bytes
     }
 
     /// Bytes this thread asked the allocator for since its previous call (`rune_perf::take_allocated_bytes`).
     /// Returns `nil` when the counting allocator is not installed (`!installed`), and on a thread's first call
     /// (which sets the thread's baseline).
     public func takeAllocatedBytes() -> UInt64? {
+        let measured = sanitizerTraffic()
         let tid = Self.currentThreadID()
         return lock.withLock { state in
-            guard state.installed else { return nil }
-            let now = state.threadAllocatedBytes[tid] ?? 0
+            guard measured != nil || state.installed else { return nil }
+            let now = measured?.bytes ?? state.threadAllocatedBytes[tid] ?? 0
             let last = state.threadAllocatedBaseline[tid]
             state.threadAllocatedBaseline[tid] = now
             guard let last else { return nil }
@@ -260,6 +291,25 @@ public final class ProcessCountingAllocator: @unchecked Sendable {
     }
 }
 
+/// A Swift dictionary is convenient for keyed totals but cannot represent
+/// separate registrations or canonically equivalent UTF-8 spellings. Only
+/// snapshots with such collisions need to keep the original readings too.
+struct SampledGauges {
+    struct Reading: Sendable, Codable, Equatable {
+        let name: String
+        let bytes: Int64
+        let isHeap: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.bytes == rhs.bytes && lhs.isHeap == rhs.isHeap &&
+                lhs.name.utf8.elementsEqual(rhs.name.utf8)
+        }
+    }
+    var values: [String: Int64] = [:]
+    var heapNames = Set<String>()
+    var originals: [Reading]?
+}
+
 /// Full process telemetry snapshot including threads and custom memory gauges.
 public struct ProcessSnapshot: Sendable, Equatable, Codable {
     public var pid: Int32
@@ -267,7 +317,14 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
     public var usage: ProcessUsage
     public var threads: [ProcessThreadInfo]
     public var heap: ProcessHeapStats?
-    public var gauges: [String: Int64]
+    public var gauges: [String: Int64] {
+        didSet { gaugeReadings = nil }
+    }
+    /// Captured alongside values so the breakdown survives registry changes.
+    public var heapGaugeNames: Set<String>? {
+        didSet { gaugeReadings = nil }
+    }
+    private var gaugeReadings: [SampledGauges.Reading]?
 
     public init(
         pid: Int32,
@@ -275,7 +332,8 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
         usage: ProcessUsage,
         threads: [ProcessThreadInfo] = [],
         heap: ProcessHeapStats? = nil,
-        gauges: [String: Int64] = [:]
+        gauges: [String: Int64] = [:],
+        heapGaugeNames: Set<String>? = nil
     ) {
         self.pid = pid
         self.timestampMs = timestampMs
@@ -283,6 +341,14 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
         self.threads = threads
         self.heap = heap
         self.gauges = gauges
+        self.heapGaugeNames = heapGaugeNames
+    }
+
+    init(pid: Int32, timestampMs: UInt64, usage: ProcessUsage,
+         threads: [ProcessThreadInfo], heap: ProcessHeapStats?, sampled: SampledGauges) {
+        self.init(pid: pid, timestampMs: timestampMs, usage: usage, threads: threads, heap: heap,
+                  gauges: sampled.values, heapGaugeNames: sampled.heapNames)
+        gaugeReadings = sampled.originals
     }
 
     /// CPU seconds spent by threads that have since exited.
@@ -291,12 +357,24 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
         return max(0.0, usage.totalCpuSeconds - liveSum)
     }
 
-    /// Footprint minus counted heap and all tracked `MemoryGauge`s; `nil` without `heap` or footprint
+    /// Footprint minus counted heap and external memory gauges. Requires heap and footprint
     /// (`procwatch::Snapshot::unaccounted`).
     public var unaccountedFootprintBytes: Int64? {
         guard let heap, let footprint = usage.footprintBytes else { return nil }
-        let gaugeSum = gauges.values.reduce(0, +)
-        return Int64(clamping: footprint) - max(0, heap.liveBytes) - gaugeSum
+        if let gaugeReadings {
+            // A heap registration covers all gauges of that exact name.
+            // In particular "é" and "e\u{301}" may be different resources.
+            let heapKeys = Set(gaugeReadings.lazy.filter(\.isHeap).map { Array($0.name.utf8) })
+            let external = gaugeReadings.reduce(into: Int64(0)) { total, reading in
+                if !heapKeys.contains(Array(reading.name.utf8)) { total &+= reading.bytes }
+            }
+            return Int64(clamping: footprint) &- max(0, heap.liveBytes) &- external
+        }
+        let breakdown = heapGaugeNames ?? GaugeRegistry.shared.heapNames
+        let external = gauges.reduce(into: Int64(0)) { bytes, entry in
+            if !breakdown.contains(entry.key) { bytes &+= entry.value }
+        }
+        return Int64(clamping: footprint) &- max(0, heap.liveBytes) &- external
     }
 
     /// Upstream alias for `unaccountedFootprintBytes`.
@@ -306,24 +384,26 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
 
     /// Sorted gauges descending by byte count (`procwatch::gauges()`).
     public var sortedGauges: [(name: String, bytes: Int64)] {
-        gauges.map { ($0.key, $0.value) }.sorted {
-            if $0.1 != $1.1 { return $0.1 > $1.1 }
-            return $0.0 < $1.0
-        }
+        let entries = gaugeReadings?.map { ($0.name, $0.bytes) } ?? gauges.map { ($0.key, $0.value) }
+        return entries.sorted(by: GaugeRegistry.largerFirst)
     }
 
     /// Serializes the snapshot to upstream `procwatch::Snapshot::to_json` format.
     public func toJSON() -> String {
-        func clean(_ name: String) -> String {
-            String(name.unicodeScalars.filter { scalar in
-                scalar.value >= 0x20 && scalar != "\"" && scalar != "\\" && scalar.value != 0x7F
-            })
+        func appendClean(_ name: String, to out: inout String) {
+            for scalar in name.unicodeScalars {
+                if scalar.properties.generalCategory != .control && scalar != "\"" && scalar != "\\" {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
         }
         func appendMap(_ out: inout String, _ entries: [(name: String, bytes: Int64)]) {
             out.append("{")
             for (i, entry) in entries.enumerated() {
                 if i > 0 { out.append(",") }
-                out.append("\"\(clean(entry.name))\":\(entry.bytes)")
+                out.append("\"")
+                appendClean(entry.name, to: &out)
+                out.append("\":\(entry.bytes)")
             }
             out.append("}")
         }
@@ -340,19 +420,22 @@ public struct ProcessSnapshot: Sendable, Equatable, Codable {
             exitedThreadCpuSeconds,
             usage.openFDs ?? 0
         )
+        s.reserveCapacity(256 + threads.count * 48 + gauges.count * 32)
         for (i, t) in threads.enumerated() {
             if i > 0 { s.append(",") }
-            s.append(String(format: "{\"name\":\"%@\",\"cpu_s\":%.3f}", clean(t.name), t.cpuSeconds))
+            s.append("{\"name\":\"")
+            appendClean(t.name, to: &s)
+            s.append(String(format: "\",\"cpu_s\":%.3f}", t.cpuSeconds))
         }
         s.append("]")
         if let h = heap {
             s.append(
                 String(
-                    format: ",\"heap\":{\"live\":%lld,\"peak\":%lld,\"allocations\":%llu,\"largest\":%d,\"big_live\":%lld,\"big_blocks\":%lld,\"tags\":",
+                    format: ",\"heap\":{\"live\":%lld,\"peak\":%lld,\"allocations\":%llu,\"largest\":%lld,\"big_live\":%lld,\"big_blocks\":%lld,\"tags\":",
                     h.liveBytes,
                     h.peakBytes,
                     h.allocations,
-                    h.largestBytes,
+                    Int64(h.largestBytes),
                     h.bigLiveBytes,
                     h.bigBlocks
                 )
@@ -484,6 +567,48 @@ public enum ProcessSampler {
         #endif
     }
 
+    /// The libproc-only view omits process-owned heap and gauge instrumentation
+    /// even when the caller asks about its own PID. A failed read has no sample.
+    static func snapshot(of pid: Int32) -> ProcessSnapshot? {
+        #if os(macOS)
+        guard let usage = sampleProcUsage(pid: pid) else { return nil }
+        return ProcessSnapshot(
+            pid: pid,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000.0),
+            usage: usage,
+            threads: sampleThreads(pid: pid)
+        )
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(macOS)
+    private static func sampleProcUsage(pid: Int32) -> ProcessUsage? {
+        guard pid > 0 else { return nil }
+        var rusage = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &rusage) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, rebound)
+            }
+        }
+        guard result == 0 else { return nil }
+        let tickScale = machTicksToSeconds()
+        let user = Double(rusage.ri_user_time) * tickScale
+        let sys = Double(rusage.ri_system_time) * tickScale
+        return ProcessUsage(
+            residentBytes: rusage.ri_resident_size,
+            virtualBytes: 0,
+            footprintBytes: rusage.ri_phys_footprint,
+            footprintPeakBytes: rusage.ri_lifetime_max_phys_footprint,
+            cpuUserSeconds: user,
+            cpuSystemSeconds: sys,
+            totalCpuSeconds: user + sys,
+            openFDs: sampleOpenFDs(pid: pid)
+        )
+    }
+    #endif
+
     #if os(WASI)
     /// Browsers expose no host process to sample.
     public static func snapshot(
@@ -501,36 +626,9 @@ public enum ProcessSampler {
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
         #if os(macOS)
         let isSelf = (pid == getpid())
-        let usage: ProcessUsage
-        if isSelf {
-            usage = sampleUsage()
-        } else {
-            var rusage = rusage_info_v4()
-            let rusageResult = withUnsafeMutablePointer(to: &rusage) { ptr in
-                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                    proc_pid_rusage(pid, RUSAGE_INFO_V4, rebound)
-                }
-            }
-            if rusageResult == 0 {
-                let tickScale = machTicksToSeconds()
-                let user = Double(rusage.ri_user_time) * tickScale
-                let sys = Double(rusage.ri_system_time) * tickScale
-                usage = ProcessUsage(
-                    residentBytes: rusage.ri_resident_size,
-                    virtualBytes: 0,
-                    footprintBytes: rusage.ri_phys_footprint,
-                    footprintPeakBytes: rusage.ri_lifetime_max_phys_footprint,
-                    cpuUserSeconds: user,
-                    cpuSystemSeconds: sys,
-                    totalCpuSeconds: user + sys,
-                    openFDs: sampleOpenFDs(pid: pid)
-                )
-            } else {
-                usage = ProcessUsage()
-            }
-        }
+        let usage = isSelf ? sampleUsage() : (sampleProcUsage(pid: pid) ?? ProcessUsage())
         let threads = sampleThreads(pid: pid)
-        let gauges = isSelf ? gaugeRegistry.allValues() : [:]
+        let gauges = isSelf ? gaugeRegistry.processSnapshot() : SampledGauges()
         let heap = isSelf ? allocator.heap() : nil
         return ProcessSnapshot(
             pid: pid,
@@ -538,12 +636,12 @@ public enum ProcessSampler {
             usage: usage,
             threads: threads,
             heap: heap,
-            gauges: gauges
+            sampled: gauges
         )
         #elseif os(iOS) || os(tvOS) || os(visionOS)
         let isSelf = (pid == getpid())
         let usage = isSelf ? sampleUsage() : ProcessUsage()
-        let gauges = isSelf ? gaugeRegistry.allValues() : [:]
+        let gauges = isSelf ? gaugeRegistry.processSnapshot() : SampledGauges()
         let heap = isSelf ? allocator.heap() : nil
         return ProcessSnapshot(
             pid: pid,
@@ -551,13 +649,13 @@ public enum ProcessSampler {
             usage: usage,
             threads: [],
             heap: heap,
-            gauges: gauges
+            sampled: gauges
         )
         #elseif os(Linux) || os(Android)
         let isSelf = (pid == getpid())
         let usage = isSelf ? sampleUsage() : ProcessUsage()
         let threads = isSelf ? sampleLinuxThreads() : []
-        let gauges = isSelf ? gaugeRegistry.allValues() : [:]
+        let gauges = isSelf ? gaugeRegistry.processSnapshot() : SampledGauges()
         let heap = isSelf ? allocator.heap() : nil
         return ProcessSnapshot(
             pid: pid,
@@ -565,13 +663,13 @@ public enum ProcessSampler {
             usage: usage,
             threads: threads,
             heap: heap,
-            gauges: gauges
+            sampled: gauges
         )
         #elseif os(Windows)
         let processID = GetCurrentProcessId()
         let isSelf = UInt32(bitPattern: pid) == processID
         let usage = isSelf ? sampleUsage() : ProcessUsage()
-        let gauges = isSelf ? gaugeRegistry.allValues() : [:]
+        let gauges = isSelf ? gaugeRegistry.processSnapshot() : SampledGauges()
         let heap = isSelf ? allocator.heap() : nil
         return ProcessSnapshot(
             pid: pid,
@@ -579,7 +677,7 @@ public enum ProcessSampler {
             usage: usage,
             threads: isSelf ? sampleWindowsThreads(processID: processID) : [],
             heap: heap,
-            gauges: gauges
+            sampled: gauges
         )
         #else
         return ProcessSnapshot(pid: pid, timestampMs: nowMs, usage: ProcessUsage())
@@ -598,13 +696,11 @@ public enum ProcessSampler {
 
     #if os(macOS)
     private static func machTicksToSeconds() -> Double {
-        var info = mach_timebase_info_data_t()
-        mach_timebase_info(&info)
-        guard info.denom != 0 else { return 1e-9 }
+        guard let info = Procwatch.timebase else { return 1e-9 }
         return Double(info.numer) / Double(info.denom) / 1_000_000_000.0
     }
 
-    private static func sampleOpenFDs(pid: Int32) -> UInt32? {
+    static func sampleOpenFDs(pid: Int32) -> UInt32? {
         let fdInfoSize = MemoryLayout<proc_fdinfo>.stride
         let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard needed > 0 else { return nil }
@@ -656,15 +752,8 @@ public enum ProcessSampler {
                 residentBytes = rssPages * pageSize
             }
         }
-        if residentBytes == 0, let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8) {
-            for line in status.split(separator: "\n") where line.hasPrefix("VmRSS:") {
-                let digits = line.dropFirst(6).split(whereSeparator: { $0.isWhitespace })
-                if let kb = digits.first.flatMap({ UInt64($0) }) {
-                    residentBytes = kb * 1024
-                }
-                break
-            }
-        }
+        let memory = Usage.linuxMemory()
+        residentBytes = memory.resident ?? residentBytes
         var ru = rusage()
         var userSec = 0.0
         var sysSec = 0.0
@@ -680,8 +769,10 @@ public enum ProcessSampler {
         let openFDs = (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/fd")).map { UInt32($0.count) }
         return ProcessUsage(
             residentBytes: residentBytes,
+            residentPeakBytes: memory.residentPeak,
+            anonymousResidentBytes: memory.anonymousResident,
             virtualBytes: virtualBytes,
-            footprintBytes: residentBytes > 0 ? residentBytes : nil,
+            footprintBytes: nil,
             footprintPeakBytes: nil,
             cpuUserSeconds: userSec,
             cpuSystemSeconds: sysSec,
@@ -748,14 +839,7 @@ public enum ProcessSampler {
 
     private static func sampleWindowsUsage() -> ProcessUsage {
         let process = GetCurrentProcess()
-        var pmc = PROCESS_MEMORY_COUNTERS()
-        pmc.cb = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS>.size)
-        var residentBytes: UInt64 = 0
-        var virtualBytes: UInt64 = 0
-        if K32GetProcessMemoryInfo(process, &pmc, pmc.cb) {
-            residentBytes = UInt64(pmc.WorkingSetSize)
-            virtualBytes = UInt64(pmc.PagefileUsage)
-        }
+        let memory = Usage.windowsMemory()
         var creation = FILETIME()
         var exit = FILETIME()
         var kernel = FILETIME()
@@ -767,9 +851,12 @@ public enum ProcessSampler {
             userSec = seconds(user)
         }
         return ProcessUsage(
-            residentBytes: residentBytes,
-            virtualBytes: virtualBytes,
-            footprintBytes: residentBytes > 0 ? residentBytes : nil,
+            residentBytes: memory.resident ?? 0,
+            residentPeakBytes: memory.residentPeak,
+            privateCommitBytes: memory.privateCommit,
+            anonymousResidentBytes: memory.anonymousResident,
+            virtualBytes: memory.privateCommit ?? 0,
+            footprintBytes: nil,
             footprintPeakBytes: nil,
             cpuUserSeconds: userSec,
             cpuSystemSeconds: sysSec,
@@ -780,64 +867,88 @@ public enum ProcessSampler {
     #endif
 }
 
-/// Thread-safe byte gauge for memory not visible to the allocator (e.g., GPU textures, pixel buffers).
+/// Heap gauges describe storage already counted by the process allocator.
+/// External gauges track additional native buffers, surfaces or GPU resources.
+public enum GaugeKind: String, Sendable, Equatable, Codable {
+    case external, heap
+}
+
 public final class MemoryGauge: @unchecked Sendable {
     public let name: String
-    private let lock = PortableLock(initialState: Int64(0))
+    public let kind: GaugeKind
+    private weak var registry: GaugeRegistry?
+    private let lock = PortableLock(initialState: (bytes: Int64(0), registered: false))
 
-    public init(name: String, registry: GaugeRegistry? = .shared) {
+    public init(name: String, kind: GaugeKind = .external, registry: GaugeRegistry? = .shared) {
         self.name = name
-        registry?.register(self)
+        self.kind = kind
+        self.registry = registry
     }
 
-    public var bytes: Int64 {
-        lock.withLock { $0 }
+    public static func heap(_ name: String, registry: GaugeRegistry? = .shared) -> MemoryGauge {
+        MemoryGauge(name: name, kind: .heap, registry: registry)
     }
 
-    public func add(_ delta: Int64) {
-        lock.withLock { $0 += delta }
+    public var bytes: Int64 { lock.withLock { $0.bytes } }
+
+    private func record(_ apply: (inout Int64) -> Void) {
+        let first = lock.withLock { state -> Bool in
+            apply(&state.bytes)
+            guard !state.registered else { return false }
+            state.registered = true
+            return true
+        }
+        // Never acquire the registry lock under the value lock. Sampling
+        // takes those locks in the opposite order.
+        if first { registry?.register(self) }
     }
 
-    public func subtract(_ delta: Int64) {
-        lock.withLock { $0 -= delta }
-    }
+    public func add(_ delta: Int64) { record { $0 &+= delta } }
+    public func subtract(_ delta: Int64) { lock.withLock { $0.bytes &-= delta } }
+    public func set(_ value: Int64) { record { $0 = value } }
 
-    public func set(_ value: Int64) {
-        lock.withLock { $0 = value }
-    }
-
-    /// Adds `bytes` now and subtracts them when the returned `MemoryLease` is released or invalidated.
+    /// Adds `bytes` now and subtracts them when the returned lease is released.
     public func track(_ bytes: Int64) -> MemoryLease {
         add(bytes)
         return MemoryLease(gauge: self, bytes: bytes)
     }
 }
 
-/// RAII lease that subtracts tracked bytes from a `MemoryGauge` on `deinit` or `release()`.
+/// A resizable contribution to a shared gauge. A released lease stays released,
+/// including when a resize races with an explicit release.
 public final class MemoryLease: @unchecked Sendable {
     private let gauge: MemoryGauge
-    public let bytes: Int64
-    private let released = PortableLock(initialState: false)
+    private let state: PortableLock<(bytes: Int64, released: Bool)>
+    public var bytes: Int64 { state.withLock { $0.bytes } }
 
     fileprivate init(gauge: MemoryGauge, bytes: Int64) {
         self.gauge = gauge
-        self.bytes = bytes
+        state = PortableLock(initialState: (bytes, false))
+    }
+
+    public static func empty(gauge: MemoryGauge) -> MemoryLease {
+        MemoryLease(gauge: gauge, bytes: 0)
+    }
+
+    public func set(_ bytes: Int64) {
+        state.withLock { state in
+            guard !state.released, state.bytes != bytes else { return }
+            if bytes > state.bytes { gauge.add(bytes &- state.bytes) }
+            else { gauge.subtract(state.bytes &- bytes) }
+            state.bytes = bytes
+        }
     }
 
     public func release() {
-        let shouldSubtract = released.withLock { flag -> Bool in
-            if flag { return false }
-            flag = true
-            return true
-        }
-        if shouldSubtract {
-            gauge.subtract(bytes)
+        state.withLock { state in
+            guard !state.released else { return }
+            if state.bytes != 0 { gauge.subtract(state.bytes) }
+            state.bytes = 0
+            state.released = true
         }
     }
 
-    deinit {
-        release()
-    }
+    deinit { release() }
 }
 
 /// Registry of active `MemoryGauge` instances (up to `maxGauges = 64`, matching `procwatch::gauge::GAUGES`).
@@ -845,27 +956,104 @@ public final class GaugeRegistry: @unchecked Sendable {
     public static let maxGauges = 64
     public static let shared = GaugeRegistry()
 
-    private let lock = PortableLock(initialState: [String: MemoryGauge]())
+    private struct Registered {
+        // Existing keyed readers use the latest gauge for a name. Captures
+        // need every registration, including independent gauges with the
+        // same label, to aggregate their counters before filtering zeros.
+        var keyed: [String: MemoryGauge] = [:]
+        var measurements: [MemoryGauge] = []
+    }
+    private let lock = PortableLock(initialState: Registered())
 
     public init() {}
 
     public func register(_ gauge: MemoryGauge) {
-        lock.withLock { gauges in
-            if gauges[gauge.name] != nil || gauges.count < Self.maxGauges {
-                gauges[gauge.name] = gauge
+        lock.withLock { registered in
+            if registered.keyed[gauge.name] != nil || registered.keyed.count < Self.maxGauges {
+                registered.keyed[gauge.name] = gauge
+            }
+            if registered.measurements.count < Self.maxGauges &&
+                !registered.measurements.contains(where: { $0 === gauge }) {
+                registered.measurements.append(gauge)
             }
         }
     }
 
+    /// One reading per distinct gauge, preserving duplicate labels in
+    /// registration order. The registry holds at most 64 readings.
+    public func measurements() -> [(name: String, bytes: Int64)] {
+        lock.withLock { $0.measurements.map { ($0.name, $0.bytes) } }
+    }
+
+    /// One entry per live registration, largest first. Distinct gauges
+    /// may have the same label when several windows own similar resources.
+    public func gauges() -> [(name: String, bytes: Int64)] {
+        measurements().sorted(by: Self.largerFirst)
+    }
+
+    /// Heap breakdowns are already included in the allocator's live total.
+    public func externalGauges() -> [(name: String, bytes: Int64)] {
+        let values: [(name: String, bytes: Int64)] = lock.withLock { registry in
+            registry.measurements.compactMap { gauge in
+                guard gauge.kind == .external else { return nil }
+                return (gauge.name, gauge.bytes)
+            }
+        }
+        return values.sorted(by: Self.largerFirst)
+    }
+
+    fileprivate static func largerFirst(_ a: (name: String, bytes: Int64), _ b: (name: String, bytes: Int64)) -> Bool {
+        if a.bytes != b.bytes { return a.bytes > b.bytes }
+        return a.name.utf8.lexicographicallyPrecedes(b.name.utf8)
+    }
+
+    /// ProcessSnapshot stores a dictionary. Sum independent gauges with
+    /// the same label before projecting to that representation. Keep the
+    /// existing last-registration view in snapshot() and allValues().
+    func processSnapshot() -> SampledGauges {
+        lock.withLock { registry in
+            var result = SampledGauges()
+            var readings: [SampledGauges.Reading] = []
+            readings.reserveCapacity(registry.measurements.count)
+            for gauge in registry.measurements {
+                let bytes = gauge.bytes
+                let isHeap = gauge.kind == .heap
+                result.values[gauge.name, default: 0] &+= bytes
+                if isHeap { result.heapNames.insert(gauge.name) }
+                readings.append(.init(name: gauge.name, bytes: bytes, isHeap: isHeap))
+            }
+            if result.values.count != readings.count { result.originals = readings }
+            return result
+        }
+    }
+
+    public var heapNames: Set<String> {
+        lock.withLock { Set($0.keyed.values.lazy.filter { $0.kind == .heap }.map(\.name)) }
+    }
+
+    public func snapshot() -> (values: [String: Int64], heapNames: Set<String>) {
+        lock.withLock { registered in
+            let gauges = registered.keyed
+            let heap = Set(gauges.values.lazy.filter { $0.kind == .heap }.map(\.name))
+            return (gauges.mapValues { $0.bytes }, heap)
+        }
+    }
+
+    public func externalValues() -> [String: Int64] {
+        lock.withLock { registered in
+            registered.keyed.filter { $0.value.kind == .external }.mapValues { $0.bytes }
+        }
+    }
+
     public func allValues() -> [String: Int64] {
-        lock.withLock { gauges in
-            gauges.mapValues { $0.bytes }
+        lock.withLock { registered in
+            registered.keyed.mapValues { $0.bytes }
         }
     }
 
     public func sortedValues() -> [(name: String, bytes: Int64)] {
         allValues()
             .map { (name: $0.key, bytes: $0.value) }
-            .sorted { $0.bytes > $1.bytes }
+            .sorted(by: Self.largerFirst)
     }
 }

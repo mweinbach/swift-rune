@@ -7,7 +7,9 @@
 struct RuneGLProduction {
     const RuneGLAPI *gl;
     GLuint program, vao;
-    GLint viewport, origin, srgb_blend, in_layer, fade_stops;
+    GLint viewport, origin, srgb_blend, in_layer, fade_stops, image_linear;
+    GLint pose, cutout;
+    int posed;
     GLint spring_first, spring_time, atlas_fill, subpixel_geom;
 };
 
@@ -15,28 +17,50 @@ enum { frame_stride = 128, frame_slots = 8 };
 
 RuneGLProduction *rune_production_create(const RuneGLAPI *gl, int es, int variant, const char *vs,
                                          const char *fs, char *error, size_t capacity) {
+    GLuint program = rune_gl_program_variant(gl, es, variant, vs, fs, error, capacity);
+    return rune_production_adopt(gl, program, variant, error, capacity);
+}
+
+RuneGLProduction *rune_production_adopt(const RuneGLAPI *gl, GLuint program, int variant,
+                                        char *error, size_t capacity) {
+    if (!program) return NULL;
     RuneGLProduction *p = calloc(1, sizeof(*p));
     if (!p) {
         if (error && capacity) snprintf(error, capacity, "Cannot allocate Rune GL frame pipeline");
+        gl->DeleteProgram(program);
         return NULL;
     }
     p->gl = gl;
-    p->program = rune_gl_program_variant(gl, es, variant, vs, fs, error, capacity);
-    if (!p->program) {
-        free(p);
-        return NULL;
-    }
+    p->program = program;
     gl->UseProgram(p->program);
     p->viewport = gl->GetUniformLocation(p->program, "uViewport");
     p->origin = gl->GetUniformLocation(p->program, "uOrigin");
+    p->pose = gl->GetUniformLocation(p->program, "uPoseProjection");
     p->srgb_blend = gl->GetUniformLocation(p->program, "uSRGBBlend");
+    p->image_linear = gl->GetUniformLocation(p->program, "uImageLinear");
     p->in_layer = gl->GetUniformLocation(p->program, "uInLayer");
     p->fade_stops = gl->GetUniformLocation(p->program, "uFadeStops");
     GLint glyph = gl->GetUniformLocation(p->program, "uGlyphAtlas");
     GLint image = gl->GetUniformLocation(p->program, "uImageAtlas");
     const int mask_fill = variant == RUNE_GL_MASK_FILL;
+    // Driver constant folding removes the unused texture and transfer
+    // uniforms from programs specialized to one kind of instance.
+    const int cutout = variant == RUNE_GL_INLINE_CUTOUT;
+    p->cutout = cutout ? gl->GetUniformLocation(p->program, "uCutout[0]") : -1;
+    if (cutout && (p->cutout < 0 || image < 0)) {
+        if (error && capacity) snprintf(error, capacity, "Rune GL cutout shader interface mismatch");
+        rune_production_destroy(p);
+        return NULL;
+    }
+    const int atlas_lcd = variant == RUNE_GL_LCD_ATLAS;
+    if (atlas_lcd && glyph < 0) {
+        if (error && capacity) snprintf(error, capacity, "Rune GL LCD glyph atlas is unbound");
+        rune_production_destroy(p);
+        return NULL;
+    }
+    const int pinned = variant == RUNE_GL_PINNED || variant == RUNE_GL_PINNED_OUTLINE || cutout || atlas_lcd;
     if (p->viewport < 0 || p->origin < 0 ||
-        (!mask_fill && (p->srgb_blend < 0 || p->in_layer < 0 || glyph < 0 ||
+        (!mask_fill && !pinned && (p->srgb_blend < 0 || p->in_layer < 0 || glyph < 0 ||
                         (variant != RUNE_GL_COMMON && image < 0)))) {
         if (error && capacity) snprintf(error, capacity, "Rune GL frame shader interface mismatch");
         rune_production_destroy(p);
@@ -47,7 +71,7 @@ RuneGLProduction *rune_production_create(const RuneGLAPI *gl, int es, int varian
     p->atlas_fill = gl->GetUniformLocation(p->program, "uAtlasFill");
     p->subpixel_geom = gl->GetUniformLocation(p->program, "uSubpixelGeom");
     if (p->subpixel_geom < 0) p->subpixel_geom = gl->GetUniformLocation(p->program, "uSubpixelGeom[0]");
-    if (variant == RUNE_GL_OUTLINE || variant == RUNE_GL_OUTLINE_LCD || mask_fill) {
+    if (variant == RUNE_GL_OUTLINE || variant == RUNE_GL_OUTLINE_LCD || variant == RUNE_GL_PINNED_OUTLINE || mask_fill) {
         GLint outlines = gl->GetUniformLocation(p->program, "uOutlines");
         if (outlines < 0 || p->atlas_fill < 0) {
             if (error && capacity) snprintf(error, capacity, "Rune outline shader has no integer outline store");
@@ -78,6 +102,15 @@ RuneGLProduction *rune_production_create(const RuneGLAPI *gl, int es, int varian
     return p;
 }
 
+void rune_production_cutout(RuneGLProduction *p, const uint32_t *words) {
+    // GLSL ES can canonicalize a float NaN. Transport both integer halves
+    // of each packed fade word as exact numbers instead of bit-cast floats.
+    float values[28];
+    memcpy(values, words, sizeof(values));
+    p->gl->UseProgram(p->program);
+    p->gl->Uniform4fv(p->cutout, 7, values);
+}
+
 void rune_production_destroy(RuneGLProduction *p) {
     if (!p) return;
     if (p->vao) p->gl->DeleteVertexArrays(1, &p->vao);
@@ -85,13 +118,16 @@ void rune_production_destroy(RuneGLProduction *p) {
     free(p);
 }
 
+int rune_production_supports_pose(const RuneGLProduction *p) { return p && p->pose >= 0; }
+
 void rune_production_batch(RuneGLProduction *p, GLuint buffer, int width, int height,
                            int origin_x, int origin_y, size_t first, size_t count,
-                           int srgb_blend, int in_layer, int atlas_fill, const float fade_stops[2],
-                           const float subpixel_geom[16], const RuneGLFrameSprings *springs) {
+                           int srgb_blend, int in_layer, int atlas_fill, int image_linear, const float fade_stops[2],
+                           const float subpixel_geom[16], const RuneGLFrameSprings *springs, const float pose[4]) {
     if (!count) return;
     const RuneGLAPI *gl = p->gl;
     gl->UseProgram(p->program);
+    if (p->image_linear >= 0) gl->Uniform1i(p->image_linear, image_linear);
     gl->BindVertexArray(p->vao);
     gl->BindBuffer(GL_ARRAY_BUFFER, buffer);
     uintptr_t offset = first * frame_stride;
@@ -104,6 +140,11 @@ void rune_production_batch(RuneGLProduction *p, GLuint buffer, int width, int he
                              (const void *)(offset + 112));
     gl->Uniform2f(p->viewport, (float)width, (float)height);
     gl->Uniform2f(p->origin, (float)origin_x, (float)origin_y);
+    if (p->pose >= 0 && (pose || p->posed)) {
+        static const float zero_pose[4] = {0};
+        gl->Uniform4fv(p->pose, 1, pose ? pose : zero_pose);
+        p->posed = pose != NULL;
+    }
     gl->Uniform1i(p->srgb_blend, srgb_blend);
     gl->Uniform1i(p->in_layer, in_layer);
     if (p->fade_stops >= 0) gl->Uniform2f(p->fade_stops, fade_stops ? fade_stops[0] : 0.0f, fade_stops ? fade_stops[1] : 0.0f);
@@ -126,6 +167,7 @@ void rune_production_batch(RuneGLProduction *p, GLuint buffer, int width, int he
             gl->ActiveTexture(GL_TEXTURE1); /* draw_batch leaves the image atlas active. */
         }
     }
+    rune_gl_note_draw(gl);
     gl->DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)count);
 }
 

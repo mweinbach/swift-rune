@@ -48,8 +48,13 @@ internal enum MacOSInputEvents {
     /// current event while it dispatches it): its timestamp when it is that kind, else AppKit's
     /// current event's when that is, else nil, so it arrived now (`native(kind)`).
     static func timestamp(_ kind: HostInputKind, _ event: NSEvent?) -> Double? {
-        if let event, matches(event.type, kind) { return event.timestamp }
-        return current(kind)?.timestamp
+        let matched = event.flatMap { matches($0.type, kind) ? $0 : nil } ?? current(kind)
+        switch matched?.type {
+        case .keyDown: InputTime.PersonInput.key.arrived()
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: InputTime.PersonInput.press.arrived()
+        default: break
+        }
+        return matched?.timestamp
     }
 
     /// Whether an event of `type` is input of `kind` (`native`'s `matches`).

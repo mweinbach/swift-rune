@@ -12,34 +12,63 @@ internal final class Slice2RuntimeState {
     struct TouchFinger: Equatable {
         var id: UInt64
         var origin: Vec2
-        var last: Float
+        var position: Vec2
         var at: Double
-        var velocity: Float
+        var velocity: TrackpadMomentum.VelocityTrack
+        var downTime: Double = 0
+        var downMods: Mods = .init()
+        var panFromCatch = false
+        var boost: CaughtScroll?
+        var holdSelectedText = false
         var mode: Mode
 
         enum Mode: Equatable {
             case pending(scroll: NodeId?, holdDue: Double)
+            case multiPending(scroll: NodeId?)
+            case caught(vertical: NodeId?, motion: CaughtScroll)
             case drag
             case menu
+            case selectDrag
             case cancelled
             case pan(scroll: NodeId, horizontal: Bool)
 
             var scroll: NodeId? {
                 switch self {
-                case .pending(let id, _): return id
+                case .pending(let id, _), .multiPending(let id): return id
+                case .caught(_, let motion): return motion.id
                 case .pan(let id, _): return id
-                case .drag, .menu, .cancelled: return nil
+                case .drag, .menu, .selectDrag, .cancelled: return nil
+                }
+            }
+
+            /// A press cancelled by a second finger pans like a caught scroll,
+            /// without inheriting its velocity or offering a drag claim.
+            var unpressedPan: (vertical: NodeId?, caught: CaughtScroll?)? {
+                switch self {
+                case .multiPending(let id): (id, nil)
+                case .caught(let id, let motion): (id, motion)
+                default: nil
                 }
             }
 
             var horizontal: Bool {
                 if case .pan(_, let h) = self { return h }
+                if case .caught(_, let motion) = self { return motion.horizontal }
                 return false
             }
         }
     }
 
-    var touchScroll: TouchScroll? = nil
+    // Keep the origin beside the shared machine so Swift's public
+    // TouchScroll and TouchEffect pattern matches stay source-compatible.
+    var touchCoastOrigin: CoastOrigin = .finger
+    var touchScroll: TouchScroll? = nil {
+        didSet {
+            if touchScroll?.coasting != true { touchCoastOrigin = .finger }
+        }
+    }
+    /// The previous extent in the space in which the finger origin was measured.
+    var touchBounds: (id: NodeId, horizontal: Bool, maximum: Double, offset: Double)?
     var touchFinger: TouchFinger? = nil
     var touchOverscrollX: [String: Float] = [:]
     var touchOverscrollY: [String: Float] = [:]
@@ -49,6 +78,21 @@ internal final class Slice2RuntimeState {
     var trackpadMomentum: Bool = false
 
     var scrollModes: [String: ScrollMode] = [:]
+    // A keep shifts the observer's offset too, but does not interrupt a
+    // fold's rigid pixel phase. Never derive these bits from observer reads.
+    var scrollPixelSnapOverride: Bool?
+    var userDirectScrolls = Set<String>()
+    var userScrolling = Set<String>()
+
+    func stepScrollInput() {
+        guard !userDirectScrolls.isEmpty || !userScrolling.isEmpty else { return }
+        swap(&userDirectScrolls, &userScrolling)
+        userDirectScrolls.removeAll(keepingCapacity: true)
+    }
+
+    func userHandMoving(_ path: String) -> Bool {
+        userDirectScrolls.contains(path) || userScrolling.contains(path) || abs(scrollModes[path]?.coast() ?? 0) > 1
+    }
     var scrollSlacks: [String: ScrollSlack] = [:]
     var scrollHeldByPath: [String: Bool] = [:]
     var scrollExtraYByPath: [String: Float] = [:]
@@ -69,6 +113,8 @@ internal final class Slice2RuntimeState {
     var liveTailWindows: [String: LiveTailWindow] = [:]
     var growthRowReorder: [NodeId: VirtualRowReorder] = [:]
     var unclampedBottomByPath: [String: Float] = [:]
+    /// Height each sticky section lost in its own still-closing fold.
+    var foldSections: [StickyFoldSection: Float] = [:]
     var growthScrollByKey: [String: String] = [:]
     var growthRowPathByKey: [String: String] = [:]
 
@@ -95,6 +141,8 @@ internal final class Slice2RuntimeState {
     var lastPressedPhysicalKey: PhysicalKeyCode? = nil
     var lastPressedKeyBase: Character? = nil
     var activeReorderSlides: Set<NodeId> = []
+    var preservePendingScrollSlack = false
+    var preserveActiveScrollSlack = false
 }
 
 internal func slice2DefaultKeyBase(for code: PhysicalKeyCode, fallbackKey: KeyEvent? = nil) -> Character? {
@@ -120,11 +168,17 @@ internal func slice2DefaultKeyBase(for code: PhysicalKeyCode, fallbackKey: KeyEv
     }
 }
 
-private enum Slice2ScrollConstants {
+internal enum Slice2ScrollConstants {
     static let touchLongPress: Double = 0.5
     static let touchSlop: Float = 8.0
-    static let touchFlingHold: Double = 0.1
     static let scrollDecay: Float = 2.002
+
+    /// Match the sampled velocity precision while keeping position in the
+    /// document's coordinate space until layout and paint project it.
+    static func coast(_ offset: Double, velocity: Float, dt: Float) -> (offset: Double, velocity: Float) {
+        let decay = exp(-scrollDecay * dt)
+        return (offset + Double(velocity * (1 - decay) / scrollDecay), velocity * decay)
+    }
 }
 
 extension Runtime {
@@ -132,9 +186,7 @@ extension Runtime {
 
     /// Returns whether the scrolled container matching `key` is within `tolerance` points of its bottom (`Runtime::scroll_at_bottom`).
     public func scrollAtBottom(forKey key: String, tolerance: Float = 1.0) -> Bool? {
-        if let idx = flatNodes.firstIndex(where: {
-            !$0.el.layout.scrollAxes.isEmpty && selectsElementSelector(key, path: $0.path, key: $0.key)
-        }) {
+        if let idx = scrollViewportForOffset(key: key, x: nil, y: 0) {
             let path = flatNodes[idx].path
             let cur = scrollOffsets[path]?.y ?? 0
             let maxExt = scrollMaxExtents[path]?.y ?? 0
@@ -145,7 +197,7 @@ extension Runtime {
 
     /// Whether a finger is currently down (`Runtime::touching`).
     public var isTouching: Bool {
-        slice2State.touchFinger != nil
+        slice2State.touchFinger != nil || !sync2921.activeTouches.isEmpty || !heldContacts.isEmpty || gestureBridge.hasTouch
     }
 
     internal var isTouchScrollActive: Bool {
@@ -171,6 +223,8 @@ extension Runtime {
 
     internal func cancelActiveScrollHolds(forPath path: String) {
         scrollNudges.removeValue(forKey: path)
+        scrollHands.removeValue(forKey: path)
+        updateScrollHoldWake()
     }
 
     // MARK: - PixelHold & ScrollMode Helpers
@@ -182,7 +236,22 @@ extension Runtime {
         return Vec2(exact.x, drawnY)
     }
 
+    internal func markScrollKeepMoved(_ path: String) {
+        var mode = slice2State.scrollModes[path] ?? .default
+        _ = ScrollMode.step(&mode, .moved)
+        slice2State.scrollModes[path] = mode
+    }
+
     internal func updateScrollMode(forPath path: String, event: ScrollMode.Event) {
+        switch event {
+        case .moved:
+            slice2State.userDirectScrolls.insert(path)
+        case .still:
+            slice2State.userDirectScrolls.remove(path)
+            slice2State.userScrolling.remove(path)
+        default:
+            break
+        }
         var mode = slice2State.scrollModes[path] ?? .default
         _ = ScrollMode.step(&mode, event)
         slice2State.scrollModes[path] = mode
@@ -215,7 +284,8 @@ extension Runtime {
         now: Double? = nil
     ) {
         let effScale = max(1.0, scale ?? self.pixelScale)
-        let (dx, dy) = wheelDelta(delta, scale: effScale, shift: shift && WheelDistance.shiftTurnsWheel)
+        let (dx, dy) = WheelDistance.wheelDelta(delta, scale: effScale, shift: shift && WheelDistance.shiftTurnsWheel,
+                                                linePoints: wheelLine ?? WheelDistance.linePoints)
         let evPhase = phase ?? .changed
         let mods = Mods(shift: shift)
         let clock = now ?? currentClockForScrollInput()
@@ -232,52 +302,89 @@ extension Runtime {
 
     /// Convenience alias for touch start (`Runtime::touch_down`).
     public func touchDown(id: UInt64, at pos: Vec2, time: Double) {
-        touchDown(id: id, at: pos, time: time, holdClock: nil)
+        touch(id: id, phase: .started, at: pos, time: time)
     }
 
     /// Hosts with a separate display clock supply its current time for the long-press wake.
     internal func touchDown(id: UInt64, at pos: Vec2, time: Double, holdClock: Double?) {
+        // Register a direct host down with the same contact dispatcher as
+        // move and up. Otherwise the up looks like an unknown second finger.
+        if pointerTelemetry.touchEventId == nil {
+            touch(id: id, phase: .started, at: pos, time: time, holdClock: holdClock)
+            return
+        }
         guard slice2State.touchFinger == nil else { return }
+        let previous = pointerTelemetry.touchEventId
+        pointerTelemetry.touchEventId = id
+        defer { pointerTelemetry.touchEventId = previous }
         let vIdx = scrollNodeAt(pos, horizontal: false)
         let vNode = vIdx.map { flatNodes[$0] }
-        let acrossNode = scrollNodeAt(pos, horizontal: true).map { flatNodes[$0] }
-
-        let across: (NodeId, Double)? = acrossNode.map { n in
-            (n.nodeId, Double((scrollOffsets[n.path]?.x ?? 0)))
+        if let vNode { foldScrollSlack(path: vNode.path) }
+        let acrossIdx = scrollNodeAt(pos, horizontal: true)
+        let caught = caughtScroll(vertical: vIdx, across: acrossIdx)
+        let across: (NodeId, Double)? = acrossIdx.map { i in
+            let n = flatNodes[i]
+            return (n.nodeId, touchPanOrigin(n.path, horizontal: true))
         }
         let vertical: (NodeId, Double)? = vNode.map { n in
-            (n.nodeId, Double((scrollOffsets[n.path]?.y ?? 0)))
+            (n.nodeId, touchPanOrigin(n.path, horizontal: false))
         }
         applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .down(across: across, vertical: vertical)), at: time)
+        rememberTouchBounds()
         pointerMove(to: pos, at: time)
-        pressDown(at: pos, at: time, mouse: false)
+        let mods = inputMachines.currentMods
         let mode: Slice2RuntimeState.TouchFinger.Mode
-        if pressDragsAtOnce() && pressDragAxis() == nil {
-            applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: vNode?.nodeId, velocity: 0)), at: time)
-            mode = .drag
-        } else if pressSuppressesHold() {
-            mode = .pending(scroll: vNode?.nodeId, holdDue: .infinity)
+        if let caught, shouldCatch(caught, at: pos) {
+            inputMachines.pressClicks.clear()
+            inputMachines.currentDoubleClickPair = nil
+            inputMachines.firstDoubleClick = nil
+            kitHooks.titlebar.otherPress()
+            syncPresentedScrollChromeForInput()
+            mode = .caught(vertical: vNode?.nodeId, motion: caught)
         } else {
-            let due = (holdClock ?? nowClock()) + Slice2ScrollConstants.touchLongPress
-            wakeAt(due)
-            mode = .pending(scroll: vNode?.nodeId, holdDue: due)
+            pressDown(at: pos, mods: mods, at: time, mouse: false)
+            if pressDragsAtOnce() && pressDragAxis() == nil {
+                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: vNode?.nodeId, velocity: 0)), at: time)
+                mode = .drag
+            } else {
+                let due = armTouchLongPress(at: pos, time: time, now: holdClock ?? nowClock(),
+                                            suppressed: pressSuppressesHold())
+                mode = .pending(scroll: vNode?.nodeId, holdDue: due)
+            }
         }
         slice2State.touchFinger = Slice2RuntimeState.TouchFinger(
             id: id,
             origin: pos,
-            last: 0,
+            position: pos,
             at: time,
-            velocity: 0,
+            velocity: .init(at: time, pos: 0),
+            downTime: time,
+            downMods: mods,
             mode: mode
         )
     }
 
     /// Convenience alias for touch move (`Runtime::touch_move`).
     public func touchMove(id: UInt64, at pos: Vec2, time: Double) {
+        if pointerTelemetry.touchEventId == nil {
+            touch(id: id, phase: .moved, at: pos, time: time)
+            return
+        }
         guard var finger = slice2State.touchFinger, finger.id == id else { return }
+        let previous = pointerTelemetry.touchEventId
+        pointerTelemetry.touchEventId = id
+        defer { pointerTelemetry.touchEventId = previous }
+        let linkBefore = pressedLink.flatMap { activeLinkPress(on: $0.path) }
+        let horizontalBefore = finger.mode.horizontal
         let dx = pos.x - finger.origin.x
         let dy = pos.y - finger.origin.y
+        if case .pending = finger.mode, let history = activeDrag?.history {
+            // Keep pre-threshold samples so a slow hold followed by a flick
+            // starts at the flick's speed without delivering a premature move.
+            history.observe(delta: Vec2(dx, dy), eventTime: time, now: nowClock())
+        }
         if case .pending(let pendingScroll, _) = finger.mode, hypot(dx, dy) > Slice2ScrollConstants.touchSlop {
+            cancelTouchHold()
             let origin = finger.origin
             let horizontal = abs(dx) > abs(dy)
             let drags = pressDragsElement()
@@ -285,32 +392,12 @@ extension Runtime {
             if drags && (dragAxis == nil || dragAxis == horizontal) {
                 applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
                 finger.mode = .drag
-            } else if drags {
-                _ = cancelActiveDrag(at: pos, time: time)
-                let across: (NodeId, Double)? = horizontal
-                    ? scrollNodeAt(origin, horizontal: true).map { idx in
-                        let n = flatNodes[idx]
-                        return (n.nodeId, Double(scrollOffsets[n.path]?.x ?? 0))
-                    }
-                    : nil
-                let vert: (NodeId, Double)? = (!horizontal ? pendingScroll : nil).flatMap { vid in
-                    nodePath(forId: vid).map { vPath in (vid, Double(scrollOffsets[vPath]?.y ?? 0)) }
-                }
-                if let (chosenId, _) = across {
-                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .pan(horizontal: horizontal, across: across, vertical: nil)), at: time)
-                    finger.mode = .pan(scroll: chosenId, horizontal: true)
-                } else if let (chosenId, _) = vert {
-                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .pan(horizontal: horizontal, across: nil, vertical: vert)), at: time)
-                    finger.mode = .pan(scroll: chosenId, horizontal: false)
-                } else {
-                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
-                    finger.mode = .cancelled
-                }
             } else if let claimer = touchDragClaim(
                 horizontal: horizontal,
                 sameAxisScroll: horizontal ? scrollNodeAt(origin, horizontal: true).map { flatNodes[$0].nodeId } : pendingScroll
             ) {
-                // An `El.claimsDragAxis` ancestor takes the finger along its axis (`touch_machine.rs`, 3d05a2652).
+                // A child constrained to the other axis yields to a claiming
+                // ancestor before an outer scroll view can take the finger.
                 applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
                 claimPressDrag(nodeIndex: claimer, horizontal: horizontal, at: time)
                 finger.mode = .drag
@@ -318,60 +405,150 @@ extension Runtime {
                 let across: (NodeId, Double)? = horizontal
                     ? scrollNodeAt(origin, horizontal: true).map { idx in
                         let n = flatNodes[idx]
-                        return (n.nodeId, Double(scrollOffsets[n.path]?.x ?? 0))
+                        return (n.nodeId, touchPanOrigin(n.path, horizontal: true))
                     }
                     : nil
-                let vert: (NodeId, Double)? = pendingScroll.flatMap { vid in
-                    nodePath(forId: vid).map { vPath in (vid, Double(scrollOffsets[vPath]?.y ?? 0)) }
+                let vert: (NodeId, Double)? = (drags && horizontal ? nil : pendingScroll).flatMap { vid in
+                    nodePath(forId: vid).map { vPath in (vid, touchPanOrigin(vPath, horizontal: false)) }
                 }
-                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .pan(horizontal: horizontal, across: across, vertical: vert)), at: time)
-                if let (chosenId, _) = across {
-                    finger.mode = .pan(scroll: chosenId, horizontal: true)
-                } else if let pendingScroll {
-                    finger.mode = .pan(scroll: pendingScroll, horizontal: false)
+                if appDragState.isPending && (drags || across != nil || vert != nil) {
+                    // A swipe on a plain payload pans a viewport. Outside a
+                    // viewport the payload is still eligible to start on move.
+                    cancelPointerForTouchHold(at: time)
+                } else if drags {
+                    _ = cancelActiveDrag(at: pos, time: time)
+                }
+                if drags && across == nil && vert == nil {
+                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
+                    finger.mode = .cancelled
                 } else {
-                    finger.mode = .drag
+                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .pan(horizontal: horizontal, across: across, vertical: vert)), at: time)
+                    rememberTouchBounds()
+                    beginTouchKeyboardDismiss(origin: origin, horizontal: horizontal,
+                                              pan: across?.0 ?? vert?.0, downTime: finger.downTime)
+                    if let (chosenId, _) = across {
+                        finger.mode = .pan(scroll: chosenId, horizontal: true)
+                    } else if let (chosenId, _) = vert {
+                        finger.mode = .pan(scroll: chosenId, horizontal: false)
+                    } else {
+                        finger.mode = .drag
+                    }
                 }
             }
+        } else if let (vertical, motion) = finger.mode.unpressedPan,
+                  hypot(dx, dy) > Slice2ScrollConstants.touchSlop {
+            cancelTouchHold()
+            let horizontal = abs(dx) > abs(dy)
+            let across: (NodeId, Double)? = horizontal ? scrollNodeAt(finger.origin, horizontal: true).map { i in
+                let node = flatNodes[i]
+                return (node.nodeId, touchPanOrigin(node.path, horizontal: true))
+            } : nil
+            let down: (NodeId, Double)? = vertical.flatMap { id in
+                nodePath(forId: id).map { (id, touchPanOrigin($0, horizontal: false)) }
+            }
+            if let motion, horizontal != motion.horizontal,
+               let claimer = touchDragClaim(at: finger.origin, horizontal: horizontal,
+                                            sameAxisScroll: horizontal ? across?.0 : vertical) {
+                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: motion.id, velocity: 0)), at: time)
+                let claimed = claimPressDrag(nodeIndex: claimer, horizontal: horizontal, at: time, caught: finger)
+                finger.mode = claimed ? .drag : .cancelled
+            } else if let (chosen, _) = across ?? down {
+                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll,
+                    .pan(horizontal: horizontal, across: across, vertical: down)), at: time)
+                rememberTouchBounds()
+                beginTouchKeyboardDismiss(origin: finger.origin, horizontal: horizontal,
+                                          pan: chosen, downTime: finger.downTime)
+                let alongX = across != nil
+                finger.mode = .pan(scroll: chosen, horizontal: alongX)
+                finger.panFromCatch = true
+                if let motion, chosen == motion.id, horizontal == motion.horizontal, alongX == motion.horizontal {
+                    finger.boost = motion
+                }
+            } else {
+                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: motion?.id ?? vertical, velocity: 0)), at: time)
+                finger.panFromCatch = true
+                finger.mode = .cancelled
+            }
+        } else if finger.mode == .menu, finger.holdSelectedText,
+                  selectionState.coordinator.phase.selection != nil,
+                  hypot(dx, dy) > Slice2ScrollConstants.touchSlop {
+            finger.mode = .selectDrag
+            beginHoldSelectionDrag(origin: finger.origin, at: time)
         }
         let along = finger.mode.horizontal ? dx : dy
-        let dt = time - finger.at
-        if dt > 0 {
-            finger.velocity = (along - finger.last) / Float(dt)
+        // A horizontal pan can be claimed after vertical pre-slop motion.
+        // Restart the rolling fit from the previous point on the chosen axis.
+        let previousAlong = finger.mode.horizontal
+            ? finger.position.x - finger.origin.x : finger.position.y - finger.origin.y
+        if horizontalBefore != finger.mode.horizontal {
+            finger.velocity = .init(at: finger.at, pos: previousAlong)
         }
-        finger.last = along
-        finger.at = time
+        finger.velocity.record(at: time, delta: along - previousAlong, pos: along)
+        finger.position = pos
+        if time >= finger.at { finger.at = time }
         slice2State.touchFinger = finger
+        if linkBefore != pressedLink.flatMap({ activeLinkPress(on: $0.path) }) { redrawPressFeedback() }
+        updateTouchKeyboardDismiss(y: pos.y, time: time)
 
         switch finger.mode {
         case .pan(let scrollId, _):
             applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .move(id: scrollId, d: along)), at: time)
         case .drag:
             pointerMove(to: pos, at: time)
-        case .pending, .menu, .cancelled:
+        case .selectDrag:
+            moveHoldSelectionDrag(to: pos, at: time)
+        case .pending, .multiPending, .caught, .menu, .cancelled:
             break
         }
     }
 
     /// Convenience alias for touch end/cancel (`Runtime::touch_up`).
     public func touchUp(id: UInt64, at pos: Vec2, time: Double, cancelled: Bool = false) {
+        if pointerTelemetry.touchEventId == nil {
+            touch(id: id, phase: cancelled ? .cancelled : .ended, at: pos, time: time)
+            return
+        }
         guard let finger = slice2State.touchFinger, finger.id == id else { return }
+        let previous = pointerTelemetry.touchEventId
+        pointerTelemetry.touchEventId = id
+        defer { pointerTelemetry.touchEventId = previous }
+        cancelTouchHold()
+        if !cancelled { updateTouchKeyboardDismiss(y: pos.y, time: time) }
+        finishTouchKeyboardDismiss(cancelled: cancelled)
         slice2State.touchFinger = nil
         let isPan: Bool
         if case .pan = finger.mode { isPan = true } else { isPan = false }
-        let velocity: Float = (isPan && !cancelled && (time - finger.at) < Slice2ScrollConstants.touchFlingHold) ? finger.velocity : 0
+        let release = isPan && !cancelled ? CoastOrigin.fingerRelease(finger.velocity.releaseVelocity(now: time)) : 0
+        slice2State.touchCoastOrigin = .finger
+        let velocity = finger.boost?.releaseVelocity(release, down: finger.downTime, lift: time) ?? release
         applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: finger.mode.scroll, velocity: velocity)), at: time)
 
-        if finger.mode == .menu || finger.mode == .cancelled {
+        if case .caught = finger.mode {
+            pointerLeave(at: time)
+            return
+        }
+        if finger.mode == .selectDrag {
+            endHoldSelectionDrag(at: pos, cancelled: cancelled, at: time)
+            if cancelled { cancelBuiltInPointer(at: time) }
+            else { pointerLeave(at: time) }
+            return
+        }
+        if finger.panFromCatch || finger.mode == .menu || finger.mode == .cancelled {
             pointerLeave(at: time)
             return
         }
         if cancelled {
-            cancelPointer(at: time)
+            cancelBuiltInPointer(at: time)
             return
         }
-        if case .drag = finger.mode {
+        if case .drag = finger.mode, pos != finger.position {
             pointerMove(to: pos, at: time)
+        }
+        if case .pending = finger.mode {
+            // A caption tap belongs to the region under the initial contact,
+            // even when small movements carry it into a neighboring region.
+            let caption = pressedPath == nil && isBareTitlebarDragRegion(at: finger.origin)
+            commitTouchTap(at: caption ? finger.origin : pos, time: time)
         }
         let releasePos = isPan ? finger.origin : pos
         pointerUp(at: releasePos, at: time)
@@ -379,19 +556,55 @@ extension Runtime {
         pointerLeave(at: time)
     }
 
+    func touchInMenu() -> Bool { slice2State.touchFinger?.mode == .menu }
+    func touchInSelectDrag() -> Bool { slice2State.touchFinger?.mode == .selectDrag }
+
+    /// Query this before delivering the matching release. Web activation
+    /// must not interpret an intercepted touch as a content tap.
+    var touchSuppressesActivation: Bool {
+        switch sync2921.touchMultiPhase {
+        case .draining, .postPinch: return true
+        case .idle, .oneFinger, .twoFinger: break
+        }
+        guard let finger = slice2State.touchFinger else { return false }
+        switch finger.mode {
+        case .caught, .multiPending, .menu, .selectDrag: return true
+        default: return finger.panFromCatch
+        }
+    }
+
     internal func fireTouchHold(at now: Double) {
+        guard pendingTouches.isEmpty else { return }
+        guard let finger = slice2State.touchFinger, case .pending = finger.mode else { return }
+        if longPress.timer.tick(at: now) { _ = commitTouchHold(at: now) }
+    }
+
+    @discardableResult
+    internal func commitTouchHold(at now: Double) -> Bool {
         guard let finger = slice2State.touchFinger,
-              case .pending(let scroll, let due) = finger.mode, now >= due else { return }
-        slice2State.touchFinger?.mode = .menu
-        applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: scroll, velocity: 0)), at: now)
-        cancelPointerForTouchHold(at: now)
-        secondaryDown(at: finger.origin, at: now)
-        secondaryUp(at: finger.origin, at: now)
+              case .pending(let scroll, _) = finger.mode else { return false }
+        return withPointerTelemetry(longPress.downTelemetry ?? .touch(finger.id)) {
+            let outcome = resolveTouchHold(at: finger.position, now: now)
+            if outcome.secondary && secondaryTarget(at: finger.origin, fromTouch: true) == nil {
+                slice2State.touchFinger?.mode = .pending(scroll: scroll, holdDue: .infinity)
+                return false
+            }
+            slice2State.touchFinger?.mode = outcome.drag ? .drag : .menu
+            applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: scroll, velocity: 0)), at: now)
+            if outcome.secondary {
+                slice2State.touchFinger?.holdSelectedText = false
+                cancelPointerForTouchHold(at: now)
+                secondaryDown(at: finger.origin, mouse: false, at: now)
+                secondaryUp(at: finger.origin, at: now)
+            }
+            return true
+        }
     }
 
     /// Cancels single-finger touch scroll/press capture when an edge drag or multi-touch gesture
     /// takes ownership, preserving `sync2921.activeTouches` and `sync2921.activeEdgeDrag`.
     internal func cancelSingleTouchForGestureTakeover(at now: Double) {
+        finishTouchKeyboardDismiss(cancelled: true)
         if let finger = slice2State.touchFinger {
             slice2State.touchFinger = nil
             applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: finger.mode.scroll, velocity: 0)), at: now)
@@ -404,7 +617,7 @@ extension Runtime {
         touchUp(id: id, at: pos, time: time, cancelled: true)
     }
 
-    internal func stepTouchScrollFrame(at now: Double, dt: Float) -> Bool {
+    internal func stepTouchScrollFrame(at now: Double, dt: Float, reposition: Bool = true) -> Bool {
         guard let active = slice2State.touchScroll,
               let path = nodePath(forId: active.id) else {
             if slice2State.touchScroll != nil && slice2State.touchFinger == nil {
@@ -412,15 +625,16 @@ extension Runtime {
             }
             return false
         }
-        let maxExt = scrollMaxExtents[path] ?? .zero
-        let overflow = Double(active.horizontal ? maxExt.x : maxExt.y)
+        guard let index = nodeByPath[path], !flatNodes[index].isHidden else { return false }
+        let maxExt = preciseScrollMax(path: path)
+        let overflow = active.horizontal ? maxExt.x : maxExt.y
         let effects = TouchScrollMachine.step(&slice2State.touchScroll, .tick(id: active.id, horizontal: active.horizontal, overflow: overflow, dt: dt))
-        let stillMoving = applyTouchEffects(effects, at: now) ?? false
+        let stillMoving = applyTouchEffects(effects, at: now, reposition: reposition) ?? false
         return stillMoving
     }
 
     @discardableResult
-    internal func applyTouchEffects(_ effects: Effects<TouchEffect>, at now: Double) -> Bool? {
+    internal func applyTouchEffects(_ effects: Effects<TouchEffect>, at now: Double, reposition: Bool = true) -> Bool? {
         var active: Bool? = nil
         for effect in effects {
             switch effect {
@@ -429,130 +643,191 @@ extension Runtime {
                     let nid = NodeId.hash("scroll:" + path)
                     let cur = scrollOffsets[path] ?? .zero
                     scrollGlidingPaths.remove(path)
+                    cancelWheelGlides(for: path, vertical: true, horizontal: false)
+                    scrollRequestsState.cancelGlide(viewport: path)
                     scrollStore.snap(nid, Props.SCROLL, to: cur)
                     updateScrollMode(forPath: path, event: .halt)
                 }
             case .stopAcross(let id):
                 if let path = nodePath(forId: id) {
                     slice2State.scrollHorizontalVelocities[path] = 0
+                    cancelWheelGlides(for: path, vertical: false, horizontal: true)
                     let nid = NodeId.hash("scroll:" + path)
                     let cur = scrollOffsets[path] ?? .zero
                     scrollStore.snap(nid, Props.SCROLL, to: cur)
                 }
             case .fling(let id, let horizontal, let velocity):
                 guard let path = nodePath(forId: id),
-                      let idx = nodeByPath[path] else { continue }
+                      let idx = nodeByPath[path], !flatNodes[idx].isHidden else { continue }
                 let clampedV = velocity.clamped(to: -8000...8000)
+                let logicalVelocity = horizontal && scrollFlow(at: idx) == .rtl ? clampedV : -clampedV
+                if !allowsRubberBand(path: path, horizontal: horizontal) {
+                    let axis = horizontal ? 0 : 1
+                    let pos = preciseScrollOffset(path: path)[axis]
+                    let maximum = preciseScrollMax(path: path)[axis]
+                    if (pos <= 0 && logicalVelocity < 0) || (pos >= maximum && logicalVelocity > 0) {
+                        if horizontal {
+                            slice2State.scrollHorizontalVelocities[path] = 0
+                            slice2State.touchOverscrollX[path] = nil
+                        } else {
+                            slice2State.touchOverscrollY[path] = nil
+                            updateScrollMode(forPath: path, event: .halt)
+                            if flatNodes[idx].el.layout.stickBottom, pos >= maximum - 0.5 {
+                                if logicalVelocity < 0 && maximum <= 0.5 { detachAtShrinkingEnd(path) }
+                                else { armAtScrollEnd(path) }
+                            }
+                        }
+                        slice2State.touchScroll = nil
+                        continue
+                    }
+                }
+                if startScrollSnapFling(path: path, horizontal: horizontal, velocity: logicalVelocity,
+                                        stopVelocity: slice2State.touchCoastOrigin.stopVelocity, at: now) {
+                    slice2State.touchScroll = nil
+                    continue
+                }
                 if horizontal {
                     let toward = scrollFlow(at: idx) == .rtl ? clampedV : -clampedV
                     slice2State.scrollHorizontalVelocities[path] = toward
                 } else {
-                    updateScrollMode(forPath: path, event: .coast(moving: clampedV != 0))
                     slice2State.scrollModes[path] = (slice2State.scrollModes[path] ?? .default).toMomentum(-clampedV)
                 }
+                if hasActiveRetainedLayers { requestLazyPoseArmForTouchCoast(id, path: path, horizontal: horizontal) }
             case .pan(let id, let origin, let horizontal, let d):
                 guard let path = nodePath(forId: id),
-                      let idx = nodeByPath[path] else { continue }
-                let maxExt = scrollMaxExtents[path] ?? .zero
-                let maxAxis = Double(horizontal ? maxExt.x : maxExt.y)
-                let toward: Double = horizontal
-                    ? (scrollFlow(at: idx) == .rtl ? Double(d) : -Double(d))
-                    : -Double(d)
-                let to = origin + toward
-                let edge = min(max(0.0, to), maxAxis)
-                let over = to - edge
-                let elastic = Float(edge + over * 0.55 / (1.0 + abs(over) * 0.55 / 300.0))
-                var cur = scrollOffsets[path] ?? .zero
-                if horizontal {
-                    cur.x = elastic
-                    slice2State.touchOverscrollX[path] = elastic
+                      let idx = nodeByPath[path], !flatNodes[idx].isHidden else { continue }
+                let maxExt = preciseScrollMax(path: path)
+                let maxAxis = horizontal ? maxExt.x : maxExt.y
+                let toward = horizontal && scrollFlow(at: idx) == .rtl ? Double(d) : -Double(d)
+                holdScrollSnap(path: path, horizontal: horizontal)
+                let raw = origin + toward
+                let elastic: Double
+                if allowsRubberBand(path: path, horizontal: horizontal) {
+                    elastic = TouchScrollMachine.rubberBand(raw, max: maxAxis)
                 } else {
-                    cur.y = elastic
-                    slice2State.touchOverscrollY[path] = elastic
-                    updateScrollMode(forPath: path, event: .moved)
+                    elastic = min(maxAxis, max(0, raw))
+                    // Drop the excess finger travel so reversing moves
+                    // immediately, even after a long push against the wall.
+                    if abs(elastic - raw) > 1e-6 {
+                        TouchScrollMachine.step(&slice2State.touchScroll,
+                            .anchorShift(id: id, horizontal: horizontal, delta: elastic - raw))
+                    }
                 }
-                let nid = NodeId.hash("scroll:" + path)
-                scrollOffsets[path] = cur
-                scrollStore.snap(nid, Props.SCROLL, to: cur)
+                var offset = preciseScrollOffset(path: path)
+                let before = offset
+                let previous = horizontal ? offset.x : offset.y
+                if horizontal {
+                    offset.x = elastic
+                    slice2State.touchOverscrollX[path] = Float(elastic)
+                } else {
+                    offset.y = elastic
+                    slice2State.touchOverscrollY[path] = Float(elastic)
+                    updateScrollMode(forPath: path, event: .rest)
+                    scrollRequestsState.cancelGlide(viewport: path)
+                    scrollRequestsState.stepCancel()
+                }
+                updateScrollMode(forPath: path, event: .moved)
+                storePreciseScrollOffset(offset, path: path)
+                slice2State.touchBounds = (id, horizontal, maxAxis, elastic)
                 scrollGlidingPaths.remove(path)
                 directScrolledPaths.insert(path)
-                scrollRequestsState.stepCancel()
-                scrollMovedSinceLastFrame = true
-                cancelPressedOnScrollIfNeeded(scrollNodeIndex: idx, at: now)
-                markScrollMovedByHand(path: path)
-                updateScrollPositionsWithoutClampingTouch(at: now)
-            case .hold(let id, let horizontal, let overflow):
-                if let path = nodePath(forId: id) {
-                    // Reduced motion or a settling frame holds no overscroll (93b148549).
-                    if trackpadStopsDead, var cur = scrollOffsets[path] {
-                        let maxAxis = Float(max(0.0, overflow))
-                        if horizontal { cur.x = min(max(cur.x, 0), maxAxis); slice2State.touchOverscrollX.removeValue(forKey: path) }
-                        else { cur.y = min(max(cur.y, 0), maxAxis); slice2State.touchOverscrollY.removeValue(forKey: path) }
-                        scrollOffsets[path] = cur
-                        scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: cur)
-                    }
-                    updateScrollMode(forPath: path, event: .hold)
+                if abs(previous - elastic) > 1e-6 {
+                    scrollMovedSinceLastFrame = true
+                    markScrollMovedByHand(path: path, at: now)
                 }
+                cancelPressedOnScrollIfNeeded(scrollNodeIndex: idx, at: now)
+                if hasActiveRetainedLayers, touchPanViewport() == id,
+                   routeTouchScrollToRetainedPose(id, path: path, index: idx, previous: before) {
+                    retainedScrollDeferred = path
+                } else {
+                    if retainedScrollDeferred == path { retainedScrollDeferred = nil }
+                    updateScrollPositionsWithoutClampingTouch(at: now)
+                }
+            case .hold(let id, let horizontal, let overflow):
+                guard let path = nodePath(forId: id), let index = nodeByPath[path],
+                      !flatNodes[index].isHidden else { continue }
+                rebaseTouchHold(id: id, path: path, horizontal: horizontal, overflow: overflow)
+                updateScrollMode(forPath: path, event: .hold)
                 active = false
             case .coast(let id, let horizontal, let overflow, let dt):
-                guard let path = nodePath(forId: id) else { continue }
+                guard let path = nodePath(forId: id), let index = nodeByPath[path],
+                      !flatNodes[index].isHidden else { continue }
                 let maxAxis = max(0.0, overflow)
-                var cur = scrollOffsets[path] ?? .zero
-                var offset = Double(horizontal ? cur.x : cur.y)
+                var cur = preciseScrollOffset(path: path)
+                var offset = horizontal ? cur.x : cur.y
                 var v: Float = horizontal
                     ? (slice2State.scrollHorizontalVelocities[path] ?? 0)
                     : (slice2State.scrollModes[path]?.coast() ?? 0)
+                let leavingBottom = !horizontal && v < 0 && maxAxis <= 0.5
                 let edge = min(max(0.0, offset), maxAxis)
-                if !horizontal {
-                    updateScrollMode(forPath: path, event: .coast(moving: abs(v) > 1.0 || offset != edge))
-                }
-                if trackpadStopsDead {
+                let before = offset
+                let wasMoving = abs(v) > 1 || offset != edge
+                let elastic = allowsRubberBand(path: path, horizontal: horizontal)
+                if trackpadStopsDead || (!elastic && offset != edge) {
                     // Reduced motion or a settling frame snaps to the edge and stops (93b148549).
                     offset = edge
                     v = 0
-                } else if abs(offset - edge) > 1e-4 {
+                } else if offset != edge {
                     (offset, v) = TouchScrollMachine.rebound(offset: offset, velocity: v, target: edge, dt: dt)
                     if abs(offset - edge) < 0.1 && abs(v) < 1.0 {
                         offset = edge
                         v = 0
                     }
-                } else if dt > 0 {
-                    let decay = exp(-Slice2ScrollConstants.scrollDecay * dt)
-                    offset += Double(v * (1.0 - decay) / Slice2ScrollConstants.scrollDecay)
-                    v *= decay
+                } else {
+                    if dt > 0 { (offset, v) = Slice2ScrollConstants.coast(offset, velocity: v, dt: dt) }
+                    if !elastic && (offset < 0 || offset > maxAxis) {
+                        offset = min(maxAxis, max(0, offset))
+                        v = 0
+                    } else if offset >= 0, offset <= maxAxis, slice2State.touchCoastOrigin.stopped(v) {
+                        v = 0
+                    }
+                }
+                let moved = abs(offset - before) > 1e-6
+                let source: ScrollSource
+                if trackpadStopsDead {
+                    source = moved ? .edgeReturn : .none
+                } else if before != edge {
+                    source = dt > 0 || moved ? .edgeReturn : .none
+                } else {
+                    source = moved ? .momentum : .none
+                }
+                updateScrollMode(forPath: path, event: .coast(moving: wasMoving, source: source))
+                noteScrollSource(source, path: path)
+                if moved {
+                    // A stationary tail must let the hand hover deadline expire.
+                    if dt > 0 { armHandScroll(path: path, at: now, fromFrame: true) }
+                    if wasMoving { scrollMovedByHand.insert(path) }
                 }
                 let moving = abs(v) > 1.0 || offset < 0.0 || offset > maxAxis
                 if horizontal {
                     slice2State.scrollHorizontalVelocities[path] = v
-                    cur.x = Float(offset)
-                    if moving { slice2State.touchOverscrollX[path] = cur.x } else { slice2State.touchOverscrollX.removeValue(forKey: path) }
+                    cur.x = offset
+                    if moving { slice2State.touchOverscrollX[path] = Float(offset) } else { slice2State.touchOverscrollX.removeValue(forKey: path) }
                 } else {
-                    cur.y = Float(offset)
+                    cur.y = offset
                     if moving {
-                        slice2State.touchOverscrollY[path] = cur.y
+                        slice2State.touchOverscrollY[path] = Float(offset)
                         slice2State.scrollModes[path] = (slice2State.scrollModes[path] ?? .default).toMomentum(v)
                     } else {
                         slice2State.touchOverscrollY.removeValue(forKey: path)
                         updateScrollMode(forPath: path, event: .halt)
                     }
-                    if maxAxis - Double(cur.y) <= 2.0 && maxAxis > 0.5 {
+                    if maxAxis - cur.y <= 2.0 && maxAxis > 0.5 {
                         wasPinnedToBottom.insert(path)
                     } else {
                         wasPinnedToBottom.remove(path)
                     }
                 }
-                let nid = NodeId.hash("scroll:" + path)
-                scrollOffsets[path] = cur
-                scrollStore.snap(nid, Props.SCROLL, to: cur)
-                scrollMovedSinceLastFrame = true
-                updateScrollPositionsWithoutClampingTouch(at: now)
+                storePreciseScrollOffset(cur, path: path)
+                if moved { scrollMovedSinceLastFrame = true }
+                if reposition { updateScrollPositionsWithoutClampingTouch(at: now) }
                 _ = TouchScrollMachine.step(&slice2State.touchScroll, .settled(moving: moving))
                 // `tracks.rs`: a stick-to-bottom viewport a coast left at its end follows it again.
                 if !moving, !horizontal, slice2State.touchScroll == nil,
                    let idx = nodeByPath[path], flatNodes[idx].el.layout.stickBottom,
-                   Double(cur.y) >= maxAxis - 0.5 {
-                    updateScrollMode(forPath: path, event: .pin)
-                    wasPinnedToBottom.insert(path)
+                   cur.y >= maxAxis - 0.5 {
+                    if leavingBottom { detachAtShrinkingEnd(path) }
+                    else { armAtScrollEnd(path) }
                 }
                 active = moving
             }
@@ -560,29 +835,26 @@ extension Runtime {
         return active
     }
 
+    /// Payload sources take priority over a node's ordinary drag handler.
+    /// Decorations such as a preview alone do not make a drag source.
+    internal func pressDragSource() -> (payload: Bool, atOnce: Bool, horizontal: Bool?, secondary: Bool)? {
+        guard let path = pressedPath ?? activeDrag?.path, let i = nodeByPath[path], !isNodeDisabled(i) else { return nil }
+        let el = flatNodes[i].el
+        let payload = el.appDragSource?.payload != nil
+        guard payload || claimDragsWithPrimary(i) else { return nil }
+        return (payload, el.handlers.touchAtOnce, el._cold?.touchDragHorizontal, el.handlers.onSecondaryClick != nil)
+    }
+
     private func pressDragsElement() -> Bool {
-        guard let pPath = pressedPath ?? activeDrag?.path, let idx = nodeByPath[pPath] else { return false }
-        let el = flatNodes[idx].el
-        let dragsOut = el.handlers.dragOut != nil || el.attachedDragOutItem != nil
-        return el.handlers.onDrag != nil && !dragsOut
+        guard let source = pressDragSource() else { return false }
+        return !source.payload || source.atOnce || source.horizontal != nil
     }
 
-    /// Touch drag axis constraint (`El.touchDragAxis`) on the held `onDrag` element (`Runtime::press_drag_axis`).
-    private func pressDragAxis() -> Bool? {
-        guard let pPath = pressedPath ?? activeDrag?.path, let idx = nodeByPath[pPath] else { return nil }
-        let el = flatNodes[idx].el
-        let dragsOut = el.handlers.dragOut != nil || el.attachedDragOutItem != nil
-        guard el.handlers.onDrag != nil && !dragsOut else { return nil }
-        return el._cold?.touchDragHorizontal
-    }
+    internal func pressDragAxis() -> Bool? { pressDragSource()?.horizontal }
 
-    /// Whether the held press suppresses touch long-press context menus (`Runtime::press_suppresses_hold`).
     private func pressSuppressesHold() -> Bool {
-        guard let pPath = pressedPath ?? activeDrag?.path, let idx = nodeByPath[pPath] else { return false }
-        let el = flatNodes[idx].el
-        let dragsOut = el.handlers.dragOut != nil || el.attachedDragOutItem != nil
-        guard el.handlers.onDrag != nil && !dragsOut else { return false }
-        return el.handlers.touchAtOnce || el.handlers.onSecondaryClick == nil
+        guard let source = pressDragSource() else { return false }
+        return source.atOnce || (!source.payload && !source.secondary)
     }
 
     private func updateScrollPositionsWithoutClampingTouch(at now: Double) {
@@ -618,21 +890,19 @@ extension Runtime {
     }
 
     internal func resolveVirtualRowBounds(forKey key: String, scope: String?) -> (vIdx: Int, itemTop: Double, itemH: Double, itemLeft: Double, itemW: Double, cur: Vec2)? {
-        for node in flatNodes {
-            guard let vState = virtualLists[node.path], !vState.axis.horizontal,
-                  Self.inScrollRevealScope(scope, path: node.path),
-                  let rowIdx = vState.axis.gridRow(revealing: key, path: node.path) ?? Self.virtualRevealRow(key, in: vState.rowPlaces, path: node.path),
-                  let foundVIdx = nodeByPath[vState.scrollPath],
-                  !flatNodes[foundVIdx].el.layout.scrollAxes.isEmpty else { continue }
-            let est = node.el.effectiveVirtualEstimate
-            let rowH = vState.rowHeight(forKey: vState.lastKeys[rowIdx], estimated: est)
-            let vpNode = flatNodes[foundVIdx]
-            let c = scrollOffsets[vpNode.path] ?? .zero
-            let top = Double(vState.top + vState.padTop + vState.prefix(rowIdx, estimated: est))
-            let left = Double(node.targetRect.left - vpNode.targetRect.x) + Double(c.x)
-            return (foundVIdx, top, Double(rowH), left, Double(node.targetRect.width), c)
-        }
-        return nil
+        guard let (index, row) = resolveVirtualRow(key: key, scope: scope) else { return nil }
+        let node = flatNodes[index]
+        guard let list = virtualLists[node.path], list.lastKeys.indices.contains(row),
+              let viewport = nodeByPath[list.scrollPath],
+              !flatNodes[viewport].el.layout.scrollAxes.isEmpty else { return nil }
+        let estimate = node.el.effectiveVirtualEstimate
+        let height = list.rowHeight(forKey: list.lastKeys[row], estimated: estimate)
+        let vp = flatNodes[viewport]
+        let c = scrollOffsets[vp.path] ?? .zero
+        let prefix = list.computeOffsets(estimated: estimate).prefix
+        let top = Double(list.top) + Double(list.padTop) + prefix.wide(row)
+        let left = Double(node.targetRect.left - vp.targetRect.x) + Double(c.x)
+        return (viewport, top, Double(height), left, Double(node.targetRect.width), c)
     }
 
     // MARK: - Horizontal Reveal (`runtime/scroll/x.rs::reveal_row_x`)
@@ -655,6 +925,7 @@ extension Runtime {
         var curP = flatNodes[tIdx].parentIndex
         var foundVIdx: Int? = nil
         while let pi = curP {
+            guard Self.inScrollRevealScope(scope, path: flatNodes[pi].path) else { return nil }
             if flatNodes[pi].el.layout.scrollAxes.contains(.horizontal) {
                 foundVIdx = pi
                 break
@@ -677,43 +948,51 @@ extension Runtime {
             viewport: Double(view.targetRect.width),
             margin: Double(view.el.scrollMarginPts)
         ).clamped(to: 0...maxX)
-        return abs(destX - Double(cur.x)) > 1e-4 ? (path, Float(destX)) : nil
+        guard abs(destX - Double(cur.x)) > 1e-4 else { return nil }
+        let snapped = snapReveal(path: path, horizontal: true, raw: destX, start: startWithScroll,
+                                 size: Double(targetW), viewport: Double(view.targetRect.width),
+                                 margin: Double(view.el.scrollMarginPts), estimated: false)
+        return (path, Float(snapped))
     }
 
     // MARK: - Tx Slice 2 Actions & Input Context (`el/tx.rs`)
 
     internal func populateTxSlice2Context(_ tx: inout Tx, at now: Double) {
+        // These event fields already live on Tx. Keep the actions dictionary
+        // unallocated for a plain live-only pointer or hover callback.
         tx.tracingEnabled = tx.tracingEnabled || slice2State.tracingEnabled
-        tx.runtimeActions[Tx.tracingKey] = tx.tracingEnabled
         tx.assistiveTechnologyActive = tx.assistiveTechnologyActive || slice2State.assistiveTechnologyActive
-        tx.runtimeActions[Tx.assistiveTechnologyKey] = tx.assistiveTechnologyActive
         tx.focusVisibleAtEvent = tx.focusVisibleAtEvent || focusVisible
-        tx.runtimeActions["focusVisible"] = tx.focusVisibleAtEvent
-        tx.runtimeActions["byKeys"] = kitHooks.isDispatchingByKeys || slice2State.currentByKeys
+        tx.byKeysAtEvent = tx.byKeysAtEvent || kitHooks.isDispatchingByKeys || slice2State.currentByKeys
         tx.keyRepeatValue = tx.keyRepeatValue || slice2State.currentKeyRepeat
-        tx.runtimeActions[Tx.keyRepeatKey] = tx.keyRepeatValue
         if let pk = tx.physicalKeyValue ?? slice2State.currentPhysicalKey {
             tx.physicalKeyValue = pk
-            tx.runtimeActions[Tx.physicalKeyKey] = pk
         }
         if let kb = tx.keyBaseValue ?? slice2State.currentKeyBase {
             tx.keyBaseValue = kb
-            tx.runtimeActions[Tx.keyBaseKey] = kb
         }
-        let resolvedTime = slice2State.currentInputTime ?? tx.eventInputTime ?? now
-        tx.eventInputTime = resolvedTime
-        tx.runtimeActions[Tx.inputTimeKey] = resolvedTime
+        let arrival = InputTime.arrival()
+        if arrival == nil && InputTime.isVirtualInput {
+            tx.eventInputTime = nil
+        } else {
+            let resolvedTime = arrival ?? slice2State.currentInputTime ?? tx.eventInputTime ?? now
+            tx.eventInputTime = resolvedTime
+        }
         if slice2State.dragRepeatFiringNow {
             tx.runtimeActions["dragRepeat"] = true
         }
     }
 
     internal func processTxSlice2Actions(_ tx: inout Tx, at now: Double) {
-        if tx.blurFocusRequested {
+        if tx.blurFocusRequested && tx.requestedFocusKey == nil {
             slice2State.pendingTxFocusVisible = nil
         } else if tx.requestedFocusKey != nil {
+            // Visibility belongs to the resolved target. A missing or still
+            // hidden target must not change the current owner's ring.
             slice2State.pendingTxFocusVisible = tx.requestedFocusVisible
-            focusVisible = tx.requestedFocusVisible
+        }
+        if let focus = tx.runtimeActions[Tx.windowFocusSlot] as? (order: UInt64, key: String) {
+            queueFocusWindow(focus)
         }
         if let shell = tx.shellRequest {
             slice2State.lastShellRequest = max(slice2State.lastShellRequest ?? shell, shell)
@@ -722,11 +1001,11 @@ extension Runtime {
             slice2State.toggleMaximizedRequested.toggle()
         }
         if tx.toggleFullScreenRequested || tx.isToggleFullScreenRequested {
-            slice2State.toggleFullScreenRequested.toggle()
+            slice2State.toggleFullScreenRequested = true
+        } else if tx.setFullScreenRequest != nil {
+            slice2State.toggleFullScreenRequested = false
         }
-        if let ann = tx.announcement ?? tx.announcementRequest {
-            slice2State.announcements.append(ann)
-        }
+        slice2State.announcements.append(contentsOf: tx.announcementRequests)
         if let ff = tx.fontFamiliesRequest {
             slice2State.customFontFamilies = ff
         }
@@ -751,10 +1030,10 @@ extension Runtime {
     }
 
     private func nodePath(forId id: NodeId) -> String? {
-        flatNodes.first(where: { $0.nodeId == id })?.path
+        nodeIndexById[id].map { flatNodes[$0].path }
     }
 
-    private func scrollFlow(at nodeIndex: Int) -> ScrollAxisHelper.Flow {
+    func scrollFlow(at nodeIndex: Int) -> ScrollAxisHelper.Flow {
         flatNodes[nodeIndex].flow == .rtl ? .rtl : .ltr
     }
 
@@ -781,7 +1060,9 @@ extension Runtime {
         commitCut: Bool,
         concealing: Bool,
         ancestorInstants: [Bool],
-        naturalTargets: [NodeId: MotionRect]
+        naturalTargets: [NodeId: MotionRect],
+        previous: [FlatNode],
+        previousByID: [NodeId: Int]
     ) -> [ReorderedRowSlide] {
         slice2State.liveTailExitParents.removeAll(keepingCapacity: true)
         guard specs.count == nodes.count else { return [] }
@@ -816,23 +1097,27 @@ extension Runtime {
             return node.targetRect.height
         }
 
-        var childrenByParentIdx: [Int: [Int]] = [:]
-        if !layoutObservers.growthStacks.isEmpty {
-            for i in layoutObservers.growthStacks { childrenByParentIdx[i] = [] }
+        // Most nodes are descendants of rows, not rows themselves. Index each
+        // stack once, avoiding a mutating dictionary lookup for every descendant.
+        let stacks = layoutObservers.growthStacks
+        var children = [[Int]](repeating: [], count: stacks.count)
+        if !stacks.isEmpty {
+            var groupByParent: [Int: Int] = [:]
+            groupByParent.reserveCapacity(stacks.count)
+            for (group, parent) in stacks.enumerated() { groupByParent[parent] = group }
             for i in nodes.indices {
-                if let parent = nodes[i].parentIndex { childrenByParentIdx[parent]?.append(i) }
+                guard let p = nodes[i].parentIndex, let group = groupByParent[p] else { continue }
+                let k = nodes[i].element.withValuePointer { $0.pointee.keyId }
+                if k != "__v_top_spacer" && k != "__v_bot_spacer" { children[group].append(i) }
             }
         }
 
-        for sIdx in layoutObservers.growthStacks {
+        for (group, sIdx) in stacks.enumerated() {
             let stackNode = nodes[sIdx]
             let stackId = stackNode.nodeId
             seenStacks.insert(stackId)
 
-            let childIndices = (childrenByParentIdx[sIdx] ?? []).filter { cIdx in
-                let k = nodes[cIdx].el.keyId
-                return k != "__v_top_spacer" && k != "__v_bot_spacer"
-            }
+            let childIndices = children[group]
             let newOrder = childIndices.map { nodes[$0].nodeId }
             let oldOrder = slice2State.growthStackOrders[stackId]
             slice2State.growthStackOrders[stackId] = newOrder
@@ -866,8 +1151,18 @@ extension Runtime {
                                  reorder: reorder, naturalTargets: naturalTargets,
                                  reset: !canMove || resized || reader || instantStack)
             guard animates else { continue }
-            if let window, let oldOrder, oldOrder != newOrder {
-                slides += carryLiveTailInk(window: window, colorSpring: colorSpring, rows: childIndices, reorder: reorder, nodes: nodes, specs: &specs)
+            if let window, let oldOrder, oldOrder != newOrder || window.ink {
+                if window.ink, growthStacks[stackNode.path]?.closing.isEmpty == false {
+                    slice2State.liveTailExitParents.insert(stackId)
+                    if !stackNode.el.hasChildExitOverride {
+                        let authored = Set(lastCommittedSpecs.lazy.filter { $0.transition != nil }.map(\.id))
+                        for id in oldOrder where nodeByChildId[id] == nil && !scene.isExiting(id) && !authored.contains(id) {
+                            scene.setTransition(id, .opacity)
+                        }
+                    }
+                }
+                slides += carryLiveTailInk(window: window, colorSpring: colorSpring, rows: childIndices,
+                                           previous: oldOrder, reorder: reorder, nodes: nodes, specs: &specs)
             }
 
             let (vpTop, vpBottom): (Float, Float) = {
@@ -878,6 +1173,12 @@ extension Runtime {
                 return (0, viewport.y)
             }()
 
+            if window == nil, let oldOrder, !oldOrder.isEmpty, !resized, !instantStack,
+               stackNode.el.layoutAnim == nil {
+                appendContentSlides(rows: childIndices, nodes: nodes, specs: specs, instants: ancestorInstants,
+                                    previous: previous, previousByID: previousByID,
+                                    viewportTop: vpTop, viewportBottom: vpBottom, into: &slides)
+            }
             for cIdx in childIndices {
                 let node = nodes[cIdx]
                 let cid = node.nodeId
@@ -937,6 +1238,70 @@ extension Runtime {
             }
         }
         return slides
+    }
+
+    /// A padding change moves the first child and its siblings together.
+    /// A later sibling displaced by a change to a preceding child's size
+    /// stays in its new layout instead, revealed by the row's growth.
+    private func appendContentSlides(
+        rows: [Int], nodes: [FlatNode], specs: [NodeSpec], instants: [Bool],
+        previous: [FlatNode], previousByID: [NodeId: Int],
+        viewportTop: Float, viewportBottom: Float, into slides: inout [ReorderedRowSlide]
+    ) {
+        var shifts: [Int: Float] = [:]
+        for index in rows {
+            let row = nodes[index]
+            guard index + 1 < nodes.count, nodes[index + 1].parentIndex == index,
+                  !row.isHidden, !instants[index], !row.el.hasInstantChanges, row.el.layoutAnim == nil,
+                  row.el.growthSpec == nil, row.el.virtualEstimate == nil, scene.hasNode(row.nodeId) else { continue }
+            let was = presentedRectByPath[row.path] ?? row.targetRect
+            guard (was.bottom > viewportTop && was.top < viewportBottom) ||
+                  (row.targetRect.bottom > viewportTop && row.targetRect.top < viewportBottom) else { continue }
+            let growth = growthRows[(row.el.foldGlideSpec == nil ? "growth:" : "fold:") + row.path]
+            shifts.removeAll(keepingCapacity: true)
+            var skipParent = Int.max
+            for child in (index + 1)..<nodes.count {
+                let node = nodes[child]
+                guard let parent = node.parentIndex, parent >= index else { break }
+                if parent >= skipParent { continue }
+                skipParent = Int.max
+                let el = node.el
+                if node.isHidden || instants[child] || el.hasInstantChanges || el.layoutAnim != nil ||
+                    el.growthSpec != nil || el.virtualEstimate != nil {
+                    // A nested stack handles its own rows. Explicit horizontal
+                    // animation also owns all the layout below its root.
+                    skipParent = child
+                    continue
+                }
+                // Swift can already apply the row's direct inset in the
+                // growth layout pass. Never apply that same movement twice.
+                if parent == index && growth?.contentSlide != nil { continue }
+                guard !el.hasLiveRectBinding, el._cold?.rideBottomMinTop == nil,
+                      !activeFlightIds.contains(node.nodeId), !launchedFlightIds.contains(node.nodeId),
+                      scene.hasNode(node.nodeId) else { continue }
+                if child == parent + 1, let old = previousByID[node.nodeId],
+                   previous[old].localRect.y != node.localRect.y,
+                   let prior = scene.get(node.nodeId, Props.FRAME) {
+                    // The direct growth translation can be present in the
+                    // sampled frame on its last tick. Only begin a slide
+                    // when the authored local layout actually changed.
+                    let dy = prior.y - node.localRect.y
+                    if abs(dy) > 1.0 / 64.0 { shifts[parent] = dy }
+                }
+                guard let shift = shifts[parent] else { continue }
+                let remainder = growth.map {
+                    slice2State.liveContentSlides.follow(node: node.nodeId, row: row.nodeId, growth: $0.track, dy: shift)
+                } ?? shift
+                guard abs(remainder) > 1.0 / 64.0, el.loopingSpec == nil,
+                      !el.liveBindings.contains(where: { $0.target == .offset }) else { continue }
+                slides.append(ReorderedRowSlide(
+                    id: node.nodeId, jump: remainder, targetOffset: specs[child].offset,
+                    spring: specs[child].styleSpring ?? growth?.spring ?? MotionTokens.DEFAULT,
+                    prevOff: scene.get(node.nodeId, Props.OFFSET) ?? .zero,
+                    prevVel: scene.store.velocity(node.nodeId, Props.OFFSET)
+                ))
+            }
+        }
     }
 
     internal func commitGrowthRowReorderSlides(_ slides: [ReorderedRowSlide], at scaledNow: Double) {

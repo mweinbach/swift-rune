@@ -1,4 +1,7 @@
 import Foundation
+#if os(Android)
+import Android
+#endif
 
 public extension PopupMenuStyle {
     /// Serializes optional `PopupMenuStyle` overrides into a CSS-ready JSON object for `rune-web-popup.mjs` (`#2152`).

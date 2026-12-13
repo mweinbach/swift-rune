@@ -1,14 +1,15 @@
 import RuneMotion
 
 /// Paint captures its own index maps so readers can inspect the last frame after a remount.
-/// A nil slot distinguishes an unvisited node from one painted at unit scale.
+/// A packed visit bit distinguishes a missing node from one painted at unit
+/// scale. The common unscaled frame has no per-node transform allocation.
 struct PresentedScales {
-    private struct Sample {
-        var scale: Vec2
-        var motion: PaintScaleMotion
-    }
-
-    private var samples: [Sample?] = []
+    private var seen = PaintBits()
+    private var samples: [Vec2] = []
+    // Motion may settle for a few frames after scale returns to identity.
+    // Keep those flags independent of the much larger transform array.
+    private var moving = PaintBits()
+    private var live = PaintBits()
     private var byPath: [String: Int] = [:]
     private var byId: [NodeId: Int] = [:]
     private var scaleByPath: [String: Vec2] = [:]
@@ -20,7 +21,7 @@ struct PresentedScales {
         if !hasExits && byPath.count == count && byId.count == count {
             self.byPath = byPath
             self.byId = byId
-            samples = Array(repeating: nil, count: count)
+            seen.reset(count: count)
         }
     }
 
@@ -30,23 +31,42 @@ struct PresentedScales {
     }
 
     mutating func record(at index: Int, path: String, id: NodeId, scale: Vec2, motion: PaintScaleMotion) {
-        if samples.isEmpty {
+        if seen.isEmpty {
             scaleByPath[path] = scale
             motionById[id] = motion
-        } else {
-            samples[index] = Sample(scale: scale, motion: motion)
+            return
         }
+        seen[index] = true
+        if motion == .moving && moving.isEmpty { moving.reset(count: seen.count) }
+        if motion == .live && live.isEmpty { live.reset(count: seen.count) }
+        if !moving.isEmpty { moving[index] = motion == .moving }
+        if !live.isEmpty { live[index] = motion == .live }
+        if samples.isEmpty {
+            guard scale != Vec2(1, 1) else { return }
+            samples = Array(repeating: Vec2(1, 1), count: seen.count)
+        }
+        samples[index] = scale
     }
 
     subscript(path: String) -> Vec2? {
-        if samples.isEmpty { return scaleByPath[path] }
-        guard let index = byPath[path] else { return nil }
-        return samples[index]?.scale
+        if seen.isEmpty { return scaleByPath[path] }
+        guard let index = byPath[path], seen[index] else { return nil }
+        return samples.isEmpty ? Vec2(1, 1) : samples[index]
     }
 
     func motion(for id: NodeId) -> PaintScaleMotion? {
-        if samples.isEmpty { return motionById[id] }
-        guard let index = byId[id] else { return nil }
-        return samples[index]?.motion
+        if seen.isEmpty { return motionById[id] }
+        guard let index = byId[id], seen[index] else { return nil }
+        if !moving.isEmpty && moving[index] { return .moving }
+        if !live.isEmpty && live[index] { return .live }
+        return .still
+    }
+
+    var sampleCapacity: Int { samples.capacity }
+
+    // The index dictionaries share the mount's buffers.
+    var retainedBytes: Int {
+        seen.heapBytes + moving.heapBytes + live.heapBytes + PaintKeep.bytes(samples)
+            + PaintKeep.bytes(scaleByPath) + PaintKeep.bytes(motionById)
     }
 }

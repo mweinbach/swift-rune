@@ -55,6 +55,11 @@ struct RuneWaylandPrimary {
     struct wl_proxy *manager, *device, *source;
     gboolean focused, supports_primary;
     GBytes *text;
+    void *owner;
+    RunePrimaryProvide provide;
+    RuneMimeDispose cancelled;
+    int waiting[8]; /* MAX_CONCURRENT_WRITERS in primary_selection/machine.rs */
+    unsigned count;
     struct PrimaryOffer *selection;
     GList *offers;
 };
@@ -104,6 +109,13 @@ static void drop_source(struct RuneWaylandPrimary *board) {
     destroy(board->source, SOURCE_DESTROY);
     board->source = NULL;
     g_clear_pointer(&board->text, g_bytes_unref);
+    while (board->count) close(board->waiting[--board->count]);
+    void *owner = board->owner;
+    RuneMimeDispose cancelled = board->cancelled;
+    board->owner = NULL;
+    board->provide = NULL;
+    board->cancelled = NULL;
+    if (cancelled) cancelled(owner);
 }
 
 static int device_event(const void *impl, void *device, uint32_t opcode, const struct wl_message *message, union wl_argument *args) {
@@ -143,7 +155,11 @@ static int source_event(const void *impl, void *source, uint32_t opcode, const s
     (void)impl; (void)message;
     struct RuneWaylandPrimary *board = wl_proxy_get_user_data(source);
     if (opcode == SOURCE_SEND) {
-        rune_wayland_send_bytes(args[1].h, source == board->source && text_format(args[0].s) ? board->text : NULL);
+        if (source != board->source || !text_format(args[0].s)) close(args[1].h);
+        else if (board->text) rune_wayland_send_bytes(args[1].h, board->text);
+        else if (board->count < G_N_ELEMENTS(board->waiting))
+            board->waiting[board->count++] = args[1].h;
+        else close(args[1].h);
     } else if (opcode == SOURCE_CANCELLED && source == board->source) {
         drop_source(board);
     }
@@ -185,6 +201,26 @@ struct RuneWaylandPrimary *rune_wayland_primary_open(struct wl_registry *registr
     return NULL;
 }
 
+int rune_wayland_primary_owns(struct RuneWaylandPrimary *board) {
+    return board && board->source;
+}
+
+/* Once the compositor has disconnected, release only client-side objects.
+   Sending protocol destructors on this connection can never complete. */
+void rune_wayland_primary_abandon(struct RuneWaylandPrimary *board) {
+    if (!board) return;
+    if (board->source) wl_proxy_destroy(board->source);
+    for (GList *it = board->offers; it; it = it->next) {
+        struct PrimaryOffer *offer = it->data;
+        if (offer->proxy) wl_proxy_destroy(offer->proxy);
+        offer->proxy = NULL;
+    }
+    if (board->device) wl_proxy_destroy(board->device);
+    if (board->manager) wl_proxy_destroy(board->manager);
+    board->source = board->device = board->manager = NULL;
+    rune_wayland_primary_close(board);
+}
+
 void rune_wayland_primary_close(struct RuneWaylandPrimary *board) {
     if (!board) return;
     drop_source(board);
@@ -194,15 +230,13 @@ void rune_wayland_primary_close(struct RuneWaylandPrimary *board) {
     g_free(board);
 }
 
-void rune_wayland_primary_write(struct RuneWaylandPrimary *board, uint32_t serial,
-                                const uint8_t *text, size_t count) {
-    if (!board || !board->supports_primary || (board->focused && !serial)) return;
+static int claim(struct RuneWaylandPrimary *board, uint32_t serial) {
+    if (!board || !board->supports_primary || (board->focused && !serial)) return 0;
     struct wl_proxy *source = wl_proxy_marshal_flags(board->manager, MANAGER_CREATE_SOURCE, board->binding->source,
                                                       wl_proxy_get_version(board->manager), 0, NULL);
-    if (!source) return;
+    if (!source) return 0;
     drop_source(board);
     board->source = source;
-    board->text = g_bytes_new(text, count);
     wl_proxy_add_dispatcher(source, source_event, NULL, board);
     static const char *const types[] = {RUNE_PLAIN, "text/plain", "UTF8_STRING"};
     for (unsigned i = 0; i < G_N_ELEMENTS(types); ++i)
@@ -212,6 +246,38 @@ void rune_wayland_primary_write(struct RuneWaylandPrimary *board, uint32_t seria
         wl_proxy_marshal_flags(board->device, DEVICE_SET_FOCUSED_SELECTION, NULL, version, 0, source, serial);
     else
         wl_proxy_marshal_flags(board->device, DEVICE_SET_CONTROL_PRIMARY, NULL, version, 0, source);
+    return 1;
+}
+
+void rune_wayland_primary_write(struct RuneWaylandPrimary *board, uint32_t serial,
+                                 const uint8_t *text, size_t count) {
+    if (claim(board, serial)) board->text = g_bytes_new(text, count);
+}
+int rune_wayland_primary_offer(struct RuneWaylandPrimary *board, uint32_t serial,
+                               void *owner, RunePrimaryProvide provide, RuneMimeDispose cancelled) {
+    if (!provide || !cancelled || !claim(board, serial)) return 0;
+    board->owner = owner;
+    board->provide = provide;
+    board->cancelled = cancelled;
+    return 1;
+}
+static void take_text(void *state, const uint8_t *text, size_t count) {
+    GBytes **result = state;
+    if (!*result && text && count <= RUNE_CLIPBOARD_LIMIT) *result = g_bytes_new(text, count);
+}
+void rune_wayland_primary_serve(struct RuneWaylandPrimary *board) {
+    /* Source sends can arrive in round trips during synchronous clipboard
+       edits. Call into the view only from the top-level native event pump. */
+    if (!board || !board->source || !board->provide || !board->count) return;
+    struct wl_proxy *source = board->source;
+    RunePrimaryProvide provide = board->provide;
+    board->provide = NULL;
+    GBytes *value = NULL;
+    provide(board->owner, take_text, &value);
+    if (board->source != source) { if (value) g_bytes_unref(value); return; }
+    board->text = value ? value : g_bytes_new(NULL, 0);
+    for (unsigned i = 0; i < board->count; ++i) rune_wayland_send_bytes(board->waiting[i], board->text);
+    board->count = 0;
 }
 
 void rune_wayland_primary_read(struct RuneWaylandPrimary *board, struct wl_display *display,

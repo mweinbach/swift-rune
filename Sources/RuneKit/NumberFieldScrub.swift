@@ -10,10 +10,10 @@ import Rune
 // `ScrubPhase.ended`.
 
 /// Default horizontal pointer travel in window points required for one `step` while scrubbing.
-internal let numberDefaultScrubRate: Float = 4.0
+public let numberDefaultScrubRate: Float = 4.0
 
 /// Click-versus-drag dead zone in window points.
-internal let numberScrubDeadZone: Float = 3.0
+public let numberScrubDeadZone: Float = 3.0
 
 /// Lifecycle phase reported by `NumberField.onScrub` (`rune_kit::ScrubPhase`).
 public enum ScrubPhase: Sendable, Equatable, Hashable {
@@ -28,38 +28,51 @@ public enum ScrubPhase: Sendable, Equatable, Hashable {
 }
 
 /// Unit payload for the scrub `Grip` (Swift's `()` is not `Equatable`).
-internal struct NumberScrubToken: Sendable, Equatable {}
+public struct NumberScrubToken: Sendable, Equatable { public init() {} }
 
 /// Explicit state of a `NumberField`'s scrub gesture (`scrub::ScrubState`).
-internal enum NumberScrubState: Sendable, Equatable {
+public enum NumberScrubState: Sendable, Equatable {
     case idle
     case pending(press: Vec2, grip: Grip<NumberScrubToken>)
     case active(NumberScrubActive)
 
-    var isIdle: Bool { if case .idle = self { return true }; return false }
+    public mutating func step(_ event: NumberScrubEvent, _ context: NumberScrubContext) -> Effects<NumberScrubEffect> {
+        var effects = Effects<NumberScrubEffect>.none
+        for effect in stepNumberScrub(&self, event, context) { effects.push(effect) }
+        return effects
+    }
+
+    public var isIdle: Bool { if case .idle = self { return true }; return false }
 }
 
-internal struct NumberScrubActive: Sendable, Equatable {
-    var lastX: Float
-    var startNumeric: Double
-    var restoreValue: Double?
-    var restoreText: String
-    var raw: Double
-    var current: Double
-    var precision: UInt8
-    var grip: Grip<NumberScrubToken>
+public struct NumberScrubActive: Sendable, Equatable {
+    public var lastX: Float
+    public var startNumeric: Double
+    public var restoreValue: Double?
+    public var restoreText: String
+    public var raw: Double
+    public var current: Double
+    public var precision: UInt8
+    public var grip: Grip<NumberScrubToken>
 }
 
 /// Numeric constraints and live field snapshot passed into `stepNumberScrub`.
-internal struct NumberScrubContext {
-    var spec: NumberFieldSpec
-    var rate: Float
-    var currentValue: Double?
-    var currentText: String
+public struct NumberScrubContext {
+    public var spec: NumberFieldSpec
+    public var rate: Float
+    public var currentValue: Double?
+    public var currentText: String
+
+    public init(spec: NumberFieldSpec, rate: Float, currentValue: Double?, currentText: String) {
+        self.spec = spec
+        self.rate = rate
+        self.currentValue = currentValue
+        self.currentText = currentText
+    }
 }
 
 /// Input events fed into `stepNumberScrub`.
-internal enum NumberScrubEvent: Sendable, Equatable {
+public enum NumberScrubEvent: Sendable, Equatable {
     /// Primary press went down on a scrub target at `point` (window points).
     case down(point: Vec2)
     /// Drag moved to `point` with the current Shift / Alt modifier state.
@@ -71,7 +84,7 @@ internal enum NumberScrubEvent: Sendable, Equatable {
 }
 
 /// Side effects returned by `stepNumberScrub` for the caller to apply.
-internal enum NumberScrubEffect: Sendable, Equatable {
+public enum NumberScrubEffect: Sendable, Equatable {
     case began(Double)
     case changed(Double)
     case ended(Double)
@@ -80,7 +93,7 @@ internal enum NumberScrubEffect: Sendable, Equatable {
     case focusInput
 }
 
-internal func normalizeNumberScrubRate(_ rate: Float) -> Float {
+public func normalizeNumberScrubRate(_ rate: Float) -> Float {
     rate.isFinite && rate > 0 ? rate : numberDefaultScrubRate
 }
 
@@ -93,7 +106,7 @@ private func numberScrubModifierScale(shift: Bool, alt: Bool) -> Double {
 }
 
 /// Advances `state` on `event` and returns the ordered effects to perform (`scrub::step`).
-internal func stepNumberScrub(
+public func stepNumberScrub(
     _ state: inout NumberScrubState,
     _ event: NumberScrubEvent,
     _ ctx: NumberScrubContext
@@ -218,9 +231,9 @@ internal func numberDragEscaped(_ drag: Drag) -> Bool {
     drag.escaped()
 }
 
-extension NumberFieldSpec {
+public extension NumberFieldSpec {
     func effectiveNumberRaw(_ text: String, _ value: Double?) -> Double? {
-        numberParseCommit(text) ?? value
+        numberParseCommit(separators.ascii(text)) ?? value
     }
 
     /// Applies a scrubbed numeric value to `state`, updating the formatted display text and
@@ -232,6 +245,7 @@ extension NumberFieldSpec {
             state.edit.replaceText(formatted)
         }
         state.value = v
+        state.committedText = formatted
         stepNumberDraft(&state.draft, .settled)
     }
 
@@ -241,57 +255,7 @@ extension NumberFieldSpec {
             state.edit.replaceText(text)
         }
         state.value = value.flatMap { $0.isFinite ? numberNormalizeZero($0) : nil }
+        state.committedText = state.value.map { text.isEmpty ? format($0) : text }
         stepNumberDraft(&state.draft, .settled)
-    }
-}
-
-/// Applies scrub effects to the bound state and fires callbacks (`wiring::apply_scrub_effects`).
-internal func applyNumberScrubEffects<State>(
-    _ s: inout State,
-    _ tx: inout Tx,
-    kp: WritableKeyPath<State, NumberFieldState>,
-    spec: NumberFieldSpec,
-    inputKey: String,
-    onChange: ((inout State, Double?, inout Tx) -> Void)?,
-    onCommit: ((inout State, Double?, inout Tx) -> Void)?,
-    onScrub: ((inout State, Double, ScrubPhase, inout Tx) -> Void)?,
-    _ effects: [NumberScrubEffect]
-) {
-    if effects.isEmpty {
-        tx.liveOnly()
-        return
-    }
-    for effect in effects {
-        switch effect {
-        case .began(let start):
-            onScrub?(&s, start, .began, &tx)
-        case .changed(let value):
-            spec.applyScrub(&s[keyPath: kp], value)
-            if let onScrub {
-                onScrub(&s, value, .changed, &tx)
-            } else {
-                onChange?(&s, value, &tx)
-            }
-        case .ended(let value):
-            if let onScrub {
-                onScrub(&s, value, .ended, &tx)
-            } else if let onCommit {
-                let committed = s[keyPath: kp].value
-                onCommit(&s, committed, &tx)
-            }
-        case .cancelled(let start, let restoreValue, let restoreText, let changed):
-            spec.restoreScrub(&s[keyPath: kp], value: restoreValue, text: restoreText)
-            if let onScrub {
-                onScrub(&s, start, .cancelled, &tx)
-            } else if changed {
-                onChange?(&s, restoreValue, &tx)
-            }
-        case .focusInput:
-            if !s[keyPath: kp].isFocused {
-                let end = s[keyPath: kp].edit.text.utf8.count
-                s[keyPath: kp].edit.setCaret(end)
-                tx.focus(inputKey)
-            }
-        }
     }
 }

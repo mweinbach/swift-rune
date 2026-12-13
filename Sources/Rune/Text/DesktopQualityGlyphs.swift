@@ -34,7 +34,7 @@ extension ShapedText {
         }
     }
 
-    package func desktopQualityGlyphs(origin: SIMD2<Float>) throws -> [TextQualityGlyph] {
+    package func desktopQualityGlyphs(origin: SIMD2<Float>, snapPens: Bool = true) throws -> [TextQualityGlyph] {
         var output: [TextQualityGlyph] = []
         try forEachDesktopQualityLine { line, cells, originX, lineBaseline in
             let runs = Dictionary(grouping: cells.indices) { cells[$0].qualityGlyphSource.handle }
@@ -51,8 +51,9 @@ extension ShapedText {
                     guard source.bytes.contains(glyph.owner) else { continue }
                     let x = origin.x + line.runOriginPx(for: cell, originX: originX) + glyph.x
                     let offsetY = glyph.y - source.ascent
-                    perCell[slot].append(.init(id: glyph.id, x: (x * 4).rounded() / 4,
-                                               y: (baseline + offsetY).rounded(), advance: glyph.advance))
+                    let y = baseline + offsetY + RunBaseline.offset(line.runBaselines, at: cell.byte)
+                    perCell[slot].append(.init(id: glyph.id, x: snapPens ? (x * 4).rounded() / 4 : x,
+                                               y: snapPens ? y.rounded() : y, advance: glyph.advance))
                 }
             }
             output.append(contentsOf: perCell.joined())

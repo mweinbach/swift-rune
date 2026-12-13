@@ -1,6 +1,9 @@
-#if canImport(CRuneMedia)
+#if canImport(CRuneMedia) || (OggAudio && canImport(CRuneForeignAudio))
 import Dispatch
 import Foundation
+#if canImport(CRuneMedia)
+import CRuneMedia
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -9,10 +12,67 @@ import FoundationNetworking
 final class DesktopMediaSource: Sendable {
     let url: URL
     private let temporaryDirectory: URL?
+    let stream: MediaStream?
+    #if os(Linux) && canImport(CRuneMedia)
+    let streamHeaders: [UInt8]
+    #endif
 
-    init(request: MediaRequest) throws {
+    static func validateHeaders(_ headers: [(name: String, value: String)]) throws {
+        try MediaRequest.validateHeaders(headers)
+    }
+
+    convenience init(request: MediaRequest) throws {
+        try self.init(request: request, downloadRemote: false)
+    }
+
+    convenience init(request: MediaRequest, downloadRemote: Bool) throws {
+        try self.init(request: request, downloadRemote: downloadRemote, streamHTTP: false)
+    }
+
+    init(request: MediaRequest, downloadRemote: Bool, streamHTTP: Bool) throws {
+        #if os(Linux) && canImport(CRuneMedia)
+        try LinuxMediaSource.validate(request)
+        let original = try LinuxMediaSource.resolve(request.source)
+        if streamHTTP && !downloadRemote && !request.headers.isEmpty && Self.isHTTP(original) {
+            // GStreamer copies the pairs before this Swift buffer is released.
+            // A separate source-setup callback checks the origin for each URI.
+            var bytes = [UInt8]()
+            for (name, value) in request.headers {
+                bytes.append(contentsOf: name.utf8)
+                bytes.append(0)
+                bytes.append(contentsOf: value.utf8)
+                bytes.append(0)
+            }
+            streamHeaders = bytes
+            url = original
+            stream = nil
+            temporaryDirectory = nil
+            return
+        }
+        streamHeaders = []
+        #elseif os(Windows) && canImport(CRuneMedia)
+        try WindowsMediaSource.validate(request)
         let original = request.source.locationURL
-        guard !request.source.isFile, !request.headers.isEmpty else {
+        if request.source.isFile {
+            guard FileManager.default.fileExists(atPath: original.path) else {
+                throw NativeSurfaceError.importFailed("no such file: \(original.path)")
+            }
+            guard (try? original.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                throw NativeSurfaceError.importFailed("not a file: \(original.path)")
+            }
+        }
+        #else
+        try Self.validateHeaders(request.headers)
+        let original = request.source.locationURL
+        #endif
+        if case .stream(let stream) = request.source {
+            self.stream = stream
+            url = stream.url
+            temporaryDirectory = nil
+            return
+        }
+        stream = nil
+        guard !request.source.isFile, downloadRemote || !request.headers.isEmpty else {
             url = original
             temporaryDirectory = nil
             return
@@ -131,6 +191,33 @@ final class DesktopMediaSource: Sendable {
             finished.wait()
             return try result.get()
         }
+    }
+}
+#endif
+
+#if canImport(CRuneMedia)
+extension DesktopMediaSource {
+    /// Each playbin or Media Foundation byte stream retains its provider
+    /// until native callbacks have quiesced, including asynchronous teardown.
+    func withByteSource<T>(_ body: (UnsafePointer<RuneMediaByteSource>?) throws -> T) rethrows -> T {
+        guard let stream else { return try body(nil) }
+        var native = RuneMediaByteSource(
+            context: Unmanaged.passUnretained(stream).toOpaque(),
+            length: stream.length,
+            retain: { context in
+                if let context { _ = Unmanaged<MediaStream>.fromOpaque(context).retain() }
+            },
+            release: { context in
+                if let context { Unmanaged<MediaStream>.fromOpaque(context).release() }
+            },
+            read_at: { context, offset, bytes, count in
+                guard let context, let bytes, count > 0 else { return -1 }
+                let source = Unmanaged<MediaStream>.fromOpaque(context).takeUnretainedValue()
+                do {
+                    return try Int64(source.read(at: offset, into: UnsafeMutableRawBufferPointer(start: bytes, count: count)))
+                } catch { return -1 }
+            })
+        return try withExtendedLifetime(stream) { try body(&native) }
     }
 }
 #endif

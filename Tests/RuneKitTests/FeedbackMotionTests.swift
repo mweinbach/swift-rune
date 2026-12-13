@@ -27,11 +27,11 @@ import Metal
         }
     }
 
-    private func radar() -> WebAppHost<Bool> {
+    private func radar(fps: Float = 60) -> WebAppHost<Bool> {
         let kit = Kit.neutral(dark: false)
         let spec = AppSpec(title: "Radar", size: Vec2(96, 48), state: false) { state, _ in
             row().wFull().hFull()
-                .child(Spinner<Bool>().size(28).color(state ? .black : .white).build(kit))
+                .child(Spinner<Bool>().size(28).fps(fps).color(state ? .black : .white).build(kit))
                 .child(el().key("toggle").size(50, 28).onClick { $0.toggle() })
         }
         return WebAppHost(spec: spec)
@@ -53,7 +53,7 @@ import Metal
             let fresh = try reference.renderGPUFrame(at: wall)
             #expect(host.runtime.cyclePaint.serial == serial)
             #expect(fast.instances == fresh.instances && fast.marks == fresh.marks)
-            #expect(host.runtime.motionWakeDeadline() == wall + Double(Float(1) / 60))
+            #expect(host.runtime.motionWakeDeadline() == wall + 1.0 / 60.0)
             for slot in host.runtime.cyclePaint.slots {
                 #expect(host.runtime.lastElements[slot.element].opacity == slot.curve.sample(at: wall))
                 #expect(host.runtime.hitGeometryByPath[slot.path]?.opacity == slot.curve.sample(at: wall))
@@ -140,11 +140,17 @@ import Metal
         let host = radar()
         let session = WebBrowserSession(host)
         _ = try session.renderFrame(at: 0)
-        var serial = host.runtime.cyclePaint.serial
+        let serialBeforeTimer = host.runtime.cyclePaint.serial
+        let patches = host.runtime.quietLoopPatches
         host.runtime.wakeAt(0.03)
-        _ = try session.renderFrame(at: 0.04)
-        #expect(host.runtime.cyclePaint.serial > serial)
-        serial = host.runtime.cyclePaint.serial
+        #expect(host.runtime.pollWakeDeadline() == 0.03)
+        let timer = try session.renderFrame(at: 0.04)
+        // A due timer must run the ordinary update. If that leaves the view
+        // unchanged, quiet paint can still patch the spinner in place.
+        #expect(timer != nil && !host.sampledCycleFrame)
+        #expect(host.runtime.pollWakeDeadline() == nil)
+        #expect(host.runtime.cyclePaint.serial > serialBeforeTimer || host.runtime.quietLoopPatches == patches + 1)
+        let serial = host.runtime.cyclePaint.serial
         for phase in ["pointerdown", "pointerup"] {
             let data = Data("""
                 {"kind":"\(phase)","x":40,"y":10,"button":"primary","pointerType":"mouse"}
@@ -199,4 +205,44 @@ import Metal
         #expect(initial.rgba != actual.rgba)
     }
     #endif
+}
+
+extension FeedbackMotionTests {
+    @Test func lateDisplayCyclesRespectWindowNodeAndLiveTimeBoundaries() throws {
+        enum Mode: CaseIterable { case windowScale, paused, elementScale, mixed, sleeping }
+        func make(_ mode: Mode) -> WebAppHost<Void> {
+            let kit = Kit.neutral(dark: false)
+            let spec = AppSpec(title: "Late display", size: Vec2(96, 48), state: ()) { _, cx in
+                if mode == .windowScale { cx.timeScale(0.75) }
+                if mode == .paused { cx.timeScale(0) }
+                var spinner = Spinner<Void>().size(24).color(.white).build(kit)
+                if mode == .elementScale { spinner = spinner.timeScale(0.5) }
+                var root = row().sizeFull().child(spinner)
+                if mode == .mixed {
+                    root = root.child(Spinner<Void>().size(24).color(.black).compact().build(kit).key("compact"))
+                }
+                return root
+            }
+            return WebAppHost(spec: spec)
+        }
+        for mode in Mode.allCases {
+            let host = make(mode), expected = make(mode)
+            let rt = host.runtime
+            var frame = try host.renderGPUFrame(at: 0)
+            _ = try expected.renderGPUFrame(at: 0)
+            let first = frame.instances
+            if mode == .sleeping {
+                rt.setLiveVisible(false, at: 0.05)
+                expected.runtime.setLiveVisible(false, at: 0.05)
+            }
+            let before = rt.currentTime
+            let patched = rt.paintCycleTick(frame: &frame, serial: rt.cyclePaint.serial,
+                                            commit: rt.viewCommitCount, at: 5, allowLateWallCycles: true)
+            #expect(!patched, "\(mode)")
+            #expect(frame.instances == first && rt.currentTime == before)
+            let normal = try expected.renderGPUFrame(at: 5)
+            let fallback = try host.renderGPUFrame(at: 5, allowCycle: true)
+            #expect(fallback.instances == normal.instances && fallback.marks == normal.marks, "\(mode)")
+        }
+    }
 }

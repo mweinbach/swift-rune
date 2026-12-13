@@ -73,7 +73,11 @@ public struct ViewDefaults: Sendable, Equatable {
     public var focusRing: Outline?
     public var help: HelpLook?
     public var pressCursor: Cursor?
+    public var disabledCursor: Cursor?
     public var webFocus: Bool = false
+    public var keyboardFocusOnly: Bool = false
+    /// End focus when the current control leaves or loses eligibility.
+    public var noFocusRescue: Bool = false
     /// Window-wide Return activation opt-in (`Cx::press_on_return`).
     public var pressOnReturn: Bool = false
     public var forceFocusRings: Bool = false
@@ -83,15 +87,21 @@ public struct ViewDefaults: Sendable, Equatable {
         focusRing: Outline? = nil,
         help: HelpLook? = nil,
         pressCursor: Cursor? = nil,
+        disabledCursor: Cursor? = nil,
         webFocus: Bool = false,
+        keyboardFocusOnly: Bool = false,
         pressOnReturn: Bool = false,
-        forceFocusRings: Bool = false
+        forceFocusRings: Bool = false,
+        noFocusRescue: Bool = false
     ) {
         self.foreground = foreground
         self.focusRing = focusRing
         self.help = help
         self.pressCursor = pressCursor
+        self.disabledCursor = disabledCursor
         self.webFocus = webFocus
+        self.keyboardFocusOnly = keyboardFocusOnly
+        self.noFocusRescue = noFocusRescue
         self.pressOnReturn = pressOnReturn
         self.forceFocusRings = forceFocusRings
     }
@@ -145,6 +155,8 @@ public struct ZoomState: Sendable, Equatable {
 final class CxReadsLog: @unchecked Sendable {
     var caretRead: Bool = false
     var selectionRectsRead: Bool = false
+    var windowManagerRead = false
+    var primaryPointerRead = false
     var layoutReads: [MemoRead] = []
 
     init() {}
@@ -152,6 +164,8 @@ final class CxReadsLog: @unchecked Sendable {
     init(copying other: CxReadsLog) {
         self.caretRead = other.caretRead
         self.selectionRectsRead = other.selectionRectsRead
+        self.windowManagerRead = other.windowManagerRead
+        self.primaryPointerRead = other.primaryPointerRead
         self.layoutReads = other.layoutReads
     }
 }
@@ -176,8 +190,17 @@ public enum PrimaryPointer: Sendable, Equatable, Hashable {
 }
 
 struct CxEnvironmentState {
+    var accessibility: AccessibilityActivity?
+    var edr: EdrReadSignal?
+    var network: NetworkReadSignal?
+    var shaderStatuses: ShaderStatusStore?
+    var systemChrome: SystemChromeSignal?
+    var wallClock: ViewWallClock?
+    var webPage: WebPageState?
+    var keymap: KeymapReadSignal?
+    var popupOpen: PopupOpenSignal?
+    var windowKey: String?
     var titlebarInset: Float = 0.0
-    var fullScreenTopInset: Float = 0.0
     var chrome: ChromeInsets = .zero
     var captionColor: Color? = nil
     var defaults: ViewDefaults = ViewDefaults()
@@ -185,14 +208,19 @@ struct CxEnvironmentState {
     var systemAccent: SystemAccent = .default
     var systemContrast: SystemContrast? = nil
     var systemIncreasedContrast: Bool = false
+    var accessibilityTraits: AccessibilityVisualTraits = []
     var systemReducedTransparency: Bool = false
     var systemTextScale: Float = 1.0
     var systemScrollBars: SystemScrollBars = .default
     var systemReducedMotion: Bool = false
-    var systemLanguages: [String] = []
+    var systemLanguages: [String]?
+    var systemHourCycle: HourCycle?
     var locale: String? = nil
     var safeAreaInsets: SIMD4<Float> = .zero
+    var displayFeatures: [DisplayFeature]?
     var keyboardInset: Float = 0.0
+    var keyboardInsetTarget: Float = 0
+    var keyboardRead: KeyboardReadLatch?
     var primaryPointer: PrimaryPointer = .hover
     var pointerLocked: Bool = false
     var pointerMode: PointerMode = .free
@@ -200,8 +228,10 @@ struct CxEnvironmentState {
     var isFullScreen: Bool = false
     var windowBackdrop: WindowBackdrop = .none
     var keepAwake: Bool = false
-    var supportedBackdrops: Set<WindowBackdrop> = []
+    var supportedBackdrops: WindowBackdropSupport = []
     var rendererKind: RendererKind = .gpu
+    var renderTier: RenderTier?
+    var hasNativeMenubar = false
     var wmState: WindowManagerState = .default
     var reducedMotionOverride: Bool? = nil
     var timeScale: Float = 1.0
@@ -209,6 +239,7 @@ struct CxEnvironmentState {
     /// `Cx.windowSize` (`CxCore::window_size`, `61151c174`): set by the runtime and by a nested stage; `nil` reads
     /// the window's own view-point size.
     var windowSize: Vec2? = nil
+    var viewportMetrics: ViewportMetrics?
     var caret: (keyPath: String, rect: [Float])? = nil
     var selectionRects: [[Float]] = []
     var fieldSelectionRects: [String: [[Float]]] = [:]
@@ -220,6 +251,7 @@ struct CxEnvironmentState {
 
 /// Per-`Runtime` shell environment & clock settings (`runtime/cx.rs`, `system_settings.rs`, `zoom.rs`).
 struct RuntimeShellSettings {
+    var viewportState = HostViewportState()
     var zoomState: ZoomState
     var isApplyingZoom: Bool = false
     var hasScaledClock: Bool = false
@@ -244,27 +276,41 @@ struct RuntimeShellSettings {
     var systemAccent: SystemAccent = .default
     var systemContrast: SystemContrast? = nil
     var systemIncreasedContrast: Bool = false
+    var accessibilityTraits: AccessibilityVisualTraits = []
     var systemReducedTransparency: Bool = false
     var systemTextScale: Float = 1.0
-    var systemLanguages: [String] = []
+    var systemLanguages: [String]?
+    var systemHourCycle: HourCycle?
+    var systemLanguagesOverride = false
+    var systemHourCycleOverride = false
+    var hourCycleSettingGeneration: UInt64 = 0
+    var languagesSettingGeneration: UInt64 = 0
     var languagesGen: UInt64 = 0
     var scrollBarsState: SystemScrollBars = .default
     var safeAreaInsets: SIMD4<Float> = .zero
-    var keyboardInset: Float = 0.0
+    var displayFeatures: [DisplayFeature]?
+    var keyboard = KeyboardInsetTracker()
+    let keyboardRead = KeyboardReadLatch()
+    var keyboardInset: Float { keyboard.current }
     var primaryPointer: PrimaryPointer = .hover
     var pointerLocked: Bool = false
     var pointerMode: PointerMode = .free
     var isMaximized: Bool = false
     var isFullScreen: Bool = false
     var windowBackdrop: WindowBackdrop = .none
-    var supportedBackdrops: Set<WindowBackdrop> = []
+    var supportedBackdrops: WindowBackdropSupport = []
     var rendererKind: RendererKind = .gpu
+    var renderTier: RenderTier?
+    var hasNativeMenubar = false
     var wmState: WindowManagerState = .default
     var fullKeyboardAccess: Bool = true
+    var windowManagerReadByView = false
+    var primaryPointerReadByView = false
     var caretReadByView: Bool = false
     var lastCommittedCaret: (keyPath: String, rect: [Float])? = nil
     var selectionRectsReadByView: Bool = false
     var lastCommittedSelectionRects: [[Float]] = []
+    var fieldSelectionReads: [String: [[Float]]] = [:]
     var lastCommittedFieldSelectionRects: [String: [[Float]]] = [:]
     var lastCommittedAnchorPlacements: [String: (side: Side, align: Align)] = [:]
     var theme: JsonTheme? = nil
@@ -317,14 +363,14 @@ extension Cx {
     /// Re-tags this context for a nested sub-view over another state type (`Cx::retype`).
     public func retype<T>() -> Cx<T> {
         var out = Cx<T>(
-            viewport: viewport,
+            viewport: untrackedViewport,
             pixelScale: pixelScale,
             systemDark: systemDark,
             reducedMotion: reducedMotion,
             windowFocused: windowFocused,
-            focusedKey: focusedKey,
+            focusedKey: snapshotFocusedKey,
             hoveredKey: snapshotHoveredKey,
-            pressedKey: pressedKey,
+            pressedKey: snapshotPressedKey,
             waker: waker,
             helpLook: helpLook,
             scrollLookup: scrollLookup,
@@ -334,7 +380,11 @@ extension Cx {
             layoutRectLookup: layoutRectLookup,
             layoutCollector: layoutCollector
         )
-        out.hoverReadDependency = hoverReadDependency
+        out.tabIntoViewEnabled = tabIntoViewEnabled
+        out.focusIntoPopoversEnabled = focusIntoPopoversEnabled
+        out.optionTabEnabled = optionTabEnabled
+        out.pointerReads = pointerReads
+        out.providedScope = providedScope
         out.envState = envState
         out.envState.markedTexts = []
         out.envState.reads = CxReadsLog(copying: envState.reads)
@@ -351,6 +401,11 @@ extension Cx {
         self.envState.timeScale = other.envState.timeScale
         self.envState.zoom = other.envState.zoom
         self.envState.defaults = other.envState.defaults
+        tabIntoViewEnabled = other.tabIntoViewEnabled
+        focusIntoPopoversEnabled = other.focusIntoPopoversEnabled
+        optionTabEnabled = other.optionTabEnabled
+        if other.envState.reads.windowManagerRead { envState.reads.windowManagerRead = true }
+        if other.envState.reads.primaryPointerRead { envState.reads.primaryPointerRead = true }
         if other.envState.reads.caretRead {
             self.envState.reads.caretRead = true
         }
@@ -370,8 +425,17 @@ extension Cx {
     }
 
     mutating func clearChrome() {
+        envState.windowKey = nil
+        envState.wmState = .default
         envState.titlebarInset = 0.0
         envState.chrome = .zero
+        envState.isMaximized = false
+        envState.isFullScreen = false
+        envState.windowBackdrop = .none
+        envState.supportedBackdrops = []
+        envState.rendererKind = .gpu
+        envState.renderTier = nil
+        envState.hasNativeMenubar = false
     }
 
     /// Immutable view environment snapshot (`Cx::env`).
@@ -435,6 +499,20 @@ extension Cx {
         envState.defaults.webFocus = true
     }
 
+    /// Keep pointer presses from moving keyboard focus onto non-text controls.
+    /// Text fields, explicit focus requests, keyboard and reader navigation keep
+    /// their own semantics. Override the default with El.focusOnPress().
+    public mutating func keyboardFocusOnly(_ enabled: Bool = true) {
+        envState.defaults.keyboardFocusOnly = enabled
+    }
+
+    /// End keyboard focus when its owner disappears or becomes disabled instead of
+    /// moving to a nearby Tab stop. Applies to this window for the current view pass.
+    /// Explicit requests, Tab navigation and focus returns continue to work.
+    public mutating func noFocusRescue(_ enabled: Bool = true) {
+        envState.defaults.noFocusRescue = enabled
+    }
+
     /// Unmodified Return activates any focused focusable control with `onPress` / `onClick`
     /// window-wide, without enabling `webFocus()`'s click-to-focus or Tab-stop changes
     /// (`Cx::press_on_return`).
@@ -462,6 +540,11 @@ extension Cx {
         envState.systemAccent.focus(dark: systemDark)
     }
 
+    /// The OS text selection highlight in the current window appearance.
+    public func selectionColor() -> Color {
+        envState.systemAccent.selection(dark: systemDark)
+    }
+
     /// Safe-area insets in host points, ordered top, right, bottom, left (`Cx::safe_area`).
     public func safeArea() -> [Float] {
         let insets = envState.safeAreaInsets
@@ -472,14 +555,16 @@ extension Cx {
     /// screen. What a mouse would reveal on hover (a code block's Copy, a row's actions) should
     /// show without it. False natively. A change re-runs the view (`Cx::hover_none`).
     public func hoverNone() -> Bool {
-        envState.primaryPointer.hoverNone
+        envState.reads.primaryPointerRead = true
+        return envState.primaryPointer.hoverNone
     }
 
     /// A page's primary pointer is coarse and can't hover. Use this for a phone or tablet's
     /// controls rather than the viewport width: a narrow window can still have a mouse.
     /// False natively. A change re-runs the view (`Cx::touch_controls`).
     public func touchControls() -> Bool {
-        envState.primaryPointer.touchControls
+        envState.reads.primaryPointerRead = true
+        return envState.primaryPointer.touchControls
     }
 
     /// System high-contrast forced-colors theme, if active (`Cx::system_contrast`).
@@ -521,7 +606,7 @@ extension Cx {
 
     /// Scales the window's animation clock (`Cx::time_scale`, clamped to `0...8`).
     public mutating func timeScale(_ scale: Float) {
-        envState.timeScale = scale.isFinite ? min(max(scale, 0.0), 8.0) : 1.0
+        envState.timeScale = scale.isNaN ? 1.0 : min(max(scale, 0.0), 8.0)
     }
 
     /// Sets UI page zoom (`Cx::zoom`, clamped to `0.1...10.0`).
@@ -531,22 +616,25 @@ extension Cx {
 
     /// Top inset reserved in macOS fullscreen for the menu bar/notch (`Cx::full_screen_top_inset`).
     public func fullScreenTopInset() -> Float {
-        envState.fullScreenTopInset
+        envState.chrome.top
     }
 
     /// Negotiated window decoration mode (`Cx::decoration_mode`).
     public func decorationMode() -> DecorationMode {
-        envState.wmState.decorationMode
+        envState.reads.windowManagerRead = true
+        return envState.wmState.decorationMode
     }
 
     /// Which window edges are tiled by the window manager, if reported (`Cx::tiled_edges`).
     public func tiledEdges() -> TiledEdges? {
-        envState.wmState.tiledEdges
+        envState.reads.windowManagerRead = true
+        return envState.wmState.tiledEdges
     }
 
     /// Advertised window manager capabilities (`Cx::window_actions`).
     public func windowActions() -> WindowActions {
-        envState.wmState.actions
+        envState.reads.windowManagerRead = true
+        return envState.wmState.actions
     }
 
     /// Whether the window is currently maximized (`Cx::is_maximized`).
@@ -566,7 +654,7 @@ extension Cx {
 
     /// Whether the active platform/window supports `backdrop` (`Cx::window_backdrop_supported`).
     public func windowBackdropSupported(_ backdrop: WindowBackdrop) -> Bool {
-        backdrop == .none || envState.supportedBackdrops.contains(backdrop)
+        envState.supportedBackdrops.contains(backdrop)
     }
 
     /// Active renderer backend (`.gpu` or `.cpu`, `Cx::renderer_kind`).
@@ -579,9 +667,16 @@ extension Cx {
         envState.defaults.pressCursor = cursor
     }
 
+    /// The cursor over disabled controls. Disabled containers leave the
+    /// visible gaps between controls to the surface underneath.
+    public mutating func disabledCursor(_ cursor: Cursor) {
+        envState.defaults.disabledCursor = cursor
+    }
+
     /// Soft keyboard inset from the bottom of the window in points (`Cx::keyboard_inset`).
     public func keyboardInset() -> Float {
-        envState.keyboardInset
+        envState.keyboardRead?.record()
+        return envState.keyboardInset
     }
 
     /// System "Reduce transparency" accessibility preference (`Cx::system_reduced_transparency`).
@@ -606,18 +701,18 @@ extension Cx {
 
     /// Ordered BCP-47 system preferred languages (`Cx::system_languages`).
     public func systemLanguages() -> [String] {
-        envState.systemLanguages
+        envState.systemLanguages ?? PlatformLanguages.cached()
     }
 
     /// Active primary BCP-47 locale tag, if known (`Cx::locale`).
     public func locale() -> String? {
-        envState.locale ?? envState.systemLanguages.first
+        envState.locale ?? systemLanguages().first
     }
 
     /// Selection highlight rects for the text input `key` in window points (`Cx::field_selection_rects`).
     public func fieldSelectionRects(_ key: String) -> [[Float]] {
         let local = envState.fieldSelectionRects[key] ?? []
-        let boxes = MemoScope.isInsideMemo ? MemoScope.readFieldSelectionRects(key, fallback: local) : local
+        let boxes = MemoScope.readFieldSelectionRects(key, fallback: local)
         envState.reads.layoutReads.append(.fieldSelectionRects(key: key, boxes: boxes))
         return boxes
     }
@@ -626,12 +721,15 @@ extension Cx {
 /// Checks whether `key` matches any segment of the focused field's `keyPath` (`cx::caret_of`).
 func caretRectForKey(_ caret: (keyPath: String, rect: [Float])?, key: String) -> [Float]? {
     guard let caret else { return nil }
-    return caret.keyPath.split(separator: "/").contains { $0 == key || $0 == "@\(key)" } ? caret.rect : nil
+    return FieldSelectionGeometry.matches(caret.keyPath, key: key) ? caret.rect : nil
 }
 
 // MARK: - Runtime System Settings & Zoom API (`system_settings.rs`, `zoom.rs`, `titlebar.rs`)
 
 extension Runtime {
+    /// Snapshot of the environment in view points, including the current zoom.
+    public func env() -> Env { Env(systemDark: systemDark, scale: pixelScale) }
+
     /// Leading inset of the macOS traffic lights (`Runtime::set_titlebar_inset`).
     public func setTitlebarInset(_ points: Float) {
         if points != cxSettings.titlebarInset {
@@ -679,6 +777,7 @@ extension Runtime {
     public func setSystemContrast(_ contrast: SystemContrast?) {
         if contrast != cxSettings.systemContrast {
             cxSettings.systemContrast = contrast
+            cxSettings.languagesGen &+= 1
             markNeedsCommit()
         }
     }
@@ -700,8 +799,9 @@ extension Runtime {
     /// Sets the host OS reduced-motion preference (`Runtime::set_system_reduced_motion`).
     public func setSystemReducedMotion(_ reduced: Bool) {
         if cxSettings.hostReducedMotion != reduced {
+            // The view may override the host preference on the next commit.
+            // Keep the effective value and the animation stores in lockstep until then.
             cxSettings.hostReducedMotion = reduced
-            self.reducedMotion = reduced
             markNeedsCommit()
         }
     }
@@ -718,6 +818,7 @@ extension Runtime {
         for i in 0..<4 where !next[i].isFinite || next[i] < 0 { next[i] = 0 }
         guard next != cxSettings.safeAreaInsets else { return false }
         cxSettings.safeAreaInsets = next
+        cxSettings.languagesGen &+= 1
         markNeedsCommit()
         return true
     }
@@ -729,6 +830,23 @@ extension Runtime {
         cxSettings.primaryPointer = pointer
         markNeedsCommit()
         return true
+    }
+
+    /// Pointer capability supplied by a native settings notification. An idle
+    /// window that never asked for this capability needs no new frame.
+    @discardableResult
+    func syncPrimaryPointer(_ pointer: PrimaryPointer) -> Bool {
+        guard cxSettings.primaryPointer != pointer else { return false }
+        cxSettings.primaryPointer = pointer
+        guard cxSettings.primaryPointerReadByView else { return false }
+        markNeedsCommit()
+        return true
+    }
+
+    /// Explicit application overrides request a commit even before a first read.
+    @discardableResult
+    public func setTouchControls(_ touch: Bool) -> Bool {
+        setPrimaryPointer(touch ? .touch : .hover)
     }
 
     /// Applies browser `(hover, coarse)` pointer capability flags and invalidates on change.
@@ -836,7 +954,8 @@ extension Runtime {
     /// Updates window-point viewport and scale while preserving the view's current `Cx::zoom` (`Runtime::set_viewport`).
     public func setWindowViewport(_ size: Vec2, pixelScale: Float) {
         cxSettings.zoomState.window = size
-        cxSettings.zoomState.windowScale = max(0.5, pixelScale)
+        noteInputWindowScale(pixelScale)
+        cxSettings.zoomState.windowScale = pixelScale.isFinite ? max(0.5, pixelScale) : 1
         let (vp, sc) = cxSettings.zoomState.view()
         cxSettings.isApplyingZoom = true
         self.viewport = vp
@@ -856,20 +975,58 @@ extension Runtime {
     /// Last committed `Cx::set_titlebar` / `Cx::titlebar_height`.
     public var viewTitlebarOverride: TitlebarSet { cxSettings.titlebarOverride }
 
-    /// Updates the host's BCP-47 preferred language list (`Runtime::set_system_languages`).
-    public func setSystemLanguages(_ languages: [String]) {
-        if languages != cxSettings.systemLanguages {
-            cxSettings.systemLanguages = languages
-            cxSettings.languagesGen &+= 1
-            markNeedsCommit()
-        }
+    /// Pins this runtime's language list independently of future OS updates.
+    @discardableResult
+    public func setLanguages(_ languages: [String]) -> Bool {
+        cxSettings.systemLanguagesOverride = true
+        let normalized = PlatformLanguages.normalize(languages)
+        guard cxSettings.systemLanguages != normalized else { return false }
+        cxSettings.systemLanguages = normalized
+        cxSettings.languagesGen &+= 1
+        markNeedsCommit()
+        return true
     }
 
-    public func systemLanguages() -> [String] { cxSettings.systemLanguages }
+    public func setSystemLanguages(_ languages: [String]) {
+        _ = setLanguages(languages)
+    }
+
+    public func systemLanguages() -> [String] { cxSettings.systemLanguages ?? PlatformLanguages.cached() }
+
+    /// Update only when the effective OS list changed. An override prevents
+    /// reading the OS altogether, including expensive registry and JNI calls.
+    @discardableResult
+    func syncOSLanguages(_ read: () -> [String]) -> Bool {
+        guard !cxSettings.systemLanguagesOverride else { return false }
+        let normalized = PlatformLanguages.normalize(read())
+        guard normalized != systemLanguages() else { return false }
+        cxSettings.systemLanguages = normalized
+        cxSettings.languagesGen &+= 1
+        markNeedsCommit()
+        return true
+    }
+
+    @discardableResult
+    func receivePlatformLanguages(_ languages: [String]) -> Bool {
+        // Compare before publishing to the process-wide provider so that a
+        // first, as-yet-uncached packet can invalidate a stale window.
+        let changed = syncOSLanguages { languages }
+        PlatformLanguages.publish(languages)
+        return changed
+    }
+
+    @discardableResult
+    func syncWindowsLanguagesIfChanged() -> Bool {
+        let generation = PlatformLanguages.settingGeneration
+        guard cxSettings.languagesSettingGeneration != generation else { return false }
+        cxSettings.languagesSettingGeneration = generation
+        guard cxSettings.systemLanguages != nil || PlatformLanguages.isCached else { return false }
+        return syncOSLanguages(Rune.systemLanguages)
+    }
 
     /// Updates the system preferred text scale multiplier (`Runtime::set_system_text_scale`).
     public func setSystemTextScale(_ scale: Float) {
-        let clamped = (scale.isFinite && scale > 0) ? scale : 1.0
+        let clamped = SystemTextScale.sanitize(scale) ?? SystemTextScale.defaultScale
         if clamped != cxSettings.systemTextScale {
             cxSettings.systemTextScale = clamped
             // Upstream system_settings.rs bumps `languages_gen` so memos keyed on the
@@ -899,6 +1056,8 @@ extension Runtime {
         }
     }
 
+    public func setFullScreen(_ fullScreen: Bool) { setFullScreenState(fullScreen) }
+
     public func isFullScreen() -> Bool { cxSettings.isFullScreen }
 
     /// Updates reported maximized state (`Runtime::set_maximized`).
@@ -909,25 +1068,38 @@ extension Runtime {
         }
     }
 
+    public func setMaximized(_ maximized: Bool) { setMaximizedState(maximized) }
+
     public func isMaximized() -> Bool { cxSettings.isMaximized }
 
     /// Updates macOS fullscreen top menu bar/notch inset (`Runtime::set_full_screen_top_inset`).
     public func setFullScreenTopInset(_ points: Float) {
-        let clamped = points.isFinite ? max(0, points) : 0
-        if clamped != cxSettings.fullScreenTopInset {
-            cxSettings.fullScreenTopInset = clamped
+        let next = windowChromeInsets().withTop(points)
+        guard next.top != fullScreenTopInset() else { return }
+        if cxSettings.hostChromeInsets != nil {
+            setChromeInsets(next)
+        } else {
+            // A standalone runtime still derives the other insets from its
+            // current view. Changing only the top must not pin that geometry.
+            cxSettings.fullScreenTopInset = next.top
             markNeedsCommit()
         }
     }
 
-    public func fullScreenTopInset() -> Float { cxSettings.fullScreenTopInset }
+    public func fullScreenTopInset() -> Float { windowChromeInsets().top }
 
     /// Updates negotiated window manager decoration/tiling/action state (`Runtime::set_wm_state`).
     public func setWindowManagerState(_ state: WindowManagerState) {
-        if state != cxSettings.wmState {
-            cxSettings.wmState = state
-            markNeedsCommit()
-        }
+        syncWindowManagerState(state)
+    }
+
+    @discardableResult
+    func syncWindowManagerState(_ state: WindowManagerState) -> Bool {
+        guard state != cxSettings.wmState else { return false }
+        cxSettings.wmState = state
+        guard cxSettings.windowManagerReadByView else { return false }
+        markNeedsCommit()
+        return true
     }
 
     public func windowManagerState() -> WindowManagerState { cxSettings.wmState }
@@ -944,19 +1116,30 @@ extension Runtime {
 
     /// Updates supported window backdrop set advertised by the host.
     public func setSupportedWindowBackdrops(_ backdrops: Set<WindowBackdrop>) {
-        if backdrops != cxSettings.supportedBackdrops {
-            cxSettings.supportedBackdrops = backdrops
-            markNeedsCommit()
-        }
+        applyBackdropSupport(WindowBackdropSupport(backdrops))
+    }
+
+    public func setWindowBackdropSupported(_ backdrop: WindowBackdrop, _ supported: Bool) {
+        var next = cxSettings.supportedBackdrops
+        next.set(backdrop, supported: supported)
+        applyBackdropSupport(next)
+    }
+
+    private func applyBackdropSupport(_ next: WindowBackdropSupport) {
+        guard next != cxSettings.supportedBackdrops else { return }
+        cxSettings.supportedBackdrops = next
+        markNeedsCommit()
     }
 
     public func windowBackdropSupported(_ backdrop: WindowBackdrop) -> Bool {
-        backdrop == .none || cxSettings.supportedBackdrops.contains(backdrop)
+        cxSettings.supportedBackdrops.contains(backdrop)
     }
 
     /// Updates active renderer backend kind (`.gpu` or `.cpu`, `Runtime::set_renderer_kind`).
     public func setRendererKind(_ kind: RendererKind) {
         if kind != cxSettings.rendererKind {
+            if kind == .cpu { cpuTakesAtlasesBack() }
+            imagePacker.setBacking(kind == .cpu ? .cpu : .gpu)
             cxSettings.rendererKind = kind
             markNeedsCommit()
         }
@@ -966,10 +1149,9 @@ extension Runtime {
 
     /// Updates soft keyboard bottom inset in points (`Runtime::set_keyboard_inset`).
     public func setKeyboardInset(_ points: Float) {
-        let clamped = points.isFinite ? max(0, points) : 0
-        if clamped != cxSettings.keyboardInset {
-            cxSettings.keyboardInset = clamped
-            markNeedsCommit()
+        if cxSettings.keyboard.setImmediate(points) {
+            if keyboardInset() > 0 { selectionState.pendingFollowCaret = true }
+            keyboardMetricsChanged()
         }
     }
 
@@ -990,17 +1172,24 @@ extension Runtime {
     @discardableResult
     public func syncHostSystemPreferences(forceReducedMotion: Bool = false) -> Bool {
         let a11yChanged = readSystemAccessibilitySettings(forceReducedMotion: forceReducedMotion)
+        #if os(macOS)
+        let paletteChanged = syncDesktopPalette(SystemAccent.systemAccent(), bars: SystemScrollBars.current())
+        #else
+        let paletteChanged = false
+        #endif
         let prevRT = cxSettings.systemReducedTransparency
-        let prevLang = cxSettings.systemLanguages
         let prevScale = cxSettings.systemTextScale
         setSystemReducedTransparency(Rune.systemReducedTransparency())
-        setSystemLanguages(Rune.systemLanguages())
+        let languagesChanged = syncOSLanguages(Rune.systemLanguages)
+        let hourCycleChanged = syncOSHourCycle()
         setSystemTextScale(Rune.systemTextScale())
         let blinkChanged = refreshSystemCaretBlink()
         return a11yChanged
+            || paletteChanged
             || blinkChanged
             || prevRT != cxSettings.systemReducedTransparency
-            || prevLang != cxSettings.systemLanguages
+            || languagesChanged
+            || hourCycleChanged
             || prevScale != cxSettings.systemTextScale
     }
 }

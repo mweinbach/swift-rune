@@ -3,6 +3,7 @@ import Foundation
 import Metal
 #endif
 import Rune
+import RuneDemoRendering
 import RuneFX
 import RuneLight
 
@@ -21,40 +22,25 @@ public struct CursedUploadStatsSummary: Sendable, Equatable {
 final class CursedCompositor: Compositor, @unchecked Sendable {
     typealias State = CursedState
 
-    #if canImport(Metal)
-    private struct Res {
-        let deviceKey: DeviceKey
-        let size: (Int, Int)
-        let format: MTLPixelFormat
-        let fx: FxRenderer
-        var light: LightRenderer?
-        let scene: MTLTexture?
-        let backdrop: MTLTexture?
-    }
-
-    private var res: Res?
-    #else
-    private struct Res {
-        let deviceKey: DeviceKey
-        let size: (Int, Int)
-    }
-
-    private var res: Res?
-    #endif
-
+    private let gpu = DemoGPU()
+    private let gags = CursedGags()
+    private(set) var lastError: String?
+    private var frames = 0
+    private var litFrames = 0
+    private var maxLayers = 0
     private var animating: Bool = false
 
     init() {}
 
     var isAnimating: Bool { animating }
 
-    var hasResources: Bool { res != nil }
+    var hasResources: Bool { gpu.deviceKey != nil }
 
-    var resourceDeviceKey: DeviceKey? { res?.deviceKey }
+    var resourceDeviceKey: DeviceKey? { gpu.deviceKey }
 
     var uploadStatsSummary: CursedUploadStatsSummary? {
         #if canImport(Metal)
-        guard let stats = res?.fx.uploadStats else { return nil }
+        guard let stats = gpu.fx?.uploadStats else { return nil }
         return CursedUploadStatsSummary(
             writes: stats.writes,
             submits: stats.submits,
@@ -67,7 +53,7 @@ final class CursedCompositor: Compositor, @unchecked Sendable {
     }
 
     func releaseGpu() {
-        res = nil
+        gpu.release()
     }
 
     /// Flattens `KIND_LAYER` / `KIND_LAYER_END` scopes before partitioning UI primitives into
@@ -89,21 +75,7 @@ final class CursedCompositor: Compositor, @unchecked Sendable {
         fg.reserveCapacity(instances.count / 2)
         fgMarks.reserveCapacity(instances.count / 2)
 
-        var opacity: Float = 1.0
-        var opacityStack: [Float] = []
-        for (i, ins) in instances.enumerated() {
-            if ins.params.y == KIND_LAYER {
-                opacityStack.append(opacity)
-                let layerOpacity: Float = ins.fill.w.isFinite ? min(max(ins.fill.w, 0.0), 1.0) : 1.0
-                opacity *= layerOpacity
-                continue
-            }
-            if ins.params.y == KIND_LAYER_END {
-                opacity = opacityStack.popLast() ?? 1.0
-                continue
-            }
-            let flattened = CursedGfx.applyOpacity(ins, opacity)
-            let mark = i < marks.count ? marks[i] : 0
+        CursedPaint.flattened(instances, marks: marks) { flattened, mark in
             if flattened.params.y == KIND_GLYPH {
                 fg.append(flattened)
                 fgMarks.append(mark)
@@ -116,150 +88,41 @@ final class CursedCompositor: Compositor, @unchecked Sendable {
     }
 
     func render(frame: CompositorFrame<CursedState>) {
-        let state = frame.runtime.state
-        let p = state.p
-        let needsLight = p.appearance == .dark || p.spotlight || p.firewall || p.fence || p.hotReload
-        animating = p.firewall || p.fence || p.hotReload
-
-        #if canImport(Metal)
-        guard let device = frame.device,
-              let cmd = frame.commandBuffer else {
-            return
+        lastError = nil
+        guard let source = frame.renderFrame else { frame.drawUI(); return }
+        let runtime = frame.runtime
+        var changed = runtime.state.advance(to: frame.clock)
+        if runtime.state.showCursor, runtime.state.cursor != frame.pointer {
+            runtime.state.cursor = frame.pointer
+            changed = true
         }
-
-        let deviceKey = frame.deviceKey
-        let size = frame.pixelSize
-        let format = frame.pixelFormat
-        if res == nil || res?.deviceKey != deviceKey || res?.size.0 != size.0 || res?.size.1 != size.1 || res?.format != format {
-            res = nil
-            let w = max(1, size.0)
-            let h = max(1, size.1)
-            let td = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: w,
-                height: h,
-                mipmapped: false
-            )
-            td.usage = [.renderTarget, .shaderRead]
-            td.storageMode = .private
-            let sceneTex = device.makeTexture(descriptor: td)
-            let backdropTex = device.makeTexture(descriptor: td)
-            if let fx = try? FxRenderer(device: device, pixelFormat: .rgba16Float, options: FxOptions(dither: false, srgbBlend: false)) {
-                fx.addFormat(format)
-                res = Res(
-                    deviceKey: deviceKey,
-                    size: size,
-                    format: format,
-                    fx: fx,
-                    light: nil,
-                    scene: sceneTex,
-                    backdrop: backdropTex
-                )
+        if changed { runtime.invalidate() }
+        let effects = gags.frame(CursedCanvas(frame))
+        let plan = CursedPaint(source, effects: effects, scale: frame.scale)
+        animating = changed || effects.animating || effects.layers.contains(where: \.layer.isAnimating)
+            || runtime.state.toastUntil != nil || runtime.state.flushT0 != nil
+        do {
+            try gpu.draw(frame, lighting: plan.lighting == nil ? nil : .run) { passes in
+                try plan.draw(passes, scale: frame.scale)
             }
+            frames += 1
+            if plan.lighting != nil { litFrames += 1 }
+            maxLayers = max(maxLayers, plan.ordered.count)
+        } catch {
+            lastError = String(describing: error)
+            frame.drawUI()
         }
+    }
 
-        guard var current = res else { return }
-        let w = UInt32(max(1, size.0))
-        let h = UInt32(max(1, size.1))
-        if needsLight && current.light == nil {
-            current.light = try? LightRenderer(device: device, width: w, height: h, outputFormat: .rgba16Float)
-            res = current
-        }
-
-        var flatRenderFrame: RenderFrame? = nil
-        var bgCount = 0
-        var fgCount = 0
-        if var rf = frame.renderFrame {
-            let split = Self.flattenLayerScopes(rf.instances, marks: rf.marks)
-            bgCount = split.bg.count
-            fgCount = split.fg.count
-            var combined: [RenderInstance] = []
-            combined.reserveCapacity(bgCount + fgCount)
-            combined.append(contentsOf: split.bg)
-            combined.append(contentsOf: split.fg)
-            var combinedMarks: [UInt32] = []
-            combinedMarks.reserveCapacity(bgCount + fgCount)
-            combinedMarks.append(contentsOf: split.bgMarks)
-            combinedMarks.append(contentsOf: split.fgMarks)
-            rf.instances = combined
-            rf.marks = combinedMarks
-            flatRenderFrame = rf
-        }
-
-        if let uiRenderer = frame.renderer, let target = frame.targetTexture, let flatFrame = flatRenderFrame {
-            _ = uiRenderer.prepare(frame: flatFrame, viewport: size)
-            if bgCount > 0 {
-                _ = uiRenderer.drawRange(
-                    frame: flatFrame,
-                    into: target,
-                    commandBuffer: cmd,
-                    range: 0..<bgCount
-                )
-            }
-        }
-
-        var layers: [FxLayer] = []
-        let wf = Float(w)
-        let hf = Float(h)
-        let t = Float(state.now)
-        if p.firewall {
-            layers.append(CursedGfx.firewallLayer(width: wf, height: hf, time: t, reducedMotion: p.reduceMotion))
-        }
-        if p.fence {
-            layers.append(CursedGfx.electricFenceLayer(width: wf, height: hf, time: t, reducedMotion: p.reduceMotion))
-        }
-        if p.hotReload {
-            layers.append(CursedGfx.hotReloadLayer(width: wf, height: hf, time: t, reducedMotion: p.reduceMotion))
-        }
-
-        let fxFrame = FxFrame(
-            viewport: SIMD2<UInt32>(w, h),
-            scale: 1.0,
-            layers: layers,
-            backdrop: current.backdrop,
-            sources: []
-        )
-        let graph = current.fx.prepareWithEncoder(commandBuffer: cmd, frame: fxFrame, slots: [])
-        if let hdrTarget = current.scene {
-            let rpd = MTLRenderPassDescriptor()
-            rpd.colorAttachments[0].texture = hdrTarget
-            rpd.colorAttachments[0].loadAction = .clear
-            rpd.colorAttachments[0].storeAction = .store
-            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            if let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) {
-                try? current.fx.encode(
-                    graph: graph,
-                    viewport: SIMD2<UInt32>(w, h),
-                    encoder: enc,
-                    backdrop: current.backdrop
-                )
-                enc.endEncoding()
-            }
-        }
-
-        if let uiRenderer = frame.renderer, let target = frame.targetTexture, let flatFrame = flatRenderFrame, fgCount > 0 {
-            _ = uiRenderer.drawRange(
-                frame: flatFrame,
-                into: target,
-                commandBuffer: cmd,
-                range: bgCount..<(bgCount + fgCount)
-            )
-        }
-        #else
-        let deviceKey = frame.deviceKey
-        let size = frame.pixelSize
-        if res == nil || res?.deviceKey != deviceKey || res?.size.0 != size.0 || res?.size.1 != size.1 {
-            res = nil
-            res = Res(deviceKey: deviceKey, size: size)
-        }
-        #endif
+    func summary() -> String? {
+        "cursed-settings: \(frames) frames, \(litFrames) lit, at most \(maxLayers) effect layers"
     }
 }
 
 /// GPU effects helper for `RuneCursedSettings`, rendering `RuneFX` layers
 /// (Firewall flames, Electric fence arcs, Hot-reload embers, Spotlight glow) into `RGBA8Atlas`.
 enum CursedGfx {
-    static let flushSeconds: Double = 1.6
+    static let flushSeconds: Double = 1.3
 
     /// Applies flattened `KIND_LAYER` opacity to `ins` without corrupting non-colour `border` payloads
     /// (Windfoil outline glyphs store their GPU outline record metadata in `border`, wrapped images
@@ -343,6 +206,11 @@ enum CursedGfx {
         tex.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
         return RGBA8Atlas(width: w, height: h, texels: bytes)
         #else
+        #if canImport(CRuneGL) && canImport(CRuneOffscreenGL)
+        if let pixels = try? FxGLRenderer.atlas(width: w, height: h, scale: 1, layers: layers) {
+            return pixels
+        }
+        #endif
         return RGBA8Atlas(width: w, height: h)
         #endif
     }

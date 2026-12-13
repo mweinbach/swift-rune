@@ -14,6 +14,8 @@ import CRuneWin32
 #if os(macOS)
 import AppKit
 import ObjectiveC.runtime
+import QuartzCore
+import CRuneAppKit
 #endif
 
 /// Task-local quit override for headless script replay and isolated unit tests (`quit.rs::ScopedQuit`).
@@ -145,12 +147,19 @@ public enum Win32SessionQuit {
     }
 }
 
+/// Keep the outgoing window visible through the final fast-exit callback
+/// during an update handoff. Ordinary exits hide it before quit hooks run.
+public func fastExitHideAfterLast(_ hideAfterLast: Bool) {
+    QuitLifecycle.fastExitHideAfterLast(hideAfterLast)
+}
+
 /// Result of terminating/exiting the process cleanly or fast (`rune::quit`).
 public enum QuitLifecycle {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var state: QuitState = .running
     nonisolated(unsafe) private static var reasonStorage: QuitReason? = nil
     nonisolated(unsafe) private static var fastExitHookFn: (@Sendable () -> Void)?
+    nonisolated(unsafe) private static var hideAfterLast = false
     nonisolated(unsafe) private static var orderly: Bool = false
     nonisolated(unsafe) private static var quitGeneration: UInt64 = 0
     nonisolated(unsafe) private static var quitHooks: [ObjectIdentifier: @Sendable () -> Void] = [:]
@@ -162,6 +171,50 @@ public enum QuitLifecycle {
         defer { lock.unlock() }
         if fastExitHookFn == nil {
             fastExitHookFn = last
+        }
+    }
+
+    /// This switch may be changed up to the quit request. It does not
+    /// register a callback or override an orderly exit.
+    public static func fastExitHideAfterLast(_ enabled: Bool) {
+        lock.withLock { hideAfterLast = enabled }
+    }
+
+    static func hideBeforeQuitHooks(fastExit: Bool, hideAfterLast: Bool) -> Bool {
+        !(fastExit && hideAfterLast)
+    }
+
+    static func hideEarlyForQuitCleanup(sessionEnd: Bool, fastExit: Bool, hideAfterLast: Bool) -> Bool {
+        sessionEnd || hideBeforeQuitHooks(fastExit: fastExit, hideAfterLast: hideAfterLast)
+    }
+
+    /// A Swift desktop window group normally returns to its caller. A request
+    /// to defer hiding only affects a path that really runs a finalizer.
+    static func desktopFastExitActive(orderly: Bool, hasFinalizer: Bool, sessionEnd: Bool) -> Bool {
+        !orderly && (hasFinalizer || sessionEnd)
+    }
+
+    static func shouldHideEarly(_ reason: QuitReason) -> Bool {
+        lock.withLock {
+            #if os(Windows) || os(Linux)
+            let fast = desktopFastExitActive(orderly: orderly, hasFinalizer: fastExitHookFn != nil,
+                                             sessionEnd: reason.isSessionEnd)
+            #else
+            let fast = !orderly
+            #endif
+            return hideEarlyForQuitCleanup(sessionEnd: reason.isSessionEnd, fastExit: fast,
+                                          hideAfterLast: hideAfterLast)
+        }
+    }
+
+    /// Desktop Swift hosts return to the caller unless the application
+    /// explicitly registered a finalizer or the OS is ending the session.
+    static func desktopFastExitHook(sessionEnded: Bool) -> (@Sendable () -> Void)? {
+        lock.withLock {
+            guard desktopFastExitActive(orderly: orderly, hasFinalizer: fastExitHookFn != nil,
+                                        sessionEnd: sessionEnded) else { return nil }
+            if let last = fastExitHookFn { return last }
+            return {}
         }
     }
 
@@ -220,10 +273,12 @@ public enum QuitLifecycle {
         state = .running
         reasonStorage = nil
         fastExitHookFn = nil
+        hideAfterLast = false
         orderly = false
         quitGeneration &+= 1
         quitHooks.removeAll()
         lock.unlock()
+        QuitCleanupRegistry.shared.reset()
     }
 
     @discardableResult
@@ -320,6 +375,7 @@ public enum QuitLifecycle {
                 let done = generation != quitGeneration || state == .done || state == .running
                 lock.unlock()
                 if done { break }
+                if QuitCleanupRegistry.shared.isActive { continue }
                 let ms = Int(max(0.0, Date().timeIntervalSince(startedAt) * 1000.0))
                 RuneStandardIO.error("rune: still quitting \(ms) ms after the quit started: \(QuitMarks.summary())\n")
             }
@@ -338,12 +394,37 @@ public enum QuitLifecycle {
         }
     }
 
-    /// Fast exit path once hooks have run and the loop is ending (`quit::end_fast`).
-    public static func endFast(_ last: @Sendable () -> Void) -> Never {
+    /// Keep the operation order testable without exiting the process.
+    static func runFastExitSequence(hideAfterLast: Bool, hide: () -> Void,
+                                    teardown: () -> Void, last: () -> Void) {
+        if !hideAfterLast { hide() }
+        teardown()
+        QuitMarks.record("quit.last")
+        last()
+        if hideAfterLast { hide() }
+    }
+
+    private static func hideOwnWindowsForFastExit() {
         #if os(Windows)
         rune_win_destroy_quit_windows()
+        #elseif os(macOS)
+        // Do not construct AppKit on a headless or early exit.
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                guard let application = NSApp else { return }
+                for window in application.windows { window.orderOut(nil) }
+                CATransaction.flush()
+            }
+        }
         #endif
+    }
+
+    private static func teardownForFastExit() {
+        InteractionOutbox.flush()
         ReadySignal.clear()
+        #if os(Windows) || os(Linux) || os(macOS)
+        Clipboard.shutdownNative()
+        #endif
         #if os(Windows)
         WindowsSystemTray.removeAll()
         #elseif os(macOS)
@@ -351,15 +432,20 @@ public enum QuitLifecycle {
             MainActor.assumeIsolated { SystemTray.removeAllMacOSTrays() }
         }
         #endif
-        let effects = send(.exited)
-        if effects.contains(.relaunch) {
-            RelaunchController.spawn()
-        }
-        #if os(Windows)
+        if send(.exited).contains(.relaunch) { RelaunchController.spawn() }
+        #if os(Windows) || os(Linux) || os(macOS)
         InstanceLaunches.shared.ended()
         #endif
-        QuitMarks.record("quit.last")
-        last()
+    }
+
+    /// Fast exit once hooks have run and the loop is ending (`quit::end_fast`).
+    public static func endFast(_ last: @Sendable () -> Void) -> Never {
+        endFast(last, hide: hideOwnWindowsForFastExit)
+    }
+
+    static func endFast(_ last: @Sendable () -> Void, hide: () -> Void) -> Never {
+        runFastExitSequence(hideAfterLast: lock.withLock { hideAfterLast },
+                            hide: hide, teardown: teardownForFastExit, last: last)
         endProcess()
     }
 
@@ -374,13 +460,15 @@ public enum QuitLifecycle {
 
     public static func endProcess() -> Never {
         QuitMarks.record("quit.end")
+        let code: Int32 = loopPixelCheckFailed() ? 3 : 0
         #if os(Windows)
-        TerminateProcess(GetCurrentProcess(), 0)
-        exit(0)
+        _ = rune_win_prepare_thread_exit()
+        TerminateProcess(GetCurrentProcess(), UInt32(code))
+        exit(code)
         #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl)
-        _exit(0)
+        _exit(code)
         #else
-        exit(0)
+        exit(code)
         #endif
     }
     #endif
@@ -401,9 +489,15 @@ public enum QuitMarks {
         lock.lock()
         let current = lastMark
         lock.unlock()
-        guard let current else { return "no step" }
-        let ms = Int(max(0.0, Date().timeIntervalSince(current.at) * 1000.0))
-        return "last step \(current.name), \(ms) ms ago"
+        let detail = current.map { step in
+            let ms = Int(max(0.0, Date().timeIntervalSince(step.at) * 1000.0))
+            return "last step \(step.name), \(ms) ms ago"
+        } ?? "no step"
+        #if os(Windows)
+        return detail + ", threads " + Win32ThreadSummary.current()
+        #else
+        return detail
+        #endif
     }
 }
 
@@ -414,54 +508,85 @@ public enum RelaunchController {
     public static let maxWaitSeconds: Double = 10.0
 
     #if !os(WASI)
-    private static let waitedForPrevious: Void = {
-        guard
-            let raw = ProcessInfo.processInfo.environment[afterEnvVar],
-            let pid = UInt32(raw),
-            pid > 0,
-            pid != UInt32(max(0, ProcessInfo.processInfo.processIdentifier))
-        else { return }
-        wait(pid: pid)
-    }()
+    static func launchPID(_ raw: String?, own: UInt32) -> UInt32? {
+        guard let raw, let pid = UInt32(raw), pid > 0, pid != own else { return nil }
+        return pid
+    }
+
+    internal static let relaunchedAfter = launchPID(
+        ProcessInfo.processInfo.environment[afterEnvVar],
+        own: UInt32(bitPattern: ProcessInfo.processInfo.processIdentifier)
+    )
+    internal static let handedFrom = launchPID(
+        ProcessInfo.processInfo.environment[handedEnvVar],
+        own: UInt32(bitPattern: ProcessInfo.processInfo.processIdentifier)
+    )
+    private static let waitLock = NSLock()
+    nonisolated(unsafe) private static var waited = false
+
+    private static func waitOnce(claiming: Bool) {
+        guard let pid = relaunchedAfter else { return }
+        waitLock.lock()
+        defer { waitLock.unlock() }
+        guard !waited else { return }
+        wait(pid: pid, claiming: claiming)
+        waited = true
+    }
     #endif
 
-    /// Blocks up to 10s if launched with `RUNE_RELAUNCH_AFTER=<pid>`.
+    /// Blocks up to 10s if launched with RUNE_RELAUNCH_AFTER=<pid>.
     public static func waitForPrevious() {
         #if !os(WASI)
-        _ = waitedForPrevious
+        waitOnce(claiming: false)
         #endif
     }
 
-    public static func spawn(arguments: [String] = Array(CommandLine.arguments.dropFirst())) {
-        #if !os(WASI)
-        do {
-            try start(arguments: arguments, waitVar: afterEnvVar)
-        } catch {
-            RuneStandardIO.error("rune: couldn't start the app again: \(error)\n")
-        }
+    #if os(Windows)
+    /// The first claim also accepts the previous process's pipe release.
+    /// Waiting for that claim consumes the normal event loop startup wait.
+    static func waitForPreviousRelease() { waitOnce(claiming: true) }
+    #endif
+
+    public static func spawn() {
+        #if os(macOS) || os(Linux) || os(Windows)
+        spawnCurrent(InstanceFrame.currentArguments())
+        #endif
+    }
+
+    public static func spawn(arguments: [String]) {
+        #if os(macOS) || os(Linux) || os(Windows)
+        spawnCurrent(arguments.map { OSString($0) })
         #endif
     }
 
     #if os(macOS) || os(Linux) || os(Windows)
-    internal static var handedFrom: UInt32? {
-        guard let raw = ProcessInfo.processInfo.environment[handedEnvVar], let pid = UInt32(raw), pid > 0,
-              pid != UInt32(bitPattern: ProcessInfo.processInfo.processIdentifier) else { return nil }
-        return pid
+    private static func spawnCurrent(_ args: [OSString]) {
+        do {
+            try InstanceRelaunch.start(InstanceHandoff(args: InstanceRelaunch.filtered(args)), wait: afterEnvVar)
+        } catch {
+            RuneStandardIO.error("rune: couldn't start the app again: \(error)\n")
+        }
     }
     #endif
 
-    internal static func spawnHanded(arguments: [String], cwd: String? = nil, token: String? = nil) {
-        #if os(Windows) || os(Linux)
+    internal static func spawnHanded(_ launch: InstanceHandoff) {
+        #if os(Windows) || os(Linux) || os(macOS)
         do {
-            try start(arguments: arguments, waitVar: handedEnvVar, cwd: cwd, token: token)
+            try InstanceRelaunch.start(launch, wait: handedEnvVar)
         } catch {
             RuneStandardIO.error("rune: could not restart for a pending launch: \(error)\n")
         }
         #endif
     }
 
+    internal static func spawnHanded(arguments: [String], cwd: String? = nil, token: String? = nil) {
+        spawnHanded(InstanceHandoff(args: arguments.map { OSString($0) }, cwd: cwd.map { OSString($0) }, token: token))
+    }
+
     public static func isProcessAlive(_ pid: UInt32) -> Bool {
-        #if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+        #if os(Linux)
+        return pid > 0 && FileManager.default.fileExists(atPath: "/proc/\(pid)")
+        #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl)
         guard let process = pid_t(exactly: pid), process > 0 else { return false }
         return kill(process, 0) == 0 || errno == EPERM
         #elseif os(Windows)
@@ -472,14 +597,15 @@ public enum RelaunchController {
     }
 
     #if !os(WASI)
-    private static func wait(pid: UInt32) {
+    private static func wait(pid: UInt32, claiming: Bool) {
         #if os(Windows)
-        guard let process = OpenProcess(DWORD(SYNCHRONIZE), false, pid) else { return }
-        defer { CloseHandle(process) }
-        _ = WaitForSingleObject(process, DWORD(maxWaitSeconds * 1000))
+        rune_win_instance_wait(pid, claiming ? 1 : 0)
         #else
-        let deadline = Date().addingTimeInterval(maxWaitSeconds)
-        while isProcessAlive(pid) && Date() < deadline {
+        let deadline = ProcessInfo.processInfo.systemUptime + maxWaitSeconds
+        #if os(macOS)
+        if waitForRelaunchParent(pid, timeoutMilliseconds: UInt32(maxWaitSeconds * 1_000)) { return }
+        #endif
+        while isProcessAlive(pid) && ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.025)
         }
         #endif
@@ -487,6 +613,12 @@ public enum RelaunchController {
     #endif
 
     #if os(macOS)
+    /// A false result indicates an unavailable kernel notification. In that
+    /// case the caller uses the time left on its original deadline to poll.
+    static func waitForRelaunchParent(_ pid: UInt32, timeoutMilliseconds: UInt32) -> Bool {
+        rune_app_wait_relaunch_parent(pid, timeoutMilliseconds) != 0
+    }
+
     public static func bundleURL(forExecutable executableURL: URL) -> URL? {
         MacOSLaunchPolicy.bundleURL(forExecutable: executableURL)
     }
@@ -497,58 +629,6 @@ public enum RelaunchController {
     }
     #endif
 
-    #if !os(WASI) && !os(iOS) && !os(tvOS) && !os(visionOS)
-    /// Starts this app again; a handed launch passes its caller's working directory and its
-    /// activation token (`XDG_ACTIVATION_TOKEN`) on (upstream 239089f70 `spawn_with`).
-    private static func start(arguments: [String], waitVar: String, cwd: String? = nil, token: String? = nil) throws {
-        guard let exePath = Bundle.main.executablePath ?? CommandLine.arguments.first, !exePath.isEmpty else {
-            return
-        }
-        let exeURL = URL(fileURLWithPath: exePath)
-        let pidStr = String(ProcessInfo.processInfo.processIdentifier)
-
-        #if os(macOS)
-        if let bundle = bundleURL(forExecutable: exeURL) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            var procArgs = ["-n", bundle.path, "--env", "\(waitVar)=\(pidStr)"]
-            if !arguments.isEmpty {
-                procArgs.append("--args")
-                procArgs.append(contentsOf: arguments)
-            }
-            proc.arguments = procArgs
-            try proc.run()
-            proc.waitUntilExit()
-            if proc.terminationStatus != 0 {
-                throw NSError(domain: "RuneRelaunch", code: Int(proc.terminationStatus))
-            }
-            return
-        }
-        #endif
-
-        let proc = Process()
-        proc.executableURL = exeURL
-        proc.arguments = arguments
-        var env = ProcessInfo.processInfo.environment
-        env.removeValue(forKey: afterEnvVar)
-        env.removeValue(forKey: handedEnvVar)
-        env[waitVar] = pidStr
-        if let token {
-            env["XDG_ACTIVATION_TOKEN"] = token
-            env.removeValue(forKey: "DESKTOP_STARTUP_ID")
-        }
-        proc.environment = env
-        if let cwd, !cwd.isEmpty {
-            proc.currentDirectoryURL = URL(fileURLWithPath: cwd, isDirectory: true)
-        }
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
-    }
-    #elseif os(iOS) || os(tvOS) || os(visionOS)
-    private static func start(arguments: [String], waitVar: String, cwd: String? = nil, token: String? = nil) throws {}
-    #endif
 }
 
 // MARK: - OS Quit Request State Machine (`quit/request.rs`, `#2310`)
@@ -651,7 +731,7 @@ public enum QuitRequestController {
     }
 
     public static var hasHooks: Bool {
-        lock.withLock { hasHooksFlag }
+        lock.withLock { hasHooksFlag } || QuitCleanupRegistry.shared.hasHooks
     }
 
     public static var isAsking: Bool {
@@ -713,13 +793,20 @@ public enum QuitRequestController {
     public static func send(_ event: QuitRequestEvent, reason: QuitReason?) -> [QuitRequestEffect] {
         lock.withLock {
             let prev = stateStorage
-            let effects = stepQuitRequest(state: &stateStorage, event: event)
+            let cleanup = QuitCleanupRegistry.shared
+            let cleanupHooks = cleanup.hasHooks
+            var requestHooks = hasHooksFlag
+            if !cleanupHooks, case .osQuitRequested(let supplied, _) = event { requestHooks = supplied }
+            let effects = stepQuitRequestWithCleanup(
+                state: &stateStorage, event: event, reason: reason ?? .user,
+                hasRequestHooks: requestHooks, hasCleanupHooks: cleanupHooks, cleanupActive: cleanup.isActive
+            )
             switch (prev, event, stateStorage) {
-            case (.idle, .osQuitRequested(hasHooks: true, quitting: false), .asking):
+            case (.idle, .osQuitRequested, .asking):
                 pendingReasonStorage = reason ?? .user
             case (.asking, .osQuitRequested, .asking),
-                 (.replyQueued(allow: true), .osQuitRequested, .replyQueued(allow: true)),
-                 (.waitingForIdle(allow: true), .osQuitRequested, .waitingForIdle(allow: true)):
+                 (.replyQueued, .osQuitRequested, .replyQueued(allow: true)),
+                 (.waitingForIdle, .osQuitRequested, .waitingForIdle(allow: true)):
                 let next = reason ?? .user
                 pendingReasonStorage = pendingReasonStorage.map { $0.merged(with: next) } ?? next
             case (_, .wakeFailed, .idle):

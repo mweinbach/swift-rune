@@ -2,7 +2,7 @@
 """Audit upstream anomalyco/rune changes and map them to swift-rune targets."""
 
 import argparse
-import glob
+import codecs
 import json
 import os
 import re
@@ -41,109 +41,125 @@ def load_json(path: str) -> dict:
         return json.load(f)
 
 
+# Keep in sync with RuneParityCLI/RustScanner.swift.
+SOURCE_SUFFIXES = (
+    ".rs", ".wgsl", ".js", ".mjs", ".ts", ".tsx", ".wasm", ".metallib", ".dxbc",
+    ".kt", ".java", ".swift", ".h", ".hpp", ".c", ".cpp", ".m", ".mm", ".py", ".sh", ".ps1",
+)
+
+
 def build_lookup(umap: dict):
-    """Build prefix/file lookup tables from upstream-map.json."""
-    file_to_entry = {}
-    crate_entries = []
-    for entry in umap.get("crates", []) + umap.get("themes", []):
-        up_prefix = entry["upstreamPath"].rstrip("/") + "/"
-        crate_entries.append((up_prefix, entry))
-        for m in entry.get("moduleMappings", []):
-            full_up = up_prefix + m["upstream"]
-            file_to_entry[full_up] = (entry, m["swift"])
+    """Match individual files before the nearest enclosing executable or crate."""
+    modules, owners = {}, {}
+    crates = umap.get("crates", []) + umap.get("themes", [])
+    for entry in crates:
+        prefix = entry["upstreamPath"].rstrip("/")
+        owners[prefix] = entry
+        for module in entry.get("moduleMappings", []):
+            path = module["upstream"]
+            modules[path if path.startswith(prefix + "/") else prefix + "/" + path] = module
+    for key in ("examples", "crateExamples", "extraBins"):
+        for entry in umap.get(key, []):
+            owners[entry["upstreamPath"].rstrip("/")] = entry
+    for module in umap.get("extraMappings", []):
+        modules[module["upstream"]] = module
+    explicit = {
+        entry["upstreamPath"].rstrip("/") for entry in crates
+        if umap.get("version", 1) >= 2 or entry.get("moduleMappings")
+    }
+    return modules, owners, explicit
 
-    example_entries = {}
-    for ex in umap.get("examples", []):
-        example_entries[ex["upstreamPath"].rstrip("/")] = ex
 
-    return file_to_entry, crate_entries, example_entries
+def map_changed_file(path: str, modules, owners, explicit):
+    module = modules.get(path)
+    prefix = path
+    while prefix and prefix not in owners:
+        prefix = prefix.rpartition("/")[0]
+    entry = owners.get(prefix, {})
+    mapped = entry.get("status") != "missing"
+    if module is not None:
+        mapped = mapped and module.get("status") != "missing"
+        files = module["swift"]
+    else:
+        mapped = mapped and bool(entry) and not (
+            prefix in explicit and path.lower().endswith(SOURCE_SUFFIXES)
+        )
+        files = [entry["swiftPath"]] if entry.get("swiftPath") else []
+    target = (module or {}).get("swiftTarget") or entry.get("swiftTarget")
+    return {
+        "swiftTarget": target or ("(unassigned)" if mapped or entry else "(unmapped)"),
+        "testTarget": (module or {}).get("testTarget") or entry.get("testTarget") or "",
+        "swiftFiles": files,
+        "mapped": mapped,
+    }
+
+
+def matches_filter(crate_filter, path, target):
+    if not crate_filter:
+        return True
+    root = "/".join(path.split("/")[:2])
+    return crate_filter in (target, root, root.rsplit("/", 1)[-1])
 
 
 def scan_unmapped(upstream: str, swift_root: str, umap: dict, crate_filter: str | None):
-    file_to_entry, crate_entries, example_entries = build_lookup(umap)
-    known_crate_paths = {e["upstreamPath"].rstrip("/") for _, e in crate_entries}
-
-    unmapped_crates = []
-    unmapped_files = []
-    missing_swift_paths = set()
-    missing_mappings = []
+    lookup = build_lookup(umap)
+    modules, owners, _ = lookup
+    unmapped_crates, unmapped_examples, unmapped_files = [], [], []
+    missing_mappings, swift_paths = set(), set()
     status_counts = defaultdict(int)
+    ignored = {"target", "node_modules"}
+    for section in ("crates", "themes", "examples", "tools"):
+        base = os.path.join(upstream, section)
+        for folder, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in ignored and not d.startswith("."))
+            if folder == base and section != "tools":
+                for name in dirs:
+                    path = section + "/" + name
+                    if path not in owners and matches_filter(crate_filter, path, None):
+                        (unmapped_examples if section == "examples" else unmapped_crates).append(path)
+            for name in files:
+                if name.startswith(".") or not name.lower().endswith(SOURCE_SUFFIXES):
+                    continue
+                path = os.path.relpath(os.path.join(folder, name), upstream).replace(os.sep, "/")
+                info = map_changed_file(path, *lookup)
+                if not info["mapped"] and matches_filter(crate_filter, path, info["swiftTarget"]):
+                    unmapped_files.append(path)
 
-    crates_dir = os.path.join(upstream, "crates")
-    if os.path.isdir(crates_dir):
-        for name in sorted(os.listdir(crates_dir)):
-            rel_crate = f"crates/{name}"
-            if crate_filter and crate_filter not in (name, rel_crate):
-                continue
-            full_crate = os.path.join(crates_dir, name)
-            if not os.path.isdir(full_crate):
-                continue
-            if rel_crate not in known_crate_paths:
-                unmapped_crates.append(rel_crate)
-                continue
-            src_dir = os.path.join(full_crate, "src")
-            if os.path.isdir(src_dir):
-                for p in sorted(glob.glob(src_dir + "/**/*", recursive=True)):
-                    if os.path.isfile(p) and p.endswith((".rs", ".wgsl", ".js", ".metallib")):
-                        rel_file = os.path.relpath(p, upstream)
-                        if rel_file not in file_to_entry:
-                            unmapped_files.append(rel_file)
-
-    themes_dir = os.path.join(upstream, "themes")
-    if os.path.isdir(themes_dir) and not crate_filter:
-        for name in sorted(os.listdir(themes_dir)):
-            rel_theme = f"themes/{name}"
-            full_theme = os.path.join(themes_dir, name)
-            if not os.path.isdir(full_theme):
-                continue
-            if rel_theme not in known_crate_paths:
-                unmapped_crates.append(rel_theme)
-                continue
-            src_dir = os.path.join(full_theme, "src")
-            if os.path.isdir(src_dir):
-                for p in sorted(glob.glob(src_dir + "/**/*", recursive=True)):
-                    if os.path.isfile(p) and p.endswith((".rs", ".wgsl", ".js", ".metallib")):
-                        rel_file = os.path.relpath(p, upstream)
-                        if rel_file not in file_to_entry:
-                            unmapped_files.append(rel_file)
-
-    unmapped_examples = []
-    examples_dir = os.path.join(upstream, "examples")
-    if os.path.isdir(examples_dir) and not crate_filter:
-        for name in sorted(os.listdir(examples_dir)):
-            rel_ex = f"examples/{name}"
-            if os.path.isdir(os.path.join(examples_dir, name)) and rel_ex not in example_entries:
-                unmapped_examples.append(rel_ex)
-
-    for entry in umap.get("crates", []) + umap.get("themes", []):
-        if crate_filter and crate_filter not in (
-            entry["upstreamPath"],
-            os.path.basename(entry["upstreamPath"]),
-            entry.get("swiftTarget") or "",
-        ):
+    for path, entry in owners.items():
+        if not matches_filter(crate_filter, path, entry.get("swiftTarget")):
             continue
-        for sw in entry.get("swiftOnly", []):
-            if not os.path.exists(os.path.join(swift_root, sw)):
-                missing_swift_paths.add(sw)
-        up_prefix = entry["upstreamPath"].rstrip("/") + "/"
-        for m in entry.get("moduleMappings", []):
-            m_status = m.get("status")
-            if m_status:
-                status_counts[m_status] += 1
-            if m_status == "missing":
-                missing_mappings.append(up_prefix + m["upstream"])
-            for sw in m.get("swift", []):
-                if not os.path.exists(os.path.join(swift_root, sw)):
-                    missing_swift_paths.add(sw)
-
+        if entry.get("swiftPath"):
+            swift_paths.add(entry["swiftPath"])
+        swift_paths.update(entry.get("swiftOnly", []))
+        if entry.get("status") == "missing":
+            missing_mappings.add(path)
+    for path, module in modules.items():
+        if crate_filter and not matches_filter(crate_filter, path, map_changed_file(path, *lookup)["swiftTarget"]):
+            continue
+        if module.get("status"):
+            status_counts[module["status"]] += 1
+        if module.get("status") == "missing":
+            missing_mappings.add(path)
+        swift_paths.update(module["swift"])
     return {
-        "unmappedCrates": unmapped_crates,
-        "unmappedFiles": unmapped_files,
-        "unmappedExamples": unmapped_examples,
-        "missingSwiftPaths": sorted(missing_swift_paths),
+        "unmappedCrates": sorted(unmapped_crates),
+        "unmappedFiles": sorted(unmapped_files),
+        "unmappedExamples": sorted(unmapped_examples),
+        "missingSwiftPaths": sorted(sw for sw in swift_paths if not os.path.exists(os.path.join(swift_root, sw))),
         "missingMappings": sorted(missing_mappings),
         "statusBreakdown": dict(sorted(status_counts.items())),
     }
+
+
+def changed_paths(upstream: str, revision_range: str):
+    fields = iter(run_git(upstream, ["diff", "--name-status", "-z", revision_range]).split("\0"))
+    for status in fields:
+        if not status:
+            break
+        path = next(fields)
+        if status.startswith(("R", "C")):
+            path = next(fields)
+        yield status, path
 
 
 def extract_symbols(upstream: str, since: str, to_ref: str, files: list[str]) -> dict[str, list[dict]]:
@@ -151,12 +167,23 @@ def extract_symbols(upstream: str, since: str, to_ref: str, files: list[str]) ->
         return {}
     diff_text = run_git(upstream, ["diff", "--unified=0", f"{since}..{to_ref}", "--", *files])
     symbols_by_file: dict[str, list[dict]] = defaultdict(list)
-    current_file = None
+    old_file = current_file = None
     seen = set()
 
     for line in diff_text.splitlines():
-        if line.startswith("+++ b/"):
-            current_file = line[6:]
+        if line.startswith("diff --git "):
+            current_file = None
+            old_file = None
+            continue
+        if line.startswith(("--- ", "+++ ")):
+            path = line[4:].split("\t", 1)[0]
+            if path.startswith('"') and path.endswith('"'):
+                # Git C-quotes tabs, newlines and octal-escaped UTF-8 bytes.
+                path = os.fsdecode(codecs.escape_decode(path[1:-1].encode())[0])
+            if line.startswith("--- "):
+                old_file = path.removeprefix("a/")
+            else:
+                current_file = old_file if path == "/dev/null" else path.removeprefix("b/")
             continue
         if current_file is None:
             continue
@@ -190,39 +217,6 @@ def extract_symbols(upstream: str, since: str, to_ref: str, files: list[str]) ->
     return dict(symbols_by_file)
 
 
-def map_changed_file(rel_path: str, file_to_entry, crate_entries, example_entries):
-    if rel_path in file_to_entry:
-        entry, swift_files = file_to_entry[rel_path]
-        return {
-            "swiftTarget": entry.get("swiftTarget") or "(unassigned)",
-            "testTarget": entry.get("testTarget") or "",
-            "swiftFiles": swift_files,
-            "mapped": True,
-        }
-    for prefix, entry in crate_entries:
-        if rel_path.startswith(prefix):
-            return {
-                "swiftTarget": entry.get("swiftTarget") or "(unassigned)",
-                "testTarget": entry.get("testTarget") or "",
-                "swiftFiles": [entry["swiftPath"]] if entry.get("swiftPath") else [],
-                "mapped": False,
-            }
-    for ex_prefix, ex in example_entries.items():
-        if rel_path.startswith(ex_prefix + "/") or rel_path == ex_prefix:
-            return {
-                "swiftTarget": ex["swiftTarget"],
-                "testTarget": "",
-                "swiftFiles": [ex["swiftPath"]],
-                "mapped": True,
-            }
-    return {
-        "swiftTarget": "(unmapped)",
-        "testTarget": "",
-        "swiftFiles": [],
-        "mapped": False,
-    }
-
-
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     default_map = os.path.abspath(os.path.join(script_dir, "..", "references", "upstream-map.json"))
@@ -248,7 +242,7 @@ def main():
     head_sha = run_git(args.upstream, ["rev-parse", args.to]).strip()
     unmapped_report = scan_unmapped(args.upstream, args.swift_root, umap, args.crate)
 
-    file_to_entry, crate_entries, example_entries = build_lookup(umap)
+    lookup = build_lookup(umap)
 
     commits = []
     changed_files = []
@@ -259,16 +253,10 @@ def main():
         log_out = run_git(args.upstream, ["log", "--oneline", f"{since}..{args.to}"]).strip()
         if log_out:
             commits = log_out.splitlines()
-        diff_status = run_git(args.upstream, ["diff", "--name-status", f"{since}..{args.to}"]).strip()
-        for line in diff_status.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 2:
+        for status, rel_path in changed_paths(args.upstream, f"{since}..{args.to}"):
+            info = map_changed_file(rel_path, *lookup)
+            if not matches_filter(args.crate, rel_path, info["swiftTarget"]):
                 continue
-            status = parts[0]
-            rel_path = parts[-1]
-            if args.crate and args.crate not in rel_path:
-                continue
-            info = map_changed_file(rel_path, file_to_entry, crate_entries, example_entries)
             changed_files.append({"status": status, "upstream": rel_path, **info})
             target = info["swiftTarget"]
             bucket = checklist_by_target.setdefault(

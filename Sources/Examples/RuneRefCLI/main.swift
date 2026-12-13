@@ -19,12 +19,13 @@ enum RuneRefCLI {
 
         USAGE:
           rune-ref <subcommand> [options]
-          rune-ref [--seed <n>] [--count <n>] [--scene <name|file.json>] [--save <scene.json>] [--out <file.png>] [--blame <x,y>] [--diff]
+          rune-ref [--seed <n>] [--count <n>] [--scene <name|file.json>] [--save <scene.json>] [--out <file.png>] [--blame <x,y>] [--inspect-pixel <x,y>] [--diff]
 
         SUBCOMMANDS:
           list                         List built-in deterministic reference scenes
           generate [options]           Render a scene (prints blake3=<hex> for oracle scenes, or fnv1a)
           check [options]              Compare GPU readback with the CPU reference renderer
+          steady-frame                 Warm up and render the reference instruction benchmark
 
         OPTIONS:
           --scene <name|path.json>     Built-in scene name, 'all' (for check), or OracleScene JSON path
@@ -35,6 +36,7 @@ enum RuneRefCLI {
           --gpu                        Render the generated frame through the platform GPU driver (Metal or GL)
           --cpu                        Render the generated frame through the CPU reference renderer (default)
           --blame <x,y>                Inspect pixel (x, y) and print topmost covering primitive
+          --inspect-pixel <x,y>        Print scoped contributors and unsupported draws as JSON
           --tolerance <int>            Per-channel tolerance for 'check' / '--diff' (default: 2 single / adapter composite)
           --max-failing <int>          Allowed failing pixels (default: 0)
           --diff                       Run GPU vs CPU differential comparison
@@ -123,12 +125,14 @@ enum RuneRefCLI {
             atlasWidth: atlasWidth
         )
         let first = UInt32(scene.primitives.count + 1)
+        scene.primitives.reserveCapacity(scene.primitives.count + shaped.glyphs.count)
+        let sourcePrefix = "text/\(seed)/byte-"
         for (n, q) in shaped.glyphs.enumerated() {
             let u0 = q.uv.x * Float(atlas.width)
             let v0 = q.uv.y * Float(atlas.height)
             scene.primitives.append(OraclePrimitive(
                 node: first + UInt32(n),
-                source: "text/\(seed)/glyph-\(n)",
+                source: sourcePrefix + String(q.utf8Offset),
                 rect: [q.rect.x + 2.0, q.rect.y + 2.0, q.rect.z, q.rect.w],
                 radii: [0, 0, 0, 0],
                 fill: [0.7, 0.6, 0.5, 0.8],
@@ -284,11 +288,22 @@ enum RuneRefCLI {
         var savePath: String? = nil
         var outPath: String? = nil
         var useGPU: Bool = false
-        var blame: (Int, Int)? = nil
+        var blame: (UInt32, UInt32)? = nil
+        var inspectPixel: (UInt32, UInt32)? = nil
         var tolerance: Int = Int(OracleGPU.defaultTolerance)
         var toleranceExplicit: Bool = false
         var maxFailing: Int = 0
         var diffFlag: Bool = false
+
+        var inspectOnly: Bool {
+            inspectPixel != nil && savePath == nil && outPath == nil && blame == nil && !diffFlag && !useGPU
+        }
+
+        func validatePixels(width: UInt32, height: UInt32) throws {
+            for case let (x, y)? in [blame, inspectPixel] where x >= width || y >= height {
+                throw CLIError.invalidArgument("pixel (\(x), \(y)) outside \(width)x\(height) viewport")
+            }
+        }
     }
 
     static func parseOptions(_ args: ArraySlice<String>) throws -> Options {
@@ -324,13 +339,14 @@ enum RuneRefCLI {
                 opts.useGPU = true
             case "--cpu":
                 opts.useGPU = false
-            case "--blame":
+            case "--blame", "--inspect-pixel":
                 let raw = try nextVal()
-                let parts = raw.split(separator: ",", maxSplits: 1)
-                guard parts.count == 2, let x = Int(parts[0]), let y = Int(parts[1]) else {
-                    throw CLIError.invalidArgument("--blame expects x,y")
+                let parts = raw.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+                guard parts.count == 2, let x = UInt32(parts[0]), let y = UInt32(parts[1]) else {
+                    throw CLIError.invalidArgument("\(arg) expects x,y")
                 }
-                opts.blame = (x, y)
+                if arg == "--blame" { opts.blame = (x, y) }
+                else { opts.inspectPixel = (x, y) }
             case "--tolerance":
                 let raw = try nextVal()
                 guard let v = Int(raw), v >= 0 else { throw CLIError.invalidArgument("invalid --tolerance '\(raw)'") }
@@ -350,6 +366,12 @@ enum RuneRefCLI {
             i = args.index(after: i)
         }
         return opts
+    }
+
+    static func printAttribution(_ point: PixelAttribution) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        print(String(decoding: try encoder.encode(point), as: UTF8.self))
     }
 
     static func printBlame(scene: RefScene, frame: Frame, x: Int, y: Int) throws {
@@ -387,7 +409,7 @@ enum RuneRefCLI {
         func renderOracle(_ scene: OracleScene) throws -> [UInt8] {
             let gen = glyphGen
             glyphGen &+= 1
-            return try renderer.renderOffscreen(makeRenderFrame(from: scene, glyphGeneration: gen)).rgba
+            return try renderer.renderOffscreen(RenderFrame(oracle: scene, glyphGeneration: gen)).rgba
         }
     }
 
@@ -420,75 +442,18 @@ enum RuneRefCLI {
         }
     }
 
-    static func makeRenderFrame(from scene: OracleScene, glyphGeneration: UInt64 = 1) -> RenderFrame {
-        var instances: [RenderInstance] = []
-        instances.reserveCapacity(scene.primitives.count)
-        for p in scene.primitives {
-            let kind = p.params.count > 1 ? p.params[1] : 0
-            let rect = SIMD4<Float>(p.rect[0], p.rect[1], p.rect[2], p.rect[3])
-            // `OracleScene` carries one grayscale R8 glyph atlas and no outline store; clear legacy
-            // non-zero `radii` and `params[2]` on glyphs to match upstream `gpu.rs`.
-            let radii: SIMD4<Float> = kind == 2.0 ? .zero : SIMD4<Float>(p.radii[0], p.radii[1], p.radii[2], p.radii[3])
-            let fill = SIMD4<Float>(p.fill[0], p.fill[1], p.fill[2], p.fill[3])
-            let params: SIMD4<Float> = kind == 2.0
-                ? SIMD4<Float>(p.params[0], p.params[1], 0.0, p.params[3])
-                : SIMD4<Float>(p.params[0], p.params[1], p.params[2], p.params[3])
-            let uv = SIMD4<Float>(p.uv[0], p.uv[1], p.uv[2], p.uv[3])
-            let clip = SIMD4<Float>(p.clip[0], p.clip[1], p.clip[2], p.clip[3])
-            let fadeWidth = SIMD4<Float>(p.fade[0], p.fade[1], p.fade[2], p.fade[3])
-            let fadeOrigin: SIMD4<Float> = if let o = p.fadeOrigin, o.count >= 4 {
-                SIMD4<Float>(o[0], o[1], o[2], o[3])
-            } else {
-                clip
-            }
-            var packedFade = packFade(width: fadeWidth, origin: fadeOrigin, clip: clip)
-            let border: SIMD4<Float>
-            if kind == 8.0 {
-                let r = p.clipRadii ?? p.border
-                let clipRadii = SIMD4<Float>(r[0], r[1], r[2], r[3])
-                packedFade.w = packClipRadii(clip: clip, radii: clipRadii)
-                if let t = p.turn, t.count >= 3 {
-                    border = SIMD4<Float>(0, t[0], t[1], t[2])
-                } else {
-                    border = .zero
-                }
-            } else {
-                border = SIMD4<Float>(p.border[0], p.border[1], p.border[2], p.border[3])
-                if let r = p.clipRadii, r.count == 4 {
-                    packedFade.w = packClipRadii(clip: clip, radii: SIMD4<Float>(r[0], r[1], r[2], r[3]))
-                }
-            }
-            instances.append(RenderInstance(
-                rect: rect,
-                radii: radii,
-                fill: fill,
-                border: border,
-                params: params,
-                uv: uv,
-                clip: clip,
-                fade: packedFade
-            ))
-        }
-        let clear = scene.clear.count == 4
-            ? SIMD4<Float>(scene.clear[0], scene.clear[1], scene.clear[2], scene.clear[3])
-            : SIMD4<Float>(0, 0, 0, 1)
-        let atlas = R8Atlas(width: Int(scene.atlas.width), height: Int(scene.atlas.height), texels: scene.atlas.data)
-        return RenderFrame(
-            width: Int(scene.width),
-            height: Int(scene.height),
-            srgbBlend: false,
-            clearColor: clear,
-            glyphs: atlas,
-            glyphGeneration: glyphGeneration,
-            instances: instances
-        )
-    }
-
     static func runGenerate(_ opts: Options) throws {
         if isOracleSceneName(opts.scene) {
             let oracleScene = try buildOracleScene(name: opts.scene, seed: opts.seed, count: opts.count)
-            try oracleScene.validate()
-            var frame = OracleFrame(width: oracleScene.width, height: oracleScene.height, provenance: true)
+            // Standalone pixel inspection is independent of render-target limits.
+            if !opts.inspectOnly { try oracleScene.validate() }
+            try opts.validatePixels(width: oracleScene.width, height: oracleScene.height)
+            if opts.inspectOnly, let (x, y) = opts.inspectPixel {
+                try printAttribution(oracleScene.blamePixel(x: x, y: y))
+                return
+            }
+            var frame = OracleFrame(width: oracleScene.width, height: oracleScene.height,
+                                    provenance: opts.blame != nil || opts.diffFlag)
             frame.render(oracleScene)
 
             let gpu: RefGpuRenderer?
@@ -524,14 +489,14 @@ enum RuneRefCLI {
                 try data.write(to: URL(fileURLWithPath: savePath), options: .atomic)
             }
             if let (bx, by) = opts.blame {
-                guard bx >= 0, by >= 0, UInt32(bx) < oracleScene.width, UInt32(by) < oracleScene.height else {
-                    throw CLIError.invalidArgument("pixel (\(bx), \(by)) outside \(oracleScene.width)x\(oracleScene.height) viewport")
-                }
-                if let p = frame.blame(oracleScene, x: UInt32(bx), y: UInt32(by)) {
+                if let p = frame.blame(oracleScene, x: bx, y: by) {
                     print("node=\(p.node) source=\(p.source) kind=\(p.params.count > 1 ? p.params[1] : 0)")
                 } else {
                     print("clear")
                 }
+            }
+            if let (x, y) = opts.inspectPixel {
+                try printAttribution(oracleScene.blamePixel(x: x, y: y))
             }
             if opts.diffFlag, let gpu, let gpuRgba {
                 let tolerance = opts.toleranceExplicit
@@ -557,6 +522,11 @@ enum RuneRefCLI {
 
         let scene = try buildScene(name: opts.scene, seed: opts.seed, count: opts.count)
         try scene.validate()
+        try opts.validatePixels(width: UInt32(scene.width), height: UInt32(scene.height))
+        if opts.inspectOnly, let (x, y) = opts.inspectPixel {
+            try printAttribution(scene.blamePixel(x: x, y: y))
+            return
+        }
         let offscreen = opts.useGPU || opts.diffFlag ? try OffscreenGPURenderer(reportAdapter: true) : nil
         let gpuFrame = try offscreen?.renderOffscreen(scene)
         let reference = !opts.useGPU || opts.diffFlag ? try RuneRef.render(scene) : nil
@@ -576,7 +546,10 @@ enum RuneRefCLI {
         }
         print("scene=\(opts.scene) size=\(frame.width)x\(frame.height) blake3=\(frame.blake3Hash()) fnv1a=\(frame.fnv1aHash())")
         if let (bx, by) = opts.blame {
-            try printBlame(scene: scene, frame: frame, x: bx, y: by)
+            try printBlame(scene: scene, frame: frame, x: Int(bx), y: Int(by))
+        }
+        if let (x, y) = opts.inspectPixel {
+            try printAttribution(scene.blamePixel(x: x, y: y))
         }
         if let outPath = opts.outPath {
             let url = URL(fileURLWithPath: outPath)
@@ -606,7 +579,14 @@ enum RuneRefCLI {
         for name in names {
             let scene = try buildScene(name: name, seed: opts.seed, count: opts.count)
             try scene.validate()
+            try opts.validatePixels(width: UInt32(scene.width), height: UInt32(scene.height))
             let expected = try RuneRef.render(scene)
+            if let (x, y) = opts.blame {
+                try printBlame(scene: scene, frame: expected, x: Int(x), y: Int(y))
+            }
+            if let (x, y) = opts.inspectPixel {
+                try printAttribution(scene.blamePixel(x: x, y: y))
+            }
             let actual = try renderer.renderOffscreen(scene)
             let tol = opts.toleranceExplicit
                 ? opts.tolerance
@@ -632,6 +612,20 @@ enum RuneRefCLI {
         }
     }
 
+    // Keep only the second frame inside the Callgrind collection region.
+    @inline(never)
+    static func steadyFrame(_ scene: OracleScene, into frame: inout OracleFrame) {
+        frame.render(scene)
+    }
+
+    static func runSteadyFrame() {
+        let scene = OracleGenerator.seeded(seed: 24, count: 5)
+        var frame = OracleFrame(width: scene.width, height: scene.height, provenance: false)
+        frame.render(scene)
+        steadyFrame(scene, into: &frame)
+        print("blake3=\(frame.hash())")
+    }
+
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
         do {
@@ -650,6 +644,9 @@ enum RuneRefCLI {
             case "generate":
                 let opts = try parseOptions(args.dropFirst())
                 try runGenerate(opts)
+            case "steady-frame":
+                guard args.count == 1 else { throw CLIError.invalidArgument("steady-frame takes no options") }
+                runSteadyFrame()
             case "check":
                 let opts = try parseOptions(args.dropFirst())
                 try runCheck(opts)

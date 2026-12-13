@@ -19,6 +19,8 @@ typedef void (*RuneWinMenuSelect)(void *owner, uint32_t command, uint64_t revisi
 RuneWinMenu *rune_win_menu_open(void *hwnd, void *owner, RuneWinMenuSelect select);
 void rune_win_menu_close(RuneWinMenu *menu);
 int rune_win_menu_tracking(RuneWinMenu *menu);
+// True only while this exact bar is still attached to its live HWND.
+int rune_win_menu_attached(const RuneWinMenu *menu);
 RuneWinMenuDraft *rune_win_menu_begin(void);
 int rune_win_menu_section(RuneWinMenuDraft *draft, const uint16_t *title);
 int rune_win_menu_item(RuneWinMenuDraft *draft, uint32_t command, const uint16_t *label, int enabled, int checked);

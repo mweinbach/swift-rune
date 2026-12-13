@@ -235,7 +235,7 @@ Install native development dependencies before building:
 ```sh
 sudo apt install pkg-config libsdl2-dev libegl-dev libgles-dev libgl1-mesa-dri \
   libpango1.0-dev libgtk-3-dev libgtk-layer-shell0 libxi-dev libatk-bridge2.0-dev \
-  libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxkbcommon-dev \
+  libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shm0-dev libxext-dev libxkbcommon-dev \
   libwayland-dev libwebp-dev liblcms2-dev libgstreamer-plugins-base1.0-dev
 ```
 

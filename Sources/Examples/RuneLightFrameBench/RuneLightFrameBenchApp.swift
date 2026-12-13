@@ -138,6 +138,8 @@ enum RuneLightFrameBenchApp {
         for (name, gi) in [("light steady gi off", Optional<GIParams>.none), ("light steady gi on", Optional(GIParams()))] {
             var lTimes: [Double] = []
             var gTimes: [Double] = []
+            lTimes.reserveCapacity(totalFrames - warmup)
+            gTimes.reserveCapacity(totalFrames - warmup)
             for frame in 0..<totalFrames {
                 if let cmd = queue.makeCommandBuffer() {
                     let t0 = clock.now

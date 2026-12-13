@@ -41,10 +41,9 @@ extension El {
     /// at its exact logical `top` inside the list so the window's spacers and flex gaps stay as
     /// they are.
     internal mutating func prepareStickyRow(pinnedOutOfWindow: (top: Float, padLeft: Float, padRight: Float)?) {
-        if stickyConfig?.edge == nil {
+        if stickyConfig?.vertical == nil {
             var cfg = stickyConfig ?? StickyConfig()
-            cfg.edge = .top(0)
-            cfg.inset = 0
+            cfg.vertical = .top(0)
             stickyConfig = cfg
             layout.sticky = .top(0)
         }

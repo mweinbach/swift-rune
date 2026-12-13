@@ -9,6 +9,7 @@
 #include "CRuneWin32.h"
 #include "CustomFrame.h"
 #include "WindowRedraw.h"
+#include "WindowResize.h"
 
 static const WCHAR property[] = L"Rune.Swift.CustomFrame";
 static const UINT_PTR subclass_id = 0x52554e46;
@@ -16,7 +17,7 @@ enum { caption_menu_message = WM_APP + 0x7b6 };
 
 typedef struct {
     float height;
-    BOOL mirrored;
+    BOOL mirrored, controls;
     int button;
     BOOL pressed, over;
 } CustomFrame;
@@ -66,6 +67,7 @@ static int button_from_hit(WPARAM hit) {
 }
 
 static int caption_hit(const CustomFrame *frame, HWND hwnd, LONG x, LONG y) {
+    if (!frame->controls) return HTCLIENT;
     DWORD flags = style(hwnd);
     UINT dpi = GetDpiForWindow(hwnd);
     RECT client;
@@ -150,8 +152,9 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l, 
     switch (message) {
     case WM_NCCALCSIZE: {
         if (!w) break;
-        RECT *client = &((NCCALCSIZE_PARAMS *)l)->rgrc[0];
-        RECT outer = *client;
+        NCCALCSIZE_PARAMS *params = (NCCALCSIZE_PARAMS *)l;
+        RECT *client = &params->rgrc[0];
+        RECT outer = *client, previous = params->rgrc[2];
         DefSubclassProc(hwnd, message, w, l);
         UINT dpi = GetDpiForWindow(hwnd);
         // Keep any attached HMENU's actual (possibly wrapped) height; restored top inset stays 0
@@ -159,14 +162,15 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l, 
         LONG menu = GetMenu(hwnd) ? max(0, client->top - outer.top - standard_top(hwnd, dpi)) : 0;
         client->top = outer.top + menu;
         if (IsZoomed(hwnd)) fit_maximized(&outer, client, dpi);
-        return 0;
+        return rune_win_preserve_client(hwnd) ? rune_win_valid_rects(params, previous) : 0;
     }
     case WM_NCHITTEST: {
         LRESULT hit = DefSubclassProc(hwnd, message, w, l);
         if (hit != HTCLIENT) return hit;
         POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         if (!ScreenToClient(hwnd, &pt)) return hit;
-        return client_hit_test(frame, hwnd, pt);
+        int code = client_hit_test(frame, hwnd, pt);
+        return code != HTCLIENT ? code : rune_win_drag_hit(hwnd, pt.x, pt.y);
     }
     case WM_ERASEBKGND: return 1;
     case WM_NCMOUSEMOVE: {
@@ -255,6 +259,11 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l, 
 }
 
 int32_t rune_win_caption(RuneWinWindow *window, float height, int32_t mirrored, RuneWinCaption *out) {
+    return rune_win_caption_controls(window, height, mirrored, 1, out);
+}
+
+int32_t rune_win_caption_controls(RuneWinWindow *window, float height, int32_t mirrored,
+                                  int32_t controls, RuneWinCaption *out) {
     HWND hwnd = window ? (HWND)rune_win_hwnd(window) : NULL;
     if (!hwnd || !out) return 0;
     CustomFrame *frame = (CustomFrame *)GetPropW(hwnd, property);
@@ -269,6 +278,7 @@ int32_t rune_win_caption(RuneWinWindow *window, float height, int32_t mirrored, 
         RECT before, after, outer;
         frame->height = height;
         frame->mirrored = mirrored != 0;
+        frame->controls = controls != 0;
         if (framed(hwnd) && GetClientRect(hwnd, &before)) {
             UINT flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
             SetWindowPos(hwnd, NULL, 0, 0, 0, 0, flags | SWP_FRAMECHANGED | SWP_NOSIZE);
@@ -279,10 +289,21 @@ int32_t rune_win_caption(RuneWinWindow *window, float height, int32_t mirrored, 
     }
     frame->height = height;
     frame->mirrored = mirrored != 0;
+    frame->controls = controls != 0;
+    // A hidden button must release its capture and discard a queued mouse-up.
+    if (!frame->controls && frame->button) {
+        if (frame->pressed) release(hwnd, frame, FALSE);
+        else state(hwnd, frame, 0, FALSE, FALSE);
+    }
     DWORD flags = style(hwnd);
     *out = (RuneWinCaption){frame->button, frame->pressed, frame->over, IsZoomed(hwnd) != 0,
-                            (flags & WS_MINIMIZEBOX) != 0, (flags & WS_MAXIMIZEBOX) != 0, !framed(hwnd)};
+                            (flags & WS_MINIMIZEBOX) != 0, (flags & WS_MAXIMIZEBOX) != 0, !framed(hwnd) || !frame->controls};
     return 1;
+}
+
+int32_t rune_win_has_window_menu(RuneWinWindow *window) {
+    HWND hwnd = window ? (HWND)rune_win_hwnd(window) : NULL;
+    return hwnd && (style(hwnd) & WS_SYSMENU) != 0;
 }
 
 int32_t rune_win_caption_menu(RuneWinWindow *window, int32_t keyboard, int32_t x, int32_t y) {

@@ -15,7 +15,7 @@ extension PlaygroundHost {
                 kind: .own(erased),
                 stageLayout: story.stageLayout,
                 stageFrame: story.stageFrame,
-                isOverlay: story.overlayBackdrop != nil
+                isOverlay: erased.isOverlay
             )
         )
         let copy = PlaygroundStory<State>(
@@ -36,6 +36,13 @@ extension PlaygroundHost {
         return self
     }
 
+    /// The scene equivalent of a story trigger. The labeled trigger overload also
+    /// remains available to actions that only need the transaction.
+    @discardableResult
+    public func trigger(_ scene: String, _ key: Character, _ label: String, _ action: @escaping Step) -> Self {
+        triggerPlay(scene, key: key, label: label, play: action)
+    }
+
     /// Adds a choreography trigger (`Play<State>`) onto a scene or page (`Playground::trigger`).
     @discardableResult
     public func triggerPlay(
@@ -44,7 +51,7 @@ extension PlaygroundHost {
         label: String,
         play action: @escaping (inout State, inout Play<State>) -> Void
     ) -> Self {
-        liveSpec.sceneTriggers.append((scene, Character(key.lowercased()), label, action))
+        liveSpec.sceneTriggers.append((scene, playgroundTriggerKey(key, label: label), label, action))
         return self
     }
 
@@ -80,6 +87,15 @@ extension PlaygroundHost {
     ) -> Self {
         liveSpec.sceneSides.append((scene, .keys(onKey: onKey, view: view)))
         return self
+    }
+
+    @discardableResult
+    public func sideKeys(
+        _ scene: String,
+        view: @escaping (State, Bool, inout Cx<State>) -> El<State>,
+        key: @escaping (inout State, KeyEvent, inout Tx) -> Bool
+    ) -> Self {
+        sideKeys(scene, onKey: key, view: view)
     }
 
     /// Configures a scene's stage layout and optional fixed size (`Playground::stage`).
@@ -182,38 +198,71 @@ public enum PlaygroundAttach {
         open: String? = nil,
         openRequested: Bool = false,
         variant: String? = nil,
+        stageSize: Vec2? = nil,
         windowed: Bool = false,
         forceAttach: Bool = false
     ) throws -> PlaygroundLive<State>? {
-        if let h = host, !h.isEnabled && !openRequested && open == nil {
-            return nil
-        }
-        if host == nil && scenes.isEmpty && !openRequested && open == nil {
+        try attach(
+            runtime: runtime, host: host, registry: SceneRegistry(scenes, order: sceneOrder),
+            makeState: makeState,
+            appId: appId, env: env, open: open, openRequested: openRequested, variant: variant,
+            stageSize: stageSize, windowed: windowed, forceAttach: forceAttach, queueLaunch: false
+        )
+    }
+
+    /// Desktop and CLI launchers queue the opening. Direct Swift callers keep their
+    /// eager attachment so the stage is immediately available for inspection.
+    @discardableResult
+    static func attach<State>(
+        runtime: Runtime<State>,
+        host: PlaygroundHost<State>?,
+        registry: SceneRegistry<State>,
+        makeState: @escaping () -> State,
+        appId: String? = nil,
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        open: String? = nil,
+        openRequested: Bool = false,
+        variant: String? = nil,
+        stageSize: Vec2? = nil,
+        windowed: Bool = false,
+        forceAttach: Bool = false,
+        queueLaunch: Bool = false
+    ) throws -> PlaygroundLive<State>? {
+        // An explicitly sized stage is meaningful only for an enabled gallery.
+        // Keep the window's original size when a release build disabled it.
+        if stageSize != nil && host?.isEnabled != true { return nil }
+        if let host, !host.isEnabled { return nil }
+        if host == nil && registry.isEmpty && !openRequested && open == nil {
             return nil
         }
         if !forceAttach && !openRequested && open == nil && (!windowed || PlaygroundEnv.hiddenByEnv(env)) {
             return nil
         }
 
-        var orderedNames: [String] = []
-        orderedNames.reserveCapacity(scenes.count)
-        for name in sceneOrder where scenes[name] != nil && !orderedNames.contains(name) {
-            orderedNames.append(name)
-        }
-        for name in scenes.keys.sorted() where !orderedNames.contains(name) {
-            orderedNames.append(name)
-        }
+        let live = makeLive(host: host, registry: registry, makeState: makeState, poll: runtime.poll)
+        return try install(live, runtime: runtime, appId: appId, env: env, open: open, openRequested: openRequested,
+                           variant: variant, stageSize: stageSize, windowed: windowed, forceAttach: forceAttach,
+                           queueLaunch: queueLaunch)
+    }
+
+    static func makeLive<State>(
+        host: PlaygroundHost<State>?,
+        registry: SceneRegistry<State>,
+        makeState: @escaping () -> State,
+        poll: ((inout State, Double, inout Tx) -> Bool)? = nil
+    ) -> PlaygroundLive<State> {
+        let orderedNames = registry.names
         let sceneItems: [PlaygroundSceneItem<State>] = orderedNames.compactMap { name in
-            guard let apply = scenes[name] else { return nil }
+            guard let apply = registry[name] else { return nil }
             return PlaygroundSceneItem(name: name, apply: apply)
         }
 
         var pageItems: [PlaygroundPageItem<State>] = []
         if let host {
-            var seenPaths: Set<String> = []
+            var seenPaths: Set<TextUTF8Key> = []
             for p in host.liveSpec.orderedPages {
                 if case .legacy = p.kind,
-                   let updated = host.stories.first(where: { $0.path == p.path }) {
+                   let updated = host.stories.first(where: { TextUTF8Key.equalBytes($0.path, p.path) }) {
                     let layout: PlaygroundStageLayout? = (updated.stageConfig.size != nil || !updated.stageConfig.centered)
                         ? (updated.stageConfig.centered ? .center : .fill)
                         : nil
@@ -229,9 +278,9 @@ public enum PlaygroundAttach {
                 } else {
                     pageItems.append(p)
                 }
-                seenPaths.insert(p.path)
+                seenPaths.insert(TextUTF8Key(p.path))
             }
-            for s in host.stories where !s.isScene && !seenPaths.contains(s.path) {
+            for s in host.stories where !s.isScene && !seenPaths.contains(TextUTF8Key(s.path)) {
                 let layout: PlaygroundStageLayout? = (s.stageConfig.size != nil || !s.stageConfig.centered)
                     ? (s.stageConfig.centered ? .center : .fill)
                     : nil
@@ -247,23 +296,30 @@ public enum PlaygroundAttach {
             }
         }
 
-        let live = PlaygroundLive<State>(
+        return PlaygroundLive<State>(
             makeState: makeState,
             scenes: sceneItems,
             pages: pageItems,
             host: host,
-            appPoll: runtime.poll
+            appPoll: poll
         )
-        live.appTimeScale = runtime.cxSettings.viewTimeScale
+    }
 
-        if windowed && !forceAttach && live.loadWidthsHook == nil {
-            let prefsId = appId ?? "com.rune.app"
+    private static func install<State>(
+        _ live: PlaygroundLive<State>, runtime: Runtime<State>, appId: String?, env: [String: String],
+        open: String?, openRequested: Bool, variant: String?, stageSize: Vec2?, windowed: Bool,
+        forceAttach: Bool, queueLaunch: Bool
+    ) throws -> PlaygroundLive<State> {
+        live.appTimeScale = runtime.cxSettings.viewTimeScale
+        live.time.resetStory(live.appTimeScale)
+
+        if windowed && !forceAttach && live.loadWidthsHook == nil && live.controls.saveWidthsHook == nil {
+            let prefsId = appId ?? RuneAppIdentity.appId ?? "com.rune.app"
             live.loadWidthsHook = {
                 let prefs = Prefs.open(appId: prefsId, environment: env)
-                guard let sb: Float = prefs.get(PlaygroundConst.sidebarWidthPrefKey),
-                      let sd: Float = prefs.get(PlaygroundConst.sideWidthPrefKey) else {
-                    return nil
-                }
+                // Resetting one separator removes its preference. The other keeps its size.
+                let sb: Float = prefs.get(PlaygroundConst.sidebarWidthPrefKey) ?? PlaygroundConst.sidebar
+                let sd: Float = prefs.get(PlaygroundConst.sideWidthPrefKey) ?? PlaygroundConst.side
                 return (sb, sd)
             }
             live.controls.saveWidthsHook = { sb, sd in
@@ -289,19 +345,30 @@ public enum PlaygroundAttach {
             #endif
         }()
 
-        runtime.playgroundLiveStorage = live
-
-        if let openName = open {
-            try runtime.openPlayground(at: openName, variant: variant)
-        } else if openRequested {
-            if let variant, live.count > 0 {
-                _ = try live.pickVariant(variant, for: live.selected)
-                try runtime.openPlayground(at: live.path(of: live.selected), variant: variant)
-            } else {
-                live.enqueue(.open)
-                runtime.applyPlaygroundIfNeeded(at: runtime.currentTime)
-                runtime.settlePlayground()
+        // Validate before installation so a rejected link cannot displace an existing
+        // playground or resize its window. Startup requests land on the host's first frame.
+        let initial: PlaygroundRequest?
+        if let name = open {
+            _ = try live.checkStory(name, variant: variant)
+            initial = .openAt(name, variant: variant)
+        } else if openRequested, let variant {
+            _ = try live.pickVariant(variant, for: live.selected)
+            initial = .openAt(live.path(of: live.selected), variant: variant)
+        } else {
+            initial = openRequested ? .open : nil
+        }
+        if let stageSize, initial != nil {
+            let size = live.windowSizeForStage(stageSize)
+            guard stageSize.x.isFinite, stageSize.y.isFinite, stageSize.x > 0, stageSize.y > 0,
+                  size.x.isFinite, size.y.isFinite, size.x > 0, size.y > 0 else {
+                throw ToolingError.invalidArgument("--stage must be finite and above zero")
             }
+            runtime.setViewport(size, pixelScale: runtime.pixelScale)
+        }
+        runtime.playgroundLiveStorage = live
+        if let initial {
+            live.enqueue(initial)
+            if !queueLaunch { runtime.settlePlayground() }
         }
 
         return live
@@ -321,12 +388,14 @@ extension Runtime {
         return UInt32(key.dropFirst(prefix.count)) != nil
     }
 
-    internal static func stageElementIndex(in all: [ElementInfo], key: String) -> Int? {
-        all.indices.first { i in
+    internal func stageElement(in all: [ElementInfo], key: String) -> ElementInfo? {
+        func onStage(_ index: Int) -> Bool { Self.isInsideStage(index: index, in: all) }
+        if let i = all.indices.first(where: { i in
             let item = all[i]
-            return !item.exiting && (item.key == key || item.path == key)
-                && isInsideStage(index: i, in: all)
-        }
+            return !item.exiting && (matchesAuthoredKey(item.key, key) || TextUTF8Key.equalBytes(item.path, key))
+                && onStage(i)
+        }) { return all[i] }
+        return findTraceElement(key, in: all, accepting: onStage)
     }
 
     private static func isInsideStage(index: Int, in all: [ElementInfo]) -> Bool {
@@ -394,7 +463,7 @@ extension Runtime {
                     case .replay:
                         mapped.append(.replay)
                     case .trigger(let ch):
-                        let lower = Character(ch.lowercased())
+                        let lower = playgroundLetter(ch)
                         mapped.append(lower == "r" ? .replay : .trigger(lower))
                     case .toggle:
                         mapped.append(.toggle)
@@ -417,7 +486,7 @@ extension Runtime {
                                 state = fresh(state)
                             }
                             if let v = pg.currentVariant {
-                                v.apply(&state)
+                                v.apply(&turnState)
                             }
                             dirtyCommit(at: currentTime)
                         } catch {
@@ -427,11 +496,11 @@ extension Runtime {
                         pg.close()
                     case .replay:
                         var followTx = Tx()
-                        pg.replay(on: &state, tx: &followTx)
+                        pg.replay(on: &turnState, tx: &followTx)
                         applyTx(followTx, at: currentTime)
                     case .trigger(let ch):
                         var followTx = Tx()
-                        if pg.fireTrigger(ch, on: &state, tx: &followTx) {
+                        if pg.fireTrigger(ch, on: &turnState, tx: &followTx) {
                             applyTx(followTx, at: currentTime)
                         }
                     case .toggle:
@@ -452,6 +521,73 @@ extension Runtime {
         }
     }
 
+    public func windowSizeForStage(_ stage: Vec2) -> Vec2? {
+        playgroundLive?.windowSizeForStage(stage)
+    }
+
+    /// Window-local CLI configuration shared by AppKit and the virtual desktop.
+    /// The desktop backdrop has its own size, separate from this member's viewport.
+    internal func startToolingWindow(_ spec: AppWindowSpec<State>, args: ToolingArgs, windowed: Bool) throws {
+        let app = spec.appSpec
+        if let scene = args.sceneName {
+            guard let apply = app.sceneRegistry[scene] else {
+                throw ToolingError.invalidArgument("no scene \(scene.debugDescription)")
+            }
+            let ((), setup, windows) = withSceneSetupWindows {
+                withSceneClock(SceneClock(now: 0, dt: 0)) { update(at: 0, apply) }
+            }
+            mergeSceneSetup(setup)
+            mergeSceneWindows(windows, owner: spec.appShared)
+        }
+        if let size = args.viewportOverride { setViewport(size, pixelScale: pixelScale) }
+        if let dark = args.darkOverride { setSystemDark(dark) }
+        if let smoothing = args.fontSmoothing { fontSmoothing = smoothing }
+        textDisplayPolicy = args.applyingTextDisplayOverrides(to: spec.textDisplayPolicy)
+        args.initialPreferences.apply(to: self)
+        let ((), setup, windows) = withSceneSetupWindows {
+            withSceneClock(SceneClock(now: 0, dt: 0)) {
+                let setupWake = windowed ? spec.appShared?.setupWaker(waker) : nil
+                runInitialSetup(app.setupState, then: app.setup, waker: setupWake ?? waker)
+            }
+        }
+        mergeSceneSetup(setup)
+        mergeSceneWindows(windows, owner: spec.appShared)
+        try attachWindowPlayground(spec, args: args, windowed: windowed)
+    }
+
+    internal func attachWindowPlayground(_ spec: AppWindowSpec<State>, args: ToolingArgs, windowed: Bool) throws {
+        guard windowed || args.hasPlayground else { return }
+        let app = spec.appSpec
+        let host = spec.desktopBuilder?.playgroundHost
+        if args.hasPlayground && host == nil && app.scenes.isEmpty { throw ToolingError.playgroundNotConfigured }
+        playgroundHost = host
+        try PlaygroundAttach.attach(runtime: self, host: host, registry: app.sceneRegistry,
+            makeState: app.makePlaygroundState, appId: RuneAppIdentity.appId ?? app.title, open: args.playgroundName,
+            openRequested: args.hasPlayground, variant: args.playgroundVariant, stageSize: args.stageSize,
+            windowed: windowed, queueLaunch: true)
+    }
+
+    internal func preparePlanShot(_ story: String, variant: String?, at now: Double) throws {
+        guard let live = playgroundLive else {
+            throw ToolingError.invalidArgument("--plan requires an enabled App.playground")
+        }
+        _ = try live.checkStory(story, variant: variant)
+        let wasOpen = live.isOpen
+        if focusedPath != nil { setFocus(path: nil, keyboard: false, at: now) }
+        finishPressingForStage(at: now)
+        cancelPopups()
+        cancelFileDialogs(at: now)
+        cancelShares(at: now)
+        cancelUserPresence()
+        if wasOpen {
+            cxSettings.setTimeScale(live.appTimeScale, at: now)
+            live.time.resetStory(live.appTimeScale)
+        }
+        try live.resetForPlanShot(story, variant: variant)
+        needsCommit = true
+        commitWhyPending |= CommitWhy.dirty
+    }
+
     internal func applyPlaygroundIfNeeded(at now: Double) {
         guard let live = playgroundLive else { return }
         syncPlaygroundRegion()
@@ -464,12 +600,23 @@ extension Runtime {
         }()
         let keepSideFocus = live.pendingReplaysOnly && focusedUnderSide
         let wasOpen = live.isOpen
+        if swaps { finishPressingForStage(at: now) }
+        // Finish the departing editor against the old state before keep or replay.
+        if swaps && !keepSideFocus && focusedPath != nil {
+            setFocus(path: nil, keyboard: false, at: now)
+        }
 
-        let (applied, tx) = live.applyPending(at: now, appState: &state)
+        let transaction = makeTx(at: now)
+        let (applied, tx) = live.applyPending(at: now, appState: &turnState, transaction: transaction)
         guard applied else { return }
 
+        clearMemo()
         if swaps {
-            leavePlaygroundStage(wasOpen: wasOpen, keepSideFocus: keepSideFocus, at: now)
+            leavePlaygroundStage(wasOpen: wasOpen, at: now)
+        }
+        // The first poll of newly staged state runs on the next frame.
+        if live.polls || (live.isOpen && live.time.pendingSteps > 0) {
+            nextWakeDeadline = now
         }
         // playground.rs:53: applying the playground's pending change marks the state dirty.
         applyTx(tx, at: now, markDirtyIfNotLiveOnly: true, why: CommitWhy.dirty)
@@ -485,7 +632,7 @@ extension Runtime {
         }
     }
 
-    private func leavePlaygroundStage(wasOpen: Bool, keepSideFocus: Bool, at now: Double) {
+    private func leavePlaygroundStage(wasOpen: Bool, at now: Double) {
         guard let live = playgroundLive else { return }
         live.restingPolledAt = nil
         live.pendingRestingKeys.removeAll()
@@ -494,20 +641,99 @@ extension Runtime {
         } else {
             live.appTimeScale = cxSettings.viewTimeScale
         }
-        if !keepSideFocus {
-            focusedPath = nil
-            focusedKey = nil
-        }
+        live.time.resetStory(live.appTimeScale)
+        for id in exitingSnapshots.keys where scene.isExiting(id) { scene.unmount(id) }
+        discardStageInput(at: now)
+    }
+
+    /// A story switch and a caught handler panic both retire the current input owners.
+    /// Release their holds without invoking callbacks against a different tree.
+    internal func discardStageInput(at now: Double) {
+        clearPointerForStage()
+        dragOutSessions.removeAll()
+        activeDragOut = nil
+        _ = inputMachines.dragEndSink.drain()
+        pendingDragOutStart = nil
+        armedDragOut = nil
+        activeDrag = nil
+        dragClaimPress = DragClaimPress()
+        dragEdge.stop()
+        appDragState.clearForStage()
+        selectionState.coordinator.phase.endDrag()
+        selectionState.isDraggingSelection = false
+        selectionState.suppressedClickOnRelease = false
+        selectionState.armedForDrift = nil
+        selectionState.edgeScroll.stop()
+        selectionState.clearClicks()
+        slice2State.autoscroll.cancel()
+
+        endKitPressRepeat()
+        clearTitlebarPress()
+        pressActivations.cancel()
         pressedPath = nil
         pressedKey = nil
-        clearTitlebarPress()
+        pressedLink = nil
+        pressedButton = .primary
+        pressedPointerInside = false
+        pressedByTouch = false
+        pressedTint = nil
+        primaryPointerHeld = false
+        secondaryPointerHeld = false
+        sync2921.activePressPointForTx = nil
+        inputMachines.pressedWindowPoint = nil
+        inputMachines.pressedClickSlop = nil
+        inputMachines.pressedStillInside = true
+        inputMachines.pressedLeft = false
+        inputMachines.pressedTouch = false
+        inputMachines.secondaryCapture = .up
+        inputMachines.controlClick = .ordinary
+        inputMachines.pressClicks.clear()
+        inputMachines.firstDoubleClick = nil
+        inputMachines.currentDoubleClickPair = nil
+
+        activeHoverAlone = nil
         hoveredPath = nil
         hoveredKey = nil
-        dragFilesLeave(at: now)
-        appDragState.clearForStage()
+        hoveredLink = nil
+        hoveredCallbackPaths.removeAll(keepingCapacity: true)
+        pendingPaintHovers.removeAll(keepingCapacity: true)
+        hoverWithinPaths.removeAll(keepingCapacity: true)
+        hoverDelays.clear()
+        sync2921.pendingLinkHovers.removeAll(keepingCapacity: true)
+        sync2921.linkHover = nil
+
+        // The OS drag still exists. Only its targets and feedback belong to this view.
+        activeDropHoverEnd = nil
+        dropHoverPath = nil
+        dropHoverKey = nil
+        dropHoverAccepted = false
+        pendingDropMovePoint = nil
+        lastEmittedDropMovePoint = nil
+        sync2921.activeDropHoverWithinPaths.removeAll(keepingCapacity: true)
+        sync2921.activeDropOperation = nil
+        fileDragSession.feedback = nil
+        fileDragSession.hoverOperationOverride = nil
+        fileDragSession.hoverDescriptionOverride = nil
+
+        _ = releasePointerLock(at: now)
+        gestureOwners.cancel()
+        gestureBridge = GestureBridge()
+        sync2921.activeEdgeDrag = nil
+        sync2921.activeTouches.removeAll(keepingCapacity: true)
+        sync2921.touchMultiPhase = .idle
+        finishTouchKeyboardDismiss(cancelled: true)
+        slice2State.touchFinger = nil
+        slice2State.touchScroll = nil
+        touchQueueEpoch &+= 1
+        pendingTouches.removeAll(keepingCapacity: true)
+        heldContacts.removeAll(keepingCapacity: true)
+        touchCaptures.removeAll(keepingCapacity: true)
+        longPress = LongPressState()
     }
 
     internal func buildPlaygroundViewIfAttached(cx: inout Cx<State>) -> El<State> {
+        enterWindowTurn()
+        defer { leaveWindowTurn() }
         if panicRecovery.enabled, let fallback = panicFallbackRoot(cx: &cx) { return fallback }
         guard let live = playgroundLive else {
             return view(state, &cx)
@@ -530,8 +756,8 @@ extension Runtime {
     @discardableResult
     public func pollPlaygroundRestingWake(at now: Double) -> Bool {
         guard let live = playgroundLive, live.polls else { return false }
-        var tx = Tx()
-        let (changed, wakeAfter) = live.pollStage(at: now, appState: &state, tx: &tx)
+        var tx = makeTx(at: now)
+        let (changed, wakeAfter) = live.pollStage(at: now, appState: &turnState, tx: &tx)
         if let wakeAfter {
             let due = now + wakeAfter
             if nextWakeDeadline == nil || due < nextWakeDeadline! {
@@ -579,8 +805,8 @@ extension Runtime {
         }
         guard live.polls else { return }
         commitInputApartFromFramePoll(at: now, polls: true)
-        var tx = Tx()
-        let (changed, wakeAfter) = live.pollStage(at: now, appState: &state, tx: &tx)
+        var tx = makeTx(at: now)
+        let (changed, wakeAfter) = live.pollStage(at: now, appState: &turnState, tx: &tx)
         if let wakeAfter {
             let due = now + wakeAfter
             if nextWakeDeadline == nil || due < nextWakeDeadline! {
@@ -607,74 +833,91 @@ extension Runtime {
         let savedRegion = live.region
         let savedPath = focusedPath
         let savedKey = focusedKey
+        let savedLink = focusedLinkIndex
+        let savedVisible = focusVisible
+        let savedEntry = inputMachines.focusMachine.entry
+        let savedBlurred = blurredFocusPath
+        let savedHandoff = focusHandoff
+        let savedHighlight = hoveredHighlightActive
         let focusOutsideStage: Bool = {
             guard let fp = focusedPath, let fIdx = nodeByPath[fp] else { return false }
             return !isNodeUnder(fIdx) { Self.isPlaygroundStageKey($0) }
         }()
         if focusOutsideStage {
+            live.parkingFocus = true
             focusedPath = nil
+            live.parkingFocus = false
             focusedKey = nil
+            focusedLinkIndex = nil
+            focusVisible = false
+            hoveredHighlightActive = false
+            inputMachines.focusMachine.entry = .other
+            blurredFocusPath = savedPath
+            focusHandoff = false
         }
         _ = live.moved(.hold(.stage))
-
         live.pressing = true
         let took = keyDown(event, isRepeat: false, at: now)
         live.pressing = false
 
-        let focusMovedIntoStage: Bool = {
-            guard let fp = focusedPath, let fIdx = nodeByPath[fp] else { return false }
-            return isNodeUnder(fIdx) { Self.isPlaygroundStageKey($0) }
-        }()
-        let back: String?
-        if focusOutsideStage && !focusMovedIntoStage {
+        // Only put back a parked path if nobody else took focus during delivery.
+        let putBack = focusOutsideStage && focusedPath == nil
+        if putBack {
+            live.parkingFocus = true
             focusedPath = savedPath
+            live.parkingFocus = false
             focusedKey = savedKey
-            back = savedPath
-        } else if focusMovedIntoStage {
-            back = focusedPath
-        } else {
-            back = nil
+            focusedLinkIndex = savedLink
+            focusVisible = savedVisible
+            hoveredHighlightActive = savedHighlight
+            inputMachines.focusMachine.entry = savedEntry
+            blurredFocusPath = savedBlurred
+            focusHandoff = savedHandoff
         }
-        _ = live.moved(.resume(savedRegion, back: back))
-        syncPlaygroundSideFocus()
+        _ = live.moved(.resume(savedRegion, back: putBack ? savedPath : nil))
+        if putBack { syncPlaygroundSideFocus() }
         return took
     }
 
     // MARK: - Region Sync, Focus & Navigation (`nav.rs`, `region.rs`, `runtime/playground.rs`)
 
+    /// Both pointer moves and a repaint under a stationary pointer can move the
+    /// highlight to a menu-like row. Neither is a request to move the keyboard.
+    private var playgroundFocusFollowsPointer: Bool {
+        guard !focusVisible, let path = focusedPath else { return false }
+        let machine = inputMachines.focusMachine
+        return hoveredHighlightActive || (machine.hoveredHighlight && machine.highlightedPath == path)
+    }
+
     internal func syncPlaygroundRegion() {
         guard let live = playgroundLive else { return }
         guard !live.sawFocus(focusedPath) else { return }
-        let focusedUnderSide: Bool
-        let focusedUnderStage: Bool
-        let focusedOnHoverHighlight: Bool
-        if let fp = focusedPath, let fIdx = nodeByPath[fp] {
-            focusedUnderSide = isNodeUnder(fIdx) { $0 == "playground-side" }
-            focusedUnderStage = isNodeUnder(fIdx) { Self.isPlaygroundStageKey($0) }
-            focusedOnHoverHighlight = flatNodes[fIdx].el.focusHighlightColor != nil
+        let nextRegion: PlaygroundRegion?
+        if !playgroundFocusFollowsPointer, let path = focusedPath, let i = nodeByPath[path] {
+            nextRegion = live.regionAt(
+                focusedKey: focusedKey,
+                focusedUnderSide: isNodeUnder(i) { $0 == "playground-side" },
+                focusedUnderStage: isNodeUnder(i) { Self.isPlaygroundStageKey($0) }
+            ) ?? .list
         } else {
-            focusedUnderSide = false
-            focusedUnderStage = false
-            focusedOnHoverHighlight = false
+            nextRegion = nil
         }
-        let nextRegion: PlaygroundRegion? = focusedOnHoverHighlight ? nil : live.regionAt(
-            focusedKey: focusedKey,
-            focusedUnderSide: focusedUnderSide,
-            focusedUnderStage: focusedUnderStage
-        )
         if live.moved(.focus(focus: focusedPath, region: nextRegion)) {
             needsCommit = true
             commitWhyPending |= CommitWhy.dirty
         }
     }
 
+    /// A link can give its column the keyboard while leaving focus on a side slot.
+    /// That focused slot still gets the first chance to handle keys.
+    private var playgroundSideSlotHasFocus: Bool {
+        guard !playgroundFocusFollowsPointer, let path = focusedPath, let i = nodeByPath[path] else { return false }
+        return flatNodes[i].key?.hasPrefix("playground-slot-") == true
+    }
+
     internal func syncPlaygroundSideFocus() {
         guard let live = playgroundLive else { return }
-        let active: Bool = {
-            guard let fp = focusedPath, let fIdx = nodeByPath[fp] else { return false }
-            return flatNodes[fIdx].key?.hasPrefix("playground-slot-") == true
-        }()
-        if live.moved(.slot(active)) {
+        if live.moved(.slot(playgroundSideSlotHasFocus)) {
             needsCommit = true
             commitWhyPending |= CommitWhy.dirty
         }
@@ -682,7 +925,11 @@ extension Runtime {
 
     private func playgroundSidePaths() -> [String] {
         flatNodes.indices.compactMap { idx in
-            guard canFocusIndex(idx), isNodeUnder(idx, predicate: { $0 == "playground-side" }) else {
+            // The Swift workbench lives in the column, but its toolbar is
+            // outside the story's arrow-key cycle. Its buttons keep normal
+            // pointer, accessibility and browser focus behavior.
+            guard canFocusIndex(idx), isNodeUnder(idx, predicate: { $0 == "playground-side" }),
+                  !isNodeUnder(idx, predicate: { $0 == "playground-workbench-bar" }) else {
                 return nil
             }
             return flatNodes[idx].path
@@ -691,8 +938,7 @@ extension Runtime {
 
     private func toPlaygroundList(at now: Double) {
         guard let live = playgroundLive else { return }
-        focusedPath = nil
-        focusedKey = nil
+        setFocus(path: nil, keyboard: true, at: now)
         syncPlaygroundSideFocus()
         _ = live.moved(.give(.list, seen: nil))
         dirtyCommit(at: now, why: CommitWhy.input)
@@ -717,15 +963,8 @@ extension Runtime {
             return true
         }
 
-        if live.typing(appState: state), let globalOnKey {
-            var tx = Tx()
-            let handled = live.withKeyState(appState: &state) { keyState in
-                globalOnKey(&keyState, event, &tx)
-            } ?? false
-            if handled {
-                applyTx(tx, at: now, markDirtyIfNotLiveOnly: true)
-                return true
-            }
+        if live.typing(appState: state), playgroundAppKey(event, isRepeat: isRepeat, at: now) {
+            return true
         }
 
         guard live.isOpen else { return false }
@@ -736,12 +975,12 @@ extension Runtime {
             return filterKey(event, at: now)
         }
 
-        if live.region == .side && live.sideActive {
+        if playgroundSideSlotHasFocus {
             if event.key == .escape || event.key == .tab {
                 toPlaygroundList(at: now)
                 return true
             }
-            var tx = Tx()
+            var tx = makeTx(at: now, mods: event.mods, isRepeat: isRepeat)
             if live.dispatchSideKey(event, tx: &tx) {
                 applyTx(tx, at: now, markDirtyIfNotLiveOnly: true)
                 dirtyCommit(at: now, why: CommitWhy.input)
@@ -755,39 +994,21 @@ extension Runtime {
         case .stay:
             return true
         case .filter:
-            if let fNode = flatNodes.first(where: { $0.key == PlaygroundConst.filterKey }) {
-                focusedPath = fNode.path
-                focusedKey = fNode.key
-                focusVisible = true
-                if live.moved(.give(.list, seen: focusedPath)) || true {
-                    dirtyCommit(at: now, why: CommitWhy.input)
-                }
-            }
+            guard let path = flatNodes.first(where: { $0.key == PlaygroundConst.filterKey })?.path else { return false }
+            setFocus(path: path, keyboard: true, at: now)
+            _ = live.moved(.give(.list, seen: focusedPath))
+            dirtyCommit(at: now, why: CommitWhy.input)
             return true
         case .intoSide:
-            let paths = playgroundSidePaths()
-            if let firstPath = paths.first, let idx = nodeByPath[firstPath] {
-                focusedPath = firstPath
-                focusedKey = flatNodes[idx].key
-                focusVisible = true
-                _ = live.moved(.give(.side, seen: focusedPath))
-                syncPlaygroundSideFocus()
-                dirtyCommit(at: now, why: CommitWhy.input)
-                return true
-            }
+            if let path = playgroundSidePaths().first { setFocus(path: path, keyboard: true, at: now) }
+            _ = live.moved(.give(.side, seen: focusedPath))
+            syncPlaygroundSideFocus()
+            dirtyCommit(at: now, why: CommitWhy.input)
             return true
         case .intoStage:
-            if let stageIdx = flatNodes.indices.first(where: { idx in
-                canFocusIndex(idx) && isNodeUnder(idx, predicate: { Self.isPlaygroundStageKey($0) })
-            }) {
-                focusedPath = flatNodes[stageIdx].path
-                focusedKey = flatNodes[stageIdx].key
-                focusVisible = true
-            } else {
-                focusedPath = nil
-                focusedKey = nil
-            }
-            _ = live.moved(.give(.stage, seen: focusedPath))
+            setFocus(path: nil, keyboard: true, at: now)
+            _ = live.moved(.give(.stage, seen: nil))
+            syncPlaygroundSideFocus()
             dirtyCommit(at: now, why: CommitWhy.input)
             return true
         case .outOfSide:
@@ -796,18 +1017,22 @@ extension Runtime {
         case .sideStep(let delta):
             let paths = playgroundSidePaths()
             guard !paths.isEmpty else { return true }
-            let cur = focusedPath.flatMap { paths.firstIndex(of: $0) } ?? 0
-            let next = (cur + delta + paths.count) % paths.count
-            let nextPath = paths[next]
-            if let idx = nodeByPath[nextPath] {
-                focusedPath = nextPath
-                focusedKey = flatNodes[idx].key
-                focusVisible = true
-                syncPlaygroundSideFocus()
-                dirtyCommit(at: now, why: CommitWhy.input)
-            }
+            let current = playgroundFocusFollowsPointer ? nil : focusedPath.flatMap { paths.firstIndex(of: $0) }
+            let next = current.map { ($0 + delta + paths.count) % paths.count } ?? (delta > 0 ? 0 : paths.count - 1)
+            let path = paths[next]
+            setFocus(path: path, keyboard: true, at: now)
+            syncPlaygroundSideFocus()
+            var tx = makeTx(at: now, mods: event.mods, isRepeat: isRepeat)
+            tx.scrollIntoView(path)
+            applyTx(tx, at: now, markDirtyIfNotLiveOnly: true, why: CommitWhy.input)
             return true
         case .request(let req):
+            if isRepeat {
+                switch req {
+                case .replay, .trigger: return true
+                default: break
+                }
+            }
             live.enqueue(req)
             applyPlaygroundIfNeeded(at: now)
             dirtyCommit(at: now, why: CommitWhy.input)
@@ -821,31 +1046,25 @@ extension Runtime {
               event.mods == .none else {
             return false
         }
-        if event.key == .escape {
-            if live.clearFilter() {
-                dirtyCommit(at: now, why: CommitWhy.input)
-                return true
-            }
-            toPlaygroundList(at: now)
+        let select: Int?
+        switch event.key {
+        case .escape where live.clearFilter():
+            dirtyCommit(at: now, why: CommitWhy.input)
             return true
+        case .escape: select = nil
+        case .arrowDown: select = live.firstShown()
+        case .enter: select = live.firstMatch()
+        default: return false
         }
-        if event.key == .arrowDown {
-            if let first = live.firstShown() {
-                live.enqueue(.select(first))
-                applyPlaygroundIfNeeded(at: now)
-            }
-            toPlaygroundList(at: now)
-            return true
+        // A click on a stage link can leave the filter focused. Leaving the field
+        // then keeps the column chosen by that click until the next focus change.
+        setFocus(path: nil, keyboard: true, at: now)
+        if let select {
+            live.enqueue(.select(select))
+            applyPlaygroundIfNeeded(at: now)
         }
-        if event.key == .enter {
-            if let first = live.firstMatch() {
-                live.enqueue(.select(first))
-                applyPlaygroundIfNeeded(at: now)
-            }
-            toPlaygroundList(at: now)
-            return true
-        }
-        return false
+        dirtyCommit(at: now, why: CommitWhy.input)
+        return true
     }
 
     @discardableResult
@@ -883,26 +1102,30 @@ extension Runtime {
         }
     }
 
-    internal func playgroundAppKey(_ event: KeyEvent, at now: Double) -> Bool? {
-        guard let live = playgroundLive, let globalOnKey else { return nil }
-        if !live.isOpen {
-            var tx = makeTx(at: now)
-            let handled = globalOnKey(&state, event, &tx)
-            Tx.took(handled, &tx)
-            if handled {
-                applyTx(tx, at: now, markDirtyIfNotLiveOnly: true)
-            }
-            return handled
+    /// Route all app-level input method callbacks through the same stage state as
+    /// onKey. Standalone stories have no app-typed keyboard target.
+    internal var routedAppIme: ((inout State, Ime, inout Tx) -> Bool)? {
+        guard let hook = onIme else { return nil }
+        guard let live = playgroundLive, live.isOpen else { return hook }
+        return { state, event, tx in
+            guard live.stageHears(state) else { return false }
+            return live.withKeyState(appState: &state) { hook(&$0, event, &tx) } ?? false
         }
-        var tx = makeTx(at: now)
-        let result = live.withKeyState(appState: &state) { keyState in
-            globalOnKey(&keyState, event, &tx)
-        }
-        guard let handled = result else { return false }
-        Tx.took(handled, &tx)
-        if handled {
-            applyTx(tx, at: now, markDirtyIfNotLiveOnly: true)
-        }
+    }
+
+    /// Capture, release and normal app key callbacks share a single target.
+    internal func withAppKeyState(_ body: (inout State) -> Bool) -> Bool {
+        guard let live = playgroundLive, live.isOpen else { return body(&turnState) }
+        return live.withKeyState(appState: &turnState, body) ?? false
+    }
+
+    internal func playgroundAppKey(_ event: KeyEvent, isRepeat: Bool, at now: Double) -> Bool {
+        guard let globalOnKey else { return false }
+        var tx = makeKeyTx(at: now, physicalKey: inputMachines.activePhysicalKey, isRepeat: isRepeat)
+        tx.mods = event.mods
+        let taken = withAppKeyState { globalOnKey(&$0, event, &tx) }
+        let handled = Tx.took(taken, &tx)
+        applyTx(tx, at: now, markDirtyIfNotLiveOnly: handled, liveOnlyLabel: "onKey")
         return handled
     }
 
@@ -925,26 +1148,29 @@ extension Runtime {
         at now: Double,
         why: UInt16 = CommitWhy.input
     ) -> Bool {
-        // Handle Playground size picker target cleanly without colliding with AppState
-        var testTx = Tx()
-        var chromeMarker: Any = PlaygroundSizePopupTarget()
-        body(&chromeMarker, &testTx)
+        guard let live = playgroundLive else { return false }
+        // Both toolbar pickers belong to the chrome, even when a story owns the stage state.
+        var testTx = makeTx(at: now)
+        var chromeMarker: Any = PlaygroundChromePopupTarget()
+        withPanicScope { body(&chromeMarker, &testTx) }
+        if absorbPanic(&testTx, phase: .handler, at: now) { return true }
         let hasChromeRequests =
             (testTx.runtimeActions["playgroundInternalRequests"] != nil) ||
             (testTx.runtimeActions["playgroundRequests"] != nil) ||
             testTx.isForceCommitRequested ||
             testTx.settleRequested
-        if let live = playgroundLive, hasChromeRequests || !(chromeMarker is PlaygroundSizePopupTarget) {
+        if hasChromeRequests || !(chromeMarker is PlaygroundChromePopupTarget) {
             applyTx(testTx, at: now, why: why)
-            live.enqueue([])
             applyPlaygroundIfNeeded(at: now)
             dirtyCommit(at: now, why: why)
             return true
         }
 
-        if let live = playgroundLive, live.isOpen {
-            var tx = Tx()
-            if live.withErasedStageState(tx: &tx, body) {
+        if live.isOpen {
+            var tx = makeTx(at: now)
+            let handled = withPanicScope { live.withErasedStageState(tx: &tx, body) }
+            if absorbPanic(&tx, phase: .handler, at: now) { return true }
+            if handled {
                 applyTx(tx, at: now, markDirtyIfNotLiveOnly: true, why: why)
                 dirtyCommit(at: now, why: why)
                 return true
@@ -955,9 +1181,8 @@ extension Runtime {
 
     // MARK: - Testing Helpers (`playground/testing.rs`)
 
-    /// Queues a request and renders two zero-dt frames so stage & immediate `'r'` steps settle.
+    /// Apply the queued request on frame one. Frame two polls immediate steps at the same time.
     internal func settlePlayground() {
-        applyPlaygroundIfNeeded(at: currentTime)
         _ = frame(at: currentTime)
         _ = frame(at: currentTime)
     }
@@ -969,13 +1194,16 @@ extension Runtime {
         }
         if let story {
             guard let idx = live.findStory(story) else {
-                let avail = (0..<live.count).map { live.path(of: $0) }
+                let avail = live.order.map { live.path(of: $0) }
                 throw PlaygroundLookupError.unknownStory(name: story, available: avail)
             }
             if let variant {
                 _ = try live.pickVariant(variant, for: idx)
             }
             live.enqueue(.openAt(story, variant: variant))
+        } else if let variant {
+            _ = try live.pickVariant(variant, for: live.selected)
+            live.enqueue(.openAt(live.path(of: live.selected), variant: variant))
         } else {
             live.enqueue(.open)
         }
@@ -987,9 +1215,9 @@ extension Runtime {
         guard let live = playgroundLive, live.isOpen else {
             throw PlaygroundLookupError.unknownStory(name: String(key), available: [])
         }
-        let lower = Character(key.lowercased())
+        let lower = playgroundLetter(key)
         guard let req = live.triggerRequest(for: lower) else {
-            let avail = live.triggers().map { "\($0.key) (\($0.label))" }
+            let avail = live.triggers().map { "'\($0.key)' (\($0.label))" }
             throw PlaygroundLookupError.unknownVariant(name: String(key), story: live.path(of: live.selected), available: avail)
         }
         live.enqueue(req)
@@ -1009,7 +1237,13 @@ extension Runtime {
         return live.currentStageState(as: type)
     }
 
-    /// Returns the `ElementInfo` for `key` inside the active playground stage only.
+    /// The environment visible inside the current stage, including its appearance override.
+    public func playgroundEnv() -> Env? {
+        guard let live = playgroundLive, live.isOpen else { return nil }
+        let dark = live.dark ?? live.isDark(appState: state, systemDark: systemDark)
+        return Env(systemDark: dark, scale: pixelScale)
+    }
+
     internal func playgroundDispatchFocus(
         _ focused: Bool,
         hook: (inout State, Bool, inout Tx) -> Void,
@@ -1018,19 +1252,19 @@ extension Runtime {
         guard let live = playgroundLive, live.isOpen, var scene = live.currentScene else {
             return false
         }
-        var tx = Tx()
-        hook(&scene.state, focused, &tx)
+        var tx = makeTx(at: now)
+        withPanicScope { hook(&scene.state, focused, &tx) }
         live.currentScene = scene
+        if absorbPanic(&tx, phase: .handler, at: now) { return true }
         applyTx(tx, at: now, why: CommitWhy.dirty)
         dirtyCommit(at: now)
         return true
     }
 
+    /// Look up a currently mounted element within the active stage by key or path.
     public func playgroundElement(_ key: String) -> ElementInfo? {
         guard let live = playgroundLive, live.isOpen else { return nil }
-        let all = elements()
-        guard let idx = Self.stageElementIndex(in: all, key: key) else { return nil }
-        return all[idx]
+        return stageElement(in: elements(), key: key)
     }
 
     /// Number of key presses executed by `Play.press` across the playground's lifetime.

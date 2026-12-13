@@ -824,29 +824,33 @@ extension FillParams {
     /// Swift source that rebuilds these params as `Fx.fill(FillParams(...))`, written against the closest preset.
     public func toSwift() -> String {
         let info = self.info
-        var best: (count: Int, preset: FxPreset, diff: [String])?
+        // Count differences before serializing. Keep the first preset on
+        // ties and format each changed value only for the chosen style.
+        var best: (count: Int, preset: FxPreset, base: FillStyle)?
         for preset in info.presets {
             let base = preset.style()
-            var diff: [String] = []
-            for param in info.params {
-                guard let val = style.getParam(param.id),
-                      base.getParam(param.id) != val else { continue }
-                let field = Self.swiftFieldName(param.id)
-                let lit = Self.swiftLiteral(val, param: param)
-                diff.append("p.\(field) = \(lit)")
+            var count = 0
+            for param in info.params where style.getParam(param.id) != base.getParam(param.id) {
+                count += 1
+                if let best, count >= best.count { break }
             }
-            if best == nil || diff.count < best!.count {
-                best = (diff.count, preset, diff)
+            if best == nil || count < best!.count {
+                best = (count, preset, base)
+                if count == 0 { break }
             }
         }
-        guard let (_, preset, diff) = best else {
+        guard let (count, preset, base) = best else {
             return "Fx.fill(FillParams(\(Self.swiftCaseName(style))(/* ... */)))"
         }
-        let styleExpr: String
-        if diff.isEmpty {
-            styleExpr = preset.swiftCode
-        } else {
-            styleExpr = "{ var p = \(preset.swiftCode); \(diff.joined(separator: "; ")); return p }()"
+        var styleExpr = preset.swiftCode
+        if count > 0 {
+            styleExpr = "{ var p = " + preset.swiftCode
+            styleExpr.reserveCapacity(styleExpr.utf8.count + count * 26 + 14)
+            for param in info.params {
+                guard let value = style.getParam(param.id), value != base.getParam(param.id) else { continue }
+                styleExpr += "; p.\(Self.swiftFieldName(param.id)) = \(Self.swiftLiteral(value, param: param))"
+            }
+            styleExpr += "; return p }()"
         }
         var expr = "FillParams(\(Self.swiftCaseName(style))(\(styleExpr)))"
         if border != 0.0 {
@@ -905,13 +909,23 @@ extension FillParams {
         case .color(let c):
             return String(format: "rgb(0x%06x)", c.hex())
         case .colors(let stops):
-            let hexes = stops.colors.map { String(format: "0x%06x", $0.hex()) }.joined(separator: ", ")
-            return "Stops.hex([\(hexes)])"
+            var out = "Stops.hex(["
+            out.reserveCapacity(13 + stops.count * 10)
+            for (index, color) in stops.enumerated() {
+                if index > 0 { out += ", " }
+                out += String(format: "0x%06x", color.hex())
+            }
+            return out + "])"
         case .point(let p):
             return "SIMD2<Float>(\(swiftFloat(p.x)), \(swiftFloat(p.y)))"
         case .points(let pts):
-            let items = pts.map { "SIMD2<Float>(\(swiftFloat($0.x)), \(swiftFloat($0.y)))" }.joined(separator: ", ")
-            return "[\(items)]"
+            var out = "["
+            out.reserveCapacity(2 + pts.count * 26)
+            for (index, point) in pts.enumerated() {
+                if index > 0 { out += ", " }
+                out += "SIMD2<Float>(\(swiftFloat(point.x)), \(swiftFloat(point.y)))"
+            }
+            return out + "]"
         }
     }
 }

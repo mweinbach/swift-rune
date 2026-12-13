@@ -4,51 +4,46 @@ import Android
 #endif
 import RuneMotion
 
-internal enum SelectionEdgeScrollState: Equatable {
-    case idle
-    case running(attempt: EdgeScrollAttempt, scrollPath: String, last: Double, fromOffset: Double?, due: Double)
-    /// This frame stepped `scrollPath`, whose extent was `max`; the next step is attempt `next`,
-    /// or none when this one reached the end (`edge_scroll.rs::State::Laying`).
-    case laying(next: EdgeScrollAttempt?, scrollPath: String, last: Double, fromOffset: Double?, max: Double)
-    /// Held at an edge with nothing left to scroll that way (or whose last step moved nothing),
-    /// when its extent was `max`; waits without a wake for that extent to change (`State::AtEnd`).
-    case atEnd(scrollPath: String, max: Double)
-
-    /// Stepping, or about to step (not idle, nor resting at an end).
-    var isRunning: Bool {
-        switch self {
-        case .running, .laying: return true
-        case .idle, .atEnd: return false
-        }
-    }
-
-    var attempt: EdgeScrollAttempt? {
-        switch self {
-        case .idle, .atEnd: return nil
-        case .running(let attempt, _, _, _, _): return attempt
-        case .laying(let next, _, _, _, _): return next
-        }
-    }
-
-    var scrollPath: String? {
-        switch self {
-        case .idle: return nil
-        case .running(_, let p, _, _, _), .laying(_, let p, _, _, _), .atEnd(let p, _): return p
-        }
-    }
-
-    mutating func stop() {
-        self = .idle
-    }
+/// The innermost vertical and horizontal viewports may be different,
+/// for example a scrollable code line in a document.
+internal struct SelectionEdgeView: Equatable {
+    var path: String
+    var horizontal: Bool
+    var axis: Int { horizontal ? 0 : 1 }
 }
 
-/// Runtime-owned state for `El.selectable` text selection, drag tracking, pending `Tx` actions,
-/// per-path click runs, edge auto-scroll, and `onSelectionChange` release coalescing
-/// (`Sources/Rune/Runtime/Selection/*`).
+internal typealias SelectionEdgeScrollState = EdgeScrollPump<SelectionEdgeView>
+
+extension EdgeScrollPump where Key == SelectionEdgeView {
+    var isRunning: Bool { running }
+
+    var view: SelectionEdgeView? {
+        switch self {
+        case .idle: nil
+        case .running(_, let keys, _, _, _), .laying(_, let keys, _, _, _): keys[0]
+        case .atEnd(let rest): rest[0]?.key
+        }
+    }
+
+    var scrollPath: String? { view?.path }
+
+    /// Preserve Swift's vertical state constructor.
+    static func atEnd(scrollPath: String, max: Double) -> Self {
+        .atEnd([Rest(key: SelectionEdgeView(path: scrollPath, horizontal: false), maximum: max)])
+    }
+
+    mutating func stop() { self = .idle }
+}
+
 internal struct RuntimeSelectionState {
+    // A selected streaming label can catch up by many updates on release.
+    // Land its new bounds once without changing later authored motion.
+    var unfrozenIds: Set<NodeId> = []
     var coordinator = SelectionCoordinator()
     var isDraggingSelection: Bool = false
     var dragStartPos: Vec2 = .zero
+    var armedForDrift: PendingTextSelection?
+    var lastClickTouch = false
     var suppressedClickOnRelease: Bool = false
     var isDispatchingSelectionChanges: Bool = false
     var lastDispatchedDragging: Bool = false
@@ -60,8 +55,31 @@ internal struct RuntimeSelectionState {
     var clickCount: Int = 0
     var edgeScrollSeq = EdgeScrollSeq()
     var edgeScroll: SelectionEdgeScrollState = .idle
-    var lastCommittedMarkedTexts: [SelectionMark] = []
+    var lastCommittedMarkedTexts: [SelectionMark] = [] {
+        didSet {
+            if !lastCommittedMarkedTexts.isEmpty || !marksByPath.isEmpty {
+                marksByPath = Dictionary(grouping: lastCommittedMarkedTexts) { TextUTF8Key($0.path) }
+            }
+        }
+    }
+    private var marksByPath: [TextUTF8Key: [SelectionMark]] = [:]
+
+    func marks(at path: String) -> [SelectionMark]? {
+        marksByPath.isEmpty ? nil : marksByPath[TextUTF8Key(path)]
+    }
     var pendingFollowCaret: Bool = false
+    var inputKeyCheck: TextEdit.CaretFollowCheck?
+    var caretAffinity: TextAffinity = .downstream
+    var caretGoalX: Float?
+    var keyboardExtended = false
+    var pendingBrowse = PendingBrowse()
+
+    mutating func resetCaretMovement() {
+        pendingBrowse.step(.cancel)
+        caretGoalX = nil
+        caretAffinity = .downstream
+        keyboardExtended = false
+    }
     /// Hashes of mounted rows strictly between the selection's anchor and focus in a virtual
     /// list (`phase.rs::TextSel::mounted_between`). A new selection clears it in place and keeps
     /// its buckets; with nothing selected it's empty.
@@ -72,14 +90,15 @@ internal struct RuntimeSelectionState {
         clickCount = 0
     }
 
-    mutating func notePrimaryPress(path: String, at pos: Vec2, now: Double, interval: Double) -> Int {
-        if path == lastClickPath && PressRun.follows(then: lastClickTime, was: lastClickPos,
-                                                    now: now, point: pos, interval: interval) {
+    mutating func notePrimaryPress(path: String, at pos: Vec2, now: Double, interval: Double, touch: Bool = false) -> Int {
+        if path == lastClickPath && lastClickTouch == touch &&
+            PressRun.follows(then: lastClickTime, was: lastClickPos, now: now, point: pos, interval: interval, touch: touch) {
             clickCount = min(clickCount + 1, 3)
         } else {
             clickCount = 1
         }
         lastClickPath = path
+        lastClickTouch = touch
         lastClickTime = now
         lastClickPos = pos
         return clickCount
@@ -115,19 +134,37 @@ private struct SelectableBand {
 }
 
 public extension Runtime {
+    /// This is also called while dragging and by the presenter. Resolve
+    /// the two endpoint rows only, even if the selection spans a large file.
+    internal func hasNonemptySelection() -> Bool {
+        if let active = selectionState.coordinator.phase.selection, active.hostOwned {
+            return active.far != nil || active.focus != active.anchor
+        }
+        guard let s = selectionState.coordinator.phase.selection, let anchor = selectionHolderEnd(),
+              let focus = focusHolderEnd(anchor) else { return false }
+        if anchor != focus { return true }
+        let lo = min(s.anchor, s.focus), hi = max(s.anchor, s.focus)
+        return lo < hi && hi <= anchor.text.utf8.count
+    }
+
     /// Current `TextSelection` snapshot across mounted `El.selectable` elements (`Runtime::selection`).
     /// A selection reaching virtual rows that aren't mounted is collected across them, building
     /// those rows on demand within `VirtualCopyLimits` (`collect_virtual_selection`).
     func currentTextSelection() -> TextSelection? {
         guard selectionState.coordinator.phase.selection != nil else { return nil }
-        if selectionSpansUnmounted() { return collectVirtualSelection(base: nil) }
+        if selectionSpansUnmounted() || selectionState.coordinator.phase.selection?.hostOwned == true {
+            if let supplied = documentSelection(pieces: true)?.explicitRead() { return supplied }
+            return collectVirtualSelection(base: nil)
+        }
         return selectionState.coordinator.currentSelection(in: selectableSnapshotsWithVirtuals())
     }
 
     /// Plain joined text of the active `El.selectable` selection without `El.selectionCopy`
     /// overrides (`Runtime::selected_text`).
     func selectedText() -> String? {
-        guard let text = currentTextSelection()?.text, !text.isEmpty else { return nil }
+        let selection = selectionSpansUnmounted() || selectionState.coordinator.phase.selection?.hostOwned == true
+            ? collectVirtualSelection(base: nil, mountedOnly: false, textOnly: true) : currentTextSelection()
+        guard let text = selection?.text, !text.isEmpty else { return nil }
         return text
     }
 
@@ -137,7 +174,10 @@ public extension Runtime {
     /// return value (including `nil` for plain text only) is used; otherwise the drawn HTML is kept
     /// beside the provider's text by default (`7b5713bd4`).
     func copySelectionContent() -> (text: String, html: String?)? {
-        if selectionSpansUnmounted() { return copyVirtualContent() }
+        if let document = documentSelection(pieces: false), let supplied = document.provider?.read(document.range) {
+            return (supplied, nil)
+        }
+        if selectionSpansUnmounted() || selectionState.coordinator.phase.selection?.hostOwned == true { return copyVirtualContent() }
         let snaps = selectableSnapshotsWithVirtuals()
         guard let sel = selectionState.coordinator.currentSelection(in: snaps),
               let firstSel = sel.texts.first,
@@ -297,6 +337,13 @@ public extension Runtime {
                 }
             }
             let links = node.el.textLinks.map { CopyHTMLBuilder.LinkRun(byteRange: displayed($0.byteRange), id: $0.id) }
+            // Rich copy retains the semantic strike for every visual line style.
+            // Underlines and overlines alone carry no deletion semantics.
+            var strikes = node.el.elStrikes.map { displayed($0.byteRange) }
+            for line in node.el.textDecorations where line.line == .strikethrough {
+                let range = displayed(line.range)
+                if !range.isEmpty { strikes.append(range) }
+            }
             return CopyHTMLBuilder.NodeSnapshot(
                 parentIndex: node.parentIndex,
                 roleRaw: node.el.role.rawValue,
@@ -310,7 +357,7 @@ public extension Runtime {
                 baseMonospace: node.el.textStyle.family.isMonospace,
                 spans: spans,
                 links: links,
-                strikes: node.el.elStrikes.map { displayed($0.byteRange) },
+                strikes: strikes,
                 uncopied: content?.uncopied ?? []
             )
         }
@@ -333,14 +380,14 @@ private enum VirtualEndpointPos {
 
 internal extension Runtime {
     func selectableNodeText(_ node: FlatNode) -> String? {
-        selectionAllowed(node.index) ? node.el.selectableContent?.displayed : nil
+        selectionAllowed(node.index) && isSelectionEnabledInSubtree(at: node.index) ? node.el.selectableContent?.displayed : nil
     }
 
     func selectableSnapshots() -> [SelectableNodeSnapshot] {
         var out: [SelectableNodeSnapshot] = []
         out.reserveCapacity(flatNodes.count)
         for node in flatNodes {
-            let allowed = selectionAllowed(node.index)
+            let allowed = selectionAllowed(node.index) && isSelectionEnabledInSubtree(at: node.index)
             let content = allowed ? node.el.selectableContent : nil
             let isSel = allowed && !node.el.isSecure && node.el.handlers.editLens == nil && node.el.isSelectable
             let copyBreaks = node.el.copyBreaksPair
@@ -381,9 +428,20 @@ internal extension Runtime {
                 // During a commit, pinned and entering rows read the same memo geometry.
                 built = buildIndexed(rowSource)
             } else {
+                // Copy and span probes are transient. Only actual selection
+                // pins should be able to invalidate an enclosing memo.
+                let touched = pinned && rowSource.deferredReads != nil ? MemoScope.TouchedIdsBox() : nil
                 let row = MemoScope.enterVirtualRow(
-                    cache: MemoCache(), envHash: lastViewMemoEnvHash, pass: 1
-                ) { rowSource.build(state, rowIndex) }
+                    cache: MemoCache(), envHash: lastViewMemoEnvHash, pass: 1, touchedIdsOut: touched
+                ) {
+                    if let deferred = rowSource.deferredReads, pinned {
+                        return deferred.record { rowSource.build(state, rowIndex) }.0
+                    }
+                    return rowSource.build(state, rowIndex)
+                }
+                if let touched {
+                    rowSource.deferredReads?.insert(touched.reads.including(touched.trackedReads), at: rowIndex)
+                }
                 built = rowSource.keyed(row, storageKey: rowKey)
             }
             if pinned { src.pinnedRows.rows[cacheKey] = built }
@@ -688,11 +746,19 @@ internal extension Runtime {
         guard !node.effectiveInert, let rawText = node.el.selectableAuthoredText, !rawText.isEmpty else { return 0 }
         let rect = preferLayoutRects ? node.targetRect : (presentedRectByPath[node.path] ?? node.targetRect)
         let sc = preferLayoutRects ? Vec2(1, 1) : (presentedScales[node.path] ?? Vec2(1, 1))
-        let resolvedText = ElDisplayResolver.resolveText(el: node.el, rawText: rawText, isSecure: false)
+        if let page = node.el._cold?.positionedTextPayload {
+            let transform = PositionedTransform.pageBox(page, inset: textInsets(node), rect: rect, scale: sc)
+            let local = hitGeometryByPath[node.path]?.turn?.unturn(windowPos) ?? windowPos
+            guard let source = transform.toSource(local.x, local.y) else { return 0 }
+            return page.hit(x: source[0], y: source[1]).caretByte
+        }
         // A text wraps at its layout width, `w * scale + FIT_SLACK` device px, as it laid out and
         // paints (`relayout::lay_out_text`, #948).
-        let layoutInnerW = max(0, node.targetRect.width - node.el.layout.padding.left - node.el.layout.padding.right)
-        let wrapWidth = TextBoxGeometry.wrapWidth(layoutInnerW, scale: pixelScale)!
+        let inset = textInsets(node)
+        let layoutInnerW = max(0, node.targetRect.width - inset.left - inset.right)
+        let resolvedText = ElDisplayResolver.resolveText(el: node.el, rawText: rawText, isSecure: false,
+            innerHeight: max(0, node.targetRect.height - inset.top - inset.bottom))
+        let wrapWidth = resolvedText.style.layoutWrapWidth(layoutInnerW, scale: pixelScale)!
         let shaped = resolvedText.shape(
             using: textSystem,
             maxWidth: wrapWidth,
@@ -701,12 +767,18 @@ internal extension Runtime {
             bypassCache: node.el.isSecure
         )
         let unturned = hitGeometryByPath[node.path]?.turn?.unturn(windowPos) ?? windowPos
-        let drawnInnerW = max(0, rect.width - (node.el.layout.padding.left + node.el.layout.padding.right) * sc.x)
+        let drawnInnerW = max(0, rect.width - (inset.left + inset.right) * sc.x)
         let offsetX = TextBoxGeometry.inlineOffset(align: node.el.textStyle.align,
             wrap: resolvedText.truncateFade ? .noWrap : resolvedText.style.wrap, shaped: shaped,
             innerWidth: drawnInnerW, textScale: sc.x, pixelScale: pixelScale)
-        let localX = (unturned.x - (rect.x + node.el.layout.padding.left * sc.x + offsetX)) / max(1e-4, sc.x)
-        let localY = (unturned.y - (rect.y + node.el.layout.padding.top * sc.y)) / max(1e-4, sc.y)
+        let localX = (unturned.x - (rect.x + inset.left * sc.x + offsetX)) / max(1e-4, sc.x)
+        let localY = (unturned.y - (rect.y + inset.top * sc.y)) / max(1e-4, sc.y)
+        for replacement in resolvedText.inlineReplacements(in: shaped, using: textSystem, pixelScale: pixelScale) {
+            let box = replacement.rect
+            if localX >= box.x && localX <= box.x + box.z && localY >= box.y && localY <= box.y + box.w {
+                return localX < box.x + box.z * 0.5 ? replacement.content.lowerBound : replacement.content.upperBound
+            }
+        }
         let drawnRaw = textSystem.hitTestUTF8Offset(in: shaped, localX: localX, localY: localY, pixelScale: pixelScale)
         let raw = shaped.elided?.contentOffset(forDrawn: drawnRaw) ?? drawnRaw
         return SelectionMath.floorCharBoundary(in: resolvedText.displayedText, offset: raw)
@@ -748,9 +820,11 @@ internal extension Runtime {
         at now: Double
     ) {
         guard button == .primary else { return }
+        selectionState.armedForDrift = nil
         if preservesTextSelectionInChain(hitInteractiveNode) {
             return
         }
+        selectionState.resetCaretMovement()
         if hitInteractiveNode?.el.handlers.editLens != nil {
             selectionState.clearClicks()
             selectionState.edgeScroll.stop()
@@ -765,15 +839,22 @@ internal extension Runtime {
             }
             return
         }
-        let sHitNode = selectableHitNode(at: pos)
+        let direct = selectableHitNode(at: pos)
+        let marker = direct == nil ? selectionMarkerAnchor(at: pos) : nil
+        let sHitNode = direct ?? marker
         let qualifies: Bool = {
             guard let sHitNode else { return false }
-            guard let interactive = hitInteractiveNode else { return true }
+            guard marker == nil, let interactive = hitInteractiveNode else { return true }
             return sHitNode.path == interactive.path || sHitNode.path.hasPrefix(interactive.path + "/")
         }()
         guard qualifies, let sNode = sHitNode, let content = selectableNodeText(sNode), !content.isEmpty else {
             selectionState.clearClicks()
             selectionState.edgeScroll.stop()
+            if currentPointerTelemetry.kind != .touch && armGroupSpace(at: pos, interactive: hitInteractiveNode) {
+                if cxSettings.selectionRectsReadByView { dirtyCommit(at: now, external: false, why: CommitWhy.input) }
+                dispatchSelectionChanges(at: now)
+                return
+            }
             if selectionState.coordinator.phase.selection != nil {
                 selectionState.coordinator.phase.clear()
                 syncSelectionPins()
@@ -787,8 +868,9 @@ internal extension Runtime {
             return
         }
 
-        let offset = selectableHitOffset(node: sNode, windowPos: pos)
-        let clicks = selectionState.notePrimaryPress(path: sNode.path, at: pos, now: now, interval: doubleClickInterval)
+        let offset = marker == nil ? selectableHitOffset(node: sNode, windowPos: pos) : 0
+        let touch = currentPointerTelemetry.kind == .touch
+        let clicks = selectionState.notePrimaryPress(path: sNode.path, at: pos, now: now, interval: doubleClickInterval, touch: touch)
         let snaps = selectableSnapshots()
         let sSnapIdx = snaps.firstIndex(where: { $0.path == sNode.path })
         let sGroup = sSnapIdx.flatMap { SelectAllResolver.groupPath(forNodeAt: $0, in: snaps) }
@@ -832,7 +914,11 @@ internal extension Runtime {
         }
 
         let unit = SelectionUnit.forClickCount(clicks)
-        let origin = SelectionMath.unitRange(in: content, at: offset, unit: unit, uncopied: sNode.el.selectableContent?.uncopied ?? [])
+        var origin = SelectionMath.unitRange(in: content, at: offset, unit: unit, uncopied: sNode.el.selectableContent?.uncopied ?? [])
+        if unit == .word {
+            origin = SelectionMath.withTrailingSpace(in: content, range: origin,
+                                                      enabled: trailingSpaceOnDoubleClickFor(sNode.index))
+        }
         let initialSel = ActiveSelection(
             path: sNode.path,
             content: content,
@@ -844,11 +930,16 @@ internal extension Runtime {
             // Inside an onDrag/dragOut container, clicks place word/paragraph selection while drags move the row.
             selectionState.coordinator.phase.place(initialSel)
             selectionState.isDraggingSelection = false
+        } else if clicks == 1 && (marker != nil || (!touch && hitInteractiveNode?.el.handlers.clickSlop != nil)
+            || (!sNode.el.textLinks.isEmpty && linkIndex(atPath: sNode.path, at: pos) != nil)) {
+            armTextSelection(initialSel, kind: marker == nil ? .held : .marker, at: pos,
+                             touch: touch, slop: hitInteractiveNode?.el.handlers.clickSlop)
         } else {
             selectionState.coordinator.phase.startDrag(selection: initialSel, unit: unit)
             selectionState.isDraggingSelection = true
             selectionState.dragStartPos = pos
         }
+        if touch && clicks >= 2 { selectionState.coordinator.touchSelectionRevision &+= 1 }
         sealBetween()
         selectionState.suppressedClickOnRelease = false
         if cxSettings.selectionRectsReadByView {
@@ -857,57 +948,47 @@ internal extension Runtime {
         dispatchSelectionChanges(at: now)
     }
 
-    func handleSelectableSecondaryClick(at pos: Vec2, at now: Double) {
-        guard let sNode = selectableHitNode(at: pos),
+    func handleSelectableSecondaryClick(at pos: Vec2, fromTouch: Bool = false, target: Int? = nil, at now: Double) {
+        let targetNode = target.flatMap { selectableLive($0) ? flatNodes[$0] : nil }
+        guard let sNode = targetNode ?? selectableHitNode(at: pos),
               let content = selectableNodeText(sNode),
               !content.isEmpty else {
             return
         }
         #if os(macOS)
-        let offset = selectableHitOffset(node: sNode, windowPos: pos)
-        let activeRange = currentTextSelection()?.texts.first(where: { $0.path == sNode.path })?.range
-        let outsideCurrent = activeRange.map { offset < $0.lowerBound || offset >= $0.upperBound } ?? true
-        if outsideCurrent {
-            let word = SelectionMath.unitRange(in: content, at: offset, unit: .word, uncopied: sNode.el.selectableContent?.uncopied ?? [])
-            selectionState.clearClicks()
-            selectionState.isDraggingSelection = false
-            selectionState.edgeScroll.stop()
-            selectionState.coordinator.phase.place(ActiveSelection(
-                path: sNode.path,
-                content: content,
-                anchor: word.0,
-                focus: word.1,
-                origin: word
-            ))
-            sealBetween()
-            let snaps = selectableSnapshots()
-            if let sIdx = snaps.firstIndex(where: { $0.path == sNode.path }) {
-                let sUnit = SelectAllResolver.groupPath(forNodeAt: sIdx, in: snaps) ?? sNode.path
-                selectionState.coordinator.pick.noteClick(groupPath: sUnit)
-            }
-            dirtyCommit(at: now, external: false, why: CommitWhy.input)
-            dispatchSelectionChanges(at: now)
-        }
+        let selectsWord = true
+        #else
+        let selectsWord = textMenus || fromTouch
         #endif
-
-        let copyContent = copySelectionContent()
-        let menu = PopupMenu().item(
-            "copy",
-            "Copy",
-            enabled: copyContent != nil,
-            keyEquivalent: "mod+c"
-        )
-        enqueuePopupRequest(ErasedPopupRequest(
-            menu: menu,
-            anchor: .point(pos.x, pos.y),
-            onPick: { _, picked, tx in
-                if picked == "copy", let copyContent {
-                    let cb = ClipboardContent(copyContent.text, html: copyContent.html)
-                    tx.runtimeActions["richClipboardWrite"] = RichClipboardPayload(content: cb)
+        if selectsWord {
+            let offset = selectableHitOffset(node: sNode, windowPos: pos)
+            let activeRange = computeActiveSelectionRangesByPath()[sNode.path]
+            let outsideCurrent = activeRange.map { offset < $0.lowerBound || offset >= $0.upperBound } ?? true
+            if outsideCurrent {
+                let word = SelectionMath.unitRange(in: content, at: offset, unit: .word, uncopied: sNode.el.selectableContent?.uncopied ?? [])
+                selectionState.clearClicks()
+                selectionState.isDraggingSelection = false
+                selectionState.edgeScroll.stop()
+                selectionState.coordinator.phase.place(ActiveSelection(
+                    path: sNode.path,
+                    content: content,
+                    anchor: word.0,
+                    focus: word.1,
+                    origin: word
+                ))
+                if fromTouch { selectionState.coordinator.touchSelectionRevision &+= 1 }
+                sealBetween()
+                let snaps = selectableSnapshots()
+                if let sIdx = snaps.firstIndex(where: { $0.path == sNode.path }) {
+                    let sUnit = SelectAllResolver.groupPath(forNodeAt: sIdx, in: snaps) ?? sNode.path
+                    selectionState.coordinator.pick.noteClick(groupPath: sUnit)
                 }
+                dirtyCommit(at: now, external: false, why: CommitWhy.input)
+                dispatchSelectionChanges(at: now)
             }
-        ))
-        popupNeedsLayout = true
+        }
+        if fromTouch && hasNonemptySelection() { slice2State.touchFinger?.holdSelectedText = true }
+        enqueueSelectionCopyMenu(copySelectionContent(), at: pos)
         dirtyCommit(at: now, why: CommitWhy.input)
     }
 
@@ -917,13 +998,28 @@ internal extension Runtime {
             selectionState.edgeScroll.stop()
             return false
         }
-        guard selectionState.isDraggingSelection,
-              case .dragging(var sel, let unit) = selectionState.coordinator.phase else {
+        let arm = selectionState.armedForDrift
+        var sel: ActiveSelection
+        let unit: SelectionUnit
+        let holder: SelectionEndRef?
+        if let arm {
+            if arm.kind != .marker && PressRun.withinDragSlop(selectionState.dragStartPos, pos, touch: arm.touch, clickSlop: arm.slop) {
+                selectionState.edgeScroll.stop()
+                return false
+            }
+            sel = arm.start
+            unit = .character
+            holder = liveNode(arm.start.path).flatMap(mountedSelectionEnd)
+        } else if selectionState.isDraggingSelection, case .dragging(let active, let u) = selectionState.coordinator.phase {
+            sel = active
+            unit = u
+            holder = selectionHolderEnd()
+        } else {
             selectionState.edgeScroll.stop()
             return false
         }
-        // `selection_drag`: the selection's own text, resolved by its row identity first.
-        guard let h = selectionHolderEnd() else {
+        guard let h = holder else {
+            selectionState.armedForDrift = nil
             selectionState.isDraggingSelection = false
             selectionState.edgeScroll.stop()
             clearTextSelectionPhase()
@@ -936,7 +1032,7 @@ internal extension Runtime {
         let anchorMountedIdx = h.mountedIdx
         let anchorGroup = h.groupPath.flatMap { nodeByPath[$0] != nil ? $0 : nil }
         let anchorOrder = selectionTreeOrder(of: h)
-        updateSelectableEdgeScrollOnMove(pos: pos, holder: h, at: now)
+        if arm == nil { updateSelectableEdgeScrollOnMove(pos: pos, holder: h, at: now) }
 
         let resolvedTarget: (idx: Int, offset: Int)?
         if let gPath = anchorGroup {
@@ -976,6 +1072,11 @@ internal extension Runtime {
         // what it read and re-pins; another seals the texts between.
         let targetPath = flatNodes[targetIdx].path
         let sameFar = reachesAnchor ? sel.far == nil : sel.far?.path == targetPath
+        if arm != nil {
+            guard !reachesAnchor || ends.anchor != ends.focus else { return false }
+            selectionState.armedForDrift = nil
+            selectionState.isDraggingSelection = true
+        }
         if (sel.anchor, sel.focus) != (ends.anchor, ends.focus) || !sameFar {
             sel.anchor = ends.anchor
             sel.focus = ends.focus
@@ -985,14 +1086,15 @@ internal extension Runtime {
                 sel.far = SelectionFar(path: targetPath, content: targetContent)
             }
             selectionState.coordinator.phase.startDrag(selection: sel, unit: unit)
-            if sameFar {
+            if sameFar && arm == nil {
                 syncSelectionPins()
             } else {
                 sealBetween()
             }
+            if arm != nil { updateSelectableEdgeScrollOnMove(pos: pos, holder: h, at: now) }
         }
-        if hypot(pos.x - selectionState.dragStartPos.x, pos.y - selectionState.dragStartPos.y) > 4.0,
-           selectedText() != nil {
+        if !inputMachines.insideHeldSlop(selectionState.dragStartPos, pos),
+           hasNonemptySelection() {
             selectionState.suppressedClickOnRelease = true
         }
         if cxSettings.selectionRectsReadByView {
@@ -1004,6 +1106,15 @@ internal extension Runtime {
 
     func handleSelectablePointerUp(at pos: Vec2, button: PointerButton, at now: Double) -> Bool {
         selectionState.edgeScroll.stop()
+        if button == .primary, selectionState.armedForDrift != nil {
+            _ = handleSelectablePointerMove(to: pos, mods: .none, at: now)
+            if let arm = selectionState.armedForDrift {
+                selectionState.armedForDrift = nil
+                if let prior = arm.prior { selectionState.coordinator.phase.place(prior) }
+                syncSelectionPins()
+                dispatchSelectionChanges(at: now)
+            }
+        }
         guard button == .primary, selectionState.isDraggingSelection else {
             return false
         }
@@ -1013,7 +1124,7 @@ internal extension Runtime {
         selectionState.edgeScroll.stop()
         guard selectionState.isDraggingSelection else { return false }
         selectionState.isDraggingSelection = false
-        let suppressClick = selectionState.suppressedClickOnRelease && selectedText() != nil
+        let suppressClick = selectionState.suppressedClickOnRelease && hasNonemptySelection()
         selectionState.suppressedClickOnRelease = false
         selectionState.coordinator.phase.endDrag()
         if cxSettings.selectionRectsReadByView {
@@ -1027,13 +1138,13 @@ internal extension Runtime {
         if let fPath = focusedPath, focusedInputElement(at: fPath)?.handlers.editLens != nil {
             return false
         }
-        let plain = ev.mods.primaryCommand && ev.mods.primaryAlone && !ev.mods.shift
-        guard plain else { return false }
-
-        let isC = ev.key == .command("c") || ev.key == .text("c") || ev.key == .text("C")
-        let isA = ev.key == .command("a") || ev.key == .text("a") || ev.key == .text("A")
+        guard ChordBits.held(ev.mods, platform: keyPlatform) == ChordBits.primary,
+              let command = ev.editCommandOn(keyPlatform) else { return false }
+        let isC = command == "c"
+        let isA = command == "a"
+        guard isC || isA else { return false }
         // A selection whose text went away goes before either key (`selection_key`).
-        if selectionState.coordinator.phase.selection != nil, selectionHolderEnd() == nil {
+        if selectionState.coordinator.phase.selection?.hostOwned == false, selectionHolderEnd() == nil {
             clearTextSelectionPhase()
             if isC { return false }
         }
@@ -1044,7 +1155,10 @@ internal extension Runtime {
         }
         if isA {
             guard selectAllKey() else { return false }
-            dirtyCommit(at: now, external: false, why: CommitWhy.input)
+            selectionState.resetCaretMovement()
+            if cxSettings.selectionRectsReadByView || cxSettings.caretReadByView {
+                dirtyCommit(at: now, external: false, why: CommitWhy.input)
+            }
             dispatchSelectionChanges(at: now)
             return true
         }
@@ -1102,6 +1216,12 @@ internal extension Runtime {
     }
 
     func computeActiveSelectionRangesByPath() -> [String: Range<Int>] {
+        if selectionState.coordinator.phase.selection?.hostOwned == true {
+            guard let (start, end) = virtualSelection()?.ordered() else { return [:] }
+            var map: [String: Range<Int>] = [:]
+            for (i, range) in hostMountedRanges(start, end) { map[flatNodes[i].path] = range }
+            return map
+        }
         guard selectionState.coordinator.phase.selection != nil,
               let current = selectionState.coordinator.currentRanges(in: selectableSnapshotsWithVirtuals(endsOnly: true)) else { return [:] }
         var map: [String: Range<Int>] = [:]
@@ -1123,6 +1243,8 @@ internal extension Runtime {
         pxScale: Float,
         localAlpha: Float,
         shaped: ShapedText,
+        marks: [SelectionMark]?,
+        markClip: SIMD4<Float>,
         emitMark: (SIMD4<Float>, SIMD4<Float>) -> Void,
         emitHighlight: (SIMD4<Float>, SIMD4<Float>, Float, Float) -> Void
     ) -> SelectablePaintInk? {
@@ -1138,40 +1260,27 @@ internal extension Runtime {
 
         // Custom marked ranges declared via `Cx.markTexts` paint square per-line boxes (`text_marks.rs`).
         if !selectionState.lastCommittedMarkedTexts.isEmpty,
-           let content = selectableNodeText(snap),
+           let marks, let content = el.markableDisplayedText,
            !content.isEmpty {
-            let markColor = (el.selectionColor ?? Tok.accent(0, dark: systemDark).alpha(0.28))
+            let markColor = (resolvedSelectionStyle(for: snap)?.pick(active: true).highlight
+                ?? el.selectionColor ?? systemAccent().selection(dark: systemDark))
                 .scaleAlpha(localAlpha)
                 .simd4(srgb: srgbBlend)
-            let utf8 = content.utf8
-            for mark in selectionState.lastCommittedMarkedTexts where mark.path == snap.path && !mark.range.isEmpty {
-                let lo = mark.range.lowerBound
-                let hi = mark.range.upperBound
-                guard lo >= 0, hi <= utf8.count, lo < hi,
-                      SelectionMath.floorCharBoundary(in: content, offset: lo) == lo,
-                      SelectionMath.floorCharBoundary(in: content, offset: hi) == hi else { continue }
-                let start = utf8.index(utf8.startIndex, offsetBy: lo)
-                let bytes = utf8[start..<utf8.index(start, offsetBy: hi - lo)]
-                guard bytes.elementsEqual(mark.text.utf8) else { continue }
-                let sub = mark.text
-                var lineStart = lo
-                for line in sub.split(separator: "\n", omittingEmptySubsequences: false) {
-                    let trimmedLen = line.hasSuffix("\r") ? line.utf8.count - 1 : line.utf8.count
-                    let lineEnd = lineStart + trimmedLen
-                    if lineStart < lineEnd {
-                        let markRects = textSystem.selectionRects(
-                            in: shaped,
-                            utf8Range: drawnRange(lineStart..<lineEnd),
-                            pixelScale: pxScale
+            for mark in marks where mark.matches(content) {
+                mark.forEachPaintRange { range in
+                    let boxes = textSystem.selectionRects(
+                        in: shaped, utf8Range: drawnRange(range), pixelScale: pxScale
+                    )
+                    for box in boxes {
+                        let rect = TextBoxGeometry.pixelRect(
+                            origin: SIMD2(textOriginX, textOriginY), box: box,
+                            k: SIMD2(scaleVec.x, scaleVec.y), pxScale: pxScale
                         )
-                        for r in markRects {
-                            emitMark(TextBoxGeometry.pixelRect(
-                                origin: SIMD2(textOriginX, textOriginY), box: r,
-                                k: SIMD2(scaleVec.x, scaleVec.y), pxScale: pxScale
-                            ), markColor)
+                        if rect.z > 0, rect.w > 0, rect.x + rect.z > markClip.x, rect.x < markClip.z,
+                           rect.y + rect.w > markClip.y, rect.y < markClip.w {
+                            emitMark(rect, markColor)
                         }
                     }
-                    lineStart += line.utf8.count + 1
                 }
             }
         }
@@ -1186,8 +1295,8 @@ internal extension Runtime {
         let style = resolvedSelectionStyle(for: snap)
         let picked = style?.pick(active: caretWindowFocused)
         let fallbackHl = caretWindowFocused
-            ? (el.selectionColor ?? Tok.accent(0, dark: systemDark).alpha(0.28))
-            : (el.selectionColor ?? Tok.accent(0, dark: systemDark).alpha(0.28)).scaleAlpha(0.55)
+            ? (el.selectionColor ?? systemAccent().selection(dark: systemDark))
+            : (el.selectionColor ?? systemAccent().selection(dark: systemDark)).scaleAlpha(0.55)
         let hlColor = (picked?.highlight ?? fallbackHl).scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
         let radiusPx = 2.0 * pxScale * scaleVec.x
         let reachPx = 40.0 * pxScale * scaleVec.x
@@ -1212,7 +1321,9 @@ internal extension Runtime {
             if !portalBroken, !nodes[pIdx].el.layout.scrollAxes.isEmpty {
                 let off = scrollOffsets[nodes[pIdx].path] ?? .zero
                 totalScroll.x += off.x
-                totalScroll.y += off.y
+                // A rebased list places mounted rows near its origin. Subtract
+                // only the camera residual when projecting caret geometry.
+                totalScroll.y += projectedScrollY(path: nodes[pIdx].path, offset: off)
             }
             if nodes[pIdx].el.anchor != nil {
                 portalBroken = true
@@ -1228,28 +1339,28 @@ internal extension Runtime {
         let ranges = computeActiveSelectionRangesByPath()
         guard !ranges.isEmpty else { return [] }
         let nodes = candidateNodes ?? flatNodes
-        let snaps = selectableSnapshots()
-        guard let sel = selectionState.coordinator.currentSelection(in: snaps) else { return [] }
-
         var boxes: [[Float]] = []
-        for item in sel.texts where !item.range.isEmpty {
-            let matchIdx = nodes.firstIndex { $0.path == item.path }
-                ?? nodes.firstIndex { SelectionMath.sameKeyedPath($0.path, item.path) }
-            guard let j = matchIdx, j < nodes.count else { continue }
-            let node = nodes[j]
+        for (j, node) in nodes.enumerated() {
+            guard let range = ranges[node.path], !range.isEmpty else { continue }
             let el = node.el
             guard selectionAllowed(j), !el.isSecure, el.handlers.editLens == nil else { continue }
             guard let content = el.selectableContent, !content.displayed.isEmpty else { continue }
             let len = content.displayed.utf8.count
-            let lo = max(0, min(len, item.range.lowerBound))
-            let hi = max(lo, min(len, item.range.upperBound))
+            let lo = max(0, min(len, range.lowerBound))
+            let hi = max(lo, min(len, range.upperBound))
             guard lo < hi else { continue }
 
             let rect = laidOutRect(forIndex: j, in: nodes)
-            let pad = el.layout.padding
+            let pad = textInsets(nodes[j])
+            if let page = el._cold?.positionedTextPayload {
+                let transform = PositionedTransform.pageBox(page, inset: pad, rect: rect, scale: Vec2(1, 1))
+                page.forEachRangeBox(lo..<hi) { boxes.append(transform.rectXYWH($0)) }
+                continue
+            }
             let innerW = max(0, rect.width - pad.left - pad.right)
-            let resolved = ElDisplayResolver.resolveText(el: el, rawText: content.source?.authored ?? content.displayed, isSecure: false)
-            let shaped = resolved.shape(using: textSystem, maxWidth: TextBoxGeometry.wrapWidth(innerW, scale: pixelScale),
+            let resolved = ElDisplayResolver.resolveText(el: el, rawText: content.source?.authored ?? content.displayed, isSecure: false,
+                innerHeight: max(0, rect.height - pad.top - pad.bottom))
+            let shaped = resolved.shape(using: textSystem, maxWidth: resolved.style.layoutWrapWidth(innerW, scale: pixelScale),
                                         pixelScale: pixelScale, emitGlyphs: false)
             let drawn = shaped.elided?.selectionRange(lo..<hi) ?? (lo..<hi)
             let originX = rect.left + pad.left + TextBoxGeometry.inlineOffset(align: el.textStyle.align,
@@ -1285,14 +1396,15 @@ internal extension Runtime {
     }
 
     func handlerTextSelection() -> TextSelection? {
-        selectionState.coordinator.snapshot(
-            commit: viewCommitCount, focusedPath: focusedPath, collect: currentTextSelection
-        )
+        guard let snapshot = handlerSelectionSnapshot() else { return nil }
+        return snapshot.text ?? snapshot.document?.read()
     }
 
     func dispatchSelectionChanges(at now: Double) {
+        syncFrozenSelection(at: now)
         guard !selectionState.isDispatchingSelectionChanges,
               selectionState.coordinator.needsWatcherCheck(commit: viewCommitCount, focusedPath: focusedPath) else { return }
+        noteAccessibilityCaretChange()
         selectionState.isDispatchingSelectionChanges = true
         // `on_selection_change` is an observer: its change is DIRTY, never the user's INPUT
         // (`frame.rs` `selection_changes()`), even inside an input entry point.
@@ -1306,6 +1418,7 @@ internal extension Runtime {
         let isDragging = selectionState.coordinator.phase.isDragging
         selectionState.lastDispatchedDragging = isDragging
         let hasMenuModal = activeModalPath.flatMap { nodeByPath[$0] }.map { isMenuModal($0) } == true
+            || modalScopeState.layers.contains { currentNodeIndex($0.modalPath).map(isMenuModal) == true }
         let watchers: [(path: String, el: El<State>)]
         if hasMenuModal {
             watchers = flatNodes.indices.compactMap { i in
@@ -1320,15 +1433,24 @@ internal extension Runtime {
             watchers = layoutObservers.selectionChanges.map { i in (path: flatNodes[i].path, el: flatNodes[i].el) }
         }
         if watchers.isEmpty && selectionState.coordinator.heardByPath.isEmpty { return }
-        let selectedPaths = Set(computeActiveSelectionRangesByPath().keys)
+        let changeStage = FrameStageEmitter.begin(.input)
+        defer { changeStage.end() }
+        var selectedPaths = Set(computeActiveSelectionRangesByPath().keys)
+        if let (a, b) = activeHostEndpoints(), a != b { selectedPaths.insert(a.listPath) }
+        if let active = selectionState.coordinator.phase.selection, active.far != nil || active.anchor != active.focus,
+           let anchor = selectionHolderEnd(), let focus = focusHolderEnd(anchor) {
+            for end in [anchor, focus] {
+                if let list = end.listIdx { selectedPaths.insert(flatNodes[list].path) }
+            }
+        }
         let changes = selectionState.coordinator.collectSelectionChanges(
             elements: watchers, selectedPaths: selectedPaths, released: wasDragging && !isDragging,
-            selection: handlerTextSelection
+            selection: handlerSelectionSnapshot
         )
         for (path, change) in changes {
             guard let idx = nodeByPath[path], idx < flatNodes.count else { continue }
-            var tx = makeTx(at: now)
-            if flatNodes[idx].el.invokeSelectionChange(state: &state, change: change, tx: &tx) {
+            var tx = makeTx(at: now, source: idx)
+            if flatNodes[idx].el.invokeSelectionChange(state: &turnState, change: change, tx: &tx) {
                 applyTx(tx, at: now)
                 dirtyCommit(at: now)
             }
@@ -1348,7 +1470,7 @@ internal extension Runtime {
         return nil
     }
 
-    private func resolvedSelectionStyle(for node: FlatNode) -> SelectionStyle? {
+    func resolvedSelectionStyle(for node: FlatNode) -> SelectionStyle? {
         var cur: FlatNode? = node
         while let n = cur {
             if let style = n.el.resolvedSelectionStyle {
@@ -1359,9 +1481,9 @@ internal extension Runtime {
         return nil
     }
 
-    private func groupPointTarget(
+    func groupPointTarget(
         groupPath: String,
-        anchorOrder: VirtualTreeOrder,
+        anchorOrder: VirtualTreeOrder?,
         snaps: [SelectableNodeSnapshot],
         at pos: Vec2,
         preferLayoutRects: Bool = false
@@ -1372,17 +1494,23 @@ internal extension Runtime {
             let rawRect = preferLayoutRects
                 ? flatNodes[idx].targetRect
                 : (presentedRectByPath[snap.path] ?? flatNodes[idx].targetRect)
-            let shown = intersectRects(flatNodes[idx].clipRect, rawRect)
+            // Match the coordinate space of the selected text. The initial
+            // clip predates sticky displacement, animated ancestors and
+            // retained scrolling, and may be empty for a fully pinned cell.
+            let clip = preferLayoutRects
+                ? flatNodes[idx].clipRect
+                : (hitGeometryByPath[snap.path]?.clipRect ?? flatNodes[idx].clipRect)
+            let shown = intersectRects(clip, rawRect)
             if shown.width > 0 && shown.height > 0 {
                 boxes.append(SelectableBandBox(idx: idx, rect: shown))
             }
         }
         guard !boxes.isEmpty else { return nil }
-        boxes.sort { $0.rect.top < $1.rect.top }
+        boxes.sort { ($0.rect.top, $0.idx) < ($1.rect.top, $1.idx) }
 
         var bands: [SelectableBand] = []
         for (k, entry) in boxes.enumerated() {
-            if let last = bands.last, entry.rect.top < last.bottom {
+            if let last = bands.last, last.bottom - entry.rect.top > 1.0 / 64.0 + 0.0001 {
                 bands[bands.count - 1].bottom = max(last.bottom, entry.rect.bottom)
                 bands[bands.count - 1].range = last.range.lowerBound..<(k + 1)
             } else {
@@ -1394,15 +1522,28 @@ internal extension Runtime {
             max(0, max(rect.left - x, x - rect.right))
         }
 
-        if let band = bands.first(where: { pos.y >= $0.top && pos.y < $0.bottom }) {
-            let best = boxes[band.range].min { distX($0.rect, pos.x) < distX($1.rect, pos.x) }!
+        let anchor = anchorOrder == nil ? nil : (selectionState.armedForDrift.flatMap { nodeByPath[$0.start.path] }
+            ?? selectionHolderEnd()?.mountedIdx)
+        func rank(_ item: SelectableBandBox) -> (Int, Float, Float, Int) {
+            let rect = item.rect
+            let inside = pos.x >= rect.left && pos.x < rect.right && pos.y >= rect.top && pos.y < rect.bottom
+            let dy = max(0, max(rect.top - pos.y, pos.y - rect.bottom))
+            return (inside ? 0 : 1, distX(rect, pos.x), dy, item.idx == anchor ? 0 : 1)
+        }
+        var best: SelectableBandBox?
+        for band in bands where pos.y >= band.top && pos.y < band.bottom {
+            for candidate in boxes[band.range] where best == nil || rank(candidate) < rank(best!) { best = candidate }
+        }
+        if let best {
             return (best.idx, selectableHitOffset(node: flatNodes[best.idx], windowPos: pos, preferLayoutRects: preferLayoutRects))
         }
         let above = bands.last(where: { $0.bottom <= pos.y })
         let below = bands.first(where: { $0.top > pos.y })
         if let below {
             let minBelowIdx = boxes[below.range].map(\.idx).min()!
-            if above == nil || selectionTreeOrder(mountedIdx: minBelowIdx) <= anchorOrder {
+            let preferBelow = anchorOrder.map { selectionTreeOrder(mountedIdx: minBelowIdx) <= $0 }
+                ?? above.map { pos.y - $0.bottom > below.top - pos.y } ?? true
+            if above == nil || preferBelow {
                 return (minBelowIdx, 0)
             }
         }
@@ -1416,24 +1557,7 @@ internal extension Runtime {
 
     // MARK: - Drag Edge Auto-Scroll (`crates/rune/src/runtime/selection/edge_scroll.rs`)
 
-    private struct SelectionEdgeInfo {
-        var scrollPath: String
-        var speed: Float
-        var room: Double
-        var offset: Double
-        var max: Double
-
-        var moves: Bool {
-            abs(speed) > 0.0 && room > 0.0
-        }
-    }
-
-    private static func restEdgeScroll(_ edge: SelectionEdgeInfo?, scroll: String?) -> SelectionEdgeScrollState {
-        guard let e = edge, abs(e.speed) > 0.0, scroll == nil || scroll == e.scrollPath else {
-            return .idle
-        }
-        return .atEnd(scrollPath: e.scrollPath, max: e.max)
-    }
+    private typealias SelectionEdgeInfo = SelectionEdgeScrollState.Target
 
     var hasActiveSelectableEdgeScroll: Bool {
         selectionState.edgeScroll.isRunning
@@ -1441,7 +1565,7 @@ internal extension Runtime {
 
     func nextSelectableEdgeScrollWakeDeadline(after now: Double) -> Double? {
         switch selectionState.edgeScroll {
-        case .running(_, _, _, _, let due):
+        case .running(_, _, _, let due, _):
             return max(now, due)
         case .laying(let next, _, _, _, _):
             return next != nil ? now : nil
@@ -1450,126 +1574,119 @@ internal extension Runtime {
         }
     }
 
-    private func selectableEdgeAt(windowY: Float, holder: SelectionEndRef? = nil) -> SelectionEdgeInfo? {
-        guard selectionState.isDraggingSelection, selectionState.coordinator.phase.isDragging,
-              let anchorIdx = selectionHolderNode(holder) else {
-            return nil
+    private func selectableEdgeAt(_ pos: Vec2, holder: SelectionEndRef? = nil) -> SelectionEdgeInfo? {
+        let drag = selectionState.coordinator.handleDrag
+        let anchor: Int?
+        switch drag {
+        case .idle:
+            guard selectionState.isDraggingSelection, selectionState.coordinator.phase.isDragging else { return nil }
+            anchor = selectionHolderNode(holder)
+        case .selectable: anchor = selectionHolderNode(holder)
+        case let .field(path, _, _, _): anchor = liveNode(path)
+        case let .host(group, _): anchor = liveNode(group)
         }
-        var cur: Int? = anchorIdx
-        var scrollNode: FlatNode? = nil
-        while let idx = cur, idx < flatNodes.count {
-            let candidate = flatNodes[idx]
-            if candidate.el.layout.scrollAxes.contains(.vertical) {
-                scrollNode = candidate
-                break
-            }
-            cur = candidate.parentIndex
-        }
-        guard let sNode = scrollNode else { return nil }
-        let sPath = sNode.path
-        let maxY = Double(scrollMaxExtents[sPath]?.y ?? 0)
-        let offset = Double(scrollOffsets[sPath]?.y ?? 0)
-        let rawRect = presentedRectByPath[sPath] ?? sNode.targetRect
-        let windowRect = MotionRect.fromXYWH(0, 0, viewport.x, viewport.y)
-        let visible = intersectRects(intersectRects(sNode.clipRect, rawRect), windowRect)
-        let atEdge: Float = 1.0
-        guard visible.bottom - visible.top > 2.0 * atEdge else { return nil }
+        guard let anchor else { return nil }
 
-        let speedValue: Float
-        let room: Double
-        if windowY >= visible.bottom - atEdge {
-            let past = max(Float(8.0), windowY - (visible.bottom - atEdge))
-            speedValue = min(4000.0, 10.0 * past)
-            room = max(0.0, maxY - offset)
-        } else if windowY <= visible.top + atEdge {
-            let past = max(Float(8.0), (visible.top + atEdge) - windowY)
-            speedValue = -min(4000.0, 10.0 * past)
-            room = max(0.0, offset)
-        } else {
+        func viewportIndex(_ horizontal: Bool) -> Int? {
+            let axis: ScrollAxes = horizontal ? .horizontal : .vertical
+            var current: Int? = anchor
+            while let i = current, flatNodes.indices.contains(i) {
+                if flatNodes[i].el.layout.scrollAxes.contains(axis) { return i }
+                current = flatNodes[i].parentIndex
+            }
+            if case let .host(group, _) = drag {
+                for (path, list) in virtualLists {
+                    guard let node = liveNode(path), selectionGroupPath(atOrAbove: node) == group,
+                          let i = liveNode(list.scrollPath), flatNodes[i].el.layout.scrollAxes.contains(axis) else { continue }
+                    return i
+                }
+            }
             return nil
         }
-        guard abs(speedValue) > 0.0 else { return nil }
-        return SelectionEdgeInfo(scrollPath: sPath, speed: speedValue, room: room, offset: offset, max: maxY)
+        func edge(_ horizontal: Bool) -> SelectionEdgeInfo? {
+            guard let i = viewportIndex(horizontal) else { return nil }
+            let node = flatNodes[i], path = node.path
+            let view = SelectionEdgeView(path: path, horizontal: horizontal)
+            let maximum = preciseScrollMax(path: path)[view.axis]
+            let offset = preciseScrollOffset(path: path)[view.axis]
+            let raw = presentedRectByPath[path] ?? node.targetRect
+            let clip = hitGeometryByPath[path]?.parentScreenClip ?? node.clipRect
+            let handle = !horizontal && drag.position != nil
+            let h = handle ? max(0, viewport.y - keyboardInset() / max(0.001, zoom())) : viewport.y
+            let shown = intersectRects(intersectRects(clip, raw), .fromXYWH(0, 0, viewport.x, h))
+            let lo = horizontal ? shown.left : shown.top
+            let hi = horizontal ? shown.right : shown.bottom
+            let at = horizontal ? pos.x : pos.y
+            let margin = handle ? max(1, min(24, (hi - lo) * 0.2)) : 1
+            guard hi - lo > 2 * margin else { return nil }
+            let toward: Float
+            if at >= hi - margin {
+                toward = min(4000, 10 * max(8, at - (hi - margin)))
+            } else if at <= lo + margin {
+                toward = -min(4000, 10 * max(8, lo + margin - at))
+            } else { return nil }
+            let speed = horizontal && node.flow == .rtl ? -toward : toward
+            return SelectionEdgeInfo(key: view, speed: speed, room: max(0, speed > 0 ? maximum - offset : offset),
+                                     offset: offset, maximum: maximum)
+        }
+        let vertical = edge(false)
+        if vertical?.moving == true { return vertical }
+        let horizontal = edge(true)
+        if horizontal?.moving == true { return horizontal }
+        return vertical ?? horizontal
     }
 
     private func updateSelectableEdgeScrollOnMove(pos: Vec2, holder: SelectionEndRef, at now: Double) {
-        let edge = selectableEdgeAt(windowY: pos.y, holder: holder)
-        guard let e = edge, e.moves else {
-            selectionState.edgeScroll = Self.restEdgeScroll(edge, scroll: nil)
-            return
-        }
-        if case .running(_, let existingPath, _, _, _) = selectionState.edgeScroll, existingPath == e.scrollPath {
-            return
-        }
-        let attempt = selectionState.edgeScrollSeq.next()
-        selectionState.edgeScroll = .running(attempt: attempt, scrollPath: e.scrollPath, last: now, fromOffset: nil, due: now)
+        guard selectionState.isDraggingSelection else { selectionState.edgeScroll.stop(); return }
+        _ = driveSelectionEdge(.moved(now, [selectableEdgeAt(pos, holder: holder)]), at: now)
+    }
+
+    func moveSelectionHandleEdge(_ point: Vec2) {
+        _ = driveSelectionEdge(.moved(currentTime, [selectableEdgeAt(point)]), at: currentTime)
     }
 
     @discardableResult
     func stepSelectableEdgeScroll(at now: Double) -> Bool {
-        guard case .running(let armedAttempt, let scrollPath, let last, let fromOffset, let due) = selectionState.edgeScroll,
-              selectionState.edgeScroll.attempt == armedAttempt,
-              now >= due else {
-            return false
+        guard let attempt = selectionState.edgeScroll.attempt else { return false }
+        let edge = selectableEdgeAt(selectionState.coordinator.handleDrag.position ?? pointerPosition)
+        return driveSelectionEdge(.due(attempt, now, [edge]), at: now)
+    }
+
+    private func driveSelectionEdge(_ event: SelectionEdgeScrollState.Event, at now: Double) -> Bool {
+        var sequence = selectionState.edgeScrollSeq
+        let effects = selectionState.edgeScroll.step(event, policy: .selection, sequence: &sequence)
+        selectionState.edgeScrollSeq = sequence
+        var changed = false
+        for effect in effects {
+            switch effect {
+            case .wakeAt:
+                // nextSelectableEdgeScrollWakeDeadline exposes the active
+                // attempt to the host and cancels it immediately on release.
+                break
+            case .follow:
+                changed = extendSelectableAfterEdgeStep(at: now) || changed
+            case let .scroll(_, view, by):
+                let before = preciseScrollOffset(path: view.path)[view.axis]
+                guard moveHeldScroll(path: view.path, axis: view.axis, by: by) else { continue }
+                let coordinator = selectionState.coordinator
+                if coordinator.handleDrag.isHost {
+                    let after = preciseScrollOffset(path: view.path)[view.axis]
+                    coordinator.edgeScrollRevision &+= 1
+                    if view.horizontal { coordinator.edgeScrollDelta.x += Float(after - before) }
+                    else { coordinator.edgeScrollDelta.y += Float(after - before) }
+                }
+                scrollRequestsState.stepCancel()
+                requestInstantGeometryCommit()
+                dirtyCommit(at: now, external: false)
+                changed = true
+            }
         }
-        let edge = selectableEdgeAt(windowY: pointerPosition.y)
-        guard let edge, edge.moves, edge.scrollPath == scrollPath else {
-            selectionState.edgeScroll = Self.restEdgeScroll(edge, scroll: scrollPath)
-            return false
-        }
-        if let prevOffset = fromOffset, abs(edge.offset - prevOffset) <= 1e-9 {
-            selectionState.edgeScroll = .atEnd(scrollPath: scrollPath, max: edge.max)
-            return false
-        }
-        let dt = min(max(0.0, now - last), 0.05)
-        guard dt > 1e-9 else {
-            selectionState.edgeScroll = .running(
-                attempt: armedAttempt,
-                scrollPath: scrollPath,
-                last: last,
-                fromOffset: fromOffset,
-                due: now + (1.0 / 60.0)
-            )
-            return false
-        }
-        var by = Double(edge.speed) * dt
-        let reachedEnd: Bool
-        if edge.room - abs(by) <= 1e-3 {
-            by = edge.speed >= 0 ? edge.room : -edge.room
-            reachedEnd = true
-        } else {
-            reachedEnd = false
-        }
-        let maxY = Double(scrollMaxExtents[scrollPath]?.y ?? 0)
-        let curOffset = scrollOffsets[scrollPath] ?? .zero
-        let nextY = Float((Double(curOffset.y) + by).clamped(to: 0.0...maxY))
-        if abs(nextY - curOffset.y) <= 1e-6 {
-            selectionState.edgeScroll = .atEnd(scrollPath: scrollPath, max: edge.max)
-            return false
-        }
-        let updated = Vec2(curOffset.x, nextY)
-        scrollOffsets[scrollPath] = updated
-        if by < 0 || nextY < Float(maxY) - 0.5 {
-            wasPinnedToBottom.remove(scrollPath)
-        }
-        scrollStore.snap(NodeId.hash("scroll:" + scrollPath), Props.SCROLL, to: updated)
-        let nextAttempt = reachedEnd ? nil : selectionState.edgeScrollSeq.next()
-        scrollGlidingPaths.remove(scrollPath)
-        directScrolledPaths.insert(scrollPath)
-        scrollRequestsState.stepCancel()
-        pendingCommitKind = pendingCommitKind.instant()
-        selectionState.edgeScroll = .laying(
-            next: nextAttempt,
-            scrollPath: scrollPath,
-            last: now,
-            fromOffset: abs(by) > 0 ? edge.offset : nil,
-            max: edge.max
-        )
-        dirtyCommit(at: now, external: false)
-        return true
+        return changed
     }
 
     private func extendSelectableAfterEdgeStep(at now: Double) -> Bool {
+        if selectionState.coordinator.handleDrag.isHost { return false }
+        if selectionState.coordinator.handleDrag.position != nil { return dragTouchHandleView(at: now) }
         let before = selectionState.coordinator.phase.selection.map {
             ($0.anchor, $0.focus, $0.far?.path)
         }
@@ -1593,88 +1710,94 @@ internal extension Runtime {
     }
 
     @discardableResult
-    private func edgeScrollExtent(at now: Double) -> Bool {
-        guard case .atEnd(let scrollPath, let max) = selectionState.edgeScroll else {
-            return false
+    func laidSelectableEdgeScroll(at now: Double) -> Bool {
+        let changed = driveSelectionEdge(.laid, at: now)
+        if case .atEnd(let rest) = selectionState.edgeScroll, let end = rest[0],
+           preciseScrollMax(path: end.key.path)[end.key.axis] != end.maximum {
+            let edge = selectableEdgeAt(selectionState.coordinator.handleDrag.position ?? pointerPosition)
+            return driveSelectionEdge(.extent(now, [edge]), at: now) || changed
         }
-        let curMax = Double(scrollMaxExtents[scrollPath]?.y ?? 0)
-        if curMax == max {
-            return false
-        }
-        let edge = selectableEdgeAt(windowY: pointerPosition.y)
-        // Shrunk under a resting drag: end the wait so later arrivals move nothing (`7cca3272`).
-        if let e = edge, e.scrollPath == scrollPath, e.max < max {
-            selectionState.edgeScroll = .idle
-            return false
-        }
-        // Grown with room left to scroll: resume stepping at `now` (`2aa1b6df`).
-        if let e = edge, e.moves, e.scrollPath == scrollPath {
-            selectionState.edgeScroll = .running(
-                attempt: selectionState.edgeScrollSeq.next(),
-                scrollPath: scrollPath,
-                last: now,
-                fromOffset: nil,
-                due: now
-            )
-            return false
-        }
-        // Grown while already at the new end (stuck to bottom): extend selection over newly arrived rows (`9d57825b`).
-        if let e = edge, e.scrollPath == scrollPath, abs(e.speed) > 0.0, e.max > max {
-            selectionState.edgeScroll = .atEnd(scrollPath: scrollPath, max: e.max)
-            return extendSelectableAfterEdgeStep(at: now)
-        }
-        selectionState.edgeScroll = Self.restEdgeScroll(edge, scroll: scrollPath)
-        return false
+        return changed
     }
 
-    @discardableResult
-    func laidSelectableEdgeScroll(at now: Double) -> Bool {
-        guard case .laying(let nextAttempt, let scrollPath, let last, let fromOffset, let max) = selectionState.edgeScroll else {
-            return edgeScrollExtent(at: now)
-        }
-        if let attempt = nextAttempt {
-            selectionState.edgeScroll = .running(
-                attempt: attempt,
-                scrollPath: scrollPath,
-                last: last,
-                fromOffset: fromOffset,
-                due: last + (1.0 / 60.0)
-            )
+    /// Defer comparison until the new view has committed. A key can remove its
+    /// own editor, so reading through the old binding after the callback is unsafe.
+    func runFieldKey(_ handler: (inout State, KeyEvent, inout Tx) -> Bool,
+                     event: KeyEvent, node: FlatNode, tx: inout Tx) -> Bool {
+        let handlers = node.el.handlers
+        let snapshot: TextEdit.CaretFollowCheck?
+        if !selectionState.pendingFollowCaret, !pendingCaretFollow, selectionState.inputKeyCheck == nil,
+           let edit = handlers.activeEditLens(in: state) {
+            snapshot = TextEdit.CaretFollowCheck(path: node.path, edit: edit.get(state))
         } else {
-            selectionState.edgeScroll = .atEnd(scrollPath: scrollPath, max: max)
+            snapshot = nil
         }
-        let changed = extendSelectableAfterEdgeStep(at: now)
-        // A step that reached the end, when this layout changed the extent it saw.
-        return edgeScrollExtent(at: now) || changed
+        let handled = invokeInputHandler(&tx, onFailure: true) { state, tx in
+            handlers.withEditOverrides(in: &state) { handler(&$0, event, &tx) }
+        }
+        guard Tx.took(handled, &tx) else { return false }
+        if !tx.liveOnlyRequested, !tx.discardedForPanic, let snapshot {
+            selectionState.inputKeyCheck = snapshot
+        }
+        caretBlinkMachine.activity()
+        return true
+    }
+
+    func resolveFieldKeyFollow() {
+        guard let check = selectionState.inputKeyCheck else { return }
+        selectionState.inputKeyCheck = nil
+        guard !pendingCaretFollow, let path = focusedPath, HistoryText.sameBytes(path, check.path),
+              let field = focusedInputElement(at: path),
+              let edit = field.handlers.activeEditLens(in: state) else { return }
+        pendingCaretFollow = check.changed(edit.get(state))
     }
 
     /// Scrolls the focused `TextEdit` field's nearest ancestor scroll viewport on each axis just far
     /// enough to reveal the caret line, respecting the viewport's `El.scrollMargin` (`caret.rs:58-90`).
+    /// Editing one pane must leave sibling sticky headers and reveals
+    /// intact. An anchored subtree has its own scroll coordinate space.
+    func dropCaretScrollHolds() {
+        guard !scrollRequestsState.isEmpty else { return }
+        var target = caretBrowsePosition.flatMap { currentNodeIndex($0.path) }
+        if target == nil, let path = focusedPath { target = currentNodeIndex(path) }
+        if target == nil, let anchor = selectionHolderEnd() { target = focusHolderEnd(anchor)?.mountedIdx }
+        if var i = target {
+            while flatNodes.indices.contains(i), flatNodes[i].el.anchor == nil,
+                  let parent = flatNodes[i].ancestorIndex {
+                if !flatNodes[parent].el.layout.scrollAxes.isEmpty {
+                    scrollRequestsState.stepCancel(viewport: flatNodes[parent].path)
+                }
+                i = parent
+            }
+        } else if let path = focusedPath, virtualInputs[path] != nil {
+            for (listPath, list) in virtualLists where path == listPath || path.hasPrefix(listPath + "/") {
+                scrollRequestsState.stepCancel(viewport: list.scrollPath)
+            }
+        }
+    }
+
     func followCaretIfNeeded() {
-        guard let fp = focusedPath,
-              let i = nodeByPath[fp],
-              i < flatNodes.count,
-              let editLens = flatNodes[i].el.handlers.editLens else {
+        if focusedInputNodeIndex() == nil,
+           let anchor = selectionHolderEnd(), let focus = focusHolderEnd(anchor),
+           let i = focus.mountedIdx, let active = selectionState.coordinator.phase.selection {
+            let n = flatNodes[i]
+            let laid = laidOutRect(forIndex: i, in: flatNodes)
+            let c = browseFlow(i).caret(active.focus, affinity: selectionState.caretAffinity,
+                                        using: textSystem, pixelScale: pixelScale)
+            revealCaretLine(node: n, caretWin: [c.x + laid.left - n.unscrolledRect.left,
+                c.y + laid.top - n.unscrolledRect.top, max(1.5, c.z), max(1, c.w)])
             return
         }
+        guard let fp = focusedPath, let i = currentNodeIndex(fp),
+              let editLens = flatNodes[i].el.handlers.activeEditLens(in: state) else { return }
         let node = flatNodes[i]
         let edit = node.el.withEditDisplayOverrides(editLens.get(state))
         let rect = laidOutRect(forIndex: i, in: flatNodes)
-        let pad = node.el.layout.padding
+        let pad = textInsets(node)
         let innerW = max(0, rect.width - pad.left - pad.right)
-        var style = node.el.textStyle
-        if edit.multiline { style.wrap = .wrap }
-        if let fDir = edit.forcedDir { style.direction = fDir }
-        let shaped = textSystem.shape(
-            text: edit.hasDisplayTransforms ? edit.display().text : edit.displayString,
-            style: style,
-            maxWidth: edit.multiline ? innerW : nil,
-            pixelScale: pixelScale,
-            emitGlyphs: false
-        )
-        let byteOff = displayCaretByteOffset(for: edit, showingPlaceholder: false)
+        let (shaped, byteOff) = inputCaretLayout(node, edit: edit, innerWidth: innerW)
         let cRect = textSystem.caretRect(in: shaped, utf8Offset: byteOff, upstream: edit.caretAffinity == .upstream, pixelScale: pixelScale)
-        let lineH = cRect.w > 0 ? cRect.w : (style.lineHeight ?? style.size * 1.25)
+        let lineH = cRect.w > 0 ? cRect.w : shaped.lineHeight
         let singleX: Float = edit.multiline
             ? 0
             : computeSingleLineScroll(
@@ -1692,50 +1815,51 @@ internal extension Runtime {
             max(1.5, cRect.z),
             lineH
         ]
+        revealCaretLine(node: node, caretWin: caretWin)
+    }
 
+    private func revealCaretLine(node: FlatNode, caretWin: [Float]) {
+        var caret = caretWin
         for horizontal in [false, true] {
-            var cur = node.parentIndex
-            var portalBroken = node.el.anchor != nil
-            var viewportIdx: Int? = nil
-            while let pIdx = cur, pIdx < flatNodes.count {
-                if portalBroken { break }
-                let candidate = flatNodes[pIdx]
-                if candidate.el.layout.scrollAxes.contains(horizontal ? .horizontal : .vertical) {
-                    viewportIdx = pIdx
-                    break
-                }
-                if candidate.el.anchor != nil {
-                    portalBroken = true
-                }
-                cur = candidate.parentIndex
-            }
-            guard let v = viewportIdx else { continue }
-            let vNode = flatNodes[v]
-            let vRect = laidOutRect(forIndex: v, in: flatNodes)
-            let start = Double(horizontal ? vRect.left : vRect.top)
-            let view = Double(horizontal ? vRect.width : vRect.height)
-            let at = Double(horizontal ? caretWin[0] : caretWin[1]) - start
-            let len = Double(horizontal ? caretWin[2] : caretWin[3])
-            let margin = Double(vNode.el.scrollMarginPts)
-            let delta = ScrollEdgeMath.reveal(offset: 0.0, top: at, height: len, viewport: view, margin: margin)
-            if abs(delta) <= 1e-6 { continue }
+            var parent = node.el.anchor == nil ? node.parentIndex : nil
+            while let i = parent, flatNodes.indices.contains(i) {
+                let viewport = flatNodes[i]
+                parent = viewport.el.anchor == nil ? viewport.parentIndex : nil
+                guard viewport.el.layout.scrollAxes.contains(horizontal ? .horizontal : .vertical) else { continue }
+                let rect = laidOutRect(forIndex: i, in: flatNodes)
+                let band = horizontal
+                    ? (inset: 0.0, height: Double(rect.width))
+                    : visibleViewportBand(start: Double(rect.top), height: Double(rect.height))
+                let start = Double(horizontal ? rect.left : rect.top) + band.inset
+                let axis = horizontal ? 0 : 1
+                let at = Double(caret[axis]) - start
+                let length = Double(caret[axis + 2])
+                let margin = Double(viewport.el.scrollMarginPts)
+                let delta = ScrollEdgeMath.reveal(offset: 0, top: at, height: length,
+                                                  viewport: band.height, margin: margin)
+                guard abs(delta) > 1e-6 else { continue }
+                let path = viewport.path
+                let rtl = horizontal && viewport.flow == .rtl
+                let before = preciseScrollOffset(path: path)[axis]
+                let limit = preciseScrollMax(path: path)[axis]
+                let raw = min(limit, max(0, before + (rtl ? -delta : delta)))
+                guard abs(raw - before) > 1e-6 else { continue }
 
-            let vPath = vNode.path
-            let maxExt = scrollMaxExtents[vPath] ?? .zero
-            let old = scrollOffsets[vPath] ?? .zero
-            let next: Vec2
-            if horizontal {
-                let x = Float((Double(old.x) + delta).clamped(to: 0.0...Double(maxExt.x)))
-                next = Vec2(x, old.y)
-            } else {
-                let y = Float((Double(old.y) + delta).clamped(to: 0.0...Double(maxExt.y)))
-                next = Vec2(old.x, y)
-                if y < maxExt.y - 0.5 {
-                    wasPinnedToBottom.remove(vPath)
-                }
+                // Keep the active end in the unobstructed band. Mirroring
+                // the span around its right edge preserves RTL snap bounds.
+                let target = snapReveal(path: path, horizontal: horizontal, raw: raw,
+                                        start: before + (rtl ? band.height - at - length : at),
+                                        size: length, viewport: band.height, margin: margin, estimated: false)
+                let landed = horizontal ? Float(target) : setPreciseScrollY(target, path: path)
+                applyScrollOffsetRequest(path: path, x: horizontal ? landed : nil, y: horizontal ? nil : landed,
+                                         glide: nil, cut: true, animNow: currentTime, holdHover: false)
+                let moved = preciseScrollOffset(path: path)[axis] - before
+                guard abs(moved) > 1e-6 else { continue }
+                noteScrollSource(.programmatic, path: path)
+                // A child viewport may land at its edge before the caret is
+                // visible. Each ancestor sees the new position, once only.
+                caret[axis] += Float(rtl ? moved : -moved)
             }
-            scrollOffsets[vPath] = next
-            scrollStore.snap(NodeId.hash("scroll:" + vPath), Props.SCROLL, to: next)
         }
     }
 }

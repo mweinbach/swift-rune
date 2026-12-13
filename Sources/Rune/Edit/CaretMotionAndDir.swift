@@ -217,12 +217,16 @@ extension ShapedText {
 #endif
 
 public enum CaretVisualStepper: Sendable {
-    private struct VisualLine {
+    internal struct VisualLine {
         var text: String
         var utf8Start: Int
         var flow: TextFlow
         var cells: [PortableCaretCell]
         var caretX: Float
+
+        var wordBreaks: Set<Int> {
+            TextSegmenter.visualBreaks(text)
+        }
 
         func neighbor(right: Bool) -> Int? {
             right ? cells.firstIndex { $0.left + $0.width > caretX + 0.001 }
@@ -242,23 +246,13 @@ public enum CaretVisualStepper: Sendable {
         guard let line = visualLine(in: shaped, at: utf8Offset, side: side) else {
             return (.edge, shaped.forcedDirection ?? .ltr)
         }
+        if line.flow == .rtl && line.cells.contains(where: { !$0.rtl }) {
+            return primaryIn(shaped, at: utf8Offset, side: side, arrow: arrow, hidden: hidden)
+        }
         let right = arrow == .right || arrow == .wordRight
         guard var index = line.neighbor(right: right) else { return (.edge, line.flow) }
         if arrow == .wordLeft || arrow == .wordRight {
-            #if canImport(Darwin) || os(Linux) || os(Android)
-            let boundaries = NativeWordSegmentation.visualWordBreaks(in: line.text)
-            #else
-            let standard = Set(line.text.ranges(of: #/\b/#.wordBoundaryKind(.default)).map {
-                line.text.utf8.distance(from: line.text.startIndex, to: $0.lowerBound)
-            })
-            #if os(WASI) && RUNE_BROWSER_TEXT
-            let boundaries = BrowserSegmentation.dictionaryBreaks(standard, in: line.text, words: true)
-            #elseif os(Windows)
-            let boundaries = WindowsWordSegmenter.visualWordBreaks(standard, in: line.text)
-            #else
-            let boundaries = standard
-            #endif
-            #endif
+            let boundaries = line.wordBreaks
             let step = right ? 1 : -1
             while line.cells.indices.contains(index + step) {
                 let cell = line.cells[index]
@@ -279,12 +273,15 @@ public enum CaretVisualStepper: Sendable {
         side: TextAffinity,
         right: Bool
     ) -> Bool {
-        guard let line = visualLine(in: shaped, at: utf8Offset, side: side),
-              let index = line.neighbor(right: right) else { return false }
+        guard let line = visualLine(in: shaped, at: utf8Offset, side: side) else { return false }
+        if line.flow == .rtl && line.cells.contains(where: { !$0.rtl }) {
+            return primarySpaceAhead(shaped, at: utf8Offset, side: side, right: right)
+        }
+        guard let index = line.neighbor(right: right) else { return false }
         return line.cells[index].space && line.cells[index].rtl != right
     }
 
-    private static func visualLine(in shaped: ShapedText, at byte: Int, side: TextAffinity) -> VisualLine? {
+    internal static func visualLine(in shaped: ShapedText, at byte: Int, side: TextAffinity) -> VisualLine? {
         let row = shaped.lineIndex(forUTF8Offset: byte, affinity: side)
         func flow(_ text: String) -> TextFlow {
             let rtl = shaped.lineIsRTL.indices.contains(row) ? shaped.lineIsRTL[row] : TextSystem.isRTLParagraph(text)
@@ -320,29 +317,72 @@ public enum CaretVisualStepper: Sendable {
 
 /// Unicode word segmentation with Chromium's tailoring (`crates/rune-text/src/segmenter.rs`).
 public enum TextSegmenter: Sendable {
+    /// The same non-dictionary rules drive reconversion, waiting reader
+    /// runs and dictionary gaps, regardless of the Swift regex backend.
+    static func standardBreaks(_ text: String) -> Set<Int> {
+        var result: Set<Int> = [0]
+        ImeWordBreak.visitSegments(text) { result.insert($0.upperBound); return true }
+        return result
+    }
+
+    static func visualBreaks(_ text: String) -> Set<Int> {
+        #if os(macOS)
+        return refineDictionaryWords(standardBreaks(text), in: text, segment: MacWordSegmenter.wordBounds)
+        #elseif os(Windows)
+        return WindowsWordSegmenter.visualWordBreaks(standardBreaks(text), in: text)
+        #elseif canImport(Darwin) || os(Linux) || os(Android)
+        return NativeWordSegmentation.visualWordBreaks(in: text)
+        #elseif os(WASI) && RUNE_BROWSER_TEXT
+        return BrowserSegmentation.dictionaryBreaks(standardBreaks(text), in: text, words: true)
+        #else
+        return standardBreaks(text)
+        #endif
+    }
+
     /// Raw UAX #29 + platform dictionary word ends (UTF-8 byte offsets > 0).
     public static func words(_ text: String) -> [Int] {
         guard !text.isEmpty else { return [] }
-        #if canImport(Darwin) || os(Linux) || os(Android)
-        let breaks = NativeWordSegmentation.visualWordBreaks(in: text)
-        #else
-        let standard = Set(text.ranges(of: #/\b/#.wordBoundaryKind(.default)).map {
-            text.utf8.distance(from: text.startIndex, to: $0.lowerBound)
-        })
-        #if os(WASI) && RUNE_BROWSER_TEXT
-        let breaks = BrowserSegmentation.dictionaryBreaks(standard, in: text, words: true)
+        #if os(macOS)
+        return wordsWithComplexSegmenter(text, segment: MacWordSegmenter.wordBounds)
         #elseif os(Windows)
-        let breaks = WindowsWordSegmenter.visualWordBreaks(standard, in: text)
+        return wordsWithComplexSegmenter(text, segment: WindowsWordSegmenter.wordBounds)
         #else
-        let breaks = standard
-        #endif
-        #endif
-        var sorted = breaks.filter { $0 > 0 }.sorted()
+        var sorted = visualBreaks(text).filter { $0 > 0 }.sorted()
         let total = text.utf8.count
-        if sorted.last != total {
-            sorted.append(total)
-        }
+        if sorted.last != total { sorted.append(total) }
         return sorted
+        #endif
+    }
+
+    /// Narrow a single native or browser token without segmenting the whole
+    /// document a second time. This is the same Chromium tailoring applied by
+    /// wordEnds, including the exception for digits across full stops.
+    static func tailoredWordRange(in text: String, at byte: Int, token: (Int, Int)) -> (Int, Int) {
+        let utf8 = text.utf8
+        guard token.0 >= 0, token.0 < token.1, token.1 <= utf8.count else { return token }
+        let lower = utf8.index(utf8.startIndex, offsetBy: token.0)
+        let upper = utf8.index(lower, offsetBy: token.1 - token.0)
+        var start = token.0, cursor = start
+        var index = lower
+        while index < upper {
+            let scalar = text.unicodeScalars[index]
+            let next = text.unicodeScalars.index(after: index)
+            let end = cursor + scalar.utf8.count
+            if cursor > token.0, isChromiumSplitScalar(scalar), !numericPeriod(scalar, in: text, at: index, next: next) {
+                if byte < cursor { return (start, cursor) }
+                if byte < end { return (cursor, end) }
+                start = end
+            }
+            index = next
+            cursor = end
+        }
+        return (start, token.1)
+    }
+
+    private static func numericPeriod(_ scalar: Unicode.Scalar, in text: String, at index: String.Index, next: String.Index) -> Bool {
+        let scalars = text.unicodeScalars
+        guard isFullStopScalar(scalar), index > scalars.startIndex, next < scalars.endIndex else { return false }
+        return scalars[scalars.index(before: index)].properties.numericType != nil && scalars[next].properties.numericType != nil
     }
 
     /// Where each of `text`'s words ends, as Chromium's selection and word motion take them:
@@ -365,16 +405,7 @@ public enum TextSegmenter: Sendable {
                 if relByte > 0 && isChromiumSplitScalar(sc) {
                     let at = start + relByte
                     let next = at + scLen
-                    let prevIsDigit: Bool = {
-                        guard idx > text.unicodeScalars.startIndex else { return false }
-                        let prev = text.unicodeScalars[text.unicodeScalars.index(before: idx)]
-                        return prev.properties.numericType != nil
-                    }()
-                    let nextIsDigit: Bool = {
-                        guard nextIdx < text.unicodeScalars.endIndex else { return false }
-                        return text.unicodeScalars[nextIdx].properties.numericType != nil
-                    }()
-                    if !(isFullStopScalar(sc) && prevIsDigit && nextIsDigit) {
+                    if !numericPeriod(sc, in: text, at: idx, next: nextIdx) {
                         if out.last != at { out.append(at) }
                         if out.last != next { out.append(next) }
                     }
@@ -394,21 +425,19 @@ public enum TextSegmenter: Sendable {
     public static func wordStartsForLengths(_ text: String, lengths: [UInt8]) -> [UInt8] {
         let total = text.utf8.count
         guard total > 0, !lengths.isEmpty else { return [] }
-        let boundaries = text.ranges(of: #/\b/#.wordBoundaryKind(.default)).map {
-            text.utf8.distance(from: text.startIndex, to: $0.lowerBound)
-        }
         var out: [UInt8] = []
         var bytePos = 0
         var charIdx = 0
-        for w in boundaries {
-            if w == 0 || w >= total { continue }
+        ImeWordBreak.visitSegments(text) { segment in
+            let w = segment.upperBound
+            if w >= total { return false }
             while charIdx < lengths.count && bytePos < w {
                 bytePos += Int(lengths[charIdx])
                 charIdx += 1
             }
-            if bytePos == w && charIdx < lengths.count && charIdx < 256 {
-                out.append(UInt8(charIdx))
-            }
+            if charIdx >= lengths.count || charIdx >= 256 { return false }
+            if bytePos == w { out.append(UInt8(charIdx)) }
+            return true
         }
         return out
     }
@@ -455,10 +484,14 @@ public func homeEndIsDoc(_ mods: Mods, macos: Bool, lineHomeEnd: Bool) -> Bool {
 /// Classifies a logical key event into a caret-navigation movement and whether `Shift` extends
 /// the selection (`rune_edit::classify_caret_key`).
 public func classifyCaretKey(_ ev: KeyEvent, macos: Bool, lineHomeEnd: Bool) -> (CaretMove, Bool)? {
+    classifyCaretKeyOn(ev, platform: macos ? .mac : .linux, lineHomeEnd: lineHomeEnd)
+}
+
+public func classifyCaretKeyOn(_ ev: KeyEvent, platform: KeyPlatform, lineHomeEnd: Bool = false) -> (CaretMove, Bool)? {
     if case .modifier = ev.key { return nil }
     let m = ev.mods
-    let platform: KeyPlatform = macos ? .mac : .linux
-    if macos, m.ctrl && !m.alt && !m.cmd && !m.logo, let c = ev.controlBinding {
+    let macos = platform.isMac
+    if let c = ev.controlBindingOn(platform) {
         let mov: CaretMove
         switch c {
         case "a": mov = .lineStart
@@ -475,7 +508,7 @@ public func classifyCaretKey(_ ev: KeyEvent, macos: Bool, lineHomeEnd: Bool) -> 
         return nil
     }
     let word = m.alt || (m.ctrl && !macos)
-    let line = m.cmd && (macos || !m.ctrl)
+    let line = m.isTextLineCommand(on: platform)
     let mov: CaretMove
     switch ev.key {
     case .arrowLeft where line: mov = .lineStart

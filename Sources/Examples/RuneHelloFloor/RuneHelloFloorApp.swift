@@ -1,5 +1,8 @@
 import Foundation
 import Rune
+#if os(Windows)
+import CRuneHelloFloorBare
+#endif
 
 /// Step drawn by `hello-floor` (`examples/hello-floor/src/main.rs::Step`).
 ///
@@ -89,9 +92,9 @@ public func helloFloorView(_ s: HelloFloorState, _ cx: inout Cx<HelloFloorState>
     }
 }
 
-/// Portable stub for `examples/hello-floor/src/bare.rs` (`hello-floor-bare`), which measures raw
-/// Win32 GDI / Direct3D 11 / Direct3D 12 private working set with no framework (Windows only).
-public enum HelloFloorBareStub {
+/// `--bare` runs the Win32 sample in this process. Use the standalone
+/// `rune-hello-floor-bare` product for measurements without the Swift runtime.
+public enum HelloFloorBare {
     public static let diagnosticMessage = "hello-floor-bare measures Direct3D: Windows only"
 
     public static func isSupportedPlatform() -> Bool {
@@ -106,6 +109,9 @@ public enum HelloFloorBareStub {
         diagnosticMessage
     }
 }
+
+/// Source compatibility for clients of the original portable diagnostic.
+public typealias HelloFloorBareStub = HelloFloorBare
 
 @main
 public enum RuneHelloFloorApp {
@@ -145,8 +151,14 @@ public enum RuneHelloFloorApp {
     public static func main() throws {
         let args = Array(CommandLine.arguments.dropFirst())
         if args.first == "--bare" {
-            FileHandle.standardError.write(Data((HelloFloorBareStub.runBareMessage() + "\n").utf8))
+            #if os(Windows)
+            let api = args.count > 1 ? args[1] : "win32"
+            let step = args.count > 2 ? args[2] : "frame"
+            exit(rune_hello_floor_bare(api, step))
+            #else
+            FileHandle.standardError.write(Data((HelloFloorBare.runBareMessage() + "\n").utf8))
             return
+            #endif
         }
         try makeApp().run()
     }

@@ -1,4 +1,5 @@
 import Foundation
+import RunePerf
 
 #if canImport(Darwin)
 import Darwin
@@ -79,6 +80,17 @@ public enum FrameProfiling {
         if saved & manualMask == 0 { flags = saved | manualOn }
     }
 
+    /// A headless log has a fixed lifetime even when a run throws.
+    static func beginLog() -> UInt {
+        let previous = flags & manualMask
+        isEnabled = true
+        return previous
+    }
+
+    static func endLog(_ previous: UInt) {
+        flags = (flags & ~manualMask) | previous
+    }
+
     static func observe(_ flag: UInt, _ on: Bool) {
         flags = on ? flags | flag : flags & ~flag
     }
@@ -103,6 +115,13 @@ public final class FrameProfileLog: @unchecked Sendable {
         public var animating: Bool
         public var totalMs: Double
         public var why: [String]
+        /// Inclusive phase wall times followed by the corresponding CPU times.
+        public var phases: [Double]
+        public var updateMs: Double
+        public var encodeMs: Double
+        public var events: Int
+        public var allocations: UInt64
+        public var cpuMs: Double?
 
         public init(
             frame: Int,
@@ -110,15 +129,55 @@ public final class FrameProfileLog: @unchecked Sendable {
             shaped: Int = 0,
             animating: Bool = false,
             totalMs: Double = 0,
-            why: [String] = []
+            why: [String] = [],
+            phases: [Double] = [],
+            updateMs: Double? = nil,
+            encodeMs: Double = 0,
+            events: Int = 0,
+            allocations: UInt64 = 0,
+            cpuMs: Double? = nil
         ) {
             self.frame = frame
             self.commits = commits
             self.shaped = shaped
             self.animating = animating
-            self.totalMs = totalMs
+            self.totalMs = updateMs.map { $0 + encodeMs } ?? totalMs
             self.why = why
+            self.phases = phases
+            self.updateMs = updateMs ?? totalMs - encodeMs
+            self.encodeMs = encodeMs
+            self.events = events
+            self.allocations = allocations
+            self.cpuMs = cpuMs
         }
+
+        fileprivate func phase(_ slot: Int) -> Double {
+            phases.indices.contains(slot) ? phases[slot] : 0
+        }
+
+        /// Retain the original Swift frame/total_ms fields for existing log readers.
+        fileprivate func object(index: Int) -> [String: Any] {
+            func number(_ v: Double?) -> Any { FrameProfileLog.number(v) }
+            var obj: [String: Any] = [
+                "frame": frame, "total_ms": number(totalMs), "commits": commits,
+                "shaped": shaped, "animating": animating, "k": index,
+                "allocations": allocations, "events": events, "cpu_ms": number(cpuMs),
+                "ms": number(updateMs + encodeMs), "update_ms": number(updateMs),
+                "encode_ms": number(encodeMs),
+            ]
+            for (i, name) in FrameProfileLog.phaseKeys.enumerated() {
+                obj[name + "_cpu"] = number(phase(FRAME_PHASES + i))
+            }
+            if commits > 0 { obj["why"] = why }
+            return obj
+        }
+    }
+
+    private static let phaseKeys = ["view", "commit", "layout", "text", "paint", "apply"]
+
+    private static func number(_ value: Double?) -> Any {
+        guard let value, value.isFinite else { return NSNull() }
+        return value
     }
 
     public private(set) var rows: [Row] = []
@@ -171,18 +230,8 @@ public final class FrameProfileLog: @unchecked Sendable {
     public func push(_ row: Row) {
         #if !os(WASI)
         if let fh = handle {
-            var obj: [String: Any] = [
-                "frame": row.frame,
-                "total_ms": row.totalMs,
-                "commits": row.commits,
-                "shaped": row.shaped,
-                "animating": row.animating,
-            ]
-            if row.commits > 0 && !row.why.isEmpty {
-                obj["why"] = row.why
-            }
             do {
-                var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+                var data = try JSONSerialization.data(withJSONObject: row.object(index: rows.count), options: [.sortedKeys])
                 data.append(0x0A)
                 try fh.write(contentsOf: data)
             } catch {
@@ -198,6 +247,45 @@ public final class FrameProfileLog: @unchecked Sendable {
         rows.append(row)
     }
 
+    /// Averages exclude the startup frame when a steady sample exists.
+    /// CPU means only include frames whose thread clock was available.
+    public func summary() -> [String: Any] {
+        let steady = rows.dropFirst(rows.count > 1 ? 1 : 0)
+        let cpuCount = steady.reduce(0) { $0 + ($1.cpuMs == nil ? 0 : 1) }
+        func mean(cpu: Bool = false, _ metric: (Row) -> Double) -> Any {
+            let count = cpu ? cpuCount : steady.count
+            guard count > 0 else { return NSNull() }
+            var sum = 0.0
+            for row in steady where !cpu || row.cpuMs != nil { sum += metric(row) }
+            return Self.number(sum / Double(count))
+        }
+        var result: [String: Any] = [
+            "update_ms": mean { $0.updateMs },
+            "encode_submit_ms": mean { $0.encodeMs },
+            "allocations": mean { Double($0.allocations) },
+            "commits": mean { Double($0.commits) },
+            "shaped": mean { Double($0.shaped) },
+            "animating_fraction": mean { $0.animating ? 1 : 0 },
+            "thread_cpu_ms": mean(cpu: true) { $0.cpuMs ?? 0 },
+        ]
+        for (i, name) in ["view", "commit", "layout", "shape", "paint", "apply"].enumerated() {
+            let inclusive = name == "commit" || name == "layout"
+            result[name + (inclusive ? "_inclusive_ms" : "_ms")] = mean { $0.phase(i) }
+            result[name + "_cpu_ms"] = mean(cpu: true) { $0.phase(FRAME_PHASES + i) }
+        }
+        return result
+    }
+
+    internal func report(to standardError: FileHandle) {
+        if let encoded = try? JSONSerialization.data(withJSONObject: summary(), options: .sortedKeys) {
+            var line = Data("rune-frame-profile ".utf8)
+            line.append(encoded)
+            line.append(10)
+            standardError.write(line)
+        }
+        finish()
+    }
+
     /// Writes a final summary line and closes the log, reporting any I/O error instead of crashing.
     public func finish(summary: [String: Any] = [:]) {
         #if !os(WASI)
@@ -206,6 +294,13 @@ public final class FrameProfileLog: @unchecked Sendable {
         hasOpenStream = false
         do {
             var payload = summary
+            let memory: ProcessSnapshot? = ProcessSampler.snapshot()
+            func optional<T>(_ scalar: T?) -> Any { scalar as Any? ?? NSNull() }
+            payload["end"] = true
+            payload["resident"] = optional(memory?.usage.residentBytes)
+            payload["footprint"] = optional(memory?.usage.footprintBytes)
+            payload["footprint_peak"] = optional(memory?.usage.footprintPeakBytes)
+            payload["heap_live"] = optional(memory?.heap?.liveBytes)
             payload["summary"] = true
             payload["frames"] = rows.count
             var data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])

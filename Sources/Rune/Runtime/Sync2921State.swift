@@ -251,9 +251,14 @@ public struct PointerLockMachine: Sendable, Equatable {
 // MARK: - Edge Drag Capture (`crates/rune/src/runtime/input/edge_drag.rs`)
 
 internal struct ActiveEdgeDragCapture<State> {
+    /// Innermost capture on each physical edge at press time. This table is
+    /// discarded as soon as the touch moves far enough to choose its axis.
+    var candidates: [SwipeEdge: String] = [:]
+    var history: DragSampleHistory?
     var path: String
     var edge: SwipeEdge
     var touchId: UInt64?
+    var telemetry: PointerTelemetry
     var startWindow: Vec2
     var startLocal: Vec2
     var lastWindow: Vec2
@@ -270,6 +275,7 @@ internal struct ActiveEdgeDragCapture<State> {
 public struct CaretBrowsePosition: Sendable, Equatable {
     public var path: String
     public var byteOffset: Int
+    public var affinity: TextAffinity = .downstream
     public var anchorPath: String
     public var anchorByteOffset: Int
     public var preferredX: Float?
@@ -305,16 +311,11 @@ internal struct TouchPoint {
 internal enum TouchMultiPhase: Equatable {
     case idle
     case oneFinger(id: UInt64, axisLocked: Bool?)
-    case twoFinger(
-        idA: UInt64,
-        idB: UInt64,
-        lastMid: Vec2,
-        lastDist: Float,
-        lastAngle: Float,
-        magnifyOwner: String?,
-        wheelOwner: String?,
-        rotateOwner: String?
-    )
+    case twoFinger(TwoFingerGesture)
+    /// A finger remaining after a pinch can form another pair but cannot click.
+    case postPinch(UInt64)
+    /// The primary lifted before all non-captured secondary contacts.
+    case draining
 }
 
 // MARK: - Layout Seed Status (`crates/rune/src/runtime/layout_seed.rs`)
@@ -329,15 +330,9 @@ internal enum LayoutSeedStatus {
 // MARK: - Pending Field Menu Intercept State (`crates/rune/src/runtime/input/field_menu.rs`)
 
 internal struct PendingFieldMenuIntercept {
-    var targetPath: String
-    var context: FieldMenuContext
-    var menu: PopupMenu
-    var windowPos: Vec2
-    var wordRange: Range<Int>?
-    var word: String?
-    var suggestions: [String]
-    var spellToggleEnabled: Bool?
-    var capturedLanguages: [String]
+    let token = HostCallbackID.next()
+    let request: ErasedPopupRequest
+    var deferred: String?
 }
 
 // MARK: - VirtualItems Container State (`crates/rune/src/runtime/virtual_items/mod.rs`)
@@ -357,7 +352,7 @@ internal struct VirtualItemsWindowState {
 /// modular `extension Runtime` files to own each subsystem cleanly.
 internal struct Sync2921RuntimeState<State> {
     // Window & service requests drained in `applyTxResolved` and exposed via `Runtime.take*`
-    var pendingHaptics: [Haptic] = []
+    var pendingHaptics = HapticQueue()
     var pendingPathRequests: [PathRequest] = []
     var pendingResizeAction: ResizeEdge? = nil
     var pendingWindowSizeLimits: (min: (Float, Float)?, max: (Float, Float)?)? = nil
@@ -365,23 +360,26 @@ internal struct Sync2921RuntimeState<State> {
     var pendingColorScheme: ColorScheme? = nil
     var pendingWindowBackdrop: WindowBackdrop? = nil
     var pendingResizeAnchor: ResizeAnchor? = nil
+    #if os(macOS)
+    var hostedFullScreenState: MacOSFullScreenState?
+    var windowDocument: WindowDocument?
+    #endif
     var pendingSetFullScreen: Bool? = nil
-    var pendingDocumentEdited: Bool? = nil
-    var pendingRepresentedFile: URL?? = nil
+    var documentEdited = WindowLatch<Bool>.unset
+    var representedFile = WindowLatch<URL?>.unset
+    var inputDispatch = NativeInputDispatch()
     var pendingHoldFrameMaxSeconds: Double? = nil
     var pendingUrgentFrame: Bool = false
     /// `HostState::keep_awake` / `window_keep_awake` (`38695c064`, Power/KeepAwakeAPI.swift).
     var keepAwake = KeepAwakeRuntimeState()
     var keepAwakeSink: ((Bool) -> Void)? = nil
-    var queuedOpenUrlThen: [(id: UInt64, url: String, sameTab: Bool)] = []
+    var queuedOpenUrlThen: [(id: UInt64, link: OpenUrlRequest)] = []
     var inFlightOpenUrlThen: [UInt64: TxOpenUrlThenRequest] = [:]
     var nextOpenUrlThenId: UInt64 = 1
     var queuedOpenFiles: [(id: UInt64, options: FileDialogOptions)] = []
     var inFlightOpenFiles: [UInt64: TxOpenFilesRequest] = [:]
     var nextOpenFilesId: UInt64 = 1
     var pendingPollRequested: Bool = false
-    var pendingAddedFonts: [Data] = []
-    var pendingEmojiFamily: String?? = nil
 
     // Pointer lock (`El.pointerLock`)
     var pointerLock = PointerLockMachine()
@@ -399,9 +397,9 @@ internal struct Sync2921RuntimeState<State> {
     var lastWindowBlurredFocusPath: String? = nil
 
     // Link hover & link rect (`El.onLinkHover`, `Tx.linkRect`)
-    var hoveredLinkPath: String? = nil
-    var hoveredLinkId: String? = nil
-    var hoveredLinkRect: [Float]? = nil
+    var linkHover: HeldLinkHover<State>?
+    var reportedLinkFocus: ReportedLinkFocus<State>?
+    var pendingLinkHovers: [LinkHoverChange<State>] = []
     var activeLinkRectForTx: [Float]? = nil
 
     // Press point & pressing state for `Tx.pressing()` / `Tx.pressPoint()`
@@ -417,6 +415,7 @@ internal struct Sync2921RuntimeState<State> {
     var activeDropHoverWithinPaths: Set<String> = []
 
     // Field menu customization & `App.onFieldMenu` / `Tx.resolveFieldMenu`
+    var forceFieldMenuFallback = false
     var fieldMenuInterceptor: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     var activeFieldMenuIntercept: PendingFieldMenuIntercept? = nil
 
@@ -431,20 +430,19 @@ internal struct Sync2921RuntimeState<State> {
     var virtualItemsState: [String: VirtualItemsWindowState] = [:]
 
     // Caret browsing state (`El.caretBrowsing`)
-    var caretBrowse: CaretBrowsePosition? = nil
 
     // Multi-touch gesture state
     var activeTouches: [UInt64: TouchPoint] = [:]
     var touchMultiPhase: TouchMultiPhase = .idle
 
     // Rest-time heap trimming & settle-ready flags
-    var trimHeapAtRest: Bool = false
+    var trimHeapAtRest: Bool = HeapTrimSettings.platformDefault
     var trimCHeapAtRest: Bool = false
     var settleReady: Bool = false
 
     // LayoutSeed startup seeding
     var layoutSeedStatus: LayoutSeedStatus = .none
-    var offeredSeedRects: [String: [Float]?]? = nil
+    var layoutSeedKeeper: ((LayoutSeed) -> Void)?
     var firstLayoutSeed: LayoutSeed? = nil
 
     // Media keys opt-in & dead-key state
@@ -456,7 +454,4 @@ internal struct Sync2921RuntimeState<State> {
 
     // Last key event direction for `Tx.keyDirection`
     var activeKeyDirection: Direction = .ltr
-
-    // Nesting stack for thread-local `anchoredIn` boundary rects during paint
-    var anchorBoundaryPushFlags: [Bool] = []
 }

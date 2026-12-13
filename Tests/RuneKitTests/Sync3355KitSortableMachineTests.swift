@@ -1,3 +1,4 @@
+#if !RuneKitCoreOnly || RuneKitSortable
 import Testing
 import Rune
 import RuneKit
@@ -295,3 +296,4 @@ struct Sync3355KitSortableMachineTests {
         #expect(state.phase == .idle)
     }
 }
+#endif

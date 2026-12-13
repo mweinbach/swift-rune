@@ -78,6 +78,7 @@ def main():
                         raise SystemExit(f"Cannot resolve {dep}, required by {lib.name}")
         aligned = work / "aligned.apk"
         checked(tools / "zipalign", "-P", "16", "-f", "4", unsigned, aligned)
+        checked(tools / "zipalign", "-c", "-P", "16", "4", aligned)
         keystore = args.keystore or (work / "debug.keystore")
         if not keystore.exists():
             checked("keytool", "-genkeypair", "-keystore", keystore, "-storepass", "android", "-keypass", "android",
@@ -86,6 +87,7 @@ def main():
         checked(tools / "apksigner", "sign", "--ks", keystore, "--ks-pass", "pass:android",
                 "--ks-key-alias", "androiddebugkey", "--out", output, aligned)
         checked(tools / "apksigner", "verify", output)
+        checked(tools / "zipalign", "-c", "-P", "16", "4", output)
     print(output)
 
 

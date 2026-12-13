@@ -32,6 +32,86 @@ public enum Win32NeedsGpuFrameAction: Sendable, Equatable, Hashable {
 
 /// Pure Windows CPU-first handover policy (`window/win32/handover.rs`).
 public enum Win32CpuHandover {
+    /// A confirmed software-only adapter can paint a cosmetic first frame
+    /// immediately. Unknown probe results leave hardware discovery enabled.
+    static func needsGpuDecision(mode: CpuFirst, policy: GpuFallbackPolicy, gpuState: CpuGpuState,
+                                 firstFrameReady: Bool, reason: NeedsGpu,
+                                 probe: () -> Bool?) -> (policy: NeedsGpuPolicy, deferSoftwareNow: Bool) {
+        let deferNow = reason.isCosmeticModifier && gpuState == .waiting &&
+            mode == .auto && policy == .automatic && probe() == false
+        let effective: CpuGpuState = deferNow ? .softwareDeferred : gpuState
+        return (mode.needsGpuPolicy(policy: policy, gpuState: effective,
+                                    firstFrameReady: firstFrameReady, reason: reason), deferNow)
+    }
+
+    public enum IdleHandover: Equatable, Sendable {
+        case skip
+        case deferSoftware
+        case start(deferSoftware: Bool)
+    }
+
+    /// Keep the public start decision source-compatible. The host also
+    /// needs a hint about the presentation path when only WARP is present.
+    struct IdlePlan: Sendable, Equatable {
+        let action: IdleHandover
+        var directWarpHwnd = false
+    }
+
+    static func idlePlan(mode: CpuFirst, policy: GpuFallbackPolicy,
+                         readyAndDue: Bool, probe: () -> Bool?) -> IdlePlan {
+        guard mode.gpuOwed(readyAndDue: readyAndDue) else { return .init(action: .skip) }
+        guard policy == .automatic && (mode == .auto || mode == .gpu) else {
+            return .init(action: .start(deferSoftware: false))
+        }
+        let hardware = LaunchMarks.timed(("startup.dxgi_probe.begin", "startup.dxgi_probe.end"), probe)
+        LaunchMarks.spanNote("startup.dxgi_probe",
+            hardware.map { $0 ? "hardware" : "software_only" } ?? "unavailable")
+        if mode == .gpu {
+            return .init(action: .start(deferSoftware: false), directWarpHwnd: hardware == false)
+        }
+        return .init(action: hardware == false ? .deferSoftware : .start(deferSoftware: true))
+    }
+
+    /// A failed probe leaves classification to the actual prepared device.
+    public static func idleHandover(mode: CpuFirst, policy: GpuFallbackPolicy,
+                                    readyAndDue: Bool, probe: () -> Bool?) -> IdleHandover {
+        idlePlan(mode: mode, policy: policy, readyAndDue: readyAndDue, probe: probe).action
+    }
+
+    /// An idle build may wait for the CPU entrance animation to settle, but
+    /// only for one second from the first ready notification. A required
+    /// feature always promotes immediately, including during this wait.
+    static func shouldDeferQuietWait(ready: Bool, animating: Bool, urgent: Bool,
+                                     now: Double, readySince: Double) -> Bool {
+        ready && animating && !urgent && now < readySince + quietWait
+    }
+
+    static let quietWait: Double = 1
+
+    static let nudgeEvery: Double = 0.1
+    static let finishLimit: Double = 5
+
+    enum WaitingTurn: Equatable, Sendable {
+        case fail, resume, nudge, wait
+    }
+
+    /// The CPU still paints while WGL or DXGI waits for an uncommitted
+    /// visual. User input pauses the timeout until that input is shown.
+    static func waitingTurn(now: Double, since: Double, nudged: Double?, paused: Bool,
+                            inputPending: Bool) -> WaitingTurn {
+        if paused {
+            if !inputPending && now >= since + quietWait { return .resume }
+        } else if now >= since + finishLimit {
+            return .fail
+        }
+        return now < (nudged ?? since) + nudgeEvery ? .wait : .nudge
+    }
+
+    static func softwareRenderer(_ name: String) -> Bool {
+        name.lowercased().contains("gdi generic")
+            || GpuFallbackChain.isSoftwareAdapter(backend: "gl", deviceType: .other, name: name)
+    }
+
     /// How `prepare_render` handles a `NeedsGpu` error (`handover::needs_gpu_frame_action`).
     ///
     /// While handing over (`handingOver == true`) the GPU draws this same frame into its

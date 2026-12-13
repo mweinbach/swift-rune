@@ -182,7 +182,11 @@ struct Sync3355DesktopLayerShellPlacementOutsideTests {
         #expect(step(.pointerButton(.primary, pressed: false)).isEmpty)
 
         #expect(step(.pointerButton(.primary, pressed: true)).isEmpty)
+        // New holes invalidate only contacts they cover.
         #expect(step(.invalidate).isEmpty)
+        #expect(step(.pointerButton(.primary, pressed: false)) == [.press(.primary)])
+        #expect(step(.pointerButton(.primary, pressed: true)).isEmpty)
+        #expect(O.stepGesture(&g, .invalidate, bounds: bounds, grownHoles: [[45, 45, 10, 10]]).isEmpty)
         #expect(step(.pointerButton(.primary, pressed: false)).isEmpty)
         #expect(step(.pointerButton(.primary, pressed: true)).isEmpty)
         #expect(step(.pointerButton(.primary, pressed: false)) == [.press(.primary)])
@@ -277,15 +281,19 @@ struct Sync3355DesktopLayerShellPlacementOutsideTests {
         #expect(gesture(.pointerButton(.primary, pressed: true)).isEmpty)
         #expect(gesture(.pointerButton(.primary, pressed: false)).isEmpty)
 
-        // setOutside invalidates an in-flight press and updates only the region.
+        // A region update away from the press preserves it. Covering it cancels it.
         #expect(gesture(.pointerMotion(x: 80, y: 40)).isEmpty)
         #expect(gesture(.pointerButton(.primary, pressed: true)).isEmpty)
         c.setOutside(OutsideArea(holes: [[0, 0, 50, 50]]))
-        #expect(gesture(.pointerButton(.primary, pressed: false)).isEmpty)
         sent = sync(true)
         #expect(sent)
+        #expect(gesture(.pointerButton(.primary, pressed: false)) == [.primary])
         #expect(wire.calls.last == .region(O.subtractHoles(bounds: (100, 50), holes: [[0, 0, 50, 50]])))
         #expect(c.grownHoles == [[0, 0, 50, 50]])
+        #expect(gesture(.pointerButton(.primary, pressed: true)).isEmpty)
+        c.setOutside(OutsideArea(holes: [[70, 30, 25, 20]]))
+        #expect(sync(true))
+        #expect(gesture(.pointerButton(.primary, pressed: false)).isEmpty)
 
         // Hide destroys; show recreates; close ends permanently.
         sent = sync(false)

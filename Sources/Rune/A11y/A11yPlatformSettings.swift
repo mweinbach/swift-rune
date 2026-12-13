@@ -219,13 +219,8 @@ public enum AccessibilityRoleRules {
 
     /// Default live-region politeness for `role` / `rawRole` when `El.liveRegion` isn't explicitly set (`roles::default_live`).
     public static func defaultLive(role: ElementRole, rawRole: String? = nil) -> LiveRegion? {
-        if rawRole == "log" { return .polite }
-        if rawRole == "feed" { return nil }
-        switch role {
-        case .status: return .polite
-        case .alert: return .assertive
-        default: return nil
-        }
+        if let rawRole, let spec = AccessibilityRoleSpec.byName[rawRole] { return spec.defaultLive }
+        return AccessibilityRoleSpec.byName[role.rawValue]?.defaultLive
     }
 
     /// Container roles that own an ordered set of items (`size_of_set` / ARIA `aria-setsize`, `roles::ordered_set`).
@@ -234,7 +229,7 @@ public enum AccessibilityRoleRules {
         if rawRole == "feed" { return true }
         if rawRole == "log" || rawRole == "scrollbar" { return false }
         switch role {
-        case .group, .list, .listbox, .menu, .menuBar, .radiogroup, .tabList, .tree, .treeGrid:
+        case .group, .list, .listbox, .menu, .menuBar, .radiogroup, .tabList, .tree, .treeGrid, .rowGroup:
             return true
         default:
             return rawRole == "rowgroup"
@@ -301,6 +296,8 @@ public enum AccessibilityRoleRules {
         case "scrollbar": return "scroll-bar"
         case "log": return "log"
         case "list-marker": return "list-marker"
+        case "label": return "label"
+        case "paragraph": return "paragraph"
         default: return nil
         }
     }
@@ -369,6 +366,7 @@ public enum AccessibilityRoleRules {
             switch rawRole {
             case "feed", "scrollbar", "log": return .group
             case "list-marker": return .text
+            case "textbox": return keyed ? .group : nil
             default: break
             }
         }
@@ -384,7 +382,7 @@ public enum AccessibilityRoleRules {
         case .icon:
             if keyed || labelled() { return .image }
         case .separator:
-            if pressable() { return .splitter }
+            if keyed || labelled() || takesFocus || pressable() { return .splitter }
         case .presentation:
             break
         case .searchbox:
@@ -403,7 +401,7 @@ public enum AccessibilityRoleRules {
         return projectedRole(
             el.role,
             // A container carrying `El.testId` stays in the tree as a role-less group (320e59160).
-            keyed: el.keyId != nil || el.a11yTestId != nil,
+            keyed: el.keyId != nil || el.a11yTestId != nil || (el.role == .group && el._cold?.a11yProxy?.viewport == true),
             labelled: AccessibilityNameSource.nonblank(el.a11yLabel) != nil,
             pressable: el.a11yPressable,
             takesFocus: takesFocus,
@@ -459,6 +457,53 @@ public extension El {
 // MARK: - Increase Contrast & the capture presets (`platform/preferences.rs`, upstream #980/#981)
 
 public extension SystemPreferences {
+    /// Native iOS accessibility traits. Other platforms and headless
+    /// windows use false unless their runtime is explicitly configured.
+    static func boldText() -> Bool {
+        #if os(iOS) && canImport(UIKit)
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { UIAccessibility.isBoldTextEnabled }
+        #else
+        return false
+        #endif
+    }
+
+    static func buttonShapes() -> Bool {
+        #if os(iOS) && canImport(UIKit)
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { UIAccessibility.buttonShapesEnabled }
+        #else
+        return false
+        #endif
+    }
+
+    static func differentiateWithoutColor() -> Bool {
+        #if os(iOS) && canImport(UIKit)
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { UIAccessibility.shouldDifferentiateWithoutColor }
+        #else
+        return false
+        #endif
+    }
+
+    static func invertColors() -> Bool {
+        #if os(iOS) && canImport(UIKit)
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { UIAccessibility.isInvertColorsEnabled }
+        #else
+        return false
+        #endif
+    }
+
+    static func largeContentViewerEnabled() -> Bool {
+        #if os(iOS) && canImport(UIKit)
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { UILargeContentViewerInteraction.isEnabled }
+        #else
+        return false
+        #endif
+    }
+
     /// `RUNE_INCREASE_CONTRAST=1`: `increasedContrast()` on, for captures and checks
     /// (`increased_contrast_preset`).
     static func increasedContrastPreset(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
@@ -470,16 +515,21 @@ public extension SystemPreferences {
         SystemContrast.fromEnvironment(env)
     }
 
-    /// Whether the system asks apps for more contrast: macOS's Increase Contrast (Accessibility >
-    /// Display), or a Windows contrast theme. `RUNE_INCREASE_CONTRAST=1` reports it on without
-    /// turning it on for the whole machine (`increased_contrast`). Elsewhere (iOS included, as
-    /// upstream's `#[cfg(not(any(macos, windows)))]`) it is the preset alone.
+    /// System Increase Contrast, UIKit Darker System Colors or a desktop
+    /// contrast theme. RUNE_INCREASE_CONTRAST=1 forces the same native preference.
     static func increasedContrast(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         if increasedContrastPreset(env) { return true }
         #if os(macOS) && canImport(AppKit)
         return NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         #elseif os(Windows)
         return SystemPreferences.current().contrast != nil
+        #elseif os(Linux)
+        return LinuxSystemSettings.current.increasedContrast
+        #elseif os(Android)
+        return AndroidHostSettings.increasedContrast
+        #elseif canImport(UIKit) && !os(watchOS)
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { UIAccessibility.isDarkerSystemColorsEnabled }
         #else
         return false
         #endif
@@ -503,7 +553,13 @@ public extension SystemPreferences {
     /// or `RUNE_REDUCE_TRANSPARENCY=1` (`platform/preferences.rs::reduced_transparency`, commit 707f6d6f5).
     static func reducedTransparency(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         if reducedTransparencyPreset(env) { return true }
-        #if os(macOS) && canImport(AppKit)
+        #if os(Android)
+        return AndroidHostSettings.reducedTransparency
+        #elseif os(Linux)
+        return LinuxSystemSettings.current.reducedTransparency
+        #elseif os(Windows)
+        return WindowsPreferences.reducedTransparency
+        #elseif os(macOS) && canImport(AppKit)
         return NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         #elseif canImport(UIKit) && !os(watchOS)
         if Thread.isMainThread {
@@ -538,7 +594,7 @@ public enum SystemTextScale {
     /// Converts a double-precision scale factor into a sanitized `Float`.
     public static func fromDouble(_ scale: Double) -> Float? {
         guard scale.isFinite, scale > 0 else { return nil }
-        return sanitize(Float(scale))
+        return Float(min(max(scale, Double(minScale)), Double(maxScale)))
     }
 
     /// Converts Windows' `TextScaleFactor` DWORD percentage (e.g. `150` -> `1.5`) into a sanitized scale factor.
@@ -584,20 +640,9 @@ public enum SystemTextScale {
         env["RUNE_TEXT_SCALE"].flatMap(parseEnv)
     }
 
-    /// Samples the system text-size scale factor (honoring `RUNE_TEXT_SCALE` ahead of OS; `1.0` on macOS).
+    /// Samples the platform's preferred text scale, with the capture preset taking priority.
     public static func current(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Float {
-        if let p = preset(env) { return p }
-        #if canImport(UIKit) && !os(watchOS)
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated {
-                let pt = Double(UIFont.preferredFont(forTextStyle: .body).pointSize)
-                return fromIOSBodyPoints(pt) ?? defaultScale
-            }
-        }
-        return defaultScale
-        #else
-        return defaultScale
-        #endif
+        preset(env) ?? readPlatform(env)
     }
 }
 
@@ -616,7 +661,20 @@ public extension Runtime {
 
     /// What a native window reads of the system as it opens: contrast theme, Increase Contrast,
     /// Reduce Transparency, system text scale, and system caret blink (`window.rs`).
+    @discardableResult
+    internal func readAccessibilityVisualTraits() -> Bool {
+        let before = cxSettings.accessibilityTraits
+        let traits = AccessibilityVisualTraits.override
+        setBoldText(traits?.contains(.boldText) ?? SystemPreferences.boldText())
+        setButtonShapes(traits?.contains(.buttonShapes) ?? SystemPreferences.buttonShapes())
+        setDifferentiateWithoutColor(traits?.contains(.differentiateWithoutColor) ?? SystemPreferences.differentiateWithoutColor())
+        setInvertColors(traits?.contains(.invertColors) ?? SystemPreferences.invertColors())
+        setLargeContentViewerEnabled(traits?.contains(.largeContentViewerEnabled) ?? SystemPreferences.largeContentViewerEnabled())
+        return before != cxSettings.accessibilityTraits
+    }
+
     func readSystemContrastSettings() {
+        readAccessibilityVisualTraits()
         setSystemContrast(SystemPreferences.current().contrast)
         setSystemIncreasedContrast(SystemPreferences.increasedContrast())
         setSystemReducedTransparency(SystemPreferences.reducedTransparency())
@@ -631,6 +689,7 @@ public extension Runtime {
     @discardableResult
     func readSystemAccessibilitySettings(forceReducedMotion: Bool = false) -> Bool {
         let wasDirty = needsCommit
+        readAccessibilityVisualTraits()
         let prefs = SystemPreferences.current()
         setSystemReducedMotion(forceReducedMotion || prefs.reducedMotion)
         setSystemContrast(prefs.contrast)

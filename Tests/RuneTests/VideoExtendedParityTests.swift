@@ -1583,6 +1583,24 @@ struct VideoRuntimeExtendedParityTests {
     }
 
     #if canImport(AVFoundation) && !os(watchOS)
+    @Test func aBusyClipNeverStallsTheParkingRegistry() {
+        MediaPlaybackGate.setEnabled(false)
+        Player.resetParkedForTest()
+        defer { Player.resetParkedForTest() }
+        let busy = Player.audio("missing-park-busy.m4a")
+        let other = Player.audio("missing-park-other.m4a")
+        #expect(Player.parkedWithForTest(busy).isEmpty)
+        let done = DispatchGroup()
+        busy.withControlLockForTest {
+            DispatchQueue.global().async(group: done) {
+                _ = Player.parkedWithForTest(other)
+            }
+            #expect(done.wait(timeout: .now() + 2) == .success)
+        }
+        // A failing implementation can complete as soon as we release the lock.
+        #expect(done.wait(timeout: .now() + 2) == .success)
+    }
+
     @Test("a_clip_dropped_during_a_parking_pass_is_destroyed_outside_the_lock")
     func aClipDroppedDuringAParkingPassIsDestroyedOutsideTheLock() {
         Player.resetParkedForTest()
@@ -2016,6 +2034,34 @@ struct VideoRuntimeExtendedParityTests {
         #expect(without.state.isFailed)
         #expect(server.refusedCount > 0)
     }
+
+    #if os(Linux) && canImport(CRuneMedia)
+    @Test("GStreamer attaches live media headers only to the original HTTP origin")
+    func liveMediaHeaderOrigin() throws {
+        let bytes = try Data(contentsOf: mediaFixtureURL("silence.wav"))
+        let remote = try AuthRangeHTTPServer(body: bytes, contentType: "audio/wav")
+        defer { remote.stop() }
+        let server = try AuthRangeHTTPServer(body: bytes, contentType: "audio/wav", redirects: [
+            "/media/clip-hop.wav": remote.baseURL + ".wav"
+        ])
+        defer { server.stop() }
+        func direct(_ suffix: String) throws -> DesktopMediaSource {
+            let request = Player.request(server.baseURL + suffix)
+                .header("Authorization", "Bearer let-me-in")
+                .header("X-Media-Token", "Bearer let-me-in")
+            return try DesktopMediaSource(request: request, downloadRemote: false, streamHTTP: true)
+        }
+        let source = try direct(".wav")
+        #expect(!source.url.isFileURL)
+        let decoder = try DesktopMediaDecoder(source: source, kind: .audio, headless: true)
+        #expect(decoder.meta.hasSound && decoder.meta.duration != nil)
+        #expect(server.refusedCount == 0)
+        #expect(throws: NativeSurfaceError.self) {
+            try DesktopMediaDecoder(source: direct("-hop.wav"), kind: .audio, headless: true)
+        }
+        #expect(remote.refusedCount == 0)
+    }
+    #endif
 
     #if canImport(CRuneMedia)
     @Test("authenticated media keeps headers on its origin and removes its temporary file on release")

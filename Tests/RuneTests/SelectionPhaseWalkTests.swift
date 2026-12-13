@@ -411,10 +411,15 @@ private enum FourTextWalk {
         }
 
         func commit(remount: Bool) {
+            // The reference settles with one-second frame deltas and then
+            // restores its input clock. Swift frame times are absolute, and
+            // the animation clock never rewinds between histories.
+            defer { runtime.currentTime = now }
             runtime.frame(at: now)
             if remount {
+                let start = runtime.cxSettings.lastHostTime
                 for i in 1...8 where runtime.isAnimating || runtime.needsCommit {
-                    runtime.frame(at: now + Double(i))
+                    runtime.frame(at: start + Double(i))
                 }
             }
         }
@@ -427,6 +432,7 @@ private enum FourTextWalk {
             let remount = doc.remounted
             let edited = doc != Document()
             reference = Reference()
+            runtime.currentTime = now
             if edited {
                 runtime.update(at: now) { state, _ in state = Document() }
                 commit(remount: remount)

@@ -91,9 +91,16 @@ public struct CubicBezier: Sendable, Hashable, Codable {
         return t
     }
 
-    /// Evaluates `(y, dy/du)` at normalized time `u in [0, 1]`.
+    /// Eased progress without the velocity used to retarget a tween.
+    public func eval(_ u: Float) -> Float { sample(u) }
+
+    /// Solve the time coordinate once for both the value and the velocity.
     public func evalWithSlope(_ u: Float) -> (Float, Float) {
-        (sample(u), derivative(u))
+        if x1 == y1 && x2 == y2 { return (sample(u), 1) }
+        if u <= 0 { return (0, slope(at: 0)) }
+        if u >= 1 { return (1, slope(at: 1)) }
+        let t = solveCurveX(u)
+        return (sampleCurveY(t), slope(at: t))
     }
 
     /// Evaluates `y` at normalized time `u in [0, 1]`.
@@ -108,14 +115,10 @@ public struct CubicBezier: Sendable, Hashable, Codable {
     /// Evaluates `dy/du` at normalized time `u in [0, 1]`.
     public func derivative(_ u: Float) -> Float {
         if x1 == y1 && x2 == y2 { return 1 }
-        let t: Float
-        if u <= 0 {
-            t = 0
-        } else if u >= 1 {
-            t = 1
-        } else {
-            t = solveCurveX(u)
-        }
+        return slope(at: solveCurveX(u))
+    }
+
+    private func slope(at t: Float) -> Float {
         let dx = sampleCurveDerivativeX(t)
         let dy = sampleCurveDerivativeY(t)
         if abs(dx) < 1e-6 {
@@ -176,24 +179,20 @@ public enum Easing: Sendable, Hashable {
                 return ((bucket + 1) / (n + 1)).clamped(to: 0...1)
             }
         case .piecewise(let pts):
-            guard !pts.isEmpty else { return u.clamped(to: 0...1) }
-            if u <= pts[0].x { return pts[0].y }
-            for i in 1..<pts.count {
-                let p0 = pts[i - 1]
-                let p1 = pts[i]
-                if u <= p1.x {
-                    let span = p1.x - p0.x
-                    if span <= 1e-6 { return p1.y }
-                    let f = (u - p0.x) / span
-                    return p0.y + (p1.y - p0.y) * f
-                }
-            }
-            return pts[pts.count - 1].y
+            return piecewiseSample(u, pts).0
         }
     }
 
+    /// Eased progress at normalized time `u`.
+    public func eval(_ u: Float) -> Float { sample(u) }
+
     public func evalWithSlope(_ u: Float) -> (Float, Float) {
-        (sample(u), derivative(u))
+        switch self {
+        case .linear: return (sample(u), derivative(u))
+        case .cubicBezier(let curve): return curve.evalWithSlope(u)
+        case .steps: return (sample(u), 0)
+        case .piecewise(let stops): return piecewiseSample(u, stops)
+        }
     }
 
     public func derivative(_ u: Float) -> Float {
@@ -205,17 +204,83 @@ public enum Easing: Sendable, Hashable {
         case .steps:
             return 0.0
         case .piecewise(let pts):
-            guard pts.count >= 2 else { return 1.0 }
-            let clamped = u.clamped(to: 0...1)
-            for i in 1..<pts.count {
-                let p0 = pts[i - 1]
-                let p1 = pts[i]
-                if clamped <= p1.x || i == pts.count - 1 {
-                    let span = p1.x - p0.x
-                    return span > 1e-6 ? (p1.y - p0.y) / span : 0.0
-                }
-            }
-            return 0.0
+            return piecewiseSample(u, pts).1
         }
+    }
+
+    /// Find the first stop strictly to the right. A vertical jump belongs
+    /// to the following segment, including when scheduling a dwell timer.
+    private func rightStop(_ x: Float, _ stops: [Vec2]) -> Int {
+        var lo = 1, hi = stops.count - 1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if stops[mid].x <= x { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    private func piecewiseSample(_ u: Float, _ stops: [Vec2]) -> (Float, Float) {
+        guard let first = stops.first, let last = stops.last else { return (u.clamped(to: 0...1), 1) }
+        guard stops.count > 1 else { return (first.y, 0) }
+        let x = min(max(u, first.x), last.x)
+        let index = rightStop(x, stops)
+        let a = stops[index - 1], b = stops[index]
+        let span = b.x - a.x
+        guard span > 0 else { return (b.y, 0) }
+        let slope = (b.y - a.y) / span
+        return (a.y + (x - a.x) * slope, slope)
+    }
+}
+
+extension Easing {
+    /// End phase of the current constant segment, including clamped leading/trailing
+    /// holds. A malformed table cannot safely suppress a frame.
+    public func flatSegmentEnd(_ x: Double) -> Double? {
+        guard case .piecewise(let stops) = self, (0..<1).contains(x),
+              let first = stops.first, let last = stops.last,
+              stops.allSatisfy({ $0.x.isFinite && $0.y.isFinite }),
+              zip(stops, stops.dropFirst()).allSatisfy({ $0.x <= $1.x }) else { return nil }
+        if stops.count == 1 { return 1 }
+        let phase = Float(x)
+        let value = piecewiseSample(phase, stops).0
+        guard value.isFinite else { return nil }
+        if phase >= last.x { return last.x < 1 ? 1 : nil }
+        var end = phase < first.x ? min(1, Double(first.x)) : x
+        var index = rightStop(max(phase, first.x), stops)
+        while index < stops.count && stops[index - 1].y == value && stops[index].y == value {
+            end = max(end, min(1, Double(stops[index].x)))
+            index += 1
+        }
+        if index == stops.count { end = 1 }
+        return end > x ? end : nil
+    }
+
+    /// True for continuous non-decreasing curves mapping the unit interval onto itself.
+    public var isMonotonicUnit: Bool {
+        switch self {
+        case .linear: return true
+        case .steps: return false
+        case .cubicBezier(let curve): return curve.isMonotonicUnit
+        case .piecewise(let points):
+            guard let first = points.first, let last = points.last else { return true }
+            guard first.x >= 0, last.x <= 1, first.y == 0, last.y == 1 else { return false }
+            return zip(points, points.dropFirst()).allSatisfy { a, b in
+                a.x <= b.x && a.y <= b.y && (a.x != b.x || a.y == b.y)
+            }
+        }
+    }
+}
+
+extension CubicBezier {
+    public var isMonotonicUnit: Bool {
+        guard (0...1).contains(x1), (0...1).contains(x2),
+              y1.isFinite, y2.isFinite, y1 >= 0, y2 <= 1 else { return false }
+        // The endpoint slopes are nonnegative. Only an interior minimum of
+        // y'(t) = a*t² + b*t + c can reverse direction.
+        let c = 3 * Double(y1)
+        let b = 2 * (3 * (Double(y2) - Double(y1)) - c)
+        let a = 3 * (1 - c - b / 2)
+        if a > 0 && b < 0 && -b < 2 * a { return 4 * a * c >= b * b }
+        return true
     }
 }

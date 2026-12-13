@@ -27,11 +27,14 @@ final class Sync3355GraphicsGrowthCardPaintTests: XCTestCase {
         XCTAssertFalse(GrowthCardPaint.rowSetsGrowthBottom(clip: true, overflow: true, streaming: true, paced: true), "an overflowing stream")
     }
 
-    func testInheritFadeTakesOverWhenInsetEvenIfNarrower() {
-        XCTAssertTrue(GrowthCardPaint.ownFadeTakesOver(own: 4, inherited: 10, inset: 2), "inset at all: the nested fade wins (new)")
-        XCTAssertTrue(GrowthCardPaint.ownFadeTakesOver(own: 12, inherited: 10, inset: 0))
-        XCTAssertFalse(GrowthCardPaint.ownFadeTakesOver(own: 4, inherited: 10, inset: 0))
-        XCTAssertFalse(GrowthCardPaint.ownFadeTakesOver(own: 0, inherited: 10, inset: 20))
+    func testInheritFadeTakesOverWhenInsetReachesTheOuterOpaqueEnd() {
+        XCTAssertFalse(GrowthCardPaint.ownFadeTakesOver(own: 4, inherited: 10, outerDistance: 2, innerDistance: 0))
+        XCTAssertFalse(GrowthCardPaint.ownFadeTakesOver(own: 4, inherited: 10, outerDistance: 5.99, innerDistance: 0))
+        XCTAssertTrue(GrowthCardPaint.ownFadeTakesOver(own: 4, inherited: 10, outerDistance: 6, innerDistance: 0))
+        XCTAssertTrue(GrowthCardPaint.ownFadeTakesOver(own: 4, inherited: 10, outerDistance: 10, innerDistance: 4))
+        XCTAssertTrue(GrowthCardPaint.ownFadeTakesOver(own: 12, inherited: 10, outerDistance: 0, innerDistance: 0))
+        XCTAssertFalse(GrowthCardPaint.ownFadeTakesOver(own: 4, inherited: 10, outerDistance: 0, innerDistance: 0))
+        XCTAssertFalse(GrowthCardPaint.ownFadeTakesOver(own: 0, inherited: 10, outerDistance: 20, innerDistance: 0))
     }
 
     func testPaintReadsGrowthCardStorage() {

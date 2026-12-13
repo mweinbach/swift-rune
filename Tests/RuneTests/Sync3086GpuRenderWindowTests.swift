@@ -463,17 +463,20 @@ struct Sync3086GpuRenderWindowTests {
             "10 ms frame at 60 Hz leaves > period/4 and must admit next vsync tick"
         )
 
-        let latePresent = nextNow - 0.003 // 3 ms <= period/4
-        #expect(
-            !DisplayLinkPacer.permits(
-                lastPresent: latePresent,
+        // The display-link minimum gap is now capped at 2 ms. At 60 Hz
+        // a 3 ms remainder admits the tick even inside the last quarter.
+        func admitsGap(_ gap: Double) -> Bool {
+            DisplayLinkPacer.permits(
+                lastPresent: nextNow - gap,
                 lastTarget: firstTarget,
                 target: nextTarget,
                 now: nextNow,
                 period: period
-            ),
-            "burst present <= period/4 before next tick must still skip"
-        )
+            )
+        }
+        #expect(admitsGap(0.003))
+        #expect(!admitsGap(0.002))
+        #expect(!admitsGap(0.001))
     }
 
     @Test("Stale coasting ticks are rejected while fresh and active ticks pass")
@@ -656,7 +659,14 @@ struct Sync3086GpuRenderWindowTests {
 
                     let cb = try #require(renderer.commandQueue.makeCommandBuffer())
                     try renderer.encodeUI(frame: frame, into: target, commandBuffer: cb).get()
+                    let shown = renderer.presentedDamageRects()
                     let drawn = renderer.damageDrawn()
+                    #expect(renderer.presentedDamageRects() == shown)
+                    if case .success(.partial) = drawn {
+                        #expect(shown?.isEmpty == false)
+                    } else {
+                        #expect(shown == nil)
+                    }
                     cb.commit()
                     cb.waitUntilCompleted()
                     if looped == nil {

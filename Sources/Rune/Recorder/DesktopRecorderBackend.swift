@@ -23,19 +23,46 @@ internal enum RecorderBackend {
         .success(startCapture(shared: shared, attempt: attempt, url: url, options: options, synthetic: false))
     }
 
+    static func inputError(_ error: AudioInputError, deviceId: String?) -> RecorderError {
+        switch error {
+        case .deviceNotFound(let reason):
+            if let deviceId { return RecorderError("input device '\(deviceId)' was not found") }
+            if reason.contains("no default") { return "no microphone is connected" }
+            return RecorderError("no microphone is connected: \(reason)")
+        case .permissionDenied(let reason):
+            let detail = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if detail.isEmpty { return "microphone access is denied" }
+            return RecorderError("microphone access is denied: \(detail)")
+        case .invalidConfig(let reason):
+            return RecorderError("invalid recording settings: \(reason)")
+        case .unsupported:
+            return "recording isn't supported on this platform"
+        case .openFailed(let reason):
+            return RecorderError("couldn't start recording from the microphone: \(reason)")
+        }
+    }
+
     static func startCapture(shared: RecorderShared, attempt: UInt64, url: URL,
-                             options: RecorderOptions, synthetic: Bool) -> RecorderBackendSession {
+                             options: RecorderOptions, synthetic: Bool,
+                             input: AudioInputStream? = nil) -> RecorderBackendSession {
         let session = RecorderBackendSession()
+        var options = options
+        // The requested rate stays observable in config(). The capture and sink use the
+        // same negotiated rate to keep encoded timestamps, duration and meters in sync.
+        if options.format == .opusWebM { options.sampleRate = WebMRecording.sampleRate }
+        #if os(Windows)
+        if options.format == .aac && options.sampleRate != 44_100 { options.sampleRate = 48_000 }
+        #endif
         let capture = DesktopMicCapture(shared: shared, attempt: attempt, url: url,
                                         options: options, session: session)
-        let thread = Thread { capture.run(synthetic: synthetic) }
+        let thread = Thread { capture.run(synthetic: synthetic, input: input) }
         thread.name = "rune-recorder"
         thread.start()
         return session
     }
 }
 
-/// The originating thread owns every native operation. Runtime callbacks have a separate serial
+/// The encoding thread drains a bounded capture ring. Runtime callbacks have a separate serial
 /// queue so a waker can call stop synchronously without waiting for its own capture thread.
 private final class DesktopMicCapture: @unchecked Sendable {
     private enum End {
@@ -60,21 +87,28 @@ private final class DesktopMicCapture: @unchecked Sendable {
         self.session = session
     }
 
-    func run(synthetic: Bool) {
+    private func openStream(synthetic: Bool) throws -> AudioInputStream {
+        var config = AudioInputConfig(sampleRate: options.sampleRate, channels: options.channels)
+            .bufferDuration(.milliseconds(500))
+        if let id = options.deviceId { config = config.deviceId(id) }
+        do {
+            return try synthetic ? AudioInputDesktop.generatedStream(config) : AudioInputStream.open(config)
+        } catch {
+            throw RecorderBackend.inputError(error, deviceId: options.deviceId)
+        }
+    }
+
+    func run(synthetic: Bool, input: AudioInputStream?) {
         RecorderBackend.markRecorderThread()
         do {
+            let stream = try input ?? openStream(synthetic: synthetic)
+            defer { stream.stop() }
+            guard stream.sampleRate() == options.sampleRate && stream.channels() == options.channels else {
+                throw RecorderError("invalid recording settings: capture and output formats differ")
+            }
             let output = try DesktopRecordingFile(url: url, options: options)
-            var error = [CChar](repeating: 0, count: 512)
-            let size = error.count
-            guard let mic = rune_mic_open(options.sampleRate, options.channels, synthetic ? 1 : 0, &error, size) else {
-                throw RecorderError.native(error)
-            }
-            let end: End
-            do {
-                defer { rune_mic_close(mic) }
-                notifications.async { [weak shared, attempt] in shared?.began(attempt: attempt) }
-                end = try record(mic, output: output)
-            }
+            notifications.async { [weak shared, attempt] in shared?.began(attempt: attempt) }
+            let end = try record(stream, output: output)
             if case .cancel(let reply) = end {
                 output.close()
                 session.complete(.failure(RecorderError("The recording was cancelled")))
@@ -107,42 +141,69 @@ private final class DesktopMicCapture: @unchecked Sendable {
         notifications.async { [weak shared, attempt] in shared?.beganFailure(attempt: attempt, error: error.message) }
     }
 
-    private func record(_ mic: OpaquePointer, output: DesktopRecordingFile) throws -> End {
-        let capacity = max(1, Int(options.sampleRate) / 50)
-        var samples = [Float](repeating: 0, count: capacity * Int(options.channels))
-        var error = [CChar](repeating: 0, count: 512)
-        let errorSize = error.count
+    private func record(_ stream: AudioInputStream, output: DesktopRecordingFile) throws -> End {
+        let channels = Int(stream.channels())
+        let rate = stream.sampleRate() * UInt32(channels)
+        var scratch = [Float](repeating: 0, count: 4096)
         var meter = RecorderMeter()
-        var framesSinceMeter = 0
         var paused = false
-        while shared != nil {
-            if let command = session.pop(timeout: paused ? 0.25 : 0) {
-                switch command {
-                case .stop(let reply): return .stop(reply)
-                case .cancel(let reply): return .cancel(reply)
-                case .pause: paused = true
-                case .resume: paused = false
-                }
-                guard rune_mic_set_paused(mic, paused ? 1 : 0, &error, errorSize) != 0 else {
-                    return .disappeared(RecorderError.native(error).message)
-                }
-            }
-            if paused { continue }
-            let count = Int(rune_mic_read(mic, &samples, UInt32(capacity), 20, &error, errorSize))
-            guard count >= 0 else { return .disappeared(RecorderError.native(error).message) }
-            if count == 0 { continue }
-            guard count <= capacity else { throw RecorderError("Microphone returned too many frames") }
-            try output.append(samples, frames: count)
-            meter.pushSamples(rate: options.sampleRate * UInt32(options.channels), count: count * Int(options.channels)) {
-                samples[$0]
-            }
-            framesSinceMeter += count
-            if framesSinceMeter >= Int(Double(options.sampleRate) * Recorder.meterInterval) {
-                let level = meter.level()
-                notifications.async { [weak shared, attempt] in shared?.metered(attempt: attempt, level: level) }
-                framesSinceMeter = 0
+        func drain() throws {
+            while true {
+                let count = stream.tryReadSamples(into: &scratch)
+                if count <= 0 { return }
+                let frames = count / channels
+                if paused || frames == 0 { continue }
+                meter.pushSamples(rate: rate, count: frames * channels) { scratch[$0] }
+                try output.append(scratch, frames: frames)
             }
         }
+
+        while shared != nil {
+            if let command = session.pop(timeout: Recorder.meterInterval) {
+                switch command {
+                case .stop(let reply):
+                    stream.stop()
+                    do {
+                        if !paused { try drain() }
+                    } catch {
+                        // The stop command is already out of the queue. Return its own reply
+                        // even if writing the last captured packet fails.
+                        reply.send(.failure(RecorderError(String(describing: error))))
+                        throw error
+                    }
+                    return .stop(reply)
+                case .cancel(let reply):
+                    stream.stop()
+                    return .cancel(reply)
+                case .pause:
+                    if !paused {
+                        try drain()
+                        meter = RecorderMeter()
+                        paused = true
+                    }
+                case .resume:
+                    stream.clear()
+                    paused = false
+                case .synchronize(let reply):
+                    reply.send(())
+                }
+                continue
+            }
+            try drain()
+            if !paused {
+                let level = meter.level()
+                notifications.async { [weak shared, attempt] in shared?.metered(attempt: attempt, level: level) }
+            }
+            if case .deviceLost(let reason) = stream.state() {
+                stream.stop()
+                if !paused { try drain() }
+                let detail = reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "the input device went away" : reason
+                return .disappeared("recording stopped: \(detail)")
+            }
+        }
+        stream.stop()
+        if !paused { try drain() }
         return .ownerReleased
     }
 }

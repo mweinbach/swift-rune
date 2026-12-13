@@ -6,11 +6,13 @@
 #include <oleauto.h>
 #include <uiautomation.h>
 #include "RuneTextProvider.hpp"
+#include "RuneScrollAxis.hpp"
 #include "WindowRedraw.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cwchar>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -22,18 +24,41 @@
 #include <vector>
 
 namespace {
+// UIAutomationCoreApi.h in MinGW exposes the property identifiers but not
+// the corresponding LandmarkType and HeadingLevel enum constants.
+#if defined(__MINGW32__)
+constexpr int firstHeadingLevel = 80051;
+constexpr int customLandmarkID = 80000;
+constexpr int formLandmarkID = 80001;
+constexpr int mainLandmarkID = 80002;
+constexpr int navigationLandmarkID = 80003;
+constexpr int searchLandmarkID = 80004;
+#else
+constexpr int firstHeadingLevel = HeadingLevel1;
+constexpr int customLandmarkID = UIA_CustomLandmarkTypeId;
+constexpr int formLandmarkID = UIA_FormLandmarkTypeId;
+constexpr int mainLandmarkID = UIA_MainLandmarkTypeId;
+constexpr int navigationLandmarkID = UIA_NavigationLandmarkTypeId;
+constexpr int searchLandmarkID = UIA_SearchLandmarkTypeId;
+#endif
+
 struct Node {
     int id = 0, parent = -1, control = UIA_WindowControlTypeId;
     std::wstring key, role, name, help, value, shortcut;
     UiaRect rect{};
     bool focusable = false, disabled = false, secure = false, readOnly = true, modal = false;
-    bool pressable = false, settable = false, hasRange = false, scrollItem = false;
+    bool pressable = false, settable = false, hasRange = false, scrollItem = false, contextMenu = false;
     int toggle = -1, live = 0, selected = -1, expanded = -1;
     int level = 0, position = 0, size = 0;
     int rowCount = -1, columnCount = -1;
     int rowIndex = -1, columnIndex = -1;
     int rowSpan = 1, columnSpan = 1;
     double minimum = 0, maximum = 0, number = 0, step = 0;
+    std::shared_ptr<const RuneScrollMetrics> scroll;
+    const RuneScrollMetrics &scrollMetrics() const {
+        static const RuneScrollMetrics empty{};
+        return scroll ? *scroll : empty;
+    }
     int selectionContainer = -1;
     int containingGrid = -1;
     int effectiveRowIndex = -1;
@@ -66,7 +91,7 @@ struct Node {
         return isRadio() || role == L"listitem" || role == L"menuitem" || role == L"tab" ||
                role == L"menu-item-check-box" || role == L"treeitem" || role == L"option";
     }
-    int headingLevel() const { return role == L"heading" ? HeadingLevel1 + std::min(level > 0 ? level : 2, 9) - 1 : 0; }
+    int headingLevel() const { return role == L"heading" ? firstHeadingLevel + std::min(level > 0 ? level : 2, 9) - 1 : 0; }
     const wchar_t *customLandmark() const {
         if (role == L"banner") return L"banner";
         if (role == L"complementary") return L"complementary";
@@ -75,11 +100,11 @@ struct Node {
         return L"";
     }
     int landmarkType() const {
-        if (role == L"main") return UIA_MainLandmarkTypeId;
-        if (role == L"navigation") return UIA_NavigationLandmarkTypeId;
-        if (role == L"search") return UIA_SearchLandmarkTypeId;
-        if (role == L"form" && !name.empty()) return UIA_FormLandmarkTypeId;
-        return *customLandmark() ? UIA_CustomLandmarkTypeId : 0;
+        if (role == L"main") return mainLandmarkID;
+        if (role == L"navigation") return navigationLandmarkID;
+        if (role == L"search") return searchLandmarkID;
+        if (role == L"form" && !name.empty()) return formLandmarkID;
+        return *customLandmark() ? customLandmarkID : 0;
     }
 };
 struct Tree {
@@ -92,17 +117,24 @@ struct Action {
     double number;
     int start = 0, end = 0;
     std::shared_ptr<const RuneUiaTextContent> selectionText;
+    RuneUiaScrollRequest scroll{};
 };
+// GetFocus is relative to the calling thread's input queue. Capture it on
+// the window thread, never on an arbitrary UI Automation provider thread.
+bool nativeFocus(HWND hwnd) {
+    return hwnd && GetForegroundWindow() == hwnd && GetFocus() == hwnd;
+}
+
 class Provider;
 struct Window {
     std::mutex lock;
     HWND hwnd;
-    bool active = false, focusChanged = false;
+    bool active = false, focused = false;
     std::atomic<bool> disconnected{false};
     std::shared_ptr<const Tree> tree;
     std::deque<Action> actions;
     std::unordered_set<Provider *> providers;
-    explicit Window(HWND h) : hwnd(h) {
+    explicit Window(HWND h) : hwnd(h), focused(nativeFocus(h)) {
         auto initial = std::make_shared<Tree>();
         initial->nodes.emplace(0, Node{});
         tree = initial;
@@ -112,6 +144,7 @@ struct Window {
 // Providers retained by an out-of-process client keep the snapshot alive, never the Swift runtime.
 struct Snapshot {
     HWND hwnd = nullptr;
+    bool focused = false;
     std::shared_ptr<const Tree> tree;
     const Node *node = nullptr;
     Snapshot(Window &window, int id) {
@@ -119,6 +152,7 @@ struct Snapshot {
         std::lock_guard<std::mutex> lock(window.lock);
         if (window.disconnected.load(std::memory_order_acquire)) return;
         hwnd = window.hwnd;
+        focused = window.focused;
         tree = window.tree;
         const auto found = tree->nodes.find(id);
         if (hwnd && found != tree->nodes.end()) node = &found->second;
@@ -142,7 +176,12 @@ int controlType(const std::string &role) {
         {"textbox", UIA_EditControlTypeId}, {"searchbox", UIA_EditControlTypeId}, {"password-input", UIA_EditControlTypeId},
         {"multiline-text-input", UIA_EditControlTypeId}, {"slider", UIA_SliderControlTypeId},
         {"spinbutton", UIA_SpinnerControlTypeId}, {"article", UIA_GroupControlTypeId},
-        {"terminal", UIA_DocumentControlTypeId},
+        {"terminal", UIA_DocumentControlTypeId}, {"document", UIA_DocumentControlTypeId},
+        {"window", UIA_WindowControlTypeId}, {"canvas", UIA_ImageControlTypeId},
+        {"tabpanel", UIA_PaneControlTypeId}, {"rowgroup", UIA_GroupControlTypeId},
+        {"timer", UIA_TextControlTypeId}, {"meter", UIA_ProgressBarControlTypeId},
+        {"paragraph", UIA_TextControlTypeId}, {"list-marker", UIA_TextControlTypeId},
+        {"scroll-bar", UIA_ScrollBarControlTypeId}, {"log", UIA_GroupControlTypeId},
         {"progressbar", UIA_ProgressBarControlTypeId}, {"listitem", UIA_ListItemControlTypeId},
         {"option", UIA_ListItemControlTypeId}, {"list", UIA_ListControlTypeId},
         {"listbox", UIA_ListControlTypeId}, {"dialog", UIA_WindowControlTypeId},
@@ -192,6 +231,11 @@ HRESULT boolProperty(VARIANT *out, bool value) {
     out->boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
     return S_OK;
 }
+HRESULT doubleProperty(VARIANT *out, double value) {
+    out->vt = VT_R8;
+    out->dblVal = value;
+    return S_OK;
+}
 HRESULT intProperty(VARIANT *out, int value) {
     out->vt = VT_I4;
     out->lVal = value;
@@ -199,8 +243,9 @@ HRESULT intProperty(VARIANT *out, int value) {
 }
 bool supports(const Node &n, PATTERNID pattern) {
     if (pattern == UIA_WindowPatternId) return n.isDialog();
-    if (pattern == UIA_GridPatternId) return n.isTable();
-    if (pattern == UIA_GridItemPatternId) return n.supportsGridItem();
+    if (pattern == UIA_GridPatternId || pattern == UIA_TablePatternId) return n.isTable();
+    if (pattern == UIA_GridItemPatternId || pattern == UIA_TableItemPatternId) return n.supportsGridItem();
+    if (pattern == UIA_ScrollPatternId) return n.scrollMetrics().available();
     if (pattern == UIA_ScrollItemPatternId) return n.scrollItem;
     if (pattern == UIA_InvokePatternId) return n.pressable && n.toggle < 0 && n.selected < 0 && n.expanded < 0 &&
         n.control != UIA_EditControlTypeId && n.role != L"treeitem" && n.role != L"combobox";
@@ -233,11 +278,19 @@ int findGridItem(const Tree &tree, const Node &container, int row, int column) {
     return -1;
 }
 
-class Provider final : public IRawElementProviderSimple, public IRawElementProviderFragment,
+// Simple2 adds ShowContextMenu. Older MinGW releases only define Simple.
+#ifdef __IRawElementProviderSimple2_INTERFACE_DEFINED__
+using RuneSimpleProvider = IRawElementProviderSimple2;
+#else
+using RuneSimpleProvider = IRawElementProviderSimple;
+#endif
+
+class Provider final : public RuneSimpleProvider, public IRawElementProviderFragment,
     public IRawElementProviderFragmentRoot, public IInvokeProvider, public IToggleProvider,
     public IValueProvider, public IRangeValueProvider, public IExpandCollapseProvider,
-    public ISelectionProvider, public ISelectionItemProvider, public IScrollItemProvider,
-    public IWindowProvider, public IGridProvider, public IGridItemProvider, public RuneUiaTextSource {
+    public ISelectionProvider, public ISelectionItemProvider, public IScrollItemProvider, public IScrollProvider,
+    public IWindowProvider, public IGridProvider, public IGridItemProvider,
+    public ITableProvider, public ITableItemProvider, public RuneUiaTextSource {
     std::atomic<ULONG> refs{1};
     std::shared_ptr<Window> window;
     int id;
@@ -254,6 +307,7 @@ public:
             window->providers.erase(this);
         }
     }
+    bool hasSoleReference() const { return refs.load(std::memory_order_acquire) == 1; }
     bool tryAddRef() {
         ULONG current = refs.load(std::memory_order_relaxed);
         while (current != 0) {
@@ -274,6 +328,9 @@ public:
         *out = nullptr;
         if (iid == __uuidof(IUnknown) || iid == __uuidof(IRawElementProviderSimple))
             *out = static_cast<IRawElementProviderSimple *>(this);
+#ifdef __IRawElementProviderSimple2_INTERFACE_DEFINED__
+        else if (iid == __uuidof(IRawElementProviderSimple2)) *out = static_cast<IRawElementProviderSimple2 *>(this);
+#endif
         else if (iid == __uuidof(IRawElementProviderFragment)) *out = static_cast<IRawElementProviderFragment *>(this);
         else if (iid == __uuidof(IRawElementProviderFragmentRoot) && id == 0) *out = static_cast<IRawElementProviderFragmentRoot *>(this);
         else if (iid == __uuidof(IInvokeProvider)) *out = static_cast<IInvokeProvider *>(this);
@@ -283,8 +340,11 @@ public:
         else if (iid == __uuidof(IExpandCollapseProvider)) *out = static_cast<IExpandCollapseProvider *>(this);
         else if (iid == __uuidof(ISelectionProvider)) *out = static_cast<ISelectionProvider *>(this);
         else if (iid == __uuidof(ISelectionItemProvider)) *out = static_cast<ISelectionItemProvider *>(this);
+        else if (iid == __uuidof(IScrollProvider)) *out = static_cast<IScrollProvider *>(this);
         else if (iid == __uuidof(IScrollItemProvider)) *out = static_cast<IScrollItemProvider *>(this);
         else if (iid == __uuidof(IWindowProvider)) *out = static_cast<IWindowProvider *>(this);
+        else if (iid == __uuidof(ITableProvider)) *out = static_cast<ITableProvider *>(this);
+        else if (iid == __uuidof(ITableItemProvider)) *out = static_cast<ITableItemProvider *>(this);
         else if (iid == __uuidof(IGridProvider)) *out = static_cast<IGridProvider *>(this);
         else if (iid == __uuidof(IGridItemProvider)) *out = static_cast<IGridItemProvider *>(this);
         else return E_NOINTERFACE;
@@ -310,8 +370,11 @@ public:
         if (pattern == UIA_ExpandCollapsePatternId) *out = static_cast<IExpandCollapseProvider *>(this);
         if (pattern == UIA_SelectionPatternId) *out = static_cast<ISelectionProvider *>(this);
         if (pattern == UIA_SelectionItemPatternId) *out = static_cast<ISelectionItemProvider *>(this);
+        if (pattern == UIA_ScrollPatternId) *out = static_cast<IScrollProvider *>(this);
         if (pattern == UIA_ScrollItemPatternId) *out = static_cast<IScrollItemProvider *>(this);
         if (pattern == UIA_WindowPatternId) *out = static_cast<IWindowProvider *>(this);
+        if (pattern == UIA_TablePatternId) *out = static_cast<ITableProvider *>(this);
+        if (pattern == UIA_TableItemPatternId) *out = static_cast<ITableItemProvider *>(this);
         if (pattern == UIA_GridPatternId) *out = static_cast<IGridProvider *>(this);
         if (pattern == UIA_GridItemPatternId) *out = static_cast<IGridItemProvider *>(this);
         AddRef();
@@ -324,6 +387,13 @@ public:
         if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
         const Node &n = *s.node;
         switch (property) {
+        case UIA_IsScrollPatternAvailablePropertyId: return boolProperty(out, n.scrollMetrics().available());
+        case UIA_ScrollHorizontallyScrollablePropertyId: return boolProperty(out, n.scrollMetrics().x.active());
+        case UIA_ScrollVerticallyScrollablePropertyId: return boolProperty(out, n.scrollMetrics().y.active());
+        case UIA_ScrollHorizontalScrollPercentPropertyId: return doubleProperty(out, n.scrollMetrics().x.percent());
+        case UIA_ScrollVerticalScrollPercentPropertyId: return doubleProperty(out, n.scrollMetrics().y.percent());
+        case UIA_ScrollHorizontalViewSizePropertyId: return doubleProperty(out, n.scrollMetrics().x.size());
+        case UIA_ScrollVerticalViewSizePropertyId: return doubleProperty(out, n.scrollMetrics().y.size());
         case UIA_ControlTypePropertyId: return intProperty(out, n.control);
         case UIA_IsDialogPropertyId: return boolProperty(out, n.isDialog());
         case UIA_WindowIsModalPropertyId: return n.isDialog() ? boolProperty(out, n.modal) : S_OK;
@@ -361,7 +431,7 @@ public:
         case UIA_AcceleratorKeyPropertyId: return stringProperty(out, n.shortcut);
         case UIA_FrameworkIdPropertyId: return stringProperty(out, L"Rune");
         case UIA_IsKeyboardFocusablePropertyId: return boolProperty(out, n.focusable);
-        case UIA_HasKeyboardFocusPropertyId: return boolProperty(out, s.tree->focused == id && GetForegroundWindow() == s.hwnd);
+        case UIA_HasKeyboardFocusPropertyId: return boolProperty(out, s.tree->focused == id && s.focused);
         case UIA_IsEnabledPropertyId: return boolProperty(out, !n.disabled);
         case UIA_IsPasswordPropertyId: return boolProperty(out, n.secure);
         case UIA_IsOffscreenPropertyId: {
@@ -378,6 +448,11 @@ public:
         case UIA_IsContentElementPropertyId:
         case UIA_IsControlElementPropertyId: return boolProperty(out, true);
         case UIA_LiveSettingPropertyId: return intProperty(out, n.live);
+        case UIA_IsGridPatternAvailablePropertyId:
+        case UIA_IsTablePatternAvailablePropertyId: return boolProperty(out, n.isTable());
+        case UIA_IsGridItemPatternAvailablePropertyId:
+        case UIA_IsTableItemPatternAvailablePropertyId: return boolProperty(out, n.supportsGridItem());
+        case UIA_TableRowOrColumnMajorPropertyId: return n.isTable() ? intProperty(out, RowOrColumnMajor_RowMajor) : S_OK;
         case UIA_GridRowCountPropertyId: return n.isTable() ? intProperty(out, n.rowCount) : S_OK;
         case UIA_GridColumnCountPropertyId: return n.isTable() ? intProperty(out, n.columnCount) : S_OK;
         case UIA_GridItemRowPropertyId: return n.supportsGridItem() ? intProperty(out, n.effectiveRowIndex) : S_OK;
@@ -401,7 +476,7 @@ public:
         out.content = s.node->field;
         out.anchor = s.node->anchor;
         out.focus = s.node->caret;
-        out.focused = id == s.tree->focused && GetForegroundWindow() == s.hwnd;
+        out.focused = id == s.tree->focused && s.focused;
         out.readOnly = s.node->readOnly || !s.node->settable;
         out.selectable = !s.node->disabled && s.node->settable;
         out.viewport = IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd) ? s.node->rect : UiaRect{};
@@ -519,7 +594,7 @@ public:
         *out = nullptr;
         Snapshot s(*window, 0);
         if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
-        if (GetForegroundWindow() == s.hwnd) *out = new Provider(window, s.tree->focused);
+        if (s.focused) *out = new Provider(window, s.tree->focused);
         return S_OK;
     }
     HRESULT enqueue(int kind, PATTERNID pattern, const wchar_t *text = L"", double number = 0) {
@@ -531,6 +606,7 @@ public:
         if (pattern && !supports(n, pattern)) return UIA_E_NOTSUPPORTED;
         if (kind == RUNE_UIA_SELECT && n.isSelected() == (number != 0)) return S_OK;
         if (kind == RUNE_UIA_PRESS && !n.pressable) return UIA_E_NOTSUPPORTED;
+        if (kind == RUNE_UIA_SHOW_CONTEXT_MENU && !n.contextMenu) return UIA_E_NOTSUPPORTED;
         if (kind == RUNE_UIA_FOCUS && !n.focusable) return UIA_E_NOTSUPPORTED;
         if ((kind == RUNE_UIA_SET_TEXT || kind == RUNE_UIA_SET_NUMBER) && (!n.settable || n.readOnly)) return UIA_E_NOTSUPPORTED;
         window->actions.push_back({id, kind, text, number, 0, 0, nullptr});
@@ -540,7 +616,89 @@ public:
         }
         return S_OK;
     }
+#ifdef __IRawElementProviderSimple2_INTERFACE_DEFINED__
+    HRESULT STDMETHODCALLTYPE ShowContextMenu() override { return enqueue(RUNE_UIA_SHOW_CONTEXT_MENU, 0); }
+#endif
     HRESULT STDMETHODCALLTYPE SetFocus() override { return enqueue(RUNE_UIA_FOCUS, 0); }
+    static bool steps(ScrollAmount amount, int8_t &value) {
+        switch (amount) {
+        case ScrollAmount_NoAmount: value = 0; break;
+        case ScrollAmount_LargeDecrement: value = -2; break;
+        case ScrollAmount_SmallDecrement: value = -1; break;
+        case ScrollAmount_SmallIncrement: value = 1; break;
+        case ScrollAmount_LargeIncrement: value = 2; break;
+        default: return false;
+        }
+        return true;
+    }
+
+    // All axes of one COM call are validated on a single tree and enqueued
+    // together. Producers cannot interleave the two halves of a movement.
+    HRESULT enqueueScroll(RuneUiaScrollRequest request, double xPercent, double yPercent) {
+        std::lock_guard<std::mutex> lock(window->lock);
+        const auto found = window->tree->nodes.find(id);
+        if (!window->hwnd || found == window->tree->nodes.end()) return UIA_E_ELEMENTNOTAVAILABLE;
+        const Node &n = found->second;
+        if (n.disabled) return UIA_E_ELEMENTNOTENABLED;
+        const auto &metrics = n.scrollMetrics();
+        if (!metrics.x.accepts(request.x_steps) || !metrics.y.accepts(request.y_steps)) return UIA_E_INVALIDOPERATION;
+        if (xPercent != -1) {
+            if (!metrics.x.active() || !metrics.x.axis.settable) return UIA_E_INVALIDOPERATION;
+            request.set_x = 1;
+            request.x = metrics.x.offsetForPercent(xPercent);
+        }
+        if (yPercent != -1) {
+            if (!metrics.y.active() || !metrics.y.axis.settable) return UIA_E_INVALIDOPERATION;
+            request.set_y = 1;
+            request.y = metrics.y.offsetForPercent(yPercent);
+        }
+        if (!request.x_steps && !request.y_steps && !request.set_x && !request.set_y) return S_OK;
+        request.id = id;
+        Action queued{};
+        queued.id = id;
+        queued.scroll = request;
+        window->actions.push_back(std::move(queued));
+        if (!rune_request_window_paint(window->hwnd, TRUE)) {
+            window->actions.pop_back();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Scroll(ScrollAmount horizontal, ScrollAmount vertical) override {
+        RuneUiaScrollRequest request{};
+        if (!steps(horizontal, request.x_steps) || !steps(vertical, request.y_steps)) return E_INVALIDARG;
+        return enqueueScroll(request, -1, -1);
+    }
+    HRESULT STDMETHODCALLTYPE SetScrollPercent(double x, double y) override {
+        if (!RuneScrollAxis::validPercent(x) || !RuneScrollAxis::validPercent(y)) return E_INVALIDARG;
+        return enqueueScroll({}, x, y);
+    }
+    template <typename T, typename Get>
+    HRESULT readScroll(T *out, Get get) {
+        if (!out) return E_POINTER;
+        Snapshot snapshot(*window, id);
+        if (!snapshot.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        *out = get(snapshot.node->scrollMetrics());
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_HorizontalScrollPercent(double *out) override {
+        return readScroll(out, [](const RuneScrollMetrics &s) { return s.x.percent(); });
+    }
+    HRESULT STDMETHODCALLTYPE get_VerticalScrollPercent(double *out) override {
+        return readScroll(out, [](const RuneScrollMetrics &s) { return s.y.percent(); });
+    }
+    HRESULT STDMETHODCALLTYPE get_HorizontalViewSize(double *out) override {
+        return readScroll(out, [](const RuneScrollMetrics &s) { return s.x.size(); });
+    }
+    HRESULT STDMETHODCALLTYPE get_VerticalViewSize(double *out) override {
+        return readScroll(out, [](const RuneScrollMetrics &s) { return s.y.size(); });
+    }
+    HRESULT STDMETHODCALLTYPE get_HorizontallyScrollable(BOOL *out) override {
+        return readScroll(out, [](const RuneScrollMetrics &s) { return s.x.active(); });
+    }
+    HRESULT STDMETHODCALLTYPE get_VerticallyScrollable(BOOL *out) override {
+        return readScroll(out, [](const RuneScrollMetrics &s) { return s.y.active(); });
+    }
     HRESULT STDMETHODCALLTYPE ScrollIntoView() override { return enqueue(RUNE_UIA_SCROLL_INTO_VIEW, UIA_ScrollItemPatternId); }
     HRESULT scrollTextIntoView() override { return enqueue(RUNE_UIA_SCROLL_INTO_VIEW, UIA_TextPatternId); }
     HRESULT STDMETHODCALLTYPE Invoke() override { return enqueue(RUNE_UIA_PRESS, UIA_InvokePatternId); }
@@ -580,10 +738,13 @@ public:
                 pending.insert(pending.end(), item.children.rbegin(), item.children.rend());
             }
         }
-        SAFEARRAY *items = SafeArrayCreateVector(VT_UNKNOWN, 0, static_cast<ULONG>(selected.size()));
+        return providerArray(selected, out);
+    }
+    HRESULT providerArray(const std::vector<int> &ids, SAFEARRAY **out) {
+        SAFEARRAY *items = SafeArrayCreateVector(VT_UNKNOWN, 0, static_cast<ULONG>(ids.size()));
         if (!items) return E_OUTOFMEMORY;
-        for (LONG i = 0; i < static_cast<LONG>(selected.size()); ++i) {
-            IRawElementProviderSimple *item = new Provider(window, selected[i]);
+        for (LONG i = 0; i < static_cast<LONG>(ids.size()); ++i) {
+            IRawElementProviderSimple *item = new Provider(window, ids[i]);
             HRESULT hr = SafeArrayPutElement(items, &i, item);
             item->Release();
             if (FAILED(hr)) { SafeArrayDestroy(items); return hr; }
@@ -678,6 +839,61 @@ public:
     HRESULT STDMETHODCALLTYPE get_Maximum(double *out) override { return range(out, &Node::maximum); }
     HRESULT STDMETHODCALLTYPE get_SmallChange(double *out) override { return range(out, &Node::step); }
     HRESULT STDMETHODCALLTYPE get_LargeChange(double *out) override { return range(out, &Node::step); }
+    // A header describes all overlapping spans. Inside a header tier only
+    // earlier tiers describe it, and each cell or nested table ends the walk.
+    enum class HeaderAxis { row, column };
+    static bool describes(const Node &header, const Node &cell, HeaderAxis axis) {
+        if (header.id == cell.id) return false;
+        const bool row = axis == HeaderAxis::row;
+        if (header.role == cell.role &&
+            (row ? header.columnIndex >= cell.columnIndex : header.effectiveRowIndex >= cell.effectiveRowIndex))
+            return false;
+        const int a = row ? header.effectiveRowIndex : header.columnIndex;
+        const int b = row ? cell.effectiveRowIndex : cell.columnIndex;
+        const int aSpan = row ? header.rowSpan : header.columnSpan;
+        const int bSpan = row ? cell.rowSpan : cell.columnSpan;
+        // Avoid overflowing near the maximum column or row number.
+        return a >= 0 && (a <= b ? b - a < aSpan : a - b < bSpan);
+    }
+    HRESULT headers(SAFEARRAY **out, HeaderAxis axis, bool forItem) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (forItem ? !s.node->supportsGridItem() : !s.node->isTable()) return UIA_E_NOTSUPPORTED;
+        const Node &grid = forItem ? s.tree->nodes.at(s.node->containingGrid) : *s.node;
+        const auto role = axis == HeaderAxis::row ? L"rowheader" : L"columnheader";
+        std::vector<int> ids;
+        std::vector<int> pending(grid.children.rbegin(), grid.children.rend());
+        while (!pending.empty()) {
+            const Node &child = s.tree->nodes.at(pending.back());
+            pending.pop_back();
+            if (child.role == role && (!forItem || describes(child, *s.node, axis))) ids.push_back(child.id);
+            if (!child.isTableCellRole() && !child.isTableRole())
+                pending.insert(pending.end(), child.children.rbegin(), child.children.rend());
+        }
+        return providerArray(ids, out);
+    }
+    HRESULT STDMETHODCALLTYPE GetRowHeaders(SAFEARRAY **out) override {
+        return headers(out, HeaderAxis::row, false);
+    }
+    HRESULT STDMETHODCALLTYPE GetColumnHeaders(SAFEARRAY **out) override {
+        return headers(out, HeaderAxis::column, false);
+    }
+    HRESULT STDMETHODCALLTYPE GetRowHeaderItems(SAFEARRAY **out) override {
+        return headers(out, HeaderAxis::row, true);
+    }
+    HRESULT STDMETHODCALLTYPE GetColumnHeaderItems(SAFEARRAY **out) override {
+        return headers(out, HeaderAxis::column, true);
+    }
+    HRESULT STDMETHODCALLTYPE get_RowOrColumnMajor(RowOrColumnMajor *out) override {
+        if (!out) return E_POINTER;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->isTable()) return UIA_E_NOTSUPPORTED;
+        *out = RowOrColumnMajor_RowMajor;
+        return S_OK;
+    }
     // UIA IGridProvider & IGridItemProvider (#2988)
     HRESULT STDMETHODCALLTYPE GetItem(int row, int column, IRawElementProviderSimple **out) override {
         if (!out) return E_POINTER;
@@ -762,6 +978,8 @@ struct RuneUiaHost {
     void *activationContext = nullptr;
     void (*activate)(void *) = nullptr;
     bool answeringDemand = false;
+    uint64_t requestGeneration = 0;
+    ULONGLONG lastRequest = 0;
     explicit RuneUiaHost(HWND hwnd) : window(std::make_shared<Window>(hwnd)), root(new Provider(window, 0)), attached(hwnd),
         initializedCOM(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {}
     ~RuneUiaHost() {
@@ -772,6 +990,38 @@ struct RuneUiaHost {
 
 namespace {
 const UINT_PTR subclassID = 0x52554158;
+void raiseProperty(Provider *, PROPERTYID, VARIANT, VARIANT);
+
+void raiseFocus(const std::shared_ptr<Window> &window, int id, bool hostChanged) {
+    Snapshot s(*window, id);
+    if (!s.node || s.tree->focused != id || (!s.focused && !hostChanged)) return;
+    Provider *p = new Provider(window, id);
+    if (s.focused) {
+        UiaRaiseAutomationEvent(p, UIA_AutomationFocusChangedEventId);
+    } else {
+        VARIANT a{}, b{};
+        boolProperty(&a, true);
+        boolProperty(&b, false);
+        raiseProperty(p, UIA_HasKeyboardFocusPropertyId, a, b);
+    }
+    p->Release();
+}
+
+// The adapter lock protects only snapshot updates. Raising a UIA event
+// may synchronously re-enter this subclass, including on a focus loss.
+void updateHostFocus(RuneUiaHost *host, bool focused) {
+    const auto window = host->window;
+    int id;
+    {
+        std::lock_guard<std::mutex> lock(window->lock);
+        if (!window->hwnd || window->focused == focused) return;
+        window->focused = focused;
+        if (!window->active || !host->published || host->answeringDemand || host->beforeActivation) return;
+        id = window->tree->focused;
+    }
+    if (UiaClientsAreListening()) raiseFocus(window, id, true);
+}
+
 LRESULT CALLBACK accessibilityProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
     auto *host = reinterpret_cast<RuneUiaHost *>(data);
     if (msg == WM_GETOBJECT) {
@@ -779,6 +1029,10 @@ LRESULT CALLBACK accessibilityProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT
         const int32_t object = static_cast<int32_t>(l);
         if (object < 0 && object != UiaRootObjectId && object != OBJID_CLIENT)
             return DefSubclassProc(hwnd, msg, w, l);
+        const ULONGLONG now = GetTickCount64();
+        const bool renew = now - host->lastRequest >= 10000;
+        host->lastRequest = now;
+        ++host->requestGeneration;
         bool first;
         {
             std::lock_guard<std::mutex> lock(host->window->lock);
@@ -791,17 +1045,20 @@ LRESULT CALLBACK accessibilityProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT
             host->activate(host->activationContext);
             host->answeringDemand = false;
         }
-        if (first) {
+        if (first || renew) {
             // Complete deferred layout and deliver activation events after responding to UIA.
             rune_request_window_paint(hwnd, TRUE);
         }
         // UI Automation may send another WM_GETOBJECT during this call.
         return UiaReturnRawElementProvider(hwnd, w, l, host->root);
     }
-    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
-        std::lock_guard<std::mutex> lock(host->window->lock);
-        host->window->focusChanged = true;
-        if (host->window->active) rune_request_window_paint(hwnd, TRUE);
+    switch (msg) {
+    case WM_SETFOCUS: updateHostFocus(host, nativeFocus(hwnd)); break;
+    case WM_KILLFOCUS: updateHostFocus(host, false); break;
+    case WM_ACTIVATEAPP: updateHostFocus(host, w && nativeFocus(hwnd)); break;
+    case WM_ACTIVATE:
+        updateHostFocus(host, LOWORD(w) != WA_INACTIVE && !HIWORD(w) && nativeFocus(hwnd));
+        break;
     }
     if (msg == WM_DESTROY) {
         bool active;
@@ -872,6 +1129,49 @@ void raiseSelectionChanges(const std::shared_ptr<Window> &window, const Tree &af
     }
 }
 
+// UIA notifications arrived in Windows 10 version 1709. Keep the legacy
+// LiveRegionChanged event for earlier systems and unimplemented adapters.
+using RaiseNotification = HRESULT (WINAPI *)(IRawElementProviderSimple *, NotificationKind,
+                                              NotificationProcessing, BSTR, BSTR);
+RaiseNotification resolveNotification() {
+    static const auto proc = []() -> RaiseNotification {
+        HMODULE module = GetModuleHandleW(L"UIAutomationCore.dll");
+        if (!module) return nullptr;
+        return reinterpret_cast<RaiseNotification>(GetProcAddress(module, "UiaRaiseNotificationEvent"));
+    }();
+    return proc;
+}
+
+bool notificationPadding(wchar_t ch) {
+    // Unicode White_Space plus the zero-width space used to repeat announcements.
+    return (ch >= 9 && ch <= 13) || ch == 0x20 || ch == 0x85 || ch == 0xa0 || ch == 0x1680 ||
+           (ch >= 0x2000 && ch <= 0x200b) || ch == 0x2028 || ch == 0x2029 || ch == 0x202f ||
+           ch == 0x205f || ch == 0x3000;
+}
+
+void announceLive(Provider *provider, const Node &node, RaiseNotification raise) {
+    if (!node.live || node.secure) return;
+    const auto &name = node.name;
+    size_t begin = 0, end = name.size();
+    while (begin < end && notificationPadding(name[begin])) ++begin;
+    while (end > begin && notificationPadding(name[end - 1])) --end;
+    if (begin == end) return;
+    if (raise) {
+        wchar_t key[64];
+        std::swprintf(key, 64, L"accesskit.live.%032x", static_cast<unsigned>(node.id));
+        BSTR activity = SysAllocString(key);
+        BSTR display = SysAllocStringLen(name.data() + begin, static_cast<UINT>(end - begin));
+        const auto processing = node.live == 2 ? NotificationProcessing_ImportantMostRecent : NotificationProcessing_All;
+        const HRESULT result = activity && display
+            ? raise(provider, NotificationKind_Other, processing, display, activity)
+            : E_OUTOFMEMORY;
+        SysFreeString(display);
+        SysFreeString(activity);
+        if (result != E_NOTIMPL) return;
+    }
+    UiaRaiseAutomationEvent(provider, UIA_LiveRegionChangedEventId);
+}
+
 void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, const Tree &after, bool focusChanged, bool uiaListening) {
     bool structureChanged = before.nodes.size() != after.nodes.size();
     bool moved = false;
@@ -886,6 +1186,11 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
         if (prior == before.nodes.end()) {
             structureChanged = true;
             ++addedNodes;
+            if (uiaListening && pair.second.live && !pair.second.name.empty()) {
+                Provider *provider = new Provider(window, pair.first);
+                announceLive(provider, pair.second, resolveNotification());
+                provider->Release();
+            }
             if (uiaListening && pair.second.supportsSelectionItem() && pair.second.isSelected())
                 recordSelection(pair.second, true);
             continue;
@@ -894,14 +1199,18 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
         const bool changedRole = node.role != old.role;
         if (node.children != old.children || changedRole ||
             node.selectionContainer != old.selectionContainer || node.pressable != old.pressable ||
+            node.contextMenu != old.contextMenu ||
             node.hasRange != old.hasRange || node.scrollItem != old.scrollItem ||
             (node.expanded >= 0) != (old.expanded >= 0)) structureChanged = true;
         if (old.rect.left != node.rect.left || old.rect.top != node.rect.top ||
             old.rect.width != node.rect.width || old.rect.height != node.rect.height) moved = true;
         if (!uiaListening) continue;
+        const bool changedScroll = (old.scroll || node.scroll) && node.scrollMetrics().differs(old.scrollMetrics());
+        const bool changedSpelling = old.field && node.field && old.field->spelling != node.field->spelling;
         const bool changedDialog = changedRole && old.isDialog() != node.isDialog();
         const bool changedModal = old.modal != node.modal && old.isDialog() && node.isDialog();
         const bool changedName = old.name != node.name;
+        const bool changedLive = old.live != node.live;
         const bool changedHeading = (changedRole || old.level != node.level) && old.headingLevel() != node.headingLevel();
         const bool landmarkMayChange = changedRole || old.name.empty() != node.name.empty();
         const bool changedLandmark = landmarkMayChange && old.landmarkType() != node.landmarkType();
@@ -928,8 +1237,32 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
         if (!(changedName || changedValue || changedRange || changedToggle || changedExpansion ||
               changedEnabled || changedTextSelection || changedProtection || changedTextPattern ||
               changedHeading || changedLandmark || changedLandmarkName || changedDialog || changedModal ||
-              changedGrid || changedGridItem)) continue;
+              changedGrid || changedGridItem || changedScroll || changedSpelling || changedLive)) continue;
         Provider *p = new Provider(window, node.id);
+        if (changedSpelling && !changedValue)
+            UiaRaiseAutomationEvent(p, UIA_Text_TextChangedEventId);
+        if (changedScroll) {
+            const auto &before = old.scrollMetrics(), &after = node.scrollMetrics();
+            auto boolean = [&](PROPERTYID property, bool previous, bool current) {
+                if (previous == current) return;
+                VARIANT a{}, b{};
+                boolProperty(&a, previous); boolProperty(&b, current);
+                raiseProperty(p, property, a, b);
+            };
+            auto number = [&](PROPERTYID property, double previous, double current) {
+                if (previous == current) return;
+                VARIANT a{}, b{};
+                doubleProperty(&a, previous); doubleProperty(&b, current);
+                raiseProperty(p, property, a, b);
+            };
+            boolean(UIA_IsScrollPatternAvailablePropertyId, before.available(), after.available());
+            boolean(UIA_ScrollHorizontallyScrollablePropertyId, before.x.active(), after.x.active());
+            boolean(UIA_ScrollVerticallyScrollablePropertyId, before.y.active(), after.y.active());
+            number(UIA_ScrollHorizontalScrollPercentPropertyId, before.x.percent(), after.x.percent());
+            number(UIA_ScrollVerticalScrollPercentPropertyId, before.y.percent(), after.y.percent());
+            number(UIA_ScrollHorizontalViewSizePropertyId, before.x.size(), after.x.size());
+            number(UIA_ScrollVerticalViewSizePropertyId, before.y.size(), after.y.size());
+        }
         if (changedDialog) {
             VARIANT a{}, b{};
             boolProperty(&a, old.isDialog()); boolProperty(&b, node.isDialog());
@@ -1009,6 +1342,7 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
                 VARIANT a{}, b{};
                 boolProperty(&a, old.isTable()); boolProperty(&b, node.isTable());
                 raiseProperty(p, UIA_IsGridPatternAvailablePropertyId, a, b);
+                raiseProperty(p, UIA_IsTablePatternAvailablePropertyId, a, b);
             }
             if (node.isTable() && old.rowCount != node.rowCount) {
                 VARIANT a{}, b{};
@@ -1028,6 +1362,7 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
                 VARIANT a{}, b{};
                 boolProperty(&a, old.supportsGridItem()); boolProperty(&b, node.supportsGridItem());
                 raiseProperty(p, UIA_IsGridItemPatternAvailablePropertyId, a, b);
+                raiseProperty(p, UIA_IsTableItemPatternAvailablePropertyId, a, b);
             }
             if (node.supportsGridItem() && old.effectiveRowIndex != node.effectiveRowIndex) {
                 VARIANT a{}, b{};
@@ -1054,7 +1389,13 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
                 raiseProperty(p, UIA_GridItemColumnSpanPropertyId, a, b);
             }
         }
-        if (node.live && (changedName || changedValue)) UiaRaiseAutomationEvent(p, UIA_LiveRegionChangedEventId);
+        if (changedLive) {
+            VARIANT a{}, b{};
+            intProperty(&a, old.live); intProperty(&b, node.live);
+            raiseProperty(p, UIA_LiveSettingPropertyId, a, b);
+        }
+        if (node.live && (changedName || changedLive)) announceLive(p, node, resolveNotification());
+        else if (node.live && changedValue) UiaRaiseAutomationEvent(p, UIA_LiveRegionChangedEventId);
         p->Release();
     }
     if (structureChanged) {
@@ -1070,20 +1411,8 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
         Snapshot s(*window, 0);
         if (s.node) NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, s.hwnd, OBJID_CLIENT, CHILDID_SELF);
     }
-    if (uiaListening && (focusChanged || after.focused != before.focused)) {
-        Snapshot s(*window, after.focused);
-        if (s.node) {
-            Provider *p = new Provider(window, after.focused);
-            if (GetForegroundWindow() == s.hwnd) {
-                UiaRaiseAutomationEvent(p, UIA_AutomationFocusChangedEventId);
-            } else if (focusChanged) {
-                VARIANT a{}, b{};
-                boolProperty(&a, true); boolProperty(&b, false);
-                raiseProperty(p, UIA_HasKeyboardFocusPropertyId, a, b);
-            }
-            p->Release();
-        }
-    }
+    if (uiaListening && (focusChanged || after.focused != before.focused))
+        raiseFocus(window, after.focused, focusChanged);
     if (uiaListening && after.nodes.size() - addedNodes < before.nodes.size()) {
         // Like AccessKit's node_removed callback, record every removed SelectionItem.
         for (const auto &entry : before.nodes) {
@@ -1150,6 +1479,35 @@ void rune_uia_detach(RuneUiaHost *host) {
     }
     delete host;
 }
+uint64_t rune_uia_request_generation(const RuneUiaHost *host) {
+    return host ? host->requestGeneration : 0;
+}
+static bool deactivateIdleTree(RuneUiaHost *host, uint64_t generation, ULONGLONG now, bool listening) {
+    if (!host || !host->attached || listening || host->answeringDemand || host->beforeActivation ||
+        generation != host->requestGeneration || now - host->lastRequest < 10000) return false;
+    const auto oldWindow = host->window;
+    Provider *oldRoot = host->root;
+    {
+        std::lock_guard<std::mutex> guard(oldWindow->lock);
+        if (!oldWindow->active || !oldWindow->hwnd || !oldWindow->actions.empty() ||
+            !oldRoot->hasSoleReference() || oldWindow->providers.size() != 1) return false;
+        oldWindow->disconnected.store(true, std::memory_order_release);
+        oldWindow->hwnd = nullptr;
+        oldWindow->active = false;
+    }
+    // UIA may ask for the HWND's provider again inside DisconnectProvider.
+    // Prepare a fresh inactive context first and disconnect outside all locks.
+    host->window = std::make_shared<Window>(host->attached);
+    host->root = new Provider(host->window, 0);
+    host->published = false;
+    host->staging.reset();
+    UiaDisconnectProvider(static_cast<IRawElementProviderSimple *>(oldRoot));
+    oldRoot->Release();
+    return true;
+}
+int rune_uia_try_deactivate_idle(RuneUiaHost *host, uint64_t generation) {
+    return deactivateIdleTree(host, generation, GetTickCount64(), UiaClientsAreListening() != FALSE);
+}
 int rune_uia_active(const RuneUiaHost *host) {
     if (!host) return 0;
     std::lock_guard<std::mutex> lock(host->window->lock);
@@ -1173,7 +1531,7 @@ void rune_uia_add(RuneUiaHost *host, RuneUiaNode info, const char *key, const ch
     n.help = wide(help); n.shortcut = wide(shortcut);
     n.secure = info.secure || n.role == L"password-input"; if (!n.secure) n.value = wide(value);
     n.focusable = info.focusable; n.disabled = info.disabled; n.readOnly = info.read_only;
-    n.pressable = info.pressable; n.settable = info.settable; n.toggle = info.toggle; n.live = info.live;
+    n.contextMenu = info.context_menu; n.pressable = info.pressable; n.settable = info.settable; n.toggle = info.toggle; n.live = info.live;
     n.selected = info.selected; n.expanded = info.expanded; n.scrollItem = info.scroll_item;
     n.modal = info.modal;
     n.level = info.level; n.position = info.position; n.size = info.size_of_set;
@@ -1192,6 +1550,13 @@ void rune_uia_add(RuneUiaHost *host, RuneUiaNode info, const char *key, const ch
     n.selectionContainer = parent->second.isSelector() ? parent->first : parent->second.selectionContainer;
     parent->second.children.push_back(n.id);
     tree.nodes.emplace(n.id, std::move(n));
+}
+void rune_uia_set_scroll(RuneUiaHost *host, int32_t id, RuneUiaScrollAxis horizontal, RuneUiaScrollAxis vertical) {
+    if (!host || !host->staging || id <= 0) return;
+    auto found = host->staging->nodes.find(id);
+    if (found == host->staging->nodes.end()) return;
+    const RuneScrollMetrics pair{{horizontal}, {vertical}};
+    if (pair.available()) found->second.scroll = std::make_shared<const RuneScrollMetrics>(pair);
 }
 void rune_uia_text_model(RuneUiaHost *host, int32_t id, int32_t anchor, int32_t focus,
                          const uint16_t *text, int32_t length, const int32_t *graphemes, int32_t count) {
@@ -1224,13 +1589,38 @@ void rune_uia_text_model(RuneUiaHost *host, int32_t id, int32_t anchor, int32_t 
     n.caret = std::max(0, std::min(focus, length));
     n.field = std::move(field);
 }
+void rune_uia_text_spelling(RuneUiaHost *host, int32_t id, const int32_t *pairs, int32_t count) {
+    if (!host || !host->staging || !pairs || count <= 0 || count > INT32_MAX / 2) return;
+    auto found = host->staging->nodes.find(id);
+    if (found == host->staging->nodes.end() || found->second.secure || !found->second.field) return;
+    auto &field = *found->second.field;
+    const auto &points = field.characters;
+    if (static_cast<size_t>(count) > field.text.size()) return;
+    for (int i = 0; i < 2 * count; ++i) {
+        if (i && pairs[i - 1] >= pairs[i]) return;
+        if (!std::binary_search(points.begin(), points.end(), pairs[i])) return;
+    }
+    field.spelling.assign(pairs, pairs + 2 * count);
+}
 void rune_uia_text_geometry(RuneUiaHost *host, int32_t id, const RuneUiaTextCell *cells, int32_t count,
                             RuneUiaWordBreaks wordBreaks) {
     if (!host || !host->staging || !cells || count <= 0) return;
     auto found = host->staging->nodes.find(id);
     if (found == host->staging->nodes.end() || !found->second.field) return;
     auto &field = *found->second.field;
-    if (field.valueOnly) return;
+    if (field.valueOnly) {
+        // A long or partially shaped field retains scalar document ranges.
+        // The visible lines and caret line can start after a gap in the layout.
+        int previousLine = -1;
+        for (int i = 0; i < count; ++i) {
+            const auto &cell = cells[i];
+            if (cell.line < 0 || cell.line < previousLine || cell.start < 0 ||
+                cell.end < cell.start || cell.end > field.characters.back()) return;
+            previousLine = cell.line;
+        }
+        field.cells.assign(cells, cells + count);
+        return;
+    }
     std::vector<int> lineStarts;
     for (int i = 0; i < count;) {
         const int line = cells[i].line;
@@ -1252,17 +1642,22 @@ void rune_uia_text_geometry(RuneUiaHost *host, int32_t id, const RuneUiaTextCell
     field.cells.assign(cells, cells + count);
 }
 void rune_uia_commit(RuneUiaHost *host) {
-    if (!host->staging) return;
+    const bool focused = nativeFocus(host->attached);
+    if (!host->staging && (!host->beforeActivation || host->answeringDemand)) {
+        updateHostFocus(host, focused);
+        return;
+    }
     const auto window = host->window;
     std::shared_ptr<const Tree> before, after = std::move(host->staging);
     bool active, focusChanged;
     {
         std::lock_guard<std::mutex> lock(window->lock);
-        before = std::move(window->tree);
-        window->tree = after;
+        before = window->tree;
+        if (after) window->tree = after;
+        else after = window->tree;
         active = window->active && window->hwnd;
-        focusChanged = window->focusChanged;
-        if (!host->answeringDemand) window->focusChanged = false;
+        focusChanged = window->focused != focused;
+        window->focused = focused;
     }
     const bool first = !host->published;
     host->published = true;
@@ -1272,8 +1667,7 @@ void rune_uia_commit(RuneUiaHost *host) {
         host->beforeActivation = std::move(before);
         return;
     }
-    if (active && (first || host->beforeActivation) && GetForegroundWindow() == host->attached)
-        focusChanged = true;
+    if (first || host->beforeActivation) focusChanged = focused;
     if (host->beforeActivation) before = std::move(host->beforeActivation);
     if (first && !active && host->attached) {
         // A reader may have queried the HWND before the first semantic tree existed.
@@ -1286,11 +1680,20 @@ void rune_uia_commit(RuneUiaHost *host) {
         }
     }
 }
+int rune_uia_pop_scroll(RuneUiaHost *host, RuneUiaScrollRequest *request) {
+    if (!host || !request) return 0;
+    std::lock_guard<std::mutex> lock(host->window->lock);
+    auto &queue = host->window->actions;
+    if (queue.empty() || !queue.front().scroll.id) return 0;
+    *request = queue.front().scroll;
+    queue.pop_front();
+    return 1;
+}
 int rune_uia_pop(RuneUiaHost *host, int32_t *id, int32_t *action, char **text, double *number) {
     Action next;
     {
         std::lock_guard<std::mutex> lock(host->window->lock);
-        if (host->window->actions.empty() || host->window->actions.front().selectionText) return 0;
+        if (host->window->actions.empty() || host->window->actions.front().scroll.id || host->window->actions.front().selectionText) return 0;
         next = std::move(host->window->actions.front());
         host->window->actions.pop_front();
     }

@@ -94,7 +94,7 @@ public func pressPointerView(_ s: PressPointerDemo, _ cx: inout Cx<PressPointerD
                         .role(.button)
                         .label("Header action")
                         .focusable(true)
-                        .onClick { state, tx in
+                        .onPress { state, tx in
                             state.record(tx.pressPoint(), count: true)
                         }
                         .child(text("Action").font(Tok.Typography.label).color(t.text))
@@ -112,7 +112,7 @@ public func pressPointerView(_ s: PressPointerDemo, _ cx: inout Cx<PressPointerD
                         .role(.button)
                         .label("Explicit crosshair")
                         .focusable(true)
-                        .onClick { state, tx in
+                        .onPress { state, tx in
                             state.record(tx.pressPoint(), count: true)
                         }
                         .child(text("Crosshair").font(Tok.Typography.label).color(t.text))
@@ -174,10 +174,10 @@ public func pressPointerView(_ s: PressPointerDemo, _ cx: inout Cx<PressPointerD
                 .focusable(true)
                 .pressOnReturn()
                 .onHover { state, inside, _ in state.cardInside = inside }
-                .onClick { state, tx in
+                .onPress { state, tx in
                     state.record(tx.pressPoint(), count: true)
                 }
-                .onDoubleClick { state, tx in
+                .onDoublePress { state, tx in
                     state.record(tx.pressPoint(), count: false)
                 }
                 .onMiddlePress { state, tx in
@@ -237,6 +237,7 @@ public func pressPointerView(_ s: PressPointerDemo, _ cx: inout Cx<PressPointerD
                                 .border(1, t.cardBorder)
                                 .child(
                                     textInput(key: "cursor-field", \PressPointerDemo.field)
+                                        .label("I-beam cursor sample")
                                         .wFull()
                                         .font(Tok.Typography.label)
                                         .color(t.text)

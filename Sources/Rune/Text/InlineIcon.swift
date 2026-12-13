@@ -32,6 +32,14 @@ public struct BareIcon: Sendable, Hashable {
         self.color = nil
     }
 
+    /// The live image itself belongs to PillChip. Text shaping only needs
+    /// the authored square and spacing, including before the first decode.
+    fileprivate init(size: Float, gap: Float, radius: Float) {
+        self.size = max(1, size)
+        self.gap = max(0, gap)
+        self.radius = max(0, radius)
+    }
+
     public func hash(into hasher: inout Hasher) {
         hasher.combine(svg)
         hasher.combine(image?.width)
@@ -51,13 +59,45 @@ public struct PillStyle: Sendable, Hashable {
     public var color: Color?
     public var pad: Float
     public var padX: Float?
-    public var marginX: Float
+    // The authored value may be zero. Absence follows the size-derived
+    // default even though the compatibility getter historically returned 0.
+    internal var authoredMargin: Float?
+    public var marginX: Float {
+        get { authoredMargin ?? 0 }
+        set { authoredMargin = newValue.isFinite ? max(0, newValue) : 0 }
+    }
     public var radius: Float?
     public var gap: Float
     public var bold: Bool
     public var italic: Bool
     public var mono: Bool
     public var icon: BareIcon?
+    /// A missing value inherits the enclosing element, even when its default rate changes.
+    public private(set) var iconAnimRateValue: AnimRate?
+    public private(set) var iconPlaybackValue: AnimPlayback?
+
+    public func iconAnimFps(_ fps: Float) -> Self {
+        var copy = self
+        copy.iconAnimRateValue = .fromFps(fps)
+        return copy
+    }
+
+    public func iconPlayback(_ playback: AnimPlayback) -> Self {
+        var copy = self
+        copy.iconPlaybackValue = playback
+        return copy
+    }
+
+    public func iconProgress(_ progress: Float) -> Self {
+        iconPlayback(.progress(progress))
+    }
+
+    fileprivate func inlineControls(_ icon: InlineIcon) -> Self {
+        var copy = self
+        copy.iconAnimRateValue = icon.animRate
+        copy.iconPlaybackValue = icon.playbackValue
+        return copy
+    }
 
     public init(
         background: Color? = Color(r: 0.22, g: 0.25, b: 0.32, a: 0.22),
@@ -65,7 +105,7 @@ public struct PillStyle: Sendable, Hashable {
         color: Color? = nil,
         pad: Float = 4.0,
         padX: Float? = nil,
-        marginX: Float = 0.0,
+        marginX: Float? = nil,
         radius: Float? = nil,
         gap: Float = 4.0,
         bold: Bool = false,
@@ -78,7 +118,7 @@ public struct PillStyle: Sendable, Hashable {
         self.color = color
         self.pad = max(0, pad)
         self.padX = padX.map { max(0, $0) }
-        self.marginX = max(0, marginX)
+        self.authoredMargin = marginX.map { $0.isFinite ? max(0, $0) : 0 }
         self.radius = radius.map { max(0, $0) }
         self.gap = max(0, gap)
         self.bold = bold
@@ -88,6 +128,12 @@ public struct PillStyle: Sendable, Hashable {
     }
 
     public static let `default` = PillStyle()
+
+    /// Extra width around a label, including its margins, padding and optional leading visual.
+    public func extraWidth(_ fontSize: Float, hasImage: Bool = false) -> Float {
+        let metrics = PillMetrics(size: fontSize)
+        return metrics.lead(icon: hasImage || icon != nil, style: self) + metrics.trail(style: self)
+    }
 
     public static func tint(_ color: Color, backgroundAlpha: Float = 0.16, ringAlpha: Float = 0.35) -> PillStyle {
         PillStyle(
@@ -127,6 +173,17 @@ public struct PillChip: Sendable, Hashable {
     public var bareImage: RGBA8Atlas?
     public var inlineImage: InlineImage?
     public var pillPixels: Pixels?
+    internal var needsLeadingIcon: Bool { icon != nil || pillPixels != nil || bareImage != nil }
+
+    /// Read mutable Pixels during paint. The measured quads only retain
+    /// their handles, so updates do not require rebuilding text geometry.
+    internal var resolvedImage: RGBA8Atlas? {
+        if let bareImage { return bareImage }
+        guard let source = (inlineImage?.pixels ?? pillPixels)?.toRGBA(), source.width > 0, source.height > 0 else {
+            return nil
+        }
+        return RGBA8Atlas(width: Int(clamping: source.width), height: Int(clamping: source.height), texels: source.rgba)
+    }
     public var label: String?
     public var help: String?
 
@@ -147,11 +204,15 @@ public struct PillChip: Sendable, Hashable {
         let upper = max(lower, range.upperBound)
         self.range = lower..<upper
         self.style = style
-        self.icon = icon ?? style.icon
+        if isBare && pillPixels != nil {
+            self.icon = icon
+        } else {
+            self.icon = pillPixels == nil && inlineImage == nil ? (icon ?? style.icon) : nil
+        }
         self.isBare = isBare
         self.bareGap = max(0, bareGap)
         self.bareRadius = max(0, bareRadius)
-        self.bareImage = bareImage ?? icon?.image
+        self.bareImage = bareImage ?? self.icon?.image
         self.inlineImage = inlineImage
         self.pillPixels = pillPixels
         self.label = label
@@ -194,6 +255,29 @@ public struct InlineIcon: Sendable, Hashable {
     public var byteOffset: Int
     public var icon: SVGIcon?
     public var image: RGBA8Atlas?
+    public private(set) var animRate: AnimRate?
+    public private(set) var playbackValue: AnimPlayback?
+
+    /// Overrides the enclosing icon cadence for this SVG only.
+    public func animFps(_ fps: Float) -> Self {
+        var copy = self
+        copy.animRate = .fromFps(fps)
+        return copy
+    }
+
+    public func playback(_ playback: AnimPlayback) -> Self {
+        var copy = self
+        copy.playbackValue = playback
+        return copy
+    }
+
+    public func progress(_ progress: Float) -> Self {
+        playback(.progress(progress))
+    }
+
+    /// Sampled at paint time, so an image can load, animate or change in
+    /// place without rebuilding the surrounding text.
+    public internal(set) var pixels: Pixels?
     public var size: Float
     public var color: Color?
     public var gap: Float
@@ -246,12 +330,35 @@ public struct InlineIcon: Sendable, Hashable {
         self.help = help.flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    public init(
+        image: Pixels, size: Float = 14.0, gap: Float = 4.0, radius: Float = 0.0,
+        label: String? = nil, help: String? = nil
+    ) {
+        byteOffset = 0
+        pixels = image
+        self.size = size.isFinite ? max(0, size) : 0
+        self.gap = gap.isFinite ? max(0, gap) : 0
+        self.radius = radius.isFinite ? max(0, radius) : 0
+        self.label = label.flatMap { $0.isEmpty ? nil : $0 }
+        self.help = help.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
     public static func glyph(_ svg: SVGIcon) -> InlineIcon {
         InlineIcon(icon: svg, size: 14.0, color: nil, gap: 4.0, radius: 0.0)
     }
 
     public static func image(_ pixels: RGBA8Atlas) -> InlineIcon {
         InlineIcon(image: pixels, size: 14.0, gap: 4.0, radius: 0.0)
+    }
+
+    public static func image(_ pixels: Pixels) -> InlineIcon {
+        InlineIcon(image: pixels)
+    }
+
+    fileprivate var bareDescriptor: BareIcon? {
+        if pixels != nil { return BareIcon(size: size, gap: gap, radius: radius) }
+        if let image { return BareIcon(image: image, size: size, gap: gap, radius: radius) }
+        return icon.map { BareIcon($0, size: size, color: color, gap: gap, radius: radius) }
     }
 
     public func size(_ points: Float) -> InlineIcon {
@@ -292,8 +399,19 @@ public struct InlineIcon: Sendable, Hashable {
         return copy
     }
 
+    public static func == (lhs: InlineIcon, rhs: InlineIcon) -> Bool {
+        lhs.byteOffset == rhs.byteOffset && lhs.icon == rhs.icon &&
+            lhs.animRate == rhs.animRate && lhs.playbackValue == rhs.playbackValue &&
+            lhs.image == rhs.image && lhs.pixels === rhs.pixels &&
+            lhs.size == rhs.size && lhs.color == rhs.color && lhs.gap == rhs.gap &&
+            lhs.radius == rhs.radius && lhs.label == rhs.label && lhs.help == rhs.help
+    }
+
     public func hash(into hasher: inout Hasher) {
         hasher.combine(byteOffset)
+        hasher.combine(animRate)
+        hasher.combine(playbackValue)
+        hasher.combine(pixels.map(ObjectIdentifier.init))
         hasher.combine(icon)
         hasher.combine(image?.width)
         hasher.combine(image?.height)
@@ -328,7 +446,9 @@ public enum InlineIconLayout {
         guard offset >= 0, offset <= utf8.count else { return false }
         if offset == 0 || offset == utf8.count { return true }
         let idx = utf8.index(utf8.startIndex, offsetBy: offset)
-        return String.Index(idx, within: text) != nil
+        // Swift's String.Index(_:within:) accepts only grapheme boundaries.
+        // Rust byte ranges may begin at a combining mark inside a grapheme.
+        return utf8[idx] & 0xC0 != 0x80
     }
 
     /// Snaps an arbitrary byte offset downward to the nearest valid UTF-8 scalar boundary in `text`.
@@ -336,14 +456,12 @@ public enum InlineIconLayout {
         let count = text.utf8.count
         var cur = min(max(0, offset), count)
         let utf8 = text.utf8
-        while cur > 0 {
+        while cur > 0 && cur < count {
             let idx = utf8.index(utf8.startIndex, offsetBy: cur)
-            if String.Index(idx, within: text) != nil {
-                return cur
-            }
+            if utf8[idx] & 0xC0 != 0x80 { break }
             cur -= 1
         }
-        return 0
+        return cur
     }
 
     /// Returns `true` iff `icon` starts at a valid scalar boundary before a non-empty word
@@ -371,7 +489,7 @@ public enum InlineIconLayout {
         guard byteOffset >= 0, byteOffset < utf8.count, isUTF8Boundary(byteOffset, in: text) else {
             return 0
         }
-        let startIdx = String.Index(utf8.index(utf8.startIndex, offsetBy: byteOffset), within: text) ?? text.endIndex
+        let startIdx = utf8.index(utf8.startIndex, offsetBy: byteOffset)
         var endIdx = startIdx
         while endIdx < text.endIndex {
             let scalar = text.unicodeScalars[endIdx]
@@ -419,6 +537,17 @@ public enum InlineIconLayout {
 
     /// Computes fractional device-pixel layout metrics (width, ascent, descent, vertical rise) for a
     /// replaced `InlineImage` pill (`07bf8c5d3`, `e08594ce7`).
+    internal static func includeInlineHeight(
+        _ image: InlineImage, scale: Float, baselinePx: Float, lineHeightPx: Float,
+        growth: inout (over: Float, under: Float)
+    ) {
+        let m = inlineImageMetrics(image, scale: scale)
+        let above = m.ascentPx + m.risePx
+        let below = m.descentPx - m.risePx
+        if above.isFinite { growth.over = max(growth.over, above - baselinePx) }
+        if below.isFinite { growth.under = max(growth.under, below - (lineHeightPx - baselinePx)) }
+    }
+
     public static func inlineImageMetrics(
         _ image: InlineImage,
         scale: Float
@@ -443,16 +572,17 @@ public enum InlineIconLayout {
         let chips = icons.compactMap { icon -> PillChip? in
             let wLen = wordByteLength(startingAt: icon.byteOffset, in: text)
             guard wLen > 0 else { return nil }
-            let bare = icon.image.map { BareIcon(image: $0, size: icon.size, gap: icon.gap, radius: icon.radius) }
-                ?? icon.icon.map { BareIcon($0, size: icon.size, color: icon.color, gap: icon.gap, radius: icon.radius) }
             return PillChip(
                 icon.byteOffset..<(icon.byteOffset + wLen),
-                style: PillStyle(background: nil, color: icon.color, pad: 0, gap: icon.gap),
-                icon: bare,
+                style: PillStyle(background: nil, color: icon.color, pad: 0, gap: icon.gap).inlineControls(icon),
+                icon: icon.bareDescriptor,
                 isBare: true,
                 bareGap: icon.gap,
                 bareRadius: icon.radius,
-                bareImage: icon.image
+                bareImage: icon.image,
+                pillPixels: icon.pixels,
+                label: icon.label,
+                help: icon.help
             )
         }
         let shaped = textSystem.shape(
@@ -469,7 +599,10 @@ public enum InlineIconLayout {
         for quad in shaped.inlineIcons {
             let lineIdx = max(0, Int(floor(quad.rect.y / lh)))
             let iconDef: InlineIcon
-            if let img = quad.image {
+            if let pixels = quad.pixelSource {
+                iconDef = InlineIcon(image: pixels, size: quad.rect.z, gap: quad.pill.bareGap,
+                                     radius: quad.cornerRadius, label: quad.pill.label, help: quad.pill.help)
+            } else if let img = quad.image {
                 iconDef = InlineIcon(image: img, size: quad.rect.z, gap: quad.pill.bareGap, radius: quad.cornerRadius)
             } else {
                 iconDef = InlineIcon(
@@ -522,24 +655,44 @@ extension El {
         return RichSpanFlattener.flatten(combined, in: content, base: base)
     }
 
-    /// Replaces rich byte-ranged spans while preserving existing pill label colors and styles (`pills/tests.rs:30`).
+    /// Set byte-ranged styles on static text, preserving pills, or decorate an input without
+    /// changing its edit history.
     public func spans(_ newSpans: [RichSpan]) -> Self {
+        applyingSpans(newSpans, proof: .uncertified, share: false)
+    }
+
+    internal func applyingSpans(_ newSpans: [RichSpan], proof: SpanProof, share: Bool) -> Self {
+        if handlers.editLens != nil { return decorations(newSpans) }
         var copy = self
         copy.runtimeExtras["richSpanDefs"] = newSpans
         let content = copy.plainText ?? copy.richSpans?.map(\.text).joined() ?? ""
-        copy.richSpans = Self.rebuildRichSpans(
-            content: content,
-            authoredSpans: newSpans,
-            pills: copy.pillChips,
-            base: copy.textStyle
-        )
+        let pills = copy.pillChips
+        if share, !newSpans.isEmpty, pills.isEmpty, proof.isSortedDisjoint || spansAlreadyFlat(newSpans) {
+            copy.runtimeExtras["richSpansShared"] = true
+            copy.richSpans = RichSpanFlattener.flattenSorted(newSpans, in: content, base: copy.textStyle)
+            if proof.isPaintOnlyAndDisjoint && !copy.textStyle.italic && copy.textStyle.family != .monospace {
+                copy.runtimeExtras["paragraphSpanProof"] = proof
+            }
+        } else {
+            copy.runtimeExtras.removeValue(forKey: "richSpansShared")
+            copy.richSpans = Self.rebuildRichSpans(
+                content: content, authoredSpans: newSpans, pills: pills, base: copy.textStyle
+            )
+        }
         return copy
     }
 
     /// Enables or disables justified paragraph alignment for wrapped text (`El::justify`).
     public func justify(_ enabled: Bool = true) -> Self {
         var copy = self
-        copy.textStyle.align = enabled ? .justified : .leading
+        copy.textStyle = textStyle.justify(enabled)
+        return copy
+    }
+
+    /// Choose all line breaks together, allowing spaces to shrink or stretch.
+    public func justifyTotalFit() -> Self {
+        var copy = self
+        copy.textStyle = textStyle.justifyTotalFit()
         return copy
     }
 
@@ -559,7 +712,7 @@ extension El {
     public func pills(_ items: [PillChip]) -> Self {
         var copy = self
         // Ignore static pills on editable text fields (`pills.rs:28`).
-        guard copy.handlers.editLens == nil else { return copy }
+        guard !copy.hasEditLens else { return copy }
         let content = copy.plainText ?? copy.richSpans?.map(\.text).joined() ?? ""
         let len = content.utf8.count
         guard len > 0 else { return copy }
@@ -583,7 +736,13 @@ extension El {
         guard changed else { return copy }
 
         copy.runtimeExtras["pillChips"] = chips
-        let authoredSpans = (copy.runtimeExtras["richSpanDefs"] as? [RichSpan]) ?? []
+        let authoredSpans: [RichSpan]
+        if let colors = copy.compactColors {
+            authoredSpans = colors.map { $0.toSpan() }
+            copy.runtimeExtras["richSpanDefs"] = authoredSpans
+        } else {
+            authoredSpans = (copy.runtimeExtras["richSpanDefs"] as? [RichSpan]) ?? []
+        }
         if !authoredSpans.isEmpty || chips.contains(where: { !$0.isBare && ($0.style.color != nil || $0.style.bold || $0.style.italic || $0.style.mono) }) {
             copy.richSpans = Self.rebuildRichSpans(
                 content: content,
@@ -598,7 +757,7 @@ extension El {
     /// Places an `InlineIcon` before UTF-8 byte `byteOffset` (`crates/rune/src/el/pills.rs:57`).
     public func inlineIcon(at byteOffset: Int, _ icon: InlineIcon) -> Self {
         var copy = self
-        guard copy.handlers.editLens == nil else { return copy }
+        guard !copy.hasEditLens else { return copy }
         let content = copy.plainText ?? copy.richSpans?.map(\.text).joined() ?? ""
         let len = content.utf8.count
         guard byteOffset >= 0, byteOffset < len, InlineIconLayout.isUTF8Boundary(byteOffset, in: content) else {
@@ -619,19 +778,15 @@ extension El {
         bareIcons.insert(placedIcon, at: iconIdx)
         copy.runtimeExtras["inlineIcons"] = bareIcons
 
-        let bareDesc: BareIcon? = icon.image.map {
-            BareIcon(image: $0, size: icon.size, gap: icon.gap, radius: icon.radius)
-        } ?? icon.icon.map {
-            BareIcon($0, size: icon.size, color: icon.color, gap: icon.gap, radius: icon.radius)
-        }
         let chip = PillChip(
             byteOffset..<end,
-            style: PillStyle(background: nil, color: icon.color, pad: 0, gap: icon.gap),
-            icon: bareDesc,
+            style: PillStyle(background: nil, color: icon.color, pad: 0, gap: icon.gap).inlineControls(icon),
+            icon: icon.bareDescriptor,
             isBare: true,
             bareGap: icon.gap,
             bareRadius: icon.radius,
             bareImage: icon.image,
+            pillPixels: icon.pixels,
             label: icon.label,
             help: icon.help
         )
@@ -683,7 +838,45 @@ private extension Array {
     }
 }
 
+/// A sampled image has both frame-specific atlas coordinates and the
+/// fitted rectangle used for the current presentation.
+internal struct InlinePixels {
+    let rect: SIMD4<Float>
+    let region: ImageAtlasRegion
+    let size: SIMD2<Float>
+    let flags: UInt32
+}
+
+/// Byte positions come from the displayed pills, including any elision.
+/// Static labels and text fields have no reveal clock and avoid this work.
+internal struct InlineReveal {
+    let phase: WordRevealFade
+    let time: Double
+    let pills: [PillChip]
+
+    init?(_ phase: WordRevealFade?, time: Double, pills: [PillChip], elided: TextElision?) {
+        guard let phase, !pills.isEmpty else { return nil }
+        self.phase = phase
+        self.time = time
+        self.pills = elided?.pills(pills) ?? pills
+    }
+
+    func alpha(_ index: Int) -> Float {
+        guard pills.indices.contains(index) else { return 1 }
+        return phase.alpha(atUTF8Byte: UInt32(clamping: pills[index].range.lowerBound), now: time)
+    }
+}
+
 extension TextSystem {
+    /// An authored colour SVG belongs in the image atlas. The mask atlas
+    /// represents coverage alone and would turn all its fills into one tint.
+    internal func inlineColorImage(_ svg: SVGIcon, pixels: Int, color: Color) -> RGBA8Atlas? {
+        guard iconKind(svg) == .color,
+              let mip = colorIcons.rasterize(svg, pixelSize: pixels, currentColor: color)?.mips.first,
+              mip.width > 0, mip.height > 0 else { return nil }
+        return RGBA8Atlas(width: Int(mip.width), height: Int(mip.height), texels: Array(mip.rgba))
+    }
+
     /// Emits shaped background boxes, pill chip backgrounds/rings/icons, bare inline icons, and underlines/strikethroughs.
     ///
     /// Upright at its own size, each decoration rounds to whole device pixels where it lands, as
@@ -715,11 +908,16 @@ extension TextSystem {
         devClip: SIMD4<Float>,
         rot: Float,
         spanRadius: Float = TextDecorations.spanRadius,
+        backgroundRings: [Int: TextRing] = [:],
         roundedBaselines: [Float] = [],
         glideOffPx: SIMD2<Float> = .zero,
+        reveal: InlineReveal? = nil,
+        restingImage: Bool = false,
+        placePixels: ((Pixels, SIMD4<Float>) -> InlinePixels?)? = nil,
         insertImage: (RGBA8Atlas) -> ImageAtlasRegion,
         glyphPage: (Int, UInt16) -> Void = { _, _ in },
         emitInlineIcon: ((SVGIcon, Int, SIMD4<Float>, Color, inout [Primitive]) -> Bool)? = nil,
+        emitControlledIcon: ((SVGIcon, Int, SIMD4<Float>, Color, InlineIconPlayback?, inout [Primitive]) -> Bool)? = nil,
         into primitives: inout [Primitive]
     ) {
         let place = TextDecorationPlacement(
@@ -730,23 +928,50 @@ extension TextSystem {
             roundedBaselines: roundedBaselines,
             glideOffPx: glideOffPx
         )
-        for (bgRect, bgColor) in shaped.backgrounds {
+        for (index, (bgRect, bgColor)) in shaped.backgrounds.enumerated() {
             let col = bgColor.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
-            if col.w <= 0.0005 { continue }
+            let ring = backgroundRings[index]
+            let border = ring?.color.scaleAlpha(localAlpha).simd4(srgb: srgbBlend) ?? .zero
+            if col.w <= 0.0005 && border.w <= 0.0005 { continue }
             let clampedRadius = min(max(0, spanRadius), bgRect.w * 0.5)
             primitives.append(.roundedRect(
                 rect: place.edges(bgRect),
                 radii: SIMD4<Float>(repeating: clampedRadius * pxScale),
                 fill: col,
+                borderColor: border,
+                borderWidth: (ring?.width ?? 0) * pxScale,
                 clip: devClip,
                 turn: rot
             ))
         }
 
+        func emitIcon(_ svg: SVGIcon, rect: SIMD4<Float>, color: Color, opacity: Float, playback: InlineIconPlayback?) {
+            guard opacity > 0.0005 else { return }
+            let size = min(rect.z, rect.w) * pxScale
+            guard size.isFinite, size > 0 else { return }
+            let px = max(4, Int(min(8192, size).rounded()))
+            let dst = place.origin(rect)
+            if let atlas = inlineColorImage(svg, pixels: px, color: color) {
+                let region = insertImage(atlas)
+                primitives.append(.image(rect: dst, radii: .zero, uv: region.edges,
+                    tint: Color.white.scaleAlpha(opacity * localAlpha).simd4(srgb: srgbBlend),
+                    clip: devClip, turn: rot, page: region.page))
+                return
+            }
+            let tint = color.scaleAlpha(opacity)
+            if emitControlledIcon?(svg, px, dst, tint, playback, &primitives) == true || emitInlineIcon?(svg, px, dst, tint, &primitives) == true { return }
+            let entry = glyphAtlas.rasterizeIcon(svg, pixelSize: px)
+            glyphPage(primitives.count, entry.page)
+            primitives.append(.glyph(rect: dst, uv: entry.uv,
+                color: tint.scaleAlpha(localAlpha).simd4(srgb: srgbBlend), gamma: 1.0, clip: devClip, turn: rot))
+        }
+
         for chip in shaped.pillChips {
+            let fade = reveal?.alpha(chip.pillIndex) ?? 1
+            guard fade > 0.0005 else { continue }
             let chipCol = (chip.background ?? Color(r: 0.22, g: 0.25, b: 0.32, a: 0.22))
-                .scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
-            let ringCol = chip.ring.map { $0.color.scaleAlpha(localAlpha).simd4(srgb: srgbBlend) } ?? .zero
+                .scaleAlpha(localAlpha * fade).simd4(srgb: srgbBlend)
+            let ringCol = chip.ring.map { $0.color.scaleAlpha(localAlpha * fade).simd4(srgb: srgbBlend) } ?? .zero
             let ringW = (chip.ring?.width ?? 0) * pxScale
             primitives.append(.roundedRect(
                 rect: place.edges(chip.rect),
@@ -758,55 +983,33 @@ extension TextSystem {
                 turn: rot
             ))
             if let svg = chip.icon, let ir = chip.iconRect {
-                let pxSize = max(4, Int((min(ir.z, ir.w) * pxScale).rounded()))
-                let iconColor = chip.iconColor ?? defaultTextColor
-                let devIconRect = place.origin(ir)
-                if emitInlineIcon?(svg, pxSize, devIconRect, iconColor, &primitives) != true {
-                    let entry = glyphAtlas.rasterizeIcon(svg, pixelSize: pxSize)
-                    let tint = iconColor.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
-                    glyphPage(primitives.count, entry.page)
-                    primitives.append(.glyph(
-                        rect: devIconRect,
-                        uv: entry.uv,
-                        color: tint,
-                        gamma: 1.0,
-                        clip: devClip,
-                        turn: rot
-                    ))
-                }
+                emitIcon(svg, rect: ir, color: chip.iconColor ?? defaultTextColor, opacity: fade, playback: chip.playback)
             }
         }
 
         for inline in shaped.inlineIcons {
-            let devRect = place.origin(inline.rect)
-            if let img = inline.image {
+            if let pixels = inline.pixelSource, let placePixels {
+                guard let image = placePixels(pixels, place.origin(inline.rect)) else { continue }
+                let radius = min(inline.cornerRadius * pxScale * min(scaleVec.x, scaleVec.y),
+                                 min(image.rect.z, image.rect.w) * 0.5)
+                primitives.append(.image(rect: image.rect, radii: SIMD4(repeating: radius),
+                    uv: image.region.edges, tint: Color.white.scaleAlpha(localAlpha).simd4(srgb: srgbBlend),
+                    clip: devClip, turn: rot, page: image.region.page, flags: image.flags))
+            } else if let img = inline.image, img.width > 0, img.height > 0 {
+                let box = place.origin(inline.rect)
+                let rect = PixelSnap.translatedInlineImageRect(
+                    at: SIMD2(box.x, box.y), glide: glideOffPx, drawn: SIMD2(box.z, box.w),
+                    size: SIMD2(Float(img.width), Float(img.height)), resting: restingImage)
                 let region = insertImage(img)
-                let tint = Color.white.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                let radius = min(inline.cornerRadius * pxScale * min(scaleVec.x, scaleVec.y),
+                                 min(rect.z, rect.w) * 0.5)
                 primitives.append(.image(
-                    rect: devRect,
-                    radii: SIMD4<Float>(repeating: inline.cornerRadius * pxScale),
-                    uv: region.edges,
-                    tint: tint,
-                    clip: devClip,
-                    turn: rot,
-                    page: region.page
-                ))
+                    rect: rect, radii: SIMD4(repeating: radius), uv: region.edges,
+                    tint: Color.white.scaleAlpha(localAlpha).simd4(srgb: srgbBlend),
+                    clip: devClip, turn: rot, page: region.page))
             } else if let svg = inline.icon {
-                let pxSize = max(4, Int((min(inline.rect.z, inline.rect.w) * pxScale).rounded()))
-                let iconColor = inline.color ?? defaultTextColor
-                if emitInlineIcon?(svg, pxSize, devRect, iconColor, &primitives) != true {
-                    let entry = glyphAtlas.rasterizeIcon(svg, pixelSize: pxSize)
-                    let tint = iconColor.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
-                    glyphPage(primitives.count, entry.page)
-                    primitives.append(.glyph(
-                        rect: devRect,
-                        uv: entry.uv,
-                        color: tint,
-                        gamma: 1.0,
-                        clip: devClip,
-                        turn: rot
-                    ))
-                }
+                emitIcon(svg, rect: inline.rect, color: inline.color ?? defaultTextColor,
+                         opacity: reveal?.alpha(inline.pillIndex) ?? 1, playback: InlineIconPlayback(inline.pill))
             }
         }
 

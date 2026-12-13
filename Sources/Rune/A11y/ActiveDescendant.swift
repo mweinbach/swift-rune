@@ -2,35 +2,26 @@ extension Runtime {
     /// Native accessibility follows the active row of a focused composite. The
     /// browser keeps DOM focus on the composite and exports aria-activedescendant.
     internal func nativeAccessibilitySnapshot(securePaths: Set<String> = []) -> AccessibilityNode {
-        let redirect = nativeFocusRedirect()
+        // The snapshot may re-enter the runtime through an editor read. The
+        // active descendant must come from the same frame as its owner.
+        let ownerPath = focusedPath
+        let explicit = ownerPath.flatMap { nodeByPath[$0] }.map {
+            flatNodes[$0].el.a11yActiveDescendant != nil
+        } == true
         var tree = accessibilitySnapshot(securePaths: securePaths)
-        guard let redirect,
-              let target = tree.route(where: { $0.runtimePath == redirect.target }),
-              let owner = tree.route(where: { $0.isFocused && $0.runtimePath == redirect.owner }) else { return tree }
+        guard explicit, let ownerPath, !tree.proxyFlags.contains(.focusInSubtree),
+              let owner = tree.route(where: {
+                  $0.isFocused && $0.runtimePath.map { TextUTF8Key.equalBytes($0, ownerPath) } == true
+              }) else { return tree }
+        var composite = tree
+        for index in owner { composite = composite.children[index] }
+        guard let id = composite.activeDescendant,
+              let target = tree.route(where: {
+                  TextUTF8Key.equalBytes($0.id, id) || $0.runtimePath.map { TextUTF8Key.equalBytes($0, id) } == true
+              }), target != owner else { return tree }
         tree.setNativeFocus(false, at: owner[...])
         tree.setNativeFocus(true, at: target[...])
         return tree
-    }
-
-    // Resolve the selector against the mounted frame before an editor can publish another.
-    private func nativeFocusRedirect() -> (owner: String, target: String)? {
-        guard let focusedPath, let index = nodeByPath[focusedPath],
-              !flatNodes[index].el.isSecure,
-              let selector = flatNodes[index].el.a11yActiveDescendant, !selector.isEmpty else { return nil }
-
-        func matches(_ i: Int) -> Bool {
-            guard i != index, !subtreeExiting(i) else { return false }
-            let node = flatNodes[i]
-            return selectsElementSelector(selector, path: node.path, key: node.key)
-        }
-
-        // Runtime nodes are in preorder. The first sibling after this subtree has
-        // a parent before the composite; a popup can still be elsewhere in the tree.
-        let descendants = flatNodes.indices.suffix(from: index + 1).lazy.prefix {
-            (self.flatNodes[$0].parentIndex ?? -1) >= index
-        }
-        guard let targetIndex = descendants.first(where: matches) ?? flatNodes.indices.first(where: matches) else { return nil }
-        return (focusedPath, flatNodes[targetIndex].path)
     }
 }
 

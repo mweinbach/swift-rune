@@ -44,18 +44,19 @@ private func showcaseSwitch(_ s: WebShowcaseState, _ t: ThemeTokens) -> El<WebSh
         .key("switch")
         .role(.switchControl)
         .label("Lights")
-        .selected(s.on ? "true" : "false")
+        .checked(s.on)
+        .focusable(true)
         .size(w, h)
-        .pill()
+        .rounded(h / 2)
         .bg(s.on ? inkColor() : t.controlOff)
         .animate(spring)
         .pressScale(0.95)
-        .onClick { state in state.on.toggle() }
+        .onPress { state in state.on.toggle() }
         .child(
             el()
                 .key("knob")
                 .square(k)
-                .pill()
+                .rounded(k / 2)
                 .bg(t.knob)
                 .absolute(x: knobX, y: inset)
                 .animateLayout(spring)
@@ -74,12 +75,13 @@ private func showcasePicker(_ s: WebShowcaseState, seg: Float, _ t: ThemeTokens)
         let selected = (i == s.springIndex)
         let tabItem: El<WebShowcaseState> = row()
             .key(item.name)
-            .role(.tab)
+            .role("segment")
             .label(item.name)
-            .selected(selected ? "true" : "false")
+            .checked(selected)
+            .focusable(true)
             .size(seg, innerH)
             .center()
-            .onClick { state in state.springIndex = i }
+            .onPress { state in state.springIndex = i }
             .child(
                 text(item.name)
                     .font(TextStyle(size: 13, weight: 500))
@@ -91,7 +93,7 @@ private func showcasePicker(_ s: WebShowcaseState, seg: Float, _ t: ThemeTokens)
     return el()
         .key("picker")
         .size(seg * Float(springs.count) + 2.0 * pad, h)
-        .pill()
+        .rounded(h / 2)
         .bg(t.controlTrack)
         .child(
             el()
@@ -121,7 +123,7 @@ private func showcaseTrack(_ s: WebShowcaseState, trackW: Float, _ t: ThemeToken
         let dot: El<WebShowcaseState> = el()
             .key("stop-\(i)")
             .square(4)
-            .pill()
+            .rounded(2)
             .bg(oklcha(1.0, 0.0, 0.0, 0.22))
             .absolute(x: x - 2.0, y: puckSize / 2.0 - 2.0)
         stops = stops.child(dot)
@@ -141,6 +143,7 @@ private func showcaseTrack(_ s: WebShowcaseState, trackW: Float, _ t: ThemeToken
             state.at = max(0.0, min(1.0, snapToStop(Float(value))))
         }
         .size(trackW, puckSize)
+        .motion(spring)
         .onPointerDown { state, press, _ in
             state.atBeforeDrag = state.at
             let puckX = puckSize / 2.0 + state.at * travel
@@ -154,14 +157,14 @@ private func showcaseTrack(_ s: WebShowcaseState, trackW: Float, _ t: ThemeToken
                 ? (d.startLocal.x - puckX)
                 : 0.0
             state.at = toAt(d.local.x - grab)
-            tx.settle()
+            tx.instant()
         }
         .onDragEnd { state, cancelled, _ in
             state.at = cancelled ? state.atBeforeDrag : snapToStop(state.at)
         }
         .child(
             el()
-                .key("rail")
+                .key("rail").a11yHidden()
                 .size(travel, 2)
                 .rounded(1)
                 .bg(t.controlOff)
@@ -169,19 +172,19 @@ private func showcaseTrack(_ s: WebShowcaseState, trackW: Float, _ t: ThemeToken
         )
         .child(
             el()
-                .key("lit")
+                .key("lit").a11yHidden()
                 .size(travel * s.at, 2)
                 .rounded(1)
                 .bg(inkColor())
                 .absolute(x: puckSize / 2.0, y: puckSize / 2.0 - 1.0)
                 .animateLayout(spring)
         )
-        .child(stops)
+        .child(stops.a11yHidden())
         .child(
             el()
-                .key("puck")
+                .key("puck").a11yHidden()
                 .square(puckSize)
-                .pill()
+                .rounded(puckSize / 2)
                 .bg(t.knob)
                 .absolute(x: travel * s.at, y: 0)
                 .animateLayout(spring)
@@ -205,7 +208,7 @@ private func lineRow(_ labelText: String, control: El<WebShowcaseState>, _ t: Th
 
 func webShowcaseView(_ s: WebShowcaseState, _ cx: inout Cx<WebShowcaseState>) -> El<WebShowcaseState> {
     let t = Tok.theme(dark: true)
-    let stageW = cx.viewport.x
+    let stageW = cx.layoutSize("stage")?[0] ?? 560
     let cw = max(280.0, min(cardWidth, stageW - 16.0))
     let pad: Float = cw < cardWidth ? 20.0 : 32.0
     let inner = cw - 2.0 * pad
@@ -226,26 +229,30 @@ func webShowcaseView(_ s: WebShowcaseState, _ cx: inout Cx<WebShowcaseState>) ->
 
     return col()
         .key("stage")
-        .sizeFull()
+        .wFull().h(stageHeight)
         .center()
         .bg(.black)
         .child(card)
 }
 
-let spec = AppSpec<WebShowcaseState>(
+let showcase = App<WebShowcaseState>(
     title: "Rune",
     size: Vec2(560, stageHeight),
     state: WebShowcaseState(),
     view: webShowcaseView
 )
-.scene("poster") { _ in }
-.scene("end") { s in
+.scene("poster") { _, _ in }
+.scene("end") { s, _ in
     s.at = 1.0
 }
-.scene("off") { s in
+.scene("off") { s, _ in
     s.on = false
     s.springIndex = 0
     s.at = 1.0 / 3.0
 }
 
-try RuneApp.run(spec)
+#if os(WASI)
+try showcase.canvasId("rune-live").fitContentHeight().run()
+#else
+try showcase.run()
+#endif

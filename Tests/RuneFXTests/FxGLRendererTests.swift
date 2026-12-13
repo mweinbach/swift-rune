@@ -65,7 +65,16 @@ struct FxGLRendererTests {
             Fx.lens(LensParams(depth: 0, magnification: 1, frost: frost, shadow: 0, rim: 0)).on(area)
         }
         let clear = try gl.renderOffscreen(viewport: viewport, layers: [lens(0)], backdrop: texture)
+        var target = RuneGLPassTarget()
+        try #require(rune_gl_pass_target(device, RuneGLPassRGBA16F, Int32(width), Int32(height),
+                                         1, &target, &message, capacity) != 0)
+        defer { rune_gl_pass_delete_target(device, &target) }
+        let graph = gl.prepare(viewport: viewport, layers: [lens(0.9)], hasBackdrop: true)
+        try gl.encode(graph: graph, viewport: viewport, framebuffer: target.framebuffer,
+                      backdrop: texture, blurBackdrop: false)
+        #expect(!gl.hasBlurPyramid)
         let frost = try gl.renderOffscreen(viewport: viewport, layers: [lens(0.9)], backdrop: texture)
+        #expect(gl.hasBlurPyramid)
         #expect(clear.pixel(x: 48, y: 14).x > 240)
         #expect(clear.pixel(x: 48, y: 66).z > 240)
         let crispDelta = abs(Int(clear.pixel(x: 42, y: 30).y) - Int(clear.pixel(x: 45, y: 30).y))

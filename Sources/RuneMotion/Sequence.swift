@@ -232,10 +232,10 @@ public struct Cycle: Sendable, Equatable {
     }
 
     /// A stepped cycle's timer interval (`Cycle::frame_interval`): `nil` at `DISPLAY_RATE`, so the
-    /// cycle follows host frames, else `1 / max(fps, 1)` computed in `Float` as upstream does.
+    /// cycle follows host frames, else `1 / max(fps, 1)` computed in `Double` to avoid timer drift.
     public func frameInterval() -> Double? {
         guard fps != Self.DISPLAY_RATE else { return nil }
-        return Double(Float(1.0) / max(fps, 1.0))
+        return 1.0 / Double(max(1.0, fps))
     }
 
     public func sample(at t: Double) -> Float {

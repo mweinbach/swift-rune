@@ -16,6 +16,15 @@ RuneLinuxTraySpec *rune_linux_tray_spec(const char *id, const char *title, const
                                        const char *icon_name, const uint8_t *rgba, uint32_t width, uint32_t height);
 void rune_linux_tray_item(RuneLinuxTraySpec *spec, const char *id, const char *label, int enabled);
 void rune_linux_tray_check_item(RuneLinuxTraySpec *spec, const char *id, const char *label, int enabled, int checked);
+/* Additional notifications keep the original activate/menu callback ABI.
+   Values are 0/1 for host visibility and 2 for a root menu about to open. */
+typedef void (*RuneLinuxTrayStatus)(void *context, int32_t status);
+void rune_linux_tray_options(RuneLinuxTraySpec *spec, int menu_on_primary, RuneLinuxTrayStatus status);
+void rune_linux_tray_pixmap(RuneLinuxTraySpec *spec, const uint8_t *rgba, uint32_t width, uint32_t height);
+/* Preorder. Null id with a label is a submenu, null id and null label is a separator.
+   toggle < 0 means ordinary action. Keyboard modifiers follow ParsedShortcut. */
+void rune_linux_tray_node(RuneLinuxTraySpec *spec, int32_t serial, int32_t parent, const char *id,
+                          const char *label, int enabled, int toggle, uint8_t modifiers, const char *keysym);
 /* Takes ownership of spec and context, including on failure. */
 RuneLinuxTray *rune_linux_tray_open(RuneLinuxTraySpec *spec, void *context, RuneLinuxTrayEvent event,
                                     RuneLinuxTrayRelease release, char *error, size_t error_capacity);

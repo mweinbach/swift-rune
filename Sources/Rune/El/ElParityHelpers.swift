@@ -43,6 +43,15 @@ internal extension Runtime {
             if n.el.preservesFocusOnPress || n.el.preservesTextSelection {
                 return true
             }
+            // Swift promotes an ordinary press action to a Tab stop. Inside a
+            // line widget, it must leave the active editor ready for typing.
+            // Opted-in focus targets and keyboard handlers own their presses.
+            if n.el.hasEditLens, n.path == focusedPath, n.el.hasLineWidgets,
+               let pressed = node, pressed.index != n.index, pressed.el.focusable,
+               !pressed.el.explicitlyFocusable, pressed.el.handlers.onKey == nil,
+               pressed.el._cold?.keyboardFocusOnly != false, !cxSettings.viewDefaults.webFocus {
+                return true
+            }
             cur = n.parentIndex.map { flatNodes[$0] }
         }
         return false
@@ -50,12 +59,10 @@ internal extension Runtime {
 
     /// Whether `node` lies inside a `TextInput` / `editLens` / `.textInput` subtree (`in_textbox`).
     func isInsideEditLensSubtree(_ node: FlatNode?) -> Bool {
-        var cur = node?.parentIndex.map { flatNodes[$0] }
-        while let n = cur {
-            if n.el.handlers.editLens != nil || n.el.role == .textInput {
-                return true
-            }
-            cur = n.parentIndex.map { flatNodes[$0] }
+        var cur = node?.ancestorIndex
+        while let i = cur, flatNodes.indices.contains(i) {
+            if textboxInput(i) != nil { return true }
+            cur = flatNodes[i].ancestorIndex
         }
         return false
     }
@@ -66,18 +73,26 @@ internal extension Runtime {
 public extension LayoutStyle {
     /// Transfers outer box placement properties (`width`, `height`, `min*`, `max*`, `flex*`,
     /// `margin`, `alignSelf`, `aspectRatio`, `isAbsolute`, pins, `gridItem`, `displayNone`) to a
-    /// wrapper column and resets this style to fill that wrapper (`flex: 1 1 auto`, `min: 0`).
+    /// wrapper column. Definite vertical scrollports fill the wrapper with
+    /// zero flex basis. Content-sized and horizontal boxes keep intrinsic height.
     mutating func takeBoxPlacement() -> LayoutStyle {
+        func definite(_ dimension: Dimension) -> Bool {
+            switch dimension {
+            case .points(let n), .fraction(let n): return n.isFinite
+            default: return false
+            }
+        }
+        let zeroBasis = definite(height) || (scrollAxes.contains(.vertical) && definite(flexBasis))
         var outer = LayoutStyle(direction: .column)
         outer.displayNone = displayNone
         outer.flexGrow = flexGrow
         outer.flexShrink = flexShrink
         outer.flexBasis = flexBasis
         outer.isAbsolute = isAbsolute
-        outer.pinLeft = pinLeft
-        outer.pinTop = pinTop
-        outer.pinRight = pinRight
-        outer.pinBottom = pinBottom
+        outer.insetLeft = insetLeft
+        outer.insetTop = insetTop
+        outer.insetRight = insetRight
+        outer.insetBottom = insetBottom
         outer.width = width
         outer.height = height
         outer.minWidth = minWidth
@@ -107,7 +122,7 @@ public extension LayoutStyle {
         margin = .all(0)
         flexGrow = 1.0
         flexShrink = 1.0
-        flexBasis = .auto
+        flexBasis = zeroBasis ? .points(0) : .auto
         alignSelf = nil
         aspectRatio = nil
         gridItem = nil

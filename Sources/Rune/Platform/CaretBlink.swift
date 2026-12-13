@@ -196,21 +196,7 @@ public enum CaretBlink {
 
     #if os(Linux)
     private static func readLinuxKdeGlobalsCursorBlinkMs() -> UInt32? {
-        if PreferencesLeftToApp.isLeft { return nil }
-        let env = ProcessInfo.processInfo.environment
-        let configDir: String
-        if let xdg = env["XDG_CONFIG_HOME"], !xdg.isEmpty {
-            configDir = xdg
-        } else if let home = env["HOME"], !home.isEmpty {
-            configDir = home + "/.config"
-        } else {
-            return nil
-        }
-        let path = configDir + "/kdeglobals"
-        guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else {
-            return nil
-        }
-        return parseKdeGlobalsCursorBlinkMs(contents)
+        LinuxPreferenceFiles.shared.get(read: { .load() }, onLate: {}).cursorBlinkMS
     }
     #endif
 }
@@ -289,6 +275,15 @@ public final class PortalCaretBlink: @unchecked Sendable {
     public func resolved() -> CaretBlinkTiming?? {
         lock.withLock {
             Self.resolve(onBits: onBits, timeBits: timeBits)
+        }
+    }
+
+    /// Atomically replace both fields after a Settings owner change. Keeping
+    /// only the previous portal time would suppress KDE fallback indefinitely.
+    func setLinuxSnapshot(enabled: Bool?, cycleMs: UInt32?) {
+        lock.withLock {
+            onBits = enabled.map { Self.portalOnKnown | ($0 ? 0 : Self.portalOnOff) } ?? 0
+            timeBits = cycleMs.map { Self.portalTimeBit | Self.encodeTime($0) } ?? Self.timeUnknown
         }
     }
 

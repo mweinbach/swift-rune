@@ -4,9 +4,6 @@ import RuneMotion
 
 // MARK: - Column Order & Header Drag Reordering (`containers/table/order.rs`)
 
-/// Points the pointer travels before a press on a header becomes a column drag.
-private let columnReorderSlop: Float = 4.0
-
 /// A header held by a press: still a press inside the slop (a click that sorts), then a drag
 /// that carries the column from its place `from` among the visible columns, `dx` points sideways
 /// from where it was pressed (`table::order::ColumnLift`).
@@ -43,31 +40,19 @@ extension TableState {
     /// The columns the table shows, in the order it shows them: `columns` (as declared) in
     /// `columnOrder`, without the hidden ones (`TableState::visible_columns`).
     public func visibleColumns(_ columns: [TableCol]) -> [TableCol] {
-        ordered(columns).filter { !isColumnHidden($0.id) }
+        var visible = ordered(columns).filter { !isColumnHidden($0.id) }
+        normalizeVisibleFlexWeights(&visible)
+        return visible
     }
 
     /// Moves the visible column at `from` to `to` (both places among `visibleColumns`),
     /// as dragging its header does. Hidden columns keep their places relative to their neighbours.
     /// Out of range places change nothing (`TableState::move_column`).
     public mutating func moveColumn(_ columns: [TableCol], from: Int, to: Int) {
-        var visible = visibleColumns(columns).map(\.id)
-        guard from != to, from >= 0, to >= 0, from < visible.count, to < visible.count else {
-            return
-        }
-        var all = ordered(columns).map(\.id)
-        let id = visible.remove(at: from)
-        all.removeAll { KitSourceKey.equalBytes($0, id) }
-        let at: Int?
-        if to < visible.count {
-            let next = visible[to]
-            at = all.firstIndex { KitSourceKey.equalBytes($0, next) }
-        } else if let last = visible.last {
-            at = all.firstIndex { KitSourceKey.equalBytes($0, last) }.map { $0 + 1 }
-        } else {
-            at = nil
-        }
-        all.insert(id, at: at ?? all.count)
-        order = all
+        let visible = visibleColumns(columns).map(\.id)
+        guard let moved = reorderVisibleColumns(allOrdered: ordered(columns).map(\.id),
+                                                visible: visible, from: from, to: to) else { return }
+        order = moved
     }
 
     /// The width `column`'s header was last laid out at, in points: what a flex column
@@ -78,19 +63,14 @@ extension TableState {
 
     /// Every declared column, hidden ones included, in the current order (`TableState::ordered`).
     internal func ordered(_ columns: [TableCol]) -> [TableCol] {
+        let indices = orderedColumnIndices(declaredIDs: columns.map(\.id), order: order)
         var out: [TableCol] = []
         out.reserveCapacity(columns.count)
-        var seen: Set<KitSourceKey> = []
+        // Retain Swift's first declaration for a repeated identifier. Both
+        // cells would otherwise occupy the same runtime key path.
+        var seen = Set<KitSourceKey>()
         seen.reserveCapacity(columns.count)
-        for id in order {
-            if let col = columns.first(where: { KitSourceKey.equalBytes($0.id, id) }),
-               seen.insert(col.sourceKey).inserted {
-                out.append(col)
-            }
-        }
-        for col in columns where seen.insert(col.sourceKey).inserted {
-            out.append(col)
-        }
+        for i in indices where seen.insert(columns[i].sourceKey).inserted { out.append(columns[i]) }
         return out
     }
 
@@ -147,7 +127,7 @@ extension TableState {
             guard let current = reorder.moved(to: d.at) else { return nil }
             let next: ColumnLift
             switch current {
-            case .pressed(let pressedIndex) where abs(d.dx) > columnReorderSlop:
+            case .pressed(let pressedIndex) where abs(d.dx) > COLUMN_DRAG_SLOP:
                 next = .dragging(from: pressedIndex, dx: d.dx)
                 suppressNextSortClick = true
             case .dragging(let from, _):
@@ -184,19 +164,7 @@ extension TableState {
     /// pressed: past each neighbour whose middle its own middle crossed (`table::order::target_slot`).
     internal static func targetSlot(widths: [Float], from: Int, dx: Float) -> Int {
         guard from >= 0, from < widths.count else { return 0 }
-        var x: Float = 0.0
-        var middles: [Float] = []
-        middles.reserveCapacity(widths.count)
-        for w in widths {
-            middles.append(x + w * 0.5)
-            x += w
-        }
-        let dropped = middles[from] + dx
-        var slot = 0
-        for (i, m) in middles.enumerated() where i != from && m < dropped {
-            slot += 1
-        }
-        return slot
+        return targetColumnSlot(widths: widths, from: from, dx: dx)
     }
 }
 
@@ -277,13 +245,7 @@ internal struct ColumnWindow: Sendable, Equatable {
             : max(curX - tableHorizontalKeyStep, 0.0)
         liveX.set(offset: next, max: maxX)
         tx.scrollToX(viewportPath, next)
-        // Upstream also calls `tx.live_only()` here so the key never rebuilds the view. Swift's
-        // `Runtime.applyTx` (Runtime.swift, `if tx.liveOnlyRequested { … }` after
-        // `hasCommitRequests`) queues a live-only `scrollToX` into `pendingScrollOffsets` without
-        // committing whenever virtual lists are mounted (the table's rows always are), so the
-        // offset would not land until some later commit.
-        // TODO(sync 21eaf61c6): restore `tx.liveOnly()` once the core runtime applies or commits
-        // live-only scroll-offset requests with virtual lists mounted.
+        tx.liveOnly()
         return true
     }
 
@@ -569,10 +531,15 @@ internal enum ColumnWindowMath {
     /// Visible indices of non-frozen columns that must remain mounted (resizing, reordering, or focused).
     static func pinnedIndices(state: TableState, columns: [TableCol]) -> [Int] {
         var out: [Int] = []
-        out.reserveCapacity(3)
-        if let id = state.resizingColumn,
-           let idx = columns.firstIndex(where: { KitSourceKey.equalBytes($0.id, id) }) {
-            out.append(idx)
+        out.reserveCapacity(4)
+        if let id = state.resizingColumn {
+            if let index = columns.firstIndex(where: { KitSourceKey.equalBytes($0.id, id) }) {
+                out.append(index)
+            }
+            if let other = state.resizeRight?.id,
+               let index = columns.firstIndex(where: { KitSourceKey.equalBytes($0.id, other) }) {
+                out.append(index)
+            }
         }
         if let idx = state.heldColumnIndex {
             out.append(idx)
@@ -617,6 +584,7 @@ internal struct TableRowSpec {
 }
 
 internal struct TableHeaderBindings<State> {
+    let pairedResize: Bool
     let update: (inout State, (inout TableState) -> Void) -> Void
     let onSort: ((inout State, String, SortDir, inout Tx) -> Void)?
     let onHeaderSecondaryPress: ((inout State, String, PointerPress, inout Tx) -> Void)?
@@ -639,7 +607,10 @@ internal enum TableRender {
         cell: TableCell<State>,
         style: TableStyle,
         selectable: Bool = false,
-        selection: Color = .transparent
+        selection: Color = .transparent,
+        stretch: Bool = false,
+        tree: TableTreeRow<State>? = nil,
+        span: Int? = nil
     ) -> El<State> {
         let inner: El<State>
         switch cell.content {
@@ -663,13 +634,14 @@ internal enum TableRender {
             inner = e
         }
 
-        let base: El<State> = row()
-            .role(.gridCell)
-            .hFull()
+        var base: El<State> = ariaCell(row(), interactiveGrid: true, colSpan: span)
             .px(style.cellPad)
             .itemsCenter()
             .clipSoft(0.0)
-        return justify(c.applyWidth(base, widthSpec), c.align).child(inner)
+        if !stretch { base = base.hFull() }
+        base = justify(span == nil ? c.applyWidth(base, widthSpec) : base.wFull(), c.align)
+        if let tree { base = tree.prepend(to: base) }
+        return base.child(inner)
     }
 
     static func buildRowEl<State>(
@@ -678,23 +650,27 @@ internal enum TableRender {
         index i: Int,
         count: Int,
         spec: TableRowSpec,
+        height: TableRowHeight? = nil,
+        tree: TableTreeRow<State>? = nil,
         cell: (String) -> TableCell<State>,
         bindFocus: (El<State>, String, Bool) -> El<State>
     ) -> El<State> {
         let style = spec.style
         let selected = st.isSelected(id)
-        var r: El<State> = row()
-            .key(id)
-            .role(.row)
-            .itemSelected(selected)
-            .positionInSet(i + 1, size: count)
-            .wFull()
-            .h(style.rowHeight)
-            .shrink(0.0)
-            .itemsCenter()
+        var r: El<State> = ariaRow(
+            row().key(id, byteExact: true), selected: selected,
+            rowIndex: spec.plan.gridCoords ? i + 1 : nil, nesting: tree?.nesting
+        )
+        .positionInSet(i + 1, size: count).wFull().shrink(0)
 
-        if spec.plan.gridCoords {
-            r = r.rowIndex(i + 1)
+        let stretch: Bool
+        switch height ?? .fixed(style.rowHeight) {
+        case .fixed(let h):
+            r = r.h(h).itemsCenter()
+            stretch = false
+        case .auto(let minimum):
+            r = r.minH(minimum).itemsStretch()
+            stretch = true
         }
 
         let frozenFill: Color
@@ -721,6 +697,19 @@ internal enum TableRender {
             r = r.outline(width: 1.0, offset: -1.0, color: spec.focus)
         }
 
+        if let tree, tree.nesting.isSpanned {
+            let j = tree.visuals.column
+            guard spec.cols.indices.contains(j) else { return r }
+            let c = spec.cols[j]
+            var spanning = buildCellEl(
+                c, widthSpec: spec.sizes[j], cell: cell(c.id), style: style,
+                selectable: spec.selectableCells, selection: spec.selection,
+                stretch: stretch, tree: tree, span: spec.cols.count
+            ).key(c.id, byteExact: true)
+            if spec.plan.gridCoords { spanning = spanning.columnIndex(1) }
+            if spec.plan.windowingActive { spanning = bindFocus(spanning, c.id, true) }
+            return r.child(spanning)
+        }
         for item in spec.plan.items {
             switch item {
             case .spacer(let key, let width):
@@ -733,7 +722,9 @@ internal enum TableRender {
                     cell: cell(c.id),
                     style: style,
                     selectable: spec.selectableCells,
-                    selection: spec.selection
+                    selection: spec.selection,
+                    stretch: stretch,
+                    tree: tree?.visuals.column == j ? tree : nil
                 )
                     .key(c.id, byteExact: true)
                 if spec.plan.gridCoords {
@@ -761,7 +752,8 @@ internal enum TableRender {
         plan: ColumnPlan,
         resolvedWidths: [Float]?,
         style: TableStyle,
-        bindings: TableHeaderBindings<State>
+        bindings: TableHeaderBindings<State>,
+        customHeader: (String) -> El<State>? = { _ in nil }
     ) -> El<State> {
         let columns = layout.columns
         let sizes = layout.sizes
@@ -778,6 +770,7 @@ internal enum TableRender {
             rule = rule.paintOrder(1)
         }
 
+        let upd = bindings.update
         var h: El<State> = row()
             .key("header")
             .role(.row)
@@ -785,10 +778,12 @@ internal enum TableRender {
             .h(style.headerHeight)
             .shrink(0.0)
             .child(rule)
+            .onLayoutTx { state, rect, tx in
+                upd(&state) { $0.reportHeaderWidth(rect[2], tx: &tx) }
+            }
 
         let last = max(0, columns.count - 1)
         let headerBg = Color(r: k.c.bgBase.r, g: k.c.bgBase.g, b: k.c.bgBase.b, a: 1.0)
-        let upd = bindings.update
 
         for item in plan.items {
             switch item {
@@ -797,34 +792,29 @@ internal enum TableRender {
             case .col(let j, let stickyLeft, let frozenLast, _):
                 let colDef = columns[j]
                 let sortedDir = state.isSortColumn(colDef.id) ? state.sortDir : nil
-                let titleText: El<State> = text(colDef.title)
-                    .key("title")
-                    .font(style.headerFont)
-                    .color(sortedDir != nil ? style.text : style.headerText)
-                    .truncate()
-                    .shrink(1.0)
-                    .minW(0.0)
-                    .helpWhenTruncated(colDef.title)
-                    .a11yHidden()
-
-                var inner: El<State> = row()
-                    .key("inner")
-                    .a11yHidden()
-                    .gap(2.0)
-                    .itemsCenter()
-                    .minW(0.0)
-                    .shrink(1.0)
-                    .child(titleText)
-                if let d = sortedDir {
-                    let glyph = d == .ascending ? k.glyph.chevronUp : k.glyph.chevronDown
-                    inner = inner.child(icon(glyph, size: 14.0).key("sort").color(style.text).a11yHidden())
+                let custom = customHeader(colDef.id)
+                var inner: El<State> = row().key("inner").gap(2).itemsCenter().minW(0).shrink(1)
+                if let custom {
+                    inner = justify(inner.grow(1), colDef.align).child(custom)
+                } else {
+                    let titleText: El<State> = text(colDef.title)
+                        .key("title")
+                        .font(style.headerFont)
+                        .color(sortedDir != nil ? style.text : style.headerText)
+                        .truncate()
+                        .shrink(1)
+                        .minW(0)
+                        .helpWhenTruncated(colDef.title)
+                        .a11yHidden()
+                    inner = inner.child(titleText).a11yHidden()
                 }
-
+                if let d = sortedDir, custom == nil || colDef.sortable {
+                    let glyph = d == .ascending ? k.glyph.chevronUp : k.glyph.chevronDown
+                    inner = inner.child(icon(glyph, size: k.textSize(14)).key("sort").color(style.text).a11yHidden())
+                }
                 var cell = justify(
                     colDef.applyWidth(
-                        row()
-                            .role(.columnHeader)
-                            .label(colDef.accessibleLabel)
+                        ariaColumnHeader(row(), label: colDef.accessibleLabel, sort: sortedDir)
                             .hFull()
                             .px(style.cellPad)
                             .itemsCenter(),
@@ -835,9 +825,6 @@ internal enum TableRender {
                 .key(colDef.id, byteExact: true)
                 .child(inner)
 
-                if let d = sortedDir {
-                    cell = cell.sorted(d == .ascending)
-                }
                 if plan.gridCoords {
                     cell = cell.columnIndex(j + 1)
                 }
@@ -863,7 +850,7 @@ internal enum TableRender {
                         ? ColumnWindowMath.opaqueOver(headerBg, k.c.hover)
                         : k.c.hover
                     cell = k.applyHoverMotion(cell.cursor(.pointer).hover(hover))
-                        .onClick { s, tx in
+                        .onPress { s, tx in
                             var chosenDir: SortDir?
                             upd(&s) { st in
                                 if st.suppressNextSortClick {
@@ -881,7 +868,7 @@ internal enum TableRender {
 
                 if let headerMenu = bindings.onHeaderSecondaryPress {
                     let id = colDef.id
-                    cell = cell.onSecondaryClick { s, press, tx in
+                    cell = cell.onSecondaryPress { s, press, tx in
                         headerMenu(&s, id, press, &tx)
                     }
                 }
@@ -919,6 +906,7 @@ internal enum TableRender {
                     cell = cell.child(
                         buildResizeHandle(
                             column: colDef,
+                            adjacent: bindings.pairedResize && j < last && columns[j + 1].resizable ? columns[j + 1] : nil,
                             defaultWidth: fallbackW,
                             rule: style.rule,
                             isLast: j == last,
@@ -944,6 +932,7 @@ internal enum TableRender {
 
     static func buildResizeHandle<State>(
         column c: TableCol,
+        adjacent: TableCol?,
         defaultWidth: Float?,
         rule: Color,
         isLast: Bool,
@@ -969,7 +958,7 @@ internal enum TableRender {
             .justifyCenter()
             .onDrag { s, drag, _ in
                 upd(&s) { st in
-                    st.resizeDrag(c, drag: drag, defaultWidth: defaultWidth)
+                    st.resizeDrag(c, right: adjacent, drag: drag, defaultWidth: defaultWidth)
                 }
             }
             .onDoubleClick { s, tx in
@@ -977,7 +966,7 @@ internal enum TableRender {
                     onFit(&s, colId, &tx)
                 } else {
                     upd(&s) { st in
-                        st.resetColumnWidth(colId)
+                        st.resetDividerWidths(colId, adjacent?.id)
                     }
                 }
             }

@@ -72,14 +72,19 @@ public struct GpuFallbackCandidate: Sendable, Equatable, Hashable {
         self.translucent = translucent
     }
 
+    /// A GL driver can expose a rasterizer as an "other" device.
+    public var isSoftware: Bool {
+        GpuFallbackChain.isSoftwareAdapter(backend: backend, deviceType: deviceType, name: name)
+    }
+
     /// Whether two candidates refer to the same adapter.
     public func sameAdapter(as other: GpuFallbackCandidate) -> Bool {
         backend == other.backend
             && vendor == other.vendor
             && device == other.device
             && deviceType == other.deviceType
-            && name == other.name
-            && pci.caseInsensitiveCompare(other.pci) == .orderedSame
+            && name.utf8.elementsEqual(other.name.utf8)
+            && (pci.isEmpty && other.pci.isEmpty || GpuFallbackChain.samePci(pci, other.pci))
     }
 }
 
@@ -152,8 +157,8 @@ public enum GpuLossState: Sendable, Equatable {
             return 0
         case let .counting(_, losses, lastLoss):
             let elapsed = max(0.0, now - lastLoss)
-            let intervals = UInt64(elapsed / GpuFallbackChain.forgiveLossSeconds)
-            let forgiven = UInt8(min(intervals, UInt64(losses)))
+            let intervals = elapsed / GpuFallbackChain.forgiveLossSeconds
+            let forgiven = UInt8(min(intervals, Double(losses)))
             return losses &- forgiven
         case .givenUp:
             return GpuFallbackChain.lossLimit
@@ -249,9 +254,43 @@ public enum GpuFallbackChain {
         }
     }
 
+    static func backendRank(named backend: String) -> UInt8 {
+        switch backend.lowercased() {
+        case "gl", "gles", "opengl", "opengles", "opengl es", "webgl2", "webgl 2": 1
+        case "noop", "software": 2
+        default: 0
+        }
+    }
+
+    /// Some GL implementations omit the CPU device type. Driver names
+    /// are meaningful here only on GL, never on a native Vulkan device.
+    public static func isSoftwareAdapter(backend: String, deviceType: GpuDeviceType, name: String) -> Bool {
+        if deviceType == .cpu { return true }
+        guard backendRank(named: backend) == 1 else { return false }
+        func scan(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+            for token in softwareGLNames where token.count <= bytes.count {
+                for start in 0...(bytes.count - token.count) where lowerASCII(bytes[start]) == token[0] {
+                    if bytes[start..<(start + token.count)].elementsEqual(token, by: { lowerASCII($0) == $1 }) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        return name.utf8.withContiguousStorageIfAvailable(scan) ?? Array(name.utf8).withUnsafeBufferPointer(scan)
+    }
+
+    private static func lowerASCII(_ byte: UInt8) -> UInt8 {
+        (65...90).contains(byte) ? byte + 32 : byte
+    }
+
+    private static let softwareGLNames: [[UInt8]] = [
+        "llvmpipe", "lavapipe", "softpipe", "swrast", "swiftshader", "mesa offscreen", "software rasterizer",
+    ].map { Array($0.utf8) }
+
     /// Case-insensitive non-empty PCI bus-ID comparison shared across adapter selection & fallback (`same_pci`, `#29ffe62bb`).
     public static func samePci(_ a: String, _ b: String) -> Bool {
-        !a.isEmpty && a.caseInsensitiveCompare(b) == .orderedSame
+        !a.isEmpty && a.utf8.elementsEqual(b.utf8, by: { lowerASCII($0) == lowerASCII($1) })
     }
 
     /// Orders fallback `candidates` to try after `tried` failed, returning their `candidate.index`
@@ -263,14 +302,16 @@ public enum GpuFallbackChain {
         compositorPci: String? = nil,
         wantTranslucent: Bool = false
     ) -> [Int] {
-        let usable = candidates.filter { candidate in
-            candidate.surfaceSupported && !tried.contains { $0.sameAdapter(as: candidate) }
+        // Compute the name classification and display rank once per adapter.
+        var ranked: [(Int, Int, Int, Int, UInt16, Int)] = []
+        ranked.reserveCapacity(candidates.count)
+        for candidate in candidates where candidate.surfaceSupported
+            && !tried.contains(where: { $0.sameAdapter(as: candidate) }) {
+            ranked.append(sortKey(candidate, displays: displays, compositorPci: compositorPci,
+                                  wantTranslucent: wantTranslucent))
         }
-        let sorted = usable.sorted { lhs, rhs in
-            sortKey(lhs, displays: displays, compositorPci: compositorPci, wantTranslucent: wantTranslucent)
-                < sortKey(rhs, displays: displays, compositorPci: compositorPci, wantTranslucent: wantTranslucent)
-        }
-        return sorted.map(\.index)
+        ranked.sort { $0 < $1 }
+        return ranked.map { $0.5 }
     }
 
     private static func sortKey(
@@ -278,8 +319,8 @@ public enum GpuFallbackChain {
         displays: [(vendor: UInt32, device: UInt32)],
         compositorPci: String?,
         wantTranslucent: Bool
-    ) -> (Int, Int, Int, Int, UInt8, Int) {
-        let isCpu = candidate.deviceType == .cpu ? 1 : 0
+    ) -> (Int, Int, Int, Int, UInt16, Int) {
+        let isCpu = candidate.isSoftware ? 1 : 0
         let notCompositor: Int
         if let pci = compositorPci {
             notCompositor = samePci(pci, candidate.pci) ? 0 : 1
@@ -287,13 +328,14 @@ public enum GpuFallbackChain {
             notCompositor = 0
         }
         let displayRank: Int
-        if candidate.deviceType == .cpu {
+        if isCpu != 0 {
             displayRank = Int.max
         } else {
             displayRank = displays.firstIndex { $0.vendor == candidate.vendor && $0.device == candidate.device } ?? Int.max
         }
         let lacksTranslucent = (wantTranslucent && !candidate.translucent) ? 1 : 0
-        return (isCpu, notCompositor, displayRank, lacksTranslucent, powerRank(candidate.deviceType), candidate.index)
+        let deviceRank = (UInt16(backendRank(named: candidate.backend)) << 8) | UInt16(powerRank(candidate.deviceType))
+        return (isCpu, notCompositor, displayRank, lacksTranslucent, deviceRank, candidate.index)
     }
 
     /// Advances the adapter fallback state machine by one `event`.

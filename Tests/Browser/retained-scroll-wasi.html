@@ -1,0 +1,110 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Retained scroll in Swift WASI</title>
+<style>* { margin: 0 } #host { width: 320px; height: 240px } canvas { display:block; width:100%; height:100% }</style>
+<div id="host"><canvas></canvas></div>
+<pre id="result">Starting WASI…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { poseMagic } from '../../Sources/Rune/Resources/Web/rune-web-pose.mjs';
+
+const result = document.querySelector('#result'), canvas = document.querySelector('canvas');
+let app;
+try {
+    const { WASI, ConsoleStdout, OpenFile, File } = await import('/__rune/shim/index.js');
+    const wasi = new WASI(['rune-web-hello', '--proof', 'retained-scroll'], [],
+        [new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/web-hello.wasm'), { wasi_snapshot_preview1: wasi.wasiImport });
+    wasi.initialize(instance);
+    const api = instance.exports;
+    const backend = new URL(location.href).searchParams.get('backend') ?? 'webgl2';
+    const reader = new OffscreenCanvas(1,1).getContext('2d', {willReadFrequently:true});
+    let revision = 0, arms = 0, poses = 0, ordinary = 0, lastDy = 0, sample, serial;
+    let skipSurfaces = false, skipCursor = false, fastTouch = 0;
+    const exported = {...api,
+        rune_web_native_views() {
+            if (skipSurfaces) throw Error('native view read during pose-only draw');
+            return api.rune_web_native_views();
+        },
+        rune_web_web_images() {
+            if (skipSurfaces) throw Error('web image read during pose-only draw');
+            return api.rune_web_web_images();
+        },
+        rune_web_cursor() {
+            if (skipCursor) throw Error('cursor read during a touch-only draw');
+            return api.rune_web_cursor();
+        },
+        rune_web_scene(time, force) {
+            const length = api.rune_web_scene(time, force);
+            if (length <= 0) return length;
+            const ptr = api.rune_web_buffer(0);
+            const packet = new DataView(api.memory.buffer, ptr, length);
+            if (packet.getUint32(0,true) !== poseMagic) {
+                ++ordinary;
+            } else if (packet.getUint32(12,true)) {
+                ++arms;
+                serial = packet.getUint32(16,true);
+                if (length <= 72) throw Error('Arming without a base scene');
+            } else {
+                ++poses;
+                lastDy = packet.getFloat32(52,true);
+                if (length !== 72 || packet.getUint32(16,true) !== serial)
+                    throw Error('Pose-only scroll changed the resident child stream');
+            }
+            return length;
+        },
+        rune_web_scene_result(success) {
+            if (!success) throw Error('GPU failed to submit');
+            const scale = canvas.width / 320;
+            reader.drawImage(canvas, Math.floor(80 * scale), Math.floor(55 * scale), 1,1,0,0,1,1);
+            sample = Array.from(reader.getImageData(0,0,1,1).data);
+            ++revision;
+            const flags = api.rune_web_scene_result(success);
+            skipSurfaces = Boolean(flags & 1);
+            skipCursor = Boolean(flags & 2);
+            if (skipCursor) fastTouch++;
+            queueMicrotask(() => { skipSurfaces = skipCursor = false; });
+            return flags;
+        }
+    };
+    app = mountRuneBrowser(canvas, {exports:exported}, {backend});
+    await app.ready;
+    if (!ordinary || poses || !sample) throw Error('Initial scene did not start with a full draw');
+    const initial = sample;
+    let changed = false;
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const bounds = canvas.getBoundingClientRect();
+    for (let i = 0; i < 16; ++i) {
+        const previous = revision;
+        const event = new WheelEvent('wheel', {clientX: bounds.left + 80, clientY: bounds.top + 90,
+            deltaMode: 0, deltaY: 12, bubbles: true, cancelable: true});
+        canvas.dispatchEvent(event);
+        if (!event.defaultPrevented) throw Error('Rune did not handle a wheel event');
+        for (let j = 0; j < 120 && previous === revision; ++j) await frame();
+        if (previous === revision) throw Error('No frame after scrolling');
+        changed ||= sample.some((value,i) => value !== initial[i]);
+    }
+    const report = {backend, arms, poses, ordinary, lastDy, changed};
+    if (!arms || poses < 10 || !(lastDy > 0) || !changed) throw Error('No sustained retained scroll ' + JSON.stringify(report));
+    async function touch(kind, y) {
+        const before = revision;
+        canvas.dispatchEvent(new PointerEvent(kind, {clientX:bounds.left + 80, clientY:bounds.top + y,
+            pointerType:'touch', pointerId:7, isPrimary:true, button:kind === 'pointermove' ? -1 : 0,
+            buttons:kind === 'pointerup' ? 0 : 1, bubbles:true, cancelable:true}));
+        for (let j = 0; j < 120 && before === revision; ++j) await frame();
+        if (before === revision) throw Error('No frame after ' + kind);
+    }
+    await touch('pointerdown', 176);
+    await touch('pointermove', 148);
+    const beforeTouch = poses;
+    fastTouch = 0;
+    for (let i = 1; i <= 8; i++) await touch('pointermove', 148 - i * 7);
+    report.touchPoses = poses - beforeTouch;
+    report.fastTouch = fastTouch;
+    if (report.touchPoses < 5 || fastTouch < 5) throw Error('Touch did not reuse the painted rows ' + JSON.stringify(report));
+    await touch('pointerup', 92);
+    result.textContent = 'PASS ' + JSON.stringify(report);
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally { app?.dispose(); }
+</script>

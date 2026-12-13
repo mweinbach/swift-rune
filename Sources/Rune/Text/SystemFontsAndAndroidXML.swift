@@ -170,13 +170,36 @@ public enum InstalledFontsRegistry: Sendable {
 
     private static let cachedFamilies: [InstalledFamily] = {
         guard systemFontsEnabled() else { return [] }
-        return finalize(collectPlatformFamilies())
+        let families = finalize(collectPlatformFamilies())
+        let names = Set(families.lazy.filter(\.monospace).map { $0.name.lowercased() })
+        var bytes = TextMemory.arrayBytes(families) + names.capacity * MemoryLayout<String>.stride
+        for family in families {
+            bytes += TextMemory.stringBytes(family.name) + TextMemory.arrayBytes(family.weights)
+        }
+        for name in names { bytes += TextMemory.stringBytes(name) }
+        fixedPitch.lock.withLock {
+            fixedPitch.names = names
+            fixedPitch.lease.set(Int64(bytes))
+        }
+        return families
     }()
 
     /// Every public font family installed on the current system, lazily queried once per process.
     public static func installedFamilies() -> [InstalledFamily] {
         guard systemFontsEnabled() else { return [] }
         return cachedFamilies
+    }
+
+    private final class PitchLookup: @unchecked Sendable {
+        let lock = NSLock()
+        let lease = TextMemory.fonts.track(0)
+        var names = Set<String>()
+    }
+    private static let fixedPitch = PitchLookup()
+
+    internal static func isMonospace(_ name: String) -> Bool {
+        // Never wait for an entire collection scan on the shaping thread.
+        fixedPitch.lock.withLock { fixedPitch.names.contains(name.lowercased()) }
     }
 
     private static func collectPlatformFamilies() -> [RawFamily] {
@@ -209,6 +232,8 @@ public enum InstalledFontsRegistry: Sendable {
             raw.append(RawFamily(name: trimmed, monospace: monospace, weights: weights))
         }
         return raw
+        #elseif canImport(CRuneDesktopText) && (os(Linux) || os(Windows))
+        return InstalledFontDirectory.installed()
         #elseif os(Android)
         return AndroidFontConfig.systemDefault().installedRawFamilies()
         #else
@@ -730,128 +755,221 @@ public struct AndroidFontConfig: Sendable {
 
 /// Process-wide lazily initialized `T` with idempotent background prewarming (`warm.rs`, upstream #2660/#2679).
 public final class WarmSlot<T: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
+    private let access = NSLock()
     private var value: T?
+    // Keep scheduling and presence checks independent of the slow loader.
+    // While both locks are held, access is always acquired first.
+    private let state = NSLock()
     private var started = false
+    private var warming = false
+    private var deferredEviction = false
+    private var present = false
 
     public init() {}
 
-    public var isInitialized: Bool {
-        lock.withLock { value != nil }
-    }
+    public var isInitialized: Bool { state.withLock { present } }
 
-    /// Runs `body` with mutable access to the shared value, initializing it once with `create` on first use.
+    /// The collection initializer and all mutations share one critical section.
     public func with<R>(create: () -> T, _ body: (inout T) -> R) -> R {
-        lock.lock()
-        defer { lock.unlock() }
+        access.lock()
+        defer { access.unlock() }
         if value == nil {
             value = create()
+            state.withLock { present = true }
         }
         return body(&value!)
     }
 
-    /// Starts initializing on a background thread when `enabled()` is true and warm-up has not started.
+    /// Idle trimming skips active callers. During a prewarm, the worker
+    /// assumes responsibility for evicting the value and updating its gauge.
+    @discardableResult
+    public func evict(_ onEvict: () -> Void = {}) -> Bool {
+        let canTry = state.withLock {
+            if warming { deferredEviction = true; return false }
+            return present
+        }
+        guard canTry, access.try() else { return false }
+        defer { access.unlock() }
+        let drop = state.withLock {
+            if warming { deferredEviction = true; return false }
+            guard present else { return false }
+            present = false
+            return true
+        }
+        guard drop else { return false }
+        value = nil
+        onEvict()
+        return true
+    }
+
+    /// Starts one background initializer. Follow-up work runs on the same
+    /// worker outside the collection lock, allowing ordinary queries through.
     public func prewarm(
         name: String = "rune-font-warm",
         enabled: @escaping @Sendable () -> Bool = systemFontsEnabled,
         create: @escaping @Sendable () -> T,
-        after: (@Sendable () -> Void)? = nil
+        after: (@Sendable () -> Void)? = nil,
+        onEvict: (@Sendable () -> Void)? = nil
     ) {
         guard enabled() else { return }
-        let shouldStart: Bool = lock.withLock {
-            if started { return false }
+        let shouldStart = state.withLock {
+            guard !started else { return false }
             started = true
+            warming = true
             return true
         }
         guard shouldStart else { return }
-
-        #if !os(WASI)
-        let thread = Thread {
-            guard enabled() else {
-                self.lock.withLock { self.started = false }
-                return
+        let run: @Sendable () -> Void = { [self] in
+            let active = enabled()
+            if active {
+                with(create: create) { _ in }
+                if enabled() { after?() }
             }
-            self.lock.withLock {
-                if self.value == nil {
-                    self.value = create()
+            access.withLock {
+                let drop = state.withLock {
+                    if !active { started = false }
+                    warming = false
+                    defer { deferredEviction = false }
+                    guard deferredEviction, present else { return false }
+                    present = false
+                    return true
+                }
+                if drop {
+                    value = nil
+                    onEvict?()
                 }
             }
-            if enabled() {
-                after?()
-            }
         }
+        #if !os(WASI)
+        let thread = Thread(block: run)
         thread.name = name
         thread.start()
         #else
-        lock.withLock {
-            if value == nil { value = create() }
-        }
-        after?()
+        run()
         #endif
     }
 }
 
-/// On-demand background worker that spawns a thread when jobs arrive and exits once the queue drains
-/// (`worker.rs`, upstream `cdc8a1325`).
+#if !os(WASI) && canImport(CRuneDesktopText) && (os(Windows) || os(Linux) || os(Android) || canImport(Darwin))
+import CRuneDesktopText
+
+private final class FontWorkerStart: Sendable {
+    let entry: @Sendable () -> Void
+    init(_ entry: @escaping @Sendable () -> Void) { self.entry = entry }
+}
+
+private func startFontWorker(_ name: String, _ entry: @escaping @Sendable () -> Void) -> Bool {
+    let box = Unmanaged.passRetained(FontWorkerStart {
+        Thread.current.name = name
+        entry()
+    })
+    let started = rune_font_start_worker({ opaque in
+        guard let opaque else { return }
+        Unmanaged<FontWorkerStart>.fromOpaque(opaque).takeRetainedValue().entry()
+    }, box.toOpaque())
+    if started == 0 { box.release() }
+    return started != 0
+}
+#elseif !os(WASI)
+private func startFontWorker(_ name: String, _ entry: @escaping @Sendable () -> Void) -> Bool {
+    let worker = Thread(block: entry)
+    worker.name = name
+    worker.start()
+    return true
+}
+#endif
+
+/// A serial font lookup worker that exits as soon as its queue drains.
+/// No job is acknowledged until a worker can service it.
 public final class OnDemandFontWorker<Job: Sendable>: @unchecked Sendable {
+    typealias Start = @Sendable (String, @escaping @Sendable () -> Void) -> Bool
+    private struct Work {
+        let job: Job
+        let run: @Sendable (Job) throws -> Void
+        let onAbort: @Sendable (Job) -> Void
+    }
+
     private let name: String
     private let lock = NSLock()
-    private var jobs: [(job: Job, run: @Sendable (Job) -> Void)] = []
+    private var jobs = QueueDeque<Work>()
     private var running = false
-    private var completedCount: Int = 0
+    private var completedCount = 0
+    private let start: Start
 
-    public init(name: String = "rune-font-worker") {
+    public convenience init(name: String = "rune-font-worker") {
+        #if os(WASI)
+        self.init(name: name) { _, _ in false }
+        #else
+        self.init(name: name, start: startFontWorker)
+        #endif
+    }
+
+    /// A successful start must run the entry asynchronously.
+    init(name: String, start: @escaping Start) {
         self.name = name
+        self.start = start
     }
 
-    public var isRunning: Bool {
-        lock.withLock { running }
-    }
+    public var isRunning: Bool { lock.withLock { running } }
+    public var completedJobs: Int { lock.withLock { completedCount } }
 
-    public var completedJobs: Int {
-        lock.withLock { completedCount }
-    }
-
-    /// Enqueues `job` with its own `run` handler and spawns a worker thread if one is not already running.
     @discardableResult
     public func enqueue(_ job: Job, run: @escaping @Sendable (Job) -> Void) -> Bool {
-        let shouldSpawn: Bool = lock.withLock {
-            jobs.append((job, run))
-            if running { return false }
-            running = true
+        enqueue(job, run: run, onAbort: { _ in })
+    }
+
+    @discardableResult
+    func enqueue(_ job: Job, run: @escaping @Sendable (Job) throws -> Void,
+                 onAbort: @escaping @Sendable (Job) -> Void) -> Bool {
+        let work = Work(job: job, run: run, onAbort: onAbort)
+        lock.lock()
+        if running {
+            jobs.pushBack(work)
+            lock.unlock()
             return true
         }
-        guard shouldSpawn else { return true }
         #if !os(WASI)
-        let thread = Thread {
-            while true {
-                let next: (job: Job, run: @Sendable (Job) -> Void)? = self.lock.withLock {
-                    if self.jobs.isEmpty {
-                        self.running = false
-                        return nil
-                    }
-                    return self.jobs.removeFirst()
-                }
-                guard let item = next else { return }
-                item.run(item.job)
-                self.lock.withLock { self.completedCount += 1 }
-            }
+        // Serialize startup with concurrent enqueues so no caller observes
+        // a running worker if native thread creation is rejected.
+        guard start(name, { self.drain() }) else {
+            lock.unlock()
+            return false
         }
-        thread.name = name
-        thread.start()
-        return true
-        #else
-        while true {
-            let next: (job: Job, run: @Sendable (Job) -> Void)? = lock.withLock {
-                if jobs.isEmpty { running = false; return nil }
-                return jobs.removeFirst()
-            }
-            guard let item = next else { break }
-            item.run(item.job)
-            lock.withLock { completedCount += 1 }
-        }
-        return true
         #endif
+        running = true
+        jobs.pushBack(work)
+        lock.unlock()
+        #if os(WASI)
+        drain()
+        #endif
+        return true
+    }
+
+    private func drain() {
+        while let item = lock.withLock({ () -> Work? in
+            if let item = jobs.popFront() { return item }
+            running = false
+            return nil
+        }) {
+            do {
+                try item.run(item.job)
+                lock.withLock { completedCount += 1 }
+            } catch {
+                item.onAbort(item.job)
+                #if !os(WASI)
+                var abandoned = QueueDeque<Work>()
+                lock.withLock {
+                    if !jobs.isEmpty, start(name, { self.drain() }) { return }
+                    running = false
+                    swap(&abandoned, &jobs)
+                }
+                // A failed replacement must notify every waiter. Aborts
+                // are free to enqueue more work, so call them unlocked.
+                while let item = abandoned.popFront() { item.onAbort(item.job) }
+                return
+                #endif
+            }
+        }
     }
 }
 
@@ -871,8 +989,18 @@ public enum SystemFontPrewarm: Sendable {
             create: {
                 _ = InstalledFontsRegistry.installedFamilies()
                 return true
-            }
+            },
+            after: { AsyncSystemFonts.preloadCommonFallbacks() },
+            onEvict: { InstalledFontDirectory.trimIdle() }
         )
+    }
+
+    internal static func trimIdle() {
+        // The published, compact list of names survives rest. The heavier
+        // per-face lookup index is rebuilt only if a new path is requested.
+        if !slot.evict({ InstalledFontDirectory.trimIdle() }) && !slot.isInitialized {
+            InstalledFontDirectory.trimIdle()
+        }
     }
 
     public static var isWarmed: Bool {
@@ -883,16 +1011,15 @@ public enum SystemFontPrewarm: Sendable {
 // MARK: - 5. Platform Fallback Rules & Per-Line Synthetic Bold Cache (`core_text.rs`, `fontconfig.rs`, `synthetic_bold.rs`)
 
 public enum SystemFontFallbackRules: Sendable {
-    /// Linux symbol fallback list matching `fontconfig.rs` (`615c0d553`, `e9439dacb`, `5c74a17bf`):
-    /// includes both `"Noto Sans Symbols 2"` and `"Noto Sans Symbols2"`, and `"Noto Sans"` after `"DejaVu Sans"`.
+    /// Matches `LINUX_SYMBOL_FAMILIES` in rune-text, including both Noto package spellings.
     public static let linuxSymbolFallbacks: [String] = [
+        "DejaVu Sans",
+        "Noto Sans",
         "Noto Sans Symbols 2",
         "Noto Sans Symbols2",
         "Noto Sans Symbols",
-        "DejaVu Sans",
-        "Noto Sans",
-        "FreeSans",
-        "Symbola",
+        "DejaVu Sans Mono",
+        "Noto Color Emoji",
     ]
 
     /// CoreText fallback filter (`core_text.rs`, upstream #1508 / `a033821cb`):

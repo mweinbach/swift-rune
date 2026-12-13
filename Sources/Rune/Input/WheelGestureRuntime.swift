@@ -16,8 +16,8 @@ extension Runtime {
     /// `scroll/x.rs` `wheel_delta_arrived`: a gesture idle too long, or ended and not followed
     /// by its momentum, is over, and this delta starts the next. Without phases, a delta wholly
     /// on the other axis (Shift let go, a tilt, a second wheel) also starts a new gesture.
-    internal func wheelDeltaArrived(dx: Float, dy: Float, now: Double) {
-        if inputMachines.wheelLock.delta(at: now, dx: dx, dy: dy, pending: wheelPending) { trackpadLost() }
+    internal func wheelDeltaArrived(dx: Float, dy: Float, mods: Mods = .none, now: Double) {
+        if inputMachines.wheelLock.delta(at: now, dx: dx, dy: dy, mods: mods, pending: wheelPending) { trackpadLost() }
     }
 
     /// The platform began a trackpad gesture (`GesturePhase.began` on a wheel event): its first
@@ -36,15 +36,38 @@ extension Runtime {
     /// The platform ended a trackpad gesture (`GesturePhase.ended` or `.cancelled`)
     /// (`Runtime::wheel_ended`).
     public func wheelEnded(now: Double) {
-        inputMachines.wheelLock.ended(at: now)
+        finishWheel(at: now, cancelled: false)
+    }
+
+    /// A platform-phased gesture or OS momentum with recent input.
+    internal func wheelGestureActive() -> Bool {
+        inputMachines.wheelLock.activePhased(at: currentTime)
+    }
+
+    public func wheelCancelled(now: Double) {
+        finishWheel(at: now, cancelled: true)
+    }
+
+    internal func finishWheel(at now: Double, cancelled: Bool) {
+        inputMachines.wheelLock.ended(at: now, cancelled: cancelled)
+        updateScrollHoldWake(at: now)
+        if hasActiveRetainedLayers { finishRetainedPoseWheelBurst() }
         // No delta waits for `onWheel` handlers here (`!wheel_queued(None)`, see `wheelPending`).
-        if trackpadMomentum { trackpadEnded(now: now) }
+        finishPhasedWheelSnaps(at: now)
+        if trackpadMomentum {
+            if cancelled { trackpadLost() }
+            else { trackpadEnded(now: now) }
+        }
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here
     /// (`Runtime::wheel_lost`).
     public func wheelLost() {
         inputMachines.wheelLock.lost(pending: wheelPending)
+        scrollHands.removeAll(keepingCapacity: true)
+        updateScrollHoldWake()
+        if hasActiveRetainedLayers { finishRetainedPoseWheelBurst() }
         trackpadLost()
+        finishPhasedWheelSnaps(at: currentTime)
     }
 }

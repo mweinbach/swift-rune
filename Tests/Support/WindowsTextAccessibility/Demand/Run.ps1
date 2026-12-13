@@ -25,6 +25,14 @@ try {
                 (Join-Path $PSScriptRoot 'DemandProvider.cpp') @sources "/Fe$Provider" /link `
                 User32.lib Ole32.lib OleAut32.lib Uuid.lib UIAutomationCore.lib Comctl32.lib
             if ($LASTEXITCODE -ne 0) { throw 'DemandProvider build failed.' }
+            $patterns = Join-Path $scratch 'ProviderPatterns.exe'
+            $textSources = $sources | Where-Object { (Split-Path $_ -Leaf) -ne 'RuneAccessibility.cpp' }
+            & cl.exe /nologo /MT /EHsc /std:c++17 "/I$(Join-Path $native 'include')" `
+                (Join-Path $PSScriptRoot 'ProviderPatterns.cpp') @textSources "/Fe$patterns" /link `
+                User32.lib Ole32.lib OleAut32.lib Uuid.lib UIAutomationCore.lib Comctl32.lib
+            if ($LASTEXITCODE -ne 0) { throw 'ProviderPatterns build failed.' }
+            & $patterns
+            if ($LASTEXITCODE -ne 0) { throw 'Table, notification or host focus check failed.' }
         } finally { Pop-Location }
     }
     & $Provider

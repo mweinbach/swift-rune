@@ -193,7 +193,7 @@ struct CxEnvAndSystemParityTests {
         let ci = ChromeInsets(leading: 10, trailing: 20, top: 32)
         #expect(ci.height == 32)
         #expect(ci.zoomed(2.0) == ChromeInsets(leading: 5, trailing: 10, top: 16))
-        #expect(ci.bits().count == 3)
+        #expect(ci.bits() == [10, 20, 32, 0].map { Float($0).bitPattern })
     }
 
     @Test func scrollBarsOverlayRules() {
@@ -320,7 +320,7 @@ struct CxEnvAndSystemParityTests {
         let rt = Runtime(state: S(), viewport: Vec2(800, 600), pixelScale: 2.0) { s, cx in
             if s.zoomed { cx.zoom(2.0) }
             seenBox.record(chrome: cx.chromeInsets(), titlebar: cx.titlebarInset())
-            return text("\(seenBox.chrome.top),\(seenBox.titlebar)").key("out")
+            return text("\(seenBox.chrome.height),\(seenBox.titlebar)").key("out")
         }
         rt.setTitlebarInset(76.0)
         rt.setBaseTitlebar(Titlebar(height: 38.0))
@@ -329,7 +329,8 @@ struct CxEnvAndSystemParityTests {
         #expect(rt.chromeInsets() == ChromeInsets(leading: 38.0, trailing: 0.0, top: 19.0))
         #expect(rt.element(byKey: "out") != nil)
         #expect(abs(seenBox.chrome.leading - 38.0) < 1e-4)
-        #expect(abs(seenBox.chrome.top - 19.0) < 1e-4)
+        #expect(abs(seenBox.chrome.height - 19.0) < 1e-4)
+        #expect(seenBox.chrome.top == 0)
         #expect(abs(seenBox.titlebar - 38.0) < 1e-4)
 
         // Stopping `cx.zoom` resets zoom factor back to `1.0` cleanly on the next commit
@@ -339,7 +340,8 @@ struct CxEnvAndSystemParityTests {
         #expect(rt.viewport == Vec2(800, 600))
         #expect(rt.pixelScale == 2.0)
         #expect(abs(seenBox.chrome.leading - 76.0) < 1e-4)
-        #expect(abs(seenBox.chrome.top - 38.0) < 1e-4)
+        #expect(abs(seenBox.chrome.height - 38.0) < 1e-4)
+        #expect(seenBox.chrome.top == 0)
         #expect(abs(seenBox.titlebar - 76.0) < 1e-4)
     }
 
@@ -612,7 +614,7 @@ struct CxEnvAndSystemParityTests {
         _ = rt.frame(at: 2.0)
         #expect(!rt.isAnimating)
 
-        // 2. Reduced motion bypasses Tx.launch without animating
+        // 2. Reduced motion bypasses spatial launch. Presence can still fade.
         rt.update(at: 2.05) { state, _ in state.launched = false }
         _ = rt.frame(at: 2.06)
         rt.setSystemReducedMotion(true)
@@ -621,7 +623,9 @@ struct CxEnvAndSystemParityTests {
             tx.launch("src-text", to: "dst-launch")
         }
         _ = rt.frame(at: 2.1)
-        #expect(!rt.isAnimating)
+        #expect(rt.isAnimating)
+        #expect(rt.element(byKey: "dst-launch")?.exiting == false)
+        #expect(rt.element(byKey: "dst-launch").map { $0.opacity < 1 } == true)
         if let rmRect = rt.element(byKey: "dst-launch")?.rect, rmRect.count >= 4 {
             #expect(abs(rmRect[0] - 20.0) < 0.5)
             #expect(abs(rmRect[1] - 40.0) < 0.5)

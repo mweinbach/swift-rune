@@ -1895,7 +1895,7 @@ internal enum LuauUIBridge {
             guard let c = LuauUIValues.cursor(s) else {
                 throw LuauRuntimeError(value: .string("unknown cursor \(s)"))
             }
-            el = el.cursor(c)
+            el = el.standaloneCursor(c)
         case "dragAxis":
             switch readPropValue(v) {
             case .str("x"): el = el.touchDragAxis(true)

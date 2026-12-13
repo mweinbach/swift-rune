@@ -28,6 +28,11 @@ int main(void) {
         {"llvmpipe", "",0x1414,0x8c,RuneGPUCPU,1,1},
     };
     assert(rune_gpu_by_pci(gpu,4,"0000:01:00.0")==2 && rune_gpu_by_pci(gpu,4,"0000:0F:00.0")==0);
+    assert(rune_gpu_by_name(gpu,4,"NVIDIA")==2);
+    assert(rune_gpu_by_power(gpu,4,1)==2 && rune_gpu_by_power(gpu,4,0)==0);
+    gpu[0].usable=gpu[2].usable=0;
+    assert(rune_gpu_by_name(gpu,4,"NVIDIA")==1 && rune_gpu_by_power(gpu,4,1)==1);
+    gpu[0].usable=gpu[2].usable=1;
     assert(rune_gpu_by_pci(gpu,4,"0000:02:00.0")==-1 && rune_gpu_by_pci(gpu,4,"")==-1);
     gpu[1].usable=gpu[2].usable=0;
     assert(rune_gpu_by_pci(gpu,4,"0000:01:00.0")==-1 && rune_gpu_by_name(gpu,4,"nvidia")==-1 && rune_gpu_by_name(gpu,4,"RADEON")==0);

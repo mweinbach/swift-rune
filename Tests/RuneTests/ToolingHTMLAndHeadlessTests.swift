@@ -50,7 +50,7 @@ struct ToolingHTMLAndHeadlessTests {
     @Test("ToolingHTML: template fill, escaping, and multi-width CSS media folding")
     func htmlEscapeFillAndMultiWidthExport() throws {
         let escaped = ToolingHTML.escape("<span>5 & \"six\" 'seven'</span>")
-        #expect(escaped == "&lt;span&gt;5 &amp; &quot;six&quot; 'seven'&lt;/span&gt;")
+        #expect(escaped == "&lt;span&gt;5 &amp; &quot;six&quot; &#39;seven&#39;&lt;/span&gt;")
 
         let spec = AppSpec<Int>(
             title: "HTML Test",
@@ -293,12 +293,12 @@ struct ToolingHTMLAndHeadlessTests {
                 col().size(320, 240).child(text("count=\(s.count)").key("lbl"))
             }
         )
-        let host = try LayerHost(
-            spec: spec,
-            scale: 2.0,
-            dark: true,
-            config: EmbedHostConfig(transparentBackground: true, forwardScrollEvents: false, initialSize: Vec2(200, 120))
-        )
+        let config = EmbedHostConfig(transparentBackground: true, forwardScrollEvents: false, initialSize: Vec2(200, 120))
+        #if canImport(Metal) && canImport(QuartzCore)
+        let host = try LayerHost(spec: spec, scale: 2, dark: true, config: config)
+        #else
+        let host = LayerHost(spec: spec, scale: 2, dark: true, config: config)
+        #endif
         #expect(host.runtime.viewport == Vec2(200, 120))
 
         var compositorCalled = 0

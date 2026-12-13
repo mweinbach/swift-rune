@@ -82,6 +82,13 @@ final class RuneNodes extends AccessibilityNodeProvider {
         if (!nodes.containsKey(a11yFocus)) a11yFocus = 0;
         if (!nodes.containsKey(hover)) hover = 0;
         event(HOST_VIEW_ID, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+        JSONArray panes = packet.optJSONArray("paneEvents");
+        if (Build.VERSION.SDK_INT >= 28 && panes != null) {
+            for (int i = 0; i < panes.length(); i++) {
+                JSONObject pane = panes.optJSONObject(i);
+                if (pane != null) paneEvent(pane);
+            }
+        }
         if (inputFocus != oldFocus && inputFocus != 0) event(inputFocus, AccessibilityEvent.TYPE_VIEW_FOCUSED);
         if (inputFocus == oldFocus && oldEditor != null) editorEvents(oldEditor, nodes.get(inputFocus));
         long count = packet.optLong("announcementCount");
@@ -158,16 +165,14 @@ final class RuneNodes extends AccessibilityNodeProvider {
             if (Build.VERSION.SDK_INT >= 26 && !d.isNull("help")) info.setHintText(d.optString("help"));
         } else if (role.equals("text") || role.equals("label") || role.equals("heading")) info.setText(name);
         else if (!name.isEmpty()) info.setContentDescription(name);
-        if (Build.VERSION.SDK_INT >= 28) {
-            info.setHeading(role.equals("heading"));
-            if (!name.isEmpty() && (role.equals("dialog") || role.equals("alertdialog"))) info.setPaneTitle(name);
-        }
+        applyMetadata(info, n);
         if (!d.isNull("checked")) {
             info.setCheckable(true);
             info.setChecked("true".equals(d.optString("checked")));
             if (Build.VERSION.SDK_INT >= 30 && "mixed".equals(d.optString("checked"))) info.setStateDescription("Mixed");
         }
         if (n.action("press")) { info.setClickable(true); info.addAction(AccessibilityNodeInfo.ACTION_CLICK); }
+        if (n.action("context-menu")) { info.setLongClickable(true); info.addAction(AccessibilityNodeInfo.ACTION_LONG_CLICK); }
         if (n.action("focus")) info.addAction(AccessibilityNodeInfo.ACTION_FOCUS);
         if (n.action("increment")) info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
         if (n.action("decrement")) info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
@@ -191,6 +196,44 @@ final class RuneNodes extends AccessibilityNodeProvider {
         Rect visible = new Rect();
         info.setVisibleToUser(!n.bounds.isEmpty() && view.isShown() && view.getLocalVisibleRect(visible) && Rect.intersects(visible, n.bounds));
         return info;
+    }
+
+    private static boolean customID(int id) {
+        return (id & 0xff000000) == 0x3f000000;
+    }
+
+    private static void applyMetadata(AccessibilityNodeInfo info, Node n) {
+        JSONObject metadata = n.data.optJSONObject("metadata");
+        int flags = metadata == null ? 0 : metadata.optInt("f");
+        if (Build.VERSION.SDK_INT >= 28) {
+            info.setScreenReaderFocusable((flags & 1) != 0);
+            info.setHeading((flags & 2) != 0 || "heading".equals(n.data.optString("role")));
+            String title = metadata == null ? "" : metadata.optString("p");
+            if (!title.isEmpty()) info.setPaneTitle(title);
+        }
+        if (metadata == null) return;
+        JSONArray collection = metadata.optJSONArray("c");
+        if (collection != null && collection.length() == 4) {
+            info.setCollectionInfo(AccessibilityNodeInfo.CollectionInfo.obtain(
+                collection.optInt(0), collection.optInt(1), collection.optBoolean(2), collection.optInt(3)));
+        }
+        JSONArray item = metadata.optJSONArray("i");
+        if (item != null && item.length() == 6) {
+            info.setCollectionItemInfo(AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                item.optInt(0), item.optInt(1), item.optInt(2), item.optInt(3),
+                item.optBoolean(4), item.optBoolean(5)));
+        }
+        JSONArray actions = metadata.optJSONArray("a");
+        if (actions == null || n.data.optBoolean("disabled")) return;
+        for (int i = 0; i < actions.length(); i++) {
+            JSONArray entry = actions.optJSONArray(i);
+            if (entry == null || entry.length() != 2) continue;
+            int id = entry.optInt(0);
+            String label = entry.optString(1);
+            if (customID(id) && !label.trim().isEmpty()) {
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(id, label));
+            }
+        }
     }
 
     @Override public AccessibilityNodeInfo findFocus(int kind) {
@@ -237,6 +280,7 @@ final class RuneNodes extends AccessibilityNodeProvider {
         try {
             switch (action) {
             case AccessibilityNodeInfo.ACTION_CLICK: op = "press"; break;
+            case AccessibilityNodeInfo.ACTION_LONG_CLICK: op = "context-menu"; break;
             case AccessibilityNodeInfo.ACTION_FOCUS: op = "focus"; break;
             case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD: op = "increment"; break;
             case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD: op = "decrement"; break;
@@ -252,11 +296,24 @@ final class RuneNodes extends AccessibilityNodeProvider {
                 payload.put("anchor", args.getInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, -1));
                 payload.put("focus", args.getInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, -1));
                 return host.runeAction("selectText", id, payload);
-            default: return false;
+            default:
+                if (!customID(action)) return false;
+                JSONObject metadata = n.data.optJSONObject("metadata");
+                JSONArray actions = metadata == null ? null : metadata.optJSONArray("a");
+                if (actions == null) return false;
+                for (int i = 0; i < actions.length(); i++) {
+                    JSONArray entry = actions.optJSONArray(i);
+                    if (entry != null && entry.optInt(0) == action) {
+                        payload.put("number", action);
+                        return host.runeAction("customAction", id, payload);
+                    }
+                }
+                return false;
             }
         } catch (JSONException error) { return false; }
         if (!n.action(op) || !host.runeAction(op, id, payload)) return false;
         if (action == AccessibilityNodeInfo.ACTION_CLICK) event(id, AccessibilityEvent.TYPE_VIEW_CLICKED);
+        else if (action == AccessibilityNodeInfo.ACTION_LONG_CLICK) event(id, AccessibilityEvent.TYPE_VIEW_LONG_CLICKED);
         return true;
     }
 
@@ -275,6 +332,16 @@ final class RuneNodes extends AccessibilityNodeProvider {
         return touched != 0;
     }
 
+    private void paneEvent(JSONObject pane) {
+        if (Build.VERSION.SDK_INT < 28 || view.getParent() == null || !host.isRuneReaderActive()) return;
+        AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED);
+        e.setClassName(pane.optString("className", "android.view.View"));
+        e.setContentChangeTypes(pane.optInt("changeType"));
+        String title = pane.optString("title");
+        if (!title.isEmpty()) e.getText().add(title);
+        deliver(pane.optInt("virtualViewID", HOST_VIEW_ID), e);
+    }
+
     private void event(int id, int kind) {
         AccessibilityEvent e = AccessibilityEvent.obtain(kind);
         if (kind == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
@@ -286,7 +353,7 @@ final class RuneNodes extends AccessibilityNodeProvider {
         if (view.getParent() == null || !host.isRuneReaderActive()) return;
         e.setPackageName(view.getContext().getPackageName());
         Node n = nodes.get(id);
-        if (n != null) e.setClassName(className(n.data.optString("role")));
+        if (n != null && e.getClassName() == null) e.setClassName(className(n.data.optString("role")));
         if (id == HOST_VIEW_ID) e.setSource(view); else e.setSource(view, id);
         view.getParent().requestSendAccessibilityEvent(view, e);
     }
@@ -301,12 +368,13 @@ final class RuneNodes extends AccessibilityNodeProvider {
         case "textbox": case "searchbox": case "multiline-text-input": case "password-input": case "terminal": return "android.widget.EditText";
         case "spinbutton": return "android.widget.NumberPicker";
         case "slider": return "android.widget.SeekBar";
-        case "progressbar": return "android.widget.ProgressBar";
-        case "img": case "icon": return "android.widget.ImageView";
+        case "progressbar": case "meter": return "android.widget.ProgressBar";
+        case "img": case "icon": case "canvas": return "android.widget.ImageView";
         case "list": case "listbox": return "android.widget.ListView";
         case "scroll-view": return "android.widget.ScrollView";
         case "dialog": return "android.app.Dialog";
         case "alertdialog": return "android.app.AlertDialog";
+        case "paragraph": case "list-marker": case "timer":
         case "text": case "label": case "heading": case "link": return "android.widget.TextView";
         default: return "android.view.View";
         }

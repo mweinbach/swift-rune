@@ -1,0 +1,177 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune WebGPU surface recovery</title>
+<canvas style="width:240px;height:80px"></canvas>
+<pre id="result">Running…</pre>
+<script type="module">
+import { mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { glyphs, images, scene, width, height } from './atlas-scene.mjs';
+
+const canvas = document.querySelector('canvas'), result = document.querySelector('#result');
+const memory = new WebAssembly.Memory({initial: 1});
+const memoryBytes = new Uint8Array(memory.buffer);
+const context = canvas.getContext('webgpu');
+const success = [], retries = [], failures = [];
+let polls = 0, timerArmed = false, timerFired = false;
+const readback = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently:true});
+let app, disposed = false, color = 0, seq = 0, refuse = false, ready = 0;
+const check = (condition, message) => { if (!condition) throw Error(message); };
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(done) {
+    for (let i = 0; i < 300; i++) {
+        check(!disposed, 'The application closed on a recoverable surface error');
+        if (done()) return;
+        await wait(20);
+    }
+    throw Error('Surface did not settle ' + JSON.stringify({success, retries, failures}));
+}
+// Even when configure succeeds, another invalid texture can follow. The
+// host has to report the failed submission before applying the loss policy.
+async function failedAcquisition(terminal) {
+    const box = document.createElement('section');
+    const target = document.createElement('canvas');
+    target.id = 'unavailable';
+    target.style.cssText = 'width:150px;height:60px';
+    box.append(target);
+    document.body.append(box);
+    const context = target.getContext('webgpu');
+    const memory = new WebAssembly.Memory({initial: 1});
+    const encoder = new TextEncoder(), decoder = new TextDecoder();
+    const bytes = new Uint8Array(memory.buffer);
+    const write = data => { bytes.set(data); return data.length; };
+    const attempts = [], events = [];
+    let mounted, frame = 0, drains = 0, closed = 0, errors = 0;
+    target.addEventListener('runerenderererror', () => ++errors);
+    try {
+        mounted = mountRuneBrowser(target, {exports: {
+            memory, rune_web_enable() {}, __main_void() { return 0; }, rune_web_buffer() { return 0; },
+            rune_web_full_window() { return 0; }, rune_web_field() { return 0; },
+            rune_web_config() {
+                return write(encoder.encode(JSON.stringify({canvasId: target.id, cpuFirst: 'off',
+                    gpuLossPolicy: terminal ? 'terminal' : 'recover'})));
+            },
+            rune_web_event(size) {
+                const event = JSON.parse(decoder.decode(bytes.subarray(0, size)));
+                if (event.kind === 'gpuFallback') events.push(event);
+                return 0;
+            },
+            rune_web_next_wake() { return Infinity; },
+            rune_web_scene() { return write(scene(0, ++frame, {data:glyphs}, {data:images})); },
+            rune_web_scene_result(ok) { attempts.push(ok); return 0; },
+            rune_web_frame() { ++drains; return 0; },
+            rune_web_accessibility() { return 0; },
+            rune_web_dispose() { ++closed; }
+        }}, {backend: 'webgpu', resizeTo: null});
+        await mounted.ready;
+        await until(() => attempts.at(-1) === 1);
+        const configure = context.configure.bind(context);
+        let reads = 0, restores = 0;
+        context.getCurrentTexture = () => {
+            ++reads;
+            throw new DOMException('Surface lost again', 'InvalidStateError');
+        };
+        context.configure = config => { ++restores; configure(config); };
+        mounted.requestRedraw();
+        await until(() => errors > 0);
+        check(reads === 2 && restores === 1 && attempts.at(-1) === 0, 'Expected one retry and a failed submit');
+        check(events.length === 1 && events[0].code === 'device_lost' &&
+            events[0].error === 'WebGPU canvas acquisition failed', 'Missing surface failure reason');
+        const label = box.querySelector('[data-rune-error]');
+        if (terminal) {
+            check(!closed && !label && !mounted.renderer, 'Terminal policy should keep the reactor alive');
+            const before = drains;
+            mounted.requestRedraw();
+            await until(() => drains > before);
+            check(!closed && reads === 2 && errors === 1, 'Terminal page attempted another GPU submission');
+        } else {
+            check(closed === 1 && label?.textContent === events[0].error, 'Missing embedded error or shutdown');
+        }
+    } finally {
+        delete context.configure;
+        delete context.getCurrentTexture;
+        mounted?.dispose();
+        box.remove();
+    }
+}
+try {
+    app = mountRuneBrowser(canvas, {exports: {
+        memory, rune_web_enable() {}, __main_void() { return 0; }, rune_web_buffer() { return 0; },
+        rune_web_full_window() { return 0; }, rune_web_field() { return 0; },
+        rune_web_event(length) {
+            return Number(JSON.parse(new TextDecoder().decode(memoryBytes.subarray(0, length))).kind === 'resize');
+        },
+        rune_web_next_wake() { return Infinity; }, rune_web_gpu_ready() { ++ready; },
+        rune_web_poll_hidden() {
+            ++polls;
+            if (timerArmed) { timerArmed = false; return 0.025; }
+            if (failures.length === 5) timerFired = true;
+            return Infinity;
+        },
+        rune_web_scene(_time, force) {
+            const data = Uint8Array.from(images);
+            data.set([color, 9, 8, 255]);
+            const draw = scene(0, ++seq, {data: glyphs}, {data});
+            memoryBytes.set(draw);
+            return draw.length;
+        },
+        rune_web_scene_result(ok) {
+            if (!ok) failures.push(seq);
+            return 0;
+        },
+        rune_web_accessibility() {
+            readback.drawImage(canvas, width, 0, 1, 1, 0, 0, 1, 1);
+            success.push(readback.getImageData(0, 0, 1, 1).data[0]);
+            return 0;
+        },
+        rune_web_dispose() { disposed = true; },
+    }}, {backend: 'webgpu', resizeTo: canvas});
+    await app.ready;
+    await until(() => success.length > 0);
+    const configure = context.configure.bind(context);
+    const original = context.getConfiguration();
+    context.configure = config => {
+        check(config.device === original.device && config.format === original.format &&
+              config.alphaMode === original.alphaMode && config.usage === original.usage,
+              'Restoring the surface changed the device or canvas format');
+        retries.push(performance.now());
+        if (refuse) throw new DOMException('Test surface is unavailable', 'InvalidStateError');
+        return configure(config);
+    };
+    color = 147;
+    context.unconfigure();
+    app.requestRedraw();
+    await until(() => success.at(-1) === color);
+    check(retries.length === 1 && !failures.length, 'The surface should recover within one draw');
+
+    color = 204;
+    refuse = true;
+    context.unconfigure();
+    app.requestRedraw();
+    await until(() => failures.length >= 5);
+    await until(() => polls >= 5);
+    const initialPolls = polls;
+    timerArmed = true;
+    timerFired = false;
+    app.requestRedraw();
+    await until(() => timerFired);
+    check(polls >= initialPolls + 2, 'A covered app wake did not service its timer');
+    await wait(120);
+    check(failures.length === 5 && retries.length === 6 && success.at(-1) === 147,
+        'The failed surface should wait for a resize after five attempts');
+    for (let i = 2; i < retries.length; ++i) {
+        check(retries[i] - retries[i - 1] >= 50 * 2 ** (i - 2) - 4, 'Missing retry backoff');
+    }
+    refuse = false;
+    canvas.style.width = '320px';
+    await until(() => success.at(-1) === color);
+    check(retries.length === 7 && ready === 1 && canvas.height === height, 'Resize should restore the same device');
+    await failedAcquisition(false);
+    await failedAcquisition(true);
+    result.textContent = 'PASS WebGPU reconfiguration, backoff, failed submits, resize, readback and both fatal surface policies';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.stack;
+} finally {
+    if (context) delete context.configure;
+    app?.dispose();
+}
+</script>

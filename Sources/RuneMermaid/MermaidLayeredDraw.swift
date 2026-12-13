@@ -1,3 +1,4 @@
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 import Foundation
 import Rune
 
@@ -75,9 +76,9 @@ enum DrawNode {
     case start(cluster: Int?)
     case end(cluster: Int?)
     case bar(cluster: Int?)
-    case classBox(stereo: Measured?, name: Measured, fields: [Measured], methods: [Measured], size: Vec2, cluster: Int?, style: NodeStyle)
-    case card(shape: NodeShape, lines: [(Measured, TextStyle)], size: Vec2, cluster: Int?, colors: (Color, Color, Color), person: Bool)
-    case entity(name: Measured, rows: [[Measured]], cols: [Float], size: Vec2, style: NodeStyle)
+    indirect case classBox(stereo: Measured?, name: Measured, fields: [Measured], methods: [Measured], size: Vec2, cluster: Int?, style: NodeStyle)
+    indirect case card(shape: NodeShape, lines: [(Measured, TextStyle)], size: Vec2, cluster: Int?, colors: (Color, Color, Color), person: Bool)
+    indirect case entity(name: Measured, rows: [[Measured]], cols: [Float], size: Vec2, style: NodeStyle)
 
     var size: Vec2 {
         switch self {
@@ -245,7 +246,8 @@ enum LayeredDrawer {
             edges: gEdges,
             nodeCluster: nodes.map(\.cluster),
             clusters: gClusters,
-            ids: ids
+            ids: ids,
+            across: across
         )
         guard let placed = LayeredLayout.layout(graph, spacing: spacing) else { return nil }
         func pt(_ p: Vec2) -> Vec2 { across ? Vec2(p.y, p.x) : p }
@@ -268,7 +270,9 @@ enum LayeredDrawer {
         let clusterBorder = groupBorder(paint)
         let paths: [[Vec2]] = placed.paths.map { $0.map(pt) }
         var titleBoxes: [(Float, Float, Float, Float)] = []
-        let order = (0..<clusters.count).sorted { chainOf($0).count < chainOf($1).count }
+        titleBoxes.reserveCapacity(clusters.count)
+        let allChains = clusters.indices.map { chainOf($0) }
+        let order = clusters.indices.sorted { allChains[$0].count < allChains[$1].count }
         for i in order {
             let b = placed.clusters[i]
             if b == (0, 0, 0, 0) { continue }
@@ -293,16 +297,16 @@ enum LayeredDrawer {
         let ends = edges.map { ($0.from, $0.to) }
         let boxes = labels.map { $0.map { ax(ConnectorRenderer.labelBox($0)) } }
         let onCluster = edges.map(\.onCluster)
-        let allChains = (0..<clusters.count).map { chainOf($0) }
+        let homes = nodes.map { $0.cluster.map { allChains[$0] } ?? [] }
         let ctx = RouteCtx(placed: placed, sizes: sizes, shapes: nodes.map(\.shape), labels: boxes, across: across, ends: ends)
             .withTitles(titleBoxes)
             .withClusterEnds(onCluster)
-            .withHomes(nodes.map { chainOf($0.cluster) }, chains: allChains)
+            .withHomes(homes, chains: allChains)
             .fanned(flip: flip)
 
         let backs: [Color] = edges.map { e in
-            let ca = chainOf(nodes[e.from].cluster)
-            let cb = chainOf(nodes[e.to].cluster)
+            let ca = homes[e.from]
+            let cb = homes[e.to]
             let common = zip(ca, cb).prefix(while: { $0 == $1 }).count
             var bg = paint.surface
             for _ in 0..<common { bg = overColor(paint.clusterFill, bg) }
@@ -381,7 +385,7 @@ enum LayeredDrawer {
             if let w = style.width {
                 for i in start..<c.ops.count {
                     if case let .stroke(pts, closed, width, cap, col) = c.ops[i] {
-                        c.ops[i] = .stroke(points: pts, closed: closed, width: width * w, roundCap: cap, color: col)
+                        c.ops[i] = .stroke(points: pts, closed: closed, width: width * w, cap: cap, color: col)
                     }
                 }
             }
@@ -489,3 +493,4 @@ enum LayeredDrawer {
         (row.map(\.size.y).max() ?? 0.0) + entityPad.y * 2.0
     }
 }
+#endif

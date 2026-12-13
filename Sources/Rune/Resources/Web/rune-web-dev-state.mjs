@@ -4,6 +4,45 @@
 // `location.reload()`) plus a `pagehide` listener so manual reloads also carry state across.
 
 const saveCallbacks = new Set();
+// A page can start several independent app canvases before any of their save
+// hooks mount. The early import identifies a reactor with startup restoration,
+// including all of its scoped island exports sharing this memory.
+const startupReactors = new WeakSet();
+const maxEncodedBytes = 4 * 1024 * 1024;
+
+// Early debug-reactor handshake. Retain only the sized result between calls,
+// since allocating its destination in WASM may grow and replace the buffer.
+export function createRuneDevStateImports(getMemory) {
+    let pending;
+    return {
+        devStateLength(keyPointer, keyLength) {
+            pending = undefined;
+            let value;
+            if (!keyPointer && !keyLength) {
+                value = devStatePathname();
+            } else {
+                const memory = getMemory();
+                const bytes = new Uint8Array(memory.buffer, keyPointer >>> 0, keyLength >>> 0);
+                const key = new TextDecoder().decode(bytes);
+                if (!/^rune\.dev_state\.v1:[0-9a-f]{32}$/.test(key)) return -1;
+                startupReactors.add(memory);
+                value = takeDevState(key);
+            }
+            if (value === undefined || value.length > maxEncodedBytes) return -1;
+            const bytes = new TextEncoder().encode(value);
+            if (bytes.length > maxEncodedBytes) return -1;
+            pending = bytes;
+            return bytes.length;
+        },
+        devStateRead(output, length) {
+            const bytes = pending;
+            pending = undefined;
+            if (bytes === undefined || bytes.length !== length) return 0;
+            if (length) new Uint8Array(getMemory().buffer, output >>> 0, length).set(bytes);
+            return 1;
+        },
+    };
+}
 let activeHook = null;
 let pageHideListener = null;
 
@@ -121,8 +160,10 @@ export function mountRuneDevState(wasm, { pathname = devStatePathname(), encoder
     const keyLength = wasm.rune_web_dev_state_key(write(pathname));
     if (!(keyLength > 0)) return null;
     const key = read(keyLength);
-    const stored = takeDevState(key);
-    if (stored !== undefined) wasm.rune_web_dev_state_restore?.(write(stored));
+    if (!startupReactors.has(wasm.memory)) {
+        const stored = takeDevState(key);
+        if (stored !== undefined && stored.length <= maxEncodedBytes) wasm.rune_web_dev_state_restore?.(write(stored));
+    }
     return installDevStateSave(() => {
         const length = wasm.rune_web_dev_state_save?.() ?? -1;
         if (length < 0) clearDevState(key);

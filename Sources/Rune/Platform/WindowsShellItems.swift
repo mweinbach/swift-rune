@@ -42,42 +42,59 @@ final class WindowsSystemTray {
         icon = spec.icon
     }
 
+    var hostShown: Bool { rune_win_tray_host_shown(handle) != 0 }
+
+    func rect() -> [Int32]? {
+        var xywh = [Int32](repeating: 0, count: 4)
+        return rune_win_tray_rect(handle, &xywh) != 0 ? xywh : nil
+    }
+
     static func removeAll() { rune_win_trays_remove_all() }
 
     private static func nativeModel(_ spec: TraySpec, keepIcon: Bool = false) throws -> OpaquePointer {
         let icon = try spec.icon?.validated()
-        var tooltipUnits = TrayLabelFormatting.truncateUTF16(spec.tooltip, maxUnits: 127)
+        var tooltipUnits = TrayLabelFormatting.truncateUTF16(spec.resolvedTip, maxUnits: 127)
         tooltipUnits.append(0)
         let model = tooltipUnits.withUnsafeBufferPointer { buf -> OpaquePointer? in
             let tooltip = buf.baseAddress!
             if keepIcon { return rune_win_tray_spec_keeping_icon(tooltip) }
             guard let icon else { return rune_win_tray_spec(tooltip, nil, 0, 0) }
-            return icon.rgba.withUnsafeBytes { bytes in
-                rune_win_tray_spec(tooltip, bytes.bindMemory(to: UInt8.self).baseAddress, icon.width, icon.height)
+            var width: UInt32 = 0, height: UInt32 = 0
+            rune_win_tray_target_size(&width, &height)
+            let strike = icon.bitmap(width: width, height: height)
+            return strike.rgba.withUnsafeBytes { bytes in
+                rune_win_tray_spec(tooltip, bytes.bindMemory(to: UInt8.self).baseAddress, strike.width, strike.height)
             }
         }
         guard let model else { throw TrayError.backend("Could not create the Windows tray icon") }
-        for item in spec.menu {
-            switch item {
-            case .separator:
-                rune_win_tray_item(model, nil, nil, 0)
-            case let .action(id, label, enabled):
-                let escaped = TrayLabelFormatting.win32MenuLabel(label)
-                id.withCString(encodedAs: UTF16.self) { id in
-                    escaped.withCString(encodedAs: UTF16.self) { label in
-                        rune_win_tray_item(model, id, label, enabled ? 1 : 0)
+        rune_win_tray_options(model, spec.menuOnPrimaryClick ? 1 : 0) { raw, status in
+            guard let raw else { return }
+            let events = Unmanaged<WindowsTrayEvents>.fromOpaque(raw).takeUnretainedValue()
+            events.send(status == 2 ? .menuOpened : .hostChanged(status == 1))
+        }
+        let tree = DbusMenuModel(items: spec.menu)
+        func appendChildren(_ parent: Int32, depth: UInt32) {
+            for serial in tree.children(of: parent) {
+                guard let node = tree.node(serial) else { continue }
+                let flags = Win32TrayHelpers.menuItemFlags(enabled: node.enabled, checked: node.checked)
+                if let label = node.label {
+                    let escaped = TrayLabelFormatting.win32MenuLabel(label, shortcut: node.shortcut)
+                    escaped.withCString(encodedAs: UTF16.self) { caption in
+                        if let action = node.action {
+                            action.withCString(encodedAs: UTF16.self) { id in
+                                rune_win_tray_node(model, depth, id, caption, node.enabled ? 1 : 0, flags)
+                            }
+                        } else {
+                            rune_win_tray_node(model, depth, nil, caption, node.enabled ? 1 : 0, flags)
+                        }
                     }
+                } else {
+                    rune_win_tray_node(model, depth, nil, nil, 0, 0)
                 }
-            case let .check(id, label, checked, enabled):
-                let escaped = TrayLabelFormatting.win32MenuLabel(label)
-                let flags = Win32TrayHelpers.menuItemFlags(enabled: enabled, checked: checked)
-                id.withCString(encodedAs: UTF16.self) { id in
-                    escaped.withCString(encodedAs: UTF16.self) { label in
-                        rune_win_tray_item_with_flags(model, id, label, enabled ? 1 : 0, flags)
-                    }
-                }
+                if node.submenu { appendChildren(serial, depth: depth + 1) }
             }
         }
+        appendChildren(0, depth: 0)
         return model
     }
 }
@@ -117,6 +134,7 @@ final class WindowsJumpListWorker: @unchecked Sendable {
     }
 
     private func commit(_ list: JumpList) -> Int32 {
+        let started = ProcessInfo.processInfo.systemUptime
         var draft: OpaquePointer?
         let status = list.lead.map { lead in
             lead.withCString(encodedAs: UTF16.self) { rune_win_jump_begin(&draft, $0) }
@@ -146,7 +164,13 @@ final class WindowsJumpListWorker: @unchecked Sendable {
             let items = append(category.items)
             if items < 0 { return items }
         }
-        return rune_win_jump_commit(draft)
+        let result = rune_win_jump_commit(draft)
+        if result >= 0 {
+            let micros = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000_000)
+            let entries = rune_win_jump_count(draft)
+            FileHandle.standardError.write(Data("rune: jump list: \(entries) entries committed in \(micros) µs off the UI thread\n".utf8))
+        }
+        return result
     }
 }
 #endif

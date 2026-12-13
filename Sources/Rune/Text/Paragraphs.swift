@@ -28,6 +28,10 @@ internal struct ParagraphRequest: Sendable, Hashable {
     var highlights: [TextHighlight] = []
     /// Static multiline text laid out one `TextLayout` per `\n`-delimited line (`El::by_line`, `#1133`).
     var byLine: Bool = false
+    /// Nil preserves the original plain-only layoutInput contract. A rich
+    /// request carries a proof bound to its exact display slice, or an
+    /// explicit uncertified value when the attributes must be inspected.
+    var spanProof: SpanProof? = nil
 
     static func supports(_ spans: [TextSpan]?) -> Bool {
         spans?.contains(where: \.affectsLayout) != true
@@ -61,18 +65,39 @@ internal struct Paragraph {
     /// Its layout's width and full width (device px), so a later edit that keeps it reads
     /// neither from it.
     var widths: SIMD2<Float>
-    var flow: TextFlow
-    /// What its layout depends on but the width: its words and direction, in the field's style.
+    /// Content, direction and style key, independent of the line break width.
     var key: UInt64
     var layout: TextLayoutBox
     /// The text system's raster revision when this paragraph acquired its placed glyphs.
     var glyphRevision: UInt64 = 0
-    /// False while it waits for a fill: `layout` is an empty stand-in, its height exact.
-    var shaped: Bool
-    /// How many lines of the text it holds: more than one for a run of waiting lines.
-    var lines: UInt32
-    /// A run as keying found it, keyed by its bytes: a fill takes it apart into its lines first.
-    var run: Bool
+    /// First visual line, including unshaped lines waiting in preceding runs.
+    var lineOffset: UInt32 = 0
+    private var runLines: UInt16
+    private var flags: UInt8
+
+    init(start: Int, end: Int, y: Float, height: Float, widths: SIMD2<Float>, flow: TextFlow,
+         key: UInt64, layout: TextLayoutBox, shaped: Bool, lines: UInt32, run: Bool) {
+        self.start = start
+        self.end = end
+        self.y = y
+        self.height = height
+        self.widths = widths
+        self.key = key
+        self.layout = layout
+        // Each unshaped run holds at most ParagraphConstants.runLines (512).
+        self.runLines = UInt16(lines)
+        self.flags = (flow == .rtl ? 1 : 0) | (shaped ? 2 : 0) | (run ? 4 : 0)
+    }
+
+    var flow: TextFlow { flags & 1 != 0 ? .rtl : .ltr }
+    /// While waiting for a fill, layout holds an empty stand-in and height is exact.
+    var shaped: Bool {
+        get { flags & 2 != 0 }
+        set { flags = newValue ? flags | 2 : flags & ~2 }
+    }
+    var run: Bool { flags & 4 != 0 }
+    var lines: UInt32 { UInt32(runLines) }
+    var visualLineCount: Int { shaped ? max(1, layout.shaped.lineCount) : max(1, Int(runLines)) }
 }
 
 /// One paragraph of a by-paragraph field over its stacked lines (`ShapedText.paragraphSpans`):
@@ -188,17 +213,25 @@ internal struct ParagraphPiece {
     var layout: TextLayoutBox
     var start: Int
     var end: Int
+    /// Distance from the flow origin in device pixels.
+    var x: Float = 0
     var y: Float
     var height: Float
     var flow: TextFlow
     var index: Int
 
-    var isBlank: Bool { start == end }
+    var isWhole: Bool { index < 0 }
+    var isBlank: Bool { !isWhole && start == end }
 }
 
 /// A by-paragraph field's paragraphs, top to bottom, in device px (`ParagraphLayout`).
 internal final class ParagraphLayout: @unchecked Sendable {
     private var records: [Paragraph]
+    /// A fresh identity even when a fill changes only a previously waiting run.
+    private static let idLock = NSLock()
+    nonisolated(unsafe) private static var nextID: UInt64 = 1
+    let id: UInt64
+    let totalVisualLines: Int
     /// Painting replaces a record's measured layout with its glyph-bearing layout.
     /// Give readers a consistent snapshot while paint or the next layout pass is running.
     var paragraphs: [Paragraph] { lock.withLock { records } }
@@ -214,10 +247,10 @@ internal final class ParagraphLayout: @unchecked Sendable {
     let shapedEpoch: UInt64
     /// Its text's shape key, which its layouts at other widths are cached under.
     let whole: UInt64
-    let keyed: ParagraphKeyed?
+    private(set) var keyed: ParagraphKeyed?
     /// While some of its paragraphs wait to be shaped: what shapes them.
-    let lazy: LazyFill?
-    let content: [UInt8]
+    private(set) var lazy: LazyFill?
+    private(set) var content: [UInt8]
     let style: TextStyle
     let scale: Float
     let forced: TextFlow?
@@ -226,8 +259,36 @@ internal final class ParagraphLayout: @unchecked Sendable {
     private let lock = NSLock()
     private var composedCache: ShapedText? = nil
 
-    init(paragraphs: [Paragraph], width: Float, fullWidth: Float, height: Float, maxWidth: Float?, align: TextAlign, textIndent: Float = 0, shapedEpoch: UInt64 = 0, whole: UInt64, keyed: ParagraphKeyed?, lazy: LazyFill?, content: [UInt8], style: TextStyle, scale: Float, forced: TextFlow?, baseFont: AnyObject?) {
-        self.records = paragraphs
+    // A plain field can become secure while a previous frame still reads its
+    // borrowed paragraph layout. Keep that geometry valid until its last owner
+    // releases it, then clear the byte storage owned by this layout.
+    private var wipeOnRelease = false
+    fileprivate func markRedacted() {
+        lock.withLock { wipeOnRelease = true }
+    }
+
+    deinit {
+        guard wipeOnRelease else { return }
+        // Drop the layout's other COW references before clearing its UTF-8.
+        keyed = nil
+        lazy = nil
+        LinuxSecretService.zeroize(&content)
+    }
+
+    init(paragraphs: consuming [Paragraph], width: Float, fullWidth: Float, height: Float, maxWidth: Float?, align: TextAlign, textIndent: Float = 0, shapedEpoch: UInt64 = 0, whole: UInt64, keyed: ParagraphKeyed?, lazy: LazyFill?, content: [UInt8], style: TextStyle, scale: Float, forced: TextFlow?, baseFont: AnyObject?) {
+        id = Self.idLock.withLock {
+            let id = Self.nextID
+            Self.nextID &+= 1
+            if Self.nextID == 0 { Self.nextID = 1 }
+            return id
+        }
+        var lines = 0
+        for index in paragraphs.indices {
+            paragraphs[index].lineOffset = UInt32(clamping: lines)
+            lines += paragraphs[index].visualLineCount
+        }
+        totalVisualLines = lines
+        self.records = consume paragraphs
         self.baseFont = baseFont
         self.width = width
         self.fullWidth = fullWidth
@@ -248,6 +309,17 @@ internal final class ParagraphLayout: @unchecked Sendable {
     /// Whether some of its paragraphs wait to be shaped.
     var waiting: Bool { lazy != nil }
 
+    /// Width of a highlighted hard line break, in points.
+    var newlineWidthPt: Float {
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        guard let baseFont else { return 0.25 * style.size }
+        let font = baseFont as! CTFont
+        return 0.25 * Float(CTFontGetAscent(font) + abs(CTFontGetDescent(font))) / scale
+        #else
+        return paragraphs.lazy.map { $0.layout.shaped.paragraphNewlinePt }.first { $0 > 0 } ?? 0.25 * style.size
+        #endif
+    }
+
     /// How many of its records wait (a run counts once).
     var waitingCount: Int { paragraphs.reduce(0) { $0 + ($1.shaped ? 0 : 1) } }
 
@@ -260,8 +332,37 @@ internal final class ParagraphLayout: @unchecked Sendable {
         return paragraphs.indices.filter { paragraphs[$0].shaped }
     }
 
+    func paragraphLineOffset(_ index: Int) -> Int {
+        lock.withLock {
+            guard index >= 0 else { return 0 }
+            return index < records.count ? Int(records[index].lineOffset) : totalVisualLines
+        }
+    }
+
+    /// Resolve the visual line at a document byte without composing or shaping skipped text.
+    func visualLine(at byte: Int, side: TextAffinity = .downstream) -> (index: Int, count: Int) {
+        let all = paragraphs
+        guard !all.isEmpty else { return (0, 1) }
+        let p = all[min(partitionPoint(all) { $0.end < byte }, all.count - 1)]
+        let end = min(max(p.start, byte), p.end)
+        let local: Int
+        if p.start == p.end {
+            local = 0
+        } else if !p.shaped {
+            local = p.lines > 1 ? min(Int(p.lines) - 1, countNewlines(content, p.start, end)) : 0
+        } else {
+            local = p.layout.shaped.lineIndex(forUTF8Offset: end - p.start, affinity: side)
+        }
+        return (min(totalVisualLines - 1, Int(p.lineOffset) + local), totalVisualLines)
+    }
+
+    /// No-wrap lines share one right edge. Empty RTL lines use the whole field's edge.
+    private func horizontalOffset(_ p: Paragraph) -> Float {
+        maxWidth == nil && p.flow == .rtl && p.start < p.end ? max(0, width - p.widths.x) : 0
+    }
+
     fileprivate func piece(_ k: Int, _ p: Paragraph) -> ParagraphPiece {
-        ParagraphPiece(layout: p.layout, start: p.start, end: paragraphTextEnd(content, p.start, p.end), y: p.y, height: p.height, flow: p.flow, index: k)
+        ParagraphPiece(layout: p.layout, start: p.start, end: paragraphTextEnd(content, p.start, p.end), x: horizontalOffset(p), y: p.y, height: p.height, flow: p.flow, index: k)
     }
 
     /// Its pieces that meet device rows `top...bottom`, top to bottom (`TextFlow::pieces_in`).
@@ -278,31 +379,59 @@ internal final class ParagraphLayout: @unchecked Sendable {
         return out
     }
 
-    /// Glyphs in the field's coordinate and byte space, limited to the visible device rows.
+    /// Only the painted layout owns the masks that a stored paragraph run refers to.
+    func paintedPieces(top: Float, bottom: Float, using system: TextSystem) -> [ParagraphPiece] {
+        let revision = system.rasterRevision
+        var rows = pieces(top: top, bottom: bottom)
+        var count = 0
+        for index in rows.indices {
+            var piece = rows[index]
+            guard let painted = paintedParagraph(at: piece.index, using: system, revision: revision) else { continue }
+            piece.layout = painted
+            rows[count] = piece
+            count += 1
+        }
+        rows.removeLast(rows.count - count)
+        return rows
+    }
+
+    /// Paint every visible row before resolving per-span masks. This preserves
+    /// the same atlas insertion order as the paragraph-quad replay path even
+    /// when owned foreground masks need a second rasterization.
     func glyphs(top: Float, bottom: Float, using system: TextSystem, inks: TextSpanInkMap = TextSpanInkMap(nil)) -> [PositionedGlyph] {
         var result: [PositionedGlyph] = []
-        let revision = system.rasterRevision
-        let hasInk = !inks.isEmpty
-        #if !os(Linux)
         var cursor = 0
-        #endif
-        for piece in pieces(top: top, bottom: bottom) {
-            guard let box = paintedParagraph(at: piece.index, using: system, revision: revision) else { continue }
-            #if os(Linux)
-            let glyphs = hasInk ? box.shaped.applyingOwnedForeground(inks, byteOffset: piece.start).glyphs : box.shaped.glyphs
-            #else
-            let glyphs = box.shaped.glyphs
-            #endif
-            for var glyph in glyphs {
-                glyph.rect.y += piece.y / scale
-                glyph.utf8Offset += piece.start
-                #if !os(Linux)
-                if hasInk { glyph.color = inks.color(at: glyph.utf8Offset, cursor: &cursor) }
-                #endif
-                result.append(glyph)
-            }
+        for piece in paintedPieces(top: top, bottom: bottom, using: system) {
+            appendGlyphs(piece: piece, box: piece.layout, inks: inks, cursor: &cursor, to: &result)
         }
         return result
+    }
+
+    func glyphs(of painted: ParagraphPiece, inks: TextSpanInkMap) -> [PositionedGlyph] {
+        var result: [PositionedGlyph] = []
+        var cursor = 0
+        result.reserveCapacity(painted.layout.shaped.glyphs.count)
+        appendGlyphs(piece: painted, box: painted.layout, inks: inks, cursor: &cursor, to: &result)
+        return result
+    }
+
+    private func appendGlyphs(piece: ParagraphPiece, box: TextLayoutBox, inks: TextSpanInkMap,
+                              cursor: inout Int, to result: inout [PositionedGlyph]) {
+        let hasInk = !inks.isEmpty
+        #if os(Linux)
+        let glyphs = hasInk ? box.shaped.applyingOwnedForeground(inks, byteOffset: piece.start).glyphs : box.shaped.glyphs
+        #else
+        let glyphs = box.shaped.glyphs
+        #endif
+        for var glyph in glyphs {
+            glyph.rect.x += piece.x / scale
+            glyph.rect.y += piece.y / scale
+            glyph.utf8Offset += piece.start
+            #if !os(Linux)
+            if hasInk { glyph.color = inks.color(at: glyph.utf8Offset, cursor: &cursor) }
+            #endif
+            result.append(glyph)
+        }
     }
 
     /// The piece holding content byte `at`: a paragraph owns the bytes from its start to its end,
@@ -333,12 +462,13 @@ internal final class ParagraphLayout: @unchecked Sendable {
             #if canImport(CoreText) && canImport(CoreGraphics)
             return p.layout
             #else
-            if textSystem.glyphAtlas.retainPages(p.layout.desktopPages, since: p.layout.desktopAtlasResets) {
+            if textSystem.glyphAtlas.retainPages(p.layout.desktopPages, since: p.layout.desktopAtlasResets, glyphs: p.layout.shaped.glyphs) {
                 return p.layout
             }
             #endif
         }
         let filled = textSystem.breakParagraph(p.layout, maxWidth: p.layout.maxWidth, emitGlyphs: true)
+        guard !textSystem.glyphAtlas.missedThisFrame else { return filled }
         lock.withLock {
             records[k].layout = filled
             records[k].glyphRevision = revision
@@ -365,18 +495,25 @@ internal final class ParagraphLayout: @unchecked Sendable {
     private func compose() -> ShapedText {
         let paragraphs = self.paragraphs
         var out = paragraphs.first?.layout.shaped ?? lazy?.ascii.empty.shaped ?? ShapedText(size: .zero, lineCount: 1, lineHeight: style.resolvedLineHeight, glyphs: [], underlines: [], backgrounds: [])
+        // Composition installs document-relative line tables below.
+        out.custom = nil
         let invS = 1.0 / max(scale, 1e-4)
         let lhPt = style.resolvedLineHeight
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         out.desktopParagraph = nil
         out.desktopRestingText = nil
+        out.highlightFaces = []
         #endif
         out.glyphs = []
+        out.runBaselines = []
         out.underlines = []
+        out.underlineColors = []
+        out.underlineLineEndsPt = []
         out.strikethroughs = []
         out.backgrounds = []
         out.pillChips = []
         out.inlineIcons = []
+        out.spanBoxPaddingWidthPx = 0
         out.lineHeight = lhPt
         out.wasTruncated = false
         out.elided = nil
@@ -402,6 +539,8 @@ internal final class ParagraphLayout: @unchecked Sendable {
         out.portableBidiCells.removeAll()
         #endif
         var markerLines: [ShapedText.MarkerMap.LineRange] = []
+        var markers: [ShapedText.MarkerMap.Entry] = []
+        var firstPill = 0
         lines.reserveCapacity(paragraphs.count)
         // Each paragraph's UTF-16 start in the whole text, for the motion code's run indices.
         var u16 = 0
@@ -425,8 +564,12 @@ internal final class ParagraphLayout: @unchecked Sendable {
         for p in paragraphs {
             advanceU16(to: p.start)
             let firstLine = lines.count
+            let xPt = horizontalOffset(p) * invS
             let yPt = p.y * invS
             let s = p.layout.shaped
+            let shapedBase = u16 + markers.count
+            let pillBase = firstPill
+            firstPill += p.layout.pills.count
             #if canImport(CoreText) && canImport(CoreGraphics)
             let records = s.lineStrings
             #else
@@ -438,7 +581,9 @@ internal final class ParagraphLayout: @unchecked Sendable {
             if !hasText {
                 let text = p.start == end ? "" : String(decoding: content[p.start..<end], as: UTF8.self)
                 // An empty line's caret stands at its start: the right edge of a right-to-left one.
-                let x: Float = (p.start == end && p.flow == .rtl) ? max(0, (maxWidth.map { $0 * scale } ?? width)) * invS : 0
+                let indent = p.layout.style.lineIndentPx(0, continuation: false, scale: scale)
+                let edge = p.flow == .rtl ? (maxWidth.map { $0 * scale } ?? width) - indent : indent
+                let x = p.start == end ? edge * invS : 0
                 #if canImport(CoreText) && canImport(CoreGraphics)
                 lines.append((p.start, text, yPt, x, (p.shaped || p.start == end) ? emptyLine : nil))
                 #else
@@ -446,7 +591,7 @@ internal final class ParagraphLayout: @unchecked Sendable {
                 lines.append((p.start, text, yPt, x, [0]))
                 #endif
                 let u16Len = text.utf16.count
-                markerLines.append(.init(shapedU16Start: 0, shapedU16End: u16Len, authU16Start: u16, authU16End: u16 + u16Len, authUTF8Start: p.start))
+                markerLines.append(.init(shapedU16Start: shapedBase, shapedU16End: shapedBase + u16Len, authU16Start: u16, authU16End: u16 + u16Len, authUTF8Start: p.start))
                 tops.append(yPt)
                 boxHeights.append(p.height * invS)
                 metricHeights.append(p.height * invS)
@@ -455,12 +600,56 @@ internal final class ParagraphLayout: @unchecked Sendable {
                 baseline(p.shaped ? p.layout.shaped : (lazy?.ascii.empty.shaped ?? p.layout.shaped), 0, p.y)
                 continue
             }
+            // Glyphs materialize lazily. Their backgrounds, ink rules, inline
+            // attachments and UTF-16 insertion maps are part of the geometry.
+            let shift = SIMD4<Float>(xPt, yPt, 0, 0)
+            for (i, rect) in s.underlines.enumerated() {
+                out.underlines.append(rect + shift)
+                out.underlineColors.append(i < s.underlineColors.count ? s.underlineColors[i] : nil)
+            }
+            out.underlineLineEndsPt.append(contentsOf: s.underlineLineEndsPt.lazy.map { $0 + xPt })
+            for rect in s.strikethroughs { out.strikethroughs.append(rect + shift) }
+            for (rect, color) in s.backgrounds { out.backgrounds.append((rect + shift, color)) }
+            out.spanBoxPaddingWidthPx += s.spanBoxPaddingWidthPx
+            for var chip in s.pillChips {
+                chip.pillIndex += pillBase
+                chip.playback?.start += p.start
+                chip.rect += shift
+                chip.iconRect = chip.iconRect.map { $0 + shift }
+                out.pillChips.append(chip)
+            }
+            for var icon in s.inlineIcons {
+                icon.pillIndex += pillBase
+                icon.rect += shift
+                let range = icon.pill.range
+                icon.pill.range = (p.start + range.lowerBound)..<(p.start + range.upperBound)
+                out.inlineIcons.append(icon)
+            }
+            #if canImport(CoreText) && canImport(CoreGraphics)
+            for var entry in s.markerMap.entries {
+                entry.authU16 += u16
+                entry.shapedU16 += shapedBase
+                markers.append(entry)
+            }
+            #endif
+            #if canImport(CRuneDesktopText) && !canImport(CoreText)
+            for face in s.highlightFaces {
+                let range = (p.start + face.range.lowerBound)..<(p.start + face.range.upperBound)
+                HighlightFaceRange.append(range, ascent: face.ascent, descent: face.descent, to: &out.highlightFaces)
+            }
+            #endif
+            for run in s.runBaselines {
+                let bytes = (p.start + run.range.lowerBound)..<(p.start + run.range.upperBound)
+                out.runBaselines.append(RunBaseline(range: bytes, deltaPx: run.deltaPx))
+            }
             for (i, rec) in records.enumerated() {
                 let byte = p.start + rec.utf8Start
                 #if canImport(CoreText) && canImport(CoreGraphics)
-                lines.append((byte, rec.text, rec.originY + yPt, rec.originX, rec.ctLine))
+                lines.append((byte, rec.text, rec.originY + yPt, rec.originX + xPt, rec.ctLine))
                 if i < s.markerMap.lines.count {
                     var lr = s.markerMap.lines[i]
+                    lr.shapedU16Start += shapedBase
+                    lr.shapedU16End += shapedBase
                     lr.authU16Start += u16
                     lr.authU16End += u16
                     lr.authUTF8Start += p.start
@@ -474,7 +663,7 @@ internal final class ParagraphLayout: @unchecked Sendable {
                                           pillEdge: cell.pillEdge)
                     }
                 }
-                lines.append((byte, rec.text, rec.originY + yPt, rec.originX, rec.charOffsets))
+                lines.append((byte, rec.text, rec.originY + yPt, rec.originX + xPt, rec.charOffsets))
                 advanceU16(to: byte)
                 let length = rec.text.utf16.count
                 markerLines.append(.init(shapedU16Start: 0, shapedU16End: length, authU16Start: u16,
@@ -489,22 +678,16 @@ internal final class ParagraphLayout: @unchecked Sendable {
         }
         #if canImport(CoreText) && canImport(CoreGraphics)
         out.lineStrings = lines
-        // `newline`: a quarter of the primary font's ascent and descent, at the field's size.
-        if let font = baseFont {
-            let f = font as! CTFont
-            out.paragraphNewlinePt = 0.25 * Float(CTFontGetAscent(f) + abs(CTFontGetDescent(f))) * invS
-        } else {
-            out.paragraphNewlinePt = 0.25 * style.size
-        }
         #else
         out.portableLines = lines
-        out.paragraphNewlinePt = paragraphs.lazy.map { $0.layout.shaped.paragraphNewlinePt }.first { $0 > 0 } ?? 0.25 * style.size
         #endif
+        out.paragraphNewlinePt = newlineWidthPt
         out.paragraphSpans = spans
         out.lineIsRTL = spans.flatMap { Array(repeating: $0.rtl, count: $0.lineCount) }
         var mm = ShapedText.MarkerMap()
         mm.authText = out.drawnText
         mm.lines = markerLines
+        mm.entries = markers
         out.markerMap = mm
         out.lineCount = max(1, lines.count)
         out.lineAdvancesPx = advances
@@ -513,7 +696,8 @@ internal final class ParagraphLayout: @unchecked Sendable {
         out.grownLineHeightsPt = boxHeights
         out.grownLineMetricHeightsPt = metricHeights
         out.lineBaselinesPx = baselinesKnown ? baselines : []
-        out.underlineLineEndsPt = []
+        if out.underlineLineEndsPt.count != out.underlines.count { out.underlineLineEndsPt = [] }
+        if !out.underlineColors.contains(where: { $0 != nil }) { out.underlineColors = [] }
         #if canImport(CoreText) && canImport(CoreGraphics)
         out.glyphPens = []
         #endif
@@ -524,9 +708,14 @@ internal final class ParagraphLayout: @unchecked Sendable {
             out.lastLineWidthPx = last.shaped ? s.lastLineWidthPx : last.widths.y
             out.lastLineTrailingWsPx = last.shaped ? s.lastLineTrailingWsPx : 0
         }
-        // `TextFlow::spec_height`: its paragraphs' height, at least a line, snapped as one layout's.
-        let hPx = max(height, lhPt * scale)
-        let snapped = style.exactLines ? (hPx * 64).rounded() / 64 : ceilf(hPx)
+        // Font-metric lines with content can be shorter than the authored
+        // strut. Preserve one full line for an empty editor.
+        let hasContent = paragraphs.count > 1 ||
+            paragraphs.first.map { $0.end > $0.start || !$0.layout.shaped.pillChips.isEmpty } == true
+        let snapped = TextLineMetrics.specHeight(
+            layoutHeightPx: height, style: style, scale: scale, exact: style.exactLines,
+            mode: style.lineHeightMode, hasContent: hasContent
+        )
         // As wide as its widest line to a 64th of a device pixel, as one layout is (`text_width`, #934).
         out.size = Vec2(TextBoxGeometry.textWidth(fullWidth) * invS, snapped * invS)
         return out
@@ -574,21 +763,129 @@ internal struct ParagraphCacheEntry {
 /// measures per style, and one layout pass's scratch (`TextSystem` fields in `text.rs`).
 internal final class ParagraphState: @unchecked Sendable {
     /// Heap bytes a layout holds per byte of its text, and on top of that (`layout_cache.rs`).
-    static let layoutPerByte = 64
-    static let layoutBase = 2048
+    static let layoutPerByte = 40
+    static let layoutBase = 1_280
     static func layoutCost(textBytes: Int) -> Int {
         let maxCost = Int(clamping: UInt32.max)
         let maxTextLen = (maxCost - layoutBase) / layoutPerByte
         return textBytes > maxTextLen ? maxCost : textBytes * layoutPerByte + layoutBase
     }
     /// Heap bytes of layouts kept after the commits that used them (`STALE_BYTES`).
-    static let staleBytes = 3 << 20
+    // crates/rune-text/src/layout/cache_evict.rs
+    static let trimMaxAgeCommits: UInt64 = 128
+
+    // Desktop view closes keep only a small recent working set. The
+    // mobile and web sweeps below evict all unheld stale entries.
+    static let coldTrimStaleBytes = 512 << 10
+    static let coldTrimParagraphBytes = 128 << 10
+    static let coldTrimElisionBytes = 64 << 10
+    static let coldTrimRunBytes = 64 << 10
+    #if os(iOS) || os(Android) || os(WASI) || arch(wasm32)
+    static let keepsWarmLayouts = false
+    #else
+    static let keepsWarmLayouts = true
+    #endif
+
+    /// During an active desktop trim, externally held entries and those used
+    /// by the latest commit never spend the inactive-tab byte allowance.
+    /// Use dictionary indices so checking a box's uniqueness does not itself
+    /// create another reference. A healthy cache needs no scratch allocation.
+    static func activeTrimKeys<Key, Entry>(
+        in cache: inout [Key: Entry], at generation: UInt64, budget: Int,
+        used: (Entry) -> UInt64, cost: (Entry) -> Int,
+        held: (inout Entry) -> Bool
+    ) -> [Key] {
+        let maxAge = trimMaxAgeCommits
+        let limit = UInt64(max(0, budget))
+        var staleBytes: UInt64 = 0
+        var expired = false
+        var i = cache.startIndex
+        while i != cache.endIndex {
+            let stamp = used(cache.values[i])
+            if stamp < generation && !held(&cache.values[i]) {
+                if generation - stamp >= maxAge {
+                    expired = true
+                } else {
+                    staleBytes += UInt64(cost(cache.values[i]))
+                }
+            }
+            i = cache.index(after: i)
+        }
+        guard expired || staleBytes > limit else { return [] }
+        var cutoff = maxAge
+        var room = limit
+        if staleBytes > limit {
+            var bytes = [UInt64](repeating: 0, count: Int(maxAge))
+            i = cache.startIndex
+            while i != cache.endIndex {
+                let stamp = used(cache.values[i])
+                if stamp < generation && generation - stamp < maxAge && !held(&cache.values[i]) {
+                    bytes[Int(generation - stamp)] += UInt64(cost(cache.values[i]))
+                }
+                i = cache.index(after: i)
+            }
+            for age in bytes.indices {
+                if bytes[age] > room {
+                    cutoff = UInt64(age)
+                    break
+                }
+                room -= bytes[age]
+            }
+        }
+        var removed: [Key] = []
+        i = cache.startIndex
+        while i != cache.endIndex {
+            defer { i = cache.index(after: i) }
+            let stamp = used(cache.values[i])
+            guard stamp < generation, generation - stamp >= cutoff,
+                  !held(&cache.values[i]) else { continue }
+            if cutoff < maxAge && generation - stamp == cutoff {
+                let size = UInt64(cost(cache.values[i]))
+                if size <= room {
+                    room -= size
+                    continue
+                }
+            }
+            removed.append(cache.keys[i])
+        }
+        return removed
+    }
+
+    #if os(iOS) || os(Android) || os(WASI) || arch(wasm32)
+    static let staleBytes = 384 << 10
+    static let staleParagraphBytes = 96 << 10
+    static let staleElisionBytes = 96 << 10
+    static let staleRunBytes = 96 << 10
+    #else
+    static let staleBytes = 4 << 20
+    static let staleParagraphBytes = 512 << 10
+    static let staleElisionBytes = 256 << 10
+    static let staleRunBytes = 256 << 10
+    #endif
     /// `size_of::<Paragraph>()` upstream (64-bit): what a layout's records cost in the cache.
-    static let paragraphRecordBytes = 72
+    static let paragraphRecordBytes = MemoryLayout<Paragraph>.stride
 
     let lock = NSRecursiveLock()
     var generation: UInt64 = 0
     var cache: [UInt64: ParagraphCacheEntry] = [:]
+    private var cacheCost: UInt64 = 0
+    let lease = TextLayoutLease()
+
+    func store(_ entry: ParagraphCacheEntry, for key: UInt64) {
+        if let old = cache.updateValue(entry, forKey: key) {
+            cacheCost -= UInt64(old.cost)
+        }
+        cacheCost += UInt64(entry.cost)
+        lease.sync(cache, payload: cacheCost)
+    }
+
+    @discardableResult
+    private func remove(_ key: UInt64) -> ParagraphCacheEntry? {
+        guard let entry = cache.removeValue(forKey: key) else { return nil }
+        cacheCost -= UInt64(entry.cost)
+        lease.sync(cache, payload: cacheCost)
+        return entry
+    }
     /// The last by-paragraph layout made this commit, which its text at another width breaks from.
     var lastParagraphs: ParagraphLayout? = nil
     /// Each field's last layout (upstream's node slot `text_layout`), which its next edit keeps
@@ -603,12 +900,39 @@ internal final class ParagraphState: @unchecked Sendable {
     /// Paragraphs shaped anew (not kept, not re-broken), for tests.
     var shapedParagraphs: Int = 0
 
-    /// `end_commit`'s by-paragraph half: evicts stale layouts past `STALE_BYTES` and forgets the
+    /// Discard all measured widths of this field, including the remembered
+    /// paragraph layout that would otherwise survive a switch to secure input.
+    func redact(field: UInt64, sources: inout Set<TextUTF8Key>) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let prior = fields.removeValue(forKey: field)?.layout else { return }
+        let whole = prior.whole
+        prior.markRedacted()
+        for paragraph in prior.paragraphs where !paragraph.layout.authText.isEmpty {
+            sources.insert(paragraph.layout.shapeKey.utf8Source)
+        }
+        for key in cache.keys.filter({ cache[$0]?.layout.whole == whole }) {
+            remove(key)?.layout.markRedacted()
+        }
+        if lastParagraphs?.whole == whole {
+            lastParagraphs?.markRedacted()
+            lastParagraphs = nil
+        }
+        lastBytes = nil
+        lastDiff = nil
+        lineScan = nil
+    }
+
+    /// `end_commit`'s by-paragraph half: evicts stale layouts past `STALE_PARAGRAPH_BYTES` and forgets the
     /// commit's last layout and comparisons, then moves the generation on.
     func endCommit() {
         lock.lock()
         defer { lock.unlock() }
-        Self.evict(&cache, generation, budget: Self.staleBytes)
+        if cacheCost > UInt64(Self.staleParagraphBytes) {
+            let stale = Self.staleKeys(in: cache, at: generation, budget: Self.staleParagraphBytes,
+                                       used: { $0.used }, cost: { $0.cost })
+            for key in stale { remove(key) }
+        }
         lastParagraphs = nil
         lastDiff = nil
         lineScan = nil
@@ -622,18 +946,62 @@ internal final class ParagraphState: @unchecked Sendable {
         generation &+= 1
     }
 
-    /// `rest`: drops every layout the last two commits didn't use and shrinks scratch buffers (`1e56b55d8`).
-    func rest() {
+    func release() {
+        lock.withLock {
+            cache = [:]
+            cacheCost = 0
+            lease.sync(cache, payload: 0)
+            fields = [:]
+            ascii = [:]
+            lastParagraphs = nil
+            lastDiff = nil
+            lineScan = nil
+            lastBytes = nil
+            generation &+= 1
+        }
+    }
+
+    static func shrink<K, V>(_ cache: inout [K: V], floor: Int) {
+        let target = max(floor, cache.count + (cache.count >> 2))
+        guard cache.capacity > target else { return }
+        // Swift's table grows in discrete steps. Avoid copying entries
+        // when the next smaller allocation cannot hold the target.
+        guard cache.capacity / 2 >= target else { return }
+        var smaller: [K: V] = [:]
+        smaller.reserveCapacity(target)
+        for (key, item) in cache { smaller[key] = item }
+        cache = smaller
+    }
+
+    /// Keep the latest commit. During active painting a field or mounted
+    /// node may also hold an older layout that can still be reused.
+    func rest(keepHeld: Bool = false, keepWarm: Bool = true, coldTrim: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
-        Self.evict(&cache, generation &- 1, budget: 0)
+        if generation > 0 {
+            let latest = generation &- 1
+            if keepHeld && keepWarm && Self.keepsWarmLayouts {
+                let expired = Self.activeTrimKeys(in: &cache, at: latest,
+                    budget: coldTrim ? Self.coldTrimParagraphBytes : Self.staleParagraphBytes,
+                    used: { $0.used }, cost: { $0.cost }, held: { !isKnownUniquelyReferenced(&$0.layout) })
+                for key in expired { remove(key) }
+            } else {
+                for key in Array(cache.keys) {
+                    guard let index = cache.index(forKey: key),
+                          cache.values[index].used < latest else { continue }
+                    if keepHeld, !isKnownUniquelyReferenced(&cache.values[index].layout) { continue }
+                    remove(key)
+                }
+            }
+        }
+        Self.shrink(&cache, floor: 32)
+        lease.sync(cache, payload: cacheCost)
         lastParagraphs = nil
         lastDiff = nil
         lineScan = nil
         lastBytes = nil
-        if ascii.count > 64 {
-            ascii.removeAll(keepingCapacity: false)
-        }
+        if ascii.count > 64 { ascii = [:] }
+        else { Self.shrink(&ascii, floor: 32) }
     }
 
     /// `evict_to`: drops what `cache` hasn't used in the last two commits once it outgrows
@@ -711,6 +1079,8 @@ internal struct ParagraphRuns {
     var ascii: AsciiLine
     var maxWidth: Float?
     var edit: Bool
+    var byLine: Bool = false
+    var styled: [ParagraphLayoutSpan] = []
 }
 
 /// Paragraph records are split at LF. A preceding CR belongs to the same authored break,
@@ -778,12 +1148,16 @@ extension TextSystem {
     /// `style` and scale's key without any text (`hash::text_hash("", ..)` with `wrap_anywhere`).
     internal func paragraphStyleKey(_ style: TextStyle, scale: Float) -> UInt64 {
         var h = Hasher()
-        h.combine(style)
+        // Keep prepared paragraph runs across edits that affect only line breaks.
+        var shaping = style
+        shaping.lineLayouts = []
+        shaping.textIndent = 0
+        h.combine(shaping)
         if style.fontSmoothing == .systemDefault { h.combine(smoothing) }
         h.combine(scale)
         h.combine(currentFontEpoch)
         h.combine(language)
-        return UInt64(bitPattern: Int64(h.finalize()))
+        return mixFamilyFeaturesHash(UInt64(bitPattern: Int64(h.finalize())), familyFeaturesHash)
     }
 
     /// A field's layout as a text node shows it (`layout_text`): a by-paragraph field's
@@ -801,46 +1175,94 @@ extension TextSystem {
         countAsRebreak: Bool = true,
         request: ParagraphRequest?,
         rasterWindow: TextRasterWindow? = nil,
-        forMeasurement: Bool = false
+        forMeasurement: Bool = false,
+        maskedDisplay: Bool = false
     ) -> TextLayoutBox {
-        if let request, keep != .secret, pills.isEmpty,
-           (style.wrap == .wrap || (request.byLine && style.wrap == .noWrap)),
+        // A plain-text provider owns the entire field, including hard
+        // breaks and goal columns. A composed paragraph layout cannot reuse
+        // its first paragraph's custom cursor table for the following rows.
+        if let request, !hasMeasurer, keep != .secret, pills.isEmpty || request.spanProof != nil,
+           (style.wrap == .wrap || style.wrap == .noWrap),
            style.maxLines == 0,
-           ParagraphRequest.supports(spans) {
-            // A rich field's authored bytes come from its span strings, as in layoutKeyed.
-            let authored = spans.flatMap { $0.isEmpty ? nil : $0.map(\.text).joined() } ?? text
-            if authored.utf8.contains(0x0a) {
-                let effectiveMaxW = (request.byLine && style.wrap == .noWrap) ? nil : maxWidth
-                let laid = layoutParagraphs(text: authored, style: style, maxWidth: effectiveMaxW, pixelScale: pixelScale, request: request)
+           request.spanProof != nil || ParagraphRequest.supports(spans) {
+            let proof = request.spanProof ?? .uncertified
+            let authored = proof.isPaintOnly ? text
+                : spans.flatMap { $0.isEmpty ? nil : $0.map(\.text).joined() } ?? text
+            if request.byLine || !pills.isEmpty || !style.lineLayouts.isEmpty || authored.utf8.contains(0x0a) {
+                let effectiveMaxW = style.wrap == .noWrap ? nil : maxWidth
+                var styles = ParagraphSpanIndex(spans, proof: proof)
+                // Flattened field spans repeat the parent font on undecorated
+                // ranges. A foreground change inside a mono or italic field
+                // must leave the rest of the document eligible for lazy fill.
+                if !styles.isEmpty, style.family == .monospace || style.italic,
+                   let spans, spans.allSatisfy({ run in
+                       var delta = run
+                       if style.family == .monospace { delta.monospace = false }
+                       if style.italic { delta.italic = false }
+                       return !delta.affectsLayout
+                   }) {
+                    styles = ParagraphSpanIndex()
+                }
+                guard styles.bindPills(pills, in: authored) else {
+                    return layoutKeyed(text: authored, spans: spans, pills: pills, style: style,
+                                       maxWidth: effectiveMaxW, pixelScale: pixelScale, emitGlyphs: emitGlyphs,
+                                       keep: keep, countAsRebreak: countAsRebreak, rasterWindow: rasterWindow)
+                }
+                let laid = layoutParagraphs(text: authored, style: style, maxWidth: effectiveMaxW,
+                                            pixelScale: pixelScale, request: request, styles: styles)
                 let prepared = prepareHighlights(request.highlights, in: laid, field: request.field)
-                return paragraphBox(prepared, text: authored, spans: spans, style: style, pixelScale: pixelScale)
+                return paragraphBox(prepared, text: authored, spans: spans, style: style, pixelScale: pixelScale,
+                                    layoutSpans: styles.normalized, pills: pills, pillOrder: styles.pillOrder)
             }
         }
-        return layoutKeyed(retaining: nil, text: text, spans: spans, pills: pills, style: style, maxWidth: maxWidth,
+        let inkOnly = request?.spanProof?.isPaintOnly == true && keep != .secret && pills.isEmpty
+        let single = layoutKeyed(retaining: nil, text: text, spans: inkOnly ? nil : spans, pills: pills, style: style, maxWidth: maxWidth,
                            pixelScale: pixelScale, emitGlyphs: emitGlyphs, keep: keep, countAsRebreak: countAsRebreak,
-                           rasterWindow: rasterWindow, forMeasurement: forMeasurement)
+                           rasterWindow: rasterWindow, forMeasurement: forMeasurement, maskedDisplay: maskedDisplay)
+        return inkOnly ? single.applyingSpanInks(spans, atlas: emitGlyphs ? glyphAtlas : nil) : single
     }
 
-    /// The `TextLayoutBox` a node holds for `laid`.
-    internal func paragraphBox(_ laid: ParagraphLayout, text: String, spans: [TextSpan]? = nil, style: TextStyle, pixelScale: Float) -> TextLayoutBox {
+    /// The retained layout a node holds for a paragraph collection.
+    internal func paragraphBox(_ laid: ParagraphLayout, text: String, spans: [TextSpan]? = nil,
+                               style: TextStyle, pixelScale: Float, layoutSpans: [TextSpan]? = nil,
+                               pills: [PillChip] = [], pillOrder: [Int] = []) -> TextLayoutBox {
         let scale = max(pixelScale, 1.0)
-        let key = TextShapeKey(authText: text, spans: nil, pills: [], style: style, pixelScale: scale, fontEpoch: currentFontEpoch,
+        let key = TextShapeKey(authText: text, spans: layoutSpans, pills: pills, style: style, pixelScale: scale, fontEpoch: currentFontEpoch,
                                languageTag: language, maxWidth: laid.maxWidth, defaultSmoothing: smoothing)
-        let box = TextLayoutBox(shapeKey: key, authText: text, spans: nil, pills: [], style: style, pixelScale: scale, maxWidth: laid.maxWidth, shaped: laid.composed, hasGlyphs: true, prepared: nil)
+        var composed = laid.composed
+        if !pillOrder.isEmpty {
+            for index in composed.pillChips.indices {
+                let local = composed.pillChips[index].pillIndex
+                if pillOrder.indices.contains(local) { composed.pillChips[index].pillIndex = pillOrder[local] }
+            }
+            for index in composed.inlineIcons.indices {
+                let local = composed.inlineIcons[index].pillIndex
+                if pillOrder.indices.contains(local) { composed.inlineIcons[index].pillIndex = pillOrder[local] }
+            }
+        }
+        let box = TextLayoutBox(shapeKey: key, authText: text, spans: nil, pills: pills, style: style,
+                                pixelScale: scale, maxWidth: laid.maxWidth, shaped: composed,
+                                hasGlyphs: true, prepared: nil)
         box.paragraphs = laid
         return box.applyingSpanInks(spans)
     }
 
     /// Break a retained paragraph at a new width or materialize its glyphs for paint.
-    fileprivate func breakParagraph(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool) -> TextLayoutBox {
-        if let retained = rebreakOwned(box, maxWidth: maxWidth, emitGlyphs: emitGlyphs) { return retained }
-        return layoutKeyed(text: box.authText, style: box.style, maxWidth: maxWidth, pixelScale: box.pixelScale,
+    fileprivate func breakParagraph(_ box: TextLayoutBox, maxWidth: Float?, emitGlyphs: Bool, style: TextStyle? = nil) -> TextLayoutBox {
+        if let retained = rebreakOwned(box, maxWidth: maxWidth, emitGlyphs: emitGlyphs, style: style) { return retained }
+        return layoutKeyed(text: box.authText, spans: box.shapeKey.layoutSpans, pills: box.pills, style: style ?? box.style, maxWidth: maxWidth, pixelScale: box.pixelScale,
                            emitGlyphs: emitGlyphs, keep: .owned, countAsRebreak: false)
     }
 
     /// `layout_text`'s by-paragraph half: the cached layout at this width, else one laid out from
     /// the field's last (`prev`) and this text's at the other width a measure asked for (`other`).
     internal func layoutParagraphs(text: String, style: TextStyle, maxWidth: Float?, pixelScale: Float, request: ParagraphRequest) -> ParagraphLayout {
+        layoutParagraphs(text: text, style: style, maxWidth: maxWidth, pixelScale: pixelScale,
+                         request: request, styles: ParagraphSpanIndex())
+    }
+
+    private func layoutParagraphs(text: String, style: TextStyle, maxWidth: Float?, pixelScale: Float,
+                                  request: ParagraphRequest, styles: ParagraphSpanIndex) -> ParagraphLayout {
         let st = paragraphState
         st.lock.lock()
         defer { st.lock.unlock() }
@@ -853,7 +1275,11 @@ extension TextSystem {
         bytes.withUnsafeBytes { wh.combine(bytes: $0) }
         wh.combine(paragraphStyleKey(style, scale: scale))
         wh.combine(style.spanStyles)
+        wh.combine(style.textIndent)
+        wh.combine(style.lineLayouts)
         wh.combine(request.forced)
+        wh.combine(request.byLine)
+        styles.hash(into: &wh)
         var whole = UInt64(bitPattern: Int64(wh.finalize()))
         // Lines with no strong character take the element's flow, so it keys the whole too.
         if (request.forced ?? request.startFlow) == .rtl { whole ^= ParagraphConstants.paragraphs }
@@ -882,10 +1308,11 @@ extension TextSystem {
         let other = st.lastParagraphs.flatMap { o in
             (o.shapedEpoch == epoch && o.whole == whole && (o.maxWidth != maxWidth || o.align != style.align)) ? o : nil
         }
-        let (built, fresh) = layOutParagraphs(text: text, style: style, scale: scale, maxWidth: maxWidth, whole: whole, cacheKey: key, request: request, prev: prev, other: other)
+        let (built, fresh) = layOutParagraphs(text: text, style: style, scale: scale, maxWidth: maxWidth, whole: whole, cacheKey: key, request: request, prev: prev, other: other, styles: styles)
         st.lastParagraphs = built
         // It holds what it shaped or broke anew; the paragraphs it kept are its last layout's.
-        st.cache[key] = ParagraphCacheEntry(built, used: g, textLen: fresh + built.paragraphs.count * ParagraphState.paragraphRecordBytes / 64)
+        st.store(ParagraphCacheEntry(built, used: g,
+            textLen: fresh + built.paragraphs.count * ParagraphState.paragraphRecordBytes / 64), for: key)
         st.fields[request.field] = (built, g)
         return built
     }
@@ -914,25 +1341,33 @@ extension TextSystem {
         if blank || n == 0 { h = max(h, linePx) }
         var w: Float = 0
         var full: Float = 0
-        for a in s.lineAdvancesPx {
-            w = max(w, max(0, a.widthPx - a.trailingWsPx))
-            full = max(full, a.widthPx)
+        for (i, a) in s.lineAdvancesPx.enumerated() {
+            // A negative start expands available advance into the gutter. It
+            // does not move the opposite edge or increase the scroll extent.
+            let start = box.style.hasBlockInsets && box.style.align == .leading && !s.primaryIsRTL
+                ? s.lineOriginXPt(at: i) * scale : 0
+            w = max(w, start + max(0, a.widthPx - a.trailingWsPx))
+            full = max(full, start + a.widthPx)
         }
         return (h, SIMD2(w, full))
     }
 
     /// Lays out each of the text's paragraphs, keeping `prev`'s layout of each it still has: those
     /// before an edit and after it (`lay_out_paragraphs`).
-    private func layOutParagraphs(text: String, style: TextStyle, scale: Float, maxWidth: Float?, whole: UInt64, cacheKey: UInt64, request: ParagraphRequest, prev: ParagraphLayout?, other: ParagraphLayout?) -> (ParagraphLayout, Int) {
+    private func layOutParagraphs(text: String, style: TextStyle, scale: Float, maxWidth: Float?, whole: UInt64, cacheKey: UInt64, request: ParagraphRequest, prev: ParagraphLayout?, other: ParagraphLayout?, styles: ParagraphSpanIndex) -> (ParagraphLayout, Int) {
         let st = paragraphState
         let content = st.bytes(of: text)
-        let styleKey = SpanStyle.mixSpanStyles(paragraphStyleKey(style, scale: scale), style.spanStyles)
+        var styleKey = SpanStyle.mixSpanStyles(paragraphStyleKey(style, scale: scale), style.spanStyles)
+        if request.byLine { styleKey ^= 0x6279_6c69_6e65_0001 }
+        if !styles.pills.isEmpty { styleKey ^= 0x7069_6c6c_7300_0001 }
+        let hasBoxes = !style.spanBoxSpacers.isEmpty || !style.inlineBoxSpacers.isEmpty
         let forced = request.forced
         let startFlow = request.forced ?? request.startFlow
         let maxPx = maxWidth.map { $0 * scale }
         // A plain text's edit keys only the paragraphs it touched (`reuse_keys`).
-        let reused = style.noWrapRanges.isEmpty && style.spanStyles.isEmpty
-            ? prev.flatMap { reuseKeys($0, content: content, styleKey: styleKey, startFlow: startFlow) }
+        let reused = styles.pills.isEmpty && !hasBoxes && style.noWrapRanges.isEmpty && style.spanStyles.isEmpty
+            && (style.lineLayouts.isEmpty || prev?.waiting != true)
+            ? prev.flatMap { reuseKeys($0, content: content, styleKey: styleKey, startFlow: startFlow, styles: styles) }
             : nil
         var found = reused?.head ?? []
         let tail = reused?.tail ?? []
@@ -944,14 +1379,30 @@ extension TextSystem {
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too.
         let line = style.resolvedLineHeight * scale
         let measuring = (prev?.waiting ?? false) && (maxPx.map { $0 < line } ?? false)
-        let wantsAscii = style.noWrapRanges.isEmpty && style.hangingIndent.isNone && style.spanStyles.isEmpty && (measuring || (edited > ParagraphConstants.lazyMin * 8 && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin))
-        let ascii = wantsAscii ? asciiLine(style: style, scale: scale) : nil
-        let runs = ascii.map { ParagraphRuns(ascii: $0, maxWidth: maxPx, edit: true) }
+        let mono = style.family == .monospace || style.family == .systemMono
+        let pretty = request.byLine && style.pretty == true && maxWidth != nil && !mono
+        let canDefer = styles.pills.isEmpty && !hasBoxes && style.lineHeightMode == .relative
+            && style.monoTabColumns == defaultMonoTabColumns && style.textIndent == 0
+            && style.lineLayouts.isEmpty && style.noWrapRanges.isEmpty && style.hangingIndent.isNone
+            && style.spanStyles.isEmpty
+            && (!request.byLine || (mono && style.align == .leading && startFlow == .ltr))
+        func deferredMetrics() -> AsciiLine? {
+            guard canDefer, let metrics = asciiLine(style: style, scale: scale),
+                  !request.byLine || metrics.fixedPitch else { return nil }
+            return metrics
+        }
+        let wantsAscii = measuring || (edited > ParagraphConstants.lazyMin * 8
+            && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin)
+        let ascii = wantsAscii ? deferredMetrics() : nil
+        let runs = ascii.map { ParagraphRuns(ascii: $0, maxWidth: maxPx, edit: true, byLine: request.byLine, styled: styles.ranges) }
+        let newlyKeyed = found.count
+        var keptTail = 0
         if let t = tail.first?.start {
             keyParagraphs(content, styleKey: styleKey, a: at, z: t - 1, startFlow: startFlow, forced: forced, runs: runs, noWrapRanges: style.noWrapRanges, found: &found)
             // The paragraphs after the edit keep their keys if they start from the direction
             // they were keyed in (a neutral one takes the one before it).
             if found.last?.flow == entering {
+                keptTail = tail.count
                 found.append(contentsOf: tail)
             } else {
                 keyParagraphs(content, styleKey: styleKey, a: t, z: content.count, startFlow: startFlow, forced: forced, runs: nil, noWrapRanges: style.noWrapRanges, found: &found)
@@ -959,6 +1410,7 @@ extension TextSystem {
         } else {
             keyParagraphs(content, styleKey: styleKey, a: at, z: content.count, startFlow: startFlow, forced: forced, runs: runs, noWrapRanges: style.noWrapRanges, found: &found)
         }
+        styles.mixKeys(in: &found, indices: newlyKeyed..<(found.count - keptTail))
         // What the edit left alone: the paragraphs before it, and those after it.
         let old = prev?.paragraphs ?? []
         let n = found.count
@@ -974,11 +1426,11 @@ extension TextSystem {
         items.reserveCapacity(n)
         for (k, f) in found.enumerated() {
             let kept: Paragraph? = k < before ? old[k] : (k >= n - after ? old[old.count - (n - k)] : nil)
-            if let o = kept, !o.shaped, rebreak || (k == 0 && rebreakFirst) {
-                let m = ascii ?? asciiLine(style: style, scale: scale)
+            if let o = kept, !o.shaped, !canDefer || rebreak || (k == 0 && rebreakFirst) {
+                let m = ascii ?? deferredMetrics()
                 var again: [FoundParagraph] = []
                 let from = items.last?.0.flow ?? startFlow
-                keyParagraphs(content, styleKey: styleKey, a: f.start, z: f.end, startFlow: from, forced: forced, runs: m.map { ParagraphRuns(ascii: $0, maxWidth: maxPx, edit: false) }, found: &again)
+                keyParagraphs(content, styleKey: styleKey, a: f.start, z: f.end, startFlow: from, forced: forced, runs: m.map { ParagraphRuns(ascii: $0, maxWidth: maxPx, edit: false, styled: styles.ranges) }, found: &again)
                 items.append(contentsOf: again.map { ($0, nil) })
             } else {
                 items.append((f, kept))
@@ -992,14 +1444,15 @@ extension TextSystem {
         var fullWidth: Float = 0
         var fresh = 0
         for (k, item) in items.enumerated() {
-            let (f, kept) = item
+            let (f, previous) = item
             // A waiting record kept at the same width stays as it was; a run found here waits.
             // First paragraph with non-zero textIndent is shaped eagerly (`3592b1e33`).
             var wait: (Float, Float, UInt32, TextLayoutBox, Bool)? = nil
-            let skipDefer = (k == 0 && style.textIndent != 0) || !style.noWrapRanges.isEmpty || !style.hangingIndent.isNone || !style.spanStyles.isEmpty
+            let skipDefer = !canDefer
+            let kept = (skipDefer && previous?.shaped == false) || (pretty && rebreak) ? nil : previous
             if !skipDefer, let o = kept, !o.shaped {
                 wait = (o.height, o.widths.x, o.lines, o.layout, o.run)
-            } else if !skipDefer, kept == nil, let r = f.run, let m = ascii ?? asciiLine(style: style, scale: scale) {
+            } else if !skipDefer, kept == nil, let r = f.run, let m = ascii ?? deferredMetrics() {
                 wait = (r.height, r.width, r.lines, m.empty, true)
             }
             if let (height, w, lines, layout, run) = wait {
@@ -1010,27 +1463,51 @@ extension TextSystem {
                 y += Double(height)
                 continue
             }
-            let paraRebreak = rebreak || (k == 0 && rebreakFirst)
+            // A retained suffix can move to a different source-line index
+            // after an edit, even when the overrides themselves did not change.
+            let changedLine = kept.map { old in
+                old.layout.style.layoutOfLine(0) != style.layoutOfLine(k)
+                    || old.layout.style.textIndent != (k == 0 ? style.textIndent : 0)
+            } ?? false
+            let paraRebreak = rebreak || changedLine
             // The same paragraph at the other width (the same text, so the same index).
-            let twin: Paragraph? = other.flatMap { o in k < o.paragraphs.count && o.paragraphs[k].key == f.key && o.paragraphs[k].shaped ? o.paragraphs[k] : nil }
+            let twin: Paragraph? = other.flatMap { o in !pretty && k < o.paragraphs.count && o.paragraphs[k].key == f.key && o.paragraphs[k].shaped ? o.paragraphs[k] : nil }
             // A kept paragraph broken at another width, or this text's own paragraph at the
             // other width measuring asks for, breaks again here rather than shaping anew.
             let again: Paragraph? = kept != nil ? (paraRebreak ? kept : nil) : twin
             var pstyle = Self.styled(style, f.flow)
-            pstyle.textIndent = (k == 0) ? style.textIndent : 0
+            pstyle.restrictLineLayout(to: k)
             let textEnd = paragraphTextEnd(content, f.start, f.end)
             pstyle.noWrapRanges = TextNoWrap.inSubrange(style.noWrapRanges, start: f.start, end: textEnd)
             pstyle.spanStyles = SpanStyle.inSubrange(style.spanStyles, start: f.start, end: textEnd)
+            if hasBoxes {
+                pstyle.spanBoxSpacers = style.spanBoxSpacers.compactMap { run in
+                    let lo = max(f.start, Int(clamping: run.start))
+                    let hi = min(textEnd, Int(clamping: run.end))
+                    guard lo < hi else { return nil }
+                    let style = run.style.withOpenEdges(start: lo > Int(clamping: run.start),
+                                                        end: hi < Int(clamping: run.end))
+                    return SpanBoxRun((lo - f.start)..<(hi - f.start), style: style)
+                }
+                pstyle.inlineBoxSpacers = style.inlineBoxSpacers.compactMap { run in
+                    guard f.start <= run.offset, run.offset <= textEnd else { return nil }
+                    return InlineBoxRun(offset: run.offset - f.start, box: run.box)
+                }
+            }
             let layout: TextLayoutBox
             if let o = again {
                 fresh += f.end - f.start
-                layout = breakParagraph(o.layout, maxWidth: maxWidth, emitGlyphs: false)
+                layout = breakParagraph(o.layout, maxWidth: maxWidth, emitGlyphs: false, style: pstyle)
             } else if let o = kept {
                 layout = o.layout
             } else {
                 st.shapedParagraphs += 1
                 fresh += f.end - f.start
-                layout = layoutKeyed(text: String(decoding: content[f.start..<textEnd], as: UTF8.self), style: pstyle, maxWidth: maxWidth, pixelScale: scale, emitGlyphs: false, keep: .owned, countAsRebreak: false)
+                let local = styles.spans(in: f.start..<textEnd, content: content)
+                layout = layoutKeyed(text: String(decoding: content[f.start..<textEnd], as: UTF8.self),
+                                     spans: local, pills: styles.pills(in: f.start..<textEnd), style: pstyle,
+                                     maxWidth: maxWidth, pixelScale: scale, emitGlyphs: false, keep: .owned,
+                                     countAsRebreak: false, pretty: pretty)
             }
             // A paragraph kept as it was keeps its measures too.
             let (height, widths): (Float, SIMD2<Float>) = (kept != nil && again == nil) ? (kept!.height, kept!.widths) : Self.measures(layout, blank: f.start == textEnd, scale: scale, linePx: line)
@@ -1040,7 +1517,7 @@ extension TextSystem {
             y += Double(height)
         }
         // One copy of a long text for both widths a measure asks for, not one each.
-        let keyed = ParagraphKeyed(content: content, styleKey: styleKey, startFlow: startFlow)
+        let keyed = ParagraphKeyed(content: content, spans: styles.ranges, styleKey: styleKey, startFlow: startFlow)
         let lazy: LazyFill? = waiting > 0 ? asciiLine(style: style, scale: scale).map {
             LazyFill(content: content, style: style, scale: scale, cacheKey: cacheKey, styleKey: styleKey, forced: forced, startFlow: startFlow, ascii: $0)
         } : nil
@@ -1055,12 +1532,13 @@ extension TextSystem {
     /// The paragraphs an edit left whole, with their keys: those before it (`head`) and after it
     /// (`tail`, moved to their new bytes), and the direction the paragraph before the tail had
     /// (`Reuse`, `reuse_keys`). The edit is what lies between the texts' common start and end.
-    private func reuseKeys(_ prev: ParagraphLayout, content: [UInt8], styleKey: UInt64, startFlow: TextFlow) -> (head: [FoundParagraph], tail: [FoundParagraph], entering: TextFlow)? {
-        guard let keyed = prev.keyed, keyed.styleKey == styleKey, keyed.startFlow == startFlow else { return nil }
+    private func reuseKeys(_ prev: ParagraphLayout, content: [UInt8], styleKey: UInt64, startFlow: TextFlow, styles: ParagraphSpanIndex) -> (head: [FoundParagraph], tail: [FoundParagraph], entering: TextFlow)? {
+        guard let keyed = prev.keyed, keyed.styleKey == styleKey, keyed.startFlow == startFlow,
+              !prev.waiting || styles.isEmpty else { return nil }
         let st = paragraphState
         let old = keyed.content
-        let prefix: Int
-        let suffix: Int
+        var prefix: Int
+        var suffix: Int
         if let d = st.lastDiff, d.old == old, d.new == content {
             (prefix, suffix) = (d.prefix, d.suffix)
         } else {
@@ -1068,6 +1546,11 @@ extension TextSystem {
             suffix = min(commonEnd(old, content), min(old.count, content.count) - prefix)
             st.lastDiff = (old, content, prefix, suffix)
         }
+        (prefix, suffix) = ParagraphKeying.boundBySpans(
+            oldSpans: keyed.spans, oldDisjoint: keyed.disjointSpans, oldLen: old.count,
+            newSpans: styles.ranges, newDisjoint: true, newLen: content.count,
+            prefix: prefix, suffix: suffix
+        )
         let ps = prev.paragraphs
         // Before the edit: its newline too. After it: the newline before it too.
         let h = partitionPoint(ps) { $0.end < prefix }
@@ -1103,7 +1586,7 @@ extension TextSystem {
         record?.ends.reserveCapacity(lines)
         record?.flags.reserveCapacity(lines)
         // The run being gathered: its first byte, last byte, height, width, lines and last flow.
-        var run: (a: Int, b: Int, height: Float, w: Float, n: UInt32, flow: TextFlow)? = nil
+        var run: (a: Int, b: Int, height: Double, w: Float, n: UInt32, flow: TextFlow)? = nil
         func close() {
             if let r = run {
                 run = nil
@@ -1113,11 +1596,12 @@ extension TextSystem {
                 h.combine(r.flow == .rtl)
                 h.combine(r.n)
                 h.combine("run")
-                found.append(FoundParagraph(start: r.a, end: r.b, flow: r.flow, key: UInt64(bitPattern: Int64(h.finalize())), run: (r.height, r.w, r.n)))
+                found.append(FoundParagraph(start: r.a, end: r.b, flow: r.flow, key: UInt64(bitPattern: Int64(h.finalize())), run: (Float(r.height), r.w, r.n)))
             }
         }
         var start = a
         var j = 0
+        var spanIndex = 0
         while true {
             let b: Int
             var known: UInt8? = nil
@@ -1137,11 +1621,20 @@ extension TextSystem {
             let lastFlow = run?.flow ?? found.last?.flow ?? startFlow
             if let r = runs {
                 // A measure of the narrowest width is never shown: none of its lines needs shaping.
-                let near = r.edit && !r.ascii.narrow(r.maxWidth) && (j < ParagraphConstants.eagerStart || j + ParagraphConstants.eagerEnd >= lines)
+                let eagerStart = r.byLine ? 48 : ParagraphConstants.eagerStart
+                let eagerEnd = r.byLine ? 48 : ParagraphConstants.eagerEnd
+                let near = r.edit && !r.ascii.narrow(r.maxWidth) && (j < eagerStart || j + eagerEnd >= lines)
                 let floor = run?.w ?? 0
                 let printable = known.map { $0 & ParagraphConstants.printable != 0 }
                 var fits: (Float, Float)? = nil
-                if !(near || s == textEnd || printable == false) {
+                // Lazy runs store only plain ASCII metrics. Keep the lines
+                // intersecting a layout span eager, and continue aggregating
+                // plain lines on either side into separate runs.
+                while spanIndex < r.styled.count && r.styled[spanIndex].end <= s {
+                    spanIndex += 1
+                }
+                let styled = spanIndex < r.styled.count && r.styled[spanIndex].start < textEnd
+                if !(near || styled || s == textEnd || printable == false) {
                     fits = r.ascii.narrow(r.maxWidth)
                         ? r.ascii.narrowest(content, s, textEnd, floor: floor)
                         : r.ascii.oneLine(content, s, textEnd, maxWidth: r.maxWidth, floor: floor, printableKnown: printable == true)
@@ -1162,12 +1655,12 @@ extension TextSystem {
                     let flow = forced ?? (letter() ? .ltr : lastFlow)
                     if run != nil {
                         run!.b = b
-                        run!.height += height
+                        run!.height += Double(height)
                         run!.w = max(run!.w, w)
                         run!.n += 1
                         run!.flow = flow
                     } else {
-                        run = (s, b, height, w, 1, flow)
+                        run = (s, b, Double(height), w, 1, flow)
                     }
                     // A run holds at most `runLines`: an edit inside one keys only its run again.
                     if let rr = run, Int(rr.n) >= ParagraphConstants.runLines { close() }
@@ -1201,6 +1694,25 @@ extension TextSystem {
     }
 }
 
+public extension TextLayoutBox {
+    /// Stable while this field keeps its measured paragraphs. A fill or edit creates a new identity.
+    var paragraphLayoutID: UInt64? { paragraphs?.id }
+
+    /// The visual line of a UTF-8 byte position, counting deferred lines in long fields.
+    /// A soft break belongs to the previous line only with upstream affinity.
+    func visualLine(at byte: Int, side: TextAffinity = .downstream) -> (index: Int, count: Int) {
+        if let paragraphs { return paragraphs.visualLine(at: byte, side: side) }
+        if let custom { return custom.visualLine(at: byte, side: side) }
+        let layout = shaped.columns?.layout ?? shaped
+        return (layout.lineIndex(forUTF8Offset: byte, affinity: side), max(1, layout.cursorLineCount))
+    }
+
+    func atVisualEdge(at byte: Int, side: TextAffinity = .downstream, top: Bool) -> Bool {
+        let position = visualLine(at: byte, side: side)
+        return top ? position.index == 0 : position.index + 1 >= position.count
+    }
+}
+
 extension TextSystem {
     /// Boxes covering content bytes `utf8Range` of a by-paragraph field (`TextFlow::range_boxes`):
     /// each paragraph boxes the bytes it holds as its own layout does, and a selected line break
@@ -1211,6 +1723,7 @@ extension TextSystem {
         let (a, b) = (utf8Range.lowerBound, utf8Range.upperBound)
         var out: [SIMD4<Float>] = []
         guard a < b else { return out }
+        var seams = SelectionLineClamp()
         let ws = shaped.paragraphNewlinePt
         let invS = 1.0 / (pixelScale > 0 ? max(pixelScale, 0.0625) : 1.0)
         var k = max(0, partitionPoint(ps) { $0.start <= a } - 1)
@@ -1248,6 +1761,15 @@ extension TextSystem {
                         out.append(SIMD4(end, top, ws, height))
                     }
                 }
+            }
+            var begin = first
+            var row = p.firstLine
+            while begin < out.count {
+                var end = begin + 1
+                while end < out.count, out[end].y == out[begin].y { end += 1 }
+                seams.append(&out, from: begin, to: end, line: row, shaped: shaped)
+                row += 1
+                begin = end
             }
             k += 1
         }

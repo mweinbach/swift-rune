@@ -3,6 +3,42 @@ import Testing
 
 @Suite("Compact layout cache storage")
 struct CompactCacheStorageTests {
+    @Test func baselinePropagationTouchesOnlyTheWarmFinalEntry() {
+        let input = LayoutInput()
+        var expected = LayoutOutput(
+            size: Size(width: 120, height: 150),
+            firstBaselines: Point(x: 9.25, y: 5.0),
+            lastBaselines: Point(x: nil, y: 90),
+            scrollOverflowOrigin: Point(x: -1, y: -2))
+        var cache = CompactCache()
+        var retained = RetainedCache()
+        var pool = CacheOverflowPool()
+        var handle: UInt32 = NO_OVERFLOW
+        let probe = LayoutInput(runMode: .computeSize)
+        let size = LayoutOutput(size: Size(width: 200, height: 33))
+        cache.store(probe, output: size)
+        retained.store(probe, output: size, overflow: &handle, pool: &pool)
+        cache.setFinalFirstBaseline(9)
+        retained.setFinalFirstBaseline(9, overflow: &handle, pool: &pool)
+        #expect(!cache.hasCachedLayout && !retained.hasCachedLayout)
+        cache.store(input, output: expected)
+        retained.store(input, output: expected, overflow: &handle, pool: &pool)
+        for y: Float? in [27.5, .nan, nil, 12] {
+            cache.setFinalFirstBaseline(y)
+            retained.setFinalFirstBaseline(y, overflow: &handle, pool: &pool)
+            if y?.isNaN == true {
+                #expect(cache.finalFirstBaseline?.isNaN == true)
+                #expect(retained.firstBaseline(overflow: handle, pool: pool)?.isNaN == true)
+            } else {
+                expected.firstBaselines.y = y
+                #expect(cache.get(input) == expected)
+                #expect(retained.get(input, overflow: handle, pool: pool) == expected)
+            }
+            #expect(cache.get(probe)?.size == size.size)
+            #expect(retained.get(probe, overflow: handle, pool: pool)?.size == size.size)
+        }
+    }
+
     @Test func commonFinalAndTwoMeasuresStayInsideNinetySixBytes() {
         if MemoryLayout<Int>.size == 8 {
             #expect(MemoryLayout<CompactCache>.size == 96)

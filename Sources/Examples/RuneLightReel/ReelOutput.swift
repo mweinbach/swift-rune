@@ -149,6 +149,7 @@ private func median(_ values: [Double]) -> Double {
 func runReelBench(reel: Reel, ctx: ReelCtx, outDir: URL, gpu: String) throws {
     ctx.light.setTiming(true)
     var runs: [(LightTimings, Double)] = []
+    runs.reserveCapacity(120)
     for f in 0..<150 {
         let t: Float = 5.0 + Float(f % 60) / 60.0
         let (_, b) = try reel.frame(ctx: ctx, t: t, bench: true)
@@ -195,6 +196,7 @@ func runReelBench(reel: Reel, ctx: ReelCtx, outDir: URL, gpu: String) throws {
     let cs = (0..<Int(lightCascades)).map { n in median(runs.map { $0.0.cascades[n] }) }
 
     var s = "{\n  \"gpu\": \"\(gpu)\",\n  \"resolution\": \"\(reelW)x\(reelH)\",\n"
+    s.reserveCapacity(256)
     s += String(format: "  \"field\": %.4f,\n  \"gi\": %.4f,\n  \"gi_scene\": %.4f,\n", field, gi, scene)
     for (n, c) in cs.enumerated() {
         s += String(format: "  \"c%d\": %.4f,\n", n, c)

@@ -166,14 +166,8 @@ struct RollingTextRuntimeParityTests {
             leadX.append(now[2].rect[0])
         }
         // 14 % of 0.5 s is 70 ms: 8 frames at 120 Hz.
-        // KNOWN CORE GAPS (Sources/Rune, reported to @s5-kit): Runtime applies `transitionMotion` only
-        // after `scene.commit` (so a fresh node's entrance ignores the ENTRANCE tween), and a delayed
-        // entrance (`enterDelay`) under a clipping ancestor lands when its delay ends. Together the new
-        // 1 shows its hold frame, then lands instead of rising.
-        withKnownIssue("core: transitionMotion before insert + enterDelay under a clip") {
-            #expect(ys.prefix(8).allSatisfy { abs($0 - h) < 0.01 }, "the new 1 waits a line below: \(Array(ys.prefix(10)))")
-            #expect(ys[12] < h - 0.5, "then rises: \(Array(ys.prefix(20)))")
-        }
+        #expect(ys.prefix(8).allSatisfy { abs($0 - h) < 0.01 }, "the new 1 waits a line below: \(Array(ys.prefix(10)))")
+        #expect(ys[12] < h - 0.5, "then rises: \(Array(ys.prefix(20)))")
         #expect(zip(ys, ys.dropFirst()).allSatisfy { $1 <= $0 + 1e-3 }, "it only rises: \(Array(ys.prefix(20)))")
         #expect(abs(ys.last!) < 0.05, "and lands on the line")
         #expect(comma.prefix(7).allSatisfy { $0 < 0.01 }, "the comma waits for it: \(Array(comma.prefix(10)))")

@@ -4,12 +4,18 @@ import RuneMotion
 /// What an element presents beyond its rect and opacity, as of the last frame (`Runtime.presentedPose`).
 public struct Pose: Sendable, Equatable {
     public var rotation: Float
+    /// Own presented horizontal and vertical tilt in radians, excluding ancestors.
+    public var rotateX: Float
+    public var rotateY: Float
     public var scale: Float
     public var shadows: [Shadow]
     public var moving: Bool
 
-    public init(rotation: Float, scale: Float, shadows: [Shadow], moving: Bool) {
+    public init(rotation: Float, scale: Float, shadows: [Shadow], moving: Bool,
+                rotateX: Float = 0, rotateY: Float = 0) {
         self.rotation = rotation
+        self.rotateX = rotateX
+        self.rotateY = rotateY
         self.scale = scale
         self.shadows = shadows
         self.moving = moving
@@ -110,6 +116,7 @@ internal struct PoseNodeSnapshot {
     var rect: [Float]
     var opacity: Float
     var rotation: Float
+    var tilt: Vec2
     var scale: Float
     var shadows: [Shadow]
     var moving: Bool
@@ -119,6 +126,7 @@ internal struct RawPoseNodeData {
     var nodeId: NodeId
     var anchorKey: String?
     var rotation: Float
+    var tilt: Vec2
     var scale: Float
     var shadows: [Shadow]
     var ownMoving: Bool
@@ -138,7 +146,9 @@ internal struct NativeFrameInspection {
     var landingHolds: Set<NodeId>
     var elementCount: Int
     var hasInheritedFlags: Bool
-    var a11yMaterialized = true
+    enum PendingDetails { case none, native, reference }
+    var pendingDetails: PendingDetails = .none
+    var a11yMaterialized: Bool { pendingDetails == .none }
     var inheritedFlagsMaterialized = false
     var materialized = false
 }
@@ -195,29 +205,61 @@ extension Runtime {
             let nid = node.nodeId
             let count = min(node.el.shadows.count, Self.maxTrackedShadows)
             let prevCount = shadowTrackCounts[nid] ?? 0
+            let fades = retreatingShadows.isEmpty ? nil : retreatingShadows.removeValue(forKey: nid)
+            if count == 0 && prevCount == 0 && fades == nil { continue }
+            let paintSp = i < specs.count ? specs[i].paintSpring : nil
+            let isFresh = !prevMountedIds.contains(nid)
+            let colorSp = i < specs.count && !cut && !lands && !reducedMotion && !isFresh ? specs[i].colorSpring : nil
+            let prevShadows = prevShadowsById[nid]
+            var retiring: [RetreatingShadow] = []
             if count < prevCount {
                 for k in count..<prevCount {
+                    if let prevShadows, k < prevShadows.count,
+                       let entry = retireShadow(nid, slot: k, previous: prevShadows[k], spring: colorSp) {
+                        retiring.append(entry)
+                    } else {
+                        scene.store.remove(nid, shadowColorProps[k])
+                    }
                     liveStore.remove(nid, Self.shadowGeomProp(k))
                     liveStore.remove(nid, Self.shadowColorProp(k))
                 }
             }
+            if let fades {
+                for entry in fades where entry.slot >= count {
+                    let prop = shadowColorProps[entry.slot]
+                    if let colorSp, colorSp != .none, scene.store.isAnimating(nid, prop) {
+                        retiring.append(entry)
+                    } else {
+                        scene.store.remove(nid, prop)
+                    }
+                }
+            }
+            if !retiring.isEmpty { retreatingShadows[nid] = retiring }
             guard count > 0 else {
                 shadowTrackCounts.removeValue(forKey: nid)
                 continue
             }
-            let paintSp = i < specs.count ? specs[i].paintSpring : nil
-            let isFresh = !prevMountedIds.contains(nid)
-            let prevShadows = prevShadowsById[nid]
             for k in 0..<count {
                 let sh = node.el.shadows[k]
                 let geom = MotionRect(left: sh.x, top: sh.y, right: sh.blur, bottom: sh.spread)
                 let col = sh.color.motionColor
                 let geomProp = Self.shadowGeomProp(k)
                 let colProp = Self.shadowColorProp(k)
-                let insetFlipped = (prevShadows != nil && k < prevShadows!.count)
-                    ? (prevShadows![k].inset != sh.inset)
-                    : false
-                let shouldSnap = cut || lands || isFresh || paintSp == nil || !liveStore.has(nid, geomProp) || insetFlipped
+                let previous = prevShadows.flatMap { k < $0.count ? $0[k] : nil }
+                let fading = fades?.first { $0.slot == k }.flatMap { entry in
+                    scene.store.isAnimating(nid, shadowColorProps[k]) ? entry.shape : nil
+                }
+                commitShadowColor(nid, slot: k, previous: previous, priorFade: fading,
+                                  shadow: sh, isFresh: isFresh, spring: colorSp)
+                let kindChanged = (previous ?? fading).map {
+                    $0.inset != sh.inset || $0.isAlphaCast != sh.isAlphaCast
+                } ?? false
+                if let fading, !kindChanged, !cut, !lands, paintSp != nil {
+                    liveStore.snap(nid, geomProp, to: MotionRect(
+                        left: fading.x, top: fading.y, right: fading.blur, bottom: fading.spread
+                    ))
+                }
+                let shouldSnap = cut || lands || isFresh || paintSp == nil || !liveStore.has(nid, geomProp) || kindChanged
                 if shouldSnap {
                     liveStore.snap(nid, geomProp, to: geom)
                     liveStore.snap(nid, colProp, to: col)
@@ -251,15 +293,12 @@ extension Runtime {
                     out.spread = g.bottom
                 }
             }
-            if let mc = liveStore.get(nid, colProp) {
-                let settled = !liveStore.isMoving(nid, colProp)
-                    && abs(mc.r - sh.color.r) < 1e-3
-                    && abs(mc.g - sh.color.g) < 1e-3
-                    && abs(mc.b - sh.color.b) < 1e-3
-                    && abs(mc.a - sh.color.a) < 1e-3
-                if !settled {
-                    out.color = Color(mc)
+            if let ink = scene.store.get(nid, shadowColorProps[k]) {
+                if scene.store.isAnimating(nid, shadowColorProps[k]) || ink != sh.color.motionColor {
+                    out.color = Color(ink)
                 }
+            } else if let mc = liveStore.get(nid, colProp), liveStore.isMoving(nid, colProp) {
+                out.color = Color(mc)
             }
             return out
         }
@@ -269,12 +308,14 @@ extension Runtime {
         if scene.store.isMoving(nid, Props.ICON_TURN) || brightnessSpringing(nid) {
             return true
         }
+        if hasRetreatingShadows(nid) { return true }
         guard shadowCount > 0, !shadowTrackCounts.isEmpty, shadowTrackCounts[nid] != nil else {
             return false
         }
         let tracked = min(shadowCount, Self.maxTrackedShadows)
         for k in 0..<tracked {
-            if liveStore.isMoving(nid, Self.shadowGeomProp(k)) || liveStore.isMoving(nid, Self.shadowColorProp(k)) {
+            if liveStore.isMoving(nid, Self.shadowGeomProp(k)) || liveStore.isMoving(nid, Self.shadowColorProp(k))
+                || scene.store.isMoving(nid, shadowColorProps[k]) {
                 return true
             }
         }
@@ -282,20 +323,22 @@ extension Runtime {
     }
 
     internal func computeOwnLiveIntent(el: borrowing El<State>) -> (bits: UInt32, motionLive: Bool) {
-        var bits: UInt32 = (el.runtimeExtra("motionGate.motionIntent") as? UInt16).map(UInt32.init) ?? 0
+        // Authored MotionIntent bits belong to the gate, and must not become
+        // live property bits (for example, overshoot is not live position).
+        var bits: UInt32 = 0
         var motionLive = false
-        for b in el.liveBindings where b.spring == nil {
+        for b in el.liveBindings where b.enter == nil {
             switch b.target {
             case .offset:
                 bits |= 1
                 motionLive = true
-            case .scale, .rect:
+            case .scale, .rect, .width, .height, .widthFrac, .heightFrac, .rotation, .rotateY, .rotateX:
                 bits |= 1 | 2
                 motionLive = true
             case .opacity:
                 bits |= 4
                 motionLive = true
-            case .blur, .trim, .fill, .textColor, .borderColor, .shadowColor, .gradientTop, .gradientBottom:
+            case .conicAngle, .dashPhase, .iconProgress, .blur, .motionBlur, .motionBlurAffine, .trim, .fill, .textColor, .borderColor, .shadowColor, .gradientTop, .gradientBottom:
                 break
             }
         }
@@ -307,7 +350,7 @@ extension Runtime {
         var cur = snap.parentIndex
         while let pIdx = cur, flatNodes.indices.contains(pIdx) {
             if flatNodes[pIdx].el.hoverBg != nil || flatNodes[pIdx].el.isHoverGroup {
-                let hc = flatNodes[pIdx].el.hoverMotionSpec ?? hoverCurvesById[flatNodes[pIdx].nodeId]
+                let hc = hoverCurvesById[flatNodes[pIdx].nodeId] ?? flatNodes[pIdx].el.hoverMotionSpec
                 if let hc, case .instant = hc.enter.curve {
                     return true
                 }
@@ -347,17 +390,15 @@ extension Runtime {
     }
 
     internal func inspectPaintedNode(
-        _ snap: borrowing FlatNode, el: borrowing El<State>, rotation: Float, scale: Float, shadows: [Shadow], liveShadowColor: Color?,
-        spatialMoving: Bool, flightTarget: Bool, inFlight: Bool, growthMoving: Bool? = nil
+        _ snap: borrowing FlatNode, el: borrowing El<State>, rotation: Float, tilt: Vec2, scale: Float, shadows: [Shadow], liveShadowColor: Color?,
+        loopAlphaApplied: Bool = true, spatialMoving: Bool, flightTarget: Bool, inFlight: Bool, growthMoving: Bool? = nil
     ) -> RawPoseNodeData {
         var nodeLoopPhase: Double?
         var ownLoopActive = false
         if let track = loopRuntime.tracks[snap.nodeId] {
             let nodeTime = scene.store.nodeTime(snap.nodeId)
-            let sequence: Bool
-            if case .sequence = el.loopingSpec?.kind { sequence = true } else { sequence = false }
-            nodeLoopPhase = reducedMotion && !sequence ? 0 : track.phase(at: nodeTime)
-            ownLoopActive = !reducedMotion && track.isActive(at: nodeTime)
+            nodeLoopPhase = track.held(reducedMotion) && !track.isFinite ? 0 : track.phase(at: nodeTime)
+            ownLoopActive = track.runs(at: nodeTime, reducedMotion: reducedMotion)
         }
         let isOwnScrollGliding = !el.layout.scrollAxes.isEmpty
             && (scrollGlidingPaths.contains(snap.path) || scrollStore.isMoving(NodeId.hash("scroll:" + snap.path), Props.SCROLL))
@@ -385,11 +426,17 @@ extension Runtime {
             && el.iconPayload == nil
 
         var paintedShadows = shadows
-        if let liveShadowColor, !paintedShadows.isEmpty { paintedShadows[0].color = liveShadowColor }
+        if !el.shadows.isEmpty, let first = shadows.first, liveShadowColor != nil || !loopAlphaApplied {
+            // The software path already poses authored colors. Live ink always replaces
+            // that source before the loop's alpha multiplier.
+            let ink = (liveShadowColor ?? first.color).scaleAlpha(shadowLoopAlpha(snap.nodeId, 0))
+            if ink != first.color { paintedShadows[0].color = ink }
+        }
         return RawPoseNodeData(
             nodeId: snap.nodeId,
             anchorKey: el.anchor?.key,
             rotation: rotation,
+            tilt: tilt,
             scale: scale,
             shadows: paintedShadows,
             ownMoving: nodeOwnMoving || isOwnScrollGliding,
@@ -516,6 +563,7 @@ extension Runtime {
                 rect: reportedRect,
                 opacity: info.opacity,
                 rotation: raw?.rotation ?? 0,
+                tilt: raw?.tilt ?? .zero,
                 scale: raw?.scale ?? info.scale,
                 shadows: raw?.shadows ?? [],
                 moving: info.moving
@@ -577,34 +625,55 @@ extension Runtime {
         nativeInspection?.materialized = motionElements
     }
 
-    private func nativeInfoIndex(_ selector: String, count: Int) -> Int? {
-        if !selector.utf8.contains(0x2f),
-           let exact = reportedElementIndex(count: count, where: { matchesAuthoredKey($0.key, selector) }) {
-            return exact
+    /// Reports follow paint order. An exit in a former parent can precede a
+    /// newly mounted element with the same key. Prefer the live match, retaining
+    /// the exit for qualified selectors and queries after removal.
+    private func presentedIndex(_ selector: String) -> Int? {
+        let qualified = selector.utf8.contains(0x2f)
+        func matches(_ path: String, _ key: String?) -> Bool {
+            qualified ? selectsElementSelector(selector, path: path, key: key) : matchesAuthoredKey(key, selector)
         }
-        return reportedElementIndex(count: count) { selectsElementSelector(selector, path: $0.path, key: $0.key) }
+        if let snapshot = nativeInspection {
+            var hasExit = false
+            let live = reportedElementIndex(count: snapshot.elementCount) { identity in
+                guard matches(identity.path, identity.key) else { return false }
+                if identity.exiting { hasExit = true; return false }
+                return true
+            }
+            if live != nil || !hasExit { return live }
+            return reportedElementIndex(count: snapshot.elementCount) { matches($0.path, $0.key) }
+        }
+        var exit: Int?
+        for i in lastPoseNodes.indices {
+            let pose = lastPoseNodes[i]
+            guard matches(pose.path, pose.key) else { continue }
+            if lastMotionElements[i].flags & MotionElement.EXITING == 0 { return i }
+            if exit == nil { exit = i }
+        }
+        return exit
     }
 
     /// Drawn `[x, y, w, h]` in points and effective opacity (ancestors included) of the element
     /// matching `key`, exiting or not, as of the last frame (`elements.rs:406`).
     public func presented(_ key: String) -> (rect: [Float], opacity: Float)? {
-        if let nativeInspection {
-            guard let index = nativeInfoIndex(key, count: nativeInspection.elementCount) else { return nil }
+        syncRetainedHitsForInput()
+        guard let index = presentedIndex(key) else { return nil }
+        if nativeInspection != nil {
             let info = reportedElement(at: index)
             return (info.rect, info.opacity)
         }
-        let exact = key.utf8.contains(0x2f) ? nil : lastPoseNodes.first { matchesAuthoredKey($0.key, key) }
-        guard let matched = exact ?? lastPoseNodes.first(where: {
-            selectsElementSelector(key, path: $0.path, key: $0.key)
-        }) else { return nil }
+        let matched = lastPoseNodes[index]
+        if retainedPaint?.projected != nil, let rect = presentedRectByPath[matched.path] {
+            return (LayoutReadConstants.rectArray(rect), hitGeometryByPath[matched.path]?.opacity ?? matched.opacity)
+        }
         return (matched.rect, matched.opacity)
     }
 
     /// The presented rotation, scale, and shadows of the element matching `key`, exiting or not,
     /// as of the last frame, and whether any spring or decorative loop still moves them (`elements.rs:497`).
     public func presentedPose(_ key: String) -> Pose? {
+        guard let index = presentedIndex(key) else { return nil }
         if let snapshot = nativeInspection, !snapshot.materialized {
-            guard let index = nativeInfoIndex(key, count: snapshot.elementCount) else { return nil }
             let node = reportedElement(at: index)
             let raw = snapshot.rawPoseByPath[node.path]
             var moving = node.moving || raw?.ownMoving == true
@@ -624,21 +693,16 @@ extension Runtime {
                     }) { cursor = target }
                 }
             }
-            return Pose(rotation: raw?.rotation ?? 0, scale: node.scale, shadows: raw?.shadows ?? [], moving: moving)
+            return Pose(rotation: raw?.rotation ?? 0, scale: node.scale, shadows: raw?.shadows ?? [],
+                        moving: moving, rotateX: raw?.tilt.x ?? 0, rotateY: raw?.tilt.y ?? 0)
         }
-        let matched: PoseNodeSnapshot?
-        if !key.utf8.contains(0x2f) {
-            matched = lastPoseNodes.first(where: { matchesAuthoredKey($0.key, key) })
-                ?? lastPoseNodes.first(where: { selectsElementSelector(key, path: $0.path, key: $0.key) })
-        } else {
-            matched = lastPoseNodes.first(where: { selectsElementSelector(key, path: $0.path, key: $0.key) })
-        }
-        guard let snap = matched else { return nil }
+        let snap = lastPoseNodes[index]
         return Pose(
             rotation: snap.rotation,
             scale: snap.scale,
             shadows: snap.shadows,
-            moving: snap.moving
+            moving: snap.moving,
+            rotateX: snap.tilt.x, rotateY: snap.tilt.y
         )
     }
 
@@ -676,15 +740,29 @@ extension Runtime {
     /// Switches the sans and monospace slots for this window. Other windows on this thread
     /// take up the choice on their next frame (`Runtime::set_font_families`).
     public func setFontFamilies(_ sans: String, _ mono: String) {
-        if textSystem.chooseWindowFontFamilies(sans: sans, mono: mono) {
+        let changed = textSystem.isIsolated
+            ? textSystem.setFamilies(sans: sans, mono: mono)
+            : textSystem.chooseWindowFontFamilies(sans: sans, mono: mono)
+        if changed {
             invalidateFontFamilyLayout(at: currentTime)
         }
     }
 
+    /// The host changed the scale or metrics of this window's text provider.
+    /// Preserve the currently presented layout until the next commit, while
+    /// invalidating memoized views and intrinsic leaf measurements together.
+    public func invalidateTextMeasurements() {
+        textSystem.invalidateMeasurements()
+        invalidateFontFamilyLayout(at: currentTime)
+    }
+
     internal func invalidateFontFamilyLayout(at now: Double) {
-        memo.clear()
+        clearMemo()
         retainedLayout = RetainedLayoutCoordinator()
-        dirtyCommit(at: now)
+        // A provider can change the metrics of an otherwise identical tree.
+        // Reflow on the same frame as the new runs, just like a viewport resize.
+        dirtyCommit(at: now, why: CommitWhy.dirty | CommitWhy.relayout)
+        userResizeNeedsCut = true
     }
 
     /// Current sans and mono font family slot strings (`Runtime::font_families`).

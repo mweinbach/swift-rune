@@ -8,6 +8,20 @@ import Foundation
 
 // `ResizeEdges` itself lives in Runtime/ResizeEdges.swift (S1); this file adds the S3 builders.
 
+public extension WindowOptions {
+    func resizeEdges(_ edges: ResizeEdges) -> ConfiguredWindowOptions {
+        ConfiguredWindowOptions(options: self).resizeEdges(edges)
+    }
+}
+
+public extension ConfiguredWindowOptions {
+    func resizeEdges(_ edges: ResizeEdges) -> Self {
+        var copy = self
+        copy.resizeEdgesOverride = edges
+        return copy
+    }
+}
+
 public extension App {
     /// Controls whether Rune adds interior pointer resize bands inside this window's edges when
     /// the Wayland compositor draws server-side decorations (`App::resize_edges`). Defaults to
@@ -25,6 +39,7 @@ public extension AppWindowSpec {
     /// `App.resizeEdges` (`WindowSpec::resize_edges`).
     func resizeEdges(_ edges: ResizeEdges) -> AppWindowSpec<State> {
         var copy = self
+        copy.resizeEdgesValue = edges
         #if os(Windows) || os(Linux) || os(macOS)
         if var builder = copy.desktopBuilder {
             builder.resizeEdgesValue = edges

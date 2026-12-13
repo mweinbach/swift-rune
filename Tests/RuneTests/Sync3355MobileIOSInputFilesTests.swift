@@ -131,6 +131,8 @@ struct Sync3355MobileIOSInputFilesTests {
         let provider = IOSSecurityScopedFileHandleProvider(scopeGuard: g)
         let handle = RuneFileHandle(name: g.displayName, path: g.path, provider: provider)
         #expect(try handle.readData() == Data("hello".utf8))
+        #expect(try handle.readRangeBytes(offset: 1, length: 3) == Data("ell".utf8))
+        #expect(try handle.readRangeBytes(offset: 9, length: 1).isEmpty)
         try handle.writeData(Data("bye".utf8))
         #expect(try Data(contentsOf: file) == Data("bye".utf8))
         #expect(provider.size == 3)

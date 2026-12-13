@@ -67,8 +67,9 @@ struct CanvasWheelParityTests {
         #expect(e.x == 30 && e.y == 40 && e.mods == cmd && e.precise == true, "the pointer in the canvas's own points")
         #expect(app.yOf("canvas") == 50, "the page didn't scroll")
 
-        // The gesture stays the canvas's when the pointer leaves it, as a scroll keeps its axis.
-        app.wheelXY(150, 280, 0, -30)
+        // Moving out of the canvas retains the gesture while modifiers stay
+        // unchanged. A modifier change now starts a separate unphased run.
+        app.wheelEvent(WheelEvent(dy: -30, precise: false, mods: cmd, x: 150, y: 280))
         app.frame(1.0 / 60.0)
         #expect(app.rt.state.pan.1 == -50)
         #expect(app.yOf("canvas") == 50)

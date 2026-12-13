@@ -4,11 +4,13 @@
 #include <SDL2/SDL_syswm.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef SDL_VIDEO_DRIVER_X11
 #include <X11/Xlib-xcb.h>
 #include <X11/Xatom.h>
+#include <X11/Xutil.h>
 #include <X11/extensions/shape.h>
 #include <xcb/xcb.h>
 #endif
@@ -22,9 +24,110 @@ static SDL_Window *native_window(RuneLinuxWindow *host, SDL_SysWMinfo *info) {
     return window && SDL_GetWindowWMInfo(window, info) ? window : NULL;
 }
 
+int rune_linux_native_handles(RuneLinuxWindow *host, RuneLinuxNativeHandles *out) {
+    if (!out) return 0;
+    *out = (RuneLinuxNativeHandles){0};
+    SDL_SysWMinfo info = {0};
+    if (!native_window(host, &info)) return 0;
+#ifdef SDL_VIDEO_DRIVER_WAYLAND
+    if (info.subsystem == SDL_SYSWM_WAYLAND) {
+        out->display = info.info.wl.display;
+        out->surface = info.info.wl.surface;
+        return out->display && out->surface;
+    }
+#endif
 #ifdef SDL_VIDEO_DRIVER_X11
-static int x11_placement(SDL_Window *window, const SDL_SysWMinfo *info, RuneLinuxPlacement *out,
-                         uint32_t *outer_width, uint32_t *outer_height) {
+    if (info.subsystem == SDL_SYSWM_X11) {
+        Display *display = info.info.x11.display;
+        Window xid = info.info.x11.window;
+        XWindowAttributes attributes;
+        if (!display || !xid || !XGetWindowAttributes(display, xid, &attributes)) return 0;
+        out->display = display;
+        out->xid = xid;
+        out->screen = XScreenNumberOfScreen(attributes.screen);
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+void rune_linux_sync_aspect_hint(SDL_Window *window, int numerator, int denominator) {
+#ifdef SDL_VIDEO_DRIVER_X11
+    SDL_SysWMinfo info = {0};
+    SDL_VERSION(&info.version);
+    if (!window || !SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_X11) return;
+    Display *display = info.info.x11.display;
+    Window xid = info.info.x11.window;
+    XSizeHints hints = {0};
+    long supplied = 0;
+    // SDL owns the other hints, notably the fixed startup dimensions of a
+    // floating window and its true tracking limits after first presentation.
+    XGetWMNormalHints(display, xid, &hints, &supplied);
+    if (numerator > 0 && denominator > 0) {
+        hints.flags |= PAspect;
+        hints.min_aspect.x = hints.max_aspect.x = numerator;
+        hints.min_aspect.y = hints.max_aspect.y = denominator;
+    } else {
+        if (!(hints.flags & PAspect)) return;
+        hints.flags &= ~PAspect;
+    }
+    XSetWMNormalHints(display, xid, &hints);
+    XFlush(display);
+#else
+    (void)window; (void)numerator; (void)denominator;
+#endif
+}
+
+int rune_linux_display_error(RuneLinuxWindow *host, char *message, size_t capacity) {
+    if (!message || !capacity) return 0;
+    message[0] = 0;
+#ifdef SDL_VIDEO_DRIVER_WAYLAND
+    SDL_SysWMinfo info = {0};
+    if (!native_window(host, &info) || info.subsystem != SDL_SYSWM_WAYLAND) return 0;
+    struct wl_display *display = info.info.wl.display;
+    if (!display) return 0;
+    int code = wl_display_get_error(display);
+    if (!code) return 0;
+    if (code == EPROTO) {
+        const struct wl_interface *type = NULL;
+        uint32_t id = 0;
+        uint32_t reason = wl_display_get_protocol_error(display, &type, &id);
+        if (type && type->name) {
+            snprintf(message, capacity, "Protocol error %u on object %s@%u", reason, type->name, id);
+            return code;
+        }
+    }
+    snprintf(message, capacity, "%s (os error %d)", strerror(code), code);
+    return code;
+#else
+    (void)host;
+    return 0;
+#endif
+}
+
+// SDL2 may only update the legacy WM_NAME when the locale cannot
+// represent the title. A stale _NET_WM_NAME takes priority in modern WMs.
+void rune_linux_sync_utf8_title(SDL_Window *window, const char *title) {
+#ifdef SDL_VIDEO_DRIVER_X11
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_X11) return;
+    Display *display = info.info.x11.display;
+    size_t length = strlen(title);
+    if (length > INT_MAX) return;
+    XChangeProperty(display, info.info.x11.window, XInternAtom(display, "_NET_WM_NAME", False),
+                    XInternAtom(display, "UTF8_STRING", False), 8, PropModeReplace,
+                    (const unsigned char *)title, (int)length);
+    XFlush(display);
+#else
+    (void)window;
+    (void)title;
+#endif
+}
+
+#ifdef SDL_VIDEO_DRIVER_X11
+static int x11_frame_bounds(SDL_Window *window, const SDL_SysWMinfo *info, RuneLinuxPlacement *out,
+                            uint32_t *outer_width, uint32_t *outer_height) {
     Display *display = info->info.x11.display;
     Window client = info->info.x11.window, child;
     XWindowAttributes attrs;
@@ -66,6 +169,12 @@ static int x11_placement(SDL_Window *window, const SDL_SysWMinfo *info, RuneLinu
     if (outer_height) *outer_height = (uint32_t)height;
     out->width = (uint32_t)attrs.width;
     out->height = (uint32_t)attrs.height;
+    return 1;
+}
+
+static int x11_placement(SDL_Window *window, const SDL_SysWMinfo *info, RuneLinuxPlacement *out,
+                         uint32_t *outer_width, uint32_t *outer_height) {
+    if (!x11_frame_bounds(window, info, out, outer_width, outer_height)) return 0;
     Uint32 flags = SDL_GetWindowFlags(window);
     out->maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
     out->minimized = (flags & SDL_WINDOW_MINIMIZED) != 0;
@@ -359,20 +468,101 @@ int rune_linux_content_origin(RuneLinuxWindow *host, int32_t *x, int32_t *y, int
 }
 
 void rune_linux_set_position(RuneLinuxWindow *host, int x, int y) {
-    SDL_Window *window = SDL_GetWindowFromID(rune_linux_id(host));
+    SDL_Window *window = host ? SDL_GetWindowFromID(rune_linux_id(host)) : NULL;
+    if (!window) return;
     int top = 0, left = 0;
-    if (SDL_GetWindowBordersSize(window, &top, &left, NULL, NULL) == 0) {
-        // SDL's X11 backend subtracts its own cached border extents before the
-        // move. A reparenting WM can expose a frame to XQueryTree but no SDL extents.
-        int64_t cx = (int64_t)x + left;
-        int64_t cy = (int64_t)y + top;
-        x = (int)SDL_clamp(cx, INT_MIN, INT_MAX);
-        y = (int)SDL_clamp(cy, INT_MIN, INT_MAX);
+    if (SDL_GetWindowBordersSize(window, &top, &left, NULL, NULL) < 0) top = left = 0;
+#ifdef SDL_VIDEO_DRIVER_X11
+    // SDL expects a client origin. Some window managers reparent the
+    // client without publishing frame extents. Measure the same offset
+    // used by the placement getter in that case.
+    if (!top && !left && (SDL_GetWindowFlags(window) & SDL_WINDOW_SHOWN)) {
+        SDL_SysWMinfo info = {0};
+        SDL_VERSION(&info.version);
+        RuneLinuxPlacement bounds;
+        if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_X11 &&
+            x11_frame_bounds(window, &info, &bounds, NULL, NULL)) {
+            left = bounds.content_x - bounds.x;
+            top = bounds.content_y - bounds.y;
+        }
     }
-    SDL_SetWindowPosition(window, x, y);
+#endif
+    int64_t cx = (int64_t)x + left;
+    int64_t cy = (int64_t)y + top;
+    SDL_SetWindowPosition(window, (int)SDL_clamp(cx, INT_MIN, INT_MAX), (int)SDL_clamp(cy, INT_MIN, INT_MAX));
 }
 
-int rune_linux_click_through(RuneLinuxWindow *host, int on) {
+float rune_linux_content_corner_radius(RuneLinuxWindow *host) {
+#ifdef SDL_VIDEO_DRIVER_WAYLAND
+    SDL_Window *window = host ? SDL_GetWindowFromID(rune_linux_id(host)) : NULL;
+    if (!window || SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") != 0) return 0;
+    Uint32 flags = SDL_GetWindowFlags(window);
+    if (flags & (SDL_WINDOW_BORDERLESS | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)) return 0;
+    // The frame plugin owns the header. An undecorated or server-decorated
+    // window has no client content arc. Do not infer decorations just from
+    // the availability of the Wayland driver or libdecor on the machine.
+    int top = 0;
+    if (SDL_GetWindowBordersSize(window, &top, NULL, NULL, NULL) < 0 || top <= 0) return 0;
+    int width = 0, height = 0;
+    SDL_GetWindowSize(window, &width, &height);
+    SDL_Rect usable;
+    int display = SDL_GetWindowDisplayIndex(window);
+    if (display >= 0 && SDL_GetDisplayUsableBounds(display, &usable) == 0 &&
+        (width >= usable.w || height + top >= usable.h)) return 0;
+    // Ten-point Adwaita corner less the one-point visible border.
+    return (float)SDL_min(9, SDL_min(width / 2, height));
+#else
+    (void)host;
+    return 0;
+#endif
+}
+
+// The hints take effect with the next buffer. Use the full positive range
+// on Wayland so that a resize never leaves a stale size-dependent region.
+bool rune_linux_surface_transparent(RuneLinuxWindow *host, bool transparent) {
+    SDL_SysWMinfo info = {0};
+    if (!native_window(host, &info)) return false;
+#ifdef SDL_VIDEO_DRIVER_WAYLAND
+    if (info.subsystem == SDL_SYSWM_WAYLAND && info.info.wl.surface) {
+        struct wl_region *opaque = transparent ? NULL : make_empty_region(info.info.wl.display);
+        if (opaque) {
+            int radius = (int)rune_linux_content_corner_radius(host);
+            if (radius > 0) {
+                int width, height;
+                SDL_GetWindowSize(SDL_GetWindowFromID(rune_linux_id(host)), &width, &height);
+                if (height > radius) wl_region_add(opaque, 0, 0, width, height - radius);
+                if (width > 2 * radius) wl_region_add(opaque, radius, height - radius, width - 2 * radius, radius);
+            } else {
+                wl_region_add(opaque, 0, 0, INT32_MAX, INT32_MAX);
+            }
+        }
+        wl_surface_set_opaque_region(info.info.wl.surface, opaque);
+        if (opaque) wl_region_destroy(opaque);
+        return true;
+    }
+#endif
+#ifdef SDL_VIDEO_DRIVER_X11
+    if (info.subsystem == SDL_SYSWM_X11) {
+        Display *display = info.info.x11.display;
+        Window id = info.info.x11.window;
+        XWindowAttributes attributes;
+        if (!XGetWindowAttributes(display, id, &attributes)) return false;
+        if (transparent && attributes.depth != 32) return false;
+        Atom opaque = XInternAtom(display, "_NET_WM_OPAQUE_REGION", False);
+        if (transparent) {
+            XDeleteProperty(display, id, opaque);
+        } else {
+            unsigned long region[] = {0, 0, (unsigned long)attributes.width, (unsigned long)attributes.height};
+            XChangeProperty(display, id, opaque, XA_CARDINAL, 32, PropModeReplace,
+                            (const unsigned char *)region, 4);
+        }
+        return true;
+    }
+#endif
+    return !transparent;
+}
+
+int rune_linux_set_input_region(RuneLinuxWindow *host, int on) {
     SDL_SysWMinfo info = {0};
     SDL_Window *window = native_window(host, &info);
     if (!window) return 0;

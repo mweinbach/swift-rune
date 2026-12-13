@@ -6,6 +6,10 @@ public struct Eps: Sendable, Equatable {
     public var pos: Float
     public var vel: Float
 
+    init(position: Float) {
+        self.init(pos: position, vel: .infinity)
+    }
+
     @inlinable
     public init(pos: Float, vel: Float) {
         self.pos = pos
@@ -104,8 +108,9 @@ public struct Layer: Sendable, Equatable {
             let w = 1.0 - u
             let g = tau * w * w
             let dg = w * (1.0 - 3.0 * u)
-            let off = a * (1.0 - easing.sample(u)) + v0 * g
-            let vel = -a * easing.derivative(u) / duration + v0 * dg
+            let (value, slope) = easing.evalWithSlope(u)
+            let off = a * (1.0 - value) + v0 * g
+            let vel = -a * slope / duration + v0 * dg
             return (off, vel)
 
         case let .poly(duration, c0, c1, c2, c3):
@@ -206,6 +211,24 @@ public struct Layer: Sendable, Equatable {
         return Layer(t0: t0, end: .infinity, kind: kind)
     }
 
+    /// The original endpoints survive each reversal, so repeated flips never
+    /// compound the shortening. Use Double differences for opposite Float extrema.
+    static func proportionalTween(
+        duration: Float, inFlight: Bool, origin: Float, oldTarget: Float, x: Float, target: Float
+    ) -> (duration: Float, origin: Float) {
+        guard duration > 0 else { return (0, target) }
+        let span = Double(oldTarget) - Double(origin)
+        let delta = Double(target) - Double(x)
+        guard inFlight, span.isFinite, span != 0,
+              target == origin || span * delta < 0 else { return (duration, x) }
+        let ratio = abs(delta / span)
+        if ratio < 1 {
+            let fraction = Float(ratio)
+            return (fraction == 0 ? 0 : duration * fraction, oldTarget)
+        }
+        return (duration, target == origin && ratio.isFinite ? oldTarget : x)
+    }
+
     public static func tween(
         duration: Float,
         easing: Easing,
@@ -213,7 +236,7 @@ public struct Layer: Sendable, Equatable {
         offset: Float,
         velocity: Float
     ) -> Layer {
-        if duration <= 0 || (offset == 0 && velocity == 0) {
+        if duration <= 0 || !(1 / duration).isFinite || (offset == 0 && velocity == 0) {
             return .rest
         }
         return Layer(
@@ -230,9 +253,12 @@ public struct Layer: Sendable, Equatable {
             return .rest
         }
         let a = -v0 / k
-        let tp = log(Double(abs(a) / eps.pos))
-        let tv = log(Double(abs(v0) / eps.vel))
-        let dur = min(max(max(tp, tv) / Double(k), 0.0), maxSettle)
+        var tau = log(Double(abs(a)) / Double(eps.pos))
+        if eps.vel.isFinite {
+            tau = max(tau, log(Double(abs(v0)) / Double(eps.vel)))
+        }
+        let time = tau / Double(k)
+        let dur = time.isNaN ? maxSettle : min(max(time, 0), maxSettle)
         return Layer(t0: t0, end: t0 + dur, kind: .decay(rate: k, a: a))
     }
 
@@ -296,9 +322,9 @@ public struct Layer: Sendable, Equatable {
         switch kind {
         case let .under(sigma, _, a, b, c, d):
             let s = Double(sigma)
-            let tp = log(hypot(Double(a), Double(b)) / ep)
-            let tv = log(hypot(Double(c), Double(d)) / ev)
-            t = max(tp, tv) / s
+            var tau = log(hypot(Double(a), Double(b)) / ep)
+            if ev.isFinite { tau = max(tau, log(hypot(Double(c), Double(d)) / ev)) }
+            t = tau / s
         case let .critical(omega, a, b, c, d):
             let w = Double(omega)
             let da = Double(a), db = Double(b), dc = Double(c), dd = Double(d)
@@ -308,21 +334,34 @@ public struct Layer: Sendable, Equatable {
                 return max(at(tau), ext > tau ? at(ext) : 0.0)
             }
             t = Self.bisect(scale: 1.0 / w) { tau in
-                tail(da, db, tau) <= ep && tail(dc, dd, tau) <= ev
+                tail(da, db, tau) <= ep && (!ev.isFinite || tail(dc, dd, tau) <= ev)
             }
         case let .over(r1, r2, c1, c2):
             let dr1 = Double(r1), dr2 = Double(r2), dc1 = Double(c1), dc2 = Double(c2)
+            // A sum of two decaying exponentials can have one stationary
+            // point. Include that future peak so cancellation near a zero
+            // crossing never lets the lane settle prematurely.
+            func tail(_ a: Double, _ b: Double, _ tau: Double) -> Double {
+                func at(_ x: Double) -> Double {
+                    abs(a * Foundation.exp(dr1 * x) + b * Foundation.exp(dr2 * x))
+                }
+                var peak = at(tau)
+                if a != 0, b != 0, dr1 < 0, dr2 < dr1 {
+                    let ratio = -(b * dr2) / (a * dr1)
+                    if ratio > 0, ratio.isFinite {
+                        let ext = log(ratio) / (dr1 - dr2)
+                        if ext > tau { peak = max(peak, at(ext)) }
+                    }
+                }
+                return peak
+            }
             t = Self.bisect(scale: -1.0 / dr1) { tau in
-                let e1 = Foundation.exp(dr1 * tau)
-                let e2 = Foundation.exp(dr2 * tau)
-                let env = abs(dc1) * e1 + abs(dc2) * e2
-                let envv = abs(dc1 * dr1) * e1 + abs(dc2 * dr2) * e2
-                return env <= ep && envv <= ev
+                tail(dc1, dc2, tau) <= ep && (!ev.isFinite || tail(dc1 * dr1, dc2 * dr2, tau) <= ev)
             }
         default:
             t = 0.0
         }
-        return t.isFinite ? min(max(t, 0.0), Self.maxSettle) : Self.maxSettle
+        return t.isNaN ? Self.maxSettle : min(max(t, 0.0), Self.maxSettle)
     }
 
     private static func bisect(scale: Double, ok: (Double) -> Bool) -> Double {

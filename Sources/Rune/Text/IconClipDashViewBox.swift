@@ -829,6 +829,7 @@ public enum SVGStrokeDash: Sendable {
     public static let maxDashArray = 32
     public static let maxDashVal: Float = 65_536.0
     public static let maxDashSegments = 2048
+    public static let maxDashSubdivisions = 8192
 
     /// Normalized SVG `stroke-dasharray`: empty means `none`, otherwise even count `2...32`.
     public struct DashArray: Sendable, Equatable, Hashable {
@@ -875,7 +876,7 @@ public enum SVGStrokeDash: Sendable {
         let resolved: Float
         if s.hasSuffix("%") {
             guard let pct = Float(s.dropLast().trimmingCharacters(in: .whitespaces)), pct.isFinite else { return nil }
-            resolved = pct * 0.01 * diagonal
+            resolved = pct * (diagonal / 100.0)
         } else {
             let trimmed = s.hasSuffix("px") ? String(s.dropLast(2)) : s
             guard let v = Float(trimmed.trimmingCharacters(in: .whitespaces)), v.isFinite else { return nil }
@@ -887,56 +888,105 @@ public enum SVGStrokeDash: Sendable {
     }
 
     /// Parses `stroke-dasharray`, repeating odd-length lists to even length and capping at 32 entries.
-    public static func parseDashArray(_ raw: String, diagonal: Float) -> DashArray? {
+    public static func parseDashArray(
+        _ raw: String, diagonal: Float, isDelta: Bool = false
+    ) -> DashArray? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.lowercased() == "none" {
-            return DashArray.none
-        }
-        let tokens = trimmed
-            .replacingOccurrences(of: ",", with: " ")
-            .split(whereSeparator: { $0.isWhitespace })
-        guard !tokens.isEmpty else { return DashArray.none }
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "none" { return isDelta ? nil : DashArray.none }
         var vals: [Float] = []
-        for tok in tokens {
-            guard let v = parseLength(String(tok), diagonal: diagonal, allowNegative: false) else {
-                return nil
+        var afterComma = false
+        let bytes = trimmed.utf8
+        var i = bytes.startIndex
+        while i != bytes.endIndex {
+            let byte = bytes[i]
+            if byte == 44 {
+                guard !afterComma, !vals.isEmpty else { return nil }
+                afterComma = true
+                bytes.formIndex(after: &i)
+            } else if byte == 32 || (9...13).contains(byte) {
+                bytes.formIndex(after: &i)
+            } else {
+                guard vals.count < maxDashArray else { return nil }
+                let start = i
+                while i != bytes.endIndex && bytes[i] != 44 && bytes[i] != 32 && !(9...13).contains(bytes[i]) {
+                    bytes.formIndex(after: &i)
+                }
+                let token = String(decoding: bytes[start..<i], as: UTF8.self)
+                guard let v = parseLength(token, diagonal: diagonal, allowNegative: isDelta) else { return nil }
+                vals.append(v)
+                afterComma = false
             }
-            vals.append(v)
-            if vals.count > maxDashArray { return nil }
         }
-        if vals.count % 2 == 1 {
-            guard vals.count * 2 <= maxDashArray else { return nil }
-            vals.append(contentsOf: vals)
+        guard !afterComma, !vals.isEmpty else { return nil }
+        if !vals.count.isMultiple(of: 2) {
+            guard vals.count <= maxDashArray / 2 else { return nil }
+            vals += vals
         }
         return DashArray(values: vals)
     }
 
-    /// Parses `stroke-dashoffset`.
     public static func parseDashOffset(_ raw: String, diagonal: Float) -> Float? {
         parseLength(raw, diagonal: diagonal, allowNegative: true)
     }
 
-    /// Interpolates two dash arrays for SMIL animation (`dash.rs`): repeats mismatched even lists to
-    /// their LCM (within `maxDashArray`), falling back to a discrete midpoint step otherwise.
-    public static func interpolate(_ a: DashArray, _ b: DashArray, t: Float) -> DashArray {
-        let clampedT = min(max(t, 0), 1)
-        if a.isNone || b.isNone {
-            return clampedT < 0.5 ? a : b
+    /// Repeat shorter dash lists to matching period. A pair whose common period
+    /// exceeds the fixed SVG limit switches discretely, as does the keyword none.
+    private static func commonPeriod(_ a: DashArray, _ b: DashArray) -> Int? {
+        guard (1...maxDashArray).contains(a.values.count),
+              (1...maxDashArray).contains(b.values.count) else { return nil }
+        let period = lcm(a.values.count, b.values.count)
+        return period <= maxDashArray ? period : nil
+    }
+
+    internal static func equivalent(_ a: DashArray, _ b: DashArray) -> Bool {
+        if a.isNone && b.isNone { return true }
+        guard let n = commonPeriod(a, b) else { return false }
+        return (0..<n).allSatisfy {
+            abs(a.values[$0 % a.values.count] - b.values[$0 % b.values.count]) <= 1e-6
         }
-        let la = a.values.count
-        let lb = b.values.count
-        let lcmLen = lcm(la, lb)
-        guard lcmLen <= maxDashArray else {
-            return clampedT < 0.5 ? a : b
+    }
+
+    internal static func distance(_ a: DashArray, _ b: DashArray) -> Float {
+        guard let n = commonPeriod(a, b) else { return 0 }
+        var sum: Float = 0
+        for i in 0..<n {
+            let d = b.values[i % b.values.count] - a.values[i % a.values.count]
+            sum += d * d
         }
-        var out: [Float] = []
-        out.reserveCapacity(lcmLen)
-        for i in 0..<lcmLen {
-            let va = a.values[i % la]
-            let vb = b.values[i % lb]
-            out.append(max(0, va + (vb - va) * clampedT))
+        return sum.squareRoot()
+    }
+
+    public static func interpolate(
+        _ a: DashArray, _ b: DashArray, t: Float, isDelta: Bool = false
+    ) -> DashArray {
+        let fraction = min(max(t, 0), 1)
+        guard let n = commonPeriod(a, b) else { return fraction < 0.5 ? a : b }
+        let lower = isDelta ? -maxDashVal : 0
+        var values = [Float]()
+        values.reserveCapacity(n)
+        for i in 0..<n {
+            let from = a.values[i % a.values.count]
+            let to = b.values[i % b.values.count]
+            let value = from + (to - from) * fraction
+            values.append(min(max(value.isFinite ? value : to, lower), maxDashVal))
         }
-        return DashArray(values: out)
+        return DashArray(values: values)
+    }
+
+    internal static func adding(
+        _ base: DashArray, _ delta: DashArray, clampNonnegative: Bool
+    ) -> DashArray? {
+        guard let n = commonPeriod(base, delta) else { return nil }
+        let lower = clampNonnegative ? 0 : -maxDashVal
+        var values = [Float]()
+        values.reserveCapacity(n)
+        for i in 0..<n {
+            let value = base.values[i % base.values.count] + delta.values[i % delta.values.count]
+            guard value.isFinite else { return nil }
+            values.append(min(max(value, lower), maxDashVal))
+        }
+        return DashArray(values: values)
     }
 
     private static func gcd(_ a: Int, _ b: Int) -> Int {
@@ -955,205 +1005,209 @@ public enum SVGStrokeDash: Sendable {
         case dashed([GEl])
     }
 
-    /// Measures flattened path arc length for `pathLength` scaling (`dash::measure_path_length`).
-    internal static func measurePathLength(_ els: [GEl], resScale: Float = 1.0) -> Double {
-        let poly = flattenContours(els, tolerance: 0.5 / max(resScale, 0.0625))
-        var total = 0.0
-        for contour in poly {
-            guard contour.count >= 2 else { continue }
-            for i in 1..<contour.count {
-                total += Double(hypot(contour[i].x - contour[i - 1].x, contour[i].y - contour[i - 1].y))
-            }
-        }
-        return total
+    /// Measures all contours using one budget for both source verbs and subdivision.
+    /// Returning nil lets the caller render a solid stroke on malformed or costly geometry.
+    internal static func measurePathLength(
+        _ els: [GEl], resScale: Float = 1.0, budget: inout Int
+    ) -> Double? {
+        measuredContours(els, resScale: resScale, budget: &budget)?.length
     }
 
-    /// Applies SVG `stroke-dasharray`, `stroke-dashoffset`, and `pathLength` to `[GEl]` (`dash.rs`).
+    internal static func measurePathLength(_ els: [GEl], resScale: Float = 1.0) -> Double {
+        var budget = maxDashSubdivisions
+        return measurePathLength(els, resScale: resScale, budget: &budget) ?? .nan
+    }
+
     internal static func dashPath(
-        _ els: [GEl],
-        spec: Spec,
-        cap: GLineCap,
-        resScale: Float = 1.0
+        _ els: [GEl], spec: Spec, cap: GLineCap, resScale: Float = 1.0
     ) -> Outcome {
-        guard !spec.array.isNone else { return .solid }
-        let rawVals = spec.array.values
-        let rawSum = rawVals.reduce(0.0) { $0 + Double($1) }
-        guard rawSum > 0 else { return .solid }
-
-        let tol = 0.5 / max(resScale, 0.0625)
-        let contours = flattenContours(els, tolerance: tol)
-        var totalLen = 0.0
-        for contour in contours where contour.count >= 2 {
-            for i in 1..<contour.count {
-                totalLen += Double(hypot(contour[i].x - contour[i - 1].x, contour[i].y - contour[i - 1].y))
-            }
-        }
-        guard totalLen > 0 else { return .empty }
-
+        let raw = spec.array.values
+        guard (2...maxDashArray).contains(raw.count), raw.count.isMultiple(of: 2),
+              raw.allSatisfy({ $0.isFinite && $0 >= 0 }), spec.offset.isFinite else { return .solid }
+        let rawSum = raw.reduce(0.0) { $0 + Double($1) }
+        guard rawSum > 0, rawSum.isFinite else { return .solid }
+        var budget = maxDashSubdivisions
+        guard let measured = measuredContours(els, resScale: resScale, budget: &budget),
+              measured.length > 0 else { return .solid }
+        let total = measured.length
         let factor: Double
-        if let pl = spec.pathLength {
-            if pl == 0 {
-                // Zero pathLength with non-zero dash array draws solid per Chromium/SVG2.
-                return .solid
+        if let length = spec.pathLength {
+            guard length.isFinite, length >= 0 else { return .solid }
+            if length == 0 {
+                if spec.offset != 0 { return .empty }
+                if raw[0] > 0 { return .solid }
+                if cap == .butt { return .empty }
+                // Only a zero-length dot at the origin should survive this scale.
+                factor = 4 * total / rawSum
+            } else {
+                factor = total / Double(length)
             }
-            factor = totalLen / Double(pl)
         } else {
-            factor = 1.0
+            factor = 1
+        }
+        guard factor.isFinite, factor > 0 else { return .solid }
+        let intervals = raw.map { Double(Float(Double($0) * factor)) }
+        let period = intervals.reduce(0, +)
+        let offset = Float(Double(spec.offset) * factor)
+        guard period.isFinite, period > 0, offset.isFinite else { return .solid }
+        let estimated = total / period * Double(intervals.count / 2)
+        guard estimated.isFinite, estimated <= Double(maxDashSegments) else {
+            let dots = stride(from: 0, to: intervals.count, by: 2).allSatisfy { intervals[$0] == 0 }
+            return dots && cap == .butt ? .empty : .solid
         }
 
-        let scaled = rawVals.map { Float(Double($0) * factor) }
-        let intervalLen = scaled.reduce(0.0) { $0 + Double($1) }
-        guard intervalLen > 0 else { return .solid }
-
-        let estSegments = (totalLen / intervalLen) * Double(scaled.count / 2)
-        if !estSegments.isFinite || estSegments > Double(maxDashSegments) {
-            let allOnZero = stride(from: 0, to: scaled.count, by: 2).allSatisfy { scaled[$0] == 0 }
-            return (allOnZero && cap == .butt) ? .empty : .solid
+        var phase = Double(offset).truncatingRemainder(dividingBy: period)
+        if phase < 0 { phase += period }
+        if phase >= period { phase = 0 }
+        var start = 0
+        while phase > 0 && start < intervals.count && phase >= intervals[start] {
+            phase -= intervals[start]
+            start += 1
         }
-
-        var phase = (Double(spec.offset) * factor).truncatingRemainder(dividingBy: intervalLen)
-        if phase < 0 { phase += intervalLen }
-        if !phase.isFinite || phase >= intervalLen { phase = 0 }
-
-        // Find starting interval index & remaining length in that interval (bounded by `scaled.count` steps).
-        var startIdx = 0
-        var remPhase = phase
-        var steps = 0
-        while steps < scaled.count && remPhase >= Double(scaled[startIdx]) {
-            remPhase -= Double(scaled[startIdx])
-            startIdx = (startIdx + 1) % scaled.count
-            steps += 1
-        }
-        let startRemain = max(0.0, Double(scaled[startIdx]) - remPhase)
-
+        if start == intervals.count { start = 0; phase = 0 }
+        let startRemaining = intervals[start] - phase
         var result: [GEl] = []
-        for contour in contours where contour.count >= 2 {
-            var idx = startIdx
-            var remain = startRemain
-            var drawing = (idx % 2 == 0)
-            var currentSubpathOpen = false
-
-            for sIdx in 1..<contour.count {
-                var p0 = contour[sIdx - 1]
-                let p1 = contour[sIdx]
-                var segLen = Double(hypot(p1.x - p0.x, p1.y - p0.y))
-                if segLen <= 1e-7 { continue }
-                let ux = Double(p1.x - p0.x) / segLen
-                let uy = Double(p1.y - p0.y) / segLen
-
-                while segLen > 1e-7 {
-                    if remain <= 1e-7 {
-                        idx = (idx + 1) % scaled.count
-                        remain = Double(scaled[idx])
-                        let nextDrawing = (idx % 2 == 0)
-                        if nextDrawing && remain == 0 && cap != .butt {
-                            // Zero-length on-dash with round/square cap draws a dot.
-                            result.append(.move(p0))
-                            result.append(.line(p0))
+        // A cap on actual transitions also bounds degenerate paths with many short contours.
+        var transitions = maxDashSegments * 2 + maxDashSubdivisions
+        for contour in measured.contours {
+            var index = start
+            var remaining = startRemaining
+            var drawing = false
+            var arc: Float = 0
+            for i in 1..<contour.count {
+                let from = contour[i - 1]
+                let to = contour[i]
+                let delta = to - from
+                // Match contour-length accumulation exactly. Mixing Float totals and
+                // per-edge Double lengths paints a stray cap at an integral pathLength.
+                let through = arc + delta.length
+                let length = Double(through) - Double(arc)
+                arc = through
+                if length == 0 { continue }
+                var consumed = 0.0
+                var point = from
+                while consumed < length {
+                    if remaining == 0 {
+                        guard transitions > 0 else { return .solid }
+                        transitions -= 1
+                        if intervals[index] == 0 && index.isMultiple(of: 2) && cap != .butt {
+                            result.append(.move(point))
+                            result.append(.line(point))
                         }
-                        drawing = nextDrawing
-                        currentSubpathOpen = false
+                        index = (index + 1) % intervals.count
+                        remaining = intervals[index]
+                        drawing = false
                         continue
                     }
-                    let step = min(segLen, remain)
-                    let nextPt = GPoint(
-                        x: Float(Double(p0.x) + ux * step),
-                        y: Float(Double(p0.y) + uy * step)
-                    )
-                    if drawing {
-                        if !currentSubpathOpen {
-                            result.append(.move(p0))
-                            currentSubpathOpen = true
-                        }
-                        result.append(.line(nextPt))
-                    } else {
-                        currentSubpathOpen = false
+                    let left = length - consumed
+                    let step = min(left, remaining)
+                    consumed = step == left ? length : consumed + step
+                    remaining -= step
+                    let next = consumed == length ? to : from + delta * Float(consumed / length)
+                    if index.isMultiple(of: 2) {
+                        if !drawing { result.append(.move(point)); drawing = true }
+                        result.append(.line(next))
                     }
-                    p0 = nextPt
-                    segLen -= step
-                    remain -= step
+                    point = next
                 }
             }
         }
         return result.isEmpty ? .empty : .dashed(result)
     }
 
-    private static func flattenContours(_ els: [GEl], tolerance: Float) -> [[GPoint]] {
+    private static func measuredContours(
+        _ els: [GEl], resScale: Float, budget: inout Int
+    ) -> (contours: [[GPoint]], length: Double)? {
+        guard resScale.isFinite, resScale > 0 else { return nil }
+        let tolerance = 0.5 * (1 / resScale)
+        guard tolerance.isFinite, tolerance > 0 else { return nil }
         var contours: [[GPoint]] = []
-        var cur: [GPoint] = []
-        var first = GPoint(x: 0, y: 0)
-        var prev = GPoint(x: 0, y: 0)
+        var points: [GPoint] = []
+        var origin = GPoint.zero
+        var previous = GPoint.zero
+        var total: Double = 0
+        var current: Float = 0
 
-        func flush() {
-            if cur.count >= 2 { contours.append(cur) }
-            cur.removeAll(keepingCapacity: true)
+        func finite(_ p: GPoint) -> Bool { p.x.isFinite && p.y.isFinite }
+
+        func finish() {
+            if points.count > 1 {
+                contours.append(points)
+                total += Double(current)
+            }
+            current = 0
+            points = []
         }
 
-        for el in els {
-            switch el {
+        func append(_ p: GPoint) -> Bool {
+            let distance = (p - previous).length
+            current += distance
+            guard current.isFinite else { return false }
+            if points.isEmpty { points.append(previous) }
+            points.append(p)
+            previous = p
+            return true
+        }
+
+        // Match the parameter precision used by path measurement. Both recursive
+        // halves draw against the same fuel, including subsequent curves and contours.
+        func curve(_ p0: GPoint, _ a: GPoint, _ b: GPoint?, _ p: GPoint, _ low: Int, _ high: Int) -> Bool {
+            guard finite(a), finite(p) else { return false }
+            let needsSplit: Bool
+            if let b {
+                guard finite(b) else { return false }
+                let first = p0 + (p - p0) * (1.0 / 3.0) - a
+                let second = p0 + (p - p0) * (2.0 / 3.0) - b
+                guard finite(first), finite(second) else { return false }
+                needsSplit = max(abs(first.x), abs(first.y), abs(second.x), abs(second.y)) > tolerance
+            } else {
+                let delta = a * 0.5 - (p0 + p) * 0.25
+                guard finite(delta) else { return false }
+                needsSplit = max(abs(delta.x), abs(delta.y)) > tolerance
+            }
+            if !needsSplit || high - low < 1024 { return append(p) }
+            guard budget > 0 else { return false }
+            budget -= 1
+            let half = (low + high) >> 1
+            let left = (p0 + a) * 0.5
+            if let b {
+                let middle = (a + b) * 0.5
+                let right = (b + p) * 0.5
+                let u = (left + middle) * 0.5
+                let v = (middle + right) * 0.5
+                let split = (u + v) * 0.5
+                return curve(p0, left, u, split, low, half) && curve(split, v, right, p, half, high)
+            }
+            let right = (a + p) * 0.5
+            let split = (left + right) * 0.5
+            return curve(p0, left, nil, split, low, half) && curve(split, right, nil, p, half, high)
+        }
+
+        for element in els {
+            guard budget > 0 else { return nil }
+            budget -= 1
+            switch element {
             case .move(let p):
-                flush()
-                first = p; prev = p
-                cur.append(p)
+                guard finite(p) else { return nil }
+                finish()
+                origin = p
+                previous = p
+                points.append(p)
             case .line(let p):
-                if cur.isEmpty { cur.append(prev) }
-                cur.append(p)
-                prev = p
-            case .quad(let c, let p):
-                if cur.isEmpty { cur.append(prev) }
-                flattenQuad(p0: prev, p1: c, p2: p, tol: tolerance, depth: 0, into: &cur)
-                prev = p
-            case .cubic(let c1, let c2, let p):
-                if cur.isEmpty { cur.append(prev) }
-                flattenCubic(p0: prev, p1: c1, p2: c2, p3: p, tol: tolerance, depth: 0, into: &cur)
-                prev = p
-            case .conic(let c, let p, _):
-                if cur.isEmpty { cur.append(prev) }
-                flattenQuad(p0: prev, p1: c, p2: p, tol: tolerance, depth: 0, into: &cur)
-                prev = p
+                guard append(p) else { return nil }
+            case .quad(let a, let p), .conic(let a, let p, _):
+                guard curve(previous, a, nil, p, 0, 0x3fff_ffff) else { return nil }
+            case .cubic(let a, let b, let p):
+                guard curve(previous, a, b, p, 0, 0x3fff_ffff) else { return nil }
             case .close:
-                if !cur.isEmpty {
-                    if prev != first { cur.append(first) }
-                    flush()
-                    prev = first
+                if !points.isEmpty {
+                    guard previous == origin || append(origin) else { return nil }
+                    finish()
                 }
             }
         }
-        flush()
-        return contours
-    }
-
-    private static func flattenQuad(p0: GPoint, p1: GPoint, p2: GPoint, tol: Float, depth: Int, into out: inout [GPoint]) {
-        let dx = p1.x * 0.5 - (p0.x + p2.x) * 0.25
-        let dy = p1.y * 0.5 - (p0.y + p2.y) * 0.25
-        if depth < 8 && max(abs(dx), abs(dy)) > tol {
-            let m01 = GPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
-            let m12 = GPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
-            let mid = GPoint(x: (m01.x + m12.x) * 0.5, y: (m01.y + m12.y) * 0.5)
-            flattenQuad(p0: p0, p1: m01, p2: mid, tol: tol, depth: depth + 1, into: &out)
-            flattenQuad(p0: mid, p1: m12, p2: p2, tol: tol, depth: depth + 1, into: &out)
-        } else {
-            out.append(p2)
-        }
-    }
-
-    private static func flattenCubic(p0: GPoint, p1: GPoint, p2: GPoint, p3: GPoint, tol: Float, depth: Int, into out: inout [GPoint]) {
-        let d1x = abs((p0.x + (p3.x - p0.x) / 3.0) - p1.x)
-        let d1y = abs((p0.y + (p3.y - p0.y) / 3.0) - p1.y)
-        let d2x = abs((p0.x + (p3.x - p0.x) * (2.0 / 3.0)) - p2.x)
-        let d2y = abs((p0.y + (p3.y - p0.y) * (2.0 / 3.0)) - p2.y)
-        if depth < 8 && max(max(d1x, d1y), max(d2x, d2y)) > tol {
-            let m01 = GPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
-            let m12 = GPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
-            let m23 = GPoint(x: (p2.x + p3.x) * 0.5, y: (p2.y + p3.y) * 0.5)
-            let m012 = GPoint(x: (m01.x + m12.x) * 0.5, y: (m01.y + m12.y) * 0.5)
-            let m123 = GPoint(x: (m12.x + m23.x) * 0.5, y: (m12.y + m23.y) * 0.5)
-            let mid = GPoint(x: (m012.x + m123.x) * 0.5, y: (m012.y + m123.y) * 0.5)
-            flattenCubic(p0: p0, p1: m01, p2: m012, p3: mid, tol: tol, depth: depth + 1, into: &out)
-            flattenCubic(p0: mid, p1: m123, p2: m23, p3: p3, tol: tol, depth: depth + 1, into: &out)
-        } else {
-            out.append(p3)
-        }
+        finish()
+        return total.isFinite ? (contours, total) : nil
     }
 }
 

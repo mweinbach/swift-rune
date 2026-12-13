@@ -133,11 +133,24 @@ struct RuneRuntimeParityTests {
         rt.pointerExit(at: 0.15)
         #expect(rt.state.hovered == false)
 
-        // A drag takes the press out of the double-click run. Releasing inside still fires onClick.
+        // A drag handler owns the gesture past CLICK_SLOP. Releasing
+        // inside still sends drag-up, with no extra press or double-click.
         rt.pointerDown(at: btnCenter, at: 0.2)
         rt.pointerMove(to: Vec2(btnCenter.x + 20, btnCenter.y), at: 0.25)
         rt.pointerUp(at: Vec2(btnCenter.x + 20, btnCenter.y), at: 0.3)
         #expect(rt.state.dragged == true)
+        #expect(rt.state.clicks == 0)
+
+        // Returning to the original point cannot turn a drag into a click.
+        rt.pointerDown(at: btnCenter, at: 0.31)
+        rt.pointerMove(to: Vec2(btnCenter.x + 20, btnCenter.y), at: 0.32)
+        rt.pointerMove(to: btnCenter, at: 0.33)
+        rt.pointerUp(at: btnCenter, at: 0.34)
+        #expect(rt.state.clicks == 0)
+
+        // An ordinary release on the same mixed handler still clicks once.
+        rt.pointerDown(at: btnCenter, at: 0.35)
+        rt.pointerUp(at: btnCenter, at: 0.36)
         #expect(rt.state.clicks == 1)
 
         // Scroll inner to bottom, then extra scroll chains to outer!

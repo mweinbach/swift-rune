@@ -125,23 +125,30 @@ public final class HotSubtreeRegistry: @unchecked Sendable {
         _ id: String,
         builder: @escaping (State, inout Cx<State>) -> El<State>
     ) {
-        lock.lock()
-        if var existing = slots[id] {
-            existing.builder = builder
-            existing.version.value &+= 1
-            slots[id] = existing
-        } else {
-            slots[id] = SlotBox(version: Tracked(1), builder: builder)
+        replace(id, with: builder)
+    }
+
+    /// A thrown patch retries this slot's original builder with its original
+    /// context, including when the patch had already built memoized content.
+    public func registerPatch<State>(
+        _ id: String,
+        builder: @escaping (State, inout Cx<State>) throws -> El<State>
+    ) {
+        replace(id, with: builder)
+    }
+
+    private func replace(_ id: String, with builder: Any) {
+        let old = lock.withLock {
+            slots.updateValue(SlotBox(version: slots[id]?.version ?? Tracked(1), builder: builder), forKey: id)
         }
-        lock.unlock()
+        // Notifying readers or releasing a registered closure may reenter
+        // this registry. Publish the replacement before doing either.
+        old?.version.value &+= 1
     }
 
     public func unregister(_ id: String) {
-        lock.lock()
-        if let existing = slots.removeValue(forKey: id) {
-            existing.version.value &+= 1
-        }
-        lock.unlock()
+        let old = lock.withLock { slots.removeValue(forKey: id) }
+        old?.version.value &+= 1
     }
 
     public func clear() {
@@ -163,12 +170,15 @@ public final class HotSubtreeRegistry: @unchecked Sendable {
         lock.lock()
         let slot = slots[id]
         lock.unlock()
-        guard let slot else {
+        guard let slot, !HotDispatch.originalsOnly else {
             return fallback(state, &cx)
         }
         _ = slot.version.value
         if let fn = slot.builder as? (State, inout Cx<State>) -> El<State> {
             return fn(state, &cx)
+        }
+        if let fn = slot.builder as? (State, inout Cx<State>) throws -> El<State> {
+            return HotDispatch.view(id, state, &cx, patch: fn, original: fallback)
         }
         return fallback(state, &cx)
     }
@@ -206,12 +216,14 @@ extension Runtime {
         view newView: ViewFn? = nil,
         globalOnKey newOnKey: KeyHandlerFn?? = nil,
         onKeyCapture newOnKeyCapture: KeyHandlerFn?? = nil,
+        onKeyUpCapture newOnKeyUpCapture: KeyHandlerFn?? = nil,
         poll newPoll: PollFn?? = nil,
         setup newSetup: ((Waker) -> Void)?? = nil,
         options: HotSwapOptions = HotSwapOptions(),
         at now: Double? = nil
     ) {
         let t = now ?? currentTime
+        hotGeneration &+= 1
 
         if options.cancelPointer {
             cancelPointer(at: t)
@@ -232,6 +244,9 @@ extension Runtime {
         if let newOnKeyCapture {
             self.onKeyCapture = newOnKeyCapture
         }
+        if let newOnKeyUpCapture {
+            self.onKeyUpCapture = newOnKeyUpCapture
+        }
         if let newPoll {
             self.poll = newPoll
         }
@@ -242,6 +257,7 @@ extension Runtime {
         // Always flush caches that could retain stale El<State> or closures from a previous dylib.
         if options.reset.contains(.memos) || newView != nil {
             memo.invalidateAll()
+            clearVirtualHeightCaches()
             MemoCache.shared.invalidateAll()
         }
         cachedResizeBuild = nil
@@ -249,10 +265,17 @@ extension Runtime {
         nativePaintTopology = nil
         alternatePaintTopology = nil
         retainedLayout.invalidateForHotReload()
+        // The new view can assign the same node and bytes to different ink
+        // or layout runs. Start without any prior glyph ownership.
+        labelDraws = [:]
+        spareLabelDraws = [:]
+        paragraphDraws?.clear()
+        syncTextQuadGauge(drawBytes: 0)
 
         if options.settleMode != .animate {
             // Clear exiting snapshots immediately so no old-dylib closures linger during exit fades.
             exitingSnapshots.removeAll()
+            exitingParents.removeAll()
             hasActiveExitingNodes = false
             pendingSettle = (options.settleMode == .keepScroll) ? .keepScroll : .pinBottom
             forceInitialSettle = true
@@ -293,15 +316,20 @@ extension Runtime {
         }
         if mask.contains(.scroll) {
             scrollOffsets.removeAll()
+            snapPhases.removeAll()
+            slice2State.pixelHolds.removeAll()
+            scrollPhaseScratch = ScrollPhaseScratch()
             wasPinnedToBottom.removeAll()
             scrollStore.clear()
             scrollGlidingPaths.removeAll()
         }
         if mask.contains(.focus) {
             focusedPath = nil
+            editorFocusMemory = EditorFocusMemory()
             focusedKey = nil
             focusVisible = false
             focusReturnStack.removeAll()
+            pendingTxFocusScope = nil
             pendingTxFocusKey = nil
             pendingFocusWhenShown = nil
         }
@@ -312,17 +340,24 @@ extension Runtime {
         if mask.contains(.animations) {
             scene.store.clear()
             scrollStore.clear()
-            liveStore.clear()
+            resetLiveBindingTracks()
             loopRuntime = LoopRuntime()
             exitingSnapshots.removeAll()
+            exitingParents.removeAll()
             hasActiveExitingNodes = false
         }
         if mask.contains(.memos) {
             memo.invalidateAll()
+            clearVirtualHeightCaches()
             MemoCache.shared.invalidateAll()
         }
         if mask.contains(.virtualLists) {
+            windowedItems.reset()
             virtualLists.removeAll()
+            activeVirtualPaths.removeAll()
+            wideScrollLayouts.removeAll()
+            recentVirtuals.clear()
+            syncVirtualsGauge()
             growthRows.removeAll()
             growthStacks.removeAll()
             foldHeaders.removeAll()
@@ -370,9 +405,9 @@ extension Runtime {
     public func applyScene(_ name: String, at now: Double? = nil) -> Bool {
         guard let sceneFn = registeredScenes[name] else { return false }
         let t = now ?? currentTime
-        var tx = Tx()
+        var tx = makeTx(at: t)
         withSceneClock(SceneClock(now: t, dt: 0.0)) {
-            sceneFn(&state, &tx)
+            invokeInputHandler(&tx, sceneFn)
         }
         applyTx(tx, at: t)
         cachedResizeBuild = nil

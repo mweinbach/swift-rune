@@ -260,13 +260,56 @@ public enum WaylandDragMime {
     public static let dndActionMove: UInt32 = 2
     public static let dndActionAsk: UInt32 = 4
 
+    /// A clone of a drag offer shares its first resolution, including failure.
+    /// The Wayland writer can resolve this off the display thread.
+    public final class LazyPayload: @unchecked Sendable, Equatable {
+        private let condition = NSCondition()
+        private var producer: (@Sendable () -> [UInt8]?)?
+        private var finished = false
+        private var result: [UInt8]?
+
+        public init(_ producer: @escaping @Sendable () -> [UInt8]?) { self.producer = producer }
+
+        public static func == (lhs: LazyPayload, rhs: LazyPayload) -> Bool { lhs === rhs }
+
+        public func resolve() -> [UInt8]? {
+            condition.lock()
+            guard let run = producer else {
+                while !finished { condition.wait() }
+                defer { condition.unlock() }
+                return result
+            }
+            producer = nil
+            condition.unlock()
+            let bytes = run()
+            condition.lock()
+            result = bytes
+            finished = true
+            condition.broadcast()
+            condition.unlock()
+            return bytes
+        }
+    }
+
     public struct OfferedMime: Sendable, Equatable {
         public var mime: String
         public var bytes: [UInt8]
+        public var lazyPayload: LazyPayload?
 
         public init(mime: String, bytes: [UInt8]) {
             self.mime = mime
             self.bytes = bytes
+        }
+
+        public init(mime: String, lazyPayload: LazyPayload) {
+            self.mime = mime
+            self.bytes = []
+            self.lazyPayload = lazyPayload
+        }
+
+        public func resolve() -> [UInt8]? {
+            if let lazyPayload { return lazyPayload.resolve() }
+            return bytes
         }
     }
 
@@ -288,35 +331,34 @@ public enum WaylandDragMime {
 
     /// Encodes local absolute paths as an RFC 2483 `text/uri-list` payload (`file://...\r\n`).
     public static func encodeUriList(_ paths: [String]) -> [UInt8] {
-        let hex: [UInt8] = Array("0123456789ABCDEF".utf8)
-        let prefix: [UInt8] = Array("file://".utf8)
-        let crlf: [UInt8] = [0x0D, 0x0A]
-        var out: [UInt8] = []
-        for path in paths {
-            let raw = Array(path.utf8)
-            guard !raw.isEmpty, raw[0] == UInt8(ascii: "/"), !raw.contains(0) else {
-                continue
-            }
-            out.append(contentsOf: prefix)
-            for b in raw {
-                let isUnreserved =
-                    (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
-                    || (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z"))
-                    || (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
-                    || b == UInt8(ascii: "-") || b == UInt8(ascii: ".")
-                    || b == UInt8(ascii: "_") || b == UInt8(ascii: "~")
-                    || b == UInt8(ascii: "/")
-                if isUnreserved {
-                    out.append(b)
-                } else {
-                    out.append(UInt8(ascii: "%"))
-                    out.append(hex[Int(b >> 4)])
-                    out.append(hex[Int(b & 0x0F)])
-                }
-            }
-            out.append(contentsOf: crlf)
+        Array(ClipboardURIList.encode(paths))
+    }
+
+    /// Custom entries come first. File promises remain unfulfilled until a
+    /// destination requests the URI list, including across repeated reads.
+    public static func offers(from item: DragItem) -> [OfferedMime] {
+        let paths = item.files.filter(\.isFileURL)
+        let custom = item.customData.map { ($0.mime, Array($0.data)) }
+        let lazyFiles = !item.promises.isEmpty && !custom.contains { $0.0 == mimeUriList }
+        let url = paths.isEmpty && item.promises.isEmpty ? item.urlStr : nil
+        let fallback = item.text ?? (paths.isEmpty ? url : paths.map(\.path).joined(separator: "\n"))
+        var offers = assembleOffers(custom: custom, paths: lazyFiles ? [] : paths.map(\.path),
+                                    png: item.pngData.map { Array($0) }, plainText: fallback)
+        if let url, !offers.contains(where: { $0.mime == mimeUriList }),
+           let uris = ClipboardURIList.encodeURL(url) {
+            offers.insert(OfferedMime(mime: mimeUriList, bytes: Array(uris)), at: min(custom.count, offers.count))
         }
-        return out
+        #if !os(WASI)
+        if lazyFiles {
+            let promises = item.promises
+            let payload = LazyPayload {
+                TransferStaging.uriList(paths: paths, promises: promises).map { Array($0) }
+            }
+            let count = Set(custom.map { $0.0 }).count
+            offers.insert(OfferedMime(mime: mimeUriList, lazyPayload: payload), at: min(count, offers.count))
+        }
+        #endif
+        return offers
     }
 
     /// Assembles the ordered, deduplicated list of offered MIME entries for a Wayland drag source.
@@ -503,6 +545,7 @@ public enum WaylandDragSourceMachine {
             withIcon: Bool
         )
         case writePipe(dragId: DragId, fdId: FdId, payload: [UInt8])
+        case writeLazyPipe(dragId: DragId, fdId: FdId, payload: WaylandDragMime.LazyPayload)
         case closeFd(fdId: FdId)
         case cancelWriters(dragId: DragId)
         case destroySource(dragId: DragId)
@@ -576,7 +619,7 @@ public enum WaylandDragSourceMachine {
             }
 
         case let .send(dragId, mime, fdId):
-            var matchedPayload: [UInt8]?
+            var matchedPayload: WaylandDragMime.OfferedMime?
             var capExceeded = false
             var foundSession = false
             mutateSession(&state, dragId: dragId) { s in
@@ -588,15 +631,17 @@ public enum WaylandDragSourceMachine {
                 if let offer = s.offers.first(where: { $0.mime == mime }) {
                     s.sentAny = true
                     s.activeWriters += 1
-                    matchedPayload = offer.bytes
+                    matchedPayload = offer
                 }
             }
             if !foundSession || capExceeded {
                 out.append(.closeFd(fdId: fdId))
                 return out
             }
-            if let payload = matchedPayload {
-                out.append(.writePipe(dragId: dragId, fdId: fdId, payload: payload))
+            if let lazyPayload = matchedPayload?.lazyPayload {
+                out.append(.writeLazyPipe(dragId: dragId, fdId: fdId, payload: lazyPayload))
+            } else if let payload = matchedPayload {
+                out.append(.writePipe(dragId: dragId, fdId: fdId, payload: payload.bytes))
             } else {
                 out.append(.closeFd(fdId: fdId))
             }
@@ -620,8 +665,10 @@ public enum WaylandDragSourceMachine {
             }
 
         case let .cancelled(dragId):
+            let dropped: Bool
+            if case .dropped = state { dropped = true } else { dropped = false }
             if state.activeDragId == dragId, let s = takeSession(&state) {
-                let outcome: DragOutcome = (s.version < 3 && s.sentAny) ? .copied : .cancelled
+                let outcome: DragOutcome = dropped ? .notAccepted : (s.version < 3 && s.sentAny ? .copied : .cancelled)
                 pushTeardown(&out, dragId: s.dragId, outcome: outcome, flush: true)
             }
 
@@ -671,87 +718,7 @@ public enum WaylandDragSourceMachine {
 /// RFC 2483 `text/uri-list` decoder for local `file://` paths.
 public enum WaylandUriList {
     public static func parse(_ bytes: [UInt8]) -> [String] {
-        var slice = ArraySlice(bytes)
-        while slice.last == 0 {
-            slice = slice.dropLast()
-        }
-        var paths: [String] = []
-        for rawLine in slice.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false) {
-            let line = rawLine.last == UInt8(ascii: "\r") ? rawLine.dropLast() : rawLine
-            if line.isEmpty || line.first == UInt8(ascii: "#") || line.allSatisfy(isAsciiWhitespace) {
-                continue
-            }
-            if let path = parseFileUri(line) {
-                paths.append(path)
-            }
-        }
-        return paths
-    }
-
-    private static func isAsciiWhitespace(_ b: UInt8) -> Bool {
-        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D
-    }
-
-    private static func asciiEqualIgnoreCase(_ lhs: ArraySlice<UInt8>, _ rhs: [UInt8]) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        for (a, b) in zip(lhs, rhs) {
-            let la = (a >= 65 && a <= 90) ? a + 32 : a
-            let lb = (b >= 65 && b <= 90) ? b + 32 : b
-            if la != lb { return false }
-        }
-        return true
-    }
-
-    private static func parseFileUri(_ line: ArraySlice<UInt8>) -> String? {
-        guard line.count >= 8 else { return nil }
-        let schemeEnd = line.index(line.startIndex, offsetBy: 7)
-        guard asciiEqualIgnoreCase(line[line.startIndex..<schemeEnd], Array("file://".utf8)) else {
-            return nil
-        }
-        let afterScheme = line[schemeEnd...]
-        guard let slashIdx = afterScheme.firstIndex(of: UInt8(ascii: "/")) else { return nil }
-        let host = afterScheme[..<slashIdx]
-        if !host.isEmpty && !asciiEqualIgnoreCase(host, Array("localhost".utf8)) {
-            return nil
-        }
-        let pathPart = afterScheme[slashIdx...]
-        let pathEnd = pathPart.firstIndex(where: { $0 == UInt8(ascii: "?") || $0 == UInt8(ascii: "#") })
-            ?? pathPart.endIndex
-        guard let decoded = percentDecode(pathPart[..<pathEnd]) else { return nil }
-        guard !decoded.isEmpty, decoded[0] == UInt8(ascii: "/"), !decoded.contains(0) else {
-            return nil
-        }
-        return String(bytes: decoded, encoding: .utf8)
-    }
-
-    private static func hexVal(_ b: UInt8) -> UInt8? {
-        switch b {
-        case UInt8(ascii: "0")...UInt8(ascii: "9"): return b - UInt8(ascii: "0")
-        case UInt8(ascii: "a")...UInt8(ascii: "f"): return b - UInt8(ascii: "a") + 10
-        case UInt8(ascii: "A")...UInt8(ascii: "F"): return b - UInt8(ascii: "A") + 10
-        default: return nil
-        }
-    }
-
-    private static func percentDecode(_ input: ArraySlice<UInt8>) -> [UInt8]? {
-        var out: [UInt8] = []
-        out.reserveCapacity(input.count)
-        var i = input.startIndex
-        while i < input.endIndex {
-            if input[i] == UInt8(ascii: "%") {
-                let i1 = input.index(after: i)
-                guard i1 < input.endIndex else { return nil }
-                let i2 = input.index(after: i1)
-                guard i2 < input.endIndex else { return nil }
-                guard let hi = hexVal(input[i1]), let lo = hexVal(input[i2]) else { return nil }
-                out.append((hi << 4) | lo)
-                i = input.index(after: i2)
-            } else {
-                out.append(input[i])
-                i = input.index(after: i)
-            }
-        }
-        return out
+        ClipboardURIList.parse(Data(bytes))
     }
 }
 
@@ -911,6 +878,7 @@ public enum WaylandDropBinding {
 /// Pure Wayland `wl_data_device` / `wl_data_offer` file-drop state machine (`drop/machine.rs`).
 public enum WaylandDropMachine {
     public static let uriListMime = "text/uri-list"
+    public static let maxTextDropBytes = 4 * 1024 * 1024
     public static let maxUriListBytes: Int = 1024 * 1024
     public static let enterReadTimeout: TimeInterval = 0.500
     public static let dropReadTimeout: TimeInterval = 2.000
@@ -947,6 +915,19 @@ public enum WaylandDropMachine {
             }
         }
 
+        public var operation: DragOperation? {
+            switch self {
+            case .none: nil
+            case .copy: .copy
+            case .move: .move
+            case .ask: .ask
+            }
+        }
+
+        public var waylandBit: UInt32 {
+            operation.map(WaylandDragMime.dndActionMask) ?? 0
+        }
+
         public var isFinalAction: Bool {
             self == .copy || self == .move
         }
@@ -962,7 +943,16 @@ public enum WaylandDropMachine {
         case enter(paths: [String], x: Float, y: Float)
         case move(x: Float, y: Float)
         case drop(paths: [String], x: Float, y: Float)
+        case enterWith(paths: [URL], at: Location)
+        case enterTextWith(at: Location)
+        case moveWith(at: Location)
+        case dropWith(paths: [URL], at: Location)
+        case dropTextWith(text: String, at: Location)
         case leave
+
+        var isMotion: Bool {
+            switch self { case .move, .moveWith: true; default: false }
+        }
     }
 
     public struct OfferInfo: Sendable, Equatable {
@@ -970,17 +960,30 @@ public enum WaylandDropMachine {
         public var version: UInt32
         public var hasUriList: Bool
         public var selectedAction: SelectedAction
+        public var sourceActions: DragOperations?
+        public var textMime: TextMime?
 
         public init(
             id: OfferId,
             version: UInt32,
             hasUriList: Bool = false,
-            selectedAction: SelectedAction = .none
+            selectedAction: SelectedAction = .none,
+            sourceActions: DragOperations? = nil,
+            textMime: TextMime? = nil
         ) {
             self.id = id
             self.version = version
             self.hasUriList = hasUriList
             self.selectedAction = selectedAction
+            self.sourceActions = sourceActions
+            self.textMime = textMime
+        }
+
+        public mutating func addMime(_ mime: String) {
+            if mime == uriListMime { hasUriList = true }
+            if let candidate = TextMime(mime), candidate.priority < (textMime?.priority ?? .max) {
+                textMime = candidate
+            }
         }
     }
 
@@ -997,10 +1000,13 @@ public enum WaylandDropMachine {
         }
 
         public mutating func addMime(id: OfferId, mime: String) {
-            guard mime == uriListMime, let idx = pending.firstIndex(where: { $0.id == id }) else {
-                return
-            }
-            pending[idx].hasUriList = true
+            guard let idx = pending.firstIndex(where: { $0.id == id }) else { return }
+            pending[idx].addMime(mime)
+        }
+
+        public mutating func setSourceActions(id: OfferId, actions: DragOperations) {
+            guard let idx = pending.firstIndex(where: { $0.id == id }) else { return }
+            pending[idx].sourceActions = actions
         }
 
         public mutating func setAction(id: OfferId, action: SelectedAction) {
@@ -1023,6 +1029,9 @@ public enum WaylandDropMachine {
     public enum State: Sendable, Equatable {
         case idle
         case rejected(offer: OfferId)
+        case foreign(offer: OfferId, dropped: Bool)
+        case negotiating(ActiveOffer)
+        case awaitingFinish(ActiveOffer)
         case fetching(
             offer: OfferId,
             serial: UInt32,
@@ -1077,7 +1086,12 @@ public enum WaylandDropMachine {
             y: Float,
             offer: OfferInfo?
         )
+        case enterForeign(offer: OfferId?)
         case motion(x: Float, y: Float)
+        case offerSourceActions(offer: OfferId, actions: DragOperations)
+        case setFeedback(surface: WaylandSurfaceId, token: WindowToken,
+                         accepted: Bool, actions: UInt32, preferred: UInt32)
+        case finishAsk(surface: WaylandSurfaceId, token: WindowToken, action: DragOperation?)
         case leave
         case drop
         case offerAction(offer: OfferId, action: SelectedAction)
@@ -1089,292 +1103,14 @@ public enum WaylandDropMachine {
     public enum Effect: Sendable, Equatable {
         case acceptOffer(offer: OfferId, serial: UInt32, mime: String?)
         case setActions(offer: OfferId, copy: Bool)
+        case setActionMask(offer: OfferId, actions: UInt32, preferred: UInt32)
+        case startTextRead(offer: OfferId, mime: String, attempt: AttemptToken)
         case startRead(offer: OfferId, attempt: AttemptToken, phase: ReadPhase)
         case cancelRead(AttemptToken)
         case finishOffer(OfferId)
         case destroyOffer(OfferId)
         case flush
         case enqueueStep(surface: WaylandSurfaceId, token: WindowToken, step: FileStep)
-    }
-
-    private static func canDeliverDrop(version: UInt32, action: SelectedAction) -> Bool {
-        version < 3 || action.allowsCopyFinish
-    }
-
-    private static func shouldFinish(version: UInt32, action: SelectedAction) -> Bool {
-        version >= 3 && action.allowsCopyFinish
-    }
-
-    private static func rejectOffer(
-        _ effects: inout Effects<Effect>,
-        offer: OfferId,
-        serial: UInt32,
-        version: UInt32
-    ) {
-        effects.push(.acceptOffer(offer: offer, serial: serial, mime: nil))
-        if version >= 3 {
-            effects.push(.setActions(offer: offer, copy: false))
-        }
-        effects.push(.flush)
-    }
-
-    private static func tearDownActive(
-        _ effects: inout Effects<Effect>,
-        old: State,
-        emitLeave: Bool
-    ) {
-        switch old {
-        case .idle:
-            break
-        case .rejected(let offer), .deferred(let offer, _, _, _, _, _, _, _):
-            effects.push(.destroyOffer(offer))
-            effects.push(.flush)
-        case .fetching(let offer, _, _, _, _, _, _, _, let attempt),
-             .dropping(let offer, _, _, _, _, _, _, let attempt, _):
-            effects.push(.cancelRead(attempt))
-            effects.push(.destroyOffer(offer))
-            effects.push(.flush)
-        case .hovering(let offer, _, _, _, let surface, let token, _, _, _):
-            if emitLeave {
-                effects.push(.enqueueStep(surface: surface, token: token, step: .leave))
-            }
-            effects.push(.destroyOffer(offer))
-            effects.push(.flush)
-        }
-    }
-
-    public static func step(seq: inout Seq, state: inout State, event: Event) -> Effects<Effect> {
-        switch event {
-        case let .enter(serial, surface, target, x, y, offer):
-            var effects = Effects<Effect>.none
-            let old = state
-            state = .idle
-            tearDownActive(&effects, old: old, emitLeave: true)
-            guard let info = offer else { return effects }
-            guard let token = target, info.hasUriList else {
-                rejectOffer(&effects, offer: info.id, serial: serial, version: info.version)
-                state = .rejected(offer: info.id)
-                return effects
-            }
-            let attempt = seq.nextAttempt()
-            effects.push(.acceptOffer(offer: info.id, serial: serial, mime: uriListMime))
-            if info.version >= 3 {
-                effects.push(.setActions(offer: info.id, copy: true))
-            }
-            effects.push(.startRead(offer: info.id, attempt: attempt, phase: .enter))
-            effects.push(.flush)
-            state = .fetching(
-                offer: info.id,
-                serial: serial,
-                version: info.version,
-                selectedAction: info.selectedAction,
-                surface: surface,
-                token: token,
-                x: x,
-                y: y,
-                attempt: attempt
-            )
-            return effects
-
-        case let .motion(x, y):
-            switch state {
-            case let .fetching(offer, serial, version, action, surface, token, _, _, attempt):
-                state = .fetching(
-                    offer: offer, serial: serial, version: version, selectedAction: action,
-                    surface: surface, token: token, x: x, y: y, attempt: attempt
-                )
-                return .none
-            case let .deferred(offer, serial, version, action, surface, token, _, _):
-                state = .deferred(
-                    offer: offer, serial: serial, version: version, selectedAction: action,
-                    surface: surface, token: token, x: x, y: y
-                )
-                return .none
-            case let .hovering(offer, serial, version, action, surface, token, _, _, paths):
-                state = .hovering(
-                    offer: offer, serial: serial, version: version, selectedAction: action,
-                    surface: surface, token: token, x: x, y: y, paths: paths
-                )
-                return .one(.enqueueStep(surface: surface, token: token, step: .move(x: x, y: y)))
-            case .idle, .rejected, .dropping:
-                return .none
-            }
-
-        case .leave:
-            switch state {
-            case .idle, .dropping:
-                return .none
-            default:
-                var effects = Effects<Effect>.none
-                let old = state
-                state = .idle
-                tearDownActive(&effects, old: old, emitLeave: true)
-                return effects
-            }
-
-        case .drop:
-            let old = state
-            state = .idle
-            switch old {
-            case .idle:
-                return .none
-            case .rejected(let offer):
-                return .two(.destroyOffer(offer), .flush)
-            case let .hovering(offer, _, version, action, surface, token, x, y, paths):
-                var effects = Effects<Effect>.none
-                if canDeliverDrop(version: version, action: action) {
-                    effects.push(.enqueueStep(surface: surface, token: token, step: .drop(paths: paths, x: x, y: y)))
-                    if shouldFinish(version: version, action: action) {
-                        effects.push(.finishOffer(offer))
-                    }
-                } else {
-                    effects.push(.enqueueStep(surface: surface, token: token, step: .leave))
-                }
-                effects.push(.destroyOffer(offer))
-                effects.push(.flush)
-                return effects
-            case let .fetching(offer, _, version, action, surface, token, x, y, attempt):
-                if !canDeliverDrop(version: version, action: action) {
-                    var effects = Effects<Effect>.two(.cancelRead(attempt), .destroyOffer(offer))
-                    effects.push(.flush)
-                    return effects
-                }
-                state = .dropping(
-                    offer: offer, version: version, selectedAction: action,
-                    surface: surface, token: token, x: x, y: y,
-                    attempt: attempt, fallbackAvailable: true
-                )
-                return .none
-            case let .deferred(offer, _, version, action, surface, token, x, y):
-                if !canDeliverDrop(version: version, action: action) {
-                    return .two(.destroyOffer(offer), .flush)
-                }
-                let attempt = seq.nextAttempt()
-                state = .dropping(
-                    offer: offer, version: version, selectedAction: action,
-                    surface: surface, token: token, x: x, y: y,
-                    attempt: attempt, fallbackAvailable: false
-                )
-                return .two(.startRead(offer: offer, attempt: attempt, phase: .drop), .flush)
-            case .dropping:
-                state = old
-                return .none
-            }
-
-        case let .offerAction(offer, action):
-            switch state {
-            case let .fetching(id, serial, version, _, surface, token, x, y, attempt) where id == offer:
-                state = .fetching(offer: id, serial: serial, version: version, selectedAction: action, surface: surface, token: token, x: x, y: y, attempt: attempt)
-            case let .deferred(id, serial, version, _, surface, token, x, y) where id == offer:
-                state = .deferred(offer: id, serial: serial, version: version, selectedAction: action, surface: surface, token: token, x: x, y: y)
-            case let .hovering(id, serial, version, _, surface, token, x, y, paths) where id == offer:
-                state = .hovering(offer: id, serial: serial, version: version, selectedAction: action, surface: surface, token: token, x: x, y: y, paths: paths)
-            case let .dropping(id, version, _, surface, token, x, y, attempt, fb) where id == offer:
-                state = .dropping(offer: id, version: version, selectedAction: action, surface: surface, token: token, x: x, y: y, attempt: attempt, fallbackAvailable: fb)
-            default:
-                break
-            }
-            return .none
-
-        case let .readComplete(attempt, outcome):
-            let old = state
-            state = .idle
-            switch old {
-            case let .fetching(offer, serial, version, action, surface, token, x, y, active)
-                where active == attempt:
-                switch outcome {
-                case .bytes(let bytes) where !bytes.isEmpty:
-                    let paths = WaylandUriList.parse(bytes)
-                    if !paths.isEmpty {
-                        state = .hovering(
-                            offer: offer, serial: serial, version: version, selectedAction: action,
-                            surface: surface, token: token, x: x, y: y, paths: paths
-                        )
-                        return .one(.enqueueStep(surface: surface, token: token, step: .enter(paths: paths, x: x, y: y)))
-                    } else {
-                        var effects = Effects<Effect>.none
-                        rejectOffer(&effects, offer: offer, serial: serial, version: version)
-                        state = .rejected(offer: offer)
-                        return effects
-                    }
-                case .tooLarge:
-                    var effects = Effects<Effect>.none
-                    rejectOffer(&effects, offer: offer, serial: serial, version: version)
-                    state = .rejected(offer: offer)
-                    return effects
-                case .bytes, .timedOut, .error:
-                    state = .deferred(
-                        offer: offer, serial: serial, version: version, selectedAction: action,
-                        surface: surface, token: token, x: x, y: y
-                    )
-                    return .none
-                }
-
-            case let .dropping(offer, version, action, surface, token, x, y, active, fallbackAvailable)
-                where active == attempt:
-                switch outcome {
-                case .bytes(let bytes) where !bytes.isEmpty:
-                    let paths = WaylandUriList.parse(bytes)
-                    var effects = Effects<Effect>.none
-                    if !paths.isEmpty && canDeliverDrop(version: version, action: action) {
-                        effects.push(.enqueueStep(surface: surface, token: token, step: .drop(paths: paths, x: x, y: y)))
-                        if shouldFinish(version: version, action: action) {
-                            effects.push(.finishOffer(offer))
-                        }
-                    }
-                    effects.push(.destroyOffer(offer))
-                    effects.push(.flush)
-                    return effects
-                case .bytes where fallbackAvailable && canDeliverDrop(version: version, action: action),
-                     .timedOut where fallbackAvailable && canDeliverDrop(version: version, action: action),
-                     .error where fallbackAvailable && canDeliverDrop(version: version, action: action):
-                    let nextAttempt = seq.nextAttempt()
-                    state = .dropping(
-                        offer: offer, version: version, selectedAction: action,
-                        surface: surface, token: token, x: x, y: y,
-                        attempt: nextAttempt, fallbackAvailable: false
-                    )
-                    return .two(.startRead(offer: offer, attempt: nextAttempt, phase: .drop), .flush)
-                case .bytes, .timedOut, .error, .tooLarge:
-                    return .two(.destroyOffer(offer), .flush)
-                }
-
-            default:
-                state = old
-                return .none
-            }
-
-        case let .unregisterWindow(surface, token):
-            let old = state
-            state = .idle
-            switch old {
-            case let .fetching(offer, serial, version, _, s, t, _, _, attempt) where s == surface && t == token:
-                var effects = Effects<Effect>.one(.cancelRead(attempt))
-                rejectOffer(&effects, offer: offer, serial: serial, version: version)
-                state = .rejected(offer: offer)
-                return effects
-            case let .deferred(offer, serial, version, _, s, t, _, _) where s == surface && t == token,
-                 let .hovering(offer, serial, version, _, s, t, _, _, _) where s == surface && t == token:
-                var effects = Effects<Effect>.none
-                rejectOffer(&effects, offer: offer, serial: serial, version: version)
-                state = .rejected(offer: offer)
-                return effects
-            case let .dropping(offer, _, _, s, t, _, _, attempt, _) where s == surface && t == token:
-                var effects = Effects<Effect>.two(.cancelRead(attempt), .destroyOffer(offer))
-                effects.push(.flush)
-                return effects
-            default:
-                state = old
-                return .none
-            }
-
-        case .gone:
-            var effects = Effects<Effect>.none
-            let old = state
-            state = .idle
-            tearDownActive(&effects, old: old, emitLeave: false)
-            return effects
-        }
     }
 
     /// Registered Wayland window surfaces and their pending `FileStep` queues, keyed by
@@ -1413,9 +1149,8 @@ public enum WaylandDropMachine {
         @discardableResult
         public mutating func push(surface: WaylandSurfaceId, token: WindowToken, step: FileStep) -> Bool {
             guard var entry = windows[surface], entry.token == token else { return false }
-            if case .move(let x, let y) = step,
-               case .move = entry.steps.last {
-                entry.steps[entry.steps.count - 1] = .move(x: x, y: y)
+            if step.isMotion, entry.steps.last?.isMotion == true {
+                entry.steps[entry.steps.count - 1] = step
                 windows[surface] = entry
                 return true
             }

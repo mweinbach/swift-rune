@@ -112,7 +112,7 @@ struct Sync2921TextEditSpellTests {
         let bigDir = tmp.appendingPathComponent("big-sym-dicts", isDirectory: true)
         try FileManager.default.createDirectory(at: bigDir, withIntermediateDirectories: true)
         let bigTarget = tmp.appendingPathComponent("oversized.dic")
-        FileManager.default.createFile(atPath: bigTarget.path, contents: Data())
+        try #require(FileManager.default.createFile(atPath: bigTarget.path, contents: Data()))
         let fh = try FileHandle(forWritingTo: bigTarget)
         try fh.truncate(atOffset: LinuxSpellBackend.maxDictFileBytes + 4096)
         try fh.close()

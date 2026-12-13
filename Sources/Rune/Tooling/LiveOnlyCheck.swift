@@ -16,6 +16,9 @@ internal struct LiveOnlyNodePrint {
     var textColor: Color?
     var textSize: Float
     var textWeight: Float
+    var columns: TextColumns
+    var textPath: UInt64? = nil
+    var lineWidgets: [LineWidgetRun] = []
 }
 
 /// First structural or visual property difference observed between two commits.
@@ -147,12 +150,21 @@ private extension LiveOnlyNodePrint {
             || (!isLiveText && !(text ?? "").utf8.elementsEqual((now.text ?? "").utf8)) {
             return LiveOnlyDifference(path: path, what: "text", values: (textSnippet, now.textSnippet))
         }
+        if lineWidgets != now.lineWidgets {
+            return LiveOnlyDifference(path: path, what: "line widgets", values: nil)
+        }
         guard text != nil else { return nil }
         if !Self.bitsEqual(Self.colorBits(textColor), Self.colorBits(now.textColor)) {
             return LiveOnlyDifference(
                 path: path, what: "text colour",
                 values: (Self.formatColor(textColor), Self.formatColor(now.textColor))
             )
+        }
+        if textPath != now.textPath {
+            return LiveOnlyDifference(path: path, what: "text path", values: nil)
+        }
+        if columns != now.columns {
+            return LiveOnlyDifference(path: path, what: "text columns", values: nil)
         }
         if textSize.bitPattern != now.textSize.bitPattern || textWeight.bitPattern != now.textWeight.bitPattern {
             return LiveOnlyDifference(
@@ -207,7 +219,10 @@ extension Runtime {
                 isSecureText: el.isSecure || (el.handlers.editLens?.get(state).isSecure ?? false),
                 textColor: hasLiveTextColor ? .transparent : el.textColor,
                 textSize: el.textStyle.size,
-                textWeight: el.textStyle.weight
+                textWeight: el.textStyle.weight,
+                columns: el.textStyle.textColumns,
+                textPath: el.textPathSpec?.hashBits(),
+                lineWidgets: el.hasEditLens ? el.lineWidgetRuns : []
             )
         }
         return LiveOnlyViewPrint(nodes: entries)

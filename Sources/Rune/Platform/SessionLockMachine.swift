@@ -72,10 +72,12 @@ public enum SessionLockMachine {
         /// `ext_session_lock_v1.unlock_and_destroy` was sent; waiting for the follow-up
         /// `wl_display.sync` (`wl_callback.done`) before reporting `unlocked`.
         case unlocking(lockId: UInt64)
-        /// The compositor rejected or ended the lock (`finished`), or the display connection
-        /// failed. A subsequent `requestLock` may start a fresh lock cycle. `refused` is true when
+        /// The compositor rejected or ended the lock. A fresh cycle may start.
+        /// `refused` is true when
         /// `finished` arrived before `locked` (compositor refused the lock).
         case finished(lockId: UInt64, refused: Bool)
+        /// The display is permanently lost. Ownership of any held lock is unknown.
+        case connectionLost
 
         /// `State::default()`.
         public static var `default`: State { .idle }
@@ -84,7 +86,7 @@ public enum SessionLockMachine {
         public var isActive: Bool {
             switch self {
             case .locking, .locked, .unlocking: return true
-            case .idle, .finished: return false
+            case .idle, .finished, .connectionLost: return false
             }
         }
 
@@ -105,7 +107,7 @@ public enum SessionLockMachine {
             switch self {
             case .locking(let id, _), .locked(let id, _), .unlocking(let id), .finished(let id, _):
                 return id
-            case .idle:
+            case .idle, .connectionLost:
                 return nil
             }
         }
@@ -114,7 +116,7 @@ public enum SessionLockMachine {
         public var surfaces: [SurfaceEntry] {
             switch self {
             case .locking(_, let surfaces), .locked(_, let surfaces): return surfaces
-            case .idle, .unlocking, .finished: return []
+            case .idle, .unlocking, .finished, .connectionLost: return []
             }
         }
 
@@ -167,6 +169,7 @@ public enum SessionLockMachine {
         case emitLocked
         /// Deliver `SessionLockEvent.finished`.
         case emitFinished
+        case emitConnectionLost
         /// Deliver `SessionLockEvent.unlocked`.
         case emitUnlocked
         /// Stop presenting to all lock surfaces of `lockId` immediately.
@@ -198,6 +201,9 @@ public enum SessionLockMachine {
             }
             state = .locking(lockId: lockId, surfaces: [])
             return .one(.createLock(lockId: lockId))
+
+        case (.connectionLost, .requestLock):
+            return .one(.emitConnectionLost)
 
         case (.locking, .requestLock), (.locked, .requestLock), (.unlocking, .requestLock):
             return .one(.rejectDuplicate)
@@ -233,8 +239,12 @@ public enum SessionLockMachine {
         case (.locking(let lockId, _), .connectionFailed),
              (.locked(let lockId, _), .connectionFailed),
              (.unlocking(let lockId), .connectionFailed):
-            state = .finished(lockId: lockId, refused: false)
-            return .two(.stopPresenting(lockId: lockId), .emitFinished)
+            state = .connectionLost
+            return .two(.stopPresenting(lockId: lockId), .emitConnectionLost)
+
+        case (.idle, .connectionFailed), (.finished, .connectionFailed), (.connectionLost, .connectionFailed):
+            state = .connectionLost
+            return .none
 
         case (.locking(let lockId, var surfaces), .attachSurface(let outputId, let surfaceId)):
             let effect = attachEntry(&surfaces, lockId: lockId, outputId: outputId, surfaceId: surfaceId)
@@ -248,7 +258,8 @@ public enum SessionLockMachine {
 
         case (.idle, .attachSurface(_, let surfaceId)),
              (.unlocking, .attachSurface(_, let surfaceId)),
-             (.finished, .attachSurface(_, let surfaceId)):
+             (.finished, .attachSurface(_, let surfaceId)),
+             (.connectionLost, .attachSurface(_, let surfaceId)):
             return .one(.rejectSurface(surfaceId: surfaceId, reason: .noActiveLock))
 
         case (.locking(let lockId, var surfaces), .surfaceConfigured(let surfaceId, let serial, let width, let height)):

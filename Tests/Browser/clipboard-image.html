@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Deferred clipboard PNG in a worker</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import { writeClipboardImage } from '../../Sources/Rune/Resources/Web/rune-clipboard-image.mjs';
+const result = document.querySelector('#result');
+const BaseWorker = window.Worker;
+try {
+    let started = 0, ended = 0;
+    window.Worker = class extends BaseWorker {
+        constructor(...args) { super(...args); ++started; }
+        terminate() { ++ended; super.terminate(); }
+    };
+    // Use a real ClipboardItem, but keep the image local to this fixture.
+    let item, encoded = false;
+    const env = { ClipboardItem, navigator: { clipboard: { write(items) {
+        item = items[0];
+        return item.getType('image/png');
+    } } } };
+    const write = writeClipboardImage(raw => {
+        if (!raw) throw Error('Expected a browser with CompressionStream');
+        encoded = true;
+        return { width: 2, height: 2, premul: true, bytes: new Uint8Array([
+            188, 0, 0, 128, 0, 0, 255, 255, 10, 30, 77, 0, 100, 200, 0, 255
+        ]) };
+    }, () => true, 32 * 1024 * 1024, env);
+    if (!item || encoded) throw Error('ClipboardItem reservation did not precede encoding');
+    const blob = await write;
+    if (started !== 1 || ended !== 1 || blob.type !== 'image/png') throw Error('Worker did not produce and retire a PNG');
+    const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+    const ctx = new OffscreenCanvas(2, 2).getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const rgba = ctx.getImageData(0, 0, 2, 2).data;
+    const expected = [255, 0, 0, 128, 0, 0, 255, 255, 0, 0, 0, 0, 100, 200, 0, 255];
+    if (!rgba.every((value, i) => Math.abs(value - expected[i]) <= 1)) throw Error('Unexpected pixels ' + rgba);
+    result.textContent = 'PASS worker supplied deferred PNG with straight sRGB contents';
+} catch (error) { result.textContent = 'FAIL ' + error.stack; }
+finally { window.Worker = BaseWorker; }
+</script>

@@ -1,5 +1,8 @@
 #if os(Linux) || os(macOS)
 import Foundation
+#if os(Linux)
+import CRuneLinux
+#endif
 #if canImport(Glibc)
 import Glibc
 #elseif canImport(Musl)
@@ -12,6 +15,23 @@ import Darwin
 final class UnixInstance: @unchecked Sendable {
     private static let ownersLock = NSLock()
     nonisolated(unsafe) private static var owners: [UnixInstance] = []
+    #if os(Linux)
+    nonisolated(unsafe) private static var claimedID: String?
+    nonisolated(unsafe) private static var applicationBus: OpaquePointer?
+
+    static func startDBus(enabled: Bool) {
+        ownersLock.withLock {
+            guard applicationBus == nil,
+                  SingleInstanceDbus.shouldServe(enabled: enabled, claimedID: claimedID, released: owners.isEmpty),
+                  let claimedID, let path = LinuxDBusApplication.objectPath(for: claimedID) else { return }
+            applicationBus = rune_linux_application_serve(claimedID, path) { uris, count, token in
+                let arguments = UnsafeBufferPointer(start: uris, count: count)
+                    .compactMap { $0.map { String(cString: $0) } }
+                SingleInstance.receiveActivation(uris: arguments, token: token.map { String(cString: $0) })
+            }
+        }
+    }
+    #endif
     private static let answerWithin = 0.05
     private static let reachFor = 5.0
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -29,6 +49,47 @@ final class UnixInstance: @unchecked Sendable {
         }
     }
 
+    // macOS's normal /var/folders/.../T path leaves too little of sun_path
+    // for a typical reverse-DNS application ID. The fallback directory
+    // below /tmp is private to the owner and must not be a symlink.
+    static var temporaryRoot: String {
+        #if os(macOS)
+        return "/tmp"
+        #else
+        return NSTemporaryDirectory()
+        #endif
+    }
+
+    static func socketPath(id: String, directory: String? = nil,
+                           runtimeDirectory: String? = ProcessInfo.processInfo.environment["XDG_RUNTIME_DIR"]) -> String? {
+        let clean = id.unicodeScalars.map { scalar -> String in
+            let allowed = scalar.isASCII && (Character(scalar).isLetter || Character(scalar).isNumber ||
+                scalar == "." || scalar == "-" || scalar == "_")
+            return allowed ? String(scalar) : "-"
+        }.joined()
+        let dir: String
+        if let directory, !directory.isEmpty {
+            dir = directory
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+        } else if let runtime = runtimeDirectory, runtime.hasPrefix("/"), privateDirectory(runtime) {
+            dir = runtime
+        } else {
+            dir = URL(fileURLWithPath: temporaryRoot).appendingPathComponent("rune-\(getuid())").path
+            guard mkdir(dir, 0o700) == 0 || errno == EEXIST,
+                  privateDirectory(dir, disallowed: 0o077) else { return nil }
+        }
+        guard privateDirectory(dir) else { return nil }
+        let path = URL(fileURLWithPath: dir).appendingPathComponent("rune-instance-\(clean).sock").path
+        return path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) ? path : nil
+    }
+
+    private static func privateDirectory(_ path: String, disallowed: mode_t = 0o022) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR &&
+            info.st_uid == getuid() && info.st_mode & disallowed == 0
+    }
+
     private struct Endpoint {
         let path: String
         private let claimLock: String
@@ -36,43 +97,18 @@ final class UnixInstance: @unchecked Sendable {
         private let address: sockaddr_un
 
         init?(id: String, directory: String?) {
-            let clean = id.unicodeScalars.map { scalar -> String in
-                let allowed = scalar.isASCII && (Character(scalar).isLetter || Character(scalar).isNumber ||
-                    scalar == "." || scalar == "-" || scalar == "_")
-                return allowed ? String(scalar) : "-"
-            }.joined()
-            let dir: String
-            if let directory, !directory.isEmpty {
-                dir = directory
-                try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
-                                                         attributes: [.posixPermissions: 0o700])
-            } else if let runtime = ProcessInfo.processInfo.environment["XDG_RUNTIME_DIR"],
-                      runtime.hasPrefix("/"), Self.privateDirectory(runtime) {
-                dir = runtime
-            } else {
-                dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("rune-\(getuid())").path
-                guard mkdir(dir, 0o700) == 0 || errno == EEXIST,
-                      Self.privateDirectory(dir, disallowed: 0o077) else { return nil }
-            }
-            guard Self.privateDirectory(dir) else { return nil }
-            let base = URL(fileURLWithPath: dir).appendingPathComponent("rune-instance-\(clean)")
-            path = base.appendingPathExtension("sock").path
+            guard let path = UnixInstance.socketPath(id: id, directory: directory) else { return nil }
+            self.path = path
+            let base = URL(fileURLWithPath: path).deletingPathExtension()
             claimLock = base.appendingPathExtension("lock").path
             ownerLock = base.appendingPathExtension("owner-lock").path
             var addr = sockaddr_un()
             addr.sun_family = sa_family_t(AF_UNIX)
             let bytes = path.utf8
-            guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
             withUnsafeMutableBytes(of: &addr.sun_path) { destination in
                 destination.copyBytes(from: bytes)
             }
             address = addr
-        }
-
-        private static func privateDirectory(_ path: String, disallowed: mode_t = 0o022) -> Bool {
-            var info = stat()
-            return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR &&
-                info.st_uid == getuid() && info.st_mode & disallowed == 0
         }
 
         func withAddress(_ perform: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
@@ -136,7 +172,12 @@ final class UnixInstance: @unchecked Sendable {
                         _ = unlink(endpoint.path)
                         return .owner
                     }
-                    ownersLock.withLock { owners.append(owner) }
+                    ownersLock.withLock {
+                        #if os(Linux)
+                        if owners.isEmpty { claimedID = id }
+                        #endif
+                        owners.append(owner)
+                    }
                     owner.start()
                     return .owner
                 }
@@ -185,11 +226,23 @@ final class UnixInstance: @unchecked Sendable {
     }
 
     static func release() {
+        #if os(Linux)
+        var bus: OpaquePointer?
+        #endif
         let active = ownersLock.withLock {
             let active = owners
             owners.removeAll()
+            #if os(Linux)
+            bus = applicationBus
+            applicationBus = nil
+            claimedID = nil
+            #endif
             return active
         }
+        #if os(Linux)
+        // Let go of the bus name before another launch can claim the socket.
+        rune_linux_application_release(bus)
+        #endif
         for server in active { server.stop() }
     }
 

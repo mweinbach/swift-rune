@@ -132,6 +132,31 @@ struct Sync3355GraphicsTextCodeBlockTests {
         check { style, width in system.shapePortable(text: text, style: style, maxWidth: width, pixelScale: scale) }
     }
 
+    @Test("portable wraps, blank lines and measurement share one gap per code run")
+    func portableWrappedCodeSpacing() throws {
+        let system = TextSystem()
+        let text = String(repeating: "M", count: 20) + "\n\nz"
+        var code = TextStyle(size: 14, lineHeight: 20, family: .monospace, wrap: .wrap, wrapAnywhere: true)
+        code.paragraphBlocks = [.code, .code, .paragraph]
+        code.codeBlockStyle = CodeBlockStyle().padding(0, 3).spacing(5)
+        for emitGlyphs in [false, true] {
+            let result = system.shapePortable(text: text, style: code, maxWidth: 60,
+                                              pixelScale: scale, emitGlyphs: emitGlyphs)
+            let lines = system.visualLines(in: result)
+            try #require(lines.count > 3)
+            let expected: [Float] = lines.indices.map { i in
+                Float(i) * 20 + (i == lines.count - 1 ? 16 : 8)
+            }
+            #expect(lines.map(\.originY) == expected)
+            #expect(lines.indices.map { result.lineTopPt($0) } == expected)
+            #expect(result.size.y == Float(lines.count) * 20 + 16)
+            #expect(result.lineBaselinesPx.count == expected.count)
+            if let base = result.lineBaselinesPx.first {
+                #expect(result.lineBaselinesPx.map { $0 - base } == expected.map { ($0 - 8) * scale })
+            }
+        }
+    }
+
     @Test("padding and spacing push code runs down and grow the layout without moving other lines")
     func verticalSpacing() throws {
         let system = TextSystem()

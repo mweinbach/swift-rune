@@ -15,11 +15,28 @@ import Metal
 public enum IOSApp {
     @MainActor
     public static func run<State>(_ spec: AppSpec<State>, parsed: ToolingArgs) throws {
+        #if os(iOS)
+        if IOSStandaloneApp.runningApplication == nil {
+            return try IOSStandaloneApp.start(cpuFirst: .default, backend: parsed.forceCPU ? .software : .auto,
+                                              srgbBlend: spec.srgbBlend) {
+                try makeViewController(spec, parsed: parsed)
+            }
+        }
+        #endif
         try install(makeViewController(spec, parsed: parsed))
     }
 
     @MainActor
     public static func run<State>(_ app: App<State>, parsed: ToolingArgs) throws {
+        #if os(iOS)
+        if IOSStandaloneApp.runningApplication == nil {
+            return try IOSStandaloneApp.start(cpuFirst: app.cpuFirstMode,
+                                              backend: parsed.forceCPU ? .software : app.gpuBackendPreference,
+                                              srgbBlend: app.srgbBlendEnabled) {
+                try makeViewController(app, parsed: parsed)
+            }
+        }
+        #endif
         try install(makeViewController(app, parsed: parsed))
     }
 
@@ -45,13 +62,24 @@ public enum IOSApp {
     ) throws -> RuneIOSViewController<State> {
         var app = App(title: spec.title, size: spec.size, minSize: spec.minSize, dark: spec.dark,
                       state: spec.makeState(), view: spec.view)
+        app.inspectSocketEndpoint = spec.inspectSocketEndpoint
+        app.windowOptionsValue.inspectDenyInput = spec.inspectInputDenied
         app.fontData = spec.fonts
         app.fontFamilies = spec.families
-        app.scenes = spec.scenes
+        app.familyFeatureDefaults = spec.familyFeatureDefaults
+        app.sceneRegistry = spec.sceneRegistry
         app.setupHook = spec.setup
+        app.setupStateHook = spec.setupState
         app.pollHook = spec.poll
+        app.onClockChangeHook = spec.onClockChange
+        app.turnHooks = spec.turnHooks
         app.onKeyHook = spec.onKey
         app.srgbBlendEnabled = spec.srgbBlend
+        app.wideColorEnabled = spec.wideColor
+        app.wideColorBlendValue = spec.wideColorBlend
+        app.wideColorDepthValue = spec.wideColorDepth
+        app.systemChromeValue = spec.systemChrome
+        app.maxNativeMaterialsValue = spec.maxNativeMaterials
         let controller = try makeViewController(app, parsed: parsed)
         controller.runeView.runtime.onAppFileDrop = spec.onFileDrop
         controller.runeView.runtime.onFileDrop = spec.onFileDropPhase
@@ -67,11 +95,16 @@ public enum IOSApp {
         let traits = UITraitCollection.current
         let runtime = app.makeRuntime(
             viewport: parsed.viewportOverride ?? app.size,
-            pixelScale: Float(max(1, traits.displayScale)),
+            pixelScale: IOSDisplayScaleInputs(traitDisplay: Float(traits.displayScale)).resolved(),
             systemDark: parsed.darkOverride ?? app.dark ?? (traits.userInterfaceStyle == .dark),
             reducedMotion: parsed.reducedMotion || UIAccessibility.isReduceMotionEnabled,
             sceneName: parsed.sceneName
         )
+        runtime.srgbBlend = WindowSurfaceFormat.metal(wideColor: app.wideColorEnabled,
+            blend: app.wideColorBlendValue, srgbBlend: app.srgbBlendEnabled)
+            .effectiveSrgbBlend(app.srgbBlendEnabled)
+        runtime.enableAsyncSystemFallbacks()
+        runtime.setWindowKey("main")
         runtime.recordEvents = false
         runtime.urlOpener.headless = false
         _ = runtime.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
@@ -79,12 +112,13 @@ public enum IOSApp {
             runtime: runtime,
             timeScale: parsed.timeScale,
             respectSystemAppearance: parsed.darkOverride == nil && app.dark == nil,
-            backend: parsed.forceCPU ? .software : app.gpuBackendPreference
+            backend: (parsed.forceCPU || app.cpuFirstMode.effective() == .only) ? .software : app.gpuBackendPreference
         )
         controller.configure(app)
         controller.runeView.forcesReducedMotion = parsed.reducedMotion
         #if os(iOS)
         controller.listenForIncomingURLs()
+        controller.listenForRemoteNotifications(app)
         #endif
         try controller.runeView.configureTrace(parsed)
         return controller
@@ -95,7 +129,12 @@ public enum IOSApp {
 public final class RuneTextPosition: UITextPosition {
     public let offset: Int
 
-    public init(offset: Int) {
+    let session: IOSKeyboardToken?
+
+    public convenience init(offset: Int) { self.init(offset: offset, session: nil) }
+
+    init(offset: Int, session: IOSKeyboardToken?) {
+        self.session = session
         self.offset = max(0, offset)
         super.init()
     }
@@ -105,7 +144,12 @@ public final class RuneTextPosition: UITextPosition {
 public final class RuneTextRange: UITextRange {
     public let range: Range<Int>
 
-    public init(range: Range<Int>) {
+    let session: IOSKeyboardToken?
+
+    public convenience init(range: Range<Int>) { self.init(range: range, session: nil) }
+
+    init(range: Range<Int>, session: IOSKeyboardToken?) {
+        self.session = session
         let lo = max(0, range.lowerBound)
         let hi = max(lo, range.upperBound)
         self.range = lo..<hi
@@ -113,8 +157,8 @@ public final class RuneTextRange: UITextRange {
     }
 
     public override var isEmpty: Bool { range.isEmpty }
-    public override var start: UITextPosition { RuneTextPosition(offset: range.lowerBound) }
-    public override var end: UITextPosition { RuneTextPosition(offset: range.upperBound) }
+    public override var start: UITextPosition { RuneTextPosition(offset: range.lowerBound, session: session) }
+    public override var end: UITextPosition { RuneTextPosition(offset: range.upperBound, session: session) }
 }
 
 /// `UITextSelectionRect` exposing shaped line selection geometry to UIKit text interaction.
@@ -143,15 +187,45 @@ private final class RuneTextSelectionRect: UITextSelectionRect {
 @MainActor
 public final class RuneIOSView<State>: UIView, UITextInput {
     public let runtime: Runtime<State>
+    #if os(iOS)
+    private let nativeViewHost = IOSNativeViews()
+    private var accessibilityHost: IOSAccessibilityHost<State>?
+    #endif
+    fileprivate let lifecycle = MobileWindowLifecycle<State>()
     fileprivate let timeScale: Double
     private let respectSystemAppearance: Bool
+    fileprivate var inspector: MobileInspectionController?
+    fileprivate var inspectInputDenied = false
+    private var inspectPresents: UInt64 = 0
+    private var inspectAppearance: ColorScheme?
     private let startTime: TimeInterval
-    private var activeContact: (id: UInt64, button: PointerButton?)?
+    private struct Contact {
+        let button: PointerButton?
+        var sample: PointerTelemetry
+        var point: Vec2
+        var forwarded = false
+    }
+    #if os(iOS)
+    private let selectionDriver: IOSSelectionDriver<State>
+    private var selectionUI: IOSSelectionUIKit?
+    #endif
+    private var activeContacts: [UInt64: Contact] = [:]
     private(set) var didSignalReady = false
     fileprivate var requestFrame: (() -> Void)?
+    fileprivate var rearmDisplayLink: (() -> Void)?
     fileprivate var frameFinished: ((Bool) -> Void)?
+    fileprivate var stopLink: (() -> Void)?
+    fileprivate var scheduleLinkWake: ((AttemptToken, Double) -> Void)?
     fileprivate var beforeFrame: ((Double) -> Void)?
     fileprivate var firstFrame: (() -> Void)?
+    fileprivate weak var surfaceHandle: WindowHandle?
+    #if os(iOS)
+    /// For embedding in an existing view controller, read this snapshot
+    /// initially and observe subsequent changes via onSystemChromeChange.
+    public var systemChrome: IOSSystemChrome { .init(runtime.systemChrome()) }
+    public var onSystemChromeChange: ((IOSSystemChrome) -> Void)?
+    fileprivate var updateControllerChrome: ((SystemChrome) -> Void)?
+    #endif
     fileprivate var reports: FrameReports<State>?
     private var nativeTrace: NativeWindowTrace?
     fileprivate var compositor: AnyCompositor<State>?
@@ -163,14 +237,20 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     private var rendering = false
     fileprivate lazy var windowRest = AppleWindowRest { [weak self] all in
         guard let self else { return }
-        runtime.rest(at: nowSeconds())
-        #if canImport(Metal)
-        metalRenderer?.giveBackForWindowRest(all: all)
-        #endif
+        _ = trimMemory(all: all, memoryWarning: false)
     }
     private var textIdleObserver: AppleTextIdleObserver?
     fileprivate var frameRequested = false
+    #if os(iOS)
+    private let pointerDelegate = IOSPointerDelegate()
+    private let contextMenuDelegate = IOSContextMenuDelegate()
+    private let dragDropDelegate = IOSDragDropDelegate()
+    var keyboardSession = IOSKeyboardSession()
+    var keyboardResponder: IOSKeyboardResponder<State>?
+    let hardwareResponder = IOSHardwareResponder(frame: .zero)
+    #else
     private var editing = false
+    #endif
     public weak var inputDelegate: (any UITextInputDelegate)?
     public var markedTextStyle: [NSAttributedString.Key: Any]?
     private lazy var textTokenizer = UITextInputStringTokenizer(textInput: self)
@@ -193,7 +273,14 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     public var onMemoryWarning: ((inout State, inout Tx) -> Bool)?
     private var lifecycleTokens: [any NSObjectProtocol] = []
     #if os(iOS)
+    // nil until the first notification. Thereafter an empty frame is an
+    // explicit hide and wins over an animating, stale keyboard layout guide.
+    private var keyboardScreenFrame: CGRect?
+    #endif
+    #if os(iOS)
     private var scrollTopSentinel: IOSScrollTopSentinel?
+    private var networkWatch: NetworkWatch.Subscription?
+    private var clockObserver: ClockChangeObserver?
     /// Hardware keyboard routing, key repeat and ⌘ shortcuts (`platform/ios/{keys,presses}.rs`).
     private lazy var pressRouter: IOSPressRouter = {
         let router = IOSPressRouter()
@@ -201,6 +288,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             let now = nowSeconds()
             switch effect {
             case .key(let key, let pressed, let isRepeat):
+                if pressed { InputTime.PersonInput.key.arrived() }
                 return runtime.hostInput(pressed ? .keyPress : .keyRelease) {
                     IOSKeyDelivery.deliver(key, pressed: pressed, repeat: isRepeat, to: runtime, at: now)
                 }
@@ -221,10 +309,14 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     private let hapticEngine = IOSHapticEngine()
     /// `UIDocumentPickerViewController` presenter for file dialogs (`platform/ios/{picker,files}.rs`).
     fileprivate let documentPicker = IOSDocumentPickerCoordinator()
+    #if canImport(PhotosUI)
+    fileprivate let photoPicker = IOSPhotoPickerCoordinator()
+    #endif
     #endif
 
     #if canImport(Metal)
     private let metalRenderer: MetalRenderer?
+    private var drawableUsage = MetalDrawableUsage()
     #endif
 
     public override class var layerClass: AnyClass {
@@ -243,7 +335,14 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         backend: GpuBackend = .auto
     ) throws {
         self.runtime = runtime
+        #if os(iOS)
+        selectionDriver = IOSSelectionDriver(runtime: runtime)
+        if runtime.boundClipboard == nil { runtime.useClipboard(.shared) }
+        #endif
         self.timeScale = timeScale
+        #if os(iOS)
+        runtime.shareSheets = true
+        #endif
         self.respectSystemAppearance = respectSystemAppearance
         self.startTime = CACurrentMediaTime()
         #if canImport(Metal)
@@ -251,14 +350,14 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         if GpuBackendPolicy.windowBackend(backend) == .software {
             metalRenderer = nil
         } else {
-            GpuEvents.starting()
             do {
-                metalRenderer = try MetalRenderer()
+                metalRenderer = try MetalRenderer.adoptPrewarmedOrCreate()
             } catch MetalRenderer.RendererError.metalUnavailable {
                 guard GpuBackendPolicy.defaulted(env: ProcessInfo.processInfo.environment["RUNE_GPU_BACKEND"],
                                                 chosen: backend) else {
                     throw MetalRenderer.RendererError.metalUnavailable
                 }
+                GpuBackendPolicy.markMetalUnavailable("no Metal device")
                 metalRenderer = nil
             }
         }
@@ -280,12 +379,16 @@ public final class RuneIOSView<State>: UIView, UITextInput {
                 "drawableSize": NSNull(),
             ]
             metalLayer.device = gpu.device
-            metalLayer.pixelFormat = runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
+            MetalWindowColor(metalLayer, wide: runtime.edrWideColor, srgbBlend: runtime.srgbBlend,
+                             depth: runtime.wideColorDepth()).apply(to: metalLayer)
             // Backdrop and custom compositor passes sample the drawable texture.
             metalLayer.framebufferOnly = false
-            DisplayGpuAdapter(backend: .metal, device: gpu.device.name).reportIfRequested()
+            let adapter = DisplayGpuAdapter(backend: .metal, device: gpu.device.name)
+            runtime.installGpuTier(adapter)
+            adapter.reportIfRequested()
             metalLayer.contentsScale = CGFloat(runtime.pixelScale)
         } else {
+            runtime.installCpuTier(.softwareCpu)
             let content = CALayer()
             content.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
             layer.addSublayer(content)
@@ -294,11 +397,19 @@ public final class RuneIOSView<State>: UIView, UITextInput {
                 FileHandle.standardError.write(Data("Rune renderer: RuneRef CPU\n".utf8))
             }
         }
+        #else
+        runtime.installCpuTier(.softwareCpu)
         #endif
 
         #if !os(tvOS)
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.cancelsTouchesInView = false
         addGestureRecognizer(hover)
+        #if os(iOS)
+        pointerDelegate.attach(to: self)
+        contextMenuDelegate.attach(to: self)
+        dragDropDelegate.attach(to: self)
+        #endif
         #endif
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
@@ -310,6 +421,9 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         addGestureRecognizer(pan)
 
         if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitDisplayScale.self]) { (view: RuneIOSView<State>, previous) in
+                view.displayScaleChanged(previous: Float(previous.displayScale))
+            }
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: RuneIOSView<State>, _) in
                 view.syncAppearance()
                 view.stepHost(.traitDarkChanged(view.traitCollection.userInterfaceStyle == .dark))
@@ -324,6 +438,18 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         let sentinel = IOSScrollTopSentinel { [weak self] in self?.stepHost(.scrollToTop) }
         sentinel.attach(to: self)
         scrollTopSentinel = sentinel
+        let networkWake = Waker { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let subscription = self.networkWatch else { return }
+                for status in subscription.take() { self.stepHost(.networkStatusChanged(status)) }
+            }
+        }
+        networkWatch = NetworkWatch.Subscription(watch: .shared, waker: networkWake, eager: true)
+        clockObserver = ClockChangeObserver { [weak self] kind in
+            guard let self else { return }
+            stepHost(.hourCycleChanged(PlatformHourCycle.current()))
+            stepHost(.clockChanged(kind))
+        }
         #endif
         registerLifecycleObservers()
     }
@@ -335,10 +461,23 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
     isolated deinit {
         lifetime.markDeallocating()
+        #if os(iOS)
+        networkWatch = nil
+        clockObserver?.invalidate()
+        clockObserver = nil
+        selectionDriver.cancelAll(at: runtime.currentTime)
+        selectionUI?.tearDown()
+        #endif
         cancelHardwareKeys()
         stepHost(.destroy)
         #if os(iOS)
         documentPicker.shutdown()
+        #if canImport(PhotosUI)
+        photoPicker.shutdown()
+        #endif
+        runtime.cancelFileDialogs(at: runtime.currentTime)
+        runtime.cancelShares(at: runtime.currentTime)
+        runtime.cancelUserPresence()
         #endif
         runtime.cancelPreparedText()
     }
@@ -355,14 +494,24 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     /// Feeds one event through `IOSHostMachine`, deferring reentrant events FIFO.
     fileprivate func stepHost(_ event: IOSHostEvent) {
         if event == .destroy { lifetime.markDestroying() }
-        hostPump.dispatch(event) { ev in
-            if ev == .destroy {
-                // Detach observers and the sentinel before teardown effects can re-enter.
-                removeLifecycleObservers()
-            }
-            let effects = IOSHostMachine.step(&hostState, ev)
-            applyHost(effects)
+        hostPump.dispatch(event, deliverHostEvent)
+    }
+
+    func readHost<Value>(_ body: () -> Value?) -> Value? {
+        hostPump.guardRead(body, drain: deliverHostEvent) ?? nil
+    }
+
+    private func deliverHostEvent(_ ev: IOSHostEvent) {
+        if ev == .foregrounded { rearmDisplayLink?() }
+        // A request or wait deadline can arrive while presentation is paused.
+        if ev == .wake, !hostState.destroyed, !rendering { pumpInspector() }
+        if ev == .destroy {
+            runtime.resetShaderStatuses()
+            // Detach observers and the sentinel before teardown effects can re-enter.
+            removeLifecycleObservers()
         }
+        let effects = IOSHostMachine.step(&hostState, ev)
+        applyHost(effects)
     }
 
     private func applyHost(_ effects: [IOSHostEffect]) {
@@ -371,48 +520,125 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         let now = nowSeconds()
         for effect in effects {
             switch effect {
-            case .attachSurface, .resizeSurface, .setSafeArea, .setKeyboardInset:
-                // `layoutSubviews` / `updateSafeArea` own the Metal layer and inset merging.
-                break
+            case let .attachSurface(viewport, scale), let .resizeSurface(viewport, scale):
+                if case .attachSurface = effect { rearmDisplayLink?() }
+                inspector?.attach()
+                runtime.setCaptureHosted(true)
+                applySurface(viewport, scale: scale)
+                redraw = true
+            case .setSafeArea(let safe):
+                if runtime.setIOSKeyboardSafeArea(safe) { redraw = true }
+            case .setKeyboardInset(let points):
+                if runtime.keyboardInset() != points || runtime.keyboardInsetAnimating() {
+                    runtime.setKeyboardInset(points)
+                    redraw = true
+                }
+            case let .animateKeyboardInset(target, duration, curve):
+                runtime.animateKeyboardInset(target, duration: duration, curve: curve)
+                redraw = true
             case .detachSurface:
+                inspector?.detach()
+                runtime.closeFrameCaptureHost()
                 // `DetachSurface` drops haptics queued for a surface that is gone.
                 _ = runtime.takeHaptics()
-            case .setVisible, .setActive:
-                // Scene notifications in `RuneIOSViewController` own visibility and focus.
+            case .setVisible(let visible):
+                // The background trim follows this effect. Release hidden
+                // masks even for views without a RuneIOSViewController.
+                if runtime.liveVisible != visible { runtime.setLiveVisible(visible, at: now) }
+            case .setActive:
+                // Scene notifications in `RuneIOSViewController` own focus.
                 break
             case .setDark(let dark):
-                if respectSystemAppearance, runtime.systemDark != dark {
+                if (inspectAppearance == nil ? respectSystemAppearance : inspectAppearance == .system), runtime.systemDark != dark {
                     runtime.systemDark = dark
                     redraw = true
                 }
             case .setAccent(let accent):
+                SystemAccent.setCurrent(accent)
                 runtime.setSystemAccent(accent)
                 redraw = true
             case .setReduceMotion(let reduced):
                 runtime.setSystemReducedMotion(reduced || forcesReducedMotion)
                 redraw = true
+            case .setIncreasedContrast(let increased):
+                runtime.setSystemIncreasedContrast(increased)
+                redraw = true
+            case .setReducedTransparency(let reduced):
+                runtime.setSystemReducedTransparency(reduced)
+                redraw = true
+            case .setDisplayFeatures(let features):
+                runtime.setDisplayFeatures(features)
+                redraw = true
+            case .setBoldText(let value):
+                runtime.setBoldText(value)
+                redraw = true
+            case .setButtonShapes(let value):
+                runtime.setButtonShapes(value)
+                redraw = true
+            case .setDifferentiateWithoutColor(let value):
+                runtime.setDifferentiateWithoutColor(value)
+                redraw = true
+            case .setInvertColors(let value):
+                runtime.setInvertColors(value)
+                redraw = true
+            case .setLargeContentViewerEnabled(let value):
+                runtime.setLargeContentViewerEnabled(value)
+                redraw = true
+            case .setHourCycle(let cycle):
+                if runtime.syncOSHourCycleEvent(cycle) { redraw = true }
+            case .clockChanged(let kind):
+                runtime.notifyClockChange(kind)
+                runtime.waker.wake()
+            case .setNetworkStatus(let status):
+                if runtime.setNetworkStatus(status) { redraw = true }
             case .setTextScale(let scale):
                 runtime.setSystemTextScale(scale)
                 redraw = true
             case .trimMemory(let all, let memoryWarning):
+                // Background delivery consumes the pending window-rest trim.
+                if !memoryWarning { windowRest.cancel() }
                 if trimMemory(all: all, memoryWarning: memoryWarning) { redraw = true }
             case .scrollToTop:
                 let moved = runtime.hostInput(.wheel) { runtime.scrollToTop() }
                 if moved { redraw = true }
             case .willTerminate:
-                _ = runtime.dispatchClose(at: now)
-                runtime.dispatchQuit(at: now)
+                lifecycle.terminate(runtime, at: now, deliverClose: true)
                 finishTrace(enteringBackground: true)
-            case .touch(let id, let phase, _, _, _):
-                if phase == .cancelled, activeContact?.id == id { cancelActiveContact() }
+            case let .pointerHover(x, y, telemetry):
+                let changed = runtime.hostInput(.pointer) {
+                    runtime.windowPointerHover(Vec2(x, y), telemetry: telemetry.sample, at: now)
+                }
+                if changed { redraw = true }
+                #if os(iOS)
+                pointerDelegate.refresh()
+                #endif
+            case .pointerLeave:
+                let changed = runtime.hostInput(.pointer) { runtime.observePointerLeave(at: now) }
+                if changed { redraw = true }
+                #if os(iOS)
+                pointerDelegate.refresh()
+                #endif
+            case .touch(let id, let phase, _, _, _, _, _):
+                if phase == .cancelled { cancelContact(id) }
             case .keysLost:
                 cancelHardwareKeys()
-            case .startDisplayLink, .scheduleWakeAfter:
+            case .startDisplayLink:
                 redraw = true
-            case .stopDisplayLink, .drawFrame:
-                break
+            case .stopDisplayLink:
+                stopLink?()
+            case let .scheduleWakeAfter(attempt, seconds):
+                scheduleLinkWake?(attempt, seconds)
+            case let .drawFrame(target):
+                renderTick(target: target, refreshHz: observedRefreshHz)
             case .shutdown:
+                inspector?.shutdown()
+                inspector = nil
+                runtime.closeFrameCaptureHost()
                 #if os(iOS)
+                networkWatch = nil
+                clockObserver?.invalidate()
+                clockObserver = nil
+                detachAccessibilityHost()
                 scrollTopSentinel?.teardown()
                 scrollTopSentinel = nil
                 #endif
@@ -421,26 +647,54 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         if redraw, lifetime.isWakeAlive, hostState.canDraw { invalidateFrame() }
     }
 
-    /// `driver.rs::trim_memory`: background trims through the window-rest machine; a memory
-    /// warning trims Rune's caches and GPU scratch at once, then runs `onRest` and
-    /// `onMemoryWarning`. Returns whether visible state went stale.
+    /// Background transitions run the rest hook even before the first draw.
+    /// Only an OS memory warning also runs the pressure hook.
     private func trimMemory(all: Bool, memoryWarning: Bool) -> Bool {
-        guard memoryWarning else {
-            windowRest.step(.unseen)
-            return false
+        runtime.trimEmbeddedMemory(all: all, at: nowSeconds(),
+                                   warning: memoryWarning ? onMemoryWarning : nil) {
+            #if canImport(Metal)
+            metalRenderer?.giveBackForWindowRest(all: all)
+            #endif
         }
-        let now = nowSeconds()
-        runtime.rest(at: now)
-        #if canImport(Metal)
-        metalRenderer?.giveBackForWindowRest(all: all)
-        #endif
-        if let onMemoryWarning { _ = runtime.updateIf(at: now, onMemoryWarning) }
-        return runtime.isStale
     }
 
     private func registerLifecycleObservers() {
         let center = NotificationCenter.default
+        #if os(iOS)
+        let beginKey = UIResponder.keyboardFrameBeginUserInfoKey
+        let endKey = UIResponder.keyboardFrameEndUserInfoKey
+        let durationKey = UIResponder.keyboardAnimationDurationUserInfoKey
+        let curveKey = UIResponder.keyboardAnimationCurveUserInfoKey
+        for (name, hiding) in [(UIResponder.keyboardWillChangeFrameNotification, false),
+                               (UIResponder.keyboardWillHideNotification, true)] {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                func frame(_ key: String) -> CGRect? {
+                    guard let value = note.userInfo?[key] as? NSValue else { return nil }
+                    let type = String(cString: value.objCType)
+                    guard IOSKeyboardGeometry.objcTypeIsCGRect(type),
+                          type.contains("dd") == (MemoryLayout<CGFloat>.size == MemoryLayout<Double>.size)
+                    else { return nil }
+                    return value.cgRectValue
+                }
+                let begin = frame(beginKey), end = frame(endKey)
+                let duration = (note.userInfo?[durationKey] as? NSNumber)?.doubleValue
+                let curve = (note.userInfo?[curveKey] as? NSNumber)?.intValue
+                MainActor.assumeIsolated {
+                    self?.keyboardFrameChanged(begin: begin, end: end, duration: duration,
+                                               curve: curve, hiding: hiding)
+                }
+            }
+            lifecycleTokens.append(token)
+        }
+        #endif
         for (name, kind) in IOSLifecycle.observedNotifications {
+            #if os(iOS)
+            // ClockChangeObserver already forwards these to the shared pump.
+            switch kind {
+            case .systemTimeZoneChanged, .systemClockChanged, .significantTimeChanged: continue
+            default: break
+            }
+            #endif
             let token = center.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.lifetime.isWakeAlive else { return }
@@ -460,11 +714,19 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     /// `view/lifecycle.rs::deliver_notification`.
     private func deliverLifecycle(_ kind: IOSLifecycleNotification) {
         switch kind {
-        case .willResignActive: stepHost(.resignActive)
+        case .willResignActive:
+            #if os(iOS)
+            accessibilityHost?.resetThrottle()
+            #endif
+            cancelActiveContact()
+            stepHost(.resignActive)
         case .didBecomeActive:
             syncSystemPreferences()
             stepHost(.becomeActive)
         case .didEnterBackground:
+            #if os(iOS)
+            accessibilityHost?.resetThrottle()
+            #endif
             cancelActiveContact()
             cancelHardwareKeys()
             stepHost(.backgrounded)
@@ -474,13 +736,38 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         case .willTerminate: stepHost(.willTerminate)
         case .didReceiveMemoryWarning: stepHost(.memoryWarning)
         case .reduceMotionChanged: stepHost(.reduceMotionChanged(UIAccessibility.isReduceMotionEnabled))
+        case .increasedContrastChanged: stepHost(.increasedContrastChanged(SystemPreferences.increasedContrast()))
+        case .reducedTransparencyChanged: stepHost(.reducedTransparencyChanged(SystemPreferences.reducedTransparency()))
         case .contentSizeCategoryChanged: stepHost(.textScaleChanged(readTextScale()))
+        case .systemTimeZoneChanged: stepHost(.clockChanged(.timeZoneChanged))
+        case .systemClockChanged: stepHost(.clockChanged(.systemClockAdjusted))
+        case .significantTimeChanged: stepHost(.clockChanged(.significantTimeChange))
+        case .currentLocaleChanged: stepHost(.hourCycleChanged(PlatformHourCycle.current()))
+        case .boldTextChanged: stepHost(.boldTextChanged(SystemPreferences.boldText()))
+        case .buttonShapesChanged: stepHost(.buttonShapesChanged(SystemPreferences.buttonShapes()))
+        case .differentiateWithoutColorChanged: stepHost(.differentiateWithoutColorChanged(SystemPreferences.differentiateWithoutColor()))
+        case .invertColorsChanged: stepHost(.invertColorsChanged(SystemPreferences.invertColors()))
+        case .largeContentViewerEnabledChanged: stepHost(.largeContentViewerEnabledChanged(SystemPreferences.largeContentViewerEnabled()))
         }
     }
 
-    /// `view/lifecycle.rs::sync_system_preferences`: Reduce Motion, Dynamic Type and tint.
+    /// Receive fold or hinge geometry in logical view points from an embedding host.
+    public func setDisplayFeatures(_ features: [DisplayFeature]) {
+        stepHost(.displayFeaturesChanged(features))
+    }
+
+    /// Refresh appearance and accessibility preferences after the app resumes.
     private func syncSystemPreferences() {
+        _ = runtime.readSystemAccessibilitySettings(forceReducedMotion: forcesReducedMotion)
         stepHost(.reduceMotionChanged(UIAccessibility.isReduceMotionEnabled))
+        stepHost(.increasedContrastChanged(SystemPreferences.increasedContrast()))
+        stepHost(.reducedTransparencyChanged(SystemPreferences.reducedTransparency()))
+        stepHost(.boldTextChanged(SystemPreferences.boldText()))
+        stepHost(.buttonShapesChanged(SystemPreferences.buttonShapes()))
+        stepHost(.differentiateWithoutColorChanged(SystemPreferences.differentiateWithoutColor()))
+        stepHost(.invertColorsChanged(SystemPreferences.invertColors()))
+        stepHost(.largeContentViewerEnabledChanged(SystemPreferences.largeContentViewerEnabled()))
+        stepHost(.hourCycleChanged(PlatformHourCycle.current()))
         stepHost(.textScaleChanged(readTextScale()))
         stepHost(.tintChanged(readTintAccent()))
     }
@@ -525,6 +812,29 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         stepHost(.hardwareKeysHeld(held))
     }
 
+    /// Resume drawing on the next display tick. Calls made while paused
+    /// remain pending until the host becomes drawable.
+    public func wake() {
+        guard lifetime.isWakeAlive else { return }
+        stepHost(.wake)
+    }
+
+    /// Stop drawing and release foreground-only input state for an embedded view.
+    public func pause() {
+        guard lifetime.isWakeAlive else { return }
+        deliverLifecycle(.didEnterBackground)
+    }
+
+    public func resume() {
+        guard lifetime.isWakeAlive else { return }
+        deliverLifecycle(.willEnterForeground)
+    }
+
+    /// Supply keyboard overlap in logical points to a manually hosted view.
+    public func setKeyboardInset(_ points: Float) {
+        stepHost(.keyboardInsetChanged(points))
+    }
+
     /// Host or controller memory warning (`rune_ios_view_memory_warning`).
     public func receiveMemoryWarning() {
         stepHost(.memoryWarning)
@@ -549,34 +859,56 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
+        #if canImport(Metal) && canImport(QuartzCore)
+        runtime.setGpuResourcesHosted(window != nil && metalRenderer != nil)
+        #endif
         if window == nil {
+            surfaceHandle?.setSurfaceScale(nil)
+            #if os(iOS)
+            keyboardScreenFrame = nil
+            contextMenuDelegate.clear()
+            dragDropDelegate.clear()
+            closeKeyboardSession()
+            hardwareResponder.removeFromSuperview()
+            selectionUI?.tearDown()
+            selectionUI = nil
+            detachAccessibilityHost()
+            nativeViewHost.detach()
+            #endif
             finishTrace()
             textIdleObserver = nil
             windowRest.step(.unseen)
             cancelHardwareKeys()
             stepHost(.windowDetached)
+            stepHost(.keyboardInsetChanged(0))
         } else {
+            #if os(iOS)
+            attachAccessibilityHost()
+            #endif
             // Preferences persist before attach so the attach replays the live values.
             syncSystemPreferences()
             let insets = safeAreaInsets
             stepHost(.windowAttached(
                 viewport: SIMD2(Float(bounds.width), Float(bounds.height)),
-                scale: Float(traitCollection.displayScale),
+                scale: syncDisplayScale().scale,
                 dark: traitCollection.userInterfaceStyle == .dark,
                 safeArea: IOSInsets.uiEdgeInsetsToSafeArea(top: Float(insets.top), left: Float(insets.left),
                                                            bottom: Float(insets.bottom), right: Float(insets.right))
             ))
+            updateSafeArea()
+            #if os(iOS)
+            reclaimHardwareResponder()
+            #endif
         }
     }
 
     public var hasText: Bool {
-        guard let snap = IOSTextInputBridge.snapshot(of: runtime) else { return runtime.hasImeTarget }
-        return snap.isSecure ? true : snap.utf16Length > 0
+        runtime.iosKeyboardSample(fullDocument: true)?.document().hasText ?? false
     }
     public var isSecureTextEntry = false
 
     /// Views embedded without a RuneIOSViewController still draw in response to input.
-    private func invalidateFrame() {
+    func invalidateFrame() {
         if let requestFrame { requestFrame() } else { renderTick() }
     }
 
@@ -584,15 +916,13 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         let now = nowSeconds()
         inputDelegate?.textWillChange(self)
         runtime.hostInput(.keyPress) {
-            if !runtime.hasSecureFocus && runtime.hasImeTarget && text != "\n" && text != "\r" && text != "\t" {
-                if !runtime.dispatchImeEvent(.commit(text), at: now) {
-                    for scalar in text {
-                        _ = runtime.keyDown(KeyEvent(key: .text(String(scalar))), at: now)
-                    }
-                }
+            if runtime.hasImeTarget || runtime.hasSecureFocus {
+                _ = IOSTextInputBridge.insertText(in: runtime, text, at: now)
             } else {
-                for scalar in text {
-                    let key: Key = (scalar == "\n" || scalar == "\r") ? .enter : (scalar == "\t" ? .tab : .text(String(scalar)))
+                // Embedded Rune views can also receive direct keys without
+                // a text session (for example an app-owned shortcut surface).
+                for character in text {
+                    let key: Key = character.isNewline ? .enter : (character == "\t" ? .tab : .text(String(character)))
                     _ = runtime.keyDown(KeyEvent(key: key), at: now)
                 }
             }
@@ -603,7 +933,12 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
     public func deleteBackward() {
         inputDelegate?.textWillChange(self)
-        _ = runtime.hostInput(.keyPress) { runtime.keyDown(KeyEvent(key: .backspace), at: nowSeconds()) }
+        _ = runtime.hostInput(.keyPress) {
+            if runtime.hasImeTarget || runtime.hasSecureFocus {
+                return IOSTextInputBridge.deleteBackward(in: runtime, at: nowSeconds())
+            }
+            return runtime.keyDown(KeyEvent(key: .backspace), at: nowSeconds())
+        }
         inputDelegate?.textDidChange(self)
         invalidateFrame()
     }
@@ -611,6 +946,16 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     // MARK: - VoiceOver view gestures (upstream f64ce275d `platform/ios/accessibility.rs`)
 
     /// Two-finger Z scrub: Escape goes to Rune; an open modal always consumes the gesture.
+    public override func accessibilityPerformMagicTap() -> Bool {
+        guard lifetime.isWakeAlive else { return false }
+        #if os(iOS)
+        if let accessibilityHost { return accessibilityHost.accessibilityPerformMagicTap(node: nil) }
+        #endif
+        guard runtime.performMagicTap() else { return false }
+        invalidateFrame()
+        return true
+    }
+
     public override func accessibilityPerformEscape() -> Bool {
         let handled = runtime.iosAccessibilityPerformEscape { [self] in
             runtime.keyDown(KeyEvent(key: .escape), at: nowSeconds())
@@ -621,7 +966,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
     /// Three-finger swipe: pages the scroll container of the VoiceOver-focused element.
     public override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
-        let focused = (UIAccessibility.focusedElement(using: .notificationVoiceOver) as? RuneUIAccessibilityElement)?.nodeId
+        let focused = (UIAccessibility.focusedElement(using: .notificationVoiceOver) as? RuneUIAccessibilityElement)?.actionTarget
         guard runtime.iosAccessibilityScroll(target: focused, rawDirection: direction.rawValue, at: nowSeconds()) else {
             return false
         }
@@ -702,14 +1047,13 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     public func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
         guard let pos = position as? RuneTextPosition else { return nil }
         let len = IOSTextInputBridge.snapshot(of: runtime)?.utf16Length ?? 0
-        let target = pos.offset + offset
-        guard target >= 0 && target <= len else { return nil }
-        return RuneTextPosition(offset: target)
+        guard pos.offset <= len, offset >= -pos.offset, offset <= len - pos.offset else { return nil }
+        return RuneTextPosition(offset: pos.offset + offset)
     }
 
     public func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
         switch direction {
-        case .left, .up: return self.position(from: position, offset: -offset)
+        case .left, .up: return offset == Int.min ? nil : self.position(from: position, offset: -offset)
         case .right, .down: return self.position(from: position, offset: offset)
         @unknown default: return self.position(from: position, offset: offset)
         }
@@ -754,8 +1098,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
     public func firstRect(for range: UITextRange) -> CGRect {
         guard let runeRange = range as? RuneTextRange else { return .zero }
-        let rects = IOSTextInputBridge.selectionRects(in: runtime, forUTF16Range: runeRange.range)
-        guard let first = rects.first else { return .zero }
+        let first = IOSTextInputBridge.firstRect(in: runtime, forUTF16Range: runeRange.range)
         return CGRect(x: CGFloat(first.x), y: CGFloat(first.y), width: CGFloat(first.width), height: CGFloat(first.height))
     }
 
@@ -767,12 +1110,14 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
     public func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
         guard let runeRange = range as? RuneTextRange else { return [] }
-        let rects = IOSTextInputBridge.selectionRects(in: runtime, forUTF16Range: runeRange.range)
-        return rects.enumerated().map { index, r in
-            RuneTextSelectionRect(
+        let rects = IOSTextInputBridge.geometry(in: runtime).selection(runeRange.range)
+        return rects.map { info in
+            let r = info.rect
+            return RuneTextSelectionRect(
                 rect: CGRect(x: CGFloat(r.x), y: CGFloat(r.y), width: CGFloat(r.width), height: CGFloat(r.height)),
-                containsStart: index == 0,
-                containsEnd: index == rects.count - 1
+                containsStart: info.containsStart,
+                containsEnd: info.containsEnd,
+                writingDirection: info.rtl ? .rightToLeft : .leftToRight
             )
         }
     }
@@ -783,63 +1128,129 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     public func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
-        let raw = IOSTextInputBridge.closestUTF16Offset(in: runtime, to: Vec2(Float(point.x), Float(point.y)))
-        guard let runeRange = range as? RuneTextRange else { return RuneTextPosition(offset: raw) }
-        return RuneTextPosition(offset: min(max(raw, runeRange.range.lowerBound), runeRange.range.upperBound))
+        let raw = IOSTextInputBridge.geometry(in: runtime).closest(
+            to: Vec2(Float(point.x), Float(point.y)), within: (range as? RuneTextRange)?.range
+        )
+        return RuneTextPosition(offset: raw)
     }
 
     public func characterRange(at point: CGPoint) -> UITextRange? {
-        let offset = IOSTextInputBridge.closestUTF16Offset(in: runtime, to: Vec2(Float(point.x), Float(point.y)))
-        let len = IOSTextInputBridge.snapshot(of: runtime)?.utf16Length ?? 0
-        let end = min(offset + 1, len)
-        return RuneTextRange(range: offset..<end)
+        let p = Vec2(Float(point.x), Float(point.y))
+        guard let hit = IOSTextInputBridge.characterRange(in: runtime, at: p) else { return nil }
+        return RuneTextRange(range: hit)
+    }
+
+    /// UIKit can install the view and its Metal layer at 1× before a scene
+    /// is attached. Query the scene again on moves, even for equal-size views.
+    private func syncDisplayScale() -> (scale: Float, changed: Bool) {
+        var inputs = IOSDisplayScaleInputs(traitDisplay: Float(traitCollection.displayScale),
+                                           currentContent: Float(contentScaleFactor))
+        #if os(iOS) || os(tvOS)
+        inputs.windowSceneScreen = window?.windowScene.map { Float($0.screen.scale) }
+        inputs.windowScreen = window.map { Float($0.screen.scale) }
+        #endif
+        let scale = inputs.resolved()
+        surfaceHandle?.setSurfaceScale(window == nil ? nil : Double(scale))
+        var changed = false
+        if IOSDisplayScaleInputs.scaleDiffers(current: Float(contentScaleFactor), target: scale) {
+            contentScaleFactor = CGFloat(scale)
+            changed = true
+        }
+        if IOSDisplayScaleInputs.scaleDiffers(current: Float(layer.contentsScale), target: scale) {
+            layer.contentsScale = CGFloat(scale)
+            changed = true
+        }
+        return (scale, changed)
+    }
+
+    private func displayScaleChanged(previous: Float) {
+        guard lifetime.isWakeAlive else { return }
+        let (scale, changed) = syncDisplayScale()
+        guard window != nil,
+              IOSDisplayScaleInputs.shouldNotifyScaleChange(
+                  viewOrLayerUpdated: changed, previousTraitScale: previous,
+                  attachedSurfaceScale: hostState.surface.attachedScale, resolved: scale),
+              let viewport = IOSInsets.sanitizeViewport(Float(bounds.width), Float(bounds.height))
+        else { return }
+        stepHost(.layoutChanged(viewport: viewport, scale: scale))
+    }
+
+    private func applySurface(_ viewport: SIMD2<Float>, scale: Float) {
+        runtime.stepViewport(Vec2(viewport.x, viewport.y), pixelScale: scale)
+        cpuContent?.frame = bounds
+        cpuContent?.contentsScale = CGFloat(scale)
+        #if canImport(Metal) && canImport(QuartzCore)
+        if let metalLayer = layer as? CAMetalLayer {
+            let px = IOSInsets.drawableSizePx(viewport, scale: scale)
+            let extent = CGSize(width: CGFloat(px.width), height: CGFloat(px.height))
+            if metalLayer.contentsScale != CGFloat(scale) || metalLayer.drawableSize != extent {
+                runtime.surfaceMeter?.configured()
+                metalLayer.contentsScale = CGFloat(scale)
+                metalLayer.drawableSize = extent
+            }
+        }
+        #endif
     }
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        let scale = Float(max(1.0, traitCollection.displayScale))
-        let size = Vec2(Float(bounds.width), Float(bounds.height))
+        guard lifetime.isWakeAlive else { return }
+        let size = SIMD2(Float(bounds.width), Float(bounds.height))
         #if os(iOS)
         scrollTopSentinel?.syncWidth(size.x)
         #endif
-        stepHost(.layoutChanged(viewport: SIMD2(size.x, size.y), scale: scale))
+        stepHost(.layoutChanged(viewport: size, scale: syncDisplayScale().scale))
         if size.x > 0 && size.y > 0 {
-            updateSafeArea()
-            runtime.stepViewport(size, pixelScale: scale)
             cpuContent?.frame = bounds
-            contentScaleFactor = CGFloat(scale)
-            #if canImport(Metal) && canImport(QuartzCore)
-            if let metalLayer = self.layer as? CAMetalLayer {
-                metalLayer.contentsScale = CGFloat(scale)
-                metalLayer.drawableSize = CGSize(
-                    width: CGFloat(size.x * scale),
-                    height: CGFloat(size.y * scale)
-                )
-            }
-            #endif
-            invalidateFrame()
+            updateSafeArea()
         }
     }
 
+    #if os(iOS)
+    private func keyboardFrameChanged(begin: CGRect?, end: CGRect?, duration: Double?,
+                                      curve: Int?, hiding: Bool) {
+        guard lifetime.isWakeAlive, let window else { return }
+        func geometry(_ rect: CGRect) -> SIMD4<Float> {
+            SIMD4(Float(rect.origin.x), Float(rect.origin.y), Float(rect.width), Float(rect.height))
+        }
+        func local(_ screen: CGRect) -> SIMD4<Float> {
+            let inWindow = window.convert(screen, from: nil as UIWindow?)
+            return geometry(convert(inWindow, from: window))
+        }
+        keyboardScreenFrame = hiding ? .zero : end ?? .zero
+        let info = IOSKeyboardGeometry.notification(view: geometry(bounds), begin: begin.map(local),
+            end: end.map(local), duration: duration, rawCurve: curve, hiding: hiding)
+        stepHost(.keyboardInsetAnimated(begin: info.beginInset, end: info.endInset,
+                                       duration: info.duration, curve: info.curve))
+    }
+    #endif
+
     private func updateSafeArea() {
+        guard lifetime.isWakeAlive, let window else { return }
         let insets = safeAreaInsets
-        var bottom = insets.bottom
-        var keyboardInset: CGFloat = 0
+        let safe = IOSInsets.uiEdgeInsetsToSafeArea(top: Float(insets.top), left: Float(insets.left),
+                                                   bottom: Float(insets.bottom), right: Float(insets.right))
+        stepHost(.safeAreaChanged(safe))
+        #if os(iOS) || os(visionOS)
+        func geometry(_ rect: CGRect) -> SIMD4<Float> {
+            SIMD4(Float(rect.origin.x), Float(rect.origin.y), Float(rect.width), Float(rect.height))
+        }
+        let view = geometry(bounds)
         #if os(iOS)
-        // The default guide tracks a docked keyboard and returns to the bottom safe area when hidden.
-        let keyboard = keyboardLayoutGuide.layoutFrame
-        if !keyboard.isEmpty, bounds.intersects(keyboard) {
-            let overlap = max(0, bounds.maxY - max(bounds.minY, keyboard.minY))
-            keyboardInset = overlap
-            bottom = max(bottom, overlap)
+        if let screen = keyboardScreenFrame {
+            let inWindow = window.convert(screen, from: nil as UIWindow?)
+            let local = geometry(convert(inWindow, from: window))
+            let target = IOSKeyboardGeometry.keyboardInset(view: view, keyboard: local)
+            // Layout alongside a notification must not snap its active animation.
+            if target != hostState.keyboardInset || !hostState.keyboardInsetAnimating {
+                stepHost(.keyboardInsetChanged(target))
+            }
+            return
         }
         #endif
-        let prevKeyboard = runtime.keyboardInset()
-        runtime.setKeyboardInset(Float(keyboardInset))
-        let safeChanged = runtime.setSafeAreaInsets(SIMD4(Float(insets.top), Float(insets.right), Float(bottom), Float(insets.left)))
-        if safeChanged || abs(prevKeyboard - runtime.keyboardInset()) > 0.5 {
-            invalidateFrame()
-        }
+        let guide = geometry(keyboardLayoutGuide.layoutFrame)
+        stepHost(.keyboardInsetChanged(IOSKeyboardGeometry.guideInset(view: view, guide: guide, bottomSafeArea: safe.z)))
+        #endif
     }
 
     public override func safeAreaInsetsDidChange() {
@@ -856,7 +1267,12 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     public func renderTick() {
-        renderTick(target: nil, refreshHz: nil)
+        stepHost(.displayLinkTick(targetTimestamp: nil))
+    }
+
+    fileprivate func displayTick(target: CFTimeInterval?, refreshHz: Double) {
+        if refreshHz.isFinite && refreshHz > 0 { observedRefreshHz = refreshHz }
+        stepHost(.displayLinkTick(targetTimestamp: target))
     }
 
     fileprivate func configureTrace(_ args: ToolingArgs) throws {
@@ -894,21 +1310,57 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         #endif
     }
 
+    /// Run request handlers on UIKit's owning thread. Waits and snapshots
+    /// acknowledge only submissions that made it through the surface draw.
+    private func pumpInspector() {
+        guard let inspector else { return }
+        let page = MobileInspectionPage(key: "main", target: runtime,
+                                        visible: hostState.canDraw && window != nil,
+                                        inputDenied: inspectInputDenied, frame: inspectPresents) { [weak self] scheme in
+            guard let self else { return }
+            inspectAppearance = scheme
+            runtime.setColorScheme(scheme)
+            if scheme == .system { runtime.setSystemDark(traitCollection.userInterfaceStyle == .dark) }
+        }
+        inspector.pump([page])
+    }
+
     fileprivate func renderTick(target: CFTimeInterval?, refreshHz: Double?) {
-        guard window != nil, bounds.width > 0, bounds.height > 0 else { return }
+        guard hostState.canDraw, window != nil, bounds.width > 0, bounds.height > 0 else { return }
         if let refreshHz, refreshHz.isFinite, refreshHz > 0 { observedRefreshHz = refreshHz }
         guard !rendering else { frameRequested = true; return }
         rendering = true
-        defer { rendering = false }
+        defer {
+            #if os(iOS)
+            if hostState.hovering { pointerDelegate.refresh() }
+            if let chrome = runtime.takeSystemChromeChange() {
+                updateControllerChrome?(chrome)
+                onSystemChromeChange?(IOSSystemChrome(chrome))
+            }
+            #endif
+            rendering = false
+        }
         frameRequested = false
         _ = MainQueueDispatcher.shared.drain()
+        pumpInspector()
         let start = CACurrentMediaTime()
         nativeTrace?.begin(runtime, now: start, refreshHz: refreshHz ?? screenRefreshHz)
         var tracedDrawable: UInt64?
         let t = max(previousFrameTime ?? 0, elapsed(at: max(start, target ?? start)))
+        #if os(iOS)
+        if #available(iOS 16, *), let screen = window?.windowScene?.screen {
+            runtime.deliverEdr(.fromRawApple(current: Double(screen.currentEDRHeadroom),
+                                            potential: Double(screen.potentialEDRHeadroom), reference: nil), at: t)
+        }
+        #endif
+        #if os(iOS)
+        _ = accessibilityHost?.receive()
+        #endif
         beforeFrame?(t)
         let dt = Float(max(0, t - (previousFrameTime ?? t)))
-        let needsFrameReport = reports?.onFrameEncoded != nil || reports?.onFrameDrawn != nil
+        let needsFrameReport = reports?.needsRecord == true
+        let attempt = FrameRedraw(reports, runtime: runtime, liveWindow: true)
+        defer { attempt?.end() }
         if let refreshHz { reports?.setRefresh(refreshHz) }
         let commits = runtime.viewCommitCount
         var updateEnd: Double
@@ -920,52 +1372,111 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
         #if canImport(Metal) && canImport(QuartzCore)
         if let gpu = metalRenderer, let metalLayer = layer as? CAMetalLayer {
-            let format: MTLPixelFormat = runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
-            if metalLayer.pixelFormat != format { metalLayer.pixelFormat = format }
-            let acquiredDrawable = metalLayer.nextDrawable()
+            gpu.matchWindowLayers(wide: runtime.edrWideColor)
+            runtime.serviceGpuResources(gpu, at: t)
+            attempt?.latchInput()
+            let frame = FrameStageEmitter.withStage(.runtime) {
+                let gate = LoopGate(tracing: nativeTrace != nil, compositorAnimating: compositor?.isAnimating == true)
+                return runtime.retainedHostFrame(
+                    gpu, at: t, refreshHz: refreshHz ?? screenRefreshHz, gate: gate,
+                    compositorDrawsOwn: compositor?.drawsOwnContent == true, hasAlpha: !metalLayer.isOpaque
+                ) { gpu.frame(runtime, at: t) }
+            }
+            defer { if runtime.retainedHostSubmission != nil { runtime.abortRetainedHostDraw() } }
+            if runtime.hasPendingGpuResourceReads && runtime.serviceGpuResources(gpu, at: t) {
+                frameRequested = true
+            }
+            updateEnd = CACurrentMediaTime()
+            primitives = frame.instances.count
+            glyphs = !needsFrameReport ? 0 : frame.instances.reduce(0) { $0 + ($1.params.y == KIND_GLYPH ? 1 : 0) }
+            let color = MetalWindowColor(metalLayer, wide: runtime.edrWideColor, srgbBlend: frame.srgbBlend,
+                                         depth: runtime.wideColorDepth())
+            if color.apply(to: metalLayer) {
+                gpu.releaseDamageRetained()
+                runtime.surfaceMeter?.configured()
+            }
+            let reads = DrawableReadDemand(runtime, compositor: compositor)
+            if drawableUsage.prepare(frame, layer: metalLayer, demand: reads) {
+                runtime.surfaceMeter?.configured()
+            }
+            let acquiredDrawable = FrameStageEmitter.withStage(.acquire) { metalLayer.nextDrawable() }
             guard let drawable = acquiredDrawable, let commands = gpu.commandQueue.makeCommandBuffer() else {
-                reports?.skipped()
+                if acquiredDrawable == nil { LiveFrameLog.current?.nextDrawableNil() }
+                attempt?.skipped(acquiredDrawable == nil ? .timeout : .surface)
                 if acquiredDrawable == nil { runtime.surfaceMeter?.failed(.timeout) }
                 frameFinished?(true)
                 return
             }
-            let frame = gpu.frame(runtime, at: t)
-            updateEnd = CACurrentMediaTime()
-            primitives = frame.instances.count
-            glyphs = !needsFrameReport ? 0 : frame.instances.reduce(0) { $0 + ($1.params.y == KIND_GLYPH ? 1 : 0) }
+            let compositorActivity = frame.compositorActivity(compositor)
+            gpu.beginFrameTelemetry(attempt, width: frame.width, height: frame.height,
+                                    forcedWhole: compositorActivity.wholeReason,
+                                    meta: gpu.gpuFrameMeta(layer: metalLayer))
             do {
+                let encoding = FrameStageEmitter.enter(.encode)
+                defer { encoding.end() }
                 if let compositor {
                     draws = try gpu.encodeCompositor(compositor, frame: frame, into: drawable.texture,
                                                      commandBuffer: commands, runtime: runtime, dt: dt,
-                                                     updateMilliseconds: (updateEnd - start) * 1000)
+                                                     updateMilliseconds: (updateEnd - start) * 1000, activity: compositorActivity)
                 } else {
-                    try gpu.encodeUI(frame: frame, into: drawable.texture, commandBuffer: commands).get()
+                    try gpu.encodeUI(frame: frame, into: drawable.texture, commandBuffer: commands,
+                                     automaticDamage: true).get()
                 }
             } catch {
                 RuneStandardIO.error("Could not present Rune frame: \(error)\n")
-                reports?.skipped()
+                attempt?.skipped(.surface)
                 frameFinished?(runtime.isAnimating)
                 return
             }
+            gpu.encodeHostedFrameCaptures(gpu.takeHostedFrameCaptures(runtime), runtime: runtime,
+                                          texture: drawable.texture, commandBuffer: commands)
             gpu.renderEngine.gpuLoss.attach(to: commands)
-            #if !targetEnvironment(simulator)
-            tracedDrawable = nativeTrace?.track(drawable)
+            gpu.renderEngine.warmAfterPresentation(commands)
+            gpu.resolveGpuTimer(commands)
+            let token = runtime.watchPresentation(drawable, reports: reports, log: nativeTrace?.presents)
+            tracedDrawable = token
+            #if os(iOS)
+            nativeViewHost.present(runtime, in: self, scale: runtime.pixelScale, layer: metalLayer) { synchronized in
+                if synchronized {
+                    FrameStageEmitter.withStage(.submit) { commands.commit(); commands.waitUntilScheduled() }
+                    FrameStageEmitter.withStage(.present) { drawable.present() }
+                } else {
+                    FrameStageEmitter.withStage(.present) { commands.present(drawable) }
+                    FrameStageEmitter.withStage(.submit) { commands.commit() }
+                }
+            }
+            #else
+            FrameStageEmitter.withStage(.present) { commands.present(drawable) }
+            FrameStageEmitter.withStage(.submit) { commands.commit() }
             #endif
-            commands.present(drawable)
-            commands.commit()
             submitted = CACurrentMediaTime()
+            drawableUsage.presented()
+            runtime.submittedDrawable(token, frameSeq: reports?.nextSeq, presentsAt: target)
+            attempt?.finish(runtime, renderer: gpu)
             GpuEvents.presented()
         } else {
-            let scene = runtime.frame(at: t)
+            attempt?.latchInput()
+            let scene = FrameStageEmitter.withStage(.runtime) { runtime.referenceCaptureFrame(at: t) }
+            runtime.refuseUserPresence()
             updateEnd = CACurrentMediaTime()
             guard let surfaces = try? NativeSurfaceReference.capture(runtime.surfaces, srgbBlend: scene.srgbBlend),
                   let frame = try? RuneRef.render(scene, surfaces: surfaces), let image = makeCGImage(from: frame) else {
-                reports?.skipped()
+                runtime.cancelFrameCaptures(.unsupportedSurface)
+                attempt?.skipped(.surface)
                 frameFinished?(false)
                 return
             }
+            #if os(iOS)
+            nativeViewHost.present(runtime, in: self, scale: runtime.pixelScale, layer: nil) { _ in
+                (cpuContent ?? layer).contents = image
+            }
+            #else
             (cpuContent ?? layer).contents = image
+            #endif
             submitted = CACurrentMediaTime()
+            runtime.answerRenderedCaptures(frame)
+            runtime.submittedWithoutClock(presentsAt: target)
+            attempt?.finish(runtime)
             primitives = scene.primitives.count
             glyphs = !needsFrameReport ? 0 : scene.primitives.reduce(0) { $0 + ($1.kind == .glyph ? 1 : 0) }
         }
@@ -978,10 +1489,20 @@ public final class RuneIOSView<State>: UIView, UITextInput {
                                sequence: tracedDrawable, continuous: runtime.isAnimating || compositor?.isAnimating == true)
         if nativeTrace?.reachedLimit == true { finishTrace() }
         runtime.surfaceMeter?.presented()
+        runtime.finishEmbeddedColdTrim {
+            #if canImport(Metal) && canImport(QuartzCore)
+            if let metalRenderer { runtime.trimEmbeddedSpareLayers(metalRenderer) }
+            #endif
+        }
         lastSubmission = submitted
         previousFrameTime = t
+        inspectPresents &+= 1
+        pumpInspector()
         // Scrolling and animated layout can move an accessible control without a new view commit.
         accessibilityCommit = nil
+        #if os(iOS)
+        accessibilityHost?.syncOnFrame()
+        #else
         if voiceOverFocusCommit != runtime.commitCount, window?.isKeyWindow == true, UIAccessibility.isVoiceOverRunning {
             voiceOverFocusCommit = runtime.commitCount
             refreshAccessibilityElements()
@@ -991,7 +1512,11 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             }
             lastVoiceOverFocus = focus
         }
-        let wantsKeyboard = runtime.hasImeTarget || runtime.hasSecureFocus
+        #endif
+        #if os(iOS)
+        if window != nil { syncKeyboardSession(at: t) }
+        #else
+        let wantsKeyboard = runtime.iosKeyboardSample(includeText: false) != nil
         if isSecureTextEntry != runtime.hasSecureFocus {
             isSecureTextEntry = runtime.hasSecureFocus
             if isFirstResponder { reloadInputViews() }
@@ -1000,11 +1525,22 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             editing = wantsKeyboard
             if editing { becomeFirstResponder() } else { resignFirstResponder() }
         }
-        let announcement = runtime.a11yAnnouncement
-        if announcement.count != announcementCount {
-            announcementCount = announcement.count
-            UIAccessibility.post(notification: .announcement, argument: announcement.text)
+        #endif
+        #if os(iOS)
+        if window != nil {
+            selectionDriver.synchronize(at: t)
+            flushSelectionChanges()
         }
+        #endif
+        #if os(iOS)
+        if accessibilityHost?.adapter.isActive == true {
+            announcementCount = runtime.a11yAnnouncement.count
+        } else {
+            postPendingAnnouncement()
+        }
+        #else
+        postPendingAnnouncement()
+        #endif
         if textIdleObserver == nil {
             textIdleObserver = AppleTextIdleObserver(runtime: runtime) { [weak self] in
                 guard let self, let window = self.window, !self.frameRequested else { return false }
@@ -1021,11 +1557,19 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         // `haptics.rs`: play queued haptics only for a presented, visible frame.
         IOSHaptics.flush(runtime.takeHaptics(), play: hostState.canDraw) { hapticEngine.perform($0, view: self) }
         // `links.rs`: `Tx.openUrlThen` opens through UIApplication and reports back.
-        for request in runtime.takeOpenUrlThen() {
-            _ = runtime.resolveOpenUrlThen(request.id, result: IOSLinks.openURL(request.url), at: nowSeconds())
-        }
+        runtime.flushHostedLinks { link, reply in reply(IOSLinks.openURL(link.url, redactLogs: link.redactLogs)) }
+        runtime.pumpShare(in: self)
         // `view.rs` file-dialog pump: present the next queued picker over this view.
+        #if canImport(PhotosUI)
+        if !documentPicker.isPending && !photoPicker.isPending {
+            if !photoPicker.pump(runtime, from: self, wake: { [weak self] in self?.invalidateFrame() }) {
+                documentPicker.pump(runtime, from: self) { [weak self] in self?.invalidateFrame() }
+            }
+        }
+        #else
+        if let photo = runtime.takePhotoPicker() { runtime.answerPhotoPicker(photo.id, .failure(.unsupported)) }
         documentPicker.pump(runtime, from: self) { [weak self] in self?.invalidateFrame() }
+        #endif
         #endif
         windowRest.step(.drew(now: ProcessInfo.processInfo.systemUptime, lowMemory: false))
         if let reports, needsFrameReport {
@@ -1049,8 +1593,51 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         frameFinished?(active || runtime.isStale || frameRequested)
     }
 
+    private func postPendingAnnouncement() {
+        let announcement = runtime.nextNativeAnnouncement()
+        if announcement.count != announcementCount {
+            announcementCount = announcement.count
+            UIAccessibility.post(notification: .announcement, argument: announcement.text)
+            runtime.finishNativeAnnouncement()
+        }
+    }
+
+    #if os(iOS)
+    private func attachAccessibilityHost() {
+        guard accessibilityHost == nil, lifetime.isWakeAlive else { return }
+        let host = IOSAccessibilityHost(runtime: runtime, container: self)
+        host.adapter.exportsHierarchy = true
+        host.requestFrame = { [weak self] in
+            guard let self, self.lifetime.isWakeAlive, self.window != nil else { return }
+            self.invalidateFrame()
+        }
+        host.clock = { [weak self] in self?.nowSeconds() ?? 0 }
+        host.sendEscape = { [weak self] in
+            guard let self, self.lifetime.isWakeAlive else { return false }
+            return self.runtime.keyDown(KeyEvent(key: .escape), at: self.nowSeconds())
+        }
+        accessibilityHost = host
+        // IOSLifecycle already observes display preferences for attached views.
+        host.registerObservers(includingDisplayPreferences: false)
+        if IOSAccessibilityHost<State>.isAssistiveRunning { host.adapter.activate() }
+    }
+
+    private func detachAccessibilityHost() {
+        accessibilityHost?.detachLargeContentViewer()
+        accessibilityHost?.deactivate()
+        accessibilityHost = nil
+    }
+    #endif
+
     public override var accessibilityElements: [Any]? {
         get {
+            #if os(iOS)
+            if let accessibilityHost {
+                let elements = accessibilityHost.accessibilityElements()
+                let native = nativeViewHost.accessibleChildren
+                return native.isEmpty ? elements : elements + native
+            }
+            #endif
             refreshAccessibilityElements()
             return super.accessibilityElements
         }
@@ -1091,21 +1678,24 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     fileprivate func elapsed(at hostTime: CFTimeInterval) -> Double {
-        (hostTime - startTime) * timeScale
+        let original = (hostTime - startTime) * timeScale
+        return inspector?.frameTime(key: "main", proposed: original, wall: hostTime, scale: timeScale) ?? original
     }
 
-    fileprivate func nowSeconds() -> Double {
+    func nowSeconds() -> Double {
         max(previousFrameTime ?? 0, elapsed(at: CACurrentMediaTime()))
     }
 
-    private func point(for touch: UITouch) -> Vec2 {
+    private func point(for touch: UITouch) -> Vec2? {
         let p = touch.location(in: self)
-        return Vec2(Float(p.x), Float(p.y))
+        return runtime.mapWindowPoint(Float(p.x), Float(p.y))
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard activeContact == nil, let touch = touches.min(by: { $0.timestamp < $1.timestamp }) else { return }
-        deliver(touch, phase: .started, event: event)
+        #if os(iOS)
+        reclaimHardwareResponder()
+        #endif
+        deliverActive(touches, phase: .started, event: event)
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1126,15 +1716,24 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     private func deliverActive(_ touches: Set<UITouch>, phase: TouchPhase, event: UIEvent?) {
-        guard let activeContact, let touch = touches.first(where: { Self.contactID($0) == activeContact.id }) else { return }
-        deliver(touch, phase: phase, event: event)
+        reports?.noteInputNow()
+        // Keep ownership on the original UITouch. Coalesced objects have
+        // independent identities and are valid only during this callback.
+        for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
+            let id = Self.contactID(touch)
+            if phase == .moved, let samples = event?.coalescedTouches(for: touch), !samples.isEmpty {
+                for sample in samples { deliver(sample, id: id, phase: phase, event: event) }
+            } else {
+                deliver(touch, id: id, phase: phase, event: event)
+            }
+        }
     }
 
     private static func contactID(_ touch: UITouch) -> UInt64 {
         UInt64(UInt(bitPattern: ObjectIdentifier(touch)))
     }
 
-    private func deliver(_ touch: UITouch, phase: TouchPhase, event: UIEvent?) {
+    private func deliver(_ touch: UITouch, id: UInt64, phase: TouchPhase, event: UIEvent?) {
         var button: PointerButton?
         if touch.type == .indirectPointer {
             button = .primary
@@ -1149,58 +1748,119 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         let media = CACurrentMediaTime()
         let arrived = IOSPacing.touchInstant(now: IOSInstant(seconds: media), mediaNow: media,
                                              touchMediaSecs: touch.timestamp).seconds
-        let eventTime = (arrived - startTime) * timeScale
-        deliverContact(id: Self.contactID(touch), phase: phase, at: point(for: touch), button: button,
-                       eventTimestamp: touch.timestamp, time: eventTime)
+        let eventTime = elapsed(at: arrived)
+        var raw = IOSTouchTelemetry(rawType: touch.type.rawValue)
+        #if os(iOS)
+        raw.force = Double(touch.force)
+        raw.maxForce = Double(touch.maximumPossibleForce)
+        raw.majorRadius = Double(touch.majorRadius) / Double(runtime.zoom())
+        if touch.type == .pencil {
+            raw.altitudeRadians = Double(touch.altitudeAngle)
+            raw.azimuthRadians = Double(touch.azimuthAngle(in: self))
+            if #available(iOS 17.5, *) { raw.rollRadians = Double(touch.rollAngle) }
+        }
+        #endif
+        let sample = raw.sample(id: id)
+        if let point = point(for: touch) {
+            deliverContact(id: id, phase: phase, at: point, button: button,
+                           eventTimestamp: touch.timestamp, time: eventTime, telemetry: sample)
+        } else if let contact = activeContacts[id] {
+            // Keep the last on-surface position until release. A missing
+            // finger release also needs to clear the selection driver's hold.
+            if phase == .cancelled || (contact.button == nil && sample.kind == .touch && phase == .ended) {
+                cancelContact(id)
+            } else if contact.button != nil || sample.kind != .touch {
+                if phase == .ended { activeContacts[id] = nil }
+                runtime.withPointerTelemetry(sample) {
+                    if phase == .ended {
+                        _ = runtime.releaseOffPlane(contact.button ?? .primary, mods: .none, at: eventTime)
+                    } else {
+                        _ = runtime.observePointerLeave(at: eventTime)
+                    }
+                }
+            }
+        }
         invalidateFrame()
     }
 
-    /// Delivers the first contact until its matching release. Indirect pointer buttons use mouse capture.
+    /// The runtime arbitrates finger taps, scrolls and multi-touch gestures.
+    /// Indirect pointers preserve their button through the matching release.
     internal func deliverContact(id: UInt64, phase: TouchPhase, at point: Vec2, button: PointerButton? = nil,
-                                 eventTimestamp: Double?, time: Double) {
+                                 eventTimestamp: Double?, time: Double, telemetry: PointerTelemetry? = nil) {
+        guard point.x.isFinite, point.y.isFinite else { return }
         if phase == .started {
-            guard activeContact == nil else { return }
-            activeContact = (id, button)
+            guard activeContacts[id] == nil, activeContacts.count < IOSTouch.maxActiveTouches else { return }
+            let sample = telemetry ?? PointerTelemetry(kind: button == nil ? .touch : .mouse, id: id)
+            activeContacts[id] = Contact(button: button, sample: sample, point: point)
         }
-        guard let contact = activeContact, contact.id == id else { return }
-        if phase == .ended || phase == .cancelled { activeContact = nil }
+        guard var contact = activeContacts[id] else { return }
+        contact.sample = telemetry ?? contact.sample
+        contact.point = point
+        activeContacts[id] = phase == .ended || phase == .cancelled ? nil : contact
+        #if os(iOS)
+        if contact.button == nil {
+            // Handles live in window coordinates. App touches have already
+            // been converted to zoomed content points at this boundary.
+            let scale = runtime.zoom()
+            let consumed = selectionDriver.routeTouch(id: id, phase: phase,
+                point: Vec2(point.x * scale, point.y * scale), at: time, contactTime: eventTimestamp)
+            flushSelectionChanges()
+            guard !consumed, phase == .started || contact.forwarded else { return }
+            if phase == .started { activeContacts[id]?.forwarded = true }
+        }
+        #endif
         runtime.hostInput(.pointer, eventTimestamp: eventTimestamp) {
+            if phase == .started { (contact.button == nil ? InputTime.PersonInput.touch : .press).arrived() }
             if let button = contact.button {
-                switch phase {
-                case .started:
-                    runtime.pointerMove(to: point, at: time)
-                    runtime.buttonDown(at: point, button: button, at: time)
-                case .moved: runtime.pointerMove(to: point, at: time)
-                case .ended: runtime.buttonUp(at: point, button: button, at: time)
-                case .cancelled: runtime.cancelPointer(at: time)
+                runtime.setPrimaryPointer(.hover)
+                runtime.withPointerTelemetry(contact.sample) {
+                    switch phase {
+                    case .started:
+                        runtime.pointerMove(to: point, at: time)
+                        runtime.buttonDown(at: point, button: button, at: time)
+                    case .moved: runtime.pointerMove(to: point, at: time)
+                    case .ended: runtime.buttonUp(at: point, button: button, at: time)
+                    case .cancelled: runtime.cancelPointer(at: time)
+                    }
                 }
             } else {
-                runtime.touch(id: id, phase: phase, at: point, time: time, holdClock: nowSeconds())
+                runtime.dispatchPlatformPointer(id: id, phase: phase, at: point, time: time,
+                                                telemetry: contact.sample, holdClock: nowSeconds())
             }
         }
     }
 
+    private func cancelContact(_ id: UInt64) {
+        guard let contact = activeContacts[id] else { return }
+        deliverContact(id: id, phase: .cancelled, at: contact.point, eventTimestamp: nil, time: nowSeconds())
+    }
+
     fileprivate func cancelActiveContact() {
-        guard let contact = activeContact else { return }
-        deliverContact(id: contact.id, phase: .cancelled, at: .zero, eventTimestamp: nil, time: nowSeconds())
+        for id in Array(activeContacts.keys) { cancelContact(id) }
+        #if os(iOS)
+        selectionDriver.cancelAll(at: nowSeconds())
+        flushSelectionChanges()
+        #endif
     }
 
     #if !os(tvOS)
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
-        guard !runtime.touching() else { return }
-        let p = recognizer.location(in: self)
-        let pos = Vec2(Float(p.x), Float(p.y))
-        runtime.hostInput(.pointer) {
-            switch recognizer.state {
-            case .began, .changed:
-                runtime.pointerMove(to: pos, mods: .none, at: nowSeconds())
-            case .ended, .cancelled:
-                runtime.pointerExit(at: nowSeconds())
-            default:
-                break
-            }
+        guard !runtime.touching() else {
+            if recognizer.state == .ended || recognizer.state == .cancelled { stepHost(.hoverLeave) }
+            return
         }
-        invalidateFrame()
+        let p = recognizer.location(in: self)
+        var telemetry = IOSHoverTelemetry(id: UInt64(UInt(bitPattern: ObjectIdentifier(recognizer))))
+        #if os(iOS)
+        if #available(iOS 16.1, *) { telemetry.zOffset = Double(recognizer.zOffset) }
+        if #available(iOS 16.4, *) {
+            telemetry.altitude = Double(recognizer.altitudeAngle)
+            telemetry.azimuth = Double(recognizer.azimuthAngle(in: self))
+        }
+        if #available(iOS 17.5, *) { telemetry.roll = Double(recognizer.rollAngle) }
+        #endif
+        stepHost(.hover(rawState: recognizer.state.rawValue, x: Float(p.x), y: Float(p.y),
+                        telemetry: telemetry))
     }
 
     #endif
@@ -1217,20 +1877,20 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         let delta = recognizer.translation(in: self)
         recognizer.setTranslation(.zero, in: self)
         let p = recognizer.location(in: self)
+        guard let point = runtime.mapWindowPoint(Float(p.x), Float(p.y)) else { return }
         runtime.hostInput(.wheel) {
-            runtime.wheelEvent(WheelEvent(dx: Float(delta.x), dy: Float(delta.y), phase: phase,
-                                          x: Float(p.x), y: Float(p.y)), now: nowSeconds())
+            let wheel = WheelEvent(dx: Float(delta.x), dy: Float(delta.y), phase: phase,
+                                   x: point.x, y: point.y)
+            runtime.wheelFromWindow(wheel, at: point, now: nowSeconds())
         }
         invalidateFrame()
     }
 
-    private func unhandledPresses(_ presses: Set<UIPress>, began: Bool, event: UIPressesEvent?,
-                                  remoteOnly: Bool = false) -> Set<UIPress> {
+    private func unhandledPresses(_ presses: Set<UIPress>, began: Bool, event: UIPressesEvent?) -> Set<UIPress> {
         var unhandled = presses
         let now = nowSeconds()
         for press in presses {
             // Keyboard presses already went through `IOSPressRouter` on iOS.
-            if remoteOnly && press.key != nil { continue }
             let flags = press.key?.modifierFlags ?? []
             let mods = Mods(
                 shift: flags.contains(.shift),
@@ -1252,8 +1912,10 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        reports?.noteInputNow()
+        reports?.host?.reportKey(pressed: true, hasFocus: runtime.windowFocused, inputTime: event?.timestamp)
         #if os(iOS)
-        let remaining = unhandledPresses(pressRouter.route(presses, phase: .began), began: true, event: event, remoteOnly: true)
+        let remaining = pressRouter.route(presses, phase: .began)
         #else
         let remaining = unhandledPresses(presses, began: true, event: event)
         #endif
@@ -1261,8 +1923,10 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        reports?.noteInputNow()
+        reports?.host?.reportKey(pressed: false, hasFocus: runtime.windowFocused, inputTime: event?.timestamp)
         #if os(iOS)
-        let remaining = unhandledPresses(pressRouter.route(presses, phase: .ended), began: false, event: event, remoteOnly: true)
+        let remaining = pressRouter.route(presses, phase: .ended)
         #else
         let remaining = unhandledPresses(presses, began: false, event: event)
         #endif
@@ -1276,13 +1940,89 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let remaining = unhandledPresses(pressRouter.route(presses, phase: .cancelled), began: false, event: event, remoteOnly: true)
+        let remaining = pressRouter.route(presses, phase: .cancelled)
         if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
+    }
+
+    // MARK: - Selection handles, edit menus and history gestures
+
+    private func flushSelectionChanges() {
+        let changes = selectionDriver.takeChanges()
+        if changes.cancelAppTouches {
+            let time = nowSeconds()
+            for id in Array(activeContacts.keys) {
+                guard let contact = activeContacts[id], contact.button == nil, contact.forwarded else { continue }
+                activeContacts[id]?.forwarded = false
+                runtime.dispatchPlatformPointer(id: id, phase: .cancelled, at: contact.point,
+                    time: time, telemetry: contact.sample, holdClock: time)
+            }
+        }
+        if selectionUI == nil, window != nil,
+           changes.menu != nil || changes.shake != nil || (changes.overlay ?? IOSHandleOverlayPose()) != IOSHandleOverlayPose() {
+            selectionUI = IOSSelectionUIKit(in: self, onPick: { [weak self] action in
+                guard let self else { return }
+                self.runtime.hostInput(.keyPress) { self.selectionDriver.picked(action, at: self.nowSeconds()) }
+                self.flushSelectionChanges()
+            }, onDismiss: { [weak self] in
+                guard let self else { return }
+                self.selectionDriver.dismissed(at: self.nowSeconds())
+                self.flushSelectionChanges()
+            }, onShake: { [weak self] action in
+                guard let self else { return }
+                self.selectionDriver.resolveShake(action, at: self.nowSeconds())
+                self.flushSelectionChanges()
+            })
+        }
+        selectionUI?.apply(changes, secure: runtime.hasSecureFocus)
+        if changes.needsFrame { runtime.waker.wake() }
+    }
+
+    public func beginFloatingCursor(at point: CGPoint) {
+        selectionDriver.beginFloating(Vec2(Float(point.x), Float(point.y)), at: nowSeconds())
+        flushSelectionChanges()
+    }
+
+    public func updateFloatingCursor(at point: CGPoint) {
+        inputDelegate?.selectionWillChange(self)
+        runtime.hostInput(.pointer) {
+            selectionDriver.updateFloating(Vec2(Float(point.x), Float(point.y)), at: nowSeconds())
+        }
+        inputDelegate?.selectionDidChange(self)
+        flushSelectionChanges()
+        invalidateFrame()
+    }
+
+    public func endFloatingCursor() {
+        selectionDriver.endFloating(at: nowSeconds())
+        flushSelectionChanges()
+    }
+
+    public override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        guard motion == .motionShake else {
+            super.motionEnded(motion, with: event)
+            return
+        }
+        selectionDriver.motionEnded(subtype: motion.rawValue, at: nowSeconds())
+        flushSelectionChanges()
     }
 
     // MARK: - Edit actions (`platform/ios/edit_actions.rs`)
 
+    public override func buildMenu(with builder: any UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        if !(UIApplication.shared.delegate is RuneIOSAppDelegate) { IOSNativeMenu.build(builder) }
+    }
+
+    public override func validate(_ command: UICommand) {
+        if !IOSNativeMenu.validate(command) { super.validate(command) }
+    }
+
+    @objc(runeMenuCommand:) public func performRuneMenuCommand(_ sender: UICommand) {
+        IOSNativeMenu.perform(sender: sender)
+    }
+
     public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == IOSNativeMenu.action { return IOSNativeMenu.canPerform(sender: sender) }
         if let edit = IOSEditAction.from(action) { return IOSEditActions.canPerform(edit, in: runtime) }
         return super.canPerformAction(action, withSender: sender)
     }
@@ -1291,6 +2031,8 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     public override func cut(_ sender: Any?) { performEdit(.cut) }
     public override func paste(_ sender: Any?) { performEdit(.paste) }
     public override func selectAll(_ sender: Any?) { performEdit(.selectAll) }
+    @objc(undo:) public func undoEditing(_ sender: Any?) { performEdit(.undo) }
+    @objc(redo:) public func redoEditing(_ sender: Any?) { performEdit(.redo) }
 
     private func performEdit(_ action: IOSEditAction) {
         let handled = runtime.hostInput(.keyPress) { IOSEditActions.perform(action, in: runtime, at: nowSeconds()) }
@@ -1299,15 +2041,8 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     #endif
 
     private static func remoteKey(_ type: UIPress.PressType) -> Key? {
-        switch type {
-        case .upArrow: return .arrowUp
-        case .downArrow: return .arrowDown
-        case .leftArrow: return .arrowLeft
-        case .rightArrow: return .arrowRight
-        case .select: return .enter
-        case .menu: return .escape
-        default: return nil
-        }
+        guard let raw = IOSKeys.rawUIKey(fromPressType: Int(type.rawValue)) else { return nil }
+        return IOSKeys.map(raw, pressed: true)?.logical?.key
     }
 
     private static func mapUIKey(_ uiKey: UIKey) -> Key? {
@@ -1340,6 +2075,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 @MainActor
 public final class RuneIOSViewController<State>: UIViewController {
     public let runeView: RuneIOSView<State>
+    public let handle = RuneViewHandle()
     private var displayLink: CADisplayLink?
     #if !os(visionOS)
     private weak var linkedScreen: UIScreen?
@@ -1372,7 +2108,13 @@ public final class RuneIOSViewController<State>: UIViewController {
             backend: backend
         )
         super.init(nibName: nil, bundle: nil)
+        handle.attach(runeView)
         self.title = runtime.windowTitle
+        #if os(iOS)
+        controllerChrome = runtime.systemChrome()
+        runeView.updateControllerChrome = { [weak self] in self?.applySystemChrome($0) }
+        #endif
+        runeView.rearmDisplayLink = { [weak self] in self?.watchdog.foreground() }
         watchdog.onFallbackTick = { [weak self] in self?.fallbackTick() }
     }
 
@@ -1385,6 +2127,43 @@ public final class RuneIOSViewController<State>: UIViewController {
         self.view = runeView
     }
 
+    #if os(iOS)
+    private var controllerChrome = SystemChrome()
+
+    public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        guard let mask = IOSSystemChrome.orientationMask(controllerChrome.orientations) else {
+            return super.supportedInterfaceOrientations
+        }
+        return UIInterfaceOrientationMask(rawValue: UInt(mask))
+    }
+
+    public override var prefersStatusBarHidden: Bool { controllerChrome.statusBarHidden }
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        UIStatusBarStyle(rawValue: Int(IOSSystemChrome(controllerChrome).statusBarStyle)) ?? .default
+    }
+    public override var prefersHomeIndicatorAutoHidden: Bool { controllerChrome.homeIndicatorAutoHidden }
+    public override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        UIRectEdge(rawValue: UInt(controllerChrome.deferredSystemGestureEdges.bits))
+    }
+
+    private func applySystemChrome(_ next: SystemChrome) {
+        let modern: Bool
+        if #available(iOS 16, *) { modern = true } else { modern = false }
+        let plan = IOSChromeUpdatePlan(from: controllerChrome, to: next, supportsIOS16: modern)
+        // UIKit can synchronously query the new values from each notification.
+        controllerChrome = next
+        if plan.statusBar { setNeedsStatusBarAppearanceUpdate() }
+        if plan.homeIndicator { setNeedsUpdateOfHomeIndicatorAutoHidden() }
+        if plan.deferredEdges { setNeedsUpdateOfScreenEdgesDeferringSystemGestures() }
+        switch plan.orientations {
+        case .none: break
+        case .ios16:
+            if #available(iOS 16, *) { setNeedsUpdateOfSupportedInterfaceOrientations() }
+        case .legacy: UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
+    #endif
+
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         runeView.receiveMemoryWarning()
@@ -1395,6 +2174,20 @@ public final class RuneIOSViewController<State>: UIViewController {
     }
 
     #if os(iOS)
+    private var remoteNotifications: RemoteNotificationHost<State>?
+
+    fileprivate func listenForRemoteNotifications(_ app: App<State>) {
+        remoteNotifications = RemoteNotificationHost(app) { [weak self] in
+            // A background fetch must run even when UIKit has paused the
+            // display link. Deliver on the main actor before requesting paint.
+            Task { @MainActor [weak self] in
+                guard let self, let host = self.remoteNotifications, host.hasPending else { return }
+                if host.drain(self.runeView.runtime, at: self.runeView.nowSeconds()) { self.wake() }
+            }
+        }
+        RemoteNotificationInbox.shared.settle()
+    }
+
     private var incomingURLs: IncomingURLInbox.Listening?
 
     /// Routes UIKit URL opens (`IOSLinks.handle*`) to `App.onOpenUrl` (`links.rs` incoming glue):
@@ -1435,11 +2228,14 @@ public final class RuneIOSViewController<State>: UIViewController {
         let media = CACurrentMediaTime()
         _ = targetPacer.nextTarget(now: IOSInstant(seconds: media), mediaNow: media, targetTimestamp: nil)
         lastTarget = nil
-        runeView.renderTick(target: nil, refreshHz: 1 / framePeriod)
+        runeView.displayTick(target: nil, refreshHz: 1 / framePeriod)
     }
 
     private var scheduledWake: Timer?
     private var appShared: AppShared<State>?
+    #if os(iOS)
+    private var nativeMenu: IOSNativeMenu.Owner<State>?
+    #endif
     private var onWindow: ((WindowHandle) -> Void)?
     private var windowHandle: WindowHandle?
     private weak var observingScene: UIWindowScene?
@@ -1447,14 +2243,18 @@ public final class RuneIOSViewController<State>: UIViewController {
 
     fileprivate func configure(_ app: App<State>) {
         appShared = app.sharedHandle.shared
+        #if os(iOS)
+        nativeMenu = IOSNativeMenu.Owner(app)
+        #endif
+        runeView.lifecycle.configure(app)
+        runeView.inspectInputDenied = app.windowOptionsValue.inspectDenyInput
+        runeView.inspector = MobileInspectionController.launch(explicit: app.inspectSocketEndpoint, wake: runeView.runtime.waker)
+        runeView.runtime.watchClipboardChanges(shared: appShared)
         onWindow = app.onWindowHook
         runeView.compositor = app.compositorValue
         // App.onMemoryWarning (e130c780c): runs after the memory-warning cache trim.
         onMemoryWarning = app.onMemoryWarningHook
-        if app.onFrameEncodedHook != nil || app.onFrameDrawnHook != nil || app.onFrameInspectHook != nil {
-            runeView.reports = FrameReports(onFrameEncoded: app.onFrameEncodedHook,
-                                           onFrameDrawn: app.onFrameDrawnHook, onInspectDrawn: app.onFrameInspectHook)
-        }
+        runeView.reports = FrameReports.forApp(app)
         let meter = SurfaceMeter(name: app.title)
         runeView.runtime.surfaceMeter = meter
         runeView.loopActivity = AppleSurfaceLoopObserver(meter: meter)
@@ -1468,6 +2268,9 @@ public final class RuneIOSViewController<State>: UIViewController {
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        #if os(iOS)
+        nativeMenu?.update(claim: true)
+        #endif
         appeared = true
         if windowHandle == nil {
             let handle = WindowHandle(
@@ -1478,18 +2281,42 @@ public final class RuneIOSViewController<State>: UIViewController {
             )
             if let meter = runeView.runtime.surfaceMeter { handle.attachSurfaceMeter(meter) }
             windowHandle = handle
+            runeView.surfaceHandle = handle
+            runeView.runtime.attachSystemChromeHandle(handle)
+            handle.bindExtended { [weak self] request in
+                guard case .setSystemChrome(let chrome) = request else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.runeView.runtime.setSystemChrome(chrome) else { return }
+                    self.wake()
+                }
+            }
+            if runeView.window != nil { handle.setSurfaceScale(Double(runeView.contentScaleFactor)) }
             onWindow?(handle)
             if runeView.didSignalReady { runeView.firstFrame?() }
         }
         runeView.requestFrame = { [weak self] in self?.wake() }
         runeView.frameFinished = { [weak self] active in self?.scheduleNextFrame(active: active) }
+        runeView.stopLink = { [weak self] in
+            self?.scheduledWake?.invalidate()
+            self?.scheduledWake = nil
+            self?.setLinkPaused(true)
+        }
+        runeView.scheduleLinkWake = { [weak self] attempt, seconds in
+            self?.scheduleWake(attempt: attempt, after: seconds)
+        }
         runeView.beforeFrame = { [weak self] now in self?.applyAppRequests(at: now) }
         runeView.runtime.waker.setCallback { [weak self] in
             Task { @MainActor in self?.wake() }
         }
         startDisplayLink()
-        updateVisibility(observingScene?.activationState != .background)
+        if observingScene?.activationState == .background {
+            runeView.pause()
+        } else {
+            if !runeView.hostState.foreground { runeView.resume() }
+            updateVisibility(true)
+        }
         runeView.runtime.dispatchFocus(view.window?.isKeyWindow == true, at: runeView.nowSeconds())
+        wake()
     }
 
     public override func viewDidLayoutSubviews() {
@@ -1514,7 +2341,13 @@ public final class RuneIOSViewController<State>: UIViewController {
     }
 
     private func requestClose() {
-        guard runeView.runtime.dispatchClose(at: runeView.nowSeconds()) else { return }
+        if runeView.lifecycle.step(runeView.runtime, close: true, quit: false, at: runeView.nowSeconds(),
+                                   hide: { [weak self] in self?.runeView.isHidden = true }) {
+            dismissHost()
+        } else { wake() }
+    }
+
+    private func dismissHost() {
         if let navigationController, navigationController.viewControllers.first !== self {
             navigationController.popViewController(animated: true)
         } else if presentingViewController != nil {
@@ -1526,10 +2359,16 @@ public final class RuneIOSViewController<State>: UIViewController {
 
     private func applyAppRequests(at now: Double) {
         let requests = appShared?.applyStateUpdates(to: runeView.runtime, at: now)
-        if requests?.window == .close || runeView.runtime.closeWindowRequested {
-            runeView.runtime.clearShellRequests()
-            requestClose()
-        } else if requests?.activation == .focus {
+        #if os(iOS)
+        nativeMenu?.update()
+        #endif
+        let runtime = runeView.runtime
+        let focus = runtime.takeFocusWindow()
+        if runeView.lifecycle.step(runtime, close: requests?.window == .close,
+                                   quit: requests?.quit == true || requests?.relaunch == true, at: now,
+                                   hide: { [weak self] in self?.runeView.isHidden = true }) {
+            dismissHost()
+        } else if requests?.activation == .focus || (focus != nil && focus?.key == runtime.windowKey) {
             view.window?.makeKey()
         }
     }
@@ -1542,12 +2381,19 @@ public final class RuneIOSViewController<State>: UIViewController {
     }
 
     @objc private func sceneActivated() {
+        #if os(iOS)
+        nativeMenu?.update(claim: true)
+        #endif
+        if !runeView.hostState.foreground { runeView.resume() }
+        runeView.reports?.host?.reportFocus(true)
         updateVisibility(true)
         runeView.runtime.dispatchFocus(true, at: runeView.nowSeconds())
         wake()
     }
 
     @objc private func sceneDeactivated() {
+        runeView.reports?.host?.reportFocus(false)
+        runeView.reports?.clearInput()
         runeView.cancelActiveContact()
         runeView.runtime.dispatchFocus(false, at: runeView.nowSeconds())
         setLinkPaused(true)
@@ -1556,6 +2402,8 @@ public final class RuneIOSViewController<State>: UIViewController {
     }
 
     @objc private func sceneHidden() {
+        runeView.pause()
+        runeView.runtime.discardPresentations()
         updateVisibility(false)
         runeView.cancelHardwareKeys()
         runeView.finishTrace(enteringBackground: true)
@@ -1640,6 +2488,10 @@ public final class RuneIOSViewController<State>: UIViewController {
     #endif
 
     private func wake() {
+        guard runeView.hostState.canDraw, runeView.hostState.link == .running else {
+            runeView.wake()
+            return
+        }
         guard appeared, let scene = view.window?.windowScene, scene.activationState == .foregroundActive else { return }
         startDisplayLink()
         guard let displayLink else { return }
@@ -1652,7 +2504,7 @@ public final class RuneIOSViewController<State>: UIViewController {
         let now = CACurrentMediaTime()
         if wasPaused, DisplayLinkPacer.rested(lastPresent: runeView.lastSubmission, lastTarget: lastTarget,
                                                now: now, period: framePeriod) {
-            runeView.renderTick(target: nil, refreshHz: 1 / framePeriod)
+            runeView.displayTick(target: nil, refreshHz: 1 / framePeriod)
         }
     }
 
@@ -1660,20 +2512,35 @@ public final class RuneIOSViewController<State>: UIViewController {
         guard displayLink != nil else { return }
         scheduledWake?.invalidate()
         scheduledWake = nil
-        setLinkPaused(!active)
-        guard !active, runeView.timeScale > 0 else { return }
-        let now = runeView.elapsed(at: CACurrentMediaTime())
-        let runtime = runeView.runtime
-        guard let due = runtime.nextWakeDeadline(after: runtime.currentTime) else { return }
-        let delay = max(0, (due - now) / runeView.timeScale)
-        let timer = Timer(timeInterval: delay, target: self, selector: #selector(deadlineReached), userInfo: nil, repeats: false)
+        var delay: Double?
+        if !active {
+            let now = runeView.elapsed(at: CACurrentMediaTime())
+            let runtime = runeView.runtime
+            let next = runeView.timeScale > 0
+                ? runtime.nextWakeDeadline(after: runtime.currentTime).map { max(0, ($0 - now) / runeView.timeScale) }
+                : nil
+            delay = runeView.lifecycle.delay(until: next)
+        }
+        // The machine owns pause and timer decisions. A synchronous wake
+        // during render enters its FIFO and cannot replace a newer attempt.
+        runeView.stepHost(.frameDone(animating: active, wakeAfterSecs: delay))
+    }
+
+    private func scheduleWake(attempt: AttemptToken, after seconds: Double) {
+        guard appeared, displayLink != nil else { return }
+        scheduledWake?.invalidate()
+        let timer = Timer(timeInterval: seconds, target: self, selector: #selector(deadlineReached(_:)),
+                          userInfo: attempt, repeats: false)
         scheduledWake = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    @objc private func deadlineReached() {
+    @objc private func deadlineReached(_ timer: Timer) {
+        guard timer === scheduledWake, let attempt = timer.userInfo as? AttemptToken,
+              runeView.hostState.wakeTimer == attempt else { return }
+        scheduledWake = nil
         runeView.runtime.surfaceMeter?.noteDeadlineWake()
-        wake()
+        runeView.stepHost(.wakeTimer(attempt))
     }
 
     @objc private func onDisplayLink(_ sender: CADisplayLink) {
@@ -1689,7 +2556,7 @@ public final class RuneIOSViewController<State>: UIViewController {
                                                           timestamp: sender.timestamp, duration: sender.duration)
         let paced = targetPacer.nextTarget(now: IOSInstant(seconds: media), mediaNow: media, targetTimestamp: resolved)
         lastTarget = paced.fromDisplayLink ? paced.target.seconds : nil
-        runeView.renderTick(target: lastTarget, refreshHz: 1 / framePeriod)
+        runeView.displayTick(target: lastTarget, refreshHz: 1 / framePeriod)
     }
 }
 #endif

@@ -8,12 +8,13 @@ struct NV12Image {
     ID3D11Texture2D *texture;
     UINT width, height;
     D3D11_TEXTURE2D_DESC desc{};
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
-    bool open() {
+    ComPtr<ID3D11Device> device{};
+    ComPtr<ID3D11DeviceContext> context{};
+    bool open(bool allowP010 = false) {
         if (!texture || !width || !height || ((width | height) & 1)) return false;
         texture->GetDesc(&desc);
-        if (desc.Format != DXGI_FORMAT_NV12 || desc.Width < width || desc.Height < height
+        if ((desc.Format != DXGI_FORMAT_NV12 && (!allowP010 || desc.Format != DXGI_FORMAT_P010))
+            || desc.Width < width || desc.Height < height
             || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) return false;
         texture->GetDevice(&device);
         device->GetImmediateContext(&context);

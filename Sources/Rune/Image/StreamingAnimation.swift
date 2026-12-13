@@ -1,10 +1,5 @@
 import Foundation
-#if canImport(ImageIO)
-import ImageIO
-#endif
-#if canImport(CoreGraphics)
-import CoreGraphics
-#endif
+import RunePerf
 
 // MARK: - Streaming Animated GIF / WebP / APNG (`crates/rune-image/src/animated/{mod,scan,stream,worker}.rs`)
 
@@ -142,7 +137,7 @@ public enum AnimationScanner: Sendable {
         var ends: [Double] = []
         var elapsed = 0.0
         while pos + 8 <= bytes.count {
-            let len = Int(UInt32(bytes[pos + 4]) | (UInt32(bytes[pos + 5]) << 8) | (UInt32(bytes[pos + 6]) << 16) | (UInt32(bytes[pos + 7]) << 24))
+            let len = Int(clamping: UInt32(bytes[pos + 4]) | (UInt32(bytes[pos + 5]) << 8) | (UInt32(bytes[pos + 6]) << 16) | (UInt32(bytes[pos + 7]) << 24))
             let dataStart = pos + 8
             let (dataEnd, ov) = dataStart.addingReportingOverflow(len)
             guard !ov && dataEnd <= bytes.count else { break }
@@ -168,7 +163,7 @@ public enum AnimationScanner: Sendable {
         var ends: [Double] = []
         var elapsed = 0.0
         while pos + 12 <= bytes.count {
-            let len = Int((UInt32(bytes[pos]) << 24) | (UInt32(bytes[pos + 1]) << 16) | (UInt32(bytes[pos + 2]) << 8) | UInt32(bytes[pos + 3]))
+            let len = Int(clamping: (UInt32(bytes[pos]) << 24) | (UInt32(bytes[pos + 1]) << 16) | (UInt32(bytes[pos + 2]) << 8) | UInt32(bytes[pos + 3]))
             let dataStart = pos + 8
             let (dataEnd, ov1) = dataStart.addingReportingOverflow(len)
             let (next, ov2) = dataEnd.addingReportingOverflow(4)
@@ -262,6 +257,8 @@ public struct StreamAnimationSlotState: Sendable {
     public private(set) var shown: DecodedFrame?
     public private(set) var next: DecodedFrame?
     public private(set) var phase: Phase = .idle
+    private var lease = ImageStorageLease()
+    var gaugeBytes: Int { lease.bytes }
 
     public init(totalFrames: Int) {
         self.validFrames = max(1, totalFrames)
@@ -275,8 +272,9 @@ public struct StreamAnimationSlotState: Sendable {
         guard len >= 2, shown >= 0, shown < len, candidate >= 0, candidate < len, target >= 0, target < len else {
             return false
         }
-        let toCand = (candidate + len - shown) % len
-        let toTarget = (target + len - shown) % len
+        // Avoid forming candidate + len for large virtual timelines.
+        let toCand = candidate >= shown ? candidate - shown : (len - shown) + candidate
+        let toTarget = target >= shown ? target - shown : (len - shown) + target
         return toCand > 0 && toCand < toTarget
     }
 
@@ -285,6 +283,7 @@ public struct StreamAnimationSlotState: Sendable {
     }
 
     public mutating func step(_ event: Event) -> [Effect] {
+        defer { lease.update(decodedBytes) }
         switch event {
         case .request(let target, let wake):
             guard target > 0 && target < validFrames && !hasFrame(target) else {
@@ -383,6 +382,7 @@ public struct StreamAnimationSlotState: Sendable {
     }
 
     public mutating func select(target: Int, nextFrame: Int?) -> (SelectedFrame, [Effect]) {
+        defer { lease.update(decodedBytes) }
         if target == 0 {
             if let prev = shown {
                 shown = nil
@@ -429,6 +429,15 @@ public struct StreamAnimationSlotState: Sendable {
     }
 }
 
+private extension StreamAnimationSlotState.SelectedFrame {
+    var frameIndex: Int {
+        switch self {
+        case .first: 0
+        case .streamed(let index, _): index
+        }
+    }
+}
+
 // MARK: - Shared StreamAnimationMotion Handle
 
 /// Shared handle for a memory-bounded streamed animation (`crates/rune-image/src/animated/stream.rs`).
@@ -439,6 +448,7 @@ public final class StreamAnimationMotion: @unchecked Sendable {
     public let id: UInt64
     public let format: AnimationScanner.Format
     public let encodedBytes: Data
+    private let encodedLease: MemoryLease
     public let maxPx: UInt32?
     public let limits: ImageLimits
     public let iccTransform: ImageICCTransform?
@@ -448,6 +458,16 @@ public final class StreamAnimationMotion: @unchecked Sendable {
     private let lock = NSLock()
     private var slot: StreamAnimationSlotState
     private var notifyCallback: (@Sendable () throws -> Void)?
+    private struct WeakSource {
+        weak var pixels: Pixels?
+    }
+    private weak var source: Pixels?
+    private var waitBase = false
+    private var waiters: [WeakSource] = []
+
+    internal func attachSource(_ pixels: Pixels) {
+        lock.withLock { source = pixels }
+    }
 
     public init(
         format: AnimationScanner.Format,
@@ -465,6 +485,7 @@ public final class StreamAnimationMotion: @unchecked Sendable {
         }
         self.format = format
         self.encodedBytes = encodedBytes
+        self.encodedLease = ImageCache.memoryGauge.track(Int64(encodedBytes.count))
         self.maxPx = maxPx
         self.limits = limits
         self.iccTransform = iccTransform
@@ -493,10 +514,23 @@ public final class StreamAnimationMotion: @unchecked Sendable {
     }
 
     public func notify() {
-        let cb = lock.withLock { notifyCallback }
-        if let cb {
-            try? cb()
+        let (base, callback, waiting) = lock.withLock {
+            let live = waiters.compactMap(\.pixels)
+            let wakeBase = waitBase || live.isEmpty
+            waitBase = false
+            waiters.removeAll(keepingCapacity: true)
+            return (wakeBase ? source : nil, wakeBase ? notifyCallback : nil, live)
         }
+        base?.notifyTransport()
+        try? callback?()
+        for pixels in waiting where pixels !== base { pixels.notifyTransport() }
+    }
+
+    /// A GPU atlas reconstruction miss invalidates all cached presentations.
+    internal func notifyAll() {
+        let (base, callback) = lock.withLock { (source, notifyCallback) }
+        base?.notifyAll()
+        try? callback?()
     }
 
     internal func isGeneration(_ generation: UInt64) -> Bool {
@@ -522,9 +556,57 @@ public final class StreamAnimationMotion: @unchecked Sendable {
                 let (target, nextTime) = AnimationScanner.frameAt(ends: Array(ends.prefix(valid)), plays: plays, at: t)
                 let nextFrame = nextTime != nil ? (target + 1) % valid : nil
                 let (sel, fx) = slot.select(target: target, nextFrame: nextFrame)
+                if sel.frameIndex != target { waitBase = true }
                 return (sel, nextTime, fx)
             }
         }
+        dispatch(effects)
+        switch selected {
+        case .first:
+            return (0, change, nil)
+        case .streamed(let index, let mips):
+            return (index, change, mips)
+        }
+    }
+
+    /// Select a controlled view's target. A cache miss wakes only the requesting views.
+    internal func select(
+        target: Int, nextFrame: Int?, wake: Pixels
+    ) -> (index: Int, mips: [ImageMipLevel]?, exact: Bool) {
+        let (selected, exact, effects) = lock.withLock {
+            let valid = min(slot.validFrames, ends.count)
+            let clamped = min(max(0, target), max(0, valid - 1))
+            let next = valid > 1 ? nextFrame.map { max(0, $0) % valid } : nil
+            let (frame, effects) = slot.select(target: clamped, nextFrame: next)
+            let hit = frame.frameIndex == clamped
+            if !hit {
+                waiters.removeAll { $0.pixels == nil || $0.pixels === wake }
+                waiters.append(.init(pixels: wake))
+            }
+            return (frame, hit, effects)
+        }
+        dispatch(effects)
+        switch selected {
+        case .first: return (0, nil, exact)
+        case .streamed(let index, let mips): return (index, mips, exact)
+        }
+    }
+
+    internal func targetFrame(at time: Double) -> Int {
+        let ends = effectiveEnds
+        return ends.count > 1 ? AnimationScanner.frameAt(ends: ends, plays: plays, at: time).index : 0
+    }
+
+    internal func prefetch(_ nextFrame: Int) {
+        let effects = lock.withLock { () -> [StreamAnimationSlotState.Effect] in
+            let valid = min(slot.validFrames, ends.count)
+            guard valid > 1 else { return [] }
+            return slot.step(.request(target: max(0, nextFrame) % valid, wake: false))
+        }
+        dispatch(effects)
+    }
+
+    private func dispatch(_ effects: [StreamAnimationSlotState.Effect]) {
         for effect in effects {
             switch effect {
             case .enqueue(let generation):
@@ -535,21 +617,15 @@ public final class StreamAnimationMotion: @unchecked Sendable {
                 notify()
             }
         }
-        switch selected {
-        case .first:
-            return (0, change, nil)
-        case .streamed(let index, let mips):
-            return (index, change, mips)
-        }
     }
 
     public func trim() {
-        let effects = lock.withLock { slot.step(.trim) }
-        for effect in effects {
-            if case .release(let beforeGeneration) = effect {
-                StreamAnimationWorker.releaseIfRunning(id: id, beforeGeneration: beforeGeneration)
-            }
+        let effects = lock.withLock {
+            waitBase = false
+            waiters.removeAll()
+            return slot.step(.trim)
         }
+        dispatch(effects)
     }
 
     /// CPU bytes retained beyond frame 0: encoded bytes + up to two currently decoded frames (`shown` and `next`).
@@ -560,6 +636,36 @@ public final class StreamAnimationMotion: @unchecked Sendable {
 
     public func snapshotOrFallback(frame: Int) -> StreamAnimationSlotState.Snapshot {
         lock.withLock { slot.snapshotOrFallback(frame: frame) }
+    }
+
+    internal var effectiveEnds: [Double] {
+        lock.withLock { Array(ends.prefix(slot.validFrames)) }
+    }
+
+    /// Read through a private decoder so that an export cannot evict the live
+    /// stream's displayed frame, queued work, or prefetched frame.
+    internal func decodeFrameRGBA(_ index: Int, gamut: ColorGamut) -> FrameRGBA? {
+        guard index > 0, index < ends.count else { return nil }
+        if case .exact(let mips) = snapshotOrFallback(frame: index), let mip = mips.first {
+            return FrameRGBA(mip, gamut: gamut)
+        }
+        do {
+            var cursor = try RealAnimationSource().open(stream: self)
+            for _ in 0..<index {
+                guard try cursor.nextRaw() != nil else { return nil }
+            }
+            guard let raw = try cursor.nextRaw() else { return nil }
+            let frame = try cursor.finishFrame(raw, transform: iccTransform)
+            var rgba = Array(frame.rgba)
+            for offset in stride(from: 0, to: rgba.count - 3, by: 4) where rgba[offset + 3] == 0 {
+                rgba[offset] = 0
+                rgba[offset + 1] = 0
+                rgba[offset + 2] = 0
+            }
+            return FrameRGBA(width: frame.width, height: frame.height, rgba: rgba, gamut: gamut)
+        } catch {
+            return nil
+        }
     }
 
     internal var debugState: (generation: UInt64, validFrames: Int, phase: StreamAnimationSlotState.Phase, shown: Int?, next: Int?) {
@@ -599,6 +705,28 @@ public final class AnimationWorkerEngine<Source: AnimationFrameSource> {
         case release(id: UInt64, beforeGeneration: UInt64)
     }
 
+    /// Decoder releases are bookkeeping, so a release-only queue must let the
+    /// current stream reach its target in one turn. Keep this check O(1).
+    internal struct PendingQueue {
+        private var queue = QueueDeque<Command>()
+        private var decodeCount = 0
+
+        var count: Int { queue.count }
+        var isEmpty: Bool { queue.isEmpty }
+        var hasQueuedDecode: Bool { decodeCount > 0 }
+
+        mutating func pushBack(_ command: Command) {
+            if case .decode = command { decodeCount += 1 }
+            queue.pushBack(command)
+        }
+
+        mutating func popFront() -> Command? {
+            guard let command = queue.popFront() else { return nil }
+            if case .decode = command { decodeCount -= 1 }
+            return command
+        }
+    }
+
     private struct ActiveDecoder {
         var generation: UInt64
         var nextIndex: Int
@@ -609,7 +737,7 @@ public final class AnimationWorkerEngine<Source: AnimationFrameSource> {
 
     public static var contendedTurnFrames: Int { 4 }
     public static var maxDecoders: Int { 32 }
-    public static var maxDecoderBytes: Int { 128 * 1024 * 1024 }
+    public static var maxDecoderBytes: Int { 64 * 1024 * 1024 }
 
     private let source: Source
     private var decoders: [UInt64: ActiveDecoder] = [:]
@@ -645,9 +773,9 @@ public final class AnimationWorkerEngine<Source: AnimationFrameSource> {
     }
 
     private func insertDecoder(id: UInt64, generation: UInt64, cursor: Source.Cursor) {
-        let bytes = cursor.retainedBytes
+        let bytes = max(0, cursor.retainedBytes)
         while decoders.count >= Self.maxDecoders
-            || (!decoders.isEmpty && totalBytes + bytes > Self.maxDecoderBytes) {
+            || (!decoders.isEmpty && bytes > Self.maxDecoderBytes - totalBytes) {
             guard let lru = decoders.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key else { break }
             removeDecoder(id: lru)
         }
@@ -755,47 +883,24 @@ public final class AnimationWorkerEngine<Source: AnimationFrameSource> {
     }
 }
 
-/// Real frame cursor backed by O(1)-frame `CGImageSource` on Apple platforms, or eager fallback
-/// with `streamAnimationsOver` cleared on non-ImageIO platforms.
-#if canImport(ImageIO) && canImport(CoreGraphics)
 private struct RealAnimationCursor: AnimationFrameCursor {
-    typealias RawFrame = (width: UInt32, height: UInt32, rgba: [UInt8])
-    let source: CGImageSource
-    let frameCount: Int
-    let limits: ImageLimits
-    var index: Int = 0
-    let retainedBytes: Int
+    typealias RawFrame = AnimatedImageFrame
+    let cursor: any RasterAnimationCursor
+    var retainedBytes: Int { cursor.retainedBytes }
 
-    mutating func nextRaw() throws -> RawFrame? {
-        guard index < frameCount else { return nil }
-        guard let cgImg = CGImageSourceCreateImageAtIndex(source, index, nil) else {
-            throw ImageLoadError("failed to decode streamed animation frame \(index)")
-        }
-        let w = cgImg.width
-        let h = cgImg.height
-        guard w > 0, h > 0 else {
-            throw ImageLoadError("invalid zero-sized streamed animation frame")
-        }
-        guard limits.fits(width: UInt32(w), height: UInt32(h), bytesPerPixel: 4) else {
-            throw ImageLoadError("streamed animation frame \(w)x\(h) exceeds decode limits")
-        }
-        let rgba = try DecodedImage.straightRGBA(cgImg, byteCount: w * h * 4)
-        index += 1
-        return (UInt32(w), UInt32(h), Array(rgba))
+    mutating func nextRaw() throws -> RawFrame? { try cursor.nextRawFrame() }
+
+    func finishFrame(_ raw: AnimatedImageFrame, transform: ImageICCTransform?) throws -> AnimatedImageFrame {
+        try cursor.finish(raw, transform: transform)
     }
 
     func finishRaw(stream: StreamAnimationMotion, raw: RawFrame) throws -> [ImageMipLevel] {
-        var bytes = raw.rgba
-        if let transform = stream.iccTransform {
-            transform.applyRGBA(&bytes)
+        let frame = try finishFrame(raw, transform: stream.iccTransform)
+        guard let stepper = MipStepper(width: frame.width, height: frame.height, straightRGBA: frame.rgba) else {
+            throw ImageError("invalid animation frame")
         }
-        let (w, h, scaled) = try LinearMipGenerator.maybeDownsampleRGBA(
-            width: raw.width,
-            height: raw.height,
-            bytes: bytes,
-            maxPx: stream.maxPx
-        )
-        return LinearMipGenerator.generateChain(width: w, height: h, straightRGBA: Data(scaled))
+        if stream.limits.mips { stepper.step(budgetPixels: Int.max) }
+        return stepper.mips
     }
 }
 
@@ -803,177 +908,100 @@ private struct RealAnimationSource: AnimationFrameSource {
     typealias Cursor = RealAnimationCursor
 
     func open(stream: StreamAnimationMotion) throws -> RealAnimationCursor {
-        guard let source = CGImageSourceCreateWithData(stream.encodedBytes as CFData, nil) else {
-            throw ImageLoadError("failed to open CGImageSource for streamed animation")
-        }
-        let count = CGImageSourceGetCount(source)
-        guard count > 0 else {
-            throw ImageLoadError("streamed animation contains no frames")
-        }
-        var retained = 64 * 1024
-        if let props0 = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let pw = props0[kCGImagePropertyPixelWidth] as? Int,
-           let ph = props0[kCGImagePropertyPixelHeight] as? Int,
-           pw > 0, ph > 0 {
-            guard stream.limits.fits(width: UInt32(pw), height: UInt32(ph), bytesPerPixel: 4) else {
-                throw ImageLoadError("streamed animation dimensions \(pw)x\(ph) exceed decode limits")
-            }
-            retained = pw * ph * 4 * 2
-        }
-        return RealAnimationCursor(
-            source: source,
-            frameCount: count,
-            limits: stream.limits,
-            index: 0,
-            retainedBytes: retained
-        )
+        return try RealAnimationCursor(cursor: RasterAnimation.open(
+            stream.encodedBytes, format: stream.format, maxPx: stream.maxPx, limits: stream.limits
+        ))
     }
 }
-#else
-private struct RealAnimationCursor: AnimationFrameCursor {
-    typealias RawFrame = (width: UInt32, height: UInt32, rgba: [UInt8])
-    let frames: [AnimatedImageFrame]
-    var index: Int = 0
-    let retainedBytes: Int
-
-    mutating func nextRaw() throws -> RawFrame? {
-        guard index < frames.count else { return nil }
-        let f = frames[index]
-        index += 1
-        return (f.width, f.height, Array(f.rgba))
-    }
-
-    func finishRaw(stream _: StreamAnimationMotion, raw: RawFrame) throws -> [ImageMipLevel] {
-        // Non-ImageIO `DecodedImage.decode` already applied ICC conversion and `maxDimension` scaling.
-        LinearMipGenerator.generateChain(width: raw.width, height: raw.height, straightRGBA: Data(raw.rgba))
-    }
-}
-
-private struct RealAnimationSource: AnimationFrameSource {
-    typealias Cursor = RealAnimationCursor
-
-    func open(stream: StreamAnimationMotion) throws -> RealAnimationCursor {
-        // Clear `streamAnimationsOver` so decoding frames 1.. does not re-enter streaming mode.
-        var eagerLimits = stream.limits
-        eagerLimits.streamAnimationsOver = nil
-        let decoded = try DecodedImage.decode(
-            data: stream.encodedBytes,
-            id: "stream-\(stream.id)",
-            maxDimension: stream.maxPx.map { Int($0) },
-            limits: eagerLimits
-        )
-        let retained = Int(decoded.width) * Int(decoded.height) * 4 * 2
-        return RealAnimationCursor(frames: decoded.frames, retainedBytes: retained)
-    }
-}
-#endif
 
 /// Shared lazily-started `rune-anim` thread driving streamed animations with a 3s idle exit.
 public enum StreamAnimationWorker: Sendable {
     #if !os(WASI)
     private static let idleExitSeconds: TimeInterval = 3.0
-    private static let condition = NSCondition()
-    private nonisolated(unsafe) static var queue = QueueDeque<AnimationWorkerEngine<RealAnimationSource>.Command>()
-    private nonisolated(unsafe) static var running = false
+    private static let shared = WorkerQueue(running: false)
+
+    private static func spawn() -> Bool {
+        let thread = Thread {
+            _ = shared.runWithGuard(spawn: spawn) { shared.run() }
+        }
+        thread.name = "rune-anim"
+        thread.stackSize = 8 * 1024 * 1024
+        thread.start()
+        return true
+    }
 
     public static func enqueue(stream: StreamAnimationMotion, generation: UInt64) {
-        enqueueWith(stream: stream, generation: generation) {
-            let thread = Thread {
-                workerLoop()
-            }
-            thread.name = "rune-anim"
-            thread.stackSize = 8 * 1024 * 1024
-            thread.start()
-            return true
-        }
+        enqueueWith(stream: stream, generation: generation, spawn: spawn)
     }
 
-    /// Stops the running worker state and takes back any queued commands under lock so callers
-    /// can drop them AFTER releasing `condition` — dropping the last `StreamAnimationMotion`
-    /// invokes `deinit -> releaseIfRunning`, which takes this same lock (`5a228fe80`).
-    private static func stopAndTakeQueue() -> [AnimationWorkerEngine<RealAnimationSource>.Command] {
-        condition.lock()
-        running = false
-        var stale: [AnimationWorkerEngine<RealAnimationSource>.Command] = []
-        while let cmd = queue.popFront() {
-            stale.append(cmd)
-        }
-        condition.unlock()
-        return stale
-    }
-
-    /// Testable enqueue path allowing injection of a spawn failure without deadlocking on drop (`5a228fe80`).
     internal static func enqueueWith(
         stream: StreamAnimationMotion,
         generation: UInt64,
         spawn: () -> Bool
     ) {
-        condition.lock()
-        queue.pushBack(.decode(stream: stream, generation: generation))
-        if running {
-            condition.signal()
-            condition.unlock()
-            return
-        }
-        running = true
-        condition.unlock()
-
-        if !spawn() {
-            let stale = stopAndTakeQueue()
-            withExtendedLifetime(stale) {}
-        }
+        shared.enqueue(stream: stream, generation: generation, spawn: spawn)
     }
 
     public static func releaseIfRunning(id: UInt64, beforeGeneration: UInt64) {
-        condition.lock()
-        guard running else {
-            condition.unlock()
-            return
-        }
-        queue.pushBack(.release(id: id, beforeGeneration: beforeGeneration))
-        condition.signal()
-        condition.unlock()
+        shared.releaseIfRunning(id: id, beforeGeneration: beforeGeneration)
     }
 
-    /// Isolated queue state mirroring `animated/worker.rs::QueueState` + `AnimWorkerGuard` (`1a3eb449f`).
-    internal final class GuardedQueueForTest: @unchecked Sendable {
-        let condition = NSCondition()
-        private var cmds: [AnimationWorkerEngine<RealAnimationSource>.Command] = []
-        var running: Bool = false
+    internal typealias GuardedQueueForTest = WorkerQueue
+
+    internal final class WorkerQueue: @unchecked Sendable {
+        private typealias Engine = AnimationWorkerEngine<RealAnimationSource>
+        private let condition = NSCondition()
+        private var queue = Engine.PendingQueue()
+        private var running: Bool
 
         init(running: Bool = true, queuedReleaseIDs: [UInt64] = []) {
-            self.cmds = queuedReleaseIDs.map { .release(id: $0, beforeGeneration: 1) }
             self.running = running
+            for id in queuedReleaseIDs { queue.pushBack(.release(id: id, beforeGeneration: 1)) }
+        }
+
+        func enqueue(stream: StreamAnimationMotion, generation: UInt64, spawn: () -> Bool) {
+            condition.lock()
+            queue.pushBack(.decode(stream: stream, generation: generation))
+            if running {
+                condition.signal()
+                condition.unlock()
+                return
+            }
+            running = true
+            condition.unlock()
+            if !spawn() { stop() }
+        }
+
+        /// Releasing the last reference to a stream can re-enter releaseIfRunning.
+        /// Move out the entire queue and release its contents after unlocking.
+        private func stop() {
+            condition.lock()
+            running = false
+            let stale = queue
+            queue = Engine.PendingQueue()
+            condition.unlock()
+            withExtendedLifetime(stale) {}
+        }
+
+        func releaseIfRunning(id: UInt64, beforeGeneration: UInt64) {
+            condition.lock()
+            defer { condition.unlock() }
+            if running {
+                queue.pushBack(.release(id: id, beforeGeneration: beforeGeneration))
+                condition.signal()
+            }
         }
 
         func runWithGuard(spawn: () -> Bool = { false }, body: () throws -> Void) -> Bool {
-            var guardActive = true
-            defer {
-                if guardActive {
-                    condition.lock()
-                    let respawn: Bool
-                    if cmds.isEmpty {
-                        running = false
-                        respawn = false
-                    } else {
-                        respawn = true
-                    }
-                    condition.unlock()
-                    if respawn && !spawn() {
-                        condition.lock()
-                        running = false
-                        let stale = cmds
-                        cmds.removeAll()
-                        condition.unlock()
-                        withExtendedLifetime(stale) {}
-                    }
-                }
-            }
             do {
                 try body()
-                guardActive = false
                 return true
             } catch {
+                condition.lock()
+                let respawn = !queue.isEmpty
+                if !respawn { running = false }
+                condition.unlock()
+                if respawn && !spawn() { stop() }
                 return false
             }
         }
@@ -981,72 +1009,39 @@ public enum StreamAnimationWorker: Sendable {
         func state() -> (queued: Int, running: Bool) {
             condition.lock()
             defer { condition.unlock() }
-            return (cmds.count, running)
+            return (queue.count, running)
         }
-    }
 
-    private static func workerLoop() {
-        var guardActive = true
-        defer {
-            if guardActive {
-                condition.lock()
-                let respawn: Bool
-                if queue.isEmpty {
-                    running = false
-                    respawn = false
-                } else {
-                    respawn = true
-                }
-                condition.unlock()
-                if respawn {
-                    let thread = Thread {
-                        workerLoop()
-                    }
-                    thread.name = "rune-anim"
-                    thread.stackSize = 8 * 1024 * 1024
-                    thread.start()
-                }
-            }
-        }
-        let engine = AnimationWorkerEngine(source: RealAnimationSource())
-        while true {
-            var nextCmd: AnimationWorkerEngine<RealAnimationSource>.Command?
+        private func take() -> Engine.Command? {
             condition.lock()
-            while true {
-                if let cmd = queue.popFront() {
-                    nextCmd = cmd
-                    break
-                }
+            defer { condition.unlock() }
+            while queue.isEmpty {
                 let deadline = Date().addingTimeInterval(idleExitSeconds)
-                let signaled = condition.wait(until: deadline)
-                if let cmd = queue.popFront() {
-                    nextCmd = cmd
-                    break
-                }
-                if !signaled {
+                if !condition.wait(until: deadline) && queue.isEmpty {
                     running = false
-                    guardActive = false
-                    condition.unlock()
-                    return
+                    return nil
                 }
             }
-            condition.unlock()
+            return queue.popFront()
+        }
 
-            guard let cmd = nextCmd else { continue }
-            engine.handle(
-                cmd,
-                hasWaiters: {
-                    condition.lock()
-                    defer { condition.unlock() }
-                    return !queue.isEmpty
-                },
-                requeue: { cmd in
-                    condition.lock()
-                    queue.pushBack(cmd)
-                    condition.signal()
-                    condition.unlock()
-                }
-            )
+        func run() {
+            let engine = Engine(source: RealAnimationSource())
+            while let command = take() {
+                engine.handle(
+                    command,
+                    hasWaiters: {
+                        condition.lock()
+                        defer { condition.unlock() }
+                        return queue.hasQueuedDecode
+                    },
+                    requeue: { next in
+                        condition.lock()
+                        queue.pushBack(next)
+                        condition.unlock()
+                    }
+                )
+            }
         }
     }
     #else

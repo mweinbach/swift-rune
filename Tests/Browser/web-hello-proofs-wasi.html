@@ -1,0 +1,144 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swift Web Hello browser proof routes</title>
+<style>* { margin: 0 } #host { width: 390px; height: 760px } canvas { display:block; width:100%; height:100% }</style>
+<div id="host"></div>
+<pre id="result">Loading the Web Hello reactor…</pre>
+<script type="module">
+import {instantiateRuneBrowser, mountRuneBrowser} from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import {WASI, ConsoleStdout, OpenFile, File} from '/__rune/shim/index.js';
+
+const result = document.querySelector('#result'), host = document.querySelector('#host');
+const original = location.href, passed = [];
+let app, canvas, current, panic;
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+async function until(predicate, message) {
+    const deadline = performance.now() + 30000;
+    while (!predicate()) {
+        if (panic) throw Error(panic);
+        if (performance.now() >= deadline) {
+            if (current.includes('audit')) message += ' ' + JSON.stringify([window.__auditProof, window.__auditScroll]);
+            throw Error(message);
+        }
+        await frame();
+    }
+}
+function pointer(type, x, y, extras = {}) {
+    const box = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new PointerEvent(type, {pointerType:'mouse', pointerId:7, isPrimary:true,
+        clientX:box.left + x, clientY:box.top + y, button:0, buttons:type === 'pointerup' ? 0 : 1,
+        bubbles:true, cancelable:true, ...extras}));
+}
+function click(x, y, extras) {
+    pointer('pointerdown', x, y, extras);
+    pointer('pointerup', x, y, extras);
+}
+try {
+    const module = await WebAssembly.compileStreaming(fetch('/__rune/web-hello.wasm'));
+    async function start(query, report, title) {
+        app?.dispose();
+        current = query || 'messages';
+        result.textContent = 'Checking ' + current;
+        history.replaceState(null, '', '?' + query);
+        canvas = document.createElement('canvas');
+        canvas.addEventListener('runepanic', event => { event.preventDefault(); panic = event.detail; });
+        host.replaceChildren(canvas);
+        const wasi = new WASI(['rune-web-hello'], [], [new OpenFile(new File([])),
+            ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)]);
+        const {instance} = await instantiateRuneBrowser(module, {wasi_snapshot_preview1:wasi.wasiImport},
+            {fontDirectory:null});
+        wasi.initialize(instance);
+        app = mountRuneBrowser(canvas, instance, {backend:'cpu'});
+        await app.ready;
+        if (title) {
+            const api = instance.exports, length = api.rune_web_window_title();
+            const actual = length < 0 ? document.title : new TextDecoder().decode(
+                new Uint8Array(api.memory.buffer, api.rune_web_buffer(0), length));
+            if (actual !== title) throw Error('Expected ' + title + ', got ' + actual);
+        }
+        if (report) await until(() => window[report], 'Missing ' + report);
+        passed.push(report ?? title);
+    }
+    await start('', '__runeFramesDrawn');
+    if (__runeFramesDrawn.messages !== 24 || !__runeFramesDrawn.elements || !__runeFramesDrawn.count)
+        throw Error(JSON.stringify(__runeFramesDrawn));
+
+    await start('input-proof', '__inputProof');
+    click(50, 40);
+    await until(() => document.activeElement?.matches('textarea,input'), 'Plain field never focused');
+    document.execCommand('insertText', false, 'Hello 🐝');
+    await until(() => __inputProof.plain === 'Hello 🐝' && __inputProof.display === __inputProof.plain,
+        'Missing plain edit');
+    click(50, 152);
+    await until(() => document.activeElement?.type === 'password', 'Secure field never focused');
+    document.execCommand('insertText', false, 's🐝');
+    await until(() => __inputProof.secretLength === 2, 'Secure scalar count');
+    if (JSON.stringify(__inputProof).includes('s🐝')) throw Error('Secure text in report');
+
+    await start('input-proof&audit&zoom=1.5&media-keys', '__auditProof');
+    if (__auditProof.zoom !== 1.5) throw Error('Ignored audit zoom');
+    click(30, 30, {shiftKey:true});
+    await until(() => __auditProof.clicks[0]?.target === 'left' && __auditProof.clicks[0].mods.shift,
+        'No modified click');
+    canvas.dispatchEvent(new WheelEvent('wheel', {clientX:250, clientY:135, deltaY:10,
+        bubbles:true, cancelable:true}));
+    await until(() => __auditProof.wheels.some(wheel => wheel.dy), 'No wheel event');
+    pointer('pointerdown', 50, 150);
+    pointer('pointermove', 90, 150);
+    pointer('pointerup', 90, 150);
+    await until(() => __auditProof.drags.at(-1)?.phase === 'up', 'No completed drag');
+
+
+    for (const type of ['keydown', 'keyup']) {
+        canvas.dispatchEvent(new KeyboardEvent(type, {key:'ArrowUp', code:'ArrowUp', bubbles:true, cancelable:true}));
+    }
+    await until(() => __auditProof.keys.some(k => k.key === 'Up' && k.physical === 'ArrowUp' && k.base === null)
+        && __auditProof.keyUps.includes('Up'), 'Missing key details');
+    // Start a discrete wheel gesture after the precise wheel over the drag controls.
+    const scroll = new WheelEvent('wheel', {clientX:100, clientY:240, deltaY:1, deltaMode:WheelEvent.DOM_DELTA_LINE,
+        bubbles:true, cancelable:true});
+    canvas.dispatchEvent(scroll);
+    if (!scroll.defaultPrevented) throw Error('Unclaimed scroll ' + JSON.stringify(__auditProof));
+    await until(() => window.__auditScroll?.y > 0, 'No scroll callback');
+    await start('input-proof&keyboard-resize', '__keyboardResizeProof');
+    click(50, 30);
+    await until(() => __keyboardResizeProof.dismisses === 1, 'No dismiss');
+
+    await start('textbox-mirror-proof', '__textboxMirrorProof');
+    if (__textboxMirrorProof.name !== 'Ada' || __textboxMirrorProof.secretLen !== 13)
+        throw Error(JSON.stringify(__textboxMirrorProof));
+    click(32, 34);
+    await until(() => __textboxMirrorProof.activeKey === 'name', 'Missing focus state');
+
+    await start('image-proof', '__imageProof');
+    await until(() => __imageProof.jpeg && __imageProof.png, 'Missing raster fixtures');
+    for (const image of [__imageProof.jpeg, __imageProof.png]) {
+        if (image.width !== 12 || image.height !== 6) throw Error(JSON.stringify(__imageProof));
+    }
+    await start('image-scaled-proof', '__imageScaledProof');
+    await until(() => Object.keys(__imageScaledProof).length === 6, 'Missing scaled image reports');
+    // A raster reports the decoded mip-zero dimensions. SVGs keep the
+    // original CSS size even when the bitmap is supersampled or capped.
+    for (const [name, w, h, iw, ih] of [
+        ['jpeg_scaled', 6, 3, 6, 3], ['jpeg_no_upscale', 12, 6, 12, 6],
+        ['png_scaled', 6, 3, 6, 3], ['svg_load', 32, 16, 16, 8],
+        ['svg_wide', 4096, 1, 5000, 1], ['svg_scaled', 64, 32, 16, 8],
+    ]) {
+        const image = __imageScaledProof[name];
+        if (image?.width !== w || image.height !== h || image.intrinsicWidth !== iw || image.intrinsicHeight !== ih)
+            throw Error(name + ' ' + JSON.stringify(image));
+    }
+    for (const [query, title] of [
+        ['a11y-proof&input-proof', 'Rune Web A11y Proof'], ['aria-proof', 'ARIA proof'],
+        ['auto-complete-proof', 'AutoComplete proof'], ['caret-browsing-proof', 'Caret Browsing Proof'],
+        ['pointer-lock-proof', 'Pointer Lock Proof'], ['popup-modal-proof', 'Popup modal proof'],
+        ['rtl-proof', 'Rune Web RTL Proof'],
+    ]) await start(query, null, title);
+    result.textContent = 'PASS ' + passed.join(' ');
+} catch (error) {
+    result.textContent = 'FAIL ' + current + ' ' + (error.stack ?? error);
+} finally {
+    app?.dispose();
+    history.replaceState(null, '', original);
+}
+</script>

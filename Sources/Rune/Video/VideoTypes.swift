@@ -7,11 +7,18 @@ public let VIDEO_DEFAULT_FRAME: Double = 1.0 / 30.0
 public enum MediaSource: Sendable, Hashable {
     case file(URL)
     case url(URL)
+    case stream(MediaStream)
 
     public var locationURL: URL {
         switch self {
         case .file(let u), .url(let u): return u
+        case .stream(let stream): return stream.url
         }
+    }
+
+    public var isStream: Bool {
+        if case .stream = self { return true }
+        return false
     }
 
     public var isFile: Bool {
@@ -20,12 +27,10 @@ public enum MediaSource: Sendable, Hashable {
     }
 
     public static func parse(_ pathOrUrl: String) -> MediaSource {
-        let lower = pathOrUrl.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("file://"),
-           let u = URL(string: pathOrUrl) {
+        if pathOrUrl.contains("://"), let u = URL(string: pathOrUrl), u.scheme != nil {
             return .url(u)
         }
-        return .file(URL(fileURLWithPath: pathOrUrl))
+        return .file(URL(fileURLWithPath: pathOrUrl, isDirectory: false))
     }
 }
 
@@ -242,6 +247,7 @@ public struct VideoMeta: Sendable, Equatable {
 public final class WakerSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var waker: (@Sendable () -> Void)?
+    private var lastGeneration: UInt64 = 0
 
     public init() {}
 
@@ -254,6 +260,7 @@ public final class WakerSlot: @unchecked Sendable {
         lock.withLock {
             let previous = waker
             waker = callback
+            lastGeneration = 0
             return previous
         }
     }
@@ -264,6 +271,16 @@ public final class WakerSlot: @unchecked Sendable {
 
     public func wake() {
         current?()
+    }
+
+    /// Replacing the callback resets generation tracking. Always invoke clients after unlocking.
+    internal func tell(_ generation: UInt64) {
+        let callback = lock.withLock { () -> (@Sendable () -> Void)? in
+            guard let waker, lastGeneration != generation else { return nil }
+            lastGeneration = generation
+            return waker
+        }
+        callback?()
     }
 
     internal var isLockFreeForTest: Bool {
@@ -346,18 +363,20 @@ public func pushVideoPlaceholder(onto surface: NativeSurface) {
 
 /// Signature folding helpers matching `video::fold` / `video::fold_unpulled`.
 public enum VideoSignature {
-    public static let wakeMinSeconds: Double = 0.020
+    public static let wakeMinSeconds: Double = 0.002
 
     public static func fold(_ signature: UInt64, generation: UInt64, surfaceKey: UInt) -> UInt64 {
-        var h = signature
-        h ^= UInt64(surfaceKey) &* 0x9E37_79B9_7F4A_7C15
-        h = (h &<< 13) | (h &>> 51)
-        h &+= generation &* 0xBF58_476D_1CE4_E5B9
-        return h ^ (h &>> 29)
+        // Sum contributions independently of draw order. A layer reordering
+        // should not make a stable collection of players appear to reload.
+        let key = UInt64(surfaceKey)
+        let rotated = (key << 32) | (key >> 32)
+        let value = (generation ^ rotated) &* 0x9E37_79B9_7F4A_7C15
+        return signature &+ ((value << 31) | (value >> 33))
     }
 
     public static func foldUnpulled(_ signature: UInt64, surface: NativeSurface) -> UInt64 {
-        fold(signature, generation: surface.generation, surfaceKey: surface.key)
+        guard let player = surface.videoAttachment as? VideoPresentationControl else { return signature }
+        return fold(signature, generation: player.controlGeneration, surfaceKey: surface.key)
     }
 }
 
@@ -376,9 +395,28 @@ internal struct SurfaceVideoPaint {
         signature = VideoSignature.foldUnpulled(signature, surface: surface)
     }
 
-    mutating func pull(_ surface: NativeSurface, at clock: Double, wallTime: Double, waker: Waker) {
-        guard let result = surface.pullVideo(clock: clock, wake: { waker.wake() }) else { return }
-        signature = VideoSignature.fold(signature, generation: result.generation, surfaceKey: surface.key)
+    private(set) var decodeMs: Double = 0
+
+    static func drawnPixelSize(width: Float, height: Float) -> SIMD2<UInt32>? {
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+        return SIMD2(UInt32(min(16_384, width.rounded(.up))), UInt32(min(16_384, height.rounded(.up))))
+    }
+
+    mutating func pull(_ surface: NativeSurface, at clock: Double, wallTime: Double,
+                       waker: Waker, drawnPixels: SIMD2<UInt32>? = nil) {
+        guard let attachment = surface.videoAttachment else { return }
+        let result: VideoPullResult
+        if let player = attachment as? VideoPresentationControl {
+            player.frameWaker.register(waker)
+            result = player.pull(clock: clock, wake: nil, drawnPixels: drawnPixels)
+            signature = VideoSignature.fold(signature, generation: result.generation, surfaceKey: surface.key)
+        } else {
+            result = attachment.pull(clock: clock, wake: { [weak waker] in waker?.wake() }, drawnPixels: drawnPixels)
+        }
+        if result.decode > .zero {
+            let time = result.decode.components
+            decodeMs += Double(time.seconds) * 1_000 + Double(time.attoseconds) * 1e-15
+        }
         guard result.active else { return }
         if let due = result.due {
             let duration = ContinuousClock.now.duration(to: due).components

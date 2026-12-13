@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Web Showcase embedded controls</title>
+<style>* { margin: 0 } #host { width: 560px } canvas { display: block; width: 100% }</style>
+<div id="host"><canvas id="rune-live"></canvas></div>
+<pre id="result">Loading Web Showcase…</pre>
+<script type="module">
+import { instantiateRuneBrowser, mountRuneBrowser } from '../../Sources/Rune/Resources/Web/rune-web.mjs';
+import { WASI, ConsoleStdout, OpenFile, File } from '/__rune/shim/index.js';
+
+const host = document.querySelector('#host');
+const canvas = document.querySelector('#rune-live');
+const result = document.querySelector('#result');
+const controls = () => [...host.querySelectorAll('[data-rune-a11y] [role], [data-rune-a11y] input')];
+const control = name => controls().find(node => (node.getAttribute('aria-label') || node.textContent) === name);
+const light = () => control('Lights')?.getAttribute('aria-checked');
+const checked = name => control(name)?.getAttribute('aria-checked') === 'true';
+const puck = () => Number.parseFloat(control('Puck')?.getAttribute('aria-valuenow'));
+async function until(test, message) {
+    const end = performance.now() + 30000;
+    while (!test()) {
+        if (performance.now() > end) {
+            throw Error(message + ' at ' + canvas.clientWidth + '×' + canvas.clientHeight + ' ' +
+                JSON.stringify(controls().map(node => [node.textContent, node.role, node.ariaLabel,
+                    node.ariaChecked, node.ariaPressed, node.ariaValueNow])));
+        }
+        await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+}
+function pointer(type, x, y) {
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new PointerEvent(type, {
+        pointerType: 'mouse', pointerId: 1, isPrimary: true, bubbles: true, cancelable: true,
+        clientX: rect.left + x, clientY: rect.top + y, button: 0, buttons: type === 'pointerup' ? 0 : 1
+    }));
+}
+function click(x, y) {
+    pointer('pointerdown', x, y);
+    pointer('pointerup', x, y);
+}
+
+let app;
+try {
+    const wasi = new WASI(['rune-web-showcase'], [], [
+        new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.log), ConsoleStdout.lineBuffered(console.error)
+    ]);
+    const { instance } = await instantiateRuneBrowser(fetch('/__rune/showcase.wasm'),
+        { wasi_snapshot_preview1: wasi.wasiImport }, { fontDirectory: null });
+    wasi.initialize(instance);
+    app = mountRuneBrowser(canvas, instance, { backend: 'cpu' });
+    await app.ready;
+    await until(() => canvas.clientHeight === 320 && light() === 'true' && checked('Bouncy') && puck() === 0,
+        'Initial state or fitContentHeight');
+    click(414, 100);
+    await until(() => light() === 'false', 'Switch');
+    click(236, 152);
+    await until(() => checked('Snappy') && !checked('Bouncy'), 'Spring selection');
+    click(410, 224);
+    await until(() => puck() === 1, 'Track tap');
+    pointer('pointerdown', 422, 224);
+    pointer('pointermove', 246, 224);
+    await until(() => puck() > 0.37 && puck() < 0.39, 'Drag must follow the pointer before snapping');
+    pointer('pointerup', 246, 224);
+    await until(() => Math.abs(puck() - 1 / 3) < 0.001, 'Nearest stop');
+    host.style.width = '320px';
+    await until(() => canvas.width === Math.round(320 * devicePixelRatio) && canvas.clientHeight === 320,
+        'Embedded resize');
+    // With 20 pt of inset and a 304 pt card, the switch is now centered at (270, 100).
+    click(270, 100);
+    await until(() => light() === 'true' && checked('Snappy') && Math.abs(puck() - 1 / 3) < 0.001,
+        'Hit testing and state after resize');
+    result.textContent = 'PASS switch, spring, drag, snap and responsive embed';
+} catch (error) {
+    result.textContent = 'FAIL ' + (error.stack ?? error);
+} finally {
+    app?.dispose();
+}
+</script>

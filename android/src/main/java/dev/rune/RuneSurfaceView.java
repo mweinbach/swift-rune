@@ -44,7 +44,7 @@ import org.json.JSONObject;
  * or Jetpack Compose {@code AndroidView(factory = { RuneSurfaceView(it, nativeFactoryName) })}.
  */
 public class RuneSurfaceView extends SurfaceView
-        implements SurfaceHolder.Callback, Choreographer.FrameCallback, RuneHostBridge {
+        implements SurfaceHolder.Callback2, Choreographer.FrameCallback, RuneHostBridge {
     private static final String TAG = "SwiftRune";
     private static final Set<String> LOADED_LIBRARIES = new HashSet<>();
 
@@ -70,30 +70,49 @@ public class RuneSurfaceView extends SurfaceView
     private AccessibilityManager accessibilityManager;
     private RuneNodes nodes;
     private RuneField field;
+    private RuneSelectionOverlay selectionUI;
 
     private String libraryName;
     private String factoryName;
     private boolean transparent;
     private boolean disposeOnDetach;
     private boolean forwardWindowInsets;
+    private Runnable removeImeAnimation;
+
+    private void syncImeAnimation() {
+        if (forwardWindowInsets && attached && !disposed && Build.VERSION.SDK_INT >= 30) {
+            if (removeImeAnimation == null) removeImeAnimation = RuneImeAnimation.attach(this);
+        } else if (removeImeAnimation != null) {
+            removeImeAnimation.run();
+            removeImeAnimation = null;
+        }
+    }
     private boolean hasPendingSafeArea;
     private float pendingTopDp, pendingRightDp, pendingBottomDp, pendingLeftDp;
     private Runnable onCloseListener;
 
     private long nativeHandle;
-    private long semanticPeer;
-    private boolean disposed;
-    private boolean attached;
+    private final RuneHostSettings settings = new RuneHostSettings(this);
+    private volatile long semanticPeer;
+    private volatile boolean disposed;
+    private volatile boolean attached;
+    private int hostOptions;
+    private final RuneNetwork network = new RuneNetwork(this);
+    // SurfaceHolder can be valid before the renderer has a usable EGL surface.
     private boolean surfaceReady;
+    private boolean surfaceAttached;
+    private int attachMisses;
+    private static final int[] ATTACH_RETRY_MS = {50, 100, 200, 400, 500, 500, 500, 500, 500, 500};
     private boolean windowVisible = true;
     private boolean effectiveVisible;
     private boolean windowFocused;
     private boolean accessibilityRegistered;
     private boolean frameScheduled;
+    private long frameTargetNanos;
+    private int keyWithoutModifiers;
     private boolean wakeTimerScheduled;
     private int surfaceWidth;
     private int surfaceHeight;
-    private int lastMouseButtons;
 
     private Application observedApplication;
     private Application.ActivityLifecycleCallbacks activityLifecycleCallbacks;
@@ -136,6 +155,7 @@ public class RuneSurfaceView extends SurfaceView
         accessibilityManager = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
         nodes = new RuneNodes(this);
         field = new RuneField(this);
+        selectionUI = new RuneSelectionOverlay(this);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setFocusable(true);
         setFocusableInTouchMode(true);
@@ -195,6 +215,18 @@ public class RuneSurfaceView extends SurfaceView
         return factoryName;
     }
 
+    // SurfaceHolder.setFormat can synchronously fire surface callbacks.
+    // Let nativeCreate finish installing the handle before notifying it.
+    private void requestSurfaceTranslucentFromNative() {
+        if (transparent || disposed) return;
+        long requestedHandle = nativeHandle;
+        mainHandler.post(() -> {
+            if (!disposed && nativeHandle != 0 && (requestedHandle == 0 || requestedHandle == nativeHandle)) {
+                setSurfaceTranslucent(true);
+            }
+        });
+    }
+
     /** Configures whether the backing SurfaceHolder requests a translucent pixel format. */
     public void setTransparent(boolean transparent) {
         setSurfaceTranslucent(transparent);
@@ -218,6 +250,7 @@ public class RuneSurfaceView extends SurfaceView
     /** When true, system bar and display cutout WindowInsets are forwarded as Rune safe-area insets in logical DP. */
     public void setForwardWindowInsets(boolean forwardWindowInsets) {
         this.forwardWindowInsets = forwardWindowInsets;
+        syncImeAnimation();
         if (forwardWindowInsets && attached) {
             requestApplyInsets();
         }
@@ -254,6 +287,10 @@ public class RuneSurfaceView extends SurfaceView
         if (disposed || isInEditMode() || handle == 0) return;
         if (nativeHandle != 0 && nativeHandle != handle) {
             nativeDestroy(nativeHandle);
+        }
+        if (nativeHandle != handle) {
+            surfaceAttached = false;
+            attachMisses = 0;
         }
         nativeHandle = handle;
         syncHostStateAfterAttach();
@@ -339,6 +376,15 @@ public class RuneSurfaceView extends SurfaceView
         }
     }
 
+    private boolean attachSurface(Surface surface) {
+        if (disposed || !surfaceReady || nativeHandle == 0 || surface == null || !surface.isValid()) return false;
+        if (!surfaceAttached) {
+            surfaceAttached = nativeOnSurfaceCreated(nativeHandle, surface);
+            if (surfaceAttached) attachMisses = 0;
+        }
+        return surfaceAttached;
+    }
+
     private void syncHostStateAfterAttach() {
         if (nativeHandle == 0 || disposed) return;
         if (hasPendingSafeArea) {
@@ -347,8 +393,7 @@ public class RuneSurfaceView extends SurfaceView
             );
         }
         Surface surface = getHolder().getSurface();
-        if (surfaceReady && surface != null && surface.isValid()) {
-            nativeOnSurfaceCreated(nativeHandle, surface);
+        if (attachSurface(surface)) {
             int w = surfaceWidth > 0 ? surfaceWidth : getWidth();
             int h = surfaceHeight > 0 ? surfaceHeight : getHeight();
             if (w > 0 && h > 0) {
@@ -375,6 +420,8 @@ public class RuneSurfaceView extends SurfaceView
             cancelFrameCallbacks();
             nativeOnSuspendInput(nativeHandle);
         } else if (surfaceReady) {
+            attachMisses = 0;
+            attachSurface(getHolder().getSurface());
             requestFrameOnMainThread();
         }
     }
@@ -423,7 +470,10 @@ public class RuneSurfaceView extends SurfaceView
         activityLifecycleCallbacks = new Application.ActivityLifecycleCallbacks() {
             @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) {}
             @Override public void onActivityStarted(Activity activity) {}
-            @Override public void onActivityResumed(Activity activity) {}
+            @Override public void onActivityResumed(Activity activity) {
+                if (activity == activityRef.get() && attached && !disposed)
+                    RuneSpellChecker.resume(RuneSurfaceView.this);
+            }
             @Override public void onActivityPaused(Activity activity) {}
             @Override public void onActivityStopped(Activity activity) {}
             @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
@@ -451,6 +501,8 @@ public class RuneSurfaceView extends SurfaceView
         super.onAttachedToWindow();
         if (isInEditMode() || disposed) return;
         attached = true;
+        syncImeAnimation();
+        RuneSpellChecker.resume(this);
         windowVisible = getWindowVisibility() == VISIBLE;
         registerActivityCleanup();
         if (accessibilityManager != null && !accessibilityRegistered) {
@@ -461,6 +513,9 @@ public class RuneSurfaceView extends SurfaceView
         if (nativeHandle != 0) {
             nativeOnConfigurationChanged(nativeHandle, currentDensityDpi(), currentDensity(), isNightMode());
         }
+        settings.start();
+        syncMemoryRegistration();
+        syncHostOptions();
         if (forwardWindowInsets) {
             requestApplyInsets();
         }
@@ -479,13 +534,69 @@ public class RuneSurfaceView extends SurfaceView
         }
     }
 
+    private boolean autoRegisterMemoryCallbacks = true;
+    private android.content.Context memoryContext;
+    private final android.content.ComponentCallbacks2 memoryCallbacks = new android.content.ComponentCallbacks2() {
+        @Override public void onConfigurationChanged(android.content.res.Configuration config) {}
+        @Override public void onTrimMemory(int level) { RuneSurfaceView.this.onTrimMemory(level); }
+        @Override public void onLowMemory() { RuneSurfaceView.this.onLowMemory(); }
+    };
+
+    /** Disable when the embedding Activity forwards memory pressure explicitly. */
+    public final void setAutoRegisterMemoryCallbacks(boolean enabled) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> setAutoRegisterMemoryCallbacks(enabled));
+            return;
+        }
+        autoRegisterMemoryCallbacks = enabled;
+        syncMemoryRegistration();
+    }
+
+    public final boolean getAutoRegisterMemoryCallbacks() { return autoRegisterMemoryCallbacks; }
+
+    private void syncMemoryRegistration() {
+        if (autoRegisterMemoryCallbacks && attached && !disposed) {
+            if (memoryContext == null) {
+                android.content.Context context = getContext().getApplicationContext();
+                if (context == null) context = getContext();
+                context.registerComponentCallbacks(memoryCallbacks);
+                memoryContext = context;
+            }
+        } else if (memoryContext != null) {
+            memoryContext.unregisterComponentCallbacks(memoryCallbacks);
+            memoryContext = null;
+        }
+    }
+
+    /** Handles ComponentCallbacks2 levels, including while stopped. */
+    public final void onTrimMemory(int level) {
+        if (!attached || disposed) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            final long peer = semanticPeer;
+            mainHandler.post(() -> {
+                if (attached && !disposed && peer == semanticPeer) runeAction("trimMemory", level, null);
+            });
+        } else {
+            runeAction("trimMemory", level, null);
+        }
+    }
+
+    public final void onLowMemory() { onTrimMemory(80); }
+
     @Override protected void onDetachedFromWindow() {
+        RuneSpellChecker.detach(this);
+        settings.stop();
+        network.stop();
         attached = false;
+        syncImeAnimation();
+        secureWindow.release();
+        syncMemoryRegistration();
         cancelFrameCallbacks();
         if (accessibilityManager != null && accessibilityRegistered) {
             accessibilityManager.removeAccessibilityStateChangeListener(observingAccessibility);
             accessibilityRegistered = false;
         }
+        if (selectionUI != null) selectionUI.dismiss();
         if (field != null) {
             field.deactivate();
         }
@@ -528,6 +639,7 @@ public class RuneSurfaceView extends SurfaceView
     @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
         windowFocused = hasWindowFocus;
+        if (hasWindowFocus && attached && !disposed) settings.refresh(null);
         if (isInEditMode() || disposed || nativeHandle == 0) return;
         nativeOnFocusChanged(nativeHandle, hasWindowFocus);
         if (!hasWindowFocus) {
@@ -549,6 +661,7 @@ public class RuneSurfaceView extends SurfaceView
 
     @Override protected void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (attached && !disposed) RuneSpellChecker.resume(this);
         if (isInEditMode() || disposed || nativeHandle == 0) return;
         int dpi = (newConfig != null && newConfig.densityDpi != Configuration.DENSITY_DPI_UNDEFINED && newConfig.densityDpi > 0)
                 ? newConfig.densityDpi
@@ -558,12 +671,13 @@ public class RuneSurfaceView extends SurfaceView
                 ? (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
                 : isNightMode();
         nativeOnConfigurationChanged(nativeHandle, dpi, density, dark);
+        settings.refresh(newConfig);
         requestFrameOnMainThread();
     }
 
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         if (forwardWindowInsets && insets != null && !isInEditMode() && !disposed) {
-            int[] px = new int[4];
+            int[] px = new int[5];
             if (Build.VERSION.SDK_INT >= 30) {
                 InsetsApi30.read(insets, px);
             } else {
@@ -571,6 +685,15 @@ public class RuneSurfaceView extends SurfaceView
             }
             float scale = Math.max(0.5f, currentDensity());
             setSafeAreaInsets(px[0] / scale, px[1] / scale, px[2] / scale, px[3] / scale);
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    org.json.JSONArray safe = new org.json.JSONArray().put(px[0]).put(px[1]).put(px[2]).put(px[3]);
+                    runeAction("windowInsets", -1, new JSONObject().put("safe", safe)
+                        .put("ime", px[4]).put("density", scale));
+                } catch (org.json.JSONException error) {
+                    Log.e("SwiftRune", "Unable to publish embedded keyboard inset", error);
+                }
+            }
         }
         return super.onApplyWindowInsets(insets);
     }
@@ -593,6 +716,7 @@ public class RuneSurfaceView extends SurfaceView
             out[1] = bars.right;
             out[2] = bars.bottom;
             out[3] = bars.left;
+            out[4] = insets.getInsets(WindowInsets.Type.ime()).bottom;
         }
     }
 
@@ -608,8 +732,19 @@ public class RuneSurfaceView extends SurfaceView
         }
         if (disposed) return;
         disposed = true;
+        savedState.clear();
+        RuneSpellChecker.detach(this);
+        settings.stop();
+        network.stop();
+        documents.clear();
+        documentLauncher = null;
         attached = false;
+        syncImeAnimation();
+        secureWindow.release();
+        syncMemoryRegistration();
         surfaceReady = false;
+        surfaceAttached = false;
+        attachMisses = 0;
         effectiveVisible = false;
         windowFocused = false;
         cancelFrameCallbacks();
@@ -619,6 +754,7 @@ public class RuneSurfaceView extends SurfaceView
             accessibilityRegistered = false;
         }
         unregisterActivityCleanup();
+        if (selectionUI != null) selectionUI.dismiss();
         if (field != null) {
             field.deactivate();
         }
@@ -634,11 +770,11 @@ public class RuneSurfaceView extends SurfaceView
 
     @Override public void surfaceCreated(SurfaceHolder holder) {
         if (isInEditMode() || disposed) return;
-        ensureNativeHost();
         surfaceReady = true;
-        Surface surface = holder.getSurface();
-        if (nativeHandle != 0 && surface != null) {
-            nativeOnSurfaceCreated(nativeHandle, surface);
+        surfaceAttached = false;
+        attachMisses = 0;
+        ensureNativeHost();
+        if (attachSurface(holder.getSurface())) {
             nativeOnConfigurationChanged(nativeHandle, currentDensityDpi(), currentDensity(), isNightMode());
         }
         syncVisibility();
@@ -650,17 +786,29 @@ public class RuneSurfaceView extends SurfaceView
         surfaceWidth = width;
         surfaceHeight = height;
         surfaceReady = true;
+        attachMisses = 0;
         ensureNativeHost();
         Surface surface = holder.getSurface();
-        if (nativeHandle != 0 && surface != null) {
+        if (attachSurface(surface)) {
             nativeOnSurfaceChanged(nativeHandle, surface, width, height, currentDensity(), isNightMode());
         }
         syncVisibility();
         requestFrameOnMainThread();
     }
 
+    @Override public void surfaceRedrawNeeded(SurfaceHolder holder) {
+        if (isInEditMode() || disposed) return;
+        if (!surfaceAttached && holder.getSurface() != null && holder.getSurface().isValid()) {
+            surfaceCreated(holder);
+        } else {
+            requestFrameOnMainThread();
+        }
+    }
+
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+        surfaceAttached = false;
+        attachMisses = 0;
         cancelFrameCallbacks();
         if (nativeHandle != 0) {
             nativeOnSuspendInput(nativeHandle);
@@ -675,8 +823,18 @@ public class RuneSurfaceView extends SurfaceView
         if (disposed || !surfaceReady || !effectiveVisible || nativeHandle == 0) return;
         int w = surfaceWidth > 0 ? surfaceWidth : getWidth();
         int h = surfaceHeight > 0 ? surfaceHeight : getHeight();
-        if (w <= 0 || h <= 0) return;
-        double delay = nativeDrawFrame(nativeHandle, w, h, currentDensity(), isNightMode());
+        if (w <= 0 || h <= 0 || !attachSurface(getHolder().getSurface())) {
+            if (attachMisses < ATTACH_RETRY_MS.length) scheduleDelayedWake(ATTACH_RETRY_MS[attachMisses++]);
+            return;
+        }
+
+        double delay;
+        frameTargetNanos = frameTimeNanos;
+        try {
+            delay = nativeDrawFrame(nativeHandle, w, h, currentDensity(), isNightMode());
+        } finally {
+            frameTargetNanos = 0L;
+        }
         if (disposed || !surfaceReady || !effectiveVisible || nativeHandle == 0) return;
         if (Double.isNaN(delay) || Double.isInfinite(delay)) return;
         if (delay == 0.0) {
@@ -735,6 +893,7 @@ public class RuneSurfaceView extends SurfaceView
         }
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_SCROLL
+                || action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE
                 || action == MotionEvent.ACTION_HOVER_MOVE
                 || action == MotionEvent.ACTION_HOVER_ENTER
                 || action == MotionEvent.ACTION_HOVER_EXIT) {
@@ -760,47 +919,57 @@ public class RuneSurfaceView extends SurfaceView
         } else if (action == MotionEvent.ACTION_POINTER_UP) {
             action = MotionEvent.ACTION_UP;
         }
-        if (action > MotionEvent.ACTION_HOVER_EXIT || end > count) {
+        if (action > MotionEvent.ACTION_BUTTON_RELEASE || end > count) {
             return false;
         }
         int rawButtons = event.getButtonState();
         int meta = event.getMetaState();
-        for (int i = first; i < end; i++) {
-            boolean mouse = event.getToolType(i) == MotionEvent.TOOL_TYPE_MOUSE
-                    || (action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_CLASS_POINTER));
-            int buttons = (action == MotionEvent.ACTION_UP && mouse) ? lastMouseButtons : rawButtons;
-            nativeOnMotion(
-                    nativeHandle,
-                    action,
-                    event.getPointerId(i),
-                    mouse,
-                    buttons,
-                    meta,
-                    event.getX(i),
-                    event.getY(i),
-                    event.getAxisValue(MotionEvent.AXIS_HSCROLL, i),
-                    event.getAxisValue(MotionEvent.AXIS_VSCROLL, i)
-            );
-            if (mouse) {
-                lastMouseButtons = rawButtons;
+        int samples = action == MotionEvent.ACTION_MOVE ? event.getHistorySize() : 0;
+        for (int sample = 0; sample <= samples; sample++) {
+            boolean historical = sample < samples;
+            for (int i = first; i < end; i++) {
+                int tool = event.getToolType(i);
+                boolean mouse = tool == MotionEvent.TOOL_TYPE_MOUSE
+                        || (action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_CLASS_POINTER));
+                boolean edge = action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE;
+                if (edge && !mouse) return false;
+                int buttons = edge ? event.getActionButton() : rawButtons;
+                nativeOnMotion(
+                        nativeHandle, action, event.getPointerId(i), mouse, buttons, meta,
+                        historical ? event.getHistoricalX(i, sample) : event.getX(i),
+                        historical ? event.getHistoricalY(i, sample) : event.getY(i),
+                        event.getAxisValue(MotionEvent.AXIS_HSCROLL, i),
+                        event.getAxisValue(MotionEvent.AXIS_VSCROLL, i),
+                        event.getFlags(), tool,
+                        historical ? event.getHistoricalPressure(i, sample) : event.getPressure(i),
+                        historical ? event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i, sample)
+                                   : event.getAxisValue(MotionEvent.AXIS_TILT, i),
+                        historical ? event.getHistoricalOrientation(i, sample) : event.getOrientation(i),
+                        historical ? event.getHistoricalTouchMajor(i, sample) : event.getTouchMajor(i),
+                        historical ? event.getHistoricalTouchMinor(i, sample) : event.getTouchMinor(i),
+                        historical ? event.getHistoricalEventTime(sample) : event.getEventTime()
+                );
             }
         }
         return true;
+    }
+
+    private boolean dispatchRuneKey(int action, int code, KeyEvent event) {
+        int previous = keyWithoutModifiers;
+        keyWithoutModifiers = event.getUnicodeChar(0);
+        try {
+            int meta = event.getMetaState();
+            return nativeOnKey(nativeHandle, action, code, meta, event.getRepeatCount(), event.getUnicodeChar(meta));
+        } finally {
+            keyWithoutModifiers = previous;
+        }
     }
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (isInEditMode() || disposed || nativeHandle == 0) {
             return super.onKeyDown(keyCode, event);
         }
-        int unicode = event.getUnicodeChar(event.getMetaState());
-        boolean handled = nativeOnKey(
-                nativeHandle,
-                KeyEvent.ACTION_DOWN,
-                keyCode,
-                event.getMetaState(),
-                event.getRepeatCount(),
-                unicode
-        );
+        boolean handled = dispatchRuneKey(KeyEvent.ACTION_DOWN, keyCode, event);
         if (handled) {
             requestFrameOnMainThread();
             return true;
@@ -812,15 +981,7 @@ public class RuneSurfaceView extends SurfaceView
         if (isInEditMode() || disposed || nativeHandle == 0) {
             return super.onKeyUp(keyCode, event);
         }
-        int unicode = event.getUnicodeChar(event.getMetaState());
-        boolean handled = nativeOnKey(
-                nativeHandle,
-                KeyEvent.ACTION_UP,
-                keyCode,
-                event.getMetaState(),
-                event.getRepeatCount(),
-                unicode
-        );
+        boolean handled = dispatchRuneKey(KeyEvent.ACTION_UP, keyCode, event);
         if (handled) {
             requestFrameOnMainThread();
             return true;
@@ -860,6 +1021,22 @@ public class RuneSurfaceView extends SurfaceView
         return nodes;
     }
 
+    @android.annotation.TargetApi(26)
+    @Override public void onProvideAutofillVirtualStructure(android.view.ViewStructure structure, int flags) {
+        super.onProvideAutofillVirtualStructure(structure, flags);
+        if (field != null) field.provideAutofill(structure);
+    }
+
+    @android.annotation.TargetApi(26)
+    @Override public void autofill(android.util.SparseArray<android.view.autofill.AutofillValue> values) {
+        if (field != null) field.autofill(values);
+    }
+
+    @android.annotation.TargetApi(26)
+    @Override public void autofill(android.view.autofill.AutofillValue value) {
+        if (field != null) field.autofill(value);
+    }
+
     @Override public boolean onCheckIsTextEditor() {
         return field != null && field.active();
     }
@@ -876,9 +1053,36 @@ public class RuneSurfaceView extends SurfaceView
         return (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
     }
 
+    // Called synchronously over the same peer used for editor actions.
+    private final RuneSavedState savedState = new RuneSavedState();
+    final byte[] takeRuneSavedState() { return savedState.take(); }
+    final void publishRuneSavedState(byte[] bytes) { savedState.accept(bytes); }
+
+    /** Call on the main looper before saving the embedding Activity. */
+    public final byte[] saveInstanceState() {
+        if (disposed || Looper.myLooper() != Looper.getMainLooper()) return null;
+        return savedState.save(() -> runeAction("saveState", 0, null));
+    }
+
+    /** May be called before the first surface is attached or while live. */
+    public final void restoreSavedState(byte[] bytes) {
+        if (disposed || Looper.myLooper() != Looper.getMainLooper()) return;
+        if (semanticPeer == 0) {
+            savedState.stage(bytes);
+        } else if (RuneSavedState.valid(bytes) &&
+                   nativeRuneAction(semanticPeer, "restoreState", 0, bytes)) {
+            requestFrame();
+        }
+    }
+
     @Override public final boolean runeAction(String op, int id, JSONObject args) {
         if (semanticPeer == 0 || disposed) return false;
         byte[] payload = args == null ? null : args.toString().getBytes(StandardCharsets.UTF_8);
+        return runePayload(op, id, payload);
+    }
+
+    @Override public final boolean runePayload(String op, int id, byte[] payload) {
+        if (semanticPeer == 0 || disposed) return false;
         boolean handled = nativeRuneAction(semanticPeer, op, id, payload);
         if (handled) {
             requestFrame();
@@ -900,15 +1104,144 @@ public class RuneSurfaceView extends SurfaceView
         return RuneSurfaceView.class;
     }
 
+    /** The embedder owns the Activity result launcher. Deliver on the UI thread. */
+    public interface DocumentLauncher {
+        void launch(long requestID, android.content.Intent intent);
+    }
+
+    private final RuneDocumentPicker documents =
+        new RuneDocumentPicker(answer -> runeAction("filePick", -1, answer));
+    private DocumentLauncher documentLauncher;
+
+    public final void setOnDocumentPick(DocumentLauncher launcher) { documentLauncher = launcher; }
+
+    final float runeDisplayHz() {
+        android.view.Display display = getDisplay();
+        return display == null ? 0f : display.getRefreshRate();
+    }
+
+    // Use the current View and system touch-feedback preference. Do not
+    // request VIBRATE permission or override user haptic settings.
+    final void performHaptic(int constant) {
+        if (!disposed) performHapticFeedback(constant);
+    }
+
+    final void startRuneDocumentPick(long id, byte[] options) {
+        DocumentLauncher launcher = documentLauncher;
+        documents.launch(id, options, launcher == null ? null : launcher::launch);
+    }
+
+    /** Forward an Activity launch or new intent to this embedded Rune window. */
+    public final boolean handleOpenIntent(android.content.Intent intent, boolean recreated) {
+        return RuneIncomingLinks.deliver(this, intent, true, recreated);
+    }
+
+    /** Forward a Sharesheet intent when the embedded host owns its Activity. */
+    public final boolean handleShareIntent(android.content.Intent intent) {
+        return attached && !disposed && RuneIncomingShares.deliver(this, intent, false, false);
+    }
+
+    public final void onDocumentPickActivityResult(long id, int code, android.content.Intent data) {
+        documents.activityResult(id, code, data);
+    }
+
+    public final void deliverDocumentPick(long id, java.util.List<android.net.Uri> uris) {
+        documents.deliver(id, uris);
+    }
+
+    public final void deliverDocumentPickCancelled(long id) { documents.cancel(id); }
+
+    public final void deliverDocumentPickError(long id, String message) { documents.fail(id, message); }
+
+    final void setRuneHostOptions(int flags) {
+        boolean previous = isBackGestureInterceptEnabled();
+        hostOptions = flags;
+        syncHostOptions();
+        if (previous != isBackGestureInterceptEnabled() && backInterceptObserver != null)
+            postBackIntercept();
+    }
+
+    private final RuneSecureWindow secureWindow = new RuneSecureWindow();
+    private boolean secureSurface;
+    private boolean surfaceRebuildPending;
+
+    private void syncCapture() {
+        boolean enabled = semanticPeer != 0 && !disposed && (hostOptions & 4) != 0;
+        Activity activity = findHostingActivity(getContext());
+        if (activity == null && getRootView() != null)
+            activity = findHostingActivity(getRootView().getContext());
+        secureWindow.apply(activity == null ? null : activity.getWindow(), enabled && attached);
+        if (secureSurface == enabled) return;
+        setSecure(enabled);
+        secureSurface = enabled;
+        if (!attached || !surfaceReady || disposed || surfaceRebuildPending || getVisibility() != VISIBLE) return;
+        // Never reenter surfaceDestroyed/nativeDetach from the draw callback.
+        // Recreate the visible surface once on the next UI turn.
+        surfaceRebuildPending = true;
+        mainHandler.post(() -> {
+            surfaceRebuildPending = false;
+            if (!attached || disposed || !surfaceReady || getVisibility() != VISIBLE) return;
+            boolean hadFocus = hasFocus();
+            setVisibility(INVISIBLE);
+            setVisibility(VISIBLE);
+            if (hadFocus && !hasFocus()) requestFocus();
+        });
+    }
+
+    private final RunePointerIcon cursor = new RunePointerIcon();
+
+    private void syncHostOptions() {
+        cursor.sync(this, semanticPeer == 0 ? 1000 : hostOptions >>> 8);
+        syncCapture();
+        network.watch(attached && !disposed && semanticPeer != 0 && (hostOptions & 2) != 0);
+    }
+
+    /** Embedded hosts keep ownership of the Activity's back dispatcher. */
+    public interface BackInterceptObserver { void changed(boolean enabled); }
+    private BackInterceptObserver backInterceptObserver;
+
+    public final boolean isBackGestureInterceptEnabled() {
+        return !disposed && semanticPeer != 0 && (hostOptions & 1) != 0;
+    }
+    public final void setBackGestureInterceptObserver(BackInterceptObserver listener) {
+        backInterceptObserver = listener;
+        if (listener != null) listener.changed(isBackGestureInterceptEnabled());
+    }
+    private void postBackIntercept() {
+        BackInterceptObserver listener = backInterceptObserver;
+        post(() -> {
+            if (listener != null && backInterceptObserver == listener)
+                listener.changed(isBackGestureInterceptEnabled());
+        });
+    }
+    public final boolean backStarted(float touchYPx, int edge) {
+        return RunePredictiveBack.sample(this, true, edge, touchYPx, 0);
+    }
+    public final boolean backProgressed(float progress, float touchYPx, int edge) {
+        return RunePredictiveBack.sample(this, false, edge, touchYPx, progress);
+    }
+    public final boolean backCancelled() { return runeAction("backCancelled", -1, null); }
+    public final boolean handleBack() { return runeAction("back", -1, null); }
+
     final void setRunePeer(long peer) {
+        if (semanticPeer == peer) return;
+        documents.clear();
+        settings.stop();
+        network.stop();
         semanticPeer = peer;
+        if (peer == 0) { hostOptions = 0; syncCapture(); }
+        if (peer != 0) post(() -> {
+            if (!disposed && attached && semanticPeer == peer) settings.start();
+        });
     }
 
     final void updateRuneSnapshot(boolean tree, byte[] bytes) {
         if (disposed || nodes == null || field == null) return;
         try {
             JSONObject data = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-            if (tree) nodes.update(data); else field.update(data);
+            if (tree) nodes.update(data);
+            else if (data.has("selection")) selectionUI.update(data.getJSONObject("selection"));
+            else field.update(data);
         } catch (JSONException failure) {
             Log.e(TAG, "Invalid semantic snapshot", failure);
         }
@@ -956,7 +1289,9 @@ public class RuneSurfaceView extends SurfaceView
     private native double nativeDrawFrame(long handle, int width, int height, float density, boolean dark);
     private native void nativeOnMotion(
             long handle, int action, int pointerId, boolean isMouse,
-            int buttons, int meta, float x, float y, float hScroll, float vScroll
+            int buttons, int meta, float x, float y, float hScroll, float vScroll,
+            int flags, int toolType, float pressure, float tilt, float orientation,
+            float touchMajor, float touchMinor, long timeMs
     );
     private native boolean nativeOnKey(
             long handle, int action, int keyCode, int meta, int repeatCount, int unicodeChar

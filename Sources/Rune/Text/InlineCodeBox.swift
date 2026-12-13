@@ -17,6 +17,16 @@ import simd
 /// background: ascent over the baseline and descent under it, each rounded to device px. Other
 /// spans balance on the cap height. Whole device pixels.
 public enum InlineCodeBox {
+    /// The two narrow spaces around a code fragment can share their span
+    /// with bidi isolates or an invisible wrap opportunity. None of these
+    /// reservation characters should make the surrounding line taller.
+    static func isPadding(_ span: TextSpan, in style: TextStyle) -> Bool {
+        guard !span.monospace, let size = span.size, size < style.size, !span.text.isEmpty else { return false }
+        return span.text.unicodeScalars.allSatisfy {
+            $0.properties.isWhitespace || RunTypography.isFormatControl($0)
+        }
+    }
+
     /// A span background's `(top, bottom)` in device px around a baseline at `baselinePx`
     /// (`decorations.rs`): a monospace (inline code) span's content area,
     /// `base.round() - ascent.round()` … `base.round() + descent.round()`; any other span's box
@@ -144,5 +154,33 @@ public enum InlineCodeBox {
         }
         last = out.count
         out.append(run)
+    }
+}
+
+extension InlineCodeBox {
+    /// Keep the unpadded edge separately, since the next run may have a
+    /// different font, padding, or baseline on the same visual row.
+    struct BackgroundLine {
+        private(set) var boxes = [RunBackground]()
+        private var end: Float?
+        private var baseline: Float = 0
+
+        mutating func append(_ run: RunBackground, start: Float, end: Float, baseline: Float) {
+            defer { self.end = end; self.baseline = baseline }
+            let rect = run.rect
+            if let previous = self.end, abs(previous - start) < 1.5,
+               abs(self.baseline - baseline) < 0.5,
+               var last = boxes.last, last.color == run.color,
+               last.rect.y < rect.y + rect.w, last.rect.y + last.rect.w > rect.y {
+                if rect.z > last.rect.z {
+                    last.rect.y = rect.y
+                    last.rect.w = rect.w
+                }
+                last.rect.z = rect.x + rect.z - last.rect.x
+                boxes[boxes.count - 1] = last
+            } else {
+                boxes.append(run)
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 import Foundation
 import OpenCodeTheme
 import Rune
+import RuneDemoRendering
 import RuneFX
 import RuneKit
 import RuneLight
@@ -34,12 +35,12 @@ enum CursedPage: Int, CaseIterable, CustomStringConvertible {
 
     var icon: SVGIcon {
         switch self {
-        case .general: return CursedIcons.settingsGear
+        case .general: return OpenCodeIcons.settingsGear
         case .appearance: return CursedIcons.sun
-        case .network: return CursedIcons.globe
+        case .network: return OpenCodeIcons.globe
         case .security: return CursedIcons.shield
         case .accessibility: return CursedIcons.personCircle
-        case .developer: return CursedIcons.console
+        case .developer: return OpenCodeIcons.console
         }
     }
 }
@@ -102,6 +103,8 @@ struct CursedState {
     var flushT0: Double? = nil
     var toastUntil: Double? = nil
     var now: Double = 0.0
+    var showCursor = Rune.extraArgs().contains("--cursor")
+    var cursor: Vec2?
     var langOpen: Bool = false
     var lang: String = "English"
     var textSizeOpen: Bool = false
@@ -109,6 +112,33 @@ struct CursedState {
     var codeFontOpen: Bool = false
     var codeFont: String = "IBM Plex Mono"
     var brightnessBeforeDrag: Float = 1.0
+
+    /// The view needs another commit only when the visible state changes.
+    mutating func advance(to clock: Double) -> Bool {
+        now = clock
+        var changed = false
+        if let until = toastUntil, clock >= until {
+            toastUntil = nil
+            changed = true
+        }
+        if flushRequested {
+            flushRequested = false
+            flushT0 = clock
+            changed = true
+        }
+        if let t0 = flushT0 {
+            let elapsed = Float(clock - t0)
+            if elapsed >= flushSeconds, !p.flushed {
+                p.flushed = true
+                changed = true
+            }
+            if elapsed > flushSeconds + 0.4 {
+                flushT0 = nil
+                changed = true
+            }
+        }
+        return changed
+    }
 
     mutating func restore() {
         p = Prefs()
@@ -123,39 +153,55 @@ private let sidebarW: Float = 232.0
 private let navPitch: Float = 30.0
 private let navH: Float = 28.0
 
-private func isDarkTheme(_ s: CursedState, systemDark: Bool) -> Bool {
+func isDarkTheme(_ s: CursedState, systemDark: Bool) -> Bool {
     switch s.p.appearance {
     case .light: return false
-    case .dark: return true
-    case .auto: return systemDark
+    case .dark, .auto: return systemDark
+    }
+}
+
+enum CursedMaterial: UInt32 { case flat, card, control, selection }
+
+/// A nonzero high bit distinguishes explicit flat paint from inherited marks.
+enum CursedNode: UInt32 {
+    case none, nav, search
+    case allowed = 10, ip
+    case perimeter = 20
+    case reload = 30, cache
+    case toast = 0xFFFE, cursor
+
+    func mark(_ material: CursedMaterial = .flat) -> UInt32 {
+        0x8000_0000 | (material.rawValue << 16) | rawValue
     }
 }
 
 private func sectionCard(
     _ kit: Kit,
     key: String,
+    nativeKey: String? = nil,
     title: String,
     trailing: El<CursedState>? = nil,
-    contrast: Bool = false,
+    hair: Float,
+    node: CursedNode = .none,
     rows: [El<CursedState>]
 ) -> El<CursedState> {
-    var inner: El<CursedState> = col().key("\(key)-rows").wFull()
+    var inner: El<CursedState> = col().key("rows").wFull().mark(node.mark())
     for (i, r) in rows.enumerated() {
         inner = inner.child(r)
         if i + 1 < rows.count {
-            inner = inner.child(kit.divider())
+            inner = inner.child(el().key("sep\(i)").h(hair).wFull().bg(kit.c.borderBase))
         }
     }
 
     var head: El<CursedState> = row()
-        .key("\(key)-head")
+        .key("head")
         .wFull()
         .h(24)
         .itemsCenter()
         .justifyBetween()
         .child(
-            text(title)
-                .font(TextStyle(size: 13, weight: 500))
+            text(title).key("title")
+                .font(TextStyle(size: 13, weight: 530).lh(16))
                 .color(kit.c.textBase)
         )
     if let trailing {
@@ -163,18 +209,19 @@ private func sectionCard(
     }
 
     return col()
-        .key(key)
+        .key(nativeKey ?? key).traceKey(key)
         .wFull()
         .gap(10)
         .child(head)
         .child(
             col()
-                .key("\(key)-card")
+                .key("\(nativeKey ?? key)-card").traceKey("\(key)-card")
                 .wFull()
                 .rounded(8)
                 .bg(kit.c.layer01)
-                .border(contrast ? 1.5 : 0.5, contrast ? kit.c.textBase.alpha(0.45) : kit.c.borderMuted)
+                .border(0.5, kit.c.borderMuted)
                 .px(16)
+                .mark(node.mark(.card))
                 .child(inner)
         )
 }
@@ -194,10 +241,12 @@ private func settingRow(
         .itemsCenter()
         .child(
             col()
+                .key("copy")
                 .grow(1)
-                .gap(2)
-                .child(text(title).font(kit.ty.uiMedium).color(kit.c.textBase))
-                .child(text(desc).font(kit.ty.ui).color(kit.c.textMuted))
+                .shrink()
+                .gap(1)
+                .child(text(title).key("title").font(kit.ty.uiMedium).color(kit.c.textBase))
+                .child(text(desc).key("desc").font(kit.ty.ui).color(kit.c.textMuted))
         )
         .child(control)
 }
@@ -205,6 +254,7 @@ private func settingRow(
 private func toggleRow(
     _ kit: Kit,
     key: String,
+    nativeKey: String? = nil,
     title: String,
     desc: String,
     on: Bool,
@@ -212,14 +262,19 @@ private func toggleRow(
 ) -> El<CursedState> {
     settingRow(
         kit,
-        key: key,
+        key: nativeKey ?? key,
         title: title,
         desc: desc,
-        control: kit.switchControl(key: "\(key)-switch", isOn: on, label: title) { state, _ in
-            flip(&state)
-            state.taps += 1
-        }
-    )
+        control: Switch<CursedState>(checked: on)
+            .label(title)
+            .hideLabel()
+            .onToggle { state in
+                flip(&state)
+                state.taps += 1
+            }
+            .build(kit, key: "\(nativeKey ?? key)-switch").traceKey("\(key)-switch")
+            .mark(CursedNode.none.mark(.control))
+    ).traceKey(key)
 }
 
 private func itemRow(
@@ -236,7 +291,7 @@ private func itemRow(
         .gap(10)
         .itemsCenter()
         .child(lead)
-        .child(text(name).font(kit.ty.uiMedium).color(kit.c.textBase).grow(1))
+        .child(text(name).key("name").font(kit.ty.uiMedium).color(kit.c.textBase).grow(1))
         .child(trailing)
 }
 
@@ -248,8 +303,8 @@ private func appTile(key: String, letter: String, color: Color) -> El<CursedStat
         .bg(color)
         .center()
         .child(
-            text(letter)
-                .font(TextStyle(size: 11, weight: 600))
+            text(letter).key("letter")
+                .font(TextStyle(size: 11, weight: 640))
                 .color(.white)
         )
 }
@@ -258,8 +313,8 @@ private func pageHeader(_ kit: Kit, title: String, desc: String) -> El<CursedSta
     col()
         .key("header")
         .gap(2)
-        .child(text(title).font(TextStyle(size: 15, weight: 600)).color(kit.c.textBase))
-        .child(text(desc).font(kit.ty.ui).color(kit.c.textMuted))
+        .child(text(title).key("title").font(TextStyle(size: 15, weight: 640).lh(22)).color(kit.c.textBase))
+        .child(text(desc).key("desc").font(kit.ty.ui).color(kit.c.textMuted))
 }
 
 private func brightnessSlider(_ kit: Kit, _ v: Float) -> El<CursedState> {
@@ -274,13 +329,14 @@ private func brightnessSlider(_ kit: Kit, _ v: Float) -> El<CursedState> {
         .key("brightness-control")
         .gap(10)
         .itemsCenter()
-        .child(icon(CursedIcons.sun, size: 14).color(kit.c.iconFaint))
+        .child(icon(CursedIcons.sun, size: 14).traceKey("dim").color(kit.c.iconFaint))
         .child(
             el()
                 .key("brightness-slider")
                 .role(.slider)
                 .label("Brightness")
                 .size(w, h)
+                .animate(Tok.Motion.SNAPPY)
                 .onPointerDown { state, press, _ in
                     state.brightnessBeforeDrag = state.p.brightness
                     let knobX = kd / 2.0 + state.p.brightness * travel
@@ -294,7 +350,7 @@ private func brightnessSlider(_ kit: Kit, _ v: Float) -> El<CursedState> {
                         ? (drag.startLocal.x - knobX)
                         : 0.0
                     state.p.brightness = toValue(drag.local.x - grab)
-                    tx.settle()
+                    tx.instant()
                 }
                 .onDragEnd { state, cancelled, _ in
                     if cancelled { state.p.brightness = state.brightnessBeforeDrag }
@@ -320,17 +376,19 @@ private func brightnessSlider(_ kit: Kit, _ v: Float) -> El<CursedState> {
                         .key("knob")
                         .square(kd)
                         .absolute(x: v * travel, y: (h - kd) / 2.0)
-                        .pill()
+                        .rounded(kd / 2)
                         .bg(kit.c.knobOn)
                         .border(0.5, kit.c.borderStrong)
-                        .shadow(Shadow(y: 1, blur: 3, color: Color.black.alpha(0.18)))
+                        .shadow(Shadow(y: 1, blur: 3, color: kit.darkA(0.18)))
+                        .mark(CursedNode.none.mark(.control))
                 )
         )
-        .child(icon(CursedIcons.sun, size: 18).color(kit.c.iconMuted))
+        .child(icon(CursedIcons.sun, size: 18).traceKey("bright").color(kit.c.iconMuted))
         .child(
             text("\(Int((v * 100.0).rounded()))%")
+                .key("value")
                 .w(36)
-                .font(kit.ty.ui)
+                .font(kit.ty.ui.aligned(.trailing))
                 .color(kit.c.textMuted)
         )
 }
@@ -343,6 +401,7 @@ private func sidebarView(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
         .key("nav")
         .w(w)
         .h(Float(CursedPage.allCases.count) * navPitch)
+        .mark(CursedNode.nav.mark())
         .child(
             el()
                 .key("nav-sel")
@@ -350,7 +409,8 @@ private func sidebarView(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
                 .size(w, navH)
                 .rounded(6)
                 .bg(kit.c.layer03)
-                .animateLayout(Tok.Motion.SNAPPY)
+                .animateLayout(.lead(lead: MotionTokens.LEAD, trail: Tok.Motion.DEFAULT))
+                .mark(CursedNode.nav.mark(.selection))
         )
 
     for (i, p) in CursedPage.allCases.enumerated() {
@@ -371,8 +431,8 @@ private func sidebarView(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
                 state.page = p
                 state.taps += 1
             }
-            .child(icon(p.icon, size: 16).color(selected ? kit.c.iconBase : kit.c.iconMuted))
-            .child(text(p.title).font(kit.ty.ui).color(selected ? kit.c.textBase : kit.c.textMuted))
+            .child(icon(p.icon, size: 16).key("icon").color(selected ? kit.c.iconBase : kit.c.iconMuted))
+            .child(text(p.title).key("label").font(kit.ty.ui).color(selected ? kit.c.textBase : kit.c.textMuted))
         nav = nav.child(navRow)
     }
 
@@ -380,14 +440,18 @@ private func sidebarView(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
         .key("sidebar")
         .w(sidebarW)
         .hFull()
-        .bg(kit.c.bgDeep)
+        .bg(kit.c.page)
         .px(12)
         .pt(20)
         .pb(16)
         .gap(16)
         .child(
-            kit.textInputField(key: "search", \CursedState.search, placeholder: "Search")
-                .w(w)
+            TextInput<CursedState>(key: "search", \CursedState.search)
+                .placeholder("Search")
+                .leadingIcon(OpenCodeIcons.magnifyingGlass)
+                .width(w)
+                .build(kit)
+                .mark(CursedNode.search.mark(.control))
         )
         .child(nav)
         .child(spacer())
@@ -395,16 +459,15 @@ private func sidebarView(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
             kit.button(key: "restore", "Restore Defaults", variant: .neutral) { state, _ in
                 state.restore()
             }
+            .mark(CursedNode.none.mark(.control))
         )
 }
 
-private func generalPage(_ s: CursedState, _ kit: Kit, layer: inout [El<CursedState>]) -> El<CursedState> {
+private func generalPage(_ s: CursedState, _ kit: Kit, hair: Float, layer: inout [El<CursedState>]) -> El<CursedState> {
     let p = s.p
     return col()
-        .wFull()
-        .gap(24)
         .child(pageHeader(kit, title: "General", desc: "Startup, search and updates."))
-        .child(sectionCard(kit, key: "startup", title: "Startup", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "startup", title: "Startup", hair: hair, rows: [
             toggleRow(kit, key: "login", title: "Launch at login", desc: "Open OpenCode when you log in.", on: p.launchAtLogin) {
                 $0.p.launchAtLogin.toggle()
             },
@@ -412,7 +475,7 @@ private func generalPage(_ s: CursedState, _ kit: Kit, layer: inout [El<CursedSt
                 $0.p.fastStartup.toggle()
             },
         ]))
-        .child(sectionCard(kit, key: "search-sec", title: "Search", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "search", nativeKey: "search-sec", title: "Search", hair: hair, rows: [
             toggleRow(kit, key: "spotlight", title: "Show in Spotlight", desc: "Let Spotlight find your sessions and settings.", on: p.spotlight) {
                 $0.p.spotlight.toggle()
             },
@@ -435,38 +498,38 @@ private func generalPage(_ s: CursedState, _ kit: Kit, layer: inout [El<CursedSt
                     .build(kit: kit, layer: &layer)
             ),
         ]))
-        .child(sectionCard(kit, key: "updates", title: "Updates", contrast: p.contrast, rows: [
-            toggleRow(kit, key: "updates-row", title: "Automatic updates", desc: "Download and install updates in the background.", on: p.autoUpdate) {
+        .child(sectionCard(kit, key: "updates", title: "Updates", hair: hair, rows: [
+            toggleRow(kit, key: "updates", nativeKey: "updates-row", title: "Automatic updates", desc: "Download and install updates in the background.", on: p.autoUpdate) {
                 $0.p.autoUpdate.toggle()
             },
         ]))
 }
 
-private func appearancePage(_ s: CursedState, _ kit: Kit, layer: inout [El<CursedState>]) -> El<CursedState> {
+private func appearancePage(_ s: CursedState, _ kit: Kit, hair: Float, layer: inout [El<CursedState>]) -> El<CursedState> {
     let p = s.p
     return col()
-        .wFull()
-        .gap(24)
         .child(pageHeader(kit, title: "Appearance", desc: "How OpenCode looks."))
-        .child(sectionCard(kit, key: "theme", title: "Theme", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "theme", title: "Theme", hair: hair, rows: [
             settingRow(
                 kit,
                 key: "mode",
                 title: "Appearance",
                 desc: "Match the system, or pick one.",
-                control: kit.segmentedControl(
-                    key: "mode-control",
-                    options: [(.light, "Light"), (.dark, "Dark"), (.auto, "Auto")],
-                    selected: p.appearance
-                ) { state, picked in
-                    state.p.appearance = picked
+                control: SegmentedControl<CursedState>(
+                    labels: AppearancePick.allCases.map(\.description), selected: p.appearance.rawValue
+                )
+                .width(204)
+                .onPick { state, index, _ in
+                    guard let value = AppearancePick(rawValue: index) else { return }
+                    state.p.appearance = value
                     state.taps += 1
                 }
-                .w(204)
+                .build(kit, key: "mode-control")
+                .mark(CursedNode.none.mark(.control))
             ),
             settingRow(kit, key: "brightness", title: "Brightness", desc: "How bright the window is.", control: brightnessSlider(kit, p.brightness)),
         ]))
-        .child(sectionCard(kit, key: "text", title: "Text", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "text", title: "Text", hair: hair, rows: [
             settingRow(
                 kit,
                 key: "size",
@@ -483,7 +546,7 @@ private func appearancePage(_ s: CursedState, _ kit: Kit, layer: inout [El<Curse
                         st.textSize = v
                         st.textSizeOpen = false
                     }
-                    .build(kit: kit, layer: &layer)
+                    .build(kit: kit, layer: &layer).traceKey("size-trigger")
             ),
             settingRow(
                 kit,
@@ -501,53 +564,38 @@ private func appearancePage(_ s: CursedState, _ kit: Kit, layer: inout [El<Curse
                         st.codeFont = v
                         st.codeFontOpen = false
                     }
-                    .build(kit: kit, layer: &layer)
+                    .build(kit: kit, layer: &layer).traceKey("font-trigger")
             ),
         ]))
 }
 
-private func networkPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
+private func networkPage(_ s: CursedState, _ kit: Kit, hair: Float) -> El<CursedState> {
     let p = s.p
     func allow(_ key: String, _ letter: String, _ hex: String, _ name: String) -> El<CursedState> {
         itemRow(
             kit,
             key: key,
-            lead: appTile(key: "\(key)-tile", letter: letter, color: Color.hex(hex)!),
+            lead: appTile(key: "\(key)-tile", letter: letter, color: Color.hex(hex)!).traceKey("tile"),
             name: name,
-            trailing: text("Allow incoming connections").font(kit.ty.ui).color(kit.c.textMuted)
+            trailing: text("Allow incoming connections").traceKey("state").font(kit.ty.ui).color(kit.c.textMuted)
         )
     }
 
-    var allowedSection = sectionCard(kit, key: "allowed", title: "Allowed apps", contrast: p.contrast, rows: [
+    let allowedSection = sectionCard(kit, key: "allowed", title: "Allowed apps", hair: hair, node: .allowed, rows: [
         allow("opencode", "O", "#1d1d1f", "OpenCode"),
         allow("rune", "R", "#6d4aff", "Rune"),
         allow("display", "S", "#2f80ed", "Studio Display Updater"),
     ])
 
-    if p.firewall {
-        let fireAtlas = CursedGfx.firewallOverlay(width: 648, height: 185, time: Float(s.now), reducedMotion: p.reduceMotion)
-        allowedSection = el()
-            .wFull()
-            .child(allowedSection)
-            .child(
-                image(fireAtlas)
-                    .key("firewall-flames")
-                    .sizeFull()
-                    .absolute(x: 0, y: 0)
-            )
-    }
-
     return col()
-        .wFull()
-        .gap(24)
         .child(pageHeader(kit, title: "Network", desc: "Firewall and addresses."))
-        .child(sectionCard(kit, key: "firewall", title: "Firewall", contrast: p.contrast, rows: [
-            toggleRow(kit, key: "firewall-row", title: "Firewall", desc: "Block incoming connections from unknown apps.", on: p.firewall) {
+        .child(sectionCard(kit, key: "firewall", title: "Firewall", hair: hair, rows: [
+            toggleRow(kit, key: "firewall", title: "Firewall", desc: "Block incoming connections from unknown apps.", on: p.firewall) {
                 $0.p.firewall.toggle()
             },
         ]))
         .child(allowedSection)
-        .child(sectionCard(kit, key: "address", title: "Address", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "address", title: "Address", hair: hair, rows: [
             toggleRow(kit, key: "static", title: "Static IP", desc: "Use a fixed address instead of DHCP.", on: p.staticIP) {
                 $0.p.staticIP.toggle()
             },
@@ -562,47 +610,33 @@ private func networkPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
                     .width(168)
                     .disabled(!p.staticIP)
                     .build(kit)
+                    .mark(CursedNode.ip.mark(.control))
             ),
         ]))
 }
 
-private func securityPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
+private func securityPage(_ s: CursedState, _ kit: Kit, hair: Float) -> El<CursedState> {
     let p = s.p
     func door(_ key: String, _ name: String, _ status: String) -> El<CursedState> {
         itemRow(
             kit,
             key: key,
-            lead: el().square(8).rounded(4).bg(kit.c.success.icon).mx(7),
+            lead: el().traceKey("dot").square(8).rounded(4).bg(kit.c.success.icon).mx(7),
             name: name,
-            trailing: kit.badge(status, tone: .neutral)
+            trailing: Badge(status).variant(.subtle).build(kit)
         )
     }
 
-    var perimeterSection = sectionCard(kit, key: "perimeter", title: "Perimeter", contrast: p.contrast, rows: [
+    let perimeterSection = sectionCard(kit, key: "perimeter", title: "Perimeter", hair: hair, node: .perimeter, rows: [
         door("front", "Front door", "Locked"),
         door("back", "Back door", "Locked"),
         door("ssh", "Port 22", "Closed"),
         door("server", "Port 4096", "OpenCode only"),
     ])
 
-    if p.fence {
-        let fenceAtlas = CursedGfx.electricFenceOverlay(width: 648, height: 220, time: Float(s.now), reducedMotion: p.reduceMotion)
-        perimeterSection = el()
-            .wFull()
-            .child(perimeterSection)
-            .child(
-                image(fenceAtlas)
-                    .key("electric-fence-arcs")
-                    .sizeFull()
-                    .absolute(x: 0, y: 0)
-            )
-    }
-
     return col()
-        .wFull()
-        .gap(24)
         .child(pageHeader(kit, title: "Security", desc: "Locks, passwords and the perimeter."))
-        .child(sectionCard(kit, key: "protection", title: "Protection", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "protection", title: "Protection", hair: hair, rows: [
             toggleRow(kit, key: "fence", title: "Electric fence", desc: "Protect the perimeter of your network.", on: p.fence) {
                 $0.p.fence.toggle()
             },
@@ -613,13 +647,11 @@ private func securityPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
         .child(perimeterSection)
 }
 
-private func accessibilityPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
+private func accessibilityPage(_ s: CursedState, _ kit: Kit, hair: Float) -> El<CursedState> {
     let p = s.p
     return col()
-        .wFull()
-        .gap(24)
         .child(pageHeader(kit, title: "Accessibility", desc: "Display, motion and feedback."))
-        .child(sectionCard(kit, key: "display", title: "Display", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "display", title: "Display", hair: hair, rows: [
             toggleRow(kit, key: "contrast", title: "Increase contrast", desc: "Make edges and text stand out more.", on: p.contrast) {
                 $0.p.contrast.toggle()
             },
@@ -627,35 +659,39 @@ private func accessibilityPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> 
                 $0.p.reduceTransparency.toggle()
             },
         ]))
-        .child(sectionCard(kit, key: "motion", title: "Motion", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "motion", title: "Motion", hair: hair, rows: [
             toggleRow(kit, key: "reduce", title: "Reduce motion", desc: "Calmer, shorter animations.", on: p.reduceMotion) {
                 $0.p.reduceMotion.toggle()
             },
         ]))
-        .child(sectionCard(kit, key: "feedback", title: "Feedback", contrast: p.contrast, rows: [
+        .child(sectionCard(kit, key: "feedback", title: "Feedback", hair: hair, rows: [
             settingRow(
                 kit,
                 key: "haptics",
                 title: "Haptic feedback",
                 desc: "How strongly clicks are felt.",
-                control: kit.segmentedControl(
-                    key: "haptics-control",
-                    options: [(.off, "Off"), (.light, "Light"), (.strong, "Strong")],
-                    selected: p.haptics
-                ) { state, picked in
-                    state.p.haptics = picked
+                control: SegmentedControl<CursedState>(
+                    labels: HapticsPick.allCases.map(\.description), selected: p.haptics.rawValue
+                )
+                .width(204)
+                .onPick { state, index, _ in
+                    guard let value = HapticsPick(rawValue: index) else { return }
+                    state.p.haptics = value
                     state.taps += 1
                 }
-                .w(204)
+                .build(kit, key: "haptics-control")
+                .mark(CursedNode.none.mark(.control))
             ),
         ]))
 }
 
-private func developerPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
+private func developerPage(_ s: CursedState, _ kit: Kit, hair: Float) -> El<CursedState> {
     let p = s.p
-    var reloadBtn: El<CursedState> = kit.button(key: "reload-btn", "Reload now", variant: p.hotReload ? .danger : .neutral) { state, _ in
+    var reloadBtn: El<CursedState> = kit.button(key: "reload-btn", "Reload now") { state, _ in
         state.taps += 1
     }
+    .mark(CursedNode.reload.mark(.control))
+    .animate(Spring(duration: p.hotReload ? 1.6 : 2, bounce: 0))
     if p.hotReload {
         reloadBtn = reloadBtn.bg(Color.hex("#d8401a")!)
     }
@@ -664,48 +700,38 @@ private func developerPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
         itemRow(
             kit,
             key: key,
-            lead: icon(CursedIcons.folder, size: 16).color(kit.c.iconMuted).mx(3),
+            lead: icon(OpenCodeIcons.folder, size: 16).traceKey("icon").color(kit.c.iconMuted).mx(3),
             name: name,
-            trailing: text(v).font(kit.ty.ui).color(kit.c.textMuted)
+            trailing: text(v).traceKey("size").font(kit.ty.ui).color(kit.c.textMuted)
         )
     }
 
     let cacheRows: [El<CursedState>] = p.flushed
-        ? [row().key("empty").wFull().h(44).itemsCenter().child(text("Nothing cached.").font(kit.ty.ui).color(kit.c.textMuted))]
+        ? [row().key("empty").wFull().h(44).itemsCenter().child(text("Nothing cached.").traceKey("label").font(kit.ty.ui).color(kit.c.textMuted))]
         : [
             sizeRow("shaders", "Shader cache", "1.2 GB"),
             sizeRow("thumbs", "Thumbnails", "640 MB"),
             sizeRow("snapshots", "Session snapshots", "512 MB"),
         ]
 
-    let flushBtn: El<CursedState> = kit.button(
-        key: "flush-btn",
-        "Flush cache",
-        variant: .neutral,
-        disabled: p.flushed
-    ) { state, _ in
-        state.p.flushed = true
-        state.taps += 1
-    }
+    let flushBtn = Button<CursedState>("Flush cache")
+        .controlSize(.regular)
+        .disabled(p.flushed || s.flushT0 != nil)
+        .onPress { state in
+            state.flushRequested = true
+            state.taps += 1
+        }
+        .build(kit).key("flush-btn")
+        .mark(CursedNode.none.mark(.control))
 
-    var reloadingCard = sectionCard(kit, key: "reloading", title: "Reloading", contrast: p.contrast, rows: [
+    let reloadingCard = sectionCard(kit, key: "reloading", title: "Reloading", hair: hair, rows: [
         toggleRow(kit, key: "hot", title: "Hot reload", desc: "Reload the app when files change.", on: p.hotReload) {
             $0.p.hotReload.toggle()
         },
         settingRow(kit, key: "reload", title: "Reload renderer", desc: "Rebuild shaders and reload the window.", control: reloadBtn),
     ])
 
-    if p.hotReload {
-        let embers = CursedGfx.hotReloadOverlay(width: 648, height: 150, time: Float(s.now), reducedMotion: p.reduceMotion)
-        reloadingCard = el()
-            .wFull()
-            .child(reloadingCard)
-            .child(image(embers).key("hot-embers").sizeFull().absolute(x: 0, y: 0))
-    }
-
     return col()
-        .wFull()
-        .gap(24)
         .child(pageHeader(kit, title: "Developer", desc: "Builds, reloads and caches."))
         .child(reloadingCard)
         .child(sectionCard(
@@ -713,12 +739,14 @@ private func developerPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
             key: "cache",
             title: p.flushed ? "Cache · Zero KB" : "Cache · 2.4 GB",
             trailing: flushBtn,
-            contrast: p.contrast,
+            hair: hair,
+            node: .cache,
             rows: cacheRows
         ))
 }
 
 func cursedView(_ s: CursedState, _ cx: inout Cx<CursedState>) -> El<CursedState> {
+    let hair: Float = 1 / max(cx.pixelScale, 0.001)
     cx.reducedMotion(s.p.reduceMotion)
     let dark = isDarkTheme(s, systemDark: cx.systemDark)
     let kit = OpenCodeTheme.kit(dark: dark)
@@ -726,12 +754,12 @@ func cursedView(_ s: CursedState, _ cx: inout Cx<CursedState>) -> El<CursedState
     var layer: [El<CursedState>] = []
     let pageEl: El<CursedState>
     switch s.page {
-    case .general: pageEl = generalPage(s, kit, layer: &layer)
-    case .appearance: pageEl = appearancePage(s, kit, layer: &layer)
-    case .network: pageEl = networkPage(s, kit)
-    case .security: pageEl = securityPage(s, kit)
-    case .accessibility: pageEl = accessibilityPage(s, kit)
-    case .developer: pageEl = developerPage(s, kit)
+    case .general: pageEl = generalPage(s, kit, hair: hair, layer: &layer)
+    case .appearance: pageEl = appearancePage(s, kit, hair: hair, layer: &layer)
+    case .network: pageEl = networkPage(s, kit, hair: hair)
+    case .security: pageEl = securityPage(s, kit, hair: hair)
+    case .accessibility: pageEl = accessibilityPage(s, kit, hair: hair)
+    case .developer: pageEl = developerPage(s, kit, hair: hair)
     }
 
     let content = col()
@@ -739,87 +767,38 @@ func cursedView(_ s: CursedState, _ cx: inout Cx<CursedState>) -> El<CursedState
         .grow(1)
         .hFull()
         .bg(kit.c.bgBase)
-        .px(40)
-        .pt(32)
         .child(
             pageEl
                 .key("page-\(s.page.id)")
-                .transition(.opacity)
+                .wFull()
+                .px(40)
+                .pt(32)
+                .gap(24)
+                .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                .opacityMotion(Spring(duration: 0.18, bounce: 0))
         )
 
-    var root = el()
-        .sizeFull()
-        .child(
-            row()
-                .key("window")
-                .sizeFull()
-                .bg(kit.c.bgBase)
-                .child(sidebarView(s, kit))
-                .child(el().key("sidebar-edge").w(1).hFull().bg(kit.c.borderBase))
-                .child(content)
-        )
+    let window: El<CursedState> = row()
+        .key("window")
+        .bg(kit.c.bgBase)
+        .child(sidebarView(s, kit))
+        .child(el().key("sidebar-edge").w(hair).hFull().bg(kit.c.borderBase))
+        .child(content)
 
-    // Brightness / Dark mode gag
-    if s.p.brightness < 0.99 {
-        let dim = max(0.0, min(0.88, 1.0 - s.p.brightness))
-        root = root.child(
-            el()
-                .key("brightness-curtain")
-                .sizeFull()
-                .absolute(x: 0, y: 0)
-                .bg(Color.black.alpha(dim))
-        )
-    }
-
-    // Reduce transparency frosted gag
-    if s.p.reduceTransparency {
-        root = root.child(
-            el()
-                .key("frosted-curtain")
-                .sizeFull()
-                .absolute(x: 0, y: 0)
-                .bg(kit.c.bgDeep.alpha(0.35))
-        )
-    }
-
-    // Spotlight beam from search bar
-    if s.p.spotlight {
-        root = root.child(
-            el()
-                .key("spotlight-beam")
-                .size(460, 460)
-                .rounded(230)
-                .absolute(x: 60, y: -40)
-                .bg(Color(r: 1.0, g: 0.96, b: 0.78, a: 0.14))
-        )
-    }
-
-    // Restore-defaults toast
     if s.toastUntil != nil {
-        root = root.child(
-            row()
-                .absolute(x: 0, y: 0)
-                .sizeFull()
-                .p(20)
-                .itemsEnd()
-                .justifyEnd()
-                .child(
-                    kit.toast(
-                        key: "restored",
-                        message: "Defaults restored — The fire department has been notified.",
-                        tone: .success
-                    ) { state in
-                        state.toastUntil = nil
-                    }
-                )
-        )
+        let toast = Toast<CursedState>("restored", "Defaults restored")
+            .description("The fire department has been notified.")
+            .icon(OpenCodeIcons.circleCheck)
+            .build(kit)
+        layer.append(ToastRegion<CursedState>().toast(toast).build(kit).mark(CursedNode.toast.mark()))
     }
-
-    for overlayEl in layer {
-        root = root.child(overlayEl)
+    if s.showCursor, let p = s.cursor {
+        let arrow: [[Float]] = [[0, 0], [0, 16.5], [4.1, 12.7], [6.9, 19.2], [9.4, 18.1], [6.7, 11.8], [12.2, 11.8]]
+        let pointer = Shape().fill(arrow, color: .black).stroke(arrow + [[0, 0]], width: 1.3, color: .white)
+        layer.append(canvas(pointer).key("demo-pointer").size(14, 21)
+            .absolute(x: p.x, y: p.y).mark(CursedNode.cursor.mark()))
     }
-
-    return root
+    return RuneKit.root(window, layer)
 }
 
 @main
@@ -832,27 +811,10 @@ enum RuneCursedSettingsApp {
             state: CursedState(),
             view: cursedView
         )
+        .fonts(OpenCodeTheme.fonts)
         .families([OpenCodeTheme.families.sans, OpenCodeTheme.families.mono])
-        .poll { s, clock, _ in
-            let moved = s.now != clock
-            s.now = clock
-            var changed = false
-            if let until = s.toastUntil, s.now >= until {
-                s.toastUntil = nil
-                changed = true
-            }
-            if s.flushRequested {
-                s.flushRequested = false
-                s.flushT0 = clock
-                changed = true
-            }
-            if let t0 = s.flushT0, clock >= t0 + 1.4, !s.p.flushed {
-                s.p.flushed = true
-                changed = true
-            }
-            let activeGag = s.p.firewall || s.p.fence || s.p.hotReload || s.toastUntil != nil || s.flushT0 != nil
-            return changed || (moved && activeGag)
-        }
+        .compositor(CursedCompositor())
+        .poll { s, clock, _ in s.advance(to: clock) }
         .scene("default") { _, _ in }
         .scene("general") { s, _ in s.page = .general }
         .scene("appearance") { s, _ in s.page = .appearance }
@@ -900,6 +862,6 @@ enum RuneCursedSettingsApp {
     }
 
     static func main() throws {
-        try makeApp().run()
+        try makeApp().runDemo()
     }
 }

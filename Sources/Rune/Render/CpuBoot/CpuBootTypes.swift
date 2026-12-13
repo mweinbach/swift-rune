@@ -1,4 +1,5 @@
 import Foundation
+import RuneRef
 #if canImport(simd)
 import simd
 #endif
@@ -28,11 +29,47 @@ public enum NeedsGpu: Error, Sendable, Equatable, CustomStringConvertible {
     case effect
     case rotatedLayer
     case filteredLayer
+    case elementShader
+    case layerMask
+    case layerMotionBlur
+    case scrollFadeBlur
+    case layerDropShadow
     case layerBlurUnsupported
     case backdropInLayer
     case outlineGlyph
     case unbalancedLayer
     case unknownKind(UInt32)
+
+    public var isCosmeticModifier: Bool {
+        switch self {
+        case .filteredLayer, .layerBlurUnsupported, .layerMotionBlur, .scrollFadeBlur, .layerDropShadow,
+             .rotatedLayer, .backdropInLayer: return true
+        default: return false
+        }
+    }
+
+    public var name: String {
+        switch self {
+        case .target: return "Target"
+        case .linearBlend: return "LinearBlend"
+        case .nativeSurfaces: return "NativeSurface"
+        case .slugText: return "SlugText"
+        case .compositor: return "Compositor"
+        case .atlasResets: return "AtlasResets"
+        case .effect: return "Effect"
+        case .elementShader: return "ElementShader"
+        case .layerMask: return "LayerMask"
+        case .layerMotionBlur: return "LayerMotionBlur"
+        case .scrollFadeBlur: return "ScrollFadeBlur"
+        case .layerDropShadow: return "LayerDropShadow"
+        case .rotatedLayer: return "TurnedLayer"
+        case .filteredLayer, .layerBlurUnsupported: return "LayerBlur"
+        case .backdropInLayer: return "BackdropBlur"
+        case .outlineGlyph: return "OutlineGlyph"
+        case .unbalancedLayer: return "UnbalancedLayer"
+        case .unknownKind: return "UnknownKind"
+        }
+    }
 
     public var description: String {
         switch self {
@@ -43,6 +80,11 @@ public enum NeedsGpu: Error, Sendable, Equatable, CustomStringConvertible {
         case .compositor: return "Scene requires compositor-backed surfaces"
         case .atlasResets: return "Scene experienced glyph atlas resets"
         case .effect: return "Scene contains GPU-only KIND_EFFECT primitives"
+        case .elementShader: return "Scene requires an element shader"
+        case .layerMask: return "Scene contains a gradient alpha mask"
+        case .layerMotionBlur: return "Scene contains a motion-blurred layer"
+        case .scrollFadeBlur: return "Scene contains a progressive scroll blur"
+        case .layerDropShadow: return "Scene contains a layer with alpha-cast shadows"
         case .rotatedLayer: return "Scene contains rotated layer scope"
         case .filteredLayer: return "Scene contains layer Gaussian blur scope"
         case .layerBlurUnsupported: return "Layer blur is unsupported on CPU boot"
@@ -66,8 +108,7 @@ public struct CpuBootImage: Sendable {
         if let height {
             self.height = max(0, height)
         } else {
-            let rowBytes = max(width * 4, 1)
-            self.height = data.count / rowBytes
+            self.height = width > 0 && width <= Int.max / 4 ? data.count / (width * 4) : 0
         }
         self.data = data
         self.dirty = dirty
@@ -79,7 +120,23 @@ public struct CpuBootTarget: Sendable {
     public let width: Int
     public let height: Int
     public let stride: Int
-    public var pixels: [UInt8]
+    public var pixels: [UInt8] {
+        didSet {
+            // Replacing or mutating the retained backing invalidates the
+            // incremental painter's tile hashes, even at the same size.
+            paintVersion = 0
+        }
+    }
+
+    // Zero denotes a fresh backing. A caller-supplied buffer may retain
+    // the previous paint across a resize over the same padded allocation.
+    private var paintVersion: UInt64
+
+    func retains(_ lastVersion: UInt64) -> Bool {
+        paintVersion == .max || (paintVersion != 0 && paintVersion == lastVersion)
+    }
+
+    mutating func markPainted(_ version: UInt64) { paintVersion = version }
 
     public init(width: Int, height: Int, stride: Int? = nil, pixels: [UInt8]? = nil) {
         let w = max(0, width)
@@ -89,6 +146,7 @@ public struct CpuBootTarget: Sendable {
         self.height = h
         self.stride = s
         self.pixels = pixels ?? Array(repeating: 0, count: h * s)
+        self.paintVersion = pixels == nil ? 0 : .max
     }
 
     public static func withStride(width: Int, height: Int, stride: Int, pixels: [UInt8]? = nil) -> CpuBootTarget {
@@ -123,6 +181,14 @@ public struct CpuBootReport: Sendable, Equatable {
     public var tiles: Int = 0
     public var binned: Int = 0
     public var culled: Int = 0
+    public var isolatedLayers: Int = 0
+    public var inlineCutoutLayers: Int = 0
+
+    mutating func countLayers(_ bins: CpuBootBin.Bins) {
+        isolatedLayers = bins.layers.reduce(0) { $0 + ($1.show == .render ? 1 : 0) }
+        inlineCutoutLayers = bins.inlineCutouts.count
+    }
+
     public var cleared: Int = 0
     public var spanPx: UInt64 = 0
     public var shadedPx: UInt64 = 0
@@ -135,6 +201,35 @@ public struct CpuBootReport: Sendable, Equatable {
 
 /// Complete scene snapshot accepted by the CPU fallback rasterizer (`cpu_boot::Scene`).
 public struct CpuBootScene: Sendable {
+    public var backdropFilters: [BackdropFilterDraw] = [] {
+        didSet { backdropFilterOffset = 0 }
+    }
+    internal private(set) var backdropFilterOffset: UInt32 = 0
+    public private(set) var allowsDegraded = false
+
+    /// Explicitly allow live, unfiltered content during a GPU handover.
+    /// `needsGpu()` continues to describe the exact rendering requirement.
+    public func degraded(_ allow: Bool = true) -> Self {
+        var scene = self
+        scene.allowsDegraded = allow
+        return scene
+    }
+
+    internal func backdropFilter(at index: UInt32) -> ColorMatrix? {
+        guard !backdropFilters.isEmpty else { return nil }
+        let (target, overflow) = backdropFilterOffset.addingReportingOverflow(index)
+        guard !overflow else { return nil }
+        var lo = 0, hi = backdropFilters.count
+        while lo < hi {
+            let middle = lo + (hi - lo) / 2
+            if backdropFilters[middle].instance < target { lo = middle + 1 } else { hi = middle }
+        }
+        let filter = lo < backdropFilters.count && backdropFilters[lo].instance == target
+            ? backdropFilters[lo] : backdropFilters.first { $0.instance == target }
+        guard let matrix = filter?.matrix, matrix.isFinite, !matrix.isIdentity else { return nil }
+        return matrix
+    }
+
     public var instances: [RenderInstance]
     public var glyphPages: [[UInt8]] {
         didSet {
@@ -242,12 +337,14 @@ public struct CpuBootScene: Sendable {
     }
 
     /// Sub-scene sharing atlases and stops for prerendering a 90°-turned layer (`Scene::part`, `#2213`).
-    public func part(instances: [RenderInstance], size: (Int, Int)) -> CpuBootScene {
+    public func part(instances: [RenderInstance], size: (Int, Int), indexOffset: UInt32 = 0) -> CpuBootScene {
         var copy = self
         copy.instances = instances
         copy.size = size
         copy.clear = .zero
         copy.lcd = false
+        copy.nativeSurfaces = false
+        copy.backdropFilterOffset = UInt32(clamping: UInt64(backdropFilterOffset) + UInt64(indexOffset))
         return copy
     }
 
@@ -293,6 +390,7 @@ public struct CpuBootScene: Sendable {
         if outlines == nil {
             frameOutlineVersion = frame.outlines.map { OutlineVersion($0, subpixelGeometry: frame.subpixelGeometry) }
         }
+        self.backdropFilters = frame.backdropFilters
         self.glyphGeneration = frame.glyphGeneration
         glyphSizes = glyphPages.map { SIMD2($0.width, $0.height) }
         glyphRevisions = frame.glyphPageRevisions
@@ -302,39 +400,82 @@ public struct CpuBootScene: Sendable {
     }
 
     /// Returns why the scene must be drawn by the GPU, or `nil` when CPU boot can rasterize it accurately (`cpu_boot.rs`).
-    public func needsGpu() -> NeedsGpu? {
-        if nativeSurfaces { return .nativeSurfaces }
-        if smoothing == .slug { return .slugText }
+    public func needsGpu() -> NeedsGpu? { needsGpuCause()?.reason }
 
+    /// Diagnostic index into the original instance stream. The Swift painter
+    /// also supports linear-light CPU rendering on the sRGB BGRA target.
+    public func needsGpuCause() -> (reason: NeedsGpu, instance: Int?)? {
+        gpuRequirement(allowDegraded: false)
+    }
+
+    /// Reasons that still prevent a safe CPU frame after applying the fallback policy.
+    public func blockingNeedsGpu() -> NeedsGpu? { blockingNeedsGpuCause()?.reason }
+
+    public func blockingNeedsGpuCause() -> (reason: NeedsGpu, instance: Int?)? {
+        gpuRequirement(allowDegraded: allowsDegraded)
+    }
+
+    /// A blur can precede a mask, shader, or effect in the same stream.
+    /// Preserve the offending index so diagnostics still name the right node.
+    func hardNeedsGpuCause() -> (reason: NeedsGpu, instance: Int?)? {
+        gpuRequirement(allowDegraded: false, hardOnly: true)
+    }
+
+    func desktopReason(_ reason: NeedsGpu) -> NeedsGpu {
+        reason.isCosmeticModifier ? hardNeedsGpuCause()?.reason ?? reason : reason
+    }
+
+    /// A bitmap page has a variable height in Swift. Validate the declared
+    /// extent, including the last row, before the tile loop forms any offsets.
+    private func glyphNeedsGpu(_ glyph: RenderInstance) -> Bool {
+        if glyph.radii.w > 0 { return outlines == nil || glyph.border.w == 1 }
+        guard glyph.params.z >= 0, let index = Int(exactly: glyph.params.z.rounded(.towardZero)),
+              glyphPages.indices.contains(index) else { return true }
+        let size = glyphSize(at: index)
+        return size.x <= 0 || size.y <= 0 || glyphPages[index].count / size.x < size.y
+    }
+
+    private func gpuRequirement(allowDegraded: Bool, hardOnly: Bool = false) -> (reason: NeedsGpu, instance: Int?)? {
+        if !allowDegraded && nativeSurfaces { return (.nativeSurfaces, nil) }
+        if smoothing == .slug { return (.slugText, nil) }
         var layerDepth = 0
-        for inst in instances {
+        for (index, inst) in instances.enumerated() {
             let k = inst.params.y
-            guard (0.0...13.0).contains(k), k.truncatingRemainder(dividingBy: 1.0) == 0.0 else {
-                let raw = k.isFinite ? max(0, Int(k.rounded(.towardZero))) : 0
-                return .unknownKind(UInt32(raw))
+            guard (0.0...13.0).contains(k), k.truncatingRemainder(dividingBy: 1) == 0 else {
+                let raw = k.isFinite ? min(max(0, k.rounded(.towardZero)), Float(UInt32.max).nextDown) : 0
+                return (.unknownKind(UInt32(raw)), index)
             }
-            if k == KIND_LAYER && inst.params.z != 0.0 {
-                return .filteredLayer
+            if k == KIND_GLYPH && glyphNeedsGpu(inst) {
+                return (.outlineGlyph, index)
             }
-            if k == KIND_LAYER && inst.border.y != 0.0 && CpuBootBin.quarterTurn(inst) == nil {
-                return .rotatedLayer
+            if allowDegraded { continue }
+            if hardOnly {
+                if k == KIND_LAYER && inst.params.w == layerShaderParam { return (.elementShader, index) }
+                if k == KIND_LAYER && inst.params.w == layerMaskParam { return (.layerMask, index) }
+                if k == KIND_EFFECT && compositor { return (.effect, index) }
+                continue
             }
             if k == KIND_LAYER {
+                if inst.params.z != 0 { return (.filteredLayer, index) }
+                switch inst.params.w {
+                case layerShaderParam: return (.elementShader, index)
+                case layerMaskParam: return (.layerMask, index)
+                case layerMotionBlurParam: return (.layerMotionBlur, index)
+                case layerScrollFadeBlurParam: return (.scrollFadeBlur, index)
+                case layerDropShadowParam: return (.layerDropShadow, index)
+                default: break
+                }
+                if inst.isAffineLayer || inst.isPerspectiveLayer
+                    || (inst.border.y != 0 && CpuBootBin.quarterTurn(inst) == nil) {
+                    return (.rotatedLayer, index)
+                }
                 layerDepth += 1
-                continue
-            }
-            if k == KIND_LAYER_END {
+            } else if k == KIND_LAYER_END {
                 layerDepth = max(0, layerDepth - 1)
-                continue
-            }
-            if k == KIND_BACKDROP_BLUR && layerDepth > 0 {
-                return .backdropInLayer
-            }
-            if k == KIND_EFFECT && compositor {
-                return .effect
-            }
-            if k == KIND_GLYPH && inst.radii.w > 0.0 && (outlines == nil || inst.border.w == 1.0) {
-                return .outlineGlyph
+            } else if k == KIND_BACKDROP_BLUR && layerDepth > 0 {
+                return (.backdropInLayer, index)
+            } else if k == KIND_EFFECT && compositor {
+                return (.effect, index)
             }
         }
         return nil
@@ -350,6 +491,10 @@ public struct CpuBootPainted: Sendable, Equatable {
     public var scrolled: (Int32, Int)?
     /// Half-open device pixel rectangle whose retained rows moved.
     public internal(set) var scrolledRect: [UInt32]? = nil
+    public internal(set) var scrollDX: Int32 = 0
+    public var scrollShift: SIMD2<Int32>? { scrolled.map { SIMD2(scrollDX, $0.0) } }
+    /// Repainted tiles before adding the moved region for full-upload hosts.
+    var dirtyRects: [[UInt32]]? = nil
     public var hashNs: UInt64
     public var planNs: UInt64
     public var moveNs: UInt64
@@ -362,6 +507,8 @@ public struct CpuBootPainted: Sendable, Equatable {
             && lhs.scrolled?.0 == rhs.scrolled?.0
             && lhs.scrolled?.1 == rhs.scrolled?.1
             && lhs.scrolledRect == rhs.scrolledRect
+            && lhs.scrollDX == rhs.scrollDX
+            && lhs.dirtyRects == rhs.dirtyRects
             && lhs.hashNs == rhs.hashNs
             && lhs.planNs == rhs.planNs
             && lhs.moveNs == rhs.moveNs

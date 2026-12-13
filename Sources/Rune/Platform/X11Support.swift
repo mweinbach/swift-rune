@@ -483,9 +483,12 @@ public enum X11WmState {
         if let outer = raw.outerRect, let wa = raw.workArea {
             let tol = workAreaEdgeTolerance
             let tolU = UInt32(tol)
+            func touches(_ lhs: Int32, _ rhs: Int32) -> Bool {
+                abs(Int64(lhs) - Int64(rhs)) <= Int64(tol)
+            }
             if hasVert && !hasHorz && outer.width < (wa.width > tolU ? wa.width - tolU : 0) {
-                let touchesLeft = abs(outer.x - wa.x) <= tol
-                let touchesRight = abs(outer.right - wa.right) <= tol
+                let touchesLeft = touches(outer.x, wa.x)
+                let touchesRight = touches(outer.right, wa.right)
                 if touchesLeft || touchesRight {
                     var e = edges ?? .none
                     e.top = true
@@ -495,8 +498,8 @@ public enum X11WmState {
                     edges = e
                 }
             } else if hasHorz && !hasVert && outer.height < (wa.height > tolU ? wa.height - tolU : 0) {
-                let touchesTop = abs(outer.y - wa.y) <= tol
-                let touchesBottom = abs(outer.bottom - wa.bottom) <= tol
+                let touchesTop = touches(outer.y, wa.y)
+                let touchesBottom = touches(outer.bottom, wa.bottom)
                 if touchesTop || touchesBottom {
                     var e = edges ?? .none
                     e.left = true
@@ -776,9 +779,25 @@ public enum XWaylandOverlaySizing {
         sizing: ContentSizing,
         scale: Float
     ) -> (x: Int16, y: Int16, width: UInt16, height: UInt16) {
+        monitorWindowRect(bounds: bounds, at: at, placement: placement, sizing: sizing,
+                          scale: scale, pointer: nil, policy: .clamp)
+    }
+
+    /// Match XWayland's signed window origin and unsigned extent. The
+    /// pointer sample is in logical points relative to this monitor.
+    public static func monitorWindowRect(
+        bounds: [Double],
+        at: OverlayGeometry.Placement,
+        placement: OverlayPlacement?,
+        sizing: ContentSizing,
+        scale: Float,
+        pointer: (Float, Float)?,
+        policy: PointerEdgePolicy = .clamp
+    ) -> (x: Int16, y: Int16, width: UInt16, height: UInt16) {
         let s = sane(scale)
         let monW = Float(max(bounds[2] - bounds[0], 1)), monH = Float(max(bounds[3] - bounds[1], 1))
-        let r = OverlaySizing.localRectFor(at: at, placement: placement, area: Vec2(monW / s, monH / s), sizing: sizing)
+        let r = OverlayGeometry.localRectForPointer(at: at, placement: placement,
+            area: Vec2(monW / s, monH / s), sizing: sizing, pointer: pointer, policy: policy)
         func px(_ v: Float) -> Float { (v * s).rounded() }
         func coord(_ v: Float) -> Int16 { Int16(min(max(v, Float(Int16.min)), Float(Int16.max))) }
         func size(_ v: Float) -> UInt16 { UInt16(min(max(px(v), 1), Float(UInt16.max))) }

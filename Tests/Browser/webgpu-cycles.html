@@ -58,6 +58,15 @@ function patch(a) {
     return bytes;
 }
 
+function loop(fullPaint) {
+    const packet = new ArrayBuffer(40 + 132);
+    new Uint32Array(packet).set([0x32435352, width, height, serial, count, 1]);
+    new Uint32Array(packet, 24, 4).set(new Uint32Array(fullPaint, 36, 4));
+    new Uint32Array(packet, 40, 1)[0] = slot;
+    new Uint32Array(packet, 44, 32).set(new Uint32Array(fullPaint, 56 + 128 * slot, 32));
+    return packet;
+}
+
 async function check(backend) {
     const canvas = document.createElement('canvas');
     const driver = backend === 'WebGPU' ? await RuneWebGPU.create(canvas) : new RuneWebGL(canvas, await loadRuneShaders());
@@ -76,6 +85,13 @@ async function check(backend) {
             if (after.every((v,i) => v === before[i])) throw Error(backend + ' spinner stayed still');
             const fresh = capture(full(0.75, paged));
             if (after.some((v,i) => v !== fresh[i])) throw Error(backend + ' damaged redraw differed from ordinary paint');
+            const shifted = full(0.65, paged);
+            new Float32Array(shifted, 56 + 128 * slot, 4).set([45, 21, 21, 16]);
+            new Float32Array(shifted, 36, 4).set([0.1, 0.2, 0.25, 1]);
+            const moved = capture(loop(shifted));
+            if (driver.cycleScene.plan || moved.every((v,i) => v === fresh[i])) throw Error(backend + ' loop kept stale pixels');
+            const redrawn = capture(shifted);
+            if (moved.some((v,i) => v !== redrawn[i])) throw Error(backend + ' moved instance differed from ordinary paint');
             capture(full(0.2, paged, true));
             const composite = capture(patch(0.6));
             const layered = capture(full(0.6, paged, true));

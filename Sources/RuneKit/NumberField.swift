@@ -4,7 +4,7 @@ import RuneMotion
 
 // MARK: - Draft State Machine (`controls/number_field/draft.rs`)
 
-internal enum NumberDraftState: Sendable, Equatable {
+public enum NumberDraftState: Sendable, Equatable {
     /// Text matches the accepted value: blur has nothing to commit.
     case synced
     /// Text was edited since value last settled and reads as acceptable so far.
@@ -12,21 +12,26 @@ internal enum NumberDraftState: Sendable, Equatable {
     /// Text was edited into something unparseable, past configured decimals, or out of bounds.
     case invalid
 
-    var isInvalid: Bool { self == .invalid }
+    public var isInvalid: Bool { self == .invalid }
+
+    @discardableResult
+    public mutating func step(_ event: NumberDraftEvent) -> Effects<NumberDraftEffect> {
+        stepNumberDraft(&self, event).map(Effects.one) ?? .none
+    }
 }
 
-internal enum NumberDraftEvent: Sendable, Equatable {
+public enum NumberDraftEvent: Sendable, Equatable {
     case edited(invalid: Bool)
     case commitAsked(force: Bool)
     case settled
 }
 
-internal enum NumberDraftEffect: Sendable, Equatable {
+public enum NumberDraftEffect: Sendable, Equatable {
     case commit
 }
 
 @discardableResult
-internal func stepNumberDraft(_ state: inout NumberDraftState, _ event: NumberDraftEvent) -> NumberDraftEffect? {
+public func stepNumberDraft(_ state: inout NumberDraftState, _ event: NumberDraftEvent) -> NumberDraftEffect? {
     switch event {
     case .edited(let invalid):
         state = invalid ? .invalid : .editing
@@ -46,25 +51,25 @@ internal func stepNumberDraft(_ state: inout NumberDraftState, _ event: NumberDr
 
 private let numberMaxDecimals: UInt8 = 12
 
-internal enum NumberDraftKind: Sendable, Equatable {
+public enum NumberDraftKind: Sendable, Equatable {
     case empty
     case intermediate
     case number(Double)
     case invalid
 }
 
-internal struct NumberCommitOutcome: Sendable, Equatable {
+public struct NumberCommitOutcome: Sendable, Equatable {
     /// Outer optional is non-nil when the accepted typed value changed.
-    let changed: Double??
+    public let changed: Double??
     /// Outer optional is non-nil when commit callbacks should fire.
-    let committed: Double??
+    public let committed: Double??
 }
 
-internal func numberNormalizeZero(_ v: Double) -> Double {
+public func numberNormalizeZero(_ v: Double) -> Double {
     v == 0.0 ? 0.0 : v
 }
 
-internal func numberRoundToDecimals(_ v: Double, _ decimals: UInt8) -> Double {
+public func numberRoundToDecimals(_ v: Double, _ decimals: UInt8) -> Double {
     let d = min(decimals, numberMaxDecimals)
     let factor = pow(10.0, Double(d))
     let scaled = v * factor
@@ -84,7 +89,7 @@ private func formatGeneralDouble(_ v: Double) -> String {
     return raw
 }
 
-internal func numberFormat(_ v: Double, decimals: UInt8?, fixed: Bool) -> String {
+public func numberFormat(_ v: Double, decimals: UInt8?, fixed: Bool) -> String {
     let clean = numberNormalizeZero(v)
     guard let dRaw = decimals else {
         return formatGeneralDouble(clean)
@@ -99,7 +104,7 @@ internal func numberFormat(_ v: Double, decimals: UInt8?, fixed: Bool) -> String
     return s
 }
 
-internal func numberParseCommit(_ raw: String) -> Double? {
+public func numberParseCommit(_ raw: String) -> Double? {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !s.isEmpty else { return nil }
     let body: Substring
@@ -125,7 +130,7 @@ internal func numberParseCommit(_ raw: String) -> Double? {
     return numberNormalizeZero(parsed)
 }
 
-internal func numberParseDraft(_ raw: String, decimals: UInt8?) -> NumberDraftKind {
+public func numberParseDraft(_ raw: String, decimals: UInt8?) -> NumberDraftKind {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.isEmpty {
         return .empty
@@ -185,16 +190,30 @@ internal func numberStepPrecisionInternal(step: Double, base: Double) -> UInt8 {
     numberStepPrecision(step: step, base: base)
 }
 
-internal struct NumberFieldSpec: Sendable {
-    let min: Double?
-    let max: Double?
-    let step: Double
-    let pageStep: Double
-    let decimals: UInt8?
-    let fixedDecimals: Bool
-    let allowEmpty: Bool
+public struct NumberFieldSpec: Sendable, Equatable {
+    public let min: Double?
+    public let max: Double?
+    public let step: Double
+    public let pageStep: Double
+    public let decimals: UInt8?
+    public let fixedDecimals: Bool
+    public let allowEmpty: Bool
+    internal var separators = NumberSeparators()
+    public var decimalSeparator: Character { separators.primary }
+    public var alternateDecimalSeparator: Character? { separators.alternate }
 
-    static func normalized(
+    public func decimalSeparator(_ char: Character) -> Self {
+        var copy = self
+        copy.separators.primary = NumberSeparators.sanitized(char)
+        return copy
+    }
+    public func alternateDecimalSeparator(_ char: Character) -> Self {
+        var copy = self
+        copy.separators.setAlternate(char)
+        return copy
+    }
+
+    public static func normalized(
         min rawMin: Double?,
         max rawMax: Double?,
         step rawStep: Double,
@@ -231,52 +250,54 @@ internal struct NumberFieldSpec: Sendable {
         )
     }
 
-    var finiteBounds: (Double, Double)? {
+    public var finiteBounds: (Double, Double)? {
         guard let lo = min, let hi = max, lo.isFinite, hi.isFinite, lo <= hi else { return nil }
         return (lo, hi)
     }
 
-    func clamp(_ v: Double) -> Double {
+    public func clamp(_ v: Double) -> Double {
         var out = v
         if let lo = min { out = Swift.max(out, lo) }
         if let hi = max { out = Swift.min(out, hi) }
         return numberNormalizeZero(out)
     }
 
-    func inBounds(_ v: Double) -> Bool {
+    public func inBounds(_ v: Double) -> Bool {
         let okMin = min.map { v >= $0 } ?? true
         let okMax = max.map { v <= $0 } ?? true
         return okMin && okMax
     }
 
-    func format(_ v: Double) -> String {
-        numberFormat(v, decimals: decimals, fixed: fixedDecimals)
+    public func format(_ v: Double) -> String {
+        separators.display(numberFormat(v, decimals: decimals, fixed: fixedDecimals))
     }
 
-    func effectiveNumber(_ state: NumberFieldState) -> Double? {
-        numberParseCommit(state.edit.text) ?? state.value
+    public func effectiveNumber(_ state: NumberFieldState) -> Double? {
+        effectiveNumberRaw(state.edit.text, state.value)
     }
 
-    func atMin(_ state: NumberFieldState) -> Bool {
+    public func atMin(_ state: NumberFieldState) -> Bool {
         guard let lo = min, let cur = effectiveNumber(state) else { return false }
         return cur <= lo + 1e-12
     }
 
-    func atMax(_ state: NumberFieldState) -> Bool {
+    public func atMax(_ state: NumberFieldState) -> Bool {
         guard let hi = max, let cur = effectiveNumber(state) else { return false }
         return cur >= hi - 1e-12
     }
 
-    func finalize(_ v: Double) -> Double {
+    public func finalize(_ v: Double) -> Double {
         let rounded = decimals.map { numberRoundToDecimals(v, $0) } ?? v
         return clamp(numberNormalizeZero(rounded))
     }
 
-    func applyInputChange(_ state: inout NumberFieldState) -> Double?? {
+    public func applyInputChange(_ state: inout NumberFieldState) -> Double?? {
         let invalid: Bool
         let changed: Double??
-        switch numberParseDraft(state.edit.text, decimals: decimals) {
+        let ascii = separators.ascii(state.edit.text)
+        switch numberParseDraft(ascii, decimals: decimals) {
         case .empty where allowEmpty:
+            state.committedText = nil
             invalid = false
             if state.value != nil {
                 state.value = nil
@@ -292,9 +313,16 @@ internal struct NumberFieldSpec: Sendable {
             changed = nil
         case .number(let raw):
             let v = numberNormalizeZero(raw)
-            if inBounds(v) && numberFitsDecimals(state.edit.text, decimals: decimals) {
+            let trimmed = state.edit.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let exact = preserved(state.value, trimmed) {
+                state.value = exact
+                state.committedText = trimmed
+                invalid = false
+                changed = nil
+            } else if inBounds(v) && numberFitsDecimals(ascii, decimals: decimals) {
                 let didChange = state.value != v
                 state.value = v
+                state.committedText = format(v)
                 invalid = false
                 changed = didChange ? .some(v) : nil
             } else {
@@ -309,18 +337,31 @@ internal struct NumberFieldSpec: Sendable {
         return changed
     }
 
-    func commit(_ state: inout NumberFieldState, force: Bool) -> NumberCommitOutcome {
+    // Recommitting an unchanged, rounded display must retain the exact model value.
+    private func preserved(_ value: Double?, _ trimmed: String) -> Double? {
+        guard let value, value.isFinite, inBounds(value), format(value) == trimmed else { return nil }
+        return numberNormalizeZero(value)
+    }
+
+    private func revert(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return inBounds(value) ? numberNormalizeZero(value) : finalize(value)
+    }
+
+    public func commit(_ state: inout NumberFieldState, force: Bool) -> NumberCommitOutcome {
         guard stepNumberDraft(&state.draft, .commitAsked(force: force)) == .commit else {
             return NumberCommitOutcome(changed: nil, committed: nil)
         }
         let trimmed = state.edit.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let next: Double?
         if trimmed.isEmpty {
-            next = allowEmpty ? nil : state.value.map { finalize($0) }
-        } else if let parsed = numberParseCommit(trimmed) {
+            next = allowEmpty ? nil : revert(state.value)
+        } else if let exact = preserved(state.value, trimmed) {
+            next = exact
+        } else if let parsed = numberParseCommit(separators.ascii(trimmed)) {
             next = finalize(parsed)
         } else {
-            next = state.value.map { finalize($0) }
+            next = revert(state.value)
         }
 
         let formatted = next.map { format($0) } ?? ""
@@ -329,11 +370,12 @@ internal struct NumberFieldSpec: Sendable {
         }
         let changed: Double?? = (state.value != next) ? .some(next) : nil
         state.value = next
+        state.committedText = next.map { _ in formatted }
         stepNumberDraft(&state.draft, .settled)
         return NumberCommitOutcome(changed: changed, committed: .some(next))
     }
 
-    func stepBy(_ state: inout NumberFieldState, delta: Int) -> (changed: Double??, committed: Double?) {
+    public func stepBy(_ state: inout NumberFieldState, delta: Int) -> (changed: Double??, committed: Double?) {
         let offset: Double
         switch delta {
         case 10: offset = pageStep
@@ -355,11 +397,12 @@ internal struct NumberFieldSpec: Sendable {
         }
         let changed: Double?? = (state.value != next) ? .some(next) : nil
         state.value = next
+        state.committedText = formatted
         stepNumberDraft(&state.draft, .settled)
         return (changed, next)
     }
 
-    func setNumeric(_ state: inout NumberFieldState, target: Double) -> (changed: Double??, committed: Double?)? {
+    public func setNumeric(_ state: inout NumberFieldState, target: Double) -> (changed: Double??, committed: Double?)? {
         guard target.isFinite else { return nil }
         let next = finalize(target)
         let formatted = format(next)
@@ -368,6 +411,7 @@ internal struct NumberFieldSpec: Sendable {
         }
         let changed: Double?? = (state.value != next) ? .some(next) : nil
         state.value = next
+        state.committedText = formatted
         stepNumberDraft(&state.draft, .settled)
         return (changed, next)
     }
@@ -380,11 +424,15 @@ internal struct NumberFieldSpec: Sendable {
 public struct NumberFieldState: Sendable, Equatable {
     public var edit: TextEdit
     public internal(set) var value: Double?
+    /// Exact accepted text. A codec may preserve values wider than Double or
+    /// completely omit its approximate numeric projection.
+    public internal(set) var committedText: String?
     /// Whether the inner editor currently has keyboard focus.
     public internal(set) var isFocused: Bool
     internal var draft: NumberDraftState
     /// Pointer scrub gesture state (`NumberFieldState::scrub`, fdb9e7c4f).
     internal var scrub: NumberScrubState = .idle
+    internal var codecScrub: CodecScrubState = .idle
 
     /// Creates state initialized to `value`. Non-finite values become `nil`; `-0.0` normalizes to `0.0`.
     public init(_ value: Double? = nil) {
@@ -392,6 +440,7 @@ public struct NumberFieldState: Sendable, Equatable {
         let text = clean.map { numberFormat($0, decimals: nil, fixed: false) } ?? ""
         self.edit = TextEdit(text)
         self.value = clean
+        self.committedText = clean.map { _ in text }
         self.isFocused = false
         self.draft = .synced
     }
@@ -405,7 +454,8 @@ public struct NumberFieldState: Sendable, Equatable {
     public var asInt64: Int64? {
         guard let v = value, v.isFinite else { return nil }
         let r = v.rounded()
-        guard r >= Double(Int64.min) && r <= Double(Int64.max) else { return nil }
+        if r >= Double(Int64.max) { return Int64.max }
+        if r <= Double(Int64.min) { return Int64.min }
         return Int64(r)
     }
 
@@ -413,7 +463,8 @@ public struct NumberFieldState: Sendable, Equatable {
     public var text: String { edit.text }
 
     /// Whether the accepted value is empty (`nil`), distinct from `0.0`.
-    public var isEmpty: Bool { value == nil }
+    public var isEmpty: Bool { committedText == nil && value == nil }
+    public var isScrubbing: Bool { !scrub.isIdle || !codecScrub.isIdle }
 
     /// Whether the current draft text is unparseable, exceeds configured decimal places,
     /// or lies outside configured bounds before commit.
@@ -429,7 +480,8 @@ public struct NumberFieldState: Sendable, Equatable {
     /// Programmatically sets the value alongside explicit formatted display text.
     public mutating func setValueFormatted(_ newValue: Double?, text: String) {
         self.value = newValue.flatMap { $0.isFinite ? numberNormalizeZero($0) : nil }
-        if edit.text != text {
+        committedText = value != nil || !text.isEmpty ? text : nil
+        if !numberTextMatches(edit.text, text) {
             edit.replaceText(text)
         }
         stepNumberDraft(&draft, .settled)
@@ -444,6 +496,17 @@ public struct NumberField<State> {
     public var key: String?
     public var snapshot: NumberFieldState
     public var stateKeyPath: WritableKeyPath<State, NumberFieldState>?
+    internal var lensOverride: NumberFieldLens?
+    internal var controlled: ControlledNumber?
+    internal var codecValue: (any NumberFieldCodec)?
+    internal var separatorValues = NumberSeparators()
+    internal var selectAllOnFocusValue: Bool?
+    internal var caretStyleValue: CaretStyle?
+    internal var autofocusValue = false
+    internal var slots: [NumberFieldPart: El<State>] = [:]
+    internal var onChangeTextCallback: ((inout State, String?, inout Tx) -> Void)?
+    internal var onCommitTextCallback: ((inout State, String?, inout Tx) -> Void)?
+    internal var onScrubTextCallback: ((inout State, String?, ScrubPhase, inout Tx) -> Void)?
     public var minValue: Double?
     public var maxValue: Double?
     public var stepValue: Double = 1.0
@@ -645,12 +708,16 @@ public struct NumberField<State> {
     public func disabled(_ d: Bool = true) -> NumberField<State> {
         var copy = self
         if d { copy.visualState = .disabled }
+        else if copy.visualState == .disabled { copy.visualState = .rest }
         return copy
     }
 
     /// Binds this field to its `NumberFieldState` in `State`.
     public func onEdit(_ stateKeyPath: WritableKeyPath<State, NumberFieldState>) -> NumberField<State> {
-        var copy = self; copy.stateKeyPath = stateKeyPath; return copy
+        var copy = self
+        copy.stateKeyPath = stateKeyPath
+        copy.lensOverride = nil
+        return copy
     }
 
     public func onChange(_ f: @escaping (inout State, Double?) -> Void) -> NumberField<State> {
@@ -679,34 +746,26 @@ public struct NumberField<State> {
 
     public func build(_ k: Kit, cx: Cx<State>? = nil) -> El<State> {
         let c = k.c
-        let disabled = visualState == .disabled
-        let spec = NumberFieldSpec.normalized(
-            min: minValue,
-            max: maxValue,
-            step: stepValue,
-            pageStep: pageStepValue,
-            decimals: decimalsValue,
-            fixedDecimals: usesFixedDecimals,
-            allowEmpty: allowsEmpty
-        )
-        let showInvalid = (isInvalid || snapshot.isInvalid) && !disabled
+        let wire = wiring()
+        let disabled = wire.isDisabled
+        let showInvalid = wire.isInvalid
         let red = showInvalid && (k.invalidText || isPlain)
         let ink = red ? c.danger.fg : c.textBase
-        let hint = red ? c.danger.fg : c.textFaint
+        let hint = red ? c.danger.fg : k.fieldPlaceholderColor()
         let style = styleOverride ?? k.ty.uiCompact
         let m = k.fieldMetrics()
         let base: Float = isLarge ? m.largeHeight : m.height
         let linePx = style.resolvedLineHeight
         let height = heightOverride.map { Swift.max($0, linePx) } ?? Swift.max(base, linePx + 12.0)
 
-        let inputKey = key.map { "\($0)-input" } ?? "input"
+        let inputKey = wire.inputKey
         var field: El<State>
-        if let kp = stateKeyPath {
-            let editKp = kp.appending(path: \NumberFieldState.edit)
-            field = Rune.textInput(key: inputKey, editKp)
+        if wire.isBound {
+            field = wire.defaultInput()
         } else {
-            // Static/unbound display fallback for stories and previews.
-            field = text(snapshot.text.isEmpty ? placeholderText : snapshot.text)
+            // Keep the static preview path for unbound Swift stories.
+            let value = wire.displayEdit.text
+            field = text(value.isEmpty ? placeholderText : value)
                 .key(inputKey)
                 .focusable(!disabled)
         }
@@ -719,7 +778,7 @@ public struct NumberField<State> {
             .minW(0.0)
             .font(style)
             .noWrap()
-            .color(snapshot.text.isEmpty && stateKeyPath == nil ? hint : ink)
+            .color(wire.displayEdit.text.isEmpty && !wire.isBound ? hint : ink)
             .richStyle(kitRichStyle(k))
             .placeholder(placeholderText, color: hint)
             .caret(ink, selection: k.selection())
@@ -739,120 +798,15 @@ public struct NumberField<State> {
             field = field.selectionStyle(selectionStyleValue)
         }
 
-        if let labelText, !labelText.isEmpty {
-            field = field.label(labelText)
-        } else if !placeholderText.isEmpty {
-            field = field.label(placeholderText)
-        }
-        field = field.description(descriptionText ?? "").disabled(disabled)
-
-        if let v = snapshot.value, let (lo, hi) = spec.finiteBounds {
-            field = field.rangeValue(v, min: lo, max: hi).rangeStep(spec.step)
-        }
-
-        let onChangeCb = onChangeHandler
-        let onCommitCb = onCommitHandler
-        let onScrubCb = onScrubHandler
-        let onFocusChangeCb = onFocusChangeHandler
-        let onKeyCb = onKeyHandler
-        let readOnlyFlag = isReadOnly
-
-        if disabled {
-            field = field.withoutEditAccess()
-        } else if let kp = stateKeyPath {
-            field = field.onFocusChange { s, focused, tx in
-                s[keyPath: kp].isFocused = focused
-                onFocusChangeCb?(&s, focused, &tx)
-            }
-            field = field.onInputKey { s, ev, tx in
-                if let onKeyCb, onKeyCb(&s, ev, &tx) {
-                    return true
-                }
-                guard !readOnlyFlag, ev.mods == .none else { return false }
-                let delta: Int?
-                switch ev.key {
-                case .arrowUp: delta = 1
-                case .arrowDown: delta = -1
-                case .pageUp: delta = 10
-                case .pageDown: delta = -10
-                default: delta = nil
-                }
-                guard let delta else { return false }
-                let (changed, committed) = spec.stepBy(&s[keyPath: kp], delta: delta)
-                if let v = changed {
-                    onChangeCb?(&s, v, &tx)
-                }
-                onCommitCb?(&s, committed, &tx)
-                return true
-            }
-            if !readOnlyFlag {
-                field = field
-                    .onChange { s, _, tx in
-                        if let next = spec.applyInputChange(&s[keyPath: kp]) {
-                            onChangeCb?(&s, next, &tx)
-                        }
-                    }
-                    .onSubmit { s, _, tx in
-                        let out = spec.commit(&s[keyPath: kp], force: true)
-                        if let v = out.changed {
-                            onChangeCb?(&s, v, &tx)
-                        }
-                        if let v = out.committed {
-                            onCommitCb?(&s, v, &tx)
-                        }
-                    }
-                    .onFocusLost { s, tx in
-                        let out = spec.commit(&s[keyPath: kp], force: false)
-                        if let v = out.changed {
-                            onChangeCb?(&s, v, &tx)
-                        }
-                        if let v = out.committed {
-                            onCommitCb?(&s, v, &tx)
-                        }
-                    }
-                    .onStep { s, delta, tx in
-                        let (changed, committed) = spec.stepBy(&s[keyPath: kp], delta: delta)
-                        if let v = changed {
-                            onChangeCb?(&s, v, &tx)
-                        }
-                        onCommitCb?(&s, committed, &tx)
-                    }
-                    .onSetValue { s, target, tx in
-                        if let (changed, committed) = spec.setNumeric(&s[keyPath: kp], target: target) {
-                            if let v = changed {
-                                onChangeCb?(&s, v, &tx)
-                            }
-                            onCommitCb?(&s, committed, &tx)
-                        }
-                    }
-            }
-        }
+        if let caretStyleValue { field = field.caretStyle(caretStyleValue) }
+        if autofocusValue { field = field.autofocus() }
+        field = wire.bindInput(field.description(""))
 
         let hasPrefix = !(prefixText ?? "").isEmpty
-        let scrubActive = scrubEnabled && !disabled && !isReadOnly && stateKeyPath != nil
+        let scrubActive = wire.scrubActive
         let wholeFieldScrub = scrubActive && (scrubsWholeField || !hasPrefix)
         let prefixScrub = scrubActive && hasPrefix
-        let scrubRate = normalizeNumberScrubRate(scrubRateValue)
         let fieldFocused = snapshot.isFocused || (cx?.isFocused(inputKey) ?? false)
-        func bindScrub(_ e: El<State>) -> El<State> {
-            guard let kp = stateKeyPath else { return e }
-            return e.onDrag { s, d, tx in
-                let point = d.window
-                let event: NumberScrubEvent = switch d.phase {
-                case .down: .down(point: point)
-                case .move: .move(point: point, shift: d.mods.shift, alt: d.mods.alt)
-                case .up: .up(point: point, cancelled: d.cancelled(), escaped: numberDragEscaped(d))
-                }
-                let nf = s[keyPath: kp]
-                let ctx = NumberScrubContext(spec: spec, rate: scrubRate, currentValue: nf.value, currentText: nf.edit.text)
-                let effects = stepNumberScrub(&s[keyPath: kp].scrub, event, ctx)
-                applyNumberScrubEffects(
-                    &s, &tx, kp: kp, spec: spec, inputKey: inputKey,
-                    onChange: onChangeCb, onCommit: onCommitCb, onScrub: onScrubCb, effects
-                )
-            }
-        }
-
         var valueRow: El<State> = row()
             .key("value")
             .grow(1.0)
@@ -869,14 +823,7 @@ public struct NumberField<State> {
                 .child(text(prefixText).font(style).color(c.textMuted))
                 .a11yHidden()
             if prefixScrub {
-                prefixEl = bindScrub(
-                    prefixEl
-                        .hFull()
-                        .focusable(false)
-                        .preserveFocusOnPress(true)
-                        .cursor(.resizeEw)
-                        .touchDragAxis(true)
-                )
+                prefixEl = wire.bindScrub(prefixEl.hFull())
             }
             valueRow = valueRow.child(prefixEl)
         } else {
@@ -884,14 +831,13 @@ public struct NumberField<State> {
         }
         valueRow = valueRow.child(field)
         if wholeFieldScrub && !fieldFocused {
-            valueRow = valueRow.child(bindScrub(
+            valueRow = valueRow.child(wire.bindScrub(
                 el()
                     .key("scrub")
+                    // This transparent hit target cedes its entire area to the
+                    // editor when focused. It has no visual exit to animate.
+                    .transition(.none)
                     .pin(top: 0, right: 0, bottom: 0, left: 0)
-                    .focusable(false)
-                    .preserveFocusOnPress(true)
-                    .cursor(.resizeEw)
-                    .touchDragAxis(true)
                     .a11yHidden()
             ))
         }
@@ -902,7 +848,6 @@ public struct NumberField<State> {
             .h(height)
             .pr(pr)
             .gap(6.0)
-            .centerY()
             .child(valueRow)
         if let key {
             boxEl = boxEl.key(key)
@@ -915,15 +860,11 @@ public struct NumberField<State> {
 
         if let suffixText, !suffixText.isEmpty {
             if wholeFieldScrub && !fieldFocused {
-                boxEl = boxEl.child(bindScrub(
+                boxEl = boxEl.child(wire.bindScrub(
                     el()
                         .key("suffix")
                         .hFull()
                         .center()
-                        .focusable(false)
-                        .preserveFocusOnPress(true)
-                        .cursor(.resizeEw)
-                        .touchDragAxis(true)
                         .child(text(suffixText).font(style).color(c.textMuted))
                         .a11yHidden()
                 ))
@@ -942,8 +883,8 @@ public struct NumberField<State> {
         if showsStepper {
             let btnSide = (height - 8.0).clamped(to: 18.0...24.0)
             let iconSide = (btnSide - 6.0).clamped(to: 12.0...16.0)
-            let decDisabled = disabled || isReadOnly || spec.atMin(snapshot)
-            let incDisabled = disabled || isReadOnly || spec.atMax(snapshot)
+            let decDisabled = wire.decrementDisabled
+            let incDisabled = wire.incrementDisabled
 
             func stepButton(
                 btnKey: String,
@@ -960,23 +901,10 @@ public struct NumberField<State> {
                     .size(btnSide, btnSide)
                     .center()
                     .rounded(k.radius.sm)
-                    .focusable(false)
-                    .preserveFocusOnPress(true)
                     .child(icon(glyph, size: iconSide).color(iconColor))
                     .disabled(isDisabled)
-                if !isDisabled {
-                    b = k.interactive(b.hit(true))
-                    if let kp = stateKeyPath {
-                        b = b.onClick { s, tx in
-                            let (changed, committed) = spec.stepBy(&s[keyPath: kp], delta: delta)
-                            if let v = changed {
-                                onChangeCb?(&s, v, &tx)
-                            }
-                            onCommitCb?(&s, committed, &tx)
-                        }
-                    }
-                }
-                return b
+                if !isDisabled { b = k.interactive(b.hit(true)) }
+                return wire.bindStepper(b, label: label, delta: delta, disabled: isDisabled)
             }
 
             let dec = stepButton(
@@ -996,23 +924,10 @@ public struct NumberField<State> {
             boxEl = boxEl.child(row().key("stepper").gap(2.0).alignSelf(.center).centerY().child(dec).child(inc))
         }
 
-        if !disabled, stateKeyPath != nil, !scrubActive {
-            boxEl = boxEl.onPointerDown { _, _, tx in
-                tx.focus(inputKey)
-            }
+        if !disabled, wire.isBound, !scrubActive {
+            boxEl = boxEl.onPointerDown { _, _, tx in tx.focus(inputKey) }
         }
-        if scrubActive, let kp = stateKeyPath {
-            boxEl = boxEl.onPointerMoveLocal { (s: inout State, p: PointerEvent, tx: inout Tx) in
-                let nf = s[keyPath: kp]
-                guard !nf.scrub.isIdle else { tx.liveOnly(); return }
-                let ctx = NumberScrubContext(spec: spec, rate: scrubRate, currentValue: nf.value, currentText: nf.edit.text)
-                let effects = stepNumberScrub(&s[keyPath: kp].scrub, .pointerMoved(point: Vec2(p.windowX, p.windowY)), ctx)
-                applyNumberScrubEffects(
-                    &s, &tx, kp: kp, spec: spec, inputKey: inputKey,
-                    onChange: onChangeCb, onCommit: onCommitCb, onScrub: onScrubCb, effects
-                )
-            }
-        }
+        boxEl = wire.bindScrubObserver(boxEl)
 
         let focused = fieldFocused && !disabled
         return applyFieldShell(k, boxEl, plain: isPlain, state: visualState, invalid: showInvalid, focused: focused)

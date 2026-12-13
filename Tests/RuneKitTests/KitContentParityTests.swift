@@ -150,9 +150,9 @@ struct KitContentParityTests {
 
     // MARK: - Glyphs (tests/glyphs.rs)
 
-    @Test("All 32 built-in glyphs rasterize with ink at 16pt, 20pt, and 32pt")
+    @Test("All 35 built-in glyphs rasterize with ink at 16pt, 20pt, and 32pt")
     func builtInGlyphsRasterizeWithInk() {
-        #expect(KitIcons.allBuiltIn.count == 32)
+        #expect(KitIcons.allBuiltIn.count == 35)
         let ts = TextSystem()
         let atlas = ts.glyphAtlas
         for icon in KitIcons.allBuiltIn {
@@ -163,15 +163,22 @@ struct KitContentParityTests {
                 #expect(entry.uv.w > entry.uv.y)
             }
             let entry32 = atlas.rasterizeIcon(icon, pixelSize: 32)
-            let x0 = Int((entry32.uv.x * Float(atlas.atlas.width)).rounded())
-            let y0 = Int((entry32.uv.y * Float(atlas.atlas.height)).rounded())
+            let page = atlas.atlas
+            let bytes = page.texels
+            let x0 = Int((entry32.uv.x * Float(page.width)).rounded())
+            let y0 = Int((entry32.uv.y * Float(page.height)).rounded())
             var ink = 0
             for y in y0..<(y0 + 32) {
                 for x in x0..<(x0 + 32) {
-                    ink += Int(atlas.atlas.texels[y * atlas.atlas.width + x])
+                    ink += Int(bytes[y * page.width + x])
                 }
             }
             #expect(ink > 100, "Icon \(icon.paths) failed to produce ink at 32px (ink=\(ink))")
+        }
+        for icon in [KitIcons.mic, KitIcons.eyedropper, KitIcons.keyboard, KitIcons.cursorText, KitIcons.arrowRight,
+                     KitIcons.sparkle, KitIcons.calloutInfo, KitIcons.warning, KitIcons.circleCheck] {
+            let pixels = GlyphAtlas.rasterizeIconBitmap(icon, pixelSize: 32)
+            #expect(pixels.reduce(0) { $0 + Int($1) } > 2_000)
         }
         #expect(KitIcons.caretRight.strokeWidth == nil)
         #expect(KitIcons.triangleDown.strokeWidth == nil)

@@ -241,13 +241,13 @@ final class Sync3355DesktopX11XdndSetupTests: XCTestCase {
         XCTAssertTrue(finFx.contains(.complete(dragId: 1, outcome: .copied)))
         XCTAssertTrue(state.isIdle)
 
-        // Release over a non-XDND window emits UngrabAndHideIcon and cancels.
+        // A non-XDND window rejects the drop. Only Escape reports an explicit escape.
         _ = M.step(&state, atoms: atoms, event: start(2))
         _ = M.step(&state, atoms: atoms, event: .pointerMotion(
             rootX: 130, rootY: 80, timestamp: 43_000, mods: Mods(), target: nil, isOwnWindow: false))
         let cancelFx = M.step(&state, atoms: atoms, event: .buttonReleased(timestamp: 43_500))
         XCTAssertTrue(cancelFx.contains(.ungrabAndHideIcon))
-        XCTAssertTrue(cancelFx.contains(.complete(dragId: 2, outcome: .cancelled)))
+        XCTAssertTrue(cancelFx.contains(.complete(dragId: 2, outcome: .notAccepted)))
         XCTAssertTrue(state.isIdle)
     }
 
@@ -421,7 +421,7 @@ final class Sync3355DesktopX11XdndSetupTests: XCTestCase {
         let rel = X11XdndWire.handle(.keyRelease(detail: 50, time: 4), state: &state, atoms: atoms, escapeKeycode: 9, queries: queries)
         XCTAssertEqual(rel, [.sendPosition(target: t, sourceWindow: 20, rootX: 5, rootY: 6, timestamp: 4, action: .move), .flush])
         let esc = X11XdndWire.handle(.keyPress(detail: 9, time: 5), state: &state, atoms: atoms, escapeKeycode: 9, queries: queries)
-        XCTAssertTrue(esc.contains(.complete(dragId: 2, outcome: .cancelled)))
+        XCTAssertTrue(esc.contains(.complete(dragId: 2, outcome: .escaped)))
         XCTAssertTrue(state.isIdle)
 
         XCTAssertEqual(X11XdndWire.pendingCancel(.windowClosed, originWindow: 10), .originWindowClosed(window: 10))

@@ -12,6 +12,69 @@ import AppKit
 //  `platform/app_icon/mac.rs`, commit `5bcecda42`)
 // =============================================================================
 
+/// Process launch policy is read before windows begin accepting messages.
+/// A factory launch only knows RunOptions at this point. An app launch can
+/// inspect its nested visible windows and prewarmed overlays without running them.
+struct DesktopLaunchConfig: Equatable {
+    let accessory: Bool
+    let openInactive: Bool
+    let opensAtLaunch: Bool
+    let prewarm: Bool
+
+    var macOSWarmLaunch: Bool { opensAtLaunch && !accessory }
+
+    init<State>(app: App<State>) {
+        accessory = app.isAccessory || app.runOptions.accessory
+        openInactive = app.isOpenInactive
+        opensAtLaunch = app.opensAtLaunch
+        #if canImport(Metal)
+        prewarm = opensAtLaunch && app.externalGpuValue == nil
+        #else
+        prewarm = opensAtLaunch
+        #endif
+    }
+
+    init(options: RunOptions) {
+        self.init(options: options, prewarmHandled: false)
+    }
+
+    init(options: RunOptions, prewarmHandled: Bool) {
+        accessory = options.accessory
+        openInactive = false
+        opensAtLaunch = !accessory
+        prewarm = opensAtLaunch && !prewarmHandled
+    }
+
+    func activation(inspectBackground: Bool, env: [String: String] = ProcessInfo.processInfo.environment)
+        -> MacOSLaunchActivation {
+        MacOSLaunchActivation(
+            accessory: accessory,
+            openInactive: OpenInactiveLaunch.openInactive(app: openInactive, env: env),
+            inspectBackground: inspectBackground)
+    }
+}
+
+struct MacOSLaunchActivation: Equatable {
+    enum Policy: Equatable { case regular, accessory, prohibited }
+    let policy: Policy
+    let inactive: Bool
+
+    init(accessory: Bool, openInactive: Bool, inspectBackground: Bool) {
+        policy = inspectBackground ? .prohibited : accessory ? .accessory : .regular
+        inactive = accessory || openInactive || inspectBackground
+    }
+
+    #if os(macOS)
+    var activationPolicy: NSApplication.ActivationPolicy {
+        switch policy {
+        case .regular: .regular
+        case .accessory: .accessory
+        case .prohibited: .prohibited
+        }
+    }
+    #endif
+}
+
 /// Pure macOS launch-policy decisions: `.app` bundle detection from an executable path and
 /// whether pre-`NSApplication.shared` parallel launch warm-up may run.
 public enum MacOSLaunchPolicy {
@@ -83,13 +146,13 @@ public enum MacOSLaunchPolicy {
         return URL(fileURLWithPath: bundle)
     }
 
-    /// Whether pre-`NSApplication.shared` parallel launch work (raising the task role and spawning
-    /// background CoreGraphics/AppKit/CoreText warm-up threads) should run
+    /// Whether pre-`NSApplication.shared` parallel launch work (background
+    /// CoreGraphics/AppKit/CoreText warm-up threads) should run
     /// (`launch_policy::should_parallel_launch`, `657ec3e90`).
     ///
     /// Plain main-thread launch is the default for **both** bundled `.app` apps and bare
     /// executables: racing `CGMainDisplayID`, `NSImage(systemSymbolName:)`,
-    /// `CTFontCreateUIFontForLanguage`, and `task_policy_set` with `NSApplication.shared` can
+    /// and `CTFontCreateUIFontForLanguage` with `NSApplication.shared` can
     /// permanently break Dock communication on macOS 27 (generic Dock icons on bare executables,
     /// "Application Not Responding" with missing `applicationDockMenu:` items on bundled apps).
     ///
@@ -102,6 +165,19 @@ public enum MacOSLaunchPolicy {
         parallelEnv: Bool
     ) -> Bool {
         !plainEnv && parallelEnv && isBundled
+    }
+
+    /// Parallel work only pays for itself when a regular app opens a launch surface.
+    public static func shouldParallelLaunchFor(
+        isBundled: Bool, plainEnv: Bool, parallelEnv: Bool, warmLaunch: Bool
+    ) -> Bool {
+        warmLaunch && shouldParallelLaunch(isBundled: isBundled, plainEnv: plainEnv, parallelEnv: parallelEnv)
+    }
+
+    /// Foreground scheduling uses only pthread and Mach calls and is safe
+    /// on the default main-thread launch path after session validation.
+    public static func shouldPromoteForeground(isBundled: Bool, takesActivation: Bool) -> Bool {
+        isBundled && takesActivation
     }
 
     /// Pre-`657ec3e90` signature kept for source compatibility. `hasAppIcon` never mattered;

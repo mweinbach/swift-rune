@@ -60,6 +60,16 @@ static DWORD WINAPI run_probe(void *desktop) {
     CHECK(hit(hwnd, cx - 2*bw, y) == HTMAXBUTTON && hit(hwnd, cx - bw - 1, y) == HTMAXBUTTON);
     CHECK(hit(hwnd, cx - bw, y) == HTCLOSE);
     CHECK(hit(hwnd, mid, MulDiv(44, dpi, 96)) == HTCLIENT);
+    press(hwnd, HTMAXBUTTON, mid, y);
+    CHECK(GetCapture() == hwnd);
+    CHECK(rune_win_caption_controls(window, 44, FALSE, FALSE, &sample));
+    CHECK(sample.hidden && !sample.pressed && !sample.button && GetCapture() != hwnd);
+    CHECK(hit(hwnd, mid, y) == HTCLIENT && hit(hwnd, cx - 1, y) == HTCLIENT);
+    CHECK(hit(hwnd, 0, 0) == HTTOPLEFT && hit(hwnd, mid, 0) == HTTOP);
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(mid, y));
+    CHECK(!take_command(hwnd, FALSE));
+    CHECK(rune_win_caption_controls(window, 44, FALSE, TRUE, &sample));
+    CHECK(!sample.hidden && hit(hwnd, mid, y) == HTMAXBUTTON);
     SendMessageW(hwnd, WM_NCMOUSEMOVE, HTMAXBUTTON, 0);
     CHECK(rune_win_caption(window, 44, FALSE, &sample) && sample.button == 2 && !sample.pressed);
     press(hwnd, HTMAXBUTTON, mid, y);

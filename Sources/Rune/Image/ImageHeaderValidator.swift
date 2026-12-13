@@ -38,7 +38,7 @@ public enum AvifLimits: Sendable {
         } else if size32 < 8 {
             return nil
         } else {
-            hdr = 8; end = min(Int(size32), bytes.count)
+            hdr = 8; end = min(Int(clamping: size32), bytes.count)
         }
         guard end >= hdr + 4 else { return nil }
         func matches(_ at: Int, _ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
@@ -89,6 +89,12 @@ public enum AvifLimits: Sendable {
     }
 
     public static func inspect(_ bytes: [UInt8], limits: ImageLimits = .new()) throws -> Data? {
+        try inspectWithDimensions(bytes, limits: limits).icc
+    }
+
+    internal static func inspectWithDimensions(
+        _ bytes: [UInt8], limits: ImageLimits
+    ) throws -> (icc: Data?, dimensions: (UInt32, UInt32)) {
         var top = BoxIter(bytes: bytes, start: 0, end: bytes.count, base: 0)
         guard let first = try top.nextBox() else { throw invalid("empty file") }
         guard first.kind == fourCC("ftyp") else { throw invalid("ftyp box must occur first") }
@@ -115,12 +121,14 @@ public enum AvifLimits: Sendable {
             .first { meta.hasAlphaAux($0) }
 
         var icc: Data?
+        var primarySize: (UInt32, UInt32)?
         for (itemId, propIdx) in meta.associations {
             if itemId != primaryId && itemId != alphaId { continue }
             guard propIdx < meta.properties.count else { continue }
             switch meta.properties[propIdx] {
             case .ispe(let w, let h):
                 guard limits.fits(width: w, height: h, bytesPerPixel: 4) else { throw tooLarge() }
+                if itemId == primaryId { primarySize = (w, h) }
             case .colrIcc(let start, let end):
                 if itemId == primaryId && icc == nil {
                     icc = Data(bytes[start..<end])
@@ -139,7 +147,9 @@ public enum AvifLimits: Sendable {
         if let alpha {
             try checkAV1Bitstream(alpha, isAlpha: true, hasAlpha: false, limits: limits)
         }
-        return icc
+        // An ispe property is optional. Without it, charge the full square allowed by the budget.
+        let side = max(1, min(limits.effectiveMaxSide, UInt32(Double(limits.effectiveMaxPixels).squareRoot())))
+        return (icc, primarySize ?? (side, side))
     }
 
     private struct BmffBox {
@@ -162,17 +172,19 @@ public enum AvifLimits: Sendable {
             self.base = base
         }
 
-        mutating func nextBox() throws -> BmffBox? {
+        mutating func nextBox(orientationScan: Bool = false) throws -> BmffBox? {
             if pos == limit { return nil }
-            guard pos + 8 <= limit else { throw AvifLimits.invalid("truncated box header") }
+            guard limit - pos >= 8 else { throw AvifLimits.invalid("truncated box header") }
             let size32 = readBE32Arr(bytes, pos)
             let kind = readBE32Arr(bytes, pos + 4)
             let size64: UInt64
             var hdr: Int
             if size32 == 0 {
-                throw AvifLimits.invalid("unknown sized box")
+                guard orientationScan else { throw AvifLimits.invalid("unknown sized box") }
+                size64 = UInt64(limit - pos)
+                hdr = 8
             } else if size32 == 1 {
-                guard pos + 16 <= limit else { throw AvifLimits.invalid("truncated wide box") }
+                guard limit - pos >= 16 else { throw AvifLimits.invalid("truncated wide box") }
                 let s = readBE64Arr(bytes, pos + 8)
                 guard s >= 16 else { throw AvifLimits.invalid("malformed wide box size") }
                 size64 = s
@@ -187,7 +199,10 @@ public enum AvifLimits: Sendable {
             let size = Int(size64)
             let (end, overflow) = pos.addingReportingOverflow(size)
             guard !overflow && end <= limit else { throw AvifLimits.invalid("box extends past input") }
-            if kind == fourCC("uuid") && size >= hdr + 16 { hdr += 16 }
+            if kind == fourCC("uuid") {
+                guard !orientationScan || size >= hdr + 16 else { throw AvifLimits.invalid("truncated UUID box") }
+                if size >= hdr + 16 { hdr += 16 }
+            }
             let fileOffset = base &+ UInt64(pos + hdr)
             let payloadStart = pos + hdr
             pos = end
@@ -346,30 +361,144 @@ public enum AvifLimits: Sendable {
                     }
                 }
             } else if b.kind == fourCC("ipma") {
-                let (v, f, d) = try splitFullbox(bytes, start: b.start, end: b.end)
-                var cur = d
-                let entryCount = try takeU32(bytes, &cur, end: b.end)
-                let minEntry = v == 0 ? 3 : 5
-                guard UInt64(entryCount) <= UInt64((b.end - cur) / minEntry) else {
-                    throw invalid("ipma entry count exceeds box size")
-                }
-                for _ in 0..<entryCount {
-                    let itemId = v == 0 ? UInt32(try takeU16(bytes, &cur, end: b.end)) : try takeU32(bytes, &cur, end: b.end)
-                    let assocCount = try takeU8(bytes, &cur, end: b.end)
-                    for _ in 0..<assocCount {
-                        let propIndex: UInt16
-                        if (f & 1) != 0 {
-                            propIndex = try takeU16(bytes, &cur, end: b.end) & 0x7fff
-                        } else {
-                            propIndex = UInt16(try takeU8(bytes, &cur, end: b.end) & 0x7f)
-                        }
-                        if propIndex != 0 {
-                            associations.append((itemId, Int(propIndex - 1)))
-                        }
-                    }
-                }
+                var budget = Int.max
+                try parseIpma(bytes, box: b, budget: &budget, associations: &associations)
             } else {
                 throw invalid("unexpected iprp child")
+            }
+        }
+    }
+
+    /// A rotation followed by an optional mirror. Each transform composes in
+    /// association order, which can differ from the property container order.
+    internal struct Orientation: Equatable, Sendable {
+        private(set) var clockwise = 0
+        private(set) var mirrored = false
+
+        mutating func rotate(_ ccw: UInt8) {
+            let angle = Int(ccw & 3)
+            clockwise = (clockwise + (mirrored ? angle : 4 - angle)) & 3
+        }
+
+        mutating func mirror(_ axis: UInt8) {
+            if axis & 1 == 0 { clockwise = (clockwise + 2) & 3 }
+            mirrored.toggle()
+        }
+
+        /// Reuse the eight EXIF permutations once the AVIF transform is resolved.
+        var code: UInt8 {
+            let codes: [UInt8] = mirrored ? [2, 5, 4, 7] : [1, 6, 3, 8]
+            return codes[clockwise]
+        }
+
+        func uprightSize(_ size: SIMD2<UInt32>) -> SIMD2<UInt32> {
+            clockwise & 1 == 1 ? SIMD2(size.y, size.x) : size
+        }
+    }
+
+    /// A separate metadata scan leaves decoding admission unchanged. Malformed
+    /// orientation alone means an unknown upright size and identity at decode.
+    internal static func orientation(_ bytes: [UInt8]) -> Orientation? {
+        try? scanOrientation(bytes)
+    }
+
+    private static func scanOrientation(_ bytes: [UInt8]) throws -> Orientation {
+        enum Transform {
+            case rotation(UInt8), mirror(UInt8), other
+        }
+        var remainingBoxes = 4096
+        var remainingAssociations = 4096
+        func next(_ iterator: inout BoxIter) throws -> BmffBox? {
+            if iterator.pos == iterator.limit { return nil }
+            guard remainingBoxes > 0 else { throw invalid("orientation box limit") }
+            remainingBoxes -= 1
+            return try iterator.nextBox(orientationScan: true)
+        }
+        // Fixed-depth walk. Unrelated boxes and their descendants are skipped.
+        var root = BoxIter(bytes: bytes, start: 0, end: bytes.count, base: 0)
+        var metadata: BmffBox?
+        while let box = try next(&root) {
+            if box.kind == fourCC("meta") {
+                guard metadata == nil else { throw invalid("duplicate meta box") }
+                metadata = box
+            }
+        }
+        guard let metadata else { throw invalid("missing meta box") }
+        let (version, flags, rest) = try splitFullbox(bytes, start: metadata.start, end: metadata.end)
+        guard version == 0, flags == 0 else { throw invalid("unsupported meta header") }
+        var children = BoxIter(bytes: bytes, start: rest, end: metadata.end, base: 0)
+        var primary: UInt32?
+        var iprp = false, ipco = false
+        var props: [Transform] = []
+        var refs: [(UInt32, Int)] = []
+        while let box = try next(&children) {
+            if box.kind == fourCC("pitm") {
+                let (v, flags, start) = try splitFullbox(bytes, start: box.start, end: box.end)
+                guard primary == nil, flags == 0, v <= 1 else { throw invalid("invalid pitm") }
+                var pos = start
+                primary = v == 0 ? UInt32(try takeU16(bytes, &pos, end: box.end))
+                                 : try takeU32(bytes, &pos, end: box.end)
+            } else if box.kind == fourCC("iprp") {
+                guard !iprp else { throw invalid("duplicate iprp") }
+                iprp = true
+                var properties = BoxIter(bytes: bytes, start: box.start, end: box.end, base: 0)
+                while let child = try next(&properties) {
+                    if child.kind == fourCC("ipma") {
+                        try parseIpma(bytes, box: child, budget: &remainingAssociations, associations: &refs)
+                    } else if child.kind == fourCC("ipco") {
+                        guard !ipco else { throw invalid("duplicate ipco") }
+                        ipco = true
+                        var container = BoxIter(bytes: bytes, start: child.start, end: child.end, base: 0)
+                        while let p = try next(&container) {
+                            guard props.count < 4096 else { throw invalid("orientation property limit") }
+                            if p.kind == fourCC("irot") || p.kind == fourCC("imir") {
+                                guard p.end - p.start == 1 else { throw invalid("invalid transform size") }
+                                let value = bytes[p.start]
+                                props.append(p.kind == fourCC("irot") ? .rotation(value) : .mirror(value))
+                            } else {
+                                props.append(.other)
+                            }
+                        }
+                    } else {
+                        throw invalid("unexpected iprp child")
+                    }
+                }
+            }
+        }
+        guard let primary else { throw invalid("missing pitm") }
+        var result = Orientation()
+        for (id, index) in refs where id == primary && index < props.count {
+            switch props[index] {
+            case .rotation(let angle): result.rotate(angle)
+            case .mirror(let axis): result.mirror(axis)
+            case .other: break
+            }
+        }
+        return result
+    }
+
+    private static func parseIpma(
+        _ bytes: [UInt8], box: BmffBox, budget: inout Int, associations: inout [(UInt32, Int)]
+    ) throws {
+        let (v, flags, start) = try splitFullbox(bytes, start: box.start, end: box.end)
+        var cur = start
+        let count = try takeU32(bytes, &cur, end: box.end)
+        let minEntry = v == 0 ? 3 : 5
+        guard count <= (box.end - cur) / minEntry, count <= budget, budget == .max || v <= 1 else {
+            throw invalid("ipma entry count exceeds box size or scan limit")
+        }
+        let wide = flags & 1 != 0
+        for _ in 0..<count {
+            guard budget > 0 else { throw invalid("orientation association limit") }
+            let item = v == 0 ? UInt32(try takeU16(bytes, &cur, end: box.end))
+                              : try takeU32(bytes, &cur, end: box.end)
+            let n = Int(try takeU8(bytes, &cur, end: box.end))
+            guard n <= (box.end - cur) / (wide ? 2 : 1), n < budget else { throw invalid("invalid ipma association count") }
+            budget -= n + 1
+            for _ in 0..<n {
+                let index: UInt16 = wide ? try takeU16(bytes, &cur, end: box.end) & 0x7fff
+                                         : UInt16(try takeU8(bytes, &cur, end: box.end) & 0x7f)
+                if index != 0 { associations.append((item, Int(index) - 1)) }
             }
         }
     }
@@ -475,7 +604,7 @@ public enum AvifLimits: Sendable {
         var out: [UInt8] = []
         for ext in extents {
             let r = try sliceRange(ext)
-            if out.count + r.count > maxLen { throw tooLarge() }
+            if r.count > maxLen - out.count { throw tooLarge() }
             out.append(contentsOf: bytes[r])
         }
         return out
@@ -525,7 +654,7 @@ public enum AvifLimits: Sendable {
                 spatialId = 0
             }
             let obuSize = hasSize ? try readLEB128(data, &pos) : (data.count - pos)
-            guard pos + obuSize <= data.count else { throw invalid("truncated AV1 OBU") }
+            guard obuSize <= data.count - pos else { throw invalid("truncated AV1 OBU") }
             let payloadStart = pos
             let payloadEnd = pos + obuSize
             pos = payloadEnd
@@ -579,7 +708,9 @@ public enum AvifLimits: Sendable {
 
         mutating func skip(_ n: Int) throws {
             let (next, ov) = bitPos.addingReportingOverflow(n)
-            guard !ov && next <= (end - base) * 8 else { throw AvifLimits.invalid("truncated AV1 header") }
+            guard !ov, next >= 0, UInt64(next) <= UInt64(end - base) * 8 else {
+                throw AvifLimits.invalid("truncated AV1 header")
+            }
             bitPos = next
         }
 
@@ -844,36 +975,57 @@ public enum ImageHeaderValidator: Sendable {
     }
 
     public static func check(_ bytes: [UInt8], limits: ImageLimits = .new()) throws {
+        if bytes.starts(with: OpenEXR.signature) {
+            throw ImageLoadError("unsupported image format (web accepts only formats Chrome decodes)")
+        }
+        _ = try probeDimensions(bytes, limits: limits)
+    }
+
+    private typealias Dimensions = (UInt32, UInt32)
+
+    /// Return the largest validated declared image, including nested frames and icon entries.
+    internal static func probeDimensions(_ bytes: [UInt8], limits: ImageLimits) throws -> (UInt32, UInt32) {
+        if bytes.starts(with: OpenEXR.signature) {
+            return try OpenEXR.header(bytes, limits: limits).dimensions
+        }
+        if bytes.starts(with: KTX2Codec.signature) {
+            do { return try KTX2Codec.probe(bytes, limits: limits) }
+            catch { throw ImageLoadError(String(describing: error)) }
+        }
         if bytes.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-            try checkPNG(bytes, limits: limits)
+            return try checkPNG(bytes, limits: limits)
         } else if bytes.starts(with: [0xff, 0xd8]) {
-            try checkJPEG(bytes, limits: limits)
+            return try checkJPEG(bytes, limits: limits)
         } else if bytes.starts(with: [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || bytes.starts(with: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]) {
-            try checkGIF(bytes, limits: limits)
+            return try checkGIF(bytes, limits: limits)
         } else if bytes.count >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
                     && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
-            try checkWebP(bytes, limits: limits)
+            return try checkWebP(bytes, limits: limits)
         } else if bytes.starts(with: [0x42, 0x4d]) {
-            try checkBMP(bytes, limits: limits)
+            return try checkBMP(bytes, limits: limits)
         } else if isICO(bytes) {
-            try checkICO(bytes, limits: limits)
+            return try checkICO(bytes, limits: limits)
         } else if let kind = avifKind(bytes) {
             switch kind {
             case .still:
-                _ = try AvifLimits.inspect(bytes, limits: limits)
+                return try AvifLimits.inspectWithDimensions(bytes, limits: limits).dimensions
             case .sequence:
-                try checkAvis(bytes, limits: limits)
+                return try checkAvis(bytes, limits: limits)
             }
         } else if bytes.starts(with: [0xff, 0x0a]) {
-            try checkJXLCodestream(bytes, limits: limits)
+            return try checkJXLCodestream(bytes, limits: limits)
         } else if bytes.starts(with: jxlContainerSig) {
-            try checkJXLContainer(bytes, limits: limits)
+            return try checkJXLContainer(bytes, limits: limits)
         } else {
             throw ImageLoadError("unsupported image format (web accepts only formats Chrome decodes)")
         }
     }
 
-    private static func checkDimensions(_ w: UInt32, _ h: UInt32, limits: ImageLimits) throws {
+    private static func largest(_ a: Dimensions, _ b: Dimensions) -> Dimensions {
+        UInt64(b.0) * UInt64(b.1) > UInt64(a.0) * UInt64(a.1) ? b : a
+    }
+
+    private static func checkDimensions(_ w: UInt32, _ h: UInt32, limits: ImageLimits) throws -> Dimensions {
         if w == 0 || h == 0 {
             throw ImageLoadError("\(w)×\(h) has zero dimension")
         }
@@ -883,9 +1035,10 @@ public enum ImageHeaderValidator: Sendable {
         if !limits.fits(width: w, height: h, bytesPerPixel: 4) {
             throw ImageLoadError("\(w)×\(h) exceeds maximum decoded size")
         }
+        return (w, h)
     }
 
-    private static func checkPNG(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkPNG(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         guard bytes.count >= 24 else { throw ImageLoadError("invalid PNG header") }
         let ihdrLen = readBE32Arr(bytes, 8)
         guard ihdrLen == 13 && fourCCAt(bytes, 12) == fourCC("IHDR") else {
@@ -893,10 +1046,10 @@ public enum ImageHeaderValidator: Sendable {
         }
         let w = readBE32Arr(bytes, 16)
         let h = readBE32Arr(bytes, 20)
-        try checkDimensions(w, h, limits: limits)
+        return try checkDimensions(w, h, limits: limits)
     }
 
-    private static func checkJPEG(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkJPEG(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid JPEG header")
         var i = 2
         while i < bytes.count {
@@ -916,8 +1069,7 @@ public enum ImageHeaderValidator: Sendable {
                 guard len >= 8 else { throw invalid }
                 let h = UInt32((UInt16(bytes[i + 3]) << 8) | UInt16(bytes[i + 4]))
                 let w = UInt32((UInt16(bytes[i + 5]) << 8) | UInt16(bytes[i + 6]))
-                try checkDimensions(w, h, limits: limits)
-                return
+                return try checkDimensions(w, h, limits: limits)
             default:
                 guard i + 2 <= bytes.count else { throw invalid }
                 let len = Int((UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1]))
@@ -928,48 +1080,48 @@ public enum ImageHeaderValidator: Sendable {
         throw invalid
     }
 
-    private static func checkGIF(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkGIF(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid GIF header")
         guard bytes.count >= 10 else { throw invalid }
         let w = UInt32(UInt16(bytes[6]) | (UInt16(bytes[7]) << 8))
         let h = UInt32(UInt16(bytes[8]) | (UInt16(bytes[9]) << 8))
-        try checkDimensions(w, h, limits: limits)
-        guard bytes.count >= 13 else { return }
+        let dimensions = try checkDimensions(w, h, limits: limits)
+        guard bytes.count >= 13 else { return dimensions }
         let packed = bytes[10]
         var i = 13
         if (packed & 0x80) != 0 {
             let gct = 3 << (Int(packed & 0x07) + 1)
-            guard i + gct <= bytes.count else { return }
+            guard i + gct <= bytes.count else { return dimensions }
             i += gct
         }
         while i < bytes.count {
             let tag = bytes[i]
             if tag == 0x21 {
                 i += 2
-                guard i <= bytes.count else { return }
+                guard i <= bytes.count else { return dimensions }
                 while i < bytes.count {
                     let n = Int(bytes[i])
                     i += 1
                     if n == 0 { break }
-                    if i + n > bytes.count { return }
+                    if i + n > bytes.count { return dimensions }
                     i += n
                 }
             } else if tag == 0x2c {
                 guard i + 10 <= bytes.count else { throw invalid }
                 let fw = UInt32(UInt16(bytes[i + 5]) | (UInt16(bytes[i + 6]) << 8))
                 let fh = UInt32(UInt16(bytes[i + 7]) | (UInt16(bytes[i + 8]) << 8))
-                try checkDimensions(fw, fh, limits: limits)
-                return
+                return largest(dimensions, try checkDimensions(fw, fh, limits: limits))
             } else {
                 break
             }
         }
+        return dimensions
     }
 
-    private static func readRiffChunk(_ bytes: [UInt8], start: Int, end: Int) -> (fourcc: UInt32, payloadStart: Int, payloadEnd: Int, next: Int)? {
-        guard start + 8 <= end else { return nil }
+    internal static func readRiffChunk(_ bytes: [UInt8], start: Int, end: Int) -> (fourcc: UInt32, payloadStart: Int, payloadEnd: Int, next: Int)? {
+        guard start >= 0, end <= bytes.count, end - start >= 8 else { return nil }
         let cc = fourCCAt(bytes, start)
-        let size = Int(readLE32Arr(bytes, start + 4))
+        let size = Int(clamping: readLE32Arr(bytes, start + 4))
         let payloadStart = start + 8
         let avail = end - payloadStart
         let payloadEnd = payloadStart + min(size, avail)
@@ -977,33 +1129,34 @@ public enum ImageHeaderValidator: Sendable {
         return (cc, payloadStart, payloadEnd, max(payloadEnd, next))
     }
 
-    private static func checkWebP(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkWebP(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid WebP header")
         guard let first = readRiffChunk(bytes, start: 12, end: bytes.count) else { throw invalid }
         if first.fourcc == fourCC("VP8 ") {
-            try checkVP8(bytes, start: first.payloadStart, end: first.payloadEnd, limits: limits)
+            return try checkVP8(bytes, start: first.payloadStart, end: first.payloadEnd, limits: limits)
         } else if first.fourcc == fourCC("VP8L") {
-            try checkVP8L(bytes, start: first.payloadStart, end: first.payloadEnd, limits: limits)
+            return try checkVP8L(bytes, start: first.payloadStart, end: first.payloadEnd, limits: limits)
         } else if first.fourcc == fourCC("VP8X") {
-            try checkVP8X(bytes, start: first.payloadStart, end: first.payloadEnd, limits: limits)
+            var dimensions = try checkVP8X(bytes, start: first.payloadStart, end: first.payloadEnd, limits: limits)
             var pos = first.next
             while let chunk = readRiffChunk(bytes, start: pos, end: bytes.count) {
                 if chunk.fourcc == fourCC("VP8 ") {
-                    try checkVP8(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits)
+                    dimensions = largest(dimensions, try checkVP8(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits))
                 } else if chunk.fourcc == fourCC("VP8L") {
-                    try checkVP8L(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits)
+                    dimensions = largest(dimensions, try checkVP8L(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits))
                 } else if chunk.fourcc == fourCC("ANMF") {
-                    try checkWebPANMF(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits)
+                    dimensions = largest(dimensions, try checkWebPANMF(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits))
                 }
                 if chunk.next <= pos { break }
                 pos = chunk.next
             }
+            return dimensions
         } else {
             throw invalid
         }
     }
 
-    private static func checkVP8(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws {
+    private static func checkVP8(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid WebP VP8 header")
         guard end - start >= 10, (bytes[start] & 1) == 0,
               bytes[start + 3] == 0x9d, bytes[start + 4] == 0x01, bytes[start + 5] == 0x2a else {
@@ -1011,52 +1164,53 @@ public enum ImageHeaderValidator: Sendable {
         }
         let w = UInt32((UInt16(bytes[start + 6]) | (UInt16(bytes[start + 7]) << 8)) & 0x3fff)
         let h = UInt32((UInt16(bytes[start + 8]) | (UInt16(bytes[start + 9]) << 8)) & 0x3fff)
-        try checkDimensions(w, h, limits: limits)
+        return try checkDimensions(w, h, limits: limits)
     }
 
-    private static func checkVP8L(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws {
+    private static func checkVP8L(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid WebP VP8L header")
         guard end - start >= 5, bytes[start] == 0x2f else { throw invalid }
         let bits = readLE32Arr(bytes, start + 1)
         let w = (bits & 0x3fff) + 1
         let h = ((bits >> 14) & 0x3fff) + 1
-        try checkDimensions(w, h, limits: limits)
+        return try checkDimensions(w, h, limits: limits)
     }
 
-    private static func checkVP8X(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws {
+    private static func checkVP8X(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Dimensions {
         guard end - start >= 10 else { throw ImageLoadError("invalid WebP VP8X header") }
         let w = 1 + u24LE(bytes, start + 4)
         let h = 1 + u24LE(bytes, start + 7)
-        try checkDimensions(w, h, limits: limits)
+        return try checkDimensions(w, h, limits: limits)
     }
 
-    private static func checkWebPANMF(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws {
+    private static func checkWebPANMF(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Dimensions {
         guard end - start >= 16 else { throw ImageLoadError("invalid WebP ANMF chunk") }
         let w = 1 + u24LE(bytes, start + 6)
         let h = 1 + u24LE(bytes, start + 9)
-        try checkDimensions(w, h, limits: limits)
+        var dimensions = try checkDimensions(w, h, limits: limits)
         var pos = start + 16
         while let chunk = readRiffChunk(bytes, start: pos, end: end) {
             if chunk.fourcc == fourCC("VP8 ") {
-                try checkVP8(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits)
+                dimensions = largest(dimensions, try checkVP8(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits))
             } else if chunk.fourcc == fourCC("VP8L") {
-                try checkVP8L(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits)
+                dimensions = largest(dimensions, try checkVP8L(bytes, start: chunk.payloadStart, end: chunk.payloadEnd, limits: limits))
             }
             if chunk.next <= pos { break }
             pos = chunk.next
         }
+        return dimensions
     }
 
     private static func u24LE(_ bytes: [UInt8], _ i: Int) -> UInt32 {
         UInt32(bytes[i]) | (UInt32(bytes[i + 1]) << 8) | (UInt32(bytes[i + 2]) << 16)
     }
 
-    private static func checkBMP(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkBMP(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         guard bytes.count >= 14 else { throw ImageLoadError("invalid BMP header") }
-        try checkBMPDIB(bytes, start: 14, end: bytes.count, icoHalvedHeight: false, limits: limits)
+        return try checkBMPDIB(bytes, start: 14, end: bytes.count, icoHalvedHeight: false, limits: limits)
     }
 
-    private static func checkBMPDIB(_ bytes: [UInt8], start: Int, end: Int, icoHalvedHeight: Bool, limits: ImageLimits) throws {
+    private static func checkBMPDIB(_ bytes: [UInt8], start: Int, end: Int, icoHalvedHeight: Bool, limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid BMP header")
         guard end - start >= 4 else { throw invalid }
         let size = readLE32Arr(bytes, start)
@@ -1077,33 +1231,35 @@ public enum ImageHeaderValidator: Sendable {
             throw invalid
         }
         if icoHalvedHeight { h /= 2 }
-        try checkDimensions(w, h, limits: limits)
+        return try checkDimensions(w, h, limits: limits)
     }
 
-    private static func isICO(_ bytes: [UInt8]) -> Bool {
+    internal static func isICO(_ bytes: [UInt8]) -> Bool {
         bytes.count >= 6 && bytes[0] == 0 && bytes[1] == 0 && (bytes[2] == 1 || bytes[2] == 2) && bytes[3] == 0
     }
 
-    private static func checkICO(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkICO(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid ICO header")
         let count = Int(UInt16(bytes[4]) | (UInt16(bytes[5]) << 8))
         guard count > 0 else { throw invalid }
         let (dirBytes, ov1) = count.multipliedReportingOverflow(by: 16)
         let (dirEnd, ov2) = dirBytes.addingReportingOverflow(6)
         guard !ov1 && !ov2 && dirEnd <= bytes.count else { throw invalid }
+        var dimensions: Dimensions = (1, 1)
         for idx in 0..<count {
             let entry = 6 + idx * 16
-            let size = Int(readLE32Arr(bytes, entry + 8))
-            let offset = Int(readLE32Arr(bytes, entry + 12))
+            guard let size = Int(exactly: readLE32Arr(bytes, entry + 8)),
+                  let offset = Int(exactly: readLE32Arr(bytes, entry + 12)) else { throw invalid }
             guard size > 0 else { throw invalid }
             let (end, ov) = offset.addingReportingOverflow(size)
             guard !ov && end <= bytes.count else { throw invalid }
             if end - offset >= 8 && bytes[offset..<(offset + 8)].elementsEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-                try checkPNG(Array(bytes[offset..<end]), limits: limits)
+                dimensions = largest(dimensions, try checkPNG(Array(bytes[offset..<end]), limits: limits))
             } else {
-                try checkBMPDIB(bytes, start: offset, end: end, icoHalvedHeight: true, limits: limits)
+                dimensions = largest(dimensions, try checkBMPDIB(bytes, start: offset, end: end, icoHalvedHeight: true, limits: limits))
             }
         }
+        return dimensions
     }
 
     private enum AvifKind { case still, sequence }
@@ -1137,7 +1293,8 @@ public enum ImageHeaderValidator: Sendable {
         } else if size32 < 8 {
             throw invalid
         } else {
-            let (e, ov) = pos.addingReportingOverflow(Int(size32))
+            guard let size = Int(exactly: size32) else { throw invalid }
+            let (e, ov) = pos.addingReportingOverflow(size)
             guard !ov && e <= limit else { throw invalid }
             payloadStart = pos + 8
             end = e
@@ -1145,8 +1302,9 @@ public enum ImageHeaderValidator: Sendable {
         return (kind, payloadStart, end, end)
     }
 
-    private static func checkAvis(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkAvis(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid AVIF sequence header")
+        var dimensions: Dimensions = (1, 1)
         var pos = 0
         var sawFtyp = false
         var sawMeta = false
@@ -1167,22 +1325,26 @@ public enum ImageHeaderValidator: Sendable {
                     throw ImageLoadError("AVIF sequence metadata exceeds header scan limit")
                 }
                 sawMeta = true
-                try checkAvisMeta(bytes, start: box.start, end: box.end, limits: limits)
+                dimensions = largest(dimensions, try checkAvisMeta(bytes, start: box.start, end: box.end, limits: limits))
             } else if box.kind == fourCC("moov") {
                 if sawMoov { throw invalid }
                 if box.next > maxAvisScanBytes {
                     throw ImageLoadError("AVIF sequence metadata exceeds header scan limit")
                 }
                 sawMoov = true
-                validAv01Tracks = try checkAvisMoov(bytes, start: box.start, end: box.end, limits: limits)
+                let (tracks, movie) = try checkAvisMoov(bytes, start: box.start, end: box.end, limits: limits)
+                validAv01Tracks = tracks
+                dimensions = largest(dimensions, movie)
             }
         }
         guard sawMoov && validAv01Tracks > 0 else {
             throw ImageLoadError("AVIF sequence metadata missing or beyond header scan limit")
         }
+        return dimensions
     }
 
-    private static func checkAvisMeta(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws {
+    private static func checkAvisMeta(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Dimensions {
+        var dimensions: Dimensions = (1, 1)
         let invalid = ImageLoadError("invalid AVIF sequence meta box")
         guard end - start >= 4, bytes[start] == 0, bytes[start + 1] == 0, bytes[start + 2] == 0, bytes[start + 3] == 0 else {
             throw invalid
@@ -1204,13 +1366,14 @@ public enum ImageHeaderValidator: Sendable {
                                       bytes[prop.start + 2] == 0, bytes[prop.start + 3] == 0 else { throw invalid }
                                 let w = readBE32Arr(bytes, prop.start + 4)
                                 let h = readBE32Arr(bytes, prop.start + 8)
-                                try checkDimensions(w, h, limits: limits)
+                                dimensions = largest(dimensions, try checkDimensions(w, h, limits: limits))
                             }
                         }
                     }
                 }
             }
         }
+        return dimensions
     }
 
     private static func checkAvisDuration(timescale: UInt32, duration: UInt64) throws {
@@ -1244,7 +1407,8 @@ public enum ImageHeaderValidator: Sendable {
         return (ts, finite)
     }
 
-    private static func checkAvisMoov(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Int {
+    private static func checkAvisMoov(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> (Int, Dimensions) {
+        var dimensions: Dimensions = (1, 1)
         let invalid = ImageLoadError("invalid AVIF sequence moov box")
         var pos = start
         var validAv01Tracks = 0
@@ -1254,15 +1418,17 @@ public enum ImageHeaderValidator: Sendable {
                 let (ts, finite) = try readBmffTimescaleDuration(bytes, start: box.start, end: box.end, invalid: invalid)
                 if let dur = finite { try checkAvisDuration(timescale: ts, duration: dur) }
             } else if box.kind == fourCC("trak") {
-                if try checkAvisTrack(bytes, start: box.start, end: box.end, limits: limits) {
+                if let track = try checkAvisTrack(bytes, start: box.start, end: box.end, limits: limits) {
                     validAv01Tracks += 1
+                    dimensions = largest(dimensions, track)
                 }
             }
         }
-        return validAv01Tracks
+        return (validAv01Tracks, dimensions)
     }
 
-    private static func checkAvisTrack(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Bool {
+    private static func checkAvisTrack(_ bytes: [UInt8], start: Int, end: Int, limits: ImageLimits) throws -> Dimensions? {
+        var dimensions: Dimensions = (1, 1)
         let invalid = ImageLoadError("invalid AVIF sequence track")
         var pos = start
         var timescale: UInt32?
@@ -1286,7 +1452,7 @@ public enum ImageHeaderValidator: Sendable {
                 if wFP != 0 || hFP != 0 {
                     let w = (wFP > UInt32.max - 0xffff ? UInt32.max : wFP + 0xffff) >> 16
                     let h = (hFP > UInt32.max - 0xffff ? UInt32.max : hFP + 0xffff) >> 16
-                    try checkDimensions(w, h, limits: limits)
+                    dimensions = largest(dimensions, try checkDimensions(w, h, limits: limits))
                 }
             } else if box.kind == fourCC("mdia") {
                 var mp = box.start
@@ -1302,7 +1468,7 @@ public enum ImageHeaderValidator: Sendable {
                         while let n = try readBmffBox(bytes, pos: np, end: m.end, invalid: invalid) {
                             np = n.next
                             if n.kind == fourCC("stbl") {
-                                try checkAvisStbl(bytes, start: n.start, end: n.end, hasAv01: &hasAv01, stszFrames: &stszFrames, stts: &stts, limits: limits)
+                                try checkAvisStbl(bytes, start: n.start, end: n.end, hasAv01: &hasAv01, dimensions: &dimensions, stszFrames: &stszFrames, stts: &stts, limits: limits)
                             }
                         }
                     }
@@ -1310,7 +1476,7 @@ public enum ImageHeaderValidator: Sendable {
             }
         }
 
-        guard hasAv01 else { return false }
+        guard hasAv01 else { return nil }
         guard let ts = timescale, let frames = stszFrames, let (sttsFrames, totalTicks) = stts else {
             throw invalid
         }
@@ -1318,7 +1484,7 @@ public enum ImageHeaderValidator: Sendable {
             throw ImageLoadError("AVIF sequence exceeds \(maxAvisFrames) frame limit")
         }
         try checkAvisDuration(timescale: ts, duration: totalTicks)
-        return true
+        return dimensions
     }
 
     private static func checkAvisStbl(
@@ -1326,6 +1492,7 @@ public enum ImageHeaderValidator: Sendable {
         start: Int,
         end: Int,
         hasAv01: inout Bool,
+        dimensions: inout Dimensions,
         stszFrames: inout UInt32?,
         stts: inout (UInt32, UInt64)?,
         limits: ImageLimits
@@ -1343,7 +1510,7 @@ public enum ImageHeaderValidator: Sendable {
                         guard e.end - e.start >= 28 else { throw invalid }
                         let w = UInt32((UInt16(bytes[e.start + 24]) << 8) | UInt16(bytes[e.start + 25]))
                         let h = UInt32((UInt16(bytes[e.start + 26]) << 8) | UInt16(bytes[e.start + 27]))
-                        try checkDimensions(w, h, limits: limits)
+                        dimensions = largest(dimensions, try checkDimensions(w, h, limits: limits))
                         hasAv01 = true
                     }
                 }
@@ -1420,7 +1587,7 @@ public enum ImageHeaderValidator: Sendable {
         }
     }
 
-    private static func checkJXLCodestream(_ bytes: [UInt8], start: Int = 0, end: Int? = nil, limits: ImageLimits) throws {
+    private static func checkJXLCodestream(_ bytes: [UInt8], start: Int = 0, end: Int? = nil, limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid JPEG XL header")
         let limit = end ?? bytes.count
         guard limit - start >= 2 && bytes[start] == 0xff && bytes[start + 1] == 0x0a else { throw invalid }
@@ -1455,10 +1622,10 @@ public enum ImageHeaderValidator: Sendable {
         default: xsize = UInt64(ysize) * 2
         }
         let w = xsize <= UInt64(UInt32.max) ? UInt32(xsize) : UInt32.max
-        try checkDimensions(w, ysize, limits: limits)
+        return try checkDimensions(w, ysize, limits: limits)
     }
 
-    private static func checkJXLContainer(_ bytes: [UInt8], limits: ImageLimits) throws {
+    private static func checkJXLContainer(_ bytes: [UInt8], limits: ImageLimits) throws -> Dimensions {
         let invalid = ImageLoadError("invalid JPEG XL container")
         var pos = jxlContainerSig.count
         var version: UInt32?
@@ -1492,8 +1659,7 @@ public enum ImageHeaderValidator: Sendable {
                 throw invalid
             } else if box.kind == fourCC("jxlc") {
                 guard !sawJxlp else { throw invalid }
-                try checkJXLCodestream(bytes, start: box.start, end: box.end, limits: limits)
-                return
+                return try checkJXLCodestream(bytes, start: box.start, end: box.end, limits: limits)
             } else if box.kind == fourCC("jxlp") {
                 guard !sawLastJxlp && box.end - box.start >= 4 else { throw invalid }
                 sawJxlp = true
@@ -1529,13 +1695,12 @@ public enum ImageHeaderValidator: Sendable {
                     pendingJxlp[Int(idx)] = (chunk, isLast)
                 }
                 if codestreamLen >= 11 {
-                    try checkJXLCodestream(codestream, start: 0, end: codestreamLen, limits: limits)
-                    return
+                    return try checkJXLCodestream(codestream, start: 0, end: codestreamLen, limits: limits)
                 }
             }
         }
         guard codestreamLen > 0 else { throw invalid }
-        try checkJXLCodestream(codestream, start: 0, end: codestreamLen, limits: limits)
+        return try checkJXLCodestream(codestream, start: 0, end: codestreamLen, limits: limits)
     }
 }
 

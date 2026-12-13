@@ -68,6 +68,8 @@ static void check_pixels(Readback image) {
 typedef enum { idle, drain, loss } Scenario;
 typedef struct {
     RuneGLCompletion *queue;
+    RuneGLSurfaceTimer *timer;
+    uint64_t start_ns[2], end_ns[2];
     pthread_t owner;
     sem_t entered, release, delivered;
     atomic_int count;
@@ -80,6 +82,12 @@ static void observe(void *context, int completed) {
     Ticket *ticket = context;
     Check *c = ticket->check;
     require(!pthread_equal(pthread_self(), c->owner), "callback blocked the rendering thread");
+    if (completed && c->timer) {
+        int i = ticket->index;
+        require(rune_gl_surface_timer_result(c->timer, i, &c->start_ns[i], &c->end_ns[i]),
+                "missing timestamp pair on the callback thread");
+        require(c->end_ns[i] >= c->start_ns[i] && c->end_ns[i] != 0, "invalid GPU interval");
+    }
     if (ticket->index == 0 && c->scenario != drain) {
         require(sem_post(&c->entered) == 0, "enter first callback");
         int result;
@@ -114,14 +122,35 @@ static void exercise(RuneGL *device, SDL_Window *window, SDL_GLContext gl, int e
     c.queue = rune_gl_completion_create(device);
     require(c.queue != NULL, "create completion queue");
     Ticket tickets[] = {{&c, 0}, {&c, 1}};
+    GLint bits = 0;
+    if (epoxy_is_desktop_gl() && epoxy_gl_version() >= 44)
+        glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
+    GLuint saved = 0;
+    if (bits > 0) {
+        glGenBuffers(1, &saved);
+        glBindBuffer(GL_QUERY_BUFFER, saved);
+    }
+    c.timer = rune_gl_surface_timer_create(SDL_GL_GetProcAddress);
+    require((c.timer != NULL) == (bits > 0), "timestamp capability mismatch");
+    rune_gl_surface_timer_begin(c.timer, 0);
     Readback first = enqueue_pixels(0);
+    rune_gl_surface_timer_end(c.timer, 0);
     require(rune_gl_completion_submit(c.queue, &tickets[0], observe), "first submit");
     require(rune_gl_completion_needs_poll(c.queue) == !egl, "origin polling required only on GLX");
     if (scenario != drain) {
         wait_event(&c.entered, egl ? NULL : c.queue);
         check_pixels(first);
     }
+    rune_gl_surface_timer_begin(c.timer, 1);
     Readback second = enqueue_pixels(1);
+    rune_gl_surface_timer_end(c.timer, 1);
+    if (saved) {
+        GLint bound = 0;
+        glGetIntegerv(GL_QUERY_BUFFER_BINDING, &bound);
+        require((GLuint)bound == saved, "timestamp resolve changed query buffer binding");
+        glDeleteBuffers(1, &saved);
+    }
+    require(glGetError() == GL_NO_ERROR, "GL error resolving timestamp pairs");
     require(rune_gl_completion_submit(c.queue, &tickets[1], observe), "second submit");
     if (scenario == drain) {
         rune_gl_completion_destroy(c.queue, 0);
@@ -145,6 +174,10 @@ static void exercise(RuneGL *device, SDL_Window *window, SDL_GLContext gl, int e
         require(!rune_gl_completion_needs_poll(c.queue), "completed idle frame left an active poll");
         rune_gl_completion_destroy(c.queue, 0);
     }
+    if (scenario != loss && c.timer) {
+        require(c.end_ns[0] <= c.start_ns[1], "timestamp slots overlap or alias");
+    }
+    rune_gl_surface_timer_destroy(c.timer, scenario == loss);
     sem_destroy(&c.entered);
     sem_destroy(&c.release);
     sem_destroy(&c.delivered);
@@ -176,6 +209,6 @@ int main(int argc, char **argv) {
     rune_gl_abandon(device);
     SDL_DestroyWindow(window);
     SDL_Quit();
-    puts("PASS idle GPU completion, callback overlap, ordered drain and context-loss cancellation");
+    puts("PASS idle GPU completion, optional hardware timestamp pairs, callback overlap, ordered drain and context-loss cancellation");
     return 0;
 }

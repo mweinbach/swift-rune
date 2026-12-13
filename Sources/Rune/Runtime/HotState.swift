@@ -176,6 +176,7 @@ extension Runtime {
         }
 
         if let fk = snapshot.focusedKey {
+            pendingTxFocusScope = nil
             pendingTxFocusKey = fk
             focusedKey = fk
             focusVisible = snapshot.focusVisible
@@ -220,7 +221,7 @@ public struct HotIOError: Error, Sendable, Equatable, CustomStringConvertible {
 /// (`src/hot.rs::atomic_write` & `publish_snapshot`, commit `8705dbea5`).
 /// Failed writes return an error description instead of trapping so a live session keeps running.
 public enum HotSnapshotIO {
-    /// Writes `data` to `path` via a sibling `.tmp` file + atomic replacement.
+    /// Writes `data` to `path` by atomic replacement.
     public static func atomicWrite(path: String, data: Data) -> Result<Void, HotIOError> {
         #if os(WASI)
         return .failure(HotIOError("\(path): filesystem writes unsupported on WASI"))
@@ -231,24 +232,13 @@ public enum HotSnapshotIO {
             return .failure(HotIOError("\(path): is a directory"))
         }
         let parent = destURL.deletingLastPathComponent()
-        let tempURL = destURL.deletingPathExtension().appendingPathExtension("tmp")
         do {
-            if !parent.path.isEmpty {
-                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            }
-            try data.write(to: tempURL)
-            var destIsDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: destURL.path, isDirectory: &destIsDir) {
-                if destIsDir.boolValue {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    return .failure(HotIOError("\(path): is a directory"))
-                }
-                try FileManager.default.removeItem(at: destURL)
-            }
-            try FileManager.default.moveItem(at: tempURL, to: destURL)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            // Foundation writes a unique sibling and performs a replacement
+            // rename. Existing readers keep seeing the last complete file.
+            try data.write(to: destURL, options: .atomic)
             return .success(())
         } catch {
-            try? FileManager.default.removeItem(at: tempURL)
             return .failure(HotIOError("\(path): \(error.localizedDescription)"))
         }
         #endif
@@ -265,23 +255,17 @@ public enum HotSnapshotIO {
         return .failure(HotIOError("\(pngPath): filesystem writes unsupported on WASI"))
         #else
         let pngURL = URL(fileURLWithPath: pngPath)
-        let tempPNG = pngURL.deletingPathExtension().appendingPathExtension("tmp.png")
-        let parent = tempPNG.deletingLastPathComponent()
+        let jsonPath = pngURL.deletingPathExtension().appendingPathExtension("json").path
+        guard pngURL.standardizedFileURL.path != URL(fileURLWithPath: jsonPath).standardizedFileURL.path else {
+            return .failure(HotIOError("Snapshot and metadata must use different paths"))
+        }
         do {
-            if !parent.path.isEmpty {
-                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            }
-            try frame.writePNG(to: tempPNG)
-            if FileManager.default.fileExists(atPath: pngURL.path) {
-                try FileManager.default.removeItem(at: pngURL)
-            }
-            try FileManager.default.moveItem(at: tempPNG, to: pngURL)
+            let data = try frame.pngData()
+            if case let .failure(error) = atomicWrite(path: pngPath, data: data) { return .failure(error) }
+            return atomicWrite(path: jsonPath, data: treeJSON)
         } catch {
-            try? FileManager.default.removeItem(at: tempPNG)
             return .failure(HotIOError("\(pngPath): \(error.localizedDescription)"))
         }
-        let jsonPath = pngURL.deletingPathExtension().appendingPathExtension("json").path
-        return atomicWrite(path: jsonPath, data: treeJSON)
         #endif
     }
 }

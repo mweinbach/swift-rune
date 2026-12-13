@@ -24,11 +24,12 @@ public enum ShapeTriangulate {
         let loops: ShapePlanar.Loops
         if !ShapePlanar.hasIntersectionsOrTouches(clean, eps: eps) {
             if clean.count == 1 {
+                guard abs(ShapePlanar.signedArea2(clean[0])) > eps * eps else { return ([], []) }
                 let pts = clean[0].map { Vec2(Float($0.x), Float($0.y)) }
                 let tris = Shape.triangulate(pts)
                 return (pts, tris)
             }
-            loops = classifyDisjointContours(clean, rule: rule)
+            loops = classifyDisjointContours(clean, rule: rule, eps2: eps * eps)
         } else {
             loops = ShapePlanar.extractBoundaryLoops(clean, rule: rule, eps: eps)
         }
@@ -154,37 +155,30 @@ public enum ShapeTriangulate {
             while dedup.count >= 2, let last = dedup.last, dist2(dedup[0], last) <= eps2 {
                 dedup.removeLast()
             }
-            if dedup.count >= 3 {
-                if abs(ShapePlanar.signedArea2(dedup)) > eps2 {
-                    out.append(dedup)
-                } else {
-                    // Self-intersecting symmetric contours (e.g. bowties) can have zero net signed
-                    // area while still bounding non-degenerate filled lobes. Keep if non-collinear.
-                    let p0 = dedup[0]
-                    let p1 = dedup[1]
-                    var nonCollinear = false
-                    for k in 2..<dedup.count {
-                        if abs(ShapePlanar.cross2(p0, p1, dedup[k])) > eps2 {
-                            nonCollinear = true
-                            break
-                        }
-                    }
-                    if nonCollinear {
-                        out.append(dedup)
-                    }
-                }
+            if dedup.count >= 3 && !isCollinear(dedup, eps: eps) {
+                out.append(dedup)
             }
         }
         return out
     }
 
-    private static func classifyDisjointContours(_ contours: [[Point2D]], rule: FillRule) -> ShapePlanar.Loops {
+    // A bowtie can have zero signed area but still enclose two filled lobes.
+    // Test the distance to a long baseline, independent of the first edge's length.
+    private static func isCollinear(_ points: [Point2D], eps: Double) -> Bool {
+        let a = points[0]
+        guard let b = points.dropFirst().max(by: { dist2(a, $0) < dist2(a, $1) }),
+              let c = points.max(by: { dist2(b, $0) < dist2(b, $1) }) else { return true }
+        let length = hypot(c.x - b.x, c.y - b.y)
+        return length <= eps || points.allSatisfy { abs(ShapePlanar.cross2(b, c, $0)) <= eps * length }
+    }
+
+    private static func classifyDisjointContours(_ contours: [[Point2D]], rule: FillRule, eps2: Double) -> ShapePlanar.Loops {
         let areas = contours.map { ShapePlanar.signedArea2($0) }
         var vertices: [Point2D] = []
         var outers: [[Int]] = []
         var holes: [[Int]] = []
 
-        for (i, c) in contours.enumerated() {
+        for (i, c) in contours.enumerated() where abs(areas[i]) > eps2 {
             let probe = c[0]
             var wOut: Int32 = 0
             for (j, other) in contours.enumerated() where j != i {

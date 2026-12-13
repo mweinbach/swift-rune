@@ -199,6 +199,17 @@ public enum OutlineHinting: Sendable, Equatable, Hashable {
     case auto(ppem: Float)
     case vertical(ppem: Float)
 
+    public static func fromKey(_ bits: UInt64) -> Self {
+        guard bits != 0 else { return .none }
+        let ppem = Float(bitPattern: UInt32(truncatingIfNeeded: bits))
+        switch bits >> 32 {
+        case 0: return .trueType(ppem: ppem)
+        case 1: return .auto(ppem: ppem)
+        case 2: return .vertical(ppem: ppem)
+        default: return .none
+        }
+    }
+
     public func key() -> UInt64 {
         switch self {
         case .none:
@@ -244,11 +255,11 @@ public enum OutlineBuilder {
     static let sortMin = 4
     static let connectorBit: UInt32 = 1 << 8
 
-    private struct Quad {
+    struct Quad {
         var x0, y0, cx, cy, x1, y1: Double
     }
 
-    private struct Element {
+    struct Element {
         var q: Quad
         var code: UInt32
 
@@ -265,6 +276,20 @@ public enum OutlineBuilder {
         skew: Double = 0.0,
         upem: Float = 0.0
     ) -> BuiltOutline? where S.Element == OutlinePathCommand {
+        var texels: [SIMD4<UInt32>] = []
+        guard let built = buildInto(commands: commands, unit: unit, skew: skew, upem: upem, texels: &texels)
+        else { return nil }
+        return BuiltOutline(texels: texels, bbox: built.bbox, upem: built.upem)
+    }
+
+    static func buildInto<S: Sequence>(
+        commands: S,
+        unit: Double = 1.0,
+        skew: Double = 0.0,
+        upem: Float = 0.0,
+        texels: inout [SIMD4<UInt32>]
+    ) -> ExtractedOutline? where S.Element == OutlinePathCommand {
+        texels.removeAll(keepingCapacity: true)
         var ctrs = contours(commands, unit: unit, skew: skew)
         guard !ctrs.allSatisfy(\.isEmpty) else { return nil }
         if signedArea(ctrs) < 0 {
@@ -287,8 +312,8 @@ public enum OutlineBuilder {
             }
         }
         guard x1 >= x0 && y1 >= y0 else { return nil }
-        return BuiltOutline(
-            texels: bands(elements, y0: y0, y1: y1),
+        bands(elements, y0: y0, y1: y1, texels: &texels)
+        return ExtractedOutline(
             bbox: SIMD4<Float>(Float(x0), Float(y0), Float(x1), Float(y1)),
             upem: upem
         )
@@ -297,13 +322,20 @@ public enum OutlineBuilder {
     #if canImport(CoreText) && canImport(CoreGraphics)
     /// Extracts font-unit `OutlinePathCommand`s from a CoreText glyph (`CTFontCreatePathForGlyph`).
     public static func commands(font: CTFont, glyph: CGGlyph) -> [OutlinePathCommand] {
-        var cgPath = CTFontCreatePathForGlyph(font, glyph, nil)
-        guard let path = cgPath else { return [] }
+        var commands: [OutlinePathCommand] = []
+        self.commands(font: font, glyph: glyph, into: &commands)
+        return commands
+    }
+
+    static func commands(font: CTFont, glyph: CGGlyph, into storage: inout [OutlinePathCommand]) {
+        storage.removeAll(keepingCapacity: true)
+        guard let path = CTFontCreatePathForGlyph(font, glyph, nil) else { return }
         let upem = Double(CTFontGetUnitsPerEm(font))
         let fontSize = Double(CTFontGetSize(font))
         let toFontUnits = fontSize > 0 ? upem / fontSize : 1.0
 
         var out: [OutlinePathCommand] = []
+        swap(&out, &storage)
         path.applyWithBlock { elemPtr in
             let elem = elemPtr.pointee
             func pt(_ idx: Int) -> SIMD2<Double> {
@@ -325,8 +357,7 @@ public enum OutlineBuilder {
                 break
             }
         }
-        _ = { cgPath = nil }()
-        return out
+        swap(&out, &storage)
     }
     #endif
 
@@ -400,13 +431,18 @@ public enum OutlineBuilder {
         return out
     }
 
-    private static func cubicQuads(_ p: [SIMD2<Double>], into out: inout [Quad]) {
-        let tolerance = 0.1
+    static func cubicQuadError(_ p: [SIMD2<Double>]) -> Double {
         let dx = p[3].x - 3.0 * p[2].x + 3.0 * p[1].x - p[0].x
         let dy = p[3].y - 3.0 * p[2].y + 3.0 * p[1].y - p[0].y
-        let err = hypot(dx, dy) * 3.0.squareRoot() / 36.0
-        let n = min(16, max(1, Int(ceil(cbrt(err / tolerance)))))
+        return hypot(dx, dy) * 3.0.squareRoot() / 36.0
+    }
 
+    private static func cubicQuads(_ p: [SIMD2<Double>], into out: inout [Quad]) {
+        let needed = ceil(cbrt(cubicQuadError(p) / 0.1))
+        cubicQuads(p, parts: Int(min(16, max(1, needed))), into: &out)
+    }
+
+    static func cubicQuads(_ p: [SIMD2<Double>], parts n: Int, into out: inout [Quad]) {
         func at(_ t: Double) -> SIMD2<Double> {
             let u = 1.0 - t
             let w0 = u * u * u
@@ -450,7 +486,7 @@ public enum OutlineBuilder {
         }
     }
 
-    private static func signedArea(_ contours: [[Quad]]) -> Double {
+    static func signedArea(_ contours: [[Quad]]) -> Double {
         func cross(_ ax: Double, _ ay: Double, _ bx: Double, _ by: Double) -> Double {
             ax * by - ay * bx
         }
@@ -465,7 +501,7 @@ public enum OutlineBuilder {
         return sum / 6.0
     }
 
-    private static func reverse(_ contours: [[Quad]]) -> [[Quad]] {
+    static func reverse(_ contours: [[Quad]]) -> [[Quad]] {
         contours.map { c in
             c.reversed().map { q in
                 Quad(x0: q.x1, y0: q.y1, cx: q.cx, cy: q.cy, x1: q.x0, y1: q.y0)
@@ -473,7 +509,7 @@ public enum OutlineBuilder {
         }
     }
 
-    private static func code(x: Int32, y: Int32) -> UInt32 {
+    static func code(x: Int32, y: Int32) -> UInt32 {
         UInt32(bitPattern: (x + 1) | (y << 2))
     }
 
@@ -505,7 +541,7 @@ public enum OutlineBuilder {
         )
     }
 
-    private static func monotone(_ q: Quad, into out: inout [Quad]) {
+    static func monotone(_ q: Quad, into out: inout [Quad]) {
         let tx = extremumT(q.x0, q.cx, q.x1)
         let ty = extremumT(q.y0, q.cy, q.y1)
         let ts: [Double]
@@ -560,7 +596,7 @@ public enum OutlineBuilder {
         }
     }
 
-    private static func bands(_ elements: [Element], y0: Double, y1: Double) -> [SIMD4<UInt32>] {
+    private static func bands(_ elements: [Element], y0: Double, y1: Double, texels: inout [SIMD4<UInt32>]) {
         let n = elements.count
         var r = n <= targetPerBand ? 1 : min(maxBands, (n + targetPerBand - 1) / targetPerBand)
         let invH = (r > 1 && y1 > y0) ? Double(r) / (y1 - y0) : 0.0
@@ -583,8 +619,27 @@ public enum OutlineBuilder {
             }
         }
 
+        encodeBucketsInto(&buckets, elements: elements, y0: y0, invH: invH, texels: &texels)
+    }
+
+    static func encodeBuckets(
+        _ buckets: inout [[Int]], elements: [Element], y0: Double, invH: Double, capacity: Int = 0
+    ) -> [SIMD4<UInt32>] {
+        var texels: [SIMD4<UInt32>] = []
+        if capacity > 0 { texels.reserveCapacity(capacity) }
+        encodeBucketsInto(&buckets, elements: elements, y0: y0, invH: invH, texels: &texels)
+        return texels
+    }
+
+    private static func encodeBucketsInto(
+        _ buckets: inout [[Int]], elements: [Element], y0: Double, invH: Double,
+        texels: inout [SIMD4<UInt32>]
+    ) {
         @inline(__always) func bits(_ v: Double) -> UInt32 { Float(v).bitPattern }
-        var texels: [SIMD4<UInt32>] = [SIMD4<UInt32>(1, UInt32(r), bits(y0), bits(invH))]
+        let r = buckets.count
+        let count = buckets.reduce(1 + r) { $0 + 2 * $1.count }
+        if count > texels.capacity { texels.reserveCapacity(count) }
+        texels.append(SIMD4(1, UInt32(r), bits(y0), bits(invH)))
         texels.append(contentsOf: repeatElement(.zero, count: r))
 
         for b in 0..<r {
@@ -598,7 +653,6 @@ public enum OutlineBuilder {
                 texels.append(SIMD4<UInt32>(bits(e.q.x1), bits(e.q.y1), e.code, bits(e.xMax)))
             }
         }
-        return texels
     }
 }
 
@@ -607,7 +661,12 @@ public enum OutlineBuilder {
 public enum OutlineSupport: Sendable, Equatable {
     case untried
     case drawn
+    /// The CPU painter can fill masks in parallel but cannot emit a direct outline.
+    case masksOnly
     case unavailable
+
+    public var drawsOutlines: Bool { self == .untried || self == .drawn }
+    public var queuesFills: Bool { self == .masksOnly || self == .drawn }
 }
 
 /// An immutable copy-on-write view of the packed glyph curves used by a frame.
@@ -616,20 +675,37 @@ public enum OutlineSupport: Sendable, Equatable {
 public struct RenderOutlineAtlas: Sendable {
     public let storeID: UUID
     public let generation: UInt64
-    public let texels: [SIMD4<UInt32>]
+    let payload: OutlineAtlasPayload
+    public var texels: [SIMD4<UInt32>] { payload.materialized() }
     public let usedTexels: Int
     public let requestsLCD: Bool
+
+    init(storeID: UUID, generation: UInt64, texels: [SIMD4<UInt32>], usedTexels: Int,
+         requestsLCD: Bool, base: Int = 0, sources: OutlineSources? = nil) {
+        self.storeID = storeID
+        self.generation = generation
+        self.usedTexels = usedTexels
+        self.requestsLCD = requestsLCD
+        payload = OutlineAtlasPayload(base: base, values: texels, used: usedTexels, sources: sources)
+    }
 
     public func makeStore() -> OutlineStore { OutlineStore(snapshot: self) }
 }
 
 public final class OutlineStore: @unchecked Sendable {
     public static let width: UInt32 = 1024
-    public static let maxRows: UInt32 = 4096
+    public static let minRows: UInt32 = 4
+    static let activeSoftRows: UInt32 = 256
+    #if os(WASI)
+    public static let maxRows: UInt32 = 512
+    public static let maxGlyphs: Int = 12_288
+    #else
+    public static let maxRows: UInt32 = 2048
     /// Hard cap on entries in `OutlineStore.glyphs` (outlined glyphs + cached empty misses, upstream `971658ecd`).
-    public static let maxGlyphs: Int = 65_536
+    public static let maxGlyphs: Int = 32_768
+    #endif
     /// Cap on cached empty/`nil` entries pruned in place without invalidating live GPU outlines (`971658ecd`).
-    public static let maxEmptyGlyphs: Int = 16_384
+    public static let maxEmptyGlyphs: Int = 8_192
 
     public struct Key: Hashable, Sendable, Equatable {
         public var font: UInt64
@@ -674,12 +750,33 @@ public final class OutlineStore: @unchecked Sendable {
         case full
     }
 
-    private var texels: [SIMD4<UInt32>]
-    private var used: Int
+    private let storage: OutlineTexels
+    private var sources = OutlineSources()
+    private var used: Int { storage.used }
     private var glyphs: [Key: Glyph?] = [:]
     private var emptyGlyphs: Int = 0
-    private var hints: [[UInt32]: UInt32] = [:]
-    private var dirty: (UInt32, UInt32)?
+    /// All 11 floats live in the hash table. Keys compare the exact bit
+    /// patterns, including negative zero, without an extra array allocation.
+    private struct HintKey: Hashable {
+        let a, b, c, d, e, f, g, h, i, j, k: UInt32
+
+        init(_ v: [Double]) {
+            a = Float(v[0]).bitPattern
+            b = Float(v[1]).bitPattern
+            c = Float(v[2]).bitPattern
+            d = Float(v[3]).bitPattern
+            e = Float(v[4]).bitPattern
+            f = Float(v[5]).bitPattern
+            g = Float(v[6]).bitPattern
+            h = Float(v[7]).bitPattern
+            i = Float(v[8]).bitPattern
+            j = Float(v[9]).bitPattern
+            k = Float(v[10]).bitPattern
+        }
+
+        var bits: [UInt32] { [a, b, c, d, e, f, g, h, i, j, k] }
+    }
+    private var hints: [HintKey: UInt32] = [:]
     private var full: Bool = false
     /// Runtime maximum texture rows clamped by device texture size (`9d4b4636f`).
     public private(set) var maxTextureRows: UInt32 = OutlineStore.maxRows
@@ -687,8 +784,101 @@ public final class OutlineStore: @unchecked Sendable {
     var desktopCoverage = DesktopOutlineCoverageCache()
     #endif
     let storeID = UUID()
-    private(set) var generation: UInt64 = 0
+    public private(set) var generation: UInt64 = 0
     public private(set) var support: OutlineSupport = .untried
+
+    /// Diagram records and text share packed outline storage. The diagram
+    /// cap and reserved headroom keep an ineligible path from forcing a reset.
+    private var cachedDiagrams: DiagramPathCache?
+    public private(set) var diagramTexelsUsed = 0
+    public private(set) var maxDiagramTexels = 131_072
+
+    public var diagramCache: DiagramPathCache {
+        if let cachedDiagrams { return cachedDiagrams }
+        let cache = DiagramPathCache()
+        cachedDiagrams = cache
+        return cache
+    }
+
+    public var remainingTexels: Int {
+        max(0, Int(maxTextureRows * Self.width) - max(1, used))
+    }
+
+    public func hasHeadroom(_ neededTexels: Int, reserveTexels: Int) -> Bool {
+        let available = remainingTexels
+        guard neededTexels >= 0, neededTexels <= available else { return false }
+        return max(0, reserveTexels) <= available - neededTexels
+    }
+
+    public func setMaxDiagramTexels(_ limit: Int) {
+        maxDiagramTexels = max(0, limit)
+    }
+
+    public func hasDiagramTexelBudget(_ neededTexels: Int) -> Bool {
+        neededTexels >= 0 && neededTexels <= maxDiagramTexels - diagramTexelsUsed
+    }
+
+    func canResolve(_ spec: DiagramPathSpec, compiled: CompiledDiagramPath, budget: PathBudget) -> Bool {
+        let cache = cachedDiagrams ?? DiagramPathCache()
+        if cache.resident(spec, generation: generation, touch: false) != nil { return true }
+        let needed = compiled.stats.texelCount
+        return cache.canCache(spec, compiled) && cache.canTrackResident(spec)
+            && hasDiagramTexelBudget(needed) && hasHeadroom(needed, reserveTexels: budget.minStoreHeadroomTexels)
+    }
+
+    public func resolveDiagramPath(
+        _ spec: DiagramPathSpec, transform: DiagramPathTransform, budget: PathBudget = .default
+    ) -> DiagramPathResolution {
+        guard support.drawsOutlines else { return .fallback(.outlinesUnavailable) }
+        let scale: Float
+        switch spec.classifyPreflight(transform: transform, budget: budget) {
+        case .failure(let reason): return .fallback(reason)
+        case .success(let value): scale = value
+        }
+        let cache = diagramCache
+        if let hit = cache.resident(spec, generation: generation, touch: true) {
+            if let reason = hit.stats.rejection(bbox: hit.bbox, scale: scale, budget: budget) {
+                return .fallback(reason)
+            }
+            return .analytic(ResolvedAnalyticPath(record: hit.record, bbox: hit.bbox, scale: scale, stats: hit.stats))
+        }
+        if let reason = cache.lookupRejection(spec, budget: budget) { return .fallback(reason) }
+
+        let compiled: CompiledDiagramPath
+        let insert: Bool
+        if let hit = cache.lookupCompiled(spec) {
+            if let reason = hit.stats.rejection(bbox: hit.bbox, scale: scale, budget: budget) {
+                return .fallback(reason)
+            }
+            compiled = hit
+            insert = false
+        } else {
+            guard cache.canTrackResident(spec), cache.maxEntries > 0, diagramTexelsUsed < maxDiagramTexels else {
+                return .fallback(.outlineStoreCapacity)
+            }
+            cache.noteMiss()
+            switch OutlineBuilder.compileDiagramPath(spec, scale: scale, budget: budget) {
+            case .failure(let reason):
+                cache.recordRejection(spec, reason: reason, budget: budget)
+                return .fallback(reason)
+            case .success(let built):
+                compiled = built
+                insert = true
+            }
+        }
+        let needed = compiled.texels.count
+        guard (!insert || cache.canCache(spec, compiled)), cache.canTrackResident(spec),
+              hasDiagramTexelBudget(needed), hasHeadroom(needed, reserveTexels: budget.minStoreHeadroomTexels),
+              let record = push(compiled.texels, relative: true) else { return .fallback(.outlineStoreCapacity) }
+        sources.rememberDiagram(spec, scale: scale, budget: budget, at: record, count: needed)
+        diagramTexelsUsed += needed
+        if insert {
+            let admitted = cache.insertCompiled(spec, compiled: compiled)
+            assert(admitted)
+        }
+        cache.record(spec, generation: generation, index: record, compiled: compiled)
+        return .analytic(ResolvedAnalyticPath(record: record, bbox: compiled.bbox, scale: scale, stats: compiled.stats))
+    }
 
     /// Number of cached entries (outlines + empty misses).
     public var cachedGlyphCount: Int { glyphs.count }
@@ -698,6 +888,7 @@ public final class OutlineStore: @unchecked Sendable {
     /// Clamps the store's row ceiling to a device's maximum 2D texture dimension (`9d4b4636f`).
     public func setMaxTextureRows(_ rows: UInt32) {
         maxTextureRows = max(1, min(Self.maxRows, rows))
+        if used > Int(maxTextureRows * Self.width) { full = true }
     }
 
     private func pruneEmptyGlyphsIfNeeded() {
@@ -709,61 +900,96 @@ public final class OutlineStore: @unchecked Sendable {
     }
 
     public init() {
-        self.texels = Array(repeating: .zero, count: Int(Self.width))
-        self.used = 1
+        storage = OutlineTexels()
     }
 
     public init(texels: [SIMD4<UInt32>]) {
-        self.used = max(1, texels.count)
-        let width = Int(Self.width)
-        let count = ((used + width - 1) / width) * width
-        self.texels = texels
-        self.texels.append(contentsOf: repeatElement(.zero, count: count - texels.count))
+        storage = OutlineTexels(texels)
     }
 
     fileprivate init(snapshot: RenderOutlineAtlas) {
-        self.texels = snapshot.texels
-        self.used = snapshot.usedTexels
+        let values = snapshot.texels
+        storage = OutlineTexels(values, used: min(snapshot.usedTexels, values.count))
+    }
+
+    func nativeGlyph(_ key: Key, source: () -> NativeOutlinePath?) -> Found {
+        nativeGlyph(key) { _ in source() }
+    }
+
+    func nativeGlyph(_ key: Key, source: (inout [OutlinePathCommand]) -> NativeOutlinePath?) -> Found {
+        if let cached = glyphs[key] { return cached.map(Found.outline) ?? .empty }
+        return OutlineExtractionScratch.borrow { commands, texels in
+            guard let path = source(&commands),
+                  let built = OutlineBuilder.buildInto(commands: path.commands, upem: path.upem, texels: &texels)
+            else { return recordEmpty(key) }
+            let result = insertGlyphTexels(key, texels: texels, meta: built)
+            if case .outline(let glyph) = result {
+                sources.rememberGlyph(path, at: glyph.record, count: texels.count)
+            }
+            return result
+        }
     }
 
     public func glyph(_ key: Key, build: () -> BuiltOutline?) -> Found {
-        if let cached = glyphs[key] {
-            return cached.map(Found.outline) ?? .empty
-        }
-        guard let built = build() else {
-            pruneEmptyGlyphsIfNeeded()
-            if glyphs.count < Self.maxGlyphs {
-                glyphs[key] = .some(nil)
-                emptyGlyphs += 1
-            }
-            return .empty
-        }
+        if let cached = glyphs[key] { return cached.map(Found.outline) ?? .empty }
+        guard let built = build() else { return recordEmpty(key) }
+        return insertGlyphTexels(key, texels: built.texels, meta: .init(bbox: built.bbox, upem: built.upem))
+    }
+
+    func glyphWith(
+        _ key: Key,
+        scratch: inout [SIMD4<UInt32>],
+        build: (inout [SIMD4<UInt32>]) -> ExtractedOutline?
+    ) -> Found {
+        if let cached = glyphs[key] { return cached.map(Found.outline) ?? .empty }
+        guard let meta = build(&scratch) else { return recordEmpty(key) }
+        return insertGlyphTexels(key, texels: scratch, meta: meta)
+    }
+
+    private func recordEmpty(_ key: Key) -> Found {
         pruneEmptyGlyphsIfNeeded()
+        if glyphs.count < Self.maxGlyphs {
+            glyphs[key] = .some(nil)
+            emptyGlyphs += 1
+        }
+        syncTableBytes()
+        return .empty
+    }
+
+    private func insertGlyphTexels(_ key: Key, texels: [SIMD4<UInt32>], meta: ExtractedOutline) -> Found {
         if glyphs.count >= Self.maxGlyphs {
-            return .full
+            pruneEmptyGlyphsIfNeeded()
+            syncTableBytes()
+            if glyphs.count >= Self.maxGlyphs {
+                full = true
+                return .full
+            }
         }
-        guard let record = push(built.texels, relative: true) else {
-            return .full
-        }
-        let g = Glyph(record: record, bbox: built.bbox, upem: built.upem)
-        glyphs[key] = .some(g)
-        return .outline(g)
+        guard let record = push(texels, relative: true) else { return .full }
+        let glyph = Glyph(record: record, bbox: meta.bbox, upem: meta.upem)
+        glyphs[key] = .some(glyph)
+        syncTableBytes()
+        return .outline(glyph)
     }
 
     public func hint(_ values: [Double]) -> UInt32 {
         precondition(values.count == 11)
-        let bits = values.map { Float($0).bitPattern }
-        if let at = hints[bits] {
-            return at
-        }
-        let hintTexels = [
-            SIMD4<UInt32>(bits[0], bits[1], bits[2], bits[3]),
-            SIMD4<UInt32>(bits[4], bits[5], bits[6], bits[7]),
-            SIMD4<UInt32>(bits[8], bits[9], bits[10], 0),
-        ]
-        guard let at = push(hintTexels, relative: false) else { return 0 }
-        hints[bits] = at
+        let key = HintKey(values)
+        if let at = hints[key] { return at }
+        let bits = key.bits
+        guard let at = push(Self.hintTexels(bits), relative: false) else { return 0 }
+        hints[key] = at
+        syncTableBytes()
+        sources.rememberHint(bits, at: at)
         return at
+    }
+
+    static func hintTexels(_ bits: [UInt32]) -> [SIMD4<UInt32>] {
+        [
+            SIMD4(bits[0], bits[1], bits[2], bits[3]),
+            SIMD4(bits[4], bits[5], bits[6], bits[7]),
+            SIMD4(bits[8], bits[9], bits[10], 0),
+        ]
     }
 
     /// A native text tile may contain overhanging neighbors or combining marks.
@@ -786,137 +1012,173 @@ public final class OutlineStore: @unchecked Sendable {
             packed.append(SIMD4(f.record, f.hint, f.coverage, 0))
         }
         guard let record = push(packed, relative: false) else { return nil }
+        sources.rememberGroup(packed, at: record)
         let subpixel2D = tile.components.first(where: { OutlineCover.is2DSubpixelCoverage($0.fill.coverage) })?.fill.subpixel2D
             ?? tile.subpixel2D
         return OutlineFillParams(record: record, scale: 1, pen: .zero, coverage: 4, subpixel2D: subpixel2D)
     }
 
-    private func push(_ incoming: [SIMD4<UInt32>], relative: Bool) -> UInt32? {
-        // Texel 0 stays reserved even after `release()` emptied the store (upstream 72250ec39).
-        let at = max(used, 1)
-        let end = at + incoming.count
-        guard end <= Int(maxTextureRows * Self.width) else {
+    func push(_ incoming: [SIMD4<UInt32>], relative: Bool) -> UInt32? {
+        guard let address = storage.push(incoming, relative: relative, limitRows: maxTextureRows) else {
             full = true
             return nil
         }
-        let w = Int(Self.width)
-        if end > texels.count {
-            let aligned = ((end + w - 1) / w) * w
-            texels.append(contentsOf: repeatElement(.zero, count: aligned - texels.count))
-        }
-        for i in 0..<incoming.count {
-            texels[at + i] = incoming[i]
-        }
-        if relative, let first = incoming.first {
-            let bandCount = Int(first[1])
-            for idx in at..<(at + 1 + bandCount) {
-                texels[idx][0] &+= UInt32(at)
-            }
-        }
-        used = end
-        let rowStart = UInt32(at) / Self.width
-        let rowEnd = (UInt32(end) + Self.width - 1) / Self.width
-        if let d = dirty {
-            dirty = (min(d.0, rowStart), max(d.1, rowEnd))
-        } else {
-            dirty = (rowStart, rowEnd)
-        }
-        return UInt32(at)
+        return address
     }
 
-    @discardableResult
-    public func beginFrame(pinned: Bool) -> Bool {
-        guard full && !pinned else { return false }
+    private func clearRecords(keepingCapacity: Bool) {
+        sources = OutlineSources()
         generation &+= 1
+        diagramTexelsUsed = 0
+        cachedDiagrams?.clearResidents()
         full = false
-        used = texels.isEmpty ? 0 : 1
-        glyphs.removeAll(keepingCapacity: true)
+        glyphs.removeAll(keepingCapacity: keepingCapacity)
         emptyGlyphs = 0
-        hints.removeAll(keepingCapacity: true)
-        return true
-    }
-
-    /// Releases every outline record and frees its backing storage, keeping the renderer's
-    /// `support` and row limit (`OutlineStore::release`, upstream 72250ec39). Advances
-    /// `generation` so captured tiles and GPU snapshots never match the freed records.
-    public func release() {
-        texels = []
-        used = 0
-        glyphs = [:]
-        emptyGlyphs = 0
-        hints = [:]
-        dirty = nil
-        full = false
-        generation &+= 1
+        hints.removeAll(keepingCapacity: keepingCapacity)
+        syncTableBytes()
         #if os(Linux) || os(Windows) || os(Android)
         desktopCoverage.clear()
         #endif
     }
 
-    public func usedTexels() -> ArraySlice<SIMD4<UInt32>> {
-        texels[0..<used]
+    /// Restart only after all queued records from the previous frame are unpinned.
+    @discardableResult
+    public func beginFrame(pinned: Bool) -> Bool {
+        acceptCompletedUploads()
+        guard full && !pinned else { return false }
+        storage.reset(maxRows: maxTextureRows, clearStorage: false)
+        clearRecords(keepingCapacity: true)
+        return true
     }
 
-    public func texel(_ i: UInt32) -> SIMD4<UInt32> {
-        let idx = Int(i)
-        return idx < texels.count ? texels[idx] : .zero
+    /// Release all records and return to CPU storage. A full release also
+    /// forgets compiled diagram paths. The device's row limit is retained.
+    public func release() {
+        releaseKeepingBacking()
+        _ = storage.setBacking(.cpu)
+        cachedDiagrams?.release()
     }
+
+    /// Drop resident records without changing the renderer or its path cache.
+    public func releaseKeepingBacking() {
+        storage.clear()
+        clearRecords(keepingCapacity: false)
+    }
+
+    public var backing: OutlineBacking { storage.backing }
+    public var hasFullCPUTexels: Bool { storage.base == 0 }
+    public var gpuUploadedTexels: Int { storage.base }
+    public var gpuUploadedRows: UInt32 { storage.uploadedRows }
+    public var usedLen: Int { storage.used }
+    public var cpuTexelBytes: Int { storage.cpuTexelBytes }
+    var cpuTableBytes: Int {
+        glyphs.capacity * (MemoryLayout<(Key, Glyph?)>.stride + 1)
+            + hints.capacity * (MemoryLayout<(HintKey, UInt32)>.stride + 1)
+    }
+    var cpuHeapBytes: Int { cpuTexelBytes + cpuTableBytes }
+    var trackedHeapBytes: Int64 { storage.trackedBytes }
+    var trackedTexelBytes: Int64 { trackedHeapBytes - Int64(storage.tableBytes) }
+    private func syncTableBytes() { storage.accountTables(cpuTableBytes) }
+
+    public func hasCPURecord(_ record: UInt32, hint: UInt32 = 0) -> Bool {
+        storage.hasRecord(record, hint: hint)
+    }
+
+    /// Returns true if CPU fallback invalidated GPU-only record addresses.
+    @discardableResult
+    public func setBacking(_ backing: OutlineBacking) -> Bool {
+        guard storage.setBacking(backing) else { return false }
+        clearRecords(keepingCapacity: true)
+        return true
+    }
+
+    func acceptCompletedUploads() {
+        if backing == .gpu { storage.acceptUpload(through: sources.uploaded) }
+    }
+
+    func requiresRebuild(_ fill: OutlineFillParams) -> Bool {
+        !hasFullCPUTexels && (fill.coverage == 4 || !hasCPURecord(fill.record, hint: fill.hint))
+    }
+
+    func rebuiltFill(_ fill: OutlineFillParams) -> (OutlineStore, OutlineFillParams)? {
+        sources.rebuiltFill(fill)
+    }
+
+    var sourceBytes: Int { sources.bytes }
+
+    public func cpuResidencyBytes() -> OwnerResidency { storage.cpuResidencyBytes() }
+
+    public func trimUnused() {
+        acceptCompletedUploads()
+        cachedDiagrams?.trimUnused(generation: generation)
+        storage.trimUnused()
+        if glyphs.capacity > max(64, glyphs.count * 2) {
+            glyphs = Dictionary(uniqueKeysWithValues: glyphs.map { ($0.key, $0.value) })
+        }
+        if hints.capacity > max(16, hints.count * 2) {
+            hints = Dictionary(uniqueKeysWithValues: hints.map { ($0.key, $0.value) })
+        }
+        syncTableBytes()
+    }
+
+    public func usedTexels() -> ArraySlice<SIMD4<UInt32>> {
+        guard hasFullCPUTexels else { return [] }
+        return storage.values.prefix(used)
+    }
+
+    public func texel(_ i: UInt32) -> SIMD4<UInt32> { storage.texel(i) }
 
     public var hasRecords: Bool { used > 1 }
+    public var hasDirtyTexels: Bool { storage.dirty != nil }
+    var exceedsActiveSoftRows: Bool { rows > Self.activeSoftRows }
+    var recoverySources: OutlineSources { sources }
+    var glyphEntries: Int { glyphs.count }
+    var hintEntries: Int { hints.count }
+    func bumpGeneration() { generation &+= 1 }
 
     public func snapshot(requestsLCD: Bool = false) -> RenderOutlineAtlas? {
         guard hasRecords || requestsLCD else { return nil }
-        return RenderOutlineAtlas(storeID: storeID, generation: generation,
-                                  texels: texels, usedTexels: used, requestsLCD: requestsLCD)
+        var values = storage.values
+        if backing == .cpu {
+            let padded = Int(rows) * Int(Self.width)
+            if values.count < padded {
+                values.append(contentsOf: repeatElement(.zero, count: padded - values.count))
+            }
+        }
+        return RenderOutlineAtlas(
+            storeID: storeID, generation: generation, texels: values, usedTexels: used, requestsLCD: requestsLCD,
+            base: storage.base, sources: backing == .gpu ? sources : nil
+        )
     }
 
     public func setSupport(_ support: OutlineSupport) {
         self.support = support
     }
 
-    public var rows: UInt32 {
-        UInt32(texels.count / Int(Self.width))
+    public var rows: UInt32 { storage.rows }
+
+    /// The supplied byte span is valid only for the duration of the callback.
+    /// A throwing upload keeps the full dirty range pending.
+    public func drainDirtyRects(
+        _ upload: (UInt32, UInt32, UInt32, UInt32, UnsafeRawBufferPointer) throws -> Void
+    ) rethrows {
+        try storage.drainDirtyRects(upload)
     }
 
-    public func takeDirty() -> (UInt32, [UInt8])? {
-        guard let (y0, y1) = dirty else { return nil }
-        dirty = nil
-        guard y1 > y0 else { return nil }
-        let start = Int(y0 * Self.width)
-        let end = Int(y1 * Self.width)
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity((end - start) * 16)
-        for t in texels[start..<end] {
-            for lane in 0..<4 {
-                var v = t[lane].littleEndian
-                withUnsafeBytes(of: &v) { bytes.append(contentsOf: $0) }
-            }
-        }
-        return (y0, bytes)
+    public func takeDirty() -> (UInt32, [UInt8])? { storage.takeDirty() }
+    public func clearDirty() { storage.clearDirty() }
+
+    /// Returns true when a GPU-only prefix forces a fresh store generation.
+    @discardableResult
+    public func invalidate() -> Bool {
+        guard storage.invalidate() else { return false }
+        clearRecords(keepingCapacity: true)
+        return true
     }
 
-    public func invalidate() {
-        let rows = self.rows
-        dirty = rows > 0 ? (0, rows) : nil
-    }
-
-    /// Unconditionally resets stored vector glyph outlines and bumps `generation` (font hot reload).
     public func reset() {
-        generation &+= 1
-        used = 1
-        glyphs.removeAll(keepingCapacity: true)
-        emptyGlyphs = 0
-        hints.removeAll(keepingCapacity: true)
-        full = false
-        #if os(Linux) || os(Windows) || os(Android)
-        desktopCoverage.clear()
-        #endif
-        if !texels.isEmpty {
-            texels.withUnsafeMutableBufferPointer { buf in
-                buf.initialize(repeating: SIMD4<UInt32>(repeating: 0))
-            }
-        }
-        dirty = (0, rows)
+        storage.reset(maxRows: maxTextureRows, clearStorage: true)
+        clearRecords(keepingCapacity: true)
     }
 }
 
@@ -969,11 +1231,28 @@ public struct OutlinePaths: Sendable {
     private var now: [UInt64: OutlineRasterPath] = [:]
     private var last: [UInt64: OutlineRasterPath] = [:]
 
+    /// Only the current draws can still reference the outline store.
+    internal var isEmpty: Bool { now.isEmpty }
+
     public init() {}
 
     public mutating func beginFrame() {
         swap(&now, &last)
         now.removeAll(keepingCapacity: true)
+    }
+
+    public mutating func trim() {
+        if now.capacity > max(32, 2 * now.count) {
+            now = Dictionary(uniqueKeysWithValues: now.map { ($0.key, $0.value) })
+        }
+        if last.capacity > max(32, 2 * last.count) {
+            last = Dictionary(uniqueKeysWithValues: last.map { ($0.key, $0.value) })
+        }
+    }
+
+    public mutating func keepMoving(_ node: UInt64) {
+        last.removeValue(forKey: node)
+        now[node] = .moving
     }
 
     public mutating func step(node: UInt64, frame: OutlineRasterPath.Frame) -> (OutlineRasterPath, [OutlineRasterPath.PathEffect]) {

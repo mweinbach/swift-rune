@@ -17,9 +17,16 @@ public enum BrowserFrameStep: Sendable, Equatable {
 /// Platform-independent WebCodecs `ImageDecoder` format sniffing, repetition count conversion,
 /// and eager animation budget helpers (`crates/rune-image/src/animated/{mod,web}.rs`, upstream `25ba6d944`).
 public enum WebAnimatedImage: Sendable {
+    /// Explicitly scaled image-cache requests default to a single frame. A
+    /// streaming threshold opts into browser animation up to its eager budget.
+    public static func allowBrowserAnimation(maxRasterPx: UInt32?, limits: ImageLimits) -> Bool {
+        !limits.firstFrameOnly && (maxRasterPx == nil || limits.streamAnimationsOver != nil)
+    }
+
     /// Approximate CPU bytes retained by one animation frame's mip chain (`w * h * 4 * 4/3`).
     public static func eagerFrameBytes(width: UInt32, height: UInt32) -> UInt64 {
-        max(1, UInt64(width) * UInt64(height) * 16 / 3)
+        let (bytes, overflow) = (UInt64(width) * UInt64(height)).multipliedReportingOverflow(by: 16)
+        return overflow ? .max : max(1, bytes / 3)
     }
 
     /// Maximum total bytes an eager animation may retain under `limits`.
@@ -35,7 +42,7 @@ public enum WebAnimatedImage: Sendable {
     public static func fitsEagerBudget(frameCount: Int, perFrame: UInt64, eagerBudget: UInt64) -> Bool {
         guard frameCount >= 0 else { return false }
         let (total, overflow) = UInt64(frameCount).multipliedReportingOverflow(by: perFrame)
-        return !overflow && total <= eagerBudget
+        return (overflow ? UInt64.max : total) <= eagerBudget
     }
 
     /// Returns the canonical MIME type for a browser-decoded format that can animate (GIF,
@@ -148,7 +155,7 @@ public struct BrowserAnimationBuilder: Sendable {
         self.limits = limits
         self.maxRasterPx = maxRasterPx
         self.eagerBudget = WebAnimatedImage.eagerAnimationBudget(limits: limits)
-        self.restMips.reserveCapacity(min(max(0, frameCount - 1), 256))
+        self.restMips.reserveCapacity(min(max(0, self.frameCount - 1), 256))
         self.durations.reserveCapacity(min(max(0, frameCount), 256))
         self.ends.reserveCapacity(min(max(0, frameCount), 256))
     }
@@ -157,12 +164,9 @@ public struct BrowserAnimationBuilder: Sendable {
     /// (`BrowserAnimationBuilder::check_frame`).
     public mutating func checkFrame(srcWidth: UInt32, srcHeight: UInt32) throws -> BrowserFrameStep {
         guard let (fw, fh) = firstSrcSize else {
-            guard limits.fits(width: srcWidth, height: srcHeight, bytesPerPixel: 4) else {
-                throw ImageLoadError("exceeds pixel budget")
-            }
-            let (outW, outH) = maxRasterPx.map {
-                LinearMipGenerator.scaledDimensions(width: srcWidth, height: srcHeight, maxPx: $0)
-            } ?? (srcWidth, srcHeight)
+            let (outW, outH) = try BrowserRasterPlan.animationSize(
+                width: srcWidth, height: srcHeight, maxRasterPx: maxRasterPx, limits: limits
+            )
             firstSrcSize = (srcWidth, srcHeight)
             perFrame = WebAnimatedImage.eagerFrameBytes(width: outW, height: outH)
             return .continue
@@ -189,7 +193,9 @@ public struct BrowserAnimationBuilder: Sendable {
         ends.append(elapsed)
         if firstMips == nil {
             firstMips = mips
-            if !WebAnimatedImage.fitsEagerBudget(frameCount: frameCount, perFrame: perFrame, eagerBudget: eagerBudget) {
+            if limits.firstFrameOnly || !WebAnimatedImage.fitsEagerBudget(
+                frameCount: frameCount, perFrame: perFrame, eagerBudget: eagerBudget
+            ) {
                 fellBackToStill = true
                 return .fallBackToStill
             }
@@ -208,9 +214,10 @@ public struct BrowserAnimationBuilder: Sendable {
                 id: id,
                 width: mip0.width,
                 height: mip0.height,
-                mips: first,
                 frames: [],
-                loopCount: 0
+                loopCount: 0,
+                prepared: [ImageMipChain(eager: first, verifiedOpaque: false)],
+                animationSource: true
             )
         }
         var animFrames: [AnimatedImageFrame] = []
@@ -238,9 +245,102 @@ public struct BrowserAnimationBuilder: Sendable {
             id: id,
             width: mip0.width,
             height: mip0.height,
-            mips: first,
             frames: animFrames,
-            loopCount: loopCount
+            loopCount: loopCount,
+            prepared: ([first] + restMips).map { ImageMipChain(eager: $0, verifiedOpaque: false) }, generateMips: limits.mips
         )
     }
 }
+
+/// Shared preflight for local encoded data and bytes returned by fetch. The
+/// browser may shrink a still during decode. Animated sources also need room
+/// for the full source canvas before compositing and resizing.
+struct BrowserRasterPlan {
+    let resize: SIMD2<UInt32>?
+    let animate: Bool
+
+    init(_ bytes: [UInt8], maxRasterPx: UInt32?, limits: ImageLimits, preserveAnimation: Bool = false) throws {
+        let preflight = maxRasterPx == nil ? limits : limits.forWebScaledPreflight
+        let (width, height) = try ImageHeaderValidator.probeDimensions(bytes, limits: preflight)
+        resize = try maxRasterPx.flatMap { try RasterProbe(bytes).webResizeTarget(maxPx: $0, limits: limits) }
+        let enabled = preserveAnimation ? !limits.firstFrameOnly
+            : WebAnimatedImage.allowBrowserAnimation(maxRasterPx: maxRasterPx, limits: limits)
+        animate = enabled && (maxRasterPx == nil || limits.sourceFitsAlloc(width: width, height: height))
+    }
+
+    static func animationSize(
+        width: UInt32, height: UInt32, maxRasterPx: UInt32?, limits: ImageLimits
+    ) throws -> (UInt32, UInt32) {
+        var out = (width, height)
+        if let maxRasterPx {
+            guard limits.sourceFitsAlloc(width: width, height: height) else {
+                throw ImageLoadError("exceeds pixel budget")
+            }
+            out = LinearMipGenerator.scaledDimensions(width: width, height: height, maxPx: maxRasterPx)
+        }
+        guard limits.fits(width: out.0, height: out.1) else { throw ImageLoadError("exceeds pixel budget") }
+        return out
+    }
+}
+
+/// Generate at most a slice of a single frame before returning control to the
+/// browser. A complete result owns the already-generated chains and original
+/// straight frames, so presentation never regenerates them on the UI turn.
+final class BrowserMipWork {
+    private let name: String
+    private let frames: [AnimatedImageFrame]
+    private let plays: Int
+    private let intrinsicSize: (Float, Float)?
+    private var chains: [ImageMipChain] = []
+    private var current: MipStepper?
+    private let generateMips: Bool
+
+    init(name: String, frames: [AnimatedImageFrame], plays: Int = 0, intrinsicSize: (Float, Float)? = nil,
+         generateMips: Bool = true) {
+        self.generateMips = generateMips
+        self.name = name
+        self.frames = frames
+        self.plays = plays
+        self.intrinsicSize = intrinsicSize
+    }
+
+    convenience init(width: UInt32, height: UInt32, bytes: Data) {
+        self.init(name: "rgba", frames: [AnimatedImageFrame(width: width, height: height, rgba: bytes, durationSeconds: 0)])
+    }
+
+    func step(budgetPixels: Int = 1 << 15) throws -> DecodedImage? {
+        guard let first = frames.first else { throw ImageLoadError("image contains no frames") }
+        if chains.count < frames.count {
+            let frame = frames[chains.count]
+            if current == nil {
+                current = MipStepper(width: frame.width, height: frame.height, straightRGBA: frame.rgba)
+            }
+            guard let current else { throw ImageLoadError("invalid browser image frame") }
+            guard !generateMips || current.step(budgetPixels: max(1, budgetPixels)) else { return nil }
+            chains.append(ImageMipChain(eager: current.mips, verifiedOpaque: !current.hasTransparency))
+            self.current = nil
+        }
+        guard chains.count == frames.count else { return nil }
+        return DecodedImage(id: name, width: first.width, height: first.height, frames: frames,
+                            loopCount: plays, intrinsicSize: intrinsicSize, prepared: chains, generateMips: generateMips)
+    }
+}
+
+#if os(WASI)
+// The reactor invokes slices serially on its single-threaded event loop.
+extension BrowserMipWork: @unchecked Sendable {
+    func schedule(alive: @escaping @Sendable () -> Bool,
+                  finish: @escaping @Sendable (Result<DecodedImage, ImageLoadError>) -> Void) {
+        guard alive() else { return }
+        do {
+            if let image = try step() {
+                if alive() { finish(.success(image)) }
+            } else {
+                WASIEventLoop.schedule { [self] in schedule(alive: alive, finish: finish) }
+            }
+        } catch {
+            finish(.failure(ImageLoadError("\(name): \(error)")))
+        }
+    }
+}
+#endif
